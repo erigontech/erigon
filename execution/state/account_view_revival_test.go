@@ -108,12 +108,12 @@ func TestCreationWritesDoNotDependOnANonceCellBelow(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name     string
-		recreate func(*IntraBlockState, accounts.Address) error
+		recreate func(*TransactionState, accounts.Address) error
 	}{
-		{"credit", func(ibs *IntraBlockState, x accounts.Address) error {
+		{"credit", func(ibs *TransactionState, x accounts.Address) error {
 			return ibs.AddBalance(x, *uint256.NewInt(1), tracing.BalanceChangeTransfer)
 		}},
-		{"set code", func(ibs *IntraBlockState, x accounts.Address) error {
+		{"set code", func(ibs *TransactionState, x accounts.Address) error {
 			return ibs.SetCode(x, []byte{0x00}, tracing.CodeChangeUnspecified)
 		}},
 	} {

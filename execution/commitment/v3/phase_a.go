@@ -59,6 +59,25 @@ type accountEntry struct {
 type partitioner struct {
 	storage  []storageTask
 	accounts []accountEntry
+	entries  []storageEntry // backs the entries of the tasks that add creates; keys arrive grouped by account
+}
+
+// partitionSorted splits items, sorted by hashed key, into storage tasks and account entries.
+func partitionSorted(items []feedEntry) ([]storageTask, []accountEntry, error) {
+	slots := 0
+	for i := range items {
+		if len(items[i].hashedKey) > 64 {
+			slots++
+		}
+	}
+	p := &partitioner{entries: make([]storageEntry, 0, slots)}
+	for i := range items {
+		if err := p.add(items[i].hashedKey, items[i].update); err != nil {
+			return nil, nil, err
+		}
+	}
+	storage, accounts := p.done()
+	return storage, accounts, nil
 }
 
 func (p *partitioner) add(hashedKey []byte, update *commitment.Update) error {
@@ -81,8 +100,10 @@ func (p *partitioner) add(hashedKey []byte, update *commitment.Update) error {
 	if err != nil {
 		return err
 	}
+	p.entries = append(p.entries, entry)
 	task := &p.storage[len(p.storage)-1]
-	task.entries = append(task.entries, entry)
+	end := len(p.entries)
+	task.entries = p.entries[end-len(task.entries)-1 : end : end]
 	return nil
 }
 
@@ -118,7 +139,7 @@ func (p *partitioner) done() (storage []storageTask, accounts []accountEntry) {
 
 func hashAddressPath(path []byte) [32]byte {
 	var addrHash [32]byte
-	packPath(path, addrHash[:0])
+	PackPath(path, addrHash[:0])
 	return addrHash
 }
 
@@ -130,7 +151,7 @@ func runStorageTaskWithPlan(runCtx context.Context, ctx commitment.PatriciaConte
 	if ctx == nil {
 		return [32]byte{}, nil, errors.New("commitment v3: nil phase A context")
 	}
-	g := graph{plane: planeStorage, addrHash: task.addrHash[:]}
+	g := graph{plane: PlaneStorage, addrHash: task.addrHash[:]}
 	if task.wipe {
 		records, err := enumerateStorageRecords(runCtx, ctx, task.addrHash)
 		if err != nil {

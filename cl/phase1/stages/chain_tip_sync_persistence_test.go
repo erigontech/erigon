@@ -362,7 +362,7 @@ func TestFastConfirmationWakePublishesDuringMissedSlot(t *testing.T) {
 				var lastAttempt time.Time
 				for attempt, responseErr := range []error{execution_client.ErrForkChoiceUpdateBusy, execution_client.ErrForkChoiceUpdateSyncing, execution_client.ErrForkChoiceUpdateBusy} {
 					publishPending(t)
-					engine.EXPECT().ForkChoiceUpdate(gomock.Any(), hash, hash, hash, nil, clparams.Phase0Version).Return(nil, responseErr)
+					engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), hash, hash, hash, clparams.Phase0Version).Return(responseErr == nil, responseErr)
 					started := time.Now()
 					_, _, err := computeAndNotifyServicesOfNewForkChoice(t.Context(), log.Root(), cfg)
 					require.NoError(t, err)
@@ -380,7 +380,7 @@ func TestFastConfirmationWakePublishesDuringMissedSlot(t *testing.T) {
 				require.ErrorIs(t, err, context.Canceled)
 				require.True(t, cfg.safeUpdatePending)
 				publishPending(t)
-				engine.EXPECT().ForkChoiceUpdate(gomock.Any(), hash, hash, hash, nil, clparams.Phase0Version).Return(nil, nil)
+				engine.EXPECT().ForkChoiceUpdateHead(gomock.Any(), hash, hash, hash, clparams.Phase0Version).Return(true, nil)
 				_, _, err = computeAndNotifyServicesOfNewForkChoice(t.Context(), log.Root(), cfg)
 				require.NoError(t, err)
 				require.False(t, cfg.safeUpdatePending)

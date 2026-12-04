@@ -334,7 +334,7 @@ func applyGossipIntegrationEnvelope(
 	require.NoError(t, err)
 	require.Equal(t, validator.PublicKey(), [48]byte(bls.CompressPublicKey(key.PublicKey())), "the signing key must match the fixture's proposer")
 	signExecutionPayloadEnvelope(t, blockState, block.Block.Slot, envelope, key)
-	service := services.NewExecutionPayloadService(t.Context(), store, blockState.BeaconConfig(), emitter, nil)
+	service := services.NewExecutionPayloadService(t.Context(), nil, store, eth_clock.NewEthereumClockWithNow(0, common.Hash{}, blockState.BeaconConfig(), time.Now), blockState.BeaconConfig(), emitter, nil)
 	encoded, err := envelope.EncodeSSZ(nil)
 	require.NoError(t, err)
 	decoded, err := service.DecodeGossipMessage("", encoded, clparams.GloasVersion)
@@ -379,7 +379,7 @@ func prepareGossipIntegrationEnvelope(
 	key, err := bls.NewPrivateKeyFromBytes(keyBytes)
 	require.NoError(t, err)
 	signExecutionPayloadEnvelope(t, blockState, block.Block.Slot, envelope, key)
-	return services.NewExecutionPayloadService(t.Context(), fixture.store, blockState.BeaconConfig(), beaconevents.NewEventEmitter(), nil), root
+	return services.NewExecutionPayloadService(t.Context(), nil, fixture.store, eth_clock.NewEthereumClockWithNow(0, common.Hash{}, blockState.BeaconConfig(), time.Now), blockState.BeaconConfig(), beaconevents.NewEventEmitter(), nil), root
 }
 
 func TestGloasGossipAcceptsEnvelopeWhenELInvalidatesPayload(t *testing.T) {
@@ -455,24 +455,38 @@ func TestGloasGossipReturnsBeforeNewPayloadFinishes(t *testing.T) {
 	})
 }
 
-func TestGloasGossipAcceptsEnvelopeWithImportOnlyCommitmentFailure(t *testing.T) {
+func TestGloasGossipRejectsEnvelopeWithMismatchedPrevRandao(t *testing.T) {
 	if testing.Short() {
 		t.Skip("long-running test")
 	}
 	synctest.Test(t, func(t *testing.T) {
 		fixture := newGloasPreparationIntegrationFixture(t)
-		_, childBlock, childEnvelope, _, childRoot, childSlot := produceGloasIntegrationChild(
+		_, childBlock, childEnvelope, _, _, childSlot := produceGloasIntegrationChild(
 			t, fixture.handler, fixture.parentState, fixture.parentRoot, fixture.parentSlot,
 		)
-		childEnvelope.Message.Payload.PrevRandao[0]++
+		envelope := childEnvelope.Message
+		envelope.Payload.PrevRandao[0]++
+		requestsHash := cltypes.ComputeExecutionRequestHash(cltypes.GetExecutionRequestsList(fixture.handler.beaconChainCfg, envelope.ExecutionRequests))
+		hash, err := envelope.Payload.ComputeBlockHash(&envelope.ParentBeaconBlockRoot, requestsHash, nil)
+		require.NoError(t, err)
+		envelope.Payload.BlockHash = hash
+		childBlock.Block.Body.SignedExecutionPayloadBid.Message.BlockHash = hash
+		postState, err := fixture.parentState.Copy()
+		require.NoError(t, err)
+		require.NoError(t, transition.TransitionState(postState, childBlock, nil, false))
+		childBlock.Block.StateRoot, err = postState.HashSSZ()
+		require.NoError(t, err)
+		envelope.BeaconBlockRoot, err = childBlock.Block.HashSSZ()
+		require.NoError(t, err)
 		fixture.store.OnTick(utils.SecondsToMilliseconds(fixture.anchor.GenesisTime() + childSlot*fixture.handler.beaconChainCfg.SecondsPerSlot))
-		service, _ := prepareGossipIntegrationEnvelope(t, fixture, childBlock, childEnvelope)
+		service, childRoot := prepareGossipIntegrationEnvelope(t, fixture, childBlock, childEnvelope)
 
-		require.NoError(t, service.ProcessMessage(t.Context(), nil, childEnvelope))
-		require.Eventually(t, func() bool {
-			_, err := fixture.store.TryClaimExecutionPayloadEnvelopeForGossip(childRoot, childEnvelope.Message.BuilderIndex)
-			return errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen)
-		}, 5*time.Second, 10*time.Millisecond)
+		err = service.ProcessMessage(t.Context(), nil, childEnvelope)
+		require.ErrorIs(t, err, forkchoice.ErrInvalidExecutionPayloadEnvelope)
+		require.ErrorContains(t, err, "randao")
+		token, err := fixture.store.TryClaimExecutionPayloadEnvelopeForGossip(childRoot, childEnvelope.Message.BuilderIndex)
+		require.NoError(t, err)
+		fixture.store.FinishExecutionPayloadEnvelopeForGossip(token, false)
 		require.False(t, fixture.store.HasEnvelope(childRoot))
 	})
 }

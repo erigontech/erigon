@@ -362,6 +362,7 @@ func InitialiseEngineApiTester(ctx context.Context, args EngineApiTesterInitArgs
 		ctx,
 		ethNode,
 		&ethConfig,
+		nil,
 		logger,
 		nil,
 		eth.WithStateTransitionObserver(args.StateTransitionObserver),

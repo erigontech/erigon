@@ -38,7 +38,7 @@ func TestFastConfirmationStartsAtFinalized(t *testing.T) {
 
 func TestFastConfirmationCommitteeWeight(t *testing.T) {
 	b := &fcrBalances{balances: []uint64{100, 200, 400, 800}, active: []bool{true, true, true, false}, slashed: make([]bool, 4), total: 700}
-	v := &fcrView{slotsPerEpoch: 4, balanceIncrement: 1, committees: map[uint64][]uint64{3: {0, 1}, 4: {1, 2, 3}}, votes: make([]fcrVote, 4)}
+	v := &fcrView{slotsPerEpoch: 4, balanceIncrement: 1, committees: map[uint64][]uint32{3: {0, 1}, 4: {1, 2, 3}}, votes: make([]fcrVote, 4)}
 	require.EqualValues(t, 300, v.committeeWeight(b, 3, 3))
 	require.EqualValues(t, 700, v.committeeWeight(b, 3, 4))
 	require.EqualValues(t, 700, v.committeeWeight(b, 0, 3))
@@ -51,7 +51,7 @@ func TestFastConfirmationCommitteeWeight(t *testing.T) {
 func TestFastConfirmationRequiresStrictSupportAndValidExecution(t *testing.T) {
 	parent, child := common.Hash{1}, common.Hash{2}
 	b := &fcrBalances{balances: []uint64{300, 100}, active: []bool{true, true}, slashed: []bool{false, false}, total: 400}
-	v := &fcrView{slot: 2, slotsPerEpoch: 4, balanceIncrement: 1, committees: map[uint64][]uint64{1: {0, 1}}, votes: []fcrVote{{root: child}, {}}, blocks: map[common.Hash]fcrBlock{parent: {slot: 0}, child: {slot: 1, parent: parent, valid: true}}}
+	v := &fcrView{slot: 2, slotsPerEpoch: 4, balanceIncrement: 1, committees: map[uint64][]uint32{1: {0, 1}}, votes: []fcrVote{{root: child}, {}}, blocks: map[common.Hash]fcrBlock{parent: {slot: 0}, child: {slot: 1, parent: parent, valid: true}}}
 	require.False(t, v.oneConfirmed(b, child), "support equal to threshold is insufficient")
 	v.votes[1].root = child
 	require.True(t, v.oneConfirmed(b, child))
@@ -71,7 +71,7 @@ func TestFastConfirmationRequiresStrictSupportAndValidExecution(t *testing.T) {
 func TestFastConfirmationGloasEmptySlotDiscount(t *testing.T) {
 	parent, child := common.Hash{1}, common.Hash{2}
 	b := &fcrBalances{balances: []uint64{100, 100, 100, 100}, active: []bool{true, true, true, true}, slashed: make([]bool, 4), total: 400}
-	v := &fcrView{slot: 4, slotsPerEpoch: 8, balanceIncrement: 1, gloas: true, committees: map[uint64][]uint64{1: {0, 1, 2, 3}, 2: {}}, blocks: map[common.Hash]fcrBlock{parent: {slot: 0}, child: {slot: 3, parent: parent, parentStatus: cltypes.PayloadStatusFull}}, votes: []fcrVote{
+	v := &fcrView{slot: 4, slotsPerEpoch: 8, balanceIncrement: 1, gloas: true, committees: map[uint64][]uint32{1: {0, 1, 2, 3}, 2: {}}, blocks: map[common.Hash]fcrBlock{parent: {slot: 0}, child: {slot: 3, parent: parent, parentStatus: cltypes.PayloadStatusFull}}, votes: []fcrVote{
 		{root: parent, status: cltypes.PayloadStatusPending},
 		{root: parent, status: cltypes.PayloadStatusFull},
 		{root: parent, status: cltypes.PayloadStatusFull},
@@ -80,6 +80,22 @@ func TestFastConfirmationGloasEmptySlotDiscount(t *testing.T) {
 	require.EqualValues(t, 200, v.emptySlotDiscount(b, child))
 	v.gloas = false
 	require.Zero(t, v.emptySlotDiscount(b, child))
+}
+
+func TestFastConfirmationGloasDirectVoteScores(t *testing.T) {
+	root, parent := common.Hash{1}, common.Hash{2}
+	b := &fcrBalances{balances: []uint64{1, 2, 4}, active: []bool{true, true, true}, slashed: make([]bool, 3)}
+	v := &fcrView{
+		gloas: true, blocks: map[common.Hash]fcrBlock{parent: {}, root: {slot: 1, parent: parent}},
+		votes: []fcrVote{
+			{root: root, status: cltypes.PayloadStatusPending},
+			{root: root, status: cltypes.PayloadStatusEmpty},
+			{root: root, status: cltypes.PayloadStatusFull},
+		},
+	}
+	require.Equal(t, map[common.Hash]uint64{root: 7, parent: 7}, v.attestationScores(b))
+	v.blocks[root] = fcrBlock{slot: 1, parent: parent, fullPayloadInvalid: true}
+	require.Equal(t, map[common.Hash]uint64{root: 3, parent: 3}, v.attestationScores(b))
 }
 
 func TestFastConfirmationEpochRotation(t *testing.T) {
@@ -105,11 +121,11 @@ func TestFastConfirmationHonestFFGSupport(t *testing.T) {
 	b := &fcrBalances{balances: []uint64{100, 100, 100, 100}, active: []bool{true, true, true, true}, slashed: make([]bool, 4), total: 400}
 	v := &fcrView{
 		slot: 5, slotsPerEpoch: 4, balanceIncrement: 1, head: root, headBalances: b,
-		blocks: map[common.Hash]fcrBlock{root: {slot: 4}}, committees: map[uint64][]uint64{4: {0}},
+		blocks: map[common.Hash]fcrBlock{root: {slot: 4}}, committees: map[uint64][]uint32{4: {0}},
 		votes: []fcrVote{{root: root, epoch: 1}, {root: root, epoch: 0}, {}, {}},
 	}
 	require.EqualValues(t, 300, v.honestFFGSupport())
-	v.committees[4] = []uint64{0, 1, 2, 3}
+	v.committees[4] = []uint32{0, 1, 2, 3}
 	require.Zero(t, v.honestFFGSupport())
 }
 
@@ -120,7 +136,7 @@ func TestFastConfirmationRestartsAndAdvancesAtEpochBoundary(t *testing.T) {
 	b := &fcrBalances{balances: []uint64{100, 100, 100, 100}, active: []bool{true, true, true, true}, slashed: make([]bool, 4), total: 400}
 	v := &fcrView{
 		slot: 8, slotsPerEpoch: 4, balanceIncrement: 1, head: roots[4], finalized: finalized, unrealized: justified, headBalances: b,
-		committees: map[uint64][]uint64{4: {0}, 5: {1}, 6: {2}, 7: {3}}, votes: make([]fcrVote, 4), blocks: make(map[common.Hash]fcrBlock),
+		committees: map[uint64][]uint32{4: {0}, 5: {1}, 6: {2}, 7: {3}}, votes: make([]fcrVote, 4), blocks: make(map[common.Hash]fcrBlock),
 	}
 	v.blocks[roots[0]] = fcrBlock{slot: 0, valid: true}
 	for i := 1; i < len(roots); i++ {

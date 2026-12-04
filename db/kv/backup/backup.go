@@ -65,9 +65,8 @@ func growthStepFor(size int64) datasize.ByteSize {
 	return min(4*datasize.GB, max(1*datasize.MB, datasize.ByteSize(size)/64))
 }
 
-// openPair opens src and creates dst with src's page size and map size. Both get
-// growthStep: opening src read-write resets its geometry to this process's
-// defaults, whose 1GB step would inflate a small db before it is even read.
+// openPair opens src and creates dst with src's map size, growthStep, and
+// targetPageSize or else src's page size.
 // exclusive makes mdbx refuse a src another process still has open. A nil tables
 // takes the set from src's file instead of the label's schema.
 func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bool, targetPageSize, growthStep datasize.ByteSize, tables kv.TableCfg, logger log.Logger) (_ kv.RoDB, _ kv.RwDB, err error) {
@@ -79,7 +78,6 @@ func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bo
 	src, err := mdbx2.New(label, logger).Path(from).
 		RoTxsLimiter(semaphore.NewWeighted(ThreadsHardLimit)).
 		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return srcCfg }).
-		GrowthStep(growthStep).
 		Accede(true).
 		Exclusive(exclusive).
 		Open(ctx)
@@ -105,7 +103,7 @@ func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bo
 	}
 	dst, err := mdbx2.New(label, logger).Path(to).
 		PageSize(targetPageSize).
-		MapSize(datasize.ByteSize(info.Geo.Upper)).
+		MapSize(min(datasize.ByteSize(info.Geo.Upper), targetPageSize<<31)). // mdbx allows at most 2^31 pages
 		GrowthStep(growthStep).
 		WriteMap(true).
 		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return tables }).
@@ -119,7 +117,8 @@ func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bo
 // CompactInPlace rewrites the mdbx db at dbDir without its free pages: it copies
 // into a subdirectory, then moves the result back over the original. Needs free
 // space for a second copy of the live data, and the db must not be in use.
-func CompactInPlace(ctx context.Context, dbDir string, label kv.Label, logger log.Logger) error {
+// A pageSize of 0 keeps the db's page size.
+func CompactInPlace(ctx context.Context, dbDir string, label kv.Label, pageSize datasize.ByteSize, logger log.Logger) error {
 	dataFile := filepath.Join(dbDir, dataFileName)
 	before, err := os.Stat(dataFile)
 	if err != nil {
@@ -146,7 +145,7 @@ func CompactInPlace(ctx context.Context, dbDir string, label kv.Label, logger lo
 	}
 
 	start := time.Now()
-	src, err := copyToDir(ctx, dbDir, tmpDir, label, growthStepFor(before.Size()), logger)
+	src, err := copyToDir(ctx, dbDir, tmpDir, label, pageSize, growthStepFor(before.Size()), logger)
 	if err != nil {
 		return err
 	}
@@ -188,8 +187,8 @@ func moveOver(copied, original string, before os.FileInfo) error {
 }
 
 // copyToDir closes the copy before it returns and returns src still open.
-func copyToDir(ctx context.Context, from, to string, label kv.Label, growthStep datasize.ByteSize, logger log.Logger) (kv.RoDB, error) {
-	src, dst, err := openPair(ctx, from, to, label, true, 0, growthStep, nil, logger)
+func copyToDir(ctx context.Context, from, to string, label kv.Label, pageSize, growthStep datasize.ByteSize, logger log.Logger) (kv.RoDB, error) {
+	src, dst, err := openPair(ctx, from, to, label, true, pageSize, growthStep, nil, logger)
 	if err != nil {
 		return nil, err
 	}

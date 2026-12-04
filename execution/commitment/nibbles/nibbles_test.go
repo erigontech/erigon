@@ -149,6 +149,19 @@ func TestCommonPrefixLen(t *testing.T) {
 			require.Equal(t, tt.want, CommonPrefixLen(tt.a, tt.b))
 		})
 	}
+	t.Run("first difference at each position of the 8-byte words", func(t *testing.T) {
+		a := make([]byte, 20)
+		for i := range a {
+			a[i] = byte(i)
+		}
+		for diff := range len(a) {
+			b := append([]byte(nil), a...)
+			b[diff] ^= 0x80
+			require.Equal(t, diff, CommonPrefixLen(a, b))
+			require.Equal(t, diff, CommonPrefixLen(a[:diff+1], b))
+		}
+		require.Equal(t, 16, CommonPrefixLen(a[:16], a))
+	})
 }
 
 func TestHasTerm(t *testing.T) {

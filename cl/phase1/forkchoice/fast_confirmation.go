@@ -213,7 +213,7 @@ func (f *ForkChoiceStore) loadFastConfirmationStates(v *fcrView) error {
 	if epoch > 2 {
 		firstEpoch = epoch - 2
 	}
-	v.committees = make(map[uint64][]uint64)
+	v.committees = make(map[uint64][]uint32)
 	for e := firstEpoch; e <= epoch; e++ {
 		for slot := e * v.slotsPerEpoch; slot < (e+1)*v.slotsPerEpoch; slot++ {
 			for index := uint64(0); index < headState.CommitteeCount(e); index++ {
@@ -231,7 +231,7 @@ func (f *ForkChoiceStore) loadFastConfirmationStates(v *fcrView) error {
 		}
 	}
 	b := &fcrBalances{balances: make([]uint64, headState.ValidatorLength()), active: make([]bool, headState.ValidatorLength()), slashed: make([]bool, headState.ValidatorLength()), total: headState.GetTotalActiveBalance()}
-	headState.ForEachValidator(func(validator solid.Validator, index, total int) bool {
+	headState.ForEachValidator(func(validator solid.ValidatorView, index, total int) bool {
 		b.balances[index], b.active[index], b.slashed[index] = validator.EffectiveBalance(), validator.Active(epoch), validator.Slashed()
 		return true
 	})
@@ -304,7 +304,9 @@ func (f *ForkChoiceStore) fastConfirmationView(slot uint64) (*fcrView, error) {
 					}
 				}
 			}
-			block := fcrBlock{slot: header.Slot, parent: header.ParentRoot, valid: !f.forkGraph.IsBlockInvalid(root), unrealized: unrealized, votingSource: source}
+			markedInvalid := f.forkGraph.IsBlockInvalid(root)
+			block := fcrBlock{slot: header.Slot, parent: header.ParentRoot, valid: !markedInvalid, unrealized: unrealized, votingSource: source}
+			block.fullPayloadInvalid = v.gloas && f.fullPayloadInvalid(root)
 			if bid := f.executionPayloadBid(root); bid != nil {
 				signed, ok := f.forkGraph.GetBlock(root)
 				if ok {
@@ -316,6 +318,7 @@ func (f *ForkChoiceStore) fastConfirmationView(slot uint64) (*fcrView, error) {
 				if signed, ok := f.forkGraph.GetBlock(root); ok {
 					version = signed.Version()
 				}
+				block.invalidPreGloasBlock = version < clparams.GloasVersion && markedInvalid
 				if version >= clparams.BellatrixVersion {
 					status, known := f.payloadStatusAuthority(root)
 					block.valid = block.valid && known && status == execution_client.PayloadStatusValidated

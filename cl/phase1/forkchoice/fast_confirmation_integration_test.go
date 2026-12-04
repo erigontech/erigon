@@ -330,8 +330,12 @@ func TestFastConfirmationAcrossImportedEpochs(t *testing.T) {
 		require.NoError(t, err)
 		epoch := previousSlot / anchor.BeaconConfig().SlotsPerEpoch
 		for committeeIndex := uint64(0); committeeIndex < headState.CommitteeCount(epoch); committeeIndex++ {
-			indices, err := headState.GetBeaconCommitee(previousSlot, committeeIndex)
+			committee, err := headState.GetBeaconCommitee(previousSlot, committeeIndex)
 			require.NoError(t, err)
+			indices := make([]uint64, len(committee))
+			for j, index := range committee {
+				indices[j] = uint64(index)
+			}
 			store.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{Slot: previousSlot, BeaconBlockRoot: previousRoot, Target: solid.Checkpoint{Epoch: epoch, Root: store.Ancestor(previousRoot, epoch*anchor.BeaconConfig().SlotsPerEpoch).Root}}}, indices)
 		}
 		require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
@@ -530,7 +534,7 @@ func TestFastConfirmationHeaderOnlyAnchorVotes(t *testing.T) {
 				return
 			}
 			view.balanceIncrement = 1
-			view.committees = map[uint64][]uint64{slot + 1: {0, 1, 2, 3}}
+			view.committees = map[uint64][]uint32{slot + 1: {0, 1, 2, 3}}
 			for _, parentStatus := range []cltypes.PayloadStatus{cltypes.PayloadStatusEmpty, cltypes.PayloadStatusFull} {
 				child := common.Hash{99, byte(parentStatus)}
 				view.blocks[child] = fcrBlock{slot: slot + 2, parent: root, parentStatus: parentStatus}
@@ -546,13 +550,14 @@ func TestFastConfirmationHeaderOnlyAnchorVotes(t *testing.T) {
 
 func TestFastConfirmationGloasInvalidPayloadKeepsEmptyPath(t *testing.T) {
 	for _, tc := range []struct {
-		name                   string
-		full, rejectedEnvelope bool
+		name                                 string
+		full, rejectedEnvelope, inlineParent bool
 	}{
-		{"EMPTY after invalid payload", false, false},
-		{"FULL after invalid payload", true, false},
-		{"EMPTY after rejected envelope", false, true},
-		{"FULL after rejected envelope", true, true},
+		{name: "EMPTY after invalid payload"},
+		{name: "FULL after invalid payload", full: true},
+		{name: "EMPTY after rejected envelope", rejectedEnvelope: true},
+		{name: "FULL after rejected envelope", full: true, rejectedEnvelope: true},
+		{name: "Gloas child of invalid Fulu block", inlineParent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			full := tc.full
@@ -582,6 +587,12 @@ func TestFastConfirmationGloasInvalidPayloadKeepsEmptyPath(t *testing.T) {
 				addInvalidAncestorsBlock(graph, root, block)
 				store.unrealizedJustifications.Store(root, checkpoint)
 			}
+			if tc.inlineParent {
+				block := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.FuluVersion)
+				block.Block.Slot, block.Block.ParentRoot = 1, anchor.Root
+				block.Block.Body.ExecutionPayload.BlockHash = common.Hash{4}
+				addInvalidAncestorsBlock(graph, parent, block)
+			}
 			if tc.rejectedEnvelope {
 				store.forkGraph = payloadVoteForkGraph{ForkGraph: graph, rejectedEnvelopes: map[common.Hash]bool{parent: true}}
 				cache, err := lru.New[common.Hash, execution_client.PayloadStatus](1)
@@ -592,8 +603,9 @@ func TestFastConfirmationGloasInvalidPayloadKeepsEmptyPath(t *testing.T) {
 				store.MarkPayloadStatus(parent, common.Hash{4}, execution_client.PayloadStatusInvalidated)
 				require.True(t, graph.IsBlockInvalid(parent))
 			}
-			require.False(t, store.cutOffByInvalidation(parent))
-			require.Equal(t, full, store.cutOffByInvalidation(child))
+			cutOff := full || tc.inlineParent
+			require.Equal(t, tc.inlineParent, store.cutOffByInvalidation(parent))
+			require.Equal(t, cutOff, store.cutOffByInvalidation(child))
 			store.headHash, store.headSlot = child, 2
 			store.timeMs.Store(3 * store.beaconCfg.SecondsPerSlot * 1000)
 			store.EnableFastConfirmation(checkpoint)
@@ -604,18 +616,19 @@ func TestFastConfirmationGloasInvalidPayloadKeepsEmptyPath(t *testing.T) {
 			require.NoError(t, err)
 			balances := &fcrBalances{balances: []uint64{100, 100, 100, 100}, active: []bool{true, true, true, true}, slashed: make([]bool, 4), total: 400}
 			view.balanceIncrement = 1
-			view.committees = map[uint64][]uint64{2: {0, 1, 2, 3}}
+			view.committees = map[uint64][]uint32{2: {0, 1, 2, 3}}
 			view.headBalances = balances
-			require.True(t, view.oneConfirmed(balances, parent), "the block's optional invalid payload must not exclude its EMPTY variant")
-			require.Equal(t, !full, view.oneConfirmed(balances, child))
+			require.Equal(t, !cutOff, view.oneConfirmed(balances, parent))
+			require.Equal(t, !cutOff, view.oneConfirmed(balances, child))
 			want := child
-			if full {
-				want = parent
+			if cutOff {
+				require.Zero(t, view.attestationScores(balances)[anchor.Root])
+				want = anchor.Root
 			}
 			rule := store.fastConfirmation.rule
 			require.Equal(t, want, rule.latestDescendant(view, balances, anchor.Root))
 			view.slot = view.slotsPerEpoch
-			require.Equal(t, !full, rule.chainSafe(view, balances, child), "epoch-boundary reconfirmation must use the surviving payload path")
+			require.Equal(t, !cutOff, rule.chainSafe(view, balances, child), "epoch-boundary reconfirmation must use the surviving payload path")
 		})
 	}
 }
@@ -663,7 +676,7 @@ func TestFastConfirmationEquivocationWithoutLatestMessage(t *testing.T) {
 	require.NoError(t, err)
 	balances := &fcrBalances{balances: make([]uint64, index+1), active: make([]bool, index+1), slashed: make([]bool, index+1)}
 	balances.balances[index], balances.active[index] = 32_000_000_000, true
-	view.committees = map[uint64][]uint64{slot - 1: {uint64(index)}}
+	view.committees = map[uint64][]uint32{slot - 1: {uint32(index)}}
 	weights := view.rangeWeights(balances, slot-1, slot-1)
 	require.Equal(t, balances.balances[index], weights.total)
 	require.Equal(t, balances.balances[index], weights.equivocating, "committee member is in the store's equivocation set")
@@ -686,7 +699,7 @@ func TestFastConfirmationProposerScoreExcludesSlashedBalance(t *testing.T) {
 	require.NoError(t, f.loadFastConfirmationStates(view))
 	child := common.Hash{2}
 	view.blocks[child] = fcrBlock{slot: slot - 1, parent: view.head, valid: true}
-	view.committees[slot-1] = []uint64{0, 1}
+	view.committees[slot-1] = []uint32{0, 1}
 	view.votes[0] = fcrVote{root: child}
 	require.True(t, view.oneConfirmed(f.fastConfirmation.balances[cp], child))
 }

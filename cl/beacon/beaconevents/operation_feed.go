@@ -81,8 +81,10 @@ func (f *operationFeed) SendBlsToExecution(value *BlsToExecutionChangesData) int
 	})
 }
 
+// SendContributionProof does not wait for a subscriber that is not ready: the event is sent before the gossip
+// validator returns.
 func (f *operationFeed) SendContributionProof(value *ContributionAndProofData) int {
-	return f.feed.Send(&EventStream{
+	return f.feed.TrySend(&EventStream{
 		Event: OpContributionProof,
 		Data:  value,
 	})

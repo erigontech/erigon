@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol"
@@ -181,7 +183,7 @@ type logEmittingFinalizeEngine struct {
 	failAt   int
 }
 
-func (e *logEmittingFinalizeEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.IntraBlockState,
+func (e *logEmittingFinalizeEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chainReader rules.ChainReader,
 	syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
@@ -197,7 +199,7 @@ func (e *logEmittingFinalizeEngine) Finalize(config *chain.Config, header *types
 }
 
 // TestHistoricalBlockEndLogs pins the block-end log run of the historical
-// tracer: the finalize system calls share one IntraBlockState and one txIndex,
+// tracer: the finalize system calls share one TransactionState and one txIndex,
 // so the state holds their cumulative logs, and collecting per call counted the
 // earlier ones again — k(k+1)/2 logs for k calls. A failed finalize attaches no
 // logs at all, matching the serial and parallel paths.
@@ -286,6 +288,86 @@ func TestHistoricalBlockEndLogs(t *testing.T) {
 			require.Len(t, result.Logs, tc.wantLogs)
 		})
 	}
+}
+
+// TestHistoricalBlockEndRewardSeesPreRewardState pins issue #26963: block-end
+// Finalize must open history at the block-end txNum so an AuRa-style reward
+// contract reads post-tx state, not the writes it made when the block was first
+// executed.
+func TestHistoricalBlockEndRewardSeesPreRewardState(t *testing.T) {
+	// SLOAD(0); if zero → SSTORE(0,1) + LOG0; else stop.
+	code := []byte{
+		byte(vm.PUSH1), 0, byte(vm.SLOAD),
+		byte(vm.PUSH1), 0, byte(vm.EQ),
+		byte(vm.PUSH1), 10, byte(vm.JUMPI),
+		byte(vm.STOP),
+		byte(vm.JUMPDEST), // pc 10
+		byte(vm.PUSH1), 1, byte(vm.PUSH1), 0, byte(vm.SSTORE),
+		byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.LOG0),
+		byte(vm.STOP),
+	}
+	contract := common.HexToAddress("0x00000000000000000000000000000000000c0de0")
+	const blockEndTxNum uint64 = 1
+
+	logger := log.New()
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
+	require.NoError(t, db.UpdateTemporal(t.Context(), func(rwTx kv.TemporalRwTx) error {
+		domains, err := execctx.NewSharedDomains(t.Context(), rwTx, logger)
+		if err != nil {
+			return err
+		}
+		defer domains.Close()
+		acc := accounts.NewAccount()
+		acc.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
+		putter := domains.AsPutDel(rwTx)
+		if err := putter.DomainPut(kv.CodeDomain, contract[:], code, 0, nil); err != nil {
+			return err
+		}
+		if err := putter.DomainPut(kv.AccountsDomain, contract[:], accounts.SerialiseV3(&acc), 0, nil); err != nil {
+			return err
+		}
+		// Prior execution of this block-end already wrote slot 0 = 1 at blockEndTxNum.
+		var slot common.Hash
+		slotKey := slices.Concat(contract[:], slot[:])
+		if err := putter.DomainPut(kv.StorageDomain, slotKey, []byte{1}, blockEndTxNum, nil); err != nil {
+			return err
+		}
+		return domains.Flush(t.Context(), rwTx)
+	}))
+
+	roTx, err := db.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer roTx.Rollback()
+
+	engine := &logEmittingFinalizeEngine{
+		Engine:   ethash.NewFaker(),
+		contract: accounts.InternAddress(contract),
+		calls:    1,
+	}
+	txTask := &TxTask{
+		TxNum:   blockEndTxNum,
+		TxIndex: 0,
+		Header: &types.Header{
+			Number:   *uint256.NewInt(1),
+			GasLimit: 10_000_000,
+		},
+		Config: chain.TestChainBerlinConfig,
+		Engine: engine,
+	}
+	result := &TxResult{Task: txTask}
+
+	rws := NewResultsQueue(1, 1)
+	_, err = rws.Drain(t.Context(), result)
+	require.NoError(t, err)
+
+	p := &historicalResultProcessor{}
+	cfg := &ExecArgs{ChainConfig: chain.TestChainBerlinConfig, Engine: engine}
+	consumer := TraceConsumerFunc(func(*BlockResult, *TxResult, kv.TemporalTx) error { return nil })
+
+	_, _, err = p.processResults(consumer, cfg, rws, txTask.TxNum, roTx, false, logger)
+	require.NoError(t, err)
+	require.NoError(t, result.Err)
+	require.Len(t, result.Logs, 1, "reward call must see empty pre-reward slot and emit a change log")
 }
 
 // A value call is charged at validation like a zero-value call: its run does not debit
@@ -442,6 +524,141 @@ func TestCreateReceiptBlobGasUsed(t *testing.T) {
 			if signedTx.Type() == types.BlobTxType {
 				require.NotZero(t, receipt.BlobGasUsed)
 			}
+		})
+	}
+}
+
+func TestResetBlockStartHashReader(t *testing.T) {
+	cfg := chain.TestChainBerlinConfig
+	oldHash := common.HexToHash("0x1")
+	want := common.HexToHash("0x2")
+	evm := vm.NewEVM(evmtypes.BlockContext{GetHash: func(uint64) (common.Hash, error) { return oldHash, nil }}, evmtypes.TxContext{}, nil, cfg, vm.Config{})
+	ibs := state.New(state.NewNoopReader())
+	defer ibs.Close()
+	task := &TxTask{TxIndex: -1, Header: &types.Header{Number: *uint256.NewInt(3)}, Config: cfg, EvmBlockContext: evmtypes.BlockContext{GetHash: func(uint64) (common.Hash, error) { return want, nil }}}
+	require.NoError(t, task.Reset(evm, ibs, nil))
+	got, err := evm.Context.GetHash(1)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+type historicalHashEngine struct {
+	rules.Engine
+	contract    accounts.Address
+	want        common.Hash
+	ignoreError bool
+}
+
+func (e *historicalHashEngine) check(syscall rules.SystemCall) error {
+	got, err := syscall(e.contract, nil)
+	if e.ignoreError {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if common.BytesToHash(got) != e.want {
+		return fmt.Errorf("wrong hash: %x", got)
+	}
+	return nil
+}
+
+func (e *historicalHashEngine) Initialize(cfg *chain.Config, reader rules.ChainHeaderReader, header *types.Header, ibs *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks) error {
+	return e.check(func(addr accounts.Address, data []byte) ([]byte, error) {
+		return syscall(addr, data, ibs, header, false)
+	})
+}
+
+func (e *historicalHashEngine) Finalize(cfg *chain.Config, header *types.Header, ibs *state.TransactionState, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, reader rules.ChainReader, syscall rules.SystemCall, skip bool, logger log.Logger) (types.FlatRequests, error) {
+	return nil, e.check(syscall)
+}
+
+func TestHistoricalSystemCallUsesLocalReader(t *testing.T) {
+	logger := log.New()
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
+	contract := common.HexToAddress("0x000000000000000000000000000000000000c0de")
+	code := []byte{byte(vm.PUSH1), 2, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.PUSH1), 0, byte(vm.MSTORE), byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN)}
+	ancestor := &types.Header{Number: *uint256.NewInt(1)}
+	parent := &types.Header{Number: *uint256.NewInt(2), ParentHash: ancestor.Hash()}
+	require.NoError(t, db.UpdateTemporal(t.Context(), func(tx kv.TemporalRwTx) error {
+		domains, err := execctx.NewSharedDomains(t.Context(), tx, logger)
+		if err != nil {
+			return err
+		}
+		defer domains.Close()
+		acc := accounts.NewAccount()
+		acc.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
+		putter := domains.AsPutDel(tx)
+		if err := putter.DomainPut(kv.CodeDomain, contract[:], code, 0, nil); err != nil {
+			return err
+		}
+		if err := putter.DomainPut(kv.AccountsDomain, contract[:], accounts.SerialiseV3(&acc), 0, nil); err != nil {
+			return err
+		}
+		if err := rawdb.WriteHeader(tx, parent); err != nil {
+			return err
+		}
+		return domains.Flush(t.Context(), tx)
+	}))
+	tx, err := db.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	engine := &historicalHashEngine{Engine: ethash.NewFaker(), contract: accounts.InternAddress(contract), want: ancestor.Hash()}
+	cfg := &ExecArgs{ChainConfig: chain.TestChainBerlinConfig, Engine: engine}
+	header := &types.Header{Number: *uint256.NewInt(3), ParentHash: parent.Hash(), GasLimit: 10_000_000}
+	for _, tc := range []struct {
+		name      string
+		index     int
+		nilEngine bool
+		missing   bool
+	}{
+		{"initialize", -1, false, false},
+		{"finalize", 0, false, false},
+		{"finalize_nil_task_engine", 0, true, false},
+		{"initialize_missing_ancestor", -1, false, true},
+		{"finalize_missing_ancestor", 0, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine.ignoreError = tc.missing
+			taskHeader := types.CopyHeader(header)
+			if tc.missing {
+				taskHeader.ParentHash = common.Hash{1}
+			}
+			task := &TxTask{
+				TxNum: 1, TxIndex: tc.index, Header: taskHeader, Config: cfg.ChainConfig, Engine: engine,
+				EvmBlockContext: evmtypes.BlockContext{BlockNumber: 3, GetHash: func(uint64) (common.Hash, error) { return common.Hash{}, errors.New("producer reader used") }},
+			}
+			if tc.nilEngine {
+				task.Engine = nil
+				task.EvmBlockContext.GetHash = func(uint64) (common.Hash, error) { return ancestor.Hash(), nil }
+			}
+			if tc.index == -1 {
+				worker := NewHistoricalTraceWorker(t.Context(), nil, nil, nil, false, cfg, logger)
+				worker.ResetTx(tx)
+				result := worker.RunTxTask(task)
+				if tc.missing {
+					require.ErrorContains(t, result.Err, "header 2")
+					return
+				}
+				require.NoError(t, result.Err)
+				return
+			}
+			result := &TxResult{Task: task}
+			queue := NewResultsQueue(1, 1)
+			_, err := queue.Drain(t.Context(), result)
+			require.NoError(t, err)
+			processor := &historicalResultProcessor{}
+			called := false
+			consumer := TraceConsumerFunc(func(*BlockResult, *TxResult, kv.TemporalTx) error { called = true; return nil })
+			require.NotPanics(t, func() { _, _, err = processor.processResults(consumer, cfg, queue, task.TxNum, tx, false, logger) })
+			if tc.missing {
+				require.ErrorContains(t, err, "header 2")
+				require.False(t, called)
+				require.False(t, processor.blockResult.Complete)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, result.Err)
 		})
 	}
 }

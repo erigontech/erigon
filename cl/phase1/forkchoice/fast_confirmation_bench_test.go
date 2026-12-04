@@ -38,7 +38,7 @@ func BenchmarkFastConfirmationMillionValidators(b *testing.B) {
 		binary.LittleEndian.PutUint64(roots[i][:], uint64(i+1))
 	}
 	justified := solid.Checkpoint{Root: roots[32], Epoch: 1}
-	view := &fcrView{slot: 64, slotsPerEpoch: 32, balanceIncrement: 1_000_000_000, head: roots[63], headBalances: balances, finalized: solid.Checkpoint{Root: roots[0]}, unrealized: justified, blocks: make(map[common.Hash]fcrBlock), committees: make(map[uint64][]uint64), votes: make([]fcrVote, count)}
+	view := &fcrView{slot: 64, slotsPerEpoch: 32, balanceIncrement: 1_000_000_000, head: roots[63], headBalances: balances, finalized: solid.Checkpoint{Root: roots[0]}, unrealized: justified, blocks: make(map[common.Hash]fcrBlock), committees: make(map[uint64][]uint32), votes: make([]fcrVote, count)}
 	for i := range roots {
 		block := fcrBlock{slot: uint64(i), valid: true, unrealized: justified, votingSource: justified}
 		if i > 0 {
@@ -51,7 +51,7 @@ func BenchmarkFastConfirmationMillionValidators(b *testing.B) {
 		balances.active[i] = true
 		view.votes[i] = fcrVote{root: roots[63], epoch: 1}
 		slot := uint64(i%32) + 32
-		view.committees[slot] = append(view.committees[slot], uint64(i))
+		view.committees[slot] = append(view.committees[slot], uint32(i))
 	}
 	rule := newFastConfirmation(view.finalized)
 	rule.confirmedRoot = roots[32]

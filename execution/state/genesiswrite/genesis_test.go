@@ -1249,6 +1249,54 @@ func TestGenesisConstructorReadsButDropsAllocStorage(t *testing.T) {
 	}
 }
 
+// An alloc entry with a constructor deploys over a fresh account, also when an earlier
+// constructor created that address and wrote its storage.
+func TestGenesisAllocConstructorReplacesEarlierStorage(t *testing.T) {
+	t.Parallel()
+	child := types.CreateAddress(allocA, 1)
+	require.Positive(t, bytes.Compare(child[:], allocA[:]), "the child must come after its creator in the alloc")
+	// PUSH6 initcode PUSH1 0 MSTORE, then CREATE(value 0, offset 26, size 6)
+	createChild := func(initcode []byte) []byte {
+		return append(append([]byte{0x65}, initcode...), 0x60, 0x00, 0x52, 0x60, 0x06, 0x60, 0x1a, 0x60, 0x00, 0xf0, 0x50)
+	}
+	// Returns the genesis root and the child's slots 0 and 1.
+	deploy := func(initcode, constructor []byte) (common.Hash, [2]uint64) {
+		alloc := types.GenesisAlloc{
+			allocA: {Balance: big.NewInt(5), Constructor: createChild(initcode)},
+			child:  {Constructor: constructor},
+		}
+		block, ibs, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: chain.AllProtocolChanges, Alloc: alloc})
+		require.NoError(t, err)
+		defer ibs.Close()
+		var slots [2]uint64
+		for i := range slots {
+			v, err := ibs.GetState(accounts.InternAddress(child), accounts.InternKey(common.BigToHash(big.NewInt(int64(i)))))
+			require.NoError(t, err)
+			slots[i] = v.Uint64()
+		}
+		return block.Root(), slots
+	}
+	storesSlot0 := []byte{0x60, 0x01, 0x60, 0x00, 0x55, 0x00}   // SSTORE(0, 1) STOP
+	storesNothing := []byte{0x60, 0x00, 0x60, 0x00, 0x55, 0x00} // SSTORE(0, 0) STOP
+	for name, tc := range map[string]struct {
+		constructor []byte
+		slots       [2]uint64
+	}{
+		"stops":                {[]byte{0x00}, [2]uint64{0, 0}},
+		"writes the same slot": {storesSlot0, [2]uint64{1, 0}},
+		"reads the slot":       {[]byte{0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x60, 0x01, 0x55, 0x00}, [2]uint64{0, 1}}, // SSTORE(1, SLOAD(0)+1) STOP
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			want, wantSlots := deploy(storesNothing, tc.constructor)
+			got, gotSlots := deploy(storesSlot0, tc.constructor)
+			require.Equal(t, tc.slots, wantSlots)
+			require.Equal(t, tc.slots, gotSlots)
+			require.Equal(t, want, got)
+		})
+	}
+}
+
 // Genesis finalizes without EIP-8246: every self-destruct deletes its account, after all
 // constructors ran, nested creations included. Accounts that did not self-destruct stay.
 func TestGenesisSelfDestructsFinalizeWithoutEIP8246(t *testing.T) {

@@ -57,7 +57,7 @@ type fcrView struct {
 	slot             uint64
 	slotsPerEpoch    uint64
 	balanceIncrement uint64
-	committees       map[uint64][]uint64
+	committees       map[uint64][]uint32
 	votes            []fcrVote
 	equivocating     []byte
 	blocks           map[common.Hash]fcrBlock
@@ -112,7 +112,7 @@ func (v *fcrView) rangeWeights(b *fcrBalances, start, end uint64) fcrRangeWeight
 			v.seen[index] = v.generation
 			balance := b.balances[index]
 			weights.total += balance
-			if isEquivocating(v.equivocating, index) {
+			if isEquivocating(v.equivocating, uint64(index)) {
 				weights.equivocating += balance
 				continue
 			}
@@ -140,12 +140,19 @@ func (v *fcrView) committeeWeight(b *fcrBalances, start, end uint64) uint64 {
 	return v.rangeWeights(b, start, end).total
 }
 
+func (v *fcrView) invalidFullNode(root common.Hash, status cltypes.PayloadStatus) bool {
+	return status == cltypes.PayloadStatusFull && v.blocks[root].fullPayloadInvalid
+}
+
 func (v *fcrView) attestationScores(b *fcrBalances) map[common.Hash]uint64 {
 	if cached, ok := v.scores[b]; ok {
 		return cached
 	}
 	scores := make(map[common.Hash]uint64)
 	for i, vote := range v.votes {
+		if v.invalidFullNode(vote.root, vote.status) {
+			continue
+		}
 		if i < len(b.balances) && b.active[i] && !b.slashed[i] && !isEquivocating(v.equivocating, uint64(i)) && vote.root != (common.Hash{}) {
 			scores[vote.root] += b.balances[i]
 		}
@@ -158,8 +165,13 @@ func (v *fcrView) attestationScores(b *fcrBalances) map[common.Hash]uint64 {
 		return cmp.Compare(v.blocks[b].slot, v.blocks[a].slot)
 	})
 	for _, root := range roots {
-		if parent := v.blocks[root].parent; parent != (common.Hash{}) {
-			scores[parent] += scores[root]
+		block := v.blocks[root]
+		if block.invalidPreGloasBlock {
+			delete(scores, root)
+			continue
+		}
+		if block.parent != (common.Hash{}) && !v.invalidFullNode(block.parent, block.parentStatus) {
+			scores[block.parent] += scores[root]
 		}
 	}
 	if v.scores != nil {
@@ -176,12 +188,14 @@ func fcrSaturatingSub(a, b uint64) uint64 {
 }
 
 type fcrBlock struct {
-	slot         uint64
-	parent       common.Hash
-	parentStatus cltypes.PayloadStatus
-	valid        bool
-	unrealized   solid.Checkpoint
-	votingSource solid.Checkpoint
+	slot                 uint64
+	parent               common.Hash
+	parentStatus         cltypes.PayloadStatus
+	fullPayloadInvalid   bool
+	invalidPreGloasBlock bool
+	valid                bool
+	unrealized           solid.Checkpoint
+	votingSource         solid.Checkpoint
 }
 
 func (v *fcrView) oneConfirmed(b *fcrBalances, root common.Hash) bool {

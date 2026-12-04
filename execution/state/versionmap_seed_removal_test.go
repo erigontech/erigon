@@ -1058,7 +1058,7 @@ func TestDropWriteAtARevivalKeepsTheRevivedAccount(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			x, reader, vm := seededRemovalOfPrefundedAccount(t)
-			readInTx2 := func(inc Incarnation) (*IntraBlockState, accounts.Account) {
+			readInTx2 := func(inc Incarnation) (*TransactionState, accounts.Account) {
 				ibs := NewWithVersionMap(reader, vm)
 				t.Cleanup(ibs.Close)
 				ibs.SetTxContext(1, 2)
@@ -1153,6 +1153,17 @@ func TestDropWritePutsBackTheListedBalanceNextToADerivedRemoval(t *testing.T) {
 	}
 }
 
+// reflush replaces a tx's run prev with its next run cur: it drops the cells that only prev
+// wrote and flushes cur.
+func reflush(vm *VersionMap, prev, cur *WriteSet, v Version) {
+	for h := range prev.AllHeaders() {
+		if !cur.Has(h) {
+			vm.DropWrite(h.Address, h.Path, h.Key, v)
+		}
+	}
+	vm.FlushWrites(cur, false)
+}
+
 // The access list seeds a removal of x at tx 3. A run of tx 3 writes a balance, the next creates
 // x with a zero balance, and tx 4 reads that x exists. The third run writes nothing, and the
 // final run removes x.
@@ -1165,14 +1176,6 @@ func TestExistenceReadIsStaleOnceADropPutsTheRemovalBack(t *testing.T) {
 	vm := NewVersionMap(types.BlockAccessList{{Address: x.Value(), BalanceChanges: []*types.BalanceChange{{Index: 4, Value: uint256.Int{}}}}})
 	vm.SeedAddresses()
 	require.NoError(t, vm.SeedEmptyRemovals(true, false, base))
-	rerun := func(prev, cur *WriteSet, v Version) {
-		for h := range prev.AllHeaders() {
-			if !cur.Has(h) {
-				vm.DropWrite(h.Address, h.Path, h.Key, v)
-			}
-		}
-		vm.FlushWrites(cur, false)
-	}
 	exists := func() (bool, ReadSet) {
 		ibs := NewWithVersionMap(base, vm)
 		t.Cleanup(ibs.Close)
@@ -1197,16 +1200,16 @@ func TestExistenceReadIsStaleOnceADropPutsTheRemovalBack(t *testing.T) {
 	require.NoError(t, creator.SetBalance(x, uint256.Int{}, tracing.BalanceChangeUnspecified))
 	run1, err := creator.FinalizedWrites(&chain.Rules{IsAmsterdam: true})
 	require.NoError(t, err)
-	rerun(run0, run1, Version{TxIndex: 3, Incarnation: 1})
+	reflush(vm, run0, run1, Version{TxIndex: 3, Incarnation: 1})
 	vm.MarkWritesValidated(run1, nil)
 	existed, reads := exists()
 	require.True(t, existed)
 
 	run2 := &WriteSet{}
-	rerun(run1, run2, Version{TxIndex: 3, Incarnation: 2})
+	reflush(vm, run1, run2, Version{TxIndex: 3, Incarnation: 2})
 	removal := &WriteSet{}
 	removal.SetEmptyRemoval(x, Version{TxIndex: 3, Incarnation: 3})
-	rerun(run2, removal, Version{TxIndex: 3, Incarnation: 3})
+	reflush(vm, run2, removal, Version{TxIndex: 3, Incarnation: 3})
 	vm.MarkWritesValidated(removal, nil)
 	vm.MarkWritesComplete(removal)
 	vm.SealUpTo(3)
@@ -1311,14 +1314,14 @@ func TestRepeatLoadsOfAnAccountCreatedByTheRemovingTx(t *testing.T) {
 	x, base, vm, _ := createAtTheSeededRemoval(t)
 	loads := []struct {
 		name string
-		load func(*IntraBlockState) (any, error)
+		load func(*TransactionState) (any, error)
 	}{
-		{"Exist", func(ibs *IntraBlockState) (any, error) { return ibs.Exist(x) }},
-		{"Empty", func(ibs *IntraBlockState) (any, error) { return ibs.Empty(x) }},
-		{"GetBalance", func(ibs *IntraBlockState) (any, error) { return ibs.GetBalance(x) }},
-		{"GetNonce", func(ibs *IntraBlockState) (any, error) { return ibs.GetNonce(x) }},
+		{"Exist", func(ibs *TransactionState) (any, error) { return ibs.Exist(x) }},
+		{"Empty", func(ibs *TransactionState) (any, error) { return ibs.Empty(x) }},
+		{"GetBalance", func(ibs *TransactionState) (any, error) { return ibs.GetBalance(x) }},
+		{"GetNonce", func(ibs *TransactionState) (any, error) { return ibs.GetNonce(x) }},
 	}
-	tx4 := func() *IntraBlockState {
+	tx4 := func() *TransactionState {
 		ibs := NewWithVersionMap(base, vm)
 		t.Cleanup(ibs.Close)
 		ibs.SetTxContext(1, 4)
@@ -1443,4 +1446,129 @@ func TestABalanceReadAtTheSeededDestructsVersionIsStaleOnceTheBalanceMoves(t *te
 	vm.MarkWritesValidated(final, nil)
 	require.Equal(t, VersionInvalid, vm.ValidateReadSet(4, reads, validateEqualVersion, false, ""))
 	require.Equal(t, VersionValid, vm.ValidateReadSet(4, readBalance(0), validateEqualVersion, false, ""))
+}
+
+func TestResolveBALAdoptedCode(t *testing.T) {
+	source := accounts.InternAddress(common.Address{19: 2})
+	target := common.Address{19: 1}
+	laterTarget := common.Address{19: 3}
+	code := accounts.NewCode([]byte{0x60, 1})
+	account := accounts.NewAccount()
+	account.CodeHash = code.Hash
+	prestate := &codeReader{addr: source, account: &account, code: code.Bytes}
+	emptyAccount := accounts.NewAccount()
+	for _, tc := range []struct {
+		name    string
+		base    StateReader
+		deposit uint32
+		hash    accounts.CodeHash
+		valid   bool
+	}{
+		{"prestate", prestate, 0, code.Hash, true},
+		{"earlier deposit", NewNoopReader(), 1, code.Hash, true},
+		{"same index", NewNoopReader(), 2, code.Hash, false},
+		{"later deposit", NewNoopReader(), 3, code.Hash, false},
+		{"unknown hash", NewNoopReader(), 0, code.Hash, false},
+		{"empty code hash", &codeReader{addr: source, account: &emptyAccount}, 0, accounts.EmptyCodeHash, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bal := types.BlockAccessList{
+				{Address: target, CodeChanges: []*types.CodeChange{{Index: 2, CodeHash: tc.hash}}},
+				{Address: source.Value()},
+				{Address: laterTarget, CodeChanges: []*types.CodeChange{{Index: 4, CodeHash: tc.hash}}},
+			}
+			if tc.deposit != 0 {
+				bal[1].CodeChanges = []*types.CodeChange{
+					{Index: tc.deposit, Bytecode: code.Bytes},
+					{Index: tc.deposit + 1},
+				}
+			}
+			vm := NewVersionMap(bal)
+			err := vm.SeedAdoptedCode(tc.base)
+			if !tc.valid {
+				require.ErrorIs(t, err, types.ErrInvalidBlockAccessList)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, vm.SeedAdoptedCode(tc.base))
+			addr := accounts.InternAddress(target)
+			_, _, ok := vm.ReadCode(addr, 1)
+			require.False(t, ok)
+			got, _, ok := vm.ReadCode(addr, 2)
+			require.True(t, ok)
+			require.Equal(t, code, got)
+			size, _, ok := vm.ReadCodeSize(addr, 2)
+			require.True(t, ok)
+			require.Equal(t, code.Len(), size)
+			got, _, ok = vm.ReadCode(accounts.InternAddress(laterTarget), 4)
+			require.True(t, ok)
+			require.Equal(t, code, got)
+
+			speculative := accounts.NewCode([]byte{0})
+			version := Version{TxIndex: 1}
+			vm.WriteCode(addr, version, speculative, false)
+			vm.WriteCodeHash(addr, version, speculative.Hash, false)
+			vm.WriteCodeSize(addr, version, speculative.Len(), false)
+			for _, path := range []AccountPath{CodePath, CodeHashPath, CodeSizePath} {
+				vm.DropWrite(addr, path, accounts.NilKey, Version{TxIndex: 1, Incarnation: 1})
+			}
+			restored, res, ok := vm.ReadCode(addr, 2)
+			require.True(t, ok)
+			require.Equal(t, MVReadResultDone, res.Status())
+			require.Equal(t, code, restored)
+			hash, res, ok := vm.ReadCodeHash(addr, 2)
+			require.True(t, ok)
+			require.Equal(t, MVReadResultDone, res.Status())
+			require.Equal(t, code.Hash, hash)
+			size, res, ok = vm.ReadCodeSize(addr, 2)
+			require.True(t, ok)
+			require.Equal(t, MVReadResultDone, res.Status())
+			require.Equal(t, code.Len(), size)
+		})
+	}
+}
+
+func TestSeedAdoptedCodeResolvesEveryHash(t *testing.T) {
+	first, second := accounts.NewCode([]byte{0x60, 1}), accounts.NewCode([]byte{0x60, 2})
+	firstAdopter, secondAdopter := common.Address{19: 3}, common.Address{19: 4}
+	vm := NewVersionMap(types.BlockAccessList{
+		{Address: common.Address{19: 1}, CodeChanges: []*types.CodeChange{{Index: 1, Bytecode: first.Bytes}}},
+		{Address: common.Address{19: 2}, CodeChanges: []*types.CodeChange{{Index: 3, Bytecode: second.Bytes}}},
+		{Address: firstAdopter, CodeChanges: []*types.CodeChange{{Index: 2, CodeHash: first.Hash}}},
+		{Address: secondAdopter, CodeChanges: []*types.CodeChange{{Index: 4, CodeHash: second.Hash}}},
+	})
+	require.NoError(t, vm.SeedAdoptedCode(NewNoopReader()))
+	for addr, want := range map[common.Address]accounts.Code{firstAdopter: first, secondAdopter: second} {
+		got, _, ok := vm.ReadCode(accounts.InternAddress(addr), 4)
+		require.True(t, ok)
+		require.Equal(t, want, got)
+	}
+}
+
+func TestSeedAdoptedCodeOwnsPreBlockBytes(t *testing.T) {
+	source, adopter := common.Address{1}, common.Address{2}
+	raw := []byte{0x60, 1}
+	account := accounts.NewAccount()
+	account.CodeHash = accounts.NewCode(raw).Hash
+	reader := &codeReader{addr: accounts.InternAddress(source), account: &account, code: raw}
+	vm := NewVersionMap(types.BlockAccessList{
+		{Address: source},
+		{Address: adopter, CodeChanges: []*types.CodeChange{{Index: 1, CodeHash: account.CodeHash}}},
+	})
+	require.NoError(t, vm.SeedAdoptedCode(reader))
+
+	clear(raw) // The reader can reuse its buffer once the read transaction closes.
+	got, _, ok := vm.ReadCode(accounts.InternAddress(adopter), 1)
+	require.True(t, ok)
+	require.Equal(t, []byte{0x60, 1}, got.Bytes)
+}
+
+func TestSeedAdoptedCodeUsesEarliestAdoption(t *testing.T) {
+	code := accounts.NewCode([]byte{0x60, 1})
+	vm := NewVersionMap(types.BlockAccessList{
+		{Address: common.Address{19: 1}, CodeChanges: []*types.CodeChange{{Index: 3, CodeHash: code.Hash}}},
+		{Address: common.Address{19: 2}, CodeChanges: []*types.CodeChange{{Index: 2, Bytecode: code.Bytes}}},
+		{Address: common.Address{19: 3}, CodeChanges: []*types.CodeChange{{Index: 1, CodeHash: code.Hash}}},
+	})
+	require.ErrorIs(t, vm.SeedAdoptedCode(NewNoopReader()), types.ErrInvalidBlockAccessList)
 }

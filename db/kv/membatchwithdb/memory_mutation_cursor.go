@@ -70,10 +70,8 @@ func (m *memoryMutationCursor) isTableCleared() bool {
 }
 
 func (m *memoryMutationCursor) isEntryDeleted(key []byte, value []byte) bool {
-	if m.pureDupSort {
-		return m.tableDeletions().isDupDeleted(key, value)
-	}
-	return m.tableDeletions().isEntryDeleted(key)
+	d := m.tableDeletions()
+	return d.isEntryDeleted(key) || m.pureDupSort && d.isDupDeleted(key, value)
 }
 
 // First move cursor to first position and return key and value accordingly.
@@ -319,13 +317,11 @@ func (m *memoryMutationCursor) DeleteCurrent() error {
 	if !m.pureDupSort {
 		return m.mutation.Delete(m.table, m.currentPair.key)
 	}
-	m.mutation.deleteDup(m.table, m.currentPair.key, m.currentPair.value)
-	return nil
+	return m.mutation.deleteDup(m.table, m.currentPair.key, m.currentPair.value)
 }
 
 func (m *memoryMutationCursor) DeleteExact(k, v []byte) error {
-	m.mutation.deleteDup(m.table, k, v)
-	return nil
+	return m.mutation.deleteDup(m.table, k, v)
 }
 
 func (m *memoryMutationCursor) DeleteCurrentDuplicates() error {
