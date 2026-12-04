@@ -676,14 +676,6 @@ func (g *GossipManager) goCheckForkAndResubscribe(ctx context.Context) {
 			}(oldForkDigest)
 			forkDigest = upcomingForkDigest
 		}
-		currentForkDigest, err := g.ethClock.CurrentForkDigest()
-		if err != nil {
-			log.Warn("[GossipManager] failed to get current fork digest", "err", err)
-			continue
-		}
-		if upcomingForkDigest == currentForkDigest {
-			continue
-		}
 		if err := g.subscribeUpcomingTopics(upcomingForkDigest); err != nil {
 			log.Warn("[GossipManager] failed to subscribe upcoming topics", "err", err)
 		}
