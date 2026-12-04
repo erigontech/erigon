@@ -17,7 +17,7 @@
 package stateless
 
 import (
-	"errors"
+	"encoding/binary"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -100,7 +100,7 @@ func TestDeleteNeedsSibling(t *testing.T) {
 			ws, err := newWitnessState(tc.nodes, nil, tr.Hash())
 			require.NoError(t, err)
 			require.NoError(t, ws.DeleteAccount(accounts.InternAddress(alice), nil))
-			root, err := ws.apply(ws.t, ws.t)
+			root, err := ws.root()
 			require.ErrorIs(t, err, tc.err)
 			if tc.err == nil {
 				require.Equal(t, want, root)
@@ -133,7 +133,7 @@ func TestDeleteNeedsSibling(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, ws.UpdateAccountData(addr, nil, acc))
 			require.NoError(t, ws.WriteAccountStorage(addr, 0, accounts.InternKey(slot1), *uint256.NewInt(1), uint256.Int{}))
-			root, err := ws.apply(ws.t, ws.t)
+			root, err := ws.root()
 			require.ErrorIs(t, err, tc.err)
 			if tc.err == nil {
 				require.Equal(t, want, root)
@@ -146,7 +146,6 @@ func TestDeleteNeedsSibling(t *testing.T) {
 // wrote storage starts without it.
 func TestCreationClearsStorage(t *testing.T) {
 	tr := stateTrie([]common.Address{alice}, map[common.Address][]common.Hash{alice: {slot1}})
-	aliceHash := crypto.Keccak256Hash(alice[:])
 	ws, err := newWitnessState(proofNodes(t, tr, true, slotKey(alice, slot1), slotKey(alice, slot2)), nil, tr.Hash())
 	require.NoError(t, err)
 	writeSlot(t, ws, slot2, 7)
@@ -159,11 +158,9 @@ func TestCreationClearsStorage(t *testing.T) {
 		require.False(t, ok)
 		require.True(t, v.IsZero())
 	}
-	want := trie.New(common.Hash{})
-	want.UpdateAccount(aliceHash[:], eoa())
-	root, err := ws.apply(ws.t, ws.t)
+	root, err := ws.root()
 	require.NoError(t, err)
-	require.Equal(t, want.Hash(), root)
+	require.Equal(t, stateTrie([]common.Address{alice}, nil).Hash(), root)
 }
 
 // TestDeletionClearsStorage: an account deleted and given value again
@@ -184,7 +181,7 @@ func TestDeletionClearsStorage(t *testing.T) {
 	require.True(t, v.IsZero())
 	want := trie.New(common.Hash{})
 	want.UpdateAccount(aliceHash[:], &funded)
-	root, err := ws.apply(ws.t, ws.t)
+	root, err := ws.root()
 	require.NoError(t, err)
 	require.Equal(t, want.Hash(), root)
 }
@@ -279,7 +276,7 @@ func TestPendingRootCollapsesOntoAnExtensionChild(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, pre, cleared)
 	require.Same(t, prefix, ws.prefix)
-	root, err := ws.apply(ws.t, ws.t)
+	root, err := ws.root()
 	require.NoError(t, err)
 	require.Equal(t, pre, root)
 
@@ -301,11 +298,11 @@ func TestPendingRootMatchesTheWitness(t *testing.T) {
 		rnd := rand.New(rand.NewPCG(seed, 0))
 		addrs := make([]common.Address, 12)
 		for i := range addrs {
-			addrs[i] = common.BytesToAddress(binaryLE(rnd.Uint64()))
+			addrs[i] = common.BytesToAddress(binary.LittleEndian.AppendUint64(nil, rnd.Uint64()))
 		}
 		pool := make([]common.Hash, 8)
 		for i := range pool {
-			pool[i] = common.BytesToHash(binaryLE(rnd.Uint64()))
+			pool[i] = common.BytesToHash(binary.LittleEndian.AppendUint64(nil, rnd.Uint64()))
 		}
 		existing := addrs[:8]
 		slots := map[common.Address][]common.Hash{}
@@ -331,7 +328,8 @@ func TestPendingRootMatchesTheWitness(t *testing.T) {
 		ws, err := newWitnessState(nodes, nil, pre)
 		require.NoError(t, err)
 		var writes []func(*witnessState) error
-		for prefix := range 6 {
+		const prefixes = 6
+		for prefix := range prefixes {
 			for range 1 + rnd.IntN(6) {
 				addr := accounts.InternAddress(addrs[rnd.IntN(len(addrs))])
 				acc, err := ws.ReadAccountData(addr)
@@ -384,38 +382,26 @@ func TestPendingRootMatchesTheWitness(t *testing.T) {
 				require.NoError(t, write(ws))
 				writes = append(writes, write)
 			}
+			// The last is the block's root.
 			got, gotErr := ws.pendingRoot()
+			if prefix == prefixes-1 {
+				got, gotErr = ws.root()
+			}
 			fresh, err := newWitnessState(nodes, nil, pre)
 			require.NoError(t, err)
 			for _, write := range writes {
 				require.NoError(t, write(fresh))
 			}
-			want, wantErr := fresh.apply(fresh.t, fresh.t)
-			require.Equal(t, wantErr != nil, gotErr != nil, "seed %d prefix %d: %v, %v", seed, prefix, gotErr, wantErr)
+			want, wantErr := fresh.root()
 			if wantErr != nil {
-				require.True(t, errors.Is(gotErr, ErrIncompleteWitness) && errors.Is(wantErr, ErrIncompleteWitness), "seed %d prefix %d: %v, %v", seed, prefix, gotErr, wantErr)
+				require.ErrorIs(t, wantErr, ErrIncompleteWitness, "seed %d prefix %d", seed, prefix)
+				require.ErrorIs(t, gotErr, ErrIncompleteWitness, "seed %d prefix %d", seed, prefix)
 				continue
 			}
+			require.NoError(t, gotErr, "seed %d prefix %d", seed, prefix)
 			require.Equal(t, want, got, "seed %d prefix %d", seed, prefix)
 		}
-		fresh, err := newWitnessState(nodes, nil, pre)
-		require.NoError(t, err)
-		for _, write := range writes {
-			require.NoError(t, write(fresh))
-		}
-		want, wantErr := fresh.apply(fresh.t, fresh.t)
-		got, gotErr := ws.root()
-		require.Equal(t, wantErr != nil, gotErr != nil, "seed %d: %v, %v", seed, gotErr, wantErr)
-		require.Equal(t, want, got, "seed %d", seed)
 	}
-}
-
-func binaryLE(v uint64) []byte {
-	b := make([]byte, 8)
-	for i := range b {
-		b[i] = byte(v >> (8 * i))
-	}
-	return b
 }
 
 // TestApplyInsertsBeforeDeleting: a slot deleted beside a sibling the
@@ -444,7 +430,7 @@ func TestApplyInsertsBeforeDeleting(t *testing.T) {
 		require.NoError(t, err)
 		writeSlot(t, ws, b, 0)
 		writeSlot(t, ws, c, 7)
-		_, err = ws.apply(ws.t, ws.t)
+		_, err = ws.root()
 		require.NoError(t, err)
 	}
 }
