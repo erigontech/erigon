@@ -384,7 +384,8 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 		}
 	}
 
-	// Archive mode reads stored columns here, so it runs after every IGNORE and REJECT check.
+	// Archive mode reads stored columns here, so it runs after every other IGNORE and REJECT check. Only the seen claim
+	// comes later, so that a failed lookup does not mark the sidecar as seen.
 	store, err := s.shouldStore(blockHeader.Slot, blockRoot, msg.Index)
 	if err != nil {
 		return err

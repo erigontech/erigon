@@ -225,8 +225,10 @@ func TestAttesterSlashingsFromOnePeerAreLimited(t *testing.T) {
 	}).AnyTimes()
 	registerMockServices(t, gm, m)
 
-	for i := range ignoredBeforeRealMessage {
-		_ = gm.Publish(t.Context(), clgossip.TopicNameAttesterSlashing, fmt.Appendf(nil, "slashing-%d", i))
+	const burst = 8
+	for i := range burst {
+		require.NoError(t, gm.Publish(t.Context(), clgossip.TopicNameAttesterSlashing, fmt.Appendf(nil, "slashing-%d", i)))
 	}
-	require.Less(t, processed, ignoredBeforeRealMessage)
+	require.EqualError(t, gm.Publish(t.Context(), clgossip.TopicNameAttesterSlashing, []byte("over-burst")), pubsub.RejectValidationIgnored)
+	require.Equal(t, burst, processed)
 }
