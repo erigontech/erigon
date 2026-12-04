@@ -2322,62 +2322,53 @@ func TestDomain_PruneDropsWholeSteps(t *testing.T) {
 	t.Parallel()
 
 	const stepSize, keyCount = uint64(16), 40
-	for _, largeValues := range []bool{false, true} {
-		t.Run(fmt.Sprintf("largeValues=%t", largeValues), func(t *testing.T) {
-			t.Parallel()
-			cfg := statecfg.Schema.AccountsDomain
-			if largeValues {
-				cfg = statecfg.Schema.CodeDomain
-			}
-			db, d := testDbAndDomainOfStep(t, cfg, stepSize)
-			rwTx := mdbxtest.BeginRw(t, db)
-			dt := d.beginForTests()
-			defer dt.Close()
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize)
+	rwTx := mdbxtest.BeginRw(t, db)
+	dt := d.beginForTests()
+	defer dt.Close()
 
-			key := func(i int) []byte { return binary.BigEndian.AppendUint64(nil, uint64(i)) }
-			w := dt.NewWriter(db)
-			defer w.Close()
-			for step := range uint64(4) {
-				for i := range keyCount {
-					require.NoError(t, w.PutWithPrev(key(i), []byte{byte(step)}, step*stepSize, nil))
-				}
-			}
-			require.NoError(t, w.Flush(t.Context(), rwTx))
-			requireRows := func(want int) {
-				t.Helper()
-				n, err := rwTx.Count(d.ValuesTable)
-				require.NoError(t, err)
-				require.EqualValues(t, want, n)
-			}
-			requireRows(4 * keyCount)
+	key := func(i int) []byte { return binary.BigEndian.AppendUint64(nil, uint64(i)) }
+	w := dt.NewWriter(db)
+	defer w.Close()
+	for step := range uint64(4) {
+		for i := range keyCount {
+			require.NoError(t, w.PutWithPrev(key(i), []byte{byte(step)}, step*stepSize, nil))
+		}
+	}
+	require.NoError(t, w.Flush(t.Context(), rwTx))
+	requireRows := func(want int) {
+		t.Helper()
+		n, err := rwTx.Count(d.ValuesTable)
+		require.NoError(t, err)
+		require.EqualValues(t, want, n)
+	}
+	requireRows(4 * keyCount)
 
-			logEvery := time.NewTicker(time.Hour)
-			defer logEvery.Stop()
-			canceled, cancel := context.WithCancel(t.Context())
-			cancel()
-			stat, err := dt.prune(canceled, rwTx, 0, 0, 2*stepSize, math.MaxUint64, logEvery)
-			require.NoError(t, err)
-			require.Equal(t, prune.InProgress, stat.Progress)
-			requireRows(4 * keyCount)
+	logEvery := time.NewTicker(time.Hour)
+	defer logEvery.Stop()
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	stat, err := dt.prune(canceled, rwTx, 0, 0, 2*stepSize, math.MaxUint64, logEvery)
+	require.NoError(t, err)
+	require.Equal(t, prune.InProgress, stat.Progress)
+	requireRows(4 * keyCount)
 
-			stat, err = dt.prune(t.Context(), rwTx, 0, 0, 2*stepSize, math.MaxUint64, logEvery)
-			require.NoError(t, err)
-			require.Equal(t, prune.Done, stat.Progress)
-			require.EqualValues(t, 2*keyCount, stat.Values)
-			require.Equal(t, [2]kv.Step{0, 1}, [2]kv.Step{stat.MinStep, stat.MaxStep})
-			requireRows(2 * keyCount)
+	stat, err = dt.prune(t.Context(), rwTx, 0, 0, 2*stepSize, math.MaxUint64, logEvery)
+	require.NoError(t, err)
+	require.Equal(t, prune.Done, stat.Progress)
+	require.EqualValues(t, 2*keyCount, stat.Values)
+	require.Equal(t, [2]kv.Step{0, 1}, [2]kv.Step{stat.MinStep, stat.MaxStep})
+	requireRows(2 * keyCount)
 
-			stat, err = dt.prune(t.Context(), rwTx, 3, 3*stepSize, 4*stepSize, math.MaxUint64, logEvery)
-			require.NoError(t, err)
-			require.EqualValues(t, keyCount, stat.Values)
-			for i := range keyCount {
-				v, step, ok, err := dt.GetLatest(key(i), rwTx)
-				require.NoError(t, err)
-				require.True(t, ok)
-				require.Equal(t, kv.Step(2), step)
-				require.Equal(t, []byte{2}, v)
-			}
-		})
+	stat, err = dt.prune(t.Context(), rwTx, 3, 3*stepSize, 4*stepSize, math.MaxUint64, logEvery)
+	require.NoError(t, err)
+	require.EqualValues(t, keyCount, stat.Values)
+	for i := range keyCount {
+		v, step, ok, err := dt.GetLatest(key(i), rwTx)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, kv.Step(2), step)
+		require.Equal(t, []byte{2}, v)
 	}
 }
 
@@ -3452,68 +3443,55 @@ func TestDomain_DeletedKeyNotResurrectedByFiles(t *testing.T) {
 
 	t.Parallel()
 
-	// Cover both DupSort (LargeValues=false) and non-DupSort (LargeValues=true) paths.
-	for _, tc := range []struct {
-		name      string
-		domainCfg statecfg.DomainCfg
-	}{
-		{"DupSort", statecfg.Schema.AccountsDomain},
-		{"LargeValues", statecfg.Schema.CodeDomain},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
+	ctx := t.Context()
+	require := require.New(t)
 
-			db, d := testDbAndDomainOfStep(t, tc.domainCfg, 16)
-			ctx := t.Context()
-			require := require.New(t)
+	tx, err := db.BeginRw(ctx)
+	require.NoError(err)
+	defer tx.Rollback()
 
-			tx, err := db.BeginRw(ctx)
-			require.NoError(err)
-			defer tx.Rollback()
+	domainRoTx := d.beginForTests()
+	defer domainRoTx.Close()
+	writer := domainRoTx.NewWriter(db)
+	defer writer.Close()
 
-			domainRoTx := d.beginForTests()
-			defer domainRoTx.Close()
-			writer := domainRoTx.NewWriter(db)
-			defer writer.Close()
+	key := []byte("key1")
+	value := []byte("value1")
 
-			key := []byte("key1")
-			value := []byte("value1")
+	// Step 0 (txNum 2): write key1=value1
+	err = writer.PutWithPrev(key, value, 2, nil)
+	require.NoError(err)
 
-			// Step 0 (txNum 2): write key1=value1
-			err = writer.PutWithPrev(key, value, 2, nil)
-			require.NoError(err)
+	// Step 1 (txNum 18): delete key1
+	err = writer.DeleteWithPrev(key, 18, value)
+	require.NoError(err)
 
-			// Step 1 (txNum 18): delete key1
-			err = writer.DeleteWithPrev(key, 18, value)
-			require.NoError(err)
+	err = writer.Flush(ctx, tx)
+	require.NoError(err)
+	domainRoTx.Close()
 
-			err = writer.Flush(ctx, tx)
-			require.NoError(err)
-			domainRoTx.Close()
+	// Build files covering steps 0 and 1 without pruning DB entries.
+	// After this, files.EndTxNum() = 32 so the step-age guard considers
+	// step 1 "already covered by files" and would discard the deletion entry.
+	require.NoError(d.collateBuildIntegrate(ctx, 0, tx, background.NewProgressSet()))
+	require.NoError(d.collateBuildIntegrate(ctx, 1, tx, background.NewProgressSet()))
 
-			// Build files covering steps 0 and 1 without pruning DB entries.
-			// After this, files.EndTxNum() = 32 so the step-age guard considers
-			// step 1 "already covered by files" and would discard the deletion entry.
-			require.NoError(d.collateBuildIntegrate(ctx, 0, tx, background.NewProgressSet()))
-			require.NoError(d.collateBuildIntegrate(ctx, 1, tx, background.NewProgressSet()))
+	require.NoError(tx.Commit())
 
-			require.NoError(tx.Commit())
+	roTx := beginRo(t, db)
 
-			roTx := beginRo(t, db)
+	domainRoTx = d.beginForTests()
+	defer domainRoTx.Close()
 
-			domainRoTx = d.beginForTests()
-			defer domainRoTx.Close()
-
-			v, _, found, err := domainRoTx.GetLatest(key, roTx)
-			require.NoError(err)
-			// The key was deleted at step 1. The deletion entry in DB must be
-			// authoritative even though step 1 is covered by frozen files.
-			// Without the fix, getLatestFromDb discards the deletion entry and
-			// getLatestFromFiles returns stale "value1" from the step 0 file.
-			require.True(found, "deletion entry should be found in DB")
-			require.Empty(v, "deleted key should have empty value, got %q", v)
-		})
-	}
+	v, _, found, err := domainRoTx.GetLatest(key, roTx)
+	require.NoError(err)
+	// The key was deleted at step 1. The deletion entry in DB must be
+	// authoritative even though step 1 is covered by frozen files.
+	// Without the fix, getLatestFromDb discards the deletion entry and
+	// getLatestFromFiles returns stale "value1" from the step 0 file.
+	require.True(found, "deletion entry should be found in DB")
+	require.Empty(v, "deleted key should have empty value, got %q", v)
 }
 
 // TestDomain_UnwindRestoresDeletionMarker is a regression test for the bug
@@ -3528,99 +3506,86 @@ func TestDomain_UnwindRestoresDeletionMarker(t *testing.T) {
 
 	t.Parallel()
 
-	// Cover both DupSort (LargeValues=false) and non-DupSort (LargeValues=true) paths.
-	for _, tc := range []struct {
-		name      string
-		domainCfg statecfg.DomainCfg
-	}{
-		{"DupSort", statecfg.Schema.AccountsDomain},
-		{"LargeValues", statecfg.Schema.CodeDomain},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
+	ctx := t.Context()
+	require := require.New(t)
 
-			db, d := testDbAndDomainOfStep(t, tc.domainCfg, 16)
-			ctx := t.Context()
-			require := require.New(t)
+	// Phase 1: Write key1=value1 in step 0, then delete and re-write it in
+	// step 1, recording diffs. Step 0 gets filed; the unwind target stays
+	// above the file boundary, as production unwinds always do.
+	tx, err := db.BeginRw(ctx)
+	require.NoError(err)
+	defer tx.Rollback()
 
-			// Phase 1: Write key1=value1 in step 0, then delete and re-write it in
-			// step 1, recording diffs. Step 0 gets filed; the unwind target stays
-			// above the file boundary, as production unwinds always do.
-			tx, err := db.BeginRw(ctx)
-			require.NoError(err)
-			defer tx.Rollback()
+	domainRoTx := d.beginForTests()
+	defer domainRoTx.Close()
+	writer := domainRoTx.NewWriter(db)
+	defer writer.Close()
 
-			domainRoTx := d.beginForTests()
-			defer domainRoTx.Close()
-			writer := domainRoTx.NewWriter(db)
-			defer writer.Close()
+	key := []byte("key1")
+	value1 := []byte("value1")
+	value2 := []byte("value2")
 
-			key := []byte("key1")
-			value1 := []byte("value1")
-			value2 := []byte("value2")
+	// txNum 0 (step 0): write key1=value1 (new key, prev=nil)
+	writer.diff = &kv.DomainDiff{}
+	err = writer.PutWithPrev(key, value1, 0, nil)
+	require.NoError(err)
 
-			// txNum 0 (step 0): write key1=value1 (new key, prev=nil)
-			writer.diff = &kv.DomainDiff{}
-			err = writer.PutWithPrev(key, value1, 0, nil)
-			require.NoError(err)
+	// txNum 17 (step 1): delete key1 (prev=value1)
+	writer.diff = &kv.DomainDiff{}
+	err = writer.DeleteWithPrev(key, 17, value1)
+	require.NoError(err)
 
-			// txNum 17 (step 1): delete key1 (prev=value1)
-			writer.diff = &kv.DomainDiff{}
-			err = writer.DeleteWithPrev(key, 17, value1)
-			require.NoError(err)
+	// txNum 18 (step 1): re-write key1=value2 (prev=nil, key was deleted)
+	// Only this diff is needed for the unwind — it captures the previous
+	// state (deleted → Value=[]byte{}) that unwind must restore.
+	writer.diff = &kv.DomainDiff{}
+	err = writer.PutWithPrev(key, value2, 18, nil)
+	require.NoError(err)
+	txNum18Diff := writer.diff.GetDiffSet()
 
-			// txNum 18 (step 1): re-write key1=value2 (prev=nil, key was deleted)
-			// Only this diff is needed for the unwind — it captures the previous
-			// state (deleted → Value=[]byte{}) that unwind must restore.
-			writer.diff = &kv.DomainDiff{}
-			err = writer.PutWithPrev(key, value2, 18, nil)
-			require.NoError(err)
-			txNum18Diff := writer.diff.GetDiffSet()
+	// Verify the nil-vs-empty distinction survives serialization round-trip.
+	// Production diffs go through SerializeDiffSet/DeserializeDiffSet when
+	// stored in ChangeSets3; this ensures the []byte{} tombstone is preserved.
+	txNum18Diff = changeset.DeserializeDiffSet(changeset.SerializeDiffSet(txNum18Diff, nil))
 
-			// Verify the nil-vs-empty distinction survives serialization round-trip.
-			// Production diffs go through SerializeDiffSet/DeserializeDiffSet when
-			// stored in ChangeSets3; this ensures the []byte{} tombstone is preserved.
-			txNum18Diff = changeset.DeserializeDiffSet(changeset.SerializeDiffSet(txNum18Diff, nil))
+	err = writer.Flush(ctx, tx)
+	require.NoError(err)
+	domainRoTx.Close()
 
-			err = writer.Flush(ctx, tx)
-			require.NoError(err)
-			domainRoTx.Close()
+	// Phase 2: Build files for step 0. The file will contain key1=value1.
+	require.NoError(d.collateBuildIntegrate(ctx, 0, tx, background.NewProgressSet()))
+	require.NoError(tx.Commit())
 
-			// Phase 2: Build files for step 0. The file will contain key1=value1.
-			require.NoError(d.collateBuildIntegrate(ctx, 0, tx, background.NewProgressSet()))
-			require.NoError(tx.Commit())
+	// Phase 3: Unwind to revert txNum 18 (keep txNums 0..17).
+	tx, err = db.BeginRw(ctx)
+	require.NoError(err)
+	defer tx.Rollback()
 
-			// Phase 3: Unwind to revert txNum 18 (keep txNums 0..17).
-			tx, err = db.BeginRw(ctx)
-			require.NoError(err)
-			defer tx.Rollback()
+	domainRoTx = d.beginForTests()
+	defer domainRoTx.Close()
 
-			domainRoTx = d.beginForTests()
-			defer domainRoTx.Close()
+	// diff for txNum 18: prev was empty (key was deleted) → Value=[]byte{}
+	err = domainRoTx.unwind(ctx, tx, 18, txNum18Diff, nil)
+	require.NoError(err)
+	domainRoTx.Close()
+	require.NoError(tx.Commit())
 
-			// diff for txNum 18: prev was empty (key was deleted) → Value=[]byte{}
-			err = domainRoTx.unwind(ctx, tx, 18, txNum18Diff, nil)
-			require.NoError(err)
-			domainRoTx.Close()
-			require.NoError(tx.Commit())
+	// Phase 4: Verify GetLatest returns empty (deletion marker restored).
+	roTx := beginRo(t, db)
 
-			// Phase 4: Verify GetLatest returns empty (deletion marker restored).
-			roTx := beginRo(t, db)
+	domainRoTx = d.beginForTests()
+	defer domainRoTx.Close()
 
-			domainRoTx = d.beginForTests()
-			defer domainRoTx.Close()
-
-			v, _, found, err := domainRoTx.GetLatest(key, roTx)
-			require.NoError(err)
-			// After unwinding txNum 18, the state should reflect txNums 0..17.
-			// At txNum 17, key1 was deleted. The unwind must restore the deletion
-			// marker (empty tombstone) in DB. Without the fix, `if len(value) > 0`
-			// skips restoring the empty tombstone, and getLatestFromFiles returns
-			// stale "value1" from the step 0 file.
-			require.True(found, "deletion marker should be found after unwind")
-			require.Empty(v, "deleted key should have empty value after unwind, got %q", v)
-		})
-	}
+	v, _, found, err := domainRoTx.GetLatest(key, roTx)
+	require.NoError(err)
+	// After unwinding txNum 18, the state should reflect txNums 0..17.
+	// At txNum 17, key1 was deleted. The unwind must restore the deletion
+	// marker (empty tombstone) in DB. Without the fix, `if len(value) > 0`
+	// skips restoring the empty tombstone, and getLatestFromFiles returns
+	// stale "value1" from the step 0 file.
+	require.True(found, "deletion marker should be found after unwind")
+	require.Empty(v, "deleted key should have empty value after unwind, got %q", v)
 }
 
 func TestDomain_GetLatestValSize(t *testing.T) {

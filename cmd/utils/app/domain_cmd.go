@@ -103,9 +103,6 @@ func domainStat(ctx context.Context, cliCtx *cli.Command) error {
 	}
 
 	fmt.Printf("Domain statistics:\n\n")
-	if domainCfg.LargeValues {
-		fmt.Println("LARGE VALUES")
-	}
 	fmt.Printf("Step range: %d-%d\n", stats.minStep, stats.maxStep)
 	fmt.Printf("Key size range: %d-%d byte(s)\n", stats.minKeySize, stats.maxKeySize)
 	fmt.Printf("Value size range: %d-%d byte(s)\n", stats.minValueSize, stats.maxValueSize)

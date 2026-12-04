@@ -766,6 +766,10 @@ func (sd *SharedDomains) AsPutDelWithDiff(tx kv.TemporalTx, diff *kv.DomainDiff)
 	return &commitmentDiffPutDel{temporalPutDel{sd, tx}, diff}
 }
 
+type LatestInDBWalker interface {
+	WalkLatestInDB(domain kv.Domain, from, to []byte, roTx kv.Tx, visit func(k, v []byte) bool) error
+}
+
 // commitmentDiffSwapper must be implemented by every mem batch behind
 // SharedDomains: the only alternative is redirecting all domain writers,
 // which is unsafe now that DomainPut takes no lock.
@@ -1293,9 +1297,7 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 		if ttx, ok := tx.(kv.TemporalTx); ok {
 			provider := func(contractHash []byte, budget int) map[string][]byte {
 				m := map[string][]byte{}
-				walker, ok := ttx.AggTx().(interface {
-					WalkLatestInDB(domain kv.Domain, from, to []byte, roTx kv.Tx, visit func(k, v []byte) bool) error
-				})
+				walker, ok := ttx.AggTx().(LatestInDBWalker)
 				if !ok {
 					return m
 				}
