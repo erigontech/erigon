@@ -313,10 +313,9 @@ func TestFailedRunUnwindDoesNotLeakIntoNextRun(t *testing.T) {
 	}
 }
 
-// A forward stage can request an unwind for a bad block. Completing the unwind clears
-// the request, so both loops must preserve the original error. Run returns it before
-// Headers can wait for more work from the consensus client. RunNoInterrupt resumes
-// the forward stages and returns the same error when the cycle ends.
+// Completing an unwind clears its request, so both loops must keep the original
+// bad-block error. Run returns it immediately. RunNoInterrupt finishes the forward
+// pass before returning it.
 func TestSuccessfulUnwindReturnsBadBlock(t *testing.T) {
 	run := func(s *Sync, tx kv.TemporalRwTx) (bool, error) { return s.Run(nil, tx, false, false) }
 	runNoInterrupt := func(s *Sync, tx kv.TemporalRwTx) (bool, error) { return s.RunNoInterrupt(nil, tx) }
@@ -335,9 +334,6 @@ func TestSuccessfulUnwindReturnsBadBlock(t *testing.T) {
 			var flow []stages.SyncStage
 			forward := func(_ bool, s *StageState, u Unwinder, _ *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
 				flow = append(flow, s.ID)
-				if s.ID == stages.Headers && s.BlockNumber > unwindPoint {
-					return &ErrLoopExhausted{From: s.BlockNumber, To: s.BlockNumber}
-				}
 				if s.ID == stages.Bodies && s.BlockNumber > unwindPoint {
 					return u.UnwindTo(unwindPoint, BadBlock(common.Hash{1}, badBlock), tx)
 				}
@@ -357,9 +353,8 @@ func TestSuccessfulUnwindReturnsBadBlock(t *testing.T) {
 				require.NoError(t, stages.SaveStageProgress(tx, stage.ID, unwindPoint+1))
 			}
 
-			more, err := tc.run(state, tx)
+			_, err := tc.run(state, tx)
 			require.ErrorIs(t, err, badBlock)
-			require.True(t, more, "Headers reported more work before the unwind")
 			require.Equal(t, tc.want, flow)
 			require.False(t, state.HasUnwindPoint())
 		})

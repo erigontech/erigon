@@ -388,7 +388,6 @@ func (s *Sync) Run(sd *execctx.SharedDomains, tx kv.TemporalRwTx, initialCycle, 
 				return false, err
 			}
 			if reason.IsBadBlock() {
-				// Return the rejection before Headers waits for the next consensus-layer request.
 				return more, reason.ErrBadBlock
 			}
 			// If there were unwinds at the start, a heavier but invalid chain may be present, so
