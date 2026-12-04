@@ -365,13 +365,6 @@ func buildCustomTraceFiles(ctx context.Context, cfg CustomTraceCfg, endTxNum uin
 	return cfg.db.BuildFiles2(ctx, fromStep, toStep, collateToTxNum, true)
 }
 
-func AssertReceipts(ctx context.Context, cfg *exec.ExecArgs, db kv.TemporalRoDB, fromBlock, toBlock uint64) (err error) {
-	if !dbg.AssertEnabled {
-		return
-	}
-	return integrity.ReceiptsNoDupsRange(ctx, fromBlock, toBlock, db, cfg.BlockReader, true)
-}
-
 func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, tx kv.TemporalRwTx, doms *execctx.SharedDomains, batch customTraceRange, logger log.Logger) error {
 	const logPeriod = 5 * time.Second
 	logEvery := time.NewTicker(logPeriod)

@@ -175,17 +175,8 @@ func checkLogIdx(ctx context.Context, fromBlock, toBlock uint64, tx kv.TemporalT
 	return nil
 }
 
-// ReceiptsNoDupsRange checks complete blocks in [fromBlock, toBlock).
-func ReceiptsNoDupsRange(ctx context.Context, fromBlock, toBlock uint64, db kv.TemporalRoDB, blockReader dbservices.FullBlockReader, failFast bool) error {
-	if toBlock <= fromBlock {
-		return nil
-	}
-	return db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
-		return ReceiptsNoDupsRangeTx(ctx, fromBlock, toBlock, tx, blockReader, failFast)
-	})
-}
-
-// ReceiptsNoDupsRangeTx also accepts a write transaction containing freshly flushed receipts.
+// ReceiptsNoDupsRangeTx checks receipts for complete blocks in [fromBlock, toBlock).
+// Pass the write transaction to check freshly flushed receipts before commit.
 func ReceiptsNoDupsRangeTx(ctx context.Context, fromBlock, toBlock uint64, tx kv.TemporalTx, blockReader dbservices.FullBlockReader, failFast bool) error {
 	if toBlock <= fromBlock {
 		return nil
