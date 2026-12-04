@@ -102,11 +102,8 @@ func pairedUser(t *checked, load int) (int, common.Hash, bool) {
 		return 0, common.Hash{}, false
 	}
 	tx := txs[load]
-	table, err := protocol.DecodeLoadExecutionTable(tx.GetData())
+	table, err := protocol.DecodeCanonicalLoadExecutionTable(tx.GetData())
 	if err != nil || len(table.Entries) != 1 || len(table.StaticEntries) != 0 || !tx.GetValue().IsZero() {
-		return 0, common.Hash{}, false
-	}
-	if enc, err := protocol.EncodeLoadExecutionTable(table); err != nil || !bytes.Equal(enc, tx.GetData()) {
 		return 0, common.Hash{}, false
 	}
 	return user, txs[user].Hash(), true

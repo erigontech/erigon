@@ -17,7 +17,6 @@
 package attester
 
 import (
-	"bytes"
 	"slices"
 
 	"google.golang.org/grpc/codes"
@@ -85,13 +84,9 @@ func admit(p *profile, window []*checked, pre common.Hash, in *provepb.Settlemen
 // decodeCanonical decodes postAndVerifyBatch calldata that is exactly the
 // canonical encoding of its argument (§7).
 func decodeCanonical(input []byte) (*protocol.ProofSystemBatch, error) {
-	b, err := protocol.DecodePostAndVerifyBatch(input)
+	b, err := protocol.DecodeCanonicalPostAndVerifyBatch(input)
 	if err != nil {
-		return nil, refuse(codes.InvalidArgument, "postAndVerifyBatch: %w", err)
-	}
-	enc, err := protocol.EncodePostAndVerifyBatch(b)
-	if err != nil || !bytes.Equal(enc, input) {
-		return nil, refuse(codes.InvalidArgument, "postAndVerifyBatch calldata is not canonical")
+		return nil, refuse(codes.InvalidArgument, "%w", err)
 	}
 	return b, nil
 }

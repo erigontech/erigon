@@ -17,11 +17,15 @@
 package attester
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"math/big"
 	"net"
+	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -37,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/internal/testfixtures"
 	"github.com/erigontech/erigon/eez/networks"
+	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/prove"
 	"github.com/erigontech/erigon/eez/prove/provepb"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
@@ -425,4 +430,40 @@ func TestFinalizeRefusalIsBound(t *testing.T) {
 	require.Equal(t, int32(codes.InvalidArgument), f.GetRejected().GetCode())
 	require.Equal(t, terminal.Number.Uint64(), f.GetRejected().GetValidatedThrough())
 	require.LessOrEqual(t, proto.Size(f), maxReply)
+}
+
+// TestFinalizeRefusesAliasedCalldata: Finalize refuses calldata whose offsets
+// alias one large proof without decoding it.
+func TestFinalizeRefusesAliasedCalldata(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	b, err := protocol.DecodePostAndVerifyBatch(w.PostBatch)
+	require.NoError(t, err)
+	b.Proofs = [][]byte{bytes.Repeat([]byte{0xab}, 64<<10)}
+	enc, err := protocol.EncodePostAndVerifyBatch(b)
+	require.NoError(t, err)
+	// proofs, the tenth field of the batch tuple at 36, has the last tail.
+	const n = 1024
+	at := 36 + int(new(big.Int).SetBytes(enc[36+9*32:36+10*32]).Uint64())
+	calldata := slices.Concat(enc[:at], common.LeftPadBytes(big.NewInt(n).Bytes(), 32))
+	for range n {
+		calldata = append(calldata, common.LeftPadBytes(big.NewInt(32*n).Bytes(), 32)...)
+	}
+	calldata = append(calldata, enc[at+64:]...)
+
+	ss := &session{svc: newService(t, w, DefaultLimits)}
+	pre, root := w.anchor(t)
+	anchor := w.blocks[0].NumberU64() - 1
+	ready, _ := ss.handle(t.Context(), &provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
+		RollupId: 1, AnchorNumber: anchor, AnchorHash: pre[:], AnchorStateRoot: root[:],
+	}}})
+	require.NotNil(t, ready.GetReady())
+	f := &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2, Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{
+		FromBlock: anchor + 1, ToBlock: anchor + 1, TerminalHash: pre[:], Settlement: &provepb.SettlementInput{AbiCalldata: calldata},
+	}}}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	r, _ := ss.handle(t.Context(), f)
+	runtime.ReadMemStats(&after)
+	require.Equal(t, int32(codes.InvalidArgument), r.GetRejected().GetCode(), r.GetRejected().GetMessage())
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(16<<20), "decoded before refusing")
 }

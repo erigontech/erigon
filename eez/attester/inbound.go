@@ -89,12 +89,9 @@ type delivery struct {
 // plain call from L1 whose value tx carries, in an entry that is exactly the
 // one that call builds (§9.1).
 func (s *settlement) delivered(tx types.Transaction) (*delivery, error) {
-	table, err := protocol.DecodeExecuteIncomingCrossChainCall(tx.GetData())
+	table, err := protocol.DecodeCanonicalExecuteIncomingCrossChainCall(tx.GetData())
 	if err != nil {
 		return nil, err
-	}
-	if enc, err := protocol.EncodeExecuteIncomingCrossChainCall(table); err != nil || !bytes.Equal(enc, tx.GetData()) {
-		return nil, fmt.Errorf("delivery calldata is not canonical")
 	}
 	if len(table.Entries) != 1 || len(table.StaticEntries) != 0 {
 		return nil, fmt.Errorf("delivery of %d entries and %d static entries, not one entry", len(table.Entries), len(table.StaticEntries))

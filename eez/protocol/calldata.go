@@ -34,7 +34,7 @@ var ErrSelector = errors.New("unexpected selector")
 // sender, so rejecting a non-canonical one would let a third party stall the
 // follower. Aliased offsets can expand the result well beyond len(input);
 // decode only calldata of executed transactions, which the gas spent hashing
-// every entry bounds.
+// every entry bounds, or use the DecodeCanonical functions.
 
 // DecodePostAndVerifyBatch decodes postAndVerifyBatch calldata.
 func DecodePostAndVerifyBatch(input []byte) (*ProofSystemBatch, error) {
@@ -76,6 +76,49 @@ func DecodeExecuteIncomingCrossChainCall(input []byte) (*L2ExecutionTable, error
 // executeIncomingCrossChainCall calldata.
 func EncodeExecuteIncomingCrossChainCall(t *L2ExecutionTable) ([]byte, error) {
 	return encodeTable(executeIncomingCrossChainCallMethod, t)
+}
+
+// ErrNotCanonical reports calldata that is not the canonical encoding of its
+// arguments.
+var ErrNotCanonical = errors.New("not canonical")
+
+// DecodeCanonicalPostAndVerifyBatch decodes postAndVerifyBatch calldata that
+// is exactly the canonical encoding of its argument.
+func DecodeCanonicalPostAndVerifyBatch(input []byte) (*ProofSystemBatch, error) {
+	return decodeCanonical(postAndVerifyBatchMethod, input, DecodePostAndVerifyBatch, EncodePostAndVerifyBatch)
+}
+
+// DecodeCanonicalLoadExecutionTable decodes loadExecutionTable calldata that
+// is exactly the canonical encoding of its arguments.
+func DecodeCanonicalLoadExecutionTable(input []byte) (*L2ExecutionTable, error) {
+	return decodeCanonical(loadExecutionTableMethod, input, DecodeLoadExecutionTable, EncodeLoadExecutionTable)
+}
+
+// DecodeCanonicalExecuteIncomingCrossChainCall decodes
+// executeIncomingCrossChainCall calldata that is exactly the canonical
+// encoding of its arguments.
+func DecodeCanonicalExecuteIncomingCrossChainCall(input []byte) (*L2ExecutionTable, error) {
+	return decodeCanonical(executeIncomingCrossChainCallMethod, input, DecodeExecuteIncomingCrossChainCall, EncodeExecuteIncomingCrossChainCall)
+}
+
+// decodeCanonical decodes input if it re-encodes to itself. The canonical
+// encoding of its value is then input, so a larger value is refused before it
+// is decoded.
+func decodeCanonical[T any](m abi.Method, input []byte, decode func([]byte) (T, error), encode func(T) ([]byte, error)) (T, error) {
+	var zero T
+	if len(input) >= 4 && bytes.Equal(input[:4], m.ID) {
+		if err := checkSize(m.Inputs, input[4:], len(input)-4); err != nil {
+			return zero, fmt.Errorf("%s: %w: %w", m.Name, ErrNotCanonical, err)
+		}
+	}
+	v, err := decode(input)
+	if err != nil {
+		return zero, err
+	}
+	if enc, err := encode(v); err != nil || !bytes.Equal(enc, input) {
+		return zero, fmt.Errorf("%s: %w", m.Name, ErrNotCanonical)
+	}
+	return v, nil
 }
 
 func decodeTable(m abi.Method, input []byte) (*L2ExecutionTable, error) {
