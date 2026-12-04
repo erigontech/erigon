@@ -1164,9 +1164,10 @@ func (a *ApiHandler) setBuilderRouteHeader(w http.ResponseWriter, root common.Ha
 }
 
 // relayCanReplaceLocalPayload reports whether a relay bid may make the block after the local payload failed. Only a
-// busy execution module leaves the slot to the relay bid: any other local failure, such as a syncing EL, says nothing
-// about the head. The head must be neither optimistic nor invalidated, and the block must still be in time for the
-// attestation deadline, which a forkchoice update that retries while busy can pass.
+// busy execution module leaves the slot to the relay bid: any other local failure, such as a syncing EL, shows that
+// the EL did not validate the head. A busy error says nothing about the head, so the head must also be neither
+// optimistic nor invalidated, and the block must still be in time for the attestation deadline, which a forkchoice
+// update that retries while busy can pass.
 func (a *ApiHandler) relayCanReplaceLocalPayload(ctx context.Context, localErr error, baseBlockRoot common.Hash, targetSlot uint64, stateVersion clparams.StateVersion) bool {
 	if ctx.Err() != nil || classifyProductionError(localErr) != productionErrorBusy {
 		return false

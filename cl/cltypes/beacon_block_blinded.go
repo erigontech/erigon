@@ -452,11 +452,6 @@ func (b *BlindedBeaconBody) getSchema(storage bool) []any {
 	return s
 }
 
-func (b *BlindedBeaconBody) SetHeader(header *Eth1Header) *BlindedBeaconBody {
-	b.ExecutionPayload = header
-	return b
-}
-
 func (b *BlindedBeaconBody) SetBlobKzgCommitments(commitments *solid.ListSSZ[*KZGCommitment]) *BlindedBeaconBody {
 	b.BlobKzgCommitments = commitments
 	return b
