@@ -431,7 +431,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 		// If we have a missed block, we just skip it.
 		if block == nil {
 			if isDumpSlot {
-				if err := stateAntiquaryCollector.collectBalancesDump(slot, s.currentState.RawBalances()); err != nil {
+				if err := stateAntiquaryCollector.collectBalancesDump(slot, s.rawBalances()); err != nil {
 					return err
 				}
 				if err := stateAntiquaryCollector.collectEffectiveBalancesDump(slot, s.currentState.ValidatorSet()); err != nil {
@@ -461,12 +461,11 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 				}
 			}
 			if slot%s.cfg.SlotsPerEpoch == 0 {
-				if err := stateAntiquaryCollector.collectBalancesDiffs(slot, s.balances32, s.currentState.RawBalances()); err != nil {
+				if err := stateAntiquaryCollector.collectBalancesDiffs(slot, s.balances32, s.rawBalances()); err != nil {
 					return err
 				}
 
-				s.balances32 = s.balances32[:0]
-				s.balances32 = append(s.balances32, s.currentState.RawBalances()...)
+				s.balances32 = s.currentState.RawBalances(s.balances32[:0])
 			}
 			continue
 		}
@@ -514,7 +513,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 
 		// dump the whole slashings vector, if the slashing actually occurred.
 		if slashingOccurred {
-			if err := stateAntiquaryCollector.collectSlashings(slot, s.currentState.RawSlashings()); err != nil {
+			if err := stateAntiquaryCollector.collectSlashings(slot, s.currentState.RawSlashings(nil)); err != nil {
 				return err
 			}
 		}
@@ -529,7 +528,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 		events.Reset()
 
 		if isDumpSlot {
-			if err := stateAntiquaryCollector.collectBalancesDump(slot, s.currentState.RawBalances()); err != nil {
+			if err := stateAntiquaryCollector.collectBalancesDump(slot, s.rawBalances()); err != nil {
 				return err
 			}
 			if err := stateAntiquaryCollector.collectEffectiveBalancesDump(slot, s.currentState.ValidatorSet()); err != nil {
@@ -560,7 +559,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 			}
 		}
 		// collect current diffs.
-		if err := stateAntiquaryCollector.collectBalancesDiffs(slot, s.balances32, s.currentState.RawBalances()); err != nil {
+		if err := stateAntiquaryCollector.collectBalancesDiffs(slot, s.balances32, s.rawBalances()); err != nil {
 			return err
 		}
 
@@ -585,8 +584,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 		}
 		// If we find an epoch, we need to reset the diffs.
 		if slot%s.cfg.SlotsPerEpoch == 0 {
-			s.balances32 = s.balances32[:0]
-			s.balances32 = append(s.balances32, s.currentState.RawBalances()...)
+			s.balances32 = s.currentState.RawBalances(s.balances32[:0])
 		}
 
 		// antiquate diffs
@@ -598,7 +596,8 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 				return err
 			}
 			if s.currentState.Version() >= clparams.AltairVersion {
-				if err := stateAntiquaryCollector.collectInactivityScores(slot, s.currentState.RawInactivityScores()); err != nil {
+				s.rawBuf = s.currentState.RawInactivityScores(s.rawBuf[:0])
+				if err := stateAntiquaryCollector.collectInactivityScores(slot, s.rawBuf); err != nil {
 					return err
 				}
 			}
@@ -826,10 +825,15 @@ func (s *Antiquary) initializeStateAntiquaryIfNeeded(ctx context.Context, tx kv.
 		break
 	}
 
-	s.balances32 = s.balances32[:0]
-	s.balances32 = append(s.balances32, s.currentState.RawBalances()...)
+	s.balances32 = s.currentState.RawBalances(s.balances32[:0])
 	s.stateScannedThrough = 0
 	return s.currentState.InitBeaconState()
+}
+
+// rawBalances encodes the current balances into a buffer that the next call reuses.
+func (s *Antiquary) rawBalances() []byte {
+	s.rawBuf = s.currentState.RawBalances(s.rawBuf[:0])
+	return s.rawBuf
 }
 
 func ptcWindowEpochReconstructionStart(tx kv.Tx, cfg *clparams.BeaconChainConfig, genesisSlot, targetSlot uint64, getter state_accessors.GetValFn) (uint64, bool, error) {

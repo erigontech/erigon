@@ -647,9 +647,7 @@ func copyValidatorEntries(s *state.CachingBeaconState, filterIndicies []uint64) 
 		return slices.Values(entries), nil
 	}
 	balances := solid.NewUint64ListSSZ(s.Balances().Cap())
-	if err := balances.DecodeSSZ(s.Balances().Bytes(), 0); err != nil {
-		return nil, err
-	}
+	s.Balances().CopyTo(balances)
 	validators := solid.NewValidatorSet(s.Validators().Cap())
 	s.Validators().CopyTo(validators)
 	return validatorEntries(nil, balances, validators), nil

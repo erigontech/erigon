@@ -217,7 +217,10 @@ func (b *BeaconState) prepareDecode(length, version int) error {
 		b.payloadExpectedWithdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(b.beaconConfig.MaxWithdrawalsPerPayload), new(cltypes.Withdrawal).EncodingSizeSSZ())
 		b.ptcWindow = solid.NewUint64VectorOfVectors(int((2+b.beaconConfig.MinSeedLookahead)*b.beaconConfig.SlotsPerEpoch), int(b.beaconConfig.PtcSize))
 	}
-	b.validators.SetProgressiveHashing(b.version >= clparams.GloasVersion)
+	progressive := b.version >= clparams.GloasVersion
+	b.validators.SetProgressiveHashing(progressive)
+	setUint64ListProgressiveHashing(b.balances, progressive)
+	setUint64ListProgressiveHashing(b.inactivityScores, progressive)
 	return nil
 }
 

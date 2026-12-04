@@ -201,7 +201,7 @@ func TestIncrementToFinalizedOverAMissedEpochStart(t *testing.T) {
 		historical := historical_states_reader.NewHistoricalStatesReader(&clparams.MainnetBeaconConfig, reader, validators, genesis, nil, sn)
 		got, err := historical.ReadHistoricalState(ctx, tx, 8290)
 		require.NoError(t, err)
-		require.True(t, bytes.Equal(postState.RawBalances(), got.RawBalances()), "historical balances at 8290 differ from the post-state")
+		require.True(t, bytes.Equal(postState.RawBalances(nil), got.RawBalances(nil)), "historical balances at 8290 differ from the post-state")
 		return nil
 	}))
 }
