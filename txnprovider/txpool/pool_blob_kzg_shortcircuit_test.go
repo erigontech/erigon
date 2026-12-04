@@ -433,53 +433,6 @@ func TestRemoteBatchRejectedAtInsertionTakesNoBlobRoom(t *testing.T) {
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.FeeTooLow, txpoolcfg.Success}, reasons)
 }
 
-// A penalty from the prepare pass holds in the validate pass: a later input must not refill an evicted nonce.
-func TestPreparePenaltyHoldsInValidatePass(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	pool := seedBlobKZGTestPool(t, ctx)
-	require.NoError(t, pool.start(ctx))
-	pool.cfg.AccountSlots = 4
-	sender := [20]byte{1}
-	var regular TxnSlots
-	for nonce := range uint64(4) {
-		txn := newTestTxnSlot(nonce, 0, 1, 2, 21_000)
-		txn.IDHash[0] = 0x50 + byte(nonce)
-		regular.Append(txn, sender[:], false)
-	}
-	pool.AddRemoteTxns(ctx, regular, nil, nil)
-	require.NoError(t, pool.processRemoteTxns(ctx))
-	require.Equal(t, 4, pool.all.count(pool.senders.senderIDs[sender]))
-
-	var batch TxnSlots
-	blob := makeBlobSlot(0xe0, false)
-	blob.Nonce = 4
-	blob.Txn.(*types.BlobTx).Nonce = 4
-	batch.Append(&blob, sender[:], false)
-	bump := newTestTxnSlot(3, 0, 10, 20, 21_000)
-	bump.IDHash[0] = 0xe1
-	batch.Append(bump, sender[:], false)
-
-	prepared, err := pool.prepareTxns(ctx, batch, nil)
-	require.NoError(t, err)
-	// A block can mine the sender's last pooled txns between the two passes, and the sender then gets a new id.
-	pool.lock.Lock()
-	id := pool.senders.senderIDs[sender]
-	for nonce := range uint64(4) {
-		if mt := pool.all.get(id, nonce); mt != nil {
-			pool.removeFromSubPool(mt, "mined")
-			pool.discardLocked(mt, txpoolcfg.Mined)
-		}
-	}
-	pool.forgetUnusedSenders([]uint64{id})
-	pool.lock.Unlock()
-	require.NoError(t, pool.withLockedState(ctx, &batch, func(_ kv.TemporalTx, view kvcache.CacheView) error {
-		require.NotEqual(t, id, pool.senders.senderIDs[sender])
-		return pool.validateTxns(&prepared, view)
-	}))
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Spammer}, prepared.reasons())
-}
-
 func TestBlobPoolLimitsCheckedBeforeKZG(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

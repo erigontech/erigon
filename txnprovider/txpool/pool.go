@@ -1452,9 +1452,9 @@ func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, stateCache kvca
 	// An unwind can return a transaction when the sender is already above its
 	// per-account slot limit. Rejecting it as spam can evict some higher-nonce
 	// transactions and leave others queued behind the missing nonce.
-	if slots := p.senderSlots(txn); !unwinding && !isLocal && uint64(slots) > p.cfg.AccountSlots {
+	if !unwinding && !isLocal && uint64(p.all.count(txn.SenderID)) > p.cfg.AccountSlots {
 		if txn.Traced {
-			p.logger.Info(fmt.Sprintf("TX TRACING: validateTx marked as spamming idHash=%x slots=%d, limit=%d", txn.IDHash, slots, p.cfg.AccountSlots))
+			p.logger.Info(fmt.Sprintf("TX TRACING: validateTx marked as spamming idHash=%x slots=%d, limit=%d", txn.IDHash, p.all.count(txn.SenderID), p.cfg.AccountSlots))
 		}
 		return txpoolcfg.Spammer, nil
 	}
@@ -1536,17 +1536,7 @@ func (p *TxPool) blobLimitReason(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardRe
 		}
 		return txpoolcfg.BlobPoolOverflow
 	}
-	return txpoolcfg.Success
-}
 
-// limitReason checks the sender and pool limits again at insertion, where the pool holds the earlier txns of the batch.
-func (p *TxPool) limitReason(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardReason {
-	if !isLocal && txn.TxType() != FrameTxnType && uint64(p.senderSlots(txn)) > p.cfg.AccountSlots {
-		return txpoolcfg.Spammer
-	}
-	if txn.HasBlobs() {
-		return p.blobLimitReason(txn, isLocal)
-	}
 	return txpoolcfg.Success
 }
 
@@ -1557,15 +1547,6 @@ func (p *TxPool) pooledSameNonce(txn *TxnSlot) *metaTxn {
 		return nil
 	}
 	return p.all.get(txn.SenderID, txn.Nonce)
-}
-
-// senderSlots is how many slots the sender holds with txn added. A replacement takes no new slot.
-func (p *TxPool) senderSlots(txn *TxnSlot) int {
-	slots := p.all.count(txn.SenderID)
-	if p.pooledSameNonce(txn) == nil {
-		slots++
-	}
-	return slots
 }
 
 // addedBlobs is how many blobs txn adds to the pool. A replacement adds only the blobs above the replaced txn's.
@@ -1853,7 +1834,6 @@ type admissionBatch struct {
 	hasFrames        bool
 	needsPreparation bool // at least one SetCode or blob input needs a precheck
 	cellsByHash      blobCells
-	punished         map[common.Address]struct{} // by address: a sender's id can change between the passes
 }
 
 // Any supplied sources must follow input order so a bad sidecar is attributed to the correct peer.
@@ -1922,7 +1902,7 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 				return err
 			}
 			if a.reason == txpoolcfg.Spammer {
-				p.punishBatchSpammer(&batch, a)
+				p.punishSpammer(a.txn.SenderID)
 			}
 		}
 		if batch.hasFrames || p.cfg.MaxNonceGap == 0 {
@@ -2023,19 +2003,11 @@ func (p *TxPool) validateTxns(batch *admissionBatch, view kvcache.CacheView) err
 				return err
 			}
 			if a.reason == txpoolcfg.Spammer {
-				p.punishBatchSpammer(batch, a)
+				p.punishSpammer(a.txn.SenderID)
 			}
 		}
 		if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
 			offenders.add(a.source)
-		}
-	}
-	for i := range batch.txns {
-		// Inserting a remote input of a punished sender would undo the penalty.
-		if a := &batch.txns[i]; a.reason == txpoolcfg.NotSet && !a.local {
-			if _, punished := batch.punished[a.sender]; punished {
-				a.reason = txpoolcfg.Spammer
-			}
 		}
 	}
 	return nil
@@ -2066,14 +2038,6 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view kvcache.CacheView, cell
 		a.reason = reason
 	}
 	return nil
-}
-
-func (p *TxPool) punishBatchSpammer(batch *admissionBatch, a *txnAdmission) {
-	p.punishSpammer(a.txn.SenderID)
-	if batch.punished == nil {
-		batch.punished = map[common.Address]struct{}{}
-	}
-	batch.punished[a.sender] = struct{}{}
 }
 
 // punishSpammer drops high-nonce transactions without breaking local nonce chains.
@@ -2232,8 +2196,9 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, txns []txnAdmission, cells
 		if dbg.AssertEnabled && txn.SenderID == 0 {
 			panic("senderID can't be zero")
 		}
-		if !fromDB {
-			if reason := p.limitReason(txn, a.local); reason != txpoolcfg.Success {
+		// Checked again here: the pool now holds the earlier txns of the batch.
+		if !fromDB && txn.HasBlobs() {
+			if reason := p.blobLimitReason(txn, a.local); reason != txpoolcfg.Success {
 				a.reason = reason
 				continue
 			}
