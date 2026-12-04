@@ -35,7 +35,6 @@ import (
 	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/bls"
-	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -48,7 +47,6 @@ type proposerSlashingTestSuite struct {
 	operationsPool          *pool.OperationsPool
 	syncedData              synced_data.SyncedData
 	beaconCfg               *clparams.BeaconChainConfig
-	ethClock                *eth_clock.MockEthereumClock
 	proposerSlashingService *proposerSlashingService
 	mockFuncs               *mockFuncs
 }
@@ -62,12 +60,11 @@ func (t *proposerSlashingTestSuite) SetupTest() {
 	_, st, _ := tests.GetBellatrixRandom()
 	t.syncedData = synced_data.NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
 	t.Require().NoError(t.syncedData.OnHeadState(st))
-	t.ethClock = eth_clock.NewMockEthereumClock(t.gomockCtrl)
 	t.beaconCfg = &clparams.BeaconChainConfig{
 		SlotsPerEpoch: 2,
 	}
 	emitters := beaconevents.NewEventEmitter()
-	t.proposerSlashingService = NewProposerSlashingService(*t.operationsPool, t.syncedData, t.beaconCfg, t.ethClock, emitters)
+	t.proposerSlashingService = NewProposerSlashingService(*t.operationsPool, t.syncedData, t.beaconCfg, emitters)
 	// mock global functions
 	t.mockFuncs = &mockFuncs{ctrl: t.gomockCtrl}
 	computeSigningRoot = t.mockFuncs.ComputeSigningRoot
@@ -238,8 +235,6 @@ func (t *proposerSlashingTestSuite) TestProcessMessage() {
 				_, st, _ := tests.GetBellatrixRandom()
 				st.ValidatorSet().Set(int(mockProposerIndex), mockValidator)
 				t.Require().NoError(t.syncedData.OnHeadState(st))
-
-				t.ethClock.EXPECT().GetCurrentEpoch().Return(uint64(1)).Times(1)
 			},
 			msg:     mockMsg,
 			wantErr: true,
@@ -258,8 +253,6 @@ func (t *proposerSlashingTestSuite) TestProcessMessage() {
 				// 	2,
 				// 	2,
 				// )
-				t.ethClock.EXPECT().GetCurrentEpoch().Return(uint64(1)).Times(1)
-
 				t.mockFuncs.ctrl.RecordCall(t.mockFuncs, "ComputeSigningRoot", mockMsg.Header1.Header, gomock.Any()).Return([32]byte{}, nil).Times(1)
 				t.mockFuncs.ctrl.RecordCall(t.mockFuncs, "ComputeSigningRoot", mockMsg.Header2.Header, gomock.Any()).Return([32]byte{}, nil).Times(1)
 				t.mockFuncs.ctrl.RecordCall(t.mockFuncs, "BlsVerify", gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(2)
@@ -293,12 +286,55 @@ func TestProposerSlashing(t *testing.T) {
 	suite.Run(t, new(proposerSlashingTestSuite))
 }
 
+func TestProposerSlashingServiceRejectsMissingHeaders(t *testing.T) {
+	service := &proposerSlashingService{}
+	signedHeader := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{}}
+	missingMessage := &cltypes.SignedBeaconBlockHeader{}
+	for _, tc := range []struct {
+		name  string
+		msg   *cltypes.ProposerSlashing
+		field string
+	}{
+		{name: "nil slashing", field: "signed_header_1"},
+		{name: "nil first header", msg: &cltypes.ProposerSlashing{Header2: signedHeader}, field: "signed_header_1"},
+		{name: "nil first message", msg: &cltypes.ProposerSlashing{Header1: missingMessage, Header2: signedHeader}, field: "signed_header_1"},
+		{name: "nil second header", msg: &cltypes.ProposerSlashing{Header1: signedHeader}, field: "signed_header_2"},
+		{name: "nil second message", msg: &cltypes.ProposerSlashing{Header1: signedHeader, Header2: missingMessage}, field: "signed_header_2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.ErrorContains(t, service.ProcessMessage(t.Context(), nil, tc.msg), tc.field)
+		})
+	}
+}
+
 func TestProposerSlashingServiceAcceptsSpecSignedHeaders(t *testing.T) {
 	service, operationsPool, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
 	msg := signedSlashing(proposerIndex, common.Hash{1}, common.Hash{2})
 
 	require.NoError(t, service.ProcessMessage(context.Background(), nil, msg))
 	require.True(t, operationsPool.ProposerSlashingsPool.Has(pool.ComputeKeyForProposerSlashing(msg)))
+}
+
+func TestProposerSlashingServiceValidatesKnownSlashingAtHeadEpoch(t *testing.T) {
+	service, _, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
+	msg := signedSlashing(proposerIndex, common.Hash{1}, common.Hash{2})
+	require.NoError(t, service.ProcessMessage(t.Context(), nil, msg))
+
+	var head *state.CachingBeaconState
+	require.NoError(t, service.syncedDataManager.ViewHeadState(func(s *state.CachingBeaconState) error {
+		var err error
+		head, err = s.Copy()
+		return err
+	}))
+	withdrawableEpoch := state.Epoch(head) + 1
+	require.NoError(t, head.SetWithdrawableEpochForValidatorAtIndex(int(proposerIndex), withdrawableEpoch))
+	require.NoError(t, service.syncedDataManager.OnHeadState(head))
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, msg), ErrIgnore)
+
+	require.NoError(t, head.SetSlot(withdrawableEpoch*head.BeaconConfig().SlotsPerEpoch))
+	require.NoError(t, service.syncedDataManager.OnHeadState(head))
+	require.ErrorContains(t, service.ProcessMessage(t.Context(), nil, msg), "proposer is not slashable")
 }
 
 func TestProposerSlashingServiceRejectsMalformedAfterAccepted(t *testing.T) {
@@ -452,12 +488,10 @@ func newSpecSignedProposerSlashingTest(t *testing.T, proposerCount int) (*propos
 	}
 	syncedData := synced_data.NewSyncedDataManager(cfg, true)
 	require.NoError(t, syncedData.OnHeadState(st))
-	ethClock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-	ethClock.EXPECT().GetCurrentEpoch().Return(state.Epoch(st)).AnyTimes()
 	operationsPool := pool.OperationsPool{
 		ProposerSlashingsPool: pool.NewOperationPool[common.Bytes96, *cltypes.ProposerSlashing](proposerCount+1, "proposerSlashingsPool"),
 	}
-	service := NewProposerSlashingService(operationsPool, syncedData, cfg, ethClock, beaconevents.NewEventEmitter())
+	service := NewProposerSlashingService(operationsPool, syncedData, cfg, beaconevents.NewEventEmitter())
 	return service, operationsPool, proposerIndex, func(proposerIndex uint64, firstRoot, secondRoot common.Hash) *cltypes.ProposerSlashing {
 		return &cltypes.ProposerSlashing{Header1: signedHeader(proposerIndex, firstRoot), Header2: signedHeader(proposerIndex, secondRoot)}
 	}

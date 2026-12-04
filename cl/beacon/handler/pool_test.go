@@ -663,12 +663,10 @@ func TestPoolProposerSlashings(t *testing.T) {
 	require.Equal(t, proposerSlashing, out.Data[0])
 }
 
-func TestPoolProposerSlashingRejectsNullHeaders(t *testing.T) {
+func TestPoolProposerSlashingRejectsNullHeadersDuringDecode(t *testing.T) {
 	signedHeader := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{}}
 	nullMessage := &cltypes.SignedBeaconBlockHeader{}
-	handler := &ApiHandler{
-		proposerSlashingService: services.NewProposerSlashingService(pool.OperationsPool{}, nil, nil, nil, nil),
-	}
+	handler := &ApiHandler{}
 
 	for _, tc := range []struct {
 		name    string
@@ -738,7 +736,7 @@ func TestPoolOperationsReportUnavailableWithoutState(t *testing.T) {
 
 	t.Run("proposer slashing", func(t *testing.T) {
 		handler := &ApiHandler{proposerSlashingService: services.NewProposerSlashingService(
-			pool.OperationsPool{}, synced_data.NewSyncedDataManager(&cfg, true), &cfg, nil, nil,
+			pool.OperationsPool{}, synced_data.NewSyncedDataManager(&cfg, true), &cfg, nil,
 		)}
 		body, err := json.Marshal(&cltypes.ProposerSlashing{
 			Header1: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: 1, Root: common.Hash{1}}},
