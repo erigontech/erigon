@@ -125,7 +125,7 @@ func (a *ApiHandler) emitPayloadAttributes() error {
 	if err != nil {
 		return err
 	}
-	withdrawalsState, err := withdrawalsStateForExecutionPayloadSource(baseState, payloadSource)
+	withdrawalsState, err := parentPayloadAppliedState(baseState, payloadSource)
 	if err != nil {
 		return fmt.Errorf("payload attributes event withdrawals state: %w", err)
 	}
