@@ -32,6 +32,13 @@ Non-personal prefixes that show up for cross-cutting work:
 - `cp/<pr-number>-to-<target>` — cherry-pick branches (e.g. `cp/21328-to-main`)
 - `ci-fix/<desc>`, `wip/<desc>` — purpose-prefixed when ownership is shared or unclear
 
+## Long-running streams
+
+A stream of work that spans weeks keeps one shared label — its `feat/<stream>`
+branch — and merges back to it continually. See
+[branch-hygiene.md](branch-hygiene.md) for the rules and the containment check
+that says when a label is safe to delete.
+
 ## Choosing a base branch
 
 - Bug for current stable release → base on `release/3.8`
