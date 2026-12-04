@@ -56,16 +56,14 @@ type witnessState struct {
 type writes struct {
 	accounts map[common.Address]*accounts.Account // nil for a deleted account
 	storage  map[common.Address]map[common.Hash]uint256.Int
-	created  map[common.Address]struct{}
-	deleted  map[common.Address]struct{}
+	wiped    map[common.Address]struct{} // created or deleted: storage destroyed
 }
 
 func newWrites() *writes {
 	return &writes{
 		accounts: map[common.Address]*accounts.Account{},
 		storage:  map[common.Address]map[common.Hash]uint256.Int{},
-		created:  map[common.Address]struct{}{},
-		deleted:  map[common.Address]struct{}{},
+		wiped:    map[common.Address]struct{}{},
 	}
 }
 
@@ -145,10 +143,7 @@ func (s *witnessState) ReadAccountStorage(address accounts.Address, key accounts
 			return v, !v.IsZero(), nil
 		}
 	}
-	if _, ok := s.created[addr]; ok {
-		return uint256.Int{}, false, nil
-	}
-	if _, ok := s.deleted[addr]; ok {
+	if _, ok := s.wiped[addr]; ok {
 		return uint256.Int{}, false, nil
 	}
 	enc, ok := s.t.Get(dbutils.GenerateCompositeTrieKey(crypto.Keccak256Hash(addr[:]), crypto.Keccak256Hash(k[:])))
@@ -197,7 +192,7 @@ func (s *witnessState) DeleteAccount(address accounts.Address, _ *accounts.Accou
 	for _, w := range s.buffers() {
 		w.accounts[addr] = nil
 		delete(w.storage, addr)
-		w.deleted[addr] = struct{}{}
+		w.wiped[addr] = struct{}{}
 	}
 	return nil
 }
@@ -221,11 +216,10 @@ func (s *witnessState) WriteAccountStorage(address accounts.Address, _ uint64, k
 func (s *witnessState) CreateContract(address accounts.Address) error {
 	addr := address.Value()
 	for _, w := range s.buffers() {
-		w.created[addr] = struct{}{}
 		// Creation destroys the address's storage, earlier transactions'
 		// writes included.
 		delete(w.storage, addr)
-		delete(w.deleted, addr)
+		w.wiped[addr] = struct{}{}
 	}
 	return nil
 }
@@ -267,22 +261,19 @@ func (s *witnessState) root() (common.Hash, error) {
 }
 
 // apply puts the writes on t, a copy of witness or witness itself, and
-// returns its root, leaving w as it is. A created or deleted account loses
-// the storage t holds for it. Deletions come after every insertion: one that
-// collapses a branch needs its remaining child, which an insertion into the
-// same branch may spare.
+// returns its root, leaving w as it is. Deletions come after every insertion:
+// one that collapses a branch needs its remaining child, which an insertion
+// into the same branch may spare.
 func (w *writes) apply(t, witness *trie.Trie) (common.Hash, error) {
-	for _, set := range [2]map[common.Address]struct{}{w.created, w.deleted} {
-		for addr := range set {
-			addrHash := crypto.Keccak256Hash(addr[:])
-			t.DeleteSubtree(addrHash[:])
-		}
+	for addr := range w.wiped {
+		addrHash := crypto.Keccak256Hash(addr[:])
+		t.DeleteSubtree(addrHash[:])
 	}
 	for addr, acc := range w.accounts {
 		if acc == nil {
 			continue
 		}
-		if _, ok := w.created[addr]; ok {
+		if _, ok := w.wiped[addr]; ok {
 			acc = withRoot(acc, empty.RootHash)
 		}
 		addrHash := crypto.Keccak256Hash(addr[:])
