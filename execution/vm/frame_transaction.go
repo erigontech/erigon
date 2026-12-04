@@ -82,7 +82,7 @@ func (evm *EVM) approveFrame(address accounts.Address, scope uint64) error {
 		}
 		balance, err := evm.intraBlockState.GetBalance(target)
 		if err != nil {
-			return fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 		if balance.Lt(&ctx.MaxCost) {
 			return ErrExecutionReverted
@@ -93,7 +93,7 @@ func (evm *EVM) approveFrame(address accounts.Address, scope uint64) error {
 			return err
 		}
 		if err := evm.intraBlockState.SubBalance(target, ctx.MaxCost, tracing.BalanceDecreaseGasBuy); err != nil {
-			return fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 		payer = target
 	}
@@ -111,20 +111,20 @@ func (evm *EVM) consumeFrameNonce() error {
 		// value rather than assigning the transaction's sequence plus one.
 		nonce, err := ibs.GetNonce(sender)
 		if err != nil {
-			return fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 		if nonce == math.MaxUint64 {
 			return ErrNonceUintOverflow
 		}
 		empty, err := ibs.Empty(sender)
 		if err != nil {
-			return fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 		if empty && !ctx.ChargeStateGas(params.StateGasNewAccount) {
 			return ErrOutOfGas
 		}
 		if err := ibs.SetNonce(sender, nonce+1, tracing.NonceChangeEoACall); err != nil {
-			return fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 		return nil
 	}
@@ -137,7 +137,7 @@ func (evm *EVM) consumeFrameNonce() error {
 		slots[i] = accounts.InternKey(types.FrameNonceSlot(tx.SenderAddress, key))
 		sequence, err := ibs.GetState(manager, slots[i])
 		if err != nil {
-			return fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 		if sequence.IsZero() {
 			stateGas += params.StateGasPerStorageSet
@@ -153,7 +153,7 @@ func (evm *EVM) consumeFrameNonce() error {
 	}
 	for _, slot := range slots[:len(tx.NonceKeys)] {
 		if err := ibs.SetState(manager, slot, sequence); err != nil {
-			return fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 	}
 	return nil
@@ -201,14 +201,14 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 	if !frame.Value.IsZero() {
 		canTransfer, err := evm.Context.CanTransfer(evm.intraBlockState, caller, frame.Value)
 		if err != nil {
-			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 		if !canTransfer {
 			return nil, gas.Execution, ErrExecutionReverted
 		}
 		empty, err := evm.intraBlockState.Empty(target)
 		if err != nil {
-			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 		if empty && !ctx.ChargeStateGas(params.StateGasNewAccount) {
 			return nil, 0, ErrOutOfGas
@@ -218,7 +218,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 	if !precompile {
 		codeHash, err := evm.intraBlockState.GetCodeHash(target)
 		if err != nil {
-			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 		if frame.Mode == types.FrameVerify && codeHash.IsEmpty() {
 			// Signature validity was checked before execution. Default EOA code
@@ -243,7 +243,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		}
 		delegated, ok, err := evm.intraBlockState.GetDelegatedDesignation(target)
 		if err != nil {
-			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 		if ok {
 			cost := coldAccountAccessCost(evm.chainRules)

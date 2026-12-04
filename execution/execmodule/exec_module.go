@@ -252,10 +252,9 @@ type ExecModule struct {
 	publishedSD    func() *execctx.SharedDomains // fallback while an FCU commits
 
 	// stateCache is a cache for state data (accounts, storage, code)
-	stateCache  *cache.StateCache
-	readAheader *exec.BlockReadAheader
-
-	stateTransitionObserver StateTransitionObserver
+	stateCache    *cache.StateCache
+	readAheader   *exec.BlockReadAheader
+	mempoolWarmup *mempoolWarmup
 
 	stopNode func() error
 }
@@ -269,7 +268,7 @@ type ExecModuleOption func(*ExecModule)
 // for integration tests.
 func WithStateTransitionObserver(observer StateTransitionObserver) ExecModuleOption {
 	return func(module *ExecModule) {
-		module.stateTransitionObserver = observer
+		module.pipelineExecutor.stateTransitionObserver = observer
 	}
 }
 
@@ -354,6 +353,7 @@ func (e *ExecModule) WaitIdle(ctx context.Context) {
 // close while execution still holds a transaction.
 func (e *ExecModule) Drain() {
 	e.WaitIdle(context.Background())
+	e.resetMempoolWarmup()
 }
 
 // newDomainStateCache is the module's one construction site of the domain
@@ -559,6 +559,7 @@ func closeWithoutView(view *func() error, close func()) {
 // validateChain with revalidate executes again a non-canonical block that passed validation before, so the fork
 // validator holds its state.
 func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, revalidate bool) (ValidationResult, error) {
+	e.stopMempoolWarmup()
 	blockHash, blockNumber := block.Hash(), block.NumberU64()
 	if e.readAheader != nil {
 		defer e.readAheader.CancelWarmup()
@@ -566,7 +567,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	e.hook.LastNewBlockSeen(blockNumber) // used by eth_syncing
 	e.currentContext.ResetPendingUpdates()
 	e.forkValidator.ClearWithUnwind()
-	e.logger.Debug("[execmodule] validating chain", "number", blockNumber, "hash", blockHash)
+	e.logger.Trace("[execmodule] validating chain", "number", blockNumber, "hash", blockHash)
 	header, body := block.HeaderNoCopy(), block.Body()
 	var (
 		currentBlockNumber *uint64
@@ -665,8 +666,8 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 		}
 		return ValidationResult{}, err
 	}
-	// Do not defer doms.Close(): on the success path ownership transfers to
-	// forkValidator.sharedDom inside ValidatePayload and later phases close it,
+	// Do not defer doms.Close(): ValidatePayload takes ownership and either keeps
+	// it as forkValidator.sharedDom for later phases to close or closes it itself,
 	// so we Close explicitly only on the early-return error paths below.
 	if err := doms.InitBlockOverlay(roTx); err != nil {
 		doms.Close()
@@ -705,6 +706,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	var suspendReadAheadOnce sync.Once
 	ensureReadAheadSuspended := func() error {
 		suspendReadAheadOnce.Do(func() {
+			e.waitMempoolWarmup()
 			resumeReadAhead, suspendReadAheadErr = e.suspendReadAhead(ctx)
 		})
 		return suspendReadAheadErr

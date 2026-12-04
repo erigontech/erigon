@@ -29,7 +29,6 @@ import (
 )
 
 const (
-	branchPrefetchWorkers  = 8
 	branchPrefetchQueue    = 1 << 16
 	branchPrefetchPerTx    = 256
 	branchPrefetchShards   = 64
@@ -83,7 +82,7 @@ func newBranchPrefetcher(ctx context.Context, db kv.TemporalRoDB) *branchPrefetc
 		p.work = make(chan prefetchItem, branchPrefetchQueue)
 	}
 	ctx = kv.WithNonBlockingAcquire(ctx)
-	for range branchPrefetchWorkers {
+	for range v3.BranchPrefetchWorkers() {
 		p.wg.Go(func() { p.run(ctx, db) })
 	}
 	return p

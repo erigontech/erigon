@@ -69,7 +69,7 @@ func VerifyDAOHeaderExtraData(config *chain.Config, header *types.Header) error 
 // ApplyDAOHardFork modifies the state database according to the DAO hard-fork
 // rules, transferring all balances of a set of DAO accounts to a single refund
 // contract.
-func ApplyDAOHardFork(statedb *state.IntraBlockState) error {
+func ApplyDAOHardFork(statedb *state.TransactionState) error {
 	// Retrieve the contract to refund balances into
 	exist, err := statedb.Exist(DAORefundContract)
 	if err != nil {

@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"runtime"
 	"testing"
 	"time"
 
@@ -287,16 +288,17 @@ func (db *blockingPrefetchDB) BeginTemporalRo(context.Context) (kv.TemporalTx, e
 }
 
 func TestBranchPrefetcherHandsOffItsQueueOnlyAfterItsWorkersStop(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
 	select {
 	case <-spareQueue:
 	default:
 	}
 	db := &blockingPrefetchDB{started: make(chan struct{}), release: make(chan struct{})}
 	p := newBranchPrefetcher(context.Background(), db)
-	for i := range 2 * branchPrefetchWorkers {
+	for i := range 2 * v3.BranchPrefetchWorkers() {
 		p.add(prefetchItem{account: common.Hash{byte(i)}})
 	}
-	for range branchPrefetchWorkers {
+	for range v3.BranchPrefetchWorkers() {
 		<-db.started
 	}
 	closed := make(chan struct{})

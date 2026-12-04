@@ -890,6 +890,9 @@ func New(
 		execmodule.WithStateTransitionObserver(options.stateTransitionObserver),
 	)
 	backend.execModule.SetPublishedSD(backend.notifications.Events.LatestSD)
+	if backend.txPool != nil {
+		backend.execModule.SetMempoolWarmup(backend.txPool.WarmupTxns)
+	}
 
 	var executionEngine executionclient.ExecutionEngine
 
@@ -1312,6 +1315,11 @@ func SetUpBlockReader(ctx context.Context, db kv.RwDB, dirs datadir.Dirs, snConf
 		agg, openErr := aggOpts.Open(ctx)
 		if openErr != nil {
 			return nil, nil, nil, nil, openErr
+		}
+		if err := state.CheckChaindataTrie(ctx, db, dirs); err != nil {
+			agg.Close()
+			allSnapshots.Close()
+			return nil, nil, nil, nil, err
 		}
 		agg.SetSnapshotBuildSema(blockSnapBuildSema)
 		agg.SetProduceMod(snConfig.Snapshot.ProduceE3)

@@ -351,6 +351,24 @@ func TestDecodeAndReadNoForkDigestExactPayloadRejectsSurplusOutputOfTheLastFrame
 	require.ErrorIs(t, err, ErrTrailingData)
 }
 
+// The decoder reads only the snappy chunks that hold the payload, so it does not wait for more of the stream. Surplus
+// bytes in a later chunk are therefore not seen.
+func TestDecodeAndReadNoForkDigestExactPayloadDoesNotReadALaterChunk(t *testing.T) {
+	var encoded bytes.Buffer
+	require.NoError(t, EncodeAndWrite(&encoded, &cltypes.Ping{Id: 7}))
+	payloadLen := encoded.Len()
+	surplus := snappy.NewBufferedWriter(&encoded)
+	_, err := surplus.Write([]byte{1})
+	require.NoError(t, err)
+	require.NoError(t, surplus.Close())
+
+	r := bytes.NewReader(encoded.Bytes())
+	ping := &cltypes.Ping{}
+	require.NoError(t, DecodeAndReadNoForkDigestExactPayload(r, ping, clparams.Phase0Version, 8))
+	require.Equal(t, uint64(7), ping.Id)
+	require.Equal(t, encoded.Len()-payloadLen, r.Len(), "the later chunk must stay unread")
+}
+
 type rawBytes []byte
 
 func (r rawBytes) EncodeSSZ(dst []byte) ([]byte, error) { return append(dst, r...), nil }

@@ -289,10 +289,13 @@ var cmdCommitmentVerify = &cobra.Command{
 }
 
 func commitmentVerify(ctx context.Context, logger log.Logger) error {
+	dirs := datadir.Open(datadirCli)
+	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
+		return err
+	}
 	if !statecfg.ExperimentalCommitmentV3 {
 		return errors.New("verify reads v3 commitment records; run with ERIGON_COMMITMENT_V3=true")
 	}
-	dirs := datadir.Open(datadirCli)
 	if salt, err := dbstate.GetStateIndicesSalt(dirs, false, logger); err != nil {
 		return err
 	} else if salt == nil {
@@ -324,9 +327,10 @@ var cmdCommitmentRebuild = &cobra.Command{
 	SilenceUsage: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		logger, ctx := debug.SetupCobra(cmd, "integration"), cmd.Context()
-		skipFilesDBGapCheck = statecfg.ExperimentalCommitmentV3
 		// The rebuild writes a file per shard and per merge; in-memory existence filters and hash indexes of those files grow the heap until the run ends.
 		statecfg.Schema.CommitmentDomain.ExistenceFilter = statecfg.ExistenceFilterRandom
+		commitmentRebuildOpen, clearsCommitmentState = true, !resume && !reset
+		defer func() { commitmentRebuildOpen, clearsCommitmentState = false, false }()
 		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, chaindata), true, logger)
 		if err != nil {
 			return fmt.Errorf("opening DB: %w", err)
@@ -335,6 +339,8 @@ var cmdCommitmentRebuild = &cobra.Command{
 		return commitmentRebuild(db, cmd.Context(), logger)
 	},
 }
+
+var commitmentRebuildOpen, clearsCommitmentState bool
 
 func commitmentRebuild(db kv.TemporalRwDB, ctx context.Context, logger log.Logger) error {
 	if clearCommitment && resume {
@@ -611,11 +617,21 @@ Examples:
 		if convertRestore && convertContinue {
 			return errors.New("--continue is mutually exclusive with --restore")
 		}
-		if statecfg.ExperimentalCommitmentV3 && !convertV3 && !convertRestore { // --v3 opens the files at their on-disk version; --restore opens none
-			return errors.New("commitment convert opens legacy commitment files; run it without ERIGON_COMMITMENT_V3=true")
-		}
 		if convertRestore {
 			return commitmentRestore(ctx, logger)
+		}
+		dirs := datadir.Open(datadirCli)
+		_, filesFound, envName, err := utils.SetCommitmentV3FromFiles(dirs)
+		if err != nil {
+			return err
+		}
+		if statecfg.ExperimentalCommitmentV3 && !convertV3 {
+			if envName != "" {
+				return fmt.Errorf("commitment convert opens legacy commitment files; %s=true is set", envName)
+			}
+			if filesFound {
+				return errors.New("commitment convert opens legacy commitment files; the datadir already holds v3 commitment files")
+			}
 		}
 		opts := dbstate.ConvertOpts{
 			TargetSqueeze:   convertSqueeze,

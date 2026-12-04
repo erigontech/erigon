@@ -770,7 +770,8 @@ func (imp *impl) ProcessParentExecutionPayload(s abstract.BeaconState, block clt
 	return imp.ApplyParentExecutionPayload(s, parentExecutionRequests)
 }
 
-// ProcessExecutionPayloadEnvelope processes the execution payload envelope for the Gloas fork.
+// ProcessExecutionPayloadEnvelope checks a Gloas envelope against the beacon state.
+// When execution validation is enabled, fork choice calls NewPayload after these checks pass.
 // [New in Gloas:EIP7732]
 func (imp *impl) ProcessExecutionPayloadEnvelope(s abstract.BeaconState, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error {
 	if signedEnvelope == nil || signedEnvelope.Message == nil {
@@ -866,6 +867,10 @@ func (imp *impl) ProcessExecutionPayloadEnvelope(s abstract.BeaconState, signedE
 		return fmt.Errorf("ProcessExecutionPayloadEnvelope: execution_requests root %v does not match committed bid execution_requests_root %v", requestsRoot, committedBid.ExecutionRequestsRoot)
 	}
 
+	return ValidatePayloadAgainstState(s, payload)
+}
+
+func ValidatePayloadAgainstState(s abstract.BeaconState, payload *cltypes.Eth1Block) error {
 	// Verify consistency of the parent hash with respect to the previous execution payload
 	if payload.ParentHash != s.GetLatestBlockHash() {
 		return errors.New("ProcessExecutionPayloadEnvelope: parent_hash mismatch with latest block hash")
@@ -895,8 +900,6 @@ func (imp *impl) ProcessExecutionPayloadEnvelope(s abstract.BeaconState, signedE
 	if payloadWithdrawalsRoot != expectedWithdrawalsRoot {
 		return errors.New("ProcessExecutionPayloadEnvelope: withdrawals root mismatch with expected")
 	}
-
-	// NOTE: execution_engine.verify_and_notify_new_payload is handled outside state transition
 
 	return nil
 }
@@ -1170,14 +1173,15 @@ func (imp *impl) processAttestationPostAltair(
 			if err != nil {
 				return nil, err
 			}
-			attesters := []uint64{}
-			for i, attester := range committee {
+			hasAttester := false
+			for i := range committee {
 				if attestation.AggregationBits.GetBitAt(committeeOffset + i) {
-					attesters = append(attesters, attester)
+					hasAttester = true
+					break
 				}
 			}
 			// assert len(committee_attesters) > 0
-			if len(attesters) == 0 {
+			if !hasAttester {
 				return nil, errors.New("processAttestationPostAltair: no attesters in committee")
 			}
 			committeeOffset += len(committee)
@@ -1889,10 +1893,11 @@ func (imp *impl) ProcessConsolidationRequest(s abstract.BeaconState, consolidati
 	}
 
 	// Initiate source validator exit and append pending consolidation
-	if err := s.SetExitEpochForValidatorAtIndex(int(sourceIndex), computeConsolidationEpochAndUpdateChurn(s, sourceValidator.EffectiveBalance())); err != nil {
+	exitEpoch := computeConsolidationEpochAndUpdateChurn(s, sourceValidator.EffectiveBalance())
+	if err := s.SetExitEpochForValidatorAtIndex(int(sourceIndex), exitEpoch); err != nil {
 		return err
 	}
-	if err := s.SetWithdrawableEpochForValidatorAtIndex(int(sourceIndex), sourceValidator.ExitEpoch()+s.BeaconConfig().MinValidatorWithdrawabilityDelay); err != nil {
+	if err := s.SetWithdrawableEpochForValidatorAtIndex(int(sourceIndex), exitEpoch+s.BeaconConfig().MinValidatorWithdrawabilityDelay); err != nil {
 		return err
 	}
 
@@ -1952,7 +1957,11 @@ func switchToCompoundingValidator(s abstract.BeaconState, vindex uint64) error {
 	if err := s.SetWithdrawalCredentialForValidatorAtIndex(int(vindex), newWc); err != nil {
 		return err
 	}
-	return state.QueueExcessActiveBalance(s, vindex, &validator)
+	validator, err = s.ValidatorForValidatorIndex(int(vindex))
+	if err != nil {
+		return err
+	}
+	return state.QueueExcessActiveBalance(s, vindex, validator)
 }
 
 // compute_consolidation_epoch_and_update_churn

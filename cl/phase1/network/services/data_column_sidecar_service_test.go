@@ -349,6 +349,22 @@ func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenFutureSlot_ReturnsEr
 	t.Equal(ErrIgnore, err)
 }
 
+// The proposer signature does not cover the column, so one signed header with an unknown parent could otherwise be
+// sent with any number of different columns, each costing a signature check before it is ignored.
+func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenParentUnknown_IgnoresBeforeSignatureCheck() {
+	verifyDataColumnSidecar = t.mockFuncs.VerifyDataColumnSidecar
+	blsVerify = t.mockFuncs.BlsVerify
+
+	t.mockSyncedData.EXPECT().Syncing().Return(false)
+	t.mockEthClock.EXPECT().GetCurrentSlot().Return(testSlot).AnyTimes()
+	t.mockFuncs.ctrl.RecordCall(t.mockFuncs, "VerifyDataColumnSidecar", gomock.Any()).Return(true).AnyTimes()
+	t.mockFuncs.ctrl.RecordCall(t.mockFuncs, "BlsVerify", gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(0)
+
+	err := t.dataColumnSidecarService.ProcessMessage(context.Background(), nil, createMockDataColumnSidecar(testSlot, 0, clparams.FuluVersion))
+
+	t.Equal(ErrIgnore, err)
+}
+
 // TestProcessMessage_WhenSlotTooOld_ReturnsErrIgnore tests finalized slot validation
 func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenSlotTooOld_ReturnsErrIgnore() {
 	// Setup mock functions
@@ -1253,6 +1269,7 @@ func (t *dataColumnSidecarTestSuite) TestGloasPendingQueueProcessesSidecarWhenBl
 	t.Require().Equal(int32(1), service.pendingGloasSidecars.count.Load())
 	t.finalizeGloasEpochAfterTestSlot()
 	t.expectGloasSidecarStored(testSlot, 0)
+	t.expectRelayOnNewGossipMock(service, sidecar)
 	service.forkChoice = &importingWhileFinalizing{
 		ForkChoiceStorageMock: t.mockForkChoice,
 		importBlock:           func() { t.importBlock(testBlockRoot, createMockGloasBlock(testSlot)) },
@@ -1452,6 +1469,7 @@ func (t *dataColumnSidecarTestSuite) TestGloasPendingQueueProcessesFinalizedSide
 	t.Require().Equal(int32(1), service.pendingGloasSidecars.count.Load())
 	t.finalizeGloasEpochAfterTestSlot()
 	t.expectGloasSidecarStored(testSlot, 0)
+	t.expectRelayOnNewGossipMock(service, sidecar)
 	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
 
 	service.pendingGloasSidecars.processPending(t.T().Context())
@@ -1507,6 +1525,7 @@ func (t *dataColumnSidecarTestSuite) TestGloasPendingQueueProcessesSidecarAtBlob
 	block := createMockGloasBlock(testSlot)
 	block.Block.Body.SignedExecutionPayloadBid.Message.BlobKzgCommitments.Append(&cltypes.KZGCommitment{})
 	t.importBlock(testBlockRoot, block)
+	t.expectRelayOnNewGossipMock(service, sidecar)
 	service.pendingGloasSidecars.processPending(t.T().Context())
 
 	t.Zero(service.pendingGloasSidecars.count.Load())
