@@ -189,6 +189,40 @@ func TestDeletionClearsStorage(t *testing.T) {
 	require.Equal(t, want.Hash(), root)
 }
 
+// TestWipeNeedsTheAccount: destroying the storage of an account the witness
+// holds by hash only is refused.
+func TestWipeNeedsTheAccount(t *testing.T) {
+	tr := stateTrie([]common.Address{alice, bob}, nil)
+	aliceHash := crypto.Keccak256Hash(alice[:])
+	nodes := proofNodes(t, tr, false, aliceHash[:])
+	addr := accounts.InternAddress(bob)
+	funded := accounts.NewAccount()
+	funded.Balance.SetUint64(1)
+	for name, write := range map[string]func(*witnessState) error{
+		"deleted": func(ws *witnessState) error { return ws.DeleteAccount(addr, nil) },
+		"deleted and funded": func(ws *witnessState) error {
+			if err := ws.DeleteAccount(addr, nil); err != nil {
+				return err
+			}
+			return ws.UpdateAccountData(addr, nil, &funded)
+		},
+		"created": func(ws *witnessState) error {
+			if err := ws.CreateContract(addr); err != nil {
+				return err
+			}
+			return ws.UpdateAccountData(addr, nil, eoa())
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ws, err := newWitnessState(nodes, nil, tr.Hash())
+			require.NoError(t, err)
+			require.NoError(t, write(ws))
+			_, err = ws.root()
+			require.ErrorIs(t, err, ErrIncompleteWitness)
+		})
+	}
+}
+
 // nibbles returns the first two nibbles of slot's key in alice's storage trie.
 func nibbles(slot common.Hash) (byte, byte) {
 	h := crypto.Keccak256Hash(slot[:])

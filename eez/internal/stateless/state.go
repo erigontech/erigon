@@ -266,7 +266,14 @@ func (s *witnessState) root() (common.Hash, error) {
 // into the same branch may spare.
 func (w *writes) apply(t, witness *trie.Trie) (common.Hash, error) {
 	for addr := range w.wiped {
+		// The deletion below removes an account left deleted with its storage.
+		if w.accounts[addr] == nil {
+			continue
+		}
 		addrHash := crypto.Keccak256Hash(addr[:])
+		if _, ok := t.GetAccount(addrHash[:]); !ok {
+			return common.Hash{}, fmt.Errorf("%w: account %x", ErrIncompleteWitness, addr)
+		}
 		t.DeleteSubtree(addrHash[:])
 	}
 	for addr, acc := range w.accounts {
