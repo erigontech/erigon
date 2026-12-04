@@ -226,3 +226,33 @@ func TestAttesterSlashingConcurrentSubmissionsStoreOnce(t *testing.T) {
 	require.Equal(t, 1, stored)
 	require.Len(t, store.operationsPool.AttesterSlashingsPool.Raw(), 1)
 }
+
+// The test path processes the slashing, which writes the equivocating set. It must not run
+// under the fork-choice read lock, or concurrent calls race on that set.
+func TestAttesterSlashingTestPathTakesWriteLock(t *testing.T) {
+	store, s, slashing := signedAttesterSlashingFixture(t)
+	require.NoError(t, store.syncedDataManager.OnOwnedHeadStateWithBlockRoot(s, common.Hash{1}))
+
+	const submissions = 8
+	start := make(chan struct{})
+	results := make(chan error, submissions)
+	for range submissions {
+		go func() {
+			<-start
+			results <- store.OnAttesterSlashing(slashing, true)
+		}()
+	}
+	close(start)
+	accepted := 0
+	for range submissions {
+		err := <-results
+		if errors.Is(err, ErrIgnore) {
+			continue
+		}
+		require.NoError(t, err)
+		accepted++
+	}
+	require.LessOrEqual(t, accepted, 1, "at most one call may process the slashing")
+	require.True(t, store.isUnequivocating(1))
+	require.Len(t, store.operationsPool.AttesterSlashingsPool.Raw(), 1)
+}
