@@ -133,16 +133,44 @@ func TestForkchoiceMissingSegmentOfBadBlockWithUnknownAncestor(t *testing.T) {
 	require.Nil(t, status.LatestValidHash)
 }
 
-func TestForkchoiceKnownBadHeadWithUnknownAncestor(t *testing.T) {
+func TestForkchoiceKnownBadHeadRefreshesLatestValidHash(t *testing.T) {
 	t.Parallel()
 
-	srv, downloader, _, head := newMissingSegmentServer(t, common.Hash{0x42})
-	downloader.ReportBadHeader(head.Hash(), nil, "invalid block")
+	posParent := makeParentHeader(999)
+	powParent := makeParentHeader(999)
+	powParent.Difficulty.SetUint64(1)
+	for name, tc := range map[string]struct {
+		parent *types.Header
+		want   common.Hash
+	}{
+		"proof_of_stake": {posParent, posParent.Hash()},
+		"proof_of_work":  {powParent, common.Hash{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, downloader, _, head := newForkchoiceResultServer(t, tc.parent, execmodule.ForkChoiceResult{})
+			state := &engine_types.ForkChoiceState{HeadHash: head.Hash()}
+			downloader.ReportBadHeader(state.HeadHash, nil, "invalid block")
+			checkLatestValidHash := func(want *common.Hash) {
+				t.Helper()
+				resp, err := srv.forkchoiceUpdated(t.Context(), state, nil, clparams.CapellaVersion)
+				require.NoError(t, err)
+				require.Equal(t, engine_types.InvalidStatus, resp.PayloadStatus.Status)
+				require.Equal(t, want, resp.PayloadStatus.LatestValidHash)
+			}
+			checkLatestValidHash(nil)
 
-	resp, err := srv.forkchoiceUpdated(t.Context(), &engine_types.ForkChoiceState{HeadHash: head.Hash()}, nil, clparams.CapellaVersion)
-	require.NoError(t, err)
-	require.Equal(t, engine_types.InvalidStatus, resp.PayloadStatus.Status)
-	require.Nil(t, resp.PayloadStatus.LatestValidHash)
+			stub := srv.executionService.(*stubExecutionModule)
+			stub.isCanonicalHashFunc = func(_ context.Context, hash common.Hash) (bool, error) {
+				return hash == head.ParentHash, nil
+			}
+			checkLatestValidHash(&tc.want)
+
+			stub.isCanonicalHashFunc = func(context.Context, common.Hash) (bool, error) {
+				return false, errors.New("unexpected parent lookup after caching the latest valid hash")
+			}
+			checkLatestValidHash(&tc.want)
+		})
+	}
 }
 
 func TestForkchoiceBadBlockReturnsLatestValidHash(t *testing.T) {

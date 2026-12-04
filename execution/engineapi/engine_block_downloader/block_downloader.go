@@ -321,17 +321,17 @@ func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *
 		if lookupErr != nil {
 			return lookupErr
 		}
-		return fmt.Errorf("bad block when validating batch download: tip=%s, latestValidHash=%s", block.Hash(), ancestorHash)
+		return fmt.Errorf("bad block when validating batch download: tip=%s, ancestorHash=%s", block.Hash(), ancestorHash)
 	case execmodule.ExecutionStatusTooFarAway:
 		e.logger.Debug(
 			"[EngineBlockDownloader] skipping validation of block batch download due to exec status too far away",
 			"tip", block.Hash(),
-			"latestValidHash", ancestorHash,
+			"ancestorHash", ancestorHash,
 		)
 	case execmodule.ExecutionStatusSuccess: // proceed to UpdateForkChoice
 	default:
 		return fmt.Errorf(
-			"unsuccessful status when validating batch download: status=%s, tip=%s, latestValidHash=%s",
+			"unsuccessful status when validating batch download: status=%s, tip=%s, ancestorHash=%s",
 			status,
 			block.Hash(),
 			ancestorHash,
@@ -345,7 +345,7 @@ func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *
 		e.logger.Debug(
 			"[EngineBlockDownloader] continuing block batch download after fork choice answered too far away",
 			"tip", block.Hash(),
-			"latestValidHash", executorHead,
+			"executorHead", executorHead,
 			"err", common.Deref(validationErr),
 		)
 		return nil
@@ -362,7 +362,7 @@ func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *
 	}
 	if fcuStatus != execmodule.ExecutionStatusSuccess {
 		return fmt.Errorf(
-			"unsuccessful status when updating fork choice for batch download: status=%s, tip=%s, latestValidHash=%s",
+			"unsuccessful status when updating fork choice for batch download: status=%s, tip=%s, executorHead=%s",
 			fcuStatus,
 			block.Hash(),
 			executorHead,

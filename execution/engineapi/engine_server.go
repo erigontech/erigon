@@ -691,6 +691,9 @@ func (e *EngineServer) getQuickPayloadStatusIfPossible(ctx context.Context, bloc
 		header = e.chainRW.GetHeader(ctx, blockHash, blockNumber)
 	} else {
 		header = e.chainRW.GetHeaderByHash(ctx, blockHash)
+		if header != nil {
+			parentHash = header.ParentHash
+		}
 	}
 
 	var td *uint256.Int
@@ -736,7 +739,12 @@ func (e *EngineServer) getQuickPayloadStatusIfPossible(ctx context.Context, bloc
 			// Continue processing so validation can recover the specific error.
 			e.logger.Debug(fmt.Sprintf("[%s] bad-block cache hit has empty validation error; re-validating to re-derive category", prefix), "hash", blockHash)
 		} else {
-			return e.recordBadBlock(blockHash, cachedErr, lastValidHash, nil)
+			var lookupErr error
+			// The parent may have been validated since the rejection was cached.
+			if lastValidHash == nil && parentHash != (common.Hash{}) {
+				lastValidHash, lookupErr = e.latestValidHashForBadPayload(ctx, blockHash, parentHash)
+			}
+			return e.recordBadBlock(blockHash, cachedErr, lastValidHash, lookupErr)
 		}
 	}
 

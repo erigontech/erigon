@@ -550,6 +550,35 @@ func TestNewPayloadBlobGasMismatchWithFailedParentLookup(t *testing.T) {
 	require.Equal(t, new(common.Hash), status.LatestValidHash)
 }
 
+func TestKnownBadPayloadWithoutStoredHeader(t *testing.T) {
+	t.Parallel()
+
+	srv, stub, payload := newValidPayloadServer(t)
+	srv.blockDownloader.ReportBadHeader(payload.BlockHash, nil, "invalid block")
+	lookupErr := errors.New("parent lookup failed")
+	stub.isCanonicalHashFunc = func(_ context.Context, hash common.Hash) (bool, error) {
+		require.Equal(t, payload.ParentHash, hash)
+		return false, lookupErr
+	}
+
+	fcu, err := srv.ForkchoiceUpdatedV2(t.Context(), &engine_types.ForkChoiceState{HeadHash: payload.BlockHash}, nil)
+	require.NoError(t, err)
+	require.Equal(t, engine_types.InvalidStatus, fcu.PayloadStatus.Status)
+	require.Nil(t, fcu.PayloadStatus.LatestValidHash)
+
+	status, err := srv.NewPayloadV2(t.Context(), payload)
+	require.ErrorIs(t, err, lookupErr)
+	require.Nil(t, status)
+
+	stub.isCanonicalHashFunc = nil
+	stub.isValidatedFunc = func(hash common.Hash) bool { return hash == payload.ParentHash }
+	status, err = srv.NewPayloadV2(t.Context(), payload)
+	require.NoError(t, err)
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Equal(t, &payload.ParentHash, status.LatestValidHash)
+	require.EqualError(t, status.ValidationError.Error(), "invalid block")
+}
+
 func TestNewPayloadInvalidBlockNumberWithStoredParent(t *testing.T) {
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: preCancunChainConfig()}))
 	chain, err := m.GenerateChain(2, func(int, *blockgen.BlockGen) {})
