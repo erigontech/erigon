@@ -496,7 +496,7 @@ func (s *Antiquary) mergeBlocks() error {
 		return nil
 	}
 	merger := snapshotsync.NewMerger(s.dirs.Tmp, 1, log.LvlDebug, nil, &chain.Config{}, s.logger)
-	ranges := merger.FindMergeRanges(s.sn.Ranges(false), snaptype.CaplinEnums.BeaconBlocks)
+	ranges := merger.FindMergeRanges(s.sn.Ranges(false), snaptype.CaplinEnums.BeaconBlocks, s.sn.BlocksAvailable())
 	if len(ranges) == 0 {
 		return nil
 	}

@@ -38,23 +38,20 @@ func NewMerger(tmpDir string, compressWorkers int, lvl log.Lvl, chainDB kv.RoDB,
 }
 func (m *Merger) DisableFsync() { m.noFsync = true }
 
-func (m *Merger) FindMergeRanges(currentRanges []Range, snapType snaptype.Enum) (toMerge []Range) {
+func (m *Merger) FindMergeRanges(currentRanges []Range, snapType snaptype.Enum, maxBlockNum uint64) (toMerge []Range) {
 	cfg := m.snCfg
 
 	// Ranges within MergeMinAgeSteps of the frontier are held back so peers can
 	// finish downloading them before they are consolidated away, mirroring the
 	// state-side clamp in Aggregator.mergeLoop; block files age in min-segment
-	// units where state ages in steps. Off by default.
+	// units where state ages in steps. Off by default, because maxBlockNum is
+	// advisory for callers that pass a value unrelated to the frontier.
 	holdNearFrontier := dbg.MergeMinAgeSteps > 0
 	var mergeCeiling uint64
 	if holdNearFrontier {
-		var frontier uint64
-		for _, r := range currentRanges {
-			frontier = max(frontier, r.To())
-		}
 		clamp := uint64(dbg.MergeMinAgeSteps) * snaptype.Erigon2MinSegmentSize
-		if frontier > clamp {
-			mergeCeiling = frontier - clamp
+		if maxBlockNum > clamp {
+			mergeCeiling = maxBlockNum - clamp
 		}
 	}
 

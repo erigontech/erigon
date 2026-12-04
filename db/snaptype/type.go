@@ -313,12 +313,7 @@ func (s SnapType) FileName(version Version, from uint64, to uint64) string {
 		version = s.versions.Current
 	}
 
-	// Auto-select naming per endpoint alignment (mirrors
-	// FileInfo.As and IdxFileName{,s}). Non-1000-aligned endpoints
-	// signal a block-side v4 file (mode-C/D emit or retire tail)
-	// whose on-disk name uses the raw-block v4 form so DirtySegment
-	// .Open resolves the correct path.
-	if from%Erigon2MinSegmentSize != 0 || to%Erigon2MinSegmentSize != 0 {
+	if namedAsV4(s.enum, from, to) {
 		return SegmentFileNameV4(version, from, to, s.enum)
 	}
 
@@ -370,6 +365,20 @@ func (s SnapType) Indexes() []Index {
 	return s.indexes
 }
 
+// namedAsV4 reports whether these endpoints take the raw-block v4 name rather
+// than the step-divided one. Non-1000-aligned endpoints are the v4 signature
+// emitted by mode-C/D unwind and the retire tail; a .seg and the .idx beside it
+// must answer this the same way, or the accessor is never found with its data.
+//
+// Caplin files are excluded: their ranges are small and rarely 1000-aligned, so
+// the alignment test says nothing about them, and v4 is a block-side lifecycle.
+func namedAsV4(enum Enum, from, to uint64) bool {
+	if IsCaplinType(enum) {
+		return false
+	}
+	return from%Erigon2MinSegmentSize != 0 || to%Erigon2MinSegmentSize != 0
+}
+
 func (s SnapType) BuildIndexes(ctx context.Context, info FileInfo, indexBuilder IndexBuilder, chainConfig *chain.Config, tmpDir string, p *background.Progress, lvl log.Lvl, logger log.Logger) error {
 	var salt uint32
 	if !IsCaplinType(s.enum) {
@@ -397,13 +406,7 @@ func (s SnapType) HasIndexFiles(info FileInfo, dirEntries []string, logger log.L
 }
 
 func (s SnapType) IdxFileNames(from uint64, to uint64) []string {
-	// Auto-select naming per endpoint alignment: production callers
-	// pass FileInfo.From/To (raw block coordinates). Non-1000-aligned
-	// endpoints are the block v4 signature emitted by mode-C/D unwind
-	// and retire tail — .idx names must match their sibling .seg's
-	// raw form so the accessor is discovered together with its data.
-	// Aligned endpoints continue to use the legacy step-divided form.
-	v4 := from%Erigon2MinSegmentSize != 0 || to%Erigon2MinSegmentSize != 0
+	v4 := namedAsV4(s.enum, from, to)
 	fileNames := make([]string, len(s.indexes))
 	for i, index := range s.indexes {
 		if v4 {
@@ -432,8 +435,7 @@ func (s SnapType) IdxFileName(ver version.Version, from uint64, to uint64, index
 		}
 	}
 
-	// Auto-select naming per endpoint alignment (see IdxFileNames comment).
-	if from%Erigon2MinSegmentSize != 0 || to%Erigon2MinSegmentSize != 0 {
+	if namedAsV4(s.enum, from, to) {
 		return IdxFileNameV4(ver, from, to, index[0].Name)
 	}
 	return IdxFileName(ver, from, to, index[0].Name)
@@ -613,7 +615,11 @@ func BuildIndexWithSnapName(ctx context.Context, info FileInfo, cfg recsplit.Rec
 	defer d.Close()
 
 	cfg.KeyCount = d.Count()
-	cfg.IndexFile = filepath.Join(info.Dir(), IdxFileName(info.Version, info.From, info.To, info.CaplinTypeString))
+	idxName := IdxFileName(info.Version, info.From, info.To, info.CaplinTypeString)
+	if namedAsV4(info.Type.Enum(), info.From, info.To) {
+		idxName = IdxFileNameV4(info.Version, info.From, info.To, info.CaplinTypeString)
+	}
+	cfg.IndexFile = filepath.Join(info.Dir(), idxName)
 	rs, err := recsplit.NewRecSplit(cfg, logger)
 	if err != nil {
 		return err

@@ -170,14 +170,8 @@ linters:
         - nil-compare
     modernize:
       # newexpr wants //go:fix inline on common.NewUint64 (391 call sites) — its own PR.
-      # embedlit and stringscut are gated on the go directive, which we carry ahead of
-      # upstream for ML-DSA, so they fire on 935 sites the upstream run never sees — and
-      # stringscut's strings.CutLast would not build at upstream's directive. Their own
-      # PR, or free once upstream bumps.
       disable:
         - newexpr
-        - embedlit
-        - stringscut
     staticcheck:
       # The only place staticcheck checks are turned off. A text: exclusion runs
       # the check and drops its output, which is how the SA/S1 gap this list
@@ -224,14 +218,6 @@ linters:
       - linters:
           - modernize
         path: _grpc\.pb\.go
-      # go1.27's vet tightened printf. These six files are byte-identical to upstream,
-      # whose directive is still 1.26.8, so only our ML-DSA bump makes the findings
-      # visible. The %w-on-pointer-error ones are real and worth an upstream PR; fixing
-      # them here would conflict with every later merge. Drop with the directive.
-      - linters:
-          - govet
-        text: '^printf: '
-        path: '^(execution/vm/instructions|rpc/jsonrpc/trace_types|rpc/requests/(account|trace|transaction|tx))\.go$'
       # errcheck v2.15+ flags bare channel receives of error types (e.g. <-errCh) as
       # unchecked errors. These are intentional drains to wait for channel closure.
       - linters:

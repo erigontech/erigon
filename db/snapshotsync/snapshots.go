@@ -2421,6 +2421,13 @@ func (s *BaseRoSnapshots) IndexMissed(ctx context.Context, logPrefix, tmpDir str
 		return fmt.Errorf("can't build missed indices: %w", ie)
 	}
 	if newIdxBuilt {
+		if ents, derr := os.ReadDir(s.dir); derr == nil {
+			var names []string
+			for _, e := range ents {
+				names = append(names, e.Name())
+			}
+			fmt.Printf("DBG post-build dir=%s files=%v\n", s.dir, names)
+		}
 		if err := s.OpenFolder(); err != nil {
 			return err
 		}

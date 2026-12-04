@@ -54,7 +54,7 @@ func TestFindMergeRanges_SkipsRangeStraddledByWideV4(t *testing.T) {
 		ranges = append(ranges, NewRange(from, from+1_000))
 	}
 
-	for _, r := range m.FindMergeRanges(ranges, 3_450_000) {
+	for _, r := range m.FindMergeRanges(ranges, snaptype.Unknown, 3_450_000) {
 		require.NotEqual(t, uint64(3_440_000), r.From(),
 			"[3440000, 3450000) is not tiled by the current ranges — "+
 				"[3440000, 3442048) lives inside the wide v4 #1 starting at 3400000")
@@ -74,7 +74,7 @@ func TestFindMergeRanges_ProposesFullyTiledRange(t *testing.T) {
 	}
 
 	var found bool
-	for _, r := range m.FindMergeRanges(ranges, 3_450_000) {
+	for _, r := range m.FindMergeRanges(ranges, snaptype.Unknown, 3_450_000) {
 		if r.From() == 3_440_000 && r.To() == 3_450_000 {
 			found = true
 		}
@@ -214,9 +214,9 @@ func TestFindMergeRanges_HoldsRangesNearFrontier(t *testing.T) {
 		ranges = append(ranges, NewRange(from, from+1_000))
 	}
 
-	require.Empty(t, m.FindMergeRanges(ranges, 3_610_000),
+	require.Empty(t, m.FindMergeRanges(ranges, snaptype.Unknown, 3_610_000),
 		"[3600000, 3610000) ends at the frontier — peers may still be pulling those segments")
-	require.NotEmpty(t, m.FindMergeRanges(ranges, 3_610_000+6_000),
+	require.NotEmpty(t, m.FindMergeRanges(ranges, snaptype.Unknown, 3_610_000+6_000),
 		"once the frontier has moved a full window past the range, it merges as before")
 }
 
@@ -232,5 +232,5 @@ func TestFindMergeRanges_WindowOffMergesAtFrontier(t *testing.T) {
 	for from := uint64(3_600_000); from < 3_610_000; from += 1_000 {
 		ranges = append(ranges, NewRange(from, from+1_000))
 	}
-	require.NotEmpty(t, m.FindMergeRanges(ranges, 3_610_000))
+	require.NotEmpty(t, m.FindMergeRanges(ranges, snaptype.Unknown, 3_610_000))
 }

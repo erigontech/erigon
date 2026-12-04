@@ -152,7 +152,7 @@ func TestFindMergeRange(t *testing.T) {
 		for i := range 24 {
 			RangesOld = append(RangesOld, NewRange(uint64(i*100_000), uint64((i+1)*100_000)))
 		}
-		found := merger.FindMergeRanges(RangesOld, snaptype.Unknown)
+		found := merger.FindMergeRanges(RangesOld, snaptype.Unknown, 0)
 
 		expect := Ranges{
 			NewRange(0, 500000),
@@ -167,7 +167,7 @@ func TestFindMergeRange(t *testing.T) {
 		for i := range uint64(24) {
 			RangesNew = append(RangesNew, NewRange(start+(i*100_000), start+((i+1)*100_000)))
 		}
-		found = merger.FindMergeRanges(RangesNew, snaptype.Unknown)
+		found = merger.FindMergeRanges(RangesNew, snaptype.Unknown, 0)
 
 		expect = Ranges{}
 		require.Equal(t, expect.String(), Ranges(found).String())
@@ -178,7 +178,7 @@ func TestFindMergeRange(t *testing.T) {
 		for i := range uint64(240) {
 			RangesOld = append(RangesOld, NewRange(i*10_000, (i+1)*10_000))
 		}
-		found := merger.FindMergeRanges(RangesOld, snaptype.Unknown)
+		found := merger.FindMergeRanges(RangesOld, snaptype.Unknown, 0)
 		var expect Ranges
 		for i := range uint64(4) {
 			expect = append(expect, NewRange(i*snaptype.Erigon2OldMergeLimit, (i+1)*snaptype.Erigon2OldMergeLimit))
@@ -194,7 +194,7 @@ func TestFindMergeRange(t *testing.T) {
 		for i := range uint64(240) {
 			RangesNew = append(RangesNew, NewRange(start+i*10_000, start+(i+1)*10_000))
 		}
-		found = merger.FindMergeRanges(RangesNew, snaptype.Unknown)
+		found = merger.FindMergeRanges(RangesNew, snaptype.Unknown, 0)
 		expect = nil
 		for i := range uint64(24) {
 			expect = append(expect, NewRange(start+i*snaptype.Erigon2MergeLimit, start+(i+1)*snaptype.Erigon2MergeLimit))
@@ -209,7 +209,7 @@ func TestFindMergeRange(t *testing.T) {
 			ranges = append(ranges, NewRange(from, from+10_000))
 		}
 		expect := Ranges{NewRange(700_000, 800_000), NewRange(800_000, 900_000), NewRange(900_000, 1_000_000)}
-		require.Equal(t, expect.String(), Ranges(merger.FindMergeRanges(ranges, snaptype.Unknown)).String())
+		require.Equal(t, expect.String(), Ranges(merger.FindMergeRanges(ranges, snaptype.Unknown, 0)).String())
 	})
 
 	t.Run("caplin", func(t *testing.T) {
@@ -223,8 +223,8 @@ func TestFindMergeRange(t *testing.T) {
 			expect = append(expect, NewRange(start+i*snaptype.Erigon2MergeLimit, start+(i+1)*snaptype.Erigon2MergeLimit))
 		}
 
-		require.Equal(t, expect.String(), Ranges(merger.FindMergeRanges(ranges, snaptype.CaplinEnums.BeaconBlocks)).String())
-		require.Empty(t, merger.FindMergeRanges(ranges, snaptype.CaplinEnums.BlobSidecars))
+		require.Equal(t, expect.String(), Ranges(merger.FindMergeRanges(ranges, snaptype.CaplinEnums.BeaconBlocks, 0)).String())
+		require.Empty(t, merger.FindMergeRanges(ranges, snaptype.CaplinEnums.BlobSidecars, 0))
 	})
 }
 
@@ -243,7 +243,7 @@ func TestFindMergeRanges_V4Pair_ProducesAlignedRange(t *testing.T) {
 		NewRange(3_491_000, 3_491_691), // v4 #1 (unwind section)
 		NewRange(3_491_691, 3_492_000), // v4 #2 (retire tail)
 	}
-	found := merger.FindMergeRanges(ranges, 3_492_000)
+	found := merger.FindMergeRanges(ranges, snaptype.Unknown, 3_492_000)
 
 	require.Len(t, found, 1, "one aligned merge candidate expected")
 	require.Equal(t, uint64(3_491_000), found[0].From(), "aligned merge starts at chunk From")
@@ -260,7 +260,7 @@ func TestFindMergeRanges_V4Pair_LoneV4NotFired(t *testing.T) {
 	ranges := []Range{
 		NewRange(3_491_000, 3_491_691), // v4 #1 alone
 	}
-	found := merger.FindMergeRanges(ranges, 3_492_000)
+	found := merger.FindMergeRanges(ranges, snaptype.Unknown, 3_492_000)
 
 	require.Empty(t, found, "lone v4 #1 must not fire a merge")
 }
@@ -276,7 +276,7 @@ func TestFindMergeRanges_V4Pair_MismatchedBoundaryRejected(t *testing.T) {
 		NewRange(3_491_000, 3_491_691),
 		NewRange(3_491_692, 3_492_000), // 1-block gap from previous To
 	}
-	found := merger.FindMergeRanges(ranges, 3_492_000)
+	found := merger.FindMergeRanges(ranges, snaptype.Unknown, 3_492_000)
 
 	require.Empty(t, found, "gap between v4 #1 end and v4 #2 start must reject merge")
 }
@@ -372,7 +372,7 @@ func TestMergeSnapshots(t *testing.T) {
 		merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
 		merger.DisableFsync()
 		require.NoError(s.OpenSegments(snaptype2.BlockSnapshotTypes, true))
-		Ranges := merger.FindMergeRanges(s.Ranges(false), snaptype.Unknown)
+		Ranges := merger.FindMergeRanges(s.Ranges(false), snaptype.Unknown, 0)
 		require.Len(Ranges, 3)
 		// NOTE: TestMergeSnapshots calls Merge with doIndex=false.
 		// Since the merged segment is not indexed, recalcVisibleFiles will not promote it
@@ -394,7 +394,7 @@ func TestMergeSnapshots(t *testing.T) {
 		merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
 		merger.DisableFsync()
 		require.NoError(s.OpenFolder())
-		Ranges := merger.FindMergeRanges(s.Ranges(false), snaptype.Unknown)
+		Ranges := merger.FindMergeRanges(s.Ranges(false), snaptype.Unknown, 0)
 		require.Empty(Ranges)
 		// doIndex=false, same rationale as above
 		err := merger.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, Ranges, s.Dir(), false, nil, nil)
@@ -822,7 +822,7 @@ func TestMergeRangeWithCoveredBodies(t *testing.T) {
 
 			merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
 			merger.DisableFsync()
-			ranges := merger.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+			ranges := merger.FindMergeRanges(s.Ranges(true), snaptype.Unknown, 0)
 			require.Equal(t, []Range{NewRange(90_000, 100_000)}, ranges)
 			require.NoError(t, merger.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, dir, false, nil, nil))
 			for _, typ := range snaptype2.BlockSnapshotTypes {
@@ -894,7 +894,7 @@ func TestMergeRangeUnderALargerBodiesFile(t *testing.T) {
 
 	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
 	merger.DisableFsync()
-	ranges := merger.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+	ranges := merger.FindMergeRanges(s.Ranges(true), snaptype.Unknown, 0)
 	require.Equal(t, []Range{NewRange(10_000, 20_000)}, ranges)
 	require.NoError(t, merger.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, dir, false, nil, nil))
 	for _, typ := range snaptype2.BlockSnapshotTypes {
@@ -2529,7 +2529,7 @@ func TestVisibleBlockFilesKeepOneLayoutAfterAnInterruptedMerge(t *testing.T) {
 
 	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
 	merger.DisableFsync()
-	ranges := merger.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+	ranges := merger.FindMergeRanges(s.Ranges(true), snaptype.Unknown, 0)
 	require.Equal(t, []Range{NewRange(0, 100_000)}, ranges)
 	require.NoError(t, merger.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, dir, false, nil, nil))
 	after, err := os.Stat(leftover)
@@ -2594,7 +2594,7 @@ func TestMergeFailsWhenAReusedOutputIsMissingFromDisk(t *testing.T) {
 
 			merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
 			merger.DisableFsync()
-			ranges := merger.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+			ranges := merger.FindMergeRanges(s.Ranges(true), snaptype.Unknown, 0)
 			require.Equal(t, []Range{NewRange(0, 100_000)}, ranges)
 			var deleted []string
 			onDelete := func(_ context.Context, files []string) error { deleted = append(deleted, files...); return nil }
@@ -2935,7 +2935,7 @@ func TestMergeSkippedTypeKeepsItsFilesAndStops(t *testing.T) {
 			d, s := mergeUnderLargerHeadersLayout(t, hidden)
 			m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
 			m.DisableFsync()
-			ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+			ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown, 0)
 			require.Equal(t, []Range{NewRange(100_000, 200_000)}, ranges)
 			var merged, deleted []string
 			onMerge := func(l []string) error { merged = append(merged, l...); return nil }
@@ -2955,7 +2955,7 @@ func TestMergeSkippedTypeKeepsItsFilesAndStops(t *testing.T) {
 			}
 			if hidden {
 				require.Equal(t, []Range{NewRange(0, 100_000), NewRange(100_000, 200_000)}, visibleRanges(s, snaptype2.Transactions))
-				require.Empty(t, m.FindMergeRanges(s.Ranges(true), snaptype.Unknown))
+				require.Empty(t, m.FindMergeRanges(s.Ranges(true), snaptype.Unknown, 0))
 				require.NoError(t, s.OpenFolder())
 				require.Equal(t, []Range{NewRange(0, 100_000), NewRange(100_000, 200_000)}, visibleRanges(s, snaptype2.Transactions))
 			}
@@ -2963,7 +2963,13 @@ func TestMergeSkippedTypeKeepsItsFilesAndStops(t *testing.T) {
 	}
 }
 
-// A range with no transactions file inside it cannot be merged, so Merge reports it instead of doing nothing.
+// A range with no transactions file inside it cannot be merged, so Merge reports it
+// instead of doing nothing.
+//
+// FindMergeRanges does not propose such a range here: rangesTile refuses a span no
+// whole range tiles, because filesByRangeOfType would drop the straddling file and
+// name the output for blocks it does not contain. So the range is handed to Merge
+// directly, which is the half this test is about.
 func TestMergeFailsWhenNoBaseFileIsInsideTheRange(t *testing.T) {
 	logger := log.New()
 	d := t.TempDir()
@@ -2976,8 +2982,7 @@ func TestMergeFailsWhenNoBaseFileIsInsideTheRange(t *testing.T) {
 	require.NoError(t, s.OpenFolder())
 	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
 	m.DisableFsync()
-	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
-	require.NotEmpty(t, ranges)
+	ranges := []Range{NewRange(200_000, 300_000)}
 	var merged []string
 	err := m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, false, func(l []string) error { merged = append(merged, l...); return nil }, nil)
 	require.ErrorContains(t, err, "no transactions file inside")
@@ -2992,7 +2997,7 @@ func TestMergeSkippedTypeIgnoresItsHiddenOutput(t *testing.T) {
 	require.Equal(t, []Range{NewRange(0, 200_000)}, visibleRanges(s, snaptype2.Headers))
 	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
 	m.DisableFsync()
-	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown, 0)
 	require.Equal(t, []Range{NewRange(100_000, 200_000)}, ranges)
 	var merged []string
 	onMerge := func(l []string) error { merged = append(merged, l...); return nil }
@@ -3011,7 +3016,7 @@ func TestMergeWithIndexUnderALargerBodiesFileFailsAndKeepsInputs(t *testing.T) {
 	require.NoError(t, err)
 	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
 	m.DisableFsync()
-	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown, 0)
 	require.Equal(t, []Range{NewRange(100_000, 200_000)}, ranges)
 	var merged, deleted []string
 	err = m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, true,
