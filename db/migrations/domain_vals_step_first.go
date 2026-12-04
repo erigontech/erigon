@@ -30,25 +30,19 @@ import (
 
 // upgradeDomainVals moves the step of domain values to the front of the key and
 // drops the DupSort flag, which tells that a chaindata still needs this upgrade.
-func upgradeDomainVals(tx kv.RwTx, tmpDir string, logger log.Logger) error {
+func upgradeDomainVals(tx kv.RwTx, tables kv.TableCfg, tmpDir string, logger log.Logger) error {
 	for d := range kv.DomainLen {
 		cfg := statecfg.Schema.GetDomainCfg(d)
 		logger.Info("[migration] step-first domain values", "table", cfg.ValuesTable)
-		if err := upgradeDomainValsTable(tx, cfg, tmpDir, logger); err != nil {
+		isDupSort := tables[cfg.ValuesTable].Flags&kv.DupSort != 0
+		if err := upgradeDomainValsTable(tx, cfg, isDupSort, tmpDir, logger); err != nil {
 			return fmt.Errorf("upgrade table %s: %w", cfg.ValuesTable, err)
 		}
 	}
 	return nil
 }
 
-func upgradeDomainValsTable(tx kv.RwTx, cfg statecfg.DomainCfg, tmpDir string, logger log.Logger) error {
-	c, err := tx.Cursor(cfg.ValuesTable)
-	if err != nil {
-		return err
-	}
-	defer c.Close()
-	_, isDupSort := c.(kv.CursorDupSort)
-	c.Close() // the table can't be re-created with an open cursor
+func upgradeDomainValsTable(tx kv.RwTx, cfg statecfg.DomainCfg, isDupSort bool, tmpDir string, logger log.Logger) error {
 	rows := etl.NewCollector(cfg.ValuesTable, tmpDir, etl.NewSortableBuffer(etl.BufferOptimalSize), logger)
 	defer rows.Close()
 	var newKey, prevKey []byte

@@ -318,7 +318,7 @@ func (m *Migrator) Apply(db kv.RwDB, migrationsDB kv.RwDB, dataDir, chaindata st
 	}
 	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
 		if kv.HasLegacyDomainVals(db) {
-			if err := upgradeDomainVals(tx, dirs.Tmp, logger); err != nil {
+			if err := upgradeDomainVals(tx, db.AllTables(), dirs.Tmp, logger); err != nil {
 				return err
 			}
 		}

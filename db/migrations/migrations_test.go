@@ -490,7 +490,7 @@ func TestDomainValsUpgradeRefusesMixedLayouts(t *testing.T) {
 	}).MustOpen()
 	defer db.Close()
 	step := binary.BigEndian.AppendUint64(nil, ^uint64(1))
-	upgrade := func(tx kv.RwTx) error { return upgradeDomainVals(tx, t.TempDir(), log.New()) }
+	upgrade := func(tx kv.RwTx) error { return upgradeDomainVals(tx, db.AllTables(), t.TempDir(), log.New()) }
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		return tx.Put(kv.TblReceiptVals, append(step, 0), []byte{42})
 	}))
@@ -505,7 +505,7 @@ func TestFailedDomainValsUpgradeKeepsOldRows(t *testing.T) {
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error { return tx.Put(kv.TblAccountVals, []byte("addr"), v) }))
 	failed := errors.New("failed")
 	require.ErrorIs(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return errors.Join(upgradeDomainVals(tx, t.TempDir(), log.New()), failed)
+		return errors.Join(upgradeDomainVals(tx, db.AllTables(), t.TempDir(), log.New()), failed)
 	}), failed)
 
 	db.Close()
