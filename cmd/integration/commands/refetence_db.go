@@ -94,7 +94,10 @@ var cmdMdbxToMdbx = &cobra.Command{
 		if toChaindata == "" {
 			return errors.New("--chaindata.to is required: it names the db to copy --chaindata into")
 		}
-		from, to := backup.OpenPair(chaindata, toChaindata, dbcfg.ChainDB, 0, logger)
+		from, to, err := backup.OpenPair(chaindata, toChaindata, dbcfg.ChainDB, 0, logger)
+		if err != nil {
+			return err
+		}
 		return backup.Kv2kv(ctx, from, to, nil, logger)
 	},
 }

@@ -438,7 +438,8 @@ func TestOpenPairKeepsTableFlags(t *testing.T) {
 	mdbx.New(dbcfg.ChainDB, log.New()).Path(from).WithTableCfg(func(kv.TableCfg) kv.TableCfg {
 		return kv.TableCfg{kv.HeaderNumber: {Flags: kv.DupSort}}
 	}).MustOpen().Close()
-	src, dst := OpenPair(from, t.TempDir(), dbcfg.ChainDB, 0, log.New())
+	src, dst, err := OpenPair(from, t.TempDir(), dbcfg.ChainDB, 0, log.New())
+	require.NoError(t, err)
 	defer src.Close()
 	defer dst.Close()
 	require.Equal(t, kv.DupSort, dst.AllTables()[kv.HeaderNumber].Flags)
@@ -447,9 +448,16 @@ func TestOpenPairKeepsTableFlags(t *testing.T) {
 func TestOpenPairRefusesDestinationWithOtherTableFlags(t *testing.T) {
 	from, to := t.TempDir(), t.TempDir()
 	mdbx.New(dbcfg.ChainDB, log.New()).Path(from).MustOpen().Close()
-	mdbx.New(dbcfg.ChainDB, log.New()).Path(to).WithTableCfg(func(kv.TableCfg) kv.TableCfg {
+	dstOpts := mdbx.New(dbcfg.ChainDB, log.New()).Path(to).WithTableCfg(func(kv.TableCfg) kv.TableCfg {
 		return kv.TableCfg{kv.HeaderNumber: {Flags: kv.DupSort}}
-	}).MustOpen().Close()
-	_, _, err := openPair(t.Context(), from, to, dbcfg.ChainDB, false, 0, 0, log.New())
-	require.ErrorContains(t, err, kv.HeaderNumber)
+	})
+	dstOpts.MustOpen().Close()
+	_, _, err := OpenPair(from, to, dbcfg.ChainDB, 0, log.New())
+	require.ErrorContains(t, err, "other flags")
+
+	dst := dstOpts.MustOpen()
+	defer dst.Close()
+	tables, err := tablesOnDisk(t.Context(), dst)
+	require.NoError(t, err)
+	require.Len(t, tables, 1, "a refused copy must not add tables")
 }
