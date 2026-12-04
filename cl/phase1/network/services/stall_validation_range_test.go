@@ -736,6 +736,86 @@ func signStallAttestation(t *testing.T, cfg *clparams.BeaconChainConfig, s *stal
 	copy(s.att.Signature[:], stallValidatorKey(t, s.att.AttesterIndex).Sign(root[:]).Bytes())
 }
 
+// The gossip window admits a vote for the first slot of the next epoch up to MaximumGossipClockDisparity before that
+// slot, so the epoch range must count the admitted slot even without a stall signal: with the head on the last slot
+// of its epoch (slot 351) and the clock 11.6 s into it (400 ms before slot 352), a vote for slot 352 is accepted.
+func TestValidationRangeCountsTheAdmittedSlotAtTheEpochBoundary(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.ElectraVersion, clparams.FuluVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			t.Run("attestation", func(t *testing.T) { testAdmittedSlotBoundaryAttestation(t, version) })
+			t.Run("aggregate", func(t *testing.T) { testAdmittedSlotBoundaryAggregate(t, version) })
+		})
+	}
+}
+
+// newAdmittedSlotBoundaryFixture publishes the head on the last slot of the anchor epoch + 1 and votes for the first
+// slot of the next epoch, with the clock 400 ms before that slot.
+func newAdmittedSlotBoundaryFixture(t *testing.T, version clparams.StateVersion) (*stallValidationFixture, *stallAttestationSetup, uint64) {
+	t.Helper()
+	f := newStallValidationFixture(t, version)
+	f.store.ClearStallObserved()
+	width := f.config.SlotsPerEpoch
+	headSlot := (state.Epoch(f.anchor)+2)*width - 1
+	target := solid.Checkpoint{Epoch: state.Epoch(f.anchor) + 2, Root: f.anchorRoot}
+	slot := target.Epoch * width
+	head, err := f.anchor.Copy()
+	require.NoError(t, err)
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(head, headSlot))
+	header := head.LatestBlockHeader()
+	header.Slot = headSlot
+	head.SetLatestBlockHeader(&header)
+	require.NoError(t, f.synced.OnHeadStateWithBlockRoot(head, f.anchorRoot))
+	f.synced.OnSelectedHead(f.anchorRoot, headSlot)
+	f.clock = clockAtSlot(&f.config, slot, -400*time.Millisecond)
+	s := newStallAttestationSetup(t, f, slot, target)
+	s.netCfg.MaximumGossipClockDisparity = clparams.ConfigDurationMSec(500 * time.Millisecond)
+	return f, s, slot
+}
+
+func testAdmittedSlotBoundaryAttestation(t *testing.T, version clparams.StateVersion) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
+		return true, nil
+	})
+	f, s, slot := newAdmittedSlotBoundaryFixture(t, version)
+	signStallAttestation(t, &f.config, s)
+	attPool := mock_services.NewMockAggregationPool(gomock.NewController(t))
+	attPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+	process := func(offset time.Duration) error {
+		service := NewAttestationService(t.Context(), f.store, attPool, clockAtSlot(&f.config, slot, offset),
+			f.synced, &f.config, s.netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil))
+		return service.ProcessMessage(t.Context(), &s.subnet, &AttestationForGossip{SingleAttestation: s.att, ImmediateProcess: true})
+	}
+	require.ErrorContains(t, process(-501*time.Millisecond), "not in propagation range")
+	require.NoError(t, process(-400*time.Millisecond))
+}
+
+func testAdmittedSlotBoundaryAggregate(t *testing.T, version clparams.StateVersion) {
+	f, s, slot := newAdmittedSlotBoundaryFixture(t, version)
+	committee, err := s.advanced.GetBeaconCommitee(slot, 0)
+	require.NoError(t, err)
+	aggregate, err := s.att.ToAttestation(0, len(committee), int(f.config.MaxCommitteesPerSlot), &f.config)
+	require.NoError(t, err)
+	signed := &cltypes.SignedAggregateAndProof{
+		Message: &cltypes.AggregateAndProof{AggregatorIndex: s.att.AttesterIndex, Aggregate: aggregate},
+	}
+	signed.SetVersion(version)
+	wire, err := signed.EncodeSSZ(nil)
+	require.NoError(t, err)
+	process := func(offset time.Duration) error {
+		service := NewAggregateAndProofService(t.Context(), f.synced, f.store, clockAtSlot(&f.config, slot, offset),
+			&f.config, s.netCfg, pool.NewOperationsPool(&f.config), true, NewBatchSignatureVerifier(t.Context(), nil))
+		decoded, err := service.DecodeGossipMessage("peer", wire, version)
+		if err != nil {
+			return err
+		}
+		decoded.ImmediateProcess = true
+		return service.ProcessMessage(t.Context(), nil, decoded)
+	}
+	require.ErrorContains(t, process(-501*time.Millisecond), "not in propagation range")
+	require.NoError(t, process(-400*time.Millisecond))
+}
+
 // stallValidatorKey derives the key of the fixture validators, whose secret scalars start at one.
 func stallValidatorKey(t *testing.T, validatorIndex uint64) *bls.PrivateKey {
 	t.Helper()

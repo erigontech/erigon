@@ -55,7 +55,7 @@ type BlockGen struct {
 	chain       []*types.Block
 	header      *types.Header
 	stateReader state.StateReader
-	ibs         *state.IntraBlockState
+	ibs         *state.TransactionState
 	versionMap  *state.VersionMap
 	blockIO     *state.VersionedIO
 	gasPool     *protocol.GasPool
@@ -81,7 +81,7 @@ func (b *BlockGen) SetCoinbase(addr common.Address) {
 		panic("coinbase can only be set once")
 	}
 	b.header.Coinbase = addr
-	b.gasPool = new(protocol.GasPool).AddGas(b.header.GasLimit)
+	b.gasPool = new(protocol.GasPool).AddGas(b.header.GasLimit).AddBlobGas(b.config.GetMaxBlobGasPerBlock(b.header.Time))
 }
 
 // SetExtra sets the extra data field of the generated block.
@@ -450,7 +450,7 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 	txNumIncrement := func() {
 		txNum++
 	}
-	genblock := func(i int, parent *types.Block, timestamp uint64, ibs *state.IntraBlockState, stateReader state.StateReader) (*types.Block, types.Receipts, error) {
+	genblock := func(i int, parent *types.Block, timestamp uint64, ibs *state.TransactionState, stateReader state.StateReader) (*types.Block, types.Receipts, error) {
 		txNumIncrement()
 		versionMap := ibs.VersionMap()
 

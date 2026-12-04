@@ -710,7 +710,7 @@ func TestCheckpointStateAttestingIndiciesCoversAllCommittees(t *testing.T) {
 	checkpointState := newCheckpointState(
 		&cfg,
 		public_keys_registry.NewInMemoryPublicKeysRegistry(),
-		validators,
+		beaconState.ValidatorSet(),
 		beaconState.RandaoMixes(),
 		beaconState.GenesisValidatorsRoot(),
 		beaconState.Fork(),

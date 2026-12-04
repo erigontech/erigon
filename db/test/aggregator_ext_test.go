@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"math"
 	"math/rand"
 	"path/filepath"
@@ -30,6 +31,7 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/dir"
@@ -309,7 +311,8 @@ func TestAggregatorV3_Merge(t *testing.T) {
 	}
 
 	t.Parallel()
-	db, agg, _ := testDbAndAggregatorv3(t, t.TempDir(), 10)
+	const stepSize = uint64(10)
+	db, agg, _ := testDbAndAggregatorv3(t, t.TempDir(), stepSize)
 
 	rwTx, err := db.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
@@ -382,25 +385,29 @@ func TestAggregatorV3_Merge(t *testing.T) {
 	err = rwTx.Commit()
 	require.NoError(t, err)
 
-	mustSeeFile := func(files []string, folderName, fileNameWithoutVersion string) bool { // file-version agnostic
-		for _, f := range files {
-			if strings.HasPrefix(f, folderName) && strings.HasSuffix(f, fileNameWithoutVersion) {
-				return true
-			}
+	pathWithoutVersion := func(path string) string {
+		folder, file, _ := strings.Cut(path, "/")
+		_, name, ok := strings.Cut(file, "-")
+		if !ok {
+			return path
 		}
-		return false
+		return folder + "/" + name
 	}
 
+	snapDir := agg.Dirs().Snap
 	onChangeCalls, onDelCalls := 0, 0
+	published := map[string]struct{}{}
+	retiredAt := map[string]int{}
 	agg.OnFilesChange(func(newFiles []string) {
 		if len(newFiles) == 0 {
 			return
 		}
 
 		onChangeCalls++
-		if onChangeCalls == 1 {
-			mustSeeFile(newFiles, "domain", "accounts.0-64.kv")
-			require.False(t, filepath.IsAbs(newFiles[0])) // expecting non-absolute paths (relative as of snapshots dir)
+		for _, path := range newFiles {
+			assert.False(t, filepath.IsAbs(path))
+			assert.FileExists(t, filepath.Join(snapDir, path))
+			published[pathWithoutVersion(path)] = struct{}{}
 		}
 	}, func(deletedFiles []string) {
 		if len(deletedFiles) == 0 {
@@ -408,17 +415,23 @@ func TestAggregatorV3_Merge(t *testing.T) {
 		}
 
 		onDelCalls++
-		if onDelCalls == 1 {
-			mustSeeFile(deletedFiles, "history", "accounts.0-1.v")
-			mustSeeFile(deletedFiles, "accessor", "accounts.0-1.vi")
-			require.False(t, filepath.IsAbs(deletedFiles[0])) // expecting non-absolute paths (relative as of snapshots dir)
+		for _, path := range deletedFiles {
+			assert.False(t, filepath.IsAbs(path))
+			retiredAt[pathWithoutVersion(path)] = onDelCalls
 		}
 	})
 
 	err = agg.BuildFiles(db, txs, collateAll)
 	require.NoError(t, err)
-	require.Equal(t, 6, onChangeCalls)
-	require.Equal(t, 7, onDelCalls)
+	require.Contains(t, published, "domain/accounts.0-64.kv")
+	require.Contains(t, retiredAt, "accessor/accounts.0-1.vi")
+	for step := range txs / stepSize {
+		item := fmt.Sprintf("accounts.%d-%d", step, step+1)
+		historyPath, indexPath := "history/"+item+".v", "idx/"+item+".ef"
+		require.Contains(t, retiredAt, historyPath)
+		require.Contains(t, retiredAt, indexPath)
+		require.LessOrEqual(t, retiredAt[historyPath], retiredAt[indexPath], item)
+	}
 
 	{ // prune
 		rwTx, err = db.BeginTemporalRw(t.Context())

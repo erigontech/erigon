@@ -120,7 +120,7 @@ func TestStructLoggerHaltedStepHasErrorAndNoCost(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			l := NewStructLogger(&LogConfig{Limit: tc.limit, DisableStorage: true, EnableMemory: true, EnableReturnData: true})
 			ibs := &mockIBS{}
-			l.env = &tracing.VMContext{IntraBlockState: ibs}
+			l.env = &tracing.VMContext{TransactionState: ibs}
 			runHaltedStep(l, ibs, tc)
 			l.OnExitV2(0, nil, mdgas.MdGasUsage{}, nil, false)
 
@@ -312,7 +312,7 @@ func TestStructLoggerTxEndError(t *testing.T) {
 func TestJSONLoggerOnSystemCallStartSetsEnv(t *testing.T) {
 	var buf bytes.Buffer
 	logger := NewJSONLogger(nil, &buf)
-	logger.OnSystemCallStartV2(&tracing.VMContext{Rules: &chain.Rules{IsAmsterdam: true}, IntraBlockState: &mockIBS{}})
+	logger.OnSystemCallStartV2(&tracing.VMContext{Rules: &chain.Rules{IsAmsterdam: true}, TransactionState: &mockIBS{}})
 
 	scope := &mockOpContext{}
 	logger.OnOpcodeV2(0, byte(vm.SSTORE), mdgas.MdGas{Execution: 100, State: 200}, mdgas.MdGasCost{Execution: 10, State: -30}, scope, nil, 0, nil)
