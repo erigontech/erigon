@@ -44,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
+	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
@@ -810,6 +811,21 @@ func TestFeeHistoryResultJSON(t *testing.T) {
 	got, err := json.Marshal(res)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"oldestBlock":"0x10","reward":[["0x0","0x3b9aca00"]],"baseFeePerGas":["0x1","0x8000000000000000000000000000000000000000000000000000000000000000"],"gasUsedRatio":[0.5]}`, string(got))
+}
+
+// A fee history with no blocks still holds the baseFeePerGas and gasUsedRatio
+// arrays that the spec requires.
+func TestFeeHistoryEmpty(t *testing.T) {
+	t.Parallel()
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
+		Config: chain.TestChainOsakaConfig,
+	}))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	result, err := api.FeeHistory(context.Background(), 0, rpc.LatestBlockNumber, nil)
+	require.NoError(t, err)
+	got, err := jsonstream.Marshal(result)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"oldestBlock":"0x0","baseFeePerGas":[],"gasUsedRatio":[]}`, string(got))
 }
 
 func TestFeeHistoryResultFastJSONMatchesEncodingJSON(t *testing.T) {
