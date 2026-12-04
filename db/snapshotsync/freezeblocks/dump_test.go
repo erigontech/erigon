@@ -28,6 +28,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -578,54 +579,83 @@ func (t forAmountObserverTx) ForAmount(table string, prefix []byte, amount uint3
 	})
 }
 
-func TestDumpTxsCollectsReadRowsBeforeCursorError(t *testing.T) {
+func TestDumpTxsWaitsForParsersOnCursorError(t *testing.T) {
 	records := signedDumpRecords(t, 5)
 	errCursor := errors.New("cursor failed")
+	cursorFailed := make(chan struct{})
 	db := forAmountObserverDB{RoDB: storedDumpBlock(t, records...), onRow: func(row int) error {
 		if row == 3 {
+			close(cursorFailed)
 			return errCursor
 		}
 		return nil
 	}}
-	var returned atomic.Bool
+	release := make(chan struct{})
 	var got [][]byte
-	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
-		if returned.Load() {
-			t.Error("collect called after DumpTxs returned")
-		}
-		if v != nil {
+	done := make(chan error, 1)
+	go func() {
+		_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
 			got = append(got, bytes.Clone(v))
-		}
-		return nil
-	}, 1, log.LvlError, log.New())
-	returned.Store(true)
+			if len(got) == 4 {
+				<-release
+			}
+			return nil
+		}, 1, log.LvlError, log.New())
+		done <- err
+	}()
+	<-cursorFailed
+	select {
+	case err := <-done:
+		t.Fatalf("DumpTxs returned while a collector was still running: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	err := <-done
 	require.ErrorIs(t, err, errCursor)
 	require.ErrorContains(t, err, "block: 1")
-	require.Len(t, got, 3)
-	for i, v := range got {
+	require.Len(t, got, 4)
+	require.Nil(t, got[0])
+	for i, v := range got[1:] {
 		require.Equal(t, records[i], v[1+20:], "record %d", i)
 	}
 }
 
 func TestDumpTxsPrefersRowErrorOverCursorError(t *testing.T) {
 	valid := signedDumpRecords(t, 5)
-	records := slices.Concat(valid[:3], [][]byte{{types.DynamicFeeTxType, 0xc0}}, valid[3:])
-	errCursor := errors.New("cursor failed")
-	db := forAmountObserverDB{RoDB: storedDumpBlock(t, records...), onRow: func(row int) error {
-		if row == 4 {
-			return errCursor
-		}
-		return nil
-	}}
-	var got int
-	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
-		if v != nil {
-			got++
-		}
-		return nil
-	}, 1, log.LvlError, log.New())
-	require.Error(t, err)
-	require.NotErrorIs(t, err, errCursor)
-	require.ErrorContains(t, err, "block: 1")
-	require.Equal(t, 3, got)
+	errCollect := errors.New("collector failed")
+	for name, tc := range map[string]struct {
+		records [][]byte
+		collect func(n int) error
+		cause   error
+	}{
+		"decode": {slices.Concat(valid[:3], [][]byte{{types.DynamicFeeTxType, 0xc0}}, valid[3:]), func(int) error { return nil }, rlp.EOL},
+		"collect": {valid, func(n int) error {
+			if n == 4 {
+				return errCollect
+			}
+			return nil
+		}, errCollect},
+	} {
+		t.Run(name, func(t *testing.T) {
+			errCursor := errors.New("cursor failed")
+			var cursorFailed atomic.Bool
+			db := forAmountObserverDB{RoDB: storedDumpBlock(t, tc.records...), onRow: func(row int) error {
+				if row == 4 {
+					cursorFailed.Store(true)
+					return errCursor
+				}
+				return nil
+			}}
+			var n int
+			_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func([]byte) error {
+				n++
+				return tc.collect(n)
+			}, 1, log.LvlError, log.New())
+			require.True(t, cursorFailed.Load())
+			require.ErrorIs(t, err, tc.cause)
+			require.NotErrorIs(t, err, errCursor)
+			require.ErrorContains(t, err, "block: 1")
+			require.Equal(t, 4, n)
+		})
+	}
 }

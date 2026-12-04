@@ -756,7 +756,7 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 				// first tx byte => sender address => tx rlp
 				if err := collect(valueBuf); err != nil {
 					failed = true
-					return err
+					return fmt.Errorf("%w, block: %d", err, blockNum)
 				}
 				return nil
 			})
