@@ -1875,7 +1875,6 @@ func (a *ApiHandler) produceBeaconBody(
 		attrs := a.payloadBuildAttributes(
 			baseState, blockRoot, targetSlot, feeRecipient, withdrawals, &slotNumber, targetGasLimit, stateVersion,
 		)
-		builderStartedAt := time.Now()
 		idBytes, err := a.engine.ForkChoiceUpdate(
 			ctx,
 			finalizedHash,
@@ -1892,6 +1891,9 @@ func (a *ApiHandler) produceBeaconBody(
 			executionErr = errors.New("produceBeaconBody: forkchoice update returned no payload ID (EL may be syncing)")
 			return
 		}
+		// The builder starts building once the forkchoice update returns, so a slow update must not
+		// use up its build time.
+		builderStartedAt := time.Now()
 		slotStart := a.ethClock.GetSlotTime(targetSlot)
 		warmup, preparedHead, preparedIDMismatch := a.preparedPayload.warmupAndMismatch(targetSlot, idBytes, builderStartedAt)
 		if preparedIDMismatch {

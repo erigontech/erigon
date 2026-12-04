@@ -1383,12 +1383,11 @@ func TestProductionUsesValidBuilderPayloadAfterSlotAdvance(t *testing.T) {
 	require.Equal(t, header.Data.Message.Value, block.ExecutionValue.String())
 }
 
-// relayHeaderWithValueForTest serves a valid signed relay header with the given value.
+// relayHeaderWithValueForTest serves a valid relay header with the given value.
 func relayHeaderWithValueForTest(t *testing.T, value string) func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash) {
 	return func(ctrl *gomock.Controller, handler *ApiHandler, postState *state.CachingBeaconState, targetSlot uint64, parentHash common.Hash) {
 		header := validBuilderHeaderForTest(t, postState, targetSlot, parentHash)
 		header.Data.Message.Value = value
-		signBuilderHeaderForTest(t, postState, header)
 		builderClient := relayClient(ctrl)
 		builderClient.EXPECT().GetHeader(gomock.Any(), int64(targetSlot), parentHash, gomock.Any()).Return(header, nil)
 		handler.builderClient = builderClient
