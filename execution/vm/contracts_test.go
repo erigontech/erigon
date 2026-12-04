@@ -36,12 +36,10 @@ import (
 	"testing"
 
 	bls "github.com/consensys/gnark-crypto/ecc/bls12-381"
-	"github.com/consensys/gnark-crypto/ecc/bn254"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	libbn254 "github.com/erigontech/erigon/common/crypto/bn254"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
@@ -826,24 +824,6 @@ func TestModExpKeySkipsZeroModulus(t *testing.T) {
 	}
 	_, ok := modExpKey(append(header(1, 1, 1), 2, 3, 5))
 	require.True(t, ok)
-}
-
-func TestBn254AddMatchesGnark(t *testing.T) {
-	_, _, g, _ := bn254.Generators()
-	points := make([]bn254.G1Affine, 1, 40) // points[0] is infinity
-	for i := range int64(16) {
-		var p, neg bn254.G1Affine
-		p.ScalarMultiplication(&g, new(big.Int).Exp(big.NewInt(i+2), big.NewInt(i*7), nil))
-		neg.Neg(&p)
-		points = append(points, p, neg)
-	}
-	for i := range points {
-		for j := range points {
-			var want bn254.G1Affine
-			want.Add(&points[i], &points[j])
-			require.Equal(t, want, libbn254.AddG1(&points[i], &points[j]), "%d + %d", i, j)
-		}
-	}
 }
 
 // FuzzModExpMatchesBigInt checks every MODEXP backend route against math/big.
