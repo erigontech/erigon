@@ -1474,7 +1474,7 @@ func (dt *DomainRoTx) unwind(
 		var retainedValue []byte
 		var found bool
 		for maxStep := kv.NoStepBound; ; {
-			value, storedStep, ok, err := seekVals(valsCursor, keyBuf, domainKey, 0, maxStep)
+			value, storedStep, ok, err := seekVals(valsCursor, keyBuf, domainKey, dt.FirstStepNotInFiles(), maxStep)
 			if err != nil {
 				return err
 			}
@@ -1483,10 +1483,7 @@ func (dt *DomainRoTx) unwind(
 			}
 			// Earlier restores can leave newer versions absent from this branch's diffs.
 			if storedStep <= step && storedStep != diffStep {
-				// A partial prune may leave rows already superseded by snapshot files.
-				if storedStep.LastTxNum(dt.stepSize) >= dt.files.EndTxNum() {
-					retainedValue, found = value, true
-				}
+				retainedValue, found = value, true
 				break
 			}
 			if err := valsCursor.DeleteCurrent(); err != nil {
