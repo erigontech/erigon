@@ -177,24 +177,42 @@ func TestMethodPack(t *testing.T) {
 		t.Errorf("expected %x got %x", sig, packed)
 	}
 
-	// test that we can't pack a negative value for a parameter that is specified as a uint
-	if _, err := abi.Pack("send", big.NewInt(-1)); !errors.Is(err, errInvalidSign) {
-		t.Fatalf("expected %v when packing a negative big.Int into a uint256 value, got %v", errInvalidSign, err)
+	// a *big.Int that does not fit in the parameter type must not be packed:
+	// it would be wrapped into a different number without an error
+	pow2 := func(e uint) *big.Int { return new(big.Int).Lsh(big.NewInt(1), e) }
+	rangeCases := []struct {
+		typ string
+		val *big.Int
+		ok  bool
+	}{
+		{"uint256", big.NewInt(-1), false},
+		{"uint256", pow2(256), false},
+		{"uint256", MaxUint256, true},
+		{"uint128", pow2(128), false},
+		{"uint128", new(big.Int).Sub(pow2(128), big.NewInt(1)), true},
+		{"uint24", pow2(24), false},
+		{"int256", pow2(256), false},
+		{"int256", new(big.Int).Neg(pow2(256)), false},
+		{"int256", pow2(255), false},
+		{"int256", MaxInt256, true},
+		{"int256", new(big.Int).Neg(pow2(255)), true},
+		{"int24", pow2(23), false},
+		{"int24", new(big.Int).Neg(new(big.Int).Add(pow2(23), big.NewInt(1))), false},
+		{"int24", new(big.Int).Sub(pow2(23), big.NewInt(1)), true},
+		{"int24", new(big.Int).Neg(pow2(23)), true},
 	}
-
-	// test that we can't pack a value that does not fit in 256 bits for a uint
-	// parameter, instead of silently truncating it
-	if _, err := abi.Pack("send", new(big.Int).Lsh(big.NewInt(1), 256)); !errors.Is(err, errOutOfRange) {
-		t.Fatalf("expected %v when packing a big.Int larger than 256 bits into a uint256 value, got %v", errOutOfRange, err)
-	}
-
-	// the largest uint256 value still packs
-	packed, err = abi.Pack("send", MaxUint256)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := bytes.Repeat([]byte{0xff}, 32); !bytes.Equal(packed[4:], want) {
-		t.Errorf("expected %x got %x", want, packed[4:])
+	for _, tc := range rangeCases {
+		ty, err := NewType(tc.typ, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = Arguments{{Type: ty}}.Pack(tc.val)
+		if tc.ok && err != nil {
+			t.Errorf("%s %v: unexpected error %v", tc.typ, tc.val, err)
+		}
+		if !tc.ok && !errors.Is(err, errOutOfRange) {
+			t.Errorf("%s %v: expected %v, got %v", tc.typ, tc.val, errOutOfRange, err)
+		}
 	}
 }
 

@@ -40,20 +40,29 @@ func packBytesSlice(bytes []byte, l int) []byte {
 // t.
 func packElement(t Type, reflectValue reflect.Value) ([]byte, error) {
 	switch t.T {
-	case UintTy:
-		// make sure to not pack a negative value into a uint type, nor a value
-		// that would be truncated to fit in a 256 bit word.
+	case IntTy, UintTy:
+		// make sure to not pack a *big.Int that does not fit in the parameter
+		// type: packNum would wrap it into a different number without an error.
 		if reflectValue.Kind() == reflect.Pointer {
-			val := reflectValue.Interface().(*big.Int)
-			if val.Sign() == -1 {
-				return nil, errInvalidSign
+			val, bits := reflectValue.Interface().(*big.Int), t.Size
+			if t.T == IntTy {
+				// signed range is [-2**(size-1), 2**(size-1)-1]. A negative value
+				// fits when its magnitude is at most 2**(size-1); that exact minimum
+				// is the only magnitude needing size bits, so test it with BitLen and
+				// TrailingZeroBits rather than negating the value, which would copy
+				// the magnitude on the reject path.
+				bits--
+				if val.Sign() < 0 {
+					if val.BitLen() > bits && !(val.BitLen() == bits+1 && val.TrailingZeroBits() == uint(bits)) {
+						return nil, errOutOfRange
+					}
+					return packNum(reflectValue), nil
+				}
 			}
-			if val.BitLen() > 256 {
+			if val.Sign() < 0 || val.BitLen() > bits {
 				return nil, errOutOfRange
 			}
 		}
-		return packNum(reflectValue), nil
-	case IntTy:
 		return packNum(reflectValue), nil
 	case StringTy:
 		return packBytesSlice([]byte(reflectValue.String()), reflectValue.Len()), nil

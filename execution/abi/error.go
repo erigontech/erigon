@@ -88,9 +88,8 @@ func (e *Error) Unpack(data []byte) (any, error) {
 }
 
 var (
-	errBadBool     = errors.New("abi: improperly encoded boolean value")
-	errInvalidSign = errors.New("abi: negatively-signed value cannot be packed into uint parameter")
-	errOutOfRange  = errors.New("abi: value larger than 256 bits cannot be packed into uint parameter")
+	errBadBool    = errors.New("abi: improperly encoded boolean value")
+	errOutOfRange = errors.New("abi: integer value out of range for parameter type")
 )
 
 // formatSliceString formats the reflection kind with the given slice size
