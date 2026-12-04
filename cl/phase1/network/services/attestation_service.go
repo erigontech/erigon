@@ -48,7 +48,9 @@ var (
 	computeCommitteeCountPerSlot = subnets.ComputeCommitteeCountPerSlot
 )
 
-func validationEpochRange(headState *state.CachingBeaconState, highestSeenSlot, currentSlot uint64, stallObserved bool) (uint64, uint64) {
+// maxValidationEpoch is the newest epoch whose shuffling the head state's own RANDAO mix serves. The older edge is
+// the shared gossip slot window, which already ran, and a target checkpoint state serves the epochs it admits.
+func maxValidationEpoch(headState *state.CachingBeaconState, highestSeenSlot, currentSlot uint64, stallObserved bool) uint64 {
 	headEpoch := state.Epoch(headState)
 	currEpoch := headEpoch
 	clockEpoch := max(currentSlot, highestSeenSlot) / headState.BeaconConfig().SlotsPerEpoch
@@ -63,7 +65,7 @@ func validationEpochRange(headState *state.CachingBeaconState, highestSeenSlot, 
 			currEpoch = min(clockEpoch, forkchoice.StallHorizonEpoch(headEpoch))
 		}
 	}
-	return state.PreviousEpoch(headState), currEpoch
+	return currEpoch
 }
 
 // stallWideningApplies reports whether the viewed head state is the selected head. The gossip gate checks this before
@@ -354,10 +356,9 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		if stallApplies {
 			currentSlot = max(currentSlot, slot)
 		}
-		prevEpoch, currEpoch := validationEpochRange(headState, s.forkchoiceStore.HighestSeen(), currentSlot, stallApplies)
-		if attEpoch < prevEpoch || attEpoch > currEpoch {
-			return fmt.Errorf("head epoch %d too far from attestation epoch %d (prev=%d, curr=%d): %w",
-				state.Epoch(headState), attEpoch, prevEpoch, currEpoch, ErrIgnore)
+		if maxEpoch := maxValidationEpoch(headState, s.forkchoiceStore.HighestSeen(), currentSlot, stallApplies); attEpoch > maxEpoch {
+			return fmt.Errorf("head epoch %d too far from attestation epoch %d (horizon=%d): %w",
+				state.Epoch(headState), attEpoch, maxEpoch, ErrIgnore)
 		}
 		return nil
 	}); err != nil {

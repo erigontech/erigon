@@ -63,8 +63,8 @@ type seenAggregateIndex struct {
 	index uint64
 }
 
-// seenAggregatorEpochs is how many target epochs seenAggregators keeps: validationEpochRange admits the previous
-// epoch of the head through the stall horizon, so the horizon age plus the previous and current epochs covers it.
+// seenAggregatorEpochs is how many target epochs seenAggregators keeps: the shared gossip slot window admits at most
+// the current epoch, the previous one and, for MAXIMUM_GOSSIP_CLOCK_DISPARITY, the one before it.
 const seenAggregatorEpochs = forkchoice.MaxTargetCheckpointBlockAge + 2
 
 // seenAggregators records, per target epoch, the root of the first valid aggregate of each aggregator. It keeps the
@@ -325,9 +325,8 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 			// its own epoch is not rejected by the wall-clock reading.
 			currentSlot = max(currentSlot, slot)
 		}
-		prevEpoch, currEpoch := validationEpochRange(headState, a.forkchoiceStore.HighestSeen(), currentSlot, stallApplies)
-		if epoch < prevEpoch || epoch > currEpoch {
-			return fmt.Errorf("%w: epoch outside validation range: %d (prev=%d, curr=%d)", ErrIgnore, epoch, prevEpoch, currEpoch)
+		if maxEpoch := maxValidationEpoch(headState, a.forkchoiceStore.HighestSeen(), currentSlot, stallApplies); epoch > maxEpoch {
+			return fmt.Errorf("%w: epoch outside validation range: %d (horizon=%d)", ErrIgnore, epoch, maxEpoch)
 		}
 		return nil
 	}); err != nil {
