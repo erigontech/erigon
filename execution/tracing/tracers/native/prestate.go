@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
+	"github.com/erigontech/erigon/execution/tracing/tracers/logger"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -153,7 +154,7 @@ func newPrestateTracer(ctx *tracers.Context, cfg json.RawMessage) (*tracers.Trac
 			OnSystemCallStartV2: t.OnSystemCallStartV2,
 			OnTxEndV2:           t.OnTxEndV2,
 			OnOpcodeV2:          t.OnOpcodeV2,
-			OnOpcodeMask:        prestateOpcodes,
+			OnOpcodeMask:        logger.StateAccessOpcodes,
 			OnExitV2:            t.OnExitV2,
 			OnAccountRead:       t.OnAccountRead,
 		},
@@ -178,15 +179,6 @@ func (t *prestateTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasU
 		account.selfdestructed = selfdestructed
 	}
 }
-
-// prestateOpcodes are the only opcodes OnOpcodeV2 reacts to.
-var prestateOpcodes = tracing.NewOpcodeMask(
-	byte(vm.SLOAD), byte(vm.SSTORE),
-	byte(vm.EXTCODECOPY), byte(vm.EXTCODEHASH), byte(vm.EXTCODESIZE),
-	byte(vm.BALANCE), byte(vm.SELFDESTRUCT),
-	byte(vm.DELEGATECALL), byte(vm.CALL), byte(vm.STATICCALL), byte(vm.CALLCODE),
-	byte(vm.CREATE), byte(vm.CREATE2),
-)
 
 // OnOpcodeV2 implements the EVMLogger interface to trace a single step of VM execution.
 func (t *prestateTracer) OnOpcodeV2(pc uint64, opcode byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, rData []byte, depth int, err error) {
