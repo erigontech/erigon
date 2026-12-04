@@ -18,12 +18,14 @@ package state_accessors
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
@@ -349,4 +351,123 @@ func TestSlotDataReadSlotDataPreGloasReturnsZeroGloasFields(t *testing.T) {
 	require.Equal(t, clparams.ElectraVersion, sd.Version)
 	require.Equal(t, uint64(1), sd.Eth1DepositIndex)
 	require.Equal(t, uint64(9), sd.EarliestConsolidationEpoch)
+}
+
+func TestValidateSlotDataWordRejectsMalformedFrames(t *testing.T) {
+	encode := func(t *testing.T, version clparams.StateVersion) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		require.NoError(t, (&SlotData{
+			Version:        version,
+			Eth1Data:       &cltypes.Eth1Data{},
+			Fork:           &cltypes.Fork{},
+			Eth1DataLength: 1,
+		}).Serialize(&buf))
+		return buf.Bytes()
+	}
+
+	t.Run("unsupported version", func(t *testing.T) {
+		raw := encode(t, clparams.ElectraVersion)
+		raw[0] = byte(clparams.HezeVersion + 1)
+		require.Error(t, ValidateSlotDataWord(raw))
+	})
+	t.Run("declared length", func(t *testing.T) {
+		raw := encode(t, clparams.ElectraVersion)
+		binary.BigEndian.PutUint64(raw[1:9], uint64(len(raw)))
+		require.Error(t, ValidateSlotDataWord(raw))
+	})
+	t.Run("truncated payload", func(t *testing.T) {
+		raw := encode(t, clparams.ElectraVersion)
+		raw = raw[:len(raw)-1]
+		require.Error(t, ValidateSlotDataWord(raw))
+	})
+	t.Run("trailing bytes", func(t *testing.T) {
+		raw := append(encode(t, clparams.ElectraVersion), 0)
+		require.Error(t, ValidateSlotDataWord(raw))
+	})
+	t.Run("version without payload", func(t *testing.T) {
+		raw := encode(t, clparams.ElectraVersion)
+		raw[0] = byte(clparams.GloasVersion)
+		require.Error(t, ValidateSlotDataWord(raw))
+	})
+}
+
+func TestSlotDataDeserializeAcceptsVersionedRows(t *testing.T) {
+	for _, version := range []clparams.StateVersion{
+		clparams.Phase0Version,
+		clparams.CapellaVersion,
+		clparams.ElectraVersion,
+		clparams.FuluVersion,
+		clparams.GloasVersion,
+	} {
+		t.Run(version.String(), func(t *testing.T) {
+			want := &SlotData{
+				Version:          version,
+				Eth1Data:         &cltypes.Eth1Data{},
+				Eth1DepositIndex: 1,
+				Fork:             &cltypes.Fork{Epoch: 2},
+			}
+			var buf bytes.Buffer
+			require.NoError(t, want.Serialize(&buf))
+			require.NoError(t, ValidateSlotDataWord(buf.Bytes()))
+
+			got := &SlotData{}
+			require.NoError(t, got.Deserialize(&buf))
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+func TestSlotDataDeserializeReadsConsecutiveFrames(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		name := "current"
+		if legacy {
+			name = "legacy Electra queues"
+		}
+		t.Run(name, func(t *testing.T) {
+			raw := encodeElectraSlotDataWord(t, legacy)
+			var frames bytes.Buffer
+			frames.Write(raw)
+			frames.Write(raw)
+			for range 2 {
+				var row SlotData
+				require.NoError(t, row.Deserialize(&frames))
+				require.Equal(t, clparams.ElectraVersion, row.Version)
+				require.EqualValues(t, 42, row.ValidatorLength)
+			}
+			require.Zero(t, frames.Len())
+		})
+	}
+}
+
+func encodeElectraSlotDataWord(t *testing.T, legacy bool) []byte {
+	t.Helper()
+	row := SlotData{Version: clparams.ElectraVersion, Eth1Data: &cltypes.Eth1Data{}, Fork: &cltypes.Fork{}, ValidatorLength: 42}
+	var encoded bytes.Buffer
+	require.NoError(t, row.Serialize(&encoded))
+	raw := encoded.Bytes()
+	if legacy {
+		firstOffset := uint32(len(raw) - 9 + 3*4)
+		deposits := make([]byte, (&solid.PendingDeposit{}).EncodingSizeSSZ())
+		raw = binary.LittleEndian.AppendUint32(raw, firstOffset)
+		raw = binary.LittleEndian.AppendUint32(raw, firstOffset+uint32(len(deposits)))
+		raw = binary.LittleEndian.AppendUint32(raw, firstOffset+uint32(len(deposits)))
+		raw = append(raw, deposits...)
+		binary.BigEndian.PutUint64(raw[1:9], uint64(len(raw)-9))
+	}
+	return raw
+}
+
+func TestValidateSlotDataWordChecksLegacyQueueOffsets(t *testing.T) {
+	raw := encodeElectraSlotDataWord(t, true)
+	require.NoError(t, ValidateSlotDataWord(raw))
+
+	invalid := bytes.Clone(raw)
+	offset := len(encodeElectraSlotDataWord(t, false))
+	binary.LittleEndian.PutUint32(invalid[offset:offset+4], 0)
+	require.Error(t, ValidateSlotDataWord(invalid))
+
+	invalid = raw[:len(raw)-1]
+	binary.BigEndian.PutUint64(invalid[1:9], uint64(len(invalid)-9))
+	require.Error(t, ValidateSlotDataWord(invalid))
 }
