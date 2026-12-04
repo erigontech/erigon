@@ -1856,9 +1856,9 @@ func GetConfigsByNetworkName(net string) (*NetworkConfig, *BeaconChainConfig, Ne
 		networkCfg, beaconCfg := GetConfigsByNetwork(chainspec.HoodiChainID)
 		return networkCfg, beaconCfg, chainspec.HoodiChainID, nil
 	case networkname.Bloatnet:
-		// Bloatnet uses mainnet CL config but on isolated network
-		networkCfg, beaconCfg := GetConfigsByNetwork(chainspec.MainnetChainID)
-		return networkCfg, beaconCfg, chainspec.MainnetChainID, nil
+		// Bloatnet shares mainnet's chain ID but has its own genesis and fork schedule.
+		networkCfg, beaconCfg := GetConfigsByNetwork(chainspec.BloatnetNetworkID)
+		return networkCfg, beaconCfg, chainspec.BloatnetNetworkID, nil
 	default:
 		return nil, nil, chainspec.MainnetChainID, errors.New("chain not found")
 	}
