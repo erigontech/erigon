@@ -4089,20 +4089,40 @@ func TestCancellationStopsPreparationBetweenInputs(t *testing.T) {
 }
 
 func TestDeferredSetCodeSharesRetryAcrossSenderPenalties(t *testing.T) {
-	ctx, pool, _, _ := newTestPool(t)
+	checkSharedPreparationRetry(t, chain.AllProtocolChanges, func(id byte) *TxnSlot {
+		return encodeRemoteTxn(t, newTestSetCodeTxnSlot(3, 0, 1, uint64(id), 100_000))
+	})
+}
+
+func TestDeferredBlobsShareRetryAcrossSenderPenalties(t *testing.T) {
+	checkSharedPreparationRetry(t, testforks.Forks["Prague"], func(id byte) *TxnSlot {
+		// The penalty frees nonce 1, so the blob has a contiguous nonce chain.
+		blob := makeBlobSlot(id, false)
+		blob.Nonce = 1
+		blob.Txn.(*types.BlobTx).Nonce = blob.Nonce
+		return &blob
+	})
+}
+
+func checkSharedPreparationRetry(t *testing.T, config *chain.Config, deferred func(id byte) *TxnSlot) {
+	t.Helper()
+	ctx, pool, _, _ := newTestPool(t, config)
 	senders := []common.Address{{1}, {2}, {3}, {4}}
-	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, senders...), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	block := newBlockChangeForAccounts(common.Hash{1}, 0, senders...)
+	block.BlockGasLimit = 30_000_000
+	require.NoError(t, pool.OnNewBlock(ctx, block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 	pool.cfg.AccountSlots = 1
 
 	var pooled, inputs TxnSlots
 	var want []txpoolcfg.DiscardReason
 	for i, sender := range senders {
-		feeCap := uint64(i + 2) // Give each sender's transactions distinct hashes.
+		id := byte(i + 2)
+		feeCap := uint64(id) // Give each sender's transactions distinct hashes.
 		for nonce := range uint64(2) {
 			pooled.Append(encodeRemoteTxn(t, newTestTxnSlot(nonce, 0, 1, feeCap, 100_000)), sender[:], false)
 		}
 		inputs.Append(encodeRemoteTxn(t, newTestTxnSlot(2, 0, 1, feeCap, 100_000)), sender[:], false)
-		inputs.Append(encodeRemoteTxn(t, newTestSetCodeTxnSlot(3, 0, 1, feeCap, 100_000)), sender[:], false)
+		inputs.Append(deferred(id), sender[:], false)
 		want = append(want, txpoolcfg.Spammer, txpoolcfg.Success)
 	}
 	pool.AddRemoteTxns(ctx, pooled, nil, nil)
@@ -4111,7 +4131,7 @@ func TestDeferredSetCodeSharesRetryAcrossSenderPenalties(t *testing.T) {
 
 	cache := &stateViewProbe{Cache: pool._stateCache}
 	pool._stateCache = cache
-	pool.AddRemoteTxns(ctx, inputs, nil, nil)
+	pool.AddRemoteTxns(ctx, inputs, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
 	reasons, err := pool.processRemoteBatch(ctx)
 	require.NoError(t, err)
 	require.Equal(t, want, reasons)

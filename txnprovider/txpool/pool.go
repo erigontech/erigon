@@ -1827,6 +1827,7 @@ type admissionBatch struct {
 	txns                 []txnAdmission
 	hasFrames            bool
 	needsInitialPrecheck bool // stays fixed as individual inputs clear needsPreparation
+	hasPlannedEvictions  bool // eligibility for preparation may depend on slots that sender penalties would free
 	cellsByHash          blobCells
 }
 
@@ -1881,7 +1882,7 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 		return batch, nil
 	}
 	err := p.withLockedState(ctx, nil, func(_ kv.TemporalTx, state kvcache.CacheView) error {
-		view := admissionView{state: state, precheckOnly: true}
+		view := admissionView{state: state, partial: true}
 		// Register only the senders this precheck uses to avoid allocating IDs for
 		// other inputs. Release unused IDs before unlocking because cancellation
 		// can stop the request before admission registers the full batch.
@@ -1936,9 +1937,9 @@ func (p *TxPool) precheckBlobNonceGap(a *txnAdmission, batch *admissionBatch, vi
 		return err
 	}
 	senderSlots := uint64(p.all.count(txn.SenderID) - evicted.count)
-	if view.precheckOnly && len(batch.txns) > 1 && senderSlots > p.cfg.AccountSlots {
-		// Another input can still evict this sender's predecessors. If the retry
-		// depends on them, wait until admission has considered all penalties.
+	if view.partial && len(batch.txns) > 1 && senderSlots > p.cfg.AccountSlots {
+		// Until the penalties are final, another input can still evict these
+		// predecessors. Prepare the blob only if it qualifies without them.
 		senderSlots = 0
 	}
 	// Each remaining pooled entry can fill at most one position in the sender's
@@ -1956,13 +1957,14 @@ func (p *TxPool) precheckBlobNonceGap(a *txnAdmission, batch *admissionBatch, vi
 // finishes or skips that work for at least one more input.
 func (p *TxPool) prepareCandidates(ctx context.Context, batch *admissionBatch) error {
 	var offenders kzgOffenders
+	var needsNewPlan bool
 	for i := range batch.txns {
 		a := &batch.txns[i]
 		if !a.needsPreparation {
-			// Restore any fixed rejection. Admission recomputes state-dependent
-			// reasons against the fresh view it opens after preparation.
+			// Restore fixed rejections even after a proof failure stops preparation.
+			// Admission recomputes state-dependent reasons against a fresh view.
 			a.reason = a.fixedReason
-		} else if a.reason == txpoolcfg.NotSet {
+		} else if !needsNewPlan && a.reason == txpoolcfg.NotSet {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -1975,6 +1977,9 @@ func (p *TxPool) prepareCandidates(ctx context.Context, batch *admissionBatch) e
 			default:
 				if reason := p.validateBlobSidecar(a.txn, batch.cellsByHash); reason != txpoolcfg.Success {
 					a.reason = reason
+					// A bad proof skips later inputs from its peer. If that cancels a
+					// sender penalty, later inputs can no longer use the slots it would free.
+					needsNewPlan = batch.hasPlannedEvictions && !a.local && reason == txpoolcfg.UnmatchedBlobTxExt
 				}
 			}
 			a.fixedReason = a.reason
@@ -2007,7 +2012,6 @@ func (o *kzgOffenders) add(source remoteSource) {
 func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) error {
 	view := admissionView{state: state}
 	var offenders kzgOffenders
-	var retryAfterPreparation bool
 	for i := range batch.txns {
 		a := &batch.txns[i]
 		if a.needsPreparation {
@@ -2015,8 +2019,9 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 				return err
 			}
 		}
-		if view.precheckOnly {
-			// Collect the other eligible inputs for the same preparation pass.
+		if batch.hasFrames && view.partial {
+			// Frame batches have no later remote penalties to plan. Collect the
+			// remaining eligible inputs and validate the batch after preparation.
 			continue
 		}
 		// A deferred input's Spammer result is provisional. If the peer's earlier
@@ -2028,11 +2033,11 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 		}
 		if a.reason == txpoolcfg.NotSet {
 			if a.needsPreparation {
-				// Keep planning penalties past SetCode and local blobs. A pending remote
-				// proof can skip a later penalty and change the slots available to other
-				// inputs. Frame batches have no later remote penalties to plan.
-				retryAfterPreparation = true
-				view.precheckOnly = batch.hasFrames || (!a.local && a.txn.TxType() == BlobTxnType)
+				// Plan later sender penalties assuming pending remote proofs pass.
+				// Admission will recheck the plan before applying any eviction.
+				if batch.hasFrames || (!a.local && a.txn.TxType() == BlobTxnType) {
+					view.partial = true
+				}
 				continue
 			}
 			if err := p.validateCandidate(a, &view, batch.cellsByHash, false); err != nil {
@@ -2045,24 +2050,28 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 			offenders.add(a.source)
 		}
 	}
-	if (view.precheckOnly || len(view.evicted) > 0) && !batch.hasFrames && p.cfg.MaxNonceGap != 0 {
-		// Even a later penalty can remove a predecessor needed by an earlier blob.
-		// When preparation interrupts this pass, some penalties are still undecided.
-		retryAfterPreparation = false
-		for i := range batch.txns {
-			a := &batch.txns[i]
-			if err := p.precheckBlobNonceGap(a, batch, &view); err != nil {
-				return err
-			}
-			if a.needsPreparation && a.reason == txpoolcfg.NotSet {
-				retryAfterPreparation = true
+	if batch.needsInitialPrecheck {
+		batch.hasPlannedEvictions = len(view.evicted) > 0
+		if (view.partial || batch.hasPlannedEvictions) && !batch.hasFrames && p.cfg.MaxNonceGap != 0 {
+			// Even a later penalty can remove a predecessor needed by an earlier blob.
+			// Check the nonce gap again with all the evictions planned in this pass.
+			for i := range batch.txns {
+				if err := p.precheckBlobNonceGap(&batch.txns[i], batch, &view); err != nil {
+					return err
+				}
 			}
 		}
-	}
-	// A nonce update can leave nothing to prepare. A pass that skipped validation
-	// must still retry before it applies penalties or inserts transactions.
-	if view.precheckOnly || retryAfterPreparation {
-		return errPreparationRequired
+		// A nonce update can leave nothing to prepare. A pass that skipped validation
+		// or assumed remote proofs would pass must still retry before insertion.
+		if view.partial {
+			return errPreparationRequired
+		}
+		for i := range batch.txns {
+			a := &batch.txns[i]
+			if a.needsPreparation && a.reason == txpoolcfg.NotSet {
+				return errPreparationRequired
+			}
+		}
 	}
 	for _, mt := range view.evicted {
 		p.removeFromSubPool(mt, "punishSpammer")
@@ -2117,7 +2126,7 @@ type admissionView struct {
 	bySender     map[uint64]senderPenalty
 	evicted      []*metaTxn
 	evictedBlobs uint64
-	precheckOnly bool
+	partial      bool
 }
 
 // A penalty removes a suffix in the sender index, stopping at the first local

@@ -338,18 +338,24 @@ func TestDeferredBlobProofFailureSkipsSetCodeRecovery(t *testing.T) {
 	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, testforks.Forks["Prague"])
 	bad := makeBlobSlot(1, true)
 	setCode := remoteSetCodeTxn(t, 0, 1)
-	// Let both inputs reach preparation together on the retry.
+	// Let all inputs reach preparation together on the retry.
 	bad.Txn.(*types.BlobTx).GasLimit = setCode.GetGas()
 	raiseGasLimitAtAdmission(pool, setCode.GetGas())
+	cache := &stateViewProbe{Cache: pool._stateCache}
+	pool._stateCache = cache
 
 	var txns TxnSlots
 	txns.Append(&bad, sender[:], false)
 	txns.Append(setCode, sender[:], false)
 	pool.AddRemoteTxns(ctx, txns, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
+	var otherPeer TxnSlots
+	otherPeer.Append(remoteSetCodeTxn(t, 1, 1), sender[:], false)
+	pool.AddRemoteTxns(ctx, otherPeer, gointerfaces.ConvertHashToH512([64]byte{2}), nil)
 	reasons, err := pool.processRemoteBatch(ctx)
 	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure}, reasons)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.Success}, reasons)
 	require.Nil(t, setCode.AuthAndNonces, "a skipped input must not run signer recovery")
+	require.LessOrEqual(t, cache.views, 3, "without planned evictions the other peer can share the same preparation retry")
 }
 
 func blobPoolWithSenderOverAccountSlots(t *testing.T) (*TxPool, common.Address, *TxnSlot) {
