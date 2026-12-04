@@ -46,16 +46,12 @@ const (
 	compactDirName = "compacting"
 )
 
-func OpenPair(from, to string, label kv.Label, targetPageSize datasize.ByteSize, logger log.Logger) (kv.RoDB, kv.RwDB) {
+func OpenPair(from, to string, label kv.Label, targetPageSize datasize.ByteSize, logger log.Logger) (kv.RoDB, kv.RwDB, error) {
 	var size int64
 	if st, err := os.Stat(filepath.Join(from, dataFileName)); err == nil { // a db we can't stat fails the open below anyway
 		size = st.Size()
 	}
-	src, dst, err := openPair(context.Background(), from, to, label, false, targetPageSize, growthStepFor(size), logger)
-	if err != nil {
-		panic(err)
-	}
-	return src, dst
+	return openPair(context.Background(), from, to, label, false, targetPageSize, growthStepFor(size), logger)
 }
 
 // growthStepFor scales the growth step with the db. A bulk copy wants few file
@@ -96,21 +92,28 @@ func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bo
 	if err != nil {
 		return nil, nil, err
 	}
-	dst, err := mdbx2.New(label, logger).Path(to).
+	dstOpts := mdbx2.New(label, logger).Path(to).
 		PageSize(targetPageSize).
 		MapSize(min(datasize.ByteSize(info.Geo.Upper), targetPageSize<<31)). // mdbx allows at most 2^31 pages
 		GrowthStep(growthStep).
-		WriteMap(true).
-		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return tables }).
-		Open(ctx)
+		WriteMap(true)
+	dst, err := dstOpts.WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.TableCfg{} }).Open(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	for name, cfg := range dst.AllTables() { // an existing table keeps its flags
+	existing, err := tablesOnDisk(ctx, dst)
+	dst.Close()
+	if err != nil {
+		return nil, nil, err
+	}
+	for name, cfg := range existing { // an existing table keeps its flags
 		if srcCfg, ok := tables[name]; ok && cfg.Flags != srcCfg.Flags {
-			dst.Close()
 			return nil, nil, fmt.Errorf("table %s in %s has other flags than in %s: copy to a new directory", name, to, from)
 		}
+	}
+	dst, err = dstOpts.WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return tables }).Open(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
 	return src, dst, nil
 }
