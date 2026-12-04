@@ -445,7 +445,7 @@ type Progress struct {
 	prevExecutedBlockNum    int64
 	prevExecutedTxNum       uint64
 	prevExecutedGas         int64
-	prevExecCount           uint64
+	prevKeptRuns            int64
 	prevActivations         int64
 	prevTaskDuration        time.Duration
 	prevTaskReadDuration    time.Duration
@@ -483,17 +483,21 @@ func execModeOf(te *txExecutor) string {
 
 // publishReruns adds the runs and re-runs accumulated since its last call to the counters.
 func (p *Progress) publishReruns(te *txExecutor, execMode string) (execs uint64, curReruns [rerunCauses]int, repeats int) {
-	execCount := uint64(te.execCount.Load())
-	execs, p.prevExecCount = execCount-p.prevExecCount, execCount
-	mxExecsTotal.WithLabelValues(execMode).AddUint64(execs)
+	kept := te.keptRuns.Load()
+	total := kept
 	for cause, reason := range rerunReasons {
 		reruns := te.reruns[cause].Load()
 		curReruns[cause] = int(reruns - p.prevReruns[cause])
 		p.prevReruns[cause] = reruns
 		repeats += curReruns[cause]
+		total += reruns
 		mxDiscardsTotal.WithLabelValues(execMode, reason).AddInt(curReruns[cause])
 	}
+	execs = uint64(kept-p.prevKeptRuns) + uint64(repeats)
+	p.prevKeptRuns = kept
+	mxExecsTotal.WithLabelValues(execMode).AddUint64(execs)
 	mxRepeatsTotal.WithLabelValues(execMode).AddInt(repeats)
+	mxExecTriggers.SetInt(int(total))
 	return execs, curReruns, repeats
 }
 
@@ -584,7 +588,6 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 
 	uncommitedGas := uint64(te.executedGas.Load() - te.committedGas.Load())
 
-	execCount := uint64(te.execCount.Load())
 	readCount := te.readCount.Load()
 	writeCount := uint64(te.writeCount.Load())
 
@@ -600,7 +603,7 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 
 	var repeatRatio float64
 
-	if repeats > 0 && execDiff > 0 {
+	if execDiff > 0 {
 		repeatRatio = 100.0 * float64(repeats) / float64(execDiff)
 	}
 
@@ -621,7 +624,6 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 	mxExecCPUs.Set(float64(curTaskDur) / float64(interval))
 
 	mxExecRepeats.SetInt(repeats)
-	mxExecTriggers.SetInt(int(execCount))
 
 	p.prevReadCount = readCount
 	p.prevWriteCount = writeCount

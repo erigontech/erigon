@@ -871,10 +871,6 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 
 	executorCancel(nil)
 
-	if !hasLoggedExecution {
-		pe.LogExecution()
-	}
-
 	// Wait for all goroutines to complete before reading shared state.
 	if waitErr := pe.wait(); waitErr != nil {
 		if execErr == nil {
@@ -883,7 +879,11 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 			execErr = errors.Join(execErr, waitErr)
 		}
 	}
-	pe.progress.FlushReruns(&pe.txExecutor)
+	if hasLoggedExecution {
+		pe.progress.FlushReruns(&pe.txExecutor)
+	} else {
+		pe.LogExecution()
+	}
 
 	// Commitment is computed per-block by the calculator. Stage progress
 	// is updated in handleCommitResult when results are consumed.
@@ -3421,6 +3421,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			}
 
 			be.publishTasks.markComplete(tx)
+			pe.keptRuns.Add(1)
 			// Published: the re-check no longer considers tx, so its parked worker can
 			// never be re-signalled — release it. Closing earlier (at finalize) would
 			// let a re-check in the finalize→publish window signal an exited worker.

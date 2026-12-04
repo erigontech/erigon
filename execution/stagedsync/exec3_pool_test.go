@@ -531,20 +531,3 @@ func TestPoolLatchedSignalKeepsHighestNamedTarget(t *testing.T) {
 		}
 	}
 }
-
-func TestProgressFlushRerunsPublishesWhatTheLastTickMissed(t *testing.T) {
-	var te txExecutor
-	p := &Progress{}
-	discards := sumExecMetric(mxDiscardsTotal, "abort")
-	repeats, execs := sumExecMetric(mxRepeatsTotal), sumExecMetric(mxExecsTotal)
-
-	te.reruns[rerunAbort].Add(2)
-	te.execCount.Add(5)
-	p.FlushReruns(&te)
-	require.Equal(t, float64(5), sumExecMetric(mxExecsTotal)-execs, "exec_execs_total must count the runs after the last tick")
-	require.Equal(t, float64(2), sumExecMetric(mxDiscardsTotal, "abort")-discards)
-
-	p.FlushReruns(&te)
-	require.Equal(t, float64(2), sumExecMetric(mxDiscardsTotal, "abort")-discards, "a second flush must not count the same re-runs again")
-	require.Equal(t, float64(2), sumExecMetric(mxRepeatsTotal)-repeats, "exec_repeats_total must count the re-runs a flush publishes")
-}

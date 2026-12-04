@@ -266,7 +266,6 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	if poolOnRun != nil {
 		poolOnRun(int(tv.version.Incarnation) + 1)
 	}
-	p.pe.execCount.Add(1)
 	return pt.afterRun(p, wk.w.RunTxTask(tv), finalExec)
 }
 
