@@ -1821,13 +1821,13 @@ type txnAdmission struct {
 	local                bool
 	needsPreparation     bool // SetCode signer recovery or type-3 sidecar verification is still pending
 	canReuseSidecarCheck bool
+	plannedEviction      bool // this input's penalty would remove a pooled entry in the current admission pass
 }
 
 type admissionBatch struct {
 	txns                 []txnAdmission
 	hasFrames            bool
 	needsInitialPrecheck bool // stays fixed as individual inputs clear needsPreparation
-	hasPlannedEvictions  bool // eligibility for preparation may depend on slots that sender penalties would free
 	cellsByHash          blobCells
 }
 
@@ -1960,8 +1960,13 @@ func (p *TxPool) prepareCandidates(ctx context.Context, batch *admissionBatch) e
 	var needsNewPlan bool
 	for i := range batch.txns {
 		a := &batch.txns[i]
+		if a.plannedEviction && offenders.skip(a.source) {
+			// Skipping this input cancels its penalty. Later inputs may need the
+			// slots it would have freed, so recheck them before preparing them.
+			needsNewPlan = true
+		}
 		if !a.needsPreparation {
-			// Restore fixed rejections even after a proof failure stops preparation.
+			// Restore fixed rejections even after a skipped penalty stops preparation.
 			// Admission recomputes state-dependent reasons against a fresh view.
 			a.reason = a.fixedReason
 		} else if !needsNewPlan && a.reason == txpoolcfg.NotSet {
@@ -1977,9 +1982,6 @@ func (p *TxPool) prepareCandidates(ctx context.Context, batch *admissionBatch) e
 			default:
 				if reason := p.validateBlobSidecar(a.txn, batch.cellsByHash); reason != txpoolcfg.Success {
 					a.reason = reason
-					// A bad proof skips later inputs from its peer. If that cancels a
-					// sender penalty, later inputs can no longer use the slots it would free.
-					needsNewPlan = batch.hasPlannedEvictions && !a.local && reason == txpoolcfg.UnmatchedBlobTxExt
 				}
 			}
 			a.fixedReason = a.reason
@@ -2014,6 +2016,7 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 	var offenders kzgOffenders
 	for i := range batch.txns {
 		a := &batch.txns[i]
+		a.plannedEviction = false
 		if a.needsPreparation {
 			if err := p.precheckCandidate(a, batch, &view); err != nil {
 				return err
@@ -2045,14 +2048,15 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 			}
 		}
 		if a.reason == txpoolcfg.Spammer {
+			before := len(view.evicted)
 			view.planSenderPenalty(p, a.txn.SenderID)
+			a.plannedEviction = len(view.evicted) > before
 		} else if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
 			offenders.add(a.source)
 		}
 	}
 	if batch.needsInitialPrecheck {
-		batch.hasPlannedEvictions = len(view.evicted) > 0
-		if (view.partial || batch.hasPlannedEvictions) && !batch.hasFrames && p.cfg.MaxNonceGap != 0 {
+		if (view.partial || len(view.evicted) != 0) && !batch.hasFrames && p.cfg.MaxNonceGap != 0 {
 			// Even a later penalty can remove a predecessor needed by an earlier blob.
 			// Check the nonce gap again with all the evictions planned in this pass.
 			for i := range batch.txns {

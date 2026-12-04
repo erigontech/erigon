@@ -335,27 +335,42 @@ func TestBlobProofFailureAndPeerSkipSurvivePreparationRetry(t *testing.T) {
 }
 
 func TestDeferredBlobProofFailureSkipsSetCodeRecovery(t *testing.T) {
-	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, testforks.Forks["Prague"])
+	ctx, pool, _, _ := newTestPool(t, testforks.Forks["Prague"])
+	sender, penalized := common.Address{1}, common.Address{2}
+	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender, penalized), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	pool.cfg.AccountSlots = 1
+	// Four remote entries leave enough for both penalties to remove half of what remains.
+	var pooled []*TxnSlot
+	for nonce := range uint64(4) {
+		pooled = append(pooled, newTestSenderTxnSlot(t, penalized, nonce))
+	}
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success},
+		submitRemoteTxns(t, pool, penalized, pooled...))
+
 	bad := makeBlobSlot(1, true)
 	setCode := remoteSetCodeTxn(t, 0, 1)
-	// Let all inputs reach preparation together on the retry.
+	// Defer the blob and both SetCode inputs until admission raises the gas limit.
 	bad.Txn.(*types.BlobTx).GasLimit = setCode.GetGas()
 	raiseGasLimitAtAdmission(pool, setCode.GetGas())
 	cache := &stateViewProbe{Cache: pool._stateCache}
 	pool._stateCache = cache
 
-	var txns TxnSlots
-	txns.Append(&bad, sender[:], false)
-	txns.Append(setCode, sender[:], false)
-	pool.AddRemoteTxns(ctx, txns, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
-	var otherPeer TxnSlots
+	var firstPeer, otherPeer TxnSlots
+	firstPeer.Append(newTestSenderTxnSlot(t, penalized, 4), penalized[:], false)
+	firstPeer.Append(&bad, sender[:], false)
+	firstPeer.Append(setCode, sender[:], false)
+	pool.AddRemoteTxns(ctx, firstPeer, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
+	otherPeer.Append(newTestSenderTxnSlot(t, penalized, 5), penalized[:], false)
 	otherPeer.Append(remoteSetCodeTxn(t, 1, 1), sender[:], false)
 	pool.AddRemoteTxns(ctx, otherPeer, gointerfaces.ConvertHashToH512([64]byte{2}), nil)
 	reasons, err := pool.processRemoteBatch(ctx)
 	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.Success}, reasons)
+	require.Equal(t, []txpoolcfg.DiscardReason{
+		txpoolcfg.Spammer, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.Spammer, txpoolcfg.Success,
+	}, reasons)
 	require.Nil(t, setCode.AuthAndNonces, "a skipped input must not run signer recovery")
-	require.LessOrEqual(t, cache.views, 3, "without planned evictions the other peer can share the same preparation retry")
+	require.Equal(t, 1, pool.all.count(pooled[0].SenderID), "both penalties must free their planned slots")
+	require.LessOrEqual(t, cache.views, 3, "the failed proof cannot cancel an earlier penalty or another peer's penalty")
 }
 
 func blobPoolWithSenderOverAccountSlots(t *testing.T) (*TxPool, common.Address, *TxnSlot) {
