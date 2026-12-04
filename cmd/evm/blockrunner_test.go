@@ -48,6 +48,7 @@ func TestRunBlockTestNamesAFixtureWithASyntaxError(t *testing.T) {
 	for body, wantErr := range map[string]string{
 		`{"a": {"network": tru}, "b": {}}`: "invalid character",
 		`{"a": {"network": "`:              "unexpected EOF",
+		`{"a":`:                            "EOF",
 	} {
 		require.NoError(t, os.WriteFile(fname, []byte(body), 0o600))
 		_, err := runBlockTest(&cli.Command{}, fname, testFilter{run: regexp.MustCompile("")}, nil)

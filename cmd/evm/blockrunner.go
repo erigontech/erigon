@@ -25,7 +25,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -310,16 +309,15 @@ func runFixtures(ctx *cli.Command, fname string, filter testFilter, reportPath f
 	results := []testResult{}
 	var unreadable []error
 	err := decodeFixtures(fname, func(name string, dec *json.Decoder) error {
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return err // the decoder cannot move on to the next fixture
+		}
 		if !filter.includeCase(fname, name) {
-			var skipped json.RawMessage
-			return dec.Decode(&skipped)
+			return nil
 		}
 		test, bt := newTest()
-		start := dec.InputOffset()
-		if err := dec.Decode(test); err != nil {
-			if _, ok := errors.AsType[*json.SyntaxError](err); ok || errors.Is(err, io.ErrUnexpectedEOF) || dec.InputOffset() == start {
-				return err // the decoder cannot move on to the next fixture
-			}
+		if err := json.Unmarshal(raw, test); err != nil {
 			results = append(results, unreadableFixture(name, err))
 			unreadable = append(unreadable, fmt.Errorf("fixture %s: %w", name, err))
 			return nil
