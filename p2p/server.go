@@ -726,7 +726,22 @@ func (srv *Server) run() {
 		peers        = make(map[enode.ID]*Peer)
 		inboundCount = 0
 		trusted      = make(map[enode.ID]bool, len(srv.TrustedNodes))
+		// Connections waiting for the peer they supersede to be removed.
+		superseding = make(map[enode.ID]*conn)
 	)
+	addPeer := func(c *conn) error {
+		if err := srv.postHandshakeChecks(peers, inboundCount, c); err != nil {
+			return err
+		}
+		p := srv.launchPeer(c, c.pubkey)
+		peers[c.node.ID()] = p
+		srv.logger.Trace("Adding p2p peer", "peercount", len(peers), "url", p.Node(), "conn", c.flags, "name", p.Fullname())
+		srv.dialsched.peerAdded(c)
+		if p.Inbound() {
+			inboundCount++
+		}
+		return nil
+	}
 	// Put trusted nodes into a map to speed up checks.
 	// Trusted peers are loaded on startup or added via AddTrustedPeer RPC.
 	for _, n := range srv.TrustedNodes {
@@ -782,18 +797,13 @@ running:
 		case c := <-srv.checkpointAddPeer:
 			// At this point the connection is past the protocol handshake.
 			// Its capabilities are known and the remote identity is verified.
-			err := srv.postHandshakeChecks(peers, inboundCount, c)
-			if err == nil {
-				// The handshakes are done and it passed all checks.
-				p := srv.launchPeer(c, c.pubkey)
-				peers[c.node.ID()] = p
-				srv.logger.Trace("Adding p2p peer", "peercount", len(peers), "url", p.Node(), "conn", c.flags, "name", p.Fullname())
-				srv.dialsched.peerAdded(c)
-				if p.Inbound() {
-					inboundCount++
-				}
+			id := c.node.ID()
+			if old := peers[id]; old != nil && superseding[id] == nil && srv.dialledByLowerID(c) && !srv.dialledByLowerID(old.rw) {
+				superseding[id] = c
+				old.Disconnect(NewPeerError(PeerErrorDiscReason, DiscAlreadyConnected, nil, "superseded by the connection the lower node ID dialled"))
+				continue
 			}
-			c.cont <- err
+			c.cont <- addPeer(c)
 
 		case pd := <-srv.delpeer:
 			// A peer disconnected.
@@ -803,6 +813,10 @@ running:
 			srv.dialsched.peerRemoved(pd.rw)
 			if pd.Inbound() {
 				inboundCount--
+			}
+			if c, ok := superseding[pd.ID()]; ok {
+				delete(superseding, pd.ID())
+				c.cont <- addPeer(c)
 			}
 		case <-logTimer.C:
 			vals := []any{"protocol", srv.Config.Protocols[0].Version, "peers", len(peers), "trusted", len(trusted), "inbound", inboundCount}
@@ -820,6 +834,9 @@ running:
 	if srv.discv5 != nil {
 		srv.discv5.Close()
 	}
+	for _, c := range superseding {
+		c.cont <- errServerStopped
+	}
 	// Disconnect all peers.
 	for _, p := range peers {
 		p.Disconnect(NewPeerError(PeerErrorDiscReason, DiscQuitting, nil, "Server.run() spindown"))
@@ -832,6 +849,17 @@ running:
 		srv.logger.Trace("<-delpeer (spindown)")
 		delete(peers, p.ID())
 	}
+}
+
+// dialledByLowerID reports whether c was dialled by whichever of the two nodes
+// has the lower ID. Both ends of a pair decide alike, so when they dial each
+// other at once they keep the same connection.
+func (srv *Server) dialledByLowerID(c *conn) bool {
+	local, remote := srv.localnode.ID(), c.node.ID()
+	if c.is(inboundConn) {
+		return bytes.Compare(remote[:], local[:]) < 0
+	}
+	return bytes.Compare(local[:], remote[:]) < 0
 }
 
 func (srv *Server) postHandshakeChecks(peers map[enode.ID]*Peer, inboundCount int, c *conn) error {
