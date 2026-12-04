@@ -967,6 +967,10 @@ func (pe *parallelExecutor) prevBlockBase(raw state.StateReader, blockNum uint64
 	return state.PrevBlockBase(raw, pe.prevBlocks, blockNum)
 }
 
+// A rejected block can stop scheduling before any worker runs. The apply loop
+// already has its verdict and must be allowed to finish without a scheduler error.
+var errBlockRejectionSent = errors.New("block rejection sent to apply loop")
+
 func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 	pprof.SetGoroutineLabels(pprof.WithLabels(ctx, pprof.Labels("sub", "exec-loop")))
 	// The exec loop owns shutdown sequencing: on exit it closes commitResults then
@@ -991,6 +995,8 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 			if err == nil {
 				err = fmt.Errorf("exec loop panic: %v", rec)
 			}
+		} else if errors.Is(err, errBlockRejectionSent) {
+			err = nil
 		} else if err != nil && !errors.Is(err, context.Canceled) {
 			pe.logger.Warn("["+pe.logPrefix+"] exec loop error", "err", err)
 		}
@@ -1272,8 +1278,7 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 
 		executor.tasks = append(executor.tasks, t)
 		if len(executor.tasks) == 1 {
-			v := t.Version()
-			executor.blockState.SetBaseTxNum(v.TxNum - uint64(v.TxIndex) - 1)
+			executor.blockState.SetBaseTxNum(t.Version().BlockStartTxNum())
 		}
 		executor.results = append(executor.results, nil)
 		executor.execFailed = append(executor.execFailed, 0)
@@ -1373,10 +1378,29 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 func (pe *parallelExecutor) startBlock(be *blockExecutor) error {
 	if be.execStarted.IsZero() && be.blockState.HasBAL {
 		var reader state.StateReader = state.NewReaderV3(pe.domainsRead().AsGetter(pe.applyTx))
-		if first := be.tasks[0]; first.IsHistoric() {
-			reader = state.NewHistoryReaderV3WithSharedDomains(pe.applyTx, pe.domainsRead(), first.Version().TxNum)
+		first := be.tasks[0]
+		v := first.Version()
+		blockStartTxNum := v.BlockStartTxNum()
+		if v.TxIndex >= 0 && be.blockNum != 0 && pe.cfg.chainConfig.IsAmsterdam(first.BlockTime()) {
+			// Missing prefix history can make a pre-block read return the latest value.
+			if err := state.RequireStateHistory(pe.applyTx.Debug(), blockStartTxNum, v.TxNum); err != nil {
+				return fmt.Errorf("block %d resumed mid-block: cannot seed its block access list: %w", be.blockNum, err)
+			}
+		}
+		if first.IsHistoric() || v.TxIndex >= 0 {
+			reader = state.NewHistoryReaderV3WithSharedDomains(pe.applyTx, pe.domainsRead(), blockStartTxNum)
 		}
 		base := pe.prevBlockBase(reader, be.blockNum)
+		if err := be.blockState.SeedAdoptedCode(base); err != nil {
+			if !errors.Is(err, types.ErrInvalidBlockAccessList) {
+				return fmt.Errorf("seed adopted code for block %d: %w", be.blockNum, err)
+			}
+			result := be.invalidBlockResult(fmt.Errorf("%w: block %d: %w", rules.ErrInvalidBlock, be.blockNum, err))
+			if err := be.sendResult(pe.workersCtx, result, false); err != nil {
+				return err
+			}
+			return errBlockRejectionSent
+		}
 		if err := be.blockState.SeedEmptyRemovals(
 			be.blockNum != 0 && pe.cfg.chainConfig.IsEIP161Enabled(be.blockNum),
 			pe.cfg.chainConfig.Aura != nil,
@@ -3474,8 +3498,9 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 
 		receiptsComplete := !isPartial
 		if isPartial && be.blockNum > 0 && header != nil {
-			startTxIndex := be.tasks[0].Version().TxIndex
-			blockStartTxNum := be.tasks[0].Version().TxNum - uint64(startTxIndex) - 1
+			first := be.tasks[0].Version()
+			startTxIndex := first.TxIndex
+			blockStartTxNum := first.BlockStartTxNum()
 			receiptsComplete = startTxIndex == 0
 			if startTxIndex > 0 && len(txs) > 0 {
 				priorReceipts, err := pe.reconstructPriorReceipts(ctx, applyTx, header, txs, startTxIndex, blockStartTxNum+1)
@@ -3492,7 +3517,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			receipts.DeriveFields(blockReceipts, be.blockHash)
 
 			if pe.cfg.chainConfig.IsAmsterdam(header.Time) {
-				err := state.RequireStateHistory(applyTx.Debug(), blockStartTxNum, be.tasks[0].Version().TxNum)
+				err := state.RequireStateHistory(applyTx.Debug(), blockStartTxNum, first.TxNum)
 				var block *types.Block
 				if err == nil {
 					block, _, err = pe.cfg.blockReader.BlockWithSenders(ctx, applyTx, be.blockHash, be.blockNum)
