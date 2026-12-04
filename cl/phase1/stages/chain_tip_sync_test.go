@@ -319,7 +319,7 @@ func TestStageArgsTickForkChoiceToTheTargetSlot(t *testing.T) {
 }
 
 func TestCfgCloseClosesBlockCollector(t *testing.T) {
-	collector := block_collector.NewPersistentBlockCollector(log.New(), nil, &clparams.MainnetBeaconConfig, t.TempDir())
+	collector := block_collector.NewPersistentBlockCollector(t.Context(), log.New(), nil, &clparams.MainnetBeaconConfig, t.TempDir())
 	require.NotNil(t, collector)
 	cfg := &Cfg{blockCollector: collector}
 	require.NoError(t, cfg.Close())

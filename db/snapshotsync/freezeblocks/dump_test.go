@@ -130,7 +130,7 @@ func TestDump(t *testing.T) {
 		t.Run("headers", func(t *testing.T) {
 			require := require.New(t)
 			var nonceList []uint64
-			_, err := freezeblocks.DumpHeadersRaw(m.Ctx, m.DB, 0, uint64(2*test.chainSize), func(v []byte) error {
+			_, err := freezeblocks.DumpHeadersRaw(m.Ctx, m.DB, nil, 0, uint64(2*test.chainSize), nil, func(v []byte) error {
 				h := types.Header{}
 				if err := rlp.DecodeBytes(v[1:], &h); err != nil {
 					return err
@@ -138,14 +138,13 @@ func TestDump(t *testing.T) {
 				nonceList = append(nonceList, h.Number.Uint64())
 				return nil
 			}, 1, log.LvlInfo, log.New(), true, nil)
-			}, log.LvlInfo, log.New(), true)
 			require.NoError(err)
 			require.Equal(nonceRange(0, test.chainSize), nonceList)
 		})
 		t.Run("headers_not_from_zero", func(t *testing.T) {
 			require := require.New(t)
 			var nonceList []uint64
-			_, err := freezeblocks.DumpHeadersRaw(m.Ctx, m.DB, 2, uint64(test.chainSize), func(v []byte) error {
+			_, err := freezeblocks.DumpHeadersRaw(m.Ctx, m.DB, nil, 2, uint64(test.chainSize), nil, func(v []byte) error {
 				h := types.Header{}
 				if err := rlp.DecodeBytes(v[1:], &h); err != nil {
 					return err
@@ -153,7 +152,6 @@ func TestDump(t *testing.T) {
 				nonceList = append(nonceList, h.Number.Uint64())
 				return nil
 			}, 1, log.LvlInfo, log.New(), true, nil)
-			}, log.LvlInfo, log.New(), true)
 			require.NoError(err)
 			require.Equal(nonceRange(2, test.chainSize-1), nonceList)
 		})
@@ -264,7 +262,6 @@ func TestDumpBlocks_RangeAheadOfHead(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func createDumpTestKV(t *testing.T, chainConfig *chain.Config, chainSize int) *execmoduletester.ExecModuleTester {
 func createDumpTestKV(t *testing.T, chainConfig *chain.Config, chainSize, txsPerBlock int) *execmoduletester.ExecModuleTester {
 	var (
 		key, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")

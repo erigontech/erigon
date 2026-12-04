@@ -172,6 +172,10 @@ func TestGetState_AnchorOffDumpSlot(t *testing.T) {
 			descRoot, err := desc.HashSSZ()
 			require.NoError(t, err)
 			require.Equal(t, blockB.Block.StateRoot, common.Hash(descRoot))
+		})
+	}
+}
+
 // TestGetState_AnchorAtNonDumpSlotIsReadable pins that the anchor's state is
 // retrievable regardless of its slot.
 //
@@ -218,7 +222,7 @@ func TestGetState_AnchorAtNonDumpSlotIsReadable(t *testing.T) {
 			graph.currentState = nil
 			graph.currentStateBlockRoot = common.Hash{}
 
-			got, err := graph.getState(graph.anchorRoot, true, false)
+			got, err := graph.ReplayState(graph.anchorRoot)
 			require.NoError(t, err)
 			require.NotNil(t, got,
 				"anchor state must be readable at slot %d (mod %d = %d) — it was written with forced=true",

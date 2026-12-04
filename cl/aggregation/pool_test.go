@@ -403,7 +403,7 @@ func (t *PoolTestSuite) TestAggregatesReturnsEveryCommitteeAggregate() {
 	t.mockEthClock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(clparams.ElectraVersion).AnyTimes()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pool := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
+	pool, _ := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
 	t.Require().NoError(pool.AddAttestation(t.electraAttestation(5, 10, 0b00001001)))
 	t.Require().NoError(pool.AddAttestation(t.electraAttestation(5, 10, 0b00001100)))
 	t.Require().NoError(pool.AddAttestation(t.electraAttestation(5, 11, 0b00000011)))
@@ -436,7 +436,8 @@ func (t *PoolTestSuite) TestPruneStaleKeepsInclusionWindow() {
 	t.mockEthClock.EXPECT().GetCurrentSlot().Return(uint64(100)).AnyTimes()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pool := NewAggregationPool(ctx, t.mockBeaconConfig, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}, t.mockEthClock).(*aggregationPoolImpl)
+	poolIface, _ := NewAggregationPool(ctx, t.mockBeaconConfig, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}, t.mockEthClock)
+	pool, _ := poolIface.(*aggregationPoolImpl)
 	for committee, slot := range []uint64{1, 63, 64, 100, 101} {
 		t.Require().NoError(pool.AddAttestation(t.electraAttestation(slot, committee, 0b11)))
 	}
@@ -458,7 +459,7 @@ func (t *PoolTestSuite) TestAddAttestationElectraKeepsConcurrentVotes() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pool := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
+	pool, _ := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
 	var wg sync.WaitGroup
 	for bit := range 7 {
 		wg.Go(func() {
@@ -479,7 +480,7 @@ func (t *PoolTestSuite) TestAddAttestationElectraKeepsAggregateOnSignatureError(
 	newSignatureAggregator = func() signatureAggregator { return &fakeSignatureAggregator{failNext: errBadSignature} }
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pool := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
+	pool, _ := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
 	t.Require().NoError(pool.AddAttestation(t.electraAttestation(5, 1, 0b00001001)))
 
 	t.ErrorIs(pool.AddAttestation(t.electraAttestation(5, 1, 0b00001100)), errBadSignature)
@@ -503,7 +504,8 @@ func (t *PoolTestSuite) TestAddAttestationElectraLimitsDataPerCommittee() {
 	t.mockEthClock.EXPECT().GetCurrentSlot().Return(uint64(1000)).AnyTimes()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pool := NewAggregationPool(ctx, t.mockBeaconConfig, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}, t.mockEthClock).(*aggregationPoolImpl)
+	poolIface, _ := NewAggregationPool(ctx, t.mockBeaconConfig, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}, t.mockEthClock)
+	pool, _ := poolIface.(*aggregationPoolImpl)
 	for source := range maxDataPerCommittee {
 		att := t.electraAttestationWithSource(5, 1, byte(source))
 		bits := []byte{0, 0x80} // two votes each, from members of their own
@@ -558,7 +560,7 @@ func (t *PoolTestSuite) TestAddAttestationElectraEvictsWeakestDataPerCommittee()
 	t.mockEthClock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(clparams.ElectraVersion).AnyTimes()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pool := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
+	pool, _ := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
 	t.fillCommitteeWithTwoVoteData(pool)
 
 	t.Require().NoError(pool.AddAttestation(t.singleVote(0xaa, 8)))
@@ -581,7 +583,7 @@ func (t *PoolTestSuite) TestAddAttestationElectraRefusedDataCountsVotersOnce() {
 	t.mockEthClock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(clparams.ElectraVersion).AnyTimes()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pool := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
+	pool, _ := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
 	t.fillCommitteeWithTwoVoteData(pool)
 
 	t.Require().NoError(pool.AddAttestation(t.singleVote(0xaa, 8)))
@@ -601,7 +603,8 @@ func (t *PoolTestSuite) TestAddAttestationElectraBoundsRefusedDataPerCommittee()
 	t.mockEthClock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(clparams.ElectraVersion).AnyTimes()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pool := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock).(*aggregationPoolImpl)
+	poolIface, _ := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
+	pool, _ := poolIface.(*aggregationPoolImpl)
 	t.fillCommitteeWithTwoVoteData(pool)
 	t.Require().NoError(pool.AddAttestation(t.singleVote(0xaa, 8)))
 	t.Require().NoError(pool.AddAttestation(t.singleVote(0xaa, 9)))
@@ -622,7 +625,8 @@ func (t *PoolTestSuite) TestAddAttestationElectraNewDataEntersAFullRefusedSet() 
 	t.mockEthClock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(clparams.ElectraVersion).AnyTimes()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pool := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock).(*aggregationPoolImpl)
+	poolIface, _ := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
+	pool, _ := poolIface.(*aggregationPoolImpl)
 	// A committee of 31 members.
 	vote := func(source byte, member int) *solid.Attestation {
 		att := t.electraAttestationWithSource(5, 1, source)
@@ -657,7 +661,8 @@ func (t *PoolTestSuite) TestAddAttestationElectraTieBreakPicksTheEvictedRefusedD
 	defer func(tieBreak func(int) int) { refusedTieBreak = tieBreak }(refusedTieBreak)
 	for pick := range maxDataPerCommittee {
 		ctx, cancel := context.WithCancel(context.Background())
-		pool := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock).(*aggregationPoolImpl)
+		poolIface, _ := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
+		pool, _ := poolIface.(*aggregationPoolImpl)
 		t.fillCommitteeWithTwoVoteData(pool)
 		var roots []common.Hash
 		for i := range maxDataPerCommittee {
@@ -693,7 +698,8 @@ func (t *PoolTestSuite) newPinTestPool() *aggregationPoolImpl {
 	t.mockEthClock.EXPECT().GetCurrentSlot().Return(uint64(5)).AnyTimes()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.T().Cleanup(cancel)
-	return NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock).(*aggregationPoolImpl)
+	pool, _ := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
+	return pool.(*aggregationPoolImpl)
 }
 
 // Fresh one-vote data must not keep the data our validators attest to out of a full committee, or
@@ -894,7 +900,8 @@ func (t *PoolTestSuite) TestAddAggregatorDutyKeepsOnlyDutiesInTheWindow() {
 	t.mockEthClock.EXPECT().GetCurrentSlot().DoAndReturn(func() uint64 { return currentSlot }).AnyTimes()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pool := NewAggregationPool(ctx, t.mockBeaconConfig, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}, t.mockEthClock).(*aggregationPoolImpl)
+	poolIface, _ := NewAggregationPool(ctx, t.mockBeaconConfig, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}, t.mockEthClock)
+	pool, _ := poolIface.(*aggregationPoolImpl)
 
 	pool.AddAggregatorDuty(63, 1)  // epoch 1: too old
 	pool.AddAggregatorDuty(64, 1)  // epoch 2
@@ -967,7 +974,8 @@ func (t *PoolTestSuite) TestPruneStaleDropsCountedMembers() {
 	t.mockEthClock.EXPECT().GetCurrentSlot().Return(uint64(1000)).AnyTimes()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pool := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock).(*aggregationPoolImpl)
+	poolIface, _ := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
+	pool, _ := poolIface.(*aggregationPoolImpl)
 	t.Require().NoError(pool.AddAttestation(t.singleVote(0xaa, 3)))
 	t.Require().NoError(pool.AddAttestation(t.electraAttestation(990, 1, 0b11)))
 	t.Require().Len(pool.voters, 2)
@@ -1055,7 +1063,8 @@ func (t *PoolTestSuite) TestPruneStaleDropsPins() {
 	t.mockEthClock.EXPECT().GetCurrentSlot().Return(uint64(1000)).AnyTimes()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pool := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock).(*aggregationPoolImpl)
+	poolIface, _ := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
+	pool, _ := poolIface.(*aggregationPoolImpl)
 	t.Require().NoError(pool.PinAttestationData(t.pinnedVote(0).Data))
 	t.Require().NoError(pool.PinAttestationData(&solid.AttestationData{Slot: 990, Source: attData1.Source, Target: attData1.Target}))
 
@@ -1072,7 +1081,7 @@ func (t *PoolTestSuite) TestAddAttestationElectraLimitsTotalAggregates() {
 	t.mockBeaconConfig.MaxCommitteesPerSlot = 2
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pool := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
+	pool, _ := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
 	limit := 2 * int(t.mockBeaconConfig.SlotsPerEpoch*t.mockBeaconConfig.MaxCommitteesPerSlot) * maxDataPerCommittee
 	for i := range limit {
 		t.Require().NoError(pool.AddAttestation(t.electraAttestationWithSource(uint64(i), 0, 1)))
@@ -1119,7 +1128,7 @@ func (t *PoolTestSuite) TestAddAttestationElectraPrunesBeforeRefusingWhenFull() 
 	t.mockBeaconConfig.MaxCommitteesPerSlot = 2
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pool := NewAggregationPool(ctx, t.mockBeaconConfig, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}, t.mockEthClock)
+	pool, _ := NewAggregationPool(ctx, t.mockBeaconConfig, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}, t.mockEthClock)
 	limit := 2 * int(t.mockBeaconConfig.SlotsPerEpoch*t.mockBeaconConfig.MaxCommitteesPerSlot) * maxDataPerCommittee
 	for i := range limit {
 		att := t.electraAttestationWithSource(uint64(i/8), (i/4)%2, byte(i%4))
@@ -1139,7 +1148,7 @@ func (t *PoolTestSuite) TestAddVerifiedAttestationAggregatesTheDecompressedSigna
 	t.Require().NoError(committeeBits.SetBitAt(10, true))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pool := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
+	pool, _ := NewAggregationPool(ctx, t.mockBeaconConfig, nil, t.mockEthClock)
 
 	var compressed [][]byte
 	for _, bits := range []byte{0b00001001, 0b00001100} {

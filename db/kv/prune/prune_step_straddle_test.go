@@ -69,7 +69,7 @@ func TestTableScanningPruneKeepsStepStraddlingBound(t *testing.T) {
 	stat, err := prune.TableScanningPrune(
 		t.Context(), "test", "accounts",
 		0, 250, stepSize, logEvery, log.New(),
-		nil, cur, false, &prune.Stat{}, prune.StepKeyStorageMode,
+		nil, cur, &prune.Stat{}, prune.StepKeyStorageMode,
 	)
 	require.NoError(t, err)
 

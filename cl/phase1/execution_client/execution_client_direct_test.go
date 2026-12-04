@@ -147,7 +147,7 @@ func TestDirectNewPayloadRegistersSendersRecovery(t *testing.T) {
 	require.NoError(t, err)
 
 	module := &newPayloadModuleStub{}
-	client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil)
+	client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil, nil)
 	require.NoError(t, err)
 	_, err = client.NewPayload(t.Context(), payload, &parentRoot, []common.Hash{}, nil)
 	require.NoError(t, err)
@@ -178,7 +178,7 @@ func TestDirectNewPayloadCarriesLatestValidHash(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			module := &newPayloadModuleStub{validation: execmodule.ValidationResult{ValidationStatus: tc.status, LatestValidHash: tc.lvh}}
-			client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil)
+			client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil, nil)
 			require.NoError(t, err)
 
 			payload := cltypes.NewEth1Block(tc.version, &clparams.MainnetBeaconConfig)
@@ -285,7 +285,7 @@ func TestRetryAssembleBlockRejectsNoAttempts(t *testing.T) {
 func newDirectClientForNewPayload(t *testing.T) (*ExecutionClientDirect, *newPayloadModuleStub) {
 	t.Helper()
 	module := &newPayloadModuleStub{}
-	client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil)
+	client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil, nil)
 	require.NoError(t, err)
 	return client, module
 }

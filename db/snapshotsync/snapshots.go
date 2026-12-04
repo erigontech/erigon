@@ -603,6 +603,9 @@ type BaseRoSnapshots struct {
 	// ranges stand for its coverage. Immutable.
 	baseSegType snaptype.Type
 
+	// removeFile unlinks a snapshot file; tests replace it to simulate a refusal.
+	removeFile func(string) error
+
 	// Types whose visible set must stay anchored at the lowest dirty file: a hole
 	// below the first visible segment hides the whole type rather than serving a
 	// set that starts late.
@@ -735,7 +738,7 @@ func newRoSnapshots(cfg ethconfig.BlocksFreezing, snapDir string, types []snapty
 		panic(fmt.Sprintf("baseSegType %s is not in types", baseSegType.Name()))
 	}
 	snCfg := snapcfg.KnownCfgOrDevnet(cfg.ChainName)
-	s := &BaseRoSnapshots{dir: snapDir, cfg: cfg, snCfg: snCfg, logger: logger,
+	s := &BaseRoSnapshots{dir: snapDir, cfg: cfg, snCfg: snCfg, logger: logger, removeFile: dir.RemoveFile,
 		types: types, enums: enums, baseSegType: baseSegType,
 		dirty:             make(DirtyFiles, snaptype.MaxEnum),
 		alignMin:          alignMin,
@@ -927,7 +930,7 @@ func (s *BaseRoSnapshots) RemoveOwnTmpFiles() error {
 		if !s.ownsTmpFile(f) {
 			continue
 		}
-		if err := dir.RemoveFile(f); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := s.removeFile(f); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 		}
 	}

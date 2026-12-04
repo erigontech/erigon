@@ -731,7 +731,7 @@ func TestGloasForkChoiceRejectedAsBusyIsResent(t *testing.T) {
 		cfg, _, headRoot, headBlock, _, engine := newGloasCanonicalForkChoiceFixture(t, true)
 		bid := headBlock.Block.Body.GetSignedExecutionPayloadBid().Message
 		module := &busyOnceExecutionModule{}
-		direct, err := execution_client.NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil)
+		direct, err := execution_client.NewExecutionClientDirect(chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil, nil)
 		require.NoError(t, err)
 		engine.forkChoiceFn = direct.ForkChoiceUpdate
 

@@ -248,6 +248,8 @@ func TestSendersRecordsCoverageBelowTheFrozenTip(t *testing.T) {
 // stage already is leaves it where it is.
 func TestSendersDoesNotRewindOnALowerRequest(t *testing.T) {
 	require.Equal(t, sndProgress, sndRun(t, sndProgress, sndProgress-1_000))
+}
+
 func TestSendersRegisteredRecovery(t *testing.T) {
 	require := require.New(t)
 

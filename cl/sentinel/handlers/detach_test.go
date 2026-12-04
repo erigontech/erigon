@@ -33,7 +33,6 @@ import (
 	forkchoicemock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
-	"github.com/erigontech/erigon/cl/sentinel/peers"
 )
 
 // startStoppedHandlers serves a handler set, then stops it as a runtime
@@ -67,9 +66,9 @@ func startStoppedHandlers(t *testing.T) (srv, cli host.Host) {
 
 	_, beaconCfg := clparams.GetConfigsByNetwork(1)
 	c := NewConsensusHandlers(
-		ctx, beaconDB, indiciesDB, srv, peers.NewPool(srv),
+		ctx, beaconDB, indiciesDB, srv,
 		&clparams.NetworkConfig{}, testLocalNode(t), beaconCfg, getEthClock(t),
-		nil, f, nil, nil, nil, true,
+		nil, f, nil, nil, nil, true, nil,
 	)
 	c.Start()
 	c.Stop()

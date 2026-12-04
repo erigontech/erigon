@@ -572,6 +572,7 @@ func TestPersistentBlockCollectorCloseOnFailedOpen(t *testing.T) {
 	var c BlockCollector = NewPersistentBlockCollector(t.Context(), log.New(), nil, &clparams.MainnetBeaconConfig, notADir)
 	require.Nil(t, c, "the open must fail on a regular file for this test to reach the guard")
 	require.NoError(t, c.Close())
+}
 
 // A first launch can leave the EL head at block 0 while the collector already
 // holds blocks past the snapshot tip: bootstrap covered them, but no forkchoice

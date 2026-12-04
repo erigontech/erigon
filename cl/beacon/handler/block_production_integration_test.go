@@ -101,7 +101,7 @@ func TestCaplinBlockProductionIntegration(t *testing.T) {
 			require.Equal(t, []string{"success", "success"}, added.Errors)
 
 			_, blocks, _, _, postState, handler, _, _, forkchoiceStore, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
-			handler.engine, err = execution_client.NewExecutionClientDirect(chainreader.NewChainReaderEth1(&cfg, producer.ExecModule, time.Minute), nil)
+			handler.engine, err = execution_client.NewExecutionClientDirect(chainreader.NewChainReaderEth1(&cfg, producer.ExecModule, time.Minute), nil, nil)
 			require.NoError(t, err)
 			payloadHeader := cltypes.NewEth1Header(clparams.ElectraVersion)
 			payloadHeader.BlockHash = parent.Hash()
@@ -160,7 +160,7 @@ func TestCaplinBlockProductionIntegration(t *testing.T) {
 				require.Equal(t, cltypes.KZGCommitment(blobTx.Commitments[i]), *commitments.Get(i))
 			}
 
-			receiverEngine, err := execution_client.NewExecutionClientDirect(chainreader.NewChainReaderEth1(&cfg, receiver.ExecModule, time.Minute), nil)
+			receiverEngine, err := execution_client.NewExecutionClientDirect(chainreader.NewChainReaderEth1(&cfg, receiver.ExecModule, time.Minute), nil, nil)
 			require.NoError(t, err)
 			status, err := receiverEngine.NewPayload(ctx, payload, &baseRoot, blobTx.GetBlobHashes(), cltypes.GetExecutionRequestsList(handler.beaconChainCfg, requests))
 			require.NoError(t, err, "Caplin's block must be accepted by another execution layer")

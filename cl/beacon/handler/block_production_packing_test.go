@@ -86,10 +86,11 @@ func newPackingFixture(t *testing.T) *packingFixture {
 	f.state.EXPECT().CommitteeCount(gomock.Any()).Return(uint64(2)).AnyTimes()
 	f.state.EXPECT().CurrentJustifiedCheckpoint().Return(currentJustified).AnyTimes()
 	f.state.EXPECT().PreviousJustifiedCheckpoint().Return(previousJustified).AnyTimes()
+	aggPool, _ := aggregation.NewAggregationPool(t.Context(), &cfg, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}, clock)
 	f.handler = &ApiHandler{
 		beaconChainCfg: &cfg,
 		operationsPool: pool.NewOperationsPool(&cfg),
-		aggregatePool:  aggregation.NewAggregationPool(t.Context(), &cfg, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}, clock),
+		aggregatePool:  aggPool,
 	}
 	return f
 }

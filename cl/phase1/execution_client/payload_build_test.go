@@ -86,7 +86,7 @@ func TestDirectForkChoiceUpdateReportsBusyWhenUpdateWasNotStarted(t *testing.T) 
 		forkChoiceResult: execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusBusy},
 	}
 	client, err := NewExecutionClientDirect(
-		chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil,
+		chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil, nil,
 	)
 	require.NoError(t, err)
 
@@ -103,7 +103,7 @@ func TestDirectForkChoiceUpdateAllowsBusyUpdateInProgress(t *testing.T) {
 		},
 	}
 	client, err := NewExecutionClientDirect(
-		chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil,
+		chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil, nil,
 	)
 	require.NoError(t, err)
 
@@ -119,7 +119,7 @@ func TestDirectForkChoiceUpdateKeepsBuildingAfterBusyWithAttributes(t *testing.T
 		assembled:        execmodule.AssembleBlockResult{PayloadID: 42},
 	}
 	client, err := NewExecutionClientDirect(
-		chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil,
+		chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil, nil,
 	)
 	require.NoError(t, err)
 
@@ -139,7 +139,7 @@ func TestDirectForkChoiceUpdateRejectsTooDeepReorg(t *testing.T) {
 			assembled:        execmodule.AssembleBlockResult{PayloadID: 42},
 		}
 		client, err := NewExecutionClientDirect(
-			chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil,
+			chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil, nil,
 		)
 		require.NoError(t, err)
 
@@ -217,7 +217,7 @@ func TestDirectSkipsValidationBelowTracksTheHead(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, module.InsertChain(chainPack))
 		}
-		client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(module.ChainConfig, module.ExecModule, time.Hour), nil)
+		client, err := NewExecutionClientDirect(chainreader.NewChainReaderEth1(module.ChainConfig, module.ExecModule, time.Hour), nil, nil)
 		require.NoError(t, err)
 		return client
 	}
@@ -252,7 +252,7 @@ func TestDirectNewPayloadReportsAnEndedContextAsNoVerdict(t *testing.T) {
 	module := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))
 	ctx, cancel := context.WithCancel(t.Context())
 	chainRW := chainreader.NewChainReaderEth1(module.ChainConfig, insertThenCancelModule{ExecutionModule: module.ExecModule, cancel: cancel}, time.Hour)
-	client, err := NewExecutionClientDirect(chainRW, nil)
+	client, err := NewExecutionClientDirect(chainRW, nil, nil)
 	require.NoError(t, err)
 
 	payload := gloas(&clparams.MainnetBeaconConfig, nil)
@@ -287,7 +287,7 @@ func TestDirectForkChoiceUpdateHeadReportsValidOnlyForSuccess(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			module := &payloadBuildModuleStub{forkChoiceResult: tc.result}
 			client, err := NewExecutionClientDirect(
-				chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil,
+				chainreader.NewChainReaderEth1(chain.AllProtocolChanges, module, time.Second), nil, nil,
 			)
 			require.NoError(t, err)
 

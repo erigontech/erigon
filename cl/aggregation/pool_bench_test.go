@@ -57,7 +57,7 @@ func BenchmarkAddAttestationElectra(b *testing.B) {
 	netCfg := clparams.NetworkConfig{AttestationPropagationSlotRange: 32}
 	for b.Loop() {
 		ctx, cancel := context.WithCancel(context.Background())
-		pool := NewAggregationPool(ctx, &cfg, &netCfg, clock)
+		pool, _ := NewAggregationPool(ctx, &cfg, &netCfg, clock)
 		for _, att := range singles {
 			if err := pool.AddAttestation(att); err != nil {
 				b.Fatal(err)

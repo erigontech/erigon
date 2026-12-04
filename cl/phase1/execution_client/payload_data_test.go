@@ -53,7 +53,7 @@ func TestLocalExecutionClientsGetHeaderByHash(t *testing.T) {
 	require.NoError(t, m.InsertChain(chainPack))
 	block := chainPack.Blocks[0]
 	reader := chainreader.NewChainReaderEth1(m.ChainConfig, m.ExecModule, time.Second)
-	direct, err := NewExecutionClientDirect(reader, nil)
+	direct, err := NewExecutionClientDirect(reader, nil, nil)
 	require.NoError(t, err)
 	clients := map[string]ExecutionEngine{
 		"direct": direct,
@@ -80,7 +80,7 @@ func TestLocalExecutionClientsGetHeaderByHash(t *testing.T) {
 func TestLocalExecutionClientsGetHeaderByHashError(t *testing.T) {
 	wantErr := errors.New("header lookup failed")
 	reader := chainreader.NewChainReaderEth1(chain.AllProtocolChanges, headerErrorExecutionModule{err: wantErr}, time.Second)
-	direct, err := NewExecutionClientDirect(reader, nil)
+	direct, err := NewExecutionClientDirect(reader, nil, nil)
 	require.NoError(t, err)
 	clients := map[string]ExecutionEngine{
 		"direct": direct,
@@ -123,7 +123,7 @@ func TestLocalExecutionClientsGetPayloadBodiesByHash(t *testing.T) {
 			reader := chainreader.NewChainReaderEth1(m.ChainConfig, m.ExecModule, time.Second)
 			var client ExecutionEngine
 			if name == "direct" {
-				client, err = NewExecutionClientDirect(reader, nil)
+				client, err = NewExecutionClientDirect(reader, nil, nil)
 				require.NoError(t, err)
 			} else {
 				client = &ExecutionClientEngine{chainRW: &reader}

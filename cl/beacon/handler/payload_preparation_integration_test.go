@@ -186,7 +186,7 @@ func newGloasPreparationIntegrationFixture(t *testing.T) *gloasPreparationIntegr
 	require.NoError(t, err)
 	require.NoError(t, module.InsertChain(seed))
 	reader := chainreader.NewChainReaderEth1(module.ChainConfig, module.ExecModule, time.Second)
-	direct, err := execution_client.NewExecutionClientDirect(reader, nil)
+	direct, err := execution_client.NewExecutionClientDirect(reader, nil, nil)
 	require.NoError(t, err)
 	engine := &preparationExecutionClient{ExecutionClientDirect: direct}
 
@@ -527,7 +527,7 @@ func TestGloasCanonicalForkChoiceAdvancesExecutionHeadOverUnverifiedFullHead(t *
 		require.Equal(t, fixture.seedHash, importSeed.TopBlock.Hash())
 		require.NoError(t, importModule.InsertChain(importSeed))
 		importReader := chainreader.NewChainReaderEth1(importModule.ChainConfig, importModule.ExecModule, time.Second)
-		importDirect, err := execution_client.NewExecutionClientDirect(importReader, nil)
+		importDirect, err := execution_client.NewExecutionClientDirect(importReader, nil, nil)
 		require.NoError(t, err)
 		importEngine := &preparationExecutionClient{ExecutionClientDirect: importDirect}
 
@@ -735,7 +735,7 @@ func newPreparationCollectionFixture(t *testing.T, path preparationCollectionPat
 	require.NoError(t, err)
 	require.NoError(t, module.InsertChain(blocks))
 	parent, full := blocks.Blocks[0], blocks.TopBlock
-	client, err := execution_client.NewExecutionClientDirect(chainreader.NewChainReaderEth1(&elCfg, module.ExecModule, time.Minute), nil)
+	client, err := execution_client.NewExecutionClientDirect(chainreader.NewChainReaderEth1(&elCfg, module.ExecModule, time.Minute), nil, nil)
 	require.NoError(t, err)
 	canonical := parent.Hash()
 	if path.canonicalFull {
