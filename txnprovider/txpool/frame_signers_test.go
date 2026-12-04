@@ -71,7 +71,7 @@ func TestFramePoolSignerLimits(t *testing.T) {
 				replacement, reason = add(0, tc.limit+2, 4, 8)
 				require.Equal(t, txpoolcfg.Success, reason, "a replacement can transfer its slot to another paymaster")
 			}
-			_, reason = add(tc.limit, tc.limit, 1, 2)
+			_, reason = add(tc.limit, tc.limit, 3, 6)
 			require.Equal(t, txpoolcfg.FrameSignerLimit, reason, "replacement preserves the full share")
 			signer.Canonical = !tc.canonical
 			_, reason = add(tc.limit, 0, 2, 4)
