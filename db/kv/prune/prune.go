@@ -21,7 +21,6 @@ type Stat struct {
 	ScanCountKeys    uint64
 	DupsDeleted      uint64
 	LastPrunedValue  []byte
-	LastPrunedKey    []byte
 	KeyProgress      Progress
 	ValueProgress    Progress
 	TxFrom           uint64
@@ -231,7 +230,6 @@ func TableScanningPrune(
 	}
 
 	stat.KeyProgress = Done
-	stat.LastPrunedKey = nil
 
 	if valDelCursor == nil { // the caller prunes values and owns their progress
 		stat.ValueProgress, stat.LastPrunedValue = prevStat.ValueProgress, prevStat.LastPrunedValue

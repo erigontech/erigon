@@ -992,7 +992,6 @@ func (iit *InvertedIndexRoTx) tableScanningPrune(ctx context.Context, rwTx kv.Rw
 		prs.ValueProgress = prune.First
 		prs.LastPrunedValue = nil
 		prs.KeyProgress = prune.First
-		prs.LastPrunedKey = nil
 	}
 	prs.TxFrom = txFrom
 	prs.TxTo = txTo
@@ -1057,8 +1056,8 @@ func (iit *InvertedIndexRoTx) pruneKeys(ctx context.Context, rwTx kv.RwTx, txFro
 		if ctx.Err() != nil {
 			return rows, false, nil
 		}
-		copy(from[:], k)
-		txFrom = min(txTo, binary.BigEndian.Uint64(k)+pruneKeysChunk)
+		txFrom = binary.BigEndian.Uint64(k)
+		txFrom += min(txTo-txFrom, pruneKeysChunk)
 		binary.BigEndian.PutUint64(to[:], txFrom)
 		n, err := dr.DeleteRange(iit.ii.KeysTable, from[:], to[:])
 		if err != nil {

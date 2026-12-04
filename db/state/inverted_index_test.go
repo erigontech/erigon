@@ -325,7 +325,6 @@ func TestInvIndexPruningCorrectness(t *testing.T) {
 				PruneCountValues: 0,
 				DupsDeleted:      0,
 				LastPrunedValue:  nil,
-				LastPrunedKey:    nil,
 				KeyProgress:      prune.Done,
 				ValueProgress:    prune.Done,
 				TxFrom:           0,
@@ -366,7 +365,6 @@ func TestInvIndexPruningCorrectness(t *testing.T) {
 				PruneCountValues: 0,
 				DupsDeleted:      0,
 				LastPrunedValue:  nil,
-				LastPrunedKey:    nil,
 				KeyProgress:      prune.Done,
 				ValueProgress:    prune.InProgress,
 				TxFrom:           0,
@@ -513,6 +511,23 @@ func TestInvIndexScanPruneKeys(t *testing.T) {
 	require.Equal(t, prune.Done, stat.Progress)
 	require.EqualValues(t, 3*(last-2+8), stat.PruneCountTx)
 	require.Equal(t, []uint64{0, 1, far + 8, far + 9}, left())
+}
+
+// The end of a delete chunk must not overflow.
+func TestInvIndexPruneKeysNearMaxTxNum(t *testing.T) {
+	t.Parallel()
+	db, ii := testDbAndInvertedIndex(t, 16)
+	tx := mdbxtest.BeginRw(t, db)
+	require.NoError(t, tx.Put(ii.KeysTable, binary.BigEndian.AppendUint64(nil, math.MaxUint64-2), []byte{1}))
+	ic := ii.beginForTests()
+	defer ic.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	rows, done, err := ic.pruneKeys(ctx, tx, 0, math.MaxUint64-1)
+	require.NoError(t, err)
+	require.True(t, done)
+	require.EqualValues(t, 1, rows)
 }
 
 type throttleType string
