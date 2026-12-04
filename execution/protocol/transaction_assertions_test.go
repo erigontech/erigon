@@ -155,6 +155,7 @@ func TestTxTraceKeyedNonceChanges(t *testing.T) {
 				require.NoError(t, ibs.SetState(manager, accounts.InternKey(slot), uint256.Int{tc.before}))
 				slots = append(slots, slot)
 			}
+			require.Positive(t, slots[0].Cmp(slots[1]), "the test must write the larger slot first to distinguish TXTRACE order from write order")
 			slots.Sort()
 
 			assertion := common.HexToAddress("0x3000")
