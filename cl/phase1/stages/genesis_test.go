@@ -17,6 +17,7 @@
 package stages
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -130,4 +131,18 @@ func TestDownloadHistoricalBlocksRetriesAfterGenesisWriteFails(t *testing.T) {
 	require.NoError(t, stage.ActionFunc(t.Context(), log.New(), cfg, Args{}))
 	require.True(t, cfg.antiquary.Backfilled())
 	require.True(t, cfg.hasDownloaded)
+}
+
+// A shutdown during the wait after a failed genesis write must return the
+// cancellation with the write error, so the stage loop sees a normal shutdown.
+func TestDownloadHistoricalBlocksGenesisWriteFailsDuringShutdown(t *testing.T) {
+	cfg := newGenesisStartCfg(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg.indiciesDB = &blockWriteErrorDB{RwDB: cfg.indiciesDB, err: errors.New("update failed"), failures: 1, onWriteError: cancel}
+
+	err := ConsensusClStages().Stages[DownloadHistoricalBlocks].ActionFunc(ctx, log.New(), cfg, Args{})
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "failed to write genesis beacon block: update failed")
+	require.False(t, cfg.hasDownloaded)
 }

@@ -403,19 +403,24 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 						// Initialize syncedData so Syncing() returns false at genesis.
 						// Without this, the VC gets 503 "beacon node is syncing" forever.
 						if err := cfg.syncedData.OnHeadStateWithBlockRoot(cfg.state, startingRoot); err != nil {
-							_ = common.Sleep(ctx, genesisRetryDelay)
-							return fmt.Errorf("failed to set genesis head state: %w", err)
+							err = fmt.Errorf("failed to set genesis head state: %w", err)
+							if sleepErr := common.Sleep(ctx, genesisRetryDelay); sleepErr != nil {
+								return errors.Join(err, sleepErr)
+							}
+							return err
 						}
 						// Mark forkchoice as synced so OnAttestation processes attestations.
 						cfg.forkChoice.SetSynced(true)
 						// Write genesis beacon block to DB so block production can find the parent block.
 						if err := writeGenesisBeaconBlock(ctx, cfg); err != nil {
-							_ = common.Sleep(ctx, genesisRetryDelay)
-							return fmt.Errorf("failed to write genesis beacon block: %w", err)
+							err = fmt.Errorf("failed to write genesis beacon block: %w", err)
+							if sleepErr := common.Sleep(ctx, genesisRetryDelay); sleepErr != nil {
+								return errors.Join(err, sleepErr)
+							}
+							return err
 						}
 						// A genesis start has no block history to download.
 						cfg.antiquary.NotifyBackfilled()
-						// We only download historical blocks once
 						cfg.hasDownloaded = true
 						cfg.state = nil // Release the state
 						return nil
@@ -445,7 +450,6 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 						}
 						return err
 					}
-					// We only download historical blocks once
 					cfg.hasDownloaded = true
 					cfg.state = nil // Release the state
 					return nil
