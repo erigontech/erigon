@@ -213,6 +213,9 @@ func (f *ForkChoiceStore) validateBlockAdmissionLocked(block *cltypes.SignedBeac
 }
 
 func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeaconBlock, newPayload, fullValidation, checkDataAvaiability, rejectEquivocation bool) error {
+	// on_block runs atomically at the store time it is called with, so the time spent importing
+	// the block must not make it late.
+	storeTimeMs := f.timeMs.Load()
 	if block != nil && block.Block != nil {
 		finishImport := f.BeginPayloadImport(block.Block.Slot)
 		defer finishImport()
@@ -262,6 +265,10 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	}
 	if err != nil {
 		return err
+	}
+	// A block called before its slot is admitted only once the store reaches the slot.
+	if f.slotAtTimeMs(storeTimeMs) < block.Block.Slot {
+		storeTimeMs = f.timeMs.Load()
 	}
 	f.invalidateCachedHead()
 	currentSlotOnEntry := f.ethClock.GetCurrentSlot()
@@ -493,9 +500,9 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	// record_block_timeliness: store [block_timely, ptc_timely] vector.
 	// [Modified in Gloas:EIP7732] Post-GLOAS stores a two-element timeliness vector;
 	// pre-GLOAS stores [block_timely, false]. See recordBlockTimeliness for details.
-	currentSlot := f.recordBlockTimeliness(block.Block, common.Hash(blockRoot))
+	f.recordBlockTimeliness(block.Block, common.Hash(blockRoot), storeTimeMs)
 	// update_proposer_boost_root: conditionally set proposer boost root.
-	f.updateProposerBoostRoot(headBeforeBlock, common.Hash(blockRoot), currentSlot)
+	f.updateProposerBoostRoot(headBeforeBlock, common.Hash(blockRoot), block.Block.Slot)
 
 	// [New in Gloas:EIP7732] GLOAS-specific on_block logic (post state transition)
 	var pendingEnvelopeFound bool
