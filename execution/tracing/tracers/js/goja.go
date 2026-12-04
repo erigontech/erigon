@@ -76,7 +76,10 @@ var bigIntProgram *goja.Program
 // such a tracer run for seconds.
 const maxCallStackSize = 4096
 
-var errStackOverflow = fmt.Errorf("tracer exceeded the maximum call stack size of %d", maxCallStackSize)
+var (
+	errStackOverflow = fmt.Errorf("tracer exceeded the maximum call stack size of %d", maxCallStackSize)
+	errInvalidThrow  = errors.New("the tracer threw a value that cannot be printed")
+)
 
 type (
 	toBigFn   = func(vm *goja.Runtime, val string) (goja.Value, error)
@@ -165,15 +168,15 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 	}
 	vm := goja.New()
 	vm.SetMaxCallStackSize(maxCallStackSize)
+	if ctx != nil && ctx.Ctx != nil {
+		defer context.AfterFunc(ctx.Ctx, func() { vm.Interrupt("execution timeout") })()
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			tracer, err = nil, uncatchableError(r)
 		}
-		err = describeStackOverflow(err)
+		err = plainError(vm, err)
 	}()
-	if ctx != nil && ctx.Ctx != nil {
-		defer context.AfterFunc(ctx.Ctx, func() { vm.Interrupt("execution timeout") })()
-	}
 	// By default field names are exported to JS as is, i.e. capitalized.
 	vm.SetFieldNameMapper(goja.UncapFieldNameMapper())
 	t := &jsTracer{
@@ -485,19 +488,23 @@ func (t *jsTracer) GetResult() (json.RawMessage, error) {
 	ctx := t.vm.ToValue(t.ctx)
 	res, err := t.result(t.obj, ctx, t.dbValue)
 	if err != nil {
-		return nil, wrapError("result", err)
+		return nil, wrapError(t.vm, "result", err)
 	}
-	encoded, err := marshalResult(t.vm, res)
+	var encoded []byte
+	// json.Marshal may call errors.Is on a toJSON error, which runs JavaScript.
+	if ex := t.vm.Try(func() { encoded, err = marshalResult(t.vm, res) }); ex != nil {
+		err = ex
+	}
 	if err != nil {
-		return nil, err
+		return nil, plainError(t.vm, err)
 	}
-	return json.RawMessage(encoded), t.err
+	return json.RawMessage(encoded), plainError(t.vm, t.err)
 }
 
 func marshalResult(vm *goja.Runtime, res goja.Value) (encoded []byte, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			encoded, err = nil, wrapError("result", uncatchableError(r))
+			encoded, err = nil, wrapError(vm, "result", uncatchableError(r))
 		}
 	}()
 	if !goja.IsString(res) && !goja.IsBigInt(res) {
@@ -529,11 +536,32 @@ func (t *jsTracer) Stop(err error) {
 // and returns an error. It in turn pings the EVM to cancel its
 // execution.
 func (t *jsTracer) onError(context string, err error) {
-	t.err = wrapError(context, err)
+	t.err = wrapError(t.vm, context, err)
 }
 
-func wrapError(context string, err error) error {
-	return fmt.Errorf("%w    in server-side tracer function '%v'", describeStackOverflow(err), context)
+func wrapError(vm *goja.Runtime, context string, err error) error {
+	return fmt.Errorf("%w    in server-side tracer function '%v'", plainError(vm, err), context)
+}
+
+func plainError(vm *goja.Runtime, err error) (plain error) {
+	exception, ok := errors.AsType[*goja.Exception](err)
+	if !ok {
+		return describeStackOverflow(err)
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			plain = uncatchableError(r)
+			if _, ok := errors.AsType[*goja.Exception](plain); ok {
+				plain = errInvalidThrow
+			}
+			plain = describeStackOverflow(plain)
+		}
+	}()
+	var msg string
+	if ex := vm.Try(func() { msg = exception.Error() }); ex != nil {
+		return errInvalidThrow
+	}
+	return errors.New(msg)
 }
 
 // uncatchableError returns the goja error that vm.Try does not catch and that reaches Go as a panic,
