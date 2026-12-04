@@ -100,6 +100,8 @@ func (q *Quorum) ProveBy(ctx context.Context, w *Window, start time.Time, per ti
 		switch {
 		case !ok:
 			q.skipped(m, "its proof system is not registered on the rollup manager")
+		case k.Signer == (common.Address{}):
+			q.skipped(m, "its proof system names no signer")
 		case k.Signer != m.Attester:
 			q.skipped(m, "its proof system accepts another signer", "signer", k.Signer)
 		default:

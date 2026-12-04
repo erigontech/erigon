@@ -153,8 +153,8 @@ func TestQuorumAssembles(t *testing.T) {
 
 // TestQuorumThreshold: a quorum reached without a refusing member; a
 // member the manager does not key, or whose proof system signs for another
-// address, is not asked; a threshold no usable members reach is refused
-// before asking any.
+// address or names none, is not asked; a threshold no usable members reach
+// is refused before asking any.
 func TestQuorumThreshold(t *testing.T) {
 	a, b := newAttester(t, 0xa, 0, nil), newAttester(t, 0xb, 0, nil)
 	bad := newAttester(t, 0xc, 0, status.Error(codes.InvalidArgument, "window refused"))
@@ -183,6 +183,23 @@ func TestQuorumThreshold(t *testing.T) {
 		calls, _ := x.p.last()
 		require.Zero(t, calls, "nobody asked")
 	}
+
+	a, b = newAttester(t, 0xa, 0, nil), newAttester(t, 0xb, 0, nil)
+	unsigned := newAttester(t, 0xf, 0, nil)
+	reg = registered(2, a, b, unsigned)
+	register = func(ctx context.Context) (l1.Registration, error) {
+		r, err := reg(ctx)
+		r.Keys[unsigned.ps] = l1.Key{VKey: unsigned.vkey}
+		return r, err
+	}
+	lines.Reset()
+	atts, err = (&Quorum{Members: members(a, b, unsigned), Register: register, Logger: logger}).
+		ProveBy(t.Context(), quorumWindow(t, a.ps, b.ps, unsigned.ps), time.Now().Add(5*time.Second), 0)
+	require.NoError(t, err)
+	require.Equal(t, []common.Address{a.ps, b.ps}, proofSystemsOf(atts))
+	require.Regexp(t, `WARN.*event=eez.composer.attestation.member_skipped proofSystem=`+unsigned.ps.Hex()+` .*reason="its proof system names no signer`, lines.String())
+	calls, _ := unsigned.p.last()
+	require.Zero(t, calls, "not asked")
 }
 
 // TestQuorumStopsWithItsContext: a request cancelled mid-quorum ends it at

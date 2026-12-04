@@ -31,7 +31,8 @@ import (
 var ErrNoManager = errors.New("rollup has no manager")
 
 // Key is a proof system's verification key in a manager, and the address
-// its attestations recover to.
+// its attestations recover to: zero for a proof system whose signer()
+// reverts or returns no address.
 type Key struct {
 	VKey   common.Hash
 	Signer common.Address
@@ -98,14 +99,17 @@ func ReadRegistration(ctx context.Context, sr StateReader, registry common.Addre
 			if err != nil || vkey == (common.Hash{}) {
 				return err
 			}
-			if out, err = read(ps, protocol.EncodeSigner(), "signer"); err != nil {
-				return err
+			keys[i] = Key{VKey: vkey}
+			// One that names no signer is still keyed: the others may reach
+			// the threshold.
+			out, err = read(ps, protocol.EncodeSigner(), "signer")
+			if errors.Is(err, ErrReverted) {
+				return nil
 			}
-			signer, err := protocol.DecodeSigner(out)
 			if err != nil {
 				return err
 			}
-			keys[i] = Key{VKey: vkey, Signer: signer}
+			keys[i].Signer, _ = protocol.DecodeSigner(out)
 			return nil
 		})
 	}
