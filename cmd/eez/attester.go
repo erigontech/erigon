@@ -104,6 +104,16 @@ func attesterConfig(cmd *cli.Command) (*attester.Config, error) {
 	if genesis.Config == nil {
 		return nil, errors.New("--chain: no config section")
 	}
+	// The chain config does not read an eez-rollupX genesis's rule set, so
+	// the flags would make it a Rollup0 chain.
+	var rollupX struct {
+		Config struct {
+			RollupX json.RawMessage `json:"rollupX"`
+		} `json:"config"`
+	}
+	if json.Unmarshal(raw, &rollupX) == nil && rollupX.Config.RollupX != nil {
+		return nil, errors.New("--chain: an eez-rollupX genesis; the attester verifies Rollup0 windows")
+	}
 	l2, err := eez.L2FlagsFromCLI(cmd)
 	if err != nil {
 		return nil, err

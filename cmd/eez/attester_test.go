@@ -109,6 +109,19 @@ func TestAttesterConfig(t *testing.T) {
 	require.ErrorContains(t, got, "--vkey must be 32 bytes")
 	run(attesterArgs(t, 0o600, "--attester.address", "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"))
 	require.NoError(t, got, "the key is checked against the address when the service starts")
+
+	args := attesterArgs(t, 0o600, "--attester.address", devnetAttesterAddr)
+	path := args[slices.Index(args, "--chain")+1]
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var genesis map[string]any
+	require.NoError(t, json.Unmarshal(raw, &genesis))
+	genesis["config"].(map[string]any)["rollupX"] = map[string]any{"blockIntervalSeconds": 2, "syncIntervalBlocks": 6}
+	raw, err = json.Marshal(genesis)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, raw, 0o644))
+	run(args)
+	require.ErrorContains(t, got, "eez-rollupX genesis")
 }
 
 // TestAttesterConfigL2Section starts from a genesis whose config already has
