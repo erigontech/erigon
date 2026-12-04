@@ -56,9 +56,6 @@ type Witness struct {
 // Result is the outcome of executing a block on its witness.
 type Result struct {
 	StateRoot common.Hash
-	// TxStateRoots holds the state root after each transaction, with
-	// WithTxStateRoots.
-	TxStateRoots []common.Hash
 	// PrefixRoots are the state roots after the prefixes of
 	// WithPrefixRoots, in its order.
 	PrefixRoots []common.Hash
@@ -69,13 +66,7 @@ type Result struct {
 type Option func(*options)
 
 type options struct {
-	txStateRoots bool
-	prefixes     []int
-}
-
-// WithTxStateRoots records the state root after each transaction.
-func WithTxStateRoots() Option {
-	return func(o *options) { o.txStateRoots = true }
+	prefixes []int
 }
 
 // WithPrefixRoots records, for each n of prefixes, the state root after the
@@ -125,9 +116,6 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 	ibs := state.New(ws)
 	defer ibs.Close()
 	txs := block.Transactions()
-	if o.txStateRoots && len(o.prefixes) > 0 {
-		return nil, errors.New("transaction and prefix state roots are exclusive")
-	}
 	at := make(map[int][]int, len(o.prefixes))
 	for i, n := range o.prefixes {
 		if n < 0 || n > len(txs) {
@@ -182,13 +170,6 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 			return nil, fmt.Errorf("block %d: transaction %d: %w", block.NumberU64(), i, err)
 		}
 		res.Receipts = append(res.Receipts, receipt)
-		if o.txStateRoots {
-			root, err := ws.flush()
-			if err != nil {
-				return nil, err
-			}
-			res.TxStateRoots = append(res.TxStateRoots, root)
-		}
 		if err := record(i + 1); err != nil {
 			return nil, err
 		}
