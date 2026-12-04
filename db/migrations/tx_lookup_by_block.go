@@ -29,8 +29,9 @@ import (
 )
 
 // HasLegacyTxLookup reports whether kv.TxLookup has keys from before schema 7.3, which are only a transaction hash.
-func HasLegacyTxLookup(db kv.RoDB) (legacy bool, err error) {
-	err = db.View(context.Background(), func(tx kv.Tx) error {
+func HasLegacyTxLookup(db kv.RoDB) (bool, error) {
+	var legacy bool
+	err := db.View(context.Background(), func(tx kv.Tx) error {
 		k, err := kv.FirstKey(tx, kv.TxLookup)
 		legacy = len(k) == length.Hash
 		return err
