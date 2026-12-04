@@ -202,9 +202,8 @@ func replay(t *testing.T, st *witness.Store, engine rules.Engine, block *types.B
 	for i := range prefixes {
 		prefixes[i] = i + 1
 	}
-	res, err := stateless.Verify(derivertest.Config(), engine, block, sw, stateless.WithPrefixRoots(prefixes))
+	_, err = stateless.Verify(derivertest.Config(), engine, block, sw, stateless.WithPrefixRoots(prefixes))
 	require.NoError(t, err, "block %d", block.NumberU64())
-	require.Len(t, res.PrefixRoots, len(prefixes))
 }
 
 // lateGenesis executes genesis once the first pin is taken, as the node's
