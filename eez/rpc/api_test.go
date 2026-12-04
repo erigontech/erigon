@@ -21,7 +21,6 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
-	"math/big"
 	"net/http/httptest"
 	"reflect"
 	"slices"
@@ -157,13 +156,8 @@ func TestDecodeBatchRefusesAliases(t *testing.T) {
 	enc, err := protocol.EncodePostAndVerifyBatch(b)
 	require.NoError(t, err)
 	// proofs, the tenth field of the batch tuple at 36, has the last tail.
-	const n = 1024
-	at := 36 + int(new(big.Int).SetBytes(enc[36+9*32:36+10*32]).Uint64())
-	input := slices.Concat(enc[:at], common.LeftPadBytes(big.NewInt(n).Bytes(), 32))
-	for range n {
-		input = append(input, common.LeftPadBytes(big.NewInt(32*n).Bytes(), 32)...)
-	}
-	input = append(input, enc[at+64:]...)
+	input, err := testfixtures.AliasLast(enc, 36, 36+9*32, 1024)
+	require.NoError(t, err)
 
 	_, err = protocol.DecodePostAndVerifyBatch(input)
 	require.NoError(t, err)

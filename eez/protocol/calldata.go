@@ -58,12 +58,7 @@ func decodeBatch(input []byte, limit int) (*ProofSystemBatch, error) {
 // executed transaction bounds: before decoding, it refuses calldata whose
 // value has a canonical encoding longer than limit.
 func DecodePostAndVerifyBatchWithin(input []byte, limit int) (*ProofSystemBatch, error) {
-	if len(input) >= 4 && bytes.Equal(input[:4], postAndVerifyBatchMethod.ID) {
-		if err := checkSize(postAndVerifyBatchMethod.Inputs, input[4:], limit); err != nil {
-			return nil, fmt.Errorf("postAndVerifyBatch: %w", err)
-		}
-	}
-	return DecodePostAndVerifyBatch(input)
+	return decodeBatch(input, limit)
 }
 
 // EncodePostAndVerifyBatch returns the canonical postAndVerifyBatch calldata.
