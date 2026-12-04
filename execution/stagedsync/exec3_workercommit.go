@@ -12,7 +12,7 @@ import (
 
 // workerCommit lets the worker that finishes a tx do the exec loop's in-order work itself,
 // instead of handing the result to the exec-loop goroutine. Read per executor, so a test can switch it.
-var workerCommit = dbg.EnvBool("WORKER_COMMIT", false)
+var workerCommit = dbg.EnvBool("WORKER_COMMIT", true)
 
 // commitItem is one unit of in-order work: a tx result, a block to schedule, or the request to stop.
 type commitItem struct {
