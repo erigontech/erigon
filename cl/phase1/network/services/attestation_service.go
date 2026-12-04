@@ -350,9 +350,11 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		// If our head state is too far from the attestation epoch, committee
 		// computations will use a stale RANDAO mix and produce wrong results.
 		currentSlot := s.ethClock.GetCurrentSlot()
-		stallObserved := s.forkchoiceStore.StallObserved(currentSlot)
-		prevEpoch, currEpoch := validationEpochRange(headState, s.forkchoiceStore.HighestSeen(), currentSlot,
-			stallObserved && stallWideningApplies(s.syncedDataManager, headRoot))
+		stallApplies := s.forkchoiceStore.StallObserved(currentSlot) && stallWideningApplies(s.syncedDataManager, headRoot)
+		if stallApplies {
+			currentSlot = max(currentSlot, slot)
+		}
+		prevEpoch, currEpoch := validationEpochRange(headState, s.forkchoiceStore.HighestSeen(), currentSlot, stallApplies)
 		if attEpoch < prevEpoch || attEpoch > currEpoch {
 			return fmt.Errorf("head epoch %d too far from attestation epoch %d (prev=%d, curr=%d): %w",
 				state.Epoch(headState), attEpoch, prevEpoch, currEpoch, ErrIgnore)

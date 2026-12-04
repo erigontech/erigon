@@ -400,6 +400,30 @@ func TestStallValidationPreservesAttestationSlotWindow(t *testing.T) {
 	require.NoError(t, service.ProcessMessage(t.Context(), &s.subnet, msg))
 }
 
+func TestStallAttestationAllowsClockDisparityAcrossEpochs(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
+		return true, nil
+	})
+	f := newStallValidationFixture(t, clparams.ElectraVersion)
+	target := solid.Checkpoint{Epoch: state.Epoch(f.anchor) + 3, Root: f.anchorRoot}
+	slot := target.Epoch * f.config.SlotsPerEpoch
+	f.store.MarkStallObserved(slot-1, f.store.HighestSeen())
+	s := newStallAttestationSetup(t, f, slot, target)
+	s.netCfg.MaximumGossipClockDisparity = clparams.ConfigDurationMSec(500 * time.Millisecond)
+	s.att.Signature = common.Bytes96{1}
+	attPool := mock_services.NewMockAggregationPool(gomock.NewController(t))
+	attPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+	process := func(offset time.Duration) error {
+		clock := clockAtSlot(&f.config, slot, offset)
+		service := NewAttestationService(t.Context(), f.store, attPool, clock, f.synced, &f.config,
+			s.netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil))
+		return service.ProcessMessage(t.Context(), &s.subnet, &AttestationForGossip{SingleAttestation: s.att, ImmediateProcess: true})
+	}
+	require.ErrorContains(t, process(-501*time.Millisecond), "not in propagation range")
+	require.NoError(t, process(-500*time.Millisecond))
+}
+
 func TestStallValidationRejectsStaleAggregate(t *testing.T) {
 	saveSignatureGlobals(t)
 	verifyCalls := 0
