@@ -324,13 +324,19 @@ func (srv *Server) Self() (ln *enode.Node) {
 func (srv *Server) Stop() {
 	srv.lock.Lock()
 	if !srv.running.CompareAndSwap(true, false) {
-		if srv.nodedb != nil {
-			srv.nodedb.Close()
-		}
 		srv.lock.Unlock()
 		return
 	}
-	srv.quitFunc()
+	srv.release()
+	srv.lock.Unlock()
+	srv.loopWG.Wait()
+}
+
+// release closes what Start opened, as far as it got. The caller holds srv.lock.
+func (srv *Server) release() {
+	if srv.quitFunc != nil {
+		srv.quitFunc()
+	}
 	if srv.listener != nil {
 		// this unblocks listener Accept
 		_ = srv.listener.Close()
@@ -338,8 +344,6 @@ func (srv *Server) Stop() {
 	if srv.nodedb != nil {
 		srv.nodedb.Close()
 	}
-	srv.lock.Unlock()
-	srv.loopWG.Wait()
 }
 
 // sharedUDPConn implements a shared connection. Write sends messages to the underlying connection while read returns
@@ -371,6 +375,12 @@ func (srv *Server) Start(ctx context.Context, logger log.Logger) (err error) {
 	if srv.running.Load() {
 		return errors.New("server already running")
 	}
+	defer func() {
+		if err != nil {
+			// A late NAT goroutine would delete the port mapping of the next server.
+			srv.loopWG.Wait()
+		}
+	}()
 	srv.lock.Lock()
 	defer srv.lock.Unlock()
 
@@ -378,6 +388,7 @@ func (srv *Server) Start(ctx context.Context, logger log.Logger) (err error) {
 	defer func() {
 		if err != nil {
 			srv.running.Store(false)
+			srv.release()
 		}
 	}()
 
@@ -415,12 +426,14 @@ func (srv *Server) Start(ctx context.Context, logger log.Logger) (err error) {
 	if err := srv.setupLocalNode(); err != nil {
 		return err
 	}
+	// setupListening resolves port 0 to a TCP port that may be unavailable for UDP.
+	discAddr := srv.ListenAddr
 	if srv.ListenAddr != "" {
 		if err := srv.setupListening(); err != nil {
 			return err
 		}
 	}
-	if err := srv.setupDiscovery(srv.quitCtx); err != nil {
+	if err := srv.setupDiscovery(srv.quitCtx, discAddr); err != nil {
 		return err
 	}
 	srv.logger.Info("Setup P2P discovery", "v4", srv.discv4 != nil, "v5", srv.discv5 != nil)
@@ -502,7 +515,7 @@ func (srv *Server) setupLocalNode() error {
 	return nil
 }
 
-func (srv *Server) setupDiscovery(ctx context.Context) error {
+func (srv *Server) setupDiscovery(ctx context.Context, listenAddr string) (err error) {
 	srv.discmix = enode.NewFairMix(discmixTimeout)
 
 	// Don't listen on UDP endpoint if DHT is disabled.
@@ -510,7 +523,7 @@ func (srv *Server) setupDiscovery(ctx context.Context) error {
 		return nil
 	}
 
-	addr, err := net.ResolveUDPAddr("udp", srv.ListenAddr)
+	addr, err := net.ResolveUDPAddr("udp", listenAddr)
 	if err != nil {
 		return err
 	}
@@ -518,6 +531,11 @@ func (srv *Server) setupDiscovery(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if err != nil {
+			conn.Close()
+		}
+	}()
 
 	var (
 		sconn     discover.UDPConn = conn
