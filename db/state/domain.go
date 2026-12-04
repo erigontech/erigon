@@ -2107,6 +2107,9 @@ func (dt *DomainRoTx) prune(ctx context.Context, rwTx kv.RwTx, step kv.Step, txF
 	})
 }
 
+// pruneValuesBatch keeps one delete short: it can't be interrupted, and newPayload may wait for it.
+const pruneValuesBatch = 2_000
+
 // pruneValues deletes the steps that start in [txFrom, txTo).
 func (dt *DomainRoTx) pruneValues(ctx context.Context, rwTx kv.RwTx, txFrom, txTo uint64, stat *DomainPruneStat) error {
 	stat.Progress = prune.Done
@@ -2135,16 +2138,13 @@ func (dt *DomainRoTx) pruneValues(ctx context.Context, rwTx kv.RwTx, txFrom, txT
 		if step > 0 {
 			to = valsKey(nil, nil, step-1)
 		}
-		deleted, err := rwTx.(kv.HasDeleteRange).DeleteRange(dt.d.ValuesTable, valsKey(nil, nil, step), to)
+		deleted, err := rwTx.(kv.HasDeleteRange).DeleteRange(dt.d.ValuesTable, valsKey(nil, nil, step), to, pruneValuesBatch)
 		if err != nil {
 			return err
 		}
 		stat.Values += deleted
 		stat.MinStep, stat.MaxStep = min(stat.MinStep, step), max(stat.MaxStep, step)
-		if step == 0 {
-			return nil
-		}
-		maxStep = step - 1
+		maxStep = step
 	}
 }
 

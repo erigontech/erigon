@@ -2372,6 +2372,94 @@ func TestDomain_PruneDropsWholeSteps(t *testing.T) {
 	}
 }
 
+// ctxDoneWhen is a context whose deadline passes once done returns true.
+type ctxDoneWhen struct {
+	context.Context
+	done func() bool
+}
+
+func (c ctxDoneWhen) Err() error {
+	if c.done() {
+		return context.DeadlineExceeded
+	}
+	return c.Context.Err()
+}
+
+func TestDomain_PruneStopsInsideStep(t *testing.T) {
+	t.Parallel()
+
+	const stepSize, keyCount = uint64(16), 10_000
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize)
+	rwTx := mdbxtest.BeginRw(t, db)
+	key := func(i int) []byte { return binary.BigEndian.AppendUint64(nil, uint64(i)) }
+
+	dt := d.beginForTests()
+	w := dt.NewWriter(db)
+	for i := range keyCount {
+		require.NoError(t, w.PutWithPrev(key(i), []byte{1}, 1, nil))
+	}
+	for i := range keyCount {
+		require.NoError(t, w.PutWithPrev(key(i), []byte{2}, stepSize+1, []byte{1}))
+	}
+	w.diff = &kv.DomainDiff{}
+	require.NoError(t, w.PutWithPrev(key(0), []byte{3}, 2*stepSize+1, []byte{2}))
+	diff := w.diff.GetDiffSet()
+	require.NoError(t, w.Flush(t.Context(), rwTx))
+	w.Close()
+	dt.Close()
+	for step := range kv.Step(2) {
+		require.NoError(t, d.collateBuildIntegrate(t.Context(), step, rwTx, background.NewProgressSet()))
+	}
+
+	dt = d.beginForTests()
+	defer dt.Close()
+	rows := func() int {
+		n, err := rwTx.Count(d.ValuesTable)
+		require.NoError(t, err)
+		return int(n)
+	}
+	requireLatest := func(first byte) {
+		t.Helper()
+		for i := range keyCount {
+			want := byte(2)
+			if i == 0 {
+				want = first
+			}
+			v, _, ok, err := dt.GetLatest(key(i), rwTx)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, []byte{want}, v, "key %d", i)
+		}
+	}
+	const allRows = 2*keyCount + 1
+	require.Equal(t, allRows, rows())
+
+	logEvery := time.NewTicker(time.Hour)
+	defer logEvery.Stop()
+	ctx := ctxDoneWhen{t.Context(), func() bool { return rows() < allRows }}
+	stat, err := dt.prune(ctx, rwTx, 1, 0, 2*stepSize, math.MaxUint64, logEvery)
+	require.NoError(t, err)
+	require.Equal(t, prune.InProgress, stat.Progress)
+	require.Less(t, rows(), allRows)
+	require.Greater(t, rows(), allRows-keyCount, "prune must stop inside the step")
+	requireLatest(3)
+
+	require.NoError(t, dt.unwind(t.Context(), rwTx, 2*stepSize+1, diff, nil))
+	requireLatest(2)
+
+	stat, err = dt.prune(t.Context(), rwTx, 1, 0, 2*stepSize, math.MaxUint64, logEvery)
+	require.NoError(t, err)
+	require.Equal(t, prune.Done, stat.Progress)
+	c, err := rwTx.Cursor(d.ValuesTable)
+	require.NoError(t, err)
+	defer c.Close()
+	for k, _, err := c.First(); k != nil; k, _, err = c.Next() {
+		require.NoError(t, err)
+		require.Equal(t, kv.Step(2), valsKeyStep(k))
+	}
+	requireLatest(2)
+}
+
 func TestDomain_Unwind(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
