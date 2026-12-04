@@ -1054,11 +1054,7 @@ func (sf AggV3StaticFiles) CleanupOnError() {
 
 var errStepNotReady = errors.New("step not ready")
 
-func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, collateToTxNum uint64, filesDone <-chan struct{}) error {
-	// Pin worker counts while collation and building read compressor settings.
-	a.LockWorkersEditing()
-	defer a.UnlockWorkersEditing()
-
+func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, collateToTxNum uint64, limiter *semaphore.Weighted, filesDone <-chan struct{}) error {
 	if stepLastTxNum := step.LastTxNum(a.stepSize.Load()); stepLastTxNum > collateToTxNum {
 		a.logger.Debug("[snapshots] holding state collation until no unwind can reach the step",
 			"step", step, "stepLastTxNum", stepLastTxNum, "collateToTxNum", collateToTxNum,
@@ -1071,6 +1067,16 @@ func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, c
 	if err != nil {
 		return err
 	}
+	// Reserve the step first so other snapshot jobs can build while MDBX is busy.
+	if limiter != nil {
+		if err := limiter.Acquire(ctx, 1); err != nil {
+			return err
+		}
+		defer limiter.Release(1)
+	}
+	// Pin worker counts while collation and building read compressor settings.
+	a.LockWorkersEditing()
+	defer a.UnlockWorkersEditing()
 	a.observeMaintenance(ctx, MaintenanceEvent{Point: MaintenanceBuildStarted, FilesDone: filesDone})
 
 	var (
@@ -1192,7 +1198,7 @@ func (a *Aggregator) BuildFiles2(ctx context.Context, db kv.RoDB, fromStep, toSt
 			log.Info("[agg] build", "fromStep", fromStep, "toStep", toStep)
 		}
 		for step := fromStep; step < toStep; step++ { //`step` must be fully-written - means `step+1` records must be visible
-			if err := a.buildFiles(ctx, db, step, collateToTxNum, nil); err != nil {
+			if err := a.buildFiles(ctx, db, step, collateToTxNum, nil, nil); err != nil {
 				if errors.Is(err, errStepNotReady) {
 					break
 				}
@@ -2285,21 +2291,10 @@ func (a *Aggregator) buildFilesInBackground(db kv.RoDB, toTxNum uint64, doMerge 
 	}
 
 	step := kv.Step(a.EndTxNumMinimax() / a.StepSize())
+	limiter := a.snapshotBuildSema
 
 	started := a.background.TryGo(func() {
 		defer a.buildingFiles.Store(false)
-
-		if a.snapshotBuildSema != nil {
-			// we are inside own goroutine - it's fine to block here
-			if err := a.snapshotBuildSema.Acquire(a.ctx, 1); err != nil { // TODO: not sure if this ctx is correct
-				if !errors.Is(err, context.Canceled) && !errors.Is(err, common.ErrStopped) {
-					a.logger.Warn("[snapshots] buildFilesInBackground", "err", err)
-				}
-				close(fin)
-				return //nolint
-			}
-			defer a.snapshotBuildSema.Release(1)
-		}
 
 		lastInDB := max(
 			lastIdInDB(db, a.d[kv.AccountsDomain]),
@@ -2382,7 +2377,7 @@ func (a *Aggregator) buildFilesInBackground(db kv.RoDB, toTxNum uint64, doMerge 
 		// - to remove old data from db as early as possible
 		// - during files build, may happen commit of new data. on each loop step getting latest id in db
 		for ; step < lastInDB; step++ { //`step` must be fully-written - means `step+1` records must be visible
-			if err := a.buildFiles(a.ctx, db, step, collateToTxNum, fin); err != nil {
+			if err := a.buildFiles(a.ctx, db, step, collateToTxNum, limiter, fin); err != nil {
 				if errors.Is(err, errStepNotReady) {
 					break
 				}
