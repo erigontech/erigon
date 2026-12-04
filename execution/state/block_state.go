@@ -33,7 +33,7 @@ import (
 // A transaction emits its own logs into its per-transaction state, which the finalize
 // path folds into the aggregate here in commit order. The parallel executor advances
 // this only on the single-threaded apply/commit path, so it is never written by more
-// than one goroutine and needs no lock.
+// than one goroutine at a time and needs no lock.
 type BlockState struct {
 	*VersionMap
 	receipts ReceiptState
@@ -52,7 +52,7 @@ func (bs *BlockState) Receipts() *ReceiptState { return &bs.receipts }
 // stamped against — the running log index and cumulative gas — and owns the block-wide
 // log aggregate that logs fold into. The per-transaction receipt builder produces
 // tx-local values; ReceiptState contextualizes them into the block in commit order.
-// Advanced on a single goroutine (the finalize/commit path), so it holds no lock.
+// Advanced by one goroutine at a time (the finalize/commit path), so it holds no lock.
 type ReceiptState struct {
 	logs                  logArena // block-wide ordered logs, indexed as transactions commit
 	cumulativeGasUsed     uint64

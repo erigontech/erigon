@@ -219,7 +219,7 @@ func (pe *parallelExecutor) cancelOperational(blockNum uint64, err error) {
 // block-specific StateChangeSet, to be saved by hash and bound transiently by
 // the apply fold and the committer. Idempotent; a no-op outside the changeset
 // window. A zero blockHash defers the save to the first caller that knows it.
-// Exec-loop only.
+// Commit queue owner only.
 func (pe *parallelExecutor) ensureChangesetAccumulator(blockNum uint64, blockHash common.Hash) {
 	if blockNum < pe.changesetWindowStart || blockNum == 0 || blockNum > pe.maxBlockNum {
 		return
@@ -242,7 +242,7 @@ func (pe *parallelExecutor) ensureChangesetAccumulator(blockNum uint64, blockHas
 }
 
 // clearChangesetAccumulator detaches the current changeset accumulator after
-// its block's changeset has been saved. Exec-loop only.
+// its block's changeset has been saved. Commit queue owner only.
 func (pe *parallelExecutor) clearChangesetAccumulator() {
 	pe.currentChangeSet = nil
 	pe.currentChangeSetBlock = 0
@@ -2556,8 +2556,8 @@ type blockExecutor struct {
 	// revalidate[tx]: since tx last passed validation, a write to a cell it read has
 	// published, so it must be re-validated at the finalize boundary. A clean tx is
 	// provably still valid there — every predecessor is final and any write to one of
-	// its read cells went through markReadersDirty. Maintained only on the execLoop
-	// (the single result-processing/finalize goroutine), like readerByAddr, so no lock.
+	// its read cells went through markReadersDirty. Maintained only by the owner
+	// of the commit queue, like readerByAddr, so no lock.
 	revalidate map[int]bool
 
 	// committedFrontier is the highest contiguous finalized task (== coinbaseFlushedUpTo).
@@ -2579,7 +2579,7 @@ type blockExecutor struct {
 	runInc []atomic.Int64
 	// selfLoopDispatched guards against re-dispatching a task the self-loop worker
 	// already owns: the worker owns all re-execution, so the scheduler dispatches
-	// each task exactly once. Touched only on the exec-loop goroutine.
+	// each task exactly once. Touched only by the owner of the commit queue.
 	selfLoopDispatched map[int]bool
 }
 
@@ -2668,7 +2668,7 @@ func readersAbove(l []addrReader, tx int) []addrReader {
 // markReadersDirty flags every successor reader (> writerTx) of a cell writerTx
 // just published as needing finalize-boundary re-validation: a value it read may
 // have changed. Only successors can be invalidated by writerTx's write. Runs only
-// on the execLoop, so the readerByAddr read and revalidate write need no lock. A missed
+// on the owner of the commit queue, so the readerByAddr read and revalidate write need no lock. A missed
 // reader is unsafe; the finalize oracle (ERIGON_ASSERT) guards against that.
 func (be *blockExecutor) markReadersDirty(writerTx int, ws *state.WriteSet) {
 	if ws == nil {

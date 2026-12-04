@@ -3,6 +3,7 @@ package stagedsync
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -71,8 +72,7 @@ func (pe *parallelExecutor) drainCommits() {
 			return
 		}
 		it := q.items[0]
-		q.items[0] = commitItem{}
-		q.items = q.items[1:]
+		q.items = slices.Delete(q.items, 0, 1)
 		q.mu.Unlock()
 		if o := pe.commitOne(it); o != (commitOutcome{}) {
 			q.outcomes <- o
