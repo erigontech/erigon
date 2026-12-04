@@ -468,6 +468,7 @@ func sleepForSlotConfig(gloasForkEpoch uint64) *clparams.BeaconChainConfig {
 		ElectraForkEpoch:   0,
 		FuluForkEpoch:      0,
 		GloasForkEpoch:     gloasForkEpoch,
+		PQForkEpoch:        math.MaxUint64,
 	}
 }
 

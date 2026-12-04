@@ -29,7 +29,8 @@ const (
 	ElectraVersion   StateVersion = 5
 	FuluVersion      StateVersion = 6
 	GloasVersion     StateVersion = 7
-	HezeVersion      StateVersion = 8
+	PQVersion        StateVersion = 8
+	HezeVersion      StateVersion = 9
 )
 
 func (v StateVersion) String() string {
@@ -50,6 +51,8 @@ func (v StateVersion) String() string {
 		return "fulu"
 	case GloasVersion:
 		return "gloas"
+	case PQVersion:
+		return "pq"
 	case HezeVersion:
 		return "heze"
 	default:
@@ -96,6 +99,8 @@ func StringToClVersion(s string) (StateVersion, error) {
 		return FuluVersion, nil
 	case "gloas":
 		return GloasVersion, nil
+	case "pq":
+		return PQVersion, nil
 	case "heze":
 		return HezeVersion, nil
 	default:

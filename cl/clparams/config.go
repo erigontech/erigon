@@ -713,6 +713,8 @@ type BeaconChainConfig struct {
 	FuluForkEpoch        uint64            `yaml:"FULU_FORK_EPOCH" spec:"true" json:"FULU_FORK_EPOCH,string"`           // FuluForkEpoch is used to represent the assigned fork epoch for Fulu.
 	GloasForkVersion     ConfigForkVersion `yaml:"GLOAS_FORK_VERSION" spec:"true" json:"GLOAS_FORK_VERSION"`            // GloasForkVersion is used to represent the fork version for Gloas (Glamsterdam).
 	GloasForkEpoch       uint64            `yaml:"GLOAS_FORK_EPOCH" spec:"true" json:"GLOAS_FORK_EPOCH,string"`         // GloasForkEpoch is used to represent the assigned fork epoch for Gloas (Glamsterdam).
+	PQForkVersion        ConfigForkVersion `yaml:"PQ_FORK_VERSION" spec:"true" json:"PQ_FORK_VERSION"`
+	PQForkEpoch          uint64            `yaml:"PQ_FORK_EPOCH" spec:"true" json:"PQ_FORK_EPOCH,string"`
 
 	ForkVersionSchedule map[common.Bytes4]VersionScheduleEntry `json:"-"` // Schedule of fork epochs by version.
 
@@ -832,6 +834,21 @@ type BeaconChainConfig struct {
 	BuilderPendingWithdrawalsLimit       uint64     `yaml:"BUILDER_PENDING_WITHDRAWALS_LIMIT" spec:"true" json:"BUILDER_PENDING_WITHDRAWALS_LIMIT,string"`   // BuilderPendingWithdrawalsLimit defines the maximum number of pending withdrawals for builders.
 	MaxBuildersPerWithdrawalsSweep       uint64     `yaml:"MAX_BUILDERS_PER_WITHDRAWALS_SWEEP" spec:"true" json:"MAX_BUILDERS_PER_WITHDRAWALS_SWEEP,string"` // MaxBuildersPerWithdrawalsSweep bounds the size of the sweep searching for builder withdrawals per slot.
 	MinBuilderWithdrawabilityDelay       uint64     `yaml:"MIN_BUILDER_WITHDRAWABILITY_DELAY" spec:"true" json:"MIN_BUILDER_WITHDRAWABILITY_DELAY,string"`   // MinBuilderWithdrawabilityDelay is the shortest amount of time a builder has to wait to withdraw.
+
+	// PQ
+	UnregisteredValidatorWithdrawabilityDelay     uint64 `yaml:"UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY" spec:"true" json:"UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY,string"`
+	AttestationSubnetCountPQ                      uint64 `yaml:"ATTESTATION_SUBNET_COUNT_PQ" spec:"true" json:"ATTESTATION_SUBNET_COUNT_PQ,string"`
+	AggregationCutoffBps                          uint64 `yaml:"AGGREGATION_CUTOFF_BPS" spec:"true" json:"AGGREGATION_CUTOFF_BPS,string"`
+	AggregateDueBpsPQ                             uint64 `yaml:"AGGREGATE_DUE_BPS_PQ" spec:"true" json:"AGGREGATE_DUE_BPS_PQ,string"`
+	AggregatorDelayBps                            uint64 `yaml:"AGGREGATOR_DELAY_BPS" spec:"true" json:"AGGREGATOR_DELAY_BPS,string"`
+	XMaxCommitteeCountPerSlot                     uint64 `yaml:"X_MAX_COMMITTEE_COUNT_PER_SLOT" spec:"true" json:"X_MAX_COMMITTEE_COUNT_PER_SLOT,string"`
+	MaxCommitteesPerSlotPQ                        uint64 `yaml:"MAX_COMMITTEES_PER_SLOT_PQ" spec:"true" json:"MAX_COMMITTEES_PER_SLOT_PQ,string"`
+	MinAttestationInclusionDelayPQ                uint64 `yaml:"MIN_ATTESTATION_INCLUSION_DELAY_PQ" spec:"true" json:"MIN_ATTESTATION_INCLUSION_DELAY_PQ,string"`
+	MaxStarkProofSize                             uint64 `yaml:"MAX_STARK_PROOF_SIZE" spec:"true" json:"MAX_STARK_PROOF_SIZE,string"`
+	MaxAttestationsPQ                             uint64 `yaml:"MAX_ATTESTATIONS_PQ" spec:"true" json:"MAX_ATTESTATIONS_PQ,string"`
+	MaxValidatorPreregistrationRequestsPerPayload uint64 `yaml:"MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,string"`
+	MaxBuilderPreregistrationRequestsPerPayload   uint64 `yaml:"MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD,string"`
+	MaxVoluntaryExitRequestsPerPayload            uint64 `yaml:"MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,string"`
 }
 
 // GetBlobParameters returns the blob parameters at a given epoch
@@ -923,6 +940,7 @@ func (b *BeaconChainConfig) GetCurrentStateVersion(epoch uint64) StateVersion {
 		b.ElectraForkEpoch,
 		b.FuluForkEpoch,
 		b.GloasForkEpoch,
+		b.PQForkEpoch,
 	}
 	stateVersion := Phase0Version
 	for _, forkEpoch := range forkEpochList {
@@ -987,6 +1005,7 @@ func configForkSchedule(b *BeaconChainConfig) map[common.Bytes4]VersionScheduleE
 	fvs[utils.Uint32ToBytes4(uint32(b.ElectraForkVersion))] = VersionScheduleEntry{b.ElectraForkEpoch, ElectraVersion}
 	fvs[utils.Uint32ToBytes4(uint32(b.FuluForkVersion))] = VersionScheduleEntry{b.FuluForkEpoch, FuluVersion}
 	fvs[utils.Uint32ToBytes4(uint32(b.GloasForkVersion))] = VersionScheduleEntry{b.GloasForkEpoch, GloasVersion}
+	fvs[utils.Uint32ToBytes4(uint32(b.PQForkVersion))] = VersionScheduleEntry{b.PQForkEpoch, PQVersion}
 	return fvs
 }
 
@@ -1161,6 +1180,8 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	FuluForkEpoch:        411392,
 	GloasForkVersion:     0x07000000,
 	GloasForkEpoch:       math.MaxUint64,
+	PQForkVersion:        0xe0000000,
+	PQForkEpoch:          math.MaxUint64,
 
 	// New values introduced in Altair hard fork 1.
 	// Participation flag indices.
@@ -1275,6 +1296,21 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	BuilderPendingWithdrawalsLimit:       1 << 20,
 	MaxBuildersPerWithdrawalsSweep:       1 << 14,
 	MinBuilderWithdrawabilityDelay:       64,
+
+	// PQ
+	UnregisteredValidatorWithdrawabilityDelay:     1 << 14,
+	AttestationSubnetCountPQ:                      16,
+	AggregationCutoffBps:                          4000,
+	AggregateDueBpsPQ:                             6000,
+	AggregatorDelayBps:                            500,
+	XMaxCommitteeCountPerSlot:                     16,
+	MaxCommitteesPerSlotPQ:                        16,
+	MinAttestationInclusionDelayPQ:                2,
+	MaxStarkProofSize:                             1 << 20,
+	MaxAttestationsPQ:                             16,
+	MaxValidatorPreregistrationRequestsPerPayload: 64,
+	MaxBuilderPreregistrationRequestsPerPayload:   4,
+	MaxVoluntaryExitRequestsPerPayload:            16,
 }
 
 func mainnetConfig() BeaconChainConfig {
@@ -1324,6 +1360,7 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 		"ELECTRA_FORK_EPOCH":   &beaconCfg.ElectraForkEpoch,
 		"FULU_FORK_EPOCH":      &beaconCfg.FuluForkEpoch,
 		"GLOAS_FORK_EPOCH":     &beaconCfg.GloasForkEpoch,
+		"PQ_FORK_EPOCH":        &beaconCfg.PQForkEpoch,
 	}
 	for key, epoch := range forkEpochs {
 		if _, ok := rawCfg[key]; !ok {
@@ -1396,6 +1433,9 @@ func ApplyMinimalPreset(cfg *BeaconChainConfig) {
 	// Gloas preset differences
 	cfg.PtcSize = 16
 	cfg.MaxBuildersPerWithdrawalsSweep = 16
+
+	// PQ preset differences
+	cfg.MaxCommitteesPerSlotPQ = 4
 }
 
 func sepoliaConfig() BeaconChainConfig {
@@ -1661,7 +1701,7 @@ func (b *BeaconChainConfig) GetMinSlashingPenaltyQuotient(version StateVersion) 
 		return b.MinSlashingPenaltyQuotientBellatrix
 	case DenebVersion:
 		return b.MinSlashingPenaltyQuotientBellatrix
-	case ElectraVersion, FuluVersion, GloasVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, PQVersion:
 		return b.MinSlashingPenaltyQuotientElectra
 	default:
 		panic("not implemented")
@@ -1681,7 +1721,7 @@ func (b *BeaconChainConfig) GetProportionalSlashingMultiplier(version StateVersi
 		return b.ProportionalSlashingMultiplier
 	case AltairVersion:
 		return b.ProportionalSlashingMultiplierAltair
-	case BellatrixVersion, CapellaVersion, DenebVersion, ElectraVersion, FuluVersion, GloasVersion:
+	case BellatrixVersion, CapellaVersion, DenebVersion, ElectraVersion, FuluVersion, GloasVersion, PQVersion:
 		return b.ProportionalSlashingMultiplierBellatrix
 	default:
 		panic("not implemented")
@@ -1700,7 +1740,7 @@ func (b *BeaconChainConfig) GetPenaltyQuotient(version StateVersion) uint64 {
 		return b.InactivityPenaltyQuotientBellatrix
 	case DenebVersion:
 		return b.InactivityPenaltyQuotientBellatrix
-	case ElectraVersion, FuluVersion, GloasVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, PQVersion:
 		return b.InactivityPenaltyQuotientBellatrix
 	default:
 		panic("not implemented")
@@ -1741,7 +1781,7 @@ func (b *BeaconChainConfig) MaxEffectiveBalanceForVersion(version StateVersion) 
 	switch version {
 	case Phase0Version, AltairVersion, BellatrixVersion, CapellaVersion, DenebVersion:
 		return b.MaxEffectiveBalance
-	case ElectraVersion, FuluVersion, GloasVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, PQVersion:
 		return b.MaxEffectiveBalanceElectra
 	default:
 		panic("invalid version")
@@ -1752,7 +1792,7 @@ func (b *BeaconChainConfig) MaxBlobsPerBlockByVersion(v StateVersion) uint64 {
 	switch v {
 	case Phase0Version, AltairVersion, BellatrixVersion, CapellaVersion, DenebVersion:
 		return b.MaxBlobsPerBlock
-	case ElectraVersion, FuluVersion, GloasVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, PQVersion:
 		return b.MaxBlobsPerBlockElectra
 	}
 	panic("invalid version")
@@ -1782,7 +1822,7 @@ func (b *BeaconChainConfig) BlobSidecarSubnetCountByVersion(v StateVersion) uint
 	switch v {
 	case Phase0Version, AltairVersion, BellatrixVersion, CapellaVersion, DenebVersion:
 		return b.BlobSidecarSubnetCount
-	case ElectraVersion, FuluVersion, GloasVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, PQVersion:
 		return b.BlobSidecarSubnetCountElectra
 	}
 	panic("invalid version")
@@ -1806,6 +1846,8 @@ func (b *BeaconChainConfig) GetForkVersionByVersion(v StateVersion) uint32 {
 		return uint32(b.FuluForkVersion)
 	case GloasVersion:
 		return uint32(b.GloasForkVersion)
+	case PQVersion:
+		return uint32(b.PQForkVersion)
 	}
 	panic("invalid version")
 }
@@ -1828,6 +1870,8 @@ func (b *BeaconChainConfig) GetForkEpochByVersion(v StateVersion) uint64 {
 		return b.FuluForkEpoch
 	case GloasVersion:
 		return b.GloasForkEpoch
+	case PQVersion:
+		return b.PQForkEpoch
 	}
 	panic("invalid version")
 }

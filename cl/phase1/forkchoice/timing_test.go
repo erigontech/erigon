@@ -28,6 +28,7 @@ func newTestForkChoiceStore(secondsPerSlot, intervalsPerSlot, slotsPerEpoch, glo
 		IntervalsPerSlot:         intervalsPerSlot,
 		SlotsPerEpoch:            slotsPerEpoch,
 		GloasForkEpoch:           gloasForkEpoch,
+		PQForkEpoch:              math.MaxUint64,
 		GenesisSlot:              0,
 		AttestationDueBps:        clparams.AttestationDueBps,
 		AggregateDueBps:          clparams.AggregateDueBps,

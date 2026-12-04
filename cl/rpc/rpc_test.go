@@ -573,7 +573,7 @@ func TestExecutionPayloadEnvelopesByRootRejectsOverLimit(t *testing.T) {
 }
 
 func TestExecutionPayloadEnvelopesByRangeAllowsSpanAboveResponseLimit(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := gloasScheduledConfig()
 	cfg.MaxRequestPayloads = 1
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
@@ -620,7 +620,7 @@ func TestExecutionPayloadEnvelopesByRangeSpanStaysWithinTheLocalResponseLimit(t 
 }
 
 func TestExecutionPayloadEnvelopesByRangeCapsResponseBelowSlotSpan(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := gloasScheduledConfig()
 	cfg.MaxRequestPayloads = 1
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
@@ -716,7 +716,7 @@ func TestExecutionPayloadEnvelopeRequestsRejectPreGloasResponseVersion(t *testin
 }
 
 func TestExecutionPayloadEnvelopeRequestsRejectConfiguredRequestLimit(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := gloasScheduledConfig()
 	cfg.MaxBuilderDepositRequestsPerPayload = 1
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
@@ -746,7 +746,7 @@ func TestExecutionPayloadEnvelopeRequestsRejectConfiguredRequestLimit(t *testing
 }
 
 func TestExecutionPayloadEnvelopeRequestsRejectOversizedDecompressedChunk(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := gloasScheduledConfig()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 	gloasDigest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
@@ -780,7 +780,7 @@ func TestExecutionPayloadEnvelopeRequestsRejectOversizedDecompressedChunk(t *tes
 }
 
 func TestParseResponseDataRejectsOversizedCompressedChunk(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := gloasScheduledConfig()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 	digest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
@@ -837,7 +837,7 @@ func TestParseResponseDataRejectsOversizedCompressedChunk(t *testing.T) {
 }
 
 func TestParseResponseDataAcceptsMaxPayloadSize(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := gloasScheduledConfig()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 	digest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
@@ -861,7 +861,7 @@ func TestParseResponseDataAcceptsMaxPayloadSize(t *testing.T) {
 }
 
 func TestExecutionPayloadEnvelopeRequestsRejectExcessResponseChunks(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := gloasScheduledConfig()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 	gloasDigest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
@@ -896,7 +896,7 @@ func TestExecutionPayloadEnvelopeRequestsRejectExcessResponseChunks(t *testing.T
 }
 
 func TestExecutionPayloadEnvelopeRequestsRejectResponseForEmptyRequest(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := gloasScheduledConfig()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 	gloasDigest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
@@ -958,7 +958,7 @@ func TestSendExecutionPayloadEnvelopesByRootReqReturnsValidatedPrefixOnFramingEr
 }
 
 func TestExecutionPayloadEnvelopeRequestsPreservePrefixOnPeerError(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := gloasScheduledConfig()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 	digest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
@@ -1001,7 +1001,7 @@ func testExecutionPayloadEnvelopeRequestReturnsValidatedPrefixOnFramingError(
 	request func(*BeaconRpcP2P) ([]*cltypes.SignedExecutionPayloadEnvelope, string, error),
 ) {
 	t.Helper()
-	cfg := clparams.MainnetBeaconConfig
+	cfg := gloasScheduledConfig()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 	gloasDigest, err := clock.ComputeForkDigest(cfg.GloasForkEpoch)
@@ -1042,7 +1042,7 @@ func testExecutionPayloadEnvelopeRequestReturnsValidatedPrefixOnError(
 	request func(*BeaconRpcP2P) ([]*cltypes.SignedExecutionPayloadEnvelope, string, error),
 ) {
 	t.Helper()
-	cfg := clparams.MainnetBeaconConfig
+	cfg := gloasScheduledConfig()
 	cfg.MaxBuilderDepositRequestsPerPayload = 1
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
@@ -1102,7 +1102,7 @@ func TestMaxRequestPayloadsFallback(t *testing.T) {
 }
 
 func TestSendBeaconBlocksByRangeReqRejectsForkSchemaSlotMismatch(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := gloasScheduledConfig()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 
@@ -1159,7 +1159,7 @@ func TestSendBeaconBlocksByRangeReqRejectsDanglingResponseCodeWithoutPartialResu
 }
 
 func TestSendBeaconBlocksByRangeReqToPeerUsesThatPeer(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := gloasScheduledConfig()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 	fuluDigest, err := clock.ComputeForkDigest(cfg.FuluForkEpoch)
@@ -1280,7 +1280,7 @@ func TestMaxRequestPayloadsFitsABufferedResponse(t *testing.T) {
 // A peer is rewarded for a data answer only once the answer decodes to at least one item: raw bytes
 // can be junk.
 func TestDecodedDataAnswerRewardsThePeer(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
+	cfg := gloasScheduledConfig()
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 	fuluDigest, err := clock.ComputeForkDigest(cfg.FuluForkEpoch)
@@ -1338,4 +1338,13 @@ func TestDecodedDataAnswerRewardsThePeer(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, envelopes, 1)
 	require.Equal(t, []string{pid}, sentinel.rewardedPeers)
+}
+
+// gloasScheduledConfig moves Gloas to a finite epoch past every slot the tests use, so the fork
+// digest at GloasForkEpoch is the Gloas one. On the mainnet config later forks share the far-future
+// epoch and win there.
+func gloasScheduledConfig() clparams.BeaconChainConfig {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.GloasForkEpoch = 1 << 32
+	return cfg
 }
