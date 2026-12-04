@@ -60,7 +60,6 @@ var migrations = map[kv.Label][]Migration{
 		createPtcWindowEpochTable,
 		createExecutionPayloadEnvelopeSignaturesTable,
 		dropCodeCacheTable,
-		txLookupByBlock,
 	},
 	dbcfg.TxPoolDB: {},
 	dbcfg.SentryDB: {},
@@ -209,12 +208,7 @@ func (m *Migrator) StampVersion(db kv.RwDB, chaindata string) error {
 	if err := m.VerifyVersion(db, chaindata); err != nil {
 		return err
 	}
-	return db.Update(context.Background(), func(tx kv.RwTx) error {
-		if err := upgradeTxLookup(tx); err != nil { // a restored chaindata can be old with no pending migration
-			return err
-		}
-		return rawdb.WriteDBSchemaVersion(tx)
-	})
+	return db.Update(context.Background(), rawdb.WriteDBSchemaVersion)
 }
 
 // Apply runs all pending migrations in order.
@@ -312,7 +306,18 @@ func (m *Migrator) Apply(db kv.RwDB, migrationsDB kv.RwDB, dataDir, chaindata st
 		}
 		logger.Info("Applied migration", "name", v.Name)
 	}
-	if err := db.Update(context.Background(), rawdb.WriteDBSchemaVersion); err != nil {
+	legacyTxLookup, err := HasLegacyTxLookup(db)
+	if err != nil {
+		return fmt.Errorf("migrator.Apply: %w", err)
+	}
+	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+		if legacyTxLookup {
+			if err := upgradeTxLookup(tx, dirs.Tmp, logger); err != nil {
+				return err
+			}
+		}
+		return rawdb.WriteDBSchemaVersion(tx)
+	}); err != nil {
 		return fmt.Errorf("migrator.Apply: %w", err)
 	}
 	logger.Info(

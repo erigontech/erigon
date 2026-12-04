@@ -17,7 +17,7 @@
 package migrations
 
 import (
-	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -356,49 +356,67 @@ func TestDropCodeCacheTable(t *testing.T) {
 }
 
 func TestTxLookupUpgradeKeepsRows(t *testing.T) {
-	for name, upgrade := range map[string]func(db kv.RwDB) error{
-		"migration": func(db kv.RwDB) error {
-			migrator := &Migrator{Migrations: []Migration{txLookupByBlock}}
-			return migrator.Apply(db, newTestMigrationsDB(t), t.TempDir(), "", log.New())
-		},
-		"restored chaindata": func(db kv.RwDB) error { return NewMigrator(dbcfg.ChainDB).StampVersion(db, "") },
-	} {
-		t.Run(name, func(t *testing.T) {
-			const blocks = 20_000
-			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-			hash := func(block uint64) common.Hash {
-				if block == 0 { // sorts after the new keys
-					return common.BytesToHash(bytes.Repeat([]byte{0xff}, length.Hash))
-				}
-				return sha256.Sum256(binary.BigEndian.AppendUint64(nil, block))
+	const blocks = 20_000
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	hash := func(block uint64) common.Hash { return sha256.Sum256(binary.BigEndian.AppendUint64(nil, block)) }
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for block := range uint64(blocks) {
+			h := hash(block)
+			v := binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, block), block*10)
+			if err := tx.Put(kv.TxLookup, h[:], v); err != nil {
+				return err
 			}
-			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-				for block := range uint64(blocks) {
-					h := hash(block)
-					v := binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, block), block*10)
-					if err := tx.Put(kv.TxLookup, h[:], v); err != nil {
-						return err
-					}
-				}
-				return tx.Put(kv.TxLookup, make([]byte, length.Hash), []byte{1}) // not a valid row
-			}))
-			for range 2 { // the second upgrade finds nothing to do
-				require.NoError(t, upgrade(db))
-				require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-					rows, err := tx.Count(kv.TxLookup)
-					require.NoError(t, err)
-					require.EqualValues(t, blocks, rows)
-					for block := range uint64(blocks) {
-						blockNum, txNum, err := rawdb.ReadTxLookupEntry(tx, hash(block))
-						require.NoError(t, err)
-						require.NotNil(t, blockNum, "block %d", block)
-						require.Equal(t, [2]uint64{block, block * 10}, [2]uint64{*blockNum, *txNum})
-					}
-					return nil
-				}))
+		}
+		return tx.Put(kv.TxLookup, make([]byte, length.Hash), []byte{1}) // not a valid row
+	}))
+	migrator := &Migrator{Migrations: []Migration{dropCodeCacheTable}}
+	migrationsDB := newTestMigrationsDB(t)
+	for range 2 { // the second upgrade finds nothing to do
+		require.NoError(t, migrator.Apply(db, migrationsDB, t.TempDir(), "", log.New()))
+		require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+			rows, err := tx.Count(kv.TxLookup)
+			require.NoError(t, err)
+			require.EqualValues(t, blocks, rows)
+			for block := range uint64(blocks) {
+				blockNum, txNum, err := rawdb.ReadTxLookupEntry(tx, hash(block))
+				require.NoError(t, err)
+				require.NotNil(t, blockNum, "block %d", block)
+				require.Equal(t, [2]uint64{block, block * 10}, [2]uint64{*blockNum, *txNum})
 			}
-		})
+			return nil
+		}))
 	}
+}
+
+type failingUpdateDB struct{ kv.RwDB }
+
+func (failingUpdateDB) Update(context.Context, func(tx kv.RwTx) error) error {
+	return errors.New("disk full")
+}
+
+func TestFailedApplyKeepsTxLookupAndVersionInSync(t *testing.T) {
+	db, migrationsDB := mdbxtest.NewTestDB(t, dbcfg.ChainDB), newTestMigrationsDB(t)
+	migrator := NewMigrator(dbcfg.ChainDB)
+	last := len(migrator.Migrations) - 1
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.TxLookup, make([]byte, length.Hash), make([]byte, 16))
+	}))
+	require.NoError(t, migrationsDB.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, m := range migrator.Migrations[:last] {
+			if err := tx.Put(kv.Migrations, []byte(m.Name), []byte{1}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	require.Error(t, migrator.Apply(db, failingUpdateDB{migrationsDB}, t.TempDir(), "", log.New()))
+	legacy, err := HasLegacyTxLookup(db)
+	require.NoError(t, err)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		_, _, _, stamped, err := rawdb.ReadDBSchemaVersion(tx)
+		require.Equal(t, stamped, !legacy)
+		return err
+	}))
 }
 
 func TestVerifyVersionRefusesNewerDB(t *testing.T) {

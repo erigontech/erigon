@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
@@ -60,6 +61,26 @@ func TestOpenRawDBCreatesTableForPendingMigration(t *testing.T) {
 	}))
 
 	requirePendingMigrations(t, dataDir, logger, false)
+}
+
+func TestOpenRawDBUpgradesTxLookupWithoutPendingMigrations(t *testing.T) {
+	logger := log.New()
+	dataDir := useTestDatadir(t)
+	markMigrationsAppliedExcept(t, dataDir, logger)
+	opts := kv2.New(dbcfg.ChainDB, logger).Path(filepath.Join(dataDir, "chaindata"))
+	old, err := opts.Open(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, old.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.TxLookup, make([]byte, length.Hash), make([]byte, 16))
+	}))
+	old.Close()
+
+	db, err := openRawDB(t.Context(), opts, true, logger)
+	require.NoError(t, err)
+	defer db.Close()
+	legacy, err := migrations.HasLegacyTxLookup(db)
+	require.NoError(t, err)
+	require.False(t, legacy)
 }
 
 func TestOpenRawDBCreatesTableAfterUncleanShutdown(t *testing.T) {

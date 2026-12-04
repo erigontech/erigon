@@ -43,7 +43,6 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
-	"github.com/erigontech/erigon/db/migrations"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/node/nodecfg"
 	"github.com/erigontech/erigon/p2p"
@@ -475,12 +474,6 @@ func TestOpenDatabaseUpgradesTxLookupExclusively(t *testing.T) {
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		return tx.Put(kv.TxLookup, hash[:], make([]byte, 16))
 	}))
-	migrationsDB, err := migrations.OpenMigrationsDB(cfg.Dirs.Migrations, logger)
-	require.NoError(t, err)
-	require.NoError(t, migrationsDB.Update(t.Context(), func(tx kv.RwTx) error {
-		return tx.Delete(kv.Migrations, []byte("tx_lookup_by_block"))
-	}))
-	migrationsDB.Close()
 
 	holder := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
 	holder.Env = append(os.Environ(), holdPathEnv+"="+cfg.Dirs.Chaindata)
