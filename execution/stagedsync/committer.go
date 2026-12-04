@@ -66,7 +66,7 @@ var logNpPhases = dbg.EnvBool("NEWPAYLOAD_PHASES", false)
 // txs for non-BAL blocks, overlapping the fold with execution (0 = off). It
 // reuses the step-edge mid-block checkpoint path: fold the touches accumulated
 // so far, leaving the block open so its block-end fold covers only the residual.
-var commitmentIntraBlockTxs = dbg.EnvInt("COMMITMENT_INTRABLOCK_TXS", 0)
+var commitmentIntraBlockTxs = dbg.EnvInt("COMMITMENT_INTRABLOCK_TXS", 64)
 
 // ComputedAheadCountForTest reports the number of BAL compute-ahead computations
 // performed so far; ResetComputedAheadForTest zeroes it. Test-only observability.
