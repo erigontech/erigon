@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
@@ -155,7 +156,8 @@ func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, s, slashing := signedAttesterSlashingFixture(t)
-			require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+			headRoot := common.Hash{1}
+			require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, headRoot))
 			intersection, err := attesterSlashingIntersection(slashing)
 			require.NoError(t, err)
 			inputs, done, err := store.prepareAttesterSlashing(slashing, intersection, false)
@@ -165,7 +167,7 @@ func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
 			require.NoError(t, inputs.verify(slashing))
 
 			tc.change(t, s)
-			require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{2}))
+			require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, headRoot))
 			require.EqualError(t, store.finishAttesterSlashing(slashing, intersection, inputs), tc.want)
 			require.False(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
 		})
@@ -178,18 +180,25 @@ func TestAttesterSlashingTakesMutexBeforeStoreLock(t *testing.T) {
 	// Hold the read lock, not the write lock: OnAttesterSlashing takes f.mu.RLock for the
 	// seen-index check before attesterSlashingMu, so a write lock stalls the worker before
 	// the mutex is taken. A read lock lets that check through and blocks the later write lock.
-	store.mu.RLock()
 	result := make(chan error, 1)
-	go func() { result <- store.OnAttesterSlashing(slashing, false) }()
-	require.Eventually(t, func() bool {
-		if store.attesterSlashingMu.TryLock() {
-			store.attesterSlashingMu.Unlock()
-			return false
-		}
-		return true
-	}, time.Second, time.Millisecond)
-	store.mu.RUnlock()
-	require.NoError(t, <-result)
+	func() {
+		store.mu.RLock()
+		defer store.mu.RUnlock()
+		go func() { result <- store.OnAttesterSlashing(slashing, false) }()
+		assert.Eventually(t, func() bool {
+			if store.attesterSlashingMu.TryLock() {
+				store.attesterSlashingMu.Unlock()
+				return false
+			}
+			return true
+		}, time.Second, time.Millisecond)
+	}()
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("attester slashing worker did not finish")
+	}
 }
 
 func TestAttesterSlashingConcurrentSubmissionsStoreOnce(t *testing.T) {

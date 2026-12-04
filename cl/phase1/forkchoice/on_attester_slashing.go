@@ -76,13 +76,17 @@ func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlas
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	prepare := func(s *state.CachingBeaconState, syncing bool) error {
-		inputs, err := f.attesterSlashingInputs(s, slashing, intersection)
+	prepare := func(s *state.CachingBeaconState, headVersion synced_data.HeadStateVersion, syncing bool) error {
+		if f.allAttesterSlashingIndicesSeen(intersection) {
+			return ErrIgnore
+		}
+		inputs, err := attesterSlashingInputs(s, slashing)
 		if err != nil {
 			return err
 		}
 		if !test {
 			if !syncing {
+				inputs.headVersion = headVersion
 				pending = inputs
 				return nil
 			}
@@ -100,12 +104,12 @@ func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlas
 		if err != nil {
 			log.Debug("[OnAttesterSlashing] failed to load the justified state", "err", err)
 		}
-		err = prepare(s, true)
+		err = prepare(s, synced_data.HeadStateVersion{}, true)
 		return nil, done, err
 	}
 
-	err = f.syncedDataManager.ViewHeadState(func(s *state.CachingBeaconState) error {
-		return prepare(s, false)
+	err = f.syncedDataManager.ViewHeadStateWithVersion(func(s *state.CachingBeaconState, headVersion synced_data.HeadStateVersion) error {
+		return prepare(s, headVersion, false)
 	})
 	return pending, done, err
 }
@@ -114,28 +118,36 @@ func (f *ForkChoiceStore) finishAttesterSlashing(slashing *cltypes.AttesterSlash
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return f.syncedDataManager.ViewHeadState(func(s *state.CachingBeaconState) error {
-		inputs, err := f.attesterSlashingInputs(s, slashing, intersection)
-		if err != nil {
-			return err
+	return f.syncedDataManager.ViewHeadStateWithVersion(func(s *state.CachingBeaconState, headVersion synced_data.HeadStateVersion) error {
+		if f.allAttesterSlashingIndicesSeen(intersection) {
+			return ErrIgnore
 		}
-		if !inputs.equal(verified) {
-			if err := inputs.verify(slashing); err != nil {
+		if headVersion != verified.headVersion {
+			inputs, err := attesterSlashingInputs(s, slashing)
+			if err != nil {
 				return err
+			}
+			if !inputs.equal(verified) {
+				if err := inputs.verify(slashing); err != nil {
+					return err
+				}
 			}
 		}
 		return f.onProcessAttesterSlashing(s, slashing, intersection)
 	})
 }
 
-type slashingSigningInputs [2]struct {
-	domain common.Hash
-	keys   []common.Bytes48
+type slashingSigningInputs struct {
+	headVersion  synced_data.HeadStateVersion
+	attestations [2]struct {
+		domain common.Hash
+		keys   []common.Bytes48
+	}
 }
 
 func (v *slashingSigningInputs) equal(other *slashingSigningInputs) bool {
-	for i, att := range v {
-		prev := &other[i]
+	for i, att := range v.attestations {
+		prev := &other.attestations[i]
 		if att.domain != prev.domain || !slices.Equal(att.keys, prev.keys) {
 			return false
 		}
@@ -145,13 +157,14 @@ func (v *slashingSigningInputs) equal(other *slashingSigningInputs) bool {
 
 func (v *slashingSigningInputs) verify(slashing *cltypes.AttesterSlashing) error {
 	for i, att := range [2]*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
-		root, err := fork.ComputeSigningRoot(att.Data, v[i].domain[:])
+		input := &v.attestations[i]
+		root, err := fork.ComputeSigningRoot(att.Data, input.domain[:])
 		if err != nil {
 			return fmt.Errorf("unable to get signing root: %w", err)
 		}
-		keys := make([][]byte, len(v[i].keys))
-		for j := range v[i].keys {
-			keys[j] = v[i].keys[j][:]
+		keys := make([][]byte, len(input.keys))
+		for j := range input.keys {
+			keys[j] = input.keys[j][:]
 		}
 		valid, err := bls.VerifyAggregate(att.Signature[:], root[:], keys)
 		if err != nil {
@@ -164,10 +177,7 @@ func (v *slashingSigningInputs) verify(slashing *cltypes.AttesterSlashing) error
 	return nil
 }
 
-func (f *ForkChoiceStore) attesterSlashingInputs(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing, intersection []uint64) (*slashingSigningInputs, error) {
-	if f.allAttesterSlashingIndicesSeen(intersection) {
-		return nil, ErrIgnore
-	}
+func attesterSlashingInputs(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing) (*slashingSigningInputs, error) {
 	attestation1, attestation2 := slashing.Attestation_1, slashing.Attestation_2
 	if attestation1.Data == nil || attestation2.Data == nil {
 		return nil, errors.New("invalid attester slashing data")
@@ -192,8 +202,8 @@ func (f *ForkChoiceStore) attesterSlashingInputs(s *state.CachingBeaconState, sl
 		if err != nil {
 			return nil, fmt.Errorf("unable to get the domain: %w", err)
 		}
-		inputs[i].keys = keys
-		inputs[i].domain = common.Hash(domain)
+		inputs.attestations[i].keys = keys
+		inputs.attestations[i].domain = common.Hash(domain)
 	}
 	return &inputs, nil
 }
