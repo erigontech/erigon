@@ -19,6 +19,8 @@ package jsonrpc
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 
 	"google.golang.org/grpc"
@@ -151,7 +153,7 @@ func (api *APIImpl) GetCode(ctx context.Context, address common.Address, blockNr
 
 // GetStorageValues implements eth_getStorageValues. Returns the values of multiple
 // storage slots for multiple accounts in a single request.
-func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Address][]string, blockNrOrHashArg *rpc.BlockNumberOrHash) (StorageValues, error) {
+func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Address][]StorageKey, blockNrOrHashArg *rpc.BlockNumberOrHash) (StorageValues, error) {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
 	var totalSlots int
 
@@ -176,7 +178,7 @@ func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Ad
 		vals := make([]hexutil.Bytes, len(keys))
 		address := accounts.InternAddress(addr)
 		for i, key := range keys {
-			slot, err := decodeStorageKey(key)
+			slot, err := decodeStorageKey(string(key))
 			if err != nil {
 				return nil, err
 			}
@@ -191,6 +193,22 @@ func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Ad
 	}
 
 	return result, nil
+}
+
+// StorageKey is an eth_getStorageValues key: a JSON string, checked as a hex slot by decodeStorageKey.
+type StorageKey string
+
+// UnmarshalJSON rejects null and every other non-string, which would otherwise read as slot zero.
+func (k *StorageKey) UnmarshalJSON(input []byte) error {
+	if len(input) == 0 || input[0] != '"' {
+		return errors.New("storage key must be a hex string")
+	}
+	var s string
+	if err := json.Unmarshal(input, &s); err != nil {
+		return err
+	}
+	*k = StorageKey(s)
+	return nil
 }
 
 // decodeStorageKey parses a storage slot of at most 32 bytes, left-padded to a full word.

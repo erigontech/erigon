@@ -344,7 +344,7 @@ func TestGetStorageValues_HappyPath(t *testing.T) {
 	addr1 := common.HexToAddress("0x71562b71999873db5b286df957af199ec94617f7")
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 
-	result, err := api.GetStorageValues(context.Background(), map[common.Address][]string{
+	result, err := api.GetStorageValues(context.Background(), map[common.Address][]StorageKey{
 		addr1: {"0x0", "0x1"},
 	}, &latest)
 	if err != nil {
@@ -364,9 +364,9 @@ func TestGetStorageValues_MultipleAddresses(t *testing.T) {
 	addr1 := common.HexToAddress("0x71562b71999873db5b286df957af199ec94617f7")
 	addr2 := common.HexToAddress("0x1000000000000000000000000000000000000001")
 	addr3 := common.HexToAddress("0x2000000000000000000000000000000000000002")
-	slot0, slot1, slot2 := "0x0", "0x1", "0x2"
+	slot0, slot1, slot2 := StorageKey("0x0"), StorageKey("0x1"), StorageKey("0x2")
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
-	request := map[common.Address][]string{
+	request := map[common.Address][]StorageKey{
 		addr1: {slot0, slot1},
 		addr2: {slot1, slot2},
 		addr3: {slot0, slot2},
@@ -396,7 +396,7 @@ func TestGetStorageValues_MissingSlotReturnsZero(t *testing.T) {
 	addr1 := common.HexToAddress("0x71562b71999873db5b286df957af199ec94617f7")
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 
-	result, err := api.GetStorageValues(context.Background(), map[common.Address][]string{
+	result, err := api.GetStorageValues(context.Background(), map[common.Address][]StorageKey{
 		addr1: {"0xff"},
 	}, &latest)
 	if err != nil {
@@ -413,7 +413,7 @@ func TestGetStorageValues_EmptyRequestReturnsError(t *testing.T) {
 
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 
-	_, err := api.GetStorageValues(context.Background(), map[common.Address][]string{}, &latest)
+	_, err := api.GetStorageValues(context.Background(), map[common.Address][]StorageKey{}, &latest)
 	if err == nil {
 		t.Fatal("expected error for empty request")
 	}
@@ -429,12 +429,12 @@ func TestGetStorageValues_ExceedingSlotLimitReturnsError(t *testing.T) {
 	addr1 := common.HexToAddress("0x71562b71999873db5b286df957af199ec94617f7")
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 
-	tooMany := make([]string, maxGetStorageSlots+1)
+	tooMany := make([]StorageKey, maxGetStorageSlots+1)
 	for i := range tooMany {
-		tooMany[i] = hexutil.EncodeUint64(uint64(i))
+		tooMany[i] = StorageKey(hexutil.EncodeUint64(uint64(i)))
 	}
 
-	_, err := api.GetStorageValues(context.Background(), map[common.Address][]string{
+	_, err := api.GetStorageValues(context.Background(), map[common.Address][]StorageKey{
 		addr1: tooMany,
 	}, &latest)
 	if err == nil {
@@ -451,7 +451,7 @@ func TestGetStorageValues_ByBlockHash_NonCanonicalBlock(t *testing.T) {
 
 	blockNumberOrHash := rpc.BlockNumberOrHashWithHash(orphanedBlock.Hash(), false)
 
-	_, err := api.GetStorageValues(context.Background(), map[common.Address][]string{
+	_, err := api.GetStorageValues(context.Background(), map[common.Address][]StorageKey{
 		addr1: {"0x0"},
 	}, &blockNumberOrHash)
 	if err != nil {
@@ -472,7 +472,7 @@ func TestGetStorageValues_ByBlockHash_WithRequireCanonicalTrue_NonCanonicalBlock
 
 	blockNumberOrHash := rpc.BlockNumberOrHashWithHash(orphanedBlock.Hash(), true)
 
-	_, err := api.GetStorageValues(context.Background(), map[common.Address][]string{
+	_, err := api.GetStorageValues(context.Background(), map[common.Address][]StorageKey{
 		addr1: {"0x0"},
 	}, &blockNumberOrHash)
 	if err != nil {
@@ -493,7 +493,7 @@ func TestGetStorageValues_PrunedBlockReturnsError(t *testing.T) {
 	// Block 0 may be pruned depending on prune config — adjust block number as needed
 	blockNumberOrHash := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(0))
 
-	_, err := api.GetStorageValues(context.Background(), map[common.Address][]string{
+	_, err := api.GetStorageValues(context.Background(), map[common.Address][]StorageKey{
 		addr1: {"0x0"},
 	}, &blockNumberOrHash)
 	if err != nil {
@@ -524,11 +524,12 @@ func TestGetStorageValues_ShortKeys(t *testing.T) {
 	}
 	require.NotEqual(t, common.Hash{}, common.BytesToHash(values[token][2]))
 
-	for _, key := range []string{"0xzz", "0x" + strings.Repeat("00", 33)} {
-		err := client.Call(&values, "eth_getStorageValues", map[common.Address][]string{token: {key}}, "latest")
+	// A key must be a hex string: null and numbers are rejected, not read as slot zero.
+	for _, key := range []any{"0xzz", "0x" + strings.Repeat("00", 33), nil, 2} {
+		err := client.Call(&values, "eth_getStorageValues", map[common.Address][]any{token: {key}}, "latest")
 		var rpcErr rpc.Error
-		require.ErrorAs(t, err, &rpcErr, "key %s", key)
-		require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode(), "key %s", key)
+		require.ErrorAs(t, err, &rpcErr, "key %v", key)
+		require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode(), "key %v", key)
 	}
 }
 
@@ -578,7 +579,7 @@ func TestStateMethods_OmittedBlockDefaultsToLatest(t *testing.T) {
 	a.NoError(err)
 	a.Equal(proofLatest, proofNil)
 
-	req := map[common.Address][]string{addr: {"0x0"}}
+	req := map[common.Address][]StorageKey{addr: {"0x0"}}
 	svNil, err := api.GetStorageValues(ctx, req, nil)
 	a.NoError(err)
 	svLatest, err := api.GetStorageValues(ctx, req, &latest)
@@ -799,7 +800,7 @@ func TestGetStorageAtExcludesNextBlockSystemCall(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, common.Hash{}, notYetWritten, "slot %d is written by block %d", bn, bn+1)
 
-	values, err := api.GetStorageValues(context.Background(), map[common.Address][]string{historyAddr: {hexutil.EncodeUint64(bn)}}, at)
+	values, err := api.GetStorageValues(context.Background(), map[common.Address][]StorageKey{historyAddr: {StorageKey(hexutil.EncodeUint64(bn))}}, at)
 	require.NoError(t, err)
 	require.Equal(t, common.Hash{}, common.BytesToHash(values[historyAddr][0]))
 
