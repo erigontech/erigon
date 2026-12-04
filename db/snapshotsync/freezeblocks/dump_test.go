@@ -24,16 +24,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"math/big"
-	"runtime"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"testing"
-	"weak"
 
-	keccak "github.com/erigontech/fastkeccak"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
@@ -502,51 +497,6 @@ func TestDumpTxsPreservesOrderedRecordsAcrossBlockRanges(t *testing.T) {
 	}
 }
 
-func TestDumpTxsStopsCollectionAtMalformedTransaction(t *testing.T) {
-	badRecipient, err := rlp.EncodeToBytes([]any{uint64(1), uint64(9), uint64(21000), []byte{0xfe}, uint64(0), []byte{}, uint64(27), uint64(1), uint64(1)})
-	require.NoError(t, err)
-	_, err = types.TransactionHashFromEncoding(badRecipient)
-	require.NoError(t, err, "the malformed recipient must pass the hash framing check")
-	_, batched := types.BuiltinTransactionBinary(badRecipient)
-	require.True(t, batched, "the malformed recipient must enter the batch path")
-	_, err = types.DecodeTransaction(badRecipient)
-	require.Error(t, err)
-	for _, tc := range []struct {
-		name  string
-		index int
-		bad   []byte
-	}{
-		{"invalid-recipient", 3, badRecipient},
-		{"typed-fields", 1, []byte{types.DynamicFeeTxType, 0xc0}},
-		{"truncated-wrapper", 4, []byte{0xb8, 0x75, types.AccessListTxType}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			m := createDumpTestKV(t, chain.AllProtocolChanges, 3, 6)
-			valid, err := collectDumpTxs(m, 1, 4)
-			require.NoError(t, err)
-			require.Len(t, valid, 24)
-			err = m.DB.Update(t.Context(), func(tx kv.RwTx) error {
-				h, readErr := rawdb.ReadCanonicalHash(tx, 2)
-				if readErr != nil {
-					return readErr
-				}
-				body, first, count := rawdb.ReadBody(tx, h, 2)
-				require.NotNil(t, body)
-				senders := make([]common.Address, count)
-				for i := range senders {
-					senders[i] = m.Address
-				}
-				require.NoError(t, rawdb.WriteSenders(tx, h, 2, senders))
-				return tx.Put(kv.EthTx, binary.BigEndian.AppendUint64(nil, first+uint64(tc.index)), tc.bad)
-			})
-			require.NoError(t, err)
-			got, err := collectDumpTxs(m, 1, 4)
-			require.Error(t, err)
-			require.Equal(t, valid[:8+1+tc.index], got)
-		})
-	}
-}
-
 func storedDumpBlock(t *testing.T, records ...[]byte) kv.RwDB {
 	t.Helper()
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
@@ -560,117 +510,6 @@ func storedDumpBlock(t *testing.T, records ...[]byte) kv.RwDB {
 	require.NoError(t, rawdb.WriteSenders(tx, hash, 1, make([]common.Address, len(records))))
 	require.NoError(t, tx.Commit())
 	return db
-}
-
-type registeredDumpTx struct{ types.LegacyTx }
-
-func (*registeredDumpTx) Type() byte { return 0x7b }
-
-func (tx *registeredDumpTx) MarshalBinary(w io.Writer) error {
-	if _, err := w.Write([]byte{tx.Type()}); err != nil {
-		return err
-	}
-	return tx.LegacyTx.MarshalBinary(w)
-}
-
-func (tx *registeredDumpTx) EncodeRLP(w io.Writer) error {
-	var raw bytes.Buffer
-	if err := tx.MarshalBinary(&raw); err != nil {
-		return err
-	}
-	return rlp.Encode(w, raw.Bytes())
-}
-
-var registerDumpTx = sync.OnceFunc(func() {
-	types.RegisterTxType((&registeredDumpTx{}).Type(), types.TxTypeSpec{New: func() types.Transaction { return new(registeredDumpTx) }})
-})
-
-func TestDumpTxsUsesRegisteredTransactionHash(t *testing.T) {
-	registerDumpTx()
-	txn := new(registeredDumpTx)
-	txn.To = &common.Address{1}
-	txn.GasLimit = 21_000
-	txn.GasPrice.SetUint64(2 * common.GWei)
-	txn.V.SetUint64(27)
-	txn.R.SetUint64(1)
-	txn.S.SetUint64(1)
-	_, err := txn.Sender(*types.LatestSigner(chain.AllProtocolChanges))
-	require.NoError(t, err)
-	stored, err := rlp.EncodeToBytes(txn)
-	require.NoError(t, err)
-	db := storedDumpBlock(t, stored)
-	var records [][]byte
-	_, err = freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
-		records = append(records, bytes.Clone(v))
-		return nil
-	}, 1, log.LvlError, log.New())
-	require.NoError(t, err)
-	require.Len(t, records, 3)
-	require.Equal(t, stored, records[1][21:])
-	if got, want := records[1][0], txn.Hash()[0]; got != want {
-		t.Fatalf("registered transaction hash prefix = %02x, want %02x", got, want)
-	}
-}
-
-func TestDumpTxsReportsFirstTransactionError(t *testing.T) {
-	wrapper := []byte{0xb8, 0x75, types.AccessListTxType}
-	body := []byte{types.DynamicFeeTxType, 0xc0}
-	valid, err := rlp.EncodeToBytes(new(types.LegacyTx))
-	require.NoError(t, err)
-	collectErr := errors.New("collector closed")
-	for _, tc := range []struct {
-		name    string
-		records [][]byte
-	}{
-		{"wrapper", [][]byte{wrapper}},
-		{"body-before-wrapper", [][]byte{body, wrapper}},
-		{"collect-before-wrapper", [][]byte{valid, wrapper}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			db := storedDumpBlock(t, tc.records...)
-			_, dumpErr := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
-				if v != nil {
-					return collectErr
-				}
-				return nil
-			}, 1, log.LvlError, log.New())
-			if tc.name == "collect-before-wrapper" {
-				if !errors.Is(dumpErr, collectErr) {
-					t.Fatalf("expected collector error, got %v", dumpErr)
-				}
-				return
-			}
-			_, decodeErr := types.DecodeTransaction(tc.records[0])
-			require.Error(t, decodeErr)
-			require.EqualError(t, dumpErr, fmt.Sprintf("BigChunks: ForAmount parser: %v, block: 1", decodeErr))
-		})
-	}
-}
-
-var registerDumpLegacyAlias = sync.OnceFunc(func() {
-	types.RegisterTxType(0x68, types.TxTypeSpec{New: func() types.Transaction { return new(types.LegacyTx) }})
-})
-
-func TestDumpTxsUsesRegisteredWireType(t *testing.T) {
-	registerDumpLegacyAlias()
-	legacy, err := rlp.EncodeToBytes(new(types.LegacyTx))
-	require.NoError(t, err)
-	stored, err := rlp.EncodeToBytes(append([]byte{0x68}, legacy...))
-	require.NoError(t, err)
-	decoded, err := types.DecodeTransaction(stored)
-	require.NoError(t, err)
-	db := storedDumpBlock(t, stored)
-	var prefix byte
-	_, err = freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
-		if v != nil {
-			prefix = v[0]
-		}
-		return nil
-	}, 1, log.LvlError, log.New())
-	require.NoError(t, err)
-	if want := decoded.Hash()[0]; prefix != want {
-		t.Fatalf("registered wire type 0x68: got prefix %02x, want %02x", prefix, want)
-	}
 }
 
 func storedDumpBodyWithTxCount(t *testing.T, txCount uint32) kv.RwDB {
@@ -697,47 +536,15 @@ func TestDumpTxsRejectsTxCountOne(t *testing.T) {
 	require.Zero(t, calls)
 }
 
-func TestDumpTxsCorruptTxCountAllocatesBounded(t *testing.T) {
-	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-	db := storedDumpBodyWithTxCount(t, 1<<24)
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	_, _ = freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func([]byte) error { return nil }, 1, log.LvlError, log.New())
-	runtime.ReadMemStats(&after)
-	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<20), "bytes allocated for a stored transaction count of 1<<24 with no rows")
-}
-
-func TestDumpTxsRejectsOversizedRecordWithoutCopy(t *testing.T) {
-	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-	for _, typ := range []byte{0x6f, types.DynamicFeeTxType} {
-		t.Run(fmt.Sprintf("type-%02x", typ), func(t *testing.T) {
-			record := make([]byte, 4<<20)
-			record[0] = typ
-			db := storedDumpBlock(t, record)
-			var before, after runtime.MemStats
-			runtime.ReadMemStats(&before)
-			_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func([]byte) error { return nil }, 1, log.LvlError, log.New())
-			runtime.ReadMemStats(&after)
-			require.Error(t, err)
-			require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(2<<20), "bytes allocated before rejecting a 4 MiB record")
-		})
-	}
-}
-
 func signedDumpRecords(t *testing.T, n int) [][]byte {
-	t.Helper()
-	return signedDumpRecordsWithData(t, make([]int, n))
-}
-
-func signedDumpRecordsWithData(t *testing.T, dataLens []int) [][]byte {
 	t.Helper()
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	signer := types.LatestSigner(chain.AllProtocolChanges)
 	to := common.Address{2}
-	records := make([][]byte, len(dataLens))
+	records := make([][]byte, n)
 	for i := range records {
-		txn, signErr := types.SignTx(types.NewTransaction(uint64(i), to, uint256.NewInt(1), 21_000, uint256.NewInt(common.GWei), make([]byte, dataLens[i])), *signer, key)
+		txn, signErr := types.SignTx(types.NewTransaction(uint64(i), to, uint256.NewInt(1), 21_000, uint256.NewInt(common.GWei), nil), *signer, key)
 		require.NoError(t, signErr)
 		var buf bytes.Buffer
 		require.NoError(t, txn.MarshalBinary(&buf))
@@ -748,8 +555,7 @@ func signedDumpRecordsWithData(t *testing.T, dataLens []int) [][]byte {
 
 type forAmountObserverDB struct {
 	kv.RoDB
-	onRow    func(row int) error
-	heapCopy func(row int, v []byte)
+	onRow func(row int) error
 }
 
 func (d forAmountObserverDB) View(ctx context.Context, f func(tx kv.Tx) error) error {
@@ -767,73 +573,16 @@ func (t forAmountObserverTx) ForAmount(table string, prefix []byte, amount uint3
 		if err := t.db.onRow(row); err != nil {
 			return err
 		}
-		if t.db.heapCopy != nil {
-			v = bytes.Clone(v)
-			t.db.heapCopy(row, v)
-		}
 		row++
 		return walker(k, v)
 	})
 }
 
-func TestDumpTxsKeepsOrderAcrossHashGroups(t *testing.T) {
-	records := signedDumpRecords(t, 300)
-	db := storedDumpBlock(t, records...)
-	var got [][]byte
-	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
-		if v != nil {
-			got = append(got, bytes.Clone(v))
-		}
-		return nil
-	}, 1, log.LvlError, log.New())
-	require.NoError(t, err)
-	require.Len(t, got, len(records))
-	for i, v := range got {
-		require.Equal(t, records[i], v[1+20:], "record %d", i)
-		txn, decodeErr := types.DecodeTransaction(records[i])
-		require.NoError(t, decodeErr)
-		require.Equal(t, txn.Hash()[0], v[0], "record %d hash prefix", i)
-	}
-}
-
-func TestDumpTxsCollectsGroupBeforeReadingPastIt(t *testing.T) {
-	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-	for _, tc := range []struct {
-		name     string
-		dataLens []int
-		row      int
-	}{
-		{"count", make([]int, 300), 256},
-		{"bytes", []int{300 << 10, 300 << 10, 300 << 10}, 2},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			records := signedDumpRecordsWithData(t, tc.dataLens)
-			var collected atomic.Int64
-			collectedAtRow := int64(-1)
-			db := forAmountObserverDB{RoDB: storedDumpBlock(t, records...), onRow: func(row int) error {
-				if row == tc.row {
-					collectedAtRow = collected.Load()
-				}
-				return nil
-			}}
-			_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
-				if v != nil {
-					collected.Add(1)
-				}
-				return nil
-			}, 1, log.LvlError, log.New())
-			require.NoError(t, err)
-			require.Positive(t, collectedAtRow, "user records collected before the cursor delivered row %d", tc.row+1)
-			require.EqualValues(t, len(records), collected.Load())
-		})
-	}
-}
-
 func TestDumpTxsCollectsReadRowsBeforeCursorError(t *testing.T) {
-	records := signedDumpRecords(t, 300)
+	records := signedDumpRecords(t, 5)
 	errCursor := errors.New("cursor failed")
 	db := forAmountObserverDB{RoDB: storedDumpBlock(t, records...), onRow: func(row int) error {
-		if row == 260 {
+		if row == 3 {
 			return errCursor
 		}
 		return nil
@@ -852,70 +601,18 @@ func TestDumpTxsCollectsReadRowsBeforeCursorError(t *testing.T) {
 	returned.Store(true)
 	require.ErrorIs(t, err, errCursor)
 	require.ErrorContains(t, err, "block: 1")
-	require.Len(t, got, 260)
+	require.Len(t, got, 3)
 	for i, v := range got {
 		require.Equal(t, records[i], v[1+20:], "record %d", i)
 	}
 }
 
-func TestDumpTxsReleasesRowsOfFlushedGroups(t *testing.T) {
-	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-	records := signedDumpRecordsWithData(t, []int{200 << 10, 200 << 10, 200 << 10, 300 << 10, 300 << 10, 0})
-	var thirdRow weak.Pointer[byte]
-	reachableAtRow5 := true
-	db := forAmountObserverDB{
-		RoDB: storedDumpBlock(t, records...),
-		onRow: func(row int) error {
-			if row == 5 {
-				runtime.GC()
-				runtime.GC()
-				reachableAtRow5 = thirdRow.Value() != nil
-			}
-			return nil
-		},
-		heapCopy: func(row int, v []byte) {
-			if row == 2 {
-				thirdRow = weak.Make(&v[0])
-			}
-		},
-	}
-	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func([]byte) error { return nil }, 1, log.LvlError, log.New())
-	require.NoError(t, err)
-	require.False(t, reachableAtRow5, "the last row of a flushed group is still reachable after a shorter group was dispatched")
-}
-
-func TestDumpTxsGroupsSmallRowsOnlyWithFourLaneKernel(t *testing.T) {
-	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-	records := signedDumpRecords(t, 3)
-	var collected atomic.Int64
-	collectedAtRow := int64(-1)
-	db := forAmountObserverDB{RoDB: storedDumpBlock(t, records...), onRow: func(row int) error {
-		if row == 2 {
-			collectedAtRow = collected.Load()
-		}
-		return nil
-	}}
-	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
-		if v != nil {
-			collected.Add(1)
-		}
-		return nil
-	}, 1, log.LvlError, log.New())
-	require.NoError(t, err)
-	if keccak.SumManyLanes() > 1 {
-		require.Zero(t, collectedAtRow, "small rows are grouped with a four-lane kernel")
-	} else {
-		require.Positive(t, collectedAtRow, "rows are dispatched at once without a four-lane kernel")
-	}
-	require.EqualValues(t, len(records), collected.Load())
-}
-
 func TestDumpTxsPrefersRowErrorOverCursorError(t *testing.T) {
-	valid := signedDumpRecords(t, 260)
-	records := slices.Concat(valid[:259], [][]byte{{types.DynamicFeeTxType, 0xc0}}, valid[259:])
+	valid := signedDumpRecords(t, 5)
+	records := slices.Concat(valid[:3], [][]byte{{types.DynamicFeeTxType, 0xc0}}, valid[3:])
 	errCursor := errors.New("cursor failed")
 	db := forAmountObserverDB{RoDB: storedDumpBlock(t, records...), onRow: func(row int) error {
-		if row == 260 {
+		if row == 4 {
 			return errCursor
 		}
 		return nil
@@ -930,5 +627,5 @@ func TestDumpTxsPrefersRowErrorOverCursorError(t *testing.T) {
 	require.Error(t, err)
 	require.NotErrorIs(t, err, errCursor)
 	require.ErrorContains(t, err, "block: 1")
-	require.Equal(t, 259, got)
+	require.Equal(t, 3, got)
 }

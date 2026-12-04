@@ -178,23 +178,6 @@ func TransactionHashFromEncoding(enc []byte) (common.Hash, error) {
 	return crypto.Keccak256Hash(binary), nil
 }
 
-// BuiltinTransactionBinary returns the binary encoding inside stored, unwrapped from an optional RLP
-// string, and whether it carries a built-in wire type, so that its keccak is the transaction hash once
-// it decodes. It does not check the fields: a caller decodes the transaction to validate it.
-func BuiltinTransactionBinary(stored []byte) ([]byte, bool) {
-	if TypedTransactionMarshalledAsRlpString(stored) {
-		binary, _, err := rlp.SplitString(stored)
-		if err != nil || len(binary) == 0 {
-			return nil, false
-		}
-		return binary, binary[0] != LegacyTxType && builtinTxType(binary[0])
-	}
-	if len(stored) == 0 {
-		return nil, false
-	}
-	return stored, stored[0] >= 0xc0 || stored[0] != LegacyTxType && builtinTxType(stored[0])
-}
-
 // TxnEncodings hashes the stored encodings of a block's transactions and caches the hashes on
 // the decoded txns, so Hash() neither re-encodes nor hashes again. With a four-lane keccak kernel
 // the encodings are copied into buf and hashed with SumMany256 every txnEncodingsBatch bytes;

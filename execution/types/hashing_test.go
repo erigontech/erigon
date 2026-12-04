@@ -22,7 +22,6 @@ import (
 	"testing"
 
 	"github.com/holiman/uint256"
-	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/commitment/trie"
@@ -151,39 +150,3 @@ var (
 		BaseFee:     uint256.NewInt(7),
 	}
 )
-
-func TestBuiltinTransactionBinary(t *testing.T) {
-	legacy, err := rlp.EncodeToBytes(new(LegacyTx))
-	require.NoError(t, err)
-	for _, tc := range []struct {
-		name   string
-		stored []byte
-	}{
-		{"legacy list", legacy},
-		{"access list", []byte{AccessListTxType, 0xc0}},
-		{"dynamic fee", []byte{DynamicFeeTxType, 0xc0}},
-		{"blob", []byte{BlobTxType, 0xc0}},
-		{"set code", []byte{SetCodeTxType, 0xc0}},
-		{"frame", []byte{FrameTxType, 0xc0}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			binary, ok := BuiltinTransactionBinary(tc.stored)
-			require.True(t, ok)
-			require.Equal(t, tc.stored, binary)
-			if tc.stored[0] >= 0xc0 {
-				return
-			}
-			wrapped, err := rlp.EncodeToBytes(tc.stored)
-			require.NoError(t, err)
-			binary, ok = BuiltinTransactionBinary(wrapped)
-			require.True(t, ok, "RLP-wrapped envelope")
-			require.Equal(t, tc.stored, binary)
-		})
-	}
-	wrappedLegacy, err := rlp.EncodeToBytes(legacy)
-	require.NoError(t, err)
-	for _, stored := range [][]byte{nil, {0x00, 0xc0}, {0x7b, 0xc0}, wrappedLegacy} {
-		_, ok := BuiltinTransactionBinary(stored)
-		require.False(t, ok, "stored %x", stored)
-	}
-}

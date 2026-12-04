@@ -28,7 +28,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	keccak "github.com/erigontech/fastkeccak"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 
@@ -594,11 +593,6 @@ var bufPool = sync.Pool{
 	},
 }
 
-const (
-	dumpTxsHashGroup  = 256
-	dumpTxsGroupBytes = 512 << 10
-)
-
 // DumpTxs - [from, to)
 // Format: hash[0]_1byte + sender_address_2bytes + txnRlp
 func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFrom, blockTo uint64, _ firstKeyGetter, collect func([]byte) error, workers int, lvl log.Lvl, logger log.Logger) (lastTx uint64, err error) {
@@ -608,15 +602,17 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 	defer cancel()
 
 	numBuf := make([]byte, 8)
-	parse := func(v, valueBuf []byte, senders []common.Address, j int, hashFirstByte byte, hashed bool) ([]byte, error) {
+	parse := func(v, valueBuf []byte, senders []common.Address, j int) ([]byte, error) {
 		var sender [20]byte
 		txn2, err := types.DecodeTransaction(v)
 		if err != nil {
 			return nil, err
 		}
-		if !hashed {
-			hashFirstByte = txn2.Hash()[0]
+		hash, err := types.TransactionHashFromEncoding(v)
+		if err != nil {
+			return nil, err
 		}
+		hashFirstByte := hash[:1]
 		if len(senders) > 0 {
 			txn2.SetSender(accounts.InternAddress(senders[j]))
 			sender = senders[j]
@@ -630,7 +626,7 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		}
 
 		valueBuf = valueBuf[:0]
-		valueBuf = append(valueBuf, hashFirstByte)
+		valueBuf = append(valueBuf, hashFirstByte...)
 		valueBuf = append(valueBuf, sender[:]...)
 		valueBuf = append(valueBuf, v...)
 		return valueBuf, nil
@@ -652,7 +648,7 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		valueBuf := bufPool.Get().(*[16 * 4096]byte)
 		defer bufPool.Put(valueBuf)
 
-		parsed, err := parse(tv, valueBuf[:], nil, 0, 0, false)
+		parsed, err := parse(tv, valueBuf[:], nil, 0)
 		if err != nil {
 			return err
 		}
@@ -664,10 +660,6 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 
 	doWarmup, warmupTxs, warmupSenders := blockTo-blockFrom >= 100_000 && workers > 4, &atomic.Bool{}, &atomic.Bool{}
 	from := hexutil.EncodeTs(blockFrom)
-	group := make([][]byte, 0, dumpTxsHashGroup)
-	msgs := make([][]byte, 0, dumpTxsHashGroup)
-	hashes := make([][32]byte, dumpTxsHashGroup)
-	batchHashes := keccak.SumManyLanes() > 1
 	if err := kv.BigChunks(db, kv.HeaderCanonical, from, func(tx kv.Tx, k, v []byte) (bool, error) {
 		blockNum := binary.BigEndian.Uint64(k)
 		if blockNum >= blockTo { // [from, to)
@@ -732,16 +724,20 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 			return false, err
 		}
 
+		binary.BigEndian.PutUint64(numBuf, body.BaseTxnID.First())
+
 		collected := -1
 		collectorLock := sync.Mutex{}
 		collections := sync.NewCond(&collectorLock)
 		failed := false
-		next := 0
-		dispatch := func(tv []byte, hashFirstByte byte, hashed bool) {
-			tx := next
-			next++
+		var j int
+
+		cursorErr := tx.ForAmount(kv.EthTx, numBuf, body.TxCount-2, func(_, tv []byte) error {
+			tx := j
+			j++
+
 			parsers.Go(func() error {
-				valueBuf, err := parse(tv, valueBufs[tx%workers], senders, tx, hashFirstByte, hashed)
+				valueBuf, err := parse(tv, valueBufs[tx%workers], senders, tx)
 				collectorLock.Lock()
 				defer collectorLock.Unlock()
 				for collected < tx-1 {
@@ -764,40 +760,9 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 				}
 				return nil
 			})
-		}
 
-		groupBytes := 0
-		flush := func() {
-			if len(group) == 0 {
-				return
-			}
-			out := hashes[:len(msgs)]
-			keccak.SumMany256(msgs, out)
-			for i, tv := range group {
-				dispatch(tv, out[i][0], true)
-			}
-			clear(group)
-			clear(msgs)
-			group, msgs, groupBytes = group[:0], msgs[:0], 0
-		}
-		binary.BigEndian.PutUint64(numBuf, body.BaseTxnID.First())
-		cursorErr := tx.ForAmount(kv.EthTx, numBuf, body.TxCount-2, func(_, tv []byte) error {
-			if batchHashes {
-				if bin, ok := types.BuiltinTransactionBinary(tv); ok {
-					group = append(group, tv)
-					msgs = append(msgs, bin)
-					groupBytes += len(tv)
-					if len(group) == dumpTxsHashGroup || groupBytes >= dumpTxsGroupBytes {
-						flush()
-					}
-					return nil
-				}
-			}
-			flush()
-			dispatch(tv, 0, false)
 			return nil
 		})
-		flush()
 
 		if err := parsers.Wait(); err != nil {
 			return false, fmt.Errorf("ForAmount parser: %w", err)
