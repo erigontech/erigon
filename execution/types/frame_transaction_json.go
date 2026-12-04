@@ -53,55 +53,31 @@ func (frame *Frame) UnmarshalJSON(input []byte) error {
 	if err := json.Unmarshal(input, &dec); err != nil {
 		return err
 	}
-	if dec.Mode > FrameAssert || dec.Flags >= 8 {
+	if dec.Mode > FrameProof || dec.Flags > 255 || !validFrameFlags(uint8(dec.Mode), uint8(dec.Flags)) {
 		return errors.New("invalid frame mode or flags")
 	}
 	*frame = Frame{uint8(dec.Mode), uint8(dec.Flags), dec.Target, mdgas.MdGas{Execution: uint64(dec.GasLimit), State: uint64(dec.StateGasLimit)}, uint256.Int(dec.Value), dec.Data}
 	return nil
 }
 
-type frameSignatureJSON struct {
-	Scheme    hexutil.Uint64 `json:"scheme"`
-	Signer    hexutil.Bytes  `json:"signer"`
-	Message   hexutil.Bytes  `json:"msg"`
-	Signature hexutil.Bytes  `json:"signature"`
-}
-
-func (sig FrameSignature) MarshalJSON() ([]byte, error) {
-	return json.Marshal(frameSignatureJSON{hexutil.Uint64(sig.Scheme), sig.Signer, sig.Message, sig.Signature})
-}
-
-func (sig *FrameSignature) UnmarshalJSON(input []byte) error {
-	var dec frameSignatureJSON
-	if err := json.Unmarshal(input, &dec); err != nil {
-		return err
-	}
-	if dec.Scheme > FrameSignatureP256 {
-		return errors.New("invalid frame signature scheme")
-	}
-	*sig = FrameSignature{uint8(dec.Scheme), dec.Signer, dec.Message, dec.Signature}
-	return nil
-}
-
 type frameTransactionJSON struct {
-	Type                 hexutil.Uint64   `json:"type"`
-	ChainID              *hexutil.U256    `json:"chainId"`
-	NonceKeys            FrameNonceKeys   `json:"nonceKeys"`
-	Nonce                *hexutil.Uint64  `json:"nonce"`
-	Sender               *common.Address  `json:"sender"`
-	Frames               []Frame          `json:"frames"`
-	Signatures           []FrameSignature `json:"signatures"`
-	MaxPriorityFeePerGas *hexutil.U256    `json:"maxPriorityFeePerGas"`
-	MaxFee               *hexutil.U256    `json:"maxFee"`
-	BlobVersionedHashes  []common.Hash    `json:"blobVersionedHashes"`
-	Hash                 common.Hash      `json:"hash"`
+	Type                 hexutil.Uint64  `json:"type"`
+	ChainID              *hexutil.U256   `json:"chainId"`
+	NonceKeys            FrameNonceKeys  `json:"nonceKeys"`
+	Nonce                *hexutil.Uint64 `json:"nonce"`
+	Sender               *common.Address `json:"sender"`
+	Frames               []Frame         `json:"frames"`
+	MaxPriorityFeePerGas *hexutil.U256   `json:"maxPriorityFeePerGas"`
+	MaxFee               *hexutil.U256   `json:"maxFee"`
+	BlobVersionedHashes  []common.Hash   `json:"blobVersionedHashes"`
+	Hash                 common.Hash     `json:"hash"`
 }
 
 func (tx *FrameTransaction) MarshalJSON() ([]byte, error) {
 	return json.Marshal(frameTransactionJSON{
 		Type: FrameTxType, ChainID: (*hexutil.U256)(&tx.ChainID), Nonce: (*hexutil.Uint64)(&tx.Nonce), Sender: &tx.SenderAddress,
 		NonceKeys: tx.NonceKeys,
-		Frames:    tx.Frames, Signatures: tx.Signatures, MaxPriorityFeePerGas: (*hexutil.U256)(&tx.Fees.TipCap),
+		Frames:    tx.Frames, MaxPriorityFeePerGas: (*hexutil.U256)(&tx.Fees.TipCap),
 		MaxFee:              (*hexutil.U256)(&tx.Fees.MaxFee),
 		BlobVersionedHashes: tx.BlobVersionedHashes, Hash: tx.Hash(),
 	})
@@ -118,15 +94,13 @@ func (tx *FrameTransaction) UnmarshalJSON(input []byte) error {
 	*tx = FrameTransaction{
 		ChainID: uint256.Int(*dec.ChainID), Nonce: uint64(*dec.Nonce), SenderAddress: *dec.Sender,
 		NonceKeys: dec.NonceKeys,
-		Frames:    dec.Frames, Signatures: dec.Signatures, BlobVersionedHashes: dec.BlobVersionedHashes,
+		Frames:    dec.Frames, BlobVersionedHashes: dec.BlobVersionedHashes,
 		Fees: FrameFees{MaxFee: uint256.Int(*dec.MaxFee), TipCap: uint256.Int(*dec.MaxPriorityFeePerGas)},
 	}
 	return tx.Validate()
 }
 
 type Frames []Frame
-
-type FrameSignatures []FrameSignature
 
 type FrameNonceKeys []uint256.Int
 
@@ -182,19 +156,5 @@ func writeFrameElem(s *jsonstream.Stream, frame *Frame) {
 	ethjson.Quantity(s, "stateGasLimit", frame.Limits.State)
 	ethjson.Quantity256(s, "value", &frame.Value)
 	ethjson.Data(s, "data", frame.Data)
-	s.WriteObjectEnd()
-}
-
-func (signatures FrameSignatures) MarshalFastJSONTo(s *jsonstream.Stream) error {
-	jsonstream.ArrayValue(s, signatures, writeFrameSignatureElem)
-	return nil
-}
-
-func writeFrameSignatureElem(s *jsonstream.Stream, sig *FrameSignature) {
-	s.WriteObjectStart()
-	ethjson.Quantity(s, "scheme", uint64(sig.Scheme))
-	ethjson.Data(s, "signer", sig.Signer)
-	ethjson.Data(s, "msg", sig.Message)
-	ethjson.Data(s, "signature", sig.Signature)
 	s.WriteObjectEnd()
 }

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"math"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -56,8 +57,6 @@ func opTxParam(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error) {
 	case 10:
 		param.SetUint64(uint64(ctx.Index))
 	case 11:
-		param.SetUint64(uint64(len(tx.Signatures)))
-	case 12:
 		param.SetUint64(ctx.StateGasLeft())
 	case 13:
 		param.SetUint64(ctx.LegacyNonce)
@@ -125,34 +124,19 @@ func opFrameParam(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error
 	return pc, nil, nil
 }
 
-func opSigParam(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error) {
+func opHasClaim(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error) {
 	ctx := evm.FrameContext
 	if ctx == nil {
 		return pc, nil, ErrFrameContext
 	}
-	index, param := call.Stack.pop1Peek1()
-	if !index.IsUint64() || index.Uint64() >= uint64(len(ctx.Transaction.Signatures)) || !param.IsUint64() {
-		return pc, nil, ErrFrameParameter
-	}
-	sig := &ctx.Transaction.Signatures[index.Uint64()]
-	switch param.Uint64() {
-	case 0:
-		if sig.Scheme == types.FrameSignatureArbitrary {
-			return pc, nil, ErrFrameParameter
-		}
-		signer := sig.ResolvedSigner(ctx.Transaction.SenderAddress)
-		param.SetBytes(signer[:])
-	case 1:
-		param.SetUint64(uint64(sig.Scheme))
-	case 2:
-		param.SetBytes(sig.Message)
-	case 3:
-		if sig.Scheme != types.FrameSignatureArbitrary {
-			return pc, nil, ErrFrameParameter
-		}
-		param.SetUint64(uint64(len(sig.Signature)))
-	default:
-		return pc, nil, ErrFrameParameter
+	verifier, key, msg := call.Stack.pop2Peek1()
+	found := verifier.BitLen() <= 160 && ctx.HasClaim(types.FrameClaim{
+		Verifier: common.Address(verifier.Bytes20()), Key: common.Hash(key.Bytes32()), Message: common.Hash(msg.Bytes32()),
+	})
+	if found {
+		msg.SetOne()
+	} else {
+		msg.Clear()
 	}
 	return pc, nil, nil
 }
@@ -163,7 +147,7 @@ func opFrameDataLoad(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, er
 		return pc, nil, ErrFrameContext
 	}
 	offset, index := call.Stack.pop1Peek1()
-	if !index.IsUint64() || index.Uint64() >= uint64(len(ctx.Transaction.Frames)) {
+	if !index.IsUint64() || index.Uint64() >= uint64(len(ctx.Transaction.Frames)) || ctx.Transaction.Frames[index.Uint64()].Mode == types.FrameProof {
 		return pc, nil, ErrFrameParameter
 	}
 	if off, overflow := offset.Uint64WithOverflow(); overflow {
@@ -180,27 +164,10 @@ func opFrameDataCopy(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, er
 		return pc, nil, ErrFrameContext
 	}
 	index := call.Stack.back(3)
-	if !index.IsUint64() || index.Uint64() >= uint64(len(ctx.Transaction.Frames)) {
+	if !index.IsUint64() || index.Uint64() >= uint64(len(ctx.Transaction.Frames)) || ctx.Transaction.Frames[index.Uint64()].Mode == types.FrameProof {
 		return pc, nil, ErrFrameParameter
 	}
 	copyFrameData(call, ctx.Transaction.Frames[index.Uint64()].Data)
-	return pc, nil, nil
-}
-
-func opSigDataCopy(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error) {
-	ctx := evm.FrameContext
-	if ctx == nil {
-		return pc, nil, ErrFrameContext
-	}
-	index := call.Stack.back(3)
-	if !index.IsUint64() || index.Uint64() >= uint64(len(ctx.Transaction.Signatures)) {
-		return pc, nil, ErrFrameParameter
-	}
-	sig := &ctx.Transaction.Signatures[index.Uint64()]
-	if sig.Scheme != types.FrameSignatureArbitrary {
-		return pc, nil, ErrFrameParameter
-	}
-	copyFrameData(call, sig.Signature)
 	return pc, nil, nil
 }
 

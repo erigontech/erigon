@@ -1,5 +1,9 @@
 # Erigon v3.10.0 — TBD
 
+### Breaking Changes
+
+- execution, rpc: EIP-8141 frame transactions use the Bogota devnet-3 proof format. Put proofs in leading `PROOF` frames. The `signatures` field is removed, and the type `0x06` transaction hash now commits to the signing hash and proof digests. Hashing the raw transaction bytes no longer yields its RPC transaction hash (#27329).
+
 ### Added
 
 - execution, txpool: implement EIP-8298 at the Bogota devnet-2 spec level. `SETCODEFROM` lets an account adopt another account's deployed code. Block access lists record the adopted code hash (#26570).

@@ -1310,7 +1310,7 @@ func (r *BlockReader) txsFromSnapshot(baseTxnID uint64, txCount uint32, txsSeg *
 		}
 		txs[i].SetSender(accounts.InternAddress(senders[i]))
 		if txnHashes {
-			return encodings.Add(txRlp)
+			return encodings.Add(txRlp, txs[i])
 		}
 		return nil
 	})

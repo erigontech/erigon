@@ -160,6 +160,13 @@ func (ctx *TxnParseContext) decodeTxn(txBytes []byte, legacy bool) (types.Transa
 	return txn, nil
 }
 
+func parsedTransactionHash(tx types.Transaction, encoded []byte) common.Hash {
+	if tx.Type() == FrameTxnType {
+		return tx.Hash()
+	}
+	return crypto.Keccak256Hash(encoded)
+}
+
 func PeekTransactionType(serialized []byte) (byte, error) {
 	dataPos, _, legacy, err := rlp.Prefix(serialized, 0)
 	if err != nil {
@@ -295,7 +302,7 @@ func (ctx *TxnParseContext) parseTransaction(
 			return 0, fmt.Errorf("%w: %s", ErrParseTxn, err) //nolint
 		}
 		// The hash covers only the inner tx, so a known txn is rejected before its blobs are copied.
-		slot.IDHash = crypto.Keccak256Hash(innerTxBytes)
+		slot.IDHash = parsedTransactionHash(txn, innerTxBytes)
 		if validateHash != nil {
 			err = validateHash(slot.IDHash[:])
 			if err != nil {
@@ -435,7 +442,7 @@ func (ctx *TxnParseContext) parseTransaction(
 	slot.Txn = txn
 	slot.AuthAndNonces = nil
 	if innerTxBytes == nil {
-		slot.IDHash = crypto.Keccak256Hash(txBytes)
+		slot.IDHash = parsedTransactionHash(txn, txBytes)
 		if validateHash != nil {
 			err = validateHash(slot.IDHash[:])
 			if err != nil {

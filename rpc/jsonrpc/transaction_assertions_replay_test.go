@@ -79,17 +79,17 @@ func newMixedFrameReplayChain(t *testing.T, ordinaryReverts bool) (*execmodulete
 	frameTx := &types.FrameTransaction{
 		ChainID: *cfg.ChainID, Nonce: 1, NonceKeys: nil, SenderAddress: sender,
 		Frames: []types.Frame{
+			(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(sender[:])}).ProofFrame(make([]byte, 65), 3100),
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 			{Mode: types.FrameSender, Target: &frameTarget, Limits: mdgas.MdGas{Execution: 10_000}},
 			{Mode: types.FrameAssert, Target: &assertion, Limits: mdgas.MdGas{Execution: 10_000}},
 		},
-		Signatures: []types.FrameSignature{{Scheme: types.FrameSignatureSecp256k1, Signature: make([]byte, 65)}},
 	}
 	frameTx.Fees.MaxFee.SetUint64(frameTx.GetGasLimit())
 	hash := frameTx.SigningHash(nil)
 	sig, err := crypto.Sign(hash[:], key)
 	require.NoError(t, err)
-	frameTx.Signatures[0].Signature = append([]byte{sig[64]}, sig[:64]...)
+	copy(frameTx.Frames[0].Data[64:], append([]byte{sig[64]}, sig[:64]...))
 	pack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
 		if ordinaryReverts {
 			b.AddFailedTx(ordinaryTx)
@@ -100,7 +100,7 @@ func newMixedFrameReplayChain(t *testing.T, ordinaryReverts bool) (*execmodulete
 	})
 	require.NoError(t, err)
 	require.NoError(t, m.InsertChain(pack))
-	require.EqualValues(t, types.ReceiptStatusSuccessful, pack.Receipts[0][1].FrameReceipts[2].Status)
+	require.EqualValues(t, types.ReceiptStatusSuccessful, pack.Receipts[0][1].FrameReceipts[3].Status)
 	require.Len(t, pack.Receipts[0][1].Logs, 1)
 	return m, pack
 }
