@@ -358,24 +358,12 @@ func (*ecrecoverAccountCode) RunState(ibs *state.TransactionState, output []byte
 		return nil, gas, nil
 	}
 	signer := accounts.InternAddress(common.BytesToAddress(output))
-	if tracer != nil && tracer.OnAccountAccess != nil {
-		tracer.OnAccountAccess(signer)
-	}
-	accessGas := params.ExtCodeWarmAccessGasEIP8038
-	if !ibs.AddressInAccessList(signer) {
-		accessGas += params.ColdAccountAccessCostEIP8038 - params.WarmStorageReadCostEIP2929
-	}
+	accessGas := codeAccessGas(ibs, signer, tracer)
 	remaining, _, ok := useMdGas(gas, accessGas, mdgas.ExecutionGas, tracer, tracing.GasChangeCallPrecompiledContract)
 	if !ok {
 		return nil, gas, ErrOutOfGas
 	}
-	ibs.AddAddressToAccessList(signer)
-	// Paid reads remain in the block access list when execution reverts.
-	// Account warmth rolls back separately.
-	ibs.MarkAddressAccess(signer, false)
-	if tracer != nil && tracer.OnAccountRead != nil {
-		tracer.OnAccountRead(signer)
-	}
+	recordCodeAccess(ibs, signer, tracer)
 	code, err := ibs.GetCode(signer)
 	if err != nil {
 		return nil, remaining, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
@@ -384,6 +372,27 @@ func (*ecrecoverAccountCode) RunState(ibs *state.TransactionState, output []byte
 		return nil, remaining, nil
 	}
 	return output, remaining, nil
+}
+
+func codeAccessGas(ibs *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) uint64 {
+	if tracer != nil && tracer.OnAccountAccess != nil {
+		tracer.OnAccountAccess(address)
+	}
+	gasCost := params.ExtCodeWarmAccessGasEIP8038
+	if !ibs.AddressInAccessList(address) {
+		gasCost += params.ColdAccountAccessCostEIP8038 - params.WarmStorageReadCostEIP2929
+	}
+	return gasCost
+}
+
+func recordCodeAccess(ibs *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) {
+	// A frame revert restores the address's previous warmth. The paid read
+	// remains in the block access list.
+	ibs.AddAddressToAccessList(address)
+	ibs.MarkAddressAccess(address, false)
+	if tracer != nil && tracer.OnAccountRead != nil {
+		tracer.OnAccountRead(address)
+	}
 }
 
 // SHA256 implemented as a native contract.
@@ -770,7 +779,8 @@ func runBn254Add(input []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return libbn254.MarshalCurvePointG1(x.Add(&x, &y)), nil
+	sum := libbn254.AddG1(&x, &y)
+	return libbn254.MarshalCurvePointG1(&sum), nil
 }
 
 // bn254Add implements a native elliptic curve point addition conforming to
