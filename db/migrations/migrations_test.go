@@ -482,6 +482,21 @@ func TestApplyUpgradesDomainValsInDatadirTemp(t *testing.T) {
 	require.NoError(t, migrator.Apply(db, migrationsDB, dirs.DataDir, "", log.New()))
 }
 
+func TestDomainValsUpgradeRefusesMixedLayouts(t *testing.T) {
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).WithTableCfg(func(cfg kv.TableCfg) kv.TableCfg {
+		cfg = mdbxtest.LegacyDomainVals(cfg)
+		cfg[kv.TblReceiptVals] = kv.TableCfgItem{}
+		return cfg
+	}).MustOpen()
+	defer db.Close()
+	step := binary.BigEndian.AppendUint64(nil, ^uint64(1))
+	upgrade := func(tx kv.RwTx) error { return upgradeDomainVals(tx, t.TempDir(), log.New()) }
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.TblReceiptVals, append(step, 0), []byte{42})
+	}))
+	require.ErrorContains(t, db.Update(t.Context(), upgrade), "already has step-first keys")
+}
+
 func TestFailedDomainValsUpgradeKeepsOldRows(t *testing.T) {
 	opts := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir())
 	db := opts.WithTableCfg(mdbxtest.LegacyDomainVals).MustOpen()

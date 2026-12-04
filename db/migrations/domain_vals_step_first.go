@@ -18,6 +18,7 @@ package migrations
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -41,10 +42,19 @@ func upgradeDomainVals(tx kv.RwTx, tmpDir string, logger log.Logger) error {
 }
 
 func upgradeDomainValsTable(tx kv.RwTx, cfg statecfg.DomainCfg, tmpDir string, logger log.Logger) error {
+	c, err := tx.Cursor(cfg.ValuesTable)
+	if err != nil {
+		return err
+	}
+	_, isDupSort := c.(kv.CursorDupSort)
+	c.Close()
 	rows := etl.NewCollector(cfg.ValuesTable, tmpDir, etl.NewSortableBuffer(etl.BufferOptimalSize), logger)
 	defer rows.Close()
 	var newKey, prevKey []byte
 	if err := tx.ForEach(cfg.ValuesTable, nil, func(k, v []byte) error {
+		if !isDupSort && !cfg.LargeValues {
+			return errors.New("already has step-first keys, but other domain tables do not")
+		}
 		var step []byte
 		if cfg.LargeValues {
 			k, step = k[:len(k)-8], k[len(k)-8:]
