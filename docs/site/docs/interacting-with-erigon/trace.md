@@ -316,7 +316,7 @@ A reverted `create` frame deploys no contract, so its `result` has the `call` sh
 
 ### Amsterdam fields
 
-From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep reporting execution gas only, and some objects carry state-gas members:
+From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep reporting execution gas only, except at the frame transaction root (see [Frame transactions](#frame-transactions)), and some objects carry state-gas members:
 
 | Field | Type | Description |
 | --- | --- | --- |
