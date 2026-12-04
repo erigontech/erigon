@@ -148,63 +148,36 @@ func readHeader(tx kv.Tx, hash common.Hash, blockNum uint64, report func(problem
 func checkBodyTxns(tx kv.Tx, header *types.Header, base types.BaseTxnID, count uint32, blockNum uint64, report func(problem error) error) error {
 	first := base.First()
 	end := first + uint64(count)
-	txns, next, err := walkBodyTxns(tx, first, end, blockNum, header != nil, report)
-	if err != nil {
-		return err
-	}
-	if next != end {
-		if err := report(fmt.Errorf("txns %d..%d not found: %d", next, end-1, blockNum)); err != nil {
-			return err
-		}
-	}
-	if header != nil && len(txns) == int(count) && types.DeriveSha(txns) != header.TxHash {
-		return report(fmt.Errorf("body txns do not match header TxHash: %d", blockNum))
-	}
-	return nil
-}
-
-func walkBodyTxns(tx kv.Tx, first, end, blockNum uint64, keep bool, report func(problem error) error) (txns types.Transactions, next uint64, err error) {
-	if end <= first {
-		return nil, first, nil
-	}
-	problem := func(p error) error {
-		keep, txns = false, nil
-		return report(p)
-	}
-	rows, err := tx.Range(kv.EthTx, hexutil.EncodeTs(first), hexutil.EncodeTs(end), order.Asc, kv.Unlim)
-	if err != nil {
-		return nil, first, fmt.Errorf("read txns %d: %w", blockNum, err)
-	}
-	defer rows.Close()
-	next = first
-	for rows.HasNext() {
-		k, v, err := rows.Next()
+	var txns types.Transactions
+	if end > first {
+		rows, err := tx.Range(kv.EthTx, hexutil.EncodeTs(first), hexutil.EncodeTs(end), order.Asc, kv.Unlim)
 		if err != nil {
-			return nil, next, fmt.Errorf("read txns %d: %w", blockNum, err)
+			return fmt.Errorf("read txns %d: %w", blockNum, err)
 		}
-		if len(k) != length.BlockNum {
-			if err := problem(fmt.Errorf("txn key %x is not %d bytes: %d", k, length.BlockNum, blockNum)); err != nil {
-				return nil, next, err
+		defer rows.Close()
+		for next := first; next < end; next++ {
+			if !rows.HasNext() {
+				return report(fmt.Errorf("txns %d..%d not found: %d", next, end-1, blockNum))
 			}
-			continue
-		}
-		id := binary.BigEndian.Uint64(k)
-		if id != next {
-			if err := problem(fmt.Errorf("txns %d..%d not found: %d", next, id-1, blockNum)); err != nil {
-				return nil, next, err
+			k, v, err := rows.Next()
+			if err != nil {
+				return fmt.Errorf("read txns %d: %w", blockNum, err)
 			}
-		}
-		next = id + 1
-		txn, err := types.DecodeTransaction(v)
-		if err != nil {
-			if err := problem(fmt.Errorf("txn %d not decodable: %d: %w", id, blockNum, err)); err != nil {
-				return nil, next, err
+			if len(k) != length.BlockNum {
+				return report(fmt.Errorf("txn key %x is not %d bytes: %d", k, length.BlockNum, blockNum))
 			}
-			continue
-		}
-		if keep {
+			if id := binary.BigEndian.Uint64(k); id != next {
+				return report(fmt.Errorf("txns %d..%d not found: %d", next, id-1, blockNum))
+			}
+			txn, err := types.DecodeTransaction(v)
+			if err != nil {
+				return report(fmt.Errorf("txn %d not decodable: %d: %w", next, blockNum, err))
+			}
 			txns = append(txns, txn)
 		}
 	}
-	return txns, next, nil
+	if header != nil && types.DeriveSha(txns) != header.TxHash {
+		return report(fmt.Errorf("body txns do not match header TxHash: %d", blockNum))
+	}
+	return nil
 }
