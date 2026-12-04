@@ -168,13 +168,13 @@ func TestAccountLifecycleAt(t *testing.T) {
 func TestAccountLifecycle_LayersOwnTxWrites(t *testing.T) {
 	_, tx, domains := NewTestRwTx(t)
 
-	newIBS := func() (*IntraBlockState, *VersionMap) {
+	newIBS := func() (*TransactionState, *VersionMap) {
 		vm := NewVersionMap(nil)
 		ibs := NewWithVersionMap(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})), vm)
 		ibs.SetTxContext(0, 5)
 		return ibs, vm
 	}
-	ownSD := func(ibs *IntraBlockState, addr accounts.Address, val bool) {
+	ownSD := func(ibs *TransactionState, addr accounts.Address, val bool) {
 		ibs.writes.SetSelfDestruct(addr, &VersionedWrite[bool]{
 			WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath, Version: Version{TxIndex: 5}}, Val: val,
 		})

@@ -113,15 +113,15 @@ func (s *syncContributionService) IsMyGossipMessage(name string) bool {
 	return name == gossip.TopicNameSyncCommitteeContributionAndProof
 }
 
-// isLocalValidatorProposer checks if any local validator is a proposer in the current or next epoch. Before Fulu it
-// always returns true; from Fulu the proposer lookahead holds the proposers of both epochs.
-func (s *syncContributionService) isLocalValidatorProposer(headState *state.CachingBeaconState, localValidators []uint64) bool {
+// isLocalValidatorProposer checks if any attached validator is a proposer in the current or next epoch. Before Fulu it
+// only checks that a validator is attached; from Fulu the proposer lookahead holds the proposers of both epochs.
+func (s *syncContributionService) isLocalValidatorProposer(headState *state.CachingBeaconState) bool {
 	if headState.Version() < clparams.FuluVersion {
-		return true
+		return len(s.validatorParams.GetValidators()) > 0
 	}
 	lookahead := headState.GetProposerLookahead()
 	for i := range lookahead.Length() {
-		if slices.Contains(localValidators, lookahead.Get(i)) {
+		if s.validatorParams.HasAttachedValidator(lookahead.Get(i)) {
 			return true
 		}
 	}
@@ -227,14 +227,7 @@ func (s *syncContributionService) checkContribution(signedContribution *SignedCo
 			return duplicateContribution(signedContribution, verified)
 		}
 
-		// Check if any local validator is a proposer in this or the next epoch
-		var localValidatorIsProposer bool
-		localValidators := s.validatorParams.GetValidators()
-		if len(localValidators) > 0 {
-			localValidatorIsProposer = s.isLocalValidatorProposer(headState, localValidators)
-		}
-
-		if !localValidatorIsProposer && !signedContribution.ImmediateVerification {
+		if !signedContribution.ImmediateVerification && !s.isLocalValidatorProposer(headState) {
 			return ErrIgnore
 		}
 
