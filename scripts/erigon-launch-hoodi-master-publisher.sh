@@ -61,6 +61,13 @@ export ERIGON_MERGE_MIN_AGE_STEPS="${ERIGON_MERGE_MIN_AGE_STEPS:-6}"
 # + consumer share the host.
 PUB_ADVERTISE_IP="${PUB_ADVERTISE_IP:-127.0.0.1}"
 
+PIN_ARGS=()
+# Set SOAK_COMMITMENT_V3 to pin the commitment trie; unset takes the chain
+# default. Every node in the swarm must agree.
+if [[ -n "${SOAK_COMMITMENT_V3:-}" ]]; then
+  PIN_ARGS+=(--experimental.commitment-v3="$SOAK_COMMITMENT_V3")
+fi
+
 # Pin publisher's discv5 node identity to the trust root key. Consumers
 # validate the peer chain.toml against the configured trust roots by
 # A root is an identity now, not a key: this node's proof bundle is rooted
@@ -78,6 +85,7 @@ exec "$BIN" \
   --snapshot.trust-roots="${SNAPSHOT_TRUST_ROOTS:-dev}" \
   --snapshot.quorum="${SNAPSHOT_QUORUM:-1}" \
   --nodekey="$TRUST_ROOT_KEY" \
+  "${PIN_ARGS[@]}" \
   --nat="extip:$PUB_ADVERTISE_IP" \
   --http.api=eth,erigon,engine,debug,net,web3,trace,txpool,admin \
   --http.port=19845 --authrpc.port=19851 --private.api.addr=127.0.0.1:11890 \

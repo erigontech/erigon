@@ -44,6 +44,13 @@ export ERIGON_MERGE_MIN_AGE_STEPS="${ERIGON_MERGE_MIN_AGE_STEPS:-6}"
 
 PUB_ADVERTISE_IP="${PUB_ADVERTISE_IP:-127.0.0.1}"
 
+PIN_ARGS=()
+# Set SOAK_COMMITMENT_V3 to pin the commitment trie; unset takes the chain
+# default. Every node in the swarm must agree.
+if [[ -n "${SOAK_COMMITMENT_V3:-}" ]]; then
+  PIN_ARGS+=(--experimental.commitment-v3="$SOAK_COMMITMENT_V3")
+fi
+
 exec "$BIN" \
   --datadir="$DATADIR" \
   --chain=hoodi --prune.mode=archive \
@@ -53,6 +60,7 @@ exec "$BIN" \
   --snapshot.trust-roots="$TRUST_ROOT_PUB" \
   --snapshot.quorum="${SNAPSHOT_QUORUM:-1}" \
   --nodekey="$TRUST_ROOT_KEY" \
+  "${PIN_ARGS[@]}" \
   --nat="extip:$PUB_ADVERTISE_IP" \
   --http.api=eth,erigon,engine,debug,net,web3,trace,txpool,admin \
   --http.port=19945 --authrpc.port=19951 --private.api.addr=127.0.0.1:11990 \
