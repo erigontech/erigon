@@ -842,7 +842,7 @@ func SyncSnapshots(
 
 		log.Info(fmt.Sprintf("[%s] Preparing snapshots request for %s", logPrefix, task))
 
-		//Corner cases:
+		// Corner cases:
 		// - Erigon generated file X with hash H1. User upgraded Erigon. New version has preverified file X with hash H2. Must ignore H2 (don't send to Downloader)
 		// - Erigon "download once": means restart/upgrade/downgrade must not download files (and will be fast)
 		// - After "download once" - Erigon will produce and seed new files

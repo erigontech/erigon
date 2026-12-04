@@ -33,7 +33,7 @@ func key(h string) accounts.StorageKey { return accounts.InternKey(common.HexToH
 
 func sampleBAL() BlockAccessList {
 	return BlockAccessList{AccountChanges{
-		Address:        (common.HexToAddress("0x00000000000000000000000000000000000000aa")),
+		Address:        common.HexToAddress("0x00000000000000000000000000000000000000aa"),
 		StorageChanges: []SlotChanges{{Slot: key("0x01"), Changes: []*StorageChange{{Index: 0, Value: *uint256.NewInt(100)}}}},
 		StorageReads:   []common.Hash{common.HexToHash("0x02")},
 		BalanceChanges: []*BalanceChange{{Index: 0, Value: *uint256.NewInt(5)}},

@@ -100,13 +100,13 @@ func TestFileItemWithMissedAccessor(t *testing.T) {
 
 	// create accesssor files for f1, f2
 	for _, fname := range accessorFor(f1) {
-		require.NoError(t, os.WriteFile(fname, []byte("test"), 0644))
+		require.NoError(t, os.WriteFile(fname, []byte("test"), 0o644))
 		f := fname
 		t.Cleanup(func() { _ = dir.RemoveFile(f) })
 	}
 
 	for _, fname := range accessorFor(f2) {
-		require.NoError(t, os.WriteFile(fname, []byte("test"), 0644))
+		require.NoError(t, os.WriteFile(fname, []byte("test"), 0o644))
 		f := fname
 		t.Cleanup(func() { _ = dir.RemoveFile(f) })
 	}
@@ -158,7 +158,6 @@ func TestOpenDirtyFileHelpersLogInvalidMask(t *testing.T) {
 }
 
 func TestOpenDirtyDataFileDoesNotLogNonCorruptionOpenError(t *testing.T) {
-	logger := log.New()
 	t.Parallel()
 	logger, output := newBufferedTestLogger()
 	fileName := "v1.0-accounts.0-1.kv"
@@ -169,7 +168,6 @@ func TestOpenDirtyDataFileDoesNotLogNonCorruptionOpenError(t *testing.T) {
 }
 
 func TestOpenDirtyAccessorLogsOpenErrorAtDebug(t *testing.T) {
-	logger := log.New()
 	t.Parallel()
 	logger, output := newBufferedTestLogger()
 	fileName := "v1.0-accounts.0-1.kvi"

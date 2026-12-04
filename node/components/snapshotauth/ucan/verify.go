@@ -69,8 +69,8 @@ func Verify(raw []byte, authorities [][]byte, at time.Time) (*Delegation, error)
 	if !bytes.Equal(canonical, body) {
 		return nil, fmt.Errorf("ucan: envelope is not canonical, so its signature covers bytes no verifier reconstructs")
 	}
-	if err := d.validAt(at); err != nil {
-		return nil, err
+	if validAtErr := d.validAt(at); validAtErr != nil {
+		return nil, validAtErr
 	}
 	ok, err := verifyBody(header, canonical, sig, authorities)
 	if err != nil {

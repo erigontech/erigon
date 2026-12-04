@@ -30,12 +30,12 @@ import (
 
 func TestEnsurePinnedGenesis(t *testing.T) {
 	chain := networkname.Hoodi
-	t.Cleanup(func() { snapcfg.SetToml(chain, nil, false) })
+	t.Cleanup(func() { _ = snapcfg.SetToml(chain, nil, false) })
 
-	snapcfg.SetToml(chain, []byte(`
+	require.NoError(t, snapcfg.SetToml(chain, []byte(`
 "v1.0-000000-000500-headers.seg" = "aa"
 "v1.0-000500-001000-headers.seg" = "bb"
-`), false)
+`), false))
 	first := snapcfg.PreverifiedItems{
 		{Name: "v1.0-000000-000500-headers.seg", Hash: "aa"},
 		{Name: "v1.0-000500-001000-headers.seg", Hash: "bb"},
@@ -52,11 +52,11 @@ func TestEnsurePinnedGenesis(t *testing.T) {
 	require.Equal(t, first, onDisk)
 
 	// The pin does not follow the preverified set as it grows.
-	snapcfg.SetToml(chain, []byte(`
+	require.NoError(t, snapcfg.SetToml(chain, []byte(`
 "v1.0-000000-000500-headers.seg" = "aa"
 "v1.0-000500-001000-headers.seg" = "bb"
 "v1.0-001000-001500-headers.seg" = "cc"
-`), false)
+`), false))
 
 	got, err = snapcfg.EnsurePinnedGenesis(dir, chain)
 	require.NoError(t, err)

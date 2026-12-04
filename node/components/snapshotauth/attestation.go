@@ -44,7 +44,8 @@ const CommandAttest = "/snapshot/attest"
 // as a content-addressed sidecar: an envelope that moved would rename the
 // sidecar on every republish while its torrent still described the old one.
 func MintAttestation(ctx context.Context, identityDID string, signer scid.Signer,
-	manifestBytes []byte, expires time.Time) ([]byte, error) {
+	manifestBytes []byte, expires time.Time,
+) ([]byte, error) {
 	if _, ok := scid.ParseDID(identityDID); !ok {
 		return nil, fmt.Errorf("mint attestation: %s is not an identity", identityDID)
 	}
@@ -66,7 +67,8 @@ func MintAttestation(ctx context.Context, identityDID string, signer scid.Signer
 // VerifyAttestation checks that this identity said these exact bytes are its
 // own, and was entitled to say so at this moment.
 func VerifyAttestation(raw, manifestBytes []byte, identityDID string, at time.Time,
-	resolve LogResolver) error {
+	resolve LogResolver,
+) error {
 	d, err := VerifyDelegation(raw, at, resolve)
 	if err != nil {
 		return fmt.Errorf("attestation: %w", err)

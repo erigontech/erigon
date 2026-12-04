@@ -71,8 +71,10 @@ func TestForkIDFilter_SameLineage(t *testing.T) {
 	peer := &downloader.ChainTomlV2{
 		GenesisFork: gf,
 		Forks: []downloader.ForkActivation{
-			{Block: 100}, {Block: 200},
-			{Time: 1700000000}, {Time: 1800000000},
+			{Block: 100},
+			{Block: 200},
+			{Time: 1700000000},
+			{Time: 1800000000},
 		},
 	}
 	require.NoError(t, filter(peer))
@@ -101,8 +103,10 @@ func TestForkIDFilter_PeerNewerRelease(t *testing.T) {
 	peer := &downloader.ChainTomlV2{
 		GenesisFork: gf,
 		Forks: []downloader.ForkActivation{
-			{Block: 100}, {Block: 200},
-			{Time: 1700000000}, {Time: 1800000000},
+			{Block: 100},
+			{Block: 200},
+			{Time: 1700000000},
+			{Time: 1800000000},
 			{Time: 1900000000}, // future fork local doesn't have
 		},
 	}

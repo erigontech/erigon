@@ -17,9 +17,10 @@
 package storage
 
 import (
-	"github.com/holiman/uint256"
 	"sync"
 	"testing"
+
+	"github.com/holiman/uint256"
 
 	"github.com/stretchr/testify/require"
 

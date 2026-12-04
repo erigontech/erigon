@@ -447,7 +447,7 @@ func TestAggregatorV3_Merge(t *testing.T) {
 	require.True(t, mustSeeFile(deleted, "history", "accounts.0-1.v"))
 	require.True(t, mustSeeFile(deleted, "accessor", "accounts.0-1.vi"))
 
-	{ //prune
+	{ // prune
 	}
 
 	{ // prune

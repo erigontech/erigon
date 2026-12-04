@@ -17,11 +17,12 @@
 package state
 
 import (
-	"github.com/erigontech/erigon/db/kv"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/erigontech/erigon/db/kv"
 
 	"github.com/stretchr/testify/require"
 

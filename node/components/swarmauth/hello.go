@@ -169,8 +169,8 @@ func (g Gate) Admit(raw, exporter []byte, at time.Time) (*Member, error) {
 	if err != nil {
 		return nil, fmt.Errorf("swarm gate: %s carries no log of its own: %w", b.DID, err)
 	}
-	if _, err := snapshotauth.VerifyPeerClaim(entries, id, b.Key, at); err != nil {
-		return nil, fmt.Errorf("swarm gate: %w", err)
+	if _, verifyPeerClaimErr := snapshotauth.VerifyPeerClaim(entries, id, b.Key, at); verifyPeerClaimErr != nil {
+		return nil, fmt.Errorf("swarm gate: %w", verifyPeerClaimErr)
 	}
 	accepted, err := snapshotauth.AcceptBundle(bundle.Delegations, g.Roots, b.DID, g.Command, at, resolve, g.Revocations)
 	if err != nil {

@@ -21,6 +21,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -46,12 +53,6 @@ import (
 	"github.com/erigontech/erigon/node/shards"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
-	"math"
-	"os"
-	"path/filepath"
-	"sync"
-	"testing"
-	"time"
 )
 
 // TestBuildOrDeferE2Indices_LifecycleGateNoOps verifies that when

@@ -72,9 +72,7 @@ var Secp256k1 = registerSuite(&Suite{
 	publicKeySize: 33,
 	signatureSize: 64,
 	recoveryByte:  true,
-	verify: func(pub, digest, sig []byte) bool {
-		return crypto.VerifySignature(pub, digest, sig)
-	},
+	verify:        crypto.VerifySignature,
 	derive: func(seed []byte, generation uint32) (Signer, error) {
 		key, err := AuthorityKeyAt(seed, generation)
 		if err != nil {

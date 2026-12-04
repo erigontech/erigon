@@ -681,7 +681,9 @@ func ApplyDiscoveredChainToml(networkName string, discoveredToml []byte, snapDir
 		return merged, 0, retired, nil
 	}
 
-	snapcfg.SetToml(networkName, BuildTomlFromMap(merged), false)
+	if err := snapcfg.SetToml(networkName, BuildTomlFromMap(merged), false); err != nil {
+		return nil, 0, retired, fmt.Errorf("set %s toml: %w", networkName, err)
+	}
 	return merged, newCount, retired, nil
 }
 
@@ -780,7 +782,6 @@ func (d *Downloader) acquireChainToml(ctx context.Context, networkName string, n
 		"knownTx", best.ChainToml.KnownBlocks,
 		"infoHash", hex.EncodeToString(best.ChainToml.InfoHash[:]))
 
-	tomlBytes, err := d.downloadChainToml(ctx, best)
 	// Fire the production hook so manifest_exchange (subscribed to
 	// sentry.PeerConnected on the shared bus) can fetch the peer's V2
 	// manifest. The manifest ENR entry is now confirmed populated

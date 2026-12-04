@@ -345,8 +345,10 @@ func newTrustEnv(t *testing.T, cfgMutate func(*TrustConfig, *trustHarness)) *tru
 		_ = sp.UnbindBus()
 		bus.WaitAsync()
 	})
-	return &trustEnv{env: e, ucanFetcher: ucanFetcher, harness: harness, dir: dir,
-		attestations: map[string][20]byte{}}
+	return &trustEnv{
+		env: e, ucanFetcher: ucanFetcher, harness: harness, dir: dir,
+		attestations: map[string][20]byte{},
+	}
 }
 
 // seed registers everything a peer publishes — its proof bundle, its identity

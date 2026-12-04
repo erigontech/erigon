@@ -42,8 +42,8 @@ func FrozenKey(pub []byte) (*Genesis, error) {
 		return nil, fmt.Errorf("frozen identity: %w", err)
 	}
 	if suite == Secp256k1 {
-		if _, err := crypto.DecompressPubkey(pub); err != nil {
-			return nil, fmt.Errorf("frozen identity: not a compressed secp256k1 key: %w", err)
+		if _, decompressPubkeyErr := crypto.DecompressPubkey(pub); decompressPubkeyErr != nil {
+			return nil, fmt.Errorf("frozen identity: not a compressed secp256k1 key: %w", decompressPubkeyErr)
 		}
 	}
 	doc := frozenDoc(pub, placeholder)

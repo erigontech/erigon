@@ -132,9 +132,9 @@ func (s *BundleSource) build(ctx context.Context, now time.Time) ([]byte, time.T
 		if validity <= 0 {
 			validity = DefaultAuthorityValidity
 		}
-		delegation, err := mint(g.Command, now.Add(validity))
-		if err != nil {
-			return nil, time.Time{}, err
+		delegation, mintErr := mint(g.Command, now.Add(validity))
+		if mintErr != nil {
+			return nil, time.Time{}, mintErr
 		}
 		bundle.Delegations = append(bundle.Delegations, delegation)
 		if shortest == 0 || validity < shortest {

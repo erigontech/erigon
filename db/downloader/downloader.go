@@ -67,7 +67,6 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snaptype"
-	snapshotinv "github.com/erigontech/erigon/node/components/storage/snapshot"
 	storagesnapshot "github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/p2p/enr"
 )
@@ -1950,7 +1949,7 @@ func (d *Downloader) invalidateData(name snapshotName, preverifiedInfoHash metai
 // only mean anything against the bytes it was built from, so whatever ends a
 // primary's life ends theirs.
 func (d *Downloader) accessorsOf(name string) []string {
-	return snapshotinv.AccessorsOnDisk(d.snapDir(), snapshotNameKey(name))
+	return storagesnapshot.AccessorsOnDisk(d.snapDir(), snapshotNameKey(name))
 }
 
 // Download a preverified file. That means it has a published manifest (metainfo), and a known info
@@ -2940,11 +2939,11 @@ func (d *Downloader) Supersede(name string) error {
 // publisher's torrents use. They name one file, so both must resolve to one
 // path and one registration key.
 func snapshotNameKey(name string) string {
-	return filepath.ToSlash(snapshotinv.RelPathForName(filepath.ToSlash(name)))
+	return filepath.ToSlash(storagesnapshot.RelPathForName(filepath.ToSlash(name)))
 }
 
 func (d *Downloader) filePathForName(name string) string {
-	return snapshotinv.ResolveExistingPath(d.snapDir(), filepath.ToSlash(name))
+	return storagesnapshot.ResolveExistingPath(d.snapDir(), filepath.ToSlash(name))
 }
 
 func (d *Downloader) metainfoFilePathForName(name string) string {

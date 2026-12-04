@@ -197,11 +197,11 @@ func ClStagesCfg(
 // persistent block collector's MDBX env. It must complete synchronously, because
 // a restart opens the next env as soon as the previous goroutine returns.
 // Idempotent.
-func (cfg *Cfg) Close() error {
-	if cfg == nil || cfg.blockCollector == nil {
+func (c *Cfg) Close() error {
+	if c == nil || c.blockCollector == nil {
 		return nil
 	}
-	return cfg.blockCollector.Close()
+	return c.blockCollector.Close()
 }
 
 type StageName = string

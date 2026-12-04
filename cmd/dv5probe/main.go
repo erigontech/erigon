@@ -156,6 +156,7 @@ func mustEndpointTCP(n *enode.Node) any {
 	}
 	return addr
 }
+
 func mustEndpointUDP(n *enode.Node) any {
 	addr, ok := n.UDPEndpoint()
 	if !ok {

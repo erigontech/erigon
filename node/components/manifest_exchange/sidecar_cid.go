@@ -49,7 +49,7 @@ func sidecar(store *cidstore.Store, what, cidText string, fetch func() ([]byte, 
 		return nil, fmt.Errorf("%s names a malformed content id %q: %w", what, cidText, err)
 	}
 	if store != nil {
-		if body, err := store.Get(id); err == nil {
+		if body, getErr := store.Get(id); getErr == nil {
 			return body, nil
 		}
 	}

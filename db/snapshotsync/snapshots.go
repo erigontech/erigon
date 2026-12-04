@@ -2282,8 +2282,10 @@ func (s *BaseRoSnapshots) claimIndexJobs() []indexJob {
 				return true
 			}
 			segment.closeIdx()
-			jobs = append(jobs, indexJob{t: t, from: from, to: to, seg: segment, info: info,
-				idxNames: t.Type().IdxFileNames(from, to), indexBuilder: s.IndexBuilder(t.Type())})
+			jobs = append(jobs, indexJob{
+				t: t, from: from, to: to, seg: segment, info: info,
+				idxNames: t.Type().IdxFileNames(from, to), indexBuilder: s.IndexBuilder(t.Type()),
+			})
 			return true
 		})
 	}
@@ -2300,7 +2302,8 @@ func (s *BaseRoSnapshots) indexJobsToBuild(jobs []indexJob, logPrefix string, lo
 		return nil, err
 	}
 	build := make([]indexJob, 0, len(jobs))
-	for _, job := range jobs {
+	for i := range jobs {
+		job := &jobs[i]
 		// IsIndexed answers from memory, so an index that reached the directory
 		// after the folder was opened still reads as missing. Rebuilding it would
 		// replace bytes a hash may already describe.
@@ -2335,7 +2338,7 @@ func (s *BaseRoSnapshots) indexJobsToBuild(jobs []indexJob, logPrefix string, lo
 		logger.Info(fmt.Sprintf("[%s] building index locally", logPrefix),
 			"seg", job.info.Name(), "indexes", strings.Join(job.idxNames, ","), "onDisk", onDisk)
 		s.markProducing(job.idxNames)
-		build = append(build, job)
+		build = append(build, *job)
 	}
 	return build, nil
 }

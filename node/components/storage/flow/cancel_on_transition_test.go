@@ -29,7 +29,8 @@ import (
 
 func captureSuperseded(t *testing.T, bus interface {
 	Subscribe(any) error
-}) func() []string {
+},
+) func() []string {
 	t.Helper()
 	var mu sync.Mutex
 	var events []string

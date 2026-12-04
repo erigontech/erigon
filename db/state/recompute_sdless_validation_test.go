@@ -18,8 +18,9 @@ package state_test
 
 import (
 	"encoding/binary"
-	"github.com/erigontech/erigon/common/length"
 	"testing"
+
+	"github.com/erigontech/erigon/common/length"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"

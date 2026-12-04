@@ -629,10 +629,10 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 	// bytes rather than against whatever delivered them. It is per-manifest,
 	// so it is never cached with the peer's trust verdict.
 	attestFetcher, _ := fetcher.(attestationFetcher)
-	if err := verifyManifestAttestation(ctx, attestFetcher, peerID, claimed, attestationHash,
-		data, peerLog, peerIP, peerPort, now()); err != nil {
-		logger.Warn("[manifest_exchange] peer manifest dropped — attestation", "err", err)
-		refuse("attestation: " + err.Error())
+	if attestErr := verifyManifestAttestation(ctx, attestFetcher, peerID, claimed, attestationHash,
+		data, peerLog, peerIP, peerPort, now()); attestErr != nil {
+		logger.Warn("[manifest_exchange] peer manifest dropped — attestation", "err", attestErr)
+		refuse("attestation: " + attestErr.Error())
 		return
 	}
 
@@ -644,10 +644,10 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 	forkPostCutValidator := p.forkPostCutValidator
 	p.mu.Unlock()
 	if forkIDFilter != nil {
-		if err := forkIDFilter(manifest); err != nil {
+		if forkIDFilterErr := forkIDFilter(manifest); forkIDFilterErr != nil {
 			logger.Warn("[manifest_exchange] peer manifest dropped — fork-ID incompatible",
-				"peer", peerID, "err", err)
-			refuse("fork ID: " + err.Error())
+				"peer", peerID, "forkIDFilterErr", forkIDFilterErr)
+			refuse("fork ID: " + forkIDFilterErr.Error())
 			return
 		}
 	}
@@ -656,10 +656,10 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 	// files (they belong to parent canonicity). Runs before the trust
 	// gate so a malformed manifest costs no UCAN work.
 	if forkPostCutValidator != nil {
-		if err := forkPostCutValidator(manifest); err != nil {
+		if forkPostCutValidatorErr := forkPostCutValidator(manifest); forkPostCutValidatorErr != nil {
 			logger.Warn("[manifest_exchange] peer manifest dropped — fork post-cut violation",
-				"peer", peerID, "err", err)
-			refuse("fork post-cut: " + err.Error())
+				"peer", peerID, "forkPostCutValidatorErr", forkPostCutValidatorErr)
+			refuse("fork post-cut: " + forkPostCutValidatorErr.Error())
 			return
 		}
 	}

@@ -103,11 +103,11 @@ func VerifyRevocation(raw []byte, authorities [][]byte) (*Revocation, error) {
 		return nil, fmt.Errorf("ucan revocation: %w", err)
 	}
 	var r Revocation
-	if err := cbor.Unmarshal(payload, &r); err != nil {
-		return nil, fmt.Errorf("ucan revocation: %w", err)
+	if unmarshalErr := cbor.Unmarshal(payload, &r); unmarshalErr != nil {
+		return nil, fmt.Errorf("ucan revocation: %w", unmarshalErr)
 	}
-	if err := r.validate(); err != nil {
-		return nil, err
+	if validateErr := r.validate(); validateErr != nil {
+		return nil, validateErr
 	}
 	canonical, err := revocationBody(&r, suite)
 	if err != nil {

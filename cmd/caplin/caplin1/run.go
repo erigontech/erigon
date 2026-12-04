@@ -214,7 +214,8 @@ func upgradeGenesisState(s *state.CachingBeaconState, from, to clparams.StateVer
 func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngine, config clparams.CaplinConfig,
 	dirs datadir.Dirs, eth1Getter snapshot_format.ExecutionBlockReaderByNumber,
 	snDownloader dbservices.DownloaderClient, creds credentials.TransportCredentials, snBuildSema *semaphore.Weighted,
-	blockHeadersReady func() bool, localBlockTipFn func() uint64, network *NetworkSession) error {
+	blockHeadersReady func() bool, localBlockTipFn func() uint64, network *NetworkSession,
+) error {
 	logger := log.Root()
 	caplinGroup := lifecycle.NewGroup(logger)
 	defer caplinGroup.Stop()

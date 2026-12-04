@@ -19,10 +19,11 @@ package freezeblocks
 import (
 	"context"
 	"errors"
-	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 
 	"github.com/stretchr/testify/require"
 
@@ -292,7 +293,7 @@ func TestRemoveBlockTripleArtifacts_RemovesSegAndAccessors(t *testing.T) {
 			files = append(files, filepath.Join(fi.Dir(), idx))
 		}
 		for _, p := range files {
-			require.NoError(t, os.WriteFile(p, []byte("fake"), 0644))
+			require.NoError(t, os.WriteFile(p, []byte("fake"), 0o644))
 		}
 		return files
 	}

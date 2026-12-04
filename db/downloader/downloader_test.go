@@ -413,7 +413,7 @@ func TestSweepOrphanTorrentSidecars(t *testing.T) {
 	// Orphans gone.
 	for _, p := range []string{orphanTop, orphanNested, orphanAccessor} {
 		_, err := os.Stat(p)
-		require.True(t, errors.Is(err, fs.ErrNotExist), "expected %s to be removed, got err=%v", p, err)
+		require.ErrorIs(t, err, fs.ErrNotExist, "expected %s to be removed, got err=%v", p, err)
 	}
 
 	// Non-.torrent untouched.
@@ -439,7 +439,7 @@ func TestCleanShutdownMarkerLifecycle(t *testing.T) {
 	// Next boot sees the marker → clean, and consumes it.
 	require.True(t, consumeCleanShutdownMarker(snapDir))
 	_, err = os.Stat(filepath.Join(snapDir, cleanShutdownMarkerName))
-	require.True(t, errors.Is(err, fs.ErrNotExist))
+	require.ErrorIs(t, err, fs.ErrNotExist)
 
 	// Immediately-following boot without an intervening Close → dirty
 	// again. Same signal a crash produces.

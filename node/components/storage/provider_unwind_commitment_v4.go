@@ -90,11 +90,11 @@ func WriteCommitmentBoundaryFileV4(
 
 	var branchCount uint64
 	loadErr := branches.Load(nil, "", func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error {
-		if _, err := writer.Write(k); err != nil {
-			return fmt.Errorf("write branch key: %w", err)
+		if _, writeErr := writer.Write(k); writeErr != nil {
+			return fmt.Errorf("write branch key: %w", writeErr)
 		}
-		if _, err := writer.Write(v); err != nil {
-			return fmt.Errorf("write branch value: %w", err)
+		if _, writeErr := writer.Write(v); writeErr != nil {
+			return fmt.Errorf("write branch value: %w", writeErr)
 		}
 		branchCount++
 		return nil
@@ -103,15 +103,15 @@ func WriteCommitmentBoundaryFileV4(
 		return nil, fmt.Errorf("drain branches into v4 file: %w", loadErr)
 	}
 
-	if _, err := writer.Write(commitmentdb.KeyCommitmentState); err != nil {
-		return nil, fmt.Errorf("write KeyCommitmentState key: %w", err)
+	if _, writeErr := writer.Write(commitmentdb.KeyCommitmentState); writeErr != nil {
+		return nil, fmt.Errorf("write KeyCommitmentState key: %w", writeErr)
 	}
-	if _, err := writer.Write(anchor); err != nil {
-		return nil, fmt.Errorf("write KeyCommitmentState anchor: %w", err)
+	if _, writeErr := writer.Write(anchor); writeErr != nil {
+		return nil, fmt.Errorf("write KeyCommitmentState anchor: %w", writeErr)
 	}
 
-	if err := comp.Compress(); err != nil {
-		return nil, fmt.Errorf("compress %s: %w", newKVPath, err)
+	if compressErr := comp.Compress(); compressErr != nil {
+		return nil, fmt.Errorf("compress %s: %w", newKVPath, compressErr)
 	}
 
 	finalKVPath := strings.TrimSuffix(newKVPath, ".regen")

@@ -803,6 +803,7 @@ func TestInProgressReachesTheClientAsACode(t *testing.T) {
 	require.Contains(t, string(got), `"code":-32002`)
 	require.Contains(t, string(got), `"id":"op-1"`)
 }
+
 func TestBatchNotificationGetsNoReply(t *testing.T) {
 	srv := newTestServer(log.Root())
 	defer srv.Stop()

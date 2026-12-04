@@ -214,8 +214,8 @@ func PrimaryOf(member string) (string, bool) {
 		return "", false
 	}
 	if key.Primary == ".seg" {
-		t, ok := snaptype.ParseFileType(key.Type)
-		if !ok {
+		t, parsed := snaptype.ParseFileType(key.Type)
+		if !parsed {
 			return "", false
 		}
 		return t.Enum().FileName(key.From, key.To), true

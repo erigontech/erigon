@@ -55,7 +55,8 @@ func ForkTransitionCommand(chainName string) (string, error) {
 // trusts, travelling with the logs needed to check it — so a root kept cold
 // works here exactly as it does for publishing.
 func MintForkTransition(ctx context.Context, rootLog []map[string]any, signer scid.Signer,
-	chainName string, expires time.Time) ([]byte, error) {
+	chainName string, expires time.Time,
+) ([]byte, error) {
 	command, err := ForkTransitionCommand(chainName)
 	if err != nil {
 		return nil, err

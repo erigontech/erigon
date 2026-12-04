@@ -187,6 +187,7 @@ func (s *stubDeleteCounter) Delete(_ context.Context, paths []string) error {
 	s.deletes = append(s.deletes, append([]string(nil), paths...))
 	return nil
 }
+
 func (s *stubDeleteCounter) Download(_ context.Context, _ *downloaderproto.DownloadRequest) error {
 	return nil
 }

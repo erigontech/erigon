@@ -118,6 +118,7 @@ func (h *History) vAccessorNewFilePath(fromStep, toStep kv.Step) string {
 func (h *History) vNewFilePathV4(fromTxN, toTxN uint64) string {
 	return filepath.Join(h.dirs.SnapHistory, fmt.Sprintf("%s-%s.%d-%d.v", version.V4_0.String(), h.FilenameBase, fromTxN, toTxN))
 }
+
 func (h *History) vAccessorNewFilePathV4(fromTxN, toTxN uint64) string {
 	return filepath.Join(h.dirs.SnapAccessors, fmt.Sprintf("%s-%s.%d-%d.vi", version.V4_0.String(), h.FilenameBase, fromTxN, toTxN))
 }
@@ -129,6 +130,7 @@ func (h *History) vAccessorNewFilePathV4(fromTxN, toTxN uint64) string {
 func (h *History) v4FilesForStep(step kv.Step) []string {
 	return h.dirtyFiles.V4FilesForStep(h.stepSize, step)
 }
+
 func (h *History) retireSubsumedV4ItemsInRange(rangeStart, rangeEnd uint64) []*FilesItem {
 	return RetireSubsumedV4ItemsInRange(h.dirtyFiles, h.stepSize, h.FilenameBase, h.logger, rangeStart, rangeEnd)
 }
@@ -173,6 +175,7 @@ func (h *History) vAccessorFileNameMask(fromStep, toStep kv.Step) string {
 func (h *History) vFileNameMaskForItem(item *FilesItem) string {
 	return FileNameMaskForItem(item, h.stepSize, h.FilenameBase, "v")
 }
+
 func (h *History) vAccessorFileNameMaskForItem(item *FilesItem) string {
 	return FileNameMaskForItem(item, h.stepSize, h.FilenameBase, "vi")
 }
@@ -188,14 +191,6 @@ func (h *History) vAccessorPathForItem(item *FilesItem) string {
 	}
 	fromStep, toStep := item.StepRange(h.stepSize)
 	return h.vAccessorNewFilePath(fromStep, toStep)
-}
-
-func (h *History) openHashMapAccessor(fPath string) (*recsplit.Index, error) {
-	accessor, err := recsplit.OpenIndex(fPath)
-	if err != nil {
-		return nil, err
-	}
-	return accessor, nil
 }
 
 // openList - main method to open list of files.

@@ -84,7 +84,8 @@ func newMember(t *testing.T) (log []map[string]any, did string, node scid.Signer
 // grantedBundle is what the operator hands the member, and what the member
 // already publishes: its own log first, then the chain reaching the root.
 func grantedBundle(t *testing.T, rootLog []map[string]any, rootSigner scid.Signer,
-	memberLog []map[string]any, memberDID, command string) []byte {
+	memberLog []map[string]any, memberDID, command string,
+) []byte {
 	t.Helper()
 	rootState, err := scid.VerifyLog(rootLog)
 	require.NoError(t, err)

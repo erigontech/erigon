@@ -203,6 +203,7 @@ func (d *Domain) kvNewFilePathIn(baseDir string, fromStep, toStep kv.Step) strin
 func (d *Domain) kvNewFilePathV4(fromTxN, toTxN uint64) string {
 	return filepath.Join(d.dirs.SnapDomain, fmt.Sprintf("%s-%s.%d-%d.kv", version.V4_0.String(), d.FilenameBase, fromTxN, toTxN))
 }
+
 func (d *Domain) kviAccessorNewFilePathIn(baseDir string, fromStep, toStep kv.Step) string {
 	if baseDir == "" {
 		baseDir = d.dirs.SnapDomain
@@ -231,9 +232,11 @@ func (d *Domain) kvBtAccessorNewFilePathIn(baseDir string, fromStep, toStep kv.S
 func (d *Domain) kviAccessorNewFilePathV4(fromTxN, toTxN uint64) string {
 	return filepath.Join(d.dirs.SnapDomain, fmt.Sprintf("%s-%s.%d-%d.kvi", version.V4_0.String(), d.FilenameBase, fromTxN, toTxN))
 }
+
 func (d *Domain) kvExistenceIdxNewFilePathV4(fromTxN, toTxN uint64) string {
 	return filepath.Join(d.dirs.SnapDomain, fmt.Sprintf("%s-%s.%d-%d.kvei", version.V4_0.String(), d.FilenameBase, fromTxN, toTxN))
 }
+
 func (d *Domain) kvBtAccessorNewFilePathV4(fromTxN, toTxN uint64) string {
 	return filepath.Join(d.dirs.SnapDomain, fmt.Sprintf("%s-%s.%d-%d.bt", version.V4_0.String(), d.FilenameBase, fromTxN, toTxN))
 }
@@ -498,23 +501,29 @@ func (d *Domain) domainRetireDestPaths(step kv.Step) (kvPath string, fromTxN uin
 	}
 	return d.kvNewFilePath(step, step+1), uint64(step) * d.stepSize, false
 }
+
 func (d *Domain) retireSubsumedV4Items(step kv.Step) []*FilesItem {
 	stepStart := uint64(step) * d.stepSize
 	stepEnd := uint64(step+1) * d.stepSize
 	return d.retireSubsumedV4ItemsInRange(stepStart, stepEnd)
 }
+
 func (d *Domain) retireSubsumedV4ItemsInRange(rangeStart, rangeEnd uint64) []*FilesItem {
 	return RetireSubsumedV4ItemsInRange(d.dirtyFiles, d.stepSize, d.FilenameBase, d.logger, rangeStart, rangeEnd)
 }
+
 func (d *Domain) kvFileNameMaskForItem(item *FilesItem) string {
 	return FileNameMaskForItem(item, d.stepSize, d.FilenameBase, "kv")
 }
+
 func (d *Domain) kviAccessorFileNameMaskForItem(item *FilesItem) string {
 	return FileNameMaskForItem(item, d.stepSize, d.FilenameBase, "kvi")
 }
+
 func (d *Domain) kvBtAccessorFileNameMaskForItem(item *FilesItem) string {
 	return FileNameMaskForItem(item, d.stepSize, d.FilenameBase, "bt")
 }
+
 func (d *Domain) kvExistenceIdxFileNameMaskForItem(item *FilesItem) string {
 	return FileNameMaskForItem(item, d.stepSize, d.FilenameBase, "kvei")
 }
@@ -1389,9 +1398,6 @@ func (d *Domain) buildFileRange(ctx context.Context, stepFrom, stepTo kv.Step, c
 
 	if d.Accessors.Has(statecfg.AccessorBTree) {
 		bt, err = btindex.OpenBtreeIndexWithDecompressor(accessorPaths.bt, d.dataReader(valuesDecomp))
-		btPath := d.kvBtAccessorNewFilePathIn(dstDir, stepFrom, stepTo)
-		kveiPath := d.kvExistenceIdxNewFilePathIn(dstDir, stepFrom, stepTo)
-		bt, err = d.buildBtIndex(btPath, kveiPath, d.dataReader(valuesDecomp), *d.salt.Load(), ps)
 		if err != nil {
 			return StaticFiles{}, fmt.Errorf("open %s .bt idx: %w", d.FilenameBase, err)
 		}
@@ -1515,9 +1521,6 @@ func (d *Domain) buildFiles(ctx context.Context, step kv.Step, collation Collati
 
 	if d.Accessors.Has(statecfg.AccessorBTree) {
 		bt, err = btindex.OpenBtreeIndexWithDecompressor(accessorPaths.bt, d.dataReader(valuesDecomp))
-		btPath := d.kvBtAccessorNewFilePath(step, step+1)
-		kveiPath := d.kvExistenceIdxNewFilePath(step, step+1)
-		bt, err = d.buildBtIndex(btPath, kveiPath, d.dataReader(valuesDecomp), *d.salt.Load(), ps)
 		if err != nil {
 			return StaticFiles{}, fmt.Errorf("open %s .bt idx: %w", d.FilenameBase, err)
 		}

@@ -1597,7 +1597,6 @@ func TestEngineServer_AdminUnwindShortCircuitsToSyncing(t *testing.T) {
 		require.Equal(t, engine_types.SyncingStatus, ps.Status,
 			"HandleNewPayload must short-circuit to SYNCING while admin unwind holds the DB tx")
 	})
-
 }
 
 // TestForkchoiceUpdatedV2ValidatesAttributesWhenSyncing pins the engine-api spec

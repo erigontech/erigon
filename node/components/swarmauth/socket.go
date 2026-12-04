@@ -312,18 +312,18 @@ func (s *Socket) handshake(ctx context.Context, conn *quic.Conn, dialing bool) (
 	}
 	defer stream.Close()
 	if deadline, ok := ctx.Deadline(); ok {
-		if err := stream.SetDeadline(deadline); err != nil {
-			return nil, err
+		if setDeadlineErr := stream.SetDeadline(deadline); setDeadlineErr != nil {
+			return nil, setDeadlineErr
 		}
 	}
 
 	if dialing {
-		if err := writeFrame(stream, ours); err != nil {
-			return nil, fmt.Errorf("swarm handshake: sending hello: %w", err)
+		if writeFrameErr := writeFrame(stream, ours); writeFrameErr != nil {
+			return nil, fmt.Errorf("swarm handshake: sending hello: %w", writeFrameErr)
 		}
-		theirs, err := readFrame(stream)
-		if err != nil {
-			return nil, fmt.Errorf("swarm handshake: %w", err)
+		theirs, readErr := readFrame(stream)
+		if readErr != nil {
+			return nil, fmt.Errorf("swarm handshake: %w", readErr)
 		}
 		return s.cfg.Gate.Admit(theirs, exporter, s.cfg.Now())
 	}

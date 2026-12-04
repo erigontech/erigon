@@ -152,6 +152,7 @@ func (ii *InvertedIndex) efNewFilePath(fromStep, toStep kv.Step) string {
 func (ii *InvertedIndex) efNewFilePathV4(fromTxN, toTxN uint64) string {
 	return filepath.Join(ii.dirs.SnapIdx, fmt.Sprintf("%s-%s.%d-%d.ef", version.V4_0.String(), ii.FilenameBase, fromTxN, toTxN))
 }
+
 func (ii *InvertedIndex) efAccessorNewFilePathV4(fromTxN, toTxN uint64) string {
 	return filepath.Join(ii.dirs.SnapAccessors, fmt.Sprintf("%s-%s.%d-%d.efi", version.V4_0.String(), ii.FilenameBase, fromTxN, toTxN))
 }
@@ -161,6 +162,7 @@ func (ii *InvertedIndex) efAccessorNewFilePathV4(fromTxN, toTxN uint64) string {
 func (ii *InvertedIndex) v4FilesForStep(step kv.Step) []string {
 	return ii.dirtyFiles.V4FilesForStep(ii.stepSize, step)
 }
+
 func (ii *InvertedIndex) retireSubsumedV4ItemsInRange(rangeStart, rangeEnd uint64) []*FilesItem {
 	return RetireSubsumedV4ItemsInRange(ii.dirtyFiles, ii.stepSize, ii.FilenameBase, ii.logger, rangeStart, rangeEnd)
 }
@@ -189,6 +191,7 @@ func (ii *InvertedIndex) efAccessorFileNameMask(fromStep, toStep kv.Step) string
 func (ii *InvertedIndex) efFileNameMaskForItem(item *FilesItem) string {
 	return FileNameMaskForItem(item, ii.stepSize, ii.FilenameBase, "ef")
 }
+
 func (ii *InvertedIndex) efAccessorFileNameMaskForItem(item *FilesItem) string {
 	return FileNameMaskForItem(item, ii.stepSize, ii.FilenameBase, "efi")
 }

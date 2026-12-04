@@ -22,13 +22,14 @@ import (
 	"crypto/ecdsa"
 	"errors"
 	"fmt"
-	"github.com/erigontech/erigon/execution/cache"
 	"math/big"
 	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/erigontech/erigon/execution/cache"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/cenkalti/backoff/v4"
@@ -480,32 +481,31 @@ func WithExecutionPathReporter(report func(ethconfig.BlockExecutionPath)) Option
 }
 
 type options struct {
-	stepSize                      *uint64
-	e2RetireStep                  *uint64
-	experimentalBAL               bool
-	genesis                       *types.Genesis
-	chainConfig                   *chain.Config
-	key                           *ecdsa.PrivateKey
-	engine                        rules.Engine
-	pruneMode                     *prune.Mode
-	withTxPool                    bool
-	enableDomains                 []kv.Domain
-	fcuBackgroundPrune            bool
-	adminUnwindWired              bool
-	parallelStateFlushing         bool
-	alwaysGenerateChangesets      *bool
-	maxReorgDepth                 *uint64
-	slowBlockThreshold            *time.Duration
-	sentryProtocol                uint
-	stateTransitionObserver       execmodule.StateTransitionObserver
-	skipAmsterdamBuilderContracts bool
-	executionPathReporter         func(ethconfig.BlockExecutionPath)
-	loopBlockLimit                uint
-	batchSize                     datasize.ByteSize
-	execWorkerCount               int
-	skipSystemContracts           bool
-	wrapBlockReader               func(dbservices.FullBlockReader) dbservices.FullBlockReader
-	wrapExecModuleDB              func(kv.TemporalRwDB) kv.TemporalRwDB
+	stepSize                 *uint64
+	e2RetireStep             *uint64
+	experimentalBAL          bool
+	genesis                  *types.Genesis
+	chainConfig              *chain.Config
+	key                      *ecdsa.PrivateKey
+	engine                   rules.Engine
+	pruneMode                *prune.Mode
+	withTxPool               bool
+	enableDomains            []kv.Domain
+	fcuBackgroundPrune       bool
+	adminUnwindWired         bool
+	parallelStateFlushing    bool
+	alwaysGenerateChangesets *bool
+	maxReorgDepth            *uint64
+	slowBlockThreshold       *time.Duration
+	sentryProtocol           uint
+	stateTransitionObserver  execmodule.StateTransitionObserver
+	executionPathReporter    func(ethconfig.BlockExecutionPath)
+	loopBlockLimit           uint
+	batchSize                datasize.ByteSize
+	execWorkerCount          int
+	skipSystemContracts      bool
+	wrapBlockReader          func(dbservices.FullBlockReader) dbservices.FullBlockReader
+	wrapExecModuleDB         func(kv.TemporalRwDB) kv.TemporalRwDB
 }
 
 func applyOptions(opts []Option) options {

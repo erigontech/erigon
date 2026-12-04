@@ -711,7 +711,9 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 		}
 		e.readAheader.AddHeaderAndBody(ctx, e.db, overlay, header, body)
 		currentBlockNumber, err = readCurrentBlockNumber(overlay)
-		currentBlockNumber = rawdb.ReadCurrentBlockNumber(overlay)
+		if err != nil {
+			return ValidationResult{}, err
+		}
 		payloadExecuted, err = alreadyExecuted(overlay)
 		if err != nil {
 			return ValidationResult{}, err
@@ -728,7 +730,9 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 			}
 			e.readAheader.AddHeaderAndBody(ctx, e.db, tx, header, body)
 			currentBlockNumber, err = readCurrentBlockNumber(tx)
-			currentBlockNumber = rawdb.ReadCurrentBlockNumber(tx)
+			if err != nil {
+				return err
+			}
 			payloadExecuted, err = alreadyExecuted(tx)
 			return err
 		}); err != nil {
@@ -792,6 +796,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	// Do not defer doms.Close(): ValidatePayload takes ownership and either keeps
 	// it as forkValidator.sharedDom for later phases to close or closes it itself,
 	// so we Close explicitly only on the early-return error paths below.
+	doms.SetInMemHistoryReads(inMemHistoryReads)
 	if err := doms.InitBlockOverlay(roTx); err != nil {
 		doms.Close()
 		return ValidationResult{}, fmt.Errorf("ValidateChain: init block overlay: %w", err)
@@ -1177,9 +1182,6 @@ func (e *ExecModule) Start(ctx context.Context, hook *stageloop.Hook) {
 
 	e.frozenBlocks.begin()
 	defer e.frozenBlocks.end()
-
-	if err := e.pipelineExecutor.ProcessFrozenBlocks(ctx, hook, e.onlySnapDownloadOnStart); err != nil {
-	}
 
 	if err := e.processFrozenBlocks(ctx, hook); err != nil {
 		if !isRoutineInitialSyncStop(err) {

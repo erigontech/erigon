@@ -58,7 +58,6 @@ import (
 	"github.com/erigontech/erigon/db/state/kvmetrics"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
-	cbranch "github.com/erigontech/erigon/execution/commitment/v2/branch"
 	"github.com/erigontech/erigon/node/components/storage/views"
 )
 
@@ -122,7 +121,7 @@ type Aggregator struct {
 	// pollute the visibility set against the pre-unwind boundary file.
 	unwindInProgress atomic.Bool
 
-	//warmupWorking          atomic.Bool
+	// warmupWorking          atomic.Bool
 	ctx       context.Context
 	ctxCancel context.CancelFunc
 
@@ -2867,7 +2866,8 @@ func (a *Aggregator) subsumedV4ItemsFromMergeLocked(in *MergeResult) []*FilesIte
 	}
 	retireSubsumedV4In := func(entity interface {
 		retireSubsumedV4ItemsInRange(uint64, uint64) []*FilesItem
-	}, merged *FilesItem) []*FilesItem {
+	}, merged *FilesItem,
+	) []*FilesItem {
 		if entity == nil || merged == nil ||
 			merged.startTxNum%stepSize != 0 || merged.endTxNum%stepSize != 0 {
 			return nil
@@ -3757,7 +3757,7 @@ func (at *AggregatorRoTx) DebugGetLatestFromFilesUpToStep(domain kv.Domain, k []
 				break
 			}
 		}
-		v, err = at.replaceShortenedKeysInBranch(k, cbranch.BranchData(v), fileStartTxNum, fileEndTxNum)
+		v, err = at.replaceShortenedKeysInBranch(k, branch.BranchData(v), fileStartTxNum, fileEndTxNum)
 	}
 	return
 }

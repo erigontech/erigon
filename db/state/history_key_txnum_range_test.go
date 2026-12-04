@@ -19,9 +19,10 @@ package state
 import (
 	"encoding/binary"
 	"fmt"
-	"github.com/erigontech/erigon/common/log/v3"
 	"math/rand"
 	"testing"
+
+	"github.com/erigontech/erigon/common/log/v3"
 
 	"github.com/stretchr/testify/require"
 

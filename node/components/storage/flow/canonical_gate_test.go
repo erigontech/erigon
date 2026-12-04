@@ -30,7 +30,8 @@ import (
 // captureRequests subscribes to DownloadRequested and returns a snapshot func + a mu-protected slice.
 func captureRequests(t *testing.T, bus interface {
 	Subscribe(any) error
-}) (getAll func() []string) {
+},
+) (getAll func() []string) {
 	t.Helper()
 	var mu sync.Mutex
 	var events []string

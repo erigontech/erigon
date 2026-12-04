@@ -144,5 +144,5 @@ func TestFrozenBlocksDoesNotPanicOnACancelledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	c := ChainReaderWriterEth1{executionModule: frozenBlocksStub{err: context.Canceled}}
-	require.NotPanics(t, func() { c.FrozenBlocks(ctx) })
+	require.NotPanics(t, func() { _, _, _ = c.FrozenBlocks(ctx) })
 }

@@ -97,7 +97,7 @@ type Unwinder interface {
 
 // Reference rules.EngineReader to keep the import used until / unless we
 // add an interface method that needs it. UnwindArgs.Engine is typed by it.
-var _ rules.EngineReader = (rules.EngineReader)(nil)
+var _ rules.EngineReader = rules.EngineReader(nil)
 
 // UnwindArgs carries the inputs SetHead supplies to the Unwinder.
 // Mirrors storage.UnwindOpts shape; the adapter at the wiring point

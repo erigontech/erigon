@@ -18,8 +18,9 @@ package downloader
 
 import (
 	"encoding/hex"
-	"github.com/holiman/uint256"
 	"testing"
+
+	"github.com/holiman/uint256"
 
 	"github.com/stretchr/testify/require"
 

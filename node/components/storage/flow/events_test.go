@@ -58,8 +58,6 @@ func TestInitialStateReadyChannel(t *testing.T) {
 	default:
 		t.Fatal("channel reopened (impossible) — close-once semantics broken")
 	}
-
-	require.True(t, true) // sanity
 }
 
 // TestInitialValidationCompleteChannel verifies the channel adapter

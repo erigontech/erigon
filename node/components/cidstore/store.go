@@ -28,6 +28,8 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/erigontech/erigon/common/dir"
+
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
 )
@@ -112,7 +114,7 @@ func (s *Store) write(id cid.Cid, body []byte) error {
 	if err != nil {
 		return fmt.Errorf("cidstore: %w", err)
 	}
-	defer os.Remove(tmp.Name())
+	defer func() { _ = dir.RemoveFile(tmp.Name()) }()
 	if _, err := tmp.Write(body); err != nil {
 		tmp.Close()
 		return fmt.Errorf("cidstore: %w", err)

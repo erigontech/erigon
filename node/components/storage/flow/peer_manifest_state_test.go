@@ -38,8 +38,10 @@ func TestOrchestrator_PeerManifestState_RecordsOnReceive(t *testing.T) {
 	t.Cleanup(func() { _ = o.Close() })
 
 	entries := []*snapshot.FileEntry{
-		{Domain: snapshot.DomainCommitment, FromStep: 310, ToStep: 311,
-			Name: "v2.2-commitment.310-311.kv", Kind: snapshot.KindKV},
+		{
+			Domain: snapshot.DomainCommitment, FromStep: 310, ToStep: 311,
+			Name: "v2.2-commitment.310-311.kv", Kind: snapshot.KindKV,
+		},
 	}
 	bus.Publish(PeerManifestReceived{
 		PeerID:  "peer-A",
@@ -66,8 +68,10 @@ func TestOrchestrator_PeerManifestState_ReplacesOnSecondReceive(t *testing.T) {
 	t.Cleanup(func() { _ = o.Close() })
 
 	first := []*snapshot.FileEntry{
-		{Domain: snapshot.DomainCommitment, FromStep: 310, ToStep: 311,
-			Name: "v2.2-commitment.310-311.kv", Kind: snapshot.KindKV},
+		{
+			Domain: snapshot.DomainCommitment, FromStep: 310, ToStep: 311,
+			Name: "v2.2-commitment.310-311.kv", Kind: snapshot.KindKV,
+		},
 	}
 	bus.Publish(PeerManifestReceived{
 		PeerID:  "peer-A",
@@ -76,8 +80,10 @@ func TestOrchestrator_PeerManifestState_ReplacesOnSecondReceive(t *testing.T) {
 	waitUntil(t, func() bool { return o.PeerManifestFiles("peer-A") != nil }, 2*time.Second, "first recorded")
 
 	second := []*snapshot.FileEntry{
-		{Domain: snapshot.DomainCommitment, FromStep: 310, ToStep: 312,
-			Name: "v2.2-commitment.310-312.kv", Kind: snapshot.KindKV},
+		{
+			Domain: snapshot.DomainCommitment, FromStep: 310, ToStep: 312,
+			Name: "v2.2-commitment.310-312.kv", Kind: snapshot.KindKV,
+		},
 	}
 	bus.Publish(PeerManifestReceived{
 		PeerID:  "peer-A",
@@ -105,8 +111,10 @@ func TestOrchestrator_PeerManifestState_ClearedOnPeerDeparted(t *testing.T) {
 	t.Cleanup(func() { _ = o.Close() })
 
 	entries := []*snapshot.FileEntry{
-		{Domain: snapshot.DomainCommitment, FromStep: 310, ToStep: 311,
-			Name: "v2.2-commitment.310-311.kv", Kind: snapshot.KindKV},
+		{
+			Domain: snapshot.DomainCommitment, FromStep: 310, ToStep: 311,
+			Name: "v2.2-commitment.310-311.kv", Kind: snapshot.KindKV,
+		},
 	}
 	bus.Publish(PeerManifestReceived{
 		PeerID:  "peer-A",
@@ -133,8 +141,10 @@ func TestOrchestrator_PeerManifestState_MultiKindManifestFullyCaptured(t *testin
 	bus.Publish(PeerManifestReceived{
 		PeerID: "peer-A",
 		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
-			snapshot.DomainAccounts: {{Domain: snapshot.DomainAccounts, FromStep: 0, ToStep: 256,
-				Name: "v1.0-accounts.0-256.kv", Kind: snapshot.KindKV}},
+			snapshot.DomainAccounts: {{
+				Domain: snapshot.DomainAccounts, FromStep: 0, ToStep: 256,
+				Name: "v1.0-accounts.0-256.kv", Kind: snapshot.KindKV,
+			}},
 		},
 		Blocks: []*snapshot.FileEntry{
 			{FromStep: 0, ToStep: 500, Name: "v1.0-000000-000500-headers.seg"},
@@ -203,8 +213,10 @@ func TestOrchestrator_PeerManifestState_UntrustedPeerNotCaptured(t *testing.T) {
 	bus.Publish(PeerManifestReceived{
 		PeerID: "peer-hostile",
 		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
-			snapshot.DomainCommitment: {{Domain: snapshot.DomainCommitment, FromStep: 310, ToStep: 311,
-				Name: "v2.2-commitment.310-311.kv", Kind: snapshot.KindKV}},
+			snapshot.DomainCommitment: {{
+				Domain: snapshot.DomainCommitment, FromStep: 310, ToStep: 311,
+				Name: "v2.2-commitment.310-311.kv", Kind: snapshot.KindKV,
+			}},
 		},
 	})
 	// Give the async handler a chance to run.
@@ -229,15 +241,19 @@ func TestOrchestrator_PeerManifestState_TwoPeersIsolated(t *testing.T) {
 	bus.Publish(PeerManifestReceived{
 		PeerID: "peer-A",
 		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
-			snapshot.DomainCommitment: {{Domain: snapshot.DomainCommitment, FromStep: 310, ToStep: 311,
-				Name: "v2.2-commitment.310-311.kv", Kind: snapshot.KindKV}},
+			snapshot.DomainCommitment: {{
+				Domain: snapshot.DomainCommitment, FromStep: 310, ToStep: 311,
+				Name: "v2.2-commitment.310-311.kv", Kind: snapshot.KindKV,
+			}},
 		},
 	})
 	bus.Publish(PeerManifestReceived{
 		PeerID: "peer-B",
 		Domains: map[snapshot.Domain][]*snapshot.FileEntry{
-			snapshot.DomainCommitment: {{Domain: snapshot.DomainCommitment, FromStep: 311, ToStep: 312,
-				Name: "v2.2-commitment.311-312.kv", Kind: snapshot.KindKV}},
+			snapshot.DomainCommitment: {{
+				Domain: snapshot.DomainCommitment, FromStep: 311, ToStep: 312,
+				Name: "v2.2-commitment.311-312.kv", Kind: snapshot.KindKV,
+			}},
 		},
 	})
 

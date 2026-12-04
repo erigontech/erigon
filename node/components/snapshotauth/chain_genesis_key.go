@@ -45,17 +45,17 @@ func LoadOrCreateChainGenesisKey(dir, chain string) (*ecdsa.PrivateKey, bool, er
 	_, err := os.Stat(path)
 	switch {
 	case err == nil:
-		key, err := crypto.LoadECDSA(path)
-		if err != nil {
-			return nil, false, fmt.Errorf("chain genesis key %q: %w", path, err)
+		key, loadErr := crypto.LoadECDSA(path)
+		if loadErr != nil {
+			return nil, false, fmt.Errorf("chain genesis key %q: %w", path, loadErr)
 		}
 		return key, false, nil
 	case !os.IsNotExist(err):
 		return nil, false, fmt.Errorf("chain genesis key %q: %w", path, err)
 	}
 
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, false, fmt.Errorf("chain genesis key dir %q: %w", dir, err)
+	if mkdirAllErr := os.MkdirAll(dir, 0o700); mkdirAllErr != nil {
+		return nil, false, fmt.Errorf("chain genesis key dir %q: %w", dir, mkdirAllErr)
 	}
 	key, err := crypto.GenerateKey()
 	if err != nil {

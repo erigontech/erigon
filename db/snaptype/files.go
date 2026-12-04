@@ -80,9 +80,11 @@ func IdxFileMask(from, to uint64, fType string) string {
 func FileNameV4(version Version, from, to uint64, fileType string) string {
 	return fmt.Sprintf("%s-%07d-%07d-%s", version.String(), from, to, fileType)
 }
+
 func SegmentFileNameV4(version Version, from, to uint64, t Enum) string {
 	return FileNameV4(version, from, to, t.String()) + ".seg"
 }
+
 func IdxFileNameV4(version Version, from, to uint64, fType string) string {
 	return FileNameV4(version, from, to, fType) + ".idx"
 }

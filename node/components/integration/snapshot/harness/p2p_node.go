@@ -718,8 +718,8 @@ func newP2PNodeAtWithSwarm(t *testing.T, baseDir string, logger log.Logger, mode
 	statusData, err := sp.StatusDataProvider.GetStatusData(ctx)
 	require.NoError(t, err)
 	for _, srv := range sp.Servers {
-		_, err := srv.SetStatus(ctx, statusData)
-		require.NoError(t, err)
+		_, setStatusErr := srv.SetStatus(ctx, statusData)
+		require.NoError(t, setStatusErr)
 	}
 
 	// Enable peer-event auto-wire now that the servers are live.

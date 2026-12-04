@@ -18,7 +18,6 @@ package snapshot
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -48,7 +47,7 @@ func TestWaitForReady_NotDeclaredReturnsErrNotFound(t *testing.T) {
 
 	err := inv.WaitForReady(ctx, "missing.kv", false)
 	require.Error(t, err)
-	require.True(t, errors.Is(err, ErrNotFound))
+	require.ErrorIs(t, err, ErrNotFound)
 }
 
 func TestWaitForReady_PendingResolvesOnMarkLocal(t *testing.T) {
@@ -86,7 +85,7 @@ func TestWaitForReady_CtxExpiresReturnsErrPending(t *testing.T) {
 	elapsed := time.Since(start)
 
 	require.Error(t, err)
-	require.True(t, errors.Is(err, views.ErrPending))
+	require.ErrorIs(t, err, views.ErrPending)
 	require.GreaterOrEqual(t, elapsed, 50*time.Millisecond)
 }
 
@@ -103,7 +102,7 @@ func TestWaitForReady_RequireAdvertisableGatesOnPromotion(t *testing.T) {
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 60*time.Millisecond)
 	defer cancel2()
 	err := inv.WaitForReady(ctx2, "a.kv", true)
-	require.True(t, errors.Is(err, views.ErrPending),
+	require.ErrorIs(t, err, views.ErrPending,
 		"requireAdvertisable=true must wait for the flag")
 
 	// Promote, expect resolution.
@@ -134,7 +133,7 @@ func TestWaitForReady_UndeclaredDuringWaitContinuesUntilCtx(t *testing.T) {
 
 	// Per the contract, mid-wait removal does NOT short-circuit to ErrNotFound;
 	// we wait until ctx decides.
-	require.True(t, errors.Is(err, views.ErrPending),
+	require.ErrorIs(t, err, views.ErrPending,
 		"undeclared mid-wait must continue until ctx; got %v", err)
 	require.GreaterOrEqual(t, elapsed, 70*time.Millisecond)
 }

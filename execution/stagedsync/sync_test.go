@@ -915,7 +915,7 @@ func TestRunStage_InvalidBlockUnmasksExhausted(t *testing.T) {
 	more, err := state.Run(nil, tx, true, false)
 	assert.False(t, more, "hasMore must be false when invalid-block is present, even if exhausted is also present")
 	require.Error(t, err)
-	assert.True(t, errors.Is(err, rules.ErrInvalidBlock), "invalid-block must propagate: %v", err)
+	assert.ErrorIs(t, err, rules.ErrInvalidBlock, "invalid-block must propagate: %v", err)
 }
 
 func TestLastMoreStage_ResetsAcrossRuns(t *testing.T) {

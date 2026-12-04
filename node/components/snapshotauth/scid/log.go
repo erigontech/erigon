@@ -142,8 +142,8 @@ func VerifyLog(entries []map[string]any) (*State, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := requireAcceptedKeys(prevKeys); err != nil {
-		return nil, fmt.Errorf("log genesis: %w", err)
+	if requireAcceptedKeysErr := requireAcceptedKeys(prevKeys); requireAcceptedKeysErr != nil {
+		return nil, fmt.Errorf("log genesis: %w", requireAcceptedKeysErr)
 	}
 	prevNext, err := nextKeyHashesOf(genesis)
 	if err != nil {
@@ -162,11 +162,11 @@ func VerifyLog(entries []map[string]any) (*State, error) {
 		if err != nil {
 			return nil, fmt.Errorf("log entry %d: %w", pos, err)
 		}
-		if err := requireAcceptedKeys(keys); err != nil {
-			return nil, fmt.Errorf("log entry %d: %w", pos, err)
+		if requireAcceptedKeysErr := requireAcceptedKeys(keys); requireAcceptedKeysErr != nil {
+			return nil, fmt.Errorf("log entry %d: %w", pos, requireAcceptedKeysErr)
 		}
-		if err := verifyEntry(entry, prev, prevNext, pos); err != nil {
-			return nil, err
+		if verifyEntryErr := verifyEntry(entry, prev, prevNext, pos); verifyEntryErr != nil {
+			return nil, verifyEntryErr
 		}
 		next, err := nextKeyHashesOf(entry)
 		if err != nil {

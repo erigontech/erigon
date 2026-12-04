@@ -135,11 +135,11 @@ func (cfg *SnapshotsCfg) SetRetirementPublishers(onStart, onDone func(fromBlock,
 }
 
 // Returns a seeder client for block management, a noop implementation if no downloader is attached.
-func (me *SnapshotsCfg) getSeederClient() dbservices.SeederClient {
-	if me.snapshotDownloader == nil {
+func (cfg *SnapshotsCfg) getSeederClient() dbservices.SeederClient {
+	if cfg.snapshotDownloader == nil {
 		return dbservices.NoopSeederClient{}
 	}
-	return me.snapshotDownloader
+	return cfg.snapshotDownloader
 }
 
 func StageSnapshotsCfg(db kv.TemporalRwDB,
@@ -641,7 +641,7 @@ func DownloadAndIndexSnapshotsIfNeed(s *StageState, ctx context.Context, tx kv.R
 	return nil
 }
 
-func (me *SnapshotsCfg) advanceExecutionToSnapshot(tx kv.RwTx, commitBlock uint64) error {
+func (cfg *SnapshotsCfg) advanceExecutionToSnapshot(tx kv.RwTx, commitBlock uint64) error {
 	if commitBlock == 0 {
 		return nil
 	}
@@ -656,7 +656,7 @@ func (me *SnapshotsCfg) advanceExecutionToSnapshot(tx kv.RwTx, commitBlock uint6
 		return fmt.Errorf("advance Execution stage to snapshot commitment block: %w", err)
 	}
 	// Installing snapshot state bypasses execution and its change notifications.
-	me.notifier.Accumulator.MarkIncomplete()
+	cfg.notifier.Accumulator.MarkIncomplete()
 	return nil
 }
 

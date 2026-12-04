@@ -294,8 +294,15 @@ func TestFilterPreverifiedByPruneMode_BugZ(t *testing.T) {
 	// DeriveManifestTips's min-of-maxes gives a clean block_tip.
 	items := snapcfg.PreverifiedItems{}
 	for _, segRange := range []struct{ from, to uint64 }{
-		{0, 1000}, {1000, 5000}, {5000, 10000}, {10000, 20000}, {20000, 24000},
-		{24000, 24500}, {24500, 24900}, {24900, 25000}, {25000, 25069},
+		{0, 1000},
+		{1000, 5000},
+		{5000, 10000},
+		{10000, 20000},
+		{20000, 24000},
+		{24000, 24500},
+		{24500, 24900},
+		{24900, 25000},
+		{25000, 25069},
 	} {
 		ranges := []string{
 			fmt.Sprintf("v1.1-%06d-%06d-headers.seg", segRange.from, segRange.to),

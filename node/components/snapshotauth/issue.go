@@ -34,7 +34,8 @@ import (
 // The signer must be one the root's log currently names, which is checked
 // here rather than left for a consumer to discover.
 func IssueBundle(ctx context.Context, rootLog []map[string]any, signer scid.Signer,
-	audienceDID string, grants []GrantSpec, now time.Time) ([]byte, error) {
+	audienceDID string, grants []GrantSpec, now time.Time,
+) ([]byte, error) {
 	state, err := scid.VerifyLog(rootLog)
 	if err != nil {
 		return nil, fmt.Errorf("issue bundle: root log: %w", err)
@@ -48,9 +49,9 @@ func IssueBundle(ctx context.Context, rootLog []map[string]any, signer scid.Sign
 	}
 	delegations := make([][]byte, 0, len(grants))
 	for _, g := range grants {
-		delegation, err := MintGrant(ctx, scid.DIDPrefix+state.SCID, audienceDID, g.Command, signer, now.Add(g.Validity))
-		if err != nil {
-			return nil, err
+		delegation, mintErr := MintGrant(ctx, scid.DIDPrefix+state.SCID, audienceDID, g.Command, signer, now.Add(g.Validity))
+		if mintErr != nil {
+			return nil, mintErr
 		}
 		delegations = append(delegations, delegation)
 	}
@@ -69,7 +70,8 @@ func IssueBundle(ctx context.Context, rootLog []map[string]any, signer scid.Sign
 // have rotated more often than it has entries, so the search is bounded by
 // the log itself.
 func AuthoritySignerFor(ctx context.Context, ring scid.Keyring, state *scid.State,
-	logLen int, at time.Time) (scid.Signer, error) {
+	logLen int, at time.Time,
+) (scid.Signer, error) {
 	if state == nil {
 		return nil, fmt.Errorf("authority signer: nothing resolved to name one")
 	}
@@ -118,7 +120,8 @@ func AnchorSpelling(rootLog []map[string]any) (string, error) {
 // for the same chain get different identities, which is correct — a root is
 // who vouches, not what is vouched for.
 func MintRoot(ctx context.Context, seed []byte, chainName string, genesisHash common.Hash,
-	at time.Time) ([]map[string]any, error) {
+	at time.Time,
+) ([]map[string]any, error) {
 	ring := scid.SeedKeyring{Seed: seed}
 	authority, err := ring.At(ctx, 0)
 	if err != nil {

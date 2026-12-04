@@ -190,7 +190,8 @@ func TestTruncateStraddlerHistoryFile_EmptyResult(t *testing.T) {
 func writeMultiKeyFixture(t *testing.T, tmpDir, efPath, vPath string, baseTxN uint64, entries []struct {
 	Key    []byte
 	TxNums []uint64
-}) {
+},
+) {
 	t.Helper()
 	require := require.New(t)
 	ctx := t.Context()
