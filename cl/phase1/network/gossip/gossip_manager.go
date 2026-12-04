@@ -246,6 +246,12 @@ func (g *GossipManager) Close() error {
 	for _, topic := range g.subscriptions.AllTopics() {
 		err = errors.Join(err, g.subscriptions.Remove(topic), g.unregisterTopicValidator(topic))
 	}
+	// Releasing a validator from a pubsub that is already shutting down is not a
+	// failure to report: there is nothing left holding it. Close runs from
+	// cleanups that fire after the owning context is cancelled.
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
 	return err
 }
 
@@ -379,7 +385,20 @@ func (g *GossipManager) runPeerBans(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case ban := <-g.peerBanQueue:
-			g.runPeerBan(ban)
+			// The banner is injected and may block for as long as it likes, so
+			// the ban runs beside this loop rather than inside it: a tracked
+			// goroutine has to return when the ctx is cancelled, and shutdown
+			// must not be held hostage to someone else's ban.
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				g.runPeerBan(ban)
+			}()
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}
 }

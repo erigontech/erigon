@@ -371,7 +371,9 @@ func convertCommitmentFileV3(
 	collected := time.Now()
 
 	valuesPath := d.kvNewFilePathIn(dstDir, stepFrom, stepTo)
-	valuesComp, err := seg.NewCompressor(ctx, d.FilenameBase+".domain.convert", valuesPath, d.dirs.Tmp, d.CompressCfg, log.LvlTrace, d.logger)
+	// Staged, like the other two collation sites: buildFileRange opens the data
+	// at the staging path and publishSet renames it in beside its accessors.
+	valuesComp, err := seg.NewCompressor(ctx, d.FilenameBase+".domain.convert", stagedPath(valuesPath), d.dirs.Tmp, d.CompressCfg, log.LvlTrace, d.logger)
 	if err != nil {
 		return 0, ki, fmt.Errorf("convertCommitmentFileV3 %q: compressor: %w", file.Fullpath(), err)
 	}
