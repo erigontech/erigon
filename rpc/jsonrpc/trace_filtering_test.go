@@ -828,7 +828,7 @@ type rewardWriteFinalizeEngine struct {
 	writeData []byte
 }
 
-func (e *rewardWriteFinalizeEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.IntraBlockState,
+func (e *rewardWriteFinalizeEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chainReader protocolrules.ChainReader,
 	syscall protocolrules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
@@ -838,7 +838,7 @@ func (e *rewardWriteFinalizeEngine) Finalize(config *chain.Config, header *types
 	return e.Engine.Finalize(config, header, ibs, uncles, receipts, withdrawals, chainReader, syscall, skipReceiptsEval, logger)
 }
 
-func (e *rewardWriteFinalizeEngine) FinalizeAndAssemble(config *chain.Config, header *types.Header, ibs *state.IntraBlockState,
+func (e *rewardWriteFinalizeEngine) FinalizeAndAssemble(config *chain.Config, header *types.Header, ibs *state.TransactionState,
 	txs types.Transactions, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
 	chainReader protocolrules.ChainReader, syscall protocolrules.SystemCall, call protocolrules.Call, logger log.Logger,
 ) (*types.Block, types.FlatRequests, error) {

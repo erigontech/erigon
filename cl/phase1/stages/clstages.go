@@ -437,6 +437,9 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					}
 
 					if err := SpawnStageHistoryDownload(StageHistoryReconstruction(downloader, cfg.antiquary, cfg.sn, cfg.indiciesDB, cfg.executionClient, cfg.beaconCfg, cfg.caplinConfig, false, startingRoot, startingSlot, cfg.dirs.Tmp, 600*time.Millisecond, cfg.blockCollector, cfg.blockReader, cfg.blobStore, logger, cfg.forkChoice, cfg.blobDownloader), ctx, logger); err != nil {
+						if sleepErr := common.Sleep(ctx, time.Second); sleepErr != nil {
+							return errors.Join(err, sleepErr)
+						}
 						return err
 					}
 					cfg.hasDownloaded = true

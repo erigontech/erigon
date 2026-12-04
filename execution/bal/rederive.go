@@ -53,7 +53,7 @@ func RederiveBlockAccessList(
 	txns types.Transactions,
 	uncles []*types.Header,
 	withdrawals types.Withdrawals,
-	ibs *state.IntraBlockState,
+	ibs *state.TransactionState,
 	logger log.Logger,
 ) (*state.VersionedIO, error) {
 	blockNum := header.Number.Uint64()

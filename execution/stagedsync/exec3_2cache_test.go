@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/notifications"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
@@ -277,6 +278,19 @@ func TestNotifyAccumulatorUsesFinalAccount(t *testing.T) {
 	require.Equal(t, uint64(200), got.Balance.Uint64())
 	require.Equal(t, codeHash, got.CodeHash)
 	require.Equal(t, uint64(1), got.Incarnation)
+}
+
+func TestNotifyAccumulatorReportsAbsentAccount(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xacc0"))
+	// A deleted balance is sufficient to remove the account from the domain.
+	// Without a self-destruct entry, the notification must come from the final account lookup.
+	removal := newWS().emptyRemoval(addr, state.Version{}).build()
+	balanceDeletion := removal.Filter(func(w state.WriteHeader) bool { return w.Path == state.BalancePath })
+	seed := accounts.Account{Balance: *uint256.NewInt(1)}
+	accumulator := notifyAccumulatorFromAppliedWrites(t, addr, seed, balanceDeletion)
+	require.Equal(t, []notifications.AccountChange{
+		{Address: addr.Value(), Action: notifications.ActionRemove},
+	}, accumulator.Changes()[0].Changes)
 }
 
 func TestNotifyAccumulatorMergesBalanceAndStorageAtFinalIncarnation(t *testing.T) {
