@@ -957,6 +957,114 @@ func TestSimulateV1BaseFeeOverrideDoesNotFundBurntContract(t *testing.T) {
 	assert.Equal(t, "0x0000000000000000000000000000000000000000000000000000000000000000", calls[1].ReturnData)
 }
 
+// Without validation BLOBBASEFEE reads 0 unless the block overrides it; with
+// validation it reads the EIP-4844 blob base fee.
+func TestSimulateV1BlobBaseFee(t *testing.T) {
+	m, _, bankAddr := fundedBankGenesis(t, chain.AllProtocolChanges)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+	contractAddr := common.HexToAddress("0x00000000000000000000000000000000deadbeef")
+	blobBaseFeeCode := hexutil.Bytes(runtimeReturningOpcode(opBlobbasefee))
+	gas := hexutil.Uint64(100_000)
+	feeCap := (*hexutil.U256)(uint256.NewInt(100_000_000_000))
+
+	for _, tc := range []struct {
+		name        string
+		validation  bool
+		blobBaseFee *hexutil.U256
+		want        uint64
+	}{
+		{name: "no validation", want: 0},
+		{name: "no validation with override", blobBaseFee: (*hexutil.U256)(uint256.NewInt(2)), want: 2},
+		{name: "validation", validation: true, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := api.SimulateV1(context.Background(), SimulationRequest{
+				BlockStateCalls: []SimulatedBlock{{
+					BlockOverrides: &ethapi.BlockOverrides{BlobBaseFee: tc.blobBaseFee},
+					StateOverrides: &ethapi.StateOverrides{
+						accounts.InternAddress(contractAddr): {Code: &blobBaseFeeCode},
+					},
+					Calls: []ethapi.CallArgs{{From: &bankAddr, To: &contractAddr, Gas: &gas, MaxFeePerGas: feeCap}},
+				}},
+				Validation: tc.validation,
+			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			require.NoError(t, err)
+			require.Len(t, result, 1)
+
+			calls := result[0].Calls
+			require.Len(t, calls, 1)
+			require.Nil(t, calls[0].Error)
+			assert.Equal(t, fmt.Sprintf("0x%064x", tc.want), calls[0].ReturnData)
+		})
+	}
+}
+
+// The system calls of a simulated block read the BLOBBASEFEE its calls read.
+func TestSimulateV1BlobBaseFeeInSystemCall(t *testing.T) {
+	m, _, bankAddr := fundedBankGenesis(t, chain.AllProtocolChanges)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+	beaconRoots := common.HexToAddress("0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02")
+	systemAddr := common.HexToAddress("0xfffffffffffffffffffffffffffffffffffffffe")
+	// CALLER == system ? SSTORE(0, BLOBBASEFEE) : return SLOAD(0)
+	code := append([]byte{0x33, 0x73}, systemAddr[:]...)
+	code = append(code, 0x14, 0x60, 0x00, 0x57)                                           // EQ, PUSH1 dest, JUMPI
+	code = append(code, 0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3) // return SLOAD(0)
+	code[len(systemAddr)+4] = byte(len(code))
+	code = append(code, 0x5b, 0x4a, 0x60, 0x00, 0x55, 0x00) // JUMPDEST, SSTORE(0, BLOBBASEFEE), STOP
+	codeBytes := hexutil.Bytes(code)
+	gas := hexutil.Uint64(100_000)
+
+	result, err := api.SimulateV1(context.Background(), SimulationRequest{
+		BlockStateCalls: []SimulatedBlock{{
+			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(beaconRoots): {Code: &codeBytes}},
+			Calls:          []ethapi.CallArgs{{From: &bankAddr, To: &beaconRoots, Gas: &gas}},
+		}},
+	}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	require.Len(t, result[0].Calls, 1)
+	require.Nil(t, result[0].Calls[0].Error)
+	assert.Equal(t, fmt.Sprintf("0x%064x", 0), result[0].Calls[0].ReturnData)
+}
+
+// Without validation a blob call pays no blob fee: the sender's balance is unchanged.
+func TestSimulateV1BlobFeeNotChargedWithoutValidation(t *testing.T) {
+	m, _, bankAddr := fundedBankGenesis(t, chain.AllProtocolChanges)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+	sender := common.HexToAddress("0x000000000000000000000000000000000000aaaa")
+	to := common.HexToAddress("0x000000000000000000000000000000000000cccc")
+	probe := common.HexToAddress("0x000000000000000000000000000000000000bbbb")
+	// return BALANCE(sender)
+	probeCode := append([]byte{0x73}, sender[:]...)
+	probeCode = append(probeCode, 0x31, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3)
+	probeBytes := hexutil.Bytes(probeCode)
+	balance := (*hexutil.U256)(uint256.NewInt(1_000_000_000_000_000_000))
+	gas := hexutil.Uint64(100_000)
+
+	result, err := api.SimulateV1(context.Background(), SimulationRequest{
+		BlockStateCalls: []SimulatedBlock{{
+			StateOverrides: &ethapi.StateOverrides{
+				accounts.InternAddress(sender): {Balance: &balance},
+				accounts.InternAddress(probe):  {Code: &probeBytes},
+			},
+			Calls: []ethapi.CallArgs{
+				{From: &sender, To: &to, Gas: &gas, MaxFeePerBlobGas: (*hexutil.U256)(uint256.NewInt(10)), BlobVersionedHashes: []common.Hash{{0x01}}},
+				{From: &bankAddr, To: &probe, Gas: &gas},
+			},
+		}},
+	}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	calls := result[0].Calls
+	require.Len(t, calls, 2)
+	require.Nil(t, calls[0].Error)
+	require.Nil(t, calls[1].Error)
+	assert.Equal(t, fmt.Sprintf("0x%064x", (*uint256.Int)(balance).Uint64()), calls[1].ReturnData)
+}
+
 func TestSimulateV1TraceTransfersWithEIP7708(t *testing.T) {
 	m, _, bankAddr := fundedBankGenesis(t, chain.AllProtocolChanges)
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
