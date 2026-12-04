@@ -42,15 +42,24 @@ func ReadGenesisFile(path string) (*types.Genesis, error) {
 		return nil, fmt.Errorf("invalid genesis file %s: missing 'config.chainId'", path)
 	}
 
-	// chain.Config has no 'bor' field, so a Polygon genesis would otherwise
-	// initialise with its consensus settings silently dropped.
+	// chain.Config has no 'bor' or 'rollupX' field, so a Polygon or an
+	// eez-rollupX genesis would otherwise initialise with its consensus
+	// settings silently dropped.
 	var probe struct {
 		Config struct {
-			Bor json.RawMessage `json:"bor"`
+			Bor     json.RawMessage `json:"bor"`
+			RollupX json.RawMessage `json:"rollupX"`
 		} `json:"config"`
 	}
-	if err := json.Unmarshal(raw, &probe); err == nil && len(probe.Config.Bor) > 0 && string(probe.Config.Bor) != "null" {
-		return nil, fmt.Errorf("%s carries a 'bor' config: Polygon is not supported, see https://github.com/0xPolygon/erigon", path)
+	if err := json.Unmarshal(raw, &probe); err == nil {
+		switch {
+		case present(probe.Config.Bor):
+			return nil, fmt.Errorf("%s carries a 'bor' config: Polygon is not supported, see https://github.com/0xPolygon/erigon", path)
+		case present(probe.Config.RollupX):
+			return nil, fmt.Errorf("%s carries an eez-rollupX 'rollupX' config: eez-rollupX networks run from their --chain name", path)
+		}
 	}
 	return genesis, nil
 }
+
+func present(member json.RawMessage) bool { return len(member) > 0 && string(member) != "null" }
