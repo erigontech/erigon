@@ -119,6 +119,7 @@ func newAttesterDutiesFixture(t *testing.T, version clparams.StateVersion) *atte
 	manager, ok := syncedValue.(*synced_data.SyncedDataManager)
 	require.True(t, ok)
 	require.NoError(t, manager.OnHeadStateWithBlockRoot(head, headRoot))
+	manager.OnSelectedHead(headRoot, head.Slot())
 	synced := newGatedSyncedData(manager)
 	graph, err := fork_graph.NewForkGraphDisk(head, synced, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
 	require.NoError(t, err)
@@ -409,7 +410,7 @@ func TestGetAttesterDutiesHeadSeedBounds(t *testing.T) {
 		{name: "clock_2_request_2", clockLead: 2, epochLead: 2, body: validators, code: http.StatusOK},
 		{name: "clock_2_request_3", clockLead: 2, epochLead: 3, body: validators, code: http.StatusServiceUnavailable},
 		{name: "clock_2_request_3_stall", clockLead: 2, epochLead: 3, body: validators, code: http.StatusOK, stallObserved: true},
-		{name: "clock_2_request_3_seen_newer", clockLead: 2, epochLead: 3, body: `[]`, code: http.StatusServiceUnavailable, stallObserved: true, highestSeenOffset: 1},
+		{name: "clock_2_request_3_imported_above_head", clockLead: 2, epochLead: 3, body: validators, code: http.StatusOK, stallObserved: true, highestSeenOffset: 1},
 		{name: "clock_2_request_4", clockLead: 2, epochLead: 4, body: validators, code: http.StatusBadRequest},
 		{name: "beyond_old_head_cap", clockLead: 32, epochLead: 33, body: `["0"]`, code: http.StatusServiceUnavailable},
 		// An empty list still validates the target checkpoint it would fill from.
@@ -429,6 +430,27 @@ func TestGetAttesterDutiesHeadSeedBounds(t *testing.T) {
 			require.Equal(t, tc.code, recorder.Code, recorder.Body.String())
 		})
 	}
+}
+
+func TestGetAttesterDutiesStallGateRequiresTheSelectedHead(t *testing.T) {
+	_, _, _, _, headState, h, _, syncedValue, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	manager, ok := syncedValue.(*synced_data.SyncedDataManager)
+	require.True(t, ok)
+	fcu.StallObservedVal = true
+	fcu.ResolveTargetCommitteesFn = func(solid.Checkpoint, func() bool) (forkchoice.TargetCommitteeView, error) {
+		return func(uint64, uint64) ([]uint32, uint64) { return []uint32{0}, 1 }, nil
+	}
+	headEpoch := headState.Slot() / h.beaconChainCfg.SlotsPerEpoch
+	epoch := headEpoch + 3
+	setDutiesClockEpoch(h, epoch)
+	manager.OnSelectedHead(common.Hash{0xaa}, headState.Slot())
+
+	path := "/eth/v1/validator/duties/attester/" + strconv.FormatUint(epoch, 10)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["0"]`))
+	req.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	h.mux.ServeHTTP(recorder, req)
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
 }
 
 func TestGetAttesterDutiesTargetCheckpointErrorStatus(t *testing.T) {

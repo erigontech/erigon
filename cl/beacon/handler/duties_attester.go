@@ -210,7 +210,7 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 	if err := a.syncedData.ViewHeadStateWithIdentity(func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
 		headEpoch := state.Epoch(s)
 		stallAdvance = epoch > headEpoch+s.BeaconConfig().MinSeedLookahead+1
-		if stallAdvance && !a.stallAdvanceAllowed(headSlot) {
+		if stallAdvance && !a.stallAdvanceAllowed(headRoot) {
 			return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, fmt.Errorf("attestation duties for epoch %d are not available while the head is in epoch %d", epoch, headEpoch))
 		}
 		servedHeadRoot = headRoot
@@ -254,6 +254,8 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 		if err != nil {
 			return nil, err
 		}
+		// Indices above the head's validator count cannot appear in a stalled target's committees,
+		// and dropping them lets a request of only unknown indices skip the slot walk.
 		for index := range idxSet {
 			if index < 0 || index >= servedValidatorCount {
 				delete(idxSet, index)
