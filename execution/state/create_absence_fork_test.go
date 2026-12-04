@@ -25,14 +25,14 @@ func TestCreateOverAbsenceConsumedBeforeDestructFlush(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			vm := NewVersionMap(nil)
-			ibs := NewWithVersionMap(&emptyReader{}, vm)
-			ibs.WithTxContext(0, 1)
-			ibs.SetVersion(0)
+			ts := NewWithVersionMap(&emptyReader{}, vm)
+			ts.WithTxContext(0, 1)
+			ts.SetVersion(0)
 
 			addr := getAddress(8246)
 
 			// tx1's gas probe consumes the account's absence before tx0 flushes.
-			empty, err := ibs.Empty(addr)
+			empty, err := ts.Empty(addr)
 			require.NoError(t, err)
 			require.True(t, empty)
 
@@ -52,17 +52,17 @@ func TestCreateOverAbsenceConsumedBeforeDestructFlush(t *testing.T) {
 			// absent (a doomed run may still observe reconstructed values before it
 			// re-executes).
 			if collisionCheck {
-				_, err := ibs.GetCodeHash(addr)
+				_, err := ts.GetCodeHash(addr)
 				require.NoError(t, err)
-				_, err = ibs.GetNonce(addr)
+				_, err = ts.GetNonce(addr)
 				require.NoError(t, err)
 			}
-			require.NoError(t, ibs.CreateAccount(addr, true))
+			require.NoError(t, ts.CreateAccount(addr, true))
 
-			diverged := ibs.HadInvalidRead()
+			diverged := ts.HadInvalidRead()
 			if !diverged {
 				io := NewVersionedIO(2)
-				io.RecordReads(Version{TxIndex: 1, Incarnation: 0}, ibs.Reads())
+				io.RecordReads(Version{TxIndex: 1, Incarnation: 0}, ts.Reads())
 				diverged = vm.ValidateVersion(1, io, validateEqualVersion, false, "") != VersionValid
 			}
 			require.True(t, diverged,

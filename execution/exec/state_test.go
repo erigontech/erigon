@@ -110,25 +110,25 @@ type systemCallCancellationEngine struct {
 }
 
 func (e *systemCallCancellationEngine) Initialize(_ *chain.Config, _ rules.ChainHeaderReader, header *types.Header,
-	ibs *state.TransactionState, syscall rules.SysCallCustom, _ log.Logger, _ *tracing.Hooks,
+	ts *state.TransactionState, syscall rules.SysCallCustom, _ log.Logger, _ *tracing.Hooks,
 ) error {
 	contract := accounts.InternAddress(common.HexToAddress("0xcafe"))
-	if err := ibs.CreateAccount(contract, false); err != nil {
+	if err := ts.CreateAccount(contract, false); err != nil {
 		return err
 	}
 	code := []byte{byte(vm.PUSH1), 0, byte(vm.SLOAD), byte(vm.PUSH1), 1, byte(vm.ADD), byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.STOP)}
-	if err := ibs.SetCode(contract, code, tracing.CodeChangeUnspecified); err != nil {
+	if err := ts.SetCode(contract, code, tracing.CodeChangeUnspecified); err != nil {
 		return err
 	}
 	for call := range 2 {
 		if call == e.cancelAfter {
 			e.cancel()
 		}
-		if _, err := syscall(contract, nil, ibs, header, false); err != nil {
+		if _, err := syscall(contract, nil, ts, header, false); err != nil {
 			return err
 		}
 	}
-	value, err := ibs.GetState(contract, accounts.ZeroKey)
+	value, err := ts.GetState(contract, accounts.ZeroKey)
 	e.value = value
 	return err
 }

@@ -108,10 +108,10 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	return nil
 }
 
-// replay re-runs the recorded ops against ibs: reads probe the version map
+// replay re-runs the recorded ops against ts: reads probe the version map
 // (recording dependencies) and writes model into the local writeMap. It is
 // installed as the worker execute override; the real transition never runs.
-func (t *testExecTask) replay(txTask *exec.TxTask, evm *vm.EVM, ibs *state.TransactionState) *exec.TxResult {
+func (t *testExecTask) replay(txTask *exec.TxTask, evm *vm.EVM, ts *state.TransactionState) *exec.TxResult {
 	// Sleep for 50 microsecond to simulate setup time
 	sleepWithContext(t.ctx, time.Microsecond*50) //nolint:errcheck
 
@@ -131,12 +131,12 @@ func (t *testExecTask) replay(txTask *exec.TxTask, evm *vm.EVM, ibs *state.Trans
 				continue
 			}
 
-			result := ibs.ReadVersion(k.addr, k.path, k.key, version.TxIndex)
+			result := ts.ReadVersion(k.addr, k.path, k.key, version.TxIndex)
 
 			// op[0] is always a NoncePath read; peek the versionMap value (no
 			// extra recorded read) and abort on a nonce mismatch.
 			if i == 0 {
-				if nonce, _, ok := ibs.VersionMap().ReadNonce(k.addr, version.TxIndex); ok && int(nonce) != t.nonce {
+				if nonce, _, ok := ts.VersionMap().ReadNonce(k.addr, version.TxIndex); ok && int(nonce) != t.nonce {
 					return &exec.TxResult{Err: fmt.Errorf("invalid nonce: got: %d, expected: %d", nonce, t.nonce)}
 				}
 			}
@@ -165,7 +165,7 @@ func (t *testExecTask) replay(txTask *exec.TxTask, evm *vm.EVM, ibs *state.Trans
 	// settled); the old taskVersion wrapper set it after Execute returned. Without
 	// it a bare result's Dep defaults to 0, which the self-loop reads as "depends on
 	// tx 0" and reruns forever.
-	return &exec.TxResult{Dep: ibs.DepTxIndex()}
+	return &exec.TxResult{Dep: ts.DepTxIndex()}
 }
 
 func logger(discardLogging bool) log.Logger {
@@ -610,11 +610,11 @@ func installReplay(pe *parallelExecutor, tasks []*testExecTask) {
 	for _, t := range tasks {
 		byTxIndex[t.txIndex] = t
 	}
-	replay := func(txTask *exec.TxTask, evm *vm.EVM, ibs *state.TransactionState) *exec.TxResult {
+	replay := func(txTask *exec.TxTask, evm *vm.EVM, ts *state.TransactionState) *exec.TxResult {
 		if t, ok := byTxIndex[txTask.TxIndex]; ok {
-			return t.replay(txTask, evm, ibs)
+			return t.replay(txTask, evm, ts)
 		}
-		return &exec.TxResult{Dep: ibs.DepTxIndex()}
+		return &exec.TxResult{Dep: ts.DepTxIndex()}
 	}
 	for _, w := range pe.execWorkers {
 		w.SetExecuteOverride(replay)

@@ -145,14 +145,14 @@ func TestPrevBlockLayer_NextBlockSeesPreservedBalance(t *testing.T) {
 	prevBlock := preservedSelfdestructMap(addr, 500)
 	base := layerVersionMaps(&fakeBaseReader{}, []*VersionMap{prevBlock})
 
-	ibs := NewWithVersionMap(base, NewVersionMap(nil))
-	t.Cleanup(ibs.Close)
-	ibs.WithTxContext(1, 0)
+	ts := NewWithVersionMap(base, NewVersionMap(nil))
+	t.Cleanup(ts.Close)
+	ts.WithTxContext(1, 0)
 
-	bal, err := ibs.GetBalance(addr)
+	bal, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	assert.Equal(t, uint64(500), bal.Uint64(), "next block must see the preserved balance")
-	exists, err := ibs.Exist(addr)
+	exists, err := ts.Exist(addr)
 	require.NoError(t, err)
 	assert.True(t, exists, "preserved account must exist for the next block")
 }

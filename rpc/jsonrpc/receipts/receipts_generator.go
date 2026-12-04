@@ -68,7 +68,7 @@ type Generator struct {
 }
 
 type ReceiptEnv struct {
-	ibs       *state.TransactionState
+	ts        *state.TransactionState
 	gasUsed   *protocol.GasUsed
 	gp        *protocol.GasPool
 	getHeader func(hash common.Hash, number uint64) (*types.Header, error)
@@ -195,7 +195,7 @@ func readPersistedReceipt(tx kv.TemporalTx, blockNum uint64, blockHash, txnHash 
 
 func (g *Generator) PrepareEnv(ctx context.Context, header *types.Header, cfg *chain.Config, tx kv.TemporalTx, txIndex int) (*ReceiptEnv, error) {
 	txNumsReader := g.blockReader.TxnumReader()
-	ibs, _, _, _, _, err := transactions.ComputeBlockContext(ctx, g.engine, header, cfg, g.blockReader, g.stateCache, txNumsReader, tx, txIndex)
+	ts, _, _, _, _, err := transactions.ComputeBlockContext(ctx, g.engine, header, cfg, g.blockReader, g.stateCache, txNumsReader, tx, txIndex)
 	if err != nil {
 		return nil, fmt.Errorf("ReceiptsGen: PrepareEnv: bn=%d, %w", header.Number.Uint64(), err)
 	}
@@ -211,7 +211,7 @@ func (g *Generator) PrepareEnv(ctx context.Context, header *types.Header, cfg *c
 		return h, e
 	}
 	return &ReceiptEnv{
-		ibs:       ibs,
+		ts:        ts,
 		gasUsed:   gasUsed,
 		gp:        gp,
 		getHeader: getHeader,
@@ -332,7 +332,7 @@ func (g *Generator) GetReceipt(ctx context.Context, cfg *chain.Config, tx kv.Tem
 	var genEnv *ReceiptEnv
 	defer func() {
 		if genEnv != nil {
-			genEnv.ibs.Close()
+			genEnv.ts.Close()
 		}
 	}()
 
@@ -386,9 +386,9 @@ func (g *Generator) GetReceipt(ctx context.Context, cfg *chain.Config, tx kv.Tem
 		written = &blockWrites{TemporalPutDel: sharedDomains.AsPutDel(tx), sd: sharedDomains, tx: tx, blockStart: minTxNum}
 		stateWriter = state.NewWriter(written, nil, latestTxNum)
 
-		reader := genEnv.ibs.StateReader()
-		bs := genEnv.ibs.BlockState()
-		evm = protocol.CreateEVM(cfg, protocol.GetHashFn(genEnv.header, genEnv.getHeader), g.engine, accounts.NilAddress, genEnv.ibs, genEnv.header, vm.Config{})
+		reader := genEnv.ts.StateReader()
+		bs := genEnv.ts.BlockState()
+		evm = protocol.CreateEVM(cfg, protocol.GetHashFn(genEnv.header, genEnv.getHeader), g.engine, accounts.NilAddress, genEnv.ts, genEnv.header, vm.Config{})
 		ctx, cancel := context.WithTimeout(ctx, g.evmTimeout)
 		defer cancel()
 		defer context.AfterFunc(ctx, evm.Cancel)()
@@ -419,15 +419,15 @@ func (g *Generator) GetReceipt(ctx context.Context, cfg *chain.Config, tx kv.Tem
 		if err != nil {
 			return nil, err
 		}
-		genEnv.ibs.SetNoConflictDetection()
+		genEnv.ts.SetNoConflictDetection()
 	}
 
 	// In the commitment branch the earlier transactions ran on their own states, so
 	// the target tx reads their writes through the shared version map at its own index;
 	// otherwise it runs on the env's state as prepared.
-	targetState := genEnv.ibs
+	targetState := genEnv.ts
 	if calculatePostState && postState.CommitmentHistory {
-		targetState = state.AcquireExec(genEnv.ibs.StateReader(), genEnv.ibs.BlockState(), blockNum, index)
+		targetState = state.AcquireExec(genEnv.ts.StateReader(), genEnv.ts.BlockState(), blockNum, index)
 		defer state.ReleaseExec(targetState)
 	}
 
@@ -579,7 +579,7 @@ func (g *Generator) GetReceiptsPrefetched(ctx context.Context, cfg *chain.Config
 	if err != nil {
 		return nil, err
 	}
-	defer genEnv.ibs.Close()
+	defer genEnv.ts.Close()
 
 	ctx, cancel := context.WithTimeout(ctx, g.evmTimeout)
 	defer cancel()
@@ -587,7 +587,7 @@ func (g *Generator) GetReceiptsPrefetched(ctx context.Context, cfg *chain.Config
 	if !calculatePostState {
 		// Fast path (post-Byzantium): use the shared derivation package.
 		// DeriveBlockReceipts sets BlockHash and FirstLogIndexWithinBlock.
-		receipts, err = sharedreceipts.DeriveBlockReceipts(ctx, cfg, g.engine, block.HeaderNoCopy(), block.Transactions(), genEnv.ibs, genEnv.gp, genEnv.getHeader)
+		receipts, err = sharedreceipts.DeriveBlockReceipts(ctx, cfg, g.engine, block.HeaderNoCopy(), block.Transactions(), genEnv.ts, genEnv.gp, genEnv.getHeader)
 		if err != nil {
 			return nil, err
 		}
@@ -632,8 +632,8 @@ func (g *Generator) GetReceiptsPrefetched(ctx context.Context, cfg *chain.Config
 			stateWriter = state.NewWriter(written, nil, latestTxNum)
 		}
 
-		reader := genEnv.ibs.StateReader()
-		bs := genEnv.ibs.BlockState()
+		reader := genEnv.ts.StateReader()
+		bs := genEnv.ts.BlockState()
 		for i, txn := range block.Transactions() {
 			select {
 			case <-ctx.Done():

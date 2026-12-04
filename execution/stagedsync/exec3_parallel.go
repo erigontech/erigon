@@ -52,7 +52,7 @@ Layers from top to bottom:
 - TransactionState - used to exec txs. It does store inside all updates of given txn.
 Can understand if txn failed or OutOfGas - then revert all changes.
 Each parallel-worker have own TransactionState.
-TransactionState hands its changes to lower-abstraction-level by method `ibs.FinalizedWrites()`
+TransactionState hands its changes to lower-abstraction-level by method `ts.FinalizedWrites()`
 
 - versionedWriteCollector - txs which executed by parallel workers can conflict with each-other.
 This writer collects updates as a flat VersionedWrites slice and sends them to conflict-resolution.
@@ -1926,8 +1926,8 @@ func (result *execResult) finalize(cumulativeGasUsed uint64, firstLogIndex uint3
 
 // finalizedBlockWrites is the block-end write-set. Deciding EIP-161 removals reads pre-block
 // state, so a read failure there is checked here, after the write-set is built.
-func finalizedBlockWrites(ibs *state.TransactionState, rules *chain.Rules, blockNum uint64) (*state.WriteSet, error) {
-	writes, stateErr := ibs.FinalizedWrites(rules)
+func finalizedBlockWrites(ts *state.TransactionState, rules *chain.Rules, blockNum uint64) (*state.WriteSet, error) {
+	writes, stateErr := ts.FinalizedWrites(rules)
 	if stateErr != nil {
 		return nil, fmt.Errorf("can't finalize block %d: state read: %w", blockNum, stateErr)
 	}
@@ -2298,10 +2298,10 @@ func (result *execResult) runPostApplyMessageOnMinIBS(
 	if err != nil {
 		return err
 	}
-	ibs := state.NewVersionedCall(state.NewVersionedStateReader(txIndex, result.TxIn, vm, stateReader)).WithTxContext(blockNum, txIndex)
-	defer ibs.Close()
-	postApplyMessageFunc(ibs, message.From(), result.Coinbase, &execResult, chainRules)
-	result.Logs = append(result.Logs, ibs.GetLogs(txTask.TxIndex, txTask.TxHash(), blockNum, txTask.BlockHash())...)
+	ts := state.NewVersionedCall(state.NewVersionedStateReader(txIndex, result.TxIn, vm, stateReader)).WithTxContext(blockNum, txIndex)
+	defer ts.Close()
+	postApplyMessageFunc(ts, message.From(), result.Coinbase, &execResult, chainRules)
+	result.Logs = append(result.Logs, ts.GetLogs(txTask.TxIndex, txTask.TxHash(), blockNum, txTask.BlockHash())...)
 	return nil
 }
 
@@ -3446,18 +3446,18 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			}
 			pe.RUnlock()
 
-			ibs := state.NewWithBlockState(reader, be.blockState).WithTxContext(finalVersion.BlockNum, finalVersion.TxIndex)
-			defer ibs.Close()
-			ibs.SetVersion(finalVersion.Incarnation)
-			ibs.StartAccessRecording()
+			ts := state.NewWithBlockState(reader, be.blockState).WithTxContext(finalVersion.BlockNum, finalVersion.TxIndex)
+			defer ts.Close()
+			ts.SetVersion(finalVersion.Incarnation)
+			ts.StartAccessRecording()
 
 			if tt := finalTask; tt != nil {
-				// Syscalls share the main ibs so their writes land in
-				// ibs.VersionedWrites and reach finalizeWrites. A separate syscallIBS
+				// Syscalls share the main ts so their writes land in
+				// ts.VersionedWrites and reach finalizeWrites. A separate syscallIBS
 				// would strand those writes and never feed them to the commitment
 				// calculator, producing a wrong trie root when an EIP-7002/7251 SSTORE
 				// changes a previously-untouched slot.
-				syscallIBS := ibs
+				syscallIBS := ts
 				var chainTx kv.Tx = applyTx
 				if overlay := pe.doms.BlockOverlay(); overlay != nil {
 					chainTx = overlay.NewReadView(applyTx)
@@ -3475,13 +3475,13 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 				}
 
 				_, finErr := pe.cfg.engine.Finalize(
-					pe.cfg.chainConfig, types.CopyHeader(tt.Header), ibs, tt.Uncles, blockReceipts,
+					pe.cfg.chainConfig, types.CopyHeader(tt.Header), ts, tt.Uncles, blockReceipts,
 					tt.Withdrawals, chainReader, syscall, false, pe.logger,
 				)
 				// A system-contract read can fail during Finalize and be applied as a
 				// zero value without surfacing through finErr; treat it as an
 				// infrastructure failure, not an invalid block.
-				if stateErr := ibs.StateReadError(); stateErr != nil {
+				if stateErr := ts.StateReadError(); stateErr != nil {
 					return be.operationalBlockResult(fmt.Errorf("can't finalize block %d: state read: %w", be.blockNum, stateErr)), nil
 				}
 				if finErr != nil {
@@ -3495,9 +3495,9 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 				// loop on the NotThreadSafe inverted-index writer.
 				blockEndLogs = syscallIBS.GetRawLogs(tt.TxIndex)
 
-				be.blockIO.RecordReads(finalVersion, ibs.Reads())
+				be.blockIO.RecordReads(finalVersion, ts.Reads())
 
-				ivw, err := finalizedBlockWrites(ibs, tt.Rules(), be.blockNum)
+				ivw, err := finalizedBlockWrites(ts, tt.Rules(), be.blockNum)
 				if err != nil {
 					return be.operationalBlockResult(err), nil
 				}
