@@ -240,7 +240,7 @@ func TestDumpBlocks_RangeAheadOfHead(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
 	}
-	m := createDumpTestKV(t, chain.AllProtocolChanges, 1000)
+	m := createDumpTestKV(t, chain.AllProtocolChanges, 1000, 1)
 	snConfig, _ := snapcfg.KnownCfg(networkname.Mainnet)
 	snConfig.ExpectBlocks = math.MaxUint64
 

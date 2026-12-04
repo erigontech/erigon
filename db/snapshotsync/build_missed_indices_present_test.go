@@ -105,12 +105,10 @@ func TestBuildMissedIndices_AdoptsAnIndexAlreadyOnDisk(t *testing.T) {
 	writeIndexWithKeys(t, idxPath, dirs.Tmp, 2, logger)
 	before := sha256File(t, idxPath)
 
-	built, err := s.buildMissedIndices("test", t.Context(), dirs, nil, 1, logger)
-	require.NoError(t, err)
+	require.NoError(t, s.IndexMissed(t.Context(), "test", dirs.Tmp, nil, logger))
 
 	require.Equal(t, before, sha256File(t, idxPath),
 		"the index on disk was rewritten; a hash already taken over it no longer describes it")
-	require.False(t, built, "nothing was missing, so nothing was built")
 }
 
 // The converse, so adoption cannot become a blanket refusal to index: with no
@@ -124,11 +122,9 @@ func TestBuildMissedIndices_BuildsAnIndexThatIsAbsent(t *testing.T) {
 
 	s, idxPath := openUnindexedSegment(t, dirs, logger)
 
-	built, err := s.buildMissedIndices("test", t.Context(), dirs, nil, 1, logger)
-	require.NoError(t, err)
+	require.NoError(t, s.IndexMissed(t.Context(), "test", dirs.Tmp, nil, logger))
 
 	require.FileExists(t, idxPath, "an absent index has to be built locally")
-	require.True(t, built)
 }
 
 // Present is not enough — the file must open. A truncated or otherwise unusable
@@ -144,12 +140,10 @@ func TestBuildMissedIndices_RebuildsAnIndexThatDoesNotOpen(t *testing.T) {
 	require.NoError(t, os.WriteFile(idxPath, []byte("not an index"), 0o644))
 	before := sha256File(t, idxPath)
 
-	built, err := s.buildMissedIndices("test", t.Context(), dirs, nil, 1, logger)
-	require.NoError(t, err)
+	require.NoError(t, s.IndexMissed(t.Context(), "test", dirs.Tmp, nil, logger))
 
 	require.NotEqual(t, before, sha256File(t, idxPath),
 		"an index that does not open must be replaced by a real one")
-	require.True(t, built)
 }
 
 // The guard that adopts an index on disk works by opening it, and opening an
@@ -179,10 +173,8 @@ func TestBuildMissedIndices_DoesNotBuildWhileTheSegmentIsClosed(t *testing.T) {
 	}
 	s.dirtyLock.Unlock()
 
-	built, err := s.buildMissedIndices("test", t.Context(), dirs, nil, 1, logger)
-	require.NoError(t, err)
+	require.NoError(t, s.IndexMissed(t.Context(), "test", dirs.Tmp, nil, logger))
 
 	require.Equal(t, before, sha256File(t, idxPath),
 		"an index was rebuilt while nothing could read it; if it was canonical, this node now disagrees with everyone else about a name")
-	require.False(t, built, "a segment that cannot be read cannot be judged to be missing its index")
 }

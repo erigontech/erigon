@@ -873,8 +873,9 @@ func TestIndexedHistoryGateWithSnapshotMappings(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, m.InsertChain(c))
-	require.NoError(t, freezeblocks.DumpBlocks(ctx, 0, head, m.ChainConfig, m.Dirs.Tmp, m.Dirs.Snap,
-		m.DB, 1, log.LvlDebug, log.New(), m.BlockReader, snapcfg.KnownCfgOrDevnet(m.ChainConfig.ChainName), nil))
+	_, err = freezeblocks.DumpBlocks(ctx, 0, head, m.ChainConfig, m.Dirs.Tmp, m.Dirs.Snap,
+		m.DB, 1, log.LvlDebug, log.New(), m.BlockReader, snapcfg.KnownCfgOrDevnet(m.ChainConfig.ChainName), nil)
+	require.NoError(t, err)
 	require.NoError(t, m.DB.(freezeblocks.HasBlockFiles).DebugBlockFiles().OpenFolder())
 
 	api := newDebugApiForTest(m)
@@ -1641,8 +1642,9 @@ func TestHistoryFloorCacheSeparatesBlockFileViews(t *testing.T) {
 	require.NoError(t, m.InsertChain(chainData))
 	ctx := t.Context()
 	snapshots := m.DB.(freezeblocks.HasBlockFiles).DebugBlockFiles()
-	require.NoError(t, freezeblocks.DumpBlocks(ctx, 0, head, m.ChainConfig, m.Dirs.Tmp, m.Dirs.Snap,
-		m.DB, 1, log.LvlDebug, log.New(), m.BlockReader, snapcfg.KnownCfgOrDevnet(m.ChainConfig.ChainName), nil))
+	_, err = freezeblocks.DumpBlocks(ctx, 0, head, m.ChainConfig, m.Dirs.Tmp, m.Dirs.Snap,
+		m.DB, 1, log.LvlDebug, log.New(), m.BlockReader, snapcfg.KnownCfgOrDevnet(m.ChainConfig.ChainName), nil)
+	require.NoError(t, err)
 	require.NoError(t, snapshots.OpenFolder())
 
 	rwTx, err := m.DB.BeginTemporalRw(ctx)

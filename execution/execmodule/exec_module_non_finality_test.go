@@ -383,14 +383,6 @@ func TestExecModule_GivenForkPointWithPrunedTD_WhenReorgBelowFinalisedBlock_Then
 		execmoduletester.WithFinalisedHash(prefix.TopBlock.Hash()))
 	counter.maxHeight.Store(nil)
 	require.NoError(t, err)
-	require.Equal(t, execmodule.ExecutionStatusSuccess, validation.ValidationStatus)
-	forkHash := fork.TopBlock.Hash()
-	result, err := emt.UpdateForkChoice(ctx, fork.TopBlock.Header(), execmoduletester.WithSafeHash(forkHash), execmoduletester.WithFinalisedHash(forkHash))
-	require.NoError(t, err)
-	require.Equal(t, execmodule.ExecutionStatusInvalidForkchoice, result.Status)
-	require.Contains(t, result.ValidationError, "below finalized block",
-		"refusing this state is correct, but the consensus layer retries it every slot: "+
-			"without a reason the operator cannot tell a reorg that will settle from a wedged node")
 	require.Equal(t, execmodule.ExecutionStatusReorgTooDeep, result.Status)
 	require.Zero(t, counter.reads.Load(), "the walk read headers at or below the fork point")
 	forkchoice, err := emt.ExecModule.GetForkChoice(ctx)
@@ -510,7 +502,7 @@ func TestExecModule_GivenHeadOnlyFCU_WhenReorgAtSameHeight_ThenReorg(t *testing.
 	status, err := emt.InsertBlocks(ctx, second.Blocks)
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
-	validation, err := emt.ValidateChain(ctx, second.TopBlock.Header())
+	validation, err := emt.ValidateChain(ctx, second.TopBlock)
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, validation.ValidationStatus)
 

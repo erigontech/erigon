@@ -86,8 +86,9 @@ func TestTxnLookupInFiles(t *testing.T) {
 	knownCfg, _ := snapcfg.KnownCfg(networkname.Mainnet)
 	snCfg := *knownCfg
 	snCfg.ExpectBlocks = math.MaxUint64
-	require.NoError(t, freezeblocks.DumpBlocks(m.Ctx, 0, uint64(segSize), m.ChainConfig, m.Dirs.Tmp, m.Dirs.Snap,
-		m.DB, 1, log.LvlInfo, log.New(), m.BlockReader, &snCfg, nil))
+	_, err = freezeblocks.DumpBlocks(m.Ctx, 0, uint64(segSize), m.ChainConfig, m.Dirs.Tmp, m.Dirs.Snap,
+		m.DB, 1, log.LvlInfo, log.New(), m.BlockReader, &snCfg, nil)
+	require.NoError(t, err)
 	toBlockIdx, err := filepath.Glob(filepath.Join(m.Dirs.Snap, "*transactions-to-block.idx"))
 	require.NoError(t, err)
 	require.NotEmpty(t, toBlockIdx)

@@ -110,7 +110,7 @@ func TestMCPNamespacesFollowHTTPAPI(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := httpcfg.HttpCfg{API: tc.api}
 			logger := log.New()
-			apis := jsonrpc.APIList(nil, nil, nil, nil, nil, nil, freezeblocks.NewBlockReader(nil), &cfg, nil, logger, nil, nil)
+			apis := jsonrpc.APIList(nil, nil, nil, nil, nil, nil, nil, freezeblocks.NewBlockReader(nil), &cfg, nil, logger, nil, nil)
 			srv, err := newMCPRPCServer(apis, &cfg, logger)
 			require.NoError(t, err)
 			defer srv.Stop()

@@ -242,7 +242,7 @@ func TestStartTorrentPeerManagerRespectsDisabledDialing(t *testing.T) {
 			cancel()
 			d.wg.Wait()
 
-			require.Equal(t, dial, d.peerManager != nil)
+			require.Equal(t, dial, d.peerManager.Load() != nil)
 		})
 	}
 }

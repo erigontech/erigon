@@ -97,7 +97,7 @@ func TestBuildMissedIndices_MarksItsIndexesWhileWriting(t *testing.T) {
 	marks := newRecordingMarks()
 	s.SetProducerMarks(marks)
 
-	_, err = s.buildMissedIndices("test", t.Context(), dirs, nil, 1, logger)
+	err = s.IndexMissed(t.Context(), "test", dirs.Tmp, nil, logger)
 	require.NoError(t, err)
 
 	want := snaptype2.Headers.IdxFileNames(0, 1_000)

@@ -3,6 +3,7 @@ package downloader
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -15,9 +16,6 @@ import (
 	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/storage"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -26,7 +24,33 @@ import (
 	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/enr"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+// buildChainTomlTorrent seeds a V1 flat manifest, which production no longer
+// builds, so the consumer tests have something a peer could advertise.
+func buildChainTomlTorrent(snapDir string, torrentFS *AtomicTorrentFS) (metainfo.Hash, error) {
+	_ = torrentFS.Delete(ChainTomlFileName)
+	ok, err := BuildTorrentIfNeed(context.Background(), ChainTomlFileName, snapDir, torrentFS)
+	if err != nil {
+		return metainfo.Hash{}, fmt.Errorf("building %s torrent: %w", ChainTomlFileName, err)
+	}
+	if !ok {
+		return metainfo.Hash{}, fmt.Errorf("%s torrent was not created", ChainTomlFileName)
+	}
+	spec, err := torrentFS.LoadByName(ChainTomlFileName + ".torrent")
+	if err != nil {
+		return metainfo.Hash{}, fmt.Errorf("loading %s torrent: %w", ChainTomlFileName, err)
+	}
+	return spec.InfoHash, nil
+}
+
+// saveChainToml writes a V1 flat manifest. Production no longer produces one;
+// the consumer still has to read a copy a peer advertises.
+func saveChainToml(snapDir string, data []byte) error {
+	return os.WriteFile(filepath.Join(snapDir, ChainTomlFileName), data, 0o644)
+}
 
 func TestChainTomlDiscoveryUsesTempDir(t *testing.T) {
 	for _, tc := range []struct {
@@ -52,7 +76,7 @@ func TestChainTomlDiscoveryUsesTempDir(t *testing.T) {
 			infoHash := metainfo.Hash{1}
 			key, err := crypto.GenerateKey()
 			require.NoError(t, err)
-			node := makeTestNode(t, key, &enr.ChainToml{KnownBlocks: 1, InfoHash: infoHash})
+			node := makeTestNode(t, key, &enr.Manifest{KnownBlocks: 1, InfoHash: infoHash})
 			ns := &mockNodeSource{nodes: []*enode.Node{node}}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			done := make(chan struct{})
@@ -96,9 +120,9 @@ func TestChainTomlDiscoveryPreservesConcurrentSeed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dirs := datadir.Dirs{Snap: t.TempDir(), Tmp: t.TempDir()}
-			require.NoError(t, SaveChainToml(dirs.Snap, BuildTomlFromMap(map[string]string{"snapshot.seg": "abc123"})))
+			require.NoError(t, saveChainToml(dirs.Snap, BuildTomlFromMap(map[string]string{"snapshot.seg": "abc123"})))
 			torrentFS := &AtomicTorrentFS{dir: dirs.Snap}
-			infoHash, err := BuildChainTomlTorrent(dirs.Snap, torrentFS)
+			infoHash, err := buildChainTomlTorrent(dirs.Snap, torrentFS)
 			require.NoError(t, err)
 			cfg := newTestClientConfig(t, dirs.Snap)
 			cfg.Slogger = slog.Default()
@@ -115,7 +139,7 @@ func TestChainTomlDiscoveryPreservesConcurrentSeed(t *testing.T) {
 			}
 			key, err := crypto.GenerateKey()
 			require.NoError(t, err)
-			node := makeTestNode(t, key, &enr.ChainToml{KnownBlocks: 1, InfoHash: infoHash})
+			node := makeTestNode(t, key, &enr.Manifest{KnownBlocks: 1, InfoHash: infoHash})
 			ns := &mockNodeSource{nodes: []*enode.Node{node}}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			done := make(chan struct{})
@@ -184,12 +208,15 @@ func TestChainTomlDiscoveryDoesNotBlockDownloadBatches(t *testing.T) {
 			require.NoError(t, d.AddNewSeedableFile(t.Context(), "snapshot.seg"))
 			snapshotSpec, err := d.torrentFS.LoadByName("snapshot.seg")
 			require.NoError(t, err)
-			require.NoError(t, PublishChainToml(d.snapDir(), d.torrentFS, "", nil))
+			require.NoError(t, saveChainToml(d.snapDir(), BuildTomlFromMap(
+				map[string]string{"snapshot.seg": snapshotSpec.InfoHash.HexString()})))
+			_, err = buildChainTomlTorrent(d.snapDir(), d.torrentFS)
+			require.NoError(t, err)
 			manifestSpec, err := d.torrentFS.LoadByName(ChainTomlFileName)
 			require.NoError(t, err)
 			key, err := crypto.GenerateKey()
 			require.NoError(t, err)
-			node := makeTestNode(t, key, &enr.ChainToml{KnownBlocks: 1, InfoHash: manifestSpec.InfoHash})
+			node := makeTestNode(t, key, &enr.Manifest{KnownBlocks: 1, InfoHash: manifestSpec.InfoHash})
 			ns := &mockNodeSource{nodes: []*enode.Node{node}}
 			ctx, cancel := context.WithCancel(t.Context())
 			done := make(chan struct{})
@@ -374,18 +401,18 @@ func TestDownloadChainTomlByInfoHashRejectsMismatchedMetadata(t *testing.T) {
 func TestChainTomlCacheRejectsInvalidToml(t *testing.T) {
 	test := newDownloaderTest(t)
 	d := test.downloader
-	require.NoError(t, SaveChainToml(test.dirs.Snap, []byte("invalid TOML")))
+	require.NoError(t, saveChainToml(test.dirs.Snap, []byte("invalid TOML")))
 	mi := buildTestMetainfo(t, test.dirs.Snap, ChainTomlFileName)
 	manifest, err := d.torrentClient.AddTorrent(&mi)
 	require.NoError(t, err)
 	require.True(t, manifest.Complete().Bool())
-	peer := &ChainTomlPeer{ChainToml: enr.ChainToml{InfoHash: mi.HashInfoBytes()}}
+	peer := &ChainTomlPeer{ChainToml: enr.Manifest{InfoHash: mi.HashInfoBytes()}}
 
 	data, err := d.downloadChainToml(t.Context(), peer)
 	require.ErrorContains(t, err, "parsing chain.toml")
 	assert.Nil(t, data)
 
-	require.NoError(t, SaveChainToml(test.dirs.Snap, []byte("different data")))
+	require.NoError(t, saveChainToml(test.dirs.Snap, []byte("different data")))
 	_, err = d.downloadChainToml(t.Context(), peer)
 	require.ErrorContains(t, err, "chain.toml does not match torrent", "a failed parse must not populate the cache")
 }
@@ -399,27 +426,27 @@ func TestAcquireChainTomlReusesCacheAfterLocalChanges(t *testing.T) {
 	test := newDownloaderTest(t)
 	d := test.downloader
 	data := BuildTomlFromMap(map[string]string{"domain/v1-accounts.0-64.kv": strings.Repeat("a", 40)})
-	require.NoError(t, SaveChainToml(test.dirs.Snap, data))
+	require.NoError(t, saveChainToml(test.dirs.Snap, data))
 	mi := buildTestMetainfo(t, test.dirs.Snap, ChainTomlFileName)
 	manifest, err := d.torrentClient.AddTorrent(&mi)
 	require.NoError(t, err)
 	require.True(t, manifest.Complete().Bool())
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	node := makeTestNode(t, key, &enr.ChainToml{KnownBlocks: 1, InfoHash: mi.HashInfoBytes()})
+	node := makeTestNode(t, key, &enr.Manifest{KnownBlocks: 1, InfoHash: mi.HashInfoBytes()})
 	ns := &mockNodeSource{nodes: []*enode.Node{node}}
 
 	d.acquireChainToml(t.Context(), network, ns)
 	require.Equal(t, data, snapcfg.GetToml(network))
 	manifest.Drop()
-	require.NoError(t, dir.RemoveFile(ChainTomlPath(test.dirs.Snap)))
+	require.NoError(t, dir.RemoveFile(filepath.Join(test.dirs.Snap, ChainTomlFileName)))
 	require.NoError(t, snapcfg.SetToml(network, []byte{}, false))
 
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	d.acquireChainToml(ctx, network, ns)
 	require.Equal(t, data, snapcfg.GetToml(network), "cached peer entries must be applied to the changed local registry")
-	got, err := LoadChainToml(test.dirs.Snap)
+	got, err := os.ReadFile(filepath.Join(test.dirs.Snap, ChainTomlFileName))
 	require.NoError(t, err)
 	assert.Equal(t, data, got)
 }
@@ -456,7 +483,7 @@ func TestDownloadChainTomlByInfoHashUsesSeededManifest(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			snapDir := t.TempDir()
 			tmpDir := t.TempDir()
-			require.NoError(t, SaveChainToml(snapDir, data))
+			require.NoError(t, saveChainToml(snapDir, data))
 			client, err := torrent.NewClient(newTestClientConfig(t, snapDir))
 			require.NoError(t, err)
 			defer client.Close()
@@ -465,7 +492,7 @@ func TestDownloadChainTomlByInfoHashUsesSeededManifest(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, existing.Complete().Bool())
 			if tc.replacement != nil {
-				require.NoError(t, SaveChainToml(snapDir, tc.replacement))
+				require.NoError(t, saveChainToml(snapDir, tc.replacement))
 			}
 
 			got, err := DownloadChainTomlByInfoHash(t.Context(), client, mi.HashInfoBytes(), snapDir, tmpDir, nil)
@@ -475,7 +502,7 @@ func TestDownloadChainTomlByInfoHashUsesSeededManifest(t *testing.T) {
 			} else {
 				require.ErrorContains(t, err, tc.err)
 				assert.Nil(t, got)
-				onDisk, readErr := os.ReadFile(ChainTomlPath(snapDir))
+				onDisk, readErr := os.ReadFile(filepath.Join(snapDir, ChainTomlFileName))
 				require.NoError(t, readErr)
 				assert.Equal(t, tc.replacement, onDisk)
 			}

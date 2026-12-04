@@ -604,7 +604,7 @@ func TestWalkDomainHistoryStartIgnoresASparseDomain(t *testing.T) {
 		kv.ReceiptDomain:  stepStart,
 	}
 
-	got := walkDomainHistoryStart(func(d kv.Domain) uint64 { return starts[d] })
+	got := walkDomainHistoryStart(func(d kv.Domain) (uint64, error) { return starts[d], nil })
 
 	require.Equal(t, stepStart, got, "history begins where the DB was pruned to, not at the sparsest domain's first write")
 	require.False(t, walkNeedsHistoryFiles(stepStart, got),
@@ -624,7 +624,7 @@ func TestWalkDomainHistoryStartFollowsThePruneFloor(t *testing.T) {
 		kv.ReceiptDomain:  floor,
 	}
 
-	got := walkDomainHistoryStart(func(d kv.Domain) uint64 { return starts[d] })
+	got := walkDomainHistoryStart(func(d kv.Domain) (uint64, error) { return starts[d], nil })
 
 	require.True(t, walkNeedsHistoryFiles(394*testStepSize, got),
 		"a walk below the floor still needs files")

@@ -617,7 +617,7 @@ func TestCommitmentReadersRefuseV3FilesWhenV3IsDisabled(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(opened.Close)
 
-	require.ErrorContains(t, printCommitment(opened, t.Context()), "files are v3 and ERIGON_COMMITMENT_V3 is off")
+	require.ErrorContains(t, printCommitment(opened, t.Context(), log.New()), "files are v3 and ERIGON_COMMITMENT_V3 is off")
 	require.ErrorContains(t, requestDomains(opened, t.Context(), kv.AccountsDomain.String(), nil, log.New()), "files are v3 and ERIGON_COMMITMENT_V3 is off")
 }
 

@@ -424,6 +424,22 @@ func TestTable_addFoundNodeV4UpdateReject(t *testing.T) {
 	checkBucketContent(t, tab, []*enode.Node{n1})
 }
 
+// checkIPLimitInvariant checks that ip limit sets contain an entry for every
+// node in the table and no extra entries.
+func checkIPLimitInvariant(t *testing.T, tab *Table) {
+	t.Helper()
+
+	tabset := netutil.DistinctNetSet{Subnet: tableSubnet, Limit: tableIPLimit}
+	for _, b := range tab.buckets {
+		for _, n := range b.entries {
+			tabset.AddAddr(n.IPAddr())
+		}
+	}
+	if tabset.String() != tab.ips.String() {
+		t.Errorf("table IP set is incorrect:\nhave: %v\nwant: %v", tab.ips, tabset)
+	}
+}
+
 func checkBucketContent(t *testing.T, tab *Table, nodes []*enode.Node) {
 	t.Helper()
 

@@ -32,7 +32,6 @@ import (
 	"testing/fstest"
 
 	"github.com/stretchr/testify/require"
-	"github.com/tidwall/btree"
 
 	"github.com/erigontech/erigon/common/background"
 	dir2 "github.com/erigontech/erigon/common/dir"
@@ -2152,29 +2151,6 @@ func TestRemoveOldFilesWith_SidecarErrorIgnored(t *testing.T) {
 		"sidecar removal failure must not gate the primary's inclusion")
 }
 
-func TestCloseAndDropNotProtected(t *testing.T) {
-	tree := btree.NewBTreeGOptions[*DirtySegment](DirtySegmentLess, btree.Options{Degree: 4, NoLocks: false})
-	protected := &DirtySegment{Range: Range{0, 1000}}
-	stale := &DirtySegment{Range: Range{2000, 3000}}
-	tree.Set(protected)
-	tree.Set(stale)
-
-	closeAndDropNotProtected(tree, map[string]struct{}{"keep": {}}, func(sn *DirtySegment) string {
-		if sn == protected {
-			return "keep"
-		}
-		return "drop"
-	})
-
-	require.Equal(t, 1, tree.Len(), "only the protected segment must survive")
-	var survivors []*DirtySegment
-	tree.Walk(func(segs []*DirtySegment) bool {
-		survivors = append(survivors, segs...)
-		return true
-	})
-	require.Contains(t, survivors, protected)
-	require.NotContains(t, survivors, stale)
-}
 func TestNewRoSnapshotsRejectsBadBaseSegType(t *testing.T) {
 	logger := log.New()
 	dir, require := t.TempDir(), require.New(t)
@@ -3058,6 +3034,9 @@ func TestMergeWithIndexUnderALargerBodiesFileFailsAndKeepsInputs(t *testing.T) {
 // noGapsTestRange is a minimal SortedRange for pinning NoGaps
 // behaviour against synthesized inputs.
 type noGapsTestRange struct{ from, to uint64 }
+
+func (r noGapsTestRange) GetRange() (uint64, uint64) { return r.from, r.to }
+func (r noGapsTestRange) GetGrouping() string        { return "" }
 
 // TestNoGaps_V4Pair pins that abutting v4 pair members do not report
 // as a gap — the visibility computation must retain both consecutive

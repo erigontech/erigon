@@ -39,7 +39,7 @@ func TestBTPeerDiscovery_AddPeersFromENR(t *testing.T) {
 	testFile := ChainTomlFileName
 	require.NoError(t, os.WriteFile(filepath.Join(seederDir, testFile), testData, 0o644))
 	localData := []byte("existing local manifest")
-	require.NoError(t, os.WriteFile(ChainTomlPath(leecherDir), localData, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(leecherDir, ChainTomlFileName), localData, 0o644))
 
 	// Start seeder torrent client.
 	seederCfg := newTestClientConfig(t, seederDir)
@@ -98,7 +98,7 @@ func TestBTPeerDiscovery_AddPeersFromENR(t *testing.T) {
 
 	seederTorrent.Drop()
 	updatedData := BuildTomlFromMap(map[string]string{"snapshot.seg": "def456"})
-	require.NoError(t, SaveChainToml(seederDir, updatedData))
+	require.NoError(t, saveChainToml(seederDir, updatedData))
 	updatedInfo := buildTestMetainfo(t, seederDir, testFile)
 	updatedTorrent, err := seeder.AddTorrent(&updatedInfo)
 	require.NoError(t, err)
@@ -124,7 +124,7 @@ func TestBTPeerDiscovery_AddPeersFromENR(t *testing.T) {
 	stats = updatedTorrent.Stats()
 	assert.Equal(t, uploaded, stats.BytesWrittenData.Int64(), "a failed download must retain the successful cache entry")
 
-	got, err := os.ReadFile(ChainTomlPath(leecherDir))
+	got, err := os.ReadFile(filepath.Join(leecherDir, ChainTomlFileName))
 	require.NoError(t, err)
 	assert.Equal(t, localData, got)
 	assert.Empty(t, leecher.Torrents())
@@ -136,7 +136,7 @@ func TestBTPeerDiscovery_AddPeersFromENR(t *testing.T) {
 // A peer can advertise the same chain.toml the node seeds itself; reading it must not drop the seeded torrent.
 func TestDownloadChainTomlKeepsSeededTorrent(t *testing.T) {
 	dir := t.TempDir()
-	require.NoError(t, SaveChainToml(dir, []byte("local manifest")))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ChainTomlFileName), []byte("local manifest"), 0o644))
 	cfg := newTestClientConfig(t, dir)
 	cfg.Seed = true
 	client, err := torrent.NewClient(cfg)

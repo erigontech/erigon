@@ -18,8 +18,6 @@ package storage
 
 import (
 	"bytes"
-	"github.com/erigontech/erigon/db/kv/rawdbv3"
-	"github.com/erigontech/erigon/execution/execfinality"
 	"os"
 	"path/filepath"
 	"strings"
@@ -106,7 +104,7 @@ func (f *v4EmitFixture) applyWrites(writes []v4Write) {
 // buildFilesUpTo retires + merges MDBX history into files up to txN.
 func (f *v4EmitFixture) buildFilesUpTo(txN uint64) {
 	f.t.Helper()
-	require.NoError(f.t, f.agg.BuildFiles(f.db, txN, execfinality.NewContext(^uint64(0), ^uint64(0), 0, false, rawdbv3.TxNums)))
+	require.NoError(f.t, f.agg.BuildFiles(f.db, txN, ^uint64(0)))
 }
 
 // TestV4EmitCoversInWindowTouches drives the production wiring of

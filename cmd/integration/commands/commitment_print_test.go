@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/state/statecfg"
@@ -52,7 +53,7 @@ func TestCommitmentPrint(t *testing.T) {
 			prevDatadir := datadirCli
 			t.Cleanup(func() { datadirCli = prevDatadir })
 			datadirCli = dirs.DataDir
-			require.NoError(t, printCommitment(db, t.Context()))
+			require.NoError(t, printCommitment(db, t.Context(), log.New()))
 		})
 	}
 }
