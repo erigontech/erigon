@@ -113,8 +113,8 @@ type parallelExecutor struct {
 	pool          *taskPool
 	runWG         sync.WaitGroup
 	workersCtx    context.Context
-	// results carries finished tasks from dispatchRunSelfLoop to the exec loop.
-	results        chan *exec.TxResult
+	// commits takes finished txs from the workers, which also process them in order.
+	commits        *commitQueue
 	workerCount    int
 	blockExecutors map[uint64]*blockExecutor
 	// consumers is the fan-out registry (apply loop + commitment calculator), set
@@ -1007,29 +1007,24 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 		}
 	}()
 
-	pe.RLock()
-	applyTx := pe.applyTx
-	pe.RUnlock()
-
 	// sizeCutPending: on a size-limit cut, execute one more block so state catches
 	// up to any block the fold computed ahead, then stop where state and commitment
 	// agree.
 	sizeCutPending := false
 
-	// np-phase exec-loop attribution: wall spent waiting for the next in-order
-	// result vs serial per-tx processing. Reset per completed block.
-	var npWait, npProc time.Duration
-	var npWaitStart, npProcStart time.Time
+	// np-phase attribution: wall since the previous block, without the in-order
+	// processing, is the wait for the next in-order result.
+	npStart := time.Now()
 
 	if pe.enableChaosMonkey && pe.chaosFaults.ExecLoopPanic != nil {
 		panic(pe.chaosFaults.ExecLoopPanic)
 	}
 
-	for {
-		if applyTx, err = pe.refreshApplyTx(ctx, applyTx); err != nil {
-			return err
-		}
+	if pe.commits.tx, err = pe.refreshApplyTx(ctx, pe.commits.tx); err != nil {
+		return err
+	}
 
+	for {
 		// Bound the blocks pending in pe.blockExecutors: processRequest is
 		// non-blocking, so without this execRequests drains instantly and the map
 		// grows unbounded, holding all decoded TxTask objects in RAM. A nil pendingCh
@@ -1043,67 +1038,18 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 			pendingCh = pe.execRequests
 		}
 
-		if logNpPhases {
-			npWaitStart = time.Now()
-		}
 		var blockResult *blockResult
 		select {
-		case exec := <-pendingCh:
-			if err := pe.processRequest(exec, applyTx); err != nil {
-				return err
-			}
+		case request := <-pendingCh:
+			pe.commit(commitItem{request: request})
 			continue
 		case <-ctx.Done():
-			for {
-				select {
-				case txResult, ok := <-pe.results:
-					if !ok {
-						return pe.execLoopExitCheck(ctx, "ctx-done-drain: results closed")
-					}
-					br, e := pe.processSingleResult(ctx, applyTx, txResult)
-					if e != nil {
-						return e
-					}
-					if br != nil {
-						pe.RLock()
-						blockExecutor, exists := pe.blockExecutors[br.BlockNum]
-						pe.RUnlock()
-						if exists {
-							pe.lastExecutedBlockNum.Store(int64(br.BlockNum))
-							if err := blockExecutor.sendResult(ctx, br, false); err != nil {
-								return err
-							}
-							if br.Err != nil {
-								return nil
-							}
-							pe.Lock()
-							delete(pe.blockExecutors, br.BlockNum)
-							pe.Unlock()
-							if err := pe.scheduleNextPending(); err != nil {
-								return err
-							}
-						}
-					}
-				default:
-					return pe.execLoopExitCheck(ctx, "ctx-done-drain: no more results")
-				}
+			return pe.drainCommitsToExit(ctx)
+		case o := <-pe.commits.outcomes:
+			if o.err != nil {
+				return o.err
 			}
-		case txResult, ok := <-pe.results:
-			if !ok {
-				return pe.execLoopExitCheck(ctx, "main-select: results closed")
-			}
-			if logNpPhases {
-				npWait += time.Since(npWaitStart)
-				npProcStart = time.Now()
-			}
-			blockResult, err = pe.processSingleResult(ctx, applyTx, txResult)
-		}
-		if logNpPhases {
-			npProc += time.Since(npProcStart)
-		}
-
-		if err != nil {
-			return err
+			blockResult = o.block
 		}
 
 		if blockResult != nil {
@@ -1119,19 +1065,19 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 				pe.recordBlockExecMetrics(blockExecutor)
 				if logNpPhases {
 					busy := time.Duration(blockExecutor.execCpuNanos.Load())
-					wall := npWait + npProc
+					wall, npProc := time.Since(npStart), pe.commits.process
 					var occ float64
 					if wall > 0 && pe.workerCount > 0 {
 						occ = float64(busy) / (float64(pe.workerCount) * float64(wall))
 					}
 					pe.logger.Info("[np-phase] execloop", "blk", blockResult.BlockNum,
-						"wait", npWait, "process", npProc,
+						"wait", wall-npProc, "process", npProc,
 						"busy", busy, "workers", pe.workerCount, "occ", fmt.Sprintf("%.2f", occ),
 						"tasks", len(blockExecutor.tasks), "exec", blockExecutor.cntExec,
 						"spec", blockExecutor.cntSpecExec,
 						"valFail", blockExecutor.cntValidationFail,
 						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec))/1e3))
-					npWait, npProc = 0, 0
+					npStart, pe.commits.process = time.Now(), 0
 				}
 				// Covers an empty block that created no accumulator via a tx-result; the
 				// save must land before the blockResult, else the calculator races ahead,
@@ -1223,6 +1169,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 					return err
 				}
 			}
+			pe.drainCommits()
 		}
 	}
 }
@@ -1670,7 +1617,7 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 	pe.pool = newTaskPool(pe, pe.execWorkers)
 	pe.execLoopGroup.Go(func() error {
 		pe.resetWorkers(pe.rs)
-		pe.results = make(chan *exec.TxResult, len(pe.execWorkers)*8)
+		pe.commits = newCommitQueue(execLoopCtx)
 		return pe.execLoop(execLoopCtx)
 	})
 
@@ -1754,9 +1701,9 @@ type txResult struct {
 // Block-STM model: workers own execution AND validation. Each worker flushes its
 // writes to the versionMap speculatively (as estimate), validates its own read-set,
 // and loops — parking on the commit-frontier signal until every read-dependency has
-// committed — returning only a stable-valid result. The exec loop is a pure in-order
-// commit loop: flush the result's writes as complete, run the coinbase/finalize
-// sweep, broadcast the advanced frontier.
+// committed — returning only a stable-valid result. The in-order commit of the results
+// runs on the workers too (commitQueue): flush the result's writes as complete, run the
+// coinbase/finalize sweep, broadcast the advanced frontier.
 //
 // A read that observes an in-flight estimate aborts the run (result.Dep); the task
 // is re-queued once that writer validates, and after the named re-run limit once the
