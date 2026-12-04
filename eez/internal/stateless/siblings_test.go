@@ -17,6 +17,7 @@
 package stateless
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -66,4 +67,21 @@ func TestSiblingsRefusesALongerPrefix(t *testing.T) {
 	last := len(w.blocks) - 1
 	_, _, err := Siblings(w.config, w.engine, w.blocks[last], w.witness(last), []int{0, len(w.blocks[last].Transactions()) + 1})
 	require.ErrorContains(t, err, "prefix of 3 of 2 transactions")
+}
+
+// TestSealStopsWithItsContext: once ctx ends, Seal executes no prefix; the
+// prefix of every transaction is the block, which it does not execute.
+func TestSealStopsWithItsContext(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	last := len(w.blocks) - 1
+	terminal := w.blocks[last]
+	full, err := Verify(w.config, w.engine, terminal, w.witness(last))
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = Seal(ctx, w.config, w.engine, terminal, w.witness(last), full.Receipts, []int{0})
+	require.ErrorIs(t, err, context.Canceled)
+	hashes, err := Seal(ctx, w.config, w.engine, terminal, w.witness(last), full.Receipts, []int{len(terminal.Transactions())})
+	require.NoError(t, err)
+	require.Equal(t, []common.Hash{terminal.Hash()}, hashes)
 }

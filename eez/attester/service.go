@@ -459,7 +459,7 @@ func (ss *session) finalize(ctx context.Context, f *provepb.ClientFrame, fin *pr
 func (s *Service) attest(ctx context.Context, window []*checked, pre common.Hash, in *input) (common.Hash, []byte, error) {
 	start := time.Now()
 	defer func() { s.metrics.finalize.ObserveDuration(start) }()
-	st, hash, err := settle(&s.profile, window, pre, in)
+	st, hash, err := settle(ctx, &s.profile, window, pre, in)
 	if err != nil {
 		return common.Hash{}, nil, err
 	}

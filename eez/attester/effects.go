@@ -18,6 +18,7 @@ package attester
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math/big"
 
@@ -113,10 +114,14 @@ func pairedUser(t *checked, load int) (int, common.Hash, bool) {
 // block's candidates, in order: the anchor seals the empty terminal block,
 // each effect the prefix of its candidate, and claims the candidate's
 // direction (§8.3).
-func (s *settlement) checkBinding(cands []candidate) error {
-	entries, sealed := s.batch.Entries, s.terminal().sealed
+func (s *settlement) checkBinding(ctx context.Context, cands []candidate) error {
+	entries := s.batch.Entries
 	if len(entries) != len(cands)+1 {
 		return refuse(codes.FailedPrecondition, "%d effects for %d candidates", len(entries)-1, len(cands))
+	}
+	sealed, err := s.terminal().siblings(ctx)
+	if err != nil {
+		return err
 	}
 	for i := range entries {
 		e := &entries[i]

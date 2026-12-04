@@ -17,6 +17,7 @@
 package attester
 
 import (
+	"context"
 	"math/big"
 	"testing"
 
@@ -38,7 +39,7 @@ func (r *request) effectGates() ([]candidate, error) {
 	if err != nil {
 		return nil, err
 	}
-	return cands, s.checkBinding(cands)
+	return cands, s.checkBinding(context.Background(), cands)
 }
 
 func TestEffectGatesBindRecordedBatches(t *testing.T) {
@@ -158,10 +159,18 @@ func TestSystemTransactionBeforeTheTerminalBlock(t *testing.T) {
 
 // TestRevertedDeliveryStaysACandidate: framing leaves a reverted delivery
 // to the inbound gate, which names its entry.
+// revert marks transaction i of c reverted in the receipts the gates read,
+// once c's candidates are sealed with the receipts of its execution.
+func revert(t *testing.T, c *checked, i int) {
+	t.Helper()
+	_, err := c.siblings(t.Context())
+	require.NoError(t, err)
+	c.receipts[i] = &types.Receipt{Status: types.ReceiptStatusFailed}
+}
+
 func TestRevertedDeliveryStaysACandidate(t *testing.T) {
 	r := newRequest(t, loadWindow(t, "captured-devnet-mixed-774"))
-	terminal := r.window[len(r.window)-1]
-	terminal.receipts[8] = &types.Receipt{Status: types.ReceiptStatusFailed}
+	revert(t, r.window[len(r.window)-1], 8)
 	cands, err := r.effectGates()
 	require.NoError(t, err)
 	require.True(t, cands[4].inbound)

@@ -17,6 +17,7 @@
 package attester
 
 import (
+	"context"
 	"math/big"
 	"testing"
 
@@ -26,7 +27,6 @@ import (
 
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/systemtx"
-	"github.com/erigontech/erigon/execution/types"
 )
 
 // inboundGates admits r and runs the gates through the inbound one.
@@ -39,7 +39,7 @@ func (r *request) inboundGates() ([]*protocol.IncomingCall, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := s.checkBinding(cands); err != nil {
+	if err := s.checkBinding(context.Background(), cands); err != nil {
 		return nil, err
 	}
 	return s.checkInbound(cands)
@@ -97,7 +97,7 @@ func TestInboundRefuses(t *testing.T) {
 func TestRevertedDeliveryNamesItsEntry(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-mixed-774")
 	r := newRequest(t, w)
-	r.window[len(r.window)-1].receipts[9] = &types.Receipt{Status: types.ReceiptStatusFailed}
+	revert(t, r.window[len(r.window)-1], 9)
 	_, err := r.inboundGates()
 	require.ErrorContains(t, err, "entry 6: its delivery reverted")
 	rf := (*refusal)(nil)

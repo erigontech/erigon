@@ -17,6 +17,7 @@
 package attester
 
 import (
+	"context"
 	"slices"
 
 	"google.golang.org/grpc/codes"
@@ -177,7 +178,7 @@ func (s *settlement) checkStateChain() error {
 // parents, and in, and returns the public-inputs hash the batch's proof
 // system verifies (proof-signer SPEC §7–§12), with the settlement it is of.
 // Only a batch every gate passes yields a hash.
-func settle(p *profile, window []*checked, pre common.Hash, in *input) (*settlement, common.Hash, error) {
+func settle(ctx context.Context, p *profile, window []*checked, pre common.Hash, in *input) (*settlement, common.Hash, error) {
 	s, err := admit(p, window, pre, in)
 	if err != nil {
 		return nil, common.Hash{}, at("post_batch_calldata", err)
@@ -192,7 +193,7 @@ func settle(p *profile, window []*checked, pre common.Hash, in *input) (*settlem
 	if err != nil {
 		return nil, common.Hash{}, at("block_inspection", err)
 	}
-	if err := s.checkBinding(cands); err != nil {
+	if err := s.checkBinding(ctx, cands); err != nil {
 		return nil, common.Hash{}, at("effect_prefix", err)
 	}
 	inbound, err := s.checkInbound(cands)

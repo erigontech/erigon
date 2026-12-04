@@ -17,6 +17,7 @@
 package stateless
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/erigontech/erigon/common"
@@ -26,38 +27,56 @@ import (
 )
 
 // Siblings verifies block on w and returns, with its result, the hashes of
-// its siblings that carry its first n transactions for each n of prefixes:
-// block's header over those transactions, their receipts and the state they
-// leave. Each prefix executes on w, which holds all the state a prefix
-// reads; the prefix of every transaction seals block itself.
+// its siblings that carry its first n transactions for each n of prefixes,
+// as Seal does.
 func Siblings(config *chain.Config, engine rules.Engine, block *types.Block, w *Witness, prefixes []int) (*Result, []common.Hash, error) {
 	full, err := Verify(config, engine, block, w)
 	if err != nil {
 		return nil, nil, err
 	}
+	hashes, err := Seal(context.Background(), config, engine, block, w, full.Receipts, prefixes)
+	if err != nil {
+		return nil, nil, err
+	}
+	return full, hashes, nil
+}
+
+// Seal returns the hashes of the siblings of block, verified on w with
+// receipts, that carry its first n transactions for each n of prefixes:
+// block's header over those transactions, their receipts and the state they
+// leave. Each shorter prefix executes on w, which holds all the state a prefix
+// reads; the prefix of every transaction is block itself. Seal stops with
+// ctx between executions.
+func Seal(ctx context.Context, config *chain.Config, engine rules.Engine, block *types.Block, w *Witness, receipts types.Receipts, prefixes []int) ([]common.Hash, error) {
 	txs := block.Transactions()
 	out := make([]common.Hash, 0, len(prefixes))
 	for _, n := range prefixes {
 		if n < 0 || n > len(txs) {
-			return nil, nil, fmt.Errorf("prefix of %d of %d transactions", n, len(txs))
+			return nil, fmt.Errorf("prefix of %d of %d transactions", n, len(txs))
 		}
-		receipts := full.Receipts[:n]
+		if n == len(txs) {
+			out = append(out, block.Hash())
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		h := types.CopyHeader(block.Header())
 		h.TxHash = types.DeriveSha(txs[:n])
-		h.ReceiptHash = types.DeriveSha(receipts)
-		h.Bloom = types.CreateBloom(receipts)
+		h.ReceiptHash = types.DeriveSha(receipts[:n])
+		h.Bloom = types.CreateBloom(receipts[:n])
 		h.GasUsed = 0
 		if n > 0 {
 			h.GasUsed = receipts[n-1].CumulativeGasUsed
 		}
 		res, err := Execute(config, engine, types.NewBlockFromStorage(h.Hash(), h, txs[:n], nil, block.Withdrawals(), nil), w)
 		if err != nil {
-			return nil, nil, fmt.Errorf("prefix of %d: %w", n, err)
+			return nil, fmt.Errorf("prefix of %d: %w", n, err)
 		}
 		// A copy: Hash caches, and the root changes after the first.
 		sealed := types.CopyHeader(h)
 		sealed.Root = res.StateRoot
 		out = append(out, sealed.Hash())
 	}
-	return full, out, nil
+	return out, nil
 }

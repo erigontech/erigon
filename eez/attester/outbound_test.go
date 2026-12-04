@@ -17,6 +17,7 @@
 package attester
 
 import (
+	"context"
 	"math/big"
 	"testing"
 
@@ -36,7 +37,7 @@ func (r *request) outboundGates() ([]outbound, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := s.checkBinding(cands); err != nil {
+	if err := s.checkBinding(context.Background(), cands); err != nil {
 		return nil, err
 	}
 	return s.checkOutbound(cands)

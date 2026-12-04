@@ -17,6 +17,7 @@
 package attester
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -36,7 +37,7 @@ func (r *request) daGates() error {
 	if err != nil {
 		return err
 	}
-	if err := s.checkBinding(cands); err != nil {
+	if err := s.checkBinding(context.Background(), cands); err != nil {
 		return err
 	}
 	in, err := s.checkInbound(cands)

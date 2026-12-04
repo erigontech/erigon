@@ -61,7 +61,10 @@ func TestReplayRecordedWindows(t *testing.T) {
 					outbound++
 				}
 			}
-			require.Equal(t, roots, terminal.sealed)
+			require.Nil(t, terminal.sealed, "a block's check seals none of its candidates")
+			sealed, err := terminal.siblings(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, roots, sealed)
 			require.Len(t, terminal.outbound, outbound)
 			for _, o := range terminal.outbound {
 				require.NotNil(t, o.event)
