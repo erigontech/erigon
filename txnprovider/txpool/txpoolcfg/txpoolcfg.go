@@ -137,10 +137,13 @@ const (
 	BlobReplacementTypeMismatch
 	SkippedAfterKZGFailure // an earlier remote blob proof failed in this batch
 	FrameProxyLimit
+	FrameSignerLimit
 )
 
 func (r DiscardReason) String() string {
 	switch r {
+	case FrameSignerLimit:
+		return "frame signer dependency limit reached"
 	case NotSet:
 		return "not set"
 	case Success:
