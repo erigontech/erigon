@@ -226,6 +226,79 @@ func TestParallelBalanceDeltaAbsentCreditReruns(t *testing.T) {
 	require.True(t, be.tasks[0].Task.(*exec.TxTask).NoDeferredCredits.Load(), "the next run does not defer credits")
 }
 
+func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
+	coinbase := accounts.InternAddress(common.Address{0xcb})
+	recipient := accounts.InternAddress(common.Address{0xc4})
+	sender := senderIsCoinbaseKey.address
+	config := chain.TestChainOsakaConfig
+	header := &types.Header{Number: *uint256.NewInt(1), Coinbase: coinbase.Value(), BaseFee: uint256.NewInt(1)}
+	to := common.HexToAddress("0xdd")
+	signer := types.MakeSigner(config, 1, 0)
+	tx := &types.LegacyTx{CommonTx: types.CommonTx{To: &to, GasLimit: 21_000}, GasPrice: *uint256.NewInt(1)}
+	signed, err := types.SignTx(tx, *signer, senderIsCoinbaseKey.key)
+	require.NoError(t, err)
+
+	recipientAcc := accounts.NewAccount()
+	recipientAcc.Balance.SetUint64(100)
+	senderAcc := accounts.NewAccount()
+	senderAcc.Balance.SetUint64(1_000_000)
+
+	// The recorded read set already holds a balance read, so a shallow copy of it
+	// shares the balance map.
+	run := func(t *testing.T, acceptSender bool) (*blockExecutor, *execResult) {
+		t.Helper()
+		be := newDetExecutor(t, 1)
+		be.gasPool = new(protocol.GasPool).AddGas(50_000)
+		result := (&testFinalizeScenario{
+			coinbase: coinbase,
+			config:   config,
+			header:   header,
+			txs:      []types.Transaction{signed},
+		}).buildExecResult()
+		result.TxOut = &state.WriteSet{}
+		result.DeferredCredits = map[accounts.Address]uint256.Int{recipient: *uint256.NewInt(1)}
+		be.tasks[0] = result.Task.(*taskVersion).execTask
+		be.finalizedResults[0] = result
+
+		existing := state.ReadSet{}
+		existing.SetBalance(sender, state.VersionedRead[uint256.Int]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: *uint256.NewInt(5)})
+		be.blockIO.RecordReads(result.Task.Version(), existing)
+		markValidated(be, 0)
+
+		base := newMapStateReader()
+		base.accounts[recipient] = &recipientAcc
+		if acceptSender {
+			base.accounts[sender] = &senderAcc
+		}
+		var stateReader state.StateReader = base
+		blockResult, err := be.advanceCoinbaseAndFinalize(&parallelExecutor{}, nil, &stateReader)
+		require.NoError(t, err)
+		require.Nil(t, blockResult)
+		return be, result
+	}
+
+	t.Run("sender rejected", func(t *testing.T) {
+		be, _ := run(t, false)
+		require.NotContains(t, be.validateTasks.completeList(), 0, "the tx runs again")
+		require.False(t, be.tasks[0].Task.(*exec.TxTask).NoDeferredCredits.Load())
+		reads := be.blockIO.ReadSet(0)
+		require.Equal(t, 1, reads.Len(), "the rejected attempt keeps exactly its recorded reads")
+		_, read := reads.GetBalance(recipient)
+		require.False(t, read, "an unapplied credit must not leak its balance read")
+	})
+
+	t.Run("sender accepted", func(t *testing.T) {
+		be, result := run(t, true)
+		reads := be.blockIO.ReadSet(0)
+		read, ok := reads.GetBalance(recipient)
+		require.True(t, ok, "an applied credit records the balance it read")
+		require.Equal(t, *uint256.NewInt(100), read.Val)
+		write, ok := result.TxOut.GetBalance(recipient)
+		require.True(t, ok)
+		require.Equal(t, *uint256.NewInt(101), write.Val)
+	})
+}
+
 func TestParallelBalanceDeltaTopLevelCredit(t *testing.T) {
 	const txs = 20
 	fx := balanceCreditFixture(t, txs)

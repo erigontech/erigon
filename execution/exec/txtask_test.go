@@ -540,14 +540,23 @@ func TestTxTaskDeferredCreditsWithTracingHooks(t *testing.T) {
 	tx := &types.LegacyTx{CommonTx: types.CommonTx{To: &header.Coinbase, Value: value, GasLimit: 21_000}}
 	tx.SetSender(sender)
 
-	for _, withHooks := range []bool{false, true} {
-		t.Run(fmt.Sprintf("hooks=%t", withHooks), func(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		withHooks  bool
+		noDeferral bool
+	}{
+		{"hooks=false", false, false},
+		{"hooks=true", true, false},
+		{"noDeferredCredits", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ibs := state.New(state.NewNoopReader())
 			defer ibs.Close()
 			evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ibs, config, vm.Config{})
 			task := &TxTask{Header: header, Config: config, Txs: types.Transactions{tx}, EvmBlockContext: blockContext}
+			task.NoDeferredCredits.Store(tc.noDeferral)
 			var traced bool
-			if withHooks {
+			if tc.withHooks {
 				task.Hooks = &tracing.Hooks{
 					OnEnterV2: func(_ int, typ byte, from, to accounts.Address, _ bool, _ []byte, _ mdgas.MdGas, amount uint256.Int, _ []byte) {
 						require.Equal(t, byte(vm.CALL), typ)
@@ -566,8 +575,8 @@ func TestTxTaskDeferredCreditsWithTracingHooks(t *testing.T) {
 			result := task.Execute(evm, engine, nil, ibs, config, nil, datadir.Dirs{}, false)
 			require.NoError(t, result.Err)
 			require.False(t, result.ExecutionResult.Failed())
-			require.Equal(t, withHooks, traced)
-			if withHooks {
+			require.Equal(t, tc.withHooks, traced)
+			if tc.withHooks || tc.noDeferral {
 				require.Empty(t, result.DeferredCredits)
 				write, ok := result.TxOut.GetBalance(coinbase)
 				require.True(t, ok)

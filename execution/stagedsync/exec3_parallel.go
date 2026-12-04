@@ -2321,6 +2321,11 @@ func precompileCallRunsOutOfGas(txTask *exec.TxTask, to accounts.Address) bool {
 	return err == nil && protocol.PrecompileCallRunsOutOfGas(msg, txTask.Rules())
 }
 
+// applyDeferredCredits returns the published balance writes for a deferred-credit
+// batch and appends the balance read behind each credit to reads. A nil write set
+// means a recipient is absent from the committed state, so the caller must re-run
+// the tx without deferral. reads must be caller-owned: only an accepted batch may
+// be merged into the recorded read set.
 func applyDeferredCredits(credits map[accounts.Address]uint256.Int, version state.Version, vm *state.VersionMap, stateReader state.StateReader, reads *state.ReadSet) (*state.WriteSet, error) {
 	writes := &state.WriteSet{}
 	reader := state.NewVersionedStateReader(version.TxIndex, state.ReadSet{}, vm, stateReader)
@@ -2965,9 +2970,9 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				txResult.TxOut = ownedWrites
 			}
 			var credits *state.WriteSet
+			var creditReads state.ReadSet
 			if len(txResult.DeferredCredits) > 0 {
-				reads := be.blockIO.ReadSet(txVersion.TxIndex)
-				applied, err := applyDeferredCredits(txResult.DeferredCredits, txVersion, be.blockState.VersionMap, *stateReader, &reads)
+				applied, err := applyDeferredCredits(txResult.DeferredCredits, txVersion, be.blockState.VersionMap, *stateReader, &creditReads)
 				if err != nil {
 					return nil, err
 				}
@@ -2980,7 +2985,6 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 					be.signalSelfLoopReexec(tx, tx-1)
 					break
 				}
-				be.blockIO.RecordReads(txVersion, reads)
 			}
 			if chainTx, ok := txTask.(*exec.TxTask); ok && chainTx.ChargesSenderAtValidation(int(txVersion.Incarnation)) {
 				senderWrites, charged, err := chargeSenderAtValidation(chainTx, txResult, txVersion, be.blockState.VersionMap, *stateReader)
@@ -3006,6 +3010,9 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				publish(senderWrites)
 			}
 			if credits != nil {
+				reads := be.blockIO.ReadSet(txVersion.TxIndex)
+				reads.MergeFrom(creditReads)
+				be.blockIO.RecordReads(txVersion, reads)
 				publish(credits)
 			}
 			tipWrites, err := txResult.calcFees(taskVer, be.blockState.VersionMap, *stateReader, txTask.Rules())
