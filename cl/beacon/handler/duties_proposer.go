@@ -137,7 +137,7 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 		if err != nil {
 			return nil, err
 		}
-		duties, err = a.getHistoricalProposerDuties(r.Context(), tx, stateGetter, epoch, expectedSlot)
+		duties, err = a.getHistoricalProposerDuties(r.Context(), tx, stateGetter, dependentRoot, epoch, expectedSlot)
 		if err != nil {
 			return nil, err
 		}
@@ -300,7 +300,7 @@ func (a *ApiHandler) readProposerValidatorSet(ctx context.Context, tx kv.Tx, sta
 	return nil, false, nil
 }
 
-func (a *ApiHandler) getHistoricalProposerDuties(ctx context.Context, tx kv.Tx, stateGetter state_accessors.GetValFn, epoch, expectedSlot uint64) ([]proposerDuties, error) {
+func (a *ApiHandler) getHistoricalProposerDuties(ctx context.Context, tx kv.Tx, stateGetter state_accessors.GetValFn, dependentRoot common.Hash, epoch, expectedSlot uint64) ([]proposerDuties, error) {
 	if expectedSlot == a.beaconChainCfg.GenesisSlot {
 		genesisState, err := a.stateReader.ReadHistoricalState(ctx, tx, expectedSlot)
 		if err != nil {
@@ -342,7 +342,7 @@ func (a *ApiHandler) getHistoricalProposerDuties(ctx context.Context, tx kv.Tx, 
 	}
 	if validatorSet == nil {
 		if !recordedBlock && a.stateReader.StateHistoryEnabled() {
-			return a.proposerDutiesForMissedEpoch(ctx, tx, epoch, expectedSlot)
+			return a.proposerDutiesForMissedEpoch(ctx, tx, dependentRoot, epoch, expectedSlot)
 		}
 		return nil, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), fmt.Errorf("validators not found for slot %d", expectedSlot))
 	}
@@ -391,32 +391,51 @@ func (a *ApiHandler) getHistoricalProposerDuties(ctx context.Context, tx kv.Tx, 
 // that recorded no blocks through its empty slots. Proposer selection depends on
 // the state at the epoch start, so the advanced state gives the same duties as a
 // recorded epoch.
-func (a *ApiHandler) proposerDutiesForMissedEpoch(ctx context.Context, tx kv.Tx, epoch, expectedSlot uint64) ([]proposerDuties, error) {
-	const epochsLookback = 2
-	for slot := expectedSlot; slot > 0 && expectedSlot-slot < epochsLookback*a.beaconChainCfg.SlotsPerEpoch; {
-		slot--
-		recorded, err := a.hasRecordedBlock(ctx, tx, slot)
-		if err != nil {
-			return nil, err
-		}
-		if !recorded {
-			continue
-		}
-		priorState, err := a.stateReader.ReadHistoricalState(ctx, tx, slot)
-		if err != nil {
-			return nil, err
-		}
-		if priorState == nil {
-			return nil, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), fmt.Errorf("state at canonical block slot %d is unavailable for missed epoch %d", slot, epoch))
-		}
-		if err := transition.DefaultMachine.ProcessSlots(priorState, expectedSlot); err != nil {
-			return nil, err
-		}
-		duties := make([]proposerDuties, a.beaconChainCfg.SlotsPerEpoch)
-		if err := fillProposerDutiesFromState(duties, priorState, epoch, expectedSlot); err != nil {
-			return nil, err
-		}
-		return duties, nil
+func (a *ApiHandler) proposerDutiesForMissedEpoch(ctx context.Context, tx kv.Tx, dependentRoot common.Hash, epoch, expectedSlot uint64) ([]proposerDuties, error) {
+	slot, err := blockSlotForRoot(tx, dependentRoot)
+	if err != nil {
+		return nil, err
 	}
-	return nil, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), fmt.Errorf("no recent canonical state to advance for missed epoch %d", epoch))
+	if slot == nil {
+		return nil, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), fmt.Errorf("dependent root for missed epoch %d has no canonical block slot", epoch))
+	}
+	if *slot >= expectedSlot {
+		return nil, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), fmt.Errorf("state at slot %d does not precede missed epoch %d", *slot, epoch))
+	}
+	priorState, err := a.stateReader.ReadHistoricalState(ctx, tx, *slot)
+	if err != nil {
+		return nil, err
+	}
+	if priorState == nil {
+		return nil, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), fmt.Errorf("state at canonical block slot %d is unavailable for missed epoch %d", *slot, epoch))
+	}
+	if err := transition.DefaultMachine.ProcessSlots(priorState, expectedSlot); err != nil {
+		return nil, err
+	}
+	duties := make([]proposerDuties, a.beaconChainCfg.SlotsPerEpoch)
+	if err := fillProposerDutiesFromState(duties, priorState, epoch, expectedSlot); err != nil {
+		return nil, err
+	}
+	return duties, nil
+}
+
+// blockSlotForRoot resolves a block root to its slot. The root-to-slot index is
+// not retained for every snapshot-backed block, so fall back to the stored
+// header.
+func blockSlotForRoot(tx kv.Tx, root common.Hash) (*uint64, error) {
+	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+	if err != nil {
+		return nil, err
+	}
+	if slot != nil {
+		return slot, nil
+	}
+	header, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
+	if err != nil {
+		return nil, err
+	}
+	if header == nil {
+		return nil, nil
+	}
+	return &header.Header.Slot, nil
 }

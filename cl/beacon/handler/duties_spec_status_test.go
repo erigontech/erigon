@@ -562,7 +562,7 @@ func TestHistoricalProposerDutiesValidatorTableRewind(t *testing.T) {
 		}
 		return tx.GetOne(table, key)
 	}
-	duties, err := handler.getHistoricalProposerDuties(t.Context(), tx, getter, 3, 96)
+	duties, err := handler.getHistoricalProposerDuties(t.Context(), tx, getter, common.Hash{}, 3, 96)
 	require.Equal(t, uint64(95), validatorTable.Slot())
 	require.Error(t, err, "returned %d proposer duties after rewind", len(duties))
 	var endpointErr *beaconhttp.EndpointError
