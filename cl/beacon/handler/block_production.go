@@ -1164,10 +1164,9 @@ func (a *ApiHandler) setBuilderRouteHeader(w http.ResponseWriter, root common.Ha
 }
 
 // relayCanReplaceLocalPayload reports whether a relay bid may make the block after the local payload failed. Only a
-// busy execution module leaves the slot to the relay bid: any other local failure, such as a syncing EL, shows that
-// the EL did not validate the head. A busy error says nothing about the head, so the head must also be neither
-// optimistic nor invalidated, and the block must still be in time for the attestation deadline, which a forkchoice
-// update that retries while busy can pass.
+// busy execution module qualifies: a syncing EL did not validate the head, and a payload that the EL returned but that
+// failed a check is a local fault that must surface as an error. A busy error says nothing about the head, so the head
+// must also be neither optimistic nor invalidated, and the relay must still have time to reveal the payload.
 func (a *ApiHandler) relayCanReplaceLocalPayload(ctx context.Context, localErr error, baseBlockRoot common.Hash, targetSlot uint64, stateVersion clparams.StateVersion) bool {
 	if ctx.Err() != nil || classifyProductionError(localErr) != productionErrorBusy {
 		return false
@@ -1175,8 +1174,16 @@ func (a *ApiHandler) relayCanReplaceLocalPayload(ctx context.Context, localErr e
 	if a.forkchoiceStore.IsRootOptimistic(baseBlockRoot) || a.forkchoiceStore.IsBlockInvalid(baseBlockRoot) {
 		return false
 	}
-	attestationDeadline := a.ethClock.GetSlotTime(targetSlot).Add(attestationDue(a.beaconChainCfg, stateVersion))
-	return time.Now().Before(attestationDeadline)
+	cutoff := a.ethClock.GetSlotTime(targetSlot).Add(relayFallbackCutoff(attestationDue(a.beaconChainCfg, stateVersion)))
+	return time.Now().Before(cutoff)
+}
+
+// relayFallbackCutoff is the latest offset from the slot start at which a relay bid may replace a failed local payload.
+// It keeps half of the publication margin for signing the blinded block and for the relay to reveal and publish it
+// before the attestation deadline. The other half lets a collection that stayed busy until the prepared collection
+// point still qualify.
+func relayFallbackCutoff(due time.Duration) time.Duration {
+	return due - payloadPublicationMargin(due)/2
 }
 
 func (a *ApiHandler) produceBlock(

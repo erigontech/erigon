@@ -1467,29 +1467,41 @@ func localCollectionFailsForTest(err error) func(*execution_client.MockExecution
 	}
 }
 
-// forkchoiceUpdateBusyForTest makes the forkchoice update of the local payload fail with a busy execution module.
+// forkchoiceUpdateBusyForTest makes the forkchoice update of the local payload fail as the direct execution client
+// does when the execution module stays busy: after 30 attempts with 5.11 s of backoff in total.
 func forkchoiceUpdateBusyForTest(engine *execution_client.MockExecutionEngine, _ []byte, _ *cltypes.Eth1Block) {
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return(nil, chainreader.ErrExecutionBusy)
+		DoAndReturn(func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error) {
+			time.Sleep(5110 * time.Millisecond)
+			return nil, chainreader.ErrExecutionBusy
+		})
 }
 
+// relayFallbackCutoffForTest is the relay fallback cutoff of the mainnet test handler before Gloas: the 4 s attestation
+// deadline less half of its 1 s publication margin.
+const relayFallbackCutoffForTest = 3500 * time.Millisecond
+
 // Before Gloas, a valid relay bid makes the block when the execution module is busy, in the forkchoice update or for
-// the whole collection window, before the attestation deadline. The bid value does not matter: the alternative is a
-// missed slot.
+// the whole collection window, before the relay fallback cutoff. A busy forkchoice update fails only after its
+// retries, so it leaves time for the relay only for a request made before the slot start. The bid value does not
+// matter: the alternative is a missed slot.
 func TestProductionUsesTheRelayBidWhenTheLocalPayloadIsBusy(t *testing.T) {
+	busy := localCollectionFailsForTest(chainreader.ErrExecutionBusy)
 	for _, test := range []struct {
 		name        string
 		value       string
+		slotAge     time.Duration
 		configureEL func(*execution_client.MockExecutionEngine, []byte, *cltypes.Eth1Block)
 	}{
-		{"busy collection", "1000000", localCollectionFailsForTest(chainreader.ErrExecutionBusy)},
-		{"busy collection, value 0", "0", localCollectionFailsForTest(chainreader.ErrExecutionBusy)},
-		{"busy forkchoice update", "1000000", forkchoiceUpdateBusyForTest},
+		{"busy collection", "1000000", 0, busy},
+		{"busy collection, value 0", "0", 0, busy},
+		{"busy collection just before the cutoff", "1000000", relayFallbackCutoffForTest - time.Millisecond, busy},
+		{"busy forkchoice update, request 2 s before the slot", "1000000", -2 * time.Second, forkchoiceUpdateBusyForTest},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var header *builder.ExecutionHeader
-				r, err := produceBlockWithBuilderAndLocalResult(t, t.Context(), 0, 100,
+				r, err := produceBlockWithBuilderAndLocalResult(t, t.Context(), test.slotAge, 100,
 					test.configureEL, relayHeaderForTest(t, &header, test.value, false))
 				block := r.block
 
@@ -1560,8 +1572,8 @@ func TestProductionFailsWhenTheLocalPayloadIsMissingAndNoRelayBidCanBeUsed(t *te
 		{"invalidated head", 100, false, 0, busy, func(f *forkchoice_mock.ForkChoiceStorageMock) {
 			f.InvalidBlocks = map[common.Hash]struct{}{productionTestBaseBlockRoot: {}}
 		}, chainreader.ErrExecutionBusy.Error()},
-		// The forkchoice update can stay busy for seconds before it fails.
-		{"attestation deadline passed", 100, false, 10 * time.Second, forkchoiceUpdateBusyForTest, nil, chainreader.ErrExecutionBusy.Error()},
+		{"cutoff reached", 100, false, relayFallbackCutoffForTest, busy, nil, chainreader.ErrExecutionBusy.Error()},
+		{"busy forkchoice update, request at the slot start", 100, false, 0, forkchoiceUpdateBusyForTest, nil, chainreader.ErrExecutionBusy.Error()},
 		{"EL syncing", 100, false, 0, func(engine *execution_client.MockExecutionEngine, _ []byte, _ *cltypes.Eth1Block) {
 			engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 				Return(nil, nil)
@@ -1631,9 +1643,7 @@ func produceBlockWithBuilderForTest(
 	configureBuilder func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash),
 ) *cltypes.BlindOrExecutionBeaconBlock {
 	t.Helper()
-	r, err := produceBlockWithBuilderAndLocalResult(t, t.Context(), 10*time.Second, 1, nil, configureBuilder)
-	require.NoError(t, err)
-	return r.block
+	return produceBlockWithBuilderAt(t, 10*time.Second, 0, 1, configureBuilder).block
 }
 
 type builderProductionForTest struct {
@@ -1681,8 +1691,7 @@ func produceBlockWithBuilderAt(
 var productionTestBaseBlockRoot = common.Hash{0x41}
 
 // produceBlockWithBuilderAndLocalResult produces a block for a slot that started slotAge before production. Its local
-// payload is set up by configureEL with a payload that carries the expected withdrawals, or collected with a value of
-// 7 wei when configureEL is nil.
+// payload is set up by configureEL with a payload that carries the expected withdrawals.
 func produceBlockWithBuilderAndLocalResult(
 	t *testing.T,
 	ctx context.Context,
@@ -1712,14 +1721,7 @@ func produceBlockWithBuilderAndLocalResult(
 	require.NoError(t, err)
 	payload.Withdrawals = solid.NewStaticListSSZFromList(expected.Withdrawals, int(handler.beaconChainCfg.MaxWithdrawalsPerPayload), new(cltypes.Withdrawal).EncodingSizeSSZ())
 	engine := execution_client.NewMockExecutionEngine(ctrl)
-	if configureEL != nil {
-		configureEL(engine, payloadID, payload)
-	} else {
-		engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-			Return(payloadID, nil)
-		engine.EXPECT().GetAssembledBlock(gomock.Any(), payloadID, clparams.ElectraVersion).
-			Return(payload, &engine_types.BlobsBundle{}, nil, big.NewInt(7), nil)
-	}
+	configureEL(engine, payloadID, payload)
 	handler.engine = engine
 
 	r := builderProductionForTest{slotStart: time.Now().Add(-slotAge)}
