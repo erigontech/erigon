@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/pool"
+	"github.com/erigontech/erigon/common/ssz"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -278,14 +279,11 @@ func readBlockHeaderFromSnapshot(r io.Reader, cfg *clparams.BeaconChainConfig, e
 	return blockHeader, blockNumber, blockHash, decodedBodyRoot, nil
 }
 
-type sszEncodable interface {
-	EncodeSSZ(buf []byte) ([]byte, error)
-}
-
-// checkCanonicalBlockEncoding rejects payloads that decode to the stored block but do not re-encode
-// to the same bytes, such as non-canonical container offsets with gaps.
-func checkCanonicalBlockEncoding(encoded []byte, block sszEncodable) error {
-	canonical, err := block.EncodeSSZ(nil)
+func checkCanonicalBlockEncoding(encoded []byte, block ssz.Marshaler) error {
+	buf := pool.GetBuffer()
+	defer pool.PutBuffer(buf)
+	buf.Grow(len(encoded))
+	canonical, err := block.EncodeSSZ(buf.AvailableBuffer())
 	if err != nil {
 		return err
 	}
