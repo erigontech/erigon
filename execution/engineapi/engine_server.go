@@ -512,12 +512,23 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		return nil, &rpc.UnsupportedForkError{Message: "Unsupported fork"}
 	}
 
+	// A payload over the transaction count bound is INVALID. Its latest valid ancestor is known only when its
+	// parent is valid or known bad, and then only once the payload is well formed, so the checks below still run
+	// and the payload is answered after the blob checks. Otherwise latestValidHash is null.
+	var gasLimitErr error
+	var gasLimitLatestValid *common.Hash
 	minTxBlockGas := mdgas.MinTxBlockGas(e.config.IsLondon(header.Number.Uint64()), e.config.IsPrague(header.Time), e.config.IsAmsterdam(header.Time))
 	if uint64(len(req.Transactions)) > header.GasLimit/minTxBlockGas {
-		return &engine_types.PayloadStatus{
-			Status:          engine_types.InvalidStatus,
-			ValidationError: engine_types.NewStringifiedError(fmt.Errorf("%w: %d transactions use at least %d gas each", protocol.ErrGasLimitReached, len(req.Transactions), minTxBlockGas)),
-		}, nil
+		gasLimitErr = fmt.Errorf("%w: %d transactions use at least %d gas each", protocol.ErrGasLimitReached, len(req.Transactions), minTxBlockGas)
+		if gasLimitLatestValid, err = e.parentLatestValidHash(ctx, req.ParentHash, uint64(req.BlockNumber)); err != nil {
+			return nil, err
+		}
+		if gasLimitLatestValid == nil {
+			return &engine_types.PayloadStatus{
+				Status:          engine_types.InvalidStatus,
+				ValidationError: engine_types.NewStringifiedError(gasLimitErr),
+			}, nil
+		}
 	}
 
 	// A header error only skips the early sender recovery, as the block validation rejects the header
@@ -539,10 +550,15 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	if deriveBlobHashes {
 		expectedBlobHashes = make([]common.Hash, 0, e.config.GetMaxBlobsPerBlock(header.Time))
 	}
-	txs, transactions, expectedBlobHashes, invalidTransactionStatus := e.decodePayloadTransactions(req.Transactions, uint64(req.GasLimit), e.config.IsAmsterdam(uint64(req.Timestamp)), deriveBlobHashes, expectedBlobHashes)
+	// The payload is already rejected for its gas limit, so its transactions are only decoded.
+	txGasLimit := uint64(req.GasLimit)
+	if gasLimitErr != nil {
+		txGasLimit = math.MaxUint64
+	}
+	txs, transactions, expectedBlobHashes, invalidTransactionStatus := e.decodePayloadTransactions(req.Transactions, txGasLimit, e.config.IsAmsterdam(uint64(req.Timestamp)), deriveBlobHashes, expectedBlobHashes)
 
 	var sendersRecovery *exec.SendersRecovery
-	if headerErr == nil && invalidTransactionStatus == nil && len(transactions) > 0 {
+	if headerErr == nil && gasLimitErr == nil && invalidTransactionStatus == nil && len(transactions) > 0 {
 		sendersRecovery = exec.StartSendersRecovery(ctx, types.MakeSigner(e.config, req.BlockNumber.Uint64(), uint64(req.Timestamp)), transactions)
 	}
 	header.TxHash = types.DeriveSha(types.BinaryTransactions(txs))
@@ -564,7 +580,9 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	if invalidTransactionStatus != nil {
 		return invalidTransactionStatus, nil
 	}
-	if blockAccessListErr != nil {
+	// An access list over the gas limit budget is not decoded past the budget. Only its decoding without the
+	// budget tells whether it is well formed.
+	if blockAccessListErr != nil && (gasLimitErr == nil || !errors.Is(blockAccessListErr, types.ErrBlockAccessListTooLarge) || !blockAccessListIsWellFormed(*req.BlockAccessList)) {
 		return &engine_types.PayloadStatus{
 			Status:          engine_types.InvalidStatus,
 			ValidationError: engine_types.NewStringifiedError(blockAccessListErr),
@@ -601,6 +619,13 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 				ValidationError: engine_types.NewStringifiedErrorFromString(err.Error()),
 			}, nil
 		}
+	}
+	if gasLimitErr != nil {
+		return &engine_types.PayloadStatus{
+			Status:          engine_types.InvalidStatus,
+			LatestValidHash: gasLimitLatestValid,
+			ValidationError: engine_types.NewStringifiedError(gasLimitErr),
+		}, nil
 	}
 
 	possibleStatus, err := e.getQuickPayloadStatusIfPossible(ctx, blockHash, uint64(req.BlockNumber), header.ParentHash, parent, true, defaultReadinessWait)
@@ -1304,6 +1329,35 @@ func ancestorRejected(ancestor common.Hash, ancestorErr string) string {
 		return ""
 	}
 	return fmt.Sprintf("ancestor %s rejected: %s", ancestor, ancestorErr)
+}
+
+// parentLatestValidHash returns the latest valid ancestor of a payload that is invalid on its own: the zero hash
+// for a pre-TTD parent, the latest valid ancestor of a known bad parent, the parent when it is canonical or
+// validated, as getQuickPayloadStatusIfPossible decides, and nil when it cannot be determined.
+func (e *EngineServer) parentLatestValidHash(ctx context.Context, parentHash common.Hash, blockNumber uint64) (*common.Hash, error) {
+	if e.config.TerminalTotalDifficulty != nil {
+		if td := e.chainRW.GetTd(ctx, parentHash, blockNumber-1); td != nil && td.Cmp(e.config.TerminalTotalDifficulty) < 0 {
+			return &common.Hash{}, nil
+		}
+	}
+	if bad, lastValidHash, _ := e.blockDownloader.IsBadHeader(parentHash); bad {
+		return latestValidOrNull(lastValidHash), nil
+	}
+	isCanonical, err := e.chainRW.IsCanonicalHash(ctx, parentHash)
+	if err != nil {
+		return nil, err
+	}
+	if isCanonical || e.chainRW.IsValidated(parentHash) {
+		return &parentHash, nil
+	}
+	return nil, nil
+}
+
+// blockAccessListIsWellFormed reports whether a block access list decodes and keeps its EIP-7928 ordering,
+// whatever its size.
+func blockAccessListIsWellFormed(raw []byte) bool {
+	blockAccessList, err := types.DecodeBlockAccessListSidecar(raw)
+	return err == nil && blockAccessList.BlockAccessList().Validate() == nil
 }
 
 func latestValidOrNull(h common.Hash) *common.Hash {
