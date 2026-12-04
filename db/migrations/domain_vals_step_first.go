@@ -46,8 +46,9 @@ func upgradeDomainValsTable(tx kv.RwTx, cfg statecfg.DomainCfg, tmpDir string, l
 	if err != nil {
 		return err
 	}
+	defer c.Close()
 	_, isDupSort := c.(kv.CursorDupSort)
-	c.Close()
+	c.Close() // the table can't be re-created with an open cursor
 	rows := etl.NewCollector(cfg.ValuesTable, tmpDir, etl.NewSortableBuffer(etl.BufferOptimalSize), logger)
 	defer rows.Close()
 	var newKey, prevKey []byte
