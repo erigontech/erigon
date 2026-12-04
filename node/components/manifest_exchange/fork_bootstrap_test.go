@@ -175,3 +175,47 @@ func TestOnForkBootstrapRequired_UnboundIsNoOp(t *testing.T) {
 		})
 	})
 }
+
+// Every file the parent's manifest lists is the parent's data, so a fork node
+// may exchange it with anyone.
+func TestOnForkBootstrapRequired_ReportsTheParentsFilesAsPublic(t *testing.T) {
+	dir := t.TempDir()
+	inv := makeInventory(t)
+	manifestPath, manifestHash := seedPeerManifest(t, dir, inv)
+
+	p := &Provider{log: log.New()}
+	var mu sync.Mutex
+	public := map[[20]byte]struct{}{}
+	p.SetParentFilesPublic(func(hashes ...[20]byte) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, h := range hashes {
+			public[h] = struct{}{}
+		}
+	})
+	bus := newTestBus()
+	fetcher := newMockFetcher()
+	fetcher.register(manifestHash, manifestPath)
+	require.NoError(t, p.BindBus(context.Background(), bus, fetcher, log.New()))
+	t.Cleanup(func() { _ = p.UnbindBus() })
+	captured := captureSyntheticManifest(t, p)
+
+	p.onForkBootstrapRequired(flow.ForkBootstrapRequired{
+		Parent:             "mainnet",
+		CutBlock:           20_000_000,
+		ParentManifestHash: manifestHash,
+	})
+	require.Eventually(t, func() bool {
+		p.fetchWG.Wait()
+		bus.WaitAsync()
+		return len(*captured) == 1
+	}, 2*time.Second, 25*time.Millisecond)
+
+	got := (*captured)[0]
+	mu.Lock()
+	defer mu.Unlock()
+	require.NotEmpty(t, got.Blocks)
+	for _, e := range got.Blocks {
+		require.Contains(t, public, e.TorrentHash, "parent file %s was not reported public", e.Name)
+	}
+}
