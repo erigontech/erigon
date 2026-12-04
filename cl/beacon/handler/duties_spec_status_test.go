@@ -562,7 +562,7 @@ func TestHistoricalProposerDutiesValidatorTableRewind(t *testing.T) {
 		}
 		return tx.GetOne(table, key)
 	}
-	duties, err := handler.getHistoricalProposerDuties(t.Context(), tx, getter, common.Hash{}, 3, 96)
+	duties, err := handler.getHistoricalProposerDuties(t.Context(), tx, getter, 3, 96)
 	require.Equal(t, uint64(95), validatorTable.Slot())
 	require.Error(t, err, "returned %d proposer duties after rewind", len(duties))
 	var endpointErr *beaconhttp.EndpointError
@@ -1433,11 +1433,14 @@ func TestHistoricalProposerDutiesForWholeMissedEpoch(t *testing.T) {
 
 	status, want := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/v1/validator/duties/proposer/4", "")
 	require.Equal(t, http.StatusOK, status, want)
+	status, wantV2 := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/v2/validator/duties/proposer/4", "")
+	require.Equal(t, http.StatusOK, status, wantV2)
 
 	// A fully missed epoch has no recorded rows. Its proposers still follow from
 	// the last state before the epoch advanced through the empty slots.
 	mockBlocks := h.blockReader.(*tests.MockBlockReader)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		require.NoError(t, tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(95)))
 		for slot := uint64(128); slot < 160; slot++ {
 			delete(mockBlocks.U, slot)
 			if err := tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(slot)); err != nil {
@@ -1453,4 +1456,7 @@ func TestHistoricalProposerDutiesForWholeMissedEpoch(t *testing.T) {
 	status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/v1/validator/duties/proposer/4", "")
 	require.Equal(t, http.StatusOK, status, body)
 	require.JSONEq(t, want, body)
+	status, body = dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/v2/validator/duties/proposer/4", "")
+	require.Equal(t, http.StatusOK, status, body)
+	require.JSONEq(t, wantV2, body)
 }
