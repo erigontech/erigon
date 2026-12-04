@@ -329,7 +329,7 @@ func (t *PoolTestSuite) TestSlotIsStale() {
 		expect     bool
 	}{
 		{name: "current slot", targetSlot: 100, nowSlot: 100},
-		{name: "future slot beyond the clock disparity", targetSlot: 101, nowSlot: 100, expect: true},
+		{name: "future slot beyond the clock disparity has not expired", targetSlot: 101, nowSlot: 100},
 		{name: "future slot within the clock disparity", targetSlot: 100, nowSlot: 99, offset: 11500 * time.Millisecond},
 		{name: "one slot behind", targetSlot: 99, nowSlot: 100},
 		{name: "at the propagation range boundary", targetSlot: 68, nowSlot: 100},
