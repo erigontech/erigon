@@ -1796,6 +1796,42 @@ func testPoolContributionIsReported(t *testing.T, ignored error) {
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
 }
 
+func TestPoolContributionsAndProofsChecksEachContribution(t *testing.T) {
+	zeroBits := func(length int) string {
+		return fmt.Sprintf(`[{"message":{"contribution":{"aggregation_bits":"0x%x"}}}]`, make([]byte, length))
+	}
+	for _, test := range []struct {
+		name      string
+		body      string
+		processed int
+		status    int
+	}{
+		{name: "null", body: `[null]`, status: http.StatusBadRequest},
+		{name: "no message", body: `[{}]`, status: http.StatusBadRequest},
+		{name: "no contribution", body: `[{"message":{}}]`, status: http.StatusBadRequest},
+		{name: "empty", body: zeroBits(cltypes.DefaultSyncCommitteeAggregationBitsSize), status: http.StatusOK},
+		{name: "empty of the wrong length", body: zeroBits(1), processed: 1, status: http.StatusBadRequest},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, _, _, s, _, handler, _, sd, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+			require.NoError(t, sd.OnHeadState(s))
+			ctrl := gomock.NewController(t)
+			service := services_mock.NewMockSyncContributionService(ctrl)
+			service.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(errors.New("wrong length")).Times(test.processed)
+			handler.syncContributionAndProofsService = service
+			mockGossip := gossip_mock.NewMockGossip(ctrl)
+			mockGossip.EXPECT().Publish(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			handler.gossipManager = mockGossip
+
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/contribution_and_proofs", strings.NewReader(test.body))
+			request.Header.Set("Content-Type", "application/json")
+			require.NotPanics(t, func() { handler.PostEthV1ValidatorContributionsAndProofs(recorder, request) })
+			require.Equal(t, test.status, recorder.Code, recorder.Body.String())
+		})
+	}
+}
+
 // The next committee signs for the last slot of a period, so a message for that slot goes to the
 // validator's subnet in the next committee even while the head is one slot behind.
 func TestPoolSyncCommitteesPublishesTheLastSlotOfAPeriodOnTheNextCommitteeSubnet(t *testing.T) {

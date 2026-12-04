@@ -1,13 +1,16 @@
 package forkchoice
 
 import (
+	"context"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/caches"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -42,10 +45,10 @@ func newTestForkChoiceStore(secondsPerSlot, intervalsPerSlot, slotsPerEpoch, glo
 }
 
 func TestGetAttestationDueMs_PreGloas(t *testing.T) {
-	// Pre-GLOAS: 12 * 3333 / 10 = 3999 ms
+	// Pre-GLOAS: 3333 basis points of 12 seconds rounds to 4000 ms
 	f := newTestForkChoiceStore(12, 3, 32, math.MaxUint64, 0, 0)
-	require.Equal(t, uint64(3999), f.getAttestationDueMs(0))
-	require.Equal(t, uint64(3999), f.getAttestationDueMs(100))
+	require.Equal(t, uint64(4000), f.getAttestationDueMs(0))
+	require.Equal(t, uint64(4000), f.getAttestationDueMs(100))
 }
 
 func TestGetAttestationDueMs_PostGloas(t *testing.T) {
@@ -54,7 +57,7 @@ func TestGetAttestationDueMs_PostGloas(t *testing.T) {
 	require.Equal(t, uint64(3000), f.getAttestationDueMs(10))
 	require.Equal(t, uint64(3000), f.getAttestationDueMs(100))
 	// Pre-GLOAS epoch keeps the pre-GLOAS deadline
-	require.Equal(t, uint64(3999), f.getAttestationDueMs(9))
+	require.Equal(t, uint64(4000), f.getAttestationDueMs(9))
 }
 
 func TestGetAggregateDueMs_PreGloas(t *testing.T) {
@@ -200,16 +203,16 @@ func TestShouldApplyProposerBoost_ForkTransition(t *testing.T) {
 
 func TestRecordBlockTimelinessUsesMilliseconds(t *testing.T) {
 	t.Run("pre-Gloas", func(t *testing.T) {
-		f := newTestForkChoiceStore(5, 3, 32, math.MaxUint64, 0, 1665)
+		f := newTestForkChoiceStore(5, 3, 32, math.MaxUint64, 0, 1666)
 		block := &cltypes.BeaconBlock{Slot: 0}
 
-		f.recordBlockTimeliness(block, common.Hash{0x01})
+		f.recordBlockTimeliness(block, common.Hash{0x01}, f.timeMs.Load())
 		timeliness, ok := f.getBlockTimeliness(common.Hash{0x01})
 		require.True(t, ok)
 		require.True(t, timeliness[clparams.AttestationTimelinessIndex])
 
 		f.timeMs.Store(1700)
-		f.recordBlockTimeliness(block, common.Hash{0x02})
+		f.recordBlockTimeliness(block, common.Hash{0x02}, f.timeMs.Load())
 		timeliness, ok = f.getBlockTimeliness(common.Hash{0x02})
 		require.True(t, ok)
 		require.False(t, timeliness[clparams.AttestationTimelinessIndex])
@@ -218,7 +221,7 @@ func TestRecordBlockTimelinessUsesMilliseconds(t *testing.T) {
 	t.Run("Gloas", func(t *testing.T) {
 		f := newTestForkChoiceStore(5, 3, 32, 0, 0, 3800)
 		blockRoot := common.Hash{0x03}
-		f.recordBlockTimeliness(&cltypes.BeaconBlock{Slot: 0}, blockRoot)
+		f.recordBlockTimeliness(&cltypes.BeaconBlock{Slot: 0}, blockRoot, f.timeMs.Load())
 
 		timeliness, ok := f.getBlockTimeliness(blockRoot)
 		require.True(t, ok)
@@ -238,12 +241,12 @@ func TestRecordBlockTimelinessDeadlines(t *testing.T) {
 		timelyAtMs      uint64
 		lateAtMs        uint64
 	}{
-		{name: "12s pre-Gloas attestation", secondsPerSlot: 12, gloasForkEpoch: math.MaxUint64, timelinessIndex: clparams.AttestationTimelinessIndex, timelyAtMs: 3998, lateAtMs: 3999},
-		{name: "12s pre-Gloas attestation non-zero genesis", secondsPerSlot: 12, gloasForkEpoch: math.MaxUint64, genesisTime: 1606824023, slot: 1, timelinessIndex: clparams.AttestationTimelinessIndex, timelyAtMs: 3998, lateAtMs: 3999},
+		{name: "12s pre-Gloas attestation", secondsPerSlot: 12, gloasForkEpoch: math.MaxUint64, timelinessIndex: clparams.AttestationTimelinessIndex, timelyAtMs: 3999, lateAtMs: 4000},
+		{name: "12s pre-Gloas attestation non-zero genesis", secondsPerSlot: 12, gloasForkEpoch: math.MaxUint64, genesisTime: 1606824023, slot: 1, timelinessIndex: clparams.AttestationTimelinessIndex, timelyAtMs: 3999, lateAtMs: 4000},
 		{name: "12s Gloas attestation", secondsPerSlot: 12, gloasForkEpoch: 0, timelinessIndex: clparams.AttestationTimelinessIndex, timelyAtMs: 2999, lateAtMs: 3000},
 		{name: "12s Gloas PTC", secondsPerSlot: 12, gloasForkEpoch: 0, timelinessIndex: clparams.PtcTimelinessIndex, timelyAtMs: 8999, lateAtMs: 9000},
 		{name: "5s Gloas PTC", secondsPerSlot: 5, gloasForkEpoch: 0, timelinessIndex: clparams.PtcTimelinessIndex, timelyAtMs: 3749, lateAtMs: 3750},
-		{name: "5s pre-Gloas attestation", secondsPerSlot: 5, gloasForkEpoch: math.MaxUint64, timelinessIndex: clparams.AttestationTimelinessIndex, timelyAtMs: 1665, lateAtMs: 1666},
+		{name: "5s pre-Gloas attestation", secondsPerSlot: 5, gloasForkEpoch: math.MaxUint64, timelinessIndex: clparams.AttestationTimelinessIndex, timelyAtMs: 1666, lateAtMs: 1667},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			for _, check := range []struct {
@@ -259,7 +262,7 @@ func TestRecordBlockTimelinessDeadlines(t *testing.T) {
 					f := newTestForkChoiceStore(test.secondsPerSlot, 3, 32, test.gloasForkEpoch, test.genesisTime, timeMs)
 					blockRoot := common.Hash{byte(test.timelinessIndex), byte(check.timeMs), byte(check.timeMs >> 8)}
 
-					f.recordBlockTimeliness(&cltypes.BeaconBlock{Slot: test.slot}, blockRoot)
+					f.recordBlockTimeliness(&cltypes.BeaconBlock{Slot: test.slot}, blockRoot, f.timeMs.Load())
 
 					timeliness, ok := f.getBlockTimeliness(blockRoot)
 					require.True(t, ok)
@@ -285,6 +288,99 @@ func TestSlotStartTickDoesNotMakeLateLocalBlockTimely(t *testing.T) {
 	assert.Zero(t, f.ProposerBoostRoot())
 }
 
+func slotStartTimeMs(f *ForkChoiceStore, slot uint64) uint64 {
+	return (f.genesisTime + slot*f.beaconCfg.SecondsPerSlot) * 1000
+}
+
+// onBlockWaitingForLock calls OnBlock while f.mu is held and runs whileWaiting once OnBlock waits for it.
+func onBlockWaitingForLock(t *testing.T, f *ForkChoiceStore, block *cltypes.SignedBeaconBlock, whileWaiting func()) {
+	t.Helper()
+	f.mu.Lock()
+	onBlockDone := make(chan error, 1)
+	go func() { onBlockDone <- f.OnBlock(context.Background(), block, false, true, false) }()
+	require.Eventually(t, func() bool { return f.blocksProcessing.Load() == 1 }, lockScopeTimeout, time.Millisecond)
+	whileWaiting()
+	f.mu.Unlock()
+	require.NoError(t, awaitOnBlock(t, onBlockDone))
+}
+
+// importParent imports the parent of the ex-ante fixture block at the start of its slot, so the
+// parent holds the proposer boost.
+func importParent(t *testing.T, engine execution_client.ExecutionEngine) (*ForkChoiceStore, *cltypes.SignedBeaconBlock) {
+	t.Helper()
+	f, parent, _, block := buildExAnteStoreBeforeBlocks(t, engine, nil)
+	f.OnTick(slotStartTimeMs(f, parent.Block.Slot))
+	require.NoError(t, f.OnBlock(t.Context(), parent, false, true, false))
+	return f, block
+}
+
+// importBlockWhileTimePasses imports a block of the slot after its parent, entering OnBlock
+// 3 s into the slot, and runs duringEL with the block's slot while the EL validates the payload.
+func importBlockWhileTimePasses(t *testing.T, duringEL func(f *ForkChoiceStore, slot uint64)) (*ForkChoiceStore, common.Hash) {
+	t.Helper()
+	engine, elEntered, releaseEL := blockingEngine(t, 1, execution_client.PayloadStatusValidated, nil)
+	f, block := importParent(t, engine)
+	f.OnTick(slotStartTimeMs(f, block.Block.Slot) + 3000)
+	onBlockDone := make(chan error, 1)
+	go func() { onBlockDone <- f.OnBlock(context.Background(), block, true, true, false) }()
+	awaitSignal(t, elEntered, "NewPayload to start")
+	duringEL(f, block.Block.Slot)
+	close(releaseEL)
+	require.NoError(t, awaitOnBlock(t, onBlockDone))
+	return f, mustRoot(t, block)
+}
+
+// A block that enters the import before the attestation deadline stays timely and gets the boost,
+// although the EL returns after the deadline.
+func TestBlockTimelinessUsesTimeWhenImportStarts(t *testing.T) {
+	f, root := importBlockWhileTimePasses(t, func(f *ForkChoiceStore, slot uint64) {
+		f.OnTick(slotStartTimeMs(f, slot) + 4500)
+	})
+
+	timeliness, ok := f.getBlockTimeliness(root)
+	require.True(t, ok)
+	assert.True(t, timeliness[clparams.AttestationTimelinessIndex])
+	assert.Equal(t, root, f.ProposerBoostRoot())
+}
+
+// A block that commits after the time reached the next slot must not set the boost while that
+// slot's tick still waits for f.mu: a head computed in between would count it.
+func TestBlockCommittedAfterNextSlotTimeGetsNoBoost(t *testing.T) {
+	f, root := importBlockWhileTimePasses(t, func(f *ForkChoiceStore, slot uint64) {
+		f.timeMs.Store(slotStartTimeMs(f, slot+1) + 100)
+	})
+
+	timeliness, ok := f.getBlockTimeliness(root)
+	require.True(t, ok)
+	assert.True(t, timeliness[clparams.AttestationTimelinessIndex])
+	assert.Zero(t, f.ProposerBoostRoot())
+}
+
+// A block called before its slot is admitted only once the store reaches the slot, so it is
+// processed at the store time of its admission.
+func TestBlockCalledBeforeItsSlotUsesAdmissionTime(t *testing.T) {
+	f, block := importParent(t, nil)
+	slotStartMs := slotStartTimeMs(f, block.Block.Slot)
+	f.OnTick(slotStartMs - 50)
+	onBlockWaitingForLock(t, f, block, func() { f.timeMs.Store(slotStartMs + 100) })
+
+	timeliness, ok := f.getBlockTimeliness(mustRoot(t, block))
+	require.True(t, ok)
+	assert.True(t, timeliness[clparams.AttestationTimelinessIndex])
+}
+
+// A block called in its slot keeps the store time of the call while it waits for f.mu.
+func TestBlockWaitingForLockUsesCallTime(t *testing.T) {
+	f, block := importParent(t, nil)
+	slotStartMs := slotStartTimeMs(f, block.Block.Slot)
+	f.OnTick(slotStartMs + 3000)
+	onBlockWaitingForLock(t, f, block, func() { f.timeMs.Store(slotStartMs + 4500) })
+
+	timeliness, ok := f.getBlockTimeliness(mustRoot(t, block))
+	require.True(t, ok)
+	assert.True(t, timeliness[clparams.AttestationTimelinessIndex])
+}
+
 func TestRecordBlockTimeliness_PreGloas_Timely(t *testing.T) {
 	// Pre-GLOAS: block arrives on time (0s into slot)
 	f := newTestForkChoiceStore(12, 3, 32, math.MaxUint64, 0, 0)
@@ -292,7 +388,7 @@ func TestRecordBlockTimeliness_PreGloas_Timely(t *testing.T) {
 	block := &cltypes.BeaconBlock{Slot: 0}
 	blockRoot := common.Hash{0x01}
 
-	f.recordBlockTimeliness(block, blockRoot)
+	f.recordBlockTimeliness(block, blockRoot, f.timeMs.Load())
 
 	timeliness, ok := f.getBlockTimeliness(blockRoot)
 	require.True(t, ok)
@@ -301,13 +397,13 @@ func TestRecordBlockTimeliness_PreGloas_Timely(t *testing.T) {
 }
 
 func TestRecordBlockTimeliness_PreGloas_Late(t *testing.T) {
-	// Pre-GLOAS: block arrives late (5s into slot, threshold 3999ms)
+	// Pre-GLOAS: block arrives late (5s into slot, threshold 4000ms)
 	f := newTestForkChoiceStore(12, 3, 32, math.MaxUint64, 0, 5*1000)
 
 	block := &cltypes.BeaconBlock{Slot: 0}
 	blockRoot := common.Hash{0x02}
 
-	f.recordBlockTimeliness(block, blockRoot)
+	f.recordBlockTimeliness(block, blockRoot, f.timeMs.Load())
 
 	timeliness, ok := f.getBlockTimeliness(blockRoot)
 	require.True(t, ok)
@@ -323,7 +419,7 @@ func TestRecordBlockTimeliness_PostGloas_TwoElementVector(t *testing.T) {
 	block := &cltypes.BeaconBlock{Slot: 0}
 	blockRoot := common.Hash{0x03}
 
-	f.recordBlockTimeliness(block, blockRoot)
+	f.recordBlockTimeliness(block, blockRoot, f.timeMs.Load())
 
 	timeliness, ok := f.getBlockTimeliness(blockRoot)
 	require.True(t, ok)
@@ -342,7 +438,7 @@ func TestRecordBlockTimeliness_PostGloas_AfterPtcDeadline(t *testing.T) {
 	block := &cltypes.BeaconBlock{Slot: 0}
 	blockRoot := common.Hash{0x04}
 
-	f.recordBlockTimeliness(block, blockRoot)
+	f.recordBlockTimeliness(block, blockRoot, f.timeMs.Load())
 
 	timeliness, ok := f.getBlockTimeliness(blockRoot)
 	require.True(t, ok)
@@ -359,7 +455,7 @@ func TestRecordBlockTimeliness_PostGloas_BetweenDeadlines(t *testing.T) {
 	block := &cltypes.BeaconBlock{Slot: 0}
 	blockRoot := common.Hash{0x05}
 
-	f.recordBlockTimeliness(block, blockRoot)
+	f.recordBlockTimeliness(block, blockRoot, f.timeMs.Load())
 
 	timeliness, ok := f.getBlockTimeliness(blockRoot)
 	require.True(t, ok)
@@ -373,7 +469,7 @@ func TestRecordBlockTimeliness_LateKnownBlockRecordsFalseVector(t *testing.T) {
 	block := &cltypes.BeaconBlock{Slot: 0} // block for slot 0
 	blockRoot := common.Hash{0x04}
 
-	f.recordBlockTimeliness(block, blockRoot)
+	f.recordBlockTimeliness(block, blockRoot, f.timeMs.Load())
 
 	timeliness, ok := f.getBlockTimeliness(blockRoot)
 	require.True(t, ok)
@@ -388,19 +484,19 @@ func TestUpdateProposerBoostRoot_TimelyBlock(t *testing.T) {
 	block := &cltypes.BeaconBlock{Slot: 0}
 	blockRoot := common.Hash{0x10}
 
-	f.recordBlockTimeliness(block, blockRoot)
+	f.recordBlockTimeliness(block, blockRoot, f.timeMs.Load())
 	f.updateProposerBoostRoot(common.Hash{}, blockRoot, f.Slot())
 	require.Equal(t, blockRoot, f.proposerBoostRoot.Load().(common.Hash))
 }
 
 func TestUpdateProposerBoostRoot_LateBlock(t *testing.T) {
-	// Late block (5s into slot, threshold 3999ms) should NOT get boost
+	// Late block (5s into slot, threshold 4000ms) should NOT get boost
 	f := newTestForkChoiceStore(12, 3, 32, math.MaxUint64, 0, 5*1000)
 
 	block := &cltypes.BeaconBlock{Slot: 0}
 	blockRoot := common.Hash{0x11}
 
-	f.recordBlockTimeliness(block, blockRoot)
+	f.recordBlockTimeliness(block, blockRoot, f.timeMs.Load())
 	f.updateProposerBoostRoot(common.Hash{}, blockRoot, f.Slot())
 	require.Equal(t, common.Hash{}, f.proposerBoostRoot.Load().(common.Hash))
 }
@@ -415,11 +511,11 @@ func TestUpdateProposerBoostRoot_NotOverwritten(t *testing.T) {
 	block1 := &cltypes.BeaconBlock{Slot: 0}
 	block2 := &cltypes.BeaconBlock{Slot: 0}
 
-	f.recordBlockTimeliness(block1, firstRoot)
+	f.recordBlockTimeliness(block1, firstRoot, f.timeMs.Load())
 	f.updateProposerBoostRoot(common.Hash{}, firstRoot, f.Slot())
 	require.Equal(t, firstRoot, f.proposerBoostRoot.Load().(common.Hash))
 
-	f.recordBlockTimeliness(block2, secondRoot)
+	f.recordBlockTimeliness(block2, secondRoot, f.timeMs.Load())
 	f.updateProposerBoostRoot(common.Hash{}, secondRoot, f.Slot())
 	require.Equal(t, firstRoot, f.proposerBoostRoot.Load().(common.Hash), "boost root should not be overwritten")
 
@@ -435,7 +531,7 @@ func TestIsHeadLate_Timely(t *testing.T) {
 	f := newTestForkChoiceStore(12, 3, 32, math.MaxUint64, 0, 0)
 	root := common.Hash{0x01}
 	block := &cltypes.BeaconBlock{Slot: 0}
-	f.recordBlockTimeliness(block, root)
+	f.recordBlockTimeliness(block, root, f.timeMs.Load())
 	require.False(t, f.isHeadLate(root), "timely block should not be late")
 }
 
@@ -443,7 +539,7 @@ func TestIsHeadLate_Late(t *testing.T) {
 	f := newTestForkChoiceStore(12, 3, 32, math.MaxUint64, 0, 5*1000)
 	root := common.Hash{0x02}
 	block := &cltypes.BeaconBlock{Slot: 0}
-	f.recordBlockTimeliness(block, root)
+	f.recordBlockTimeliness(block, root, f.timeMs.Load())
 	require.True(t, f.isHeadLate(root), "late block should be late")
 }
 

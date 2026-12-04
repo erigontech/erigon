@@ -162,6 +162,13 @@ func PeekTransactionType(serialized []byte) (byte, error) {
 // wrappedWithBlobs means that for blob (type 3) transactions the full version with blobs/commitments/proofs is expected
 // (see https://eips.ethereum.org/EIPS/eip-4844#networking).
 func (ctx *TxnParseContext) ParseTransaction(payload []byte, pos int, slot *TxnSlot, sender []byte, hasEnvelope, wrappedWithBlobs bool, validateHash func([]byte) error) (p int, err error) {
+	return ctx.parseTransaction(payload, pos, slot, sender, hasEnvelope, wrappedWithBlobs, validateHash, nil)
+}
+
+func (ctx *TxnParseContext) parseTransaction(
+	payload []byte, pos int, slot *TxnSlot, sender []byte, hasEnvelope, wrappedWithBlobs bool,
+	validateHash func([]byte) error, remainingAuthorizations *int,
+) (p int, err error) {
 	if len(payload) == 0 {
 		return 0, fmt.Errorf("%w: empty rlp", ErrParseTxn)
 	}
@@ -212,6 +219,13 @@ func (ctx *TxnParseContext) ParseTransaction(payload []byte, pos int, slot *TxnS
 		if err := ctx.validateRlp(txBytes); err != nil {
 			return 0, err
 		}
+	}
+	if remainingAuthorizations != nil && txBytes[0] == SetCodeTxnType {
+		count := types.SetCodeAuthorizationCount(txBytes)
+		if count > *remainingAuthorizations {
+			return p, ErrRejected
+		}
+		*remainingAuthorizations -= count
 	}
 
 	// Step 3: Decode the transaction using standard types.

@@ -31,14 +31,12 @@ import (
 // Each function corresponds to an opcode
 // DESCRIBED: docs/programmers_guide/guide.md#separation-of-keys-and-the-structure
 type structInfoReceiver interface {
-	leaf(length int, keyHex []byte, val rlp.RlpSerializable) error
-	leafHash(length int, keyHex []byte, val rlp.RlpSerializable) error
-	extension(key []byte) error
-	extensionHash(key []byte) error
-	branch(set uint16) error
-	branchHash(set uint16) error
+	leaf(key []byte, val rlp.RlpSerializable, retain bool) error
+	extension(key []byte, retain bool) error
+	branch(set uint16, retain bool) error
 	hash(hash []byte) error
 	topHash() []byte
+	rootHash() common.Hash
 	topHashes(prefix []byte, branches, children uint16) []byte
 	printTopHashes(prefix []byte, branches, children uint16)
 }
@@ -150,14 +148,8 @@ func GenStructStep(
 				buildExtensions = true
 			case *GenStructStepLeafData:
 				/* building leafs */
-				if retain(curr[:maxLen]) {
-					if err := e.leaf(remainderLen, curr, v.Value); err != nil {
-						return nil, nil, nil, err
-					}
-				} else {
-					if err := e.leafHash(remainderLen, curr, v.Value); err != nil {
-						return nil, nil, nil, err
-					}
+				if err := e.leaf(curr[remainderStart:], v.Value, retain(curr[:maxLen])); err != nil {
+					return nil, nil, nil, err
 				}
 			default:
 				panic(fmt.Errorf("unknown data type: %T", data))
@@ -193,14 +185,8 @@ func GenStructStep(
 					fmt.Printf("Extension: %x, %b, %b, %b\n", curr[remainderStart:remainderStart+remainderLen], hasHash, hasTree, groups)
 				}
 				/* building extensions */
-				if retain(curr[:maxLen]) {
-					if err := e.extension(curr[remainderStart : remainderStart+remainderLen]); err != nil {
-						return nil, nil, nil, err
-					}
-				} else {
-					if err := e.extensionHash(curr[remainderStart : remainderStart+remainderLen]); err != nil {
-						return nil, nil, nil, err
-					}
+				if err := e.extension(curr[remainderStart:], retain(curr[:maxLen])); err != nil {
+					return nil, nil, nil, err
 				}
 			}
 		}
@@ -229,11 +215,19 @@ func GenStructStep(
 
 		// Close the immediately encompassing prefix group, if needed
 		if len(succ) > 0 || precExists {
+			if trace {
+				e.printTopHashes(curr[:maxLen], 0, groups[maxLen])
+			}
+			if err := e.branch(groups[maxLen], retain(curr[:maxLen])); err != nil {
+				return nil, nil, nil, err
+			}
 			if maxLen > 0 {
 				if trace {
 					fmt.Printf("Branch before: %x, %b, %b, %b\n", curr[:maxLen], hasHash, hasTree, groups)
 				}
-				hasHash[maxLen-1] |= 1 << curr[maxLen-1]
+				if len(e.topHash()) == hashStackStride {
+					hasHash[maxLen-1] |= 1 << curr[maxLen-1]
+				}
 				if hasTree[maxLen] != 0 {
 					hasTree[maxLen-1] |= 1 << curr[maxLen-1]
 				}
@@ -241,25 +235,13 @@ func GenStructStep(
 					fmt.Printf("Branch: %x, %b, %b, %b\n", curr[:maxLen], hasHash, hasTree, groups)
 				}
 			}
-
-			if trace {
-				e.printTopHashes(curr[:maxLen], 0, groups[maxLen])
-			}
-			if retain(curr[:maxLen]) {
-				if err := e.branch(groups[maxLen]); err != nil {
-					return nil, nil, nil, err
-				}
-			} else {
-				if err := e.branchHash(groups[maxLen]); err != nil {
-					return nil, nil, nil, err
-				}
-			}
 		}
 		if h != nil {
 			send := maxLen == 0 && (hasTree[maxLen] != 0 || hasHash[maxLen] != 0) // account.root - store only if have useful info
 			send = send || (maxLen == 1 && groups[maxLen] != 0)                   // first level of trie_account - store in any case
 			if send {
-				if err := h(curr[:maxLen], groups[maxLen], hasTree[maxLen], hasHash[maxLen], usefulHashes, e.topHash()[1:]); err != nil {
+				rootHash := e.rootHash()
+				if err := h(curr[:maxLen], groups[maxLen], hasTree[maxLen], hasHash[maxLen], usefulHashes, rootHash[:]); err != nil {
 					return nil, nil, nil, err
 				}
 			}

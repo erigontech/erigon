@@ -93,9 +93,8 @@ func (f *ForkChoiceStore) shouldApplyProposerBoost() bool {
 // NOTE: Both elements are time-based checks on when the *block* was received.
 // PTC_TIMELINESS_INDEX records whether the block arrived before the PTC deadline
 // (75% of slot), NOT whether the PTC has voted the payload present.
-func (f *ForkChoiceStore) recordBlockTimeliness(block *cltypes.BeaconBlock, blockRoot common.Hash) uint64 {
+func (f *ForkChoiceStore) recordBlockTimeliness(block *cltypes.BeaconBlock, blockRoot common.Hash, timeMs uint64) {
 	var timeliness [clparams.NumBlockTimelinessDeadlines]bool
-	timeMs := f.timeMs.Load()
 	currentSlot := f.slotAtTimeMs(timeMs)
 	if currentSlot == block.Slot {
 		epoch := f.computeEpochAtSlot(currentSlot)
@@ -107,7 +106,6 @@ func (f *ForkChoiceStore) recordBlockTimeliness(block *cltypes.BeaconBlock, bloc
 	}
 
 	f.blockTimeliness.Store(blockRoot, timeliness)
-	return currentSlot
 }
 
 func (f *ForkChoiceStore) getDependentRoot(root common.Hash, currentSlot uint64) common.Hash {
@@ -124,7 +122,7 @@ func computeShufflingDependentSlot(epoch, minSeedLookahead, slotsPerEpoch uint64
 }
 
 // updateProposerBoostRoot implements update_proposer_boost_root from the spec.
-func (f *ForkChoiceStore) updateProposerBoostRoot(headRoot common.Hash, blockRoot common.Hash, currentSlot uint64) {
+func (f *ForkChoiceStore) updateProposerBoostRoot(headRoot common.Hash, blockRoot common.Hash, blockSlot uint64) {
 	timeliness, ok := f.getBlockTimeliness(blockRoot)
 	if !ok {
 		return
@@ -135,13 +133,18 @@ func (f *ForkChoiceStore) updateProposerBoostRoot(headRoot common.Hash, blockRoo
 	if !isTimely || !isFirstBlock {
 		return
 	}
+	// A timely block's call time is in its slot. Once the store time has moved past that slot, the
+	// slot-start reset of the next slot comes after this import, so the block gets no boost.
+	if f.Slot() != blockSlot {
+		return
+	}
 
-	epoch := f.computeEpochAtSlot(currentSlot)
+	epoch := f.computeEpochAtSlot(blockSlot)
 	if f.beaconCfg.GetCurrentStateVersion(epoch) >= clparams.GloasVersion {
 		if headRoot == (common.Hash{}) {
 			return
 		}
-		if f.getDependentRoot(blockRoot, currentSlot) != f.getDependentRoot(headRoot, currentSlot) {
+		if f.getDependentRoot(blockRoot, blockSlot) != f.getDependentRoot(headRoot, blockSlot) {
 			return
 		}
 	}
@@ -327,6 +330,11 @@ func (f *ForkChoiceStore) headEpochCommitteeState(root common.Hash, headSlot uin
 		return cached.(*checkpointState)
 	}
 	return justifiedState
+}
+
+func (f *ForkChoiceStore) IsHeadLate(root common.Hash) bool {
+	timeliness, known := f.getBlockTimeliness(root)
+	return known && !timeliness[clparams.AttestationTimelinessIndex]
 }
 
 // getBlockTimeliness returns the timeliness vector for a block root.

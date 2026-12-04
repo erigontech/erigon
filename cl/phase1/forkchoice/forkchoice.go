@@ -105,23 +105,26 @@ type ForkChoiceStore struct {
 	unrealizedJustifiedCheckpoint atomic.Value
 	unrealizedFinalizedCheckpoint atomic.Value
 
-	proposerBoostRoot                  atomic.Value
-	headHash                           common.Hash
-	headSlot                           uint64
-	headPayloadStatus                  cltypes.PayloadStatus
-	headIsFallback                     bool                           // Gloas get_head found no viable node and fell back to the justified root
-	selectedHead                       atomic.Pointer[ForkChoiceNode] // the head last published, for lock-free readers; nil after a payload decision changes
-	genesisTime                        uint64
-	genesisValidatorsRoot              common.Hash
-	anchorExecutionPayloadBuilderIndex uint64
-	anchorHasExecutionPayloadBid       bool
-	weights                            map[common.Hash]uint64
-	headSet                            map[common.Hash]struct{}
-	hotSidecars                        map[common.Hash][]*cltypes.BlobSidecar // Set of sidecars that are not yet processed.
-	verifiedExecutionPayload           *lru.Cache[common.Hash, struct{}]
-	verifiedExecutionPayloadHashes     *lru.Cache[common.Hash, common.Hash]
-	executionPayloadRoots              map[common.Hash]map[common.Hash]struct{}
-	invalidatedExecutionPayloads       *sync.Map
+	proposerBoostRoot              atomic.Value
+	headHash                       common.Hash
+	headSlot                       uint64
+	headPayloadStatus              cltypes.PayloadStatus
+	fallbackHead                   *publishedHead
+	selectedHead                   atomic.Pointer[publishedHead] // cleared when a payload decision can change the selection
+	lastPublishedHead              atomic.Pointer[publishedHead] // retains the selected variant and fallback reason during block import
+	genesisTime                    uint64
+	genesisValidatorsRoot          common.Hash
+	anchorExecutionPayloadBid      *cltypes.ExecutionPayloadBid
+	weights                        map[common.Hash]uint64
+	headSet                        map[common.Hash]struct{}
+	hotSidecars                    map[common.Hash][]*cltypes.BlobSidecar // Set of sidecars that are not yet processed.
+	verifiedExecutionPayload       *lru.Cache[common.Hash, struct{}]
+	verifiedExecutionPayloadHashes *lru.Cache[common.Hash, common.Hash]
+	executionPayloadRoots          map[common.Hash]map[common.Hash]struct{}
+	// Keyed by execution hash. A nil value marks an INVALID verdict tied to cached beacon
+	// roots. A parent link survives cache eviction so fork choice can still follow that chain.
+	invalidatedExecutionPayloads *sync.Map
+	optimisticPayloads           sync.Map // execution hash -> *optimisticPayload
 	// Carries an invalid verdict until the caller makes it durable, since the bounded
 	// caches below can evict in between. Not refcounted, so the writer clears its own key.
 	inFlightInvalidPayloads *sync.Map
@@ -165,6 +168,9 @@ type ForkChoiceStore struct {
 	syncedDataManager *synced_data.SyncedDataManager
 	// We keep track of them so that we can forkchoice with EL.
 	eth2Roots *lru.Cache[common.Hash, common.Hash] // ETH2 root -> ETH1 hash
+	// validatedHead is the head of the last VALID forkchoice update. Its unfinalized ancestors have no
+	// NotValidated payload status left.
+	validatedHead common.Hash
 	// preverifid sizes and other data collection
 	preverifiedSizes    *lru.Cache[common.Hash, preverifiedAppendListsSizes]
 	finalityCheckpoints *lru.Cache[common.Hash, finalityCheckpoints]
@@ -223,11 +229,9 @@ type ForkChoiceStore struct {
 	blockTimeliness sync.Map // map[common.Hash][clparams.NumBlockTimelinessDeadlines]bool
 	// [New in Gloas:EIP7732]
 	gloasWeightTree *gloasWeightTree
-	// [New in Gloas:EIP7732] Envelopes waiting for their corresponding block to arrive.
-	// In GLOAS, BeaconBlock and ExecutionPayloadEnvelope are gossiped separately.
-	// Due to network timing, the envelope may arrive before its corresponding block.
-	// When this happens, OnExecutionPayload queues the envelope here (keyed by beacon_block_root).
-	// Later, when OnBlock processes the block, it checks this cache and processes any pending envelope.
+	// Gloas gossips the block and its envelope separately, so either can arrive first.
+	// OnBlock retries a received envelope queued under its beacon block root. Envelopes
+	// can also wait here for data columns, an EL verdict, or an index write after storage.
 	pendingEnvelopes         *lru.Cache[common.Hash, *cltypes.SignedExecutionPayloadEnvelope]
 	envelopeGossipAdmissions ExecutionPayloadEnvelopeAdmissions
 	// Earliest time a retry of a pending envelope may run again, by block root. The background retry and
@@ -235,17 +239,14 @@ type ForkChoiceStore struct {
 	dataAvailableEnvelopeRetryAt *lru.Cache[common.Hash, time.Time]
 	dataAvailableEnvelopeRetryMu sync.Mutex // makes the due check and the booking of a retry one step
 
-	// [New in Gloas:EIP7732] Locally-produced self-build envelopes waiting for their block.
-	// Separate from pendingEnvelopes so that OnBlock replay can distinguish local origin
-	// (skip BLS) from gossip origin (full verification) without inspecting envelope contents.
+	// The separate queue preserves local origin across retries. Only locally built
+	// envelopes may skip the builder signature check.
 	pendingLocalSelfBuildEnvelopes *lru.Cache[common.Hash, *cltypes.SignedExecutionPayloadEnvelope]
 	parentBuilderExitsOnce         sync.Once
 	parentBuilderExits             *lru.Cache[common.Hash, []solid.BuilderExitRequest]
 
-	// [New in Gloas:EIP7732] Execution blocks whose CL state transition succeeded but
-	// whose EL newPayload failed (e.g. because EL hasn't caught up after forward sync).
-	// The stages layer drains these into blockCollector before each Flush() so EL
-	// eventually receives the blocks.
+	// Sync retries NewPayload for envelopes already stored by fork choice. The beacon
+	// block supplies the parent beacon root and the bid commitments used to derive versioned hashes.
 	pendingELPayloadsMu         sync.Mutex
 	pendingELPayloads           []PendingELPayload
 	payloadValidationOnce       sync.Once
@@ -335,7 +336,7 @@ func NewForkChoiceStore(
 		delete(roots, blockRoot)
 		if len(roots) == 0 {
 			delete(executionPayloadRoots, executionBlockHash)
-			invalidatedExecutionPayloads.Delete(executionBlockHash)
+			invalidatedExecutionPayloads.CompareAndDelete(executionBlockHash, nil)
 		}
 	})
 	if err != nil {
@@ -517,8 +518,7 @@ func NewForkChoiceStore(
 	}
 	if anchorState.Version() >= clparams.GloasVersion {
 		if bid := anchorState.GetLatestExecutionPayloadBid(); bid != nil {
-			f.anchorExecutionPayloadBuilderIndex = bid.BuilderIndex
-			f.anchorHasExecutionPayloadBid = true
+			f.anchorExecutionPayloadBid = bid.Copy()
 		}
 	}
 	f.justifiedCheckpoint.Store(anchorCheckpoint)
@@ -554,8 +554,7 @@ func (f *ForkChoiceStore) GetPeerDas() das.PeerDas {
 	return f.peerDas
 }
 
-// GetRecentExecutionPayloadStatus returns the validation status of a recently validated execution payload
-// by its execution block hash. This is an LRU cache lookup; older payloads may not be found.
+// GetRecentExecutionPayloadStatus looks up the cached payload status by execution block hash.
 // [New in Gloas:EIP7732]
 func (f *ForkChoiceStore) GetRecentExecutionPayloadStatus(executionBlockHash common.Hash) (execution_client.PayloadStatus, bool) {
 	return f.executionPayloadStatus.Get(executionBlockHash)
@@ -605,7 +604,7 @@ func (f *ForkChoiceStore) initParentBuilderExitRequests() {
 	})
 }
 
-// GetExecutionPayloadGasLimit returns the gas_limit of a recently validated execution payload.
+// GetExecutionPayloadGasLimit looks up the cached gas limit, including for optimistic payloads.
 func (f *ForkChoiceStore) GetExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool) {
 	return f.executionPayloadGasLimit.Get(executionBlockHash)
 }
@@ -820,11 +819,8 @@ func (f *ForkChoiceStore) GetEth1Hash(eth2Root common.Hash) common.Hash {
 func (f *ForkChoiceStore) GetFinalizedExecutionHash(eth2Root common.Hash) common.Hash {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	block, ok := f.forkGraph.GetBlock(eth2Root)
-	if ok && block != nil && block.Block.Body.Version >= clparams.GloasVersion {
-		if bid := block.Block.Body.GetSignedExecutionPayloadBid(); bid != nil && bid.Message != nil {
-			return bid.Message.ParentBlockHash
-		}
+	if bid := f.executionPayloadBid(eth2Root); bid != nil {
+		return bid.ParentBlockHash
 	}
 	ret, _ := f.eth2Roots.Get(eth2Root)
 	return ret
@@ -845,7 +841,10 @@ func (f *ForkChoiceStore) AnchorRoot() common.Hash {
 }
 
 func (f *ForkChoiceStore) AnchorExecutionPayloadBuilderIndex() (uint64, bool) {
-	return f.anchorExecutionPayloadBuilderIndex, f.anchorHasExecutionPayloadBid
+	if f.anchorExecutionPayloadBid == nil {
+		return 0, false
+	}
+	return f.anchorExecutionPayloadBid.BuilderIndex, true
 }
 
 func (f *ForkChoiceStore) copyCurrentStateLocked(blockRoot common.Hash) (*state.CachingBeaconState, bool, error) {
@@ -1109,6 +1108,49 @@ func (f *ForkChoiceStore) HasEnvelope(blockRoot common.Hash) bool {
 	return f.forkGraph.HasEnvelope(blockRoot)
 }
 
+// RejectEnvelope rejects this beacon root's envelope without invalidating its execution hash.
+// Sibling roots can reference the same execution block with different blob commitments.
+func (f *ForkChoiceStore) RejectEnvelope(blockRoot common.Hash) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rejectEnvelopeLocked(blockRoot)
+}
+
+func (f *ForkChoiceStore) rejectEnvelopeLocked(blockRoot common.Hash) {
+	if f.IsEnvelopeRejected(blockRoot) || !f.forkGraph.RejectEnvelope(blockRoot) {
+		return
+	}
+	if bid := f.anchorExecutionPayloadBid; bid != nil && blockRoot == f.forkGraph.AnchorRoot() {
+		f.eth2Roots.Add(blockRoot, bid.ParentBlockHash)
+	}
+	if f.verifiedExecutionPayload != nil {
+		f.verifiedExecutionPayload.Remove(blockRoot)
+	}
+	if f.payloadStatusByRoot != nil {
+		f.payloadStatusByRoot.Remove(blockRoot)
+	}
+	if f.pendingEnvelopes != nil {
+		if envelope, ok := f.pendingEnvelopes.Peek(blockRoot); ok {
+			f.forgetPendingEnvelopeArrival(envelope)
+			f.pendingEnvelopes.Remove(blockRoot)
+		}
+	}
+	if f.pendingLocalSelfBuildEnvelopes != nil {
+		f.pendingLocalSelfBuildEnvelopes.Remove(blockRoot)
+	}
+	f.dataAvailableEnvelopeRetryMu.Lock()
+	if f.dataAvailableEnvelopeRetryAt != nil {
+		f.dataAvailableEnvelopeRetryAt.Remove(blockRoot)
+	}
+	f.dataAvailableEnvelopeRetryMu.Unlock()
+	f.invalidateCachedHead()
+	f.selectedHead.Store(nil)
+}
+
+func (f *ForkChoiceStore) IsEnvelopeRejected(blockRoot common.Hash) bool {
+	return f.forkGraph != nil && f.forkGraph.IsEnvelopeRejected(blockRoot)
+}
+
 func (f *ForkChoiceStore) IsBlockInvalid(blockRoot common.Hash) bool {
 	return f.forkGraph.IsBlockInvalid(blockRoot)
 }
@@ -1132,6 +1174,11 @@ func (f *ForkChoiceStore) payloadExecutionHashInvalidated(blockRoot common.Hash)
 	var ok bool
 	if f.verifiedExecutionPayloadHashes != nil {
 		executionBlockHash, ok = f.verifiedExecutionPayloadHashes.Get(blockRoot)
+	}
+	if !ok && f.forkGraph != nil {
+		if bid := f.executionPayloadBid(blockRoot); bid != nil {
+			executionBlockHash, ok = bid.BlockHash, true
+		}
 	}
 	if !ok && f.eth2Roots != nil {
 		executionBlockHash, ok = f.eth2Roots.Get(blockRoot)
@@ -1162,7 +1209,7 @@ func (f *ForkChoiceStore) trackExecutionPayloadRootLocked(blockRoot, executionBl
 			if len(previousRoots) == 0 {
 				delete(f.executionPayloadRoots, previousHash)
 				if f.invalidatedExecutionPayloads != nil {
-					f.invalidatedExecutionPayloads.Delete(previousHash)
+					f.invalidatedExecutionPayloads.CompareAndDelete(previousHash, nil)
 				}
 			}
 		}
@@ -1196,26 +1243,19 @@ type retainedBlockGuard interface {
 	IsBlockRetained(common.Hash) bool
 }
 
-func (f *ForkChoiceStore) MarkPayloadStatusAndGasLimitIfRetained(
-	blockRoot common.Hash,
-	executionBlockHash common.Hash,
-	status execution_client.PayloadStatus,
-	gasLimit uint64,
-) (execution_client.PayloadStatus, bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.markPayloadStatusIfRetainedLocked(blockRoot, executionBlockHash, status, &gasLimit)
-}
-
 func (f *ForkChoiceStore) markPayloadStatusIfRetainedLocked(
 	blockRoot common.Hash,
 	executionBlockHash common.Hash,
 	status execution_client.PayloadStatus,
 	gasLimit *uint64,
+	location payloadSource,
 ) (execution_client.PayloadStatus, bool) {
+	if f.IsEnvelopeRejected(blockRoot) {
+		return execution_client.PayloadStatusNone, false
+	}
 	guard, ok := f.forkGraph.(retainedBlockGuard)
 	if !ok {
-		effective := f.markPayloadStatusLocked(blockRoot, executionBlockHash, status)
+		effective := f.markPayloadStatus(blockRoot, executionBlockHash, status, nil, location)
 		if gasLimit != nil {
 			f.cacheExecutionPayloadGasLimit(executionBlockHash, *gasLimit)
 		}
@@ -1223,7 +1263,7 @@ func (f *ForkChoiceStore) markPayloadStatusIfRetainedLocked(
 	}
 	effective := status
 	retained := guard.WithRetainedBlock(blockRoot, func(isRetained func(common.Hash) bool) {
-		effective = f.markPayloadStatus(blockRoot, executionBlockHash, status, isRetained)
+		effective = f.markPayloadStatus(blockRoot, executionBlockHash, status, isRetained, location)
 		if gasLimit != nil {
 			f.cacheExecutionPayloadGasLimit(executionBlockHash, *gasLimit)
 		}
@@ -1241,8 +1281,65 @@ func (f *ForkChoiceStore) MarkPayloadInvalid(blockRoot common.Hash, executionBlo
 	f.MarkPayloadStatus(blockRoot, executionBlockHash, execution_client.PayloadStatusInvalidated)
 }
 
+// OnHeadPayloadValidated handles a VALID forkchoice update for a pre-Gloas head whose payload has the hash
+// executionHead: the EL has validated the payloads of the head and its ancestors, so none of them is
+// optimistically imported anymore.
+func (f *ForkChoiceStore) OnHeadPayloadValidated(headRoot, executionHead common.Hash) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if headRoot == f.validatedHead {
+		return
+	}
+	head, ok := f.forkGraph.GetBlock(headRoot)
+	if !ok || head == nil || head.Block.Body.ExecutionPayload == nil || head.Block.Body.ExecutionPayload.BlockHash != executionHead {
+		return
+	}
+	// A VALID answer for a head the store holds as INVALIDATED contradicts it, so it is not acted on.
+	if status, _ := f.payloadStatusAuthority(headRoot); status == execution_client.PayloadStatusInvalidated {
+		return
+	}
+	f.optimisticStore.ValidateChain(headRoot)
+	f.validateOptimisticPayloadChainLocked(head.Block.Body.ExecutionPayload)
+	if f.validateAncestorsLocked(headRoot) {
+		f.validatedHead = headRoot
+	}
+}
+
+// validateAncestorsLocked clears optimistic status along a pre-Gloas head's beacon chain.
+// A block with a cached VALID verdict can still have optimistic ancestors. The walk
+// continues to finality, a block without an execution payload, or the chain of the last
+// head whose walk completed. A missing block returns false so the caller keeps the
+// previous validated head and retries on a later VALID update.
+func (f *ForkChoiceStore) validateAncestorsLocked(root common.Hash) bool {
+	finalized := f.finalizedCheckpoint.Load().(solid.Checkpoint)
+	finalizedSlot := f.computeStartSlotAtEpoch(finalized.Epoch)
+	validatedRoot := f.validatedHead
+	validated, hasValidated := f.forkGraph.GetBlock(validatedRoot)
+	for root != finalized.Root {
+		block, ok := f.forkGraph.GetBlock(root)
+		if !ok || block == nil {
+			return false
+		}
+		if block.Block.Slot < finalizedSlot || block.Block.Body.ExecutionPayload == nil {
+			return true
+		}
+		for hasValidated && validated.Block.Slot > block.Block.Slot {
+			validatedRoot = validated.Block.ParentRoot
+			validated, hasValidated = f.forkGraph.GetBlock(validatedRoot)
+		}
+		if hasValidated && root == validatedRoot {
+			return true
+		}
+		if status, _ := f.payloadStatusAuthority(root); status == execution_client.PayloadStatusNotValidated {
+			f.markPayloadStatusLocked(root, block.Block.Body.ExecutionPayload.BlockHash, execution_client.PayloadStatusValidated)
+		}
+		root = block.Block.ParentRoot
+	}
+	return true
+}
+
 func (f *ForkChoiceStore) markPayloadStatusLocked(blockRoot common.Hash, executionBlockHash common.Hash, status execution_client.PayloadStatus) execution_client.PayloadStatus {
-	return f.markPayloadStatus(blockRoot, executionBlockHash, status, nil)
+	return f.markPayloadStatus(blockRoot, executionBlockHash, status, nil, payloadInBeaconBlock)
 }
 
 func (f *ForkChoiceStore) markPayloadStatus(
@@ -1250,7 +1347,11 @@ func (f *ForkChoiceStore) markPayloadStatus(
 	executionBlockHash common.Hash,
 	status execution_client.PayloadStatus,
 	isRetained func(common.Hash) bool,
+	location payloadSource,
 ) execution_client.PayloadStatus {
+	if f.IsEnvelopeRejected(blockRoot) {
+		return execution_client.PayloadStatusNone
+	}
 	f.trackExecutionPayloadRootLocked(blockRoot, executionBlockHash)
 	effective := status
 	if f.invalidatedExecutionPayloads != nil {
@@ -1282,7 +1383,7 @@ func (f *ForkChoiceStore) markPayloadStatus(
 		if f.invalidatedExecutionPayloads == nil {
 			f.invalidatedExecutionPayloads = &sync.Map{}
 		}
-		f.invalidatedExecutionPayloads.Store(executionBlockHash, struct{}{})
+		f.invalidatedExecutionPayloads.LoadOrStore(executionBlockHash, nil)
 		for root := range f.executionPayloadRoots[executionBlockHash] {
 			if root == blockRoot {
 				continue
@@ -1295,9 +1396,7 @@ func (f *ForkChoiceStore) markPayloadStatus(
 					f.payloadStatusByRoot.Add(root, execution_client.PayloadStatusInvalidated)
 				}
 				if f.forkGraph != nil {
-					f.forkGraph.MarkPayloadAvailable(root)
-					f.forkGraph.ClearPayloadAccepted(root)
-					f.forkGraph.MarkHeaderAsInvalid(root)
+					f.invalidatePayloadRoot(root, location)
 				}
 			}
 			if isRetained != nil {
@@ -1342,18 +1441,25 @@ func (f *ForkChoiceStore) markPayloadStatus(
 			f.forkGraph.MarkPayloadAvailable(blockRoot)
 			f.forkGraph.MarkPayloadAccepted(blockRoot, true)
 		case execution_client.PayloadStatusInvalidated:
-			f.forkGraph.MarkPayloadAvailable(blockRoot)
-			f.forkGraph.ClearPayloadAccepted(blockRoot)
-			f.forkGraph.MarkHeaderAsInvalid(blockRoot)
+			f.invalidatePayloadRoot(blockRoot, location)
 		}
 	}
 	if !known || current != effective {
-		f.headHash = common.Hash{}
-		f.headPayloadStatus = cltypes.PayloadStatusPending
+		f.invalidateCachedHead()
 		// The decision can rule out the published variant; get_head publishes again.
 		f.selectedHead.Store(nil)
 	}
 	return effective
+}
+
+func (f *ForkChoiceStore) invalidatePayloadRoot(root common.Hash, location payloadSource) {
+	f.forkGraph.ClearPayloadAccepted(root)
+	if location != payloadInBeaconBlock {
+		f.forkGraph.MarkPayloadUnavailable(root)
+	} else {
+		f.forkGraph.MarkPayloadAvailable(root)
+		f.forkGraph.MarkHeaderAsInvalid(root)
+	}
 }
 
 // reachableFromSelectedHead reports whether get_head could reach child from root when root is
@@ -1372,9 +1478,8 @@ func (f *ForkChoiceStore) reachableFromSelectedHead(root, child common.Hash) boo
 	return variant == head.PayloadStatus || (variant == cltypes.PayloadStatusFull && !f.isPayloadAvailable(root))
 }
 
-// cutOffByInvalidation reports whether no fork-choice node of root survives the recorded
-// invalidations: an invalid pre-Gloas block, a child of one (it has no EMPTY alternative), or a
-// Gloas block built on an invalid parent payload.
+// cutOffByInvalidation reports whether root has no surviving fork-choice variant.
+// A rejected Gloas payload excludes children that build on it; children that skip it can remain viable.
 func (f *ForkChoiceStore) cutOffByInvalidation(root common.Hash) bool {
 	block, ok := f.forkGraph.GetBlock(root)
 	if !ok || block == nil || block.Block == nil {
@@ -1383,8 +1488,11 @@ func (f *ForkChoiceStore) cutOffByInvalidation(root common.Hash) bool {
 	if block.Version() < clparams.GloasVersion {
 		return f.forkGraph.IsBlockInvalid(root)
 	}
+	if bid := block.Block.Body.GetSignedExecutionPayloadBid(); bid != nil && bid.Message != nil && f.executionHashMarkedInvalid(bid.Message.ParentBlockHash) {
+		return true
+	}
 	parentRoot := block.Block.ParentRoot
-	if !f.forkGraph.IsBlockInvalid(parentRoot) {
+	if !f.forkGraph.IsBlockInvalid(parentRoot) && !f.IsEnvelopeRejected(parentRoot) {
 		return false
 	}
 	if parent, ok := f.forkGraph.GetBlock(parentRoot); ok && parent != nil && parent.Version() < clparams.GloasVersion {
@@ -1478,16 +1586,79 @@ func (f *ForkChoiceStore) GetCurrentParticipationIndicies(blockRoot common.Hash)
 	return f.forkGraph.GetCurrentParticipationIndicies(header.Slot / f.beaconCfg.SlotsPerEpoch)
 }
 
+// IsRootOptimistic treats a Gloas beacon block as PENDING. Use IsNodeOptimistic for
+// a specific payload variant, such as the FULL envelope or the selected head.
 func (f *ForkChoiceStore) IsRootOptimistic(root common.Hash) bool {
-	return f.optimisticStore.IsOptimistic(root)
+	return f.IsNodeOptimistic(ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusPending})
+}
+
+// IsNodeOptimistic reports optimism for the node's execution head. In Gloas, FULL uses the
+// block's own payload. EMPTY and PENDING use the parent execution hash from the bid.
+// When the bid is unavailable, use the status tracked by beacon root.
+func (f *ForkChoiceStore) IsNodeOptimistic(node ForkChoiceNode) bool {
+	if f.forkGraph != nil {
+		if hash, ok := f.executionHead(node); ok {
+			_, optimistic := f.optimisticPayloads.Load(hash)
+			return optimistic
+		}
+	}
+	if f.optimisticStore == nil || !f.optimisticStore.IsOptimistic(node.Root) {
+		return false
+	}
+	if f.payloadStatusByRoot != nil {
+		if status, known := f.payloadStatusByRoot.Get(node.Root); known {
+			return status == execution_client.PayloadStatusNotValidated
+		}
+	}
+	return true
 }
 
 func (f *ForkChoiceStore) IsHeadOptimistic() bool {
-	if f.ethClock.GetCurrentEpoch() < f.beaconCfg.BellatrixForkEpoch {
+	epoch := f.ethClock.GetCurrentEpoch()
+	if epoch < f.beaconCfg.BellatrixForkEpoch {
 		return false
 	}
 
-	return f.optimisticStore.IsOptimistic(f.syncedDataManager.HeadRoot())
+	head := f.selectedHead.Load()
+	if head == nil && epoch < f.beaconCfg.GloasForkEpoch {
+		return f.IsRootOptimistic(f.syncedDataManager.HeadRoot())
+	}
+	_, optimistic := f.publishedHeadOptimism(head)
+	return optimistic
+}
+
+// SelectedHeadOptimism reports whether the head at root is optimistic. Before Gloas
+// the root identifies the payload. In Gloas the variant also matters, so ok is false
+// when no published selection matches root.
+func (f *ForkChoiceStore) SelectedHeadOptimism(root common.Hash) (optimistic, ok bool) {
+	if f.computeEpochAtSlot(f.Slot()) < f.beaconCfg.GloasForkEpoch {
+		return f.IsRootOptimistic(root), true
+	}
+	head, optimistic := f.publishedHeadOptimism(f.selectedHead.Load())
+	if head == nil || head.Root != root {
+		return false, false
+	}
+	return optimistic, true
+}
+
+func (f *ForkChoiceStore) publishedHeadOptimism(head *publishedHead) (*publishedHead, bool) {
+	if head == nil {
+		// A Gloas execution head depends on its payload variant. If fork choice is busy,
+		// use the last published variant. Report optimism if it was cut off, lost its
+		// FULL payload, or no head has been published yet.
+		f.TryGetHeadNode()
+		head = f.selectedHead.Load()
+		if head == nil {
+			head = f.lastPublishedHead.Load()
+			if head == nil || f.cutOffByInvalidation(head.Root) {
+				return head, true
+			}
+			if head.PayloadStatus == cltypes.PayloadStatusFull && !f.isPayloadAvailable(head.Root) {
+				return head, true
+			}
+		}
+	}
+	return head, head.optimisticFallback || f.IsNodeOptimistic(head.ForkChoiceNode)
 }
 
 func (f *ForkChoiceStore) DumpBeaconStateOnDisk(bs *state.CachingBeaconState) error {
@@ -1594,13 +1765,14 @@ func (f *ForkChoiceStore) GetProposerLookahead(slot uint64) (solid.Uint64VectorS
 	return f.proposerLookahead.Get(epoch)
 }
 
-// addPendingELPayload queues an execution block whose CL transition succeeded
-// but whose EL newPayload failed (EL behind).  Thread-safe.
 func (f *ForkChoiceStore) addPendingELPayload(block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope) {
 	f.pendingELPayloadsMu.Lock()
 	defer f.pendingELPayloadsMu.Unlock()
 	root, ok := pendingELPayloadRoot(PendingELPayload{Block: block, Envelope: envelope})
 	if ok {
+		if f.IsEnvelopeRejected(root) {
+			return
+		}
 		for _, p := range f.pendingELPayloads {
 			if existingRoot, existingOk := pendingELPayloadRoot(p); existingOk && existingRoot == root {
 				return
@@ -1626,7 +1798,7 @@ func pendingELPayloadRoot(p PendingELPayload) (common.Hash, bool) {
 	return common.Hash{}, false
 }
 
-// RequeuePendingELPayload queues a drained execution payload for another EL validation attempt.
+// RequeuePendingELPayload schedules another EL validation attempt while the beacon block is retained.
 // [New in Gloas:EIP7732]
 func (f *ForkChoiceStore) RequeuePendingELPayload(p PendingELPayload) {
 	root, ok := pendingELPayloadRoot(p)
@@ -1641,7 +1813,6 @@ func (f *ForkChoiceStore) RequeuePendingELPayload(p PendingELPayload) {
 }
 
 // DrainPendingELPayloads returns and clears all queued EL payloads.
-// The stages layer calls this before Flush() to retry them with engine.NewPayload.
 func (f *ForkChoiceStore) DrainPendingELPayloads() []PendingELPayload {
 	return f.DrainPendingELPayloadsLimit(maxPendingELPayloads)
 }
