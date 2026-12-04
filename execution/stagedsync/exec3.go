@@ -363,9 +363,8 @@ type txExecutor struct {
 	execLoopGroup *commonerrors.Group
 
 	execRequests chan *execRequest
-	execCount    atomic.Int64
-	abortCount   atomic.Int64
-	invalidCount atomic.Int64
+	keptRuns     atomic.Int64 // runs whose result was published
+	reruns       [rerunCauses]atomic.Int64
 	readCount    atomic.Int64
 	writeCount   atomic.Int64
 
