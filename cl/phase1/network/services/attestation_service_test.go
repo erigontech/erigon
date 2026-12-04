@@ -956,7 +956,6 @@ func (t *attestationTestSuite) TestAttestationForPublishingRejectsKnownBlockWith
 	epochMismatch := *attData
 	epochMismatch.Target.Epoch++
 	t.ethClock.EXPECT().GetEpochAtSlot(mockSlot).Return(mockEpoch).Times(1)
-	t.ethClock.EXPECT().GetCurrentSlot().Return(mockSlot).Times(1)
 	t.mockForkChoice.Headers[epochMismatch.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: epochMismatch.Slot}
 	msg := &AttestationForGossip{Attestation: &solid.Attestation{Data: &epochMismatch}, ImmediateProcess: true}
 	err := t.attService.ProcessMessage(context.Background(), nil, msg)
@@ -964,12 +963,13 @@ func (t *attestationTestSuite) TestAttestationForPublishingRejectsKnownBlockWith
 	t.Require().Zero(msg.SubnetID)
 
 	outsideRange := *attData
+	t.latestSlot = mockSlot - 1
 	t.ethClock.EXPECT().GetEpochAtSlot(mockSlot).Return(mockEpoch).Times(1)
-	t.ethClock.EXPECT().GetCurrentSlot().Return(mockSlot + 1).Times(1)
 	t.mockForkChoice.Headers[outsideRange.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: outsideRange.Slot}
 	msg = &AttestationForGossip{Attestation: &solid.Attestation{Data: &outsideRange}, ImmediateProcess: true}
 	err = t.attService.ProcessMessage(context.Background(), nil, msg)
 	t.Require().ErrorIs(err, ErrIgnore)
+	t.Require().ErrorContains(err, "not in propagation range")
 	t.Require().Zero(msg.SubnetID)
 
 	t.Require().Zero(targetCalls)
