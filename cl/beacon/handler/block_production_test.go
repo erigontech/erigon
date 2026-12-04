@@ -585,40 +585,6 @@ func TestStoreDataColumnSidecarsReturnsTheWriteErrorAfterTheStoredPrefix(t *test
 	require.Empty(t, f.warns(), "the failing write is logged by the block service, not here")
 }
 
-func TestBlockBuilderWindowPreGloas(t *testing.T) {
-	cfg := &clparams.BeaconChainConfig{
-		SecondsPerSlot:         12,
-		IntervalsPerSlot:       3,
-		AttestationDueBps:      clparams.AttestationDueBps,
-		AttestationDueBpsGloas: clparams.AttestationDueBpsGloas,
-	}
-	slotStart := time.Unix(100, 0)
-	now := slotStart
-
-	window := computeBlockBuilderWindow(now, slotStart, cfg, clparams.ElectraVersion, 0)
-
-	// Attestation deadline is 3999ms; polling stops a quarter of it earlier, at 2999.25ms.
-	require.Equal(t, slotStart.Add(2_999_250*time.Microsecond).Add(-minPayloadPollingWindow), window.firstGetAt)
-	require.Equal(t, slotStart.Add(2_999_250*time.Microsecond), window.pollUntil)
-}
-
-func TestBlockBuilderWindowGloas(t *testing.T) {
-	cfg := &clparams.BeaconChainConfig{
-		SecondsPerSlot:         12,
-		IntervalsPerSlot:       3,
-		AttestationDueBps:      clparams.AttestationDueBps,
-		AttestationDueBpsGloas: clparams.AttestationDueBpsGloas,
-	}
-	slotStart := time.Unix(100, 0)
-	now := slotStart
-
-	window := computeBlockBuilderWindow(now, slotStart, cfg, clparams.GloasVersion, 0)
-
-	// Attestation deadline is 3s; an unprepared Gloas payload is collected at a third of it, 1s.
-	require.Equal(t, slotStart.Add(time.Second).Add(-minPayloadPollingWindow), window.firstGetAt)
-	require.Equal(t, slotStart.Add(time.Second), window.pollUntil)
-}
-
 func TestSelectGloasBidUsesGweiAndBoostSemantics(t *testing.T) {
 	localWei := big.NewInt(1_500_000_000)
 	bid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(10, 1, 1)}
@@ -1343,6 +1309,96 @@ func TestProductionUsesLocalPayloadWhenBuilderWithdrawalsRootIsWrong(t *testing.
 	})
 }
 
+func TestProductionUsesLocalPayloadWhenBuilderBidSignatureIsInvalid(t *testing.T) {
+	requireProductionUsesLocalPayload(t, func(ctrl *gomock.Controller, handler *ApiHandler, postState *state.CachingBeaconState, targetSlot uint64, parentHash common.Hash) {
+		header := validBuilderHeaderForTest(t, postState, targetSlot, parentHash)
+		header.Data.Message.Value = "1000000"
+		signBuilderHeaderForTest(t, postState, header)
+		header.Data.Signature[0] ^= 0x01
+		builderClient := relayClient(ctrl)
+		builderClient.EXPECT().GetHeader(gomock.Any(), int64(targetSlot), parentHash, gomock.Any()).Return(header, nil)
+		handler.builderClient = builderClient
+	})
+}
+
+func TestGetBuilderPayloadRejectsInvalidBidSignature(t *testing.T) {
+	_, _, _, _, postState, handler, _, _, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
+	targetSlot := postState.Slot() + 1
+	parentHash := postState.LatestExecutionPayloadHeader().BlockHash
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*builder.ExecutionHeader)
+	}{
+		{name: "unsigned", mutate: func(*builder.ExecutionHeader) {}},
+		{name: "value changed after signing", mutate: func(header *builder.ExecutionHeader) {
+			signBuilderHeaderForTest(t, postState, header)
+			header.Data.Message.Value = "2"
+		}},
+		{name: "pubkey replaced after signing", mutate: func(header *builder.ExecutionHeader) {
+			signBuilderHeaderForTest(t, postState, header)
+			pubKey, err := postState.ValidatorPublicKey(0)
+			require.NoError(t, err)
+			header.Data.Message.PubKey = pubKey
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			header := validBuilderHeaderForTest(t, postState, targetSlot, parentHash)
+			tc.mutate(header)
+			builderClient := relayClient(ctrl)
+			builderClient.EXPECT().GetHeader(gomock.Any(), int64(targetSlot), parentHash, gomock.Any()).Return(header, nil)
+			handler.builderClient = builderClient
+
+			got, value, err := handler.getBuilderPayload(t.Context(), postState, targetSlot)
+
+			require.ErrorIs(t, err, builder.ErrInvalidBidSignature)
+			require.Nil(t, got)
+			require.Nil(t, value)
+		})
+	}
+}
+
+// TestGetBuilderPayloadVerifiesBidAtForkBoundary covers a head state in Capella with the target slot at the first Deneb
+// slot. Block production advances the state to the target slot before getBuilderPayload, so the bid must be verified
+// with the Deneb BuilderBid layout, which includes blob_kzg_commitments. Verifying it against the head's Capella
+// layout would reject a valid bid.
+func TestGetBuilderPayloadVerifiesBidAtForkBoundary(t *testing.T) {
+	_, _, _, _, headState, handler, _, _, _, _ := setupTestingHandler(t, clparams.CapellaVersion, log.Root(), false)
+	cfg := handler.beaconChainCfg
+	targetSlot := (state.Epoch(headState) + 1) * cfg.SlotsPerEpoch
+	cfg.DenebForkEpoch = targetSlot / cfg.SlotsPerEpoch
+	cfg.InitializeForkSchedule()
+
+	baseState := state.New(cfg)
+	require.NoError(t, headState.CopyInto(baseState))
+	require.Equal(t, clparams.CapellaVersion, baseState.Version())
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(baseState, targetSlot))
+	require.Equal(t, clparams.DenebVersion, baseState.Version())
+
+	parentHash := baseState.LatestExecutionPayloadHeader().BlockHash
+	header := validBuilderHeaderForTest(t, baseState, targetSlot, parentHash)
+	header.Data.Message.BlobKzgCommitments.Append(&cltypes.KZGCommitment{0xc0})
+	signBuilderHeaderForTest(t, baseState, header)
+
+	denebRoot, err := header.SigningRoot(cfg, clparams.DenebVersion)
+	require.NoError(t, err)
+	capellaRoot, err := header.SigningRoot(cfg, clparams.CapellaVersion)
+	require.NoError(t, err)
+	require.NotEqual(t, denebRoot, capellaRoot)
+	require.ErrorIs(t, header.VerifySignature(cfg, clparams.CapellaVersion), builder.ErrInvalidBidSignature)
+
+	builderClient := relayClient(gomock.NewController(t))
+	builderClient.EXPECT().GetHeader(gomock.Any(), int64(targetSlot), parentHash, gomock.Any()).Return(header, nil)
+	handler.builderClient = builderClient
+
+	got, value, err := handler.getBuilderPayload(t.Context(), baseState, targetSlot)
+
+	require.NoError(t, err)
+	require.Same(t, header, got)
+	require.Equal(t, header.Data.Message.Value, value.String())
+}
+
 func TestProcessBlockForProductionRejectsUnexpectedPayloadWithdrawal(t *testing.T) {
 	blocks, s, _ := tests.GetCapellaRandom()
 	block := blocks[0].Block
@@ -1370,6 +1426,7 @@ func TestProductionUsesValidBuilderPayloadAfterSlotAdvance(t *testing.T) {
 		require.NotEmpty(t, expected.Withdrawals)
 		header = validBuilderHeaderForTest(t, postState, targetSlot, parentHash)
 		header.Data.Message.Value = "1000000"
+		signBuilderHeaderForTest(t, postState, header)
 		builderClient := relayClient(ctrl)
 		builderClient.EXPECT().GetHeader(gomock.Any(), int64(targetSlot), parentHash, gomock.Any()).Return(header, nil)
 		handler.builderClient = builderClient
@@ -1380,6 +1437,62 @@ func TestProductionUsesValidBuilderPayloadAfterSlotAdvance(t *testing.T) {
 	require.NotNil(t, block.BlindedBeaconBody)
 	require.Equal(t, header.Data.Message.Header, block.BlindedBeaconBody.ExecutionPayload)
 	require.Equal(t, header.Data.Message.Value, block.ExecutionValue.String())
+}
+
+// relayHeaderWithValueForTest serves a valid signed relay header with the given value.
+func relayHeaderWithValueForTest(t *testing.T, value string) func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash) {
+	return func(ctrl *gomock.Controller, handler *ApiHandler, postState *state.CachingBeaconState, targetSlot uint64, parentHash common.Hash) {
+		header := validBuilderHeaderForTest(t, postState, targetSlot, parentHash)
+		header.Data.Message.Value = value
+		signBuilderHeaderForTest(t, postState, header)
+		builderClient := relayClient(ctrl)
+		builderClient.EXPECT().GetHeader(gomock.Any(), int64(targetSlot), parentHash, gomock.Any()).Return(header, nil)
+		handler.builderClient = builderClient
+	}
+}
+
+func TestProductionCollectsTheLocalPayloadOnceAWinningBuilderBidArrives(t *testing.T) {
+	r := produceBlockWithBuilderAt(t, 0, 0, 1, relayHeaderWithValueForTest(t, "1000000"))
+
+	require.True(t, r.block.IsBlinded())
+	window := computeBlockBuilderWindow(r.fcuReturnedAt, r.slotStart, &clparams.MainnetBeaconConfig, clparams.ElectraVersion, 0)
+	require.GreaterOrEqual(t, r.collectedAt.Sub(r.fcuReturnedAt), minimumPayloadBuildTime, "the unprepared builder must keep its minimum build time")
+	require.True(t, r.collectedAt.Before(window.firstGetAt), "a winning builder bid must not wait for the local collection window")
+}
+
+// The minimum build time counts from the forkchoice update's return, when the builder starts.
+func TestProductionKeepsTheMinimumBuildTimeAfterASlowForkchoiceUpdate(t *testing.T) {
+	r := produceBlockWithBuilderAt(t, 0, 600*time.Millisecond, 1, relayHeaderWithValueForTest(t, "1000000"))
+
+	require.True(t, r.block.IsBlinded())
+	require.GreaterOrEqual(t, r.collectedAt.Sub(r.fcuReturnedAt), minimumPayloadBuildTime)
+}
+
+// A bid that cannot win keeps the local collection window.
+func TestProductionKeepsTheLocalWindowForABidThatCannotWin(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		value       string
+		boostFactor uint64
+	}{
+		{name: "zero value", value: "0", boostFactor: 1},
+		{name: "zero boost factor", value: "1000000", boostFactor: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := produceBlockWithBuilderAt(t, 0, 0, tc.boostFactor, relayHeaderWithValueForTest(t, tc.value))
+
+			require.False(t, r.block.IsBlinded())
+			window := computeBlockBuilderWindow(r.fcuReturnedAt, r.slotStart, &clparams.MainnetBeaconConfig, clparams.ElectraVersion, 0)
+			require.False(t, r.collectedAt.Before(window.firstGetAt))
+		})
+	}
+}
+
+func TestBuilderBidCanWin(t *testing.T) {
+	require.True(t, builderBidCanWin(big.NewInt(100), 1))
+	require.False(t, builderBidCanWin(big.NewInt(1), 0), "a zero boost factor always selects the local payload")
+	require.False(t, builderBidCanWin(big.NewInt(0), 100), "a zero-value bid never beats the local payload")
+	require.False(t, builderBidCanWin(nil, 100))
 }
 
 func requireProductionUsesLocalPayload(
@@ -1398,6 +1511,24 @@ func produceBlockWithBuilderForTest(
 	configureBuilder func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash),
 ) *cltypes.BlindOrExecutionBeaconBlock {
 	t.Helper()
+	return produceBlockWithBuilderAt(t, 10*time.Second, 0, 1, configureBuilder).block
+}
+
+type builderProductionForTest struct {
+	block                                 *cltypes.BlindOrExecutionBeaconBlock
+	slotStart, fcuReturnedAt, collectedAt time.Time
+}
+
+// produceBlockWithBuilderAt produces a block with the given builder boost factor for a slot that started slotAge
+// before production, and reports when the slot started, the forkchoice update returned and the local payload was
+// collected. A non-zero fcuDelay makes the update wait for a winning builder bid and then for fcuDelay.
+func produceBlockWithBuilderAt(
+	t *testing.T,
+	slotAge, fcuDelay time.Duration,
+	boostFactor uint64,
+	configureBuilder func(*gomock.Controller, *ApiHandler, *state.CachingBeaconState, uint64, common.Hash),
+) builderProductionForTest {
+	t.Helper()
 	ctrl := gomock.NewController(t)
 	_, _, _, _, postState, handler, _, _, _, validatorParams := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
 	configuredState := state.New(handler.beaconChainCfg)
@@ -1412,6 +1543,7 @@ func produceBlockWithBuilderForTest(
 	require.True(t, handler.routerCfg.Builder)
 	configureBuilder(ctrl, handler, postState, targetSlot, postState.LatestExecutionPayloadHeader().BlockHash)
 
+	var r builderProductionForTest
 	payloadID := []byte{1, 2, 3, 4, 5, 6, 7, 8}
 	payload := cltypes.NewEth1Block(clparams.ElectraVersion, handler.beaconChainCfg)
 	expected, err := state.GetExpectedWithdrawals(postState, state.Epoch(postState))
@@ -1419,24 +1551,33 @@ func produceBlockWithBuilderForTest(
 	payload.Withdrawals = solid.NewStaticListSSZFromList(expected.Withdrawals, int(handler.beaconChainCfg.MaxWithdrawalsPerPayload), new(cltypes.Withdrawal).EncodingSizeSSZ())
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return(payloadID, nil)
+		DoAndReturn(func(ctx context.Context, _, _, _ common.Hash, _ *engine_types.PayloadAttributes, _ clparams.StateVersion) ([]byte, error) {
+			if fcuDelay > 0 {
+				select {
+				case <-winningBidReadyFromContext(ctx):
+				case <-time.After(5 * time.Second):
+					t.Error("the winning builder bid did not arrive during the forkchoice update")
+				}
+				time.Sleep(fcuDelay)
+			}
+			r.fcuReturnedAt = time.Now()
+			return payloadID, nil
+		})
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), payloadID, clparams.ElectraVersion).
-		Return(
-			payload,
-			&engine_types.BlobsBundle{},
-			nil,
-			big.NewInt(7),
-			nil,
-		)
+		DoAndReturn(func(context.Context, []byte, clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
+			r.collectedAt = time.Now()
+			return payload, &engine_types.BlobsBundle{}, nil, big.NewInt(7), nil
+		})
 	handler.engine = engine
 
+	r.slotStart = time.Now().Add(-slotAge)
 	clock := eth_clock.NewMockEthereumClock(ctrl)
-	clock.EXPECT().GetSlotTime(targetSlot).Return(time.Now().Add(-10 * time.Second))
+	clock.EXPECT().GetSlotTime(targetSlot).Return(r.slotStart)
 	handler.ethClock = clock
 
-	block, err := handler.produceBlock(
+	r.block, err = handler.produceBlock(
 		t.Context(),
-		1,
+		boostFactor,
 		baseBlockSlot,
 		common.Hash{0x41},
 		postState,
@@ -1444,9 +1585,8 @@ func produceBlockWithBuilderForTest(
 		common.Bytes96{},
 		common.Hash{},
 	)
-
 	require.NoError(t, err)
-	return block
+	return r
 }
 
 func validBuilderHeaderForTest(
@@ -1481,6 +1621,16 @@ func validBuilderHeaderForTest(
 			Value:              "1",
 		}},
 	}
+}
+
+func signBuilderHeaderForTest(t *testing.T, baseState *state.CachingBeaconState, header *builder.ExecutionHeader) {
+	t.Helper()
+	key, err := bls.NewPrivateKeyFromIKM(bytes.Repeat([]byte{0x42}, 32))
+	require.NoError(t, err)
+	copy(header.Data.Message.PubKey[:], bls.CompressPublicKey(key.PublicKey()))
+	root, err := header.SigningRoot(baseState.BeaconConfig(), baseState.Version())
+	require.NoError(t, err)
+	copy(header.Data.Signature[:], key.Sign(root[:]).Bytes())
 }
 
 func TestGetBuilderPayloadValidatesWithdrawalsRoot(t *testing.T) {
@@ -1526,6 +1676,7 @@ func TestGetBuilderPayloadValidatesWithdrawalsRoot(t *testing.T) {
 							case "zero":
 								header.Data.Message.Header.WithdrawalsRoot = common.Hash{}
 							}
+							signBuilderHeaderForTest(t, baseState, header)
 							builderClient := relayClient(ctrl)
 							builderClient.EXPECT().GetHeader(gomock.Any(), int64(targetSlot), parentHash, gomock.Any()).Return(header, nil)
 							handler := &ApiHandler{
@@ -1727,6 +1878,7 @@ func TestGetBuilderPayloadUsesForkBlobLimit(t *testing.T) {
 						header.Data.Message.BlobKzgCommitments.Append(&cltypes.KZGCommitment{})
 					}
 					header.Data.Message.Value = new(big.Int).Lsh(big.NewInt(1), 128).String()
+					signBuilderHeaderForTest(t, postState, header)
 					builderClient := relayClient(ctrl)
 					builderClient.EXPECT().GetHeader(gomock.Any(), int64(targetSlot), parentHash, gomock.Any()).Return(header, nil)
 					handler.builderClient = builderClient
@@ -3669,6 +3821,34 @@ func TestValidateBuilderExecutionRequestsPreservesOtherProtocolLimits(t *testing
 	require.ErrorContains(t, validateBuilderExecutionRequests(&cfg, clparams.GloasVersion, gloas), "too many withdrawal requests")
 }
 
+func TestBlockBuilderWindowEarliestCollectionKeepsMinimumBuildTime(t *testing.T) {
+	cfg := &clparams.BeaconChainConfig{
+		SecondsPerSlot:         12,
+		IntervalsPerSlot:       3,
+		AttestationDueBps:      clparams.AttestationDueBps,
+		AttestationDueBpsGloas: clparams.AttestationDueBpsGloas,
+	}
+	slotStart := time.Unix(100, 0)
+
+	for _, test := range []struct {
+		name      string
+		startedAt time.Duration
+		warmup    time.Duration
+		earliest  time.Duration
+	}{
+		{"unprepared", 0, 0, minimumPayloadBuildTime},
+		{"short warmup", 0, 200 * time.Millisecond, 300 * time.Millisecond},
+		{"prepared", 0, 2 * time.Second, 0},
+		{"late start", 2950 * time.Millisecond, 0, 2950 * time.Millisecond},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			window := computeBlockBuilderWindow(slotStart.Add(test.startedAt), slotStart, cfg, clparams.ElectraVersion, test.warmup)
+			require.Equal(t, slotStart.Add(test.earliest), window.earliestGetAt)
+			require.False(t, window.earliestGetAt.After(window.firstGetAt))
+		})
+	}
+}
+
 func TestBlockBuilderWindowLateStartKeepsPublicationMargin(t *testing.T) {
 	cfg := &clparams.BeaconChainConfig{
 		SecondsPerSlot:         12,
@@ -3681,9 +3861,8 @@ func TestBlockBuilderWindowLateStartKeepsPublicationMargin(t *testing.T) {
 
 	window := computeBlockBuilderWindow(now, slotStart, cfg, clparams.ElectraVersion, 0)
 
-	// A late request clamps the first poll up to now but still stops at 2999.25ms, preserving the margin.
 	require.Equal(t, now, window.firstGetAt)
-	require.Equal(t, slotStart.Add(2_999_250*time.Microsecond), window.pollUntil)
+	require.Equal(t, slotStart.Add(3*time.Second), window.pollUntil)
 }
 
 func TestBlockBuilderWindowLateRequestGrabsImmediately(t *testing.T) {
@@ -3700,33 +3879,6 @@ func TestBlockBuilderWindowLateRequestGrabsImmediately(t *testing.T) {
 
 	require.Equal(t, now, window.firstGetAt)
 	require.Equal(t, now, window.pollUntil)
-}
-
-func TestBlockBuilderWindowReservesPublicationMargin(t *testing.T) {
-	cfg := &clparams.BeaconChainConfig{
-		SecondsPerSlot:         12,
-		IntervalsPerSlot:       3,
-		AttestationDueBps:      clparams.AttestationDueBps,
-		AttestationDueBpsGloas: clparams.AttestationDueBpsGloas,
-	}
-	slotStart := time.Unix(100, 0)
-
-	for _, tc := range []struct {
-		name          string
-		version       clparams.StateVersion
-		deadline      time.Duration
-		wantPollUntil time.Duration
-	}{
-		{"pre-gloas", clparams.ElectraVersion, 3999 * time.Millisecond, 2_999_250 * time.Microsecond},
-		{"gloas", clparams.GloasVersion, 3 * time.Second, time.Second},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			window := computeBlockBuilderWindow(slotStart, slotStart, cfg, tc.version, 0)
-			require.Equal(t, slotStart.Add(tc.wantPollUntil), window.pollUntil)
-			require.True(t, window.pollUntil.Before(slotStart.Add(tc.deadline)),
-				"polling must stop before the attestation deadline to leave publication margin")
-		})
-	}
 }
 
 func TestShouldRetryGetPayloadStopsAtDeadline(t *testing.T) {
@@ -3751,6 +3903,39 @@ func TestPollAssembledPayloadReturnsReadyPayload(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, want, payload)
 	require.Equal(t, 1, calls)
+}
+
+func TestPollAssembledPayloadCollectsEarlyWhenSignalled(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		signalIn time.Duration
+	}{
+		{"signal before the earliest collection", 0},
+		{"signal after the earliest collection", 100 * time.Millisecond},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			started := time.Now()
+			collectEarly := make(chan struct{})
+			time.AfterFunc(test.signalIn, func() { close(collectEarly) })
+			window := blockBuilderWindow{
+				firstGetAt:    started.Add(time.Minute),
+				earliestGetAt: started.Add(50 * time.Millisecond),
+				pollUntil:     started.Add(time.Minute),
+				collectEarly:  collectEarly,
+			}
+			var collectedAt time.Time
+			payload, _, _, _, err := pollAssembledPayload(t.Context(), window, time.Millisecond,
+				func() (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
+					collectedAt = time.Now()
+					return &cltypes.Eth1Block{}, nil, nil, big.NewInt(1), nil
+				})
+			require.NoError(t, err)
+			require.NotNil(t, payload)
+			require.False(t, collectedAt.Before(window.earliestGetAt))
+			require.False(t, collectedAt.Before(started.Add(test.signalIn)))
+			require.Less(t, time.Since(started), 10*time.Second)
+		})
+	}
 }
 
 func TestPollAssembledPayloadRetriesWhileBusy(t *testing.T) {

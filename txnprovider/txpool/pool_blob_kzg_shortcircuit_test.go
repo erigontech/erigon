@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcache"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
@@ -112,9 +113,8 @@ func TestPrepareTxnsBlobKZGShortCircuit(t *testing.T) {
 		slots.Append(&s0, a0[:], false)
 		slots.Append(&s1, a1[:], false)
 
-		reasons, _, err := pool.prepareTxns(ctx, slots, []remoteSource{peer, peer})
-		require.NoError(t, err)
-		assert.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.NotSet}, reasons,
+		reasons := prepareTxnReasons(t, pool, slots, []remoteSource{peer, peer})
+		assert.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure}, reasons,
 			"txn[1] should not have been verified")
 	})
 
@@ -126,9 +126,8 @@ func TestPrepareTxnsBlobKZGShortCircuit(t *testing.T) {
 		slots.Append(&s0, a0[:], false)
 		slots.Append(&s1, a1[:], false)
 
-		reasons, _, err := pool.prepareTxns(ctx, slots, nil)
-		require.NoError(t, err)
-		assert.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.NotSet}, reasons,
+		reasons := prepareTxnReasons(t, pool, slots, nil)
+		assert.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure}, reasons,
 			"txn[1] should not have been verified")
 	})
 
@@ -140,8 +139,7 @@ func TestPrepareTxnsBlobKZGShortCircuit(t *testing.T) {
 		slots.Append(&s0, a0[:], true)
 		slots.Append(&s1, a1[:], true)
 
-		reasons, _, err := pool.prepareTxns(ctx, slots, nil)
-		require.NoError(t, err)
+		reasons := prepareTxnReasons(t, pool, slots, nil)
 		assert.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.UnmatchedBlobTxExt}, reasons)
 	})
 }
@@ -256,6 +254,21 @@ func TestProcessRemoteTxnsKZGOffenderDoesNotDropOtherPeersTxns(t *testing.T) {
 	assert.NotContains(t, pool.byHash, string(trailing.IDHash[:]), "trailing txn from the KZG offender must be skipped")
 }
 
+func TestRemotePooledBlobCopyRequiresItsOwnSidecar(t *testing.T) {
+	ctx := t.Context()
+	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
+	sender := common.Address{1}
+	blob := makeBlobSlot(0x65, false)
+	reasons := submitRemoteTxns(t, pool, sender, &blob)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	withoutSidecar := blob
+	withoutSidecar.BlobBundles = nil
+	reasons = submitRemoteTxns(t, pool, sender, &withoutSidecar)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnequalBlobTxExt}, reasons)
+}
+
 func TestRemoteKZGSkipPreservesAdmissionReasons(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -288,8 +301,113 @@ func TestRemoteKZGSkipPreservesAdmissionReasons(t *testing.T) {
 	reasons, err = pool.processRemoteBatch(ctx)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{
-		txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.Success, txpoolcfg.NotReplaced,
+		txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.NotReplaced,
 	}, reasons)
+}
+
+func addRemoteBlobBatch(t *testing.T, ctx context.Context, pool *TxPool, senders [][20]byte, nonces []uint64) {
+	t.Helper()
+	var slots TxnSlots
+	for i := range senders {
+		s := makeBlobSlot(0x70+byte(i), false)
+		s.Nonce = nonces[i]
+		s.Txn.(*types.BlobTx).Nonce = nonces[i]
+		slots.Append(&s, senders[i][:], false)
+	}
+	pool.AddRemoteTxns(ctx, slots, nil, nil)
+	require.NoError(t, pool.processRemoteTxns(ctx))
+}
+
+func TestRemoteBlobBatchRespectsSenderBlobSlots(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
+	pool.cfg.BlobSlots = 4
+	sender := [20]byte{1}
+
+	addRemoteBlobBatch(t, ctx, pool, [][20]byte{sender, sender, sender, sender}, []uint64{0, 1, 2, 3})
+
+	pool.lock.Lock()
+	defer pool.lock.Unlock()
+	require.Equal(t, pool.cfg.BlobSlots, pool.all.blobCount(pool.senders.senderIDs[sender]))
+}
+
+func TestRemoteBlobBatchRespectsTotalBlobPoolLimit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
+	pool.cfg.TotalBlobPoolLimit = 4
+
+	addRemoteBlobBatch(t, ctx, pool, [][20]byte{{1}, {2}, {3}, {4}}, []uint64{0, 0, 0, 0})
+
+	require.Equal(t, pool.cfg.TotalBlobPoolLimit, pool.totalBlobsInPool.Load())
+}
+
+func TestRemoteBatchOfBlobReplacementsRespectsSenderBlobSlots(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
+	pool.cfg.BlobSlots = 4
+	sender := [20]byte{1}
+	nonces := []uint64{0, 1, 2}
+
+	var regular TxnSlots
+	for _, nonce := range nonces {
+		txn := newTestTxnSlot(nonce, 0, 1, 2, 21_000)
+		txn.IDHash[0] = 0x50 + byte(nonce)
+		regular.Append(txn, sender[:], false)
+	}
+	pool.AddRemoteTxns(ctx, regular, nil, nil)
+	require.NoError(t, pool.processRemoteTxns(ctx))
+	senderID := pool.senders.senderIDs[sender]
+	require.Equal(t, len(nonces), pool.all.count(senderID))
+
+	addRemoteBlobBatch(t, ctx, pool, [][20]byte{sender, sender, sender}, nonces)
+
+	pool.lock.Lock()
+	defer pool.lock.Unlock()
+	require.Equal(t, pool.cfg.BlobSlots, pool.all.blobCount(senderID))
+}
+
+// A batch of fee bumps replaces blobs already counted in the pool, so it must pass even when
+// the sender and the pool are at their blob limits.
+func TestRemoteBatchOfBlobFeeBumpsCountsOnlyAddedBlobs(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	pool := seedBlobKZGTestPool(t, ctx)
+	require.NoError(t, pool.start(ctx))
+	pool.cfg.BlobSlots = 4
+	pool.cfg.TotalBlobPoolLimit = 4
+	sender := [20]byte{1}
+	nonces := []uint64{0, 1}
+	addRemoteBlobBatch(t, ctx, pool, [][20]byte{sender, sender}, nonces)
+	senderID := pool.senders.senderIDs[sender]
+	require.Equal(t, len(nonces), pool.all.count(senderID))
+
+	var bumps TxnSlots
+	for i, nonce := range nonces {
+		s := makeBlobSlot(0x90+byte(i), false)
+		s.Nonce = nonce
+		bt := s.Txn.(*types.BlobTx)
+		bt.Nonce = nonce
+		bt.TipCap.Mul(&bt.TipCap, uint256.NewInt(2))
+		bt.FeeCap.Mul(&bt.FeeCap, uint256.NewInt(2))
+		bt.MaxFeePerBlobGas.Mul(&bt.MaxFeePerBlobGas, uint256.NewInt(2))
+		bumps.Append(&s, sender[:], false)
+	}
+	pool.AddRemoteTxns(ctx, bumps, nil, nil)
+	require.NoError(t, pool.processRemoteTxns(ctx))
+
+	pool.lock.Lock()
+	defer pool.lock.Unlock()
+	for i, nonce := range nonces {
+		mt := pool.all.get(senderID, nonce)
+		require.NotNil(t, mt, "nonce %d", nonce)
+		require.Equal(t, byte(0x90+i), mt.TxnSlot.IDHash[0], "nonce %d was not replaced", nonce)
+	}
 }
 
 func TestBlobPoolLimitsCheckedBeforeKZG(t *testing.T) {
@@ -332,20 +450,14 @@ func TestBlobKZGVerifiedOutsidePoolLock(t *testing.T) {
 		bad := makeBlobSlot(0x90, true)
 		var slots TxnSlots
 		slots.Append(&bad, a0[:], false)
-		coreDb, cache := pool.chainDB()
-		coreTx, err := coreDb.BeginTemporalRo(ctx)
+		batch := newAdmissionBatch(slots, nil)
+		// Bypass preparation with a bad proof. If the locked pass verifies this
+		// type-3 sidecar, it will record UnmatchedBlobTxExt for this input.
+		err := pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+			return pool.validateTxns(&batch, view)
+		})
 		require.NoError(t, err)
-		defer coreTx.Rollback()
-		cacheView, err := cache.View(ctx, coreTx)
-		require.NoError(t, err)
-
-		pool.lock.Lock()
-		defer pool.lock.Unlock()
-		require.NoError(t, pool.senders.registerNewSenders(&slots, pool.logger))
-		reasons, goodTxns, _, err := pool.validateTxns(&slots, cacheView, nil, nil, false)
-		require.NoError(t, err)
-		assert.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NotSet}, reasons)
-		assert.Len(t, goodTxns.Txns, 1)
+		assert.Equal(t, txpoolcfg.NotSet, batch.txns[0].reason)
 	})
 
 	t.Run("bad proof is still rejected", func(t *testing.T) {

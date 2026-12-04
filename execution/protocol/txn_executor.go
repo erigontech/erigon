@@ -95,7 +95,7 @@ type TxnExecutor struct {
 	isFree                bool
 	value                 uint256.Int
 	data                  []byte
-	state                 *state.IntraBlockState
+	state                 *state.TransactionState
 	evm                   *vm.EVM
 
 	// If true, fee burning and tipping won't happen during transition. Instead, their values will be included in the
@@ -147,7 +147,7 @@ func NewTxnExecutor(evm *vm.EVM, msg Message, gp *GasPool) *TxnExecutor {
 		isFree:   msg.IsFree(),
 		value:    *msg.Value(),
 		data:     msg.Data(),
-		state:    evm.IntraBlockState(),
+		state:    evm.TransactionState(),
 	}
 }
 
@@ -173,7 +173,7 @@ func applyMessage(evm *vm.EVM, msg Message, gp *GasPool, refunds bool, gasBailou
 		blockContext := evm.Context
 		blockContext.Coinbase = params.SystemAddress
 		syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-			ret, err := SysCallContractWithBlockContext(contract, data, evm.ChainConfig(), evm.IntraBlockState(), blockContext, true, evm.Config())
+			ret, err := SysCallContractWithBlockContext(contract, data, evm.ChainConfig(), evm.TransactionState(), blockContext, true, evm.Config())
 			return ret, err
 		}
 		st.isFree = engine.IsServiceTransaction(msg.From(), syscall)
@@ -204,6 +204,22 @@ func (st *TxnExecutor) to() accounts.Address {
 type upfrontTxnFees struct {
 	gasVal     uint256.Int
 	blobGasVal uint256.Int
+}
+
+// UpfrontFees returns the fees debited from the sender before execution: the gas limit times the gas price
+// and the blob gas times the blob base fee.
+func UpfrontFees(msg Message, blobBaseFee uint256.Int) (gasFee, blobFee uint256.Int, err error) {
+	gasFee, overflow := u256.MulOverflow(u256.U64(msg.Gas()), *msg.GasPrice())
+	if overflow {
+		return uint256.Int{}, uint256.Int{}, fmt.Errorf("%w: address %v", ErrInsufficientFunds, msg.From())
+	}
+	if blobGas := msg.BlobGas(); blobGas > 0 {
+		blobFee, overflow = u256.MulOverflow(blobBaseFee, u256.U64(blobGas))
+		if overflow {
+			return uint256.Int{}, uint256.Int{}, fmt.Errorf("%w: overflow converting blob gas: %s", ErrInsufficientFunds, blobFee.String())
+		}
+	}
+	return gasFee, blobFee, nil
 }
 
 // buyGas reserves blob gas and, unless gas bailout is enabled, debits the
@@ -280,10 +296,14 @@ func (st *TxnExecutor) preCheck(gasBailout bool, intrinsic mdgas.IntrinsicGasCal
 			// Historically there were transactions with 0 gas price and non-existing sender,
 			// so we have to allow that.
 
-			// eip-7702 allows tx origination from accounts having delegated designation code.
-			_, ok, err := st.state.GetDelegatedDesignation(from)
-			if err != nil {
-				return upfrontTxnFees{}, fmt.Errorf("%w: %w", ErrTxnExecutionFailed, err)
+			// eip-7702 allows tx origination from accounts having delegated designation code,
+			// starting at Prague.
+			ok := false
+			if rules.IsPrague {
+				_, ok, err = st.state.GetDelegatedDesignation(from)
+				if err != nil {
+					return upfrontTxnFees{}, fmt.Errorf("%w: %w", ErrTxnExecutionFailed, err)
+				}
 			}
 			if !ok {
 				return upfrontTxnFees{}, fmt.Errorf("%w: address %v, codehash: %s", ErrSenderNoEOA,
@@ -357,17 +377,11 @@ func (st *TxnExecutor) preCheck(gasBailout bool, intrinsic mdgas.IntrinsicGasCal
 	var (
 		fees     upfrontTxnFees
 		overflow bool
+		err      error
 	)
-	fees.gasVal, overflow = u256.MulOverflow(u256.U64(gas), *st.gasPrice)
-	if overflow {
-		return upfrontTxnFees{}, fmt.Errorf("%w: address %v", ErrInsufficientFunds, from)
-	}
-
-	if hasBlobGas {
-		fees.blobGasVal, overflow = u256.MulOverflow(st.evm.Context.BlobBaseFee, u256.U64(blobGas))
-		if overflow {
-			return upfrontTxnFees{}, fmt.Errorf("%w: overflow converting blob gas: %s", ErrInsufficientFunds, fees.blobGasVal.String())
-		}
+	fees.gasVal, fees.blobGasVal, err = UpfrontFees(st.msg, st.evm.Context.BlobBaseFee)
+	if err != nil {
+		return upfrontTxnFees{}, err
 	}
 
 	if !gasBailout && !st.chargeSenderAtValidation {

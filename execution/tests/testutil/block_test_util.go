@@ -179,6 +179,7 @@ type btNonceChange struct {
 type btCodeChange struct {
 	BlockAccessIndex hexutil.Uint32 `json:"blockAccessIndex"`
 	NewCode          hexutil.Bytes  `json:"newCode"`
+	NewCodeHash      *common.Hash   `json:"newCodeHash"`
 }
 
 func (bal btBlockAccessList) toBAL() types.BlockAccessList {
@@ -225,10 +226,14 @@ func (bal btBlockAccessList) toBAL() types.BlockAccessList {
 			})
 		}
 		for _, cc := range ac.CodeChanges {
-			entry.CodeChanges = append(entry.CodeChanges, &types.CodeChange{
+			change := &types.CodeChange{
 				Index:    uint32(cc.BlockAccessIndex),
 				Bytecode: cc.NewCode,
-			})
+			}
+			if cc.NewCodeHash != nil {
+				change.CodeHash = accounts.InternCodeHash(*cc.NewCodeHash)
+			}
+			entry.CodeChanges = append(entry.CodeChanges, change)
 		}
 		result[i] = *entry
 	}
@@ -658,7 +663,7 @@ func validateHeader(h *btHeader, h2 *types.Header) error {
 	return nil
 }
 
-func (bt *BlockTest) validatePostState(statedb *state.IntraBlockState) error {
+func (bt *BlockTest) validatePostState(statedb *state.TransactionState) error {
 	// validate post state accounts in test file against what we have in state db
 	for addr, acct := range bt.json.Post {
 		// address is indirectly verified by the other fields, as it's the db key

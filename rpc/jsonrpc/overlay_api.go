@@ -33,10 +33,12 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
+	"github.com/erigontech/erigon/common/u256"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -139,7 +141,7 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 		return nil, fmt.Errorf("no contract at %x", address)
 	}
 
-	blockNum, _, ok, err := api.txnLookup(ctx, tx, creationData.Tx)
+	blockNum, txNum, ok, err := api.txnLookup(ctx, tx, creationData.Tx)
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +150,7 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 		return nil, errors.New("contract construction txn not found")
 	}
 
-	err = api.BaseAPI.checkBlockHistoryAvailable(ctx, tx, blockNum)
+	err = api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum)
 	if err != nil {
 		return nil, err
 	}
@@ -162,19 +164,19 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 		return nil, fmt.Errorf("block not found: %d", blockNum)
 	}
 
-	transactionIndex := -1
-	for idx, transaction := range block.Transactions() {
-		if transaction.Hash() == creationData.Tx {
-			transactionIndex = idx
-			break
-		}
+	transactionIndex, err := api.txnIndexInBlock(ctx, tx, blockNum, txNum)
+	if err != nil {
+		return nil, err
 	}
-
-	if transactionIndex == -1 {
+	txns := block.Transactions()
+	if transactionIndex >= len(txns) || txns[transactionIndex].Hash() != creationData.Tx {
 		return nil, fmt.Errorf("could not find txn hash")
 	}
+	if err := api.checkPruneTransactionHistoryAtIndex(ctx, tx, blockNum, uint64(transactionIndex)); err != nil {
+		return nil, err
+	}
 
-	creationTx := block.Transactions()[transactionIndex]
+	creationTx := txns[transactionIndex]
 	// Signed frame budgets cannot be clamped like an ordinary message's gas limit.
 	if creationTx.Type() == types.FrameTxType {
 		if err := checkTransactionGasCap(creationTx, api.GasCap); err != nil {
@@ -187,7 +189,8 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 		return nil, err
 	}
 
-	stateReader, err := rpchelper.CreateHistoryStateReader(ctx, tx, blockNum, 0, api._txNumReader)
+	// The history at the creation transaction already holds the effects of the earlier ones.
+	stateReader, err := rpchelper.CreateHistoryStateReaderAtTxNum(ctx, tx, blockNum, txNum, api._txNumReader)
 	if err != nil {
 		return nil, err
 	}
@@ -206,25 +209,6 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 	rules := blockCtx.Rules(chainConfig)
 
 	gp := new(protocol.GasPool).AddGas(math.MaxUint64).AddBlobGas(math.MaxUint64)
-	// Replay the earlier transactions with their original messages to restore
-	// the state at the start of the deployment transaction.
-	for idx, txn := range block.Transactions()[:transactionIndex] {
-		statedb.SetTxContext(blockNum, idx)
-		msg, err := txn.AsMessage(*signer, block.BaseFee(), rules)
-		if err != nil {
-			return nil, err
-		}
-		txCtx := protocol.NewEVMTxContext(msg)
-		evm := vm.NewEVM(blockCtx, txCtx, statedb, chainConfig, vm.Config{})
-		_, err = protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, api.engine())
-		if err != nil {
-			return nil, err
-		}
-		if err := ethapi.FinalizeCallTx(statedb, rules); err != nil {
-			return nil, err
-		}
-	}
-
 	statedb.SetTxContext(blockNum, transactionIndex)
 
 	msg, err := creationTx.AsMessage(*signer, block.BaseFee(), rules)
@@ -236,6 +220,17 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 	if creationTx.IsContractDeploy() && contractAddr == address {
 		// Intrinsic gas is charged on the message data before the EVM applies the initcode override.
 		msg.SetData(code)
+	}
+	if creationTx.Type() != types.FrameTxType {
+		// The gas bailout skips the sender's upfront fee, which the constructor can observe, so charge
+		// it before the RPC allowance replaces the gas limit. Frame transactions pay their own fees.
+		gasFee, blobFee, err := protocol.UpfrontFees(msg, blockCtx.BlobBaseFee)
+		if err != nil {
+			return nil, err
+		}
+		if err := statedb.SubBalance(msg.From(), u256.Add(gasFee, blobFee), tracing.BalanceDecreaseGasBuy); err != nil {
+			return nil, err
+		}
 	}
 	api.applyGasBudget(msg)
 	txCtx := protocol.NewEVMTxContext(msg)
@@ -249,6 +244,8 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 		OnInitCodeOverrideError: ct.onInitCodeOverrideError,
 	})
 
+	// The message is never finalized.
+	statedb.SetNoOrigins()
 	_, err = protocol.ApplyMessage(evm, msg, gp, true /* refunds */, true /* gasBailout */, api.engine())
 	if err != nil {
 		return nil, cmp.Or(ct.err, err)
@@ -431,7 +428,7 @@ func filterLogs(logs types.Logs, addresses []common.Address, topics [][]common.H
 	return logs.Filter(addresses, topics, 0)
 }
 
-func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, statedb *state.IntraBlockState, chainConfig *chain.Config, tx kv.TemporalTx, stateOverride *ethapi.StateOverrides) ([]*types.Log, error) {
+func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, statedb *state.TransactionState, chainConfig *chain.Config, tx kv.TemporalTx, stateOverride *ethapi.StateOverrides) ([]*types.Log, error) {
 	log.Debug("[replayBlock] begin", "block", blockNum)
 	var (
 		hash               common.Hash

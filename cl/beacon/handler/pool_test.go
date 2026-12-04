@@ -1367,7 +1367,7 @@ func TestPoolAggregatesAndProofsReportsRequestIndex(t *testing.T) {
 			},
 			Signature: common.Bytes96{2},
 		},
-		nil,
+		{},
 	}
 	_, _, _, _, _, handler, _, syncedDataMgr, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
 	mockBeaconState := &state.CachingBeaconState{BeaconState: raw.New(&clparams.BeaconChainConfig{})}
@@ -2375,6 +2375,42 @@ func testPoolContributionIsReported(t *testing.T, ignored error) {
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
 }
 
+func TestPoolContributionsAndProofsChecksEachContribution(t *testing.T) {
+	zeroBits := func(length int) string {
+		return fmt.Sprintf(`[{"message":{"contribution":{"aggregation_bits":"0x%x"}}}]`, make([]byte, length))
+	}
+	for _, test := range []struct {
+		name      string
+		body      string
+		processed int
+		status    int
+	}{
+		{name: "null", body: `[null]`, status: http.StatusBadRequest},
+		{name: "no message", body: `[{}]`, status: http.StatusBadRequest},
+		{name: "no contribution", body: `[{"message":{}}]`, status: http.StatusBadRequest},
+		{name: "empty", body: zeroBits(cltypes.DefaultSyncCommitteeAggregationBitsSize), status: http.StatusOK},
+		{name: "empty of the wrong length", body: zeroBits(1), processed: 1, status: http.StatusBadRequest},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, _, _, s, _, handler, _, sd, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+			require.NoError(t, sd.OnHeadState(s))
+			ctrl := gomock.NewController(t)
+			service := services_mock.NewMockSyncContributionService(ctrl)
+			service.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(errors.New("wrong length")).Times(test.processed)
+			handler.syncContributionAndProofsService = service
+			mockGossip := gossip_mock.NewMockGossip(ctrl)
+			mockGossip.EXPECT().Publish(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			handler.gossipManager = mockGossip
+
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/contribution_and_proofs", strings.NewReader(test.body))
+			request.Header.Set("Content-Type", "application/json")
+			require.NotPanics(t, func() { handler.PostEthV1ValidatorContributionsAndProofs(recorder, request) })
+			require.Equal(t, test.status, recorder.Code, recorder.Body.String())
+		})
+	}
+}
+
 // The next committee signs for the last slot of a period, so a message for that slot goes to the
 // validator's subnet in the next committee even while the head is one slot behind.
 func TestPoolSyncCommitteesPublishesTheLastSlotOfAPeriodOnTheNextCommitteeSubnet(t *testing.T) {
@@ -2430,4 +2466,70 @@ func TestPoolSyncCommitteesPublishesTheLastSlotOfAPeriodOnTheNextCommitteeSubnet
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.Equal(t, []string{clgossip.TopicNameSyncCommittee(1)}, topics)
+}
+
+func TestPostRejectsNullListElement(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, version string
+	}{
+		{name: "attestations v1", path: "/eth/v1/beacon/pool/attestations"},
+		{name: "attestations v2", path: "/eth/v2/beacon/pool/attestations", version: clparams.ElectraVersion.String()},
+		{name: "bls to execution changes", path: "/eth/v1/beacon/pool/bls_to_execution_changes"},
+		{name: "sync committees", path: "/eth/v1/beacon/pool/sync_committees"},
+		{name: "contributions and proofs", path: "/eth/v1/validator/contribution_and_proofs"},
+		{name: "beacon committee subscriptions", path: "/eth/v1/validator/beacon_committee_subscriptions"},
+		{name: "aggregates and proofs", path: "/eth/v1/validator/aggregate_and_proofs"},
+		{name: "payload attestations", path: "/eth/v1/beacon/pool/payload_attestations", version: clparams.GloasVersion.String()},
+		{name: "pool proposer preferences", path: "/eth/v1/beacon/pool/proposer_preferences"},
+		{name: "validator proposer preferences", path: "/eth/v1/validator/proposer_preferences", version: clparams.GloasVersion.String()},
+		{name: "prepare beacon proposer", path: "/eth/v1/validator/prepare_beacon_proposer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, s, _, handler, _, sd, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+			require.NoError(t, sd.OnHeadState(s))
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, tc.path, strings.NewReader("[null]"))
+			request.Header.Set("Content-Type", "application/json")
+			if tc.version != "" {
+				request.Header.Set("Eth-Consensus-Version", tc.version)
+			}
+
+			require.NotPanics(t, func() { handler.mux.ServeHTTP(recorder, request) })
+
+			require.Equal(t, http.StatusBadRequest, recorder.Code)
+			require.Contains(t, recorder.Body.String(), "element at index 0 is null")
+		})
+	}
+}
+
+func TestPostRejectsListElementWithMissingFields(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, version, body, message string
+	}{
+		{name: "attestations v2 without data", path: "/eth/v2/beacon/pool/attestations", version: clparams.ElectraVersion.String(), body: `[{}]`, message: "attestation is missing data"},
+		{name: "attestations v2 with null data", path: "/eth/v2/beacon/pool/attestations", version: clparams.ElectraVersion.String(), body: `[{"data":null}]`, message: "attestation is missing data"},
+		{name: "proposer preparation without fields", path: "/eth/v1/validator/prepare_beacon_proposer", body: `[{}]`, message: "missing validator_index"},
+		{name: "proposer preparation without fee recipient", path: "/eth/v1/validator/prepare_beacon_proposer", body: `[{"validator_index":"1"}]`, message: "missing fee_recipient"},
+		{name: "proposer preparation with null fee recipient", path: "/eth/v1/validator/prepare_beacon_proposer", body: `[{"validator_index":"1","fee_recipient":null}]`, message: "missing fee_recipient"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, s, _, handler, _, sd, _, validatorParams := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+			require.NoError(t, sd.OnHeadState(s))
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, tc.path, strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", "application/json")
+			if tc.version != "" {
+				request.Header.Set("Eth-Consensus-Version", tc.version)
+			}
+
+			require.NotPanics(t, func() { handler.mux.ServeHTTP(recorder, request) })
+
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			require.Contains(t, recorder.Body.String(), tc.message)
+			_, found := validatorParams.GetFeeRecipient(0)
+			require.False(t, found)
+			_, found = validatorParams.GetFeeRecipient(1)
+			require.False(t, found)
+		})
+	}
 }

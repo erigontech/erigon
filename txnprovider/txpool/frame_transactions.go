@@ -82,13 +82,6 @@ type frameValidationResult struct {
 	senderConflict bool
 }
 
-// frameValidationBatch keeps simulation results tied to the state they used.
-// They may only be applied under the pool lock while that generation still matches.
-type frameValidationBatch struct {
-	generation uint64
-	results    map[*TxnSlot]frameValidationResult
-}
-
 // frameRevalidationBatch ties parked entries to the pool's state view while
 // their backend validation runs outside the pool lock.
 type frameRevalidationBatch struct {
@@ -201,36 +194,36 @@ func (p *TxPool) validateFrame(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardReas
 // prepareFrames checks pool policy under the lock, then simulates against the
 // captured head without holding the lock. applyFrameValidation checks the state
 // generation under the lock before these results can be used for admission.
-func (p *TxPool) prepareFrames(ctx context.Context, txns TxnSlots) frameValidationBatch {
-	batch, stateBlockHash := p.precheckFrames(txns)
-	for _, txn := range txns.Txns {
-		if result, ok := batch.results[txn]; ok && result.reason == txpoolcfg.Success {
-			result = p.simulateFrameResult(ctx, txn, batch.generation, stateBlockHash)
-			batch.results[txn] = result
-			if result.headChanged && p.waitForStateChange(ctx, batch.generation) {
+func (p *TxPool) prepareFrames(ctx context.Context, txns []txnAdmission) uint64 {
+	generation, stateBlockHash := p.precheckFrames(txns)
+	for i := range txns {
+		a := &txns[i]
+		if a.txn.TxType() == FrameTxnType && a.frame.reason == txpoolcfg.Success {
+			a.frame = p.simulateFrameResult(ctx, a.txn, generation, stateBlockHash)
+			if a.frame.headChanged && p.waitForStateChange(ctx, generation) {
 				break
 			}
 		}
 	}
-	return batch
+	return generation
 }
 
-func (p *TxPool) precheckFrames(txns TxnSlots) (frameValidationBatch, common.Hash) {
+func (p *TxPool) precheckFrames(txns []txnAdmission) (uint64, common.Hash) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
-	batch := frameValidationBatch{generation: p.stateGeneration, results: make(map[*TxnSlot]frameValidationResult)}
-	for i, txn := range txns.Txns {
-		if txn.TxType() != FrameTxnType {
+	for i := range txns {
+		a := &txns[i]
+		if a.txn.TxType() != FrameTxnType {
 			continue
 		}
-		if rejection, ok := p.frameRejections.Get(string(txn.IDHash[:])); ok && rejection.applies(p, batch.generation) {
-			batch.results[txn] = rejection.validationResult()
+		if rejection, ok := p.frameRejections.Get(string(a.txn.IDHash[:])); ok && rejection.applies(p, p.stateGeneration) {
+			a.frame = rejection.validationResult()
 			continue
 		}
-		senderID, _ := p.senders.getID(txns.Senders.AddressAt(i))
-		batch.results[txn] = p.precheckFrame(txn, txns.IsLocal[i], senderID)
+		senderID, _ := p.senders.getID(a.sender)
+		a.frame = p.precheckFrame(a.txn, a.local, senderID)
 	}
-	return batch, p.stateBlockHash
+	return p.stateGeneration, p.stateBlockHash
 }
 
 // precheckFrame requires the pool lock.
@@ -257,25 +250,20 @@ func (p *TxPool) waitForStateChange(ctx context.Context, generation uint64) bool
 // conflicts are retried while time remains. After the deadline, current prechecks
 // preserve specific rejections; frames needing simulation receive a retryable rejection.
 // Simulation results for the current state generation remain usable after the deadline.
-func (p *TxPool) applyFrameValidation(ctx context.Context, txns TxnSlots, batch frameValidationBatch, precheckReasons []txpoolcfg.DiscardReason, stateCache kvcache.CacheView) ([]txpoolcfg.DiscardReason, error) {
-	if len(batch.results) == 0 {
-		return precheckReasons, nil
-	}
-	stale := batch.generation != p.stateGeneration
+func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, generation uint64, stateCache kvcache.CacheView) error {
+	stale := generation != p.stateGeneration
 	if stale && ctx.Err() == nil {
-		return nil, errFrameStateChanged
+		return errFrameStateChanged
 	}
-	reasons := slices.Clone(precheckReasons)
-	if reasons == nil {
-		reasons = make([]txpoolcfg.DiscardReason, len(txns.Txns))
-	}
-	for i, txn := range txns.Txns {
-		result, ok := batch.results[txn]
-		if !ok {
+	for i := range txns {
+		a := &txns[i]
+		txn := a.txn
+		if txn.TxType() != FrameTxnType {
 			continue
 		}
+		result := a.frame
 		if stale {
-			result = p.precheckFrame(txn, txns.IsLocal[i], txn.SenderID)
+			result = p.precheckFrame(txn, a.local, txn.SenderID)
 			if result.reason == txpoolcfg.Success {
 				result.reason = txpoolcfg.FrameValidationUnavailable
 			}
@@ -285,7 +273,7 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns TxnSlots, batch 
 			// cached conflicts. Use the same state view as the rest of admission.
 			senderNonce, _, _, err := p.senders.info(stateCache, txn.SenderID)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if txn.Nonce < senderNonce {
 				result.reason = txpoolcfg.NonceTooLow
@@ -295,24 +283,20 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns TxnSlots, batch 
 		// Pool membership can change without advancing the state generation.
 		if result.senderConflict && result.reason == txpoolcfg.InvalidFrame && p.checkFrameSender(txn, txn.SenderID) == txpoolcfg.Success {
 			if ctx.Err() == nil {
-				return nil, errFrameStateChanged
+				return errFrameStateChanged
 			}
 			result.reason = txpoolcfg.FrameValidationUnavailable
 		}
 		if result.reason == txpoolcfg.Success {
-			// A pooled slot's validation must match its active reservation.
-			// Revalidation updates both together; duplicate admission must preserve them.
-			if pooled := p.byHash[string(txn.IDHash[:])]; pooled == nil || pooled.TxnSlot != txn {
-				txn.frameValidation = result.validation
-			}
+			a.reason = txpoolcfg.NotSet
 			continue
 		}
-		reasons[i] = result.reason
+		a.reason = result.reason
 		if result.reason == txpoolcfg.FrameValidationUnavailable {
 			p.discardReasonsLRU.Add(string(txn.IDHash[:]), result.reason)
 		}
 	}
-	return reasons, nil
+	return nil
 }
 
 func (p *TxPool) simulateFrameResult(ctx context.Context, txn *TxnSlot, generation uint64, stateBlockHash common.Hash) frameValidationResult {
@@ -397,6 +381,15 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 		}
 		v.Dependencies = append(v.Dependencies, gointerfaces.ConvertH160toAddress(dependency))
 	}
+	for _, proxy := range reply.ProxyDependencies {
+		if proxy.GetHi() == nil {
+			return frameValidationResult{}, errors.New("invalid frame proxy dependency")
+		}
+		address := gointerfaces.ConvertH160toAddress(proxy)
+		if !slices.Contains(v.ProxyDependencies, address) {
+			v.ProxyDependencies = append(v.ProxyDependencies, address)
+		}
+	}
 	for _, dependency := range reply.CreationNonces {
 		if dependency == nil || dependency.Address.GetHi() == nil || dependency.MinNonce > dependency.MaxNonce {
 			return frameValidationResult{}, errors.New("invalid frame creation nonce dependency")
@@ -451,15 +444,23 @@ func frameMaxFee(txn *TxnSlot) *uint256.Int {
 }
 
 // checkFrameReservation requires the pool lock. Replacements and revalidation
-// reuse the previous reservation, so only their net change counts against balance.
+// reuse slots for proxies they still depend on. If the payer is unchanged,
+// its existing fee reservation counts toward the new one.
 func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation, previous *metaTxn) txpoolcfg.DiscardReason {
-	reserved := p.frameReservations[v.Payer]
+	var old *protocol.FrameValidation
 	if previous != nil {
-		if old := previous.TxnSlot.frameValidation; old != nil && old.Payer == v.Payer {
-			reserved.cost.Sub(&reserved.cost, frameMaxFee(previous.TxnSlot))
-			if old.Paymaster {
-				reserved.paymasters--
-			}
+		old = previous.TxnSlot.frameValidation
+	}
+	for _, proxy := range v.ProxyDependencies {
+		if p.frameProxyUsers[proxy] >= max(1, p.cfg.AccountSlots) && (old == nil || !slices.Contains(old.ProxyDependencies, proxy)) {
+			return txpoolcfg.FrameProxyLimit
+		}
+	}
+	reserved := p.frameReservations[v.Payer]
+	if old != nil && old.Payer == v.Payer {
+		reserved.cost.Sub(&reserved.cost, frameMaxFee(previous.TxnSlot))
+		if old.Paymaster {
+			reserved.paymasters--
 		}
 	}
 	// All coded paymasters use the non-canonical pool policy: one pending frame
@@ -535,6 +536,9 @@ func (p *TxPool) reserveFrame(txn *TxnSlot) {
 	if v == nil {
 		return
 	}
+	for _, proxy := range v.ProxyDependencies {
+		p.frameProxyUsers[proxy]++
+	}
 	if p.frameReservations == nil {
 		p.frameReservations = make(map[common.Address]frameReservation)
 	}
@@ -551,6 +555,13 @@ func (p *TxPool) releaseFrame(txn *TxnSlot) {
 	v := txn.frameValidation
 	if v == nil {
 		return
+	}
+	for _, proxy := range v.ProxyDependencies {
+		if p.frameProxyUsers[proxy] == 1 {
+			delete(p.frameProxyUsers, proxy)
+		} else {
+			p.frameProxyUsers[proxy]--
+		}
 	}
 	r := p.frameReservations[v.Payer]
 	r.cost.Sub(&r.cost, frameMaxFee(txn))

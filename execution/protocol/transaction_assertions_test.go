@@ -36,7 +36,7 @@ import (
 func TestAssertFailureWithoutPaymentApproval(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	assertion := common.HexToAddress("0x3000")
-	require.NoError(t, evm.IntraBlockState().SetCode(accounts.InternAddress(assertion), program.New().Push0().Push0().Op(vm.REVERT).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(assertion), program.New().Push0().Push0().Op(vm.REVERT).Bytes(), tracing.CodeChangeUnspecified))
 	tx.Fees.MaxFee.SetUint64(100_000)
 	tx.Frames = []types.Frame{{Mode: types.FrameAssert, Target: &assertion, Limits: mdgas.MdGas{Execution: 10_000}}}
 	result, err := applyFrameTest(t, evm, tx)
@@ -47,7 +47,7 @@ func TestAssertFailureWithoutPaymentApproval(t *testing.T) {
 func TestAssertRollback(t *testing.T) {
 	t.Parallel()
 	evm, tx := frameTestEnv(t)
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	sender := accounts.InternAddress(tx.SenderAddress)
 	body := common.HexToAddress("0x2000")
 	assertion := common.HexToAddress("0x3000")
@@ -88,7 +88,7 @@ func TestAssertRollback(t *testing.T) {
 
 func TestAssertRollbackPreservesLaterSnapshot(t *testing.T) {
 	evm, tx := frameTestEnv(t)
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	sender := accounts.InternAddress(tx.SenderAddress)
 	assertion := common.HexToAddress("0x3000")
 	require.NoError(t, ibs.SetCode(sender, program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
@@ -115,7 +115,7 @@ func TestAssertRollbackPreservesLaterSnapshot(t *testing.T) {
 func TestAssertBalanceTrace(t *testing.T) {
 	t.Parallel()
 	evm, tx := frameTestEnv(t)
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	target := common.HexToAddress("0x2000")
 	assertion := common.HexToAddress("0x3000")
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
@@ -146,7 +146,7 @@ func TestTxTraceValidationErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
-			ibs := evm.IntraBlockState()
+			ibs := evm.TransactionState()
 			target := common.HexToAddress("0x2000")
 			require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
 			code := program.New().Push(tc.index).Push(2).Op(vm.TXTRACE, vm.STOP).Bytes()
@@ -187,7 +187,7 @@ func TestAssertStateReadErrorAbortsTransaction(t *testing.T) {
 		} {
 			t.Run(tc.name+"/"+caller.name, func(t *testing.T) {
 				evm, tx := frameTestEnv(t)
-				ibs := evm.IntraBlockState()
+				ibs := evm.TransactionState()
 				require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
 				require.NoError(t, ibs.SetCode(accounts.InternAddress(target), program.New().Append(tc.args.Bytes()).Op(tc.op, vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
 				require.NoError(t, ibs.SetCode(accounts.InternAddress(body), program.New().Sstore(0, 1).Bytes(), tracing.CodeChangeUnspecified))
@@ -203,7 +203,7 @@ func TestAssertStateReadErrorAbortsTransaction(t *testing.T) {
 					{Mode: types.FrameAssert, Target: &frameTarget, Limits: mdgas.MdGas{Execution: 20_000}},
 				}
 
-				readErr := fmt.Errorf("%w: injected read failure", vm.ErrIntraBlockStateFailed)
+				readErr := fmt.Errorf("%w: injected read failure", vm.ErrTransactionStateFailed)
 				config := evm.Config()
 				config.Tracer = &tracing.Hooks{
 					OnOpcode: func(_ uint64, op byte, _, _ uint64, _ tracing.OpContext, _ []byte, _ int, _ error) {
@@ -229,7 +229,7 @@ func TestAssertStateReadErrorAbortsTransaction(t *testing.T) {
 func TestTxTraceOmitsRestoredBalance(t *testing.T) {
 	t.Parallel()
 	evm, tx := frameTestEnv(t)
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	relay := common.HexToAddress("0x2000")
 	assertion := common.HexToAddress("0x3000")
 	sink := common.HexToAddress("0x4000")

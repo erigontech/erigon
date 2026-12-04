@@ -133,12 +133,13 @@ func TestTraceTxnGasUsage(t *testing.T) {
 					require.Len(t, calls, 1)
 					require.JSONEq(t, `"0x1f4"`, string(calls[0]["gasUsed"]))
 					require.NotContains(t, calls[0], "regularGasUsed")
-					if fork.amsterdam {
-						require.JSONEq(t, `"0x3e8"`, string(calls[0]["stateGasUsed"]))
-					} else {
-						require.NotContains(t, calls[0], "stateGasUsed")
-					}
+					require.NotContains(t, calls[0], "stateGasUsed")
 					require.NotContains(t, calls[0], "gasRefund")
+					if fork.amsterdam {
+						require.JSONEq(t, `"0x2710"`, string(calls[0]["stateGasReservoir"]))
+					} else {
+						require.NotContains(t, calls[0], "stateGasReservoir")
+					}
 				}
 			})
 		}
@@ -257,7 +258,6 @@ func TestFinalizeCallTxPublishesWritesToNextTx(t *testing.T) {
 	key := accounts.InternKey(common.HexToHash("0x11"))
 	ibs := state.New(state.NewNoopReader())
 	defer ibs.Close()
-	ibs.SetVersionMap(state.NewVersionMap(nil))
 	ibs.SetNoConflictDetection()
 	ibs.SetTxContext(0, 0)
 	require.NoError(t, ibs.SetState(addr, key, *uint256.NewInt(7)))
@@ -291,7 +291,6 @@ func TestFinalizeCallTxRemovesTouchedEmptyAccount(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0x0202"))
 	ibs := state.New(emptyAccountReader{NoopReader: state.NewNoopReader(), addr: addr})
 	defer ibs.Close()
-	ibs.SetVersionMap(state.NewVersionMap(nil))
 	ibs.SetNoConflictDetection()
 	ibs.SetTxContext(1, 0)
 	exists, err := ibs.Exist(addr)
@@ -312,7 +311,6 @@ func TestFinalizeCallTxKeepsARecreatedEmptyAccountDeleted(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0x0203"))
 	ibs := state.New(emptyAccountReader{NoopReader: state.NewNoopReader(), addr: addr})
 	defer ibs.Close()
-	ibs.SetVersionMap(state.NewVersionMap(nil))
 	ibs.SetNoConflictDetection()
 	rules := &chain.Rules{IsSpuriousDragon: true}
 
@@ -385,6 +383,26 @@ func TestAssembleTracerStopsAJSConstructorAtTheTimeout(t *testing.T) {
 		require.ErrorContains(t, err, "execution timeout")
 	case <-time.After(10 * time.Second):
 		t.Fatal("the JS tracer constructor outlived its timeout")
+	}
+}
+
+func TestAssembleTracerStopsARegexpMatchSoonAfterTheTimeout(t *testing.T) {
+	t.Parallel()
+	code, timeout := "{fault: function() {}, result: function() { return /^(?=(a|aa)+b)/.test('a'.repeat(64)); }}", "500ms"
+	tracer, _, cancel, err := AssembleTracer(t.Context(), &tracersConfig.TraceConfig{Tracer: &code, Timeout: &timeout},
+		common.Hash{}, nil, common.Hash{}, 0, jsonstream.New(io.Discard), time.Minute)
+	require.NoError(t, err, "the timeout must come from GetResult, not from tracer setup")
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := tracer.GetResult()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.ErrorContains(t, err, "timeout")
+	case <-time.After(5 * time.Second):
+		t.Fatal("a regexp match outlived the trace timeout")
 	}
 }
 

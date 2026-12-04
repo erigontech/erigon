@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/background"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -1121,7 +1123,7 @@ func TestMergeFiles(t *testing.T) {
 
 	t.Parallel()
 
-	db, d := testDbAndDomain(t, log.New())
+	db, d := testDbAndDomain(t)
 	defer db.Close()
 	defer d.Close()
 
@@ -1166,6 +1168,102 @@ func TestMergeFiles(t *testing.T) {
 	dc.Close()
 }
 
+func TestHistoryIndexMergeRetiresCoveredIndexInputs(t *testing.T) {
+	t.Parallel()
+	const stepSize = uint64(10)
+	for _, tc := range []struct {
+		name   string
+		joined bool
+	}{
+		{"merged history and index", true},
+		{"merged index only", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			db, agg := testDbAndAggregatorv3(t, stepSize)
+			for step := range kv.Step(2) {
+				require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil))
+			}
+			progressed, err := agg.mergeLoopStep(ctx, 2*stepSize)
+			require.NoError(t, err)
+			require.True(t, progressed, "expected a values merge first")
+			source := agg.BeginFilesRo()
+			defer source.Close()
+			ranges := source.findMergeRange(2*stepSize, stepSize, agg.StepsInFrozenFile())
+			require.True(t, ranges.domain[kv.AccountsDomain].history.index.needMerge, "expected an index merge")
+			if tc.joined {
+				require.True(t, ranges.domain[kv.AccountsDomain].history.history.needMerge, "expected a history merge")
+			} else {
+				ranges.domain[kv.AccountsDomain].history.history = MergeRange{}
+			}
+			inputs, err := source.filesInRange(ranges)
+			require.NoError(t, err)
+			indexInputs := inputs.DomainInvertedIndexFiles(kv.AccountsDomain)
+			require.Len(t, indexInputs, 2, "one-step index inputs")
+			var inputPaths []string
+			for _, in := range indexInputs {
+				inputPaths = append(inputPaths, in.FilePaths(agg.dirs.Snap)...)
+			}
+			merged, err := source.mergeFiles(ctx, inputs, ranges)
+			require.NoError(t, err)
+			source.Close()
+
+			agg.integrateMergedDirtyFiles(merged)
+			require.NoError(t, agg.RemoveOverlapsAfterMerge())
+
+			accounts := agg.d[kv.AccountsDomain]
+			if tc.joined {
+				require.Equal(t, 1, accounts.InvertedIndex.dirtyFiles.Len(), "the merged index replaced the one-step inputs")
+				for _, path := range inputPaths {
+					require.NoFileExistsf(t, filepath.Join(agg.dirs.Snap, path), "covered index input")
+				}
+				return
+			}
+			require.Equal(t, 3, accounts.InvertedIndex.dirtyFiles.Len(), "an unmerged history still needs the one-step index inputs")
+			for _, path := range inputPaths {
+				require.FileExistsf(t, filepath.Join(agg.dirs.Snap, path), "index input of an unmerged history")
+			}
+		})
+	}
+}
+
+func TestAlignFilesToStepSizeRetiresHistoryIndexOnError(t *testing.T) {
+	t.Parallel()
+	const stepSize = uint64(10)
+	ctx := t.Context()
+	db, agg := testDbAndAggregatorv3(t, stepSize)
+	for step := range kv.Step(2) {
+		require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil))
+	}
+	accounts := agg.d[kv.AccountsDomain].History
+	storage := agg.d[kv.StorageDomain].History
+	for _, h := range []*History{accounts, storage} {
+		require.NoError(t, os.MkdirAll(filepath.Join(h.vNewFilePath(0, 2), "block"), 0o755))
+	}
+	_, err := agg.AlignFilesToStepSize(ctx, 2*stepSize)
+	require.Error(t, err)
+
+	require.NoError(t, dir.RemoveAll(accounts.vNewFilePath(0, 2)))
+	reader := agg.BeginFilesRo()
+	defer reader.Close()
+	_, err = agg.AlignFilesToStepSize(ctx, 2*stepSize)
+	require.ErrorContains(t, err, storage.vNewFilePath(0, 2))
+	require.FileExists(t, accounts.vNewFilePath(0, 2))
+	require.FileExists(t, accounts.InvertedIndex.efNewFilePath(0, 2))
+	for step := range kv.Step(2) {
+		require.FileExists(t, accounts.vNewFilePath(step, step+1))
+		require.FileExists(t, accounts.InvertedIndex.efNewFilePath(step, step+1))
+	}
+	reader.Close()
+	for step := range kv.Step(2) {
+		require.NoFileExists(t, accounts.vNewFilePath(step, step+1))
+		require.NoFileExists(t, accounts.InvertedIndex.efNewFilePath(step, step+1))
+		require.FileExists(t, storage.vNewFilePath(step, step+1))
+		require.FileExists(t, storage.InvertedIndex.efNewFilePath(step, step+1))
+	}
+}
+
 func TestMergeReplacementClosesAfterReaders(t *testing.T) {
 	t.Parallel()
 	const domain = kv.CodeDomain
@@ -1184,7 +1282,7 @@ func TestMergeReplacementClosesAfterReaders(t *testing.T) {
 			ctx := t.Context()
 			db, agg := testDbAndAggregatorv3(t, stepSize)
 			for step := range kv.Step(2) {
-				require.NoError(t, agg.buildFiles(ctx, asTemporalRoDB(db), step, unboundedFinalityCtx, nil))
+				require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil))
 			}
 			// Each domain merges its values before its own history and history index.
 			// Standalone indexes wait for a pass with no domain value merges.
@@ -1247,8 +1345,7 @@ func TestMergeReplacementClosesAfterReaders(t *testing.T) {
 func TestDomainMergeCancellationClosesOutput(t *testing.T) {
 	t.Parallel()
 	const stepSize = uint64(32)
-	logger := log.New()
-	_, d := testDbAndDomainOfStep(t, statecfg.Schema.CommitmentDomain, stepSize, logger)
+	_, d := testDbAndDomainOfStep(t, statecfg.Schema.CommitmentDomain, stepSize)
 	d.Accessors = statecfg.AccessorBTree | statecfg.AccessorHashMap | statecfg.AccessorExistence
 	dt := d.beginForTests()
 	defer dt.Close()
@@ -1319,7 +1416,7 @@ func TestHistoryMergeCancellationRemovesOutputs(t *testing.T) {
 		t.Run(fmt.Sprintf("%s/existing_output=%t", tc.phase, tc.existingOutput), func(t *testing.T) {
 			db, h := filledHistoryValues(t, false, map[string][]upd{
 				"key": {{txNum: 1}, {txNum: 17, value: []byte("value")}},
-			}, log.New())
+			})
 			ps := background.NewProgressSet()
 			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 				for step := range kv.Step(2) {
@@ -1709,13 +1806,10 @@ func TestInvIndexMergeFiles_SharedKey(t *testing.T) {
 
 	txs := uint64(numFiles) * aggStep
 	ctx := context.Background()
-	logger := log.New()
 
-	db, ii, _ := filledInvIndexOfSize(t, txs, aggStep, module, logger)
+	db, ii, _ := filledInvIndexOfSize(t, txs, aggStep, module)
 
-	tx, err := db.BeginRw(ctx)
-	require.NoError(t, err)
-	defer tx.Rollback()
+	tx := mdbxtest.BeginRw(t, db)
 
 	ps := background.NewProgressSet()
 	for step := range kv.Step(numFiles) {
