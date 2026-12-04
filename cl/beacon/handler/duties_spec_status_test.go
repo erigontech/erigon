@@ -1400,6 +1400,18 @@ func TestHistoricalMissingRowsWithoutStateHistory(t *testing.T) {
 				return tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(96))
 			},
 		},
+		{
+			name: "attester randao mix", method: http.MethodPost, path: "/eth/v1/validator/duties/attester/4", body: `["0"]`, progress: 129,
+			missing: func(tx kv.RwTx) error {
+				return tx.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4(64))
+			},
+		},
+		{
+			name: "proposer randao mix", method: http.MethodGet, path: "/eth/v1/validator/duties/proposer/4", body: "", progress: 129,
+			missing: func(tx kv.RwTx) error {
+				return tx.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4(64))
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, _, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
@@ -1417,6 +1429,40 @@ func TestHistoricalMissingRowsWithoutStateHistory(t *testing.T) {
 
 			status, body := dutiesSpecStatusRequest(t, h, tc.method, tc.path, tc.body)
 			require.Equal(t, http.StatusBadRequest, status, body)
+			if strings.HasSuffix(tc.name, "randao mix") {
+				require.Contains(t, body, "randao mix")
+			}
+		})
+	}
+}
+
+// TestHistoricalRandaoMixMissingRetainsServerError checks a retained datadir: a
+// missing randao row there is torn archive data (500), not merely a missing
+// reconstruction (400) or a pending replay (503).
+func TestHistoricalRandaoMixMissingRetainsServerError(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, path, body string
+	}{
+		{"attester", http.MethodPost, "/eth/v1/validator/duties/attester/4", `["0"]`},
+		{"proposer", http.MethodGet, "/eth/v1/validator/duties/proposer/4", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, _, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+			fcu.FinalizedSlotVal = 127
+			lowest := uint64(130)
+			fcu.LowestAvailableSlotVal = &lowest
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				if err := state_accessors.SetStateProcessingProgress(tx, 192); err != nil {
+					return err
+				}
+				return tx.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4(64))
+			}))
+			table := loadHistoricalDutiesTable(t, db, true, true)
+			h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, nil, table, preState, nil, h.syncedData)
+
+			status, body := dutiesSpecStatusRequest(t, h, tc.method, tc.path, tc.body)
+			require.Equal(t, http.StatusInternalServerError, status, body)
+			require.Contains(t, body, "randao mix")
 		})
 	}
 }

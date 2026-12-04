@@ -363,7 +363,7 @@ func (a *ApiHandler) getHistoricalProposerDuties(ctx context.Context, tx kv.Tx, 
 		a.beaconChainCfg.EpochsPerHistoricalVector
 	mix, err := a.stateReader.ReadRandaoMixBySlotAndIndex(stateGetter, expectedSlot, mixPosition)
 	if err != nil {
-		return nil, fmt.Errorf("could not read randao mix: %w", err)
+		return nil, a.historicalDutyRandaoError(err)
 	}
 
 	historicalState := raw.New(a.beaconChainCfg)

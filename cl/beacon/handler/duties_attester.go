@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
+	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
@@ -84,6 +85,14 @@ func (a *ApiHandler) historicalDutiesMissingDataStatus() int {
 		return http.StatusBadRequest
 	}
 	return http.StatusInternalServerError
+}
+
+func (a *ApiHandler) historicalDutyRandaoError(err error) error {
+	err = fmt.Errorf("could not read randao mix: %w", err)
+	if errors.Is(err, historical_states_reader.ErrRandaoMixUnavailable) {
+		return beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), err)
+	}
+	return err
 }
 
 func (a *ApiHandler) getHistoricalDependentRoot(tx kv.Tx, stateGetter state_accessors.GetValFn, epoch uint64, attester bool) (common.Hash, error) {
@@ -269,7 +278,7 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 	mixPosition := (epoch + a.beaconChainCfg.EpochsPerHistoricalVector - a.beaconChainCfg.MinSeedLookahead - 1) % a.beaconChainCfg.EpochsPerHistoricalVector
 	mix, err := a.stateReader.ReadRandaoMixBySlotAndIndex(stateGetter, expectedSlot, mixPosition)
 	if err != nil {
-		return nil, fmt.Errorf("could not read randao mix: %w", err)
+		return nil, a.historicalDutyRandaoError(err)
 	}
 
 	for currSlot := expectedSlot; currSlot < (epoch+1)*a.beaconChainCfg.SlotsPerEpoch; currSlot++ {
