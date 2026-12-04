@@ -585,17 +585,25 @@ func (p *aggregationPoolImpl) maxCommitteeAggregates() int {
 	return 2 * int(p.beaconConfig.SlotsPerEpoch*p.beaconConfig.MaxCommitteesPerSlot) * maxDataPerCommittee
 }
 
-// slotIsStale reports whether gossip no longer accepts attestations for targetSlot. Before Deneb that is
-// after ATTESTATION_PROPAGATION_SLOT_RANGE slots. From Deneb (EIP-7045) it is once the epoch is older than the previous one.
+// slotIsStale reports whether gossip no longer accepts attestations for targetSlot, mirroring the shared gossip
+// slot window: both edges carry the MaximumGossipClockDisparity allowance, one clock snapshot decides the fork,
+// and the closing boundary is inclusive. A vote the window would still accept must stay in the root lookup.
 func (p *aggregationPoolImpl) slotIsStale(targetSlot uint64) bool {
-	curSlot := p.ethClock.GetCurrentSlot()
-	currentEpoch := p.ethClock.GetEpochAtSlot(curSlot)
-	if p.ethClock.StateVersionByEpoch(currentEpoch).AfterOrEqual(clparams.DenebVersion) {
-		return p.ethClock.GetEpochAtSlot(targetSlot)+1 < currentEpoch
+	now := p.ethClock.Now()
+	disparity := time.Duration(p.netConfig.MaximumGossipClockDisparity)
+	genesis := p.ethClock.GetSlotTime(0)
+	if now.Add(disparity).Before(genesis) || targetSlot > p.ethClock.GetSlotByTime(now.Add(disparity)) {
+		return true
 	}
-	if curSlot <= targetSlot {
-		// Avoid subtracting unsigned integers
-		return false
+	currentSlot := uint64(0)
+	if now.After(genesis) {
+		currentSlot = p.ethClock.GetSlotByTime(now)
 	}
-	return curSlot-targetSlot > p.netConfig.AttestationPropagationSlotRange
+	// Before Deneb the vote is kept for ATTESTATION_PROPAGATION_SLOT_RANGE slots past its own; from Deneb
+	// (EIP-7045) until the epoch after the previous one. The rule follows the fork of the current epoch.
+	endSlot := targetSlot + p.netConfig.AttestationPropagationSlotRange + 1
+	if p.beaconConfig.GetCurrentStateVersion(currentSlot / p.beaconConfig.SlotsPerEpoch).AfterOrEqual(clparams.DenebVersion) {
+		endSlot = (targetSlot/p.beaconConfig.SlotsPerEpoch + 2) * p.beaconConfig.SlotsPerEpoch
+	}
+	return now.Add(-disparity).After(p.ethClock.GetSlotTime(endSlot))
 }

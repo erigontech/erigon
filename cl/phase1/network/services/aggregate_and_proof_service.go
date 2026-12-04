@@ -320,12 +320,9 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		// Use the wall-clock slot and highest seen slot to widen the accepted epoch
 		// window when the head state lags.
 		stallApplies := stallObserved && stallWideningApplies(a.syncedDataManager, headRoot)
-		if stallApplies {
-			// An aggregate accepted while its slot is just ahead of the clock widens the epoch window by that slot, so
-			// its own epoch is not rejected by the wall-clock reading.
-			currentSlot = max(currentSlot, slot)
-		}
-		if maxEpoch := maxValidationEpoch(headState, a.forkchoiceStore.HighestSeen(), currentSlot, stallApplies); epoch > maxEpoch {
+		// The aggregate passed the shared gossip slot window, so an admitted slot up to the clock-disparity ahead
+		// counts toward the bound even without a stall signal.
+		if maxEpoch := maxValidationEpoch(headState, a.forkchoiceStore.HighestSeen(), max(currentSlot, slot), stallApplies); epoch > maxEpoch {
 			return fmt.Errorf("%w: epoch outside validation range: %d (horizon=%d)", ErrIgnore, epoch, maxEpoch)
 		}
 		return nil
