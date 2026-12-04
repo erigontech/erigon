@@ -764,8 +764,12 @@ func SnapshotsPrune(s *PruneState, cfg SnapshotsCfg, ctx context.Context, tx kv.
 		}
 
 		// Capture the range for the bus-event bridge so the onDone closure
-		// can report [fromBlock, toBlock] back to the storage event bus.
-		retireFromBlock, retireToBlock := cfg.blockReader.FrozenBlocks(), s.ForwardProgress
+		// can report [fromBlock, toBlock] back to the storage event bus. It has
+		// to be read here, before retirement moves the frozen tip.
+		var retireFromBlock, retireToBlock uint64
+		if cfg.publishRetirementDone != nil {
+			retireFromBlock, retireToBlock = cfg.blockReader.FrozenBlocks(), s.ForwardProgress
+		}
 		started := cfg.blockRetire.BuildFilesInBackground(
 			ctx,
 			s.RetireToBlock,

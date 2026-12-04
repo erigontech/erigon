@@ -846,8 +846,10 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 	// Execution-only), and initialCycle's OtterSync would hold the
 	// semaphore for its 2-min P2P manifest wait while chain-tip
 	// inserts contend for the same lock.
+	// With no frozen blocks the comparison says nothing — every block is above
+	// a tip that does not exist — so the jump distance decides on its own.
 	frozenBlocks := e.blockReader.FrozenBlocks()
-	initialCycle := finishProgressBefore < frozenBlocks &&
+	initialCycle := (frozenBlocks == 0 || finishProgressBefore < frozenBlocks) &&
 		headNum > finishProgressBefore &&
 		headNum-finishProgressBefore > smallBlockJumpThreshold
 

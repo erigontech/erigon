@@ -192,10 +192,12 @@ func (e *ExecModule) SetHead(ctx context.Context, targetBlock uint64) error {
 	// rather than silently wedging post-FCU. See
 	// docs/plans/20260614-deep-mode-b-gap-bridging.md for the full
 	// finding and the Option B medium-term fix that lifts this cap.
-	frozenBlocks := e.blockReader.FrozenBlocks()
-	if e.setHeadMaxModeBGapBlocks > 0 && targetBlock > frozenBlocks && (currentHead-targetBlock) > e.setHeadMaxModeBGapBlocks {
-		return fmt.Errorf("setHead target %d would create a %d-block gap past snapshot tip %d that exceeds Caplin's bridgeable window of %d blocks — shallower targets or fresh-sync required (iter-1 stopgap; see docs/plans/20260614-deep-mode-b-gap-bridging.md)",
-			targetBlock, currentHead-targetBlock, frozenBlocks, e.setHeadMaxModeBGapBlocks)
+	if e.setHeadMaxModeBGapBlocks > 0 {
+		frozenBlocks := e.blockReader.FrozenBlocks()
+		if targetBlock > frozenBlocks && (currentHead-targetBlock) > e.setHeadMaxModeBGapBlocks {
+			return fmt.Errorf("setHead target %d would create a %d-block gap past snapshot tip %d that exceeds Caplin's bridgeable window of %d blocks — shallower targets or fresh-sync required (iter-1 stopgap; see docs/plans/20260614-deep-mode-b-gap-bridging.md)",
+				targetBlock, currentHead-targetBlock, frozenBlocks, e.setHeadMaxModeBGapBlocks)
+		}
 	}
 
 	// Check if we can unwind that far back. minUnwindableBlock is the
