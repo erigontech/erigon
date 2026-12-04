@@ -1345,6 +1345,123 @@ func testHistoryOnlyMergePairsWithIndex(t *testing.T, existing bool) {
 	require.Equal(t, before, value)
 }
 
+// An interrupted index merge can leave an exact-range .ef without its .efi. Startup keeps it
+// that way: SkipCoveredAccessors sees the range covered by the smaller index inputs. A
+// history-only merge must then pair the new .v with an index readers can open.
+func TestHistoryOnlyMergePairsUnpairedIndex(t *testing.T) {
+	t.Parallel()
+	const stepSize = uint64(10)
+	const domain = kv.AccountsDomain
+	ctx := t.Context()
+	agg, key, before := testHistoryMergeWithUnpairedIndex(t)
+
+	h := agg.d[domain].History
+	efPath, efiPath := h.InvertedIndex.efNewFilePath(0, 2), h.InvertedIndex.efAccessorNewFilePath(0, 2)
+
+	source := agg.BeginFilesRo()
+	ranges := source.findMergeRange(2*stepSize, stepSize, agg.StepsInFrozenFile())
+	require.True(t, ranges.domain[domain].history.history.needMerge, "expected a history merge")
+	ranges.domain[domain].history.index = MergeRange{}
+	inputs, err := source.filesInRange(ranges)
+	require.NoError(t, err)
+	merged, err := source.mergeFiles(ctx, inputs, ranges)
+	require.NoError(t, err)
+	source.Close()
+	agg.integrateMergedDirtyFiles(merged)
+
+	require.FileExists(t, efPath, "the pre-existing .ef must survive")
+	require.FileExists(t, efiPath, "the published history needs its paired accessor")
+	for step := range kv.Step(2) {
+		require.NoFileExists(t, h.InvertedIndex.efNewFilePath(step, step+1), "covered index input")
+	}
+
+	read := agg.BeginFilesRo()
+	defer read.Close()
+	require.Len(t, read.d[domain].ht.iit.files, 1, "the paired index replaced the one-step inputs")
+	require.EqualValues(t, 0, read.d[domain].ht.iit.files[0].startTxNum)
+	require.EqualValues(t, 2*stepSize, read.d[domain].ht.iit.files[0].endTxNum)
+	value, ok, err := read.d[domain].ht.historySeekInFiles(key, stepSize)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, before, value)
+}
+
+func TestHistoryOnlyMergeKeepsIndexOnError(t *testing.T) {
+	t.Parallel()
+	const stepSize = uint64(10)
+	const domain = kv.AccountsDomain
+	ctx := t.Context()
+	agg, _, _ := testHistoryMergeWithUnpairedIndex(t)
+
+	h := agg.d[domain].History
+	efPath, efiPath := h.InvertedIndex.efNewFilePath(0, 2), h.InvertedIndex.efAccessorNewFilePath(0, 2)
+	require.NoError(t, os.MkdirAll(filepath.Join(h.vNewFilePath(0, 2), "block"), 0o755))
+
+	source := agg.BeginFilesRo()
+	ranges := source.findMergeRange(2*stepSize, stepSize, agg.StepsInFrozenFile())
+	ranges.domain[domain].history.index = MergeRange{}
+	inputs, err := source.filesInRange(ranges)
+	require.NoError(t, err)
+	_, err = source.mergeFiles(ctx, inputs, ranges)
+	require.Error(t, err)
+	source.Close()
+
+	require.FileExists(t, efPath, "a failed merge must not delete the pre-existing .ef")
+	require.NoFileExists(t, efiPath, "the accessor this merge built is rolled back")
+}
+
+// testHistoryMergeWithUnpairedIndex leaves an exact-range .ef without its .efi, as an
+// interrupted index merge and a SkipCoveredAccessors startup would.
+func testHistoryMergeWithUnpairedIndex(t *testing.T) (*Aggregator, []byte, []byte) {
+	t.Helper()
+	const stepSize = uint64(10)
+	const domain = kv.AccountsDomain
+	ctx := t.Context()
+	key := make([]byte, 20)
+	before, after := []byte("before"), []byte("after")
+	db, agg := testDbAndAggregatorv3(t, stepSize)
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+		source := agg.BeginFilesRo()
+		defer source.Close()
+		writer := source.d[domain].NewWriter(db)
+		defer writer.Close()
+		require.NoError(t, writer.PutWithPrev(key, before, 1, nil))
+		require.NoError(t, writer.PutWithPrev(key, after, stepSize+1, before))
+		return writer.Flush(ctx, tx)
+	}))
+	for step := range kv.Step(2) {
+		require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil))
+	}
+	progressed, err := agg.mergeLoopStep(ctx, 2*stepSize)
+	require.NoError(t, err)
+	require.True(t, progressed, "expected a values merge first")
+
+	source := agg.BeginFilesRo()
+	ranges := source.findMergeRange(2*stepSize, stepSize, agg.StepsInFrozenFile())
+	require.True(t, ranges.domain[domain].history.index.needMerge, "expected an index merge")
+	ranges.domain[domain].history.history = MergeRange{}
+	inputs, err := source.filesInRange(ranges)
+	require.NoError(t, err)
+	merged, err := source.mergeFiles(ctx, inputs, ranges)
+	require.NoError(t, err)
+	source.Close()
+	agg.integrateMergedDirtyFiles(merged)
+
+	h := agg.d[domain].History
+	efiPath := h.InvertedIndex.efAccessorNewFilePath(0, 2)
+	require.FileExists(t, h.InvertedIndex.efNewFilePath(0, 2))
+	require.NoError(t, dir.RemoveFile(efiPath))
+
+	dirs := agg.Dirs()
+	agg.Close()
+	agg = NewTest(dirs).StepSize(stepSize).Logger(log.New()).MustOpen(ctx)
+	t.Cleanup(agg.Close)
+	require.NoError(t, agg.OpenFolder(db))
+	require.NoError(t, agg.BuildMissedAccessors(ctx, db, 1, kv.SkipCoveredAccessors))
+	require.NoFileExists(t, efiPath, "the smaller inputs still cover the range")
+	return agg, key, before
+}
+
 func TestMergeReplacementClosesAfterReaders(t *testing.T) {
 	t.Parallel()
 	const domain = kv.CodeDomain

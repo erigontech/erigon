@@ -785,29 +785,30 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 	var indexIn, historyIn *FilesItem
 	var accessorIndex *seg.Decompressor
 	accessorBaseTxNum := r.history.from
+	var builtAccessor string
 	var comp *seg.Compressor
 	var datPath, idxPath string
 	var err error
 	if r.history.needMerge {
 		fromStep, toStep := kv.Step(r.history.from/ht.stepSize), kv.Step(r.history.to/ht.stepSize)
 		if !r.index.needMerge {
-			ii := ht.h.InvertedIndex
-			mask := filepath.Join(ii.dirs.SnapIdx, ii.efFileNameMask(fromStep, toStep))
-			indexPath, indexVersion, found, err := version.FindFilesWithVersionsByPattern(mask)
-			if err != nil {
-				return nil, nil, err
-			}
-			if found {
-				if !ii.FileVersion.DataEF.Supports(indexVersion) {
-					return nil, nil, fmt.Errorf("merge %s history: unsupported inverted index version in %s", ht.h.FilenameBase, indexPath)
-				}
-				accessorIndex, err = seg.NewDecompressor(indexPath)
-				if err != nil {
+			// Only a registered index with its accessor open can pair with the merged history:
+			// an interrupted merge may leave the exact-range .ef without its .efi, and
+			// SkipCoveredAccessors keeps it that way while smaller inputs still cover the range.
+			item, _ := ht.h.InvertedIndex.dirtyFiles.Get(newFilesItem(r.history.from, r.history.to))
+			switch {
+			case item == nil || item.decompressor == nil:
+				r.index = r.history
+			case item.index != nil:
+				if accessorIndex, err = seg.NewDecompressor(item.decompressor.FilePath()); err != nil {
 					return nil, nil, err
 				}
 				defer accessorIndex.Close()
-			} else {
-				r.index = r.history
+			default:
+				if indexIn, builtAccessor, err = ht.completeIndexPair(ctx, item, ps); err != nil {
+					return nil, nil, err
+				}
+				accessorIndex = indexIn.decompressor
 			}
 		}
 		datPath = ht.h.vNewFilePath(fromStep, toStep)
@@ -828,6 +829,9 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 		if r.index.needMerge {
 			fromStep, toStep := kv.Step(r.index.from/ht.stepSize), kv.Step(r.index.to/ht.stepSize)
 			paths = append(paths, ht.h.InvertedIndex.efAccessorNewFilePath(fromStep, toStep), ht.h.InvertedIndex.efNewFilePath(fromStep, toStep))
+		}
+		if builtAccessor != "" {
+			paths = append(paths, builtAccessor)
 		}
 		for _, path := range paths {
 			for _, file := range []string{path, path + ".torrent"} {
@@ -977,6 +981,35 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 
 	closeFiles = false
 	return indexIn, historyIn, nil
+}
+
+// completeIndexPair builds the accessor missing from an exact-range .ef and returns a complete
+// item to register in its place. The .ef is read from a private handle and left on disk; the
+// returned accessor path is non-empty only when this merge created the .efi file.
+func (ht *HistoryRoTx) completeIndexPair(ctx context.Context, item *FilesItem, ps *background.ProgressSet) (out *FilesItem, builtAccessor string, err error) {
+	ii := ht.h.InvertedIndex
+	out = newFilesItem(item.startTxNum, item.endTxNum)
+	if out.decompressor, err = seg.NewDecompressor(item.decompressor.FilePath()); err != nil {
+		return nil, "", err
+	}
+	accessorPath := ii.efAccessorNewFilePath(out.StepRange(ht.stepSize))
+	existed, err := dir.FileExist(accessorPath)
+	if err != nil {
+		out.closeFiles()
+		return nil, "", err
+	}
+	if err = ii.buildMapAccessorAt(ctx, accessorPath, out.decompressor, ps); err != nil {
+		out.closeFiles()
+		return nil, "", fmt.Errorf("build %s accessor: %w", ii.FilenameBase, err)
+	}
+	if out.index, err = ii.openHashMapAccessor(accessorPath); err != nil {
+		out.closeFiles()
+		return nil, "", err
+	}
+	if !existed {
+		builtAccessor = accessorPath
+	}
+	return out, builtAccessor, nil
 }
 
 func (d *Domain) integrateMergedDirtyFiles(valuesIn, indexIn, historyIn *FilesItem) retiredFiles {
