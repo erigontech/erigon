@@ -940,6 +940,39 @@ func TestDeleteRange(t *testing.T) {
 	}
 }
 
+// nextErrorTx has cursors that fail on Next.
+type nextErrorTx struct {
+	kv.TemporalTx
+	err error
+}
+
+type nextErrorCursor struct {
+	kv.CursorDupSort
+	err error
+}
+
+func (tx nextErrorTx) CursorDupSort(table string) (kv.CursorDupSort, error) {
+	c, err := tx.TemporalTx.CursorDupSort(table) //nolint:gocritic
+	return nextErrorCursor{c, tx.err}, err
+}
+
+func (c nextErrorCursor) Next() ([]byte, []byte, error) { return nil, nil, c.err }
+
+func TestDeleteRangeCursorError(t *testing.T) {
+	_, tx := newTestTx(t)
+	initializeDbNonDupSort(t, tx)
+	want := errors.New("next failed")
+	batch, err := membatchwithdb.NewMemoryBatch(nextErrorTx{tx, want})
+	require.NoError(t, err)
+	defer batch.Close()
+
+	_, err = batch.DeleteRange(kv.HeaderNumber, nil, nil)
+	require.ErrorIs(t, err, want)
+	v, err := batch.GetOne(kv.HeaderNumber, []byte("AAAA"))
+	require.NoError(t, err)
+	require.Equal(t, "value", string(v))
+}
+
 func TestSeekBothRange(t *testing.T) {
 	_, rwTx := newTestTx(t)
 

@@ -406,28 +406,26 @@ func (s *memStore) DeleteRange(table string, from, to []byte) (uint64, error) {
 	return deleteRange(s, table, from, to)
 }
 
-func deleteRange(tx kv.RwTx, table string, from, to []byte) (deleted uint64, err error) {
+func deleteRange(tx kv.RwTx, table string, from, to []byte) (uint64, error) {
 	c, err := tx.Cursor(table)
 	if err != nil {
 		return 0, err
 	}
 	defer c.Close()
 	var keys [][]byte
-	for k, _, err := c.Seek(from); k != nil && (to == nil || bytes.Compare(k, to) < 0); k, _, err = c.Next() {
-		if err != nil {
-			return 0, err
-		}
-		deleted++
-		if len(keys) == 0 || !bytes.Equal(keys[len(keys)-1], k) {
-			keys = append(keys, bytes.Clone(k))
-		}
+	k, _, err := c.Seek(from)
+	for ; err == nil && k != nil && (to == nil || bytes.Compare(k, to) < 0); k, _, err = c.Next() {
+		keys = append(keys, bytes.Clone(k))
+	}
+	if err != nil {
+		return 0, err
 	}
 	for _, k := range keys {
 		if err := tx.Delete(table, k); err != nil {
 			return 0, err
 		}
 	}
-	return deleted, nil
+	return uint64(len(keys)), nil
 }
 
 func (s *memStore) Commit() error { return nil }

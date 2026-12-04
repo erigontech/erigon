@@ -433,8 +433,8 @@ func (tx *Tx) LockDBInRam() error {
 	return nil
 }
 
-// DistributeCursors forwards to the underlying mdbx engine. It
-// fails loud on a non-mdbx inner rather than silently degrading (none exists today).
+// DistributeCursors forwards to the underlying mdbx engine.
+// It fails loud on a non-mdbx inner rather than silently degrading (none exists today).
 func (tx *Tx) DistributeCursors(table string, from []byte, n int) ([][]byte, error) {
 	if s, ok := tx.Tx.(kv.DBWithDistributionSupport); ok {
 		return s.DistributeCursors(table, from, n)
