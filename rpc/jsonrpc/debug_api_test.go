@@ -25,6 +25,7 @@ import (
 	"math"
 	"math/big"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/davecgh/go-spew/spew"
@@ -36,7 +37,9 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/u256"
 	"github.com/erigontech/erigon/db/kv"
@@ -50,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/chain"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
+	"github.com/erigontech/erigon/execution/commitment/trie"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
@@ -2602,4 +2606,266 @@ func TestTraceBlockLooksUpSharedCodeByHash(t *testing.T) {
 		require.NoError(t, s.Flush())
 	}
 	require.NotEmpty(t, cache.store, "a block replay must look committed code up in the shared store")
+}
+
+func TestIntermediateRoots(t *testing.T) {
+	shanghai := chain.TestChainOsakaConfig.Copy()
+	shanghai.CancunTime, shanghai.PragueTime, shanghai.OsakaTime = nil, nil, nil
+	runCommitmentV3Tests(t, func(t *testing.T, v3 bool) {
+		t.Run("shanghai", func(t *testing.T) { testIntermediateRoots(t, v3, shanghai) })
+		t.Run("osaka", func(t *testing.T) { testIntermediateRoots(t, v3, chain.TestChainOsakaConfig) })
+		t.Run("amsterdam", func(t *testing.T) { testIntermediateRoots(t, v3, chain.AllProtocolChanges) })
+	})
+}
+
+// Every root must equal the root rebuilt from the flat state after its transaction. After the
+// merge nothing changes state after a block's last transaction unless it has withdrawals, so the
+// header root checks the last root and the transaction numbering.
+func testIntermediateRoots(t *testing.T, v3 bool, cfg *chain.Config) {
+	previousSchema := statecfg.Schema
+	statecfg.EnableHistoricalCommitment()
+	t.Cleanup(func() { statecfg.Schema = previousSchema })
+	// Stand-ins for the system contracts store their input, so the block's initial system calls
+	// change state from Cancun and Prague on: SSTORE(NUMBER, CALLDATALOAD(0)). They are in the
+	// genesis, as the tester's own request contracts are written to state but not to the trie.
+	system := types.GenesisAccount{Code: common.FromHex("0x5f35435500"), Nonce: 1, Balance: new(big.Int)}
+	bankKey, bankAddress := testKey, testAddr
+	gspec := &types.Genesis{Config: cfg.Copy(), Alloc: types.GenesisAlloc{
+		bankAddress:                                {Balance: new(big.Int).Mul(big.NewInt(100), big.NewInt(common.Ether))},
+		params.BeaconRootsAddress.Value():          system,
+		params.HistoryStorageAddress.Value():       system,
+		params.WithdrawalRequestAddress.Value():    system,
+		params.ConsolidationRequestAddress.Value(): system,
+	}}
+	var stateGas uint64
+	if cfg.AmsterdamTime != nil {
+		// From Amsterdam new accounts, code and storage slots also cost state gas.
+		stateGas = 2_000_000
+		gspec.GasLimit = 60_000_000
+		gspec.Alloc[params.BuilderDepositAddress.Value()] = system
+		gspec.Alloc[params.BuilderExitAddress.Value()] = system
+	}
+	m := execmoduletester.New(t, execmoduletester.WithKey(bankKey), execmoduletester.WithoutSystemContracts(),
+		execmoduletester.WithGenesisSpec(gspec))
+	signer := types.LatestSignerForChainID(nil)
+	// The factory deploys its calldata with CREATE2 and salt 0. The contract stores slots 0 and 1
+	// on creation; a call stores slot 2, a call with data self-destructs it. Before Cancun that
+	// wipes all three, and the factory can then create it again in the same block, with slots 0
+	// and 1 only.
+	factory := types.CreateAddress(bankAddress, 16)
+	factoryCode := common.FromHex("0x600f600c600039600f6000f3" + "366000600037600036600060" + "00f500")
+	initCode := common.FromHex("0x60016000556002600155600d6016600039600d6000f336600a576003600255005b33ff")
+	contract := types.CreateAddress2(factory, [32]byte{}, accounts.InternCodeHash(crypto.Keccak256Hash(initCode)))
+	send := func(block *blockgen.BlockGen, to *common.Address, value uint64, gas uint64, data []byte) {
+		nonce := block.TxNonce(bankAddress)
+		var txn types.Transaction = types.NewContractCreation(nonce, uint256.NewInt(value), gas+stateGas, uint256.NewInt(1_000_000_000_000), data)
+		if to != nil {
+			txn = types.NewTransaction(nonce, *to, uint256.NewInt(value), gas+stateGas, uint256.NewInt(1_000_000_000_000), data)
+		}
+		signed, err := types.SignTx(txn, *signer, bankKey)
+		require.NoError(t, err)
+		block.AddTx(signed)
+	}
+	chain, err := m.GenerateChain(8, func(i int, block *blockgen.BlockGen) {
+		switch i {
+		case 4:
+			send(block, nil, 0, 200_000, factoryCode)
+		case 5:
+			other := common.Address{6}
+			send(block, &other, 1, 21000, nil)
+			send(block, &factory, 0, 300_000, initCode)
+			send(block, &contract, 0, 100_000, nil)
+		case 6, 7: // the last block's only root is the one after the self-destruct
+			send(block, &contract, 0, 100_000, []byte{1})
+			if i == 6 {
+				send(block, &factory, 0, 300_000, initCode)
+			}
+		default:
+			for j := range []int{3, 0, 12, 1}[i] {
+				to := common.Address{byte(i + 1), byte(j % 4)} // the third block sends to some accounts more than once
+				send(block, &to, 1, 21000, nil)
+			}
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chain))
+	requireCommitmentVariant(t, m, v3)
+	ctx := t.Context()
+	setCommitmentHistory := func(enabled bool) *DebugAPIImpl {
+		require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+			return rawdb.WriteDBCommitmentHistoryEnabled(tx, enabled)
+		}))
+		return newDebugApiForTest(m)
+	}
+
+	var block1 common.Hash
+	require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) (err error) {
+		block1, err = rawdb.ReadCanonicalHash(tx, 1)
+		return err
+	}))
+	_, err = setCommitmentHistory(false).IntermediateRoots(ctx, block1, nil)
+	requirePrunedProofError(t, err)
+	require.ErrorContains(t, err, "requires commitment history")
+
+	api := setCommitmentHistory(true)
+	tx, err := m.DB.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	genesis, err := m.BlockReader.BlockByNumber(ctx, tx, 0)
+	require.NoError(t, err)
+	_, err = api.IntermediateRoots(ctx, genesis.Hash(), nil)
+	require.EqualError(t, err, "genesis is not traceable")
+	_, err = api.IntermediateRoots(ctx, common.Hash{1}, nil)
+	require.ErrorAs(t, err, new(rpc.BlockNotFoundErr))
+
+	var txs int
+	for n := uint64(1); ; n++ {
+		block, err := m.BlockReader.BlockByNumber(ctx, tx, n)
+		require.NoError(t, err)
+		if block == nil {
+			break
+		}
+		roots, err := api.IntermediateRoots(ctx, block.Hash(), nil)
+		require.NoError(t, err)
+		require.NotNil(t, roots, "block %d", n) // an empty block has an empty list, not null
+		require.Len(t, roots, len(block.Transactions()), "block %d", n)
+		txs += len(roots)
+		require.Empty(t, block.Withdrawals())
+		if len(roots) > 0 {
+			require.Equal(t, block.Root(), roots[len(roots)-1], "block %d", n)
+		}
+		minTxNum, err := api._txNumReader.Min(ctx, tx, n)
+		require.NoError(t, err)
+		for i, root := range roots {
+			// Transaction i runs at minTxNum+1+i, so the state after it is the state as of the next txNum.
+			require.Equal(t, stateRootAsOf(t, tx, minTxNum+2+uint64(i)), root, "block %d tx %d", n, i)
+		}
+	}
+	require.Equal(t, 23, txs)
+}
+
+// stateRootAsOf rebuilds the state root as of txNum from the flat state with the in-memory hex
+// trie, which shares no code with the commitment trie.
+func stateRootAsOf(t *testing.T, tx kv.TemporalTx, txNum uint64) common.Hash {
+	t.Helper()
+	storage := map[string]*trie.Trie{}
+	slots, err := tx.RangeAsOf(kv.StorageDomain, nil, nil, txNum, order.Asc, kv.Unlim)
+	require.NoError(t, err)
+	defer slots.Close()
+	for slots.HasNext() {
+		k, v, err := slots.Next()
+		require.NoError(t, err)
+		if v = bytes.TrimLeft(v, "\x00"); len(v) == 0 {
+			continue
+		}
+		addr := string(k[:length.Addr])
+		if storage[addr] == nil {
+			storage[addr] = trie.NewInMemoryTrie(nil)
+		}
+		storage[addr].Update(crypto.Keccak256(k[length.Addr:]), v)
+	}
+	accountTrie := trie.NewInMemoryTrie(nil)
+	accs, err := tx.RangeAsOf(kv.AccountsDomain, nil, nil, txNum, order.Asc, kv.Unlim)
+	require.NoError(t, err)
+	defer accs.Close()
+	for accs.HasNext() {
+		k, v, err := accs.Next()
+		require.NoError(t, err)
+		if len(v) == 0 {
+			continue
+		}
+		var acc accounts.Account
+		require.NoError(t, accounts.DeserialiseV3(&acc, v))
+		acc.Root = empty.RootHash
+		if st := storage[string(k)]; st != nil {
+			acc.Root = st.Hash()
+		}
+		accountTrie.UpdateAccount(crypto.Keccak256(k), &acc)
+	}
+	return accountTrie.Hash()
+}
+
+func TestIntermediateRootsPrunedCommitmentHistory(t *testing.T) {
+	runCommitmentV3Tests(t, testIntermediateRootsPrunedCommitmentHistory)
+}
+
+func testIntermediateRootsPrunedCommitmentHistory(t *testing.T, v3 bool) {
+	previousSchema := statecfg.Schema
+	statecfg.EnableHistoricalCommitment()
+	t.Cleanup(func() { statecfg.Schema = previousSchema })
+	m, _, _, _ := chainWithDeployedContract(t)
+	requireCommitmentVariant(t, m, v3)
+	pruneCommitmentHistoryBelow(t, m, 3)
+	api := newDebugApiForTest(m)
+	ctx := t.Context()
+
+	tx, err := m.DB.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	commitmentStart, err := tx.Debug().HistoryStartFrom(kv.CommitmentDomain)
+	require.NoError(t, err)
+	for n := uint64(1); ; n++ {
+		block, err := m.BlockReader.BlockByNumber(ctx, tx, n)
+		require.NoError(t, err)
+		if block == nil {
+			break
+		}
+		minTxNum, err := m.BlockReader.TxnumReader().Min(ctx, tx, n)
+		require.NoError(t, err)
+		roots, err := api.IntermediateRoots(ctx, block.Hash(), nil)
+		if minTxNum < commitmentStart {
+			requirePrunedProofError(t, err)
+			continue
+		}
+		require.NoError(t, err, "block %d", n)
+		require.Len(t, roots, len(block.Transactions()))
+	}
+}
+
+func TestIntermediateRootsCommitmentNotAtParentBlock(t *testing.T) {
+	runCommitmentV3Tests(t, testIntermediateRootsCommitmentNotAtParentBlock)
+}
+
+func testIntermediateRootsCommitmentNotAtParentBlock(t *testing.T, v3 bool) {
+	m, _ := chainWithoutStoredCommitmentHistory(t, v3)
+	ctx := t.Context()
+	var block1 common.Hash
+	require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) (err error) {
+		block1, err = rawdb.ReadCanonicalHash(tx, 1)
+		return err
+	}))
+	_, err := newDebugApiForTest(m).IntermediateRoots(ctx, block1, nil)
+	requirePrunedProofError(t, err)
+	require.ErrorContains(t, err, "commitment trie for block")
+}
+
+// The roots are rebuilt from the keys history recorded for the block, so a block below the
+// state history window must be refused rather than answered with the block-start root.
+func TestIntermediateRootsPrunedStateHistory(t *testing.T) {
+	for _, tc := range []struct{ config, want string }{
+		{"blocks", "history is available"},
+		{"archive_blocks_window", "blocks are available"},
+	} {
+		t.Run(tc.config, func(t *testing.T) {
+			i := slices.IndexFunc(pruneGatingConfigs, func(c pruneGatingConfig) bool { return c.name == tc.config })
+			apis, chainInfo := setupPruneGating(t, pruneGatingConfigs[i])
+			require.NoError(t, apis.rwDB.Update(t.Context(), func(tx kv.RwTx) error {
+				return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+			}))
+			_, err := apis.debug.IntermediateRoots(t.Context(), chainInfo.old.hash, nil)
+			requirePrunedProofError(t, err)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+func TestIntermediateRootsMissingBody(t *testing.T) {
+	apis, chainInfo := setupPruneGating(t, pruneGatingConfigs[0])
+	require.NoError(t, apis.rwDB.Update(t.Context(), func(tx kv.RwTx) error {
+		rawdb.DeleteBody(tx, chainInfo.recent.hash, chainInfo.recent.num)
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
+	_, err := apis.debug.IntermediateRoots(t.Context(), chainInfo.recent.hash, nil)
+	require.EqualError(t, err, fmt.Sprintf("block %d not found", chainInfo.recent.num))
 }
