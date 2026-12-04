@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/rpc/jsonstream"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -195,7 +196,9 @@ func TestFlatCallTracerTopLevelPrecompile(t *testing.T) {
 // trace RPC handler uses: a timeout watchdog goroutine calls Stop while the
 // main goroutine is still running the trace and will eventually call
 // GetResult. Under -race, writes to the interruption reason field must not
-// race with reads, for every tracer that implements it.
+// race with reads, for every tracer that implements it. The call tracers hold a
+// finished one-call trace, so a Stop that lands while the result is encoded is
+// covered too: GetResult returns either the stop reason or the whole trace.
 func TestTracerStopRace(t *testing.T) {
 	for _, name := range []string{"callTracer", "flatCallTracer", "4byteTracer", "prestateTracer"} {
 		t.Run(name, func(t *testing.T) {
@@ -205,6 +208,11 @@ func TestTracerStopRace(t *testing.T) {
 			for range iterations {
 				tr, err := tracers.New(name, &tracers.Context{}, json.RawMessage("{}"))
 				require.NoError(t, err)
+				callTracer := name == "callTracer" || name == "flatCallTracer"
+				if callTracer {
+					tr.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+					tr.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
+				}
 
 				start := make(chan struct{})
 				var ready sync.WaitGroup
@@ -218,7 +226,13 @@ func TestTracerStopRace(t *testing.T) {
 				wg.Go(func() {
 					ready.Done()
 					<-start
-					_, _ = tr.GetResult()
+					res, err := tr.GetResult()
+					if callTracer && err == nil {
+						assert.True(t, json.Valid(res), "a result returned without the stop reason is a whole trace")
+					} else if callTracer {
+						assert.ErrorIs(t, err, stopErr)
+						assert.Nil(t, res)
+					}
 				})
 				ready.Wait()
 				close(start)

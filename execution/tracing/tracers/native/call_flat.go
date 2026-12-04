@@ -227,7 +227,15 @@ func (t *flatCallTracer) GetResult() (json.RawMessage, error) {
 		flat[0].Result = newFlatCall(&t.tracer.callstack[0]).Result
 	}
 
-	return json.Marshal(flat)
+	res, err := json.Marshal(flat)
+	if err != nil {
+		return nil, err
+	}
+	// The request can time out while the result is encoded.
+	if p := t.tracer.reason.Load(); p != nil {
+		return nil, *p
+	}
+	return res, nil
 }
 
 // Stop terminates execution of the tracer at the first opportune moment.

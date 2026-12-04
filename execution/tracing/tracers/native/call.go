@@ -374,7 +374,15 @@ func (t *callTracer) GetResult() (json.RawMessage, error) {
 	if root == nil || err != nil {
 		return nil, err
 	}
-	return json.Marshal(root)
+	res, err := json.Marshal(root)
+	if err != nil {
+		return nil, err
+	}
+	// The request can time out while the result is encoded.
+	if p := t.reason.Load(); p != nil {
+		return nil, *p
+	}
+	return res, nil
 }
 
 func (t *callTracer) MarshalFastJSONTo(s *jsonstream.Stream) error {
