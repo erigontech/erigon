@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 )
@@ -50,6 +51,8 @@ func setupBLSToExecutionChangeTest(t *testing.T) (*blsToExecutionChangeTestConte
 
 	gomockCtrl := gomock.NewController(t)
 	t.Cleanup(gomockCtrl.Finish)
+	clock := eth_clock.NewMockEthereumClock(gomockCtrl)
+	clock.EXPECT().GetCurrentEpoch().Return(clparams.MainnetBeaconConfig.CapellaForkEpoch).AnyTimes()
 
 	operationsPool := &pool.OperationsPool{
 		BLSToExecutionChangesPool: pool.NewOperationPool[common.Bytes96, *cltypes.SignedBLSToExecutionChange](10, "blsToExecutionChangesPool"),
@@ -82,7 +85,7 @@ func setupBLSToExecutionChangeTest(t *testing.T) (*blsToExecutionChangeTestConte
 		operationsPool: operationsPool,
 		syncedData:     syncedData,
 		beaconCfg:      &clparams.MainnetBeaconConfig,
-		service:        NewBLSToExecutionChangeService(*operationsPool, beaconevents.NewEventEmitter(), syncedData, &clparams.MainnetBeaconConfig, batchSignatureVerifier),
+		service:        NewBLSToExecutionChangeService(*operationsPool, beaconevents.NewEventEmitter(), syncedData, &clparams.MainnetBeaconConfig, clock, batchSignatureVerifier),
 		mockFuncs:      mockFuncs,
 	}, st
 }
@@ -145,8 +148,9 @@ func TestBlsToExecutionChangeProcessMessage(t *testing.T) {
 			wantInPool: true,
 		},
 		{
-			name: "version is less than CapellaVersion",
-			prepare: func(t *testing.T, testCtx *blsToExecutionChangeTestContext, _ *state.CachingBeaconState, _ *SignedBLSToExecutionChangeForGossip) {
+			name: "gossip ignores a pre-Capella head",
+			prepare: func(t *testing.T, testCtx *blsToExecutionChangeTestContext, _ *state.CachingBeaconState, msg *SignedBLSToExecutionChangeForGossip) {
+				msg.ImmediateVerification = false
 				_, bellatrixState, _ := tests.GetBellatrixRandom()
 				syncHeadState(t, testCtx.syncedData, bellatrixState)
 			},

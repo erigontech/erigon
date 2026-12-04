@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
@@ -51,6 +52,7 @@ type blsToExecutionChangeService struct {
 	emitters               *beaconevents.EventEmitter
 	syncedDataManager      synced_data.SyncedData
 	beaconCfg              *clparams.BeaconChainConfig
+	ethClock               eth_clock.EthereumClock
 	batchSignatureVerifier *BatchSignatureVerifier
 	seen                   *lru.Cache[uint64, struct{}]
 }
@@ -60,6 +62,7 @@ func NewBLSToExecutionChangeService(
 	emitters *beaconevents.EventEmitter,
 	syncedDataManager synced_data.SyncedData,
 	beaconCfg *clparams.BeaconChainConfig,
+	ethClock eth_clock.EthereumClock,
 	batchSignatureVerifier *BatchSignatureVerifier,
 ) BLSToExecutionChangeService {
 	seen, err := lru.New[uint64, struct{}]("bls_to_execution_change_seen", operationSeenCacheSize)
@@ -71,6 +74,7 @@ func NewBLSToExecutionChangeService(
 		emitters:               emitters,
 		syncedDataManager:      syncedDataManager,
 		beaconCfg:              beaconCfg,
+		ethClock:               ethClock,
 		batchSignatureVerifier: batchSignatureVerifier,
 		seen:                   seen,
 	}
@@ -99,6 +103,11 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 	if msg == nil || msg.SignedBLSToExecutionChange == nil || msg.SignedBLSToExecutionChange.Message == nil {
 		return errors.New("invalid BLS to execution change")
 	}
+	// The head can lag the fork epoch when slots are missed. The validator
+	// credentials and genesis root needed by the API are available before Capella.
+	if msg.ImmediateVerification && s.ethClock.GetCurrentEpoch() < s.beaconCfg.CapellaForkEpoch {
+		return errors.New("cannot submit BLS to execution changes before Capella")
+	}
 	// https://github.com/ethereum/consensus-specs/blob/dev/specs/capella/p2p-interface.md#bls_to_execution_change
 	// [IGNORE] The signed_bls_to_execution_change is the first valid signed bls to execution change received
 	// for the validator with index signed_bls_to_execution_change.message.validator_index.
@@ -111,8 +120,7 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 
 	var wc, genesisValidatorRoot common.Hash
 	if err := s.syncedDataManager.ViewHeadState(func(stateReader *state.CachingBeaconState) error {
-		// [IGNORE] current_epoch >= CAPELLA_FORK_EPOCH, where current_epoch is defined by the current wall-clock time.
-		if stateReader.Version() < clparams.CapellaVersion {
+		if !msg.ImmediateVerification && stateReader.Version() < clparams.CapellaVersion {
 			return ErrIgnore
 		}
 		// ref: https://github.com/ethereum/consensus-specs/blob/dev/specs/capella/beacon-chain.md#new-process_bls_to_execution_change
