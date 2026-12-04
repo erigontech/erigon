@@ -14,7 +14,7 @@ import (
 // instead of handing the result to the exec-loop goroutine. Read per executor, so a test can switch it.
 var workerCommit = dbg.EnvBool("WORKER_COMMIT", true)
 
-var workerCommitHold = dbg.EnvBool("WORKER_COMMIT_HOLD", false)
+var workerCommitHold = dbg.EnvBool("WORKER_COMMIT_HOLD", true)
 
 // commitItem is one unit of in-order work: a tx result, a block to schedule, or the request to stop.
 type commitItem struct {
