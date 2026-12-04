@@ -43,12 +43,6 @@ func VerifyEip1559Header(config *chain.Config, parent, header *types.Header) err
 	return nil
 }
 
-// The product parentBaseFee * gasUsedDelta can exceed 256 bits, so it is kept at full precision.
-func calcBaseFeeDelta(parentBaseFee, gasUsedDelta, parentGasTarget, denominator *uint256.Int) *uint256.Int {
-	delta, _ := new(uint256.Int).MulDivOverflow(parentBaseFee, gasUsedDelta, parentGasTarget)
-	return delta.Div(delta, denominator)
-}
-
 // CalcBaseFee calculates the basefee of the header.
 func CalcBaseFee(config *chain.Config, parent *types.Header) *uint256.Int {
 	// If the current block is the first EIP-1559 block, return the InitialBaseFee.
@@ -56,32 +50,26 @@ func CalcBaseFee(config *chain.Config, parent *types.Header) *uint256.Int {
 		return uint256.NewInt(params.InitialBaseFee)
 	}
 
-	var (
-		parentGasTarget          = parent.GasLimit / params.ElasticityMultiplier
-		parentGasTargetU256      = uint256.NewInt(parentGasTarget)
-		baseFeeChangeDenominator = uint256.NewInt(params.BaseFeeChangeDenominator)
-	)
+	parentGasTarget := parent.GasLimit / params.ElasticityMultiplier
 	// If the parent gasUsed is the same as the target, the baseFee remains unchanged.
 	if parent.GasUsed == parentGasTarget {
 		return new(uint256.Int).Set(parent.BaseFee)
 	}
+	gasUsedDelta := uint256.NewInt(max(parent.GasUsed, parentGasTarget) - min(parent.GasUsed, parentGasTarget))
+	// The product parentBaseFee * gasUsedDelta can exceed 256 bits, so it is kept at full precision.
+	baseFeeDelta, _ := new(uint256.Int).MulDivOverflow(parent.BaseFee, gasUsedDelta, uint256.NewInt(parentGasTarget))
+	baseFeeDelta.Div(baseFeeDelta, uint256.NewInt(params.BaseFeeChangeDenominator))
 	if parent.GasUsed > parentGasTarget {
 		// If the parent block used more gas than its target, the baseFee should increase.
-		gasUsedDelta := uint256.NewInt(parent.GasUsed - parentGasTarget)
-		baseFeeDelta := calcBaseFeeDelta(parent.BaseFee, gasUsedDelta, parentGasTargetU256, baseFeeChangeDenominator)
 		if baseFeeDelta.IsZero() {
 			baseFeeDelta.SetUint64(1)
 		}
 		return baseFeeDelta.Add(parent.BaseFee, baseFeeDelta)
-	} else {
-		// Otherwise if the parent block used less gas than its target, the baseFee should decrease.
-		gasUsedDelta := uint256.NewInt(parentGasTarget - parent.GasUsed)
-		baseFeeDelta := calcBaseFeeDelta(parent.BaseFee, gasUsedDelta, parentGasTargetU256, baseFeeChangeDenominator)
-
-		x, overflow := baseFeeDelta.SubOverflow(parent.BaseFee, baseFeeDelta)
-		if overflow {
-			return new(uint256.Int)
-		}
-		return x
 	}
+	// Otherwise if the parent block used less gas than its target, the baseFee should decrease.
+	baseFee, overflow := baseFeeDelta.SubOverflow(parent.BaseFee, baseFeeDelta)
+	if overflow {
+		return new(uint256.Int)
+	}
+	return baseFee
 }
