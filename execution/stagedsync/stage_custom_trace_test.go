@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -126,7 +127,36 @@ func TestCustomTracePublishesFilesAfterCompletedReplay(t *testing.T) {
 	require.NoError(t, rawtemporaldb.AppendReceiptMetadata(batch.WriterForBlock(doms, tx, 1, common.Hash{1}), 1, 21_000, 0, 4))
 	require.NoError(t, doms.Commit(ctx, tx, func(kv.RwTx) error { return batch.Finish(ctx, reader) }))
 
-	require.NoError(t, stagedsync.SpawnCustomTrace(cfg, ctx, log.New()))
+	// The previous batch is building only step 0. Hold it until the command is waiting for files.
+	agg := db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
+	started, release := make(chan struct{}), make(chan struct{})
+	agg.SetMaintenanceObserver(func(ctx context.Context, event dbstate.MaintenanceEvent) {
+		if event.Point == dbstate.MaintenanceBuildStarted {
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+	})
+	require.NoError(t, db.BuildFiles2(ctx, 0, 1, 3, false))
+	previousBuild := agg.WaitForBuildAndMerge(ctx)
+	select {
+	case <-started:
+	case <-previousBuild:
+		t.Fatal("the previous build finished before collation started")
+	}
+	agg.SetMaintenanceObserver(nil)
+	synctest.Test(t, func(t *testing.T) {
+		// Join the file jobs that run under the test clock before leaving the bubble.
+		defer agg.StopMaintenance()
+		result := make(chan error, 1)
+		go func() { result <- stagedsync.SpawnCustomTrace(cfg, t.Context(), log.New()) }()
+		synctest.Wait()
+		close(release)
+		<-previousBuild
+		require.NoError(t, <-result)
+	})
 	require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
 		// Block 2 ends at transaction 8. Only the first two four-transaction steps can be published.
 		require.Equal(t, uint64(8), tx.Debug().TxNumsInFiles(kv.ReceiptDomain))

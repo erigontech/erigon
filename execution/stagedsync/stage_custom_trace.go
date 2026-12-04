@@ -146,6 +146,7 @@ func unalignProduced(agg *dbstate.Aggregator, produce Produce) (realign func()) 
 }
 
 func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger) error {
+	agg := cfg.db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
 	if cfg.Produce.RCacheDomain {
 		if err := cfg.db.View(context.Background(), func(tx kv.Tx) error {
 			return kvcfg.PersistReceipts.MustBeEnabled(tx, "you must enable `--prune.include-receipts` flag in db. remove chaindata and start erigon with this flag")
@@ -154,7 +155,7 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 		}
 		// rcache is off in the default schema, and a disabled domain discards writes.
 		// Producing it is an explicit request, so turn it on for this run.
-		cfg.db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator).EnableDomain(kv.RCacheDomain)
+		agg.EnableDomain(kv.RCacheDomain)
 	}
 
 	log.Info("[stage_custom_trace] start params", "produce", cfg.Produce)
@@ -162,7 +163,7 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 
 	// what this re-derives lags the state until it finishes, and must not clamp the files it
 	// re-executes from
-	defer unalignProduced(cfg.db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator), cfg.Produce)()
+	defer unalignProduced(agg, cfg.Produce)()
 
 	defer cfg.ExecArgs.BlockReader.Snapshots().(*blocksnapshots.RoSnapshots).MadvNormal().DisableReadAhead()
 	prune := func() error {
@@ -180,7 +181,13 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 		if err != nil {
 			return err
 		}
-		// Publication can still be pending when the last replay transaction already committed.
+		// Publication can still be pending when replay is already complete. BuildFiles2
+		// ignores overlapping requests, so read the final range after the previous build publishes.
+		if batch.end == batch.target && agg.HasBackgroundFilesBuild2() {
+			if err := waitForCustomTraceFiles(ctx, agg, logger); err != nil {
+				return err
+			}
+		}
 		if err := buildCustomTraceFiles(ctx, cfg, batch.end); err != nil {
 			return err
 		}
@@ -196,23 +203,8 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 		indexCursor = batch.end
 	}
 
-	logEvery := time.NewTicker(20 * time.Second)
-	defer logEvery.Stop()
-	chkEvery := time.NewTicker(3 * time.Second)
-	defer chkEvery.Stop()
-
-Loop:
-	for {
-		select {
-		case <-ctx.Done():
-			logger.Warn("[snapshots] user has interrupted process, waiting for build & merge files")
-		case <-cfg.db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator).WaitForBuildAndMerge(context.Background()):
-			break Loop // Here we don't quit due to ctx because it's not safe for files.
-		case <-logEvery.C:
-			alloc, sys := dbg.MemUsage()
-			// TODO: log progress and list of domains/files
-			logger.Info("[snapshots] Building files", "alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
-		}
+	if err := waitForCustomTraceFiles(ctx, agg, logger); err != nil {
+		return err
 	}
 
 	tx, err := cfg.db.BeginTemporalRo(context.Background())
@@ -363,6 +355,26 @@ func buildCustomTraceFiles(ctx context.Context, cfg CustomTraceCfg, endTxNum uin
 	}
 	toStep := kv.Step(endTxNum / cfg.db.StepSize())
 	return cfg.db.BuildFiles2(ctx, fromStep, toStep, collateToTxNum, true)
+}
+
+func waitForCustomTraceFiles(ctx context.Context, agg *dbstate.Aggregator, logger log.Logger) error {
+	// Keep the domains unaligned until publication finishes, even on cancellation.
+	done := agg.WaitForBuildAndMerge(context.WithoutCancel(ctx))
+	interrupted := ctx.Done()
+	logEvery := time.NewTicker(20 * time.Second)
+	defer logEvery.Stop()
+	for {
+		select {
+		case <-done:
+			return ctx.Err()
+		case <-interrupted:
+			logger.Warn("[snapshots] user has interrupted process, waiting for build & merge files")
+			interrupted = nil
+		case <-logEvery.C:
+			alloc, sys := dbg.MemUsage()
+			logger.Info("[snapshots] Building files", "alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
+		}
+	}
 }
 
 func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, tx kv.TemporalRwTx, doms *execctx.SharedDomains, batch customTraceRange, logger log.Logger) error {
