@@ -146,7 +146,7 @@ type frameSlots struct {
 func (ctx *CallContext) lookupSlot(evm *EVM) int {
 	f := &ctx.slots
 	i := -1
-	if stamp, _ := evm.IntraBlockState().ReadStamp(); f.stamp == stamp {
+	if stamp, _ := evm.TransactionState().ReadStamp(); f.stamp == stamp {
 		word := ctx.Stack.peek()
 		for j := range f.ok {
 			if f.ok[j] && f.word[j] == *word {

@@ -370,7 +370,7 @@ func TestNoMaterialize_SetCodeTracksEarlierTxCodeRead(t *testing.T) {
 	require.Equal(t, accounts.NewCode(codeB).Hash, tr.Val.Hash, "the recorded read must carry the earlier tx's code")
 }
 
-func newNoMaterializeTx(vm *VersionMap, txIndex int) *IntraBlockState {
+func newNoMaterializeTx(vm *VersionMap, txIndex int) *TransactionState {
 	ibs := NewWithVersionMap(&emptyReader{}, vm)
 	ibs.SetTxContext(1, txIndex)
 	return ibs

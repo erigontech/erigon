@@ -59,42 +59,42 @@ type CacheView interface {
 	GetCode(address []byte) ([]byte, error)
 }
 
-// Coherent works on top of Database Transaction and pair Coherent+ReadTransaction must
-// provide "Serializable Isolation Level" semantic: all data form consistent db view at moment
-// when read transaction started, read data are immutable until end of read transaction, reader can't see newer updates
+// Coherent works on top of a database transaction and the pair Coherent+ReadTransaction must
+// provide "Serializable Isolation Level" semantics. All data form a consistent db view at the moment
+// when the read transaction started.
 //
 // Every time a new state change comes, we do the following:
-// - Check whether the batch is incomplete. If it is, we invalidate the cache for this state version,
-// because we missed some changes and cannot consider its cached entries coherent anymore.
-// - For a new state version, clone the preceding cache if it is canonical and the batch is complete
-// (the two caches share entries until they change). Apply state updates to the cache for this state version.
-// - Close the ready channel for this state version if it is still open, waking up the read-only transactions waiting on it.
+// - Check whether the batch is complete. If it is incomplete, invalidate the cached values for this version,
+// because we missed some changes and cannot consider those values coherent anymore.
+// - When advancing to a new version with a complete batch, clone the previous version's trees if its root is canonical
+// (the previous root stays accessible and the two share unchanged data). Apply state updates to the root for this version.
+// - After applying the first batch for this version, close its ready channel, waking up the read-only
+// transactions waiting on it.
 //
-// On the other hand, whenever we open a cache view, we do the following:
+// On the other hand, whenever we open a cache view for a read-only transaction, we do the following:
 // - Read the current state version from the underlying db transaction
-// - Use the state version as the identifier
-// - Look for the identifier in the cache. If the identifier is found, use the corresponding
-// cache in conjunction with this read-only transaction (it will be consistent with it). If the identifier is
-// not found, create a root for it. If the state update has not arrived yet, we may wait on its ready channel
-// for up to NewBlockWait. On timeout, cache misses still read from the transaction.
+// - Look for that version in the cache. If its root is missing, create an empty one.
+// - Use the corresponding cache in conjunction with this read-only transaction (it will be consistent with it).
+// If the write transaction has been committed in Erigon but the state update has not arrived yet, View can wait on
+// the root's ready channel. If the wait times out, use the view and read cache misses from the same transaction.
 //
 
-// Element.V == nil on an account entry - marks an absent account in db
+// Element.V == nil - marks a key as absent in the db
 
 // Coherent
 // High-level guarantees:
-// - Keys/Values returned by cache are valid/immutable until end of db transaction
-// - CacheView is always coherent with given db transaction
+// - Values returned by cache are valid/immutable until end of db transaction
+// - CacheView is always coherent with the given db transaction
 //
-// Rules of setting root.isCanonical:
-//   - method View can't clone the parent cache - because the parent root is not coherent with current kv.Tx
-//   - only OnNewBlock method may clone the parent cache and apply StateChanges to create coherent view of kv.Tx
-//   - the parent cache can't be cloned if parent.isCanonical=false
-//   - only OnNewBlock method can set root.isCanonical=true
+// Rules for setting root.isCanonical:
+//   - method View can't copy the parent trees - because the parent may be stale for the current kv.Tx
+//   - only OnNewBlock may copy the parent trees and apply state changes to create a coherent view of kv.Tx
+//   - the parent trees can't be used for a new version if parent.isCanonical=false
+//   - only OnNewBlock can set root.isCanonical=true
 //
 // Rules of filling cache.stateEvict:
-//   - changes in the latest View SHOULD reflect in stateEvict
-//   - changes in other Views SHOULD NOT reflect in stateEvict
+//   - changes in the latest state version SHOULD reflect in stateEvict
+//   - changes in other state versions SHOULD NOT reflect in stateEvict
 type Coherent struct {
 	codeEvictLen         metrics.Gauge
 	codeKeys             metrics.Gauge
@@ -106,12 +106,12 @@ type Coherent struct {
 	hits                 metrics.Counter
 	codeHits             metrics.Counter
 	roots                map[uint64]*CoherentRoot
-	stateEvict           *ThreadSafeEvictionList
-	codeEvict            *ThreadSafeEvictionList
+	stateEvict           List
+	codeEvict            List
 	miss                 metrics.Counter
 	cfg                  CoherentConfig
 	latestStateVersionID uint64
-	lock                 sync.Mutex
+	lock                 sync.Mutex   // protects the cache trees and both eviction lists
 	waitExceededCount    atomic.Int32 // used as a circuit breaker to stop the cache waiting for new blocks
 }
 type CoherentRoot struct {
@@ -123,7 +123,8 @@ type CoherentRoot struct {
 	isCanonical     bool
 }
 
-// CoherentView pairs a database transaction with the cache root for its state version.
+// CoherentView binds cache reads to one database transaction. Cache misses use
+// that transaction directly, so callers must serialize access to it.
 type CoherentView struct {
 	tx             kv.TemporalTx
 	cache          *Coherent
@@ -155,10 +156,10 @@ const (
 type CoherentConfig struct {
 	CacheSize       datasize.ByteSize
 	CodeCacheSize   datasize.ByteSize
-	WaitForNewBlock bool // should we wait 10ms for a new block message to arrive when calling View?
+	WaitForNewBlock bool
 	WithStorage     bool
 	MetricsLabel    string
-	NewBlockWait    time.Duration // how long wait
+	NewBlockWait    time.Duration // maximum wait for a matching batch when WaitForNewBlock is enabled
 	KeepViews       uint64        // keep in memory up to this amount of views, evict older
 	LocalCache      Cache
 }
@@ -180,8 +181,6 @@ func New(cfg CoherentConfig) *Coherent {
 
 	return &Coherent{
 		roots:        map[uint64]*CoherentRoot{},
-		stateEvict:   &ThreadSafeEvictionList{l: NewList()},
-		codeEvict:    &ThreadSafeEvictionList{l: NewList()},
 		cfg:          cfg,
 		miss:         metrics.GetOrCreateCounter(fmt.Sprintf(`cache_total{result="miss",name=%q}`, cfg.MetricsLabel)),
 		hits:         metrics.GetOrCreateCounter(fmt.Sprintf(`cache_total{result="hit",name=%q}`, cfg.MetricsLabel)),
@@ -274,35 +273,36 @@ func (c *Coherent) OnNewBlock(stateChanges *remoteproto.StateChangeBatch) {
 	r := c.advanceRoot(id, stateChanges.StateChangesIncomplete)
 
 	for _, sc := range stateChanges.ChangeBatch {
-		for i := range sc.Changes {
-			switch sc.Changes[i].Action {
+		for _, change := range sc.Changes {
+			switch change.Action {
 			case remoteproto.Action_UPSERT:
-				addr := gointerfaces.ConvertH160toAddress(sc.Changes[i].Address)
-				v := sc.Changes[i].Data
-				c.add(addr[:], v, r, id)
-			case remoteproto.Action_UPSERT_CODE:
-				addr := gointerfaces.ConvertH160toAddress(sc.Changes[i].Address)
-				v := sc.Changes[i].Data
-				c.add(addr[:], v, r, id)
-				k := crypto.Keccak256Hash(sc.Changes[i].Code)
-				c.addCode(k[:], sc.Changes[i].Code, r, id)
+				addr := gointerfaces.ConvertH160toAddress(change.Address)
+				c.add(addr[:], change.Data, r, id)
+			case remoteproto.Action_UPSERT_CODE, remoteproto.Action_CODE:
+				addr := gointerfaces.ConvertH160toAddress(change.Address)
+				if change.Action == remoteproto.Action_UPSERT_CODE {
+					c.add(addr[:], change.Data, r, id)
+				} else {
+					// A code-only change carries no account record with the new hash.
+					c.evictKey(addr[:], r)
+				}
+				hash := crypto.Keccak256Hash(change.Code)
+				c.addCode(hash[:], change.Code, r, id)
 			case remoteproto.Action_REMOVE:
-				addr := gointerfaces.ConvertH160toAddress(sc.Changes[i].Address)
+				addr := gointerfaces.ConvertH160toAddress(change.Address)
+				// WithStorage controls how the cache handles individual slot notifications.
+				// Reads can cache slots even when it is off, so evict every slot for this address.
+				c.evictStorage(addr[:], r)
 				c.add(addr[:], nil, r, id)
 			case remoteproto.Action_STORAGE:
 				// skip, will check later
-			case remoteproto.Action_CODE:
-				addr := gointerfaces.ConvertH160toAddress(sc.Changes[i].Address)
-				c.evictKey(addr[:], r)
-				k := crypto.Keccak256Hash(sc.Changes[i].Code)
-				c.addCode(k[:], sc.Changes[i].Code, r, id)
 			default:
 				panic("not implemented yet")
 			}
-			if c.cfg.WithStorage && len(sc.Changes[i].StorageChanges) > 0 {
-				addr := gointerfaces.ConvertH160toAddress(sc.Changes[i].Address)
-				for _, change := range sc.Changes[i].StorageChanges {
-					loc := gointerfaces.ConvertH256ToHash(change.Location)
+			if c.cfg.WithStorage && len(change.StorageChanges) > 0 {
+				addr := gointerfaces.ConvertH160toAddress(change.Address)
+				for _, slot := range change.StorageChanges {
+					loc := gointerfaces.ConvertH256ToHash(slot.Location)
 					// evict, don't cache: a later selfdestruct in the same block can undo this write
 					c.evictKey(append(addr[:], loc[:]...), r)
 				}
@@ -346,8 +346,7 @@ func (c *Coherent) View(ctx context.Context, tx kv.TemporalTx) (CacheView, error
 }
 
 func (c *Coherent) getFromCache(k []byte, id uint64, domain kv.Domain) (*Element, *CoherentRoot, error) {
-	// using the full lock here rather than RLock as RLock causes a lot of calls to runtime.usleep degrading
-	// performance under load
+	// A cache hit in the latest root can change the eviction order.
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
@@ -445,8 +444,18 @@ func (c *Coherent) evictKey(k []byte, r *CoherentRoot) {
 	}
 }
 
+func (c *Coherent) evictStorage(address []byte, r *CoherentRoot) {
+	first := append(bytes.Clone(address), make([]byte, length.Hash)...)
+	last := append(bytes.Clone(address), bytes.Repeat([]byte{0xff}, length.Hash)...)
+	deleted := r.cache.DeleteRange(&Element{K: first}, &Element{K: last}, &btree2.DeleteRangeOptions{MaxInclusive: true})
+	deleted.Scan(func(e *Element) bool {
+		c.stateEvict.Remove(e)
+		return true
+	})
+}
+
 func (c *Coherent) removeOldest(r *CoherentRoot) {
-	e := c.stateEvict.Oldest()
+	e := c.stateEvict.Back()
 	if e != nil {
 		c.stateEvict.Remove(e)
 		r.cache.Delete(e)
@@ -454,7 +463,7 @@ func (c *Coherent) removeOldest(r *CoherentRoot) {
 }
 
 func (c *Coherent) removeOldestCode(r *CoherentRoot) {
-	e := c.codeEvict.Oldest()
+	e := c.codeEvict.Back()
 	if e != nil {
 		c.codeEvict.Remove(e)
 		r.codeCache.Delete(e)
@@ -523,6 +532,8 @@ func (c *Coherent) ValidateCurrentRoot(ctx context.Context, tx kv.TemporalTx) (*
 
 	result.LatestStateID = stateID
 
+	// Comparing an older cache root with a newer database snapshot can report
+	// false mismatches and cause valid cache entries to be cleared.
 	if stateID > c.latestStateVersionID {
 		result.LatestStateBehind = true
 		return result, nil
@@ -684,56 +695,6 @@ func (e *Element) Size() int { return len(e.K) + len(e.V) }
 
 func Less(a, b *Element) bool { return bytes.Compare(a.K, b.K) < 0 }
 
-type ThreadSafeEvictionList struct {
-	l    *List
-	lock sync.Mutex
-}
-
-func (l *ThreadSafeEvictionList) Init() {
-	l.lock.Lock()
-	l.l.Init()
-	l.lock.Unlock()
-}
-
-func (l *ThreadSafeEvictionList) PushFront(e *Element) {
-	l.lock.Lock()
-	l.l.PushFront(e)
-	l.lock.Unlock()
-}
-
-func (l *ThreadSafeEvictionList) MoveToFront(e *Element) {
-	l.lock.Lock()
-	l.l.MoveToFront(e)
-	l.lock.Unlock()
-}
-
-func (l *ThreadSafeEvictionList) Remove(e *Element) {
-	l.lock.Lock()
-	l.l.Remove(e)
-	l.lock.Unlock()
-}
-
-func (l *ThreadSafeEvictionList) Oldest() *Element {
-	l.lock.Lock()
-	e := l.l.Back()
-	l.lock.Unlock()
-	return e
-}
-
-func (l *ThreadSafeEvictionList) Len() int {
-	l.lock.Lock()
-	length := l.l.Len()
-	l.lock.Unlock()
-	return length
-}
-
-func (l *ThreadSafeEvictionList) Size() int {
-	l.lock.Lock()
-	size := l.l.Size()
-	l.lock.Unlock()
-	return size
-}
-
 // ========= copypaste of List implementation from stdlib ========
 
 // Next returns the next list element or nil.
@@ -768,9 +729,6 @@ func (l *List) Init() *List {
 	l.size = 0
 	return l
 }
-
-// New returns an initialized list.
-func NewList() *List { return new(List).Init() }
 
 // Len returns the number of elements of list l.
 // The complexity is O(1).

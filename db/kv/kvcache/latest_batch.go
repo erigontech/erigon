@@ -31,10 +31,11 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 )
 
-// LatestBatchCache serves account records and bytecode from the latest batch unless
-// the caller's database snapshot is newer than the announced state version. Other
-// reads use the caller's snapshot. Each view keeps the batch it opened with.
+// LatestBatchCache serves account records and bytecode from the latest batch.
+// Other reads use the caller's database snapshot. Each view keeps the batch it opened with.
 type LatestBatchCache struct {
+	matchStateVersion bool
+
 	mu       sync.RWMutex
 	version  uint64                    // zero for an unversioned batch
 	accounts map[common.Address][]byte // address → latest serialised account
@@ -48,19 +49,29 @@ var (
 	_ CacheView = (*LatestBatchView)(nil)  // compile-time interface check
 )
 
+// NewLatestBatchCache lets the pool use announced state before it commits.
+// A newer database snapshot supersedes the batch.
 func NewLatestBatchCache() *LatestBatchCache { return &LatestBatchCache{} }
+
+// NewSnapshotBatchCache serves RPC reads from a batch only when its state version
+// matches the database snapshot used to select the requested block.
+func NewSnapshotBatchCache() *LatestBatchCache { return &LatestBatchCache{matchStateVersion: true} }
+
 func (c *LatestBatchCache) View(_ context.Context, tx kv.TemporalTx) (CacheView, error) {
 	c.mu.RLock()
 	view := LatestBatchView{accounts: c.accounts, code: c.code, codeOnly: c.codeOnly, tx: tx}
 	batchVersion := c.version
 	c.mu.RUnlock()
 
+	if c.matchStateVersion && batchVersion == 0 {
+		return &LatestBatchView{tx: tx}, nil
+	}
 	if batchVersion != 0 && (view.accounts != nil || view.codeOnly != nil) {
 		version, err := tx.ReadSequence(string(kv.PlainStateVersion))
 		if err != nil {
 			return nil, err
 		}
-		if version > batchVersion {
+		if version > batchVersion || (c.matchStateVersion && version != batchVersion) {
 			view = LatestBatchView{tx: tx}
 		}
 	}

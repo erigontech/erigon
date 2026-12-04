@@ -143,7 +143,7 @@ func ValidateFrameTransaction(evm *vm.EVM, tx *types.FrameTransaction) (*FrameVa
 		validation.RecentRoots = recentRootReferences(tx.Frames[validation.recentRootFrame].Data)
 	}
 	config, txContext := evm.Config(), evm.TxContext
-	defer evm.ResetBetweenBlocks(evm.Context, txContext, evm.IntraBlockState(), config, evm.ChainRules())
+	defer evm.ResetBetweenBlocks(evm.Context, txContext, evm.TransactionState(), config, evm.ChainRules())
 	validation.dependencies = map[common.Address]struct{}{tx.SenderAddress: {}}
 	if !tx.UsesLegacyNonce() {
 		// Keyed nonces depend on the manager account as well as their selected storage slots.
@@ -154,7 +154,7 @@ func ValidateFrameTransaction(evm *vm.EVM, tx *types.FrameTransaction) (*FrameVa
 		OnEnterV2:     validation.onEnter,
 		OnAccountRead: validation.onAccountRead,
 	}
-	evm.ResetBetweenBlocks(evm.Context, NewEVMTxContext(msg), evm.IntraBlockState(), config, evm.ChainRules())
+	evm.ResetBetweenBlocks(evm.Context, NewEVMTxContext(msg), evm.TransactionState(), config, evm.ChainRules())
 	st := NewTxnExecutor(evm, msg, NewGasPool(msg.Gas(), tx.GetBlobGas()))
 	if _, err := st.executeFrameTransaction(tx, true, validation); err != nil {
 		return nil, err
@@ -163,7 +163,7 @@ func ValidateFrameTransaction(evm *vm.EVM, tx *types.FrameTransaction) (*FrameVa
 	validation.Dependencies = slices.AppendSeq(validation.Dependencies, maps.Keys(validation.dependencies))
 	// Simulation has reverted state, so these bounds use the pre-prefix nonce.
 	for address, creation := range validation.creations {
-		nonce, err := evm.IntraBlockState().GetNonce(accounts.InternAddress(address))
+		nonce, err := evm.TransactionState().GetNonce(accounts.InternAddress(address))
 		if err != nil {
 			return nil, err
 		}
@@ -260,9 +260,10 @@ func (v *frameValidationTracer) fail(err error) {
 }
 
 // checkTarget records the accounts whose code affects prefix validation.
-// At the top level, the sender's own code is exempt from the static scan. If the
-// sender delegates, its target is also a dependency and any regular bytecode
-// there is scanned. Delegation is followed once.
+// At the top level, contract bytecode stored at the sender's own address is
+// exempt from the static scan. If the sender delegates under EIP-7702, the pool
+// follows the delegation once, records the target as a dependency, and scans
+// any contract bytecode stored there.
 func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) {
 	if v.err != nil {
 		return
@@ -273,7 +274,7 @@ func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) 
 	}
 	ctx := v.evm.FrameContext
 	sender := address.Value() == ctx.Transaction.SenderAddress
-	ibs := v.evm.IntraBlockState()
+	ibs := v.evm.TransactionState()
 	code, err := ibs.ResolveCode(address, false)
 	if err != nil {
 		v.fail(err)
@@ -351,7 +352,7 @@ func (v *frameValidationTracer) beforeFrame() error {
 	f := &ctx.Transaction.Frames[ctx.Index]
 	target := accounts.InternAddress(f.ResolvedTarget(ctx.Transaction.SenderAddress))
 	if ctx.Index == v.recentRootFrame {
-		code, err := v.evm.IntraBlockState().GetCode(target)
+		code, err := v.evm.TransactionState().GetCode(target)
 		if err != nil {
 			return err
 		}
@@ -366,12 +367,12 @@ func (v *frameValidationTracer) beforeFrame() error {
 		// APPROVE debits MaxCost. Reservations need the payer's balance before
 		// that debit so the same transaction is not counted twice.
 		var err error
-		v.PayerBalance, err = v.evm.IntraBlockState().GetBalance(target)
+		v.PayerBalance, err = v.evm.TransactionState().GetBalance(target)
 		if err != nil {
 			return err
 		}
 		if f.Flags == types.FrameApprovePayment {
-			hash, err := v.evm.IntraBlockState().GetCodeHash(target)
+			hash, err := v.evm.TransactionState().GetCodeHash(target)
 			if err != nil {
 				return err
 			}
@@ -393,7 +394,7 @@ func (v *frameValidationTracer) afterFrame() error {
 		return errors.New("validation frame did not approve its scope")
 	}
 	if ctx.Index == v.deploymentFrame {
-		hash, err := v.evm.IntraBlockState().GetCodeHash(accounts.InternAddress(ctx.Transaction.SenderAddress))
+		hash, err := v.evm.TransactionState().GetCodeHash(accounts.InternAddress(ctx.Transaction.SenderAddress))
 		if err != nil {
 			return err
 		}

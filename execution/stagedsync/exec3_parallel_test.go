@@ -110,7 +110,7 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 func (t *testExecTask) Execute(evm *vm.EVM,
 	engine rules.Engine,
 	genesis *types.Genesis,
-	ibs *state.IntraBlockState,
+	ibs *state.TransactionState,
 	chainConfig *chain.Config,
 	chainReader rules.ChainReader,
 	dirs datadir.Dirs,
@@ -1868,7 +1868,7 @@ func TestParallelNextResultKeepsTheSeedOfADroppedWrite(t *testing.T) {
 
 	earlier := state.Version{BlockNum: 1, TxIndex: 0}
 	earlierWrites := newWS().bal(addr, earlier, *uint256.NewInt(8)).build()
-	be.versionMap.FlushWrites(earlierWrites, false)
+	be.blockState.FlushWrites(earlierWrites, false)
 	be.blockIO.RecordWrites(earlier, earlierWrites)
 
 	dropping := state.Version{BlockNum: 1, TxIndex: 0, Incarnation: 1, TxNum: 2}
@@ -1879,7 +1879,7 @@ func TestParallelNextResultKeepsTheSeedOfADroppedWrite(t *testing.T) {
 	}
 	_, _ = be.nextResult(context.Background(), pe, rerun, roTx)
 
-	bal7, res, ok := be.versionMap.ReadBalance(addr, 1)
+	bal7, res, ok := be.blockState.ReadBalance(addr, 1)
 	require.True(t, ok)
 	require.Equal(t, *uint256.NewInt(7), bal7)
 	require.Equal(t, state.MVReadResultDone, res.Status())
@@ -1909,7 +1909,7 @@ func TestParallelNextResultRevalidatesTheReaderOfADroppedWrite(t *testing.T) {
 
 	earlier := state.Version{BlockNum: 1, TxIndex: 0}
 	earlierWrites := newWS().bal(addr, earlier, *uint256.NewInt(8)).build()
-	be.versionMap.FlushWrites(earlierWrites, false)
+	be.blockState.FlushWrites(earlierWrites, false)
 	be.blockIO.RecordWrites(earlier, earlierWrites)
 
 	reads := state.ReadSet{}
@@ -2005,12 +2005,12 @@ func TestStartBlockSeedsRemovalsOnce(t *testing.T) {
 	}
 	require.NoError(t, pe.processRequest(&execRequest{blockNum: 1, accessList: bal, tasks: tasks}, roTx))
 	be := pe.blockExecutors[1]
-	lc, _, _, _ := be.versionMap.AccountLifecycleAt(addr, 1)
+	lc, _, _, _ := be.blockState.AccountLifecycleAt(addr, 1)
 	require.NotEqual(t, state.LifecycleLive, lc, "first start seeds the removal")
 
-	be.versionMap = state.NewVersionMap(bal)
+	be.blockState = state.NewBlockState(bal)
 	require.NoError(t, pe.startBlock(be))
-	lc, _, _, _ = be.versionMap.AccountLifecycleAt(addr, 1)
+	lc, _, _, _ = be.blockState.AccountLifecycleAt(addr, 1)
 	require.Equal(t, state.LifecycleLive, lc, "a restart must not seed again")
 }
 
@@ -2044,7 +2044,7 @@ func TestStartBlockSeedsAdoptedCodeForLaterTransactions(t *testing.T) {
 
 	// The later transaction can read both adoptions before any worker executes the writes.
 	for addr, want := range map[common.Address]accounts.Code{first: preBlock, second: inBlock} {
-		got, _, ok := block.versionMap.ReadCode(accounts.InternAddress(addr), 2)
+		got, _, ok := block.blockState.ReadCode(accounts.InternAddress(addr), 2)
 		require.True(t, ok)
 		require.Equal(t, want, got)
 	}
@@ -2070,6 +2070,50 @@ func TestStartBlockFailsOnSeedBaseReadError(t *testing.T) {
 	}
 	err := pe.processRequest(&execRequest{blockNum: 1, accessList: bal, tasks: tasks}, roTx)
 	require.ErrorContains(t, err, "seed EIP-161 removals of block 1")
+}
+
+func TestStartBlockKeepsAdoptedCodeReadErrorOperational(t *testing.T) {
+	source, adopter := common.Address{1}, common.Address{2}
+	adopted := accounts.NewCode([]byte{0x60, 1})
+	account := accounts.NewAccount()
+	account.CodeHash = adopted.Hash
+	malformed := []byte{0, 0, 0}
+	decodeErr := accounts.DeserialiseV3(new(accounts.Account), malformed)
+	require.Error(t, decodeErr)
+	for _, tc := range []struct {
+		name    string
+		record  []byte
+		wantErr string
+	}{
+		{"undecodable account", malformed, decodeErr.Error()},
+		{"mismatched bytecode", accounts.SerialiseV3(&account), "pre-block code does not match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newResumeTestDB(t)
+			seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
+				if err := putter.DomainPut(kv.AccountsDomain, source[:], tc.record, 0, nil); err != nil {
+					return err
+				}
+				return putter.DomainPut(kv.CodeDomain, source[:], []byte{0x60, 2}, 0, nil)
+			})
+			config := chain.AllProtocolChanges
+			pe, roTx := newResumeTestExec(t, db, config)
+			pe.applyTx = roTx
+			list := types.BlockAccessList{
+				{Address: source},
+				{Address: adopter, CodeChanges: []*types.CodeChange{{Index: 1, CodeHash: adopted.Hash}}},
+			}
+			header := &types.Header{Number: *uint256.NewInt(1)}
+			block := newBlockExec(1, common.Hash{}, nil, list, nil, false, nil)
+			block.tasks = []*execTask{{Task: &exec.TxTask{Header: header, Config: config, TxIndex: -1, TxNum: 1}}}
+			err := pe.startBlock(block)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.ErrorContains(t, err, "block 1")
+			require.ErrorContains(t, err, source.Hex())
+			require.NotErrorIs(t, err, rules.ErrInvalidBlock)
+			require.NotErrorIs(t, err, types.ErrInvalidBlockAccessList)
+		})
+	}
 }
 
 func TestStartBlockSeedsRemovalsAgainstBlockStart(t *testing.T) {
@@ -2108,7 +2152,7 @@ func TestStartBlockSeedsRemovalsAgainstBlockStart(t *testing.T) {
 			block := newBlockExec(1, common.Hash{}, nil, bal, nil, false, nil)
 			block.tasks = []*execTask{{Task: task}}
 			require.NoError(t, pe.startBlock(block))
-			lc, _, _, _ := block.versionMap.AccountLifecycleAt(addr, 1)
+			lc, _, _, _ := block.blockState.AccountLifecycleAt(addr, 1)
 			require.NotEqual(t, state.LifecycleLive, lc, "the account was empty before its nonce increased")
 		})
 	}
@@ -2154,7 +2198,7 @@ func TestStartBlockSeedsAgainstUncommittedPrevBlock(t *testing.T) {
 	init := &exec.TxTask{Header: header, Config: config, TxNum: 3, TxIndex: -1}
 	task := &exec.TxTask{Header: header, Config: config, TxNum: 4}
 	require.NoError(t, pe.processRequest(&execRequest{blockNum: 2, accessList: bal, tasks: []exec.Task{init, task}}, roTx))
-	lc, _, _, _ := pe.blockExecutors[2].versionMap.AccountLifecycleAt(addr, 1)
+	lc, _, _, _ := pe.blockExecutors[2].blockState.AccountLifecycleAt(addr, 1)
 	require.Equal(t, state.LifecycleLive, lc)
 }
 
@@ -2183,12 +2227,12 @@ func TestProcessRequestSetsVersionMapBase(t *testing.T) {
 	require.NoError(t, pe.processRequest(&execRequest{blockNum: 1, accessList: bal, tasks: []exec.Task{task}}, roTx))
 
 	const edgeTxNum = 15
-	view := pe.blockExecutors[1].versionMap.View(edgeTxNum, state.NewNoopReader())
+	view := pe.blockExecutors[1].blockState.View(edgeTxNum, state.NewNoopReader())
 	acc, ok, _ := view.GetAccount(addr)
 	require.NoError(t, view.Err())
 	require.True(t, ok)
 	require.Equal(t, uint64(100), acc.Balance.Uint64(), "view at the step edge must not include the write at txNum 16")
-	acc, ok, _ = pe.blockExecutors[1].versionMap.View(edgeTxNum+1, state.NewNoopReader()).GetAccount(addr)
+	acc, ok, _ = pe.blockExecutors[1].blockState.View(edgeTxNum+1, state.NewNoopReader()).GetAccount(addr)
 	require.True(t, ok)
 	require.Equal(t, uint64(600), acc.Balance.Uint64(), "view past txNum 16 includes its write")
 }
@@ -2206,7 +2250,7 @@ func TestDispatchLimitBoundsEveryBlock(t *testing.T) {
 		{"access list", types.BlockAccessList{{Address: addr, BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(1)}}}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			be := &blockExecutor{versionMap: state.NewVersionMap(tc.bal), tasks: make([]*execTask, 100)}
+			be := &blockExecutor{blockState: state.NewBlockState(tc.bal), tasks: make([]*execTask, 100)}
 			be.committedFrontier.Store(-1)
 			require.Equal(t, dispatchWindow(4)-1, be.dispatchLimit(4))
 			be.committedFrontier.Store(90)

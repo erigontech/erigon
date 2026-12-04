@@ -17,43 +17,19 @@
 package execmoduletester
 
 import (
-	"math/big"
 	"testing"
 
-	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule"
-	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
-	"github.com/erigontech/erigon/execution/vm"
-	"github.com/erigontech/erigon/execution/vm/program"
 )
 
 func TestBlockWithUnresolvableCodeAdoptionIsBad(t *testing.T) {
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	config := chain.AllProtocolChanges.Copy()
-	config.BogotaTime = common.NewUint64(0)
-	template, adopter := common.Address{0xbb}, common.Address{0xa1}
-	m := New(t, WithKey(key), WithExperimentalBAL(), WithGenesisSpec(&types.Genesis{Config: config, Alloc: types.GenesisAlloc{
-		crypto.PubkeyToAddress(key.PublicKey): {Balance: big.NewInt(common.Ether)},
-		template:                              {Code: []byte{byte(vm.STOP)}, Nonce: 1},
-		adopter:                               {Code: program.New().Push(template).Op(vm.SETCODEFROM).Bytes(), Nonce: 1},
-	}}))
-	signer := *types.LatestSignerForChainID(config.ChainID)
-	gasPrice := uint256.NewInt(m.Genesis.BaseFee().Uint64() * 2)
-	pack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
-		txn, err := types.SignTx(types.NewTransaction(0, adopter, uint256.NewInt(0), 200_000, gasPrice, nil), signer, key)
-		require.NoError(t, err)
-		b.AddTx(txn)
-	})
-	require.NoError(t, err)
-
+	adopter := common.Address{0xa1}
+	m, pack := newAdoptionChain(t, []common.Address{adopter})
 	block := pack.Blocks[0]
 	list := block.BlockAccessList().Copy()
 	replaced := false
@@ -66,10 +42,7 @@ func TestBlockWithUnresolvableCodeAdoptionIsBad(t *testing.T) {
 		}
 	}
 	require.True(t, replaced)
-	raw, err := types.EncodeBlockAccessListBytes(list)
-	require.NoError(t, err)
-	sidecar, err := types.DecodeBlockAccessListSidecarForBlock(raw, block.GasLimit(), len(block.Transactions()))
-	require.NoError(t, err)
+	sidecar := types.NewBlockAccessListSidecar(list)
 	hash, err := sidecar.Hash()
 	require.NoError(t, err)
 	header := block.Header()

@@ -660,7 +660,7 @@ func testBogotaEvictsAdoptedSender(t *testing.T, action remoteproto.Action) {
 		hash := first.IDHash[:]
 		unknown, err := pool.FilterKnownIdHashes(tx, hash)
 		require.NoError(t, err)
-		require.Equal(t, Hashes(hash), unknown, "the pool should request the reannounced transaction")
+		require.Equal(t, Hashes(hash), unknown, "the pool should request the transaction when a peer announces it again")
 		known, err := pool.IdHashKnown(tx, hash)
 		require.NoError(t, err)
 		require.False(t, known, "the pool should accept the transaction body for validation")
@@ -3846,6 +3846,18 @@ func TestOnNewBlockKeepsOriginalWhenUnwoundReplacementRejected(t *testing.T) {
 	require.Equal(t, original.IDHash, kept.TxnSlot.IDHash)
 	pending, baseFee, queued := pool.CountContent()
 	require.Equal(t, 1, pending+baseFee+queued)
+}
+
+func TestRemoteBatchAboveAccountSlotsIsAccepted(t *testing.T) {
+	_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	pool.started.Store(true)
+	var txns []*TxnSlot
+	for nonce := range 2 * pool.cfg.AccountSlots {
+		txns = append(txns, newTestSenderTxnSlot(t, sender, nonce))
+	}
+	for i, reason := range submitRemoteTxns(t, pool, sender, txns...) {
+		require.Equal(t, txpoolcfg.Success, reason, "input %d", i)
+	}
 }
 
 func TestOnNewBlockKeepsUnwoundLocalTxnLocal(t *testing.T) {

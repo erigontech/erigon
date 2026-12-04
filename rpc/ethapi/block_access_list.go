@@ -105,7 +105,7 @@ func MarshalBlockAccessList(bal types.BlockAccessList) []*RPCAccountAccess {
 				Index: hexutil.Uint64(cc.Index),
 				Code:  cc.Bytecode,
 			}
-			if !cc.CodeHash.IsNil() {
+			if cc.IsAdoption() {
 				hash := cc.CodeHash.Value()
 				entry.CodeChanges[j].CodeHash = &hash
 			}

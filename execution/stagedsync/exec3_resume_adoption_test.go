@@ -88,12 +88,33 @@ func newAdoptionResumeFixture(t *testing.T) *resumeBALFixture {
 	return fx
 }
 
-func TestResumedBlockWithAdoptionsIsValid(t *testing.T) {
+func TestResumedBlockWithAdoptedCodeIsValid(t *testing.T) {
 	fx := newAdoptionResumeFixture(t)
 	for _, point := range []resumePoint{fromBlockStart, afterBlockInit, afterTx0, afterTx1, beforeBlockEnd} {
 		verdict, err := fx.exec(t, fx.block, point)
 		require.NoError(t, err, "resume point %d", point)
 		require.Nil(t, verdict, "resume point %d", point)
+	}
+}
+
+func TestUnresolvableAdoptionProducesBlockVerdict(t *testing.T) {
+	fx := newAdoptionResumeFixture(t)
+	list := fx.block.BlockAccessList().Copy()
+	for i := range list {
+		if changes := list[i].CodeChanges; len(changes) != 0 {
+			changes[0].CodeHash = accounts.InternCodeHash(common.Hash{1})
+			break
+		}
+	}
+	block := fx.withAccessList(t, list)
+	for _, point := range []resumePoint{fromBlockStart, afterTx0} {
+		verdict, err := fx.exec(t, block, point)
+		require.NoError(t, err, "resume point %d", point)
+		require.NotNil(t, verdict)
+		require.Equal(t, block.NumberU64(), verdict.Number)
+		require.Equal(t, block.Hash(), verdict.Hash)
+		require.ErrorIs(t, verdict, rules.ErrInvalidBlock)
+		require.ErrorIs(t, verdict, types.ErrInvalidBlockAccessList)
 	}
 }
 

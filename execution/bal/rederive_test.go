@@ -94,7 +94,6 @@ func rederiveCall(t *testing.T, code []byte, storageErr error, getHeader GetHead
 		storageErr: storageErr,
 	})
 	defer ibs.Close()
-	ibs.SetVersionMap(state.NewVersionMap(nil))
 
 	config := chain.TestChainBerlinConfig
 	header := &types.Header{Number: *uint256.NewInt(5), GasLimit: 10_000_000, Difficulty: *uint256.NewInt(1)}
@@ -181,9 +180,8 @@ func TestRederiveSystemCallBlockHash(t *testing.T) {
 				}, code: map[accounts.Address][]byte{
 					params.WithdrawalRequestAddress: emptyCode, params.ConsolidationRequestAddress: emptyCode, contract: code,
 				}}
-				ibs := state.New(reader)
+				ibs := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
 				defer ibs.Close()
-				ibs.SetVersionMap(state.NewVersionMap(nil))
 				ancestor := &types.Header{Number: *uint256.NewInt(1)}
 				parent := &types.Header{Number: *uint256.NewInt(2), ParentHash: ancestor.Hash()}
 				header := &types.Header{Number: *uint256.NewInt(3), ParentHash: parent.Hash(), GasLimit: 30_000_000, ParentBeaconBlockRoot: new(common.Hash)}

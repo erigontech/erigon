@@ -72,7 +72,7 @@ func ToWriteSetAfter(blockAccessList types.BlockAccessList, afterTxIndex int64, 
 		}
 		if code, ok := changedIn(accountChanges.CodeChanges, afterTxIndex, maxTxIndex); ok {
 			hash := code.CodeHash
-			if hash.IsNil() {
+			if !code.IsAdoption() {
 				c := accounts.NewCode(code.Bytecode)
 				hash = c.Hash
 				writes.SetCode(addr, &state.VersionedWrite[accounts.Code]{

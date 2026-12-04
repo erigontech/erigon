@@ -30,7 +30,7 @@ import (
 // EIP-161 verdict.
 type emptinessScenario struct {
 	name  string
-	steps func(t *testing.T, ibs *IntraBlockState, addr accounts.Address)
+	steps func(t *testing.T, ibs *TransactionState, addr accounts.Address)
 	want  bool
 }
 
@@ -70,19 +70,19 @@ func TestEmptyAccountLifecycle(t *testing.T) {
 	scenarios := []emptinessScenario{
 		{
 			name:  "untouched absent account is empty",
-			steps: func(*testing.T, *IntraBlockState, accounts.Address) {},
+			steps: func(*testing.T, *TransactionState, accounts.Address) {},
 			want:  true,
 		},
 		{
 			name: "materialized account with empty fields is empty",
-			steps: func(t *testing.T, ibs *IntraBlockState, addr accounts.Address) {
+			steps: func(t *testing.T, ibs *TransactionState, addr accounts.Address) {
 				require.NoError(t, ibs.CreateAccount(addr, false))
 			},
 			want: true,
 		},
 		{
 			name: "materialized account holding balance is not empty",
-			steps: func(t *testing.T, ibs *IntraBlockState, addr accounts.Address) {
+			steps: func(t *testing.T, ibs *TransactionState, addr accounts.Address) {
 				require.NoError(t, ibs.CreateAccount(addr, false))
 				require.NoError(t, ibs.SetBalance(addr, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
 			},
@@ -90,7 +90,7 @@ func TestEmptyAccountLifecycle(t *testing.T) {
 		},
 		{
 			name: "contract self-destructed in this tx is not empty",
-			steps: func(t *testing.T, ibs *IntraBlockState, addr accounts.Address) {
+			steps: func(t *testing.T, ibs *TransactionState, addr accounts.Address) {
 				require.NoError(t, ibs.CreateAccount(addr, true))
 				require.NoError(t, ibs.SetCode(addr, code, tracing.CodeChangeUnspecified))
 				_, err := ibs.Selfdestruct(addr, false)
@@ -100,7 +100,7 @@ func TestEmptyAccountLifecycle(t *testing.T) {
 		},
 		{
 			name: "self-destruct then recreate falls back to the recreated fields",
-			steps: func(t *testing.T, ibs *IntraBlockState, addr accounts.Address) {
+			steps: func(t *testing.T, ibs *TransactionState, addr accounts.Address) {
 				require.NoError(t, ibs.CreateAccount(addr, true))
 				require.NoError(t, ibs.SetCode(addr, code, tracing.CodeChangeUnspecified))
 				_, err := ibs.Selfdestruct(addr, false)
@@ -111,7 +111,7 @@ func TestEmptyAccountLifecycle(t *testing.T) {
 		},
 		{
 			name: "recreate then self-destruct again is not empty",
-			steps: func(t *testing.T, ibs *IntraBlockState, addr accounts.Address) {
+			steps: func(t *testing.T, ibs *TransactionState, addr accounts.Address) {
 				require.NoError(t, ibs.CreateAccount(addr, true))
 				require.NoError(t, ibs.SetCode(addr, code, tracing.CodeChangeUnspecified))
 				_, err := ibs.Selfdestruct(addr, false)
@@ -125,7 +125,7 @@ func TestEmptyAccountLifecycle(t *testing.T) {
 		},
 		{
 			name: "reverted recreate leaves the self-destruct standing",
-			steps: func(t *testing.T, ibs *IntraBlockState, addr accounts.Address) {
+			steps: func(t *testing.T, ibs *TransactionState, addr accounts.Address) {
 				require.NoError(t, ibs.CreateAccount(addr, true))
 				require.NoError(t, ibs.SetCode(addr, code, tracing.CodeChangeUnspecified))
 				_, err := ibs.Selfdestruct(addr, false)
@@ -139,7 +139,7 @@ func TestEmptyAccountLifecycle(t *testing.T) {
 		},
 		{
 			name: "reverted self-destruct leaves the account judged by its fields",
-			steps: func(t *testing.T, ibs *IntraBlockState, addr accounts.Address) {
+			steps: func(t *testing.T, ibs *TransactionState, addr accounts.Address) {
 				require.NoError(t, ibs.CreateAccount(addr, false))
 				snap := ibs.PushSnapshot()
 				_, err := ibs.Selfdestruct(addr, false)

@@ -158,6 +158,9 @@ message StateChange {
   Direction direction = 1;
   uint64 block_height = 2;
   types.H256 block_hash = 3;
+  // Apply entries in order. The same address can appear more than once.
+  // REMOVE invalidates the account and all code and storage cached for that
+  // address, including storage slots absent from this message.
   repeated AccountChange changes = 4;
   repeated bytes txs = 5;     // enable by withTransactions=true
   uint64 block_time = 6;

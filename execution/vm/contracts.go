@@ -35,6 +35,7 @@ import (
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fp"
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	"github.com/consensys/gnark-crypto/ecc/bn254"
+	bn254fr "github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	evmone "github.com/erigontech/evmone_precompiles"
 	"github.com/holiman/uint256"
 
@@ -71,7 +72,7 @@ type PrecompiledContract interface {
 // RunState receives Run's output and remaining gas. This step also runs on cache
 // hits; its result must not be cached because the state can change between calls.
 type StatefulPrecompiledContract interface {
-	RunState(ibs *state.IntraBlockState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error)
+	RunState(ibs *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error)
 }
 
 // PrecompiledContracts contains the precompiled contracts supported at the given fork.
@@ -285,7 +286,7 @@ func ActivePrecompiles(rules *chain.Rules) []accounts.Address {
 // then performs its optional state-dependent step. That step requires a non-nil ibs.
 // It returns the output, remaining gas, and any error. Paid charges are deducted
 // even on error; the caller burns any remaining execution gas on exceptional halt.
-func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, ibs *state.IntraBlockState, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
+func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, ibs *state.TransactionState, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	gasCost := p.RequiredGas(input)
 	if suppliedGas.Execution < gasCost {
 		return nil, suppliedGas, ErrOutOfGas
@@ -352,7 +353,7 @@ type ecrecoverAccountCode struct {
 	ecrecover
 }
 
-func (*ecrecoverAccountCode) RunState(ibs *state.IntraBlockState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
+func (*ecrecoverAccountCode) RunState(ibs *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	if len(output) == 0 {
 		return nil, gas, nil
 	}
@@ -365,7 +366,7 @@ func (*ecrecoverAccountCode) RunState(ibs *state.IntraBlockState, output []byte,
 	recordCodeAccess(ibs, signer, tracer)
 	code, err := ibs.GetCode(signer)
 	if err != nil {
-		return nil, remaining, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+		return nil, remaining, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
 	if _, delegated := types.ParseDelegation(code); len(code) != 0 && !delegated {
 		return nil, remaining, nil
@@ -373,7 +374,7 @@ func (*ecrecoverAccountCode) RunState(ibs *state.IntraBlockState, output []byte,
 	return output, remaining, nil
 }
 
-func codeAccessGas(ibs *state.IntraBlockState, address accounts.Address, tracer *tracing.Hooks) uint64 {
+func codeAccessGas(ibs *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) uint64 {
 	if tracer != nil && tracer.OnAccountAccess != nil {
 		tracer.OnAccountAccess(address)
 	}
@@ -384,7 +385,7 @@ func codeAccessGas(ibs *state.IntraBlockState, address accounts.Address, tracer 
 	return gasCost
 }
 
-func recordCodeAccess(ibs *state.IntraBlockState, address accounts.Address, tracer *tracing.Hooks) {
+func recordCodeAccess(ibs *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) {
 	// A frame revert restores the address's previous warmth. The paid read
 	// remains in the block access list.
 	ibs.AddAddressToAccessList(address)
@@ -609,6 +610,13 @@ var (
 	errModExpModulusLengthTooLarge  = errors.New("modulus length is too large")
 )
 
+// PLONK verifiers invert BN254 scalars with MODEXP: base^(p-2) mod p is the inverse of base
+// for a prime p, and 0 for base 0.
+var (
+	bn254FrModulus    = bn254fr.Modulus().Bytes()
+	bn254FrInverseExp = new(big.Int).Sub(bn254fr.Modulus(), big.NewInt(2)).Bytes()
+)
+
 func (c *bigModExp) Run(input []byte) ([]byte, error) {
 	// TODO: This can be done without any allocation.
 	header := getData(input, 0, 3*32)
@@ -663,6 +671,12 @@ func (c *bigModExp) Run(input []byte) ([]byte, error) {
 	case len(base) > 0 && !bitutil.TestBytes(base[:len(base)-1]) && base[len(base)-1] == 1:
 		// If base == 1 (and mod > 1), then the result is 1
 		result[modLen-1] = 1
+	case bytes.Equal(mod, bn254FrModulus) && bytes.Equal(exp, bn254FrInverseExp):
+		var inverse bn254fr.Element
+		inverse.SetBytes(base)
+		inverse.Inverse(&inverse)
+		out := inverse.Bytes()
+		copy(result, out[:])
 	case modLen > 32 && smallExp && (exp[len(exp)-1] <= 1 || modLen > 192):
 		// math/big computes exponent 1 as a single remainder, while evmone converts the base into
 		// Montgomery form. Above 1536-bit moduli, math/big is faster for the smallest exponents,

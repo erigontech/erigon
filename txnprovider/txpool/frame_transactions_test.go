@@ -2956,22 +2956,53 @@ func TestFramePoolProxyLimit(t *testing.T) {
 	proxy := gointerfaces.ConvertAddressToH160(common.Address{8})
 	backend := &frameValidationBackend{payer: common.Address{9}, balance: 1_000_000, valid: true, proxies: []*typesproto.H160{proxy}}
 	pool.ethBackend = backend
-	add := func(addr common.Address, tip, fee uint64) txpoolcfg.DiscardReason {
+	add := func(slot *TxnSlot) txpoolcfg.DiscardReason {
+		t.Helper()
+		addr := slot.Txn.(*types.FrameTransaction).SenderAddress
 		var txns TxnSlots
-		txns.Append(framePoolSlot(t, addr, tip, fee), addr[:], true)
+		txns.Append(slot, addr[:], true)
 		reasons, err := pool.AddLocalTxns(ctx, txns)
 		require.NoError(t, err)
 		return reasons[0]
 	}
-	require.Equal(t, txpoolcfg.Success, add(sender, 1, 2))
-	reason := add(common.Address{2}, 1, 2)
+	require.Equal(t, txpoolcfg.Success, add(framePoolSlot(t, sender, 1, 2)))
+	secondSender := common.Address{2}
+	retry := framePoolSlot(t, secondSender, 1, 2)
+	reason := add(retry)
+	require.Equal(t, txpoolcfg.FrameProxyLimit, reason)
 	require.Equal(t, "frame proxy transaction limit reached", reason.String())
-	require.True(t, refetchableDiscard(reason))
-	require.Equal(t, txpoolcfg.Success, add(sender, 2, 4))
+	require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
+		known, err := pool.IdHashKnown(tx, retry.IDHash[:])
+		require.NoError(t, err)
+		require.False(t, known, "peers must be able to announce the rejected frame again")
+		return nil
+	}))
+	require.Equal(t, txpoolcfg.Success, add(framePoolSlot(t, sender, 2, 4)))
 	backend.proxies = nil
-	require.Equal(t, txpoolcfg.Success, add(sender, 4, 8))
+	require.Equal(t, txpoolcfg.Success, add(framePoolSlot(t, sender, 4, 8)))
 	backend.proxies = []*typesproto.H160{proxy}
-	require.Equal(t, txpoolcfg.Success, add(common.Address{2}, 1, 2))
+	require.Equal(t, txpoolcfg.Success, add(retry))
+
+	// The block changes the second sender's validation path to a different proxy.
+	nextProxy := gointerfaces.ConvertAddressToH160(common.Address{7})
+	backend.proxies = []*typesproto.H160{nextProxy}
+	change := newBlockChangeForAccounts(common.Hash{1}, 0, secondSender)
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	require.Equal(t, PendingSubPool, pool.byHash[string(retry.IDHash[:])].currentSubPool)
+	require.Equal(t, txpoolcfg.FrameProxyLimit, add(framePoolSlot(t, common.Address{3}, 1, 2)))
+	backend.proxies = []*typesproto.H160{proxy}
+	occupant := framePoolSlot(t, common.Address{4}, 1, 2)
+	require.Equal(t, txpoolcfg.Success, add(occupant))
+
+	// Revalidation against a full proxy drops the moving frame and frees its previous slot.
+	change = newBlockChangeForAccounts(common.Hash{2}, 0, secondSender)
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	require.NotContains(t, pool.byHash, string(retry.IDHash[:]))
+	require.Contains(t, pool.byHash, string(occupant.IDHash[:]))
+	probe := framePoolSlot(t, common.Address{5}, 1, 2)
+	require.Equal(t, txpoolcfg.FrameProxyLimit, add(probe))
+	backend.proxies = []*typesproto.H160{nextProxy}
+	require.Equal(t, txpoolcfg.Success, add(probe))
 }
 
 func TestFramePoolPaymasterLimit(t *testing.T) {
@@ -3130,8 +3161,8 @@ func keyedFramePoolEnv(t *testing.T) (context.Context, *TxPool, common.Address) 
 	return ctx, pool, sender
 }
 
-// A sender that adopts regular code loses its signed transaction and keeps its frame transaction.
-func TestFramePoolSenderAdoptsRegularCode(t *testing.T) {
+// After adoption, the pool evicts the sender's ECDSA transaction and keeps its frame transaction.
+func TestFramePoolSenderAdoptsCode(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
 	ordinary := newTestTxnSlot(1, 0, 1, 2, 21_000)
@@ -3157,4 +3188,18 @@ func TestFramePoolSenderAdoptsRegularCode(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, txpoolcfg.InvalidSender, reason)
 	require.Contains(t, pool.byHash, string(frame.IDHash[:]))
+}
+
+func TestAddedBlobsOfKeyedFrame(t *testing.T) {
+	_, pool, sender := keyedFramePoolEnv(t)
+	frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1}).Txn.(*types.FrameTransaction)
+	keyed := framePoolSlotWithBlob(t, frame)
+	keyed.SenderID = 7
+	ordinary := makeBlobSlot(1, false)
+	ordinary.SenderID, ordinary.Nonce = keyed.SenderID, keyed.Nonce
+	require.EqualValues(t, 1, pool.addedBlobs(keyed))
+
+	pool.all.replaceOrInsert(newMetaTxn(keyed, false, 0), pool.logger)
+	require.Zero(t, pool.addedBlobs(keyed), "replaces the pooled keyed frame")
+	require.EqualValues(t, 2, pool.addedBlobs(&ordinary), "account nonces do not conflict with keyed ones")
 }

@@ -615,7 +615,7 @@ func (vm *VersionMap) WriteChanges(changes types.BlockAccessList) {
 		for _, codeChange := range accountChanges.CodeChanges {
 			v := Version{TxIndex: int(codeChange.Index) - 1}
 			hash := codeChange.CodeHash
-			if hash.IsNil() {
+			if !codeChange.IsAdoption() {
 				code := accounts.NewCode(codeChange.Bytecode)
 				vm.seedCodeBytes(addr, v, e, code)
 				hash = code.Hash
@@ -667,7 +667,7 @@ inlineSources:
 	for i := range vm.bal {
 		account := &vm.bal[i]
 		for _, change := range account.CodeChanges {
-			if !change.CodeHash.IsNil() || len(change.Bytecode) == 0 {
+			if change.IsAdoption() || len(change.Bytecode) == 0 {
 				continue
 			}
 			addr := accounts.InternAddress(account.Address)
@@ -693,7 +693,7 @@ inlineSources:
 		addr := accounts.InternAddress(vm.bal[i].Address)
 		acc, err := base.ReadAccountData(addr)
 		if err != nil {
-			return err
+			return fmt.Errorf("read pre-block account %s: %w", addr, err)
 		}
 		if acc == nil || acc.IsEmptyCodeHash() {
 			continue
@@ -701,9 +701,10 @@ inlineSources:
 		if ref := vm.adoptedCode[acc.CodeHash]; ref != nil && ref.code.IsEmpty() {
 			raw, err := base.ReadAccountCode(addr)
 			if err != nil {
-				return err
+				return fmt.Errorf("read pre-block code at %s: %w", addr, err)
 			}
-			code := accounts.NewCode(raw)
+			// The version map can outlive the transaction that owns the reader's bytes.
+			code := accounts.NewCode(bytes.Clone(raw))
 			if code.IsEmpty() || code.Hash != acc.CodeHash {
 				return fmt.Errorf("pre-block code does not match %s at %s", acc.CodeHash, addr)
 			}
@@ -717,7 +718,7 @@ inlineSources:
 	for i := range vm.bal {
 		account := &vm.bal[i]
 		for _, change := range account.CodeChanges {
-			if !change.CodeHash.IsNil() {
+			if change.IsAdoption() {
 				addr := accounts.InternAddress(account.Address)
 				vm.seedCodeBytes(addr, Version{TxIndex: int(change.Index) - 1}, vm.load(addr), vm.adoptedCode[change.CodeHash].code)
 			}
@@ -2093,7 +2094,7 @@ func (vm *VersionMap) resetToSeed(addr accounts.Address, path AccountPath, key a
 			return false
 		}
 		code := accounts.NewCode(c.Bytecode)
-		if !c.CodeHash.IsNil() {
+		if c.IsAdoption() {
 			code = vm.adoptedCode[c.CodeHash].code
 		}
 		switch path {
