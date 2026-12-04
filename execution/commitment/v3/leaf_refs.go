@@ -54,9 +54,13 @@ func ComputeLeafRefs(key, data []byte) (*commitment.LeafRefs, error) {
 	}
 	var path [64]byte
 	n := node{path: path[:depth], record: record, layout: l, plane: plane, childMask: l.child, leafMask: l.leaf, hashMask: l.child &^ l.leaf}
-	var encodings [16 * leafRefScratch]byte
+	var small [2 * leafRefScratch]byte
 	var msgs [16][]byte
-	enc, count := encodings[:0], 0
+	enc, count := small[:0], 0
+	if bits.OnesCount16(l.leaf) > 2 {
+		var encodings [16 * leafRefScratch]byte
+		enc = encodings[:0]
+	}
 	var mask uint16
 	for m := l.leaf; m != 0; m &= m - 1 {
 		nib := bits.TrailingZeros16(m)
