@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/erigontech/erigon/cl/merkle_tree"
@@ -188,7 +189,13 @@ func (arr *byteBasedUint64Slice) HashVectorSSZ() ([32]byte, error) {
 }
 
 func (arr *byteBasedUint64Slice) EncodeSSZ(buf []byte) ([]byte, error) {
-	return arr.list.encode(buf)[:len(buf)+arr.l*8], nil
+	start, full := len(buf), arr.l/4
+	buf = slices.Grow(buf, arr.l*8)[:start+arr.l*8]
+	arr.list.readInto(buf[start:start+full*32], 0)
+	if arr.l%4 > 0 {
+		copy(buf[start+full*32:], arr.list.elem(full))
+	}
+	return buf, nil
 }
 
 func (arr *byteBasedUint64Slice) DecodeSSZ(buf []byte, _ int) error {

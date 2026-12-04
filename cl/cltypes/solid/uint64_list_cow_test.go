@@ -17,6 +17,7 @@
 package solid
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math/rand"
@@ -73,6 +74,31 @@ func TestUint64ListBytesReturnsCopy(t *testing.T) {
 		raw := l.Bytes()
 		raw[0] = 9
 		require.Equal(t, uint64(1), l.Get(0))
+	}
+}
+
+func TestUint64SliceEncodeSSZKeepsSpareCapacity(t *testing.T) {
+	const sentinel = 0xAB
+	for _, n := range []int{0, 1, 2, 3, 4, 5, 255, 256, 257, 259} {
+		for _, prefix := range [][]byte{nil, {1, 2, 3}} {
+			t.Run(fmt.Sprintf("n=%d/prefix=%d", n, len(prefix)), func(t *testing.T) {
+				values := uint64TestValues(n)
+				arr := NewUint64Slice(uint64TestLimit)
+				for _, v := range values {
+					arr.Append(v)
+				}
+				backing := bytes.Repeat([]byte{sentinel}, len(prefix)+n*8+64)
+				buf := backing[:copy(backing, prefix)]
+
+				out, err := arr.EncodeSSZ(buf)
+
+				require.NoError(t, err)
+				require.Equal(t, append(append([]byte{}, prefix...), encodeUint64s(values)...), out)
+				for i := len(out); i < len(backing); i++ {
+					require.Equalf(t, byte(sentinel), backing[i], "byte %d past the encoding was overwritten", i)
+				}
+			})
+		}
 	}
 }
 
