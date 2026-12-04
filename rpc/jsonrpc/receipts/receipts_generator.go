@@ -44,7 +44,7 @@ import (
 type Generator struct {
 	stateCache      kvcache.Cache
 	receiptsCache   *lru.Cache[common.Hash, types.Receipts]
-	receiptCache    *cache.ByteLRU[*types.Receipt]  // keyed by txNum: avoids TxnByIdxInBlock (snapshot read) on cache hit
+	receiptCache    cache.ByteCache[*types.Receipt] // keyed by txNum: avoids TxnByIdxInBlock (snapshot read) on cache hit
 	frozenCanonical *lru.Cache[uint64, common.Hash] // a remote block reader asks the backend for each frozen height
 
 	// blockExecMutex ensuring that only 1 block with given hash

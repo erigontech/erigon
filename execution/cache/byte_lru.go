@@ -264,9 +264,17 @@ func (b *ByteLRU[V]) Close() {
 	b.ceiling.Store(0)
 }
 
+// ByteCache is a ByteLRU without the otter types. Use it for struct fields: every package
+// that reaches a *ByteLRU field compiles otter's generic code again.
+type ByteCache[V any] interface {
+	Get(key uint64) (V, bool)
+	Add(key uint64, value V) bool
+	Remove(key uint64)
+}
+
 // HashByteLRU is an unbudgeted ByteLRU keyed by a hash: the first 8 bytes pick the slot, Get compares the whole hash.
 type HashByteLRU[V any] struct {
-	c     *ByteLRU[hashEntry[V]]
+	c     ByteCache[hashEntry[V]]
 	weigh func(V) int64
 }
 
