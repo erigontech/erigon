@@ -206,6 +206,8 @@ func (s *witnessState) CreateContract(address accounts.Address) error {
 }
 
 // flush applies the buffered writes to the trie and returns its root.
+// Deletions come after every insertion: one that collapses a branch needs
+// its remaining child, which an insertion into the same branch may spare.
 func (s *witnessState) flush() (common.Hash, error) {
 	for addr := range s.created {
 		if acc := s.accounts[addr]; acc != nil {
@@ -215,14 +217,10 @@ func (s *witnessState) flush() (common.Hash, error) {
 		s.t.DeleteSubtree(addrHash[:])
 	}
 	for addr, acc := range s.accounts {
-		addrHash := crypto.Keccak256Hash(addr[:])
-		if acc == nil {
-			if err := s.delete(addrHash[:], false); err != nil {
-				return common.Hash{}, err
-			}
-			continue
+		if acc != nil {
+			addrHash := crypto.Keccak256Hash(addr[:])
+			s.t.UpdateAccount(addrHash[:], acc)
 		}
-		s.t.UpdateAccount(addrHash[:], acc)
 	}
 	for addr, slots := range s.storage {
 		acc := s.accounts[addr]
@@ -231,13 +229,15 @@ func (s *witnessState) flush() (common.Hash, error) {
 		}
 		addrHash := crypto.Keccak256Hash(addr[:])
 		for k, v := range slots {
-			key := dbutils.GenerateCompositeTrieKey(addrHash, crypto.Keccak256Hash(k[:]))
+			if !v.IsZero() {
+				s.t.Update(dbutils.GenerateCompositeTrieKey(addrHash, crypto.Keccak256Hash(k[:])), v.Bytes())
+			}
+		}
+		for k, v := range slots {
 			if v.IsZero() {
-				if err := s.delete(key, true); err != nil {
+				if err := s.delete(dbutils.GenerateCompositeTrieKey(addrHash, crypto.Keccak256Hash(k[:])), true); err != nil {
 					return common.Hash{}, err
 				}
-			} else {
-				s.t.Update(key, v.Bytes())
 			}
 		}
 		ok, root, err := s.t.DeepHash(addrHash[:])
@@ -249,6 +249,14 @@ func (s *witnessState) flush() (common.Hash, error) {
 		}
 		acc.Root = root
 		s.t.UpdateAccount(addrHash[:], acc)
+	}
+	for addr, acc := range s.accounts {
+		if acc == nil {
+			addrHash := crypto.Keccak256Hash(addr[:])
+			if err := s.delete(addrHash[:], false); err != nil {
+				return common.Hash{}, err
+			}
+		}
 	}
 	s.reset()
 	return s.t.Hash(), nil

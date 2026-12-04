@@ -139,3 +139,50 @@ func TestDeleteNeedsSibling(t *testing.T) {
 		}
 	})
 }
+
+// nibbles returns the first two nibbles of slot's key in alice's storage trie.
+func nibbles(slot common.Hash) (byte, byte) {
+	h := crypto.Keccak256Hash(slot[:])
+	return h[0] >> 4, h[0] & 0x0f
+}
+
+// writeSlot buffers value in alice's slot, as a transaction's end writes it.
+func writeSlot(t *testing.T, ws *witnessState, slot common.Hash, value uint64) {
+	t.Helper()
+	addr := accounts.InternAddress(alice)
+	acc, err := ws.ReadAccountData(addr)
+	require.NoError(t, err)
+	require.NoError(t, ws.UpdateAccountData(addr, nil, acc))
+	require.NoError(t, ws.WriteAccountStorage(addr, 0, accounts.InternKey(slot), uint256.Int{}, *uint256.NewInt(value)))
+}
+
+// TestFlushInsertsBeforeDeleting: a slot deleted beside a sibling the
+// witness holds by hash, while another is inserted into the same branch,
+// keeps the branch whatever order the writes come in.
+func TestFlushInsertsBeforeDeleting(t *testing.T) {
+	b, d, c := common.Hash{1}, common.Hash{}, common.Hash{}
+	bn, _ := nibbles(b)
+	for i := 2; i < 256; i++ {
+		if dn, _ := nibbles(common.Hash{byte(i)}); dn != bn {
+			d = common.Hash{byte(i)}
+			break
+		}
+	}
+	dn, _ := nibbles(d)
+	for i := 1; i < 256; i++ {
+		if cn, _ := nibbles(common.Hash{31: byte(i)}); cn != bn && cn != dn {
+			c = common.Hash{31: byte(i)}
+			break
+		}
+	}
+	tr := stateTrie([]common.Address{alice}, map[common.Address][]common.Hash{alice: {b, d}})
+	nodes := proofNodes(t, tr, true, slotKey(alice, b), slotKey(alice, c))
+	for range 50 {
+		ws, err := newWitnessState(nodes, nil, tr.Hash())
+		require.NoError(t, err)
+		writeSlot(t, ws, b, 0)
+		writeSlot(t, ws, c, 7)
+		_, err = ws.flush()
+		require.NoError(t, err)
+	}
+}
