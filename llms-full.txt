@@ -2492,7 +2492,7 @@ Options for configuring the [transaction pool](https://docs.erigon.tech/fundamen
 - `--txpool.blobpricebump value`: Sets the price bump percentage for replacing a type-3 blob transaction.
   - Default: `100`
 
-- `--txpool.accountslots value`: Sets the number of executable transaction slots per account.
+- `--txpool.accountslots value` sets the minimum number of executable slots guaranteed per account and the maximum number of pooled frame transactions per validation proxy (at least one).
   - Default: `16`
 
 - `--txpool.blobslots value`: Sets the maximum number of blobs per account.
@@ -4996,7 +4996,11 @@ On each of the other hosts, point the same flag at Erigon rather than at themsel
 
 ## Delegated (EIP-7702) senders
 
-An account with code — in practice one with an active EIP-7702 delegation — may have only one transaction in the pool, and it must use the account's current nonce. A further transaction, or one with a nonce gap, is rejected with `in-flight transaction limit reached for delegated account` or `gapped-nonce transaction from delegated account`. Replacing the pooled transaction at the same nonce is still allowed, subject to the usual price bump (`--txpool.pricebump`, and `--txpool.blobpricebump` for blob transactions). When an account becomes delegated, its pooled transactions are cut back to at most one on the next block. No flag changes the one-transaction limit.
+An account with an active EIP-7702 delegation may have only one ordinary transaction in the pool, and it must use the account's current nonce. A further transaction, or one with a nonce gap, is rejected with `in-flight transaction limit reached for delegated account` or `gapped-nonce transaction from delegated account`. Replacing the pooled transaction at the same nonce is still allowed, subject to the usual price bump (`--txpool.pricebump`, and `--txpool.blobpricebump` for blob transactions). When an account becomes delegated, its pooled ordinary transactions are cut back to at most one on the next block. No flag changes the one-transaction limit.
+
+An EIP-7702 delegation stores a marker pointing to code at another address. From Bogotá, a sender with contract bytecode installed at its own address can submit frame transactions. The pool rejects ordinary ECDSA transactions from that sender and removes any it already holds when it sees the code change.
+
+Frame validation can depend on a proxy whose code contains `DELEGATECALL` or `CALLCODE`. Erigon limits how many pooled frame transactions can depend on the same proxy across all senders. The limit is `--txpool.accountslots` (default 16), with a minimum of one. This is a pool admission rule.
 
 ## Flags explanation
 
@@ -5052,7 +5056,7 @@ Flags:
       --tls.cert string                    certificate for client side TLS handshake
       --tls.key string                     key file for client side TLS handshake
       --trace string                       Write execution trace to the given file
-      --txpool.accountslots uint           Minimum number of executable transaction slots guaranteed per account (default 16)
+      --txpool.accountslots uint           Minimum executable slots guaranteed per account. Also caps frame transactions per validation proxy (at least one) (default 16)
       --txpool.api.addr string             txpool service <host>:<port> (default "localhost:9094")
       --txpool.blobpricebump uint          Price bump percentage to replace an existing blob (type-3) transaction (default 100)
       --txpool.blobslots uint              Max allowed total number of blobs (within type-3 txs) per account (default 48)
@@ -5630,6 +5634,16 @@ An object mapping each requested address to an array of 32-byte values, in the s
 - A single call may request at most 1024 slots in total, counting all addresses together. Larger requests are rejected.
 - An empty `requests` object returns error code `-32602` with the message `empty request`.
 - When `blockNumber` is a block hash, the block must be canonical.
+
+### eth_getBlockAccessList
+
+`eth_getBlockAccessList` returns the accounts a block accessed and their state changes. From Bogotá, an entry in an account's `codeChanges` can refer to bytecode already present elsewhere. Check both fields to interpret the change.
+
+| Change | `code` | `codeHash` |
+| --- | --- | --- |
+| Install inline bytecode | The new bytecode | Omitted |
+| Adopt existing bytecode | `"0x"` | Hash of the adopted bytecode |
+| Clear code | `"0x"` | Omitted |
 
 ### eth_getWitness and eth_getTxWitness
 
@@ -8527,6 +8541,8 @@ A block production request (`GET /eth/v3/validator/blocks/{slot}` before the Glo
 | Not prepared | polled at about 1.3 s | polled at about 1 s |
 
 A prepared payload is usually ready at the first poll, so the response comes soon after it. A production that starts late, or whose forkchoice update to the execution layer is slow, gets up to 500 ms of build time counted from the end of that update, but polling still stops at the prepared limit, so a very late start gets less. A request that arrives after polling has stopped is polled once, right away. These are targets, not hard limits: polling does not interrupt a call already sent to the execution layer, so a slow execution layer can delay the response past them. The deadlines are shares of the slot (one third before Gloas, one quarter from Gloas), so on networks with shorter slots, such as Gnosis Chain and Chiado, all these times are shorter.
+
+Before Gloas, with an MEV relay configured (`--caplin.mev-relay-url`), Caplin asks the relay for a bid at the same time and waits at most 1 s for it. When a valid bid arrives that can be selected (a positive value and a non-zero builder boost factor), Caplin collects the local payload right away instead of waiting for the targets above, but not before the execution layer has had 500 ms to build it or the first poll in the table above is due, whichever comes first. The bid is then compared with this earlier, usually lower, local value, so a bid that would lose against a payload collected at the targets above can win, and a local payload that still wins has a lower value.
 
 Set the validator client's block production timeout well above these times, with headroom for a slow execution layer. A client that gives up earlier cancels the request and misses the proposal. Each production logs `BlockProduction: ForkChoiceUpdate&GetPayload took` with the time spent on the payload, and `BlockProduction: Block produced` when the block is ready. The metrics endpoint exposes `caplin_block_production_payload_collected_seconds{window=~"prepared|unprepared"}`, the time from the slot start until the payload was collected, and `caplin_block_production_payload_poll_failures_total{reason=~"busy|unknown_payload|canceled|other"}` for payload polls that failed.
 
