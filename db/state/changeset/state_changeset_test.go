@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/state/changeset"
@@ -285,6 +286,44 @@ func TestClearDomainDiffsKeepsFrozenStepsAndOtherDomains(t *testing.T) {
 	rows, err := tx.Count(kv.ChangeSets3)
 	require.NoError(t, err)
 	require.EqualValues(t, 4, rows, "one count and one chunk per block after clearing the large value")
+}
+
+func TestClearDomainDiffsWithLegacyChunkSize(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+	const block = 9
+	hash := common.Hash{9}
+	var original changeset.StateChangeSet
+	original.Diffs[kv.CodeDomain].DomainUpdate(make([]byte, 20), 0, make([]byte, 2500))
+	original.Diffs[kv.ReceiptDomain].DomainUpdate([]byte{1}, 0, []byte{1})
+
+	// An older writer could fit this entire changeset in one 4,064-byte chunk.
+	var chunk []byte
+	for i := range original.Diffs {
+		field := changeset.SerializeDiffSet(original.Diffs[i].GetDiffSet(), nil)
+		chunk = binary.BigEndian.AppendUint32(chunk, uint32(len(field)))
+		chunk = append(chunk, field...)
+	}
+	require.Greater(t, len(chunk), changeset.DiffChunkLen)
+	require.LessOrEqual(t, len(chunk), 4*1024-32)
+	key := dbutils.BlockBodyKey(block, hash)
+	require.NoError(t, tx.Put(kv.ChangeSets3, key, dbutils.EncodeBlockNumber(1)))
+	require.NoError(t, tx.Put(kv.ChangeSets3, binary.BigEndian.AppendUint64(key, 0), chunk))
+
+	before, found, err := changeset.ReadDiffSet(tx, block, hash)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, original.Diffs[kv.ReceiptDomain].GetDiffSet(), before[kv.ReceiptDomain])
+	require.NoError(t, changeset.ClearDomainDiffs(t.Context(), tx, map[kv.Domain]kv.Step{kv.ReceiptDomain: 1}))
+	count, err := tx.GetOne(kv.ChangeSets3, key)
+	require.NoError(t, err)
+	require.Equal(t, dbutils.EncodeBlockNumber(1), count, "an unchanged changeset keeps its stored chunks")
+
+	require.NoError(t, changeset.ClearDomainDiffs(t.Context(), tx, map[kv.Domain]kv.Step{kv.ReceiptDomain: 0}))
+	after, found, err := changeset.ReadDiffSet(tx, block, hash)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Empty(t, after[kv.ReceiptDomain])
+	require.Equal(t, original.Diffs[kv.CodeDomain].GetDiffSet(), after[kv.CodeDomain])
 }
 
 func TestReadDiffSetHashesSkipsChunksWithoutCountKey(t *testing.T) {
