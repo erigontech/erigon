@@ -564,14 +564,23 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	}
 
 	if version >= clparams.DenebVersion {
-		if blobErr := misc.ValidatePayloadBlobs(e.config, header.Time, req.BlobGasUsed.Uint64(), expectedBlobHashes, transactions); blobErr != nil {
-			if misc.IsBlobHashError(blobErr) {
-				return invalidPayloadStatus(blobErr), nil
+		hashErr, blockErr := misc.ValidatePayloadBlobs(e.config, header.Time, req.BlobGasUsed.Uint64(), expectedBlobHashes, transactions)
+		if blockErr != nil {
+			var ancestor engine_block_downloader.ValidAncestor
+			var lookupErr error
+			if hashErr == nil {
+				entry, _ := e.blockDownloader.BadHeader(blockHash)
+				ancestor, lookupErr = e.blockDownloader.ValidAncestorForBadPayload(ctx, entry, req.ParentHash)
 			}
-			entry, _ := e.blockDownloader.BadHeader(blockHash)
-			ancestor, lookupErr := e.blockDownloader.ValidAncestorForBadPayload(ctx, entry, req.ParentHash)
 			purgeErr := e.chainRW.PurgeBadBlock(ctx, blockHash, header.Number.Uint64())
-			return e.recordBadBlock(blockHash, req.ParentHash, blobErr.Error(), ancestor, errors.Join(lookupErr, purgeErr))
+			// Forkchoice needs the block error even when newPayload must return the hash error.
+			status, err := e.recordBadBlock(blockHash, req.ParentHash, blockErr.Error(), ancestor, errors.Join(lookupErr, purgeErr))
+			if err != nil || hashErr == nil {
+				return status, err
+			}
+		}
+		if hashErr != nil {
+			return invalidPayloadStatus(hashErr), nil
 		}
 	}
 

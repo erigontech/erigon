@@ -374,6 +374,17 @@ func TestDirectNewPayloadAcceptsMatchingBlobHashes(t *testing.T) {
 	require.Len(t, module.inserted, 1)
 }
 
+func TestDirectNewPayloadPurgesBlockWithInvalidBlobHashVersion(t *testing.T) {
+	client, module := newDirectClientForNewPayload(t)
+	hashes := []common.Hash{{0x02}}
+	payload := gloasPayloadWithBlobTx(t, hashes...)
+
+	status, err := client.NewPayload(t.Context(), payload, &common.Hash{}, hashes, nil)
+	require.EqualValues(t, PayloadStatusInvalidated, status)
+	require.ErrorIs(t, err, misc.ErrInvalidVersionedHash)
+	require.Equal(t, []common.Hash{payload.BlockHash}, module.purged)
+}
+
 func TestDirectNewPayloadRejectsIncorrectBlobGasUsed(t *testing.T) {
 	hashes := []common.Hash{{0x01}}
 	posParent := &types.Header{}

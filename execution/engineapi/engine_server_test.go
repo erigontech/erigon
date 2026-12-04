@@ -515,6 +515,9 @@ func TestNewPayloadOverBlobLimit(t *testing.T) {
 			require.Equal(t, engine_types.InvalidStatus, status.Status)
 			require.Equal(t, tc.wantLatestValidHash, status.LatestValidHash)
 			require.EqualError(t, status.ValidationError.Error(), tc.wantError.Error())
+			entry, bad := srv.blockDownloader.BadHeader(block.Hash())
+			require.True(t, bad)
+			require.Equal(t, misc.ErrMaxBlobGasUsed.Error(), entry.ValidationErr)
 		})
 	}
 }
@@ -536,6 +539,18 @@ func TestNewPayloadBlobGasRejectionRetriesStorageErrors(t *testing.T) {
 		require.Equal(t, header.ParentHash, hash)
 		return false, lookupErr
 	}}
+	t.Run("a hash mismatch needs no ancestor lookup", func(t *testing.T) {
+		srv := newBlobValidationTestServer(t, prePragueChainConfig(), stub)
+		status, err := srv.NewPayloadV3(t.Context(), payload, []common.Hash{{0x01}}, header.ParentBeaconBlockRoot)
+		require.NoError(t, err)
+		require.Equal(t, engine_types.InvalidStatus, status.Status)
+		require.EqualError(t, status.ValidationError.Error(), misc.ErrMismatchBlobHashes.Error())
+		require.Nil(t, status.LatestValidHash)
+		entry, bad := srv.blockDownloader.BadHeader(payload.BlockHash)
+		require.True(t, bad)
+		require.Contains(t, entry.ValidationErr, "blobGasUsed")
+	})
+
 	srv := newBlobValidationTestServer(t, prePragueChainConfig(), stub)
 
 	status, err := srv.NewPayloadV3(t.Context(), payload, []common.Hash{}, header.ParentBeaconBlockRoot)
@@ -733,6 +748,33 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 		v1, v2 := bodiesServedByHash(t, srv, valid.Hash())
 		require.Equal(t, []bool{true}, v1, "V1")
 		require.Equal(t, []bool{true}, v2, "V2")
+	})
+
+	t.Run("invalid versioned hash and incorrect blob gas remove the stored body", func(t *testing.T) {
+		hashes := []common.Hash{{0x02}}
+		blobTx := &types.BlobTx{
+			DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{GasLimit: 21_000, To: &common.Address{1}}},
+			BlobVersionedHashes:   hashes,
+		}
+		block := types.NewBlock(valid.HeaderNoCopy(), types.Transactions{blobTx}, nil, nil, valid.Withdrawals(), nil)
+		require.NotEqual(t, blobTx.GetBlobGas(), *block.HeaderNoCopy().BlobGasUsed)
+		require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error { return rawdb.WriteBlock(tx, block) }))
+
+		status := submit(t, block, hashes)
+		require.Equal(t, engine_types.InvalidStatus, status.Status)
+		require.EqualError(t, status.ValidationError.Error(), misc.ErrInvalidVersionedHash.Error())
+		require.Nil(t, status.LatestValidHash)
+
+		fresh := newEngineServerWithReorgDepth(t, m, m.ExecModule, 2)
+		v1, v2 := bodiesServedByHash(t, fresh, block.Hash())
+		require.Equal(t, []bool{false}, v1, "V1 with a fresh bad-block cache")
+		require.Equal(t, []bool{false}, v2, "V2 with a fresh bad-block cache")
+
+		resp, err := srv.ForkchoiceUpdatedV3(t.Context(), &engine_types.ForkChoiceState{HeadHash: block.Hash()}, nil)
+		require.NoError(t, err)
+		require.Equal(t, engine_types.InvalidStatus, resp.PayloadStatus.Status)
+		require.Equal(t, new(common.Hash), resp.PayloadStatus.LatestValidHash)
+		require.Nil(t, submit(t, block, hashes).LatestValidHash, "a cached ancestor cannot override the hash error")
 	})
 
 	t.Run("blob-gas mismatch removes the stored block", func(t *testing.T) {

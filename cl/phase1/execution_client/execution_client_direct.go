@@ -94,18 +94,21 @@ func (cc *ExecutionClientDirect) NewPayload(
 		if versionedHashes == nil {
 			return PayloadStatusNone, misc.ErrNilBlobHashes
 		}
-		if err := misc.ValidatePayloadBlobs(cc.chainRW.Config(), payload.Time, payload.BlobGasUsed, versionedHashes, txs); err != nil {
-			if misc.IsBlobHashError(err) {
-				return PayloadStatusInvalidated, err
-			}
+		hashErr, blockErr := misc.ValidatePayloadBlobs(cc.chainRW.Config(), payload.Time, payload.BlobGasUsed, versionedHashes, txs)
+		if blockErr != nil {
 			if purgeErr := cc.chainRW.PurgeBadBlock(ctx, payload.BlockHash, payload.BlockNumber); purgeErr != nil {
 				return PayloadStatusNone, purgeErr
 			}
+		}
+		if hashErr != nil {
+			return PayloadStatusInvalidated, hashErr
+		}
+		if blockErr != nil {
 			latestValidHash, lookupErr := cc.chainRW.KnownValidHash(ctx, payload.ParentHash)
 			if lookupErr != nil {
 				return PayloadStatusNone, lookupErr
 			}
-			return PayloadStatusInvalidated, invalidPayloadError(payload.Version(), latestValidHash, err)
+			return PayloadStatusInvalidated, invalidPayloadError(payload.Version(), latestValidHash, blockErr)
 		}
 	}
 
