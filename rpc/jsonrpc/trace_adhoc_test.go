@@ -3842,3 +3842,53 @@ func TestTraceCallConfigRejectsMalformedAddressKey(t *testing.T) {
 		require.Error(t, json.Unmarshal([]byte(in), &c), "trace_call accepts %s", in)
 	}
 }
+
+func TestTraceCallConfigUnknownAccountFieldSameInBothForms(t *testing.T) {
+	const account = `{"0x00000000000000000000000000000000cafe0001":{"balance":"0x1","foo":1}}`
+	var positional, wrapped TraceCallConfig
+	errPositional := json.Unmarshal([]byte(account), &positional)
+	errWrapped := json.Unmarshal([]byte(`{"stateOverrides":`+account+`}`), &wrapped)
+	require.Equal(t, errPositional == nil, errWrapped == nil,
+		"positional map err=%v, wrapper err=%v", errPositional, errWrapped)
+}
+
+func TestTraceCallUnknownBlockOverrideFieldSameInBothForms(t *testing.T) {
+	m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
+	server := rpc.NewServer(50, false, false, true, log.New(), 100)
+	require.NoError(t, server.RegisterName("trace", newTraceApiForTest(m)))
+	client := rpc.DialInProc(server, log.New())
+	t.Cleanup(func() { client.Close(); server.Stop() })
+
+	call := map[string]any{"from": bankAddr.Hex(), "to": bankAddr.Hex(), "gas": "0x10000"}
+	blockOverrides := map[string]any{"number": "0x3e7", "foo": 1}
+	traceTypes := []string{TraceTypeTrace}
+
+	var result TraceCallResult
+	errPositional := client.CallContext(t.Context(), &result, "trace_call", call, traceTypes, "latest", nil, blockOverrides)
+	errWrapped := client.CallContext(t.Context(), &result, "trace_call", call, traceTypes, "latest", map[string]any{"blockOverrides": blockOverrides})
+	require.Equal(t, errPositional == nil, errWrapped == nil,
+		"positional block overrides err=%v, wrapper err=%v", errPositional, errWrapped)
+}
+
+func TestTraceCallConfigRejectsCaseVariantDuplicateKeys(t *testing.T) {
+	const in = `{"stateOverrides":{"0x00000000000000000000000000000000cafe0001":{"balance":"0x1"}},` +
+		`"StateOverrides":{"0x00000000000000000000000000000000cafe0001":{"balance":"0x2"}}}`
+	var c TraceCallConfig
+	require.Error(t, json.Unmarshal([]byte(in), &c), "two keys name the same member; one is silently dropped")
+}
+
+func TestTraceCallConfigAcceptsEmbeddedLogConfigMembers(t *testing.T) {
+	var c TraceCallConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"disableStorage":true,"enableMemory":true}`), &c))
+	require.NotNil(t, c.LogConfig)
+	require.True(t, c.DisableStorage)
+	require.True(t, c.EnableMemory)
+}
+
+func TestTraceCallConfigUnknownMemberErrorIsBounded(t *testing.T) {
+	in := `{"` + strings.Repeat("a", 1<<20) + `":1}`
+	var c TraceCallConfig
+	err := json.Unmarshal([]byte(in), &c)
+	require.Error(t, err)
+	require.Less(t, len(err.Error()), 256)
+}

@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/holiman/uint256"
@@ -112,9 +113,18 @@ func (c *TraceCallConfig) UnmarshalJSON(data []byte) error {
 	}
 	switch addresses {
 	case 0:
-		dec := json.NewDecoder(bytes.NewReader(data))
-		dec.DisallowUnknownFields()
-		return dec.Decode((*config.TraceConfig)(c))
+		if err := checkOverrideKeys(data, reflect.TypeFor[config.TraceConfig](), "trace settings"); err != nil {
+			return err
+		}
+		dec := struct {
+			*config.TraceConfig
+			BlockOverrides *checkedBlockOverrides
+		}{TraceConfig: (*config.TraceConfig)(c)}
+		if err := json.Unmarshal(data, &dec); err != nil {
+			return err
+		}
+		c.BlockOverrides = (*ethapi.BlockOverrides)(dec.BlockOverrides)
+		return nil
 	case len(members):
 		var overrides ethapi.StateOverrides
 		if err := json.Unmarshal(data, &overrides); err != nil {
@@ -1323,8 +1333,8 @@ func (api *TraceAPIImpl) ReplayBlockTransactions(ctx context.Context, blockNrOrH
 }
 
 // Call implements trace_call.
-func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTypes []string, blockNrOrHash *rpc.BlockNumberOrHash, callConfig *TraceCallConfig, blockOverrides *ethapi.BlockOverrides) (_ *TraceCallResult, err error) {
-	traceConfig, err := callConfig.withBlockOverrides(blockOverrides)
+func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTypes []string, blockNrOrHash *rpc.BlockNumberOrHash, callConfig *TraceCallConfig, blockOverrides *checkedBlockOverrides) (_ *TraceCallResult, err error) {
+	traceConfig, err := callConfig.withBlockOverrides((*ethapi.BlockOverrides)(blockOverrides))
 	if err != nil {
 		return nil, err
 	}
@@ -1487,8 +1497,8 @@ func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTyp
 }
 
 // CallMany implements trace_callMany.
-func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, parentNrOrHash *rpc.BlockNumberOrHash, callConfig *TraceCallConfig, blockOverrides *ethapi.BlockOverrides) (_ []*TraceCallResult, err error) {
-	traceConfig, err := callConfig.withBlockOverrides(blockOverrides)
+func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, parentNrOrHash *rpc.BlockNumberOrHash, callConfig *TraceCallConfig, blockOverrides *checkedBlockOverrides) (_ []*TraceCallResult, err error) {
+	traceConfig, err := callConfig.withBlockOverrides((*ethapi.BlockOverrides)(blockOverrides))
 	if err != nil {
 		return nil, err
 	}

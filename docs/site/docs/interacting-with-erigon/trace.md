@@ -81,7 +81,7 @@ Besides the parameters described for each method, Erigon accepts optional traili
 | `trace_get` | 3. trace settings |
 | `trace_filter` | 2. trace settings |
 
-The trace settings object accepts the following members. Member names are matched case-insensitively, and unknown members are ignored.
+The trace settings object accepts the following members. Member names are matched case-insensitively. In `trace_call` and `trace_callMany`, a member the trace settings do not define, two names for the same member, or an unknown `blockOverrides` member returns `-32602`; the other methods ignore unknown members.
 
 | Member | Type | Accepted by | Description |
 | --- | --- | --- | --- |
@@ -94,7 +94,7 @@ The trace settings object accepts the following members. Member names are matche
 Members of the object used by the `debug_trace*` methods, such as `timeout` or `noRefunds`, are accepted and ignored.
 
 :::warning
-`trace_call` and `trace_callMany` take state overrides in two forms: wrapped in the trace settings object, `{"stateOverrides": {"0x…": {"balance": "0x…"}}}`, or as an address-keyed map passed directly as the fourth parameter of `trace_call` (the third of `trace_callMany`). An object that mixes account addresses with settings members, or that has a member the trace settings do not define, is rejected with `-32602`. Block overrides are taken in the same two forms: as `blockOverrides` in the trace settings, or as the next positional parameter (the fifth of `trace_call`, the fourth of `trace_callMany`); setting both returns `-32602`. The replay, block and filter methods accept `stateOverrides` without applying it.
+`trace_call` and `trace_callMany` take state overrides in two forms: wrapped in the trace settings object, `{"stateOverrides": {"0x…": {"balance": "0x…"}}}`, or as an address-keyed map passed directly as the fourth parameter of `trace_call` (the third of `trace_callMany`). An object that mixes account addresses with settings members is rejected with `-32602`. Block overrides are taken in the same two forms: as `blockOverrides` in the trace settings, or as the next positional parameter (the fifth of `trace_call`, the fourth of `trace_callMany`); setting both returns `-32602`. The replay, block and filter methods accept `stateOverrides` without applying it.
 :::
 
 ## Precompile frames
@@ -161,7 +161,7 @@ A failure inside the EVM, such as a revert or an out-of-gas halt, is reported in
 
 | Code | Cause |
 | --- | --- |
-| `-32602` | Invalid parameters: a malformed value, a missing required parameter or too many parameters; an unknown trace type; the `pending` block tag; `data` and `input` both set and different; a `chainId` that does not match the chain; `maxPriorityFeePerGas` above `maxFeePerGas`; an empty `blobVersionedHashes` list, or `maxFeePerBlobGas` without `blobVersionedHashes`, in `trace_call` and `trace_callMany`; an integer element in a `trace_get` path; a malformed raw transaction; the `trace_filter` errors listed under [trace\_filter](#trace_filter). |
+| `-32602` | Invalid parameters: a malformed value, a missing required parameter or too many parameters; an unknown trace type; the `pending` block tag; `data` and `input` both set and different; a `chainId` that does not match the chain; `maxPriorityFeePerGas` above `maxFeePerGas`; an empty `blobVersionedHashes` list, or `maxFeePerBlobGas` without `blobVersionedHashes`, in `trace_call` and `trace_callMany`; an integer element in a `trace_get` path; a malformed raw transaction; an unsupported or unknown `blockOverrides` member; the `trace_filter` errors listed under [trace\_filter](#trace_filter). |
 | `-32001` | The selected block is unknown: a block number above the head, a hash the node does not know, or a `safe` or `finalized` tag that cannot be resolved. Also a known hash that is not canonical, in `trace_replayBlockTransactions` and with `requireCanonical: true` in `trace_call` and `trace_callMany`. |
 | `4444` | History outside the retention window, with the message `Pruned history unavailable: old data not available due to pruning: … available from block N`. Also, in `trace_call` and `trace_callMany`, a known hash that is not canonical, without `requireCanonical`: the node keeps state only for canonical blocks. |
 | `-38012` | `trace_call`, `trace_callMany`: the fee cap or gas price is below the block base fee. |
@@ -169,7 +169,7 @@ A failure inside the EVM, such as a revert or an out-of-gas halt, is reported in
 | `-38014` | `trace_call`, `trace_callMany`: the sender cannot pay for the gas and the value. |
 | `-38025` | `trace_call`, `trace_callMany`: the init code is larger than the limit. |
 | `-38026` | `trace_rawTransaction`: the gas limit, or the size of the authorization list, exceeds `--rpc.gascap`. |
-| `-32000` | Any other error, with a descriptive message. This includes: the validation errors of `trace_rawTransaction` (`nonce too low`, `nonce too high`, `insufficient funds …`, fee errors, a transaction signed for another chain); validation errors of a call object without a dedicated code (for example `gasPrice` together with `maxFeePerGas`, an empty `authorizationList`, a feature not active at the selected block); a malformed `trace_callMany` item; an unsupported `blockOverrides` member; the `tracer` member; a timeout. |
+| `-32000` | Any other error, with a descriptive message. This includes: the validation errors of `trace_rawTransaction` (`nonce too low`, `nonce too high`, `insufficient funds …`, fee errors, a transaction signed for another chain); validation errors of a call object without a dedicated code (for example `gasPrice` together with `maxFeePerGas`, an empty `authorizationList`, a feature not active at the selected block); a malformed `trace_callMany` item; the `tracer` member; a timeout. |
 
 ## Configuration flags
 
