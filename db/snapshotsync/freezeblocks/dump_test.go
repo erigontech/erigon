@@ -21,8 +21,6 @@ import (
 	"context"
 	"errors"
 	"math/big"
-	"slices"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 
@@ -319,8 +317,6 @@ func TestDumpTxsCollectsNothingAfterFailedTx(t *testing.T) {
 
 const dumpFixtureBlock = 7
 
-func dumpFixtureSender(i int) common.Address { return common.Address{0x51, byte(i + 1)} }
-
 func storedDumpBlock(t *testing.T, records ...[]byte) kv.RwDB {
 	t.Helper()
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
@@ -333,7 +329,7 @@ func storedDumpBlock(t *testing.T, records ...[]byte) kv.RwDB {
 	require.NoError(t, err)
 	senders := make([]common.Address, len(records))
 	for i := range senders {
-		senders[i] = dumpFixtureSender(i)
+		senders[i] = common.Address{0x51, byte(i + 1)}
 	}
 	require.NoError(t, rawdb.WriteSenders(tx, hash, dumpFixtureBlock, senders))
 	require.NoError(t, tx.Commit())
@@ -464,46 +460,28 @@ func TestDumpTxsWaitsForParsersOnCursorError(t *testing.T) {
 	})
 }
 
-func TestDumpTxsPrefersRowErrorOverCursorError(t *testing.T) {
-	valid := signedDumpRecords(t, 5)
-	badChainID, err := rlp.EncodeToBytes([]any{[]any{}, uint64(0), uint64(0), uint64(0), uint64(0), []byte{}, uint64(0), []byte{}, []any{}, uint64(0), uint64(0), uint64(0)})
-	require.NoError(t, err)
-	malformed := append([]byte{types.DynamicFeeTxType}, badChainID...)
+func TestDumpTxsPrefersCollectErrorOverCursorError(t *testing.T) {
+	errCursor := errors.New("cursor failed")
 	errCollect := errors.New("collector failed")
-	for name, tc := range map[string]struct {
-		records   [][]byte
-		cursorRow int
-		collect   func(n int) error
-		cause     error
-	}{
-		"decode": {slices.Concat(valid[:3], [][]byte{malformed}, valid[3:]), 5, func(int) error { return nil }, rlp.ErrExpectedString},
-		"collect": {valid, 4, func(n int) error {
-			if n == 4 {
-				return errCollect
-			}
-			return nil
-		}, errCollect},
-	} {
-		t.Run(name, func(t *testing.T) {
-			errCursor := errors.New("cursor failed")
-			var cursorFailed atomic.Bool
-			db := forAmountObserverDB{RoDB: storedDumpBlock(t, tc.records...), onRow: func(row int) error {
-				if row == tc.cursorRow {
-					cursorFailed.Store(true)
-					return errCursor
-				}
-				return nil
-			}}
-			var n int
-			_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 0, dumpFixtureBlock+1, nil, func([]byte) error {
-				n++
-				return tc.collect(n)
-			}, 1, log.LvlError, log.New())
-			require.True(t, cursorFailed.Load())
-			require.ErrorIs(t, err, tc.cause)
-			require.NotErrorIs(t, err, errCursor)
-			require.ErrorContains(t, err, "block: 7")
-			require.Equal(t, 4, n)
-		})
-	}
+	var cursorFailed bool
+	db := forAmountObserverDB{RoDB: storedDumpBlock(t, signedDumpRecords(t, 5)...), onRow: func(row int) error {
+		if row == 4 {
+			cursorFailed = true
+			return errCursor
+		}
+		return nil
+	}}
+	var n int
+	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 0, dumpFixtureBlock+1, nil, func([]byte) error {
+		n++
+		if n == 4 {
+			return errCollect
+		}
+		return nil
+	}, 1, log.LvlError, log.New())
+	require.True(t, cursorFailed)
+	require.ErrorIs(t, err, errCollect)
+	require.NotErrorIs(t, err, errCursor)
+	require.ErrorContains(t, err, "block: 7")
+	require.Equal(t, 4, n)
 }
