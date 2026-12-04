@@ -427,20 +427,28 @@ func startNextGloasBlock(ctx context.Context, cfg *Cfg, headSlot uint64, headRoo
 	if cfg.executionClient == nil {
 		return nil
 	}
+	parent, attrs := gloasStartAttrs(cfg, headSlot, headRoot, s)
+	return deliverStart(ctx, cfg, parent, attrs)
+}
+
+func gloasStartAttrs(cfg *Cfg, headSlot uint64, headRoot common.Hash, s *state.CachingBeaconState) (common.Hash, *engine_types.PayloadAttributes) {
 	parent := s.LatestExecutionPayloadHeader().BlockHash
 	if s.Version().AfterOrEqual(clparams.GloasVersion) {
 		parent = s.GetLatestExecutionPayloadBid().BlockHash
 	}
 	nextSlot := headSlot + 1
 	slotNumber := hexutil.Uint64(nextSlot)
-	payloadAttributes := engine_types.PayloadAttributes{
+	return parent, &engine_types.PayloadAttributes{
 		Timestamp:             hexutil.Uint64(state.ComputeTimestampAtSlot(s, nextSlot)),
 		PrevRandao:            s.GetRandaoMixes(cfg.ethClock.GetEpochAtSlot(headSlot)),
 		SuggestedFeeRecipient: cfg.caplinConfig.SuggestedFeeRecipient,
 		ParentBeaconBlockRoot: &headRoot,
 		SlotNumber:            &slotNumber,
 	}
-	if err := cfg.executionClient.NewPayloadAttrs(ctx, parent, &payloadAttributes); err != nil {
+}
+
+func deliverStart(ctx context.Context, cfg *Cfg, parent common.Hash, attrs *engine_types.PayloadAttributes) error {
+	if err := cfg.executionClient.NewPayloadAttrs(ctx, parent, attrs); err != nil {
 		log.Warn("failed to deliver payload attributes to execution", "err", err)
 		return fmt.Errorf("%w: %w", errAttrsDelivery, err)
 	}
@@ -610,37 +618,39 @@ func postForkchoiceOperations(ctx context.Context, tx kv.RwTx, logger log.Logger
 			}
 		}
 		if cfg.lastAttrsHeadRoot != headRoot {
-			switch err := emitNextPaylodAttributesEvent(ctx, cfg, headSlot, headRoot, headState); {
-			case err == nil:
-				cfg.lastAttrsHeadRoot = headRoot
-			case errors.Is(err, errAttrsDelivery) && isInProcessExecution(cfg):
-				return fmt.Errorf("in-process %w", err)
-			default:
-				logger.Warn("payload attributes not emitted for this head, will retry", "headSlot", headSlot, "err", err)
+			if err := recordAttrsDelivery(logger, cfg, headSlot, headRoot, emitNextPaylodAttributesEvent(ctx, cfg, headSlot, headRoot, headState)); err != nil {
+				return err
 			}
 		}
 
 		if _, err = cfg.attestationDataProducer.ProduceAndCacheAttestationData(headState, headRoot, headState.Slot()); err != nil {
 			logger.Warn("failed to produce and cache attestation data", "err", err)
 		}
-	} else if _, cached := cfg.attestationDataProducer.CachedAttestationData(headRoot, headSlot); !cached {
-		warmHead := func(headState *state.CachingBeaconState) error {
-			_, err := cfg.attestationDataProducer.ProduceAndCacheAttestationData(headState, headRoot, headSlot)
-			return err
-		}
-		headChanged := false
-		err := cfg.syncedData.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, root common.Hash, slot uint64) error {
-			headChanged = root != headRoot || slot != headSlot
-			if headChanged {
-				return nil
+	} else {
+		if cfg.lastAttrsHeadRoot != headRoot {
+			if err := recordAttrsDelivery(logger, cfg, headSlot, headRoot, startNextGloasBlockFromPublishedHead(ctx, cfg, headSlot, headRoot)); err != nil {
+				return err
 			}
-			return warmHead(headState)
-		})
-		if err == nil && headChanged {
-			err = cfg.forkChoice.ViewStateAtBlockRoot(headRoot, warmHead)
 		}
-		if err != nil {
-			logger.Warn("failed to produce and cache attestation data", "err", err)
+		if _, cached := cfg.attestationDataProducer.CachedAttestationData(headRoot, headSlot); !cached {
+			warmHead := func(headState *state.CachingBeaconState) error {
+				_, err := cfg.attestationDataProducer.ProduceAndCacheAttestationData(headState, headRoot, headSlot)
+				return err
+			}
+			headChanged := false
+			err := cfg.syncedData.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, root common.Hash, slot uint64) error {
+				headChanged = root != headRoot || slot != headSlot
+				if headChanged {
+					return nil
+				}
+				return warmHead(headState)
+			})
+			if err == nil && headChanged {
+				err = cfg.forkChoice.ViewStateAtBlockRoot(headRoot, warmHead)
+			}
+			if err != nil {
+				logger.Warn("failed to produce and cache attestation data", "err", err)
+			}
 		}
 	}
 	start := time.Now()
@@ -671,6 +681,40 @@ func postForkchoiceOperations(ctx context.Context, tx kv.RwTx, logger log.Logger
 		return fmt.Errorf("failed to save finalized state on disk: %w", err)
 	}
 	return nil
+}
+
+// recordAttrsDelivery marks headRoot's start as delivered, or reports a failed in-process delivery as fatal.
+func recordAttrsDelivery(logger log.Logger, cfg *Cfg, headSlot uint64, headRoot common.Hash, err error) error {
+	switch {
+	case err == nil:
+		cfg.lastAttrsHeadRoot = headRoot
+	case errors.Is(err, errAttrsDelivery) && isInProcessExecution(cfg):
+		return fmt.Errorf("in-process %w", err)
+	default:
+		logger.Warn("payload attributes not emitted for this head, will retry", "headSlot", headSlot, "err", err)
+	}
+	return nil
+}
+
+// startNextGloasBlockFromPublishedHead delivers the next block's start from the head state another writer already published.
+func startNextGloasBlockFromPublishedHead(ctx context.Context, cfg *Cfg, headSlot uint64, headRoot common.Hash) error {
+	if cfg.executionClient == nil {
+		return nil
+	}
+	var parent common.Hash
+	var attrs *engine_types.PayloadAttributes
+	if err := cfg.syncedData.ViewHeadStateWithIdentity(func(s *state.CachingBeaconState, root common.Hash, slot uint64) error {
+		if root == headRoot && slot == headSlot {
+			parent, attrs = gloasStartAttrs(cfg, headSlot, headRoot, s)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if attrs == nil {
+		return fmt.Errorf("published head moved off %x at slot %d", headRoot, headSlot)
+	}
+	return deliverStart(ctx, cfg, parent, attrs)
 }
 
 // gloasHeadStatePublished reports whether the synced head state is already the state of this Gloas head. A payload

@@ -2334,3 +2334,16 @@ func TestAGloasHeadStartsTheNextBlockOnTheBidsBlockHash(t *testing.T) {
 	require.Nil(t, attrs.Withdrawals)
 	require.Empty(t, events, "the beacon API owns the Gloas payload_attributes event")
 }
+
+func TestPostForkchoiceSameRootAfterOtherWriterStartsTheNextBlock(t *testing.T) {
+	f := newSameRootFixture(t, 0, 32)
+	bidHash := common.HexToHash("0xb1d")
+	f.headState.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{BlockHash: bidHash, Slot: f.headSlot})
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().NewPayloadAttrs(gomock.Any(), bidHash, gomock.Any()).Return(nil).Times(1)
+	f.cfg.executionClient = engine
+	require.NoError(t, f.syncedData.OnHeadStateWithBlockRoot(f.headState, f.headRoot))
+
+	require.NoError(t, f.runPass())
+	require.NoError(t, f.runPass())
+}
