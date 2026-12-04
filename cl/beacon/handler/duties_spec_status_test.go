@@ -621,6 +621,7 @@ func TestHistoricalAttesterCanonicalRootBeforeSnapshot(t *testing.T) {
 			lowest := uint64(65)
 			fcu.LowestAvailableSlotVal = &lowest
 			root := common.Hash{1}
+			var indices []byte
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 				if err := beacon_indicies.MarkRootCanonical(tx, tc.canonicalSlot, root); err != nil {
 					return err
@@ -628,24 +629,57 @@ func TestHistoricalAttesterCanonicalRootBeforeSnapshot(t *testing.T) {
 				if err := tx.Delete(kv.BlockRoot, base_encoding.Encode64ToBytes4(31)); err != nil {
 					return err
 				}
+				active, err := tx.GetOne(kv.ActiveValidatorIndicies, base_encoding.Encode64ToBytes4(64))
+				if err != nil {
+					return err
+				}
+				indices = bytes.Clone(active)
 				return state_accessors.SetStateProcessingProgress(tx, tc.progress)
 			}))
 			dirs := datadir.New(t.TempDir())
 			getter := func(uint64) ([]byte, []byte, error) { return nil, nil, nil }
-			active := dumpDutiesSnapshots(t, dirs, snapshotsync.SnapshotTypes{KeyValueGetters: map[string]snapshotsync.KeyValueGetter{kv.ActiveValidatorIndicies: getter}}, 100_000, 50_000, logger)
-			activeFiles := active.SegFileNames(0, 50_000)
-			require.Len(t, activeFiles, 1)
+			require.NotEmpty(t, indices)
+			dutyTables := map[string]snapshotsync.KeyValueGetter{
+				kv.ActiveValidatorIndicies: func(slot uint64) ([]byte, []byte, error) {
+					if slot == 64 {
+						return nil, indices, nil
+					}
+					return nil, nil, nil
+				},
+				kv.RandaoMixes: func(slot uint64) ([]byte, []byte, error) {
+					if slot == 0 {
+						return nil, make([]byte, 32), nil
+					}
+					return nil, nil, nil
+				},
+			}
+			duties := dumpDutiesSnapshots(t, dirs, snapshotsync.SnapshotTypes{KeyValueGetters: dutyTables}, 100_000, 50_000, logger)
+			files := duties.SegFileNames(0, 50_000)
+			require.Len(t, files, 2)
 			rootGetter := func(uint64) ([]byte, []byte, error) { return nil, root[:], nil }
 			roots := dumpDutiesSnapshots(t, dirs, snapshotsync.SnapshotTypes{KeyValueGetters: map[string]snapshotsync.KeyValueGetter{kv.BlockRoot: rootGetter}}, 100_000, 50_000, logger)
 			rootFiles := roots.SegFileNames(50_000, 100_000)
 			require.Len(t, rootFiles, 1)
-			types := snapshotsync.SnapshotTypes{KeyValueGetters: map[string]snapshotsync.KeyValueGetter{kv.ActiveValidatorIndicies: getter, kv.BlockRoot: getter}}
+			files = append(files, rootFiles...)
+			for i, file := range files {
+				files[i] = filepath.Base(file)
+			}
+			types := snapshotsync.SnapshotTypes{KeyValueGetters: map[string]snapshotsync.KeyValueGetter{
+				kv.ActiveValidatorIndicies: getter, kv.RandaoMixes: getter, kv.BlockRoot: getter,
+			}}
 			snapshots := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{}, dirs, types, logger)
 			defer snapshots.Close()
-			require.NoError(t, snapshots.OpenList([]string{filepath.Base(activeFiles[0]), filepath.Base(rootFiles[0])}, false))
+			require.NoError(t, snapshots.OpenList(files, false))
 			handler.caplinStateSnapshots = snapshots
-			status, body := dutiesSpecStatusRequest(t, handler, http.MethodPost, "/eth/v1/validator/duties/attester/2", `[]`)
+			status, body := dutiesSpecStatusRequest(t, handler, http.MethodPost, "/eth/v1/validator/duties/attester/2", `["0"]`)
 			require.Equal(t, tc.status, status, body)
+			if status == http.StatusOK {
+				var response struct {
+					DependentRoot common.Hash `json:"dependent_root"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(body), &response))
+				require.Equal(t, root, response.DependentRoot)
+			}
 		})
 	}
 }
