@@ -46,7 +46,7 @@ type frameReservation struct {
 	paymasters uint64
 }
 
-// State-dependent rejections expire with state; sender-policy rejections expire when
+// Rejections without a blocker expire with state; sender-policy rejections expire when
 // the conflicting transaction leaves the pool. Cache access and blocker membership
 // checks require p.lock; copied rejection values can be used after unlocking.
 type frameRejection struct {
@@ -460,6 +460,8 @@ func frameMaxFee(txn *TxnSlot) *uint256.Int {
 // its existing fee reservation counts toward the new one.
 func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation, previous *metaTxn) txpoolcfg.DiscardReason {
 	if reason := p.checkFrameSignerLimits(v, previous); reason != txpoolcfg.NotSet {
+		// Retry after the next state update, even if a signer slot becomes free sooner.
+		p.frameRejections.Add(string(txn.IDHash[:]), frameRejection{generation: p.stateGeneration, reason: reason})
 		return reason
 	}
 	var old *protocol.FrameValidation

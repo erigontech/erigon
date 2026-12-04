@@ -77,21 +77,14 @@ func (p *TxPool) reserveFrameSigners(v *protocol.FrameValidation) {
 	if p.frameSignerReservations == nil {
 		p.frameSignerReservations = make(map[frameSignerShare]int)
 	}
-	for i, signer := range v.Signers {
-		share := frameSignerShareFor(signer)
-		if slices.ContainsFunc(v.Signers[:i], share.matches) {
-			continue
-		}
-		p.frameSignerReservations[share]++
+	for _, signer := range v.Signers {
+		p.frameSignerReservations[frameSignerShareFor(signer)]++
 	}
 }
 
 func (p *TxPool) releaseFrameSigners(v *protocol.FrameValidation) {
-	for i, signer := range v.Signers {
+	for _, signer := range v.Signers {
 		share := frameSignerShareFor(signer)
-		if slices.ContainsFunc(v.Signers[:i], share.matches) {
-			continue
-		}
 		if p.frameSignerReservations[share] <= 1 {
 			delete(p.frameSignerReservations, share)
 		} else {

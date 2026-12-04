@@ -98,7 +98,6 @@ type frameValidationTracer struct {
 	dependencies map[common.Address]struct{}
 	codeKinds    map[accounts.CodeHash]validationCodeKind
 	creations    map[common.Address]frameCreationTrace
-	inEcrecover  bool
 	recoveryHash common.Hash
 }
 
@@ -422,10 +421,8 @@ func (v *frameValidationTracer) afterFrame() error {
 }
 
 func (v *frameValidationTracer) onAccountRead(addr accounts.Address) {
-	if !v.inEcrecover {
-		v.dependencies[addr.Value()] = struct{}{}
-		return
-	}
+	// SETCODEFROM also emits this hook, but any attempt rejects the prefix.
+	// Only ECRECOVER reads can contribute to a successful validation result.
 	ctx := v.evm.FrameContext
 	if addr.Value() == ctx.Transaction.SenderAddress {
 		return
@@ -524,11 +521,8 @@ func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, co
 }
 
 func (v *frameValidationTracer) onEnter(depth int, typ byte, from, to accounts.Address, precompile bool, input []byte, gas mdgas.MdGas, value uint256.Int, code []byte) {
-	v.inEcrecover = precompile && to.Value() == (common.Address{19: 1})
-	if v.inEcrecover {
-		v.recoveryHash = common.Hash{}
-		copy(v.recoveryHash[:], input)
-	}
+	v.recoveryHash = common.Hash{}
+	copy(v.recoveryHash[:], input)
 	ctx := v.evm.FrameContext
 	if typ == byte(vm.CREATE) || typ == byte(vm.CREATE2) {
 		if ctx.Index != v.deploymentFrame || to.Value() != ctx.Transaction.SenderAddress {
