@@ -65,7 +65,12 @@ jobs:
             MINOR="${VERSION##*.}"
             if [ "$MINOR" -gt 0 ] 2>/dev/null; then
               PREV_VERSION="${MAJOR}.$((MINOR - 1))"
-              REF_DIR="/opt/erigon-versions/reference-version-${PREV_VERSION}/datadir"
+              PREV_REF_DIR="/opt/erigon-versions/reference-version-${PREV_VERSION}/datadir"
+              if [ -d "$PREV_REF_DIR" ]; then
+                REF_DIR="$PREV_REF_DIR"
+              else
+                echo "Warning: $PREV_REF_DIR not found; using default reference data dir."
+              fi
             else
               echo "Warning: Release branch '$BRANCH' has minor version 0; using default reference data dir."
             fi
