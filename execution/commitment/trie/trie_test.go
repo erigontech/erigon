@@ -231,6 +231,59 @@ func runRandTest(rt randTest) bool {
 	return true
 }
 
+// TestCopy: a copy of a hashed trie and the trie change apart, and the
+// hashes each keeps are those of its own contents.
+func TestCopy(t *testing.T) {
+	rnd := rand.New(rand.NewSource(1))
+	hash := func() []byte {
+		h := make([]byte, 32)
+		rnd.Read(h)
+		return h
+	}
+	tr := newEmpty()
+	addrs := make([][]byte, 64)
+	slots := map[string][][]byte{}
+	for i := range addrs {
+		addrs[i] = hash()
+		tr.UpdateAccount(addrs[i], testAccount(uint64(i), *uint256.NewInt(1)))
+		for range rnd.Intn(8) {
+			key := append(bytes.Clone(addrs[i]), hash()...)
+			slots[string(addrs[i])] = append(slots[string(addrs[i])], key)
+			tr.Update(key, []byte{byte(rnd.Intn(255) + 1)})
+		}
+	}
+	for gen := range 4 {
+		root := tr.Hash()
+		c := tr.Copy()
+		for _, addr := range addrs[gen*16 : gen*16+16] {
+			switch rnd.Intn(4) {
+			case 0:
+				c.Delete(addr)
+			case 1:
+				c.DeleteSubtree(addr)
+			case 2:
+				c.UpdateAccount(addr, testAccount(9, *uint256.NewInt(2)))
+			}
+			for _, key := range slots[string(addr)] {
+				if rnd.Intn(2) == 0 {
+					c.Delete(key)
+				} else {
+					c.Update(key, []byte{0xff})
+				}
+			}
+			c.Update(append(bytes.Clone(addr), hash()...), []byte{1})
+		}
+		got := c.Hash()
+		require.NotEqual(t, root, got, "generation %d", gen)
+
+		tr.Reset()
+		require.Equal(t, root, tr.Hash(), "generation %d: the original changed", gen)
+		c.Reset()
+		require.Equal(t, got, c.Hash(), "generation %d: stale hashes", gen)
+		tr = c
+	}
+}
+
 func TestDeepHash(t *testing.T) {
 	acc := accounts.NewAccount()
 	prefix := "prefix"

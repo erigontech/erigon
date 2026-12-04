@@ -61,9 +61,13 @@ func TestCheckpoint2175(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Oracle["transaction_state_roots"], &want))
 	require.Len(t, want, len(block.Transactions()))
 
-	res, err := Verify(w.config, w.engine, block, w.witness(0), WithTxStateRoots())
+	prefixes := make([]int, len(want))
+	for i := range prefixes {
+		prefixes[i] = i + 1
+	}
+	res, err := Verify(w.config, w.engine, block, w.witness(0), WithPrefixRoots(prefixes))
 	require.NoError(t, err)
-	require.Equal(t, want, res.TxStateRoots)
+	require.Equal(t, want, res.PrefixRoots)
 	require.Equal(t, block.Root(), res.StateRoot)
 }
 

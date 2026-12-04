@@ -83,7 +83,7 @@ func TestInboundRefuses(t *testing.T) {
 			b := w.batch(t)
 			c.batch(b)
 			_, err := newRequest(t, w).withBatch(t, b).inboundGates()
-			require.Equal(t, codes.FailedPrecondition, codeOf(err), "%v", err)
+			require.Equal(t, codes.FailedPrecondition, refusalOf(err).code, "%v", err)
 			require.ErrorContains(t, err, c.message)
 			rf := (*refusal)(nil)
 			require.ErrorAs(t, err, &rf)

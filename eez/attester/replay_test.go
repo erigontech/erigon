@@ -112,7 +112,7 @@ func TestReplayRefuses(t *testing.T) {
 			}
 			_, err := r.check(f, p, rt)
 			require.Error(t, err)
-			require.Equal(t, c.code, codeOf(err), "%v", err)
+			require.Equal(t, c.code, refusalOf(err).code, "%v", err)
 		})
 	}
 }

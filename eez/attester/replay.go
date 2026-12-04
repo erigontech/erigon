@@ -91,12 +91,11 @@ func (r *replayer) check(w *provepb.BlockWitness, parent, parentRoot common.Hash
 	}
 	txs := block.Transactions()
 	c := &checked{block: block, system: make([]bool, len(txs))}
-	settles := len(txs) == 0 || slices.ContainsFunc(txs, isSystemCall)
 	var (
 		res *stateless.Result
 		err error
 	)
-	if settles {
+	if len(txs) == 0 || slices.ContainsFunc(txs, isSystemCall) {
 		c.plan = checkpoints(txs)
 		res, c.sealed, err = stateless.Siblings(r.config, r.engine, block, wit, c.plan)
 	} else {

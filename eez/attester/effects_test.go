@@ -133,7 +133,7 @@ func TestEffectGatesRefuse(t *testing.T) {
 			}
 			_, err := r.effectGates()
 			require.Error(t, err)
-			require.Equal(t, codes.FailedPrecondition, codeOf(err), "%v", err)
+			require.Equal(t, codes.FailedPrecondition, refusalOf(err).code, "%v", err)
 			require.ErrorContains(t, err, c.message)
 			rf := (*refusal)(nil)
 			require.ErrorAs(t, err, &rf)
@@ -160,8 +160,7 @@ func TestSystemTransactionBeforeTheTerminalBlock(t *testing.T) {
 // to the inbound gate, which names its entry.
 func TestRevertedDeliveryStaysACandidate(t *testing.T) {
 	r := newRequest(t, loadWindow(t, "captured-devnet-mixed-774"))
-	terminal := r.window[len(r.window)-1]
-	terminal.receipts[8] = &types.Receipt{Status: types.ReceiptStatusFailed}
+	r.window[len(r.window)-1].receipts[8] = &types.Receipt{Status: types.ReceiptStatusFailed}
 	cands, err := r.effectGates()
 	require.NoError(t, err)
 	require.True(t, cands[4].inbound)

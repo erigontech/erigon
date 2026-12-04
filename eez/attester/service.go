@@ -25,9 +25,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"runtime/debug"
 	"time"
 
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -45,7 +45,9 @@ type Limits struct {
 	Blocks, Bytes, WitnessItems uint64
 	// Idle bounds each wait for the client, to send a frame or to take a
 	// reply. Request bounds each block's validation and each finalization:
-	// late work is not interrupted, its result is dropped.
+	// late work is not interrupted, its result is dropped. A session must
+	// advance, by its binding or a newly validated block, within Idle and
+	// its slowest operation since.
 	Idle, Request time.Duration
 }
 
@@ -66,18 +68,26 @@ const (
 // (EIP-7623): no block of 160M gas holds more.
 const maxCalldata = 16 << 20
 
+const l1ChainIDTimeout = 10 * time.Second
+
 // Config is what an attester attests under.
 type Config struct {
-	// Chain is the L2's chain configuration, with its rule set.
+	// Chain is the L2's chain configuration, whose l2 section names the
+	// rollup and its rule set.
 	Chain       *chain.Config
-	RollupID    uint64
 	ProofSystem common.Address
 	// VKey is the proof system's verification key in the rollup manager.
 	VKey     common.Hash
 	Key      *ecdsa.PrivateKey
 	Attester common.Address
-	Limits   Limits
-	Logger   log.Logger
+	// Shadow validates and logs the windows without a key: no Finalize gets
+	// a proof. The manager need not register the proof system, but a
+	// composer may send windows to the registered ones only.
+	Shadow bool
+	// L1 shows the block the registry settled the rollup at.
+	L1     L1
+	Limits Limits
+	Logger log.Logger
 }
 
 // Service serves prove.v1.Prover/ProveStream as a baseline prover: one
@@ -87,62 +97,70 @@ type Service struct {
 	provepb.UnimplementedProverServer
 	profile  profile
 	replayer replayer
-	signer   *signer
-	limits   Limits
-	logger   log.Logger
+	l1       provenance
+	// signer is nil in shadow mode.
+	signer  *signer
+	limits  Limits
+	logger  log.Logger
+	metrics *attesterMetrics
 	// slot holds the one active session.
 	slot chan struct{}
 }
 
-// New returns the attester service of cfg.
-func New(cfg Config) (*Service, error) {
+// New returns the attester service of cfg, whose L1 must be the rollup's.
+func New(ctx context.Context, cfg Config) (*Service, error) {
 	switch {
 	case cfg.Chain == nil || cfg.Chain.ChainID == nil || cfg.Chain.L2 == nil:
 		return nil, errors.New("attester: no L2 chain configuration")
-	case cfg.RollupID == 0:
-		return nil, errors.New("attester: rollup id must be nonzero")
+	case cfg.L1 == nil:
+		return nil, errors.New("attester: no L1 to check a window's parent against")
 	case cfg.ProofSystem == (common.Address{}) || cfg.VKey == (common.Hash{}):
 		return nil, errors.New("attester: proof system and verification key must be nonzero")
 	case cfg.Limits.Blocks == 0 || cfg.Limits.Bytes == 0 || cfg.Limits.WitnessItems == 0 || cfg.Limits.Idle <= 0 || cfg.Limits.Request <= 0:
 		return nil, errors.New("attester: every limit must be nonzero")
 	}
+	var err error
 	// The gates recognize rollup0's system transactions and EEZL2 only:
 	// another rule set's effects could go unchecked.
-	if l2, ok := cfg.Chain.L2.(*config.L2Config); !ok || l2.RuleSet() != config.Rollup0 {
+	section, ok := cfg.Chain.L2.(*config.L2Config)
+	if !ok || section.RuleSet() != config.Rollup0 {
 		return nil, errors.New("attester: only the rollup0 rule set is supported")
 	}
-	sg, err := newSigner(cfg.Key, cfg.Attester)
-	if err != nil {
+	var sg *signer
+	if cfg.Shadow {
+		if cfg.Key != nil || cfg.Attester != (common.Address{}) {
+			return nil, errors.New("attester: a shadow attester has no key and no address")
+		}
+	} else if sg, err = newSigner(cfg.Key, cfg.Attester); err != nil {
 		return nil, fmt.Errorf("attester: %w", err)
 	}
 	engine, err := eezrules.New(cfg.Chain)
 	if err != nil {
 		return nil, fmt.Errorf("attester: %w", err)
 	}
+	ctx, cancel := context.WithTimeout(ctx, l1ChainIDTimeout)
+	defer cancel()
+	switch id, err := cfg.L1.ChainID(ctx); {
+	case err != nil:
+		return nil, fmt.Errorf("attester: L1 chain id: %w", err)
+	case id != section.L1ChainID:
+		return nil, fmt.Errorf("attester: the L1 node is of chain %d, not the L1 %d", id, section.L1ChainID)
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = log.Root()
 	}
 	return &Service{
-		profile:  profile{rollupID: cfg.RollupID, proofSystem: cfg.ProofSystem, vkey: cfg.VKey, chainID: cfg.Chain.ChainID.Uint64()},
+		profile:  profile{rollupID: section.RollupID, proofSystem: cfg.ProofSystem, vkey: cfg.VKey, chainID: cfg.Chain.ChainID.Uint64()},
 		replayer: replayer{config: cfg.Chain, engine: engine},
+		l1:       provenance{l1: cfg.L1, registry: section.Registry},
 		signer:   sg,
 		limits:   cfg.Limits,
 		logger:   logger,
+		metrics:  loadMetrics(),
 		slot:     make(chan struct{}, 1),
 	}, nil
 }
-
-// ServerOptions are the message limits a server of s needs.
-func (s *Service) ServerOptions() []grpc.ServerOption {
-	return []grpc.ServerOption{
-		grpc.MaxRecvMsgSize(int(min(s.limits.Bytes, maxRequestMessage))),
-		grpc.MaxSendMsgSize(maxReply),
-	}
-}
-
-// Register serves s on server.
-func (s *Service) Register(server *grpc.Server) { provepb.RegisterProverServer(server, s) }
 
 type received struct {
 	frame *provepb.ClientFrame
@@ -150,9 +168,22 @@ type received struct {
 }
 
 // ProveStream runs one session: Begin, Blocks, then a Finalize whose Proof
-// ends the stream.
+// ends the stream. An Endpoint adds admission.
 func (s *Service) ProveStream(stream provepb.Prover_ProveStreamServer) error {
-	ctx, cancel := context.WithCancel(stream.Context())
+	return s.run(stream.Context(), stream, nil)
+}
+
+// run is ProveStream under ctx; client is nil for a composer in the same
+// process.
+func (s *Service) run(ctx context.Context, stream provepb.Prover_ProveStreamServer, client *admitted) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			rejections(codes.Internal).Inc()
+			s.logger.Error("[eez] attester panicked", "event", "eez.proof_signer.panicked", "client", client.name(), "panic", p, "stack", string(debug.Stack()))
+			err = status.Error(codes.Internal, "internal error")
+		}
+	}()
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	frames := make(chan received)
 	go func() {
@@ -168,15 +199,23 @@ func (s *Service) ProveStream(stream provepb.Prover_ProveStreamServer) error {
 			}
 		}
 	}()
-	sess := &session{svc: s}
+	sess := &session{svc: s, client: client}
 	defer sess.release()
+	// A session must advance, by its binding or a newly validated block,
+	// within Idle and its slowest operation since: refused frames cannot keep
+	// the one slot, and a late refusal leaves time for its retry.
+	advanced, slowest := time.Now(), time.Duration(0)
 	idle := time.NewTimer(s.limits.Idle)
 	defer idle.Stop()
 	for {
-		idle.Reset(s.limits.Idle)
+		wait := min(s.limits.Idle, time.Until(advanced.Add(s.limits.Idle+slowest)))
+		if wait <= 0 {
+			return status.Error(codes.DeadlineExceeded, "stream idle")
+		}
+		idle.Reset(wait)
 		select {
 		case <-ctx.Done():
-			return status.FromContextError(ctx.Err()).Err()
+			return ended(ctx)
 		case <-idle.C:
 			return status.Error(codes.DeadlineExceeded, "stream idle")
 		case r := <-frames:
@@ -187,9 +226,19 @@ func (s *Service) ProveStream(stream provepb.Prover_ProveStreamServer) error {
 				return r.err
 			}
 			opCtx, cancelOp := context.WithTimeout(ctx, s.limits.Request)
+			progress, start := sess.progress(), time.Now()
 			reply, done := sess.handle(opCtx, r.frame)
 			cancelOp()
-			if err := s.send(stream, reply); err != nil {
+			if sess.progress() > progress {
+				advanced, slowest = time.Now(), 0
+			} else {
+				slowest = max(slowest, time.Since(start))
+			}
+			// A ban during the operation takes its reply back.
+			if ctx.Err() != nil {
+				return ended(ctx)
+			}
+			if err := s.send(ctx, stream, reply); err != nil {
 				return err
 			}
 			if done {
@@ -201,7 +250,7 @@ func (s *Service) ProveStream(stream provepb.Prover_ProveStreamServer) error {
 
 // send bounds stream.Send, which waits for a client that does not read;
 // returning from the handler releases it.
-func (s *Service) send(stream provepb.Prover_ProveStreamServer, reply *provepb.ServerFrame) error {
+func (s *Service) send(ctx context.Context, stream provepb.Prover_ProveStreamServer, reply *provepb.ServerFrame) error {
 	sent := make(chan error, 1)
 	go func() { sent <- stream.Send(reply) }()
 	late := time.NewTimer(s.limits.Idle)
@@ -209,16 +258,28 @@ func (s *Service) send(stream provepb.Prover_ProveStreamServer, reply *provepb.S
 	select {
 	case err := <-sent:
 		return err
+	case <-ctx.Done():
+		return ended(ctx)
 	case <-late.C:
 		return status.Error(codes.DeadlineExceeded, "replies are not read")
 	}
 }
 
+// ended is the status a stream whose ctx ended ends with.
+func ended(ctx context.Context) error {
+	if cause, ok := status.FromError(context.Cause(ctx)); ok {
+		return cause.Err()
+	}
+	return status.FromContextError(ctx.Err()).Err()
+}
+
 // session is a stream's baseline session: its anchor and validated prefix.
 type session struct {
-	svc   *Service
-	bound bool
-	id    []byte
+	svc *Service
+	// client is nil for a composer in the same process.
+	client *admitted
+	bound  bool
+	id     []byte
 	// anchor is the execution parent; prefix the blocks validated on it, in
 	// order, with the frames they came in.
 	anchorNumber        uint64
@@ -240,6 +301,14 @@ func (ss *session) release() {
 	}
 }
 
+// progress counts the session's binding and its validated blocks.
+func (ss *session) progress() int {
+	if !ss.bound {
+		return 0
+	}
+	return 1 + len(ss.prefix)
+}
+
 // tip is the last validated block's number and hash.
 func (ss *session) tip() (uint64, common.Hash, common.Hash) {
 	if len(ss.prefix) == 0 {
@@ -256,15 +325,15 @@ func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb
 			return ss.begin(f, b), false
 		}
 		if f.GetResume() != nil {
-			return ss.reject(f, false, refuse(codes.Unimplemented, "Resume is not supported")), false
+			return ss.reject(f, false, unsupported("Resume is not supported")), false
 		}
-		return ss.reject(f, false, refuse(codes.InvalidArgument, "the first frame must be Begin")), false
+		return ss.reject(f, false, malformed("the first frame must be Begin")), false
 	}
 	if f.GetBegin() != nil || f.GetResume() != nil {
-		return ss.reject(f, false, refuse(codes.InvalidArgument, "the stream already has a session")), false
+		return ss.reject(f, false, malformed("the stream already has a session")), false
 	}
 	if !bytes.Equal(f.GetSessionId(), ss.id) || f.GetEpoch() != epoch {
-		return ss.reject(f, false, refuse(codes.InvalidArgument, "not this stream's session")), false
+		return ss.reject(f, false, malformed("not this stream's session")), false
 	}
 	switch k := f.GetKind().(type) {
 	case *provepb.ClientFrame_Block:
@@ -272,26 +341,26 @@ func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb
 	case *provepb.ClientFrame_Finalize:
 		return ss.finalize(ctx, f, k.Finalize)
 	default:
-		return ss.reject(f, true, refuse(codes.Unimplemented, "operation not supported")), false
+		return ss.reject(f, true, unsupported("operation not supported")), false
 	}
 }
 
 func (ss *session) begin(f *provepb.ClientFrame, b *provepb.Begin) *provepb.ServerFrame {
 	switch {
 	case len(f.GetSessionId()) != 0 || f.GetEpoch() != 0:
-		return ss.reject(f, false, refuse(codes.InvalidArgument, "Begin carries no session"))
+		return ss.reject(f, false, malformed("Begin carries no session"))
 	case b.GetRollupId() != ss.svc.profile.rollupID:
 		return ss.reject(f, false, refuse(codes.Unimplemented, "rollup %d is not served", b.GetRollupId()))
 	case b.GetAnchorNumber() == math.MaxUint64:
-		return ss.reject(f, false, refuse(codes.InvalidArgument, "anchor %d has no child", b.GetAnchorNumber()))
+		return ss.reject(f, false, malformed("anchor %d has no child", b.GetAnchorNumber()))
 	case len(b.GetAnchorHash()) != 32 || len(b.GetAnchorStateRoot()) != 32:
-		return ss.reject(f, false, refuse(codes.InvalidArgument, "anchor hash and state root must be 32 bytes"))
+		return ss.reject(f, false, malformed("anchor hash and state root must be 32 bytes"))
 	}
 	select {
 	case ss.svc.slot <- struct{}{}:
 		ss.held = true
 	default:
-		return ss.reject(f, false, refuse(codes.ResourceExhausted, "a session is active"))
+		return ss.reject(f, false, expect(codes.ResourceExhausted, "a session is active"))
 	}
 	ss.id = make([]byte, 32)
 	if _, err := rand.Read(ss.id); err != nil {
@@ -307,9 +376,9 @@ func (ss *session) block(ctx context.Context, f *provepb.ClientFrame, b *provepb
 	w := b.GetData()
 	switch {
 	case w == nil || w.GetWitness() == nil:
-		return ss.reject(f, true, refuse(codes.InvalidArgument, "a block needs its data and witness"))
+		return ss.reject(f, true, malformed("a block needs its data and witness"))
 	case len(w.GetHash()) != 32 || len(w.GetParentHash()) != 32:
-		return ss.reject(f, true, refuse(codes.InvalidArgument, "block hash and parent hash must be 32 bytes"))
+		return ss.reject(f, true, malformed("block hash and parent hash must be 32 bytes"))
 	}
 	n := w.GetNumber()
 	tip, tipHash, tipRoot := ss.tip()
@@ -330,13 +399,17 @@ func (ss *session) block(ctx context.Context, f *provepb.ClientFrame, b *provepb
 	if uint64(len(ss.prefix))+1 > l.Blocks || ss.bytes+size > l.Bytes || ss.witnessItems+items > l.WitnessItems {
 		return ss.reject(f, true, refuse(codes.ResourceExhausted, "session limits: %d blocks, %d bytes, %d witness items", l.Blocks, l.Bytes, l.WitnessItems))
 	}
+	start := time.Now()
 	c, err := ss.svc.replayer.check(w, tipHash, tipRoot)
+	ss.svc.metrics.replay.ObserveDuration(start)
 	if err != nil {
 		return ss.reject(f, true, err)
 	}
 	if ctx.Err() != nil {
 		return ss.reject(f, true, refuse(codes.DeadlineExceeded, "block %d: validation deadline", n))
 	}
+	ss.svc.metrics.validated.Inc()
+	ss.svc.logger.Debug("[eez] block validated", "event", "eez.proof_signer.block_validated", "number", n, "hash", c.block.Hash())
 	ss.prefix, ss.frames = append(ss.prefix, c), append(ss.frames, w)
 	ss.bytes, ss.witnessItems = ss.bytes+size, ss.witnessItems+items
 	return ss.validated(f, c)
@@ -351,15 +424,15 @@ func (ss *session) finalize(ctx context.Context, f *provepb.ClientFrame, fin *pr
 	in := fin.GetSettlement()
 	switch {
 	case len(fin.GetTerminalHash()) != 32:
-		return ss.reject(f, true, refuse(codes.InvalidArgument, "terminal hash must be 32 bytes")), false
+		return ss.reject(f, true, malformed("terminal hash must be 32 bytes")), false
 	case in == nil:
-		return ss.reject(f, true, refuse(codes.InvalidArgument, "no settlement input")), false
+		return ss.reject(f, true, malformed("no settlement input")), false
 	case fin.GetFromBlock() == 0 || fin.GetToBlock() < fin.GetFromBlock():
-		return ss.reject(f, true, refuse(codes.InvalidArgument, "range %d..%d", fin.GetFromBlock(), fin.GetToBlock())), false
+		return ss.reject(f, true, malformed("range %d..%d", fin.GetFromBlock(), fin.GetToBlock())), false
 	}
 	read, err := readInput(in)
 	if err != nil {
-		return ss.reject(f, true, err), false
+		return ss.reject(f, true, at("post_batch_calldata", err)), false
 	}
 	tip, _, _ := ss.tip()
 	switch {
@@ -368,25 +441,55 @@ func (ss *session) finalize(ctx context.Context, f *provepb.ClientFrame, fin *pr
 	case fin.GetToBlock() > tip:
 		return ss.reject(f, true, refuse(codes.FailedPrecondition, "range %d..%d past the validated block %d", fin.GetFromBlock(), fin.GetToBlock(), tip)), false
 	case fin.GetFromBlock() != ss.anchorNumber+1:
-		return ss.reject(f, true, refuse(codes.Unimplemented, "subrange finalization is not supported")), false
+		return ss.reject(f, true, unsupported("subrange finalization is not supported")), false
 	}
 	window := ss.prefix[:fin.GetToBlock()-ss.anchorNumber]
 	if h := window[len(window)-1].block.Hash(); h != common.BytesToHash(fin.GetTerminalHash()) {
 		return ss.reject(f, true, refuse(codes.FailedPrecondition, "terminal %x, validated %x", fin.GetTerminalHash(), h)), false
 	}
-	hash, err := settle(&ss.svc.profile, window, ss.anchorHash, read)
+	hash, sig, err := ss.svc.attest(ctx, window, ss.anchorHash, read)
 	if err != nil {
 		return ss.reject(f, true, err), false
 	}
-	if ctx.Err() != nil {
-		return ss.reject(f, true, refuse(codes.DeadlineExceeded, "finalization deadline")), false
+	if sig == nil {
+		ss.svc.metrics.valid.Inc()
+		ss.svc.logger.Info("[eez] window valid, not signed in shadow mode", "event", "eez.proof_signer.window_validated", "from", fin.GetFromBlock(), "to", fin.GetToBlock(), "hash", hash)
+		// UNIMPLEMENTED would ask the composer for the window again, on a
+		// new session (control-RPC SPEC §5). The stream ends as after a
+		// proof: the next window is a subrange of this session.
+		return ss.reject(f, true, expect(codes.PermissionDenied, "the window is valid; a shadow attester signs none")), true
 	}
-	sig, err := ss.svc.signer.sign(hash)
-	if err != nil {
-		return ss.reject(f, true, refuse(codes.Internal, "signing: %w", err)), false
-	}
-	ss.svc.logger.Info("[eez] window signed", "event", "eez.attester.window_signed", "from", fin.GetFromBlock(), "to", fin.GetToBlock(), "hash", hash)
+	ss.svc.metrics.signed.Inc()
+	ss.svc.logger.Info("[eez] window signed", "event", "eez.proof_signer.window_signed", "from", fin.GetFromBlock(), "to", fin.GetToBlock(), "hash", hash)
 	return ss.reply(f, &provepb.ServerFrame_Proof{Proof: &provepb.Proof{PublicInputsHash: hash[:], Proof: sig}}), true
+}
+
+// attest runs every gate over window, which pre parents, and in, L1's last,
+// and signs the public-inputs hash it returns; the signature is nil in
+// shadow mode. Nothing else signs.
+func (s *Service) attest(ctx context.Context, window []*checked, pre common.Hash, in *input) (common.Hash, []byte, error) {
+	start := time.Now()
+	defer func() { s.metrics.finalize.ObserveDuration(start) }()
+	st, hash, err := settle(&s.profile, window, pre, in)
+	if err != nil {
+		return common.Hash{}, nil, err
+	}
+	err = at("l1_provenance", s.l1.check(ctx, st, s.signer))
+	// A late check fails by the deadline, whatever it answers.
+	if ctx.Err() != nil {
+		return common.Hash{}, nil, refuse(codes.DeadlineExceeded, "finalization deadline")
+	}
+	if err != nil {
+		return common.Hash{}, nil, err
+	}
+	if s.signer == nil {
+		return hash, nil, nil
+	}
+	sig, err := s.signer.sign(hash)
+	if err != nil {
+		return common.Hash{}, nil, refuse(codes.Internal, "signing: %w", err)
+	}
+	return hash, sig, nil
 }
 
 func (ss *session) reply(f *provepb.ClientFrame, kind any) *provepb.ServerFrame {
@@ -405,8 +508,12 @@ func (ss *session) reply(f *provepb.ClientFrame, kind any) *provepb.ServerFrame 
 // reject answers f with err's code; bound refers the rejection to the
 // session and its validated cursor.
 func (ss *session) reject(f *provepb.ClientFrame, bound bool, err error) *provepb.ServerFrame {
-	r := &provepb.Rejected{Code: int32(codeOf(err)), Message: truncate(err.Error())}
-	if rf := (*refusal)(nil); errors.As(err, &rf) && rf.detail != nil {
+	rf := refusalOf(err)
+	if rf.malformed {
+		ss.client.malformed(time.Now())
+	}
+	r := &provepb.Rejected{Code: int32(rf.code), Message: truncate(err.Error())}
+	if rf.detail != nil {
 		if d, merr := proto.Marshal(rf.detail); merr == nil {
 			r.Details = d
 		}
@@ -417,8 +524,22 @@ func (ss *session) reject(f *provepb.ClientFrame, bound bool, err error) *provep
 		out.SessionId, out.Epoch = ss.id, epoch
 		r.ValidatedThrough, r.ValidatedHash = tip, hash[:]
 	}
-	ss.svc.logger.Debug("[eez] request refused", "event", "eez.attester.refused", "request", f.GetRequestId(), "code", codes.Code(r.Code), "err", err)
+	logf := ss.svc.logger.Debug
+	if !rf.expected {
+		logf = ss.svc.logger.Warn
+		rejections(rf.code).Inc()
+	}
+	logf("[eez] request rejected", "event", "eez.proof_signer.request_rejected", "client", ss.client.name(), "request", f.GetRequestId(), "phase", phase(f), "gate", rf.gate, "code", rf.code, "err", err)
 	return out
+}
+
+// phase names the operation f asks for.
+func phase(f *provepb.ClientFrame) string {
+	m := f.ProtoReflect()
+	if op := m.WhichOneof(m.Descriptor().Oneofs().ByName("kind")); op != nil {
+		return string(op.Name())
+	}
+	return "none"
 }
 
 func truncate(s string) string {

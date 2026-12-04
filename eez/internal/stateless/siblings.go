@@ -17,7 +17,9 @@
 package stateless
 
 import (
+	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/chain"
@@ -25,39 +27,49 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 )
 
+// errFinalization reports a block whose finalization changes the state: the
+// roots of its prefixes before finalization are not those of the prefixes
+// executed as blocks.
+var errFinalization = errors.New("finalization changes the state")
+
 // Siblings verifies block on w and returns, with its result, the hashes of
 // its siblings that carry its first n transactions for each n of prefixes:
 // block's header over those transactions, their receipts and the state they
-// leave. Each prefix executes on w, which holds all the state a prefix
-// reads; the prefix of every transaction seals block itself.
+// leave. Their roots come from block's one execution, as executing each
+// prefix would leave them where finalization changes no state; a block whose
+// finalization does is refused.
 func Siblings(config *chain.Config, engine rules.Engine, block *types.Block, w *Witness, prefixes []int) (*Result, []common.Hash, error) {
-	full, err := Verify(config, engine, block, w)
+	res, err := Verify(config, engine, block, w, WithPrefixRoots(append(slices.Clone(prefixes), len(block.Transactions()))))
 	if err != nil {
 		return nil, nil, err
 	}
+	hashes, err := siblingHashes(block, res, prefixes)
+	if err != nil {
+		return nil, nil, err
+	}
+	return res, hashes, nil
+}
+
+// siblingHashes returns the hashes of block's siblings for prefixes from res,
+// its execution recording the roots of prefixes and then of every
+// transaction.
+func siblingHashes(block *types.Block, res *Result, prefixes []int) ([]common.Hash, error) {
+	if unfinalized := res.PrefixRoots[len(prefixes)]; unfinalized != res.StateRoot {
+		return nil, fmt.Errorf("%w: block %d: root %x before it, %x after", errFinalization, block.NumberU64(), unfinalized, res.StateRoot)
+	}
 	txs := block.Transactions()
-	out := make([]common.Hash, 0, len(prefixes))
-	for _, n := range prefixes {
-		if n < 0 || n > len(txs) {
-			return nil, nil, fmt.Errorf("prefix of %d of %d transactions", n, len(txs))
-		}
-		receipts := full.Receipts[:n]
+	out := make([]common.Hash, len(prefixes))
+	for i, n := range prefixes {
 		h := types.CopyHeader(block.Header())
 		h.TxHash = types.DeriveSha(txs[:n])
-		h.ReceiptHash = types.DeriveSha(receipts)
-		h.Bloom = types.CreateBloom(receipts)
+		h.ReceiptHash = types.DeriveSha(res.Receipts[:n])
+		h.Bloom = types.CreateBloom(res.Receipts[:n])
 		h.GasUsed = 0
 		if n > 0 {
-			h.GasUsed = receipts[n-1].CumulativeGasUsed
+			h.GasUsed = res.Receipts[n-1].CumulativeGasUsed
 		}
-		res, err := Execute(config, engine, types.NewBlockFromStorage(h.Hash(), h, txs[:n], nil, block.Withdrawals(), nil), w)
-		if err != nil {
-			return nil, nil, fmt.Errorf("prefix of %d: %w", n, err)
-		}
-		// A copy: Hash caches, and the root changes after the first.
-		sealed := types.CopyHeader(h)
-		sealed.Root = res.StateRoot
-		out = append(out, sealed.Hash())
+		h.Root = res.PrefixRoots[i]
+		out[i] = h.Hash()
 	}
-	return full, out, nil
+	return out, nil
 }

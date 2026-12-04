@@ -28,6 +28,8 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	eezconfig "github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/internal/testfixtures"
+	"github.com/erigontech/erigon/eez/l1"
+	"github.com/erigontech/erigon/eez/l1/recording"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/prove/provepb"
 	eezrules "github.com/erigontech/erigon/eez/rules"
@@ -162,4 +164,76 @@ func (w *window) anchor(t *testing.T) (common.Hash, common.Hash) {
 	return h.Hash(), h.Root
 }
 
+// begin is the Begin of a session on w's parent.
+func (w *window) begin(t *testing.T) *provepb.ClientFrame {
+	t.Helper()
+	pre, root := w.anchor(t)
+	return &provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
+		RollupId: 1, AnchorNumber: w.blocks[0].NumberU64() - 1, AnchorHash: pre[:], AnchorStateRoot: root[:],
+	}}}
+}
+
+// finalize is the Finalize of live window w in session id, its posting
+// context at time.
+func (w *window) finalize(id []byte, request, time uint64) *provepb.ClientFrame {
+	hash := w.terminal().Hash()
+	return &provepb.ClientFrame{SessionId: id, Epoch: 1, RequestId: request, Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{
+		FromBlock: w.blocks[0].NumberU64(), ToBlock: w.terminal().Number.Uint64(), TerminalHash: hash[:],
+		Settlement: &provepb.SettlementInput{AbiCalldata: w.PostBatch, PostingContext: &provepb.L1PostingContext{TargetTimestamp: time, ParentHash: w.oracle.L1ParentHash[:]}},
+	}}}
+}
+
+// settle asks for the proof of live window w on stream s, its posting context
+// at time, and returns the answer to its Finalize.
+func (w *window) settle(t *testing.T, s provepb.Prover_ProveStreamClient, time uint64) (*provepb.ServerFrame, error) {
+	t.Helper()
+	require.NoError(t, s.Send(w.begin(t)))
+	ready, err := s.Recv()
+	require.NoError(t, err)
+	require.NotNil(t, ready.GetReady(), "%v", ready)
+	for i := range w.blocks {
+		require.NoError(t, s.Send(&provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: uint64(2 + i), Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: w.frame(i)}}}))
+		f, err := s.Recv()
+		require.NoError(t, err)
+		require.NotNil(t, f.GetValidated(), "%v", f)
+	}
+	require.NoError(t, s.Send(w.finalize(ready.SessionId, 100, time)))
+	return s.Recv()
+}
+
 func (w *window) vkey() common.Hash { return w.vkeyWord }
+
+// l1Number and l1Time are the number and timestamp of the L1 block a
+// window's L1 starts at: ahead of the clock, it is never a stale head.
+const (
+	l1Number = 100
+	l1Time   = 4_000_000_000
+)
+
+// l1 is an L1 whose head, the parent w's batch was posted on, holds the
+// rollup settled at root and a manager requiring one of keys.
+func (w *window) l1(t *testing.T, root common.Hash, keys map[common.Address]l1.Key) *recording.MemoryChain {
+	t.Helper()
+	at := w.oracle.L1ParentHash
+	if at == (common.Hash{}) {
+		at = common.Hash{0x11}
+	}
+	c, err := recording.NewMemoryChain(7331, &recording.Block{Header: l1.Header{Number: l1Number, Hash: at, Time: l1Time}, Calls: w.settledAt(root, keys)})
+	require.NoError(t, err)
+	return c
+}
+
+// settledAt are the answers of the registry and manager of l1.
+func (w *window) settledAt(root common.Hash, keys map[common.Address]l1.Key) []recording.CallResult {
+	word := func(b []byte) []byte { return common.LeftPadBytes(b, 32) }
+	registry, manager := common.HexToAddress("0x01"), common.Address{0x2}
+	calls := []recording.CallResult{
+		{Call: l1.Call{To: registry, Data: protocol.EncodeRollups(w.oracle.RollupID)}, Return: append(append(word(manager[:]), root[:]...), make([]byte, 32)...)},
+	}
+	for ps, k := range keys {
+		calls = append(calls,
+			recording.CallResult{Call: l1.Call{To: manager, Data: protocol.EncodeVerificationKey(ps)}, Return: k.VKey[:]},
+			recording.CallResult{Call: l1.Call{To: ps, Data: protocol.EncodeSigner()}, Return: word(k.Signer[:])})
+	}
+	return calls
+}

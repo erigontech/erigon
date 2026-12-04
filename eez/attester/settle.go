@@ -65,21 +65,21 @@ type input struct {
 // §3).
 func readInput(in *provepb.SettlementInput) (*input, error) {
 	if n := len(in.GetAbiCalldata()); n > maxCalldata {
-		return nil, refuse(codes.InvalidArgument, "postAndVerifyBatch calldata of %d bytes, over %d", n, maxCalldata)
+		return nil, malformed("postAndVerifyBatch calldata of %d bytes, over %d", n, maxCalldata)
 	}
 	if ctx := in.GetPostingContext(); ctx != nil {
 		switch {
 		case ctx.GetChainId() != 0 || ctx.GetParentNumber() != 0:
-			return nil, refuse(codes.InvalidArgument, "posting context with chain id %d, parent number %d", ctx.GetChainId(), ctx.GetParentNumber())
+			return nil, malformed("posting context with chain id %d, parent number %d", ctx.GetChainId(), ctx.GetParentNumber())
 		case len(ctx.GetParentHash()) != 32 || common.BytesToHash(ctx.GetParentHash()) == (common.Hash{}):
-			return nil, refuse(codes.InvalidArgument, "posting context parent must be a nonzero 32-byte hash")
+			return nil, malformed("posting context parent must be a nonzero 32-byte hash")
 		case ctx.GetTargetTimestamp() == 0:
-			return nil, refuse(codes.InvalidArgument, "posting context timestamp must be nonzero")
+			return nil, malformed("posting context timestamp must be nonzero")
 		}
 	}
 	b, err := protocol.DecodeCanonicalPostAndVerifyBatch(in.GetAbiCalldata())
 	if err != nil {
-		return nil, refuse(codes.InvalidArgument, "%w", err)
+		return nil, malformed("%w", err)
 	}
 	return &input{batch: b, context: in.GetPostingContext(), blobs: len(in.GetBlobs())}, nil
 }
@@ -175,44 +175,44 @@ func (s *settlement) checkStateChain() error {
 
 // settle runs every settlement gate, in order, over window, which pre
 // parents, and in, and returns the public-inputs hash the batch's proof
-// system verifies (proof-signer SPEC §7–§12). Only a batch every gate passes
-// yields a hash.
-func settle(p *profile, window []*checked, pre common.Hash, in *input) (common.Hash, error) {
+// system verifies (proof-signer SPEC §7–§12), with the settlement it is of.
+// Only a batch every gate passes yields a hash.
+func settle(p *profile, window []*checked, pre common.Hash, in *input) (*settlement, common.Hash, error) {
 	s, err := admit(p, window, pre, in)
 	if err != nil {
-		return common.Hash{}, err
+		return nil, common.Hash{}, at("post_batch_calldata", err)
 	}
 	if err := s.checkProfile(); err != nil {
-		return common.Hash{}, err
+		return nil, common.Hash{}, at("public_inputs", err)
 	}
 	if err := s.checkStateChain(); err != nil {
-		return common.Hash{}, err
+		return nil, common.Hash{}, at("state_update_chain", err)
 	}
 	cands, err := s.checkFraming()
 	if err != nil {
-		return common.Hash{}, err
+		return nil, common.Hash{}, at("block_inspection", err)
 	}
 	if err := s.checkBinding(cands); err != nil {
-		return common.Hash{}, err
+		return nil, common.Hash{}, at("effect_prefix", err)
 	}
 	inbound, err := s.checkInbound(cands)
 	if err != nil {
-		return common.Hash{}, err
+		return nil, common.Hash{}, at("inbound_effects", err)
 	}
 	outbound, err := s.checkOutbound(cands)
 	if err != nil {
-		return common.Hash{}, err
+		return nil, common.Hash{}, at("outbound_effects", err)
 	}
 	if err := s.checkDA(cands, outbound, inbound); err != nil {
-		return common.Hash{}, err
+		return nil, common.Hash{}, at("da_payload", err)
 	}
 	custom, err := protocol.SettlementCustomData(s.batch.BlockNumber, s.terminal().block.Time(), s.parent)
 	if err != nil {
-		return common.Hash{}, refuse(codes.Internal, "custom data: %w", err)
+		return nil, common.Hash{}, at("public_inputs", refuse(codes.Internal, "custom data: %w", err))
 	}
 	hash, err := publicInputsHash(s.batch, p.rollupID, p.vkey, custom)
 	if err != nil {
-		return common.Hash{}, refuse(codes.Internal, "public inputs: %w", err)
+		return nil, common.Hash{}, at("public_inputs", refuse(codes.Internal, "public inputs: %w", err))
 	}
-	return hash, nil
+	return s, hash, nil
 }

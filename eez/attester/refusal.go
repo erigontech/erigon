@@ -32,6 +32,13 @@ type refusal struct {
 	code   codes.Code
 	err    error
 	detail *provepb.ProveFailure
+	// gate names the settlement gate that refused, empty outside them.
+	gate string
+	// expected marks an answer of normal operation, neither logged as a
+	// warning nor counted.
+	expected bool
+	// malformed marks a request no composer sends, whatever the window.
+	malformed bool
 }
 
 func (r *refusal) Error() string { return fmt.Sprintf("%s: %v", r.code, r.err) }
@@ -41,11 +48,37 @@ func refuse(code codes.Code, format string, args ...any) error {
 	return &refusal{code: code, err: fmt.Errorf(format, args...)}
 }
 
-// codeOf returns the status code err answers with: INTERNAL for any error
-// no gate classified, since only a failed invariant reaches there.
-func codeOf(err error) codes.Code {
-	if r := (*refusal)(nil); errors.As(err, &r) {
-		return r.code
+// expect is refuse for an answer of normal operation.
+func expect(code codes.Code, format string, args ...any) error {
+	return &refusal{code: code, err: fmt.Errorf(format, args...), expected: true}
+}
+
+// unsupported refuses a session control a baseline prover lacks, which
+// composers fall back from.
+func unsupported(what string) error { return expect(codes.Unimplemented, "%s", what) }
+
+// malformed refuses a request no composer sends, with INVALID_ARGUMENT.
+func malformed(format string, args ...any) error {
+	return &refusal{code: codes.InvalidArgument, err: fmt.Errorf(format, args...), malformed: true}
+}
+
+// refusalOf returns the refusal err is: INTERNAL for any error no gate
+// classified, since only a failed invariant reaches there.
+func refusalOf(err error) *refusal {
+	if r, ok := errors.AsType[*refusal](err); ok {
+		return r
 	}
-	return codes.Internal
+	return &refusal{code: codes.Internal, err: err}
+}
+
+// at names the gate that returned err, nil included.
+func at(gate string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if r, ok := errors.AsType[*refusal](err); ok {
+		r.gate = gate
+		return err
+	}
+	return &refusal{code: codes.Internal, err: err, gate: gate}
 }
