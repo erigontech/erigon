@@ -3800,6 +3800,18 @@ func TestOnNewBlockKeepsOriginalWhenUnwoundReplacementRejected(t *testing.T) {
 	require.Equal(t, 1, pending+baseFee+queued)
 }
 
+func TestRemoteBatchAboveAccountSlotsIsAccepted(t *testing.T) {
+	_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	pool.started.Store(true)
+	var txns []*TxnSlot
+	for nonce := range 2 * pool.cfg.AccountSlots {
+		txns = append(txns, newTestSenderTxnSlot(t, sender, nonce))
+	}
+	for i, reason := range submitRemoteTxns(t, pool, sender, txns...) {
+		require.Equal(t, txpoolcfg.Success, reason, "input %d", i)
+	}
+}
+
 func TestOnNewBlockKeepsUnwoundLocalTxnLocal(t *testing.T) {
 	for _, local := range []bool{true, false} {
 		t.Run(fmt.Sprintf("local=%t", local), func(t *testing.T) {

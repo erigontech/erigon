@@ -1528,20 +1528,34 @@ func (p *TxPool) validateBlobTxn(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardRe
 		return txpoolcfg.TooManyBlobs
 	}
 
-	if !isLocal && (p.all.blobCount(txn.SenderID)+uint64(blobCount)) > p.cfg.BlobSlots {
+	return p.blobLimitReason(txn, isLocal)
+}
+
+func (p *TxPool) blobLimitReason(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardReason {
+	added := p.addedBlobs(txn)
+	if blobs := p.all.blobCount(txn.SenderID) + added; !isLocal && blobs > p.cfg.BlobSlots {
 		if txn.Traced {
-			p.logger.Info(fmt.Sprintf("TX TRACING: validateTx sender blob limit exceeded idHash=%x blobs=%d, limit=%d", txn.IDHash, p.all.blobCount(txn.SenderID)+uint64(blobCount), p.cfg.BlobSlots))
+			p.logger.Info(fmt.Sprintf("TX TRACING: sender blob limit exceeded idHash=%x blobs=%d, limit=%d", txn.IDHash, blobs, p.cfg.BlobSlots))
 		}
 		return txpoolcfg.BlobSlotsOverflow
 	}
-	if p.totalBlobsInPool.Load() >= p.cfg.TotalBlobPoolLimit {
+	if added > 0 && p.totalBlobsInPool.Load() >= p.cfg.TotalBlobPoolLimit {
 		if txn.Traced {
-			p.logger.Info(fmt.Sprintf("TX TRACING: validateTx total blobs limit reached in pool limit=%d current blobs=%d", p.cfg.TotalBlobPoolLimit, p.totalBlobsInPool.Load()))
+			p.logger.Info(fmt.Sprintf("TX TRACING: total blobs limit reached in pool limit=%d current blobs=%d", p.cfg.TotalBlobPoolLimit, p.totalBlobsInPool.Load()))
 		}
 		return txpoolcfg.BlobPoolOverflow
 	}
 
 	return txpoolcfg.Success
+}
+
+// addedBlobs is how many blobs txn adds to the pool. A replacement adds only the blobs above the replaced txn's.
+func (p *TxPool) addedBlobs(txn *TxnSlot) uint64 {
+	blobs := uint64(len(txn.GetBlobHashes()))
+	if found, _ := p.all.tree.Get(newMetaTxn(txn, false, 0)); found != nil {
+		return blobs - min(blobs, uint64(len(found.TxnSlot.GetBlobHashes())))
+	}
+	return blobs
 }
 
 // validateBlobSidecar verifies the sidecar against the transaction using the active fork's
@@ -2181,6 +2195,13 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, txns []txnAdmission, cells
 		}
 		if dbg.AssertEnabled && txn.SenderID == 0 {
 			panic("senderID can't be zero")
+		}
+		// Checked again here: the pool now holds the earlier txns of the batch.
+		if !fromDB && txn.HasBlobs() {
+			if reason := p.blobLimitReason(txn, a.local); reason != txpoolcfg.Success {
+				a.reason = reason
+				continue
+			}
 		}
 		if a.frame.validation != nil {
 			// Inputs can share a slot. Attach this result after the duplicate check so

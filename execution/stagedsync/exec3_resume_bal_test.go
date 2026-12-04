@@ -443,7 +443,7 @@ func (fx *resumeBALFixture) moveToStateFiles(t *testing.T, db kv.TemporalRwDB, d
 
 // exec runs block through the parallel executor from point and returns the
 // invalid-block verdict and the operational error, at most one of them set.
-func (fx *resumeBALFixture) exec(t *testing.T, block *types.Block, point resumePoint) (*blockVerdict, error) {
+func (fx *resumeBALFixture) exec(t *testing.T, block *types.Block, point resumePoint) (*RejectedBlockError, error) {
 	t.Helper()
 	ctx := context.Background()
 	logger := log.New()
@@ -548,12 +548,12 @@ func TestResumedBlockValidatesBlockAccessList(t *testing.T) {
 			require.NoError(t, err)
 			if !tc.wantMismatch {
 				if verdict != nil {
-					t.Fatal(verdict.err)
+					t.Fatal(verdict)
 				}
 				return
 			}
 			require.NotNil(t, verdict)
-			require.ErrorContains(t, verdict.err, "block access list mismatch")
+			require.ErrorContains(t, verdict, "block access list mismatch")
 		})
 	}
 }
@@ -580,12 +580,12 @@ func TestResumedBlockFromStateFilesValidatesBlockAccessList(t *testing.T) {
 			require.NoError(t, err)
 			if !tc.wantMismatch {
 				if verdict != nil {
-					t.Fatal(verdict.err)
+					t.Fatal(verdict)
 				}
 				return
 			}
 			require.NotNil(t, verdict)
-			require.ErrorContains(t, verdict.err, "block access list mismatch")
+			require.ErrorContains(t, verdict, "block access list mismatch")
 		})
 	}
 }
@@ -630,7 +630,7 @@ func TestResumedBlockWithWrongRequestsHashIsInvalid(t *testing.T) {
 		verdict, err := fx.exec(t, block, point)
 		require.NoError(t, err, "resume point %d", point)
 		require.NotNil(t, verdict, "resume point %d", point)
-		require.ErrorIs(t, verdict.err, rules.ErrInvalidBlock, "resume point %d", point)
+		require.ErrorIs(t, verdict, rules.ErrInvalidBlock, "resume point %d", point)
 	}
 }
 

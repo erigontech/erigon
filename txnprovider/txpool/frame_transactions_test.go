@@ -3178,3 +3178,17 @@ func TestFramePoolSenderAdoptsCode(t *testing.T) {
 	require.Equal(t, txpoolcfg.InvalidSender, reason)
 	require.Contains(t, pool.byHash, string(frame.IDHash[:]))
 }
+
+func TestAddedBlobsOfKeyedFrame(t *testing.T) {
+	_, pool, sender := keyedFramePoolEnv(t)
+	frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1}).Txn.(*types.FrameTransaction)
+	keyed := framePoolSlotWithBlob(t, frame)
+	keyed.SenderID = 7
+	ordinary := makeBlobSlot(1, false)
+	ordinary.SenderID, ordinary.Nonce = keyed.SenderID, keyed.Nonce
+	require.EqualValues(t, 1, pool.addedBlobs(keyed))
+
+	pool.all.replaceOrInsert(newMetaTxn(keyed, false, 0), pool.logger)
+	require.Zero(t, pool.addedBlobs(keyed), "replaces the pooled keyed frame")
+	require.EqualValues(t, 2, pool.addedBlobs(&ordinary), "account nonces do not conflict with keyed ones")
+}

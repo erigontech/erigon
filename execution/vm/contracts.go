@@ -35,6 +35,7 @@ import (
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fp"
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	"github.com/consensys/gnark-crypto/ecc/bn254"
+	bn254fr "github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	evmone "github.com/erigontech/evmone_precompiles"
 	"github.com/holiman/uint256"
 
@@ -609,6 +610,13 @@ var (
 	errModExpModulusLengthTooLarge  = errors.New("modulus length is too large")
 )
 
+// PLONK verifiers invert BN254 scalars with MODEXP: base^(p-2) mod p is the inverse of base
+// for a prime p, and 0 for base 0.
+var (
+	bn254FrModulus    = bn254fr.Modulus().Bytes()
+	bn254FrInverseExp = new(big.Int).Sub(bn254fr.Modulus(), big.NewInt(2)).Bytes()
+)
+
 func (c *bigModExp) Run(input []byte) ([]byte, error) {
 	// TODO: This can be done without any allocation.
 	header := getData(input, 0, 3*32)
@@ -663,6 +671,12 @@ func (c *bigModExp) Run(input []byte) ([]byte, error) {
 	case len(base) > 0 && !bitutil.TestBytes(base[:len(base)-1]) && base[len(base)-1] == 1:
 		// If base == 1 (and mod > 1), then the result is 1
 		result[modLen-1] = 1
+	case bytes.Equal(mod, bn254FrModulus) && bytes.Equal(exp, bn254FrInverseExp):
+		var inverse bn254fr.Element
+		inverse.SetBytes(base)
+		inverse.Inverse(&inverse)
+		out := inverse.Bytes()
+		copy(result, out[:])
 	case modLen > 32 && smallExp && (exp[len(exp)-1] <= 1 || modLen > 192):
 		// math/big computes exponent 1 as a single remainder, while evmone converts the base into
 		// Montgomery form. Above 1536-bit moduli, math/big is faster for the smallest exponents,

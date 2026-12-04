@@ -111,10 +111,10 @@ func TestUnresolvableAdoptionProducesBlockVerdict(t *testing.T) {
 		verdict, err := fx.exec(t, block, point)
 		require.NoError(t, err, "resume point %d", point)
 		require.NotNil(t, verdict)
-		require.Equal(t, block.NumberU64(), verdict.blockNum)
-		require.Equal(t, block.Hash(), verdict.blockHash)
-		require.ErrorIs(t, verdict.err, rules.ErrInvalidBlock)
-		require.ErrorIs(t, verdict.err, types.ErrInvalidBlockAccessList)
+		require.Equal(t, block.NumberU64(), verdict.Number)
+		require.Equal(t, block.Hash(), verdict.Hash)
+		require.ErrorIs(t, verdict, rules.ErrInvalidBlock)
+		require.ErrorIs(t, verdict, types.ErrInvalidBlockAccessList)
 	}
 }
 

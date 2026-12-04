@@ -94,7 +94,7 @@ type parallelExecutor struct {
 	// exec() returns an operational error: operational outranks verdict outranks
 	// exhaustion, so the stage boundary classifies on these fields, never by
 	// errors.Is over a joined error.
-	verdict     *blockVerdict
+	verdict     *RejectedBlockError
 	exhausted   *ErrLoopExhausted
 	execWorkers []*exec.WorkerContext
 	stopWorkers func()
@@ -602,7 +602,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						// commit-side infrastructure error (not an ErrInvalidBlock) is
 						// operational and surfaces as the error return, no bad block.
 						if errors.Is(fail.err, rules.ErrInvalidBlock) {
-							pe.verdict = &blockVerdict{blockNum: fail.block, blockHash: fail.blockHash, err: fail.err}
+							pe.verdict = &RejectedBlockError{Number: fail.block, Hash: fail.blockHash, Err: fail.err}
 							return nil
 						}
 						return fail.err
@@ -623,7 +623,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						return context.Cause(executorContext)
 					}
 					if missing := applyLoopMissingBlocks(txResultBlocks, appliedBlocks); len(missing) > 0 {
-						pe.verdict = &blockVerdict{blockNum: lastBlockResult.BlockNum, err: fmt.Errorf("%w: apply loop exited (lastBlockResult=%d maxBlockNum=%d) but %d block(s) had tx-results without a blockResult: %v",
+						pe.verdict = &RejectedBlockError{Number: lastBlockResult.BlockNum, Err: fmt.Errorf("%w: apply loop exited (lastBlockResult=%d maxBlockNum=%d) but %d block(s) had tx-results without a blockResult: %v",
 							rules.ErrInvalidBlock, lastBlockResult.BlockNum, pe.maxBlockNum, len(missing), missing)}
 						return nil
 					}
@@ -1435,18 +1435,6 @@ func applyLoopMissingBlocks(txResultBlocks, appliedBlocks map[uint64]struct{}) [
 		}
 	}
 	return missing
-}
-
-// blockVerdict is a definitive invalid-block verdict from the apply loop's
-// fail-candidate decision point: err wraps rules.ErrInvalidBlock (a wrong trie
-// root additionally matches ErrWrongTrieRoot). It travels as data, not as an
-// error, and only out of a run whose executor stayed healthy — an operational
-// failure in the same batch withholds it, because the machinery that produced the
-// verdict was itself failing.
-type blockVerdict struct {
-	blockNum  uint64
-	blockHash common.Hash
-	err       error
 }
 
 // failCandidate is the apply loop's running "worst" block-validity failure across
