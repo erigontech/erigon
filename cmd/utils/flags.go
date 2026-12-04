@@ -51,13 +51,13 @@ import (
 	"github.com/erigontech/erigon/common"
 	libkzg "github.com/erigontech/erigon/common/crypto/kzg"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/iouring"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/mmap"
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/downloader/downloadercfg"
-	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/snapcfg"
 	dbstate "github.com/erigontech/erigon/db/state"
@@ -214,7 +214,7 @@ var (
 	}
 	TxPoolAccountSlotsFlag = cli.Uint64Flag{
 		Name:  "txpool.accountslots",
-		Usage: "Minimum number of executable transaction slots guaranteed per account",
+		Usage: "Minimum executable slots guaranteed per account. Also caps frame transactions per validation proxy (at least one)",
 		Value: txpoolcfg.DefaultConfig.AccountSlots,
 	}
 	TxPoolBlobSlotsFlag = cli.Uint64Flag{
@@ -2006,7 +2006,7 @@ func warnParallelCommitmentDeprecated(ctx *cli.Command, logger log.Logger) {
 	}
 }
 
-func setCommitmentV3(nodeCtx context.Context, ctx *cli.Command, dirs datadir.Dirs, chain string, logger log.Logger, snCfg ethconfig.BlocksFreezing) {
+func setCommitmentV3(ctx *cli.Command, dirs datadir.Dirs, chain string, logger log.Logger, snCfg ethconfig.BlocksFreezing) {
 	if ctx.IsSet(ExperimentalCommitmentV3Flag.Name) {
 		on := ctx.Bool(ExperimentalCommitmentV3Flag.Name)
 		envV3, envSet, _, err := commitmentV3Env()
@@ -2019,9 +2019,9 @@ func setCommitmentV3(nodeCtx context.Context, ctx *cli.Command, dirs datadir.Dir
 		statecfg.SetCommitmentV3(on)
 		return
 	}
-	v3, found, err := SetCommitmentV3FromDatadir(nodeCtx, dirs, logger, nil)
+	v3, found, _, err := SetCommitmentV3FromFiles(dirs)
 	if err != nil {
-		Fatalf("reading the commitment state of the datadir: %v", err)
+		Fatalf("reading the commitment files of the datadir: %v", err)
 	}
 	if found {
 		logger.Info("[commitment] the datadir selects the commitment trie", "v3", v3)
@@ -2056,25 +2056,6 @@ func commitmentV3Env() (v3, set bool, name string, err error) {
 	}
 }
 
-func SetCommitmentV3FromDatadir(ctx context.Context, dirs datadir.Dirs, logger log.Logger, db kv.RoDB) (v3, found bool, err error) {
-	v3, set, _, err := commitmentV3Env()
-	if err != nil {
-		return false, false, err
-	}
-	if set {
-		statecfg.SetCommitmentV3(v3)
-		return v3, false, nil
-	}
-	v3, found, err = dbstate.CommitmentV3OfDatadir(ctx, dirs, logger, db)
-	if err != nil {
-		return false, false, err
-	}
-	if found {
-		statecfg.SetCommitmentV3(v3)
-	}
-	return v3, found, nil
-}
-
 func SetCommitmentV3FromFiles(dirs datadir.Dirs) (v3, found bool, envName string, err error) {
 	if v3, set, name, err := commitmentV3Env(); err != nil || set {
 		if err != nil {
@@ -2105,7 +2086,7 @@ func warnLegacyCommitmentDatadir(dirs datadir.Dirs, chain string, logger log.Log
 		} else {
 			datadirArg := `"` + dirs.DataDir + `"`
 			if runtime.GOOS != "windows" {
-				datadirArg = "'" + strings.ReplaceAll(dirs.DataDir, "'", "'\\''") + "'"
+				datadirArg = dir.ShellQuote(dirs.DataDir)
 			}
 			logger.Warn("[commitment] to move this node to the v3 trie: stop erigon, run the command at the end of this line, then start erigon with the same flags; it downloads the v3 snapshots and executes from them: erigon seg reset --datadir=" + datadirArg + " --chain=" + chain)
 			logger.Warn("[commitment] `erigon seg reset` removes chaindata and the snapshot files that are not in the published snapshot list, which includes the legacy commitment files; add --dry-run to list them first")
@@ -2120,7 +2101,8 @@ func RpcGasCap(ctx *cli.Command) uint64 {
 }
 
 // SetEthConfig applies eth-related command line flags to the config.
-func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg.Config, cfg *ethconfig.Config, logger log.Logger) {
+// SetEthConfig returns a nil downloader config when an external downloader is used.
+func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg.Config, cfg *ethconfig.Config, logger log.Logger) (downloaderCfg *downloadercfg.Cfg) {
 	if !ctx.Bool(MCPDisableFlag.Name) && ctx.String(MCPAddrFlag.Name) != "" {
 		cfg.MCPAddress = fmt.Sprintf("%s:%d", ctx.String(MCPAddrFlag.Name), ctx.Uint(MCPPortFlag.Name))
 	}
@@ -2215,7 +2197,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	cfg.Ethstats = ctx.String(EthStatsURLFlag.Name)
 
 	warnParallelCommitmentDeprecated(ctx, logger)
-	setCommitmentV3(nodeCtx, ctx, nodeConfig.Dirs, chain, logger, cfg.Snapshot)
+	setCommitmentV3(ctx, nodeConfig.Dirs, chain, logger, cfg.Snapshot)
 
 	cfg.FcuTimeout = ctx.Duration(FcuTimeoutFlag.Name)
 	cfg.FcuBackgroundPrune = ctx.Bool(FcuBackgroundPruneFlag.Name)
@@ -2355,7 +2337,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 				webseedsList = append(webseedsList, known...)
 			}
 		}
-		cfg.Downloader, err = downloadercfg.New(
+		downloaderCfg, err = downloadercfg.New(
 			nodeCtx,
 			cfg.Dirs,
 			version,
@@ -2377,7 +2359,13 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 		if err != nil {
 			panic(err)
 		}
-		downloadernat.DoNat(nodeConfig.P2P.NAT, cfg.Downloader.ClientConfig, logger)
+		downloadernat.DoNat(nodeConfig.P2P.NAT, downloaderCfg.ClientConfig, logger)
+		if ctx.Bool(DisableIPV6.Name) {
+			downloaderCfg.ClientConfig.DisableIPv6 = true
+		}
+		if ctx.Bool(DisableIPV4.Name) {
+			downloaderCfg.ClientConfig.DisableIPv4 = true
+		}
 	}
 
 	if ctx.IsSet(ErigondbDomainStepsInFrozenFileFlag.Name) {
@@ -2398,6 +2386,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 		cfg.ErigondbDomainStepsInFrozenFile = &v
 	}
 	cfg.CommitmentPlainValues = CommitmentPlainValuesFromCtx(ctx)
+	return downloaderCfg
 }
 
 // CommitmentPlainValuesFromCtx returns the parsed --commitment.plainValues override:

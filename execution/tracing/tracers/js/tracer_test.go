@@ -24,6 +24,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -378,6 +379,22 @@ func TestFaultStateGasWithoutStep(t *testing.T) {
 	require.JSONEq(t, `[100,200,10,-300]`, string(result))
 }
 
+func TestSetCodeFromEvmdisTracer(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = new(uint64)
+	tracer, err := tracers.New("evmdisTracer", nil, nil)
+	require.NoError(t, err)
+	out, err := runTrace(tracer, testCtx(), config, []byte{byte(vm.PUSH1), 0x42, byte(vm.SETCODEFROM), byte(vm.STOP)})
+	require.NoError(t, err)
+	var ops []struct {
+		Result []string `json:"result"`
+	}
+	require.NoError(t, json.Unmarshal(out, &ops))
+	require.Len(t, ops, 3)
+	require.Equal(t, []string{"42"}, ops[0].Result)
+	require.Equal(t, []string{"0"}, ops[1].Result)
+}
+
 func TestLegacyCallGasUsage(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -512,9 +529,11 @@ func TestGetCodeBufferDoesNotAliasState(t *testing.T) {
 func TestConstructorStopsWhenCancelled(t *testing.T) {
 	t.Parallel()
 	for name, code := range map[string]string{
-		"tracer body": "(function(){ while (true) {} })()",
-		"setup":       "{result: function() {}, fault: function() {}, setup: function() { while (true) {} }}",
-		"getter":      "{get result() { while (true) {} }, fault: function() {}}",
+		"tracer body":                   "(function(){ while (true) {} })()",
+		"setup":                         "{result: function() {}, fault: function() {}, setup: function() { while (true) {} }}",
+		"getter":                        "{get result() { while (true) {} }, fault: function() {}}",
+		"getter throws a looping proxy": "{get result() { throw new Proxy({}, {getPrototypeOf: function() { while (true) {} }}) }, fault: function() {}}",
+		"getter throws a proxy that loops when printed": "{get result() { throw new Proxy({}, {get: function() { while (true) {} }}) }, fault: function() {}}",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -533,6 +552,60 @@ func TestConstructorStopsWhenCancelled(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTracerErrorDoesNotRunJavaScript(t *testing.T) {
+	t.Parallel()
+	const trap = `new Proxy({}, {getPrototypeOf: function() { throw new Error("trap") }})`
+	for name, code := range map[string]string{
+		"constructor": `{get result() { throw ` + trap + ` }, fault: function() {}}`,
+		"result":      `{result: function() { throw ` + trap + ` }, fault: function() {}}`,
+		"step":        `{step: function() { throw ` + trap + ` }, result: function() {}, fault: function() {}}`,
+		"marshal":     `{result: function() { return {toJSON: function() { throw ` + trap + ` }} }, fault: function() {}}`,
+		"interrupt while printing": `{result: function() {
+			var a = []; Object.defineProperty(a, Symbol.iterator, {get: function() { throw ` + trap + ` }})
+			throw {toString: function() { return toHex(a) }}
+		}, fault: function() {}}`,
+		"converter": `{setup: function() {
+			var f = function() { throw ` + trap + ` }
+			Math.floor = f; Math.ceil = f; String.prototype.split = f
+		}, result: function() {}, fault: function() {}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var err error
+			require.NotPanics(t, func() {
+				var tracer *tracers.Tracer
+				if tracer, err = newJsTracer(code, new(tracers.Context), nil); err == nil {
+					_, err = runTrace(tracer, testCtx(), chain.AllProtocolChanges, nil)
+				}
+			})
+			require.Error(t, err)
+			require.NotPanics(t, func() { _ = errors.Is(err, io.EOF) })
+		})
+	}
+}
+
+func TestTimeoutWhilePrintingInterruptIsKept(t *testing.T) {
+	t.Parallel()
+	const code = `{result: function() {
+		var a = []; Object.defineProperty(a, Symbol.iterator, {get: function() { throw {toString: function() { while (true) {} }} }})
+		toHex(a)
+	}, fault: function() {}}`
+	tracer, err := newJsTracer(code, new(tracers.Context), nil)
+	require.NoError(t, err)
+	timeout := errors.New("execution timeout")
+	defer time.AfterFunc(100*time.Millisecond, func() { tracer.Stop(timeout) }).Stop()
+	_, err = tracer.GetResult()
+	require.ErrorIs(t, err, timeout)
+}
+
+func TestMarshalErrorDescribesStackOverflow(t *testing.T) {
+	t.Parallel()
+	tracer, err := newJsTracer(`{result: function() { return {toJSON: function() { throw {toString: function() { return String(this) }} }} }, fault: function() {}}`, new(tracers.Context), nil)
+	require.NoError(t, err)
+	_, err = runTrace(tracer, testCtx(), chain.AllProtocolChanges, nil)
+	require.ErrorContains(t, err, "maximum call stack size")
 }
 
 func TestTracerInterfaceErrors(t *testing.T) {
