@@ -123,10 +123,10 @@ func (result *ExecutionResult) Revert() []byte {
 
 type (
 	// CanTransferFunc is the signature of a transfer guard function
-	CanTransferFunc func(IntraBlockState, accounts.Address, uint256.Int) (bool, error)
+	CanTransferFunc func(TransactionState, accounts.Address, uint256.Int) (bool, error)
 
 	// TransferFunc is the signature of a transfer function
-	TransferFunc func(IntraBlockState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error
+	TransferFunc func(TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error
 
 	// GetHashFunc returns the nth block hash in the blockchain
 	// and is used by the BLOCKHASH EVM op code.
@@ -134,11 +134,11 @@ type (
 
 	// PostApplyMessageFunc is an extension point to execute custom logic at the end of core.ApplyMessage.
 	// Used to clear out the authority code at end of tx.
-	PostApplyMessageFunc func(ibs IntraBlockState, sender accounts.Address, coinbase accounts.Address, result *ExecutionResult, chainRules *chain.Rules)
+	PostApplyMessageFunc func(ibs TransactionState, sender accounts.Address, coinbase accounts.Address, result *ExecutionResult, chainRules *chain.Rules)
 )
 
-// IntraBlockState is an EVM database for full state querying.
-type IntraBlockState interface {
+// TransactionState is an EVM database for full state querying.
+type TransactionState interface {
 	SubBalance(accounts.Address, uint256.Int, tracing.BalanceChangeReason) error
 	AddBalance(accounts.Address, uint256.Int, tracing.BalanceChangeReason) error
 	GetBalance(accounts.Address) (uint256.Int, error)

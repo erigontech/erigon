@@ -17,9 +17,13 @@
 package state
 
 import (
+	"io"
+
 	"github.com/erigontech/erigon/common/clonable"
 	"github.com/erigontech/erigon/diagnostics/metrics"
 )
+
+var decodedStateSize = metrics.GetOrCreateHistogram("decode_ssz_beacon_state_size")
 
 func (b *CachingBeaconState) EncodeSSZ(buf []byte) ([]byte, error) {
 	bts, err := b.BeaconState.EncodeSSZ(buf)
@@ -31,13 +35,21 @@ func (b *CachingBeaconState) EncodeSSZ(buf []byte) ([]byte, error) {
 	return bts, nil
 }
 
+func (b *CachingBeaconState) EncodeSSZTo(w io.Writer) error {
+	if err := b.BeaconState.EncodeSSZTo(w); err != nil {
+		return err
+	}
+	sz := metrics.NewHistTimer("encode_ssz_beacon_state_size")
+	sz.Observe(float64(b.EncodingSizeSSZ()))
+	return nil
+}
+
 func (b *CachingBeaconState) DecodeSSZ(buf []byte, version int) error {
 	b.publicKeyIndices = pubkeyIndex{}
 	if err := b.BeaconState.DecodeSSZ(buf, version); err != nil {
 		return err
 	}
-	sz := metrics.NewHistTimer("decode_ssz_beacon_state_size")
-	sz.Observe(float64(len(buf)))
+	decodedStateSize.Observe(float64(len(buf)))
 	return b.InitBeaconState()
 }
 

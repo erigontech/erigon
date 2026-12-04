@@ -179,7 +179,7 @@ func (m *indexCountingMemBatch) IndexAdd(table kv.InvertedIdx, key []byte, txNum
 	return m.TemporalMemBatch.IndexAdd(table, key, txNum)
 }
 
-// Finalize system calls share an IntraBlockState and txIndex, so GetRawLogs
+// Finalize system calls share an TransactionState and txIndex, so GetRawLogs
 // returns all logs collected so far. Indexing that list after each call would
 // index earlier logs again. Count index additions before storage deduplicates
 // equal (key, txNum) pairs, which would hide that duplication in index queries.
@@ -269,7 +269,7 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 		WriteHeader: state.WriteHeader{Address: created, Path: state.NoncePath, Version: regular.Version()},
 		Val:         1,
 	})
-	be.versionMap.FlushWrites(workerWrites, false)
+	be.blockState.FlushWrites(workerWrites, false)
 
 	be.execTasks.setInProgress(0)
 	res, err := be.nextResult(t.Context(), pe, &exec.TxResult{

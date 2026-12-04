@@ -28,7 +28,7 @@ func TestPushSnapshotHotPathNoAllocs(t *testing.T) {
 		}
 	})
 	if delta := constructAndPush - construct; delta >= 1 {
-		t.Fatalf("16 PushSnapshots on a fresh IntraBlockState allocated %.1f times", delta)
+		t.Fatalf("16 PushSnapshots on a fresh TransactionState allocated %.1f times", delta)
 	}
 }
 
@@ -45,7 +45,6 @@ func TestVersionedRevertFirstStorageWriteAfterRead(t *testing.T) {
 			ibs := New(newAccountStateReader())
 			ibs.SetTxContext(0, 0)
 			ibs.SetVersion(0)
-			ibs.SetVersionMap(NewVersionMap(nil))
 
 			_, err := ibs.GetState(addr, keyA)
 			require.NoError(t, err)
