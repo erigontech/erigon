@@ -111,7 +111,7 @@ func (t *Trie) Prove(key []byte, fromLevel int, storage bool) ([][]byte, error) 
 			} else {
 				tn = nil
 			}
-		case ValueNode:
+		case leafValue:
 			tn = nil
 		case HashNode, *HashNode:
 			return nil, fmt.Errorf("encountered hashNode unexpectedly, key %x, fromLevel %d", key, fromLevel)
@@ -198,7 +198,7 @@ func (t *Trie) WitnessNodesForKeys(hexKeys [][]byte) ([][]byte, error) {
 				} else {
 					tn = n.Storage
 				}
-			case ValueNode:
+			case leafValue:
 				tn = nil
 			case HashNode, *HashNode:
 				tn = nil
@@ -416,7 +416,7 @@ func decodeFull(elems []byte) (*FullNode, error) {
 		return nil, err
 	}
 	if len(val) > 0 {
-		n.Children[16] = ValueNode(val)
+		n.Children[16] = retainedValueNode{ValueNode: val, encoded: true}
 	}
 	return n, nil
 }
@@ -434,7 +434,7 @@ func decodeShort(elems []byte) (*ShortNode, error) {
 		}
 		return &ShortNode{
 			Key: kb.ToHex(),
-			Val: ValueNode(val),
+			Val: retainedValueNode{ValueNode: val, encoded: true},
 		}, nil
 	}
 
@@ -533,14 +533,14 @@ func verifyProof(root common.Hash, key []byte, proofs map[common.Hash]Node, used
 			}
 			nextIndex++
 			delete(used, h)
-		case ValueNode:
+		case leafValue:
 			if len(key) != 0 {
 				return nil, fmt.Errorf("value node should have zero length remaining in key %x", key)
 			}
 			for hash, raw := range used {
 				return nil, fmt.Errorf("not all proof elements were used hash=%x index=%d value=%x decoded=%#v", hash, raw.index, raw.value, proofs[hash])
 			}
-			return nt, nil
+			return nt.valueBytes(), nil
 		default:
 			return nil, fmt.Errorf("unexpected type: %T", node)
 		}

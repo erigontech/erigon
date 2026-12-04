@@ -63,6 +63,16 @@ type (
 		hash []byte
 	}
 	ValueNode []byte
+	leafValue interface {
+		Node
+		valueBytes() []byte
+		isRLPEncoded(trieDefault bool) bool
+	}
+	// A retained value keeps the encoding its builder used, even in a trie with a different default.
+	retainedValueNode struct {
+		ValueNode
+		encoded bool
+	}
 
 	AccountNode struct {
 		accounts.Account
@@ -78,6 +88,14 @@ type (
 // nilValueNode is used when collapsing internal trie nodes for hashing, since
 // unset hasState need to serialize correctly.
 var nilValueNode = ValueNode(nil)
+
+func (n ValueNode) valueBytes() []byte               { return n }
+func (ValueNode) isRLPEncoded(trieDefault bool) bool { return trieDefault }
+func (n retainedValueNode) isRLPEncoded(bool) bool   { return n.encoded }
+
+func (n retainedValueNode) EncodeRLP(w io.Writer) error {
+	return rlp.Encode(w, n.ValueNode)
+}
 
 func NewHashNode(hash []byte) *HashNode {
 	return &HashNode{hash: hash}

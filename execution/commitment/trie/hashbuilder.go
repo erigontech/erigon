@@ -121,9 +121,14 @@ func (hb *HashBuilder) leaf(key []byte, val rlp.RlpSerializable, retain bool) er
 	hb.hashStack = append(hb.hashStack, hb.hashBuf[:]...)
 	var node Node
 	// Embedded RLP cannot distinguish a raw value from its already-encoded form.
-	_, encoded := val.(rlp.RlpEncodedBytes)
+	var encoded bool
+	switch val.(type) {
+	case rlp.RlpEncodedBytes, *rlp.RlpEncodedBytes:
+		encoded = true
+	}
 	if retain || (!encoded && len(hb.topHash()) < length2.Hash) {
-		s := &ShortNode{Key: bytes.Clone(key), Val: ValueNode(bytes.Clone(val.RawBytes()))}
+		value := retainedValueNode{ValueNode: bytes.Clone(val.RawBytes()), encoded: encoded}
+		s := NewShortNode(bytes.Clone(key), value)
 		hb.setTopReference(&s.ref)
 		node = s
 	}

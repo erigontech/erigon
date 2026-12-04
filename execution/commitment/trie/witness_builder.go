@@ -209,8 +209,8 @@ func (b *WitnessBuilder) makeBlockWitness(
 	switch n := nd.(type) {
 	case nil:
 		return nil
-	case ValueNode:
-		return b.addLeafOp(hex, n)
+	case leafValue:
+		return b.addLeafOp(hex, n.valueBytes())
 	case *AccountNode:
 		return processAccountNode(hex, hex, n)
 	case *ShortNode:
@@ -221,8 +221,8 @@ func (b *WitnessBuilder) makeBlockWitness(
 		}
 		hexVal := concat(hex, h...)
 		switch v := n.Val.(type) {
-		case ValueNode:
-			return b.addLeafOp(n.Key, v[:])
+		case leafValue:
+			return b.addLeafOp(n.Key, v.valueBytes())
 		case *AccountNode:
 			return processAccountNode(n.Key, hexVal, v)
 		default:
