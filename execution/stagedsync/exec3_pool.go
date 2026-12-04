@@ -34,6 +34,7 @@ type poolTask struct {
 }
 
 type poolWorker struct {
+	id int // probe
 	w  *exec.WorkerContext
 	tx kv.TemporalTx
 }
@@ -82,8 +83,8 @@ func newTaskPool(pe *parallelExecutor, base []*exec.WorkerContext) *taskPool {
 		p.mu.Unlock()
 		p.cond.Broadcast()
 	})
-	for _, w := range base {
-		pe.runWG.Go(func() { p.workerLoop(&poolWorker{w: w}) })
+	for i, w := range base {
+		pe.runWG.Go(func() { p.workerLoop(&poolWorker{w: w, id: i}) })
 	}
 	return p
 }
@@ -92,6 +93,7 @@ func (p *taskPool) push(pt *poolTask) {
 	if p == nil {
 		return
 	}
+	cpEv('P', pt.tv.index, 0)
 	p.mu.Lock()
 	heap.Push(&p.queue, pt)
 	p.mu.Unlock()
@@ -117,7 +119,9 @@ func (p *taskPool) workerLoop(wk *poolWorker) {
 		}
 	}()
 	for pt := p.pop(); pt != nil; pt = p.pop() {
+		cpEv('S', pt.tv.index, wk.id)
 		pt.step(p, wk)
+		cpEv('X', pt.tv.index, wk.id)
 		wk.w.PublishReadMetrics()
 	}
 }
@@ -150,6 +154,7 @@ func (pe *parallelExecutor) dispatchPoolTask(be *blockExecutor, tv *taskVersion)
 func (pt *poolTask) send(p *taskPool, r *exec.TxResult) {
 	select {
 	case p.pe.results <- r:
+		cpEv('D', pt.tv.index, 0)
 	case <-p.pe.workersCtx.Done():
 	}
 }
@@ -254,7 +259,10 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	if poolOnRun != nil {
 		poolOnRun(int(tv.version.Incarnation) + 1)
 	}
-	return pt.afterRun(p, wk.w.RunTxTask(tv), finalExec)
+	cpEv('R', tv.index, wk.id)
+	res := wk.w.RunTxTask(tv)
+	cpEv('E', tv.index, wk.id)
+	return pt.afterRun(p, res, finalExec)
 }
 
 // afterRun decides what follows a run: re-run, publish, or wait for the read target.
