@@ -2,7 +2,7 @@
 
 ### Breaking Changes
 
-- db: the transaction lookup table in `chaindata` is now ordered by block, so prune no longer scans it. The first start clears the table and the sync fills it again, and the DB schema version becomes 7.2: older Erigon versions and an older local `rpcdaemon --datadir` refuse the datadir. To downgrade, remove `chaindata/`. Upgrade a local `rpcdaemon` together with `erigon`.
+- db: the transaction lookup table in `chaindata` is now ordered by block, so prune no longer scans it. The first start clears the table and the sync fills it again, and the DB schema version becomes 7.2: older Erigon versions and an older local `rpcdaemon --datadir` refuse the datadir. To downgrade, remove `chaindata/`. Upgrade a local `rpcdaemon` together with `erigon` (#27312).
 
 # Erigon v3.9.0 — TBD
 
