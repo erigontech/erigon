@@ -376,10 +376,10 @@ func VerifyHeaderWithParent(config *chain.Config, header, parent *types.Header) 
 	}
 	blobGasUsed := *header.BlobGasUsed
 	if maxBlobGas := config.GetMaxBlobGasPerBlock(header.Time); blobGasUsed > maxBlobGas {
-		return fmt.Errorf("%w: blobGasUsed %d, max %d", misc.ErrMaxBlobGasUsed, blobGasUsed, maxBlobGas)
+		return fmt.Errorf("%w: %w: blobGasUsed %d, max %d", rules.ErrInvalidBlock, misc.ErrMaxBlobGasUsed, blobGasUsed, maxBlobGas)
 	}
 	if blobGasUsed%params.GasPerBlob != 0 {
-		return fmt.Errorf("blobGasUsed %d must be a multiple of %d", blobGasUsed, params.GasPerBlob)
+		return fmt.Errorf("%w: blobGasUsed %d must be a multiple of %d", rules.ErrInvalidBlock, blobGasUsed, params.GasPerBlob)
 	}
 	expectedExcessBlobGas := misc.CalcExcessBlobGas(config, parent, header.Time)
 	if *header.ExcessBlobGas != expectedExcessBlobGas {

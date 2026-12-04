@@ -248,6 +248,59 @@ func TestValidateChainWithLastTxNumOfBlockAtStepBoundary(t *testing.T) {
 	require.Equal(t, chainPack.Headers[0].Root, common.BytesToHash(root))
 }
 
+type headerErrorEngine struct {
+	rules.Engine
+	hash common.Hash
+	err  error
+}
+
+func (e *headerErrorEngine) VerifyHeader(chain rules.ChainHeaderReader, header *types.Header, seal bool) error {
+	if header.Hash() == e.hash {
+		return e.err
+	}
+	return e.Engine.VerifyHeader(chain, header, seal)
+}
+
+func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
+	engine := &headerErrorEngine{Engine: ethash.NewFaker()}
+	m := execmoduletester.New(t, execmoduletester.WithEngine(engine))
+	chain, err := m.GenerateChain(2, nil)
+	require.NoError(t, err)
+	parent, head := chain.Blocks[0], chain.Blocks[1]
+	_, err = m.InsertBlocks(t.Context(), chain.Blocks)
+	require.NoError(t, err)
+	engine.hash = head.Hash()
+	forkchoice := func() (execmodule.ForkChoiceResult, error) {
+		result, err := m.ExecModule.UpdateForkChoice(t.Context(), head.Hash(), common.Hash{}, common.Hash{})
+		m.ExecModule.WaitIdle(t.Context())
+		return result, err
+	}
+
+	engine.err = rules.ErrUnknownAncestor
+	_, err = forkchoice()
+	require.ErrorIs(t, err, rules.ErrUnknownAncestor)
+
+	// Catch-up can record a canonical parent before execution reaches its height.
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		return rawdb.WriteCanonicalHash(tx, parent.Hash(), parent.NumberU64())
+	}))
+	engine.err = rules.ErrInvalidBlock
+	result, err := forkchoice()
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+	require.Equal(t, common.Hash{}, result.LatestValidHash, "the canonical parent has not been executed")
+	require.Contains(t, result.ValidationError, engine.err.Error())
+
+	parentResult := updateForkChoice(t, m, parent.Hash(), common.Hash{}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusSuccess, parentResult.Status)
+	_, err = m.InsertBlocks(t.Context(), []*types.Block{head})
+	require.NoError(t, err)
+	result, err = forkchoice()
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+	require.Equal(t, parent.Hash(), result.LatestValidHash)
+}
+
 func TestUpdateForkChoiceRecoversAfterRejectingSiblingHashes(t *testing.T) {
 	forEachFlushingMode(t, func(t *testing.T, parallel bool) {
 		for _, field := range []string{"safe", "finalized"} {

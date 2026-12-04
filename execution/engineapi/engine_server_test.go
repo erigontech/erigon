@@ -733,6 +733,9 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 		require.Equal(t, engine_types.InvalidStatus, status.Status)
 		require.Nil(t, status.LatestValidHash)
 		requireNotStored(t, m, child)
+		v1, v2 := bodiesServedByHash(t, srv, valid.Hash())
+		require.Equal(t, []bool{true}, v1, "parent body in V1")
+		require.Equal(t, []bool{true}, v2, "parent body in V2")
 
 		require.Equal(t, engine_types.ValidStatus, submit(t, valid, []common.Hash{}).Status)
 		resp, err := srv.ForkchoiceUpdatedV3(t.Context(), &engine_types.ForkChoiceState{HeadHash: child.Hash()}, nil)

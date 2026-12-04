@@ -192,10 +192,14 @@ func TestVerifyHeaderBlobGasUsed(t *testing.T) {
 	require.NoError(t, VerifyHeaderWithParent(config, header, parent))
 
 	header.BlobGasUsed = common.NewUint64(limit + params.GasPerBlob)
-	require.ErrorContains(t, VerifyHeaderWithParent(config, header, parent), "blobGasUsed")
+	err := VerifyHeaderWithParent(config, header, parent)
+	require.ErrorContains(t, err, "blobGasUsed")
+	assert.ErrorIs(t, err, rules.ErrInvalidBlock)
 
 	header.BlobGasUsed = common.NewUint64(limit - 1)
-	require.ErrorContains(t, VerifyHeaderWithParent(config, header, parent), "multiple")
+	err = VerifyHeaderWithParent(config, header, parent)
+	require.ErrorContains(t, err, "multiple")
+	assert.ErrorIs(t, err, rules.ErrInvalidBlock)
 }
 
 func TestNullParentBeaconBlockRootDoesNotPanic(t *testing.T) {
