@@ -106,9 +106,9 @@ func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bo
 	if err != nil {
 		return nil, nil, err
 	}
-	for name, cfg := range existing { // an existing table keeps its flags
-		if srcCfg, ok := tables[name]; ok && cfg.Flags != srcCfg.Flags {
-			return nil, nil, fmt.Errorf("table %s in %s has other flags than in %s: copy to a new directory", name, to, from)
+	for name, cfg := range existing { // the copy would keep the flags of this table, and all its rows if src has no such table
+		if srcCfg, ok := tables[name]; !ok || cfg.Flags != srcCfg.Flags {
+			return nil, nil, fmt.Errorf("table %s in %s is missing or has other flags in %s: copy to a new directory", name, to, from)
 		}
 	}
 	dst, err = dstOpts.WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return tables }).Open(ctx)
@@ -409,7 +409,7 @@ func clearTable(ctx context.Context, db kv.RoDB, tx kv.RwTx, table string) error
 	for i := 0; i+1 < len(bounds); i++ {
 		ra.SetPos(bounds[i])
 		t := time.Now()
-		n, err := dr.DeleteRange(table, bounds[i], bounds[i+1])
+		n, err := dr.DeleteRange(table, bounds[i], bounds[i+1], 0)
 		if took := time.Since(t); took > 500*time.Millisecond {
 			log.Warn("[clear] delete", "table", table, "took", took)
 		}

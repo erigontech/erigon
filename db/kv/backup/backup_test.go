@@ -461,3 +461,15 @@ func TestOpenPairRefusesDestinationWithOtherTableFlags(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, tables, 1, "a refused copy must not add tables")
 }
+
+func TestOpenPairRefusesDestinationWithExtraTable(t *testing.T) {
+	from, to := t.TempDir(), t.TempDir()
+	mdbx.New(dbcfg.ChainDB, log.New()).Path(from).WithTableCfg(func(kv.TableCfg) kv.TableCfg {
+		return kv.TableCfg{kv.HeaderNumber: {}}
+	}).MustOpen().Close()
+	mdbx.New(dbcfg.ChainDB, log.New()).Path(to).WithTableCfg(func(kv.TableCfg) kv.TableCfg {
+		return kv.TableCfg{kv.HeaderNumber: {}, kv.Headers: {}}
+	}).MustOpen().Close()
+	_, _, err := OpenPair(from, to, dbcfg.ChainDB, 0, log.New())
+	require.ErrorContains(t, err, kv.Headers)
+}

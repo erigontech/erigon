@@ -1226,14 +1226,13 @@ func TestSharedDomain_UnwindAcrossStepBoundary(t *testing.T) {
 // analogue of TestSharedDomain_RepeatedUnwindAcrossStepBoundary — PR review
 // correctly raised that deletes go through a slightly different on-disk
 // shape than live writes and deserve their own coverage. The forward flush
-// emits a tombstone dup (`^step || nil`, 8 bytes) rather than `^step || v`,
-// and getLatestFromDb treats a first-dup whose value is 8 bytes long as
-// "key absent". If the SharedDomains Flush path drops the delete-diff when
-// collapsing `unwindChangeset`, the step-1 tombstone survives in MDBX —
-// and because ^1 sorts before ^0 in DupSort, the orphan tombstone becomes
-// the new "latest" even though the older step-0 entry was restored. The
-// account then appears deleted rather than being returned to its
-// pre-unwind value.
+// emits a tombstone: a `^step + addr` row with an empty value, which
+// getLatestFromDb treats as "key absent". If the SharedDomains Flush path
+// drops the delete-diff when collapsing `unwindChangeset`, the step-1
+// tombstone survives in MDBX, and because reads take the newest step first,
+// the orphan tombstone becomes the new "latest" even though the older step-0
+// entry was restored. The account then appears deleted rather than being
+// returned to its pre-unwind value.
 //
 // The test must go through doms.Unwind()+doms.Flush() (not rwTx.Unwind
 // directly) because the buggy code paths live in TemporalMemBatch.Unwind
@@ -1282,9 +1281,9 @@ func TestSharedDomain_UnwindWithDeleteAcrossStepBoundary(t *testing.T) {
 	//   block 0 (step 0): write addr = {nonce=1, balance=100}
 	//   block 5 (step 0): overwrite addr = {nonce=2, balance=200}
 	//   block 15 (step 1): delete addr
-	// After Flush, MDBX has two dups for addr:
-	//   (^0, acc2)       — current step-0 value (acc1 was replaced by acc2)
-	//   (^1, tombstone)  — the delete tombstone at step 1 (just 8 bytes)
+	// After Flush, MDBX has two rows for addr:
+	//   ^0 + addr -> acc2   — current step-0 value (acc1 was replaced by acc2)
+	//   ^1 + addr -> empty  — the delete tombstone at step 1
 	acc1 := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(100)}
 	acc2 := accounts.Account{Nonce: 2, Balance: *uint256.NewInt(200)}
 	acc1Bytes := accounts.SerialiseV3(&acc1)
@@ -1339,10 +1338,9 @@ func TestSharedDomain_UnwindWithDeleteAcrossStepBoundary(t *testing.T) {
 	// Pre-fix failure mode: TemporalMemBatch.Unwind collapses both diff
 	// entries into the same "addr" map key; only one survives (the
 	// sorted-last one, which is the step-0 entry). Flush replays only
-	// that one, leaving the step-1 tombstone in MDBX. DupSort orders
-	// dups by their raw bytes, so (^1, tombstone) sorts before (^0, acc1);
-	// SeekExact returns the tombstone, getLatestFromDb sees an 8-byte
-	// value, and the caller reads "addr is absent" instead of acc1.
+	// that one, leaving the step-1 tombstone in MDBX. getLatestFromDb looks
+	// at the newest step first, finds the tombstone, and the caller reads
+	// "addr is absent" instead of acc1.
 	v, _, err = rwTx.GetLatest(kv.AccountsDomain, addr, kv.GetLatestOptions{})
 	require.NoError(err)
 	require.NotEmptyf(v,
@@ -1378,7 +1376,7 @@ func TestSharedDomain_UnwindWithDeleteAcrossStepBoundary(t *testing.T) {
 		}
 	}
 	require.Zerof(offending,
-		"post-unwind: addr has %d dups at step > %d (example step %d); "+
+		"post-unwind: addr has %d rows at step > %d (example step %d); "+
 			"step-1 tombstone for the deleted account was not cleaned up",
 		offending, maxStep, exampleStep)
 }

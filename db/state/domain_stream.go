@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
@@ -172,6 +173,8 @@ func (dt *DomainRoTx) pushDBCursors(h *CursorHeap, roTx kv.Tx, from []byte, inRa
 		maxStep = step - 1
 	}
 }
+
+var _ execctx.LatestInDBWalker = (*AggregatorRoTx)(nil)
 
 // WalkLatestInDB visits the keys in [from, to) that have a DB row newer than files, with their latest value.
 func (at *AggregatorRoTx) WalkLatestInDB(domain kv.Domain, from, to []byte, roTx kv.Tx, visit func(k, v []byte) bool) error {

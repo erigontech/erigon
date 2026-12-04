@@ -66,13 +66,12 @@ In Erigon3 - better do `rm -rf chaindata`
 ```sh
 0. You will need 2x disk space (can be different disks).
 1. Stop Erigon
-2. Create new db with new --db.pagesize:
-ONLY_CREATE_DB=true ./build/bin/erigon --datadir=/erigon-new/ --chain="$CHAIN" --db.pagesize=8kb --db.size.limit=12T
-# if erigon doesn't stop after 1 min. just stop it.
-3. Build integration: cd erigon; make integration
-5. Run: ./build/bin/integration mdbx_to_mdbx --datadir /existing/erigon/path/ --chaindata /existing/erigon/path/chaindata/ --chaindata.to /erigon-new/chaindata/
-6. cp -R /existing/erigon/path/snapshots /erigon-new/snapshots
-7. start erigon in new datadir as usually
+2. Build integration: cd erigon; make integration
+3. Run: ./build/bin/integration mdbx_to_mdbx --datadir /existing/erigon/path/ --chaindata /existing/erigon/path/chaindata/ --chaindata.to /erigon-new/chaindata/
+# it creates /erigon-new/chaindata with the tables and the page size of the existing db
+4. cp -R /existing/erigon/path/snapshots /erigon-new/snapshots
+5. To change the page size: ./build/bin/erigon db compact --datadir=/erigon-new/ --db.pagesize=8kb
+6. start erigon in new datadir as usually
 ```
 
 ## Recover db from some bad state

@@ -466,9 +466,9 @@ func (tx *RwTx) WarmupDB(force bool) error {
 	return nil
 }
 
-func (tx *RwTx) DeleteRange(table string, from, to []byte) (uint64, error) {
+func (tx *RwTx) DeleteRange(table string, from, to []byte, limit int) (uint64, error) {
 	if dr, ok := tx.RwTx.(kv.HasDeleteRange); ok {
-		return dr.DeleteRange(table, from, to)
+		return dr.DeleteRange(table, from, to, limit)
 	}
 	// No non-mdbx temporal backend exists (mdbx's native range-delete is used
 	// above); fail loud rather than carry an unexercised, DupSort-unsafe emulation.
