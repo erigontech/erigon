@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
@@ -53,7 +54,7 @@ func NoGapsInCanonicalHeaders(ctx context.Context, db kv.RoDB, br dbservices.Ful
 	firstBlockInDB := br.FrozenBlocks() + 1
 	lastBlockNum, err := stages.GetStageProgress(tx, stages.Headers)
 	if err != nil {
-		return err
+		return fmt.Errorf("read Headers stage progress: %w", err)
 	}
 
 	for i := firstBlockInDB; i < lastBlockNum; i++ {
@@ -101,7 +102,14 @@ func checkBlock(tx kv.Tx, hash common.Hash, blockNum uint64, report func(problem
 	}
 	var body types.BodyForStorage
 	if err := rlp.DecodeBytes(bodyRLP, &body); err != nil {
-		return report(fmt.Errorf("body not decodable: %d: %w", blockNum, err))
+		if err := report(fmt.Errorf("body not decodable: %d: %w", blockNum, err)); err != nil {
+			return err
+		}
+		var txnFields types.BodyOnlyTxn
+		if txnFields.DecodeRLPBytes(bodyRLP) != nil {
+			return nil
+		}
+		body.BaseTxnID, body.TxCount = txnFields.BaseTxnID, txnFields.TxCount
 	}
 	if body.TxCount < 2 {
 		return report(fmt.Errorf("body txn count %d is below the 2 system txns: %d", body.TxCount, blockNum))
@@ -138,40 +146,59 @@ func readHeader(tx kv.Tx, hash common.Hash, blockNum uint64, report func(problem
 }
 
 func checkBodyTxns(tx kv.Tx, header *types.Header, base types.BaseTxnID, count uint32, blockNum uint64, report func(problem error) error) error {
-	var txns types.Transactions
 	first := base.First()
-	next := first
-	var missing, failed error
-	err := tx.ForAmount(kv.EthTx, hexutil.EncodeTs(next), count, func(k, v []byte) error {
-		if len(k) != length.BlockNum || binary.BigEndian.Uint64(k) != next {
-			missing = fmt.Errorf("txn %d not found, next stored key is %x: %d", next, k, blockNum)
-			return missing
+	end := first + uint64(count)
+	txns, next, err := walkBodyTxns(tx, first, end, blockNum, report)
+	if err != nil {
+		return err
+	}
+	if next != end {
+		if err := report(fmt.Errorf("txns %d..%d not found: %d", next, end-1, blockNum)); err != nil {
+			return err
 		}
-		txn, err := types.DecodeTransaction(v)
-		if err != nil {
-			failed = report(fmt.Errorf("txn %d not decodable: %d: %w", next, blockNum, err))
-			if failed != nil {
-				return failed
-			}
-		} else {
-			txns = append(txns, txn)
-		}
-		next++
-		return nil
-	})
-	switch {
-	case failed != nil:
-		return failed
-	case missing != nil:
-		return report(missing)
-	case err != nil:
-		return fmt.Errorf("read txns %d: %w", blockNum, err)
-	case next-first != uint64(count):
-		return report(fmt.Errorf("txn %d not found: %d", next, blockNum))
-	case header == nil || len(txns) != int(count):
-		return nil
-	case types.DeriveSha(txns) != header.TxHash:
+	}
+	if header != nil && len(txns) == int(count) && types.DeriveSha(txns) != header.TxHash {
 		return report(fmt.Errorf("body txns do not match header TxHash: %d", blockNum))
 	}
 	return nil
+}
+
+func walkBodyTxns(tx kv.Tx, first, end, blockNum uint64, report func(problem error) error) (txns types.Transactions, next uint64, err error) {
+	if end <= first {
+		return nil, first, nil
+	}
+	rows, err := tx.Range(kv.EthTx, hexutil.EncodeTs(first), hexutil.EncodeTs(end), order.Asc, kv.Unlim)
+	if err != nil {
+		return nil, first, fmt.Errorf("read txns %d: %w", blockNum, err)
+	}
+	defer rows.Close()
+	next = first
+	for rows.HasNext() {
+		k, v, err := rows.Next()
+		if err != nil {
+			return nil, next, fmt.Errorf("read txns %d: %w", blockNum, err)
+		}
+		if len(k) != length.BlockNum {
+			if err := report(fmt.Errorf("txn key %x is not %d bytes: %d", k, length.BlockNum, blockNum)); err != nil {
+				return nil, next, err
+			}
+			continue
+		}
+		id := binary.BigEndian.Uint64(k)
+		if id != next {
+			if err := report(fmt.Errorf("txns %d..%d not found: %d", next, id-1, blockNum)); err != nil {
+				return nil, next, err
+			}
+		}
+		next = id + 1
+		txn, err := types.DecodeTransaction(v)
+		if err != nil {
+			if err := report(fmt.Errorf("txn %d not decodable: %d: %w", id, blockNum, err)); err != nil {
+				return nil, next, err
+			}
+			continue
+		}
+		txns = append(txns, txn)
+	}
+	return txns, next, nil
 }
