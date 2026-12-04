@@ -875,7 +875,10 @@ func (f *ForkChoiceStore) copyCurrentStateLocked(blockRoot common.Hash, reuse *s
 	start := time.Now()
 	defer currentStateCopy.ObserveDuration(start)
 	copied := reuse
-	if copied == nil || copied.BeaconConfig() != current.BeaconConfig() {
+	if copied == nil || copied.BeaconConfig() != current.BeaconConfig() || copied.Version() != current.Version() {
+		// A recycled destination from a different fork keeps that fork's gated fields
+		// (and, for Phase0, cached hashes CopyInto skips), so CopyInto would not
+		// reproduce a fresh copy. Allocate one at the current fork version instead.
 		copied = state.New(current.BeaconConfig())
 	}
 	var err error
