@@ -66,6 +66,8 @@ type taskPool struct {
 	cond   *sync.Cond
 	queue  taskHeap
 	closed bool
+	hold   bool
+	held   int
 }
 
 // Test hooks; nil in production.
@@ -96,8 +98,33 @@ func (p *taskPool) push(pt *poolTask) {
 	cpEv('P', pt.tv.index, 0)
 	p.mu.Lock()
 	heap.Push(&p.queue, pt)
+	if p.hold {
+		p.held++
+		p.mu.Unlock()
+		return
+	}
 	p.mu.Unlock()
 	p.cond.Signal()
+}
+
+func (p *taskPool) holdSignals() {
+	p.mu.Lock()
+	p.hold = true
+	p.mu.Unlock()
+}
+
+func (p *taskPool) releaseSignals() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := p.held
+	p.hold, p.held = false, 0
+	return n
+}
+
+func (p *taskPool) signal(n int) {
+	for range n {
+		p.cond.Signal()
+	}
 }
 
 func (p *taskPool) pop() *poolTask {
@@ -154,7 +181,7 @@ func (pe *parallelExecutor) dispatchPoolTask(be *blockExecutor, tv *taskVersion)
 func (pt *poolTask) send(p *taskPool, r *exec.TxResult) {
 	if p.pe.commits != nil {
 		cpEv('D', pt.tv.index, 0)
-		p.pe.deliver(commitItem{res: r})
+		p.pe.deliver(commitItem{res: r}, true)
 		return
 	}
 	select {
@@ -324,6 +351,7 @@ func (pt *poolTask) publish(p *taskPool) bool {
 		pt.pending = false
 		target, _ := pt.rerunTarget(pt.pendingTarget)
 		pt.mu.Unlock()
+		p.cond.Signal() // this worker may continue with its own re-run instead of taking a queued task
 		return pt.waitThen(target, psReexec)
 	}
 	pt.parked = true

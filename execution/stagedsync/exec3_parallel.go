@@ -1053,7 +1053,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 		select {
 		case exec := <-pendingCh:
 			if pe.commits != nil {
-				pe.deliver(commitItem{req: exec})
+				pe.deliver(commitItem{req: exec}, false)
 				continue
 			}
 			if err := pe.processRequest(exec, applyTx); err != nil {
@@ -1252,14 +1252,14 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 				}
 			}
 			if pe.commits != nil {
-				pe.drainCommits()
+				pe.drainCommits(false)
 			}
 		}
 	}
 }
 
 func (pe *parallelExecutor) drainCommitsToExit(ctx context.Context) error {
-	pe.deliver(commitItem{stop: true})
+	pe.deliver(commitItem{stop: true}, false)
 	for o := range pe.commits.outcomes {
 		if o.err != nil {
 			return o.err
@@ -1285,7 +1285,7 @@ func (pe *parallelExecutor) drainCommitsToExit(ctx context.Context) error {
 				return err
 			}
 		}
-		pe.drainCommits()
+		pe.drainCommits(false)
 	}
 	return pe.execLoopExitCheck(ctx, "ctx-done-drain: no more results")
 }

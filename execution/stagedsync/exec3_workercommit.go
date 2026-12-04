@@ -14,6 +14,8 @@ import (
 // instead of handing the result to the exec-loop goroutine. Read per executor, so a test can switch it.
 var workerCommit = dbg.EnvBool("WORKER_COMMIT", true)
 
+var workerCommitHold = dbg.EnvBool("WORKER_COMMIT_HOLD", false)
+
 // commitItem is one unit of in-order work: a tx result, a block to schedule, or the request to stop.
 type commitItem struct {
 	res  *exec.TxResult
@@ -42,7 +44,7 @@ func newCommitQueue(ctx context.Context) *commitQueue {
 	return &commitQueue{ctx: ctx, outcomes: make(chan commitOutcome, 1)}
 }
 
-func (pe *parallelExecutor) deliver(it commitItem) {
+func (pe *parallelExecutor) deliver(it commitItem, worker bool) {
 	q := pe.commits
 	q.mu.Lock()
 	q.items = append(q.items, it)
@@ -52,29 +54,42 @@ func (pe *parallelExecutor) deliver(it commitItem) {
 	}
 	q.owned = true
 	q.mu.Unlock()
-	pe.drainCommits()
+	pe.drainCommits(worker)
 }
 
-// drainCommits must be called by the owner of the queue.
-func (pe *parallelExecutor) drainCommits() {
+// drainCommits must be called by the owner of the queue. A worker takes its next task right after it returns,
+// so one task queued here needs no wake-up of another worker.
+func (pe *parallelExecutor) drainCommits(worker bool) {
 	q := pe.commits
 	defer func() {
 		if rec := recover(); rec != nil {
 			q.outcomes <- commitOutcome{err: fmt.Errorf("exec loop panic: %v\n%s", rec, dbg.Stack())}
 		}
 	}()
+	hold := worker && workerCommitHold
+	held := 0
 	for {
 		q.mu.Lock()
 		if len(q.items) == 0 {
 			q.owned = false
 			q.mu.Unlock()
+			pe.pool.signal(held - 1)
 			return
 		}
 		it := q.items[0]
 		q.items[0] = commitItem{}
 		q.items = q.items[1:]
 		q.mu.Unlock()
-		if o := pe.commitOne(it); o != (commitOutcome{}) {
+		pe.pool.signal(held)
+		if hold {
+			pe.pool.holdSignals()
+		}
+		o := pe.commitOne(it)
+		if hold {
+			held = pe.pool.releaseSignals()
+		}
+		if o != (commitOutcome{}) {
+			pe.pool.signal(held)
 			q.outcomes <- o
 			return
 		}
