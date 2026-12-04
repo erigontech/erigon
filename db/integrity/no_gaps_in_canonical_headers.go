@@ -77,95 +77,99 @@ func NoGapsInCanonicalHeaders(ctx context.Context, db kv.RoDB, br dbservices.Ful
 			// reports the same gap again.
 			continue
 		}
-		found, err := checkBlock(tx, hash, i)
-		if err != nil {
+		report := func(problem error) error { return probs.report(failFast, problem) }
+		if err := checkBlock(tx, hash, i, report); err != nil {
 			return errors.Join(err, probs.verdict(string(HeaderNoGaps)))
-		}
-		for _, problem := range found {
-			if err := probs.report(failFast, problem); err != nil {
-				return err
-			}
 		}
 	}
 	return probs.verdict(string(HeaderNoGaps))
 }
 
-func checkBlock(tx kv.Tx, hash common.Hash, blockNum uint64) (found []error, err error) {
-	headerRLP, err := tx.GetOne(kv.Headers, dbutils.HeaderKey(blockNum, hash))
+func checkBlock(tx kv.Tx, hash common.Hash, blockNum uint64, report func(problem error) error) error {
+	header, err := readHeader(tx, hash, blockNum, report)
 	if err != nil {
-		return nil, fmt.Errorf("read header %d: %w", blockNum, err)
-	}
-	if len(headerRLP) == 0 {
-		return []error{fmt.Errorf("header not found: %d", blockNum)}, nil
-	}
-	var header types.Header
-	if err := rlp.DecodeBytes(headerRLP, &header); err != nil {
-		return []error{fmt.Errorf("header not decodable: %d: %w", blockNum, err)}, nil
+		return err
 	}
 
 	key := dbutils.BlockBodyKey(blockNum, hash)
 	bodyRLP, err := tx.GetOne(kv.BlockBody, key)
 	if err != nil {
-		return nil, fmt.Errorf("read body %d: %w", blockNum, err)
+		return fmt.Errorf("read body %d: %w", blockNum, err)
 	}
 	if len(bodyRLP) == 0 {
-		return []error{fmt.Errorf("body not found: %d", blockNum)}, nil
+		return report(fmt.Errorf("body not found: %d", blockNum))
 	}
 	var body types.BodyForStorage
 	if err := rlp.DecodeBytes(bodyRLP, &body); err != nil {
-		return []error{fmt.Errorf("body not decodable: %d: %w", blockNum, err)}, nil
+		return report(fmt.Errorf("body not decodable: %d: %w", blockNum, err))
 	}
 	if body.TxCount < 2 {
-		return []error{fmt.Errorf("body txn count %d is below the 2 system txns: %d", body.TxCount, blockNum)}, nil
+		return report(fmt.Errorf("body txn count %d is below the 2 system txns: %d", body.TxCount, blockNum))
 	}
 	count := body.TxCount - 2
 
-	txnsProblem, err := checkBodyTxns(tx, &header, body.BaseTxnID, count, blockNum)
-	if err != nil {
-		return nil, err
-	}
-	if txnsProblem != nil {
-		found = append(found, txnsProblem)
+	if err := checkBodyTxns(tx, header, body.BaseTxnID, count, blockNum, report); err != nil {
+		return err
 	}
 
 	senders, err := tx.GetOne(kv.Senders, key)
 	if err != nil {
-		return nil, fmt.Errorf("read senders %d: %w", blockNum, err)
+		return fmt.Errorf("read senders %d: %w", blockNum, err)
 	}
 	if len(senders) != 0 && len(senders) != int(count)*length.Addr {
-		found = append(found, fmt.Errorf("senders do not match body txns: %d (%d sender bytes, %d txns)", blockNum, len(senders), count))
+		return report(fmt.Errorf("senders do not match body txns: %d (%d sender bytes, %d txns)", blockNum, len(senders), count))
 	}
-	return found, nil
+	return nil
 }
 
-func checkBodyTxns(tx kv.Tx, header *types.Header, base types.BaseTxnID, count uint32, blockNum uint64) (problem, err error) {
+func readHeader(tx kv.Tx, hash common.Hash, blockNum uint64, report func(problem error) error) (*types.Header, error) {
+	headerRLP, err := tx.GetOne(kv.Headers, dbutils.HeaderKey(blockNum, hash))
+	if err != nil {
+		return nil, fmt.Errorf("read header %d: %w", blockNum, err)
+	}
+	if len(headerRLP) == 0 {
+		return nil, report(fmt.Errorf("header not found: %d", blockNum))
+	}
+	var header types.Header
+	if err := rlp.DecodeBytes(headerRLP, &header); err != nil {
+		return nil, report(fmt.Errorf("header not decodable: %d: %w", blockNum, err))
+	}
+	return &header, nil
+}
+
+func checkBodyTxns(tx kv.Tx, header *types.Header, base types.BaseTxnID, count uint32, blockNum uint64, report func(problem error) error) error {
 	var txns types.Transactions
-	next := base.First()
-	err = tx.ForAmount(kv.EthTx, hexutil.EncodeTs(next), count, func(k, v []byte) error {
+	first := base.First()
+	next := first
+	var missing, failed error
+	err := tx.ForAmount(kv.EthTx, hexutil.EncodeTs(next), count, func(k, v []byte) error {
 		if len(k) != length.BlockNum || binary.BigEndian.Uint64(k) != next {
-			problem = fmt.Errorf("txn %d not found, next stored key is %x: %d", next, k, blockNum)
-			return problem
+			missing = fmt.Errorf("txn %d not found, next stored key is %x: %d", next, k, blockNum)
+			return missing
 		}
-		txn, err := types.DecodeTransaction(v)
-		if err != nil {
-			problem = fmt.Errorf("txn %d not decodable: %d: %w", next, blockNum, err)
-			return problem
+		if txn, err := types.DecodeTransaction(v); err != nil {
+			if failed = report(fmt.Errorf("txn %d not decodable: %d: %w", next, blockNum, err)); failed != nil {
+				return failed
+			}
+		} else {
+			txns = append(txns, txn)
 		}
-		txns = append(txns, txn)
 		next++
 		return nil
 	})
-	if problem != nil {
-		return problem, nil
+	switch {
+	case failed != nil:
+		return failed
+	case missing != nil:
+		return report(missing)
+	case err != nil:
+		return fmt.Errorf("read txns %d: %w", blockNum, err)
+	case next-first != uint64(count):
+		return report(fmt.Errorf("txn %d not found: %d", next, blockNum))
+	case header == nil || len(txns) != int(count):
+		return nil
+	case types.DeriveSha(txns) != header.TxHash:
+		return report(fmt.Errorf("body txns do not match header TxHash: %d", blockNum))
 	}
-	if err != nil {
-		return nil, fmt.Errorf("read txns %d: %w", blockNum, err)
-	}
-	if len(txns) != int(count) {
-		return fmt.Errorf("txn %d not found: %d", next, blockNum), nil
-	}
-	if types.DeriveSha(txns) != header.TxHash {
-		return fmt.Errorf("body txns do not match header TxHash: %d", blockNum), nil
-	}
-	return nil, nil
+	return nil
 }
