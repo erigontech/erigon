@@ -1437,6 +1437,8 @@ func TestABalanceReadAtTheSeededDestructsVersionIsStaleOnceTheBalanceMoves(t *te
 			final := &WriteSet{}
 			final.SetEmptyRemoval(x, Version{TxIndex: 3, Incarnation: 1})
 			vm.FlushWrites(final, false)
+			accept := func(Version, Version) VersionValidity { return VersionValid }
+			require.Equal(t, VersionInvalid, vm.ValidateReadSet(4, reads, accept, false, ""), "the removal is in flight")
 			vm.MarkWritesValidated(final, nil)
 			c, ok := vm.load(x).Balance.Get(3)
 			require.True(t, ok)

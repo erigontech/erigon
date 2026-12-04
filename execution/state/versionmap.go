@@ -2339,7 +2339,11 @@ func (vm *VersionMap) validateBalanceAtDestruct(addr accounts.Address, tr Versio
 		return VersionValid
 	}
 	if rr := vm.ReadStatus(addr, BalancePath, accounts.NilKey, txIdx); rr.DepIdx() == tr.Version.TxIndex && rr.Incarnation() != tr.Version.Incarnation {
-		return checkVersion(tr.Version, rr.Version())
+		valid := checkVersion(tr.Version, rr.Version())
+		if rr.Status() == MVReadResultDependency && valid != VersionStale {
+			return VersionInvalid
+		}
+		return valid
 	}
 	return VersionValid
 }
