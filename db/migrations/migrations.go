@@ -27,14 +27,12 @@ import (
 	"github.com/c2h5oh/datasize"
 
 	"github.com/erigontech/erigon/common/dir"
-	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	kv2 "github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/rawdb"
-	"github.com/erigontech/erigon/execution/stagedsync/rawdbreset"
 )
 
 // migrations apply sequentially in order of this array, skips applied migrations
@@ -62,6 +60,7 @@ var migrations = map[kv.Label][]Migration{
 		createPtcWindowEpochTable,
 		createExecutionPayloadEnvelopeSignaturesTable,
 		dropCodeCacheTable,
+		txLookupByBlock,
 	},
 	dbcfg.TxPoolDB: {},
 	dbcfg.SentryDB: {},
@@ -211,14 +210,8 @@ func (m *Migrator) StampVersion(db kv.RwDB, chaindata string) error {
 		return err
 	}
 	return db.Update(context.Background(), func(tx kv.RwTx) error {
-		txLookupKey, err := kv.FirstKey(tx, kv.TxLookup)
-		if err != nil {
+		if err := upgradeTxLookup(tx); err != nil { // a restored chaindata can be old with no pending migration
 			return err
-		}
-		if len(txLookupKey) == length.Hash { // before schema 7.3: the stage fills the table again
-			if err := rawdbreset.ResetTxLookup(tx); err != nil {
-				return err
-			}
 		}
 		return rawdb.WriteDBSchemaVersion(tx)
 	})

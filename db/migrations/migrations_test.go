@@ -17,6 +17,8 @@
 package migrations
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -25,13 +27,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/rawdb"
-	"github.com/erigontech/erigon/execution/stagedsync/stages"
 )
 
 // newTestMigrationsDB opens an in-memory migrations-tracking DB for use in tests.
@@ -353,29 +355,50 @@ func TestDropCodeCacheTable(t *testing.T) {
 	}
 }
 
-func TestStampVersionResetsHashKeyedTxLookup(t *testing.T) {
-	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	hash := common.Hash{1}
-	stamp := func(key []byte) (rows, progress uint64) {
-		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-			return errors.Join(tx.Put(kv.TxLookup, key, make([]byte, 16)), stages.SaveStageProgress(tx, stages.TxLookup, 100))
-		}))
-		require.NoError(t, NewMigrator(dbcfg.ChainDB).StampVersion(db, ""))
-		require.NoError(t, db.View(t.Context(), func(tx kv.Tx) (err error) {
-			if rows, err = tx.Count(kv.TxLookup); err != nil {
-				return err
+func TestTxLookupUpgradeKeepsRows(t *testing.T) {
+	for name, upgrade := range map[string]func(db kv.RwDB) error{
+		"migration": func(db kv.RwDB) error {
+			migrator := &Migrator{Migrations: []Migration{txLookupByBlock}}
+			return migrator.Apply(db, newTestMigrationsDB(t), t.TempDir(), "", log.New())
+		},
+		"restored chaindata": func(db kv.RwDB) error { return NewMigrator(dbcfg.ChainDB).StampVersion(db, "") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			const blocks = 20_000
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			hash := func(block uint64) common.Hash {
+				if block == 0 { // sorts after the new keys
+					return common.BytesToHash(bytes.Repeat([]byte{0xff}, length.Hash))
+				}
+				return sha256.Sum256(binary.BigEndian.AppendUint64(nil, block))
 			}
-			progress, err = stages.GetStageProgress(tx, stages.TxLookup)
-			return err
-		}))
-		return rows, progress
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				for block := range uint64(blocks) {
+					h := hash(block)
+					v := binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, block), block*10)
+					if err := tx.Put(kv.TxLookup, h[:], v); err != nil {
+						return err
+					}
+				}
+				return tx.Put(kv.TxLookup, make([]byte, length.Hash), []byte{1}) // not a valid row
+			}))
+			for range 2 { // the second upgrade finds nothing to do
+				require.NoError(t, upgrade(db))
+				require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+					rows, err := tx.Count(kv.TxLookup)
+					require.NoError(t, err)
+					require.EqualValues(t, blocks, rows)
+					for block := range uint64(blocks) {
+						blockNum, txNum, err := rawdb.ReadTxLookupEntry(tx, hash(block))
+						require.NoError(t, err)
+						require.NotNil(t, blockNum, "block %d", block)
+						require.Equal(t, [2]uint64{block, block * 10}, [2]uint64{*blockNum, *txNum})
+					}
+					return nil
+				}))
+			}
+		})
 	}
-	rows, progress := stamp(hash[:])
-	require.Zero(t, rows)
-	require.Zero(t, progress)
-	rows, progress = stamp(rawdb.TxLookupKey(1, hash))
-	require.EqualValues(t, 1, rows)
-	require.EqualValues(t, 100, progress)
 }
 
 func TestVerifyVersionRefusesNewerDB(t *testing.T) {
