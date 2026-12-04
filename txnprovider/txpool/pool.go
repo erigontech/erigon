@@ -197,8 +197,8 @@ type TxPool struct {
 
 	// A sender's first accepted submission starts the dormancy timer. The pool
 	// resets it when it restores one of the sender's transactions or processes
-	// a change to the sender's account. Further submissions cannot extend the
-	// grace period for queued transactions.
+	// an account change for that sender with incarnation zero. Further submissions
+	// cannot extend the grace period for queued transactions.
 	senderLastActivity   map[uint64]uint64 // sender ID → block that starts the dormancy timer for its queued transactions
 	avgBlockTimeMs       atomic.Int64      // EWMA of block-to-block wall-clock interval (ms); default 12 000
 	lastBlockTimestampMs atomic.Int64      // unix-ms timestamp of the last processed block

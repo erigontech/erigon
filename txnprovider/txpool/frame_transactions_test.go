@@ -2991,7 +2991,18 @@ func TestFramePoolProxyLimit(t *testing.T) {
 	require.Equal(t, PendingSubPool, pool.byHash[string(retry.IDHash[:])].currentSubPool)
 	require.Equal(t, txpoolcfg.FrameProxyLimit, add(framePoolSlot(t, common.Address{3}, 1, 2)))
 	backend.proxies = []*typesproto.H160{proxy}
-	require.Equal(t, txpoolcfg.Success, add(framePoolSlot(t, common.Address{4}, 1, 2)))
+	occupant := framePoolSlot(t, common.Address{4}, 1, 2)
+	require.Equal(t, txpoolcfg.Success, add(occupant))
+
+	// Revalidation against a full proxy drops the moving frame and frees its previous slot.
+	change = newBlockChangeForAccounts(common.Hash{2}, 0, secondSender)
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	require.NotContains(t, pool.byHash, string(retry.IDHash[:]))
+	require.Contains(t, pool.byHash, string(occupant.IDHash[:]))
+	probe := framePoolSlot(t, common.Address{5}, 1, 2)
+	require.Equal(t, txpoolcfg.FrameProxyLimit, add(probe))
+	backend.proxies = []*typesproto.H160{nextProxy}
+	require.Equal(t, txpoolcfg.Success, add(probe))
 }
 
 func TestFramePoolPaymasterLimit(t *testing.T) {
