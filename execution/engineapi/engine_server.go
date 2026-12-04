@@ -1394,8 +1394,8 @@ func (e *EngineServer) HandleForkChoice(
 		return &engine_types.PayloadStatus{Status: engine_types.SyncingStatus}, nil
 	}
 	if status == execmodule.ExecutionStatusBadBlock {
-		// The executor reports its current head. From that result alone, we can identify
-		// the latest valid ancestor only when the head matches the rejected block's parent.
+		// The executor can return a recovery checkpoint. Its hash identifies the
+		// latest valid ancestor only when it matches the rejected block's parent.
 		var lastValid common.Hash
 		if result.LatestValidHash == header.ParentHash {
 			lastValid = header.ParentHash
