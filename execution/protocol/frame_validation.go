@@ -435,10 +435,9 @@ func (v *frameValidationTracer) onAccountRead(addr accounts.Address) {
 		v.fail(err)
 		return
 	}
-	_, delegated := types.ParseDelegation(code)
 	dependency := FrameSignerDependency{
 		Address:     addr.Value(),
-		CodeAllowed: len(code) == 0 || delegated,
+		CodeAllowed: types.EcrecoverCodeAllowed(code),
 		Canonical:   v.recoveryHash == ctx.SigningHash(),
 		Paymaster:   v.Paymaster,
 	}

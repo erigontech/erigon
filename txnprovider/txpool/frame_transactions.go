@@ -682,8 +682,7 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 			touched[address] = struct{}{}
 			switch change.Action {
 			case remoteproto.Action_CODE, remoteproto.Action_UPSERT_CODE:
-				_, delegated := types.ParseDelegation(change.Code)
-				codeAllowedAfterChange[address] = len(change.Code) == 0 || delegated
+				codeAllowedAfterChange[address] = types.EcrecoverCodeAllowed(change.Code)
 			case remoteproto.Action_REMOVE:
 				codeAllowedAfterChange[address] = true
 			}
