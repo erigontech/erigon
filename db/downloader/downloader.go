@@ -2235,19 +2235,29 @@ func (d *Downloader) waitAndSaveMetainfoOnComplete(t *torrent.Torrent) {
 		return
 	case <-t.Complete().On():
 	}
-	d.lock.RLock()
-	defer d.lock.RUnlock()
-	select {
-	case <-t.Closed():
-		return
-	default:
-	}
-	if err := d.saveMetainfoFromTorrent(t); err != nil {
+	if err := d.persistMetainfo(t); err != nil {
 		d.log(log.LvlWarn, "error saving metainfo post-complete",
 			"name", t.Name(),
 			"infohash", t.InfoHash(),
 			"err", err)
 	}
+}
+
+// persistMetainfo writes a completed torrent's metainfo unless it is already
+// on disk. A download is reported finished only after this, because what
+// follows verifies the file against that metainfo.
+func (d *Downloader) persistMetainfo(t *torrent.Torrent) error {
+	d.lock.RLock()
+	defer d.lock.RUnlock()
+	select {
+	case <-t.Closed():
+		return nil
+	default:
+	}
+	if err := d.saveMetainfoFromTorrent(t); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return nil
 }
 
 func webseedMetainfoUrl(webseedUrlBase, snapshotName string) string {
