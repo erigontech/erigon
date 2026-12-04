@@ -43,6 +43,7 @@ type heldTransport struct {
 func (h *heldTransport) doEncHandshake(*ecdsa.PrivateKey) (*ecdsa.PublicKey, error) {
 	return h.pubkey, nil
 }
+
 func (h *heldTransport) doProtoHandshake(*protoHandshake) (*protoHandshake, error) {
 	return &h.phs, nil
 }
@@ -52,6 +53,7 @@ func (h *heldTransport) ReadMsg() (Msg, error) {
 	<-h.closed
 	return Msg{}, errors.New("transport closed")
 }
+
 func (h *heldTransport) isClosed() bool {
 	select {
 	case <-h.closed:
