@@ -128,6 +128,8 @@ func TestCalculatorRootUnchangedByBranchPrefetch(t *testing.T) {
 	}()
 
 	root := func(prefetch, amsterdam bool) []byte {
+		defer func(n int) { commitmentIntraBlockTxs = n }(commitmentIntraBlockTxs)
+		commitmentIntraBlockTxs = 0 // a mid-block fold would end the prefetch before the block does
 		defer func(readAhead bool, workers int) {
 			dbg.ReadAhead, dbg.TrieBALWarmupers = readAhead, workers
 		}(dbg.ReadAhead, dbg.TrieBALWarmupers)

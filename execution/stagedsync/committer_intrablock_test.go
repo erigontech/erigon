@@ -41,7 +41,7 @@ type intraBlockFold struct {
 	latest map[string][]byte
 }
 
-// foldWindowBlock folds one block that owns its changeset, with a mid-block fold every checkpointTxs txs (0 = none).
+// foldWindowBlock folds one block that owns its changeset, with mid-block folds at each power of two >= checkpointTxs txs (0 = none).
 func foldWindowBlock(t *testing.T, checkpointTxs int) intraBlockFold {
 	t.Helper()
 	defer func(n int) { commitmentIntraBlockTxs = n }(commitmentIntraBlockTxs)
@@ -117,7 +117,7 @@ func TestIntraBlockFoldMatchesBlockEndFold(t *testing.T) {
 	want := foldWindowBlock(t, 0)
 	require.NotEmpty(t, want.undo)
 	for _, n := range []int{1, 2, 4} {
-		t.Run(fmt.Sprintf("every%dtxs", n), func(t *testing.T) {
+		t.Run(fmt.Sprintf("from%dtxs", n), func(t *testing.T) {
 			got := foldWindowBlock(t, n)
 			require.Equal(t, want.root, got.root)
 			for key, prev := range want.undo {

@@ -62,8 +62,9 @@ var computedAheadCount atomic.Int64
 // (stage/exec/commit/overlap/gap/residual) for perf attribution.
 var logNpPhases = dbg.EnvBool("NEWPAYLOAD_PHASES", false)
 
-// commitmentIntraBlockTxs > 0 enables mid-block commitment checkpoints every N
-// txs for non-BAL blocks, overlapping the fold with execution (0 = off). It
+// commitmentIntraBlockTxs > 0 enables mid-block commitment checkpoints for non-BAL
+// blocks, overlapping the fold with execution (0 = off). They run when the block's tx
+// count reaches a power of two >= N: a fold has a fixed cost, so large blocks need few. It
 // reuses the step-edge mid-block checkpoint path: fold the touches accumulated
 // so far, leaving the block open so its block-end fold covers only the residual.
 var commitmentIntraBlockTxs = dbg.EnvInt("COMMITMENT_INTRABLOCK_TXS", 64)
@@ -113,9 +114,8 @@ type commitmentCalculator struct {
 	balBlock   bool
 	hashAtFold bool
 
-	// txsSinceCheckpoint counts txResults folded since the last mid-block
-	// commitment checkpoint; drives commitmentIntraBlockTxs. Reset per block.
-	txsSinceCheckpoint int
+	// blockTxs counts the block's txResults with writes; drives commitmentIntraBlockTxs.
+	blockTxs int
 
 	// balUpdates is the per-block BAL fold buffer, Reset and reused across blocks
 	// to avoid reallocating a fresh prefix-trie arena each block.
@@ -439,13 +439,16 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 		if pb != nil && pb.failed {
 			return
 		}
+		intraBlock := false
 		if r.writes != nil && !r.writes.IsEmpty() {
 			cc.balBlock = r.rules != nil && r.rules.IsAmsterdam
 			cc.hashAtFold = !perBlock
 			if !cc.computedAhead[r.blockNum] || dbg.BALShadowCompute {
 				cc.accumulateTouched(r.writes, base)
 			}
-			cc.txsSinceCheckpoint++
+			cc.blockTxs++
+			intraBlock = commitmentIntraBlockTxs > 0 && perBlock && !cc.balBlock &&
+				cc.blockTxs >= commitmentIntraBlockTxs && cc.blockTxs&(cc.blockTxs-1) == 0
 		}
 
 		// A computed-ahead block already emitted its interior step checkpoints from
@@ -455,12 +458,6 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 		// computedAhead[n] unset and both paths checkpoint the same edge, that is
 		// benign — both emit identical values at the same txNum.
 		stepEdge := cc.doms.IsUnfrozenStepEdge(cc.roTx, r.txNum)
-		// Intra-block checkpoint: for a non-BAL per-block block, fold every
-		// commitmentIntraBlockTxs txs so the commitment hash overlaps execution
-		// rather than running wholly at block end. The block-end fold then covers
-		// only the residual, exactly as the step-edge checkpoint does.
-		intraBlock := commitmentIntraBlockTxs > 0 && perBlock && !cc.balBlock &&
-			cc.txsSinceCheckpoint >= commitmentIntraBlockTxs
 		if !cc.computedAhead[r.blockNum] && (stepEdge || intraBlock) {
 			// Checkpoint commitment at a mid-block edge without advancing
 			// lastComputedBlock or resetting block flags; the block-end fold then
@@ -470,7 +467,6 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 				label = "intra-block "
 			}
 			cc.compute(ctx, targetOf(&blockResult{BlockNum: r.blockNum, BlockHash: r.blockHash, lastTxNum: r.txNum}), computeMode{label: label, midBlock: true})
-			cc.txsSinceCheckpoint = 0
 		}
 
 	case *blockResult:
@@ -493,7 +489,7 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 		cc.lastBlockResult = r
 		cc.lastBlockResultSeen = r.BlockNum
 		cc.hasSeenBlockResult = true
-		cc.txsSinceCheckpoint = 0
+		cc.blockTxs = 0
 
 		commitStart := time.Now()
 		switch {
