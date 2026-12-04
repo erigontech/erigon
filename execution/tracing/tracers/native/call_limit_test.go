@@ -56,13 +56,19 @@ func TestCallTracerStopsAtSizeLimit(t *testing.T) {
 // The root output is kept too, so it counts toward the limit with every tracer config: a root output that fills the
 // limit exactly is kept, one byte more is not.
 func TestCallTracerCountsRootOutput(t *testing.T) {
+	// The flat tracer counts through the call tracer it wraps. The kept result is not encoded: 64 MiB of output would
+	// take hundreds of MB of JSON.
+	for _, cfg := range []string{"{}", `{"onlyTopCall":true}`} {
+		ct, err := newCallTracerObject(json.RawMessage(cfg))
+		require.NoError(t, err)
+		ct.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+		ct.OnExitV2(0, make([]byte, maxCallTraceBytes), mdgas.MdGasUsage{}, nil, false)
+		require.Nil(t, ct.reason.Load(), cfg)
+		require.Equal(t, maxCallTraceBytes, ct.tracedBytes, cfg)
+	}
 	for _, tc := range []struct{ name, cfg string }{{"callTracer", "{}"}, {"callTracer", `{"onlyTopCall":true}`}, {"flatCallTracer", "{}"}} {
-		t.Run(tc.name+tc.cfg, func(t *testing.T) {
-			_, err := traceCalls(t, tc.name, tc.cfg, make([]byte, maxCallTraceBytes), nil)
-			require.NoError(t, err)
-			_, err = traceCalls(t, tc.name, tc.cfg, make([]byte, maxCallTraceBytes+1), nil)
-			require.ErrorIs(t, err, errCallTraceLimit)
-		})
+		_, err := traceCalls(t, tc.name, tc.cfg, make([]byte, maxCallTraceBytes+1), nil)
+		require.ErrorIs(t, err, errCallTraceLimit, tc.name+tc.cfg)
 	}
 }
 
