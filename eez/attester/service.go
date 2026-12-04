@@ -43,9 +43,10 @@ import (
 // Limits bound one session (proof-signer SPEC §3.1, §4.1).
 type Limits struct {
 	Blocks, Bytes, WitnessItems uint64
-	// Idle bounds each wait for the client, to send a frame or to take a
-	// reply. Request bounds each block's validation and each finalization:
-	// late work is not interrupted, its result is dropped.
+	// Idle bounds each wait for the client to take a reply, and to send a
+	// frame that binds the session or extends its validated prefix. Request
+	// bounds each block's validation and each finalization: late work is not
+	// interrupted, its result is dropped.
 	Idle, Request time.Duration
 }
 
@@ -199,10 +200,10 @@ func (s *Service) run(ctx context.Context, stream provepb.Prover_ProveStreamServ
 	}()
 	sess := &session{svc: s, client: client}
 	defer sess.release()
+	// Refused frames do not re-arm the timer, or keep the one slot.
 	idle := time.NewTimer(s.limits.Idle)
 	defer idle.Stop()
 	for {
-		idle.Reset(s.limits.Idle)
 		select {
 		case <-ctx.Done():
 			return ended(ctx)
@@ -216,8 +217,12 @@ func (s *Service) run(ctx context.Context, stream provepb.Prover_ProveStreamServ
 				return r.err
 			}
 			opCtx, cancelOp := context.WithTimeout(ctx, s.limits.Request)
+			progress := sess.progress()
 			reply, done := sess.handle(opCtx, r.frame)
 			cancelOp()
+			if sess.progress() > progress {
+				idle.Reset(s.limits.Idle)
+			}
 			// A ban during the operation takes its reply back.
 			if ctx.Err() != nil {
 				return ended(ctx)
@@ -283,6 +288,14 @@ func (ss *session) release() {
 		<-ss.svc.slot
 		ss.held = false
 	}
+}
+
+// progress counts the session's binding and its validated blocks.
+func (ss *session) progress() int {
+	if !ss.bound {
+		return 0
+	}
+	return 1 + len(ss.prefix)
 }
 
 // tip is the last validated block's number and hash.

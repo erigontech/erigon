@@ -398,6 +398,41 @@ func TestStreamOutlivesOperationDeadline(t *testing.T) {
 	}
 }
 
+// TestIdleCountsProgressOnly: a session whose frames are all refused ends
+// after Idle, however often its client sends.
+func TestIdleCountsProgressOnly(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-outbound-630")
+	limits := DefaultLimits
+	limits.Idle = 300 * time.Millisecond
+	s, err := serve(t, w, limits).ProveStream(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, s.Send(w.begin(t)))
+	ready, err := s.Recv()
+	require.NoError(t, err)
+	require.NotNil(t, ready.GetReady())
+	terminal := w.terminal()
+	hash := terminal.Hash()
+	past := &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2, Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{
+		FromBlock: w.blocks[0].NumberU64(), ToBlock: terminal.Number.Uint64(), TerminalHash: hash[:],
+		Settlement: &provepb.SettlementInput{AbiCalldata: w.PostBatch},
+	}}}
+	start := time.Now()
+	for time.Since(start) < 10*limits.Idle {
+		if err = s.Send(past); err != nil {
+			_, err = s.Recv()
+			break
+		}
+		var f *provepb.ServerFrame
+		if f, err = s.Recv(); err != nil {
+			break
+		}
+		require.Equal(t, int32(codes.FailedPrecondition), f.GetRejected().GetCode(), "%v", f)
+		time.Sleep(limits.Idle / 3)
+	}
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err), "%v", err)
+	require.Less(t, time.Since(start), 3*limits.Idle)
+}
+
 func TestSessionLimits(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
 	limits := DefaultLimits
