@@ -78,7 +78,6 @@ type processedFees struct {
 	blobBaseFee, nextBlobBaseFee hexutil.U256
 	gasUsedRatio                 float64
 	blobGasUsedRatio             float64
-	gasUsed                      uint64
 	parentHash                   common.Hash
 	// tips serves the rewards of any percentile set, so one entry per block covers every request;
 	// nil when the block's transactions were not loaded.
@@ -172,7 +171,6 @@ func (oracle *Oracle) processBlock(bf *blockFees, chainconfig *chain.Config) {
 		bf.results.blobGasUsedRatio = float64(*blobGasUsed) / float64(chainconfig.GetMaxBlobGasPerBlock(bf.header.Time))
 	}
 
-	bf.results.gasUsed = bf.header.GasUsed
 	bf.results.parentHash = bf.header.ParentHash
 	if bf.block == nil {
 		return // header-only: rewards were not requested
@@ -210,8 +208,11 @@ func (p *processedFees) rewards(percentiles []float64) []hexutil.U256 {
 	if len(p.tips) == 0 {
 		return out
 	}
+	// The percentiles are of the gas that the receipts record, the gas that weights each tip.
+	// The header's gas used counts gas before refunds since EIP-7778.
+	totalGasUsed := p.tips[len(p.tips)-1].gasUsed
 	for i, pct := range percentiles {
-		threshold := uint64(float64(p.gasUsed) * pct / 100)
+		threshold := uint64(float64(totalGasUsed) * pct / 100)
 		idx := sort.Search(len(p.tips)-1, func(j int) bool { return p.tips[j].gasUsed >= threshold })
 		out[i] = hexutil.U256(p.tips[idx].reward)
 	}
