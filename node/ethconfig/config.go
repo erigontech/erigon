@@ -331,6 +331,9 @@ type Sync struct {
 	// TxnIDsFollowParent derives each block's txn ids from its parent's, for chains whose order a consensus fixes before execution.
 	TxnIDsFollowParent bool
 
+	// PreExecSealWait bounds how long a newPayload waits for this node's own build of the same height; 0 is a third of a slot.
+	PreExecSealWait time.Duration
+
 	// ExecutionPathReporter, when set, is told how each executed block runs.
 	ExecutionPathReporter func(BlockExecutionPath) `toml:"-"`
 }

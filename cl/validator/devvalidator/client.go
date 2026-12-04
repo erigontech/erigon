@@ -3,7 +3,6 @@ package devvalidator
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -32,12 +31,6 @@ func NewBeaconClient(baseURL string) *BeaconClient {
 // beaconResponse is the standard Beacon API wrapper.
 type beaconResponse struct {
 	Data json.RawMessage `json:"data"`
-}
-
-// IsNotFound reports whether err is a beacon 404.
-func IsNotFound(err error) bool {
-	var se *statusError
-	return errors.As(err, &se) && se.code == http.StatusNotFound
 }
 
 // get performs a GET request and unmarshals the `data` field into dst.

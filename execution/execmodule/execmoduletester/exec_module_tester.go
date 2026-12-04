@@ -414,6 +414,12 @@ func WithTxnIDsFollowParent() Option {
 	}
 }
 
+func WithPreExecSealWait(d time.Duration) Option {
+	return func(opts *options) {
+		opts.preExecSealWait = d
+	}
+}
+
 func WithExecWorkerCount(n int) Option {
 	return func(opts *options) {
 		opts.execWorkerCount = n
@@ -466,6 +472,7 @@ type options struct {
 	slowBlockThreshold       *time.Duration
 	execWorkerCount          int
 	txnIDsFollowParent       bool
+	preExecSealWait          time.Duration
 	sentryProtocol           uint
 	stateTransitionObserver  execmodule.StateTransitionObserver
 	skipSystemContracts      bool
@@ -591,6 +598,7 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	}
 	cfg.Sync.ExecutionPathReporter = opt.executionPathReporter
 	cfg.Sync.TxnIDsFollowParent = opt.txnIDsFollowParent
+	cfg.Sync.PreExecSealWait = opt.preExecSealWait
 	cfg.PersistReceiptsCacheV2 = true
 	cfg.ChaosMonkey = false
 	cfg.Snapshot.ChainName = gspec.Config.ChainName

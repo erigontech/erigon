@@ -2,6 +2,7 @@ package execmodule
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
@@ -75,4 +76,41 @@ func (e *ExecModule) ModuleContextTxnSequenceForTest(ctx context.Context) (commi
 func (e *ExecModule) HoldRoundLockForTest() func() {
 	e.roundMu.Lock()
 	return e.roundMu.Unlock
+}
+
+// ActivePreExecForTest returns the open pre-executed block and whether its state is live.
+func (e *ExecModule) ActivePreExecForTest() (common.Hash, uint64, bool) {
+	hash, number, sd := e.preExec.Active()
+	return hash, number, sd != nil && sd.GetCommitmentContext() != nil
+}
+
+// ReadOpenOverlayAfterFilterForTest reads addr through the open block's overlay, held on a transaction of its own, after
+// a filter's state reader for the block has come and gone.
+func (e *ExecModule) ReadOpenOverlayAfterFilterForTest(ctx context.Context, number uint64, parent common.Hash, addr common.Address) (err error) {
+	_, _, sd := e.preExec.Active()
+	held, err := e.db.BeginTemporalRo(ctx)
+	if err != nil {
+		return err
+	}
+	defer held.Rollback()
+	ov := sd.BlockOverlay()
+	ov.UpdateTxn(held)
+	_, closeReader, err := e.frontierStateReader(ctx, number, parent)
+	if err != nil {
+		return err
+	}
+	closeReader()
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("overlay read panicked: %v", r)
+		}
+	}()
+	_, _, err = sd.AsGetter(ov).GetLatest(kv.AccountsDomain, addr[:], kv.GetLatestOptions{})
+	return err
+}
+
+// HoldForkValidatorLockForTest holds the fork validator's lock, as a pre-exec round does, until the returned func is called.
+func (e *ExecModule) HoldForkValidatorLockForTest() func() {
+	e.forkValidator.lock.Lock()
+	return e.forkValidator.lock.Unlock
 }

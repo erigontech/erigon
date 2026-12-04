@@ -333,10 +333,12 @@ func (b *blockService) ProcessMessage(ctx context.Context, _ *uint64, msg *cltyp
 	if msg == nil || msg.Block == nil || msg.Block.Body == nil {
 		return errors.New("missing beacon block")
 	}
-	log.Trace("Received block via gossip", "slot", msg.Block.Slot)
+	received := time.Now()
+	log.Info("[Caplin] gossip block received", "slot", msg.Block.Slot, "proposer", msg.Block.ProposerIndex, "parent", msg.Block.ParentRoot)
 
 	// [IGNORE] The block is the first block with valid signature received for the proposer for the slot, signed_beacon_block.message.slot.
 	if err := b.validateFirstGossip(ctx, msg, func() { b.scheduleBlockForLaterProcessing(msg, nil, false, false) }, true); err != nil {
+		log.Info("[Caplin] gossip block not imported", "slot", msg.Block.Slot, "proposer", msg.Block.ProposerIndex, "err", err)
 		return err
 	}
 	b.publishBlockGossipEvent(msg)
@@ -345,6 +347,9 @@ func (b *blockService) ProcessMessage(ctx context.Context, _ *uint64, msg *cltyp
 		b.startELColumnsImportOnce(ctx, msg)
 	}
 	accepted, err := b.processAndStoreBlock(ctx, msg, false)
+	root, _ := msg.Block.HashSSZ()
+	log.Info("[Caplin] gossip block imported", "slot", msg.Block.Slot, "root", common.Hash(root), "accepted", accepted,
+		"importMs", time.Since(received).Milliseconds(), "err", err)
 	if accepted && afterAdmission {
 		b.startELColumnsImportOnce(ctx, msg)
 	}

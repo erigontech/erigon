@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/engineapi"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
@@ -211,6 +212,12 @@ func (cc *ExecutionClientEngine) ForkChoiceUpdate(
 // attributes ahead of block production. A based-rollup L2 that wants early attrs runs the in-process
 // ExecutionClientDirect instead.
 func (cc *ExecutionClientEngine) NewPayloadAttrs(ctx context.Context, head common.Hash, attributes *engine_types.PayloadAttributes) error {
+	return nil
+}
+
+// ProposalLookaheadUpdated is a no-op over the wire: the method may only be called on an EL that lists it, and this
+// client does not exchange capabilities.
+func (cc *ExecutionClientEngine) ProposalLookaheadUpdated(context.Context, []builder.Proposal) error {
 	return nil
 }
 

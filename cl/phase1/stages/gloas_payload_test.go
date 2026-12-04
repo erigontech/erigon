@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
@@ -2134,6 +2135,10 @@ func (t *testExecutionEngine) NewPayload(ctx context.Context, payload *cltypes.E
 }
 
 func (t *testExecutionEngine) NewPayloadAttrs(context.Context, common.Hash, *engine_types.PayloadAttributes) error {
+	return nil
+}
+
+func (t *testExecutionEngine) ProposalLookaheadUpdated(context.Context, []builder.Proposal) error {
 	return nil
 }
 

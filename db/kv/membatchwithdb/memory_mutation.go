@@ -971,6 +971,24 @@ func isTablePurelyDupsort(bucket string) bool {
 	return config.Flags == kv.DupSort
 }
 
+// OwnKeys returns the keys at or above from that this overlay itself wrote; MemDB's transactions also read what is
+// beneath it.
+func (m *MemoryMutation) OwnKeys(table string, from []byte) ([][]byte, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	c, err := m.memTx.Cursor(table)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	var keys [][]byte
+	k, _, err := c.Seek(from)
+	for ; k != nil && err == nil; k, _, err = c.Next() {
+		keys = append(keys, common.Copy(k))
+	}
+	return keys, err
+}
+
 func (m *MemoryMutation) MemDB() kv.TemporalRwDB {
 	return temporaldb{m}
 }

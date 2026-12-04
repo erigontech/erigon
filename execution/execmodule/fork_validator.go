@@ -139,8 +139,8 @@ func (fv *ForkValidator) IsValidated(hash common.Hash) bool {
 }
 
 // NotifyCurrentHeight is to be called at the end of the stage cycle and represent the last processed block.
-// The head advancing invalidates a VALIDATION candidate fork built on the old head, so it is dropped here —
-// this no longer needs a frontier exemption, because the producer's run-ahead blocks are not in this slot.
+// The head advancing invalidates a VALIDATION candidate fork built on the old head, so it is dropped here; a generation
+// the frontier lent stays the frontier's.
 func (fv *ForkValidator) NotifyCurrentHeight(currentHeight uint64) {
 	fv.lock.Lock()
 	defer fv.lock.Unlock()
@@ -149,7 +149,7 @@ func (fv *ForkValidator) NotifyCurrentHeight(currentHeight uint64) {
 	}
 	fv.currentHeight = currentHeight
 	// If the head changed, previous assumptions on head are incorrect now.
-	if fv.sharedDom != nil {
+	if fv.sharedDom != nil && !fv.preExec.Owns(fv.sharedDom) {
 		fv.sharedDom.Close()
 	}
 	fv.sharedDom = nil
@@ -285,8 +285,7 @@ func (fv *ForkValidator) ValidatePayload(ctx context.Context, sd *execctx.Shared
 	// SD (FCU lags). Chain to that live SD rather than treating it as a committed-canonical base — the
 	// latter reads a lagging/absent DB base and makes the commitment root diverge. A genuinely committed
 	// (non-live) canonical ancestor is unaffected: isPreExecutedLive is false there.
-	if fv.preExec.Live(currentHash, unwindPoint) {
-		foundCanonical = true
+	if foundCanonical && fv.preExec.Live(currentHash, unwindPoint) {
 		baseIsPreExecLive = true
 	}
 
@@ -330,8 +329,7 @@ func (fv *ForkValidator) ValidatePayload(ctx context.Context, sd *execctx.Shared
 		// blocks at once, so a run of extending blocks can still be un-canonicalised here). Its state is
 		// already in memory on the frontier stack — do not re-execute it. Takes PRECEDENCE over a canonical
 		// marking (a re-keyed-canonical-but-still-live frontier block must chain to its live SD, not the DB).
-		if fv.preExec.Live(currentHash, unwindPoint) {
-			foundCanonical = true
+		if foundCanonical && fv.preExec.Live(currentHash, unwindPoint) {
 			baseIsPreExecLive = true
 		}
 		logger.Debug("Execution ForkValidator.ValidatePayload", "foundCanonical", foundCanonical, "currentHash", currentHash, "unwindPoint", unwindPoint)
@@ -442,7 +440,7 @@ func (fv *ForkValidator) ReadoptValidated(hash common.Hash, number uint64) bool 
 // close fv.sharedDom asks preExec.Owns first.
 func (fv *ForkValidator) adoptPreExecutedLocked(hash common.Hash, number uint64) bool {
 	sd, notifications := fv.preExec.Gen(hash, number)
-	if sd == nil {
+	if sd == nil || sd.WritesMergedAway() {
 		return false
 	}
 	if fv.sharedDom != nil && fv.sharedDom != sd && !fv.preExec.Owns(fv.sharedDom) {
@@ -461,7 +459,7 @@ func (fv *ForkValidator) adoptPreExecutedLocked(hash common.Hash, number uint64)
 func (fv *ForkValidator) ReleaseOrphanedPreExec(number uint64) {
 	fv.lock.Lock()
 	defer fv.lock.Unlock()
-	if fv.sharedDom == nil || fv.extendingForkNumber < number || !fv.preExec.Owns(fv.sharedDom) {
+	if fv.sharedDom == nil || fv.extendingForkNumber < number || !fv.preExec.Owns(fv.sharedDom) || fv.preExec.KeepsOnOrphan(fv.sharedDom) {
 		return
 	}
 	fv.sharedDom = nil
@@ -521,6 +519,13 @@ func (fv *ForkValidator) ExecuteInto(ctx context.Context, sd *execctx.SharedDoma
 	}
 	traceBodyIds(log.Root(), "execute-into", tx, hash, number, seqBefore, allocated)
 	return engine_types.ValidStatus, notifications, nil, nil
+}
+
+// Unwind runs a validation unwind on the pipeline rounds execute on, so never during a round.
+func (fv *ForkValidator) Unwind(pe *PipelineExecutor, sd *execctx.SharedDomains, tx kv.TemporalRwTx, unwindPoint uint64) error {
+	fv.lock.Lock()
+	defer fv.lock.Unlock()
+	return pe.UnwindForValidation(sd, tx, unwindPoint)
 }
 
 // MarkValid records a block hash as fully validated. The producer calls it once a block is SEALED (its

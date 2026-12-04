@@ -308,16 +308,13 @@ func traceBodyIds(logger log.Logger, when string, tx kv.Getter, hash common.Hash
 func sealPreExecBodyIds(tx *membatchwithdb.MemoryMutation, bfs *types.BodyForStorage, followParent bool) error {
 	endSlot := bfs.BaseTxnID.LastSystemTx(bfs.TxCount)
 	// Under agreed-order ids the rows above this block belong to its successor, so only rows this overlay wrote are stale.
-	var src kv.Tx = tx
+	var stale [][]byte
+	var err error
 	if followParent {
-		memTx, err := tx.MemDB().BeginRo(context.Background())
-		if err != nil {
-			return err
-		}
-		defer memTx.Rollback()
-		src = memTx
+		stale, err = tx.OwnKeys(kv.EthTx, binary.BigEndian.AppendUint64(nil, endSlot))
+	} else {
+		stale, err = txnRowsFrom(tx, endSlot)
 	}
-	stale, err := txnRowsFrom(src, endSlot)
 	if err != nil {
 		return err
 	}
@@ -500,6 +497,9 @@ func (e *ExecModule) insertBlocksLocked(ctx context.Context, blocks []*types.Blo
 				return 0, fmt.Errorf("ethereumExecutionModule.InsertBlocks: writeBody: %w", err)
 			}
 			traceBodyIds(e.logger, "insert-blocks", blockOverlay, blockHash, height, seqBefore, allocated)
+		}
+		if e.syncCfg.TxnIDsFollowParent {
+			e.bodies.add(header, body)
 		}
 		if blockAccessList != nil {
 			if err := rawdb.WriteBlockAccessListBytes(blockOverlay, blockHash, height, blockAccessListBytes); err != nil {

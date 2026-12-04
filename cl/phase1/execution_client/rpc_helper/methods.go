@@ -57,3 +57,5 @@ const (
 const EngineGetInclusionListV1 = "engine_getInclusionListV1"
 
 const EngineGetClientVersionV1 = "engine_getClientVersionV1"
+
+const EngineProposalLookaheadUpdatedV1 = "engine_proposalLookaheadUpdatedV1"

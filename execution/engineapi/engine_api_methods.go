@@ -23,6 +23,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/engineapi/engine_helpers"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/rpc"
@@ -54,6 +55,7 @@ var ourCapabilities = []string{
 	"engine_getBlobsV3",
 	"engine_getBlobsV4",
 	"engine_getInclusionListV1",
+	"engine_proposalLookaheadUpdatedV1",
 }
 
 // Returns the most recent version of the payload(for the payloadID) at the time of receiving the call
@@ -248,6 +250,28 @@ func (e *EngineServer) GetClientVersionV1(ctx context.Context, callerVersion *en
 		e.logger.Info("[GetClientVersionV1] Received request from " + callerVersion.String())
 	}
 	return []engine_types.ClientVersionV1{engine_types.LocalClientVersionV1()}, nil
+}
+
+// ProposalLookaheadUpdatedV1 replaces the set of upcoming slots the consensus layer's own validators propose.
+// See https://eips.ethereum.org/EIPS/eip-8449
+func (e *EngineServer) ProposalLookaheadUpdatedV1(ctx context.Context, proposals *[]engine_types.ProposalV1) error {
+	if proposals == nil {
+		return &rpc.InvalidParamsError{Message: "proposals must be an array"}
+	}
+	if len(*proposals) > builder.MaxLookaheadProposals {
+		return &engine_helpers.TooLargeRequestErr
+	}
+	set := make([]builder.Proposal, len(*proposals))
+	for i, p := range *proposals {
+		set[i] = builder.Proposal{Slot: uint64(p.Slot), Timestamp: uint64(p.Timestamp), SuggestedFeeRecipient: p.SuggestedFeeRecipient, TargetGasLimit: uint64(p.TargetGasLimit)}
+	}
+	if err := builder.ValidateLookahead(set); err != nil {
+		return &rpc.InvalidParamsError{Message: err.Error()}
+	}
+	if e.executionService == nil {
+		return nil
+	}
+	return e.executionService.ProposalLookaheadUpdated(ctx, set)
 }
 
 func (e *EngineServer) ExchangeCapabilities(fromCl []string) []string {

@@ -206,6 +206,7 @@ func unwindExec3(u *UnwindState, s *StageState, doms *execctx.SharedDomains, rwT
 	defer mxState3Unwind.ObserveDuration(t)
 
 	var changeSet *[kv.DomainLen][]kv.DomainEntryDiff
+	var skipped []string
 	// collect and merge diffsets of blocks [dropStateFromBlockNum, u.CurrentBlockNumber]
 	for currentBlock := u.CurrentBlockNumber; currentBlock >= dropStateFromBlockNum; currentBlock-- {
 		currentKeys, executedHash, found, err := findExecutedDiffsetAtHeight(ctx, rwTx, br, doms, currentBlock)
@@ -214,6 +215,7 @@ func unwindExec3(u *UnwindState, s *StageState, doms *execctx.SharedDomains, rwT
 		}
 		if !found {
 			if changeSet == nil {
+				skipped = append(skipped, fmt.Sprintf("%d:%x", currentBlock, executedHash[:4]))
 				// this handles the edge case where we're traversing backwards from
 				// the current block and we've not found the first diff yet it just
 				// means the current block(s) has not been processed yet so has no
@@ -233,6 +235,9 @@ func unwindExec3(u *UnwindState, s *StageState, doms *execctx.SharedDomains, rwT
 		}
 	}
 
+	if changeSet == nil && len(skipped) > 0 {
+		logger.Warn("[unwind] no diffset for any block it drops, state left as it was", "to", u.UnwindPoint, "skipped", skipped)
+	}
 	dropFromTxNum, err := unwindDomsToBlock(ctx, rwTx, br, doms, u.UnwindPoint, changeSet)
 	if err != nil {
 		return err

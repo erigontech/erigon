@@ -24,6 +24,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/state/changeset"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/shards"
@@ -54,6 +55,9 @@ type preExecFrontier struct {
 	// ancestors, kept alive as read-through parents because the just-committed DB can still be incomplete
 	// for a successor's commitment read. Empty in steady state only before the first block opens.
 	gens []*preExecGen
+	// orphans are sealed blocks whose height the frontier re-opened: out of the chain, but the consensus layer may
+	// still choose one, so they stay findable by hash until the canonical head passes them.
+	orphans []*preExecGen
 	// txHashes are the tx hashes already executed into the ACTIVE generation, for prefix detection on the
 	// next accumulation round.
 	txHashes []common.Hash
@@ -70,6 +74,7 @@ type preExecFrontier struct {
 type preExecGen struct {
 	sd       *execctx.SharedDomains
 	headHash common.Hash
+	parent   common.Hash
 	number   uint64
 	// sealed marks that the block's block-end has run and SealActive has re-keyed the generation to its
 	// sealed hash. ONLY a sealed generation may cross into validation space: an in-progress one has no
@@ -154,8 +159,8 @@ func (f *preExecFrontier) unpin(g *preExecGen) {
 // release instead.
 func (f *preExecFrontier) PinAll() func() {
 	f.mu.Lock()
-	gens := make([]*preExecGen, 0, len(f.gens))
-	for _, g := range f.gens {
+	gens := make([]*preExecGen, 0, len(f.gens)+len(f.orphans))
+	for _, g := range append(append([]*preExecGen(nil), f.gens...), f.orphans...) {
 		if g.sd != nil {
 			g.pins++
 			gens = append(gens, g)
@@ -175,7 +180,7 @@ func (f *preExecFrontier) PinAll() func() {
 // Open records sd as the ACTIVE generation for the given block, pushing it onto the chain. The previous
 // active generation stays live beneath it as the read-through parent. Re-opening the SAME block number
 // REPLACES the active generation (a re-open after an abandon), closing the SD it displaces.
-func (f *preExecFrontier) Open(sd *execctx.SharedDomains, headHash common.Hash, number uint64) {
+func (f *preExecFrontier) Open(sd *execctx.SharedDomains, headHash common.Hash, number uint64, parent common.Hash) {
 	if sd == nil {
 		return
 	}
@@ -185,11 +190,11 @@ func (f *preExecFrontier) Open(sd *execctx.SharedDomains, headHash common.Hash, 
 		if old := f.gens[n-1]; old.sd != nil && old.sd != sd {
 			f.closeGen(old)
 		}
-		f.gens[n-1] = &preExecGen{sd: sd, headHash: headHash, number: number}
+		f.gens[n-1] = &preExecGen{sd: sd, headHash: headHash, number: number, parent: parent}
 		f.txHashes = nil
 		return
 	}
-	f.gens = append(f.gens, &preExecGen{sd: sd, headHash: headHash, number: number})
+	f.gens = append(f.gens, &preExecGen{sd: sd, headHash: headHash, number: number, parent: parent})
 	f.txHashes = nil
 }
 
@@ -215,33 +220,38 @@ func (f *preExecFrontier) Active() (common.Hash, uint64, *execctx.SharedDomains)
 	return common.Hash{}, 0, nil
 }
 
-// ParentFor returns the live SharedDomains a block opening at `number` should chain to: its IMMEDIATE
-// predecessor (number-1) when that is live, else the newest generation below it. Picking the immediate
-// predecessor matters — chaining to a grandparent copies a txNum index missing the parent's entry, so
-// AppendCanonicalTxNums for the new block fails with an append gap and the block cannot open.
-// Returns nil when there is no live ancestor (the caller falls back to the canonical context).
+// ParentFor returns the live SharedDomains of parent for a block opening at number, or nil when parent is not live and
+// the caller reads it from the canonical context: an older generation would replay parent into the new block's state.
 func (f *preExecFrontier) ParentFor(number uint64, parent common.Hash) *execctx.SharedDomains {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var best *preExecGen
-	for _, g := range f.gens {
-		if g.sd == nil || g.number >= number {
-			continue
-		}
-		if number > 0 && g.number == number-1 {
-			if g.headHash != parent {
-				return nil
+	if number > 0 {
+		for _, g := range f.orphans {
+			if g.sd != nil && g.number == number-1 && g.headHash == parent {
+				return g.sd
 			}
+		}
+	}
+	for _, g := range f.gens {
+		if g.sd != nil && number > 0 && g.number == number-1 && g.headHash == parent {
 			return g.sd
 		}
-		if best == nil || g.number > best.number {
-			best = g
+	}
+	return nil
+}
+
+// AncestorAt returns the block at height at that (hash, number) was built on through live generations alone.
+func (f *preExecFrontier) AncestorAt(hash common.Hash, number, at uint64) (common.Hash, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for ; number > at; number-- {
+		g := f.findLocked(hash, number)
+		if g == nil {
+			return common.Hash{}, false
 		}
+		hash = g.parent
 	}
-	if best == nil {
-		return nil
-	}
-	return best.sd
+	return hash, number == at
 }
 
 // Abandon closes and drops the ACTIVE generation, leaving its ancestors intact. Used to DISCARD a
@@ -279,20 +289,23 @@ func (f *preExecFrontier) AbandonInProgress() {
 	f.txHashes = nil
 }
 
-// DropFrom closes and drops every generation at or above number, sealed or not — blocks the consensus layer
-// did not build on. Returns how many were dropped.
+// DropFrom takes every generation at or above number out of the chain: a sealed one moves to the orphans, since
+// the chain may still choose it, and the rest are closed. Returns how many were closed.
 func (f *preExecFrontier) DropFrom(number uint64) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	kept := f.gens[:0]
 	dropped := 0
 	for _, g := range f.gens {
-		if g.number >= number {
+		switch {
+		case g.number < number:
+			kept = append(kept, g)
+		case g.sealed && g.sd != nil:
+			f.orphans = append(f.orphans, g)
+		default:
 			f.closeGen(g)
 			dropped++
-			continue
 		}
-		kept = append(kept, g)
 	}
 	f.gens = kept
 	if dropped > 0 {
@@ -324,9 +337,11 @@ func (f *preExecFrontier) Find(hash common.Hash, number uint64) *execctx.SharedD
 }
 
 func (f *preExecFrontier) findLocked(hash common.Hash, number uint64) *preExecGen {
-	for _, g := range f.gens {
-		if g.sd != nil && g.headHash == hash && g.number == number {
-			return g
+	for _, list := range [][]*preExecGen{f.gens, f.orphans} {
+		for _, g := range list {
+			if g.sd != nil && g.headHash == hash && g.number == number {
+				return g
+			}
 		}
 	}
 	return nil
@@ -349,6 +364,20 @@ func (f *preExecFrontier) Gen(hash common.Hash, number uint64) (*execctx.SharedD
 	return nil, nil
 }
 
+// KeepsOnOrphan reports whether sd is a sealed generation, which DropFrom keeps for the chain to choose.
+func (f *preExecFrontier) KeepsOnOrphan(sd *execctx.SharedDomains) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, list := range [][]*preExecGen{f.gens, f.orphans} {
+		for _, g := range list {
+			if g.sd == sd {
+				return g.sealed
+			}
+		}
+	}
+	return false
+}
+
 // Owns reports whether sd is one of the live generations. The FCU merge asks this to decide whether it
 // may CLOSE the SharedDomains it merged: a generation is still the read-through parent of the block
 // above it, so closing it there would break the chain — the frontier releases it later, in order, once
@@ -360,9 +389,11 @@ func (f *preExecFrontier) Owns(sd *execctx.SharedDomains) bool {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for _, g := range f.gens {
-		if g.sd == sd {
-			return true
+	for _, list := range [][]*preExecGen{f.gens, f.orphans} {
+		for _, g := range list {
+			if g.sd == sd {
+				return true
+			}
 		}
 	}
 	return false
@@ -384,6 +415,19 @@ func (f *preExecFrontier) NotifyCommitted(height uint64) {
 	if height > f.committedHeight {
 		f.committedHeight = height
 	}
+	f.retireOrphansBelowLocked(height)
+}
+
+func (f *preExecFrontier) retireOrphansBelowLocked(upTo uint64) {
+	kept := f.orphans[:0]
+	for _, g := range f.orphans {
+		if g.number < upTo {
+			f.closeGen(g)
+			continue
+		}
+		kept = append(kept, g)
+	}
+	f.orphans = kept
 }
 
 // CommittedHeight is the last block whose state is durable.
@@ -413,6 +457,7 @@ func (f *preExecFrontier) RetireBelow(ctx context.Context, tx kv.TemporalTx, upT
 		kept = append(kept, g)
 	}
 	f.gens = kept
+	f.retireOrphansBelowLocked(upTo)
 }
 
 // Depth is the number of live generations — 1 when the producer is caught up with consensus, higher
@@ -449,6 +494,9 @@ func (f *preExecFrontier) SealActive(oldHash, newHash common.Hash, number uint64
 	g.txs = txs
 	if g.sd == nil {
 		return nil
+	}
+	if err := keepBlockChangeset(g.sd, number, newHash, nil); err != nil {
+		return err
 	}
 	ov := g.sd.BlockOverlay()
 	if ov == nil {
@@ -536,4 +584,23 @@ func (f *preExecFrontier) SealedAbove(above uint64) []rpchelper.PreconfirmedBloc
 		out = append(out, rpchelper.PreconfirmedBlock{Number: g.number, Hash: g.hash, Txs: txs, Receipts: g.receipts})
 	}
 	return out
+}
+
+// keepBlockChangeset files a pre-executed block's changeset under hash, with each key's change from the block's
+// earliest run, so an unwind of the block finds it under the hash the block now carries.
+func keepBlockChangeset(sd *execctx.SharedDomains, number uint64, hash common.Hash, earlier *changeset.StateChangeSet) error {
+	later, err := sd.TakePastChangeset(number)
+	if err != nil {
+		return err
+	}
+	switch {
+	case later == nil:
+		later = earlier
+	case earlier != nil:
+		later.Precede(earlier)
+	}
+	if later != nil {
+		sd.SavePastChangesetAccumulator(hash, number, later)
+	}
+	return nil
 }

@@ -1,6 +1,8 @@
 package devvalidator
 
 import (
+	"fmt"
+
 	"github.com/erigontech/erigon/cl/clparams/devgenesis"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
@@ -36,6 +38,21 @@ func LoadKeys(seed string, count int) ([]*ValidatorKey, error) {
 		}
 	}
 	return keys, nil
+}
+
+// LoadKeyRange is LoadKeys for the n validators from first of a count-validator set; n == 0 runs through the last.
+func LoadKeyRange(seed string, count, first, n int) ([]*ValidatorKey, error) {
+	if n == 0 {
+		n = count - first
+	}
+	if first < 0 || n <= 0 || first+n > count {
+		return nil, fmt.Errorf("dev validator range [%d, %d) is outside the %d-validator set", first, first+n, count)
+	}
+	keys, err := LoadKeys(seed, count)
+	if err != nil {
+		return nil, err
+	}
+	return keys[first : first+n], nil
 }
 
 // PubKeyToKey returns a map from compressed pubkey to ValidatorKey for fast lookup.

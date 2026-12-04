@@ -233,6 +233,7 @@ type ExecutionModule interface {
 	// beacon state, on every client) BEFORE AssembleBlock, so the DAG boundary assembler can open that block
 	// and start executing it under the correct attrs. Non-blocking; no-op when no boundary assembler is set.
 	NewPayloadAttrs(ctx context.Context, params *builder.Parameters) error
+	ProposalLookaheadUpdated(ctx context.Context, proposals []builder.Proposal) error
 
 	// AssembleBlock initiates building a block. Busy reports that the execution module is occupied;
 	// otherwise PayloadID identifies the new build.

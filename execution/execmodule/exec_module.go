@@ -66,6 +66,9 @@ var ErrMissingChainSegment = errors.New("missing chain segment")
 // ErrPostExecuted refuses a pre-exec round for a block newPayload has already executed.
 var ErrPostExecuted = errors.New("block already executed by newPayload")
 
+// ErrParentStateNotHeld refuses a pre-exec round whose parent is neither pre-executed here nor what the database holds.
+var ErrParentStateNotHeld = errors.New("the state of the block's parent is not held")
+
 func makeErrMissingChainSegment(blockHash common.Hash) error {
 	return errors.Join(ErrMissingChainSegment, errors.New("block hash: "+blockHash.String()))
 }
@@ -307,6 +310,9 @@ type ExecModule struct {
 	sealedByHash   map[common.Hash]*types.Header
 	postExecuted   map[uint64]*types.Header
 	acceptedSealed map[common.Hash]uint64
+	bodies         recentBodies
+	// payloadAwaited is the last payload a fork choice waited for; pendingBlockMu guards it.
+	payloadAwaited uint64
 
 	// flash is the exec-owned in-progress flashblock body (see flashBodyState / PreExecuteFlashblock): the
 	// execution half maintains the filtered block body here so the driver only streams unfiltered txs.
@@ -602,7 +608,7 @@ func (e *ExecModule) unwindToCommonCanonical(sd *execctx.SharedDomains, tx kv.Te
 	if err := ensureReadAheadSuspended(); err != nil {
 		return fmt.Errorf("suspend read-ahead: %w", err)
 	}
-	return e.pipelineExecutor.UnwindForValidation(sd, tx, unwindPoint)
+	return e.forkValidator.Unwind(e.pipelineExecutor, sd, tx, unwindPoint)
 }
 
 const nextForkBanner = `
@@ -618,6 +624,14 @@ const nextForkBanner = `
 `
 
 func (e *ExecModule) ValidateChain(ctx context.Context, block *types.Block) (ValidationResult, error) {
+	start := time.Now()
+	res, err := e.validateChainForEngine(ctx, block)
+	e.logger.Info("[engine] newPayload", "num", block.NumberU64(), "hash", block.Hash(), "parent", block.ParentHash(),
+		"status", res.ValidationStatus, "verr", res.ValidationError, "err", err, "ms", time.Since(start).Milliseconds())
+	return res, err
+}
+
+func (e *ExecModule) validateChainForEngine(ctx context.Context, block *types.Block) (ValidationResult, error) {
 	blockHash, blockNumber := block.Hash(), block.NumberU64()
 	defer validateChainDuration.ObserveDuration(time.Now())
 	// ACCEPT a block this node already SEALED via the marker-driven close (recorded by
@@ -770,12 +784,14 @@ func (e *ExecModule) acceptSealed(ctx context.Context, sealed *types.Header) (bu
 	return false, nil
 }
 
-// awaitPreExecSeal returns this node's sealed block for hash, first waiting out a pre-exec still building that height:
-// the payload's hash only exists once the local seal at that height has run.
+// awaitPreExecSeal returns this node's sealed block for hash, first waiting, up to a bound, for a pre-exec still building
+// that height: the payload's hash only exists once the local seal at that height has run.
 func (e *ExecModule) awaitPreExecSeal(ctx context.Context, hash common.Hash, number uint64, parent common.Hash) (*types.Header, error) {
 	if number == 0 {
 		return nil, nil
 	}
+	bound := time.NewTimer(e.preExecSealWait())
+	defer bound.Stop()
 	for {
 		e.flash.mu.Lock()
 		changed := e.flash.changedLocked()
@@ -801,9 +817,18 @@ func (e *ExecModule) awaitPreExecSeal(ctx context.Context, hash common.Hash, num
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-bound.C:
+			return nil, nil
 		case <-changed:
 		}
 	}
+}
+
+func (e *ExecModule) preExecSealWait() time.Duration {
+	if e.syncCfg.PreExecSealWait > 0 {
+		return e.syncCfg.PreExecSealWait
+	}
+	return time.Duration(e.config.SecondsPerSlot()) * time.Second / 3
 }
 
 func (e *ExecModule) ValidateChainAndView(ctx context.Context, block *types.Block, wait time.Duration, fn BlockStateView) (ValidationResult, func() error, error) {
@@ -988,6 +1013,10 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 			doms.Close()
 			return ValidationResult{}, fmt.Errorf("ValidateChain: flush overlay to validation tx: %w", err)
 		}
+	}
+	if err := e.bodies.restoreFork(tx, blockHash); err != nil {
+		doms.Close()
+		return ValidationResult{}, fmt.Errorf("ValidateChain: %w", err)
 	}
 	// Set state cache in SharedDomains for use during state reading
 	doms.SetStateCache(e.stateCache)

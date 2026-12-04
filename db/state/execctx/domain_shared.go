@@ -561,6 +561,12 @@ func (sd *SharedDomains) Merge(ctx context.Context, sdTxNum uint64, other *Share
 	return nil
 }
 
+// WritesMergedAway reports whether a merge already took this SD's writes, so merging it again would persist nothing.
+func (sd *SharedDomains) WritesMergedAway() bool {
+	m, ok := sd.mem.(interface{ MergedAway() bool })
+	return ok && m.MergedAway()
+}
+
 // probedWrites is the optional probe surface on the mem batch. Declared here rather than imported so
 // execctx keeps no dependency on db/state (which already depends on execctx).
 type probedWrites interface {
@@ -937,6 +943,20 @@ func (sd *SharedDomains) GetChangesetByHash(blockNumber uint64, blockHash common
 
 func (sd *SharedDomains) SavePastChangesetAccumulator(blockHash common.Hash, blockNumber uint64, acc *changeset.StateChangeSet) {
 	sd.mem.(accHolder).SavePastChangesetAccumulator(blockHash, blockNumber, acc)
+}
+
+// TakePastChangeset removes and returns the changeset this SharedDomains holds for blockNumber.
+func (sd *SharedDomains) TakePastChangeset(blockNumber uint64) (*changeset.StateChangeSet, error) {
+	if sd.mem == nil {
+		return nil, nil
+	}
+	h, ok := sd.mem.(interface {
+		TakePastChangeset(uint64) (*changeset.StateChangeSet, error)
+	})
+	if !ok {
+		return nil, fmt.Errorf("take changeset of block %d: %T holds no changesets", blockNumber, sd.mem)
+	}
+	return h.TakePastChangeset(blockNumber)
 }
 
 func (sd *SharedDomains) GetDiffset(tx kv.RwTx, blockHash common.Hash, blockNumber uint64) ([kv.DomainLen][]kv.DomainEntryDiff, bool, error) {

@@ -617,6 +617,10 @@ func postForkchoiceOperations(ctx context.Context, tx kv.RwTx, logger log.Logger
 				logger.Warn("failed to emit head event", "err", err)
 			}
 		}
+		if err := announceProposalLookahead(ctx, cfg, headSlot, headState); err != nil {
+			logger.Warn("proposal lookahead not delivered, will retry", "headSlot", headSlot, "err", err)
+		}
+
 		if cfg.lastAttrsHeadRoot != headRoot {
 			if err := recordAttrsDelivery(logger, cfg, headSlot, headRoot, emitNextPaylodAttributesEvent(ctx, cfg, headSlot, headRoot, headState)); err != nil {
 				return err

@@ -8,6 +8,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/membatchwithdb"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/exec"
@@ -129,6 +130,9 @@ func (e *ExecModule) closePreExecutedLocked(ctx context.Context, blockHash commo
 	if header == nil || body == nil {
 		return ValidationResult{ValidationStatus: ExecutionStatusMissingSegment}, nil
 	}
+	if err := e.databaseHolds(roTx, blockNumber, header.ParentHash); err != nil {
+		return ValidationResult{}, err
+	}
 	flashUpdate := e.preExec.CheckUpdate(blockNumber, body.Transactions)
 	if !flashUpdate.IsUpdate || flashUpdate.SD == nil {
 		return ValidationResult{}, fmt.Errorf("pre-exec close: block %d %x is not the block in progress", blockNumber, blockHash)
@@ -165,7 +169,14 @@ func (e *ExecModule) closePreExecutedLocked(ctx context.Context, blockHash commo
 
 	e.traceCanonicalStatus(ctx, tx, header, blockNumber, "close")
 
+	earlier, err := doms.TakePastChangeset(blockNumber)
+	if err != nil {
+		return ValidationResult{}, err
+	}
 	status, _, validationError, criticalError := e.forkValidator.ExecuteInto(ctx, doms, tx, header, body)
+	if err := keepBlockChangeset(doms, blockNumber, header.Hash(), earlier); err != nil {
+		return ValidationResult{}, err
+	}
 	if criticalError != nil {
 		return ValidationResult{}, criticalError
 	}
@@ -276,6 +287,10 @@ func (e *ExecModule) preExecuteLocked(ctx context.Context, block *types.RawBlock
 			roTx.Rollback()
 		}
 	}()
+
+	if err = e.databaseHolds(roTx, blockNumber, header.ParentHash); err != nil {
+		return ValidationResult{}, err
+	}
 
 	var doms *execctx.SharedDomains
 	var stagingBase *execctx.SharedDomains
@@ -550,7 +565,15 @@ func (e *ExecModule) preExecuteLocked(ctx context.Context, block *types.RawBlock
 			return ValidationResult{}, ExecutionStopped{Reason: StopLostCommit, Num: blockNumber}
 		}
 		if stagingBase != nil {
-			if merr := stagingBase.Merge(ctx, stagingBase.TxNum(), doms, doms.TxNum(), true); merr != nil {
+			earlier, terr := stagingBase.TakePastChangeset(blockNumber)
+			if terr != nil {
+				return ValidationResult{}, fmt.Errorf("commit pre-exec round num=%d: %w", blockNumber, terr)
+			}
+			merr := stagingBase.Merge(ctx, stagingBase.TxNum(), doms, doms.TxNum(), true)
+			if kerr := keepBlockChangeset(stagingBase, blockNumber, lvh, earlier); merr == nil {
+				merr = kerr
+			}
+			if merr != nil {
 				return ValidationResult{}, fmt.Errorf("commit pre-exec round num=%d: %w", blockNumber, merr)
 			}
 			// The merge carries the round's commitment into the block: its branch writes and saved trie state are
@@ -564,7 +587,10 @@ func (e *ExecModule) preExecuteLocked(ctx context.Context, block *types.RawBlock
 			e.preExec.SetActiveHead(lvh, blockNumber)
 			e.preExec.SetActiveNotifications(notifications)
 		} else {
-			e.preExec.Open(doms, lvh, blockNumber)
+			if kerr := keepBlockChangeset(doms, blockNumber, lvh, nil); kerr != nil {
+				return ValidationResult{}, fmt.Errorf("commit pre-exec round num=%d: %w", blockNumber, kerr)
+			}
+			e.preExec.Open(doms, lvh, blockNumber, header.ParentHash)
 			e.preExec.SetActiveNotifications(notifications)
 			registered = true
 		}
@@ -628,4 +654,21 @@ func blockReceiptsSoFar(round, stagingBase *execctx.SharedDomains) types.Receipt
 		return stagingBase.FlashblockReceipts()
 	}
 	return round.FlashblockReceipts()
+}
+
+// databaseHolds reports whether tx's state is what block number on parent builds on: parent's own, or that of the block
+// parent's live generations build on.
+func (e *ExecModule) databaseHolds(tx kv.Tx, number uint64, parent common.Hash) error {
+	executedTo, err := stages.GetStageProgress(tx, stages.Execution)
+	if err != nil {
+		return err
+	}
+	hash, err := rawdb.ReadCanonicalHash(tx, executedTo)
+	if err != nil {
+		return err
+	}
+	if base, ok := e.preExec.AncestorAt(parent, number-1, executedTo); !ok || base != hash {
+		return fmt.Errorf("%w: block %d on %x, database at %d %x", ErrParentStateNotHeld, number, parent[:4], executedTo, hash[:4])
+	}
+	return nil
 }

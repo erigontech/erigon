@@ -51,6 +51,7 @@ type EngineAPI interface {
 	GetBlobsV3(ctx context.Context, blobHashes []common.Hash) (engine_types.BlobsBundleV2, error)
 	GetBlobsV4(ctx context.Context, blobHashes []common.Hash, cellMask hexutil.Bytes) (engine_types.BlobsBundleV3, error)
 	GetInclusionListV1(ctx context.Context) ([]hexutil.Bytes, error)
+	ProposalLookaheadUpdatedV1(ctx context.Context, proposals *[]engine_types.ProposalV1) error
 }
 
 // engineRPC is EngineAPI plus the methods the CL calls but never implements itself.

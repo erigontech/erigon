@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/blockmetrics"
+	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/metrics"
 	"github.com/erigontech/erigon/execution/protocol/rules"
@@ -160,7 +161,8 @@ func (e *ExecModule) UpdateForkChoice(ctx context.Context, headHash, safeHash, f
 		e.logger.Debug("[execmodule] fork choice checkpoint: head not readable", "head", headHash, "err", herr)
 	}
 	if herr == nil && head != nil {
-		if res, done, err := e.canonicaliseAcceptedBelow(ctx, head, safeHash, finalizedHash); err != nil || done {
+		e.awaitRequestedPayload(ctx, headHash)
+		if res, done, err := e.canonicaliseAcceptedBelow(ctx, head); err != nil || done {
 			return res, err
 		}
 		if err := e.yieldBuildBelow(ctx, head); err != nil {
@@ -284,6 +286,8 @@ type canonicalEntry struct {
 	number uint64
 }
 
+var errLiveParentNotCanonical = errors.New("a pre-executed parent is not canonical yet")
+
 // unwindIfNeeded updates the canonical chain, unwinding state if needed.
 // finalisedBlockNum is the stored finalized height, not the one proposed by this request.
 // A non-nil result ends forkchoice processing; otherwise the unwind point is non-nil when state was unwound.
@@ -324,7 +328,30 @@ func (e *ExecModule) unwindIfNeeded(
 		// misses them and the walk would backtrack to genesis and re-execute (GetDiffset failures). Treat a LIVE
 		// pre-executed gen as a valid merge point too — its state is already in memory, so there is nothing to
 		// unwind/re-execute below it; FCU adopts the target from the gen (PromoteBlock), no re-execution.
-		mergePoint := isCanonicalHash || e.preExec.Live(currentParentHash, currentParentNumber)
+		// Above the executed head only: at or below it the database holds another block's state, which must be unwound.
+		isMergePoint := func() (bool, error) {
+			if isCanonicalHash || !e.preExec.Live(currentParentHash, currentParentNumber) {
+				return isCanonicalHash, nil
+			}
+			executed, err := stages.GetStageProgress(tx, stages.Execution)
+			if err != nil || currentParentNumber <= executed {
+				return false, err
+			}
+			indexed, _, err := rawdbv3.TxNums.Last(tx)
+			if err == nil && currentParentNumber > indexed {
+				err = errLiveParentNotCanonical
+			}
+			return true, err
+		}
+		// A block sealed since the checkpoints below the head were made: the caller retries, which makes it one.
+		retry := &ForkChoiceResult{Status: ExecutionStatusBusy}
+		mergePoint, err := isMergePoint()
+		if errors.Is(err, errLiveParentNotCanonical) {
+			return retry, nil, nil
+		}
+		if err != nil {
+			return nil, nil, err
+		}
 		for !mergePoint {
 			if currentParentNumber < finalisedBlockNum {
 				return e.refuseForkchoice(
@@ -355,7 +382,13 @@ func (e *ExecModule) unwindIfNeeded(
 			if err != nil {
 				return nil, nil, err
 			}
-			mergePoint = isCanonicalHash || e.preExec.Live(currentParentHash, currentParentNumber)
+			mergePoint, err = isMergePoint()
+			if errors.Is(err, errLiveParentNotCanonical) {
+				return retry, nil, nil
+			}
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	unwindTarget := currentParentNumber
@@ -733,6 +766,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 	// validation slot — executing the payload for a follower, adopting the pre-executed generation for a
 	// block this node produced (see ValidatePayload's bridge) — so the FCU need not know which it was.
 	mergeExtendingFork := e.forkValidator.ReadoptValidated(blockHash, fcuHeader.Number.Uint64())
+	e.logger.Info("[engine] forkChoice", "num", fcuHeader.Number.Uint64(), "hash", blockHash, "mergesCandidate", mergeExtendingFork)
 	stateFlushingInParallel := mergeExtendingFork && e.syncCfg.ParallelStateFlushing
 	if mergeExtendingFork {
 		e.logger.Debug("[updateForkchoice] Fork choice update: flushing in-memory state (built by previous newPayload)")
@@ -761,6 +795,15 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, mergeErr, stateFlushingInParallel)
 		}
 		rawdb.WriteHeadBlockHash(tx, blockHash)
+	}
+	restoreFrom := e.bodies.contested
+	if fcuUnwindPoint != nil && (restoreFrom == 0 || *fcuUnwindPoint+1 < restoreFrom) {
+		restoreFrom = *fcuUnwindPoint + 1
+	}
+	if restoreFrom > 0 {
+		if err := e.bodies.restoreCanonical(tx, restoreFrom, fcuHeader.Number.Uint64()); err != nil {
+			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
+		}
 	}
 	// Run the forkchoice.
 	// TODO: rename initialCycle → atTip (inverted polarity) across stage/prune APIs.
@@ -961,6 +1004,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		if headNumber != nil {
 			e.preExec.NotifyCommitted(*headNumber)
 		}
+		e.bodies.contested = 0
 		checkpointStateChanges()
 		restoreRecentReceipts = nil
 		// Update head and announce block range (notifications already dispatched).
@@ -1287,6 +1331,33 @@ func (e *ExecModule) emitBlockMetrics(blockHash common.Hash, blockTimings BlockT
 	blockmetrics.Emit(e.logger, common.Deref(e.syncCfg.SlowBlockThreshold), rec)
 }
 
+// awaitRequestedPayload waits, up to a bound and once per request, for the seal of the last payload requested on another
+// block than head: its build reads its parent's state from the database, which the fork choice is about to move.
+func (e *ExecModule) awaitRequestedPayload(ctx context.Context, head common.Hash) {
+	if e.blockAssembler == nil {
+		return
+	}
+	e.pendingBlockMu.Lock()
+	var last *builder.Parameters
+	for id, params := range e.pendingBlock {
+		if id > e.payloadAwaited && (last == nil || id > last.PayloadId) {
+			last = params
+		}
+	}
+	if last == nil || last.ParentHash == head {
+		e.pendingBlockMu.Unlock()
+		return
+	}
+	e.payloadAwaited = last.PayloadId
+	e.pendingBlockMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, e.preExecSealWait())
+	defer cancel()
+	if err := e.blockAssembler.GetAssembledBlock(ctx, last); err != nil {
+		e.logger.Debug("[execmodule] fork choice moves the head under a requested payload", "payload", last.PayloadId,
+			"parent", last.ParentHash, "head", head, "err", err)
+	}
+}
+
 // yieldBuildBelow hands the fork choice the blocks from the height this node is still building up to head, when head
 // descends from the parent that build is on: the consensus layer is ahead, so those blocks are executed by the fork
 // choice and this node's build of the first of them is dropped.
@@ -1331,7 +1402,7 @@ func (e *ExecModule) yieldBuildBelow(ctx context.Context, head *types.Header) er
 // newPayload has not: its transactions and state live only in its pre-exec generation, which the fork choice merges
 // only when that block is the head, so the blocks above it cannot be executed until it is. done reports a result to
 // return as is.
-func (e *ExecModule) canonicaliseAcceptedBelow(ctx context.Context, head *types.Header, safeHash, finalizedHash common.Hash) (ForkChoiceResult, bool, error) {
+func (e *ExecModule) canonicaliseAcceptedBelow(ctx context.Context, head *types.Header) (ForkChoiceResult, bool, error) {
 	current, err := e.CurrentHeader(ctx)
 	if err != nil || current == nil {
 		return ForkChoiceResult{}, false, err
@@ -1360,7 +1431,8 @@ func (e *ExecModule) canonicaliseAcceptedBelow(ctx context.Context, head *types.
 	if busy, err := e.acceptSealed(ctx, accepted); busy || err != nil {
 		return ForkChoiceResult{Status: ExecutionStatusBusy}, true, err
 	}
-	res, err := e.UpdateForkChoice(ctx, accepted.Hash(), safeHash, finalizedHash)
+	// The head's safe and finalized blocks may be above this one; the fork choice to the head records them.
+	res, err := e.UpdateForkChoice(ctx, accepted.Hash(), common.Hash{}, common.Hash{})
 	if err != nil || res.Status != ExecutionStatusSuccess {
 		return res, true, err
 	}

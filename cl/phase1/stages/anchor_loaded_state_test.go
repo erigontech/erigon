@@ -43,28 +43,17 @@ func (r *slotRecordingBlockReader) ReadBlockBySlot(_ context.Context, _ kv.Tx, s
 }
 
 func TestAnchorOnLoadedStateReplaysPersistedHeadAboveGenesis(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		soleProducer bool
-		wantSlots    []uint64
-	}{
-		{name: "sole producer", soleProducer: true, wantSlots: []uint64{1, 2, 3}},
-		{name: "networked node"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fixture := newLockOrderFixture(t, 0)
-			cfg := fixture.cfg
-			cfg.state = fixture.headState
-			cfg.indiciesDB = mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-			reader := &slotRecordingBlockReader{}
-			cfg.blockReader = reader
-			require.NoError(t, cfg.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
-				return beacon_indicies.MarkRootCanonical(tx, 3, common.Hash{0x03})
-			}))
+	fixture := newLockOrderFixture(t, 0)
+	cfg := fixture.cfg
+	cfg.state = fixture.headState
+	cfg.indiciesDB = mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	reader := &slotRecordingBlockReader{}
+	cfg.blockReader = reader
+	require.NoError(t, cfg.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.MarkRootCanonical(tx, 3, common.Hash{0x03})
+	}))
 
-			require.NoError(t, anchorOnLoadedState(t.Context(), log.New(), cfg, fixture.headRoot, tc.soleProducer))
+	require.NoError(t, anchorOnLoadedState(t.Context(), log.New(), cfg, fixture.headRoot))
 
-			require.Equal(t, tc.wantSlots, reader.slots)
-		})
-	}
+	require.Equal(t, []uint64{1, 2, 3}, reader.slots)
 }

@@ -89,6 +89,8 @@ type CaplinConfig struct {
 	// Dev validator (embedded VC for --chain=dev)
 	DevValidatorSeed  string // deterministic BLS key seed; empty = disabled
 	DevValidatorCount int    // number of validators (default 64)
+	DevValidatorFirst int    // index of the first validator this node runs
+	DevValidatorRun   int    // how many validators this node runs from DevValidatorFirst; 0 = through the last
 
 	// WaitForChainStart, when set, is awaited before the consensus layer is started.
 	//

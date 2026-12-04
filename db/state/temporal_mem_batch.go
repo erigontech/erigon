@@ -671,6 +671,24 @@ func (sd *TemporalMemBatch) SavePastChangesetAccumulator(blockHash common.Hash, 
 	sd.pastChangesAccumulator[common.ToStringZeroCopy(key)] = acc
 }
 
+// TakePastChangeset removes and returns the changeset saved at blockNumber; holding more than one there is an error.
+func (sd *TemporalMemBatch) TakePastChangeset(blockNumber uint64) (*changeset.StateChangeSet, error) {
+	sd.pastChangesLock.Lock()
+	defer sd.pastChangesLock.Unlock()
+	var taken *changeset.StateChangeSet
+	for key, cs := range sd.pastChangesAccumulator {
+		if binary.BigEndian.Uint64(common.ToBytesZeroCopy(key)[:8]) != blockNumber {
+			continue
+		}
+		if taken != nil {
+			return nil, fmt.Errorf("more than one changeset held for block %d", blockNumber)
+		}
+		taken = cs
+		delete(sd.pastChangesAccumulator, key)
+	}
+	return taken, nil
+}
+
 // GetChangesetByBlockNum returns the changeset for a given block number and its block hash.
 //
 // WARNING: ambiguous when pastChangesAccumulator holds multiple changesets for
@@ -880,6 +898,9 @@ func (sd *TemporalMemBatch) ProbedWriteKeys() map[kv.Domain][][]byte {
 	}
 	return out
 }
+
+// MergedAway reports whether another batch took this one's writers, leaving it readable but with nothing to flush.
+func (sd *TemporalMemBatch) MergedAway() bool { return sd.mergedAway.Load() }
 
 // Merge folds other into sd; with closeOther false, other stays readable as a read-through parent and is closed by its owner.
 func (sd *TemporalMemBatch) Merge(o kv.TemporalMemBatch, closeOther bool) error {
