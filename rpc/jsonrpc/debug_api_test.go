@@ -27,6 +27,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/davecgh/go-spew/spew"
 	"github.com/holiman/uint256"
@@ -2743,6 +2744,11 @@ func testIntermediateRoots(t *testing.T, v3 bool, cfg *chain.Config) {
 		}
 	}
 	require.Equal(t, 23, txs)
+
+	// A request past its EVM timeout gets the abort error, not roots.
+	api.evmCallTimeout = time.Nanosecond
+	_, err = api.IntermediateRoots(ctx, block1, nil)
+	require.EqualError(t, err, "execution aborted (timeout = 1ns)")
 }
 
 // stateRootAsOf rebuilds the state root as of txNum from the flat state with the in-memory hex

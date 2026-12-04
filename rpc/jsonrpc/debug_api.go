@@ -1000,6 +1000,8 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 		return nil, fmt.Errorf("%w: commitment trie for block %d is at block %d", state.ErrPruned, blockNum-1, seekBlockNum)
 	}
 
+	ctx, storeEVM, stopEVMTimeout := setupEVMTimeout(ctx, api.evmCallTimeout)
+	defer stopEVMTimeout()
 	// The block is replayed only to learn which keys each transaction wrote; their values are
 	// read from history. The first root also folds the block's initial system call.
 	written := writtenKeys{}
@@ -1012,18 +1014,19 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 	}
 	roots := make([]common.Hash, 0, len(block.Transactions()))
 	for i, txn := range block.Transactions() {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		msg, err := txn.AsMessage(*signer, header.BaseFee, chainRules)
 		if err != nil {
 			return nil, err
 		}
 		ibs.SetTxContext(blockNum, i)
 		evm := vm.NewEVM(blockCtx, protocol.NewEVMTxContext(msg), ibs, chainConfig, vm.Config{})
+		storeEVM(evm)
 		gp := new(protocol.GasPool).AddGas(header.GasLimit).AddBlobGas(chainConfig.GetMaxBlobGasPerBlock(header.Time))
 		if _, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine); err != nil {
 			return nil, err
+		}
+		if evm.Cancelled() {
+			return nil, fmt.Errorf("execution aborted (timeout = %v)", api.evmCallTimeout)
 		}
 		if err := ethapi.FinalizeCallTxTo(ibs, chainRules, written); err != nil {
 			return nil, err
