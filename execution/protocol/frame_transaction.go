@@ -171,7 +171,7 @@ func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refun
 		if readErr := st.state.StateReadError(); readErr != nil {
 			return nil, readErr
 		}
-		if errors.Is(frameErr, vm.ErrIntraBlockStateFailed) {
+		if errors.Is(frameErr, vm.ErrTransactionStateFailed) {
 			return nil, frameErr
 		}
 		if validation != nil && validation.err != nil {

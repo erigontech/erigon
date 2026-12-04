@@ -33,7 +33,7 @@ import (
 
 var amsterdamRules = &chain.Rules{IsAmsterdam: true, IsSpuriousDragon: true}
 
-func newAmsterdamIBS(reader *accountStateReader, vm *VersionMap, txIdx int) *IntraBlockState {
+func newAmsterdamIBS(reader *accountStateReader, vm *VersionMap, txIdx int) *TransactionState {
 	ibs := NewWithVersionMap(reader, vm)
 	ibs.SetTxContext(1, txIdx)
 	ibs.SetVersion(0)
@@ -95,7 +95,7 @@ func destroyThenRecreate(t *testing.T, reader *accountStateReader, addr accounts
 	return destroyWrites, recreateWrites, changes
 }
 
-func validateReads(vm *VersionMap, ibs *IntraBlockState, txIdx int) VersionValidity {
+func validateReads(vm *VersionMap, ibs *TransactionState, txIdx int) VersionValidity {
 	io := NewVersionedIO(txIdx + 1)
 	io.RecordReads(Version{TxIndex: txIdx}, ibs.Reads())
 	return vm.ValidateVersion(txIdx, io, validateEqualVersion, true, "")
