@@ -26,7 +26,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/background"
-	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
@@ -43,8 +42,7 @@ func copyFile(t *testing.T, src, dst string) {
 // step-0 view substituted with the staged file must read "staged"; the
 // untouched live view must still read "live".
 func TestDomainRoTx_substituteFile(t *testing.T) {
-	logger := log.New()
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
 	ctx := t.Context()
 
 	tx, err := db.BeginRw(ctx)
@@ -56,7 +54,7 @@ func TestDomainRoTx_substituteFile(t *testing.T) {
 	stagedVal := []byte("staged-value")
 
 	w := d.beginForTests()
-	writer := w.NewWriter()
+	writer := w.NewWriter(db)
 	require.NoError(t, writer.PutWithPrev(key, liveVal, 2, nil))
 	require.NoError(t, writer.PutWithPrev(key, stagedVal, d.stepSize+2, liveVal))
 	require.NoError(t, writer.Flush(ctx, tx))
@@ -114,8 +112,7 @@ func TestDomainRoTx_substituteFile(t *testing.T) {
 }
 
 func TestDomainRoTx_substituteFile_NoCoveringRange(t *testing.T) {
-	logger := log.New()
-	_, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16, logger)
+	_, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
 
 	dt := d.beginForTests()
 	defer dt.Close()
@@ -127,8 +124,7 @@ func TestDomainRoTx_substituteFile_NoCoveringRange(t *testing.T) {
 }
 
 func TestOpenDomainFileItemAt_MissingFile(t *testing.T) {
-	logger := log.New()
-	_, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16, logger)
+	_, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
 
 	_, err := d.openDomainFileItemAt(t.TempDir(), 0, 1)
 	require.ErrorContains(t, err, "values file")

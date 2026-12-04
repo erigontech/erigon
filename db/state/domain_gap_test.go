@@ -181,13 +181,12 @@ func TestInvertedIndex_RmStateLatestHole(t *testing.T) {
 // on disk, not about which of them a particular view has chosen to show.
 func TestDomain_UnwindTruncatedVisibleSetIsNotAGap(t *testing.T) {
 	t.Parallel()
-	logger := log.New()
 	ctx := t.Context()
 	logEvery := time.NewTicker(time.Hour)
 	defer logEvery.Stop()
 
 	const aggStep = uint64(4)
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep)
 
 	tx, err := db.BeginRw(ctx)
 	require.NoError(t, err)
@@ -195,7 +194,7 @@ func TestDomain_UnwindTruncatedVisibleSetIsNotAGap(t *testing.T) {
 
 	k := []byte("unwind-key")
 	drt := d.beginForTests()
-	w := drt.NewWriter()
+	w := drt.NewWriter(db)
 	require.NoError(t, w.PutWithPrev(k, []byte("v1"), 1, nil))
 	require.NoError(t, w.PutWithPrev(k, []byte("v2"), aggStep+1, []byte("v1")))
 	require.NoError(t, w.Flush(ctx, tx))
@@ -217,7 +216,8 @@ func TestDomain_UnwindTruncatedVisibleSetIsNotAGap(t *testing.T) {
 	// What an unwind does: build a view whose ceiling is the unwind target, so
 	// the step-1 file is hidden. Nothing is removed from disk.
 	dv, hv, iv := d.calcVisibleFiles(aggStep)
-	unwound := d.beginFilesRo(dv, hv, iv)
+	unwound := &DomainRoTx{}
+	d.initFilesRo(unwound, &HistoryRoTx{}, &InvertedIndexRoTx{}, dv, hv, iv)
 	defer unwound.Close()
 	require.Less(t, unwound.files.EndTxNum(), 2*aggStep,
 		"the unwind view must really be truncated, or this test proves nothing")
@@ -236,11 +236,10 @@ func TestDomain_UnwindTruncatedVisibleSetIsNotAGap(t *testing.T) {
 // hole that was never there.
 func TestDomain_HistoryBehindDomainKeepsDomainFiles(t *testing.T) {
 	t.Parallel()
-	logger := log.New()
 	ctx := t.Context()
 
 	const aggStep = uint64(4)
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep)
 
 	tx, err := db.BeginRw(ctx)
 	require.NoError(t, err)
@@ -248,7 +247,7 @@ func TestDomain_HistoryBehindDomainKeepsDomainFiles(t *testing.T) {
 
 	k := []byte("behind-key")
 	drt := d.beginForTests()
-	w := drt.NewWriter()
+	w := drt.NewWriter(db)
 	require.NoError(t, w.PutWithPrev(k, []byte("v1"), 1, nil))
 	require.NoError(t, w.PutWithPrev(k, []byte("v2"), aggStep+1, []byte("v1")))
 	require.NoError(t, w.Flush(ctx, tx))
@@ -284,13 +283,12 @@ func TestDomain_HistoryBehindDomainKeepsDomainFiles(t *testing.T) {
 // measurement reports a hole in values the .kv files cover in full.
 func TestDomain_HistoryBehindDomainIsNotAValuesGap(t *testing.T) {
 	t.Parallel()
-	logger := log.New()
 	ctx := t.Context()
 	logEvery := time.NewTicker(time.Hour)
 	defer logEvery.Stop()
 
 	const aggStep = uint64(4)
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep)
 
 	tx, err := db.BeginRw(ctx)
 	require.NoError(t, err)
@@ -298,7 +296,7 @@ func TestDomain_HistoryBehindDomainIsNotAValuesGap(t *testing.T) {
 
 	k := []byte("values-gap-key")
 	drt := d.beginForTests()
-	w := drt.NewWriter()
+	w := drt.NewWriter(db)
 	require.NoError(t, w.PutWithPrev(k, []byte("v1"), 1, nil))
 	require.NoError(t, w.PutWithPrev(k, []byte("v2"), aggStep+1, []byte("v1")))
 	require.NoError(t, w.Flush(ctx, tx))

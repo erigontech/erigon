@@ -497,7 +497,7 @@ func TestAssertStateCache_NoFalsePanicDuringInFlightUnwindStepZero(t *testing.T)
 	require.NoError(t, sd.Commit(ctx, rwTx))
 
 	stepBytes := make([]byte, 8)
-	binary.BigEndian.PutUint64(stepBytes, ^uint64(0))
+	binary.BigEndian.PutUint64(stepBytes, collateAll)
 	var diffs [kv.DomainLen][]kv.DomainEntryDiff
 	diffs[kv.AccountsDomain] = []kv.DomainEntryDiff{{Key: string(key) + string(stepBytes), Value: nil}}
 

@@ -36,8 +36,7 @@ import (
 // missed. The returned paths are where a build would put them back.
 func oneBuiltStepWithMissedAccessors(t *testing.T) (*Domain, *FilesItem, string, string) {
 	t.Helper()
-	logger := log.New()
-	db, d := testDbAndDomain(t, logger)
+	db, d := testDbAndDomain(t)
 	require.True(t, d.Accessors.Has(statecfg.AccessorBTree))
 
 	item := collateOneStep(t, db, d)
@@ -61,7 +60,7 @@ func collateOneStep(t *testing.T, db kv.RwDB, d *Domain) *FilesItem {
 
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 	require.NoError(t, writer.PutWithPrev([]byte("k1"), []byte("v1"), 2, nil))
 	require.NoError(t, writer.PutWithPrev([]byte("k2"), []byte("v2"), 3, nil))

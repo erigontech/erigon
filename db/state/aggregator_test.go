@@ -50,6 +50,8 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
+const collateAll = uint64(math.MaxUint64)
+
 func TestSetDomainStepsInFrozenFile(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -583,7 +585,7 @@ func TestAggregator_BuildFilesInBackground_SkippedWhenUnwindInProgress(t *testin
 	putHistoryKey(t, db, agg.d[kv.AccountsDomain].History.KeysTable, 11, []byte("k1"))
 
 	agg.SetUnwindInProgress(true)
-	fin := agg.BuildFilesInBackground(asTemporalRoDB(db), 2*stepSize, unboundedFinalityCtx)
+	fin := agg.BuildFilesInBackground(db, 2*stepSize, collateAll)
 	<-fin
 	agg.SetUnwindInProgress(false)
 
@@ -620,7 +622,7 @@ func TestAggregator_NotifyOnFilesChange_CarriesBuiltFileNames(t *testing.T) {
 	putHistoryKey(t, db, agg.d[kv.AccountsDomain].History.KeysTable, 1, []byte("k0"))
 	putHistoryKey(t, db, agg.d[kv.AccountsDomain].History.KeysTable, 11, []byte("k1"))
 
-	require.NoError(t, agg.BuildFiles(asTemporalRoDB(db), 2*stepSize, unboundedFinalityCtx))
+	require.NoError(t, agg.BuildFiles(db, 2*stepSize, collateAll))
 
 	// At least one notification must carry non-empty file names.
 	// The file names must include the step-0 accounts .kv produced by
@@ -661,11 +663,11 @@ func TestAggregator_BuildFiles_AlreadyBuiltStepIsNoop(t *testing.T) {
 
 	putHistoryKey(t, db, agg.d[kv.AccountsDomain].History.KeysTable, 1, []byte("k0"))
 	putHistoryKey(t, db, agg.d[kv.AccountsDomain].History.KeysTable, 11, []byte("k1"))
-	require.NoError(t, agg.BuildFiles(asTemporalRoDB(db), 2*stepSize, unboundedFinalityCtx))
+	require.NoError(t, agg.BuildFiles(db, 2*stepSize, collateAll))
 	built := batches
 
 	require.NotPanics(t, func() {
-		require.NoError(t, agg.buildFiles(t.Context(), asTemporalRoDB(db), 0, unboundedFinalityCtx))
+		require.NoError(t, agg.buildFiles(t.Context(), db, kv.Step(0), collateAll, nil))
 	})
 	require.Equal(t, built, batches, "a build that produced no file must not notify")
 }
@@ -1086,34 +1088,6 @@ func TestCommitmentVisibleFilesReferenced(t *testing.T) {
 	})
 }
 
-func setupAggSnapRepo(t *testing.T, dirs datadir.Dirs, genRepo func(stepSize uint64, dirs datadir.Dirs) (name string, schema SnapNameSchema)) *SnapshotRepo {
-	t.Helper()
-	stepSize := uint64(10)
-	name, schema := genRepo(stepSize, dirs)
-
-	createConfig := SnapshotCreationConfig{
-		RootNumPerStep: stepSize,
-		MergeStages:    []uint64{20, 40, 80},
-		MinimumSize:    10,
-		SafetyMargin:   5,
-	}
-	d, err := kv.String2Domain(name)
-	require.NoError(t, err)
-	return NewSnapshotRepo(name, FromDomain(d), &SnapshotConfig{
-		SnapshotCreationConfig: &createConfig,
-		Schema:                 schema,
-	}, log.New())
-}
-
-// TestAggregator_BuildKVAccessors_ProducesSidecarsForBTreeDomain pins the
-// end-to-end contract that the code-review pass on e272828445 flagged as
-// uncovered: given a freshly-written v4-shape .kv, BuildKVAccessors must
-// land .bt + .kvei sidecars at the paired final-name paths for a
-// BTree+Existence domain (storage/accounts/code/receipt). Previously
-// only the wire contract was tested via a fake AccessorBuilder — no
-// test actually invoked *Aggregator.BuildKVAccessors on a real
-// aggregator with real seg files. A regex mistake, wrong path helper,
-// or bad accessor-mask dispatch would only surface in integration.
 func TestAggregator_BuildKVAccessors_ProducesSidecarsForBTreeDomain(t *testing.T) {
 	t.Parallel()
 	_, agg := testDbAndAggregatorv3(t, 1)

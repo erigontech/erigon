@@ -50,11 +50,11 @@ func TestEthTransferLog(t *testing.T) {
 func TestVerifyDAOHeaderExtraData(t *testing.T) {
 	t.Parallel()
 
-	noFork := copyConfig(chain.AllProtocolChanges)
+	noFork := chain.AllProtocolChanges.Copy()
 	noFork.DAOForkBlock = nil
 	require.NoError(t, VerifyDAOHeaderExtraData(noFork, &types.Header{Number: *uint256.NewInt(12)}))
 
-	withFork := copyConfig(chain.AllProtocolChanges)
+	withFork := chain.AllProtocolChanges.Copy()
 	withFork.DAOForkBlock = common.NewUint64(10)
 
 	header := func(n uint64, extra []byte) *types.Header {

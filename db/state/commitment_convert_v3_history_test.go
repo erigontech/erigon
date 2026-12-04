@@ -371,7 +371,7 @@ func TestConvertCommitmentFiles_V3SplitPassesReopen(t *testing.T) {
 	statecfg.EnableHistoricalCommitment()
 	db, agg = reopenAggregator(t, db, agg, 10)
 	require.NoError(t, agg.OpenFolder(db))
-	_, err = state.FoldCommitmentV3(t.Context(), agg, []uint64{^uint64(0)}, nil)
+	_, err = state.FoldCommitmentV3(t.Context(), agg, []uint64{collateAll}, nil)
 	require.NoError(t, err)
 }
 

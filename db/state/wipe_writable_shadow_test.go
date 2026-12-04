@@ -26,7 +26,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
-	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/commitment/v2/branchcache"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -738,8 +738,8 @@ func TestAggregator_Unwind_EvictsBranchCache(t *testing.T) {
 	require.NoError(t, err)
 	defer roTx.Rollback()
 
-	provider, ok := roTx.AggTx().(commitment.BranchCacheProvider)
-	require.True(t, ok, "AggregatorRoTx must implement commitment.BranchCacheProvider")
+	provider, ok := roTx.AggTx().(branchcache.BranchCacheProvider)
+	require.True(t, ok, "AggregatorRoTx must implement branchcache.BranchCacheProvider")
 	bc := provider.BranchCache()
 	require.NotNil(t, bc, "BranchCache must be attached to the commitment domain (gated by dbg.UseStateCache)")
 

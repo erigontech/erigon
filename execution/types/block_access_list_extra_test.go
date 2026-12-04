@@ -27,7 +27,6 @@ import (
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types/accounts"
-	"github.com/erigontech/erigon/node/gointerfaces/executionproto"
 )
 
 func key(h string) accounts.StorageKey { return accounts.InternKey(common.HexToHash(h)) }
@@ -36,7 +35,7 @@ func sampleBAL() BlockAccessList {
 	return BlockAccessList{AccountChanges{
 		Address:        (common.HexToAddress("0x00000000000000000000000000000000000000aa")),
 		StorageChanges: []SlotChanges{{Slot: key("0x01"), Changes: []*StorageChange{{Index: 0, Value: *uint256.NewInt(100)}}}},
-		StorageReads:   []accounts.StorageKey{key("0x02")},
+		StorageReads:   []common.Hash{common.HexToHash("0x02")},
 		BalanceChanges: []*BalanceChange{{Index: 0, Value: *uint256.NewInt(5)}},
 		NonceChanges:   []*NonceChange{{Index: 0, Value: 7}},
 		CodeChanges:    []*CodeChange{{Index: 0, Bytecode: []byte{1, 2, 3}}},
@@ -55,7 +54,7 @@ func TestAccountChanges_Normalize(t *testing.T) {
 	t.Parallel()
 	ac := &AccountChanges{
 		StorageChanges: []SlotChanges{{Slot: key("0x03")}, {Slot: key("0x01")}, {Slot: key("0x02")}},
-		StorageReads:   []accounts.StorageKey{key("0x05"), key("0x05"), key("0x04")},
+		StorageReads:   []common.Hash{common.HexToHash("0x05"), common.HexToHash("0x05"), common.HexToHash("0x04")},
 		BalanceChanges: []*BalanceChange{{Index: 2, Value: *uint256.NewInt(1)}, {Index: 0, Value: *uint256.NewInt(1)}, {Index: 0, Value: *uint256.NewInt(99)}},
 		NonceChanges:   []*NonceChange{{Index: 1}, {Index: 0}},
 		CodeChanges:    []*CodeChange{{Index: 1}, {Index: 0}},
@@ -65,7 +64,7 @@ func TestAccountChanges_Normalize(t *testing.T) {
 	require.Equal(t, key("0x01"), ac.StorageChanges[0].Slot)
 	require.Equal(t, key("0x03"), ac.StorageChanges[2].Slot)
 
-	require.Equal(t, []accounts.StorageKey{key("0x04"), key("0x05")}, ac.StorageReads)
+	require.Equal(t, []common.Hash{common.HexToHash("0x04"), common.HexToHash("0x05")}, ac.StorageReads)
 
 	require.Len(t, ac.BalanceChanges, 2)
 	require.Equal(t, uint32(0), ac.BalanceChanges[0].Index)
@@ -126,50 +125,4 @@ func TestBlockAccessList_HashAndDebug(t *testing.T) {
 	require.Equal(t, empty.BlockAccessListHash, BlockAccessList(nil).Hash())
 	require.NotEqual(t, empty.BlockAccessListHash, sampleBAL().Hash())
 	require.Contains(t, sampleBAL().DebugString(), "accounts=1")
-}
-
-func TestBlockAccessList_ExecutionProtoRoundTrip(t *testing.T) {
-	t.Parallel()
-	bal := sampleBAL()
-	want, err := EncodeBlockAccessListBytes(bal)
-	require.NoError(t, err)
-
-	ep := ConvertBlockAccessListToExecutionProto(bal)
-	require.Len(t, ep, 1)
-
-	back, err := ConvertExecutionProtoToBlockAccessList(ep)
-	require.NoError(t, err)
-	got, err := EncodeBlockAccessListBytes(back)
-	require.NoError(t, err)
-	require.Equal(t, want, got)
-
-	require.NotNil(t, ConvertBlockAccessListFromExecutionProto(ep))
-}
-
-func TestConvertExecutionProtoToBlockAccessList_Errors(t *testing.T) {
-	t.Parallel()
-	_, err := ConvertExecutionProtoToBlockAccessList([]*executionproto.BlockAccessListAccount{nil})
-	require.Error(t, err)
-
-	_, err = ConvertExecutionProtoToBlockAccessList([]*executionproto.BlockAccessListAccount{{Address: nil}})
-	require.ErrorContains(t, err, "address")
-}
-
-func TestBlockAccessList_TypesProtoRoundTrip(t *testing.T) {
-	t.Parallel()
-	bal := sampleBAL()
-	want, err := EncodeBlockAccessListBytes(bal)
-	require.NoError(t, err)
-
-	tp := ConvertBlockAccessListToTypesProto(bal)
-	require.Len(t, tp, 1)
-
-	rlpBytes := ConvertBlockAccessListFromTypesProto(tp)
-	require.NotEmpty(t, rlpBytes)
-
-	back, err := DecodeBlockAccessListBytes(rlpBytes)
-	require.NoError(t, err)
-	got, err := EncodeBlockAccessListBytes(back)
-	require.NoError(t, err)
-	require.Equal(t, want, got)
 }

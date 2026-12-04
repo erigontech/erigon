@@ -19,6 +19,7 @@ package state
 import (
 	"encoding/binary"
 	"fmt"
+	"github.com/erigontech/erigon/common/log/v3"
 	"math/rand"
 	"testing"
 
@@ -236,7 +237,7 @@ func TestHistoryKeyTxNumRange_DBOnly(t *testing.T) {
 	})
 	t.Run("small_values_prefix_keys", func(t *testing.T) {
 		require := require.New(t)
-		db, h := testDbAndHistory(t, false)
+		db, h := testDbAndHistory(t, false, log.New())
 		rwTx, err := db.BeginRw(ctx)
 		require.NoError(err)
 		defer rwTx.Rollback()

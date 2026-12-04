@@ -22,28 +22,14 @@ import (
 	"errors"
 	"fmt"
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/dbservices"
-	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/dbcfg"
-	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
-	"math"
-	"os"
-	"path/filepath"
-	"sync"
-	"testing"
-	"time"
-
-	"github.com/stretchr/testify/require"
-
-	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
@@ -60,6 +46,9 @@ import (
 	"github.com/erigontech/erigon/node/shards"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+	"math"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -143,7 +132,7 @@ func TestPruneCanonicalMarkers_KeepsTotalDifficulty(t *testing.T) {
 		require.NoError(t, rawdb.WriteTd(tx, h, bn, *uint256.NewInt(bn)))
 	}
 
-	require.NoError(t, pruneCanonicalMarkers(ctx, tx, stubPruneReader{frozen: frozen}))
+	require.NoError(t, pruneCanonicalMarkers(tx, stubPruneReader{frozen: frozen}))
 
 	for _, bn := range blocks {
 		var h common.Hash
@@ -628,6 +617,7 @@ func TestDownloadAndIndexSnapshots_StorageDrivenDoesNotWaitForManifest(t *testin
 		t.Fatal("stage blocked on manifest discovery although storage owns downloads")
 	}
 }
+
 func TestSnapshotAdvanceInvalidatesStateChanges(t *testing.T) {
 	for _, target := range []uint64{0, 1, 2} {
 		t.Run(fmt.Sprint(target), func(t *testing.T) {

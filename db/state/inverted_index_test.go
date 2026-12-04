@@ -1307,7 +1307,7 @@ func TestInvertedIndex_IdxRange_IgnoresDBInFileRange(t *testing.T) {
 // fires on that side — pair stuck on disk indefinitely.
 func TestInvertedIndex_efAccessorPathForItem_V4TailReturnsV4Path(t *testing.T) {
 	t.Parallel()
-	_, ii := testDbAndInvertedIndex(t, 16, log.New())
+	_, ii := testDbAndInvertedIndex(t, 16)
 
 	stepStart := uint64(3) * ii.stepSize
 	stepEnd := uint64(4) * ii.stepSize
@@ -1323,7 +1323,7 @@ func TestInvertedIndex_efAccessorPathForItem_V4TailReturnsV4Path(t *testing.T) {
 // the baseline: aligned items still get step-form .efi paths.
 func TestInvertedIndex_efAccessorPathForItem_StepAlignedReturnsStepPath(t *testing.T) {
 	t.Parallel()
-	_, ii := testDbAndInvertedIndex(t, 16, log.New())
+	_, ii := testDbAndInvertedIndex(t, 16)
 
 	item := &FilesItem{startTxNum: 3 * ii.stepSize, endTxNum: 4 * ii.stepSize}
 	got := ii.efAccessorPathForItem(item)

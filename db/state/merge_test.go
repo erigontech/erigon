@@ -1352,7 +1352,7 @@ func TestMergeReplacementClosesAfterReaders(t *testing.T) {
 			paths := original.FilePaths(agg.dirs.Snap)
 			require.Greater(t, len(paths), 1, "expected a data file and its accessors")
 
-			agg.integrateMergedDirtyFiles(merged)
+			agg.IntegrateMergedDirtyFiles(merged)
 			newView := agg.BeginFilesRo()
 			defer newView.Close()
 			replacement := fileIn(newView)

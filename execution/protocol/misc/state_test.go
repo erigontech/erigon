@@ -25,7 +25,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/chain"
-	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state/statetest"
 	"github.com/erigontech/erigon/execution/types"
@@ -77,25 +76,6 @@ func TestApplyDAOHardFork(t *testing.T) {
 	refund, err := ibs.GetBalance(DAORefundContract)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1000), refund.Uint64())
-}
-
-func TestStoreBlockHashesEip2935(t *testing.T) {
-	t.Parallel()
-	header := &types.Header{Number: *uint256.NewInt(10), ParentHash: common.HexToHash("0xabc")}
-
-	// No code deployed at the history-storage address -> no-op.
-	noCode := statetest.NewReader().State()
-	require.NoError(t, StoreBlockHashesEip2935(header, noCode))
-
-	// With code, the parent hash is written at slot (number-1) % window.
-	ibs := statetest.NewReader().WithCode(params.HistoryStorageAddress, []byte{0x01}).State()
-	require.NoError(t, StoreBlockHashesEip2935(header, ibs))
-
-	slot := accounts.InternKey(common.BytesToHash(uint256.NewInt((10 - 1) % params.BlockHashHistoryServeWindow).Bytes()))
-	got, err := ibs.GetState(params.HistoryStorageAddress, slot)
-	require.NoError(t, err)
-	want := uint256.NewInt(0).SetBytes32(header.ParentHash[:])
-	require.Equal(t, want.Hex(), got.Hex())
 }
 
 func TestDequeueWithdrawalRequests7002(t *testing.T) {

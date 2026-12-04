@@ -3268,7 +3268,7 @@ func TestOnNewBlock_QueuedOrphanSenderIDPanicsWithDiagnostic(t *testing.T) {
 	ch := make(chan Announcements, 100)
 	coreDB := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	cfg := txpoolcfg.DefaultConfig
-	pool, err := New(ctx, ch, nil, coreDB, cfg, kvcache.NewLatestBatchCache(), chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, logger, WithFeeCalculator(nil))
+	pool, err := New(ctx, ch, nil, coreDB, cfg, kvcache.NewLatestBatchCache(), chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, logger)
 	req.NoError(err)
 	req.NotNil(pool)
 
@@ -3276,11 +3276,11 @@ func TestOnNewBlock_QueuedOrphanSenderIDPanicsWithDiagnostic(t *testing.T) {
 	addr1[0] = 1
 	h0 := gointerfaces.ConvertHashToH256([32]byte{})
 	serialiseAcc := func(nonce uint64) []byte {
-		a := accounts3.Account{
+		a := accounts.Account{
 			Nonce: nonce, Balance: *uint256.NewInt(1 * common.Ether),
 			CodeHash: accounts.EmptyCodeHash, Incarnation: 1,
 		}
-		return accounts3.SerialiseV3(&a)
+		return accounts.SerialiseV3(&a)
 	}
 
 	writeTestSenderState(t, ctx, coreDB, logger, addr1, serialiseAcc(0), 0)

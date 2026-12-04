@@ -333,7 +333,7 @@ func TestE3SnapSchema_TxNumNamingConvention(t *testing.T) {
 	// = V1_0 (legacy), Current = V4_0 (new txnum convention).
 	ver := version.Versions{Current: version.V4_0, MinSupported: version.V1_0}
 	p := NewE3SnapSchemaBuilder(statecfg.AccessorBTree|statecfg.AccessorExistence, stepSize).
-		Data(dirs.SnapDomain, "accounts", DataExtensionKv, seg.CompressKeys, ver).
+		Data(dirs.SnapDomain, "accounts", DataExtensionKv, ver).
 		BtIndex(ver).
 		Existence(ver).Build()
 
@@ -393,7 +393,7 @@ func TestE3SnapSchema_TxNumNamingMultiStepRange(t *testing.T) {
 	const stepSize uint64 = 1000
 	ver := version.Versions{Current: version.V4_0, MinSupported: version.V1_0}
 	p := NewE3SnapSchemaBuilder(statecfg.AccessorBTree, stepSize).
-		Data(dirs.SnapDomain, "storage", DataExtensionKv, seg.CompressKeys, ver).
+		Data(dirs.SnapDomain, "storage", DataExtensionKv, ver).
 		BtIndex(ver).Build()
 
 	// 5-step range: txnums [0, 5000) under v4.0 → "0-5000".

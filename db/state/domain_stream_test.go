@@ -51,8 +51,8 @@ func TestCursorHeapPriority_MaxUint64TieBreak(t *testing.T) {
 	// RAM must win so DomainDelPrefix picks up the current uncommitted value.
 	var h CursorHeap
 	heap.Init(&h)
-	heap.Push(&h, &CursorItem{t: DB_CURSOR, key: []byte("key1"), val: []byte("0f"), endTxNum: ^uint64(0), reverse: true})
-	heap.Push(&h, &CursorItem{t: RAM_CURSOR, key: []byte("key1"), val: []byte("15"), endTxNum: ^uint64(0), reverse: true})
+	heap.Push(&h, &CursorItem{t: DB_CURSOR, key: []byte("key1"), val: []byte("0f"), endTxNum: collateAll, reverse: true})
+	heap.Push(&h, &CursorItem{t: RAM_CURSOR, key: []byte("key1"), val: []byte("15"), endTxNum: collateAll, reverse: true})
 
 	top := heap.Pop(&h).(*CursorItem)
 	assert.Equal(t, RAM_CURSOR, top.t, "RAM must beat DB when endTxNum is equal")
@@ -93,10 +93,10 @@ func TestCursorHeapMergeLoop_RAMOverridesDB(t *testing.T) {
 	// DB has key1=0x0f (stale), key2=0xBB
 	// Simulating: RAM_CURSOR items are pushed first, then DB_CURSOR items,
 	// but insertion order shouldn't matter — heap ordering should handle it.
-	heap.Push(&h, &CursorItem{t: DB_CURSOR, key: key1, val: []byte{0x0f}, endTxNum: ^uint64(0), reverse: true})
-	heap.Push(&h, &CursorItem{t: RAM_CURSOR, key: key1, val: []byte{0x15}, endTxNum: ^uint64(0), reverse: true})
-	heap.Push(&h, &CursorItem{t: DB_CURSOR, key: key2, val: []byte{0xBB}, endTxNum: ^uint64(0), reverse: true})
-	heap.Push(&h, &CursorItem{t: RAM_CURSOR, key: key2, val: []byte{0xAA}, endTxNum: ^uint64(0), reverse: true})
+	heap.Push(&h, &CursorItem{t: DB_CURSOR, key: key1, val: []byte{0x0f}, endTxNum: collateAll, reverse: true})
+	heap.Push(&h, &CursorItem{t: RAM_CURSOR, key: key1, val: []byte{0x15}, endTxNum: collateAll, reverse: true})
+	heap.Push(&h, &CursorItem{t: DB_CURSOR, key: key2, val: []byte{0xBB}, endTxNum: collateAll, reverse: true})
+	heap.Push(&h, &CursorItem{t: RAM_CURSOR, key: key2, val: []byte{0xAA}, endTxNum: collateAll, reverse: true})
 
 	// Run the same merge loop as debugIteratePrefixLatest
 	type result struct {

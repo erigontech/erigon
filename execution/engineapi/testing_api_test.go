@@ -61,16 +61,6 @@ import (
 // stubExecutionModule supplies default responses for ExecutionModule methods.
 // Tests can override individual methods by setting the corresponding callbacks.
 type stubExecutionModule struct {
-	getHeaderFunc         func(ctx context.Context, blockHash *common.Hash, blockNumber *uint64) (*types.Header, error)
-	headerNumberFunc      func(ctx context.Context, hash common.Hash) (*uint64, error)
-	assembleBlockFunc     func(ctx context.Context, params *builder.Parameters) (execmodule.AssembleBlockResult, error)
-	getAssembledBlockFunc func(ctx context.Context, payloadID uint64) (execmodule.AssembledBlockResult, error)
-	getForkChoiceFunc     func(ctx context.Context) (execmodule.ForkChoiceState, error)
-	currentHeaderFunc     func(ctx context.Context) (*types.Header, error)
-	insertBlocksFunc      func(ctx context.Context, blocks []*types.Block) (execmodule.ExecutionStatus, error)
-	validateChainFunc     func(ctx context.Context, blockHash common.Hash, blockNumber uint64) (execmodule.ValidationResult, error)
-	updateForkChoiceFunc  func(ctx context.Context, headHash, safeHash, finalizedHash common.Hash) (execmodule.ForkChoiceResult, error)
-	adminUnwindInProgress bool
 	getHeaderFunc          func(ctx context.Context, blockHash *common.Hash, blockNumber *uint64) (*types.Header, error)
 	getHeadersByRangeFunc  func(ctx context.Context, start, count uint64) ([]*types.Header, error)
 	headerNumberFunc       func(ctx context.Context, hash common.Hash) (*uint64, error)
@@ -90,6 +80,7 @@ type stubExecutionModule struct {
 	isValidatedFunc        func(hash common.Hash) bool
 
 	getPayloadBodiesByHashFunc func(ctx context.Context, hashes []common.Hash) ([]*execmodule.PayloadBody, error)
+	adminUnwindInProgress      bool
 }
 
 var _ execmodule.ExecutionModule = (*stubExecutionModule)(nil)

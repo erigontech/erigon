@@ -35,7 +35,6 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
-	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/exec"
@@ -221,8 +220,8 @@ func sndRun(t *testing.T, sendersProgress, bodiesProgress uint64) uint64 {
 	require.NoError(t, stages.SaveStageProgress(tx, stages.Bodies, bodiesProgress))
 	require.NoError(t, stages.SaveStageProgress(tx, stages.Senders, sendersProgress))
 
-	cfg := stagedsync.StageSendersCfg(chain.AllProtocolChanges, ethconfig.Defaults.Sync, false,
-		t.TempDir(), prune.DefaultMode, sndBlockReader{frozen: sndFrozen}, nil)
+	cfg := stagedsync.StageSendersCfg(chain.AllProtocolChanges, false,
+		t.TempDir(), sndBlockReader{frozen: sndFrozen}, nil)
 	s := &stagedsync.StageState{ID: stages.Senders, BlockNumber: sendersProgress}
 
 	require.NoError(t, stagedsync.SpawnRecoverSendersStage(cfg, s, nil, tx, 0, t.Context(), log.New()))

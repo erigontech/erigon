@@ -34,13 +34,6 @@ func TestIsCorrectFileName(t *testing.T) {
 	require.False(t, IsCorrectFileName("invalid-file-name-too-many-parts"))
 }
 
-func TestIsCaplin(t *testing.T) {
-	t.Parallel()
-	require.True(t, IsCaplin("snapshots/caplin", "v1.0-beaconblocks.0-1.seg"))
-	require.True(t, IsCaplin("snapshots", "caplin-something.seg"))
-	require.False(t, IsCaplin("snapshots", "v1.0-000500-001000-headers.seg"))
-}
-
 func TestIsTorrentPartial(t *testing.T) {
 	t.Parallel()
 	require.True(t, IsTorrentPartial(".torrent.part"))

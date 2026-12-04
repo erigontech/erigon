@@ -63,7 +63,7 @@ func TestValidateDepositLog_Errors(t *testing.T) {
 	for name, data := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			require.ErrorIs(t, validateDepositLog(data), InvalidDepositLogErr)
+			require.ErrorIs(t, validateDepositLog(data), ErrInvalidDepositLog)
 		})
 	}
 }
@@ -88,7 +88,7 @@ func TestUnpackDepositLog(t *testing.T) {
 func TestUnpackDepositLog_Invalid(t *testing.T) {
 	t.Parallel()
 	_, err := unpackDepositLog([]byte{0x00})
-	require.ErrorIs(t, err, InvalidDepositLogErr)
+	require.ErrorIs(t, err, ErrInvalidDepositLog)
 }
 
 func TestParseDepositLogs(t *testing.T) {

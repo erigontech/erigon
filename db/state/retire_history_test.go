@@ -56,7 +56,7 @@ func aggRetire(t *testing.T, agg *Aggregator, cutoffs kv.RetireCutoffs) (int, er
 	t.Helper()
 	at := agg.BeginFilesRo()
 	defer at.Close()
-	return at.Retire(cutoffs)
+	return at.Retire(t.Context(), cutoffs)
 }
 
 // generateStandaloneIIFile writes mock .ef/.efi files for an inverted index
@@ -102,7 +102,7 @@ func TestRetire_RetiresFrozenFileEntirelyBelowCutoff(t *testing.T) {
 	// pin the current generation to assert deferred (not immediate) deletion
 	at := agg.BeginFilesRo()
 
-	n, err := at.Retire(kv.RetireCutoffs{Default: 2 * stepSize})
+	n, err := at.Retire(t.Context(), kv.RetireCutoffs{Default: 2 * stepSize})
 	require.NoError(t, err)
 	require.Positive(t, n)
 
@@ -146,7 +146,7 @@ func TestRetire_StaleViewReportsOnlyDetachedFiles(t *testing.T) {
 	require.NoError(t, err)
 
 	deleted = nil
-	_, err = stale.Retire(kv.RetireCutoffs{Default: 4 * stepSize})
+	_, err = stale.Retire(t.Context(), kv.RetireCutoffs{Default: 4 * stepSize})
 	require.NoError(t, err)
 	require.NotEmpty(t, deleted)
 	for _, p := range deleted {
@@ -175,7 +175,7 @@ func TestRetire_StaleViewRetiresMergedReplacement(t *testing.T) {
 	require.NoError(t, agg.OpenFolder(db))
 	agg.cleanAfterMerge(nil)
 
-	_, err := stale.Retire(kv.RetireCutoffs{Default: 4 * stepSize})
+	_, err := stale.Retire(t.Context(), kv.RetireCutoffs{Default: 4 * stepSize})
 	require.NoError(t, err)
 
 	accountsHist := agg.d[kv.AccountsDomain].History
@@ -310,7 +310,7 @@ func TestRetire_StandaloneII(t *testing.T) {
 	mustExist(t, recentIdx, true)
 
 	at := agg.BeginFilesRo()
-	n, err := at.Retire(kv.RetireCutoffs{Default: 2 * stepSize})
+	n, err := at.Retire(t.Context(), kv.RetireCutoffs{Default: 2 * stepSize})
 	require.NoError(t, err)
 	require.Positive(t, n)
 	at.Close()

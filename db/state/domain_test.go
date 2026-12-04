@@ -84,8 +84,8 @@ func testDbAndDomain(t testing.TB) (kv.RwDB, *Domain) {
 }
 
 func testDbAndDomainOfStep(t testing.TB, domainCfg statecfg.DomainCfg, aggStep uint64) (kv.RwDB, *Domain) {
-	t.Helper()
 	logger := log.New()
+	t.Helper()
 	dirs := datadir2.New(t.TempDir())
 	cfg := domainCfg
 
@@ -3788,84 +3788,6 @@ func TestDomain_UnwindRestoresDeletionMarker(t *testing.T) {
 	}
 }
 
-// TestDomainRetireDestPaths_StandardAlignedWhenNoV4One pins the
-// baseline: without a v4 #1 for the step, retire's dest path must be
-// the standard step-aligned form.
-func TestDomainRetireDestPaths_StandardAlignedWhenNoV4One(t *testing.T) {
-	t.Parallel()
-	_, d := testDbAndDomain(t, log.New())
-
-	kvPath, fromTxN, isV4Tail := d.domainRetireDestPaths(kv.Step(3))
-	require.False(t, isV4Tail, "no v4 #1 present — must use step-aligned path")
-	require.Contains(t, kvPath, ".3-4.kv", "step-aligned .kv path shape")
-	require.Equal(t, uint64(3)*d.stepSize, fromTxN,
-		"step-aligned fromTxN must equal step*stepSize")
-}
-
-// TestDomainRetireDestPaths_ChoosesV4TailWhenV4OneExists pins the
-// core wiring on the Domain side: when a v4 #1 for step S exists in
-// dirtyFiles, retire's dest path must be the v4 #2 tail form.
-func TestDomainRetireDestPaths_ChoosesV4TailWhenV4OneExists(t *testing.T) {
-	t.Parallel()
-	_, d := testDbAndDomain(t, log.New())
-
-	stepStart := uint64(3) * d.stepSize
-	stepEnd := uint64(4) * d.stepSize
-	cut := stepStart + 3
-	d.dirtyFiles.Set(&FilesItem{startTxNum: stepStart, endTxNum: cut})
-
-	kvPath, fromTxN, isV4Tail := d.domainRetireDestPaths(kv.Step(3))
-	require.True(t, isV4Tail, "v4 #1 present at step 3 — must switch to v4 #2 form")
-	require.Contains(t, kvPath, fmt.Sprintf(".%d-%d.kv", cut, stepEnd),
-		"v4 #2 .kv path must span [v4 #1.endTxN, stepEnd)")
-	require.Equal(t, cut, fromTxN,
-		"v4 tail fromTxN must equal v4 #1's endTxN — the raw start baked into the file name")
-}
-
-// TestDomainStepSourcesForCollate_V4TailSkipsV4Files pins the skip
-// semantic: when retire is writing v4 #2 (isV4Tail=true), pre-existing
-// v4 boundary files must NOT be added as sources — otherwise their
-// data would duplicate into v4 #2 (already covered by v4 #1). The
-// MDBX source is always included regardless.
-func TestDomainStepSourcesForCollate_V4TailSkipsV4Files(t *testing.T) {
-	t.Parallel()
-	db, d := testDbAndDomain(t, log.New())
-	defer db.Close()
-
-	// Seed a v4 #1 file on disk + register in dirtyFiles so
-	// v4FilesForStep returns it.
-	dirs := datadir2.New(t.TempDir())
-	d.dirs = dirs
-	dir.MustExist(dirs.SnapDomain, dirs.Tmp)
-	stepStart := uint64(3) * d.stepSize
-	cut := stepStart + 3
-	v4Path := d.kvNewFilePathV4(stepStart, cut)
-	writeTestKVFile(t, v4Path, dirs.Tmp, log.New())
-
-	dec, err := seg.NewDecompressor(v4Path)
-	require.NoError(t, err)
-	t.Cleanup(dec.Close)
-	item := newFilesItem(stepStart, cut)
-	item.decompressor = dec
-	d.dirtyFiles.Set(item)
-
-	tx, err := db.BeginRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-
-	// isV4Tail=false: v4 file MUST be included (legacy behaviour).
-	srcs, err := d.stepSourcesForCollate(tx, kv.Step(3), false)
-	require.NoError(t, err)
-	require.Len(t, srcs, 2, "MDBX + v4 = 2 sources when isV4Tail=false")
-	stepSources(srcs).Close()
-
-	// isV4Tail=true: v4 file MUST be skipped (writing to v4 #2).
-	srcs, err = d.stepSourcesForCollate(tx, kv.Step(3), true)
-	require.NoError(t, err)
-	require.Len(t, srcs, 1, "MDBX only = 1 source when isV4Tail=true; v4 stays on disk for background merge")
-	stepSources(srcs).Close()
-}
-
 func TestDomain_GetLatestValSize(t *testing.T) {
 	t.Parallel()
 
@@ -3945,61 +3867,6 @@ func TestDomainDisabledDiscardsWrites(t *testing.T) {
 		require.Zerof(t, n, "table %s must stay empty", table)
 	}
 }
-
-// TestDomainRetireDestPaths_TailStartsAtV4CoverageFrontier is the .kv
-// side of TestHistoryRetireDestPaths_TailStartsAtV4CoverageFrontier.
-func TestDomainRetireDestPaths_TailStartsAtV4CoverageFrontier(t *testing.T) {
-	t.Parallel()
-	_, d := testDbAndDomain(t, log.New())
-
-	stepStart := uint64(3) * d.stepSize
-	stepEnd := uint64(4) * d.stepSize
-	cut := stepStart + 3
-	unwindEnd := stepStart + 5
-	d.dirtyFiles.Set(&FilesItem{startTxNum: stepStart, endTxNum: cut})
-	d.dirtyFiles.Set(&FilesItem{startTxNum: cut, endTxNum: unwindEnd})
-
-	kvPath, fromTxN, isV4Tail := d.domainRetireDestPaths(kv.Step(3))
-	require.True(t, isV4Tail, "v4 files cover part of step 3 — must stay in v4 tail form")
-	require.Equal(t, unwindEnd, fromTxN,
-		"tail must start where the step's v4 files stop covering, not at v4 #1's end")
-	require.Contains(t, kvPath, fmt.Sprintf(".%d-%d.kv", unwindEnd, stepEnd))
-}
-
-// A .kv and the .kvi named for it are only interchangeable across generations
-// if their contents correspond. A local build that replaces a .kv leaves the
-// previous accessor in place, and nothing rebuilds it because "missed" means
-// "absent by name" — so lookups resolve keys the data no longer holds and read
-// whatever lies past the end of the file.
-func TestDomain_AccessorNotMatchingItsDataIsRebuilt(t *testing.T) {
-	if testing.Short() {
-		t.Skip("long-running test")
-	}
-	t.Parallel()
-
-	db, d, txs := filledDomainWithHashMapAccessor(t, log.New())
-	err := db.UpdateNosync(t.Context(), func(tx kv.RwTx) error {
-		collateAndMerge(t, tx, d, txs)
-		return nil
-	})
-	require.NoError(t, err)
-
-	dc := d.beginForTests()
-	files := dc.files
-	require.GreaterOrEqual(t, len(files), 2, "need two files to cross their accessors")
-	donor, victim := files[0].src, files[len(files)-1].src
-	donorKeys := donor.index.KeyCount()
-	victimKeys := victim.index.KeyCount()
-	donorPath := d.kviAccessorPathForItem(donor)
-	victimPath := d.kviAccessorPathForItem(victim)
-	dc.Close()
-	d.Close()
-	require.NotEqual(t, donorKeys, victimKeys, "the crossed accessors must describe different key counts")
-
-	// The victim's data now carries an accessor built over someone else's.
-	donorBytes, err := os.ReadFile(donorPath)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(victimPath, donorBytes, 0o644))
 
 // TestDomain_HistoryCoverageStart pins that HistoryCoverageStart reports where
 // history coverage begins rather than where the first change happens to be
@@ -4191,9 +4058,6 @@ func TestDomain_BtIndexInMem(t *testing.T) {
 	require.NoError(t, err)
 	_, err = d.openFolder(t.Context(), scanDirsRes)
 	require.NoError(t, err)
-
-	require.NotEmpty(t, d.MissedMapAccessors(),
-		"an accessor that does not match its data must count as missed, or it is never rebuilt")
 	inMem, total, _ = visibleBtIndexes(t, d)
 	require.Equal(t, total, inMem)
 	resident, _ = residentBudgetBytes(d.btBudget)
@@ -4550,4 +4414,146 @@ func beginRo(t testing.TB, db kv.RoDB) kv.Tx {
 	require.NoError(t, err)
 	t.Cleanup(tx.Rollback)
 	return tx
+}
+
+// TestDomainRetireDestPaths_StandardAlignedWhenNoV4One pins the
+// baseline: without a v4 #1 for the step, retire's dest path must be
+// the standard step-aligned form.
+func TestDomainRetireDestPaths_StandardAlignedWhenNoV4One(t *testing.T) {
+	t.Parallel()
+	_, d := testDbAndDomain(t)
+
+	kvPath, fromTxN, isV4Tail := d.domainRetireDestPaths(kv.Step(3))
+	require.False(t, isV4Tail, "no v4 #1 present — must use step-aligned path")
+	require.Contains(t, kvPath, ".3-4.kv", "step-aligned .kv path shape")
+	require.Equal(t, uint64(3)*d.stepSize, fromTxN,
+		"step-aligned fromTxN must equal step*stepSize")
+}
+
+// TestDomainRetireDestPaths_ChoosesV4TailWhenV4OneExists pins the
+// core wiring on the Domain side: when a v4 #1 for step S exists in
+// dirtyFiles, retire's dest path must be the v4 #2 tail form.
+func TestDomainRetireDestPaths_ChoosesV4TailWhenV4OneExists(t *testing.T) {
+	t.Parallel()
+	_, d := testDbAndDomain(t)
+
+	stepStart := uint64(3) * d.stepSize
+	stepEnd := uint64(4) * d.stepSize
+	cut := stepStart + 3
+	d.dirtyFiles.Set(&FilesItem{startTxNum: stepStart, endTxNum: cut})
+
+	kvPath, fromTxN, isV4Tail := d.domainRetireDestPaths(kv.Step(3))
+	require.True(t, isV4Tail, "v4 #1 present at step 3 — must switch to v4 #2 form")
+	require.Contains(t, kvPath, fmt.Sprintf(".%d-%d.kv", cut, stepEnd),
+		"v4 #2 .kv path must span [v4 #1.endTxN, stepEnd)")
+	require.Equal(t, cut, fromTxN,
+		"v4 tail fromTxN must equal v4 #1's endTxN — the raw start baked into the file name")
+}
+
+// TestDomainStepSourcesForCollate_V4TailSkipsV4Files pins the skip
+// semantic: when retire is writing v4 #2 (isV4Tail=true), pre-existing
+// v4 boundary files must NOT be added as sources — otherwise their
+// data would duplicate into v4 #2 (already covered by v4 #1). The
+// MDBX source is always included regardless.
+func TestDomainStepSourcesForCollate_V4TailSkipsV4Files(t *testing.T) {
+	t.Parallel()
+	db, d := testDbAndDomain(t)
+	defer db.Close()
+
+	// Seed a v4 #1 file on disk + register in dirtyFiles so
+	// v4FilesForStep returns it.
+	dirs := datadir2.New(t.TempDir())
+	d.dirs = dirs
+	dir.MustExist(dirs.SnapDomain, dirs.Tmp)
+	stepStart := uint64(3) * d.stepSize
+	cut := stepStart + 3
+	v4Path := d.kvNewFilePathV4(stepStart, cut)
+	writeTestKVFile(t, v4Path, dirs.Tmp, log.New())
+
+	dec, err := seg.NewDecompressor(v4Path)
+	require.NoError(t, err)
+	t.Cleanup(dec.Close)
+	item := newFilesItem(stepStart, cut)
+	item.decompressor = dec
+	d.dirtyFiles.Set(item)
+
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	// isV4Tail=false: v4 file MUST be included (legacy behaviour).
+	srcs, err := d.stepSourcesForCollate(tx, kv.Step(3), false)
+	require.NoError(t, err)
+	require.Len(t, srcs, 2, "MDBX + v4 = 2 sources when isV4Tail=false")
+	stepSources(srcs).Close()
+
+	// isV4Tail=true: v4 file MUST be skipped (writing to v4 #2).
+	srcs, err = d.stepSourcesForCollate(tx, kv.Step(3), true)
+	require.NoError(t, err)
+	require.Len(t, srcs, 1, "MDBX only = 1 source when isV4Tail=true; v4 stays on disk for background merge")
+	stepSources(srcs).Close()
+}
+
+// TestDomainRetireDestPaths_TailStartsAtV4CoverageFrontier is the .kv
+// side of TestHistoryRetireDestPaths_TailStartsAtV4CoverageFrontier.
+func TestDomainRetireDestPaths_TailStartsAtV4CoverageFrontier(t *testing.T) {
+	t.Parallel()
+	_, d := testDbAndDomain(t)
+
+	stepStart := uint64(3) * d.stepSize
+	stepEnd := uint64(4) * d.stepSize
+	cut := stepStart + 3
+	unwindEnd := stepStart + 5
+	d.dirtyFiles.Set(&FilesItem{startTxNum: stepStart, endTxNum: cut})
+	d.dirtyFiles.Set(&FilesItem{startTxNum: cut, endTxNum: unwindEnd})
+
+	kvPath, fromTxN, isV4Tail := d.domainRetireDestPaths(kv.Step(3))
+	require.True(t, isV4Tail, "v4 files cover part of step 3 — must stay in v4 tail form")
+	require.Equal(t, unwindEnd, fromTxN,
+		"tail must start where the step's v4 files stop covering, not at v4 #1's end")
+	require.Contains(t, kvPath, fmt.Sprintf(".%d-%d.kv", unwindEnd, stepEnd))
+}
+
+// A .kv and the .kvi named for it are only interchangeable across generations
+// if their contents correspond. A local build that replaces a .kv leaves the
+// previous accessor in place, and nothing rebuilds it because "missed" means
+// "absent by name" — so lookups resolve keys the data no longer holds and read
+// whatever lies past the end of the file.
+func TestDomain_AccessorNotMatchingItsDataIsRebuilt(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
+	t.Parallel()
+
+	db, d, txs := filledDomainWithHashMapAccessor(t)
+	err := db.UpdateNosync(t.Context(), func(tx kv.RwTx) error {
+		collateAndMerge(t, tx, d, txs)
+		return nil
+	})
+	require.NoError(t, err)
+
+	dc := d.beginForTests()
+	files := dc.files
+	require.GreaterOrEqual(t, len(files), 2, "need two files to cross their accessors")
+	donor, victim := files[0].src, files[len(files)-1].src
+	donorKeys := donor.index.KeyCount()
+	victimKeys := victim.index.KeyCount()
+	donorPath := d.kviAccessorPathForItem(donor)
+	victimPath := d.kviAccessorPathForItem(victim)
+	dc.Close()
+	d.Close()
+	require.NotEqual(t, donorKeys, victimKeys, "the crossed accessors must describe different key counts")
+
+	// The victim's data now carries an accessor built over someone else's.
+	donorBytes, err := os.ReadFile(donorPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(victimPath, donorBytes, 0o644))
+
+	scanDirsRes, err := scanDirs(d.dirs)
+	require.NoError(t, err)
+	_, err = d.openFolder(t.Context(), scanDirsRes)
+	require.NoError(t, err)
+
+	require.NotEmpty(t, d.MissedMapAccessors(),
+		"an accessor that does not match its data must count as missed, or it is never rebuilt")
 }

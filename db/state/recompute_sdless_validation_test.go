@@ -212,7 +212,7 @@ func TestRecomputeAtTxNumWithoutSD_MidBlockCS(t *testing.T) {
 			domains.Close()
 			require.NoError(t, rwTx.Commit())
 		}
-		require.NoError(t, agg.BuildFiles(db, fileEndTxN, unboundedFinalityCtx))
+		require.NoError(t, agg.BuildFiles(db, fileEndTxN, collateAll))
 		return blockEndRoot, &kvAggHandles{db: db, agg: agg}
 	}
 
@@ -480,7 +480,7 @@ func TestRecomputeAtTxNumWithoutSD_MidBlockCS_HoodiPatterns(t *testing.T) {
 			domains.Close()
 			require.NoError(t, rwTx.Commit())
 		}
-		require.NoError(t, agg.BuildFiles(db, fileEndTxN, unboundedFinalityCtx))
+		require.NoError(t, agg.BuildFiles(db, fileEndTxN, collateAll))
 		return blockEndRoot, &kvAggHandles{db: db, agg: agg}
 	}
 
@@ -631,7 +631,7 @@ func TestRecomputeAtTxNumWithoutSD_AgainstSDComputeCommit_ShadowAheadOfTarget(t 
 		domains.Close()
 		require.NoError(t, rwTx.Commit())
 	}
-	require.NoError(t, agg.BuildFiles(db, ph1TxNums, unboundedFinalityCtx))
+	require.NoError(t, agg.BuildFiles(db, ph1TxNums, collateAll))
 
 	// Phase 2: write through toTxNum=12 with a commitment at txnum=12
 	// (block 1). Phase 3: keep writing past target (txnums 13..15) WITH
@@ -793,7 +793,7 @@ func runRecomputeVsSDCheck(t *testing.T, tc recomputeCheckCase) {
 		domains.Close()
 		require.NoError(t, rwTx.Commit())
 	}
-	require.NoError(t, agg.BuildFiles(db, tc.BuildFilesAtTx, unboundedFinalityCtx))
+	require.NoError(t, agg.BuildFiles(db, tc.BuildFilesAtTx, collateAll))
 
 	// --- Phase 2: writes past the file boundary (if non-aligned). No
 	// commit, no BuildFiles — these stay in shadow. ---

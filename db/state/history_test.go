@@ -59,9 +59,7 @@ func testDbAndHistory(tb testing.TB, largeValues bool, logger log.Logger) (kv.Rw
 }
 
 func testDbAndHistoryOfStep(tb testing.TB, largeValues bool, aggregationStep uint64, logger log.Logger) (kv.RwDB, *History) {
-func testDbAndHistory(tb testing.TB, largeValues bool) (kv.RwDB, *History) {
 	tb.Helper()
-	logger := log.New()
 	dirs := datadir.New(tb.TempDir())
 	db := mdbxtest.InMem(tb, mdbx.New(dbcfg.ChainDB, logger), dirs.Chaindata).MustOpen()
 	tb.Cleanup(db.Close)
@@ -318,11 +316,11 @@ func TestHistoryCollationBuild(t *testing.T) {
 		}
 	}
 	t.Run("large_values", func(t *testing.T) {
-		db, h := testDbAndHistory(t, true)
+		db, h := testDbAndHistory(t, true, log.New())
 		test(t, h, db)
 	})
 	t.Run("small_values", func(t *testing.T) {
-		db, h := testDbAndHistory(t, false)
+		db, h := testDbAndHistory(t, false, log.New())
 		test(t, h, db)
 	})
 }
@@ -382,11 +380,11 @@ func TestHistoryAfterPrune(t *testing.T) {
 		}
 	}
 	t.Run("large_values", func(t *testing.T) {
-		db, h := testDbAndHistory(t, true)
+		db, h := testDbAndHistory(t, true, log.New())
 		test(t, h, db)
 	})
 	t.Run("small_values", func(t *testing.T) {
-		db, h := testDbAndHistory(t, false)
+		db, h := testDbAndHistory(t, false, log.New())
 		test(t, h, db)
 	})
 }
@@ -539,7 +537,7 @@ func TestHistoryCanPrune(t *testing.T) {
 
 	if !testing.Short() {
 		t.Run("withFiles", func(t *testing.T) {
-			db, h := testDbAndHistory(t, true)
+			db, h := testDbAndHistory(t, true, log.New())
 			h.SnapshotsDisabled = false
 
 			defer db.Close()
@@ -576,7 +574,7 @@ func TestHistoryCanPrune(t *testing.T) {
 	}
 
 	t.Run("withoutFiles", func(t *testing.T) {
-		db, h := testDbAndHistory(t, false)
+		db, h := testDbAndHistory(t, false, log.New())
 		h.SnapshotsDisabled = true
 		h.KeepRecentTxnInDB = stepKeepInDB * h.stepSize
 
@@ -787,7 +785,7 @@ func filledHistoryValues(tb testing.TB, largeValues bool, values map[string][]up
 	}
 
 	// history closed inside tb.Cleanup
-	db, h := testDbAndHistory(tb, largeValues)
+	db, h := testDbAndHistory(tb, largeValues, log.New())
 	tb.Cleanup(db.Close)
 	tb.Cleanup(h.Close)
 
@@ -834,7 +832,7 @@ func filledHistoryValues(tb testing.TB, largeValues bool, values map[string][]up
 
 func filledHistory(tb testing.TB, largeValues bool) (kv.RwDB, *History, uint64) {
 	tb.Helper()
-	db, h := testDbAndHistory(tb, largeValues)
+	db, h := testDbAndHistory(tb, largeValues, log.New())
 	ctx := tb.Context()
 	tx, err := db.BeginRw(ctx)
 	require.NoError(tb, err)
@@ -1678,7 +1676,7 @@ func TestScanStaticFilesH(t *testing.T) {
 
 func writeSomeHistory(tb testing.TB) (kv.RwDB, *History, [][]byte, uint64) {
 	tb.Helper()
-	db, h := testDbAndHistory(tb, false)
+	db, h := testDbAndHistory(tb, false, log.New())
 	ctx := tb.Context()
 	tx, err := db.BeginRw(ctx)
 	require.NoError(tb, err)
@@ -2486,7 +2484,7 @@ func TestHistoryCollate_V4TailSkipsTxNumsBelowBase(t *testing.T) {
 	defer rwTx.Rollback()
 	hc := h.beginForTests()
 	defer hc.Close()
-	writer := hc.NewWriter()
+	writer := hc.NewWriter(db)
 	defer writer.close()
 	for txNum := txFrom; txNum < txTo; txNum++ {
 		require.NoError(t, writer.AddPrevValue(key, txNum, []byte{byte(txNum)}))
@@ -2537,6 +2535,8 @@ func TestHistoryRetireDestPaths_TailStartsAtV4CoverageFrontier(t *testing.T) {
 		"tail must start where the step's v4 files stop covering, not at v4 #1's end")
 	require.Contains(t, vPath, fmt.Sprintf(".%d-%d.v", unwindEnd, stepEnd))
 	require.Contains(t, efPath, fmt.Sprintf(".%d-%d.ef", unwindEnd, stepEnd))
+}
+
 // A v1 .vi is a perfect hash over txNum+key. Read-only consumers cannot rebuild
 // accessors, so a datadir holding them has to keep working.
 func TestHistoryVOffsetV1(t *testing.T) {
@@ -2654,7 +2654,7 @@ func TestIntegrityHistoryValueAccessor(t *testing.T) {
 
 func TestHistoryCanPruneUntilMalformedProgress(t *testing.T) {
 	t.Parallel()
-	db, h := testDbAndHistory(t, false)
+	db, h := testDbAndHistory(t, false, log.New())
 	rwTx := mdbxtest.BeginRw(t, db)
 	require.NoError(t, rwTx.Put(kv.TblPruningValsProg, append([]byte(h.ValuesTable), "range"...), []byte{1}))
 

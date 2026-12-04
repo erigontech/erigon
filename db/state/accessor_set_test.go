@@ -23,8 +23,8 @@ import (
 
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/dir"
-	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/recsplit"
+	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
 )
@@ -53,7 +53,7 @@ func TestBuildAccessorSet_HashMapStagesItsOneMember(t *testing.T) {
 	cfg := statecfg.Schema.AccountsDomain
 	cfg.Accessors = statecfg.AccessorHashMap
 	cfg.FileVersion.AccessorKVI = version.V1_0_standart
-	db, d := testDbAndDomainOfStep(t, cfg, 16, log.New())
+	db, d := testDbAndDomainOfStep(t, cfg, 16)
 	require.True(t, d.Accessors.Has(statecfg.AccessorHashMap))
 
 	item := collateOneStep(t, db, d)
@@ -71,11 +71,11 @@ func TestBuildFiles_PrimaryIsNotLiveUntilItsAccessorsAre(t *testing.T) {
 	cfg := statecfg.Schema.AccountsDomain
 	cfg.Accessors = statecfg.AccessorHashMap
 	cfg.FileVersion.AccessorKVI = version.V1_0_standart
-	db, d := testDbAndDomainOfStep(t, cfg, 16, log.New())
+	db, d := testDbAndDomainOfStep(t, cfg, 16)
 
 	kvPath := d.kvNewFilePath(0, 1)
 	liveWhileBuilding := false
-	d._testBuildAccessorHook = func(*recsplit.RecSplit) {
+	d._testBuildAccessorHook = func(*recsplit.RecSplit, *seg.Decompressor) {
 		exists, err := dir.FileExist(kvPath)
 		require.NoError(t, err)
 		liveWhileBuilding = exists
