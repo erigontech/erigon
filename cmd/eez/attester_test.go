@@ -152,6 +152,10 @@ func TestAttesterConfigL2Section(t *testing.T) {
 			args: append(slices.Clone(flagless), "--eez.registry", "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512"),
 			err:  "--eez.registry differ",
 		},
+		"another deploy block": {
+			args: append(slices.Clone(flagless), "--eez.registry.deployblock", fmt.Sprint(l2.(*config.L2Config).RegistryDeployBlock+1)),
+			err:  "--eez.registry.deployblock differ",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var cfg *attester.Config
