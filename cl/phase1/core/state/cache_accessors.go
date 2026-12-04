@@ -64,8 +64,8 @@ func (b *CachingBeaconState) GetActiveValidatorsIndices(epoch uint64) []uint32 {
 	// Compute active validators
 	CheckValidatorCountFitsUint32(b.ValidatorLength())
 	scratch := make([]uint32, 0, b.ValidatorLength())
-	for i := 0; i < b.ValidatorLength(); i++ {
-		if b.ValidatorSet().Get(i).Active(epoch) {
+	for i, validator := range b.ValidatorSet().All(0, b.ValidatorLength()) {
+		if validator.Active(epoch) {
 			scratch = append(scratch, uint32(i))
 		}
 	}

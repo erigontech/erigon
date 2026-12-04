@@ -20,6 +20,7 @@ import (
 	"bytes"
 	_ "embed"
 	"testing"
+	"testing/iotest"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -116,6 +117,21 @@ func TestBlockSnapshotEncoding(t *testing.T) {
 		}
 		require.Equal(t, hash3, hash2)
 	}
+}
+
+func TestReadBlockHeaderForIntegrityWithShortReads(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	block := cltypes.NewSignedBeaconBlock(cfg, clparams.Phase0Version)
+	var snapshot bytes.Buffer
+	_, err := snapshot_format.WriteBlockForSnapshot(&snapshot, block, nil)
+	require.NoError(t, err)
+
+	header, bodyRoot, err := snapshot_format.ReadBlockHeaderFromSnapshotForIntegrity(
+		iotest.OneByteReader(&snapshot), cfg, block.Block.Slot, block.Version(),
+	)
+	require.NoError(t, err)
+	require.Equal(t, block.SignedBeaconBlockHeader(), header)
+	require.Equal(t, header.Header.BodyRoot, bodyRoot)
 }
 
 // TestPreMergeBellatrixBlockSkipsExecutionLookup is a regression test for the

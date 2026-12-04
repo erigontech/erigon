@@ -61,14 +61,14 @@ func (g *runtimeGasAccounting) finishFrame(gas, gasRemaining mdgas.MdGas, vmerr 
 func HandleRuntimeCall(evm *vm.EVM, destination accounts.Address, value uint256.Int, gasRemaining mdgas.MdGas) (mdgas.MdGas, mdgas.MdGasUsage, error) {
 	var gasUsed mdgas.MdGasUsage
 	rules := evm.ChainRules()
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 
 	if rules.IsAmsterdam {
 		ibs.MarkAddressAccess(destination, false)
 		if !value.IsZero() {
 			empty, err := ibs.Empty(destination)
 			if err != nil {
-				return gasRemaining, gasUsed, fmt.Errorf("%w: %w", vm.ErrIntraBlockStateFailed, err)
+				return gasRemaining, gasUsed, fmt.Errorf("%w: %w", vm.ErrTransactionStateFailed, err)
 			}
 			if empty && !consumeGas(&gasRemaining, &gasUsed, params.StateGasNewAccount, mdgas.StateGas, evm.Config().Tracer, tracing.GasChangeRuntimeNewAccount) {
 				return gasRemaining, gasUsed, vm.ErrRuntimeOutOfGas
@@ -84,7 +84,7 @@ func HandleRuntimeCall(evm *vm.EVM, destination accounts.Address, value uint256.
 
 	delegatedTo, delegated, err := ibs.GetDelegatedDesignation(destination)
 	if err != nil {
-		return gasRemaining, gasUsed, fmt.Errorf("%w: %w", vm.ErrIntraBlockStateFailed, err)
+		return gasRemaining, gasUsed, fmt.Errorf("%w: %w", vm.ErrTransactionStateFailed, err)
 	}
 	if !delegated {
 		return gasRemaining, gasUsed, nil
@@ -107,11 +107,11 @@ func HandleRuntimeCreate(evm *vm.EVM, destination accounts.Address, gasRemaining
 	if !evm.ChainRules().IsAmsterdam {
 		return gasRemaining, gasUsed, nil
 	}
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	ibs.MarkAddressAccess(destination, false)
 	empty, err := ibs.Empty(destination)
 	if err != nil {
-		return gasRemaining, gasUsed, fmt.Errorf("%w: %w", vm.ErrIntraBlockStateFailed, err)
+		return gasRemaining, gasUsed, fmt.Errorf("%w: %w", vm.ErrTransactionStateFailed, err)
 	}
 	if empty && !consumeGas(&gasRemaining, &gasUsed, params.StateGasNewAccount, mdgas.StateGas, evm.Config().Tracer, tracing.GasChangeRuntimeNewAccount) {
 		return gasRemaining, gasUsed, vm.ErrRuntimeOutOfGas

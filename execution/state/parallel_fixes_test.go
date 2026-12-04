@@ -287,9 +287,8 @@ func TestSelfDestructKeepsDirtyStorageReadableSameTx(t *testing.T) {
 
 	vm := NewVersionMap(nil)
 
-	ibs := New(&emptyReader{})
+	ibs := NewWithVersionMap(&emptyReader{}, vm)
 	defer ibs.Close()
-	ibs.setVersionMap(vm)
 	ibs.SetTxContext(100, 0)
 	ibs.SetVersion(0)
 

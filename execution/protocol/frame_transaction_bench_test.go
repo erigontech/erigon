@@ -35,7 +35,7 @@ func BenchmarkFrameTransactionLogs(b *testing.B) {
 	for _, frames := range []int{1, 16, 63} {
 		b.Run(fmt.Sprint(frames), func(b *testing.B) {
 			evm, tx := frameTestEnv(b)
-			ibs := evm.IntraBlockState()
+			ibs := evm.TransactionState()
 			target := common.HexToAddress("0x2000")
 			require.NoError(b, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
 			code := program.New()

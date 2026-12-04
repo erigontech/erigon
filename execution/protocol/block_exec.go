@@ -233,11 +233,11 @@ func ExecuteBlockEphemerally(
 	return execRs, nil
 }
 
-func SysCallContract(contract accounts.Address, data []byte, chainConfig *chain.Config, ibs *state.IntraBlockState, header *types.Header, engine rules.EngineReader, constCall bool, vmCfg vm.Config, getHash func(uint64) (common.Hash, error)) (result []byte, err error) {
+func SysCallContract(contract accounts.Address, data []byte, chainConfig *chain.Config, ibs *state.TransactionState, header *types.Header, engine rules.EngineReader, constCall bool, vmCfg vm.Config, getHash func(uint64) (common.Hash, error)) (result []byte, err error) {
 	return SysCallContractWithEVM(nil, contract, data, chainConfig, ibs, header, engine, constCall, vmCfg, getHash)
 }
 
-func SysCallContractWithBlockContext(contract accounts.Address, data []byte, chainConfig *chain.Config, ibs *state.IntraBlockState, blockContext evmtypes.BlockContext, constCall bool, vmCfg vm.Config) (result []byte, err error) {
+func SysCallContractWithBlockContext(contract accounts.Address, data []byte, chainConfig *chain.Config, ibs *state.TransactionState, blockContext evmtypes.BlockContext, constCall bool, vmCfg vm.Config) (result []byte, err error) {
 	return sysCallContract(nil, contract, data, chainConfig, ibs, blockContext, constCall, vmCfg)
 }
 
@@ -250,7 +250,7 @@ func NewSysCallEVM(chainConfig *chain.Config, vmCfg vm.Config) *vm.EVM {
 // Reuse preserves cancellation but replaces the block and transaction contexts,
 // intra-block state and VM configuration. The EVM must not execute other calls concurrently.
 // A nil EVM or one with a different chainConfig is replaced for this call.
-func SysCallContractWithEVM(evm *vm.EVM, contract accounts.Address, data []byte, chainConfig *chain.Config, ibs *state.IntraBlockState, header *types.Header, engine rules.EngineReader, constCall bool, vmCfg vm.Config, getHash func(uint64) (common.Hash, error)) (result []byte, err error) {
+func SysCallContractWithEVM(evm *vm.EVM, contract accounts.Address, data []byte, chainConfig *chain.Config, ibs *state.TransactionState, header *types.Header, engine rules.EngineReader, constCall bool, vmCfg vm.Config, getHash func(uint64) (common.Hash, error)) (result []byte, err error) {
 	if getHash == nil {
 		getHash = GetHashFn(header, nil)
 	}
@@ -258,7 +258,7 @@ func SysCallContractWithEVM(evm *vm.EVM, contract accounts.Address, data []byte,
 	return sysCallContract(evm, contract, data, chainConfig, ibs, blockContext, constCall, vmCfg)
 }
 
-func sysCallContract(evm *vm.EVM, contract accounts.Address, data []byte, chainConfig *chain.Config, ibs *state.IntraBlockState, blockContext evmtypes.BlockContext, constCall bool, vmCfg vm.Config) (result []byte, err error) {
+func sysCallContract(evm *vm.EVM, contract accounts.Address, data []byte, chainConfig *chain.Config, ibs *state.TransactionState, blockContext evmtypes.BlockContext, constCall bool, vmCfg vm.Config) (result []byte, err error) {
 	msg := types.NewMessage(
 		params.SystemAddress,
 		contract,
@@ -304,7 +304,7 @@ func sysCallContract(evm *vm.EVM, contract accounts.Address, data []byte, chainC
 }
 
 // SysCreate is a special (system) contract creation methods for genesis constructors.
-func SysCreate(contract accounts.Address, data []byte, chainConfig *chain.Config, ibs *state.IntraBlockState, header *types.Header, getHash func(uint64) (common.Hash, error)) (result []byte, err error) {
+func SysCreate(contract accounts.Address, data []byte, chainConfig *chain.Config, ibs *state.TransactionState, header *types.Header, getHash func(uint64) (common.Hash, error)) (result []byte, err error) {
 	if getHash == nil {
 		getHash = GetHashFn(header, nil)
 	}
@@ -345,7 +345,7 @@ func FinalizeBlockExecution(
 	engine rules.Engine,
 	header *types.Header, txs types.Transactions, uncles []*types.Header,
 	cc *chain.Config,
-	ibs *state.IntraBlockState, receipts types.Receipts,
+	ibs *state.TransactionState, receipts types.Receipts,
 	withdrawals []*types.Withdrawal, chainReader rules.ChainReader,
 	isMining bool,
 	logger log.Logger,
@@ -353,7 +353,7 @@ func FinalizeBlockExecution(
 	return FinalizeBlockExecutionWithHash(engine, header, txs, uncles, cc, ibs, receipts, withdrawals, chainReader, isMining, logger, GetHashFnFromChain(header, chainReader))
 }
 
-func FinalizeBlockExecutionWithHash(engine rules.Engine, header *types.Header, txs types.Transactions, uncles []*types.Header, cc *chain.Config, ibs *state.IntraBlockState, receipts types.Receipts, withdrawals []*types.Withdrawal, chainReader rules.ChainReader, isMining bool, logger log.Logger, getHash func(uint64) (common.Hash, error)) (newBlock *types.Block, retRequests types.FlatRequests, err error) {
+func FinalizeBlockExecutionWithHash(engine rules.Engine, header *types.Header, txs types.Transactions, uncles []*types.Header, cc *chain.Config, ibs *state.TransactionState, receipts types.Receipts, withdrawals []*types.Withdrawal, chainReader rules.ChainReader, isMining bool, logger log.Logger, getHash func(uint64) (common.Hash, error)) (newBlock *types.Block, retRequests types.FlatRequests, err error) {
 	syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
 		ret, err := SysCallContract(contract, data, cc, ibs, header, engine, false /* constCall */, vm.Config{}, getHash)
 		return ret, err
@@ -373,13 +373,13 @@ func FinalizeBlockExecutionWithHash(engine rules.Engine, header *types.Header, t
 }
 
 func InitializeBlockExecution(engine rules.Engine, chain rules.ChainHeaderReader, header *types.Header,
-	cc *chain.Config, ibs *state.IntraBlockState, logger log.Logger, tracer *tracing.Hooks,
+	cc *chain.Config, ibs *state.TransactionState, logger log.Logger, tracer *tracing.Hooks,
 ) error {
 	return InitializeBlockExecutionWithHash(engine, chain, header, cc, ibs, logger, tracer, GetHashFnFromChain(header, chain))
 }
 
-func InitializeBlockExecutionWithHash(engine rules.Engine, chain rules.ChainHeaderReader, header *types.Header, cc *chain.Config, ibs *state.IntraBlockState, logger log.Logger, tracer *tracing.Hooks, getHash func(uint64) (common.Hash, error)) error {
-	err := engine.Initialize(cc, chain, header, ibs, func(contract accounts.Address, data []byte, ibState *state.IntraBlockState, header *types.Header, constCall bool) ([]byte, error) {
+func InitializeBlockExecutionWithHash(engine rules.Engine, chain rules.ChainHeaderReader, header *types.Header, cc *chain.Config, ibs *state.TransactionState, logger log.Logger, tracer *tracing.Hooks, getHash func(uint64) (common.Hash, error)) error {
+	err := engine.Initialize(cc, chain, header, ibs, func(contract accounts.Address, data []byte, ibState *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
 		ret, err := SysCallContract(contract, data, cc, ibState, header, engine, constCall, vm.Config{}, getHash)
 		return ret, err
 	}, logger, tracer)

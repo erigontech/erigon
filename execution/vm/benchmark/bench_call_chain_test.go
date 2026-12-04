@@ -30,7 +30,7 @@ func BenchmarkNestedStaticCalls(b *testing.B) {
 		b.Run(fmt.Sprintf("depth-%d", depth), func(b *testing.B) {
 			b.ReportAllocs()
 			vmenv := benchConfig(b, 100_000_000)
-			statedb := vmenv.IntraBlockState()
+			statedb := vmenv.TransactionState()
 
 			// Deploy depth chain: addr[0] → addr[1] → ... → addr[depth-1]
 			addrs := makeAddrs(depth)
@@ -58,7 +58,7 @@ func BenchmarkDelegateCallProxy(b *testing.B) {
 		b.Run(fmt.Sprintf("%d-layers", layers), func(b *testing.B) {
 			b.ReportAllocs()
 			vmenv := benchConfig(b, 100_000_000)
-			statedb := vmenv.IntraBlockState()
+			statedb := vmenv.TransactionState()
 
 			addrs := makeAddrs(layers)
 			deployDelegateChain(b, statedb, addrs)
@@ -87,7 +87,7 @@ func BenchmarkCallWithValue(b *testing.B) {
 	b.Run("no-value", func(b *testing.B) {
 		b.ReportAllocs()
 		vmenv := benchConfig(b, 100_000_000)
-		statedb := vmenv.IntraBlockState()
+		statedb := vmenv.TransactionState()
 
 		deployContract(b, statedb, addrPair, targetCode)
 		// Caller loops: CALL with value=0
@@ -104,7 +104,7 @@ func BenchmarkCallWithValue(b *testing.B) {
 	b.Run("with-value", func(b *testing.B) {
 		b.ReportAllocs()
 		vmenv := benchConfig(b, 100_000_000)
-		statedb := vmenv.IntraBlockState()
+		statedb := vmenv.TransactionState()
 
 		deployContract(b, statedb, addrPair, targetCode)
 		// Caller loops: CALL with value=1 wei
@@ -125,7 +125,7 @@ func BenchmarkDeFiSwapChain(b *testing.B) {
 	b.Run("swap/100M", func(b *testing.B) {
 		b.ReportAllocs()
 		vmenv := benchConfig(b, 100_000_000)
-		statedb := vmenv.IntraBlockState()
+		statedb := vmenv.TransactionState()
 
 		deployDeFiContracts(b, statedb)
 
@@ -166,7 +166,7 @@ func makeAddrs(n int) []chainAddr {
 
 // deployCallChain deploys a chain where each contract STATICCALLs the next.
 // The last contract just does PUSH+POP+STOP.
-func deployCallChain(b testing.TB, statedb *state.IntraBlockState, addrs []chainAddr) {
+func deployCallChain(b testing.TB, statedb *state.TransactionState, addrs []chainAddr) {
 	for i, a := range addrs {
 		if i == len(addrs)-1 {
 			// Leaf: minimal work
@@ -182,7 +182,7 @@ func deployCallChain(b testing.TB, statedb *state.IntraBlockState, addrs []chain
 }
 
 // deployDelegateChain deploys a chain where each contract DELEGATECALLs the next.
-func deployDelegateChain(b testing.TB, statedb *state.IntraBlockState, addrs []chainAddr) {
+func deployDelegateChain(b testing.TB, statedb *state.TransactionState, addrs []chainAddr) {
 	for i, a := range addrs {
 		if i == len(addrs)-1 {
 			code := program.New().Push(42).Op(vm.POP, vm.STOP).Bytes()
@@ -200,7 +200,7 @@ func deployDelegateChain(b testing.TB, statedb *state.IntraBlockState, addrs []c
 //	Router: STATICCALL Pair (getReserves), CALL TokenA.transfer, CALL TokenB.transfer
 //	Pair: SLOAD reserve0, SLOAD reserve1, RETURN (simplified getReserves)
 //	TokenA/B: SLOAD balance(from), SLOAD balance(to), SSTORE×2, LOG3 (transfer)
-func deployDeFiContracts(b testing.TB, statedb *state.IntraBlockState) {
+func deployDeFiContracts(b testing.TB, statedb *state.TransactionState) {
 	// Pair contract: load 2 reserves, return them
 	pairCode := program.New().
 		Push(0).Op(vm.SLOAD). // reserve0
@@ -253,7 +253,7 @@ func BenchmarkDeepStacks(b *testing.B) {
 		b.Run(fmt.Sprintf("pushes-%d", pushes), func(b *testing.B) {
 			b.ReportAllocs()
 			vmenv := benchConfig(b, 10_000_000)
-			statedb := vmenv.IntraBlockState()
+			statedb := vmenv.TransactionState()
 
 			code := make([]byte, 0, pushes+3)
 			for range pushes {
@@ -292,7 +292,7 @@ func BenchmarkDeepCallsWithMemory(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			vmenv := benchConfig(b, 30_000_000)
-			statedb := vmenv.IntraBlockState()
+			statedb := vmenv.TransactionState()
 
 			addrs := makeAddrs(tc.depth)
 			for i, a := range addrs {
@@ -316,7 +316,7 @@ func BenchmarkDeepCallsWithMemory(b *testing.B) {
 // tracedEnv returns an EVM sharing statedb with the caller's benchmark EVM,
 // with the given tracer hooks wired in. It exists only for untimed
 // validation calls, so it never touches the config the timed loop runs with.
-func tracedEnv(statedb *state.IntraBlockState, gasLimit uint64, hooks *tracing.Hooks) *vm.EVM {
+func tracedEnv(statedb *state.TransactionState, gasLimit uint64, hooks *tracing.Hooks) *vm.EVM {
 	return runtime.NewEnv(&runtime.Config{
 		ChainConfig: cancunConfig(),
 		Origin:      addrSender,
@@ -335,7 +335,7 @@ func tracedEnv(statedb *state.IntraBlockState, gasLimit uint64, hooks *tracing.H
 // itself). A chain that breaks partway still returns without error and burns
 // gas, so the caller must compare this against the depth the chain was built
 // to reach.
-func tracedMaxDepth(b *testing.B, statedb *state.IntraBlockState, addr accounts.Address, gasLimit uint64) int {
+func tracedMaxDepth(b *testing.B, statedb *state.TransactionState, addr accounts.Address, gasLimit uint64) int {
 	b.Helper()
 	var maxDepth int
 	env := tracedEnv(statedb, gasLimit, &tracing.Hooks{
@@ -373,7 +373,7 @@ func memChainCode(next *common.Address, words int) []byte {
 // leaf through wantDepth nested frames. Intermediate frames drop their
 // STATICCALL result, so a broken chain still completes the top-level call; only
 // the leaf's own 32-byte return tells it apart from an empty frame.
-func requireChainReachesLeaf(b *testing.B, statedb *state.IntraBlockState, entry, leaf accounts.Address, wantDepth int, gasLimit uint64) {
+func requireChainReachesLeaf(b *testing.B, statedb *state.TransactionState, entry, leaf accounts.Address, wantDepth int, gasLimit uint64) {
 	b.Helper()
 	leafDepth, leafOutputLen := -1, -1
 	env := tracedEnv(statedb, gasLimit, &tracing.Hooks{
@@ -418,7 +418,7 @@ func BenchmarkCallReturnData(b *testing.B) {
 			b.Run(fmt.Sprintf("%s/ret-%d", op, retSize), func(b *testing.B) {
 				b.ReportAllocs()
 				vmenv := benchConfig(b, 1_000_000_000)
-				statedb := vmenv.IntraBlockState()
+				statedb := vmenv.TransactionState()
 
 				leafCode := program.New().Push(42).Push(0).Op(vm.MSTORE).Return(0, retSize).Bytes()
 				deployContract(b, statedb, leaf, leafCode)

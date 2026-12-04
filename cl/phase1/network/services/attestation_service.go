@@ -353,10 +353,9 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		// computations will use a stale RANDAO mix and produce wrong results.
 		currentSlot := s.ethClock.GetCurrentSlot()
 		stallApplies := s.forkchoiceStore.StallObserved(currentSlot) && stallWideningApplies(s.syncedDataManager, headRoot)
-		if stallApplies {
-			currentSlot = max(currentSlot, slot)
-		}
-		if maxEpoch := maxValidationEpoch(headState, s.forkchoiceStore.HighestSeen(), currentSlot, stallApplies); attEpoch > maxEpoch {
+		// The message passed the shared gossip slot window, so an admitted slot up to the clock-disparity ahead
+		// counts toward the bound even without a stall signal.
+		if maxEpoch := maxValidationEpoch(headState, s.forkchoiceStore.HighestSeen(), max(currentSlot, slot), stallApplies); attEpoch > maxEpoch {
 			return fmt.Errorf("head epoch %d too far from attestation epoch %d (horizon=%d): %w",
 				state.Epoch(headState), attEpoch, maxEpoch, ErrIgnore)
 		}

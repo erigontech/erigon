@@ -294,62 +294,84 @@ func (t *PoolTestSuite) TestElectraAggregationErrorIsReturned() {
 	t.ErrorIs(pool.AddAttestation(att.Copy()), ErrIsSuperset)
 }
 
-func (t *PoolTestSuite) TestSlotIsStale() {
-	netConfig := &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}
-	const curSlot = uint64(100)
+// testClockAtSlot builds a real clock whose wall time is the start of slot plus offset, as the services' clockAtSlot does.
+func testClockAtSlot(cfg *clparams.BeaconChainConfig, slot uint64, offset time.Duration) eth_clock.EthereumClock {
+	const genesisTime = 1_000_000
+	now := time.Unix(int64(genesisTime+cfg.SecondsPerSlot*slot), 0).Add(offset)
+	return eth_clock.NewEthereumClockWithNow(genesisTime, common.Hash{}, cfg, func() time.Time { return now })
+}
 
-	t.mockEthClock.EXPECT().GetCurrentSlot().Return(curSlot).AnyTimes()
-	t.mockEthClock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 { return slot / 32 }).AnyTimes()
-	t.mockEthClock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(clparams.CapellaVersion).AnyTimes()
-	pool := &aggregationPoolImpl{ethClock: t.mockEthClock, netConfig: netConfig}
+// testBeaconConfigMainnetBeforeDeneb returns a mainnet config whose current epoch stays pre-Deneb.
+func testBeaconConfigMainnetBeforeDeneb() clparams.BeaconChainConfig {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = cfg.FarFutureEpoch
+	cfg.ElectraForkEpoch = cfg.FarFutureEpoch
+	cfg.FuluForkEpoch = cfg.FarFutureEpoch
+	cfg.GloasForkEpoch = cfg.FarFutureEpoch
+	return cfg
+}
+
+// slotIsStale mirrors the shared gossip slot window with the clock-disparity allowance on both edges, so a vote
+// the gossip still accepts stays in the root lookup.
+func (t *PoolTestSuite) TestSlotIsStale() {
+	cfg := testBeaconConfigMainnetBeforeDeneb()
+	netConfig := &clparams.NetworkConfig{AttestationPropagationSlotRange: 32, MaximumGossipClockDisparity: clparams.ConfigDurationMSec(500 * time.Millisecond)}
+	pool := &aggregationPoolImpl{beaconConfig: &cfg, netConfig: netConfig}
 
 	testcases := []struct {
 		name       string
 		targetSlot uint64
+		nowSlot    uint64
+		offset     time.Duration
 		expect     bool
 	}{
-		{name: "future slot (target > current)", targetSlot: 101, expect: false},
-		{name: "current slot", targetSlot: 100, expect: false},
-		{name: "one slot behind", targetSlot: 99, expect: false},
-		{name: "at range boundary", targetSlot: 68, expect: false},
-		{name: "past range boundary", targetSlot: 67, expect: true},
+		{name: "current slot", targetSlot: 100, nowSlot: 100},
+		{name: "future slot beyond the clock disparity has not expired", targetSlot: 101, nowSlot: 100},
+		{name: "future slot within the clock disparity", targetSlot: 100, nowSlot: 99, offset: 11500 * time.Millisecond},
+		{name: "one slot behind", targetSlot: 99, nowSlot: 100},
+		{name: "at the propagation range boundary", targetSlot: 68, nowSlot: 100},
+		{name: "past the propagation range within the disparity", targetSlot: 67, nowSlot: 100},
+		{name: "past the propagation range past the disparity", targetSlot: 67, nowSlot: 100, offset: 501 * time.Millisecond, expect: true},
 	}
 
 	for _, tc := range testcases {
 		t.Run(tc.name, func() {
+			pool.ethClock = testClockAtSlot(&cfg, tc.nowSlot, tc.offset)
 			t.Equal(tc.expect, pool.slotIsStale(tc.targetSlot))
 		})
 	}
 }
 
 // From Deneb (EIP-7045) gossip accepts votes from the current and previous epoch, so the legacy pool keeps them
-// that long. Before Deneb it keeps the ATTESTATION_PROPAGATION_SLOT_RANGE slots. The fork of the current epoch decides.
+// that long. Before Deneb it keeps the ATTESTATION_PROPAGATION_SLOT_RANGE slots. The closing boundary is inclusive
+// up to MaximumGossipClockDisparity past the slot start, like the shared gossip slot window.
 func (t *PoolTestSuite) TestDenebPoolKeepsPreviousEpochVoteBeyondPropagationRange() {
 	for _, tc := range []struct {
 		name       string
 		denebEpoch uint64
 		voteSlot   uint64
 		curSlot    uint64
+		offset     time.Duration
 		kept       bool
 	}{
 		{name: "deneb previous epoch", voteSlot: 288, curSlot: 351, kept: true},
-		{name: "deneb two epochs old", voteSlot: 319, curSlot: 352},
+		{name: "deneb two epochs old at +400ms", voteSlot: 319, curSlot: 352, offset: 400 * time.Millisecond, kept: true},
+		{name: "deneb two epochs old at +500ms", voteSlot: 319, curSlot: 352, offset: 500 * time.Millisecond, kept: true},
+		{name: "deneb two epochs old at +501ms", voteSlot: 319, curSlot: 352, offset: 501 * time.Millisecond},
 		{name: "capella vote in the first deneb epoch", denebEpoch: 10, voteSlot: 288, curSlot: 351, kept: true},
-		{name: "capella beyond the slot range", denebEpoch: 100, voteSlot: 288, curSlot: 321},
+		{name: "capella vote at the closing slot", denebEpoch: 100, voteSlot: 288, curSlot: 321, kept: true},
+		{name: "capella vote past the closing slot", denebEpoch: 100, voteSlot: 288, curSlot: 321, offset: 501 * time.Millisecond},
 	} {
 		t.Run(tc.name, func() {
-			clock := eth_clock.NewMockEthereumClock(t.ctrl)
-			clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 { return slot / 32 }).AnyTimes()
-			clock.EXPECT().StateVersionByEpoch(gomock.Any()).DoAndReturn(func(epoch uint64) clparams.StateVersion {
-				if epoch >= tc.denebEpoch {
-					return clparams.DenebVersion
-				}
-				return clparams.CapellaVersion
-			}).AnyTimes()
-			clock.EXPECT().GetCurrentSlot().Return(tc.curSlot).AnyTimes()
+			cfg := testBeaconConfigMainnetBeforeDeneb()
+			cfg.DenebForkEpoch = tc.denebEpoch
+			clock := testClockAtSlot(&cfg, tc.curSlot, tc.offset)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			pool := NewAggregationPool(ctx, t.mockBeaconConfig, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}, clock).(*aggregationPoolImpl)
+			pool := NewAggregationPool(ctx, &cfg, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32, MaximumGossipClockDisparity: clparams.ConfigDurationMSec(500 * time.Millisecond)}, clock).(*aggregationPoolImpl)
 			att := att1_1.Copy()
 			att.Data.Slot = tc.voteSlot
 			root, err := att.Data.HashSSZ()
