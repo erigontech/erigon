@@ -25,6 +25,7 @@ import (
 	"errors"
 	"sync/atomic"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
@@ -106,7 +107,7 @@ func (f *callFrame) failed() bool {
 }
 
 func (f *callFrame) processOutput(output []byte, err error) {
-	output = bytes.Clone(output)
+	output = bytes.Clone(keptOutput(output, err))
 	if err == nil {
 		f.Output = output
 		return
@@ -115,7 +116,7 @@ func (f *callFrame) processOutput(output []byte, err error) {
 	if f.Type == vm.CREATE || f.Type == vm.CREATE2 {
 		f.To = nil
 	}
-	if !errors.Is(err, vm.ErrExecutionReverted) || len(output) == 0 {
+	if len(output) == 0 {
 		return
 	}
 	f.Output = output
@@ -127,9 +128,17 @@ func (f *callFrame) processOutput(output []byte, err error) {
 	}
 }
 
+// keptOutput is the part of a call's output its frame keeps: all of it on success or revert, nothing otherwise.
+func keptOutput(output []byte, err error) []byte {
+	if err != nil && !errors.Is(err, vm.ErrExecutionReverted) {
+		return nil
+	}
+	return output
+}
+
 // maxCallTraceBytes bounds the call input and output bytes the trace of one transaction keeps: every call frame clones
 // both, and many cheap calls can pass the same large memory area.
-const maxCallTraceBytes = 64 << 20
+const maxCallTraceBytes = int(64 * datasize.MB)
 
 var errCallTraceLimit = errors.New("callTracer: recorded call data exceeds the size limit")
 
@@ -195,7 +204,7 @@ func (t *callTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to ac
 		return
 	}
 	// Skip if tracing was interrupted
-	if t.interrupt.Load() {
+	if t.interrupt.Load() || !t.reserve(len(input)) {
 		return
 	}
 
@@ -223,7 +232,6 @@ func (t *callTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to ac
 		call.Gas = hexutil.Uint64(t.gasLimit)
 	}
 	t.callstack = append(t.callstack, call)
-	t.recordBytes(len(call.Input))
 }
 
 func (t *callTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {
@@ -256,31 +264,31 @@ func (t *callTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage
 	t.callstack = t.callstack[:size-1]
 	size -= 1
 	// Skip if tracing was interrupted
-	if t.interrupt.Load() {
+	if t.interrupt.Load() || !t.reserve(len(keptOutput(output, err))) {
 		return
 	}
 
 	call.GasUsed = hexutil.Uint64(gasUsed.Execution + gasUsed.StateSpill)
 	call.processOutput(output, err)
-	t.recordBytes(len(call.Output))
 	t.callstack[size-1].Calls = append(t.callstack[size-1].Calls, call)
 }
 
-// recordBytes adds the retained call data to the running total and stops the tracer once it passes the limit, so no
-// further frame is kept and the trace cannot grow without bound.
-func (t *callTracer) recordBytes(n int) {
-	t.tracedBytes += n
-	if t.tracedBytes > maxCallTraceBytes {
+// reserve adds n bytes of call data the trace is about to keep to the running total. When they would pass the limit it
+// stops the tracer instead and returns false, so the trace never keeps more than maxCallTraceBytes.
+func (t *callTracer) reserve(n int) bool {
+	if t.tracedBytes+n > maxCallTraceBytes {
 		t.Stop(errCallTraceLimit)
+		return false
 	}
+	t.tracedBytes += n
+	return true
 }
 
 func (t *callTracer) captureEnd(output []byte, err error) {
-	if len(t.callstack) != 1 || t.interrupt.Load() {
+	if len(t.callstack) != 1 || t.interrupt.Load() || !t.reserve(len(keptOutput(output, err))) {
 		return
 	}
 	t.callstack[0].processOutput(output, err)
-	t.recordBytes(len(t.callstack[0].Output))
 }
 
 func (t *callTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction, from accounts.Address) {
@@ -359,17 +367,20 @@ func (t *callTracer) OnLog(log *types.Log) {
 // GetResult returns the json-encoded nested list of call traces, and any
 // error arising from the encoding or forceful termination (via `Stop`).
 func (t *callTracer) GetResult() (json.RawMessage, error) {
+	if p := t.reason.Load(); p != nil {
+		return nil, *p
+	}
 	root, err := t.root()
 	if root == nil || err != nil {
 		return nil, err
-	}
-	if p := t.reason.Load(); p != nil {
-		return nil, *p
 	}
 	return json.Marshal(root)
 }
 
 func (t *callTracer) MarshalFastJSONTo(s *jsonstream.Stream) error {
+	if p := t.reason.Load(); p != nil {
+		return *p
+	}
 	root, err := t.root()
 	if err != nil {
 		return err
@@ -377,9 +388,6 @@ func (t *callTracer) MarshalFastJSONTo(s *jsonstream.Stream) error {
 	if root == nil {
 		s.WriteNil()
 		return nil
-	}
-	if p := t.reason.Load(); p != nil {
-		return *p
 	}
 	return root.MarshalFastJSONTo(s)
 }

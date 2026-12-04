@@ -18,6 +18,7 @@ package native
 
 import (
 	"encoding/json"
+	"errors"
 	"slices"
 	"testing"
 
@@ -52,13 +53,43 @@ func TestCallTracerStopsAtSizeLimit(t *testing.T) {
 	}
 }
 
-// The root output is kept too, so it counts toward the limit with every tracer config.
+// The root output is kept too, so it counts toward the limit with every tracer config: a root output that fills the
+// limit exactly is kept, one byte more is not.
 func TestCallTracerCountsRootOutput(t *testing.T) {
 	for _, tc := range []struct{ name, cfg string }{{"callTracer", "{}"}, {"callTracer", `{"onlyTopCall":true}`}, {"flatCallTracer", "{}"}} {
 		t.Run(tc.name+tc.cfg, func(t *testing.T) {
-			_, err := traceCalls(t, tc.name, tc.cfg, make([]byte, maxCallTraceBytes+1), nil)
+			_, err := traceCalls(t, tc.name, tc.cfg, make([]byte, maxCallTraceBytes), nil)
+			require.NoError(t, err)
+			_, err = traceCalls(t, tc.name, tc.cfg, make([]byte, maxCallTraceBytes+1), nil)
 			require.ErrorIs(t, err, errCallTraceLimit)
 		})
+	}
+}
+
+// A frame keeps the output of a reverted call and drops the output of a call that failed otherwise, so only the first
+// counts toward the limit.
+func TestCallTracerCountsOnlyKeptOutput(t *testing.T) {
+	big := make([]byte, maxCallTraceBytes+1)
+	_, err := traceCalls(t, "callTracer", "{}", nil, []tracedCall{{typ: vm.CALL, output: big, err: vm.ErrExecutionReverted}})
+	require.ErrorIs(t, err, errCallTraceLimit)
+	_, err = traceCalls(t, "callTracer", "{}", nil, []tracedCall{{typ: vm.CALL, output: big, err: vm.ErrOutOfGas}})
+	require.NoError(t, err)
+}
+
+// A stopped tracer returns its stop reason, also while calls are still open.
+func TestCallTracerReturnsStopReasonWithOpenCalls(t *testing.T) {
+	stopped := errors.New("execution timeout")
+	for _, name := range []string{"callTracer", "flatCallTracer"} {
+		tracer, err := tracers.New(name, &tracers.Context{}, json.RawMessage("{}"))
+		require.NoError(t, err)
+		tracer.OnTxStart(&tracing.VMContext{Rules: &chain.Rules{}},
+			types.NewTransaction(0, accounts.ZeroAddress.Value(), nil, 100_000, nil, nil), accounts.ZeroAddress)
+		tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+		tracer.EmitEnter(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+		tracer.Stop(stopped)
+		res, err := tracer.GetResult()
+		require.ErrorIs(t, err, stopped, name)
+		require.Nil(t, res, name)
 	}
 }
 
@@ -100,6 +131,7 @@ type tracedCall struct {
 	typ           vm.OpCode
 	to            accounts.Address
 	input, output []byte
+	err           error
 	calls         []tracedCall
 }
 
@@ -114,7 +146,7 @@ func traceCalls(t *testing.T, name, cfg string, rootOutput []byte, calls []trace
 		for _, c := range calls {
 			tracer.EmitEnter(depth, byte(c.typ), accounts.ZeroAddress, c.to, false, c.input, mdgas.MdGas{}, uint256.Int{}, nil)
 			emit(depth+1, c.calls)
-			tracer.EmitExit(depth, c.output, mdgas.MdGasUsage{}, nil, false)
+			tracer.EmitExit(depth, c.output, mdgas.MdGasUsage{}, c.err, false)
 		}
 	}
 	tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
@@ -124,7 +156,7 @@ func traceCalls(t *testing.T, name, cfg string, rootOutput []byte, calls []trace
 	return tracer.GetResult()
 }
 
-// Once the limit is passed no further frame is kept, so the kept call data stays within one frame of the limit.
+// The budget is checked before a frame's data is kept, so the kept call data never passes the limit.
 func TestCallTracerBoundsRetainedBytes(t *testing.T) {
 	ct, err := newCallTracerObject(json.RawMessage("{}"))
 	require.NoError(t, err)
@@ -135,12 +167,12 @@ func TestCallTracerBoundsRetainedBytes(t *testing.T) {
 		ct.OnExitV2(1, nil, mdgas.MdGasUsage{}, nil, false)
 	}
 	require.NotNil(t, ct.reason.Load())
-	require.Greater(t, ct.tracedBytes, maxCallTraceBytes) // it stops just past the limit, not before it
-	require.LessOrEqual(t, ct.tracedBytes, maxCallTraceBytes+len(input))
+	require.Equal(t, maxCallTraceBytes, ct.tracedBytes, "1 MiB inputs fill the limit exactly")
+	require.Len(t, ct.callstack[0].Calls, maxCallTraceBytes/len(input))
 }
 
-// The input is counted after its frame is kept, so a top-level input over the limit still leaves the root frame on the
-// call stack the flat tracer reads after every enter.
+// A top-level input over the limit stops the tracer before a frame is kept, and the flat tracer, which reads the call
+// stack after each enter, does not read the empty stack.
 func TestFlatCallTracerSurvivesRootOverLimit(t *testing.T) {
 	tracer, err := tracers.New("flatCallTracer", &tracers.Context{}, json.RawMessage("{}"))
 	require.NoError(t, err)
