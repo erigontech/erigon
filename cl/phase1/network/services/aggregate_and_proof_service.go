@@ -312,19 +312,20 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	)
 	currentSlot := a.ethClock.GetCurrentSlot()
 	stallObserved := a.forkchoiceStore.StallObserved(currentSlot)
-	if stallObserved {
-		// An aggregate accepted while its slot is just ahead of the clock widens the epoch window by that slot, so its
-		// own epoch is not rejected by the wall-clock reading.
-		currentSlot = max(currentSlot, slot)
-	}
-	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+	if err := a.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 		// If our head state is too far from the aggregate's epoch, committee
 		// computations will use a stale RANDAO mix and produce wrong results.
 		// Note: uses epoch (from slot), not target.Epoch, so malformed messages
 		// with wrong target.Epoch still reach the reject check below.
 		// Use the wall-clock slot and highest seen slot to widen the accepted epoch
 		// window when the head state lags.
-		prevEpoch, currEpoch := validationEpochRange(headState, a.forkchoiceStore.HighestSeen(), currentSlot, stallObserved)
+		stallApplies := stallObserved && stallWideningApplies(a.syncedDataManager, headRoot)
+		if stallApplies {
+			// An aggregate accepted while its slot is just ahead of the clock widens the epoch window by that slot, so
+			// its own epoch is not rejected by the wall-clock reading.
+			currentSlot = max(currentSlot, slot)
+		}
+		prevEpoch, currEpoch := validationEpochRange(headState, a.forkchoiceStore.HighestSeen(), currentSlot, stallApplies)
 		if epoch < prevEpoch || epoch > currEpoch {
 			return fmt.Errorf("%w: epoch outside validation range: %d (prev=%d, curr=%d)", ErrIgnore, epoch, prevEpoch, currEpoch)
 		}
