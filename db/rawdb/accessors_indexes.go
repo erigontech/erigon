@@ -20,7 +20,9 @@
 package rawdb
 
 import (
+	"bytes"
 	"encoding/binary"
+	"math"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -28,20 +30,48 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 )
 
+// TxLookupBucketBlocks is the number of blocks whose transactions share a key prefix in kv.TxLookup.
+const TxLookupBucketBlocks = 1_000
+
+// TxLookupKey is ^(blockNum/TxLookupBucketBlocks) + txnHash: new blocks come first, old ones are one key range at the end.
+func TxLookupKey(blockNum uint64, txnHash common.Hash) []byte {
+	k := make([]byte, 4, 4+len(txnHash))
+	binary.BigEndian.PutUint32(k, ^uint32(blockNum/TxLookupBucketBlocks))
+	return append(k, txnHash[:]...)
+}
+
 // ReadTxLookupEntry retrieves the positional metadata associated with a transaction
 // hash to allow retrieving the transaction or receipt by hash.
+// It does one seek per bucket in the table, newest first.
 func ReadTxLookupEntry(db kv.Getter, txnHash common.Hash) (blockNumber *uint64, txNum *uint64, err error) {
-	data, err := db.GetOne(kv.TxLookup, txnHash[:])
-	if err != nil {
-		return nil, nil, err
+	seek := append(make([]byte, 4, 4+len(txnHash)), txnHash[:]...)
+	for {
+		var k, v []byte
+		if err := db.ForAmount(kv.TxLookup, seek, 1, func(foundK, foundV []byte) error {
+			k, v = foundK, foundV
+			return nil
+		}); err != nil {
+			return nil, nil, err
+		}
+		if k == nil {
+			return nil, nil, nil
+		}
+		if bytes.Equal(k, seek) {
+			if len(v) != 16 {
+				return nil, nil, nil
+			}
+			blockNum, num := binary.BigEndian.Uint64(v[:8]), binary.BigEndian.Uint64(v[8:])
+			return &blockNum, &num, nil
+		}
+		bucket := binary.BigEndian.Uint32(k)
+		if bucket == binary.BigEndian.Uint32(seek) {
+			if bucket == math.MaxUint32 { // the bucket of block 0
+				return nil, nil, nil
+			}
+			bucket++
+		}
+		binary.BigEndian.PutUint32(seek, bucket)
 	}
-	if len(data) != 16 {
-		return nil, nil, nil
-	}
-	numberBlockNum := binary.BigEndian.Uint64(data[:8])
-	numberTxNum := binary.BigEndian.Uint64(data[8:])
-
-	return &numberBlockNum, &numberTxNum, nil
 }
 
 // WriteTxLookupEntries stores a positional metadata for every transaction from
@@ -52,8 +82,7 @@ func WriteTxLookupEntries(db kv.Putter, block *types.Block, txNum uint64) {
 		binary.BigEndian.PutUint64(data[:8], block.NumberU64())
 		binary.BigEndian.PutUint64(data[8:], txNum+uint64(i)+1)
 
-		txHash := txn.Hash()
-		if err := db.Put(kv.TxLookup, txHash[:], data); err != nil {
+		if err := db.Put(kv.TxLookup, TxLookupKey(block.NumberU64(), txn.Hash()), data); err != nil {
 			log.Crit("Failed to store transaction lookup entry", "err", err)
 		}
 	}

@@ -24,11 +24,14 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/execution/stagedsync/stages"
 )
 
 // newTestMigrationsDB opens an in-memory migrations-tracking DB for use in tests.
@@ -348,6 +351,31 @@ func TestDropCodeCacheTable(t *testing.T) {
 			return err
 		}))
 	}
+}
+
+func TestStampVersionResetsHashKeyedTxLookup(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	hash := common.Hash{1}
+	stamp := func(key []byte) (rows, progress uint64) {
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return errors.Join(tx.Put(kv.TxLookup, key, make([]byte, 16)), stages.SaveStageProgress(tx, stages.TxLookup, 100))
+		}))
+		require.NoError(t, NewMigrator(dbcfg.ChainDB).StampVersion(db, ""))
+		require.NoError(t, db.View(t.Context(), func(tx kv.Tx) (err error) {
+			if rows, err = tx.Count(kv.TxLookup); err != nil {
+				return err
+			}
+			progress, err = stages.GetStageProgress(tx, stages.TxLookup)
+			return err
+		}))
+		return rows, progress
+	}
+	rows, progress := stamp(hash[:])
+	require.Zero(t, rows)
+	require.Zero(t, progress)
+	rows, progress = stamp(rawdb.TxLookupKey(1, hash))
+	require.EqualValues(t, 1, rows)
+	require.EqualValues(t, 100, progress)
 }
 
 func TestVerifyVersionRefusesNewerDB(t *testing.T) {

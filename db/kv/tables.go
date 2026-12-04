@@ -30,7 +30,8 @@ import (
 // 6.0 - BlockTransaction table now has system-txs before and after block (records are absent if block has no system-tx, but sequence increasing)
 // 6.1 - Canonical/NonCanonical/BadBlock transitions now stored in same table: kv.EthTx. Add kv.BadBlockNumber table
 // 7.1 - standalone InvertedIndex values tables store chunks of txNums per dup
-var DBSchemaVersion = typesproto.VersionReply{Major: 7, Minor: 1, Patch: 0}
+// 7.2 - TxLookup is keyed by ^(blockNum/1000) + txnHash
+var DBSchemaVersion = typesproto.VersionReply{Major: 7, Minor: 2, Patch: 0}
 
 const ChangeSets3 = "ChangeSets3"
 
@@ -86,7 +87,7 @@ const (
 	EthTx    = "BlockTransaction" // tx_id_u64 -> rlp(tx)
 	MaxTxNum = "MaxTxNum"         // block_number_u64 -> max_tx_num_in_block_u64
 
-	TxLookup = "BlockTransactionLookup" // hash -> transaction/receipt lookup metadata
+	TxLookup = "BlockTransactionLookup" // ^(block_num/1000)_u32 + hash -> transaction/receipt lookup metadata
 
 	ConfigTable = "Config" // config prefix for the db
 

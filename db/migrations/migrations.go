@@ -27,12 +27,14 @@ import (
 	"github.com/c2h5oh/datasize"
 
 	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	kv2 "github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/execution/stagedsync/rawdbreset"
 )
 
 // migrations apply sequentially in order of this array, skips applied migrations
@@ -208,7 +210,18 @@ func (m *Migrator) StampVersion(db kv.RwDB, chaindata string) error {
 	if err := m.VerifyVersion(db, chaindata); err != nil {
 		return err
 	}
-	return db.Update(context.Background(), rawdb.WriteDBSchemaVersion)
+	return db.Update(context.Background(), func(tx kv.RwTx) error {
+		txLookupKey, err := kv.FirstKey(tx, kv.TxLookup)
+		if err != nil {
+			return err
+		}
+		if len(txLookupKey) == length.Hash { // before schema 7.2: the stage fills the table again
+			if err := rawdbreset.ResetTxLookup(tx); err != nil {
+				return err
+			}
+		}
+		return rawdb.WriteDBSchemaVersion(tx)
+	})
 }
 
 // Apply runs all pending migrations in order.
