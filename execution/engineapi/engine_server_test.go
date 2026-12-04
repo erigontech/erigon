@@ -585,6 +585,38 @@ func TestKnownBadPayloadWithoutStoredHeader(t *testing.T) {
 	require.EqualError(t, status.ValidationError.Error(), "invalid block")
 }
 
+func TestBadDescendantsRefreshLatestValidHash(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		forkchoice bool
+	}{
+		{"new payload for a new descendant", false},
+		{"forkchoice for a cached descendant", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: preCancunChainConfig()}))
+			chain, err := m.GenerateChain(4, nil)
+			require.NoError(t, err)
+			ancestor, rejected, child, grandchild := chain.Blocks[0], chain.Blocks[1], chain.Blocks[2], chain.Blocks[3]
+			srv := newEngineServerWithReorgDepth(t, m, m.ExecModule, 2)
+			srv.blockDownloader.ReportBadHeaderWithParent(rejected.Hash(), ancestor.Hash(), engine_block_downloader.ValidAncestor{}, "invalid block")
+
+			status := newPayloadV2(t, srv, child)
+			require.Equal(t, engine_types.InvalidStatus, status.Status)
+			require.Nil(t, status.LatestValidHash)
+			require.Equal(t, engine_types.ValidStatus, newPayloadV2(t, srv, ancestor).Status)
+
+			if tc.forkchoice {
+				status = forkchoiceV2AndWait(t, srv, child.Hash())
+			} else {
+				status = newPayloadV2(t, srv, grandchild)
+			}
+			require.Equal(t, engine_types.InvalidStatus, status.Status)
+			require.Equal(t, new(ancestor.Hash()), status.LatestValidHash)
+		})
+	}
+}
+
 func TestForkchoiceRetriesDownloadedAncestorLookup(t *testing.T) {
 	m := execmoduletester.New(t,
 		execmoduletester.WithGenesisSpec(&types.Genesis{Config: preCancunChainConfig(), Difficulty: uint256.NewInt(1)}),

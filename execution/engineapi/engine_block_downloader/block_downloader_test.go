@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/p2p"
 	"github.com/erigontech/erigon/execution/p2p/p2pcfg"
 	"github.com/erigontech/erigon/execution/protocol/params"
@@ -101,6 +102,23 @@ func TestBadHeader_LaterReportOverridesValidationErr(t *testing.T) {
 	_, gotLastValid, gotErr := e.IsBadHeader(badHash)
 	require.Equal(t, &lastValid, gotLastValid)
 	require.Equal(t, "second reason", gotErr)
+}
+
+func TestValidAncestorBeyondFullBadHeaderCache(t *testing.T) {
+	genesis := &types.Genesis{Config: chain.AllProtocolChanges, Difficulty: uint256.NewInt(1)}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
+	e := NewEngineBlockDownloader(t.Context(), m.Log, m.ExecModule, nil, nil, m.ChainConfig, ethconfig.Sync{}, nil)
+	parent := m.Genesis.Hash()
+	for i := range badHeaderCacheSize {
+		header := &types.Header{ParentHash: parent, Number: *uint256.NewInt(uint64(i + 1))}
+		hash := header.Hash()
+		e.ReportBadHeaderWithParent(hash, parent, ValidAncestor{}, "invalid block")
+		parent = hash
+	}
+
+	ancestor, err := e.ValidAncestorForBadPayload(t.Context(), BadHeaderEntry{}, parent)
+	require.NoError(t, err)
+	require.Equal(t, new(common.Hash), ancestor.latestValidHash(), "proof-of-work genesis")
 }
 
 func TestNewPayloadGapExceedsLimit(t *testing.T) {

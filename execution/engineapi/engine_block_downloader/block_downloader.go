@@ -48,6 +48,8 @@ const (
 	Synced
 )
 
+const badHeaderCacheSize = 96
+
 type BadHeaderEntry struct {
 	ancestor      ValidAncestor
 	ValidationErr string
@@ -99,7 +101,7 @@ func NewEngineBlockDownloader(
 ) *EngineBlockDownloader {
 	var s atomic.Value
 	s.Store(Idle)
-	badHeaders, err := lru.New[common.Hash, BadHeaderEntry](96)
+	badHeaders, err := lru.New[common.Hash, BadHeaderEntry](badHeaderCacheSize)
 	if err != nil {
 		panic(fmt.Errorf("failed to create badHeaders cache: %w", err))
 	}
@@ -149,14 +151,15 @@ func (e *EngineBlockDownloader) BadHeader(hash common.Hash) (BadHeaderEntry, boo
 	return e.badHeaders.Get(hash)
 }
 
-// ValidAncestorForBadPayload retries a confirmed ancestor first. If execution
-// did not identify one, the parent may have been validated since the rejection.
+// ValidAncestorForBadPayload follows cached bad parents until it finds a confirmed
+// ancestor or a parent whose validity can be checked.
 func (e *EngineBlockDownloader) ValidAncestorForBadPayload(ctx context.Context, entry BadHeaderEntry, parent common.Hash) (ValidAncestor, error) {
-	if parent == (common.Hash{}) {
+	if entry.parentHash != (common.Hash{}) {
 		parent = entry.parentHash
 	}
-	if entry.ancestor == (ValidAncestor{}) {
-		if parent == (common.Hash{}) {
+	// A full cache of bad parents can still lead to one uncached, valid parent.
+	for hops := 0; entry.ancestor == (ValidAncestor{}); hops++ {
+		if parent == (common.Hash{}) || hops > badHeaderCacheSize {
 			return ValidAncestor{}, nil
 		}
 		var bad bool
@@ -165,6 +168,7 @@ func (e *EngineBlockDownloader) ValidAncestorForBadPayload(ctx context.Context, 
 			latest, err := e.chainRW.KnownValidHash(ctx, parent)
 			return encodedAncestor(latest), err
 		}
+		parent = entry.parentHash
 	}
 	if entry.ancestor.encoded {
 		return entry.ancestor, nil
