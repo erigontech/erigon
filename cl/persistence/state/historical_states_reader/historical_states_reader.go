@@ -561,38 +561,49 @@ func (r *HistoricalStatesReader) readRandaoMixes(tx kv.Tx, kvGetter state_access
 	return nil
 }
 
-func (r *HistoricalStatesReader) reconstructDiffedUint64List(tx kv.Tx, kvGetter state_accessors.GetValFn, validatorSetLength, slot uint64, diffBucket string, dumpBucket string) ([]byte, error) {
+// readUint64ListDump reads the dump a list reconstruction starts from and
+// reports whether the diffs on top of it run forward or backward.
+func (r *HistoricalStatesReader) readUint64ListDump(tx kv.Tx, kvGetter state_accessors.GetValFn, validatorSetLength, slot uint64, dumpBucket string) (currentList []byte, forward bool, freshDumpSlot uint64, err error) {
 	currentStageProgress, err := state_accessors.GetStateProcessingProgress(tx)
 	if err != nil {
-		return nil, err
+		return nil, false, 0, err
 	}
 	remainder := slot % clparams.SlotsPerDump
-	freshDumpSlot := slot - remainder
-	forward := remainder <= clparams.SlotsPerDump/2 || currentStageProgress <= freshDumpSlot+clparams.SlotsPerDump
+	freshDumpSlot = slot - remainder
+	forward = remainder <= clparams.SlotsPerDump/2 || currentStageProgress <= freshDumpSlot+clparams.SlotsPerDump
 	dumpSlot := freshDumpSlot
 	if !forward {
 		dumpSlot += clparams.SlotsPerDump
 	}
 	compressed, err := kvGetter(dumpBucket, base_encoding.Encode64ToBytes4(dumpSlot))
 	if err != nil {
-		return nil, err
+		return nil, false, 0, err
 	}
 	if len(compressed) == 0 {
-		return nil, fmt.Errorf("dump not found for slot %d", freshDumpSlot)
+		return nil, false, 0, fmt.Errorf("dump not found for slot %d", freshDumpSlot)
 	}
-
-	// Read the diff file
 	zstdReader, err := base_encoding.GetZstdReader(bytes.NewReader(compressed))
 	if err != nil {
-		return nil, err
+		return nil, false, 0, err
 	}
-	currentList := make([]byte, validatorSetLength*8)
+	currentList = make([]byte, validatorSetLength*8)
 	readBytes, err := io.ReadFull(zstdReader, currentList)
 	base_encoding.PutZstdReader(zstdReader)
+	// An older dump may hold fewer values than the canonical set; the diffs read
+	// on top of it append the growth. A dump at or after the slot, or one cut
+	// outside a value boundary, is torn instead.
 	if err != nil && (!errors.Is(err, io.ErrUnexpectedEOF) || dumpSlot >= slot || readBytes%8 != 0) {
 		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
-			return nil, fmt.Errorf("%w: %w", state_accessors.ErrHistoryRebuildRequired, err)
+			return nil, false, 0, fmt.Errorf("%w: %w", state_accessors.ErrHistoryRebuildRequired, err)
 		}
+		return nil, false, 0, err
+	}
+	return currentList, forward, freshDumpSlot, nil
+}
+
+func (r *HistoricalStatesReader) reconstructDiffedUint64List(tx kv.Tx, kvGetter state_accessors.GetValFn, validatorSetLength, slot uint64, diffBucket string, dumpBucket string) ([]byte, error) {
+	currentList, forward, freshDumpSlot, err := r.readUint64ListDump(tx, kvGetter, validatorSetLength, slot, dumpBucket)
+	if err != nil {
 		return nil, err
 	}
 
@@ -621,9 +632,6 @@ func (r *HistoricalStatesReader) reconstructDiffedUint64List(tx kv.Tx, kvGetter 
 			if len(v) == 0 {
 				continue
 			}
-			if len(key) != 4 {
-				return nil, fmt.Errorf("invalid key %x", key)
-			}
 			currentList, err = base_encoding.ApplyCompressedSerializedUint64ListDiff(currentList, currentList, v, true)
 			if err != nil {
 				return nil, err
@@ -635,46 +643,8 @@ func (r *HistoricalStatesReader) reconstructDiffedUint64List(tx kv.Tx, kvGetter 
 }
 
 func (r *HistoricalStatesReader) reconstructBalances(tx kv.Tx, kvGetter state_accessors.GetValFn, validatorSetLength, slot uint64, diffBucket, dumpBucket string) ([]byte, error) {
-	remainder := slot % clparams.SlotsPerDump
-	freshDumpSlot := slot - remainder
-
-	var compressed []byte
-	currentStageProgress, err := state_accessors.GetStateProcessingProgress(tx)
+	currentList, forward, freshDumpSlot, err := r.readUint64ListDump(tx, kvGetter, validatorSetLength, slot, dumpBucket)
 	if err != nil {
-		return nil, err
-	}
-	midpoint := uint64(clparams.SlotsPerDump / 2)
-	forward := remainder <= midpoint || currentStageProgress <= freshDumpSlot+clparams.SlotsPerDump
-	dumpSlot := freshDumpSlot
-	if forward {
-		compressed, err = kvGetter(dumpBucket, base_encoding.Encode64ToBytes4(freshDumpSlot))
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		dumpSlot += clparams.SlotsPerDump
-		compressed, err = kvGetter(dumpBucket, base_encoding.Encode64ToBytes4(dumpSlot))
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	if len(compressed) == 0 {
-		return nil, fmt.Errorf("dump not found for slot %d", freshDumpSlot)
-	}
-	zstdReader, err := base_encoding.GetZstdReader(bytes.NewReader(compressed))
-	if err != nil {
-		return nil, err
-	}
-	currentList := make([]byte, validatorSetLength*8)
-	readBytes, err := io.ReadFull(zstdReader, currentList)
-	base_encoding.PutZstdReader(zstdReader)
-	// An older dump may hold fewer values than the canonical set; the diffs read on
-	// top of it append the growth.
-	if err != nil && (!errors.Is(err, io.ErrUnexpectedEOF) || dumpSlot >= slot || readBytes%8 != 0) {
-		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
-			return nil, fmt.Errorf("%w: %w", state_accessors.ErrHistoryRebuildRequired, err)
-		}
 		return nil, err
 	}
 

@@ -1331,3 +1331,126 @@ func TestHistoricalProposerMissingDataAtRecordedSlotIsNotSkipped(t *testing.T) {
 		})
 	}
 }
+
+func loadHistoricalDutiesTable(t *testing.T, db kv.RwDB, archive, replay bool) *state_accessors.StaticValidatorTable {
+	t.Helper()
+	var table *state_accessors.StaticValidatorTable
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		var err error
+		table, err = state_accessors.LoadStaticValidatorTable(tx, archive, replay)
+		return err
+	}))
+	return table
+}
+
+func TestHistoricalAttesterAndProposerAgreeAtProgressBoundary(t *testing.T) {
+	db, _, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	fcu.FinalizedSlotVal = 127
+	lowest := uint64(97)
+	fcu.LowestAvailableSlotVal = &lowest
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := beacon_indicies.MarkRootCanonical(tx, 63, common.Hash{1}); err != nil {
+			return err
+		}
+		return state_accessors.SetStateProcessingProgress(tx, 96)
+	}))
+	table := loadHistoricalDutiesTable(t, db, true, false)
+	require.Equal(t, uint64(96), table.Slot())
+	h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, nil, table, preState, nil, h.syncedData)
+
+	status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/v1/validator/duties/proposer/3", "")
+	require.Equal(t, http.StatusOK, status, body)
+
+	status, body = dutiesSpecStatusRequest(t, h, http.MethodPost, "/eth/v1/validator/duties/attester/3", `["0"]`)
+	require.Equal(t, http.StatusOK, status, body)
+}
+
+func TestHistoricalMissingRowsWithoutStateHistory(t *testing.T) {
+	// A node without state history will never rebuild the rows it lacks, so a
+	// missing row is missing data (400), not a torn retained table (500) or a
+	// pending replay (503).
+	for _, tc := range []struct {
+		name, method, path, body string
+		progress                 uint64
+		missing                  func(tx kv.RwTx) error
+	}{
+		{
+			name: "dependent root", method: http.MethodPost, path: "/eth/v1/validator/duties/attester/4", body: `["0"]`, progress: 129,
+			missing: func(tx kv.RwTx) error {
+				for slot := uint64(0); slot <= 95; slot++ {
+					if err := tx.Delete(kv.BlockRoot, base_encoding.Encode64ToBytes4(slot)); err != nil {
+						return err
+					}
+					if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(slot)); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		},
+		{
+			name: "active validator indices", method: http.MethodPost, path: "/eth/v1/validator/duties/attester/4", body: `["0"]`, progress: 129,
+			missing: func(tx kv.RwTx) error {
+				return tx.Delete(kv.ActiveValidatorIndicies, base_encoding.Encode64ToBytes4(128))
+			},
+		},
+		{
+			name: "slot data", method: http.MethodGet, path: "/eth/v1/validator/duties/proposer/3", body: "", progress: 128,
+			missing: func(tx kv.RwTx) error {
+				return tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(96))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, _, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+			fcu.FinalizedSlotVal = 127
+			lowest := uint64(tc.progress + 1)
+			fcu.LowestAvailableSlotVal = &lowest
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				if err := state_accessors.SetStateProcessingProgress(tx, tc.progress); err != nil {
+					return err
+				}
+				return tc.missing(tx)
+			}))
+			table := loadHistoricalDutiesTable(t, db, true, false)
+			h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, nil, table, preState, nil, h.syncedData)
+
+			status, body := dutiesSpecStatusRequest(t, h, tc.method, tc.path, tc.body)
+			require.Equal(t, http.StatusBadRequest, status, body)
+		})
+	}
+}
+
+func TestHistoricalProposerDutiesForWholeMissedEpoch(t *testing.T) {
+	db, _, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	fcu.FinalizedSlotVal = 159
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return state_accessors.SetStateProcessingProgress(tx, 160)
+	}))
+	table := loadHistoricalDutiesTable(t, db, true, true)
+	require.Equal(t, uint64(160), table.Slot())
+	h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, h.blockReader, table, preState, nil, h.syncedData)
+
+	status, want := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/v1/validator/duties/proposer/4", "")
+	require.Equal(t, http.StatusOK, status, want)
+
+	// A fully missed epoch has no recorded rows. Its proposers still follow from
+	// the last state before the epoch advanced through the empty slots.
+	mockBlocks := h.blockReader.(*tests.MockBlockReader)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for slot := uint64(128); slot < 160; slot++ {
+			delete(mockBlocks.U, slot)
+			if err := tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(slot)); err != nil {
+				return err
+			}
+			if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(slot)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+
+	status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/v1/validator/duties/proposer/4", "")
+	require.Equal(t, http.StatusOK, status, body)
+	require.JSONEq(t, want, body)
+}

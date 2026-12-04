@@ -124,14 +124,8 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 		stateGetter := state_accessors.GetValFnTxAndSnapshot(tx, view)
 		if a.stateReader.StateHistoryEnabled() {
 			stateGetter = historicalDutiesStateGetter(tx, readiness, a.beaconChainCfg)
-		} else {
-			progress := readiness.progress
-			if a.caplinStateSnapshots != nil {
-				progress = max(progress, a.caplinStateSnapshots.BlocksAvailable())
-			}
-			if expectedSlot > progress {
-				return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("proposer duties: epoch %d is not yet reconstructed", epoch))
-			}
+		} else if expectedSlot > a.historicalDutyProgress(readiness) {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("proposer duties: epoch %d is not yet reconstructed", epoch))
 		}
 		// A running replay must answer as pending before the dependent root lookup
 		// treats the same absent rows as lost data.
@@ -258,40 +252,52 @@ func (a *ApiHandler) missingValidatorTableCoverage(epoch, slot uint64) error {
 	return beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("proposer duties: epoch %d is not yet reconstructed", epoch))
 }
 
+// hasRecordedBlock reports whether a block is recorded at the slot, in the
+// canonical index or only in the block reader.
+func (a *ApiHandler) hasRecordedBlock(ctx context.Context, tx kv.Tx, slot uint64) (bool, error) {
+	root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+	if err != nil {
+		return false, err
+	}
+	if root != (common.Hash{}) {
+		return true, nil
+	}
+	if a.blockReader == nil {
+		return false, nil
+	}
+	block, err := a.blockReader.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
+	if err != nil {
+		return false, err
+	}
+	return block != nil, nil
+}
+
 // readProposerValidatorSet reads the first state row of the epoch. A missing row
 // can be skipped only if there is no canonical block at that slot.
-func (a *ApiHandler) readProposerValidatorSet(ctx context.Context, tx kv.Tx, stateGetter state_accessors.GetValFn, epoch, expectedSlot uint64) (*solid.ValidatorSet, error) {
+func (a *ApiHandler) readProposerValidatorSet(ctx context.Context, tx kv.Tx, stateGetter state_accessors.GetValFn, epoch, expectedSlot uint64) (*solid.ValidatorSet, bool, error) {
 	for slot := expectedSlot; slot < expectedSlot+a.beaconChainCfg.SlotsPerEpoch; slot++ {
 		validatorSet, err := a.stateReader.ReadValidatorsForHistoricalState(tx, stateGetter, slot)
 		if err != nil {
 			if errors.Is(err, state_accessors.ErrValidatorTableBehind) || errors.Is(err, state_accessors.ErrValidatorTableHistoryDisabled) {
-				return nil, a.missingValidatorTableCoverage(epoch, slot)
+				return nil, false, a.missingValidatorTableCoverage(epoch, slot)
 			}
-			return nil, err
+			return nil, false, err
 		}
 		if validatorSet != nil {
-			return validatorSet, nil
+			return validatorSet, true, nil
 		}
-		root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+		hasBlock, err := a.hasRecordedBlock(ctx, tx, slot)
 		if err != nil {
-			return nil, err
-		}
-		hasBlock := root != (common.Hash{})
-		if !hasBlock && a.blockReader != nil {
-			block, err := a.blockReader.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
-			if err != nil {
-				return nil, err
-			}
-			hasBlock = block != nil
+			return nil, false, err
 		}
 		if hasBlock {
 			if !a.stateReader.ValidatorTableCovers(slot) {
-				return nil, a.missingValidatorTableCoverage(epoch, slot)
+				return nil, false, a.missingValidatorTableCoverage(epoch, slot)
 			}
-			return nil, nil
+			return nil, true, nil
 		}
 	}
-	return nil, nil
+	return nil, false, nil
 }
 
 func (a *ApiHandler) getHistoricalProposerDuties(ctx context.Context, tx kv.Tx, stateGetter state_accessors.GetValFn, epoch, expectedSlot uint64) ([]proposerDuties, error) {
@@ -330,12 +336,15 @@ func (a *ApiHandler) getHistoricalProposerDuties(ctx context.Context, tx kv.Tx, 
 		return duties, nil
 	}
 
-	validatorSet, err := a.readProposerValidatorSet(ctx, tx, stateGetter, epoch, expectedSlot)
+	validatorSet, recordedBlock, err := a.readProposerValidatorSet(ctx, tx, stateGetter, epoch, expectedSlot)
 	if err != nil {
 		return nil, err
 	}
 	if validatorSet == nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, fmt.Errorf("validators not found for slot %d", expectedSlot))
+		if !recordedBlock && a.stateReader.StateHistoryEnabled() {
+			return a.proposerDutiesForMissedEpoch(ctx, tx, epoch, expectedSlot)
+		}
+		return nil, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), fmt.Errorf("validators not found for slot %d", expectedSlot))
 	}
 	duties := make([]proposerDuties, a.beaconChainCfg.SlotsPerEpoch)
 
@@ -376,4 +385,38 @@ func (a *ApiHandler) getHistoricalProposerDuties(ctx context.Context, tx kv.Tx, 
 		return nil, err
 	}
 	return duties, nil
+}
+
+// proposerDutiesForMissedEpoch advances the last canonical state before an epoch
+// that recorded no blocks through its empty slots. Proposer selection depends on
+// the state at the epoch start, so the advanced state gives the same duties as a
+// recorded epoch.
+func (a *ApiHandler) proposerDutiesForMissedEpoch(ctx context.Context, tx kv.Tx, epoch, expectedSlot uint64) ([]proposerDuties, error) {
+	const epochsLookback = 2
+	for slot := expectedSlot; slot > 0 && expectedSlot-slot < epochsLookback*a.beaconChainCfg.SlotsPerEpoch; {
+		slot--
+		recorded, err := a.hasRecordedBlock(ctx, tx, slot)
+		if err != nil {
+			return nil, err
+		}
+		if !recorded {
+			continue
+		}
+		priorState, err := a.stateReader.ReadHistoricalState(ctx, tx, slot)
+		if err != nil {
+			return nil, err
+		}
+		if priorState == nil {
+			break
+		}
+		if err := transition.DefaultMachine.ProcessSlots(priorState, expectedSlot); err != nil {
+			return nil, err
+		}
+		duties := make([]proposerDuties, a.beaconChainCfg.SlotsPerEpoch)
+		if err := fillProposerDutiesFromState(duties, priorState, epoch, expectedSlot); err != nil {
+			return nil, err
+		}
+		return duties, nil
+	}
+	return nil, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), fmt.Errorf("no canonical block for epoch %d at or before slot %d", epoch, expectedSlot))
 }

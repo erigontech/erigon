@@ -243,7 +243,7 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 	stateGetter := state_accessors.GetValFnTxAndSnapshot(tx, view)
 	if a.stateReader.StateHistoryEnabled() {
 		stateGetter = historicalDutiesStateGetter(tx, readiness, a.beaconChainCfg)
-	} else if expectedSlot >= readiness.progress {
+	} else if expectedSlot > a.historicalDutyProgress(readiness) {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("attestation duties: epoch %d is not yet reconstructed", epoch))
 	}
 
@@ -261,7 +261,7 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 		return nil, err
 	}
 	if activeIdxs == nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, fmt.Errorf("active validator indices not found for slot %d", expectedSlot))
+		return nil, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), fmt.Errorf("active validator indices not found for slot %d", expectedSlot))
 	}
 
 	committeesPerSlot := max(min(a.beaconChainCfg.MaxCommitteesPerSlot, uint64(len(activeIdxs))/a.beaconChainCfg.SlotsPerEpoch/a.beaconChainCfg.TargetCommitteeSize), 1)
@@ -311,6 +311,15 @@ type historicalReadiness struct {
 	progress      uint64
 	reconstructed bool
 	view          *snapshotsync.CaplinStateView
+}
+
+// historicalDutyProgress reports how far completed reconstruction reaches. A
+// snapshot-only node can also serve the frozen blocks it already has.
+func (a *ApiHandler) historicalDutyProgress(readiness historicalReadiness) uint64 {
+	if a.caplinStateSnapshots == nil {
+		return readiness.progress
+	}
+	return max(readiness.progress, a.caplinStateSnapshots.BlocksAvailable())
 }
 
 func newHistoricalReadiness(tx kv.Tx, view *snapshotsync.CaplinStateView) (historicalReadiness, error) {

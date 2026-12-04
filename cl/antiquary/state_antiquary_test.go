@@ -333,3 +333,54 @@ func TestRecoveryBacksOffShortEffectiveBalanceDump(t *testing.T) {
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error { return recovery.initializeStateAntiquaryIfNeeded(t.Context(), tx) }))
 	require.Equal(t, candidate-1, recovery.currentState.Slot())
 }
+
+func TestRestartRepairsStaticValidatorTableGap(t *testing.T) {
+	blocks, preState, postState := tests.GetBellatrixRandom()
+	cfg := clparams.MainnetBeaconConfig
+	lastBlockSlot := blocks[len(blocks)-1].Block.Slot
+	to := lastBlockSlot + 33
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	reader := tests.LoadChain(blocks, db, t)
+	synced := synced_data.NewSyncedDataManager(&cfg, true)
+	require.NoError(t, synced.OnHeadState(postState))
+	dirs := datadir.New(t.TempDir())
+
+	table := state_accessors.NewStaticValidatorTable()
+	a := NewAntiquary(t.Context(), nil, preState, table, &cfg, dirs, nil, db, nil, nil, reader, synced, log.New(), true, true, false, false, nil)
+	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
+	require.Equal(t, postState.ValidatorLength(), table.Length())
+	wantRoot, err := postState.HashSSZ()
+	require.NoError(t, err)
+	progress := table.Slot()
+	require.Greater(t, progress, uint64(0))
+
+	// Persist the damage: a middle row is gone while the checkpoint stays.
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.StaticValidators, base_encoding.Encode64ToBytes4(1))
+	}))
+	restored := state_accessors.NewStaticValidatorTable()
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		return state_accessors.ReadValidatorsTable(tx, restored)
+	}))
+	require.Equal(t, 1, restored.Length())
+	require.Equal(t, progress, restored.Slot())
+
+	// Restarting on the persisted gap backs off to genesis, replays, and refills
+	// the table instead of answering from the truncated rows.
+	recovery := NewAntiquary(t.Context(), nil, preState, restored, &cfg, dirs, nil, db, nil, nil, reader, synced, log.New(), true, true, false, false, nil)
+	require.NoError(t, recovery.IncrementBeaconState(t.Context(), to))
+
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		repaired := state_accessors.NewStaticValidatorTable()
+		require.NoError(t, state_accessors.ReadValidatorsTable(tx, repaired))
+		require.Equal(t, postState.ValidatorLength(), repaired.Length())
+		historical := historical_states_reader.NewHistoricalStatesReader(&cfg, reader, repaired, preState, nil, synced)
+		got, err := historical.ReadHistoricalState(t.Context(), tx, lastBlockSlot)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		gotRoot, err := got.HashSSZ()
+		require.NoError(t, err)
+		require.Equal(t, wantRoot, gotRoot)
+		return nil
+	}))
+}
