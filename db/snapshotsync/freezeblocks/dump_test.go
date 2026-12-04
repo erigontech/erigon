@@ -491,43 +491,67 @@ func TestDumpTxsPreservesOrderedRecordsAcrossBlockRanges(t *testing.T) {
 	}
 }
 
+const dumpFixtureBlock = 7
+
+func dumpFixtureSender(i int) common.Address { return common.Address{0x51, byte(i + 1)} }
+
 func storedDumpBlock(t *testing.T, records ...[]byte) kv.RwDB {
 	t.Helper()
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	hash := common.Hash{1}
+	hash := common.Hash{dumpFixtureBlock}
 	tx, err := db.BeginRw(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	require.NoError(t, rawdb.WriteCanonicalHash(tx, hash, 1))
-	_, err = rawdb.WriteRawBody(tx, hash, 1, &types.RawBody{Transactions: records})
+	require.NoError(t, rawdb.WriteCanonicalHash(tx, hash, dumpFixtureBlock))
+	_, err = rawdb.WriteRawBody(tx, hash, dumpFixtureBlock, &types.RawBody{Transactions: records})
 	require.NoError(t, err)
-	require.NoError(t, rawdb.WriteSenders(tx, hash, 1, make([]common.Address, len(records))))
+	senders := make([]common.Address, len(records))
+	for i := range senders {
+		senders[i] = dumpFixtureSender(i)
+	}
+	require.NoError(t, rawdb.WriteSenders(tx, hash, dumpFixtureBlock, senders))
 	require.NoError(t, tx.Commit())
 	return db
 }
 
-func storedDumpBodyWithTxCount(t *testing.T, txCount uint32) kv.RwDB {
+func storeDumpBodyWithTxCount(t *testing.T, db kv.RwDB, blockNum uint64, txCount uint32) {
 	t.Helper()
-	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	hash := common.Hash{1}
+	hash := common.Hash{byte(blockNum)}
 	tx, err := db.BeginRw(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	require.NoError(t, rawdb.WriteCanonicalHash(tx, hash, 1))
-	require.NoError(t, rawdb.WriteBodyForStorage(tx, hash, 1, &types.BodyForStorage{TxCount: txCount}))
+	require.NoError(t, rawdb.WriteCanonicalHash(tx, hash, blockNum))
+	require.NoError(t, rawdb.WriteBodyForStorage(tx, hash, blockNum, &types.BodyForStorage{TxCount: txCount}))
 	require.NoError(t, tx.Commit())
-	return db
 }
 
 func TestDumpTxsRejectsTxCountOne(t *testing.T) {
-	db := storedDumpBodyWithTxCount(t, 1)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	storeDumpBodyWithTxCount(t, db, dumpFixtureBlock, 1)
 	var calls int
-	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func([]byte) error {
+	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 0, dumpFixtureBlock+1, nil, func([]byte) error {
 		calls++
 		return nil
 	}, 1, log.LvlError, log.New())
-	require.ErrorContains(t, err, "block 1: invalid transaction count 1")
+	require.ErrorContains(t, err, "block 7: invalid transaction count 1")
 	require.Zero(t, calls)
+}
+
+func TestDumpTxsSkipsZeroCountBody(t *testing.T) {
+	records := signedDumpRecords(t, 2)
+	db := storedDumpBlock(t, records...)
+	storeDumpBodyWithTxCount(t, db, 3, 0)
+	var got [][]byte
+	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 0, dumpFixtureBlock+1, nil, func(v []byte) error {
+		got = append(got, bytes.Clone(v))
+		return nil
+	}, 1, log.LvlError, log.New())
+	require.NoError(t, err)
+	require.Len(t, got, 4)
+	require.Nil(t, got[0])
+	require.Equal(t, records[0], got[1][1+20:])
+	require.Equal(t, records[1], got[2][1+20:])
+	require.Nil(t, got[3])
 }
 
 func signedDumpRecords(t *testing.T, n int) [][]byte {
@@ -586,7 +610,7 @@ func TestDumpTxsWaitsForParsersOnCursorError(t *testing.T) {
 		var got [][]byte
 		done := make(chan error, 1)
 		go func() {
-			_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
+			_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 0, dumpFixtureBlock+1, nil, func(v []byte) error {
 				got = append(got, bytes.Clone(v))
 				if len(got) == 4 {
 					<-release
@@ -605,7 +629,7 @@ func TestDumpTxsWaitsForParsersOnCursorError(t *testing.T) {
 		close(release)
 		err := <-done
 		require.ErrorIs(t, err, errCursor)
-		require.ErrorContains(t, err, "block: 1")
+		require.ErrorContains(t, err, "block: 7")
 		require.Len(t, got, 4)
 		require.Nil(t, got[0])
 		for i, v := range got[1:] {
@@ -642,27 +666,27 @@ func TestDumpTxsPrefersRowErrorOverCursorError(t *testing.T) {
 				return nil
 			}}
 			var n int
-			_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func([]byte) error {
+			_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 0, dumpFixtureBlock+1, nil, func([]byte) error {
 				n++
 				return tc.collect(n)
 			}, 1, log.LvlError, log.New())
 			require.True(t, cursorFailed.Load())
 			require.ErrorIs(t, err, tc.cause)
 			require.NotErrorIs(t, err, errCursor)
-			require.ErrorContains(t, err, "block: 1")
+			require.ErrorContains(t, err, "block: 7")
 			require.Equal(t, 4, n)
 		})
 	}
 }
 
-func TestDumpTxsHashesFrameTransactionFromStoredEncoding(t *testing.T) {
+func TestDumpTxsPreservesFrameRecords(t *testing.T) {
 	txn := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, Nonce: 3, Frames: []types.Frame{{}}}
 	var bare, wrapped bytes.Buffer
 	require.NoError(t, txn.MarshalBinary(&bare))
 	require.NoError(t, txn.EncodeRLP(&wrapped))
 	stored := [][]byte{bare.Bytes(), wrapped.Bytes()}
 	var got [][]byte
-	_, err := freezeblocks.DumpTxs(t.Context(), storedDumpBlock(t, stored...), chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
+	_, err := freezeblocks.DumpTxs(t.Context(), storedDumpBlock(t, stored...), chain.AllProtocolChanges, 0, dumpFixtureBlock+1, nil, func(v []byte) error {
 		if v != nil {
 			got = append(got, bytes.Clone(v))
 		}
@@ -671,7 +695,7 @@ func TestDumpTxsHashesFrameTransactionFromStoredEncoding(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, len(stored))
 	for i, v := range got {
-		require.Equal(t, txn.Hash()[0], v[0], "record %d hash prefix", i)
-		require.Equal(t, stored[i], v[1+20:], "record %d", i)
+		sender := dumpFixtureSender(i)
+		require.Equal(t, slices.Concat([]byte{txn.Hash()[0]}, sender[:], stored[i]), v, "record %d", i)
 	}
 }
