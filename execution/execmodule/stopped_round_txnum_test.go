@@ -199,6 +199,26 @@ func TestABlockAfterARoundThatLostItsCommitSpansItsBody(t *testing.T) {
 	}
 }
 
+// On Amsterdam, withdrawals that arrive only with the seal are applied at block end over the rounds already executed,
+// and an independent node re-executing the block accepts it and its access list.
+func TestAnAmsterdamBlockTakesItsWithdrawalsAtTheSeal(t *testing.T) {
+	c := newBurnChainOn(t, true)
+	ctx := t.Context()
+	params, in := c.attrs(c.m.Genesis.HeaderNoCopy())
+	c.perBurn(ctx, in)
+	vr, err := c.round(ctx, in, [][]byte{c.burn(1)})
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, vr.ValidationStatus, vr.ValidationError)
+
+	params.Withdrawals = []*types.Withdrawal{{Index: 1, Validator: 1, Address: c.recipient, Amount: 1}}
+	sealed := c.sealAndValidate(params)
+	require.Len(t, sealed.Transactions(), 2)
+	require.Equal(t, params.Withdrawals, []*types.Withdrawal(sealed.Withdrawals()))
+	other := execmoduletester.New(t, execmoduletester.WithGenesisSpec(c.genesis()), execmoduletester.WithKey(c.key))
+	require.NoError(t, insertValidateAndUfc1By1(ctx, other.ExecModule, []*types.Block{sealed}),
+		"an independent node re-executing the block must accept its withdrawals and access list")
+}
+
 // On Amsterdam, a block sealed after a round cut short carries the access list of what it kept, which an independent
 // node re-executing it computes too.
 func TestAnAmsterdamBlockSealedAfterAStoppedRoundCarriesTheAccessListOfWhatItKept(t *testing.T) {
