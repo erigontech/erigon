@@ -530,26 +530,33 @@ func TestCreateReceiptBlobGasUsed(t *testing.T) {
 }
 
 func TestTxTaskDeferredCreditsWithTracingHooks(t *testing.T) {
-	config := chain.TestChainBerlinConfig
 	engine := ethash.NewFaker()
 	sender := accounts.InternAddress(common.HexToAddress("0xaa"))
-	header := &types.Header{Number: *uint256.NewInt(1), Coinbase: common.HexToAddress("0xbb"), GasLimit: 30_000_000}
-	coinbase := accounts.InternAddress(header.Coinbase)
-	blockContext := protocol.NewEVMBlockContext(header, nil, engine, coinbase, config)
 	value := *uint256.NewInt(1)
-	tx := &types.LegacyTx{CommonTx: types.CommonTx{To: &header.Coinbase, Value: value, GasLimit: 21_000}}
-	tx.SetSender(sender)
 
 	for _, tc := range []struct {
 		name       string
+		config     *chain.Config
 		withHooks  bool
 		noDeferral bool
+		deferred   bool
 	}{
-		{"hooks=false", false, false},
-		{"hooks=true", true, false},
-		{"noDeferredCredits", false, true},
+		{"hooks=false", chain.TestChainBerlinConfig, false, false, true},
+		{"hooks=true", chain.TestChainBerlinConfig, true, false, false},
+		{"noDeferredCredits", chain.TestChainBerlinConfig, false, true, false},
+		{"osaka", chain.TestChainOsakaConfig, false, false, true},
+		{"amsterdam", chain.AllProtocolChanges, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			config := tc.config
+			header := &types.Header{Number: *uint256.NewInt(1), Coinbase: common.HexToAddress("0xbb"), GasLimit: 30_000_000}
+			if config.IsLondon(header.Number.Uint64()) {
+				header.BaseFee = new(uint256.Int)
+			}
+			coinbase := accounts.InternAddress(header.Coinbase)
+			blockContext := protocol.NewEVMBlockContext(header, nil, engine, coinbase, config)
+			tx := &types.LegacyTx{CommonTx: types.CommonTx{To: &header.Coinbase, Value: value, GasLimit: 21_000}}
+			tx.SetSender(sender)
 			ibs := state.New(state.NewNoopReader())
 			defer ibs.Close()
 			evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ibs, config, vm.Config{})
@@ -571,18 +578,21 @@ func TestTxTaskDeferredCreditsWithTracingHooks(t *testing.T) {
 			recipient := accounts.NewAccount()
 			recipient.Nonce = 1
 			state.SeedOrigin(ibs.VersionMap(), coinbase, &recipient)
+			payer := accounts.NewAccount()
+			payer.Balance = value
+			state.SeedOrigin(ibs.VersionMap(), sender, &payer)
 
 			result := task.Execute(evm, engine, nil, ibs, config, nil, datadir.Dirs{}, false)
 			require.NoError(t, result.Err)
 			require.False(t, result.ExecutionResult.Failed())
 			require.Equal(t, tc.withHooks, traced)
-			if tc.withHooks || tc.noDeferral {
+			if tc.deferred {
+				require.Equal(t, map[accounts.Address]uint256.Int{coinbase: value}, result.DeferredCredits)
+			} else {
 				require.Empty(t, result.DeferredCredits)
 				write, ok := result.TxOut.GetBalance(coinbase)
 				require.True(t, ok)
 				require.Equal(t, value, write.Val)
-			} else {
-				require.Equal(t, map[accounts.Address]uint256.Int{coinbase: value}, result.DeferredCredits)
 			}
 		})
 	}
