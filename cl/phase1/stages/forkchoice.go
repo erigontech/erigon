@@ -353,7 +353,7 @@ func emitNextPaylodAttributesEvent(ctx context.Context, cfg *Cfg, headSlot uint6
 	epoch := cfg.ethClock.GetEpochAtSlot(nextSlot)
 	version := cfg.beaconCfg.GetCurrentStateVersion(epoch)
 	if version.AfterOrEqual(clparams.GloasVersion) {
-		return nil
+		return startNextGloasBlock(ctx, cfg, headSlot, headRoot, s)
 	}
 	headPayloadHeader := s.LatestExecutionPayloadHeader().Copy()
 	// Read the mix at the HEAD's epoch, not the next slot's. An epoch transition copies the current epoch's
@@ -417,6 +417,32 @@ func emitNextPaylodAttributesEvent(ctx context.Context, cfg *Cfg, headSlot uint6
 			log.Warn("failed to deliver payload attributes to execution", "err", err)
 			return fmt.Errorf("%w: %w", errAttrsDelivery, err)
 		}
+	}
+	return nil
+}
+
+// startNextGloasBlock hands the execution layer the next block's start on the head bid's block hash, ahead of its envelope;
+// withdrawals are left to the proposal, since they depend on whether that envelope is applied.
+func startNextGloasBlock(ctx context.Context, cfg *Cfg, headSlot uint64, headRoot common.Hash, s *state.CachingBeaconState) error {
+	if cfg.executionClient == nil {
+		return nil
+	}
+	parent := s.LatestExecutionPayloadHeader().BlockHash
+	if s.Version().AfterOrEqual(clparams.GloasVersion) {
+		parent = s.GetLatestExecutionPayloadBid().BlockHash
+	}
+	nextSlot := headSlot + 1
+	slotNumber := hexutil.Uint64(nextSlot)
+	payloadAttributes := engine_types.PayloadAttributes{
+		Timestamp:             hexutil.Uint64(state.ComputeTimestampAtSlot(s, nextSlot)),
+		PrevRandao:            s.GetRandaoMixes(cfg.ethClock.GetEpochAtSlot(headSlot)),
+		SuggestedFeeRecipient: cfg.caplinConfig.SuggestedFeeRecipient,
+		ParentBeaconBlockRoot: &headRoot,
+		SlotNumber:            &slotNumber,
+	}
+	if err := cfg.executionClient.NewPayloadAttrs(ctx, parent, &payloadAttributes); err != nil {
+		log.Warn("failed to deliver payload attributes to execution", "err", err)
+		return fmt.Errorf("%w: %w", errAttrsDelivery, err)
 	}
 	return nil
 }

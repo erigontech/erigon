@@ -46,6 +46,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
@@ -2285,4 +2286,51 @@ func computeAndNotifyServicesOfNewForkChoice(ctx context.Context, logger log.Log
 		return 0, common.Hash{}, err
 	}
 	return headSlot, head.Root, notifyServicesOfHead(ctx, logger, cfg, head, headSlot)
+}
+
+// On Gloas the head's import hands the execution layer the next block's start on the bid's block hash, before its envelope.
+func TestAGloasHeadStartsTheNextBlockOnTheBidsBlockHash(t *testing.T) {
+	config := clparams.MainnetBeaconConfig
+	config.AltairForkEpoch = 0
+	config.BellatrixForkEpoch = 0
+	config.CapellaForkEpoch = 0
+	config.DenebForkEpoch = 0
+	config.ElectraForkEpoch = 0
+	config.FuluForkEpoch = 0
+	config.GloasForkEpoch = 0
+	config.InitializeForkSchedule()
+	headSlot := uint64(5)
+	headRoot := common.HexToHash("0xbeac")
+	bidHash := common.HexToHash("0xb1d")
+	headState := state.New(&config)
+	headState.SetVersion(clparams.GloasVersion)
+	require.NoError(t, headState.SetSlot(headSlot))
+	headState.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{BlockHash: bidHash, Slot: headSlot})
+	emitter := beaconevents.NewEventEmitter()
+	events := make(chan *beaconevents.EventStream, 1)
+	subscription := emitter.State().Subscribe(events)
+	defer subscription.Unsubscribe()
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	var parent common.Hash
+	var attrs *engine_types.PayloadAttributes
+	engine.EXPECT().NewPayloadAttrs(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, head common.Hash, a *engine_types.PayloadAttributes) error {
+			parent, attrs = head, a
+			return nil
+		}).Times(1)
+	cfg := &Cfg{
+		beaconCfg:       &config,
+		ethClock:        eth_clock.NewEthereumClock(0, common.Hash{}, &config),
+		emitter:         emitter,
+		executionClient: engine,
+		caplinConfig:    clparams.CaplinConfig{},
+	}
+
+	require.NoError(t, emitNextPaylodAttributesEvent(context.Background(), cfg, headSlot, headRoot, headState))
+	require.Equal(t, bidHash, parent)
+	require.NotNil(t, attrs.SlotNumber)
+	require.Equal(t, headSlot+1, uint64(*attrs.SlotNumber))
+	require.Equal(t, headRoot, *attrs.ParentBeaconBlockRoot)
+	require.Nil(t, attrs.Withdrawals)
+	require.Empty(t, events, "the beacon API owns the Gloas payload_attributes event")
 }
