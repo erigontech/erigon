@@ -207,6 +207,12 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 		return nil, ex
 	}
 	method := func(name string) (fn goja.Callable, ok bool, err error) {
+		// vm.Try does not catch stack overflow or interrupt; they panic through it.
+		defer func() {
+			if r := recover(); r != nil {
+				fn, ok, err = nil, false, fmt.Errorf("trace object property %s: %w", name, describeStackOverflow(uncatchableError(r)))
+			}
+		}()
 		if ex := vm.Try(func() { fn, ok = goja.AssertFunction(obj.Get(name)) }); ex != nil {
 			return nil, false, fmt.Errorf("trace object property %s: %w", name, ex)
 		}
