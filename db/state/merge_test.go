@@ -1410,6 +1410,30 @@ func TestHistoryOnlyMergeKeepsIndexOnError(t *testing.T) {
 	require.NoFileExists(t, efiPath, "the accessor this merge built is rolled back")
 }
 
+func TestHistoryOnlyMergeKeepsIndexOnDomainError(t *testing.T) {
+	t.Parallel()
+	const stepSize = uint64(10)
+	const domain = kv.AccountsDomain
+	ctx := t.Context()
+	agg, _, _ := testHistoryMergeWithUnpairedIndex(t)
+
+	d := agg.d[domain]
+	efPath := d.History.InvertedIndex.efNewFilePath(0, 2)
+	require.NoError(t, os.MkdirAll(filepath.Join(d.kvNewFilePath(0, 4), "block"), 0o755))
+
+	source := agg.BeginFilesRo()
+	defer source.Close()
+	ranges := source.findMergeRange(2*stepSize, stepSize, agg.StepsInFrozenFile())
+	require.True(t, ranges.domain[domain].history.history.needMerge)
+	ranges.domain[domain].history.index = MergeRange{}
+	ranges.domain[domain].values = MergeRange{needMerge: true, to: 4 * stepSize}
+	inputs, err := source.filesInRange(ranges)
+	require.NoError(t, err)
+	_, err = source.mergeFiles(ctx, inputs, ranges)
+	require.ErrorContains(t, err, filepath.Base(d.kvNewFilePath(0, 4)))
+	require.FileExists(t, efPath, "a failed domain merge must preserve the reused .ef")
+}
+
 // testHistoryMergeWithUnpairedIndex leaves an exact-range .ef without its .efi, as an
 // interrupted index merge and a SkipCoveredAccessors startup would.
 func testHistoryMergeWithUnpairedIndex(t *testing.T) (*Aggregator, []byte, []byte) {
@@ -1640,7 +1664,7 @@ func TestHistoryMergeCancellationRemovesOutputs(t *testing.T) {
 			}
 			merge := func() {
 				t.Helper()
-				index, history, err := ht.mergeFiles(t.Context(), indexFiles, historyFiles, r, ps)
+				index, history, err := ht.mergeFiles(t.Context(), indexFiles, historyFiles, &r, ps)
 				index.closeFiles()
 				history.closeFiles()
 				require.NoError(t, err)
@@ -1667,7 +1691,7 @@ func TestHistoryMergeCancellationRemovesOutputs(t *testing.T) {
 			case "history":
 				h._testBuildVIHook = func() { cancelBuild(nil) }
 			}
-			index, history, err := ht.mergeFiles(ctx, indexFiles, historyFiles, r, ps)
+			index, history, err := ht.mergeFiles(ctx, indexFiles, historyFiles, &r, ps)
 			require.ErrorIs(t, err, context.Canceled)
 			require.Nil(t, index)
 			require.Nil(t, history)

@@ -411,10 +411,14 @@ func (dt *DomainRoTx) mergeFiles(ctx context.Context, domainFiles, indexFiles, h
 	defer func() {
 		if closeFiles {
 			historyIn.closeFilesAndRemove()
-			indexIn.closeFilesAndRemove()
+			if r.history.index.needMerge {
+				indexIn.closeFilesAndRemove()
+			} else {
+				indexIn.closeFiles()
+			}
 		}
 	}()
-	if indexIn, historyIn, err = dt.ht.mergeFiles(ctx, indexFiles, historyFiles, r.history, ps); err != nil {
+	if indexIn, historyIn, err = dt.ht.mergeFiles(ctx, indexFiles, historyFiles, &r.history, ps); err != nil {
 		return nil, nil, nil, err
 	}
 
@@ -778,7 +782,7 @@ func (iit *InvertedIndexRoTx) mergeFiles(ctx context.Context, files []*FilesItem
 	return outItem, nil
 }
 
-func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles []*FilesItem, r HistoryRanges, ps *background.ProgressSet) (*FilesItem, *FilesItem, error) {
+func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles []*FilesItem, r *HistoryRanges, ps *background.ProgressSet) (*FilesItem, *FilesItem, error) {
 	if !r.any() {
 		return nil, nil, nil
 	}
