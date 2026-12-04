@@ -17,9 +17,11 @@
 package rpc_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"maps"
+	"math/big"
 	"net/http/httptest"
 	"reflect"
 	"slices"
@@ -139,6 +141,34 @@ func TestDecodeBatch(t *testing.T) {
 
 	_, err = eezrpc.DecodeBatch([]byte{1, 2, 3, 4})
 	require.ErrorIs(t, err, protocol.ErrSelector)
+}
+
+// TestDecodeBatchRefusesAliases: eez_decodeBatch refuses an input whose
+// offsets alias one large proof, and decodes one without its final padding.
+func TestDecodeBatchRefusesAliases(t *testing.T) {
+	w, err := testfixtures.LoadWindow("captured-devnet-window-84")
+	require.NoError(t, err)
+	_, err = eezrpc.DecodeBatch(w.PostBatch[:len(w.PostBatch)-31])
+	require.NoError(t, err)
+
+	b, err := protocol.DecodePostAndVerifyBatch(w.PostBatch)
+	require.NoError(t, err)
+	b.Proofs = [][]byte{bytes.Repeat([]byte{0xab}, 64<<10)}
+	enc, err := protocol.EncodePostAndVerifyBatch(b)
+	require.NoError(t, err)
+	// proofs, the tenth field of the batch tuple at 36, has the last tail.
+	const n = 1024
+	at := 36 + int(new(big.Int).SetBytes(enc[36+9*32:36+10*32]).Uint64())
+	input := slices.Concat(enc[:at], common.LeftPadBytes(big.NewInt(n).Bytes(), 32))
+	for range n {
+		input = append(input, common.LeftPadBytes(big.NewInt(32*n).Bytes(), 32)...)
+	}
+	input = append(input, enc[at+64:]...)
+
+	_, err = protocol.DecodePostAndVerifyBatch(input)
+	require.NoError(t, err)
+	_, err = eezrpc.DecodeBatch(input)
+	require.ErrorContains(t, err, "size limit")
 }
 
 // TestAPI serves the eez namespace over JSON-RPC for a booted follower.
