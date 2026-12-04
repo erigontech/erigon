@@ -893,6 +893,22 @@ func TestSubmitSignedBeaconBlockPublicDoesNotReuseTrustedPrivateKeepalive(t *tes
 	}
 }
 
+func TestGetHeaderHasProposalDelayTolerance(t *testing.T) {
+	client := &builderClient{
+		httpClient: &http.Client{Transport: mockRoundTripper(func(r *http.Request) (*http.Response, error) {
+			deadline, ok := r.Context().Deadline()
+			require.True(t, ok)
+			require.LessOrEqual(t, time.Until(deadline), builderHeaderTimeout)
+			return nil, errors.New("relay unavailable")
+		})},
+		url:          mockUrl,
+		beaconConfig: mockBeaconConfig,
+	}
+
+	_, err := client.GetHeader(context.Background(), 123, common.Hash{}, common.Bytes48{})
+	require.Error(t, err)
+}
+
 func TestSubmitSignedBeaconBlockHasHotPathDeadline(t *testing.T) {
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
 	client := publicBuilderTestClient(mockRoundTripper(func(r *http.Request) (*http.Response, error) {
