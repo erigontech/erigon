@@ -412,6 +412,7 @@ type failingReadDB struct {
 	kv.RoDB
 	table string
 	block uint64
+	open  bool
 }
 
 func (d failingReadDB) BeginRo(ctx context.Context) (kv.Tx, error) {
@@ -433,10 +434,14 @@ func (t failingReadTx) GetOne(table string, key []byte) ([]byte, error) {
 
 func (t failingReadTx) Range(table string, from, to []byte, asc order.By, limit int) (stream.KV, error) {
 	rows, err := t.Tx.Range(table, from, to, asc, limit)
-	if table == t.db.table && binary.BigEndian.Uint64(from) == t.db.block {
-		return failingRows{rows}, err
+	if err != nil || table != t.db.table || binary.BigEndian.Uint64(from) != t.db.block {
+		return rows, err
 	}
-	return rows, err
+	if t.db.open {
+		rows.Close()
+		return nil, errNoGapsRead
+	}
+	return failingRows{rows}, nil
 }
 
 type failingRows struct{ stream.KV }
@@ -447,18 +452,20 @@ func TestNoGapsInCanonicalHeadersKeepsProblemsOnReadError(t *testing.T) {
 	for name, tc := range map[string]struct {
 		table string
 		block uint64
+		open  bool
 	}{
-		"next header":                {kv.Headers, 2},
-		"next body":                  {kv.BlockBody, 2},
-		"next senders":               {kv.Senders, 2},
-		"next canonical marker":      {kv.HeaderCanonical, 2},
-		"senders of the same block":  {kv.Senders, 1},
-		"txn rows of the next block": {kv.EthTx, 6},
+		"next header":                 {kv.Headers, 2, false},
+		"next body":                   {kv.BlockBody, 2, false},
+		"next senders":                {kv.Senders, 2, false},
+		"next canonical marker":       {kv.HeaderCanonical, 2, false},
+		"senders of the same block":   {kv.Senders, 1, false},
+		"txn rows of the next block":  {kv.EthTx, 6, false},
+		"txn range of the next block": {kv.EthTx, 6, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			db, _, bases := storeNoGapsChain(t, 3, 3, legacyTxn, false)
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error { return tx.Delete(kv.EthTx, hexutil.EncodeTs(bases[1].At(1))) }))
-			ro, br := failingReadDB{RoDB: db, table: tc.table, block: tc.block}, dbCanonicalBlocks{}
+			ro, br := failingReadDB{RoDB: db, table: tc.table, block: tc.block, open: tc.open}, dbCanonicalBlocks{}
 
 			err := NoGapsInCanonicalHeaders(t.Context(), ro, br, false)
 			require.ErrorIs(t, err, errNoGapsRead)
