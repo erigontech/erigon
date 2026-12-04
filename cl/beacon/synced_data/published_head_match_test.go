@@ -61,6 +61,36 @@ func TestSelectedHeadMatchesPublished(t *testing.T) {
 	}
 }
 
+func TestSelectedHeadMatchesPublishedAcrossSelectionChanges(t *testing.T) {
+	rootA, rootB, rootC := common.Hash{0xaa}, common.Hash{0xbb}, common.Hash{0xcc}
+
+	t.Run("publication after selection moved", func(t *testing.T) {
+		manager := NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
+		publishHeadState(t, manager, rootA)
+		manager.OnSelectedHead(rootB, 100)
+		got := manager.matchPublishedHead(func() (common.Hash, bool) {
+			root, _, ok := manager.SelectedHead()
+			manager.OnSelectedHead(rootC, 100)
+			publishHeadState(t, manager, rootB)
+			return root, ok
+		})
+		require.False(t, got)
+	})
+
+	t.Run("selection after publication moved", func(t *testing.T) {
+		manager := NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
+		publishHeadState(t, manager, rootA)
+		manager.OnSelectedHead(rootC, 100)
+		got := manager.matchPublishedHead(func() (common.Hash, bool) {
+			publishHeadState(t, manager, rootB)
+			manager.OnSelectedHead(rootA, 100)
+			root, _, ok := manager.SelectedHead()
+			return root, ok
+		})
+		require.False(t, got)
+	})
+}
+
 func TestSelectedHeadMatchesPublishedHead(t *testing.T) {
 	manager := NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
 	root := common.Hash{0xaa}

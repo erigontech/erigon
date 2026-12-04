@@ -342,36 +342,3 @@ func TestStallReadinessOnAttestationAndAggregateTopics(t *testing.T) {
 		})
 	}
 }
-
-// The stage resolves and publishes in separate steps: a head that was selected
-// when probed can be published after the selection has moved on, so the gate
-// only opens when one publication generation stays published across the probe.
-func TestStallGateRejectsHeadPublishedAfterTheProbe(t *testing.T) {
-	const slot = 320
-	rootA, rootB, rootC := common.Hash{0xa}, common.Hash{0xb}, common.Hash{0xc}
-	f := newStallGateFixture(t, slot+1, slot)
-	f.published.root = rootA
-	f.HeadVal = rootB
-	f.TryGetHeadNodeFn = func() (forkchoice.ForkChoiceNode, bool) {
-		f.HeadVal = rootC
-		f.published.root = rootB
-		return forkchoice.ForkChoiceNode{Root: rootB}, true
-	}
-	ready := f.condition("", nil, clparams.GloasVersion)
-	require.Falsef(t, ready, "ready=%t for successive (published, selected) roots (A,B), (A,C), (B,C)", ready)
-}
-
-func TestStallGateRejectsHeadsThatNeverMatched(t *testing.T) {
-	const slot = 150
-	rootA, rootB, rootC := common.Hash{0xa}, common.Hash{0xb}, common.Hash{0xc}
-	f := newStallGateFixture(t, slot+1, slot)
-	f.published.root = rootA
-	f.HeadVal = rootC
-	f.TryGetHeadNodeFn = func() (forkchoice.ForkChoiceNode, bool) {
-		f.published.root = rootB
-		f.HeadVal = rootA
-		return forkchoice.ForkChoiceNode{Root: f.HeadVal}, true
-	}
-	ready := f.condition("", nil, clparams.GloasVersion)
-	require.Falsef(t, ready, "ready=%t for successive (published, selected) roots (A,C), (B,C), (B,A)", ready)
-}
