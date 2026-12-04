@@ -18,9 +18,11 @@ package execmodule
 
 import (
 	"testing"
+	"testing/synctest"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -32,6 +34,30 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/execution/types"
 )
+
+func TestPurgeBadBlockWaitsForInsertion(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	block := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(1)}, nil)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		e := &ExecModule{db: db, blockReader: freezeblocks.NewBlockReader(nil), semaphore: semaphore.NewWeighted(1)}
+
+		// Hold the semaphore for the writer, as InsertBlocks does.
+		require.NoError(t, e.semaphore.Acquire(ctx, 1))
+		purged := make(chan error, 1)
+		go func() { purged <- e.PurgeBadBlock(ctx, block.Hash(), block.NumberU64()) }()
+		synctest.Wait()
+
+		err := db.Update(ctx, func(tx kv.RwTx) error { return rawdb.WriteBlock(tx, block) })
+		e.semaphore.Release(1)
+		require.NoError(t, err)
+		require.NoError(t, <-purged)
+
+		bodies, err := e.GetBodiesByHashes(ctx, []common.Hash{block.Hash()})
+		require.NoError(t, err)
+		require.Equal(t, []*types.RawBody{nil}, bodies)
+	})
+}
 
 // Block prune walks kv.Headers, so a bad block whose header is purged must not
 // leave its body, senders or transactions behind.

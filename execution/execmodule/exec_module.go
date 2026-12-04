@@ -945,15 +945,16 @@ func (e *ExecModule) viewCommittedBlock(ctx context.Context, blockHash common.Ha
 }
 
 func (e *ExecModule) PurgeBadBlock(ctx context.Context, hash common.Hash, number uint64) error {
-	// Most early rejections have no stored block. A miss can return while execution is busy.
-	header, err := e.GetHeader(ctx, &hash, &number)
-	if err != nil || header == nil {
-		return err
-	}
+	// An insertion can hold the semaphore before its header is visible to readers.
 	if err := e.semaphore.Acquire(ctx, 1); err != nil {
 		return err
 	}
 	defer e.semaphore.Release(1)
+
+	header, err := e.GetHeader(ctx, &hash, &number)
+	if err != nil || header == nil {
+		return err
+	}
 	return e.db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
 		return e.purgeBadChainFromStorage(ctx, tx, header.ParentHash, hash, number)
 	})
