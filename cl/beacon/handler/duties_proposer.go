@@ -407,7 +407,7 @@ func (a *ApiHandler) proposerDutiesForMissedEpoch(ctx context.Context, tx kv.Tx,
 			return nil, err
 		}
 		if priorState == nil {
-			break
+			return nil, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), fmt.Errorf("state at canonical block slot %d is unavailable for missed epoch %d", slot, epoch))
 		}
 		if err := transition.DefaultMachine.ProcessSlots(priorState, expectedSlot); err != nil {
 			return nil, err
@@ -418,5 +418,5 @@ func (a *ApiHandler) proposerDutiesForMissedEpoch(ctx context.Context, tx kv.Tx,
 		}
 		return duties, nil
 	}
-	return nil, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), fmt.Errorf("no canonical block for epoch %d at or before slot %d", epoch, expectedSlot))
+	return nil, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), fmt.Errorf("no recent canonical state to advance for missed epoch %d", epoch))
 }
