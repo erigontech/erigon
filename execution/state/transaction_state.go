@@ -1435,7 +1435,8 @@ func printCode(c []byte) (int, string) {
 	return lenc, fmt.Sprintf("%x...", c)
 }
 
-// SetCode keeps code, also after a revert or Reset: the caller must not modify it afterwards.
+// SetCode may retain the bytecode slice. The caller must leave it unchanged
+// after the call, even if the write is reverted or the state is reset.
 //
 // DESCRIBED: docs/programmers_guide/guide.md#code-hash
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
@@ -1451,6 +1452,27 @@ func (ibs *TransactionState) SetCode(addr accounts.Address, code []byte, reason 
 		canonical = accounts.NewCode(code)
 		ibs.lastCode = canonical
 	}
+	return ibs.setCode(addr, canonical, reason)
+}
+
+// AdoptCode keeps the source's hash and copies its bytecode because the write
+// can outlive the database transaction that supplied the bytes. Writes and undo
+// entries share one copy per hash, even when different accounts adopt the code.
+func (ibs *TransactionState) AdoptCode(addr accounts.Address, code accounts.Code) error {
+	j := ibs.journal
+	if j.adoptedCode == nil {
+		j.adoptedCode = make(map[accounts.CodeHash][]byte)
+	}
+	owned, ok := j.adoptedCode[code.Hash]
+	if !ok {
+		owned = bytes.Clone(code.Bytes)
+		j.adoptedCode[code.Hash] = owned
+	}
+	code.Bytes = owned
+	return ibs.setCode(addr, code, tracing.CodeChangeAdoption)
+}
+
+func (ibs *TransactionState) setCode(addr accounts.Address, canonical accounts.Code, reason tracing.CodeChangeReason) error {
 	// A live account this tx created: no own self-destruct, and createObject wrote its AddressPath.
 	if !ibs.warmReadable(addr) && ibs.hasWrite(addr, AddressPath, accounts.NilKey) && !ibs.accountLifecycle(addr) {
 		return ibs.setCreatedCode(addr, canonical, reason)
@@ -1458,35 +1480,39 @@ func (ibs *TransactionState) SetCode(addr accounts.Address, code []byte, reason 
 	return ibs.writeCode(addr, canonical, reason)
 }
 
-// writeCodeCells records code as this tx's Code, CodeHash and CodeSize writes, or
-// drops those writes when the code is unchanged.
-func (ibs *TransactionState) writeCodeCells(addr accounts.Address, code accounts.Code, unchanged bool) {
+// writeCodeCells keeps the transaction's bytecode, hash, and size writes together.
+// When unchanged is true it removes all three so later reads see the underlying state.
+func (ibs *TransactionState) writeCodeCells(addr accounts.Address, code accounts.Code, unchanged bool, reason tracing.CodeChangeReason) {
 	if unchanged {
 		ibs.writes.DelCode(addr)
 		ibs.writes.DelCodeHash(addr)
 		ibs.writes.DelCodeSize(addr)
 		return
 	}
-	ibs.recordWriteCode(addr, code)
+	ibs.recordWriteCode(addr, code, reason)
 	ibs.recordWriteCodeHash(addr, code.Hash)
 	ibs.recordWriteCodeSize(addr, code.Len())
 }
 
 // journalCodeChange journals a code change and calls the tracing hooks.
-func (ibs *TransactionState) journalCodeChange(addr accounts.Address, prevHash accounts.CodeHash, prevCode []byte, code accounts.Code, wasCommited bool, reason tracing.CodeChangeReason) {
-	entry := ibs.journal.codeChange(addr, prevCode, prevHash, wasCommited)
+func (ibs *TransactionState) journalCodeChange(addr accounts.Address, prev, code accounts.Code, reason tracing.CodeChangeReason) {
+	write, hadWrite := ibs.writes.GetCode(addr)
+	entry := ibs.journal.codeChange(addr, prev, !hadWrite)
+	if hadWrite {
+		entry.aux = uint64(write.CodeReason)
+	}
 	if tracker, ok := ibs.stateReader.(codeChangeTracker); ok {
 		if undo := tracker.OnCodeChange(code); undo != nil {
 			if entry.extra == nil {
-				entry.extra = &journalExtra{prevhash: accounts.EmptyCodeHash}
+				entry.extra = &journalExtra{prevCode: accounts.EmptyCode}
 			}
 			entry.extra.undoCodeChange = undo
 		}
 	}
 	if ibs.tracingHooks != nil && ibs.tracingHooks.OnCodeChangeV2 != nil {
-		ibs.tracingHooks.OnCodeChangeV2(addr, prevHash, prevCode, code.Hash, code.Bytes, reason)
+		ibs.tracingHooks.OnCodeChangeV2(addr, prev.Hash, prev.Bytes, code.Hash, code.Bytes, reason)
 	} else if ibs.tracingHooks != nil && ibs.tracingHooks.OnCodeChange != nil {
-		ibs.tracingHooks.OnCodeChange(addr, prevHash, prevCode, code.Hash, code.Bytes)
+		ibs.tracingHooks.OnCodeChange(addr, prev.Hash, prev.Bytes, code.Hash, code.Bytes)
 	}
 }
 
@@ -1514,8 +1540,8 @@ func (ibs *TransactionState) setCreatedCode(addr accounts.Address, code accounts
 	if prev.Hash == code.Hash && bytes.Equal(prev.Bytes, code.Bytes) {
 		return nil
 	}
-	ibs.journalCodeChange(addr, prev.Hash, prev.Bytes, code, !hadCode, reason)
-	ibs.writeCodeCells(addr, code, code.Hash == prev.Hash)
+	ibs.journalCodeChange(addr, prev, code, reason)
+	ibs.writeCodeCells(addr, code, code.Hash == prev.Hash, reason)
 	return nil
 }
 
@@ -1565,15 +1591,11 @@ func (ibs *TransactionState) writeCode(addr accounts.Address, code accounts.Code
 	if seed.Hash == code.Hash && bytes.Equal(seed.Bytes, code.Bytes) {
 		return nil
 	}
-	// Pass seed.Hash (the actual previous code's hash), not baseCodeHash (the
-	// CodeHashPath cell, which can lag this tx's own Code write), so a revert restores
-	// exactly what the materialized path restored.
-	ibs.journalCodeChange(addr, seed.Hash, seed.Bytes, code, !ibs.hasWrite(addr, CodePath, accounts.NilKey), reason)
-	// Skip when the new code matches either the value seen by this SetCode call
-	// (revert to in-tx base) or the pre-tx original (cumulative net-zero, e.g. an
-	// EIP-7702 delegate-then-reset in the same tx). The net-zero case is disabled
-	// for an account this tx created — its origHash is a pre-creation snapshot, not a
-	// value the tx reverts to.
+	// The code hash cell can lag an earlier write in this transaction.
+	// A revert must restore the hash paired with the previous bytecode.
+	ibs.journalCodeChange(addr, seed, code, reason)
+	// Returning to the code hash at transaction start cancels the transaction's code writes.
+	// For an account created in this transaction, that earlier hash predates its creation.
 	matchesOriginal := !createdThisTx && code.Hash == origHash
 	unchanged := code.Hash == baseCodeHash || matchesOriginal
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
@@ -1585,7 +1607,7 @@ func (ibs *TransactionState) writeCode(addr accounts.Address, code accounts.Code
 				ibs.blockNum, ibs.txIndex, ibs.version, addr, code.Hash, baseCodeHash, len(code.Bytes))
 		}
 	}
-	ibs.writeCodeCells(addr, code, unchanged)
+	ibs.writeCodeCells(addr, code, unchanged, reason)
 	return nil
 }
 
@@ -1664,7 +1686,7 @@ func (ibs *TransactionState) SetStorage(addr accounts.Address, storage Storage) 
 		return err
 	}
 	if code.Len() > 0 {
-		ibs.writeCodeCells(addr, code, false)
+		ibs.writeCodeCells(addr, code, false, tracing.CodeChangeUnspecified)
 	}
 	ibs.recordWriteIncarnation(addr, incarnation)
 	// The incarnation cell does not hide a slot cell of an earlier transaction.
@@ -2683,16 +2705,17 @@ func (ibs *TransactionState) recordWriteCreateContract(addr accounts.Address, va
 	traceWrite(ibs, vw)
 }
 
-func (ibs *TransactionState) recordWriteCode(addr accounts.Address, val accounts.Code) {
+func (ibs *TransactionState) recordWriteCode(addr accounts.Address, val accounts.Code, reason tracing.CodeChangeReason) {
 	ibs.MarkAddressAccess(addr, true)
 	if vw, ok := ibs.writes.GetCode(addr); ok {
+		vw.CodeReason = reason
 		vw.Version = ibs.Version()
 		vw.Val = val
 		traceWrite(ibs, vw)
 		return
 	}
 	vw := ibs.writes.newVWCode()
-	vw.WriteHeader = WriteHeader{Address: addr, Path: CodePath, Version: ibs.Version()}
+	vw.WriteHeader = WriteHeader{Address: addr, Path: CodePath, Version: ibs.Version(), CodeReason: reason}
 	vw.Val = val
 	ibs.writes.SetCode(addr, vw)
 	traceWrite(ibs, vw)

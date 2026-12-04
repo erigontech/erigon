@@ -1,5 +1,9 @@
 # Erigon v3.10.0 — TBD
 
+### Added
+
+- execution, txpool: implement EIP-8298 at the Bogota devnet-2 spec level. `SETCODEFROM` lets an account adopt another account's deployed code. Block access lists record the adopted code hash (#26570).
+
 # Erigon v3.9.0 — TBD
 
 ### Breaking Changes
