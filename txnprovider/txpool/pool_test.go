@@ -3556,6 +3556,24 @@ func TestAddLocalTxnsKeepsEachReplacementOutcome(t *testing.T) {
 	}, reasons)
 }
 
+func TestAddLocalTxnsReportsDuplicateAfterGasLimitFalls(t *testing.T) {
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	txn := newTestSenderTxnSlot(t, sender, 0)
+	var txns TxnSlots
+	txns.Append(txn, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	change := newBlockChangeForAccounts(common.Hash{1}, 0, sender)
+	change.BlockGasLimit = txn.GetGas() - 1
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	txns.Txns[0] = newTestSenderTxnSlot(t, sender, 0)
+	reasons, err = pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.DuplicateHash}, reasons)
+}
+
 func TestAddLocalTxnsClearsPreviousDiscardReason(t *testing.T) {
 	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 	txn := newTestTxnSlot(0, 0, 1, 2, 100_000)
