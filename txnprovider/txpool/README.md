@@ -34,6 +34,10 @@ Then, if the transaction is assigned into the light green circle, we need to che
 
 At the end, if the new transaction is included into the dark green "pending" circle, a notification needs to be sent.
 
+The blob limit counts individual blobs across all sub-pools. An executable local or remote transaction can reclaim slots from other senders whose nonce chains are waiting for a lower execution or blob base fee. The pool must have room for the whole transaction after eviction. A same-nonce replacement reuses the slots held by the old transaction.
+
+For account nonces, the sender must be able to cover the cumulative cost through each blob transaction. If the sender's available balance falls below that amount, the pool releases the affected slots. A validated keyed frame uses its own nonce and still has to satisfy the delegated sender limit.
+
 We can express this function this way perhaps:
 ```
 transaction, pending_pool, queued_pool => pending_pool', queued_pool' bool

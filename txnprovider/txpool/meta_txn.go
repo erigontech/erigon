@@ -37,7 +37,7 @@ func blobFeeCap(slot *TxnSlot, capSoFar uint64) uint64 {
 
 func newMetaTxn(slot *TxnSlot, isLocal bool, timestamp uint64) *metaTxn {
 	mt := &metaTxn{TxnSlot: slot, keyedNonce: slot.hasKeyedNonce(), worstIndex: -1, bestIndex: -1, timestamp: timestamp}
-	mt.minBlobFeeCap = math.MaxUint64 // set in onSenderStateChange
+	mt.minBlobFeeCap = math.MaxUint64
 	if isLocal {
 		mt.subPool = IsLocal
 	}
@@ -46,9 +46,11 @@ func newMetaTxn(slot *TxnSlot, isLocal bool, timestamp uint64) *metaTxn {
 
 // metaTxn holds transaction and some metadata
 type metaTxn struct {
-	TxnSlot                   *TxnSlot
+	TxnSlot *TxnSlot
+	// These nonce-chain minimums are blob index keys. Change them through
+	// setChainFeeCaps once the transaction is indexed.
 	minFeeCap                 uint256.Int
-	minBlobFeeCap             uint64 // lowest blob fee cap up to this txn in its sender's nonce chain; set in onSenderStateChange
+	minBlobFeeCap             uint64
 	nonceDistance             uint64 // how far their nonces are from the state's nonce for the sender
 	cumulativeBalanceDistance uint64 // how far their cumulativeRequiredBalance are from the state's balance for the sender
 	minTip                    uint64

@@ -1609,7 +1609,7 @@ func TestFramePoolRemoteBlobPriceLimit(t *testing.T) {
 	require.Equal(t, PendingSubPool, pool.byHash[string(slot.IDHash[:])].currentSubPool)
 }
 
-func TestFramePoolSponsoredBlobFeeFalls(t *testing.T) {
+func TestFramePoolSponsoredBlobFeeChanges(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	pool.cfg.MinFeeCap = 10
 	backend := pool.ethBackend.(*frameValidationBackend)
@@ -1627,6 +1627,7 @@ func TestFramePoolSponsoredBlobFeeFalls(t *testing.T) {
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
 	require.Equal(t, BaseFeeSubPool, pool.byHash[string(slot.IDHash[:])].currentSubPool)
 
+	backend.onValidate = func() { requireBlobIndexes(t, pool) }
 	change = newBlockChangeForAccounts(common.Hash{2}, 0)
 	change.PendingBlockBaseFee, change.PendingBlobFeePerGas = 10, 1
 	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
@@ -1639,6 +1640,13 @@ func TestFramePoolSponsoredBlobFeeFalls(t *testing.T) {
 	var network bytes.Buffer
 	require.NoError(t, provided[0].(*types.FrameTxWrapper).MarshalBinaryWrapped(&network))
 	require.Equal(t, slot.Rlp, network.Bytes())
+
+	backend.err = context.DeadlineExceeded
+	change = newBlockChangeForAccounts(common.Hash{3}, 0)
+	change.PendingBlockBaseFee, change.PendingBlobFeePerGas = 10, 2
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	require.Zero(t, pool.byHash[string(slot.IDHash[:])].currentSubPool)
+	requireBlobIndexes(t, pool)
 }
 
 func TestFramePoolUnwindPooledBlobPreservesReservation(t *testing.T) {
