@@ -736,9 +736,7 @@ func copyNode(nd Node) Node {
 	case *FullNode:
 		c := *n
 		for i, child := range n.Children {
-			if child != nil {
-				c.Children[i] = copyNode(child)
-			}
+			c.Children[i] = copyNode(child)
 		}
 		return &c
 	case *AccountNode:

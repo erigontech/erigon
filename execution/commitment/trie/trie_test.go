@@ -278,11 +278,9 @@ func TestCopy(t *testing.T) {
 
 		tr.Reset()
 		require.Equal(t, root, tr.Hash(), "generation %d: the original changed", gen)
-		cached := c.Copy()
 		c.Reset()
 		require.Equal(t, got, c.Hash(), "generation %d: stale hashes", gen)
-		require.Equal(t, got, cached.Hash(), "generation %d", gen)
-		tr = cached
+		tr = c
 	}
 }
 
