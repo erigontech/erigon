@@ -351,7 +351,7 @@ func fToMdbx(ctx context.Context, logger log.Logger, to string) error {
 
 MainLoop:
 	for {
-		bucket := ""
+		bucket, dupSort := "", false
 		for { // header
 			if !fileScanner.Scan() {
 				break
@@ -365,6 +365,9 @@ MainLoop:
 			if ok && k == "database" {
 				bucket = v
 			}
+			if ok && k == "dupsort" {
+				dupSort = v == "1"
+			}
 		}
 		err = fileScanner.Err()
 		if err != nil {
@@ -372,6 +375,9 @@ MainLoop:
 		}
 		if bucket == "" {
 			panic("bucket not parse")
+		}
+		if dupSort != (dst.AllTables()[bucket].Flags&kv.DupSort != 0) {
+			return fmt.Errorf("table %s in the dump has other flags than in %s", bucket, to)
 		}
 
 		c, err := dstTx.RwCursor(bucket)
