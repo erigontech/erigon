@@ -17,6 +17,8 @@
 package stateless
 
 import (
+	"errors"
+	"math/rand/v2"
 	"slices"
 	"testing"
 
@@ -157,8 +159,9 @@ func writeSlot(t *testing.T, ws *witnessState, slot common.Hash, value uint64) {
 }
 
 // TestPendingRootStartsFromTheWitness: a slot one prefix writes and a later
-// one clears leaves the parent's root. Applied to the live trie at the first
-// prefix, it would need, to clear it, a node the witness holds by hash only.
+// one clears leaves the parent's root. Clearing it on the first prefix's trie
+// needs a node the witness holds by hash only, so pendingRoot starts again
+// from the witness.
 func TestPendingRootStartsFromTheWitness(t *testing.T) {
 	var a, b, x common.Hash
 	for i := 1; i < 256 && a == (common.Hash{}); i++ {
@@ -205,6 +208,121 @@ func TestPendingRootStartsFromTheWitness(t *testing.T) {
 	writeSlot(t, live, x, 0)
 	_, err = live.apply(live.t)
 	require.ErrorIs(t, err, ErrIncompleteWitness)
+}
+
+// TestPendingRootMatchesTheWitness: each prefix's root, put on the previous
+// prefix's trie, is the one the writes so far give the witness, missing nodes
+// and earlier failures included.
+func TestPendingRootMatchesTheWitness(t *testing.T) {
+	for seed := range uint64(300) {
+		rnd := rand.New(rand.NewPCG(seed, 0))
+		addrs := make([]common.Address, 12)
+		for i := range addrs {
+			addrs[i] = common.BytesToAddress(binaryLE(rnd.Uint64()))
+		}
+		pool := make([]common.Hash, 8)
+		for i := range pool {
+			pool[i] = common.BytesToHash(binaryLE(rnd.Uint64()))
+		}
+		existing := addrs[:8]
+		slots := map[common.Address][]common.Hash{}
+		for _, addr := range existing {
+			for _, i := range rnd.Perm(len(pool))[:rnd.IntN(4)] {
+				slots[addr] = append(slots[addr], pool[i])
+			}
+		}
+		tr := stateTrie(existing, slots)
+		pre := tr.Hash()
+		nodes, err := tr.RLPEncode()
+		require.NoError(t, err)
+		if seed%3 == 0 {
+			kept := nodes[:1:1]
+			for _, n := range nodes[1:] {
+				if rnd.IntN(6) != 0 {
+					kept = append(kept, n)
+				}
+			}
+			nodes = kept
+		}
+
+		ws, err := newWitnessState(nodes, nil, pre)
+		require.NoError(t, err)
+		var writes []func(*witnessState) error
+		// A deleted account gets a value again only through a creation: apply
+		// clears an account's storage only then.
+		deleted := map[common.Address]bool{}
+		for prefix := range 6 {
+			for range 1 + rnd.IntN(6) {
+				addr := accounts.InternAddress(addrs[rnd.IntN(len(addrs))])
+				acc, err := ws.ReadAccountData(addr)
+				if err != nil {
+					continue
+				}
+				var write func(*witnessState) error
+				switch r := rnd.IntN(8); {
+				case acc == nil && r < 4:
+					acc = eoa()
+					write = func(s *witnessState) error {
+						if err := s.CreateContract(addr); err != nil {
+							return err
+						}
+						return s.UpdateAccountData(addr, nil, acc)
+					}
+				case acc == nil:
+					if deleted[addr.Value()] {
+						continue
+					}
+					acc = eoa()
+					acc.Balance.SetUint64(1)
+					write = func(s *witnessState) error { return s.UpdateAccountData(addr, nil, acc) }
+				case r < 1:
+					deleted[addr.Value()] = true
+					write = func(s *witnessState) error { return s.DeleteAccount(addr, acc) }
+				case r < 4:
+					acc.Balance.SetUint64(rnd.Uint64())
+					write = func(s *witnessState) error { return s.UpdateAccountData(addr, nil, acc) }
+				default:
+					key := accounts.InternKey(pool[rnd.IntN(len(pool))])
+					if _, _, err := ws.ReadAccountStorage(addr, key); err != nil {
+						continue
+					}
+					var v uint256.Int
+					if rnd.IntN(3) != 0 {
+						v.SetUint64(1 + rnd.Uint64N(1000))
+					}
+					write = func(s *witnessState) error {
+						if err := s.UpdateAccountData(addr, nil, acc); err != nil {
+							return err
+						}
+						return s.WriteAccountStorage(addr, 0, key, uint256.Int{}, v)
+					}
+				}
+				require.NoError(t, write(ws))
+				writes = append(writes, write)
+			}
+			got, gotErr := ws.pendingRoot()
+			fresh, err := newWitnessState(nodes, nil, pre)
+			require.NoError(t, err)
+			for _, write := range writes {
+				require.NoError(t, write(fresh))
+			}
+			want, wantErr := fresh.apply(fresh.t)
+			require.Equal(t, wantErr != nil, gotErr != nil, "seed %d prefix %d: %v, %v", seed, prefix, gotErr, wantErr)
+			if wantErr != nil {
+				require.True(t, errors.Is(gotErr, ErrIncompleteWitness) && errors.Is(wantErr, ErrIncompleteWitness), "seed %d prefix %d: %v, %v", seed, prefix, gotErr, wantErr)
+				continue
+			}
+			require.Equal(t, want, got, "seed %d prefix %d", seed, prefix)
+		}
+	}
+}
+
+func binaryLE(v uint64) []byte {
+	b := make([]byte, 8)
+	for i := range b {
+		b[i] = byte(v >> (8 * i))
+	}
+	return b
 }
 
 // TestApplyInsertsBeforeDeleting: a slot deleted beside a sibling the

@@ -45,10 +45,27 @@ type witnessState struct {
 	t     *trie.Trie
 	codes map[common.Hash][]byte
 
+	// writes are the block's writes so far; since, those after the last
+	// pendingRoot, whose trie prefix holds the ones before.
+	*writes
+	since  *writes
+	prefix *trie.Trie
+}
+
+type writes struct {
 	accounts map[common.Address]*accounts.Account // nil for a deleted account
 	storage  map[common.Address]map[common.Hash]uint256.Int
 	created  map[common.Address]struct{}
 	deleted  map[common.Address]struct{}
+}
+
+func newWrites() *writes {
+	return &writes{
+		accounts: map[common.Address]*accounts.Account{},
+		storage:  map[common.Address]map[common.Hash]uint256.Int{},
+		created:  map[common.Address]struct{}{},
+		deleted:  map[common.Address]struct{}{},
+	}
 }
 
 var (
@@ -60,11 +77,9 @@ var (
 // nodes in any order and the bytecodes they reference.
 func newWitnessState(nodes, codes [][]byte, root common.Hash) (*witnessState, error) {
 	s := &witnessState{
-		codes:    make(map[common.Hash][]byte, len(codes)),
-		accounts: map[common.Address]*accounts.Account{},
-		storage:  map[common.Address]map[common.Hash]uint256.Int{},
-		created:  map[common.Address]struct{}{},
-		deleted:  map[common.Address]struct{}{},
+		codes:  make(map[common.Hash][]byte, len(codes)),
+		writes: newWrites(),
+		since:  newWrites(),
 	}
 	for _, code := range codes {
 		s.codes[crypto.Keccak256Hash(code)] = code
@@ -171,15 +186,19 @@ func (s *witnessState) TracePrefix() string   { return "" }
 func (s *witnessState) UpdateAccountData(address accounts.Address, _, account *accounts.Account) error {
 	acc := new(accounts.Account)
 	acc.Copy(account)
-	s.accounts[address.Value()] = acc
+	for _, w := range s.buffers() {
+		w.accounts[address.Value()] = acc
+	}
 	return nil
 }
 
 func (s *witnessState) DeleteAccount(address accounts.Address, _ *accounts.Account) error {
 	addr := address.Value()
-	s.accounts[addr] = nil
-	delete(s.storage, addr)
-	s.deleted[addr] = struct{}{}
+	for _, w := range s.buffers() {
+		w.accounts[addr] = nil
+		delete(w.storage, addr)
+		w.deleted[addr] = struct{}{}
+	}
 	return nil
 }
 
@@ -190,50 +209,72 @@ func (s *witnessState) UpdateAccountCode(_ accounts.Address, _ uint64, codeHash 
 
 func (s *witnessState) WriteAccountStorage(address accounts.Address, _ uint64, key accounts.StorageKey, _, value uint256.Int) error {
 	addr := address.Value()
-	if s.storage[addr] == nil {
-		s.storage[addr] = map[common.Hash]uint256.Int{}
+	for _, w := range s.buffers() {
+		if w.storage[addr] == nil {
+			w.storage[addr] = map[common.Hash]uint256.Int{}
+		}
+		w.storage[addr][key.Value()] = value
 	}
-	s.storage[addr][key.Value()] = value
 	return nil
 }
 
 func (s *witnessState) CreateContract(address accounts.Address) error {
 	addr := address.Value()
-	s.created[addr] = struct{}{}
-	delete(s.deleted, addr)
+	for _, w := range s.buffers() {
+		w.created[addr] = struct{}{}
+		delete(w.deleted, addr)
+	}
 	return nil
 }
 
+func (s *witnessState) buffers() [2]*writes { return [2]*writes{s.writes, s.since} }
+
 // pendingRoot returns the root the buffered writes give the witness's state,
-// leaving s as it is.
-func (s *witnessState) pendingRoot() (common.Hash, error) {
-	// The copy keeps the node hashes this caches: it rehashes only the paths
-	// the writes change.
+// leaving t as it is. It puts the writes since the previous call on that
+// call's trie, and starts again from the witness if they miss a node there: a
+// key inserted and deleted again can leave a branch whose remaining child is
+// known by hash only, where the witness has the node that branch replaced.
+func (s *witnessState) pendingRoot() (root common.Hash, err error) {
+	since := s.since
+	s.since = newWrites()
+	defer func() {
+		if err != nil {
+			// A failed apply leaves its trie part way.
+			s.prefix = nil
+		}
+	}()
+	if s.prefix != nil {
+		if root, err = since.apply(s.prefix); !errors.Is(err, ErrIncompleteWitness) {
+			return root, err
+		}
+	}
+	// The copy keeps the node hashes t caches: it rehashes only the paths the
+	// writes change.
 	s.t.Hash()
-	return s.apply(s.t.Copy())
+	s.prefix = s.t.Copy()
+	return s.apply(s.prefix)
 }
 
-// apply puts the buffered writes on t and returns its root, leaving the
-// buffers as they are. Deletions come after every insertion: one that
-// collapses a branch needs its remaining child, which an insertion into the
-// same branch may spare.
-func (s *witnessState) apply(t *trie.Trie) (common.Hash, error) {
-	for addr := range s.created {
+// apply puts the writes on t and returns its root, leaving w as it is.
+// Deletions come after every insertion: one that collapses a branch needs its
+// remaining child, which an insertion into the same branch may spare.
+func (w *writes) apply(t *trie.Trie) (common.Hash, error) {
+	for addr := range w.created {
 		addrHash := crypto.Keccak256Hash(addr[:])
 		t.DeleteSubtree(addrHash[:])
 	}
-	for addr, acc := range s.accounts {
+	for addr, acc := range w.accounts {
 		if acc == nil {
 			continue
 		}
-		if _, ok := s.created[addr]; ok {
+		if _, ok := w.created[addr]; ok {
 			acc = withRoot(acc, empty.RootHash)
 		}
 		addrHash := crypto.Keccak256Hash(addr[:])
 		t.UpdateAccount(addrHash[:], acc)
 	}
-	for addr, slots := range s.storage {
-		acc := s.accounts[addr]
+	for addr, slots := range w.storage {
+		acc := w.accounts[addr]
 		if acc == nil {
 			return common.Hash{}, fmt.Errorf("storage of %x written without its account", addr)
 		}
@@ -259,7 +300,7 @@ func (s *witnessState) apply(t *trie.Trie) (common.Hash, error) {
 		}
 		t.UpdateAccount(addrHash[:], withRoot(acc, root))
 	}
-	for addr, acc := range s.accounts {
+	for addr, acc := range w.accounts {
 		if acc == nil {
 			addrHash := crypto.Keccak256Hash(addr[:])
 			if err := deleteKey(t, addrHash[:], false); err != nil {
