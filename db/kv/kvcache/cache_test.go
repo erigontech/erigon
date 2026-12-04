@@ -741,6 +741,67 @@ func TestLatestBatchCacheCodeFollowsFinalAccountRecord(t *testing.T) {
 	}))
 }
 
+func TestLatestBatchViewPrefersNewerSnapshot(t *testing.T) {
+	ctx := t.Context()
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	addr := common.Address{19: 1}
+	address := gointerfaces.ConvertAddressToH160(addr)
+	record := func(nonce uint64, code []byte) []byte {
+		account := accounts.Account{Nonce: nonce, CodeHash: accounts.NewCode(code).Hash}
+		return accounts.SerialiseV3(&account)
+	}
+	commit := func(nonce uint64, code []byte) (version uint64) {
+		require.NoError(t, db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
+			d, err := execctx.NewSharedDomains(ctx, tx, log.New())
+			require.NoError(t, err)
+			defer d.Close()
+			require.NoError(t, d.DomainPut(kv.AccountsDomain, tx, addr[:], record(nonce, code), nonce, nil))
+			require.NoError(t, d.DomainPut(kv.CodeDomain, tx, addr[:], code, nonce, nil))
+			require.NoError(t, d.Flush(ctx, tx))
+			version, err = tx.ReadSequence(string(kv.PlainStateVersion))
+			return err
+		}))
+		return version
+	}
+	first, second := []byte{0x60, 1}, []byte{0x60, 2}
+	older := commit(1, first)
+	current := commit(2, second)
+	require.Greater(t, current, older)
+	committed, announced := record(2, second), record(3, second)
+	for _, tc := range []struct {
+		name             string
+		cache            *LatestBatchCache
+		wantBeforeCommit []byte
+	}{
+		{"pool", NewLatestBatchCache(), announced},
+		{"rpc", NewSnapshotBatchCache(), committed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(batchVersion uint64, update, want []byte) {
+				t.Helper()
+				tc.cache.OnNewBlock(&remoteproto.StateChangeBatch{StateVersionId: batchVersion, ChangeBatch: []*remoteproto.StateChange{{
+					Changes: []*remoteproto.AccountChange{{Address: address, Action: remoteproto.Action_UPSERT, Data: update}},
+				}}})
+				require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+					view, err := tc.cache.View(ctx, tx)
+					require.NoError(t, err)
+					account, err := view.Get(addr[:])
+					require.NoError(t, err)
+					require.Equal(t, want, account, "batch version %d", batchVersion)
+					code, err := view.GetCode(addr[:])
+					require.NoError(t, err)
+					require.Equal(t, second, code)
+					return nil
+				}))
+			}
+			check(older, record(1, first), committed)
+			check(current, announced, announced)
+			check(current+1, announced, tc.wantBeforeCommit)
+			check(0, announced, tc.wantBeforeCommit)
+		})
+	}
+}
+
 func TestCode(t *testing.T) {
 	require, ctx := require.New(t), t.Context()
 	c := New(DefaultCoherentConfig)

@@ -50,6 +50,7 @@ var (
 )
 
 // NewLatestBatchCache lets the pool use announced state before it commits.
+// A newer database snapshot supersedes the batch.
 func NewLatestBatchCache() *LatestBatchCache { return &LatestBatchCache{} }
 
 // NewSnapshotBatchCache serves RPC reads from a batch only when its state version
@@ -62,12 +63,15 @@ func (c *LatestBatchCache) View(_ context.Context, tx kv.TemporalTx) (CacheView,
 	batchVersion := c.version
 	c.mu.RUnlock()
 
-	if c.matchStateVersion && (view.accounts != nil || view.codeOnly != nil) {
+	if c.matchStateVersion && batchVersion == 0 {
+		return &LatestBatchView{tx: tx}, nil
+	}
+	if batchVersion != 0 && (view.accounts != nil || view.codeOnly != nil) {
 		version, err := tx.ReadSequence(string(kv.PlainStateVersion))
 		if err != nil {
 			return nil, err
 		}
-		if batchVersion == 0 || version != batchVersion {
+		if version > batchVersion || (c.matchStateVersion && version != batchVersion) {
 			view = LatestBatchView{tx: tx}
 		}
 	}
