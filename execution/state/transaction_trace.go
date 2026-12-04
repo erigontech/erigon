@@ -62,7 +62,7 @@ type NonceChange struct {
 // reused after body rollback.
 // It relies on EIP-8253 preventing creation over non-empty storage, so the first
 // journaled slot value is its transaction prestate: https://eips.ethereum.org/EIPS/eip-8253
-func (ctx *FrameContext) TransactionTrace(ibs *IntraBlockState) (*TransactionTrace, error) {
+func (ctx *FrameContext) TransactionTrace(ibs *TransactionState) (*TransactionTrace, error) {
 	if ctx.trace != nil {
 		return ctx.trace, nil
 	}

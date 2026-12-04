@@ -126,6 +126,7 @@ func (b *BeaconRpcP2P) decodeBlocks(ctx context.Context, responses []responseDat
 	for i, data := range responses {
 		responseChunk := cltypes.NewSignedBeaconBlock(b.beaconConfig, data.version)
 		if err := responseChunk.DecodeSSZ(data.raw, int(data.version)); err != nil {
+			b.BanPeerForInvalidData(ctx, pid)
 			return nil, err
 		}
 		if !b.beaconConfig.ForkSchemaMatchesSlot(responseChunk.Block.Slot, responseChunk.Version()) {
@@ -149,6 +150,7 @@ func (b *BeaconRpcP2P) sendBlobsSidecar(ctx context.Context, topic string, reqDa
 	for i, data := range responses {
 		responseChunk := &cltypes.BlobSidecar{}
 		if err := responseChunk.DecodeSSZ(data.raw, int(data.version)); err != nil {
+			b.BanPeerForInvalidData(ctx, pid)
 			return nil, pid, err
 		}
 		responsePacket[i] = responseChunk

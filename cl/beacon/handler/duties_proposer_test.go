@@ -147,7 +147,7 @@ func TestGetDutiesProposerHistoricalFuluAndGloasForkEpochUsesRecomputed(t *testi
 		return tx.Put(kv.EpochData, base_encoding.Encode64ToBytes4(slot), encoded.Bytes())
 	}))
 	validators := state_accessors.NewStaticValidatorTable()
-	archivedState.ValidatorSet().Range(func(index int, validator solid.Validator, _ int) bool {
+	archivedState.ValidatorSet().Range(func(index int, validator solid.ValidatorView, _ int) bool {
 		require.NoError(t, validators.AddValidator(validator, uint64(index), 0))
 		return true
 	})

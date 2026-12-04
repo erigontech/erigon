@@ -142,11 +142,32 @@ func TestStateOverridesBalanceDecoding(t *testing.T) {
 	require.Equal(t, maxU256, balance.Hex()[2:])
 }
 
-func newVersionedCallState(reader state.StateReader) *state.IntraBlockState {
+func newVersionedCallState(reader state.StateReader) *state.TransactionState {
 	ibs := state.New(reader)
 	ibs.SetNoConflictDetection()
 	ibs.SetTxContext(0, 0)
 	return ibs
+}
+
+// The overrides are finalized, so origins must be turned off only after them: then the origins of their reads reach the
+// version map; turned off before, applying the overrides fails.
+func TestStateOverridesPublishOriginsBeforeNoOrigins(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress(common.HexToAddress("0x1000000000000000000000000000000000000006"))
+	balance := hexutil.U256(*uint256.NewInt(7))
+	balancePtr := &balance
+	overrides := StateOverrides{addr: Account{Balance: &balancePtr}}
+	ibs := newVersionedCallState(storageReader{})
+	defer ibs.Close()
+	require.NoError(t, overrides.Override(ibs, vm.PrecompiledContracts{}, &chain.Rules{IsSpuriousDragon: true}))
+	ibs.SetNoOrigins()
+	_, published := ibs.VersionMap().LoadOriginAccount(addr)
+	require.True(t, published)
+
+	flagFirst := newVersionedCallState(storageReader{})
+	defer flagFirst.Close()
+	flagFirst.SetNoOrigins()
+	require.ErrorContains(t, overrides.Override(flagFirst, vm.PrecompiledContracts{}, &chain.Rules{IsSpuriousDragon: true}), "SetNoOrigins")
 }
 
 func TestStateOverridesOnTheVersionedPath(t *testing.T) {
@@ -331,5 +352,20 @@ func TestFinalizeCallTxKeepsARecreatedEmptyAccountDeleted(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, exists)
 		})
+	}
+}
+
+func TestFinalizeCallTxAggregatesEachLogOnce(t *testing.T) {
+	ibs := newVersionedCallState(state.NewNoopReader())
+	defer ibs.Close()
+	for txIndex := range 3 {
+		ibs.SetTxContext(0, txIndex)
+		ibs.AddLog(&types.Log{Address: common.Address{byte(txIndex + 1)}})
+		require.NoError(t, FinalizeCallTx(ibs, &chain.Rules{}))
+	}
+	logs := ibs.Logs()
+	require.Len(t, logs, 3)
+	for i, l := range logs {
+		require.Equal(t, common.Address{byte(i + 1)}, l.Address, "log %d", i)
 	}
 }

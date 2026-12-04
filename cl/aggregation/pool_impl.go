@@ -585,17 +585,19 @@ func (p *aggregationPoolImpl) maxCommitteeAggregates() int {
 	return 2 * int(p.beaconConfig.SlotsPerEpoch*p.beaconConfig.MaxCommitteesPerSlot) * maxDataPerCommittee
 }
 
-// slotIsStale reports whether gossip no longer accepts attestations for targetSlot. Before Deneb that is
-// after ATTESTATION_PROPAGATION_SLOT_RANGE slots. From Deneb (EIP-7045) it is once the epoch is older than the previous one.
+// slotIsStale applies the same expiry as gossip, including clock disparity.
 func (p *aggregationPoolImpl) slotIsStale(targetSlot uint64) bool {
-	curSlot := p.ethClock.GetCurrentSlot()
-	currentEpoch := p.ethClock.GetEpochAtSlot(curSlot)
-	if p.ethClock.StateVersionByEpoch(currentEpoch).AfterOrEqual(clparams.DenebVersion) {
-		return p.ethClock.GetEpochAtSlot(targetSlot)+1 < currentEpoch
-	}
-	if curSlot <= targetSlot {
-		// Avoid subtracting unsigned integers
+	now := p.ethClock.Now()
+	if !now.After(p.ethClock.GetSlotTime(0)) {
 		return false
 	}
-	return curSlot-targetSlot > p.netConfig.AttestationPropagationSlotRange
+	currentSlot := p.ethClock.GetSlotByTime(now)
+	if targetSlot >= currentSlot {
+		return false
+	}
+	endSlot := targetSlot + p.netConfig.AttestationPropagationSlotRange + 1
+	if p.beaconConfig.GetCurrentStateVersion(currentSlot / p.beaconConfig.SlotsPerEpoch).AfterOrEqual(clparams.DenebVersion) {
+		endSlot = (targetSlot/p.beaconConfig.SlotsPerEpoch + 2) * p.beaconConfig.SlotsPerEpoch
+	}
+	return now.Add(-time.Duration(p.netConfig.MaximumGossipClockDisparity)).After(p.ethClock.GetSlotTime(endSlot))
 }

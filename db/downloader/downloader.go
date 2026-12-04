@@ -1202,6 +1202,9 @@ func (d *Downloader) addTorrentForPreverifiedSnapshot(
 	if err != nil {
 		return
 	}
+	if d.peerManager != nil {
+		d.peerManager.addReachablePeers(t)
+	}
 	addedTorrent.Set(t)
 	return
 }
