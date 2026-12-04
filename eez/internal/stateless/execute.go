@@ -80,8 +80,9 @@ func WithTxStateRoots() Option {
 
 // WithPrefixRoots records, for each n of prefixes, the state root after the
 // block's initialization and its first n transactions, before finalization.
-// A root is hashed at those points only: the witness need not hold the nodes
-// a root after any other transaction reads.
+// Each is the root their writes give the witness's state, as a block of
+// those transactions alone would flush: it needs the nodes that block's root
+// needs, no other.
 func WithPrefixRoots(prefixes []int) Option {
 	return func(o *options) { o.prefixes = prefixes }
 }
@@ -124,6 +125,9 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 	ibs := state.New(ws)
 	defer ibs.Close()
 	txs := block.Transactions()
+	if o.txStateRoots && len(o.prefixes) > 0 {
+		return nil, errors.New("transaction and prefix state roots are exclusive")
+	}
 	at := make(map[int][]int, len(o.prefixes))
 	for i, n := range o.prefixes {
 		if n < 0 || n > len(txs) {
@@ -132,10 +136,18 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 		at[n] = append(at[n], i)
 	}
 	res := &Result{PrefixRoots: make([]common.Hash, len(o.prefixes))}
-	record := func(n int, root common.Hash) {
+	record := func(n int) error {
+		if len(at[n]) == 0 {
+			return nil
+		}
+		root, err := ws.pendingRoot(w.State, w.Codes, headers.parent.Root)
+		if err != nil {
+			return fmt.Errorf("block %d: prefix of %d: %w", block.NumberU64(), n, err)
+		}
 		for _, i := range at[n] {
 			res.PrefixRoots[i] = root
 		}
+		return nil
 	}
 
 	logger := log.Root()
@@ -150,12 +162,8 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 	if err := receipts.EndTx(ibs, chainRules, ws); err != nil {
 		return nil, fmt.Errorf("block %d: initialize: %w", block.NumberU64(), err)
 	}
-	if len(at[0]) > 0 {
-		root, err := ws.flush()
-		if err != nil {
-			return nil, err
-		}
-		record(0, root)
+	if err := record(0); err != nil {
+		return nil, err
 	}
 
 	gp := new(protocol.GasPool).AddGas(header.GasLimit).AddBlobGas(chainConfig.GetMaxBlobGasPerBlock(header.Time))
@@ -174,15 +182,15 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 			return nil, fmt.Errorf("block %d: transaction %d: %w", block.NumberU64(), i, err)
 		}
 		res.Receipts = append(res.Receipts, receipt)
-		if o.txStateRoots || len(at[i+1]) > 0 {
+		if o.txStateRoots {
 			root, err := ws.flush()
 			if err != nil {
 				return nil, err
 			}
-			if o.txStateRoots {
-				res.TxStateRoots = append(res.TxStateRoots, root)
-			}
-			record(i+1, root)
+			res.TxStateRoots = append(res.TxStateRoots, root)
+		}
+		if err := record(i + 1); err != nil {
+			return nil, err
 		}
 	}
 	// A BLOCKHASH the witness headers miss, which a caller frame absorbs, is

@@ -18,6 +18,7 @@ package stateless
 import (
 	"errors"
 	"fmt"
+	"maps"
 
 	"github.com/holiman/uint256"
 
@@ -203,6 +204,31 @@ func (s *witnessState) CreateContract(address accounts.Address) error {
 	s.created[addr] = struct{}{}
 	delete(s.deleted, addr)
 	return nil
+}
+
+// pendingRoot returns the root the buffered writes give the state of nodes,
+// codes and root, the witness s was built from, leaving s as it is: the root
+// a flush of the same writes on a fresh witness state returns.
+func (s *witnessState) pendingRoot(nodes, codes [][]byte, root common.Hash) (common.Hash, error) {
+	fresh, err := newWitnessState(nodes, codes, root)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	// flush sets the accounts' storage roots.
+	for addr, acc := range s.accounts {
+		if acc != nil {
+			c := new(accounts.Account)
+			c.Copy(acc)
+			acc = c
+		}
+		fresh.accounts[addr] = acc
+	}
+	for addr, slots := range s.storage {
+		fresh.storage[addr] = maps.Clone(slots)
+	}
+	maps.Copy(fresh.created, s.created)
+	maps.Copy(fresh.deleted, s.deleted)
+	return fresh.flush()
 }
 
 // flush applies the buffered writes to the trie and returns its root.
