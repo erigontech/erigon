@@ -162,10 +162,14 @@ func TestCallTracerBoundsRetainedBytes(t *testing.T) {
 	require.NoError(t, err)
 	input := make([]byte, 1<<20)
 	ct.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
-	for range maxCallTraceBytes/len(input) + 50 {
+	for range maxCallTraceBytes / len(input) {
 		ct.OnEnterV2(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, input, mdgas.MdGas{}, uint256.Int{}, nil)
 		ct.OnExitV2(1, nil, mdgas.MdGasUsage{}, nil, false)
 	}
+	require.Nil(t, ct.reason.Load(), "the limit is not passed yet")
+	ct.OnEnterV2(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, input, mdgas.MdGas{}, uint256.Int{}, nil)
+	require.Len(t, ct.callstack, 1, "the call that passes the limit keeps no frame")
+	ct.OnExitV2(1, nil, mdgas.MdGasUsage{}, nil, false)
 	require.NotNil(t, ct.reason.Load())
 	require.Equal(t, maxCallTraceBytes, ct.tracedBytes, "1 MiB inputs fill the limit exactly")
 	require.Len(t, ct.callstack[0].Calls, maxCallTraceBytes/len(input))
