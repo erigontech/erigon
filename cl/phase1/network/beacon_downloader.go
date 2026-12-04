@@ -33,6 +33,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/sentinel/peers"
 	"github.com/erigontech/erigon/common"
@@ -542,7 +543,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 						return block.Block.Slot > highestSlotProcessed && block.Version() >= clparams.GloasVersion
 					})
 					if !sawNewer && !needsLookahead && f.emptyRangeObserver != nil && f.requestBlocksByRangeToPeer != nil && peerId != "" {
-						if suffixStart, suffixCount, ok := f.overlapProbeRange(reqSlot, reqCount, highestSeen); ok {
+						if suffixStart, suffixCount, ok := f.staleProbeRange(reqSlot, reqCount, highestSeen); ok {
 							if !suffixRequested.CompareAndSwap(false, true) {
 								return
 							}
@@ -758,30 +759,45 @@ Process:
 	return false
 }
 
-func (f *ForwardBeaconDownloader) overlapProbeRange(reqSlot, reqCount, highestSeen uint64) (start, count uint64, ok bool) {
+// OverlapProbeRange returns the range strictly above highestSeen that an overlap-only reply leaves worth a
+// follow-up request, bounded by the original request and by currentSlot. It reports ok=false when the reply
+// covered nothing above the sample or no slot above it exists yet.
+func OverlapProbeRange(reqSlot, reqCount, highestSeen, currentSlot uint64) (start, count uint64, ok bool) {
 	end := lastSlotInRange(reqSlot, reqCount)
 	if reqCount == 0 || reqSlot > highestSeen || end <= highestSeen {
 		return 0, 0, false
 	}
 	start = highestSeen + 1
-	count = f.capAtCurrentSlot(start, end-highestSeen)
-	if count == 0 {
+	if start > currentSlot {
 		return 0, 0, false
 	}
-	return start, count, true
+	return start, min(reqCount-(start-reqSlot), currentSlot-start+1), true
+}
+
+// staleProbeRange returns the follow-up range past highestSeen when the clock is past the head tolerance, the
+// only window where an overlap-only reply can mark a stall. Without a clock sampler the caller keeps the probe.
+func (f *ForwardBeaconDownloader) staleProbeRange(reqSlot, reqCount, highestSeen uint64) (start, count uint64, ok bool) {
+	if f.currentSlot == nil {
+		return OverlapProbeRange(reqSlot, reqCount, highestSeen, math.MaxUint64)
+	}
+	currentSlot := f.currentSlot()
+	if forkchoice.HeadSlotReady(highestSeen, currentSlot) {
+		return 0, 0, false
+	}
+	return OverlapProbeRange(reqSlot, reqCount, highestSeen, currentSlot)
 }
 
 func (f *ForwardBeaconDownloader) probePeerSuffix(ctx context.Context, pid string, start, count uint64) []*cltypes.SignedBeaconBlock {
 	ctx, cancel := context.WithTimeout(ctx, forwardBeaconProbeTimeout)
 	defer cancel()
 	blocks, err := f.requestBlocksByRangeToPeer(ctx, pid, start, count)
-	if err != nil || len(blocks) == 0 && ctx.Err() != nil || !slotsIncreasingWithin(blocks, start, count) {
+	if err != nil || len(blocks) == 0 && ctx.Err() != nil || !SlotsIncreasingWithin(blocks, start, count) {
 		return nil
 	}
 	return blocks
 }
 
-func slotsIncreasingWithin(blocks []*cltypes.SignedBeaconBlock, from, count uint64) bool {
+func SlotsIncreasingWithin(blocks []*cltypes.SignedBeaconBlock, from, count uint64) bool {
 	for i, block := range blocks {
 		if block.Block.Slot < from || block.Block.Slot-from >= count || i > 0 && block.Block.Slot <= blocks[i-1].Block.Slot {
 			return false

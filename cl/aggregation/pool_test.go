@@ -299,6 +299,8 @@ func (t *PoolTestSuite) TestSlotIsStale() {
 	const curSlot = uint64(100)
 
 	t.mockEthClock.EXPECT().GetCurrentSlot().Return(curSlot).AnyTimes()
+	t.mockEthClock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 { return slot / 32 }).AnyTimes()
+	t.mockEthClock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(clparams.CapellaVersion).AnyTimes()
 	pool := &aggregationPoolImpl{ethClock: t.mockEthClock, netConfig: netConfig}
 
 	testcases := []struct {
@@ -316,6 +318,48 @@ func (t *PoolTestSuite) TestSlotIsStale() {
 	for _, tc := range testcases {
 		t.Run(tc.name, func() {
 			t.Equal(tc.expect, pool.slotIsStale(tc.targetSlot))
+		})
+	}
+}
+
+// From Deneb (EIP-7045) gossip accepts votes from the current and previous epoch, so the legacy pool keeps them
+// that long. Before Deneb it keeps the ATTESTATION_PROPAGATION_SLOT_RANGE slots. The fork of the current epoch decides.
+func (t *PoolTestSuite) TestDenebPoolKeepsPreviousEpochVoteBeyondPropagationRange() {
+	for _, tc := range []struct {
+		name       string
+		denebEpoch uint64
+		voteSlot   uint64
+		curSlot    uint64
+		kept       bool
+	}{
+		{name: "deneb previous epoch", voteSlot: 288, curSlot: 351, kept: true},
+		{name: "deneb two epochs old", voteSlot: 319, curSlot: 352},
+		{name: "capella vote in the first deneb epoch", denebEpoch: 10, voteSlot: 288, curSlot: 351, kept: true},
+		{name: "capella beyond the slot range", denebEpoch: 100, voteSlot: 288, curSlot: 321},
+	} {
+		t.Run(tc.name, func() {
+			clock := eth_clock.NewMockEthereumClock(t.ctrl)
+			clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 { return slot / 32 }).AnyTimes()
+			clock.EXPECT().StateVersionByEpoch(gomock.Any()).DoAndReturn(func(epoch uint64) clparams.StateVersion {
+				if epoch >= tc.denebEpoch {
+					return clparams.DenebVersion
+				}
+				return clparams.CapellaVersion
+			}).AnyTimes()
+			clock.EXPECT().GetCurrentSlot().Return(tc.curSlot).AnyTimes()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			pool := NewAggregationPool(ctx, t.mockBeaconConfig, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}, clock).(*aggregationPoolImpl)
+			att := att1_1.Copy()
+			att.Data.Slot = tc.voteSlot
+			root, err := att.Data.HashSSZ()
+			t.Require().NoError(err)
+			t.Require().NoError(pool.AddAttestation(att))
+			t.Require().NotNil(pool.GetAggregatationByRoot(root))
+
+			pool.pruneStale()
+
+			t.Equal(tc.kept, pool.GetAggregatationByRoot(root) != nil)
 		})
 	}
 }
