@@ -297,6 +297,16 @@ func TestCheckSizeOfCanonicalEncodings(t *testing.T) {
 	}
 }
 
+// TestCheckSizeRefusesZeroSizeTypes: elements of no size would let the walk
+// step through a slice without spending its limit.
+func TestCheckSizeRefusesZeroSizeTypes(t *testing.T) {
+	typ, err := abi.NewType("uint256[0][]", "", nil)
+	require.NoError(t, err)
+	args := abi.Arguments{{Type: typ}}
+	data := slices.Concat(common.LeftPadBytes([]byte{32}, 32), common.LeftPadBytes([]byte{2}, 32), make([]byte, 32))
+	require.ErrorIs(t, checkSize(args, data, len(data)), errZeroSize)
+}
+
 // aliasLast turns the one-element array whose offset, relative to base, is
 // at enc[head:] and whose tail ends enc into n elements, all offsets to that
 // element.

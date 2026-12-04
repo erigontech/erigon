@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/erigontech/erigon/execution/abi"
@@ -38,8 +39,12 @@ var ErrSelector = errors.New("unexpected selector")
 
 // DecodePostAndVerifyBatch decodes postAndVerifyBatch calldata.
 func DecodePostAndVerifyBatch(input []byte) (*ProofSystemBatch, error) {
+	return decodeBatch(input, unbounded)
+}
+
+func decodeBatch(input []byte, limit int) (*ProofSystemBatch, error) {
 	var b ProofSystemBatch
-	if err := decodeCall(postAndVerifyBatchMethod, input, &b); err != nil {
+	if err := decodeCall(postAndVerifyBatchMethod, input, &b, limit); err != nil {
 		return nil, err
 	}
 	if err := b.validate(); err != nil {
@@ -58,7 +63,7 @@ func EncodePostAndVerifyBatch(b *ProofSystemBatch) ([]byte, error) {
 
 // DecodeLoadExecutionTable decodes loadExecutionTable calldata.
 func DecodeLoadExecutionTable(input []byte) (*L2ExecutionTable, error) {
-	return decodeTable(loadExecutionTableMethod, input)
+	return decodeTable(loadExecutionTableMethod, input, unbounded)
 }
 
 // EncodeLoadExecutionTable returns the canonical loadExecutionTable calldata.
@@ -69,7 +74,7 @@ func EncodeLoadExecutionTable(t *L2ExecutionTable) ([]byte, error) {
 // DecodeExecuteIncomingCrossChainCall decodes executeIncomingCrossChainCall
 // calldata.
 func DecodeExecuteIncomingCrossChainCall(input []byte) (*L2ExecutionTable, error) {
-	return decodeTable(executeIncomingCrossChainCallMethod, input)
+	return decodeTable(executeIncomingCrossChainCallMethod, input, unbounded)
 }
 
 // EncodeExecuteIncomingCrossChainCall returns the canonical
@@ -85,33 +90,31 @@ var ErrNotCanonical = errors.New("not canonical")
 // DecodeCanonicalPostAndVerifyBatch decodes postAndVerifyBatch calldata that
 // is exactly the canonical encoding of its argument.
 func DecodeCanonicalPostAndVerifyBatch(input []byte) (*ProofSystemBatch, error) {
-	return decodeCanonical(postAndVerifyBatchMethod, input, DecodePostAndVerifyBatch, EncodePostAndVerifyBatch)
+	return decodeCanonical(postAndVerifyBatchMethod, input, decodeBatch, EncodePostAndVerifyBatch)
 }
 
 // DecodeCanonicalLoadExecutionTable decodes loadExecutionTable calldata that
 // is exactly the canonical encoding of its arguments.
 func DecodeCanonicalLoadExecutionTable(input []byte) (*L2ExecutionTable, error) {
-	return decodeCanonical(loadExecutionTableMethod, input, DecodeLoadExecutionTable, EncodeLoadExecutionTable)
+	return decodeCanonical(loadExecutionTableMethod, input, tableOf(loadExecutionTableMethod), EncodeLoadExecutionTable)
 }
 
 // DecodeCanonicalExecuteIncomingCrossChainCall decodes
 // executeIncomingCrossChainCall calldata that is exactly the canonical
 // encoding of its arguments.
 func DecodeCanonicalExecuteIncomingCrossChainCall(input []byte) (*L2ExecutionTable, error) {
-	return decodeCanonical(executeIncomingCrossChainCallMethod, input, DecodeExecuteIncomingCrossChainCall, EncodeExecuteIncomingCrossChainCall)
+	return decodeCanonical(executeIncomingCrossChainCallMethod, input, tableOf(executeIncomingCrossChainCallMethod), EncodeExecuteIncomingCrossChainCall)
 }
 
 // decodeCanonical decodes input if it re-encodes to itself. The canonical
 // encoding of its value is then input, so a larger value is refused before it
 // is decoded.
-func decodeCanonical[T any](m abi.Method, input []byte, decode func([]byte) (T, error), encode func(T) ([]byte, error)) (T, error) {
+func decodeCanonical[T any](m abi.Method, input []byte, decode func([]byte, int) (T, error), encode func(T) ([]byte, error)) (T, error) {
 	var zero T
-	if len(input) >= 4 && bytes.Equal(input[:4], m.ID) {
-		if err := checkSize(m.Inputs, input[4:], len(input)-4); err != nil {
-			return zero, fmt.Errorf("%s: %w: %w", m.Name, ErrNotCanonical, err)
-		}
+	v, err := decode(input, len(input)-4)
+	if errors.Is(err, errSizeLimit) {
+		return zero, fmt.Errorf("%w: %w", ErrNotCanonical, err)
 	}
-	v, err := decode(input)
 	if err != nil {
 		return zero, err
 	}
@@ -121,9 +124,13 @@ func decodeCanonical[T any](m abi.Method, input []byte, decode func([]byte) (T, 
 	return v, nil
 }
 
-func decodeTable(m abi.Method, input []byte) (*L2ExecutionTable, error) {
+func tableOf(m abi.Method) func([]byte, int) (*L2ExecutionTable, error) {
+	return func(input []byte, limit int) (*L2ExecutionTable, error) { return decodeTable(m, input, limit) }
+}
+
+func decodeTable(m abi.Method, input []byte, limit int) (*L2ExecutionTable, error) {
 	var t L2ExecutionTable
-	if err := decodeCall(m, input, &t); err != nil {
+	if err := decodeCall(m, input, &t, limit); err != nil {
 		return nil, err
 	}
 	if err := t.validate(); err != nil {
@@ -139,9 +146,19 @@ func encodeTable(m abi.Method, t *L2ExecutionTable) ([]byte, error) {
 	return encodeCall(m, t.Entries, t.StaticEntries)
 }
 
-func decodeCall(m abi.Method, input []byte, out any) error {
+// unbounded is the limit of a decoding that does not measure its input.
+const unbounded = math.MaxInt
+
+// decodeCall decodes input into out, refusing, before decoding, a value whose
+// canonical encoding is longer than limit.
+func decodeCall(m abi.Method, input []byte, out any, limit int) error {
 	if len(input) < 4 || !bytes.Equal(input[:4], m.ID) {
 		return fmt.Errorf("%s: %w", m.Name, ErrSelector)
+	}
+	if limit != unbounded {
+		if err := checkSize(m.Inputs, input[4:], limit); err != nil {
+			return fmt.Errorf("%s: %w", m.Name, err)
+		}
 	}
 	// Decoded byte strings alias the buffer they are decoded from.
 	values, err := m.Inputs.Unpack(bytes.Clone(input[4:]))

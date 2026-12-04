@@ -19,7 +19,6 @@ package protocol
 import (
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"slices"
 
 	"github.com/erigontech/erigon/execution/abi"
@@ -28,6 +27,8 @@ import (
 var (
 	errSizeLimit  = errors.New("decoded value exceeds the size limit")
 	errSizeBounds = errors.New("offset or length out of bounds")
+	// A zero-size type would let the walk step without spending the limit.
+	errZeroSize = errors.New("zero-size ABI type")
 )
 
 // checkSize fails if the value args.Unpack decodes from data has a canonical
@@ -80,7 +81,10 @@ func (s *sizer) array(out []byte, n int, elem *abi.Type) error {
 // the head's size: the value itself when t is static, an offset otherwise.
 func (s *sizer) field(out []byte, head int, t *abi.Type) (int, error) {
 	size := headSize(t)
-	if head+size > len(out) {
+	switch {
+	case size == 0:
+		return 0, errZeroSize
+	case head+size > len(out):
 		return 0, errSizeBounds
 	}
 	if err := s.take(size); err != nil {
@@ -123,14 +127,12 @@ func (s *sizer) tail(out []byte, at int, t *abi.Type) error {
 			return errSizeBounds
 		}
 		return s.array(out[off:], t.Size, t.Elem)
-	case abi.TupleTy:
-		off, err := abiWord(out, at)
-		if err != nil {
-			return err
-		}
-		return s.tuple(out[off:], t.TupleElems)
 	}
-	return fmt.Errorf("abi type %d is not dynamic", t.T)
+	off, err := abiWord(out, at)
+	if err != nil {
+		return err
+	}
+	return s.tuple(out[off:], t.TupleElems)
 }
 
 // abiWord reads the 32-byte word at out[at:] as an offset or a length, refusing
@@ -140,13 +142,8 @@ func abiWord(out []byte, at int) (int, error) {
 		return 0, errSizeBounds
 	}
 	w := out[at : at+32]
-	for _, b := range w[:24] {
-		if b != 0 {
-			return 0, errSizeBounds
-		}
-	}
 	v := binary.BigEndian.Uint64(w[24:])
-	if v > uint64(len(out)) {
+	if !isZero(w[:24]) || v > uint64(len(out)) {
 		return 0, errSizeBounds
 	}
 	return int(v), nil
