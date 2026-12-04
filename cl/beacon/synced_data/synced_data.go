@@ -201,7 +201,9 @@ func (s *SyncedDataManager) copyState(newState, dst *state.CachingBeaconState) (
 
 // ViewHeadState gives read-only access to the head state. fn must not keep the
 // state, or anything that points into its storage, after it returns: a later
-// publish may overwrite it in place.
+// publish may overwrite it in place. fn must not read fork-choice states: a
+// state read from disk takes this view again, and a nested read lock deadlocks
+// once a writer waits.
 func (s *SyncedDataManager) ViewHeadState(fn ViewHeadStateFn) error {
 	if !s.enabled || s.stateHead.Load() == nil {
 		return ErrNotSynced

@@ -117,10 +117,7 @@ func DoCall(
 		evm.SetPrecompiles(precompiles)
 	}
 
-	// The overrides above are finalized; the message is not.
-	ibs.SetNoOrigins()
-	gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
-	result, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
+	result, err := ApplyCallMessage(evm, msg, engine)
 	if err != nil {
 		return nil, err
 	}
@@ -130,6 +127,14 @@ func DoCall(
 		return nil, fmt.Errorf("execution aborted (timeout = %v)", callTimeout)
 	}
 	return result, nil
+}
+
+// ApplyCallMessage runs msg with refunds as a message whose writes are never finalized. It calls SetNoOrigins, so it must
+// run after any state the caller finalizes, such as the state overrides, and FinalizedWrites refuses the state after it.
+func ApplyCallMessage(evm *vm.EVM, msg protocol.Message, engine rules.EngineReader) (*evmtypes.ExecutionResult, error) {
+	evm.TransactionState().SetNoOrigins()
+	gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
+	return protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
 }
 
 func NewEVMBlockContextWithOverrides(ctx context.Context, engine rules.EngineReader, header *types.Header, tx kv.Getter,
@@ -194,7 +199,7 @@ type ReusableCaller struct {
 // Close returns the state built by the last DoCallWithNewGas to its pools.
 // r.evm is never cleared: the timeout watcher goroutine reads it and is never awaited.
 func (r *ReusableCaller) Close() {
-	if ibs := r.evm.IntraBlockState(); ibs != nil {
+	if ibs := r.evm.TransactionState(); ibs != nil {
 		state.ReleasePooled(ibs)
 	}
 }
@@ -203,7 +208,7 @@ func (r *ReusableCaller) Message() *types.Message { return r.message }
 
 // VersionedCallState puts a one-shot call on the versioned state path block execution
 // uses. Reset clears the flags, so a reused state calls this again.
-func VersionedCallState(ibs *state.IntraBlockState) {
+func VersionedCallState(ibs *state.TransactionState) {
 	VersionedBlockState(ibs)
 	ibs.SetNoConflictDetection()
 }
@@ -212,7 +217,7 @@ func VersionedCallState(ibs *state.IntraBlockState) {
 // a later tx may re-create an account an earlier one destroyed, so CreateAccount keeps
 // the read that carries the balance it was given in between. The caller establishes the
 // fresh version map (via New/NewPooled or Reset) before calling this.
-func VersionedBlockState(ibs *state.IntraBlockState) {
+func VersionedBlockState(ibs *state.TransactionState) {
 	ibs.SetTxContext(0, 0)
 }
 
@@ -223,8 +228,8 @@ func VersionedBlockState(ibs *state.IntraBlockState) {
 // The precompiles come with it because a MovePrecompileTo override changes them.
 // The state stays owned by the EVM, so Close must not run until the last probe: it
 // nils the journal Reset would then rewind.
-func (r *ReusableCaller) InitialState() (*state.IntraBlockState, vm.PrecompiledContracts, error) {
-	ibs := r.evm.IntraBlockState()
+func (r *ReusableCaller) InitialState() (*state.TransactionState, vm.PrecompiledContracts, error) {
+	ibs := r.evm.TransactionState()
 	if ibs == nil {
 		ibs = state.NewPooled(r.stateReader)
 	} else {
@@ -289,11 +294,7 @@ func (r *ReusableCaller) DoCallWithNewGas(
 		}
 	}()
 
-	// InitialState finalized the overrides; the message is not.
-	ibs.SetNoOrigins()
-	gp := new(protocol.GasPool).AddGas(r.message.Gas()).AddBlobGas(r.message.BlobGas())
-
-	result, err := protocol.ApplyMessage(r.evm, r.message, gp, true /* refunds */, false /* gasBailout */, engine)
+	result, err := ApplyCallMessage(r.evm, r.message, engine)
 	if err != nil {
 		return nil, err
 	}
