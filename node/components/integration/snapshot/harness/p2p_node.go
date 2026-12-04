@@ -19,6 +19,7 @@ package harness
 import (
 	"context"
 	"crypto/ecdsa"
+	g "github.com/anacrolix/generics"
 	"net"
 	"os"
 	"path/filepath"
@@ -116,6 +117,7 @@ type P2PNode struct {
 	mode      storageMode
 	swarmAuth bool
 	swarmSock *swarmauth.Socket
+	publicTCP *swarmauth.PublicTCP
 	closeOnce sync.Once
 }
 
@@ -571,7 +573,7 @@ func newP2PNodeAtWithSwarm(t *testing.T, baseDir string, logger log.Logger, mode
 		nil, // webseeds
 		"testnet",
 		false, // verify torrent data
-		downloadercfg.NewCfgOpts{},
+		downloadercfg.NewCfgOpts{SwarmAuth: g.Some(swarmAuth)},
 	)
 	require.NoError(t, err)
 	cfg.ClientConfig.NoDHT = true
@@ -580,10 +582,6 @@ func newP2PNodeAtWithSwarm(t *testing.T, baseDir string, logger log.Logger, mode
 	cfg.ClientConfig.ListenPort = 0
 	cfg.ClientConfig.MaxUnverifiedBytes = 16 << 20
 	if runtime.GOOS == "windows" {
-		cfg.ClientConfig.DisableUTP = true
-	}
-	if swarmAuth {
-		cfg.ClientConfig.DisableTCP = true
 		cfg.ClientConfig.DisableUTP = true
 	}
 

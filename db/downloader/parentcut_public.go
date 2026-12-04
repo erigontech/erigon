@@ -41,7 +41,7 @@ func NewPublicSet(parentManifest metainfo.Hash) *PublicSet {
 }
 
 // Add records files the parent's manifest lists.
-func (s *PublicSet) Add(hashes ...metainfo.Hash) {
+func (s *PublicSet) Add(hashes ...[20]byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, h := range hashes {

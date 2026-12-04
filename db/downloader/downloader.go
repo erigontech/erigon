@@ -115,6 +115,7 @@ type Downloader struct {
 	lock           sync.RWMutex
 	torrentClient  *torrent.Client
 	swarmSocket    SwarmSocket
+	publicSocket   SwarmSocket
 	torrentStorage storage.ClientImplCloser
 
 	// sweepOrphansEvery paces the running-node orphan sidecar sweep.
@@ -2474,6 +2475,11 @@ func (d *Downloader) lockingClose() {
 			d.log(log.LvlWarn, "Error closing the swarm socket", "err", err)
 		}
 	}
+	if d.publicSocket != nil {
+		if err := d.publicSocket.Close(); err != nil {
+			d.log(log.LvlWarn, "Error closing the public socket", "err", err)
+		}
+	}
 	if err := d.torrentStorage.Close(); err != nil {
 		d.log(log.LvlWarn, "Error closing torrent storage", "err", err)
 	}
@@ -2523,6 +2529,16 @@ type SwarmSocket interface {
 func (d *Downloader) AttachSwarmSocket(s SwarmSocket) {
 	d.lock.Lock()
 	d.swarmSocket = s
+	d.lock.Unlock()
+	d.torrentClient.AddDialer(s)
+	d.torrentClient.AddListener(s)
+}
+
+// AttachPublicSocket adds a socket for the torrents anyone may have, beside a
+// closed swarm's own.
+func (d *Downloader) AttachPublicSocket(s SwarmSocket) {
+	d.lock.Lock()
+	d.publicSocket = s
 	d.lock.Unlock()
 	d.torrentClient.AddDialer(s)
 	d.torrentClient.AddListener(s)
