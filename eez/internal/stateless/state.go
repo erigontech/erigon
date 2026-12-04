@@ -222,6 +222,9 @@ func (s *witnessState) CreateContract(address accounts.Address) error {
 	addr := address.Value()
 	for _, w := range s.buffers() {
 		w.created[addr] = struct{}{}
+		// Creation destroys the address's storage, earlier transactions'
+		// writes included.
+		delete(w.storage, addr)
 		delete(w.deleted, addr)
 	}
 	return nil

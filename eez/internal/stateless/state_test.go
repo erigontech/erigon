@@ -142,6 +142,30 @@ func TestDeleteNeedsSibling(t *testing.T) {
 	})
 }
 
+// TestCreationClearsStorage: a contract created where earlier transactions
+// wrote storage starts without it.
+func TestCreationClearsStorage(t *testing.T) {
+	tr := stateTrie([]common.Address{alice}, map[common.Address][]common.Hash{alice: {slot1}})
+	aliceHash := crypto.Keccak256Hash(alice[:])
+	ws, err := newWitnessState(proofNodes(t, tr, true, slotKey(alice, slot1), slotKey(alice, slot2)), nil, tr.Hash())
+	require.NoError(t, err)
+	writeSlot(t, ws, slot2, 7)
+	addr := accounts.InternAddress(alice)
+	require.NoError(t, ws.CreateContract(addr))
+	require.NoError(t, ws.UpdateAccountData(addr, nil, eoa()))
+	for _, slot := range []common.Hash{slot1, slot2} {
+		v, ok, err := ws.ReadAccountStorage(addr, accounts.InternKey(slot))
+		require.NoError(t, err)
+		require.False(t, ok)
+		require.True(t, v.IsZero())
+	}
+	want := trie.New(common.Hash{})
+	want.UpdateAccount(aliceHash[:], eoa())
+	root, err := ws.apply(ws.t)
+	require.NoError(t, err)
+	require.Equal(t, want.Hash(), root)
+}
+
 // nibbles returns the first two nibbles of slot's key in alice's storage trie.
 func nibbles(slot common.Hash) (byte, byte) {
 	h := crypto.Keccak256Hash(slot[:])
@@ -278,6 +302,14 @@ func TestPendingRootMatchesTheWitness(t *testing.T) {
 				case r < 1:
 					deleted[addr.Value()] = true
 					write = func(s *witnessState) error { return s.DeleteAccount(addr, acc) }
+				case r < 2:
+					acc.Nonce++
+					write = func(s *witnessState) error {
+						if err := s.CreateContract(addr); err != nil {
+							return err
+						}
+						return s.UpdateAccountData(addr, nil, acc)
+					}
 				case r < 4:
 					acc.Balance.SetUint64(rnd.Uint64())
 					write = func(s *witnessState) error { return s.UpdateAccountData(addr, nil, acc) }
