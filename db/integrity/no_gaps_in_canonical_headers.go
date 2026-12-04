@@ -147,8 +147,10 @@ func checkBodyTxns(tx kv.Tx, header *types.Header, base types.BaseTxnID, count u
 			missing = fmt.Errorf("txn %d not found, next stored key is %x: %d", next, k, blockNum)
 			return missing
 		}
-		if txn, err := types.DecodeTransaction(v); err != nil {
-			if failed = report(fmt.Errorf("txn %d not decodable: %d: %w", next, blockNum, err)); failed != nil {
+		txn, err := types.DecodeTransaction(v)
+		if err != nil {
+			failed = report(fmt.Errorf("txn %d not decodable: %d: %w", next, blockNum, err))
+			if failed != nil {
 				return failed
 			}
 		} else {
