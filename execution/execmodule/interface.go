@@ -143,11 +143,6 @@ type ExecutionModule interface {
 
 	// --- Chain validation -------------------------------------------------
 
-	// PurgeBadBlock removes a stored noncanonical block rejected before execution and leaves its ancestors intact.
-	// Call it only for an error in the block itself. A caller can supply the wrong expected blob hashes
-	// for a valid block.
-	PurgeBadBlock(ctx context.Context, hash common.Hash, number uint64) error
-
 	// ValidateChain validates the chain ending at block.
 	ValidateChain(ctx context.Context, block *types.Block) (ValidationResult, error)
 

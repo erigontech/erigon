@@ -1,6 +1,8 @@
 package state
 
 import (
+	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/erigontech/erigon/execution/tracing"
@@ -360,4 +362,101 @@ func TestResolveCodeTakesTheHashFromTheRead(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, code, got.Bytes)
 	require.Equal(t, hash, got.Hash)
+}
+
+func TestAdoptedCodeWriteOwnsReaderBytes(t *testing.T) {
+	source := accounts.InternAddress([20]byte{1})
+	adopter := accounts.InternAddress([20]byte{2})
+	want := accounts.NewCode([]byte{0x60, 0x2a, 0x00})
+	reader := &codeReader{addr: source, account: &accounts.Account{CodeHash: want.Hash}, code: bytes.Clone(want.Bytes)}
+	ibs := New(reader)
+	defer ibs.Close()
+	ibs.SetTxContext(1, 0)
+
+	code, err := ibs.ResolveCode(source, false)
+	require.NoError(t, err)
+	require.NoError(t, ibs.AdoptCode(adopter, code))
+	writes, err := ibs.FinalizedWrites(nil)
+	require.NoError(t, err)
+
+	clear(reader.code) // The reader can reuse these bytes once its transaction closes.
+	write, ok := writes.GetCode(adopter)
+	require.True(t, ok)
+	require.Equal(t, want, write.Val)
+}
+
+func TestRepeatedAdoptionSharesOneCopy(t *testing.T) {
+	first, second := accounts.NewCode([]byte{1}), accounts.NewCode([]byte{2})
+	adopter := accounts.InternAddress([20]byte{2})
+	other := accounts.InternAddress([20]byte{3})
+	ibs := New(NewNoopReader())
+	defer ibs.Close()
+	ibs.SetTxContext(1, 0)
+	adopt := func(addr accounts.Address, code accounts.Code) *byte {
+		t.Helper()
+		require.NoError(t, ibs.AdoptCode(addr, code))
+		stored, err := ibs.GetCode(addr)
+		require.NoError(t, err)
+		require.Equal(t, code.Bytes, stored)
+		return &stored[0]
+	}
+
+	firstCopy := adopt(adopter, first)
+	secondCopy := adopt(adopter, second)
+	require.Same(t, firstCopy, adopt(adopter, first))
+	sameCodeFromAnotherRead := accounts.NewCode(bytes.Clone(first.Bytes))
+	require.Same(t, firstCopy, adopt(other, sameCodeFromAnotherRead))
+
+	ibs.EndTransaction()
+	ibs.SetTxContext(1, 1)
+	nextCopy := adopt(other, second)
+	require.NotSame(t, secondCopy, nextCopy, "copies are scoped to one transaction")
+	ibs.Reset()
+	require.NotSame(t, nextCopy, adopt(other, second), "reset also drops the transaction's copies")
+}
+
+func TestAdoptionTracesPrecedingTransactionCode(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{1})
+	old, preceding := accounts.NewCode([]byte{1}), accounts.NewCode([]byte{2})
+	account := accounts.NewAccount()
+	account.CodeHash = old.Hash
+	reader := &codeReader{addr: addr, account: &account, code: old.Bytes}
+	vm := NewVersionMap(nil)
+	vm.WriteCode(addr, Version{TxIndex: 0}, preceding, true)
+	vm.WriteCodeHash(addr, Version{TxIndex: 0}, preceding.Hash, true)
+	ibs := NewWithVersionMap(reader, vm)
+	defer ibs.Close()
+	ibs.SetTxContext(1, 1)
+	var previous accounts.Code
+	ibs.SetHooks(&tracing.Hooks{OnCodeChangeV2: func(_ accounts.Address, hash accounts.CodeHash, code []byte, _ accounts.CodeHash, _ []byte, _ tracing.CodeChangeReason) {
+		previous = accounts.Code{Hash: hash, Bytes: code}
+	}})
+	require.NoError(t, ibs.AdoptCode(addr, accounts.NewCode([]byte{3})))
+	require.Equal(t, preceding, previous)
+}
+
+func TestRevertOfAdoptionBackToOriginalCode(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{1})
+	original, adopted := accounts.NewCode([]byte{1}), accounts.NewCode([]byte{2})
+	account := accounts.NewAccount()
+	account.CodeHash = original.Hash
+	ibs := NewWithVersionMap(&codeReader{addr: addr, account: &account, code: original.Bytes}, NewVersionMap(nil))
+	defer ibs.Close()
+	ibs.SetTxContext(1, 0)
+
+	require.NoError(t, ibs.AdoptCode(addr, adopted))
+	snapshot := ibs.PushSnapshot()
+	require.NoError(t, ibs.AdoptCode(addr, original))
+	_, written := ibs.writes.GetCode(addr)
+	require.False(t, written)
+	ibs.RevertToSnapshot(snapshot, errors.New("revert"))
+	ibs.PopSnapshot(snapshot)
+
+	hash, err := ibs.GetCodeHash(addr)
+	require.NoError(t, err)
+	require.Equal(t, adopted.Hash, hash)
+	write, written := ibs.writes.GetCode(addr)
+	require.True(t, written)
+	require.Equal(t, adopted, write.Val)
+	require.Equal(t, tracing.CodeChangeAdoption, write.CodeReason)
 }
