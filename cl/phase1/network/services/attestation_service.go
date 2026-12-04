@@ -65,8 +65,8 @@ func validationEpochRange(headState *state.CachingBeaconState, highestSeenSlot, 
 	return state.PreviousEpoch(headState), currEpoch
 }
 
-// inGossipSlotWindow applies the [IGNORE] slot window for beacon_aggregate_and_proof, matching beacon_attestation_{subnet_id},
-// with both ends widened by MAXIMUM_GOSSIP_CLOCK_DISPARITY. Before Deneb the slot must be within the last
+// inGossipSlotWindow applies the [IGNORE] slot window that beacon_attestation_{subnet_id} and beacon_aggregate_and_proof
+// share, with both ends widened by MAXIMUM_GOSSIP_CLOCK_DISPARITY. Before Deneb the slot must be within the last
 // ATTESTATION_PROPAGATION_SLOT_RANGE slots. From Deneb (EIP-7045) the slot must not be in the future and its epoch must
 // be the current or the previous one. The rule follows the fork of the current epoch, because the spec defines it
 // relative to the current time.
@@ -329,10 +329,8 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		data = att.Attestation.Data
 	}
 
-	// [IGNORE] attestation.data.slot is within the last ATTESTATION_PROPAGATION_SLOT_RANGE slots (within a MAXIMUM_GOSSIP_CLOCK_DISPARITY allowance) --
-	// i.e. attestation.data.slot + ATTESTATION_PROPAGATION_SLOT_RANGE >= current_slot >= attestation.data.slot (a client MAY queue future attestations for processing at the appropriate slot).
 	currentSlot := s.ethClock.GetCurrentSlot()
-	if currentSlot < slot || currentSlot > slot+s.netCfg.AttestationPropagationSlotRange {
+	if !inGossipSlotWindow(s.beaconCfg, s.netCfg, s.ethClock, slot) {
 		return fmt.Errorf("not in propagation range: %w", ErrIgnore)
 	}
 	// [REJECT] The attestation's epoch matches its target -- i.e. attestation.data.target.epoch == compute_epoch_at_slot(attestation.data.slot)

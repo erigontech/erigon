@@ -261,10 +261,6 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	slot := aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.Data.Slot
 	committeeIndex := aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.Data.CommitteeIndex
 
-	// Note: the original "future slot" check used HeadSlot() which can lag behind
-	// block production in solo-validator setups. The epoch check below (line ~218)
-	// and the finalized ancestor check (line ~234) provide sufficient validation.
-
 	epoch := slot / a.beaconCfg.SlotsPerEpoch
 	clversion := a.beaconCfg.GetCurrentStateVersion(epoch)
 	if aggregateAndProof.TopicForkDigest != nil {
@@ -303,6 +299,11 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		}
 		committeeIndex = uint64(indices[0])
 	}
+	// Checked after the stateless REJECTs above, which come first in the spec's order, and before the epoch range and
+	// the committee.
+	if !inGossipSlotWindow(a.beaconCfg, a.netCfg, a.ethClock, slot) {
+		return fmt.Errorf("%w: aggregate not in propagation range", ErrIgnore)
+	}
 
 	var (
 		aggregateRoot    common.Hash
@@ -312,10 +313,6 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	currentSlot := a.ethClock.GetCurrentSlot()
 	stallObserved := a.forkchoiceStore.StallObserved(currentSlot)
 	if stallObserved {
-		// [IGNORE] the aggregate's slot is within the propagation range, with MAXIMUM_GOSSIP_CLOCK_DISPARITY on both sides.
-		if !inGossipSlotWindow(a.beaconCfg, a.netCfg, a.ethClock, slot) {
-			return fmt.Errorf("%w: aggregate not in propagation range", ErrIgnore)
-		}
 		// An aggregate accepted while its slot is just ahead of the clock widens the epoch window by that slot, so its
 		// own epoch is not rejected by the wall-clock reading.
 		currentSlot = max(currentSlot, slot)
