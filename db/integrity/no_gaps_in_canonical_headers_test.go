@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -32,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
@@ -242,37 +244,64 @@ func moveTxnRow(tx kv.RwTx, from, to []byte) error {
 	return tx.Delete(kv.EthTx, from)
 }
 
+type reportLog struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (l *reportLog) Log(r *log.Record) error {
+	if r.Lvl == log.LvlError {
+		l.mu.Lock()
+		l.msgs = append(l.msgs, r.Msg)
+		l.mu.Unlock()
+	}
+	return nil
+}
+
+func (*reportLog) Enabled(context.Context, log.Lvl) bool { return true }
+
+func captureReports(t *testing.T) *reportLog {
+	t.Helper()
+	prev := log.Root().GetHandler()
+	l := &reportLog{}
+	log.Root().SetHandler(l)
+	t.Cleanup(func() { log.Root().SetHandler(prev) })
+	return l
+}
+
 func TestNoGapsInCanonicalHeadersReportsBlockProblems(t *testing.T) {
 	for name, tc := range map[string]struct {
-		damage   func(tx kv.RwTx, hashes []common.Hash, bases []types.BaseTxnID) error
-		failFast string
-		problems int
+		damage  func(tx kv.RwTx, hashes []common.Hash, bases []types.BaseTxnID) error
+		reports []string
 	}{
 		"missing row": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
 			return tx.Delete(kv.EthTx, hexutil.EncodeTs(bases[1].At(1)))
-		}, "txns 2..2 not found: 1", 1},
+		}, []string{"txns 2..2 not found: 1"}},
 		"row under the next id": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
 			return moveTxnRow(tx, hexutil.EncodeTs(bases[1].At(2)), hexutil.EncodeTs(bases[1].At(3)))
-		}, "txns 3..3 not found: 1", 1},
+		}, []string{"txns 3..3 not found: 1"}},
 		"surplus row under a longer key": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
 			return tx.Put(kv.EthTx, append(hexutil.EncodeTs(bases[1].At(1)), 0), []byte{1})
-		}, "txn key 000000000000000200 is not 8 bytes: 1", 1},
+		}, []string{"txn key 000000000000000200 is not 8 bytes: 1"}},
+		"surplus row under a longer key after the last txn": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
+			return tx.Put(kv.EthTx, append(hexutil.EncodeTs(bases[1].At(2)), 0), []byte{1})
+		}, []string{"txn key 000000000000000300 is not 8 bytes: 1"}},
 		"surplus row under a longer key, then a missing row": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
 			if err := tx.Put(kv.EthTx, append(hexutil.EncodeTs(bases[1].At(1)), 0), []byte{1}); err != nil {
 				return err
 			}
 			return tx.Delete(kv.EthTx, hexutil.EncodeTs(bases[1].At(2)))
-		}, "txn key 000000000000000200 is not 8 bytes: 1", 1},
+		}, []string{"txn key 000000000000000200 is not 8 bytes: 1"}},
 		"rows end inside the block": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
 			return tx.Delete(kv.EthTx, hexutil.EncodeTs(bases[2].At(2)))
-		}, "txns 8..8 not found: 2", 1},
+		}, []string{"txns 8..8 not found: 2"}},
 		"other txn in place": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
 			v, err := tx.GetOne(kv.EthTx, hexutil.EncodeTs(bases[2].At(0)))
 			if err != nil {
 				return err
 			}
 			return tx.Put(kv.EthTx, hexutil.EncodeTs(bases[1].At(0)), bytes.Clone(v))
-		}, "body txns do not match header TxHash: 1", 1},
+		}, []string{"body txns do not match header TxHash: 1"}},
 		"other txn in place and a short sender list": {func(tx kv.RwTx, hashes []common.Hash, bases []types.BaseTxnID) error {
 			v, err := tx.GetOne(kv.EthTx, hexutil.EncodeTs(bases[2].At(0)))
 			if err != nil {
@@ -282,28 +311,28 @@ func TestNoGapsInCanonicalHeadersReportsBlockProblems(t *testing.T) {
 				return err
 			}
 			return rawdb.WriteSenders(tx, hashes[1], 1, []common.Address{{1}, {2}})
-		}, "body txns do not match header TxHash: 1", 2},
+		}, []string{"body txns do not match header TxHash: 1", "senders do not match body txns: 1 (40 sender bytes, 3 txns)"}},
 		"txn count beyond the table": {func(tx kv.RwTx, hashes []common.Hash, bases []types.BaseTxnID) error {
 			return rawdb.WriteBodyForStorage(tx, hashes[2], 2, &types.BodyForStorage{BaseTxnID: bases[2], TxCount: math.MaxUint32})
-		}, "txns 9..10 not found: 2", 2},
+		}, []string{"txns 9..10 not found: 2", "senders do not match body txns: 2 (60 sender bytes"}},
 		"txn count 1": {func(tx kv.RwTx, hashes []common.Hash, bases []types.BaseTxnID) error {
 			return rawdb.WriteBodyForStorage(tx, hashes[2], 2, &types.BodyForStorage{BaseTxnID: bases[2], TxCount: 1})
-		}, "body txn count 1 is below the 2 system txns: 2", 1},
+		}, []string{"body txn count 1 is below the 2 system txns: 2"}},
 		"txn count 0": {func(tx kv.RwTx, hashes []common.Hash, bases []types.BaseTxnID) error {
 			return rawdb.WriteBodyForStorage(tx, hashes[2], 2, &types.BodyForStorage{BaseTxnID: bases[2]})
-		}, "body txn count 0 is below the 2 system txns: 2", 1},
+		}, []string{"body txn count 0 is below the 2 system txns: 2"}},
 		"short sender list": {func(tx kv.RwTx, hashes []common.Hash, _ []types.BaseTxnID) error {
 			return rawdb.WriteSenders(tx, hashes[2], 2, []common.Address{{1}})
-		}, "senders do not match body txns: 2 (20 sender bytes, 3 txns)", 1},
+		}, []string{"senders do not match body txns: 2 (20 sender bytes, 3 txns)"}},
 		"truncated sender row": {func(tx kv.RwTx, hashes []common.Hash, _ []types.BaseTxnID) error {
 			return tx.Put(kv.Senders, dbutils.BlockBodyKey(2, hashes[2]), make([]byte, 3*length.Addr+1))
-		}, "senders do not match body txns: 2 (61 sender bytes, 3 txns)", 1},
+		}, []string{"senders do not match body txns: 2 (61 sender bytes, 3 txns)"}},
 		"missing header": {func(tx kv.RwTx, hashes []common.Hash, _ []types.BaseTxnID) error {
 			return tx.Delete(kv.Headers, dbutils.HeaderKey(2, hashes[2]))
-		}, "header not found: 2", 1},
+		}, []string{"header not found: 2"}},
 		"missing body": {func(tx kv.RwTx, hashes []common.Hash, _ []types.BaseTxnID) error {
 			return tx.Delete(kv.BlockBody, dbutils.BlockBodyKey(2, hashes[2]))
-		}, "body not found: 2", 1},
+		}, []string{"body not found: 2"}},
 		"missing header, a missing row and a short sender list": {func(tx kv.RwTx, hashes []common.Hash, bases []types.BaseTxnID) error {
 			if err := tx.Delete(kv.Headers, dbutils.HeaderKey(2, hashes[2])); err != nil {
 				return err
@@ -312,7 +341,7 @@ func TestNoGapsInCanonicalHeadersReportsBlockProblems(t *testing.T) {
 				return err
 			}
 			return rawdb.WriteSenders(tx, hashes[2], 2, []common.Address{{1}})
-		}, "header not found: 2", 3},
+		}, []string{"header not found: 2", "txns 7..7 not found: 2", "senders do not match body txns: 2 (20 sender bytes, 3 txns)"}},
 		"malformed body tail and a short sender list": {func(tx kv.RwTx, hashes []common.Hash, bases []types.BaseTxnID) error {
 			body, err := rlp.EncodeToBytes([]any{uint64(bases[2]), uint32(5), []any{}, []byte{1}})
 			if err != nil {
@@ -325,51 +354,56 @@ func TestNoGapsInCanonicalHeadersReportsBlockProblems(t *testing.T) {
 				return err
 			}
 			return rawdb.WriteSenders(tx, hashes[2], 2, []common.Address{{1}})
-		}, "body not decodable: 2", 3},
+		}, []string{"body not decodable: 2", "txns 7..7 not found: 2", "senders do not match body txns: 2 (20 sender bytes, 3 txns)"}},
 		"body txn count 2 under a header with txns": {func(tx kv.RwTx, hashes []common.Hash, bases []types.BaseTxnID) error {
 			if err := rawdb.WriteBodyForStorage(tx, hashes[2], 2, &types.BodyForStorage{BaseTxnID: bases[2], TxCount: 2}); err != nil {
 				return err
 			}
 			return tx.Delete(kv.Senders, dbutils.BlockBodyKey(2, hashes[2]))
-		}, "body txns do not match header TxHash: 2", 1},
+		}, []string{"body txns do not match header TxHash: 2"}},
 		"undecodable header, then a short sender list in the next block": {func(tx kv.RwTx, hashes []common.Hash, _ []types.BaseTxnID) error {
 			if err := tx.Put(kv.Headers, dbutils.HeaderKey(1, hashes[1]), []byte{0xff}); err != nil {
 				return err
 			}
 			return rawdb.WriteSenders(tx, hashes[2], 2, []common.Address{{1}})
-		}, "header not decodable: 1", 2},
+		}, []string{"header not decodable: 1", "senders do not match body txns: 2 (20 sender bytes, 3 txns)"}},
 		"undecodable body, then a short sender list in the next block": {func(tx kv.RwTx, hashes []common.Hash, _ []types.BaseTxnID) error {
 			if err := tx.Put(kv.BlockBody, dbutils.BlockBodyKey(1, hashes[1]), []byte{0xff}); err != nil {
 				return err
 			}
 			return rawdb.WriteSenders(tx, hashes[2], 2, []common.Address{{1}})
-		}, "body not decodable: 1", 2},
+		}, []string{"body not decodable: 1", "senders do not match body txns: 2 (20 sender bytes, 3 txns)"}},
 		"undecodable txn": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
 			return tx.Put(kv.EthTx, hexutil.EncodeTs(bases[1].At(0)), []byte{0xff})
-		}, "txn 1 not decodable: 1", 1},
+		}, []string{"txn 1 not decodable: 1"}},
 		"undecodable txn and a missing row": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
 			if err := tx.Put(kv.EthTx, hexutil.EncodeTs(bases[1].At(0)), []byte{0xff}); err != nil {
 				return err
 			}
 			return tx.Delete(kv.EthTx, hexutil.EncodeTs(bases[1].At(2)))
-		}, "txn 1 not decodable: 1", 1},
+		}, []string{"txn 1 not decodable: 1"}},
 		"missing row, then an undecodable txn": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
 			if err := tx.Delete(kv.EthTx, hexutil.EncodeTs(bases[1].At(1))); err != nil {
 				return err
 			}
 			return tx.Put(kv.EthTx, hexutil.EncodeTs(bases[1].At(2)), []byte{0xff})
-		}, "txns 2..2 not found: 1", 1},
+		}, []string{"txns 2..2 not found: 1"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			db, hashes, bases := storeNoGapsChain(t, 3, 3, legacyTxn, false)
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error { return tc.damage(tx, hashes, bases) }))
 
 			err := NoGapsInCanonicalHeaders(t.Context(), db, dbCanonicalBlocks{}, true)
-			require.ErrorContains(t, err, tc.failFast)
+			require.ErrorContains(t, err, tc.reports[0])
 
+			reported := captureReports(t)
 			err = NoGapsInCanonicalHeaders(t.Context(), db, dbCanonicalBlocks{}, false)
 			require.ErrorIs(t, err, ErrIntegrity)
-			require.ErrorContains(t, err, fmt.Sprintf("found %d problem(s)", tc.problems))
+			require.ErrorContains(t, err, fmt.Sprintf("found %d problem(s)", len(tc.reports)))
+			require.Len(t, reported.msgs, len(tc.reports))
+			for i, want := range tc.reports {
+				require.Contains(t, reported.msgs[i], want)
+			}
 		})
 	}
 }

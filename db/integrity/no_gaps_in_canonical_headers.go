@@ -155,10 +155,8 @@ func checkBodyTxns(tx kv.Tx, header *types.Header, base types.BaseTxnID, count u
 			return fmt.Errorf("read txns %d: %w", blockNum, err)
 		}
 		defer rows.Close()
-		for next := first; next < end; next++ {
-			if !rows.HasNext() {
-				return report(fmt.Errorf("txns %d..%d not found: %d", next, end-1, blockNum))
-			}
+		next := first
+		for rows.HasNext() {
 			k, v, err := rows.Next()
 			if err != nil {
 				return fmt.Errorf("read txns %d: %w", blockNum, err)
@@ -174,6 +172,10 @@ func checkBodyTxns(tx kv.Tx, header *types.Header, base types.BaseTxnID, count u
 				return report(fmt.Errorf("txn %d not decodable: %d: %w", next, blockNum, err))
 			}
 			txns = append(txns, txn)
+			next++
+		}
+		if next != end {
+			return report(fmt.Errorf("txns %d..%d not found: %d", next, end-1, blockNum))
 		}
 	}
 	if header != nil && types.DeriveSha(txns) != header.TxHash {
