@@ -158,30 +158,39 @@ func TestQuorumAssembles(t *testing.T) {
 func TestQuorumThreshold(t *testing.T) {
 	a, b := newAttester(t, 0xa, 0, nil), newAttester(t, 0xb, 0, nil)
 	bad := newAttester(t, 0xc, 0, status.Error(codes.InvalidArgument, "window refused"))
-	atts, err := (&Quorum{Members: members(a, b, bad), Register: registered(2, a, b, bad), Grace: time.Millisecond}).
-		ProveBy(t.Context(), quorumWindow(t, a.ps, b.ps, bad.ps), time.Now().Add(5*time.Second), 0)
-	require.NoError(t, err)
-	require.Equal(t, []common.Address{a.ps, b.ps}, proofSystemsOf(atts))
-
-	a = newAttester(t, 0xa, 0, nil)
-	unkeyed, rotated, unsigned := newAttester(t, 0xd, 0, nil), newAttester(t, 0xe, 0, nil), newAttester(t, 0xf, 0, nil)
-	reg := registered(2, a, rotated, unsigned)
+	unsigned := newAttester(t, 0xf, 0, nil)
+	reg := registered(2, a, b, bad, unsigned)
 	register := func(ctx context.Context) (l1.Registration, error) {
 		r, err := reg(ctx)
-		r.Keys[rotated.ps] = l1.Key{VKey: rotated.vkey, Signer: common.Address{0xff}}
 		r.Keys[unsigned.ps] = l1.Key{VKey: unsigned.vkey}
 		return r, err
 	}
 	var lines bytes.Buffer
 	logger := log.New()
 	logger.SetHandler(log.StreamHandler(&lines, log.TerminalFormatNoColor()))
-	_, err = (&Quorum{Members: members(a, unkeyed, rotated, unsigned), Register: register, Logger: logger}).
-		ProveBy(t.Context(), quorumWindow(t, a.ps, unkeyed.ps, rotated.ps, unsigned.ps), time.Now().Add(5*time.Second), 0)
+	atts, err := (&Quorum{Members: members(a, b, bad, unsigned), Register: register, Grace: time.Millisecond, Logger: logger}).
+		ProveBy(t.Context(), quorumWindow(t, a.ps, b.ps, bad.ps, unsigned.ps), time.Now().Add(5*time.Second), 0)
+	require.NoError(t, err)
+	require.Equal(t, []common.Address{a.ps, b.ps}, proofSystemsOf(atts))
+	require.Regexp(t, `WARN.*event=eez.composer.attestation.member_skipped proofSystem=`+unsigned.ps.Hex()+` .*reason="its proof system names no signer`, lines.String())
+	calls, _ := unsigned.p.last()
+	require.Zero(t, calls, "not asked")
+
+	a = newAttester(t, 0xa, 0, nil)
+	unkeyed, rotated := newAttester(t, 0xd, 0, nil), newAttester(t, 0xe, 0, nil)
+	reg = registered(2, a, rotated)
+	register = func(ctx context.Context) (l1.Registration, error) {
+		r, err := reg(ctx)
+		r.Keys[rotated.ps] = l1.Key{VKey: rotated.vkey, Signer: common.Address{0xff}}
+		return r, err
+	}
+	lines.Reset()
+	_, err = (&Quorum{Members: members(a, unkeyed, rotated), Register: register, Logger: logger}).
+		ProveBy(t.Context(), quorumWindow(t, a.ps, unkeyed.ps, rotated.ps), time.Now().Add(5*time.Second), 0)
 	require.ErrorIs(t, err, ErrQuorumUnreachable)
 	require.Regexp(t, `WARN.*event=eez.composer.attestation.member_skipped proofSystem=`+unkeyed.ps.Hex()+` .*reason="its proof system is not registered`, lines.String())
 	require.Regexp(t, `WARN.*event=eez.composer.attestation.member_skipped proofSystem=`+rotated.ps.Hex()+` .*reason="its proof system accepts another signer`, lines.String())
-	require.Regexp(t, `WARN.*event=eez.composer.attestation.member_skipped proofSystem=`+unsigned.ps.Hex()+` .*reason="its proof system names no signer`, lines.String())
-	for _, x := range []*attester{a, unkeyed, rotated, unsigned} {
+	for _, x := range []*attester{a, unkeyed, rotated} {
 		calls, _ := x.p.last()
 		require.Zero(t, calls, "nobody asked")
 	}
