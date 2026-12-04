@@ -1499,14 +1499,7 @@ func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, view *admission
 	return txpoolcfg.Success, nil
 }
 
-// validateBlobTxnAndSidecar runs both blob checks, for callers that already hold p.lock.
-func (p *TxPool) validateBlobTxnAndSidecar(txn *TxnSlot, isLocal bool, cells blobCells) txpoolcfg.DiscardReason {
-	if reason := p.validateBlobTxn(txn, isLocal, &admissionView{}); reason != txpoolcfg.Success {
-		return reason
-	}
-	return p.validateBlobSidecar(txn, cells)
-}
-
+// validateBlobTxn reads pooled transactions to check blob limits, so the caller must hold p.lock.
 func (p *TxPool) validateBlobTxn(txn *TxnSlot, isLocal bool, view *admissionView) txpoolcfg.DiscardReason {
 	if !p.isCancun() {
 		return txpoolcfg.TypeNotActivated
@@ -1824,7 +1817,7 @@ type txnAdmission struct {
 	frame                frameValidationResult
 	sender               common.Address
 	reason               txpoolcfg.DiscardReason
-	fixedReason          txpoolcfg.DiscardReason // sidecar failure or skipped proof check kept across retries
+	fixedReason          txpoolcfg.DiscardReason // sidecar failure or SkippedAfterKZGFailure, preserved across retries
 	local                bool
 	needsPreparation     bool // SetCode signer recovery or type-3 sidecar verification is still pending
 	canReuseSidecarCheck bool
@@ -1833,7 +1826,7 @@ type txnAdmission struct {
 type admissionBatch struct {
 	txns                 []txnAdmission
 	hasFrames            bool
-	needsInitialPrecheck bool // set at construction if any input needs the initial locked precheck
+	needsInitialPrecheck bool // stays fixed as individual inputs clear needsPreparation
 	cellsByHash          blobCells
 }
 
@@ -1876,9 +1869,9 @@ func (batch *admissionBatch) reasons() []txpoolcfg.DiscardReason {
 }
 
 // prepareTxns prechecks SetCode and type-3 blob inputs under the pool lock and
-// prepares the eligible inputs outside it. Admission keeps proof failures and
-// rechecks state-dependent decisions against a fresh view before applying
-// sender penalties and inserting transactions.
+// prepares the eligible inputs outside it. Admission keeps sidecar rejections
+// and skips caused by a peer's bad proof. It rechecks state-dependent decisions
+// against a fresh view before applying sender penalties and inserting transactions.
 func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remoteSource) (admissionBatch, error) {
 	if err := txns.Valid(); err != nil {
 		return admissionBatch{}, err
@@ -1910,7 +1903,9 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 	if err != nil {
 		return admissionBatch{}, err
 	}
-	p.prepareCandidates(&batch)
+	if err := p.prepareCandidates(ctx, &batch); err != nil {
+		return admissionBatch{}, err
+	}
 	return batch, nil
 }
 
@@ -1959,7 +1954,7 @@ func (p *TxPool) precheckBlobNonceGap(a *txnAdmission, batch *admissionBatch, vi
 // SetCode signer recovery and type-3 sidecar verification run outside the pool
 // lock at most once per input. With a stable state view, each preparation retry
 // finishes or skips that work for at least one more input.
-func (p *TxPool) prepareCandidates(batch *admissionBatch) {
+func (p *TxPool) prepareCandidates(ctx context.Context, batch *admissionBatch) error {
 	var offenders kzgOffenders
 	for i := range batch.txns {
 		a := &batch.txns[i]
@@ -1968,12 +1963,15 @@ func (p *TxPool) prepareCandidates(batch *admissionBatch) {
 			// reasons against the fresh view it opens after preparation.
 			a.reason = a.fixedReason
 		} else if a.reason == txpoolcfg.NotSet {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			a.needsPreparation = false
 			switch {
-			case a.txn.TxType() == SetCodeTxnType:
-				p.recoverAuthorizations(a.txn)
 			case !a.local && offenders.skip(a.source):
 				a.reason = txpoolcfg.SkippedAfterKZGFailure
+			case a.txn.TxType() == SetCodeTxnType:
+				p.recoverAuthorizations(a.txn)
 			default:
 				if reason := p.validateBlobSidecar(a.txn, batch.cellsByHash); reason != txpoolcfg.Success {
 					a.reason = reason
@@ -1985,6 +1983,7 @@ func (p *TxPool) prepareCandidates(batch *admissionBatch) {
 			offenders.add(a.source)
 		}
 	}
+	return ctx.Err()
 }
 
 // After a remote proof failure, skip later inputs from the same peer that still need validation.
@@ -2260,7 +2259,9 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 		})
 		switch {
 		case errors.Is(err, errPreparationRequired):
-			p.prepareCandidates(&batch)
+			if err := p.prepareCandidates(ctx, &batch); err != nil {
+				return nil, err
+			}
 		case errors.Is(err, errFrameStateChanged):
 			if err := ctx.Err(); err != nil {
 				return nil, err

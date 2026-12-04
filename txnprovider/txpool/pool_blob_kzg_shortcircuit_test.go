@@ -334,7 +334,26 @@ func TestBlobProofFailureAndPeerSkipSurvivePreparationRetry(t *testing.T) {
 	require.NotContains(t, pool.byHash, string(skipped.IDHash[:]))
 }
 
-func TestDeferredBlobProofFailureSkipsSenderPenalty(t *testing.T) {
+func TestDeferredBlobProofFailureSkipsSetCodeRecovery(t *testing.T) {
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, testforks.Forks["Prague"])
+	bad := makeBlobSlot(1, true)
+	setCode := remoteSetCodeTxn(t, 0, 1)
+	// Let both inputs reach preparation together on the retry.
+	bad.Txn.(*types.BlobTx).GasLimit = setCode.GetGas()
+	raiseGasLimitAtAdmission(pool, setCode.GetGas())
+
+	var txns TxnSlots
+	txns.Append(&bad, sender[:], false)
+	txns.Append(setCode, sender[:], false)
+	pool.AddRemoteTxns(ctx, txns, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure}, reasons)
+	require.Nil(t, setCode.AuthAndNonces, "a skipped input must not run signer recovery")
+}
+
+func blobPoolWithSenderOverAccountSlots(t *testing.T) (*TxPool, common.Address, *TxnSlot) {
+	t.Helper()
 	ctx := t.Context()
 	pool := seedBlobKZGTestPool(t, ctx)
 	require.NoError(t, pool.start(ctx))
@@ -343,7 +362,12 @@ func TestDeferredBlobProofFailureSkipsSenderPenalty(t *testing.T) {
 	highest := newTestSenderTxnSlot(t, sender, 1)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success},
 		submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 0), highest))
+	return pool, sender, highest
+}
 
+func TestDeferredBlobProofFailureSkipsSenderPenalty(t *testing.T) {
+	ctx := t.Context()
+	pool, sender, highest := blobPoolWithSenderOverAccountSlots(t)
 	bad, later := makeBlobSlot(0x61, true), makeBlobSlot(0x62, false)
 	// Both blobs exceed the initial block gas limit. Once it rises, the first
 	// needs proof verification and the second sender is already over its slot limit.
@@ -362,14 +386,7 @@ func TestDeferredBlobProofFailureSkipsSenderPenalty(t *testing.T) {
 
 func TestSkippedSenderPenaltyDoesNotMakeLaterBlobEligible(t *testing.T) {
 	ctx := t.Context()
-	pool := seedBlobKZGTestPool(t, ctx)
-	require.NoError(t, pool.start(ctx))
-	pool.cfg.AccountSlots = 1
-	sender := common.Address{2}
-	highest := newTestSenderTxnSlot(t, sender, 1)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success},
-		submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 0), highest))
-
+	pool, sender, highest := blobPoolWithSenderOverAccountSlots(t)
 	first, skipped, last := makeBlobSlot(1, true), makeBlobSlot(2, false), makeBlobSlot(3, true)
 	otherSender := common.Address{1}
 	var firstPeer, secondPeer TxnSlots

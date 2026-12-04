@@ -4065,6 +4065,29 @@ func TestDeferredSetCodeInputsSharePreparationRetry(t *testing.T) {
 	require.Equal(t, 1, retries.reads, "both inputs should share one preparation retry")
 }
 
+func TestCancellationStopsPreparationBetweenInputs(t *testing.T) {
+	for _, phase := range []string{"initial preparation", "preparation retry"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			first, next := remoteSetCodeTxn(t, 0, 1), remoteSetCodeTxn(t, 1, 1)
+			if phase == "preparation retry" {
+				raiseGasLimitAtAdmission(pool, first.GetGas())
+			}
+			first.Txn = &authorizationReadProbe{Transaction: first.Txn, pool: pool, onUnlocked: cancel}
+
+			var txns TxnSlots
+			txns.Append(first, sender[:], true)
+			txns.Append(next, sender[:], true)
+			_, err := pool.AddLocalTxns(ctx, txns)
+			require.ErrorIs(t, err, context.Canceled)
+			require.NotNil(t, first.AuthAndNonces, "cancellation must happen during the first recovery")
+			require.Nil(t, next.AuthAndNonces, "the next recovery must not start after cancellation")
+		})
+	}
+}
+
 func TestDeferredSetCodeSharesRetryAcrossSenderPenalties(t *testing.T) {
 	ctx, pool, _, _ := newTestPool(t)
 	senders := []common.Address{{1}, {2}, {3}, {4}}
@@ -4265,7 +4288,7 @@ func TestPartialAdmissionRetriesWhenBlobNoLongerNeedsPreparation(t *testing.T) {
 	require.Equal(t, txpoolcfg.NonceTooDistant, batch.txns[0].reason)
 	require.ErrorIs(t, err, errPreparationRequired, "the last input still needs a full validation pass")
 
-	pool.prepareCandidates(&batch)
+	require.NoError(t, pool.prepareCandidates(ctx, &batch))
 	require.NoError(t, pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
 		return pool.validateTxns(&batch, view)
 	}))

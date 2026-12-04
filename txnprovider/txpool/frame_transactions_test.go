@@ -1419,7 +1419,7 @@ func TestFrameSidecarVerificationAcrossPreparationRetry(t *testing.T) {
 			verifiedCells := batch.cellsByHash[hash]
 			require.NotNil(t, verifiedCells)
 
-			pool.prepareCandidates(&batch)
+			require.NoError(t, pool.prepareCandidates(ctx, &batch))
 			if tc.newHead {
 				require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
 				require.ErrorIs(t, validate(), errFrameStateChanged)
@@ -1429,9 +1429,7 @@ func TestFrameSidecarVerificationAcrossPreparationRetry(t *testing.T) {
 			require.NoError(t, validate())
 			require.Equal(t, tc.wantFrame, batch.txns[0].reason)
 			require.Equal(t, tc.wantBodyOnly, batch.txns[2].reason)
-			if batch.cellsByHash[hash] != verifiedCells {
-				t.Fatal("the admission retry recomputed the frame's blob cells")
-			}
+			require.Same(t, verifiedCells, batch.cellsByHash[hash], "the admission retry recomputed the frame's blob cells")
 		})
 	}
 }

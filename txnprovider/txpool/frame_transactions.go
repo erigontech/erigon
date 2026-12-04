@@ -136,7 +136,10 @@ func (p *TxPool) restoreFramesLocked(blockNum uint64, txns TxnSlots) (parked []*
 		txn.SenderID, txn.Traced = p.senders.getOrCreateID(sender, p.logger)
 		reason := p.validateFrame(txn, isLocal)
 		if reason == txpoolcfg.Success && txn.HasBlobs() {
-			reason = p.validateBlobTxnAndSidecar(txn, isLocal, cells)
+			reason = p.validateBlobTxn(txn, isLocal, &admissionView{})
+			if reason == txpoolcfg.Success {
+				reason = p.validateBlobSidecar(txn, cells)
+			}
 		}
 		if reason == txpoolcfg.Success {
 			txn.frameValidation = nil
