@@ -490,12 +490,12 @@ func TestBackwardBeaconDownloaderByRootAnswerDoesNotRecordRange(t *testing.T) {
 }
 
 func TestBackwardBeaconDownloaderRefetchesPrefetchedRangeFromAnotherFork(t *testing.T) {
-	slots := slotsUpTo(640, func(uint64) bool { return false })
+	slots := slotsUpTo(slotsPerRange, func(uint64) bool { return false })
 	blocks := denebChain(t, slots)
 	forked := denebChain(t, slots)
 	forked[0].Block.ParentRoot = hash(0xff)
 	linkBeaconBlocks(t, forked...)
-	server := &slowRangeServer{blocks: blocks, forked: forked, forkBelow: 576, delay: 20 * time.Millisecond, calls: map[uint64]int{}}
+	server := &slowRangeServer{blocks: blocks, forked: forked, forkBelow: 1, calls: map[uint64]int{}}
 	var httpRequests atomic.Int32
 	beaconAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		httpRequests.Add(1)
@@ -503,7 +503,11 @@ func TestBackwardBeaconDownloaderRefetchesPrefetchedRangeFromAnotherFork(t *test
 	}))
 	defer beaconAPI.Close()
 
-	require.Equal(t, descending(blocks), walkBackwardFromTop(t, blocks, server, beaconAPI.URL))
+	downloader := newRangeDownloader(t, blocks[len(blocks)-1], server)
+	downloader.httpFallbackURL = beaconAPI.URL
+	downloader.prefetchRange(t.Context(), slotsPerRange)
+	require.Equal(t, descending(blocks), walkBackward(t, downloader))
+	require.Equal(t, int32(2), server.sent.Load())
 	require.Zero(t, httpRequests.Load())
 }
 
