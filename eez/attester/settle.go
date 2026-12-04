@@ -51,44 +51,54 @@ type settlement struct {
 
 func (s *settlement) terminal() *checked { return s.window[len(s.window)-1] }
 
-// admit decodes in, the settlement input of a Finalize, for window, which
-// pre parents: the calldata must be exactly the canonical
-// postAndVerifyBatch encoding (§7), a posting context the live one of the
-// terminal block (control-RPC SPEC §3). Blobs are not supported.
-func admit(p *profile, window []*checked, pre common.Hash, in *provepb.SettlementInput) (*settlement, error) {
-	if in == nil {
-		return nil, refuse(codes.InvalidArgument, "no settlement input")
+// input is a Finalize's settlement input, its calldata decoded.
+type input struct {
+	batch *protocol.ProofSystemBatch
+	// context is nil for a timeless batch.
+	context *provepb.L1PostingContext
+	blobs   int
+}
+
+// readInput checks in's encodings before any range is read: calldata of at
+// most maxCalldata bytes that is exactly the canonical postAndVerifyBatch
+// encoding (§7), a posting context with its fixed fields (control-RPC SPEC
+// §3).
+func readInput(in *provepb.SettlementInput) (*input, error) {
+	if n := len(in.GetAbiCalldata()); n > maxCalldata {
+		return nil, refuse(codes.InvalidArgument, "postAndVerifyBatch calldata of %d bytes, over %d", n, maxCalldata)
 	}
-	b, err := decodeCanonical(in.GetAbiCalldata())
-	if err != nil {
-		return nil, err
-	}
-	s := &settlement{profile: p, window: window, pre: pre, batch: b}
 	if ctx := in.GetPostingContext(); ctx != nil {
 		switch {
 		case ctx.GetChainId() != 0 || ctx.GetParentNumber() != 0:
 			return nil, refuse(codes.InvalidArgument, "posting context with chain id %d, parent number %d", ctx.GetChainId(), ctx.GetParentNumber())
 		case len(ctx.GetParentHash()) != 32 || common.BytesToHash(ctx.GetParentHash()) == (common.Hash{}):
 			return nil, refuse(codes.InvalidArgument, "posting context parent must be a nonzero 32-byte hash")
-		case ctx.GetTargetTimestamp() != s.terminal().block.Time():
+		case ctx.GetTargetTimestamp() == 0:
+			return nil, refuse(codes.InvalidArgument, "posting context timestamp must be nonzero")
+		}
+	}
+	b, err := protocol.DecodeCanonicalPostAndVerifyBatch(in.GetAbiCalldata())
+	if err != nil {
+		return nil, refuse(codes.InvalidArgument, "%w", err)
+	}
+	return &input{batch: b, context: in.GetPostingContext(), blobs: len(in.GetBlobs())}, nil
+}
+
+// admit admits in for window, which pre parents: a posting context must be
+// the live one of the terminal block (control-RPC SPEC §3). Blobs are not
+// supported.
+func admit(p *profile, window []*checked, pre common.Hash, in *input) (*settlement, error) {
+	s := &settlement{profile: p, window: window, pre: pre, batch: in.batch}
+	if ctx := in.context; ctx != nil {
+		if ctx.GetTargetTimestamp() != s.terminal().block.Time() {
 			return nil, refuse(codes.InvalidArgument, "posting context timestamp %d, terminal block's %d", ctx.GetTargetTimestamp(), s.terminal().block.Time())
 		}
 		s.live, s.parent = true, common.BytesToHash(ctx.GetParentHash())
 	}
-	if len(in.GetBlobs()) > 0 {
+	if in.blobs > 0 {
 		return nil, refuse(codes.Unimplemented, "blob settlement is not supported")
 	}
 	return s, nil
-}
-
-// decodeCanonical decodes postAndVerifyBatch calldata that is exactly the
-// canonical encoding of its argument (§7).
-func decodeCanonical(input []byte) (*protocol.ProofSystemBatch, error) {
-	b, err := protocol.DecodeCanonicalPostAndVerifyBatch(input)
-	if err != nil {
-		return nil, refuse(codes.InvalidArgument, "%w", err)
-	}
-	return b, nil
 }
 
 // checkProfile requires the batch shape the deployment supports (§1.2,
@@ -167,7 +177,7 @@ func (s *settlement) checkStateChain() error {
 // parents, and in, and returns the public-inputs hash the batch's proof
 // system verifies (proof-signer SPEC §7–§12). Only a batch every gate passes
 // yields a hash.
-func settle(p *profile, window []*checked, pre common.Hash, in *provepb.SettlementInput) (common.Hash, error) {
+func settle(p *profile, window []*checked, pre common.Hash, in *input) (common.Hash, error) {
 	s, err := admit(p, window, pre, in)
 	if err != nil {
 		return common.Hash{}, err

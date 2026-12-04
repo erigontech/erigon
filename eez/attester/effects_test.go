@@ -30,7 +30,7 @@ import (
 
 // effectGates admits r and runs the framing and binding gates.
 func (r *request) effectGates() ([]candidate, error) {
-	s, err := admit(r.profile, r.window, r.pre, r.input)
+	s, err := r.admit()
 	if err != nil {
 		return nil, err
 	}

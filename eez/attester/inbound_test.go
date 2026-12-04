@@ -31,7 +31,7 @@ import (
 
 // inboundGates admits r and runs the gates through the inbound one.
 func (r *request) inboundGates() ([]*protocol.IncomingCall, error) {
-	s, err := admit(r.profile, r.window, r.pre, r.input)
+	s, err := r.admit()
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +113,7 @@ func TestRevertedDeliveryNamesItsEntry(t *testing.T) {
 func TestDeliveredRefuses(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-mixed-774")
 	r := newRequest(t, w)
-	s, err := admit(r.profile, r.window, r.pre, r.input)
+	s, err := r.admit()
 	require.NoError(t, err)
 	orig := s.terminal().block.Transactions()[8].(*systemtx.Transaction)
 	_, err = s.delivered(orig)

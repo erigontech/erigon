@@ -28,7 +28,7 @@ import (
 
 // daGates admits r and runs the gates through the DA one.
 func (r *request) daGates() error {
-	s, err := admit(r.profile, r.window, r.pre, r.input)
+	s, err := r.admit()
 	if err != nil {
 		return err
 	}

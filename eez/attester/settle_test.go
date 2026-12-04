@@ -56,6 +56,24 @@ func newRequest(t *testing.T, w *window) *request {
 	}
 }
 
+// admit reads r's input and admits it, as Finalize does.
+func (r *request) admit() (*settlement, error) {
+	in, err := readInput(r.input)
+	if err != nil {
+		return nil, err
+	}
+	return admit(r.profile, r.window, r.pre, in)
+}
+
+// settle reads r's input and runs every gate over it, as Finalize does.
+func (r *request) settle() (common.Hash, error) {
+	in, err := readInput(r.input)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	return settle(r.profile, r.window, r.pre, in)
+}
+
 // withBatch returns r submitting b, re-encoded canonically.
 func (r *request) withBatch(t *testing.T, b *protocol.ProofSystemBatch) *request {
 	t.Helper()
@@ -67,7 +85,7 @@ func (r *request) withBatch(t *testing.T, b *protocol.ProofSystemBatch) *request
 }
 
 func (r *request) gates() error {
-	s, err := admit(r.profile, r.window, r.pre, r.input)
+	s, err := r.admit()
 	if err != nil {
 		return err
 	}
@@ -184,7 +202,7 @@ func TestSettleRecordedBatches(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			w := loadWindow(t, name)
 			r := newRequest(t, w)
-			hash, err := settle(r.profile, r.window, r.pre, r.input)
+			hash, err := r.settle()
 			if name == "captured-devnet-window-468" {
 				require.ErrorContains(t, err, "needs the live profile")
 				return

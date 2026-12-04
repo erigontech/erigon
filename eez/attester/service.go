@@ -53,12 +53,18 @@ type Limits struct {
 var DefaultLimits = Limits{Blocks: 512, Bytes: 512 << 20, WitnessItems: 1_000_000, Idle: 120 * time.Second, Request: 600 * time.Second}
 
 // maxRequestMessage caps a decoded request whatever Bytes allows, maxReply a
-// reply (proof-signer SPEC §4.1).
+// reply (proof-signer SPEC §4.1), well within the composer's 64 KiB frames
+// (control-RPC SPEC).
 const (
 	maxRequestMessage = 256 << 20
 	maxReply          = 1024
 	maxMessage        = 256
 )
+
+// maxCalldata caps a settlement's calldata, which takes many times its size
+// to decode. An L1 transaction pays at least 10 gas a calldata byte
+// (EIP-7623): no block of 160M gas holds more.
+const maxCalldata = 16 << 20
 
 // Config is what an attester attests under.
 type Config struct {
@@ -351,7 +357,8 @@ func (ss *session) finalize(ctx context.Context, f *provepb.ClientFrame, fin *pr
 	case fin.GetFromBlock() == 0 || fin.GetToBlock() < fin.GetFromBlock():
 		return ss.reject(f, true, refuse(codes.InvalidArgument, "range %d..%d", fin.GetFromBlock(), fin.GetToBlock())), false
 	}
-	if err := wellFormed(in); err != nil {
+	read, err := readInput(in)
+	if err != nil {
 		return ss.reject(f, true, err), false
 	}
 	tip, _, _ := ss.tip()
@@ -367,7 +374,7 @@ func (ss *session) finalize(ctx context.Context, f *provepb.ClientFrame, fin *pr
 	if h := window[len(window)-1].block.Hash(); h != common.BytesToHash(fin.GetTerminalHash()) {
 		return ss.reject(f, true, refuse(codes.FailedPrecondition, "terminal %x, validated %x", fin.GetTerminalHash(), h)), false
 	}
-	hash, err := settle(&ss.svc.profile, window, ss.anchorHash, in)
+	hash, err := settle(&ss.svc.profile, window, ss.anchorHash, read)
 	if err != nil {
 		return ss.reject(f, true, err), false
 	}
@@ -380,21 +387,6 @@ func (ss *session) finalize(ctx context.Context, f *provepb.ClientFrame, fin *pr
 	}
 	ss.svc.logger.Info("[eez] window signed", "event", "eez.attester.window_signed", "from", fin.GetFromBlock(), "to", fin.GetToBlock(), "hash", hash)
 	return ss.reply(f, &provepb.ServerFrame_Proof{Proof: &provepb.Proof{PublicInputsHash: hash[:], Proof: sig}}), true
-}
-
-// wellFormed checks the settlement input's encodings before any range is
-// read: the calldata decodes, a posting context has its fixed fields.
-func wellFormed(in *provepb.SettlementInput) error {
-	if ctx := in.GetPostingContext(); ctx != nil {
-		if ctx.GetChainId() != 0 || ctx.GetParentNumber() != 0 || len(ctx.GetParentHash()) != 32 ||
-			common.BytesToHash(ctx.GetParentHash()) == (common.Hash{}) || ctx.GetTargetTimestamp() == 0 {
-			return refuse(codes.InvalidArgument, "posting context needs a nonzero parent hash and timestamp, no chain id or parent number")
-		}
-	}
-	if _, err := decodeCanonical(in.GetAbiCalldata()); err != nil {
-		return err
-	}
-	return nil
 }
 
 func (ss *session) reply(f *provepb.ClientFrame, kind any) *provepb.ServerFrame {

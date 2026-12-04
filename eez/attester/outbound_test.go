@@ -28,7 +28,7 @@ import (
 
 // outboundGates admits r and runs the gates through the outbound one.
 func (r *request) outboundGates() ([]outbound, error) {
-	s, err := admit(r.profile, r.window, r.pre, r.input)
+	s, err := r.admit()
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +118,7 @@ func TestOutboundRefuses(t *testing.T) {
 
 func TestOutboundAfterInbound(t *testing.T) {
 	r := newRequest(t, loadWindow(t, "captured-devnet-mixed-774"))
-	s, err := admit(r.profile, r.window, r.pre, r.input)
+	s, err := r.admit()
 	require.NoError(t, err)
 	cands, err := s.checkFraming()
 	require.NoError(t, err)

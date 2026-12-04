@@ -432,6 +432,26 @@ func TestFinalizeRefusalIsBound(t *testing.T) {
 	require.LessOrEqual(t, proto.Size(f), maxReply)
 }
 
+// TestFinalizeRefusesOversizedCalldata: calldata over maxCalldata is refused
+// before it is decoded.
+func TestFinalizeRefusesOversizedCalldata(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	ss := &session{svc: newService(t, w, DefaultLimits)}
+	pre, root := w.anchor(t)
+	anchor := w.blocks[0].NumberU64() - 1
+	ready, _ := ss.handle(t.Context(), &provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
+		RollupId: 1, AnchorNumber: anchor, AnchorHash: pre[:], AnchorStateRoot: root[:],
+	}}})
+	require.NotNil(t, ready.GetReady())
+	calldata := append(bytes.Clone(w.PostBatch), make([]byte, maxCalldata)...)
+	f := &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2, Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{
+		FromBlock: anchor + 1, ToBlock: anchor + 1, TerminalHash: pre[:], Settlement: &provepb.SettlementInput{AbiCalldata: calldata},
+	}}}
+	r, _ := ss.handle(t.Context(), f)
+	require.Equal(t, int32(codes.InvalidArgument), r.GetRejected().GetCode())
+	require.Contains(t, r.GetRejected().GetMessage(), "bytes, over")
+}
+
 // TestFinalizeRefusesAliasedCalldata: Finalize refuses calldata whose offsets
 // alias one large proof without decoding it.
 func TestFinalizeRefusesAliasedCalldata(t *testing.T) {
