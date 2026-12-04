@@ -78,11 +78,12 @@ func TestValidationEpochRangeStallGates(t *testing.T) {
 			wantCurrent: headEpoch + 2,
 		},
 		{
+			// A block that lost fork choice keeps HighestSeen above the head slot for the whole stall.
 			name:        "newer block seen",
 			highestSeen: head.Slot() + 1,
 			currentSlot: (headEpoch + 3) * slotsPerEpoch,
 			stall:       true,
-			wantCurrent: headEpoch + 1,
+			wantCurrent: headEpoch + 3,
 		},
 		{
 			name:        "stall signal below horizon",
@@ -146,6 +147,7 @@ func newStallValidationFixture(t *testing.T, version clparams.StateVersion) *sta
 	)
 	require.NoError(t, err)
 	require.NoError(t, synced.OnHeadStateWithBlockRoot(anchor, root))
+	synced.OnSelectedHead(root, anchor.Slot())
 
 	targetSlot := (state.Epoch(anchor) + 3) * config.SlotsPerEpoch
 	advanced, err := anchor.Copy()
@@ -398,6 +400,30 @@ func TestStallValidationPreservesAttestationSlotWindow(t *testing.T) {
 	require.NoError(t, service.ProcessMessage(t.Context(), &s.subnet, msg))
 }
 
+func TestStallAttestationAllowsClockDisparityAcrossEpochs(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
+		return true, nil
+	})
+	f := newStallValidationFixture(t, clparams.ElectraVersion)
+	target := solid.Checkpoint{Epoch: state.Epoch(f.anchor) + 3, Root: f.anchorRoot}
+	slot := target.Epoch * f.config.SlotsPerEpoch
+	f.store.MarkStallObserved(slot-1, f.store.HighestSeen())
+	s := newStallAttestationSetup(t, f, slot, target)
+	s.netCfg.MaximumGossipClockDisparity = clparams.ConfigDurationMSec(500 * time.Millisecond)
+	s.att.Signature = common.Bytes96{1}
+	attPool := mock_services.NewMockAggregationPool(gomock.NewController(t))
+	attPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+	process := func(offset time.Duration) error {
+		clock := clockAtSlot(&f.config, slot, offset)
+		service := NewAttestationService(t.Context(), f.store, attPool, clock, f.synced, &f.config,
+			s.netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil))
+		return service.ProcessMessage(t.Context(), &s.subnet, &AttestationForGossip{SingleAttestation: s.att, ImmediateProcess: true})
+	}
+	require.ErrorContains(t, process(-501*time.Millisecond), "not in propagation range")
+	require.NoError(t, process(-500*time.Millisecond))
+}
+
 func TestStallValidationRejectsStaleAggregate(t *testing.T) {
 	saveSignatureGlobals(t)
 	verifyCalls := 0
@@ -570,4 +596,48 @@ func TestStallHorizonSkipsSignatureVerification(t *testing.T) {
 	err = service.ProcessMessage(t.Context(), &s.subnet, msg)
 	require.ErrorIs(t, err, ErrIgnore)
 	require.Zero(t, verifyCalls, "past-horizon stall attestation must not verify its signature")
+}
+
+// A submission that skips the gossip gate must not widen the validation range for a published state that the fork
+// choice has not selected.
+func TestStallValidationRequiresTheSelectedHead(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
+		return true, nil
+	})
+	for _, test := range []struct {
+		name         string
+		selectedHead bool
+		wantIgnore   bool
+	}{
+		{name: "selected head", selectedHead: true},
+		{name: "published state off the selected head", wantIgnore: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newStallValidationFixture(t, clparams.ElectraVersion)
+			width := f.config.SlotsPerEpoch
+			target := solid.Checkpoint{Epoch: state.Epoch(f.anchor) + 3, Root: f.anchorRoot}
+			slot := target.Epoch * width
+			f.store.MarkStallObserved(slot, f.store.HighestSeen())
+			if !test.selectedHead {
+				f.synced.OnSelectedHead(common.Hash{0xde, 0xad}, f.anchor.Slot())
+			}
+			s := newStallAttestationSetup(t, f, slot, target)
+			wire := encodeStallAggregate(t, f, s, slot)
+			service := NewAggregateAndProofService(
+				t.Context(), f.synced, f.store, f.clock, &f.config, aggregateTestNetworkConfig,
+				pool.NewOperationsPool(&f.config), true, NewBatchSignatureVerifier(t.Context(), nil),
+			)
+			decoded, err := service.DecodeGossipMessage("peer", wire, clparams.ElectraVersion)
+			require.NoError(t, err)
+			decoded.ImmediateProcess = true
+			err = service.ProcessMessage(t.Context(), nil, decoded)
+			if test.wantIgnore {
+				require.ErrorIs(t, err, ErrIgnore)
+				require.ErrorContains(t, err, "epoch outside validation range")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }

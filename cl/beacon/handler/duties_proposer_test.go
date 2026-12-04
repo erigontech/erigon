@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -28,8 +27,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -45,7 +42,6 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/transition"
-	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -812,7 +808,9 @@ func TestGetDutiesProposerFuluEpochBounds(t *testing.T) {
 }
 
 func TestGetDutiesProposerRequiresStallGateForFuluAdvance(t *testing.T) {
-	_, _, _, _, postState, handler, _, manager, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	_, _, _, _, postState, handler, _, syncedData, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	manager, ok := syncedData.(*synced_data.SyncedDataManager)
+	require.True(t, ok)
 	cfg := handler.beaconChainCfg
 	headEpoch := state.Epoch(postState)
 	cfg.FuluForkEpoch = headEpoch
@@ -831,19 +829,25 @@ func TestGetDutiesProposerRequiresStallGateForFuluAdvance(t *testing.T) {
 		name          string
 		highestSeen   uint64
 		stallObserved bool
+		selectedRoot  common.Hash
+		code          int
 	}{
-		{name: "newer block seen", highestSeen: fuluHead.Slot() + 1, stallObserved: true},
-		{name: "no stall signal", highestSeen: fuluHead.Slot(), stallObserved: false},
+		{name: "orphaned block above the head", highestSeen: fuluHead.Slot() + 1, stallObserved: true, selectedRoot: headRoot, code: http.StatusOK},
+		{name: "no stall signal", highestSeen: fuluHead.Slot(), stallObserved: false, selectedRoot: headRoot, code: http.StatusServiceUnavailable},
+		{name: "selected head moved", highestSeen: fuluHead.Slot(), stallObserved: true, selectedRoot: common.Hash{0xaa}, code: http.StatusServiceUnavailable},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			fcu.HighestSeenVal = test.highestSeen
 			fcu.StallObservedVal = test.stallObserved
+			manager.OnSelectedHead(test.selectedRoot, fuluHead.Slot())
 			for _, version := range []string{"v1", "v2"} {
 				t.Run(version, func(t *testing.T) {
 					path := "/eth/" + version + "/validator/duties/proposer/" + strconv.FormatUint(targetEpoch, 10)
 					code, body := getProposerDutiesStatus(t, handler, path)
-					require.Equal(t, http.StatusServiceUnavailable, code, body)
-					require.Contains(t, body, "proposer duties for epoch")
+					require.Equal(t, test.code, code, body)
+					if test.code != http.StatusOK {
+						require.Contains(t, body, "proposer duties for epoch")
+					}
 				})
 			}
 		})
@@ -985,7 +989,7 @@ func TestGetDutiesProposerPreFuluThroughStall(t *testing.T) {
 	expectedProposers, err := expectedState.GetBeaconProposerIndices(targetEpoch)
 	require.NoError(t, err)
 	setDutiesClockEpoch(handler, targetEpoch)
-	fcu.HighestSeenVal = postState.Slot()
+	fcu.HighestSeenVal = postState.Slot() + 1
 	fcu.StallObservedVal = true
 	for _, version := range []string{"v1", "v2"} {
 		t.Run("open_"+version, func(t *testing.T) {
@@ -1505,6 +1509,7 @@ func TestProposerStallAfterLastValidatorExit(t *testing.T) {
 	require.NoError(t, transition.DefaultMachine.ProcessBlockHeader(head, head.Slot(), proposer, parentRoot, [32]byte{}))
 	require.Empty(t, head.GetActiveValidatorsIndices(lastExit))
 	require.NoError(t, manager.OnHeadState(head))
+	selectCurrentHead(manager)
 	fcu.HighestSeenVal = head.Slot()
 	fcu.StallObservedVal = true
 	setDutiesClockEpoch(handler, lastExit)
@@ -1535,6 +1540,7 @@ func TestProposerStallAfterLastValidatorExitAcrossSyncCommitteeRollover(t *testi
 	require.NoError(t, err)
 	require.NoError(t, transition.DefaultMachine.ProcessBlockHeader(head, head.Slot(), proposer, parentRoot, [32]byte{}))
 	require.NoError(t, manager.OnHeadState(head))
+	selectCurrentHead(manager)
 	fcu.HighestSeenVal = head.Slot()
 	fcu.StallObservedVal = true
 	setDutiesClockEpoch(handler, rolloverEpoch)
@@ -1565,6 +1571,7 @@ func TestProposerFuluLookaheadWithoutActiveValidators(t *testing.T) {
 	require.Equal(t, clparams.FuluVersion, head.Version())
 	require.Empty(t, head.GetActiveValidatorsIndices(lastExit))
 	require.NoError(t, manager.OnHeadState(head))
+	selectCurrentHead(manager)
 	fcu.HighestSeenVal = head.Slot()
 	fcu.StallObservedVal = true
 	for _, tc := range []struct {
@@ -1618,6 +1625,7 @@ func TestProposerGloasLookaheadWithoutActiveValidators(t *testing.T) {
 			require.NotEmpty(t, head.GetActiveValidatorsIndices(targetEpoch-1))
 			require.Empty(t, head.GetActiveValidatorsIndices(targetEpoch))
 			require.NoError(t, manager.OnHeadState(head))
+			selectCurrentHead(manager)
 			fcu.HighestSeenVal = head.Slot()
 			fcu.StallObservedVal = true
 			setDutiesClockEpoch(handler, targetEpoch)
@@ -1664,38 +1672,27 @@ func getProposerDutiesForPath(t *testing.T, handler *ApiHandler, path string) pr
 	return body
 }
 
-type proposerGateImportStore struct {
+type proposerGateSelectedHeadStore struct {
 	forkchoice.ForkChoiceStorage
-	importAndMark func()
+	onStallObserved func()
 }
 
-func (s *proposerGateImportStore) StallObserved(slot uint64) bool {
-	s.importAndMark()
+func (s *proposerGateSelectedHeadStore) StallObserved(slot uint64) bool {
+	s.onStallObserved()
 	return s.ForkChoiceStorage.StallObserved(slot)
 }
 
-func TestProposerGateNewObservationDuringRequest(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		fixture := newGloasPreparationIntegrationFixture(t)
-		fixture.runForkChoice(t)
-		h := fixture.handler
-		_, block, _, _, _, childSlot := produceGloasIntegrationChild(t, h, fixture.parentState, fixture.parentRoot, fixture.parentSlot)
-		epoch := state.Epoch(fixture.parentState) + 3
-		targetSlot := epoch * h.beaconChainCfg.SlotsPerEpoch
-		targetTime := fixture.anchor.GenesisTime() + targetSlot*h.beaconChainCfg.SecondsPerSlot
-		time.Sleep(time.Until(time.Unix(int64(targetTime), 0)))
-		clockSlot := h.ethClock.GetCurrentSlot()
-		require.Equal(t, targetSlot, clockSlot)
-		fixture.store.OnTick(utils.SecondsToMilliseconds(targetTime))
-		require.False(t, fixture.store.StallObserved(clockSlot))
-		require.Equal(t, fixture.parentSlot, fixture.store.HighestSeen())
-		h.forkchoiceStore = &proposerGateImportStore{fixture.store, func() {
-			require.NoError(t, fixture.store.OnBlock(t.Context(), block, true, false, false))
-			fixture.store.MarkStallObserved(clockSlot, fixture.store.HighestSeen())
-			require.Equal(t, childSlot, fixture.store.HighestSeen())
-			require.Equal(t, fixture.parentSlot, fixture.synced.HeadSlot())
-		}}
-		code, _ := getProposerDutiesStatus(t, h, fmt.Sprintf("/eth/v2/validator/duties/proposer/%d", epoch))
-		require.Equal(t, http.StatusServiceUnavailable, code, "stall was first observed after importing the child of the served head")
-	})
+func TestProposerGateReadsTheSelectedHeadAfterTheStallSignal(t *testing.T) {
+	_, _, _, _, postState, handler, _, syncedData, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	manager, ok := syncedData.(*synced_data.SyncedDataManager)
+	require.True(t, ok)
+	fcu.StallObservedVal = true
+	epoch := state.Epoch(postState) + 3
+	setDutiesClockEpoch(handler, epoch)
+	handler.forkchoiceStore = &proposerGateSelectedHeadStore{fcu, func() {
+		manager.OnSelectedHead(common.Hash{0xaa}, postState.Slot())
+	}}
+	path := "/eth/v1/validator/duties/proposer/" + strconv.FormatUint(epoch, 10)
+	code, body := getProposerDutiesStatus(t, handler, path)
+	require.Equal(t, http.StatusServiceUnavailable, code, body)
 }

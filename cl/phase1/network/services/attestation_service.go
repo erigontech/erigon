@@ -55,8 +55,9 @@ func validationEpochRange(headState *state.CachingBeaconState, highestSeenSlot, 
 	if clockEpoch > headEpoch {
 		currEpoch = headEpoch + 1
 	}
-	// Shuffling for headEpoch+2 uses the head epoch's final RANDAO mix, provided no later block has been seen.
-	if clockEpoch > headEpoch+1 && highestSeenSlot <= headState.Slot() {
+	// Shuffling for headEpoch+2 uses the head epoch's final RANDAO mix, provided no later block has been selected; a
+	// block that lost fork choice can still hold HighestSeen above the head for the whole stall.
+	if clockEpoch > headEpoch+1 && (stallObserved || highestSeenSlot <= headState.Slot()) {
 		currEpoch = headEpoch + 2
 		if stallObserved {
 			currEpoch = min(clockEpoch, forkchoice.StallHorizonEpoch(headEpoch))
@@ -65,8 +66,16 @@ func validationEpochRange(headState *state.CachingBeaconState, highestSeenSlot, 
 	return state.PreviousEpoch(headState), currEpoch
 }
 
-// inGossipSlotWindow applies the [IGNORE] slot window for beacon_aggregate_and_proof, matching beacon_attestation_{subnet_id},
-// with both ends widened by MAXIMUM_GOSSIP_CLOCK_DISPARITY. Before Deneb the slot must be within the last
+// stallWideningApplies reports whether the viewed head state is the selected head. The gossip gate checks this before
+// it admits messages during a stall; a submission that skips the gate must not widen the epoch range for a state that
+// the fork choice has not selected.
+func stallWideningApplies(syncedData synced_data.SyncedData, headRoot common.Hash) bool {
+	selectedRoot, _, ok := syncedData.SelectedHead()
+	return ok && selectedRoot == headRoot
+}
+
+// inGossipSlotWindow applies the [IGNORE] slot window that beacon_attestation_{subnet_id} and beacon_aggregate_and_proof
+// share, with both ends widened by MAXIMUM_GOSSIP_CLOCK_DISPARITY. Before Deneb the slot must be within the last
 // ATTESTATION_PROPAGATION_SLOT_RANGE slots. From Deneb (EIP-7045) the slot must not be in the future and its epoch must
 // be the current or the previous one. The rule follows the fork of the current epoch, because the spec defines it
 // relative to the current time.
@@ -332,10 +341,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		data = att.Attestation.Data
 	}
 
-	// [IGNORE] attestation.data.slot is within the last ATTESTATION_PROPAGATION_SLOT_RANGE slots (within a MAXIMUM_GOSSIP_CLOCK_DISPARITY allowance) --
-	// i.e. attestation.data.slot + ATTESTATION_PROPAGATION_SLOT_RANGE >= current_slot >= attestation.data.slot (a client MAY queue future attestations for processing at the appropriate slot).
-	currentSlot := s.ethClock.GetCurrentSlot()
-	if currentSlot < slot || currentSlot > slot+s.netCfg.AttestationPropagationSlotRange {
+	if !inGossipSlotWindow(s.beaconCfg, s.netCfg, s.ethClock, slot) {
 		return fmt.Errorf("not in propagation range: %w", ErrIgnore)
 	}
 	// [REJECT] The attestation's epoch matches its target -- i.e. attestation.data.target.epoch == compute_epoch_at_slot(attestation.data.slot)
@@ -343,10 +349,15 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		return errors.New("epoch mismatch")
 	}
 
-	if err := s.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+	if err := s.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 		// If our head state is too far from the attestation epoch, committee
 		// computations will use a stale RANDAO mix and produce wrong results.
-		prevEpoch, currEpoch := validationEpochRange(headState, s.forkchoiceStore.HighestSeen(), currentSlot, s.forkchoiceStore.StallObserved(currentSlot))
+		currentSlot := s.ethClock.GetCurrentSlot()
+		stallApplies := s.forkchoiceStore.StallObserved(currentSlot) && stallWideningApplies(s.syncedDataManager, headRoot)
+		if stallApplies {
+			currentSlot = max(currentSlot, slot)
+		}
+		prevEpoch, currEpoch := validationEpochRange(headState, s.forkchoiceStore.HighestSeen(), currentSlot, stallApplies)
 		if attEpoch < prevEpoch || attEpoch > currEpoch {
 			return fmt.Errorf("head epoch %d too far from attestation epoch %d (prev=%d, curr=%d): %w",
 				state.Epoch(headState), attEpoch, prevEpoch, currEpoch, ErrIgnore)

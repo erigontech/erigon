@@ -11,20 +11,15 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
-	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
-
-// MatchPublishedHead reports whether the selected root probe observed the root
-// of one published state generation.
-type MatchPublishedHead func(selectedRoot func() (common.Hash, bool)) bool
 
 // RegisterGossipServices registers all the gossip services with the given gossip manager.
 // Put it in a separate file to avoid circular dependency because it depends on many big packages.
 func RegisterGossipServices(
 	gm *gossip.GossipManager,
 	forkChoiceReader forkchoice.ForkChoiceStorageReader,
-	matchPublishedHead MatchPublishedHead,
+	publishedHeadMatches func() bool,
 	ethClock eth_clock.EthereumClock,
 	beaconCfg *clparams.BeaconChainConfig,
 	activeValidatorCount func() uint64,
@@ -46,7 +41,7 @@ func RegisterGossipServices(
 	executionPayloadBidService services.ExecutionPayloadBidService,
 ) {
 	waitReady := withHeadSlotReady(forkChoiceReader, ethClock)
-	stallWaitReady := withHeadSlotReadyOrStall(forkChoiceReader, ethClock, matchPublishedHead)
+	stallWaitReady := withHeadSlotReadyOrStall(forkChoiceReader, ethClock, publishedHeadMatches)
 
 	var subscribed, expired int
 	add := func(s, e int) {
@@ -87,19 +82,13 @@ func withHeadSlotReady(forkChoiceReader forkchoice.ForkChoiceStorageReader, ethC
 	}
 }
 
-func withHeadSlotReadyOrStall(forkChoiceReader forkchoice.ForkChoiceStorageReader, ethClock eth_clock.EthereumClock, matchPublishedHead MatchPublishedHead) gossip.ConditionFunc {
+func withHeadSlotReadyOrStall(forkChoiceReader forkchoice.ForkChoiceStorageReader, ethClock eth_clock.EthereumClock, publishedHeadMatches func() bool) gossip.ConditionFunc {
 	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
 		currentSlot := ethClock.GetCurrentSlot()
 		if forkchoice.HeadSlotReady(forkChoiceReader.HighestSeen(), currentSlot) {
 			return true
 		}
-		if !forkChoiceReader.StallObserved(currentSlot) {
-			return false
-		}
-		return matchPublishedHead(func() (common.Hash, bool) {
-			head, ok := forkChoiceReader.TryGetHeadNode()
-			return head.Root, ok
-		})
+		return forkChoiceReader.StallObserved(currentSlot) && publishedHeadMatches()
 	}
 }
 

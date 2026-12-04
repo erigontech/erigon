@@ -31,38 +31,53 @@ func publishHeadState(t *testing.T, manager *SyncedDataManager, root common.Hash
 	require.NoError(t, manager.OnHeadStateWithBlockRoot(state.New(&clparams.MainnetBeaconConfig), root))
 }
 
-func TestTryMatchPublishedHeadRequiresOneGenerationAcrossTheProbe(t *testing.T) {
+func TestSelectedHeadMatchesPublished(t *testing.T) {
 	rootA, rootB := common.Hash{0xaa}, common.Hash{0xbb}
 	for _, tc := range []struct {
-		name                 string
-		published            common.Hash
-		probeHead            common.Hash
-		publishedDuringProbe []common.Hash
-		want                 bool
+		name                string
+		published           common.Hash
+		selected            common.Hash
+		selectedOK          bool
+		publishedDuringRead []common.Hash
+		want                bool
 	}{
-		{name: "stable published head", published: rootA, probeHead: rootA, want: true},
-		{name: "different selected head", published: rootA, probeHead: rootB},
-		{name: "late publication", published: rootA, probeHead: rootB, publishedDuringProbe: []common.Hash{rootB}},
-		{name: "same root republished", published: rootA, probeHead: rootA, publishedDuringProbe: []common.Hash{rootB, rootA}},
+		{name: "published selected head", published: rootA, selected: rootA, selectedOK: true, want: true},
+		{name: "different selected head", published: rootA, selected: rootB, selectedOK: true},
+		{name: "unknown selected head", published: rootA, selected: rootA},
+		{name: "late publication", published: rootA, selected: rootB, selectedOK: true, publishedDuringRead: []common.Hash{rootB}},
+		{name: "same root republished", published: rootA, selected: rootA, selectedOK: true, publishedDuringRead: []common.Hash{rootB, rootA}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			manager := NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
 			publishHeadState(t, manager, tc.published)
-			got := manager.TryMatchPublishedHead(func() (common.Hash, bool) {
-				for _, root := range tc.publishedDuringProbe {
+			got := manager.matchPublishedHead(func() (common.Hash, bool) {
+				for _, root := range tc.publishedDuringRead {
 					publishHeadState(t, manager, root)
 				}
-				return tc.probeHead, true
+				return tc.selected, tc.selectedOK
 			})
 			require.Equal(t, tc.want, got)
 		})
 	}
 }
 
-func TestTryMatchPublishedHeadWithoutPublishedState(t *testing.T) {
+func TestSelectedHeadMatchesPublishedHead(t *testing.T) {
+	manager := NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
+	root := common.Hash{0xaa}
+	manager.OnSelectedHead(root, 100)
+	require.False(t, manager.SelectedHeadMatchesPublished(), "no published state yet")
+
+	publishHeadState(t, manager, root)
+	require.True(t, manager.SelectedHeadMatchesPublished())
+
+	publishHeadState(t, manager, common.Hash{0xbb})
+	require.False(t, manager.SelectedHeadMatchesPublished())
+}
+
+func TestSelectedHeadMatchesPublishedWithoutPublishedState(t *testing.T) {
 	manager := NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
 	probed := false
-	got := manager.TryMatchPublishedHead(func() (common.Hash, bool) {
+	got := manager.matchPublishedHead(func() (common.Hash, bool) {
 		probed = true
 		return common.Hash{0xaa}, true
 	})
@@ -70,5 +85,5 @@ func TestTryMatchPublishedHeadWithoutPublishedState(t *testing.T) {
 	require.False(t, probed)
 
 	disabled := NewSyncedDataManager(&clparams.MainnetBeaconConfig, false)
-	require.False(t, disabled.TryMatchPublishedHead(func() (common.Hash, bool) { return common.Hash{}, true }))
+	require.False(t, disabled.SelectedHeadMatchesPublished())
 }

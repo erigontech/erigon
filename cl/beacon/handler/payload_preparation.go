@@ -780,11 +780,7 @@ func (a *ApiHandler) preparePayloadForWithScratch(
 	if len(payloadID) == 0 {
 		return key, errNoPayloadID
 	}
-	selectedRoot, _, selected := a.syncedData.SelectedHead()
-	if !selected || selectedRoot != baseBlockRoot {
-		return key, errPreparationHeadChanged
-	}
-	if err := a.checkPreparationParent(baseBlockRoot, targetSlot, payloadSource.gloasPath); err != nil {
+	if _, err := a.checkPreparationHead(baseBlockRoot, targetSlot, payloadSource.gloasPath); err != nil {
 		return key, err
 	}
 
@@ -860,11 +856,8 @@ func (a *ApiHandler) startPayloadBuildForPreparation(
 		if cause := context.Cause(ctx); cause != nil {
 			return nil, cause
 		}
-		selectedRoot, selectedSlot, selected := a.syncedData.SelectedHead()
-		if !selected || selectedRoot != baseBlockRoot {
-			return nil, errPreparationHeadChanged
-		}
-		if err := a.checkPreparationParent(baseBlockRoot, targetSlot, path); err != nil {
+		selectedSlot, err := a.checkPreparationHead(baseBlockRoot, targetSlot, path)
+		if err != nil {
 			return nil, err
 		}
 		payloadID, err := a.startPayloadBuildAttempt(ctx, payloadBuilder, preparationSlot, selectedSlot, head, attrs)
@@ -885,18 +878,24 @@ func (a *ApiHandler) startPayloadBuildForPreparation(
 	}
 }
 
-func (a *ApiHandler) checkPreparationParent(root common.Hash, targetSlot uint64, path gloasPayloadPath) error {
-	if path == gloasPayloadPathPreFork {
-		return nil
+func (a *ApiHandler) checkPreparationHead(root common.Hash, targetSlot uint64, path gloasPayloadPath) (uint64, error) {
+	selectedRoot, selectedSlot, selected := a.syncedData.SelectedHead()
+	if selected && selectedRoot != root {
+		return 0, errPreparationHeadChanged
 	}
-	currentPath, err := a.resolveGloasPayloadPath(root, targetSlot)
-	if err != nil {
-		return err
+	if path != gloasPayloadPathPreFork {
+		currentPath, err := a.resolveGloasPayloadPath(root, targetSlot)
+		if err != nil {
+			return 0, err
+		}
+		if currentPath != path {
+			return 0, errGloasPayloadPending
+		}
 	}
-	if currentPath != path {
-		return errGloasPayloadPending
+	if !selected {
+		return 0, errPreparationHeadChanged
 	}
-	return nil
+	return selectedSlot, nil
 }
 
 func (a *ApiHandler) startPayloadBuildAttempt(
