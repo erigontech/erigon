@@ -466,6 +466,55 @@ func TestInvIndexPruningCorrectness(t *testing.T) {
 	}) // scan_prune
 }
 
+func TestInvIndexScanPruneKeys(t *testing.T) {
+	t.Parallel()
+	db, ii := testDbAndInvertedIndex(t, 16)
+	tx := mdbxtest.BeginRw(t, db)
+	logEvery := time.NewTicker(time.Hour)
+	defer logEvery.Stop()
+
+	const far = 3_000_000_000 // a gap much longer than one delete chunk
+	const last = 2*pruneKeysChunk + 10
+	put := func(txNum uint64) {
+		for key := range byte(3) {
+			require.NoError(t, tx.Put(ii.KeysTable, binary.BigEndian.AppendUint64(nil, txNum), []byte{key}))
+		}
+	}
+	for txNum := range uint64(last) {
+		put(txNum)
+	}
+	for txNum := uint64(far); txNum < far+10; txNum++ {
+		put(txNum)
+	}
+	left := func() (txNums []uint64) {
+		c, err := tx.CursorDupSort(ii.KeysTable)
+		require.NoError(t, err)
+		defer c.Close()
+		for k, _, err := c.First(); k != nil; k, _, err = c.NextNoDup() {
+			require.NoError(t, err)
+			txNums = append(txNums, binary.BigEndian.Uint64(k))
+		}
+		return txNums
+	}
+	ic := ii.beginForTests()
+	defer ic.Close()
+	scanPrune := func(ctx context.Context) *InvertedIndexPruneStat {
+		stat, err := ic.TableScanningPrune(ctx, tx, 2, far+8, math.MaxUint64, logEvery, true, nil, nil, nil, prune.DefaultStorageMode)
+		require.NoError(t, err)
+		return stat
+	}
+
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.NotEqual(t, prune.Done, scanPrune(cancelled).Progress)
+	require.Len(t, left(), last+10)
+
+	stat := scanPrune(t.Context())
+	require.Equal(t, prune.Done, stat.Progress)
+	require.EqualValues(t, 3*(last-2+8), stat.PruneCountTx)
+	require.Equal(t, []uint64{0, 1, far + 8, far + 9}, left())
+}
+
 type throttleType string
 
 const throttle throttleType = "throttle"
