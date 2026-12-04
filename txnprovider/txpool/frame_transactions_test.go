@@ -3251,3 +3251,19 @@ func keyedFramePoolEnv(t *testing.T) (context.Context, *TxPool, common.Address) 
 	pool.ethBackend = &frameValidationBackend{payer: sender, balance: 1_000_000, valid: true}
 	return ctx, pool, sender
 }
+
+func TestAddedBlobsOfKeyedFrame(t *testing.T) {
+	_, pool, sender := keyedFramePoolEnv(t)
+	frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1}).Txn.(*types.FrameTransaction)
+	keyed := framePoolSlotWithBlob(t, frame)
+	keyed.SenderID = 7
+	ordinary := makeBlobSlot(1, false)
+	ordinary.SenderID, ordinary.Nonce = keyed.SenderID, keyed.Nonce
+	require.EqualValues(t, 1, pool.addedBlobs(keyed, senderPenalty{}))
+
+	pooled := newMetaTxn(keyed, false, 0)
+	pool.all.replaceOrInsert(pooled, pool.logger)
+	require.Zero(t, pool.addedBlobs(keyed, senderPenalty{}), "replaces the pooled keyed frame")
+	require.EqualValues(t, 2, pool.addedBlobs(&ordinary, senderPenalty{}), "account nonces do not conflict with keyed ones")
+	require.EqualValues(t, 1, pool.addedBlobs(keyed, senderPenalty{lowest: pooled}), "the penalty already removed the frame from the admission view")
+}

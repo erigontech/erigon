@@ -66,7 +66,7 @@ func TestDroppedNetZeroWrite(t *testing.T) {
 		{to: slowFactory},
 		{to: twice},
 	})
-	importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+	importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 		slot, err := st.GetState(accounts.InternAddress(factory), accounts.InternKey(common.BytesToHash([]byte{1})))
 		require.NoError(t, err)
 		require.True(t, slot.IsZero())

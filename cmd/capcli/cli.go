@@ -58,6 +58,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
+	cliutils "github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/estimate"
@@ -205,7 +206,7 @@ func retrieveAndSanitizeBlockFromRemoteEndpoint(ctx context.Context, beaconConfi
 	if r.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("checkpoint sync failed, bad status code %d", r.StatusCode)
 	}
-	marshaled, err := io.ReadAll(r.Body)
+	marshaled, err := io.ReadAll(blobfetch.RedactBody(r.Body))
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint sync read failed %w", err)
 	}
@@ -597,6 +598,9 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 		return err
 	}
 	dirs := datadir.New(r.Datadir)
+	if _, _, _, err := cliutils.SetCommitmentV3FromFiles(dirs); err != nil {
+		return err
+	}
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	if err != nil {
 		return err
@@ -629,6 +633,9 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 		return fmt.Errorf("opening chaindata for EL payload reads: %w", err)
 	}
 	defer chainDB.Close()
+	if err := dbstate.CheckChaindataTrie(ctx, chainDB, dirs); err != nil {
+		return err
+	}
 	erigonDBSettings, err := dbstate.ResolveErigonDBSettings(dirs, log.Root(), false)
 	if err != nil {
 		return err
@@ -736,32 +743,32 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 	if hRoot != wRoot {
 		haveState.PrintLeaves()
 		wantState.PrintLeaves()
-		for i := 0; i < haveState.ValidatorLength(); i++ {
-			haveState.ValidatorSet().Get(i)
+		for i := range min(haveState.ValidatorLength(), wantState.ValidatorLength()) {
+			have, want := haveState.ValidatorSet().Get(i), wantState.ValidatorSet().Get(i)
 			// Compare each field
-			if haveState.ValidatorSet().Get(i).PublicKey() != wantState.ValidatorSet().Get(i).PublicKey() {
-				log.Error("PublicKey mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).PublicKey(), "want", wantState.ValidatorSet().Get(i).PublicKey())
+			if have.PublicKey() != want.PublicKey() {
+				log.Error("PublicKey mismatch", "index", i, "have", have.PublicKey(), "want", want.PublicKey())
 			}
-			if haveState.ValidatorSet().Get(i).WithdrawalCredentials() != wantState.ValidatorSet().Get(i).WithdrawalCredentials() {
-				log.Error("WithdrawalCredentials mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).WithdrawalCredentials(), "want", wantState.ValidatorSet().Get(i).WithdrawalCredentials())
+			if have.WithdrawalCredentials() != want.WithdrawalCredentials() {
+				log.Error("WithdrawalCredentials mismatch", "index", i, "have", have.WithdrawalCredentials(), "want", want.WithdrawalCredentials())
 			}
-			if haveState.ValidatorSet().Get(i).EffectiveBalance() != wantState.ValidatorSet().Get(i).EffectiveBalance() {
-				log.Error("EffectiveBalance mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).EffectiveBalance(), "want", wantState.ValidatorSet().Get(i).EffectiveBalance())
+			if have.EffectiveBalance() != want.EffectiveBalance() {
+				log.Error("EffectiveBalance mismatch", "index", i, "have", have.EffectiveBalance(), "want", want.EffectiveBalance())
 			}
-			if haveState.ValidatorSet().Get(i).Slashed() != wantState.ValidatorSet().Get(i).Slashed() {
-				log.Error("Slashed mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).Slashed(), "want", wantState.ValidatorSet().Get(i).Slashed())
+			if have.Slashed() != want.Slashed() {
+				log.Error("Slashed mismatch", "index", i, "have", have.Slashed(), "want", want.Slashed())
 			}
-			if haveState.ValidatorSet().Get(i).ActivationEligibilityEpoch() != wantState.ValidatorSet().Get(i).ActivationEligibilityEpoch() {
-				log.Error("ActivationEligibilityEpoch mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).ActivationEligibilityEpoch(), "want", wantState.ValidatorSet().Get(i).ActivationEligibilityEpoch())
+			if have.ActivationEligibilityEpoch() != want.ActivationEligibilityEpoch() {
+				log.Error("ActivationEligibilityEpoch mismatch", "index", i, "have", have.ActivationEligibilityEpoch(), "want", want.ActivationEligibilityEpoch())
 			}
-			if haveState.ValidatorSet().Get(i).ActivationEpoch() != wantState.ValidatorSet().Get(i).ActivationEpoch() {
-				log.Error("ActivationEpoch mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).ActivationEpoch(), "want", wantState.ValidatorSet().Get(i).ActivationEpoch())
+			if have.ActivationEpoch() != want.ActivationEpoch() {
+				log.Error("ActivationEpoch mismatch", "index", i, "have", have.ActivationEpoch(), "want", want.ActivationEpoch())
 			}
-			if haveState.ValidatorSet().Get(i).ExitEpoch() != wantState.ValidatorSet().Get(i).ExitEpoch() {
-				log.Error("ExitEpoch mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).ExitEpoch(), "want", wantState.ValidatorSet().Get(i).ExitEpoch())
+			if have.ExitEpoch() != want.ExitEpoch() {
+				log.Error("ExitEpoch mismatch", "index", i, "have", have.ExitEpoch(), "want", want.ExitEpoch())
 			}
-			if haveState.ValidatorSet().Get(i).WithdrawableEpoch() != wantState.ValidatorSet().Get(i).WithdrawableEpoch() {
-				log.Error("WithdrawableEpoch mismatch", "index", i, "have", haveState.ValidatorSet().Get(i).WithdrawableEpoch(), "want", wantState.ValidatorSet().Get(i).WithdrawableEpoch())
+			if have.WithdrawableEpoch() != want.WithdrawableEpoch() {
+				log.Error("WithdrawableEpoch mismatch", "index", i, "have", have.WithdrawableEpoch(), "want", want.WithdrawableEpoch())
 			}
 		}
 		return fmt.Errorf("state mismatch: got %s, want %s", common.Hash(hRoot), common.Hash(wRoot))
@@ -789,17 +796,13 @@ func getBeaconJSON(ctx context.Context, beaconApiURL, path string, out any) (int
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		err = blobfetch.RedactURLError(err)
-		if urlErr, ok := errors.AsType[*url.Error](err); ok {
-			err = urlErr.Err
-		}
-		return 0, fmt.Errorf("beacon %s: %w", path, err)
+		return 0, fmt.Errorf("beacon %s: %w", path, blobfetch.RedactURLError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return resp.StatusCode, fmt.Errorf("beacon %s: bad status code %d", path, resp.StatusCode)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+	if err := json.NewDecoder(blobfetch.RedactBody(resp.Body)).Decode(out); err != nil {
 		return resp.StatusCode, fmt.Errorf("beacon %s: %w", path, err)
 	}
 	return resp.StatusCode, nil
@@ -885,7 +888,7 @@ func getBeaconState(ctx context.Context, beaconConfig *clparams.BeaconChainConfi
 	if r.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("checkpoint sync failed, bad status code %d", r.StatusCode)
 	}
-	marshaled, err := io.ReadAll(r.Body)
+	marshaled, err := io.ReadAll(blobfetch.RedactBody(r.Body))
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint sync read failed %w", err)
 	}
@@ -1046,7 +1049,7 @@ func timeRequest(ctx context.Context, uri, accept, method, body string) (time.Du
 	if r.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("bad status code %d", r.StatusCode)
 	}
-	_, err = io.ReadAll(r.Body) // we wait for the body to be read
+	_, err = io.ReadAll(blobfetch.RedactBody(r.Body)) // we wait for the body to be read
 	if err != nil {
 		return 0, err
 	}

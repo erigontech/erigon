@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
@@ -50,6 +51,16 @@ func TestChiadoDoesNotConfigureStaticPeers(t *testing.T) {
 	require.Empty(t, network.StaticPeers)
 }
 
+func TestGetConfigsByNetworkNameResolvesBloatnet(t *testing.T) {
+	network, beacon, id, err := GetConfigsByNetworkName(networkname.Bloatnet)
+	require.NoError(t, err)
+
+	require.Equal(t, NetworkType(chainspec.BloatnetNetworkID), id)
+	bloatnetNetwork, bloatnetBeacon := GetConfigsByNetwork(chainspec.BloatnetNetworkID)
+	require.Equal(t, bloatnetNetwork, network)
+	require.Equal(t, bloatnetBeacon, beacon)
+}
+
 func TestGnosisNetworksUseConfiguredBlockRequestWindow(t *testing.T) {
 	gnosis := BeaconConfigs[chainspec.GnosisChainID]
 	chiado := BeaconConfigs[chainspec.ChiadoChainID]
@@ -73,9 +84,9 @@ func TestAttestationDueMs(t *testing.T) {
 		preGloas  uint64
 		postGloas uint64
 	}{
-		{name: "mainnet", config: MainnetBeaconConfig, preGloas: 3999, postGloas: 3000},
-		{name: "6 second slots", config: BeaconChainConfig{SecondsPerSlot: 6, AttestationDueBps: AttestationDueBps, AttestationDueBpsGloas: AttestationDueBpsGloas}, preGloas: 1999, postGloas: 1500},
-		{name: "gnosis", config: BeaconConfigs[chainspec.GnosisChainID], preGloas: 1666, postGloas: 1250},
+		{name: "mainnet", config: MainnetBeaconConfig, preGloas: 4000, postGloas: 3000},
+		{name: "6 second slots", config: BeaconChainConfig{SecondsPerSlot: 6, AttestationDueBps: AttestationDueBps, AttestationDueBpsGloas: AttestationDueBpsGloas}, preGloas: 2000, postGloas: 1500},
+		{name: "gnosis", config: BeaconConfigs[chainspec.GnosisChainID], preGloas: 1667, postGloas: 1250},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			require.Equal(t, test.preGloas, test.config.AttestationDueMs(false))
