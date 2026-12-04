@@ -18,7 +18,6 @@ package stateless
 import (
 	"errors"
 	"fmt"
-	"maps"
 
 	"github.com/holiman/uint256"
 
@@ -40,8 +39,9 @@ var (
 )
 
 // witnessState serves reads from the trie a witness proves and buffers
-// writes until flush applies them to it.
+// writes, which apply puts on a trie.
 type witnessState struct {
+	// t is the witness's trie: only the block's final apply changes it.
 	t     *trie.Trie
 	codes map[common.Hash][]byte
 
@@ -59,11 +59,16 @@ var (
 // newWitnessState builds the state whose root is root from witness trie
 // nodes in any order and the bytecodes they reference.
 func newWitnessState(nodes, codes [][]byte, root common.Hash) (*witnessState, error) {
-	s := &witnessState{codes: make(map[common.Hash][]byte, len(codes))}
+	s := &witnessState{
+		codes:    make(map[common.Hash][]byte, len(codes)),
+		accounts: map[common.Address]*accounts.Account{},
+		storage:  map[common.Address]map[common.Hash]uint256.Int{},
+		created:  map[common.Address]struct{}{},
+		deleted:  map[common.Address]struct{}{},
+	}
 	for _, code := range codes {
 		s.codes[crypto.Keccak256Hash(code)] = code
 	}
-	s.reset()
 	if root == empty.RootHash {
 		s.t = trie.New(common.Hash{})
 		return s, nil
@@ -85,13 +90,6 @@ func newWitnessState(nodes, codes [][]byte, root common.Hash) (*witnessState, er
 	}
 	s.t = t
 	return s, nil
-}
-
-func (s *witnessState) reset() {
-	s.accounts = map[common.Address]*accounts.Account{}
-	s.storage = map[common.Address]map[common.Hash]uint256.Int{}
-	s.created = map[common.Address]struct{}{}
-	s.deleted = map[common.Address]struct{}{}
 }
 
 func (s *witnessState) ReadAccountData(address accounts.Address) (*accounts.Account, error) {
@@ -207,47 +205,32 @@ func (s *witnessState) CreateContract(address accounts.Address) error {
 }
 
 // pendingRoot returns the root the buffered writes give the witness's state,
-// leaving s as it is: the root a flush of the same writes on a fresh witness
-// state returns. s's trie must be the witness's, which no flush has changed.
+// leaving s as it is.
 func (s *witnessState) pendingRoot() (common.Hash, error) {
 	// The copy keeps the node hashes this caches: it rehashes only the paths
 	// the writes change.
 	s.t.Hash()
-	fresh := &witnessState{t: s.t.Copy()}
-	fresh.reset()
-	// flush sets the accounts' storage roots.
-	for addr, acc := range s.accounts {
-		if acc != nil {
-			c := new(accounts.Account)
-			c.Copy(acc)
-			acc = c
-		}
-		fresh.accounts[addr] = acc
-	}
-	for addr, slots := range s.storage {
-		fresh.storage[addr] = maps.Clone(slots)
-	}
-	maps.Copy(fresh.created, s.created)
-	maps.Copy(fresh.deleted, s.deleted)
-	return fresh.flush()
+	return s.apply(s.t.Copy())
 }
 
-// flush applies the buffered writes to the trie and returns its root.
-// Deletions come after every insertion: one that collapses a branch needs
-// its remaining child, which an insertion into the same branch may spare.
-func (s *witnessState) flush() (common.Hash, error) {
+// apply puts the buffered writes on t and returns its root, leaving the
+// buffers as they are. Deletions come after every insertion: one that
+// collapses a branch needs its remaining child, which an insertion into the
+// same branch may spare.
+func (s *witnessState) apply(t *trie.Trie) (common.Hash, error) {
 	for addr := range s.created {
-		if acc := s.accounts[addr]; acc != nil {
-			acc.Root = empty.RootHash
-		}
 		addrHash := crypto.Keccak256Hash(addr[:])
-		s.t.DeleteSubtree(addrHash[:])
+		t.DeleteSubtree(addrHash[:])
 	}
 	for addr, acc := range s.accounts {
-		if acc != nil {
-			addrHash := crypto.Keccak256Hash(addr[:])
-			s.t.UpdateAccount(addrHash[:], acc)
+		if acc == nil {
+			continue
 		}
+		if _, ok := s.created[addr]; ok {
+			acc = withRoot(acc, empty.RootHash)
+		}
+		addrHash := crypto.Keccak256Hash(addr[:])
+		t.UpdateAccount(addrHash[:], acc)
 	}
 	for addr, slots := range s.storage {
 		acc := s.accounts[addr]
@@ -257,52 +240,58 @@ func (s *witnessState) flush() (common.Hash, error) {
 		addrHash := crypto.Keccak256Hash(addr[:])
 		for k, v := range slots {
 			if !v.IsZero() {
-				s.t.Update(dbutils.GenerateCompositeTrieKey(addrHash, crypto.Keccak256Hash(k[:])), v.Bytes())
+				t.Update(dbutils.GenerateCompositeTrieKey(addrHash, crypto.Keccak256Hash(k[:])), v.Bytes())
 			}
 		}
 		for k, v := range slots {
 			if v.IsZero() {
-				if err := s.delete(dbutils.GenerateCompositeTrieKey(addrHash, crypto.Keccak256Hash(k[:])), true); err != nil {
+				if err := deleteKey(t, dbutils.GenerateCompositeTrieKey(addrHash, crypto.Keccak256Hash(k[:])), true); err != nil {
 					return common.Hash{}, err
 				}
 			}
 		}
-		ok, root, err := s.t.DeepHash(addrHash[:])
+		ok, root, err := t.DeepHash(addrHash[:])
 		if err != nil {
 			return common.Hash{}, err
 		}
 		if !ok {
 			return common.Hash{}, fmt.Errorf("%w: storage of %x", ErrIncompleteWitness, addr)
 		}
-		acc.Root = root
-		s.t.UpdateAccount(addrHash[:], acc)
+		t.UpdateAccount(addrHash[:], withRoot(acc, root))
 	}
 	for addr, acc := range s.accounts {
 		if acc == nil {
 			addrHash := crypto.Keccak256Hash(addr[:])
-			if err := s.delete(addrHash[:], false); err != nil {
+			if err := deleteKey(t, addrHash[:], false); err != nil {
 				return common.Hash{}, err
 			}
 		}
 	}
-	s.reset()
-	return s.t.Hash(), nil
+	return t.Hash(), nil
 }
 
-// delete removes an account, or a storage slot by its composite key, from
-// the trie. Deleting can reduce a branch to its one remaining child, and the
+// withRoot returns a copy of acc with the storage root root.
+func withRoot(acc *accounts.Account, root common.Hash) *accounts.Account {
+	c := new(accounts.Account)
+	c.Copy(acc)
+	c.Root = root
+	return c
+}
+
+// deleteKey removes an account, or a storage slot by its composite key, from
+// t. Deleting can reduce a branch to its one remaining child, and the
 // canonical result depends on that child's node kind: a witness holding the
 // child by hash alone cannot give it.
-func (s *witnessState) delete(key []byte, storage bool) error {
+func deleteKey(t *trie.Trie, key []byte, storage bool) error {
 	var present bool
 	if storage {
-		v, ok := s.t.Get(key)
+		v, ok := t.Get(key)
 		if !ok {
 			return fmt.Errorf("%w: deleted slot %x", ErrIncompleteWitness, key)
 		}
 		present = len(v) > 0
 	} else {
-		acc, ok := s.t.GetAccount(key)
+		acc, ok := t.GetAccount(key)
 		if !ok {
 			return fmt.Errorf("%w: deleted account %x", ErrIncompleteWitness, key)
 		}
@@ -311,10 +300,10 @@ func (s *witnessState) delete(key []byte, storage bool) error {
 	if !present {
 		return nil
 	}
-	if collapsesOntoHash(s.t, key, storage) {
+	if collapsesOntoHash(t, key, storage) {
 		return fmt.Errorf("%w: sibling of deleted %x", ErrIncompleteWitness, key)
 	}
-	s.t.Delete(key)
+	t.Delete(key)
 	return nil
 }
 

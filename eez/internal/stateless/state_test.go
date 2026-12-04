@@ -98,7 +98,7 @@ func TestDeleteNeedsSibling(t *testing.T) {
 			ws, err := newWitnessState(tc.nodes, nil, tr.Hash())
 			require.NoError(t, err)
 			require.NoError(t, ws.DeleteAccount(accounts.InternAddress(alice), nil))
-			root, err := ws.flush()
+			root, err := ws.apply(ws.t)
 			require.ErrorIs(t, err, tc.err)
 			if tc.err == nil {
 				require.Equal(t, want, root)
@@ -131,7 +131,7 @@ func TestDeleteNeedsSibling(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, ws.UpdateAccountData(addr, nil, acc))
 			require.NoError(t, ws.WriteAccountStorage(addr, 0, accounts.InternKey(slot1), *uint256.NewInt(1), uint256.Int{}))
-			root, err := ws.flush()
+			root, err := ws.apply(ws.t)
 			require.ErrorIs(t, err, tc.err)
 			if tc.err == nil {
 				require.Equal(t, want, root)
@@ -157,8 +157,8 @@ func writeSlot(t *testing.T, ws *witnessState, slot common.Hash, value uint64) {
 }
 
 // TestPendingRootStartsFromTheWitness: a slot one prefix writes and a later
-// one clears leaves the parent's root. Flushed at the first prefix, the trie
-// would need, to clear it, a node the witness holds by hash only.
+// one clears leaves the parent's root. Applied to the live trie at the first
+// prefix, it would need, to clear it, a node the witness holds by hash only.
 func TestPendingRootStartsFromTheWitness(t *testing.T) {
 	var a, b, x common.Hash
 	for i := 1; i < 256 && a == (common.Hash{}); i++ {
@@ -193,24 +193,24 @@ func TestPendingRootStartsFromTheWitness(t *testing.T) {
 	cleared, err := ws.pendingRoot()
 	require.NoError(t, err)
 	require.Equal(t, pre, cleared)
-	root, err := ws.flush()
+	root, err := ws.apply(ws.t)
 	require.NoError(t, err)
 	require.Equal(t, pre, root)
 
-	flushed, err := newWitnessState(nodes, nil, pre)
+	live, err := newWitnessState(nodes, nil, pre)
 	require.NoError(t, err)
-	writeSlot(t, flushed, x, 5)
-	_, err = flushed.flush()
+	writeSlot(t, live, x, 5)
+	_, err = live.apply(live.t)
 	require.NoError(t, err)
-	writeSlot(t, flushed, x, 0)
-	_, err = flushed.flush()
+	writeSlot(t, live, x, 0)
+	_, err = live.apply(live.t)
 	require.ErrorIs(t, err, ErrIncompleteWitness)
 }
 
-// TestFlushInsertsBeforeDeleting: a slot deleted beside a sibling the
+// TestApplyInsertsBeforeDeleting: a slot deleted beside a sibling the
 // witness holds by hash, while another is inserted into the same branch,
 // keeps the branch whatever order the writes come in.
-func TestFlushInsertsBeforeDeleting(t *testing.T) {
+func TestApplyInsertsBeforeDeleting(t *testing.T) {
 	b, d, c := common.Hash{1}, common.Hash{}, common.Hash{}
 	bn, _ := nibbles(b)
 	for i := 2; i < 256; i++ {
@@ -233,7 +233,7 @@ func TestFlushInsertsBeforeDeleting(t *testing.T) {
 		require.NoError(t, err)
 		writeSlot(t, ws, b, 0)
 		writeSlot(t, ws, c, 7)
-		_, err = ws.flush()
+		_, err = ws.apply(ws.t)
 		require.NoError(t, err)
 	}
 }

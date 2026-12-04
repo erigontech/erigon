@@ -72,7 +72,7 @@ type options struct {
 // WithPrefixRoots records, for each n of prefixes, the state root after the
 // block's initialization and its first n transactions, before finalization.
 // Each is the root their writes give the witness's state, as a block of
-// those transactions alone would flush: it needs the nodes that block's root
+// those transactions alone would give: it needs the nodes that block's root
 // needs, no other.
 func WithPrefixRoots(prefixes []int) Option {
 	return func(o *options) { o.prefixes = prefixes }
@@ -200,7 +200,7 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 	if err := receipts.EndTx(ibs, chainRules, ws); err != nil {
 		return nil, fmt.Errorf("block %d: finalize: %w", block.NumberU64(), err)
 	}
-	if res.StateRoot, err = ws.flush(); err != nil {
+	if res.StateRoot, err = ws.apply(ws.t); err != nil {
 		return nil, err
 	}
 	return res, nil
