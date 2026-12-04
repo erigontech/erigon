@@ -22,9 +22,7 @@ import (
 	"maps"
 	"math/rand"
 	randv2 "math/rand/v2"
-	"runtime"
 	"slices"
-	"sync"
 	"testing"
 
 	keccak "github.com/erigontech/fastkeccak"
@@ -941,13 +939,6 @@ func leafRefFixtures(t *testing.T) []leafRefFixture {
 		n.addLeaf(nib, byte(nib), value...)
 	}
 	data := encodeRecord(n, 1, nil)
-	var encodedLen int
-	for nib := range 16 {
-		encoded, err := appendLeafEncoding(n, nib, false, nil)
-		require.NoError(t, err)
-		encodedLen += len(encoded)
-	}
-	require.LessOrEqual(t, encodedLen, len(leafRefsScratch{}.encodings), "16 long account leaves fit the pooled scratch")
 	add(AccountNodeKey(n.path, nil), data, n)
 	add([]byte{PlaneAccount, 1}, data, n)
 	return fixtures
@@ -1035,77 +1026,16 @@ func TestComputeLeafRefsPreservesNilAndErrors(t *testing.T) {
 	}
 }
 
-func TestComputeLeafRefsHashesLongLeavesInOneCall(t *testing.T) {
-	fixtures := leafRefFixtures(t)
-	var calls []int
-	original := sumMany256
-	t.Cleanup(func() { sumMany256 = original })
-	sumMany256 = func(msgs [][]byte, out [][32]byte) {
-		calls = append(calls, len(msgs))
-		keccak.SumMany256(msgs, out)
+func TestComputeLeafRefsAllocations(t *testing.T) {
+	if race.Enabled {
+		t.Skip("race instrumentation moves the stack arrays to the heap")
 	}
-	for _, f := range fixtures {
-		calls = nil
-		_, err := ComputeLeafRefs(f.key, f.data)
-		require.NoError(t, err)
+	for _, f := range leafRefFixtures(t) {
+		want := 2.0
 		if len(f.hashes) == 0 {
-			require.Empty(t, calls, "key %x", f.key)
-			continue
+			want = 0
 		}
-		require.Equal(t, []int{len(f.hashes)}, calls, "key %x", f.key)
-	}
-}
-
-func TestComputeLeafRefsConcurrentCallsKeepTheirOwnRefs(t *testing.T) {
-	fixtures := leafRefFixtures(t)
-	got := make([]*commitment.LeafRefs, len(fixtures))
-	errs := make([]error, len(fixtures))
-	const workers = 8
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	for worker := range workers {
-		wg.Go(func() {
-			<-start
-			for i := worker; i < len(fixtures); i += workers {
-				f := fixtures[i]
-				got[i], errs[i] = ComputeLeafRefs(f.key, f.data)
-			}
-		})
-	}
-	close(start)
-	wg.Wait()
-	for i, f := range fixtures {
-		require.NoError(t, errs[i], "key %x", f.key)
-		if len(f.hashes) == 0 {
-			require.Nil(t, got[i], "key %x", f.key)
-			continue
-		}
-		require.NotNil(t, got[i], "key %x", f.key)
-		require.Equal(t, f.hashes, got[i].Refs, "key %x", f.key)
-	}
-}
-
-func TestComputeLeafRefsInlineAfterGCAllocations(t *testing.T) {
-	n := newNode(PlaneStorage, bytes.Repeat([]byte{1}, 63)...)
-	n.addLeaf(0, 0, 1)
-	n.addLeaf(1, 0, 2)
-	key := StorageNodeKey([32]byte{}, n.path, nil)
-	data := encodeRecord(n, len(n.path), nil)
-	require.NoError(t, Validate(data, len(n.path)))
-	var refs *commitment.LeafRefs
-	var err error
-	warmup := true
-	allocs := testing.AllocsPerRun(1, func() {
-		refs, err = ComputeLeafRefs(key, data)
-		if warmup {
-			runtime.GC()
-			runtime.GC()
-			warmup = false
-		}
-	})
-	require.NoError(t, err)
-	require.Nil(t, refs)
-	if allocs != 0 {
-		t.Fatalf("inline-only record after GC: %.0f allocations, want 0", allocs)
+		allocs := testing.AllocsPerRun(10, func() { _, _ = ComputeLeafRefs(f.key, f.data) })
+		require.Equal(t, want, allocs, "key %x", f.key)
 	}
 }

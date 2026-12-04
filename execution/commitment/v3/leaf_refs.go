@@ -18,19 +18,11 @@ package v3
 
 import (
 	"math/bits"
-	"sync"
+
+	keccak "github.com/erigontech/fastkeccak"
 
 	"github.com/erigontech/erigon/execution/commitment"
 )
-
-const leafRefsMaxLeaves = 16
-
-type leafRefsScratch struct {
-	msgs      [leafRefsMaxLeaves][]byte
-	encodings [leafRefsMaxLeaves * leafRefScratch]byte
-}
-
-var leafRefsScratchPool = sync.Pool{New: func() any { return new(leafRefsScratch) }}
 
 type leafRefSource interface {
 	LeafRefs(key, data []byte) *commitment.LeafRefs
@@ -62,49 +54,29 @@ func ComputeLeafRefs(key, data []byte) (*commitment.LeafRefs, error) {
 	}
 	var path [64]byte
 	n := node{path: path[:depth], record: record, layout: l, plane: plane, childMask: l.child, leafMask: l.leaf, hashMask: l.child &^ l.leaf}
-	var inline [leafRefScratch]byte
-	var firstLongLen int
-	var firstNib int
+	var encodings [16 * leafRefScratch]byte
+	var msgs [16][]byte
+	enc, count := encodings[:0], 0
 	var mask uint16
 	for m := l.leaf; m != 0; m &= m - 1 {
 		nib := bits.TrailingZeros16(m)
-		encoded, err := appendLeafEncoding(&n, nib, false, inline[:0])
-		if err != nil {
+		start := len(enc)
+		var err error
+		if enc, err = appendLeafEncoding(&n, nib, false, enc); err != nil {
 			return nil, err
 		}
-		if len(encoded) < 32 {
+		if len(enc)-start < 32 {
 			continue
 		}
-		firstLongLen = len(encoded)
-		firstNib = nib
 		mask |= uint16(1) << nib
-		break
+		msgs[count] = enc[start:]
+		count++
 	}
-	if firstLongLen == 0 {
+	if mask == 0 {
 		return nil, nil
 	}
-	scratch := leafRefsScratchPool.Get().(*leafRefsScratch)
-	defer leafRefsScratchPool.Put(scratch)
-	msgs := scratch.msgs[:0]
-	encodings := scratch.encodings[:firstLongLen]
-	copy(encodings, inline[:firstLongLen])
-	msgs = append(msgs, encodings)
-	for m := l.leaf &^ ((uint16(1) << uint(firstNib+1)) - 1); m != 0; m &= m - 1 {
-		nib := bits.TrailingZeros16(m)
-		start := len(encodings)
-		encoded, err := appendLeafEncoding(&n, nib, false, encodings)
-		if err != nil {
-			return nil, err
-		}
-		encodings = encoded
-		if len(encoded)-start < 32 {
-			continue
-		}
-		mask |= uint16(1) << nib
-		msgs = append(msgs, encoded[start:])
-	}
-	refs := &commitment.LeafRefs{Mask: mask, Refs: make([][32]byte, len(msgs))}
-	sumMany256(msgs, refs.Refs)
+	refs := &commitment.LeafRefs{Mask: mask, Refs: make([][32]byte, count)}
+	keccak.SumMany256(msgs[:count], refs.Refs)
 	return refs, nil
 }
 
