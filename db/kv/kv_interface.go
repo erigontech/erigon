@@ -769,8 +769,8 @@ type HasSpaceDirty interface {
 	SpaceDirty() (uint64, uint64, error)
 }
 
-// HasDeleteRange deletes the first limit keys in [from, to) and returns the number
-// removed; to==nil deletes through the last key, limit==0 deletes all. mdbx implements
+// HasDeleteRange deletes the first limit keys in [from, to) and returns the number of
+// key-value pairs removed; to==nil deletes through the last key, limit==0 deletes all. mdbx implements
 // it as a native bulk B-tree cut — far faster than per-key deletion; other backends may
 // emulate it by iterating, so hot-path callers should prefer the mdbx-backed tx.
 type HasDeleteRange interface {

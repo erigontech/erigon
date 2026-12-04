@@ -1389,7 +1389,7 @@ func (tx *MdbxTx) ClearTable(bucket string) error {
 // DeleteRange removes keys in [from, to) using mdbx's native bulk range-delete,
 // which cuts whole pages and branches out of the B-tree at once. to==nil deletes
 // through the last key. A non-zero limit deletes at most that many keys, the first
-// ones of the range. Returns the number of keys removed.
+// ones of the range, with all their values. Returns the number of key-value pairs removed.
 func (tx *MdbxTx) DeleteRange(table string, from, to []byte, limit int) (uint64, error) {
 	beginC, err := tx.RwCursor(table)
 	if err != nil {

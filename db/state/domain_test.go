@@ -3520,10 +3520,8 @@ func TestDomain_KeyPosResetOnCollisionRetry(t *testing.T) {
 	}
 }
 
-// TestDomain_DeletedKeyNotResurrectedByFiles is a regression test for the bug
-// where getLatestFromDb discards deletion entries whose step is already covered
-// by frozen files. Since frozen files lack tombstones, the fallthrough to
-// getLatestFromFiles returns a stale pre-deletion value.
+// TestDomain_DeletedKeyNotResurrectedByFiles checks that a key stays deleted
+// when files cover the step of its deletion and an older file has its value.
 func TestDomain_DeletedKeyNotResurrectedByFiles(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
@@ -3574,11 +3572,10 @@ func TestDomain_DeletedKeyNotResurrectedByFiles(t *testing.T) {
 
 	v, _, found, err := domainRoTx.GetLatest(key, roTx)
 	require.NoError(err)
-	// The key was deleted at step 1. The deletion entry in DB must be
-	// authoritative even though step 1 is covered by frozen files.
-	// Without the fix, getLatestFromDb discards the deletion entry and
-	// getLatestFromFiles returns stale "value1" from the step 0 file.
-	require.True(found, "deletion entry should be found in DB")
+	// The key was deleted at step 1. Files cover that step, so its DB row is
+	// not read: the deletion entry of the step 1 file must hide "value1" of
+	// the step 0 file.
+	require.True(found, "deletion entry should be found in the step 1 file")
 	require.Empty(v, "deleted key should have empty value, got %q", v)
 }
 
