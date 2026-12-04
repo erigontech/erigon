@@ -126,9 +126,16 @@ func listenUnder(t *testing.T, svc *Service, admission Admission) string {
 	e, err := NewEndpoint(EndpointConfig{Listen: "127.0.0.1:0", Admission: admission})
 	require.NoError(t, err)
 	lis := localListener(t)
+	// Stopped after the test's clients close: a client still open when the
+	// server stops reconnects, and that connection holds the stop to
+	// stopTimeout.
+	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- e.serve(t.Context(), svc, lis) }()
-	t.Cleanup(func() { require.NoError(t, <-done) })
+	go func() { done <- e.serve(ctx, svc, lis) }()
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, <-done)
+	})
 	return lis.Addr().String()
 }
 
