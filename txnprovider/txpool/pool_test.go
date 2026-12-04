@@ -4053,6 +4053,36 @@ func TestDeferredSetCodeInputsSharePreparationRetry(t *testing.T) {
 	require.Equal(t, 1, retries.reads, "both inputs should share one preparation retry")
 }
 
+func TestDeferredSetCodeSharesRetryAcrossSenderPenalties(t *testing.T) {
+	ctx, pool, _, _ := newTestPool(t)
+	senders := []common.Address{{1}, {2}, {3}, {4}}
+	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, senders...), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	pool.cfg.AccountSlots = 1
+
+	var pooled, inputs TxnSlots
+	var want []txpoolcfg.DiscardReason
+	for i, sender := range senders {
+		feeCap := uint64(i + 2) // Give each sender's transactions distinct hashes.
+		for nonce := range uint64(2) {
+			pooled.Append(encodeRemoteTxn(t, newTestTxnSlot(nonce, 0, 1, feeCap, 100_000)), sender[:], false)
+		}
+		inputs.Append(encodeRemoteTxn(t, newTestTxnSlot(2, 0, 1, feeCap, 100_000)), sender[:], false)
+		inputs.Append(encodeRemoteTxn(t, newTestSetCodeTxnSlot(3, 0, 1, feeCap, 100_000)), sender[:], false)
+		want = append(want, txpoolcfg.Spammer, txpoolcfg.Success)
+	}
+	pool.AddRemoteTxns(ctx, pooled, nil, nil)
+	require.NoError(t, pool.processRemoteTxns(ctx))
+	require.Len(t, pool.byHash, 2*len(senders))
+
+	cache := &stateViewProbe{Cache: pool._stateCache}
+	pool._stateCache = cache
+	pool.AddRemoteTxns(ctx, inputs, nil, nil)
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, want, reasons)
+	require.LessOrEqual(t, cache.views, 3, "one precheck, one pass to plan the penalties, and one to admit the batch")
+}
+
 func TestPreparationRetryRechecksEarlierGasLimitRejection(t *testing.T) {
 	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 	setCode := remoteSetCodeTxn(t, 1, 1)
@@ -4185,6 +4215,49 @@ func TestBlobNonceRetryWaitsForPenaltiesAcrossPreparation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant, txpoolcfg.Success, txpoolcfg.Spammer}, reasons)
 	require.NotContains(t, pool.byHash, string(highest.IDHash[:]), "the sender penalty must evict nonce 2")
+}
+
+type publishOnAccountRead struct {
+	kvcache.CacheView
+	address common.Address
+	publish func()
+}
+
+func (v publishOnAccountRead) Get(key []byte) ([]byte, error) {
+	if bytes.Equal(key, v.address[:]) {
+		v.publish()
+	}
+	return v.CacheView.Get(key)
+}
+
+func TestPartialAdmissionRetriesWhenBlobNoLongerNeedsPreparation(t *testing.T) {
+	ctx := t.Context()
+	pool, blob := nonceRetryBlob(t, "Prague", 100)
+	sender, other := common.Address{1}, common.Address{2}
+	cache := kvcache.NewLatestBatchCache()
+	cache.OnNewBlock(newBlockChangeForAccounts(common.Hash{1}, blob.Nonce, sender, other))
+	pool._stateCache = cache
+	pool.discardReasonsLRU.Add(string(blob.IDHash[:]), txpoolcfg.NonceTooDistant)
+
+	var slots TxnSlots
+	slots.Append(blob, sender[:], false)
+	slots.Append(remoteSetCodeTxn(t, 0, 1), other[:], false)
+	slots.Append(newTestSenderTxnSlot(t, sender, 0), sender[:], false)
+	batch := newAdmissionBatch(slots, nil)
+	err := pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+		// Admission has already found the blob eligible when it reads the next
+		// sender. The updated nonce makes the blob ineligible in the final gap check.
+		publish := func() { cache.OnNewBlock(newBlockChangeForAccounts(common.Hash{2}, 1, sender, other)) }
+		return pool.validateTxns(&batch, publishOnAccountRead{view, other, publish})
+	})
+	require.Equal(t, txpoolcfg.NonceTooDistant, batch.txns[0].reason)
+	require.ErrorIs(t, err, errPreparationRequired, "the last input still needs a full validation pass")
+
+	pool.prepareCandidates(&batch)
+	require.NoError(t, pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+		return pool.validateTxns(&batch, view)
+	}))
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant, txpoolcfg.NonceTooLow, txpoolcfg.NonceTooLow}, batch.reasons())
 }
 
 func TestBlobNonceRetryEligibilityChanges(t *testing.T) {

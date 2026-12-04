@@ -76,11 +76,10 @@ func (p *TxPool) RejectFramePrefix(hash common.Hash) {
 }
 
 type frameValidationResult struct {
-	validation           *protocol.FrameValidation
-	reason               txpoolcfg.DiscardReason
-	headChanged          bool
-	senderConflict       bool
-	canReuseSidecarCheck bool
+	validation     *protocol.FrameValidation
+	reason         txpoolcfg.DiscardReason
+	headChanged    bool
+	senderConflict bool
 }
 
 // frameRevalidationBatch ties parked entries to the pool's state view while

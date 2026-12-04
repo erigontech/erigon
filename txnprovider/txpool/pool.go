@@ -1803,15 +1803,16 @@ func (p *TxPool) withLockedState(ctx context.Context, txns *TxnSlots, f func(kv.
 // promotion. The installed entry keeps that input's discard reason even if
 // another input shares its hash or the bounded discard cache evicts the hash.
 type txnAdmission struct {
-	txn              *TxnSlot
-	installed        *metaTxn
-	source           remoteSource
-	frame            frameValidationResult
-	sender           common.Address
-	reason           txpoolcfg.DiscardReason
-	fixedReason      txpoolcfg.DiscardReason // sidecar failure or skipped proof check kept across retries
-	local            bool
-	needsPreparation bool // SetCode signer recovery or type-3 sidecar verification is still pending
+	txn                  *TxnSlot
+	installed            *metaTxn
+	source               remoteSource
+	frame                frameValidationResult
+	sender               common.Address
+	reason               txpoolcfg.DiscardReason
+	fixedReason          txpoolcfg.DiscardReason // sidecar failure or skipped proof check kept across retries
+	local                bool
+	needsPreparation     bool // SetCode signer recovery or type-3 sidecar verification is still pending
+	canReuseSidecarCheck bool
 }
 
 type admissionBatch struct {
@@ -1908,19 +1909,14 @@ func (p *TxPool) precheckCandidate(a *txnAdmission, batch *admissionBatch, view 
 	return p.precheckBlobNonceGap(a, batch, view)
 }
 
-func (p *TxPool) shouldRecheckBlobNonceGap(a *txnAdmission, batch *admissionBatch) bool {
-	if a.reason != txpoolcfg.NotSet || a.txn.TxType() != BlobTxnType || batch.hasFrames || p.cfg.MaxNonceGap == 0 {
-		return false
-	}
-	reason, _ := p.discardReasonsLRU.Peek(string(a.txn.IDHash[:]))
-	return reason == txpoolcfg.NonceTooDistant
-}
-
 func (p *TxPool) precheckBlobNonceGap(a *txnAdmission, batch *admissionBatch, view *admissionView) error {
-	if !p.shouldRecheckBlobNonceGap(a, batch) {
+	txn := a.txn
+	if a.reason != txpoolcfg.NotSet || txn.TxType() != BlobTxnType || batch.hasFrames || p.cfg.MaxNonceGap == 0 {
 		return nil
 	}
-	txn := a.txn
+	if reason, _ := p.discardReasonsLRU.Peek(string(txn.IDHash[:])); reason != txpoolcfg.NonceTooDistant {
+		return nil
+	}
 	evicted := view.bySender[txn.SenderID]
 	if p.hasParkedLegacyFrame(txn.SenderID) && !evicted.contains(p.all.senderIDFrameTxn[txn.SenderID]) {
 		return nil
@@ -1946,8 +1942,8 @@ func (p *TxPool) precheckBlobNonceGap(a *txnAdmission, batch *admissionBatch, vi
 }
 
 // SetCode signer recovery and type-3 sidecar verification run outside the pool
-// lock at most once per input. Each preparation retry finishes or skips that work
-// for at least one more input.
+// lock at most once per input. With a stable state view, each preparation retry
+// finishes or skips that work for at least one more input.
 func (p *TxPool) prepareCandidates(batch *admissionBatch) {
 	var offenders kzgOffenders
 	for i := range batch.txns {
@@ -2018,11 +2014,11 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 		}
 		if a.reason == txpoolcfg.NotSet {
 			if a.needsPreparation {
-				// For a local blob previously rejected as NonceTooDistant, keep
-				// planning penalties. A later penalty can remove a predecessor
-				// the blob needs and make proof verification unnecessary.
+				// Keep planning penalties past SetCode and local blobs. A pending remote
+				// proof can skip a later penalty and change the slots available to other
+				// inputs. Frame batches have no later remote penalties to plan.
 				retryAfterPreparation = true
-				view.precheckOnly = !a.local || !p.shouldRecheckBlobNonceGap(a, batch)
+				view.precheckOnly = batch.hasFrames || (!a.local && a.txn.TxType() == BlobTxnType)
 				continue
 			}
 			if err := p.validateCandidate(a, &view, batch.cellsByHash, false); err != nil {
@@ -2049,7 +2045,9 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 			}
 		}
 	}
-	if retryAfterPreparation {
+	// A nonce update can leave nothing to prepare. A pass that skipped validation
+	// must still retry before it applies penalties or inserts transactions.
+	if view.precheckOnly || retryAfterPreparation {
 		return errPreparationRequired
 	}
 	for _, mt := range view.evicted {
@@ -2069,17 +2067,17 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view *admissionView, cells b
 			// under the lock. Recheck blob limits on every pass because pool usage can change.
 			if reason := p.validateBlobTxn(a.txn, a.local, view); reason != txpoolcfg.Success {
 				a.reason = reason
-			} else if !a.frame.canReuseSidecarCheck {
+			} else if !a.canReuseSidecarCheck {
 				// Osaka changes the proof format and Amsterdam starts collecting cells.
-				// If both are active when verification starts, later passes that keep
-				// this input's simulation result can reuse its successful sidecar check.
+				// If both are active when verification starts, this input keeps its
+				// verified sidecar and cells even when a new head requires a new simulation.
 				canReuse := p.isOsaka() && p.isAmsterdam()
 				if reason := p.validateBlobSidecar(a.txn, cells); reason != txpoolcfg.Success {
 					a.reason = reason
 					a.fixedReason = reason
 					return nil
 				}
-				a.frame.canReuseSidecarCheck = canReuse
+				a.canReuseSidecarCheck = canReuse
 			}
 		}
 		return nil

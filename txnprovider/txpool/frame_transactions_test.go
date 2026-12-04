@@ -1381,10 +1381,12 @@ func TestFrameSidecarVerificationAcrossPreparationRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name                    string
 		retryLimit              uint64
+		newHead                 bool
 		wantFrame, wantBodyOnly txpoolcfg.DiscardReason
 	}{
-		{"pool has room", 1, txpoolcfg.NotSet, txpoolcfg.UnequalBlobTxExt},
-		{"pool fills before retry", 0, txpoolcfg.BlobPoolOverflow, txpoolcfg.BlobPoolOverflow},
+		{"pool has room", 1, false, txpoolcfg.NotSet, txpoolcfg.UnequalBlobTxExt},
+		{"pool fills before retry", 0, false, txpoolcfg.BlobPoolOverflow, txpoolcfg.BlobPoolOverflow},
+		{"frame needs a new simulation", 1, true, txpoolcfg.NotSet, txpoolcfg.UnequalBlobTxExt},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, pool, sender := keyedFramePoolEnv(t)
@@ -1418,6 +1420,11 @@ func TestFrameSidecarVerificationAcrossPreparationRetry(t *testing.T) {
 			require.NotNil(t, verifiedCells)
 
 			pool.prepareCandidates(&batch)
+			if tc.newHead {
+				require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+				require.ErrorIs(t, validate(), errFrameStateChanged)
+				generation = pool.prepareFrames(ctx, batch.txns)
+			}
 			pool.cfg.TotalBlobPoolLimit = tc.retryLimit
 			require.NoError(t, validate())
 			require.Equal(t, tc.wantFrame, batch.txns[0].reason)
