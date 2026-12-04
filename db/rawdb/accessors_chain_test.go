@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/u256"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
@@ -344,7 +345,7 @@ func TestWriteRawTransactions_UniqueKeys(t *testing.T) {
 	}
 }
 
-func TestTxnByIdxInBlock(t *testing.T) {
+func TestTxnRlpByIdxInBlock(t *testing.T) {
 	_, tx := mdbxtest.NewTestTx(t)
 	defer tx.Rollback()
 
@@ -355,33 +356,46 @@ func TestTxnByIdxInBlock(t *testing.T) {
 	err := rawdb.WriteBody(tx, blockHash, blockNum, &types.Body{Transactions: []types.Transaction{txn}})
 	require.NoError(t, err)
 
-	got, ok, err := rawdb.TxnByIdxInBlock(tx, blockHash, blockNum, 0)
+	got, err := rawdb.TxnRlpByIdxInBlock(tx, blockHash, blockNum, 0)
 	require.NoError(t, err)
-	require.True(t, ok)
-	require.Equal(t, txn.Hash(), got.Hash())
+	gotTxn, err := types.DecodeTransaction(got)
+	require.NoError(t, err)
+	require.Equal(t, txn.Hash(), gotTxn.Hash())
 
-	got, ok, err = rawdb.TxnByIdxInBlock(tx, blockHash, blockNum, 1_000_000)
+	got, err = rawdb.TxnRlpByIdxInBlock(tx, blockHash, blockNum, 1_000_000)
 	require.NoError(t, err)
-	require.False(t, ok)
 	require.Nil(t, got)
 
 	// txn ids are global: an index past the block's end must not reach the next block's transactions
 	nextTxn := types.NewTransaction(1, common.HexToAddress("0x5678"), uint256.NewInt(100), 21000, uint256.NewInt(1000000000), nil)
 	require.NoError(t, rawdb.WriteBody(tx, common.HexToHash("0xb10d"), blockNum+1, &types.Body{Transactions: []types.Transaction{nextTxn}}))
 	for _, i := range []int{-1, 1, 2, 3, 4} {
-		got, ok, err = rawdb.TxnByIdxInBlock(tx, blockHash, blockNum, i)
+		got, err = rawdb.TxnRlpByIdxInBlock(tx, blockHash, blockNum, i)
 		require.NoError(t, err)
-		require.False(t, ok, "index %d", i)
 		require.Nil(t, got, "index %d", i)
 	}
 
-	got, ok, err = rawdb.TxnByIdxInBlock(tx, common.HexToHash("0xdead"), blockNum, 0)
+	got, err = rawdb.TxnRlpByIdxInBlock(tx, common.HexToHash("0xdead"), blockNum, 0)
 	require.NoError(t, err)
-	require.False(t, ok)
 	require.Nil(t, got)
 }
 
 // Tests block header storage and retrieval operations.
+// A header read by its hash keeps that hash, so Hash() does not hash the RLP again. The header is
+// stored under a key that is not its RLP hash here, which only a kept hash can return.
+func TestReadHeaderKeepsStoredHash(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+	header := &types.Header{Number: *uint256.NewInt(42), Extra: []byte("test header")}
+	enc, err := rlp.EncodeToBytes(header)
+	require.NoError(t, err)
+	storedUnder := common.Hash{0xab}
+	require.NoError(t, tx.Put(kv.Headers, dbutils.HeaderKey(42, storedUnder), enc))
+
+	read := rawdb.ReadHeader(tx, storedUnder, 42)
+	require.NotNil(t, read)
+	require.Equal(t, storedUnder, read.Hash())
+}
+
 func TestHeaderStorage(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
@@ -439,7 +453,7 @@ func TestBodyStorage(t *testing.T) {
 	br := m.BlockReader
 	require := require.New(t)
 
-	var testKey, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	testKey, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	testAddr := crypto.PubkeyToAddress(testKey.PublicKey)
 
 	mustSign := func(tx types.Transaction, s types.Signer) types.Transaction {
@@ -474,21 +488,6 @@ func TestBodyStorage(t *testing.T) {
 		t.Fatalf("Stored body not found")
 	} else if types.DeriveSha(types.Transactions(entry.Transactions)) != types.DeriveSha(types.Transactions(body.Transactions)) || types.CalcUncleHash(entry.Uncles) != types.CalcUncleHash(body.Uncles) {
 		t.Fatalf("Retrieved body mismatch: have %v, want %v", entry, body)
-	}
-	if entry := rawdb.ReadBodyRLP(tx, header.Hash(), 1); entry == nil {
-		//if entry, _ := br.BodyWithTransactions(ctx, tx, hash, 0); entry == nil {
-		t.Fatalf("Stored body RLP not found")
-	} else {
-		bodyRlp, err := rlp.EncodeToBytes(entry)
-		if err != nil {
-			log.Error("ReadBodyRLP failed", "err", err)
-		}
-		hasher := keccak.NewFastKeccak()
-		_, _ = hasher.Write(bodyRlp)
-
-		if calc := common.BytesToHash(hasher.Sum(nil)); calc != hash {
-			t.Fatalf("Retrieved RLP body mismatch: have %v, want %v", entry, body)
-		}
 	}
 	// Delete the body and verify the execution
 	rawdb.DeleteBody(tx, hash, 1)
@@ -601,17 +600,17 @@ func TestBlockStorage(t *testing.T) {
 
 	// prune: [1: N)
 	var deleted int
-	deleted, err = bw.PruneBlocks(ctx, tx, 0, 1)
+	deleted, err = bw.PruneBlocks(tx, 0, 1)
 	require.NoError(err)
 	require.Equal(0, deleted)
 	entry, _ := br.BodyWithTransactions(ctx, tx, block.Hash(), block.NumberU64())
 	require.NotNil(entry)
-	deleted, err = bw.PruneBlocks(ctx, tx, 1, 1)
+	deleted, err = bw.PruneBlocks(tx, 1, 1)
 	require.NoError(err)
 	require.Equal(0, deleted)
 	entry, _ = br.BodyWithTransactions(ctx, tx, block.Hash(), block.NumberU64())
 	require.NotNil(entry)
-	deleted, err = bw.PruneBlocks(ctx, tx, 2, 1)
+	deleted, err = bw.PruneBlocks(tx, 2, 1)
 	require.NoError(err)
 	require.Equal(1, deleted)
 	entry, _ = br.BodyWithTransactions(ctx, tx, block.Hash(), block.NumberU64())
@@ -891,6 +890,7 @@ func TestBlockReceiptStorage(t *testing.T) {
 	require.NoError(rawdb.WriteHeader(tx, header))
 	// Insert the body that corresponds to the receipts
 	require.NoError(rawdb.WriteBody(tx, hash, 1, body))
+	require.NoError(rawdb.AppendCanonicalTxNums(tx, 1))
 	require.NoError(rawdb.WriteSenders(tx, hash, 1, body.SendersFromTxs()))
 
 	var txNum uint64
@@ -941,53 +941,74 @@ func TestBlockReceiptStorage(t *testing.T) {
 
 func TestReadReceiptsCacheV2BadTxIndex(t *testing.T) {
 	t.Parallel()
-	m := execmoduletester.New(t, execmoduletester.WithEnableDomain(kv.RCacheDomain))
-	tx, err := m.DB.BeginTemporalRw(m.Ctx)
-	require.NoError(t, err)
-	defer tx.Rollback()
-	br := m.BlockReader
-	txNumReader := br.TxnumReader()
-	ctx := m.Ctx
+	for _, tc := range []struct {
+		name   string
+		index  func(txNum uint64) uint
+		served bool // by the single-receipt reader, with the position as its index.
+	}{
+		{"txNum as index", func(txNum uint64) uint { return uint(txNum) }, true},
+		{"another index", func(uint64) uint { return 3_468_750_000 }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := execmoduletester.New(t, execmoduletester.WithEnableDomain(kv.RCacheDomain))
+			tx, err := m.DB.BeginTemporalRw(m.Ctx)
+			require.NoError(t, err)
+			defer tx.Rollback()
+			br := m.BlockReader
+			txNumReader := br.TxnumReader()
+			ctx := m.Ctx
 
-	tx1 := newTestLegacyTx(1, common.HexToAddress("0x1"), u256.Num1, 1, u256.Num1)
-	tx2 := newTestLegacyTx(2, common.HexToAddress("0x2"), u256.Num2, 2, u256.Num2)
+			tx1 := newTestLegacyTx(1, common.HexToAddress("0x1"), u256.Num1, 1, u256.Num1)
+			tx2 := newTestLegacyTx(2, common.HexToAddress("0x2"), u256.Num2, 2, u256.Num2)
 
-	header := &types.Header{Number: *common.Num1}
-	hash := header.Hash()
-	body := &types.Body{Transactions: types.Transactions{tx1, tx2}}
-	require.NoError(t, rawdb.WriteCanonicalHash(tx, hash, header.Number.Uint64()))
-	require.NoError(t, rawdb.WriteHeader(tx, header))
-	require.NoError(t, rawdb.WriteBody(tx, hash, 1, body))
-	require.NoError(t, rawdb.WriteSenders(tx, hash, 1, body.SendersFromTxs()))
+			header := &types.Header{Number: *common.Num1}
+			hash := header.Hash()
+			body := &types.Body{Transactions: types.Transactions{tx1, tx2}}
+			require.NoError(t, rawdb.WriteCanonicalHash(tx, hash, header.Number.Uint64()))
+			require.NoError(t, rawdb.WriteHeader(tx, header))
+			require.NoError(t, rawdb.WriteBody(tx, hash, 1, body))
+			require.NoError(t, rawdb.AppendCanonicalTxNums(tx, 1))
+			require.NoError(t, rawdb.WriteSenders(tx, hash, 1, body.SendersFromTxs()))
 
-	badReceipt := &types.Receipt{
-		Status:            types.ReceiptStatusSuccessful,
-		CumulativeGasUsed: 1,
-		GasUsed:           1,
-		BlockNumber:       &header.Number,
-		BlockHash:         hash,
-		TransactionIndex:  3_468_750_000,
+			blockNum := header.Number.Uint64()
+			sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithParaTrieDB(m.DB))
+			require.NoError(t, err)
+			defer sd.Close()
+			base, err := txNumReader.Min(t.Context(), tx, blockNum)
+			require.NoError(t, err)
+			badReceipt := &types.Receipt{
+				Status:            types.ReceiptStatusSuccessful,
+				CumulativeGasUsed: 1,
+				GasUsed:           1,
+				BlockNumber:       &header.Number,
+				BlockHash:         hash,
+				TransactionIndex:  tc.index(base + 1),
+			}
+			require.NoError(t, rawdb.WriteReceiptCacheV2(sd.AsPutDel(tx), nil, base))
+			require.NoError(t, rawdb.WriteReceiptCacheV2(sd.AsPutDel(tx), badReceipt, base+1))
+			require.NoError(t, rawdb.WriteReceiptCacheV2(sd.AsPutDel(tx), nil, base+2))
+			_, err = sd.ComputeCommitment(ctx, tx, true, blockNum, base+2, "flush-commitment", nil)
+			require.NoError(t, err)
+			require.NoError(t, sd.Flush(ctx, tx))
+
+			b, _, err := br.BlockWithSenders(ctx, tx, hash, 1)
+			require.NoError(t, err)
+			require.NotNil(t, b)
+			rs, err := rawdb.ReadReceiptsCacheV2(tx, b, txNumReader)
+			require.NoError(t, err)
+			require.Empty(t, rs)
+			r, ok, err := rawdb.ReadReceiptCacheV2(tx, rawdb.RCacheV2Query{BlockNum: blockNum, BlockHash: hash, TxnHash: tx1.Hash(), TxNum: base + 1}, 0)
+			require.NoError(t, err)
+			require.Equal(t, tc.served, ok)
+			if !tc.served {
+				require.Nil(t, r)
+				return
+			}
+			require.Equal(t, uint(0), r.TransactionIndex)
+			require.Equal(t, uint64(1), r.CumulativeGasUsed)
+		})
 	}
-
-	blockNum := header.Number.Uint64()
-	sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithParaTrieDB(m.DB))
-	require.NoError(t, err)
-	defer sd.Close()
-	base, err := txNumReader.Min(t.Context(), tx, blockNum)
-	require.NoError(t, err)
-	require.NoError(t, rawdb.WriteReceiptCacheV2(sd.AsPutDel(tx), nil, base))
-	require.NoError(t, rawdb.WriteReceiptCacheV2(sd.AsPutDel(tx), badReceipt, base+1))
-	require.NoError(t, rawdb.WriteReceiptCacheV2(sd.AsPutDel(tx), nil, base+2))
-	_, err = sd.ComputeCommitment(ctx, tx, true, blockNum, base+2, "flush-commitment", nil)
-	require.NoError(t, err)
-	require.NoError(t, sd.Flush(ctx, tx))
-
-	b, _, err := br.BlockWithSenders(ctx, tx, hash, 1)
-	require.NoError(t, err)
-	require.NotNil(t, b)
-	rs, err := rawdb.ReadReceiptsCacheV2(tx, b, txNumReader)
-	require.NoError(t, err)
-	require.Empty(t, rs)
 }
 
 func TestReadReceiptsCacheV2UnorderedTxIndex(t *testing.T) {
@@ -1009,6 +1030,7 @@ func TestReadReceiptsCacheV2UnorderedTxIndex(t *testing.T) {
 	require.NoError(t, rawdb.WriteCanonicalHash(tx, hash, header.Number.Uint64()))
 	require.NoError(t, rawdb.WriteHeader(tx, header))
 	require.NoError(t, rawdb.WriteBody(tx, hash, 1, body))
+	require.NoError(t, rawdb.AppendCanonicalTxNums(tx, 1))
 	require.NoError(t, rawdb.WriteSenders(tx, hash, 1, body.SendersFromTxs()))
 
 	receipt1 := &types.Receipt{
@@ -1039,6 +1061,66 @@ func TestReadReceiptsCacheV2UnorderedTxIndex(t *testing.T) {
 	rs, err := rawdb.ReadReceiptsCacheV2(tx, b, txNumReader)
 	require.NoError(t, err)
 	require.Empty(t, rs)
+}
+
+func TestReadReceiptsCacheV2DerivesTxHashes(t *testing.T) {
+	t.Parallel()
+	m := execmoduletester.New(t, execmoduletester.WithEnableDomain(kv.RCacheDomain))
+	tx, err := m.DB.BeginTemporalRw(m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	br := m.BlockReader
+	txNumReader := br.TxnumReader()
+	ctx := m.Ctx
+
+	txns := types.Transactions{
+		newTestLegacyTx(1, common.HexToAddress("0x1"), u256.Num1, 1, u256.Num1),
+		newTestLegacyTx(2, common.HexToAddress("0x2"), u256.Num2, 2, u256.Num2),
+		newTestLegacyTx(3, common.HexToAddress("0x3"), u256.Num1, 3, u256.Num1),
+	}
+	header := &types.Header{Number: *common.Num1}
+	hash := header.Hash()
+	body := &types.Body{Transactions: txns}
+	require.NoError(t, rawdb.WriteCanonicalHash(tx, hash, header.Number.Uint64()))
+	require.NoError(t, rawdb.WriteHeader(tx, header))
+	require.NoError(t, rawdb.WriteBody(tx, hash, 1, body))
+	require.NoError(t, rawdb.AppendCanonicalTxNums(tx, 1))
+	require.NoError(t, rawdb.WriteSenders(tx, hash, 1, body.SendersFromTxs()))
+
+	blockNum := header.Number.Uint64()
+	sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithParaTrieDB(m.DB))
+	require.NoError(t, err)
+	defer sd.Close()
+	base, err := txNumReader.Min(t.Context(), tx, blockNum)
+	require.NoError(t, err)
+	require.NoError(t, rawdb.WriteReceiptCacheV2(sd.AsPutDel(tx), nil, base))
+	for i := range txns {
+		r := &types.Receipt{
+			Status:            types.ReceiptStatusSuccessful,
+			CumulativeGasUsed: uint64(i + 1),
+			GasUsed:           1,
+			Logs:              []*types.Log{{Address: common.BytesToAddress([]byte{byte(i + 1)})}},
+			TransactionIndex:  uint(i),
+		}
+		require.NoError(t, rawdb.WriteReceiptCacheV2(sd.AsPutDel(tx), r, base+1+uint64(i)))
+	}
+	last := base + uint64(len(txns)) + 1
+	require.NoError(t, rawdb.WriteReceiptCacheV2(sd.AsPutDel(tx), nil, last))
+	_, err = sd.ComputeCommitment(ctx, tx, true, blockNum, last, "flush-commitment", nil)
+	require.NoError(t, err)
+	require.NoError(t, sd.Flush(ctx, tx))
+
+	b, _, err := br.BlockWithSenders(ctx, tx, hash, 1)
+	require.NoError(t, err)
+	require.NotNil(t, b)
+	rs, err := rawdb.ReadReceiptsCacheV2(tx, b, txNumReader)
+	require.NoError(t, err)
+	require.Len(t, rs, len(txns))
+	for i, r := range rs {
+		require.Equal(t, txns[i].Hash(), r.TxHash)
+		require.Len(t, r.Logs, 1)
+		require.Equal(t, txns[i].Hash(), r.Logs[0].TxHash)
+	}
 }
 
 // Tests block storage and retrieval operations with withdrawals.
@@ -1168,17 +1250,17 @@ func TestBlockWithdrawalsStorage(t *testing.T) {
 	}
 	// prune: [1: N)
 	var deleted int
-	deleted, err = bw.PruneBlocks(ctx, tx, 0, 1)
+	deleted, err = bw.PruneBlocks(tx, 0, 1)
 	require.NoError(err)
 	require.Equal(0, deleted)
 	entry, _ = br.BodyWithTransactions(ctx, tx, block.Hash(), block.NumberU64())
 	require.NotNil(entry)
-	deleted, err = bw.PruneBlocks(ctx, tx, 1, 1)
+	deleted, err = bw.PruneBlocks(tx, 1, 1)
 	require.NoError(err)
 	require.Equal(0, deleted)
 	entry, _ = br.BodyWithTransactions(ctx, tx, block.Hash(), block.NumberU64())
 	require.NotNil(entry)
-	deleted, err = bw.PruneBlocks(ctx, tx, 2, 1)
+	deleted, err = bw.PruneBlocks(tx, 2, 1)
 	require.NoError(err)
 	require.Equal(1, deleted)
 	entry, _ = br.BodyWithTransactions(ctx, tx, block.Hash(), block.NumberU64())
@@ -1345,7 +1427,7 @@ func TestBadBlocks(t *testing.T) {
 	defer tx.Rollback()
 
 	require := require.New(t)
-	var testKey, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	testKey, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	testAddr := crypto.PubkeyToAddress(testKey.PublicKey)
 
 	mustSign := func(tx types.Transaction, s types.Signer) types.Transaction {
@@ -1565,4 +1647,50 @@ func TestRawTransactionsRangeExcludesForeignTxns(t *testing.T) {
 	txs, err := rawdb.RawTransactionsRange(tx, 0, 1)
 	require.NoError(err)
 	require.Equal([][]byte{txCanon}, txs)
+}
+
+func TestRaiseCaplinBlobsArchiveFromSlotKeepsHighest(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+
+	got, err := rawdb.ReadCaplinBlobsArchiveFromSlot(tx)
+	require.NoError(t, err)
+	require.Zero(t, got)
+
+	for _, slot := range []uint64{2_000_000, 1_000_000, 0} {
+		require.NoError(t, rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, slot))
+	}
+	got, err = rawdb.ReadCaplinBlobsArchiveFromSlot(tx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2_000_000), got)
+
+	require.NoError(t, rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, 3_000_000))
+	got, err = rawdb.ReadCaplinBlobsArchiveFromSlot(tx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(3_000_000), got)
+}
+
+func TestReadBlockWithSendersAndTxnHashes(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+	defer tx.Rollback()
+
+	to := common.HexToAddress("0x1234")
+	txs := []types.Transaction{
+		types.NewTransaction(0, to, uint256.NewInt(100), 21000, uint256.NewInt(1000000000), []byte("legacy")),
+		&types.DynamicFeeTransaction{
+			CommonTx: types.CommonTx{Nonce: 1, To: &to, GasLimit: 21000, Data: []byte("dynamic fee")},
+			ChainID:  u256.Num1,
+			TipCap:   *uint256.NewInt(1),
+			FeeCap:   *uint256.NewInt(2),
+		},
+	}
+	block := types.NewBlock(&types.Header{Number: *common.Num1, Extra: []byte("txn hashes")}, txs, nil, nil, nil, nil)
+	require.NoError(t, rawdb.WriteBlock(tx, block))
+
+	read, _, err := rawdb.ReadBlockWithSenders(tx, block.Hash(), block.NumberU64(), true)
+	require.NoError(t, err)
+	require.NotNil(t, read)
+	require.Len(t, read.Transactions(), len(txs))
+	for i, txn := range read.Transactions() {
+		require.Equal(t, txs[i].Hash(), txn.Hash(), "txn %d", i)
+	}
 }

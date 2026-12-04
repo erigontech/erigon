@@ -80,8 +80,10 @@ type ChainReader interface {
 type SystemCall func(contract accounts.Address, data []byte) ([]byte, error)
 
 // Use more options to call contract
-type SysCallCustom func(contract accounts.Address, data []byte, ibs *state.IntraBlockState, header *types.Header, constCall bool) ([]byte, error)
-type Call func(contract accounts.Address, data []byte) ([]byte, error)
+type (
+	SysCallCustom func(contract accounts.Address, data []byte, ibs *state.TransactionState, header *types.Header, constCall bool) ([]byte, error)
+	Call          func(contract accounts.Address, data []byte) ([]byte, error)
+)
 
 // RewardKind - The kind of block reward.
 // Depending on the rules engine the allocated block reward might have
@@ -157,15 +159,15 @@ type EngineWriter interface {
 
 	// Prepare initializes the consensus fields of a block header according to the
 	// rules of a particular engine. The changes are executed inline.
-	Prepare(chain ChainHeaderReader, header *types.Header, state *state.IntraBlockState) error
+	Prepare(chain ChainHeaderReader, header *types.Header) error
 
 	// Initialize runs any pre-transaction state modifications (e.g. epoch start)
 	Initialize(config *chain.Config, chain ChainHeaderReader, header *types.Header,
-		state *state.IntraBlockState, syscall SysCallCustom, logger log.Logger, tracer *tracing.Hooks) error
+		state *state.TransactionState, syscall SysCallCustom, logger log.Logger, tracer *tracing.Hooks) error
 
 	// Finalize runs any post-transaction state modifications (e.g. block rewards)
 	// but does not assemble the block.
-	Finalize(config *chain.Config, header *types.Header, state *state.IntraBlockState,
+	Finalize(config *chain.Config, header *types.Header, state *state.TransactionState,
 		uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain ChainReader, syscall SystemCall, skipReceiptsEval bool, logger log.Logger,
 	) (types.FlatRequests, error)
 
@@ -174,7 +176,7 @@ type EngineWriter interface {
 	//
 	// Note: The block header and state database might be updated to reflect any
 	// consensus rules that happen at finalization (e.g. block rewards).
-	FinalizeAndAssemble(config *chain.Config, header *types.Header, state *state.IntraBlockState,
+	FinalizeAndAssemble(config *chain.Config, header *types.Header, state *state.TransactionState,
 		txs types.Transactions, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain ChainReader, syscall SystemCall, call Call, logger log.Logger,
 	) (*types.Block, types.FlatRequests, error)
 
@@ -201,9 +203,10 @@ type EngineWriter interface {
 
 var alwaysSkipReceiptCheck = dbg.EnvBool("EXEC_SKIP_RECEIPT_CHECK", false)
 
-func DefaultBlockPostValidation(chainConfig *chain.Config, header *types.Header,
+func DefaultBlockPostValidation(header *types.Header,
 	gasUsed, blobGasUsed uint64, checkReceipts, checkBloom bool,
-	receipts types.Receipts, txns types.Transactions, logger log.Logger) error {
+	receipts types.Receipts, txns types.Transactions, logger log.Logger,
+) error {
 	if gasUsed != header.GasUsed {
 		logger.Warn("gas used mismatch", "block", header.Number.Uint64(), "header", header.GasUsed, "execution", gasUsed,
 			"diff", int64(gasUsed)-int64(header.GasUsed), "txCount", len(txns), "receiptCount", len(receipts))

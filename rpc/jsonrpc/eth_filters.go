@@ -18,7 +18,6 @@ package jsonrpc
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 
 	"github.com/erigontech/erigon/common/dbg"
@@ -28,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/filters"
+	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
 
@@ -36,7 +36,10 @@ func (api *APIImpl) NewPendingTransactionFilter(_ context.Context) (string, erro
 	if api.filters == nil {
 		return "", rpc.ErrNotificationsUnsupported
 	}
-	txsCh, id := api.filters.SubscribePendingTxs(32, rpchelper.ProtocolHTTP)
+	txsCh, id, err := api.filters.SubscribePendingTxs(32, rpchelper.ProtocolHTTP)
+	if err != nil {
+		return "", err
+	}
 	go func() {
 		for txs := range txsCh {
 			api.filters.AddPendingTxs(id, txs)
@@ -50,7 +53,10 @@ func (api *APIImpl) NewBlockFilter(_ context.Context) (string, error) {
 	if api.filters == nil {
 		return "", rpc.ErrNotificationsUnsupported
 	}
-	ch, id := api.filters.SubscribeNewHeads(32, rpchelper.ProtocolHTTP)
+	ch, id, err := api.filters.SubscribeNewHeads(32, rpchelper.ProtocolHTTP)
+	if err != nil {
+		return "", err
+	}
 	go func() {
 		for block := range ch {
 			api.filters.AddPendingBlock(id, block.Value)
@@ -112,9 +118,11 @@ func (api *APIImpl) GetFilterChanges(_ context.Context, index string) ([]any, er
 	switch ft {
 	case rpchelper.FilterTypeHeads:
 		if blocks, ok := api.filters.ReadPendingBlocks(rpchelper.HeadsSubID(cutIndex)); ok {
-			for _, v := range blocks {
-				stub = append(stub, v.Hash())
+			hashes := make([]any, len(blocks))
+			for i, v := range blocks {
+				hashes[i] = v.Hash()
 			}
+			return hashes, nil
 		}
 	case rpchelper.FilterTypePendingTxs:
 		if txs, ok := api.filters.ReadPendingTxs(rpchelper.PendingTxsSubID(cutIndex)); ok {
@@ -126,16 +134,18 @@ func (api *APIImpl) GetFilterChanges(_ context.Context, index string) ([]any, er
 		}
 	case rpchelper.FilterTypeLogs:
 		if logs, ok := api.filters.ReadLogs(rpchelper.LogsSubID(cutIndex)); ok {
-			for _, v := range logs {
-				stub = append(stub, v)
+			entries := make([]any, len(logs))
+			for i, v := range logs {
+				entries[i] = v
 			}
+			return entries, nil
 		}
 	}
 	return stub, nil
 }
 
 // GetFilterLogs implements eth_getFilterLogs.
-func (api *APIImpl) GetFilterLogs(ctx context.Context, index string) (types.RPCLogs, error) {
+func (api *APIImpl) GetFilterLogs(ctx context.Context, index string) (types.Logs, error) {
 	if api.filters == nil {
 		return nil, rpc.ErrNotificationsUnsupported
 	}
@@ -144,7 +154,11 @@ func (api *APIImpl) GetFilterLogs(ctx context.Context, index string) (types.RPCL
 	if !ok {
 		return nil, rpc.ErrFilterNotFound
 	}
-	return api.GetLogs(ctx, criteria)
+	res, err := api.GetLogs(ctx, criteria)
+	if err != nil {
+		return nil, err
+	}
+	return res.Logs, nil
 }
 
 // subscribeRPC runs the shared subscription skeleton: subscription creation and a
@@ -182,7 +196,15 @@ func subscribeRPC[T any](ctx context.Context, subscribe func() (<-chan T, func()
 					log.Warn(closedWarn)
 					return
 				}
-				notify(emit, item)
+				err := rpc.CoalesceNotifications(notifier, func() {
+					notify(emit, item)
+					for range len(ch) {
+						notify(emit, <-ch)
+					}
+				})
+				if err != nil {
+					log.Warn("[rpc] notification batch write failed, connection closed", "err", err)
+				}
 			case <-rpcSub.Err():
 				return
 			}
@@ -192,23 +214,33 @@ func subscribeRPC[T any](ctx context.Context, subscribe func() (<-chan T, func()
 	return rpcSub, nil
 }
 
+type fastMarshaler interface {
+	MarshalFastJSONTo(*jsonstream.Stream) error
+}
+
 // sharedJSON gives every remote subscriber the bytes of one encoding of the event, and an
-// in-process one the value itself.
-type sharedJSON[T any] struct {
+// in-process one the value itself. V keeps the payload on the streaming encoder: a type
+// without one does not compile here, instead of falling back to reflection at runtime.
+type sharedJSON[T any, V fastMarshaler] struct {
 	ev    *rpchelper.Shared[T]
-	value func(T) any
+	value func(T) V
 }
 
-func (s sharedJSON[T]) MarshalFastJSON() ([]byte, error) {
-	return s.ev.Encode(func(v T) ([]byte, error) { return json.Marshal(s.value(v)) })
+func (s sharedJSON[T, V]) MarshalFastJSONTo(w *jsonstream.Stream) error {
+	enc, err := s.ev.Encode(func(v T) ([]byte, error) { return jsonstream.Marshal(s.value(v)) })
+	if err != nil {
+		return err
+	}
+	w.WriteRawBytes(enc)
+	return nil
 }
 
-func (s sharedJSON[T]) LocalValue() any { return s.value(s.ev.Value) }
+func (s sharedJSON[T, V]) LocalValue() any { return s.value(s.ev.Value) }
 
-func headerValue(h *types.Header) any { return h }
+func headerValue(h *types.Header) *types.Header { return h }
 
-func subscribeReceiptsValue(rs []*remoteproto.SubscribeReceiptsReply) any {
-	out := make([]*ethutils.RPCReceipt, len(rs))
+func subscribeReceiptsValue(rs []*remoteproto.SubscribeReceiptsReply) ethutils.RPCReceipts {
+	out := make(ethutils.RPCReceipts, len(rs))
 	for i, r := range rs {
 		out[i] = ethutils.MarshalSubscribeReceipt(r)
 	}
@@ -222,12 +254,15 @@ func (api *APIImpl) NewHeads(ctx context.Context) (*rpc.Subscription, error) {
 	}
 	return subscribeRPC(ctx,
 		func() (<-chan *rpchelper.Shared[*types.Header], func(), error) {
-			headers, id := api.filters.SubscribeNewHeads(32, rpchelper.ProtocolWS)
+			headers, id, err := api.filters.SubscribeNewHeads(32, rpchelper.ProtocolWS)
+			if err != nil {
+				return nil, nil, err
+			}
 			return headers, func() { api.filters.UnsubscribeHeads(id) }, nil
 		},
 		func(emit func(payload any), h *rpchelper.Shared[*types.Header]) {
 			if h != nil && h.Value != nil {
-				emit(sharedJSON[*types.Header]{h, headerValue})
+				emit(sharedJSON[*types.Header, *types.Header]{h, headerValue})
 			}
 		},
 		"[rpc] new heads channel was closed")
@@ -249,7 +284,10 @@ func (api *APIImpl) subscribePendingTransactions(ctx context.Context, chanSize i
 	}
 	return subscribeRPC(ctx,
 		func() (<-chan []types.Transaction, func(), error) {
-			txsCh, id := api.filters.SubscribePendingTxs(chanSize, rpchelper.ProtocolWS)
+			txsCh, id, err := api.filters.SubscribePendingTxs(chanSize, rpchelper.ProtocolWS)
+			if err != nil {
+				return nil, nil, err
+			}
 			return txsCh, func() { api.filters.UnsubscribePendingTxs(id) }, nil
 		},
 		func(emit func(payload any), txs []types.Transaction) {
@@ -272,14 +310,14 @@ func (api *APIImpl) Logs(ctx context.Context, crit filters.FilterCriteria) (*rpc
 		return &rpc.Subscription{}, rpc.ErrNotificationsUnsupported
 	}
 	return subscribeRPC(ctx,
-		func() (<-chan *types.RPCLog, func(), error) {
+		func() (<-chan *types.Log, func(), error) {
 			logs, id, err := api.filters.SubscribeLogs(api.SubscribeLogsChannelSize, crit, rpchelper.ProtocolWS)
 			if err != nil {
 				return nil, nil, err
 			}
 			return logs, func() { api.filters.UnsubscribeLogs(id) }, nil
 		},
-		func(emit func(payload any), h *types.RPCLog) {
+		func(emit func(payload any), h *types.Log) {
 			if h != nil {
 				emit(h)
 			}
@@ -288,13 +326,17 @@ func (api *APIImpl) Logs(ctx context.Context, crit filters.FilterCriteria) (*rpc
 }
 
 // TransactionReceipts sends one notification per block, with the block's receipts that match the filter.
-func (api *APIImpl) TransactionReceipts(ctx context.Context, crit filters.ReceiptsFilterCriteria) (*rpc.Subscription, error) {
+func (api *APIImpl) TransactionReceipts(ctx context.Context, crit *filters.ReceiptsFilterCriteria) (*rpc.Subscription, error) {
+	var criteria filters.ReceiptsFilterCriteria
+	if crit != nil {
+		criteria = *crit
+	}
 	if api.filters == nil {
 		return &rpc.Subscription{}, rpc.ErrNotificationsUnsupported
 	}
 	return subscribeRPC(ctx,
 		func() (<-chan *rpchelper.Shared[[]*remoteproto.SubscribeReceiptsReply], func(), error) {
-			receipts, id, err := api.filters.SubscribeReceipts(api.SubscribeLogsChannelSize, crit)
+			receipts, id, err := api.filters.SubscribeReceipts(api.SubscribeLogsChannelSize, criteria)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -302,7 +344,7 @@ func (api *APIImpl) TransactionReceipts(ctx context.Context, crit filters.Receip
 		},
 		func(emit func(payload any), r *rpchelper.Shared[[]*remoteproto.SubscribeReceiptsReply]) {
 			if r != nil && len(r.Value) > 0 {
-				emit(sharedJSON[[]*remoteproto.SubscribeReceiptsReply]{r, subscribeReceiptsValue})
+				emit(sharedJSON[[]*remoteproto.SubscribeReceiptsReply, ethutils.RPCReceipts]{r, subscribeReceiptsValue})
 			}
 		},
 		"[rpc] receipts channel was closed")

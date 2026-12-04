@@ -346,10 +346,10 @@ func walkNeedsHistoryFiles(walkStartTxNum, historyStartTxNum uint64) bool {
 // the txNums before it read correctly as "no change". Every per-domain first
 // is therefore an upper bound on the one floor pruning left behind, so the
 // earliest binds. Same definition as state.StateHistoryStartTxNum.
-func walkDomainHistoryStart(startOf func(kv.Domain) uint64) uint64 {
-	start := startOf(kv.AccountsDomain)
+func walkDomainHistoryStart(startOf func(kv.Domain) (uint64, error)) uint64 {
+	start, _ := startOf(kv.AccountsDomain)
 	for _, d := range []kv.Domain{kv.StorageDomain, kv.CodeDomain} {
-		if s := startOf(d); s < start {
+		if s, _ := startOf(d); s < start {
 			start = s
 		}
 	}

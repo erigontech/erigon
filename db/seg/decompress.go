@@ -153,6 +153,9 @@ func countHuffmanArena(depths []uint64, bits int, depth, maxDepth uint64) (consu
 	if depth == depths[0] {
 		return 1, 0, 0
 	}
+	if depth > depths[0] {
+		return
+	}
 	if bits == 9 {
 		c, s, nt := countHuffmanArena(depths, 0, depth, maxDepth)
 		return c, s + (1 << min(int(maxDepth), 9)), nt + 1
@@ -224,10 +227,9 @@ func NewDecompressor(compressedFilePath string) (*Decompressor, error) {
 	return NewDecompressorWithMetadata(compressedFilePath, false)
 }
 
-func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (*Decompressor, error) {
+func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (_ *Decompressor, err error) {
 	_, fName := filepath.Split(compressedFilePath)
-	var err error
-	var validationPassed = false
+	validationPassed := false
 	d := &Decompressor{
 		filePath:    compressedFilePath,
 		fileName:    fName,
@@ -236,11 +238,10 @@ func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (*
 
 	defer func() {
 		if rec := recover(); rec != nil {
-			err = fmt.Errorf("incomplete file: %s, %+v, trace: %s", compressedFilePath, rec, dbg.Stack())
+			err = &ErrCompressedFileCorrupted{FileName: fName, Reason: fmt.Sprintf("incomplete file: %+v, trace: %s", rec, dbg.Stack())}
 		}
 		if err != nil || !validationPassed {
 			d.Close()
-			d = nil
 		}
 	}()
 
@@ -258,7 +259,8 @@ func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (*
 		return nil, &ErrCompressedFileCorrupted{
 			FileName: fName,
 			Reason: fmt.Sprintf("invalid file size %s, expected at least %s",
-				datasize.ByteSize(d.size).HR(), datasize.ByteSize(compressedMinSize).HR())}
+				datasize.ByteSize(d.size).HR(), datasize.ByteSize(compressedMinSize).HR()),
+		}
 	}
 
 	d.modTime = stat.ModTime()
@@ -268,7 +270,7 @@ func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (*
 	// read patterns from file
 	d.data = d._mmapHandle[:d.size]
 	var dataFileOffset uint64
-	defer d.MadvNormal().DisableReadAhead() //speedup opening on slow drives
+	defer d.MadvNormal().DisableReadAhead() // speedup opening on slow drives
 
 	d.version = d.data[0]
 
@@ -298,7 +300,8 @@ func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (*
 			return nil, &ErrCompressedFileCorrupted{
 				FileName: fName,
 				Reason: fmt.Sprintf("invalid file size %s, expected at least %s",
-					datasize.ByteSize(dataSize).HR(), datasize.ByteSize(compressedMinSize).HR())}
+					datasize.ByteSize(dataSize).HR(), datasize.ByteSize(compressedMinSize).HR()),
+			}
 		}
 		// not editing d.size because of checkFileLenChanges check
 	}
@@ -314,7 +317,8 @@ func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (*
 		return nil, &ErrCompressedFileCorrupted{
 			FileName: fName,
 			Reason: fmt.Sprintf("invalid patterns dictSize=%s while file size is just %s",
-				datasize.ByteSize(dictSize).HR(), datasize.ByteSize(len(d.data)).HR())}
+				datasize.ByteSize(dictSize).HR(), datasize.ByteSize(len(d.data)).HR()),
+		}
 	}
 
 	// todo awskii: want to move dictionary reading to separate function?
@@ -327,10 +331,14 @@ func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (*
 
 	for dictPos < dictSize {
 		depth, ns := binary.Uvarint(data[dictPos:])
+		if ns <= 0 {
+			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: fmt.Sprintf("invalid pattern depth varint at %d", dictPos)}
+		}
 		if depth > maxAllowedDepth {
 			return nil, &ErrCompressedFileCorrupted{
 				FileName: fName,
-				Reason:   fmt.Sprintf("depth=%d > patternMaxDepth=%d ", depth, maxAllowedDepth)}
+				Reason:   fmt.Sprintf("depth=%d > patternMaxDepth=%d ", depth, maxAllowedDepth),
+			}
 		}
 		depths = append(depths, depth)
 		if depth > patternMaxDepth {
@@ -338,6 +346,9 @@ func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (*
 		}
 		dictPos += uint64(ns)
 		l, n := binary.Uvarint(data[dictPos:])
+		if n <= 0 {
+			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: fmt.Sprintf("invalid pattern length varint at %d", dictPos)}
+		}
 		dictPos += uint64(n)
 		patterns = append(patterns, data[dictPos:dictPos+l])
 		//fmt.Printf("depth = %d, pattern = [%x]\n", depth, data[dictPos:dictPos+l])
@@ -379,7 +390,8 @@ func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (*
 		return nil, &ErrCompressedFileCorrupted{
 			FileName: fName,
 			Reason: fmt.Sprintf("invalid dictSize=%s overflows file size of %s",
-				datasize.ByteSize(dictSize).HR(), datasize.ByteSize(d.size).HR())}
+				datasize.ByteSize(dictSize).HR(), datasize.ByteSize(d.size).HR()),
+		}
 	}
 
 	data = d.data[pos : pos+dictSize]
@@ -391,6 +403,9 @@ func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (*
 	dictPos = 0
 	for dictPos < dictSize {
 		depth, ns := binary.Uvarint(data[dictPos:])
+		if ns <= 0 {
+			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: fmt.Sprintf("invalid position depth varint at %d", dictPos)}
+		}
 		if depth > maxAllowedDepth {
 			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: fmt.Sprintf("posMaxDepth=%d", depth)}
 		}
@@ -400,6 +415,9 @@ func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (*
 		}
 		dictPos += uint64(ns)
 		dp, n := binary.Uvarint(data[dictPos:])
+		if n <= 0 {
+			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: fmt.Sprintf("invalid position varint at %d", dictPos)}
+		}
 		dictPos += uint64(n)
 		poss = append(poss, dp)
 	}
@@ -429,7 +447,8 @@ func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (*
 
 	if d.Count() == 0 && dictSize == 0 && d.size > d.calcCompressedMinSize() {
 		return nil, &ErrCompressedFileCorrupted{
-			FileName: fName, Reason: fmt.Sprintf("size %v but no words in it", datasize.ByteSize(d.size).HR())}
+			FileName: fName, Reason: fmt.Sprintf("size %v but no words in it", datasize.ByteSize(d.size).HR()),
+		}
 	}
 
 	validationPassed = true
@@ -443,6 +462,9 @@ func buildCondensedPatternTable(table *patternTable, depths []uint64, patterns [
 
 	if len(depths) == 0 {
 		return 0, nil
+	}
+	if depth > depths[0] {
+		return 0, fmt.Errorf("buildCondensedPatternTable: leaf depth=%d is shallower than node depth=%d", depths[0], depth)
 	}
 	if depth == depths[0] {
 		//fmt.Printf("depth=%d, maxDepth=%d, code=[%b], codeLen=%d, pattern=[%x]\n", depth, maxDepth, code, bits, pattern)
@@ -479,6 +501,9 @@ func buildPosTable(depths []uint64, poss []uint64, table *posTable, code uint16,
 	}
 	if len(depths) == 0 {
 		return 0, nil
+	}
+	if depth > depths[0] {
+		return 0, fmt.Errorf("buildPosTable: leaf depth=%d is shallower than node depth=%d", depths[0], depth)
 	}
 	if depth == depths[0] {
 		p := poss[0]
@@ -657,6 +682,7 @@ func (d *Decompressor) MadvSequential() *Decompressor {
 	_ = mmap.MadviseSequential(d._mmapHandle)
 	return d
 }
+
 func (d *Decompressor) MadvNormal() MadvDisabler {
 	if d == nil || d._mmapHandle == nil {
 		return d
@@ -665,6 +691,7 @@ func (d *Decompressor) MadvNormal() MadvDisabler {
 	_ = mmap.MadviseNormal(d._mmapHandle)
 	return d
 }
+
 func (d *Decompressor) MadvWillNeed() *Decompressor {
 	if d == nil || d._mmapHandle == nil {
 		return d
@@ -769,7 +796,7 @@ type Getter struct {
 	dataBit    int        // bit offset within current byte (0-7)
 	posEntries []posEntry // cached d.posDict.entries, avoids pointer chain on hot path
 	data       []byte
-	//less hot fields
+	// less hot fields
 	posTables                  []posTable // posArena.tables; only used for the subtable path
 	patCodewords               []codeword // patArena.codewords; table slots index into it
 	patternDict                *patternTable
@@ -780,6 +807,8 @@ type Getter struct {
 	multiPageReadThreshold     uint64
 	trace                      bool
 	residencyGate              bool
+	slowReset                  bool // residencyGate or a probe set
+	probe                      *mmap.Probe
 }
 
 func (g *Getter) MadvNormal() MadvDisabler {
@@ -943,9 +972,27 @@ func (g *Getter) DataLen() int {
 	return len(g.data)
 }
 
+// SetProbe makes the next reads touch their pages through pr; nil turns probing off.
+func (g *Getter) SetProbe(pr *mmap.Probe) {
+	g.probe = pr
+	g.slowReset = g.residencyGate || pr != nil
+}
+
+func (g *Getter) Probe() *mmap.Probe { return g.probe }
+
 func (g *Getter) Reset(offset uint64) {
 	g.dataP = offset
 	g.dataBit = 0
+	if g.slowReset {
+		g.resetSlow(offset)
+	}
+}
+
+// resetSlow keeps the probe and the residency gate out of Reset, so Reset still inlines.
+func (g *Getter) resetSlow(offset uint64) {
+	if g.probe != nil && offset < uint64(len(g.data)) {
+		g.probe.Touch(unsafe.Pointer(&g.data[offset]))
+	}
 	if g.residencyGate {
 		g.ensureResident(offset)
 	}

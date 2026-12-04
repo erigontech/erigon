@@ -18,6 +18,8 @@ package txpool
 
 import (
 	"context"
+	"encoding/binary"
+	"fmt"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -31,11 +33,64 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/types/accounts"
-	accounts3 "github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
+
+func BenchmarkCountContent(b *testing.B) {
+	for _, frames := range []int{0, 100, 10_000} {
+		b.Run(fmt.Sprintf("frames=%d", frames), func(b *testing.B) {
+			pool := &TxPool{
+				pending: NewPendingSubPool(PendingSubPool, frames),
+				baseFee: NewSubPool(BaseFeeSubPool, frames),
+				queued:  NewSubPool(QueuedSubPool, frames),
+				byHash:  make(map[string]*metaTxn, frames),
+				all:     &BySenderAndNonce{senderIDFrameTxn: make(map[uint64]*metaTxn, frames)},
+			}
+			for i := range frames {
+				mt := &metaTxn{}
+				pool.byHash[fmt.Sprint(i)] = mt
+				pool.all.senderIDFrameTxn[uint64(i)] = mt
+			}
+			pending, baseFee, queued := pool.CountContent()
+			require.Zero(b, pending+baseFee)
+			require.Equal(b, frames, queued)
+			b.ReportAllocs()
+			for b.Loop() {
+				pool.CountContent()
+			}
+		})
+	}
+}
+
+func BenchmarkRejectRemoteTxns(b *testing.B) {
+	for _, reason := range []string{"duplicate", "byte budget"} {
+		b.Run(reason, func(b *testing.B) {
+			pool := &TxPool{
+				unprocessedRemoteTxns:   &TxnSlots{},
+				unprocessedRemoteByHash: make(map[string]*TxnSlot),
+			}
+			var packet TxnSlots
+			sender := common.Address{1}
+			for i := range 256 {
+				txn := newTestTxnSlot(uint64(i), 0, 1, 2, 21_000)
+				txn.Rlp, txn.Size = make([]byte, 512), 512
+				binary.BigEndian.PutUint64(txn.IDHash[24:], uint64(i))
+				packet.Append(txn, sender[:], false)
+			}
+			pool.AddRemoteTxns(b.Context(), packet, nil, nil)
+			if reason == "byte budget" {
+				pool.unprocessedRemoteBytes = remoteTxnQueueByteLimit - 1
+				clear(pool.unprocessedRemoteByHash)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				pool.AddRemoteTxns(b.Context(), packet, nil, nil)
+			}
+		})
+	}
+}
 
 func BenchmarkProcessRemoteTxns(b *testing.B) {
 	require := require.New(b)
@@ -46,9 +101,9 @@ func BenchmarkProcessRemoteTxns(b *testing.B) {
 	b.Cleanup(cancel)
 	cfg := txpoolcfg.DefaultConfig
 	sendersCache := kvcache.New(kvcache.DefaultCoherentConfig)
-	pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, log.New(), WithFeeCalculator(nil))
+	pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(err)
-	require.NotEqual(pool, nil)
+	require.NotNil(pool)
 
 	// Start the transaction pool
 	err = pool.start(ctx)
@@ -71,13 +126,13 @@ func BenchmarkProcessRemoteTxns(b *testing.B) {
 	for i := range 100 {
 		var addr [20]byte
 		addr[0] = uint8(i + 1)
-		acc := accounts3.Account{
+		acc := accounts.Account{
 			Nonce:       0,
 			Balance:     *uint256.NewInt(1 * common.Ether),
 			CodeHash:    accounts.EmptyCodeHash,
 			Incarnation: 1,
 		}
-		v := accounts3.SerialiseV3(&acc)
+		v := accounts.SerialiseV3(&acc)
 		change.ChangeBatch[0].Changes = append(change.ChangeBatch[0].Changes, &remoteproto.AccountChange{
 			Action:  remoteproto.Action_UPSERT,
 			Address: gointerfaces.ConvertAddressToH160(addr),
@@ -117,4 +172,50 @@ func BenchmarkProcessRemoteTxns(b *testing.B) {
 	// Log final pool statistics after processing all transactions
 	pending, baseFee, queued := pool.CountContent()
 	b.Logf("Final pool stats - pending: %d, baseFee: %d, queued: %d", pending, baseFee, queued)
+}
+
+func BenchmarkNonceRetryPrepare(b *testing.B) {
+	for _, tc := range []struct {
+		name, fork      string
+		txnNonce        uint64
+		senderNonce     uint64
+		cached          bool
+		ordinarySenders uint8
+	}{
+		{name: "fresh_blob_cancun", fork: "Cancun"},
+		{name: "distant_cancun", fork: "Cancun", txnNonce: 1000, cached: true},
+		{name: "eligible_cancun", fork: "Cancun", txnNonce: 1000, senderNonce: 1000, cached: true},
+		{name: "mixed_distant_cancun", fork: "Cancun", txnNonce: 1000, cached: true, ordinarySenders: 1},
+		{name: "mixed_128_senders_cancun", fork: "Cancun", txnNonce: 1000, cached: true, ordinarySenders: 128},
+		{name: "fresh_blob_osaka", fork: "Osaka"},
+		{name: "distant_osaka", fork: "Osaka", txnNonce: 1000, cached: true},
+		{name: "eligible_osaka", fork: "Osaka", txnNonce: 1000, senderNonce: 1000, cached: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			pool, slot := nonceRetryBlob(b, tc.fork, tc.txnNonce)
+			sender := common.Address{1}
+			var txns TxnSlots
+			txns.Append(slot, sender[:], false)
+			if tc.cached {
+				reasons, err := pool.AddLocalTxns(b.Context(), txns)
+				require.NoError(b, err)
+				require.Equal(b, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant}, reasons)
+			}
+			if tc.senderNonce != 0 {
+				nonceRetrySender(b, pool, tc.senderNonce)
+			}
+			for i := range tc.ordinarySenders {
+				ordinarySender := common.Address{i + 1}
+				txns.Append(newTestTxnSlot(0, 0, 300_000, 300_000, 100_000), ordinarySender[:], false)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				_, err := pool.prepareTxns(b.Context(), txns, nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

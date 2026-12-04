@@ -52,9 +52,9 @@ var (
 	// never returned to outside callers.
 	errStopToken = errors.New("stop token")
 	//
-	// ErrIntraBlockStateFailed indicates a fatal error when processing IBS
+	// ErrTransactionStateFailed indicates a fatal error when processing IBS
 	// requests
-	ErrIntraBlockStateFailed = errors.New("ibs fatal error")
+	ErrTransactionStateFailed = errors.New("ibs fatal error")
 )
 
 // ErrStackUnderflow wraps an evm error when the items on the stack less
@@ -92,7 +92,12 @@ func (e *ErrInvalidOpCode) Error() string {
 	return fmt.Sprintf("invalid opcode: %s", e.opcode)
 }
 
-func (m *ErrInvalidOpCode) Is(target error) bool {
+// Undefined reports whether the opcode itself is undefined, rather than its immediate operand invalid.
+func (e *ErrInvalidOpCode) Undefined() bool {
+	return e.operand == nil
+}
+
+func (e *ErrInvalidOpCode) Is(target error) bool {
 	_, is := target.(*ErrInvalidOpCode)
 	return is
 }

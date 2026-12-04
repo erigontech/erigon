@@ -25,16 +25,19 @@ import (
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -80,9 +83,9 @@ func blockHash(bb *cltypes.BeaconBlock) common.Hash {
 type flushTestHarness struct {
 	collector    *PersistentBlockCollector
 	inserted     []*types.Block
-	fcuHeads     []common.Hash
 	fcuFinalized []common.Hash
 	fcuSafe      []common.Hash
+	fcuHeads     []common.Hash
 }
 
 func (h *flushTestHarness) recordFCU(finalized, safe, head common.Hash) {
@@ -171,6 +174,44 @@ func TestDecodeBlockRejectsShortPersistentValue(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, err := c.decodeBlock(utils.CompressSnappy(raw))
 			require.ErrorContains(t, err, "persistent block value too short")
+		})
+	}
+}
+
+func TestFlushTypedTransactionEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		wrapped bool
+	}{
+		{name: "canonical"},
+		{name: "wrapped", wrapped: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newFlushTestHarness(t, 0)
+			transactions, err := types.MarshalTransactionsBinary(types.Transactions{&types.DynamicFeeTransaction{
+				CommonTx: types.CommonTx{Data: make([]byte, 64)},
+			}})
+			require.NoError(t, err)
+			block := makeBeaconBlock(t, 1, 'a', common.Hash{})
+			payload := block.Body.ExecutionPayload
+			if tc.wrapped {
+				transactions[0], err = rlp.EncodeToBytes(transactions[0])
+				require.NoError(t, err)
+			}
+			payload.Transactions = solid.NewTransactionsSSZFromTransactions(transactions)
+			payload.BlockHash, err = payload.ComputeBlockHash(&block.ParentRoot, common.Hash{}, nil)
+			require.NoError(t, err)
+
+			require.NoError(t, h.collector.AddBlock(block))
+			require.NoError(t, h.collector.Flush(t.Context()))
+			if tc.wrapped {
+				require.Empty(t, h.inserted)
+				require.Empty(t, h.fcuHeads)
+				return
+			}
+			require.Len(t, h.inserted, 1)
+			require.Equal(t, payload.BlockHash, h.inserted[0].Hash())
+			require.Equal(t, []common.Hash{payload.BlockHash}, h.fcuHeads)
 		})
 	}
 }
@@ -468,6 +509,28 @@ func TestFlushDrivesFCUPerBatch(t *testing.T) {
 	require.Equal(t, blockHash(blocks[6]), h.fcuHeads[2], "final FCU should target the last inserted block (block 7)")
 }
 
+func TestFlushDoesNotClaimSafeOrFinalized(t *testing.T) {
+	origBatchSize := batchSize
+	batchSize = 3
+	t.Cleanup(func() { batchSize = origBatchSize })
+
+	h := newFlushTestHarness(t, 0)
+
+	prev := common.Hash{}
+	blocks := make([]*cltypes.BeaconBlock, 4)
+	for i := range blocks {
+		blocks[i] = makeBeaconBlock(t, uint64(i+1), 'a', prev)
+		require.NoError(t, h.collector.AddBlock(blocks[i]))
+		prev = blockHash(blocks[i])
+	}
+
+	require.NoError(t, h.collector.Flush(t.Context()))
+
+	require.Equal(t, []common.Hash{blockHash(blocks[2]), blockHash(blocks[3])}, h.fcuHeads)
+	require.Equal(t, []common.Hash{{}, {}}, h.fcuFinalized)
+	require.Equal(t, []common.Hash{{}, {}}, h.fcuSafe)
+}
+
 // TestFlushSingleFCUWhenBelowBatchSize verifies the baseline: when total
 // blocks fit in a single sub-batch (no per-batch FCU triggered), only the
 // final after-loop FCU fires.
@@ -494,28 +557,27 @@ func TestFlushSingleFCUWhenBelowBatchSize(t *testing.T) {
 	require.Equal(t, blockHash(last), h.fcuHeads[0])
 }
 
-// TestPruneSkipsWhenElHeadIsZero pins the wedge live-reproduced on
-// hoodi 2026-06-09 first-launch: preverified bootstrap completes (EL
-// snapshot files cover blocks 0 → 2,973,999) but no FCU has fired
-// yet, so engine.CurrentHeader returns the genesis-block header with
-// Number=0. Caplin's PersistentBlockCollector holds beacon blocks at
-// numbers 2,974,000+ (its lowest cached row past the snapshot tip).
-//
-// Pre-fix behaviour: pruneStaleCachedBlocks computed elHead=0,
-// firstPast=2,974,000, decided Case C (gap from elHead) and **wiped
-// all 9,919 cached blocks**, leaving Caplin to re-download them via
-// ForwardSync on a slow 60-slot/13-min cadence. End result: head
-// stayed at 2,973,999 until a manual restart unstuck things.
-//
-// Post-fix: pruneStaleCachedBlocks returns early when elHead == 0,
-// letting Flush call InsertBlocks normally. The EL's snapshot files
-// resolve the parent (2,973,999) for block 2,974,000, the insert
-// succeeds, and the chain progresses.
-//
-// Test setup: CurrentHeader returns a genesis-block header (Number=0).
-// Add 3 cached blocks at high numbers (chained off a placeholder
-// parent, since the test EL never actually verifies). Flush must
-// insert all 3 — not wipe them via prune.
+func TestPersistentBlockCollectorCloseLeavesNoGoroutine(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	c := NewPersistentBlockCollector(t.Context(), log.New(), nil, &clparams.MainnetBeaconConfig, t.TempDir())
+	require.NotNil(t, c)
+	require.NoError(t, c.Close())
+}
+
+// A collector whose database failed to open is a nil pointer behind the interface; closing it
+// on shutdown must not panic.
+func TestPersistentBlockCollectorCloseOnFailedOpen(t *testing.T) {
+	notADir := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(notADir, nil, 0o600))
+	var c BlockCollector = NewPersistentBlockCollector(t.Context(), log.New(), nil, &clparams.MainnetBeaconConfig, notADir)
+	require.Nil(t, c, "the open must fail on a regular file for this test to reach the guard")
+	require.NoError(t, c.Close())
+
+// A first launch can leave the EL head at block 0 while the collector already
+// holds blocks past the snapshot tip: bootstrap covered them, but no forkchoice
+// update has fired yet. Treating that as a gap wipes the cache and leaves the
+// chain to re-download it at forward-sync speed, so prune must stand down when
+// the EL head is zero and let Flush insert.
 func TestPruneSkipsWhenElHeadIsZero(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	engine := execution_client.NewMockExecutionEngine(ctrl)

@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,6 +45,8 @@ import (
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/db/snaptype2"
+	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/downloaderproto"
 )
@@ -182,7 +185,7 @@ func TestChangeInfoHashOfSameFile(t *testing.T) {
 	//		ErigonV1.24 node must keep using existing file instead of downloading new one.
 	err = test.downloader.testStartSingleDownloadNoWait(ctx, snaptype.Hex2InfoHash("bb"), "a.seg")
 	// I'm not sure if this is a good idea.
-	//require.Error(err)
+	// require.Error(err)
 	_ = err
 	tt, ok = test.downloader.torrentClient.Torrent(snaptype.Hex2InfoHash("aa"))
 	require.True(ok)
@@ -314,7 +317,6 @@ func TestAddDel(t *testing.T) {
 	err = server.Delete(ctx, []string{f1Abs, f2})
 	require.NoError(err)
 	require.Equal(0, len(test.downloader.torrentClient.Torrents()))
-
 }
 
 // downloaderTest holds test fixtures for Downloader tests.
@@ -1440,14 +1442,8 @@ func TestKeptLocalSeedingReportsCancelDuringJoin(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- batch.wait(ctx) }()
 
-	require.Never(func() bool {
-		select {
-		case <-done:
-			return true
-		default:
-			return false
-		}
-	}, 100*time.Millisecond, time.Millisecond, "wait must still be joining the parked seed tasks")
+	require.Never(func() bool { return len(done) > 0 }, 100*time.Millisecond, time.Millisecond,
+		"wait must still be joining the parked seed tasks")
 
 	dropped := errors.New("caller went away during the join")
 	cancel(dropped)
@@ -1487,14 +1483,8 @@ func TestKeptLocalSeedingReportsDownloaderShutdown(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- batch.wait(t.Context()) }()
 
-	require.Never(func() bool {
-		select {
-		case <-done:
-			return true
-		default:
-			return false
-		}
-	}, 100*time.Millisecond, time.Millisecond, "wait must still be joining the parked seed tasks")
+	require.Never(func() bool { return len(done) > 0 }, 100*time.Millisecond, time.Millisecond,
+		"wait must still be joining the parked seed tasks")
 
 	d.stop()
 
@@ -1701,4 +1691,163 @@ func TestLocalSnapshotNotMatchingItsMetainfoKeptWithoutAHandler(t *testing.T) {
 	_, download := prepareLocalDataForDownload(t, d, snaptype.Hex2InfoHash("aa"), name)
 	require.False(download)
 	require.FileExists(path)
+}
+
+func TestGrpcServerRejectsNonLocalNames(t *testing.T) {
+	test := newDownloaderTest(t)
+	grpcServer, err := NewGrpcServer(test.downloader)
+	require.NoError(t, err)
+
+	for _, name := range []string{"v1.0-000000-000500-headers.seg", "domain/v1.0-accounts.0-32.kv"} {
+		require.NoError(t, grpcServer.checkNamesAndLogCall([]string{name}, "Test"), name)
+	}
+	for _, name := range []string{"", "/abs/a.seg", "../a.seg", "domain/v1.0-a/../../../../x"} {
+		require.Error(t, grpcServer.checkNamesAndLogCall([]string{name}, "Test"), name)
+	}
+}
+
+func TestGrpcServerDeleteKeepsFilesOutsideSnapDir(t *testing.T) {
+	test := newDownloaderTest(t)
+	grpcServer, err := NewGrpcServer(test.downloader)
+	require.NoError(t, err)
+	victim := filepath.Join(filepath.Dir(test.dirs.Snap), "victim.seg.torrent")
+	require.NoError(t, os.WriteFile(victim, []byte("x"), 0o644))
+
+	_, err = grpcServer.Delete(t.Context(), &downloaderproto.DeleteRequest{Paths: []string{"../victim.seg"}})
+	require.Error(t, err)
+	require.FileExists(t, victim)
+}
+
+func TestVerifyDataFailFastDetectsTrailingBytes(t *testing.T) {
+	require := require.New(t)
+	test := newDownloaderTest(t)
+	path := filepath.Join(test.dirs.Snap, "a")
+	require.NoError(os.WriteFile(path, bytes.Repeat([]byte{1}, 4096), 0o644))
+	require.NoError(test.downloader.AddNewSeedableFile(t.Context(), "a"))
+
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	require.NoError(err)
+	_, err = f.Write([]byte{2})
+	require.NoError(err)
+	require.NoError(f.Close())
+
+	require.ErrorContains(test.downloader.VerifyData(test.downloader.ctx, nil, true), "size mismatch")
+}
+
+func TestDownloadRequestsCountIsReadUnderLock(t *testing.T) {
+	d := &Downloader{}
+	d.zeroActiveDownloadRequests.L = &d.activeDownloadRequestsLock
+	var wg sync.WaitGroup
+	for range 64 {
+		wg.Go(func() {
+			d.incDownloadRequests()
+			d.decDownloadRequests()
+		})
+	}
+	wg.Wait()
+	require.Zero(t, d.activeDownloadRequests)
+}
+
+func TestSeedableFilesPreserveSnapshotKeys(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+
+	rootNames := []string{
+		snaptype.BeaconBlocks.FileName(snaptype.Version{}, 0, 50_000),
+		snaptype.BlobSidecars.FileName(snaptype.Version{}, 0, 50_000),
+		snaptype.BlobSidecars.IdxFileNames(0, 50_000)[0],
+		"salt-blocks.txt",
+		state.ERIGONDB_SETTINGS_FILE,
+	}
+	for _, name := range rootNames {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), nil, 0o644))
+	}
+
+	stateName := snaptype.PendingDepositsDump.FileName(snaptype.Version{}, 0, 50_000)
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapCaplin, stateName), nil, 0o644))
+
+	got, err := SeedableFiles(dirs, "", true)
+	require.NoError(t, err)
+	require.ElementsMatch(t, append(rootNames, filepath.ToSlash(filepath.Join("caplin", stateName))), got)
+}
+
+func TestSeedableFilesSkipsUnknownRootFileInCaplinDatadir(t *testing.T) {
+	dirs := datadir.New(filepath.Join(t.TempDir(), "caplin-node"))
+	const name = "v1.1-000000-000100-BlockProposers.seg"
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), nil, 0o644))
+
+	var got []string
+	var err error
+	require.NotPanics(t, func() { got, err = SeedableFiles(dirs, "mainnet", false) })
+	require.NoError(t, err)
+	require.NotContains(t, got, name)
+}
+
+func TestAddNewSeedableFileKeepsUnknownFileBehavior(t *testing.T) {
+	for _, name := range []string{
+		filepath.Join("caplin", snaptype.PendingDepositsDump.FileName(snaptype.Version{}, 0, 50_000)),
+		"salt-blocks.txt",
+		filepath.Join("caplin", "v1.1-000000-000050-BlockProposers.seg"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			test := newDownloaderTest(t)
+			require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, name), []byte("data"), 0o644))
+			key := filepath.ToSlash(name)
+			require.NoError(t, test.downloader.AddNewSeedableFile(t.Context(), key))
+			require.Contains(t, test.downloader.torrentsByName, key)
+		})
+	}
+}
+
+func checkSeedableFile(t *testing.T, dir, name string, all bool, want []string) {
+	t.Helper()
+	dirs := datadir.New(filepath.Join(t.TempDir(), dir))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte(name), 0o644))
+	keys, err := SeedableFiles(dirs, "mainnet", all)
+	require.NoError(t, err)
+	if !slices.Equal(keys, want) {
+		t.Errorf("SeedableFiles(all=%t) = %q, want %q", all, keys, want)
+	}
+}
+
+func TestSeedableNestedFileKeys(t *testing.T) {
+	names := []string{"salt-blocks.txt", "salt-state.txt", "erigondb.toml"}
+	for _, typ := range slices.Concat(snaptype2.BlockSnapshotTypes, snaptype.CaplinSnapshotTypes) {
+		names = append(names, typ.FileName(snaptype.Version{}, 0, 50_000))
+		names = append(names, typ.IdxFileNames(0, 50_000)...)
+	}
+	for _, name := range names {
+		key := "caplin/" + name
+		t.Run(name, func(t *testing.T) {
+			checkSeedableFile(t, "caplin-node", key, true, []string{key})
+			if filepath.Ext(name) == ".seg" {
+				checkSeedableFile(t, "caplin-node", key, false, []string{key})
+			}
+		})
+	}
+}
+
+func TestSeedableBareCaplinStateRange(t *testing.T) {
+	for _, typ := range snaptype.CaplinStateSnapshotTypes {
+		name := typ.FileName(snaptype.Version{}, 0, 50_000)
+		t.Run(name, func(t *testing.T) { checkSeedableFile(t, "caplin-node", name, false, nil) })
+	}
+}
+
+func TestSeedableAllRootFiles(t *testing.T) {
+	for _, name := range []string{"v1.0-accounts.0-32.seg", "oops-000000-000100-headers.seg", "v1.0-000000-000100-nosuchtype.seg"} {
+		t.Run(name, func(t *testing.T) { checkSeedableFile(t, "el", name, true, []string{name}) })
+	}
+}
+
+func TestSeedRPCUnknownELFile(t *testing.T) {
+	const name = "v1.0-000000-000100-nosuchtype.seg"
+	d := newDownloaderTest(t)
+	require.NoError(t, os.WriteFile(filepath.Join(d.dirs.Snap, name), []byte(name), 0o644))
+	server, err := NewGrpcServer(d.downloader)
+	require.NoError(t, err)
+	_, err = server.Seed(t.Context(), &downloaderproto.SeedRequest{Paths: []string{name}})
+	if err != nil {
+		t.Fatalf("Seed(%q) = %v, want success", name, err)
+	}
+	require.Contains(t, d.downloader.torrentsByName, name)
 }

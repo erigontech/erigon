@@ -35,21 +35,21 @@ import (
 )
 
 type IdealReward struct {
-	EffectiveBalance int64 `json:"effective_balance,string"`
-	Head             int64 `json:"head,string"`
-	Target           int64 `json:"target,string"`
-	Source           int64 `json:"source,string"`
-	InclusionDelay   int64 `json:"inclusion_delay,string"`
-	Inactivity       int64 `json:"inactivity,string"`
+	EffectiveBalance int64  `json:"effective_balance,string"`
+	Head             int64  `json:"head,string"`
+	Target           int64  `json:"target,string"`
+	Source           int64  `json:"source,string"`
+	InclusionDelay   *int64 `json:"inclusion_delay,string,omitempty"`
+	Inactivity       int64  `json:"inactivity,string"`
 }
 
 type TotalReward struct {
-	ValidatorIndex int64 `json:"validator_index,string"`
-	Head           int64 `json:"head,string"`
-	Target         int64 `json:"target,string"`
-	Source         int64 `json:"source,string"`
-	InclusionDelay int64 `json:"inclusion_delay,string"`
-	Inactivity     int64 `json:"inactivity,string"`
+	ValidatorIndex int64  `json:"validator_index,string"`
+	Head           int64  `json:"head,string"`
+	Target         int64  `json:"target,string"`
+	Source         int64  `json:"source,string"`
+	InclusionDelay *int64 `json:"inclusion_delay,string,omitempty"`
+	Inactivity     int64  `json:"inactivity,string"`
 }
 
 type attestationsRewardsResponse struct {
@@ -67,10 +67,6 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 	defer tx.Rollback()
 
 	epoch, err := beaconhttp.EpochFromRequest(r)
-
-	// attestation rewards are always delayed by 1 extra epoch compared to other rewards
-	epoch += 1
-
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
@@ -97,9 +93,10 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 		return nil, beaconhttp.NewEndpointError(statusCode, err)
 	}
 	headEpoch := headSlot / a.beaconChainCfg.SlotsPerEpoch
-	if epoch > headEpoch {
+	if epoch >= headEpoch {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("epoch is in the future"))
 	}
+	epoch++
 	// Few cases to handle:
 	// 1) finalized data
 	// 2) not finalized data
@@ -259,7 +256,7 @@ func (a *ApiHandler) computeAttestationsRewardsForAltair(validatorSet *solid.Val
 	weights := a.beaconChainCfg.ParticipationWeights()
 	flagsTotalBalances := make([]uint64, len(weights))
 
-	validatorSet.Range(func(validatorIndex int, v solid.Validator, l int) bool {
+	validatorSet.Range(func(validatorIndex int, v solid.ValidatorView, l int) bool {
 		if v.Active(epoch) {
 			totalActiveBalance += v.EffectiveBalance()
 		}
@@ -294,7 +291,7 @@ func (a *ApiHandler) computeAttestationsRewardsForAltair(validatorSet *solid.Val
 	// make a map with the filter indicies
 	totalActiveBalanceSqrt := utils.IntegerSquareRoot(totalActiveBalance)
 
-	fn := func(index uint64, v solid.Validator) error {
+	fn := func(index uint64, v solid.ValidatorView) error {
 		effectiveBalance := v.EffectiveBalance()
 		baseReward := a.baseReward(version, effectiveBalance, totalActiveBalanceSqrt)
 		// not eligible for rewards? then all empty
@@ -310,7 +307,6 @@ func (a *ApiHandler) computeAttestationsRewardsForAltair(validatorSet *solid.Val
 			idealReward.Target = int64(baseReward * rewardMultipliers[a.beaconChainCfg.TimelyTargetFlagIndex] / rewardDenominator)
 			idealReward.Source = int64(baseReward * rewardMultipliers[a.beaconChainCfg.TimelySourceFlagIndex] / rewardDenominator)
 		}
-		// Note: for altair, we don't have the inclusion delay, always 0.
 		for flagIdx := range weights {
 			if flagsUnslashedIndiciesSet[flagIdx][index] {
 				switch flagIdx {
@@ -349,8 +345,8 @@ func (a *ApiHandler) computeAttestationsRewardsForAltair(validatorSet *solid.Val
 			}
 		}
 	} else {
-		for index := uint64(0); index < uint64(validatorSet.Length()); index++ {
-			if err := fn(index, validatorSet.Get(int(index))); err != nil {
+		for index, v := range validatorSet.All(0, validatorSet.Length()) {
+			if err := fn(uint64(index), v); err != nil {
 				return nil, err
 			}
 		}
@@ -382,10 +378,11 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 	}
 
 	rewardDenominator := activeBalance / beaconConfig.EffectiveBalanceIncrement
+	inclusionDelay := new(int64)
 	var unslashedMatchingSourceBalanceIncrements, unslashedMatchingTargetBalanceIncrements, unslashedMatchingHeadBalanceIncrements uint64
 	var err error
 
-	validatorSet.Range(func(i int, v solid.Validator, _ int) bool {
+	validatorSet.Range(func(i int, v solid.ValidatorView, _ int) bool {
 		if v.Slashed() {
 			return true
 		}
@@ -414,7 +411,7 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 	unslashedMatchingTargetBalanceIncrements /= beaconConfig.EffectiveBalanceIncrement
 	unslashedMatchingHeadBalanceIncrements /= beaconConfig.EffectiveBalanceIncrement
 	totalActiveBalanceSqrt := utils.IntegerSquareRoot(activeBalance)
-	fn := func(index uint64, currentValidator solid.Validator) error {
+	fn := func(index uint64, currentValidator solid.ValidatorView) error {
 		baseReward := a.baseReward(clparams.Phase0Version, currentValidator.EffectiveBalance(), totalActiveBalanceSqrt)
 
 		if err != nil {
@@ -427,8 +424,8 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 		previousMatchingTargetAttester = previousParticipation.HasFlag(int(beaconConfig.TimelyTargetFlagIndex))
 		previousMatchingSourceAttester = previousParticipation.HasFlag(int(beaconConfig.TimelySourceFlagIndex))
 
-		totalReward := TotalReward{ValidatorIndex: int64(index)}
-		idealReward := IdealReward{EffectiveBalance: int64(currentValidator.EffectiveBalance())}
+		totalReward := TotalReward{ValidatorIndex: int64(index), InclusionDelay: inclusionDelay}
+		idealReward := IdealReward{EffectiveBalance: int64(currentValidator.EffectiveBalance()), InclusionDelay: inclusionDelay}
 
 		// TODO: check inclusion delay
 		// if !currentValidator.Slashed() && previousMatchingSourceAttester {
@@ -496,9 +493,8 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 			}
 		}
 	} else {
-		for index := uint64(0); index < uint64(validatorSet.Length()); index++ {
-			v := validatorSet.Get(int(index))
-			if err := fn(index, v); err != nil {
+		for index, v := range validatorSet.All(0, validatorSet.Length()) {
+			if err := fn(uint64(index), v); err != nil {
 				return nil, err
 			}
 		}

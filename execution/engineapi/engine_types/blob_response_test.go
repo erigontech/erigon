@@ -17,6 +17,7 @@
 package engine_types
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 
@@ -24,6 +25,7 @@ import (
 
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
 func TestBlobsBundleV2MarshalFastJSONMatchesReflection(t *testing.T) {
@@ -42,9 +44,13 @@ func TestBlobsBundleV2MarshalFastJSONMatchesReflection(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			want, err := json.Marshal([]*BlobAndProofV2(bundle))
 			require.NoError(t, err)
-			got, err := bundle.MarshalFastJSON()
+			got, err := jsonstream.Marshal(bundle)
 			require.NoError(t, err)
 			require.Equal(t, string(want), string(got))
+
+			var streamed bytes.Buffer
+			require.NoError(t, jsonstream.MarshalTo(&streamed, bundle))
+			require.Equal(t, string(want), streamed.String(), "the streamed encoding differs from the buffered one")
 		})
 	}
 }
@@ -70,9 +76,13 @@ func TestBlobsBundleV3MarshalFastJSONMatchesReflection(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			want, err := json.Marshal([]*BlobCellsAndProofsV1(bundle))
 			require.NoError(t, err)
-			got, err := bundle.MarshalFastJSON()
+			got, err := jsonstream.Marshal(bundle)
 			require.NoError(t, err)
 			require.Equal(t, string(want), string(got))
+
+			var streamed bytes.Buffer
+			require.NoError(t, jsonstream.MarshalTo(&streamed, bundle))
+			require.Equal(t, string(want), streamed.String(), "the streamed encoding differs from the buffered one")
 		})
 	}
 }
@@ -89,9 +99,13 @@ func TestBlobsBundleV1MarshalFastJSONMatchesReflection(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			want, err := json.Marshal([]*BlobAndProofV1(bundle))
 			require.NoError(t, err)
-			got, err := bundle.MarshalFastJSON()
+			got, err := jsonstream.Marshal(bundle)
 			require.NoError(t, err)
 			require.Equal(t, string(want), string(got))
+
+			var streamed bytes.Buffer
+			require.NoError(t, jsonstream.MarshalTo(&streamed, bundle))
+			require.Equal(t, string(want), streamed.String(), "the streamed encoding differs from the buffered one")
 		})
 	}
 }

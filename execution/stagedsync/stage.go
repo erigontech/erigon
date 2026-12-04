@@ -83,7 +83,7 @@ func (s *StageState) LogPrefix() string {
 }
 
 func (s *StageState) SyncMode() stages.Mode {
-	if s == nil {
+	if s == nil || s.State == nil {
 		return stages.ModeUnknown
 	}
 	return s.State.mode
@@ -132,9 +132,11 @@ func (u UnwindReason) Err() error {
 	return nil
 }
 
-var StagedUnwind = UnwindReason{}
-var ExecUnwind = UnwindReason{}
-var ForkChoice = UnwindReason{}
+var (
+	StagedUnwind = UnwindReason{}
+	ExecUnwind   = UnwindReason{}
+	ForkChoice   = UnwindReason{}
+)
 
 func BadBlock(badBlock common.Hash, err error) UnwindReason {
 	if !errors.Is(err, rules.ErrInvalidBlock) {
@@ -180,7 +182,7 @@ type PruneState struct {
 	ForwardProgress uint64 // progress of stage forward move
 	PruneProgress   uint64 // progress of stage prune move. after sync cycle it become equal to ForwardProgress by Done() method
 	state           *Sync
-	FinalityCtx     kv.FinalityContext
+	RetireToBlock   uint64 // the last block that files may hold; see execfinality.RetireToBlock
 
 	CurrentSyncCycle CurrentSyncCycleInfo
 }
@@ -189,6 +191,7 @@ func (s *PruneState) LogPrefix() string { return s.state.LogPrefix() + " Prune" 
 func (s *PruneState) Done(db kv.Putter) error {
 	return stages.SaveStagePruneProgress(db, s.ID, s.ForwardProgress)
 }
+
 func (s *PruneState) DoneAt(db kv.Putter, blockNum uint64) error {
 	return stages.SaveStagePruneProgress(db, s.ID, blockNum)
 }

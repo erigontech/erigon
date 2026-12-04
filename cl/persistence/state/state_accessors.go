@@ -72,7 +72,7 @@ func SetStatePruneProgress(tx kv.RwTx, table string, slot uint64) error {
 	return tx.Put(kv.StatesPruneProgress, []byte(table), base_encoding.Encode64ToBytes4(slot))
 }
 
-func ReadSlotData(getFn GetValFn, slot uint64, cfg *clparams.BeaconChainConfig) (*SlotData, error) {
+func ReadSlotData(getFn GetValFn, slot uint64) (*SlotData, error) {
 	sd := &SlotData{}
 	v, err := getFn(kv.SlotData, base_encoding.Encode64ToBytes4(slot))
 	if err != nil {
@@ -83,7 +83,7 @@ func ReadSlotData(getFn GetValFn, slot uint64, cfg *clparams.BeaconChainConfig) 
 	}
 	buf := bytes.NewBuffer(v)
 
-	err = sd.ReadFrom(buf, cfg)
+	err = sd.Deserialize(buf)
 	return sd, err
 }
 
@@ -101,7 +101,7 @@ func ReadEpochData(getFn GetValFn, slot uint64, beaconConfig *clparams.BeaconCha
 	}
 	buf := bytes.NewBuffer(v)
 
-	err = ed.ReadFrom(buf)
+	err = ed.Deserialize(buf)
 	return ed, err
 }
 
@@ -157,18 +157,19 @@ func ReadValidatorsTable(tx kv.Tx, out *StaticValidatorTable) error {
 	defer cursor.Close()
 
 	var buf bytes.Buffer
-	for k, v, err := cursor.First(); err == nil && k != nil; k, v, err = cursor.Next() {
+	k, v, err := cursor.First()
+	for ; err == nil && k != nil; k, v, err = cursor.Next() {
 		staticValidator := &StaticValidator{}
 		buf.Reset()
 		if _, err := buf.Write(v); err != nil {
 			return err
 		}
-		if err := staticValidator.ReadFrom(&buf); err != nil {
+		if err := staticValidator.Deserialize(&buf); err != nil {
 			return err
 		}
 		out.validatorTable = append(out.validatorTable, staticValidator)
 	}
-	if err != nil { //nolint:govet
+	if err != nil {
 		return err
 	}
 	slot, err := GetStateProcessingProgress(tx)

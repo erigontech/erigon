@@ -38,7 +38,7 @@ import (
 	"time"
 
 	"github.com/c2h5oh/datasize"
-	"github.com/klauspost/compress/gzip"
+	"github.com/klauspost/compress/gzhttp"
 	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/net/http2"
 	"golang.org/x/sync/errgroup"
@@ -127,6 +127,11 @@ type Downloader struct {
 	// Torrents that were added for download. The first time a torrent is added here, the adder is
 	// responsible for fetching metainfo and executing after-add handlers.
 	downloads map[*torrent.Torrent]struct{}
+
+	// Temporary manifest torrents must be dropped before local seeding can reuse their info hashes.
+	chainTomlTorrentLock sync.Mutex
+	chainTomlSeedPending atomic.Bool
+	chainTomlCache       *cachedChainToml
 
 	// enrUpdater is an optional callback to advertise chain.toml info-hash via discv5 ENR.
 	// Set via SetENRUpdater after P2P is available.
@@ -498,7 +503,7 @@ func New(ctx context.Context, cfg *downloadercfg.Cfg, logger log.Logger) (*Downl
 		}
 	}
 
-	m, torrentClient, err := newTorrentClient(ctx, cfg.Dirs.Snap, cfg.ClientConfig)
+	m, torrentClient, err := newTorrentClient(cfg.Dirs.Snap, cfg.ClientConfig)
 	if err != nil {
 		return nil, fmt.Errorf("newTorrentClient: %w", err)
 	}
@@ -678,8 +683,7 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 	return
 }
 
-// I haven't removed logSeeding yet because I think Alex will want it back at some point.
-func (d *Downloader) InitBackgroundLogger(logSeeding bool) {
+func (d *Downloader) InitBackgroundLogger() {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 	if d.initedBackgroundLogger {
@@ -898,6 +902,7 @@ func (d *Downloader) SelfIP() net.IP {
 // PublishLocalChainToml coalesces concurrent callers onto a single
 // in-flight publish; late arrivals set publishPending and the running
 // publish loops once more so the latest state ships.
+// It also schedules seeding so other nodes can download the manifest.
 func (d *Downloader) PublishLocalChainToml() error {
 	d.publishStateMu.Lock()
 	if d.publishRunning {
@@ -950,6 +955,17 @@ func (d *Downloader) publishLocalChainTomlInner() error {
 	if err := d.PublishLocalChainTomlV2(inv); err != nil {
 		d.logger.Warn("[chaintoml] publish failed", "err", err)
 	}
+
+	if !d.chainTomlSeedPending.CompareAndSwap(false, true) {
+		return nil
+	}
+	if !d.spawn(func() {
+		if err := d.seedChainTomlTorrent(); err != nil {
+			d.logger.Debug("[chaintoml] could not seed chain.toml torrent", "err", err)
+		}
+	}) {
+		d.chainTomlSeedPending.Store(false)
+	}
 	return nil
 }
 
@@ -979,6 +995,34 @@ func (d *Downloader) republishOnServableGrowth() {
 	if err := d.PublishLocalChainToml(); err != nil {
 		d.logger.Debug("[chaintoml] publish after servable set grew", "servable", servable, "err", err)
 	}
+}
+
+// seedChainTomlTorrent adds the chain.toml torrent to the client for seeding.
+func (d *Downloader) seedChainTomlTorrent() error {
+	d.chainTomlTorrentLock.Lock()
+	defer d.chainTomlTorrentLock.Unlock()
+	// Clear before loading so later publications can queue another task with updated metadata.
+	d.chainTomlSeedPending.Store(false)
+
+	d.lock.RLock()
+	defer d.lock.RUnlock()
+	if err := d.ctx.Err(); err != nil {
+		return err
+	}
+
+	spec, err := d.torrentFS.LoadByName(ChainTomlFileName)
+	if err != nil {
+		return fmt.Errorf("loading chain.toml torrent: %w", err)
+	}
+	t, _, err := d.torrentClient.AddTorrentSpec(spec)
+	if err != nil {
+		return fmt.Errorf("adding chain.toml torrent: %w", err)
+	}
+	// Verify we have the data and can seed it.
+	if !t.Complete().Bool() {
+		t.DownloadAll()
+	}
+	return nil
 }
 
 // SetInventory wires the storage component's inventory so that every
@@ -1189,13 +1233,14 @@ func (d *Downloader) StartChainTomlDiscovery(ctx context.Context, networkName st
 }
 
 // StartTorrentPeerManager launches the background torrent peer manager that
-// synchronizes torrent peers with the DevP2P peer set.
+// synchronizes torrent peers with the DevP2P peer set. It does not run when the
+// client does not dial peers: its reachability check would dial them anyway.
 func (d *Downloader) StartTorrentPeerManager(ctx context.Context) {
 	d.lock.RLock()
 	fn := d.nodeSourceFn
 	d.lock.RUnlock()
 
-	if fn == nil {
+	if fn == nil || !d.cfg.ClientConfig.DialForPeerConns {
 		return
 	}
 
@@ -1329,7 +1374,7 @@ func (d *Downloader) newStats(prevStats AggStats, torrents []snapshot) AggStats 
 	stats.When = time.Now()
 	interval := stats.When.Sub(prevStats.When)
 	calculateRate := func(counter func(*AggStats) uint64, rate func(*AggStats) *uint64) {
-		*rate(&stats) = calculateRate(counter(&stats), counter(&prevStats), *rate(&prevStats), interval)
+		*rate(&stats) = calculateRate(counter(&stats), counter(&prevStats), interval)
 	}
 	calculateRate(func(s *AggStats) uint64 { return s.BytesDownload }, func(s *AggStats) *uint64 { return &s.DownloadRate })
 	calculateRate(func(s *AggStats) uint64 { return s.BytesHashed }, func(s *AggStats) *uint64 { return &s.HashRate })
@@ -1345,8 +1390,8 @@ func (d *Downloader) newStats(prevStats AggStats, torrents []snapshot) AggStats 
 	return stats
 }
 
-// Calculating rate with decay in order to avoid rate spikes
-func calculateRate(current, previous uint64, prevRate uint64, interval time.Duration) uint64 {
+// calculateRate returns the byte rate between two cumulative counters over interval.
+func calculateRate(current, previous uint64, interval time.Duration) uint64 {
 	if interval == 0 {
 		return math.MaxUint64
 	}
@@ -1366,7 +1411,6 @@ func (d *Downloader) VerifyData(
 	whiteList []string,
 	failFast bool,
 ) error {
-
 	var totalBytes int64
 	allTorrents := d.ownTorrents()
 	toVerify := make([]*torrent.Torrent, 0, len(allTorrents))
@@ -1408,7 +1452,8 @@ func (d *Downloader) VerifyData(
 					case <-ctx.Done():
 						return
 					case <-logEvery.C:
-						d.log(log.LvlInfo, "Verify",
+						d.log(
+							log.LvlInfo, "Verify",
 							"progress", fmt.Sprintf("%.2f%%", 100*float64(completedBytes.Load())/float64(totalBytes)),
 							"files", fmt.Sprintf("%d/%d", completedFiles.Load(), len(toVerify)),
 							"sz_gib", completedBytes.Load()>>30,
@@ -1447,7 +1492,8 @@ func (d *Downloader) VerifyData(
 				case <-ctx.Done():
 					return
 				case <-logEvery.C:
-					d.log(log.LvlInfo, "Verify",
+					d.log(
+						log.LvlInfo, "Verify",
 						"progress", fmt.Sprintf("%.2f%%", 100*float64(verifiedBytes.Load())/float64(totalBytes)),
 						"files", fmt.Sprintf("%d/%d", completedFiles.Load(), len(toVerify)),
 						// GB not GiB?
@@ -1507,7 +1553,6 @@ func (d *Downloader) AddNewSeedableFile(ctx context.Context, name string) error 
 			return fmt.Errorf("dropping stale metainfo: %w", err)
 		}
 	}
-
 	// if we don't have the torrent file we build it if we have the .seg file
 	_, err := BuildTorrentIfNeed(ctx, name, d.snapDir(), d.torrentFS)
 	if err != nil {
@@ -1704,8 +1749,8 @@ func (d *Downloader) incDownloadRequests() {
 
 func (d *Downloader) decDownloadRequests() {
 	d.activeDownloadRequestsLock.Lock()
+	defer d.activeDownloadRequestsLock.Unlock()
 	d.activeDownloadRequests--
-	d.activeDownloadRequestsLock.Unlock()
 	if d.activeDownloadRequests == 0 {
 		d.zeroActiveDownloadRequests.Broadcast()
 	}
@@ -1762,11 +1807,13 @@ func (d *Downloader) backgroundLogging(ctx context.Context) {
 			return
 		}
 		allActiveSnapshots := d.allActiveSnapshots()
-		stats = d.newStats(stats, allActiveSnapshots)
-		// Flexibility to add seeding and warn on unexpected behaviour in torrent client here. We
-		// should probably change the status message if downloading but nobody is actively waiting
-		// on sync. We can also report seeding if we see upload activity and everything is synced.
-		d.logStatsInner(log.LvlDebug, stats, "Idle", nil, false)
+		if d.logger.Enabled(ctx, log.LvlDebug) {
+			stats = d.newStats(stats, allActiveSnapshots)
+			// Flexibility to add seeding and warn on unexpected behaviour in torrent client here. We
+			// should probably change the status message if downloading but nobody is actively waiting
+			// on sync. We can also report seeding if we see upload activity and everything is synced.
+			d.logStatsInner(log.LvlDebug, stats, "Idle", nil, false)
+		}
 		// There are missing torrent infos but nobody is waiting on a download request to complete.
 		// Let me (anacrolix) know why this should happen.
 		d.logNoMetadata(log.LvlError, allActiveSnapshots)
@@ -2146,7 +2193,6 @@ func (d *Downloader) addedFirstDownloader(
 		}
 		return afterAdd
 	}
-
 }
 
 func (d *Downloader) addTorrentFromMetainfo(
@@ -2554,7 +2600,6 @@ func openMdbx(
 // This used to return the MDBX database. Instead, that's opened separately now and should be passed
 // in if it's revived.
 func newTorrentClient(
-	ctx context.Context,
 	snapDir string,
 	cfg *torrent.ClientConfig,
 ) (
@@ -2597,7 +2642,8 @@ func newTorrentClient(
 // parameters.
 func (d *Downloader) logConfig() {
 	cfg := d.cfg.ClientConfig
-	d.log(log.LvlInfo,
+	d.log(
+		log.LvlInfo,
 		"Torrent config",
 		"ipv6-enabled", !cfg.DisableIPv6,
 		"ipv4-enabled", !cfg.DisableIPv4,
@@ -2695,15 +2741,14 @@ func (d *Downloader) logStatsInner(
 		)
 	}
 
-	var m runtime.MemStats
-	dbg.ReadMemStats(&m)
+	alloc, sys := dbg.MemUsage()
 
 	addCtx(
 		"peers", stats.PeersUnique,
 		"conns", stats.ConnectionsTotal,
 		"upload", fmt.Sprintf("%s/s", common.ByteCount(stats.UploadRate)),
-		"alloc", common.ByteCount(m.Alloc),
-		"sys", common.ByteCount(m.Sys),
+		"alloc", common.ByteCount(alloc),
+		"sys", common.ByteCount(sys),
 	)
 
 	d.log(level, msg, logCtx...)
@@ -2719,28 +2764,7 @@ func calculateTime(amountLeft, rate uint64) string {
 // Expose torrent client status to HTTP on the public/default serve mux used by GOPPROF=http, and
 // the provided "debug" mux if non-nil. Only do this if you have a single instance of a Downloader.
 func (d *Downloader) HandleTorrentClientStatus(debugMux *http.ServeMux) {
-	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// WriteStatus holds the client lock until it finishes. For large torrent counts, the output
-		// can be very large (90 MB).
-		var buf bytes.Buffer
-		gzW := gzip.NewWriter(&buf)
-		d.torrentClient.WriteStatus(gzW)
-		gzW.Close()
-		h := r.Header.Get("Accept-Encoding")
-		d.log(log.LvlDebug, "compressed torrent client status", "size", buf.Len(), "Accept-Encoding", h)
-		if strings.Contains(h, "gzip") {
-			w.Header().Set("Content-Encoding", "gzip")
-			_, _ = w.Write(buf.Bytes())
-		} else {
-			gzR, err := gzip.NewReader(&buf)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			_, _ = io.Copy(w, gzR)
-			gzR.Close()
-		}
-	})
+	h := torrentClientStatusHandler(d.torrentClient.WriteStatus)
 
 	// This is for gopprof.
 	defaultMux := http.DefaultServeMux
@@ -2748,6 +2772,16 @@ func (d *Downloader) HandleTorrentClientStatus(debugMux *http.ServeMux) {
 	if debugMux != nil && debugMux != defaultMux {
 		debugMux.Handle(TorrentClientStatusPath, h)
 	}
+}
+
+func torrentClientStatusHandler(writeStatus func(io.Writer)) http.Handler {
+	return gzhttp.GzipHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// WriteStatus holds the client read lock. Collect the text before compressing or sending it.
+		var status bytes.Buffer
+		writeStatus(&status)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = status.WriteTo(w)
+	}))
 }
 
 func (d *Downloader) spawn(f func()) bool {

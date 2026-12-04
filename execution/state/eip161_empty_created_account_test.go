@@ -27,40 +27,17 @@ import (
 )
 
 // emptinessScenario drives an account through a lifecycle and reports the
-// EIP-161 verdict. Each scenario runs on both the versioned and the serial
-// path, which must agree.
+// EIP-161 verdict.
 type emptinessScenario struct {
 	name  string
-	steps func(t *testing.T, ibs *IntraBlockState, addr accounts.Address)
+	steps func(t *testing.T, ibs *TransactionState, addr accounts.Address)
 	want  bool
 }
 
-// emptinessMode is one of the three state configurations that must agree:
-// the serial path, and the versioned path with the stateObject cache on and
-// off. noMaterialize is the configuration staged sync runs.
-type emptinessMode struct {
-	name          string
-	versioned     bool
-	noMaterialize bool
-}
-
-var emptinessModes = []emptinessMode{
-	{"serial", false, false},
-	{"versioned", true, false},
-	{"versioned+noMaterialize", true, true},
-}
-
-func runEmptiness(t *testing.T, mode emptinessMode, sc emptinessScenario, addr accounts.Address) bool {
+func runEmptiness(t *testing.T, sc emptinessScenario, addr accounts.Address) bool {
 	t.Helper()
 
-	reader := NewNoopReader()
-	var ibs *IntraBlockState
-	if mode.versioned {
-		ibs = NewWithVersionMap(reader, NewVersionMap(nil))
-		ibs.SetNoMaterialize(mode.noMaterialize)
-	} else {
-		ibs = New(reader)
-	}
+	ibs := NewWithVersionMap(NewNoopReader(), NewVersionMap(nil))
 	defer ibs.Close()
 	ibs.SetTxContext(0, 0)
 	ibs.SetVersion(0)
@@ -76,10 +53,10 @@ func runEmptiness(t *testing.T, mode emptinessMode, sc emptinessScenario, addr a
 // across the account lifecycle on the versioned (parallel) path.
 //
 // EIP-161 defines empty purely by fields — no code, zero nonce, zero balance —
-// so materializing an account must not change the verdict. createObject records
-// SelfDestructPath=false for every account it materializes, and reading that
-// write as evidence of a self-destruct made every freshly created empty account
-// report non-empty for the rest of the transaction. That suppresses the
+// so materializing an account must not change the verdict. CreateAccount records
+// SelfDestructPath=false for a new or revived account, and reading that write
+// as evidence of a self-destruct made a freshly created empty account report
+// non-empty for the rest of the transaction. That suppresses the
 // EIP-8037 account-creation state gas on a later value-bearing CALL to the
 // same address, so the two clients disagree on gas and diverge (issue #23670).
 //
@@ -93,19 +70,19 @@ func TestEmptyAccountLifecycle(t *testing.T) {
 	scenarios := []emptinessScenario{
 		{
 			name:  "untouched absent account is empty",
-			steps: func(*testing.T, *IntraBlockState, accounts.Address) {},
+			steps: func(*testing.T, *TransactionState, accounts.Address) {},
 			want:  true,
 		},
 		{
 			name: "materialized account with empty fields is empty",
-			steps: func(t *testing.T, ibs *IntraBlockState, addr accounts.Address) {
+			steps: func(t *testing.T, ibs *TransactionState, addr accounts.Address) {
 				require.NoError(t, ibs.CreateAccount(addr, false))
 			},
 			want: true,
 		},
 		{
 			name: "materialized account holding balance is not empty",
-			steps: func(t *testing.T, ibs *IntraBlockState, addr accounts.Address) {
+			steps: func(t *testing.T, ibs *TransactionState, addr accounts.Address) {
 				require.NoError(t, ibs.CreateAccount(addr, false))
 				require.NoError(t, ibs.SetBalance(addr, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
 			},
@@ -113,7 +90,7 @@ func TestEmptyAccountLifecycle(t *testing.T) {
 		},
 		{
 			name: "contract self-destructed in this tx is not empty",
-			steps: func(t *testing.T, ibs *IntraBlockState, addr accounts.Address) {
+			steps: func(t *testing.T, ibs *TransactionState, addr accounts.Address) {
 				require.NoError(t, ibs.CreateAccount(addr, true))
 				require.NoError(t, ibs.SetCode(addr, code, tracing.CodeChangeUnspecified))
 				_, err := ibs.Selfdestruct(addr, false)
@@ -123,7 +100,7 @@ func TestEmptyAccountLifecycle(t *testing.T) {
 		},
 		{
 			name: "self-destruct then recreate falls back to the recreated fields",
-			steps: func(t *testing.T, ibs *IntraBlockState, addr accounts.Address) {
+			steps: func(t *testing.T, ibs *TransactionState, addr accounts.Address) {
 				require.NoError(t, ibs.CreateAccount(addr, true))
 				require.NoError(t, ibs.SetCode(addr, code, tracing.CodeChangeUnspecified))
 				_, err := ibs.Selfdestruct(addr, false)
@@ -134,7 +111,7 @@ func TestEmptyAccountLifecycle(t *testing.T) {
 		},
 		{
 			name: "recreate then self-destruct again is not empty",
-			steps: func(t *testing.T, ibs *IntraBlockState, addr accounts.Address) {
+			steps: func(t *testing.T, ibs *TransactionState, addr accounts.Address) {
 				require.NoError(t, ibs.CreateAccount(addr, true))
 				require.NoError(t, ibs.SetCode(addr, code, tracing.CodeChangeUnspecified))
 				_, err := ibs.Selfdestruct(addr, false)
@@ -148,7 +125,7 @@ func TestEmptyAccountLifecycle(t *testing.T) {
 		},
 		{
 			name: "reverted recreate leaves the self-destruct standing",
-			steps: func(t *testing.T, ibs *IntraBlockState, addr accounts.Address) {
+			steps: func(t *testing.T, ibs *TransactionState, addr accounts.Address) {
 				require.NoError(t, ibs.CreateAccount(addr, true))
 				require.NoError(t, ibs.SetCode(addr, code, tracing.CodeChangeUnspecified))
 				_, err := ibs.Selfdestruct(addr, false)
@@ -162,7 +139,7 @@ func TestEmptyAccountLifecycle(t *testing.T) {
 		},
 		{
 			name: "reverted self-destruct leaves the account judged by its fields",
-			steps: func(t *testing.T, ibs *IntraBlockState, addr accounts.Address) {
+			steps: func(t *testing.T, ibs *TransactionState, addr accounts.Address) {
 				require.NoError(t, ibs.CreateAccount(addr, false))
 				snap := ibs.PushSnapshot()
 				_, err := ibs.Selfdestruct(addr, false)
@@ -176,10 +153,7 @@ func TestEmptyAccountLifecycle(t *testing.T) {
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
 			t.Parallel()
-			for _, mode := range emptinessModes {
-				addr := toAddr([]byte(sc.name + mode.name))
-				require.Equal(t, sc.want, runEmptiness(t, mode, sc, addr), mode.name)
-			}
+			require.Equal(t, sc.want, runEmptiness(t, sc, toAddr([]byte(sc.name))))
 		})
 	}
 }

@@ -17,12 +17,20 @@
 package jsonrpc
 
 import (
+	"context"
+	"encoding/json"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
 func hashN(n byte) common.Hash {
@@ -35,9 +43,213 @@ func mkResult() *ExecutionWitnessResult {
 	return &ExecutionWitnessResult{State: []hexutil.Bytes{{0x01}}}
 }
 
-// mkSized returns a cached-shell result whose resident cost (len(cachedJSON)) is n.
+// mkSized returns a result whose resident cost (witnessResultSize) is n.
 func mkSized(n int) *ExecutionWitnessResult {
-	return &ExecutionWitnessResult{cachedJSON: make([]byte, n)}
+	return &ExecutionWitnessResult{State: []hexutil.Bytes{make(hexutil.Bytes, n-sliceHeaderBytes)}}
+}
+
+func registerFinishedBuild(c *witnessResultCache, hash common.Hash, r *ExecutionWitnessResult) {
+	b := &witnessBuild{done: make(chan struct{}), result: r}
+	close(b.done)
+	c.building[hash] = b
+}
+
+func TestWitnessResultCacheBuildOnceSharesRunningBuild(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newWitnessResultCache(96, 0, false, false)
+		hash, want := hashN(1), mkResult()
+		release := make(chan struct{})
+		var builds atomic.Int32
+		build := func(context.Context) (*ExecutionWitnessResult, error) {
+			builds.Add(1)
+			<-release
+			return want, nil
+		}
+		const callers = 4
+		results := make(chan *ExecutionWitnessResult, callers)
+		for range callers {
+			go func() {
+				r, err := c.buildOnce(t.Context(), hash, build, nil)
+				if err != nil {
+					t.Error(err)
+				}
+				results <- r
+			}()
+		}
+		synctest.Wait()
+		started := builds.Load()
+		close(release)
+		for range callers {
+			require.Same(t, want, <-results)
+		}
+		require.Equal(t, int32(1), started, "concurrent callers for one hash must share one build")
+		require.Empty(t, c.building, "a finished build must leave the in-flight map")
+	})
+}
+
+// Concurrent payload-witness requests for one hash share one build, which the cache then holds.
+func TestWitnessResultCacheBuildPayloadWitnessSharesOneBuild(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newWitnessResultCache(96, 0, false, false)
+		hash, want := hashN(1), mkResult()
+		release := make(chan struct{})
+		var builds atomic.Int32
+		build := func(context.Context) (*ExecutionWitnessResult, error) {
+			builds.Add(1)
+			<-release
+			return want, nil
+		}
+		results := make(chan *ExecutionWitnessResult, 2)
+		for range 2 {
+			go func() {
+				r, err := c.BuildPayloadWitness(t.Context(), hash, build)
+				if err != nil {
+					t.Error(err)
+				}
+				results <- r
+			}()
+		}
+		synctest.Wait()
+		close(release)
+		require.Same(t, want, <-results)
+		require.Same(t, want, <-results)
+		require.Equal(t, int32(1), builds.Load())
+		got, ok := c.Get(hash)
+		require.True(t, ok)
+		require.Same(t, want, got)
+	})
+}
+
+// A request that missed the cache before an earlier build finished takes the cached result instead of building again.
+func TestWitnessResultCacheBuildPayloadWitnessAfterAFinishedBuild(t *testing.T) {
+	c := newWitnessResultCache(96, 0, false, false)
+	hash, want := hashN(1), mkResult()
+	var builds atomic.Int32
+	build := func(context.Context) (*ExecutionWitnessResult, error) {
+		builds.Add(1)
+		return want, nil
+	}
+	for range 2 {
+		got, err := c.BuildPayloadWitness(t.Context(), hash, build)
+		require.NoError(t, err)
+		require.Same(t, want, got)
+	}
+	require.Equal(t, int32(1), builds.Load())
+}
+
+func TestWitnessResultCacheBuildOnceStoresBeforeRelease(t *testing.T) {
+	c := newWitnessResultCache(96, 0, true, true)
+	hash, want := hashN(1), mkResult()
+	stores := 0
+	_, err := c.buildOnce(t.Context(), hash, func(context.Context) (*ExecutionWitnessResult, error) { return want, nil },
+		func(r *ExecutionWitnessResult, _ time.Duration) {
+			stores++
+			c.mu.Lock()
+			_, running := c.building[hash]
+			c.mu.Unlock()
+			require.True(t, running, "the result must be stored while the build is still visible to awaitBuild")
+			c.store(1, hash, r)
+		})
+	require.NoError(t, err)
+	require.Equal(t, 1, stores)
+	got, ok := c.awaitBuild(t.Context(), hash)
+	require.True(t, ok, "a build that already left the in-flight map must be found in the cache")
+	require.Same(t, want, got)
+}
+
+func TestWitnessResultCacheBuildOnceJoinerStoresUnstoredBuild(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newWitnessResultCache(96, 0, false, false)
+		hash, want := hashN(1), mkResult()
+		const buildTime = 250 * time.Millisecond
+		go func() {
+			_, _ = c.buildOnce(t.Context(), hash, func(context.Context) (*ExecutionWitnessResult, error) {
+				time.Sleep(buildTime)
+				return want, nil
+			}, nil)
+		}()
+		synctest.Wait()
+		var stored []time.Duration
+		r, err := c.buildOnce(t.Context(), hash, func(context.Context) (*ExecutionWitnessResult, error) {
+			t.Error("a joiner must not build while the leader runs")
+			return nil, nil
+		}, func(r *ExecutionWitnessResult, took time.Duration) {
+			require.Same(t, want, r)
+			stored = append(stored, took)
+		})
+		require.NoError(t, err)
+		require.Same(t, want, r)
+		require.Equal(t, []time.Duration{buildTime}, stored, "a joiner stores a build nobody stored, with the leader's build time")
+	})
+}
+
+func TestWitnessResultCacheBuildOnceOutlivesCanceledLeader(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newWitnessResultCache(96, 0, false, false)
+		hash, want := hashN(1), mkResult()
+		leaderCtx, cancel := context.WithCancel(t.Context())
+		release := make(chan struct{})
+		leaderErr := make(chan error, 1)
+		go func() {
+			_, err := c.buildOnce(leaderCtx, hash, func(ctx context.Context) (*ExecutionWitnessResult, error) {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-release:
+					return want, nil
+				}
+			}, nil)
+			leaderErr <- err
+		}()
+		synctest.Wait()
+		waiter := make(chan *ExecutionWitnessResult, 1)
+		go func() {
+			r, err := c.buildOnce(t.Context(), hash, func(context.Context) (*ExecutionWitnessResult, error) {
+				t.Error("a waiter must not rebuild after the leader's caller gives up")
+				return nil, nil
+			}, nil)
+			if err != nil {
+				t.Error(err)
+			}
+			waiter <- r
+		}()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		close(release)
+		require.NoError(t, <-leaderErr, "the leader's cancellation must not abort the shared build")
+		require.Same(t, want, <-waiter)
+	})
+}
+
+func TestWitnessResultCacheBuildOncePanicReachesWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newWitnessResultCache(96, 0, false, false)
+		hash, want := hashN(1), mkResult()
+		release := make(chan struct{})
+		go func() {
+			defer func() { _ = recover() }()
+			_, _ = c.buildOnce(t.Context(), hash, func(context.Context) (*ExecutionWitnessResult, error) {
+				<-release
+				panic("build failed")
+			}, nil)
+		}()
+		synctest.Wait()
+		waiterErr := make(chan error, 1)
+		go func() {
+			_, err := c.buildOnce(t.Context(), hash, func(context.Context) (*ExecutionWitnessResult, error) {
+				t.Error("a waiter must not build while the leader runs")
+				return nil, nil
+			}, nil)
+			waiterErr <- err
+		}()
+		synctest.Wait()
+		close(release)
+		require.ErrorIs(t, <-waiterErr, errWitnessBuildPanicked)
+		r, err := c.buildOnce(t.Context(), hash, func(context.Context) (*ExecutionWitnessResult, error) { return want, nil }, nil)
+		require.NoError(t, err)
+		require.Same(t, want, r, "a panicked build must leave the in-flight map")
+	})
 }
 
 // TestNewWitnessResultCacheClampsBlocks pins the only behaviour the constructor
@@ -57,6 +269,23 @@ func TestNewWitnessResultCacheClampsBlocks(t *testing.T) {
 	c1.Add(hashN(1), mkResult())
 	c1.Add(hashN(2), mkResult())
 	require.Equal(t, 1, c1.Len(), "a sub-cap size is honored, not clamped up")
+}
+
+// The payload-witness route never serves Keys, so they must not count against the byte cap.
+func TestWitnessResultCacheAddPayloadWitnessDropsUnservedFields(t *testing.T) {
+	c := NewWitnessResultCache(4, 0)
+	r := &ExecutionWitnessResult{
+		State:          []hexutil.Bytes{{0x01}},
+		Keys:           []hexutil.Bytes{make(hexutil.Bytes, 32)},
+		headerByNumber: map[uint64]*types.Header{1: {}},
+	}
+	c.AddPayloadWitness(hashN(1), r)
+
+	got, ok := c.Get(hashN(1))
+	require.True(t, ok)
+	require.Nil(t, got.Keys)
+	require.Nil(t, got.headerByNumber)
+	require.Equal(t, 1+sliceHeaderBytes, c.ResidentBytes())
 }
 
 // TestWitnessResultCacheModeFieldsRoundTrip pins that the serving-mode flags set at
@@ -124,10 +353,41 @@ func TestWitnessResultCacheReAddRefreshesRecency(t *testing.T) {
 
 // TestWitnessResultCacheSingleOversizedEntryKept: an entry alone larger than the byte
 // cap is retained (the cache never evicts its last entry down to empty).
+// Concurrent additions of one hash count its bytes once.
+func TestWitnessResultCacheConcurrentAddsCountOnce(t *testing.T) {
+	r := mkSized(1000)
+	for range 200 {
+		c := newWitnessResultCache(8, 0, false, false)
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() { c.Add(hashN(1), r) })
+		}
+		wg.Wait()
+		require.Equal(t, witnessResultSize(r), c.ResidentBytes())
+	}
+}
+
 func TestWitnessResultCacheSingleOversizedEntryKept(t *testing.T) {
 	c := newWitnessResultCache(10, 300, false, false)
 	c.Add(hashN(1), mkSized(1000))
 	require.Equal(t, 1, c.Len())
 	require.True(t, c.Contains(hashN(1)))
 	require.Equal(t, 1000, c.ResidentBytes())
+}
+
+func TestExecutionWitnessResultMarshalFastJSONToMatchesReflection(t *testing.T) {
+	t.Parallel()
+	for name, w := range map[string]*ExecutionWitnessResult{
+		"empty":          {},
+		"empty lists":    {State: []hexutil.Bytes{}, Codes: []hexutil.Bytes{}, Keys: []hexutil.Bytes{}, Headers: []hexutil.Bytes{}},
+		"all fields":     {State: []hexutil.Bytes{{0x01, 0xab}, {}}, Codes: []hexutil.Bytes{{0x60}}, Keys: []hexutil.Bytes{{0xff}}, Headers: []hexutil.Bytes{{0xf9, 0x02}}},
+		"nil element":    {State: []hexutil.Bytes{nil}, Codes: []hexutil.Bytes{nil}},
+		"keys, no heads": {State: []hexutil.Bytes{{1}}, Keys: []hexutil.Bytes{{2}}},
+	} {
+		want, err := json.Marshal(w)
+		require.NoError(t, err, name)
+		got, err := jsonstream.Marshal(w)
+		require.NoError(t, err, name)
+		require.Equal(t, string(want), string(got), name)
+	}
 }

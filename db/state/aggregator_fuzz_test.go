@@ -18,6 +18,7 @@ package state_test
 
 import (
 	"encoding/binary"
+	"math"
 	"testing"
 	"time"
 
@@ -33,15 +34,13 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
-	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
-	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-var unboundedFinalityCtx = execfinality.NewContext(^uint64(0), ^uint64(0), 0, false, rawdbv3.TxNums)
+const collateAll = uint64(math.MaxUint64)
 
 func Fuzz_AggregatorV3_Merge(f *testing.F) {
 	db, agg := testFuzzDbAndAggregatorv3(f, 10)
@@ -122,7 +121,7 @@ func Fuzz_AggregatorV3_Merge(f *testing.F) {
 		err = rwTx.Commit()
 		require.NoError(t, err)
 
-		err = agg.BuildFiles(db, txs, unboundedFinalityCtx)
+		err = agg.BuildFiles(db, txs, collateAll)
 		require.NoError(t, err)
 
 		rwTx, err = db.BeginTemporalRw(t.Context())
@@ -155,7 +154,6 @@ func Fuzz_AggregatorV3_Merge(f *testing.F) {
 
 		require.Equal(t, otherMaxWrite, binary.BigEndian.Uint64(v))
 	})
-
 }
 
 func Fuzz_AggregatorV3_MergeValTransform(f *testing.F) {
@@ -176,7 +174,7 @@ func Fuzz_AggregatorV3_MergeValTransform(f *testing.F) {
 
 	// keys are encodings of numbers 1..31
 	// each key changes value on every txNum which is multiple of the key
-	//var maxWrite, otherMaxWrite uint64
+	// var maxWrite, otherMaxWrite uint64
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) < int(txs*(length.Addr+length.Hash)) {
 			t.Skip()
@@ -222,7 +220,7 @@ func Fuzz_AggregatorV3_MergeValTransform(f *testing.F) {
 		err = rwTx.Commit()
 		require.NoError(t, err)
 
-		err = agg.BuildFiles(db, txs, unboundedFinalityCtx)
+		err = agg.BuildFiles(db, txs, collateAll)
 		require.NoError(t, err)
 
 		rwTx, err = db.BeginTemporalRw(t.Context())

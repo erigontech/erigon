@@ -20,11 +20,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
-	"reflect"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -41,9 +40,6 @@ import (
 // Config is stored in the database on a per block basis. This means
 // that any network, identified by its genesis block, can have its own
 // set of configuration options.
-//
-// Config holds a sync.Once, so it must never be copied by assignment. Use Copy, which
-// leaves that Once zeroed and shares every pointer, map and slice with the source.
 type Config struct {
 	ChainName string       `json:"chainName"` // chain name, eg: mainnet, sepolia, gnosis
 	ChainID   *uint256.Int `json:"chainId"`   // chainId identifies the current chain and is used for replay protection
@@ -83,17 +79,23 @@ type Config struct {
 	PragueTime    *uint64 `json:"pragueTime,omitempty"`
 	OsakaTime     *uint64 `json:"osakaTime,omitempty"`
 	AmsterdamTime *uint64 `json:"amsterdamTime,omitempty"`
+	BogotaTime    *uint64 `json:"bogotaTime,omitempty"`
+
+	// ZeroNonceStorageAccounts lists this chain's accounts with zero nonce, empty code
+	// and non-empty storage immediately before the Bogota hardfork (EIP-8253).
+	// The first Bogota block with a pre-Bogota parent sets each listed nonce to one
+	// without rechecking those conditions. If Bogota is active at genesis, the
+	// genesis allocation supplies the nonces.
+	ZeroNonceStorageAccounts []common.Address `json:"zeroNonceStorageAccounts,omitempty"`
 
 	// Optional EIP-4844 parameters (see also EIP-7691, EIP-7840, EIP-7892)
-	MinBlobGasPrice       *uint64                       `json:"minBlobGasPrice,omitempty"`
-	BlobSchedule          map[string]*params.BlobConfig `json:"blobSchedule,omitempty"`
-	Bpo1Time              *uint64                       `json:"bpo1Time,omitempty"`
-	Bpo2Time              *uint64                       `json:"bpo2Time,omitempty"`
-	Bpo3Time              *uint64                       `json:"bpo3Time,omitempty"`
-	Bpo4Time              *uint64                       `json:"bpo4Time,omitempty"`
-	Bpo5Time              *uint64                       `json:"bpo5Time,omitempty"`
-	parseBlobScheduleOnce sync.Once                     `copier:"-"`
-	parsedBlobSchedule    map[uint64]*params.BlobConfig
+	MinBlobGasPrice *uint64                       `json:"minBlobGasPrice,omitempty"`
+	BlobSchedule    map[string]*params.BlobConfig `json:"blobSchedule,omitempty"`
+	Bpo1Time        *uint64                       `json:"bpo1Time,omitempty"`
+	Bpo2Time        *uint64                       `json:"bpo2Time,omitempty"`
+	Bpo3Time        *uint64                       `json:"bpo3Time,omitempty"`
+	Bpo4Time        *uint64                       `json:"bpo4Time,omitempty"`
+	Bpo5Time        *uint64                       `json:"bpo5Time,omitempty"`
 
 	// Balancer fork (Gnosis Chain). See https://hackmd.io/@filoozom/rycoQITlWl
 	BalancerTime            *uint64                          `json:"balancerTime,omitempty"`
@@ -471,6 +473,11 @@ func (c *Config) IsAmsterdam(time uint64) bool {
 	return isForked(c.AmsterdamTime, time)
 }
 
+// IsBogota returns whether time is either equal to the Bogota fork time or greater.
+func (c *Config) IsBogota(time uint64) bool {
+	return isForked(c.BogotaTime, time)
+}
+
 // IsPrague returns whether time is either equal to the Prague fork time or greater.
 func (c *Config) IsPrague(time uint64) bool {
 	return isForked(c.PragueTime, time)
@@ -497,56 +504,31 @@ func (c *Config) GetMinBlobGasPrice() uint64 {
 }
 
 func (c *Config) GetBlobConfig(time uint64) *params.BlobConfig {
-	c.parseBlobScheduleOnce.Do(func() {
-		// Populate with default values
-		c.parsedBlobSchedule = make(map[uint64]*params.BlobConfig)
-		if c.CancunTime != nil {
-			c.parsedBlobSchedule[*c.CancunTime] = &params.DefaultCancunBlobConfig
+	var cfg *params.BlobConfig
+	var cfgTime uint64
+	// The latest activation at or before time wins; on a tie, the entry considered last.
+	consider := func(activation *uint64, v *params.BlobConfig) {
+		if activation != nil && *activation <= time && *activation >= cfgTime {
+			cfg, cfgTime = v, *activation
 		}
-		if c.PragueTime != nil {
-			c.parsedBlobSchedule[*c.PragueTime] = &params.DefaultPragueBlobConfig
+	}
+	override := func(activation *uint64, fork string) {
+		if v, ok := c.BlobSchedule[fork]; ok {
+			consider(activation, v)
 		}
-
-		// Override with supplied values
-		val, ok := c.BlobSchedule["cancun"]
-		if ok && c.CancunTime != nil {
-			c.parsedBlobSchedule[*c.CancunTime] = val
-		}
-		val, ok = c.BlobSchedule["prague"]
-		if ok && c.PragueTime != nil {
-			c.parsedBlobSchedule[*c.PragueTime] = val
-		}
-		val, ok = c.BlobSchedule["osaka"]
-		if ok && c.OsakaTime != nil {
-			c.parsedBlobSchedule[*c.OsakaTime] = val
-		}
-		val, ok = c.BlobSchedule["gloas"]
-		if ok && c.AmsterdamTime != nil {
-			c.parsedBlobSchedule[*c.AmsterdamTime] = val
-		}
-		val, ok = c.BlobSchedule["bpo1"]
-		if ok && c.Bpo1Time != nil {
-			c.parsedBlobSchedule[*c.Bpo1Time] = val
-		}
-		val, ok = c.BlobSchedule["bpo2"]
-		if ok && c.Bpo2Time != nil {
-			c.parsedBlobSchedule[*c.Bpo2Time] = val
-		}
-		val, ok = c.BlobSchedule["bpo3"]
-		if ok && c.Bpo3Time != nil {
-			c.parsedBlobSchedule[*c.Bpo3Time] = val
-		}
-		val, ok = c.BlobSchedule["bpo4"]
-		if ok && c.Bpo4Time != nil {
-			c.parsedBlobSchedule[*c.Bpo4Time] = val
-		}
-		val, ok = c.BlobSchedule["bpo5"]
-		if ok && c.Bpo5Time != nil {
-			c.parsedBlobSchedule[*c.Bpo5Time] = val
-		}
-	})
-
-	return ConfigValueLookup(c.parsedBlobSchedule, time)
+	}
+	consider(c.CancunTime, &params.DefaultCancunBlobConfig)
+	consider(c.PragueTime, &params.DefaultPragueBlobConfig)
+	override(c.CancunTime, "cancun")
+	override(c.PragueTime, "prague")
+	override(c.OsakaTime, "osaka")
+	override(c.AmsterdamTime, "gloas")
+	override(c.Bpo1Time, "bpo1")
+	override(c.Bpo2Time, "bpo2")
+	override(c.Bpo3Time, "bpo3")
+	override(c.Bpo4Time, "bpo4")
+	override(c.Bpo5Time, "bpo5")
+	return cfg
 }
 
 func (c *Config) GetMaxBlobsPerBlock(time uint64) uint64 {
@@ -707,46 +689,48 @@ func (c *Config) forkBlockNumbers() []forkBlockNumber {
 }
 
 type forkTimestamp struct {
-	name       string // the config field, as it is spelled in JSON
-	what       string // how the fork is named in a compatibility error
-	timestamp  *uint64
-	outOfOrder bool // exempt from the ordering check
+	name        string // the config field, as it is spelled in JSON
+	what        string // how the fork is named in a compatibility error
+	timestamp   *uint64
+	predecessor string // name of an earlier entry; empty for the first timestamp fork
 }
 
-// forkTimestamps is the one inventory of time-based forks. CheckConfigForkOrder reads it
-// as a monotonic sequence, so an entry belongs in its chronological slot rather than at
-// the end, and anything whose slot is not settled is marked outOfOrder -- a wrong guess
-// there refuses a valid schedule at startup, which is worse than a missed inversion.
+// forkTimestamps is the shared inventory for fork ordering and compatibility checks.
+// Predecessors must appear earlier in the list so validation can resolve them in one pass.
+// BPO forks can fall before or after Amsterdam, and Balancer runs before Osaka on Gnosis;
+// explicit predecessors let each branch keep its own order.
 func (c *Config) forkTimestamps() []forkTimestamp {
 	return []forkTimestamp{
 		{name: "shanghaiTime", what: "Shanghai fork timestamp", timestamp: c.ShanghaiTime},
-		{name: "cancunTime", what: "Cancun fork timestamp", timestamp: c.CancunTime},
-		{name: "pragueTime", what: "Prague fork timestamp", timestamp: c.PragueTime},
-		{name: "osakaTime", what: "Osaka fork timestamp", timestamp: c.OsakaTime},
-		{name: "bpo1Time", what: "BPO1 fork timestamp", timestamp: c.Bpo1Time},
-		{name: "bpo2Time", what: "BPO2 fork timestamp", timestamp: c.Bpo2Time},
-		{name: "bpo3Time", what: "BPO3 fork timestamp", timestamp: c.Bpo3Time},
-		{name: "bpo4Time", what: "BPO4 fork timestamp", timestamp: c.Bpo4Time},
-		{name: "bpo5Time", what: "BPO5 fork timestamp", timestamp: c.Bpo5Time},
-		{name: "amsterdamTime", what: "Amsterdam fork timestamp", timestamp: c.AmsterdamTime, outOfOrder: true},
-		{name: "balancerTime", what: "Balancer fork timestamp", timestamp: c.BalancerTime, outOfOrder: true},
+		{name: "cancunTime", what: "Cancun fork timestamp", timestamp: c.CancunTime, predecessor: "shanghaiTime"},
+		{name: "pragueTime", what: "Prague fork timestamp", timestamp: c.PragueTime, predecessor: "cancunTime"},
+		{name: "osakaTime", what: "Osaka fork timestamp", timestamp: c.OsakaTime, predecessor: "pragueTime"},
+		{name: "bpo1Time", what: "BPO1 fork timestamp", timestamp: c.Bpo1Time, predecessor: "osakaTime"},
+		{name: "bpo2Time", what: "BPO2 fork timestamp", timestamp: c.Bpo2Time, predecessor: "bpo1Time"},
+		{name: "bpo3Time", what: "BPO3 fork timestamp", timestamp: c.Bpo3Time, predecessor: "bpo2Time"},
+		{name: "bpo4Time", what: "BPO4 fork timestamp", timestamp: c.Bpo4Time, predecessor: "bpo3Time"},
+		{name: "bpo5Time", what: "BPO5 fork timestamp", timestamp: c.Bpo5Time, predecessor: "bpo4Time"},
+		{name: "amsterdamTime", what: "Amsterdam fork timestamp", timestamp: c.AmsterdamTime, predecessor: "osakaTime"},
+		{name: "bogotaTime", what: "Bogota fork timestamp", timestamp: c.BogotaTime, predecessor: "amsterdamTime"},
+		{name: "balancerTime", what: "Balancer fork timestamp", timestamp: c.BalancerTime, predecessor: "pragueTime"},
 	}
 }
 
-// SameTimestampForks reports whether every time-based fork is scheduled identically.
-// When they are, no head time can produce a timestamp conflict, so the caller need not
-// establish one.
-func (c *Config) SameTimestampForks(newcfg *Config) bool {
+// SameTimestampRules reports whether the fork timestamps match and, if Bogota
+// is scheduled, both configs name the same set of EIP-8253 accounts.
+func (c *Config) SameTimestampRules(newcfg *Config) bool {
 	newTimes := newcfg.forkTimestamps()
 	for i, f := range c.forkTimestamps() {
 		if !numEqual(f.timestamp, newTimes[i].timestamp) {
 			return false
 		}
 	}
-	return true
+	return c.BogotaTime == nil || sameAddressSet(c.ZeroNonceStorageAccounts, newcfg.ZeroNonceStorageAccounts)
 }
 
-// CheckConfigForkOrder checks that we don't "skip" any forks
+// CheckConfigForkOrder rejects missing predecessors and reversed activation schedules.
+// Future forks may remain unscheduled, but an enabled fork requires its mandatory
+// predecessors to be enabled no later. Equal activation points are allowed.
 func (c *Config) CheckConfigForkOrder() error {
 	if c != nil && c.ChainID != nil && c.ChainID.Uint64() == 77 {
 		return nil
@@ -773,21 +757,28 @@ func (c *Config) CheckConfigForkOrder() error {
 			lastFork = fork
 		}
 	}
+	// At the switch from block heights to timestamps, only the predecessor's presence
+	// can be checked: its activation value cannot be compared across the two units.
+	if lastFork.blockNumber == nil && c.ShanghaiTime != nil {
+		return fmt.Errorf("unsupported fork ordering: %v not enabled, but shanghaiTime enabled at %v",
+			lastFork.name, *c.ShanghaiTime)
+	}
 
-	// Time-based forks are all optional -- every one is still ahead of some supported
-	// chain -- so only their ordering relative to each other is checked. Amsterdam is
-	// exempt because no shipped spec schedules it yet and BPO3-5 may well follow it;
-	// Balancer because Gnosis schedules it below its own osakaTime.
-	var lastTime forkTimestamp
+	timestamps := make(map[string]*uint64)
 	for _, fork := range c.forkTimestamps() {
-		if fork.timestamp == nil || fork.outOfOrder {
+		timestamps[fork.name] = fork.timestamp
+		if fork.timestamp == nil || fork.predecessor == "" {
 			continue
 		}
-		if lastTime.timestamp != nil && *lastTime.timestamp > *fork.timestamp {
-			return fmt.Errorf("unsupported fork ordering: %v enabled at %v, but %v enabled at %v",
-				lastTime.name, *lastTime.timestamp, fork.name, *fork.timestamp)
+		previous := timestamps[fork.predecessor]
+		if previous == nil {
+			return fmt.Errorf("unsupported fork ordering: %v not enabled, but %v enabled at %v",
+				fork.predecessor, fork.name, *fork.timestamp)
 		}
-		lastTime = fork
+		if *previous > *fork.timestamp {
+			return fmt.Errorf("unsupported fork ordering: %v enabled at %v, but %v enabled at %v",
+				fork.predecessor, *previous, fork.name, *fork.timestamp)
+		}
 	}
 	return nil
 }
@@ -863,7 +854,24 @@ func (c *Config) checkCompatibleTimestamps(newcfg *Config, headTime uint64) *Con
 			return newTimestampCompatError(f.what, f.timestamp, newTimes[i].timestamp)
 		}
 	}
+	if (c.IsBogota(headTime) || newcfg.IsBogota(headTime)) && !sameAddressSet(c.ZeroNonceStorageAccounts, newcfg.ZeroNonceStorageAccounts) {
+		return newTimestampCompatError("EIP-8253 account list", c.BogotaTime, newcfg.BogotaTime)
+	}
 	return nil
+}
+
+func sameAddressSet(a, b []common.Address) bool {
+	if slices.Equal(a, b) {
+		return true
+	}
+	left, right := make(map[common.Address]struct{}, len(a)), make(map[common.Address]struct{}, len(b))
+	for _, address := range a {
+		left[address] = struct{}{}
+	}
+	for _, address := range b {
+		right[address] = struct{}{}
+	}
+	return maps.Equal(left, right)
 }
 
 func numEqual(x, y *uint64) bool {
@@ -944,17 +952,10 @@ func rewindTarget(stored, scheduled *uint64) *uint64 {
 // Deliberately not a deep copy. jinzhu/copier's DeepCopy turns a nil map or slice into an
 // empty one at every nesting depth, and Aura.Validators tells the two apart: a nil List
 // with Multi set is a multi validator set, an empty non-nil List is a set with no
-// validators at all. Only parseBlobScheduleOnce and its cache are left zeroed, so the
-// copy parses its own blob schedule.
+// validators at all.
 func (c *Config) Copy() *Config {
-	cp := new(Config)
-	src, dst := reflect.ValueOf(c).Elem(), reflect.ValueOf(cp).Elem()
-	for i := range src.NumField() {
-		if dst.Field(i).CanSet() {
-			dst.Field(i).Set(src.Field(i))
-		}
-	}
-	return cp
+	cp := *c
+	return &cp
 }
 
 func uint64PtrStr(p *uint64) string {
@@ -965,18 +966,24 @@ func uint64PtrStr(p *uint64) string {
 }
 
 func (err *ConfigCompatError) Error() string {
-	blocks := fmt.Sprintf("mismatching %s in database (have %s, want %s, rewindto %d)",
+	blockMessage := fmt.Sprintf("mismatching %s in database (have %s, want %s, rewindto %d)",
 		err.What, uint64PtrStr(err.StoredConfig), uint64PtrStr(err.NewConfig), err.RewindTo)
-	times := fmt.Sprintf("mismatching %s in database (have timestamp %s, want timestamp %s, rewindto timestamp %d)",
-		err.WhatTime, uint64PtrStr(err.StoredTime), uint64PtrStr(err.NewTime), err.RewindToTime)
-	switch {
-	case !err.HasTimestampConflict():
-		return blocks
-	case !err.HasBlockConflict():
-		return times
-	default:
-		return blocks + "; " + times
+	if !err.HasTimestampConflict() {
+		return blockMessage
 	}
+
+	var timeMessage string
+	if numEqual(err.StoredTime, err.NewTime) {
+		timeMessage = fmt.Sprintf("mismatching %s in database (activation timestamp %s, rewindto timestamp %d)",
+			err.WhatTime, uint64PtrStr(err.StoredTime), err.RewindToTime)
+	} else {
+		timeMessage = fmt.Sprintf("mismatching %s in database (have timestamp %s, want timestamp %s, rewindto timestamp %d)",
+			err.WhatTime, uint64PtrStr(err.StoredTime), uint64PtrStr(err.NewTime), err.RewindToTime)
+	}
+	if err.HasBlockConflict() {
+		return blockMessage + "; " + timeMessage
+	}
+	return timeMessage
 }
 
 // HasBlockConflict reports whether a block-based fork conflicts.
@@ -1024,7 +1031,7 @@ type Rules struct {
 	IsByzantium, IsConstantinople, IsPetersburg       bool
 	IsIstanbul, IsBerlin, IsLondon, IsShanghai        bool
 	IsCancun                                          bool
-	IsPrague, IsOsaka, IsAmsterdam                    bool
+	IsPrague, IsOsaka, IsAmsterdam, IsBogota          bool
 	DisabledEIPs                                      []int
 	IsAura                                            bool
 
@@ -1075,4 +1082,11 @@ func isForked(s *uint64, head uint64) bool {
 
 func (c *Config) IsPreMerge(blockNumber uint64) bool {
 	return c.MergeHeight != nil && blockNumber < *c.MergeHeight
+}
+
+func (c *Config) IsPostMerge(number, time uint64) bool {
+	return (c.TerminalTotalDifficulty != nil && c.TerminalTotalDifficulty.IsZero()) ||
+		(c.MergeHeight != nil && number >= *c.MergeHeight) ||
+		(c.MergeNetsplitBlock != nil && number >= *c.MergeNetsplitBlock) ||
+		c.IsShanghai(time)
 }

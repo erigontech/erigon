@@ -50,14 +50,14 @@ func Epoch(b abstract.BeaconStateBasic) uint64 {
 	return GetEpochAtSlot(b.BeaconConfig(), b.Slot())
 }
 
-func IsAggregator(cfg *clparams.BeaconChainConfig, committeeLength, committeeIndex uint64, slotSignature common.Bytes96) bool {
+func IsAggregator(cfg *clparams.BeaconChainConfig, committeeLength uint64, slotSignature common.Bytes96) bool {
 	modulo := max(1, committeeLength/cfg.TargetAggregatorsPerCommittee)
 	hashSlotSignatue := crypto.Sha256(slotSignature[:])
 	return binary.LittleEndian.Uint64(hashSlotSignatue[:8])%modulo == 0
 }
 
 // GetTotalBalance return the sum of all balances within the given validator set.
-func GetTotalBalance(b abstract.BeaconStateBasic, validatorSet []uint64) (uint64, error) {
+func GetTotalBalance(b abstract.BeaconStateBasic, validatorSet []uint32) (uint64, error) {
 	var total uint64
 	for _, validatorIndex := range validatorSet {
 		// Should be in bounds.
@@ -108,12 +108,6 @@ func InactivityLeaking(b abstract.BeaconState) bool {
 	return FinalityDelay(b) > b.BeaconConfig().MinEpochsToInactivityPenalty
 }
 
-// IsUnslashedParticipatingIndex
-func IsUnslashedParticipatingIndex(validatorSet *solid.ValidatorSet, previousEpochParticipation *solid.ParticipationBitList, epoch, index uint64, flagIdx int) bool {
-	validator := validatorSet.Get(int(index))
-	return validator.Active(epoch) && cltypes.ParticipationFlags(previousEpochParticipation.Get(int(index))).HasFlag(flagIdx) && !validator.Slashed()
-}
-
 // EligibleValidatorsIndicies Implementation of get_eligible_validator_indices as defined in the eth 2.0 specs.
 func EligibleValidatorsIndicies(b abstract.BeaconState) (eligibleValidators []uint64) {
 	/* This is a parallel implementation of get_eligible_validator_indices*/
@@ -136,11 +130,7 @@ func EligibleValidatorsIndicies(b abstract.BeaconState) (eligibleValidators []ui
 			if workerID == numThreads-1 {
 				to = b.ValidatorLength()
 			}
-			for j := from; j < to; j++ {
-				validator, err := b.ValidatorForValidatorIndex(j)
-				if err != nil {
-					panic(err)
-				}
+			for j, validator := range b.ValidatorSet().All(from, to) {
 				if validator.Active(previousEpoch) || (validator.Slashed() && previousEpoch+1 < validator.WithdrawableEpoch()) {
 					eligibleValidatorsShards[workerID] = append(eligibleValidatorsShards[workerID], uint64(j))
 				}
@@ -148,8 +138,6 @@ func EligibleValidatorsIndicies(b abstract.BeaconState) (eligibleValidators []ui
 			return nil
 		})
 	}
-	// Every job above returns nil unconditionally (the only fallible op inside
-	// panics instead), so Execute can never return a non-nil error here.
 	_ = wp.Execute()
 	// Merge the results from all threads.
 	total := 0
@@ -213,15 +201,7 @@ func ValidateIndexedAttestationIndices(cfg *clparams.BeaconChainConfig, version 
 	if cfg == nil {
 		return errors.New("isValidIndexedAttestation: beacon config is nil")
 	}
-	limit := cfg.MaxValidatorsPerCommittee
-	if version >= clparams.ElectraVersion {
-		if cfg.MaxCommitteesPerSlot != 0 && limit > ^uint64(0)/cfg.MaxCommitteesPerSlot {
-			limit = ^uint64(0)
-		} else {
-			limit *= cfg.MaxCommitteesPerSlot
-		}
-	}
-	if uint64(inds.Length()) > limit {
+	if limit := MaxIndexedAttestationIndices(cfg, version); uint64(inds.Length()) > limit {
 		return fmt.Errorf("isValidIndexedAttestation: too many attesting indices: %d > %d", inds.Length(), limit)
 	}
 	if !solid.IsUint64SortedSet(inds) {
@@ -230,11 +210,23 @@ func ValidateIndexedAttestationIndices(cfg *clparams.BeaconChainConfig, version 
 	return nil
 }
 
+func MaxIndexedAttestationIndices(cfg *clparams.BeaconChainConfig, version clparams.StateVersion) uint64 {
+	limit := cfg.MaxValidatorsPerCommittee
+	if version < clparams.ElectraVersion {
+		return limit
+	}
+	committees := cfg.MaxCommitteesPerSlot
+	if committees != 0 && limit > ^uint64(0)/committees {
+		return ^uint64(0)
+	}
+	return limit * committees
+}
+
 // IsValidatorEligibleForActivationQueue returns whether the validator is eligible to be placed into the activation queue.
 // Implementation of is_eligible_for_activation_queue.
 // Specs at: https://github.com/ethereum/consensus-specs/blob/dev/specs/phase0/beacon-chain.md#is_eligible_for_activation_queue
 // updated for Electra: https://github.com/ethereum/consensus-specs/blob/dev/specs/electra/beacon-chain.md#modified-is_eligible_for_activation_queue
-func IsValidatorEligibleForActivationQueue(b abstract.BeaconState, validator solid.Validator) bool {
+func IsValidatorEligibleForActivationQueue(b abstract.BeaconState, validator solid.ValidatorView) bool {
 	if b.Version() <= clparams.DenebVersion {
 		return validator.ActivationEligibilityEpoch() == b.BeaconConfig().FarFutureEpoch &&
 			validator.EffectiveBalance() == b.BeaconConfig().MaxEffectiveBalance
@@ -338,6 +330,21 @@ func getBalanceAfterWithdrawals(b abstract.BeaconState, validatorIndex uint64, w
 		return balance - totalWithdrawn
 	}
 	return 0
+}
+
+func getBuilderBalanceAfterWithdrawals(balance uint64, builderIndex uint64, withdrawalSets ...[]*cltypes.Withdrawal) uint64 {
+	validatorIndex := ConvertBuilderIndexToValidatorIndex(builderIndex)
+	for _, set := range withdrawalSets {
+		for _, withdrawal := range set {
+			if withdrawal.Validator == validatorIndex {
+				if withdrawal.Amount >= balance {
+					return 0
+				}
+				balance -= withdrawal.Amount
+			}
+		}
+	}
+	return balance
 }
 
 // GetExpectedWithdrawals calculates the expected withdrawals that can be made by validators in the current epoch
@@ -526,14 +533,17 @@ func GetBuildersSweepWithdrawals(b abstract.BeaconState, withdrawalIndex uint64,
 		}
 
 		builder := builders.Get(int(builderIndex))
-		if builder != nil && builder.WithdrawableEpoch <= epoch && builder.Balance > 0 {
-			withdrawals = append(withdrawals, &cltypes.Withdrawal{
-				Index:     withdrawalIndex,
-				Validator: ConvertBuilderIndexToValidatorIndex(builderIndex),
-				Address:   builder.ExecutionAddress,
-				Amount:    builder.Balance,
-			})
-			withdrawalIndex++
+		if builder != nil {
+			balance := getBuilderBalanceAfterWithdrawals(builder.Balance, builderIndex, priorWithdrawals, withdrawals)
+			if builder.WithdrawableEpoch <= epoch && balance > 0 {
+				withdrawals = append(withdrawals, &cltypes.Withdrawal{
+					Index:     withdrawalIndex,
+					Validator: ConvertBuilderIndexToValidatorIndex(builderIndex),
+					Address:   builder.ExecutionAddress,
+					Amount:    balance,
+				})
+				withdrawalIndex++
+			}
 		}
 
 		builderIndex = (builderIndex + 1) % uint64(buildersLen)
@@ -553,7 +563,7 @@ func GetNextSyncCommitteeIndices(b *CachingBeaconState) ([]uint64, error) {
 	mixPosition := (epoch + conf.EpochsPerHistoricalVector - conf.MinSeedLookahead - 1) %
 		conf.EpochsPerHistoricalVector
 	mix := b.GetRandaoMix(int(mixPosition))
-	seed := shuffling.GetSeed(conf, mix, epoch, conf.DomainSyncCommittee)
+	seed := shuffling.GetSeed(mix, epoch, conf.DomainSyncCommittee)
 
 	indices := b.GetActiveValidatorsIndices(epoch)
 	return shuffling.ComputeBalanceWeightedSelection(b.BeaconState, indices, seed, conf.SyncCommitteeSize, true)

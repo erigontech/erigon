@@ -85,7 +85,7 @@ pattern that produces SET-vs-RESET gas mismatches on forward re-exec.
 		}
 
 		dirs := datadir.New(datadirCli)
-		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, dirs.Chaindata), true, chain, logger)
+		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, dirs.Chaindata), true, logger)
 		if err != nil {
 			logger.Error("open DB", "err", err)
 			return

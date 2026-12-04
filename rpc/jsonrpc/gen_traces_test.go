@@ -133,11 +133,11 @@ func TestGeneratedTraceApi(t *testing.T) {
 	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
 	baseApi := NewBaseApi(nil, stateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
 	api := NewTraceAPI(baseApi, m.DB, &rpccfg.TraceApiConfig{})
-	traces, err := api.Block(context.Background(), rpc.BlockNumber(1), new(bool), nil)
+	traces, err := api.Block(context.Background(), rpc.BlockNumber(1), nil)
 	if err != nil {
 		t.Errorf("trace_block %d: %v", 0, err)
 	}
-	buf, err := json.Marshal(traces)
+	buf, err := jsonstream.Marshal(traces)
 	if err != nil {
 		t.Errorf("marshall result into JSON: %v", err)
 	}
@@ -273,6 +273,8 @@ func TestGeneratedTraceApi(t *testing.T) {
 		  "result": null,
 		  "subtraces": 0,
 		  "traceAddress": [],
+		  "transactionHash": null,
+		  "transactionPosition": null,
 		  "type": "reward"
 		}
 	  ]`
@@ -288,7 +290,7 @@ func TestGeneratedTraceApi(t *testing.T) {
 func TestGeneratedTraceApiCollision(t *testing.T) {
 	m := rpcdaemontest.CreateTestExecModuleForTracesCollision(t)
 	api := newTraceApiForTest(m)
-	traces, err := api.Transaction(context.Background(), common.HexToHash("0xb2b9fa4c999c1c8370ce1fbd1c4315a9ce7f8421fe2ebed8a9051ff2e4e7e3da"), new(bool), nil)
+	traces, err := api.Transaction(context.Background(), common.HexToHash("0xb2b9fa4c999c1c8370ce1fbd1c4315a9ce7f8421fe2ebed8a9051ff2e4e7e3da"), nil)
 	if err != nil {
 		t.Errorf("trace_block %d: %v", 0, err)
 	}
@@ -333,7 +335,7 @@ func TestGeneratedTraceApiCollision(t *testing.T) {
         },
         "blockHash": "0xc78e9674685b04e1300d62cafdae0708d030a9bc0ff7aa9eb9315da23de650dc",
         "blockNumber": 1,
-        "error": "contract address collision",
+        "error": "Contract address collision",
         "result": null,
         "subtraces": 0,
         "traceAddress": [

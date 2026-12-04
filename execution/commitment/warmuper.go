@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
+	"github.com/erigontech/erigon/execution/commitment/v2/branch"
 )
 
 type TrieContextFactory func(ctx context.Context) (PatriciaContext, func())
@@ -143,7 +144,7 @@ func (w *Warmuper) Start() {
 
 func (w *Warmuper) warmupKey(trieCtx PatriciaContext, hashedKey []byte, startDepth int) {
 	depth := startDepth
-	var compactBuf [maxCompactKeyLen]byte
+	var compactBuf [MaxCompactKeyLen]byte
 	for depth <= len(hashedKey) && depth <= w.maxDepth {
 		prefix := nibbles.HexToCompactInto(compactBuf[:], hashedKey[:depth])
 
@@ -190,20 +191,21 @@ func (w *Warmuper) warmupKey(trieCtx PatriciaContext, hashedKey []byte, startDep
 		fieldBits := branchData[pos]
 		pos++
 
-		if cellFields(fieldBits)&(fieldAccountAddr|fieldStorageAddr) != 0 {
-			break
-		}
-
-		hasExtension := (fieldBits & 1) != 0
-		if hasExtension && pos < len(branchData) {
-			extLen, n := binary.Uvarint(branchData[pos:])
-			if n > 0 && extLen > 0 {
-				depth += int(extLen)
-				continue
+		fields := branch.CellFields(fieldBits)
+		extLen := 0
+		if fields&branch.FieldExtension != 0 {
+			if l, n := binary.Uvarint(branchData[pos:]); n > 0 {
+				extLen = int(l)
 			}
 		}
-
-		depth++
+		switch {
+		case fields&(branch.FieldAccountAddr|branch.FieldStorageAddr|branch.FieldHash) == branch.FieldAccountAddr|branch.FieldHash && depth < 64 && len(hashedKey) > 64:
+			depth = 64 + extLen
+		case fields&(branch.FieldAccountAddr|branch.FieldStorageAddr) != 0:
+			return
+		default:
+			depth += 1 + extLen
+		}
 	}
 }
 

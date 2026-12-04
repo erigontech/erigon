@@ -32,6 +32,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -69,7 +70,7 @@ func TestCorsHandler(t *testing.T) {
 
 // TestVhosts makes sure vhosts is properly handled on the http server.
 func TestVhosts(t *testing.T) {
-	url := startHTTPServer(t, nil, nil, []string{"test"})
+	url := startHTTPServer(t, nil, nil, []string{"test", "192.0.2.1"})
 
 	resp := rpcRequest(t, url, "host", "test")
 	defer resp.Body.Close()
@@ -82,6 +83,13 @@ func TestVhosts(t *testing.T) {
 	resp2 := rpcRequest(t, url, "host", "bad")
 	defer resp2.Body.Close()
 	assert.Equal(t, http.StatusForbidden, resp2.StatusCode)
+
+	// An IP address is served whether or not it is listed.
+	for _, host := range []string{"192.0.2.1", "127.0.0.1", "127.0.0.1:8545", "[::1]:8545"} {
+		resp := rpcRequest(t, url, "host", host)
+		resp.Body.Close()
+		assert.Equal(t, http.StatusOK, resp.StatusCode, host)
+	}
 }
 
 // TestVhostsAny makes sure vhosts any is properly handled on the http server.
@@ -108,8 +116,10 @@ func TestWebsocketOrigins(t *testing.T) {
 	tests := []originTest{
 		{
 			spec: "*", // allow all
-			expOk: []string{"", "http://test", "https://test", "http://test:8540", "https://test:8540",
-				"http://test.com", "https://foo.test", "http://testa", "http://atestb:8540", "https://atestb:8540"},
+			expOk: []string{
+				"", "http://test", "https://test", "http://test:8540", "https://test:8540",
+				"http://test.com", "https://foo.test", "http://testa", "http://atestb:8540", "https://atestb:8540",
+			},
 		},
 		{
 			spec:    "test",
@@ -124,7 +134,8 @@ func TestWebsocketOrigins(t *testing.T) {
 				"test",                                // no scheme, required by spec
 				"http://test",                         // wrong scheme
 				"http://test.foo", "https://a.test.x", // subdomain variatoins
-				"http://testx:8540", "https://xtest:8540"},
+				"http://testx:8540", "https://xtest:8540",
+			},
 		},
 		// ip tests
 		{
@@ -135,7 +146,8 @@ func TestWebsocketOrigins(t *testing.T) {
 				"http://12.34.56.78:443", // wrong scheme
 				"http://1.12.34.56.78",   // wrong 'domain name'
 				"http://12.34.56.78.a",   // wrong 'domain name'
-				"https://87.65.43.21", "http://87.65.43.21:8540", "https://87.65.43.21:8540"},
+				"https://87.65.43.21", "http://87.65.43.21:8540", "https://87.65.43.21:8540",
+			},
 		},
 		// port tests
 		{
@@ -144,7 +156,8 @@ func TestWebsocketOrigins(t *testing.T) {
 			expFail: []string{
 				"http://test", "https://test", // spec says port required
 				"http://test:8541", "https://test:8541", // wrong port
-				"http://bad", "https://bad", "http://bad:8540", "https://bad:8540"},
+				"http://bad", "https://bad", "http://bad:8540", "https://bad:8540",
+			},
 		},
 		// scheme and port
 		{
@@ -155,16 +168,20 @@ func TestWebsocketOrigins(t *testing.T) {
 				"http://test",                           // missing port, + wrong scheme
 				"http://test:8540",                      // wrong scheme
 				"http://test:8541", "https://test:8541", // wrong port
-				"http://bad", "https://bad", "http://bad:8540", "https://bad:8540"},
+				"http://bad", "https://bad", "http://bad:8540", "https://bad:8540",
+			},
 		},
 		// several allowed origins
 		{
 			spec: "localhost,http://127.0.0.1",
-			expOk: []string{"localhost", "http://localhost", "https://localhost:8443",
-				"http://127.0.0.1", "http://127.0.0.1:8080"},
+			expOk: []string{
+				"localhost", "http://localhost", "https://localhost:8443",
+				"http://127.0.0.1", "http://127.0.0.1:8080",
+			},
 			expFail: []string{
 				"https://127.0.0.1", // wrong scheme
-				"http://bad", "https://bad", "http://bad:8540", "https://bad:8540"},
+				"http://bad", "https://bad", "http://bad:8540", "https://bad:8540",
+			},
 		},
 	}
 	for _, tc := range tests {
@@ -200,7 +217,7 @@ func startHTTPServer(t *testing.T, allowList rpc.AllowList, cors, vhosts []strin
 
 	srv := newTestRPCServer(t)
 	srv.SetAllowList(allowList)
-	ts := httptest.NewServer(NewHTTPHandlerStack(srv, cors, vhosts, false, 1000, true))
+	ts := httptest.NewServer(NewHTTPHandlerStack(srv, cors, vhosts, false, false, 1000, true))
 	t.Cleanup(ts.Close)
 	return ts.URL
 }
@@ -236,7 +253,7 @@ func wsRequest(t *testing.T, url, browserOrigin string) error {
 }
 
 func TestAllowList(t *testing.T) {
-	allowList := rpc.AllowList(map[string]struct{}{"net_version": {}}) //don't allow RPC modules
+	allowList := rpc.AllowList(map[string]struct{}{"net_version": {}}) // don't allow RPC modules
 	url := startHTTPServer(t, allowList, nil, nil)
 
 	assert.False(t, testCustomRequest(t, url, "rpc_modules"))
@@ -297,7 +314,7 @@ func rpcRequest(t *testing.T, url string, extraHeaders ...string) *http.Response
 func TestGzipBatchKeepsBody(t *testing.T) {
 	srv := rpc.NewServer(50, false /* traceRequests */, false /* debugSingleRequest */, false /* disableStreaming */, testlog.Logger(t, log.LvlError), 0)
 	t.Cleanup(srv.Stop)
-	ts := httptest.NewServer(NewHTTPHandlerStack(srv, nil, nil, true, 1000, true))
+	ts := httptest.NewServer(NewHTTPHandlerStack(srv, nil, nil, true, true, 1000, true))
 	t.Cleanup(ts.Close)
 
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL, strings.NewReader(`[{"jsonrpc":"2.0","id":1,"method":"rpc_modules"}]`))
@@ -315,7 +332,7 @@ func TestGzipBatchKeepsBody(t *testing.T) {
 // reach it only by prior knowledge and Nethermind refuses it too.
 func TestHTTP2CleartextNotServed(t *testing.T) {
 	srv := newTestRPCServer(t)
-	handler := NewHTTPHandlerStack(srv, nil, nil, false, 1000, true)
+	handler := NewHTTPHandlerStack(srv, nil, nil, false, false, 1000, true)
 	httpSrv, addr, err := StartHTTPEndpoint("tcp://127.0.0.1:0", &HttpEndpointConfig{Timeouts: rpccfg.DefaultHTTPTimeouts}, handler)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = httpSrv.Shutdown(context.Background()) })
@@ -340,7 +357,7 @@ func TestHTTP2CleartextNotServed(t *testing.T) {
 // is answered on HTTP/1.1 instead of being switched, so it keeps working.
 func TestHTTP1UpgradeToH2CIsIgnored(t *testing.T) {
 	srv := newTestRPCServer(t)
-	handler := NewHTTPHandlerStack(srv, nil, nil, false, 1000, true)
+	handler := NewHTTPHandlerStack(srv, nil, nil, false, false, 1000, true)
 	httpSrv, addr, err := StartHTTPEndpoint("tcp://127.0.0.1:0", &HttpEndpointConfig{Timeouts: rpccfg.DefaultHTTPTimeouts}, handler)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = httpSrv.Shutdown(context.Background()) })
@@ -368,7 +385,7 @@ func TestHTTP1UpgradeToH2CIsIgnored(t *testing.T) {
 func TestHTTPSEndpoint(t *testing.T) {
 	certFile, keyFile, roots := newSelfSignedCert(t)
 	srv := newTestRPCServer(t)
-	handler := NewHTTPHandlerStack(srv, nil, nil, false, 1000, true)
+	handler := NewHTTPHandlerStack(srv, nil, nil, false, false, 1000, true)
 	httpSrv, addr, err := StartHTTPEndpoint("tcp://127.0.0.1:0", &HttpEndpointConfig{
 		Timeouts: rpccfg.DefaultHTTPTimeouts,
 		HTTPS:    true,
@@ -442,8 +459,8 @@ func newSelfSignedCert(t *testing.T) (certFile, keyFile string, roots *x509.Cert
 	dir := t.TempDir()
 	certFile = filepath.Join(dir, "cert.pem")
 	keyFile = filepath.Join(dir, "key.pem")
-	require.NoError(t, os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600))
-	require.NoError(t, os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0600))
+	require.NoError(t, os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
+	require.NoError(t, os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600))
 	return certFile, keyFile, roots
 }
 
@@ -591,4 +608,53 @@ func TestNewWSConnectionLimiter(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return limiter.(*wsConnectionLimiter).count.Load() == 0
 	}, 2*time.Second, time.Millisecond)
+}
+
+func TestCorsHandlerRefusesCrossSiteGet(t *testing.T) {
+	calls := 0
+	srv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++ })
+
+	get := func(h http.Handler, header http.Header) int {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://localhost:8545/?method=debug_setHead&params=[1]", nil)
+		maps.Copy(req.Header, header)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	refused := []http.Header{
+		{"Sec-Fetch-Site": {"cross-site"}},
+		{"Sec-Fetch-Site": {"same-site"}},
+		{"Origin": {"https://evil.example"}},
+	}
+	allowedOrigin := http.Header{"Sec-Fetch-Site": {"cross-site"}, "Origin": {"https://dapp.example"}}
+	passed := []http.Header{
+		{},
+		{"Sec-Fetch-Site": {"none"}},
+		{"Sec-Fetch-Site": {"same-origin"}, "Origin": {"http://localhost:8545"}},
+	}
+
+	// No CORS list: every cross-site GET is refused.
+	h := newCorsHandler(srv, nil)
+	for _, header := range append(refused, allowedOrigin) {
+		require.Equal(t, http.StatusForbidden, get(h, header), "%v", header)
+	}
+	require.Zero(t, calls)
+	for _, header := range passed {
+		require.Equal(t, http.StatusOK, get(h, header), "%v", header)
+	}
+	require.Equal(t, len(passed), calls)
+
+	// CORS list: an allowed origin reaches the handler, every other origin is still refused.
+	for _, list := range [][]string{{"https://dapp.example"}, {"*"}} {
+		calls = 0
+		h = newCorsHandler(srv, list)
+		require.Equal(t, http.StatusOK, get(h, allowedOrigin), "%v", list)
+		require.Equal(t, 1, calls)
+		for _, header := range []http.Header{{"Sec-Fetch-Site": {"cross-site"}}, {"Sec-Fetch-Site": {"same-site"}}} {
+			require.Equal(t, http.StatusForbidden, get(h, header), "%v %v", list, header)
+		}
+	}
+	h = newCorsHandler(srv, []string{"https://dapp.example"})
+	require.Equal(t, http.StatusForbidden, get(h, http.Header{"Sec-Fetch-Site": {"cross-site"}, "Origin": {"https://evil.example"}}))
 }

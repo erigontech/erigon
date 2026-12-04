@@ -48,13 +48,13 @@ Note that we've also specified which RPC namespaces to enable in the above comma
 
 ### Running remotely
 
-To start the daemon remotely - just don't set the `--datadir` flag:
+To start the daemon remotely - just don't set the `--datadir` flag. The private API is unauthenticated by default (see [TLS](#securing-the-communication-between-rpc-daemon-and-erigon-instance-via-tls-and-authentication)) and can rewind the chain, so bind it to a private address that only the daemon's host can reach, never to `0.0.0.0`:
 
 ```[bash]
 make erigon
-./build/bin/erigon --datadir=<your_data_dir> --private.api.addr=0.0.0.0:9090
+./build/bin/erigon --datadir=<your_data_dir> --private.api.addr=<erigon_private_ip>:9090
 make rpcdaemon
-./build/bin/rpcdaemon --private.api.addr=<erigon_ip>:9090 --txpool.api.addr=localhost:9090 --http.api=eth,erigon,web3,net,debug,trace,txpool
+./build/bin/rpcdaemon --private.api.addr=<erigon_private_ip>:9090 --http.api=eth,erigon,web3,net,debug,trace,txpool
 ```
 
 The daemon should respond with something like:
@@ -89,7 +89,13 @@ Configuration of the health check is sent as POST body of the method.
 }
 ```
 
-Not adding a check disables that.
+Not adding a check disables it. For example, `{}` can return HTTP 200 with both checks
+marked `DISABLED`; this only confirms that the handler is reachable. Configure at
+least one check when using the endpoint as a readiness probe.
+
+If any `X-ERIGON-HEALTHCHECK` header is present, the handler uses the header checks
+and ignores the JSON body, regardless of the request method. Choose one input
+format per probe so that a body check is not silently left out.
 
 **`min_peer_count`** -- checks for minimum of healthy node peers. Requires
 `net` namespace to be listed in `http.api`.
@@ -313,7 +319,7 @@ The following table shows the current implementation status of Erigon's RPC daem
 | eth_sendTransaction                        | -       | not yet implemented                                   |
 | eth_sign                                   | No      | deprecated                                            |
 | eth_signTransaction                        | -       | not yet implemented                                   |
-| eth_fillTransaction                        | Yes     | Blob sidecar generation (KZG commitments/proofs from raw blobs) not yet supported |
+| eth_fillTransaction                        | Yes     |                                                       |
 |                                            |         |                                                       |
 | eth_getProof                               | Yes     | Limited to last 100000 blocks                         |
 |                                            |         |                                                       |
@@ -396,6 +402,7 @@ The following table shows the current implementation status of Erigon's RPC daem
 | txpool_content                             | Yes     | `remote`                                              |
 | txpool_contentFrom                         | Yes     | `remote`                                              |
 | txpool_status                              | Yes     | `remote`                                              |
+| txpool_inspect                             | Yes     | `remote`                                              |
 |                                            |         |                                                       |
 | eth_getCompilers                           | No      | deprecated                                            |
 | eth_compileLLL                             | No      | deprecated                                            |

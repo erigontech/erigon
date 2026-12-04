@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/http"
 	"runtime"
+	"slices"
 	"strconv"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
@@ -35,12 +36,12 @@ import (
 "direction": "inbound"
 */
 type peer struct {
-	PeerID             string `json:"peer_id"`
-	State              string `json:"state"`
-	Enr                string `json:"enr"`
-	LastSeenP2PAddress string `json:"last_seen_p2p_address"`
-	Direction          string `json:"direction"`
-	AgentVersion       string `json:"agent_version"`
+	PeerID             string  `json:"peer_id"`
+	State              string  `json:"state"`
+	Enr                *string `json:"enr"`
+	LastSeenP2PAddress string  `json:"last_seen_p2p_address"`
+	Direction          string  `json:"direction"`
+	AgentVersion       string  `json:"agent_version"`
 }
 
 func (a *ApiHandler) GetEthV1NodeHealth(w http.ResponseWriter, r *http.Request) {
@@ -49,11 +50,15 @@ func (a *ApiHandler) GetEthV1NodeHealth(w http.ResponseWriter, r *http.Request) 
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
-	syncingCode := http.StatusOK
+	syncingCode := http.StatusPartialContent
 	if syncingStatus != nil {
+		if *syncingStatus < 100 || *syncingStatus > 599 {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("syncing_status must be between 100 and 599, got %d", *syncingStatus)).WriteTo(w)
+			return
+		}
 		syncingCode = int(*syncingStatus)
 	}
-	if a.syncedData.Syncing() {
+	if a.headLagsBehind() {
 		w.WriteHeader(syncingCode)
 		return
 	}
@@ -82,38 +87,66 @@ func (a *ApiHandler) GetEthV1NodePeerCount(w http.ResponseWriter, r *http.Reques
 	}), nil
 }
 
+var (
+	peerStates     = []string{"disconnected", "connecting", "connected", "disconnecting"}
+	peerDirections = []string{"inbound", "outbound"}
+)
+
+// peerFilter reads a list query parameter, repeated or comma-separated. Empty values are skipped, each value
+// is kept once, and an empty filter matches every value.
+func peerFilter(r *http.Request, name string, allowed []string) ([]string, error) {
+	values, err := beaconhttp.StringListFromQueryParams(r, name)
+	if err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+	}
+	values = slices.DeleteFunc(values, func(value string) bool { return value == "" })
+	for _, value := range values {
+		if !slices.Contains(allowed, value) {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("invalid %s: %q", name, value))
+		}
+	}
+	slices.Sort(values)
+	return slices.Compact(values), nil
+}
+
+func matchesPeerFilter(filter []string, value string) bool {
+	return len(filter) == 0 || slices.Contains(filter, value)
+}
+
+func newPeer(p *sentinelproto.Peer) peer {
+	var enr *string
+	if p.Enr != "" {
+		enr = &p.Enr
+	}
+	return peer{
+		PeerID:             p.Pid,
+		State:              p.State,
+		Enr:                enr,
+		LastSeenP2PAddress: p.Address,
+		Direction:          p.Direction,
+		AgentVersion:       p.AgentVersion,
+	}
+}
+
 func (a *ApiHandler) GetEthV1NodePeersInfos(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
-	state := r.URL.Query().Get("state")
-	direction := r.URL.Query().Get("direction")
-
-	var directionIn, stateIn *string
-	if state != "" {
-		stateIn = &state
+	states, err := peerFilter(r, "state", peerStates)
+	if err != nil {
+		return nil, err
 	}
-	if direction != "" {
-		directionIn = &direction
+	directions, err := peerFilter(r, "direction", peerDirections)
+	if err != nil {
+		return nil, err
 	}
 
-	ret, err := a.sentinel.PeersInfo(r.Context(), &sentinelproto.PeersInfoRequest{
-		Direction: directionIn,
-		State:     stateIn,
-	})
+	ret, err := a.sentinel.PeersInfo(r.Context(), &sentinelproto.PeersInfoRequest{})
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
 	peers := make([]peer, 0, len(ret.Peers))
-	for i := range ret.Peers {
-		if ret.Peers[i].Enr == "" {
-			continue
+	for _, p := range ret.Peers {
+		if matchesPeerFilter(states, p.State) && matchesPeerFilter(directions, p.Direction) {
+			peers = append(peers, newPeer(p))
 		}
-		peers = append(peers, peer{
-			PeerID:             ret.Peers[i].Pid,
-			State:              ret.Peers[i].State,
-			Enr:                ret.Peers[i].Enr,
-			LastSeenP2PAddress: ret.Peers[i].Address,
-			Direction:          ret.Peers[i].Direction,
-			AgentVersion:       ret.Peers[i].AgentVersion,
-		})
 	}
 
 	return newBeaconResponse(peers), nil
@@ -128,20 +161,9 @@ func (a *ApiHandler) GetEthV1NodePeerInfos(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
-	// find the peer with matching enr
 	for _, p := range ret.Peers {
 		if p.Pid == pid {
-			if p.Enr == "" {
-				continue
-			}
-			return newBeaconResponse(peer{
-				PeerID:             p.Pid,
-				State:              p.State,
-				Enr:                p.Enr,
-				LastSeenP2PAddress: p.Address,
-				Direction:          p.Direction,
-				AgentVersion:       p.AgentVersion,
-			}), nil
+			return newBeaconResponse(newPeer(p)), nil
 		}
 	}
 
@@ -154,27 +176,36 @@ func (a *ApiHandler) GetEthV1NodeIdentity(w http.ResponseWriter, r *http.Request
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
 
+	metadata := map[string]any{
+		"seq_number": strconv.FormatUint(id.Metadata.Seq, 10),
+		"attnets":    "0x" + id.Metadata.Attnets,
+		"syncnets":   "0x" + id.Metadata.Syncnets,
+	}
+	if a.ethClock.GetCurrentEpoch() >= a.beaconChainCfg.FuluForkEpoch {
+		metadata["custody_group_count"] = strconv.FormatUint(a.peerDas.StateReader().GetAdvertisedCgc(), 10)
+	}
 	return newBeaconResponse(map[string]any{
 		"peer_id":             id.Pid,
 		"enr":                 id.Enr,
 		"p2p_addresses":       id.P2PAddresses,
 		"discovery_addresses": id.DiscoveryAddresses,
-		"metadata": map[string]any{
-			"seq":      strconv.FormatUint(id.Metadata.Seq, 10),
-			"attnets":  id.Metadata.Attnets,
-			"syncnets": id.Metadata.Syncnets,
-		},
+		"metadata":            metadata,
 	}), nil
 }
 
 func (a *ApiHandler) GetEthV1NodeSyncing(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
 	currentSlot := a.ethClock.GetCurrentSlot()
+	headSlot := a.syncedData.HeadSlot()
+	var syncDistance uint64
+	if currentSlot > headSlot {
+		syncDistance = currentSlot - headSlot
+	}
 
 	return newBeaconResponse(
 		map[string]any{
-			"head_slot":     strconv.FormatUint(a.syncedData.HeadSlot(), 10),
-			"sync_distance": strconv.FormatUint(currentSlot-a.syncedData.HeadSlot(), 10),
-			"is_syncing":    a.syncedData.Syncing(),
+			"head_slot":     strconv.FormatUint(headSlot, 10),
+			"sync_distance": strconv.FormatUint(syncDistance, 10),
+			"is_syncing":    a.headLagsBehind(),
 			"is_optimistic": false, // needs to change
 			"el_offline":    false,
 		},

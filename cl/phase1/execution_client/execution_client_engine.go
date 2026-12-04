@@ -18,13 +18,10 @@ package execution_client
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
 	"time"
-
-	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -41,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/txnprovider/txpool"
+	"github.com/holiman/uint256"
 )
 
 var ErrNotSupported = errors.New("operation not supported in engine API mode")
@@ -108,11 +106,6 @@ func (cc *ExecutionClientEngine) isLocal() bool {
 
 func (cc *ExecutionClientEngine) SetBeaconChainConfig(beaconCfg *clparams.BeaconChainConfig) {
 	cc.beaconCfg = beaconCfg
-	if engineWithCfg, ok := cc.engine.(interface {
-		SetBeaconChainConfig(*clparams.BeaconChainConfig)
-	}); ok {
-		engineWithCfg.SetBeaconChainConfig(beaconCfg)
-	}
 }
 
 func (cc *ExecutionClientEngine) Close() {
@@ -161,7 +154,19 @@ func (cc *ExecutionClientEngine) NewPayload(
 	if payloadStatus.Status == engine_types.AcceptedStatus {
 		log.Info("[ExecutionClientEngine] New block accepted")
 	}
-	return newPayloadStatusByEngineStatus(payloadStatus.Status), checkPayloadStatus(payloadStatus)
+	status := newPayloadStatusByEngineStatus(payloadStatus.Status)
+	err = checkPayloadStatus(payloadStatus)
+	if status == PayloadStatusNone {
+		return status, errors.Join(fmt.Errorf("engine NewPayload returned unknown status %q", payloadStatus.Status), err)
+	}
+	if payloadStatus.Status == engine_types.InvalidStatus {
+		if payloadStatus.LatestValidHash != nil && (payload.Version() >= clparams.GloasVersion || *payloadStatus.LatestValidHash != (common.Hash{})) {
+			err = &InvalidPayloadError{LatestValidHash: *payloadStatus.LatestValidHash, Err: err}
+		} else if payload.Version() >= clparams.GloasVersion {
+			err = errors.Join(ErrInvalidEnvelope, err)
+		}
+	}
+	return status, err
 }
 
 func (cc *ExecutionClientEngine) ForkChoiceUpdate(
@@ -170,6 +175,42 @@ func (cc *ExecutionClientEngine) ForkChoiceUpdate(
 	attributes *engine_types.PayloadAttributes,
 	version clparams.StateVersion,
 ) ([]byte, error) {
+	if attributes == nil {
+		if _, err := cc.ForkChoiceUpdateHead(ctx, finalized, safe, head, version); err != nil {
+			return nil, err
+		}
+		return []byte{}, nil
+	}
+	resp, err := cc.forkChoiceUpdated(ctx, finalized, safe, head, attributes, version)
+	if err != nil {
+		return nil, err
+	}
+	if resp.PayloadId == nil {
+		if err := checkPayloadStatus(resp.PayloadStatus); err != nil {
+			return nil, err
+		}
+		return nil, ErrForkChoiceUpdateNoPayloadID
+	}
+	return *resp.PayloadId, checkPayloadStatus(resp.PayloadStatus)
+}
+
+func (cc *ExecutionClientEngine) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
+	resp, err := cc.forkChoiceUpdated(ctx, finalized, safe, head, nil, version)
+	if err != nil {
+		return false, err
+	}
+	if err := checkPayloadStatus(resp.PayloadStatus); err != nil {
+		return false, err
+	}
+	return resp.PayloadStatus != nil && resp.PayloadStatus.Status == engine_types.ValidStatus, nil
+}
+
+func (cc *ExecutionClientEngine) forkChoiceUpdated(
+	ctx context.Context,
+	finalized, safe, head common.Hash,
+	attributes *engine_types.PayloadAttributes,
+	version clparams.StateVersion,
+) (*engine_types.ForkChoiceUpdatedResponse, error) {
 	forkChoiceState := &engine_types.ForkChoiceState{
 		HeadHash:           head,
 		SafeBlockHash:      safe,
@@ -198,17 +239,7 @@ func (cc *ExecutionClientEngine) ForkChoiceUpdate(
 		}
 		return nil, fmt.Errorf("engine ForkchoiceUpdated failed: %w", err)
 	}
-
-	if resp.PayloadId == nil {
-		if err := checkPayloadStatus(resp.PayloadStatus); err != nil {
-			return nil, err
-		}
-		if attributes != nil {
-			return nil, ErrForkChoiceUpdateNoPayloadID
-		}
-		return []byte{}, nil
-	}
-	return *resp.PayloadId, checkPayloadStatus(resp.PayloadStatus)
+	return resp, nil
 }
 
 func (cc *ExecutionClientEngine) SupportInsertion() bool {
@@ -236,6 +267,20 @@ func (cc *ExecutionClientEngine) CurrentHeader(ctx context.Context) (*types.Head
 	var header *types.Header
 	if err := cc.rpcClient.CallContext(ctx, &header, "eth_getBlockByNumber", "latest", false); err != nil {
 		return nil, fmt.Errorf("eth_getBlockByNumber failed: %w", err)
+	}
+	return header, nil
+}
+
+func (cc *ExecutionClientEngine) GetHeaderByHash(ctx context.Context, hash common.Hash) (*types.Header, error) {
+	if cc.isLocal() {
+		return cc.chainRW.HeaderByHash(ctx, hash)
+	}
+	var header *types.Header
+	if err := cc.rpcClient.CallContext(ctx, &header, "eth_getBlockByHash", hash, false); err != nil {
+		return nil, fmt.Errorf("eth_getBlockByHash failed: %w", err)
+	}
+	if header != nil && header.Hash() != hash {
+		return nil, fmt.Errorf("eth_getBlockByHash returned header %s for requested hash %s", header.Hash(), hash)
 	}
 	return header, nil
 }
@@ -289,6 +334,20 @@ func (cc *ExecutionClientEngine) GetBodiesByHashes(ctx context.Context, hashes [
 	return payloadBodiesToRawBodies(result), nil
 }
 
+func (cc *ExecutionClientEngine) GetPayloadBodiesByHash(ctx context.Context, hashes []common.Hash) ([]*engine_types.ExecutionPayloadBodyV2, error) {
+	if cc.isLocal() {
+		return cc.chainRW.GetPayloadBodiesByHash(ctx, hashes)
+	}
+	bodies, err := cc.engine.GetPayloadBodiesByHashV2(ctx, hashes)
+	if err != nil {
+		return nil, err
+	}
+	if len(bodies) != len(hashes) {
+		return nil, fmt.Errorf("engine_getPayloadBodiesByHashV2 returned %d bodies for %d hashes", len(bodies), len(hashes))
+	}
+	return bodies, nil
+}
+
 func payloadBodiesToRawBodies(bodies []*engine_types.ExecutionPayloadBody) []*types.RawBody {
 	ret := make([]*types.RawBody, len(bodies))
 	for i, body := range bodies {
@@ -326,7 +385,11 @@ func (cc *ExecutionClientEngine) HasBlock(ctx context.Context, hash common.Hash)
 
 func (cc *ExecutionClientEngine) GetAssembledBlock(ctx context.Context, id []byte, version clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
 	if cc.isLocal() {
-		return cc.chainRW.GetAssembledBlock(ctx, binary.LittleEndian.Uint64(id))
+		payloadID, err := engine_types.DecodePayloadID(id)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		return cc.chainRW.GetAssembledBlock(ctx, payloadID)
 	}
 
 	// GetPayload versions advance with the response fields introduced by each fork.
@@ -357,7 +420,7 @@ func (cc *ExecutionClientEngine) getAssembledBlockV3(ctx context.Context, id []b
 		return nil, nil, nil, nil, fmt.Errorf("%w: GetPayloadV3 returned missing blobs bundle", ErrInvalidGetPayloadResponse)
 	}
 
-	block, err := executionPayloadToEth1Block(resp.ExecutionPayload, version, cc.beaconCfg)
+	block, err := resp.ExecutionPayload.ToEth1Block(version, cc.beaconCfg)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -383,7 +446,7 @@ func (cc *ExecutionClientEngine) getAssembledBlockFromResponse(resp *engine_type
 		return nil, nil, nil, nil, errors.New("beaconCfg not set — call SetBeaconChainConfig before GetAssembledBlock")
 	}
 
-	block, err := executionPayloadToEth1Block(resp.ExecutionPayload, version, cc.beaconCfg)
+	block, err := resp.ExecutionPayload.ToEth1Block(version, cc.beaconCfg)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}

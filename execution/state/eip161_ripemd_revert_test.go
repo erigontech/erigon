@@ -44,10 +44,12 @@ func (r *emptyAccountReader) ReadAccountDataForDebug(address accounts.Address) (
 	return r.ReadAccountData(address)
 }
 
-// normalizeTouchThenRevert touches an already-empty account on the versioned
-// (parallel) path, reverts the transaction, and reports whether the normalized
-// write set sweeps the account under EIP-161.
-func normalizeTouchThenRevert(t *testing.T, addr accounts.Address) bool {
+// touchThenRevertRemoves touches an already-empty account on the versioned
+// (parallel) path, reverts the transaction, and reports whether the finalized
+// write set removes the account (the balance-deleted removal verdict). RIPEMD's
+// touch bumps its journal dirty count so the touch outlives the revert (an ordinary
+// account's reverted touch leaves no write), and FinalizedWrites emits the EIP-161 removal.
+func touchThenRevertRemoves(t *testing.T, addr accounts.Address) bool {
 	t.Helper()
 
 	empty := accounts.NewAccount() // balance 0, nonce 0, empty code hash
@@ -55,30 +57,17 @@ func normalizeTouchThenRevert(t *testing.T, addr accounts.Address) bool {
 
 	vm := NewVersionMap(nil)
 	ibs := NewWithVersionMap(reader, vm)
-	ibs.SetNoMaterialize(true)
 	defer ibs.Close()
-	ibs.SetTxContext(0, 0)
+	ibs.SetTxContext(1, 0)
 	ibs.SetVersion(0)
 
 	snap := ibs.PushSnapshot()
 	require.NoError(t, ibs.AddBalance(addr, uint256.Int{}, 0))
 	ibs.RevertToSnapshot(snap, nil)
 
-	writes := ibs.FinalizedWrites(&chain.Rules{IsSpuriousDragon: true})
-	if writes == nil {
-		return false
-	}
-	normalized, err := writes.Normalize(vm, 0, 0, reader, nil, true /*emptyRemoval*/, false /*isAura*/, false)
-	require.NoError(t, err)
-	if normalized == nil {
-		return false
-	}
-	for a, w := range normalized.SelfDestructs() {
-		if a == addr && w.Val {
-			return true
-		}
-	}
-	return false
+	writes := finalizedWrites(t, ibs, &chain.Rules{IsSpuriousDragon: true})
+	bal, ok := writes.GetBalance(addr)
+	return ok && bal.Deletes()
 }
 
 // TestEIP161RipemdTouchSurvivesRevertOnVersionedPath pins RIPEMD-160's special
@@ -87,7 +76,7 @@ func normalizeTouchThenRevert(t *testing.T, addr accounts.Address) bool {
 // touchAccount deliberately bumps ripemd's journal dirty count so a touch
 // outlives the reverting transaction, and serial therefore still sweeps the
 // account under EIP-161. The versioned path derives its write set from
-// versionedWrites, and reverting the touch's zero-balance write dropped that
+// writes, and reverting the touch's zero-balance write dropped that
 // sweep — so the account kept its trie leaf and mainnet's Spurious Dragon
 // clearing blocks re-executed to a wrong state root (first observed at block
 // 2,675,119).
@@ -99,13 +88,13 @@ func TestEIP161RipemdTouchSurvivesRevertOnVersionedPath(t *testing.T) {
 
 	t.Run("ripemd is swept despite the revert", func(t *testing.T) {
 		t.Parallel()
-		require.True(t, normalizeTouchThenRevert(t, accounts.InternAddress(ripemd.Value())),
+		require.True(t, touchThenRevertRemoves(t, accounts.InternAddress(ripemd.Value())),
 			"ripemd's touch outlives a revert, so EIP-161 must still remove it")
 	})
 
 	t.Run("ordinary account is not swept", func(t *testing.T) {
 		t.Parallel()
-		require.False(t, normalizeTouchThenRevert(t, toAddr([]byte("ordinary-empty"))),
+		require.False(t, touchThenRevertRemoves(t, toAddr([]byte("ordinary-empty"))),
 			"a reverted touch must not remove an ordinary empty account")
 	})
 }

@@ -61,8 +61,10 @@ type testAddresses struct {
 	address2 common.Address
 }
 
-var randSrc = rand.New(rand.NewSource(42)) // fixed seed
-var randMu sync.Mutex
+var (
+	randSrc = rand.New(rand.NewSource(42)) // fixed seed
+	randMu  sync.Mutex
+)
 
 var sameStoragePrefixAddresses []common.Address // plain keys with same balanceOf storage mapping (of address1)
 
@@ -421,7 +423,7 @@ func findAddressesWithMatchingStorageKeyPrefix(targetKey common.Hash, slot uint6
 	return addresses
 }
 
-func CreateTestGrpcConn(t *testing.T, m *execmoduletester.ExecModuleTester) (context.Context, *grpc.ClientConn) { //nolint
+func CreateTestGrpcConn(t testing.TB, m *execmoduletester.ExecModuleTester) (context.Context, *grpc.ClientConn) { //nolint
 	ctx, cancel := context.WithCancel(context.Background())
 
 	apis := m.Engine.APIs(nil)
@@ -433,7 +435,7 @@ func CreateTestGrpcConn(t *testing.T, m *execmoduletester.ExecModuleTester) (con
 	server := grpc.NewServer()
 
 	remoteproto.RegisterETHBACKENDServer(server, privateapi.NewEthBackendServer(ctx, nil, m.DB, m.Notifications,
-		m.BlockReader, log.New(), builder.NewLatestBlockBuiltStore(), nil))
+		m.BlockReader, log.New(), builder.NewLatestBlockBuiltStore(), m.ChainConfig))
 	txpoolproto.RegisterTxpoolServer(server, m.TxPoolGrpcServer)
 	txpoolproto.RegisterMiningServer(server, privateapi.NewMiningServer(ctx, privateapi.NoMining{}, ethashApi, m.Log))
 	listener := bufconn.Listen(1024 * 1024)
@@ -653,9 +655,7 @@ func CreateTestExecModuleForTracesCollision(t *testing.T) *execmoduletester.Exec
 			},
 		},
 	}
-	// This test uses intra-block SELFDESTRUCT + CREATE2 reincarnation which the
-	// parallel executor doesn't handle correctly yet. Use serial execution.
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(gspec), execmoduletester.WithKey(key), execmoduletester.WithoutExperimentalBAL())
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(gspec), execmoduletester.WithKey(key))
 	chain, err := m.GenerateChain(1, func(i int, b *blockgen.BlockGen) {
 		b.SetCoinbase(common.Address{1})
 		// One transaction to AA, to kill it

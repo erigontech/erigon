@@ -26,8 +26,8 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
-	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
+	v2 "github.com/erigontech/erigon/execution/commitment/v2"
 )
 
 // RecomputeCommitmentAtBlock recomputes the patricia trie root + the
@@ -167,7 +167,7 @@ func RecomputeCommitmentAtBlock(
 	// recompute primitive doesn't need a deeper hook into commitmentdb.
 	trie := sd.GetCommitmentCtx().Trie()
 	switch t := trie.(type) {
-	case *commitment.HexPatriciaHashed:
+	case *v2.HexPatriciaHashed:
 		encodedTrieState, err = t.EncodeCurrentState(nil)
 	default:
 		return nil, common.Hash{}, fmt.Errorf("RecomputeCommitmentAtBlock: unsupported patricia trie type %T", trie)

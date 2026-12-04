@@ -17,21 +17,50 @@
 package accounts
 
 import (
+	"encoding/binary"
 	"fmt"
+	"sync/atomic"
 	"unique"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/empty"
 )
 
-type Address unique.Handle[common.Address]
+type Address struct{ p *common.Address }
 
-var ZeroAddress = InternAddress(common.Address{})
-var NilAddress = Address{}
+var (
+	ZeroAddress = InternAddress(common.Address{})
+	NilAddress  = Address{}
+)
+
+// Direct-mapped caches in front of the canon tables: a hit skips the canon lookup, a miss overwrites the slot.
+const (
+	addressTableSize = 256 * 1024
+	keyTableSize     = 1024 * 1024
+)
+
+var (
+	addressTable [addressTableSize]atomic.Value // Address
+	keyTable     [keyTableSize]atomic.Value     // StorageKey
+	_            = [1]struct{}{}[addressTableSize&(addressTableSize-1)]
+	_            = [1]struct{}{}[keyTableSize&(keyTableSize-1)]
+)
+
+func addressSlot(a common.Address) *atomic.Value {
+	return &addressTable[binary.BigEndian.Uint32(a[16:])&(addressTableSize-1)]
+}
 
 func InternAddress(a common.Address) Address {
-	return Address(unique.Make(a))
+	slot := addressSlot(a)
+	if h, ok := slot.Load().(Address); ok && h.Value() == a {
+		return h
+	}
+	h := Address{addrCanon.intern(a)}
+	slot.Store(h)
+	return h
 }
+
+var addrCanon = newCanonTable[common.Address](1 << 18)
 
 func (a Address) IsNil() bool {
 	return a == NilAddress
@@ -45,11 +74,7 @@ func (a Address) Value() common.Address {
 	if a == NilAddress {
 		return common.Address{}
 	}
-	return unique.Handle[common.Address](a).Value()
-}
-
-func (a Address) Handle() unique.Handle[common.Address] {
-	return unique.Handle[common.Address](a)
+	return *a.p
 }
 
 func (a Address) String() string {
@@ -111,13 +136,28 @@ func (a Address) Cmp(o Address) int {
 	return a.Value().Cmp(o.Value())
 }
 
-type StorageKey unique.Handle[common.Hash]
+type StorageKey struct{ p *common.Hash }
 
-var ZeroKey = InternKey(common.Hash{})
-var NilKey = StorageKey{}
+var (
+	ZeroKey = InternKey(common.Hash{})
+	NilKey  = StorageKey{}
+)
+
+// keySlot mixes both ends of the key: keccak-derived slots differ everywhere, small scalar slots only at the end.
+func keySlot(k common.Hash) *atomic.Value {
+	return &keyTable[(binary.BigEndian.Uint32(k[:4])^binary.BigEndian.Uint32(k[28:]))&(keyTableSize-1)]
+}
+
+var keyCanon = newCanonTable[common.Hash](1 << 20)
 
 func InternKey(k common.Hash) StorageKey {
-	return StorageKey(unique.Make(k))
+	slot := keySlot(k)
+	if h, ok := slot.Load().(StorageKey); ok && h.Value() == k {
+		return h
+	}
+	h := StorageKey{keyCanon.intern(k)}
+	slot.Store(h)
+	return h
 }
 
 func (k StorageKey) IsNil() bool {
@@ -128,7 +168,7 @@ func (k StorageKey) Value() common.Hash {
 	if k == NilKey {
 		return common.Hash{}
 	}
-	return unique.Handle[common.Hash](k).Value()
+	return *k.p
 }
 
 func (k StorageKey) String() string {
@@ -164,9 +204,11 @@ func (k StorageKey) Cmp(o StorageKey) int {
 
 type CodeHash unique.Handle[common.Hash]
 
-var ZeroCodeHash = InternCodeHash(common.Hash{})
-var NilCodeHash = CodeHash{}
-var EmptyCodeHash = InternCodeHash(empty.CodeHash)
+var (
+	ZeroCodeHash  = InternCodeHash(common.Hash{})
+	NilCodeHash   = CodeHash{}
+	EmptyCodeHash = InternCodeHash(empty.CodeHash)
+)
 
 func InternCodeHash(k common.Hash) CodeHash {
 	return CodeHash(unique.Make(k))

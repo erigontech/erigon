@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/db/consensuschain"
 	"github.com/erigontech/erigon/execution/chain"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -39,6 +40,7 @@ import (
 
 type readerMock struct {
 	config *chain.Config
+	parent *types.Header
 }
 
 func (r readerMock) Config() *chain.Config {
@@ -49,15 +51,18 @@ func (r readerMock) CurrentHeader() *types.Header {
 	return nil
 }
 
-func (cr readerMock) CurrentFinalizedHeader() *types.Header {
+func (r readerMock) CurrentFinalizedHeader() *types.Header {
 	return nil
 }
 
-func (cr readerMock) CurrentSafeHeader() *types.Header {
+func (r readerMock) CurrentSafeHeader() *types.Header {
 	return nil
 }
 
-func (r readerMock) GetHeader(common.Hash, uint64) *types.Header {
+func (r readerMock) GetHeader(hash common.Hash, number uint64) *types.Header {
+	if r.parent != nil && r.parent.Number.Uint64() == number && r.parent.Hash() == hash {
+		return r.parent
+	}
 	return nil
 }
 
@@ -87,10 +92,7 @@ func TestVerifyHeaderDifficulty(t *testing.T) {
 
 	parent := &types.Header{}
 
-	var eth1Engine rules.Engine
-	mergeEngine := New(eth1Engine)
-
-	err := mergeEngine.verifyHeader(readerMock{}, header, parent)
+	err := VerifyHeaderWithParent(nil, header, parent)
 	if !errors.Is(err, errInvalidDifficulty) {
 		if err != nil {
 			t.Fatalf("Merge engine should not accept non-zero difficulty, got %s", err.Error())
@@ -109,10 +111,7 @@ func TestVerifyHeaderNonce(t *testing.T) {
 
 	parent := &types.Header{}
 
-	var eth1Engine rules.Engine
-	mergeEngine := New(eth1Engine)
-
-	err := mergeEngine.verifyHeader(readerMock{}, header, parent)
+	err := VerifyHeaderWithParent(nil, header, parent)
 	if !errors.Is(err, errInvalidNonce) {
 		if err != nil {
 			t.Fatalf("Merge engine should not accept non-zero difficulty, got %s", err.Error())
@@ -159,7 +158,7 @@ func TestVerifyHeaderRequiresSlotNumberAfterAmsterdam(t *testing.T) {
 		BlockAccessListHash:   &emptyHash,
 	}
 
-	err := New(nil).verifyHeader(readerMock{config: config}, header, parent)
+	err := VerifyHeaderWithParent(config, header, parent)
 	require.ErrorIs(t, err, rules.ErrMissingSlotNumber)
 }
 
@@ -171,11 +170,11 @@ func TestNullParentBeaconBlockRootDoesNotPanic(t *testing.T) {
 	}
 	logger := log.New()
 	chainReader := consensuschain.NewReader(chainConfig, nil, nil, logger) // tx and blockReader don't care
-	systemCallCustom := func(contract accounts.Address, data []byte, ibs *state.IntraBlockState, header *types.Header, constCall bool) ([]byte, error) {
+	systemCallCustom := func(contract accounts.Address, data []byte, ibs *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
 		return nil, nil
 	}
-	var intraBlockState state.IntraBlockState // don't care
-	var tracer tracing.Hooks                  // don't care
+	var intraBlockState state.TransactionState // don't care
+	var tracer tracing.Hooks                   // don't care
 	var eth1Engine rules.Engine
 	mergeEngine := New(eth1Engine)
 	err := mergeEngine.Initialize(chainConfig, chainReader, header, &intraBlockState, systemCallCustom, logger, &tracer)
@@ -270,10 +269,10 @@ func TestInitializeTracesTheRulesTheSystemCallResolves(t *testing.T) {
 
 			logger := log.New()
 			chainReader := consensuschain.NewReader(&chainConfig, nil, nil, logger)
-			systemCallCustom := func(accounts.Address, []byte, *state.IntraBlockState, *types.Header, bool) ([]byte, error) {
+			systemCallCustom := func(accounts.Address, []byte, *state.TransactionState, *types.Header, bool) ([]byte, error) {
 				return nil, nil
 			}
-			var intraBlockState state.IntraBlockState
+			var intraBlockState state.TransactionState
 			var eth1Engine rules.Engine
 
 			require.NoError(t, New(eth1Engine).Initialize(&chainConfig, chainReader, header,
@@ -286,4 +285,41 @@ func TestInitializeTracesTheRulesTheSystemCallResolves(t *testing.T) {
 				"the traced rules must carry the version the system call's own EVM resolves")
 		})
 	}
+}
+
+func TestInitializeTracesHistoryStorageCall(t *testing.T) {
+	chainConfig := chain.TestChainOsakaConfig.Copy()
+	header := &types.Header{
+		Difficulty: *ProofOfStakeDifficulty,
+		Number:     *uint256.NewInt(1),
+		Time:       1,
+		ParentHash: common.HexToHash("0x1234"),
+	}
+	var intraBlockState state.TransactionState
+	var callOrder []string
+	tracer := tracing.Hooks{
+		OnSystemCallStartV2: func(env *tracing.VMContext) {
+			callOrder = append(callOrder, "start")
+			require.NotNil(t, env)
+			require.Same(t, chainConfig, env.ChainConfig)
+			require.Same(t, &intraBlockState, env.TransactionState)
+			require.Equal(t, header.Number.Uint64(), env.BlockNumber)
+			require.Equal(t, header.Time, env.Time)
+			require.NotNil(t, env.Rules)
+			require.True(t, env.Rules.IsPrague)
+		},
+		OnSystemCallStart: func() { t.Fatal("legacy hook called when V2 is available") },
+		OnSystemCallEnd:   func() { callOrder = append(callOrder, "end") },
+	}
+	syscall := func(addr accounts.Address, data []byte, ibs *state.TransactionState, gotHeader *types.Header, constCall bool) ([]byte, error) {
+		callOrder = append(callOrder, "call")
+		require.Equal(t, params.HistoryStorageAddress, addr)
+		require.Equal(t, header.ParentHash[:], data)
+		require.Same(t, &intraBlockState, ibs)
+		require.Same(t, header, gotHeader)
+		require.False(t, constCall)
+		return nil, errors.New("system call failed")
+	}
+	require.NoError(t, New(nil).Initialize(chainConfig, readerMock{config: chainConfig}, header, &intraBlockState, syscall, log.New(), &tracer))
+	require.Equal(t, []string{"start", "call", "end"}, callOrder)
 }

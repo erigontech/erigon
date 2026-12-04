@@ -51,8 +51,7 @@ const (
 )
 
 func operationAttestationHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState, err := spectest.ReadBeaconState(root, c.Version(), "pre.ssz_snappy")
-	require.NoError(t, err)
+	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
 	expectedError := os.IsNotExist(err)
 	if err != nil && !expectedError {
@@ -63,8 +62,8 @@ func operationAttestationHandler(t *testing.T, root fs.FS, c spectest.TestCase) 
 		return err
 	}
 	var parentSlot uint64
-	if preState.Version() >= clparams.GloasVersion && preState.GetLatestExecutionPayloadBid() != nil {
-		parentSlot = preState.GetLatestExecutionPayloadBid().Slot
+	if preState.Version() >= clparams.GloasVersion {
+		parentSlot = preState.LatestBlockHeader().Slot
 	}
 	if err := c.Machine.ProcessAttestations(preState, solid.NewDynamicListSSZFromList([]*solid.Attestation{att}, 128), parentSlot); err != nil {
 		if expectedError {
@@ -85,8 +84,7 @@ func operationAttestationHandler(t *testing.T, root fs.FS, c spectest.TestCase) 
 }
 
 func operationAttesterSlashingHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState, err := spectest.ReadBeaconState(root, c.Version(), "pre.ssz_snappy")
-	require.NoError(t, err)
+	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
 	expectedError := os.IsNotExist(err)
 	if err != nil && !expectedError {
@@ -115,8 +113,7 @@ func operationAttesterSlashingHandler(t *testing.T, root fs.FS, c spectest.TestC
 }
 
 func operationProposerSlashingHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState, err := spectest.ReadBeaconState(root, c.Version(), "pre.ssz_snappy")
-	require.NoError(t, err)
+	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
 	expectedError := os.IsNotExist(err)
 	if err != nil && !expectedError {
@@ -172,8 +169,7 @@ func operationProposerSlashingHandler(t *testing.T, root fs.FS, c spectest.TestC
 }
 
 func operationBlockHeaderHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState, err := spectest.ReadBeaconState(root, c.Version(), "pre.ssz_snappy")
-	require.NoError(t, err)
+	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
 	expectedError := os.IsNotExist(err)
 	if err != nil && !expectedError {
@@ -204,8 +200,7 @@ func operationBlockHeaderHandler(t *testing.T, root fs.FS, c spectest.TestCase) 
 }
 
 func operationDepositHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState, err := spectest.ReadBeaconState(root, c.Version(), "pre.ssz_snappy")
-	require.NoError(t, err)
+	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
 	expectedError := os.IsNotExist(err)
 	if err != nil && !expectedError {
@@ -234,8 +229,7 @@ func operationDepositHandler(t *testing.T, root fs.FS, c spectest.TestCase) erro
 }
 
 func operationSyncAggregateHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState, err := spectest.ReadBeaconState(root, c.Version(), "pre.ssz_snappy")
-	require.NoError(t, err)
+	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
 	expectedError := os.IsNotExist(err)
 	if err != nil && !expectedError {
@@ -264,8 +258,7 @@ func operationSyncAggregateHandler(t *testing.T, root fs.FS, c spectest.TestCase
 }
 
 func operationVoluntaryExitHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState, err := spectest.ReadBeaconState(root, c.Version(), "pre.ssz_snappy")
-	require.NoError(t, err)
+	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
 	expectedError := os.IsNotExist(err)
 	if err != nil && !expectedError {
@@ -336,8 +329,7 @@ func operationVoluntaryExitHandler(t *testing.T, root fs.FS, c spectest.TestCase
 }
 
 func operationWithdrawalHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState, err := spectest.ReadBeaconState(root, c.Version(), "pre.ssz_snappy")
-	require.NoError(t, err)
+	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
 	expectedError := os.IsNotExist(err)
 	if err != nil && !expectedError {
@@ -374,8 +366,7 @@ func operationWithdrawalHandler(t *testing.T, root fs.FS, c spectest.TestCase) e
 }
 
 func operationSignedBlsChangeHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState, err := spectest.ReadBeaconState(root, c.Version(), "pre.ssz_snappy")
-	require.NoError(t, err)
+	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
 	expectedError := os.IsNotExist(err)
 	if err != nil && !expectedError {
@@ -405,8 +396,7 @@ func operationSignedBlsChangeHandler(t *testing.T, root fs.FS, c spectest.TestCa
 }
 
 func operationConsolidationRequestHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState, err := spectest.ReadBeaconState(root, c.Version(), "pre.ssz_snappy")
-	require.NoError(t, err)
+	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
 	expectedError := os.IsNotExist(err)
 	if err != nil && !expectedError {
@@ -436,8 +426,7 @@ func operationConsolidationRequestHandler(t *testing.T, root fs.FS, c spectest.T
 }
 
 func operationDepositRequstHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState, err := spectest.ReadBeaconState(root, c.Version(), "pre.ssz_snappy")
-	require.NoError(t, err)
+	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
 	expectedError := os.IsNotExist(err)
 	if err != nil && !expectedError {
@@ -467,8 +456,7 @@ func operationDepositRequstHandler(t *testing.T, root fs.FS, c spectest.TestCase
 }
 
 func operationWithdrawalRequstHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState, err := spectest.ReadBeaconState(root, c.Version(), "pre.ssz_snappy")
-	require.NoError(t, err)
+	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
 	expectedError := os.IsNotExist(err)
 	if err != nil && !expectedError {
@@ -498,8 +486,7 @@ func operationWithdrawalRequstHandler(t *testing.T, root fs.FS, c spectest.TestC
 }
 
 func operationBuilderDepositRequestHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState, err := spectest.ReadBeaconState(root, c.Version(), "pre.ssz_snappy")
-	require.NoError(t, err)
+	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
 	expectedError := os.IsNotExist(err)
 	if err != nil && !expectedError {
@@ -528,8 +515,7 @@ func operationBuilderDepositRequestHandler(t *testing.T, root fs.FS, c spectest.
 }
 
 func operationBuilderExitRequestHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState, err := spectest.ReadBeaconState(root, c.Version(), "pre.ssz_snappy")
-	require.NoError(t, err)
+	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
 	expectedError := os.IsNotExist(err)
 	if err != nil && !expectedError {
@@ -558,8 +544,7 @@ func operationBuilderExitRequestHandler(t *testing.T, root fs.FS, c spectest.Tes
 }
 
 func operationExecutionPayloadHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState, err := spectest.ReadBeaconState(root, c.Version(), "pre.ssz_snappy")
-	require.NoError(t, err)
+	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
 	expectedError := os.IsNotExist(err)
 	if err != nil && !expectedError {
@@ -620,9 +605,22 @@ func operationExecutionPayloadHandler(t *testing.T, root fs.FS, c spectest.TestC
 	return nil
 }
 
+func verifySignatureSet(signature, signingRoot, publicKey []byte, err error) error {
+	if err != nil {
+		return err
+	}
+	valid, err := bls.Verify(signature, signingRoot, publicKey)
+	if err != nil {
+		return err
+	}
+	if !valid {
+		return errors.New("verification error")
+	}
+	return nil
+}
+
 func operationExecutionPayloadBidHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState, err := spectest.ReadBeaconState(root, c.Version(), "pre.ssz_snappy")
-	require.NoError(t, err)
+	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
 	expectedError := os.IsNotExist(err)
 	if err != nil && !expectedError {
@@ -639,11 +637,20 @@ func operationExecutionPayloadBidHandler(t *testing.T, root fs.FS, c spectest.Te
 	block.Slot = signedBid.Message.Slot
 	block.ParentRoot = signedBid.Message.ParentBlockRoot
 	block.Body.SignedExecutionPayloadBid = signedBid
-	if _, err := c.Machine.ProcessExecutionPayloadBid(preState, block); err != nil {
+	if err := c.Machine.ProcessExecutionPayloadBid(preState, block); err != nil {
 		if expectedError {
 			return nil
 		}
 		return err
+	}
+	if signedBid.Message.BuilderIndex != clparams.BuilderIndexSelfBuild {
+		err := verifySignatureSet(state.ExecutionPayloadBidSignatureSet(preState, signedBid))
+		if err != nil {
+			if expectedError {
+				return nil
+			}
+			return err
+		}
 	}
 	if expectedError {
 		return errors.New("expected error")
@@ -659,8 +666,7 @@ func operationExecutionPayloadBidHandler(t *testing.T, root fs.FS, c spectest.Te
 }
 
 func operationParentExecutionPayloadHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState, err := spectest.ReadBeaconState(root, c.Version(), "pre.ssz_snappy")
-	require.NoError(t, err)
+	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
 	expectedError := os.IsNotExist(err)
 	if err != nil && !expectedError {
@@ -690,8 +696,7 @@ func operationParentExecutionPayloadHandler(t *testing.T, root fs.FS, c spectest
 }
 
 func operationPayloadAttestationHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState, err := spectest.ReadBeaconState(root, c.Version(), "pre.ssz_snappy")
-	require.NoError(t, err)
+	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
 	expectedError := os.IsNotExist(err)
 	if err != nil && !expectedError {
@@ -702,6 +707,16 @@ func operationPayloadAttestationHandler(t *testing.T, root fs.FS, c spectest.Tes
 		return err
 	}
 	if err := c.Machine.ProcessPayloadAttestation(preState, att); err != nil {
+		if expectedError {
+			return nil
+		}
+		return err
+	}
+	indexedAttestation, err := preState.GetIndexedPayloadAttestation(att)
+	if err == nil {
+		err = verifySignatureSet(state.IndexedPayloadAttestationSignatureSet(preState, indexedAttestation))
+	}
+	if err != nil {
 		if expectedError {
 			return nil
 		}

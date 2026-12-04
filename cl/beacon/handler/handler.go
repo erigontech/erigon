@@ -17,6 +17,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/erigontech/erigon/cl/aggregation"
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
@@ -38,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
+	"github.com/erigontech/erigon/cl/phase1/envelope_history"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
@@ -50,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	commonlru "github.com/erigontech/erigon/common/lru"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
@@ -58,16 +62,28 @@ import (
 )
 
 const (
-	maxBlobBundleCacheSize             = 48 // 8 blocks worth of blobs
-	maxPendingBuilderPayloads          = 4
-	maxExecutionPayloadEnvelopeRetries = 1024
+	minBlobBundleCacheSize                = 48
+	maxPendingBuilderPayloads             = 4
+	maxExecutionPayloadEnvelopeRetries    = 1024
+	maxExecutionPayloadEnvelopeBroadcasts = 4096
 )
 
-// Pre-fulu blob bundle structure to hold the commitment, blob, and KZG proof. (TODO: remove after electra fork)
+// BlobBundle holds a blob with its commitment and KZG proofs: one blob proof before Fulu, one proof
+// per cell from Fulu on.
 type BlobBundle struct {
 	Commitment common.Bytes48
 	Blob       *cltypes.Blob
 	KzgProofs  []common.Bytes48
+	Cells      []cltypes.Cell // the blob's cells, from Fulu on, when already computed
+}
+
+// blobBundleCacheSize fits two full blocks at the highest blob limit in the schedule, so the bundles
+// of one block are not evicted before that block is published.
+func blobBundleCacheSize(cfg *clparams.BeaconChainConfig) int {
+	if cfg == nil {
+		return minBlobBundleCacheSize
+	}
+	return max(minBlobBundleCacheSize, 2*int(cfg.MaxBlobsPerBlockUpperBound()))
 }
 
 type selfBuildPayload struct {
@@ -185,8 +201,9 @@ type executionPayloadEnvelopeGossipKey struct {
 }
 
 type executionPayloadEnvelopeRetry struct {
-	EnvelopeRoot   [32]byte
-	GossipRequired bool
+	EnvelopeRoot     [32]byte
+	GossipRequired   bool
+	ContentsRequired bool
 }
 
 type ApiHandler struct {
@@ -194,6 +211,7 @@ type ApiHandler struct {
 	mux *chi.Mux
 
 	blockReader          freezeblocks.BeaconSnapshotReader
+	envelopeRebuilder    envelopeRebuilder
 	indiciesDB           kv.RwDB
 	netConfig            *clparams.NetworkConfig
 	ethClock             eth_clock.EthereumClock
@@ -221,23 +239,30 @@ type ApiHandler struct {
 	routerCfg *beacon_router_configuration.RouterConfiguration
 	logger    log.Logger
 
-	preparedPayload        preparedPayload
-	payloadPreparationGate payloadPreparationGate
+	preparedPayload              preparedPayload
+	payloadPreparationGate       payloadPreparationGate
+	parentExecutionRequests      *commonlru.Cache[common.Hash, *cltypes.ExecutionRequests]
+	parentExecutionRequestsGroup singleflight.Group
 
 	// Validator data structures
 	validatorParams *validator_params.ValidatorParams
-	// unregisteredProposers remembers which proposers have already been warned about, so the
-	// warning is once per proposer rather than once per proposal.
-	unregisteredProposers              *lru.Cache[uint64, struct{}]
-	blobBundles                        blobBundleCache // Keep recent bundled blobs from the execution layer.
-	engine                             execution_client.ExecutionEngine
-	elClientVersion                    atomic.Pointer[engine_types.ClientVersionV1] // Cached execution client version for default graffiti.
-	elClientVersionFetching            atomic.Bool                                  // Guards a single in-flight background elClientVersion fetch.
-	syncMessagePool                    sync_contribution_pool.SyncContributionPool
-	committeeSub                       committee_subscription.CommitteeSubscribe
-	attestationProducer                attestation_producer.AttestationDataProducer
-	slotWaitedForAttestationProduction *lru.Cache[uint64, struct{}]
-	aggregatePool                      aggregation.AggregationPool
+	// Bounded cache for fee-recipient warnings; eviction permits a later warning for a proposer.
+	unregisteredProposers     *lru.Cache[uint64, struct{}]
+	blobBundles               blobBundleCache // Keep recent bundled blobs from the execution layer.
+	engine                    execution_client.ExecutionEngine
+	elClientVersion           atomic.Pointer[engine_types.ClientVersionV1] // Cached execution client version for default graffiti.
+	elClientVersionFetching   atomic.Bool                                  // Guards a single in-flight background elClientVersion fetch.
+	justifiedDescent          atomic.Pointer[justifiedDescent]             // Last resolved descendsFromJustified answer.
+	elIdentificationLogOnce   sync.Once                                    // Logs the resolved default graffiti identification exactly once.
+	graffitiTruncatedWarnOnce sync.Once                                    // Warns that graffiti was truncated exactly once.
+	syncMessagePool           sync_contribution_pool.SyncContributionPool
+	committeeSub              committee_subscription.CommitteeSubscribe
+	attestationProducer       attestation_producer.AttestationDataProducer
+	importWait                time.Duration
+	// Each endpoint that waits for an import has its own per-slot budget, so a caller of one does not cut the wait of the other.
+	attestationDataWaitedSlot atomic.Uint64
+	headRootWaitedSlot        atomic.Uint64
+	aggregatePool             aggregation.AggregationPool
 
 	// services
 	syncCommitteeMessagesService     services.SyncCommitteeMessagesService
@@ -269,6 +294,13 @@ type ApiHandler struct {
 	executionPayloadEnvelopeRetries         *lru.Cache[executionPayloadEnvelopeGossipKey, executionPayloadEnvelopeRetry]
 	executionPayloadEnvelopeRetriesInFlight map[executionPayloadEnvelopeGossipKey]struct{}
 	builderRoutes                           *builderRouteStore
+	// Keyed by envelope root: it covers the block root and builder index, so a second envelope for the same block and builder does not hide the first.
+	executionPayloadEnvelopeBroadcasts *lru.Cache[[32]byte, struct{}]
+}
+
+type envelopeRebuilder interface {
+	Prepare(context.Context, kv.Tx, uint64, common.Hash) (*envelope_history.PreparedRebuild, error)
+	Rebuild(context.Context, *envelope_history.PreparedRebuild) (*cltypes.SignedExecutionPayloadEnvelope, error)
 }
 
 func NewApiHandler(
@@ -312,8 +344,9 @@ func NewApiHandler(
 	executionPayloadBidService services.ExecutionPayloadBidService,
 	payloadAttestationService services.PayloadAttestationService,
 	proposerPreferencesService services.ProposerPreferencesService,
+	rebuilder envelopeRebuilder,
 ) *ApiHandler {
-	blobBundles, err := lru.New[common.Bytes48, BlobBundle]("blobs", maxBlobBundleCacheSize)
+	blobBundles, err := lru.New[common.Bytes48, BlobBundle]("blobs", blobBundleCacheSize(beaconChainConfig))
 	if err != nil {
 		panic(err)
 	}
@@ -323,10 +356,6 @@ func NewApiHandler(
 	}
 
 	unregisteredProposers, err := lru.New[uint64, struct{}]("unregisteredProposers", 1024)
-	if err != nil {
-		panic(err)
-	}
-	slotWaitedForAttestationProduction, err := lru.New[uint64, struct{}]("slotWaitedForAttestationProduction", 1024)
 	if err != nil {
 		panic(err)
 	}
@@ -342,60 +371,68 @@ func NewApiHandler(
 	if err != nil {
 		panic(err)
 	}
+	executionPayloadEnvelopeBroadcasts, err := lru.New[[32]byte, struct{}]("executionPayloadEnvelopeBroadcasts", maxExecutionPayloadEnvelopeBroadcasts)
+	if err != nil {
+		panic(err)
+	}
 	builderRoutes := newBuilderRouteStore(builderRouteCapacity, builderRouteTTL, time.Now)
+	parentExecutionRequests := commonlru.NewCache[common.Hash, *cltypes.ExecutionRequests](maxCachedParentExecutionRequests)
 	return &ApiHandler{
-		logger:                             logger,
-		validatorParams:                    validatorParams,
-		o:                                  sync.Once{},
-		netConfig:                          netConfig,
-		ethClock:                           ethClock,
-		beaconChainCfg:                     beaconChainConfig,
-		indiciesDB:                         indiciesDB,
-		forkchoiceStore:                    forkchoiceStore,
-		operationsPool:                     operationsPool,
-		blockReader:                        rcsn,
-		syncedData:                         syncedData,
-		stateReader:                        stateReader,
-		caplinStateSnapshots:               caplinStateSnapshots,
-		peerDas:                            peerDas,
-		slotWaitedForAttestationProduction: slotWaitedForAttestationProduction,
-		unregisteredProposers:              unregisteredProposers,
+		logger:                logger,
+		validatorParams:       validatorParams,
+		o:                     sync.Once{},
+		netConfig:             netConfig,
+		ethClock:              ethClock,
+		beaconChainCfg:        beaconChainConfig,
+		indiciesDB:            indiciesDB,
+		forkchoiceStore:       forkchoiceStore,
+		operationsPool:        operationsPool,
+		blockReader:           rcsn,
+		envelopeRebuilder:     rebuilder,
+		syncedData:            syncedData,
+		stateReader:           stateReader,
+		caplinStateSnapshots:  caplinStateSnapshots,
+		peerDas:               peerDas,
+		unregisteredProposers: unregisteredProposers,
 		randaoMixesPool: sync.Pool{New: func() any {
 			return solid.NewHashVector(int(beaconChainConfig.EpochsPerHistoricalVector))
 		}},
-		sentinel:                         sentinel,
-		version:                          version,
-		routerCfg:                        routerCfg,
-		emitters:                         emitters,
-		blobStoage:                       blobStoage,
-		columnStorage:                    columnStorage,
-		caplinSnapshots:                  blobSnapshots,
-		attestationProducer:              attestationProducer,
-		blobBundles:                      blobBundles,
-		engine:                           engine,
-		syncMessagePool:                  syncMessagePool,
-		committeeSub:                     committeeSub,
-		aggregatePool:                    aggregatePool,
-		syncCommitteeMessagesService:     syncCommitteeMessagesService,
-		syncContributionAndProofsService: syncContributionAndProofs,
-		aggregateAndProofsService:        aggregateAndProofs,
-		attestationService:               attestationService,
-		voluntaryExitService:             voluntaryExitService,
-		blsToExecutionChangeService:      blsToExecutionChangeService,
-		proposerSlashingService:          proposerSlashingService,
-		blockService:                     blockService,
-		builderClient:                    builderClient,
-		gossipManager:                    gossipManager,
-		enableMemoizedHeadState:          enableMemoizedHeadState,
-		epbsPool:                         epbsPool,
-		executionPayloadBidService:       executionPayloadBidService,
-		payloadAttestationService:        payloadAttestationService,
-		proposerPreferencesService:       proposerPreferencesService,
-		selfBuildPayloads:                selfBuildPayloads,
-		pendingBuilderPayloads:           newPendingBuilderPayloadStore(maxPendingBuilderPayloads),
-		selfBuildEnvelopes:               selfBuildEnvelopes,
-		executionPayloadEnvelopeRetries:  executionPayloadEnvelopeRetries,
-		builderRoutes:                    builderRoutes,
+		sentinel:                           sentinel,
+		version:                            version,
+		routerCfg:                          routerCfg,
+		emitters:                           emitters,
+		blobStoage:                         blobStoage,
+		columnStorage:                      columnStorage,
+		caplinSnapshots:                    blobSnapshots,
+		attestationProducer:                attestationProducer,
+		importWait:                         defaultImportWait,
+		blobBundles:                        blobBundles,
+		engine:                             engine,
+		syncMessagePool:                    syncMessagePool,
+		committeeSub:                       committeeSub,
+		aggregatePool:                      aggregatePool,
+		syncCommitteeMessagesService:       syncCommitteeMessagesService,
+		syncContributionAndProofsService:   syncContributionAndProofs,
+		aggregateAndProofsService:          aggregateAndProofs,
+		attestationService:                 attestationService,
+		voluntaryExitService:               voluntaryExitService,
+		blsToExecutionChangeService:        blsToExecutionChangeService,
+		proposerSlashingService:            proposerSlashingService,
+		blockService:                       blockService,
+		builderClient:                      builderClient,
+		gossipManager:                      gossipManager,
+		enableMemoizedHeadState:            enableMemoizedHeadState,
+		epbsPool:                           epbsPool,
+		executionPayloadBidService:         executionPayloadBidService,
+		payloadAttestationService:          payloadAttestationService,
+		proposerPreferencesService:         proposerPreferencesService,
+		selfBuildPayloads:                  selfBuildPayloads,
+		pendingBuilderPayloads:             newPendingBuilderPayloadStore(maxPendingBuilderPayloads),
+		selfBuildEnvelopes:                 selfBuildEnvelopes,
+		executionPayloadEnvelopeRetries:    executionPayloadEnvelopeRetries,
+		builderRoutes:                      builderRoutes,
+		parentExecutionRequests:            parentExecutionRequests,
+		executionPayloadEnvelopeBroadcasts: executionPayloadEnvelopeBroadcasts,
 	}
 }
 
@@ -419,6 +456,28 @@ func (a *ApiHandler) claimExecutionPayloadEnvelopeRetry(
 	return retry, true, true
 }
 
+func (a *ApiHandler) executionPayloadEnvelopeContentsRequired(key executionPayloadEnvelopeGossipKey, envelope *cltypes.SignedExecutionPayloadEnvelope) bool {
+	a.executionPayloadEnvelopeRetryMu.Lock()
+	retry, ok := a.executionPayloadEnvelopeRetries.Peek(key)
+	a.executionPayloadEnvelopeRetryMu.Unlock()
+	if !ok || !retry.ContentsRequired {
+		return false
+	}
+	envelopeRoot, err := envelope.HashSSZ()
+	return err == nil && envelopeRoot == retry.EnvelopeRoot
+}
+
+func (a *ApiHandler) executionPayloadEnvelopeBroadcastOnly(key executionPayloadEnvelopeGossipKey, envelope *cltypes.SignedExecutionPayloadEnvelope) bool {
+	envelopeRoot, err := envelope.HashSSZ()
+	if err != nil || !a.executionPayloadEnvelopeBroadcasts.Contains(envelopeRoot) {
+		return false
+	}
+	a.executionPayloadEnvelopeRetryMu.Lock()
+	retry, ok := a.executionPayloadEnvelopeRetries.Peek(key)
+	a.executionPayloadEnvelopeRetryMu.Unlock()
+	return !ok || retry.EnvelopeRoot != envelopeRoot
+}
+
 func (a *ApiHandler) finishExecutionPayloadEnvelopeRetry(key executionPayloadEnvelopeGossipKey) {
 	a.executionPayloadEnvelopeRetryMu.Lock()
 	defer a.executionPayloadEnvelopeRetryMu.Unlock()
@@ -431,16 +490,19 @@ func (a *ApiHandler) recordExecutionPayloadEnvelopeRetry(key executionPayloadEnv
 	a.executionPayloadEnvelopeRetries.Add(key, retry)
 }
 
+func (a *ApiHandler) clearExecutionPayloadEnvelopeContentsRequired(key executionPayloadEnvelopeGossipKey) {
+	a.executionPayloadEnvelopeRetryMu.Lock()
+	defer a.executionPayloadEnvelopeRetryMu.Unlock()
+	if retry, ok := a.executionPayloadEnvelopeRetries.Peek(key); ok && retry.ContentsRequired {
+		retry.ContentsRequired = false
+		a.executionPayloadEnvelopeRetries.Add(key, retry)
+	}
+}
+
 func (a *ApiHandler) clearExecutionPayloadEnvelopeRetry(key executionPayloadEnvelopeGossipKey) {
 	a.executionPayloadEnvelopeRetryMu.Lock()
 	defer a.executionPayloadEnvelopeRetryMu.Unlock()
 	a.executionPayloadEnvelopeRetries.Remove(key)
-}
-
-func (a *ApiHandler) Init() {
-	a.o.Do(func() {
-		a.init()
-	})
 }
 
 func (a *ApiHandler) init() {
@@ -488,7 +550,7 @@ func (a *ApiHandler) init() {
 			}
 			if a.routerCfg.Beacon {
 				r.Route("/beacon", func(r chi.Router) {
-					if a.routerCfg.Builder {
+					if a.builderRelayEnabled() {
 						r.Post("/blinded_blocks", beaconhttp.HandleEndpointFunc(a.PostEthV1BlindedBlocks))
 					}
 					r.Get("/blobs/{block_id}", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconBlobs))
@@ -556,6 +618,7 @@ func (a *ApiHandler) init() {
 							r.Post("/validator_balances", beaconhttp.HandleEndpointFunc(a.PostEthV1BeaconValidatorsBalances))
 							r.Get("/validators/{validator_id}", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconStatesValidator))
 							r.Get("/validator_identities", beaconhttp.HandleEndpointFunc(a.GetEthV1ValidatorIdentities))
+							r.Post("/validator_identities", beaconhttp.HandleEndpointFunc(a.PostEthV1ValidatorIdentities))
 							r.Get("/pending_consolidations", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconStatesPendingConsolidations))
 							r.Get("/pending_deposits", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconStatesPendingDeposits))
 							r.Get("/pending_partial_withdrawals", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconStatesPendingPartialWithdrawals))
@@ -593,7 +656,7 @@ func (a *ApiHandler) init() {
 					r.Get("/execution_payload_envelope/{slot}/{builder_index}", beaconhttp.HandleEndpointFunc(a.GetEthV1ValidatorExecutionPayloadEnvelope))
 					r.Get("/execution_payload_envelopes/{slot}/{beacon_block_root}", beaconhttp.HandleEndpointFunc(a.GetEthV1ValidatorExecutionPayloadEnvelopeByBlockRoot))
 					r.Get("/execution_payload_envelopes/{slot}", beaconhttp.HandleEndpointFunc(a.GetEthV1ValidatorExecutionPayloadEnvelopeBySlot))
-					if a.routerCfg.Builder {
+					if a.builderRelayEnabled() {
 						r.Post("/register_validator", beaconhttp.HandleEndpointFunc(a.PostEthV1BuilderRegisterValidator))
 					}
 				})
@@ -619,9 +682,9 @@ func (a *ApiHandler) init() {
 						r.Get("/attestations", beaconhttp.HandleEndpointFunc(a.GetEthV2BeaconPoolAttestations))
 						r.Post("/attestations", a.PostEthV2BeaconPoolAttestations)
 						r.Get("/attester_slashings", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconPoolAttesterSlashings)) // reuse
-						r.Post("/attester_slashings", a.PostEthV1BeaconPoolAttesterSlashings)                              // resue
+						r.Post("/attester_slashings", a.PostEthV2BeaconPoolAttesterSlashings)
 					})
-					if a.routerCfg.Builder {
+					if a.builderRelayEnabled() {
 						r.Post("/blinded_blocks", beaconhttp.HandleEndpointFunc(a.PostEthV2BlindedBlocks))
 					}
 				})
@@ -639,7 +702,6 @@ func (a *ApiHandler) init() {
 		})
 		if a.routerCfg.Validator {
 			r.Get("/v3/validator/blocks/{slot}", beaconhttp.HandleEndpointFunc(a.GetEthV3ValidatorBlock))
-			r.Get("/v4/validator/blocks/{slot}", beaconhttp.HandleEndpointFunc(a.GetEthV3ValidatorBlock))
 			r.Post("/v4/validator/blocks/{slot}", beaconhttp.HandleEndpointFunc(a.PostEthV4ValidatorBlock))
 		}
 	})
@@ -650,6 +712,10 @@ func (a *ApiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.init()
 	})
 	a.mux.ServeHTTP(w, r)
+}
+
+func (a *ApiHandler) builderRelayEnabled() bool {
+	return a.routerCfg.Builder && a.builderClient != nil && a.builderClient.RelayConfigured()
 }
 
 func (a *ApiHandler) getStateHead() (common.Hash, uint64, int, error) {

@@ -41,33 +41,73 @@ import (
 // these are view functions for the beacon state cache
 
 // GetActiveValidatorsIndices returns the list of validator indices active for the given epoch.
-func (b *CachingBeaconState) GetActiveValidatorsIndices(epoch uint64) []uint64 {
+func (b *CachingBeaconState) GetActiveValidatorsIndices(epoch uint64) []uint32 {
 	// Check per-state cache first
 	if cachedIndicies, ok := b.activeValidatorsCache.Get(epoch); ok && len(cachedIndicies) > 0 {
 		return cachedIndicies
 	}
 
-	// Check global cache using block root at beginning of previous epoch
-	blockRootAtBegginingPrevEpoch, err := b.GetBlockRootAtSlot(((epoch - 1) * b.BeaconConfig().SlotsPerEpoch) - 1)
-	if err == nil {
-		if cachedIndicies, _, ok := caches.ActiveValidatorsCacheGlobal.Get(epoch, blockRootAtBegginingPrevEpoch); ok && len(cachedIndicies) > 0 {
+	decisionRoot, lookaheadRoot, ok := b.shufflingDecisionRoots(epoch)
+	if ok {
+		if cachedIndicies, hit := caches.ActiveValidatorsCacheGlobal.Get(epoch, decisionRoot); hit && len(cachedIndicies) > 0 {
 			b.activeValidatorsCache.Add(epoch, cachedIndicies)
 			return cachedIndicies
+		}
+		if lookaheadRoot != (common.Hash{}) {
+			if cachedIndicies, hit := caches.LookaheadActiveValidatorsCacheGlobal.Get(epoch, lookaheadRoot); hit && len(cachedIndicies) > 0 {
+				b.activeValidatorsCache.Add(epoch, cachedIndicies)
+				return cachedIndicies
+			}
 		}
 	}
 
 	// Compute active validators
-	indicies := make([]uint64, 0, b.ValidatorLength())
-	for i := 0; i < b.ValidatorLength(); i++ {
-		if b.ValidatorSet().Get(i).Active(epoch) {
-			indicies = append(indicies, uint64(i))
+	CheckValidatorCountFitsUint32(b.ValidatorLength())
+	scratch := make([]uint32, 0, b.ValidatorLength())
+	for i, validator := range b.ValidatorSet().All(0, b.ValidatorLength()) {
+		if validator.Active(epoch) {
+			scratch = append(scratch, uint32(i))
 		}
 	}
+	// Cached lists live long; copy to drop the registry-sized spare capacity.
+	indicies := make([]uint32, len(scratch))
+	copy(indicies, scratch)
 
-	// Store in both caches (totalActiveBalance will be set by _refreshActiveBalancesIfNeeded)
 	b.activeValidatorsCache.Add(epoch, indicies)
+	if lookaheadRoot != (common.Hash{}) {
+		caches.LookaheadActiveValidatorsCacheGlobal.Put(epoch, lookaheadRoot, indicies)
+	}
 
 	return indicies
+}
+
+func (b *CachingBeaconState) shufflingDecisionRoots(epoch uint64) (common.Hash, common.Hash, bool) {
+	if epoch < 2 {
+		return common.Hash{}, common.Hash{}, false
+	}
+	slotsPerEpoch := b.BeaconConfig().SlotsPerEpoch
+	decisionSlot := (epoch-1)*slotsPerEpoch - 1
+	if decisionSlot > b.Slot() {
+		return common.Hash{}, common.Hash{}, false
+	}
+	if decisionSlot < b.Slot() {
+		root, err := b.GetBlockRootAtSlot(decisionSlot)
+		return root, common.Hash{}, err == nil
+	}
+	header := b.LatestBlockHeader()
+	if header.Root == (common.Hash{}) {
+		return common.Hash{}, common.Hash{}, false
+	}
+	root, err := header.HashSSZ()
+	if err != nil {
+		return common.Hash{}, common.Hash{}, false
+	}
+	blockRoot := common.Hash(root)
+	index := int(decisionSlot % b.BeaconConfig().SlotsPerHistoricalRoot)
+	if b.BlockRoots().Get(index) != blockRoot {
+		return common.Hash{}, common.Hash{}, false
+	}
+	return blockRoot, b.StateRoots().Get(index), true
 }
 
 // GetTotalActiveBalance return the sum of all balances within active validators.
@@ -79,14 +119,14 @@ func (b *CachingBeaconState) GetTotalActiveBalance() uint64 {
 
 // ComputeCommittee uses cache to compute compittee
 func (b *CachingBeaconState) ComputeCommittee(
-	indicies []uint64,
+	indicies []uint32,
 	slot uint64,
 	index, count uint64,
-) ([]uint64, error) {
+) ([]uint32, error) {
 	lenIndicies := uint64(len(indicies))
 	start := (lenIndicies * index) / count
 	end := (lenIndicies * (index + 1)) / count
-	var shuffledIndicies []uint64
+	var shuffledIndicies []uint32
 	epoch := GetEpochAtSlot(b.BeaconConfig(), slot)
 	beaconConfig := b.BeaconConfig()
 
@@ -94,26 +134,35 @@ func (b *CachingBeaconState) ComputeCommittee(
 		beaconConfig.EpochsPerHistoricalVector
 	// Input for the seed hash.
 	mix := b.GetRandaoMix(int(mixPosition))
-	seed := shuffling.GetSeed(b.BeaconConfig(), mix, epoch, b.BeaconConfig().DomainBeaconAttester)
+	seed := shuffling.GetSeed(mix, epoch, b.BeaconConfig().DomainBeaconAttester)
 
 	if shuffledIndicesInterface, ok := b.shuffledSetsCache.Get(seed); ok {
 		shuffledIndicies = shuffledIndicesInterface
 	} else {
-		blockRootAtBegginingPrevEpoch, err := b.GetBlockRootAtSlot(((epoch - 1) * b.BeaconConfig().SlotsPerEpoch) - 1)
-		if cachedIndicies, ok := caches.ShuffledIndiciesCacheGlobal.Get(epoch, blockRootAtBegginingPrevEpoch); ok && err == nil {
-			shuffledIndicies = cachedIndicies
-		} else {
-			// print stack trace
-			shuffledIndicies = make([]uint64, lenIndicies)
+		decisionRoot, lookaheadRoot, ok := b.shufflingDecisionRoots(epoch)
+		if ok {
+			if cachedIndicies, hit := caches.ShuffledIndiciesCacheGlobal.Get(epoch, decisionRoot); hit {
+				shuffledIndicies = cachedIndicies
+			} else if lookaheadRoot != (common.Hash{}) {
+				if cachedIndicies, hit := caches.LookaheadShuffledIndiciesCacheGlobal.Get(epoch, lookaheadRoot); hit {
+					shuffledIndicies = cachedIndicies
+				}
+			}
+		}
+		if shuffledIndicies == nil {
+			shuffledIndicies = make([]uint32, lenIndicies)
 			start := time.Now()
 			shuffledIndicies = shuffling.ComputeShuffledIndicies(b.BeaconConfig(), mix, shuffledIndicies, indicies, slot)
 			shuffling_metrics.ObserveComputeShuffledIndiciesTime(start)
+			if lookaheadRoot != (common.Hash{}) {
+				caches.LookaheadShuffledIndiciesCacheGlobal.Put(epoch, lookaheadRoot, shuffledIndicies)
+			}
 		}
 
 		b.shuffledSetsCache.Add(seed, shuffledIndicies)
 	}
 
-	return shuffledIndicies[start:end], nil
+	return shuffledIndicies[start:end:end], nil
 }
 
 // GetBeaconProposerIndex updates cache and gets the beacon proposer index
@@ -140,7 +189,7 @@ func (b *CachingBeaconState) GetBeaconProposerIndices(epoch uint64) ([]uint64, e
 		beaconConfig.EpochsPerHistoricalVector
 	// Input for the seed hash.
 	mix := b.GetRandaoMix(int(mixPosition))
-	seed := shuffling.GetSeed(b.BeaconConfig(), mix, epoch, b.BeaconConfig().DomainBeaconProposer)
+	seed := shuffling.GetSeed(mix, epoch, b.BeaconConfig().DomainBeaconProposer)
 
 	// Write the seed to an array.
 	seedArray := [32]byte{}
@@ -151,24 +200,18 @@ func (b *CachingBeaconState) GetBeaconProposerIndices(epoch uint64) ([]uint64, e
 
 // GetBeaconProposerIndexForSlot compute the proposer index for a specific slot
 func (b *CachingBeaconState) GetBeaconProposerIndexForSlot(slot uint64) (uint64, error) {
-	epoch := slot / b.BeaconConfig().SlotsPerEpoch
-
-	if b.Version() >= clparams.FuluVersion {
-		stateEpoch := b.Slot() / b.BeaconConfig().SlotsPerEpoch
-		if epoch >= stateEpoch && epoch <= stateEpoch+b.BeaconConfig().MinSeedLookahead {
-			p := b.GetProposerLookahead()
-			index := int((epoch-stateEpoch)*b.BeaconConfig().SlotsPerEpoch + slot%b.BeaconConfig().SlotsPerEpoch)
-			return p.Get(index), nil
-		}
+	if proposer, ok := b.ProposerIndexFromLookahead(slot); ok {
+		return proposer, nil
 	}
 
+	epoch := slot / b.BeaconConfig().SlotsPerEpoch
 	hash := sha256.New()
 	beaconConfig := b.BeaconConfig()
 	mixPosition := (epoch + beaconConfig.EpochsPerHistoricalVector - beaconConfig.MinSeedLookahead - 1) %
 		beaconConfig.EpochsPerHistoricalVector
 	// Input for the seed hash.
 	mix := b.GetRandaoMix(int(mixPosition))
-	input := shuffling.GetSeed(b.BeaconConfig(), mix, epoch, b.BeaconConfig().DomainBeaconProposer)
+	input := shuffling.GetSeed(mix, epoch, b.BeaconConfig().DomainBeaconProposer)
 	slotByteArray := make([]byte, 8)
 	binary.LittleEndian.PutUint64(slotByteArray, slot)
 
@@ -189,6 +232,20 @@ func (b *CachingBeaconState) GetBeaconProposerIndexForSlot(slot uint64) (uint64,
 		return shuffling.ComputeUnslashedBalanceWeightedProposerIndex(b.BeaconState, indices, seedArray)
 	}
 	return shuffling.ComputeProposerIndex(b.BeaconState, indices, seedArray)
+}
+
+// ProposerIndexFromLookahead returns the proposer of slot from proposer_lookahead when its epoch is in the lookahead window.
+func (b *CachingBeaconState) ProposerIndexFromLookahead(slot uint64) (uint64, bool) {
+	if b.Version() < clparams.FuluVersion {
+		return 0, false
+	}
+	epoch := slot / b.BeaconConfig().SlotsPerEpoch
+	stateEpoch := b.Slot() / b.BeaconConfig().SlotsPerEpoch
+	if epoch < stateEpoch || epoch-stateEpoch > b.BeaconConfig().MinSeedLookahead {
+		return 0, false
+	}
+	index := int((epoch-stateEpoch)*b.BeaconConfig().SlotsPerEpoch + slot%b.BeaconConfig().SlotsPerEpoch)
+	return b.GetProposerLookahead().Get(index), true
 }
 
 // BaseRewardPerIncrement return base rewards for processing sync committee and duties.
@@ -314,7 +371,7 @@ func (b *CachingBeaconState) GetAttestationParticipationFlagIndicies(
 }
 
 // GetBeaconCommitee grabs beacon committee using cache first
-func (b *CachingBeaconState) GetBeaconCommitee(slot, committeeIndex uint64) ([]uint64, error) {
+func (b *CachingBeaconState) GetBeaconCommitee(slot, committeeIndex uint64) ([]uint32, error) {
 	epoch := GetEpochAtSlot(b.BeaconConfig(), slot)
 	committeesPerSlot := b.CommitteeCount(epoch)
 	indicies := b.GetActiveValidatorsIndices(epoch)
@@ -373,7 +430,7 @@ func (b *CachingBeaconState) ComputeNextSyncCommittee() (*solid.SyncCommittee, e
 		beaconConfig.EpochsPerHistoricalVector
 	// Input for the seed hash.
 	mix := b.GetRandaoMix(int(mixPosition))
-	seed := shuffling.GetSeed(b.BeaconConfig(), mix, epoch, beaconConfig.DomainSyncCommittee)
+	seed := shuffling.GetSeed(mix, epoch, beaconConfig.DomainSyncCommittee)
 	i := uint64(0)
 	syncCommitteeSize := int(beaconConfig.SyncCommitteeSize)
 	syncCommitteePubKeys := make([]common.Bytes48, 0, syncCommitteeSize)
@@ -480,7 +537,7 @@ func (b *CachingBeaconState) GetAttestingIndicies(
 				return nil, errors.New("GetAttestingIndicies: committee is too big")
 			}
 			if (aggregationBits[sliceIndex] & (1 << bitIndex)) > 0 {
-				attestingIndices = append(attestingIndices, member)
+				attestingIndices = append(attestingIndices, uint64(member))
 			}
 		}
 		return attestingIndices, nil
@@ -505,7 +562,7 @@ func (b *CachingBeaconState) GetAttestingIndicies(
 					slot, committeeIndex, aggrBitsLen, len(committee))
 			}
 			if aggregationBits.GetBitAt(committeeOffset + i) {
-				attesters = append(attesters, member)
+				attesters = append(attesters, uint64(member))
 			}
 		}
 		committeeOffset += len(committee)
@@ -538,6 +595,10 @@ func (b *CachingBeaconState) GetValidatorActivationChurnLimit() uint64 {
 // Falls back to ComputePTC when the requested slot is outside the
 // ptcWindow's 3-epoch range (e.g. state advanced far past the parent).
 func (b *CachingBeaconState) GetPTC(slot uint64) ([]uint64, error) {
+	epoch := GetEpochAtSlot(b.BeaconConfig(), slot)
+	if epoch < b.BeaconConfig().GloasForkEpoch {
+		return nil, fmt.Errorf("GetPTC: slot %d is pre-Gloas", slot)
+	}
 	if b.Version() >= clparams.GloasVersion {
 		ptc, err := b.GetPTCFromWindow(slot)
 		if err == nil {
@@ -602,7 +663,7 @@ func (b *CachingBeaconState) ComputePTC(slot uint64) ([]uint64, error) {
 	mixPosition := (epoch + beaconConfig.EpochsPerHistoricalVector - beaconConfig.MinSeedLookahead - 1) %
 		beaconConfig.EpochsPerHistoricalVector
 	mix := b.GetRandaoMix(int(mixPosition))
-	baseSeed := shuffling.GetSeed(b.BeaconConfig(), mix, epoch, b.BeaconConfig().DomainPtcAttester)
+	baseSeed := shuffling.GetSeed(mix, epoch, b.BeaconConfig().DomainPtcAttester)
 
 	// seed = hash(get_seed(state, epoch, DOMAIN_PTC_ATTESTER) + uint_to_bytes(slot))
 	slotBytes := make([]byte, 8)
@@ -613,7 +674,7 @@ func (b *CachingBeaconState) ComputePTC(slot uint64) ([]uint64, error) {
 	seed := crypto.Sha256(seedInput)
 
 	// Concatenate all committees for this slot in order
-	indices := []uint64{}
+	indices := []uint32{}
 	committeesPerSlot := b.CommitteeCount(epoch)
 	for i := range committeesPerSlot {
 		committee, err := b.GetBeaconCommitee(slot, i)
@@ -691,7 +752,7 @@ func (b *CachingBeaconState) GetIndexedPayloadAttestation(payloadAttestation *cl
 	slices.Sort(indices)
 
 	return &cltypes.IndexedPayloadAttestation{
-		AttestingIndices: solid.NewRawUint64List(len(indices), indices),
+		AttestingIndices: solid.NewRawUint64List(int(b.BeaconConfig().PtcSize), indices),
 		Data:             payloadAttestation.Data,
 		Signature:        payloadAttestation.Signature,
 	}, nil

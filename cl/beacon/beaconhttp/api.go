@@ -47,8 +47,8 @@ type EndpointError struct {
 }
 
 var (
-	ErrorCantFindBeaconState = errors.New("Could not find beacon state")
-	ErrorSszNotSupported     = errors.New("This endpoint does not support SSZ response")
+	ErrorCantFindBeaconState = errors.New("could not find beacon state")
+	ErrorSszNotSupported     = errors.New("this endpoint does not support SSZ response")
 )
 
 func WrapEndpointError(err error) *EndpointError {
@@ -76,9 +76,13 @@ func NewEndpointError(code int, err error) *EndpointError {
 	// b := make([]byte, 2048)
 	// n := runtime.Stack(b, false)
 	// s := string(b[:n])
+	message := err.Error()
+	if inner, ok := errors.AsType[*EndpointError](err); ok {
+		message = inner.Message // re-wrapping keeps the message without the inner "Code N:" prefix
+	}
 	return &EndpointError{
 		Code:    code,
-		Message: err.Error(),
+		Message: message,
 		//	Stacktraces: []string{s}
 		err: err,
 	}
@@ -93,6 +97,7 @@ func (e EndpointError) Unwrap() error {
 }
 
 func (e *EndpointError) WriteTo(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(e.Code)
 	encErr := json.NewEncoder(w).Encode(e)
 	if encErr != nil {
@@ -129,7 +134,7 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 				endpointError.WriteTo(w)
 			} else {
 				// Failsafe: If the error is nil, write a generic 500 error
-				NewEndpointError(http.StatusInternalServerError, errors.New("Internal Server Error")).WriteTo(w)
+				NewEndpointError(http.StatusInternalServerError, errors.New("internal server error")).WriteTo(w)
 			}
 			return
 		}

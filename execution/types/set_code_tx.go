@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 
 	"github.com/holiman/uint256"
 
@@ -34,9 +35,50 @@ import (
 
 const DelegateDesignationCodeSize = 23
 
+var (
+	ErrSetCodePrePrague           = errors.New("SetCode transaction not allowed before Prague fork")
+	ErrSetCodeContractCreation    = errors.New("contract creation not allowed with type4 txs")
+	ErrSetCodeEmptyAuthorizations = errors.New("SetCode transaction must have at least one authorization")
+)
+
+// ValidateSetCodePrerequisites checks that SetCode is active and the transaction
+// has a recipient and at least one authorization. Callers must first identify
+// the transaction as SetCode because a nil authorization list counts as empty.
+func ValidateSetCodePrerequisites(auths []Authorization, contractCreation, isPrague bool) error {
+	if !isPrague {
+		return ErrSetCodePrePrague
+	}
+	if contractCreation {
+		return ErrSetCodeContractCreation
+	}
+	if len(auths) == 0 {
+		return ErrSetCodeEmptyAuthorizations
+	}
+	return nil
+}
+
 type SetCodeTransaction struct {
 	DynamicFeeTransaction
 	Authorizations []Authorization
+	// authorities is set by the block pre-pass when it starts a list, so the executor waits for it rather than
+	// recovering the same list again; it is read and written atomically.
+	authorities atomic.Pointer[RecoveredAuthorities]
+}
+
+// RecoveredAuthorities is RecoverSigners of a tx's authorization list; Signers and Errs are set once done is closed.
+type RecoveredAuthorities struct {
+	done    chan struct{}
+	Signers []common.Address
+	Errs    []error
+}
+
+// WarmAuthorities recovers the authorization list on several goroutines for the tx's Message.
+func (tx *SetCodeTransaction) WarmAuthorities(chainID *uint256.Int) {
+	r := &RecoveredAuthorities{done: make(chan struct{})}
+	if tx.authorities.Load() == nil && tx.authorities.CompareAndSwap(nil, r) {
+		r.Signers, r.Errs = RecoverSigners(tx.Authorizations, chainID)
+		close(r.done)
+	}
 }
 
 func (tx *SetCodeTransaction) Unwrap() Transaction {
@@ -53,6 +95,40 @@ func (tx *SetCodeTransaction) GetBlobHashes() []common.Hash {
 
 func (tx *SetCodeTransaction) GetAuthorizations() []Authorization {
 	return tx.Authorizations
+}
+
+// SetCodeAuthorizationCount counts entries in a raw or RLP-wrapped SetCode
+// transaction's authorization list. It returns zero for other types or if it
+// cannot locate the list. It uses RLP item lengths and stops at the first
+// incomplete entry. Complete entries may still contain invalid fields.
+func SetCodeAuthorizationCount(encoded []byte) int {
+	if TypedTransactionMarshalledAsRlpString(encoded) {
+		var err error
+		if encoded, _, err = rlp.SplitString(encoded); err != nil {
+			return 0
+		}
+	}
+	if len(encoded) == 0 || encoded[0] != SetCodeTxType {
+		return 0
+	}
+	payload := encoded[1:]
+	pos, _, err := rlp.ParseList(payload, 0)
+	if err != nil {
+		return 0
+	}
+	// chainID, nonce, tip, feeCap, gas, to, value, data and accessList precede the authorization list.
+	for range 9 {
+		dataPos, dataLen, _, err := rlp.Prefix(payload, pos)
+		if err != nil {
+			return 0
+		}
+		pos = dataPos + dataLen
+	}
+	dataPos, dataLen, err := rlp.ParseList(payload, pos)
+	if err != nil {
+		return 0
+	}
+	return rlp.CountItems(payload[dataPos : dataPos+dataLen])
 }
 
 func (tx *SetCodeTransaction) copy() *SetCodeTransaction {
@@ -151,6 +227,7 @@ func (tx *SetCodeTransaction) AsMessage(s Signer, baseFee *uint256.Int, rules *c
 		return nil, errors.New("SetCodeTransaction without authorizations is invalid")
 	}
 	msg.authorizations = tx.Authorizations
+	msg.authorities = &tx.authorities
 
 	var err error
 	if msg.from, err = tx.Sender(s); err != nil {
@@ -211,7 +288,8 @@ func (tx *SetCodeTransaction) SigningHash(chainID *uint256.Int) common.Hash {
 			Data:       tx.Data,
 			AccessList: tx.AccessList,
 			AuthList:   tx.Authorizations,
-		})
+		},
+	)
 }
 
 func (tx *SetCodeTransaction) EncodeRLP(w io.Writer) error {
@@ -364,7 +442,6 @@ func (tx *SetCodeTransaction) encodePayload(w io.Writer, b []byte, payloadSize, 
 		return err
 	}
 	return nil
-
 }
 
 // ParseDelegation tries to parse the address from a delegation slice.

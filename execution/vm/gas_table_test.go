@@ -20,8 +20,8 @@
 package vm_test
 
 import (
-	"context"
 	"errors"
+	"fmt"
 	"math"
 	"strconv"
 	"testing"
@@ -32,12 +32,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
-	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
-	"github.com/erigontech/erigon/db/state/execctx"
-	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
@@ -48,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 	"github.com/erigontech/erigon/execution/vm/program"
+	"github.com/erigontech/erigon/execution/vm/runtime"
 )
 
 func TestMemoryGasCost(t *testing.T) {
@@ -100,47 +95,45 @@ var eip2200Tests = []struct {
 	{1, 2307, "0x6001600055", 806, 0, nil},                                     // 1 -> 1 (2301 sentry + 2xPUSH)
 }
 
-func testTemporalTxSD(t *testing.T) (kv.TemporalRwTx, *execctx.SharedDomains) {
-	dirs := datadir.New(t.TempDir())
-
-	db := temporaltest.NewTestDB(t, dirs)
-	tx, err := db.BeginTemporalRw(context.Background()) //nolint:gocritic
+// seedState stages the pre-state for a gas test directly in a shared version map:
+// seedFn runs as tx 0, its writes are flushed to the map, and the returned IBS reads
+// them back as committed at tx 1. No SharedDomains / temporal DB is involved.
+func seedState(t testing.TB, rules *chain.Rules, seedFn func(seed *state.TransactionState)) *state.TransactionState {
+	t.Helper()
+	versionMap := state.NewVersionMap(nil)
+	seed := state.NewWithVersionMap(state.NewVersionedStateReader(0, state.ReadSet{}, versionMap, state.NewNoopReader()), versionMap)
+	seed.SetTxContext(0, 0)
+	seedFn(seed)
+	writes, err := seed.FinalizedWrites(rules)
 	require.NoError(t, err)
-	t.Cleanup(tx.Rollback)
+	seed.FlushWritesToVersionMap(writes)
+	seed.Close()
 
-	sd, err := execctx.NewSharedDomains(context.Background(), tx, log.New())
-	require.NoError(t, err)
-	t.Cleanup(sd.Close)
-
-	return tx, sd
+	s := state.NewWithVersionMap(state.NewVersionedStateReader(1, state.ReadSet{}, versionMap, state.NewNoopReader()), versionMap)
+	s.SetTxContext(0, 1)
+	return s
 }
 
 func TestEIP2200(t *testing.T) {
 	for i, tt := range eip2200Tests {
-
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			t.Parallel()
 
-			tx, sd := testTemporalTxSD(t)
-			txNum, _, err := sd.SeekCommitment(t.Context(), tx)
-			require.NoError(t, err)
-
-			r, w := state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{})), state.NewWriter(sd.AsPutDel(tx), nil, txNum)
-			s := state.New(r)
-			defer s.Close()
-
 			address := accounts.InternAddress(common.BytesToAddress([]byte("contract")))
-			require.NoError(t, s.CreateAccount(address, true))
-			require.NoError(t, s.SetCode(address, hexutil.MustDecode(tt.input), tracing.CodeChangeUnspecified))
-			require.NoError(t, s.SetState(address, accounts.ZeroKey, *uint256.NewInt(uint64(tt.original))))
-
 			vmctx := evmtypes.BlockContext{
-				CanTransfer: func(evmtypes.IntraBlockState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
-				Transfer: func(evmtypes.IntraBlockState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+				CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
+				Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
 					return nil
 				},
 			}
-			_ = s.CommitBlock(vmctx.Rules(chain.TestChainBerlinConfig), w)
+			rules := vmctx.Rules(chain.TestChainBerlinConfig)
+
+			s := seedState(t, rules, func(seed *state.TransactionState) {
+				require.NoError(t, seed.CreateAccount(address, true))
+				require.NoError(t, seed.SetCode(address, hexutil.MustDecode(tt.input), tracing.CodeChangeUnspecified))
+				require.NoError(t, seed.SetState(address, accounts.ZeroKey, *uint256.NewInt(uint64(tt.original))))
+			})
+			defer s.Close()
 			vmenv := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, chain.TestChainBerlinConfig, vm.Config{ExtraEips: []int{2200}})
 			mdGas := mdgas.MdGas{
 				Execution: tt.gaspool,
@@ -152,7 +145,7 @@ func TestEIP2200(t *testing.T) {
 			if used := tt.gaspool - gas.Execution; used != tt.used {
 				t.Errorf("test %d: gas used mismatch: have %v, want %v", i, used, tt.used)
 			}
-			if refund := vmenv.IntraBlockState().GetRefund(); refund != tt.refund {
+			if refund := vmenv.TransactionState().GetRefund(); refund != tt.refund {
 				t.Errorf("test %d: gas refund mismatch: have %v, want %v", i, refund, tt.refund)
 			}
 		})
@@ -224,30 +217,28 @@ func TestEIP8038SStore(t *testing.T) {
 	for _, tt := range eip8038SStoreTests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			tx, sd := testTemporalTxSD(t)
-			txNum, _, err := sd.SeekCommitment(t.Context(), tx)
-			require.NoError(t, err)
-			r, w := state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{})), state.NewWriter(sd.AsPutDel(tx), nil, txNum)
-			s := state.New(r)
-			defer s.Close()
 			address := accounts.InternAddress(common.BytesToAddress([]byte("contract")))
-			require.NoError(t, s.CreateAccount(address, true))
-			require.NoError(t, s.SetCode(address, hexutil.MustDecode(tt.input), tracing.CodeChangeUnspecified))
-			require.NoError(t, s.SetState(address, accounts.ZeroKey, *uint256.NewInt(uint64(tt.original))))
 			vmctx := evmtypes.BlockContext{
-				CanTransfer: func(evmtypes.IntraBlockState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
-				Transfer: func(evmtypes.IntraBlockState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+				CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
+				Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
 					return nil
 				},
 			}
-			_ = s.CommitBlock(vmctx.Rules(chain.AllProtocolChanges), w)
+			rules := vmctx.Rules(chain.AllProtocolChanges)
+
+			s := seedState(t, rules, func(seed *state.TransactionState) {
+				require.NoError(t, seed.CreateAccount(address, true))
+				require.NoError(t, seed.SetCode(address, hexutil.MustDecode(tt.input), tracing.CodeChangeUnspecified))
+				require.NoError(t, seed.SetState(address, accounts.ZeroKey, *uint256.NewInt(uint64(tt.original))))
+			})
+			defer s.Close()
 			vmenv := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, chain.AllProtocolChanges, vm.Config{})
 			pool := mdgas.MdGas{Execution: 10_000_000, State: 10_000_000}
 			_, gas, _, err := vmenv.Call(accounts.ZeroAddress, address, nil, pool, uint256.Int{}, false /* bailout */)
 			require.NoError(t, err)
 			require.Equal(t, tt.usedExecution, pool.Execution-gas.Execution, "execution gas used")
 			require.Equal(t, tt.usedState, pool.State-gas.State, "state gas used")
-			require.Equal(t, tt.refund, vmenv.IntraBlockState().GetRefund(), "refund")
+			require.Equal(t, tt.refund, vmenv.TransactionState().GetRefund(), "refund")
 		})
 	}
 }
@@ -276,12 +267,12 @@ func TestEIP7928SStoreReadRequiresAffordableAccess(t *testing.T) {
 			slot := accounts.InternKey(common.HexToHash("0x01"))
 			require.NoError(t, statedb.CreateAccount(contract, true))
 			require.NoError(t, statedb.SetCode(contract, hexutil.MustDecode("0x6001600155"), tracing.CodeChangeUnspecified))
-			statedb.ResetVersionedReads()
+			statedb.ResetReads()
 			blockCtx := evmtypes.BlockContext{
-				CanTransfer: func(evmtypes.IntraBlockState, accounts.Address, uint256.Int) (bool, error) {
+				CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) {
 					return true, nil
 				},
-				Transfer: func(evmtypes.IntraBlockState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+				Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
 					return nil
 				},
 			}
@@ -304,7 +295,7 @@ func TestEIP7928SStoreReadRequiresAffordableAccess(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
-			reads := statedb.VersionedReads()
+			reads := statedb.Reads()
 			_, read := reads.GetStorage(contract, slot)
 			require.Equal(t, tt.expectRead, read)
 		})
@@ -328,7 +319,7 @@ func TestEIP7928SystemCallReadsAbsentTarget(t *testing.T) {
 		false,
 	)
 	require.NoError(t, err)
-	reads := statedb.VersionedReads()
+	reads := statedb.Reads()
 	_, read := reads.GetCode(target)
 	require.True(t, read)
 	exists, err := statedb.Exist(target)
@@ -379,22 +370,20 @@ func TestCallNewAccountSpillBefore63of64(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			tx, sd := testTemporalTxSD(t)
-			txNum, _, err := sd.SeekCommitment(t.Context(), tx)
-			require.NoError(t, err)
-			r, w := state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{})), state.NewWriter(sd.AsPutDel(tx), nil, txNum)
-			s := state.New(r)
-			defer s.Close()
 			caller := accounts.InternAddress(common.BytesToAddress([]byte("contract")))
-			require.NoError(t, s.CreateAccount(caller, true))
-			require.NoError(t, s.SetCode(caller, hexutil.MustDecode(callerCode), tracing.CodeChangeUnspecified))
 			vmctx := evmtypes.BlockContext{
-				CanTransfer: func(evmtypes.IntraBlockState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
-				Transfer: func(evmtypes.IntraBlockState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+				CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
+				Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
 					return nil
 				},
 			}
-			_ = s.CommitBlock(vmctx.Rules(chain.AllProtocolChanges), w)
+			rules := vmctx.Rules(chain.AllProtocolChanges)
+
+			s := seedState(t, rules, func(seed *state.TransactionState) {
+				require.NoError(t, seed.CreateAccount(caller, true))
+				require.NoError(t, seed.SetCode(caller, hexutil.MustDecode(callerCode), tracing.CodeChangeUnspecified))
+			})
+			defer s.Close()
 			vmenv := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, chain.AllProtocolChanges, vm.Config{})
 			ret, gas, _, err := vmenv.Call(accounts.ZeroAddress, caller, nil, tt.pool, uint256.Int{}, false /* bailout */)
 			require.NoError(t, err)
@@ -402,7 +391,7 @@ func TestCallNewAccountSpillBefore63of64(t *testing.T) {
 			require.Equal(t, byte(1), ret[31])
 			require.Equal(t, tt.leftoverExecution, gas.Execution)
 			require.Equal(t, tt.leftoverState, gas.State)
-			exists, err := vmenv.IntraBlockState().Exist(callee)
+			exists, err := vmenv.TransactionState().Exist(callee)
 			require.NoError(t, err)
 			require.True(t, exists)
 		})
@@ -411,29 +400,27 @@ func TestCallNewAccountSpillBefore63of64(t *testing.T) {
 
 func TestCreate2OntoExistingAccountSkipsNewAccountCharge(t *testing.T) {
 	t.Parallel()
-	tx, sd := testTemporalTxSD(t)
-	txNum, _, err := sd.SeekCommitment(t.Context(), tx)
-	require.NoError(t, err)
-	r, w := state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{})), state.NewWriter(sd.AsPutDel(tx), nil, txNum)
-	s := state.New(r)
-	defer s.Close()
 	initCode := program.New().Push(0).Push(400_000).Op(vm.MSTORE).Return(0, 0).Bytes()
 	salt := uint256.NewInt(0)
 	factoryAddress := common.HexToAddress("0xfac0")
 	factory := accounts.InternAddress(factoryAddress)
 	target := accounts.InternAddress(types.CreateAddress2(factoryAddress, salt.Bytes32(), accounts.InternCodeHash(crypto.Keccak256Hash(initCode))))
 	factoryCode := program.New().Create2(initCode, salt).Push(0).Op(vm.MSTORE).Return(0, 32).Bytes()
-	require.NoError(t, s.CreateAccount(factory, true))
-	require.NoError(t, s.SetCode(factory, factoryCode, tracing.CodeChangeUnspecified))
-	require.NoError(t, s.CreateAccount(target, false))
-	require.NoError(t, s.AddBalance(target, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
 	vmctx := evmtypes.BlockContext{
-		CanTransfer: func(evmtypes.IntraBlockState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
-		Transfer: func(evmtypes.IntraBlockState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+		CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
+		Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
 			return nil
 		},
 	}
-	_ = s.CommitBlock(vmctx.Rules(chain.AllProtocolChanges), w)
+	rules := vmctx.Rules(chain.AllProtocolChanges)
+
+	s := seedState(t, rules, func(seed *state.TransactionState) {
+		require.NoError(t, seed.CreateAccount(factory, true))
+		require.NoError(t, seed.SetCode(factory, factoryCode, tracing.CodeChangeUnspecified))
+		require.NoError(t, seed.CreateAccount(target, false))
+		require.NoError(t, seed.AddBalance(target, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
+	})
+	defer s.Close()
 	var enteredCreateGas, availableCreateGas uint64
 	hooks := &tracing.Hooks{
 		OnEnter: func(_ int, typ byte, _, _ accounts.Address, _ bool, _ []byte, gas uint64, _ uint256.Int, _ []byte) {
@@ -479,13 +466,6 @@ func TestCreate2OntoStorageOnlyAccountChargesNewAccountAndClearsStorage(t *testi
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			tx, sd := testTemporalTxSD(t)
-			txNum, _, err := sd.SeekCommitment(t.Context(), tx)
-			require.NoError(t, err)
-			r := state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
-			w := state.NewWriter(sd.AsPutDel(tx), nil, txNum)
-			s := state.New(r)
-			defer s.Close()
 
 			initCode := []byte{byte(vm.STOP)}
 			salt := uint256.NewInt(0)
@@ -493,23 +473,32 @@ func TestCreate2OntoStorageOnlyAccountChargesNewAccountAndClearsStorage(t *testi
 			factory := accounts.InternAddress(factoryAddress)
 			target := accounts.InternAddress(types.CreateAddress2(factoryAddress, salt.Bytes32(), accounts.InternCodeHash(crypto.Keccak256Hash(initCode))))
 			factoryCode := program.New().Create2(initCode, salt).Push(0).Op(vm.MSTORE).Return(0, 32).Bytes()
-			require.NoError(t, s.CreateAccount(factory, true))
-			require.NoError(t, s.SetCode(factory, factoryCode, tracing.CodeChangeUnspecified))
 			vmctx := evmtypes.BlockContext{
-				CanTransfer: func(evmtypes.IntraBlockState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
-				Transfer: func(evmtypes.IntraBlockState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+				CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
+				Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
 					return nil
 				},
 			}
-			require.NoError(t, s.CommitBlock(vmctx.Rules(chain.AllProtocolChanges), w))
-			require.NoError(t, s.CreateAccount(target, true))
-			require.NoError(t, s.SetState(target, accounts.ZeroKey, *uint256.NewInt(1)))
-			empty, err := s.Empty(target)
+			// Persist the storage-only target as committed pre-state without EIP-161
+			// empty-removal pruning it, so the CREATE2 under Amsterdam wipes it.
+			check := seedState(t, &chain.Rules{}, func(seed *state.TransactionState) {
+				require.NoError(t, seed.CreateAccount(factory, true))
+				require.NoError(t, seed.SetCode(factory, factoryCode, tracing.CodeChangeUnspecified))
+				require.NoError(t, seed.CreateAccount(target, true))
+				require.NoError(t, seed.SetState(target, accounts.ZeroKey, *uint256.NewInt(1)))
+			})
+			versionMap := check.VersionMap()
+			empty, err := check.Empty(target)
 			require.NoError(t, err)
 			require.True(t, empty)
-			stored, err := s.GetState(target, accounts.ZeroKey)
+			stored, err := check.GetState(target, accounts.ZeroKey)
 			require.NoError(t, err)
 			require.Equal(t, uint64(1), stored.Uint64())
+			check.Close()
+
+			s := state.NewWithVersionMap(state.NewVersionedStateReader(1, state.ReadSet{}, versionMap, state.NewNoopReader()), versionMap)
+			s.SetTxContext(0, 1)
+			defer s.Close()
 
 			createFrames := 0
 			hooks := &tracing.Hooks{
@@ -549,27 +538,25 @@ func TestCreateTraceOnEarlyFailure(t *testing.T) {
 			tt.name,
 			func(t *testing.T) {
 				t.Parallel()
-				tx, sd := testTemporalTxSD(t)
-				txNum, _, err := sd.SeekCommitment(t.Context(), tx)
-				require.NoError(t, err)
-				r, w := state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{})), state.NewWriter(sd.AsPutDel(tx), nil, txNum)
-				s := state.New(r)
-				defer s.Close()
 				initCode := program.New().Push(0).Return(0, 0).Bytes()
 				salt := uint256.NewInt(0)
 				factory := accounts.InternAddress(common.HexToAddress("0xfac0"))
 				factoryCode := program.New().Mstore(initCode, 0).Push(salt).Push(len(initCode)).Push(0).Push(1).Op(vm.CREATE2).Bytes()
-				require.NoError(t, s.CreateAccount(factory, true))
-				require.NoError(t, s.SetCode(factory, factoryCode, tracing.CodeChangeUnspecified))
 				vmctx := evmtypes.BlockContext{
-					CanTransfer: func(_ evmtypes.IntraBlockState, _ accounts.Address, value uint256.Int) (bool, error) {
+					CanTransfer: func(_ evmtypes.TransactionState, _ accounts.Address, value uint256.Int) (bool, error) {
 						return value.IsZero(), nil
 					},
-					Transfer: func(evmtypes.IntraBlockState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+					Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
 						return nil
 					},
 				}
-				_ = s.CommitBlock(vmctx.Rules(tt.config), w)
+				rules := vmctx.Rules(tt.config)
+
+				s := seedState(t, rules, func(seed *state.TransactionState) {
+					require.NoError(t, seed.CreateAccount(factory, true))
+					require.NoError(t, seed.SetCode(factory, factoryCode, tracing.CodeChangeUnspecified))
+				})
+				defer s.Close()
 				var enteredCreateGas, exitedCreateGasUsed, availableCreateGas uint64
 				var enteredCreateCount, exitedCreateCount int
 				hooks := &tracing.Hooks{
@@ -592,7 +579,7 @@ func TestCreateTraceOnEarlyFailure(t *testing.T) {
 					},
 				}
 				vmenv := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, tt.config, vm.Config{Tracer: hooks})
-				_, _, _, err = vmenv.Call(accounts.ZeroAddress, factory, nil, mdgas.MdGas{Execution: 500_000}, uint256.Int{}, false)
+				_, _, _, err := vmenv.Call(accounts.ZeroAddress, factory, nil, mdgas.MdGas{Execution: 500_000}, uint256.Int{}, false)
 				require.NoError(t, err)
 				require.NotZero(t, availableCreateGas)
 				if !tt.forwarded {
@@ -620,10 +607,10 @@ func TestCreatePropagatesAmsterdamPreparationError(t *testing.T) {
 	require.NoError(t, statedb.CreateAccount(factory, true))
 	require.NoError(t, statedb.SetCode(factory, factoryCode, tracing.CodeChangeUnspecified))
 	vmctx := evmtypes.BlockContext{
-		CanTransfer: func(evmtypes.IntraBlockState, accounts.Address, uint256.Int) (bool, error) {
+		CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) {
 			return false, backendErr
 		},
-		Transfer: func(evmtypes.IntraBlockState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+		Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
 			return nil
 		},
 	}
@@ -644,30 +631,26 @@ func TestNestedCreateCollisionSeesOnEnterState(t *testing.T) {
 		t.Run(
 			tt.name,
 			func(t *testing.T) {
-				tx, sd := testTemporalTxSD(t)
-				txNum, _, err := sd.SeekCommitment(t.Context(), tx)
-				require.NoError(t, err)
-				r, w := state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{})), state.NewWriter(sd.AsPutDel(tx), nil, txNum)
-				s := state.New(r)
-				defer s.Close()
 				initCode := program.New().Push(0xaa).Push(0).Op(vm.MSTORE8).Return(0, 1).Bytes()
-				replacementCreationCode := []byte{byte(vm.STOP)}
 				salt := uint256.NewInt(0)
 				factoryAddress := common.HexToAddress("0xfac0")
 				factory := accounts.InternAddress(factoryAddress)
 				target := accounts.InternAddress(types.CreateAddress2(factoryAddress, salt.Bytes32(), accounts.InternCodeHash(crypto.Keccak256Hash(initCode))))
 				factoryCode := program.New().Create2(initCode, salt).Push(0).Op(vm.MSTORE).Return(0, 32).Bytes()
-				require.NoError(t, s.CreateAccount(factory, true))
-				require.NoError(t, s.SetCode(factory, factoryCode, tracing.CodeChangeUnspecified))
 				vmctx := evmtypes.BlockContext{
-					CanTransfer: func(evmtypes.IntraBlockState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
-					Transfer: func(evmtypes.IntraBlockState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+					CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
+					Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
 						return nil
 					},
 				}
-				_ = s.CommitBlock(vmctx.Rules(tt.config), w)
-				var evmRef *vm.EVM
-				var overlayErr error
+				rules := vmctx.Rules(tt.config)
+
+				s := seedState(t, rules, func(seed *state.TransactionState) {
+					require.NoError(t, seed.CreateAccount(factory, true))
+					require.NoError(t, seed.SetCode(factory, factoryCode, tracing.CodeChangeUnspecified))
+				})
+				defer s.Close()
+				var mutationErr error
 				capturing := false
 				hooks := &tracing.Hooks{
 					OnEnter: func(_ int, typ byte, from, to accounts.Address, _ bool, _ []byte, _ uint64, value uint256.Int, _ []byte) {
@@ -675,18 +658,10 @@ func TestNestedCreateCollisionSeesOnEnterState(t *testing.T) {
 							return
 						}
 						capturing = true
-						_, _, _, _, overlayErr = evmRef.OverlayCreate(
-							from,
-							vm.NewCodeAndHash(replacementCreationCode),
-							mdgas.MdGas{Execution: 400_000},
-							value,
-							to,
-							vm.CREATE2,
-							true,
-						)
+						mutationErr = s.SetNonce(to, 1, tracing.NonceChangeUnspecified)
 					},
 				}
-				evmRef = vm.NewEVM(
+				evmRef := vm.NewEVM(
 					vmctx,
 					evmtypes.TxContext{},
 					s,
@@ -695,10 +670,10 @@ func TestNestedCreateCollisionSeesOnEnterState(t *testing.T) {
 				)
 				ret, _, _, err := evmRef.Call(accounts.ZeroAddress, factory, nil, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
 				require.NoError(t, err)
-				require.NoError(t, overlayErr)
+				require.NoError(t, mutationErr)
 				require.True(t, capturing)
 				require.Equal(t, common.Address{}, common.BytesToAddress(ret))
-				code, err := evmRef.IntraBlockState().GetCode(target)
+				code, err := evmRef.TransactionState().GetCode(target)
 				require.NoError(t, err)
 				require.Empty(t, code)
 			},
@@ -706,73 +681,79 @@ func TestNestedCreateCollisionSeesOnEnterState(t *testing.T) {
 	}
 }
 
-var createGasTests = []struct {
-	code    string
-	eip3860 bool
-	gasUsed uint64
-}{
-	// create(0, 0, 0xc000)
-	{"0x61C00060006000f0", false, 41225},
-	// create(0, 0, 0xc000)
-	{"0x61C00060006000f0", true, 44297},
-	// create2(0, 0, 0xc000, 0)
-	{"0x600061C00060006000f5", false, 50444},
-	// create2(0, 0, 0xc000, 0)
-	{"0x600061C00060006000f5", true, 53516},
-}
-
 func TestCreateGas(t *testing.T) {
 	t.Parallel()
-	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
-	tx, err := db.BeginTemporalRw(context.Background())
-	require.NoError(t, err)
-	defer tx.Rollback()
-
-	for i, tt := range createGasTests {
-		func() {
-			address := accounts.InternAddress(common.BytesToAddress([]byte("contract")))
-
-			domains, err := execctx.NewSharedDomains(context.Background(), tx, log.New())
-			require.NoError(t, err)
-			defer domains.Close()
-
-			stateReader := state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
-			stateWriter := state.NewWriter(domains.AsPutDel(tx), nil, 1)
-
-			s := state.New(stateReader)
-			defer s.Close()
-			require.NoError(t, s.CreateAccount(address, true))
-			require.NoError(t, s.SetCode(address, hexutil.MustDecode(tt.code), tracing.CodeChangeUnspecified))
-
-			vmctx := evmtypes.BlockContext{
-				CanTransfer: func(evmtypes.IntraBlockState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
-				Transfer: func(evmtypes.IntraBlockState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
-					return nil
-				},
-			}
-			//
-			// TODO revis BlockContext and add test for eip8037?
-			//
-			_ = s.CommitBlock(vmctx.Rules(chain.TestChainBerlinConfig), stateWriter)
-			config := vm.Config{}
-			if tt.eip3860 {
-				config.ExtraEips = []int{3860}
-			}
-
-			vmenv := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, chain.TestChainBerlinConfig, config)
-			startGas := mdgas.MdGas{
-				Execution: math.MaxUint64,
-			}
-			_, gas, _, err := vmenv.Call(accounts.ZeroAddress, address, nil, startGas, uint256.Int{}, false /* bailout */)
-			if err != nil {
-				t.Errorf("test %d execution failed: %v", i, err)
-			}
-			if gasUsed := startGas.Execution - gas.Execution; gasUsed != tt.gasUsed {
-				t.Errorf("test %d: gas used mismatch: have %v, want %v", i, gasUsed, tt.gasUsed)
-			}
-		}()
+	const gasLimit = uint64(math.MaxUint64)
+	eip3860 := []int{3860}
+	factory := accounts.InternAddress(common.HexToAddress("0xfac0"))
+	tests := []struct {
+		op        vm.OpCode
+		size      int
+		extraEips []int
+		gasUsed   uint64
+		wantErr   error
+	}{
+		{vm.CREATE, params.MaxInitCodeSize, nil, 41225, nil},
+		{vm.CREATE, params.MaxInitCodeSize, eip3860, 44297, nil},
+		{vm.CREATE, params.MaxInitCodeSize + 1, nil, 41234, nil},
+		{vm.CREATE, params.MaxInitCodeSize + 1, eip3860, gasLimit, vm.ErrMaxInitCodeSizeExceeded},
+		{vm.CREATE2, params.MaxInitCodeSize, nil, 50444, nil},
+		{vm.CREATE2, params.MaxInitCodeSize, eip3860, 53516, nil},
+		{vm.CREATE2, params.MaxInitCodeSize + 1, nil, 50459, nil},
+		{vm.CREATE2, params.MaxInitCodeSize + 1, eip3860, gasLimit, vm.ErrMaxInitCodeSizeExceeded},
 	}
-	tx.Rollback()
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%s/size=%d/extraEips=%v", tt.op, tt.size, tt.extraEips), func(t *testing.T) {
+			code := program.New()
+			if tt.op == vm.CREATE2 {
+				code.Push(0) // salt
+			}
+			code.Push(tt.size).Push(0).Push(0).Op(tt.op)
+			statedb := state.New(state.NewNoopReader())
+			defer statedb.Close()
+			require.NoError(t, statedb.SetCode(factory, code.Bytes(), tracing.CodeChangeUnspecified))
+
+			_, left, err := runtime.Call(factory, nil, &runtime.Config{
+				ChainConfig: chain.TestChainBerlinConfig,
+				EVMConfig:   vm.Config{ExtraEips: tt.extraEips},
+				GasLimit:    gasLimit,
+				State:       statedb,
+			})
+			require.ErrorIs(t, err, tt.wantErr)
+			require.Equal(t, tt.gasUsed, gasLimit-left.Execution)
+		})
+	}
+}
+
+// Amsterdam raises the initcode limit, and a CREATE within it charges state gas for the new account.
+func TestCreateInitCodeLimitAmsterdam(t *testing.T) {
+	t.Parallel()
+	factory := accounts.InternAddress(common.HexToAddress("0xfac0"))
+	create := func(t *testing.T, op vm.OpCode, size int) (mdgas.MdGas, error) {
+		code := program.New()
+		if op == vm.CREATE2 {
+			code.Push(0) // salt
+		}
+		code.Push(size).Push(0).Push(0).Op(op)
+		statedb := state.New(state.NewNoopReader())
+		defer statedb.Close()
+		require.NoError(t, statedb.SetCode(factory, code.Bytes(), tracing.CodeChangeUnspecified))
+		_, left, err := runtime.Call(factory, nil, &runtime.Config{
+			ChainConfig: chain.AllProtocolChanges,
+			GasLimit:    100_000_000,
+			State:       statedb,
+		})
+		return left, err
+	}
+	for _, op := range []vm.OpCode{vm.CREATE, vm.CREATE2} {
+		t.Run(op.String(), func(t *testing.T) {
+			created, err := create(t, op, params.MaxInitCodeSizeAmsterdam)
+			require.NoError(t, err)
+			refused, err := create(t, op, params.MaxInitCodeSizeAmsterdam+1)
+			require.ErrorIs(t, err, vm.ErrMaxInitCodeSizeExceeded)
+			require.Equal(t, uint64(params.StateGasNewAccount), refused.State-created.State)
+		})
+	}
 }
 
 // TestSystemCallZeroValueSkipsTransferChecks verifies that zero-value system
@@ -780,12 +761,7 @@ func TestCreateGas(t *testing.T) {
 func TestSystemCallZeroValueSkipsTransferChecks(t *testing.T) {
 	t.Parallel()
 
-	tx, sd := testTemporalTxSD(t)
-	txNum, _, err := sd.SeekCommitment(t.Context(), tx)
-	require.NoError(t, err)
-
-	r, w := state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{})), state.NewWriter(sd.AsPutDel(tx), nil, txNum)
-	s := state.New(r)
+	s := state.New(state.NewNoopReader())
 	defer s.Close()
 
 	address := accounts.InternAddress(common.BytesToAddress([]byte("callee")))
@@ -796,19 +772,17 @@ func TestSystemCallZeroValueSkipsTransferChecks(t *testing.T) {
 	transferErr := errors.New("transfer should not be called")
 
 	vmctx := evmtypes.BlockContext{
-		CanTransfer: func(evmtypes.IntraBlockState, accounts.Address, uint256.Int) (bool, error) {
+		CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) {
 			canTransferCalled = true
 			return false, canTransferErr
 		},
-		Transfer: func(evmtypes.IntraBlockState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+		Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
 			transferCalled = true
 			return transferErr
 		},
 	}
-	_ = s.CommitBlock(vmctx.Rules(chain.TestChainBerlinConfig), w)
-
 	vmenv := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, chain.TestChainBerlinConfig, vm.Config{})
-	_, _, _, err = vmenv.Call(params.SystemAddress, address, nil, mdgas.MdGas{Execution: math.MaxUint64}, uint256.Int{}, false /* bailout */)
+	_, _, _, err := vmenv.Call(params.SystemAddress, address, nil, mdgas.MdGas{Execution: math.MaxUint64}, uint256.Int{}, false /* bailout */)
 	require.NoError(t, err)
 	require.False(t, canTransferCalled, "CanTransfer should be skipped for zero-value system calls")
 	require.False(t, transferCalled, "Transfer should be skipped for zero-value system calls")

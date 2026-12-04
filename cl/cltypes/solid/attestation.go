@@ -35,8 +35,13 @@ import (
 const (
 	maxValidatorsPerCommittee  = 2048
 	aggregationBitsSizeDeneb   = maxValidatorsPerCommittee
-	aggregationBitsSizeElectra = 64 * maxValidatorsPerCommittee // mainnet MAX_COMMITTEES_PER_SLOT * MAX_VALIDATORS_PER_COMMITTEE
+	aggregationBitsSizeElectra = clparams.MaxSupportedCommitteesPerSlot * maxValidatorsPerCommittee
+	committeeBitsBytesElectra  = (clparams.MaxSupportedCommitteesPerSlot + 7) / 8
 )
+
+var errCommitteeBitsTooWide = errors.New("committee bits wider than the mainnet preset")
+
+var errIncompleteAttestationJSON = errors.New("attestation is missing aggregation bits or data")
 
 // Attestation type represents a statement or confirmation of some occurrence or phenomenon.
 type Attestation struct {
@@ -151,8 +156,9 @@ func (a *Attestation) decodeSSZWithConfig(buf []byte, version int, cfg *clparams
 	a.version = clversion
 	if clversion.AfterOrEqual(clparams.ElectraVersion) {
 		// The CommitteeBits size depends on MAX_COMMITTEES_PER_SLOT which differs between
-		// mainnet (64) and the minimal preset (4). Instead of hardcoding 64, infer the
-		// CommitteeBits byte count from the SSZ offset table.
+		// mainnet (64) and the minimal preset (4). Without a config, infer the CommitteeBits
+		// byte count from the SSZ offset table, bounded by the mainnet width so a corrupt
+		// offset cannot size the allocation.
 		// Layout: [4-byte offset][AttestationData][Signature][CommitteeBits][AggregationBits]
 		const electraFixedHeaderSize = 4 + AttestationDataSize + length.Bytes96
 		if len(buf) < electraFixedHeaderSize+1 {
@@ -174,6 +180,8 @@ func (a *Attestation) decodeSSZWithConfig(buf []byte, version int, cfg *clparams
 			if committeeBitsBytes != expectedBytes {
 				return fmt.Errorf("invalid committee bits byte length: %d != %d", committeeBitsBytes, expectedBytes)
 			}
+		} else if committeeBitsBytes > committeeBitsBytesElectra {
+			return errCommitteeBitsTooWide
 		}
 		aggrBitsLimit := aggregationBitsSizeElectra
 		if cfg != nil && cfg.MaxCommitteesPerSlot > 0 {
@@ -248,35 +256,32 @@ func (a *Attestation) UnmarshalJSON(data []byte) error {
 	}
 
 	// For Electra, the committee bits are present in the JSON
-	if bytes.Contains(data, []byte("committee_bits")) {
+	withCommitteeBits := bytes.Contains(data, []byte("committee_bits"))
+	var temp tempAttestation
+	if withCommitteeBits {
 		// Electra case — preserve existing limit if SetBeaconConfig was called
 		aggrBitsLimit := aggregationBitsSizeElectra
 		if a.AggregationBits != nil && a.AggregationBits.Cap() > 0 {
 			aggrBitsLimit = a.AggregationBits.Cap()
 		}
-		var temp tempAttestation
 		temp.AggregationBits = NewBitList(0, aggrBitsLimit)
 		temp.CommitteeBits = &BitVector{} // UnmarshalJSON self-sizes from the hex bytes
-		if err := json.Unmarshal(data, &temp); err != nil {
-			return err
-		}
-		a.AggregationBits = temp.AggregationBits
-		a.Data = temp.Data
-		a.Signature = temp.Signature
-		a.CommitteeBits = temp.CommitteeBits
-		return nil
+	} else {
+		// Deneb case
+		temp.AggregationBits = NewBitList(0, aggregationBitsSizeDeneb)
 	}
-
-	// Deneb case
-	var temp tempAttestation
-	temp.AggregationBits = NewBitList(0, aggregationBitsSizeDeneb)
 	if err := json.Unmarshal(data, &temp); err != nil {
 		return err
 	}
-	// Copy the temporary struct into the actual struct
+	if temp.AggregationBits == nil || temp.AggregationBits.Length() == 0 || temp.Data == nil {
+		return errIncompleteAttestationJSON
+	}
 	a.AggregationBits = temp.AggregationBits
 	a.Data = temp.Data
 	a.Signature = temp.Signature
+	if withCommitteeBits {
+		a.CommitteeBits = temp.CommitteeBits
+	}
 	return nil
 }
 

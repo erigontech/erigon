@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
 )
 
@@ -39,7 +40,7 @@ func writeRefsToml(t *testing.T, dirs datadir.Dirs, refs bool) {
 	t.Helper()
 	content := fmt.Appendf(nil, "step_size = %d\nsteps_in_frozen_file = %d\nreferences_in_commitment_branches = %v\n",
 		config3.DefaultStepSize, config3.DefaultStepsInFrozenFile, refs)
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, ERIGONDB_SETTINGS_FILE), content, 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, ERIGONDB_SETTINGS_FILE), content, 0o644))
 }
 
 func openTestAggForRefs(t *testing.T, dirs datadir.Dirs, settings *ErigonDBSettings) *Aggregator {
@@ -99,11 +100,12 @@ func TestOpenAppliesCommitmentRefsFlagTrue(t *testing.T) {
 // a toml without the field inherits the compiled default; a downloaded plain set
 // (references=false) writes v2.2 plain files.
 func TestResolvedRefsFlagBindsCommitmentWriteVersion(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	t.Run("absent field inherits the compiled default", func(t *testing.T) {
 		dirs := datadir.New(t.TempDir())
 		content := fmt.Appendf(nil, "step_size = %d\nsteps_in_frozen_file = %d\n",
 			config3.DefaultStepSize, config3.DefaultStepsInFrozenFile)
-		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, ERIGONDB_SETTINGS_FILE), content, 0644))
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, ERIGONDB_SETTINGS_FILE), content, 0o644))
 
 		settings, err := ResolveErigonDBSettings(dirs, log.New(), false)
 		require.NoError(t, err)

@@ -12,7 +12,6 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	peerdasutils "github.com/erigontech/erigon/cl/das/utils"
 	"github.com/erigontech/erigon/cl/lifecycle"
-	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
@@ -24,6 +23,10 @@ import (
 )
 
 var ErrNoGoodPeer = errors.New("no good peer found")
+
+// columnPeerCooldown is how long the peer selection skips a peer after it answered a column
+// request with no sidecars.
+const columnPeerCooldown = 2 * time.Second
 
 var (
 	peersCandidateRefreshInterval = time.Second * 15
@@ -41,11 +44,11 @@ type columnDataPeers struct {
 	beaconConfig  *clparams.BeaconChainConfig
 	ethClock      eth_clock.EthereumClock
 	peerMetaCache *lru.CacheWithTTL[peerDataKey, *peerData]
-	beaconState   *state.CachingBeaconState
 
-	peersMutex sync.RWMutex
-	peersQueue []peerData
-	peersIndex int
+	peersMutex   sync.RWMutex
+	peersQueue   []peerData
+	peersIndex   int
+	coolingUntil map[string]time.Time
 
 	bundle *lifecycle.Bundle
 }
@@ -55,7 +58,6 @@ func newColumnPeers(
 	sentinel sentinelproto.SentinelClient,
 	beaconConfig *clparams.BeaconChainConfig,
 	ethClock eth_clock.EthereumClock,
-	beaconState *state.CachingBeaconState,
 ) *columnDataPeers {
 	bundle := lifecycle.NewBundle()
 	bundle.Start(ctx)
@@ -64,7 +66,6 @@ func newColumnPeers(
 		beaconConfig:  beaconConfig,
 		ethClock:      ethClock,
 		peerMetaCache: lru.NewWithTTL[peerDataKey, *peerData]("colum-peer-cache", 512, 5*time.Minute),
-		beaconState:   beaconState,
 		peersQueue:    []peerData{},
 		peersIndex:    0,
 		bundle:        bundle,
@@ -109,15 +110,10 @@ func (c *columnDataPeers) refreshPeers(ctx context.Context) {
 			}
 
 			// request metadata
-			metadata := &cltypes.Metadata{}
-			// Prefer v3 but accept v2 for peers that haven't upgraded yet.
-			metadataTopic := communication.MetadataProtocolV3 + "," + communication.MetadataProtocolV2
-			if err := c.simpleReuqest(ctx, pid, metadataTopic, metadata, []byte{}); err != nil {
+			// Only MetaData v3 carries the custody group count.
+			metadata := &cltypes.Metadata{Syncnets: new([1]byte), CustodyGroupCount: new(uint64)}
+			if err := c.simpleReuqest(ctx, pid, communication.MetadataProtocolV3, metadata, []byte{}); err != nil {
 				log.Debug("[peerSelector] failed to request peer metadata", "peer", pid, "err", err)
-				continue
-			}
-			if metadata.CustodyGroupCount == nil {
-				log.Debug("[peerSelector] empty cgc", "peer", pid)
 				continue
 			}
 			var custodyIndices map[cltypes.CustodyIndex]bool
@@ -142,6 +138,11 @@ func (c *columnDataPeers) refreshPeers(ctx context.Context) {
 		c.peersMutex.Lock()
 		c.peersQueue = newPeers
 		c.peersIndex = 0
+		for pid, until := range c.coolingUntil {
+			if !time.Now().Before(until) {
+				delete(c.coolingUntil, pid)
+			}
+		}
 		c.peersMutex.Unlock()
 		//custodies := []uint64{}
 		//for _, peer := range newPeers {
@@ -175,22 +176,25 @@ func (c *columnDataPeers) simpleReuqest(ctx context.Context, pid string, topic s
 		return err
 	}
 	rawData := resp.GetData()
-	if err := ssz_snappy.DecodeAndReadNoForkDigest(bytes.NewReader(rawData), respContainer, clparams.FuluVersion); err != nil {
+	if err := ssz_snappy.DecodeAndReadNoForkDigestExact(bytes.NewReader(rawData), respContainer, clparams.FuluVersion, uint64(respContainer.EncodingSizeSSZ())); err != nil {
 		return err
 	}
 	return nil
 }
 
 func (c *columnDataPeers) pickPeerRoundRobin(
-	ctx context.Context,
 	req *solid.ListSSZ[*cltypes.DataColumnsByRootIdentifier],
-) (*solid.ListSSZ[*cltypes.DataColumnsByRootIdentifier], string, uint64, error) {
+) (*solid.ListSSZ[*cltypes.DataColumnsByRootIdentifier], string, error) {
 	c.peersMutex.Lock()
 	defer c.peersMutex.Unlock()
 
+	now := time.Now()
 	for range len(c.peersQueue) {
 		c.peersIndex = (c.peersIndex + 1) % len(c.peersQueue)
 		peer := c.peersQueue[c.peersIndex]
+		if now.Before(c.coolingUntil[peer.pid]) {
+			continue
+		}
 		// matching
 		newReq := solid.NewDynamicListSSZ[*cltypes.DataColumnsByRootIdentifier](req.Len())
 		req.Range(func(_ int, item *cltypes.DataColumnsByRootIdentifier, length int) bool {
@@ -220,9 +224,18 @@ func (c *columnDataPeers) pickPeerRoundRobin(
 			// no matching columns
 			continue
 		}
-		return newReq, peer.pid, uint64(len(peer.mask)), nil
+		return newReq, peer.pid, nil
 	}
 
 	log.Trace("no good peer found", "peerCount", len(c.peersQueue))
-	return nil, "", 0, ErrNoGoodPeer
+	return nil, "", ErrNoGoodPeer
+}
+
+func (c *columnDataPeers) coolDown(pid string) {
+	c.peersMutex.Lock()
+	defer c.peersMutex.Unlock()
+	if c.coolingUntil == nil {
+		c.coolingUntil = make(map[string]time.Time)
+	}
+	c.coolingUntil[pid] = time.Now().Add(columnPeerCooldown)
 }

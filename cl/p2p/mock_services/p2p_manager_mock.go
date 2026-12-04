@@ -11,11 +11,13 @@ package mock_services
 
 import (
 	reflect "reflect"
+	time "time"
 
 	discover "github.com/erigontech/erigon/p2p/discover"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	host "github.com/libp2p/go-libp2p/core/host"
 	metrics "github.com/libp2p/go-libp2p/core/metrics"
+	peer "github.com/libp2p/go-libp2p/core/peer"
 	gomock "go.uber.org/mock/gomock"
 )
 
@@ -57,6 +59,20 @@ func (mr *MockP2PManagerMockRecorder) BandwidthCounter() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BandwidthCounter", reflect.TypeOf((*MockP2PManager)(nil).BandwidthCounter))
 }
 
+// ConsumeDuplicateLoss mocks base method.
+func (m *MockP2PManager) ConsumeDuplicateLoss(pid peer.ID) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ConsumeDuplicateLoss", pid)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// ConsumeDuplicateLoss indicates an expected call of ConsumeDuplicateLoss.
+func (mr *MockP2PManagerMockRecorder) ConsumeDuplicateLoss(pid any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ConsumeDuplicateLoss", reflect.TypeOf((*MockP2PManager)(nil).ConsumeDuplicateLoss), pid)
+}
+
 // Host mocks base method.
 func (m *MockP2PManager) Host() host.Host {
 	m.ctrl.T.Helper()
@@ -69,6 +85,33 @@ func (m *MockP2PManager) Host() host.Host {
 func (mr *MockP2PManagerMockRecorder) Host() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Host", reflect.TypeOf((*MockP2PManager)(nil).Host))
+}
+
+// MarkPeerUseful mocks base method.
+func (m *MockP2PManager) MarkPeerUseful(pid peer.ID) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "MarkPeerUseful", pid)
+}
+
+// MarkPeerUseful indicates an expected call of MarkPeerUseful.
+func (mr *MockP2PManagerMockRecorder) MarkPeerUseful(pid any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkPeerUseful", reflect.TypeOf((*MockP2PManager)(nil).MarkPeerUseful), pid)
+}
+
+// PeerLastUseful mocks base method.
+func (m *MockP2PManager) PeerLastUseful(pid peer.ID) (time.Time, bool) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PeerLastUseful", pid)
+	ret0, _ := ret[0].(time.Time)
+	ret1, _ := ret[1].(bool)
+	return ret0, ret1
+}
+
+// PeerLastUseful indicates an expected call of PeerLastUseful.
+func (mr *MockP2PManagerMockRecorder) PeerLastUseful(pid any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PeerLastUseful", reflect.TypeOf((*MockP2PManager)(nil).PeerLastUseful), pid)
 }
 
 // Pubsub mocks base method.
@@ -85,6 +128,30 @@ func (mr *MockP2PManagerMockRecorder) Pubsub() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Pubsub", reflect.TypeOf((*MockP2PManager)(nil).Pubsub))
 }
 
+// SetDialPolicy mocks base method.
+func (m *MockP2PManager) SetDialPolicy(arg0 func(peer.ID) bool) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetDialPolicy", arg0)
+}
+
+// SetDialPolicy indicates an expected call of SetDialPolicy.
+func (mr *MockP2PManagerMockRecorder) SetDialPolicy(arg0 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetDialPolicy", reflect.TypeOf((*MockP2PManager)(nil).SetDialPolicy), arg0)
+}
+
+// SetENRAttSubnets mocks base method.
+func (m *MockP2PManager) SetENRAttSubnets(subnets []uint64) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetENRAttSubnets", subnets)
+}
+
+// SetENRAttSubnets indicates an expected call of SetENRAttSubnets.
+func (mr *MockP2PManagerMockRecorder) SetENRAttSubnets(subnets any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetENRAttSubnets", reflect.TypeOf((*MockP2PManager)(nil).SetENRAttSubnets), subnets)
+}
+
 // UDPv5Listener mocks base method.
 func (m *MockP2PManager) UDPv5Listener() *discover.UDPv5 {
 	m.ctrl.T.Helper()
@@ -97,18 +164,6 @@ func (m *MockP2PManager) UDPv5Listener() *discover.UDPv5 {
 func (mr *MockP2PManagerMockRecorder) UDPv5Listener() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UDPv5Listener", reflect.TypeOf((*MockP2PManager)(nil).UDPv5Listener))
-}
-
-// UpdateENRAttSubnets mocks base method.
-func (m *MockP2PManager) UpdateENRAttSubnets(subnetIndex int, on bool) {
-	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "UpdateENRAttSubnets", subnetIndex, on)
-}
-
-// UpdateENRAttSubnets indicates an expected call of UpdateENRAttSubnets.
-func (mr *MockP2PManagerMockRecorder) UpdateENRAttSubnets(subnetIndex, on any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateENRAttSubnets", reflect.TypeOf((*MockP2PManager)(nil).UpdateENRAttSubnets), subnetIndex, on)
 }
 
 // UpdateENRSyncNets mocks base method.

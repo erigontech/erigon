@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/execution/commitment"
+	v2 "github.com/erigontech/erigon/execution/commitment/v2"
 )
 
 // RecomputeAtTxNumWithoutSD computes the patricia trie root + encoded
@@ -193,7 +194,7 @@ func recomputeAtTxNumWithoutSDInternal(
 	}()
 
 	trieCtx := NewTrieContextWithBranchCollector(stateReader, stepSize, branches)
-	trie := commitment.NewHexPatriciaHashed(length.Addr, trieCtx, commitment.DefaultTrieConfig())
+	trie := v2.NewHexPatriciaHashed(length.Addr, trieCtx, commitment.DefaultTrieConfig())
 	defer trie.Release()
 
 	updates := commitment.NewUpdates(commitment.ModeDirect, tmpDir, commitment.KeyToHexNibbleHash)

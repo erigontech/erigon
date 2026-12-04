@@ -429,6 +429,7 @@ func checkBucketContent(t *testing.T, tab *Table, nodes []*enode.Node) {
 
 	b := tab.bucket(nodes[0].ID())
 	if reflect.DeepEqual(unwrapNodes(b.entries), nodes) {
+		checkIPLimitInvariant(t, tab)
 		return
 	}
 	t.Log("wrong bucket content. have nodes:")

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/c2h5oh/datasize"
@@ -88,6 +89,32 @@ type ExecuteBlockCfg struct {
 	// the ephemeral single-block replay harness sets it directly since the env is
 	// read only at package init.
 	discardCommitment bool
+
+	// balSink, when set, receives the BAL derived from each executed block's
+	// VersionedIO (see ProcessBAL). Test-only seam: lets the block-replay
+	// harness capture the derived BAL for a block whose header carries no BAL
+	// hash (pre-Amsterdam), so the harness can own the pre-seed==post-output
+	// reference instead of the header.
+	balSink func(blockNum uint64, bal types.BlockAccessList)
+
+	// workers keeps the idle exec workers between calls; see ShareWorkers.
+	workers *atomic.Pointer[[]*exec.WorkerContext]
+}
+
+// SetBALSink registers a callback receiving each executed block's derived BAL.
+// Test-only.
+func (cfg *ExecuteBlockCfg) SetBALSink(sink func(blockNum uint64, bal types.BlockAccessList)) {
+	cfg.balSink = sink
+}
+
+// ShareWorkers makes cfg keep its idle exec workers in c; nil keeps cfg's own. A worker
+// keeps the db, block reader, engine, chain config, genesis, dirs and logger it was
+// built with, so configs that share c must have the same ones.
+func (cfg ExecuteBlockCfg) ShareWorkers(c *atomic.Pointer[[]*exec.WorkerContext]) ExecuteBlockCfg {
+	if c != nil {
+		cfg.workers = c
+	}
+	return cfg
 }
 
 func StageExecuteBlocksCfg(
@@ -130,6 +157,7 @@ func StageExecuteBlocksCfg(
 		experimentalBAL:   experimentalBAL,
 		readAheader:       readAheader,
 		discardCommitment: dbg.DiscardCommitment(),
+		workers:           new(atomic.Pointer[[]*exec.WorkerContext]),
 	}
 }
 
@@ -155,34 +183,27 @@ func (cfg ExecuteBlockCfg) WithAuthor(author accounts.Address) ExecuteBlockCfg {
 
 var ErrTooDeepUnwind = errors.New("too deep unwind")
 
-// findExecutedDiffsetAtHeight returns the diffset of the block executed at currentBlock.
-// When no canonical hash is recorded at that height (e.g. the block is no longer canonical
-// after a reorg) it falls back to the stored header.
-func findExecutedDiffsetAtHeight(ctx context.Context, rwTx kv.TemporalRwTx, br dbservices.FullBlockReader, doms *execctx.SharedDomains, currentBlock uint64) (diffSet [kv.DomainLen][]kv.DomainEntryDiff, executedHash common.Hash, found bool, err error) {
-	executedHash, ok, err := br.CanonicalHash(ctx, rwTx, currentBlock)
+// topDiffsetHash returns the canonical hash at blockNum, or else the only hash with a
+// diffset there.
+func topDiffsetHash(ctx context.Context, rwTx kv.TemporalRwTx, br dbservices.FullBlockReader, doms *execctx.SharedDomains, blockNum uint64) (common.Hash, error) {
+	canonical, ok, err := br.CanonicalHash(ctx, rwTx, blockNum)
 	if err != nil {
-		return diffSet, common.Hash{}, false, err
+		return common.Hash{}, err
 	}
-	if !ok {
-		// we may have executed blocks which are not in the canonical chain
-		nonCanonicalHeaders, err := rawdb.ReadHeadersByNumber(rwTx, currentBlock)
-		if err != nil {
-			return diffSet, common.Hash{}, false, err
-		}
-		switch {
-		case len(nonCanonicalHeaders) == 0:
-			return diffSet, common.Hash{}, false, fmt.Errorf("can't find diffsets for: %d", currentBlock)
-		case len(nonCanonicalHeaders) == 1:
-			executedHash = nonCanonicalHeaders[0].Hash()
-		default:
-			return diffSet, common.Hash{}, false, fmt.Errorf("diffsets ambiguous for: %d, have %d headers", currentBlock, len(nonCanonicalHeaders))
-		}
+	if ok {
+		return canonical, nil
 	}
-	diffSet, found, err = doms.GetDiffset(rwTx, executedHash, currentBlock)
+	hashes, err := doms.DiffsetHashes(rwTx, blockNum)
 	if err != nil {
-		return diffSet, common.Hash{}, false, err
+		return common.Hash{}, err
 	}
-	return diffSet, executedHash, found, nil
+	switch len(hashes) {
+	case 0:
+		return common.Hash{}, fmt.Errorf("no canonical hash and no diffset at block %d", blockNum)
+	case 1:
+		return hashes[0], nil
+	}
+	return common.Hash{}, fmt.Errorf("diffsets ambiguous for: %d, %d blocks have a diffset and none is canonical", blockNum, len(hashes))
 }
 
 func unwindExec3(u *UnwindState, s *StageState, doms *execctx.SharedDomains, rwTx kv.TemporalRwTx, ctx context.Context, cfg ExecuteBlockCfg, accumulator *shards.Accumulator, logger log.Logger) (err error) {
@@ -193,23 +214,29 @@ func unwindExec3(u *UnwindState, s *StageState, doms *execctx.SharedDomains, rwT
 	defer mxState3Unwind.ObserveDuration(t)
 
 	var changeSet *[kv.DomainLen][]kv.DomainEntryDiff
-	// collect and merge diffsets of blocks [dropStateFromBlockNum, u.CurrentBlockNumber]
+	// Each executed block in the range needs a changeset, even if it is empty.
+	// Skipping a missing record could leave state changes from an unwound block.
+	executedHash, err := topDiffsetHash(ctx, rwTx, br, doms, u.CurrentBlockNumber)
+	if err != nil {
+		return err
+	}
 	for currentBlock := u.CurrentBlockNumber; currentBlock >= dropStateFromBlockNum; currentBlock-- {
-		currentKeys, executedHash, found, err := findExecutedDiffsetAtHeight(ctx, rwTx, br, doms, currentBlock)
+		if currentBlock < u.CurrentBlockNumber {
+			unwound, err := br.Header(ctx, rwTx, executedHash, currentBlock+1)
+			if err != nil {
+				return err
+			}
+			if unwound == nil {
+				return fmt.Errorf("missing header of executed block %d (%s)", currentBlock+1, executedHash)
+			}
+			executedHash = unwound.ParentHash
+		}
+		currentKeys, found, err := doms.GetDiffset(rwTx, executedHash, currentBlock)
 		if err != nil {
 			return err
 		}
 		if !found {
-			if changeSet == nil {
-				// this handles the edge case where we're traversing backwards from
-				// the current block and we've not found the first diff yet it just
-				// means the current block(s) has not been processed yet so has no
-				// state.  This can only happen at the start of the traversal once
-				// one processed block has been found there should be diffsets for
-				// all previous blocks
-				continue
-			}
-			return fmt.Errorf("domains.GetDiffset(%d, %s): not found", currentBlock, executedHash)
+			return fmt.Errorf("missing diffset for executed block %d (%s)", currentBlock, executedHash)
 		}
 		if changeSet == nil {
 			changeSet = &currentKeys
@@ -224,7 +251,7 @@ func unwindExec3(u *UnwindState, s *StageState, doms *execctx.SharedDomains, rwT
 	if err != nil {
 		return err
 	}
-	if err := stateChangesStreamAtUnwind(ctx, rwTx, u.UnwindPoint, dropFromTxNum, accumulator, changeSet, logger); err != nil {
+	if err := stateChangesStreamAtUnwind(ctx, doms.AsSnapshotGetter(rwTx), u.UnwindPoint, dropFromTxNum, accumulator, changeSet, logger); err != nil {
 		return fmt.Errorf("stateChangesStreamAtUnwind(%d->%d): %w, took %s", s.BlockNumber, u.UnwindPoint, err, time.Since(t))
 	}
 	if err := rawdb.DeleteNewerEpochs(rwTx, dropStateFromBlockNum); err != nil {
@@ -237,38 +264,43 @@ var mxState3Unwind = metrics.GetOrCreateSummary("state3_unwind")
 
 // stateChangesStreamAtUnwind sending state changes to `accumulator`
 func stateChangesStreamAtUnwind(ctx context.Context,
-	tx kv.TemporalRwTx,
+	state kv.TemporalGetter,
 	blockUnwindTo, txUnwindTo uint64,
 	accumulator *shards.Accumulator,
 	changeset *[kv.DomainLen][]kv.DomainEntryDiff, logger log.Logger,
 ) error {
 	var currentInc uint64
+	codeChanged := make(map[common.Address]struct{})
 
-	// TODO: why we don't call accumulator.ChangeCode???
-	handle := func(k, v []byte, table etl.CurrentTableReader, next etl.LoadNextFunc) error {
-		// TODO: This is broken - becuase it does not handle the way value changes
-		// for previous steps are represented - they will pass nil values here
-		// which will look like a delete (12/11/25 - I've not fixed this as it has
-		// been here for a while and I'm not sure what if anything receives these
-		// changes at what it does with them)
+	handle := func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error {
 		if len(k) == length.Addr {
+			if accumulator == nil {
+				return nil
+			}
+			// Diffs carry values from individual database steps, not necessarily the
+			// unwind target. Read the restored account and code, including the uncommitted unwind.
+			var err error
+			v, _, err = state.GetLatest(kv.AccountsDomain, k, kv.GetLatestOptions{})
+			if err != nil {
+				return err
+			}
+			address := common.Address(k)
 			if len(v) > 0 {
 				var account accounts.Account
 				if err := accounts.DeserialiseV3(&account, v); err != nil {
 					return fmt.Errorf("%w, %x", err, v)
 				}
-				var address common.Address
-				copy(address[:], k)
 				newV := accounts.SerialiseV3(&account)
-				if accumulator != nil {
-					accumulator.ChangeAccount(address, account.Incarnation, newV)
+				accumulator.ChangeAccount(address, account.Incarnation, newV)
+				if _, changed := codeChanged[address]; changed {
+					code, _, err := state.GetLatest(kv.CodeDomain, k, kv.GetLatestOptions{})
+					if err != nil {
+						return err
+					}
+					accumulator.ChangeCode(address, account.Incarnation, bytes.Clone(code))
 				}
 			} else {
-				var address common.Address
-				copy(address[:], k)
-				if accumulator != nil {
-					accumulator.DeleteAccount(address)
-				}
+				accumulator.DeleteAccount(address)
 			}
 			return nil
 		}
@@ -295,20 +327,31 @@ func stateChangesStreamAtUnwind(ctx context.Context,
 	stateChanges.SortAndFlushInBackground(true)
 
 	if changeset != nil {
+		if accumulator != nil {
+			for _, entry := range changeset[kv.CodeDomain] {
+				address := common.Address([]byte(entry.Key)[:length.Addr])
+				if _, seen := codeChanged[address]; seen {
+					continue
+				}
+				codeChanged[address] = struct{}{}
+				if err := stateChanges.Collect(address[:], nil); err != nil {
+					return err
+				}
+			}
+		}
 		accountDiffs := changeset[kv.AccountsDomain]
 		for _, entry := range accountDiffs {
 			if dbg.TraceUnwinds && dbg.TraceDomain(uint16(kv.AccountsDomain)) {
 				address := entry.Key[:len(entry.Key)-8]
 				keyStep := ^binary.BigEndian.Uint64([]byte(entry.Key[len(entry.Key)-8:]))
-				switch {
-				case len(entry.Value) > 0:
+				if len(entry.Value) > 0 { //nolint:gocritic
 					var account accounts.Account
 					if err := accounts.DeserialiseV3(&account, entry.Value); err == nil {
 						fmt.Printf("unwind (Block:%d,Tx:%d): acc %x: {Balance: %d, Nonce: %d, Inc: %d, CodeHash: %x}, step: %d\n", blockUnwindTo, txUnwindTo, address, &account.Balance, account.Nonce, account.Incarnation, account.CodeHash, keyStep)
 					}
-				case entry.Value == nil:
+				} else if entry.Value == nil {
 					fmt.Printf("unwind (Block:%d,Tx:%d): acc %x: [different step], step: %d\n", blockUnwindTo, txUnwindTo, address, keyStep)
-				default:
+				} else {
 					fmt.Printf("unwind (Block:%d,Tx:%d): del acc: %x, step: %d\n", blockUnwindTo, txUnwindTo, address, keyStep)
 				}
 			}
@@ -339,7 +382,7 @@ func stateChangesStreamAtUnwind(ctx context.Context,
 			}
 		}
 
-		if err := stateChanges.Load(tx, "", handle, etl.TransformArgs{Quit: ctx.Done()}); err != nil {
+		if err := stateChanges.Load(nil, "", handle, etl.TransformArgs{Quit: ctx.Done()}); err != nil {
 			return err
 		}
 
@@ -404,7 +447,6 @@ func SpawnExecuteBlocksStage(s *StageState, u Unwinder, doms *execctx.SharedDoma
 	if to < s.BlockNumber {
 		return nil
 	}
-
 	// Stage coordination hoisted out of the exec core: resolve the start point
 	// and exec window from committed domains + the txNum index before handing a
 	// resolved execRange to ExecV3.
@@ -451,15 +493,12 @@ func SpawnExecuteBlocksStage(s *StageState, u Unwinder, doms *execctx.SharedDoma
 		maxBlockNum:              to,
 	}
 
-	if !(dbg.Exec3Parallel || cfg.experimentalBAL) {
-		return execV3Serial(ctx, s, u, cfg, doms, rwTx, rng, logger)
-	}
+	out, execErr := ExecV3(ctx, cfg, doms, rwTx, s.SyncMode(), s.CurrentSyncCycle.IsInitialCycle, s.LogPrefix(), rng, nil, logger)
 
-	out, execErr := execV3(ctx, cfg, doms, rwTx, s.SyncMode(), s.CurrentSyncCycle.IsInitialCycle, s.LogPrefix(), rng, nil, logger)
-
-	// Write stage progress to the SharedDomains overlay when present; otherwise
-	// use the caller-owned stage transaction, which parallel execution preserves.
-	if execErr == nil && out.verdict == nil && out.applyTx != nil {
+	// Stage progress: target the SharedDomains overlay (not replaced during exec)
+	// when present, else the live post-exec applyTx (parallel exec may have rolled
+	// the passed-in rwTx via Flush/CommitAndBegin).
+	if savesExecProgress(execErr, out) && out.applyTx != nil {
 		if overlay := doms.BlockOverlay(); overlay != nil {
 			if err := s.Update(overlay, out.lastCommittedBlockNum); err != nil {
 				return err
@@ -472,7 +511,21 @@ func SpawnExecuteBlocksStage(s *StageState, u Unwinder, doms *execctx.SharedDoma
 	return renderExecOutcome(execErr, out, cfg, s, u, logger)
 }
 
-// renderExecOutcome maps executor outcomes to the stage's error and unwind contract.
+// savesExecProgress reports whether a parallel-exec outcome may advance stage
+// progress: a clean or purely-exhausted batch. An operational failure (execErr) or
+// an invalid-block verdict (out.verdict) must not — progress would move past an
+// unexecuted or bad block.
+func savesExecProgress(execErr error, out execV3Outcome) bool {
+	return execErr == nil && out.verdict == nil
+}
+
+// renderExecOutcome converts the parallel executor's typed outcome back to the
+// stage's error contracts. Precedence is fixed by the order of the checks: an
+// operational failure (execErr) outranks a verdict, which outranks a resumable
+// boundary. A non-initial-cycle wrong trie root binary-searches the bad-block
+// unwind from the implicated block; any other verdict propagates for the caller to
+// unwind. Under badBlockHalt (in-memory fork validation), or on the initial cycle,
+// it unwinds nothing and returns the verdict unchanged.
 func renderExecOutcome(execErr error, out execV3Outcome, cfg ExecuteBlockCfg, s *StageState, u Unwinder, logger log.Logger) error {
 	if execErr != nil {
 		return execErr
@@ -480,16 +533,17 @@ func renderExecOutcome(execErr error, out execV3Outcome, cfg ExecuteBlockCfg, s 
 
 	if v := out.verdict; v != nil {
 		if errors.Is(v.err, ErrWrongTrieRoot) && !cfg.badBlockHalt && u != nil {
-			// Initial sync has no competing fork to recover from, so a wrong root
-			// must propagate as a fatal error. The recovery handler can return nil
-			// even without scheduling an unwind, which would hide the mismatch.
+			// During the initial cycle a wrong trie root is fatal: there is no fork to
+			// recover from, and handleIncorrectRootHashError can return nil (hiding the
+			// mismatch) or unwind a canonical block. Propagate it instead.
 			if !s.CurrentSyncCycle.IsInitialCycle {
 				return handleIncorrectRootHashError(v.blockNum, v.blockHash, out.applyTx, cfg, s, logger, u)
 			}
 		}
-		// The caller owns recovery for invalid-block verdicts other than wrong roots.
-		// Setting a stage unwind point here could leave a stale bad-block reason
-		// that is reported again during a later sync cycle.
+		// A plain invalid block propagates the error without setting a stage unwind
+		// point — the caller owns the unwind. Setting one here would leave a stale
+		// bad-block verdict that blocks a fresh canonical block at the same height
+		// from being re-executed on the next fork-choice.
 		return v.err
 	}
 
@@ -524,7 +578,9 @@ func UnwindExecutionStage(u *UnwindState, s *StageState, doms *execctx.SharedDom
 		return err
 	}
 
-	logger.Info(fmt.Sprintf("[%s] Unwind Execution", u.LogPrefix()), "from", s.BlockNumber, "to", u.UnwindPoint)
+	if lvl := execLogLvl(s.SyncMode() == stages.ModeForkValidation, log.LvlInfo); logger.Enabled(ctx, lvl) {
+		logger.Log(lvl, fmt.Sprintf("[%s] Unwind Execution", u.LogPrefix()), "from", s.BlockNumber, "to", u.UnwindPoint)
+	}
 
 	// Discard any pending deferred commitment updates from the previous
 	// (failed) execution. If left in place, the next ComputeCommitment
@@ -540,9 +596,9 @@ func UnwindExecutionStage(u *UnwindState, s *StageState, doms *execctx.SharedDom
 	}
 
 	var accumulator *shards.Accumulator
-	if cfg.stateStream && s.BlockNumber-u.UnwindPoint < stateStreamLimit {
-		accumulator = cfg.notifications.Accumulator
-
+	// Fork choice announces the canonical unwind if the validated fork is adopted.
+	notify := s.SyncMode() != stages.ModeForkValidation
+	if notify && cfg.notifications != nil && cfg.notifications.Accumulator != nil {
 		hash, ok, err := cfg.blockReader.CanonicalHash(ctx, rwTx, u.UnwindPoint)
 		if err != nil {
 			return fmt.Errorf("read canonical hash of unwind point: %w", err)
@@ -557,11 +613,19 @@ func UnwindExecutionStage(u *UnwindState, s *StageState, doms *execctx.SharedDom
 		if header == nil {
 			return fmt.Errorf("canonical header for unwind point not found: %s", hash)
 		}
-		txs, err := cfg.blockReader.RawTransactions(ctx, rwTx, u.UnwindPoint, s.BlockNumber)
-		if err != nil {
-			return err
+		var txs [][]byte
+		if cfg.stateStream && s.BlockNumber-u.UnwindPoint < stateStreamLimit {
+			accumulator = cfg.notifications.Accumulator
+			// Transactions in the unwind target remain canonical.
+			txs, err = cfg.blockReader.RawTransactions(ctx, rwTx, u.UnwindPoint+1, s.BlockNumber)
+			if err != nil {
+				return err
+			}
+		} else {
+			cfg.notifications.Accumulator.MarkIncomplete()
 		}
-		accumulator.StartChange(header, txs, true)
+		// An omitted change set must still identify the final unwind target.
+		cfg.notifications.Accumulator.StartChange(header, txs, true)
 	}
 
 	if err := unwindExec3(u, s, doms, rwTx, ctx, cfg, accumulator, logger); err != nil {
@@ -582,6 +646,17 @@ func UnwindExecutionStage(u *UnwindState, s *StageState, doms *execctx.SharedDom
 
 func PruneExecutionStage(ctx context.Context, s *PruneState, tx kv.TemporalRwTx, cfg ExecuteBlockCfg, timeout time.Duration, logger log.Logger) (err error) {
 	if dbg.NoPrune() {
+		// The prune is off, but blocks in state files can not be unwound, and a step goes into files only after its
+		// blocks' changesets are gone.
+		if cfg.blockReader != nil {
+			end, err := keptChangesetsFrom(ctx, tx, cfg.blockReader, s.RetireToBlock)
+			if err != nil {
+				return err
+			}
+			if err := rawdb.PruneTable(tx, kv.ChangeSets3, end, ctx, 200_000, noPruneChangesetsTimeout, logger, s.LogPrefix()); err != nil {
+				return err
+			}
+		}
 		return s.Done(tx)
 	}
 	// on chain-tip:
@@ -592,11 +667,7 @@ func PruneExecutionStage(ctx context.Context, s *PruneState, tx kv.TemporalRwTx,
 	//  - stop prune when `tx.SpaceDirty()` is big
 	//  - and set ~500ms timeout
 	// because on slow disks - prune is slower. but for now - let's tune for nvme first, and add `tx.SpaceDirty()` check later https://github.com/erigontech/erigon/issues/11635
-	// 2026-04: tip-mode commitment-domain prune throughput exceeded the prior
-	// /2 budget. Use a base budget of one-third of a slot and extend it
-	// adaptively when there is a large prunable backlog, capped at two-thirds
-	// of a slot so FCU still has time. The proper fix is a background prune
-	// that defers to FCU when work is pending — out of scope here.
+	// Base budget is one-third of a slot, extended adaptively up to two-thirds when the prunable backlog is large.
 	baseTimeout := time.Duration(cfg.chainConfig.SecondsPerSlot()*1000/3) * time.Millisecond
 	maxTimeout := time.Duration(cfg.chainConfig.SecondsPerSlot()*2000/3) * time.Millisecond
 	extra := time.Duration(cfg.db.MaxPrunableStepsBacklog()/100) * 200 * time.Millisecond
@@ -629,37 +700,44 @@ func PruneExecutionStage(ctx context.Context, s *PruneState, tx kv.TemporalRwTx,
 		return remaining
 	}
 
-	blockPruneTo := s.FinalityCtx.PruneToBlockNum()
-	// AlwaysGenerateChangesets disables this prune so the node retains
-	// changesets for unwinds deeper than MaxReorgDepth (debug / integration
-	// tool / explicit --experimental.always-generate-changesets flag).
-	// Without the guard, the flag still controls *generation* but every
-	// generated changeset is pruned 96 blocks later, defeating the point.
-	if !cfg.syncCfg.AlwaysGenerateChangesets {
-		// (chunkLen is 8Kb) * (1_000 chunks) = 8mb
-		// Some chains produce blocks with 400 chunks of diff = 3mb
-		if pruneChangeSetsTimeout := remainingPruneTimeout(); pruneChangeSetsTimeout > 0 {
-			pruneChangeSetsStartTime := time.Now()
-			if err := rawdb.PruneTable(
-				tx,
-				kv.ChangeSets3,
-				blockPruneTo,
-				ctx,
-				pruneDiffsLimit,
-				pruneChangeSetsTimeout,
-				logger,
-				s.LogPrefix(),
-			); err != nil {
-				return err
-			}
-			if duration := time.Since(pruneChangeSetsStartTime); duration > pruneChangeSetsTimeout {
-				logger.Debug(
-					fmt.Sprintf("[%s] prune changesets timing", s.LogPrefix()),
-					"duration", duration,
-					"timeout", pruneChangeSetsTimeout,
-					"initialCycle", s.CurrentSyncCycle.IsInitialCycle,
-				)
-			}
+	blockPruneTo := s.RetireToBlock + 1 // the prune is exclusive
+	// Blocks in state files can not be unwound, so their changesets go in every mode, also those an older build
+	// left behind. AlwaysGenerateChangesets keeps changesets for unwinds deeper than MaxReorgDepth (debug /
+	// integration tool / explicit --experimental.always-generate-changesets flag): only the steps about to be
+	// collated lose theirs.
+	var changesetsPruneTo uint64
+	if cfg.syncCfg.AlwaysGenerateChangesets {
+		changesetsPruneTo, err = keptChangesetsFrom(ctx, tx, cfg.blockReader, s.RetireToBlock)
+	} else {
+		changesetsPruneTo, err = blocksInFilesEnd(ctx, tx, cfg.blockReader)
+		changesetsPruneTo = max(changesetsPruneTo, blockPruneTo)
+	}
+	if err != nil {
+		return err
+	}
+	// (chunkLen is 8Kb) * (1_000 chunks) = 8mb
+	// Some chains produce blocks with 400 chunks of diff = 3mb
+	if pruneChangeSetsTimeout := remainingPruneTimeout(); pruneChangeSetsTimeout > 0 {
+		pruneChangeSetsStartTime := time.Now()
+		if err := rawdb.PruneTable(
+			tx,
+			kv.ChangeSets3,
+			changesetsPruneTo,
+			ctx,
+			pruneDiffsLimit,
+			pruneChangeSetsTimeout,
+			logger,
+			s.LogPrefix(),
+		); err != nil {
+			return err
+		}
+		if duration := time.Since(pruneChangeSetsStartTime); duration > pruneChangeSetsTimeout {
+			logger.Debug(
+				fmt.Sprintf("[%s] prune changesets timing", s.LogPrefix()),
+				"duration", duration,
+				"timeout", pruneChangeSetsTimeout,
+				"initialCycle", s.CurrentSyncCycle.IsInitialCycle,
+			)
 		}
 	}
 
@@ -711,6 +789,59 @@ func PruneExecutionStage(ctx context.Context, s *PruneState, tx kv.TemporalRwTx,
 	}
 	return nil
 }
+
+func producesStateFiles(blockReader dbservices.FullBlockReader) bool {
+	return blockReader.FreezingCfg().ProduceE3 && !dbg.NoBackgroundMaintenance()
+}
+
+// blocksInFilesEnd is the block after the last block in the visible state files.
+func blocksInFilesEnd(ctx context.Context, tx kv.TemporalTx, blockReader dbservices.FullBlockReader) (uint64, error) {
+	filesEnd := tx.Debug().TxNumsInFiles(kv.StateDomains...)
+	if filesEnd == 0 {
+		return 0, nil
+	}
+	lastBlock, ok, err := blockReader.TxnumReader().FindBlockNum(ctx, tx, filesEnd-1)
+	if err != nil || !ok {
+		return 0, err
+	}
+	return lastBlock + 1, nil
+}
+
+// keptChangesetsFrom is the first block that keeps its changeset when changesets are kept for deep unwinds: the
+// blocks in state files, and in the steps about to be collated, lose theirs.
+func keptChangesetsFrom(ctx context.Context, tx kv.TemporalTx, blockReader dbservices.FullBlockReader, retireToBlock uint64) (uint64, error) {
+	if !producesStateFiles(blockReader) {
+		return blocksInFilesEnd(ctx, tx, blockReader)
+	}
+	return collatableStepsEnd(ctx, tx, blockReader, retireToBlock)
+}
+
+// collatableStepsEnd is the block after the visible state files and after the steps not yet in them whose
+// blocks all reach no higher than retireToBlock.
+func collatableStepsEnd(ctx context.Context, tx kv.TemporalTx, blockReader dbservices.FullBlockReader, retireToBlock uint64) (uint64, error) {
+	end, err := blocksInFilesEnd(ctx, tx, blockReader)
+	if err != nil {
+		return 0, err
+	}
+	txNumsReader := blockReader.TxnumReader()
+	collateToTxNum, ok, err := txNumsReader.MaxExact(ctx, tx, nil, retireToBlock)
+	if err != nil || !ok {
+		return end, err
+	}
+	stepSize := tx.Debug().StepSize()
+	stepsEnd := (collateToTxNum + 1) / stepSize * stepSize
+	if stepsEnd <= tx.Debug().TxNumsInFiles(kv.StateDomains...) {
+		return end, nil
+	}
+	lastBlock, ok, err := txNumsReader.FindBlockNum(ctx, tx, stepsEnd-1)
+	if err != nil || !ok {
+		return end, err
+	}
+	return lastBlock + 1, nil
+}
+
+// noPruneChangesetsTimeout bounds the changeset delete that collation still needs with the prune off.
+const noPruneChangesetsTimeout = 100 * time.Millisecond
 
 // historyRetireCutoffs maps the prune mode to per-domain retirement cutoffs, in
 // txNum — the aggregator floors each to its file step. CommitmentDomain uses its

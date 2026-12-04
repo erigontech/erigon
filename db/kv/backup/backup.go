@@ -22,7 +22,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"time"
 
@@ -66,9 +65,8 @@ func growthStepFor(size int64) datasize.ByteSize {
 	return min(4*datasize.GB, max(1*datasize.MB, datasize.ByteSize(size)/64))
 }
 
-// openPair opens src and creates dst with src's page size and map size. Both get
-// growthStep: opening src read-write resets its geometry to this process's
-// defaults, whose 1GB step would inflate a small db before it is even read.
+// openPair opens src and creates dst with src's map size, growthStep, and
+// targetPageSize or else src's page size.
 // exclusive makes mdbx refuse a src another process still has open. A nil tables
 // takes the set from src's file instead of the label's schema.
 func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bool, targetPageSize, growthStep datasize.ByteSize, tables kv.TableCfg, logger log.Logger) (_ kv.RoDB, _ kv.RwDB, err error) {
@@ -80,7 +78,6 @@ func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bo
 	src, err := mdbx2.New(label, logger).Path(from).
 		RoTxsLimiter(semaphore.NewWeighted(ThreadsHardLimit)).
 		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return srcCfg }).
-		GrowthStep(growthStep).
 		Accede(true).
 		Exclusive(exclusive).
 		Open(ctx)
@@ -106,7 +103,7 @@ func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bo
 	}
 	dst, err := mdbx2.New(label, logger).Path(to).
 		PageSize(targetPageSize).
-		MapSize(datasize.ByteSize(info.Geo.Upper)).
+		MapSize(min(datasize.ByteSize(info.Geo.Upper), targetPageSize<<31)). // mdbx allows at most 2^31 pages
 		GrowthStep(growthStep).
 		WriteMap(true).
 		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return tables }).
@@ -120,7 +117,8 @@ func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bo
 // CompactInPlace rewrites the mdbx db at dbDir without its free pages: it copies
 // into a subdirectory, then moves the result back over the original. Needs free
 // space for a second copy of the live data, and the db must not be in use.
-func CompactInPlace(ctx context.Context, dbDir string, label kv.Label, logger log.Logger) error {
+// A pageSize of 0 keeps the db's page size.
+func CompactInPlace(ctx context.Context, dbDir string, label kv.Label, pageSize datasize.ByteSize, logger log.Logger) error {
 	dataFile := filepath.Join(dbDir, dataFileName)
 	before, err := os.Stat(dataFile)
 	if err != nil {
@@ -133,13 +131,21 @@ func CompactInPlace(ctx context.Context, dbDir string, label kv.Label, logger lo
 	}
 	// 0700: the copy holds the db's contents for the whole run, before the
 	// original's mode is applied to it.
-	if err := os.MkdirAll(tmpDir, 0700); err != nil {
+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
 		return err
 	}
 	defer dir.RemoveAll(tmpDir) //nolint:errcheck
 
+	ownerCheckFile := filepath.Join(tmpDir, ".owner-check")
+	if err := os.WriteFile(ownerCheckFile, nil, 0o600); err != nil {
+		return err
+	}
+	if err := restoreOwner(before, ownerCheckFile); err != nil {
+		return fmt.Errorf("ownership check before copying: %w", err)
+	}
+
 	start := time.Now()
-	src, err := copyToDir(ctx, dbDir, tmpDir, label, growthStepFor(before.Size()), logger)
+	src, err := copyToDir(ctx, dbDir, tmpDir, label, pageSize, growthStepFor(before.Size()), logger)
 	if err != nil {
 		return err
 	}
@@ -181,18 +187,25 @@ func moveOver(copied, original string, before os.FileInfo) error {
 }
 
 // copyToDir closes the copy before it returns and returns src still open.
-func copyToDir(ctx context.Context, from, to string, label kv.Label, growthStep datasize.ByteSize, logger log.Logger) (kv.RoDB, error) {
-	src, dst, err := openPair(ctx, from, to, label, true, 0, growthStep, nil, logger)
+func copyToDir(ctx context.Context, from, to string, label kv.Label, pageSize, growthStep datasize.ByteSize, logger log.Logger) (kv.RoDB, error) {
+	src, dst, err := openPair(ctx, from, to, label, true, pageSize, growthStep, nil, logger)
 	if err != nil {
 		return nil, err
 	}
-	err = Kv2kv(ctx, src, dst, nil, logger)
-	dst.Close()
-	if err != nil {
+	if err := copyAndClose(ctx, src, dst, logger); err != nil {
 		src.Close()
 		return nil, err
 	}
 	return src, nil
+}
+
+// copyAndClose fills dst and flushes it. Close only logs a failed flush, and a short copy must not replace the original.
+func copyAndClose(ctx context.Context, src kv.RoDB, dst kv.RwDB, logger log.Logger) error {
+	defer dst.Close()
+	if err := Kv2kv(ctx, src, dst, nil, logger); err != nil {
+		return err
+	}
+	return dst.(*mdbx2.MdbxKV).Env().Sync(true, false)
 }
 
 // tablesOnDisk opens every table the file actually holds and reads back the flags
@@ -330,12 +343,11 @@ func backupTable(ctx context.Context, src kv.RoDB, srcTx kv.Tx, dst kv.RwDB, tab
 			case <-ctx.Done():
 				return 0, ctx.Err()
 			case <-logEvery.C:
-				var m runtime.MemStats
-				dbg.ReadMemStats(&m)
+				alloc, sys := dbg.MemUsage()
 				logger.Info("Progress", "table", table, "progress",
 					fmt.Sprintf("%s/%s", common.PrettyCounter(i), common.PrettyCounter(total)),
 					"size", common.ByteCount(size), "keys/s", uint64(float64(i)/time.Since(t).Seconds()),
-					"alloc", common.ByteCount(m.Alloc), "sys", common.ByteCount(m.Sys))
+					"alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
 			default:
 			}
 		}
@@ -412,7 +424,8 @@ func clearTable(ctx context.Context, db kv.RoDB, tx kv.RwTx, table string) error
 			}
 			now := time.Now()
 			secs := now.Sub(lastLog).Seconds()
-			log.Info("[clear]", "table", table,
+			log.Info(
+				"[clear]", "table", table,
 				"speed", common.ByteCount(uint64(float64(lastSize-remaining)/secs))+"/s",
 				"keys", common.PrettyCounter(uint64(float64(deleted-lastDeleted)/secs))+"/s",
 				"remaining", common.ByteCount(remaining),

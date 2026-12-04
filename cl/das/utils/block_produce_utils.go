@@ -7,7 +7,6 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 )
 
 const (
@@ -15,22 +14,6 @@ const (
 )
 
 type CellsAndKZGProofs = cltypes.CellsAndKZGProofs
-
-// GetCellsAndKZGProofsFromBlobsBundle extracts cells and KZG proofs from a blobs bundle
-func GetCellsAndKZGProofsFromBlobsBundle(blobsBundle *engine_types.BlobsBundle) ([]CellsAndKZGProofs, error) {
-	cellsAndKZGProofs := make([]CellsAndKZGProofs, 0)
-	for i, blob := range blobsBundle.Blobs {
-		cells, proofs, err := ComputeCellsAndKZGProofs(blob)
-		if err != nil {
-			return nil, fmt.Errorf("failed to compute cells and proofs for blob %d: %w", i, err)
-		}
-		cellsAndKZGProofs = append(cellsAndKZGProofs, CellsAndKZGProofs{
-			Blobs:  cells,
-			Proofs: proofs,
-		})
-	}
-	return cellsAndKZGProofs, nil
-}
 
 // GetDataColumnSidecars assembles sidecars that can be distributed to peers given a signed block header
 // and the commitments, inclusion proof, cells/proofs associated with each blob in the block.
@@ -44,6 +27,9 @@ func GetDataColumnSidecars(
 		return nil, fmt.Errorf("number of cells/proofs entries (%d) does not match number of KZG commitments (%d)", len(cellsAndKZGProofs), kzgCommitments.Len())
 	}
 
+	if len(cellsAndKZGProofs) == 0 {
+		return nil, nil
+	}
 	cfg := clparams.GetBeaconConfig()
 	sidecars := make([]*cltypes.DataColumnSidecar, cfg.NumberOfColumns)
 
@@ -85,6 +71,9 @@ func GetDataColumnSidecarsGloas(
 	beaconBlockRoot common.Hash,
 	cellsAndKZGProofs []CellsAndKZGProofs,
 ) ([]*cltypes.DataColumnSidecar, error) {
+	if len(cellsAndKZGProofs) == 0 {
+		return nil, nil
+	}
 	sidecars := make([]*cltypes.DataColumnSidecar, cfg.NumberOfColumns)
 
 	// Initialize sidecars for each column

@@ -23,7 +23,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -47,7 +46,6 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync/fileset"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/version"
-	"github.com/erigontech/erigon/diagnostics/diaglib"
 	"github.com/erigontech/erigon/execution/chain"
 	snapshotinv "github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/node/components/storage/views"
@@ -59,6 +57,12 @@ type SortedRange interface {
 	GetGrouping() string
 }
 
+// findOverlaps groups items by GetGrouping() and within each group
+// returns the maximal items (res) and the items that are proper
+// subsets of another (overlapped). Delegates the maximality predicate
+// to fileset.StaleNonMaximal — see db/snapshotsync/fileset/rules.go
+// for the shared contract. Zero-length ranges (From == To) are
+// treated as always-overlapped (degenerate marker, not a real range).
 // NoOverlaps - keep largest ranges and avoid overlap
 func NoOverlaps[T SortedRange](in []T) (res []T) {
 	if len(in) == 1 {
@@ -112,12 +116,6 @@ func NoGaps[T SortedRange](in []T) (out []T, missingRanges []Range) {
 	return out, missingRanges
 }
 
-// findOverlaps groups items by GetGrouping() and within each group
-// returns the maximal items (res) and the items that are proper
-// subsets of another (overlapped). Delegates the maximality predicate
-// to fileset.StaleNonMaximal — see db/snapshotsync/fileset/rules.go
-// for the shared contract. Zero-length ranges (From == To) are
-// treated as always-overlapped (degenerate marker, not a real range).
 func findOverlaps[T SortedRange](in []T) (res []T, overlapped []T) {
 	if len(in) == 0 {
 		return nil, nil
@@ -605,6 +603,11 @@ type BaseRoSnapshots struct {
 	// ranges stand for its coverage. Immutable.
 	baseSegType snaptype.Type
 
+	// Types whose visible set must stay anchored at the lowest dirty file: a hole
+	// below the first visible segment hides the whole type rather than serving a
+	// set that starts late.
+	anchoredAtLowestDirty []snaptype.Enum
+
 	dirtyLock sync.RWMutex // guards `dirty` and the generation chain (oldestVisible/next/retired)
 	dirty     DirtyFiles   // ordered map `type.Enum()` -> DirtySegments
 	visible   atomic.Pointer[snapshotVisible]
@@ -701,6 +704,7 @@ func (s *BaseRoSnapshots) Awaiter() views.Awaiter {
 type snapshotVisible struct {
 	segments    []VisibleSegments // ordered map `type.Enum()` -> VisibleSegments
 	segmentsMax uint64            // max visible (indexed, non-subsumed, gap-free) segment height across all types
+	generation  uint64            // identity of this published immutable view
 
 	refcnt  atomic.Int32     // live readers pinning this generation
 	retired retiredSegments  // segments this generation is the last to reference; unlinked on head-drain
@@ -742,7 +746,7 @@ func newRoSnapshots(cfg ethconfig.BlocksFreezing, snapDir string, types []snapty
 	for _, snapType := range types {
 		s.dirty[snapType.Enum()] = btree.NewBTreeGOptions[*DirtySegment](DirtySegmentLess, btree.Options{Degree: 128, NoLocks: false})
 	}
-	empty := &snapshotVisible{segments: make([]VisibleSegments, snaptype.MaxEnum)}
+	empty := &snapshotVisible{segments: make([]VisibleSegments, snaptype.MaxEnum), generation: 1}
 	s.visible.Store(empty)
 	s.oldestVisible = empty
 
@@ -888,11 +892,77 @@ func (s *BaseRoSnapshots) SetIndexBuilder(t snaptype.Type, indexBuilder snaptype
 }
 
 func (s *BaseRoSnapshots) LogStat(label string) {
-	var m runtime.MemStats
-	dbg.ReadMemStats(&m)
+	alloc, sys := dbg.MemUsage()
 	s.logger.Info(fmt.Sprintf("[snapshots:%s] Stat", label),
 		"blocks", common.PrettyExact(s.SegmentsMax()+1), "indices", common.PrettyExact(s.IndicesMax()+1),
-		"alloc", common.ByteCount(m.Alloc), "sys", common.ByteCount(m.Sys))
+		"alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
+}
+
+func (s *BaseRoSnapshots) indexedDirtyFilePaths(t snaptype.Enum, path, snapDir string) []string {
+	name := filepath.Base(path)
+	s.dirtyLock.RLock()
+	defer s.dirtyLock.RUnlock()
+	sn, ok := findOpenSegment(s.dirty[t], func(sn *DirtySegment) bool { return sn.IsIndexed() && sn.FileName() == name })
+	if !ok {
+		return nil
+	}
+	return sn.FilePaths(snapDir)
+}
+
+// IndexMissed builds the accessors that are missing, without a notifier or a
+// full Dirs: the name the Caplin state snapshots call it by.
+func (s *BaseRoSnapshots) IndexMissed(ctx context.Context, logPrefix, tmpDir string, cc *chain.Config, logger log.Logger) error {
+	return s.BuildMissedIndices(ctx, logPrefix, nil, datadir.Dirs{Snap: s.dir, Tmp: tmpDir}, cc, logger)
+}
+
+// RemoveOwnTmpFiles sweeps leftover .tmp files of the types this manager owns.
+// A crashed build leaves them behind, and a later open would adopt a partial file.
+func (s *BaseRoSnapshots) RemoveOwnTmpFiles() error {
+	tmpFiles, err := snaptype.TmpFiles(s.dir)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, f := range tmpFiles {
+		if !s.ownsTmpFile(f) {
+			continue
+		}
+		if err := dir.RemoveFile(f); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *BaseRoSnapshots) ownsTmpFile(path string) bool {
+	fileInfo, _, ok := snaptype.ParseFileName(s.dir, filepath.Base(path))
+	if !ok || fileInfo.Type == nil {
+		return false
+	}
+	return s.HasType(fileInfo.Type)
+}
+
+func (s *BaseRoSnapshots) AnchorVisibleAtLowestDirty(segtype snaptype.Enum) {
+	s.anchoredAtLowestDirty = append(s.anchoredAtLowestDirty, segtype)
+}
+
+func dirtyReachesWithoutHole(dirtySegments *btree.BTreeG[*DirtySegment], slot uint64) bool {
+	var end uint64
+	started, reached := false, false
+	dirtySegments.Walk(func(segments []*DirtySegment) bool {
+		for _, sn := range segments {
+			if started && sn.from > end {
+				return false
+			}
+			started, end = true, max(end, sn.to)
+			if end >= slot {
+				reached = true
+				return false
+			}
+		}
+		return true
+	})
+	return reached
 }
 
 func (s *BaseRoSnapshots) Types() []snaptype.Type { return s.types }
@@ -959,14 +1029,15 @@ func (s *BaseRoSnapshots) MadvNormal() *BaseRoSnapshots {
 }
 
 func RecalcVisibleSegments(dirtySegments *btree.BTreeG[*DirtySegment]) VisibleSegments {
-	return truncateAtGap(buildVisibleSegments(dirtySegments))
+	return truncateAtGap(buildVisibleSegments(dirtySegments, nil))
 }
 
-func buildVisibleSegments(dirtySegments *btree.BTreeG[*DirtySegment]) VisibleSegments {
+// buildVisibleSegments picks the largest indexed segments that are not hidden.
+func buildVisibleSegments(dirtySegments *btree.BTreeG[*DirtySegment], hidden map[*DirtySegment]bool) VisibleSegments {
 	newVisibleSegments := make(VisibleSegments, 0, dirtySegments.Len())
 	dirtySegments.Walk(func(segments []*DirtySegment) bool {
 		for _, sn := range segments {
-			if !sn.IsIndexed() {
+			if !sn.IsIndexed() || hidden[sn] {
 				continue
 			}
 
@@ -1045,6 +1116,9 @@ func (s *BaseRoSnapshots) recalcVisibleFiles(alignMin bool, retired retiredSegme
 	for _, t := range s.enums {
 		s.storeDirtyMax(t)
 		newVisibleSegments := RecalcVisibleSegments(s.dirty[t])
+		if len(newVisibleSegments) > 0 && slices.Contains(s.anchoredAtLowestDirty, t) && !dirtyReachesWithoutHole(s.dirty[t], newVisibleSegments[0].from) {
+			newVisibleSegments = nil
+		}
 		visible[t] = newVisibleSegments
 		var to uint64
 		if len(newVisibleSegments) > 0 {
@@ -1095,8 +1169,8 @@ func (s *BaseRoSnapshots) recalcVisibleFiles(alignMin bool, retired retiredSegme
 		}
 	}
 
-	next := &snapshotVisible{segments: visible, segmentsMax: segmentsMax}
 	old := s.visible.Load()
+	next := &snapshotVisible{segments: visible, segmentsMax: segmentsMax, generation: old.generation + 1}
 	old.retired = retired
 	old.next = next
 	s.visible.Store(next)
@@ -2215,10 +2289,8 @@ func (s *BaseRoSnapshots) buildMissedIndices(logPrefix string, ctx context.Conte
 		for {
 			select {
 			case <-logEvery.C:
-				var m runtime.MemStats
-				dbg.ReadMemStats(&m)
-				sendDiagnostics(startIndexingTime, ps.DiagnosticsData(), m.Alloc, m.Sys)
-				logger.Info(fmt.Sprintf("[%s] Indexing", logPrefix), "progress", ps.String(), "total-indexing-time", time.Since(startIndexingTime).Round(time.Second).String(), "alloc", common.ByteCount(m.Alloc), "sys", common.ByteCount(m.Sys))
+				alloc, sys := dbg.MemUsage()
+				logger.Info(fmt.Sprintf("[%s] Indexing", logPrefix), "progress", ps.String(), "total-indexing-time", time.Since(startIndexingTime).Round(time.Second).String(), "alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
 			case <-finish:
 				return
 			case <-ctx.Done():
@@ -2308,7 +2380,6 @@ func (s *BaseRoSnapshots) buildMissedIndices(logPrefix string, ctx context.Conte
 					defer s.clearProducing(idxNames)
 					p := &background.Progress{}
 					ps.Add(p)
-					defer notifySegmentIndexingFinished(info.Name())
 					defer ps.Delete(p)
 					if err := t.BuildIndexes(gCtx, info, indexBuilder, chainConfig, tmpDir, p, log.LvlInfo, logger); err != nil {
 						// unsuccessful indexing should allow other indexing to finish
@@ -2356,6 +2427,14 @@ func (s *BaseRoSnapshots) buildMissedIndices(logPrefix string, ctx context.Conte
 type View struct {
 	s *BaseRoSnapshots
 	*snapshotVisible
+}
+
+// Generation identifies the immutable view pinned by v within its snapshot manager.
+func (v *View) Generation() uint64 {
+	if v == nil || v.snapshotVisible == nil {
+		return 0
+	}
+	return v.generation
 }
 
 func (s *BaseRoSnapshots) View() *View {
@@ -2455,37 +2534,6 @@ func (v *View) Ranges(align bool) (ranges []Range) {
 	}
 
 	return ranges
-}
-
-func notifySegmentIndexingFinished(name string) {
-	dts := []diaglib.SnapshotSegmentIndexingStatistics{
-		{
-			SegmentName: name,
-			Percent:     100,
-			Alloc:       0,
-			Sys:         0,
-		},
-	}
-	diaglib.Send(diaglib.SnapshotIndexingStatistics{
-		Segments:    dts,
-		TimeElapsed: -1,
-	})
-}
-
-func sendDiagnostics(startIndexingTime time.Time, indexPercent map[string]int, alloc uint64, sys uint64) {
-	segmentsStats := make([]diaglib.SnapshotSegmentIndexingStatistics, 0, len(indexPercent))
-	for k, v := range indexPercent {
-		segmentsStats = append(segmentsStats, diaglib.SnapshotSegmentIndexingStatistics{
-			SegmentName: k,
-			Percent:     v,
-			Alloc:       alloc,
-			Sys:         sys,
-		})
-	}
-	diaglib.Send(diaglib.SnapshotIndexingStatistics{
-		Segments:    segmentsStats,
-		TimeElapsed: time.Since(startIndexingTime).Round(time.Second).Seconds(),
-	})
 }
 
 // removeOldFiles deletes each file in toDel and returns the subset whose

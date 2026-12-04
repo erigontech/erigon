@@ -3,7 +3,7 @@ package stagedsync
 import (
 	"context"
 	"fmt"
-	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -161,8 +161,10 @@ func (g *gaugeResetTask) reset() {
 	}
 }
 
-var execResetTask = gaugeResetTask{}
-var domainResetTask = gaugeResetTask{}
+var (
+	execResetTask   = gaugeResetTask{}
+	domainResetTask = gaugeResetTask{}
+)
 
 // enough time to alow the sampler to scrape
 const resetDelay = 60 * time.Second
@@ -185,7 +187,8 @@ func resetExecGauges(ctx context.Context) {
 			mxExecMGasSec, mxTaskMgasSec, mxExecBlockDuration, mxExecTxnDuration,
 			mxExecTxnExecDuration, mxExecTxnReadDuration, mxExecTxnAccountReadDuration, mxExecTxnStoreageReadDuration,
 			mxExecTxnCodeReadDuration, mxExecReadRate, mxExecAccountReadRate, mxExecStorageReadRate,
-			mxExecCodeReadRate, mxExecWriteRate}
+			mxExecCodeReadRate, mxExecWriteRate,
+		}
 		execResetTask.run(ctx)
 	}
 }
@@ -226,7 +229,8 @@ func resetDomainGauges(ctx context.Context) {
 }
 
 func updateExecDomainMetrics(metrics *kvmetrics.DomainMetrics, prevMetrics *kvmetrics.DomainMetrics, interval time.Duration,
-	executing bool) *kvmetrics.DomainMetrics {
+	executing bool,
+) *kvmetrics.DomainMetrics {
 	metrics.RLock()
 	defer metrics.RUnlock()
 
@@ -425,10 +429,15 @@ func NewProgress(initialBlockNum, initialTxNum, commitThreshold uint64, logPrefi
 		prevCommittedTxNum:    initialTxNum,
 		commitThreshold:       commitThreshold,
 		logPrefix:             logPrefix,
-		logger:                logger}
+		logger:                logger,
+	}
 }
 
 type Progress struct {
+	// logMu serializes the Log* methods so the exec goroutine (LogExecution) and
+	// the commitment calculator goroutine (LogCommitments) can interleave without
+	// racing the prev* deltas they share (notably prevDomainMetrics).
+	logMu                   sync.Mutex
 	initialTime             time.Time
 	initialTxNum            uint64
 	initialBlockNum         uint64
@@ -463,29 +472,15 @@ type Progress struct {
 	logger                  log.Logger
 }
 
-type executor interface {
-	LogExecution()
-	LogCommitments(committedTransactions uint64, stepsInDb float64, lastProgress commitment.CommitProgress)
-	LogComplete(stepsInDb float64)
-}
-
-func (p *Progress) LogExecution(rs *state.StateV3, ex executor) {
+func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
+	p.logMu.Lock()
+	defer p.logMu.Unlock()
 	currentTime := time.Now()
 	interval := currentTime.Sub(p.prevExecTime)
 	seconds := interval.Seconds()
 
-	var suffix string
-	execVals := make([]any, 0, 2)
-	var te *txExecutor
-
-	switch ex := ex.(type) {
-	case *parallelExecutor:
-		te = &ex.txExecutor
-		suffix = " parallel"
-	case *serialExecutor:
-		te = &ex.txExecutor
-		suffix = " serial"
-	}
+	te := &pe.txExecutor
+	suffix := " parallel"
 
 	taskGas := te.taskExecMetrics.GasUsed.Total.Load()
 	taskDur := time.Duration(te.taskExecMetrics.Duration.Load())
@@ -522,7 +517,6 @@ func (p *Progress) LogExecution(rs *state.StateV3, ex executor) {
 
 	var readRatio float64
 	var execRatio float64
-	var avgTaskGasPerSec int64
 	var avgTaskDur time.Duration
 	var avgReadDur time.Duration
 	var avgExecDur time.Duration
@@ -552,105 +546,71 @@ func (p *Progress) LogExecution(rs *state.StateV3, ex executor) {
 		}
 
 		avgTaskGas = curTaskGas / curActivations
-		avgTaskGasPerSec = int64(float64(avgTaskGas) / seconds)
 	}
 
 	curTaskGasPerSec := int64(float64(curTaskGas) / seconds)
 
 	uncommitedGas := uint64(te.executedGas.Load() - te.committedGas.Load())
-	sizeEstimate := rs.SizeEstimateBeforeCommitment()
 
-	switch ex.(type) {
-	case *parallelExecutor:
-		execCount := uint64(te.execCount.Load())
-		abortCount := uint64(te.abortCount.Load())
-		invalidCount := uint64(te.invalidCount.Load())
-		readCount := te.readCount.Load()
-		writeCount := uint64(te.writeCount.Load())
+	execCount := uint64(te.execCount.Load())
+	abortCount := uint64(te.abortCount.Load())
+	invalidCount := uint64(te.invalidCount.Load())
+	readCount := te.readCount.Load()
+	writeCount := uint64(te.writeCount.Load())
 
-		// not sure why this happens but sometime we read more from disk than from memory
-		storageReadCount := te.taskExecMetrics.ReadCount.Load()
-		if storageReadCount > readCount {
-			readCount = storageReadCount
-		}
-
-		execDiff := execCount - p.prevExecCount
-
-		var repeats = max(int(execDiff)-max(int(te.lastExecutedTxNum.Load())-int(p.prevExecutedTxNum), 0), 0)
-		var repeatRatio float64
-
-		if repeats > 0 {
-			repeatRatio = 100.0 * float64(repeats) / float64(execDiff)
-		}
-
-		curReadCount := int64(readCount - p.prevReadCount)
-		curWriteCount := int64(writeCount - p.prevWriteCount)
-
-		curReadRate := uint64(float64(curReadCount) / seconds)
-		curWriteRate := uint64(float64(curWriteCount) / seconds)
-
-		mxExecReadRate.SetUint64(curReadRate)
-		mxExecWriteRate.SetUint64(curWriteRate)
-		mxExecAccountReadRate.Set(float64(curAccountReadCount) / seconds)
-		mxExecStorageReadRate.Set(float64(curStorageReadCount) / seconds)
-		mxExecCodeReadRate.Set(float64(curCodeReadCount) / seconds)
-
-		mxExecGasPerTxn.Set(float64(avgTaskGas))
-		mxTaskMgasSec.Set(float64(curTaskGasPerSec / 1e6))
-		mxExecCPUs.Set(float64(curTaskDur) / float64(interval))
-
-		execVals = []any{
-			"exec", common.PrettyCounter(execDiff),
-			"repeat%", fmt.Sprintf("%.2f", repeatRatio),
-			"abort", common.PrettyCounter(abortCount - p.prevAbortCount),
-			"invalid", common.PrettyCounter(invalidCount - p.prevInvalidCount),
-			"tgas/s", common.PrettyCounter(curTaskGasPerSec),
-			"tcpus", fmt.Sprintf("%.1f", float64(curTaskDur)/float64(interval)),
-			"tdur", common.Round(avgTaskDur, 0).String(),
-			"exec", fmt.Sprintf("%v(%.2f%%)", common.Round(avgExecDur, 0), execRatio),
-			"read", fmt.Sprintf("%v(%.2f%%),a=%v,s=%v,c=%v", common.Round(avgReadDur, 0), readRatio, common.Round(avgAccountReadDur, 0), common.Round(avgStorageReadDur, 0), common.Round(avgCodeReadDur, 0)),
-			"rd", fmt.Sprintf("%s,a=%s,s=%s,c=%s", common.PrettyCounter(curReadCount), common.PrettyCounter(curAccountReadCount),
-				common.PrettyCounter(curStorageReadCount), common.PrettyCounter(curCodeReadCount)),
-			"wrt", common.PrettyCounter(curWriteCount),
-			"rd/s", common.PrettyCounter(curReadRate),
-			"wrt/s", common.PrettyCounter(curWriteRate),
-			"buf", fmt.Sprintf("%s/%s", common.ByteCount(uint64(sizeEstimate)), common.ByteCount(p.commitThreshold)),
-		}
-
-		mxExecRepeats.SetInt(repeats)
-		execMode := "other"
-		switch {
-		case te.isForkValidation:
-			execMode = "newpayload"
-		case te.isApplyingBlocks:
-			execMode = "applyingblocks"
-		}
-		mxExecsTotal.WithLabelValues(execMode).AddUint64(execDiff)
-		mxRepeatsTotal.WithLabelValues(execMode).AddInt(repeats)
-		mxDiscardsTotal.WithLabelValues(execMode, "abort").AddUint64(abortCount - p.prevAbortCount)
-		mxDiscardsTotal.WithLabelValues(execMode, "invalid").AddUint64(invalidCount - p.prevInvalidCount)
-		mxExecTriggers.SetInt(int(execCount))
-
-		p.prevExecCount = execCount
-		p.prevAbortCount = abortCount
-		p.prevInvalidCount = invalidCount
-		p.prevReadCount = readCount
-		p.prevWriteCount = writeCount
-	case *serialExecutor:
-		readCount := te.taskExecMetrics.ReadCount.Load()
-		curReadCount := readCount - p.prevReadCount
-		p.prevReadCount = readCount
-
-		execVals = []any{
-			"tgas/s", fmt.Sprintf("%s(%s)", common.PrettyCounter(curTaskGasPerSec), common.PrettyCounter(avgTaskGasPerSec)),
-			"aratio", fmt.Sprintf("%.1f", float64(curTaskDur)/float64(interval)),
-			"tdur", common.Round(avgTaskDur, 0),
-			"trdur", fmt.Sprintf("%v(%.2f%%)", common.Round(avgReadDur, 0), readRatio),
-			"rd", common.PrettyCounter(curReadCount),
-			"rd/s", common.PrettyCounter(uint64(float64(curReadCount) / seconds)),
-			"buf", fmt.Sprintf("%s/%s", common.ByteCount(uint64(sizeEstimate)), common.ByteCount(p.commitThreshold)),
-		}
+	// not sure why this happens but sometimes we read more from disk than from memory
+	totalReadCount := te.taskExecMetrics.ReadCount.Load()
+	if totalReadCount > readCount {
+		readCount = totalReadCount
 	}
+
+	execDiff := execCount - p.prevExecCount
+
+	repeats := max(int(execDiff)-max(int(te.lastExecutedTxNum.Load())-int(p.prevExecutedTxNum), 0), 0)
+	var repeatRatio float64
+
+	if repeats > 0 {
+		repeatRatio = 100.0 * float64(repeats) / float64(execDiff)
+	}
+
+	curReadCount := int64(readCount - p.prevReadCount)
+	curWriteCount := int64(writeCount - p.prevWriteCount)
+
+	curReadRate := uint64(float64(curReadCount) / seconds)
+	curWriteRate := uint64(float64(curWriteCount) / seconds)
+
+	mxExecReadRate.SetUint64(curReadRate)
+	mxExecWriteRate.SetUint64(curWriteRate)
+	mxExecAccountReadRate.Set(float64(curAccountReadCount) / seconds)
+	mxExecStorageReadRate.Set(float64(curStorageReadCount) / seconds)
+	mxExecCodeReadRate.Set(float64(curCodeReadCount) / seconds)
+
+	mxExecGasPerTxn.Set(float64(avgTaskGas))
+	mxTaskMgasSec.Set(float64(curTaskGasPerSec / 1e6))
+	mxExecCPUs.Set(float64(curTaskDur) / float64(interval))
+
+	abortDiff := abortCount - p.prevAbortCount
+	invalidDiff := invalidCount - p.prevInvalidCount
+
+	mxExecRepeats.SetInt(repeats)
+	execMode := "other"
+	switch {
+	case te.isForkValidation:
+		execMode = "newpayload"
+	case te.isApplyingBlocks:
+		execMode = "applyingblocks"
+	}
+	mxExecsTotal.WithLabelValues(execMode).AddUint64(execDiff)
+	mxRepeatsTotal.WithLabelValues(execMode).AddInt(repeats)
+	mxDiscardsTotal.WithLabelValues(execMode, "abort").AddUint64(abortDiff)
+	mxDiscardsTotal.WithLabelValues(execMode, "invalid").AddUint64(invalidDiff)
+	mxExecTriggers.SetInt(int(execCount))
+
+	p.prevExecCount = execCount
+	p.prevAbortCount = abortCount
+	p.prevInvalidCount = invalidCount
+	p.prevReadCount = readCount
+	p.prevWriteCount = writeCount
 
 	blockCount := te.blockExecMetrics.BlockCount.Load()
 	blockExecDur := time.Duration(te.blockExecMetrics.Duration.Load())
@@ -667,7 +627,6 @@ func (p *Progress) LogExecution(rs *state.StateV3, ex executor) {
 		avgBlockDur = curBlockExecDur / time.Duration(curBlockCount)
 	}
 	mxExecBlockDuration.Set(float64(avgBlockDur))
-	execVals = append(execVals, "bdur", common.Round(avgBlockDur, 0))
 
 	executedGasSec := uint64(float64(te.executedGas.Load()-p.prevExecutedGas) / seconds)
 
@@ -687,6 +646,27 @@ func (p *Progress) LogExecution(rs *state.StateV3, ex executor) {
 	mxExecTransactions.Set(float64(executedDiffTxs) / seconds)
 	mxExecTxnPerBlock.Set(float64(executedDiffBlocks) / float64(executedDiffTxs))
 
+	var execVals []any
+	if p.logger.Enabled(context.Background(), execLogLvl(te.isForkValidation, log.LvlInfo)) {
+		execVals = []any{
+			"exec", common.PrettyCounter(execDiff),
+			"repeat%", fmt.Sprintf("%.2f", repeatRatio),
+			"abort", common.PrettyCounter(abortDiff),
+			"invalid", common.PrettyCounter(invalidDiff),
+			"tgas/s", common.PrettyCounter(curTaskGasPerSec),
+			"tcpus", fmt.Sprintf("%.1f", float64(curTaskDur)/float64(interval)),
+			"tdur", common.Round(avgTaskDur, 0).String(),
+			"exec", fmt.Sprintf("%v(%.2f%%)", common.Round(avgExecDur, 0), execRatio),
+			"read", fmt.Sprintf("%v(%.2f%%),a=%v,s=%v,c=%v", common.Round(avgReadDur, 0), readRatio, common.Round(avgAccountReadDur, 0), common.Round(avgStorageReadDur, 0), common.Round(avgCodeReadDur, 0)),
+			"rd", fmt.Sprintf("%s,a=%s,s=%s,c=%s", common.PrettyCounter(curReadCount), common.PrettyCounter(curAccountReadCount),
+				common.PrettyCounter(curStorageReadCount), common.PrettyCounter(curCodeReadCount)),
+			"wrt", common.PrettyCounter(curWriteCount),
+			"rd/s", common.PrettyCounter(curReadRate),
+			"wrt/s", common.PrettyCounter(curWriteRate),
+			"buf", fmt.Sprintf("%s/%s", common.ByteCount(rs.SizeEstimateBeforeCommitment()), common.ByteCount(p.commitThreshold)),
+			"bdur", common.Round(avgBlockDur, 0),
+		}
+	}
 	p.log("executed", suffix, te, rs, interval, uint64(te.lastExecutedBlockNum.Load()), executedDiffBlocks,
 		executedDiffTxs, executedTxSec, executedGasSec, uncommitedGas, 0, execVals)
 
@@ -701,19 +681,11 @@ func (p *Progress) LogExecution(rs *state.StateV3, ex executor) {
 	}
 }
 
-func (p *Progress) LogCommitments(rs *state.StateV3, ex executor, stepsInDb float64, lastProgress commitment.CommitProgress) {
-	var te *txExecutor
-	var suffix string
-
-	switch ex := ex.(type) {
-	case *parallelExecutor:
-		te = &ex.txExecutor
-		suffix = " parallel"
-
-	case *serialExecutor:
-		te = &ex.txExecutor
-		suffix = " serial"
-	}
+func (p *Progress) LogCommitments(rs *state.StateV3, pe *parallelExecutor, stepsInDb float64, lastProgress commitment.CommitProgress) {
+	p.logMu.Lock()
+	defer p.logMu.Unlock()
+	te := &pe.txExecutor
+	suffix := " parallel"
 
 	currentTime := time.Now()
 	interval := currentTime.Sub(p.prevCommitTime)
@@ -732,26 +704,16 @@ func (p *Progress) LogCommitments(rs *state.StateV3, ex executor, stepsInDb floa
 		commitedBlockDur = interval / time.Duration(committedDiffBlocks)
 	}
 
-	lastProgress.Metrics.RLock()
-	cacheBranchHits := lastProgress.Metrics.CacheBranch
-	cacheAccountHits := lastProgress.Metrics.CacheAccount
-	cacheStorageHits := lastProgress.Metrics.CacheStorage
-	missBranchCount := lastProgress.Metrics.MissBranch
-	missAccountCount := lastProgress.Metrics.MissAccount
-	missStorageCount := lastProgress.Metrics.MissStorage
-	lastProgress.Metrics.RUnlock()
-
-	totalCacheHits := cacheBranchHits + cacheAccountHits + cacheStorageHits
-	totalCacheMisses := missBranchCount + missAccountCount + missStorageCount
-
-	rs.Domains().Metrics().RLock()
-	commitVals := []any{
-		"bdur", common.Round(commitedBlockDur, 0),
-		"progress", fmt.Sprintf("%s/%s", common.PrettyCounter(lastProgress.KeyIndex), common.PrettyCounter(lastProgress.UpdateCount)),
-		"buf", common.ByteCount(uint64(rs.Domains().Metrics().CachePutSize + rs.Domains().Metrics().CacheGetSize)),
-		"chit", common.PrettyCounter(totalCacheHits), "cmiss", common.PrettyCounter(totalCacheMisses),
+	var commitVals []any
+	if p.logger.Enabled(context.Background(), execLogLvl(te.isForkValidation, log.LvlInfo)) {
+		rs.Domains().Metrics().RLock()
+		commitVals = []any{
+			"bdur", common.Round(commitedBlockDur, 0),
+			"progress", fmt.Sprintf("%s/%s", common.PrettyCounter(lastProgress.KeyIndex), common.PrettyCounter(lastProgress.UpdateCount)),
+			"buf", common.ByteCount(uint64(rs.Domains().Metrics().CachePutSize + rs.Domains().Metrics().CacheGetSize)),
+		}
+		rs.Domains().Metrics().RUnlock()
 	}
-	rs.Domains().Metrics().RUnlock()
 
 	p.log("committed", suffix, te, rs, interval, te.lastCommittedBlockNum.Load(), committedDiffBlocks,
 		te.lastCommittedTxNum.Load()-p.prevCommittedTxNum, committedTxSec, gasSec, 0, stepsInDb, commitVals)
@@ -767,20 +729,12 @@ func (p *Progress) LogCommitments(rs *state.StateV3, ex executor, stepsInDb floa
 	}
 }
 
-func (p *Progress) LogComplete(rs *state.StateV3, ex executor, stepsInDb float64) {
+func (p *Progress) LogComplete(rs *state.StateV3, pe *parallelExecutor, stepsInDb float64) {
+	p.logMu.Lock()
+	defer p.logMu.Unlock()
 	interval := time.Since(p.initialTime)
-	var te *txExecutor
-	var suffix string
-
-	switch ex := ex.(type) {
-	case *parallelExecutor:
-		te = &ex.txExecutor
-		suffix = " parallel"
-
-	case *serialExecutor:
-		te = &ex.txExecutor
-		suffix = " serial"
-	}
+	te := &pe.txExecutor
+	suffix := " parallel"
 
 	gas := te.committedGas.Load()
 
@@ -811,11 +765,14 @@ func (p *Progress) LogComplete(rs *state.StateV3, ex executor, stepsInDb float64
 }
 
 func (p *Progress) log(mode string, suffix string, te *txExecutor, rs *state.StateV3, interval time.Duration,
-	blk uint64, blks int64, txs uint64, txsSec uint64, gasSec uint64, uncommitedGas uint64, stepsInDb float64, extraVals []any) {
-
-	var m runtime.MemStats
-	dbg.ReadMemStats(&m)
+	blk uint64, blks int64, txs uint64, txsSec uint64, gasSec uint64, uncommitedGas uint64, stepsInDb float64, extraVals []any,
+) {
 	mxExecStepsInDB.Set(stepsInDb * 100)
+	lvl := execLogLvl(te.isForkValidation, log.LvlInfo)
+	if !p.logger.Enabled(context.Background(), lvl) {
+		return
+	}
+	alloc, sys := dbg.MemUsage()
 
 	if len(suffix) > 0 {
 		suffix += " "
@@ -839,8 +796,10 @@ func (p *Progress) log(mode string, suffix string, te *txExecutor, rs *state.Sta
 		"gas/s", common.PrettyCounter(gasSec),
 	}...)
 
-	if len(extraVals) > 0 {
-		vals = append(vals, extraVals...)
+	for i := 0; i+1 < len(extraVals); i += 2 {
+		if extraVals[i] == "buf" || strings.ContainsAny(fmt.Sprint(extraVals[i+1]), "123456789") {
+			vals = append(vals, extraVals[i], extraVals[i+1])
+		}
 	}
 
 	if stepsInDb > 0 {
@@ -857,11 +816,20 @@ func (p *Progress) log(mode string, suffix string, te *txExecutor, rs *state.Sta
 	}
 
 	vals = append(vals, []any{
-		"alloc", common.ByteCount(m.Alloc),
-		"sys", common.ByteCount(m.Sys),
+		"alloc", common.ByteCount(alloc),
+		"sys", common.ByteCount(sys),
 		"isForkValidation", te.isForkValidation,
 		"isApplyingBlocks", te.isApplyingBlocks,
 	}...)
 
-	p.logger.Info(fmt.Sprintf("[%s]%s%s", p.logPrefix, suffix, mode), vals...)
+	p.logger.Log(lvl, fmt.Sprintf("[%s]%s%s", p.logPrefix, suffix, mode), vals...)
+}
+
+// execLogLvl keeps the per-block log lines of fork validation (newPayload) at Trace. The
+// forkchoice head line stays at Info: it reports each new head, not every validated block.
+func execLogLvl(isForkValidation bool, lvl log.Lvl) log.Lvl {
+	if isForkValidation {
+		return log.LvlTrace
+	}
+	return lvl
 }

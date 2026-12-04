@@ -22,7 +22,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/status"
@@ -64,9 +66,13 @@ func NewRemoteBackend(client remoteproto.ETHBACKENDClient, db kv.RoDB, blockRead
 	}
 }
 
+// BlockReader returns the block reader that RemoteBackend wraps.
+func (back *RemoteBackend) BlockReader() dbservices.FullBlockReader { return back.blockReader }
+
 func (back *RemoteBackend) CanPruneTo(currentBlockInDB uint64) (canPruneBlocksTo uint64) {
 	return back.blockReader.CanPruneTo(currentBlockInDB)
 }
+
 func (back *RemoteBackend) HeadersRange(ctx context.Context, walker func(header *types.Header) error) error {
 	panic("not implemented")
 }
@@ -78,6 +84,7 @@ func (back *RemoteBackend) Integrity(_ context.Context, _ kv.Getter) error {
 func (back *RemoteBackend) CurrentBlock(db kv.Tx) (*types.Block, error) {
 	panic("not implemented")
 }
+
 func (back *RemoteBackend) RawTransactions(ctx context.Context, tx kv.Getter, fromBlock, toBlock uint64) (txs [][]byte, err error) {
 	panic("not implemented")
 }
@@ -89,6 +96,7 @@ func (back *RemoteBackend) FirstTxnNumNotInSnapshots(_ kv.Getter) uint64 {
 func (back *RemoteBackend) ReadAncestor(db kv.Getter, hash common.Hash, number, ancestor uint64, maxNonCanonical *uint64) (common.Hash, uint64) {
 	panic("not implemented")
 }
+
 func (back *RemoteBackend) BlockByNumber(ctx context.Context, db kv.Tx, number uint64) (*types.Block, error) {
 	hash, ok, err := back.CanonicalHash(ctx, db, number)
 	if err != nil {
@@ -100,6 +108,7 @@ func (back *RemoteBackend) BlockByNumber(ctx context.Context, db kv.Tx, number u
 	block, _, err := back.BlockWithSenders(ctx, db, hash, number)
 	return block, err
 }
+
 func (back *RemoteBackend) BlockByHash(ctx context.Context, db kv.Tx, hash common.Hash) (*types.Block, error) {
 	number := rawdb.ReadHeaderNumber(db, hash)
 	if number == nil {
@@ -122,15 +131,23 @@ func (back *RemoteBackend) FrozenBlocks() uint64      { return back.blockReader.
 func (back *RemoteBackend) FrozenBlocksObserved() (uint64, bool) {
 	return back.blockReader.FrozenBlocksObserved()
 }
+
+func (back *RemoteBackend) IsFrozen(ctx context.Context, blockNum uint64) (bool, error) {
+	return back.blockReader.IsFrozen(ctx, blockNum)
+}
+
 func (back *RemoteBackend) FrozenBlocksInView(tx kv.Getter) uint64 {
 	return back.blockReader.FrozenBlocksInView(tx)
 }
+
 func (back *RemoteBackend) CanonicalBodyForStorage(ctx context.Context, tx kv.Getter, blockNum uint64) (body *types.BodyForStorage, err error) {
 	return back.blockReader.CanonicalBodyForStorage(ctx, tx, blockNum)
 }
+
 func (back *RemoteBackend) FreezingCfg() ethconfig.BlocksFreezing {
 	return back.blockReader.FreezingCfg()
 }
+
 func (back *RemoteBackend) EnsureVersionCompatibility() bool {
 	versionReply, err := back.remoteEthBackend.Version(context.Background(), &emptypb.Empty{}, grpc.WaitForReady(true))
 	if err != nil {
@@ -261,7 +278,14 @@ func (back *RemoteBackend) Subscribe(ctx context.Context, onNewEvent func(*remot
 	return nil
 }
 
-func (back *RemoteBackend) SubscribeLogs(ctx context.Context, onNewLogs func(reply *remoteproto.SubscribeLogsReply), requestor *atomic.Value) error {
+func (back *RemoteBackend) SubscribeLogs(ctx context.Context, onNewLogs func(reply *remoteproto.SubscribeLogsReply), onReady func(func(*remoteproto.LogsFilterRequest) error)) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	acks, err := back.newFilterAcks(ctx)
+	if err != nil {
+		return err
+	}
+	defer close(acks.done)
 	subscription, err := back.remoteEthBackend.SubscribeLogs(ctx, grpc.WaitForReady(true))
 	if err != nil {
 		if s, ok := status.FromError(err); ok {
@@ -269,7 +293,11 @@ func (back *RemoteBackend) SubscribeLogs(ctx context.Context, onNewLogs func(rep
 		}
 		return err
 	}
-	requestor.Store(subscription.Send)
+	if onReady != nil {
+		onReady(func(req *remoteproto.LogsFilterRequest) error {
+			return sendFilterUpdate(acks, subscription.Send, req, req.Ack, cancel)
+		})
+	}
 	for {
 		logs, err := subscription.Recv()
 		if errors.Is(err, io.EOF) {
@@ -279,12 +307,23 @@ func (back *RemoteBackend) SubscribeLogs(ctx context.Context, onNewLogs func(rep
 		if err != nil {
 			return err
 		}
+		if logs.FilterApplied {
+			acks.ack()
+			continue
+		}
 		onNewLogs(logs)
 	}
 	return nil
 }
 
 func (back *RemoteBackend) SubscribeReceipts(ctx context.Context, onNewReceipts func(reply *remoteproto.SubscribeReceiptsReply), onReady func(func(*remoteproto.ReceiptsFilterRequest) error)) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	acks, err := back.newFilterAcks(ctx)
+	if err != nil {
+		return err
+	}
+	defer close(acks.done)
 	subscription, err := back.remoteEthBackend.SubscribeReceipts(ctx, grpc.WaitForReady(true))
 	if err != nil {
 		if s, ok := status.FromError(err); ok {
@@ -293,7 +332,9 @@ func (back *RemoteBackend) SubscribeReceipts(ctx context.Context, onNewReceipts 
 		return err
 	}
 	if onReady != nil {
-		onReady(subscription.Send)
+		onReady(func(req *remoteproto.ReceiptsFilterRequest) error {
+			return sendFilterUpdate(acks, subscription.Send, req, req.Ack, cancel)
+		})
 	}
 	for {
 		receipts, err := subscription.Recv()
@@ -304,7 +345,77 @@ func (back *RemoteBackend) SubscribeReceipts(ctx context.Context, onNewReceipts 
 		if err != nil {
 			return err
 		}
+		if receipts.FilterApplied {
+			acks.ack()
+			continue
+		}
 		onNewReceipts(receipts)
+	}
+	return nil
+}
+
+// filterAckTimeout bounds how long a filter update waits to be sent, and then for the server's ack.
+const filterAckTimeout = 5 * time.Second
+
+var errFilterNotSent = fmt.Errorf("filter update not sent within %s", filterAckTimeout)
+
+// filterAcks matches the filter updates sent on one stream to the server's acks, which arrive in
+// request order: counting keeps the late ack of an update that stopped waiting from satisfying a later one.
+type filterAcks struct {
+	mu         sync.Mutex
+	serverAcks bool // EthBackendAPIVersion 5.0.1+
+	sent       uint64
+	acked      atomic.Uint64
+	notify     chan struct{}
+	done       chan struct{} // closed when the stream ends
+}
+
+// newFilterAcks asks the server's version before each stream opens: a stream can reconnect to an erigon of another version.
+func (back *RemoteBackend) newFilterAcks(ctx context.Context) (*filterAcks, error) {
+	v, err := back.remoteEthBackend.Version(ctx, &emptypb.Empty{})
+	if err != nil {
+		return nil, fmt.Errorf("rpcdaemon: the filter stream needs the server version: %w", err)
+	}
+	serverAcks := v.Major > 5 || v.Major == 5 && (v.Minor > 0 || v.Patch >= 1)
+	return &filterAcks{serverAcks: serverAcks, notify: make(chan struct{}, 1), done: make(chan struct{})}, nil
+}
+
+func (a *filterAcks) ack() {
+	a.acked.Add(1)
+	select {
+	case a.notify <- struct{}{}:
+	default:
+	}
+}
+
+// sendFilterUpdate sends req. With ack it returns once the server has applied req, so events
+// published after it are filtered by req; the stream's end or filterAckTimeout ends the wait.
+// A send that does not complete within filterAckTimeout closes the stream.
+func sendFilterUpdate[R any](a *filterAcks, send func(R) error, req R, ack bool, closeStream context.CancelFunc) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	sendTimer := time.AfterFunc(filterAckTimeout, closeStream)
+	err := send(req)
+	if !sendTimer.Stop() {
+		return errFilterNotSent
+	}
+	if err != nil {
+		return err
+	}
+	if !ack || !a.serverAcks {
+		return nil
+	}
+	a.sent++
+	timer := time.NewTimer(filterAckTimeout)
+	defer timer.Stop()
+	for a.acked.Load() < a.sent {
+		select {
+		case <-a.notify:
+		case <-a.done:
+			return errors.New("filter subscription closed before the update was applied")
+		case <-timer.C:
+			return fmt.Errorf("no ack of the filter update within %s", filterAckTimeout)
+		}
 	}
 	return nil
 }
@@ -312,14 +423,21 @@ func (back *RemoteBackend) SubscribeReceipts(ctx context.Context, onNewReceipts 
 func (back *RemoteBackend) TxnLookup(ctx context.Context, tx kv.Getter, txnHash common.Hash) (uint64, uint64, bool, error) {
 	return back.blockReader.TxnLookup(ctx, tx, txnHash)
 }
+
 func (back *RemoteBackend) HasSenders(ctx context.Context, tx kv.Getter, hash common.Hash, blockNum uint64) (bool, error) {
 	panic("HasSenders is low-level method, don't use it in RPCDaemon")
 }
+
 func (back *RemoteBackend) BadHeaderNumber(ctx context.Context, tx kv.Getter, hash common.Hash) (blockNum *uint64, err error) {
 	return back.blockReader.BadHeaderNumber(ctx, tx, hash)
 }
+
 func (back *RemoteBackend) BlockWithSenders(ctx context.Context, tx kv.Getter, hash common.Hash, blockNum uint64) (block *types.Block, senders []common.Address, err error) {
 	return back.blockReader.BlockWithSenders(ctx, tx, hash, blockNum)
+}
+
+func (back *RemoteBackend) BlockWithSendersAndTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockNum uint64) (block *types.Block, senders []common.Address, err error) {
+	return back.blockReader.BlockWithSendersAndTxnHashes(ctx, tx, hash, blockNum)
 }
 
 func (back *RemoteBackend) IterateFrozenBodies(_ kv.Getter, _ func(blockNum uint64, baseTxNum uint64, txCount uint64) error) error {
@@ -329,35 +447,49 @@ func (back *RemoteBackend) IterateFrozenBodies(_ kv.Getter, _ func(blockNum uint
 func (back *RemoteBackend) BodyWithTransactions(ctx context.Context, tx kv.Getter, hash common.Hash, blockNum uint64) (body *types.Body, err error) {
 	return back.blockReader.BodyWithTransactions(ctx, tx, hash, blockNum)
 }
+
+func (back *RemoteBackend) BodyWithRawTransactions(ctx context.Context, tx kv.Getter, hash common.Hash, blockNum uint64) (*types.RawBody, error) {
+	return back.blockReader.BodyWithRawTransactions(ctx, tx, hash, blockNum)
+}
+
 func (back *RemoteBackend) BodyRlp(ctx context.Context, tx kv.Getter, hash common.Hash, blockNum uint64) (bodyRlp rlp.RawValue, err error) {
 	return back.blockReader.BodyRlp(ctx, tx, hash, blockNum)
 }
+
 func (back *RemoteBackend) Body(ctx context.Context, tx kv.Getter, hash common.Hash, blockNum uint64) (body *types.Body, txCount uint32, err error) {
 	return back.blockReader.Body(ctx, tx, hash, blockNum)
 }
+
 func (back *RemoteBackend) Header(ctx context.Context, tx kv.Getter, hash common.Hash, blockNum uint64) (*types.Header, error) {
 	return back.blockReader.Header(ctx, tx, hash, blockNum)
 }
+
 func (back *RemoteBackend) HeaderByNumber(ctx context.Context, tx kv.Getter, blockNum uint64) (*types.Header, error) {
 	return back.blockReader.HeaderByNumber(ctx, tx, blockNum)
 }
+
 func (back *RemoteBackend) HeaderByHash(ctx context.Context, tx kv.Getter, hash common.Hash) (*types.Header, error) {
 	return back.blockReader.HeaderByHash(ctx, tx, hash)
 }
+
 func (back *RemoteBackend) CanonicalHash(ctx context.Context, tx kv.Getter, blockNum uint64) (common.Hash, bool, error) {
 	return back.blockReader.CanonicalHash(ctx, tx, blockNum)
 }
+
 func (back *RemoteBackend) HeaderNumber(ctx context.Context, tx kv.Getter, hash common.Hash) (*uint64, error) {
 	return back.blockReader.HeaderNumber(ctx, tx, hash)
 }
+
 func (back *RemoteBackend) IsCanonical(ctx context.Context, tx kv.Getter, hash common.Hash, blockNum uint64) (bool, error) {
 	return back.blockReader.IsCanonical(ctx, tx, hash, blockNum)
 }
+
 func (back *RemoteBackend) TxnByIdxInBlock(ctx context.Context, tx kv.Getter, blockNum uint64, i int) (types.Transaction, bool, error) {
 	return back.blockReader.TxnByIdxInBlock(ctx, tx, blockNum, i)
 }
-func (back *RemoteBackend) TxnHashByIdxInBlock(ctx context.Context, tx kv.Getter, blockNum uint64, i int) (common.Hash, bool, error) {
-	return back.blockReader.TxnHashByIdxInBlock(ctx, tx, blockNum, i)
+
+func (back *RemoteBackend) TxnHashByIdxInBlock(ctx context.Context, tx kv.Getter, blockNum, txNum uint64, i int) (common.Hash, bool, error) {
+	return back.blockReader.TxnHashByIdxInBlock(ctx, tx, blockNum, txNum, i)
 }
 
 func (back *RemoteBackend) NodeInfo(ctx context.Context, limit uint32) ([]p2p.NodeInfo, error) {

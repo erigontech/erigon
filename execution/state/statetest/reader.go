@@ -98,8 +98,17 @@ func (r *Reader) WithStorage(addr accounts.Address, key accounts.StorageKey, val
 	return r
 }
 
-// State returns a fresh writable IntraBlockState backed by this reader.
-func (r *Reader) State() *state.IntraBlockState {
+func (r *Reader) ReadAccountByPlainAddr(addr common.Address) (*accounts.Account, error) {
+	return r.ReadAccountData(accounts.InternAddress(addr))
+}
+
+func (r *Reader) HasAccount(addr common.Address) (bool, error) {
+	acc, err := r.ReadAccountByPlainAddr(addr)
+	return acc != nil, err
+}
+
+// State returns a fresh writable state backed by this reader.
+func (r *Reader) State() *state.TransactionState {
 	return state.New(r)
 }
 

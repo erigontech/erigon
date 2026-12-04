@@ -20,15 +20,12 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/phase1/core/caches"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
-	"github.com/erigontech/erigon/common/maphash"
-
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 )
@@ -46,10 +43,10 @@ type CachingBeaconState struct {
 	*raw.BeaconState
 
 	// Internals
-	publicKeyIndicies *maphash.NonConcurrentMap[uint64]
+	publicKeyIndices pubkeyIndex
 	// Caches
-	activeValidatorsCache *lru.Cache[uint64, []uint64]
-	shuffledSetsCache     *lru.Cache[common.Hash, []uint64]
+	activeValidatorsCache *lru.Cache[uint64, []uint32]
+	shuffledSetsCache     *lru.Cache[common.Hash, []uint32]
 
 	totalActiveBalanceCache     *uint64
 	totalActiveBalanceRootCache uint64
@@ -110,7 +107,7 @@ func (b *CachingBeaconState) _updateProposerIndex() (err error) {
 		beaconConfig.EpochsPerHistoricalVector
 	// Input for the seed hash.
 	mix := b.GetRandaoMix(int(mixPosition))
-	input := shuffling.GetSeed(b.BeaconConfig(), mix, epoch, b.BeaconConfig().DomainBeaconProposer)
+	input := shuffling.GetSeed(mix, epoch, b.BeaconConfig().DomainBeaconProposer)
 	slotByteArray := make([]byte, 8)
 	binary.LittleEndian.PutUint64(slotByteArray, b.Slot())
 
@@ -242,36 +239,27 @@ func (b *CachingBeaconState) _refreshActiveBalancesIfNeeded() {
 		return
 	}
 	epoch := Epoch(b)
-	b.totalActiveBalanceCache = new(uint64)
-	*b.totalActiveBalanceCache = 0
-
-	// Check global cache using block root at beginning of previous epoch
-	blockRootAtBegginingPrevEpoch, err := b.GetBlockRootAtSlot(((epoch - 1) * b.BeaconConfig().SlotsPerEpoch) - 1)
-	if err == nil {
-		if _, cachedBalance, ok := caches.ActiveValidatorsCacheGlobal.Get(epoch, blockRootAtBegginingPrevEpoch); ok && cachedBalance != 0 {
-			*b.totalActiveBalanceCache = cachedBalance
-			b.totalActiveBalanceRootCache = utils.IntegerSquareRoot(*b.totalActiveBalanceCache)
-			return
-		}
-	}
-
-	for i := 0; i < b.ValidatorSet().Length(); i++ {
-		validator := b.ValidatorSet().Get(i)
+	var total uint64
+	for _, validator := range b.ValidatorSet().All(0, b.ValidatorSet().Length()) {
 		if validator.Active(epoch) {
-			*b.totalActiveBalanceCache += validator.EffectiveBalance()
+			total += validator.EffectiveBalance()
 		}
 	}
+	b.setTotalActiveBalance(total)
+}
 
-	*b.totalActiveBalanceCache = max(b.BeaconConfig().EffectiveBalanceIncrement, *b.totalActiveBalanceCache)
-	b.totalActiveBalanceRootCache = utils.IntegerSquareRoot(*b.totalActiveBalanceCache)
+func (b *CachingBeaconState) setTotalActiveBalance(total uint64) {
+	total = max(b.BeaconConfig().EffectiveBalanceIncrement, total)
+	b.totalActiveBalanceCache = &total
+	b.totalActiveBalanceRootCache = utils.IntegerSquareRoot(total)
 }
 
 func (b *CachingBeaconState) initCaches() error {
 	var err error
-	if b.activeValidatorsCache, err = lru.New[uint64, []uint64]("beacon_active_validators_cache", activeValidatorsCacheSize); err != nil {
+	if b.activeValidatorsCache, err = lru.New[uint64, []uint32]("beacon_active_validators_cache", activeValidatorsCacheSize); err != nil {
 		return err
 	}
-	if b.shuffledSetsCache, err = lru.New[common.Hash, []uint64]("beacon_shuffled_sets_cache", shuffledSetsCacheSize); err != nil {
+	if b.shuffledSetsCache, err = lru.New[common.Hash, []uint32]("beacon_shuffled_sets_cache", shuffledSetsCacheSize); err != nil {
 		return err
 	}
 
@@ -279,15 +267,48 @@ func (b *CachingBeaconState) initCaches() error {
 }
 
 func (b *CachingBeaconState) InitBeaconState() error {
-	b.publicKeyIndicies = maphash.NewNonConcurrentMap[uint64]()
-	b.ForEachValidator(func(validator solid.Validator, i, total int) bool {
-		pk := validator.PublicKey()
-		b.publicKeyIndicies.Set(pk[:], uint64(i))
-		return true
-	})
+	b.rebuildPubkeyIndex()
+	return b.reinitCaches(nil)
+}
 
-	b.totalActiveBalanceCache = nil
-	b._refreshActiveBalancesIfNeeded()
+// InitBeaconStateSharing is InitBeaconState for a state that was decoded with the raw decode.
+// view calls its callback with a reference state that stays unchanged while the callback runs,
+// or does not call it. The state then shares the reference's registry chunks and pubkey index
+// where they match, and returns the number of shared chunks.
+func (b *CachingBeaconState) InitBeaconStateSharing(view func(func(ref *CachingBeaconState))) (int, error) {
+	var (
+		snapshot = solid.NewValidatorSet(0)
+		refBase  *pubkeyIndexBase
+		refLimit int
+	)
+	// The view may hold a lock the caller's writers wait on, so it only snapshots; snapshots are immutable.
+	view(func(ref *CachingBeaconState) {
+		snapshot = ref.ValidatorSet().SharingSnapshot()
+		refBase, refLimit = ref.publicKeyIndices.base, ref.publicKeyIndices.limit
+	})
+	decodedStateSize.Observe(float64(b.EncodingSizeSSZ()))
+	validators := b.ValidatorSet()
+	shared := validators.ShareChunks(snapshot)
+	limit := min(validators.Length(), refLimit)
+	if validators.SamePubkeys(snapshot, limit) {
+		b.publicKeyIndices = pubkeyIndexFromBase(pubkeyIndex{base: refBase, limit: limit}, validators)
+	} else {
+		b.rebuildPubkeyIndex()
+	}
+	return shared, b.reinitCaches(nil)
+}
+
+func (b *CachingBeaconState) rebuildPubkeyIndex() {
+	b.publicKeyIndices = newPubkeyIndex(b.ValidatorSet())
+}
+
+func (b *CachingBeaconState) reinitCaches(totalActiveBalance *uint64) error {
+	if totalActiveBalance == nil {
+		b.totalActiveBalanceCache = nil
+		b._refreshActiveBalancesIfNeeded()
+	} else {
+		b.setTotalActiveBalance(*totalActiveBalance)
+	}
 	b.previousStateRoot = common.Hash{}
 	if err := b.initCaches(); err != nil {
 		return err
@@ -295,7 +316,7 @@ func (b *CachingBeaconState) InitBeaconState() error {
 	if err := b._updateProposerIndex(); err != nil {
 		return err
 	}
-	if b.Version() >= clparams.Phase0Version {
+	if b.Version() == clparams.Phase0Version {
 		return b._initializeValidatorsPhase0()
 	}
 

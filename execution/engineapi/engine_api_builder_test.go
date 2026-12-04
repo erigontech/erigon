@@ -33,8 +33,8 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/empty"
+	"github.com/erigontech/erigon/execution/abi"
 	"github.com/erigontech/erigon/execution/abi/bind"
 	enginetypes "github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/engineapi/engineapitester"
@@ -62,10 +62,6 @@ func TestEngineApiClearsFreshTouchedEmptyAccount(t *testing.T) {
 }
 
 func testEngineApiClearsFreshTouchedEmptyAccount(t *testing.T, experimentalBAL bool) {
-	parallel := dbg.Exec3Parallel
-	dbg.Exec3Parallel = true
-	t.Cleanup(func() { dbg.Exec3Parallel = parallel })
-
 	ctx := t.Context()
 	logger := testlog.Logger(t, log.LvlError)
 	genesis, coinbaseKey, err := engineapitester.DefaultEngineApiTesterGenesis()
@@ -138,10 +134,6 @@ func testEngineApiClearsFreshTouchedEmptyAccount(t *testing.T, experimentalBAL b
 }
 
 func TestEngineApiClearsFreshZeroAmountWithdrawal(t *testing.T) {
-	parallel := dbg.Exec3Parallel
-	dbg.Exec3Parallel = true
-	t.Cleanup(func() { dbg.Exec3Parallel = parallel })
-
 	ctx := t.Context()
 	logger := testlog.Logger(t, log.LvlError)
 	genesis, coinbaseKey, err := engineapitester.DefaultEngineApiTesterGenesis()
@@ -567,7 +559,8 @@ func TestEngineApiMultipleSendersInBlock(t *testing.T) {
 
 		// Verify both sender nonces advanced.
 		coinbaseNonce, err := eat.RpcApiClient.GetTransactionCount(
-			crypto.PubkeyToAddress(eat.CoinbaseKey.PublicKey), rpc.LatestBlock)
+			crypto.PubkeyToAddress(eat.CoinbaseKey.PublicKey), rpc.LatestBlock,
+		)
 		require.NoError(t, err)
 		require.Equal(t, uint64(1), coinbaseNonce.Uint64())
 
@@ -748,9 +741,6 @@ func TestEngineApiBuiltBlockWithWithdrawalRequest(t *testing.T) {
 // mismatch. Independent senders let the parallel executor race each credit against
 // its reincarnation.
 func TestEngineApiBALGlamsterdamCreate2OntoFundedAddress(t *testing.T) {
-	if !dbg.Exec3Parallel {
-		t.Skip("requires parallel exec")
-	}
 	ctx := t.Context()
 	logger := testlog.Logger(t, log.LvlInfo)
 	const numProxies = 12
@@ -787,21 +777,24 @@ func TestEngineApiBALGlamsterdamCreate2OntoFundedAddress(t *testing.T) {
 			recipients[i] = proxies[i]
 			values[i] = creditWei.ToBig()
 		}
-		// One disperse tx credits every still-empty proxy, then independent senders
-		// CREATE2-deploy each proxy in the same block.
+		// The proxies must be funded while still empty, before CREATE2 in the same block.
+		// Nonces do not enforce order across independent senders, so funding has a higher fee.
 		disperseAuth, err := bind.NewKeyedTransactorWithChainID(disperserKey, chainID)
 		require.NoError(t, err)
 		disperseAuth.GasLimit = 3_000_000
+		disperseAuth.GasPrice = big.NewInt(4_000_000_000)
 		disperseAuth.Value = new(big.Int).Mul(creditWei.ToBig(), big.NewInt(numProxies))
-		_, err = disperse.DisperseEther(disperseAuth, recipients, values)
-		require.NoError(t, err)
 		for i := range proxies {
 			deployAuth, err := bind.NewKeyedTransactorWithChainID(deployerKeys[i], chainID)
 			require.NoError(t, err)
 			deployAuth.GasLimit = 500_000
+			deployAuth.GasPrice = big.NewInt(3_000_000_000)
 			_, err = factory.CreateProxy(deployAuth, salts[i])
 			require.NoError(t, err)
 		}
+		// Submit funding last to verify that fees enforce the required block order.
+		_, err = disperse.DisperseEther(disperseAuth, recipients, values)
+		require.NoError(t, err)
 		payload, err := eat.MockCl.BuildCanonicalBlock(ctx)
 		require.NoError(t, err, "proposer vs validator BAL mismatch: disperse credit + same-block CREATE2 of funded proxies")
 		bal := decodeAndValidateBAL(t, payload)
@@ -816,14 +809,11 @@ func TestEngineApiBALGlamsterdamCreate2OntoFundedAddress(t *testing.T) {
 // deploys SelfDestructInConstructor, whose constructor self-destructs to
 // itself, so under EIP-8246 the first call leaves a balance-only account and
 // the second re-creates over it with more value. The assembler runs both txs
-// on one shared IntraBlockState, so a stale selfdestructed marker from tx1
+// on one shared TransactionState, so a stale selfdestructed marker from tx1
 // would drop the preserved balance in tx2's CREATE2 and produce an invalid
 // block: newPayload validation (fresh state per tx) computes the preserved sum
 // and rejects the assembled root.
 func TestEngineApiEIP8246PreservedBalanceSurvivesCreate2Recreate(t *testing.T) {
-	if !dbg.Exec3Parallel {
-		t.Skip("requires parallel exec")
-	}
 	ctx := t.Context()
 	logger := testlog.Logger(t, log.LvlDebug)
 	senderKey, err := crypto.GenerateKey()
@@ -1056,6 +1046,159 @@ func TestEngineApiAccountLifecycleFinalizationConsistencyEIP8246(t *testing.T) {
 	})
 }
 
+// TestParallelCreate2RecreateRace stresses the parallel executor's account
+// create/self-destruct/recreate lifecycle: each block, several senders CREATE2 a
+// self-destruct-in-constructor contract at a per-sender salt (net absent after
+// the tx), recreating the same address every block, while other senders send txs
+// that touch those addresses. A read that races ahead of the create/destruct
+// write commits a stale account state -> wrong trie root -> INVALID.
+func TestParallelCreate2RecreateRace(t *testing.T) {
+	ctx := t.Context()
+	logger := testlog.Logger(t, log.LvlError)
+	genesis, coinbaseKey, err := engineapitester.DefaultEngineApiTesterGenesis()
+	require.NoError(t, err)
+	genesis.Config.AmsterdamTime = nil
+
+	const nSenders = 6
+	senderKeys := make([]*ecdsa.PrivateKey, nSenders)
+	readerKeys := make([]*ecdsa.PrivateKey, nSenders)
+	funds := new(big.Int).Exp(big.NewInt(10), big.NewInt(22), nil)
+	for i := range senderKeys {
+		senderKeys[i], err = crypto.GenerateKey()
+		require.NoError(t, err)
+		genesis.Alloc[crypto.PubkeyToAddress(senderKeys[i].PublicKey)] = types.GenesisAccount{Balance: funds}
+		readerKeys[i], err = crypto.GenerateKey()
+		require.NoError(t, err)
+		genesis.Alloc[crypto.PubkeyToAddress(readerKeys[i].PublicKey)] = types.GenesisAccount{Balance: funds}
+	}
+
+	eat, err := engineapitester.InitialiseEngineApiTester(ctx, engineapitester.EngineApiTesterInitArgs{
+		Logger: logger, DataDir: t.TempDir(), Genesis: genesis, CoinbaseKey: coinbaseKey,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, eat.Close()) })
+
+	eat.Run(t, func(ctx context.Context, t *testing.T, eat engineapitester.EngineApiTester) {
+		chainID := eat.ChainId()
+		deployAuth, err := bind.NewKeyedTransactorWithChainID(coinbaseKey, chainID)
+		require.NoError(t, err)
+		deployAuth.GasLimit = params.MaxTxnGasLimit
+		factoryAddr, _, factory, err := contracts.DeploySelfDestructFactory(deployAuth, eat.ContractBackend)
+		require.NoError(t, err)
+		_, err = eat.MockCl.BuildCanonicalBlock(ctx)
+		require.NoError(t, err)
+
+		// Precompute each sender's CREATE2 target address (factory + per-sender salt).
+		targets := make([]common.Address, nSenders)
+		salts := make([][32]byte, nSenders)
+		for i := range senderKeys {
+			salts[i][31] = byte(i + 1)
+			targets[i] = create2Addr(factoryAddr, salts[i], common.FromHex(contracts.SelfDestructInConstructorBin))
+		}
+
+		const nBlocks = 60
+		for range nBlocks {
+			for i, sk := range senderKeys {
+				// Recreate A_i (create + self-destruct in constructor => net absent).
+				depAuth, err := bind.NewKeyedTransactorWithChainID(sk, chainID)
+				require.NoError(t, err)
+				depAuth.GasLimit = 1_000_000
+				depAuth.GasPrice = big.NewInt(5_000_000_000)
+				_, err = factory.Deploy(depAuth, salts[i])
+				require.NoError(t, err)
+
+				// A different sender sends a value tx to this target, reading that
+				// address's account state the same block it is created+destructed
+				// by its deploy tx.
+				readAuth, err := bind.NewKeyedTransactorWithChainID(readerKeys[i], chainID)
+				require.NoError(t, err)
+				readAuth.GasLimit = 100_000
+				readAuth.GasPrice = big.NewInt(3_000_000_000)
+				bound := bind.NewBoundContract(targets[i], abi.ABI{}, eat.ContractBackend, eat.ContractBackend, eat.ContractBackend)
+				_, err = bound.RawTransact(readAuth, nil)
+				require.NoError(t, err)
+			}
+			_, err := eat.MockCl.BuildCanonicalBlock(ctx)
+			require.NoError(t, err)
+		}
+	})
+}
+
+// TestParallelSelfDestructReviveRace stresses the create+self-destruct+revive
+// lifecycle: each block a sender CREATE2s a self-destruct-in-constructor contract
+// at a per-sender salt (net absent), while another sender sends value to that same
+// address the same block — reviving it as a balance-only account above the
+// destruct. A read that races the create/destruct/revive writes must converge, not
+// invalidate forever.
+func TestParallelSelfDestructReviveRace(t *testing.T) {
+	ctx := t.Context()
+	logger := testlog.Logger(t, log.LvlError)
+	genesis, coinbaseKey, err := engineapitester.DefaultEngineApiTesterGenesis()
+	require.NoError(t, err)
+	genesis.Config.AmsterdamTime = nil
+
+	const nSenders = 6
+	senderKeys := make([]*ecdsa.PrivateKey, nSenders)
+	reviverKeys := make([]*ecdsa.PrivateKey, nSenders)
+	funds := new(big.Int).Exp(big.NewInt(10), big.NewInt(22), nil)
+	for i := range senderKeys {
+		senderKeys[i], err = crypto.GenerateKey()
+		require.NoError(t, err)
+		genesis.Alloc[crypto.PubkeyToAddress(senderKeys[i].PublicKey)] = types.GenesisAccount{Balance: funds}
+		reviverKeys[i], err = crypto.GenerateKey()
+		require.NoError(t, err)
+		genesis.Alloc[crypto.PubkeyToAddress(reviverKeys[i].PublicKey)] = types.GenesisAccount{Balance: funds}
+	}
+
+	eat, err := engineapitester.InitialiseEngineApiTester(ctx, engineapitester.EngineApiTesterInitArgs{
+		Logger: logger, DataDir: t.TempDir(), Genesis: genesis, CoinbaseKey: coinbaseKey,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, eat.Close()) })
+
+	eat.Run(t, func(ctx context.Context, t *testing.T, eat engineapitester.EngineApiTester) {
+		chainID := eat.ChainId()
+		deployAuth, err := bind.NewKeyedTransactorWithChainID(coinbaseKey, chainID)
+		require.NoError(t, err)
+		deployAuth.GasLimit = params.MaxTxnGasLimit
+		factoryAddr, _, factory, err := contracts.DeploySelfDestructFactory(deployAuth, eat.ContractBackend)
+		require.NoError(t, err)
+		_, err = eat.MockCl.BuildCanonicalBlock(ctx)
+		require.NoError(t, err)
+
+		targets := make([]common.Address, nSenders)
+		salts := make([][32]byte, nSenders)
+		for i := range senderKeys {
+			salts[i][31] = byte(i + 1)
+			targets[i] = create2Addr(factoryAddr, salts[i], common.FromHex(contracts.SelfDestructInConstructorBin))
+		}
+
+		const nBlocks = 60
+		for range nBlocks {
+			for i, sk := range senderKeys {
+				depAuth, err := bind.NewKeyedTransactorWithChainID(sk, chainID)
+				require.NoError(t, err)
+				depAuth.GasLimit = 1_000_000
+				depAuth.GasPrice = big.NewInt(5_000_000_000)
+				_, err = factory.Deploy(depAuth, salts[i])
+				require.NoError(t, err)
+
+				// Revive the create+self-destructed target as a balance-only account.
+				revAuth, err := bind.NewKeyedTransactorWithChainID(reviverKeys[i], chainID)
+				require.NoError(t, err)
+				revAuth.GasLimit = 100_000
+				revAuth.GasPrice = big.NewInt(3_000_000_000)
+				revAuth.Value = big.NewInt(3)
+				bound := bind.NewBoundContract(targets[i], abi.ABI{}, eat.ContractBackend, eat.ContractBackend, eat.ContractBackend)
+				_, err = bound.RawTransact(revAuth, nil)
+				require.NoError(t, err)
+			}
+			_, err := eat.MockCl.BuildCanonicalBlock(ctx)
+			require.NoErrorf(t, err, "block build/validate failed")
+		}
+	})
+}
+
 // creditWei is the fixed amount dispersed to each proxy while it is still empty
 // (0.000256 ETH, the constant seen on glamsterdam-devnet-5).
 var creditWei = uint256.NewInt(256_000_000_000_000)
@@ -1120,4 +1263,61 @@ func lastBalanceChange(ac *types.AccountChanges) *types.BalanceChange {
 		}
 	}
 	return last
+}
+
+// TestParallelBeaconRootReadRace reproduces a non-deterministic parallel-exec
+// consensus failure: the EIP-4788 block-init syscall (TxIndex -1) writes the
+// beacon-root ring-buffer slots for this block; a same-block user tx that reads
+// those slots must observe the block-init write, not the previous block's
+// committed value. When the read races ahead of the block-init write and the
+// stale base read is not caught, the tx consumes different gas and the block
+// gets a wrong trie root -> INSERT returns non-VALID. Each block's txs query the
+// current block's own timestamp so they read exactly the slots block-init wrote.
+func TestParallelBeaconRootReadRace(t *testing.T) {
+	ctx := t.Context()
+	logger := testlog.Logger(t, log.LvlError)
+	genesis, coinbaseKey, err := engineapitester.DefaultEngineApiTesterGenesis()
+	require.NoError(t, err)
+	// Run pre-Amsterdam (no BAL) to match the failing eest forks (Cancun/Prague/
+	// Osaka), where the versionMap is not BAL-pre-populated.
+	genesis.Config.AmsterdamTime = nil
+
+	const nSenders = 8
+	senderKeys := make([]*ecdsa.PrivateKey, nSenders)
+	funds := new(big.Int).Exp(big.NewInt(10), big.NewInt(22), nil)
+	for i := range senderKeys {
+		senderKeys[i], err = crypto.GenerateKey()
+		require.NoError(t, err)
+		genesis.Alloc[crypto.PubkeyToAddress(senderKeys[i].PublicKey)] = types.GenesisAccount{Balance: funds}
+	}
+
+	eat, err := engineapitester.InitialiseEngineApiTester(ctx, engineapitester.EngineApiTesterInitArgs{
+		Logger: logger, DataDir: t.TempDir(), Genesis: genesis, CoinbaseKey: coinbaseKey,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, eat.Close()) })
+
+	eat.Run(t, func(ctx context.Context, t *testing.T, eat engineapitester.EngineApiTester) {
+		chainID := eat.ChainId()
+		beaconAddr := common.HexToAddress("0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02")
+		bound := bind.NewBoundContract(beaconAddr, abi.ABI{}, eat.ContractBackend, eat.ContractBackend, eat.ContractBackend)
+
+		const nBlocks = 80
+		ts := uint64(1_700_000_000)
+		for b := range nBlocks {
+			ts += 12
+			calldata := make([]byte, 32)
+			binary.BigEndian.PutUint64(calldata[24:], ts)
+			for _, sk := range senderKeys {
+				auth, err := bind.NewKeyedTransactorWithChainID(sk, chainID)
+				require.NoError(t, err)
+				auth.GasLimit = 100_000
+				auth.GasPrice = big.NewInt(5_000_000_000)
+				_, err = bound.RawTransact(auth, calldata)
+				require.NoError(t, err)
+			}
+			_, err := eat.MockCl.BuildCanonicalBlock(ctx, engineapitester.WithTimestamp(ts))
+			require.NoErrorf(t, err, "block %d (ts %d) failed to build/validate", b, ts)
+		}
+	})
 }

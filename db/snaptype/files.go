@@ -59,6 +59,7 @@ func FileMask(from, to uint64, fileType string) string {
 func SegmentFileName(version Version, from, to uint64, t Enum) string {
 	return FileName(version, from, to, t.String()) + ".seg"
 }
+
 func IdxFileName(version Version, from, to uint64, fType string) string {
 	return FileName(version, from, to, fType) + ".idx"
 }
@@ -66,6 +67,7 @@ func IdxFileName(version Version, from, to uint64, fType string) string {
 func SegmentFileMask(from, to uint64, t Enum) string {
 	return FileMask(from, to, t.String()) + ".seg"
 }
+
 func IdxFileMask(from, to uint64, fType string) string {
 	return FileMask(from, to, fType) + ".idx"
 }
@@ -122,6 +124,7 @@ func FilterExt(in []FileInfo, expectExt string) (out []FileInfo) {
 	})
 	return out
 }
+
 func FilesWithExt(dir string, expectExt string) ([]FileInfo, error) {
 	files, err := ParseDir(dir)
 	if err != nil {
@@ -142,18 +145,10 @@ func IsStateFileV2(name string) bool {
 	return StateFileRegex.MatchString(name)
 }
 
-func IsCaplin(dir string, fileName string) bool {
-	if strings.Contains(fileName, "caplin") || strings.Contains(dir, "caplin") {
-		return true
-	}
-	return false
-}
-
 func ParseFileName(dir, fileName string) (res FileInfo, isE3Seedable bool, ok bool) {
 	res.Path = filepath.Join(dir, fileName)
 	res.Ext = filepath.Ext(fileName)
 	res.name = fileName
-	caplin := IsCaplin(dir, fileName)
 
 	fileName = filepath.Base(fileName)
 
@@ -260,14 +255,10 @@ func ParseFileName(dir, fileName string) (res FileInfo, isE3Seedable bool, ok bo
 		}
 		res.From, res.To, res.TypeString, res.CaplinTypeString = uint64(from), uint64(to), typeString, typeString
 		res.Type, ok = ParseFileType(typeString)
-		if ok {
-			res.CaplinTypeString = res.Type.Name()
-		} else if !caplin {
-			return res, isStateFile, false
+		if !ok {
+			return res, false, false
 		}
-	}
-	if caplin {
-		return res, isStateFile, true
+		res.CaplinTypeString = res.Type.Name()
 	}
 	return res, isStateFile, true
 }
@@ -360,19 +351,19 @@ func IsSeedableExtension(name string) bool {
 //   - avoiding having too much files:
 //     more files(shards) - means "more metadata", "more lookups for non-indexed queries", "more dictionaries", "more bittorrent connections", ...
 //     less files - means small files will be removed after merge (no peers for this files).
-const Erigon2OldMergeLimit = 500_000
-const Erigon2MergeLimit = 100_000
-const CaplinMergeLimit = 10_000
+const (
+	Erigon2OldMergeLimit  = 500_000
+	Erigon2MergeLimit     = 100_000
+	CaplinMergeLimit      = 10_000
+	Erigon2MinSegmentSize = 1_000
+)
 
-// MergedDirName holds files a merge has superseded. Peers that
-// handshaked on an earlier manifest generation still ask for these by
-// info-hash, which lives in the .torrent metadata rather than being
-// derived from the file's location, so the bytes stay servable from a
-// storage root of this name. The ReadDir-based scans skip directories,
-// which is what takes the file out of the canonical set.
+// MergedDirName holds files a merge has superseded. A peer that handshaked on an
+// earlier manifest generation still asks for them by info-hash, which lives in
+// the .torrent metadata rather than being derived from the file's location, so
+// the bytes stay servable from a storage root of this name. The ReadDir-based
+// scans skip directories, which is what takes the file out of the canonical set.
 const MergedDirName = ".merged"
-
-const Erigon2MinSegmentSize = 1_000
 
 var MergeSteps = []uint64{100_000, 10_000}
 
@@ -383,7 +374,7 @@ type FileInfo struct {
 	name, Path, Ext string
 	Type            Type
 
-	CaplinTypeString string // part of file-name - without version, range, ext
+	CaplinTypeString string // canonical parsed type name, or "salt" for salt files
 	TypeString       string
 }
 

@@ -74,7 +74,7 @@ var cmdHistoryWalkDump = &cobra.Command{
 		}
 
 		dirs := datadir.New(datadirCli)
-		db, err := openDB(cmd.Context(), dbCfg(dbcfg.ChainDB, dirs.Chaindata), true, chain, logger)
+		db, err := openDB(cmd.Context(), dbCfg(dbcfg.ChainDB, dirs.Chaindata), true, logger)
 		if err != nil {
 			logger.Error("open DB", "err", err)
 			return

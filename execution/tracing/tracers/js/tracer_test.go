@@ -20,18 +20,26 @@
 package js
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -55,7 +63,7 @@ func runTrace(tracer *tracers.Tracer, vmctx *vmContext, chaincfg *chain.Config, 
 		gasLimit uint64 = 31000
 		startGas        = mdgas.MdGas{Execution: 10000}
 		value           = uint256.Int{}
-		contract        = *vm.NewContract(accounts.ZeroAddress, accounts.ZeroAddress, accounts.ZeroAddress, value)
+		contract        = *vm.NewContract(accounts.ZeroAddress, accounts.ZeroAddress, value)
 	)
 	contract.Code = []byte{byte(vm.PUSH1), 0x1, byte(vm.PUSH1), 0x1, 0x0}
 	if contractCode != nil {
@@ -63,11 +71,11 @@ func runTrace(tracer *tracers.Tracer, vmctx *vmContext, chaincfg *chain.Config, 
 	}
 
 	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, accounts.ZeroAddress.Value(), nil, gasLimit, nil, nil), contract.Caller())
-	tracer.OnEnter(0, byte(vm.CALL), contract.Caller(), contract.Address(), false, []byte{}, startGas.Total(), value, contractCode)
-	ret, endGas, _, err := env.Run(contract, startGas, []byte{}, false)
-	tracer.OnExit(0, ret, startGas.Total()-endGas.Total(), err, true)
+	tracer.EmitEnter(0, byte(vm.CALL), contract.Caller(), contract.Address(), false, nil, startGas, value, contractCode)
+	ret, endGas, gasUsed, err := env.Run(contract, startGas, []byte{}, false)
+	tracer.EmitExit(0, ret, gasUsed, err, true)
 	// Rest gas assumes no refund
-	tracer.OnTxEnd(&types.Receipt{GasUsed: gasLimit - endGas.Total()}, nil)
+	tracer.EmitTxEnd(&types.Receipt{GasUsed: gasLimit - endGas.Total()}, mdgas.TxnGasUsage{}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -141,6 +149,14 @@ func TestTracer(t *testing.T) {
 			want:     "",
 			fail:     "reached limit for padding memory slice: 1049568 at step (<eval>:1:83(20))    in server-side tracer function 'step'",
 			contract: []byte{byte(vm.PUSH1), byte(0xff), byte(vm.PUSH1), byte(0x00), byte(vm.MSTORE8), byte(vm.STOP)},
+		}, {
+			code: "{step: function() { var f = function() { f() }; f() }, fault: function() {}, result: function() {}}",
+			want: "",
+			fail: "tracer exceeded the maximum call stack size of 4096    in server-side tracer function 'step'",
+		}, {
+			code: "{step: function() {}, fault: function() {}, result: function() { var o = {get a() { return o.a }}; return o }}",
+			want: "",
+			fail: "tracer exceeded the maximum call stack size of 4096    in server-side tracer function 'result'",
 		}, { // tests ctx.coinbase
 			code: "{lengths: [], step: function(log) { }, fault: function() {}, result: function(ctx) { var coinbase = ctx.coinbase; return toAddress(coinbase); }}",
 			want: `{"0":0,"1":0,"2":0,"3":0,"4":0,"5":0,"6":0,"7":0,"8":0,"9":0,"10":0,"11":0,"12":0,"13":0,"14":0,"15":0,"16":0,"17":0,"18":0,"19":0}`,
@@ -179,14 +195,14 @@ func TestHaltBetweenSteps(t *testing.T) {
 	}
 	env := vm.NewEVM(evmtypes.BlockContext{BlockNumber: 1}, evmtypes.TxContext{GasPrice: *uint256.NewInt(1)}, state.New(state.NewNoopReader()), chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
 	scope := &vm.CallContext{
-		Contract: *vm.NewContract(accounts.ZeroAddress, accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{}),
+		Contract: *vm.NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{}),
 	}
 	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, accounts.ZeroAddress.Value(), new(uint256.Int), 0, new(uint256.Int), nil), accounts.ZeroAddress)
-	tracer.OnEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, []byte{}, 0, uint256.Int{}, []byte{})
-	tracer.OnOpcode(0, 0, 0, 0, scope, nil, 0, nil)
+	tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, []byte{}, mdgas.MdGas{}, uint256.Int{}, []byte{})
+	tracer.EmitOpcode(0, 0, mdgas.MdGas{}, mdgas.MdGasCost{}, scope, nil, 0, nil)
 	timeout := errors.New("stahp")
 	tracer.Stop(timeout)
-	tracer.OnOpcode(0, 0, 0, 0, scope, nil, 0, nil)
+	tracer.EmitOpcode(0, 0, mdgas.MdGas{}, mdgas.MdGasCost{}, scope, nil, 0, nil)
 
 	if _, err := tracer.GetResult(); !strings.Contains(err.Error(), timeout.Error()) {
 		t.Errorf("Expected timeout error, got %v", err)
@@ -204,8 +220,8 @@ func TestNoStepExec(t *testing.T) {
 		}
 		env := vm.NewEVM(evmtypes.BlockContext{BlockNumber: 1}, evmtypes.TxContext{GasPrice: *uint256.NewInt(100)}, state.New(state.NewNoopReader()), chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
 		tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, accounts.ZeroAddress.Value(), new(uint256.Int), 0, new(uint256.Int), nil), accounts.ZeroAddress)
-		tracer.OnEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, []byte{}, 1000, uint256.Int{}, []byte{})
-		tracer.OnExit(0, nil, 0, nil, false)
+		tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, []byte{}, mdgas.MdGas{Execution: 1000}, uint256.Int{}, []byte{})
+		tracer.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
 		ret, err := tracer.GetResult()
 		if err != nil {
 			t.Fatal(err)
@@ -258,8 +274,50 @@ func TestIsPrecompile(t *testing.T) {
 	}
 }
 
+func TestAccountRead(t *testing.T) {
+	tracer, err := newJsTracer(`{
+		read: null,
+		accountRead: function(addr, db, ctx) {
+			this.read = {address: toHex(addr), code: toHex(db.getCode(addr)), from: toHex(ctx.from)};
+		},
+		fault: function() {},
+		result: function() { return this.read; }
+	}`, nil, nil)
+	require.NoError(t, err)
+	require.NotNil(t, tracer.OnAccountRead)
+	ibs := state.New(state.NewNoopReader())
+	t.Cleanup(ibs.Close)
+	addr := accounts.InternAddress(common.HexToAddress("0x1000"))
+	from := accounts.InternAddress(common.HexToAddress("0x2000"))
+	require.NoError(t, ibs.SetCode(addr, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+	env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, addr.Value(), nil, 100_000, nil, nil), from)
+	tracer.OnEnterV2(0, byte(vm.CALL), from, addr, false, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, nil)
+	tracer.OnAccountRead(addr)
+	result, err := tracer.GetResult()
+	require.NoError(t, err)
+	require.JSONEq(t, `{"address":"0x0000000000000000000000000000000000001000","code":"0x00","from":"0x0000000000000000000000000000000000002000"}`, string(result))
+}
+
+func TestAccountReadError(t *testing.T) {
+	tracer, err := newJsTracer(`{
+		reads: 0,
+		accountRead: function() { this.reads++; throw new Error("read failed"); },
+		fault: function() {},
+		result: function() { return this.reads; }
+	}`, nil, nil)
+	require.NoError(t, err)
+	require.NotNil(t, tracer.OnAccountRead)
+	tracer.OnAccountRead(accounts.ZeroAddress)
+	tracer.OnAccountRead(accounts.ZeroAddress)
+	result, err := tracer.GetResult()
+	require.ErrorContains(t, err, "read failed")
+	require.ErrorContains(t, err, "tracer function 'accountRead'")
+	require.JSONEq(t, `1`, string(result))
+}
+
 func TestEnterExit(t *testing.T) {
-	//c := vm.NewJumpDestCache(16)
+	// c := vm.NewJumpDestCache(16)
 	// test that either both or none of enter() and exit() are defined
 	if _, err := newJsTracer("{step: function() {}, fault: function() {}, result: function() { return null; }, enter: function() {}}", new(tracers.Context), nil); err == nil {
 		t.Fatal("tracer creation should've failed without exit() definition")
@@ -268,23 +326,128 @@ func TestEnterExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	// test that the enter and exit method are correctly invoked and the values passed
-	tracer, err := newJsTracer("{enters: 0, exits: 0, enterGas: 0, gasUsed: 0, step: function() {}, fault: function() {}, result: function() { return {enters: this.enters, exits: this.exits, enterGas: this.enterGas, gasUsed: this.gasUsed} }, enter: function(frame) { this.enters++; this.enterGas = frame.getGas(); }, exit: function(res) { this.exits++; this.gasUsed = res.getGasUsed(); }}", new(tracers.Context), nil)
+	tracer, err := newJsTracer(`{
+		enters: 0, exits: 0,
+		step: function() {},
+		fault: function() {},
+		result: function() {
+			return {enters: this.enters, exits: this.exits, enterGas: this.enterGas,
+				stateGasReservoir: this.stateGas, gasUsed: this.gasUsed,
+				stateGasUsed: this.stateGasUsed};
+		},
+		enter: function(frame) {
+			this.enters++;
+			this.enterGas = frame.getGas();
+			this.stateGas = frame.getStateGas();
+		},
+		exit: function(res) {
+			this.exits++;
+			this.gasUsed = res.getGasUsed();
+			this.stateGasUsed = res.getStateGasUsed();
+		}
+	}`, new(tracers.Context), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	scope := &vm.CallContext{
-		Contract: *vm.NewContract(accounts.ZeroAddress, accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{}),
+		Contract: *vm.NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{}),
 	}
-	tracer.OnEnter(1, byte(vm.CALL), scope.Contract.Caller(), scope.Contract.Address(), false, []byte{}, 1000, uint256.Int{}, []byte{})
-	tracer.OnExit(1, []byte{}, 400, nil, false)
+	tracer.EmitEnter(1, byte(vm.CALL), scope.Contract.Caller(), scope.Contract.Address(), false, []byte{}, mdgas.MdGas{Execution: 1000, State: 200}, uint256.Int{}, []byte{})
+	tracer.EmitExit(1, []byte{}, mdgas.MdGasUsage{Execution: 400, State: -30, StateSpill: 10}, nil, false)
 
 	have, err := tracer.GetResult()
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"enters":1,"exits":1,"enterGas":1000,"gasUsed":400}`
+	want := `{"enters":1,"exits":1,"enterGas":1000,"stateGasReservoir":200,"gasUsed":400,"stateGasUsed":-30}`
 	if string(have) != want {
 		t.Errorf("Number of invocations of enter() and exit() is wrong. Have %s, want %s\n", have, want)
+	}
+}
+
+func TestFaultStateGasWithoutStep(t *testing.T) {
+	tracer, err := newJsTracer(`{
+		fault: function(log) {
+			this.gas = [log.getGas(), log.getStateGas(), log.getCost(), log.getStateGasCost()];
+		},
+		result: function() { return this.gas; }
+	}`, nil, nil)
+	require.NoError(t, err)
+	tracer.EmitFault(0, byte(vm.SSTORE), mdgas.MdGas{Execution: 100, State: 200}, mdgas.MdGasCost{Execution: 10, State: -300}, nil, 1, vm.ErrOutOfGas)
+	result, err := tracer.GetResult()
+	require.NoError(t, err)
+	require.JSONEq(t, `[100,200,10,-300]`, string(result))
+}
+
+func TestLegacyCallGasUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		clear bool
+	}{
+		{name: "state spill"},
+		{name: "state refill", clear: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracer, err := newJsTracer("callTracerLegacy", nil, nil)
+			require.NoError(t, err)
+			ibs := state.New(state.NewNoopReader())
+			t.Cleanup(ibs.Close)
+			parent := accounts.InternAddress(common.HexToAddress("0x2000"))
+			child := accounts.InternAddress(common.HexToAddress("0x1000"))
+			require.NoError(t, ibs.SetCode(parent, []byte{
+				byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0),
+				byte(vm.PUSH2), 0x10, 0x00, byte(vm.GAS), byte(vm.CALL), byte(vm.POP), byte(vm.STOP),
+			}, tracing.CodeChangeUnspecified))
+			value := byte(1)
+			if tc.clear {
+				require.NoError(t, ibs.SetState(child, accounts.InternKey(common.Hash{}), *uint256.NewInt(1)))
+				value = 0
+			}
+			require.NoError(t, ibs.SetCode(child, []byte{
+				byte(vm.PUSH1), value, byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.STOP),
+			}, tracing.CodeChangeUnspecified))
+			var childUsage mdgas.MdGasUsage
+			onExit := tracer.OnExitV2
+			tracer.OnExitV2 = func(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {
+				if depth == 1 {
+					childUsage = gasUsed
+				}
+				onExit(depth, output, gasUsed, err, reverted)
+			}
+			blockCtx := evmtypes.BlockContext{Transfer: misc.Transfer}
+			env := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+			tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, parent.Value(), nil, 500_000, nil, nil), accounts.ZeroAddress)
+			_, _, _, err = env.Call(accounts.ZeroAddress, parent, nil,
+				mdgas.MdGas{Execution: 500_000, State: params.StateGasPerStorageSet / 2}, uint256.Int{}, false)
+			require.NoError(t, err)
+			if tc.clear {
+				require.Negative(t, childUsage.State)
+			} else {
+				require.Positive(t, childUsage.StateSpill)
+			}
+			tracer.EmitTxEnd(&types.Receipt{}, mdgas.TxnGasUsage{}, nil)
+			result, err := tracer.GetResult()
+			require.NoError(t, err)
+			var output struct {
+				StateGas string `json:"stateGasReservoir"`
+				Calls    []struct {
+					GasUsed      string         `json:"gasUsed"`
+					StateGas     string         `json:"stateGasReservoir"`
+					StateGasUsed *hexutil.Int64 `json:"stateGasUsed"`
+				} `json:"calls"`
+			}
+			require.NoError(t, json.Unmarshal(result, &output))
+			require.Len(t, output.Calls, 1)
+			require.Equal(t, uint256.NewInt(childUsage.Execution).Hex(), output.Calls[0].GasUsed)
+			require.NotNil(t, output.Calls[0].StateGasUsed)
+			require.EqualValues(t, childUsage.State, *output.Calls[0].StateGasUsed)
+			wantStateGas := uint256.NewInt(params.StateGasPerStorageSet / 2).Hex()
+			require.Equal(t, wantStateGas, output.StateGas)
+			require.Equal(t, wantStateGas, output.Calls[0].StateGas)
+			again, err := tracer.GetResult()
+			require.NoError(t, err)
+			require.JSONEq(t, string(result), string(again))
+		})
 	}
 }
 
@@ -316,4 +479,226 @@ func TestSetup(t *testing.T) {
 	if string(have) != `"bar"` {
 		t.Errorf("tracer returned wrong result. have: %s, want: \"bar\"\n", string(have))
 	}
+}
+
+func TestGetCodeBufferDoesNotAliasState(t *testing.T) {
+	tracer, err := newJsTracer(`{done: false, step: function(log, db) {
+		if (this.done) { return; }
+		var code = db.getCode(log.contract.getAddress());
+		for (var i = 0; i < code.length; i++) { code[i] = 0xfe; }
+		this.done = true;
+	}, fault: function() {}, result: function() { return this.done; }}`, nil, nil)
+	require.NoError(t, err)
+	code := []byte{byte(vm.PUSH1), 0x1, byte(vm.POP), byte(vm.STOP)}
+	want := bytes.Clone(code)
+	ibs := state.New(state.NewNoopReader())
+	t.Cleanup(ibs.Close)
+	addr := accounts.InternAddress(common.HexToAddress("0x1000"))
+	require.NoError(t, ibs.SetCode(addr, code, tracing.CodeChangeUnspecified))
+
+	env := vm.NewEVM(evmtypes.BlockContext{Transfer: misc.Transfer}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, addr.Value(), nil, 100_000, nil, nil), accounts.ZeroAddress)
+	_, _, _, err = env.Call(accounts.ZeroAddress, addr, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	tracer.EmitTxEnd(&types.Receipt{}, mdgas.TxnGasUsage{}, nil)
+	result, err := tracer.GetResult()
+	require.NoError(t, err)
+	require.JSONEq(t, `true`, string(result))
+
+	got, err := ibs.GetCode(addr)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+func TestConstructorStopsWhenCancelled(t *testing.T) {
+	t.Parallel()
+	for name, code := range map[string]string{
+		"tracer body":                   "(function(){ while (true) {} })()",
+		"setup":                         "{result: function() {}, fault: function() {}, setup: function() { while (true) {} }}",
+		"getter":                        "{get result() { while (true) {} }, fault: function() {}}",
+		"getter throws a looping proxy": "{get result() { throw new Proxy({}, {getPrototypeOf: function() { while (true) {} }}) }, fault: function() {}}",
+		"getter throws a proxy that loops when printed": "{get result() { throw new Proxy({}, {get: function() { while (true) {} }}) }, fault: function() {}}",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond) // long enough to reach the loop
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := newJsTracer(code, &tracers.Context{Ctx: ctx}, nil)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				require.Error(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("the tracer constructor did not stop")
+			}
+		})
+	}
+}
+
+func TestTracerErrorDoesNotRunJavaScript(t *testing.T) {
+	t.Parallel()
+	const trap = `new Proxy({}, {getPrototypeOf: function() { throw new Error("trap") }})`
+	for name, code := range map[string]string{
+		"constructor": `{get result() { throw ` + trap + ` }, fault: function() {}}`,
+		"result":      `{result: function() { throw ` + trap + ` }, fault: function() {}}`,
+		"step":        `{step: function() { throw ` + trap + ` }, result: function() {}, fault: function() {}}`,
+		"marshal":     `{result: function() { return {toJSON: function() { throw ` + trap + ` }} }, fault: function() {}}`,
+		"interrupt while printing": `{result: function() {
+			var a = []; Object.defineProperty(a, Symbol.iterator, {get: function() { throw ` + trap + ` }})
+			throw {toString: function() { return toHex(a) }}
+		}, fault: function() {}}`,
+		"converter": `{setup: function() {
+			var f = function() { throw ` + trap + ` }
+			Math.floor = f; Math.ceil = f; String.prototype.split = f
+		}, result: function() {}, fault: function() {}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var err error
+			require.NotPanics(t, func() {
+				var tracer *tracers.Tracer
+				if tracer, err = newJsTracer(code, new(tracers.Context), nil); err == nil {
+					_, err = runTrace(tracer, testCtx(), chain.AllProtocolChanges, nil)
+				}
+			})
+			require.Error(t, err)
+			require.NotPanics(t, func() { _ = errors.Is(err, io.EOF) })
+		})
+	}
+}
+
+func TestTimeoutWhilePrintingInterruptIsKept(t *testing.T) {
+	t.Parallel()
+	const code = `{result: function() {
+		var a = []; Object.defineProperty(a, Symbol.iterator, {get: function() { throw {toString: function() { while (true) {} }} }})
+		toHex(a)
+	}, fault: function() {}}`
+	tracer, err := newJsTracer(code, new(tracers.Context), nil)
+	require.NoError(t, err)
+	timeout := errors.New("execution timeout")
+	defer time.AfterFunc(100*time.Millisecond, func() { tracer.Stop(timeout) }).Stop()
+	_, err = tracer.GetResult()
+	require.ErrorIs(t, err, timeout)
+}
+
+func TestMarshalErrorDescribesStackOverflow(t *testing.T) {
+	t.Parallel()
+	tracer, err := newJsTracer(`{result: function() { return {toJSON: function() { throw {toString: function() { return String(this) }} }} }, fault: function() {}}`, new(tracers.Context), nil)
+	require.NoError(t, err)
+	_, err = runTrace(tracer, testCtx(), chain.AllProtocolChanges, nil)
+	require.ErrorContains(t, err, "maximum call stack size")
+}
+
+func TestTracerInterfaceErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		code string
+		want string
+	}{
+		{"null", `null`, "Cannot convert undefined or null to object"},
+		{"undefined", `undefined`, "Cannot convert undefined or null to object"},
+		{"result getter throws", `{get result() { throw 1 }, fault: function() {}}`, "1 at"},
+		{"fault getter throws", `{result: function() {}, get fault() { throw new Error("boom") }}`, "boom"},
+		{"step getter throws", `{result: function() {}, fault: function() {}, get step() { throw new Error("boom") }}`, "boom"},
+		{"accountRead getter throws", `{result: function() {}, fault: function() {}, get accountRead() { throw new Error("boom") }}`, "boom"},
+		{"exit getter throws", `{result: function() {}, fault: function() {}, enter: function() {}, get exit() { throw new Error("boom") }}`, "boom"},
+		{"setup getter throws", `{result: function() {}, fault: function() {}, get setup() { throw new Error("boom") }}`, "boom"},
+		{"result getter recurses", `{get result() { return this.result }, fault: function() {}}`, "maximum call stack size"},
+		{"setup recurses", `{result: function() {}, fault: function() {}, setup: function() { this.setup() }}`, "maximum call stack size"},
+		{"primitive", `1`, "trace object must expose a function result()"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var err error
+			require.NotPanics(t, func() {
+				_, err = newJsTracer(tt.code, new(tracers.Context), nil)
+			})
+			require.ErrorContains(t, err, tt.want)
+		})
+	}
+
+	tracer, err := newJsTracer(`{result: function() {}, fault: function() {}}`, new(tracers.Context), nil)
+	require.NoError(t, err)
+	require.Nil(t, tracer.OnAccountRead)
+}
+
+// A tracer walking the call tree recurses once per call frame, and EVM calls nest up to 1024 deep
+// when the 63/64 gas rule does not apply. Recursion through a native callback, as in
+// callTracerLegacy's finalize, uses two frames per level.
+func TestTracerRecursionAsDeepAsCallFrames(t *testing.T) {
+	code := `{result: function() {}, fault: function() {}, setup: function() {
+		var walk = function(depth) { return depth == 0 ? 0 : 1 + walk(depth - 1) };
+		walk(1025);
+		var finalize = function(depth) { return depth == 0 ? [] : [depth - 1].map(finalize, this) };
+		finalize(1025);
+	}}`
+	_, err := newJsTracer(code, new(tracers.Context), nil)
+	require.NoError(t, err)
+}
+
+func TestEmptyInputAndOutputAreEmptyBuffers(t *testing.T) {
+	tracer, err := newJsTracer(`{step: function() {}, fault: function() {}, result: function(ctx) { return toHex(ctx.input) + toHex(ctx.output); }}`, nil, nil)
+	require.NoError(t, err)
+	res, err := runTrace(tracer, testCtx(), chain.AllProtocolChanges, nil)
+	require.NoError(t, err)
+	require.JSONEq(t, `"0x0x"`, string(res))
+}
+
+func TestTopLevelPrimitiveResults(t *testing.T) {
+	run := func(result string) (json.RawMessage, error) {
+		tracer, err := newJsTracer(`{step: function() {}, fault: function() {}, result: function(ctx) { return `+result+`; }}`, nil, nil)
+		require.NoError(t, err)
+		return runTrace(tracer, testCtx(), chain.AllProtocolChanges, nil)
+	}
+	res, err := run(`'to=' + toHex(ctx.to)`)
+	require.NoError(t, err)
+	require.JSONEq(t, `"to=0x0000000000000000000000000000000000000000"`, string(res))
+
+	res, err = run(`'é ' + '😀'`)
+	require.NoError(t, err)
+	require.JSONEq(t, `"é 😀"`, string(res), "a non-ASCII string is a JSON string")
+	res, err = run(`'😀'.slice(0, 1)`)
+	require.NoError(t, err)
+	require.Equal(t, `"\ud83d"`, string(res), "a lone high surrogate keeps its code unit, as JSON.stringify does")
+	res, err = run(`'😀'.slice(1)`)
+	require.NoError(t, err)
+	require.Equal(t, `"\ude00"`, string(res), "a lone low surrogate keeps its code unit")
+
+	for _, nonFinite := range []string{`NaN`, `Infinity`, `-Infinity`} {
+		_, err = run(nonFinite)
+		require.Error(t, err, "%s has no JSON encoding", nonFinite)
+	}
+	res, err = run(`-0`)
+	require.NoError(t, err)
+	require.Equal(t, `-0`, string(res))
+
+	res, err = run(`(String.prototype.toJSON = function() { return 'changed'; }, 'original')`)
+	require.NoError(t, err)
+	require.JSONEq(t, `"original"`, string(res), "JSON.stringify reads no toJSON hook of a primitive")
+	res, err = run(`(Number.prototype.toJSON = function() { return 'changed'; }, 1)`)
+	require.NoError(t, err)
+	require.JSONEq(t, `1`, string(res))
+
+	res, err = run(`(BigInt.prototype.toJSON = function(key) { return key === '' ? 'root' : 'member ' + key; }, 42n)`)
+	require.NoError(t, err)
+	require.JSONEq(t, `"root"`, string(res), "a root value gets the key \"\"")
+
+	undefinedRes, err := run(`undefined`)
+	require.NoError(t, err)
+	symbolRes, err := run(`Symbol('x')`)
+	require.NoError(t, err)
+	require.Equal(t, string(undefinedRes), string(symbolRes), "JSON.stringify treats undefined and a Symbol the same")
+	for _, hookResult := range []string{`undefined`, `Symbol('x')`, `function() {}`} {
+		res, err = run(`(BigInt.prototype.toJSON = function() { return ` + hookResult + `; }, 42n)`)
+		require.NoError(t, err, hookResult)
+		require.Equal(t, string(undefinedRes), string(res), "a BigInt hook that returns %s gives an undefined result", hookResult)
+	}
+
+	_, nestedErr := run(`{amount: 42n}`)
+	require.Error(t, nestedErr)
+	_, err = run(`42n`)
+	require.EqualError(t, err, nestedErr.Error(), "a top-level BigInt fails as a nested one does")
 }

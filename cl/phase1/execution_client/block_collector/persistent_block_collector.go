@@ -19,6 +19,7 @@ package block_collector
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -128,6 +129,7 @@ func NewPersistentBlockCollector(
 		logger.Error("[PersistentBlockCollector] Failed to open database", "err", err, "path", persistDir)
 		return nil
 	}
+
 	return &PersistentBlockCollector{
 		db:             db,
 		persistDir:     persistDir,
@@ -143,7 +145,7 @@ func (p *PersistentBlockCollector) AddBlock(block *cltypes.BeaconBlock) error {
 	defer p.mu.Unlock()
 
 	if p.db == nil {
-		return fmt.Errorf("database not initialized")
+		return errors.New("database not initialized")
 	}
 
 	payload := block.Body.ExecutionPayload
@@ -164,7 +166,7 @@ func (p *PersistentBlockCollector) AddGloasBlock(block *cltypes.BeaconBlock, env
 	defer p.mu.Unlock()
 
 	if p.db == nil {
-		return fmt.Errorf("database not initialized")
+		return errors.New("database not initialized")
 	}
 
 	payload := envelope.Message.Payload
@@ -234,7 +236,7 @@ func (p *PersistentBlockCollector) Flush(ctx context.Context) error {
 	defer p.releaseOversizedScratch()
 
 	if p.db == nil {
-		return fmt.Errorf("database not initialized")
+		return errors.New("database not initialized")
 	}
 
 	// Pre-Flush: drop cached entries that are unreachable from the EL's
@@ -533,7 +535,7 @@ func (p *PersistentBlockCollector) decodeBlock(v []byte) (*types.Block, error) {
 	}
 
 	body := executionPayload.Body()
-	txs, err := types.DecodeTransactions(body.Transactions)
+	txs, err := execution_client.DecodePayloadTransactions(executionPayload)
 	if err != nil {
 		return nil, err
 	}
@@ -688,6 +690,7 @@ func (p *PersistentBlockCollector) doForkChoiceUpdate(ctx context.Context, lastB
 	if lastBlock.HeaderNoCopy().SlotNumber != nil {
 		fcuVersion = clparams.GloasVersion
 	}
+	// Only consensus checkpoints may set safe and finalized; zero hashes leave the EL's markers unchanged.
 	if _, err := p.engine.ForkChoiceUpdate(ctx, common.Hash{}, common.Hash{}, lastBlockHash, nil, fcuVersion); err != nil {
 		p.logger.Warn("[BlockCollector] Failed to update fork choice", "err", err)
 	}
@@ -728,6 +731,9 @@ func (p *PersistentBlockCollector) HasBlock(blockNumber uint64) bool {
 
 // Close closes the database
 func (p *PersistentBlockCollector) Close() error {
+	if p == nil {
+		return nil
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 

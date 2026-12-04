@@ -36,7 +36,6 @@ import (
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
-	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -111,7 +110,7 @@ var (
 		Enums.Salt,
 		"salt",
 		snaptype.Versions{
-			Current:      version.ZeroVersion, //2,
+			Current:      version.ZeroVersion, // 2,
 			MinSupported: version.ZeroVersion,
 		},
 		nil,
@@ -149,7 +148,8 @@ var (
 					return fmt.Errorf("HeadersIdx: %w", err)
 				}
 				return nil
-			}),
+			},
+		),
 	)
 
 	Bodies = snaptype.RegisterType(
@@ -183,7 +183,8 @@ var (
 					return fmt.Errorf("can't index %s: %w", info.Name(), err)
 				}
 				return nil
-			}),
+			},
+		),
 	)
 
 	Transactions = snaptype.RegisterType(
@@ -289,10 +290,10 @@ var (
 					g, bodyGetter := d.MakeGetter(), bodiesSegment.MakeGetter()
 					var ti, offset, nextPos uint64
 					blockNum := firstBlockNum
-					body := &types.BodyForStorage{}
+					body := &types.BodyOnlyTxn{}
 
 					bodyBuf, _ = bodyGetter.Next(bodyBuf[:0])
-					if err := rlp.DecodeBytes(bodyBuf, body); err != nil {
+					if err := body.DecodeRLPBytes(bodyBuf); err != nil {
 						return err
 					}
 
@@ -311,7 +312,7 @@ var (
 							}
 
 							bodyBuf, _ = bodyGetter.Next(bodyBuf[:0])
-							if err := rlp.DecodeBytes(bodyBuf, body); err != nil {
+							if err := body.DecodeRLPBytes(bodyBuf); err != nil {
 								return err
 							}
 
@@ -381,7 +382,8 @@ var (
 
 					return nil
 				}
-			}),
+			},
+		),
 	)
 	Domains = snaptype.RegisterType(
 		Enums.Domains,
@@ -432,8 +434,8 @@ var (
 func TxsAmountBasedOnBodiesSnapshots(bodiesSegment *seg.Decompressor, len uint64) (baseTxID types.BaseTxnID, expectedCount int, err error) {
 	gg := bodiesSegment.MakeGetter()
 	buf, _ := gg.Next(nil)
-	firstBody := &types.BodyForStorage{}
-	if err = rlp.DecodeBytes(buf, firstBody); err != nil {
+	firstBody := &types.BodyOnlyTxn{}
+	if err = firstBody.DecodeRLPBytes(buf); err != nil {
 		return
 	}
 	baseTxID = firstBody.BaseTxnID
@@ -441,9 +443,8 @@ func TxsAmountBasedOnBodiesSnapshots(bodiesSegment *seg.Decompressor, len uint64
 	// A segment of one block has no entry after the first, and len is then 0 —
 	// the walk below never reaches it and lastBody would keep its zero value,
 	// which reads as a count running backwards. The one body already decoded is
-	// both the first and the last. Unwinds cut boundary segments at their
-	// target, so single-block ranges reach here.
-	lastBody := new(types.BodyForStorage)
+	// both the first and the last.
+	lastBody := new(types.BodyOnlyTxn)
 	if len == 0 {
 		lastBody = firstBody
 	}
@@ -452,7 +453,7 @@ func TxsAmountBasedOnBodiesSnapshots(bodiesSegment *seg.Decompressor, len uint64
 		i++
 		if i == len {
 			buf, _ = gg.Next(buf[:0])
-			if err = rlp.DecodeBytes(buf, lastBody); err != nil {
+			if err = lastBody.DecodeRLPBytes(buf); err != nil {
 				return
 			}
 			if gg.HasNext() {

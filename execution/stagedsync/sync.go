@@ -42,22 +42,19 @@ type Sync struct {
 	prevUnwindPoint *uint64 // used to get value from outside staged sync after cycle (for example to notify RPCDaemon)
 	unwindReason    UnwindReason
 
-	stages        []*Stage
-	unwindOrder   []*Stage
-	pruningOrder  []*Stage
-	currentStage  uint
-	timings       []Timing
-	logPrefixes   []string
-	logger        log.Logger
-	stagesIdsList []string
-	mode          stages.Mode
-	metricsCache  metricsCache
+	stages       []*Stage
+	unwindOrder  []*Stage
+	pruningOrder []*Stage
+	currentStage uint
+	timings      []Timing
+	logPrefixes  []string
+	logger       log.Logger
+	mode         stages.Mode
+	metricsCache metricsCache
 
-	// lastMoreStage records the ID of the last stage whose Forward
-	// returned ErrLoopExhausted this Run. Zero when the last Run
-	// completed without any stage requesting more. Diagnostic-only —
-	// read by RunLoop's stall watchdog to name the stage that keeps
-	// returning hasMore=true.
+	// lastMoreStage records the ID of the last stage whose Forward returned
+	// ErrLoopExhausted this Run, so the stall watchdog can name the stage that
+	// keeps asking for more. Diagnostic only.
 	lastMoreStage stages.SyncStage
 }
 
@@ -169,10 +166,12 @@ func (s *Sync) UnwindTo(unwindPoint uint64, reason UnwindReason, tx kv.Tx) error
 		}
 	}
 
-	if reason.Block != nil {
-		s.logger.Debug("UnwindTo", "block", unwindPoint, "block_hash", reason.Block.String(), "err", reason.Err(), "stack", dbg.Stack())
-	} else {
-		s.logger.Debug("UnwindTo", "block", unwindPoint, "err", reason.Err(), "stack", dbg.Stack())
+	if lvl := execLogLvl(s.mode == stages.ModeForkValidation, log.LvlDebug); s.logger.Enabled(context.Background(), lvl) {
+		if reason.Block != nil {
+			s.logger.Log(lvl, "UnwindTo", "block", unwindPoint, "block_hash", reason.Block.String(), "err", reason.Err(), "stack", dbg.Stack())
+		} else {
+			s.logger.Log(lvl, "UnwindTo", "block", unwindPoint, "err", reason.Err(), "stack", dbg.Stack())
+		}
 	}
 
 	s.unwindPoint = &unwindPoint
@@ -189,13 +188,6 @@ func (s *Sync) LogPrefix() string {
 		return ""
 	}
 	return s.logPrefixes[s.currentStage]
-}
-
-func (s *Sync) StagesIdsList() []string {
-	if s == nil {
-		return []string{}
-	}
-	return s.stagesIdsList
 }
 
 func (s *Sync) SetCurrentStage(id stages.SyncStage) error {
@@ -230,23 +222,20 @@ func New(cfg ethconfig.Sync, stagesList []*Stage, unwindOrder UnwindOrder, prune
 	}
 
 	logPrefixes := make([]string, len(stagesList))
-	stagesIdsList := make([]string, len(stagesList))
 	for i := range stagesList {
 		logPrefixes[i] = fmt.Sprintf("%d/%d %s", i+1, len(stagesList), stagesList[i].ID)
-		stagesIdsList[i] = string(stagesList[i].ID)
 	}
 
 	return &Sync{
-		cfg:           cfg,
-		stages:        stagesList,
-		currentStage:  0,
-		unwindOrder:   unwindStages,
-		pruningOrder:  pruneStages,
-		logPrefixes:   logPrefixes,
-		logger:        logger,
-		stagesIdsList: stagesIdsList,
-		mode:          mode,
-		metricsCache:  newMetricsCache(),
+		cfg:          cfg,
+		stages:       stagesList,
+		currentStage: 0,
+		unwindOrder:  unwindStages,
+		pruningOrder: pruneStages,
+		logPrefixes:  logPrefixes,
+		logger:       logger,
+		mode:         mode,
+		metricsCache: newMetricsCache(),
 	}
 }
 
@@ -269,23 +258,30 @@ func (s *Sync) RunSnapshots(sd *execctx.SharedDomains, tx kv.TemporalRwTx) error
 }
 
 func (s *Sync) RunUnwind(sd *execctx.SharedDomains, tx kv.TemporalRwTx) error {
+	return s.runUnwind(false, sd, tx)
+}
+
+func (s *Sync) runUnwind(initialCycle bool, sd *execctx.SharedDomains, tx kv.TemporalRwTx) error {
 	if s.unwindPoint == nil {
 		return nil
 	}
-	for j := 0; j < len(s.unwindOrder); j++ {
-		if s.unwindOrder[j] == nil || s.unwindOrder[j].Disabled || s.unwindOrder[j].Unwind == nil {
+	// On failure the caller rolls back the whole transaction, including any earlier
+	// unwind. A reused Sync must start at the first stage without replaying this request.
+	s.prevUnwindPoint = nil
+	defer func() {
+		s.unwindPoint = nil
+		s.unwindReason = UnwindReason{}
+		s.currentStage = 0
+	}()
+	for _, stage := range s.unwindOrder {
+		if stage == nil || stage.Disabled || stage.Unwind == nil {
 			continue
 		}
-		if err := s.unwindStage(false, s.unwindOrder[j], sd, tx); err != nil {
+		if err := s.unwindStage(initialCycle, stage, sd, tx); err != nil {
 			return err
 		}
 	}
 	s.prevUnwindPoint = s.unwindPoint
-	s.unwindPoint = nil
-	s.unwindReason = UnwindReason{}
-	if err := s.SetCurrentStage(s.stages[0].ID); err != nil {
-		return err
-	}
 	return nil
 }
 
@@ -307,23 +303,14 @@ func (s *Sync) RunNoInterrupt(sd *execctx.SharedDomains, tx kv.TemporalRwTx) (ha
 	for !s.IsDone() {
 		var badBlockUnwind bool
 		if s.unwindPoint != nil {
-			for j := 0; j < len(s.unwindOrder); j++ {
-				if s.unwindOrder[j] == nil || s.unwindOrder[j].Disabled || s.unwindOrder[j].Unwind == nil {
-					continue
-				}
-				if err := s.unwindStage(initialCycle, s.unwindOrder[j], sd, tx); err != nil {
-					return false, err
-				}
-			}
-			s.prevUnwindPoint = s.unwindPoint
-			s.unwindPoint = nil
-			if s.unwindReason.IsBadBlock() {
-				badBlockUnwind = true
-				errBadBlock = s.unwindReason.ErrBadBlock
-			}
-			s.unwindReason = UnwindReason{}
-			if err := s.SetCurrentStage(s.stages[0].ID); err != nil {
+			// RunUnwind clears the request, so keep its reason first.
+			reason := s.unwindReason
+			if err := s.RunUnwind(sd, tx); err != nil {
 				return false, err
+			}
+			if reason.IsBadBlock() {
+				badBlockUnwind = true
+				errBadBlock = reason.ErrBadBlock
 			}
 			// If there were unwinds at the start, a heavier but invalid chain may be present, so
 			// we relax the rules for Stage1
@@ -379,8 +366,8 @@ func (e *ErrLoopExhausted) Is(err error) bool {
 	return errors.As(err, &errExhausted)
 }
 
-// IsOnlyLoopExhausted reports whether err is non-nil and every branch in its
-// unwrap tree ends in ErrLoopExhausted.
+// IsOnlyLoopExhausted reports whether err is non-nil and every branch of its
+// unwrap tree reaches a loop-exhausted boundary (no other error mixed in).
 func IsOnlyLoopExhausted(err error) bool {
 	return commonerrors.IsOnly(err, &ErrLoopExhausted{})
 }
@@ -405,23 +392,13 @@ func (s *Sync) Run(sd *execctx.SharedDomains, tx kv.TemporalRwTx, initialCycle, 
 	for !s.IsDone() {
 		var badBlockUnwind bool
 		if s.unwindPoint != nil {
-			for j := 0; j < len(s.unwindOrder); j++ {
-				if s.unwindOrder[j] == nil || s.unwindOrder[j].Disabled || s.unwindOrder[j].Unwind == nil {
-					continue
-				}
-				if err := s.unwindStage(initialCycle, s.unwindOrder[j], sd, tx); err != nil {
-					return false, err
-				}
-			}
-			s.prevUnwindPoint = s.unwindPoint
-			s.unwindPoint = nil
-			if s.unwindReason.IsBadBlock() {
-				badBlockUnwind = true
-				errBadBlock = s.unwindReason.ErrBadBlock
-			}
-			s.unwindReason = UnwindReason{}
-			if err := s.SetCurrentStage(s.stages[0].ID); err != nil {
+			reason := s.unwindReason
+			if err := s.runUnwind(initialCycle, sd, tx); err != nil {
 				return false, err
+			}
+			if reason.IsBadBlock() {
+				badBlockUnwind = true
+				errBadBlock = reason.ErrBadBlock
 			}
 			// If there were unwinds at the start, a heavier but invalid chain may be present, so
 			// we relax the rules for Stage1
@@ -465,20 +442,17 @@ func (s *Sync) Run(sd *execctx.SharedDomains, tx kv.TemporalRwTx, initialCycle, 
 }
 
 // RunPrune pruning for stages as per the defined pruning order, if enabled for that stage
-func (s *Sync) RunPrune(ctx context.Context, tx kv.RwTx, initialCycle bool, finalityCtx kv.FinalityContext, timeout time.Duration) error {
+func (s *Sync) RunPrune(ctx context.Context, tx kv.RwTx, initialCycle bool, retireToBlock uint64, timeout time.Duration) error {
+	defer func() { s.currentStage = 0 }()
 	s.timings = s.timings[:0]
 	for i := 0; i < len(s.pruningOrder); i++ {
 		if s.pruningOrder[i] == nil || s.pruningOrder[i].Disabled || s.pruningOrder[i].Prune == nil {
 			continue
 		}
-		if err := s.pruneStage(ctx, initialCycle, finalityCtx, s.pruningOrder[i], tx, timeout); err != nil {
+		if err := s.pruneStage(ctx, initialCycle, retireToBlock, s.pruningOrder[i], tx, timeout); err != nil {
 			return err
 		}
 	}
-	if err := s.SetCurrentStage(s.stages[0].ID); err != nil {
-		return err
-	}
-	s.currentStage = 0
 	return nil
 }
 
@@ -532,6 +506,9 @@ func (s *Sync) runStage(stage *Stage, doms *execctx.SharedDomains, rwTx kv.Tempo
 			s.logger.Debug(fmt.Sprintf("[%s] error while executing stage", s.LogPrefix()), "err", err)
 			return false, fmt.Errorf("[%s] %w", s.LogPrefix(), err)
 		}
+		// Only a purely-exhausted loop saves progress and continues. errors.AsType
+		// would also match errors.Join(exhausted, waitErr) and silently drop the
+		// real error, so use IsOnlyLoopExhausted (every branch must be exhausted).
 		if IsOnlyLoopExhausted(err) {
 			s.logger.Debug(fmt.Sprintf("[%s] loop exhausted", s.LogPrefix()), "msg", err.Error())
 			s.logRunStageDone(stageState, start)
@@ -560,7 +537,7 @@ func (s *Sync) logRunStageDone(stageState *StageState, start time.Time) {
 	if took > 60*time.Second {
 		s.logger.Info(fmt.Sprintf("[%s] DONE", logPrefix), "in", took, "block", stageState.BlockNumber)
 	} else {
-		s.logger.Debug(fmt.Sprintf("[%s] DONE", logPrefix), "in", took)
+		s.logger.Log(execLogLvl(s.mode == stages.ModeForkValidation, log.LvlDebug), fmt.Sprintf("[%s] DONE", logPrefix), "in", took)
 	}
 	s.timings = append(s.timings, Timing{stage: stageState.ID, took: took})
 	s.metricsCache.stageRunDurationSummary(stageState.ID).Observe(took.Seconds())
@@ -605,7 +582,7 @@ func (s *Sync) unwindStage(initialCycle bool, stage *Stage, sd *execctx.SharedDo
 }
 
 // Run the pruning function for the given stage
-func (s *Sync) pruneStage(ctx context.Context, initialCycle bool, finalityCtx kv.FinalityContext, stage *Stage, tx kv.RwTx, timeout time.Duration) error {
+func (s *Sync) pruneStage(ctx context.Context, initialCycle bool, retireToBlock uint64, stage *Stage, tx kv.RwTx, timeout time.Duration) error {
 	start := time.Now()
 
 	stageState, err := s.StageState(stage.ID, tx, initialCycle, false)
@@ -617,7 +594,7 @@ func (s *Sync) pruneStage(ctx context.Context, initialCycle bool, finalityCtx kv
 	if err != nil {
 		return err
 	}
-	pruneState.FinalityCtx = finalityCtx
+	pruneState.RetireToBlock = retireToBlock
 	if err := s.SetCurrentStage(stage.ID); err != nil {
 		return err
 	}
@@ -689,9 +666,11 @@ func (s *Sync) MockExecFunc(id stages.SyncStage, f ExecFunc) {
 func (s *Sync) checkStopBeforeStage(stage *Stage) {
 	s.checkStopStage(stage, "STOP_BEFORE_STAGE", dbg.StopBeforeStage())
 }
+
 func (s *Sync) checkStopAfterStage(stage *Stage) {
 	s.checkStopStage(stage, "STOP_AFTER_STAGE", dbg.StopAfterStage())
 }
+
 func (s *Sync) checkStopStage(stage *Stage, envName, value string) {
 	if string(stage.ID) == value { // stop process for debugging reasons
 		s.logger.Warn("env flag forced to stop app", "env", envName, "value", value)

@@ -18,12 +18,15 @@ package state
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/db/kv"
 )
+
+const collateAll = uint64(math.MaxUint64)
 
 type finalityContextStub struct {
 	finalisedBlockNum uint64

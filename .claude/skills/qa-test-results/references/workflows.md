@@ -47,6 +47,11 @@ Notes that change how you read a run:
   (`.github/workflows/scripts/compare_state_snapshot_hashes.py`), writing
   `result-state-hashes-<chain>.json` under `--test_name state-snapshot-hash-check`.
   A red run can be either one — check which step failed before reading a report.
+  Between the two, `erigon seg retire --erigondb.domain.steps-in-frozen-file=Inf`
+  flushes the DB to files and drains the pending merges, so the comparison sees
+  merged files rather than the fragments an interrupted node leaves behind. `Inf`
+  matches how the published sets are built: their domain files span more steps
+  than `erigondb.toml` allows, while history and idx stay at the cap.
   Only the data files (`domain/*.kv`, `history/*.v`, `idx/*.ef`) are compared;
   accessors are seeded with the node's `salt-state.txt`, which this flag makes
   Erigon generate locally, so their hashes never match the published ones.
@@ -63,7 +68,7 @@ Notes that change how you read a run:
 |----------|--------|-----------|
 | `qa-snap-download.yml` | `qa-tests/snap-download/run_and_check_snap_download.py` | download doesn't start, doesn't complete, or a phase is left incomplete — `*** Snapshot download completed with failure: <why>`. Reports per-phase `*** <key> snap tot=…`, `*** <key> snap download time: N mins`, `*** Snapshots download time: N mins`. Also aborts on `*** Deadline reached` (8 h). |
 | `qa-clean-exit-block-downloading.yml`, `qa-clean-exit-snapshot-downloading.yml` | `qa-tests/clean-exit/run_and_check_clean_exit.py` | Erigon panics/segfaults, or doesn't exit within the threshold after Ctrl-C. Log form is `*** - <utc> - <msg>`, Erigon lines prefixed `OK->` / `!!->`. Measure: `exit_time_secs`. |
-| `qa-stage-exec.yml` | `qa-tests/stage-exec/run_and_check_stage_exec.py` | a scanned pattern appears: `[EROR] … catch panic`, `[EROR]`, `wrong receipt`, `SIGSEGV`, `panic`, `EXCEPTION`; or a non-zero exit. Matrix: `{resume-nonchaintip, from-0, chaintip} × {serial, parallel}` via `ERIGON_EXEC3_PARALLEL`. A parallel-only failure points at the parallel executor. |
+| `qa-stage-exec.yml` | `qa-tests/stage-exec/run_and_check_stage_exec.py` | a scanned pattern appears: `[EROR] … catch panic`, `[EROR]`, `wrong receipt`, `SIGSEGV`, `panic`, `EXCEPTION`; or a non-zero exit. Matrix: `{resume-nonchaintip, from-0, chaintip} × {serial, parallel}` commitment. A parallel-only failure points at parallel commitment. |
 | `qa-rpc-integration-tests*.yml` (+ `-gnosis`, `-latest`, `-remote`, `-polygon`, `-clients`) | `.github/workflows/scripts/run_rpc_tests_*.sh` | response diffs vs expected (or vs geth/nethermind for `-latest`). Verdict in `results/test_report.json`; `summary.md` is echoed into the job summary, so **the GitHub run summary alone often suffices**. Log format + per-test diffs: [rpc-tests.md](rpc-tests.md). |
 | `qa-rpc-performance-tests.yml`, `qa-rpc-performance-comparison-tests.yml` | `qa-tests/rpc-tests/perf_hdr_analysis.py` + `change-points/change_point_analysis.py` | latency change-point detected → an issue is opened on the internal tracker; the job fails while **any change-point issue is open**. A red run therefore may reflect an older unresolved regression. Log format: [rpc-tests.md](rpc-tests.md). |
 | `qa-rpc-test-bisection-tool.yml`, `qa-sync-test-bisection-tool.yml` | dispatch-only | bisect a regression across commits; inputs include `test_name`. |
@@ -89,7 +94,7 @@ Common shapes:
 | `fd-leak-analysis*` | `fd-leak-analysis-<chain>.md`, sampled every 60 s against a baseline |
 | `torrent-client-status*` | downloader torrent state at the end of the run |
 | `state-snapshot-hashes-<chain>` | exec-from-zero only: `hashes-<chain>.txt` (the local infohashes from `downloader torrent_hashes --rebuild`, recomputed from every snapshot file on disk), the datadir's `preverified.toml`, and `result-state-hashes-<chain>.json` |
-| `datadir-files-<chain>-exec-from-zero` | exec-from-zero only, uploaded even when the test fails: `datadir-files-<chain>.txt` (every file in the datadir as `size_bytes`, `mtime_utc`, `path`) and the datadir's `preverified.toml`. Taken before the hash check rebuilds the `.torrent` files, so it shows which snapshots Erigon itself wrote a `.torrent` for |
+| `datadir-files-<chain>-exec-from-zero` | exec-from-zero only, uploaded even when the test fails: `datadir-files-<chain>-before-retire.txt` and `-after-retire.txt` (every file in the datadir as `size_bytes`, `mtime_utc`, `path`), plus the datadir's `preverified.toml` and `erigondb.toml`. The before listing shows the datadir as the stopped node left it, including which snapshots Erigon itself wrote a `.torrent` for; the after listing shows it once `seg retire` has flushed the DB and drained the merges, which is the state the hash check compares |
 | `rpc-test-results-<chain>` | the RPC suite's result dir (`results/test_report.json`, `output.log`, `summary.md`) |
 
 ## The job log

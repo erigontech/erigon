@@ -44,6 +44,7 @@ func (b *CachingBeaconState) UpgradeToAltair() error {
 	b.SetInactivityScores(make([]uint64, b.ValidatorLength()))
 	// Change version
 	b.SetVersion(clparams.AltairVersion)
+	b.ValidatorSet().ClearPhase0Data()
 	// Fill in previous epoch participation from the pre state's pending attestations
 	if err := solid.RangeErr[*solid.PendingAttestation](b.PreviousEpochAttestations(), func(i1 int, pa *solid.PendingAttestation, i2 int) error {
 		attestationData := pa.Data
@@ -162,7 +163,7 @@ func (b *CachingBeaconState) UpgradeToElectra() error {
 	b.SetVersion(clparams.ElectraVersion)
 
 	earliestExitEpoch := ComputeActivationExitEpoch(b.BeaconConfig(), epoch)
-	b.ValidatorSet().Range(func(i int, v solid.Validator, _ int) bool {
+	b.ValidatorSet().Range(func(i int, v solid.ValidatorView, _ int) bool {
 		if v.ExitEpoch() != b.BeaconConfig().FarFutureEpoch {
 			if v.ExitEpoch() > earliestExitEpoch {
 				earliestExitEpoch = v.ExitEpoch()
@@ -190,26 +191,29 @@ func (b *CachingBeaconState) UpgradeToElectra() error {
 
 	// add validators that are not yet active to pending balance deposits
 	type tempValidator struct {
-		validator solid.Validator
-		index     uint64
+		pubkey      [48]byte
+		creds       common.Hash
+		eligibility uint64
+		index       uint64
 	}
 	validators := []tempValidator{}
-	b.ValidatorSet().Range(func(i int, v solid.Validator, _ int) bool {
+	b.ValidatorSet().Range(func(i int, v solid.ValidatorView, _ int) bool {
 		if v.ActivationEpoch() == b.BeaconConfig().FarFutureEpoch {
 			validators = append(validators, tempValidator{
-				validator: v,
-				index:     uint64(i),
+				pubkey:      v.PublicKey(),
+				creds:       v.WithdrawalCredentials(),
+				eligibility: v.ActivationEligibilityEpoch(),
+				index:       uint64(i),
 			})
 		}
 		return true
 	})
 	// sort
 	slices.SortFunc(validators, func(a, b tempValidator) int {
-		ae, be := a.validator.ActivationEligibilityEpoch(), b.validator.ActivationEligibilityEpoch()
-		if ae == be {
+		if a.eligibility == b.eligibility {
 			return cmp.Compare(a.index, b.index)
 		}
-		return cmp.Compare(ae, be)
+		return cmp.Compare(a.eligibility, b.eligibility)
 	})
 
 	for _, v := range validators {
@@ -220,10 +224,6 @@ func (b *CachingBeaconState) UpgradeToElectra() error {
 		if err := b.SetValidatorBalance(int(v.index), 0); err != nil {
 			return err
 		}
-		curValidator := v.validator
-		// Do NOT directly modify the validator in the validator set, because we need to mark validatorSet as dirty in BeaconState
-		// curValidator.SetEffectiveBalance(0)
-		// curValidator.SetActivationEligibilityEpoch(b.BeaconConfig().FarFutureEpoch)
 		if err := b.SetEffectiveBalanceForValidatorAtIndex(int(v.index), 0); err != nil {
 			return err
 		}
@@ -233,8 +233,8 @@ func (b *CachingBeaconState) UpgradeToElectra() error {
 		// Use bls.G2_POINT_AT_INFINITY as a signature field placeholder
 		// and GENESIS_SLOT to distinguish from a pending deposit request
 		b.AppendPendingDeposit(&solid.PendingDeposit{
-			PubKey:                curValidator.PublicKey(),
-			WithdrawalCredentials: curValidator.WithdrawalCredentials(),
+			PubKey:                v.pubkey,
+			WithdrawalCredentials: v.creds,
 			Amount:                balance,
 			Signature:             bls.InfiniteSignature,
 			Slot:                  b.BeaconConfig().GenesisSlot,
@@ -243,9 +243,9 @@ func (b *CachingBeaconState) UpgradeToElectra() error {
 
 	// Ensure early adopters of compounding credentials go through the activation churn
 	var queueErr error
-	b.ValidatorSet().Range(func(vindex int, v solid.Validator, _ int) bool {
+	b.ValidatorSet().Range(func(vindex int, v solid.ValidatorView, _ int) bool {
 		if HasCompoundingWithdrawalCredential(v, b.BeaconConfig()) {
-			if queueErr = QueueExcessActiveBalance(b, uint64(vindex), &v); queueErr != nil {
+			if queueErr = QueueExcessActiveBalance(b, uint64(vindex), v); queueErr != nil {
 				return false
 			}
 		}
@@ -254,7 +254,7 @@ func (b *CachingBeaconState) UpgradeToElectra() error {
 	if queueErr != nil {
 		return queueErr
 	}
-	log.Info("Upgrade to Electra complete")
+	log.Debug("Upgrade to Electra complete")
 	return nil
 }
 
@@ -287,7 +287,7 @@ func (b *CachingBeaconState) UpgradeToFulu() error {
 	}
 	b.SetProposerLookahead(lookahead)
 
-	log.Info("Upgrade to Fulu complete")
+	log.Debug("Upgrade to Fulu complete")
 	return nil
 }
 
@@ -333,9 +333,10 @@ func (b *CachingBeaconState) UpgradeToGloas() error {
 
 	b.SetNextWithdrawalBuilderIndex(0)
 
-	// Initialize execution_payload_availability to all 1s (all prior slots had payloads)
+	// Treat historical payloads as available, including for skipped slots. The fork
+	// slot starts with its availability bit clear.
 	for i := uint64(0); i < cfg.SlotsPerHistoricalRoot; i++ {
-		b.SetExecutionPayloadAvailability(i, true)
+		b.SetExecutionPayloadAvailability(i, i != b.Slot()%cfg.SlotsPerHistoricalRoot)
 	}
 
 	// Initialize builder_pending_payments with empty payments
@@ -375,52 +376,34 @@ func (b *CachingBeaconState) UpgradeToGloas() error {
 		return err
 	}
 
-	log.Info("Upgrade to Gloas complete")
+	log.Debug("Upgrade to Gloas complete")
 	return nil
 }
 
-// onboardBuildersFromPendingDeposits processes pending deposits to onboard builders at the fork.
-// Applies any pending deposit for builders, effectively onboarding builders at the fork.
+// onboardBuildersFromPendingDeposits applies deposits with builder credentials in queue order.
+// If the pubkey is still unregistered as a builder, keep the deposit for a validator
+// that already exists or has an earlier valid deposit in the pending queue.
 // [New in Gloas:EIP7732]
 func (b *CachingBeaconState) onboardBuildersFromPendingDeposits() error {
 	cfg := b.BeaconConfig()
 
-	// Build a set of validator pubkeys
-	validatorPubkeys := make(map[common.Bytes48]struct{})
-	b.ValidatorSet().Range(func(_ int, v solid.Validator, _ int) bool {
-		validatorPubkeys[v.PublicKey()] = struct{}{}
-		return true
-	})
-
-	// Process pending deposits
 	pendingDeposits := b.GetPendingDeposits()
 	newPendingDeposits := solid.NewPendingDepositList(cfg)
 
 	for i := 0; i < pendingDeposits.Len(); i++ {
 		deposit := pendingDeposits.Get(i)
 
-		// Deposits for existing validators stay in pending queue
-		if _, isValidator := validatorPubkeys[deposit.PubKey]; isValidator {
+		if !IsBuilderWithdrawalCredential(deposit.WithdrawalCredentials, cfg) {
 			newPendingDeposits.Append(deposit)
 			continue
 		}
-
-		isExistingBuilder := IsBuilderPubkey(b, deposit.PubKey)
-		hasBuilderCredentials := IsBuilderWithdrawalCredential(deposit.WithdrawalCredentials, cfg)
-
-		if !isExistingBuilder {
-			if !hasBuilderCredentials {
-				newPendingDeposits.Append(deposit)
-				continue
-			}
-			if IsPendingValidator(cfg, newPendingDeposits, deposit.PubKey) {
-				newPendingDeposits.Append(deposit)
-				continue
-			}
-		}
-
 		if err := ApplyDepositForBuilder(b, deposit.PubKey, deposit.WithdrawalCredentials, deposit.Amount, deposit.Signature, deposit.Slot); err != nil {
 			return err
+		}
+		if !IsBuilderPubkey(b, deposit.PubKey) {
+			if _, exists := b.ValidatorIndexByPubkey(deposit.PubKey); exists || IsPendingValidator(cfg, newPendingDeposits, deposit.PubKey) {
+				newPendingDeposits.Append(deposit)
+			}
 		}
 	}
 

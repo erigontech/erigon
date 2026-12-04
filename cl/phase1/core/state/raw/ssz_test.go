@@ -17,7 +17,7 @@
 package raw
 
 import (
-	"fmt"
+	"bytes"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -201,7 +201,13 @@ func TestBeaconStateSSZRoundtrip(t *testing.T) {
 			require.Equal(t, len(encoded1), len(encoded2),
 				"encoded length mismatch: first=%d second=%d", len(encoded1), len(encoded2))
 			require.Equal(t, encoded1, encoded2,
-				fmt.Sprintf("encoded bytes differ after roundtrip (len1=%d, len2=%d)", len(encoded1), len(encoded2)))
+				"encoded bytes differ after roundtrip (len1=%d, len2=%d)", len(encoded1), len(encoded2))
 		})
 	}
+}
+
+func TestEncodeSSZToFailsOnSizeMismatch(t *testing.T) {
+	st := newTestState(clparams.FuluVersion)
+	st.slashings = solid.NewUint64VectorSSZ(int(st.beaconConfig.EpochsPerSlashingsVector) + 1)
+	require.Error(t, st.EncodeSSZTo(&bytes.Buffer{}))
 }

@@ -17,16 +17,19 @@
 package state
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"sync"
 	"testing"
-
-	btree2 "github.com/tidwall/btree"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/state/changeset"
 	"github.com/erigontech/erigon/db/state/kvmetrics"
 )
@@ -51,18 +54,11 @@ func TestGetDiffsetCoversAllDomains(t *testing.T) {
 	}
 }
 
-// Pins the locking contract of the per-domain latestStateLocks: readers and
-// writers of different domains run concurrently while Unwind takes every
-// lock. Meaningful under -race; also checks unwind correctness afterwards.
 func TestTemporalMemBatchConcurrentDomainAccess(t *testing.T) {
 	t.Parallel()
 	sd := &TemporalMemBatch{
 		stepSize: 16,
-		storage:  btree2.NewMap[string, []dataWithTxNum](128),
 		metrics:  &kvmetrics.DomainMetrics{Domains: map[kv.Domain]*kvmetrics.DomainIOMetrics{}},
-	}
-	for d := range sd.domains {
-		sd.domains[d] = map[string][]dataWithTxNum{}
 	}
 
 	const keysPerDomain = 200
@@ -103,6 +99,130 @@ func TestTemporalMemBatchConcurrentDomainAccess(t *testing.T) {
 	}
 }
 
+// A published batch keeps serving RPC reads while it is flushed, so Flush must
+// not exclude readers. The executor goroutine stays inside Flush until the RPC
+// reader goroutine has finished its reads.
+func TestFlushDoesNotBlockReaders(t *testing.T) {
+	t.Parallel()
+	_, tx := mdbxtest.NewTestTx(t)
+	sd := &TemporalMemBatch{
+		stepSize: 16,
+		metrics:  &kvmetrics.DomainMetrics{Domains: map[kv.Domain]*kvmetrics.DomainIOMetrics{}},
+	}
+	sd.putLatest(kv.AccountsDomain, "acc", []byte("v"), 1)
+
+	flushing := make(chan struct{})
+	readerDone := make(chan struct{})
+	flushErr := make(chan error, 1)
+	go func() { // executor
+		flushErr <- sd.Flush(context.Background(), tx, kv.WithFlushCallback(kv.AccountsDomain, func([]byte, []byte, kv.Step, uint64) {
+			close(flushing)
+			<-readerDone
+		}))
+	}()
+
+	const reads = 1000
+	readsDone := make(chan int, 1)
+	go func() { // RPC reader
+		<-flushing
+		n := 0
+		for range reads {
+			if v, _, ok := sd.GetLatest(kv.AccountsDomain, []byte("acc")); ok && string(v) == "v" {
+				n++
+			}
+		}
+		readsDone <- n
+	}()
+
+	select {
+	case n := <-readsDone:
+		require.Equal(t, reads, n)
+	case <-time.After(5 * time.Second):
+		t.Error("RPC reader blocked by an in-progress Flush")
+	}
+	close(readerDone)
+	require.NoError(t, <-flushErr)
+}
+
+// Exec workers read storage while the apply loop writes it, so a write must not
+// wait for a reader of another account's slots.
+func TestStorageWriteDoesNotWaitForOtherAccountReader(t *testing.T) {
+	t.Parallel()
+	sd := &TemporalMemBatch{
+		stepSize: 16,
+		metrics:  &kvmetrics.DomainMetrics{Domains: map[kv.Domain]*kvmetrics.DomainIOMetrics{}},
+	}
+	key := func(addr byte) string {
+		return string(append(bytes.Repeat([]byte{addr}, length.Addr), make([]byte, length.Hash)...))
+	}
+	reading := key(1)
+	writing := key(2)
+	for b := byte(3); latestShardIndex(writing[:length.Addr]) == latestShardIndex(reading[:length.Addr]); b++ {
+		writing = key(b)
+	}
+	sh := sd.shard(kv.StorageDomain, reading)
+	sh.RLock()
+	defer sh.RUnlock()
+
+	written := make(chan struct{})
+	go func() {
+		sd.putLatest(kv.StorageDomain, writing, []byte{1}, 1)
+		close(written)
+	}()
+	select {
+	case <-written:
+	case <-time.After(5 * time.Second):
+		t.Fatal("storage write waited for a reader of another account")
+	}
+}
+
+type txWithAggTx struct {
+	kv.Tx
+	aggTx *AggregatorRoTx
+}
+
+func (tx txWithAggTx) AggTx() any { return tx.aggTx }
+
+// A storage scan of one account must not stop writes to accounts in other shards.
+func TestStoragePrefixScanDoesNotBlockOtherAccountWrite(t *testing.T) {
+	t.Parallel()
+	db, agg := testDbAndAggregatorv3(t, 16)
+	roTx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer roTx.Rollback()
+	aggTx := agg.BeginFilesRo()
+	defer aggTx.Close()
+	sd := &TemporalMemBatch{
+		stepSize: 16,
+		metrics:  &kvmetrics.DomainMetrics{Domains: map[kv.Domain]*kvmetrics.DomainIOMetrics{}},
+	}
+	key := func(addr byte) string {
+		return string(append(bytes.Repeat([]byte{addr}, length.Addr), make([]byte, length.Hash)...))
+	}
+	scanned := key(1)
+	writing := key(2)
+	for b := byte(3); latestShardIndex(writing[:length.Addr]) == latestShardIndex(scanned[:length.Addr]); b++ {
+		writing = key(b)
+	}
+	sd.putLatest(kv.StorageDomain, scanned, []byte{1}, 1)
+
+	written := make(chan struct{})
+	err = sd.IteratePrefix(kv.StorageDomain, []byte(scanned[:length.Addr]), txWithAggTx{roTx, aggTx}, func(k, v []byte) (bool, error) {
+		go func() {
+			sd.putLatest(kv.StorageDomain, writing, []byte{1}, 1)
+			close(written)
+		}()
+		select {
+		case <-written:
+		case <-time.After(5 * time.Second):
+			t.Error("storage write waited for a prefix scan of another account")
+		}
+		return false, nil
+	})
+	require.NoError(t, err)
+	<-written
+}
+
 // Commit borrows the batch's value buffers instead of copying, which is only
 // sound while a later write to the same key leaves the earlier bytes alone.
 func TestPutLatest_NeverRewritesValuesInPlace(t *testing.T) {
@@ -116,12 +236,8 @@ func TestPutLatest_NeverRewritesValuesInPlace(t *testing.T) {
 
 			sd := &TemporalMemBatch{
 				stepSize:          16,
-				storage:           btree2.NewMap[string, []dataWithTxNum](128),
 				metrics:           &kvmetrics.DomainMetrics{Domains: map[kv.Domain]*kvmetrics.DomainIOMetrics{}},
 				inMemHistoryReads: inMemHistoryReads,
-			}
-			for d := range sd.domains {
-				sd.domains[d] = map[string][]dataWithTxNum{}
 			}
 
 			// Each case is the FIRST write after the borrow, so the slot still holds
@@ -137,18 +253,41 @@ func TestPutLatest_NeverRewritesValuesInPlace(t *testing.T) {
 			} {
 				for _, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain} {
 					key := "k-" + domain.String() + "-" + next.name
-					first := []byte("first-and-long-enough-to-be-reused")
-					sd.putLatest(domain, key, first, 1)
+					const want = "first-and-long-enough-to-be-reused"
+					sd.putLatest(domain, key, []byte(want), 1)
 					borrowed, _, ok := sd.GetLatest(domain, []byte(key))
 					require.True(t, ok)
-					require.Equal(t, first, borrowed)
+					require.Equal(t, want, string(borrowed))
 
 					sd.putLatest(domain, key, []byte(next.val), next.txNum)
 
-					require.Equal(t, first, borrowed,
+					require.Equal(t, want, string(borrowed),
 						"%s/%s: a borrowed value must survive a later write to its key", domain, next.name)
 				}
 			}
 		})
+	}
+}
+
+func TestMergeRejectedBatchKeepsReceiverUnchanged(t *testing.T) {
+	t.Parallel()
+	newBatch := func() *TemporalMemBatch {
+		return &TemporalMemBatch{
+			stepSize: 16,
+			metrics:  &kvmetrics.DomainMetrics{Domains: map[kv.Domain]*kvmetrics.DomainIOMetrics{}},
+		}
+	}
+	for _, receiverHasAccumulator := range []bool{false, true} {
+		sd, other := newBatch(), newBatch()
+		other.putLatest(kv.AccountsDomain, "k", []byte("v"), 1)
+		if receiverHasAccumulator {
+			sd.currentChangesAccumulator = &changeset.StateChangeSet{}
+		} else {
+			other.currentChangesAccumulator = &changeset.StateChangeSet{}
+		}
+
+		require.Error(t, sd.Merge(other))
+		_, _, ok := sd.GetLatest(kv.AccountsDomain, []byte("k"))
+		require.False(t, ok, "receiverHasAccumulator=%v", receiverHasAccumulator)
 	}
 }

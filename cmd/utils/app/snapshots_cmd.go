@@ -56,6 +56,7 @@ import (
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/datastruct/btindex"
+	"github.com/erigontech/erigon/db/datastruct/posidx"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/downloader/webseeds"
 	"github.com/erigontech/erigon/db/etl"
@@ -65,12 +66,14 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/kvcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/rawdb/blockio"
 	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/snapshotsync/caplinsnapschema"
@@ -82,6 +85,8 @@ import (
 	"github.com/erigontech/erigon/db/state/stats"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/diagnostics/mem"
+	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/verify"
@@ -145,7 +150,7 @@ var snapshotCommand = cli.Command{
 			Name: "ls",
 			Action: func(ctx context.Context, c *cli.Command) error {
 				dirs := datadir.New(c.String(utils.DataDirFlag.Name))
-				return doLS(ctx, c, dirs)
+				return doLS(ctx, dirs)
 			},
 			Usage: "List all files with their words count",
 			Flags: joinFlags([]cli.Flag{
@@ -160,7 +165,7 @@ var snapshotCommand = cli.Command{
 				if _, err := os.Stat(dirs.DataDir); os.IsNotExist(err) {
 					return fmt.Errorf("datadir does not exist: %s", dirs.DataDir)
 				}
-				return doDU(ctx, c, dirs)
+				return doDU(ctx, c, dirs, log.Root())
 			},
 			Flags: joinFlags([]cli.Flag{
 				&utils.DataDirFlag,
@@ -185,6 +190,7 @@ var snapshotCommand = cli.Command{
 			Flags: joinFlags([]cli.Flag{
 				&utils.DataDirFlag,
 				&SnapshotRebuildFlag,
+				&SnapshotNewSaltFlag,
 			}),
 		},
 		{
@@ -230,7 +236,7 @@ var snapshotCommand = cli.Command{
 				}
 				defer unlockDatadir(log.Root(), l)
 
-				return doRemoveOverlap(ctx, c, dirs)
+				return doRemoveOverlap(ctx, dirs)
 			},
 			Usage: "remove overlaps from e3 files",
 			Flags: joinFlags([]cli.Flag{
@@ -321,7 +327,9 @@ var snapshotCommand = cli.Command{
 			Flags: []cli.Flag{
 				&utils.DataDirFlag,
 				&dryRunFlag,
+				&keepLocalSnapshotsFlag,
 				&removeLocalFlag,
+				&allowMixedStateFlag,
 				&PreverifiedFlag,
 			},
 		},
@@ -338,14 +346,15 @@ var snapshotCommand = cli.Command{
 			Name:    "rm-state-snapshots",
 			Aliases: []string{"rm-state-segments", "rm-state"},
 			Action:  doRmStateSnapshots,
-			Flags: joinFlags([]cli.Flag{
-				&utils.DataDirFlag,
-				&cli.StringFlag{Name: "step", Usage: "step range to remove: 'from-to' (e.g. 5-10), or 'from+' (e.g. 5+) for everything from step N to the latest"},
-				&cli.BoolFlag{Name: "recentStep", Aliases: []string{"latest", "latestStep", "recent"}, Usage: "remove minimal possible recent/latest files: and Domain and History. Useful when have 1 corrupted recent file"},
-				&cli.BoolFlag{Name: "dry-run"},
-				&cli.StringSliceFlag{Name: "domain"},
-				&cli.BoolFlag{Name: "only-history", Aliases: []string{"history"}, Usage: "remove only history files (SnapHistory+SnapIdx), not domain data"},
-			},
+			Flags: joinFlags(
+				[]cli.Flag{
+					&utils.DataDirFlag,
+					&cli.StringFlag{Name: "step", Usage: "step range to remove: 'from-to' (e.g. 5-10), or 'from+' (e.g. 5+) for everything from step N to the latest"},
+					&cli.BoolFlag{Name: "recentStep", Aliases: []string{"latest", "latestStep", "recent"}, Usage: "remove minimal possible recent/latest files: and Domain and History. Useful when have 1 corrupted recent file"},
+					&cli.BoolFlag{Name: "dry-run"},
+					&cli.StringSliceFlag{Name: "domain"},
+					&cli.BoolFlag{Name: "only-history", Aliases: []string{"history"}, Usage: "remove only history files (SnapHistory+SnapIdx), not domain data"},
+				},
 			),
 		},
 		{
@@ -444,10 +453,10 @@ var snapshotCommand = cli.Command{
 				&cli.StringFlag{Name: "skip-check", Usage: fmt.Sprintf("comma separated list from: %s, plus %s", integrity.FastChecks, integrity.TorrentPieces)},
 				&cli.BoolFlag{Name: "failFast", Value: true, Usage: "stop after the 1st problem, or WARN and keep checking (a torrent piece-hash mismatch still fails the run)"},
 				&cli.Uint64Flag{Name: "fromStep", Value: 0, Usage: "skip files before given step"},
-				&cli.StringFlag{Name: "file-integrity-cache", Usage: "path to integrity check cache file (speeds up repeated runs)"},
+				&cli.StringFlag{Name: "file-integrity-cache", Usage: "path to integrity check cache file (disabled when TorrentPieces is skipped; speeds up repeated runs)"},
 				&cli.Int64Flag{Name: "seed", Usage: "random seed for sampling (auto-generated if not set)"},
-				&cli.Float64Flag{Name: "sample", Usage: "fraction of items to check via pseudo-random sampling (0.0-1.0)", Value: 0.01},
-				&cli.DurationFlag{Name: "integrity.budget", Value: 0, Usage: "total wall-clock budget for the run; each check gets (remaining / remaining_checks). 0 (default) means no limit"},
+				&cli.Float64Flag{Name: "sample", Usage: "fraction of items to check via pseudo-random sampling (0.0-1.0); slow checks use 1/10000 of it", Value: 1.0},
+				&cli.DurationFlag{Name: "integrity.budget", Value: 0, Usage: "total wall-clock budget for the run; the run fails if it ends before every check has finished. 0 (default) means no limit"},
 			}),
 		},
 		{
@@ -595,7 +604,7 @@ var snapshotCommand = cli.Command{
 			Name: "publishable",
 			Action: func(ctx context.Context, cliCtx *cli.Command) error {
 				dirs := datadir.New(cliCtx.String(utils.DataDirFlag.Name))
-				if err := doPublishable(dirs, nil); err != nil {
+				if err := doPublishable(ctx, dirs, nil); err != nil {
 					log.Error("[publishable]", "err", err)
 					return err
 				}
@@ -603,14 +612,6 @@ var snapshotCommand = cli.Command{
 				return nil
 			},
 			Description: "Check if snapshot is publishable by a webseed client",
-			Flags: joinFlags([]cli.Flag{
-				&utils.DataDirFlag,
-			}),
-		},
-		{
-			Name:        "clearIndexing",
-			Action:      doClearIndexing,
-			Description: "Clear all indexing data",
 			Flags: joinFlags([]cli.Flag{
 				&utils.DataDirFlag,
 			}),
@@ -721,6 +722,11 @@ var (
 		Name:  "rebuild",
 		Usage: "Force rebuild",
 	}
+	SnapshotNewSaltFlag = cli.BoolFlag{
+		Name: "new-salt",
+		Usage: "Regenerate block and state salts. Requires --rebuild and a completed initial snapshot download (preverified.toml). " +
+			"After seg reset --keep-local-snapshots, the next start restores the network salts.",
+	}
 	SnapshotFileFlag = cli.StringFlag{
 		Name:  "file",
 		Usage: "Snapshot file",
@@ -785,7 +791,7 @@ func checkCommitmentFileHasRoot(filePath string) (hasState, broken bool, label s
 		log.Warn("[dbg] no accessor found, assuming file may have state", "file", filePath)
 		return true, false, "", nil
 	}
-	rd, bti, err := btindex.OpenBtreeIndexAndDataFile(bt, filePath, statecfg.Schema.CommitmentDomain.Compression, false)
+	rd, bti, err := btindex.OpenBtreeIndexAndDataFile(bt, filePath, statecfg.Schema.CommitmentDomain.Compression)
 	if err != nil {
 		return false, false, "", err
 	}
@@ -793,14 +799,16 @@ func checkCommitmentFileHasRoot(filePath string) (hasState, broken bool, label s
 	defer bti.Close()
 
 	getter := seg.NewReader(rd.MakeGetter(), statecfg.Schema.CommitmentDomain.Compression)
-	c, err := bti.Seek(getter, []byte(stateKey))
-	if err != nil {
-		return false, false, "", err
-	}
-	defer c.Close()
-
-	if bytes.Equal(c.Key(), []byte(stateKey)) {
-		return true, false, "Not Unwindable (*)", nil
+	for _, key := range commitment.CommitmentStateKeys {
+		c, err := bti.Seek(getter, key)
+		if err != nil {
+			return false, false, "", err
+		}
+		found := c != nil && bytes.Equal(c.Key(), key)
+		c.Close()
+		if found {
+			return true, false, "Not Unwindable (*)", nil
+		}
 	}
 	return false, false, "", nil
 }
@@ -851,7 +859,6 @@ func DeleteStateSnapshots(args DeleteStateSnapshotsArgs) error {
 
 	_maxFrom := uint64(0)
 	_maxTo := uint64(0)
-	files := make([]snaptype.FileInfo, 0)
 	commitmentFilesWithState := make([]struct {
 		file  snaptype.FileInfo
 		label string
@@ -908,6 +915,7 @@ func DeleteStateSnapshots(args DeleteStateSnapshotsArgs) error {
 	}
 
 	// Step 2: Process each candidate file (already parsed)
+	files := make([]snaptype.FileInfo, len(candidateFiles))
 	doesRmCommitment := len(domainNames) == 0 || slices.Contains(domainNames, kv.CommitmentDomain.String())
 	var snapDir string
 	for i := range candidateFiles {
@@ -932,7 +940,7 @@ func DeleteStateSnapshots(args DeleteStateSnapshotsArgs) error {
 			}
 		}
 
-		files = append(files, res)
+		files[i] = res
 		if removeLatest {
 			_maxFrom = max(_maxFrom, res.From)
 			_maxTo = max(_maxTo, res.To)
@@ -979,12 +987,15 @@ func DeleteStateSnapshots(args DeleteStateSnapshotsArgs) error {
 			if err != nil {
 				return err
 			}
+			if minS >= maxS {
+				return nil
+			}
 			removeLatest = false // --step has higher priority
 		}
 
-		promptExit := func(s string) (exitNow bool) {
+		promptExit := func(s string) (bool, error) {
 			if !promptUserBeforeDelete {
-				return false
+				return false, nil
 			}
 
 		AllowPruneSteps:
@@ -992,14 +1003,13 @@ func DeleteStateSnapshots(args DeleteStateSnapshotsArgs) error {
 			var ans uint8
 			_, err := fmt.Scanf("%d\n", &ans)
 			if err != nil {
-				fmt.Printf("err: %v\n", err)
-				return true
+				return false, fmt.Errorf("read snapshot deletion confirmation: %w", err)
 			}
 			switch ans {
 			case 1:
-				return false
+				return false, nil
 			case 4:
-				return true
+				return true, nil
 			default:
 				fmt.Printf("invalid input: %d; Just a number 1 or 4 expected.\n", ans)
 				goto AllowPruneSteps
@@ -1008,16 +1018,6 @@ func DeleteStateSnapshots(args DeleteStateSnapshotsArgs) error {
 
 		if removeLatest {
 			minS, maxS = _maxFrom, math.MaxUint64
-		}
-
-		removeAll := false
-		if minS == maxS {
-			q := "remove ALL snapshot files?\n\t1) RemoveFile\n\t4) NONONO (Exit)\n (pick number): "
-			if promptExit(q) {
-				os.Exit(0)
-			}
-			minS, maxS = 0, math.MaxUint64
-			removeAll = true
 		}
 
 		// Pre-compute files to remove
@@ -1066,56 +1066,58 @@ func DeleteStateSnapshots(args DeleteStateSnapshotsArgs) error {
 			}
 		}
 
-		if !removeAll {
-			// Print header with datadir and step range
-			if snapDir != "" {
-				fmt.Printf("\nDatadir: %s\n", snapDir)
-			}
-			if removeLatest {
-				fmt.Printf("Step range: latest (stepFrom>=%d)\n", _maxFrom)
+		// Print header with datadir and step range
+		if snapDir != "" {
+			fmt.Printf("\nDatadir: %s\n", snapDir)
+		}
+		if removeLatest {
+			fmt.Printf("Step range: latest (stepFrom>=%d)\n", _maxFrom)
+		} else {
+			fmt.Printf("Step range: [%d, %d)\n", minS, maxS)
+		}
+
+		// Display commitment files with KEEP/REMOVE markers, sizes, and labels
+		hasStateTrie := 0
+		fmt.Println()
+		for i := range commitmentFilesWithState {
+			cf := &commitmentFilesWithState[i]
+			var sizeStr string
+			if info, err := os.Stat(cf.file.Path); err == nil {
+				sizeStr = common.ByteCount(uint64(info.Size()))
 			} else {
-				fmt.Printf("Step range: [%d, %d)\n", minS, maxS)
+				sizeStr = "unknown"
 			}
 
-			// Display commitment files with KEEP/REMOVE markers, sizes, and labels
-			hasStateTrie := 0
-			fmt.Println()
-			for i := range commitmentFilesWithState {
-				cf := &commitmentFilesWithState[i]
-				var sizeStr string
-				if info, err := os.Stat(cf.file.Path); err == nil {
-					sizeStr = common.ByteCount(uint64(info.Size()))
-				} else {
-					sizeStr = "unknown"
-				}
-
-				_, isRemoved := toRemove[cf.file.Path]
-				action := "KEEP  "
-				if isRemoved {
-					action = "REMOVE"
-				} else {
-					hasStateTrie++
-				}
-				labelStr := ""
-				if cf.label != "" {
-					labelStr = "  " + cf.label
-				}
-				fmt.Printf("  %s %s  (%s)%s\n", action, filepath.Base(cf.file.Path), sizeStr, labelStr)
+			_, isRemoved := toRemove[cf.file.Path]
+			action := "KEEP  "
+			if isRemoved {
+				action = "REMOVE"
+			} else {
+				hasStateTrie++
 			}
-			if hasStateTrie == 0 && len(commitmentFilesWithState) > 0 {
-				fmt.Printf("\nthis will remove ALL commitment files with state trie\n")
-				q := "Do that anyway?\n\t1) RemoveFile\n\t4) NONONO (Exit)\n (pick number): "
-				if promptExit(q) {
-					os.Exit(0)
-				}
+			labelStr := ""
+			if cf.label != "" {
+				labelStr = "  " + cf.label
 			}
-
-			// Prompt with file count and estimated deletion size
-			q := fmt.Sprintf("\nremove %d files (~%s)?\n1) RemoveFile\n4) Exit\n (pick number): ",
-				len(toRemove), common.ByteCount(removeSize))
-			if promptExit(q) {
+			fmt.Printf("  %s %s  (%s)%s\n", action, filepath.Base(cf.file.Path), sizeStr, labelStr)
+		}
+		if hasStateTrie == 0 && len(commitmentFilesWithState) > 0 {
+			fmt.Printf("\nthis will remove ALL commitment files with state trie\n")
+			q := "Do that anyway?\n\t1) RemoveFile\n\t4) NONONO (Exit)\n (pick number): "
+			if exitNow, err := promptExit(q); err != nil {
+				return err
+			} else if exitNow {
 				os.Exit(0)
 			}
+		}
+
+		// Prompt with file count and estimated deletion size
+		q := fmt.Sprintf("\nremove %d files (~%s)?\n1) RemoveFile\n4) Exit\n (pick number): ",
+			len(toRemove), common.ByteCount(removeSize))
+		if exitNow, err := promptExit(q); err != nil {
+			return err
+		} else if exitNow {
+			os.Exit(0)
 		}
 	} else {
 		for i := range files {
@@ -1339,7 +1341,7 @@ func DeleteBlockSnapshots(args DeleteBlockSnapshotsArgs) error {
 		f := &toRemove[i]
 		// Catch both ".torrent" and partial ".torrent<suffix>" companions
 		// (see snaptype.IsTorrentPartial).
-		torrentArtifacts, err := filepath.Glob(f.Path + ".torrent*")
+		torrentArtifacts, err := dir2.Glob(f.Path + ".torrent*")
 		if err != nil {
 			return err
 		}
@@ -1498,11 +1500,10 @@ func doBtSearch(ctx context.Context, cliCtx *cli.Command) error {
 	dataFilePath := strings.TrimRight(srcF, ".bt") + ".kv"
 
 	runtime.GC()
-	var m runtime.MemStats
-	dbg.ReadMemStats(&m)
-	logger.Info("before open", "alloc", common.ByteCount(m.Alloc), "sys", common.ByteCount(m.Sys))
+	alloc, sys := dbg.MemUsage()
+	logger.Info("before open", "alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
 	compress := seg.CompressKeys | seg.CompressVals
-	kv, idx, err := btindex.OpenBtreeIndexAndDataFile(srcF, dataFilePath, compress, false)
+	kv, idx, err := btindex.OpenBtreeIndexAndDataFile(srcF, dataFilePath, compress)
 	if err != nil {
 		return err
 	}
@@ -1510,8 +1511,8 @@ func doBtSearch(ctx context.Context, cliCtx *cli.Command) error {
 	defer kv.Close()
 
 	runtime.GC()
-	dbg.ReadMemStats(&m)
-	logger.Info("after open", "alloc", common.ByteCount(m.Alloc), "sys", common.ByteCount(m.Sys))
+	alloc, sys = dbg.MemUsage()
+	logger.Info("after open", "alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
 
 	seek := common.FromHex(cliCtx.String("key"))
 
@@ -1627,6 +1628,7 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 
 	failFast := cliCtx.Bool("failFast")
 	fromStep := cliCtx.Uint64("fromStep")
+	dirs := datadir.New(cliCtx.String(utils.DataDirFlag.Name))
 
 	var cache *integrity.IntegrityCache
 	// A torrent-verification failure must survive whatever the checks below return,
@@ -1638,24 +1640,21 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 		}
 	}()
 	if cachePath := cliCtx.String("file-integrity-cache"); cachePath != "" {
-		var err error
-		cache, err = integrity.LoadIntegrityCache(cachePath)
-		if err != nil {
-			return err
-		}
-		defer func() {
-			if err := cache.Save(); err != nil {
-				logger.Warn("[integrity] failed to save cache", "err", err)
+		if _, skip := skipSet[integrity.TorrentPieces]; skip {
+			logger.Info("[integrity] cache disabled", "reason", "TorrentPieces skipped")
+		} else {
+			var err error
+			// When using cache, verify torrent piece hashes first.
+			cache, err = integrity.PrepareIntegrityCache(ctx, cachePath, dirs.Snap, failFast, logger)
+			if cache != nil {
+				defer func() {
+					if err := cache.Save(); err != nil {
+						logger.Warn("[integrity] failed to save cache", "err", err)
+					}
+				}()
 			}
-		}()
-
-		// When using cache, verify torrent piece hashes first (unless skipped)
-		if _, skip := skipSet[integrity.TorrentPieces]; !skip {
-			dirs := datadir.New(cliCtx.String(utils.DataDirFlag.Name))
-			logger.Info("[integrity] verifying torrent piece hashes before integrity checks")
-			if err := integrity.VerifyTorrentFiles(ctx, dirs.Snap, failFast, logger); err != nil {
-				err = fmt.Errorf("torrent verification failed: %w", err)
-				if failFast {
+			if err != nil {
+				if cache == nil || failFast {
 					return err
 				}
 				// failFast=false means "warn and keep checking", so the run still has to
@@ -1683,7 +1682,6 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 
 	logger.Info("[integrity] starting", "seed", sc.Seed, "sampleRatio", sc.SampleRatio, "checks", requestedChecks)
 
-	dirs := datadir.New(cliCtx.String(utils.DataDirFlag.Name))
 	chainDB := dbCfg(dbcfg.ChainDB, dirs.Chaindata).MustOpen()
 	defer chainDB.Close()
 
@@ -1705,12 +1703,17 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 	defer db.Close()
 
 	var commitmentHistoryEnabled bool
+	var blobsFromSlot uint64
 	if err := chainDB.View(ctx, func(tx kv.Tx) error {
 		var err error
 		commitmentHistoryEnabled, _, err = rawdb.ReadDBCommitmentHistoryEnabled(tx)
+		if err != nil {
+			return fmt.Errorf("failed to read CommitmentHistory config: %w", err)
+		}
+		blobsFromSlot, err = rawdb.ReadCaplinBlobsArchiveFromSlot(tx)
 		return err
 	}); err != nil {
-		return fmt.Errorf("failed to read CommitmentHistory config: %w", err)
+		return fmt.Errorf("read integrity config: %w", err)
 	}
 
 	runCheck := func(ctx context.Context, chk integrity.Check) error {
@@ -1725,16 +1728,18 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 			return integrity.SnapBlocksRead(ctx, db, blockReader, 0, 0, failFast)
 		case integrity.InvertedIndex:
 			return integrity.E3EfFiles(ctx, db, failFast, fromStep)
+		case integrity.HistoryVi:
+			return integrity.HistoryValueAccessorFiles(ctx, db, failFast, fromStep, logger)
 		case integrity.HistoryNoSystemTxs:
 			return integrity.HistoryCheckNoSystemTxs(ctx, db, blockReader)
 		case integrity.StateProgress:
-			return integrity.CheckStateProgress(ctx, db, blockReader, failFast)
+			return integrity.CheckStateProgress(ctx, db, blockReader)
 		case integrity.Publishable:
-			return doPublishable(dirs, chainDB)
+			return doPublishable(ctx, dirs, chainDB)
 		case integrity.CaplinStateRoots:
 			return integrity.CheckCaplinStateRoots(ctx, dirs, failFast, logger)
 		case integrity.CaplinBlobSidecars:
-			return integrity.CheckCaplinBlobSidecars(ctx, res.CaplinIndexDB, res.CaplinSnaps, res.BeaconConfig, failFast, logger)
+			return integrity.CheckCaplinBlobSidecars(ctx, res.CaplinIndexDB, res.CaplinSnaps, res.BeaconConfig, blobsFromSlot, failFast, cache, logger)
 		case integrity.ReceiptsNoDups:
 			return integrity.CheckReceiptsNoDups(ctx, sc, db, blockReader, failFast)
 		case integrity.RCacheNoDups:
@@ -1751,26 +1756,32 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 			return integrity.CheckCommitmentKvDeref(ctx, db, cache, failFast, logger)
 		case integrity.CommitmentHistVal:
 			if !commitmentHistoryEnabled {
-				logger.Info("[integrity] CommitmentHistVal skipped because commitment history is not enabled on this datadir")
-				return nil
+				return fmt.Errorf("%w: commitment history is not enabled on this datadir", integrity.ErrSkipped)
 			}
 			scCopy := sc
-			scCopy.SampleRatio /= 100 // it's very slow check
+			scCopy.SampleRatio /= 10_000 // it's very slow check
 			return integrity.CheckCommitmentHistVal(ctx, scCopy, db, blockReader, failFast, logger)
 		case integrity.StateRootVerifyByHistory:
 			if !commitmentHistoryEnabled {
-				logger.Info("[integrity] StateRootVerifyByHistory skipped because commitment history is not enabled on this datadir")
-				return nil
+				return fmt.Errorf("%w: commitment history is not enabled on this datadir", integrity.ErrSkipped)
 			}
 			to, err := stateFilesProgress(ctx, db, blockReader.TxnumReader())
 			if err != nil {
 				return err
 			}
 			scCopy := sc
-			scCopy.SampleRatio /= 100 // it's very slow check
+			scCopy.SampleRatio /= 10_000 // it's very slow check
 			return integrity.CheckCommitmentHistAtBlkRange(ctx, scCopy, db, blockReader, 1, to+1, logger)
 		case integrity.StateVerify:
 			return integrity.CheckStateVerify(ctx, db, failFast, fromStep, logger)
+		case integrity.CodeHash:
+			scCopy := sc
+			scCopy.SampleRatio /= 10_000 // it's very slow check
+			return integrity.CheckCodeHash(ctx, scCopy, db, failFast, fromStep, logger)
+		case integrity.StorageOfAbsentAccount:
+			scCopy := sc
+			scCopy.SampleRatio /= 10_000 // it's very slow check
+			return integrity.CheckStorageOfAbsentAccount(ctx, scCopy, db, failFast, fromStep, logger)
 		case integrity.TorrentPieces:
 			// Already run as a pre-pass when --file-integrity-cache enabled it.
 			if cache == nil {
@@ -1782,53 +1793,7 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 		}
 	}
 
-	var deadline time.Time
-	if budget := cliCtx.Duration("integrity.budget"); budget > 0 {
-		requestedChecks = integrity.SortChecksByCost(requestedChecks)
-		deadline = time.Now().Add(budget)
-		logger.Info("[integrity] budget", "total", budget, "perCheck", budget/time.Duration(len(requestedChecks)))
-	}
-
-	for i, chk := range requestedChecks {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		checkCtx := ctx
-		var cancel context.CancelFunc
-		if !deadline.IsZero() {
-			remaining := time.Until(deadline)
-			if remaining <= 0 {
-				logger.Info("[integrity] budget exhausted, skipping remaining", "skipped", len(requestedChecks)-i)
-				break
-			}
-			slice := remaining / time.Duration(len(requestedChecks)-i)
-			checkCtx, cancel = context.WithTimeout(ctx, slice)
-		}
-
-		logger.Info("[integrity] starting", "check", chk)
-		start := time.Now()
-		err := runCheck(checkCtx, chk)
-		elapsed := time.Since(start)
-		if cancel != nil {
-			cancel()
-		}
-
-		if err == nil {
-			logger.Info("[integrity] done", "check", chk, "elapsed", elapsed)
-			continue
-		}
-		if parentErr := ctx.Err(); parentErr != nil {
-			return parentErr
-		}
-		if errors.Is(err, context.DeadlineExceeded) {
-			logger.Info("[integrity] budget exhausted, moving on", "check", chk, "elapsed", elapsed)
-			continue
-		}
-		return fmt.Errorf("%s: %w", chk, err)
-	}
-
-	return nil
+	return integrity.RunChecks(ctx, requestedChecks, cliCtx.Duration("integrity.budget"), runCheck, logger)
 }
 
 // stateFilesProgress returns the latest block fully covered by state-history files.
@@ -2165,16 +2130,11 @@ func doCheckRCacheRootAtBlkRange(ctx context.Context, cliCtx *cli.Command, logge
 			return err
 		}
 		defer tx.Rollback()
-		rcacheDomainProgress := tx.Debug().DomainProgress(kv.RCacheDomain)
-		rcacheTip, ok, err := blockReader.TxnumReader().FindBlockNum(ctx, tx, rcacheDomainProgress)
+		to, err = integrity.RCacheEndBlockNum(ctx, tx, blockReader.TxnumReader())
 		tx.Rollback()
 		if err != nil {
 			return err
 		}
-		if !ok {
-			return fmt.Errorf("findBlockNum(%d) not found", rcacheDomainProgress)
-		}
-		to = rcacheTip + 1 // exclusive upper bound
 		logger.Info("[check-rcache-root-at-blk-range] auto-detected --to", "to", to)
 	}
 	var seed int64
@@ -2201,7 +2161,10 @@ func doVerifyState(ctx context.Context, cliCtx *cli.Command, logger log.Logger) 
 	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).RoTxsLimiter(limiterB).MustOpen()
 	defer chainDB.Close()
 
-	agg := openAgg(ctx, dirs, chainDB, logger)
+	agg, err := tryOpenAgg(ctx, dirs, chainDB, true, logger)
+	if err != nil {
+		return err
+	}
 	defer agg.Close()
 	db, err := temporal.New(chainDB, agg, nil)
 	if err != nil {
@@ -2305,8 +2268,8 @@ func doVerifyHistory(ctx context.Context, cliCtx *cli.Command, logger log.Logger
 	return integrityErr
 }
 
-func checkIfCaplinSnapshotsPublishable(dirs datadir.Dirs, emptyOk bool) error {
-	stateSnapTypes := snapshotsync.MakeCaplinStateSnapshotsTypes(nil)
+func checkIfCaplinSnapshotsPublishable(dirs datadir.Dirs, emptyOk bool, beaconConfig *clparams.BeaconChainConfig) error {
+	stateSnapTypes := snapshotsync.MakeCaplinStateSnapshotsTypes(nil, beaconConfig)
 	caplinSchema := caplinsnapschema.NewCaplinSchema(dirs, 1000, stateSnapTypes)
 
 	//to := int64(-1)
@@ -2328,6 +2291,9 @@ func checkIfCaplinSnapshotsPublishable(dirs datadir.Dirs, emptyOk bool) error {
 
 	to := int64(-1)
 	for table := range stateSnapTypes.KeyValueGetters {
+		if table == kv.PtcWindowEpochTable {
+			continue
+		}
 		uto, empty, err := CheckFilesForSchema(caplinSchema.GetState(table), CheckFilesParams{
 			checkLastFileTo: to,
 			emptyOk:         emptyOk,
@@ -2335,18 +2301,59 @@ func checkIfCaplinSnapshotsPublishable(dirs datadir.Dirs, emptyOk bool) error {
 		if err != nil {
 			return err
 		}
-		if !empty {
-			to = int64(uto)
+		if empty {
+			continue
 		}
+		to = int64(uto)
+	}
+
+	ptcWindowEpochRequired := to >= 0 && uint64(to) > stateSnapTypes.GloasForkSlot
+	ptcWindowEpochTo := int64(-1)
+	if ptcWindowEpochRequired {
+		ptcWindowEpochTo = to
+	}
+	if _, _, err := CheckFilesForSchema(caplinSchema.GetState(kv.PtcWindowEpochTable), CheckFilesParams{
+		checkLastFileTo: ptcWindowEpochTo,
+		emptyOk:         !ptcWindowEpochRequired,
+	}); err != nil {
+		return err
 	}
 
 	return nil
-
 }
 
 func checkIfBlockSnapshotsPublishable(snapDir string) error {
-	if err := checkNoDuplicateFileVersions(snapDir); err != nil {
+	files, err := version.GroupByMaskedName(filepath.Join(snapDir, "*"))
+	if err != nil {
 		return err
+	}
+	if err := duplicateFileVersions(files, snapDir); err != nil {
+		return err
+	}
+	byUnversionedName := map[string][]version.VersionedFile{}
+	for _, group := range files {
+		for _, f := range group {
+			name := unversionedName(f.Name)
+			byUnversionedName[name] = append(byUnversionedName[name], f)
+		}
+	}
+	newest := func(name string) (best version.VersionedFile, ok bool) {
+		for _, f := range byUnversionedName[unversionedName(name)] {
+			if !ok || f.Version.Greater(best.Version) {
+				best, ok = f, true
+			}
+		}
+		return best, ok
+	}
+	checkIdx := func(idxName string, minSup version.Version) error {
+		idx, ok := newest(idxName)
+		if !ok {
+			return fmt.Errorf("index file %s: file not found", unversionedName(idxName))
+		}
+		if idx.Version.Less(minSup) {
+			return fmt.Errorf("index file %s: version %s is less than supported version %s", idx.Name, idx.Version, minSup)
+		}
+		return nil
 	}
 
 	var sum uint64
@@ -2371,7 +2378,7 @@ func checkIfBlockSnapshotsPublishable(snapDir string) error {
 	// Check block sanity
 	if err := filepath.WalkDir(snapDir, func(path string, info fs.DirEntry, err error) error {
 		if err != nil {
-			if os.IsNotExist(err) { //it's ok if some file get removed during walk
+			if os.IsNotExist(err) { // it's ok if some file get removed during walk
 				return nil
 			}
 			return err
@@ -2399,40 +2406,19 @@ func checkIfBlockSnapshotsPublishable(snapDir string) error {
 		// check that all files exist
 		for _, snapType := range []string{"headers", "transactions", "bodies"} {
 			segName := strings.Replace(headerSegName, "headers", snapType, 1)
-			segVer := verMap[snapType]["seg"].Current
-			segName = strings.Replace(segName, headerSegVer.String(), segVer.String(), 1)
-			segNameMasked, err := version.ReplaceVersionWithMask(segName)
-			if err != nil {
-				return err
-			}
-			segName, ver, ok, err := version.FindFilesWithVersionsByPattern(filepath.Join(snapDir, segNameMasked))
-			if err != nil {
-				return fmt.Errorf("finding %s: %w", segNameMasked, err)
-			}
+			seg, ok := newest(segName)
 			if !ok {
-				return fmt.Errorf("missing file-%s", segNameMasked)
+				return fmt.Errorf("missing file-%s", unversionedName(segName))
 			}
-			if !verMap[snapType]["seg"].Supports(ver) {
-				return fmt.Errorf("expected version %s, filename: %s", verMap[snapType]["seg"].Current.String(), segName)
+			if !verMap[snapType]["seg"].Supports(seg.Version) {
+				return fmt.Errorf("expected version %s, filename: %s", verMap[snapType]["seg"].Current.String(), seg.Name)
 			}
-			// check that the index file exist
-			idxName := strings.Replace(segName, ".seg", ".idx", 1)
-			idxNameMasked, err := version.ReplaceVersionWithMask(idxName)
-			if err != nil {
+			if err := checkIdx(strings.Replace(seg.Name, ".seg", ".idx", 1), verMap[snapType]["idx"].MinSupported); err != nil {
 				return err
-			}
-			if err := version.CheckIsThereFileWithSupportedVersion(idxNameMasked, verMap[snapType]["idx"].MinSupported); err != nil {
-				return fmt.Errorf("index file %s: %w", idxName, err)
 			}
 			if snapType == "transactions" {
-				// check that the tx index file exist
-				txIdxName := strings.Replace(segName, "transactions.seg", "transactions-to-block.idx", 1)
-				txIdxNameMasked, err := version.ReplaceVersionWithMask(txIdxName)
-				if err != nil {
+				if err := checkIdx(strings.Replace(seg.Name, "transactions.seg", "transactions-to-block.idx", 1), verMap["transactions-to-block"]["idx"].MinSupported); err != nil {
 					return err
-				}
-				if err := version.CheckIsThereFileWithSupportedVersion(txIdxNameMasked, verMap["transactions-to-block"]["idx"].MinSupported); err != nil {
-					return fmt.Errorf("index file %s: %w", txIdxName, err)
 				}
 			}
 		}
@@ -2470,15 +2456,9 @@ func checkIfBlockSnapshotsPublishable(snapDir string) error {
 	return nil
 }
 
-func checkIfStateSnapshotsPublishable(dirs datadir.Dirs, chainDB kv.RoDB) error {
-	// Read feature flags from DB
-	if chainDB == nil {
-		chainDB = dbCfg(dbcfg.ChainDB, dirs.Chaindata).MustOpen()
-		defer chainDB.Close()
-	}
-
+func checkIfStateSnapshotsPublishable(ctx context.Context, dirs datadir.Dirs, chainDB kv.RoDB) error {
 	var persistReceiptCache, commitmentHistory bool
-	if err := chainDB.View(context.Background(), func(tx kv.Tx) error {
+	if err := chainDB.View(ctx, func(tx kv.Tx) error {
 		var err error
 		persistReceiptCache, err = kvcfg.PersistReceipts.Enabled(tx)
 		if err != nil {
@@ -2524,15 +2504,22 @@ func checkNoDuplicateFileVersions(dirPaths ...string) error {
 		if err != nil {
 			return err
 		}
-		for _, g := range groups {
-			if len(g) < 2 {
-				continue
-			}
-			if !snaptype.IsSeedableExtension(g[0].Name) && !strings.HasSuffix(g[0].Name, ".torrent") {
-				continue // not an erigon snapshot file
-			}
-			return fmt.Errorf("%w: %s and %s in %s", ErrSnapDuplicateVersions, g[0].Name, g[1].Name, dirPath)
+		if err := duplicateFileVersions(groups, dirPath); err != nil {
+			return err
 		}
+	}
+	return nil
+}
+
+func duplicateFileVersions(groups map[string][]version.VersionedFile, dirPath string) error {
+	for _, g := range groups {
+		if len(g) < 2 {
+			continue
+		}
+		if !snaptype.IsSeedableExtension(g[0].Name) && !strings.HasSuffix(g[0].Name, ".torrent") {
+			continue // not an erigon snapshot file
+		}
+		return fmt.Errorf("%w: %s and %s in %s", ErrSnapDuplicateVersions, g[0].Name, g[1].Name, dirPath)
 	}
 	return nil
 }
@@ -2547,7 +2534,7 @@ func checkStateSnapshotFiles(dirs datadir.Dirs, persistReceiptCache, commitmentH
 
 	if err := filepath.WalkDir(dirs.SnapDomain, func(path string, info fs.DirEntry, err error) error {
 		if err != nil {
-			if os.IsNotExist(err) { //it's ok if some file get removed during walk
+			if os.IsNotExist(err) { // it's ok if some file get removed during walk
 				return nil
 			}
 			return err
@@ -2659,7 +2646,7 @@ func checkStateSnapshotFiles(dirs datadir.Dirs, persistReceiptCache, commitmentH
 
 	if err := filepath.WalkDir(dirs.SnapIdx, func(path string, info fs.DirEntry, err error) error {
 		if err != nil {
-			if os.IsNotExist(err) { //it's ok if some file get removed during walk
+			if os.IsNotExist(err) { // it's ok if some file get removed during walk
 				return nil
 			}
 			return err
@@ -2785,7 +2772,7 @@ func doBlockSnapshotsRangeCheck(snapDir string, suffix string, snapType string) 
 	intervals := []interval{}
 	if err := filepath.WalkDir(snapDir, func(path string, info fs.DirEntry, err error) error {
 		if err != nil {
-			if os.IsNotExist(err) { //it's ok if some file get removed during walk
+			if os.IsNotExist(err) { // it's ok if some file get removed during walk
 				return nil
 			}
 			return err
@@ -2828,20 +2815,74 @@ func doBlockSnapshotsRangeCheck(snapDir string, suffix string, snapType string) 
 	}
 
 	return nil
-
 }
 
-func doPublishable(dat datadir.Dirs, chainDB kv.RoDB) error {
+func doPublishable(ctx context.Context, dat datadir.Dirs, chainDB kv.RoDB) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := state.CheckMixedCommitmentFiles(dat); err != nil {
+		return err
+	}
+	if chainDB == nil {
+		chainDB = dbCfg(dbcfg.ChainDB, dat.Chaindata).MustOpen()
+		defer chainDB.Close()
+		if _, _, _, err := utils.SetCommitmentV3FromFiles(dat); err != nil {
+			return err
+		}
+	}
+
 	// Check block snapshots sanity
 	if err := checkIfBlockSnapshotsPublishable(dat.Snap); err != nil {
 		return err
 	}
-	// Iterate over all fies in dat.Snap
-	if err := checkIfStateSnapshotsPublishable(dat, chainDB); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := checkIfCaplinSnapshotsPublishable(dat, true); err != nil {
+	// Iterate over all fies in dat.Snap
+	if err := checkIfStateSnapshotsPublishable(ctx, dat, chainDB); err != nil {
 		return err
+	}
+	var chainName string
+	if err := chainDB.View(ctx, func(tx kv.Tx) error {
+		genesisHash, err := rawdb.ReadCanonicalHash(tx, 0)
+		if err != nil {
+			return err
+		}
+		chainConfig, err := rawdb.ReadChainConfig(tx, genesisHash)
+		if err != nil {
+			return err
+		}
+		if chainConfig != nil {
+			chainName = chainConfig.ChainName
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("failed to read chain config: %w", err)
+	}
+
+	var beaconConfig *clparams.BeaconChainConfig
+	if chainName == "" {
+		log.Warn("[publishable] PtcWindowEpoch content check skipped", "reason", "chain config is missing")
+	} else {
+		_, resolvedBeaconConfig, _, err := clparams.GetConfigsByNetworkName(chainName)
+		if err != nil {
+			log.Warn("[publishable] PtcWindowEpoch content check skipped", "chain", chainName, "err", err)
+		} else {
+			beaconConfig = resolvedBeaconConfig
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := checkIfCaplinSnapshotsPublishable(dat, true, beaconConfig); err != nil {
+		return err
+	}
+	if beaconConfig != nil {
+		if err := integrity.CheckPtcWindowEpoch(ctx, dat, beaconConfig); err != nil {
+			return err
+		}
 	}
 	// check if salt-state.txt and salt-blocks.txt exist
 	exists, err := dir2.FileExist(filepath.Join(dat.Snap, "salt-state.txt"))
@@ -2863,64 +2904,25 @@ func doPublishable(dat datadir.Dirs, chainDB kv.RoDB) error {
 	return nil
 }
 
-func doClearIndexing(ctx context.Context, cliCtx *cli.Command) error {
-	dat, l, err := datadir.New(cliCtx.String(utils.DataDirFlag.Name)).MustFlock()
-	if err != nil {
-		return err
-	}
-	defer unlockDatadir(log.Root(), l)
-	accessorsDir := dat.SnapAccessors
-	domainDir := dat.SnapDomain
-	snapDir := dat.Snap
-
-	// Delete accessorsDir
-	if err := dir2.RemoveAll(accessorsDir); err != nil {
-		return fmt.Errorf("failed to delete accessorsDir: %w", err)
-	}
-
-	// Delete all files in domainDir with extensions .bt and .bt.torrent
-	if err := deleteFilesWithExtensions(domainDir, []string{".bt", ".bt.torrent", ".kvei", ".kvei.torrent", ".kvi", ".kvi.torrent"}); err != nil {
-		return fmt.Errorf("failed to delete files in domainDir: %w", err)
-	}
-
-	// Delete all files in snapDir with extensions .idx and .idx.torrent
-	if err := deleteFilesWithExtensions(snapDir, []string{".idx", ".idx.torrent"}); err != nil {
-		return fmt.Errorf("failed to delete files in snapDir: %w", err)
-	}
-
-	// remove salt-state.txt and salt-blocks.txt
-	for _, name := range []string{"salt-state.txt", "salt-state.txt.torrent", "salt-blocks.txt", "salt-blocks.txt.torrent"} {
-		if err := dir2.RemoveFile(filepath.Join(snapDir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("failed to remove %s: %w", name, err)
+// renewSnapshotSaltFilesForRebuild must run after removeAccessorsForRebuild: an accessor built with the old salt must never be opened with the new one.
+func renewSnapshotSaltFilesForRebuild(dirs datadir.Dirs, logger log.Logger) error {
+	for _, name := range []string{
+		"salt-state.txt", "salt-state.txt.torrent",
+		"salt.txt", "salt.txt.torrent", // legacy state salt; must not be migrated and reused
+		"salt-blocks.txt", "salt-blocks.txt.torrent",
+	} {
+		path := filepath.Join(dirs.Snap, name)
+		if err := dir2.RemoveFile(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("rebuild: remove %s: %w", path, err)
 		}
 	}
-
+	if _, err := snaptype.LoadSalt(dirs.Snap, true, logger); err != nil {
+		return fmt.Errorf("rebuild: generate block salt: %w", err)
+	}
+	if _, err := state.GetStateIndicesSalt(dirs, true, logger); err != nil {
+		return fmt.Errorf("rebuild: generate state salt: %w", err)
+	}
 	return nil
-}
-
-func deleteFilesWithExtensions(dir string, extensions []string) error {
-	return filepath.WalkDir(dir, func(path string, info fs.DirEntry, err error) error {
-		if err != nil {
-			if os.IsNotExist(err) { //it's ok if some file get removed during walk
-				return nil
-			}
-			return err
-		}
-		if info.IsDir() {
-			return nil
-		}
-
-		// Check file extensions and delete matching files
-		for _, ext := range extensions {
-			if strings.HasSuffix(info.Name(), ext) {
-				if err := dir2.RemoveFile(path); err != nil {
-					return err
-				}
-			}
-		}
-
-		return nil
-	})
 }
 
 func doBlkTxNum(ctx context.Context, cliCtx *cli.Command) error {
@@ -3076,6 +3078,13 @@ func doMeta(ctx context.Context, cliCtx *cli.Command) error {
 		}
 
 		log.Info("meta", "distances(*100K)", fmt.Sprintf("%v", distances))
+	} else if v, _ := version.ParseVersion(filepath.Base(fname)); strings.HasSuffix(fname, ".vi") && v.GreaterOrEqual(version.V2_0) {
+		idx, err := posidx.Open(fname)
+		if err != nil {
+			return err
+		}
+		defer idx.Close()
+		log.Info("meta", "format", "positional", "empty", idx.Empty())
 	} else if strings.HasSuffix(fname, ".kvi") || strings.HasSuffix(fname, ".idx") || strings.HasSuffix(fname, ".efi") || strings.HasSuffix(fname, ".vi") {
 		idx, err := recsplit.OpenIndex(fname)
 		if err != nil {
@@ -3184,17 +3193,50 @@ func removeAccessorsForRebuild(dirs datadir.Dirs, logger log.Logger) error {
 	return nil
 }
 
+// The downloader may replace salt-state.txt until preverified.toml exists, which would orphan accessors built with a new salt.
+func requirePinnedSnapshotSet(dirs datadir.Dirs) error {
+	preverifiedPath := dirs.PreverifiedPath()
+	exists, err := dir2.FileExist(preverifiedPath)
+	if err != nil {
+		return fmt.Errorf("check initial snapshot download completion: %w", err)
+	}
+	if !exists {
+		return fmt.Errorf("--new-salt requires a completed initial snapshot download: %s is missing", preverifiedPath)
+	}
+	return nil
+}
+
+// indexAggOpts skip the startup gap check: `snapshots index` rebuilds the accessors whose absence makes it refuse.
+var indexAggOpts = []func(state.AggOpts) state.AggOpts{state.AggOpts.SkipFilesDBGapCheck}
+
 func doIndicesCommand(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs) error {
 	logger := log.Root()
 	defer logger.Info("Done")
 
 	rebuild := cliCtx.Bool(SnapshotRebuildFlag.Name)
+	newSalt := cliCtx.Bool(SnapshotNewSaltFlag.Name)
+	if newSalt {
+		if !rebuild {
+			return errors.New("--new-salt requires --rebuild")
+		}
+		if err := requirePinnedSnapshotSet(dirs); err != nil {
+			return err
+		}
+	}
 	chainDB := dbCfg(dbcfg.ChainDB, dirs.Chaindata).MustOpen()
 	defer chainDB.Close()
+	if err := checkChaindataTrie(ctx, chainDB, dirs); err != nil {
+		return err
+	}
 
 	if rebuild {
 		if err := removeAccessorsForRebuild(dirs, logger); err != nil {
 			return err
+		}
+		if newSalt {
+			if err := renewSnapshotSaltFilesForRebuild(dirs, logger); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -3205,7 +3247,7 @@ func doIndicesCommand(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dir
 	chainConfig := fromdb.ChainConfig(chainDB)
 	cfg := ethconfig.NewSnapCfg(false, true, true, chainConfig.ChainName)
 
-	res, clean, err := openSnaps(ctx, cfg, dirs, chainDB, logger)
+	res, clean, err := openSnaps(ctx, cfg, dirs, chainDB, logger, indexAggOpts...)
 	caplinSnaps, caplinStateSnaps, br, agg := res.CaplinSnaps, res.CaplinStateSnaps, res.BlockRetire, res.Aggregator
 	if err != nil {
 		return err
@@ -3232,7 +3274,8 @@ func doIndicesCommand(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dir
 
 	return nil
 }
-func doLS(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs) error {
+
+func doLS(ctx context.Context, dirs datadir.Dirs) error {
 	return lsDatadir(ctx, dirs, log.Root())
 }
 
@@ -3253,7 +3296,7 @@ func lsDatadir(ctx context.Context, dirs datadir.Dirs, logger log.Logger) error 
 	defer blockSnaps.Close()
 	blockSnaps.Ls()
 
-	if agg, err := tryOpenAgg(ctx, dirs, chainDB, logger); err == nil {
+	if agg, err := tryOpenAgg(ctx, dirs, chainDB, false, logger); err == nil {
 		defer agg.Close()
 		agg.LS()
 	} else {
@@ -3299,14 +3342,29 @@ type OpenSnapsResult struct {
 	TemporalDB *temporal.DB
 }
 
-func openSnaps(ctx context.Context, cfg ethconfig.BlocksFreezing, dirs datadir.Dirs, chainDB kv.RwDB, logger log.Logger) (
+func openSnaps(ctx context.Context, cfg ethconfig.BlocksFreezing, dirs datadir.Dirs, chainDB kv.RwDB, logger log.Logger, aggOpts ...func(state.AggOpts) state.AggOpts) (
 	res OpenSnapsResult,
 	clean func(),
 	err error,
 ) {
 	defer func() {
-		if err != nil && res.CaplinIndexDB != nil {
+		if err == nil {
+			return
+		}
+		if res.CaplinIndexDB != nil {
 			res.CaplinIndexDB.Close()
+		}
+		if res.Aggregator != nil {
+			res.Aggregator.Close()
+		}
+		if res.CaplinStateSnaps != nil {
+			res.CaplinStateSnaps.Close()
+		}
+		if res.CaplinSnaps != nil {
+			res.CaplinSnaps.Close()
+		}
+		if res.BlockSnaps != nil {
+			res.BlockSnaps.Close()
 		}
 	}()
 	if _, err = features.EnableSyncCfg(chainDB, ethconfig.Sync{}); err != nil {
@@ -3337,9 +3395,9 @@ func openSnaps(ctx context.Context, cfg ethconfig.BlocksFreezing, dirs datadir.D
 		}
 		res.CaplinIndexDB = indexDB
 
-		snTypes := snapshotsync.MakeCaplinStateSnapshotsTypes(indexDB)
+		snTypes := snapshotsync.MakeCaplinStateSnapshotsTypes(indexDB, beaconConfig)
 		blkFreezeCfg := ethconfig.BlocksFreezing{ChainName: beaconConfig.ConfigName}
-		res.CaplinStateSnaps = snapshotsync.NewCaplinStateSnapshots(blkFreezeCfg, beaconConfig, dirs, snTypes, logger)
+		res.CaplinStateSnaps = snapshotsync.NewCaplinStateSnapshots(blkFreezeCfg, dirs, snTypes, logger)
 		if err := res.CaplinStateSnaps.OpenFolder(); err != nil {
 			return res, nil, err
 		}
@@ -3350,7 +3408,10 @@ func openSnaps(ctx context.Context, cfg ethconfig.BlocksFreezing, dirs datadir.D
 	blockWriter := blockio.NewBlockWriter()
 	blockSnapBuildSema := semaphore.NewWeighted(int64(dbg.BuildSnapshotAllowance))
 
-	res.Aggregator = openAgg(ctx, dirs, chainDB, logger)
+	res.Aggregator, err = tryOpenAgg(ctx, dirs, chainDB, true, logger, aggOpts...)
+	if err != nil {
+		return
+	}
 	res.Aggregator.SetSnapshotBuildSema(blockSnapBuildSema)
 
 	res.TemporalDB, err = temporal.New(chainDB, res.Aggregator, res.BlockSnaps)
@@ -3413,9 +3474,8 @@ func doUncompress(ctx context.Context, cliCtx *cli.Command) error {
 
 func doCompress(ctx context.Context, cliCtx *cli.Command) error {
 	defer func() {
-		var m runtime.MemStats
-		dbg.ReadMemStats(&m)
-		log.Info("done", "alloc", common.ByteCount(m.Alloc), "sys", common.ByteCount(m.Sys))
+		alloc, sys := dbg.MemUsage()
+		log.Info("done", "alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
 	}()
 
 	dirs, lck, err := datadir.New(cliCtx.String(utils.DataDirFlag.Name)).MustFlock()
@@ -3520,7 +3580,7 @@ func doCompress(ctx context.Context, cliCtx *cli.Command) error {
 	return nil
 }
 
-func doRemoveOverlap(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs) error {
+func doRemoveOverlap(ctx context.Context, dirs datadir.Dirs) error {
 	logger := log.Root()
 	defer logger.Info("Done")
 
@@ -3536,7 +3596,7 @@ func doRemoveOverlap(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs
 	}
 	defer clean()
 
-	return agg.RemoveOverlapsAfterMerge(ctx)
+	return agg.RemoveOverlapsAfterMerge()
 }
 
 func doUnmerge(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs) error {
@@ -3571,7 +3631,7 @@ func doUnmerge(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs) erro
 	compresCfg := seg.DefaultCfg
 	workers := estimate.CompressSnapshot.Workers()
 	compresCfg.Workers = workers
-	var word = make([]byte, 0, 4096)
+	word := make([]byte, 0, 4096)
 
 	switch {
 	case info.Type.Enum() == snaptype2.Enums.Headers || info.Type.Enum() == snaptype2.Enums.Bodies:
@@ -3722,8 +3782,8 @@ func doRetireCommand(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs
 
 	blocksInSnapshots := blockReader.FrozenBlocks()
 	logger.Info("retiring blocks", "from", blocksInSnapshots, "to", to)
-	finalityCtx := execfinality.NewContext(to, finalisedBlockNum, ethconfig.Defaults.MaxReorgDepth, false, blockReader.TxnumReader())
-	if err := br.BuildFiles(ctx, blocksInSnapshots, finalityCtx, log.LvlInfo, dbservices.NoopSeederClient{}, nil); err != nil {
+	retireToBlock := execfinality.RetireToBlock(to, finalisedBlockNum, ethconfig.Defaults.MaxReorgDepth, false)
+	if err := br.BuildFiles(ctx, blocksInSnapshots, retireToBlock, log.LvlInfo, dbservices.NoopSeederClient{}, nil); err != nil {
 		return err
 	}
 
@@ -3767,17 +3827,23 @@ func doRetireCommand(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs
 	}
 
 	txNumsReader := blockReader.TxnumReader()
-	var lastTxNum uint64
+	var lastTxNum, collateToTxNum uint64
 	if err := db.Update(ctx, func(tx kv.RwTx) error {
-		execProgress, _ := stages.GetStageProgress(tx, stages.Execution)
-		lastTxNum, err = txNumsReader.Max(ctx, tx, execProgress)
+		execProgress, err := stages.GetStageProgress(tx, stages.Execution)
+		if err != nil {
+			return err
+		}
+		if lastTxNum, err = txNumsReader.Max(ctx, tx, execProgress); err != nil {
+			return err
+		}
+		collateToTxNum, err = execfinality.CollateToTxNum(ctx, tx, txNumsReader, retireToBlock)
 		return err
 	}); err != nil {
 		return err
 	}
 
 	logger.Info("Build state history snapshots")
-	if err := temporalDb.BuildFiles(lastTxNum, finalityCtx); err != nil {
+	if err := temporalDb.BuildFiles(lastTxNum, collateToTxNum); err != nil {
 		return err
 	}
 
@@ -3797,7 +3863,7 @@ func doRetireCommand(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs
 	if err := agg.MergeLoop(ctx); err != nil {
 		return err
 	}
-	if err := agg.RemoveOverlapsAfterMerge(ctx); err != nil {
+	if err := agg.RemoveOverlapsAfterMerge(); err != nil {
 		return err
 	}
 
@@ -3895,20 +3961,30 @@ func dbCfg(label kv.Label, path string) mdbx.MdbxOpts {
 		Accede(true) // integration tool: open db without creation and without blocking erigon
 }
 
-func openAgg(ctx context.Context, dirs datadir.Dirs, chainDB kv.RwDB, logger log.Logger) *state.Aggregator {
-	agg, err := tryOpenAgg(ctx, dirs, chainDB, logger)
-	if err != nil {
-		panic(err)
+func checkChaindataTrie(ctx context.Context, db kv.RoDB, dirs datadir.Dirs) error {
+	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
+		return err
 	}
-	return agg
+	return state.CheckChaindataTrie(ctx, db, dirs)
 }
 
-func tryOpenAgg(ctx context.Context, dirs datadir.Dirs, chainDB kv.RwDB, logger log.Logger) (*state.Aggregator, error) {
+func tryOpenAgg(ctx context.Context, dirs datadir.Dirs, chainDB kv.RwDB, checkTrie bool, logger log.Logger, aggOpts ...func(state.AggOpts) state.AggOpts) (*state.Aggregator, error) {
+	if checkTrie {
+		if err := checkChaindataTrie(ctx, chainDB, dirs); err != nil {
+			return nil, err
+		}
+	} else if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
+		return nil, err
+	}
 	erigonDBSettings, err := state.ResolveErigonDBSettings(dirs, logger, false)
 	if err != nil {
 		return nil, err
 	}
-	agg, err := state.New(dirs).SanityOldNaming().Logger(logger).WithErigonDBSettings(erigonDBSettings).Open(ctx)
+	opts := state.New(dirs).SanityOldNaming().Logger(logger).WithErigonDBSettings(erigonDBSettings)
+	for _, o := range aggOpts {
+		opts = o(opts)
+	}
+	agg, err := opts.Open(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -3960,14 +4036,17 @@ type duFileInfo struct {
 func duClassifyFile(dir, name string) string {
 	lname := strings.ToLower(name)
 	ldir := strings.ToLower(dir)
+	if ldir == datadir.SnapCaplinDir {
+		return duCatCaplin
+	}
 
 	// rcache files live in domain/, history/, or idx/
 	if strings.Contains(lname, "rcache") {
 		return duCatRcache
 	}
 
-	// commitment history/idx files
-	if (ldir == "history" || ldir == "idx") && strings.Contains(lname, "commitment") {
+	// commitment history/idx files and their accessors
+	if (ldir == "history" || ldir == "idx" || ldir == "accessor") && strings.Contains(lname, "commitment") {
 		return duCatCommitHist
 	}
 
@@ -3982,29 +4061,21 @@ func duClassifyFile(dir, name string) string {
 		return duCatInvIdx
 	case "accessor":
 		return duCatAccessors
-	case "caplin":
-		return duCatCaplin
 	}
 
 	// Files directly under snapshots/ — only known segment extensions are block segments.
 	switch {
 	case strings.HasSuffix(lname, ".seg"), strings.HasSuffix(lname, ".idx"), strings.HasSuffix(lname, ".dat"):
-		if duIsCaplinSegment(lname) {
+		// A segment in the top-level snapshots dir can hold consensus-layer data. Caplin writes
+		// these alongside the execution block segments, but they are retained by the
+		// --caplin.*-archive flags rather than --prune.mode.
+		if snaptype.IsCaplinBlockOrBlobFile(lname) {
 			return duCatCaplin
 		}
 		return duCatBlocks
 	default:
 		return duCatOther
 	}
-}
-
-// duIsCaplinSegment reports whether a segment in the top-level snapshots dir holds
-// consensus-layer data. Caplin writes these alongside the execution block segments,
-// but they are retained by the --caplin.*-archive flags rather than --prune.mode.
-func duIsCaplinSegment(lname string) bool {
-	return strings.Contains(lname, "beaconblocks") ||
-		strings.Contains(lname, "blobsidecars") ||
-		strings.Contains(lname, "blocksidecars")
 }
 
 // duWalkSnapshots walks all snapshot subdirectories and collects file metadata.
@@ -4059,6 +4130,8 @@ func duWalkSnapshots(dirs datadir.Dirs) ([]duFileInfo, error) {
 				fi.From = parsed.From
 				fi.To = parsed.To
 				fi.Subcategory = parsed.TypeString
+			} else if sd.path == dirs.SnapCaplin {
+				fi.Subcategory = parsed.TypeString
 			}
 
 			files = append(files, fi)
@@ -4077,22 +4150,6 @@ type duEstimate struct {
 	HistoryDesc string `json:"history_desc"`
 }
 
-// duIsReceiptRelated returns true for files whose pruning follows receipt
-// rules rather than general history rules: rcache, logaddrs, logtopics.
-func duIsReceiptRelated(f duFileInfo) bool {
-	lname := strings.ToLower(f.Name)
-	return f.Category == duCatRcache ||
-		strings.Contains(lname, "logaddrs") || strings.Contains(lname, "logtopics")
-}
-
-// duIsRcacheDomainFile returns true for rcache files in the domain/ directory.
-// Domain files are never pruned by the snapshot pruning logic.
-func duIsRcacheDomainFile(f duFileInfo) bool {
-	// Normalize path separators to handle both Unix and Windows paths in tests and production.
-	normalized := filepath.ToSlash(f.Path)
-	return f.Category == duCatRcache && strings.Contains(normalized, "/domain/")
-}
-
 // duCaplinBytes sums consensus-layer files, which the per-mode estimates leave out.
 func duCaplinBytes(files []duFileInfo) int64 {
 	var total int64
@@ -4104,204 +4161,132 @@ func duCaplinBytes(files []duFileInfo) int64 {
 	return total
 }
 
-// duComputeEstimates computes estimated sizes for archive/full/blocks/minimal
-// modes by summing files that survive each mode's pruning rules.
-// maxBlock is the highest block number across all block segment files.
-// maxStep is the highest step number across all state files.
-func duComputeEstimates(files []duFileInfo, maxBlock, maxStep uint64) []duEstimate {
-	fullPruneDistance := uint64(config3.DefaultPruneDistance)
-	minimalPruneDistance := uint64(config3.MinimalPruneDistance)
-
-	// State files use step ranges, not block ranges. Convert each block-based
-	// prune distance to step units using the observed blocks-per-step ratio.
-	// Single division avoids compounding integer truncation.
-	stepDistance := func(blockDistance uint64) uint64 {
-		if maxStep == 0 || maxBlock == 0 {
-			return 0
-		}
-		return blockDistance * maxStep / maxBlock
+func duChainInfo(ctx context.Context, dirs datadir.Dirs, logger log.Logger) (*chain.Config, string) {
+	db, err := dbCfg(dbcfg.ChainDB, dirs.Chaindata).Open(ctx)
+	if err != nil {
+		logger.Warn("seg du: chaindata not readable, chain and configured mode unknown", "err", err)
+		return nil, ""
 	}
-	fullStepPruneDistance := stepDistance(fullPruneDistance)
-	minimalStepPruneDistance := stepDistance(minimalPruneDistance)
-
-	// isStateHistoryPruned returns true when a state-history file's range is
-	// entirely below the step cutoff implied by `windowSteps`.
-	isStateHistoryPruned := func(f duFileInfo, windowSteps uint64) bool {
-		return windowSteps > 0 && f.To > 0 && maxStep > windowSteps && f.To <= maxStep-windowSteps
+	defer db.Close()
+	var cc *chain.Config
+	var pm prune.Mode
+	if err := db.View(ctx, func(tx kv.Tx) error {
+		cc, pm, err = duReadChain(tx)
+		return err
+	}); err != nil {
+		logger.Warn("seg du: chaindata not readable, chain and configured mode unknown", "err", err)
+		return nil, ""
 	}
-	// isTxSegmentPruned returns true when a transactions block segment lies
-	// entirely below the block cutoff implied by `windowBlocks`.
-	isTxSegmentPruned := func(f duFileInfo, windowBlocks uint64) bool {
-		if f.Category != duCatBlocks || f.IsState {
-			return false
-		}
-		if !strings.Contains(strings.ToLower(f.Name), "transactions") {
-			return false
-		}
-		return f.To > 0 && maxBlock > windowBlocks && f.To <= maxBlock-windowBlocks
-	}
-	// isStateHistoryCategory matches the snapshot categories the pruner
-	// applies the state-history step cutoff to.
-	isStateHistoryCategory := func(f duFileInfo) bool {
-		return f.Category == duCatHistory || f.Category == duCatInvIdx || f.Category == duCatAccessors
-	}
-
-	var archiveTotal, fullTotal, blocksTotal, minimalTotal int64
-
-	for _, f := range files {
-		// Consensus-layer data is retained by the caplin flags, not --prune.mode. It
-		// would add the same amount to every mode, so it is reported on its own line.
-		if f.Category == duCatCaplin {
-			continue
-		}
-
-		archiveTotal += f.Size
-
-		// commitHist is archive-only across non-archive modes — pre-shared
-		// gate so we don't repeat it in each mode block below.
-		nonArchiveBase := f.Category != duCatCommitHist
-
-		// Full mode: prunes state history, inverted indices, accessors,
-		// receipt-related state, and transaction block segments older than
-		// fullPruneDistance.
-		includeInFull := nonArchiveBase
-		if includeInFull && isStateHistoryCategory(f) && f.IsState &&
-			!duIsReceiptRelated(f) && isStateHistoryPruned(f, fullStepPruneDistance) {
-			includeInFull = false
-		}
-		if includeInFull && isTxSegmentPruned(f, fullPruneDistance) {
-			includeInFull = false
-		}
-		// Receipt-related state files (rcache hist/idx, logaddrs, logtopics)
-		// follow the block-distance prune cutoff (same formula as state
-		// history). Domain rcache files are never pruned.
-		if includeInFull && duIsReceiptRelated(f) && !duIsRcacheDomainFile(f) && f.IsState {
-			if isStateHistoryPruned(f, fullStepPruneDistance) {
-				includeInFull = false
-			}
-		}
-		if includeInFull {
-			fullTotal += f.Size
-		}
-
-		// Blocks mode: keeps all transaction segments (and all receipts —
-		// blocksRetentionCutoff returns 0 for KeepAllBlocksPruneMode, so the
-		// receipts filter is a no-op) but prunes state history at the same
-		// finite History distance as full (DefaultPruneDistance).
-		includeInBlocks := nonArchiveBase
-		if includeInBlocks && isStateHistoryCategory(f) && f.IsState &&
-			!duIsReceiptRelated(f) && isStateHistoryPruned(f, fullStepPruneDistance) {
-			includeInBlocks = false
-		}
-		if includeInBlocks {
-			blocksTotal += f.Size
-		}
-
-		// Minimal mode: same shape as full but with the smaller
-		// MinimalPruneDistance, so it prunes strictly more.
-		includeInMinimal := includeInFull
-		if includeInMinimal && isStateHistoryCategory(f) && f.IsState &&
-			!duIsReceiptRelated(f) && isStateHistoryPruned(f, minimalStepPruneDistance) {
-			includeInMinimal = false
-		}
-		if includeInMinimal && isTxSegmentPruned(f, minimalPruneDistance) {
-			includeInMinimal = false
-		}
-		if includeInMinimal && duIsReceiptRelated(f) && !duIsRcacheDomainFile(f) && f.IsState {
-			if isStateHistoryPruned(f, minimalStepPruneDistance) {
-				includeInMinimal = false
-			}
-		}
-		if includeInMinimal {
-			minimalTotal += f.Size
-		}
-	}
-
-	fullDesc := fmt.Sprintf("last %s", duFormatNumber(fullPruneDistance))
-	minimalDesc := fmt.Sprintf("last %s", duFormatNumber(minimalPruneDistance))
-	return []duEstimate{
-		{Mode: "archive", TotalBytes: archiveTotal, Delta: 0, BlocksDesc: "all blocks", HistoryDesc: "all history"},
-		{Mode: "full", TotalBytes: fullTotal, Delta: fullTotal - archiveTotal, BlocksDesc: fullDesc, HistoryDesc: fullDesc},
-		{Mode: "blocks", TotalBytes: blocksTotal, Delta: blocksTotal - archiveTotal, BlocksDesc: "all blocks", HistoryDesc: fullDesc},
-		{Mode: "minimal", TotalBytes: minimalTotal, Delta: minimalTotal - archiveTotal, BlocksDesc: minimalDesc, HistoryDesc: minimalDesc},
-	}
+	return cc, pm.String()
 }
 
-// duDetectNodeType infers the current node mode from which files are present.
-// Archive nodes retain all state history from step 0; non-archive modes have
-// pruned it, so old state history files are absent. Among non-archive modes:
-//   - Blocks mode keeps all transaction segments (from genesis) but prunes
-//     state history. Detected by the presence of a tx segment with From=0
-//     on a chain past DefaultPruneDistance, where full would have pruned it.
-//   - Full prunes both state history and transaction segments older than
-//     DefaultPruneDistance.
-//   - Minimal does the same but at the smaller MinimalPruneDistance, so it
-//     keeps a narrower recent window than full.
-//
-// On chains between MinimalPruneDistance and DefaultPruneDistance, full and
-// blocks look identical on disk (full has not yet pruned tx); the detector
-// defaults the ambiguous case to full, the more common mode.
-func duDetectNodeType(files []duFileInfo) string {
-	hasOldStateHistory := false
-	hasGenesisTxSegment := false
-	var maxBlock, maxStep uint64
+func duReadChain(tx kv.Tx) (*chain.Config, prune.Mode, error) {
+	genesis, err := rawdb.ReadCanonicalHash(tx, 0)
+	if err != nil {
+		return nil, prune.Mode{}, err
+	}
+	cc, err := rawdb.ReadChainConfig(tx, genesis)
+	if err != nil {
+		return nil, prune.Mode{}, err
+	}
+	if cc == nil {
+		return nil, prune.Mode{}, errors.New("chaindata has no chain config")
+	}
+	pm, err := prune.Get(tx)
+	return cc, pm, err
+}
 
-	fullPruneDistance := uint64(config3.DefaultPruneDistance)
-	minimalPruneDistance := uint64(config3.MinimalPruneDistance)
+func duOpenBlockSnapshots(dirs datadir.Dirs, chainName string, logger log.Logger) (*blocksnapshots.RoSnapshots, error) {
+	snaps := blocksnapshots.NewRoSnapshots(ethconfig.NewSnapCfg(false, true, true, chainName), dirs.Snap, logger)
+	if err := snaps.OpenSegments([]snaptype.Type{snaptype2.Headers, snaptype2.Bodies}, false); err != nil {
+		snaps.Close()
+		return nil, err
+	}
+	return snaps, nil
+}
 
+func duStepSize(dirs datadir.Dirs, logger log.Logger) (uint64, error) {
+	path := filepath.Join(dirs.Snap, state.ERIGONDB_SETTINGS_FILE)
+	settingsExist, err := dir2.FileExist(path)
+	if err != nil {
+		return 0, err
+	}
+	legacy, err := dir2.FileExist(filepath.Join(dirs.Snap, datadir.PreverifiedFileName))
+	if err != nil {
+		return 0, err
+	}
+	if !settingsExist && legacy {
+		return config3.LegacyStepSize, nil
+	}
+	settings, err := state.ResolveErigonDBSettings(dirs, logger, false)
+	if err != nil {
+		return 0, err
+	}
+	if settings.StepSize == 0 {
+		return 0, fmt.Errorf("%s: step_size must be greater than 0", path)
+	}
+	return settings.StepSize, nil
+}
+
+type duBlockFilesTx struct {
+	kv.Tx
+	view *blocksnapshots.View
+}
+
+func (t duBlockFilesTx) BlockFilesRoTx() *blocksnapshots.View { return t.view }
+
+// duComputeEstimates sums, per prune mode, the files the downloader keeps for that mode.
+func duComputeEstimates(ctx context.Context, tx kv.Tx, br snapshotsync.BlockReader, cc *chain.Config, stepSize uint64, files []duFileInfo, snapDir string) ([]duEstimate, error) {
+	sizes := make(map[string]int64, len(files))
+	items := make([]snapcfg.PreverifiedItem, 0, len(files))
+	var unparsed int64
 	for _, f := range files {
-		// Track max ranges for pruning cutoff calculations.
-		if f.IsState && f.To > maxStep {
-			maxStep = f.To
+		if f.Category == duCatCaplin || strings.HasSuffix(f.Name, ".torrent") {
+			continue
 		}
-		if f.Category == duCatBlocks && !f.IsState {
-			if f.To > maxBlock {
-				maxBlock = f.To
-			}
-			if f.From == 0 && strings.Contains(strings.ToLower(f.Name), "transactions") {
-				hasGenesisTxSegment = true
-			}
+		rel, err := filepath.Rel(snapDir, f.Path)
+		if err != nil {
+			return nil, err
 		}
-		// Regular state history files (not commitment hist, not rcache) starting
-		// at step 0 indicate archive mode — only archive keeps all history.
-		if f.Category == duCatHistory && f.From == 0 && f.To > 0 {
-			hasOldStateHistory = true
+		rel = filepath.ToSlash(rel)
+		if _, _, ok := snaptype.ParseFileName("", rel); f.IsState && !ok {
+			unparsed += f.Size
+			continue
 		}
+		sizes[rel] = f.Size
+		items = append(items, snapcfg.PreverifiedItem{Name: rel})
 	}
 
-	// Archive: keeps all state history from step 0. Use the LARGER (full's)
-	// step prune distance as the maturity threshold — a chain too young for
-	// full to have pruned isn't evidence of archive mode.
-	var fullStepPruneDistance uint64
-	if maxStep > 0 && maxBlock > 0 {
-		fullStepPruneDistance = fullPruneDistance * maxStep / maxBlock
+	fullDesc := fmt.Sprintf("last %s", duFormatNumber(config3.DefaultPruneDistance))
+	minimalDesc := fmt.Sprintf("last %s", duFormatNumber(config3.MinimalPruneDistance))
+	modes := []struct {
+		name         string
+		mode         prune.Mode
+		blocks, hist string
+	}{
+		{"archive", prune.ArchiveMode, "all blocks", "all history"},
+		{"full", prune.FullMode, fullDesc, fullDesc},
+		{"blocks", prune.BlocksMode, "all blocks", fullDesc},
+		{"minimal", prune.MinimalMode, minimalDesc, minimalDesc},
 	}
-	if hasOldStateHistory && (fullStepPruneDistance == 0 || maxStep > fullStepPruneDistance) {
-		return "archive"
-	}
-
-	// Blocks mode: tx segments from genesis are present and the chain is past
-	// the point where full would have pruned them. Gate on fullPruneDistance —
-	// below that, full hasn't started pruning tx yet and a genesis tx segment
-	// is not evidence of blocks mode.
-	if hasGenesisTxSegment && maxBlock > fullPruneDistance {
-		return "blocks"
-	}
-
-	// Distinguish full from minimal by looking for transaction segments that
-	// minimal would have pruned but full would have kept — i.e., segments
-	// below (maxBlock - minimalPruneDistance). Presence of such segments
-	// indicates full mode.
-	if maxBlock > minimalPruneDistance {
-		for _, f := range files {
-			if f.Category == duCatBlocks && !f.IsState && strings.Contains(strings.ToLower(f.Name), "transactions") &&
-				f.To > 0 && f.To <= maxBlock-minimalPruneDistance {
-				return "full"
-			}
+	estimates := make([]duEstimate, 0, len(modes))
+	for _, m := range modes {
+		kept, err := snapshotsync.SnapshotsToDownload(ctx, "seg du", false, false, false, snapshotsync.BlobRetention{}, m.mode, snapshotsync.NoCaplin,
+			tx, br, cc, ethconfig.Defaults.Sync, stepSize, snapcfg.Preverified{Items: items}, 0, kv.Step(math.MaxUint64))
+		if err != nil {
+			return nil, fmt.Errorf("%s estimate: %w", m.name, err)
 		}
+		total := unparsed
+		for _, p := range kept {
+			total += sizes[p.Name]
+		}
+		est := duEstimate{Mode: m.name, TotalBytes: total, BlocksDesc: m.blocks, HistoryDesc: m.hist}
+		if len(estimates) > 0 {
+			est.Delta = total - estimates[0].TotalBytes
+		}
+		estimates = append(estimates, est)
 	}
-
-	return "minimal"
+	return estimates, nil
 }
 
 // duCategoryStat holds aggregated size and file count for one category.
@@ -4314,7 +4299,6 @@ type duCategoryStat struct {
 type duResult struct {
 	Chain           string                               `json:"chain"`
 	ConfiguredMode  string                               `json:"configured_mode,omitempty"` // from DB; empty when DB unavailable
-	DetectedMode    string                               `json:"detected_mode"`
 	BlockRange      [2]uint64                            `json:"block_range"`
 	StepRange       [2]uint64                            `json:"step_range"`
 	TotalBytes      int64                                `json:"total_bytes"`
@@ -4410,13 +4394,9 @@ func duFormatNumber(n uint64) string {
 
 // duFormatHuman writes the human-readable du output to w.
 func duFormatHuman(w io.Writer, result duResult, verbose bool) {
-	// Header line: show configured mode from DB when available, always show detected.
-	modeStr := result.DetectedMode + " (detected)"
-	if result.ConfiguredMode != "" {
-		modeStr = result.ConfiguredMode
-		if result.ConfiguredMode != result.DetectedMode {
-			modeStr += fmt.Sprintf(" (files look like %s)", result.DetectedMode)
-		}
+	modeStr := result.ConfiguredMode
+	if modeStr == "" {
+		modeStr = "mode unknown"
 	}
 	fmt.Fprintf(w, "\n%s | %s | blocks 0–%s | steps 0–%s\n",
 		result.Chain, modeStr,
@@ -4513,35 +4493,56 @@ func duFormatJSON(w io.Writer, result duResult) error {
 	return enc.Encode(result)
 }
 
-// doDU implements the "erigon seg du" subcommand.
-func doDU(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs) error {
-	// Resolve chain name and configured prune mode from chaindata (best-effort).
-	// Use recover because both MustOpen and fromdb.ChainConfig can panic
-	// (e.g., DB locked by running node, corrupted/empty chaindata).
+func duEstimates(ctx context.Context, dirs datadir.Dirs, files []duFileInfo, cc *chain.Config, chainName string, logger log.Logger) ([]duEstimate, error) {
+	stepSize, err := duStepSize(dirs, logger)
+	if err != nil {
+		return nil, err
+	}
+	blockSnaps, err := duOpenBlockSnapshots(dirs, chainName, logger)
+	if err != nil {
+		return nil, err
+	}
+	defer blockSnaps.Close()
+	view := blockSnaps.View()
+	defer view.Close()
+
+	var indexedFrom, indexedTo, onDiskTo uint64
+	if bodies := view.Bodies(); len(bodies) > 0 {
+		indexedFrom, indexedTo = bodies[0].From(), bodies[len(bodies)-1].To()
+	}
+	for _, f := range files {
+		if (f.Subcategory == snaptype2.Headers.Name() || f.Subcategory == snaptype2.Bodies.Name()) && strings.HasSuffix(f.Name, ".seg") {
+			onDiskTo = max(onDiskTo, f.To)
+		}
+	}
+	if indexedFrom > 0 || indexedTo < onDiskTo {
+		return nil, fmt.Errorf("indexed bodies cover blocks %d-%d, headers and bodies on disk reach block %d", indexedFrom, indexedTo, onDiskTo)
+	}
+
+	emptyDB, err := mdbx.New(dbcfg.ChainDB, logger).InMem("").Open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer emptyDB.Close()
+	tx, err := emptyDB.BeginRo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	return duComputeEstimates(ctx, duBlockFilesTx{Tx: tx, view: view}, freezeblocks.NewBlockReader(blockSnaps), cc, stepSize, files, dirs.Snap)
+}
+
+func duCollect(ctx context.Context, dirs datadir.Dirs, logger log.Logger) (duResult, error) {
+	cc, configuredMode := duChainInfo(ctx, dirs, logger)
 	chainName := "unknown"
-	var configuredMode string // empty when DB is unavailable
-	if _, err := os.Stat(dirs.Chaindata); err == nil {
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					log.Warn("could not read chaindata", "err", r)
-				}
-			}()
-			chainDB := dbCfg(dbcfg.ChainDB, dirs.Chaindata).MustOpen()
-			defer chainDB.Close()
-			cc := fromdb.ChainConfig(chainDB)
-			if cc != nil && cc.ChainName != "" {
-				chainName = cc.ChainName
-			}
-			pm := fromdb.PruneMode(chainDB)
-			configuredMode = pm.String()
-		}()
+	if cc != nil && cc.ChainName != "" {
+		chainName = cc.ChainName
 	}
 
 	// Walk snapshot files.
 	files, err := duWalkSnapshots(dirs)
 	if err != nil {
-		return fmt.Errorf("walking snapshots: %w", err)
+		return duResult{}, fmt.Errorf("walking snapshots: %w", err)
 	}
 
 	// Compute ranges.
@@ -4560,7 +4561,13 @@ func doDU(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs) error {
 
 	// Build result.
 	cats := duAggregateCategories(files)
-	estimates := duComputeEstimates(files, maxBlock, maxStep)
+	estimates, err := duEstimates(ctx, dirs, files, cc, chainName, logger)
+	if err != nil {
+		if ctx.Err() != nil {
+			return duResult{}, err
+		}
+		logger.Warn("seg du: estimates omitted", "err", err)
+	}
 
 	var totalBytes int64
 	var totalFiles int
@@ -4569,10 +4576,9 @@ func doDU(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs) error {
 		totalFiles += s.Files
 	}
 
-	result := duResult{
+	return duResult{
 		Chain:           chainName,
 		ConfiguredMode:  configuredMode,
-		DetectedMode:    duDetectNodeType(files),
 		BlockRange:      [2]uint64{0, maxBlock},
 		StepRange:       [2]uint64{0, maxStep},
 		TotalBytes:      totalBytes,
@@ -4582,8 +4588,15 @@ func doDU(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs) error {
 		OtherExtensions: duOtherExtensions(files),
 		Estimates:       estimates,
 		CaplinBytes:     duCaplinBytes(files),
-	}
+	}, nil
+}
 
+// doDU implements the "erigon seg du" subcommand.
+func doDU(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs, logger log.Logger) error {
+	result, err := duCollect(ctx, dirs, logger)
+	if err != nil {
+		return err
+	}
 	verbose := cliCtx.Bool("v")
 
 	// Output.
