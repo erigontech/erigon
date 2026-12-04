@@ -261,6 +261,32 @@ func TestReadDiffSetHashes(t *testing.T) {
 	require.Empty(t, hashes)
 }
 
+func TestClearDomainDiffsKeepsFrozenStepsAndOtherDomains(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+	key := []byte{0}
+	var block changeset.StateChangeSet
+	block.Diffs[kv.RCacheDomain].DomainUpdate(key, 0, []byte{1})
+	frozen := block.Diffs[kv.RCacheDomain].GetDiffSet()
+	block.Diffs[kv.RCacheDomain].DomainUpdate(key, 1, make([]byte, 2*changeset.DiffChunkLen))
+	block.Diffs[kv.ReceiptDomain].DomainUpdate(key, 1, []byte{2})
+	hashes := []common.Hash{{1}, {2}}
+	for _, hash := range hashes {
+		require.NoError(t, changeset.WriteDiffSet(tx, 1, hash, &block))
+	}
+
+	require.NoError(t, changeset.ClearDomainDiffs(t.Context(), tx, map[kv.Domain]kv.Step{kv.RCacheDomain: 1}))
+	for _, hash := range hashes {
+		diffs, found, err := changeset.ReadDiffSet(tx, 1, hash)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, frozen, diffs[kv.RCacheDomain])
+		require.Equal(t, block.Diffs[kv.ReceiptDomain].GetDiffSet(), diffs[kv.ReceiptDomain])
+	}
+	rows, err := tx.Count(kv.ChangeSets3)
+	require.NoError(t, err)
+	require.EqualValues(t, 4, rows, "one count and one chunk per block after clearing the large value")
+}
+
 func TestReadDiffSetHashesSkipsChunksWithoutCountKey(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	db := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.Root()), dirs.Chaindata).PageSize(ethconfig.DefaultChainDBPageSize).MustOpen()

@@ -427,7 +427,7 @@ func TestReceiptSnapshotWaitsOnlyForPendingBackfill(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, ready, "ordinary execution needs no backfill checkpoint")
 
-		require.NoError(t, ResetReceiptBackfill(tx, d.Name))
+		require.NoError(t, saveReceiptBackfillProgress(tx, d.Name, 0, stepEnd))
 		ready, err = d.receiptStepComplete(tx, stepEnd)
 		require.NoError(t, err)
 		require.False(t, ready, "the cleared domain is waiting for backfill")

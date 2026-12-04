@@ -332,7 +332,7 @@ func customTraceBatchProduce(ctx context.Context, cfg CustomTraceCfg, indexCurso
 		return b, err
 	}
 	return b, doms.Commit(ctx, tx, func(kv.RwTx) error {
-		if err := b.receipts.Finish(ctx); err != nil {
+		if err := b.receipts.Finish(ctx, cfg.ExecArgs.BlockReader); err != nil {
 			return err
 		}
 		if dbg.AssertEnabled && b.receipts.Contains(kv.ReceiptDomain, b.end-1) {
@@ -394,13 +394,13 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 			if txTask.TxNum >= batch.end {
 				return nil
 			}
+			if txTask.TxIndex == -1 && batch.receipts.FirstTxNum() < batch.end {
+				putter = batch.receipts.WriterForBlock(doms, readTx, txTask.BlockNumber(), txTask.BlockHash())
+			}
 			if txTask.Tx() != nil {
 				cumulativeBlobGasUsedInBlock += txTask.Tx().GetBlobGas()
 			}
 
-			if putter == nil {
-				putter = doms.AsPutDel(batch.receipts.Reader(readTx))
-			}
 			receipt := result.Receipt
 			if batch.receipts.Contains(kv.ReceiptDomain, txTask.TxNum) {
 				var logIndex uint32
@@ -556,10 +556,8 @@ func StageCustomTraceReset(ctx context.Context, db kv.TemporalRwDB, produce Prod
 			return err
 		}
 	}
-	for _, domain := range produce.receiptDomains() {
-		if err := dbstate.ResetReceiptBackfill(tx, domain); err != nil {
-			return err
-		}
+	if err := dbstate.ResetReceiptBackfill(ctx, tx, produce.receiptDomains()); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

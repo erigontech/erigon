@@ -17,9 +17,12 @@
 package state
 
 import (
+	"context"
+	"fmt"
 	"math"
 
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/state/changeset"
 )
 
 func isReceiptDomain(name kv.Domain) bool {
@@ -41,9 +44,20 @@ func saveReceiptBackfillProgress(tx kv.Putter, domain kv.Domain, next, target ui
 	return tx.Put(kv.TblPruningValsProg, receiptBackfillKey[domain], encodeRange(next, target))
 }
 
-// ResetReceiptBackfill keeps the cleared tables writable until replay establishes a target.
-func ResetReceiptBackfill(tx kv.Putter, domain kv.Domain) error {
-	return saveReceiptBackfillProgress(tx, domain, 0, math.MaxUint64)
+// ResetReceiptBackfill discards the cleared tables' mutable undo records.
+// Snapshot data and its undo records below the files' end survive a reset.
+func ResetReceiptBackfill(ctx context.Context, tx kv.TemporalRwTx, domains []kv.Domain) error {
+	first := make(map[kv.Domain]kv.Step, len(domains))
+	for _, domain := range domains {
+		if !isReceiptDomain(domain) {
+			return fmt.Errorf("cannot reset receipt backfill in %s", domain)
+		}
+		first[domain] = kv.Step(tx.Debug().TxNumsInFiles(domain) / tx.Debug().StepSize())
+		if err := saveReceiptBackfillProgress(tx, domain, 0, math.MaxUint64); err != nil {
+			return err
+		}
+	}
+	return changeset.ClearDomainDiffs(ctx, tx, first)
 }
 
 // beginReceiptBackfill resumes after the last replayed transaction or the frozen

@@ -23,9 +23,12 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
+	"github.com/erigontech/erigon/db/state/changeset"
 )
 
 var receiptKeys = [kv.DomainLen][][]byte{
@@ -33,14 +36,16 @@ var receiptKeys = [kv.DomainLen][][]byte{
 	kv.RCacheDomain:  {rawtemporaldb.ReceiptCacheKey},
 }
 
-// ReceiptBackfill replaces mutable receipt data and advances its checkpoint in the
-// same write transaction. Each domain resumes at its first incomplete step.
+// ReceiptBackfill replaces mutable receipts, updates their retained unwind data
+// and advances the checkpoint in one transaction. Each domain resumes at its first incomplete step.
 type ReceiptBackfill struct {
 	tx                 kv.TemporalRwTx
 	domains            []kv.Domain
 	start              [kv.DomainLen]uint64
 	first, end, target uint64
-	tail               [kv.DomainLen][]receiptTailValue
+	firstRetained      uint64
+	blocks             []receiptBlockChanges
+	tail               map[kv.Domain][]receiptTailValue
 }
 
 func BeginReceiptBackfill(tx kv.TemporalRwTx, domains []kv.Domain, target uint64) (*ReceiptBackfill, error) {
@@ -80,20 +85,31 @@ func (b *ReceiptBackfill) Replace(ctx context.Context, end, executionEnd uint64)
 		return fmt.Errorf("receipt backfill end %d splits a writable step below execution end %d", end, executionEnd)
 	}
 	b.end = end
+	if b.first >= end {
+		return nil
+	}
+	oldest, err := changeset.ReadLowestUnwindableBlock(b.tx)
+	if err != nil {
+		return err
+	}
+	b.firstRetained = oldest
+	historyEnd := end
+	if end < executionEnd {
+		b.tail = make(map[kv.Domain][]receiptTailValue)
+		historyEnd++ // The first live transaction also needs a new previous value.
+	}
 	for _, name := range b.domains {
 		from := b.start[name]
 		if from >= end {
 			continue
 		}
 		d := AggTx(b.tx).d[name]
-		historyEnd := end
 		if end < executionEnd {
 			tail, err := d.readReceiptTail(b.tx, end)
 			if err != nil {
 				return err
 			}
 			b.tail[name] = tail
-			historyEnd++ // Replace the before-image at the first live transaction too.
 		}
 		if err := d.clearReceiptRange(ctx, b.tx, from, end, historyEnd); err != nil {
 			return err
@@ -111,10 +127,16 @@ type receiptBackfillReader struct {
 	backfill *ReceiptBackfill
 }
 
-// Reader bounds receipt lookups to the last complete step. Each reader uses
-// its own transaction so concurrent reads never share a cursor.
-func (b *ReceiptBackfill) Reader(tx kv.TemporalTx) kv.TemporalTx {
-	return receiptBackfillReader{tx, b}
+type receiptWriteBatch interface {
+	AsPutDel(kv.TemporalTx) kv.TemporalPutDel
+	SetChangesetAccumulator(*changeset.StateChangeSet)
+}
+
+// WriterForBlock selects the undo record for the next block in replay order.
+// Reads see earlier replayed writes and fall back to the last complete step.
+func (b *ReceiptBackfill) WriterForBlock(doms receiptWriteBatch, tx kv.TemporalTx, number uint64, hash common.Hash) kv.TemporalPutDel {
+	doms.SetChangesetAccumulator(b.blockChanges(number, hash))
+	return doms.AsPutDel(receiptBackfillReader{tx, b})
 }
 
 func (r receiptBackfillReader) GetLatest(domain kv.Domain, key []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
@@ -127,21 +149,87 @@ func (r receiptBackfillReader) GetLatest(domain kv.Domain, key []byte, opts kv.G
 	return r.TemporalTx.GetLatest(domain, key, opts)
 }
 
-// Finish runs after the replay writer flushes and before its transaction commits.
-// GetAsOf searches forward for the next change. Store the closing value at a
-// checkpoint with a live tail so an older read cannot pick up later live history.
-func (b *ReceiptBackfill) Finish(ctx context.Context) error {
+type receiptBlockChanges struct {
+	number uint64
+	hash   common.Hash
+	diff   changeset.StateChangeSet
+}
+
+func (b *ReceiptBackfill) blockChanges(number uint64, hash common.Hash) *changeset.StateChangeSet {
+	if b.first >= b.end || number < b.firstRetained {
+		return nil
+	}
+	if n := len(b.blocks); n != 0 {
+		last := &b.blocks[n-1]
+		if last.number == number && last.hash == hash {
+			return &last.diff
+		}
+	}
+	b.blocks = append(b.blocks, receiptBlockChanges{number: number, hash: hash})
+	return &b.blocks[len(b.blocks)-1].diff
+}
+
+// The first live transaction can be in the next block, outside the replay stream.
+func (b *ReceiptBackfill) liveBlockChanges(ctx context.Context, blocks dbservices.FullBlockReader) (*changeset.StateChangeSet, error) {
+	if len(b.tail) == 0 || b.firstRetained == math.MaxUint64 {
+		return nil, nil
+	}
+	number, ok, err := blocks.BlockForTxNum(ctx, b.tx, b.end)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("no block contains first live receipt transaction %d", b.end)
+	}
+	if number < b.firstRetained {
+		return nil, nil
+	}
+	hash, ok, err := blocks.CanonicalHash(ctx, b.tx, number)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("missing canonical hash for block %d", number)
+	}
+	return b.blockChanges(number, hash), nil
+}
+
+// Finish joins the replay to the live tail after the writer flushes. Its
+// history, retained block changesets and checkpoint commit together.
+func (b *ReceiptBackfill) Finish(ctx context.Context, blocks dbservices.FullBlockReader) error {
+	if b.first >= b.end {
+		return ctx.Err()
+	}
+	live, err := b.liveBlockChanges(ctx, blocks)
+	if err != nil {
+		return err
+	}
+	size := b.tx.Debug().StepSize()
+	replayed := make(map[kv.Domain]kv.Step, len(b.domains))
 	for _, name := range b.domains {
 		if b.start[name] >= b.end {
 			continue
 		}
-		d := AggTx(b.tx).d[name]
-		if len(b.tail[name]) != 0 {
-			if err := d.writeReceiptBoundary(ctx, b.tx, b.end, b.tail[name]); err != nil {
+		replayed[name] = kv.Step(b.start[name] / size)
+		if tail := b.tail[name]; len(tail) != 0 {
+			var diff *kv.DomainDiff
+			if live != nil {
+				diff = &live.Diffs[name]
+			}
+			if err := AggTx(b.tx).d[name].writeReceiptBoundary(ctx, b.tx, b.end, tail, diff); err != nil {
 				return err
 			}
 		}
 		if err := saveReceiptBackfillProgress(b.tx, name, b.end, b.target); err != nil {
+			return err
+		}
+	}
+	for i := range b.blocks {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		block := &b.blocks[i]
+		if err := changeset.RewriteDiffSet(b.tx, block.number, block.hash, replayed, kv.Step((b.end-1)/size), &block.diff); err != nil {
 			return err
 		}
 	}
@@ -173,7 +261,7 @@ func (dt *DomainRoTx) readReceiptTail(tx kv.TemporalTx, end uint64) ([]receiptTa
 	return tail, nil
 }
 
-func (dt *DomainRoTx) writeReceiptBoundary(ctx context.Context, tx kv.TemporalRwTx, end uint64, tail []receiptTailValue) error {
+func (dt *DomainRoTx) writeReceiptBoundary(ctx context.Context, tx kv.TemporalRwTx, end uint64, tail []receiptTailValue, diff *kv.DomainDiff) error {
 	w := dt.NewWriter(nil)
 	defer w.Close()
 	step := kv.Step(end / dt.stepSize)
@@ -182,6 +270,11 @@ func (dt *DomainRoTx) writeReceiptBoundary(ctx context.Context, tx kv.TemporalRw
 		replayed, _, err := tx.GetLatest(dt.name, v.key, opts)
 		if err != nil {
 			return err
+		}
+		// The boundary starts a step. This is the undo value for the whole
+		// step in this block, even if its first live write is now redundant.
+		if diff != nil {
+			diff.DomainUpdate(v.key, step, replayed)
 		}
 		// Receipt metadata records changes. The cache records each transaction,
 		// including one whose encoded receipt is empty.

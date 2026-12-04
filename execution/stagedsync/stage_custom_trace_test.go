@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -122,8 +123,8 @@ func TestCustomTracePublishesFilesAfterCompletedReplay(t *testing.T) {
 	batch, err := dbstate.BeginReceiptBackfill(tx, []kv.Domain{kv.ReceiptDomain}, target)
 	require.NoError(t, err)
 	require.NoError(t, batch.Replace(ctx, target, target))
-	require.NoError(t, rawtemporaldb.AppendReceiptMetadata(doms.AsPutDel(batch.Reader(tx)), 1, 21_000, 0, 4))
-	require.NoError(t, doms.Commit(ctx, tx, func(kv.RwTx) error { return batch.Finish(ctx) }))
+	require.NoError(t, rawtemporaldb.AppendReceiptMetadata(batch.WriterForBlock(doms, tx, 1, common.Hash{1}), 1, 21_000, 0, 4))
+	require.NoError(t, doms.Commit(ctx, tx, func(kv.RwTx) error { return batch.Finish(ctx, reader) }))
 
 	require.NoError(t, stagedsync.SpawnCustomTrace(cfg, ctx, log.New()))
 	require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
@@ -237,6 +238,48 @@ func TestCustomTraceResumesReceiptHistory(t *testing.T) {
 		for n := range got {
 			require.Equal(t, want[n], got[n], "before transaction %d", n)
 		}
+	}
+	for _, tc := range []struct {
+		name   string
+		size   uint64
+		reset  bool
+		replay bool
+		pause  kv.Step
+	}{
+		{name: "reorg_after_reset", size: 1024, reset: true},
+		{name: "reorg_after_replay", size: 1024, reset: true, replay: true},
+		{name: "reorg_after_replaying_live_data", size: 1024, replay: true},
+		{name: "reorg_after_multiple_batches", size: stepSize, reset: true, replay: true},
+		{name: "reorg_during_replay", size: stepSize, reset: true, pause: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const target = 2
+			prepare := func(blocks int) *execmoduletester.ExecModuleTester {
+				m, cfg := newNode(t, tc.size)
+				require.NoError(t, m.InsertChain(chain.Slice(0, blocks)))
+				if tc.reset {
+					require.NoError(t, stagedsync.StageCustomTraceReset(ctx, m.DB, cfg.Produce))
+				}
+				switch {
+				case tc.pause != 0:
+					stop := errors.New("pause after replay commit")
+					db := afterReceiptBackfillCommit{m.DB, m.DB.(dbstate.HasAgg), tc.pause, func() error { return stop }}
+					require.ErrorIs(t, stagedsync.SpawnCustomTrace(config(m, db), ctx, m.Log), stop)
+				case tc.replay:
+					require.NoError(t, stagedsync.SpawnCustomTrace(cfg, ctx, m.Log))
+				}
+				return m
+			}
+			prefix := prepare(target)
+			m := prepare(target + 1)
+			want := readHistory(t, prefix)
+			require.Equal(t, want, readHistory(t, m)[:len(want)])
+			replacement, err := prefix.GenerateChainFrom(chain.Blocks[target-1], 2, nil)
+			require.NoError(t, err)
+			require.NoError(t, prefix.InsertChain(replacement))
+			require.NoError(t, m.InsertChain(replacement))
+			assertHistory(t, m, readHistory(t, prefix))
+		})
 	}
 	t.Run("healthy_upgrade", func(t *testing.T) {
 		m, _ := newNode(t, stepSize)
