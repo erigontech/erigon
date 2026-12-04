@@ -464,6 +464,20 @@ func TestInvIndexPruningCorrectness(t *testing.T) {
 	}) // scan_prune
 }
 
+// cancelledAfter is cancelled after n checks of Err.
+type cancelledAfter struct {
+	context.Context
+	n int
+}
+
+func (c *cancelledAfter) Err() error {
+	if c.n == 0 {
+		return context.Canceled
+	}
+	c.n--
+	return nil
+}
+
 func TestInvIndexScanPruneKeys(t *testing.T) {
 	t.Parallel()
 	db, ii := testDbAndInvertedIndex(t, 16)
@@ -502,14 +516,14 @@ func TestInvIndexScanPruneKeys(t *testing.T) {
 		return stat
 	}
 
-	cancelled, cancel := context.WithCancel(t.Context())
-	cancel()
-	require.NotEqual(t, prune.Done, scanPrune(cancelled).Progress)
-	require.Len(t, left(), last+10)
+	require.NotEqual(t, prune.Done, scanPrune(&cancelledAfter{t.Context(), 1}).Progress)
+	require.Len(t, left(), last+10-pruneKeysChunk)
+	require.NoError(t, tx.Commit())
+	tx = mdbxtest.BeginRw(t, db)
 
 	stat := scanPrune(t.Context())
 	require.Equal(t, prune.Done, stat.Progress)
-	require.EqualValues(t, 3*(last-2+8), stat.PruneCountTx)
+	require.EqualValues(t, 3*(last-2+8-pruneKeysChunk), stat.PruneCountTx)
 	require.Equal(t, []uint64{0, 1, far + 8, far + 9}, left())
 }
 

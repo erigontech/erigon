@@ -898,6 +898,48 @@ func TestDeleteCurrentDuplicates(t *testing.T) {
 	require.Equal(t, []string{"value1.1", "value1.3"}, values)
 }
 
+func TestDeleteRange(t *testing.T) {
+	for _, table := range []string{kv.HeaderNumber, kv.TblAccountVals} { // plain and DupSort
+		for _, r := range []struct{ from, to []byte }{
+			{[]byte("b"), []byte("d")}, {nil, []byte("c")}, {[]byte("c"), nil}, {nil, nil}, {[]byte("d"), []byte("b")}, {[]byte("x"), nil},
+		} {
+			t.Run(fmt.Sprintf("%s/%s-%s", table, r.from, r.to), func(t *testing.T) {
+				_, rwTx := newTestTx(t)
+				put := func(tx kv.RwTx, keys, val string) {
+					for _, k := range keys {
+						require.NoError(t, tx.Put(table, []byte(string(k)), []byte(val)))
+					}
+				}
+				rows := func(tx kv.Tx) (res []string) {
+					require.NoError(t, tx.ForEach(table, nil, func(k, v []byte) error {
+						res = append(res, string(k)+"="+string(v))
+						return nil
+					}))
+					return res
+				}
+				put(rwTx, "abde", "value1.1")
+				batch, err := membatchwithdb.NewMemoryBatch(rwTx)
+				require.NoError(t, err)
+				defer batch.Close()
+				put(batch, "bc", "value2.2")
+
+				_, mdbxTx := newTestTx(t)
+				put(mdbxTx, "abde", "value1.1")
+				put(mdbxTx, "bc", "value2.2")
+				want, err := mdbxTx.DeleteRange(table, r.from, r.to)
+				require.NoError(t, err)
+
+				deleted, err := batch.DeleteRange(table, r.from, r.to)
+				require.NoError(t, err)
+				require.Equal(t, want, deleted)
+				require.Equal(t, rows(mdbxTx), rows(batch))
+				require.NoError(t, batch.Flush(t.Context(), rwTx))
+				require.Equal(t, rows(mdbxTx), rows(rwTx))
+			})
+		}
+	}
+}
+
 func TestSeekBothRange(t *testing.T) {
 	_, rwTx := newTestTx(t)
 

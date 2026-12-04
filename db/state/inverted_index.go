@@ -1033,10 +1033,6 @@ const pruneKeysChunk = 4096
 
 // pruneKeys deletes the keys table rows of txNums [txFrom, txTo). done is false when ctx stopped it.
 func (iit *InvertedIndexRoTx) pruneKeys(ctx context.Context, rwTx kv.RwTx, txFrom, txTo uint64) (rows uint64, done bool, err error) {
-	dr, ok := rwTx.(kv.HasDeleteRange)
-	if !ok {
-		return 0, false, fmt.Errorf("%T can't delete a range", rwTx)
-	}
 	keysCursor, err := rwTx.CursorDupSort(iit.ii.KeysTable)
 	if err != nil {
 		return 0, false, err
@@ -1059,7 +1055,7 @@ func (iit *InvertedIndexRoTx) pruneKeys(ctx context.Context, rwTx kv.RwTx, txFro
 		txFrom = binary.BigEndian.Uint64(k)
 		txFrom += min(txTo-txFrom, pruneKeysChunk)
 		binary.BigEndian.PutUint64(to[:], txFrom)
-		n, err := dr.DeleteRange(iit.ii.KeysTable, from[:], to[:])
+		n, err := rwTx.DeleteRange(iit.ii.KeysTable, from[:], to[:])
 		if err != nil {
 			return rows, false, err
 		}

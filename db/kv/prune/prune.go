@@ -197,6 +197,9 @@ func TableScanningPrune(
 	stat = &Stat{MinTxNum: math.MaxUint64}
 	start := time.Now()
 	defer func() {
+		if err != nil { // stat is nil
+			return
+		}
 		logger.Trace("scan prune res", "name", name, "txFrom", txFrom, "txTo", txTo, "keys",
 			stat.PruneCountTx, "vals", stat.PruneCountValues, "dups", stat.DupsDeleted,
 			"spent ms", time.Since(start).Milliseconds(),
@@ -415,7 +418,7 @@ func tableScanningPrune(
 			case <-logEvery.C:
 				args := []any{"name", filenameBase, "scanned keys", stat.ScanCountKeys, "pruned values", stat.PruneCountValues}
 				if stat.PruneCountTx > 0 {
-					args = append(args, "pruned tx", stat.PruneCountTx)
+					args = append(args, "pruned key rows", stat.PruneCountTx)
 				}
 				args = append(args, "val status", stat.ValueProgress.String())
 				logger.Info("[snapshots] prune index", args...)
