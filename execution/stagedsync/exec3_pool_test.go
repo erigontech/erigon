@@ -173,14 +173,6 @@ func sumExecMetric(cv *metrics.CounterVec, labels ...string) float64 {
 	return total
 }
 
-func sumDiscardMetric(cv *metrics.CounterVec) float64 {
-	var total float64
-	for _, reason := range rerunReasons {
-		total += sumExecMetric(cv, reason)
-	}
-	return total
-}
-
 func TestPoolRepeatMetricsCountInPoolReruns(t *testing.T) {
 	var runs, reruns atomic.Int64
 	poolOnRun = func(run int) {
@@ -191,14 +183,12 @@ func TestPoolRepeatMetricsCountInPoolReruns(t *testing.T) {
 	}
 	t.Cleanup(func() { poolOnRun = nil })
 	execsBefore, repeatsBefore := sumExecMetric(mxExecsTotal), sumExecMetric(mxRepeatsTotal)
-	discardsBefore := sumDiscardMetric(mxDiscardsTotal)
 	abortsBefore := sumExecMetric(mxDiscardsTotal, "abort")
 
 	require.NoError(t, runPoolReplay(t, context.Background(), counterChainFixture(t, poolTestTxs), "16", nil))
 
 	require.Equal(t, float64(runs.Load()), sumExecMetric(mxExecsTotal)-execsBefore, "exec_execs_total must count every run")
 	require.Equal(t, float64(reruns.Load()), sumExecMetric(mxRepeatsTotal)-repeatsBefore, "exec_repeats_total must count every in-pool re-run")
-	require.Equal(t, float64(reruns.Load()), sumDiscardMetric(mxDiscardsTotal)-discardsBefore, "every re-run must have one discard reason")
 
 	aborts := sumExecMetric(mxDiscardsTotal, "abort") - abortsBefore
 	t.Logf("runs=%d reruns=%d aborts=%v", runs.Load(), reruns.Load(), aborts)

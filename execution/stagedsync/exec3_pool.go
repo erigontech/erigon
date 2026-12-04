@@ -19,7 +19,7 @@ const (
 )
 
 const (
-	rerunAbort       = iota // the run read an in-flight value
+	rerunAbort       = iota // the run recorded a read dependency
 	rerunInvalid            // the apply loop rejected a sent result
 	rerunPoolInvalid        // the worker's own validation failed
 	rerunError              // a speculative run failed

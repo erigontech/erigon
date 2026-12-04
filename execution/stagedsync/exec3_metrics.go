@@ -471,18 +471,15 @@ type Progress struct {
 	logger                  log.Logger
 }
 
-func execModeOf(te *txExecutor) string {
+// publishReruns adds the runs and re-runs accumulated since its last call to the counters.
+func (p *Progress) publishReruns(te *txExecutor) (execs uint64, curReruns [rerunCauses]int, repeats int) {
+	execMode := "other"
 	switch {
 	case te.isForkValidation:
-		return "newpayload"
+		execMode = "newpayload"
 	case te.isApplyingBlocks:
-		return "applyingblocks"
+		execMode = "applyingblocks"
 	}
-	return "other"
-}
-
-// publishReruns adds the runs and re-runs accumulated since its last call to the counters.
-func (p *Progress) publishReruns(te *txExecutor, execMode string) (execs uint64, curReruns [rerunCauses]int, repeats int) {
 	kept := te.keptRuns.Load()
 	total := kept
 	for cause, reason := range rerunReasons {
@@ -505,7 +502,7 @@ func (p *Progress) publishReruns(te *txExecutor, execMode string) (execs uint64,
 func (p *Progress) FlushReruns(te *txExecutor) {
 	p.logMu.Lock()
 	defer p.logMu.Unlock()
-	p.publishReruns(te, execModeOf(te))
+	p.publishReruns(te)
 }
 
 func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
@@ -597,9 +594,7 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 		readCount = totalReadCount
 	}
 
-	execMode := execModeOf(te)
-
-	execDiff, curReruns, repeats := p.publishReruns(te, execMode)
+	execDiff, curReruns, repeats := p.publishReruns(te)
 
 	var repeatRatio float64
 
@@ -668,7 +663,8 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 			"exec", common.PrettyCounter(execDiff),
 			"repeat%", fmt.Sprintf("%.2f", repeatRatio),
 			"abort", common.PrettyCounter(curReruns[rerunAbort]),
-			"invalid", common.PrettyCounter(curReruns[rerunInvalid] + curReruns[rerunPoolInvalid]),
+			"invalid", common.PrettyCounter(curReruns[rerunInvalid]),
+			"other", common.PrettyCounter(repeats - curReruns[rerunAbort] - curReruns[rerunInvalid]),
 			"tgas/s", common.PrettyCounter(curTaskGasPerSec),
 			"tcpus", fmt.Sprintf("%.1f", float64(curTaskDur)/float64(interval)),
 			"tdur", common.Round(avgTaskDur, 0).String(),
