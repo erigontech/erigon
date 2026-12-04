@@ -51,7 +51,7 @@ var attesterFlags = slices.Concat([]cli.Flag{
 	&cli.Uint64Flag{Name: "max.blocks", Usage: "Most blocks a session validates", Value: attester.DefaultLimits.Blocks},
 	&cli.Uint64Flag{Name: "max.bytes", Usage: "Most bytes of blocks and witnesses a session takes", Value: attester.DefaultLimits.Bytes},
 	&cli.Uint64Flag{Name: "max.witnessitems", Usage: "Most witness items a session takes", Value: attester.DefaultLimits.WitnessItems},
-	&cli.DurationFlag{Name: "idle", Usage: "Longest wait for a client to read a reply, or to send a frame that binds its session or extends it", Value: attester.DefaultLimits.Idle},
+	&cli.DurationFlag{Name: "idle", Usage: "Longest wait for a client to read a reply, and for its frames between two advances of its session", Value: attester.DefaultLimits.Idle},
 	&cli.DurationFlag{Name: "timeout", Usage: "Longest validation of a block, or finalization of a window", Value: attester.DefaultLimits.Request},
 	&cli.IntFlag{Name: "max.streams", Usage: "Most streams open at once", Value: attester.DefaultAdmission.Streams},
 	&cli.IntFlag{Name: "max.clientstreams", Usage: "Most streams a client with a certificate opens at once", Value: attester.DefaultAdmission.ClientStreams},

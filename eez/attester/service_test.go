@@ -26,6 +26,7 @@ import (
 	"net"
 	"runtime"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -431,6 +432,42 @@ func TestIdleCountsProgressOnly(t *testing.T) {
 	}
 	require.Equal(t, codes.DeadlineExceeded, status.Code(err), "%v", err)
 	require.Less(t, time.Since(start), 3*limits.Idle)
+}
+
+// stalled is an L1 whose first call answers only once its caller gives up.
+type stalled struct {
+	*recording.MemoryChain
+	calls atomic.Int32
+}
+
+func (s *stalled) CallAt(ctx context.Context, call l1.Call, at common.Hash) ([]byte, error) {
+	if s.calls.Add(1) == 1 {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return s.MemoryChain.CallAt(ctx, call, at)
+}
+
+// TestIdleCountsTheClientOnly: a Finalize the attester works on for longer
+// than Idle and refuses leaves the stream to its retry.
+func TestIdleCountsTheClientOnly(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	cfg := w.config(t)
+	cfg.Limits.Idle, cfg.Limits.Request = 200*time.Millisecond, 500*time.Millisecond
+	cfg.L1 = &stalled{MemoryChain: cfg.L1.(*recording.MemoryChain)}
+	conn, err := grpc.NewClient(listenConfig(t, cfg), grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(1<<30)))
+	require.NoError(t, err)
+	defer conn.Close()
+	s, err := provepb.NewProverClient(conn).ProveStream(t.Context())
+	require.NoError(t, err)
+	f, err := w.settle(t, s, w.terminal().Time)
+	require.NoError(t, err)
+	require.Equal(t, int32(codes.DeadlineExceeded), f.GetRejected().GetCode(), "%v", f)
+	require.NoError(t, s.Send(w.finalize(f.SessionId, 101, w.terminal().Time)))
+	f, err = s.Recv()
+	require.NoError(t, err)
+	require.NotNil(t, f.GetProof(), "%v", f)
 }
 
 func TestSessionLimits(t *testing.T) {

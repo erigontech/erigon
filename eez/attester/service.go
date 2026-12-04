@@ -43,10 +43,10 @@ import (
 // Limits bound one session (proof-signer SPEC §3.1, §4.1).
 type Limits struct {
 	Blocks, Bytes, WitnessItems uint64
-	// Idle bounds each wait for the client to take a reply, and to send a
-	// frame that binds the session or extends its validated prefix. Request
-	// bounds each block's validation and each finalization: late work is not
-	// interrupted, its result is dropped.
+	// Idle bounds each wait for the client to take a reply, and its waits
+	// for frames between two advances of the session: its binding and each
+	// newly validated block. Request bounds each block's validation and each
+	// finalization: late work is not interrupted, its result is dropped.
 	Idle, Request time.Duration
 }
 
@@ -200,16 +200,22 @@ func (s *Service) run(ctx context.Context, stream provepb.Prover_ProveStreamServ
 	}()
 	sess := &session{svc: s, client: client}
 	defer sess.release()
-	// Refused frames do not re-arm the timer, or keep the one slot.
-	idle := time.NewTimer(s.limits.Idle)
+	// left is what remains of Idle for the client to advance the session:
+	// only waits for its frames count, and refused frames do not refill it,
+	// so they cannot keep the one slot.
+	left := s.limits.Idle
+	idle := time.NewTimer(left)
 	defer idle.Stop()
 	for {
+		waiting := time.Now()
+		idle.Reset(left)
 		select {
 		case <-ctx.Done():
 			return ended(ctx)
 		case <-idle.C:
 			return status.Error(codes.DeadlineExceeded, "stream idle")
 		case r := <-frames:
+			left -= time.Since(waiting)
 			if errors.Is(r.err, io.EOF) {
 				return nil
 			}
@@ -221,7 +227,7 @@ func (s *Service) run(ctx context.Context, stream provepb.Prover_ProveStreamServ
 			reply, done := sess.handle(opCtx, r.frame)
 			cancelOp()
 			if sess.progress() > progress {
-				idle.Reset(s.limits.Idle)
+				left = s.limits.Idle
 			}
 			// A ban during the operation takes its reply back.
 			if ctx.Err() != nil {
@@ -480,6 +486,7 @@ func (s *Service) attest(ctx context.Context, window []*checked, pre common.Hash
 	}
 	return hash, sig, nil
 }
+
 func (ss *session) reply(f *provepb.ClientFrame, kind any) *provepb.ServerFrame {
 	out := &provepb.ServerFrame{SessionId: ss.id, RequestId: f.GetRequestId(), Epoch: epoch}
 	switch k := kind.(type) {
