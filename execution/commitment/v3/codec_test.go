@@ -1027,15 +1027,14 @@ func TestComputeLeafRefsPreservesNilAndErrors(t *testing.T) {
 }
 
 func TestComputeLeafRefsAllocations(t *testing.T) {
-	if race.Enabled {
-		t.Skip("race instrumentation moves the stack arrays to the heap")
-	}
 	for _, f := range leafRefFixtures(t) {
 		want := 2.0
 		if len(f.hashes) == 0 {
 			want = 0
 		}
 		allocs := testing.AllocsPerRun(10, func() { _, _ = ComputeLeafRefs(f.key, f.data) })
-		require.Equal(t, want, allocs, "key %x", f.key)
+		if !race.Enabled {
+			require.Equal(t, want, allocs, "key %x", f.key)
+		}
 	}
 }
