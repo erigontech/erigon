@@ -29,6 +29,12 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 )
 
+// maxHeadSegs and maxHeadLeaves bound the progressive head of chunk 0 for chunk heights up to 8.
+const (
+	maxHeadSegs   = 4
+	maxHeadLeaves = 85
+)
+
 // cowElem is the fixed-size element stored in one merkle leaf of a cowList.
 // chunkHeight must be even, so that progressive segments align with chunks.
 type cowElem interface {
@@ -62,7 +68,7 @@ type cowChunk struct {
 	data      []byte
 	hashMu    sync.Mutex
 	tree      *merkle_tree.MerkleTree
-	head      [][32]byte
+	head      *[maxHeadSegs][32]byte
 	root      [32]byte
 	rootValid atomic.Bool
 }
@@ -405,14 +411,14 @@ func (l *cowList[E]) fillHead(ch *cowChunk) {
 	var e E
 	size := l.elemSize()
 	n := min(l.l, l.layout.headLeaves())
-	leaves := make([]byte, n*32)
+	var leaves [maxHeadLeaves * 32]byte
 	for i := range n {
 		off := (l.layout.shift + i) * size
 		e.leaf(ch.data[off:off+size], leaves[i*32:(i+1)*32])
 	}
-	ch.head = make([][32]byte, l.layout.headSegs())
+	ch.head = new([maxHeadSegs][32]byte)
 	start, capacity := 0, 1
-	for k := range ch.head {
+	for k := range l.layout.headSegs() {
 		if start < n {
 			end := min(start+capacity, n)
 			if err := merkle_tree.MerkleRootFromFlatLeavesWithLimit(leaves[start*32:end*32], ch.head[k][:], uint64(capacity)); err != nil {

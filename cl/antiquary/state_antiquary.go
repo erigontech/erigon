@@ -464,8 +464,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 				if err := stateAntiquaryCollector.collectBalancesDiffs(slot, s.balances32, s.rawBalances()); err != nil {
 					return err
 				}
-
-				s.balances32 = s.currentState.RawBalances(s.balances32[:0])
+				s.balances32, s.rawBuf = s.rawBuf, s.balances32
 			}
 			continue
 		}
@@ -584,7 +583,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 		}
 		// If we find an epoch, we need to reset the diffs.
 		if slot%s.cfg.SlotsPerEpoch == 0 {
-			s.balances32 = s.currentState.RawBalances(s.balances32[:0])
+			s.balances32, s.rawBuf = s.rawBuf, s.balances32
 		}
 
 		// antiquate diffs
