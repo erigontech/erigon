@@ -320,17 +320,18 @@ func proofCallData(data []byte, signingHash common.Hash) []byte {
 
 // A proof spends its full frame budget, including the part its verifier leaves unused.
 func (evm *EVM) runContractProof(target accounts.Address, code accounts.Code, gas mdgas.MdGas, input []byte) (err error) {
+	var output []byte
 	tracer := evm.Config().Tracer
 	if tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() {
 		evm.captureBegin(0, STATICCALL, FrameEntryPoint, target, false, input, gas, uint256.Int{}, code.Bytes)
 		defer func() {
-			evm.captureEnd(0, STATICCALL, FrameEntryPoint, target, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil, err)
+			evm.captureEnd(0, STATICCALL, FrameEntryPoint, target, mdgas.MdGas{}, mdgas.MdGasUsage{}, output, err)
 		}()
 	}
 	previous := evm.jt
 	evm.jt, evm.pure = &proofInstructionSet, true
 	defer func() { evm.jt, evm.pure = previous, false }()
-	_, _, _, err = evm.Run(Contract{caller: FrameEntryPoint, addr: target, Code: code.Bytes, CodeHash: code.Hash}, gas, input, true)
+	output, _, _, err = evm.Run(Contract{caller: FrameEntryPoint, addr: target, Code: code.Bytes, CodeHash: code.Hash}, gas, input, true)
 	return err
 }
 
