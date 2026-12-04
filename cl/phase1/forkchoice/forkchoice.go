@@ -173,11 +173,14 @@ type ForkChoiceStore struct {
 	localValidators    *validator_params.ValidatorParams
 
 	checkpointStateBuilds singleflight.Group
-	// checkpointBaseStates recycles the throwaway beacon state copyCurrentStateLocked makes as the
-	// copy destination for a checkpoint build. CopyInto overwrites the destination and the built
-	// checkpoint state keeps only extracted copies, so the ~120MB validator buffer is reused
-	// instead of reallocated on every build. Bounded; overflow is left to GC.
+	// checkpointBaseStates is a small, deliberately-resident reservation of current-fork beacon
+	// state copy destinations, reused in place so CopyInto need not rebuild the merkle trees and
+	// non-chunk buffers on every read. It is a fixed warm reservation, not a GC-reclaimed cache.
+	// Only a destination this store handed out via copyCurrentStateLocked re-enters it (tracked by
+	// poolDestinations); replayed historical states and stale cross-fork destinations are dropped
+	// to GC, so the reservation never pins anything but reusable current-fork copies.
 	checkpointBaseStates chan *state.CachingBeaconState
+	poolDestinations     sync.Map // *state.CachingBeaconState -> struct{}
 	targetStateBuildsMu  sync.Mutex
 	targetStateBuilds    map[solid.Checkpoint]*targetStateBuild
 
@@ -880,6 +883,13 @@ func (f *ForkChoiceStore) copyCurrentStateLocked(blockRoot common.Hash, reuse *s
 		// (and, for Phase0, cached hashes CopyInto skips), so CopyInto would not
 		// reproduce a fresh copy. Allocate one at the current fork version instead.
 		copied = state.New(current.BeaconConfig())
+		// Move pool eligibility to the fresh current-fork destination so the stale cross-fork
+		// reuse is dropped to GC rather than recycled into another mismatch.
+		if reuse != nil {
+			if _, ok := f.poolDestinations.LoadAndDelete(reuse); ok {
+				f.poolDestinations.Store(copied, struct{}{})
+			}
+		}
 	}
 	var err error
 	if total, ok := f.cachedTotalActiveBalance(blockRoot); ok {

@@ -343,30 +343,42 @@ func (f *ForkChoiceStore) Ancestor(root common.Hash, slot uint64) ForkChoiceNode
 	return node
 }
 
-// checkpointBaseStatePoolSize bounds the recycled checkpoint-build base states. Each pins a full
-// beacon state, so keep it small — a handful covers the concurrent builds.
-const checkpointBaseStatePoolSize = 8
+// checkpointBaseStatePoolSize is the fixed warm reservation of copy destinations. Each is resident
+// for the process lifetime, so keep it small: it is sized to the peak concurrent copy-destination
+// demand — block validation (maxConcurrentBlockValidationContexts) dominates, with checkpoint
+// builds and the other gossip readers rarely overlapping it. Demand beyond this falls back to a
+// fresh allocation rather than reserving for a rare peak.
+const checkpointBaseStatePoolSize = 4
 
-// acquireBaseState returns a beacon state to serve as a checkpoint build's copy destination,
-// recycled when one is available. The caller must releaseBaseState it once the build no longer
-// references it; buildCheckpointState keeps only extracted copies, so the state is a pure
-// temporary and the copy destination's ~120MB buffer is reused instead of reallocated.
+// acquireBaseState returns a beacon state to serve as a copy destination, reused from the warm
+// reservation when one is available. It is marked pool-eligible so releaseBaseState knows it is a
+// genuine current-fork destination (not a replayed state) and can return it to the reservation.
+// The caller must releaseBaseState it once the build no longer references it.
 func (f *ForkChoiceStore) acquireBaseState() *state.CachingBeaconState {
+	var s *state.CachingBeaconState
 	select {
-	case s := <-f.checkpointBaseStates:
-		return s
+	case s = <-f.checkpointBaseStates:
 	default:
-		return state.New(f.beaconCfg)
+		s = state.New(f.beaconCfg)
 	}
+	f.poolDestinations.Store(s, struct{}{})
+	return s
 }
 
 func (f *ForkChoiceStore) releaseBaseState(s *state.CachingBeaconState) {
 	if s == nil {
 		return
 	}
+	// Only a current-fork copy destination this store handed out re-enters the reservation. A
+	// replayed historical state (or a stale cross-fork destination whose eligibility was moved
+	// away) is dropped to GC so the reservation never pins anything but reusable current-fork copies.
+	if _, ok := f.poolDestinations.Load(s); !ok {
+		return
+	}
 	select {
 	case f.checkpointBaseStates <- s:
 	default:
+		f.poolDestinations.Delete(s)
 	}
 }
 

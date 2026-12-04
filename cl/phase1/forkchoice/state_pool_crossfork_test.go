@@ -76,3 +76,46 @@ func TestCopyCurrentStateReplacesCrossForkReuse(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, freshRoot, copiedRoot, "pooled copy must equal a fresh copy")
 }
+
+// A replayed historical state is foreign to the reservation — it is never used as the pooled copy
+// destination, so releasing it must drop it to GC rather than accumulate full states in the
+// channel. Copy reads of the current root, by contrast, recycle one warm destination in place.
+func TestReservationHoldsOnlyCopyDestinations(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+
+	current := newCrossForkTestState(t, cfg, clparams.FuluVersion)
+	historical := newCrossForkTestState(t, cfg, clparams.FuluVersion)
+	currentRoot := common.Hash{0x01}
+	histRoot := common.Hash{0x02}
+
+	store := &ForkChoiceStore{
+		forkGraph: &getFinalizedExecutionHashForkGraph{
+			states:           map[common.Hash]*state.CachingBeaconState{currentRoot: current, histRoot: historical},
+			currentStateRoot: currentRoot,
+		},
+		beaconCfg:            cfg,
+		checkpointBaseStates: make(chan *state.CachingBeaconState, checkpointBaseStatePoolSize),
+	}
+
+	// Replay reads of a historical root must not fill the reservation with replayed states.
+	for range 10 {
+		st, err := store.GetPooledStateAtBlockRoot(histRoot)
+		require.NoError(t, err)
+		require.NotNil(t, st)
+		store.ReleaseOwnedState(st)
+	}
+	require.LessOrEqual(t, len(store.checkpointBaseStates), 1, "replay reads must not accumulate in the reservation")
+	for len(store.checkpointBaseStates) > 0 {
+		parked := <-store.checkpointBaseStates
+		require.NotSame(t, historical, parked, "a replayed historical state must never enter the reservation")
+	}
+
+	// Copy reads of the current root recycle one warm destination.
+	for range 10 {
+		st, err := store.GetPooledStateAtBlockRoot(currentRoot)
+		require.NoError(t, err)
+		require.NotNil(t, st)
+		store.ReleaseOwnedState(st)
+	}
+	require.Equal(t, 1, len(store.checkpointBaseStates), "copy reads keep exactly one warm destination")
+}
