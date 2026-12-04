@@ -46,7 +46,44 @@ func (d *Domain) dirtyFilesEndTxNumMinimax() uint64 {
 	if d == nil {
 		return 0
 	}
-	return d.dirtyFiles.endTxNumMinimax(d.History.dirtyFilesEndTxNumMinimax())
+	// Mode-C v4 bridge: the emit writes a domain .kv at a raw-txN endTxN
+	// (mid-step, past the step-aligned history max) without producing a
+	// matching history .v/.ef at the same coordinate. The classic
+	// min(domain, history) clamp would then clip the v4 back to history's
+	// older max and Aggregator.calcVisibleFiles(toTxNum) would drop it
+	// (item.endTxN > toTxNum → skip), leaving state reads in the walk
+	// window to fall through to pre-window files and mis-price SSTOREs
+	// (the 2026-08-06 postfix soak run 3+4 iter 3 mode_b failures).
+	//
+	// When the domain has a v4 mid-step item past history's max, keep the
+	// domain's endTxN. GetAsOf's history-side reads remain served by the
+	// older history files for keys touched before the walk window; keys
+	// touched IN the window survive in MDBX post-wipe (WipeWritableShadowPast
+	// only removes txN > lastTxN), so GetLatest returns them from MDBX;
+	// keys not in either fall through to the v4 file, which is now visible.
+	// Same-shape reasoning as commit 906f8f3de1's filesCoverBackwardTo
+	// bridge for the merge-walk side.
+	histMax := d.History.dirtyFilesEndTxNumMinimax()
+	if histMax > 0 && d.hasV4ItemPast(histMax) {
+		return d.dirtyFiles.EndTxNumMax()
+	}
+	return d.dirtyFiles.endTxNumMinimax(histMax)
+}
+
+// hasV4ItemPast returns true if any dirtyFiles item is v4-shape (raw-txN
+// non-step-aligned endTxN) with endTxN > threshold. Used by
+// dirtyFilesEndTxNumMinimax to detect the mode-C v4 emit case that
+// intentionally advances the domain past history's coverage.
+func (d *Domain) hasV4ItemPast(threshold uint64) bool {
+	found := false
+	d.dirtyFiles.Scan(func(item *FilesItem) bool {
+		if item.endTxNum > threshold && item.IsRawTxN(d.stepSize) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 func (ii *InvertedIndex) dirtyFilesEndTxNumMinimax() uint64 {
@@ -127,8 +164,17 @@ func calculateMergeStartTxNum(endTxNum, stepSize, maxSpan uint64) uint64 {
 // but resets needMerge to false, letting later smaller-but-still-mergeable files
 // take over.
 func findMergeRangeInFiles(files visibleFiles, stepSize, maxEndTxNum, maxSpan uint64, superSetCheck bool) MergeRange {
+	// Positive v4 detection first. A step whose v4 files tile it end to
+	// end is a mergeable single-step range whose union is the standard
+	// step-aligned output. Fire it before the wider-merge algorithm so
+	// the aggregator consolidates it; subsequent scheduling cycles pick
+	// up the freshly-consolidated file for any wider merge.
+	if tiled, ok := v4TiledStepMergeRange(files, stepSize, maxEndTxNum); ok {
+		return tiled
+	}
+
 	var r MergeRange
-	for _, item := range files {
+	for i, item := range files {
 		if item.endTxNum > maxEndTxNum {
 			continue
 		}
@@ -142,6 +188,20 @@ func findMergeRangeInFiles(files visibleFiles, stepSize, maxEndTxNum, maxSpan ui
 		if start >= item.startTxNum {
 			continue
 		}
+		if !filesCoverBackwardTo(files, i, start, stepSize) {
+			continue
+		}
+		if rangeContainsV4Item(files, start, item.endTxNum, stepSize) {
+			// v4 boundary file (mid-step endTxN) inside the proposed
+			// range. Merger would write a wider file whose advertised
+			// range spans the full step but whose content is a
+			// mix of v4's pre-target snapshot + earlier files —
+			// misrepresenting the file's true horizon. Skip until
+			// retire consumes v4 into a step-aligned .kv (see
+			// Aggregator.subsumedV4ItemsForStepLocked); merge is free
+			// to fire on the resulting step-aligned files afterwards.
+			continue
+		}
 		if r.needMerge && start > r.from {
 			continue
 		}
@@ -150,6 +210,109 @@ func findMergeRangeInFiles(files visibleFiles, stepSize, maxEndTxNum, maxSpan ui
 		r.to = item.endTxNum
 	}
 	return r
+}
+
+// v4TiledStepMergeRange scans files for the first step whose v4 files
+// tile it end to end, and returns that step's aligned range so the merge
+// scheduler consolidates them into a standard step-aligned file.
+// Bounded by maxEndTxNum — a step whose end exceeds the frontier isn't
+// yet a candidate.
+//
+// A step usually holds two tiles, but a mode-B unwind landing inside one
+// adds another, so the walk follows the chain rather than expecting a
+// pair. Returns (MergeRange{}, false) when the tiles leave a hole —
+// typically because retire hasn't written the closing tail yet.
+func v4TiledStepMergeRange(files visibleFiles, stepSize, maxEndTxNum uint64) (MergeRange, bool) {
+	for i, f := range files {
+		// Opening tile: aligned start, mid-step end.
+		if f.startTxNum%stepSize != 0 || f.endTxNum%stepSize == 0 {
+			continue
+		}
+		stepStart := f.startTxNum
+		stepEnd := stepStart + stepSize
+		if stepEnd > maxEndTxNum {
+			continue
+		}
+		// Files are sorted by endTxNum ascending, so each successive
+		// tile sorts after the one it extends.
+		covered := f.endTxNum
+		for j := i + 1; j < len(files) && covered < stepEnd; j++ {
+			g := files[j]
+			if g.startTxNum == covered && g.endTxNum <= stepEnd {
+				covered = g.endTxNum
+			}
+		}
+		if covered == stepEnd {
+			return MergeRange{needMerge: true, from: stepStart, to: stepEnd}, true
+		}
+	}
+	return MergeRange{}, false
+}
+
+// rangeContainsV4Item reports whether any file in `files` with an
+// endTxNum inside [start, end] is a v4 boundary regen (endTxN not
+// step-aligned). Used by findMergeRangeInFiles's merge guard: v4
+// items must be consumed by retire (via Domain.stepSourcesForCollate
+// + subsumedV4ItemsForStepLocked) before merge is safe to widen.
+func rangeContainsV4Item(files visibleFiles, start, end, stepSize uint64) bool {
+	for _, f := range files {
+		if f.endTxNum <= start || f.endTxNum > end {
+			continue
+		}
+		if f.endTxNum%stepSize != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// filesCoverBackwardTo reports whether files[i] plus contiguous earlier
+// files reach down to start. `files` is sorted by endTxNum ascending; a
+// contiguous run is a suffix f[k], f[k+1], … f[i] where every adjacent
+// pair f[j].endTxNum == f[j+1].startTxNum.
+//
+// Without this check findMergeRangeInFiles would propose a merge whose
+// declared range exceeds the union of its input files, and mergeFiles
+// would produce an output whose name claims a wider step range than
+// its actual data covers. That silent-coverage-mismatch is what the
+// buildFiles gap-detection guard (aggregator.go:2350) is trying to
+// prevent on the retire side; without this check the same corruption
+// slips through on the merge side when retire correctly refused to
+// build the earlier steps but left a lone late-step file behind.
+// Concrete repro: --prune.mode=minimal leaves only `.287-288.v` after
+// retire; calculateMergeStartTxNum would propose {256, 288} → merge
+// writes `.256-288.v` containing only the .287-288 content, and every
+// subsequent reader (mode-B compute in particular) sees a file whose
+// step range lies about its data coverage.
+//
+// Mode-C v4 bridge: a file whose endTxN is not step-aligned (i.e. mode-C
+// boundary regen at a mid-step target) overlaps its per-step successor
+// (successor.startTxN falls inside the v4 range). Strict adjacency
+// would break the walk at v4 and no merge including v4 would ever be
+// proposed → v4 accumulates on disk forever. When the current pair is
+// f[j].endTxN not step-aligned AND f[j] straddles coverStart
+// (start ≤ coverStart ≤ end), treat it as adjacent and continue the
+// walk from f[j].startTxN. Constrained to non-step-aligned endTxN so
+// a real gap between legacy step-aligned files is still surfaced (the
+// data-corruption case the guard above catches).
+func filesCoverBackwardTo(files visibleFiles, i int, start, stepSize uint64) bool {
+	coverStart := files[i].startTxNum
+	for j := i - 1; j >= 0; j-- {
+		f := files[j]
+		switch {
+		case f.endTxNum == coverStart:
+			// strict adjacency (legacy step-aligned chain)
+		case f.endTxNum%stepSize != 0 && f.startTxNum <= coverStart && f.endTxNum >= coverStart:
+			// mode-C v4 bridge over a real overlap
+		default:
+			return coverStart <= start
+		}
+		coverStart = f.startTxNum
+		if coverStart <= start {
+			return true
+		}
+	}
+	return coverStart <= start
 }
 
 // clipMergeStartToFileBoundary bumps start up to the endTxNum of any visible
@@ -569,6 +732,15 @@ func (dt *DomainRoTx) mergeFiles(ctx context.Context, domainFiles, indexFiles, h
 		return nil, nil, nil, fmt.Errorf("merge %s decompressor [%d-%d]: %w", dt.d.FilenameBase, r.values.from, r.values.to, err)
 	}
 
+	accessorPaths := dt.d.accessorPathsForStep(fromStep, toStep)
+	staged, err := dt.d.buildAccessorSet(ctx, accessorPaths, valuesIn.decompressor, ps)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("merge %s accessors [%d-%d]: %w", dt.d.FilenameBase, r.values.from, r.values.to, err)
+	}
+	if err = staged.Publish(); err != nil {
+		return nil, nil, nil, fmt.Errorf("merge %s publish accessors [%d-%d]: %w", dt.d.FilenameBase, r.values.from, r.values.to, err)
+	}
+
 	if dt.d.Accessors.Has(statecfg.AccessorBTree) {
 		btPath := dt.d.kvBtAccessorNewFilePath(fromStep, toStep)
 		kveiPath := dt.d.kvExistenceIdxNewFilePath(fromStep, toStep)
@@ -597,16 +769,13 @@ func (dt *DomainRoTx) mergeFiles(ctx context.Context, domainFiles, indexFiles, h
 		}
 	}
 	if dt.d.Accessors.Has(statecfg.AccessorHashMap) {
-		if err = dt.d.buildHashMapAccessorAt(ctx, dt.d.kviAccessorNewFilePath(fromStep, toStep), valuesIn.decompressor, ps); err != nil {
-			return nil, nil, nil, fmt.Errorf("merge %s buildHashMapAccessor [%d-%d]: %w", dt.d.FilenameBase, r.values.from, r.values.to, err)
-		}
-		if valuesIn.index, err = dt.d.openHashMapAccessor(dt.d.kviAccessorNewFilePath(fromStep, toStep)); err != nil {
+		if valuesIn.index, err = dt.d.openHashMapAccessor(accessorPaths.kvi); err != nil {
 			return nil, nil, nil, fmt.Errorf("merge %s buildHashMapAccessor [%d-%d]: %w", dt.d.FilenameBase, r.values.from, r.values.to, err)
 		}
 	}
 
 	if dt.d.Accessors.Has(statecfg.AccessorExistence) {
-		bloomIndexPath := dt.d.kvExistenceIdxNewFilePath(fromStep, toStep)
+		bloomIndexPath := accessorPaths.kvei
 		exists, err := dir.FileExist(bloomIndexPath)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("merge %s FileExist err [%d-%d]: %w", dt.d.FilenameBase, r.values.from, r.values.to, err)
@@ -975,7 +1144,7 @@ func (dt *DomainRoTx) cleanAfterMerge(mergedValues, mergedIndex, mergedHistory *
 	retired = append(retired, hRetired...)
 	outs := dt.garbage(mergedValues)
 	for _, out := range outs { // collect file names before files descriptors closed
-		deleted = append(deleted, out.FilePaths(dt.d.dirs.Snap)...)
+		deleted = append(deleted, out.SetMemberPaths(dt.d.dirs.Snap)...)
 	}
 	retired = append(retired, retire(mvcc.RetireReasonMerged, dt.d.dirtyFiles, outs, dt.d.FilenameBase, dt.d.logger)...)
 	return deleted, retired
@@ -993,7 +1162,7 @@ func (ht *HistoryRoTx) cleanAfterMerge(mergedIndex, mergedHistory *FilesItem) (d
 	}
 	outs := ht.garbage(mergedHistory)
 	for _, out := range outs { // collect file names before files descriptors closed
-		deleted = append(deleted, out.FilePaths(ht.h.dirs.Snap)...)
+		deleted = append(deleted, out.SetMemberPaths(ht.h.dirs.Snap)...)
 	}
 	retired = append(retired, retire(mvcc.RetireReasonMerged, ht.h.dirtyFiles, outs, ht.h.FilenameBase, ht.h.logger)...)
 	return deleted, retired
@@ -1006,7 +1175,7 @@ func (iit *InvertedIndexRoTx) cleanAfterMerge(merged *FilesItem) (deleted []stri
 	}
 	outs := iit.garbage(merged)
 	for _, out := range outs { // collect file names before files descriptors closed
-		deleted = append(deleted, out.FilePaths(iit.ii.dirs.Snap)...)
+		deleted = append(deleted, out.SetMemberPaths(iit.ii.dirs.Snap)...)
 	}
 	retired = append(retired, retire(mvcc.RetireReasonMerged, iit.ii.dirtyFiles, outs, iit.ii.FilenameBase, iit.ii.logger)...)
 	return deleted, retired
