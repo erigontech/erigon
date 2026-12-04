@@ -23,6 +23,8 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/klauspost/compress/zstd"
+
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -169,19 +171,21 @@ func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNu
 
 // ReadBlockHeaderFromSnapshotWithExecutionData reads the beacon block header and the EL block number and block hash.
 func ReadBlockHeaderFromSnapshotWithExecutionData(r io.Reader, cfg *clparams.BeaconChainConfig) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
-	header, blockNumber, blockHash, _, err := readBlockHeaderFromSnapshot(r, cfg, nil, 0)
+	header, blockNumber, blockHash, _, err := readBlockHeaderFromSnapshot(r, nil, cfg, nil, 0)
 	return header, blockNumber, blockHash, err
 }
 
 // ReadBlockHeaderFromSnapshotForIntegrity reads the beacon block header and the body root decoded from the
 // stored body, so the caller can check that the stored body root belongs to the stored body. The stored
-// version must match expectedVersion and the block must consume the whole frame.
-func ReadBlockHeaderFromSnapshotForIntegrity(r io.Reader, cfg *clparams.BeaconChainConfig, slot uint64, expectedVersion clparams.StateVersion) (*cltypes.SignedBeaconBlockHeader, common.Hash, error) {
-	header, _, _, decodedBodyRoot, err := readBlockHeaderFromSnapshot(r, cfg, &expectedVersion, slot)
+// version must match expectedVersion and the block must consume the whole frame. frame is the compressed
+// word r decodes, and is only inspected to recognize a frame the legacy Flush-only writer left unterminated;
+// nil keeps every truncated frame an error.
+func ReadBlockHeaderFromSnapshotForIntegrity(r io.Reader, frame []byte, cfg *clparams.BeaconChainConfig, slot uint64, expectedVersion clparams.StateVersion) (*cltypes.SignedBeaconBlockHeader, common.Hash, error) {
+	header, _, _, decodedBodyRoot, err := readBlockHeaderFromSnapshot(r, frame, cfg, &expectedVersion, slot)
 	return header, decodedBodyRoot, err
 }
 
-func readBlockHeaderFromSnapshot(r io.Reader, cfg *clparams.BeaconChainConfig, expectedVersion *clparams.StateVersion, slot uint64) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, common.Hash, error) {
+func readBlockHeaderFromSnapshot(r io.Reader, frame []byte, cfg *clparams.BeaconChainConfig, expectedVersion *clparams.StateVersion, slot uint64) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, common.Hash, error) {
 	buffer := pool.GetBuffer()
 	defer pool.PutBuffer(buffer)
 
@@ -205,7 +209,7 @@ func readBlockHeaderFromSnapshot(r io.Reader, cfg *clparams.BeaconChainConfig, e
 	}
 	if expectedVersion != nil {
 		trailing, err := io.Copy(io.Discard, r)
-		if err != nil {
+		if err != nil && !(errors.Is(err, io.ErrUnexpectedEOF) && legacyFlushFrame(frame)) {
 			return nil, 0, common.Hash{}, common.Hash{}, fmt.Errorf("zstd frame: %w", err)
 		}
 		if trailing != 0 {
@@ -277,6 +281,40 @@ func readBlockHeaderFromSnapshot(r io.Reader, cfg *clparams.BeaconChainConfig, e
 	blockNumber := blindedBlock.Block.Body.ExecutionPayload.BlockNumber
 	blockHash := blindedBlock.Block.Body.ExecutionPayload.BlockHash
 	return blockHeader, blockNumber, blockHash, decodedBodyRoot, nil
+}
+
+// Legacy snapshot writers flushed at a block boundary without writing the final block or checksum.
+// That frame is readable up to the boundary but decoding it to EOF reports io.ErrUnexpectedEOF.
+func legacyFlushFrame(frame []byte) bool {
+	var header zstd.Header
+	if err := header.Decode(frame); err != nil || header.Skippable {
+		return false
+	}
+	blocks := frame[header.HeaderSize:]
+	for {
+		if len(blocks) < 3 {
+			return false
+		}
+		blockHeader := uint32(blocks[0]) | uint32(blocks[1])<<8 | uint32(blocks[2])<<16
+		if blockHeader&1 != 0 {
+			return false
+		}
+		size := int(blockHeader >> 3)
+		switch (blockHeader >> 1) & 3 {
+		case 3:
+			return false
+		case 1:
+			size = 1 // an RLE block stores its single byte in place of the declared run
+		}
+		blocks = blocks[3:]
+		if size > len(blocks) {
+			return false
+		}
+		blocks = blocks[size:]
+		if len(blocks) == 0 {
+			return true
+		}
+	}
 }
 
 func checkCanonicalBlockEncoding(encoded []byte, block ssz.Marshaler) error {

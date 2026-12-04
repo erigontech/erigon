@@ -795,3 +795,60 @@ func TestCaplinBlocksRejectsTrailingZstdData(t *testing.T) {
 	err := checkSingleCaplinWord(t, &cfg, 0, word, nil)
 	require.ErrorContains(t, err, "zstd frame")
 }
+
+// flushBeaconBlockFrame encodes a stored block word the way WriteBeaconBlock did while it finalized the
+// encoder with Flush: the frame ends at a block boundary with no terminator and no content checksum.
+func flushBeaconBlockFrame(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var encoded bytes.Buffer
+	encoder, err := zstd.NewWriter(&encoded,
+		zstd.WithEncoderLevel(zstd.SpeedBetterCompression),
+		zstd.WithLowerEncoderMem(true))
+	require.NoError(t, err)
+	_, err = encoder.Write(raw)
+	require.NoError(t, err)
+	require.NoError(t, encoder.Flush())
+	word := bytes.Clone(encoded.Bytes())
+	require.NoError(t, encoder.Close())
+	return word
+}
+
+func encodeFlushedBeaconBlockSnapshot(t *testing.T, block *cltypes.SignedBeaconBlock) []byte {
+	t.Helper()
+	var raw bytes.Buffer
+	_, err := snapshot_format.WriteBlockForSnapshot(&raw, block, nil)
+	require.NoError(t, err)
+	return flushBeaconBlockFrame(t, raw.Bytes())
+}
+
+func TestCaplinBlocksAcceptsLegacyFlushedWord(t *testing.T) {
+	cfg := caplinBlocksIntegrityConfig()
+	block, _ := newCaplinIntegrityBlock(t, &cfg, clparams.GloasVersion, 0, common.Hash{})
+	require.NoError(t, checkSingleCaplinWord(t, &cfg, 0, encodeFlushedBeaconBlockSnapshot(t, block), nil))
+}
+
+func TestCaplinBlocksRejectsCorruptLegacyFlushedWord(t *testing.T) {
+	cfg := caplinBlocksIntegrityConfig()
+	block, _ := newCaplinIntegrityBlock(t, &cfg, clparams.GloasVersion, 0, common.Hash{})
+	word := encodeFlushedBeaconBlockSnapshot(t, block)
+	var raw bytes.Buffer
+	_, err := snapshot_format.WriteBlockForSnapshot(&raw, block, nil)
+	require.NoError(t, err)
+
+	// Appending to a flushed frame keeps the stored payload decodable, so only the drain check stands
+	// between these words and a clean read: an empty last block without its checksum, a truncated block,
+	// and a frame that decodes past the declared payload.
+	for _, tc := range []struct {
+		name    string
+		word    []byte
+		wantErr string
+	}{
+		{"final block without checksum", append(bytes.Clone(word), 0x01, 0x00, 0x00), "zstd frame"},
+		{"block truncated", append(bytes.Clone(word), 0x28, 0x00, 0x00, 0x00), "zstd frame"},
+		{"extra decoded bytes", flushBeaconBlockFrame(t, append(raw.Bytes(), 0)), "zstd frame has trailing data"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.ErrorContains(t, checkSingleCaplinWord(t, &cfg, 0, tc.word, nil), tc.wantErr)
+		})
+	}
+}

@@ -23,6 +23,8 @@ import (
 	"testing"
 	"testing/iotest"
 
+	"github.com/klauspost/compress/zstd"
+
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -128,7 +130,7 @@ func TestReadBlockHeaderForIntegrityWithShortReads(t *testing.T) {
 	require.NoError(t, err)
 
 	header, bodyRoot, err := snapshot_format.ReadBlockHeaderFromSnapshotForIntegrity(
-		iotest.OneByteReader(&snapshot), cfg, block.Block.Slot, block.Version(),
+		iotest.OneByteReader(&snapshot), nil, cfg, block.Block.Slot, block.Version(),
 	)
 	require.NoError(t, err)
 	require.Equal(t, block.SignedBeaconBlockHeader(), header)
@@ -190,13 +192,13 @@ func TestIntegrityBlockReadersRejectNonCanonicalSSZ(t *testing.T) {
 			block.Block.Slot = 7
 
 			canonical := writeBlockFrame(t, block)
-			_, _, err := snapshot_format.ReadBlockHeaderFromSnapshotForIntegrity(bytes.NewReader(canonical), &clparams.MainnetBeaconConfig, 7, tc.version)
+			_, _, err := snapshot_format.ReadBlockHeaderFromSnapshotForIntegrity(bytes.NewReader(canonical), nil, &clparams.MainnetBeaconConfig, 7, tc.version)
 			require.NoError(t, err)
 			_, err = snapshot_format.ReadBeaconBlockBodyFromSnapshotForIntegrity(bytes.NewReader(canonical), &clparams.MainnetBeaconConfig)
 			require.NoError(t, err)
 
 			nonCanonical := writeNonCanonicalBlockFrame(t, block)
-			_, _, err = snapshot_format.ReadBlockHeaderFromSnapshotForIntegrity(bytes.NewReader(nonCanonical), &clparams.MainnetBeaconConfig, 7, tc.version)
+			_, _, err = snapshot_format.ReadBlockHeaderFromSnapshotForIntegrity(bytes.NewReader(nonCanonical), nil, &clparams.MainnetBeaconConfig, 7, tc.version)
 			require.ErrorContains(t, err, "not canonically SSZ encoded")
 			_, err = snapshot_format.ReadBeaconBlockBodyFromSnapshotForIntegrity(bytes.NewReader(nonCanonical), &clparams.MainnetBeaconConfig)
 			require.ErrorContains(t, err, "not canonically SSZ encoded")
@@ -277,4 +279,63 @@ func (p *panicOnCallBlockReader) Withdrawals(number uint64, hash common.Hash) (*
 func (p *panicOnCallBlockReader) SetBeaconChainConfig(*clparams.BeaconChainConfig) {}
 
 func (p *panicOnCallBlockReader) CacheBody(blockNumber uint64, blockHash common.Hash, transactions [][]byte, withdrawals []*types.Withdrawal) {
+}
+
+// TestReadBlockHeaderForIntegrityAcceptsLegacyFlushedFrame pins the frame shapes the integrity reader
+// accepts: a frame finalized with Close, and the unterminated prefix a Flush-only writer left behind.
+// Every other truncation of either frame stays an error.
+func TestReadBlockHeaderForIntegrityAcceptsLegacyFlushedFrame(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	block := cltypes.NewSignedBeaconBlock(cfg, clparams.Phase0Version)
+	var raw bytes.Buffer
+	_, err := snapshot_format.WriteBlockForSnapshot(&raw, block, nil)
+	require.NoError(t, err)
+
+	encode := func(finalize func(*zstd.Encoder) error, payload []byte) []byte {
+		var encoded bytes.Buffer
+		encoder, err := zstd.NewWriter(&encoded)
+		require.NoError(t, err)
+		_, err = encoder.Write(payload)
+		require.NoError(t, err)
+		require.NoError(t, finalize(encoder))
+		word := bytes.Clone(encoded.Bytes())
+		require.NoError(t, encoder.Close())
+		return word
+	}
+	flushed := func(payload []byte) []byte { return encode((*zstd.Encoder).Flush, payload) }
+	closed := func(payload []byte) []byte { return encode((*zstd.Encoder).Close, payload) }
+
+	checksumMismatch := closed(raw.Bytes())
+	checksumMismatch[len(checksumMismatch)-1] ^= 0xff
+	// Appending to a flushed frame keeps the payload decodable, so these reach the drain check instead of
+	// failing the payload copy: an empty last block without its checksum, and a truncated block.
+	lastBlockWithoutChecksum := append(flushed(raw.Bytes()), 0x01, 0x00, 0x00)
+	truncatedBlock := append(flushed(raw.Bytes()), 0x28, 0x00, 0x00, 0x00)
+
+	for _, tc := range []struct {
+		name    string
+		frame   []byte
+		wantErr string
+	}{
+		{name: "closed", frame: closed(raw.Bytes())},
+		{name: "flushed", frame: flushed(raw.Bytes())},
+		{name: "last block without checksum", frame: lastBlockWithoutChecksum, wantErr: "zstd frame"},
+		{name: "block truncated", frame: truncatedBlock, wantErr: "zstd frame"},
+		{name: "payload truncated", frame: flushed(raw.Bytes()[:len(raw.Bytes())-1]), wantErr: "unexpected EOF"},
+		{name: "checksum mismatch", frame: checksumMismatch, wantErr: "zstd frame"},
+		{name: "extra decoded bytes", frame: flushed(append(raw.Bytes(), 0)), wantErr: "zstd frame has trailing data"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			decoder, err := zstd.NewReader(nil)
+			require.NoError(t, err)
+			defer decoder.Close()
+			require.NoError(t, decoder.Reset(bytes.NewReader(tc.frame)))
+			_, _, err = snapshot_format.ReadBlockHeaderFromSnapshotForIntegrity(decoder, tc.frame, cfg, block.Block.Slot, block.Version())
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
 }
