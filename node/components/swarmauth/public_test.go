@@ -29,6 +29,8 @@ import (
 	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 )
 
 // outsiderClient is an ordinary public BitTorrent client on TCP.
@@ -121,7 +123,7 @@ func TestPublicTCP_ServesPublicTorrentsAndNoPrivateOne(t *testing.T) {
 	pubMI, pubBody := namedTorrent(t, forkDir, "parent")
 	privMI, _ := namedTorrent(t, forkDir, "fork")
 
-	fork, sock := forkClient(t, forkDir, onlyPrivate(privMI.HashInfoBytes()), PublicObfuscationPolicy)
+	fork, sock := forkClient(t, forkDir, onlyPrivate(privMI.HashInfoBytes()), downloadercfg.PlaintextHandshakes)
 	for _, mi := range []*metainfo.MetaInfo{pubMI, privMI} {
 		tor, err := fork.AddTorrent(mi)
 		require.NoError(t, err)
@@ -152,7 +154,7 @@ func TestPublicTCP_NeverDialsOutForAPrivateTorrent(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, seeded.Complete().Bool())
 
-	fork, _ := forkClient(t, forkDir, onlyPrivate(privMI.HashInfoBytes()), PublicObfuscationPolicy)
+	fork, _ := forkClient(t, forkDir, onlyPrivate(privMI.HashInfoBytes()), downloadercfg.PlaintextHandshakes)
 	outsiderAddr := outsider.ListenAddrs()[0]
 	got := fetch(t, fork, privMI, outsiderAddr)
 

@@ -2069,6 +2069,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	}
 
 	chain := resolveChainName(ctx)
+	isFork := false
 	if ctx.IsSet(NetworkIdFlag.Name) {
 		cfg.NetworkID = ctx.Uint64(NetworkIdFlag.Name)
 	} else if chain != networkname.Dev {
@@ -2091,6 +2092,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 		// genesis.ssz alongside chain.json; erigon at boot finds them
 		// without additional flags.
 		if spec.Config != nil && spec.Config.Parent != "" {
+			isFork = true
 			maybeSet := func(current *string, path string, label string) {
 				if *current != "" {
 					log.Info("[fork] CL artefact path preserved from flag", "label", label, "path", *current)
@@ -2165,7 +2167,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	cfg.Snapshot.IdentityLogDir = ctx.String(SnapshotIdentityLogs.Name)
 	cfg.Snapshot.TrustRoots = ctx.String(SnapshotTrustRoots.Name)
 	cfg.Snapshot.SignatureSuites = ctx.String(SnapshotSignatureSuitesFlag.Name)
-	cfg.Snapshot.SwarmAuth = ctx.Bool(SnapshotSwarmAuthFlag.Name)
+	cfg.Snapshot.SwarmAuth = swarmAuthFor(boolFlagOpt(ctx, &SnapshotSwarmAuthFlag), isFork)
 	cfg.Snapshot.QuorumFloor = ctx.Int(SnapshotQuorumFlag.Name)
 	cfg.Snapshot.AdoptionPolicy = ctx.String(SnapshotAdoptionPolicyFlag.Name)
 	cfg.Snapshot.RevalidationPolicy = ctx.String(SnapshotRevalidationPolicyFlag.Name)
@@ -2342,7 +2344,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 				DisableTrackers:          boolFlagOpt(ctx, &TorrentDisableTrackers),
 				EnableDHT:                boolFlagOpt(ctx, &TorrentEnableDHT),
 				DisableTCP:               boolFlagOpt(ctx, &DisableTCP),
-				SwarmAuth:                boolFlagOpt(ctx, &SnapshotSwarmAuthFlag),
+				SwarmAuth:                g.Some(cfg.Snapshot.SwarmAuth),
 				Verify:                   ctx.Bool(DownloaderVerifyFlag.Name),
 				DownloadRateLimit:        MustGetStringFlagDownloaderRateLimit(ctx.String(TorrentDownloadRateFlag.Name)),
 				UploadRateLimit:          MustGetStringFlagDownloaderRateLimit(ctx.String(TorrentUploadRateFlag.Name)),
@@ -2538,6 +2540,12 @@ func MustGetStringFlagDownloaderRateLimit(value string) (_ g.Option[rate.Limit])
 }
 
 // Converts flag value to an Option for packages that abstract over flag handling.
+// swarmAuthFor closes a fork's swarm unless the operator opens it: a fork's
+// own data concerns only its members.
+func swarmAuthFor(flag g.Option[bool], isFork bool) bool {
+	return flag.UnwrapOr(isFork)
+}
+
 func boolFlagOpt(ctx *cli.Command, flag *cli.BoolFlag) g.Option[bool] {
 	if ctx.IsSet(flag.Name) {
 		return g.Some(ctx.Bool(flag.Name))

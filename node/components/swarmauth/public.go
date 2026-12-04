@@ -24,12 +24,8 @@ import (
 	"net"
 	"sync"
 
-	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
 )
-
-// PublicObfuscationPolicy keeps a PublicTCP's handshakes readable.
-var PublicObfuscationPolicy = torrent.HeaderObfuscationPolicy{Preferred: false, RequirePreferred: true}
 
 // PublicTCP is the torrent client's TCP socket on a node that also holds
 // private torrents.

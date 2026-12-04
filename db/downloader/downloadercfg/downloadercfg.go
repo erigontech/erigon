@@ -212,9 +212,14 @@ func applyCfgOpts(torrentConfig *torrent.ClientConfig, opts NewCfgOpts) error {
 		}
 		torrentConfig.DisableTCP = true
 		torrentConfig.DisableUTP = true
+		torrentConfig.HeaderObfuscationPolicy = PlaintextHandshakes
 	}
 	return nil
 }
+
+// PlaintextHandshakes keeps the torrent a connection is for readable, so a
+// node holding private torrents can refuse one before it is served.
+var PlaintextHandshakes = torrent.HeaderObfuscationPolicy{Preferred: false, RequirePreferred: true}
 
 // Typed abstraction to make it easier to get config parameters in. Can't pull flags directly due to
 // import cycles. cmd/util calls us... Move stuff into this struct as the crazy number of arguments
