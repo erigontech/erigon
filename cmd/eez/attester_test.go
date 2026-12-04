@@ -111,15 +111,19 @@ func TestAttesterConfig(t *testing.T) {
 	require.NoError(t, got, "the key is checked against the address when the service starts")
 
 	args := attesterArgs(t, 0o600, "--attester.address", devnetAttesterAddr)
-	path := args[slices.Index(args, "--chain")+1]
+	chain := slices.Index(args, "--chain") + 1
+	path := args[chain]
 	raw, err := os.ReadFile(path)
 	require.NoError(t, err)
 	var genesis map[string]any
 	require.NoError(t, json.Unmarshal(raw, &genesis))
-	genesis["config"].(map[string]any)["rollupX"] = map[string]any{"blockIntervalSeconds": 2, "syncIntervalBlocks": 6}
+	genesis["config"].(map[string]any)["rollupX"] = nil
 	raw, err = json.Marshal(genesis)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(path, raw, 0o644))
+	run(args)
+	require.NoError(t, got, "a null rollupX section is none")
+	args[chain] = "../../eez/networks/chiado-699169-genesis.json"
 	run(args)
 	require.ErrorContains(t, got, "eez-rollupX genesis")
 }

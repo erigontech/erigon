@@ -111,7 +111,8 @@ func attesterConfig(cmd *cli.Command) (*attester.Config, error) {
 			RollupX json.RawMessage `json:"rollupX"`
 		} `json:"config"`
 	}
-	if json.Unmarshal(raw, &rollupX) == nil && rollupX.Config.RollupX != nil {
+	_ = json.Unmarshal(raw, &rollupX) // raw decoded as a genesis above
+	if r := rollupX.Config.RollupX; r != nil && string(r) != "null" {
 		return nil, errors.New("--chain: an eez-rollupX genesis; the attester verifies Rollup0 windows")
 	}
 	l2, err := eez.L2FlagsFromCLI(cmd)
