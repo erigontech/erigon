@@ -1686,7 +1686,6 @@ type chainTipAncestorSentinel struct {
 	cfg      *clparams.BeaconChainConfig
 	serve    func(call int, start, count uint64) []*cltypes.SignedBeaconBlock
 	requests []ancestorRequest
-	serveErr func(start, count uint64) error
 	// onRequest runs once the request is recorded.
 	onRequest func(ctx context.Context)
 }
@@ -1696,11 +1695,6 @@ func (s *chainTipAncestorSentinel) SendPeerRequest(ctx context.Context, req *sen
 	wire := &cltypes.BeaconBlocksByRangeRequest{}
 	require.NoError(s.t, ssz_snappy.DecodeAndReadNoForkDigest(bytes.NewReader(req.Data), wire, clparams.GloasVersion))
 	s.requests = append(s.requests, ancestorRequest{pid: req.Pid, start: wire.StartSlot, count: wire.Count})
-	if s.serveErr != nil {
-		if err := s.serveErr(wire.StartSlot, wire.Count); err != nil {
-			return nil, err
-		}
-	}
 	if s.onRequest != nil {
 		s.onRequest(ctx)
 	}

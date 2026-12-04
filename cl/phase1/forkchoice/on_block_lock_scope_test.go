@@ -215,20 +215,6 @@ func requireSyncedSelectedHead(t *testing.T, store *ForkChoiceStore, wantRoot co
 	require.Equal(t, wantSlot, slot)
 }
 
-func TestValidHeadPayloadKeepsSyncedSelectedHead(t *testing.T) {
-	for _, depth := range []int{1, 2} {
-		t.Run(strconv.Itoa(depth), func(t *testing.T) {
-			store, root, block := selectOptimisticHead(t, depth)
-			store.OnHeadPayloadValidated(root, block.Body.ExecutionPayload.BlockHash)
-			requireSyncedSelectedHead(t, store, root, block.Slot)
-			status, ok := store.GetRecentExecutionPayloadStatusByRoot(root)
-			require.True(t, ok)
-			require.EqualValues(t, execution_client.PayloadStatusValidated, status)
-			require.False(t, store.IsRootOptimistic(root))
-		})
-	}
-}
-
 func TestLateValidParentKeepsSelectedChild(t *testing.T) {
 	store, child, block := selectOptimisticHead(t, 2)
 	parent, ok := store.forkGraph.GetBlock(block.ParentRoot)
@@ -363,6 +349,11 @@ func TestGetHeadRecomputesAndRepublishesAfterPayloadStatusChange(t *testing.T) {
 			}
 			hash := block.Body.ExecutionPayload.BlockHash
 			store.OnHeadPayloadValidated(root, hash)
+			requireSyncedSelectedHead(t, store, root, block.Slot)
+			status, ok := store.GetRecentExecutionPayloadStatusByRoot(root)
+			require.True(t, ok)
+			require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+			require.False(t, store.IsRootOptimistic(root))
 			requireRecomputedHead(root, block.Slot)
 
 			parent, ok := store.GetHeader(block.ParentRoot)

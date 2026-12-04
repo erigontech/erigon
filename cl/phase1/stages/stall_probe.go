@@ -19,23 +19,22 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/common"
 )
 
 func RunStallProbe(ctx context.Context, cfg *Cfg) {
-	var previousSlot uint64
-	var previousHighestSeen uint64
-	havePreviousSample := false
+	previousSlot := cfg.ethClock.GetCurrentSlot()
+	previousHighestSeen := cfg.forkChoice.HighestSeen()
 
 	for {
-		select {
-		case <-ctx.Done():
+		nextSlot := cfg.ethClock.GetSlotTime(previousSlot + 1)
+		if err := common.Sleep(ctx, time.Until(nextSlot)); err != nil {
 			return
-		default:
 		}
 
 		currentSlot := cfg.ethClock.GetCurrentSlot()
 		highestSeen := cfg.forkChoice.HighestSeen()
-		if havePreviousSample && currentSlot != previousSlot && highestSeen == previousHighestSeen && !forkchoice.HeadSlotReady(highestSeen, currentSlot) {
+		if highestSeen == previousHighestSeen && !forkchoice.HeadSlotReady(highestSeen, currentSlot) {
 			count := min(currentSlot-highestSeen, maxChainTipRequestCount)
 			requestCtx, cancel := context.WithDeadline(ctx, cfg.ethClock.GetSlotTime(currentSlot+1))
 			blocks, _, err := cfg.rpc.SendBeaconBlocksByRangeReq(requestCtx, highestSeen+1, count)
@@ -55,14 +54,5 @@ func RunStallProbe(ctx context.Context, cfg *Cfg) {
 
 		previousSlot = currentSlot
 		previousHighestSeen = highestSeen
-		havePreviousSample = true
-
-		timer := time.NewTimer(time.Until(cfg.ethClock.GetSlotTime(currentSlot + 1)))
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
 	}
 }

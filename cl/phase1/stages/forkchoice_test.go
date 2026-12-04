@@ -193,14 +193,8 @@ func newLockOrderFixture(t *testing.T, slot uint64) lockOrderFixture {
 }
 
 func newLockOrderFixtureWithConfig(t *testing.T, slot uint64, engine execution_client.ExecutionEngine, executionHash common.Hash, gloas bool, wrapGraph func(fork_graph.ForkGraph) fork_graph.ForkGraph) lockOrderFixture {
-	return newLockOrderFixtureWithTiming(t, slot, engine, executionHash, gloas, wrapGraph, clparams.MainnetBeaconConfig.SlotsPerEpoch, clparams.MainnetBeaconConfig.SecondsPerSlot)
-}
-
-func newLockOrderFixtureWithTiming(t *testing.T, slot uint64, engine execution_client.ExecutionEngine, executionHash common.Hash, gloas bool, wrapGraph func(fork_graph.ForkGraph) fork_graph.ForkGraph, slotsPerEpoch uint64, secondsPerSlot uint64) lockOrderFixture {
 	t.Helper()
 	beaconCfg := clparams.MainnetBeaconConfig
-	beaconCfg.SlotsPerEpoch = slotsPerEpoch
-	beaconCfg.SecondsPerSlot = secondsPerSlot
 	beaconCfg.GloasForkEpoch = math.MaxUint64
 	if gloas {
 		beaconCfg.AltairForkEpoch = 0

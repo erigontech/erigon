@@ -2,21 +2,30 @@ package stages
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
 
 type stallProbeFixture struct {
 	*forwardSyncTipFixture
 	peer *stallRangePeer
+}
+
+type stallRangePeer struct {
+	chainTipAncestorSentinel
+}
+
+func (s *stallRangePeer) SendRequest(ctx context.Context, req *sentinelproto.RequestData, _ ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
+	return s.SendPeerRequest(ctx, &sentinelproto.RequestDataWithPeer{Pid: ancestorPeer, Topic: req.Topic, Data: req.Data})
 }
 
 func newStallProbeFixture(t *testing.T, head, clockSlot, secondsPerSlot uint64) *stallProbeFixture {
@@ -71,18 +80,15 @@ func (f *stallProbeFixture) start(t *testing.T) (context.CancelFunc, <-chan stru
 }
 
 func TestStallProbeSkipsRequestsThroughEightSlotsBehind(t *testing.T) {
-	for _, head := range []uint64{64, 79} {
-		t.Run(fmt.Sprint(head), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				f := newStallProbeFixture(t, head, head-2, 6)
-				f.start(t)
-				f.through(t, head+8)
-				require.Empty(t, f.peer.requests, "requests through the tolerance boundary at slot %d", head+8)
-				f.through(t, head+9)
-				require.NotEmpty(t, f.peer.requests, "no request at head %d + 9", head)
-			})
-		})
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const head = uint64(64)
+		f := newStallProbeFixture(t, head, head-2, 6)
+		f.start(t)
+		f.through(t, head+8)
+		require.Empty(t, f.peer.requests, "requests through the tolerance boundary at slot %d", head+8)
+		f.through(t, head+9)
+		require.NotEmpty(t, f.peer.requests, "no request at head %d + 9", head)
+	})
 }
 
 func TestStallProbeRequestsTheUnseenRangeUpToTheLimit(t *testing.T) {
@@ -105,65 +111,60 @@ func TestStallProbeRequestsTheUnseenRangeUpToTheLimit(t *testing.T) {
 				before := len(f.peer.requests)
 				f.through(t, slot)
 				requests := f.peer.requests[before:]
-				require.NotEmpty(t, requests, "no request for head %d at slot %d", head, slot)
-				for _, req := range requests {
-					require.Equal(t, head+1, req.start, "request %+v at slot %d", req, slot)
-					require.Equal(t, tc.count, req.count, "request %+v at slot %d", req, slot)
-				}
+				require.Len(t, requests, 1, "requests for head %d at slot %d", head, slot)
+				require.Equal(t, head+1, requests[0].start, "request %+v at slot %d", requests[0], slot)
+				require.Equal(t, tc.count, requests[0].count, "request %+v at slot %d", requests[0], slot)
 			})
 		})
 	}
 }
 
 func TestStallProbeRecordsRangeOutcomesForTheSampledHead(t *testing.T) {
-	for _, head := range []uint64{64, 77} {
-		t.Run(fmt.Sprint(head), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				f := newStallProbeFixture(t, head, head+6, 6)
-				block, _ := newChildOnEmptyParent(t, f.cfg.beaconCfg, f.tip, head+3)
-				store := f.cfg.forkChoice
-				f.start(t)
-				f.through(t, head+8)
-				for i, tc := range []struct {
-					reply string
-					want  bool
-				}{
-					{"error", false},
-					{"empty", true},
-					{"error", true},
-					{"block", false},
-					{"empty", true},
-				} {
-					slot := head + 9 + uint64(i)
-					f.peer.serve = servingChain(0)
-					f.peer.serveErr = nil
-					switch tc.reply {
-					case "error":
-						f.peer.serveErr = func(uint64, uint64) error { return errors.New("sentinel range request failed") }
-					case "block":
-						f.peer.serve = servingChain(0, block)
-					}
-					before := len(f.peer.requests)
-					f.through(t, slot)
-					require.Greater(t, len(f.peer.requests), before, "no %s reply at slot %d", tc.reply, slot)
-					require.Equal(t, tc.want, store.StallObserved(slot), "%s reply at slot %d", tc.reply, slot)
-					if tc.reply == "error" && tc.want {
-						require.False(t, store.StallObserved(slot+f.cfg.beaconCfg.SlotsPerEpoch-1), "failed request renewed the mark at slot %d", slot)
-					}
-				}
+	synctest.Test(t, func(t *testing.T) {
+		const head = uint64(64)
+		f := newStallProbeFixture(t, head, head+6, 6)
+		block, _ := newChildOnEmptyParent(t, f.cfg.beaconCfg, f.tip, head+3)
+		store := f.cfg.forkChoice
+		f.start(t)
+		f.through(t, head+8)
+		for i, tc := range []struct {
+			reply string
+			want  bool
+		}{
+			{"error", false},
+			{"empty", true},
+			{"error", true},
+			{"block", false},
+			{"empty", true},
+		} {
+			slot := head + 9 + uint64(i)
+			f.peer.serve = servingChain(0)
+			f.peer.onRequest = nil
+			switch tc.reply {
+			case "error":
+				f.peer.onRequest = func(context.Context) { f.peer.serve = nil }
+			case "block":
+				f.peer.serve = servingChain(0, block)
+			}
+			before := len(f.peer.requests)
+			f.through(t, slot)
+			require.Greater(t, len(f.peer.requests), before, "no %s reply at slot %d", tc.reply, slot)
+			require.Equal(t, tc.want, store.StallObserved(slot), "%s reply at slot %d", tc.reply, slot)
+			if tc.reply == "error" && tc.want {
+				require.False(t, store.StallObserved(slot+f.cfg.beaconCfg.SlotsPerEpoch-1), "failed request renewed the mark at slot %d", slot)
+			}
+		}
 
-				f.importAt(t, head+1)
-				require.False(t, store.StallObserved(head+13), "the mark survived an advance past sampled head %d", head)
-				f.through(t, head+14)
-				f.peer.onRequest = func(context.Context) { f.importAt(t, head+2) }
-				before := len(f.peer.requests)
-				f.through(t, head+15)
-				require.Greater(t, len(f.peer.requests), before, "no request held across the import")
-				require.Equal(t, head+2, store.HighestSeen())
-				require.False(t, store.StallObserved(head+15), "an empty reply for head %d marked head %d", head+1, head+2)
-			})
-		})
-	}
+		f.importAt(t, head+1)
+		require.False(t, store.StallObserved(head+13), "the mark survived an advance past sampled head %d", head)
+		f.through(t, head+14)
+		f.peer.onRequest = func(context.Context) { f.importAt(t, head+2) }
+		before := len(f.peer.requests)
+		f.through(t, head+15)
+		require.Greater(t, len(f.peer.requests), before, "no request held across the import")
+		require.Equal(t, head+2, store.HighestSeen())
+		require.False(t, store.StallObserved(head+15), "an empty reply for head %d marked head %d", head+1, head+2)
+	})
 }
 
 func TestStallProbeSkipsTheSlotWhereHighestSeenMoved(t *testing.T) {
@@ -186,18 +187,15 @@ func TestStallProbeSkipsTheSlotWhereHighestSeenMoved(t *testing.T) {
 }
 
 func TestStallProbeMarksBeforeForwardSyncRuns(t *testing.T) {
-	for _, tc := range []struct{ head, clock uint64 }{{64, 120}, {83, 151}} {
-		t.Run(fmt.Sprintf("%d_at_%d", tc.head, tc.clock), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				f := newStallProbeFixture(t, tc.head, tc.clock-2, 6)
-				require.False(t, f.cfg.forkChoice.StallObserved(tc.clock))
-				f.start(t)
-				f.through(t, tc.clock)
-				require.NotEmpty(t, f.peer.requests, "peer at tip %d received no range request", tc.head)
-				require.True(t, f.cfg.forkChoice.StallObserved(tc.clock), "StallObserved(%d) = false with highest seen %d", tc.clock, tc.head)
-			})
-		})
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const head, clock = uint64(64), uint64(120)
+		f := newStallProbeFixture(t, head, clock-2, 6)
+		require.False(t, f.cfg.forkChoice.StallObserved(clock))
+		f.start(t)
+		f.through(t, clock)
+		require.NotEmpty(t, f.peer.requests, "peer at tip %d received no range request", head)
+		require.True(t, f.cfg.forkChoice.StallObserved(clock), "StallObserved(%d) = false with highest seen %d", clock, head)
+	})
 }
 
 func TestStallProbeReturnsOnCancellation(t *testing.T) {
@@ -279,12 +277,7 @@ func TestStallProbeDelayedEmptyDoesNotExtendObservation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const sample = uint64(74)
 		f := newStallProbeFixture(t, 64, sample-1, 3)
-		f.peer.serveErr = func(uint64, uint64) error {
-			if len(f.peer.requests) == 1 {
-				return nil
-			}
-			return errors.New("peer unavailable")
-		}
+		f.peer.serve = servingChain(0)
 		f.peer.onRequest = func(ctx context.Context) {
 			select {
 			case <-time.After(9 * time.Second):

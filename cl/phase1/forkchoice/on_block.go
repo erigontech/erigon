@@ -550,11 +550,10 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 		startStateProcess = time.Now().Add(-overlap.transitionDuration)
 	}
 	monitor.ObserveFullBlockProcessingTime(startStateProcess)
-	if status != fork_graph.Success {
-		log.Debug("[OnBlock] AddChainSegment non-success", "status", status.String(), "slot", block.Block.Slot)
-	}
 	if status == fork_graph.Success {
 		f.clearSelectedHead()
+	} else {
+		log.Debug("[OnBlock] AddChainSegment non-success", "status", status.String(), "slot", block.Block.Slot)
 	}
 	// Both newly accepted blocks and blocks the graph validated earlier can advance highestSeen.
 	// A waiter can release f.mu after the arrival-latency check, so compare the slots again
