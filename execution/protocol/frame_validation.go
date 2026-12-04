@@ -54,8 +54,21 @@ type FrameValidation struct {
 	Deadline          uint64
 	Dependencies      []common.Address
 	ProxyDependencies []common.Address
+	Signers           []FrameSignerDependency
 	CreationNonces    []FrameCreationNonce
 	RecentRoots       []RecentRootReference
+}
+
+// FrameSignerDependency records a recovered signer's paid ECRECOVER code read,
+// including reads that reject the signer. CodeAllowed means the raw code is
+// empty or an exact EIP-7702 delegation designator.
+// Canonical means the digest equals TXPARAM(0x08); Paymaster means the recovery
+// occurred in the separate payment frame.
+type FrameSignerDependency struct {
+	Address     common.Address
+	CodeAllowed bool
+	Canonical   bool
+	Paymaster   bool
 }
 
 // FrameCreationNonce bounds the creator nonce that preserves validation. CREATE
@@ -85,6 +98,7 @@ type frameValidationTracer struct {
 	dependencies map[common.Address]struct{}
 	codeKinds    map[accounts.CodeHash]validationCodeKind
 	creations    map[common.Address]frameCreationTrace
+	recoveryHash common.Hash
 }
 
 type frameCreationTrace struct {
@@ -408,7 +422,26 @@ func (v *frameValidationTracer) afterFrame() error {
 }
 
 func (v *frameValidationTracer) onAccountRead(addr accounts.Address) {
-	v.dependencies[addr.Value()] = struct{}{}
+	// SETCODEFROM also emits this hook, but any attempt rejects the prefix.
+	// Only ECRECOVER reads can contribute to a successful validation result.
+	ctx := v.evm.FrameContext
+	if addr.Value() == ctx.Transaction.SenderAddress {
+		return
+	}
+	code, err := v.evm.TransactionState().GetCode(addr)
+	if err != nil {
+		v.fail(err)
+		return
+	}
+	dependency := FrameSignerDependency{
+		Address:     addr.Value(),
+		CodeAllowed: types.EcrecoverCodeAllowed(code),
+		Canonical:   v.recoveryHash == ctx.SigningHash(),
+		Paymaster:   v.Paymaster,
+	}
+	if !slices.Contains(v.Signers, dependency) {
+		v.Signers = append(v.Signers, dependency)
+	}
 }
 
 func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, rData []byte, depth int, opErr error) {
@@ -492,6 +525,8 @@ func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, co
 }
 
 func (v *frameValidationTracer) onEnter(depth int, typ byte, from, to accounts.Address, precompile bool, input []byte, gas mdgas.MdGas, value uint256.Int, code []byte) {
+	v.recoveryHash = common.Hash{}
+	copy(v.recoveryHash[:], input)
 	ctx := v.evm.FrameContext
 	if typ == byte(vm.CREATE) || typ == byte(vm.CREATE2) {
 		if ctx.Index != v.deploymentFrame || to.Value() != ctx.Transaction.SenderAddress {
