@@ -98,6 +98,9 @@ func (cc *ExecutionClientDirect) NewPayload(
 			if misc.IsBlobHashError(err) {
 				return PayloadStatusInvalidated, err
 			}
+			if purgeErr := cc.chainRW.PurgeBadBlock(ctx, payload.BlockHash, payload.BlockNumber); purgeErr != nil {
+				return PayloadStatusNone, purgeErr
+			}
 			latestValidHash, lookupErr := cc.chainRW.KnownValidHash(ctx, payload.ParentHash)
 			if lookupErr != nil {
 				return PayloadStatusNone, lookupErr

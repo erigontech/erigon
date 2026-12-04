@@ -52,6 +52,14 @@ type BadHeaderEntry struct {
 	LastValidAncestor  common.Hash
 	ValidationErr      string
 	hasLatestValidHash bool
+	parentHash         common.Hash
+}
+
+func (entry BadHeaderEntry) latestValidHash() *common.Hash {
+	if entry.hasLatestValidHash {
+		return new(entry.LastValidAncestor)
+	}
+	return nil
 }
 
 // EngineBlockDownloader is responsible to download blocks in reverse, and then insert them in the database.
@@ -100,25 +108,38 @@ func NewEngineBlockDownloader(
 }
 
 func (e *EngineBlockDownloader) ReportBadHeader(badHeader common.Hash, latestValidHash *common.Hash, validationErr string) *common.Hash {
+	return e.ReportBadHeaderWithParent(badHeader, common.Hash{}, latestValidHash, validationErr)
+}
+
+// ReportBadHeaderWithParent keeps the parent hash so forkchoice can check the parent's validity
+// after the rejected header is removed. If a later report omits the parent or latest valid hash,
+// the cache keeps the value it already has for that field.
+func (e *EngineBlockDownloader) ReportBadHeaderWithParent(badHeader, parent common.Hash, latestValidHash *common.Hash, validationErr string) *common.Hash {
 	e.lock.Lock()
 	defer e.lock.Unlock()
-	if latestValidHash == nil {
-		_, latestValidHash, _ = e.IsBadHeader(badHeader)
+	entry, _ := e.badHeaders.Peek(badHeader)
+	entry.ValidationErr = validationErr
+	if parent != (common.Hash{}) {
+		entry.parentHash = parent
 	}
-	e.badHeaders.Add(badHeader, BadHeaderEntry{
-		LastValidAncestor:  common.Deref(latestValidHash),
-		ValidationErr:      validationErr,
-		hasLatestValidHash: latestValidHash != nil,
-	})
+	if latestValidHash != nil {
+		entry.LastValidAncestor = *latestValidHash
+		entry.hasLatestValidHash = true
+	} else {
+		latestValidHash = entry.latestValidHash()
+	}
+	e.badHeaders.Add(badHeader, entry)
 	return latestValidHash
 }
 
 func (e *EngineBlockDownloader) IsBadHeader(h common.Hash) (bad bool, latestValidHash *common.Hash, validationErr string) {
 	entry, ok := e.badHeaders.Get(h)
-	if entry.hasLatestValidHash {
-		return true, new(entry.LastValidAncestor), entry.ValidationErr
-	}
-	return ok, nil, entry.ValidationErr
+	return ok, entry.latestValidHash(), entry.ValidationErr
+}
+
+func (e *EngineBlockDownloader) BadHeaderParent(h common.Hash) common.Hash {
+	entry, _ := e.badHeaders.Peek(h)
+	return entry.parentHash
 }
 
 func (e *EngineBlockDownloader) Status() Status {

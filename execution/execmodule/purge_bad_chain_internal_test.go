@@ -56,7 +56,7 @@ func TestPurgeBadChainDeletesTheWholeBlock(t *testing.T) {
 	require.NoError(t, err)
 	require.NotZero(t, txs)
 
-	require.NoError(t, e.purgeBadChain(ctx, tx, validHash, bad.Hash()))
+	require.NoError(t, e.purgeBadChain(ctx, tx, validHash, bad.Hash(), bad.NumberU64()))
 
 	require.Nil(t, rawdb.ReadHeader(tx, bad.Hash(), bad.NumberU64()))
 	_, ok, err := rawdb.ReadBodyOnlyTxnByKey(tx, key)

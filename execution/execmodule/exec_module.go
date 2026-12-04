@@ -732,31 +732,16 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 		validationStatus = ExecutionStatusMissingSegment
 	}
 	isInvalidChain := status == engine_types.InvalidStatus || status == engine_types.InvalidBlockHashStatus || validationError != nil
-	// Only open a second tx when we actually need to write (bad-chain purge).
-	// On the valid-chain path (the common case at tip) opening + empty-committing
-	// a second RwTx just produces no-op commits with openTxs>=2, pinning freelist
-	// pages against concurrent readers.
 	if isInvalidChain {
-		purgeTx, err := e.db.BeginTemporalRwNosync(ctx)
-		if err != nil {
-			return ValidationResult{}, err
-		}
-		defer purgeTx.Rollback()
-		if (lvh != common.Hash{}) && lvh != blockHash {
-			if err := e.purgeBadChain(ctx, purgeTx, lvh, blockHash); err != nil {
+		// Open a write transaction only for a segment we need to purge. Even an empty
+		// MDBX commit can delay reuse of freed pages while read transactions are open.
+		if lvh != (common.Hash{}) && lvh != blockHash {
+			if err := e.purgeBadChainFromStorage(ctx, roTx, lvh, blockHash, blockNumber); err != nil {
 				return ValidationResult{}, err
-			}
-			if e.currentContext != nil && e.currentContext.BlockOverlay() != nil {
-				if err := e.purgeBadChain(ctx, e.currentContext.BlockOverlay(), lvh, blockHash); err != nil {
-					return ValidationResult{}, err
-				}
 			}
 		}
 		e.logger.Warn("ethereumExecutionModule.ValidateChain: chain is invalid", "hash", blockHash)
 		validationStatus = ExecutionStatusBadBlock
-		if err := purgeTx.Commit(); err != nil {
-			return ValidationResult{}, err
-		}
 	}
 	if !e.nextForkActivated && validationStatus == ExecutionStatusSuccess && e.config.IsAmsterdam(header.Time) {
 		e.nextForkActivated = true
@@ -959,37 +944,54 @@ func (e *ExecModule) viewCommittedBlock(ctx context.Context, blockHash common.Ha
 	}, nil
 }
 
-func (e *ExecModule) purgeBadChain(ctx context.Context, tx kv.RwTx, latestValidHash, headHash common.Hash) error {
-	tip, err := e.blockReader.HeaderNumber(ctx, tx, headHash)
-	if err != nil {
+func (e *ExecModule) PurgeBadBlock(ctx context.Context, hash common.Hash, number uint64) error {
+	// Most early rejections have no stored block. A miss can return while execution is busy.
+	header, err := e.GetHeader(ctx, &hash, &number)
+	if err != nil || header == nil {
 		return err
 	}
-	if tip == nil {
-		// Block is not in tx — nothing to purge.
-		return nil
+	if err := e.semaphore.Acquire(ctx, 1); err != nil {
+		return err
 	}
+	defer e.semaphore.Release(1)
+	return e.db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		return e.purgeBadChainFromStorage(ctx, tx, header.ParentHash, hash, number)
+	})
+}
 
-	dbHeadHash := rawdb.ReadHeadBlockHash(tx)
+// Callers hold the execution semaphore to keep the insertion overlay in place through both purges.
+func (e *ExecModule) purgeBadChainFromStorage(ctx context.Context, baseTx kv.TemporalTx, ancestor, hash common.Hash, number uint64) error {
+	// Commit the disk purge first so a failed commit leaves the block visible for a retry.
+	if err := e.db.UpdateNosync(ctx, func(tx kv.RwTx) error {
+		return e.purgeBadChain(ctx, tx, ancestor, hash, number)
+	}); err != nil {
+		return err
+	}
+	if e.currentContext != nil && e.currentContext.BlockOverlay() != nil {
+		// The overlay may rely on disk for parent headers and the transaction ID range in each body.
+		// Use the pre-purge snapshot for those reads, then restore the overlay's backing transaction
+		// before the caller closes baseTx.
+		overlay := e.currentContext.BlockOverlay()
+		defer overlay.UpdateTxn(overlay.UnderlyingTx())
+		overlay.UpdateTxn(baseTx)
+		return e.purgeBadChain(ctx, overlay, ancestor, hash, number)
+	}
+	return nil
+}
 
-	currentHash := headHash
-	currentNumber := *tip
-	for currentHash != latestValidHash {
-		currentHeader, err := e.getHeader(ctx, tx, currentHash, currentNumber)
-		if err != nil {
+func (e *ExecModule) purgeBadChain(ctx context.Context, tx kv.RwTx, ancestor, hash common.Hash, number uint64) error {
+	// Preserve the database head so forkchoice can reconnect to the canonical chain.
+	dbHead := rawdb.ReadHeadBlockHash(tx)
+	for hash != ancestor && hash != dbHead {
+		header, err := e.getHeader(ctx, tx, hash, number)
+		if err != nil || header == nil {
 			return err
 		}
-
-		// TODO: find a better way to handle this
-		if currentHash == dbHeadHash {
-			// We can't delete the head block stored in the database as that is our canonical reconnection point.
-			return nil
-		}
-
-		if err := rawdb.DeleteBadBlock(tx, currentHash, currentNumber); err != nil {
+		if err := rawdb.DeleteBadBlock(tx, hash, number); err != nil {
 			return err
 		}
-		currentHash = currentHeader.ParentHash
-		currentNumber--
+		hash = header.ParentHash
+		number--
 	}
 	return nil
 }
