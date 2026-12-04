@@ -43,6 +43,31 @@ func (evm *EVM) precompile(addr accounts.Address) (PrecompiledContract, bool) {
 	return p, ok
 }
 
+func (evm *EVM) isProtocolVerifier(addr accounts.Address) bool {
+	return evm.chainRules.IsBogota && types.FrameVerifierGas(addr.Value()) != 0
+}
+
+func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
+	if !evm.chainRules.IsBogota {
+		return evm.intraBlockState.ResolveCode(addr, evm.chainRules.IsPrague)
+	}
+	if evm.isProtocolVerifier(addr) {
+		return accounts.EmptyCode, nil
+	}
+	code, err := evm.intraBlockState.ResolveCode(addr, false)
+	if err != nil {
+		return accounts.Code{}, err
+	}
+	target, delegated := types.ParseDelegation(code.Bytes)
+	if !delegated {
+		return code, nil
+	}
+	if evm.isProtocolVerifier(target) {
+		return accounts.EmptyCode, nil
+	}
+	return evm.intraBlockState.ResolveCode(target, false)
+}
+
 // runPrecompile puts the identity output into the buffer a RETURN of the callee frame would use.
 func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	if _, identity := p.(*dataCopy); !identity || len(input) == 0 {
@@ -110,7 +135,8 @@ type EVM struct {
 	// replaced wholesale by SetPrecompiles for state-override RPC calls.
 	precompiles PrecompiledContracts
 
-	readOnly   bool   // Whether to throw on stateful modifications
+	readOnly   bool // Whether to throw on stateful modifications
+	pure       bool
 	returnData []byte // Last CALL's return data for subsequent reuse
 
 	spareFrame *CallContext // a finished nested frame's context, see putCallContext
@@ -289,7 +315,7 @@ func (evm *EVM) Call(caller accounts.Address, addr accounts.Address, input []byt
 	p, isPrecompile := evm.precompile(addr)
 	var code accounts.Code
 	if !isPrecompile {
-		code, err = evm.intraBlockState.ResolveCode(addr, evm.chainRules.IsPrague)
+		code, err = evm.resolveCallCode(addr)
 		if err != nil {
 			gasTracing = false
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
@@ -325,6 +351,9 @@ func (evm *EVM) Call(caller accounts.Address, addr accounts.Address, input []byt
 		}
 	}
 
+	if evm.isProtocolVerifier(addr) {
+		return nil, mdgas.MdGas{State: gas.State}, gasUsed, ErrProtocolVerifierCall
+	}
 	snapshot = evm.intraBlockState.PushSnapshot()
 	snapshotTaken = true
 
@@ -407,7 +436,7 @@ func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input [
 	p, isPrecompile := evm.precompile(addr)
 	var code accounts.Code
 	if !isPrecompile {
-		code, err = evm.intraBlockState.ResolveCode(addr, evm.chainRules.IsPrague)
+		code, err = evm.resolveCallCode(addr)
 		if err != nil {
 			gasTracing = false
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
@@ -434,6 +463,9 @@ func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input [
 		}
 	}
 
+	if evm.isProtocolVerifier(addr) {
+		return nil, mdgas.MdGas{State: gas.State}, gasUsed, ErrProtocolVerifierCall
+	}
 	snapshot := evm.intraBlockState.PushSnapshot()
 	defer evm.intraBlockState.PopSnapshot(snapshot)
 
@@ -475,7 +507,7 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 	p, isPrecompile := evm.precompile(addr)
 	var code accounts.Code
 	if !isPrecompile {
-		code, err = evm.intraBlockState.ResolveCode(addr, evm.chainRules.IsPrague)
+		code, err = evm.resolveCallCode(addr)
 		if err != nil {
 			gasTracing = false
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
@@ -493,6 +525,9 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 		return nil, gasRemaining, mdgas.MdGasUsage{}, ErrDepth
 	}
 
+	if evm.isProtocolVerifier(addr) {
+		return nil, mdgas.MdGas{State: gas.State}, gasUsed, ErrProtocolVerifierCall
+	}
 	snapshot := evm.intraBlockState.PushSnapshot()
 	defer evm.intraBlockState.PopSnapshot(snapshot)
 
@@ -533,7 +568,7 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 	p, isPrecompile := evm.precompile(addr)
 	var code accounts.Code
 	if !isPrecompile {
-		code, err = evm.intraBlockState.ResolveCode(addr, evm.chainRules.IsPrague)
+		code, err = evm.resolveCallCode(addr)
 		if err != nil {
 			gasTracing = false
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
@@ -551,6 +586,9 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 		return nil, gasRemaining, mdgas.MdGasUsage{}, ErrDepth
 	}
 
+	if evm.isProtocolVerifier(addr) {
+		return nil, mdgas.MdGas{State: gas.State}, gasUsed, ErrProtocolVerifierCall
+	}
 	snapshot := evm.intraBlockState.PushSnapshot()
 	defer evm.intraBlockState.PopSnapshot(snapshot)
 

@@ -545,7 +545,7 @@ func (evm *EVM) Run(contract Contract, gas mdgas.MdGas, input []byte, readOnly b
 	tracer := evm.config.Tracer
 	debug := tracer != nil && (tracer.HasOpcodeHook() || tracer.HasGasChangeHook() || tracer.HasFaultHook())
 	trace := dbg.TraceInstructions && evm.intraBlockState.Trace()
-	if debug || trace || dbg.TraceDynamicGas {
+	if debug || trace || dbg.TraceDynamicGas || evm.pure {
 		return evm.runTraced(contract, gas, input, readOnly, debug, trace)
 	}
 	return evm.run(contract, gas, input, readOnly, false, false)

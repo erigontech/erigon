@@ -112,7 +112,7 @@ func FrameValidationSlot(headSlot *uint64) uint64 {
 }
 
 // ValidateFrameTransactionPrefix checks public-pool structure and gas budgets
-// without verifying signatures or accessing state. Root hashes are derived
+// without verifying proofs or accessing state. Root hashes are derived
 // separately to keep repeated prechecks cheap.
 func ValidateFrameTransactionPrefix(tx *types.FrameTransaction) error {
 	_, err := parseFrameValidationPrefix(tx)
@@ -130,7 +130,7 @@ func ValidateFrameTransaction(evm *vm.EVM, tx *types.FrameTransaction) (*FrameVa
 	if err != nil {
 		return nil, err
 	}
-	if tx.Frames[0].IsExpiryVerifier() && prefix.deadline < evm.Context.Time {
+	if prefix.deadline < evm.Context.Time && tx.ExpiryFrame() != nil {
 		return nil, errors.New("expired frame transaction")
 	}
 	validation := &frameValidationTracer{
@@ -188,7 +188,11 @@ func parseFrameValidationPrefix(tx *types.FrameTransaction) (framePrefix, error)
 	}
 	prefix := framePrefix{deploymentFrame: -1, recentRootFrame: -1}
 	i := 0
-	if f := &tx.Frames[0]; f.IsExpiryVerifier() {
+	for i < len(tx.Frames) && tx.Frames[i].Mode == types.FrameProof {
+		i++
+	}
+	if i < len(tx.Frames) && tx.Frames[i].IsExpiryVerifier() {
+		f := &tx.Frames[i]
 		if len(f.Data) != 8 || f.Flags != 0 || f.Limits.State != 0 {
 			return framePrefix{}, errFrameValidationPrefix
 		}
@@ -229,15 +233,9 @@ func parseFrameValidationPrefix(tx *types.FrameTransaction) (framePrefix, error)
 	}
 	prefix.paymentFrame = i
 	var execution, state uint64
-	for _, sig := range tx.Signatures {
-		execution += sig.VerificationGas()
-		if execution > maxFrameValidationExecutionGas {
-			return framePrefix{}, errors.New("frame signature validation exceeds gas limit")
-		}
-	}
 	for j, frame := range tx.Frames {
 		if j > prefix.paymentFrame {
-			if frame.Mode == types.FrameVerify {
+			if frame.Mode == types.FrameVerify || frame.Mode == types.FrameProof {
 				return framePrefix{}, errFrameValidationPrefix
 			}
 			continue
@@ -281,7 +279,7 @@ func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) 
 		return
 	}
 	if delegated, ok := types.ParseDelegation(code.Bytes); ok {
-		if !top || !sender {
+		if !top || !sender || ctx.Transaction.Frames[ctx.Index].Mode == types.FrameProof {
 			v.fail(errors.New("delegated validation target"))
 			return
 		}
@@ -295,7 +293,7 @@ func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) 
 		if _, nested := types.ParseDelegation(code.Bytes); nested {
 			return
 		}
-	} else if top && sender {
+	} else if top && sender && ctx.Transaction.Frames[ctx.Index].Mode != types.FrameProof {
 		return
 	}
 	if code.IsEmpty() {
@@ -351,6 +349,9 @@ func (v *frameValidationTracer) beforeFrame() error {
 	ctx := v.evm.FrameContext
 	f := &ctx.Transaction.Frames[ctx.Index]
 	target := accounts.InternAddress(f.ResolvedTarget(ctx.Transaction.SenderAddress))
+	if f.Mode == types.FrameProof && types.FrameVerifierGas(target.Value()) != 0 {
+		return nil
+	}
 	if ctx.Index == v.recentRootFrame {
 		code, err := v.evm.TransactionState().GetCode(target)
 		if err != nil {
@@ -427,7 +428,7 @@ func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, co
 		banned = !inRecentRootVerifier
 	case vm.TIMESTAMP:
 		frame := &ctx.Transaction.Frames[ctx.Index]
-		banned = ctx.Index != 0 || !frame.IsExpiryVerifier() || scope.Address().Value() != types.FrameExpiryVerifier || !bytes.Equal(scope.Code(), frameExpiryCode)
+		banned = !frame.IsExpiryVerifier() || scope.Address().Value() != types.FrameExpiryVerifier || !bytes.Equal(scope.Code(), frameExpiryCode)
 	case vm.GAS:
 		code := scope.Code()
 		banned = pc+1 >= uint64(len(code))

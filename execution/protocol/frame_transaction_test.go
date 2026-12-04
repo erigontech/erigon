@@ -59,15 +59,15 @@ func TestFrameTransactionDefaultTransfer(t *testing.T) {
 		NonceKeys: nil,
 		ChainID:   *cfg.ChainID, SenderAddress: sender,
 		Frames: []types.Frame{
+			(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(sender[:])}).ProofFrame(make([]byte, 65), 3100),
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 100}},
 			{Mode: types.FrameSender, Target: &recipient, Limits: mdgas.MdGas{Execution: 10_000}, Value: *uint256.NewInt(123)},
 		},
-		Signatures: []types.FrameSignature{{Scheme: types.FrameSignatureSecp256k1, Signature: make([]byte, 65)}},
 	}
 	hash := tx.SigningHash(nil)
 	sig, err := crypto.Sign(hash[:], key)
 	require.NoError(t, err)
-	tx.Signatures[0].Signature = append([]byte{sig[64]}, sig[:64]...)
+	copy(tx.Frames[0].Data[64:], append([]byte{sig[64]}, sig[:64]...))
 	msg, err := tx.AsMessage(types.Signer{}, nil, evm.ChainRules())
 	require.NoError(t, err)
 	gp := NewGasPool(30_000_000, 0)
@@ -81,6 +81,7 @@ func TestFrameTransactionDefaultTransfer(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), nonce)
 	require.Equal(t, uint64(0), result.BlockStateGasUsed)
+	require.False(t, ibs.AccessedAddr(accounts.InternAddress(types.FrameSecp256k1Verifier)), "native proofs read no account state")
 }
 
 func frameTestEnv(t testing.TB) (*vm.EVM, *types.FrameTransaction) {
@@ -100,6 +101,116 @@ func applyFrameTest(t testing.TB, evm *vm.EVM, tx *types.FrameTransaction) (*evm
 	msg, err := tx.AsMessage(types.Signer{}, &evm.Context.BaseFee, evm.ChainRules())
 	require.NoError(t, err)
 	return ApplyMessage(evm, msg, NewGasPool(30_000_000, 10_000_000), true, false, nil)
+}
+
+func TestContractProof(t *testing.T) {
+	verifier := common.HexToAddress("0x4545")
+	key := common.HexToHash("0x1234")
+	for _, tc := range []struct {
+		name    string
+		message common.Hash
+	}{
+		{"signing hash", common.Hash{}},
+		{"explicit message", common.HexToHash("0x4567")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			proof := (types.FrameClaim{Verifier: verifier, Key: key, Message: tc.message}).ProofFrame([]byte{0xaa}, 15_000)
+			tx.Frames = []types.Frame{proof, {Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 12_000}}}
+			wantMessage := tc.message
+			if wantMessage == (common.Hash{}) {
+				wantMessage = tx.SigningHash(nil)
+			}
+			// The verifier accepts only this claim and witness. Its return bytes do not affect validity.
+			verifierCode := program.New().Op(vm.CALLDATASIZE).AssertEq(65).
+				Push0().Op(vm.CALLDATALOAD).Push(key).Op(vm.EQ).AssertEq(1).
+				Push(32).Op(vm.CALLDATALOAD).Push(wantMessage).Op(vm.EQ).AssertEq(1).
+				Push(64).Op(vm.CALLDATALOAD).Push(248).Op(vm.SHR).AssertEq(0xaa).
+				StaticCall(uint256.NewInt(500), common.HexToAddress("0x04"), 0, 0, 0, 0).AssertEq(1).Return(0, 32).Bytes()
+			state := evm.TransactionState()
+			require.NoError(t, state.SetCode(accounts.InternAddress(verifier), verifierCode, tracing.CodeChangeUnspecified))
+			authorize := program.New().Push(wantMessage).Push(key).Push(verifier).Op(vm.HASCLAIM).AssertEq(1).
+				Push0().Push(key).Push(verifier).Op(vm.HASCLAIM).AssertEq(0).
+				Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes()
+			require.NoError(t, state.SetCode(accounts.InternAddress(tx.SenderAddress), authorize, tracing.CodeChangeUnspecified))
+			validation, err := ValidateFrameTransaction(evm, tx)
+			require.NoError(t, err)
+			require.Contains(t, validation.Dependencies, verifier)
+			result, err := applyFrameTest(t, evm, tx)
+			require.NoError(t, err)
+			require.NoError(t, result.Err)
+			require.EqualValues(t, types.ReceiptStatusSuccessful, result.FrameReceipts[0].Status)
+			require.Equal(t, proof.Limits, result.FrameReceipts[0].GasUsed)
+			require.False(t, state.AddressInAccessList(accounts.InternAddress(verifier)))
+			require.True(t, state.AccessedAddr(accounts.InternAddress(verifier)))
+			require.True(t, state.AccessedAddr(accounts.InternAddress(common.HexToAddress("0x04"))))
+		})
+	}
+}
+
+func TestProofRestrictions(t *testing.T) {
+	contract := common.HexToAddress("0x4545")
+	for _, tc := range []struct {
+		name   string
+		target common.Address
+		code   []byte
+		gas    uint64
+	}{
+		{"missing verifier", contract, nil, 10_000},
+		{"precompile", common.HexToAddress("0x04"), nil, 10_000},
+		{"delegation", contract, types.AddressToDelegation(accounts.InternAddress(types.FrameP256Verifier)), 10_000},
+		{"cold entry even for sender", common.HexToAddress("0x1000"), []byte{byte(vm.STOP)}, params.ColdAccountAccessCostEIP8038 - 1},
+		{"revert", contract, program.New().Push0().Push0().Op(vm.REVERT).Bytes(), 10_000},
+		{"read storage", contract, program.New().Push0().Op(vm.SLOAD).Bytes(), 10_000},
+		{"caller", contract, []byte{byte(vm.CALLER)}, 10_000},
+		{"transaction parameter", contract, program.New().Push0().Op(vm.TXPARAM).Bytes(), 10_000},
+		{"stateful ecrecover", contract, program.New().StaticCall(nil, 1, 0, 0, 0, 0).Bytes(), 10_000},
+		{"static call to contract", contract, program.New().StaticCall(nil, contract, 0, 0, 0, 0).Bytes(), 10_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			if tc.code != nil {
+				require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tc.target), tc.code, tracing.CodeChangeUnspecified))
+			}
+			tx.Frames = []types.Frame{(types.FrameClaim{Verifier: tc.target, Key: common.Hash{1}}).ProofFrame(nil, tc.gas)}
+			_, err := applyFrameTest(t, evm, tx)
+			require.ErrorContains(t, err, "verification frame 0 failed")
+		})
+	}
+}
+
+func TestProtocolVerifierCalls(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	ibs := evm.TransactionState()
+	from := accounts.InternAddress(tx.SenderAddress)
+	reserved := accounts.InternAddress(types.FrameSecp256k1Verifier)
+	delegating := accounts.InternAddress(common.HexToAddress("0xabcd"))
+	// Ordinary calls must ignore any code at the reserved address.
+	require.NoError(t, ibs.SetCode(reserved, program.New().Push(42).Push0().Op(vm.MSTORE).Return(0, 32).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ibs.SetCode(delegating, types.AddressToDelegation(reserved), tracing.CodeChangeUnspecified))
+	gas := mdgas.MdGas{Execution: 8000}
+	_, left, _, err := evm.Call(from, reserved, nil, gas, uint256.Int{1}, false)
+	require.ErrorIs(t, err, vm.ErrProtocolVerifierCall)
+	require.Zero(t, left.Execution)
+	balance, err := ibs.GetBalance(reserved)
+	require.NoError(t, err)
+	require.True(t, balance.IsZero())
+	ret, left, _, err := evm.StaticCall(from, delegating, nil, gas)
+	require.NoError(t, err)
+	require.Empty(t, ret)
+	require.Equal(t, gas, left)
+}
+
+func TestProofDataIsPrivate(t *testing.T) {
+	for _, op := range []vm.OpCode{vm.FRAMEDATALOAD, vm.FRAMEDATACOPY} {
+		t.Run(op.String(), func(t *testing.T) {
+			code := program.New().Push0().Push0().Push0().Push0().Op(op).Bytes()
+			evm, tx := introspectionEnv(t, code)
+			tx.Frames[0] = (types.FrameClaim{Verifier: common.Address{1}, Key: common.Hash{1}}).ProofFrame([]byte{1}, 5000)
+			_, _, err := evm.ExecuteTransactionFrame()
+			require.ErrorIs(t, err, vm.ErrFrameParameter)
+		})
+	}
 }
 
 func TestFrameTransactionRequiredFeeOverflow(t *testing.T) {

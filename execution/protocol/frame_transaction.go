@@ -186,9 +186,9 @@ func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refun
 			ctx.Receipts[i].Logs = st.state.LogsSince(logStart)
 		} else {
 			lastErr = frameErr
-			// A failed VERIFY rejects the transaction. Other failures affect the
+			// A failed VERIFY or PROOF rejects the transaction. Other failures affect the
 			// receipts and the rollback boundary without invalidating the transaction.
-			if frame.Mode == types.FrameVerify {
+			if frame.Mode == types.FrameVerify || frame.Mode == types.FrameProof {
 				return nil, fmt.Errorf("verification frame %d failed: %w", i, frameErr)
 			}
 		}

@@ -29,19 +29,21 @@ import (
 // journaled approvals and state-gas charges to the chosen snapshot. Execution gas
 // remains charged.
 type FrameContext struct {
-	Transaction    *types.FrameTransaction
-	Receipts       []types.FrameReceipt
-	Index          int
-	Payer          accounts.Address
-	SenderApproved bool
-	MaxCost        uint256.Int
-	LegacyNonce    uint64 // Sender's account nonce before any frame executes, for TXPARAM.
-	journal        *journal
-	undo           journalExtra
-	storageOwners  map[frameStorageSlot]uint8 // Charging frame index plus one; zero means no outstanding charge.
-	journalStart   int
-	logStart       int
-	trace          *TransactionTrace
+	Transaction         *types.FrameTransaction
+	Receipts            []types.FrameReceipt
+	Index               int
+	Payer               accounts.Address
+	SenderApproved      bool
+	MaxCost             uint256.Int
+	LegacyNonce         uint64 // Sender's account nonce before any frame executes, for TXPARAM.
+	journal             *journal
+	undo                journalExtra
+	nativeProofsChecked bool
+	claims              map[types.FrameClaim]struct{}
+	storageOwners       map[frameStorageSlot]uint8 // Charging frame index plus one; zero means no outstanding charge.
+	journalStart        int
+	logStart            int
+	trace               *TransactionTrace
 
 	// Transaction data is fixed during execution, so hash caches survive frame reverts.
 	signingHash      common.Hash
@@ -69,6 +71,30 @@ func (ctx *FrameContext) SigningHash() common.Hash {
 		ctx.signingHashSet = true
 	}
 	return ctx.signingHash
+}
+
+func (ctx *FrameContext) CheckNativeProofs() error {
+	if !ctx.nativeProofsChecked {
+		if err := ctx.Transaction.Validate(); err != nil {
+			return err
+		}
+		ctx.nativeProofsChecked = true
+	}
+	return nil
+}
+
+// RecordClaim publishes a successful proof. A failed proof rejects the whole
+// transaction, so the claim set needs no rollback journal.
+func (ctx *FrameContext) RecordClaim(claim types.FrameClaim) {
+	if ctx.claims == nil {
+		ctx.claims = make(map[types.FrameClaim]struct{})
+	}
+	ctx.claims[claim] = struct{}{}
+}
+
+func (ctx *FrameContext) HasClaim(claim types.FrameClaim) bool {
+	_, ok := ctx.claims[claim]
+	return ok
 }
 
 func (ctx *FrameContext) NonceKeysHash() common.Hash {
