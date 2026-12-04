@@ -56,10 +56,10 @@ func TestFrameIntrospection(t *testing.T) {
 		"wide verifier":   {word(program.New().Push(2).Push(1).Push(common.HexToHash("0x010000000000000000000000000000000000002000")).Op(vm.HASCLAIM)), uint256.Int{}},
 		"zero message":    {word(program.New().Push0().Push(1).Push(0x2000).Op(vm.HASCLAIM)), uint256.Int{}},
 		"state pool":      {word(program.New().Push(11).Op(txparam)), *uint256.NewInt(888)},
-		"legacy nonce":    {word(program.New().Push(13).Op(txparam)), uint256.Int{}},
-		"nonce key count": {word(program.New().Push(14).Op(txparam)), *uint256.NewInt(2)},
-		"nonce keys hash": {word(program.New().Push(15).Op(txparam)), *new(uint256.Int).SetBytes(crypto.Keccak256(common.FromHex("000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002")))},
-		"first nonce key": {word(program.New().Push(16).Op(txparam)), *uint256.NewInt(1)},
+		"legacy nonce":    {word(program.New().Push(12).Op(txparam)), uint256.Int{}},
+		"nonce key count": {word(program.New().Push(13).Op(txparam)), *uint256.NewInt(2)},
+		"nonce keys hash": {word(program.New().Push(14).Op(txparam)), *new(uint256.Int).SetBytes(crypto.Keccak256(common.FromHex("000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002")))},
+		"first nonce key": {word(program.New().Push(15).Op(txparam)), *uint256.NewInt(1)},
 		"target":          {word(program.New().Push(0).Push(0).Op(frameparam)), *uint256.NewInt(0x1000)},
 		"execution limit": {word(program.New().Push(1).Push(0).Op(frameparam)), *uint256.NewInt(55)},
 		"mode":            {word(program.New().Push(2).Push(0).Op(frameparam)), *uint256.NewInt(2)},
@@ -91,13 +91,13 @@ func TestFrameIntrospection(t *testing.T) {
 		require.Equal(t, want[:], got)
 	})
 	t.Run("empty nonce keys", func(t *testing.T) {
-		evm, tx := introspectionEnv(t, word(program.New().Push(16).Op(txparam)))
+		evm, tx := introspectionEnv(t, word(program.New().Push(15).Op(txparam)))
 		tx.NonceKeys = nil
 		got, _, err := evm.ExecuteTransactionFrame()
 		require.NoError(t, err)
 		require.Equal(t, make([]byte, 32), got)
 	})
-	for _, selector := range []int{5, 6, 12} {
+	for _, selector := range []int{5, 6, 16} {
 		t.Run(fmt.Sprintf("undefined selector %d", selector), func(t *testing.T) {
 			evm, _ := introspectionEnv(t, word(program.New().Push(selector).Op(txparam)))
 			_, _, err := evm.ExecuteTransactionFrame()
@@ -142,7 +142,7 @@ func TestFrameTransactionLegacyNonceSnapshot(t *testing.T) {
 	tx.Nonce = 7
 	require.NoError(t, ibs.SetNonce(sender, tx.Nonce, tracing.NonceChangeUnspecified))
 	require.NoError(t, ibs.SetCode(sender, program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(target), program.New().Push(13).Op(vm.TXPARAM).Push0().Op(vm.SSTORE).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ibs.SetCode(accounts.InternAddress(target), program.New().Push(12).Op(vm.TXPARAM).Push0().Op(vm.SSTORE).Bytes(), tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 		{Mode: types.FrameSender, Target: &target, Limits: mdgas.MdGas{Execution: 20_000, State: params.StateGasPerStorageSet}},

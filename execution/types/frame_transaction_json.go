@@ -53,7 +53,7 @@ func (frame *Frame) UnmarshalJSON(input []byte) error {
 	if err := json.Unmarshal(input, &dec); err != nil {
 		return err
 	}
-	if dec.Mode > FrameProof || dec.Flags > 255 || !validFrameFlags(uint8(dec.Mode), uint8(dec.Flags)) {
+	if dec.Mode > 255 || dec.Flags > 255 || !validFrameFlags(uint8(dec.Mode), uint8(dec.Flags)) {
 		return errors.New("invalid frame mode or flags")
 	}
 	*frame = Frame{uint8(dec.Mode), uint8(dec.Flags), dec.Target, mdgas.MdGas{Execution: uint64(dec.GasLimit), State: uint64(dec.StateGasLimit)}, uint256.Int(dec.Value), dec.Data}

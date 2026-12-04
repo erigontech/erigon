@@ -40,8 +40,8 @@ const (
 	FrameDefault = iota
 	FrameVerify
 	FrameSender
-	FrameAssert
 	FrameProof
+	FrameAssert
 )
 
 const (

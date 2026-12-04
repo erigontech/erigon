@@ -559,26 +559,28 @@ func TestFrameTransactionGasLimitsNoAllocations(t *testing.T) {
 }
 
 func TestFrameProofHashVectors(t *testing.T) {
-	// The EIP signing vectors include the nonce key list required by EIP-8250 on this fork.
+	// EIP-8250 includes the nonce-key list in the EIP-8141 signing payload.
+	// https://github.com/ethereum/EIPs/blob/75fa26cc90d42dbb34e34fa69e7363ae7cc4c7e0/assets/eip-8250/transaction-hash-vectors.json
 	data, err := os.ReadFile("testdata/frame-proof-hashes.json")
 	require.NoError(t, err)
 	var vectors []struct {
-		Name            string
-		Raw             string
-		SigningHash     common.Hash
-		TransactionHash common.Hash
+		Name           string
+		RawTransaction string
+		SigHash        common.Hash
+		TxHash         common.Hash
 	}
 	require.NoError(t, json.Unmarshal(data, &vectors))
 	require.NotEmpty(t, vectors)
 	for _, v := range vectors {
 		t.Run(v.Name, func(t *testing.T) {
-			tx, err := DecodeTransaction(common.FromHex(v.Raw))
+			raw := common.FromHex(v.RawTransaction)
+			tx, err := DecodeTransaction(raw)
 			require.NoError(t, err)
-			require.Equal(t, v.SigningHash, tx.SigningHash(nil))
-			require.Equal(t, v.TransactionHash, tx.Hash())
+			require.Equal(t, v.SigHash, tx.SigningHash(nil))
+			require.Equal(t, v.TxHash, tx.Hash())
 			var buf bytes.Buffer
 			require.NoError(t, tx.MarshalBinary(&buf))
-			require.Equal(t, common.FromHex(v.Raw), buf.Bytes())
+			require.Equal(t, raw, buf.Bytes())
 		})
 	}
 }
@@ -628,7 +630,7 @@ func TestFrameTransactionSenderDoesNotValidateSignatures(t *testing.T) {
 
 func TestFrameTransactionJSON(t *testing.T) {
 	t.Parallel()
-	input := []byte(`{"type":"0x6","chainId":"0x1","nonce":"0x7","nonceKeys":["0x1","0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"],"sender":"0x0000000000000000000000000000000000001234","frames":[{"mode":"0x1","flags":"0x3","target":null,"gasLimit":"0x64","stateGasLimit":"0x0","value":"0x0","data":"0x0102"},{"mode":"0x3","flags":"0x0","target":null,"gasLimit":"0x64","stateGasLimit":"0x0","value":"0x0","data":"0x0304"}],"maxPriorityFeePerGas":"0x2","maxFee":"0x14","blobVersionedHashes":[]}`)
+	input := []byte(`{"type":"0x6","chainId":"0x1","nonce":"0x7","nonceKeys":["0x1","0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"],"sender":"0x0000000000000000000000000000000000001234","frames":[{"mode":"0x1","flags":"0x3","target":null,"gasLimit":"0x64","stateGasLimit":"0x0","value":"0x0","data":"0x0102"},{"mode":"0x4","flags":"0x0","target":null,"gasLimit":"0x64","stateGasLimit":"0x0","value":"0x0","data":"0x0304"}],"maxPriorityFeePerGas":"0x2","maxFee":"0x14","blobVersionedHashes":[]}`)
 	tx, err := UnmarshalTransactionFromJSON(input)
 	require.NoError(t, err)
 	require.Equal(t, uint64(7), tx.GetNonce())
@@ -647,6 +649,7 @@ func TestFrameJSONRejectsUnknownMode(t *testing.T) {
 	t.Parallel()
 	var frame Frame
 	require.EqualError(t, json.Unmarshal([]byte(`{"mode":"0x5"}`), &frame), "invalid frame mode or flags")
+	require.EqualError(t, json.Unmarshal([]byte(`{"mode":"0x104"}`), &frame), "invalid frame mode or flags")
 }
 
 func TestFrameTransactionBlobWrapper(t *testing.T) {

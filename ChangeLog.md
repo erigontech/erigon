@@ -2,7 +2,7 @@
 
 ### Breaking Changes
 
-- execution, rpc: EIP-8141 frame transactions use the Bogota devnet-3 proof format. Put proofs in leading `PROOF` frames. The `signatures` field is removed, and the type `0x06` transaction hash now commits to the signing hash and proof digests. Hashing the raw transaction bytes no longer yields its RPC transaction hash (#27329).
+- execution, rpc: EIP-8141 frame transactions use the Bogota devnet-3 proof format. Use mode 3 for leading `PROOF` frames and mode 4 for trailing `ASSERT` frames. The four keyed-nonce `TXPARAM` selectors are `0x0C` through `0x0F`. The `signatures` field is removed, and the type `0x06` transaction hash now commits to the signing hash and proof digests. Hashing the raw transaction bytes no longer yields its RPC transaction hash (#27329).
 
 ### Added
 
