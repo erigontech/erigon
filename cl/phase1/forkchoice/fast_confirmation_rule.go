@@ -284,10 +284,16 @@ func (v *fcrView) honestFFGSupport() uint64 {
 	b := v.headBalances
 	epoch := v.slot / v.slotsPerEpoch
 	target := v.checkpoint(v.head, epoch)
-	var support uint64
+	balanceByRoot := make(map[common.Hash]uint64)
 	for i, vote := range v.votes {
-		if i < len(b.balances) && b.active[i] && !b.slashed[i] && !isEquivocating(v.equivocating, uint64(i)) && vote.root != (common.Hash{}) && v.checkpoint(vote.root, vote.epoch) == target {
-			support += b.balances[i]
+		if vote.epoch == epoch && i < len(b.balances) && b.active[i] && !b.slashed[i] && !isEquivocating(v.equivocating, uint64(i)) && vote.root != (common.Hash{}) {
+			balanceByRoot[vote.root] += b.balances[i]
+		}
+	}
+	var support uint64
+	for root, balance := range balanceByRoot {
+		if v.checkpoint(root, epoch) == target {
+			support += balance
 		}
 	}
 	var weights fcrRangeWeights

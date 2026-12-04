@@ -127,6 +127,13 @@ func TestFastConfirmationHonestFFGSupport(t *testing.T) {
 	require.EqualValues(t, 300, v.honestFFGSupport())
 	v.committees[4] = []uint32{0, 1, 2, 3}
 	require.Zero(t, v.honestFFGSupport())
+
+	other := common.Hash{5}
+	v.blocks[root] = fcrBlock{slot: 0}
+	v.blocks[other] = fcrBlock{slot: 4, parent: root}
+	v.votes[2] = v.votes[0]
+	v.votes[3] = fcrVote{root: other, epoch: 1}
+	require.EqualValues(t, 100, v.honestFFGSupport())
 }
 
 func TestFastConfirmationRestartsAndAdvancesAtEpochBoundary(t *testing.T) {
