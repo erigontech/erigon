@@ -123,7 +123,7 @@ func introspectionEnv(t *testing.T, code []byte) (*vm.EVM, *types.FrameTransacti
 	}
 	signer := common.HexToAddress("0x2000")
 	tx.Signatures = []types.FrameSignature{{Signature: []byte{1, 2}}, {Scheme: 1, Signer: signer[:], Message: bytes.Repeat([]byte{1}, 32)}}
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
 	evm.FrameContext = ibs.NewFrameContext(tx, *uint256.NewInt(777))
 	evm.FrameContext.Index = 1
@@ -133,7 +133,7 @@ func introspectionEnv(t *testing.T, code []byte) (*vm.EVM, *types.FrameTransacti
 
 func TestFrameTransactionLegacyNonceSnapshot(t *testing.T) {
 	evm, tx := frameTestEnv(t)
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	sender := accounts.InternAddress(tx.SenderAddress)
 	target := common.HexToAddress("0x2000")
 	tx.Nonce = 7

@@ -15,9 +15,6 @@ func ceil(num, divisor int) int {
 
 const OptimalMaxTreeCacheDepth = 12
 
-// Parallel hashing first outperforms serial hashing consistently at this layer width.
-const parallelLayerMinNodes = 4_096
-
 type MerkleTree struct {
 	computeLeaf func(idx int, out []byte)
 	layers      [][]byte // Flat hash-layers
@@ -25,6 +22,8 @@ type MerkleTree struct {
 
 	hashBuf [64]byte // buffer to store the input for hash(hash1, hash2)
 	limit   *uint64  // Optional limit for the number of leaves (this will enable limit-oriented hashing)
+
+	baseLevel int // height of the leaves above the bottom of the full tree
 
 	dirtyLeaves []atomic.Bool
 	mu          sync.RWMutex
@@ -44,11 +43,23 @@ func (m *MerkleTree) Initialize(leavesCount, maxTreeCacheDepth int, computeLeaf 
 	firstLayerSize := ((leavesCount + 1) / 2) * length.Hash
 	capacity := (firstLayerSize / 2) * 3
 	m.layers[0] = make([]byte, firstLayerSize, capacity)
+	m.baseLevel = 0
+	m.limit = nil
 	if limitOptional != nil {
 		m.limit = new(uint64)
 		*m.limit = *limitOptional
 	}
 	m.dirtyLeaves = make([]atomic.Bool, leavesCount)
+}
+
+// SetBaseLevel makes the leaves stand for subtrees of height level, so padding
+// uses the zero hash of the matching height. The limit is still counted in leaves.
+// It must be called before the first ComputeRoot; a nonzero level panics without a limit.
+func (m *MerkleTree) SetBaseLevel(level int) {
+	if level != 0 && m.limit == nil {
+		panic("merkle_tree: SetBaseLevel requires a limit")
+	}
+	m.baseLevel = level
 }
 
 func (m *MerkleTree) SetComputeLeafFn(computeLeaf func(idx int, out []byte)) {
@@ -134,27 +145,6 @@ func (m *MerkleTree) extendLayer(layerIdx int) {
 
 // ComputeRoot computes the root of the Merkle tree.
 func (m *MerkleTree) ComputeRoot() common.Hash {
-	return m.computeRoot(1)
-}
-
-func BuildFromLeafRoots(
-	leafRoots []byte,
-	leavesCount int,
-	maxTreeCacheDepth int,
-	limit *uint64,
-	workers int,
-	computeLeaf func(int, []byte),
-) (*MerkleTree, common.Hash) {
-	tree := &MerkleTree{}
-	tree.Initialize(leavesCount, maxTreeCacheDepth, func(idx int, out []byte) {
-		copy(out, leafRoots[idx*length.Hash:(idx+1)*length.Hash])
-	}, limit)
-	root := tree.computeRoot(max(1, workers))
-	tree.computeLeaf = computeLeaf
-	return tree, root
-}
-
-func (m *MerkleTree) computeRoot(workers int) common.Hash {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var root common.Hash
@@ -172,7 +162,7 @@ func (m *MerkleTree) computeRoot(workers int) common.Hash {
 		if m.limit == nil {
 			return ZeroHashes[0]
 		}
-		return ZeroHashes[GetDepth(*m.limit)]
+		return ZeroHashes[int(GetDepth(*m.limit))+m.baseLevel]
 	}
 
 	if m.leavesCount <= 3 {
@@ -182,7 +172,7 @@ func (m *MerkleTree) computeRoot(workers int) common.Hash {
 			buf = append(buf, m.hashBuf[:length.Hash]...)
 		}
 		if m.limit != nil {
-			if err := MerkleRootFromFlatFromIntermediateLevelWithLimit(buf, root[:], int(*m.limit), 0); err != nil {
+			if err := MerkleRootFromFlatFromIntermediateLevelWithLimit(buf, root[:], int(*m.limit)<<m.baseLevel, m.baseLevel); err != nil {
 				panic(err)
 			}
 			return root
@@ -197,7 +187,7 @@ func (m *MerkleTree) computeRoot(workers int) common.Hash {
 		var node common.Hash
 		m.computeLeaf(0, node[:])
 		if m.limit != nil {
-			if err := MerkleRootFromFlatFromIntermediateLevelWithLimit(node[:], root[:], int(*m.limit), 0); err != nil {
+			if err := MerkleRootFromFlatFromIntermediateLevelWithLimit(node[:], root[:], int(*m.limit)<<m.baseLevel, m.baseLevel); err != nil {
 				panic(err)
 			}
 			return root
@@ -207,7 +197,7 @@ func (m *MerkleTree) computeRoot(workers int) common.Hash {
 
 	// Compute the root
 	for i := 0; i < len(m.layers); i++ {
-		m.computeLayer(i, workers)
+		m.computeLayer(i)
 	}
 	// Find last layer with more than 0 elements
 	for i := 0; i < len(m.layers); i++ {
@@ -229,6 +219,7 @@ func (m *MerkleTree) CopyInto(other *MerkleTree) {
 	// Copy primitive fields
 	other.computeLeaf = m.computeLeaf
 	other.leavesCount = m.leavesCount
+	other.baseLevel = m.baseLevel
 	if m.limit != nil {
 		other.limit = new(uint64) // Shallow copy
 		*other.limit = *m.limit
@@ -277,12 +268,12 @@ func (m *MerkleTree) finishHashing(lastLayerIdx int, root []byte) {
 		return
 	}
 
-	if err := MerkleRootFromFlatFromIntermediateLevelWithLimit(m.layers[lastLayerIdx], root, int(*m.limit), lastLayerIdx+1); err != nil {
+	if err := MerkleRootFromFlatFromIntermediateLevelWithLimit(m.layers[lastLayerIdx], root, int(*m.limit)<<m.baseLevel, lastLayerIdx+1+m.baseLevel); err != nil {
 		panic(err)
 	}
 }
 
-func (m *MerkleTree) computeLayer(layerIdx, workers int) {
+func (m *MerkleTree) computeLayer(layerIdx int) {
 	currentDivisor := 1 << uint(layerIdx+1)
 	if m.layers[layerIdx] == nil {
 		// find previous layer nodes count and round  to the next power of 2
@@ -303,39 +294,8 @@ func (m *MerkleTree) computeLayer(layerIdx, workers int) {
 		return
 	}
 
-	iterations := ceil(m.leavesCount, currentDivisor)
-	if workers == 1 || iterations < parallelLayerMinNodes {
-		m.computeLayerRange(layerIdx, 0, iterations, &m.hashBuf)
-		return
-	}
-
-	workerCount := min(workers, iterations)
-	chunkSize := max(256, ceil(iterations, workerCount*4))
-	var next atomic.Int64
-	work := func(hashBuf *[64]byte) {
-		for {
-			start := int(next.Add(int64(chunkSize))) - chunkSize
-			if start >= iterations {
-				return
-			}
-			m.computeLayerRange(layerIdx, start, min(start+chunkSize, iterations), hashBuf)
-		}
-	}
-	var wg sync.WaitGroup
-	wg.Add(workerCount - 1)
-	for range workerCount - 1 {
-		go func() {
-			defer wg.Done()
-			var hashBuf [64]byte
-			work(&hashBuf)
-		}()
-	}
-	work(&m.hashBuf)
-	wg.Wait()
-}
-
-func (m *MerkleTree) computeLayerRange(layerIdx, start, end int, hashBuf *[64]byte) {
-	for i := start; i < end; i++ {
+	hashBuf := &m.hashBuf
+	for i := range ceil(m.leavesCount, currentDivisor) {
 		fromOffset := i * length.Hash
 		toOffset := (i + 1) * length.Hash
 		if !bytes.Equal(m.layers[layerIdx][fromOffset:toOffset], ZeroHashes[0][:]) {
@@ -346,7 +306,7 @@ func (m *MerkleTree) computeLayerRange(layerIdx, start, end int, hashBuf *[64]by
 			leafIndexBegin := i * 2
 			m.computeLeaf(leafIndexBegin, hashBuf[:length.Hash])
 			if leafIndexBegin == m.leavesCount-1 {
-				copy(hashBuf[length.Hash:], ZeroHashes[0][:])
+				copy(hashBuf[length.Hash:], ZeroHashes[m.baseLevel][:])
 			} else {
 				m.computeLeaf(leafIndexBegin+1, hashBuf[length.Hash:])
 			}
@@ -359,7 +319,7 @@ func (m *MerkleTree) computeLayerRange(layerIdx, start, end int, hashBuf *[64]by
 		childToOffset := (i*2 + 2) * length.Hash
 		if childToOffset > len(m.layers[layerIdx-1]) {
 			copy(hashBuf[:length.Hash], m.layers[layerIdx-1][childFromOffset:])
-			copy(hashBuf[length.Hash:], ZeroHashes[layerIdx][:])
+			copy(hashBuf[length.Hash:], ZeroHashes[layerIdx+m.baseLevel][:])
 		} else {
 			copy(hashBuf[:], m.layers[layerIdx-1][childFromOffset:childToOffset])
 		}

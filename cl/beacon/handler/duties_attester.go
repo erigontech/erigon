@@ -138,6 +138,9 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 	if err := json.NewDecoder(r.Body).Decode(&idxsStr); err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("could not decode request body: %w. request body is required", err))
 	}
+	if len(idxsStr) == 0 {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("validator index list is empty"))
+	}
 	idxSet := map[int]struct{}{}
 	// convert the request to uint64
 	for _, idxStr := range idxsStr {
@@ -175,9 +178,6 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 			return err
 		}
 		dependentRoot = root
-		if len(idxSet) == 0 {
-			return nil
-		}
 		// get active validator indicies
 		committeeCount := s.CommitteeCount(epoch)
 		// now start obtaining the committees from the head state
@@ -238,9 +238,6 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 	dependentRoot, err = a.getHistoricalDependentRoot(tx, stateGetter, epoch, true)
 	if err != nil {
 		return nil, err
-	}
-	if len(idxSet) == 0 {
-		return newBeaconResponse([]string{}).WithOptimistic(optimistic).With("dependent_root", dependentRoot), nil
 	}
 
 	// finality case

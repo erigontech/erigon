@@ -55,7 +55,7 @@ type frameStorageSlot struct {
 	key     accounts.StorageKey
 }
 
-func (ibs *IntraBlockState) NewFrameContext(tx *types.FrameTransaction, maxCost uint256.Int) *FrameContext {
+func (ibs *TransactionState) NewFrameContext(tx *types.FrameTransaction, maxCost uint256.Int) *FrameContext {
 	ctx := &FrameContext{Transaction: tx, Receipts: make([]types.FrameReceipt, len(tx.Frames)), MaxCost: maxCost, journal: ibs.journal}
 	ctx.undo.frame = ctx
 	ctx.storageOwners = make(map[frameStorageSlot]uint8)
@@ -81,7 +81,7 @@ func (ctx *FrameContext) NonceKeysHash() common.Hash {
 
 // ResetFrameTransientStorage isolates transient storage between transaction frames.
 // The reset is journaled so an enclosing batch or transaction rollback can undo it.
-func (ibs *IntraBlockState) ResetFrameTransientStorage() {
+func (ibs *TransactionState) ResetFrameTransientStorage() {
 	if len(ibs.transientStorage) == 0 {
 		return
 	}
