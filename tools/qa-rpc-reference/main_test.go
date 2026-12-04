@@ -18,6 +18,7 @@ package main
 
 import (
 	"encoding/binary"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -92,4 +93,17 @@ func newReference(t *testing.T, minor uint32, chainID, height uint64, history bo
 		return rawdb.WriteChainConfig(tx, genesis, &chain.Config{ChainID: uint256.NewInt(chainID)})
 	}))
 	return path
+}
+
+func TestStageSnapshotsWithRelativeSource(t *testing.T) {
+	t.Chdir(t.TempDir())
+	source := filepath.Join("reference", "snapshots")
+	require.NoError(t, os.MkdirAll(source, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(source, "blocks.seg"), []byte("snapshot"), 0o644))
+	require.NoError(t, os.Mkdir("staged", 0o755))
+	dest := filepath.Join("staged", "snapshots")
+	require.NoError(t, stageSnapshots(source, dest))
+	body, err := os.ReadFile(filepath.Join(dest, "blocks.seg"))
+	require.NoError(t, err)
+	require.Equal(t, "snapshot", string(body))
 }

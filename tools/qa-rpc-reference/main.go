@@ -182,7 +182,15 @@ func stageDatadir(ctx context.Context, source, dest, mdbxCopy string) error {
 		}
 	}
 
-	root, err := filepath.EvalSymlinks(filepath.Join(source, "snapshots"))
+	return stageSnapshots(filepath.Join(source, "snapshots"), filepath.Join(dest, "snapshots"))
+}
+
+func stageSnapshots(source, dest string) error {
+	absolute, err := filepath.Abs(source)
+	if err != nil {
+		return err
+	}
+	root, err := filepath.EvalSymlinks(absolute)
 	if err != nil {
 		return err
 	}
@@ -194,7 +202,7 @@ func stageDatadir(ctx context.Context, source, dest, mdbxCopy string) error {
 		if err != nil {
 			return err
 		}
-		target := filepath.Join(dest, "snapshots", rel)
+		target := filepath.Join(dest, rel)
 		if entry.IsDir() {
 			return os.Mkdir(target, 0o755)
 		}
