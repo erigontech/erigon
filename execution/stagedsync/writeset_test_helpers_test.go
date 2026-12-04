@@ -13,7 +13,7 @@ import (
 )
 
 // selfDestructBurnWrites drives a real SELFDESTRUCT burn (preserveBalance=false)
-// through IntraBlockState and returns the writeset it emits. The burn stamps the
+// through TransactionState and returns the writeset it emits. The burn stamps the
 // balance write ValueDeleted; tests use this instead of hand-crafting cells so
 // the stamp — not the cell value — carries the preserve/burn decision.
 func selfDestructBurnWrites(t *testing.T, addr accounts.Address, balance uint256.Int) *state.WriteSet {
@@ -191,7 +191,7 @@ func testWriteSetInt(ws *state.WriteSet, addr accounts.Address, path state.Accou
 	}
 }
 
-func finalizedWrites(t testing.TB, ibs *state.IntraBlockState, rules *chain.Rules) *state.WriteSet {
+func finalizedWrites(t testing.TB, ibs *state.TransactionState, rules *chain.Rules) *state.WriteSet {
 	t.Helper()
 	writes, err := ibs.FinalizedWrites(rules)
 	require.NoError(t, err)

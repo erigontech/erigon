@@ -18,7 +18,7 @@ import (
 
 // EIP-8246 removes the SELFDESTRUCT balance burn, leaving a destroyed account
 // alive as a balance-only account. These tests cover that behavior inside
-// IntraBlockState: reconstructing a preserved account on the versioned-read
+// TransactionState: reconstructing a preserved account on the versioned-read
 // path, resetting the in-memory object at end-of-tx so the block assembler's
 // shared IBS carries the preserved balance into a later tx, and keeping the
 // re-created incarnation aligned across execution modes.
@@ -33,11 +33,10 @@ func TestEIP8246_PreservedSD_ReadsAsEmptyCodeAccountInLaterTx(t *testing.T) {
 	preserved := *uint256.NewInt(1)
 	vm := NewVersionMap(nil)
 	reader := newAccountStateReader()
-	tx0 := New(reader)
+	tx0 := NewWithVersionMap(reader, vm)
 	defer tx0.Close()
 	tx0.SetTxContext(0, 0)
 	tx0.SetVersion(0)
-	tx0.SetVersionMap(vm)
 	require.NoError(t, tx0.CreateAccount(addr, true))
 	require.NoError(t, tx0.SetBalance(addr, preserved, tracing.BalanceChangeUnspecified))
 	require.NoError(t, tx0.SetCode(addr, []byte("deployed runtime code"), tracing.CodeChangeUnspecified))
@@ -46,11 +45,10 @@ func TestEIP8246_PreservedSD_ReadsAsEmptyCodeAccountInLaterTx(t *testing.T) {
 	writes, err := tx0.FinalizedWrites(&chain.Rules{IsAmsterdam: true})
 	require.NoError(t, err)
 	tx0.FlushWritesToVersionMap(writes)
-	tx1 := New(reader)
+	tx1 := NewWithVersionMap(reader, vm)
 	defer tx1.Close()
 	tx1.SetTxContext(0, 1)
 	tx1.SetVersion(0)
-	tx1.SetVersionMap(vm)
 	ch, err := tx1.GetCodeHash(addr)
 	require.NoError(t, err)
 	require.Equal(t, accounts.EmptyCodeHash, ch, "EXTCODEHASH of a preserved account must read empty, not the pre-destruct deployed hash")
@@ -160,11 +158,10 @@ func TestEIP8246_VersionedAccount_LaterBalanceWriteDoesNotSkipReconstruction(t *
 	// A later tx funds the preserved account — a balance write only, no re-creation.
 	vm.WriteBalance(addr, Version{TxIndex: 1}, *uint256.NewInt(2), true)
 
-	ibs := New(reader)
+	ibs := NewWithVersionMap(reader, vm)
 	defer ibs.Close()
 	ibs.SetTxContext(0, 2)
 	ibs.SetVersion(0)
-	ibs.SetVersionMap(vm)
 
 	exists, err := ibs.Exist(addr)
 	require.NoError(t, err)
@@ -241,11 +238,10 @@ func TestEIP8246_CreateAfterPreservedSD_IncarnationAndBalanceAcrossModes(t *test
 		t.Parallel()
 		reader := newAccountStateReader()
 		vm := NewVersionMap(nil)
-		tx0 := New(reader)
+		tx0 := NewWithVersionMap(reader, vm)
 		defer tx0.Close()
 		tx0.SetTxContext(0, 0)
 		tx0.SetVersion(0)
-		tx0.SetVersionMap(vm)
 		require.NoError(t, tx0.CreateAccount(addr, true))
 		require.NoError(t, tx0.SetBalance(addr, preserved, tracing.BalanceChangeUnspecified))
 		_, err := tx0.Selfdestruct(addr, true)
@@ -253,11 +249,10 @@ func TestEIP8246_CreateAfterPreservedSD_IncarnationAndBalanceAcrossModes(t *test
 		writes, err := tx0.FinalizedWrites(rules)
 		require.NoError(t, err)
 		tx0.FlushWritesToVersionMap(writes)
-		tx1 := New(reader)
+		tx1 := NewWithVersionMap(reader, vm)
 		defer tx1.Close()
 		tx1.SetTxContext(0, 1)
 		tx1.SetVersion(0)
-		tx1.SetVersionMap(vm)
 		bal, err := tx1.GetBalance(addr)
 		require.NoError(t, err)
 		require.Equal(t, preserved, bal, "concurrent reader must see the preserved balance before re-creation")
@@ -273,11 +268,10 @@ func TestEIP8246_CreateAfterPreservedSD_IncarnationAndBalanceAcrossModes(t *test
 		t.Parallel()
 		reader := newAccountStateReader()
 		vm := NewVersionMap(nil)
-		ibs := New(reader)
+		ibs := NewWithVersionMap(reader, vm)
 		defer ibs.Close()
 		ibs.SetTxContext(1, 0)
 		ibs.SetVersion(0)
-		ibs.SetVersionMap(vm)
 		require.NoError(t, ibs.CreateAccount(addr, true))
 		require.NoError(t, ibs.SetBalance(addr, preserved, tracing.BalanceChangeUnspecified))
 		_, err := ibs.Selfdestruct(addr, true)
@@ -315,11 +309,10 @@ func TestEIP8246_PreservedAccount_OverlaysLaterFieldWrites(t *testing.T) {
 	laterVer := Version{TxIndex: 1}
 	vm.WriteNonce(addr, laterVer, 7, true)
 	vm.WriteCodeHash(addr, laterVer, laterCodeHash, true)
-	ibs := New(reader)
+	ibs := NewWithVersionMap(reader, vm)
 	defer ibs.Close()
 	ibs.SetTxContext(0, 2)
 	ibs.SetVersion(0)
-	ibs.SetVersionMap(vm)
 	exists, err := ibs.Exist(addr)
 	require.NoError(t, err)
 	require.True(t, exists, "the preserved account must exist")
@@ -355,7 +348,7 @@ func TestEIP8246_CreateDestructPublishesAPlainBalance(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			publish := func(run func(ibs *IntraBlockState)) ([]string, types.AccountChanges) {
+			publish := func(run func(ibs *TransactionState)) ([]string, types.AccountChanges) {
 				var reader StateReader = &emptyReader{}
 				vm := NewVersionMap(nil)
 				if tc.removedEarlier {
@@ -396,10 +389,10 @@ func TestEIP8246_CreateDestructPublishesAPlainBalance(t *testing.T) {
 				slices.Sort(out)
 				return out, changes
 			}
-			plain, _ := publish(func(ibs *IntraBlockState) {
+			plain, _ := publish(func(ibs *TransactionState) {
 				require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(tc.kept), tracing.BalanceChangeUnspecified))
 			})
-			createDestruct, changes := publish(func(ibs *IntraBlockState) {
+			createDestruct, changes := publish(func(ibs *TransactionState) {
 				require.NoError(t, ibs.CreateAccount(addr, true))
 				require.NoError(t, ibs.SetNonce(addr, 1, tracing.NonceChangeUnspecified))
 				require.NoError(t, ibs.SetCode(addr, []byte{0x60, 0x00}, tracing.CodeChangeUnspecified))
