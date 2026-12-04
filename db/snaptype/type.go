@@ -365,15 +365,19 @@ func (s SnapType) Indexes() []Index {
 	return s.indexes
 }
 
-// namedAsV4 reports whether these endpoints take the raw-block v4 name rather
-// than the step-divided one. Non-1000-aligned endpoints are the v4 signature
-// emitted by mode-C/D unwind and the retire tail; a .seg and the .idx beside it
-// must answer this the same way, or the accessor is never found with its data.
+// namedAsV4 reports whether these endpoints need the v4 name, which spells the
+// raw block numbers where the step-divided name would round them off. Only a
+// range at least Erigon2MinSegmentSize wide is divided, so a narrower one
+// already keeps its endpoints and must keep the one spelling FileName gives it:
+// a second spelling for the same range is a file the openers do not find.
 //
 // Caplin files are excluded: their ranges are small and rarely 1000-aligned, so
 // the alignment test says nothing about them, and v4 is a block-side lifecycle.
 func namedAsV4(enum Enum, from, to uint64) bool {
 	if IsCaplinType(enum) {
+		return false
+	}
+	if to-from < Erigon2MinSegmentSize {
 		return false
 	}
 	return from%Erigon2MinSegmentSize != 0 || to%Erigon2MinSegmentSize != 0

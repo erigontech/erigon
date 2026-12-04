@@ -69,7 +69,7 @@ func TestStaticFilesToFamily_Complete(t *testing.T) {
 	require.Same(t, sf.efExistence, family.Index.existence)
 
 	require.Same(t, sf.historyDecomp, family.History.decompressor)
-	require.Same(t, sf.historyIdx, family.History.index)
+	require.Same(t, sf.historyIdx, family.History.vAccessor)
 }
 
 // TestStaticFilesToFamily_ValuesOnlyRejected pins the invariant: a

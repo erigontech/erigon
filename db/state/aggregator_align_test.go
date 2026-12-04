@@ -19,9 +19,7 @@ package state
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -644,31 +642,10 @@ func TestHasAccessorsToBuildSkipsCoveredFiles(t *testing.T) {
 	require.False(t, agg.hasAccessorsToBuild(), "startup builds no accessor for a file covered by indexed files")
 }
 
-// exitedInChildProcess re-runs the test in a child process, because the gap check exits the process.
-// The child must also print each of wantOutput before the gap check exits it.
-func exitedInChildProcess(t *testing.T, wantOutput ...string) bool {
-	t.Helper()
-	if os.Getenv("ERIGON_GAP_CHECK_CHILD") != "" {
-		return false
-	}
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+regexp.QuoteMeta(t.Name())+"$")
-	tmp := t.TempDir() // the child exits before its own cleanup
-	cmd.Env = append(os.Environ(), "ERIGON_GAP_CHECK_CHILD=1", "TMPDIR="+tmp, "TMP="+tmp, "TEMP="+tmp)
-	out, err := cmd.CombinedOutput()
-	var exitErr *exec.ExitError
-	require.ErrorAs(t, err, &exitErr, "the gap check must exit the process:\n%s", out)
-	require.Equal(t, 1, exitErr.ExitCode(), "the gap check exits with code 1:\n%s", out)
-	require.NotContains(t, string(out), "--- FAIL", "the child must exit in the gap check, not fail a check")
-	for _, want := range append(wantOutput, "gap between snapshot files and DB") {
-		require.Contains(t, string(out), want)
-	}
-	return true
-}
-
-func TestOpenFolderChecksGapWhenNoAccessorBuildFollows(t *testing.T) {
-	if exitedInChildProcess(t) {
-		return
-	}
+// A missing accessor is rebuildable, so it is not a files-DB gap even where
+// nothing is configured to rebuild it: the data the DB was pruned past is on
+// disk. Only the visible set stops short.
+func TestOpenFolderAcceptsAMissingAccessorAsRebuildable(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db, agg := testDbAndAggregatorv3(t, alignStepSize)
 	ranges := []testFileRange{{0, 1}, {1, 2}}
@@ -679,14 +656,15 @@ func TestOpenFolderChecksGapWhenNoAccessorBuildFollows(t *testing.T) {
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		return SavePruneValProgress(tx, agg.d[kv.AccountsDomain].ValuesTable, &prune.Stat{TxTo: 2 * alignStepSize})
 	}))
+
 	require.NoError(t, agg.OpenFolder(db))
+	requireVisibleEnd(t, agg, alignStepSize)
 }
 
-func TestBuildMissedAccessorsChecksGapWhenAnAccessorCannotBeBuilt(t *testing.T) {
-	const opened = "OpenFolder deferred the gap check"
-	if exitedInChildProcess(t, opened) {
-		return
-	}
+// A missing .ef is data, not an accessor, so no rebuild closes the hole it
+// leaves below the DB's prune point. The gap reaches the caller that asked for
+// the rebuild, which is where the decision to abort belongs.
+func TestBuildMissedAccessorsReportsAGapNoRebuildCanClose(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db, agg := testDbAndAggregatorv3(t, alignStepSize)
 	ranges := []testFileRange{{0, 1}, {1, 2}, {2, 3}}
@@ -699,9 +677,9 @@ func TestBuildMissedAccessorsChecksGapWhenAnAccessorCannotBeBuilt(t *testing.T) 
 		return SavePruneValProgress(tx, agg.d[kv.AccountsDomain].History.ValuesTable, &prune.Stat{TxTo: 3 * alignStepSize})
 	}))
 	agg.buildsMissedAccessorsAfterOpen = true
-	require.NoError(t, agg.OpenFolder(db))
-	fmt.Println(opened)
-	require.NoError(t, agg.BuildMissedAccessors(t.Context(), db, 1))
+
+	require.NoError(t, agg.OpenFolder(db), "OpenFolder defers the gap check to the rebuild")
+	require.ErrorContains(t, agg.BuildMissedAccessors(t.Context(), db, 1), "gap between snapshot files and DB")
 }
 
 // files left by a history that is switched off do not cut the lists that are read

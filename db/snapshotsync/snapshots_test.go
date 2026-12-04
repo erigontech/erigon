@@ -103,7 +103,9 @@ func createTestSegmentFile(t *testing.T, from, to uint64, name snaptype.Enum, di
 func createTestSegmentFileV4(t *testing.T, from, to uint64, name snaptype.Enum, dir string, segVer snaptype.Version, logger log.Logger) {
 	compressCfg := seg.DefaultCfg
 	compressCfg.MinPatternScore = 100
-	segName := snaptype.SegmentFileNameV4(segVer, from, to, name)
+	segType0, ok0 := snaptype.ParseFileType(name.String())
+	require.True(t, ok0, "unknown snap type %s", name.String())
+	segName := segType0.FileName(segVer, from, to)
 	c, err := seg.NewCompressor(t.Context(), "test", filepath.Join(dir, segName), dir, compressCfg, log.LvlDebug, logger)
 	require.NoError(t, err)
 	defer c.Close()
@@ -116,7 +118,7 @@ func createTestSegmentFileV4(t *testing.T, from, to uint64, name snaptype.Enum, 
 	segType, ok := snaptype.ParseFileType(name.String())
 	require.True(t, ok, "unknown snap type %s", name.String())
 	for i, idxDef := range segType.Indexes() {
-		idxPath := filepath.Join(dir, snaptype.IdxFileNameV4(idxDef.Version.Current, from, to, idxDef.Name))
+		idxPath := filepath.Join(dir, segType.IdxFileName(idxDef.Version.Current, from, to, idxDef))
 		idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
 			KeyCount:   1,
 			BucketSize: 10,
