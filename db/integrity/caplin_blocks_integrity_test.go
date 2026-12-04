@@ -550,6 +550,58 @@ func TestCaplinBlocksAcceptsDenebEmptyPayloadFromWriter(t *testing.T) {
 	require.NoError(t, checkSingleCaplinWord(t, &cfg, 0, encodeBeaconBlockSnapshot(t, block), nil))
 }
 
+func TestCheckCaplinBlocksRejectsNonCanonicalBlockEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cfg     func() clparams.BeaconChainConfig
+		version clparams.StateVersion
+	}{
+		{"full", caplinBlocksIntegrityConfig, clparams.GloasVersion},
+		{"blinded", denebBlockIntegrityConfig, clparams.DenebVersion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.cfg()
+			block, _ := newCaplinIntegrityBlock(t, &cfg, tc.version, 0, common.Hash{})
+			require.NoError(t, checkSingleCaplinWord(t, &cfg, 0, encodeBeaconBlockSnapshot(t, block), nil))
+
+			err := checkSingleCaplinWord(t, &cfg, 0, encodeNonCanonicalBeaconBlockSnapshot(t, block), nil)
+			require.EqualError(t, err, "CaplinBlocks: beacon snapshot segment v1.1-000000-000010-beaconblocks.seg slot 0: read block header: beacon snapshot block is not canonically SSZ encoded")
+		})
+	}
+}
+
+// encodeNonCanonicalBeaconBlockSnapshot shifts the signed-block offset by one and inserts a gap
+// byte before the block, which permissive SSZ decoding accepts as the same block.
+func encodeNonCanonicalBeaconBlockSnapshot(t *testing.T, block *cltypes.SignedBeaconBlock) []byte {
+	t.Helper()
+	var raw bytes.Buffer
+	_, err := snapshot_format.WriteBlockForSnapshot(&raw, block, nil)
+	require.NoError(t, err)
+	frame := raw.Bytes()
+	payload := frame[41:]
+	require.Greater(t, len(payload), 100)
+	require.Equal(t, uint32(100), binary.LittleEndian.Uint32(payload))
+
+	inflated := make([]byte, 0, len(payload)+1)
+	inflated = append(inflated, payload[:100]...)
+	inflated = append(inflated, 0)
+	inflated = append(inflated, payload[100:]...)
+	binary.LittleEndian.PutUint32(inflated, 101)
+
+	nonCanonical := make([]byte, 41, 41+len(inflated))
+	copy(nonCanonical, frame[:41])
+	binary.BigEndian.PutUint64(nonCanonical[33:41], uint64(len(inflated)))
+	nonCanonical = append(nonCanonical, inflated...)
+
+	var encoded bytes.Buffer
+	writer, err := zstd.NewWriter(&encoded)
+	require.NoError(t, err)
+	_, err = writer.Write(nonCanonical)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	return encoded.Bytes()
+}
+
 func TestCaplinBlocksReportsMixedCaseFile(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	name := strings.Replace(snaptype.BeaconBlocks.FileName(version.ZeroVersion, 0, snaptype.CaplinMergeLimit), "beaconblocks", "BeaconBlocks", 1)

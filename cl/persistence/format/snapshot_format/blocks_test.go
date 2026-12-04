@@ -19,6 +19,7 @@ package snapshot_format_test
 import (
 	"bytes"
 	_ "embed"
+	"encoding/binary"
 	"testing"
 	"testing/iotest"
 
@@ -174,6 +175,90 @@ func TestPreMergeBellatrixBlockSkipsExecutionLookup(t *testing.T) {
 	// Execution payload should preserve zero values
 	require.Equal(t, uint64(0), readBack.Block.Body.ExecutionPayload.BlockNumber)
 	require.Equal(t, common.Hash{}, readBack.Block.Body.ExecutionPayload.BlockHash)
+}
+
+func TestIntegrityBlockReadersRejectNonCanonicalSSZ(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version clparams.StateVersion
+	}{
+		{"full", clparams.GloasVersion},
+		{"blinded", clparams.DenebVersion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, tc.version)
+			block.Block.Slot = 7
+
+			canonical := writeBlockFrame(t, block)
+			_, _, err := snapshot_format.ReadBlockHeaderFromSnapshotForIntegrity(bytes.NewReader(canonical), &clparams.MainnetBeaconConfig, 7, tc.version)
+			require.NoError(t, err)
+			_, err = snapshot_format.ReadBeaconBlockBodyFromSnapshotForIntegrity(bytes.NewReader(canonical), &clparams.MainnetBeaconConfig)
+			require.NoError(t, err)
+
+			nonCanonical := writeNonCanonicalBlockFrame(t, block)
+			_, _, err = snapshot_format.ReadBlockHeaderFromSnapshotForIntegrity(bytes.NewReader(nonCanonical), &clparams.MainnetBeaconConfig, 7, tc.version)
+			require.ErrorContains(t, err, "not canonically SSZ encoded")
+			_, err = snapshot_format.ReadBeaconBlockBodyFromSnapshotForIntegrity(bytes.NewReader(nonCanonical), &clparams.MainnetBeaconConfig)
+			require.ErrorContains(t, err, "not canonically SSZ encoded")
+		})
+	}
+}
+
+func TestOrdinaryBlockReadersAcceptNonCanonicalSSZ(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version clparams.StateVersion
+	}{
+		{"full", clparams.GloasVersion},
+		{"blinded", clparams.DenebVersion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, tc.version)
+			block.Block.Slot = 7
+			nonCanonical := writeNonCanonicalBlockFrame(t, block)
+
+			readBack, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(nonCanonical), nil, &clparams.MainnetBeaconConfig)
+			require.NoError(t, err)
+			require.Equal(t, uint64(7), readBack.Block.Slot)
+
+			header, _, _, err := snapshot_format.ReadBlockHeaderFromSnapshotWithExecutionData(bytes.NewReader(nonCanonical), &clparams.MainnetBeaconConfig)
+			require.NoError(t, err)
+			require.Equal(t, uint64(7), header.Header.Slot)
+
+			body, err := snapshot_format.ReadBeaconBlockBodyFromSnapshot(bytes.NewReader(nonCanonical), &clparams.MainnetBeaconConfig)
+			require.NoError(t, err)
+			require.Equal(t, uint64(7), body.Block.Slot)
+		})
+	}
+}
+
+func writeBlockFrame(t *testing.T, block *cltypes.SignedBeaconBlock) []byte {
+	t.Helper()
+	var raw bytes.Buffer
+	_, err := snapshot_format.WriteBlockForSnapshot(&raw, block, nil)
+	require.NoError(t, err)
+	return raw.Bytes()
+}
+
+// writeNonCanonicalBlockFrame shifts the signed-block offset by one and inserts a gap byte
+// before the block, which permissive SSZ decoding accepts as the same block.
+func writeNonCanonicalBlockFrame(t *testing.T, block *cltypes.SignedBeaconBlock) []byte {
+	t.Helper()
+	frame := writeBlockFrame(t, block)
+	payload := frame[41:]
+	require.Greater(t, len(payload), 100)
+	require.Equal(t, uint32(100), binary.LittleEndian.Uint32(payload))
+
+	inflated := make([]byte, 0, len(payload)+1)
+	inflated = append(inflated, payload[:100]...)
+	inflated = append(inflated, 0)
+	inflated = append(inflated, payload[100:]...)
+	binary.LittleEndian.PutUint32(inflated, 101)
+
+	out := make([]byte, 41, 41+len(inflated))
+	copy(out, frame[:41])
+	binary.BigEndian.PutUint64(out[33:41], uint64(len(inflated)))
+	return append(out, inflated...)
 }
 
 // panicOnCallBlockReader is a mock ExecutionBlockReaderByNumber that panics

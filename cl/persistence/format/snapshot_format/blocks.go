@@ -222,6 +222,9 @@ func readBlockHeaderFromSnapshot(r io.Reader, cfg *clparams.BeaconChainConfig, e
 		}
 		var decodedBodyRoot common.Hash
 		if expectedVersion != nil {
+			if err := checkCanonicalBlockEncoding(buffer.Bytes(), block); err != nil {
+				return nil, 0, common.Hash{}, common.Hash{}, err
+			}
 			root, err := block.Block.Body.HashSSZ()
 			if err != nil {
 				return nil, 0, common.Hash{}, common.Hash{}, err
@@ -248,6 +251,9 @@ func readBlockHeaderFromSnapshot(r io.Reader, cfg *clparams.BeaconChainConfig, e
 	}
 	var decodedBodyRoot common.Hash
 	if expectedVersion != nil {
+		if err := checkCanonicalBlockEncoding(buffer.Bytes(), blindedBlock); err != nil {
+			return nil, 0, common.Hash{}, common.Hash{}, err
+		}
 		decodedBodyRoot, err = hashStoredBlindedBody(blindedBlock.Block.Body)
 		if err != nil {
 			return nil, 0, common.Hash{}, common.Hash{}, err
@@ -270,6 +276,23 @@ func readBlockHeaderFromSnapshot(r io.Reader, cfg *clparams.BeaconChainConfig, e
 	blockNumber := blindedBlock.Block.Body.ExecutionPayload.BlockNumber
 	blockHash := blindedBlock.Block.Body.ExecutionPayload.BlockHash
 	return blockHeader, blockNumber, blockHash, decodedBodyRoot, nil
+}
+
+type sszEncodable interface {
+	EncodeSSZ(buf []byte) ([]byte, error)
+}
+
+// checkCanonicalBlockEncoding rejects payloads that decode to the stored block but do not re-encode
+// to the same bytes, such as non-canonical container offsets with gaps.
+func checkCanonicalBlockEncoding(encoded []byte, block sszEncodable) error {
+	canonical, err := block.EncodeSSZ(nil)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(canonical, encoded) {
+		return errors.New("beacon snapshot block is not canonically SSZ encoded")
+	}
+	return nil
 }
 
 func hashStoredBlindedBody(body *cltypes.BlindedBeaconBody) (common.Hash, error) {
@@ -352,6 +375,9 @@ func readBeaconBlockBodyFromSnapshot(r io.Reader, cfg *clparams.BeaconChainConfi
 			return nil, err
 		}
 		if verifyBodyRoot {
+			if err := checkCanonicalBlockEncoding(buffer.Bytes(), block); err != nil {
+				return nil, err
+			}
 			decodedBodyRoot, err := block.Block.Body.HashSSZ()
 			if err != nil {
 				return nil, err
@@ -369,6 +395,9 @@ func readBeaconBlockBodyFromSnapshot(r io.Reader, cfg *clparams.BeaconChainConfi
 		return nil, err
 	}
 	if verifyBodyRoot {
+		if err := checkCanonicalBlockEncoding(buffer.Bytes(), blindedBlock); err != nil {
+			return nil, err
+		}
 		decodedBodyRoot, err := hashStoredBlindedBody(blindedBlock.Block.Body)
 		if err != nil {
 			return nil, err
