@@ -103,9 +103,10 @@ func TestCalcBaseFee(t *testing.T) {
 		{initial, 20000000, 10000000, initial},                    // usage == target
 		{initial, 20000000, 9000000, uint256.NewInt(987500000)},   // usage below target
 		{initial, 20000000, 11000000, uint256.NewInt(1012500000)}, // usage above target
-		{large, 30000000, 0, uint256.MustFromHex("0xe00000000000000000000000000000000000000000000000000000000007")},
-		{large, 30000000, 21000, uint256.MustFromHex("0xe00b780346dc5d63886594af4f0d844d013a92a305532617c1bda5119ce7")},
-		{large, 30000000, 30000000, uint256.MustFromHex("0x1200000000000000000000000000000000000000000000000000000000007")},
+
+		{large, 30000000, 0, uint256.MustFromHex("0xe00000000000000000000000000000000000000000000000000000000007")},         // usage below target
+		{large, 30000000, 21000, uint256.MustFromHex("0xe00b780346dc5d63886594af4f0d844d013a92a305532617c1bda5119ce7")},     // dividing by the denominator before the scaling gives one wei more
+		{large, 30000000, 30000000, uint256.MustFromHex("0x1200000000000000000000000000000000000000000000000000000000007")}, // usage above target
 	}
 	for i, test := range tests {
 		parent := &types.Header{
