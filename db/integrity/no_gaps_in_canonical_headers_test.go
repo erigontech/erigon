@@ -17,18 +17,25 @@
 package integrity
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"testing"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -112,4 +119,87 @@ func TestIntegrityChecksKeepProblemsOnCancel(t *testing.T) {
 	err = SnapBlocksRead(ctx, db, cancelOnRead{cancel: cancel}, 0, 0, false)
 	require.ErrorIs(t, err, context.Canceled)
 	require.ErrorIs(t, err, ErrIntegrity)
+}
+
+type dbCanonicalBlocks struct {
+	dbservices.FullBlockReader
+}
+
+func (dbCanonicalBlocks) Integrity(context.Context, kv.Getter) error { return nil }
+func (dbCanonicalBlocks) FrozenBlocks() uint64                       { return 0 }
+func (dbCanonicalBlocks) CanonicalHash(_ context.Context, tx kv.Getter, n uint64) (common.Hash, bool, error) {
+	hash, err := rawdb.ReadCanonicalHash(tx, n)
+	return hash, hash != (common.Hash{}), err
+}
+
+func storeNoGapsChain(t *testing.T, blocks, txnsPerBlock int) (kv.RwDB, []common.Hash, []types.BaseTxnID) {
+	t.Helper()
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signer := types.LatestSigner(chain.AllProtocolChanges)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	hashes := make([]common.Hash, blocks+1)
+	bases := make([]types.BaseTxnID, blocks+1)
+	var nonce uint64
+	for n := 1; n <= blocks; n++ {
+		txns := make(types.Transactions, txnsPerBlock)
+		raw := make([][]byte, txnsPerBlock)
+		senders := make([]common.Address, txnsPerBlock)
+		for i := range txns {
+			txns[i], err = types.SignTx(types.NewTransaction(nonce, common.Address{2}, uint256.NewInt(1), 21_000, uint256.NewInt(common.GWei), nil), *signer, key)
+			require.NoError(t, err)
+			nonce++
+			var buf bytes.Buffer
+			require.NoError(t, txns[i].MarshalBinary(&buf))
+			raw[i] = buf.Bytes()
+			senders[i] = crypto.PubkeyToAddress(key.PublicKey)
+		}
+		header := &types.Header{Number: *uint256.NewInt(uint64(n)), TxHash: types.DeriveSha(txns)}
+		hashes[n] = header.Hash()
+		require.NoError(t, rawdb.WriteHeader(tx, header))
+		require.NoError(t, rawdb.WriteCanonicalHash(tx, hashes[n], uint64(n)))
+		_, err = rawdb.WriteRawBody(tx, hashes[n], uint64(n), &types.RawBody{Transactions: raw})
+		require.NoError(t, err)
+		require.NoError(t, rawdb.WriteSenders(tx, hashes[n], uint64(n), senders))
+		body, err := rawdb.ReadBodyForStorageByKey(tx, dbutils.BlockBodyKey(uint64(n), hashes[n]))
+		require.NoError(t, err)
+		bases[n] = body.BaseTxnID
+	}
+	require.NoError(t, stages.SaveStageProgress(tx, stages.Headers, uint64(blocks+1)))
+	require.NoError(t, tx.Commit())
+	return db, hashes, bases
+}
+
+func TestNoGapsInCanonicalHeadersAcceptsMatchingBodies(t *testing.T) {
+	db, hashes, _ := storeNoGapsChain(t, 2, 3)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return rawdb.WriteSenders(tx, hashes[2], 2, nil)
+	}))
+
+	require.NoError(t, NoGapsInCanonicalHeaders(t.Context(), db, dbCanonicalBlocks{}, false))
+}
+
+func TestNoGapsInCanonicalHeadersReportsMissingTxnRow(t *testing.T) {
+	db, _, bases := storeNoGapsChain(t, 2, 3)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.EthTx, binary.BigEndian.AppendUint64(nil, bases[1].At(2)))
+	}))
+
+	err := NoGapsInCanonicalHeaders(t.Context(), db, dbCanonicalBlocks{}, true)
+
+	require.ErrorContains(t, err, "body txns do not match header TxHash: 1")
+}
+
+func TestNoGapsInCanonicalHeadersReportsShortSenderList(t *testing.T) {
+	db, hashes, _ := storeNoGapsChain(t, 2, 3)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return rawdb.WriteSenders(tx, hashes[1], 1, []common.Address{{1}})
+	}))
+
+	err := NoGapsInCanonicalHeaders(t.Context(), db, dbCanonicalBlocks{}, true)
+
+	require.ErrorContains(t, err, "senders do not match body txns: 1 (1 senders, 3 txns)")
 }

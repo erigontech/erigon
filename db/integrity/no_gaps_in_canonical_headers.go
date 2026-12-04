@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 func NoGapsInCanonicalHeaders(ctx context.Context, db kv.RoDB, br dbservices.FullBlockReader, failFast bool) error {
@@ -77,9 +78,30 @@ func NoGapsInCanonicalHeaders(ctx context.Context, db kv.RoDB, br dbservices.Ful
 			err = fmt.Errorf("header not found: %d", i)
 			panic(err)
 		}
-		body, _, _ := rawdb.ReadBody(tx, hash, i)
+		body, err := rawdb.ReadBodyWithTransactions(tx, hash, i)
+		if err != nil {
+			if err := probs.report(failFast, fmt.Errorf("body txns not readable: %d: %w", i, err)); err != nil {
+				return err
+			}
+			continue
+		}
 		if body == nil {
 			if err := probs.report(failFast, fmt.Errorf("body not found: %d", i)); err != nil {
+				return err
+			}
+			continue
+		}
+		if types.DeriveSha(types.Transactions(body.Transactions)) != header.TxHash {
+			if err := probs.report(failFast, fmt.Errorf("body txns do not match header TxHash: %d", i)); err != nil {
+				return err
+			}
+		}
+		senders, err := rawdb.ReadSenders(tx, hash, i)
+		if err != nil {
+			return fmt.Errorf("read senders %d: %w", i, err)
+		}
+		if len(senders) > 0 && len(senders) != len(body.Transactions) {
+			if err := probs.report(failFast, fmt.Errorf("senders do not match body txns: %d (%d senders, %d txns)", i, len(senders), len(body.Transactions))); err != nil {
 				return err
 			}
 		}
