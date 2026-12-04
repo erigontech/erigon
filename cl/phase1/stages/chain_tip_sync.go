@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"sync"
 	"time"
@@ -197,7 +196,9 @@ func startFetchingBlocksMissedByGossipAfterSomeTime(ctx context.Context, cfg *Cf
 			}
 		case blocks.Data[len(blocks.Data)-1].Block.Slot > highestSeen:
 			cfg.recordStall(false, highestSeen)
-		default:
+		// Inside the head tolerance a late block can still answer the overlap, so an overlap-only reply
+		// needs no probe until the clock is past highestSeen+8.
+		case !forkchoice.HeadSlotReady(highestSeen, currentSlot):
 			probeChainTipSuffix(ctx, cfg, blocks, from, count, highestSeen, currentSlot)
 		}
 
@@ -215,26 +216,12 @@ func startFetchingBlocksMissedByGossipAfterSomeTime(ctx context.Context, cfg *Cf
 	}
 }
 
-// chainTipProbeRange returns the range strictly above highestSeen that is worth a follow-up request after an
-// overlap-only reply, or ok=false when the reply covered nothing above the sample or no slot above it can be
-// requested yet.
-func chainTipProbeRange(from, count, highestSeen, currentSlot uint64) (start, probeCount uint64, ok bool) {
-	if highestSeen == math.MaxUint64 || count == 0 || from > highestSeen || highestSeen-from >= count-1 {
-		return 0, 0, false
-	}
-	start = highestSeen + 1
-	if start > currentSlot {
-		return 0, 0, false
-	}
-	return start, min(count-(start-from), currentSlot-start+1), true
-}
-
 // probeChainTipSuffix asks the peer that served an overlap-only reply for the slots above the sampled tip, so a
 // peer answering every round with our own tip cannot hide an empty chain suffix. Only an affirmative empty reply
 // marks the stall; newer blocks clear it and join the batch for the normal import, and a failed probe changes
 // neither the batch nor the signal.
 func probeChainTipSuffix(ctx context.Context, cfg *Cfg, batch *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], from, count, highestSeen, currentSlot uint64) {
-	start, probeCount, ok := chainTipProbeRange(from, count, highestSeen, currentSlot)
+	start, probeCount, ok := network.OverlapProbeRange(from, count, highestSeen, currentSlot)
 	if !ok || cfg.rpc == nil || batch.Peer == "" {
 		return
 	}
@@ -251,7 +238,7 @@ func probeChainTipSuffix(ctx context.Context, cfg *Cfg, batch *peers.PeeredObjec
 		}
 		return
 	}
-	if !slotsIncreasingWithin(suffix, start, probeCount) {
+	if !network.SlotsIncreasingWithin(suffix, start, probeCount) {
 		return
 	}
 	cfg.recordStall(false, highestSeen)
@@ -370,7 +357,7 @@ func fetchLinkedAncestors(ctx context.Context, cfg *Cfg, peer string, orphan *cl
 			continue
 		case len(blocks) == 0:
 			return nil, fmt.Errorf("empty response, blocks fetched before: %d", len(fetched))
-		case !slotsIncreasingWithin(blocks, next, count):
+		case !network.SlotsIncreasingWithin(blocks, next, count):
 			return nil, errors.New("response slots out of range or not increasing")
 		}
 		fetched = append(fetched, blocks...)
@@ -383,15 +370,6 @@ func fetchLinkedAncestors(ctx context.Context, cfg *Cfg, peer string, orphan *cl
 		return nil, fmt.Errorf("request cap of %d reached", maxAncestorLookupRequests)
 	}
 	return nil, errors.New("window does not link the orphan to a known block")
-}
-
-func slotsIncreasingWithin(blocks []*cltypes.SignedBeaconBlock, from, count uint64) bool {
-	for i, block := range blocks {
-		if block.Block.Slot < from || block.Block.Slot-from >= count || i > 0 && block.Block.Slot <= blocks[i-1].Block.Slot {
-			return false
-		}
-	}
-	return true
 }
 
 // linkedAncestors returns the blocks that chain by parent root from missing down to a block fork

@@ -24,21 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/utils/eth_clock"
-	"github.com/erigontech/erigon/common"
 )
-
-const aggregateTestGenesisTime = 1_000_000
-
-var aggregateTestNetworkConfig = &clparams.NetworkConfig{
-	AttestationPropagationSlotRange: 32,
-	MaximumGossipClockDisparity:     clparams.ConfigDurationMSec(500 * time.Millisecond),
-}
-
-func clockAtSlot(cfg *clparams.BeaconChainConfig, slot uint64, offset time.Duration) eth_clock.EthereumClock {
-	now := time.Unix(int64(aggregateTestGenesisTime+cfg.SecondsPerSlot*slot), 0).Add(offset)
-	return eth_clock.NewEthereumClockWithNow(aggregateTestGenesisTime, common.Hash{}, cfg, func() time.Time { return now })
-}
 
 // TestInGossipSlotWindow covers the slot window that the attestation and aggregate services share.
 func TestInGossipSlotWindow(t *testing.T) {

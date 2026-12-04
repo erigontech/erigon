@@ -205,28 +205,6 @@ func installTipOnlyRangePeer(t *testing.T, f *forwardSyncTipFixture, blocks []*c
 	return peer
 }
 
-func TestChainTipProbeRange(t *testing.T) {
-	for _, tc := range []struct {
-		name                                  string
-		from, count, highestSeen, currentSlot uint64
-		wantStart, wantCount                  uint64
-		wantOK                                bool
-	}{
-		{"suffix above the sample", 62, 15, 64, 73, 65, 9, true},
-		{"reply did not reach above the sample", 62, 3, 64, 64, 0, 0, false},
-		{"no slot above the sample exists yet", 62, 15, 64, 64, 0, 0, false},
-		{"highest seen at the uint64 bound", 0, 4, math.MaxUint64, math.MaxUint64, 0, 0, false},
-		{"suffix capped to the original request", 62, 15, 64, 1000, 65, 12, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			start, count, ok := chainTipProbeRange(tc.from, tc.count, tc.highestSeen, tc.currentSlot)
-			require.Equal(t, tc.wantOK, ok)
-			require.Equal(t, tc.wantStart, start)
-			require.Equal(t, tc.wantCount, count)
-		})
-	}
-}
-
 func collectChainTipReplies(t *testing.T, cfg *Cfg, replies <-chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], count int) []*peers.PeeredObject[[]*cltypes.SignedBeaconBlock] {
 	t.Helper()
 	collected := make([]*peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 0, count)
@@ -285,6 +263,35 @@ func TestChainTipSyncProbesPastOverlapAtPeerTip(t *testing.T) {
 			require.Equal(t, ancestorPeer, probe.pid)
 		}
 		require.True(t, store.StallObserved(f.cfg.ethClock.GetCurrentSlot()))
+	})
+}
+
+func TestChainTipSyncSkipsTheProbeForAMissedSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newForwardSyncTipFixture(t, 1, true)
+		store := f.cfg.forkChoice
+		head := store.HighestSeen()
+		peer := installTipOnlyRangePeer(t, f, []*cltypes.SignedBeaconBlock{f.tip}, func(uint64) []*cltypes.SignedBeaconBlock { return nil })
+		peer.onRequest = func(ctx context.Context) {
+			if peer.requests[len(peer.requests)-1].start > head {
+				<-ctx.Done()
+			}
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		replies := make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock])
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			startFetchingBlocksMissedByGossipAfterSomeTime(ctx, f.cfg, Args{targetSlot: math.MaxUint64}, replies, make(chan error, 1))
+		}()
+		reply := collectChainTipReplies(t, f.cfg, replies, 1)[0]
+		cancel()
+		<-done
+
+		require.Equal(t, head, reply.Data[len(reply.Data)-1].Block.Slot)
+		require.Empty(t, probeRequests(peer, head), "a missed slot is still inside the head tolerance")
+		require.Len(t, peer.requests, 1)
 	})
 }
 

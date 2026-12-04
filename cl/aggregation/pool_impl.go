@@ -585,8 +585,14 @@ func (p *aggregationPoolImpl) maxCommitteeAggregates() int {
 	return 2 * int(p.beaconConfig.SlotsPerEpoch*p.beaconConfig.MaxCommitteesPerSlot) * maxDataPerCommittee
 }
 
+// slotIsStale reports whether gossip no longer accepts attestations for targetSlot. Before Deneb that is
+// after ATTESTATION_PROPAGATION_SLOT_RANGE slots. From Deneb (EIP-7045) it is once the epoch is older than the previous one.
 func (p *aggregationPoolImpl) slotIsStale(targetSlot uint64) bool {
 	curSlot := p.ethClock.GetCurrentSlot()
+	currentEpoch := p.ethClock.GetEpochAtSlot(curSlot)
+	if p.ethClock.StateVersionByEpoch(currentEpoch).AfterOrEqual(clparams.DenebVersion) {
+		return p.ethClock.GetEpochAtSlot(targetSlot)+1 < currentEpoch
+	}
 	if curSlot <= targetSlot {
 		// Avoid subtracting unsigned integers
 		return false
