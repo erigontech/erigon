@@ -405,6 +405,59 @@ func TestDeferredBlobProofFailureSkipsSenderPenalty(t *testing.T) {
 	require.Contains(t, pool.byHash, string(highest.IDHash[:]), "a skipped input must not evict a transaction")
 }
 
+func TestPreparationResumesAfterSkippedSenderPenalty(t *testing.T) {
+	ctx := t.Context()
+	pool, penalized, highest := blobPoolWithSenderOverAccountSlots(t)
+	sender := common.Address{1}
+	first, deferred := makeBlobSlot(1, false), makeBlobSlot(2, false)
+	penalty := newTestSenderTxnSlot(t, penalized, 2)
+	limit := max(first.GetGas(), penalty.GetGas())
+	ordinary := encodeRemoteTxn(t, newTestTxnSlot(1, 0, 1, 2, limit+1))
+	var slots TxnSlots
+	slots.Append(&first, sender[:], false)
+	slots.Append(penalty, penalized[:], false)
+	slots.Append(&deferred, sender[:], false)
+	slots.Append(ordinary, sender[:], false)
+	peer := remoteSource{peerID: gointerfaces.ConvertHashToH512([64]byte{1})}
+	otherPeer := remoteSource{peerID: gointerfaces.ConvertHashToH512([64]byte{2})}
+	batch := newAdmissionBatch(slots, []remoteSource{peer, peer, otherPeer, otherPeer})
+	admit := func() error {
+		return pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+			if err := pool.validateTxns(&batch, view); err != nil {
+				return err
+			}
+			_, err := pool.addTxns(view, batch.txns, batch.cellsByHash, false)
+			return err
+		})
+	}
+
+	pool.blockGasLimit.Store(limit)
+	require.ErrorIs(t, admit(), errPreparationRequired)
+	require.True(t, batch.txns[1].plannedEviction)
+	require.Equal(t, txpoolcfg.GasLimitTooHigh, batch.txns[3].reason)
+
+	// Start preparation with a recorded sidecar rejection. Skipping that peer's
+	// penalty cancels its eviction, so the remaining inputs need a fresh plan.
+	batch.txns[0].fixedReason = txpoolcfg.UnmatchedBlobTxExt
+	batch.txns[0].needsPreparation = false
+	pool.blockGasLimit.Store(ordinary.GetGas())
+	var err error
+	for range 2 {
+		require.NoError(t, pool.prepareCandidates(ctx, &batch))
+		err = admit()
+		require.NotEqual(t, txpoolcfg.GasLimitTooHigh, batch.txns[3].reason, "the ordinary input now fits the block gas limit")
+		if err == nil {
+			break
+		}
+		require.ErrorIs(t, err, errPreparationRequired)
+	}
+	require.NoError(t, err, "one retry must suffice to prepare the independent blob after the eviction is canceled")
+	require.Equal(t, []txpoolcfg.DiscardReason{
+		txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.Success, txpoolcfg.Success,
+	}, batch.reasons())
+	require.Contains(t, pool.byHash, string(highest.IDHash[:]))
+}
+
 func TestSkippedSenderPenaltyDoesNotMakeLaterBlobEligible(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
