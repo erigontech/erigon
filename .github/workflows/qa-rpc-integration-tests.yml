@@ -109,6 +109,12 @@ jobs:
         run: |
           python3 $ERIGON_QA_PATH/test_system/db-producer/pause_production.py || true
 
+      - name: Inspect local reference schemas
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          GOEXPERIMENT=jsonv2 go run .github/workflows/scripts/qa_reference_inventory.go \
+            /opt/erigon-versions/reference-version* /opt/erigon-versions/version-*
+
       - name: Restore rpc-tests cache
         uses: actions/cache@v6
         with:
