@@ -385,6 +385,36 @@ func TestAdoptedCodeWriteOwnsReaderBytes(t *testing.T) {
 	require.Equal(t, want, write.Val)
 }
 
+func TestRepeatedAdoptionSharesOneCopy(t *testing.T) {
+	first, second := accounts.NewCode([]byte{1}), accounts.NewCode([]byte{2})
+	adopter := accounts.InternAddress([20]byte{2})
+	other := accounts.InternAddress([20]byte{3})
+	ibs := New(NewNoopReader())
+	defer ibs.Close()
+	ibs.SetTxContext(1, 0)
+	adopt := func(addr accounts.Address, code accounts.Code) *byte {
+		t.Helper()
+		require.NoError(t, ibs.AdoptCode(addr, code))
+		stored, err := ibs.GetCode(addr)
+		require.NoError(t, err)
+		require.Equal(t, code.Bytes, stored)
+		return &stored[0]
+	}
+
+	firstCopy := adopt(adopter, first)
+	secondCopy := adopt(adopter, second)
+	require.Same(t, firstCopy, adopt(adopter, first))
+	sameCodeFromAnotherRead := accounts.NewCode(bytes.Clone(first.Bytes))
+	require.Same(t, firstCopy, adopt(other, sameCodeFromAnotherRead))
+
+	ibs.EndTransaction()
+	ibs.SetTxContext(1, 1)
+	nextCopy := adopt(other, second)
+	require.NotSame(t, secondCopy, nextCopy, "copies are scoped to one transaction")
+	ibs.Reset()
+	require.NotSame(t, nextCopy, adopt(other, second), "reset also drops the transaction's copies")
+}
+
 func TestAdoptionTracesPrecedingTransactionCode(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{1})
 	old, preceding := accounts.NewCode([]byte{1}), accounts.NewCode([]byte{2})

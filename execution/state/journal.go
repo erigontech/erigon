@@ -102,6 +102,8 @@ type journal struct {
 	dirties map[accounts.Address]int // Dirty accounts and the number of changes
 	entries []journalEntry           // Current changes tracked by the journal
 	epoch   uint64                   // Moves on every revert, reset and unjournalled state change
+
+	adoptedCode map[accounts.CodeHash][]byte
 }
 
 // newJournal gets a journal from the pool.
@@ -120,6 +122,7 @@ func (j *journal) Reset() {
 	clear(j.entries)
 	j.entries = j.entries[:0]
 	clear(j.dirties)
+	j.adoptedCode = nil
 }
 
 // push appends e, doubling the capacity when it is full: append grows a large slice by

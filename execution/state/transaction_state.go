@@ -1456,9 +1456,19 @@ func (ibs *TransactionState) SetCode(addr accounts.Address, code []byte, reason 
 }
 
 // AdoptCode keeps the source's hash and copies its bytecode because the write
-// can outlive the database transaction that supplied the bytes.
+// can outlive the database transaction that supplied the bytes. Writes and undo
+// entries share one copy per hash, even when different accounts adopt the code.
 func (ibs *TransactionState) AdoptCode(addr accounts.Address, code accounts.Code) error {
-	code.Bytes = bytes.Clone(code.Bytes)
+	j := ibs.journal
+	if j.adoptedCode == nil {
+		j.adoptedCode = make(map[accounts.CodeHash][]byte)
+	}
+	owned, ok := j.adoptedCode[code.Hash]
+	if !ok {
+		owned = bytes.Clone(code.Bytes)
+		j.adoptedCode[code.Hash] = owned
+	}
+	code.Bytes = owned
 	return ibs.setCode(addr, code, tracing.CodeChangeAdoption)
 }
 
