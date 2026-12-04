@@ -30,6 +30,10 @@ type Ro []byte
 // force them out.
 type Rw []byte
 
+// Scratch is a writable view of a temporary file. The view stays valid after
+// the file is closed. Unmap releases it without forcing dirty pages to disk.
+type Scratch []byte
+
 // OpenRo by-default sets MADV_RANDOM - because all files size >> RAM
 // mmap 1 file multiple times with different `madv` - is ok (Linux supports)
 // mmap 1 file-region multiple times with different `madv` - is ok (Linux supports)

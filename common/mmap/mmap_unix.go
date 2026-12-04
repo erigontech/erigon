@@ -32,6 +32,13 @@ import (
 
 var osPageSize = uintptr(os.Getpagesize())
 
+func OpenScratch(f *os.File, size int) (Scratch, error) {
+	m, err := OpenRw(f, size)
+	return Scratch(m), err
+}
+
+func (m *Scratch) Unmap() error { return (*Rw)(m).Unmap() }
+
 // pageAligned returns the sub-slice of m starting at a page boundary, which is
 // what madvise(2) requires of its address. The tail is left alone: the kernel
 // rounds the length up to a whole page, and mmap only ever hands out whole pages.
