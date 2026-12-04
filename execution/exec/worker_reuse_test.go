@@ -53,8 +53,10 @@ func TestParkDropsTheRunBindings(t *testing.T) {
 	blockCtx := evmtypes.BlockContext{GetHash: func(uint64) (common.Hash, error) { return common.Hash{}, nil }}
 	w.evm.ResetBetweenBlocks(blockCtx, txCtx, ibs, vm.Config{Tracer: callTracer.Tracer().Hooks}, blockCtx.Rules(chain.AllProtocolChanges))
 
+	runEVM := w.evm
 	w.Park()
 
+	require.NotSame(t, runEVM, w.evm, "a parked worker keeps the run's EVM")
 	require.Nil(t, w.chainTx, "a parked worker keeps the run's read tx")
 	require.Nil(t, w.rs, "a parked worker keeps the run's state")
 	require.Nil(t, w.stateReader)
@@ -87,7 +89,9 @@ func TestACancelReachesOnlyItsOwnRun(t *testing.T) {
 
 		second, cancelSecond := context.WithCancel(t.Context())
 		defer cancelSecond()
-		w.Rebind(second, nil)
+		metrics := NewWorkerMetrics()
+		w.Rebind(second, metrics)
+		require.Same(t, metrics, w.metrics)
 		synctest.Wait()
 		require.False(t, w.evm.Cancelled(), "the finished run's cancel reached the next run")
 
