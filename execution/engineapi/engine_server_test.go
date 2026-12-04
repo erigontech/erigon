@@ -970,10 +970,12 @@ func TestGetBlobsV4WithTxPool(t *testing.T) {
 
 func TestGetBlobsV2AndV3ReturnNullWhileSyncing(t *testing.T) {
 	hash, bundle, _ := getBlobsV4Fixture(t, 1)
-	// The download never gets past the current header lookup, so the
-	// downloader stays in the Syncing state.
+	// The download waits in the current header lookup until cleanup, so the
+	// downloader stays in the Syncing state during the test.
+	release := make(chan struct{})
 	stub := &stubExecutionModule{currentHeaderFunc: func(context.Context) (*types.Header, error) {
-		select {}
+		<-release
+		return &types.Header{}, nil
 	}}
 	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, allForksChainConfig(), ethconfig.Sync{}, nil)
 	srv := &EngineServer{logger: log.New(), blobGetter: blobGetterMap{hash: bundle}, blockDownloader: downloader}
@@ -982,15 +984,25 @@ func TestGetBlobsV2AndV3ReturnNullWhileSyncing(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, resp, 1)
 
-	require.True(t, downloader.StartDownloading(common.Hash{0x1}, nil, engine_block_downloader.NewPayloadTrigger))
+	// The chain tip is far from the current head, so after the release the
+	// gap check ends the download and the downloader returns to Idle.
+	chainTip := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(10)}, nil)
+	require.True(t, downloader.StartDownloading(common.Hash{0x1}, chainTip, engine_block_downloader.NewPayloadTrigger))
+	t.Cleanup(func() {
+		close(release)
+		require.Eventually(t, func() bool { return downloader.Status() == engine_block_downloader.Idle }, 10*time.Second, time.Millisecond)
+	})
 	require.Equal(t, engine_block_downloader.Syncing, downloader.Status())
-	for _, hashes := range [][]common.Hash{{hash}, {}} {
-		resp, err = srv.GetBlobsV2(t.Context(), hashes)
-		require.NoError(t, err)
-		require.Nil(t, resp)
-		resp, err = srv.GetBlobsV3(t.Context(), hashes)
-		require.NoError(t, err)
-		require.Nil(t, resp)
+	for _, blobGetter := range []txpool.BlobGetter{blobGetterMap{hash: bundle}, nil} {
+		srv.blobGetter = blobGetter
+		for _, hashes := range [][]common.Hash{{hash}, {}} {
+			resp, err = srv.GetBlobsV2(t.Context(), hashes)
+			require.NoError(t, err)
+			require.Nil(t, resp)
+			resp, err = srv.GetBlobsV3(t.Context(), hashes)
+			require.NoError(t, err)
+			require.Nil(t, resp)
+		}
 	}
 }
 
