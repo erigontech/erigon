@@ -283,6 +283,7 @@ The following table shows the current implementation status of Erigon's RPC daem
 | eth_getBlockAccessList                     | Yes     | Added in Amsterdam (EIP-7928)                         |
 |                                            |         |                                                       |
 | eth_getTransactionByHash                   | Yes     |                                                       |
+| eth_getTransactionBySenderAndNonce         | Yes     |                                                       |
 | eth_getRawTransactionByHash                | Yes     |                                                       |
 | eth_getTransactionByBlockHashAndIndex      | Yes     |                                                       |
 | eth_getRawTransactionByBlockHashAndIndex   | Yes     |                                                       |
