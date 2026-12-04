@@ -1526,13 +1526,13 @@ func (p *TxPool) blobLimitReason(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardRe
 	added := p.addedBlobs(txn)
 	if blobs := p.all.blobCount(txn.SenderID) + added; !isLocal && blobs > p.cfg.BlobSlots {
 		if txn.Traced {
-			p.logger.Info(fmt.Sprintf("TX TRACING: validateTx sender blob limit exceeded idHash=%x blobs=%d, limit=%d", txn.IDHash, blobs, p.cfg.BlobSlots))
+			p.logger.Info(fmt.Sprintf("TX TRACING: sender blob limit exceeded idHash=%x blobs=%d, limit=%d", txn.IDHash, blobs, p.cfg.BlobSlots))
 		}
 		return txpoolcfg.BlobSlotsOverflow
 	}
 	if added > 0 && p.totalBlobsInPool.Load() >= p.cfg.TotalBlobPoolLimit {
 		if txn.Traced {
-			p.logger.Info(fmt.Sprintf("TX TRACING: validateTx total blobs limit reached in pool limit=%d current blobs=%d", p.cfg.TotalBlobPoolLimit, p.totalBlobsInPool.Load()))
+			p.logger.Info(fmt.Sprintf("TX TRACING: total blobs limit reached in pool limit=%d current blobs=%d", p.cfg.TotalBlobPoolLimit, p.totalBlobsInPool.Load()))
 		}
 		return txpoolcfg.BlobPoolOverflow
 	}
@@ -1540,20 +1540,11 @@ func (p *TxPool) blobLimitReason(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardRe
 	return txpoolcfg.Success
 }
 
-// pooledSameNonce returns the pooled txn that txn would replace. Account nonces and keyed sequences can have
-// equal values without conflicting.
-func (p *TxPool) pooledSameNonce(txn *TxnSlot) *metaTxn {
-	if txn.hasKeyedNonce() {
-		return nil
-	}
-	return p.all.get(txn.SenderID, txn.Nonce)
-}
-
 // addedBlobs is how many blobs txn adds to the pool. A replacement adds only the blobs above the replaced txn's.
 func (p *TxPool) addedBlobs(txn *TxnSlot) uint64 {
 	blobs := uint64(len(txn.GetBlobHashes()))
-	if mt := p.pooledSameNonce(txn); mt != nil {
-		return blobs - min(blobs, uint64(len(mt.TxnSlot.GetBlobHashes())))
+	if found, _ := p.all.tree.Get(newMetaTxn(txn, false, 0)); found != nil {
+		return blobs - min(blobs, uint64(len(found.TxnSlot.GetBlobHashes())))
 	}
 	return blobs
 }

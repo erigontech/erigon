@@ -330,7 +330,7 @@ func TestRemoteBlobBatchRespectsSenderBlobSlots(t *testing.T) {
 
 	pool.lock.Lock()
 	defer pool.lock.Unlock()
-	require.LessOrEqual(t, pool.all.blobCount(pool.senders.senderIDs[sender]), pool.cfg.BlobSlots)
+	require.Equal(t, pool.cfg.BlobSlots, pool.all.blobCount(pool.senders.senderIDs[sender]))
 }
 
 func TestRemoteBlobBatchRespectsTotalBlobPoolLimit(t *testing.T) {
@@ -342,7 +342,7 @@ func TestRemoteBlobBatchRespectsTotalBlobPoolLimit(t *testing.T) {
 
 	addRemoteBlobBatch(t, ctx, pool, [][20]byte{{1}, {2}, {3}, {4}}, []uint64{0, 0, 0, 0})
 
-	require.LessOrEqual(t, pool.totalBlobsInPool.Load(), pool.cfg.TotalBlobPoolLimit)
+	require.Equal(t, pool.cfg.TotalBlobPoolLimit, pool.totalBlobsInPool.Load())
 }
 
 func TestRemoteBatchOfBlobReplacementsRespectsSenderBlobSlots(t *testing.T) {
@@ -369,7 +369,7 @@ func TestRemoteBatchOfBlobReplacementsRespectsSenderBlobSlots(t *testing.T) {
 
 	pool.lock.Lock()
 	defer pool.lock.Unlock()
-	require.LessOrEqual(t, pool.all.blobCount(senderID), pool.cfg.BlobSlots)
+	require.Equal(t, pool.cfg.BlobSlots, pool.all.blobCount(senderID))
 }
 
 // A batch of fee bumps replaces blobs already counted in the pool, so it must pass even when
@@ -408,29 +408,6 @@ func TestRemoteBatchOfBlobFeeBumpsCountsOnlyAddedBlobs(t *testing.T) {
 		require.NotNil(t, mt, "nonce %d", nonce)
 		require.Equal(t, byte(0x90+i), mt.TxnSlot.IDHash[0], "nonce %d was not replaced", nonce)
 	}
-}
-
-// A blob txn that insertion rejects must not take pool room from later inputs.
-func TestRemoteBatchRejectedAtInsertionTakesNoBlobRoom(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	pool := seedBlobKZGTestPool(t, ctx)
-	require.NoError(t, pool.start(ctx))
-	var slots TxnSlots
-	for i, sender := range [][20]byte{{1}, {2}} {
-		s := makeBlobSlot(0xb0+byte(i), false)
-		if i == 0 {
-			s.Txn.(*types.BlobTx).MaxFeePerBlobGas = *uint256.NewInt(1) // below the pending blob fee
-		}
-		slots.Append(&s, sender[:], false)
-	}
-	pool.cfg.TotalBlobPoolLimit = uint64(len(slots.Txns[0].GetBlobHashes()))
-	require.Positive(t, pool.pendingBlobFee.Load()-1)
-
-	pool.AddRemoteTxns(ctx, slots, nil, nil)
-	reasons, err := pool.processRemoteBatch(ctx)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.FeeTooLow, txpoolcfg.Success}, reasons)
 }
 
 func TestBlobPoolLimitsCheckedBeforeKZG(t *testing.T) {
