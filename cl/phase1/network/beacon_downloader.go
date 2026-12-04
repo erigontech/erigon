@@ -265,9 +265,9 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 		}
 		highestSlotProcessed, _, _ := f.progressSnapshot()
 		httpBlocks, httpErr := fetchBlocksFromBeaconAPI(requestCtx, f.httpFallbackURL, httpStart, httpCount, f.beaconCfg)
+		clearStallOnNewerBlock(httpBlocks)
 		switch {
 		case httpErr == nil && len(httpBlocks) > 0:
-			clearStallOnNewerBlock(httpBlocks)
 			if !commitHTTPBlocks(highestSlotProcessed, httpStart, httpCount, completedHTTPCount, hadGloasPending, httpBlocks) {
 				f.httpPreferred.Store(false)
 			}
@@ -377,9 +377,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					return
 				}
 				httpBlocks, httpErr := fetchBlocksFromBeaconAPI(probeCtx, f.httpFallbackURL, httpStart, httpCount, f.beaconCfg)
-				if httpErr == nil && len(httpBlocks) > 0 {
-					clearStallOnNewerBlock(httpBlocks)
-				}
+				clearStallOnNewerBlock(httpBlocks)
 				if probeCtx.Err() != nil {
 					return
 				}
@@ -1244,15 +1242,16 @@ func fetchBlocksFromBeaconAPI(ctx context.Context, baseURL string, startSlot, co
 	wg.Wait()
 
 	var blocks []*cltypes.SignedBeaconBlock
+	var firstErr error
 	for _, r := range results {
-		if r.err != nil {
-			return blocks, r.err
+		if firstErr == nil {
+			firstErr = r.err
 		}
 		if r.block != nil {
 			blocks = append(blocks, r.block)
 		}
 	}
-	return blocks, nil
+	return blocks, firstErr
 }
 
 func readBeaconAPIResponseBody(resp *http.Response) ([]byte, error) {
