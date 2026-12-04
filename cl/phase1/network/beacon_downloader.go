@@ -205,10 +205,8 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 		roundSawNewer = !stall
 		f.emptyRangeObserver(stall, highestSeen)
 	}
-	clearStallOnNewerBlock := func(blocks []*cltypes.SignedBeaconBlock) bool {
-		if slices.ContainsFunc(blocks, func(block *cltypes.SignedBeaconBlock) bool {
-			return block != nil && block.Block != nil && block.Block.Slot > highestSeen
-		}) {
+	clearStallOnNewerBlock := func(newestSlot uint64) bool {
+		if newestSlot > highestSeen {
 			observe(false)
 			return true
 		}
@@ -264,8 +262,8 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 			return
 		}
 		highestSlotProcessed, _, _ := f.progressSnapshot()
-		httpBlocks, httpErr := fetchBlocksFromBeaconAPI(requestCtx, f.httpFallbackURL, httpStart, httpCount, f.beaconCfg)
-		clearStallOnNewerBlock(httpBlocks)
+		httpBlocks, newestDecoded, httpErr := fetchBlocksFromBeaconAPI(requestCtx, f.httpFallbackURL, httpStart, httpCount, f.beaconCfg)
+		clearStallOnNewerBlock(newestDecoded)
 		switch {
 		case httpErr == nil && len(httpBlocks) > 0:
 			if !commitHTTPBlocks(highestSlotProcessed, httpStart, httpCount, completedHTTPCount, hadGloasPending, httpBlocks) {
@@ -376,8 +374,8 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					}
 					return
 				}
-				httpBlocks, httpErr := fetchBlocksFromBeaconAPI(probeCtx, f.httpFallbackURL, httpStart, httpCount, f.beaconCfg)
-				clearStallOnNewerBlock(httpBlocks)
+				httpBlocks, newestDecoded, httpErr := fetchBlocksFromBeaconAPI(probeCtx, f.httpFallbackURL, httpStart, httpCount, f.beaconCfg)
+				clearStallOnNewerBlock(newestDecoded)
 				if probeCtx.Err() != nil {
 					return
 				}
@@ -477,7 +475,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 					attemptCtx, cancelAttempt := context.WithTimeout(probeCtx, forwardBeaconProbeTimeout)
 					responses, peerId, err := f.requestBlocksByRange(attemptCtx, reqSlot, reqCount)
 					cancelAttempt()
-					sawNewer := err == nil && clearStallOnNewerBlock(responses)
+					sawNewer := err == nil && clearStallOnNewerBlock(newestDecodedSlot(responses))
 					if probeCtx.Err() != nil {
 						return
 					}
@@ -551,7 +549,7 @@ func (f *ForwardBeaconDownloader) RequestMore(ctx context.Context) (atGloasTip b
 							case len(suffix) == 0:
 								observe(true)
 							default:
-								clearStallOnNewerBlock(suffix)
+								clearStallOnNewerBlock(newestDecodedSlot(suffix))
 								overlapCount := len(responses)
 								responses = append(responses, suffix...)
 								if anyGloasBlock(responses) && !connectedGloasBlocks(responses) {
@@ -1152,7 +1150,11 @@ func determineFullGloasRoots(blocks []*cltypes.SignedBeaconBlock, processCount i
 
 // fetchBlocksFromBeaconAPI fetches blocks from a beacon API endpoint as a fallback
 // when P2P blocks_by_range requests fail. Skipped slots (404) are silently ignored.
-func fetchBlocksFromBeaconAPI(ctx context.Context, baseURL string, startSlot, count uint64, beaconCfg *clparams.BeaconChainConfig) ([]*cltypes.SignedBeaconBlock, error) {
+// Returns the successfully decoded prefix up to the first failing or cancelled slot,
+// the newest decoded slot across the whole range (0 when none, stable regardless of
+// which concurrent request failed first), and that first error. Forward stall
+// observation uses the newest decoded slot even when the failure truncated the prefix.
+func fetchBlocksFromBeaconAPI(ctx context.Context, baseURL string, startSlot, count uint64, beaconCfg *clparams.BeaconChainConfig) ([]*cltypes.SignedBeaconBlock, uint64, error) {
 	type slotResult struct {
 		slot  uint64
 		block *cltypes.SignedBeaconBlock
@@ -1243,15 +1245,30 @@ func fetchBlocksFromBeaconAPI(ctx context.Context, baseURL string, startSlot, co
 
 	var blocks []*cltypes.SignedBeaconBlock
 	var firstErr error
+	var newestDecoded uint64
 	for _, r := range results {
 		if firstErr == nil {
 			firstErr = r.err
 		}
 		if r.block != nil {
-			blocks = append(blocks, r.block)
+			newestDecoded = max(newestDecoded, r.block.Block.Slot)
+			if firstErr == nil {
+				blocks = append(blocks, r.block)
+			}
 		}
 	}
-	return blocks, firstErr
+	return blocks, newestDecoded, firstErr
+}
+
+// newestDecodedSlot returns the highest decoded slot in a batch, or 0 when empty.
+func newestDecodedSlot(blocks []*cltypes.SignedBeaconBlock) uint64 {
+	var newest uint64
+	for _, block := range blocks {
+		if block != nil && block.Block != nil {
+			newest = max(newest, block.Block.Slot)
+		}
+	}
+	return newest
 }
 
 func readBeaconAPIResponseBody(resp *http.Response) ([]byte, error) {

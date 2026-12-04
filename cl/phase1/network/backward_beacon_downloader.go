@@ -447,7 +447,7 @@ func (b *BackwardBeaconDownloader) fetchBlockRange(ctx context.Context) ([]*clty
 
 	// Fast path: when HTTP has been working, skip P2P probing entirely.
 	if b.httpPreferred.Load() && b.httpFallbackURL != "" {
-		blocks, err := fetchBlocksFromBeaconAPI(ctx, b.httpFallbackURL, start, count, b.beaconCfg)
+		blocks, _, err := fetchBlocksFromBeaconAPI(ctx, b.httpFallbackURL, start, count, b.beaconCfg)
 		if err == nil && len(blocks) > 0 {
 			log.Debug("[BackwardBeaconDownloader] fetched blocks from beacon API", "fromSlot", start, "count", len(blocks))
 			b.cancelPrefetched()
@@ -513,7 +513,7 @@ func (b *BackwardBeaconDownloader) fetchBlockRange(ctx context.Context) ([]*clty
 				p2pDeadline.Reset(10 * time.Second)
 				continue
 			}
-			blocks, err := fetchBlocksFromBeaconAPI(ctx, b.httpFallbackURL, start, count, b.beaconCfg)
+			blocks, _, err := fetchBlocksFromBeaconAPI(ctx, b.httpFallbackURL, start, count, b.beaconCfg)
 			if err == nil && len(blocks) > 0 {
 				log.Debug("[BackwardBeaconDownloader] P2P failed, fetched blocks from beacon API", "fromSlot", start, "count", len(blocks))
 				b.httpPreferred.Store(true)
@@ -951,11 +951,11 @@ func (b *BackwardBeaconDownloader) fetchGloasSuccessorRange(ctx context.Context,
 		return nil, errCanonicalGloasSuccessorUnavailable
 	}
 	// On error the fetcher returns only blocks before the first failing or cancelled slot.
-	blocks, err := fetchBlocksFromBeaconAPI(ctx, b.httpFallbackURL, start, count, b.beaconCfg)
+	blocks, _, err := fetchBlocksFromBeaconAPI(ctx, b.httpFallbackURL, start, count, b.beaconCfg)
 	if err != nil && len(blocks) == 0 {
 		// Retry in order so a later failure cannot cancel an earlier child.
 		for i := range count {
-			blocks, err = fetchBlocksFromBeaconAPI(ctx, b.httpFallbackURL, start+i, 1, b.beaconCfg)
+			blocks, _, err = fetchBlocksFromBeaconAPI(ctx, b.httpFallbackURL, start+i, 1, b.beaconCfg)
 			if err != nil {
 				b.gloasSuccessorSourceFailures++
 				return nil, err
