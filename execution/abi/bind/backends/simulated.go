@@ -84,7 +84,7 @@ type SimulatedBackend struct {
 	pendingBlock    *types.Block      // Currently pending block that will be imported on request
 	pendingReader   state.StateReader
 	pendingReaderTx kv.TemporalTx
-	pendingState    *state.IntraBlockState // Currently pending state that will be the active on request
+	pendingState    *state.TransactionState // Currently pending state that will be the active on request
 
 	logsFeed event.Feed
 }
@@ -198,7 +198,7 @@ func (b *SimulatedBackend) emptyPendingBlock() {
 }
 
 // stateByBlockNumber retrieves a state by a given blocknumber.
-func (b *SimulatedBackend) stateByBlockNumber(db kv.TemporalTx, blockNumber *uint256.Int) *state.IntraBlockState {
+func (b *SimulatedBackend) stateByBlockNumber(db kv.TemporalTx, blockNumber *uint256.Int) *state.TransactionState {
 	if blockNumber == nil {
 		return newCallState(b.m.NewHistoryStateReader(b.pendingBlock.NumberU64()+1, db))
 	}
@@ -206,7 +206,7 @@ func (b *SimulatedBackend) stateByBlockNumber(db kv.TemporalTx, blockNumber *uin
 }
 
 // newCallState puts a one-shot read or call on the versioned state, like the RPC call sites.
-func newCallState(r state.StateReader) *state.IntraBlockState {
+func newCallState(r state.StateReader) *state.TransactionState {
 	s := state.New(r)
 	s.SetNoConflictDetection()
 	return s
@@ -743,7 +743,7 @@ func (b *SimulatedBackend) EstimateGas(ctx context.Context, call bind.CallMsg) (
 
 // callContract implements common code between normal and pending contract calls.
 // state is modified during execution, make sure to copy it if necessary.
-func (b *SimulatedBackend) callContract(_ context.Context, call bind.CallMsg, block *types.Block, statedb *state.IntraBlockState) (*evmtypes.ExecutionResult, error) {
+func (b *SimulatedBackend) callContract(_ context.Context, call bind.CallMsg, block *types.Block, statedb *state.TransactionState) (*evmtypes.ExecutionResult, error) {
 	const baseFeeUpperLimit = 880000000
 	const defaultCallGas = 50000000
 	// Ensure message is initialized properly.

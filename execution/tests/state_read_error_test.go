@@ -17,6 +17,7 @@
 package executiontests
 
 import (
+	"bytes"
 	"context"
 	"math/big"
 	"testing"
@@ -31,6 +32,8 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/commitment/v2/branchcache"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/rules"
@@ -88,6 +91,11 @@ func storeUnexecutedBlocks(t *testing.T, m *execmoduletester.ExecModuleTester, c
 // corruptAccountRecord stores an account record that cannot be decoded.
 func corruptAccountRecord(t *testing.T, m *execmoduletester.ExecModuleTester, addr common.Address) {
 	t.Helper()
+	corruptRecord(t, m, kv.AccountsDomain, addr[:])
+}
+
+func corruptRecord(t *testing.T, m *execmoduletester.ExecModuleTester, domain kv.Domain, key []byte) {
+	t.Helper()
 	require.NoError(t, m.DB.UpdateTemporal(context.Background(), func(tx kv.TemporalRwTx) error {
 		doms, err := execctx.NewSharedDomains(context.Background(), tx, log.New())
 		if err != nil {
@@ -95,7 +103,7 @@ func corruptAccountRecord(t *testing.T, m *execmoduletester.ExecModuleTester, ad
 		}
 		defer doms.Close()
 		doms.SetDisableInlineTouchKey(true)
-		if err := doms.AsPutDel(tx).DomainPut(kv.AccountsDomain, addr[:], []byte{0, 0, 0}, 0, nil); err != nil {
+		if err := doms.AsPutDel(tx).DomainPut(domain, key, []byte{0, 0, 0}, 0, nil); err != nil {
 			return err
 		}
 		return doms.Flush(context.Background(), tx)
@@ -142,7 +150,7 @@ type creditingEngine struct {
 	beneficiary common.Address
 }
 
-func (e creditingEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.IntraBlockState,
+func (e creditingEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
 	chainReader rules.ChainReader, syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
@@ -174,6 +182,48 @@ func TestStateReadErrorIsNotInvalidBlock(t *testing.T) {
 		require.ErrorContains(t, err, "deserialse2")
 		require.NotErrorIs(t, err, rules.ErrInvalidBlock)
 	})
+}
+
+// A commitment read that fails says nothing about the block either.
+func TestCommitmentReadErrorIsNotInvalidBlock(t *testing.T) {
+	alloc := types.GenesisAlloc{}
+	for i := range byte(64) { // a one-account trie has no branch to read
+		alloc[common.Address{0xdd, 19: i}] = types.GenesisAccount{Balance: big.NewInt(1)}
+	}
+	keys := revivalKeys(t, alloc, 1)
+	gspec := &types.Genesis{Config: chain.TestChainBerlinConfig, Alloc: alloc}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(gspec), execmoduletester.WithKey(keys[0]))
+	storeUnexecutedBlocks(t, m, transferInBlock2(t, m, common.Address{0xbb, 19: 1}))
+	var branches [][]byte
+	require.NoError(t, m.DB.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
+		it, err := tx.Debug().RangeLatest(kv.CommitmentDomain, nil, nil, -1)
+		if err != nil {
+			return err
+		}
+		defer it.Close()
+		for it.HasNext() {
+			k, _, err := it.Next()
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(k, commitment.KeyCommitmentState) && !bytes.Equal(k, commitment.KeyCommitmentV3State) {
+				branches = append(branches, bytes.Clone(k))
+			}
+		}
+		return nil
+	}))
+	for _, k := range branches {
+		corruptRecord(t, m, kv.CommitmentDomain, k)
+	}
+	require.NoError(t, m.DB.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
+		if cache := tx.AggTx().(branchcache.BranchCacheProvider).BranchCache(); cache != nil {
+			cache.Clear()
+		}
+		return nil
+	}))
+	err := executeStoredBlocks(t, m, m.Engine, 2)
+	require.ErrorContains(t, err, "commitment")
+	require.NotErrorIs(t, err, rules.ErrInvalidBlock)
 }
 
 // The corrupt record is first read through Exist and Empty, by a value CALL

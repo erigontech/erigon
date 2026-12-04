@@ -41,13 +41,20 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	gossipmock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 )
+
+func newTestEnvelopeClock(currentSlot uint64) eth_clock.EthereumClock {
+	cfg := &clparams.MainnetBeaconConfig
+	now := time.Unix(int64(currentSlot*cfg.SecondsPerSlot), 0)
+	return eth_clock.NewEthereumClockWithNow(0, common.Hash{}, cfg, func() time.Time { return now })
+}
 
 func setupExecutionPayloadService(t *testing.T) (ExecutionPayloadService, *mock_services.ForkChoiceStorageMock) {
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
-	service := NewExecutionPayloadService(t.Context(), forkchoiceMock, cfg, beaconevents.NewEventEmitter(), nil)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, beaconevents.NewEventEmitter(), nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	return service, forkchoiceMock
 }
@@ -107,10 +114,14 @@ func newTestSignedEnvelope(slot uint64, blockRoot common.Hash, builderIndex uint
 		envelope.Payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(clparams.MainnetBeaconConfig.MaxWithdrawalsPerPayload), 44)
 		envelope.Payload.BlockAccessList = solid.NewByteListSSZ(clparams.MainnetBeaconConfig.MaxBytesPerTransaction)
 	}
-	return &cltypes.SignedExecutionPayloadEnvelope{
+	signed := &cltypes.SignedExecutionPayloadEnvelope{
 		Message:   envelope,
 		Signature: common.Bytes96{},
 	}
+	if builderIndex < testEnvelopeBuilders {
+		signEnvelope(signed, testEnvelopeKey("builder", int(builderIndex)))
+	}
+	return signed
 }
 
 func newTestGloasBlock(slot, builderIndex uint64, stateRoot ...common.Hash) *cltypes.SignedBeaconBlock {
@@ -300,10 +311,32 @@ func TestExecutionPayloadServiceDoesNotReportQueuedWhenPendingQueueFull(t *testi
 	require.Equal(t, ownedBytes, impl.pendingBytes.Load())
 }
 
+func TestExecutionPayloadServiceIgnoresFutureSlotEnvelopeForUnknownBlock(t *testing.T) {
+	service, _ := setupExecutionPayloadService(t)
+	impl := service.(*executionPayloadService)
+
+	err := service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(1_000_000+1000, common.Hash{1}, 1))
+
+	require.ErrorIs(t, err, ErrIgnore)
+	require.Contains(t, err.Error(), "future slot")
+	require.Equal(t, int32(0), impl.pending.count.Load())
+	require.Equal(t, uint64(0), impl.pendingBytes.Load())
+}
+
+func TestExecutionPayloadServiceQueuesCurrentSlotEnvelopeForUnknownBlock(t *testing.T) {
+	service, _ := setupExecutionPayloadService(t)
+	impl := service.(*executionPayloadService)
+
+	err := service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(1_000_000, common.Hash{1}, 1))
+
+	require.ErrorIs(t, err, ErrIgnore)
+	require.Equal(t, int32(1), impl.pending.count.Load())
+}
+
 func TestExecutionPayloadServicePreservesIngressTimeWhileWaitingForBlock(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
-	service := NewExecutionPayloadService(t.Context(), forkchoiceMock, cfg, beaconevents.NewEventEmitter(), nil)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, beaconevents.NewEventEmitter(), nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	impl := service.(*executionPayloadService)
 	early := time.Unix(1_700_000_000, 250_000_000)
@@ -377,7 +410,7 @@ func TestExecutionPayloadServiceEmitsGossipEvent(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(t.Context(), forkchoiceMock, cfg, emitter, nil)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	events := make(chan *beaconevents.EventStream, 2)
 	subscription := emitter.Operation().Subscribe(events)
@@ -405,7 +438,7 @@ func TestExecutionPayloadServiceAcceptsGossipWhenValidatedEnvelopeWaitsForColumn
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(t.Context(), forkchoiceMock, cfg, emitter, nil)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	events := make(chan *beaconevents.EventStream, 1)
 	subscription := emitter.Operation().Subscribe(events)
@@ -431,7 +464,7 @@ func TestExecutionPayloadServiceNotifiesArrivalOfValidatedEnvelope(t *testing.T)
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(t.Context(), forkchoiceMock, cfg, emitter, nil)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 
 	blockRoot := common.Hash{1}
@@ -452,7 +485,7 @@ func TestExecutionPayloadServiceNotifiesArrivalOfPendingEnvelopeOnceItsBlockIsKn
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(t.Context(), forkchoiceMock, cfg, emitter, nil)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	impl := service.(*executionPayloadService)
 	impl.pending.stopAndWait()
 
@@ -475,7 +508,7 @@ func TestExecutionPayloadServiceDoesNotEmitStaleHeadV2AfterReorg(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(t.Context(), forkchoiceMock, cfg, emitter, nil)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	stateEvents := make(chan *beaconevents.EventStream, 1)
 	stateSubscription := emitter.State().Subscribe(stateEvents)
@@ -510,7 +543,7 @@ func TestExecutionPayloadServiceDoesNotEmitFullHeadV2AfterStatusChanges(t *testi
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(t.Context(), forkchoiceMock, cfg, emitter, nil)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	stateEvents := make(chan *beaconevents.EventStream, 1)
 	stateSubscription := emitter.State().Subscribe(stateEvents)
@@ -545,7 +578,7 @@ func TestExecutionPayloadServiceDoesNotEmitGossipWhenValidationFails(t *testing.
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(t.Context(), forkchoiceMock, cfg, emitter, nil)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	events := make(chan *beaconevents.EventStream, 1)
 	subscription := emitter.Operation().Subscribe(events)
@@ -570,7 +603,7 @@ func TestExecutionPayloadServiceProgressesWhileEventFeedIsBlocked(t *testing.T) 
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(t.Context(), forkchoiceMock, cfg, emitter, nil)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	slow := make(chan *beaconevents.EventStream)
 	slowSubscription := emitter.Operation().Subscribe(slow)
@@ -751,7 +784,8 @@ func TestExecutionPayloadServiceDropsPersistedPendingEnvelopeWhenAdmissionIsSatu
 	blockRoot := common.HexToHash("0xffff")
 	envelope := newTestSignedEnvelope(100, blockRoot, 7)
 	duplicate := newTestSignedEnvelope(100, blockRoot, 7)
-	duplicate.Signature[0] = 1
+	duplicate.Message.Payload.GasUsed++
+	signEnvelope(duplicate, testEnvelopeKey("builder", 7))
 
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, duplicate), ErrIgnore)
@@ -883,7 +917,8 @@ func TestExecutionPayloadServicePacesPendingLookupPerIdentity(t *testing.T) {
 	blockRoot := common.HexToHash("0x1234")
 	first := newTestSignedEnvelope(100, blockRoot, 1)
 	second := newTestSignedEnvelope(100, blockRoot, 1)
-	second.Signature[0] = 1
+	second.Message.Payload.GasUsed++
+	signEnvelope(second, testEnvelopeKey("builder", 1))
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, first), ErrIgnore)
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, second), ErrIgnore)
 	fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
@@ -1222,7 +1257,7 @@ func TestExecutionPayloadServiceReturnsGossipVerdictBeforeImportFinishes(t *test
 	defer cancelService()
 	fcu := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(serviceCtx, fcu, &clparams.MainnetBeaconConfig, emitter, nil)
+	service := NewExecutionPayloadService(serviceCtx, newTestHeadSyncedData(t), fcu, newTestEnvelopeClock(1_000_000), &clparams.MainnetBeaconConfig, emitter, nil)
 	receivedAt := time.Unix(1_700_000_000, 250_000_000)
 	service.(*executionPayloadService).now = func() time.Time { return receivedAt }
 	events := make(chan *beaconevents.EventStream, 1)
@@ -1298,7 +1333,7 @@ func TestExecutionPayloadServiceRejectsEnvelopeThatFailsGossipValidation(t *test
 			cfg := &clparams.MainnetBeaconConfig
 			fcu := mock_services.NewForkChoiceStorageMock(t)
 			emitter := beaconevents.NewEventEmitter()
-			service := NewExecutionPayloadService(t.Context(), fcu, cfg, emitter, nil)
+			service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), fcu, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 			service.(*executionPayloadService).pending.stopAndWait()
 			events := make(chan *beaconevents.EventStream, 1)
 			subscription := emitter.Operation().Subscribe(events)
@@ -1398,7 +1433,7 @@ func TestExecutionPayloadServiceHoldsPayloadPreparationUntilImportEnds(t *testin
 		serviceCtx, cancelService := context.WithCancel(t.Context())
 		defer cancelService()
 		fcu := mock_services.NewForkChoiceStorageMock(t)
-		service := NewExecutionPayloadService(serviceCtx, fcu, &clparams.MainnetBeaconConfig, beaconevents.NewEventEmitter(), nil)
+		service := NewExecutionPayloadService(serviceCtx, newTestHeadSyncedData(t), fcu, newTestEnvelopeClock(1_000_000), &clparams.MainnetBeaconConfig, beaconevents.NewEventEmitter(), nil)
 		blockRoot := common.HexToHash("0x1234")
 		fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
 		started := make(chan struct{})
@@ -1492,7 +1527,7 @@ func TestExecutionPayloadServiceAcceptsValidatedEnvelopeWithIndicesPending(t *te
 	cfg := &clparams.MainnetBeaconConfig
 	fcu := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(t.Context(), fcu, cfg, emitter, nil)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), fcu, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	events := make(chan *beaconevents.EventStream, 2)
 	subscription := emitter.Operation().Subscribe(events)
@@ -1548,7 +1583,7 @@ func TestExecutionPayloadServiceRejectsEnvelopeThatFailsValidationWithoutImporti
 	cfg := &clparams.MainnetBeaconConfig
 	fcu := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(t.Context(), fcu, cfg, emitter, nil)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), fcu, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	events := make(chan *beaconevents.EventStream, 1)
 	subscription := emitter.Operation().Subscribe(events)
@@ -1584,7 +1619,7 @@ func TestExecutionPayloadServiceDropsQueuedEnvelopeWhenFinalityPassesItsSlot(t *
 	cfg := &clparams.MainnetBeaconConfig
 	fcu := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(t.Context(), fcu, cfg, emitter, nil)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), fcu, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	impl := service.(*executionPayloadService)
 	impl.pending.stopAndWait()
 	events := make(chan *beaconevents.EventStream, 1)
@@ -1625,7 +1660,7 @@ func TestExecutionPayloadServiceAcceptsPersistenceFailureWithoutMarkingSeen(t *t
 	cfg := &clparams.MainnetBeaconConfig
 	fcu := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(t.Context(), fcu, cfg, emitter, nil)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), fcu, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	events := make(chan *beaconevents.EventStream, 2)
 	subscription := emitter.Operation().Subscribe(events)
@@ -1871,20 +1906,21 @@ func TestExecutionPayloadServicePendingQueueOwnsBoundedBytes(t *testing.T) {
 		return nil
 	}
 
-	largeTransaction := make([]byte, int(clparams.MaxChunkSize)-1024)
-	for i := range 5 {
+	largeTransaction := make([]byte, int(clparams.MaxPayloadSize)-1024)
+	for i := range 7 {
 		root := common.Hash{byte(i + 1)}
 		envelope := newTestSignedEnvelope(100, root, uint64(i+1))
 		envelope.Message.Payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{largeTransaction})
+		signEnvelope(envelope, testEnvelopeKey("builder", i+1))
 		err := service.ProcessMessage(t.Context(), nil, envelope)
 		require.ErrorIs(t, err, ErrIgnore)
-		if i == 4 {
+		if i == 6 {
 			require.ErrorContains(t, err, "capacity reached")
 		}
 	}
 
 	impl := service.(*executionPayloadService)
-	require.Equal(t, int32(4), impl.pending.count.Load())
+	require.Equal(t, int32(6), impl.pending.count.Load())
 	require.Zero(t, forkchoiceAdmissions.Load())
 }
 
@@ -1896,7 +1932,7 @@ func TestExecutionPayloadServiceQueuesValidatedEnvelopeWhenBackgroundImportBytes
 			ForkChoiceStorageMock: fcu,
 			seenKey:               seenEnvelopeKey{common.Hash{5}, 5},
 		}
-		service := NewExecutionPayloadService(t.Context(), observer, cfg, beaconevents.NewEventEmitter(), nil)
+		service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), observer, newTestEnvelopeClock(1_000_000), cfg, beaconevents.NewEventEmitter(), nil)
 		impl := service.(*executionPayloadService)
 		observer.service = impl
 		impl.pending.stopAndWait()
@@ -2037,7 +2073,7 @@ func TestExecutionPayloadServiceProcessesEnvelopeWhenBlockArrivesAfterAdmission(
 func TestExecutionPayloadServiceRepublishesPendingEnvelopeAfterBlockArrives(t *testing.T) {
 	gossipMock := gossipmock.NewMockGossip(gomock.NewController(t))
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
-	service := NewExecutionPayloadService(t.Context(), forkchoiceMock, &clparams.MainnetBeaconConfig, beaconevents.NewEventEmitter(), gossipMock)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), &clparams.MainnetBeaconConfig, beaconevents.NewEventEmitter(), gossipMock)
 	impl := service.(*executionPayloadService)
 	impl.pending.stopAndWait()
 	blockRoot := common.Hash{1}
@@ -2057,7 +2093,7 @@ func TestExecutionPayloadServicePendingEnvelopePublicationUsesGossipVerdict(t *t
 	t.Run("gossip validation failure", func(t *testing.T) {
 		gossipMock := gossipmock.NewMockGossip(gomock.NewController(t))
 		forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
-		service := NewExecutionPayloadService(t.Context(), forkchoiceMock, &clparams.MainnetBeaconConfig, beaconevents.NewEventEmitter(), gossipMock)
+		service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), &clparams.MainnetBeaconConfig, beaconevents.NewEventEmitter(), gossipMock)
 		impl := service.(*executionPayloadService)
 		impl.pending.stopAndWait()
 		blockRoot := common.Hash{1}
@@ -2075,7 +2111,7 @@ func TestExecutionPayloadServicePendingEnvelopePublicationUsesGossipVerdict(t *t
 	t.Run("import failure after acceptance", func(t *testing.T) {
 		gossipMock := gossipmock.NewMockGossip(gomock.NewController(t))
 		forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
-		service := NewExecutionPayloadService(t.Context(), forkchoiceMock, &clparams.MainnetBeaconConfig, beaconevents.NewEventEmitter(), gossipMock)
+		service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), &clparams.MainnetBeaconConfig, beaconevents.NewEventEmitter(), gossipMock)
 		impl := service.(*executionPayloadService)
 		impl.pending.stopAndWait()
 		blockRoot := common.Hash{1}
