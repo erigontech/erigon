@@ -106,3 +106,21 @@ func uniq(in []string) []string {
 	}
 	return out
 }
+
+func TestParseForkRoot_RecordsOneIdentity(t *testing.T) {
+	did := rootDID(t)
+	got, err := parseForkRoot(did)
+	require.NoError(t, err)
+	require.Equal(t, did, got)
+}
+
+func TestParseForkRoot_RefusesSeveral(t *testing.T) {
+	_, err := parseForkRoot(rootDID(t) + "," + rootDID(t))
+	require.Error(t, err)
+}
+
+// Anyone can sign as the development root, so it cannot keep a fork private.
+func TestParseForkRoot_RefusesTheDevelopmentRoot(t *testing.T) {
+	_, err := parseForkRoot(snapshotauth.DevRootSpec)
+	require.ErrorContains(t, err, "development")
+}

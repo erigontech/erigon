@@ -766,6 +766,7 @@ func New(
 	// demands of others.
 	var swarmBundle func(context.Context) ([]byte, error)
 	var swarmGate *swarmauth.Gate
+	var forkPublic *downloader.PublicSet
 
 	if backend.components.Downloader != nil && backend.components.Downloader.Downloader != nil &&
 		backend.components.Storage != nil && config.Snapshot.P2PManifest {
@@ -1096,6 +1097,10 @@ func New(
 
 			mx := &manifestexchange.Provider{}
 			backend.manifestExchange = mx
+			if config.Snapshot.SwarmAuth && chainConfig.Parent != "" {
+				forkPublic = downloader.NewPublicSet(chainConfig.ParentManifestHash)
+				mx.SetParentFilesPublic(forkPublic.Add)
+			}
 
 			// Consumer-side canonical validation + on-disk cache per
 			// docs/plans/20260515-three-layer-snapshot-distribution.md.
@@ -1241,6 +1246,11 @@ func New(
 		case stack.Config().P2P.PrivateKey == nil:
 			return nil, errors.New("--snapshot.swarm-auth needs the devp2p key, which is what this node's identity binds")
 		}
+		gateRoots, rerr := forkSwarmRoots(chainConfig, swarmGate.Roots)
+		if rerr != nil {
+			return nil, rerr
+		}
+		swarmGate.Roots = gateRoots
 		socket, serr := swarmauth.Listen(ctx, swarmauth.Config{
 			Addr:   fmt.Sprintf(":%d", config.Downloader.ClientConfig.ListenPort),
 			DID:    backend.snapshotIdentity.DID,
@@ -1253,6 +1263,15 @@ func New(
 			return nil, fmt.Errorf("authorized swarm socket: %w", serr)
 		}
 		dl.AttachSwarmSocket(socket)
+		if forkPublic != nil {
+			pub, perr := swarmauth.ListenPublic(fmt.Sprintf(":%d", config.Downloader.ClientConfig.ListenPort), forkPublic.Private)
+			if perr != nil {
+				return nil, fmt.Errorf("public torrent socket: %w", perr)
+			}
+			dl.AttachPublicSocket(pub)
+			logger.Info("[swarmauth] fork: parent files are served to anyone over TCP, the fork's own to members only",
+				"addr", pub.Addr())
+		}
 		logger.Info("[swarmauth] authorized swarm enabled — QUIC only, and every member needs a grant",
 			"addr", socket.Addr(), "did", backend.snapshotIdentity.DID)
 	}

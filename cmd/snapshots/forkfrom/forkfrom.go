@@ -29,6 +29,7 @@ package forkfrom
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -127,6 +128,13 @@ var CLValidatorSeedFlag = cli.StringFlag{
 		"node joining the fork has to derive the identical beacon genesis from it. Empty uses the fork's chain name.",
 }
 
+var ForkRootFlag = cli.StringFlag{
+	Name: "fork-root",
+	Usage: "The fork's own root identity, did:scid:vh:1:<scid>, as fork-root.sh prints it. Recorded as forkRoot in the " +
+		"fork's chain spec: a fork's closed swarm admits only peers this root granted /swarm/join, so membership of " +
+		"the parent is not membership of the fork.",
+}
+
 var ValidParentTrustRootsFlag = cli.StringFlag{
 	Name: "valid-parent-trust-roots",
 	Usage: "Comma-separated list of parent-chain trust roots the fork is willing to accept the pre-cut state from. " +
@@ -175,6 +183,7 @@ past the cut block until paired with the CL setup (Phase 2c-CL).
 		&SaveParentCutFlag,
 		&DryRunFlag,
 		&ValidParentTrustRootsFlag,
+		&ForkRootFlag,
 		&ForkNetworkIDFlag,
 		&CLValidatorsFlag,
 		&CLValidatorSeedFlag,
@@ -281,6 +290,14 @@ func action(cmdCtx context.Context, ctx *cli.Command) error {
 			return fmt.Errorf("parse --%s: %w", ValidParentTrustRootsFlag.Name, err)
 		}
 		derived.ValidParentTrustRoots = roots
+	}
+
+	if forkRootFlag := ctx.String(ForkRootFlag.Name); forkRootFlag != "" {
+		root, err := parseForkRoot(forkRootFlag)
+		if err != nil {
+			return fmt.Errorf("parse --%s: %w", ForkRootFlag.Name, err)
+		}
+		derived.ForkRoot = root
 	}
 
 	logger.Info("[fork-from] derived fork chain.Config",
@@ -390,6 +407,26 @@ func parseValidParentTrustRoots(s string) ([]string, error) {
 		out[i] = scid.DIDPrefix + r.SCID
 	}
 	return out, nil
+}
+
+// parseForkRoot parses the --fork-root flag value: one root identity, which
+// must not be the development root.
+func parseForkRoot(s string) (string, error) {
+	roots, err := parseValidParentTrustRoots(s)
+	if err != nil {
+		return "", err
+	}
+	if len(roots) != 1 {
+		return "", fmt.Errorf("a fork has one root, got %d", len(roots))
+	}
+	dev, err := snapshotauth.DevRoot()
+	if err != nil {
+		return "", err
+	}
+	if roots[0] == scid.DIDPrefix+dev.SCID {
+		return "", errors.New("the development root's signing key is published, so it cannot keep a fork private")
+	}
+	return roots[0], nil
 }
 
 // loadChainConfig reads a chain.json file and unmarshals into chain.Config.
