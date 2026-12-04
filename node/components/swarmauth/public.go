@@ -35,8 +35,9 @@ type PublicTCP struct {
 }
 
 // ListenPublic binds addr for the torrents private does not claim.
-func ListenPublic(addr string, private func(metainfo.Hash) bool) (*PublicTCP, error) {
-	l, err := net.Listen("tcp", addr)
+func ListenPublic(ctx context.Context, addr string, private func(metainfo.Hash) bool) (*PublicTCP, error) {
+	var lc net.ListenConfig
+	l, err := lc.Listen(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}

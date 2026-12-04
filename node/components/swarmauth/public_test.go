@@ -56,7 +56,7 @@ func outsiderClient(t *testing.T, dataDir string, obfuscation torrent.HeaderObfu
 // forkClient carries public torrents over a PublicTCP and nothing else.
 func forkClient(t *testing.T, dataDir string, private func(metainfo.Hash) bool, obfuscation torrent.HeaderObfuscationPolicy) (*torrent.Client, *PublicTCP) {
 	t.Helper()
-	pub, err := ListenPublic("127.0.0.1:0", private)
+	pub, err := ListenPublic(t.Context(), "127.0.0.1:0", private)
 	require.NoError(t, err)
 	t.Cleanup(func() { pub.Close() })
 

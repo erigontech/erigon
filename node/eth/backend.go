@@ -1264,7 +1264,7 @@ func New(
 		}
 		dl.AttachSwarmSocket(socket)
 		if forkPublic != nil {
-			pub, perr := swarmauth.ListenPublic(fmt.Sprintf(":%d", config.Downloader.ClientConfig.ListenPort), forkPublic.Private)
+			pub, perr := swarmauth.ListenPublic(ctx, fmt.Sprintf(":%d", config.Downloader.ClientConfig.ListenPort), forkPublic.Private)
 			if perr != nil {
 				return nil, fmt.Errorf("public torrent socket: %w", perr)
 			}

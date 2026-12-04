@@ -79,7 +79,7 @@ func (n *P2PNode) attachSwarmSocket() {
 func NewP2PNodeForkPrivate(t *testing.T, logger log.Logger, private func(metainfo.Hash) bool) *P2PNode {
 	t.Helper()
 	n := NewP2PNodeWithSwarmAuth(t, logger)
-	pub, err := swarmauth.ListenPublic("127.0.0.1:0", private)
+	pub, err := swarmauth.ListenPublic(n.ctx, "127.0.0.1:0", private)
 	require.NoError(t, err)
 	n.publicTCP = pub
 	n.dCore.AttachPublicSocket(pub)
