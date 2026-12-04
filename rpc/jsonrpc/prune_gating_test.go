@@ -175,7 +175,7 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	}},
 	{"eth_getStorageValues", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
-		return apis.eth.GetStorageValues(ctx, map[common.Address][]common.Hash{testAddr: {{}}}, &bnh)
+		return apis.eth.GetStorageValues(ctx, map[common.Address][]string{testAddr: {"0x0"}}, &bnh)
 	}},
 	{"eth_exist", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.eth.Exist(ctx, testAddr, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
