@@ -50,8 +50,8 @@ func oracleHash(t *testing.T, w *window, key string) common.Hash {
 	return h
 }
 
-// TestCheckpoint2175 is T-WIT-2: the state root after each transaction
-// equals the root the composer recorded for it.
+// TestCheckpoint2175: the state root after each transaction equals the root
+// the composer recorded for it.
 func TestCheckpoint2175(t *testing.T) {
 	w := loadWindow(t, "stateless-checkpoint-2175")
 	block := w.blocks[0]
@@ -67,7 +67,8 @@ func TestCheckpoint2175(t *testing.T) {
 	require.Equal(t, block.Root(), res.StateRoot)
 }
 
-// TestOutbound630 is T-WIT-3.
+// TestOutbound630 executes a window to its recorded final state root; its
+// five-argument events are not outbound calls.
 func TestOutbound630(t *testing.T) {
 	w := loadWindow(t, "nonzero-outbound-630")
 	results := verifyWindow(t, w)
@@ -92,9 +93,12 @@ func TestOutbound630(t *testing.T) {
 	require.NotZero(t, seen)
 }
 
-// TestDevnetWindows is T-WIT-4 on the 855fe06 devnet recordings.
+// TestDevnetWindows executes each devnet recording on its witnesses.
 func TestDevnetWindows(t *testing.T) {
-	for _, name := range []string{"captured-devnet-window-84", "captured-devnet-window-468", "captured-devnet-anchor-402"} {
+	for _, name := range []string{
+		"captured-devnet-window-84", "captured-devnet-window-468", "captured-devnet-anchor-402",
+		"captured-devnet-inbound-624", "captured-devnet-outbound-630", "captured-devnet-outbound-678", "captured-devnet-mixed-774",
+	} {
 		t.Run(name, func(t *testing.T) {
 			w := loadWindow(t, name)
 			verifyWindow(t, w)

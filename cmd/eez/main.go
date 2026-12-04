@@ -15,7 +15,8 @@
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
 // Command eez decodes EEZ batches, compares EEZ chains, captures the L1 data
-// a follower reads and mirrors the blobs of a network's batches.
+// a follower reads, mirrors the blobs of a network's batches and runs an
+// attester.
 package main
 
 import (
@@ -85,6 +86,12 @@ func main() {
 					&cli.Uint64Flag{Name: "to", Usage: "Last L1 block indexed, at most the finalized block (default: the finalized block)"},
 				},
 				Action: mirror,
+			},
+			{
+				Name:   "attester",
+				Usage:  "Attest settlement windows as a prove.v1 prover for one rollup and ECDSA proof system",
+				Flags:  attesterFlags,
+				Action: runAttester,
 			},
 		},
 	}

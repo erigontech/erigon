@@ -46,12 +46,16 @@ import (
 // windowTiming is the block interval and L1 block time of the deployment
 // each window was recorded on.
 var windowTiming = map[string][2]uint64{
-	"stateless-block-13":         {1, 5},
-	"stateless-checkpoint-2175":  {1, 5},
-	"nonzero-outbound-630":       {1, 5},
-	"captured-devnet-window-84":  {2, 12},
-	"captured-devnet-window-468": {2, 12},
-	"captured-devnet-anchor-402": {2, 12},
+	"stateless-block-13":           {1, 5},
+	"stateless-checkpoint-2175":    {1, 5},
+	"nonzero-outbound-630":         {1, 5},
+	"captured-devnet-window-84":    {2, 12},
+	"captured-devnet-window-468":   {2, 12},
+	"captured-devnet-anchor-402":   {2, 12},
+	"captured-devnet-inbound-624":  {2, 12},
+	"captured-devnet-outbound-630": {2, 12},
+	"captured-devnet-outbound-678": {2, 12},
+	"captured-devnet-mixed-774":    {2, 12},
 }
 
 type window struct {
@@ -98,7 +102,8 @@ func (w *window) witness(i int) *Witness {
 	return &Witness{State: conv(fw.State), Codes: conv(fw.Codes), Headers: conv(fw.Headers)}
 }
 
-// TestBlock13 is T-WIT-1.
+// TestBlock13 executes a recorded block to its state root and refuses it with
+// another root, without the parent's root node, or with forged commitments.
 func TestBlock13(t *testing.T) {
 	w := loadWindow(t, "stateless-block-13")
 	block := w.blocks[0]

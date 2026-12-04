@@ -20,12 +20,15 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"math/big"
+	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/internal/testfixtures"
+	"github.com/erigontech/erigon/execution/abi"
 	"github.com/erigontech/erigon/execution/rlp"
 )
 
@@ -239,6 +242,117 @@ func TestDecodeRejects(t *testing.T) {
 	require.ErrorContains(t, err, "entries[0].rollupUpdates[0].etherDelta")
 }
 
+// TestDecodeCanonical accepts the canonical encodings only.
+func TestDecodeCanonical(t *testing.T) {
+	w, err := testfixtures.LoadWindow("captured-devnet-window-84")
+	require.NoError(t, err)
+	canonical := w.PostBatch
+	b, err := DecodeCanonicalPostAndVerifyBatch(canonical)
+	require.NoError(t, err)
+	require.Len(t, b.Entries, 1)
+
+	relocated := slices.Concat(canonical[:4], common.LeftPadBytes([]byte{0x40}, 32), bytes.Repeat([]byte{0xff}, 32), canonical[36:])
+	for name, input := range map[string][]byte{
+		"trailing bytes":        append(bytes.Clone(canonical), 0),
+		"relocated tail":        relocated,
+		"missing final padding": canonical[:len(canonical)-31],
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := DecodeCanonicalPostAndVerifyBatch(input)
+			require.ErrorIs(t, err, ErrNotCanonical)
+		})
+	}
+	_, err = DecodeCanonicalPostAndVerifyBatch(canonical[:3])
+	require.ErrorIs(t, err, ErrSelector)
+
+	inbound := goldenInboundCalldata(t)
+	_, err = DecodeCanonicalExecuteIncomingCrossChainCall(inbound)
+	require.NoError(t, err)
+	_, err = DecodeCanonicalLoadExecutionTable(inbound)
+	require.ErrorIs(t, err, ErrSelector)
+	load := slices.Concat(LoadExecutionTableSelector[:], inbound[4:])
+	_, err = DecodeCanonicalLoadExecutionTable(load)
+	require.NoError(t, err)
+	_, err = DecodeCanonicalLoadExecutionTable(append(load, 0))
+	require.ErrorIs(t, err, ErrNotCanonical)
+}
+
+// TestCheckSizeOfCanonicalEncodings: the size of a canonical encoding's value
+// is its length.
+func TestCheckSizeOfCanonicalEncodings(t *testing.T) {
+	g := newValueGen(5)
+	check := func(m abi.Method, enc []byte) {
+		args := enc[4:]
+		require.NoError(t, checkSize(m.Inputs, args, len(args)))
+		require.ErrorIs(t, checkSize(m.Inputs, args, len(args)-1), errSizeLimit)
+	}
+	for range 200 {
+		b := g.batch()
+		enc, err := EncodePostAndVerifyBatch(&b)
+		require.NoError(t, err)
+		check(postAndVerifyBatchMethod, enc)
+		enc, err = EncodeLoadExecutionTable(&L2ExecutionTable{Entries: g.l2Entries(), StaticEntries: g.l2StaticEntries()})
+		require.NoError(t, err)
+		check(loadExecutionTableMethod, enc)
+	}
+}
+
+// TestCheckSizeRefusesZeroSizeTypes: elements of no size would let the walk
+// step through a slice without spending its limit.
+func TestCheckSizeRefusesZeroSizeTypes(t *testing.T) {
+	typ, err := abi.NewType("uint256[0][]", "", nil)
+	require.NoError(t, err)
+	args := abi.Arguments{{Type: typ}}
+	data := slices.Concat(common.LeftPadBytes([]byte{32}, 32), common.LeftPadBytes([]byte{2}, 32), make([]byte, 32))
+	require.ErrorIs(t, checkSize(args, data, len(data)), errZeroSize)
+}
+
+// TestDecodeCanonicalRefusesAliases: the plain decoders accept offsets that
+// alias one large element, as the registry does; the canonical ones refuse
+// them without decoding them.
+func TestDecodeCanonicalRefusesAliases(t *testing.T) {
+	const n, size = 1024, 64 << 10
+	large := bytes.Repeat([]byte{0xab}, size)
+	b := newValueGen(6).batch()
+	b.Proofs = [][]byte{large}
+	batch, err := EncodePostAndVerifyBatch(&b)
+	require.NoError(t, err)
+	// The batch tuple starts after the selector and its offset; proofs, its
+	// tenth field, has the last tail.
+	batch, err = testfixtures.AliasLast(batch, 36, 36+9*32, n)
+	require.NoError(t, err)
+	plain, err := DecodePostAndVerifyBatch(batch)
+	require.NoError(t, err)
+	require.Len(t, plain.Proofs, n)
+
+	load, err := EncodeLoadExecutionTable(&L2ExecutionTable{StaticEntries: []L2StaticExecutionEntry{{ExpectedEntryIndex: new(big.Int), ReturnData: large}}})
+	require.NoError(t, err)
+	// staticEntries, the second argument, has the last tail.
+	load, err = testfixtures.AliasLast(load, 4, 36, n)
+	require.NoError(t, err)
+	incoming := slices.Concat(ExecuteIncomingCrossChainCallSelector[:], load[4:])
+
+	for name, tc := range map[string]struct {
+		decode func([]byte) error
+		input  []byte
+	}{
+		"postAndVerifyBatch": {func(in []byte) error { _, err := DecodeCanonicalPostAndVerifyBatch(in); return err }, batch},
+		"loadExecutionTable": {func(in []byte) error { _, err := DecodeCanonicalLoadExecutionTable(in); return err }, load},
+		"executeIncomingCrossChainCall": {
+			func(in []byte) error { _, err := DecodeCanonicalExecuteIncomingCrossChainCall(in); return err }, incoming,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			err := tc.decode(tc.input)
+			runtime.ReadMemStats(&after)
+			require.ErrorIs(t, err, ErrNotCanonical)
+			require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(16<<20), "decoded before refusing")
+		})
+	}
+}
+
 func TestEncodeRejectsNilIntegers(t *testing.T) {
 	b := newValueGen(3).batch()
 	b.ImmediateEntryCount = nil
@@ -302,6 +416,9 @@ func FuzzDecodePostAndVerifyBatch(f *testing.F) {
 		}
 		enc, err := EncodePostAndVerifyBatch(b)
 		require.NoError(t, err)
+		// The size walk measures what the decoder decoded.
+		require.NoError(t, checkSize(postAndVerifyBatchMethod.Inputs, input[4:], len(enc)-4))
+		require.ErrorIs(t, checkSize(postAndVerifyBatchMethod.Inputs, input[4:], len(enc)-5), errSizeLimit)
 		again, err := DecodePostAndVerifyBatch(enc)
 		require.NoError(t, err)
 		reenc, err := EncodePostAndVerifyBatch(again)

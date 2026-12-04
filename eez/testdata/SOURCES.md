@@ -45,6 +45,15 @@ License: `MIT OR Apache-2.0` (eez-rollup0).
 
 License: `LGPL-3.0-only` (nethermind).
 
+`captured-devnet-inbound-624`, `captured-devnet-outbound-630`, `captured-devnet-outbound-678` and `captured-devnet-mixed-774` were recorded on 2026-11-27 from a Kurtosis devnet of eez-rollup0 `4e806552a2abe1f8eca50e3a0ce5a0c32ddda5af` (deployment and `eez-proof-signer` images built locally) with core protocol `143d87e62cade98bfc122d612638dcaaf1c85633`, an Erigon sequencer and composer at `afe4da2c5a` sequencing the chain. Blocks come from Erigon's `debug_getRawBlock`, witnesses from its `eez_executionWitnessByNumber`, `postbatch.hex` is the mined L1 transaction's input, `shared_public_input` its `BatchPosted` event, `l1_parent_hash` and `l1_timestamp` its inclusion block, `public_inputs_hash` the reference signer's `window_signed` record, and `chain-config.json` the `config` of the devnet genesis. Each batch is live (`blockNumber` 2^64 − 1).
+
+| Window | L2 chain id | Content |
+|---|---|---|
+| `captured-devnet-inbound-624` | 6290 | blocks 607 to 624; block 624 carries one `executeIncomingCrossChainCall` system transaction, a bridge deposit |
+| `captured-devnet-outbound-630` | 6290 | blocks 625 to 630; block 630 carries one `loadExecutionTable` system transaction and its user transaction, a withdrawal |
+| `captured-devnet-outbound-678` | 6290 | blocks 673 to 678; block 678 carries four outbound pairs; its posting creates the L1 proxies they call through |
+| `captured-devnet-mixed-774` | 6290 | blocks 769 to 774; block 774 carries four outbound pairs, then four inbound deliveries |
+
 ## chiado/
 
 `anchor-23507949.json` is a settlement mined on the eez.dev Chiado testnet (L1 Gnosis Chiado, chain id 10200; L2 chain id 699069), read from `https://eez.dev/rpc/l1` on 2026-10-14. The file is curated, not a raw RPC dump:
@@ -114,6 +123,94 @@ License: `MIT` (eez-rollup0, workspace `Cargo.toml`).
 | `windows/captured-devnet-anchor-402/witness-400.json` | `4543d691c7ef7dda7686a3e7d571e85bf94b0e550db786d90590cbd754afa358` |
 | `windows/captured-devnet-anchor-402/witness-401.json` | `ca31f3eb843add112356cbc48d5e76a17365f77a0c5645568c049525a8b83ee7` |
 | `windows/captured-devnet-anchor-402/witness-402.json` | `c27c1e9be61fb1906d566319b73d1d44144c40704e3b5852e44c8035b3ce292a` |
+| `windows/captured-devnet-inbound-624/block-607.rlp.hex` | `07493f65e9797b3372df83b9547508d151f031cad64bc90007756cde08a00566` |
+| `windows/captured-devnet-inbound-624/block-608.rlp.hex` | `8757251c4eb2f423ac074a1ca64c784a7d8e17543e6238b5d5ea50261772077a` |
+| `windows/captured-devnet-inbound-624/block-609.rlp.hex` | `2790b63461cc410085aae3d304b8d97f7a45eda5b0486a4f36b441bf301ff447` |
+| `windows/captured-devnet-inbound-624/block-610.rlp.hex` | `ccb18764eb46290d7bb39842e86ada552ac5cc8757f5da0f7202bb4ebe1c6be6` |
+| `windows/captured-devnet-inbound-624/block-611.rlp.hex` | `6b874c2ca605073edb54db4e13611827d40d745ea89910c62d1df8f7bdd08a4b` |
+| `windows/captured-devnet-inbound-624/block-612.rlp.hex` | `dd2711b0921e9a19041ae49c4c68e013405fd7448d436e0130e0254db3c53d19` |
+| `windows/captured-devnet-inbound-624/block-613.rlp.hex` | `b3348dbff4e8df6c50c68537b1b4600c6688c2f9dcaa076725f2657c532ae120` |
+| `windows/captured-devnet-inbound-624/block-614.rlp.hex` | `3916c5bcb5febcc83448cedbef8a0c248516d2557619b97ad0bffe82ccbdc76f` |
+| `windows/captured-devnet-inbound-624/block-615.rlp.hex` | `9dbd9314e417f22cc8e5432e862f4a11662eb264cc9f5d80cc19498b3b71fe2c` |
+| `windows/captured-devnet-inbound-624/block-616.rlp.hex` | `15cda16711ea245986f5b6e54599f3ac5da8ba98d51fada29b4647e4ae6c2637` |
+| `windows/captured-devnet-inbound-624/block-617.rlp.hex` | `288c9ed6b44804c80562ebb127167a5c6608a9dfc8677491d913e7c36776f24c` |
+| `windows/captured-devnet-inbound-624/block-618.rlp.hex` | `7943f6df6449d357ca65fef873746d4048fc7df81a3c1b466fdd2aa745359ca4` |
+| `windows/captured-devnet-inbound-624/block-619.rlp.hex` | `5a34c4f39a12ffdd38e9b2104e853b9eb90d2060729634eb264437e6c767d04e` |
+| `windows/captured-devnet-inbound-624/block-620.rlp.hex` | `7a8a8218d334d4e27deafed4641ed8c5bdd5552e1dd0d85b23635d7064dedf17` |
+| `windows/captured-devnet-inbound-624/block-621.rlp.hex` | `de117e9847bee2b81c714061e9ad5c6890afb6c2692935e1ae3aab611c9b05e4` |
+| `windows/captured-devnet-inbound-624/block-622.rlp.hex` | `d0d7c92388489e4d37e1dd9f0c13fbdd9f897c69dfe42de26006079e92a22821` |
+| `windows/captured-devnet-inbound-624/block-623.rlp.hex` | `4ff656c80f9ef7aee85411aa8dd1b8a91e657cb706ea9dfad2e373eab3ddae2a` |
+| `windows/captured-devnet-inbound-624/block-624.rlp.hex` | `794553af62c6456248a08b4962c569b44d5a9b88fe6807c5b16c95021f804e12` |
+| `windows/captured-devnet-inbound-624/blocks.json` | `88197a87a9638febf43f42ed43ff18cc4dcea66964f079bad7103fa21cf9db57` |
+| `windows/captured-devnet-inbound-624/chain-config.json` | `338a0f59cd11be9c4316c678d8e0430186a017d78184fcbe9de602b192c32d9b` |
+| `windows/captured-devnet-inbound-624/oracle.json` | `6abc848f6c5011b9e315a53a7a69513df2390e4e1f9127d2728b5c6f0a283bb9` |
+| `windows/captured-devnet-inbound-624/postbatch.hex` | `c4656472bf0ab8cdc5c9b84e22f819d22384ce6b5374bd4388838c5d42b640bb` |
+| `windows/captured-devnet-inbound-624/witness-607.json` | `4dc4a77c3a313124a4c26d5a5610d8474cdac0b54c2c9aa0c3cbcd7701718f4a` |
+| `windows/captured-devnet-inbound-624/witness-608.json` | `45c3c47156830fc67cc14bdc4e5f411f871f5810b11c5c461c14dc3c1c424985` |
+| `windows/captured-devnet-inbound-624/witness-609.json` | `0abd4eebc3d6f4826cff966d836ec6e974f8238a68af8853d1f97812e512c454` |
+| `windows/captured-devnet-inbound-624/witness-610.json` | `035a483c9eeace9d42d23e9d23b8d59d82e7d819145461a519eeda350c0f410b` |
+| `windows/captured-devnet-inbound-624/witness-611.json` | `817d26a7877bf8a487b037c21e468ff8bac8471b738c599f3c83ba4899dc182f` |
+| `windows/captured-devnet-inbound-624/witness-612.json` | `95fbaf522c4fda4f8895b27ad3b141d64f8dbfc3e1bc7a144c19c1e4084771b5` |
+| `windows/captured-devnet-inbound-624/witness-613.json` | `450eda5365fac8cb561ad12ca9096ff1290cb55fc2a72867958320264dfa24d6` |
+| `windows/captured-devnet-inbound-624/witness-614.json` | `7ca589d5691df09e71caa8b6e303cb800ccb3ae32ea21a4aa236c00ae701f6b3` |
+| `windows/captured-devnet-inbound-624/witness-615.json` | `d4c9ff8a14adb0192934334e3f8ea68f32c4eb491deaf022a1312eb2d519767e` |
+| `windows/captured-devnet-inbound-624/witness-616.json` | `a9c6728042d4f4f6555be0c8e19d6e95eeca5e51c4dc83204a4c3aed742b802c` |
+| `windows/captured-devnet-inbound-624/witness-617.json` | `943e3bc0d49d1f465a68eb7bdca31d727af0f234d522e8806836ae7f865a3416` |
+| `windows/captured-devnet-inbound-624/witness-618.json` | `212cccb20823c1d8473bb959a01525ea07d4dc271440750eeeab1dc7f92e80b2` |
+| `windows/captured-devnet-inbound-624/witness-619.json` | `c2bc3c2984827806572c5d32596e709405630b3c9ca431e32d5225213c8543c0` |
+| `windows/captured-devnet-inbound-624/witness-620.json` | `b5ffce0220ac307aa76c085afe1f2b214eee6dfa65787a6a61d7a73de8f52cfc` |
+| `windows/captured-devnet-inbound-624/witness-621.json` | `3523817a265cef85bb19c3ed1f649770abd7f0b70deb2cd93c3df2eec4f64c68` |
+| `windows/captured-devnet-inbound-624/witness-622.json` | `61e5fec56c5e306a5ef04775236c22512939f76b3eee4e621d5ee58f6ae5876f` |
+| `windows/captured-devnet-inbound-624/witness-623.json` | `9293e6565c4afaa622b24586b81b9eb09033a97085c1e3e40a8816fff9ced4ff` |
+| `windows/captured-devnet-inbound-624/witness-624.json` | `51f63bdcdfad167d86b723b24bb12751fd50fd0a265bbb4711bc9a1fb3b01d3d` |
+| `windows/captured-devnet-mixed-774/block-769.rlp.hex` | `0c8a1f68c8077ef6bba5f3217e0dafd10902b9a4c3f408840381900f2f1415fb` |
+| `windows/captured-devnet-mixed-774/block-770.rlp.hex` | `01729393fa42661b34591c93d615fd29c37c871a45b08052d49b026ee4bc5fe7` |
+| `windows/captured-devnet-mixed-774/block-771.rlp.hex` | `ceeed92e49a2aa13647572c5fb5a852f6f7ca7777a809769358bddc5a94878b8` |
+| `windows/captured-devnet-mixed-774/block-772.rlp.hex` | `04e2a60f6662f00964c1051a8e630f83975adb83347de5552dcab5ddd2b3b535` |
+| `windows/captured-devnet-mixed-774/block-773.rlp.hex` | `0af07b3773d25b6c54e6298c057052ef79cb982bc097ea4d25a8d15afe32e5b6` |
+| `windows/captured-devnet-mixed-774/block-774.rlp.hex` | `9301115ac82884ed9cbb71bf961a8d0d2e65016adc7269c8faa83ed1a5fad18d` |
+| `windows/captured-devnet-mixed-774/blocks.json` | `8d8780f1068f1299b041a07c0ae27a12e2fa30a22e9bfac542c9ca1e0862456b` |
+| `windows/captured-devnet-mixed-774/chain-config.json` | `338a0f59cd11be9c4316c678d8e0430186a017d78184fcbe9de602b192c32d9b` |
+| `windows/captured-devnet-mixed-774/oracle.json` | `784d96cc4933b411e3453405c7e33239a63d4b7261826393babd08a09c7f517f` |
+| `windows/captured-devnet-mixed-774/postbatch.hex` | `aa1f357043bf31ebb9e0e890024006c2b285874170aa95449e40344a45919f5f` |
+| `windows/captured-devnet-mixed-774/witness-769.json` | `4aaca7c6ff9e8729d46357c59f0d6beababce92c19759b278bb38a4ffa47fbf5` |
+| `windows/captured-devnet-mixed-774/witness-770.json` | `3b2768bfb9d582c27d0a8e28094db0378145f7e47c095a80619fe7d1ca56baf4` |
+| `windows/captured-devnet-mixed-774/witness-771.json` | `f8168a57d16703098375f7125645d46fcb7d5f683073ae098ee389b54ba34621` |
+| `windows/captured-devnet-mixed-774/witness-772.json` | `85092938d0ea8b729b48e3ee709c0dae5679822052c82340b4c9279a97d9441f` |
+| `windows/captured-devnet-mixed-774/witness-773.json` | `683c035345d88dcb52d505e8ed5c008edfd4bc99375dda6f531f34a674354fce` |
+| `windows/captured-devnet-mixed-774/witness-774.json` | `da9a460e832202af8c80922e3da4e8153e599c81c40bba58df6c9476e5bceb16` |
+| `windows/captured-devnet-outbound-630/block-625.rlp.hex` | `cb5869adc95d5b7b211ac7905ec4a4926729c6f41409b465a37e28e3d1e4839e` |
+| `windows/captured-devnet-outbound-630/block-626.rlp.hex` | `d57f67509b8cadf91ffc2a381fc05be7810a298441ebbac6dc40dee1ba846e0e` |
+| `windows/captured-devnet-outbound-630/block-627.rlp.hex` | `bddc9109ce5125a34a1367b93417e9845d9f5553765fe4e169b1a46b7aa0d39b` |
+| `windows/captured-devnet-outbound-630/block-628.rlp.hex` | `a6df34866ff75392091815fdff73d96177b38db8f044fc649d7dbc33ab7f1b39` |
+| `windows/captured-devnet-outbound-630/block-629.rlp.hex` | `0f73654d0131797f7a1c24cd7c459904775b0cb3b82351452ddb4fd6f216151a` |
+| `windows/captured-devnet-outbound-630/block-630.rlp.hex` | `83588296da37a388652019d37233bde7aac455ebbba29fbf536b8ab327c0b2e6` |
+| `windows/captured-devnet-outbound-630/blocks.json` | `108a5725fad29584d19cc8bf9ad4fe90c2e3724bea9d28e44922a95672be69bd` |
+| `windows/captured-devnet-outbound-630/chain-config.json` | `338a0f59cd11be9c4316c678d8e0430186a017d78184fcbe9de602b192c32d9b` |
+| `windows/captured-devnet-outbound-630/oracle.json` | `7348f5f8ef667c45ec5bbb98ce2810f47191f335ce59e8c7909edcd7345ed225` |
+| `windows/captured-devnet-outbound-630/postbatch.hex` | `848c41e531fb66c7c79d6eb7a954ad50fc63d916744b64bac76981ccba01b44f` |
+| `windows/captured-devnet-outbound-630/witness-625.json` | `1f23b8ff9364fc96d848b1b1d9226d94e9133a4e8bdf3fa2ddab3a087ac1dbac` |
+| `windows/captured-devnet-outbound-630/witness-626.json` | `edfb2b90b9a70791c5a4f2bc4043490301e07ba3fff951f19a6ed504be48871a` |
+| `windows/captured-devnet-outbound-630/witness-627.json` | `5230597b134d95f63e1413f0eaa3f1245dfb12aa7ed6243962ee043b2f7741c1` |
+| `windows/captured-devnet-outbound-630/witness-628.json` | `bf59b9ab150b0c039e13ffb11df4ef2b16b8eb2e53de5cd77751a0863f682d05` |
+| `windows/captured-devnet-outbound-630/witness-629.json` | `15d403fa103bb2bd464311a3f78bc9910204828f1109320d2917566dd2ecd92c` |
+| `windows/captured-devnet-outbound-630/witness-630.json` | `2640f7bd958e1d90d66074c429bed2beb214b3ca05a5079eebd28717daa3f928` |
+| `windows/captured-devnet-outbound-678/block-673.rlp.hex` | `859ea0260615838f1fec9f47eb9427b48d3e2390b7e1bdad184cbd265a80780b` |
+| `windows/captured-devnet-outbound-678/block-674.rlp.hex` | `5925d6756cfbbceb6841b57b149d3ededadf7a43e0868c4581f05338352d6673` |
+| `windows/captured-devnet-outbound-678/block-675.rlp.hex` | `67fa6d3becee210aae11ecdaf25dba5f1a79bb9d4ea6739d3168e6d3a5185cf2` |
+| `windows/captured-devnet-outbound-678/block-676.rlp.hex` | `be1fe0a3bb113a70de755935e2925862a55a88fe22e4facf41c15be6c572c9de` |
+| `windows/captured-devnet-outbound-678/block-677.rlp.hex` | `e559bf59038e980f447ce25fbd43869e8d86844f50b3e8f65acd9f1ce87a50da` |
+| `windows/captured-devnet-outbound-678/block-678.rlp.hex` | `3186fbe0182854b0ca8e5068205467b924c9681f6292dc0601ad5492800f77dc` |
+| `windows/captured-devnet-outbound-678/blocks.json` | `512fb2830d4cafa6804ce8a76655d191297550be3022f626233b1315b59c51f4` |
+| `windows/captured-devnet-outbound-678/chain-config.json` | `338a0f59cd11be9c4316c678d8e0430186a017d78184fcbe9de602b192c32d9b` |
+| `windows/captured-devnet-outbound-678/oracle.json` | `83ca42ed3aa9691364d280ddb7de4d1ac849e7e5fe3585a4c75f160e3e48849b` |
+| `windows/captured-devnet-outbound-678/postbatch.hex` | `8fa9d3999c67cb46ac1fc654bf4c9160ee6c6f030672fce1e8a64d0573e087b9` |
+| `windows/captured-devnet-outbound-678/witness-673.json` | `edff72594bfd87787dd8d3275893afd08403461a62744d00a5e6d08ab7cf543f` |
+| `windows/captured-devnet-outbound-678/witness-674.json` | `5d081df7463cab0896ae6c7091a89c92eaa53f5e4f3e8610c3e716d3244c0496` |
+| `windows/captured-devnet-outbound-678/witness-675.json` | `33faa2a0fc8eabeb2c74a313d1cd90366265d1b44152fd73ca675562d55cf423` |
+| `windows/captured-devnet-outbound-678/witness-676.json` | `78eaf78cfbdfa7c475eb7175fa32f618dd0152af41423fbae8b3ea9e4645bd83` |
+| `windows/captured-devnet-outbound-678/witness-677.json` | `8940eaf08bc6bf79e6f567ba1ae88f8152cf77afd9e59ee271bfbdd53aed7534` |
+| `windows/captured-devnet-outbound-678/witness-678.json` | `d242063642ee7f2cf4414d0352031a9ee7d2371c10727c7ab3cfa89ce17b125e` |
 | `windows/captured-devnet-window-468/block-463.rlp.hex` | `a3eb3f4510e780f5993396e886e5f224da301b791f3e7c2d673b066bbbc32870` |
 | `windows/captured-devnet-window-468/block-464.rlp.hex` | `03f07cabab4d8f370fd9a02b360fcef964b5abf6f60f5eaff79ce20c9649ac71` |
 | `windows/captured-devnet-window-468/block-465.rlp.hex` | `859ab41ebe69bce58719d866e89cd66d485b0cc36af523251263afd486c03562` |

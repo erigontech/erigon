@@ -41,6 +41,10 @@ var WindowNames = []string{
 	"captured-devnet-window-84",
 	"captured-devnet-window-468",
 	"captured-devnet-anchor-402",
+	"captured-devnet-inbound-624",
+	"captured-devnet-outbound-630",
+	"captured-devnet-outbound-678",
+	"captured-devnet-mixed-774",
 }
 
 // Window is a run of consecutive recorded L2 blocks with their execution
