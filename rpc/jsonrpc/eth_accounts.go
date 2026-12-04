@@ -17,6 +17,7 @@
 package jsonrpc
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 
@@ -93,7 +94,7 @@ func (api *APIImpl) GetBalance(ctx context.Context, address common.Address, bloc
 // GetTransactionCount implements eth_getTransactionCount. Returns the number of transactions sent from an address (the nonce).
 func (api *APIImpl) GetTransactionCount(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (*hexutil.Uint64, error) {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
-	if blockNrOrHash.BlockNumber != nil && *blockNrOrHash.BlockNumber == rpc.PendingBlockNumber {
+	if blockNrOrHash.IsPending() {
 		reply, err := api.txPool.Nonce(ctx, &txpoolproto.NonceRequest{
 			Address: gointerfaces.ConvertAddressToH160(address),
 		}, &grpc.EmptyCallOption{})
@@ -131,14 +132,21 @@ func (api *APIImpl) GetCode(ctx context.Context, address common.Address, blockNr
 
 	addr := accounts.InternAddress(address)
 	acc, err := reader.ReadAccountData(addr)
-	if acc == nil || err != nil || acc.IsEmptyCodeHash() {
+	if err != nil {
+		return nil, err
+	}
+	if acc == nil || acc.IsEmptyCodeHash() {
 		return hexutil.Bytes(""), nil
 	}
-	res, _ := reader.ReadAccountCode(addr)
+	res, err := reader.ReadAccountCode(addr)
+	if err != nil {
+		return nil, err
+	}
 	if res == nil {
 		return hexutil.Bytes(""), nil
 	}
-	return res, nil
+	// The code may reference transaction-scoped mmap memory, so detach before rollback.
+	return bytes.Clone(res), nil
 }
 
 // GetStorageValues implements eth_getStorageValues. Returns the values of multiple

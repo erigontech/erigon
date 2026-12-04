@@ -23,7 +23,10 @@
 // cycle that previously forced duplicated implementations.
 package nibbles
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"math/bits"
+)
 
 // Terminator is the hex nibble terminator byte (0x10 = 16).
 const Terminator byte = 0x10
@@ -126,16 +129,37 @@ func HasTerm(s []byte) bool {
 
 // CommonPrefixLen returns the length of the common prefix of a and b.
 func CommonPrefixLen(a, b []byte) int {
-	i, length := 0, len(a)
-	if len(b) < length {
-		length = len(b)
-	}
-	for ; i < length; i++ {
-		if a[i] != b[i] {
-			break
+	n := min(len(a), len(b))
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		if x := binary.LittleEndian.Uint64(a[i:]) ^ binary.LittleEndian.Uint64(b[i:]); x != 0 {
+			return i + bits.TrailingZeros64(x)/8
 		}
 	}
+	for ; i < n && a[i] == b[i]; i++ {
+	}
 	return i
+}
+
+// Pack packs nibbles two per byte into dst, high nibble first, with a zero low half after an odd last nibble.
+// It panics on a nibble above 0x0f. dst must hold (len(nibbles)+1)/2 bytes, and must not start inside nibbles
+// after its first byte.
+func Pack(nibbles, dst []byte) {
+	var all uint64
+	i := 0
+	for ; i+8 <= len(nibbles); i += 8 {
+		all |= binary.LittleEndian.Uint64(nibbles[i:])
+	}
+	for ; i < len(nibbles); i++ {
+		all |= uint64(nibbles[i])
+	}
+	if all&0xf0f0f0f0f0f0f0f0 != 0 {
+		panic("nibble out of range")
+	}
+	decodeNibbles(nibbles, dst)
+	if len(nibbles)&1 == 1 {
+		dst[len(nibbles)/2] &= 0xf0
+	}
 }
 
 func decodeNibbles(nibbles []byte, bytes []byte) {

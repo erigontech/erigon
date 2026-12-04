@@ -91,6 +91,7 @@ type Transaction interface {
 	// not match the signer used in the current call.
 	Sender(Signer) (accounts.Address, error)
 	cachedSender() (accounts.Address, bool)
+	setCachedHash(*common.Hash)
 	GetSender() (accounts.Address, bool)
 	SetSender(accounts.Address)
 	IsContractDeploy() bool
@@ -114,6 +115,11 @@ func (t *TransactionMisc) cachedSender() (sender accounts.Address, ok bool) {
 		return sender, false
 	}
 	return s, true
+}
+
+// setCachedHash stores a hash known to match the transaction, so Hash() skips the keccak.
+func (t *TransactionMisc) setCachedHash(h *common.Hash) {
+	t.hash.Store(h)
 }
 
 func (t *TransactionMisc) GetSender() (accounts.Address, bool) {
