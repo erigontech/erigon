@@ -592,10 +592,6 @@ func TestForkchoiceRetriesDownloadedAncestorLookup(t *testing.T) {
 	)
 	chain, err := m.GenerateChain(4, nil)
 	require.NoError(t, err)
-	fetcher := &chainFetcher{blocks: make(map[common.Hash]*types.Block)}
-	for _, block := range chain.Blocks {
-		fetcher.blocks[block.Hash()] = block
-	}
 	// Execution rejects the first batch before the downloader reaches the requested head.
 	batchTip, requested, payloadTip := chain.Blocks[1], chain.Blocks[2], chain.Blocks[3]
 	readErr := errors.New("temporary header read failure")
@@ -626,7 +622,7 @@ func TestForkchoiceRetriesDownloadedAncestorLookup(t *testing.T) {
 					return tc.ancestor.HeaderNoCopy(), nil
 				},
 			}
-			srv := newDownloadingEngineServer(t, m, stub, fetcher)
+			srv := newDownloadingEngineServer(t, m, stub, chain.Blocks)
 			download := func(tip *types.Block, trigger engine_block_downloader.Trigger) {
 				t.Helper()
 				require.True(t, srv.blockDownloader.StartDownloading(requested.Hash(), tip, trigger))

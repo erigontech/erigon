@@ -63,10 +63,7 @@ type ValidAncestor struct {
 }
 
 func encodedAncestor(hash *common.Hash) ValidAncestor {
-	if hash == nil {
-		return ValidAncestor{}
-	}
-	return ValidAncestor{hash: *hash, encoded: true}
+	return ValidAncestor{hash: common.Deref(hash), encoded: hash != nil}
 }
 
 func (a ValidAncestor) latestValidHash() *common.Hash {

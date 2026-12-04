@@ -72,9 +72,13 @@ func (f *chainFetcher) FetchBodies(_ context.Context, headers []*types.Header, _
 	return p2p.FetcherResponse[[]*types.Body]{Data: bodies}, nil
 }
 
-// newDownloadingEngineServer returns an engine server whose downloader fetches blocks from fetcher.
-func newDownloadingEngineServer(t *testing.T, m *execmoduletester.ExecModuleTester, module execmodule.ExecutionModule, fetcher p2p.Fetcher) *EngineServer {
+// newDownloadingEngineServer gives the downloader a test peer that serves the supplied blocks.
+func newDownloadingEngineServer(t *testing.T, m *execmoduletester.ExecModuleTester, module execmodule.ExecutionModule, blocks []*types.Block) *EngineServer {
 	t.Helper()
+	fetcher := &chainFetcher{blocks: make(map[common.Hash]*types.Block, len(blocks))}
+	for _, block := range blocks {
+		fetcher.blocks[block.Hash()] = block
+	}
 	peerTracker := p2p.NewPeerTracker(m.Log, nil)
 	peerTracker.PeerConnected(p2p.PeerIdFromUint64(1))
 	bbd := p2p.NewBackwardBlockDownloader(m.Log, fetcher, peerTracker, t.TempDir())
@@ -87,11 +91,7 @@ func newExecLagEngineServer(t *testing.T, loopBlockLimit uint, lag int) (*Engine
 	t.Helper()
 	m, chainPack := execmoduletester.NewWithExecLag(t, lag, 2, execmoduletester.WithLoopBlockLimit(loopBlockLimit))
 
-	fetcher := &chainFetcher{blocks: make(map[common.Hash]*types.Block, len(chainPack.Blocks))}
-	for _, b := range chainPack.Blocks {
-		fetcher.blocks[b.Hash()] = b
-	}
-	return newDownloadingEngineServer(t, m, m.ExecModule, fetcher), chainPack
+	return newDownloadingEngineServer(t, m, m.ExecModule, chainPack.Blocks), chainPack
 }
 
 func TestNewPayloadBeyondLoopBlockLimitIsAccepted(t *testing.T) {
