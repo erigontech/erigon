@@ -17,6 +17,7 @@
 package attester
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -126,4 +127,22 @@ func TestCheckpoints(t *testing.T) {
 	// [load, user] x4, then 4 deliveries.
 	require.Equal(t, []int{0, 2, 4, 6, 8, 9, 10, 11, 12}, checkpoints(txs))
 	require.Equal(t, []int{0}, checkpoints(nil))
+}
+
+// TestSiblingsKeepALateSeal: a seal that completes as its context ends is
+// kept for the next Finalize.
+func TestSiblingsKeepALateSeal(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	want := []common.Hash{{1}}
+	c := &checked{plan: []int{0}, seal: func(context.Context) ([]common.Hash, error) {
+		cancel()
+		return want, nil
+	}}
+	got, err := c.siblings(ctx)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	c.seal = nil
+	got, err = c.siblings(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 }

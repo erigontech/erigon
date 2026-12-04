@@ -157,8 +157,6 @@ func TestSystemTransactionBeforeTheTerminalBlock(t *testing.T) {
 	require.ErrorContains(t, err, "block 625 transaction 0: a system or reserved transaction before the terminal block")
 }
 
-// TestRevertedDeliveryStaysACandidate: framing leaves a reverted delivery
-// to the inbound gate, which names its entry.
 // revert marks transaction i of c reverted in the receipts the gates read,
 // once c's candidates are sealed with the receipts of its execution.
 func revert(t *testing.T, c *checked, i int) {
@@ -168,6 +166,8 @@ func revert(t *testing.T, c *checked, i int) {
 	c.receipts[i] = &types.Receipt{Status: types.ReceiptStatusFailed}
 }
 
+// TestRevertedDeliveryStaysACandidate: framing leaves a reverted delivery
+// to the inbound gate, which names its entry.
 func TestRevertedDeliveryStaysACandidate(t *testing.T) {
 	r := newRequest(t, loadWindow(t, "captured-devnet-mixed-774"))
 	revert(t, r.window[len(r.window)-1], 8)

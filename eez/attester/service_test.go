@@ -411,12 +411,7 @@ func TestIdleCountsProgressOnly(t *testing.T) {
 	ready, err := s.Recv()
 	require.NoError(t, err)
 	require.NotNil(t, ready.GetReady())
-	terminal := w.terminal()
-	hash := terminal.Hash()
-	past := &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2, Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{
-		FromBlock: w.blocks[0].NumberU64(), ToBlock: terminal.Number.Uint64(), TerminalHash: hash[:],
-		Settlement: &provepb.SettlementInput{AbiCalldata: w.PostBatch},
-	}}}
+	past := w.finalize(ready.SessionId, 2, w.terminal().Time)
 	start := time.Now()
 	for time.Since(start) < 10*limits.Idle {
 		if err = s.Send(past); err != nil {
@@ -534,16 +529,11 @@ func TestFinalizeRefusalIsBound(t *testing.T) {
 func TestFinalizeRefusesOversizedCalldata(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-mixed-774")
 	ss := &session{svc: newService(t, w, DefaultLimits)}
-	pre, root := w.anchor(t)
-	anchor := w.blocks[0].NumberU64() - 1
-	ready, _ := ss.handle(t.Context(), &provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
-		RollupId: 1, AnchorNumber: anchor, AnchorHash: pre[:], AnchorStateRoot: root[:],
-	}}})
+	ready, _ := ss.handle(t.Context(), w.begin(t))
 	require.NotNil(t, ready.GetReady())
 	calldata := append(bytes.Clone(w.PostBatch), make([]byte, maxCalldata)...)
-	f := &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2, Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{
-		FromBlock: anchor + 1, ToBlock: anchor + 1, TerminalHash: pre[:], Settlement: &provepb.SettlementInput{AbiCalldata: calldata},
-	}}}
+	f := w.finalize(ready.SessionId, 2, w.terminal().Time)
+	f.GetFinalize().Settlement.AbiCalldata = calldata
 	r, _ := ss.handle(t.Context(), f)
 	require.Equal(t, int32(codes.InvalidArgument), r.GetRejected().GetCode())
 	require.Contains(t, r.GetRejected().GetMessage(), "bytes, over")
@@ -562,15 +552,10 @@ func TestFinalizeRefusesAliasedCalldata(t *testing.T) {
 	require.NoError(t, err)
 
 	ss := &session{svc: newService(t, w, DefaultLimits)}
-	pre, root := w.anchor(t)
-	anchor := w.blocks[0].NumberU64() - 1
-	ready, _ := ss.handle(t.Context(), &provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
-		RollupId: 1, AnchorNumber: anchor, AnchorHash: pre[:], AnchorStateRoot: root[:],
-	}}})
+	ready, _ := ss.handle(t.Context(), w.begin(t))
 	require.NotNil(t, ready.GetReady())
-	f := &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2, Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{
-		FromBlock: anchor + 1, ToBlock: anchor + 1, TerminalHash: pre[:], Settlement: &provepb.SettlementInput{AbiCalldata: calldata},
-	}}}
+	f := w.finalize(ready.SessionId, 2, w.terminal().Time)
+	f.GetFinalize().Settlement.AbiCalldata = calldata
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	r, _ := ss.handle(t.Context(), f)

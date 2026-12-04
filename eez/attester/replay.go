@@ -100,7 +100,9 @@ func (r *replayer) check(w *provepb.BlockWitness, parent, parentRoot common.Hash
 	c.receipts = res.Receipts
 	if len(txs) == 0 || slices.ContainsFunc(txs, isSystemCall) {
 		c.plan = checkpoints(txs)
-		c.seal = r.sealer(block, wit, res.Receipts, c.plan)
+		c.seal = func(ctx context.Context) ([]common.Hash, error) {
+			return stateless.Seal(ctx, r.config, r.engine, block, wit, res.Receipts, c.plan)
+		}
 	}
 	signer := types.MakeSigner(r.config, block.NumberU64(), block.Time())
 	for i, tx := range txs {
@@ -123,13 +125,6 @@ func (r *replayer) check(w *provepb.BlockWitness, parent, parentRoot common.Hash
 	return c, nil
 }
 
-// sealer seals the plan of block, verified on w with receipts.
-func (r *replayer) sealer(block *types.Block, w *stateless.Witness, receipts types.Receipts, plan []int) func(context.Context) ([]common.Hash, error) {
-	return func(ctx context.Context) ([]common.Hash, error) {
-		return stateless.Seal(ctx, r.config, r.engine, block, w, receipts, plan)
-	}
-}
-
 // siblings returns the hashes of c's plan (§6.2). Only a window's terminal
 // block needs them, so they are executed then, once.
 func (c *checked) siblings(ctx context.Context) ([]common.Hash, error) {
@@ -137,14 +132,14 @@ func (c *checked) siblings(ctx context.Context) ([]common.Hash, error) {
 		return c.sealed, nil
 	}
 	sealed, err := c.seal(ctx)
-	if ctx.Err() != nil {
+	switch {
+	case err == nil:
+		c.sealed = sealed
+		return sealed, nil
+	case ctx.Err() != nil:
 		return nil, refuse(codes.DeadlineExceeded, "block %d: sealing its candidates: %w", c.block.NumberU64(), ctx.Err())
 	}
-	if err != nil {
-		return nil, refuse(codes.FailedPrecondition, "block %d: %w", c.block.NumberU64(), err)
-	}
-	c.sealed = sealed
-	return sealed, nil
+	return nil, refuse(codes.FailedPrecondition, "block %d: %w", c.block.NumberU64(), err)
 }
 
 // parentStateRoot requires w's last header to be parent, with parentRoot,
