@@ -71,6 +71,12 @@ func newWrites() *writes {
 	}
 }
 
+func (w *writes) clear() {
+	clear(w.accounts)
+	clear(w.storage)
+	clear(w.wiped)
+}
+
 var (
 	_ state.StateReader = (*witnessState)(nil)
 	_ state.StateWriter = (*witnessState)(nil)
@@ -267,7 +273,6 @@ func (s *witnessState) buffers() []*writes {
 // call's trie.
 func (s *witnessState) pendingRoot() (common.Hash, error) {
 	w := s.since
-	s.since = newWrites()
 	if s.prefix == nil {
 		// The copy keeps the node hashes t caches: it rehashes only the paths
 		// the writes change.
@@ -278,6 +283,11 @@ func (s *witnessState) pendingRoot() (common.Hash, error) {
 	if err != nil {
 		// A failed apply leaves its trie part way.
 		s.prefix = nil
+	}
+	if s.since == nil {
+		s.since = newWrites()
+	} else {
+		s.since.clear()
 	}
 	return root, err
 }
