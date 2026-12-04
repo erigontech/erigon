@@ -2716,11 +2716,7 @@ func TestReplayRejectsCustomTracerWithoutTraceType(t *testing.T) {
 }
 
 func TestTraceCallRejectsEmptyBlobHashes(t *testing.T) {
-	preCancun := chain.TestChainOsakaConfig.Copy()
-	preCancun.CancunTime = nil
-	preCancun.PragueTime = nil
-	preCancun.OsakaTime = nil
-	m, _, bankAddr := fundedBankGenesis(t, preCancun)
+	m, _, bankAddr := fundedBankGenesis(t, chain.TestChainBerlinConfig)
 	api := newTraceApiForTest(m)
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 	recipient := common.HexToAddress("0x3333333333333333333333333333333333333333")
@@ -2728,7 +2724,7 @@ func TestTraceCallRejectsEmptyBlobHashes(t *testing.T) {
 	requireInvalidParams := func(t *testing.T, err error) {
 		t.Helper()
 		requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
-		require.ErrorContains(t, err, types.ErrBlobTxnEmptyBlobs.Error())
+		require.ErrorIs(t, err, types.ErrBlobTxnEmptyBlobs)
 	}
 
 	t.Run("trace_call before Cancun", func(t *testing.T) {
@@ -2743,7 +2739,8 @@ func TestTraceCallRejectsEmptyBlobHashes(t *testing.T) {
 	t.Run("trace_call with maxFeePerBlobGas and no blob hashes", func(t *testing.T) {
 		blobFeeCap := hexutil.U256(*uint256.NewInt(1))
 		_, err := api.Call(m.Ctx, TraceCallParam{From: &bankAddr, To: &recipient, MaxFeePerBlobGas: &blobFeeCap}, []string{TraceTypeTrace}, &latest, nil, nil)
-		requireInvalidParams(t, err)
+		requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
+		require.ErrorIs(t, err, ethapi.ErrBlobFeeCapWithoutBlobHashes)
 	})
 	t.Run("trace_call without to from Cancun on", func(t *testing.T) {
 		m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
@@ -3184,9 +3181,11 @@ func TestTraceCallFields(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(callObject(blobHashReader, `,"maxFeePerBlobGas":"0x77359400"`)), &args))
 		_, err := api.Call(context.Background(), args, []string{TraceTypeTrace}, nil, nil, nil)
 		requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
+		require.ErrorIs(t, err, ethapi.ErrBlobFeeCapWithoutBlobHashes)
 
 		_, err = api.CallMany(context.Background(), json.RawMessage(`[[`+callObject(blobHashReader, `,"maxFeePerBlobGas":"0x0"`)+`,["trace"]]]`), nil, nil, nil)
 		requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
+		require.ErrorIs(t, err, ethapi.ErrBlobFeeCapWithoutBlobHashes)
 	})
 
 	// As in eth_call, the nonce is not checked against the state, and the chain's own chainId
