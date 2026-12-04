@@ -197,8 +197,8 @@ func TestFlatCallTracerTopLevelPrecompile(t *testing.T) {
 // main goroutine is still running the trace and will eventually call
 // GetResult. Under -race, writes to the interruption reason field must not
 // race with reads, for every tracer that implements it. The call tracers hold a
-// finished one-call trace, so a Stop that lands while the result is encoded is
-// covered too: GetResult returns either the stop reason or the whole trace.
+// finished one-call trace, so a Stop also lands while the result is encoded;
+// GetResult then returns the stop reason and no result, or the one-call trace.
 func TestTracerStopRace(t *testing.T) {
 	for _, name := range []string{"callTracer", "flatCallTracer", "4byteTracer", "prestateTracer"} {
 		t.Run(name, func(t *testing.T) {
@@ -227,12 +227,24 @@ func TestTracerStopRace(t *testing.T) {
 					ready.Done()
 					<-start
 					res, err := tr.GetResult()
-					if callTracer && err == nil {
-						assert.True(t, json.Valid(res), "a result returned without the stop reason is a whole trace")
-					} else if callTracer {
+					if !callTracer {
+						return
+					}
+					if err != nil {
 						assert.ErrorIs(t, err, stopErr)
 						assert.Nil(t, res)
+						return
 					}
+					var frames []json.RawMessage
+					if name == "flatCallTracer" {
+						assert.NoError(t, json.Unmarshal(res, &frames))
+					} else {
+						var root struct{ Calls []json.RawMessage }
+						assert.NoError(t, json.Unmarshal(res, &root))
+						assert.Empty(t, root.Calls)
+						frames = []json.RawMessage{res}
+					}
+					assert.Len(t, frames, 1, "the one-call trace")
 				})
 				ready.Wait()
 				close(start)
