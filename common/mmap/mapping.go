@@ -53,6 +53,8 @@ func OpenRo(f *os.File, size int) (Ro, error) {
 	return Ro(m), nil
 }
 
+// OpenRw returns a writable mapping that flushes the file when unmapped on
+// Windows, so use [OpenScratch] for disposable work files.
 func OpenRw(f *os.File, size int) (Rw, error) {
 	if err := checkSize(f, size); err != nil {
 		return nil, err
