@@ -14,9 +14,10 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
-// This file is an external test package so it can link db/snaptype2, whose
-// init registers the snapshot types the preverified registry filters on.
-package snapcfg_test
+// A package of its own so it can link db/snaptype2, whose init registers the
+// types the preverified filter keys on. db/snapcfg's own test binary registers
+// a stand-in for one of them, so the two cannot share a binary.
+package snapcfgtest
 
 import (
 	"testing"

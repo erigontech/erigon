@@ -821,22 +821,19 @@ func requireCommitteeStatus(t *testing.T, h *ApiHandler, stateID string, epoch u
 func TestGetCommitteesHeadSeedBounds(t *testing.T) {
 	_, blocks, _, _, head, h, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	headEpoch := state.Epoch(head)
-	recentSlot := blocks[0].Block.Slot
+	recentSlot := blocks[len(blocks)-1-int(h.beaconChainCfg.SlotsPerEpoch)].Block.Slot
 	require.Less(t, recentSlot/h.beaconChainCfg.SlotsPerEpoch, headEpoch)
 	require.NotEqual(t, head.GetRandaoMixes(headEpoch), head.GetRandaoMixes(headEpoch+1))
 
-	for _, stateID := range []string{"head", strconv.FormatUint(recentSlot, 10)} {
-		t.Run(stateID, func(t *testing.T) {
-			for _, tc := range []struct {
-				epoch uint64
-				code  int
-			}{
-				{headEpoch + 2, http.StatusOK},
-				{headEpoch + 3, http.StatusBadRequest},
-			} {
-				requireCommitteeStatus(t, h, stateID, tc.epoch, tc.code)
-			}
-		})
+	for _, tc := range []struct {
+		stateID string
+		epoch   uint64
+	}{
+		{"head", headEpoch},
+		{strconv.FormatUint(recentSlot, 10), recentSlot / h.beaconChainCfg.SlotsPerEpoch},
+	} {
+		requireCommitteeStatus(t, h, tc.stateID, tc.epoch+2, http.StatusOK)
+		requireCommitteeStatus(t, h, tc.stateID, tc.epoch+3, http.StatusBadRequest)
 	}
 }
 

@@ -27,6 +27,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 
@@ -2323,19 +2324,54 @@ func readFirstWord(sn *DirtySegment) ([]byte, bool) {
 	return word, true
 }
 
-func TestOpenListToleratesDuplicateNames(t *testing.T) {
+type countingIndexType struct {
+	snaptype.Type
+	calls atomic.Int32
+}
+
+func (typ *countingIndexType) IdxFileNames(from, to uint64) []string {
+	typ.calls.Add(1)
+	return typ.Type.IdxFileNames(from, to)
+}
+
+func TestOpenListDeduplicatesSegmentAndIndexJobs(t *testing.T) {
+	segmentName := snaptype.SegmentFileName(version.V1_0, 0, 10_000, snaptype2.Enums.Headers)
+	indexName := snaptype.IdxFileName(version.V1_0, 0, 10_000, snaptype2.Enums.Headers.String())
 	logger := log.New()
-	dir, require := t.TempDir(), require.New(t)
+	dir := t.TempDir()
 	createTestSegmentFile(t, 0, 10_000, snaptype2.Enums.Headers, dir, version.V1_0, logger)
-	name := snaptype.SegmentFileName(version.V1_0, 0, 10_000, snaptype2.Enums.Headers)
 
-	cfg := ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}
-	s := NewBaseRoSnapshots(cfg, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, false, logger)
+	typ := &countingIndexType{Type: snaptype2.Headers}
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, false, logger)
 	defer s.Close()
+	sn := &DirtySegment{segType: typ, version: version.V1_0, Range: NewRange(0, 10_000)}
+	require.NoError(t, sn.Open(dir))
+	s.dirty[typ.Enum()].Set(sn)
 
-	require.NoError(s.OpenList([]string{name, name}, false))
-	require.Equal(1, s.dirty[snaptype2.Enums.Headers].Len())
-	require.True(visibleHas(s, snaptype2.Enums.Headers, 0, 10_000))
+	require.NoError(t, s.OpenList([]string{segmentName}, false))
+	single := typ.calls.Swap(0)
+	require.NotZero(t, single, "the segment must have scheduled an index open")
+
+	for _, tc := range []struct {
+		name  string
+		files []string
+	}{
+		{
+			name:  "duplicate names",
+			files: []string{segmentName, segmentName},
+		},
+		{
+			name:  "segment and index",
+			files: []string{segmentName, indexName},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, s.OpenList(tc.files, false))
+			require.Equal(t, single, typ.calls.Swap(0), "one index job per real segment")
+			require.Equal(t, 1, s.dirty[snaptype2.Enums.Headers].Len())
+			require.True(t, visibleHas(s, snaptype2.Enums.Headers, 0, 10_000))
+		})
+	}
 }
 
 func TestViewSegmentsOfUnmanagedType(t *testing.T) {

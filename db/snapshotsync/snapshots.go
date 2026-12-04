@@ -367,11 +367,27 @@ func (s *DirtySegment) isSubSetOf(j *DirtySegment) bool {
 	return (j.from <= s.from && s.to <= j.to) && (j.from != s.from || s.to != j.to)
 }
 
-func (s *DirtySegment) Open(dir string) (err error) {
+func (s *DirtySegment) Open(dir string) error {
 	if s.Decompressor != nil {
 		return nil
 	}
-	s.Decompressor, err = seg.NewDecompressor(filepath.Join(dir, s.FileName()))
+	f, err := s.openFile(dir)
+	if err != nil {
+		return err
+	}
+	return s.decompress(f)
+}
+
+func (s *DirtySegment) openFile(dir string) (*os.File, error) {
+	f, err := openSegmentFile(filepath.Join(dir, s.FileName()))
+	if err != nil {
+		return nil, fmt.Errorf("%w, fileName: %s", err, s.FileName())
+	}
+	return f, nil
+}
+
+func (s *DirtySegment) decompress(f *os.File) (err error) {
+	s.Decompressor, err = seg.NewDecompressorFromFile(f)
 	if err != nil {
 		return fmt.Errorf("%w, fileName: %s", err, s.FileName())
 	}
@@ -660,6 +676,12 @@ var ErrRangeBuildInProgress = errors.New("range build is already in progress")
 // TryAcquireRange atomically claims (enum, from, to) for building. Returns false
 // if another builder already holds it, in which case the caller must skip it.
 func (s *BaseRoSnapshots) TryAcquireRange(enum snaptype.Enum, from, to uint64) bool {
+	s.dirtyLock.RLock()
+	defer s.dirtyLock.RUnlock()
+	return s.tryAcquireRange(enum, from, to)
+}
+
+func (s *BaseRoSnapshots) tryAcquireRange(enum snaptype.Enum, from, to uint64) bool {
 	_, loaded := s.rangesInProgress.LoadOrStore(rangeKey{enum, from, to}, struct{}{})
 	return !loaded
 }
@@ -1397,13 +1419,12 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 		}
 	}
 
-	// A repeated name resolves to the same DirtySegment twice and would schedule two
-	// concurrent OpenIdxIfNeed on it, which race on its index slice.
 	seen := make(map[string]struct{}, len(fileNames))
+	indexJobs := make(map[*DirtySegment]struct{}, len(fileNames))
 	pendingUnlink := s.pendingUnlinkNames()
 	files := make([]snaptype.FileInfo, 0, len(fileNames))
 	for _, fName := range fileNames {
-		if _, dup := seen[fName]; dup {
+		if _, ok := seen[fName]; ok {
 			continue
 		}
 		seen[fName] = struct{}{}
@@ -1442,20 +1463,37 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 
 	for i := range files {
 		f := &files[i]
-		fName := f.Name()
 		segtype := s.dirty[f.Type.Enum()]
 		if segtype == nil {
 			log.Debug("[snapshot] rebuildSegments: unknown type", "t", f.Type.Enum().String())
 			continue
 		}
 
-		sn, exists := FindOpenSegment(segtype, fName)
-		if !exists {
-			sn = &DirtySegment{segType: f.Type, version: f.Version, Range: Range{f.From, f.To}, frozen: s.snCfg.IsFrozen(*f)}
+		segmentVersion := f.Version
+		if f.Ext == ".idx" && segmentVersion.IsZero() {
+			segmentVersion = f.Type.Versions().Current
+		}
+		sn := &DirtySegment{segType: f.Type, version: segmentVersion, Range: Range{f.From, f.To}, frozen: s.snCfg.IsFrozen(*f)}
+		existing, exists := segtype.Get(sn)
+		if exists {
+			sn = existing
 		}
 
 		if open {
-			if err := sn.Open(s.dir); err != nil {
+			var err error
+			if sn.Decompressor == nil {
+				file, openErr := sn.openFile(s.dir)
+				err = openErr
+				if err == nil && snaptype.IsCaplinType(f.Type.Enum()) && !sn.Version().IsZero() && !f.Type.Versions().Supports(sn.Version()) {
+					file.Close()
+					_ = wg.Wait()
+					f.Type.Versions().MustSupport(sn.Version(), sn.FileName())
+				}
+				if err == nil {
+					err = sn.decompress(file)
+				}
+			}
+			if err != nil {
 				stop, failErr := ClassifyOpenErr(err, optimistic)
 				if failErr != nil {
 					openErr = failErr
@@ -1475,11 +1513,12 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 		}
 
 		if open {
+			if _, scheduled := indexJobs[sn]; scheduled {
+				continue
+			}
+			indexJobs[sn] = struct{}{}
 			wg.Go(func() error {
-				if err := sn.OpenIdxIfNeed(s.dir, optimistic, dirEntries); err != nil {
-					return err
-				}
-				return nil
+				return sn.OpenIdxIfNeed(s.dir, optimistic, dirEntries)
 			})
 		}
 
@@ -2273,7 +2312,7 @@ func (s *BaseRoSnapshots) claimIndexJobs() []indexJob {
 			// Skip if a merge/dump/another recovery is already building this
 			// (type, range); otherwise claim it so we don't double-build.
 			from, to := segment.From(), segment.To()
-			if !s.TryAcquireRange(t, from, to) {
+			if !s.tryAcquireRange(t, from, to) {
 				return true
 			}
 			info, _, ok := snaptype.ParseFileName(s.dir, segment.FileName())

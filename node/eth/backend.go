@@ -62,6 +62,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/downloader"
+	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/kvcache"
@@ -331,6 +332,7 @@ func New(
 	ctx context.Context,
 	stack *node.Node,
 	config *ethconfig.Config,
+	downloaderCfg *downloadercfg.Cfg,
 	logger log.Logger,
 	tracer *tracers.Tracer,
 	opts ...NewOption,
@@ -567,7 +569,7 @@ func New(
 	// are registered inside storage.Provider.Initialize (see BuildStorage
 	// call further below), not in backend.go.
 	backend.components = nodebuilder.New()
-	if err := backend.components.BuildDownloader(ctx, config.Downloader, config.Snapshot, config.Dirs, logger, stack.Config().DebugMux); err != nil {
+	if err := backend.components.BuildDownloader(ctx, downloaderCfg, config.Snapshot, config.Dirs, logger, stack.Config().DebugMux); err != nil {
 		return nil, err
 	}
 	backend.downloaderClient = backend.components.Downloader.Client
@@ -1223,13 +1225,13 @@ func New(
 		case swarmBundle == nil:
 			return nil, errors.New("--snapshot.swarm-auth needs this node's proof bundle, which is not configured: " +
 				"without one this node could not prove its own membership")
-		case config.Downloader == nil || config.Downloader.ClientConfig == nil:
+		case downloaderCfg == nil || downloaderCfg.ClientConfig == nil:
 			return nil, errors.New("--snapshot.swarm-auth needs the downloader's torrent config, which names the port to bind")
 		case stack.Config().P2P.PrivateKey == nil:
 			return nil, errors.New("--snapshot.swarm-auth needs the devp2p key, which is what this node's identity binds")
 		}
 		socket, serr := swarmauth.Listen(ctx, swarmauth.Config{
-			Addr:   fmt.Sprintf(":%d", config.Downloader.ClientConfig.ListenPort),
+			Addr:   fmt.Sprintf(":%d", downloaderCfg.ClientConfig.ListenPort),
 			DID:    backend.snapshotIdentity.DID,
 			Signer: scid.LocalSigner(stack.Config().P2P.PrivateKey),
 			Bundle: swarmBundle,
@@ -2914,10 +2916,6 @@ func (s *Ethereum) Stop() error {
 
 	if s.execModule != nil {
 		s.execModule.Close()
-	}
-
-	if s.config.Downloader != nil {
-		_ = s.config.Downloader.CloseTorrentLogFile()
 	}
 
 	return nil

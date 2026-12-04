@@ -35,7 +35,6 @@ type TorrentPeerManager struct {
 	// goroutine, so it needs no lock.
 	knownPeers map[enode.ID]btPeerInfo
 
-	// reachablePeers is the published set a newly added torrent starts from.
 	reachablePeers atomic.Pointer[[]torrent.PeerInfo]
 
 	// selfIP is this node's externally-advertised IP, set from outside sync's goroutine.
@@ -206,16 +205,13 @@ func (m *TorrentPeerManager) sync(ctx context.Context) {
 		}
 		m.knownPeers[id] = p
 	}
-	// Publish every peer whose endpoint answered, not just the ones injected on
-	// this pass: a torrent added between syncs reads this to start with them.
-	reachable := make([]torrent.PeerInfo, 0, len(m.knownPeers))
+	reachablePeers := make([]torrent.PeerInfo, 0, len(m.knownPeers))
 	for id := range m.knownPeers {
 		if p := m.knownPeers[id]; p.reachable {
-			reachable = append(reachable, p.addr)
+			reachablePeers = append(reachablePeers, p.addr)
 		}
 	}
-	m.reachablePeers.Store(&reachable)
-
+	m.reachablePeers.Store(&reachablePeers) // before inject, so a torrent added meanwhile misses no peer
 	for _, pi := range toInject {
 		m.inject(pi)
 	}

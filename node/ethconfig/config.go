@@ -35,7 +35,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/execution/builder/buildercfg"
 	"github.com/erigontech/erigon/execution/chain"
@@ -341,7 +340,6 @@ type Config struct {
 	BadBlockHash common.Hash // hash of the block marked as bad
 
 	Snapshot     BlocksFreezing
-	Downloader   *downloadercfg.Cfg
 	CaplinConfig clparams.CaplinConfig
 
 	// TorrentTrackerPort is the UDP port this node serves a BitTorrent

@@ -115,10 +115,7 @@ func newTestSetCodeTxnSlot(nonce uint64, senderID uint64, tip, feeCap uint64, ga
 	}
 }
 
-func testDelegationCodeHash() accounts.CodeHash {
-	delegation := types.AddressToDelegation(accounts.InternAddress(common.Address{2}))
-	return accounts.InternCodeHash(crypto.Keccak256Hash(delegation))
-}
+var testDelegation = accounts.NewCode(types.AddressToDelegation(accounts.InternAddress(common.Address{2})))
 
 func newTestPool(t *testing.T, configs ...*chain.Config) (context.Context, *TxPool, kv.RwDB, kv.TemporalRwDB) {
 	t.Helper()
@@ -176,6 +173,11 @@ func newTestPoolWithFundedSender(t *testing.T, codeHash accounts.CodeHash, confi
 				Data:    accounts.SerialiseV3(&account),
 			}},
 		}},
+	}
+	if codeHash == testDelegation.Hash {
+		funded := change.ChangeBatch[0].Changes[0]
+		funded.Action = remoteproto.Action_UPSERT_CODE
+		funded.Code = testDelegation.Bytes
 	}
 	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 
@@ -434,7 +436,7 @@ func TestAddLocalTxnsRejectsTipAboveFeeCap(t *testing.T) {
 }
 
 func TestAddLocalTxnsLimitsDelegatedSender(t *testing.T) {
-	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, testDelegationCodeHash())
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, testDelegation.Hash)
 
 	first := newTestTxnSlot(0, 0, 1, 2, 21_000)
 	first.IDHash[0] = 1
@@ -459,7 +461,7 @@ func TestAddLocalTxnsLimitsDelegatedSender(t *testing.T) {
 }
 
 func TestAddLocalTxnsRejectsGappedDelegatedSender(t *testing.T) {
-	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, testDelegationCodeHash())
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, testDelegation.Hash)
 
 	txn := newTestTxnSlot(1, 0, 1, 2, 21_000)
 	txn.IDHash[0] = 1
@@ -475,7 +477,7 @@ func TestAddLocalTxnsRejectsGappedDelegatedSender(t *testing.T) {
 }
 
 func TestAddLocalTxnsAllowsDelegatedSenderReplacement(t *testing.T) {
-	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, testDelegationCodeHash())
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, testDelegation.Hash)
 
 	first := newTestTxnSlot(0, 0, 1, 2, 21_000)
 	first.IDHash[0] = 1
@@ -497,6 +499,127 @@ func TestAddLocalTxnsAllowsDelegatedSenderReplacement(t *testing.T) {
 	require.Equal(t, 1, pending+baseFee+queued)
 	require.NotContains(t, pool.byHash, string(first.IDHash[:]))
 	require.Contains(t, pool.byHash, string(replacement.IDHash[:]))
+}
+
+func TestBogotaSenderCodeUnavailable(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = common.NewUint64(0)
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.NewCode([]byte{0}).Hash, config)
+	var txns TxnSlots
+	txns.Append(newTestTxnSlot(0, 0, 1, 2, 21_000), sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.ErrGetSenderInfo}, reasons)
+}
+
+func TestBogotaRefreshesSenderCodeFromCommittedState(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = common.NewUint64(0)
+	for name, cache := range map[string]kvcache.Cache{"coherent": kvcache.New(kvcache.DefaultCoherentConfig), "latest batch": kvcache.NewLatestBatchCache()} {
+		t.Run(name, func(t *testing.T) {
+			ctx, pool, _, db := newTestPool(t, config)
+			pool._stateCache = cache
+			sender, other := common.Address{1}, common.Address{2}
+			update := newBlockChangeForAccounts(common.Hash{1}, 0, sender, other)
+			require.NoError(t, pool.OnNewBlock(ctx, update, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+			var pending TxnSlots
+			for i, addr := range []common.Address{sender, other} {
+				slot := newTestTxnSlot(0, 0, 1, uint64(i+2), 100_000)
+				slot.Txn.SetSender(accounts.InternAddress(addr))
+				pending.Append(encodeRemoteTxn(t, slot), addr[:], true)
+			}
+			reasons, err := pool.AddLocalTxns(ctx, pending)
+			require.NoError(t, err)
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+
+			for i, code := range []accounts.Code{testDelegation, accounts.NewCode([]byte{0})} {
+				version := uint64(i + 1)
+				update := newBlockChangeForAccounts(common.Hash{byte(version + 1)}, uint64(i), sender, other)
+				update.ChangeBatch[0].BlockHeight = version
+				update.StateChangesIncomplete = i == 1
+				changes := update.ChangeBatch[0].Changes
+				account := accounts.Account{Balance: *uint256.NewInt(common.Ether), CodeHash: code.Hash}
+				changes[0].Data = accounts.SerialiseV3(&account)
+				require.NoError(t, db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
+					sd, err := execctx.NewSharedDomains(ctx, tx, log.New())
+					require.NoError(t, err)
+					defer sd.Close()
+					for _, change := range changes {
+						addr := gointerfaces.ConvertH160toAddress(change.Address)
+						require.NoError(t, sd.DomainPut(kv.AccountsDomain, tx, addr[:], change.Data, version, nil))
+					}
+					require.NoError(t, sd.DomainPut(kv.CodeDomain, tx, sender[:], code.Bytes, version, nil))
+					require.NoError(t, sd.Flush(ctx, tx))
+					update.StateVersionId, err = tx.ReadSequence(string(kv.PlainStateVersion))
+					return err
+				}))
+				require.NoError(t, pool.OnNewBlock(ctx, update, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+				if i == 0 {
+					require.Equal(t, 2, pool.pending.Len(), "delegation keeps the sender eligible")
+				} else {
+					require.Empty(t, pool.byHash, "adoption evicts the sender and the other account's nonce evicts its transaction")
+				}
+			}
+		})
+	}
+}
+
+func TestBogotaEvictsTransactionsFromAdoptedSender(t *testing.T) {
+	for _, action := range []remoteproto.Action{remoteproto.Action_UPSERT_CODE, remoteproto.Action_CODE} {
+		t.Run(action.String(), func(t *testing.T) { testBogotaEvictsAdoptedSender(t, action) })
+	}
+}
+
+func testBogotaEvictsAdoptedSender(t *testing.T, action remoteproto.Action) {
+	config := *chain.AllProtocolChanges
+	config.BogotaTime = common.NewUint64(0)
+	ctx, pool, poolDB, coreDB, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, &config)
+	var txns TxnSlots
+	first := newTestSenderTxnSlot(t, sender, 0)
+	txns.Append(first, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	changeSenderCode := func(version, height uint64, direction remoteproto.Direction, code []byte) {
+		account := accounts.Account{Balance: *uint256.NewInt(common.Ether), CodeHash: accounts.NewCode(code).Hash}
+		data := accounts.SerialiseV3(&account)
+		writeTestSenderState(t, ctx, coreDB, log.New(), sender, data, version)
+		if action == remoteproto.Action_CODE {
+			data = nil
+		}
+		change := &remoteproto.StateChangeBatch{
+			StateVersionId: version, PendingBlockBaseFee: 1, BlockGasLimit: 1_000_000,
+			ChangeBatch: []*remoteproto.StateChange{{
+				Direction: direction, BlockHeight: height, BlockHash: gointerfaces.ConvertHashToH256(common.Hash{byte(height)}),
+				Changes: []*remoteproto.AccountChange{{Action: action, Address: gointerfaces.ConvertAddressToH160(sender), Data: data, Code: code}},
+			}},
+		}
+		require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	}
+	changeSenderCode(1, 1, remoteproto.Direction_FORWARD, testDelegation.Bytes)
+	require.Contains(t, pool.byHash, string(first.IDHash[:]))
+	changeSenderCode(2, 2, remoteproto.Direction_FORWARD, []byte{0})
+	require.NotContains(t, pool.byHash, string(first.IDHash[:]))
+	txns.Txns[0] = newTestTxnSlot(0, 0, 2, 3, 21_000)
+	txns.Txns[0].IDHash[0]++
+	reasons, err = pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.InvalidSender}, reasons)
+
+	changeSenderCode(3, 1, remoteproto.Direction_UNWIND, testDelegation.Bytes)
+	require.NoError(t, poolDB.View(ctx, func(tx kv.Tx) error {
+		hash := first.IDHash[:]
+		unknown, err := pool.FilterKnownIdHashes(tx, hash)
+		require.NoError(t, err)
+		require.Equal(t, Hashes(hash), unknown, "the pool should request the transaction when a peer announces it again")
+		known, err := pool.IdHashKnown(tx, hash)
+		require.NoError(t, err)
+		require.False(t, known, "the pool should accept the transaction body for validation")
+		return nil
+	}))
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, sender, first))
+	require.Contains(t, pool.byHash, string(first.IDHash[:]))
 }
 
 func TestOnNewBlockLimitsNewlyDelegatedSender(t *testing.T) {
@@ -521,7 +644,7 @@ func TestOnNewBlockLimitsNewlyDelegatedSender(t *testing.T) {
 	account := accounts.Account{
 		Nonce:    1,
 		Balance:  *uint256.NewInt(common.Ether),
-		CodeHash: testDelegationCodeHash(),
+		CodeHash: testDelegation.Hash,
 	}
 	writeTestSenderState(t, ctx, coreDB, log.New(), sender, accounts.SerialiseV3(&account), 1)
 	change := &remoteproto.StateChangeBatch{
@@ -532,7 +655,8 @@ func TestOnNewBlockLimitsNewlyDelegatedSender(t *testing.T) {
 			BlockHeight: 1,
 			BlockHash:   gointerfaces.ConvertHashToH256(common.Hash{1}),
 			Changes: []*remoteproto.AccountChange{{
-				Action:  remoteproto.Action_UPSERT,
+				Action:  remoteproto.Action_UPSERT_CODE,
+				Code:    testDelegation.Bytes,
 				Address: gointerfaces.ConvertAddressToH160(sender),
 				Data:    accounts.SerialiseV3(&account),
 			}},
@@ -3758,6 +3882,18 @@ func TestOnNewBlockKeepsOriginalWhenUnwoundReplacementRejected(t *testing.T) {
 	require.Equal(t, original.IDHash, kept.TxnSlot.IDHash)
 	pending, baseFee, queued := pool.CountContent()
 	require.Equal(t, 1, pending+baseFee+queued)
+}
+
+func TestRemoteBatchAboveAccountSlotsIsAccepted(t *testing.T) {
+	_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	pool.started.Store(true)
+	var txns []*TxnSlot
+	for nonce := range 2 * pool.cfg.AccountSlots {
+		txns = append(txns, newTestSenderTxnSlot(t, sender, nonce))
+	}
+	for i, reason := range submitRemoteTxns(t, pool, sender, txns...) {
+		require.Equal(t, txpoolcfg.Success, reason, "input %d", i)
+	}
 }
 
 func TestOnNewBlockKeepsUnwoundLocalTxnLocal(t *testing.T) {

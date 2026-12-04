@@ -139,7 +139,7 @@ type execRange struct {
 type execV3Outcome struct {
 	applyTx               kv.TemporalRwTx
 	lastCommittedBlockNum uint64
-	verdict               *blockVerdict
+	verdict               *RejectedBlockError
 	exhausted             *ErrLoopExhausted
 }
 
@@ -284,7 +284,7 @@ func ExecV3(ctx context.Context,
 		return finalizeExecV3Outcome(out, execErr)
 	}
 	if out.verdict != nil {
-		haltOnBadBlockDebug(cfg, logPrefix, out.verdict.err, logger)
+		haltOnBadBlockDebug(cfg, logPrefix, out.verdict.Err, logger)
 		return out, nil
 	}
 
@@ -364,9 +364,8 @@ type txExecutor struct {
 	execLoopGroup *commonerrors.Group
 
 	execRequests chan *execRequest
-	execCount    atomic.Int64
-	abortCount   atomic.Int64
-	invalidCount atomic.Int64
+	keptRuns     atomic.Int64 // runs whose result was published
+	reruns       [rerunCauses]atomic.Int64
 	readCount    atomic.Int64
 	writeCount   atomic.Int64
 
@@ -718,10 +717,7 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 	return nil
 }
 
-func handleIncorrectRootHashError(blockNumber uint64, blockHash common.Hash, applyTx kv.TemporalRwTx, cfg ExecuteBlockCfg, s *StageState, logger log.Logger, u Unwinder) error {
-	if cfg.badBlockHalt {
-		return fmt.Errorf("%w, block=%d", ErrWrongTrieRoot, blockNumber)
-	}
+func handleIncorrectRootHashError(blockNumber uint64, blockHash common.Hash, applyTx kv.TemporalRwTx, s *StageState, logger log.Logger, u Unwinder) error {
 	minBlockNum := s.BlockNumber
 	if blockNumber <= minBlockNum {
 		return nil
@@ -737,21 +733,12 @@ func handleIncorrectRootHashError(blockNumber uint64, blockHash common.Hash, app
 	jump := min(maxUnwindJumpAllowance, max(1, (blockNumber-minBlockNum)/2))
 	unwindTo := blockNumber - jump
 
-	// protect from too far unwind
-	allowedUnwindTo, ok, err := rawtemporaldb.CanUnwindBeforeBlockNum(unwindTo, applyTx)
-	if err != nil {
-		return err
+	if unwindTo < unwindToLimit {
+		return fmt.Errorf("%w: requested=%d, minAllowed=%d", ErrTooDeepUnwind, unwindTo, unwindToLimit)
 	}
-	if !ok {
-		return fmt.Errorf("%w: requested=%d, minAllowed=%d", ErrTooDeepUnwind, unwindTo, allowedUnwindTo)
-	}
-	logger.Warn("Unwinding due to incorrect root hash", "to", allowedUnwindTo)
-	if u != nil {
-		if err := u.UnwindTo(allowedUnwindTo, BadBlock(blockHash, ErrInvalidStateRootHash), applyTx); err != nil {
-			return err
-		}
-	}
-	return nil
+	logger.Warn("Unwinding due to incorrect root hash", "to", unwindTo)
+	rejected := &RejectedBlockError{Number: blockNumber, Hash: blockHash, Err: ErrInvalidStateRootHash}
+	return u.UnwindTo(unwindTo, BadBlock(blockHash, rejected), applyTx)
 }
 
 // shouldMarkExhaustedAtBlock reports whether the per-cycle block-limit has been

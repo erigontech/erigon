@@ -41,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/gointerfaces"
+	"github.com/erigontech/erigon/node/gointerfaces/grpcutil"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/node/privateapi"
 	"github.com/erigontech/erigon/p2p"
@@ -372,7 +373,8 @@ type filterAcks struct {
 
 // newFilterAcks asks the server's version before each stream opens: a stream can reconnect to an erigon of another version.
 func (back *RemoteBackend) newFilterAcks(ctx context.Context) (*filterAcks, error) {
-	v, err := back.remoteEthBackend.Version(ctx, &emptypb.Empty{})
+	// Waits for the connection like the stream itself, so a stream reconnects once erigon is reachable again.
+	v, err := back.remoteEthBackend.Version(ctx, &emptypb.Empty{}, grpc.WaitForReady(true))
 	if err != nil {
 		return nil, fmt.Errorf("rpcdaemon: the filter stream needs the server version: %w", err)
 	}
@@ -389,7 +391,8 @@ func (a *filterAcks) ack() {
 }
 
 // sendFilterUpdate sends req. With ack it returns once the server has applied req, so events
-// published after it are filtered by req; the stream's end or filterAckTimeout ends the wait.
+// published after it are filtered by req; filterAckTimeout ends the wait. An update cut short by
+// the stream's end, at the send or in the wait, returns no error: each new stream gets the current filters.
 // A send that does not complete within filterAckTimeout closes the stream.
 func sendFilterUpdate[R any](a *filterAcks, send func(R) error, req R, ack bool, closeStream context.CancelFunc) error {
 	a.mu.Lock()
@@ -398,6 +401,9 @@ func sendFilterUpdate[R any](a *filterAcks, send func(R) error, req R, ack bool,
 	err := send(req)
 	if !sendTimer.Stop() {
 		return errFilterNotSent
+	}
+	if grpcutil.IsEndOfStream(err) {
+		return nil
 	}
 	if err != nil {
 		return err
@@ -412,7 +418,7 @@ func sendFilterUpdate[R any](a *filterAcks, send func(R) error, req R, ack bool,
 		select {
 		case <-a.notify:
 		case <-a.done:
-			return errors.New("filter subscription closed before the update was applied")
+			return nil
 		case <-timer.C:
 			return fmt.Errorf("no ack of the filter update within %s", filterAckTimeout)
 		}

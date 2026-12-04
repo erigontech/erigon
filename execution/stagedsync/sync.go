@@ -388,26 +388,18 @@ func (s *Sync) Run(sd *execctx.SharedDomains, tx kv.TemporalRwTx, initialCycle, 
 		s.currentStage = 0
 	}()
 
-	var errBadBlock error
 	for !s.IsDone() {
-		var badBlockUnwind bool
 		if s.unwindPoint != nil {
 			reason := s.unwindReason
 			if err := s.runUnwind(initialCycle, sd, tx); err != nil {
 				return false, err
 			}
 			if reason.IsBadBlock() {
-				badBlockUnwind = true
-				errBadBlock = reason.ErrBadBlock
+				return more, reason.ErrBadBlock
 			}
 			// If there were unwinds at the start, a heavier but invalid chain may be present, so
 			// we relax the rules for Stage1
 			initialCycle = false
-		}
-		if badBlockUnwind {
-			// If there was a bad block, the current step needs to complete, to send the corresponding reply to the Consensus Layer
-			// Otherwise, the staged sync will get stuck in the Headers stage with "Waiting for Consensus Layer..."
-			break
 		}
 
 		stage := s.stages[s.currentStage]
@@ -419,7 +411,7 @@ func (s *Sync) Run(sd *execctx.SharedDomains, tx kv.TemporalRwTx, initialCycle, 
 			s.NextStage()
 			continue
 		}
-		stageHasMore, err := s.runStage(stage, sd, tx, initialCycle, firstCycle, badBlockUnwind)
+		stageHasMore, err := s.runStage(stage, sd, tx, initialCycle, firstCycle, false)
 		if err != nil {
 			return false, err
 		}
@@ -438,7 +430,7 @@ func (s *Sync) Run(sd *execctx.SharedDomains, tx kv.TemporalRwTx, initialCycle, 
 		s.NextStage()
 	}
 
-	return more, errBadBlock
+	return more, nil
 }
 
 // RunPrune pruning for stages as per the defined pruning order, if enabled for that stage

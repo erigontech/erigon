@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/exec"
+	"github.com/erigontech/erigon/execution/notifications"
 	execp2p "github.com/erigontech/erigon/execution/p2p"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync"
@@ -126,11 +127,18 @@ func (h *Hook) LastNewBlockSeen(n uint64) {
 	h.notifications.NewLastBlockSeen(n)
 }
 
-func (h *Hook) CheckpointStateChanges() func() {
+func (h *Hook) CheckpointNotifications() func() {
 	if h == nil || h.notifications == nil {
 		return nil
 	}
-	return h.notifications.Accumulator.Checkpoint()
+	restoreChanges, restoreReceipts := notifications.Checkpoint(h.notifications.Accumulator, h.notifications.RecentReceipts)
+	if restoreReceipts == nil {
+		return restoreChanges
+	}
+	return func() {
+		restoreChanges()
+		restoreReceipts()
+	}
 }
 
 // SendNotifications dispatches all pending notifications (state changes,

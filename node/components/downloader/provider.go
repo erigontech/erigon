@@ -230,6 +230,9 @@ func (p *Provider) Close() {
 		p.Downloader.Close()
 		p.Downloader = nil
 	}
+	if p.cfg != nil {
+		_ = p.cfg.CloseTorrentLogFile()
+	}
 	p.activated = false
 }
 

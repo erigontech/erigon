@@ -308,3 +308,29 @@ func TestStartTorrentPeerManagerRespectsDisabledDialing(t *testing.T) {
 		})
 	}
 }
+
+func TestDownloadedTorrentGetsKnownReachablePeers(t *testing.T) {
+	d := newDownloaderTest(t).downloader
+	source := &mockNodeSource{nodes: []*enode.Node{btNode(t, 1001), btNode(t, 1002)}}
+	m := NewTorrentPeerManager(d.torrentClient, func() NodeSource { return source }, log.New())
+	m.probe = func(_ context.Context, addr string) bool { return addr == "127.0.0.1:1002" }
+	m.inject = func(torrent.PeerInfo) {} // the torrents below show only the peers the download path adds
+	d.peerManager.Store(m)
+	add := func(name string, hash byte) *torrent.Torrent {
+		tor, _, _, _, err := d.addPreverifiedSnapshotForDownload([20]byte{hash}, name)
+		require.NoError(t, err)
+		return tor.Unwrap()
+	}
+
+	early := add("v1.0-000000-000500-headers.seg", 1)
+	m.sync(t.Context())
+	m.sync(t.Context()) // nothing new: the known peers stay available
+	late := add("v1.0-000500-001000-headers.seg", 2)
+
+	peers := late.KnownSwarm()
+	require.Len(t, peers, 1)
+	require.Equal(t, "127.0.0.1:1002", peers[0].Addr.String())
+
+	d.afterAddForDownload(early)
+	require.Empty(t, early.KnownSwarm(), "sync already added the peer to this torrent; a second add would dial it again")
+}
