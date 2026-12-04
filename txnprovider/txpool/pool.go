@@ -1853,7 +1853,7 @@ type admissionBatch struct {
 	hasFrames        bool
 	needsPreparation bool // at least one SetCode or blob input needs a precheck
 	cellsByHash      blobCells
-	punished         map[uint64]struct{} // senders punished in this batch
+	punished         map[common.Address]struct{} // by address: a sender's id can change between the passes
 }
 
 // Any supplied sources must follow input order so a bad sidecar is attributed to the correct peer.
@@ -1922,7 +1922,7 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 				return err
 			}
 			if a.reason == txpoolcfg.Spammer {
-				p.punishBatchSpammer(&batch, a.txn.SenderID)
+				p.punishBatchSpammer(&batch, a)
 			}
 		}
 		if batch.hasFrames || p.cfg.MaxNonceGap == 0 {
@@ -2023,7 +2023,7 @@ func (p *TxPool) validateTxns(batch *admissionBatch, view kvcache.CacheView) err
 				return err
 			}
 			if a.reason == txpoolcfg.Spammer {
-				p.punishBatchSpammer(batch, a.txn.SenderID)
+				p.punishBatchSpammer(batch, a)
 			}
 		}
 		if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
@@ -2033,7 +2033,7 @@ func (p *TxPool) validateTxns(batch *admissionBatch, view kvcache.CacheView) err
 	for i := range batch.txns {
 		// Inserting a remote input of a punished sender would undo the penalty.
 		if a := &batch.txns[i]; a.reason == txpoolcfg.NotSet && !a.local {
-			if _, punished := batch.punished[a.txn.SenderID]; punished {
+			if _, punished := batch.punished[a.sender]; punished {
 				a.reason = txpoolcfg.Spammer
 			}
 		}
@@ -2068,12 +2068,12 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view kvcache.CacheView, cell
 	return nil
 }
 
-func (p *TxPool) punishBatchSpammer(batch *admissionBatch, sender uint64) {
-	p.punishSpammer(sender)
+func (p *TxPool) punishBatchSpammer(batch *admissionBatch, a *txnAdmission) {
+	p.punishSpammer(a.txn.SenderID)
 	if batch.punished == nil {
-		batch.punished = map[uint64]struct{}{}
+		batch.punished = map[common.Address]struct{}{}
 	}
-	batch.punished[sender] = struct{}{}
+	batch.punished[a.sender] = struct{}{}
 }
 
 // punishSpammer drops high-nonce transactions without breaking local nonce chains.

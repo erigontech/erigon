@@ -460,10 +460,24 @@ func TestPreparePenaltyHoldsInValidatePass(t *testing.T) {
 	bump.IDHash[0] = 0xe1
 	batch.Append(bump, sender[:], false)
 
-	pool.AddRemoteTxns(ctx, batch, nil, nil)
-	reasons, err := pool.processRemoteBatch(ctx)
+	prepared, err := pool.prepareTxns(ctx, batch, nil)
 	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Spammer}, reasons)
+	// A block can mine the sender's last pooled txns between the two passes, and the sender then gets a new id.
+	pool.lock.Lock()
+	id := pool.senders.senderIDs[sender]
+	for nonce := range uint64(4) {
+		if mt := pool.all.get(id, nonce); mt != nil {
+			pool.removeFromSubPool(mt, "mined")
+			pool.discardLocked(mt, txpoolcfg.Mined)
+		}
+	}
+	pool.forgetUnusedSenders([]uint64{id})
+	pool.lock.Unlock()
+	require.NoError(t, pool.withLockedState(ctx, &batch, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+		require.NotEqual(t, id, pool.senders.senderIDs[sender])
+		return pool.validateTxns(&prepared, view)
+	}))
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Spammer}, prepared.reasons())
 }
 
 func TestBlobPoolLimitsCheckedBeforeKZG(t *testing.T) {
