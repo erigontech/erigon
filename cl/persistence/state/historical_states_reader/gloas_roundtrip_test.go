@@ -741,6 +741,9 @@ func seedGloasHistoricalState(t *testing.T, cfg *clparams.BeaconChainConfig, slo
 // written at the fork slot.
 func TestReadHistoricalState_GloasQueuesBeforeFirstDump(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch = 0, 0
+	cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 49
 	cfg.GloasForkEpoch = 49
 	slot := cfg.GloasForkEpoch * cfg.SlotsPerEpoch
 	fixture := seedGloasHistoricalState(t, &cfg, slot)
@@ -783,6 +786,9 @@ func TestReadHistoricalState_GloasQueuesBeforeFirstDump(t *testing.T) {
 // dump slot is after the fork slot while the Gloas queue dumps are missing.
 func TestReadHistoricalState_GloasQueuesMissingDumpAfterFork(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch = 0, 0
+	cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0
 	cfg.GloasForkEpoch = 1
 	slot := uint64(clparams.SlotsPerDump)
 	fixture := seedGloasHistoricalState(t, &cfg, slot)
@@ -799,9 +805,13 @@ func TestReadHistoricalState_GloasQueuesMissingDumpAfterFork(t *testing.T) {
 // minimal data needed for ReadHistoricalState() to succeed at a GLOAS-version
 // slot, then verifies that all 9 GLOAS fields are correctly reconstructed.
 func TestReadHistoricalState_GloasFieldsReconstruction(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch = 0, 0
+	cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0
+	cfg.GloasForkEpoch = 0
 	slot := cfg.SlotsPerEpoch
-	fixture := seedGloasHistoricalState(t, cfg, slot)
+	fixture := seedGloasHistoricalState(t, &cfg, slot)
 
 	expectedLatestBlockHash := fixture.expectedLatestBlockHash
 	expectedNextWithdrawalBuilderIndex := fixture.expectedNextWithdrawalBuilderIndex
