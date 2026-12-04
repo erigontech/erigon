@@ -693,7 +693,7 @@ func (ibs *TransactionState) Empty(addr accounts.Address) (empty bool, err error
 		_, seen := ibs.reads.GetBalance(addr)
 		if destructed, sdRes, ok := ibs.readSelfDestructMemo(addr); !seen && ok && sdRes.resolved() && destructed {
 			ibs.reads.SetBalance(addr, VersionedRead[uint256.Int]{
-				ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: sdRes.DepIdx(), Incarnation: sdRes.Incarnation()}, internal: true, wiped: true},
+				ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: sdRes.DepIdx(), Incarnation: sdRes.Incarnation()}, internal: true},
 			})
 		}
 		return true, nil
