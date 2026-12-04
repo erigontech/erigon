@@ -2078,7 +2078,12 @@ func TestForkResubscribeCopiesTopicsRegisteredAfterFirstTick(t *testing.T) {
 	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 {
 		return slot / cfg.SlotsPerEpoch
 	}).AnyTimes()
-	clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(upcomingDigest, nil).AnyTimes()
+	clock.EXPECT().ComputeForkDigest(gomock.Any()).DoAndReturn(func(epoch uint64) (common.Bytes4, error) {
+		if epoch >= 1 {
+			return upcomingDigest, nil
+		}
+		return currentDigest, nil
+	}).AnyTimes()
 	gm := NewScoredGossipManagerForTest(t, ctrl, clock, cfg)
 
 	registerTestTopic(t, gm, "early_topic")
@@ -2088,19 +2093,13 @@ func TestForkResubscribeCopiesTopicsRegisteredAfterFirstTick(t *testing.T) {
 	requireSubscribedEventually(t, gm, composeTopic(upcomingDigest, "late_topic"))
 }
 
-func TestForkResubscribeCopiesTopicsWhenFirstTickIsAfterActivation(t *testing.T) {
+func TestForkResubscribeCopiesOldDigestTopicsAfterActivation(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 8, SecondsPerSlot: 1}
 	oldDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
 	newDigest := common.Bytes4{0x12, 0x34, 0x56, 0x78}
-	var activated atomic.Bool
-	clock.EXPECT().CurrentForkDigest().DoAndReturn(func() (common.Bytes4, error) {
-		if activated.Load() {
-			return newDigest, nil
-		}
-		return oldDigest, nil
-	}).AnyTimes()
+	clock.EXPECT().CurrentForkDigest().Return(newDigest, nil).AnyTimes()
 	clock.EXPECT().GetCurrentSlot().Return(uint64(8)).AnyTimes()
 	clock.EXPECT().GetCurrentEpoch().Return(uint64(1)).AnyTimes()
 	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 {
@@ -2109,7 +2108,14 @@ func TestForkResubscribeCopiesTopicsWhenFirstTickIsAfterActivation(t *testing.T)
 	clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(newDigest, nil).AnyTimes()
 	gm := NewScoredGossipManagerForTest(t, ctrl, clock, cfg)
 
-	registerTestTopic(t, gm, "registered_before_activation")
-	activated.Store(true)
+	oldTopic := composeTopic(oldDigest, "registered_before_activation")
+	handle, err := gm.p2p.Pubsub().Join(oldTopic)
+	require.NoError(t, err)
+	accept := func(context.Context, peer.ID, *pubsub.Message) pubsub.ValidationResult {
+		return pubsub.ValidationAccept
+	}
+	require.NoError(t, gm.subscriptions.Add(oldTopic, handle, accept))
+	require.NoError(t, gm.subscriptions.SubscribeWithExpiry(oldTopic, time.Now().Add(time.Hour)))
+
 	requireSubscribedEventually(t, gm, composeTopic(newDigest, "registered_before_activation"))
 }
