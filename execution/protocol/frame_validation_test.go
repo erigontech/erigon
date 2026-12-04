@@ -139,6 +139,59 @@ func TestFrameValidationCodeAccess(t *testing.T) {
 	}
 }
 
+func TestFrameValidationSetCodeFrom(t *testing.T) {
+	helper := common.HexToAddress("0x2000")
+	for _, tc := range []struct {
+		name       string
+		helperCode []byte
+		wantErr    bool
+		proxy      bool
+	}{
+		{"mutable helper", []byte{byte(vm.STOP), byte(vm.SETCODEFROM)}, true, false},
+		{"push immediate", []byte{byte(vm.PUSH1), byte(vm.SETCODEFROM)}, false, false},
+		{"dupn immediate", []byte{byte(vm.DUPN), byte(vm.SETCODEFROM)}, false, false},
+		{"swapn immediate", []byte{byte(vm.SWAPN), byte(vm.SETCODEFROM)}, false, false},
+		{"exchange immediate", []byte{byte(vm.EXCHANGE), byte(vm.DELEGATECALL)}, false, false},
+		{"push data after dupn", []byte{byte(vm.DUPN), byte(vm.PUSH1), byte(vm.SETCODEFROM)}, false, false},
+		{"push data after swapn", []byte{byte(vm.SWAPN), byte(vm.PUSH1), byte(vm.CALLCODE)}, false, false},
+		{"push data after exchange", []byte{byte(vm.EXCHANGE), byte(vm.PUSH1), byte(vm.DELEGATECALL)}, false, false},
+		{"proxy helper", []byte{byte(vm.STOP), byte(vm.DELEGATECALL)}, false, true},
+		{"mutable proxy helper", []byte{byte(vm.DELEGATECALL), byte(vm.SETCODEFROM)}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			ibs := evm.TransactionState()
+			require.NoError(t, ibs.SetCode(accounts.InternAddress(helper), tc.helperCode, tracing.CodeChangeUnspecified))
+			senderCode := program.New().Push(helper).Op(vm.EXTCODESIZE, vm.POP).
+				Push(3).Push0().Push0().Op(vm.APPROVE, vm.STOP, vm.SETCODEFROM).Bytes()
+			require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), senderCode, tracing.CodeChangeUnspecified))
+			tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 20_000}}}
+			result, err := ValidateFrameTransaction(evm, tx)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "mutable validation target")
+			} else {
+				require.NoError(t, err)
+				require.Contains(t, result.Dependencies, helper)
+				if tc.proxy {
+					require.Equal(t, []common.Address{helper}, result.ProxyDependencies)
+				} else {
+					require.Empty(t, result.ProxyDependencies)
+				}
+			}
+		})
+	}
+}
+
+func TestFrameValidationSenderCodeIsNotProxyDependency(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	code := program.New().Push(3).Push0().Push0().Op(vm.APPROVE, vm.DELEGATECALL).Bytes()
+	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
+	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 20_000}}}
+	result, err := ValidateFrameTransaction(evm, tx)
+	require.NoError(t, err)
+	require.Empty(t, result.ProxyDependencies)
+}
+
 func TestFrameValidationEcrecoverDependency(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
@@ -411,4 +464,28 @@ func TestFrameValidationCreationNonceOverflow(t *testing.T) {
 	result, err := ValidateFrameTransaction(evm, tx)
 	require.NoError(t, err)
 	require.Equal(t, []FrameCreationNonce{{Address: factory, MinNonce: math.MaxUint64, MaxNonce: math.MaxUint64}}, result.CreationNonces)
+}
+
+// The validation policy rejects the attempt even if the opcode itself would fail.
+func TestFrameValidationRejectsSetCodeFromAttempt(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	code := program.New().Push0().Op(vm.SETCODEFROM, vm.POP).Push(3).Push0().Push0().Op(vm.APPROVE).Bytes()
+	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
+	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 10_000}}}
+	_, err := ValidateFrameTransaction(evm, tx)
+	require.ErrorContains(t, err, "opcode SETCODEFROM is not allowed in frame validation")
+}
+
+func TestFrameValidationDelegateIsProxyDependency(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	ibs := evm.TransactionState()
+	delegate := common.HexToAddress("0x2000")
+	code := program.New().Push(3).Push0().Push0().Op(vm.APPROVE, vm.DELEGATECALL).Bytes()
+	require.NoError(t, ibs.SetCode(accounts.InternAddress(delegate), code, tracing.CodeChangeUnspecified))
+	delegation := types.AddressToDelegation(accounts.InternAddress(delegate))
+	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), delegation, tracing.CodeChangeAuthorization))
+	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 20_000}}}
+	result, err := ValidateFrameTransaction(evm, tx)
+	require.NoError(t, err)
+	require.Equal(t, []common.Address{delegate}, result.ProxyDependencies)
 }

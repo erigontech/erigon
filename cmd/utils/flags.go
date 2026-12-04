@@ -214,7 +214,7 @@ var (
 	}
 	TxPoolAccountSlotsFlag = cli.Uint64Flag{
 		Name:  "txpool.accountslots",
-		Usage: "Minimum number of executable transaction slots guaranteed per account",
+		Usage: "Minimum executable slots guaranteed per account. Also caps frame transactions per validation proxy (at least one)",
 		Value: txpoolcfg.DefaultConfig.AccountSlots,
 	}
 	TxPoolBlobSlotsFlag = cli.Uint64Flag{
@@ -2101,7 +2101,8 @@ func RpcGasCap(ctx *cli.Command) uint64 {
 }
 
 // SetEthConfig applies eth-related command line flags to the config.
-func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg.Config, cfg *ethconfig.Config, logger log.Logger) {
+// SetEthConfig returns a nil downloader config when an external downloader is used.
+func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg.Config, cfg *ethconfig.Config, logger log.Logger) (downloaderCfg *downloadercfg.Cfg) {
 	if !ctx.Bool(MCPDisableFlag.Name) && ctx.String(MCPAddrFlag.Name) != "" {
 		cfg.MCPAddress = fmt.Sprintf("%s:%d", ctx.String(MCPAddrFlag.Name), ctx.Uint(MCPPortFlag.Name))
 	}
@@ -2336,7 +2337,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 				webseedsList = append(webseedsList, known...)
 			}
 		}
-		cfg.Downloader, err = downloadercfg.New(
+		downloaderCfg, err = downloadercfg.New(
 			nodeCtx,
 			cfg.Dirs,
 			version,
@@ -2358,7 +2359,13 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 		if err != nil {
 			panic(err)
 		}
-		downloadernat.DoNat(nodeConfig.P2P.NAT, cfg.Downloader.ClientConfig, logger)
+		downloadernat.DoNat(nodeConfig.P2P.NAT, downloaderCfg.ClientConfig, logger)
+		if ctx.Bool(DisableIPV6.Name) {
+			downloaderCfg.ClientConfig.DisableIPv6 = true
+		}
+		if ctx.Bool(DisableIPV4.Name) {
+			downloaderCfg.ClientConfig.DisableIPv4 = true
+		}
 	}
 
 	if ctx.IsSet(ErigondbDomainStepsInFrozenFileFlag.Name) {
@@ -2379,6 +2386,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 		cfg.ErigondbDomainStepsInFrozenFile = &v
 	}
 	cfg.CommitmentPlainValues = CommitmentPlainValuesFromCtx(ctx)
+	return downloaderCfg
 }
 
 // CommitmentPlainValuesFromCtx returns the parsed --commitment.plainValues override:

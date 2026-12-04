@@ -84,18 +84,21 @@ lock.
 It sends the selected reset before later batches, including when the selected
 publication is still awaiting commit.
 
-For incomplete batches, `RefreshAccounts` appends final values for addresses with
-recorded account changes. This keeps older entries from overwriting current values
-in the RPC state cache, but it does not reconstruct omitted changes.
+For incomplete batches, `RefreshAccounts` appends final account records for addresses
+with recorded account or code changes. The final code hash identifies the current
+bytecode even if the batch contains earlier code for that address. Changes at
+omitted addresses still require a committed state read.
 
 When the batch is incomplete or the pool's state view is stale, the pool waits for
 committed state matching the announced version before refreshing all pooled senders
 and revalidating frames. If that version has been superseded, transaction membership
 changes are retained for a newer batch; obsolete account values are not applied.
 Complete batches retain the pre-commit path. The embedded pool's latest-batch cache
-overlays notified account values on its database read. The standalone pool's coherent
-cache can still select an older committed view, delaying sender updates or losing an
-unwound transaction; matching those reads to the announced view is tracked in
+overlays announced account records and bytecode on its database read. The default
+standalone rpcdaemon cache uses a batch only when its version matches the request's
+database snapshot. The standalone pool's coherent cache can still select an older
+committed view, delaying sender updates or losing an unwound transaction. Matching
+those reads to the announced view is tracked in
 [issue 26013](https://github.com/erigontech/erigon/issues/26013).
 
 ### Consumer Summary
