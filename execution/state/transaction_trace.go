@@ -87,8 +87,8 @@ func (ctx *FrameContext) TransactionTrace(ibs *TransactionState) (*TransactionTr
 		case kindCode:
 			if _, ok := codes[entry.account]; !ok {
 				hash := accounts.EmptyCodeHash
-				if entry.extra != nil && !entry.extra.prevhash.IsEmpty() {
-					hash = entry.extra.prevhash
+				if entry.extra != nil && !entry.extra.prevCode.Hash.IsEmpty() {
+					hash = entry.extra.prevCode.Hash
 				}
 				codes[entry.account] = hash
 			}
