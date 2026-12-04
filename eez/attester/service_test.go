@@ -22,10 +22,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
-	"math/big"
 	"net"
 	"runtime"
-	"slices"
 	"testing"
 	"time"
 
@@ -456,19 +454,13 @@ func TestFinalizeRefusesOversizedCalldata(t *testing.T) {
 // alias one large proof without decoding it.
 func TestFinalizeRefusesAliasedCalldata(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-mixed-774")
-	b, err := protocol.DecodePostAndVerifyBatch(w.PostBatch)
-	require.NoError(t, err)
+	b := w.batch(t)
 	b.Proofs = [][]byte{bytes.Repeat([]byte{0xab}, 64<<10)}
 	enc, err := protocol.EncodePostAndVerifyBatch(b)
 	require.NoError(t, err)
 	// proofs, the tenth field of the batch tuple at 36, has the last tail.
-	const n = 1024
-	at := 36 + int(new(big.Int).SetBytes(enc[36+9*32:36+10*32]).Uint64())
-	calldata := slices.Concat(enc[:at], common.LeftPadBytes(big.NewInt(n).Bytes(), 32))
-	for range n {
-		calldata = append(calldata, common.LeftPadBytes(big.NewInt(32*n).Bytes(), 32)...)
-	}
-	calldata = append(calldata, enc[at+64:]...)
+	calldata, err := testfixtures.AliasLast(enc, 36, 36+9*32, 1024)
+	require.NoError(t, err)
 
 	ss := &session{svc: newService(t, w, DefaultLimits)}
 	pre, root := w.anchor(t)

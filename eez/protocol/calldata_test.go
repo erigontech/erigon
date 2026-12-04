@@ -307,21 +307,6 @@ func TestCheckSizeRefusesZeroSizeTypes(t *testing.T) {
 	require.ErrorIs(t, checkSize(args, data, len(data)), errZeroSize)
 }
 
-// aliasLast turns the one-element array whose offset, relative to base, is
-// at enc[head:] and whose tail ends enc into n elements, all offsets to that
-// element.
-func aliasLast(t *testing.T, enc []byte, base, head, n int) []byte {
-	t.Helper()
-	at := base + int(new(big.Int).SetBytes(enc[head:head+32]).Uint64())
-	require.Equal(t, common.LeftPadBytes([]byte{1}, 32), enc[at:at+32])
-	require.Equal(t, common.LeftPadBytes([]byte{32}, 32), enc[at+32:at+64])
-	out := slices.Concat(enc[:at], common.LeftPadBytes(big.NewInt(int64(n)).Bytes(), 32))
-	for range n {
-		out = append(out, common.LeftPadBytes(big.NewInt(int64(32*n)).Bytes(), 32)...)
-	}
-	return append(out, enc[at+64:]...)
-}
-
 // TestDecodeCanonicalRefusesAliases: the plain decoders accept offsets that
 // alias one large element, as the registry does; the canonical ones refuse
 // them without decoding them.
@@ -334,7 +319,8 @@ func TestDecodeCanonicalRefusesAliases(t *testing.T) {
 	require.NoError(t, err)
 	// The batch tuple starts after the selector and its offset; proofs, its
 	// tenth field, has the last tail.
-	batch = aliasLast(t, batch, 36, 36+9*32, n)
+	batch, err = testfixtures.AliasLast(batch, 36, 36+9*32, n)
+	require.NoError(t, err)
 	plain, err := DecodePostAndVerifyBatch(batch)
 	require.NoError(t, err)
 	require.Len(t, plain.Proofs, n)
@@ -342,7 +328,8 @@ func TestDecodeCanonicalRefusesAliases(t *testing.T) {
 	load, err := EncodeLoadExecutionTable(&L2ExecutionTable{StaticEntries: []L2StaticExecutionEntry{{ExpectedEntryIndex: new(big.Int), ReturnData: large}}})
 	require.NoError(t, err)
 	// staticEntries, the second argument, has the last tail.
-	load = aliasLast(t, load, 4, 36, n)
+	load, err = testfixtures.AliasLast(load, 4, 36, n)
+	require.NoError(t, err)
 	incoming := slices.Concat(ExecuteIncomingCrossChainCallSelector[:], load[4:])
 
 	for name, tc := range map[string]struct {
