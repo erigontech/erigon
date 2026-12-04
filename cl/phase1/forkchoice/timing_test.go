@@ -548,6 +548,13 @@ func TestHeadSelectionRunsASlotStartDeferredAfterTheCacheCheck(t *testing.T) {
 		require.NoError(t, err)
 		return f, fixture.Blocks[len(fixture.Blocks)-1].Block.Slot + 1
 	}
+	// After checkpoint sync, the justified root can be missing from the fork graph.
+	anchor := func(t *testing.T) (*ForkChoiceStore, uint64) {
+		f, slot := preGloas(t)
+		justified := f.JustifiedCheckpoint()
+		f.justifiedCheckpoint.Store(solid.Checkpoint{Epoch: justified.Epoch, Root: common.Hash{0xab}})
+		return f, slot
+	}
 	for _, tc := range []struct {
 		name    string
 		store   func(*testing.T) (*ForkChoiceStore, uint64)
@@ -559,6 +566,10 @@ func TestHeadSelectionRunsASlotStartDeferredAfterTheCacheCheck(t *testing.T) {
 		}},
 		{name: "Gloas", store: gloas, getHead: func(f *ForkChoiceStore, try bool) error {
 			_, _, err := f.getHeadGloas(try)
+			return err
+		}},
+		{name: "anchor", store: anchor, getHead: func(f *ForkChoiceStore, try bool) error {
+			_, _, _, err := f.anchorHead(try)
 			return err
 		}},
 	} {
@@ -576,6 +587,31 @@ func TestHeadSelectionRunsASlotStartDeferredAfterTheCacheCheck(t *testing.T) {
 			require.Zero(t, f.ProposerBoostRoot())
 		})
 	}
+}
+
+// An epoch-start promotion run under the anchor fallback's lock can move the justified root into the fork graph. The
+// fallback then leaves head selection to the fork-choice rules instead of caching the anchor.
+func TestAnchorHeadLeavesAPromotedJustifiedCheckpointToHeadSelection(t *testing.T) {
+	f, _ := importParent(t, nil)
+	_, _, err := f.GetHeadNode()
+	require.NoError(t, err)
+	justified := f.JustifiedCheckpoint()
+	f.justifiedCheckpoint.Store(solid.Checkpoint{Epoch: justified.Epoch, Root: common.Hash{0xab}})
+	promoted := solid.Checkpoint{Epoch: justified.Epoch + 1, Root: justified.Root}
+	f.unrealizedJustifiedCheckpoint.Store(promoted)
+	epochStart := f.computeStartSlotAtEpoch(f.computeEpochAtSlot(f.Slot()) + 1)
+	f.mu.Lock()
+	f.headHash = common.Hash{}
+	f.timeMs.Store(slotStartTimeMs(f, epochStart) + 2)
+	d := &f.deferredSlotStarts
+	d.pending, d.from, d.through, d.running = true, epochStart, epochStart, true
+	f.mu.Unlock()
+
+	_, _, ok, err := f.anchorHead(false)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Equal(t, promoted, f.JustifiedCheckpoint())
+	require.Zero(t, f.headHash)
 }
 
 // A tick that crosses several slots runs all their slot-start work before it sends the queued events, so a stalled
