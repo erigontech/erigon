@@ -69,7 +69,7 @@ func TestCountStorageSlotsBoundsTheRequest(t *testing.T) {
 	putSlots(t, putDel, addrA, 2)
 	putSlots(t, putDel, addrB, 2)
 	check := func(limit int) error {
-		sim := &simulator{}
+		sim := &simulator{touchedKeys: keysByAccount{}}
 		for _, addr := range []common.Address{addrA, addrB} {
 			if err := countSlots(t.Context(), sim, sd, rwTx, 0, true, addr, false, limit); err != nil {
 				return err
@@ -96,8 +96,8 @@ func TestCountStorageSlotsCountsSlotsAtTheBaseBlock(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(sd.Close)
 
-	require.NoError(t, countSlots(t.Context(), &simulator{}, sd, rwTx, 2, true, addr, false, 2), "the head has no slots")
-	require.ErrorContains(t, countSlots(t.Context(), &simulator{}, sd, rwTx, 2, false, addr, false, 2), "more than 2 storage slots")
+	require.NoError(t, countSlots(t.Context(), &simulator{touchedKeys: keysByAccount{}}, sd, rwTx, 2, true, addr, false, 2), "the head has no slots")
+	require.ErrorContains(t, countSlots(t.Context(), &simulator{touchedKeys: keysByAccount{}}, sd, rwTx, 2, false, addr, false, 2), "more than 2 storage slots")
 }
 
 // On a historical base, the slots the simulation wrote and the base block's slots are each counted once, and a slot
@@ -122,7 +122,7 @@ func TestCountStorageSlotsCountsSimulatedAndBaseSlotsOnce(t *testing.T) {
 	require.NoError(t, putDel.DomainDel(kv.StorageDomain, key(5), 7, []byte{9}))
 	newSim := func() *simulator {
 		live := map[accounts.StorageKey]struct{}{accounts.InternKey(common.Hash{31: 2}): {}, accounts.InternKey(common.Hash{31: 4}): {}, accounts.InternKey(common.Hash{31: 5}): {}}
-		return &simulator{liveSlots: slotsByAccount{accounts.InternAddress(addr): live}}
+		return &simulator{touchedKeys: keysByAccount{}, liveSlots: slotsByAccount{accounts.InternAddress(addr): live}}
 	}
 
 	require.NoError(t, countSlots(t.Context(), newSim(), sd, rwTx, 2, false, addr, false, 3))
@@ -143,7 +143,7 @@ func TestCountStorageSlotsSkipsBaseSlotsAlreadySwept(t *testing.T) {
 		require.NoError(t, putDel.DomainDel(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), 2, []byte{slot}))
 	}
 	require.NoError(t, sd.Flush(t.Context(), rwTx))
-	sim := &simulator{}
+	sim := &simulator{touchedKeys: keysByAccount{}}
 
 	require.NoError(t, countSlots(t.Context(), sim, sd, rwTx, 2, false, addr, true, 2))
 	require.Zero(t, sim.removedSlots)
@@ -161,7 +161,7 @@ func TestCountStorageSlotsSkipsBaseSlotsTheSimulationCleared(t *testing.T) {
 	t.Cleanup(sd.Close)
 	require.NoError(t, sd.AsPutDel(rwTx).DomainDel(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: 1}), 6, []byte{1}))
 	for _, latest := range []bool{true, false} {
-		sim := &simulator{liveSlots: slotsByAccount{accounts.InternAddress(addr): {accounts.InternKey(common.Hash{31: 1}): {}}}}
+		sim := &simulator{touchedKeys: keysByAccount{}, liveSlots: slotsByAccount{accounts.InternAddress(addr): {accounts.InternKey(common.Hash{31: 1}): {}}}}
 		require.NoError(t, countSlots(t.Context(), sim, sd, rwTx, 2, latest, addr, false, 2), "latest=%t", latest)
 		require.Equal(t, 2, sim.removedSlots, "latest=%t", latest)
 	}
@@ -177,7 +177,7 @@ func TestCountStorageSlotsIgnoresHeadOnlySlotsOnAHistoricalBase(t *testing.T) {
 	}
 	require.NoError(t, sd.Flush(t.Context(), rwTx))
 
-	require.NoError(t, countSlots(t.Context(), &simulator{}, sd, rwTx, 2, false, addr, false, 1), "the slots were written after the base block")
+	require.NoError(t, countSlots(t.Context(), &simulator{touchedKeys: keysByAccount{}}, sd, rwTx, 2, false, addr, false, 1), "the slots were written after the base block")
 }
 
 // On a historical base, removing an account's storage writes no tombstone for a slot only the head holds.
@@ -288,16 +288,15 @@ func TestCountStorageSlotsStopsWalkingOverTheBound(t *testing.T) {
 	for _, latest := range []bool{true, false} {
 		steps := 0
 		tx := storageWalkCountingTx{TemporalTx: rwTx, walked: func() {}, stepped: func() { steps++ }}
-		err := countSlots(t.Context(), &simulator{}, sd, tx, 2, latest, addr, false, 3)
+		err := countSlots(t.Context(), &simulator{touchedKeys: keysByAccount{}}, sd, tx, 2, latest, addr, false, 3)
 		require.ErrorContains(t, err, "more than 3 storage slots", "latest=%t", latest)
 		require.Positive(t, steps, "latest=%t: the walk was not seen", latest)
 		require.LessOrEqual(t, steps, 5, "latest=%t: 20 stored slots, the 4th is over the bound", latest)
 	}
 }
 
-// The stored slots of an account are walked on its first removal only: on latest once, to count them and keep them for
-// the removal, on a historical base once to count and once to remove them. Every removal also removes the slots the
-// simulation wrote since.
+// The stored slots of an account are walked once, on its first removal, to count them and keep them for the removal.
+// Every removal also removes the slots the simulation wrote since.
 func TestSimulationPutDelWalksStoredSlotsOnce(t *testing.T) {
 	addr := common.HexToAddress("0xaa")
 	interned := accounts.InternAddress(addr)
@@ -315,20 +314,22 @@ func TestSimulationPutDelWalksStoredSlotsOnce(t *testing.T) {
 			sim := &simulator{touchedKeys: keysByAccount{}, liveSlots: slotsByAccount{}, sweptStorage: map[accounts.Address]struct{}{}}
 			w := newDiffTrackingWriter(newSimulationPutDel(t.Context(), sim, sd, tx, 2, latest), 10)
 			for removal := range 3 {
-				require.NoError(t, w.WriteAccountStorage(interned, 1, accounts.InternKey(common.Hash{31: 9}), uint256.Int{}, *uint256.NewInt(9)))
+				for _, slot := range []byte{9, 10} {
+					require.NoError(t, w.WriteAccountStorage(interned, 1, accounts.InternKey(common.Hash{31: slot}), uint256.Int{}, *uint256.NewInt(uint64(slot))))
+				}
 				_, recorded := sim.liveSlots[interned]
 				require.Equal(t, !latest || removal > 0, recorded, "removal %d: on latest the first removal walks the head", removal)
 				require.NoError(t, w.DeleteAccount(interned, nil))
 				require.NotContains(t, sim.liveSlots, interned, "removal %d", removal)
-				for _, slot := range []byte{1, 2, 3, 9} {
+				for _, slot := range []byte{1, 2, 3, 9, 10} {
 					v, _, ok := sd.GetMemBatch().GetLatest(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}))
 					require.True(t, ok && len(v) == 0, "removal %d: slot %d is not removed", removal, slot)
 				}
 			}
-			// The first removal walks the stored slots once on latest (count, then delete what it walked), and on a
-			// historical base once to count and once to remove; later removals only visit the slots written since.
-			require.Equal(t, map[bool]int{true: 1, false: 2}[latest], walks)
-			require.Equal(t, 6, sim.removedSlots, "4 slots on the first removal, then the rewritten slot 9 on each later one")
+			// The first removal walks the stored slots once (count, then delete what it walked); later removals only
+			// visit the slots written since.
+			require.Equal(t, 1, walks)
+			require.Equal(t, 9, sim.removedSlots, "5 slots on the first removal, then the rewritten slots 9 and 10 on each later one")
 		})
 	}
 }
@@ -340,7 +341,7 @@ func TestCountStorageSlotsCountsRemovedSlotsOnce(t *testing.T) {
 	addr := common.HexToAddress("0xaa")
 	putDel := sd.AsPutDel(rwTx)
 	putSlots(t, putDel, addr, 2)
-	sim := &simulator{}
+	sim := &simulator{touchedKeys: keysByAccount{}}
 	require.NoError(t, countSlots(t.Context(), sim, sd, rwTx, 0, true, addr, false, 3))
 	require.NoError(t, putDel.DomainDelPrefix(kv.StorageDomain, addr[:], 2))
 
@@ -364,23 +365,27 @@ func TestStorageRemovalStopsOnCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	require.ErrorIs(t, countSlots(ctx, &simulator{}, sd, rwTx, 2, false, empty, false, 10), context.Canceled, "no stored slots")
+	require.ErrorIs(t, countSlots(ctx, &simulator{touchedKeys: keysByAccount{}}, sd, rwTx, 2, false, empty, false, 10), context.Canceled, "no stored slots")
 	require.ErrorIs(t, visitSimulatedSlots(ctx, sd, interned, live[interned], func(_, _ []byte) bool { return true }), context.Canceled)
 
-	// The request is cancelled once the count's walk of the base block's slots is done, as the removal's walk starts.
+	// The request is cancelled as the count's walk of the base block's slots starts.
 	ctx, cancel = context.WithCancel(t.Context())
-	walks := 0
-	tx := storageWalkCountingTx{TemporalTx: rwTx, walked: func() {
-		if walks++; walks == 2 {
-			cancel()
-		}
-	}}
-	sim := &simulator{touchedKeys: keysByAccount{}, liveSlots: slotsByAccount{}, sweptStorage: map[accounts.Address]struct{}{}}
-	putDel := newSimulationPutDel(ctx, sim, sd, tx, 2, false)
-	require.ErrorIs(t, putDel.DomainDelPrefix(kv.StorageDomain, addr[:], 10), context.Canceled, "the walk of the base block's slots")
-	require.Equal(t, 2, walks)
+	steps := 0
+	tx := storageWalkCountingTx{TemporalTx: rwTx, walked: cancel, stepped: func() { steps++ }}
+	countPutDel := newSimulationPutDel(ctx, &simulator{touchedKeys: keysByAccount{}, liveSlots: slotsByAccount{}, sweptStorage: map[accounts.Address]struct{}{}}, sd, tx, 2, false)
+	require.ErrorIs(t, countPutDel.DomainDelPrefix(kv.StorageDomain, addr[:], 10), context.Canceled, "the walk of the base block's slots")
+	require.LessOrEqual(t, steps, 1, "2 stored slots, the count's walk stops at the first")
 	_, _, removed := sd.GetMemBatch().GetLatest(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: 1}))
 	require.False(t, removed)
+
+	// The request is cancelled at the first delete of the removal.
+	ctx, cancel = context.WithCancel(t.Context())
+	sim := &simulator{touchedKeys: keysByAccount{}, liveSlots: slotsByAccount{}, sweptStorage: map[accounts.Address]struct{}{}}
+	putDel := newSimulationPutDel(ctx, sim, sd, rwTx, 2, false)
+	putDel.TemporalPutDel = hookDomainDel{TemporalPutDel: putDel.TemporalPutDel, hook: func() error { cancel(); return nil }}
+	require.ErrorIs(t, putDel.DomainDelPrefix(kv.StorageDomain, addr[:], 10), context.Canceled, "the removal of the base block's slots")
+	_, _, removed = sd.GetMemBatch().GetLatest(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: 2}))
+	require.False(t, removed, "the removal stopped after its first delete")
 }
 
 // A slot the simulation clears holds no value, so the live set forgets it and later removals do not look at it.

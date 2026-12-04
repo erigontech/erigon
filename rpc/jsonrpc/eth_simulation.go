@@ -17,6 +17,7 @@
 package jsonrpc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -660,56 +661,48 @@ var _ state.StateReader = (*simOverrideReader)(nil)
 // loads them all into memory.
 const maxSimRemovedSlots = 100_000
 
-// countStorageSlots adds the slots that removing all of addr's storage deletes to the slots the request removes,
-// and fails once they exceed limit. On latest these are the head's slots, which it returns so the removal deletes
-// them without walking the head again. On a historical base they are the slots the simulation wrote and the base
-// block's slots. Once a removal swept addr, only the slots the simulation wrote since.
+// countStorageSlots returns the slots that removing all of addr's storage deletes, adds them to the slots the request
+// removes, and fails once they exceed limit. On latest these are the head's slots. On a historical base they are the
+// slots the simulation wrote and the base block's slots; it also records the base block's slots for the state root
+// replay. Once a removal swept addr, only the slots the simulation wrote since.
 func (p *simulationPutDel) countStorageSlots(addr []byte, address accounts.Address, swept bool, limit int) ([]struct{ k, v []byte }, error) {
 	ctx, sd, tx := p.ctx, p.view.sd, p.view.roTx
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var headSlots []struct{ k, v []byte }
+	var slots []struct{ k, v []byte }
 	budget := limit - p.sim.removedSlots
-	removed := 0
-	add := func() bool {
-		removed++
-		return removed <= budget
+	add := func(k, v []byte) bool {
+		slots = append(slots, struct{ k, v []byte }{k, v})
+		return len(slots) <= budget
 	}
+	var err error
 	if p.latest && !swept {
-		if err := sd.IteratePrefix(kv.StorageDomain, addr, tx, func(k, v []byte) (bool, error) {
-			if !add() {
-				return false, nil
-			}
-			headSlots = append(headSlots, struct{ k, v []byte }{k, v})
-			return true, ctx.Err()
-		}); err != nil {
-			return nil, err
-		}
+		err = sd.IteratePrefix(kv.StorageDomain, addr, tx, func(k, v []byte) (bool, error) { return add(k, v), ctx.Err() })
 	} else {
-		if err := visitSimulatedSlots(ctx, sd, address, p.sim.liveSlots[address], func(_, _ []byte) bool { return add() }); err != nil {
-			return nil, err
-		}
-		if !p.latest && !swept && removed <= budget {
+		err = visitSimulatedSlots(ctx, sd, address, p.sim.liveSlots[address], func(k, v []byte) bool { return add(bytes.Clone(k), v) })
+		if err == nil && !p.latest && !swept && len(slots) <= budget {
 			// A historical base reads the mem batch, then the base block: slots only the head holds are never read.
-			if err := visitStorageSlotsAsOf(ctx, tx, addr, p.view.firstMinTxNum, func(k, enc []byte) (bool, error) {
-				if len(enc) == 0 {
+			err = visitStorageSlotsAsOf(ctx, tx, addr, p.view.firstMinTxNum, func(k, enc []byte) (bool, error) {
+				if len(enc) == 0 { // a slot created after the base is absent there
 					return true, nil
 				}
+				p.sim.touchedKeys[address] = append(p.sim.touchedKeys[address], accounts.InternKey(common.BytesToHash(k[length.Addr:])))
 				if _, _, ok := sd.GetMemBatch().GetLatest(kv.StorageDomain, k); ok {
 					return true, nil // the simulation wrote or cleared it: counted above if it holds a value
 				}
-				return add(), nil
-			}); err != nil {
-				return nil, err
-			}
+				return add(bytes.Clone(k), bytes.Clone(enc)), nil
+			})
 		}
 	}
-	if removed > budget {
+	if err != nil {
+		return nil, err
+	}
+	if len(slots) > budget {
 		return nil, clientLimitExceededError(fmt.Sprintf("the simulation removes more than %d storage slots", limit))
 	}
-	p.sim.removedSlots += removed
-	return headSlots, nil
+	p.sim.removedSlots += len(slots)
+	return slots, nil
 }
 
 // visitSimulatedSlots visits the slots of address that the simulation wrote since its last removal and that still
@@ -735,7 +728,7 @@ func visitSimulatedSlots(ctx context.Context, sd *execctx.SharedDomains, address
 }
 
 // visitStorageSlotsAsOf visits the storage entries under prefix as of txNum, an empty value for a slot cleared by then,
-// until visit returns false or an error.
+// until visit returns false or an error. visit must not keep k or enc: the iterator may reuse them.
 func visitStorageSlotsAsOf(ctx context.Context, tx kv.TemporalTx, prefix []byte, txNum uint64, visit func(k, enc []byte) (bool, error)) error {
 	to, _ := kv.NextSubtree(prefix)
 	it, err := tx.RangeAsOf(kv.StorageDomain, prefix, to, txNum, order.Asc, kv.Unlim)
@@ -1513,8 +1506,8 @@ func (p *simulationPutDel) DomainDel(domain kv.Domain, k []byte, txNum uint64, p
 	return p.TemporalPutDel.DomainDel(domain, k, txNum, prevVal)
 }
 
-// DomainDelPrefix counts the slots it removes against the request's bound, then deletes the slots the simulation
-// wrote since the account's last removal and, on its first removal, its stored slots: the head's slots on latest,
+// DomainDelPrefix counts the slots it removes against the request's bound, then deletes them: the slots the simulation
+// wrote since the account's last removal and, on its first removal, its stored slots, the head's slots on latest and
 // the base block's slots on a historical base. Reads on a historical base go to the mem batch, then the base block,
 // so the slots only the head holds need no tombstone.
 func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNum uint64) error {
@@ -1523,44 +1516,21 @@ func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNu
 	}
 	address := accounts.InternAddress(common.BytesToAddress(prefix))
 	_, swept := p.sim.sweptStorage[address]
-	headSlots, err := p.countStorageSlots(prefix, address, swept, maxSimRemovedSlots)
+	slots, err := p.countStorageSlots(prefix, address, swept, maxSimRemovedSlots)
 	if err != nil {
 		return err
 	}
-	live := p.sim.liveSlots[address]
 	delete(p.sim.liveSlots, address)
 	p.sim.sweptStorage[address] = struct{}{}
-	if p.latest && !swept {
-		// The count walked the head's slots, the simulated ones included: delete those.
-		for _, slot := range headSlots {
-			if err := p.ctx.Err(); err != nil {
-				return err
-			}
-			if err := p.TemporalPutDel.DomainDel(kv.StorageDomain, slot.k, txNum, slot.v); err != nil {
-				return err
-			}
+	for _, slot := range slots {
+		if err := p.ctx.Err(); err != nil {
+			return err
 		}
-		return nil
-	}
-	if visitErr := visitSimulatedSlots(p.ctx, p.view.sd, address, live, func(k, v []byte) bool {
-		err = p.TemporalPutDel.DomainDel(kv.StorageDomain, k, txNum, v)
-		return err == nil
-	}); visitErr != nil {
-		return visitErr
-	}
-	if err != nil || swept {
-		return err
-	}
-	return visitStorageSlotsAsOf(p.ctx, p.view.roTx, prefix, p.view.firstMinTxNum, func(k, enc []byte) (bool, error) {
-		if len(enc) > 0 { // enc is still the base value: a slot created after the base is absent there
-			p.sim.touchedKeys[address] = append(p.sim.touchedKeys[address], accounts.InternKey(common.BytesToHash(k[length.Addr:])))
+		if err := p.TemporalPutDel.DomainDel(kv.StorageDomain, slot.k, txNum, slot.v); err != nil {
+			return err
 		}
-		// The simulated slots were deleted above, so a mem-batch entry is a tombstone.
-		if _, _, ok := p.view.sd.GetMemBatch().GetLatest(kv.StorageDomain, k); ok || len(enc) == 0 {
-			return true, nil
-		}
-		return true, p.TemporalPutDel.DomainDel(kv.StorageDomain, k, txNum, enc)
-	})
+	}
+	return nil
 }
 
 // getEncoded returns the encoded value for a domain key: checks mem batch first, then falls back to GetAsOf.
