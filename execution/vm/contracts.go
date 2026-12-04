@@ -770,7 +770,8 @@ func runBn254Add(input []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return libbn254.MarshalCurvePointG1(x.Add(&x, &y)), nil
+	sum := libbn254.AddG1(&x, &y)
+	return libbn254.MarshalCurvePointG1(&sum), nil
 }
 
 // bn254Add implements a native elliptic curve point addition conforming to
