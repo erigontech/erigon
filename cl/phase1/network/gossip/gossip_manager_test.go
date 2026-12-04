@@ -2051,3 +2051,65 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_RejectsPayloadAbove
 	s.Equal(pubsub.ValidationReject, validator(ctx, pid, createMockMessage(topic, utils.CompressSnappy(make([]byte, bound+1)))))
 	s.Equal(1, decoded, "a payload above the topic bound must be rejected before decoding")
 }
+
+func TestForkResubscribeCopiesTopicsRegisteredAfterFirstTick(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockClock := eth_clock.NewMockEthereumClock(ctrl)
+	beaconConfig := &clparams.BeaconChainConfig{SlotsPerEpoch: 8, SecondsPerSlot: 1}
+	mainnetNetwork := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	currentDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
+	upcomingDigest := common.Bytes4{0x12, 0x34, 0x56, 0x78}
+
+	var digestCalls atomic.Int64
+	secondTick := make(chan struct{})
+	var secondTickOnce sync.Once
+	mockClock.EXPECT().CurrentForkDigest().Return(currentDigest, nil).AnyTimes()
+	mockClock.EXPECT().GetCurrentSlot().Return(uint64(5)).AnyTimes()
+	mockClock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
+	mockClock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 {
+		return slot / beaconConfig.SlotsPerEpoch
+	}).AnyTimes()
+	mockClock.EXPECT().ComputeForkDigest(gomock.Any()).DoAndReturn(func(epoch uint64) (common.Bytes4, error) {
+		if digestCalls.Add(1) > 3 {
+			secondTickOnce.Do(func() { close(secondTick) })
+		}
+		if epoch >= 1 {
+			return upcomingDigest, nil
+		}
+		return currentDigest, nil
+	}).AnyTimes()
+
+	h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	require.NoError(t, err)
+	defer h.Close()
+	ps, err := pubsub.NewGossipSub(context.Background(), h)
+	require.NoError(t, err)
+	mockP2P := mock_services.NewMockP2PManager(ctrl)
+	mockP2P.EXPECT().Pubsub().Return(ps).AnyTimes()
+	mockP2P.EXPECT().Host().Return(h).AnyTimes()
+	mockP2P.EXPECT().BandwidthCounter().Return(metrics.NewBandwidthCounter()).AnyTimes()
+
+	gm := NewGossipManager(context.Background(), mockP2P, beaconConfig, &mainnetNetwork, mockClock,
+		false, 0, datasize.ByteSize(1024*1024), datasize.ByteSize(1024*1024), false)
+	defer gm.Close()
+
+	select {
+	case <-secondTick:
+	case <-time.After(10 * time.Second):
+		t.Fatal("fork check loop did not tick twice")
+	}
+
+	topicName := "unknown_topic"
+	oldTopic := composeTopic(currentDigest, topicName)
+	oldHandle, err := ps.Join(oldTopic)
+	require.NoError(t, err)
+	validator := func(context.Context, peer.ID, *pubsub.Message) pubsub.ValidationResult {
+		return pubsub.ValidationAccept
+	}
+	require.NoError(t, gm.subscriptions.Add(oldTopic, oldHandle, validator))
+	require.NoError(t, gm.subscriptions.SubscribeWithExpiry(oldTopic, time.Now().Add(time.Hour)))
+
+	newTopic := composeTopic(upcomingDigest, topicName)
+	require.Eventually(t, func() bool { return gm.subscriptions.Get(newTopic) != nil }, 5*time.Second, 50*time.Millisecond,
+		"a topic registered after the first fork check tick was never joined on the upcoming fork digest")
+}
