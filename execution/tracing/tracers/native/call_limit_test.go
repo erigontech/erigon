@@ -66,31 +66,39 @@ func TestCallTracerCountsRootOutput(t *testing.T) {
 	}
 }
 
-// A frame keeps the output of a reverted call and drops the output of a call that failed otherwise, so only the first
-// counts toward the limit.
+// A frame keeps the output of a reverted call and drops the output of a call that failed otherwise, such as a CREATE
+// whose code is too large, so only the first is kept and counts toward the limit.
 func TestCallTracerCountsOnlyKeptOutput(t *testing.T) {
 	big := make([]byte, maxCallTraceBytes+1)
 	_, err := traceCalls(t, "callTracer", "{}", nil, []tracedCall{{typ: vm.CALL, output: big, err: vm.ErrExecutionReverted}})
 	require.ErrorIs(t, err, errCallTraceLimit)
-	_, err = traceCalls(t, "callTracer", "{}", nil, []tracedCall{{typ: vm.CALL, output: big, err: vm.ErrOutOfGas}})
+
+	ct, err := newCallTracerObject(json.RawMessage("{}"))
 	require.NoError(t, err)
+	ct.OnEnterV2(0, byte(vm.CREATE), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	ct.OnEnterV2(1, byte(vm.CREATE), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	ct.OnExitV2(1, big, mdgas.MdGasUsage{}, vm.ErrMaxCodeSizeExceeded, false)
+	ct.OnExitV2(0, big, mdgas.MdGasUsage{}, vm.ErrMaxCodeSizeExceeded, false)
+	require.Nil(t, ct.reason.Load())
+	require.Zero(t, ct.tracedBytes)
+	require.Nil(t, ct.callstack[0].Output, "root")
+	require.Nil(t, ct.callstack[0].Calls[0].Output, "child")
 }
 
-// A stopped tracer returns its stop reason, also while calls are still open.
-func TestCallTracerReturnsStopReasonWithOpenCalls(t *testing.T) {
+// A stopped tracer returns its stop reason even when it kept no top-level frame: here the top-level call goes to a
+// precompile the trace omits, and the request times out.
+func TestCallTracerReturnsStopReasonWithoutRoot(t *testing.T) {
 	stopped := errors.New("execution timeout")
-	for _, name := range []string{"callTracer", "flatCallTracer"} {
-		tracer, err := tracers.New(name, &tracers.Context{}, json.RawMessage("{}"))
-		require.NoError(t, err)
-		tracer.OnTxStart(&tracing.VMContext{Rules: &chain.Rules{}},
-			types.NewTransaction(0, accounts.ZeroAddress.Value(), nil, 100_000, nil, nil), accounts.ZeroAddress)
-		tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
-		tracer.EmitEnter(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
-		tracer.Stop(stopped)
-		res, err := tracer.GetResult()
-		require.ErrorIs(t, err, stopped, name)
-		require.Nil(t, res, name)
-	}
+	tracer, err := tracers.New("callTracer", &tracers.Context{}, json.RawMessage(`{"includePrecompiles":false}`))
+	require.NoError(t, err)
+	identity := accounts.InternAddress(common.BytesToAddress([]byte{4}))
+	tracer.OnTxStart(&tracing.VMContext{Rules: &chain.Rules{}}, types.NewTransaction(0, identity.Value(), nil, 100_000, nil, nil), accounts.ZeroAddress)
+	tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, identity, true, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	tracer.Stop(stopped)
+	tracer.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
+	res, err := tracer.GetResult()
+	require.ErrorIs(t, err, stopped)
+	require.Nil(t, res)
 }
 
 // The flat tracer omits CALLs and STATICCALLs to precompiles by default, so their data is not counted either; with

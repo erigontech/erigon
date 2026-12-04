@@ -196,36 +196,15 @@ func TestFlatCallTracerTopLevelPrecompile(t *testing.T) {
 // main goroutine is still running the trace and will eventually call
 // GetResult. Under -race, writes to the interruption reason field must not
 // race with reads, for every tracer that implements it.
-//
-// callTracer and flatCallTracer's GetResult short-circuits when the callstack
-// is empty, before loading the reason. For those tracers the test pushes a
-// single top-level call frame via OnEnter so GetResult reaches the reason.Load()
-// path where the race can be observed under -race.
 func TestTracerStopRace(t *testing.T) {
-	type setup struct {
-		name       string
-		needsFrame bool // whether GetResult requires a top-level call frame
-	}
-	cases := []setup{
-		{"callTracer", true},
-		{"flatCallTracer", true},
-		{"4byteTracer", false},
-		{"prestateTracer", false},
-	}
-	for _, s := range cases {
-		t.Run(s.name, func(t *testing.T) {
+	for _, name := range []string{"callTracer", "flatCallTracer", "4byteTracer", "prestateTracer"} {
+		t.Run(name, func(t *testing.T) {
 			const iterations = 1000
 			stopErr := errors.New("execution timeout")
 
 			for range iterations {
-				tr, err := tracers.New(s.name, &tracers.Context{}, json.RawMessage("{}"))
+				tr, err := tracers.New(name, &tracers.Context{}, json.RawMessage("{}"))
 				require.NoError(t, err)
-
-				if s.needsFrame && tr.HasEnterHook() {
-					// Push a single top-level call frame so GetResult doesn't
-					// short-circuit before reading the interruption reason.
-					tr.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
-				}
 
 				start := make(chan struct{})
 				var ready sync.WaitGroup
