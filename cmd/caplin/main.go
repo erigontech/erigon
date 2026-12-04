@@ -53,6 +53,31 @@ func main() {
 	}
 }
 
+func newCaplinConfig(cliCtx *cli.Command, cfg *caplincli.CaplinCliCfg) clparams.CaplinConfig {
+	return clparams.CaplinConfig{
+		SentinelAddr:              cliCtx.String(sentinelflags.SentinelServerAddr.Name),
+		SentinelPort:              uint64(cliCtx.Int(sentinelflags.SentinelServerPort.Name)),
+		CaplinDiscoveryAddr:       cfg.Addr,
+		CaplinDiscoveryPort:       uint64(cfg.Port),
+		CaplinDiscoveryTCPPort:    uint64(cfg.ServerTcpPort),
+		CaplinDiscoveryQUICPort:   uint64(cfg.ServerQUICPort),
+		CaplinDisableQUIC:         cfg.ServerQUICDisable,
+		LocalDiscovery:            cfg.LocalDiscovery,
+		MevRelayUrl:               cfg.MevRelayUrl,
+		AllowPrivateBuilderURLs:   cfg.AllowPrivateBuilderURLs,
+		CustomConfigPath:          cfg.CustomConfig,
+		CustomGenesisStatePath:    cfg.CustomGenesisState,
+		MaxPeerCount:              cfg.MaxPeerCount,
+		DisableIPBlockLimits:      cfg.DisableIPBlockLimits,
+		TrustedCIDRs:              cfg.TrustedCIDRs,
+		SubscribeAllTopics:        cfg.SubscribeAllTopics,
+		MaxInboundTrafficPerPeer:  datasize.MB,
+		MaxOutboundTrafficPerPeer: datasize.MB,
+		BootstrapNodes:            cfg.Bootnodes,
+		StaticPeers:               cfg.StaticPeers,
+	}
+}
+
 func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 	cfg, err := caplincli.SetupCaplinCli(cliCtx)
 	if err != nil {
@@ -111,24 +136,11 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 	network := caplin1.NewNetworkSession(ctx)
 	defer network.Stop()
 
-	return caplin1.RunCaplinService(ctx, executionEngine, clparams.CaplinConfig{
-		CaplinDiscoveryAddr:       cfg.Addr,
-		CaplinDiscoveryPort:       uint64(cfg.Port),
-		CaplinDiscoveryTCPPort:    uint64(cfg.ServerTcpPort),
-		BeaconAPIRouter:           rcfg,
-		NetworkId:                 networkId,
-		LocalDiscovery:            cfg.LocalDiscovery,
-		MevRelayUrl:               cfg.MevRelayUrl,
-		AllowPrivateBuilderURLs:   cfg.AllowPrivateBuilderURLs,
-		CustomConfigPath:          cfg.CustomConfig,
-		CustomGenesisStatePath:    cfg.CustomGenesisState,
-		MaxPeerCount:              cfg.MaxPeerCount,
-		SubscribeAllTopics:        cfg.SubscribeAllTopics,
-		MaxInboundTrafficPerPeer:  datasize.MB,
-		MaxOutboundTrafficPerPeer: datasize.MB,
-		BootstrapNodes:            cfg.Bootnodes,
-		StaticPeers:               cfg.StaticPeers,
-	}, cfg.Dirs, getters.NewExecutionEngineReader(ctx, executionEngine), nil, nil, blockSnapBuildSema,
+	caplinConfig := newCaplinConfig(cliCtx, cfg)
+	caplinConfig.BeaconAPIRouter = rcfg
+	caplinConfig.NetworkId = networkId
+
+	return caplin1.RunCaplinService(ctx, executionEngine, caplinConfig, cfg.Dirs, getters.NewExecutionEngineReader(ctx, executionEngine), nil, nil, blockSnapBuildSema,
 		nil, /* blockHeadersReady: standalone caplin runs without storage */
 		nil, /* localBlockTipFn: standalone caplin has no inventory; RunCaplinService falls back to DeriveManifestTips */
 		network,
