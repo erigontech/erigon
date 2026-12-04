@@ -115,6 +115,7 @@ type parallelExecutor struct {
 	workersCtx    context.Context
 	// results carries finished tasks from dispatchRunSelfLoop to the exec loop.
 	results        chan *exec.TxResult
+	commits        *commitQueue
 	workerCount    int
 	blockExecutors map[uint64]*blockExecutor
 	// consumers is the fan-out registry (apply loop + commitment calculator), set
@@ -1018,8 +1019,17 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 		panic(pe.chaosFaults.ExecLoopPanic)
 	}
 
+	if pe.commits != nil {
+		if pe.commits.tx, err = pe.refreshApplyTx(ctx, applyTx); err != nil {
+			return err
+		}
+	}
+
 	for {
-		if applyTx, err = pe.refreshApplyTx(ctx, applyTx); err != nil {
+		var outcomes chan commitOutcome
+		if pe.commits != nil {
+			outcomes = pe.commits.outcomes
+		} else if applyTx, err = pe.refreshApplyTx(ctx, applyTx); err != nil {
 			return err
 		}
 
@@ -1042,11 +1052,27 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 		var blockResult *blockResult
 		select {
 		case exec := <-pendingCh:
+			if pe.commits != nil {
+				pe.deliver(commitItem{req: exec})
+				continue
+			}
 			if err := pe.processRequest(exec, applyTx); err != nil {
 				return err
 			}
 			continue
+		case o := <-outcomes:
+			if o.stop {
+				return pe.execLoopExitCheck(ctx, "worker-commit: stop")
+			}
+			if logNpPhases {
+				npWait += time.Since(npWaitStart)
+				npProcStart = time.Now()
+			}
+			blockResult, err = o.block, o.err
 		case <-ctx.Done():
+			if pe.commits != nil {
+				return pe.drainCommitsToExit(ctx)
+			}
 			for {
 				select {
 				case txResult, ok := <-pe.results:
@@ -1225,8 +1251,43 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 					return err
 				}
 			}
+			if pe.commits != nil {
+				pe.drainCommits()
+			}
 		}
 	}
+}
+
+func (pe *parallelExecutor) drainCommitsToExit(ctx context.Context) error {
+	pe.deliver(commitItem{stop: true})
+	for o := range pe.commits.outcomes {
+		if o.err != nil {
+			return o.err
+		}
+		if o.stop {
+			break
+		}
+		pe.RLock()
+		be, exists := pe.blockExecutors[o.block.BlockNum]
+		pe.RUnlock()
+		if exists {
+			pe.lastExecutedBlockNum.Store(int64(o.block.BlockNum))
+			if err := be.sendResult(ctx, o.block, false); err != nil {
+				return err
+			}
+			if o.block.Err != nil {
+				return nil
+			}
+			pe.Lock()
+			delete(pe.blockExecutors, o.block.BlockNum)
+			pe.Unlock()
+			if err := pe.scheduleNextPending(); err != nil {
+				return err
+			}
+		}
+		pe.drainCommits()
+	}
+	return pe.execLoopExitCheck(ctx, "ctx-done-drain: no more results")
 }
 
 // refreshApplyTx rolls back a stale local tx handle and (re)opens pe.applyTx
@@ -1657,6 +1718,9 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 	pe.execLoopGroup.Go(func() error {
 		pe.resetWorkers(pe.rs)
 		pe.results = make(chan *exec.TxResult, len(pe.execWorkers)*8)
+		if workerCommit {
+			pe.commits = newCommitQueue(execLoopCtx)
+		}
 		return pe.execLoop(execLoopCtx)
 	})
 

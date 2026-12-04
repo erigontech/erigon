@@ -152,6 +152,11 @@ func (pe *parallelExecutor) dispatchPoolTask(be *blockExecutor, tv *taskVersion)
 }
 
 func (pt *poolTask) send(p *taskPool, r *exec.TxResult) {
+	if p.pe.commits != nil {
+		cpEv('D', pt.tv.index, 0)
+		p.pe.deliver(commitItem{res: r})
+		return
+	}
 	select {
 	case p.pe.results <- r:
 		cpEv('D', pt.tv.index, 0)
