@@ -640,6 +640,9 @@ func TestDumpTxsWaitsForParsersOnCursorError(t *testing.T) {
 
 func TestDumpTxsPrefersRowErrorOverCursorError(t *testing.T) {
 	valid := signedDumpRecords(t, 5)
+	badChainID, err := rlp.EncodeToBytes([]any{[]any{}, uint64(0), uint64(0), uint64(0), uint64(0), []byte{}, uint64(0), []byte{}, []any{}, uint64(0), uint64(0), uint64(0)})
+	require.NoError(t, err)
+	malformed := append([]byte{types.DynamicFeeTxType}, badChainID...)
 	errCollect := errors.New("collector failed")
 	for name, tc := range map[string]struct {
 		records   [][]byte
@@ -647,7 +650,7 @@ func TestDumpTxsPrefersRowErrorOverCursorError(t *testing.T) {
 		collect   func(n int) error
 		cause     error
 	}{
-		"decode": {slices.Concat(valid[:3], [][]byte{{types.DynamicFeeTxType, 0xc0}}, valid[3:]), 5, func(int) error { return nil }, rlp.EOL},
+		"decode": {slices.Concat(valid[:3], [][]byte{malformed}, valid[3:]), 5, func(int) error { return nil }, rlp.ErrExpectedString},
 		"collect": {valid, 4, func(n int) error {
 			if n == 4 {
 				return errCollect
@@ -685,16 +688,12 @@ func TestDumpTxsPreservesFrameRecords(t *testing.T) {
 	require.NoError(t, txn.MarshalBinary(&bare))
 	require.NoError(t, txn.EncodeRLP(&wrapped))
 	stored := [][]byte{bare.Bytes(), wrapped.Bytes()}
-	var got [][]byte
-	_, err := freezeblocks.DumpTxs(t.Context(), storedDumpBlock(t, stored...), chain.AllProtocolChanges, 0, dumpFixtureBlock+1, nil, func(v []byte) error {
-		if v != nil {
-			got = append(got, bytes.Clone(v))
-		}
-		return nil
-	}, 1, log.LvlError, log.New())
+	got, err := collectDumpTxs(t, storedDumpBlock(t, stored...), 0, dumpFixtureBlock+1)
 	require.NoError(t, err)
-	require.Len(t, got, len(stored))
-	for i, v := range got {
+	require.Len(t, got, len(stored)+2)
+	require.Nil(t, got[0])
+	require.Nil(t, got[len(got)-1])
+	for i, v := range got[1 : len(got)-1] {
 		sender := dumpFixtureSender(i)
 		require.Equal(t, slices.Concat([]byte{txn.Hash()[0]}, sender[:], stored[i]), v, "record %d", i)
 	}
