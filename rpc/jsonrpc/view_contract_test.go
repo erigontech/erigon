@@ -123,7 +123,7 @@ func TestPendingTagOnStateEndpoints(t *testing.T) {
 			_, err = api.GetStorageAt(ctx, addr, "0x0", &pending)
 			require.NoError(t, err)
 
-			_, err = api.GetStorageValues(ctx, map[common.Address][]string{addr: {"0x0"}}, &pending)
+			_, err = api.GetStorageValues(ctx, map[common.Address][]StorageKey{addr: {"0x0"}}, &pending)
 			require.NoError(t, err)
 
 			wantGas, err := api.EstimateGas(ctx, &ethapi2.CallArgs{From: &addr, To: &addr}, &latestExecuted, nil, nil)

@@ -112,7 +112,7 @@ type EthAPI interface {
 	GetBalance(ctx context.Context, address common.Address, blockNrOrHash *rpc.BlockNumberOrHash) (*hexutil.U256, error)
 	GetTransactionCount(ctx context.Context, address common.Address, blockNrOrHash *rpc.BlockNumberOrHash) (*hexutil.Uint64, error)
 	GetStorageAt(ctx context.Context, address common.Address, index string, blockNrOrHash *rpc.BlockNumberOrHash) (common.Hash, error)
-	GetStorageValues(ctx context.Context, requests map[common.Address][]string, blockNrOrHash *rpc.BlockNumberOrHash) (StorageValues, error)
+	GetStorageValues(ctx context.Context, requests map[common.Address][]StorageKey, blockNrOrHash *rpc.BlockNumberOrHash) (StorageValues, error)
 	GetCode(ctx context.Context, address common.Address, blockNrOrHash *rpc.BlockNumberOrHash, stream *jsonstream.Stream) error
 
 	// System related (see ./eth_system.go)
