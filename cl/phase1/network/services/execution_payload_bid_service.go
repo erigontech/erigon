@@ -25,6 +25,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/libp2p/go-libp2p/core/peer"
+	"golang.org/x/sync/semaphore"
+
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -34,13 +37,14 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/libp2p/go-libp2p/core/peer"
 )
 
 type seenBidKey struct {
@@ -125,6 +129,11 @@ type bidBuilder struct {
 	maxForwardedBids uint64
 }
 
+type bidRelay struct {
+	check            *semaphore.Weighted
+	invalidSignature bool
+}
+
 type parentBuilderExitsCall struct {
 	done   chan struct{}
 	result parentBuilderExitsResult
@@ -140,7 +149,10 @@ type cachedParentBuilderExitReader interface {
 	GetCachedParentBuilderExitRequests(common.Hash) ([]solid.BuilderExitRequest, bool)
 }
 
-var errBidDependencyUnavailable = fmt.Errorf("%w: bid dependency unavailable", ErrIgnore)
+var (
+	errBidDependencyUnavailable = fmt.Errorf("%w: bid dependency unavailable", ErrIgnore)
+	errInvalidBidSignature      = errors.New("invalid builder signature")
+)
 
 const (
 	bidValidationStateCacheSize   = 4
@@ -162,6 +174,7 @@ type executionPayloadBidService struct {
 	validators           *validator_params.ValidatorParams
 	seenCache            *seenBidStore
 	bidStoreMu           sync.Mutex
+	bidRelaysBySlot      map[uint64]map[peer.ID]*bidRelay
 	validationStateMu    sync.Mutex
 	validationStateCache *lru.CacheWithTTL[bidValidationStateKey, *bidValidationStateEntry]
 	parentExitsMu        sync.Mutex
@@ -204,6 +217,7 @@ func NewExecutionPayloadBidService(
 		now:                  ethClock.Now,
 		validators:           validators,
 		seenCache:            newSeenBidStore(),
+		bidRelaysBySlot:      make(map[uint64]map[peer.ID]*bidRelay),
 		validationStateCache: validationStateCache,
 		parentExitsCalls:     make(map[common.Hash]*parentBuilderExitsCall),
 		parentExitsCache:     parentExitsCache,
@@ -316,14 +330,14 @@ func (s *executionPayloadBidService) ProcessMessage(ctx context.Context, _ *uint
 	if err != nil {
 		return fmt.Errorf("bid validation failed: %w", err)
 	}
-	overLimit := s.seenCache.Count(newSeenBidKey(bid)) >= builder.maxForwardedBids
-	if !localProposer && overLimit {
+	if s.seenCache.Count(newSeenBidKey(bid)) >= builder.maxForwardedBids {
+		// A bid past the forwarding limit can still win the local proposal.
+		if localProposer {
+			s.considerOverLimitBid(ctx, msg, validationStateEntry, builder, now)
+		}
 		return fmt.Errorf("%w: builder bid limit reached", ErrIgnore)
 	}
 	if err := s.validateBidAuthentication(ctx, msg, validationStateEntry, builder, now); err != nil {
-		if overLimit {
-			return fmt.Errorf("%w: builder bid limit reached", ErrIgnore)
-		}
 		return err
 	}
 	if err := s.storeValidBidAt(msg, now, builder.maxForwardedBids, localProposer); err != nil {
@@ -333,6 +347,56 @@ func (s *executionPayloadBidService) ProcessMessage(ctx context.Context, _ *uint
 	log.Trace("Processed execution payload bid via gossip", "slot", slot, "builderIndex", builderIndex,
 		"value", bid.Value, "parentBlockHash", bid.ParentBlockHash)
 	return nil
+}
+
+func (s *executionPayloadBidService) considerOverLimitBid(ctx context.Context, msg *cltypes.SignedExecutionPayloadBid, entry *bidValidationStateEntry, builder bidBuilder, now time.Time) {
+	bid := msg.Message
+	var forwarder *bidRelay
+	if pid, ok := serviceinterface.GossipPeer(ctx); ok {
+		forwarder = s.bidRelayForSlot(bid.Slot, pid, now)
+		// Serialize this relay's optional checks so queued bids see the first bad signature.
+		if err := forwarder.check.Acquire(ctx, 1); err != nil {
+			return
+		}
+		defer forwarder.check.Release(1)
+		if forwarder.invalidSignature {
+			return
+		}
+		now = s.now()
+		if isPastBidWindow(s.ethClock, s.beaconCfg, now, bid.Slot) {
+			return
+		}
+	}
+
+	key := highestBidKey(bid)
+	if best, ok := s.epbsPool.GetHighestBid(key); ok && best.Message.Value >= bid.Value {
+		return
+	}
+	err := s.validateBidAuthentication(ctx, msg, entry, builder, now)
+	if err == nil {
+		s.epbsPool.ConsiderProposerBid(key, msg)
+	} else if forwarder != nil && errors.Is(err, errInvalidBidSignature) {
+		forwarder.invalidSignature = true
+	}
+}
+
+func (s *executionPayloadBidService) bidRelayForSlot(slot uint64, pid peer.ID, now time.Time) *bidRelay {
+	s.bidStoreMu.Lock()
+	defer s.bidStoreMu.Unlock()
+	peers := s.bidRelaysBySlot[slot]
+	if peers == nil {
+		for previousSlot := range s.bidRelaysBySlot {
+			if isPastBidWindow(s.ethClock, s.beaconCfg, now, previousSlot) {
+				delete(s.bidRelaysBySlot, previousSlot)
+			}
+		}
+		peers = make(map[peer.ID]*bidRelay)
+		s.bidRelaysBySlot[slot] = peers
+	}
+	if peers[pid] == nil {
+		peers[pid] = &bidRelay{check: semaphore.NewWeighted(1)}
+	}
+	return peers[pid]
 }
 
 func (s *executionPayloadBidService) ValidateBid(ctx context.Context, msg *cltypes.SignedExecutionPayloadBid) error {
@@ -650,7 +714,7 @@ func (s *executionPayloadBidService) storeValidBidAt(msg *cltypes.SignedExecutio
 	if err := s.validateHighestBid(bid); err != nil {
 		return err
 	}
-	bidKey := pool.HighestBidKey{Slot: bid.Slot, ParentBlockHash: bid.ParentBlockHash, ParentBlockRoot: bid.ParentBlockRoot}
+	bidKey := highestBidKey(bid)
 	if s.seenCache.Count(seenKey) >= maxForwardedBids {
 		if localProposer {
 			s.epbsPool.ConsiderProposerBid(bidKey, msg)
@@ -715,9 +779,12 @@ func (s *executionPayloadBidService) bidCompatibleWithHead(bid *cltypes.Executio
 	return buildsOnParentPayload
 }
 
+func highestBidKey(bid *cltypes.ExecutionPayloadBid) pool.HighestBidKey {
+	return pool.HighestBidKey{Slot: bid.Slot, ParentBlockHash: bid.ParentBlockHash, ParentBlockRoot: bid.ParentBlockRoot}
+}
+
 func (s *executionPayloadBidService) validateHighestBid(bid *cltypes.ExecutionPayloadBid) error {
-	bidKey := pool.HighestBidKey{Slot: bid.Slot, ParentBlockHash: bid.ParentBlockHash, ParentBlockRoot: bid.ParentBlockRoot}
-	existing, found := s.epbsPool.ForwardedBidValues.Get(bidKey)
+	existing, found := s.epbsPool.ForwardedBidValues.Get(highestBidKey(bid))
 	if !found {
 		return nil
 	}
@@ -834,10 +901,13 @@ func validateBuilderBidSignature(msg *cltypes.SignedExecutionPayloadBid, domain 
 	}
 	valid, err := blsVerify(msg.Signature[:], signingRoot[:], builderPubkey[:])
 	if err != nil {
+		if errors.Is(err, bls.ErrDeserializeSignature) || errors.Is(err, bls.ErrNotGroupSignature) {
+			return fmt.Errorf("%w: %w", errInvalidBidSignature, err)
+		}
 		return fmt.Errorf("signature verification error: %w", err)
 	}
 	if !valid {
-		return errors.New("invalid builder signature")
+		return errInvalidBidSignature
 	}
 	return nil
 }
