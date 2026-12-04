@@ -1010,3 +1010,41 @@ func TestUnpackIntegerOutOfRange(t *testing.T) {
 		}
 	}
 }
+
+// TestReadIntegerRejectsWrongWordLength checks that ReadInteger accepts only a
+// single 32-byte ABI word: a shorter input must return an error rather than
+// panic on the derived padding index, and a longer input must be rejected
+// rather than decoded as an out-of-range value.
+func TestReadIntegerRejectsWrongWordLength(t *testing.T) {
+	t.Parallel()
+	int256, err := NewType("int256", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uint64Ty, err := NewType("uint64", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		typ  Type
+		b    []byte
+	}{
+		{"short int256", int256, []byte{0x01, 0x02, 0x03, 0x04, 0x05}},
+		{"empty uint64", uint64Ty, nil},
+		{"long int256", int256, append(make([]byte, 32), 0x7f)},
+		{"long uint64", uint64Ty, make([]byte, 33)},
+	}
+	for _, tc := range cases {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("%s: ReadInteger panicked: %v", tc.name, r)
+				}
+			}()
+			if _, err := ReadInteger(tc.typ, tc.b); !errors.Is(err, errBadInteger) {
+				t.Fatalf("%s: expected errBadInteger, got %v", tc.name, err)
+			}
+		}()
+	}
+}
