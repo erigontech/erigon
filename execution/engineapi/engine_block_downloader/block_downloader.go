@@ -352,8 +352,12 @@ func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *
 	}
 	if fcuStatus == execmodule.ExecutionStatusBadBlock {
 		ve := common.Deref(validationErr)
-		e.ReportBadHeader(block.Hash(), nil, ve)
-		e.ReportBadHeader(requested, nil, ve)
+		latestValidHash, lookupErr := e.chainRW.ForkChoiceLatestValidHash(ctx, block.ParentHash(), executorHead)
+		e.ReportBadHeader(block.Hash(), latestValidHash, ve)
+		e.ReportBadHeader(requested, latestValidHash, ve)
+		if lookupErr != nil {
+			return lookupErr
+		}
 		return fmt.Errorf("bad block when updating fork choice for batch download: tip=%s, err=%s", block.Hash(), ve)
 	}
 	if fcuStatus != execmodule.ExecutionStatusSuccess {

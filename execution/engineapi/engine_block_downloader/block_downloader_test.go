@@ -130,9 +130,10 @@ func TestNewPayloadGapExceedsLimit(t *testing.T) {
 // ahead of its TxNums index.
 type domainAheadExecStub struct {
 	execmodule.ExecutionModule
-	fcuStatus      execmodule.ExecutionStatus
-	fcuLatestValid common.Hash
-	fcuCalls       int
+	fcuStatus  execmodule.ExecutionStatus
+	checkpoint *types.Header
+	headerErr  error
+	fcuCalls   int
 }
 
 func (*domainAheadExecStub) ValidateChain(context.Context, *types.Block) (execmodule.ValidationResult, error) {
@@ -141,7 +142,21 @@ func (*domainAheadExecStub) ValidateChain(context.Context, *types.Block) (execmo
 
 func (s *domainAheadExecStub) UpdateForkChoice(context.Context, common.Hash, common.Hash, common.Hash) (execmodule.ForkChoiceResult, error) {
 	s.fcuCalls++
-	return execmodule.ForkChoiceResult{Status: s.fcuStatus, ValidationError: "domain ahead of blocks", LatestValidHash: s.fcuLatestValid}, nil
+	result := execmodule.ForkChoiceResult{Status: s.fcuStatus, ValidationError: "domain ahead of blocks"}
+	if s.checkpoint != nil {
+		result.LatestValidHash = s.checkpoint.Hash()
+	}
+	return result, nil
+}
+
+func (s *domainAheadExecStub) GetHeader(_ context.Context, hash *common.Hash, _ *uint64) (*types.Header, error) {
+	if s.headerErr != nil {
+		return nil, s.headerErr
+	}
+	if hash != nil && s.checkpoint != nil && *hash == s.checkpoint.Hash() {
+		return s.checkpoint, nil
+	}
+	return nil, nil
 }
 
 // A domain-ahead fork choice has already stored the batch's canonical markers
@@ -170,21 +185,44 @@ func TestExecDownloadedBatch_RejectedForkChoiceFails(t *testing.T) {
 	}
 }
 
-// The fork choice names the pre-batch head as latest valid, which the batch
-// blocks below the bad one are not known to fail, so the ancestor stays unknown.
 func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
-	e := newTestBadHeadersDownloader(t)
-	e.logger = testlog.Logger(t, log.LvlCrit)
-	exec := &domainAheadExecStub{fcuStatus: execmodule.ExecutionStatusBadBlock, fcuLatestValid: common.Hash{0x01}}
-	e.chainRW = chainreader.NewChainReaderEth1(nil, exec, 0)
-	block := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(5000)}, nil)
-	requested := common.Hash{0x02}
-	require.Error(t, e.execDownloadedBatch(t.Context(), block, requested))
-	for _, h := range []common.Hash{block.Hash(), requested} {
-		bad, lastValid, validationErr := e.IsBadHeader(h)
-		require.True(t, bad, h)
-		require.Nil(t, lastValid)
-		require.Equal(t, "domain ahead of blocks", validationErr)
+	older := &types.Header{Number: *uint256.NewInt(4998)}
+	posParent := &types.Header{Number: *uint256.NewInt(4999), ParentHash: older.Hash()}
+	powParent := &types.Header{Number: *uint256.NewInt(4999), Difficulty: *uint256.NewInt(1)}
+	posHash := posParent.Hash()
+	for _, tc := range []struct {
+		name       string
+		parentHash common.Hash
+		checkpoint *types.Header
+		lookupErr  error
+		wantLatest *common.Hash
+	}{
+		{name: "proof of stake parent", parentHash: posHash, checkpoint: posParent, wantLatest: &posHash},
+		{name: "proof of work parent", parentHash: powParent.Hash(), checkpoint: powParent, wantLatest: new(common.Hash)},
+		{name: "older checkpoint", parentHash: posHash, checkpoint: older},
+		{name: "parent lookup failed", parentHash: posHash, checkpoint: posParent, lookupErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestBadHeadersDownloader(t)
+			e.logger = testlog.Logger(t, log.LvlCrit)
+			exec := &domainAheadExecStub{fcuStatus: execmodule.ExecutionStatusBadBlock, checkpoint: tc.checkpoint, headerErr: tc.lookupErr}
+			e.chainRW = chainreader.NewChainReaderEth1(nil, exec, 0)
+			block := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(5000), ParentHash: tc.parentHash}, nil)
+			requested := common.Hash{0x02}
+
+			err := e.execDownloadedBatch(t.Context(), block, requested)
+			if tc.lookupErr != nil {
+				require.ErrorIs(t, err, tc.lookupErr)
+			} else {
+				require.ErrorContains(t, err, "bad block when updating fork choice")
+			}
+			for _, hash := range []common.Hash{block.Hash(), requested} {
+				bad, latest, validationErr := e.IsBadHeader(hash)
+				require.True(t, bad, hash)
+				require.Equal(t, tc.wantLatest, latest, hash)
+				require.Equal(t, "domain ahead of blocks", validationErr)
+			}
+		})
 	}
 }
 

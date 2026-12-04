@@ -1232,14 +1232,15 @@ func (e *EngineServer) validateChain(ctx context.Context, block *types.Block, wi
 	return result.ValidationStatus, validationErr, result.LatestValidHash, nil
 }
 
-func (e *EngineServer) validatedPayloadStatus(ctx context.Context, block *types.Block, status execmodule.ExecutionStatus, validationErr *string, latestValidHash common.Hash) (*engine_types.PayloadStatus, error) {
+func (e *EngineServer) validatedPayloadStatus(ctx context.Context, block *types.Block, status execmodule.ExecutionStatus, validationErr *string, reportedHash common.Hash) (*engine_types.PayloadStatus, error) {
 	if status == execmodule.ExecutionStatusBadBlock {
-		return e.rejectBlock(ctx, block.Hash(), latestValidHash, common.Deref(validationErr))
+		latestValidHash, lookupErr := e.chainRW.LatestValidHash(ctx, reportedHash)
+		return e.recordBadBlock(block.Hash(), common.Deref(validationErr), latestValidHash, lookupErr)
 	}
 
 	resp := &engine_types.PayloadStatus{Status: convertGrpcStatusToEngineStatus(status)}
 	if resp.Status == engine_types.ValidStatus {
-		resp.LatestValidHash = &latestValidHash
+		resp.LatestValidHash = &reportedHash
 	}
 	if validationErr != nil {
 		resp.ValidationError = engine_types.NewStringifiedErrorFromString(*validationErr)
@@ -1256,11 +1257,6 @@ func (e *EngineServer) latestValidHashForBadPayload(ctx context.Context, hash, p
 		return latest, nil
 	}
 	return e.chainRW.KnownValidHash(ctx, parent)
-}
-
-func (e *EngineServer) rejectBlock(ctx context.Context, hash, ancestor common.Hash, reason string) (*engine_types.PayloadStatus, error) {
-	latestValidHash, lookupErr := e.chainRW.LatestValidHash(ctx, ancestor)
-	return e.recordBadBlock(hash, reason, latestValidHash, lookupErr)
 }
 
 func (e *EngineServer) recordBadBlock(hash common.Hash, reason string, latestValidHash *common.Hash, lookupErr error) (*engine_types.PayloadStatus, error) {
@@ -1394,13 +1390,8 @@ func (e *EngineServer) HandleForkChoice(
 		return &engine_types.PayloadStatus{Status: engine_types.SyncingStatus}, nil
 	}
 	if status == execmodule.ExecutionStatusBadBlock {
-		// The executor can return a recovery checkpoint. Its hash identifies the
-		// latest valid ancestor only when it matches the rejected block's parent.
-		var lastValid common.Hash
-		if result.LatestValidHash == header.ParentHash {
-			lastValid = header.ParentHash
-		}
-		return e.rejectBlock(ctx, headerHash, lastValid, result.ValidationError)
+		latestValidHash, lookupErr := e.chainRW.ForkChoiceLatestValidHash(ctx, header.ParentHash, result.LatestValidHash)
+		return e.recordBadBlock(headerHash, result.ValidationError, latestValidHash, lookupErr)
 	}
 	payloadStatus := &engine_types.PayloadStatus{
 		Status:          convertGrpcStatusToEngineStatus(status),
