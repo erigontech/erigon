@@ -113,14 +113,14 @@ func importChain(ctx context.Context, cliCtx *cli.Command) error {
 	// p2p has no disable flag; a one-shot import needs no peers.
 	nodeCfg.DisableSentry = true
 
-	ethCfg := node.NewEthConfigUrfave(ctx, cliCtx, nodeCfg, logger)
+	ethCfg, downloaderCfg := node.NewEthConfigUrfave(ctx, cliCtx, nodeCfg, logger)
 	// Skip the ~2s KZG warmup: Stop waits it out on exit, and kzg.Ctx()
 	// lazy-inits if a block actually needs the trusted setup.
 	ethCfg.WarmupKzgCtxOnInit = false
 	stack := makeConfigNode(ctx, nodeCfg, logger)
 	defer stack.Close()
 
-	ethereum, err := eth.New(ctx, stack, ethCfg, logger, tracer)
+	ethereum, err := eth.New(ctx, stack, ethCfg, downloaderCfg, logger, tracer)
 	if err != nil {
 		return err
 	}
