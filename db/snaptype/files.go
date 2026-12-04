@@ -418,21 +418,42 @@ func (f FileInfo) CompareTo(o FileInfo) int {
 	return strings.Compare(f.name, o.name)
 }
 
+// rawBlockRangeDigits is the padding FileNameV4 gives both endpoints.
+const rawBlockRangeDigits = 7
+
+// rangeDigits reports the width the from/to fields of a block file name
+// were padded to, or 0 when name spells no range. The width is the only
+// record of which scheme named the file: a sub-1000 range is non-aligned
+// too, so the endpoints alone cannot tell raw-block v4 from literal.
+func rangeDigits(name string) int {
+	parts := strings.Split(name, "-")
+	if len(parts) < 4 || len(parts[1]) != len(parts[2]) {
+		return 0
+	}
+	for _, p := range parts[1:3] {
+		if _, err := strconv.ParseUint(p, 10, 64); err != nil {
+			return 0
+		}
+	}
+	return len(parts[1])
+}
+
+// As names the same range and version under another type. The sibling has
+// to be spelled the way this file is, or the openers do not find it.
 func (f FileInfo) As(t Type) FileInfo {
 	if f.To < f.From {
 		panic(fmt.Errorf("file info To < From: %d < %d", f.To, f.From))
 	}
-	// Literal block coordinates whenever the range cannot be written as
-	// whole thousands: raw-block v4 endpoints and sub-1000 ranges both
-	// parse through ParseFileName's literal branch.
+	digits := rangeDigits(f.name)
+	v4 := digits == rawBlockRangeDigits
+	if digits == 0 {
+		v4 = namedAsV4(t.Enum(), f.From, f.To)
+	}
 	var name string
-	switch {
-	case f.IsRawBlock():
-		name = fmt.Sprintf("%s-%07d-%07d-%s%s", f.Version.String(), f.From, f.To, t, f.Ext)
-	case f.To-f.From < 1_000:
-		name = fmt.Sprintf("%s-%09d-%09d-%s%s", f.Version.String(), f.From, f.To, t, f.Ext)
-	default:
-		name = fmt.Sprintf("%s-%06d-%06d-%s%s", f.Version.String(), f.From/1_000, f.To/1_000, t, f.Ext)
+	if v4 {
+		name = FileNameV4(f.Version, f.From, f.To, t.Name()) + f.Ext
+	} else {
+		name = FileName(f.Version, f.From, f.To, t.Name()) + f.Ext
 	}
 	return FileInfo{
 		Version: f.Version,
