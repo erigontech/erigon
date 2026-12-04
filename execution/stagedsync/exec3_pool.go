@@ -18,6 +18,11 @@ const (
 	psRecheck
 )
 
+var (
+	probeNoSettle  = dbg.EnvBool("PROBE_NOSETTLE", false)
+	probeFlushDone = dbg.EnvBool("PROBE_FLUSHDONE", false)
+)
+
 const (
 	rerunAbort       = iota // the run recorded a read dependency
 	rerunInvalid            // the apply loop rejected a sent result
@@ -297,7 +302,7 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 
 func (pt *poolTask) settle(p *taskPool, result *exec.TxResult, target int) bool {
 	pt.result = result
-	if !pt.be.blockState.HasBAL {
+	if !pt.be.blockState.HasBAL && !probeNoSettle {
 		return pt.waitThen(target, psRecheck)
 	}
 	return pt.publish(p)

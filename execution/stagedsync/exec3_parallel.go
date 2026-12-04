@@ -1717,7 +1717,7 @@ func (be *blockExecutor) selfLoopFlush(version state.Version, result *exec.TxRes
 	}
 	// Flush as ESTIMATE (complete=false) so a downstream read observes the in-flight
 	// dependency and re-runs once this tx validates.
-	be.blockState.FlushWrites(result.TxOut, false)
+	be.blockState.FlushWrites(result.TxOut, probeFlushDone && !be.blockState.HasBAL)
 }
 
 // dropUnwritten drops the writes that an earlier run made and the run at version does not (see
