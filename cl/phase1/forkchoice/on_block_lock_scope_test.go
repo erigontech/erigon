@@ -19,6 +19,7 @@ package forkchoice
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -183,6 +185,91 @@ func TestValidForkchoiceUpdateClearsOptimisticExecutionHashes(t *testing.T) {
 	for _, hash := range []common.Hash{payload.BlockHash, payload.ParentHash} {
 		_, optimistic := store.optimisticPayloads.Load(hash)
 		require.False(t, optimistic, "execution hash %x", hash)
+	}
+}
+
+func selectOptimisticHead(t *testing.T, blockCount int) (*ForkChoiceStore, common.Hash, *cltypes.BeaconBlock) {
+	t.Helper()
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	store := newBlockTestStore(t, anchor)
+	store.engine = newReturningEngine(t, execution_client.PayloadStatusNotValidated, nil)
+	for _, block := range blocks[:blockCount] {
+		store.OnTick(slotStartTimeMs(store, block.Block.Slot))
+		require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
+	}
+	last := blocks[blockCount-1]
+	root, slot, err := store.GetHead(nil)
+	require.NoError(t, err)
+	require.Equal(t, mustRoot(t, last), root)
+	require.Equal(t, last.Block.Slot, slot)
+	require.True(t, store.IsRootOptimistic(root))
+	requireSyncedSelectedHead(t, store, root, slot)
+	return store, root, last.Block
+}
+
+func requireSyncedSelectedHead(t *testing.T, store *ForkChoiceStore, wantRoot common.Hash, wantSlot uint64) {
+	t.Helper()
+	root, slot, ok := store.syncedDataManager.SelectedHead()
+	require.Truef(t, ok, "SelectedHead() = (%s, %d, %t), want (%s, %d, true)", root, slot, ok, wantRoot, wantSlot)
+	require.Equal(t, wantRoot, root)
+	require.Equal(t, wantSlot, slot)
+}
+
+func TestValidHeadPayloadKeepsSyncedSelectedHead(t *testing.T) {
+	for _, depth := range []int{1, 2} {
+		t.Run(strconv.Itoa(depth), func(t *testing.T) {
+			store, root, block := selectOptimisticHead(t, depth)
+			store.OnHeadPayloadValidated(root, block.Body.ExecutionPayload.BlockHash)
+			requireSyncedSelectedHead(t, store, root, block.Slot)
+			status, ok := store.GetRecentExecutionPayloadStatusByRoot(root)
+			require.True(t, ok)
+			require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+			require.False(t, store.IsRootOptimistic(root))
+		})
+	}
+}
+
+func TestInvalidatedHeadPayloadClearsSyncedSelectedHead(t *testing.T) {
+	for _, depth := range []int{1, 2} {
+		t.Run(strconv.Itoa(depth), func(t *testing.T) {
+			store, root, block := selectOptimisticHead(t, depth)
+			store.MarkPayloadInvalid(root, block.Body.ExecutionPayload.BlockHash)
+			selected, slot, ok := store.syncedDataManager.SelectedHead()
+			require.Falsef(t, ok, "SelectedHead() = (%s, %d, %t)", selected, slot, ok)
+			status, known := store.GetRecentExecutionPayloadStatusByRoot(root)
+			require.True(t, known)
+			require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
+		})
+	}
+}
+
+func TestGetHeadRecomputesAndRepublishesAfterPayloadStatusChange(t *testing.T) {
+	for _, depth := range []int{1, 2} {
+		t.Run(strconv.Itoa(depth), func(t *testing.T) {
+			store, root, block := selectOptimisticHead(t, depth)
+			require.Equal(t, root, store.headHash)
+			require.NotNil(t, store.selectedHead.Load())
+			requireRecomputedHead := func(wantRoot common.Hash, wantSlot uint64) {
+				t.Helper()
+				require.Zero(t, store.headHash)
+				require.Nil(t, store.selectedHead.Load())
+				store.syncedDataManager.ClearSelectedHead()
+
+				head, slot, err := store.GetHead(nil)
+				require.NoError(t, err)
+				require.Equal(t, wantRoot, head)
+				require.Equal(t, wantSlot, slot)
+				requireSyncedSelectedHead(t, store, head, slot)
+			}
+			hash := block.Body.ExecutionPayload.BlockHash
+			store.OnHeadPayloadValidated(root, hash)
+			requireRecomputedHead(root, block.Slot)
+
+			parent, ok := store.GetHeader(block.ParentRoot)
+			require.True(t, ok)
+			store.MarkPayloadInvalid(root, hash)
+			requireRecomputedHead(block.ParentRoot, parent.Slot)
+		})
 	}
 }
 

@@ -1519,7 +1519,11 @@ func (f *ForkChoiceStore) markPayloadStatus(
 	if !known || current != effective {
 		f.invalidateCachedHead()
 		// The decision can rule out the published variant; get_head publishes again.
-		f.clearSelectedHead()
+		if effective == execution_client.PayloadStatusInvalidated {
+			f.clearSelectedHead()
+		} else {
+			f.selectedHead.Store(nil)
+		}
 	}
 	return effective
 }
