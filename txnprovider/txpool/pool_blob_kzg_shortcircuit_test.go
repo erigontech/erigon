@@ -385,23 +385,39 @@ func TestDeferredBlobProofFailureSkipsSenderPenalty(t *testing.T) {
 }
 
 func TestSkippedSenderPenaltyDoesNotMakeLaterBlobEligible(t *testing.T) {
-	ctx := t.Context()
-	pool, sender, highest := blobPoolWithSenderOverAccountSlots(t)
-	first, skipped, last := makeBlobSlot(1, true), makeBlobSlot(2, false), makeBlobSlot(3, true)
-	otherSender := common.Address{1}
-	var firstPeer, secondPeer TxnSlots
-	firstPeer.Append(&first, otherSender[:], false)
-	firstPeer.Append(&skipped, sender[:], false)
-	secondPeer.Append(&last, sender[:], false)
-	pool.AddRemoteTxns(ctx, firstPeer, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
-	pool.AddRemoteTxns(ctx, secondPeer, gointerfaces.ConvertHashToH512([64]byte{2}), nil)
+	for _, tc := range []struct {
+		name            string
+		deferFirstProof bool
+	}{
+		{"first proof fails during initial preparation", false},
+		{"first proof fails on retry", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			pool, sender, highest := blobPoolWithSenderOverAccountSlots(t)
+			first, skipped, last := makeBlobSlot(1, true), makeBlobSlot(2, false), makeBlobSlot(3, true)
+			if tc.deferFirstProof {
+				raiseGasLimitAtAdmission(pool, first.GetGas())
+			}
 
-	reasons, err := pool.processRemoteBatch(ctx)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{
-		txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.Spammer,
-	}, reasons)
-	require.NotContains(t, pool.byHash, string(highest.IDHash[:]), "only the last input charges the sender penalty")
+			// A skipped input frees no sender slots. The sender limit must still
+			// take precedence over the other peer's bad proof.
+			otherSender := common.Address{1}
+			var firstPeer, secondPeer TxnSlots
+			firstPeer.Append(&first, otherSender[:], false)
+			firstPeer.Append(&skipped, sender[:], false)
+			secondPeer.Append(&last, sender[:], false)
+			pool.AddRemoteTxns(ctx, firstPeer, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
+			pool.AddRemoteTxns(ctx, secondPeer, gointerfaces.ConvertHashToH512([64]byte{2}), nil)
+
+			reasons, err := pool.processRemoteBatch(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, []txpoolcfg.DiscardReason{
+				txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.Spammer,
+			}, reasons)
+			assert.NotContains(t, pool.byHash, string(highest.IDHash[:]), "only the last input charges the sender penalty")
+		})
+	}
 }
 
 func TestSenderPenaltiesFreeBlobSlotsForLaterInput(t *testing.T) {
