@@ -58,6 +58,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/downloader"
+	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/kvcache"
@@ -269,6 +270,7 @@ func New(
 	ctx context.Context,
 	stack *node.Node,
 	config *ethconfig.Config,
+	downloaderCfg *downloadercfg.Cfg,
 	logger log.Logger,
 	tracer *tracers.Tracer,
 	opts ...NewOption,
@@ -408,7 +410,7 @@ func New(
 	// are registered inside storage.Provider.Initialize (see BuildStorage
 	// call further below), not in backend.go.
 	backend.components = nodebuilder.New()
-	if err := backend.components.BuildDownloader(ctx, config.Downloader, config.Snapshot, config.Dirs, logger, stack.Config().DebugMux); err != nil {
+	if err := backend.components.BuildDownloader(ctx, downloaderCfg, config.Snapshot, config.Dirs, logger, stack.Config().DebugMux); err != nil {
 		return nil, err
 	}
 	backend.downloaderClient = backend.components.Downloader.Client
@@ -1537,10 +1539,6 @@ func (s *Ethereum) Stop() error {
 
 	if s.execModule != nil {
 		s.execModule.Close()
-	}
-
-	if s.config.Downloader != nil {
-		_ = s.config.Downloader.CloseTorrentLogFile()
 	}
 
 	return nil

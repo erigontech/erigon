@@ -1095,7 +1095,7 @@ func TestExecutionPayloadSourceAtGloasGenesis(t *testing.T) {
 
 			require.Equal(t, genesisHash, source.head)
 			require.Equal(t, gloasPayloadPathEmpty, source.gloasPath)
-			withdrawalsState, err := withdrawalsStateForExecutionPayloadSource(baseState, source)
+			withdrawalsState, err := parentPayloadAppliedState(baseState, source)
 			require.NoError(t, err)
 			require.Nil(t, withdrawalsState, "an EMPTY genesis parent must keep the cached withdrawals")
 		})
