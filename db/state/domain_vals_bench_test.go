@@ -21,6 +21,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -67,11 +68,13 @@ func BenchmarkDomainVals(b *testing.B) {
 		require.NoError(b, err)
 		return info.PageOps.Cow + info.PageOps.Newly
 	}
-	written := func() (n uint64) { // bytes this process sent to disk, Linux only
-		io, _ := os.ReadFile("/proc/self/io")
+	written := func() uint64 { // bytes this process sent to disk
+		io, err := os.ReadFile("/proc/self/io")
+		require.NoError(b, err)
 		_, after, _ := strings.Cut(string(io), "\nwrite_bytes: ")
 		line, _, _ := strings.Cut(after, "\n")
-		n, _ = strconv.ParseUint(line, 10, 64)
+		n, err := strconv.ParseUint(line, 10, 64)
+		require.NoError(b, err)
 		return n
 	}
 	var flushTook, pruneTook time.Duration
@@ -116,11 +119,16 @@ func BenchmarkDomainVals(b *testing.B) {
 	}
 	b.Run("write+prune", func(b *testing.B) {
 		flushed, pruned, flushTook, pruneTook = 0, 0, 0, 0
-		wrote := written()
+		var wrote uint64
+		if runtime.GOOS == "linux" {
+			wrote = written()
+		}
 		for range b.N {
 			iterate()
 		}
-		b.ReportMetric(float64(written()-wrote)/1e6/float64(b.N), "disk-MB/op")
+		if runtime.GOOS == "linux" {
+			b.ReportMetric(float64(written()-wrote)/1e6/float64(b.N), "disk-MB/op")
+		}
 		b.ReportMetric(float64(flushed)/float64(b.N), "flush-pages/op")
 		b.ReportMetric(float64(flushTook.Milliseconds())/float64(b.N), "flush-ms/op")
 		b.ReportMetric(float64(pruned)/float64(b.N), "prune-pages/op")
