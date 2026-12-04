@@ -2045,10 +2045,6 @@ func (at *AggregatorRoTx) findMergeRange(maxEndTxNum, stepSize, stepsInFrozenFil
 	return r
 }
 
-// captureUnpairedIndex reads, under dirtyFilesLock, whether an exact-range inverted-index
-// file for [from,to) is registered with an open accessor. Only the path and open-state are
-// captured; no FilesItem pointer is retained, so a concurrent reload may mutate or retire
-// the item without racing this read.
 func (a *Aggregator) captureUnpairedIndex(d kv.Domain, from, to uint64) unpairedIndexFile {
 	a.dirtyFilesLock.Lock()
 	defer a.dirtyFilesLock.Unlock()
@@ -2056,7 +2052,7 @@ func (a *Aggregator) captureUnpairedIndex(d kv.Domain, from, to uint64) unpaired
 	if item == nil || item.decompressor == nil {
 		return unpairedIndexFile{}
 	}
-	return unpairedIndexFile{efPath: item.decompressor.FilePath(), accessorOpen: item.index != nil, lock: &a.dirtyFilesLock}
+	return unpairedIndexFile{efPath: item.decompressor.FilePath(), accessorOpen: item.index != nil}
 }
 
 func (at *AggregatorRoTx) mergeFiles(ctx context.Context, files *visibleFilesForMerge, r *Ranges) (mf *MergeResult, err error) {
@@ -2106,9 +2102,6 @@ func (at *AggregatorRoTx) mergeFiles(ctx context.Context, files *visibleFilesFor
 			accStorageMerged.Add(1)
 		}
 
-		// A history-only merge may pair with an existing exact-range index; capture its
-		// path and accessor-open state under dirtyFilesLock now, before the worker does
-		// any disk I/O, because a concurrent reload fills these fields in openDirtyFiles.
 		hr := r.domain[id].history
 		unpaired := unpairedIndexFile{}
 		if hr.history.needMerge && !hr.index.needMerge {

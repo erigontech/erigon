@@ -1407,7 +1407,7 @@ func TestHistoryOnlyMergeKeepsIndexOnError(t *testing.T) {
 	source.Close()
 
 	require.FileExists(t, efPath, "a failed merge must not delete the pre-existing .ef")
-	require.NoFileExists(t, efiPath, "the accessor this merge built is rolled back")
+	require.FileExists(t, efiPath, "the completed accessor remains available to reload and retry")
 }
 
 func TestHistoryOnlyMergeKeepsIndexOnDomainError(t *testing.T) {
