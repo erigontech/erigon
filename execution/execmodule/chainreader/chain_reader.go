@@ -234,6 +234,14 @@ func (c ChainReaderWriterEth1) IsKnownValid(ctx context.Context, hash common.Has
 	return canonical || c.IsValidated(hash), nil
 }
 
+func (c ChainReaderWriterEth1) KnownValidHash(ctx context.Context, hash common.Hash) (*common.Hash, error) {
+	valid, err := c.IsKnownValid(ctx, hash)
+	if err != nil || !valid {
+		return nil, err
+	}
+	return c.LatestValidHash(ctx, hash)
+}
+
 // LatestValidHash encodes a confirmed valid ancestor for the Engine API.
 // It returns nil (Engine API null) for a zero input hash or a missing header. For proof of work,
 // it returns a non-nil pointer to the zero hash. For proof of stake, it returns the ancestor's hash.
@@ -282,6 +290,10 @@ func (c ChainReaderWriterEth1) StartSendersRecovery(ctx context.Context, blockHa
 
 func (c ChainReaderWriterEth1) InsertBlock(ctx context.Context, block *types.Block) error {
 	return c.InsertBlocks(ctx, []*types.Block{block})
+}
+
+func (c ChainReaderWriterEth1) PurgeBadBlock(ctx context.Context, hash common.Hash, number uint64) error {
+	return c.executionModule.PurgeBadBlock(ctx, hash, number)
 }
 
 func (c ChainReaderWriterEth1) ValidateChain(ctx context.Context, block *types.Block) (execmodule.ExecutionStatus, *string, common.Hash, error) {
