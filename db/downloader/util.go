@@ -189,7 +189,14 @@ func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *A
 		return torrentFiles.CreateWithMetaInfo(info, nil)
 	}
 
-	info, pieceLayers, err := buildHybridInfo(fPath, fName, downloadercfg.DefaultPieceSize)
+	fi, err := os.Stat(fPath)
+	if err != nil {
+		return false, err
+	}
+	info := &metainfo.Info{PieceLength: downloadercfg.DefaultPieceSize, Name: fName, Length: fi.Size()}
+	pieceLayers, err := info.GenerateHybrid(func(metainfo.FileInfo) (io.ReadCloser, error) {
+		return os.Open(fPath)
+	})
 	if err != nil {
 		return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
 	}
