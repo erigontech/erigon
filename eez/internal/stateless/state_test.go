@@ -239,7 +239,8 @@ func writeSlot(t *testing.T, ws *witnessState, slot common.Hash, value uint64) {
 // TestPendingRootCollapsesOntoAnExtensionChild: a slot one prefix writes and
 // a later one clears leaves the parent's root. The write splits the extension
 // above a branch the witness holds by hash; clearing it collapses onto that
-// branch, which only the witness shows to be one.
+// branch, which the witness shows to be one, on a prefix's trie as on the
+// witness's own.
 func TestPendingRootCollapsesOntoAnExtensionChild(t *testing.T) {
 	var a, b, x common.Hash
 	for i := 1; i < 256 && a == (common.Hash{}); i++ {
@@ -282,12 +283,12 @@ func TestPendingRootCollapsesOntoAnExtensionChild(t *testing.T) {
 
 	live, err := newWitnessState(nodes, nil, pre)
 	require.NoError(t, err)
-	writeSlot(t, live, x, 5)
-	_, err = live.apply(live.t, live.t)
-	require.NoError(t, err)
-	writeSlot(t, live, x, 0)
-	_, err = live.apply(live.t, live.t)
-	require.ErrorIs(t, err, ErrIncompleteWitness)
+	for _, v := range []uint64{5, 0} {
+		writeSlot(t, live, x, v)
+		root, err = live.apply(live.writes, live.t)
+		require.NoError(t, err)
+	}
+	require.Equal(t, pre, root)
 }
 
 // TestPendingRootMatchesTheWitness: each prefix's root, put on the previous
