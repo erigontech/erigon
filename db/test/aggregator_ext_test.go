@@ -330,6 +330,12 @@ func TestAggregatorV3_Merge(t *testing.T) {
 		commKey2 = []byte("otherCommKey")
 	)
 
+	// One account, two versions in distinct steps: after pruning only the merged
+	// history file and its inverted index can serve the older version.
+	probeKey := make([]byte, length.Addr)
+	copy(probeKey, "probe-account")
+	probeOlder := accounts.SerialiseV3(&accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash})
+
 	// keys are encodings of numbers 1..31
 	// each key changes value on every txNum which is multiple of the key
 	var maxWrite, otherMaxWrite uint64
@@ -356,6 +362,12 @@ func TestAggregatorV3_Merge(t *testing.T) {
 
 		err = domains.DomainPut(kv.StorageDomain, rwTx, composite(addr, loc), []byte{addr[0], loc[0]}, txNum, nil)
 		require.NoError(t, err)
+
+		if txNum == 1 || txNum == stepSize+1 {
+			probe := accounts.Account{Nonce: txNum, CodeHash: accounts.EmptyCodeHash}
+			err = domains.DomainPut(kv.AccountsDomain, rwTx, probeKey, accounts.SerialiseV3(&probe), txNum, nil)
+			require.NoError(t, err)
+		}
 
 		var v [8]byte
 		binary.BigEndian.PutUint64(v[:], txNum)
@@ -430,7 +442,7 @@ func TestAggregatorV3_Merge(t *testing.T) {
 		historyPath, indexPath := "history/"+item+".v", "idx/"+item+".ef"
 		require.Contains(t, retiredAt, historyPath)
 		require.Contains(t, retiredAt, indexPath)
-		require.LessOrEqual(t, retiredAt[historyPath], retiredAt[indexPath], item)
+		require.Equal(t, retiredAt[historyPath], retiredAt[indexPath], item)
 	}
 
 	{ // prune
@@ -463,6 +475,11 @@ func TestAggregatorV3_Merge(t *testing.T) {
 	v, _, err = roTx.GetLatest(kv.CommitmentDomain, commKey2, kv.GetLatestOptions{})
 	require.NoError(t, err)
 	require.Equal(t, otherMaxWrite, binary.BigEndian.Uint64(v))
+
+	probeVal, ok, err := roTx.HistorySeek(kv.AccountsDomain, probeKey, stepSize)
+	require.NoError(t, err)
+	require.True(t, ok, "older probe account version")
+	require.Equal(t, probeOlder, probeVal)
 }
 
 func TestAggregatorV3_PruneSmallBatches(t *testing.T) {

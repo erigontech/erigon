@@ -1210,6 +1210,7 @@ func TestHistoryIndexMergeRetiresCoveredIndexInputs(t *testing.T) {
 			source.Close()
 
 			agg.integrateMergedDirtyFiles(merged)
+			require.NoError(t, agg.RemoveOverlapsAfterMerge())
 
 			accounts := agg.d[kv.AccountsDomain]
 			if tc.joined {
