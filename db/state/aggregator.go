@@ -2045,16 +2045,6 @@ func (at *AggregatorRoTx) findMergeRange(maxEndTxNum, stepSize, stepsInFrozenFil
 	return r
 }
 
-func (a *Aggregator) captureUnpairedIndex(d kv.Domain, from, to uint64) unpairedIndexFile {
-	a.dirtyFilesLock.Lock()
-	defer a.dirtyFilesLock.Unlock()
-	item, _ := a.d[d].History.InvertedIndex.dirtyFiles.Get(newFilesItem(from, to))
-	if item == nil || item.decompressor == nil {
-		return unpairedIndexFile{}
-	}
-	return unpairedIndexFile{efPath: item.decompressor.FilePath(), accessorOpen: item.index != nil}
-}
-
 func (at *AggregatorRoTx) mergeFiles(ctx context.Context, files *visibleFilesForMerge, r *Ranges) (mf *MergeResult, err error) {
 	mf = &MergeResult{}
 	g, ctx := errgroup.WithContext(ctx)
@@ -2102,12 +2092,6 @@ func (at *AggregatorRoTx) mergeFiles(ctx context.Context, files *visibleFilesFor
 			accStorageMerged.Add(1)
 		}
 
-		hr := r.domain[id].history
-		unpaired := unpairedIndexFile{}
-		if hr.history.needMerge && !hr.index.needMerge {
-			unpaired = at.a.captureUnpairedIndex(kid, hr.history.from, hr.history.to)
-		}
-
 		g.Go(func() (err error) {
 			var vt valueTransformer
 			if needCommitmentTransform && kid == kv.CommitmentDomain {
@@ -2121,7 +2105,7 @@ func (at *AggregatorRoTx) mergeFiles(ctx context.Context, files *visibleFilesFor
 				}
 			}
 
-			mf.d[id], mf.dIdx[id], mf.dHist[id], err = at.d[id].mergeFiles(ctx, files.d[id], files.dIdx[id], files.dHist[id], r.domain[id], unpaired, vt, seqReadahead, at.a.backgroundProgress)
+			mf.d[id], mf.dIdx[id], mf.dHist[id], err = at.d[id].mergeFiles(ctx, files.d[id], files.dIdx[id], files.dHist[id], r.domain[id], vt, seqReadahead, at.a.backgroundProgress)
 			if needCommitmentTransform {
 				if kid == kv.AccountsDomain || kid == kv.StorageDomain {
 					accStorageMerged.Done()

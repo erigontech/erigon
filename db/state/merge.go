@@ -255,12 +255,6 @@ func NewHistoryRanges(history MergeRange, index MergeRange) HistoryRanges {
 	return HistoryRanges{history: history, index: index}
 }
 
-// unpairedIndexFile captures the exact-range index under dirtyFilesLock.
-type unpairedIndexFile struct {
-	efPath       string
-	accessorOpen bool
-}
-
 func (r HistoryRanges) String(aggStep uint64) string {
 	var str strings.Builder
 	if r.history.needMerge {
@@ -400,7 +394,7 @@ type valueTransformer func(val []byte, startTxNum, endTxNum uint64) ([]byte, err
 
 const DomainMinStepsToCompress = 16
 
-func (dt *DomainRoTx) mergeFiles(ctx context.Context, domainFiles, indexFiles, historyFiles []*FilesItem, r DomainRanges, unpaired unpairedIndexFile, vt valueTransformer, seqReadahead bool, ps *background.ProgressSet) (_, _, _ *FilesItem, err error) {
+func (dt *DomainRoTx) mergeFiles(ctx context.Context, domainFiles, indexFiles, historyFiles []*FilesItem, r DomainRanges, vt valueTransformer, seqReadahead bool, ps *background.ProgressSet) (_, _, _ *FilesItem, err error) {
 	if !r.any() {
 		return nil, nil, nil, nil
 	}
@@ -417,14 +411,10 @@ func (dt *DomainRoTx) mergeFiles(ctx context.Context, domainFiles, indexFiles, h
 	defer func() {
 		if closeFiles {
 			historyIn.closeFilesAndRemove()
-			if r.history.index.needMerge {
-				indexIn.closeFilesAndRemove()
-			} else {
-				indexIn.closeFiles()
-			}
+			indexIn.closeFilesAndRemove()
 		}
 	}()
-	if indexIn, historyIn, err = dt.ht.mergeFiles(ctx, indexFiles, historyFiles, &r.history, unpaired, ps); err != nil {
+	if indexIn, historyIn, err = dt.ht.mergeFiles(ctx, indexFiles, historyFiles, r.history, ps); err != nil {
 		return nil, nil, nil, err
 	}
 
@@ -788,43 +778,23 @@ func (iit *InvertedIndexRoTx) mergeFiles(ctx context.Context, files []*FilesItem
 	return outItem, nil
 }
 
-func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles []*FilesItem, r *HistoryRanges, unpaired unpairedIndexFile, ps *background.ProgressSet) (*FilesItem, *FilesItem, error) {
+func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles []*FilesItem, r HistoryRanges, ps *background.ProgressSet) (*FilesItem, *FilesItem, error) {
 	if !r.any() {
 		return nil, nil, nil
 	}
+	if r.history.needMerge && !r.index.needMerge {
+		r.index = r.history
+	}
 	var indexIn, historyIn *FilesItem
-	var accessorIndex *seg.Decompressor
-	accessorBaseTxNum := r.history.from
 	var comp *seg.Compressor
 	var datPath, idxPath string
-	var err error
 	if r.history.needMerge {
 		fromStep, toStep := kv.Step(r.history.from/ht.stepSize), kv.Step(r.history.to/ht.stepSize)
-		if !r.index.needMerge {
-			// Only a registered index with its accessor open can pair with the merged history:
-			// an interrupted merge may leave the exact-range .ef without its .efi, and
-			// SkipCoveredAccessors keeps it that way while smaller inputs still cover the range.
-			// unpaired was captured under dirtyFilesLock before the worker started; the .ef is
-			// opened privately here so the live index reader and any reload keep their mapping.
-			switch {
-			case unpaired.efPath == "":
-				r.index = r.history
-			case unpaired.accessorOpen:
-				if accessorIndex, err = seg.NewDecompressor(unpaired.efPath); err != nil {
-					return nil, nil, err
-				}
-				defer accessorIndex.Close()
-			default:
-				if indexIn, err = ht.completeIndexPair(ctx, unpaired.efPath, r.history.from, r.history.to, ps); err != nil {
-					return nil, nil, err
-				}
-				accessorIndex = indexIn.decompressor
-			}
-		}
 		datPath = ht.h.vNewFilePath(fromStep, toStep)
 		idxPath = ht.h.vAccessorNewFilePath(fromStep, toStep)
 		historyIn = newFilesItem(r.history.from, r.history.to)
 	}
+	var err error
 	closeFiles := true
 	defer func() {
 		if !closeFiles || !r.history.needMerge {
@@ -853,8 +823,6 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 		if indexIn, err = ht.iit.mergeFiles(ctx, indexFiles, r.index.from, r.index.to, ps); err != nil {
 			return nil, nil, err
 		}
-		accessorIndex = indexIn.decompressor
-		accessorBaseTxNum = indexIn.startTxNum
 	}
 	if r.history.needMerge {
 		if comp, err = seg.NewCompressor(ctx, "merge hist "+ht.h.FilenameBase, datPath, ht.h.dirs.Tmp, ht.h.CompressorCfg, log.LvlTrace, ht.h.logger); err != nil {
@@ -977,7 +945,7 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 		}
 		ps.Delete(p)
 
-		if err := ht.h.buildVI(ctx, idxPath, historyIn.decompressor, accessorIndex, accessorBaseTxNum, ps); err != nil {
+		if err := ht.h.buildVI(ctx, idxPath, historyIn.decompressor, indexIn.decompressor, indexIn.startTxNum, ps); err != nil {
 			return nil, nil, err
 		}
 
@@ -988,26 +956,6 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 
 	closeFiles = false
 	return indexIn, historyIn, nil
-}
-
-// completeIndexPair leaves the completed accessor available to a concurrent reload or retry.
-func (ht *HistoryRoTx) completeIndexPair(ctx context.Context, efPath string, from, to uint64, ps *background.ProgressSet) (*FilesItem, error) {
-	ii := ht.h.InvertedIndex
-	out := newFilesItem(from, to)
-	var err error
-	if out.decompressor, err = seg.NewDecompressor(efPath); err != nil {
-		return nil, err
-	}
-	accessorPath := ii.efAccessorNewFilePath(out.StepRange(ht.stepSize))
-	if err = ii.buildMapAccessorAt(ctx, accessorPath, out.decompressor, ps); err != nil {
-		out.closeFiles()
-		return nil, fmt.Errorf("build %s accessor: %w", ii.FilenameBase, err)
-	}
-	if out.index, err = ii.openHashMapAccessor(accessorPath); err != nil {
-		out.closeFiles()
-		return nil, err
-	}
-	return out, nil
 }
 
 func (d *Domain) integrateMergedDirtyFiles(valuesIn, indexIn, historyIn *FilesItem) retiredFiles {
