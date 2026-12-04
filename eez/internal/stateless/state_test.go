@@ -100,7 +100,7 @@ func TestDeleteNeedsSibling(t *testing.T) {
 			ws, err := newWitnessState(tc.nodes, nil, tr.Hash())
 			require.NoError(t, err)
 			require.NoError(t, ws.DeleteAccount(accounts.InternAddress(alice), nil))
-			root, err := ws.apply(ws.t)
+			root, err := ws.apply(ws.t, ws.t)
 			require.ErrorIs(t, err, tc.err)
 			if tc.err == nil {
 				require.Equal(t, want, root)
@@ -133,7 +133,7 @@ func TestDeleteNeedsSibling(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, ws.UpdateAccountData(addr, nil, acc))
 			require.NoError(t, ws.WriteAccountStorage(addr, 0, accounts.InternKey(slot1), *uint256.NewInt(1), uint256.Int{}))
-			root, err := ws.apply(ws.t)
+			root, err := ws.apply(ws.t, ws.t)
 			require.ErrorIs(t, err, tc.err)
 			if tc.err == nil {
 				require.Equal(t, want, root)
@@ -161,7 +161,7 @@ func TestCreationClearsStorage(t *testing.T) {
 	}
 	want := trie.New(common.Hash{})
 	want.UpdateAccount(aliceHash[:], eoa())
-	root, err := ws.apply(ws.t)
+	root, err := ws.apply(ws.t, ws.t)
 	require.NoError(t, err)
 	require.Equal(t, want.Hash(), root)
 }
@@ -184,7 +184,7 @@ func TestDeletionClearsStorage(t *testing.T) {
 	require.True(t, v.IsZero())
 	want := trie.New(common.Hash{})
 	want.UpdateAccount(aliceHash[:], &funded)
-	root, err := ws.apply(ws.t)
+	root, err := ws.apply(ws.t, ws.t)
 	require.NoError(t, err)
 	require.Equal(t, want.Hash(), root)
 }
@@ -205,11 +205,11 @@ func writeSlot(t *testing.T, ws *witnessState, slot common.Hash, value uint64) {
 	require.NoError(t, ws.WriteAccountStorage(addr, 0, accounts.InternKey(slot), uint256.Int{}, *uint256.NewInt(value)))
 }
 
-// TestPendingRootStartsFromTheWitness: a slot one prefix writes and a later
-// one clears leaves the parent's root. Clearing it on the first prefix's trie
-// needs a node the witness holds by hash only, so pendingRoot starts again
-// from the witness.
-func TestPendingRootStartsFromTheWitness(t *testing.T) {
+// TestPendingRootCollapsesOntoAnExtensionChild: a slot one prefix writes and
+// a later one clears leaves the parent's root. The write splits the extension
+// above a branch the witness holds by hash; clearing it collapses onto that
+// branch, which only the witness shows to be one.
+func TestPendingRootCollapsesOntoAnExtensionChild(t *testing.T) {
 	var a, b, x common.Hash
 	for i := 1; i < 256 && a == (common.Hash{}); i++ {
 		for j := i + 1; j < 256; j++ {
@@ -239,21 +239,23 @@ func TestPendingRootStartsFromTheWitness(t *testing.T) {
 	set, err := ws.pendingRoot()
 	require.NoError(t, err)
 	require.NotEqual(t, pre, set)
+	prefix := ws.prefix
 	writeSlot(t, ws, x, 0)
 	cleared, err := ws.pendingRoot()
 	require.NoError(t, err)
 	require.Equal(t, pre, cleared)
-	root, err := ws.apply(ws.t)
+	require.Same(t, prefix, ws.prefix)
+	root, err := ws.apply(ws.t, ws.t)
 	require.NoError(t, err)
 	require.Equal(t, pre, root)
 
 	live, err := newWitnessState(nodes, nil, pre)
 	require.NoError(t, err)
 	writeSlot(t, live, x, 5)
-	_, err = live.apply(live.t)
+	_, err = live.apply(live.t, live.t)
 	require.NoError(t, err)
 	writeSlot(t, live, x, 0)
-	_, err = live.apply(live.t)
+	_, err = live.apply(live.t, live.t)
 	require.ErrorIs(t, err, ErrIncompleteWitness)
 }
 
@@ -354,7 +356,7 @@ func TestPendingRootMatchesTheWitness(t *testing.T) {
 			for _, write := range writes {
 				require.NoError(t, write(fresh))
 			}
-			want, wantErr := fresh.apply(fresh.t)
+			want, wantErr := fresh.apply(fresh.t, fresh.t)
 			require.Equal(t, wantErr != nil, gotErr != nil, "seed %d prefix %d: %v, %v", seed, prefix, gotErr, wantErr)
 			if wantErr != nil {
 				require.True(t, errors.Is(gotErr, ErrIncompleteWitness) && errors.Is(wantErr, ErrIncompleteWitness), "seed %d prefix %d: %v, %v", seed, prefix, gotErr, wantErr)
@@ -399,7 +401,7 @@ func TestApplyInsertsBeforeDeleting(t *testing.T) {
 		require.NoError(t, err)
 		writeSlot(t, ws, b, 0)
 		writeSlot(t, ws, c, 7)
-		_, err = ws.apply(ws.t)
+		_, err = ws.apply(ws.t, ws.t)
 		require.NoError(t, err)
 	}
 }

@@ -233,36 +233,31 @@ func (s *witnessState) CreateContract(address accounts.Address) error {
 func (s *witnessState) buffers() [2]*writes { return [2]*writes{s.writes, s.since} }
 
 // pendingRoot returns the root the buffered writes give the witness's state,
-// leaving t as it is. It puts the writes since the previous call on that
-// call's trie, and starts again from the witness if they miss a node there: a
-// key inserted and deleted again can leave a branch whose remaining child is
-// known by hash only, where the witness has the node that branch replaced.
-func (s *witnessState) pendingRoot() (root common.Hash, err error) {
-	since := s.since
+// leaving t as it is: it puts the writes since the previous call on that
+// call's trie.
+func (s *witnessState) pendingRoot() (common.Hash, error) {
+	w := s.since
 	s.since = newWrites()
-	defer func() {
-		if err != nil {
-			// A failed apply leaves its trie part way.
-			s.prefix = nil
-		}
-	}()
-	if s.prefix != nil {
-		if root, err = since.apply(s.prefix); !errors.Is(err, ErrIncompleteWitness) {
-			return root, err
-		}
+	if s.prefix == nil {
+		// The copy keeps the node hashes t caches: it rehashes only the paths
+		// the writes change.
+		s.t.Hash()
+		s.prefix, w = s.t.Copy(), s.writes
 	}
-	// The copy keeps the node hashes t caches: it rehashes only the paths the
-	// writes change.
-	s.t.Hash()
-	s.prefix = s.t.Copy()
-	return s.apply(s.prefix)
+	root, err := w.apply(s.prefix, s.t)
+	if err != nil {
+		// A failed apply leaves its trie part way.
+		s.prefix = nil
+	}
+	return root, err
 }
 
-// apply puts the writes on t and returns its root, leaving w as it is. A
-// created or deleted account loses the storage t holds for it. Deletions come
-// after every insertion: one that collapses a branch needs its remaining
-// child, which an insertion into the same branch may spare.
-func (w *writes) apply(t *trie.Trie) (common.Hash, error) {
+// apply puts the writes on t, a copy of witness or witness itself, and
+// returns its root, leaving w as it is. A created or deleted account loses
+// the storage t holds for it. Deletions come after every insertion: one that
+// collapses a branch needs its remaining child, which an insertion into the
+// same branch may spare.
+func (w *writes) apply(t, witness *trie.Trie) (common.Hash, error) {
 	for _, set := range [2]map[common.Address]struct{}{w.created, w.deleted} {
 		for addr := range set {
 			addrHash := crypto.Keccak256Hash(addr[:])
@@ -292,7 +287,7 @@ func (w *writes) apply(t *trie.Trie) (common.Hash, error) {
 		}
 		for k, v := range slots {
 			if v.IsZero() {
-				if err := deleteKey(t, dbutils.GenerateCompositeTrieKey(addrHash, crypto.Keccak256Hash(k[:])), true); err != nil {
+				if err := deleteKey(t, witness, dbutils.GenerateCompositeTrieKey(addrHash, crypto.Keccak256Hash(k[:])), true); err != nil {
 					return common.Hash{}, err
 				}
 			}
@@ -309,7 +304,7 @@ func (w *writes) apply(t *trie.Trie) (common.Hash, error) {
 	for addr, acc := range w.accounts {
 		if acc == nil {
 			addrHash := crypto.Keccak256Hash(addr[:])
-			if err := deleteKey(t, addrHash[:], false); err != nil {
+			if err := deleteKey(t, witness, addrHash[:], false); err != nil {
 				return common.Hash{}, err
 			}
 		}
@@ -329,7 +324,7 @@ func withRoot(acc *accounts.Account, root common.Hash) *accounts.Account {
 // t. Deleting can reduce a branch to its one remaining child, and the
 // canonical result depends on that child's node kind: a witness holding the
 // child by hash alone cannot give it.
-func deleteKey(t *trie.Trie, key []byte, storage bool) error {
+func deleteKey(t, witness *trie.Trie, key []byte, storage bool) error {
 	var present bool
 	if storage {
 		v, ok := t.Get(key)
@@ -347,7 +342,7 @@ func deleteKey(t *trie.Trie, key []byte, storage bool) error {
 	if !present {
 		return nil
 	}
-	if collapsesOntoHash(t, key, storage) {
+	if collapsesOntoHash(t, witness, key, storage) {
 		return fmt.Errorf("%w: sibling of deleted %x", ErrIncompleteWitness, key)
 	}
 	t.Delete(key)
@@ -355,10 +350,10 @@ func deleteKey(t *trie.Trie, key []byte, storage bool) error {
 }
 
 // collapsesOntoHash reports whether deleting key, present in t, leaves a
-// branch with a single child known only by hash. Only the deepest branch on
-// key's path loses a child; the storage trie starts below the account's 64
-// nibbles.
-func collapsesOntoHash(t *trie.Trie, key []byte, storage bool) bool {
+// branch with a single child known only by hash, which witness does not show
+// to be a branch. Only the deepest branch on key's path loses a child; the
+// storage trie starts below the account's 64 nibbles.
+func collapsesOntoHash(t, witness *trie.Trie, key []byte, storage bool) bool {
 	path := make([]byte, 0, 2*len(key))
 	for _, b := range key {
 		path = append(path, b>>4, b&0x0f)
@@ -368,21 +363,14 @@ func collapsesOntoHash(t *trie.Trie, key []byte, storage bool) bool {
 		from = 2 * length.Hash
 	}
 	for depth := len(path) - 1; depth >= from; depth-- {
-		var n trie.Node
-		if storage && depth == from {
-			// GetNode yields the account, not its storage root, at this depth.
-			if acc, ok := t.GetNode(path[:depth]).(*trie.AccountNode); ok {
-				n = acc.Storage
-			}
-		} else {
-			n = t.GetNode(path[:depth])
-		}
-		switch n.(type) {
+		storageRoot := storage && depth == from
+		switch nodeAt(t, path[:depth], storageRoot).(type) {
 		case *trie.FullNode, *trie.DuoNode:
 		default:
 			continue
 		}
 		var sibling trie.Node
+		var siblingAt byte
 		for nibble := range byte(16) {
 			if nibble == path[depth] {
 				continue
@@ -391,14 +379,38 @@ func collapsesOntoHash(t *trie.Trie, key []byte, storage bool) bool {
 				if sibling != nil {
 					return false
 				}
-				sibling = c
+				sibling, siblingAt = c, nibble
 			}
 		}
-		switch sibling.(type) {
-		case trie.HashNode, *trie.HashNode:
-			return true
+		if !isHash(sibling) {
+			return false
 		}
-		return false
+		// An extension's child is a branch, which the collapse extends. A key
+		// inserted into the extension, and deleted again, leaves the child
+		// under a branch of its own.
+		_, extension := nodeAt(witness, path[:depth], storageRoot).(*trie.ShortNode)
+		return !extension || !isHash(witness.GetNode(append(path[:depth:depth], siblingAt)))
+	}
+	return false
+}
+
+// nodeAt returns t's node at path, or with storageRoot the storage root of the
+// account there: GetNode yields the account.
+func nodeAt(t *trie.Trie, path []byte, storageRoot bool) trie.Node {
+	n := t.GetNode(path)
+	if !storageRoot {
+		return n
+	}
+	if acc, ok := n.(*trie.AccountNode); ok {
+		return acc.Storage
+	}
+	return nil
+}
+
+func isHash(n trie.Node) bool {
+	switch n.(type) {
+	case trie.HashNode, *trie.HashNode:
+		return true
 	}
 	return false
 }
