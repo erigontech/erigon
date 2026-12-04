@@ -1370,19 +1370,10 @@ func (f *ForkChoiceStore) OnHeadPayloadValidated(headRoot, executionHead common.
 	if status, _ := f.payloadStatusAuthority(headRoot); status == execution_client.PayloadStatusInvalidated {
 		return
 	}
-	var selectedRoot common.Hash
-	var selectedSlot uint64
-	var selected bool
-	if f.syncedDataManager != nil {
-		selectedRoot, selectedSlot, selected = f.syncedDataManager.SelectedHead()
-	}
 	f.optimisticStore.ValidateChain(headRoot)
 	f.validateOptimisticPayloadChainLocked(head.Block.Body.ExecutionPayload)
 	if f.validateAncestorsLocked(headRoot) {
 		f.validatedHead = headRoot
-		if selected && selectedRoot == headRoot {
-			f.syncedDataManager.OnSelectedHead(selectedRoot, selectedSlot)
-		}
 	}
 }
 
@@ -1527,9 +1518,7 @@ func (f *ForkChoiceStore) markPayloadStatus(
 	}
 	if !known || current != effective {
 		f.invalidateCachedHead()
-		// The decision can rule out the published variant; get_head publishes again.
-		selected := f.selectedHead.Load()
-		if effective != execution_client.PayloadStatusInvalidated && selected != nil && selected.Root == blockRoot {
+		if location == payloadInBeaconBlock && effective == execution_client.PayloadStatusValidated {
 			f.selectedHead.Store(nil)
 		} else {
 			f.clearSelectedHead()

@@ -287,6 +287,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	}
 	f.resetProposerBoost(f.Slot())
 	f.invalidateCachedHead()
+	f.clearSelectedHead()
 	currentSlotOnEntry := f.ethClock.GetCurrentSlot()
 
 	// Validate parent payload status path early (before expensive operations)

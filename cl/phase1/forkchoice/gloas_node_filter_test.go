@@ -271,6 +271,32 @@ func TestAcceptedParentEnvelopeDoesNotExposeEmptyBranchHead(t *testing.T) {
 		"SelectedHead still reports EMPTY branch slot %d after the FULL parent at slot %d won", slot, nextSlot)
 }
 
+func TestSelectedEnvelopeAcceptanceExposesFullChild(t *testing.T) {
+	store, parent, child := newNodeFilterTestStore(t, cltypes.PayloadStatusFull, 2)
+	graph := store.forkGraph.(*nodeFilterForkGraph)
+	graph.votingSources[child] = graph.votingSources[parent]
+	store.forkGraph = payloadVoteForkGraph{
+		ForkGraph: graph, hasEnvelope: true, acceptedPayloads: make(map[common.Hash]bool),
+	}
+	store.syncedDataManager = synced_data.NewSyncedDataManager(store.beaconCfg, true)
+	require.NoError(t, store.validateParentPayloadPath(graph.blocks[child].Block, false))
+	before, _, err := store.GetHeadNode()
+	require.NoError(t, err)
+	require.Equal(t, ForkChoiceNode{Root: parent, PayloadStatus: cltypes.PayloadStatusEmpty}, before)
+
+	bid := store.executionPayloadBid(parent)
+	payload := &cltypes.Eth1Block{BlockHash: bid.BlockHash, ParentHash: bid.ParentBlockHash}
+	status, retained := store.RecordGloasPayloadResult(parent, payload, execution_client.PayloadStatusValidated, nil)
+	require.True(t, retained)
+	require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+	selected, slot, known := store.syncedDataManager.SelectedHead()
+	after, nextSlot, err := store.GetHeadNode()
+	require.NoError(t, err)
+	require.Equal(t, child, after.Root)
+	require.Falsef(t, known && selected != after.Root,
+		"selected slot=%d known=%t after envelope acceptance, fork-choice slot=%d", slot, known, nextSlot)
+}
+
 func TestGloasHeadFinalizedCheckpointWhenJustifiedRootPredatesEpochStart(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch = 0

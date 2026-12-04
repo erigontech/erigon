@@ -229,6 +229,80 @@ func TestValidHeadPayloadKeepsSyncedSelectedHead(t *testing.T) {
 	}
 }
 
+func TestLateValidParentKeepsSelectedChild(t *testing.T) {
+	store, child, block := selectOptimisticHead(t, 2)
+	parent, ok := store.forkGraph.GetBlock(block.ParentRoot)
+	require.True(t, ok)
+	store.OnHeadPayloadValidated(block.ParentRoot, parent.Block.Body.ExecutionPayload.BlockHash)
+	selected, slot, known := store.syncedDataManager.SelectedHead()
+	next, nextSlot, err := store.GetHead(nil)
+	require.NoError(t, err)
+	require.Equal(t, child, next)
+	require.Equal(t, block.Slot, nextSlot)
+	require.Truef(t, known && selected == child && slot == nextSlot,
+		"selected slot=%d known=%t after VALID for parent, fork-choice slot=%d", slot, known, nextSlot)
+}
+
+func TestLateValidReplyDoesNotRepublishSupersededHead(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	store := newBlockTestStore(t, anchor)
+	store.engine = newReturningEngine(t, execution_client.PayloadStatusNotValidated, nil)
+	for _, block := range blocks[:2] {
+		store.OnTick(slotStartTimeMs(store, block.Block.Slot))
+		require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
+	}
+	head, _, err := store.GetHead(nil)
+	require.NoError(t, err)
+	child := blocks[2]
+	require.Equal(t, child.Block.ParentRoot, head)
+	headState, err := store.GetStateAtBlockRoot(head)
+	require.NoError(t, err)
+	require.NoError(t, store.syncedDataManager.OnHeadState(headState))
+	require.True(t, store.syncedDataManager.SelectedHeadMatchesPublished())
+	store.OnTick(slotStartTimeMs(store, child.Block.Slot))
+	require.NoError(t, store.OnBlock(t.Context(), child, false, true, false))
+	store.OnHeadPayloadValidated(head, blocks[1].Block.Body.ExecutionPayload.BlockHash)
+	require.Equal(t, head, store.validatedHead)
+	selected, slot, known := store.syncedDataManager.SelectedHead()
+	matches := store.syncedDataManager.SelectedHeadMatchesPublished()
+	next, nextSlot, err := store.GetHead(nil)
+	require.NoError(t, err)
+	require.Equal(t, mustRoot(t, child), next)
+	require.Falsef(t, known && selected != next,
+		"restored slot=%d published match=%t after child import, fork-choice slot=%d", slot, matches, nextSlot)
+}
+
+type missingAncestorBody struct {
+	fork_graph.ForkGraph
+	retainedBlockGuard
+	missing common.Hash
+}
+
+func (g missingAncestorBody) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	if root == g.missing {
+		return nil, false
+	}
+	return g.ForkGraph.GetBlock(root)
+}
+
+func TestIncompleteValidWalkKeepsSelectedHead(t *testing.T) {
+	store, head, block := selectOptimisticHead(t, 4)
+	parent, ok := store.forkGraph.GetBlock(block.ParentRoot)
+	require.True(t, ok)
+	store.forkGraph = missingAncestorBody{store.forkGraph, store.forkGraph.(retainedBlockGuard), parent.Block.ParentRoot}
+	store.OnHeadPayloadValidated(head, block.Body.ExecutionPayload.BlockHash)
+	require.NotEqual(t, head, store.validatedHead)
+	status, known := store.GetRecentExecutionPayloadStatusByRoot(head)
+	require.True(t, known)
+	require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+	selected, slot, known := store.syncedDataManager.SelectedHead()
+	next, nextSlot, err := store.GetHead(nil)
+	require.NoError(t, err)
+	require.Equal(t, head, next)
+	require.Truef(t, known && selected == next && slot == nextSlot,
+		"selected slot=%d known=%t after incomplete walk, fork-choice slot=%d", slot, known, nextSlot)
+}
+
 func TestInvalidatedHeadPayloadClearsSyncedSelectedHead(t *testing.T) {
 	for _, depth := range []int{1, 2} {
 		t.Run(strconv.Itoa(depth), func(t *testing.T) {
