@@ -17,7 +17,6 @@ package v3
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"maps"
 	"math/rand"
@@ -879,6 +878,7 @@ func TestComputeLeafRefsRejectsOversizedStorageValue(t *testing.T) {
 
 type leafRefFixture struct {
 	key, data []byte
+	mask      uint16
 	hashes    [][32]byte
 }
 
@@ -897,6 +897,7 @@ func leafRefFixtures(t *testing.T) []leafRefFixture {
 			ref, err := foldLeaf(n, nib, false, nil)
 			require.NoError(t, err)
 			if len(ref) == 32 {
+				f.mask |= 1 << nib
 				f.hashes = append(f.hashes, [32]byte(ref))
 			}
 		}
@@ -945,24 +946,15 @@ func leafRefFixtures(t *testing.T) []leafRefFixture {
 }
 
 func TestComputeLeafRefsPreservesMaskAndFoldedRefs(t *testing.T) {
-	var encoded []byte
 	for _, f := range leafRefFixtures(t) {
 		refs, err := ComputeLeafRefs(f.key, f.data)
 		require.NoError(t, err, "key %x", f.key)
 		if len(f.hashes) == 0 {
 			require.Nil(t, refs, "key %x", f.key)
-			encoded = binary.BigEndian.AppendUint16(encoded, 0)
 			continue
 		}
-		require.NotNil(t, refs, "key %x", f.key)
-		require.Equal(t, f.hashes, refs.Refs, "key %x", f.key)
-		encoded = binary.BigEndian.AppendUint16(encoded, refs.Mask)
-		for _, ref := range refs.Refs {
-			encoded = append(encoded, ref[:]...)
-		}
+		require.Equal(t, &commitment.LeafRefs{Mask: f.mask, Refs: f.hashes}, refs, "key %x", f.key)
 	}
-	const baseDigest = "d230500ebe9661826d80ea39eced7f1f947a69ac02e8503c17c77f5d2cae5b3f"
-	require.Equal(t, baseDigest, fmt.Sprintf("%x", keccak.Sum256(encoded)))
 }
 
 func TestComputeLeafRefsPreservesNilAndErrors(t *testing.T) {

@@ -38,7 +38,7 @@ import (
 
 func BenchmarkComputeLeafRefs(b *testing.B) {
 	for _, plane := range []byte{PlaneAccount, PlaneStorage} {
-		for _, leaves := range []int{1, 4, 16} {
+		for _, leaves := range []int{1, 2, 3, 4, 16} {
 			path := []byte{1}
 			n := newNode(plane, path...)
 			for nib := range leaves {
@@ -61,14 +61,16 @@ func BenchmarkComputeLeafRefs(b *testing.B) {
 			if plane == PlaneStorage {
 				key = StorageNodeKey([32]byte{1}, path, nil)
 			}
-			planeName := map[byte]string{PlaneAccount: "account", PlaneStorage: "storage"}[plane]
-			b.Run(fmt.Sprintf("%s/%d", planeName, leaves), func(b *testing.B) {
+			b.Run(fmt.Sprintf("%s/%d", fmtPlane(plane), leaves), func(b *testing.B) {
 				b.ReportAllocs()
-				for b.Loop() {
-					if _, err := ComputeLeafRefs(key, data); err != nil {
-						b.Fatal(err)
+				b.RunParallel(func(pb *testing.PB) {
+					for pb.Next() {
+						if _, err := ComputeLeafRefs(key, data); err != nil {
+							b.Error(err)
+							return
+						}
 					}
-				}
+				})
 			})
 		}
 	}
