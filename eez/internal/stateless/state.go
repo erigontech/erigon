@@ -45,8 +45,9 @@ type witnessState struct {
 	t     *trie.Trie
 	codes map[common.Hash][]byte
 
-	// writes are the block's writes so far; since, those after the last
-	// pendingRoot, whose trie prefix holds the ones before.
+	// writes are the block's writes so far; since, from the first
+	// pendingRoot on, those after the last, whose trie prefix holds the ones
+	// before.
 	*writes
 	since  *writes
 	prefix *trie.Trie
@@ -79,7 +80,6 @@ func newWitnessState(nodes, codes [][]byte, root common.Hash) (*witnessState, er
 	s := &witnessState{
 		codes:  make(map[common.Hash][]byte, len(codes)),
 		writes: newWrites(),
-		since:  newWrites(),
 	}
 	for _, code := range codes {
 		s.codes[crypto.Keccak256Hash(code)] = code
@@ -230,7 +230,12 @@ func (s *witnessState) CreateContract(address accounts.Address) error {
 	return nil
 }
 
-func (s *witnessState) buffers() [2]*writes { return [2]*writes{s.writes, s.since} }
+func (s *witnessState) buffers() []*writes {
+	if s.since == nil {
+		return []*writes{s.writes}
+	}
+	return []*writes{s.writes, s.since}
+}
 
 // pendingRoot returns the root the buffered writes give the witness's state,
 // leaving t as it is: it puts the writes since the previous call on that
@@ -250,6 +255,15 @@ func (s *witnessState) pendingRoot() (common.Hash, error) {
 		s.prefix = nil
 	}
 	return root, err
+}
+
+// root returns the root the block's writes give the witness's state. Without
+// a pendingRoot before it, it puts them on t.
+func (s *witnessState) root() (common.Hash, error) {
+	if s.prefix != nil {
+		return s.pendingRoot()
+	}
+	return s.apply(s.t, s.t)
 }
 
 // apply puts the writes on t, a copy of witness or witness itself, and

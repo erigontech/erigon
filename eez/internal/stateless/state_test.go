@@ -364,6 +364,15 @@ func TestPendingRootMatchesTheWitness(t *testing.T) {
 			}
 			require.Equal(t, want, got, "seed %d prefix %d", seed, prefix)
 		}
+		fresh, err := newWitnessState(nodes, nil, pre)
+		require.NoError(t, err)
+		for _, write := range writes {
+			require.NoError(t, write(fresh))
+		}
+		want, wantErr := fresh.apply(fresh.t, fresh.t)
+		got, gotErr := ws.root()
+		require.Equal(t, wantErr != nil, gotErr != nil, "seed %d: %v, %v", seed, gotErr, wantErr)
+		require.Equal(t, want, got, "seed %d", seed)
 	}
 }
 

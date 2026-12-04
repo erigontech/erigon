@@ -200,7 +200,7 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 	if err := receipts.EndTx(ibs, chainRules, ws); err != nil {
 		return nil, fmt.Errorf("block %d: finalize: %w", block.NumberU64(), err)
 	}
-	if res.StateRoot, err = ws.apply(ws.t, ws.t); err != nil {
+	if res.StateRoot, err = ws.root(); err != nil {
 		return nil, err
 	}
 	return res, nil
