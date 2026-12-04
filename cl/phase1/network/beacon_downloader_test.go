@@ -2873,6 +2873,50 @@ func TestStallSignalHTTPNewerBlock(t *testing.T) {
 	}
 }
 
+func TestPartialHTTPRangeClearsStallWithoutProcessing(t *testing.T) {
+	cfg, encoded := phase0BlockAtSlot11(t)
+	for _, preferred := range []bool{true, false} {
+		t.Run(fmt.Sprintf("preferred=%t", preferred), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				previousClient := beaconAPIClient
+				defer func() { beaconAPIClient = previousClient }()
+				beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					status := http.StatusNotFound
+					var body io.ReadCloser = http.NoBody
+					header := http.Header{}
+					switch r.URL.Path {
+					case "/eth/v2/beacon/blocks/10":
+						time.Sleep(time.Millisecond)
+						status = http.StatusServiceUnavailable
+					case "/eth/v2/beacon/blocks/11":
+						status = http.StatusOK
+						body = io.NopCloser(bytes.NewReader(encoded))
+						header.Set("Eth-Consensus-Version", "phase0")
+					}
+					return &http.Response{StatusCode: status, Header: header, Body: body, Request: r}, nil
+				})}
+				d := NewForwardBeaconDownloader(t.Context(), nil, &cfg)
+				d.SetHighestProcessedSlot(9)
+				d.SetCurrentSlotSampler(func() uint64 { return 20 })
+				d.SetHTTPFallbackURL("http://beacon.invalid")
+				d.httpPreferred.Store(preferred)
+				d.requestBlocksByRange = func(context.Context, uint64, uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
+					return []*cltypes.SignedBeaconBlock{}, "empty-peer", nil
+				}
+				var calls []bool
+				d.SetEmptyRangeObserver(func() uint64 { return 9 }, func(stall bool, _ uint64) { calls = append(calls, stall) })
+				d.SetProcessFunction(func(highest uint64, _ []*cltypes.SignedBeaconBlock, _ map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+					t.Error("the failed range reached block processing")
+					return highest, nil
+				})
+				d.RequestMore(t.Context())
+				require.Contains(t, calls, false)
+				require.False(t, calls[len(calls)-1])
+			})
+		})
+	}
+}
+
 func TestReviewStallEmptyAfterNewerReply(t *testing.T) {
 	cfg, encoded := phase0BlockAtSlot11(t)
 	synctest.Test(t, func(t *testing.T) {

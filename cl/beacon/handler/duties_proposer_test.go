@@ -1644,6 +1644,49 @@ func TestProposerGloasLookaheadWithoutActiveValidators(t *testing.T) {
 	}
 }
 
+func TestProposerGloasSyncCommitteeRolloverWithoutActiveValidators(t *testing.T) {
+	_, _, _, _, postState, handler, _, manager, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	cfg := handler.beaconChainCfg
+	headEpoch := state.Epoch(postState)
+	rolloverEpoch := headEpoch + 1
+	targetEpoch := headEpoch + cfg.MinSeedLookahead + 2
+	cfg.EpochsPerSyncCommitteePeriod = 1
+	cfg.FuluForkEpoch = headEpoch
+	cfg.GloasForkEpoch = headEpoch
+	cfg.InitializeForkSchedule()
+
+	head, err := handler.copyHeadStateForDuties(postState)
+	require.NoError(t, err)
+	require.NoError(t, head.UpgradeToFulu())
+	require.NoError(t, head.UpgradeToGloas())
+	require.Equal(t, clparams.GloasVersion, head.Version())
+	for i := range head.ValidatorLength() {
+		require.NoError(t, head.SetExitEpochForValidatorAtIndex(i, rolloverEpoch))
+	}
+	cleanHead, err := head.Copy()
+	require.NoError(t, err)
+	require.NotEmpty(t, cleanHead.GetActiveValidatorsIndices(headEpoch))
+	require.Empty(t, cleanHead.GetActiveValidatorsIndices(rolloverEpoch))
+	require.NoError(t, manager.OnHeadState(head))
+	selectCurrentHead(manager)
+	fcu.HighestSeenVal = head.Slot()
+	fcu.StallObservedVal = true
+	setDutiesClockEpoch(handler, targetEpoch)
+
+	for _, version := range []string{"v1", "v2"} {
+		t.Run(version, func(t *testing.T) {
+			code, body := getProposerDutiesStatus(t, handler, "/eth/"+version+"/validator/duties/proposer/"+strconv.FormatUint(targetEpoch, 10))
+			require.Equal(t, http.StatusServiceUnavailable, code, body)
+		})
+	}
+
+	advanced, err := head.Copy()
+	require.NoError(t, err)
+	err = transition.DefaultMachine.ProcessSlots(advanced, targetEpoch*cfg.SlotsPerEpoch)
+	require.ErrorContains(t, err, "cannot compute next sync committee")
+	require.ErrorIs(t, err, state.ErrNoActiveValidators)
+}
+
 func getProposerDutiesForEpoch(t *testing.T, handler *ApiHandler, epoch uint64) proposerDutiesResponse {
 	t.Helper()
 
