@@ -135,7 +135,7 @@ func TestMessageAfterIgnoredMessagesFromThePeerIsProcessed(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.topic, func(t *testing.T) {
-			gm, m := newGossipManagerWithOneService(t, tc.topic, forkchoice_mock.NewForkChoiceStorageMock(t), new(publishedGossipHead).read, 0)
+			gm, m := newGossipManagerWithOneService(t, tc.topic, forkchoice_mock.NewForkChoiceStorageMock(t), anyPublishedHead, 0)
 			processed := 0
 			tc.expect(m, &processed)
 
@@ -150,7 +150,7 @@ func TestMessageAfterIgnoredMessagesFromThePeerIsProcessed(t *testing.T) {
 
 // newGossipManagerWithOneService returns a gossip manager whose local publishes run the validator, on a config with
 // every fork at epoch 0, and service mocks of which only the one for topic serves a topic.
-func newGossipManagerWithOneService(t *testing.T, topic string, forkChoice forkchoice.ForkChoiceStorageReader, matchPublishedHead MatchPublishedHead, currentSlot uint64) (*gossip.GossipManager, *registryServiceMocks) {
+func newGossipManagerWithOneService(t *testing.T, topic string, forkChoice forkchoice.ForkChoiceStorageReader, publishedHeadMatches func() bool, currentSlot uint64) (*gossip.GossipManager, *registryServiceMocks) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	digest := common.Bytes4{0x11, 0x22, 0x33, 0x44}
@@ -204,7 +204,7 @@ func newGossipManagerWithOneService(t *testing.T, topic string, forkChoice forkc
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().GetCurrentSlot().Return(currentSlot).AnyTimes()
 	RegisterGossipServices(
-		gm, forkChoice, matchPublishedHead, clock, &beaconConfig, func() uint64 { return 0 }, m.block,
+		gm, forkChoice, publishedHeadMatches, clock, &beaconConfig, func() uint64 { return 0 }, m.block,
 		m.attesterSlashing, m.blob, m.dataColumnSidecar, m.syncCommitteeMessage, m.syncContribution,
 		m.aggregateAndProof, m.attestation, m.voluntaryExit, m.blsToExecutionChange, m.proposerSlashing,
 		m.executionPayload, m.payloadAttestation, m.proposerPreferences, m.executionPayloadBid,

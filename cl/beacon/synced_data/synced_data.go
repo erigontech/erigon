@@ -290,11 +290,18 @@ func (s *SyncedDataManager) StateHead() (common.Hash, uint64, bool) {
 	return head.root, head.slot, true
 }
 
-// TryMatchPublishedHead reports whether selectedRoot returned the root of one
-// published state generation: stateHead must be the same non-nil identity
-// before and after the probe. A republication during the probe is a new
-// generation, even when it carries the same root, so it does not match.
-func (s *SyncedDataManager) TryMatchPublishedHead(selectedRoot func() (common.Hash, bool)) bool {
+// SelectedHeadMatchesPublished reports whether the selected head is the root of one published
+// state generation: stateHead must be the same non-nil identity before and after reading the
+// selected head. A republication during the read is a new generation, even when it carries the
+// same root, so it does not match.
+func (s *SyncedDataManager) SelectedHeadMatchesPublished() bool {
+	return s.matchPublishedHead(func() (common.Hash, bool) {
+		root, _, ok := s.SelectedHead()
+		return root, ok
+	})
+}
+
+func (s *SyncedDataManager) matchPublishedHead(selectedRoot func() (common.Hash, bool)) bool {
 	if !s.enabled {
 		return false
 	}
