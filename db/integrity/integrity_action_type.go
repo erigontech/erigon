@@ -36,9 +36,9 @@ const (
 	Blocks Check = "Blocks"
 
 	// HeaderNoGaps verifies the canonical chain in the database, from the first block above the
-	// frozen files to the tip: each block has a header and a body whose txns are stored under
-	// consecutive ids and match the header's TxHash, and a stored sender list that is empty or
-	// has one sender per txn.
+	// frozen files to the block below the Headers stage progress: each block has a header and a
+	// body whose txns are stored under consecutive ids and match the header's TxHash. A sender
+	// row may be absent or empty; otherwise it holds one sender per txn.
 	HeaderNoGaps Check = "HeaderNoGaps"
 
 	// BlocksTxnID verifies transaction ID consistency in block snapshots. Checks that

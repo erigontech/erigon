@@ -30,7 +30,7 @@ import (
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
-	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -47,16 +47,16 @@ func NoGapsInCanonicalHeaders(ctx context.Context, db kv.RoDB, br dbservices.Ful
 	defer logEvery.Stop()
 
 	if err := br.Integrity(ctx, tx); err != nil {
-		panic(err)
+		return err
 	}
 
 	firstBlockInDB := br.FrozenBlocks() + 1
 	lastBlockNum, err := stages.GetStageProgress(tx, stages.Headers)
 	if err != nil {
-		panic(err)
+		return err
 	}
 
-	for i := firstBlockInDB; i <= lastBlockNum; i++ {
+	for i := firstBlockInDB; i < lastBlockNum; i++ {
 		select {
 		case <-ctx.Done():
 			return errors.Join(ctx.Err(), probs.verdict(string(HeaderNoGaps)))
@@ -67,28 +67,21 @@ func NoGapsInCanonicalHeaders(ctx context.Context, db kv.RoDB, br dbservices.Ful
 
 		hash, ok, err := br.CanonicalHash(ctx, tx, i)
 		if err != nil {
-			panic(err)
+			return errors.Join(err, probs.verdict(string(HeaderNoGaps)))
 		}
 		if !ok || hash == (common.Hash{}) {
 			if err := probs.report(failFast, fmt.Errorf("canonical marker not found: %d", i)); err != nil {
 				return err
 			}
-			// Without a hash there is nothing to read the header and body with, and reading them
-			// anyway ends the run on the first gap it was asked to carry on past.
+			// Without a hash there is nothing to read the header and body with; reading them anyway
+			// reports the same gap again.
 			continue
 		}
-		header := rawdb.ReadHeader(tx, hash, i)
-		if header == nil {
-			if err := probs.report(failFast, fmt.Errorf("header not found: %d", i)); err != nil {
-				return err
-			}
-			continue
-		}
-		problem, err := checkBodyTxns(tx, header, hash, i)
+		found, err := checkBlock(tx, hash, i)
 		if err != nil {
 			return errors.Join(err, probs.verdict(string(HeaderNoGaps)))
 		}
-		if problem != nil {
+		for _, problem := range found {
 			if err := probs.report(failFast, problem); err != nil {
 				return err
 			}
@@ -97,24 +90,60 @@ func NoGapsInCanonicalHeaders(ctx context.Context, db kv.RoDB, br dbservices.Ful
 	return probs.verdict(string(HeaderNoGaps))
 }
 
-func checkBodyTxns(tx kv.Tx, header *types.Header, hash common.Hash, blockNum uint64) (problem, err error) {
-	key := dbutils.BlockBodyKey(blockNum, hash)
-	body, err := rawdb.ReadBodyForStorageByKey(tx, key)
+func checkBlock(tx kv.Tx, hash common.Hash, blockNum uint64) (found []error, err error) {
+	headerRLP, err := tx.GetOne(kv.Headers, dbutils.HeaderKey(blockNum, hash))
 	if err != nil {
-		return fmt.Errorf("body not readable: %d: %w", blockNum, err), nil
+		return nil, fmt.Errorf("read header %d: %w", blockNum, err)
 	}
-	if body == nil {
-		return fmt.Errorf("body not found: %d", blockNum), nil
+	if len(headerRLP) == 0 {
+		return []error{fmt.Errorf("header not found: %d", blockNum)}, nil
+	}
+	var header types.Header
+	if err := rlp.DecodeBytes(headerRLP, &header); err != nil {
+		return []error{fmt.Errorf("header not decodable: %d: %w", blockNum, err)}, nil
+	}
+
+	key := dbutils.BlockBodyKey(blockNum, hash)
+	bodyRLP, err := tx.GetOne(kv.BlockBody, key)
+	if err != nil {
+		return nil, fmt.Errorf("read body %d: %w", blockNum, err)
+	}
+	if len(bodyRLP) == 0 {
+		return []error{fmt.Errorf("body not found: %d", blockNum)}, nil
+	}
+	var body types.BodyForStorage
+	if err := rlp.DecodeBytes(bodyRLP, &body); err != nil {
+		return []error{fmt.Errorf("body not decodable: %d: %w", blockNum, err)}, nil
 	}
 	if body.TxCount < 2 {
-		return fmt.Errorf("body txn count %d is below the 2 system txns: %d", body.TxCount, blockNum), nil
+		return []error{fmt.Errorf("body txn count %d is below the 2 system txns: %d", body.TxCount, blockNum)}, nil
 	}
 	count := body.TxCount - 2
+
+	txnsProblem, err := checkBodyTxns(tx, &header, body.BaseTxnID, count, blockNum)
+	if err != nil {
+		return nil, err
+	}
+	if txnsProblem != nil {
+		found = append(found, txnsProblem)
+	}
+
+	senders, err := tx.GetOne(kv.Senders, key)
+	if err != nil {
+		return nil, fmt.Errorf("read senders %d: %w", blockNum, err)
+	}
+	if len(senders) != 0 && len(senders) != int(count)*length.Addr {
+		found = append(found, fmt.Errorf("senders do not match body txns: %d (%d sender bytes, %d txns)", blockNum, len(senders), count))
+	}
+	return found, nil
+}
+
+func checkBodyTxns(tx kv.Tx, header *types.Header, base types.BaseTxnID, count uint32, blockNum uint64) (problem, err error) {
 	var txns types.Transactions
-	next := body.BaseTxnID.First()
+	next := base.First()
 	err = tx.ForAmount(kv.EthTx, hexutil.EncodeTs(next), count, func(k, v []byte) error {
-		if id := binary.BigEndian.Uint64(k); id != next {
-			problem = fmt.Errorf("txn %d not found, next stored txn is %d: %d", next, id, blockNum)
+		if len(k) != length.BlockNum || binary.BigEndian.Uint64(k) != next {
+			problem = fmt.Errorf("txn %d not found, next stored key is %x: %d", next, k, blockNum)
 			return problem
 		}
 		txn, err := types.DecodeTransaction(v)
@@ -130,20 +159,13 @@ func checkBodyTxns(tx kv.Tx, header *types.Header, hash common.Hash, blockNum ui
 		return problem, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read txns %d: %w", blockNum, err)
 	}
 	if len(txns) != int(count) {
 		return fmt.Errorf("txn %d not found: %d", next, blockNum), nil
 	}
 	if types.DeriveSha(txns) != header.TxHash {
 		return fmt.Errorf("body txns do not match header TxHash: %d", blockNum), nil
-	}
-	senders, err := tx.GetOne(kv.Senders, key)
-	if err != nil {
-		return nil, fmt.Errorf("read senders %d: %w", blockNum, err)
-	}
-	if len(senders) != 0 && len(senders) != len(txns)*length.Addr {
-		return fmt.Errorf("senders do not match body txns: %d (%d sender bytes, %d txns)", blockNum, len(senders), len(txns)), nil
 	}
 	return nil, nil
 }
