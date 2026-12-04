@@ -1270,7 +1270,11 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 			continue
 		}
 
-		sn := &DirtySegment{segType: f.Type, version: f.Version, Range: Range{f.From, f.To}, frozen: s.snCfg.IsFrozen(*f)}
+		segmentVersion := f.Version
+		if f.Ext == ".idx" && segmentVersion.IsZero() {
+			segmentVersion = f.Type.Versions().Current
+		}
+		sn := &DirtySegment{segType: f.Type, version: segmentVersion, Range: Range{f.From, f.To}, frozen: s.snCfg.IsFrozen(*f)}
 		existing, exists := segtype.Get(sn)
 		if exists {
 			sn = existing
