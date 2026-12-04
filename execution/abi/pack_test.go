@@ -21,6 +21,7 @@ package abi
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -174,6 +175,26 @@ func TestMethodPack(t *testing.T) {
 	}
 	if !bytes.Equal(packed, sig) {
 		t.Errorf("expected %x got %x", sig, packed)
+	}
+
+	// test that we can't pack a negative value for a parameter that is specified as a uint
+	if _, err := abi.Pack("send", big.NewInt(-1)); !errors.Is(err, errInvalidSign) {
+		t.Fatalf("expected %v when packing a negative big.Int into a uint256 value, got %v", errInvalidSign, err)
+	}
+
+	// test that we can't pack a value that does not fit in 256 bits for a uint
+	// parameter, instead of silently truncating it
+	if _, err := abi.Pack("send", new(big.Int).Lsh(big.NewInt(1), 256)); !errors.Is(err, errOutOfRange) {
+		t.Fatalf("expected %v when packing a big.Int larger than 256 bits into a uint256 value, got %v", errOutOfRange, err)
+	}
+
+	// the largest uint256 value still packs
+	packed, err = abi.Pack("send", MaxUint256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := bytes.Repeat([]byte{0xff}, 32); !bytes.Equal(packed[4:], want) {
+		t.Errorf("expected %x got %x", want, packed[4:])
 	}
 }
 
