@@ -783,15 +783,37 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 		return nil, nil, nil
 	}
 	var indexIn, historyIn *FilesItem
+	var accessorIndex *seg.Decompressor
+	accessorBaseTxNum := r.history.from
 	var comp *seg.Compressor
 	var datPath, idxPath string
+	var err error
 	if r.history.needMerge {
 		fromStep, toStep := kv.Step(r.history.from/ht.stepSize), kv.Step(r.history.to/ht.stepSize)
+		if !r.index.needMerge {
+			ii := ht.h.InvertedIndex
+			mask := filepath.Join(ii.dirs.SnapIdx, ii.efFileNameMask(fromStep, toStep))
+			indexPath, indexVersion, found, err := version.FindFilesWithVersionsByPattern(mask)
+			if err != nil {
+				return nil, nil, err
+			}
+			if found {
+				if !ii.FileVersion.DataEF.Supports(indexVersion) {
+					return nil, nil, fmt.Errorf("merge %s history: unsupported inverted index version in %s", ht.h.FilenameBase, indexPath)
+				}
+				accessorIndex, err = seg.NewDecompressor(indexPath)
+				if err != nil {
+					return nil, nil, err
+				}
+				defer accessorIndex.Close()
+			} else {
+				r.index = r.history
+			}
+		}
 		datPath = ht.h.vNewFilePath(fromStep, toStep)
 		idxPath = ht.h.vAccessorNewFilePath(fromStep, toStep)
 		historyIn = newFilesItem(r.history.from, r.history.to)
 	}
-	var err error
 	closeFiles := true
 	defer func() {
 		if !closeFiles || !r.history.needMerge {
@@ -820,6 +842,8 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 		if indexIn, err = ht.iit.mergeFiles(ctx, indexFiles, r.index.from, r.index.to, ps); err != nil {
 			return nil, nil, err
 		}
+		accessorIndex = indexIn.decompressor
+		accessorBaseTxNum = indexIn.startTxNum
 	}
 	if r.history.needMerge {
 		if comp, err = seg.NewCompressor(ctx, "merge hist "+ht.h.FilenameBase, datPath, ht.h.dirs.Tmp, ht.h.CompressorCfg, log.LvlTrace, ht.h.logger); err != nil {
@@ -942,7 +966,7 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 		}
 		ps.Delete(p)
 
-		if err := ht.h.buildVI(ctx, idxPath, historyIn.decompressor, indexIn.decompressor, indexIn.startTxNum, ps); err != nil {
+		if err := ht.h.buildVI(ctx, idxPath, historyIn.decompressor, accessorIndex, accessorBaseTxNum, ps); err != nil {
 			return nil, nil, err
 		}
 
