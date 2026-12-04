@@ -81,7 +81,7 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 	if err := a.syncedData.ViewHeadStateWithIdentity(func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
 		stateEpoch := state.Epoch(s)
 		beyondSeed := epoch > stateEpoch+a.beaconChainCfg.MinSeedLookahead+1
-		if epoch > stateEpoch+maxEpochsLookaheadForDuties || (beyondSeed && !a.stallAdvanceAllowed(headSlot)) {
+		if epoch > stateEpoch+maxEpochsLookaheadForDuties || (beyondSeed && !a.stallAdvanceAllowed(headRoot)) {
 			return proposerDutiesUnavailable(epoch, stateEpoch)
 		}
 		useHistory = epoch < stateEpoch && (isFinalized || expectedSlot < lowestAvailableSlot)
@@ -172,8 +172,16 @@ func proposerDutiesUnavailable(epoch, stateEpoch uint64) error {
 	return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, fmt.Errorf("proposer duties for epoch %d are not available while the head is in epoch %d", epoch, stateEpoch))
 }
 
-func (a *ApiHandler) stallAdvanceAllowed(headSlot uint64) bool {
-	return a.forkchoiceStore.StallObserved(a.ethClock.GetCurrentSlot()) && a.forkchoiceStore.HighestSeen() <= headSlot
+// stallAdvanceAllowed reports whether duties may be served past the head epoch because the chain
+// stalled at headRoot. The stall signal is read before the selected head so a head selected meanwhile
+// closes the gate, and an imported block that no head selection followed does not: its slot can be
+// above the served head without moving the head itself.
+func (a *ApiHandler) stallAdvanceAllowed(headRoot common.Hash) bool {
+	if !a.forkchoiceStore.StallObserved(a.ethClock.GetCurrentSlot()) {
+		return false
+	}
+	selectedRoot, _, ok := a.syncedData.SelectedHead()
+	return ok && selectedRoot == headRoot
 }
 
 func (a *ApiHandler) prepareProposerDutiesForTarget(duties []proposerDuties, s *state.CachingBeaconState, targetVersion clparams.StateVersion, epoch, expectedSlot uint64) (*state.CachingBeaconState, error) {
