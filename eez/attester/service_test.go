@@ -400,11 +400,11 @@ func TestStreamOutlivesOperationDeadline(t *testing.T) {
 }
 
 // TestIdleCountsProgressOnly: a session whose frames are all refused ends
-// after Idle, however often its client sends.
+// within Idle and its slowest refusal, however many its client pipelines.
 func TestIdleCountsProgressOnly(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
 	limits := DefaultLimits
-	limits.Idle = 300 * time.Millisecond
+	limits.Idle = 200 * time.Millisecond
 	s, err := serve(t, w, limits).ProveStream(t.Context())
 	require.NoError(t, err)
 	require.NoError(t, s.Send(w.begin(t)))
@@ -413,20 +413,18 @@ func TestIdleCountsProgressOnly(t *testing.T) {
 	require.NotNil(t, ready.GetReady())
 	past := w.finalize(ready.SessionId, 2, w.terminal().Time)
 	start := time.Now()
-	for time.Since(start) < 10*limits.Idle {
-		if err = s.Send(past); err != nil {
-			_, err = s.Recv()
-			break
+	go func() {
+		for time.Since(start) < 20*limits.Idle && s.Send(past) == nil {
 		}
+	}()
+	for err == nil {
 		var f *provepb.ServerFrame
-		if f, err = s.Recv(); err != nil {
-			break
+		if f, err = s.Recv(); err == nil {
+			require.Equal(t, int32(codes.FailedPrecondition), f.GetRejected().GetCode(), "%v", f)
 		}
-		require.Equal(t, int32(codes.FailedPrecondition), f.GetRejected().GetCode(), "%v", f)
-		time.Sleep(limits.Idle / 3)
 	}
 	require.Equal(t, codes.DeadlineExceeded, status.Code(err), "%v", err)
-	require.Less(t, time.Since(start), 3*limits.Idle)
+	require.Less(t, time.Since(start), 2*limits.Idle)
 }
 
 // stalled is an L1 whose first call answers only once its caller gives up.

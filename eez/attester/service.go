@@ -43,10 +43,11 @@ import (
 // Limits bound one session (proof-signer SPEC §3.1, §4.1).
 type Limits struct {
 	Blocks, Bytes, WitnessItems uint64
-	// Idle bounds each wait for the client to take a reply, and its waits
-	// for frames between two advances of the session: its binding and each
-	// newly validated block. Request bounds each block's validation and each
-	// finalization: late work is not interrupted, its result is dropped.
+	// Idle bounds each wait for the client, to send a frame or to take a
+	// reply. Request bounds each block's validation and each finalization:
+	// late work is not interrupted, its result is dropped. A session must
+	// advance, by its binding or a newly validated block, within Idle and
+	// its slowest operation since.
 	Idle, Request time.Duration
 }
 
@@ -200,22 +201,24 @@ func (s *Service) run(ctx context.Context, stream provepb.Prover_ProveStreamServ
 	}()
 	sess := &session{svc: s, client: client}
 	defer sess.release()
-	// left is what remains of Idle for the client to advance the session:
-	// only waits for its frames count, and refused frames do not refill it,
-	// so they cannot keep the one slot.
-	left := s.limits.Idle
-	idle := time.NewTimer(left)
+	// A session must advance, by its binding or a newly validated block,
+	// within Idle and its slowest operation since: refused frames cannot keep
+	// the one slot, and a late refusal leaves time for its retry.
+	advanced, slowest := time.Now(), time.Duration(0)
+	idle := time.NewTimer(s.limits.Idle)
 	defer idle.Stop()
 	for {
-		waiting := time.Now()
-		idle.Reset(left)
+		wait := min(s.limits.Idle, time.Until(advanced.Add(s.limits.Idle+slowest)))
+		if wait <= 0 {
+			return status.Error(codes.DeadlineExceeded, "stream idle")
+		}
+		idle.Reset(wait)
 		select {
 		case <-ctx.Done():
 			return ended(ctx)
 		case <-idle.C:
 			return status.Error(codes.DeadlineExceeded, "stream idle")
 		case r := <-frames:
-			left -= time.Since(waiting)
 			if errors.Is(r.err, io.EOF) {
 				return nil
 			}
@@ -223,11 +226,13 @@ func (s *Service) run(ctx context.Context, stream provepb.Prover_ProveStreamServ
 				return r.err
 			}
 			opCtx, cancelOp := context.WithTimeout(ctx, s.limits.Request)
-			progress := sess.progress()
+			progress, start := sess.progress(), time.Now()
 			reply, done := sess.handle(opCtx, r.frame)
 			cancelOp()
 			if sess.progress() > progress {
-				left = s.limits.Idle
+				advanced, slowest = time.Now(), 0
+			} else {
+				slowest = max(slowest, time.Since(start))
 			}
 			// A ban during the operation takes its reply back.
 			if ctx.Err() != nil {
