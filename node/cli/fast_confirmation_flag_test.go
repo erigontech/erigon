@@ -28,21 +28,22 @@ import (
 func TestFastConfirmationFlag(t *testing.T) {
 	for name, flags := range map[string][]urfave.Flag{"erigon": DefaultFlags, "caplin": caplinflags.CliFlags} {
 		t.Run(name, func(t *testing.T) {
-			for _, enabled := range []bool{false, true} {
+			for _, spelling := range []string{"", "caplin.fast-confirmation", "enable-fast-confirmation"} {
 				var selected []urfave.Flag
 				for _, flag := range flags {
-					if flag.Names()[0] == "enable-fast-confirmation" {
+					if flag.Names()[0] == "caplin.fast-confirmation" {
 						cloned := *flag.(*urfave.BoolFlag)
 						selected = append(selected, &cloned)
 					}
 				}
+				require.Len(t, selected, 1)
 				cmd := &urfave.Command{Flags: selected, Action: func(_ context.Context, cmd *urfave.Command) error {
-					require.Equal(t, enabled, cmd.Bool("enable-fast-confirmation"))
+					require.Equal(t, spelling != "", cmd.Bool("caplin.fast-confirmation"))
 					return nil
 				}}
 				args := []string{name}
-				if enabled {
-					args = append(args, "--enable-fast-confirmation")
+				if spelling != "" {
+					args = append(args, "--"+spelling)
 				}
 				require.NoError(t, cmd.Run(t.Context(), args))
 			}

@@ -559,7 +559,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if config.EnableFastConfirmation {
 		onFastConfirmation = func(nowMs uint64) {
 			if err := forkChoice.OnFastConfirmation(ctx, nowMs, batchSignatureVerifier.FlushAttestations); err != nil {
-				logger.Warn("Fast confirmation unavailable", "err", err)
+				logger.Debug("Fast confirmation unavailable", "err", err)
 			}
 		}
 	}

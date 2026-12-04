@@ -2526,7 +2526,7 @@ func TestPendingSafeUpdateFetchesMissedParent(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 		defer cancel()
 
-		args := Args{seenSlot: f.parent.Block.Slot, targetSlot: tip.Block.Slot}
+		args := Args{seenSlot: f.parent.Block.Slot, targetSlot: middle.Block.Slot}
 		stage := ConsensusClStages().Stages[ChainTipSync]
 		engine := f.cfg.executionClient.(*testExecutionEngine)
 		for _, deferred := range []error{execution_client.ErrForkChoiceUpdateBusy, execution_client.ErrForkChoiceUpdateSyncing} {
@@ -2539,6 +2539,7 @@ func TestPendingSafeUpdateFetchesMissedParent(t *testing.T) {
 			require.NoError(t, err)
 			engine.forkChoiceErr = deferred
 			require.NoError(t, notifyServicesOfHead(ctx, log.Root(), f.cfg, head, slot))
+			args.targetSlot = tip.Block.Slot
 			require.True(t, f.cfg.safeUpdatePending)
 			require.Zero(t, f.graph.added[tipRoot])
 		}
@@ -2553,6 +2554,29 @@ func TestPendingSafeUpdateFetchesMissedParent(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, tipRoot, head)
 		require.True(t, f.cfg.safeUpdatePending)
+	})
+}
+
+func TestPendingChainTipFetchFollowsNewTarget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newAncestorLookupFixture(t)
+		seen := f.parent.Block.Slot
+		tip, tipRoot := f.child(f.parent, seen+1)
+		f.tickTo(tip.Block.Slot)
+		f.pinCurrentSlot(&tip.Block.Slot)
+		f.cfg.emitter = beaconevents.NewEventEmitter()
+		digest, err := f.sentinel.clock.ComputeForkDigest(tip.Block.Slot / f.cfg.beaconCfg.SlotsPerEpoch)
+		require.NoError(t, err)
+		var response bytes.Buffer
+		require.NoError(t, ssz_snappy.EncodeAndWrite(&response, tip, digest[:]...))
+		f.sentinel.response = response.Bytes()
+		f.cfg.safeUpdatePending = true
+		f.cfg.pendingTipFetch = startChainTipFetch(t.Context(), f.cfg, Args{targetSlot: seen})
+		synctest.Wait()
+
+		f.cfg.safeUpdatePending = false
+		require.NoError(t, chainTipSync(t.Context(), log.Root(), f.cfg, Args{seenSlot: seen, targetSlot: tip.Block.Slot}))
+		require.Equal(t, 1, f.graph.added[tipRoot], "the same stage pass must fetch the new target")
 	})
 }
 

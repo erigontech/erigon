@@ -143,7 +143,7 @@ func fetchBlocksFromReqResp(ctx context.Context, cfg *Cfg, from uint64, count ui
 
 // startFetchingBlocksMissedByGossipAfterSomeTime starts fetching blocks that might have been missed by gossip after a delay.
 // It periodically fetches blocks from the highest seen block up to the current slot and sends the results or errors to the provided channels.
-func startFetchingBlocksMissedByGossipAfterSomeTime(ctx context.Context, cfg *Cfg, args Args, delay time.Duration, respCh chan<- *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], errCh chan error) {
+func startFetchingBlocksMissedByGossipAfterSomeTime(ctx context.Context, cfg *Cfg, targetSlot *uint64, delay time.Duration, respCh chan<- *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], errCh chan error) {
 	select {
 	case <-time.After(delay):
 	case <-ctx.Done():
@@ -172,7 +172,7 @@ func startFetchingBlocksMissedByGossipAfterSomeTime(ctx context.Context, cfg *Cf
 		}
 
 		// Stop fetching if the highest seen block is greater than or equal to the target slot
-		if cfg.forkChoice.HighestSeen() >= args.targetSlot {
+		if targetSlot != nil && cfg.forkChoice.HighestSeen() >= *targetSlot {
 			return
 		}
 
@@ -208,8 +208,11 @@ type chainTipFetch struct {
 
 func startChainTipFetch(ctx context.Context, cfg *Cfg, args Args) *chainTipFetch {
 	delay := time.Duration(cfg.beaconCfg.SecondsPerSlot) * time.Second / 2
+	targetSlot := &args.targetSlot
 	buffer := 1024
 	if cfg.safeUpdatePending {
+		// A retained fetch serves later passes. The stage checks each pass's target.
+		targetSlot = nil
 		delay = 0
 		buffer = 0 // Keep at most one batch while the stage retries publication.
 	}
@@ -222,7 +225,7 @@ func startChainTipFetch(ctx context.Context, cfg *Cfg, args Args) *chainTipFetch
 	go func() {
 		defer close(fetch.blocks)
 		defer cancel()
-		startFetchingBlocksMissedByGossipAfterSomeTime(requestCtx, cfg, args, delay, fetch.blocks, fetch.errors)
+		startFetchingBlocksMissedByGossipAfterSomeTime(requestCtx, cfg, targetSlot, delay, fetch.blocks, fetch.errors)
 	}()
 	return fetch
 }
