@@ -585,6 +585,77 @@ func TestKnownBadPayloadWithoutStoredHeader(t *testing.T) {
 	require.EqualError(t, status.ValidationError.Error(), "invalid block")
 }
 
+func TestForkchoiceRetriesDownloadedAncestorLookup(t *testing.T) {
+	m := execmoduletester.New(t,
+		execmoduletester.WithGenesisSpec(&types.Genesis{Config: preCancunChainConfig(), Difficulty: uint256.NewInt(1)}),
+		execmoduletester.WithLoopBlockLimit(2),
+	)
+	chain, err := m.GenerateChain(4, nil)
+	require.NoError(t, err)
+	fetcher := &chainFetcher{blocks: make(map[common.Hash]*types.Block)}
+	for _, block := range chain.Blocks {
+		fetcher.blocks[block.Hash()] = block
+	}
+	// Execution rejects the first batch before the downloader reaches the requested head.
+	batchTip, requested, payloadTip := chain.Blocks[1], chain.Blocks[2], chain.Blocks[3]
+	readErr := errors.New("temporary header read failure")
+
+	for _, tc := range []struct {
+		name      string
+		ancestor  *types.Block
+		headerErr error
+		want      common.Hash
+	}{
+		{"proof of stake parent read error", chain.Blocks[0], readErr, chain.Blocks[0].Hash()},
+		{"proof of work ancestor header missing", m.Genesis, nil, common.Hash{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ancestorHash := tc.ancestor.Hash()
+			var headerAvailable atomic.Bool
+			stub := &stubExecutionModule{
+				validateChainBlockFunc: func(context.Context, *types.Block) (execmodule.ValidationResult, error) {
+					return execmodule.ValidationResult{ValidationStatus: execmodule.ExecutionStatusBadBlock, LatestValidHash: ancestorHash, ValidationError: "invalid block"}, nil
+				},
+				getHeaderFunc: func(_ context.Context, hash *common.Hash, _ *uint64) (*types.Header, error) {
+					if hash == nil || *hash != ancestorHash {
+						return nil, nil
+					}
+					if !headerAvailable.Load() {
+						return nil, tc.headerErr
+					}
+					return tc.ancestor.HeaderNoCopy(), nil
+				},
+			}
+			srv := newDownloadingEngineServer(t, m, stub, fetcher)
+			download := func(tip *types.Block, trigger engine_block_downloader.Trigger) {
+				t.Helper()
+				require.True(t, srv.blockDownloader.StartDownloading(requested.Hash(), tip, trigger))
+				require.Eventually(t, func() bool { return srv.blockDownloader.Status() == engine_block_downloader.Idle }, 5*time.Second, time.Millisecond)
+			}
+			download(nil, engine_block_downloader.FcuTrigger)
+			download(payloadTip, engine_block_downloader.NewPayloadTrigger)
+
+			resp, err := srv.ForkchoiceUpdatedV2(t.Context(), &engine_types.ForkChoiceState{HeadHash: requested.Hash()}, nil)
+			if tc.headerErr != nil {
+				require.ErrorIs(t, err, tc.headerErr)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, engine_types.InvalidStatus, resp.PayloadStatus.Status)
+				require.Nil(t, resp.PayloadStatus.LatestValidHash)
+			}
+
+			headerAvailable.Store(true)
+			for _, block := range []*types.Block{batchTip, requested, payloadTip} {
+				require.True(t, srv.isKnownBadBlock(block.Hash()))
+				resp, err := srv.ForkchoiceUpdatedV2(t.Context(), &engine_types.ForkChoiceState{HeadHash: block.Hash()}, nil)
+				require.NoError(t, err)
+				require.Equal(t, engine_types.InvalidStatus, resp.PayloadStatus.Status)
+				require.Equal(t, &tc.want, resp.PayloadStatus.LatestValidHash)
+			}
+		})
+	}
+}
+
 func TestNewPayloadInvalidBlockNumberWithStoredParent(t *testing.T) {
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: preCancunChainConfig()}))
 	chain, err := m.GenerateChain(2, func(int, *blockgen.BlockGen) {})
@@ -1616,7 +1687,7 @@ func TestValidatedPayloadStatusAnswersSyncingWhenTooFarAway(t *testing.T) {
 }
 
 func newEngineServerWithReorgDepth(t *testing.T, m *execmoduletester.ExecModuleTester, module execmodule.ExecutionModule, maxReorgDepth uint64) *EngineServer {
-	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), m.Log, m.ExecModule, nil, nil, m.ChainConfig, ethconfig.Sync{}, nil)
+	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), m.Log, module, nil, nil, m.ChainConfig, ethconfig.Sync{}, nil)
 	srv := NewEngineServer(m.Log, m.ChainConfig, module, downloader, false, false, false, true, nil, nil, 0, maxReorgDepth)
 	srv.test = true
 	return srv

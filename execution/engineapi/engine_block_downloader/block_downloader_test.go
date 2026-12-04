@@ -200,7 +200,7 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 		{name: "proof of stake parent", parentHash: posHash, checkpoint: posParent, wantLatest: &posHash},
 		{name: "proof of work parent", parentHash: powParent.Hash(), checkpoint: powParent, wantLatest: new(common.Hash)},
 		{name: "older checkpoint", parentHash: posHash, checkpoint: older},
-		{name: "parent lookup failed", parentHash: posHash, checkpoint: posParent, lookupErr: context.Canceled},
+		{name: "parent lookup failed", parentHash: posHash, checkpoint: posParent, lookupErr: context.Canceled, wantLatest: &posHash},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newTestBadHeadersDownloader(t)
@@ -216,11 +216,20 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 			} else {
 				require.ErrorContains(t, err, "bad block when updating fork choice")
 			}
+			exec.headerErr = nil
 			for _, hash := range []common.Hash{block.Hash(), requested} {
-				bad, latest, validationErr := e.IsBadHeader(hash)
+				entry, bad := e.BadHeader(hash)
 				require.True(t, bad, hash)
-				require.Equal(t, tc.wantLatest, latest, hash)
-				require.Equal(t, "domain ahead of blocks", validationErr)
+				require.Equal(t, "domain ahead of blocks", entry.ValidationErr)
+				if tc.lookupErr != nil {
+					require.Nil(t, entry.ancestor.latestValidHash(), hash)
+				} else {
+					require.Equal(t, tc.wantLatest, entry.ancestor.latestValidHash(), hash)
+				}
+
+				ancestor, err := e.ValidAncestorForBadPayload(t.Context(), entry, common.Hash{})
+				require.NoError(t, err)
+				require.Equal(t, tc.wantLatest, ancestor.latestValidHash(), hash)
 			}
 		})
 	}

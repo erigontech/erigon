@@ -49,15 +49,29 @@ const (
 )
 
 type BadHeaderEntry struct {
-	LastValidAncestor  common.Hash
-	ValidationErr      string
-	hasLatestValidHash bool
-	parentHash         common.Hash
+	ancestor      ValidAncestor
+	ValidationErr string
+	parentHash    common.Hash
 }
 
-func (entry BadHeaderEntry) latestValidHash() *common.Hash {
-	if entry.hasLatestValidHash {
-		return new(entry.LastValidAncestor)
+// ValidAncestor retains the executor's hash until its header can be read. Once
+// encoded for the Engine API, the hash is zero for proof of work and the
+// ancestor's own hash for proof of stake. The zero value means unknown.
+type ValidAncestor struct {
+	hash    common.Hash
+	encoded bool
+}
+
+func encodedAncestor(hash *common.Hash) ValidAncestor {
+	if hash == nil {
+		return ValidAncestor{}
+	}
+	return ValidAncestor{hash: *hash, encoded: true}
+}
+
+func (a ValidAncestor) latestValidHash() *common.Hash {
+	if a.encoded {
+		return new(a.hash)
 	}
 	return nil
 }
@@ -108,13 +122,13 @@ func NewEngineBlockDownloader(
 }
 
 func (e *EngineBlockDownloader) ReportBadHeader(badHeader common.Hash, latestValidHash *common.Hash, validationErr string) *common.Hash {
-	return e.ReportBadHeaderWithParent(badHeader, common.Hash{}, latestValidHash, validationErr)
+	return e.ReportBadHeaderWithParent(badHeader, common.Hash{}, encodedAncestor(latestValidHash), validationErr)
 }
 
-// ReportBadHeaderWithParent keeps the parent hash so forkchoice can check the parent's validity
-// after the rejected header is removed. If a later report omits the parent or latest valid hash,
-// the cache keeps the value it already has for that field.
-func (e *EngineBlockDownloader) ReportBadHeaderWithParent(badHeader, parent common.Hash, latestValidHash *common.Hash, validationErr string) *common.Hash {
+// ReportBadHeaderWithParent keeps the parent for forkchoice after the rejected header
+// is removed. Incomplete reports preserve a confirmed ancestor and its Engine API
+// value if a previous lookup already resolved it.
+func (e *EngineBlockDownloader) ReportBadHeaderWithParent(badHeader, parent common.Hash, ancestor ValidAncestor, validationErr string) *common.Hash {
 	e.lock.Lock()
 	defer e.lock.Unlock()
 	entry, _ := e.badHeaders.Peek(badHeader)
@@ -122,24 +136,59 @@ func (e *EngineBlockDownloader) ReportBadHeaderWithParent(badHeader, parent comm
 	if parent != (common.Hash{}) {
 		entry.parentHash = parent
 	}
-	if latestValidHash != nil {
-		entry.LastValidAncestor = *latestValidHash
-		entry.hasLatestValidHash = true
-	} else {
-		latestValidHash = entry.latestValidHash()
+	if ancestor.encoded || (!entry.ancestor.encoded && ancestor.hash != (common.Hash{})) {
+		entry.ancestor = ancestor
 	}
 	e.badHeaders.Add(badHeader, entry)
-	return latestValidHash
+	return entry.ancestor.latestValidHash()
 }
 
 func (e *EngineBlockDownloader) IsBadHeader(h common.Hash) (bad bool, latestValidHash *common.Hash, validationErr string) {
-	entry, ok := e.badHeaders.Get(h)
-	return ok, entry.latestValidHash(), entry.ValidationErr
+	entry, ok := e.BadHeader(h)
+	return ok, entry.ancestor.latestValidHash(), entry.ValidationErr
 }
 
-func (e *EngineBlockDownloader) BadHeaderParent(h common.Hash) common.Hash {
-	entry, _ := e.badHeaders.Peek(h)
-	return entry.parentHash
+func (e *EngineBlockDownloader) BadHeader(hash common.Hash) (BadHeaderEntry, bool) {
+	return e.badHeaders.Get(hash)
+}
+
+// ValidAncestorForBadPayload retries a confirmed ancestor first. If execution
+// did not identify one, the parent may have been validated since the rejection.
+func (e *EngineBlockDownloader) ValidAncestorForBadPayload(ctx context.Context, entry BadHeaderEntry, parent common.Hash) (ValidAncestor, error) {
+	if parent == (common.Hash{}) {
+		parent = entry.parentHash
+	}
+	if entry.ancestor == (ValidAncestor{}) {
+		if parent == (common.Hash{}) {
+			return ValidAncestor{}, nil
+		}
+		var bad bool
+		entry, bad = e.BadHeader(parent)
+		if !bad {
+			latest, err := e.chainRW.KnownValidHash(ctx, parent)
+			return encodedAncestor(latest), err
+		}
+	}
+	if entry.ancestor.encoded {
+		return entry.ancestor, nil
+	}
+	return e.ResolveValidAncestor(ctx, entry.ancestor.hash)
+}
+
+func (e *EngineBlockDownloader) ResolveValidAncestor(ctx context.Context, hash common.Hash) (ValidAncestor, error) {
+	latest, err := e.chainRW.LatestValidHash(ctx, hash)
+	if latest == nil {
+		return ValidAncestor{hash: hash}, err
+	}
+	return encodedAncestor(latest), nil
+}
+
+func (e *EngineBlockDownloader) reportRejectedDownload(ctx context.Context, confirmedAncestor common.Hash, reason string, hashes ...common.Hash) error {
+	ancestor, err := e.ResolveValidAncestor(ctx, confirmedAncestor)
+	for _, hash := range hashes {
+		e.ReportBadHeaderWithParent(hash, common.Hash{}, ancestor, reason)
+	}
+	return err
 }
 
 func (e *EngineBlockDownloader) Status() Status {
@@ -216,10 +265,8 @@ func (e *EngineBlockDownloader) processReq(ctx context.Context, req BackwardDown
 		return nil
 	}
 	if status == execmodule.ExecutionStatusBadBlock {
-		latestValidHash, lookupErr := e.chainRW.LatestValidHash(ctx, ancestorHash)
-		e.ReportBadHeader(tip.Hash(), latestValidHash, common.Deref(validationErr))
-		if lookupErr != nil {
-			return lookupErr
+		if err := e.reportRejectedDownload(ctx, ancestorHash, common.Deref(validationErr), tip.Hash()); err != nil {
+			return err
 		}
 		return errors.New("block segments downloaded are invalid")
 	}
@@ -335,12 +382,8 @@ func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *
 	}
 	switch status {
 	case execmodule.ExecutionStatusBadBlock:
-		ve := common.Deref(validationErr)
-		latestValidHash, lookupErr := e.chainRW.LatestValidHash(ctx, ancestorHash)
-		e.ReportBadHeader(block.Hash(), latestValidHash, ve)
-		e.ReportBadHeader(requested, latestValidHash, ve)
-		if lookupErr != nil {
-			return lookupErr
+		if err := e.reportRejectedDownload(ctx, ancestorHash, common.Deref(validationErr), block.Hash(), requested); err != nil {
+			return err
 		}
 		return fmt.Errorf("bad block when validating batch download: tip=%s, ancestorHash=%s", block.Hash(), ancestorHash)
 	case execmodule.ExecutionStatusTooFarAway:
@@ -373,11 +416,9 @@ func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *
 	}
 	if fcuStatus == execmodule.ExecutionStatusBadBlock {
 		ve := common.Deref(validationErr)
-		latestValidHash, lookupErr := e.chainRW.ForkChoiceLatestValidHash(ctx, block.ParentHash(), executorHead)
-		e.ReportBadHeader(block.Hash(), latestValidHash, ve)
-		e.ReportBadHeader(requested, latestValidHash, ve)
-		if lookupErr != nil {
-			return lookupErr
+		ancestor := chainreader.ForkChoiceValidAncestor(block.ParentHash(), executorHead)
+		if err := e.reportRejectedDownload(ctx, ancestor, ve, block.Hash(), requested); err != nil {
+			return err
 		}
 		return fmt.Errorf("bad block when updating fork choice for batch download: tip=%s, err=%s", block.Hash(), ve)
 	}

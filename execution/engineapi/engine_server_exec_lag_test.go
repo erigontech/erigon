@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/engineapi/engine_block_downloader"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
+	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/p2p"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -72,14 +73,14 @@ func (f *chainFetcher) FetchBodies(_ context.Context, headers []*types.Header, _
 }
 
 // newDownloadingEngineServer returns an engine server whose downloader fetches blocks from fetcher.
-func newDownloadingEngineServer(t *testing.T, m *execmoduletester.ExecModuleTester, fetcher p2p.Fetcher) *EngineServer {
+func newDownloadingEngineServer(t *testing.T, m *execmoduletester.ExecModuleTester, module execmodule.ExecutionModule, fetcher p2p.Fetcher) *EngineServer {
 	t.Helper()
 	peerTracker := p2p.NewPeerTracker(m.Log, nil)
 	peerTracker.PeerConnected(p2p.PeerIdFromUint64(1))
 	bbd := p2p.NewBackwardBlockDownloader(m.Log, fetcher, peerTracker, t.TempDir())
 	syncCfg := m.Cfg().Sync
-	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), m.Log, m.ExecModule, m.BlockReader, m.DB, m.ChainConfig, syncCfg, bbd)
-	return NewEngineServer(m.Log, m.ChainConfig, m.ExecModule, downloader, false, false, false, true, nil, nil, 0, syncCfg.MaxReorgDepth)
+	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), m.Log, module, m.BlockReader, m.DB, m.ChainConfig, syncCfg, bbd)
+	return NewEngineServer(m.Log, m.ChainConfig, module, downloader, false, false, false, true, nil, nil, 0, syncCfg.MaxReorgDepth)
 }
 
 func newExecLagEngineServer(t *testing.T, loopBlockLimit uint, lag int) (*EngineServer, *blockgen.ChainPack) {
@@ -90,7 +91,7 @@ func newExecLagEngineServer(t *testing.T, loopBlockLimit uint, lag int) (*Engine
 	for _, b := range chainPack.Blocks {
 		fetcher.blocks[b.Hash()] = b
 	}
-	return newDownloadingEngineServer(t, m, fetcher), chainPack
+	return newDownloadingEngineServer(t, m, m.ExecModule, fetcher), chainPack
 }
 
 func TestNewPayloadBeyondLoopBlockLimitIsAccepted(t *testing.T) {

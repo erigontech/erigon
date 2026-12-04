@@ -66,7 +66,7 @@ func newEmptyBlobHashesChain(t *testing.T) emptyBlobHashesChain {
 	fetcher := &chainFetcher{blocks: map[common.Hash]*types.Block{
 		valid.Hash(): valid, invalid.Hash(): invalid, invalid2.Hash(): invalid2,
 	}}
-	return emptyBlobHashesChain{srv: newDownloadingEngineServer(t, m, fetcher), valid: valid, invalid: invalid, invalid2: invalid2}
+	return emptyBlobHashesChain{srv: newDownloadingEngineServer(t, m, m.ExecModule, fetcher), valid: valid, invalid: invalid, invalid2: invalid2}
 }
 
 func sendNewPayload(t *testing.T, srv *EngineServer, block *types.Block) *engine_types.PayloadStatus {
