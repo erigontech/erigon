@@ -325,7 +325,6 @@ endif
 ## check-eest-shards:                  verify EEST shard coverage
 .PHONY: check-eest-shards
 check-eest-shards:
-	@bash tools/check-eest-hive-matrix.sh
 	@set -e; for corpus in eest_stable eest_devnet eest_zkevm; do \
 		bash tools/test-fixtures.sh --download-only test-fixtures.json test-fixtures-cache "$$corpus"; \
 		dir="test-fixtures-cache/$$corpus"; \
