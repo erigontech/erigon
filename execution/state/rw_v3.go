@@ -609,46 +609,52 @@ func (c *versionedWriteCollector) WriteAccountStorage(address accounts.Address, 
 
 func (c *versionedWriteCollector) CreateContract(_ accounts.Address) error { return nil }
 
-// NotifyAccumulator sends a block's state changes to the accumulator. It reads every
-// account's latest state, so the block's writes must already be applied. StartChange
-// must be called on the accumulator first.
+// NotifyAccumulator records a block's changes from write sets supplied in
+// transaction order. All writes must already be applied so account reads see the
+// end-of-block state. Call StartChange on the accumulator first.
 func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.TemporalTx, blockWrites []WriteSetView) error {
 	if accumulator == nil {
 		return nil
 	}
 
-	latest := make(map[accounts.Address]accounts.Account, len(blockWrites))
-	account := func(addr accounts.Address) (accounts.Account, error) {
-		if acc, ok := latest[addr]; ok {
+	finalAccounts := make(map[accounts.Address]*accounts.Account, len(blockWrites))
+	loadAccountOrReportRemoval := func(addr accounts.Address) (*accounts.Account, error) {
+		if acc, ok := finalAccounts[addr]; ok {
 			return acc, nil
 		}
-		acc := accounts.NewAccount()
 		address := addr.Value()
 		v, _, err := rs.domains.GetLatest(kv.AccountsDomain, roTx, address[:])
 		if err != nil {
-			return accounts.Account{}, err
+			return nil, err
 		}
-		if len(v) > 0 {
-			if err := accounts.DeserialiseV3(&acc, v); err != nil {
-				return accounts.Account{}, err
-			}
+		if len(v) == 0 {
+			finalAccounts[addr] = nil
+			accumulator.DeleteAccount(address)
+			return nil, nil
 		}
-		latest[addr] = acc
-		return acc, nil
+		acc := accounts.NewAccount()
+		if err := accounts.DeserialiseV3(&acc, v); err != nil {
+			return nil, err
+		}
+		finalAccounts[addr] = &acc
+		return &acc, nil
 	}
 
-	// Every call for an address carries its final state, so a repeat would change nothing.
-	changed := make(map[accounts.Address]struct{}, len(blockWrites))
+	// Balance and nonce writes for an address all read the same end-of-block
+	// account. One update is enough until a removal replaces it.
+	reportedAccounts := make(map[accounts.Address]struct{}, len(blockWrites))
 	changeAccount := func(addr accounts.Address) error {
-		if _, ok := changed[addr]; ok {
+		if _, ok := reportedAccounts[addr]; ok {
 			return nil
 		}
-		changed[addr] = struct{}{}
-		acc, err := account(addr)
+		reportedAccounts[addr] = struct{}{}
+		acc, err := loadAccountOrReportRemoval(addr)
 		if err != nil {
 			return err
 		}
-		accumulator.ChangeAccount(addr.Value(), acc.Incarnation, accounts.SerialiseV3(&acc))
+		if acc != nil {
+			accumulator.ChangeAccount(addr.Value(), acc.Incarnation, accounts.SerialiseV3(acc))
+		}
 		return nil
 	}
 
@@ -659,16 +665,22 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 			keys = v.keys
 		}
 		for addr, write := range writes.Codes() {
-			acc, err := account(addr)
+			acc, err := loadAccountOrReportRemoval(addr)
 			if err != nil {
 				return err
+			}
+			if acc == nil {
+				continue
 			}
 			accumulator.ChangeCode(addr.Value(), acc.Incarnation, write.Val.Bytes)
 		}
 		for addr, byKey := range writes.Storages() {
-			acc, err := account(addr)
+			acc, err := loadAccountOrReportRemoval(addr)
 			if err != nil {
 				return err
+			}
+			if acc == nil {
+				continue
 			}
 			for key, write := range byKey {
 				accumulator.ChangeStorage(addr.Value(), acc.Incarnation, key.Value(), write.Val.Bytes())
@@ -680,6 +692,22 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 			}
 		}
 		for addr := range keys.Nonces() {
+			if err := changeAccount(addr); err != nil {
+				return err
+			}
+		}
+		if !writes.hasPath(SelfDestructPath) {
+			continue
+		}
+		for addr, write := range writes.SelfDestructs() {
+			if !write.Val {
+				continue
+			}
+			// A later transaction can fund this address again. Subscribers need the
+			// removal to discard its old storage. DeleteAccount also replaces any
+			// earlier account update, so record the final account again if it exists.
+			accumulator.DeleteAccount(addr.Value())
+			delete(reportedAccounts, addr)
 			if err := changeAccount(addr); err != nil {
 				return err
 			}
@@ -804,6 +832,9 @@ func (w *Writer) DeleteAccount(address accounts.Address, original *accounts.Acco
 	addressValue := address.Value()
 	if err := w.tx.DomainDel(kv.AccountsDomain, addressValue[:], w.txNum, nil); err != nil {
 		return err
+	}
+	if w.accumulator != nil {
+		w.accumulator.DeleteAccount(addressValue)
 	}
 	return nil
 }
