@@ -206,14 +206,15 @@ func (s *witnessState) CreateContract(address accounts.Address) error {
 	return nil
 }
 
-// pendingRoot returns the root the buffered writes give the state of nodes,
-// codes and root, the witness s was built from, leaving s as it is: the root
-// a flush of the same writes on a fresh witness state returns.
-func (s *witnessState) pendingRoot(nodes, codes [][]byte, root common.Hash) (common.Hash, error) {
-	fresh, err := newWitnessState(nodes, codes, root)
-	if err != nil {
-		return common.Hash{}, err
-	}
+// pendingRoot returns the root the buffered writes give the witness's state,
+// leaving s as it is: the root a flush of the same writes on a fresh witness
+// state returns. s's trie must be the witness's, which no flush has changed.
+func (s *witnessState) pendingRoot() (common.Hash, error) {
+	// The copy keeps the node hashes this caches: it rehashes only the paths
+	// the writes change.
+	s.t.Hash()
+	fresh := &witnessState{t: s.t.Copy()}
+	fresh.reset()
 	// flush sets the accounts' storage roots.
 	for addr, acc := range s.accounts {
 		if acc != nil {

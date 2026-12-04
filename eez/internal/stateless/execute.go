@@ -140,7 +140,7 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 		if len(at[n]) == 0 {
 			return nil
 		}
-		root, err := ws.pendingRoot(w.State, w.Codes, headers.parent.Root)
+		root, err := ws.pendingRoot()
 		if err != nil {
 			return fmt.Errorf("block %d: prefix of %d: %w", block.NumberU64(), n, err)
 		}

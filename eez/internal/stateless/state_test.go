@@ -156,10 +156,10 @@ func writeSlot(t *testing.T, ws *witnessState, slot common.Hash, value uint64) {
 	require.NoError(t, ws.WriteAccountStorage(addr, 0, accounts.InternKey(slot), uint256.Int{}, *uint256.NewInt(value)))
 }
 
-// TestPendingRootReadsTheWitnessAfresh: a slot one prefix writes and a later
+// TestPendingRootStartsFromTheWitness: a slot one prefix writes and a later
 // one clears leaves the parent's root. Flushed at the first prefix, the trie
 // would need, to clear it, a node the witness holds by hash only.
-func TestPendingRootReadsTheWitnessAfresh(t *testing.T) {
+func TestPendingRootStartsFromTheWitness(t *testing.T) {
 	var a, b, x common.Hash
 	for i := 1; i < 256 && a == (common.Hash{}); i++ {
 		for j := i + 1; j < 256; j++ {
@@ -186,11 +186,11 @@ func TestPendingRootReadsTheWitnessAfresh(t *testing.T) {
 	ws, err := newWitnessState(nodes, nil, pre)
 	require.NoError(t, err)
 	writeSlot(t, ws, x, 5)
-	set, err := ws.pendingRoot(nodes, nil, pre)
+	set, err := ws.pendingRoot()
 	require.NoError(t, err)
 	require.NotEqual(t, pre, set)
 	writeSlot(t, ws, x, 0)
-	cleared, err := ws.pendingRoot(nodes, nil, pre)
+	cleared, err := ws.pendingRoot()
 	require.NoError(t, err)
 	require.Equal(t, pre, cleared)
 	root, err := ws.flush()

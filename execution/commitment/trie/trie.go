@@ -715,6 +715,41 @@ func (t *Trie) Reset() {
 	resetRefs(t.RootNode)
 }
 
+// Copy returns a deep copy of t that keeps the node hashes t has cached:
+// changing either leaves the other as it is.
+func (t *Trie) Copy() *Trie {
+	c := *t
+	c.RootNode = copyNode(t.RootNode)
+	return &c
+}
+
+func copyNode(nd Node) Node {
+	switch n := nd.(type) {
+	case *ShortNode:
+		c := *n
+		c.Val = copyNode(n.Val)
+		return &c
+	case *DuoNode:
+		c := *n
+		c.child1, c.child2 = copyNode(n.child1), copyNode(n.child2)
+		return &c
+	case *FullNode:
+		c := *n
+		for i, child := range n.Children {
+			if child != nil {
+				c.Children[i] = copyNode(child)
+			}
+		}
+		return &c
+	case *AccountNode:
+		c := *n
+		c.Storage = copyNode(n.Storage)
+		return &c
+	}
+	// Hash, value and code nodes are replaced, never changed in place.
+	return nd
+}
+
 func (t *Trie) getHasher() *hasher {
 	return t.newHasherFunc()
 }
