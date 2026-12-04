@@ -35,7 +35,8 @@ const (
 	// that doesn't validate block content, just that snapshots aren't corrupted.
 	Blocks Check = "Blocks"
 
-	// HeaderNoGaps verifies the canonical chain in the database, from the first block above the
+	// HeaderNoGaps checks that each frozen header segment holds the headers of its first and last
+	// block, then verifies the canonical chain in the database, from the first block above the
 	// frozen files to the block below the Headers stage progress: each block has a header and a
 	// body whose txns are stored under consecutive ids and match the header's TxHash. A sender
 	// row may be absent or empty; otherwise it holds one sender per txn.

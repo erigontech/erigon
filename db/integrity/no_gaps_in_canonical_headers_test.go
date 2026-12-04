@@ -223,6 +223,9 @@ func TestNoGapsInCanonicalHeadersAcceptsMatchingBodies(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			db, hashes, _ := storeNoGapsChain(t, 3, tc.txns, tc.newTxn, tc.wrapped)
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				if err := tx.Put(kv.Senders, dbutils.BlockBodyKey(1, hashes[1]), []byte{}); err != nil {
+					return err
+				}
 				return tx.Delete(kv.Senders, dbutils.BlockBodyKey(2, hashes[2]))
 			}))
 
@@ -265,9 +268,9 @@ func TestNoGapsInCanonicalHeadersReportsBlockProblems(t *testing.T) {
 		"row under the next id": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
 			return moveTxnRow(tx, txnKey(bases[1].At(2)), txnKey(bases[1].At(3)))
 		}, "txns 3..3 not found: 1", 1},
-		"row under a longer key": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
-			return moveTxnRow(tx, txnKey(bases[1].At(1)), append(txnKey(bases[1].At(1)), 0))
-		}, "txn key 000000000000000200 is not 8 bytes: 1", 2},
+		"surplus row under a longer key": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
+			return tx.Put(kv.EthTx, append(txnKey(bases[1].At(1)), 0), []byte{1})
+		}, "txn key 000000000000000200 is not 8 bytes: 1", 1},
 		"rows end inside the block": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
 			return deleteTxnRows(tx, bases[2].At(2))
 		}, "txns 8..8 not found: 2", 1},
@@ -326,8 +329,11 @@ func TestNoGapsInCanonicalHeadersReportsBlockProblems(t *testing.T) {
 			if err := tx.Put(kv.BlockBody, dbutils.BlockBodyKey(2, hashes[2]), body); err != nil {
 				return err
 			}
+			if err := deleteTxnRows(tx, bases[2].At(1)); err != nil {
+				return err
+			}
 			return rawdb.WriteSenders(tx, hashes[2], 2, []common.Address{{1}})
-		}, "body not decodable: 2", 2},
+		}, "body not decodable: 2", 3},
 		"body txn count 2 under a header with txns": {func(tx kv.RwTx, hashes []common.Hash, bases []types.BaseTxnID) error {
 			if err := rawdb.WriteBodyForStorage(tx, hashes[2], 2, &types.BodyForStorage{BaseTxnID: bases[2], TxCount: 2}); err != nil {
 				return err
@@ -455,4 +461,27 @@ func TestNoGapsInCanonicalHeadersReturnsSetupErrors(t *testing.T) {
 	err = NoGapsInCanonicalHeaders(t.Context(), db, dbCanonicalBlocks{}, false)
 	require.ErrorContains(t, err, "read Headers stage progress: ")
 	require.ErrorContains(t, err, "value must be at least 8 bytes, got 1")
+}
+
+func TestWalkBodyTxnsKeepsNoTxnsAfterAProblem(t *testing.T) {
+	db, _, bases := storeNoGapsChain(t, 3, 3, legacyTxn, false)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error { return deleteTxnRows(tx, bases[1].At(1)) }))
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	first, end := bases[1].First(), bases[3].First()+3
+	ignore := func(error) error { return nil }
+
+	txns, next, err := walkBodyTxns(tx, first, end, 1, true, ignore)
+	require.NoError(t, err)
+	require.Equal(t, end, next)
+	require.Nil(t, txns)
+
+	txns, _, err = walkBodyTxns(tx, bases[2].First(), bases[2].First()+3, 2, false, ignore)
+	require.NoError(t, err)
+	require.Nil(t, txns)
+
+	txns, _, err = walkBodyTxns(tx, bases[2].First(), bases[2].First()+3, 2, true, ignore)
+	require.NoError(t, err)
+	require.Len(t, txns, 3)
 }

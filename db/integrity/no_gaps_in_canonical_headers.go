@@ -148,7 +148,7 @@ func readHeader(tx kv.Tx, hash common.Hash, blockNum uint64, report func(problem
 func checkBodyTxns(tx kv.Tx, header *types.Header, base types.BaseTxnID, count uint32, blockNum uint64, report func(problem error) error) error {
 	first := base.First()
 	end := first + uint64(count)
-	txns, next, err := walkBodyTxns(tx, first, end, blockNum, report)
+	txns, next, err := walkBodyTxns(tx, first, end, blockNum, header != nil, report)
 	if err != nil {
 		return err
 	}
@@ -163,9 +163,13 @@ func checkBodyTxns(tx kv.Tx, header *types.Header, base types.BaseTxnID, count u
 	return nil
 }
 
-func walkBodyTxns(tx kv.Tx, first, end, blockNum uint64, report func(problem error) error) (txns types.Transactions, next uint64, err error) {
+func walkBodyTxns(tx kv.Tx, first, end, blockNum uint64, keep bool, report func(problem error) error) (txns types.Transactions, next uint64, err error) {
 	if end <= first {
 		return nil, first, nil
+	}
+	problem := func(p error) error {
+		keep, txns = false, nil
+		return report(p)
 	}
 	rows, err := tx.Range(kv.EthTx, hexutil.EncodeTs(first), hexutil.EncodeTs(end), order.Asc, kv.Unlim)
 	if err != nil {
@@ -179,26 +183,28 @@ func walkBodyTxns(tx kv.Tx, first, end, blockNum uint64, report func(problem err
 			return nil, next, fmt.Errorf("read txns %d: %w", blockNum, err)
 		}
 		if len(k) != length.BlockNum {
-			if err := report(fmt.Errorf("txn key %x is not %d bytes: %d", k, length.BlockNum, blockNum)); err != nil {
+			if err := problem(fmt.Errorf("txn key %x is not %d bytes: %d", k, length.BlockNum, blockNum)); err != nil {
 				return nil, next, err
 			}
 			continue
 		}
 		id := binary.BigEndian.Uint64(k)
 		if id != next {
-			if err := report(fmt.Errorf("txns %d..%d not found: %d", next, id-1, blockNum)); err != nil {
+			if err := problem(fmt.Errorf("txns %d..%d not found: %d", next, id-1, blockNum)); err != nil {
 				return nil, next, err
 			}
 		}
 		next = id + 1
 		txn, err := types.DecodeTransaction(v)
 		if err != nil {
-			if err := report(fmt.Errorf("txn %d not decodable: %d: %w", id, blockNum, err)); err != nil {
+			if err := problem(fmt.Errorf("txn %d not decodable: %d: %w", id, blockNum, err)); err != nil {
 				return nil, next, err
 			}
 			continue
 		}
-		txns = append(txns, txn)
+		if keep {
+			txns = append(txns, txn)
+		}
 	}
 	return txns, next, nil
 }
