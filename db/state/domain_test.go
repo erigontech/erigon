@@ -799,7 +799,7 @@ func collateAndMerge(t *testing.T, tx kv.RwTx, d *Domain, txs uint64) {
 				return true
 			}
 			valuesOuts, indexOuts, historyOuts := domainRoTx.staticFilesInRange(r)
-			valuesIn, indexIn, historyIn, err := domainRoTx.mergeFiles(ctx, valuesOuts, indexOuts, historyOuts, r, nil, true, background.NewProgressSet())
+			valuesIn, indexIn, historyIn, err := domainRoTx.mergeFiles(ctx, valuesOuts, indexOuts, historyOuts, r, unpairedIndexFile{}, nil, true, background.NewProgressSet())
 			require.NoError(t, err)
 			//if valuesIn != nil && valuesIn.decompressor != nil {
 			//fmt.Printf("merge: %s\n", valuesIn.decompressor.FileName())
@@ -838,7 +838,7 @@ func collateAndMergeOnceWithScanPrune(t *testing.T, d *Domain, tx kv.RwTx, step 
 				return true
 			}
 			valuesOuts, indexOuts, historyOuts := domainRoTx.staticFilesInRange(r)
-			valuesIn, indexIn, historyIn, err := domainRoTx.mergeFiles(ctx, valuesOuts, indexOuts, historyOuts, r, nil, true, background.NewProgressSet())
+			valuesIn, indexIn, historyIn, err := domainRoTx.mergeFiles(ctx, valuesOuts, indexOuts, historyOuts, r, unpairedIndexFile{}, nil, true, background.NewProgressSet())
 			require.NoError(t, err)
 
 			d.integrateMergedDirtyFiles(valuesIn, indexIn, historyIn)
@@ -875,7 +875,7 @@ func collateAndMergeOnce(t *testing.T, d *Domain, tx kv.RwTx, step kv.Step, prun
 			break
 		}
 		valuesOuts, indexOuts, historyOuts := domainRoTx.staticFilesInRange(r)
-		valuesIn, indexIn, historyIn, err := domainRoTx.mergeFiles(ctx, valuesOuts, indexOuts, historyOuts, r, nil, true, background.NewProgressSet())
+		valuesIn, indexIn, historyIn, err := domainRoTx.mergeFiles(ctx, valuesOuts, indexOuts, historyOuts, r, unpairedIndexFile{}, nil, true, background.NewProgressSet())
 		require.NoError(t, err)
 
 		d.integrateMergedDirtyFiles(valuesIn, indexIn, historyIn)
@@ -1180,7 +1180,7 @@ func TestDomain_GetLatestMaxStepRejectsMergedFileSplit(t *testing.T) {
 	ranges := domainTx.findMergeRange(domainTx.files.EndTxNum(), 2*d.stepSize, 2*d.stepSize)
 	require.True(t, ranges.values.needMerge)
 	valuesOuts, indexOuts, historyOuts := domainTx.staticFilesInRange(ranges)
-	valuesIn, indexIn, historyIn, err := domainTx.mergeFiles(t.Context(), valuesOuts, indexOuts, historyOuts, ranges, nil, true, background.NewProgressSet())
+	valuesIn, indexIn, historyIn, err := domainTx.mergeFiles(t.Context(), valuesOuts, indexOuts, historyOuts, ranges, unpairedIndexFile{}, nil, true, background.NewProgressSet())
 	require.NoError(t, err)
 	d.integrateMergedDirtyFiles(valuesIn, indexIn, historyIn)
 	domainTx.Close()
@@ -1781,7 +1781,7 @@ func TestDomainContext_getFromFiles(t *testing.T) {
 		ranges := domainRoTx.findMergeRange(txFrom, txTo, txTo)
 		vl, il, hl := domainRoTx.staticFilesInRange(ranges)
 
-		dv, di, dh, err := domainRoTx.mergeFiles(ctx, vl, il, hl, ranges, nil, true, ps)
+		dv, di, dh, err := domainRoTx.mergeFiles(ctx, vl, il, hl, ranges, unpairedIndexFile{}, nil, true, ps)
 		require.NoError(t, err)
 
 		d.integrateMergedDirtyFiles(dv, di, dh)
@@ -3558,7 +3558,7 @@ func collateAndMergeWithCollisionRetry(t *testing.T, tx kv.RwTx, d *Domain, txs 
 	r := domainRoTx.findMergeRange(d.dirtyFilesEndTxNumMinimax(), d.dirtyFilesEndTxNumMinimax(), d.dirtyFilesEndTxNumMinimax())
 	if r.values.needMerge {
 		valuesOuts, indexOuts, historyOuts := domainRoTx.staticFilesInRange(r)
-		valuesIn, indexIn, historyIn, err := domainRoTx.mergeFiles(ctx, valuesOuts, indexOuts, historyOuts, r, nil, true, background.NewProgressSet())
+		valuesIn, indexIn, historyIn, err := domainRoTx.mergeFiles(ctx, valuesOuts, indexOuts, historyOuts, r, unpairedIndexFile{}, nil, true, background.NewProgressSet())
 		require.NoError(t, err)
 		d.integrateMergedDirtyFiles(valuesIn, indexIn, historyIn)
 	}
@@ -4090,7 +4090,7 @@ func mergeBtIndexOnce(t *testing.T, d *Domain) (merged *FilesItem, inputsSize in
 		require.True(t, item.bindex.InMem())
 		inputsSize += item.bindex.Size()
 	}
-	valuesIn, indexIn, historyIn, err := dc.mergeFiles(t.Context(), valuesOuts, indexOuts, historyOuts, r, nil, true, background.NewProgressSet())
+	valuesIn, indexIn, historyIn, err := dc.mergeFiles(t.Context(), valuesOuts, indexOuts, historyOuts, r, unpairedIndexFile{}, nil, true, background.NewProgressSet())
 	require.NoError(t, err)
 	d.integrateMergedDirtyFiles(valuesIn, indexIn, historyIn)
 	return valuesIn, inputsSize
@@ -4157,7 +4157,7 @@ func TestDomain_BtIndexInMemFailedMergeGivesInputsBack(t *testing.T) {
 	r := dc.findMergeRange(dc.files.EndTxNum(), maxSpan, maxSpan)
 	require.True(t, r.any())
 	valuesOuts, indexOuts, historyOuts := dc.staticFilesInRange(r)
-	valuesIn, indexIn, historyIn, err := dc.mergeFiles(t.Context(), valuesOuts, indexOuts, historyOuts, r, nil, true, background.NewProgressSet())
+	valuesIn, indexIn, historyIn, err := dc.mergeFiles(t.Context(), valuesOuts, indexOuts, historyOuts, r, unpairedIndexFile{}, nil, true, background.NewProgressSet())
 	dc.Close()
 	require.NoError(t, err)
 	_, retiring := residentBudgetBytes(d.btBudget)

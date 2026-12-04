@@ -1166,7 +1166,7 @@ func collateAndMergeHistory(tb testing.TB, db kv.RwDB, h *History, txs uint64, d
 			}
 			indexOuts, historyOuts, err := hc.staticFilesInRange(r)
 			require.NoError(err)
-			indexIn, historyIn, err := hc.mergeFiles(ctx, indexOuts, historyOuts, &r, background.NewProgressSet())
+			indexIn, historyIn, err := hc.mergeFiles(ctx, indexOuts, historyOuts, &r, unpairedIndexFile{}, background.NewProgressSet())
 			require.NoError(err)
 			h.integrateMergedDirtyFiles(indexIn, historyIn)
 			return false

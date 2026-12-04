@@ -1578,7 +1578,7 @@ func TestDomainMergeCancellationClosesOutput(t *testing.T) {
 	}
 	merge := func() {
 		t.Helper()
-		values, index, history, err := dt.mergeFiles(t.Context(), nil, nil, nil, r, nil, true, background.NewProgressSet())
+		values, index, history, err := dt.mergeFiles(t.Context(), nil, nil, nil, r, unpairedIndexFile{}, nil, true, background.NewProgressSet())
 		values.closeFiles()
 		index.closeFiles()
 		history.closeFiles()
@@ -1599,7 +1599,7 @@ func TestDomainMergeCancellationClosesOutput(t *testing.T) {
 		mergedData = data
 		cancel()
 	}
-	values, index, history, err := dt.mergeFiles(ctx, nil, nil, nil, r, nil, true, background.NewProgressSet())
+	values, index, history, err := dt.mergeFiles(ctx, nil, nil, nil, r, unpairedIndexFile{}, nil, true, background.NewProgressSet())
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, values)
 	require.Nil(t, index)
@@ -1664,7 +1664,7 @@ func TestHistoryMergeCancellationRemovesOutputs(t *testing.T) {
 			}
 			merge := func() {
 				t.Helper()
-				index, history, err := ht.mergeFiles(t.Context(), indexFiles, historyFiles, &r, ps)
+				index, history, err := ht.mergeFiles(t.Context(), indexFiles, historyFiles, &r, unpairedIndexFile{}, ps)
 				index.closeFiles()
 				history.closeFiles()
 				require.NoError(t, err)
@@ -1691,7 +1691,7 @@ func TestHistoryMergeCancellationRemovesOutputs(t *testing.T) {
 			case "history":
 				h._testBuildVIHook = func() { cancelBuild(nil) }
 			}
-			index, history, err := ht.mergeFiles(ctx, indexFiles, historyFiles, &r, ps)
+			index, history, err := ht.mergeFiles(ctx, indexFiles, historyFiles, &r, unpairedIndexFile{}, ps)
 			require.ErrorIs(t, err, context.Canceled)
 			require.Nil(t, index)
 			require.Nil(t, history)
