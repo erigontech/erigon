@@ -1100,7 +1100,13 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 				npWait += time.Since(npWaitStart)
 				npProcStart = time.Now()
 			}
+			cpTx := -1
+			if txResult.TxTask != nil {
+				cpTx = txResult.Index
+			}
+			cpEv('r', cpTx, 0)
 			blockResult, err = pe.processSingleResult(ctx, applyTx, txResult)
+			cpEv('d', cpTx, 0)
 		}
 		if logNpPhases {
 			npProc += time.Since(npProcStart)
@@ -1121,6 +1127,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 				pe.writeCount.Add(blockExecutor.blockIO.WriteCount())
 
 				pe.recordBlockExecMetrics(blockExecutor)
+				cpFlush(blockResult.BlockNum, len(blockExecutor.tasks))
 				if logNpPhases {
 					busy := time.Duration(blockExecutor.execCpuNanos.Load())
 					wall := npWait + npProc
@@ -1251,6 +1258,8 @@ func (pe *parallelExecutor) refreshApplyTx(ctx context.Context, applyTx kv.Tempo
 }
 
 func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.TemporalTx) (err error) {
+	cpEv('b', 0, 0)
+	defer cpEv('e', 0, 0)
 	prevAccountTx := map[common.Address]int{}
 	var blockStart state.StateReader
 	var scheduleable *blockExecutor
@@ -2908,6 +2917,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 func (be *blockExecutor) signalCommitted(tx int) {
 	be.wakeMu.Lock()
 	be.committedFrontier.Store(int64(tx))
+	cpEv('C', tx, 0)
 	waiters := be.wakeAt[tx]
 	waiters = append(waiters, be.wakeValidated[tx]...)
 	delete(be.wakeAt, tx)
