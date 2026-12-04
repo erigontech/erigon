@@ -269,14 +269,14 @@ func TestGetAttesterDutiesStallHorizon(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
 }
 
-func TestGetAttesterDutiesEmptyValidatorListUsesStallGate(t *testing.T) {
+func TestGetAttesterDutiesUnknownValidatorUsesStallGate(t *testing.T) {
 	f := newAttesterDutiesFixture(t, clparams.ElectraVersion)
 	targetEpoch := state.Epoch(f.head) + 3
 	setDutiesClockEpoch(f.h, targetEpoch)
 
 	path := "/eth/v1/validator/duties/attester/" + strconv.FormatUint(targetEpoch, 10)
 	request := func() *httptest.ResponseRecorder {
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`[]`))
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["`+strconv.Itoa(f.head.ValidatorLength())+`"]`))
 		req.Header.Set("Content-Type", "application/json")
 		recorder := httptest.NewRecorder()
 		f.h.mux.ServeHTTP(recorder, req)
@@ -432,8 +432,8 @@ func TestGetAttesterDutiesHeadSeedBounds(t *testing.T) {
 		{name: "clock_2_request_3_imported_above_head", clockLead: 2, epochLead: 3, body: validators, code: http.StatusOK, stallObserved: true, highestSeenOffset: 1},
 		{name: "clock_2_request_4", clockLead: 2, epochLead: 4, body: validators, code: http.StatusBadRequest},
 		{name: "beyond_old_head_cap", clockLead: 32, epochLead: 33, body: `["0"]`, code: http.StatusServiceUnavailable},
-		// An empty list still validates the target checkpoint it would fill from.
-		{name: "beyond_old_head_cap_stall", clockLead: 32, epochLead: 33, body: `[]`, code: http.StatusServiceUnavailable, stallObserved: true},
+		{name: "beyond_old_head_cap_stall", clockLead: 32, epochLead: 33, body: `["0"]`, code: http.StatusServiceUnavailable, stallObserved: true},
+		{name: "clock_2_request_3_empty", clockLead: 2, epochLead: 3, body: `[]`, code: http.StatusBadRequest, stallObserved: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clockEpoch := headEpoch + tc.clockLead
