@@ -294,15 +294,11 @@ func (dt *DomainRoTx) writeReceiptBoundary(ctx context.Context, tx kv.TemporalRw
 
 func (dt *DomainRoTx) clearReceiptRange(ctx context.Context, tx kv.RwTx, from, end, historyEnd uint64) error {
 	h := dt.ht.h
-	deleteRange := func(table string, lo, hi []byte) error {
-		if dr, ok := tx.(kv.HasDeleteRange); ok {
-			_, err := dr.DeleteRange(table, lo, hi)
-			return err
-		}
-		_, err := DeleteRangeFromTbl(ctx, table, lo, hi, math.MaxUint64, nil, dt.d.logger, tx)
-		return err
+	rangeDeleter, ok := tx.(kv.HasDeleteRange)
+	if !ok {
+		return fmt.Errorf("DeleteRange not supported by %T", tx)
 	}
-	if err := deleteRange(h.KeysTable, hexutil.EncodeTs(from), hexutil.EncodeTs(historyEnd)); err != nil {
+	if _, err := rangeDeleter.DeleteRange(h.KeysTable, hexutil.EncodeTs(from), hexutil.EncodeTs(historyEnd)); err != nil {
 		return err
 	}
 	keys := receiptKeys[dt.name]
@@ -313,7 +309,7 @@ func (dt *DomainRoTx) clearReceiptRange(ctx context.Context, tx kv.RwTx, from, e
 				hi := binary.BigEndian.AppendUint64(bytes.Clone(key), last)
 				// These keys end in a fixed-width number. A trailing zero gives
 				// an exclusive upper bound even when last is MaxUint64.
-				if err := deleteRange(table, lo, append(hi, 0)); err != nil {
+				if _, err := rangeDeleter.DeleteRange(table, lo, append(hi, 0)); err != nil {
 					return err
 				}
 			}

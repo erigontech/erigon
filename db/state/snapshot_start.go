@@ -137,7 +137,7 @@ func legacySnapshotStart(tx kv.Tx, name kv.Domain, table string, largeValues boo
 }
 
 // A ready domain returns a reservation if the builder still needs to record it in MDBX.
-func (d *Domain) checkSnapshotStep(tx kv.Tx, next, step kv.Step) (bool, *snapshotStart, error) {
+func (d *Domain) checkSnapshotStep(tx kv.Tx, next, step, buildEnd kv.Step) (bool, *snapshotStart, error) {
 	receipt := isReceiptDomain(d.Name)
 	if next != 0 && (step != next || !receipt) {
 		return step == next, nil, nil
@@ -167,12 +167,20 @@ func (d *Domain) checkSnapshotStep(tx kv.Tx, next, step kv.Step) (bool, *snapsho
 		ready = kv.Step(s.firstTxNum/d.stepSize) == step
 		reserved = s.frozenEnd >= end
 	}
-	if !ready || reserved {
+	if !ready || (reserved && (!receipt || s.frozenEnd >= buildEnd.ToTxNum(d.stepSize))) {
 		return ready, nil, nil
 	}
 	if receipt {
-		if ready, err := d.receiptStepComplete(tx, end); err != nil || !ready {
+		through, err := d.receiptBuildEnd(tx, buildEnd)
+		if err != nil {
 			return false, nil, err
+		}
+		end = through.ToTxNum(d.stepSize)
+		if reserved && s.frozenEnd >= end {
+			return true, nil, nil
+		}
+		if through <= step {
+			return false, nil, nil
 		}
 	}
 	if step != 0 || receipt {
@@ -183,13 +191,21 @@ func (d *Domain) checkSnapshotStep(tx kv.Tx, next, step kv.Step) (bool, *snapsho
 
 // An aligned receipt domain with a published prefix holds the shared visible end there until its next step is ready.
 // Check the whole step before collation. Fileless and unaligned domains can wait independently.
-func (at *AggregatorRoTx) prepareBuildStep(ctx context.Context, db kv.RoDB, step kv.Step) ([]*Domain, error) {
+func (at *AggregatorRoTx) prepareBuildStep(ctx context.Context, db kv.RoDB, step, buildEnd kv.Step) ([]*Domain, error) {
 	writer, _ := db.(kv.RwDB)
 	writable := writer != nil && !writer.ReadOnly()
 	domains := make([]*Domain, 0, len(at.d))
 	var needsWrite bool
 	check := func(tx kv.Tx, rw kv.RwTx) error {
 		domains = domains[:0]
+		end := step + 1
+		if rw != nil && buildEnd > end {
+			var err error
+			end, err = at.sharedReceiptBuildEnd(tx, step, buildEnd)
+			if err != nil {
+				return err
+			}
+		}
 		for id, dt := range at.d {
 			if dt == nil || !dt.d.Enabled {
 				continue
@@ -199,7 +215,7 @@ func (at *AggregatorRoTx) prepareBuildStep(ctx context.Context, db kv.RoDB, step
 			if step < next {
 				continue
 			}
-			ready, reservation, err := d.checkSnapshotStep(tx, next, step)
+			ready, reservation, err := d.checkSnapshotStep(tx, next, step, end)
 			if err != nil {
 				return fmt.Errorf("checking %s snapshot start: %w", d.Name, err)
 			}
@@ -238,4 +254,32 @@ func (at *AggregatorRoTx) prepareBuildStep(ctx context.Context, db kv.RoDB, step
 		}
 	}
 	return domains, nil
+}
+
+// Reserve only steps the shared build can reach. Otherwise a later backfill
+// would skip the unpublished range when it resumes at the reservation.
+func (at *AggregatorRoTx) sharedReceiptBuildEnd(tx kv.Tx, step, end kv.Step) (kv.Step, error) {
+	for _, id := range []kv.Domain{kv.ReceiptDomain, kv.RCacheDomain} {
+		dt := at.d[id]
+		if dt == nil || !dt.d.Enabled || at.visible.unalignedDomain[id] {
+			continue
+		}
+		published := dt.FirstStepNotInFiles()
+		if step < published {
+			// Recheck this domain when the build reaches its next file.
+			end = min(end, published)
+			continue
+		}
+		complete, err := dt.d.receiptBuildEnd(tx, end)
+		if err != nil {
+			return 0, err
+		}
+		if published == 0 && complete <= step {
+			// A fileless domain can sit out this step. Check again before
+			// reserving later steps in case its first file becomes eligible.
+			complete = step + 1
+		}
+		end = min(end, complete)
+	}
+	return end, nil
 }

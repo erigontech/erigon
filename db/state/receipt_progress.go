@@ -76,14 +76,17 @@ func (at *AggregatorRoTx) beginReceiptBackfill(tx kv.RwTx, domain kv.Domain, tar
 	return next, saveReceiptBackfillProgress(tx, domain, next, target)
 }
 
-// Only a pending backfill can owe receipts below the builder's collation limit.
-// Both the checkpoint and stepEnd are exclusive. Without a checkpoint, next and target are zero.
-func (d *Domain) receiptStepComplete(tx kv.Tx, stepEnd uint64) (bool, error) {
+// A pending backfill can publish only whole steps below its next transaction.
+// A completed or absent checkpoint leaves the build range unchanged.
+func (d *Domain) receiptBuildEnd(tx kv.Tx, end kv.Step) (kv.Step, error) {
 	next, target, _, err := ReceiptBackfillProgress(tx, d.Name)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	return next >= target || next >= stepEnd, nil
+	if next < target {
+		end = min(end, kv.Step(next/d.stepSize))
+	}
+	return end, nil
 }
 
 func unwindReceiptBackfill(tx kv.RwTx, domain kv.Domain, end uint64) error {

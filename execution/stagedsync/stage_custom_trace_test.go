@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
+	"github.com/erigontech/erigon/cmd/utils/app"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -40,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	dbstate "github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/db/state/changeset"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/stagedsync"
@@ -105,7 +107,62 @@ func TestCustomTraceReceiptDomain(t *testing.T) {
 	require.NoError(stagedsync.SpawnCustomTrace(stageCfg, ctx, m.Log))
 }
 
+func TestCustomTraceResetRespectsRemainingReceiptFiles(t *testing.T) {
+	const size = 5
+	for _, tc := range []struct {
+		name     string
+		filesEnd uint64
+	}{{"keep_files", size}, {"remove_files", 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dirs := datadir.New(t.TempDir())
+			db := temporaltest.NewTestDB(t, dirs, temporaltest.WithStepSize(size))
+			agg := db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
+			tx, doms := temporaltest.NewTestTxSD(t, db)
+			require.NoError(t, rawtemporaldb.AppendReceiptMetadata(doms.AsPutDel(tx), 1, 21_000, 0, 1))
+			hash := common.Hash{1}
+			var undo changeset.StateChangeSet
+			receipts := &undo.Diffs[kv.ReceiptDomain]
+			receipts.DomainUpdate(rawtemporaldb.LogIndexAfterTxKey, 0, nil)
+			frozen := receipts.GetDiffSet()
+			receipts.DomainUpdate(rawtemporaldb.LogIndexAfterTxKey, 1, []byte{1})
+			require.NoError(t, changeset.WriteDiffSet(tx, 1, hash, &undo))
+			require.NoError(t, doms.Commit(ctx, tx))
+			require.NoError(t, db.BuildFiles2(ctx, 0, 1, size-1, false))
+			agg.WaitForFiles()
+			files := agg.BeginFilesRo()
+			require.EqualValues(t, size, files.TxNumsInFiles(kv.ReceiptDomain))
+			files.Close()
+			if tc.filesEnd == 0 {
+				agg.CloseFilesNoReopen()
+				require.NoError(t, app.DeleteStateSnapshots(app.DeleteStateSnapshotsArgs{Dirs: dirs, DomainNames: []string{"receipt"}, StepRange: "0+"}))
+				require.NoError(t, agg.ReloadFiles())
+			}
+			require.NoError(t, stagedsync.StageCustomTraceReset(ctx, db, stagedsync.Produce{ReceiptDomain: true}))
+			require.NoError(t, db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
+				batch, err := dbstate.BeginReceiptBackfill(tx, []kv.Domain{kv.ReceiptDomain}, 2*size)
+				require.NoError(t, err)
+				require.Equal(t, tc.filesEnd, batch.FirstTxNum())
+				diff, found, err := changeset.ReadDiffSet(tx, 1, hash)
+				require.NoError(t, err)
+				require.True(t, found)
+				if tc.filesEnd == 0 {
+					require.Empty(t, diff[kv.ReceiptDomain])
+				} else {
+					require.Equal(t, frozen, diff[kv.ReceiptDomain])
+				}
+				return nil
+			}))
+		})
+	}
+}
+
 func TestCustomTracePublishesFilesAfterCompletedReplay(t *testing.T) {
+	t.Run("publish", func(t *testing.T) { testCustomTracePublication(t, false) })
+	t.Run("cancel_during_build", func(t *testing.T) { testCustomTracePublication(t, true) })
+}
+
+func testCustomTracePublication(t *testing.T, cancelDuringBuild bool) {
 	ctx := t.Context()
 	dirs := datadir.New(t.TempDir())
 	db := temporaltest.NewTestDB(t, dirs, temporaltest.WithStepSize(4))
@@ -150,13 +207,27 @@ func TestCustomTracePublishesFilesAfterCompletedReplay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// Join the file jobs that run under the test clock before leaving the bubble.
 		defer agg.StopMaintenance()
+		runCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 		result := make(chan error, 1)
-		go func() { result <- stagedsync.SpawnCustomTrace(cfg, t.Context(), log.New()) }()
+		go func() { result <- stagedsync.SpawnCustomTrace(cfg, runCtx, log.New()) }()
 		synctest.Wait()
+		if cancelDuringBuild {
+			cancel()
+			synctest.Wait()
+			assert.Empty(t, result, "the command must drain the running build before returning")
+		}
 		close(release)
 		<-previousBuild
-		require.NoError(t, <-result)
+		if cancelDuringBuild {
+			require.ErrorIs(t, <-result, context.Canceled)
+		} else {
+			require.NoError(t, <-result)
+		}
 	})
+	if cancelDuringBuild {
+		return
+	}
 	require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
 		// Block 2 ends at transaction 8. Only the first two four-transaction steps can be published.
 		require.Equal(t, uint64(8), tx.Debug().TxNumsInFiles(kv.ReceiptDomain))
@@ -185,6 +256,9 @@ func (db afterReceiptBackfillCommit) BuildFiles2(ctx context.Context, from, to k
 }
 
 func TestCustomTraceResumesReceiptHistory(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running receipt replay and reorg scenarios")
+	}
 	saved := statecfg.Schema.RCacheDomain
 	statecfg.EnableHistoricalRCache()
 	t.Cleanup(func() { statecfg.Schema.RCacheDomain = saved })

@@ -1054,16 +1054,24 @@ func (sf AggV3StaticFiles) CleanupOnError() {
 
 var errStepNotReady = errors.New("step not ready")
 
-func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, collateToTxNum uint64, limiter *semaphore.Weighted, filesDone <-chan struct{}) error {
-	if stepLastTxNum := step.LastTxNum(a.stepSize.Load()); stepLastTxNum > collateToTxNum {
-		a.logger.Debug("[snapshots] holding state collation until no unwind can reach the step",
-			"step", step, "stepLastTxNum", stepLastTxNum, "collateToTxNum", collateToTxNum,
-			"lastStepInDB", lastIdInDB(db, a.d[kv.AccountsDomain]))
-		return errStepNotReady
+// The collation limit includes its last transaction. The build range ends before toStep.
+func (a *Aggregator) snapshotBuildEnd(toStep kv.Step, collateToTxNum uint64) kv.Step {
+	endTxNum := collateToTxNum
+	if endTxNum < math.MaxUint64 {
+		endTxNum++
 	}
+	end := kv.Step(endTxNum / a.StepSize())
+	if end < toStep {
+		a.logger.Debug("[snapshots] holding state collation until no unwind can reach the step",
+			"step", end, "collateToTxNum", collateToTxNum, "requestedEndStep", toStep)
+	}
+	return min(toStep, end)
+}
+
+func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step, buildEnd kv.Step, limiter *semaphore.Weighted, filesDone <-chan struct{}) error {
 	ac := a.BeginFilesRo()
 	defer ac.Close()
-	domains, err := ac.prepareBuildStep(ctx, db, step)
+	domains, err := ac.prepareBuildStep(ctx, db, step, buildEnd)
 	if err != nil {
 		return err
 	}
@@ -1194,11 +1202,12 @@ func (a *Aggregator) BuildFiles2(ctx context.Context, db kv.RoDB, fromStep, toSt
 	}
 	started := a.background.TryGo(func() {
 		defer a.buildingFiles.Store(false)
+		toStep = a.snapshotBuildEnd(toStep, collateToTxNum)
 		if toStep > fromStep {
 			log.Info("[agg] build", "fromStep", fromStep, "toStep", toStep)
 		}
 		for step := fromStep; step < toStep; step++ { //`step` must be fully-written - means `step+1` records must be visible
-			if err := a.buildFiles(ctx, db, step, collateToTxNum, nil, nil); err != nil {
+			if err := a.buildFiles(ctx, db, step, toStep, nil, nil); err != nil {
 				if errors.Is(err, errStepNotReady) {
 					break
 				}
@@ -2372,12 +2381,10 @@ func (a *Aggregator) buildFilesInBackground(db kv.RoDB, toTxNum uint64, doMerge 
 			}
 		}
 
-		// trying to create as much small-step-files as possible:
-		// - to reduce amount of small merges
-		// - to remove old data from db as early as possible
-		// - during files build, may happen commit of new data. on each loop step getting latest id in db
-		for ; step < lastInDB; step++ { //`step` must be fully-written - means `step+1` records must be visible
-			if err := a.buildFiles(a.ctx, db, step, collateToTxNum, limiter, fin); err != nil {
+		// Build all eligible steps before merging so the next prune can reclaim their MDBX rows.
+		buildEnd := a.snapshotBuildEnd(lastInDB, collateToTxNum)
+		for ; step < buildEnd; step++ {
+			if err := a.buildFiles(a.ctx, db, step, buildEnd, limiter, fin); err != nil {
 				if errors.Is(err, errStepNotReady) {
 					break
 				}

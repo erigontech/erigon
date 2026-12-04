@@ -141,6 +141,11 @@ if it was rebuilding both. The command resumes from the published files or its
 saved checkpoint. It commits each batch with its checkpoint, so unfinished steps
 stay writable across restarts. An ordinary node upgrade needs no receipt replay.
 
+After a reset or an interruption, an aligned receipt domain with existing files
+holds the shared snapshot build at its first incomplete step. If Erigon logs
+`domain snapshot deferred`, resume the backfill for that domain. New state
+snapshots can advance as each step becomes complete.
+
 ## How to re-generate optional Domain/Index
 
 ```sh

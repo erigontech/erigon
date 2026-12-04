@@ -35,6 +35,20 @@ import (
 	"github.com/erigontech/erigon/db/state/changeset"
 )
 
+type receiptTxWithoutRangeDelete struct{ kv.TemporalRwTx }
+
+func (tx receiptTxWithoutRangeDelete) AggTx() any { return state.AggTx(tx.TemporalRwTx) }
+
+func TestReceiptBackfillRequiresRangeDelete(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(5))
+	tx, err := db.BeginTemporalRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	batch, err := state.BeginReceiptBackfill(receiptTxWithoutRangeDelete{tx}, []kv.Domain{kv.ReceiptDomain}, 10)
+	require.NoError(t, err)
+	require.ErrorContains(t, batch.Replace(t.Context(), 10, 10), "DeleteRange not supported")
+}
+
 func TestReceiptBackfillAbortPreservesDataAndCheckpoints(t *testing.T) {
 	ctx := t.Context()
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(5))
