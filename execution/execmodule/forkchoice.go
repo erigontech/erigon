@@ -433,7 +433,20 @@ func (e *ExecModule) unwindIfNeeded(
 		}
 		if canonicalSegment.number > 0 {
 			if err := e.engine.VerifyHeader(chainReader, h, true); err != nil {
-				return nil, nil, err
+				if !errors.Is(err, rules.ErrInvalidBlock) {
+					return nil, nil, err
+				}
+				result := &ForkChoiceResult{Status: ExecutionStatusBadBlock, ValidationError: err.Error()}
+				executedTo, readErr := stages.GetStageProgress(tx, stages.Execution)
+				if readErr != nil {
+					return nil, nil, readErr
+				}
+				// Parents above the fork point are on the proposed branch. The
+				// canonical parent at the fork point may also be ahead of execution.
+				if e.IsValidated(h.ParentHash) || (canonicalSegment.number-1 == unwindTarget && unwindTarget <= executedTo) {
+					result.LatestValidHash = h.ParentHash
+				}
+				return result, nil, nil
 			}
 			if err := e.engine.VerifyUncles(chainReader, h, b.Uncles); err != nil {
 				return nil, nil, err
