@@ -665,7 +665,7 @@ func pendingActivationHead(t *testing.T, head *state.CachingBeaconState) {
 	cfg := head.BeaconConfig()
 	cfg.MaxSeedLookahead = 1
 	for index := range head.ValidatorLength() {
-		validator := head.ValidatorSet().Get(index)
+		validator := head.ValidatorSet().Get(index).Clone()
 		validator.SetPublicKey([48]byte(bls.CompressPublicKey(attesterKey(t, uint64(index)).PublicKey())))
 		head.SetValidatorAtIndex(index, validator)
 	}
