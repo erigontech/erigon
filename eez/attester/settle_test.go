@@ -17,7 +17,6 @@
 package attester
 
 import (
-	"context"
 	"encoding/json"
 	"math/big"
 	"testing"
@@ -67,12 +66,12 @@ func (r *request) admit() (*settlement, error) {
 }
 
 // settle reads r's input and runs every gate over it, as Finalize does.
-func (r *request) settle(ctx context.Context) (*settlement, common.Hash, error) {
+func (r *request) settle() (*settlement, common.Hash, error) {
 	in, err := readInput(r.input)
 	if err != nil {
 		return nil, common.Hash{}, at("post_batch_calldata", err)
 	}
-	return settle(ctx, r.profile, r.window, r.pre, in)
+	return settle(r.profile, r.window, r.pre, in)
 }
 
 // withBatch returns r submitting b, re-encoded canonically.
@@ -203,7 +202,7 @@ func TestSettleRecordedBatches(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			w := loadWindow(t, name)
 			r := newRequest(t, w)
-			_, hash, err := r.settle(t.Context())
+			_, hash, err := r.settle()
 			if name == "captured-devnet-window-468" {
 				require.ErrorContains(t, err, "needs the live profile")
 				return
@@ -233,12 +232,12 @@ func TestRefusalNamesItsGate(t *testing.T) {
 		b := w.batch(t)
 		edit(b)
 		bad := r.withBatch(t, b)
-		_, _, err := bad.settle(t.Context())
+		_, _, err := bad.settle()
 		require.Error(t, err, gate)
 		require.Equal(t, gate, refusalOf(err).gate, "%v", err)
 	}
 	truncated := *r
 	truncated.input = &provepb.SettlementInput{AbiCalldata: w.PostBatch[:8]}
-	_, _, err := truncated.settle(t.Context())
+	_, _, err := truncated.settle()
 	require.Equal(t, "post_batch_calldata", refusalOf(err).gate, "%v", err)
 }

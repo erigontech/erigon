@@ -160,7 +160,7 @@ func TestProvenance(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			w := loadWindow(t, c.window)
 			r := newRequest(t, w)
-			s, _, err := r.settle(t.Context())
+			s, _, err := r.settle()
 			require.NoError(t, err)
 			keys := map[common.Address]l1.Key{r.profile.proofSystem: {VKey: r.profile.vkey, Signer: attester}}
 			if c.keys != nil {
@@ -239,7 +239,7 @@ func (h *hanging) Head(ctx context.Context) (*l1.Header, error) {
 func TestProvenanceFailsClosed(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-anchor-402")
 	r := newRequest(t, w)
-	s, _, err := r.settle(t.Context())
+	s, _, err := r.settle()
 	require.NoError(t, err)
 	registry := common.HexToAddress("0x01")
 	synctest.Test(t, func(t *testing.T) {
@@ -259,7 +259,7 @@ func TestProvenanceFailsClosed(t *testing.T) {
 func TestProvenanceHead(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-anchor-402")
 	r := newRequest(t, w)
-	s, _, err := r.settle(t.Context())
+	s, _, err := r.settle()
 	require.NoError(t, err)
 	registry := common.HexToAddress("0x01")
 	block := func(number uint64, hash, parent, root common.Hash) *recording.Block {

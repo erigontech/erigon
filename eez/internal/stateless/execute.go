@@ -59,7 +59,10 @@ type Result struct {
 	// TxStateRoots holds the state root after each transaction, with
 	// WithTxStateRoots.
 	TxStateRoots []common.Hash
-	Receipts     types.Receipts
+	// PrefixRoots are the state roots after the prefixes of
+	// WithPrefixRoots, in its order.
+	PrefixRoots []common.Hash
+	Receipts    types.Receipts
 }
 
 // Option configures Execute.
@@ -67,11 +70,20 @@ type Option func(*options)
 
 type options struct {
 	txStateRoots bool
+	prefixes     []int
 }
 
 // WithTxStateRoots records the state root after each transaction.
 func WithTxStateRoots() Option {
 	return func(o *options) { o.txStateRoots = true }
+}
+
+// WithPrefixRoots records, for each n of prefixes, the state root after the
+// block's initialization and its first n transactions, before finalization.
+// A root is hashed at those points only: the witness need not hold the nodes
+// a root after any other transaction reads.
+func WithPrefixRoots(prefixes []int) Option {
+	return func(o *options) { o.prefixes = prefixes }
 }
 
 // Verify executes block on its witness and requires the header's state root.
@@ -111,6 +123,20 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 	}
 	ibs := state.New(ws)
 	defer ibs.Close()
+	txs := block.Transactions()
+	at := make(map[int][]int, len(o.prefixes))
+	for i, n := range o.prefixes {
+		if n < 0 || n > len(txs) {
+			return nil, fmt.Errorf("block %d: prefix of %d of %d transactions", block.NumberU64(), n, len(txs))
+		}
+		at[n] = append(at[n], i)
+	}
+	res := &Result{PrefixRoots: make([]common.Hash, len(o.prefixes))}
+	record := func(n int, root common.Hash) {
+		for _, i := range at[n] {
+			res.PrefixRoots[i] = root
+		}
+	}
 
 	logger := log.Root()
 	evm := protocol.CreateEVM(chainConfig, headers.blockHash, engine, accounts.InternAddress(header.Coinbase), ibs, header, vm.Config{})
@@ -124,11 +150,17 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 	if err := receipts.EndTx(ibs, chainRules, ws); err != nil {
 		return nil, fmt.Errorf("block %d: initialize: %w", block.NumberU64(), err)
 	}
+	if len(at[0]) > 0 {
+		root, err := ws.flush()
+		if err != nil {
+			return nil, err
+		}
+		record(0, root)
+	}
 
-	res := &Result{}
 	gp := new(protocol.GasPool).AddGas(header.GasLimit).AddBlobGas(chainConfig.GetMaxBlobGasPerBlock(header.Time))
 	var gasUsed protocol.GasUsed
-	for i, txn := range block.Transactions() {
+	for i, txn := range txs {
 		ibs.SetTxContext(block.NumberU64(), i)
 		if err := protocol.CheckTxGas(engine, chainRules.IsAmsterdam, txn, gp); err != nil {
 			return nil, fmt.Errorf("block %d: transaction %d: %w", block.NumberU64(), i, err)
@@ -142,12 +174,15 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 			return nil, fmt.Errorf("block %d: transaction %d: %w", block.NumberU64(), i, err)
 		}
 		res.Receipts = append(res.Receipts, receipt)
-		if o.txStateRoots {
+		if o.txStateRoots || len(at[i+1]) > 0 {
 			root, err := ws.flush()
 			if err != nil {
 				return nil, err
 			}
-			res.TxStateRoots = append(res.TxStateRoots, root)
+			if o.txStateRoots {
+				res.TxStateRoots = append(res.TxStateRoots, root)
+			}
+			record(i+1, root)
 		}
 	}
 	// A BLOCKHASH the witness headers miss, which a caller frame absorbs, is

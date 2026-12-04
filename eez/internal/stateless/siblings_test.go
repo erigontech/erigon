@@ -17,13 +17,14 @@
 package stateless
 
 import (
-	"context"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 // TestSiblingsSettledRoots seals the siblings of each recorded terminal block
@@ -69,19 +70,57 @@ func TestSiblingsRefusesALongerPrefix(t *testing.T) {
 	require.ErrorContains(t, err, "prefix of 3 of 2 transactions")
 }
 
-// TestSealStopsWithItsContext: once ctx ends, Seal executes no prefix; the
-// prefix of every transaction is the block, which it does not execute.
-func TestSealStopsWithItsContext(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
+// TestSiblingsAsExecutedPrefixes: the siblings one execution seals are those
+// of each prefix executed as a block of its own, on every recorded window.
+func TestSiblingsAsExecutedPrefixes(t *testing.T) {
+	for _, name := range []string{
+		"captured-devnet-window-84", "captured-devnet-window-468", "captured-devnet-anchor-402",
+		"captured-devnet-inbound-624", "captured-devnet-outbound-630", "captured-devnet-outbound-678", "captured-devnet-mixed-774",
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := loadWindow(t, name)
+			last := len(w.blocks) - 1
+			block := w.blocks[last]
+			txs := block.Transactions()
+			prefixes := []int{0}
+			for i, tx := range txs {
+				if tx.Type() != protocol.SystemTxType || i+1 == len(txs) || txs[i+1].Type() == protocol.SystemTxType {
+					prefixes = append(prefixes, i+1)
+				}
+			}
+			full, hashes, err := Siblings(w.config, w.engine, block, w.witness(last), prefixes)
+			require.NoError(t, err)
+			for i, n := range prefixes {
+				h := types.CopyHeader(block.Header())
+				h.TxHash = types.DeriveSha(txs[:n])
+				h.ReceiptHash = types.DeriveSha(full.Receipts[:n])
+				h.Bloom = types.CreateBloom(full.Receipts[:n])
+				h.GasUsed = 0
+				if n > 0 {
+					h.GasUsed = full.Receipts[n-1].CumulativeGasUsed
+				}
+				res, err := Execute(w.config, w.engine, types.NewBlockFromStorage(h.Hash(), h, txs[:n], nil, block.Withdrawals(), nil), w.witness(last))
+				require.NoError(t, err, "prefix of %d", n)
+				sealed := types.CopyHeader(h)
+				sealed.Root = res.StateRoot
+				require.Equal(t, sealed.Hash(), hashes[i], "prefix of %d", n)
+			}
+		})
+	}
+}
+
+// TestSiblingsRefuseAStatefulFinalization: where finalization changes the
+// state, the roots before it are not the prefixes' as blocks.
+func TestSiblingsRefuseAStatefulFinalization(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-outbound-630")
 	last := len(w.blocks) - 1
-	terminal := w.blocks[last]
-	full, err := Verify(w.config, w.engine, terminal, w.witness(last))
+	block := w.blocks[last]
+	prefixes := []int{0, len(block.Transactions())}
+	res, err := Verify(w.config, w.engine, block, w.witness(last), WithPrefixRoots(append(slices.Clone(prefixes), len(block.Transactions()))))
 	require.NoError(t, err)
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	_, err = Seal(ctx, w.config, w.engine, terminal, w.witness(last), full.Receipts, []int{0})
-	require.ErrorIs(t, err, context.Canceled)
-	hashes, err := Seal(ctx, w.config, w.engine, terminal, w.witness(last), full.Receipts, []int{len(terminal.Transactions())})
+	_, err = siblingHashes(block, res, prefixes)
 	require.NoError(t, err)
-	require.Equal(t, []common.Hash{terminal.Hash()}, hashes)
+	res.StateRoot[0] ^= 1
+	_, err = siblingHashes(block, res, prefixes)
+	require.ErrorIs(t, err, errFinalization)
 }

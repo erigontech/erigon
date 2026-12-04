@@ -17,7 +17,6 @@
 package attester
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -62,10 +61,7 @@ func TestReplayRecordedWindows(t *testing.T) {
 					outbound++
 				}
 			}
-			require.Nil(t, terminal.sealed, "a block's check seals none of its candidates")
-			sealed, err := terminal.siblings(t.Context())
-			require.NoError(t, err)
-			require.Equal(t, roots, sealed)
+			require.Equal(t, roots, terminal.sealed)
 			require.Len(t, terminal.outbound, outbound)
 			for _, o := range terminal.outbound {
 				require.NotNil(t, o.event)
@@ -127,22 +123,4 @@ func TestCheckpoints(t *testing.T) {
 	// [load, user] x4, then 4 deliveries.
 	require.Equal(t, []int{0, 2, 4, 6, 8, 9, 10, 11, 12}, checkpoints(txs))
 	require.Equal(t, []int{0}, checkpoints(nil))
-}
-
-// TestSiblingsKeepALateSeal: a seal that completes as its context ends is
-// kept for the next Finalize.
-func TestSiblingsKeepALateSeal(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	want := []common.Hash{{1}}
-	c := &checked{plan: []int{0}, seal: func(context.Context) ([]common.Hash, error) {
-		cancel()
-		return want, nil
-	}}
-	got, err := c.siblings(ctx)
-	require.NoError(t, err)
-	require.Equal(t, want, got)
-	c.seal = nil
-	got, err = c.siblings(t.Context())
-	require.NoError(t, err)
-	require.Equal(t, want, got)
 }
