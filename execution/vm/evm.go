@@ -47,6 +47,15 @@ func (evm *EVM) isProtocolVerifier(addr accounts.Address) bool {
 	return evm.chainRules.IsBogota && types.FrameVerifierGas(addr.Value()) != 0
 }
 
+// CallDelegation returns the designation used to price a call. A protocol
+// verifier rejects ordinary calls without consulting the code at its address.
+func (evm *EVM) CallDelegation(addr accounts.Address) (accounts.Address, bool, error) {
+	if evm.isProtocolVerifier(addr) {
+		return accounts.NilAddress, false, nil
+	}
+	return evm.intraBlockState.GetDelegatedDesignation(addr)
+}
+
 func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 	if !evm.chainRules.IsBogota {
 		return evm.intraBlockState.ResolveCode(addr, evm.chainRules.IsPrague)
@@ -63,6 +72,8 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 		return code, nil
 	}
 	if evm.isProtocolVerifier(target) {
+		// The delegation accesses the verifier even though it supplies no code.
+		evm.intraBlockState.MarkAddressAccess(target, false)
 		return accounts.EmptyCode, nil
 	}
 	return evm.intraBlockState.ResolveCode(target, false)

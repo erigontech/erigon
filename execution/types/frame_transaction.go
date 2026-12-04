@@ -222,13 +222,13 @@ func (tx *FrameTransaction) Validate() error {
 		}
 		if frame.Mode == FrameProof {
 			if i > 0 && tx.Frames[i-1].Mode != FrameProof {
-				return fmt.Errorf("proof frame %d follows a non-proof frame", i)
+				return fmt.Errorf("invalid frame %d mode or flags: PROOF frames must precede all other modes", i)
 			}
 			if frame.Limits.State != 0 || len(frame.Data) < 64 || common.Hash(frame.Data[:32]) == (common.Hash{}) {
-				return fmt.Errorf("invalid proof frame %d claim or state gas", i)
+				return fmt.Errorf("invalid frame %d mode or flags: PROOF requires a nonzero key, a message field and zero state gas", i)
 			}
 			if frame.Flags&FrameProofCommit != 0 && common.Hash(frame.Data[32:64]) == (common.Hash{}) {
-				return fmt.Errorf("committed proof frame %d requires an explicit message", i)
+				return fmt.Errorf("invalid frame %d mode or flags: a committed proof requires an explicit message", i)
 			}
 		}
 		if i > 0 && tx.Frames[i-1].Mode == FrameAssert && frame.Mode != FrameAssert {

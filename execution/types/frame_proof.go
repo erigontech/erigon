@@ -95,7 +95,7 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 			continue
 		}
 		if f.Limits.Execution < params.WarmStorageReadCostEIP2929+cost {
-			return fmt.Errorf("proof frame %d has insufficient execution gas", i)
+			return fmt.Errorf("verification frame %d failed: insufficient execution gas for native proof", i)
 		}
 		if !checked {
 			signingHash = tx.SigningHash(nil)
@@ -109,7 +109,7 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 		}
 		claim := f.Claim(tx.SenderAddress, signingHash)
 		if !claim.verify(f.Data[64:]) {
-			return fmt.Errorf("invalid proof at frame %d: signature verification failed", i)
+			return fmt.Errorf("verification frame %d failed: invalid native proof", i)
 		}
 	}
 	if checked {

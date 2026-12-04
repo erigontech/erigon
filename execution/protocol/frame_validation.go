@@ -430,6 +430,9 @@ func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, co
 		frame := &ctx.Transaction.Frames[ctx.Index]
 		banned = !frame.IsExpiryVerifier() || scope.Address().Value() != types.FrameExpiryVerifier || !bytes.Equal(scope.Code(), frameExpiryCode)
 	case vm.GAS:
+		if ctx.Transaction.Frames[ctx.Index].Mode == types.FrameProof {
+			break
+		}
 		code := scope.Code()
 		banned = pc+1 >= uint64(len(code))
 		if !banned {

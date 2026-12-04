@@ -183,7 +183,7 @@ func TestFramePoolPrecheckBeforeProofs(t *testing.T) {
 		{"proofs", 15, mdgas.MdGas{Execution: 100}, "frame validation exceeds gas limit"},
 		{"prefix execution", 1, mdgas.MdGas{Execution: 93_001}, "frame validation exceeds gas limit"},
 		{"prefix state", 1, mdgas.MdGas{Execution: 100, State: 500_001}, "frame validation exceeds gas limit"},
-		{"within budget", 1, mdgas.MdGas{Execution: 93_000, State: 500_000}, "invalid proof at frame 0"},
+		{"within budget", 1, mdgas.MdGas{Execution: 93_000, State: 500_000}, "verification frame 0 failed: invalid native proof"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			frame := framePoolSlot(t, common.Address{1}, 1, 2).Txn.(*types.FrameTransaction)

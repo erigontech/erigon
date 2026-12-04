@@ -40,3 +40,14 @@ func TestEthLibKnownAnswer(t *testing.T) {
 		require.False(t, Verify(key, message, changed), "signature byte %d", offset)
 	}
 }
+
+func TestWotsCodewordDigitSum(t *testing.T) {
+	var h hasher
+	digits, valid := h.encode(0, 0, 0, node{}, make([]byte, counterLen))
+	var sum int
+	for _, d := range digits {
+		sum += int(d)
+	}
+	require.Equal(t, 89, sum)
+	require.False(t, valid)
+}

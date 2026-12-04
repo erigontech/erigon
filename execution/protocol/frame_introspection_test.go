@@ -53,6 +53,7 @@ func TestFrameIntrospection(t *testing.T) {
 		"current frame":   {word(program.New().Push(10).Op(txparam)), *uint256.NewInt(1)},
 		"recorded claim":  {word(program.New().Push(2).Push(1).Push(0x2000).Op(vm.HASCLAIM)), *uint256.NewInt(1)},
 		"other verifier":  {word(program.New().Push(2).Push(1).Push(0x2001).Op(vm.HASCLAIM)), uint256.Int{}},
+		"wide verifier":   {word(program.New().Push(2).Push(1).Push(common.HexToHash("0x010000000000000000000000000000000000002000")).Op(vm.HASCLAIM)), uint256.Int{}},
 		"zero message":    {word(program.New().Push0().Push(1).Push(0x2000).Op(vm.HASCLAIM)), uint256.Int{}},
 		"state pool":      {word(program.New().Push(11).Op(txparam)), *uint256.NewInt(888)},
 		"legacy nonce":    {word(program.New().Push(13).Op(txparam)), uint256.Int{}},
@@ -103,6 +104,14 @@ func TestFrameIntrospection(t *testing.T) {
 			require.ErrorIs(t, err, vm.ErrFrameParameter)
 		})
 	}
+}
+
+func TestHasClaimGas(t *testing.T) {
+	evm, tx := introspectionEnv(t, program.New().Push0().Push0().Push0().Op(vm.HASCLAIM).Bytes())
+	evm.TransactionState().AddAddressToAccessList(accounts.InternAddress(tx.SenderAddress))
+	_, left, err := evm.ExecuteTransactionFrame()
+	require.NoError(t, err)
+	require.EqualValues(t, 100+3*2+3, tx.Frames[1].Limits.Execution-left)
 }
 
 func introspectionEnv(t *testing.T, code []byte) (*vm.EVM, *types.FrameTransaction) {

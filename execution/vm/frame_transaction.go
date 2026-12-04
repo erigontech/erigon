@@ -198,12 +198,8 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			return nil, 0, ErrFrameParameter
 		}
 		claim := frame.Claim(tx.SenderAddress, ctx.SigningHash())
-		if types.FrameVerifierGas(claim.Verifier) != 0 {
-			// AsMessage verifies native proofs before any state access.
-			if err := ctx.CheckNativeProofs(); err != nil {
-				return nil, 0, err
-			}
-		} else {
+		// AsMessage has already checked native proofs. Contract proofs need the current code.
+		if types.FrameVerifierGas(claim.Verifier) == 0 {
 			// Contract proofs dispatch after the private entry charge. The verifier is always cold.
 			gas := frame.Limits
 			cost := coldAccountAccessCost(evm.chainRules)
