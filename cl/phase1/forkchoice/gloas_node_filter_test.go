@@ -4,9 +4,11 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/common"
 	"github.com/stretchr/testify/require"
 )
@@ -240,6 +242,33 @@ func TestGloasHeadFiltersNodeVariantsIndependently(t *testing.T) {
 			require.Equal(t, uint64(128), slot)
 		})
 	}
+}
+
+func TestAcceptedParentEnvelopeDoesNotExposeEmptyBranchHead(t *testing.T) {
+	store, parent, child := newNodeFilterTestStore(t, cltypes.PayloadStatusEmpty, 2)
+	graph := store.forkGraph.(*nodeFilterForkGraph)
+	graph.votingSources[child] = graph.votingSources[parent]
+	parentBid := store.executionPayloadBid(parent)
+	parentBid.ParentBlockHash = store.executionPayloadBid(child).ParentBlockHash
+	store.proposerBoostRoot.Store(common.Hash{})
+	store.forkGraph = payloadVoteForkGraph{
+		ForkGraph: graph, hasEnvelope: true, acceptedPayloads: make(map[common.Hash]bool),
+	}
+	store.syncedDataManager = synced_data.NewSyncedDataManager(store.beaconCfg, true)
+
+	head, _, err := store.GetHeadNode()
+	require.NoError(t, err)
+	require.Equal(t, ForkChoiceNode{Root: child, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
+	payload := &cltypes.Eth1Block{BlockHash: parentBid.BlockHash, ParentHash: parentBid.ParentBlockHash}
+	status, retained := store.RecordGloasPayloadResult(parent, payload, execution_client.PayloadStatusValidated, nil)
+	require.True(t, retained)
+	require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+	selected, slot, known := store.syncedDataManager.SelectedHead()
+	next, nextSlot, err := store.GetHeadNode()
+	require.NoError(t, err)
+	require.Equal(t, ForkChoiceNode{Root: parent, PayloadStatus: cltypes.PayloadStatusFull}, next)
+	require.Falsef(t, known && selected != next.Root,
+		"SelectedHead still reports EMPTY branch slot %d after the FULL parent at slot %d won", slot, nextSlot)
 }
 
 func TestGloasHeadFinalizedCheckpointWhenJustifiedRootPredatesEpochStart(t *testing.T) {

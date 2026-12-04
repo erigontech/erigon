@@ -27,12 +27,16 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	clgossip "github.com/erigontech/erigon/cl/gossip"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
+	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 )
@@ -57,9 +61,6 @@ type stallGateFixture struct {
 	currentSlot   uint64
 	observedAt    uint64
 	selectedKnown bool
-	// headAvailable is what TryGetHeadNode reports: false while another goroutine holds the
-	// fork-choice lock. The gate must not depend on it.
-	headAvailable bool
 	condition     gossip.ConditionFunc
 }
 
@@ -80,13 +81,9 @@ func newStallGateFixture(t *testing.T, highest, headSlot uint64) *stallGateFixtu
 		currentSlot:           highest + 9,
 		observedAt:            highest + 9,
 		selectedKnown:         true,
-		headAvailable:         true,
 	}
 	f.HighestSeenVal, f.HeadSlotVal, f.HeadVal = highest, headSlot, root
 	f.StallObservedVal = true
-	f.TryGetHeadNodeFn = func() (forkchoice.ForkChoiceNode, bool) {
-		return forkchoice.ForkChoiceNode{Root: f.HeadVal}, f.headAvailable
-	}
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 	clock.EXPECT().GetCurrentSlot().DoAndReturn(func() uint64 { return f.currentSlot }).AnyTimes()
 	f.condition = withHeadSlotReadyOrStall(f, clock, f.publishedHeadMatches)
@@ -102,7 +99,7 @@ func TestHeadSlotReadyOpensGateWithinEightSlots(t *testing.T) {
 	for _, highest := range []uint64{0, 173} {
 		t.Run(fmt.Sprint(highest), func(t *testing.T) {
 			f := newStallGateFixture(t, highest, highest/2)
-			f.StallObservedVal, f.published.known, f.headAvailable = false, false, false
+			f.StallObservedVal, f.published.known = false, false
 			f.published.root[3] ^= 1
 			for _, offset := range []uint64{0, 7, 8} {
 				f.currentSlot = highest + offset
@@ -177,16 +174,6 @@ func TestStallGateRequiresBothHeadsToBeKnown(t *testing.T) {
 	})
 }
 
-// Gossip admission runs on the message path, so it must not read the head under the fork-choice
-// lock: a goroutine applying votes holds that lock, and the gate would drop every vote meanwhile.
-func TestStallGateStaysOpenWhileTheForkChoiceLockIsHeld(t *testing.T) {
-	f := newStallGateFixture(t, 64, 64)
-	f.headAvailable = false
-	for range 20_000 {
-		f.requireReady(t, true)
-	}
-}
-
 func TestStallGateRequiresAnObservationAtTheCurrentSlot(t *testing.T) {
 	for _, highest := range []uint64{24, 209} {
 		t.Run(fmt.Sprint(highest), func(t *testing.T) {
@@ -201,6 +188,32 @@ func TestStallGateRequiresAnObservationAtTheCurrentSlot(t *testing.T) {
 			f.requireReady(t, true)
 		})
 	}
+}
+
+func TestStallGateUsesPublishedSelectionWhenHeadIsBehind(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	anchor := state.New(cfg)
+	require.NoError(t, anchor.SetSlot(48))
+	manager := synced_data.NewSyncedDataManager(cfg, true)
+	store, err := forkchoice.NewForkChoiceStore(nil, anchor, nil, pool.NewOperationsPool(cfg), nil, nil, manager, nil,
+		public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+	currentSlot := uint64(56)
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GetCurrentSlot().DoAndReturn(func() uint64 { return currentSlot }).AnyTimes()
+	ready := withHeadSlotReadyOrStall(store, clock, manager.SelectedHeadMatchesPublished)
+	require.True(t, ready("", nil, clparams.Phase0Version))
+
+	currentSlot++
+	store.MarkStallObserved(currentSlot, store.HighestSeen())
+	manager.OnSelectedHead(common.Hash{}, anchor.Slot())
+	require.False(t, ready("", nil, clparams.Phase0Version))
+	require.NoError(t, manager.OnHeadState(anchor))
+	require.False(t, ready("", nil, clparams.Phase0Version))
+	manager.OnSelectedHead(manager.HeadRoot(), anchor.Slot())
+	require.True(t, ready("", nil, clparams.Phase0Version))
+	currentSlot += cfg.SlotsPerEpoch
+	require.False(t, ready("", nil, clparams.Phase0Version))
 }
 
 // PTC votes are due at one point in the slot, so a single peer can forward the
@@ -341,37 +354,4 @@ func TestStallReadinessOnAttestationAndAggregateTopics(t *testing.T) {
 			require.EqualError(t, gm.Publish(t.Context(), topic, []byte("not stalled")), pubsub.RejectValidationIgnored)
 		})
 	}
-}
-
-// The stage resolves and publishes in separate steps: a head that was selected
-// when probed can be published after the selection has moved on, so the gate
-// only opens when one publication generation stays published across the probe.
-func TestStallGateRejectsHeadPublishedAfterTheProbe(t *testing.T) {
-	const slot = 320
-	rootA, rootB, rootC := common.Hash{0xa}, common.Hash{0xb}, common.Hash{0xc}
-	f := newStallGateFixture(t, slot+1, slot)
-	f.published.root = rootA
-	f.HeadVal = rootB
-	f.TryGetHeadNodeFn = func() (forkchoice.ForkChoiceNode, bool) {
-		f.HeadVal = rootC
-		f.published.root = rootB
-		return forkchoice.ForkChoiceNode{Root: rootB}, true
-	}
-	ready := f.condition("", nil, clparams.GloasVersion)
-	require.Falsef(t, ready, "ready=%t for successive (published, selected) roots (A,B), (A,C), (B,C)", ready)
-}
-
-func TestStallGateRejectsHeadsThatNeverMatched(t *testing.T) {
-	const slot = 150
-	rootA, rootB, rootC := common.Hash{0xa}, common.Hash{0xb}, common.Hash{0xc}
-	f := newStallGateFixture(t, slot+1, slot)
-	f.published.root = rootA
-	f.HeadVal = rootC
-	f.TryGetHeadNodeFn = func() (forkchoice.ForkChoiceNode, bool) {
-		f.published.root = rootB
-		f.HeadVal = rootA
-		return forkchoice.ForkChoiceNode{Root: f.HeadVal}, true
-	}
-	ready := f.condition("", nil, clparams.GloasVersion)
-	require.Falsef(t, ready, "ready=%t for successive (published, selected) roots (A,C), (B,C), (B,A)", ready)
 }

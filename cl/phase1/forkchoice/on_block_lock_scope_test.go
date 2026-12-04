@@ -243,6 +243,32 @@ func TestInvalidatedHeadPayloadClearsSyncedSelectedHead(t *testing.T) {
 	}
 }
 
+func TestChildPayloadImportDoesNotExposeSupersededHead(t *testing.T) {
+	blocks, anchor, _ := tests.GetCapellaRandom()
+	store := newBlockTestStore(t, anchor)
+	store.engine = newReturningEngine(t, execution_client.PayloadStatusNotValidated, nil)
+	parent, child := blocks[0], blocks[1]
+	store.OnTick(slotStartTimeMs(store, parent.Block.Slot))
+	require.NoError(t, store.OnBlock(t.Context(), parent, true, true, false))
+	store.OnTick(slotStartTimeMs(store, child.Block.Slot))
+	head, _, err := store.GetHead(nil)
+	require.NoError(t, err)
+	require.Equal(t, child.Block.ParentRoot, head)
+	parentState, err := store.GetStateAtBlockRoot(head)
+	require.NoError(t, err)
+	require.NoError(t, store.syncedDataManager.OnHeadState(parentState))
+	require.True(t, store.syncedDataManager.SelectedHeadMatchesPublished())
+
+	require.NoError(t, store.OnBlock(t.Context(), child, true, true, false))
+	selected, slot, known := store.syncedDataManager.SelectedHead()
+	matches := store.syncedDataManager.SelectedHeadMatchesPublished()
+	next, nextSlot, err := store.GetHead(nil)
+	require.NoError(t, err)
+	require.Equal(t, mustRoot(t, child), next)
+	require.Falsef(t, matches && known && selected != next,
+		"published state still matches selected slot %d after fork choice advanced to slot %d", slot, nextSlot)
+}
+
 func TestGetHeadRecomputesAndRepublishesAfterPayloadStatusChange(t *testing.T) {
 	for _, depth := range []int{1, 2} {
 		t.Run(strconv.Itoa(depth), func(t *testing.T) {
