@@ -214,6 +214,12 @@ func (m *Migrator) StampVersion(db kv.RwDB, chaindata string) error {
 	return db.Update(context.Background(), rawdb.WriteDBSchemaVersion)
 }
 
+// ExclusiveOpts are the options to open a DB with before Apply. A write that does not fit on the disk
+// must fail the commit: with a write map or a deferred sync it can get lost after a successful commit.
+func ExclusiveOpts(opts kv2.MdbxOpts) kv2.MdbxOpts {
+	return opts.Exclusive(true).WriteMap(false).Durable()
+}
+
 // Apply runs all pending migrations in order.
 //
 //   - db is the target database being migrated (e.g. chaindata).

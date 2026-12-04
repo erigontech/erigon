@@ -345,8 +345,10 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 			GrowthStep(16 * datasize.MB).
 			DBVerbosity(config.DatabaseVerbosity).RoTxsLimiter(roTxsLimiter).
 			WriteMap(config.MdbxWriteMap).
-			Readonly(readonly).
-			Exclusive(exclusive)
+			Readonly(readonly)
+		if exclusive {
+			opts = migrations.ExclusiveOpts(opts)
+		}
 
 		switch label {
 		case dbcfg.ChainDB:
