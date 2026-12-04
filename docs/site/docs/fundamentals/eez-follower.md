@@ -266,6 +266,7 @@ Log lines that mark derivation events carry an `event` field named like the refe
 - `eez diff --a <url> --b <url> --from <n> --to <n>` finds the first block two EEZ nodes disagree on and the header fields that differ.
 - `eez capture --l1.rpc <url> --registry <address> --from <n> --to <n> --out <dir>` records the L1 blocks, registry logs and batch postings a follower reads, for replay in tests.
 - `eez mirror --chain <network> --l1.rpc <url> --beacon <url> --dir <dir>` indexes the batches of a network and stores their blobs; see [Blob custody](#blob-custody).
+- `eez attester --chain <genesis.json> --proofsystem <address> --vkey <hex> --keyfile <file> --attester.address <address>` serves `prove.v1.Prover/ProveStream` on `--listen` (default `127.0.0.1:50061`) for a Rollup0 chain: it re-executes each window a composer streams from its witnesses and signs the batch's public inputs hash for a single-signer ECDSA proof system. The genesis's `l2` section, or the node's `--eez.*` chain flags, select the chain; flags that differ from the section are refused. The key file holds 64 hex characters and only its owner may read it. `--max.blocks`, `--max.bytes` and `--max.witnessitems` bound a session, `--idle` and `--timeout` its waits.
 
 ## Docker
 
