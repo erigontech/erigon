@@ -1966,6 +1966,59 @@ func TestBackwardBeaconDownloaderRejectsDisconnectedSuccessorBatch(t *testing.T)
 	require.Equal(t, 1, processed)
 }
 
+// TestBackwardGloasSuccessorKeepsUsablePrefixPastFailedSlot pins the prefix+first
+// error contract: when the slot right after a usable successor fails over HTTP, the
+// caller must still receive the decoded prefix instead of a non-contiguous batch that
+// the parent-link check rejects. The failing slot is held until both neighbouring
+// blocks are served, so the failure deterministically lands after their decode.
+func TestBackwardGloasSuccessorKeepsUsablePrefixPastFailedSlot(t *testing.T) {
+	cfg := gloasFromGenesisConfig()
+	target := makeGloasBlock(10, hash(0xaa), common.Hash{0x42})
+	child11 := makeGloasBlock(11, hash(0xbb), hash(0xcc))
+	child12 := makeGloasBlock(12, hash(0xdd), hash(0xee))
+	child13 := makeGloasBlock(13, hash(0xff), hash(0x11))
+	linkBeaconBlocks(t, target, child11, child12, child13)
+	targetRoot, err := target.Block.HashSSZ()
+	require.NoError(t, err)
+
+	encoded := make(map[string][]byte, 2)
+	for path, block := range map[string]*cltypes.SignedBeaconBlock{
+		"/eth/v2/beacon/blocks/11": child11,
+		"/eth/v2/beacon/blocks/13": child13,
+	} {
+		encoded[path], err = block.EncodeSSZ(nil)
+		require.NoError(t, err)
+	}
+	var served atomic.Int32
+	midSlotReleased := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/eth/v2/beacon/blocks/12":
+			<-midSlotReleased
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/eth/v2/beacon/blocks/11", "/eth/v2/beacon/blocks/13":
+			if served.Add(1) == 2 {
+				close(midSlotReleased)
+			}
+			w.Header().Set("Eth-Consensus-Version", "gloas")
+			_, _ = w.Write(encoded[r.URL.Path])
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	d := &BackwardBeaconDownloader{
+		httpFallbackURL:        server.URL,
+		beaconCfg:              cfg,
+		validateGloasSuccessor: acceptGloasSuccessor,
+	}
+	successor, err := d.fetchGloasSuccessorRange(t.Context(), 11, 3, targetRoot)
+	require.NoError(t, err)
+	require.NotNil(t, successor)
+	require.Equal(t, uint64(11), successor.Block.Slot)
+}
+
 func TestBackwardBeaconDownloaderRootFallbackRejectsDisconnectedSuccessorBatch(t *testing.T) {
 	cfg := gloasFromGenesisConfig()
 	target := makeGloasBlock(10, hash(0xaa), common.Hash{0x42})
