@@ -20,6 +20,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
+	"math"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -27,6 +29,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
@@ -168,7 +171,7 @@ func storeNoGapsChain(t *testing.T, blocks, txnsPerBlock int) (kv.RwDB, []common
 		require.NoError(t, err)
 		bases[n] = body.BaseTxnID
 	}
-	require.NoError(t, stages.SaveStageProgress(tx, stages.Headers, uint64(blocks+1)))
+	require.NoError(t, stages.SaveStageProgress(tx, stages.Headers, uint64(blocks)))
 	require.NoError(t, tx.Commit())
 	return db, hashes, bases
 }
@@ -182,24 +185,93 @@ func TestNoGapsInCanonicalHeadersAcceptsMatchingBodies(t *testing.T) {
 	require.NoError(t, NoGapsInCanonicalHeaders(t.Context(), db, dbCanonicalBlocks{}, false))
 }
 
-func TestNoGapsInCanonicalHeadersReportsMissingTxnRow(t *testing.T) {
-	db, _, bases := storeNoGapsChain(t, 2, 3)
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return tx.Delete(kv.EthTx, binary.BigEndian.AppendUint64(nil, bases[1].At(2)))
-	}))
+func TestNoGapsInCanonicalHeadersReportsTxnProblems(t *testing.T) {
+	for name, tc := range map[string]struct {
+		damage func(tx kv.RwTx, hashes []common.Hash, bases []types.BaseTxnID) error
+		want   string
+	}{
+		"missing row": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
+			return tx.Delete(kv.EthTx, binary.BigEndian.AppendUint64(nil, bases[1].At(1)))
+		}, "txn 2 not found, next stored txn is 3: 1"},
+		"row under the next id": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
+			from, to := binary.BigEndian.AppendUint64(nil, bases[1].At(2)), binary.BigEndian.AppendUint64(nil, bases[1].At(3))
+			v, err := tx.GetOne(kv.EthTx, from)
+			if err != nil {
+				return err
+			}
+			if err := tx.Put(kv.EthTx, to, bytes.Clone(v)); err != nil {
+				return err
+			}
+			return tx.Delete(kv.EthTx, from)
+		}, "txn 3 not found, next stored txn is 4: 1"},
+		"missing last row of the tip": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
+			return tx.Delete(kv.EthTx, binary.BigEndian.AppendUint64(nil, bases[2].At(2)))
+		}, "txn 8 not found: 2"},
+		"other txn in place": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
+			v, err := tx.GetOne(kv.EthTx, binary.BigEndian.AppendUint64(nil, bases[2].At(0)))
+			if err != nil {
+				return err
+			}
+			return tx.Put(kv.EthTx, binary.BigEndian.AppendUint64(nil, bases[1].At(0)), bytes.Clone(v))
+		}, "body txns do not match header TxHash: 1"},
+		"txn count beyond the table": {func(tx kv.RwTx, hashes []common.Hash, bases []types.BaseTxnID) error {
+			return rawdb.WriteBodyForStorage(tx, hashes[2], 2, &types.BodyForStorage{BaseTxnID: bases[2], TxCount: math.MaxUint32})
+		}, "txn 9 not found: 2"},
+		"short sender list": {func(tx kv.RwTx, hashes []common.Hash, _ []types.BaseTxnID) error {
+			return rawdb.WriteSenders(tx, hashes[2], 2, []common.Address{{1}})
+		}, "senders do not match body txns: 2 (20 sender bytes, 3 txns)"},
+		"truncated sender row": {func(tx kv.RwTx, hashes []common.Hash, _ []types.BaseTxnID) error {
+			return tx.Put(kv.Senders, dbutils.BlockBodyKey(2, hashes[2]), make([]byte, length.Addr-1))
+		}, "senders do not match body txns: 2 (19 sender bytes, 3 txns)"},
+		"missing header": {func(tx kv.RwTx, hashes []common.Hash, _ []types.BaseTxnID) error {
+			return tx.Delete(kv.Headers, dbutils.HeaderKey(2, hashes[2]))
+		}, "header not found: 2"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db, hashes, bases := storeNoGapsChain(t, 2, 3)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error { return tc.damage(tx, hashes, bases) }))
 
-	err := NoGapsInCanonicalHeaders(t.Context(), db, dbCanonicalBlocks{}, true)
+			err := NoGapsInCanonicalHeaders(t.Context(), db, dbCanonicalBlocks{}, true)
+			require.EqualError(t, err, tc.want)
 
-	require.ErrorContains(t, err, "body txns do not match header TxHash: 1")
+			err = NoGapsInCanonicalHeaders(t.Context(), db, dbCanonicalBlocks{}, false)
+			require.ErrorIs(t, err, ErrIntegrity)
+		})
+	}
 }
 
-func TestNoGapsInCanonicalHeadersReportsShortSenderList(t *testing.T) {
-	db, hashes, _ := storeNoGapsChain(t, 2, 3)
+type failingSendersDB struct {
+	kv.RoDB
+	err error
+}
+
+func (d failingSendersDB) BeginRo(ctx context.Context) (kv.Tx, error) {
+	tx, err := d.RoDB.BeginRo(ctx)
+	return failingSendersTx{Tx: tx, err: d.err}, err
+}
+
+type failingSendersTx struct {
+	kv.Tx
+	err error
+}
+
+func (t failingSendersTx) GetOne(table string, key []byte) ([]byte, error) {
+	if table == kv.Senders {
+		return nil, t.err
+	}
+	return t.Tx.GetOne(table, key)
+}
+
+func TestNoGapsInCanonicalHeadersKeepsProblemsOnReadError(t *testing.T) {
+	db, _, bases := storeNoGapsChain(t, 2, 3)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return rawdb.WriteSenders(tx, hashes[1], 1, []common.Address{{1}})
+		return tx.Delete(kv.EthTx, binary.BigEndian.AppendUint64(nil, bases[1].At(1)))
 	}))
+	errRead := errors.New("senders unreadable")
 
-	err := NoGapsInCanonicalHeaders(t.Context(), db, dbCanonicalBlocks{}, true)
+	err := NoGapsInCanonicalHeaders(t.Context(), failingSendersDB{RoDB: db, err: errRead}, dbCanonicalBlocks{}, false)
 
-	require.ErrorContains(t, err, "senders do not match body txns: 1 (1 senders, 3 txns)")
+	require.ErrorIs(t, err, errRead)
+	require.ErrorIs(t, err, ErrIntegrity)
+	require.ErrorContains(t, err, "read senders 2")
 }
