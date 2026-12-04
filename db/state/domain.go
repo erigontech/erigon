@@ -2483,8 +2483,14 @@ func (dc *DomainPruneStat) Accumulate(other *DomainPruneStat) {
 	}
 }
 
+// Prune deletes what files already hold, up to txTo. A domain's values are
+// step-keyed: one row stands for every write that landed in its step, so a
+// bound inside a step would delete the whole row while files hold only the
+// part below the cut, and reads would fall through to an older file. The
+// files' reach is therefore rounded down to a step boundary.
 func (dt *DomainRoTx) Prune(ctx context.Context, rwTx kv.RwTx, step kv.Step, txFrom, txTo, limit uint64, logEvery *time.Ticker) (stat *DomainPruneStat, err error) {
-	txTo = min(txTo, dt.files.EndTxNum())
+	filesReach := dt.files.EndTxNum() / dt.stepSize * dt.stepSize
+	txTo = min(txTo, filesReach)
 	return dt.prune(ctx, rwTx, step, txFrom, txTo, limit, logEvery)
 }
 
