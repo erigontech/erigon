@@ -18,6 +18,7 @@ package execmodule_test
 
 import (
 	"context"
+	"runtime"
 	"sync/atomic"
 	"testing"
 
@@ -82,6 +83,9 @@ func TestValidateChainExecutesLagWithinLoopBlockLimit(t *testing.T) {
 }
 
 func TestValidateChainAcceptsPayloadBeyondBatchSize(t *testing.T) {
+	// The batch cut must count writes the apply loop has not folded yet; one P makes it lag.
+	prevProcs := runtime.GOMAXPROCS(1)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prevProcs) })
 	m, payload := newExecLagTester(t, 12, execmoduletester.WithBatchSize(1))
 
 	result, err := m.ValidateChain(t.Context(), payload)
