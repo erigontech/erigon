@@ -855,8 +855,8 @@ func (p *TxPool) KnownTxnReason(hash []byte) txpoolcfg.DiscardReason {
 	if reason, ok := p.discardReasonsLRU.Get(hashS); ok && reason == txpoolcfg.InvalidAuthorizationNonce {
 		return reason
 	}
-	// Sender-policy rejections still need admission's current account-nonce check.
-	if rejection, ok := p.frameRejections.Get(hashS); ok && rejection.blocker == (common.Hash{}) && rejection.applies(p, p.stateGeneration) {
+	// Sender-policy rejections still need admission's current nonce and membership checks.
+	if rejection, ok := p.frameRejections.Get(hashS); ok && rejection.appliesToHead(p.stateGeneration) {
 		return rejection.reason
 	}
 	return txpoolcfg.NotSet
@@ -2042,7 +2042,8 @@ const localAdmissionTimeout = 30 * time.Second
 
 // AddLocalTxns returns one result per input in order when the error is nil.
 // Success means the entry added by that input was still pooled after promotion.
-// DuplicateHash means the input passed validation and its hash was already pooled at insertion.
+// DuplicateHash means the input's hash was pooled at its turn in the batch.
+// A copy that fails validation can return its own rejection even if its hash is pooled.
 func (p *TxPool) AddLocalTxns(ctx context.Context, newTxns TxnSlots) ([]txpoolcfg.DiscardReason, error) {
 	ctx, cancel := context.WithTimeout(ctx, localAdmissionTimeout)
 	defer cancel()
@@ -2086,8 +2087,8 @@ func (p *TxPool) waitForCondition(ctx context.Context, stop <-chan struct{}, rea
 	}
 }
 
-// Head-change retries share one simulation deadline. Admission returns
-// errStateViewStale so recovery can wait outside that budget and restart admission.
+// Frame simulation retries in this loop share one deadline. Returning errStateViewStale
+// lets the caller wait for recovery outside that budget and restart admission.
 func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []remoteSource) ([]txpoolcfg.DiscardReason, error) {
 	batch, err := p.prepareTxns(ctx, newTxns, sources)
 	if err != nil {
@@ -2159,14 +2160,17 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, txns []txnAdmission, cells
 	for i := range txns {
 		a := &txns[i]
 		txn := a.txn
-		if a.reason != txpoolcfg.NotSet {
-			continue
-		}
-		if found := p.byHash[string(txn.IDHash[:])]; found != nil {
+		if found := p.byHash[string(txn.IDHash[:])]; found != nil && (a.reason == txpoolcfg.NotSet || a.reason == txpoolcfg.DuplicateHash) {
 			a.reason = txpoolcfg.DuplicateHash
 			// A local resubmission can help the pooled transaction propagate again.
 			if !fromDB && a.local && (found.currentSubPool == PendingSubPool || found.currentSubPool == BaseFeeSubPool) {
 				announcements.Append(found.TxnSlot.TxType(), found.TxnSlot.Size, found.TxnSlot.IDHash[:])
+			}
+			continue
+		}
+		if a.reason != txpoolcfg.NotSet {
+			if txn.TxType() == FrameTxnType {
+				a.reason = p.finalizeFrameRejection(txn, a.reason)
 			}
 			continue
 		}
