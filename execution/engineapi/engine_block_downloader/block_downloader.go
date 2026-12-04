@@ -121,8 +121,8 @@ func NewEngineBlockDownloader(
 	}
 }
 
-func (e *EngineBlockDownloader) ReportBadHeader(badHeader common.Hash, latestValidHash *common.Hash, validationErr string) *common.Hash {
-	return e.ReportBadHeaderWithParent(badHeader, common.Hash{}, encodedAncestor(latestValidHash), validationErr)
+func (e *EngineBlockDownloader) ReportBadHeader(badHeader common.Hash, latestValidHash *common.Hash, validationErr string) {
+	e.ReportBadHeaderWithParent(badHeader, common.Hash{}, encodedAncestor(latestValidHash), validationErr)
 }
 
 // ReportBadHeaderWithParent keeps the parent for forkchoice after the rejected header

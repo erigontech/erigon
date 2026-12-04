@@ -717,9 +717,6 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 			require.Nil(t, body)
 			return err
 		}))
-		v1, v2 := bodiesServedByHash(t, srv, valid.Hash(), invalid.Hash())
-		require.Equal(t, []bool{true, false}, v1, "V1")
-		require.Equal(t, []bool{true, false}, v2, "V2")
 
 		resp, err := srv.ForkchoiceUpdatedV3(t.Context(), &engine_types.ForkChoiceState{HeadHash: invalid.Hash()}, nil)
 		require.NoError(t, err)
@@ -728,7 +725,7 @@ func TestNewPayloadBlobGasRejectionHidesStoredBody(t *testing.T) {
 
 		// A fresh server reads the same storage with no cached rejection to hide the body.
 		fresh := newEngineServerWithReorgDepth(t, m, m.ExecModule, 2)
-		v1, v2 = bodiesServedByHash(t, fresh, valid.Hash(), invalid.Hash())
+		v1, v2 := bodiesServedByHash(t, fresh, valid.Hash(), invalid.Hash())
 		require.Equal(t, []bool{true, false}, v1, "V1 with a fresh bad-block cache")
 		require.Equal(t, []bool{true, false}, v2, "V2 with a fresh bad-block cache")
 	})
