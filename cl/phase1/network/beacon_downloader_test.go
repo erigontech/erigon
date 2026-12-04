@@ -162,7 +162,7 @@ func TestForwardBeaconDownloaderProbesPastOverlapAtPeerTip(t *testing.T) {
 			wantSlots:    []uint64{10},
 		},
 		{
-			name: "no requestable suffix asks only the overlap", followUp: []*cltypes.SignedBeaconBlock{}, currentSlot: 10,
+			name: "missed slot stays inside the head tolerance and asks only the overlap", followUp: []*cltypes.SignedBeaconBlock{}, currentSlot: 10,
 			wantRequests: []cltypes.BeaconBlocksByRangeRequest{{StartSlot: 8, Count: 3}},
 			wantSlots:    []uint64{10},
 		},
@@ -350,12 +350,11 @@ func TestForwardBeaconDownloaderOverlapProbeRange(t *testing.T) {
 		{"reply did not reach above the sample", 8, 3, 10, 10, 0, 0, false},
 		{"no slot above the sample exists yet", 8, 13, 10, 10, 0, 0, false},
 		{"highest seen at the uint64 bound", 8, 13, math.MaxUint64, math.MaxUint64, 0, 0, false},
+		{"suffix capped to the original request", 62, 15, 64, 1000, 65, 12, true},
 		{"suffix end saturates at the uint64 bound", math.MaxUint64 - 3, 8, math.MaxUint64 - 2, math.MaxUint64, math.MaxUint64 - 1, 2, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			downloader := &ForwardBeaconDownloader{beaconCfg: &clparams.MainnetBeaconConfig}
-			downloader.SetCurrentSlotSampler(func() uint64 { return tc.currentSlot })
-			start, count, ok := downloader.overlapProbeRange(tc.reqSlot, tc.reqCount, tc.highestSeen)
+			start, count, ok := OverlapProbeRange(tc.reqSlot, tc.reqCount, tc.highestSeen, tc.currentSlot)
 			require.Equal(t, tc.wantOK, ok)
 			require.Equal(t, tc.wantStart, start)
 			require.Equal(t, tc.wantCount, count)
@@ -2901,7 +2900,7 @@ func TestReviewStallEmptyAfterNewerReply(t *testing.T) {
 		calls := []bool{}
 		d.SetEmptyRangeObserver(func() uint64 { return 10 }, func(stall bool, _ uint64) { calls = append(calls, stall) })
 		d.RequestMore(t.Context())
-		require.Equal(t, []bool{false}, calls, "the newer reply vetoes the empty reply's stall mark")
+		require.Equal(t, []bool{false}, calls, "the newer reply blocks the empty reply's stall mark")
 	})
 }
 

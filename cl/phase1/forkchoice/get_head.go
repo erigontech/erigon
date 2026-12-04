@@ -674,6 +674,13 @@ func (f *ForkChoiceStore) publishSelectedHead(root common.Hash, slot uint64) {
 	}
 }
 
+func (f *ForkChoiceStore) clearSelectedHead() {
+	if f.syncedDataManager != nil {
+		f.syncedDataManager.ClearSelectedHead()
+	}
+	f.selectedHead.Store(nil)
+}
+
 // getFilteredBlockTree keeps branches that pass the justification and finalization checks.
 func (f *ForkChoiceStore) getFilteredBlockTree(base common.Hash, justifiedCheckpoint solid.Checkpoint, currentSlot uint64) map[common.Hash]*cltypes.BeaconBlockHeader {
 	blocks := make(map[common.Hash]*cltypes.BeaconBlockHeader)

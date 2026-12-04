@@ -42,34 +42,33 @@ type publishedGossipHead struct {
 	known bool
 }
 
-// read mirrors the manager: the head published before the probe must be the one
-// the probe returned and the one still published after it.
-func (h *publishedGossipHead) read(selectedRoot func() (common.Hash, bool)) bool {
-	if !h.known {
-		return false
-	}
-	published := h.root
-	root, ok := selectedRoot()
-	return ok && published == root && h.root == published
+// matches mirrors the manager: the published state must carry the selected head's root, and both
+// must be known.
+func (h *publishedGossipHead) matches(selectedRoot common.Hash, selectedKnown bool) bool {
+	return h.known && selectedKnown && h.root == selectedRoot
 }
 
-// readAnyHead stands in for a manager that publishes any selected head.
-func readAnyHead(selectedRoot func() (common.Hash, bool)) bool {
-	_, ok := selectedRoot()
-	return ok
-}
+// anyPublishedHead stands in for a manager whose selected head is published.
+func anyPublishedHead() bool { return true }
 
 type stallGateFixture struct {
 	*forkchoice_mock.ForkChoiceStorageMock
 	published     publishedGossipHead
 	currentSlot   uint64
 	observedAt    uint64
+	selectedKnown bool
+	// headAvailable is what TryGetHeadNode reports: false while another goroutine holds the
+	// fork-choice lock. The gate must not depend on it.
 	headAvailable bool
 	condition     gossip.ConditionFunc
 }
 
 func (f *stallGateFixture) StallObserved(slot uint64) bool {
 	return slot == f.observedAt && f.ForkChoiceStorageMock.StallObserved(slot)
+}
+
+func (f *stallGateFixture) publishedHeadMatches() bool {
+	return f.published.matches(f.HeadVal, f.selectedKnown)
 }
 
 func newStallGateFixture(t *testing.T, highest, headSlot uint64) *stallGateFixture {
@@ -80,6 +79,7 @@ func newStallGateFixture(t *testing.T, highest, headSlot uint64) *stallGateFixtu
 		published:             publishedGossipHead{root: root, known: true},
 		currentSlot:           highest + 9,
 		observedAt:            highest + 9,
+		selectedKnown:         true,
 		headAvailable:         true,
 	}
 	f.HighestSeenVal, f.HeadSlotVal, f.HeadVal = highest, headSlot, root
@@ -89,7 +89,7 @@ func newStallGateFixture(t *testing.T, highest, headSlot uint64) *stallGateFixtu
 	}
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 	clock.EXPECT().GetCurrentSlot().DoAndReturn(func() uint64 { return f.currentSlot }).AnyTimes()
-	f.condition = withHeadSlotReadyOrStall(f, clock, f.published.read)
+	f.condition = withHeadSlotReadyOrStall(f, clock, f.publishedHeadMatches)
 	return f
 }
 
@@ -153,14 +153,15 @@ func TestStallGateWaitsForNewForkChoiceHeadToBePublished(t *testing.T) {
 }
 
 func TestStallGateRequiresBothHeadsToBeKnown(t *testing.T) {
-	t.Run("fork choice unavailable", func(t *testing.T) {
+	t.Run("selected head unknown", func(t *testing.T) {
 		f := newStallGateFixture(t, 32, 32)
 		f.requireReady(t, true)
-		f.headAvailable = false
+		f.selectedKnown = false
 		f.requireReady(t, false)
 		f.HeadVal = common.Hash{}
+		f.selectedKnown = true
 		f.requireReady(t, false)
-		f.HeadVal, f.headAvailable = f.published.root, true
+		f.HeadVal = f.published.root
 		f.requireReady(t, true)
 	})
 	t.Run("publication unknown", func(t *testing.T) {
@@ -174,6 +175,16 @@ func TestStallGateRequiresBothHeadsToBeKnown(t *testing.T) {
 		f.published = published
 		f.requireReady(t, true)
 	})
+}
+
+// Gossip admission runs on the message path, so it must not read the head under the fork-choice
+// lock: a goroutine applying votes holds that lock, and the gate would drop every vote meanwhile.
+func TestStallGateStaysOpenWhileTheForkChoiceLockIsHeld(t *testing.T) {
+	f := newStallGateFixture(t, 64, 64)
+	f.headAvailable = false
+	for range 20_000 {
+		f.requireReady(t, true)
+	}
 }
 
 func TestStallGateRequiresAnObservationAtTheCurrentSlot(t *testing.T) {
@@ -313,7 +324,9 @@ func TestStallReadinessOnAttestationAndAggregateTopics(t *testing.T) {
 			forkChoice.HeadVal = common.Hash{6: 0x51, 31: 0xce}
 			forkChoice.StallObservedVal = true
 			published := publishedGossipHead{root: forkChoice.HeadVal, known: true}
-			gm, m := newGossipManagerWithOneService(t, topic, forkChoice, published.read, 83)
+			gm, m := newGossipManagerWithOneService(t, topic, forkChoice, func() bool {
+				return published.matches(forkChoice.HeadVal, true)
+			}, 83)
 			m.attestation.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(new(services.AttestationForGossip), nil).AnyTimes()
 			m.attestation.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 			m.aggregateAndProof.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(new(services.SignedAggregateAndProofForGossip), nil).AnyTimes()
