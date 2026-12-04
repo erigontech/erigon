@@ -191,15 +191,15 @@ type TxPool struct {
 	frameValidationGate     chan struct{}
 	remoteFrames            remoteFrameQueue
 	frameReservations       map[common.Address]frameReservation
+	frameProxyUsers         map[common.Address]uint64
 	frameAccountsToRefresh  map[common.Address]struct{}
 	frameRejections         *simplelru.LRU[string, frameRejection]
 
-	// Dormancy eviction: tracks the block number of the last on-chain state change (nonce or
-	// balance) for each sender that has transactions in the queued sub-pool. Senders absent
-	// from on-chain activity for longer than cfg.QueuedDormancyDuration are evicted. The timer
-	// resets only on real on-chain state changes — not on new transaction submissions — so
-	// senders cannot game it by re-submitting transactions.
-	senderLastActivity   map[uint64]uint64 // senderID → block of last on-chain state change
+	// A sender's first accepted submission starts the dormancy timer. The pool
+	// resets it when it restores one of the sender's transactions or processes
+	// an account change for that sender with incarnation zero. Further submissions
+	// cannot extend the grace period for queued transactions.
+	senderLastActivity   map[uint64]uint64 // sender ID → block that starts the dormancy timer for its queued transactions
 	avgBlockTimeMs       atomic.Int64      // EWMA of block-to-block wall-clock interval (ms); default 12 000
 	lastBlockTimestampMs atomic.Int64      // unix-ms timestamp of the last processed block
 
@@ -283,6 +283,7 @@ func New(
 		frameValidationGate:     make(chan struct{}, 1),
 		remoteFrames:            remoteFrames,
 		frameAccountsToRefresh:  make(map[common.Address]struct{}),
+		frameProxyUsers:         make(map[common.Address]uint64),
 		frameRejections:         frameRejections,
 		senderLastActivity:      make(map[uint64]uint64),
 	}
@@ -877,12 +878,13 @@ func (p *TxPool) FilterKnownIdHashes(tx kv.Tx, hashes Hashes) (unknownHashes Has
 	return unknownHashes, err
 }
 
-// refetchableDiscard reports a discard another body can undo: a retryable failure (a nonce gap, frame validation) can
-// clear before the discarded pool row is removed, and a blob txn's hash does not cover its sidecar, so one peer's bad
-// sidecar says nothing about the txn.
+// refetchableDiscard allows another fetch of the same hash even before its pool row
+// is removed. Chain or pool state can change after a discard. A peer can also
+// supply a corrected blob sidecar because the transaction hash does not cover it.
 func refetchableDiscard(reason txpoolcfg.DiscardReason) bool {
 	switch reason {
-	case txpoolcfg.NonceTooDistant, txpoolcfg.BlobNonceGap, txpoolcfg.FrameValidationUnavailable, txpoolcfg.FrameStateChanged,
+	case txpoolcfg.InvalidSender, txpoolcfg.NonceTooDistant, txpoolcfg.BlobNonceGap,
+		txpoolcfg.FrameValidationUnavailable, txpoolcfg.FrameStateChanged,
 		txpoolcfg.UnequalBlobTxExt, txpoolcfg.BlobHashCheckFail, txpoolcfg.UnmatchedBlobTxExt:
 		return true
 	}
@@ -1480,6 +1482,13 @@ func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, stateCache kvca
 		return txpoolcfg.InsufficientFunds, nil
 	}
 	if !senderCodeHash.IsEmpty() {
+		blocksECDSATxns, err := p.senderCodeBlocksECDSATxns(stateCache, txn.SenderID, senderCodeHash)
+		if err != nil {
+			return txpoolcfg.ErrGetSenderInfo, err
+		}
+		if blocksECDSATxns {
+			return txpoolcfg.InvalidSender, nil
+		}
 		if existing := p.all.get(txn.SenderID, txn.Nonce); existing == nil {
 			if p.all.hasTxns(txn.SenderID) {
 				return txpoolcfg.DelegatedTxnLimit, nil
@@ -1519,20 +1528,34 @@ func (p *TxPool) validateBlobTxn(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardRe
 		return txpoolcfg.TooManyBlobs
 	}
 
-	if !isLocal && (p.all.blobCount(txn.SenderID)+uint64(blobCount)) > p.cfg.BlobSlots {
+	return p.blobLimitReason(txn, isLocal)
+}
+
+func (p *TxPool) blobLimitReason(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardReason {
+	added := p.addedBlobs(txn)
+	if blobs := p.all.blobCount(txn.SenderID) + added; !isLocal && blobs > p.cfg.BlobSlots {
 		if txn.Traced {
-			p.logger.Info(fmt.Sprintf("TX TRACING: validateTx sender blob limit exceeded idHash=%x blobs=%d, limit=%d", txn.IDHash, p.all.blobCount(txn.SenderID)+uint64(blobCount), p.cfg.BlobSlots))
+			p.logger.Info(fmt.Sprintf("TX TRACING: sender blob limit exceeded idHash=%x blobs=%d, limit=%d", txn.IDHash, blobs, p.cfg.BlobSlots))
 		}
 		return txpoolcfg.BlobSlotsOverflow
 	}
-	if p.totalBlobsInPool.Load() >= p.cfg.TotalBlobPoolLimit {
+	if added > 0 && p.totalBlobsInPool.Load() >= p.cfg.TotalBlobPoolLimit {
 		if txn.Traced {
-			p.logger.Info(fmt.Sprintf("TX TRACING: validateTx total blobs limit reached in pool limit=%d current blobs=%d", p.cfg.TotalBlobPoolLimit, p.totalBlobsInPool.Load()))
+			p.logger.Info(fmt.Sprintf("TX TRACING: total blobs limit reached in pool limit=%d current blobs=%d", p.cfg.TotalBlobPoolLimit, p.totalBlobsInPool.Load()))
 		}
 		return txpoolcfg.BlobPoolOverflow
 	}
 
 	return txpoolcfg.Success
+}
+
+// addedBlobs is how many blobs txn adds to the pool. A replacement adds only the blobs above the replaced txn's.
+func (p *TxPool) addedBlobs(txn *TxnSlot) uint64 {
+	blobs := uint64(len(txn.GetBlobHashes()))
+	if found, _ := p.all.tree.Get(newMetaTxn(txn, false, 0)); found != nil {
+		return blobs - min(blobs, uint64(len(found.TxnSlot.GetBlobHashes())))
+	}
+	return blobs
 }
 
 // validateBlobSidecar verifies the sidecar against the transaction using the active fork's
@@ -2173,6 +2196,13 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, txns []txnAdmission, cells
 		if dbg.AssertEnabled && txn.SenderID == 0 {
 			panic("senderID can't be zero")
 		}
+		// Checked again here: the pool now holds the earlier txns of the batch.
+		if !fromDB && txn.HasBlobs() {
+			if reason := p.blobLimitReason(txn, a.local); reason != txpoolcfg.Success {
+				a.reason = reason
+				continue
+			}
+		}
 		if a.frame.validation != nil {
 			// Inputs can share a slot. Attach this result after the duplicate check so
 			// a pooled frame keeps the validation that matches its payer reservation.
@@ -2240,7 +2270,7 @@ func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView,
 	for _, changesList := range stateChanges.ChangeBatch {
 		for _, change := range changesList.Changes {
 			switch change.Action {
-			case remoteproto.Action_UPSERT, remoteproto.Action_UPSERT_CODE, remoteproto.Action_REMOVE:
+			case remoteproto.Action_UPSERT, remoteproto.Action_UPSERT_CODE, remoteproto.Action_CODE, remoteproto.Action_REMOVE:
 				if change.Incarnation > 0 {
 					continue
 				}
@@ -2462,9 +2492,8 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 	}
 }
 
-// sweepDormantQueued evicts all queued transactions from senders that have had no on-chain
-// state change for longer than cfg.QueuedDormancyDuration. It also prunes stale entries from
-// the senderLastActivity map (senders that are no longer in the queued sub-pool).
+// sweepDormantQueued evicts a sender's queued transactions once its dormancy timer expires.
+// It also removes timers for senders that have left the queued sub-pool.
 //
 // The dormancy threshold is expressed in blocks, not wall-clock time. It is computed as:
 //
@@ -2766,12 +2795,35 @@ func (p *TxPool) updateGasLimitMarker(mt *metaTxn, blockGasLimit uint64) uint64 
 	return limits.Total()
 }
 
+// When EIP-8298 is active, the pool enforces EIP-3607 for ECDSA senders. Their
+// code must be empty or a valid EIP-7702 delegation marker. For a nonempty code
+// hash, the pool reads the sender's bytecode to check for the marker.
+func (p *TxPool) senderCodeBlocksECDSATxns(view kvcache.CacheView, senderID uint64, hash accounts.CodeHash) (bool, error) {
+	if hash.IsEmpty() || !p.isBogota() {
+		return false, nil
+	}
+	addr := p.senders.senderID2Addr[senderID]
+	code, err := view.GetCode(addr[:])
+	if err != nil {
+		return false, err
+	}
+	if len(code) == 0 {
+		return false, fmt.Errorf("missing sender code %s at %x", hash, addr)
+	}
+	_, delegated := types.ParseDelegation(code)
+	return !delegated, nil
+}
+
 func (p *TxPool) refreshSender(cacheView kvcache.CacheView, senderID uint64) error {
 	nonce, balance, codeHash, err := p.senders.info(cacheView, senderID)
 	if err != nil {
 		return err
 	}
-	p.onSenderStateChange(senderID, nonce, balance, codeHash, p.blockGasLimit.Load())
+	blocksECDSATxns, err := p.senderCodeBlocksECDSATxns(cacheView, senderID, codeHash)
+	if err != nil {
+		return err
+	}
+	p.onSenderStateChange(senderID, nonce, balance, codeHash, blocksECDSATxns, p.blockGasLimit.Load())
 	return nil
 }
 
@@ -2779,7 +2831,7 @@ func (p *TxPool) refreshSender(cacheView kvcache.CacheView, senderID uint64) err
 // Transactions using account nonces depend on earlier nonces and cumulative sender costs.
 // Keyed frames bypass that chain: simulation checks their nonces, and payer
 // reservations cover their fees.
-func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, senderBalance uint256.Int, senderCodeHash accounts.CodeHash, blockGasLimit uint64) {
+func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, senderBalance uint256.Int, senderCodeHash accounts.CodeHash, blocksECDSATxns bool, blockGasLimit uint64) {
 	sender := p.senders.senderID2Addr[senderID]
 	delete(p.frameAccountsToRefresh, sender)
 	// A legacy frame awaiting restoration or revalidation cannot advance the account
@@ -2806,6 +2858,9 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 		deleteAndContinueReasonLog := ""
 		discardReason := txpoolcfg.NotSet
 		switch {
+		case blocksECDSATxns && mt.TxnSlot.TxType() != FrameTxnType:
+			deleteAndContinueReasonLog = "ECDSA transactions require empty sender code or an EIP-7702 delegation"
+			discardReason = txpoolcfg.InvalidSender
 		case !nonceChainBlocked && senderHasCode && senderTxnKept:
 			deleteAndContinueReasonLog = "delegated sender transaction limit"
 			discardReason = txpoolcfg.DelegatedTxnLimit

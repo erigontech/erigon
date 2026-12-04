@@ -640,7 +640,7 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 		return &acc, nil
 	}
 
-	// Balance and nonce writes for an address all read the same end-of-block
+	// Balance, nonce, and code hash writes for an address all read the same end-of-block
 	// account. One update is enough until a removal replaces it.
 	reportedAccounts := make(map[accounts.Address]struct{}, len(blockWrites))
 	changeAccount := func(addr accounts.Address) error {
@@ -673,6 +673,9 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 				continue
 			}
 			accumulator.ChangeCode(addr.Value(), acc.Incarnation, write.Val.Bytes)
+			if err := changeAccount(addr); err != nil {
+				return err
+			}
 		}
 		for addr, byKey := range writes.Storages() {
 			acc, err := loadAccountOrReportRemoval(addr)

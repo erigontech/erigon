@@ -119,6 +119,16 @@ An object mapping each requested address to an array of 32-byte values, in the s
 * An empty `requests` object returns error code `-32602` with the message `empty request`.
 * When `blockNumber` is a block hash, the block must be canonical.
 
+### eth\_getBlockAccessList
+
+`eth_getBlockAccessList` returns the accounts a block accessed and their state changes. From Bogotá, an entry in an account's `codeChanges` can refer to bytecode already present elsewhere. Check both fields to interpret the change.
+
+| Change | `code` | `codeHash` |
+| --- | --- | --- |
+| Install inline bytecode | The new bytecode | Omitted |
+| Adopt existing bytecode | `"0x"` | Hash of the adopted bytecode |
+| Clear code | `"0x"` | Omitted |
+
 ### eth\_getWitness and eth\_getTxWitness
 
 Neither method exists in the standard set. They return a state witness for the
