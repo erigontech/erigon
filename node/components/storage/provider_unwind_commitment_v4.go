@@ -41,18 +41,17 @@ import (
 // state domains and surfacing as G7 for commitment (see memory/
 // mode-c-subversion-and-v4-supersede-2026-08-03.md).
 //
-// Ordering: branches are hex-nibble-encoded (each byte in 0x00-0x0F);
-// KeyCommitmentState is []byte("state") (starts 0x73). Every branch
-// sorts before the anchor, so the emit is: drain branches in sorted
-// order (etl.Collector.Load guarantee) then append (KeyCommitmentState,
-// anchor).
+// Ordering: a branch key is hex nibbles (bytes 0x00-0x0F) or a v3 node record
+// (tagged 0x40/0x41), and either codec's state key sorts after both, so the
+// emit is: drain branches in sorted order (etl.Collector.Load guarantee) then
+// append the state record.
 //
 // The caller (Provider.Unwind's regen phase) provides:
 //   - branches: mode-C compute's captured branch set at lastTxNum.
 //     Populated by ensureCommitmentAtBlockApply's drain-fork.
-//   - anchor: encoded commitmentState (blockNum=toBlock, txNum=lastTxNum,
-//     trieState) — same blob the writable-shadow apply writes at
-//     KeyCommitmentState.
+//   - anchor: the encoded commitment state record at
+//     (blockNum=toBlock, txNum=lastTxNum) — the same blob the
+//     writable-shadow apply writes.
 //   - newKVPath: destination for the .regen file. FinalizeUnwind
 //     atomically renames <path>.regen → <path>.
 //   - accessors: builds the .kvi (or .bt/.kvei under AGG_COMMITMENT_BT)
@@ -103,11 +102,12 @@ func WriteCommitmentBoundaryFileV4(
 		return nil, fmt.Errorf("drain branches into v4 file: %w", loadErr)
 	}
 
-	if _, writeErr := writer.Write(commitmentdb.KeyCommitmentState); writeErr != nil {
-		return nil, fmt.Errorf("write KeyCommitmentState key: %w", writeErr)
+	stateKey := commitmentdb.CommitmentStateKey(commitmentdb.CommitmentTrieVariant())
+	if _, writeErr := writer.Write(stateKey); writeErr != nil {
+		return nil, fmt.Errorf("write commitment state key: %w", writeErr)
 	}
 	if _, writeErr := writer.Write(anchor); writeErr != nil {
-		return nil, fmt.Errorf("write KeyCommitmentState anchor: %w", writeErr)
+		return nil, fmt.Errorf("write commitment state anchor: %w", writeErr)
 	}
 
 	if compressErr := comp.Compress(); compressErr != nil {

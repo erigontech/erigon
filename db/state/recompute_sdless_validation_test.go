@@ -66,7 +66,6 @@ import (
 // non-aligned case has the file's record at txnum=stepSize-1 with
 // additional writes in the next (unflushed) step.
 func TestRecomputeAtTxNumWithoutSD_AgainstSDComputeCommit_Aligned(t *testing.T) {
-	t.Cleanup(statecfg.SetCommitmentV3(false)) // a global: this test cannot run in parallel
 	runRecomputeVsSDCheck(t, recomputeCheckCase{
 		Name:           "Aligned",
 		StepSize:       8,
@@ -79,7 +78,6 @@ func TestRecomputeAtTxNumWithoutSD_AgainstSDComputeCommit_Aligned(t *testing.T) 
 }
 
 func TestRecomputeAtTxNumWithoutSD_AgainstSDComputeCommit_NonAligned(t *testing.T) {
-	t.Cleanup(statecfg.SetCommitmentV3(false)) // a global: this test cannot run in parallel
 	runRecomputeVsSDCheck(t, recomputeCheckCase{
 		Name:           "NonAligned",
 		StepSize:       8,
@@ -92,7 +90,6 @@ func TestRecomputeAtTxNumWithoutSD_AgainstSDComputeCommit_NonAligned(t *testing.
 }
 
 func TestRecomputeAtTxNumWithoutSD_AgainstSDComputeCommit_NonAligned_OneTx(t *testing.T) {
-	t.Cleanup(statecfg.SetCommitmentV3(false)) // a global: this test cannot run in parallel
 	runRecomputeVsSDCheck(t, recomputeCheckCase{
 		Name:           "NonAlignedOneTx",
 		StepSize:       8,
@@ -101,6 +98,48 @@ func TestRecomputeAtTxNumWithoutSD_AgainstSDComputeCommit_NonAligned_OneTx(t *te
 		BuildFilesAtTx: 16,
 		ToTxNum:        16,
 		MaxStepForReco: 2, // (16+1)/8 = 2
+	})
+}
+
+// The v3 trie keeps its state under its own key in its own format, and its
+// Updates arrive in a different mode. The same three cuts must reproduce the
+// SD root on it, or a deep unwind writes an anchor the node cannot restore.
+func TestRecomputeAtTxNumWithoutSD_V3_Aligned(t *testing.T) {
+	runRecomputeVsSDCheck(t, recomputeCheckCase{
+		Name:           "V3Aligned",
+		CommitmentV3:   true,
+		StepSize:       8,
+		PhaseOneTxNums: 8,
+		PhaseTwoTxNums: 0,
+		BuildFilesAtTx: 8,
+		ToTxNum:        7,
+		MaxStepForReco: 1,
+	})
+}
+
+func TestRecomputeAtTxNumWithoutSD_V3_NonAligned(t *testing.T) {
+	runRecomputeVsSDCheck(t, recomputeCheckCase{
+		Name:           "V3NonAligned",
+		CommitmentV3:   true,
+		StepSize:       8,
+		PhaseOneTxNums: 16,
+		PhaseTwoTxNums: 4,
+		BuildFilesAtTx: 16,
+		ToTxNum:        19,
+		MaxStepForReco: 2,
+	})
+}
+
+func TestRecomputeAtTxNumWithoutSD_V3_NonAligned_OneTx(t *testing.T) {
+	runRecomputeVsSDCheck(t, recomputeCheckCase{
+		Name:           "V3NonAlignedOneTx",
+		CommitmentV3:   true,
+		StepSize:       8,
+		PhaseOneTxNums: 16,
+		PhaseTwoTxNums: 1,
+		BuildFilesAtTx: 16,
+		ToTxNum:        16,
+		MaxStepForReco: 2,
 	})
 }
 
@@ -749,10 +788,11 @@ type recomputeCheckCase struct {
 	BuildFilesAtTx uint64
 	ToTxNum        uint64
 	MaxStepForReco kv.Step
+	CommitmentV3   bool
 }
 
 func runRecomputeVsSDCheck(t *testing.T, tc recomputeCheckCase) {
-	t.Cleanup(statecfg.SetCommitmentV3(false))
+	t.Cleanup(statecfg.SetCommitmentV3(tc.CommitmentV3))
 	t.Helper()
 	const numAccounts = 20
 	const numStorage = 10

@@ -178,8 +178,7 @@ func (p *Provider) regenerateBoundaryStepFiles(
 
 	// Encode the commitment anchor once — every regen of the
 	// commitment domain plants the same blob.
-	commitmentState := commitmentdb.NewCommitmentState(lastTxNum, toBlock, recompute.encodedTrieState)
-	commitmentAnchor, err := commitmentState.Encode()
+	_, commitmentAnchor, err := commitmentdb.CommitmentStateRecord(recompute.encodedTrieState, lastTxNum, toBlock)
 	if err != nil {
 		return nil, fmt.Errorf("encode commitment anchor: %w", err)
 	}
