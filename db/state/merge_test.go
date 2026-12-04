@@ -1474,10 +1474,10 @@ func testHistoryMergeWithUnpairedIndex(t *testing.T) (*Aggregator, []byte, []byt
 	h := agg.d[domain].History
 	efiPath := h.InvertedIndex.efAccessorNewFilePath(0, 2)
 	require.FileExists(t, h.InvertedIndex.efNewFilePath(0, 2))
-	require.NoError(t, dir.RemoveFile(efiPath))
 
 	dirs := agg.Dirs()
 	agg.Close()
+	require.NoError(t, dir.RemoveFile(efiPath))
 	agg = NewTest(dirs).StepSize(stepSize).Logger(log.New()).MustOpen(ctx)
 	t.Cleanup(agg.Close)
 	require.NoError(t, agg.OpenFolder(db))
