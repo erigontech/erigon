@@ -19,10 +19,13 @@ package snapshot
 import (
 	"testing"
 
+	"github.com/erigontech/erigon/db/state/statecfg"
+
 	"github.com/stretchr/testify/require"
 )
 
 func TestPrimaryOfAgreesWithMembership(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	for _, primary := range []string{
 		"domain/v2.0-accounts.392-394.kv",
 		"domain/v2.2-commitment.392-394.kv",

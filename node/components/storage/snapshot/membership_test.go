@@ -21,6 +21,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
 func namesByRole(members []SetMember, role SetRole) []string {
@@ -46,7 +48,11 @@ func membersOf(t *testing.T, primary string) []SetMember {
 // Which accessors a set has is per-entity: accounts carries a btree and an
 // existence filter, commitment a hashmap. A single extension map is right for
 // no entity in particular, which is why the declaration comes from the schema.
+//
+// Commitment's accessors depend on the v3 switch, so the test pins it: these
+// names are what the schema declares with it off.
 func TestMembers_DeclaresWhatTheSchemaDeclares(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	for _, tc := range []struct {
 		primary   string
 		accessors []string
@@ -59,7 +65,7 @@ func TestMembers_DeclaresWhatTheSchemaDeclares(t *testing.T) {
 			"domain/v2.1-commitment.330-331.kvi",
 		}},
 		{"history/v1.1-accounts.352-368.v", []string{
-			"accessor/v1.2-accounts.352-368.vi",
+			"accessor/v2.0-accounts.352-368.vi",
 		}},
 		{"idx/v2.0-tracesto.352-356.ef", []string{
 			"accessor/v2.1-tracesto.352-356.efi",
