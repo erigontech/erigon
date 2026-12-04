@@ -388,7 +388,6 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 
 	var putter kv.TemporalPutDel
 	var prevTxNumLog uint64
-	storeFirstLogIndex := produce.ReceiptDomain && rawtemporaldb.ReceiptStoresFirstLogIdx(tx)
 	return exec.CustomTraceMapReduce(ctx, batch.fromBlock, batch.toBlock, exec.TraceConsumerFunc(
 		func(_ *exec.BlockResult, result *exec.TxResult, readTx kv.TemporalTx) error {
 			if result.Err != nil {
@@ -408,16 +407,13 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 
 			receipt := result.Receipt
 			if batch.receipts.Contains(kv.ReceiptDomain, txTask.TxNum) {
-				var logIndex uint32
+				var logIndexAfterTx uint32
 				var cumGasUsed uint64
 				if receipt != nil {
-					logIndex = receipt.FirstLogIndexWithinBlock
-					if !storeFirstLogIndex {
-						logIndex += uint32(len(receipt.Logs))
-					}
+					logIndexAfterTx = receipt.FirstLogIndexWithinBlock + uint32(len(result.Logs))
 					cumGasUsed = receipt.CumulativeGasUsed
 				}
-				if err := receipts.AppendMetadata(putter, logIndex, cumGasUsed, cumulativeBlobGasUsedInBlock, txTask.TxNum); err != nil {
+				if err := receipts.AppendMetadata(putter, logIndexAfterTx, cumGasUsed, cumulativeBlobGasUsedInBlock, txTask.TxNum); err != nil {
 					return err
 				}
 			}
