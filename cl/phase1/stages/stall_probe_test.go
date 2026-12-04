@@ -23,7 +23,9 @@ func newStallProbeFixture(t *testing.T, head, clockSlot, secondsPerSlot uint64) 
 	t.Helper()
 	base := newForwardSyncTipFixture(t, 0, true)
 	cfg := base.cfg
-	cfg.beaconCfg.SecondsPerSlot = secondsPerSlot
+	probeCfg := *cfg.beaconCfg
+	probeCfg.SecondsPerSlot = secondsPerSlot
+	cfg.beaconCfg = &probeCfg
 	genesis := uint64(time.Now().Unix()) - clockSlot*secondsPerSlot
 	cfg.ethClock = eth_clock.NewEthereumClock(genesis, base.clock.GenesisValidatorsRoot(), cfg.beaconCfg)
 	peer := &stallRangePeer{chainTipAncestorSentinel{t: t, cfg: cfg.beaconCfg, clock: cfg.ethClock}}
@@ -41,7 +43,7 @@ func (f *stallProbeFixture) importAt(t *testing.T, slot uint64) {
 	t.Helper()
 	child, _ := newChildOnEmptyParent(t, f.cfg.beaconCfg, f.tip, slot)
 	store := f.cfg.forkChoice
-	store.OnTick(slot * f.cfg.beaconCfg.SecondsPerSlot * 1000)
+	store.OnTick(uint64(f.clock.GetSlotTime(slot).UnixMilli()))
 	require.NoError(t, store.OnBlock(t.Context(), child, false, false, false))
 	require.Equal(t, slot, store.HighestSeen())
 	f.tip = child
@@ -271,4 +273,48 @@ func TestStallProbeSendsAtMostOneRequestPerSlot(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestStallProbeDelayedEmptyDoesNotExtendObservation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const sample = uint64(74)
+		f := newStallProbeFixture(t, 64, sample-1, 3)
+		f.peer.serveErr = func(uint64, uint64) error {
+			if len(f.peer.requests) == 1 {
+				return nil
+			}
+			return errors.New("peer unavailable")
+		}
+		f.peer.onRequest = func(ctx context.Context) {
+			select {
+			case <-time.After(9 * time.Second):
+			case <-ctx.Done():
+				f.peer.serve = nil
+			}
+		}
+		f.start(t)
+		expiry := sample + f.cfg.beaconCfg.SlotsPerEpoch
+		f.through(t, expiry)
+		require.NotEmpty(t, f.peer.requests)
+		first := f.peer.requests[0]
+		require.Equal(t, sample, first.start+first.count-1)
+		observed := f.cfg.forkChoice.StallObserved(expiry)
+		require.Falsef(t, observed, "StallObserved(%d)=%t, only successful range ended at slot %d", expiry, observed, sample)
+	})
+}
+
+func TestStallProbeResamplesWhilePeerIsSlow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newStallProbeFixture(t, 64, 73, 3)
+		f.peer.onRequest = func(ctx context.Context) {
+			if len(f.peer.requests) == 1 {
+				<-ctx.Done()
+			}
+		}
+		f.start(t)
+		f.through(t, 74)
+		require.Len(t, f.peer.requests, 1)
+		f.through(t, 75)
+		require.Lenf(t, f.peer.requests, 2, "requests through slots 74 and 75=%d", len(f.peer.requests))
+	})
 }

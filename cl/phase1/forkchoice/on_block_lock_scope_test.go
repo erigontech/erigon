@@ -1235,3 +1235,32 @@ func TestOnBlockUpdatesValidatorsCustodyWithoutForkChoiceLock(t *testing.T) {
 
 	require.NoError(t, store.OnBlock(context.Background(), block, false, true, false))
 }
+
+func TestChildImportClearsHeadSelectedDuringValidation(t *testing.T) {
+	blocks, anchor, _ := tests.GetCapellaRandom()
+	store := newBlockTestStore(t, anchor)
+	parent, child := blocks[0], blocks[1]
+	store.OnTick(slotStartTimeMs(store, child.Block.Slot))
+	require.NoError(t, store.OnBlock(t.Context(), parent, false, true, false))
+	parentRoot := mustRoot(t, parent)
+	parentState, err := store.GetStateAtBlockRoot(parentRoot)
+	require.NoError(t, err)
+	require.NoError(t, store.syncedDataManager.OnHeadState(parentState))
+	engine, entered, release := blockingEngine(t, 1, execution_client.PayloadStatusValidated, nil)
+	store.engine = engine
+	imported := make(chan error, 1)
+	go func() { imported <- store.OnBlock(t.Context(), child, true, true, false) }()
+	awaitSignal(t, entered, "child payload validation")
+	before, _, headErr := store.GetHead(nil)
+	close(release)
+	require.NoError(t, <-imported)
+	require.NoError(t, headErr)
+	require.Equal(t, parentRoot, before)
+
+	selected, slot, known := store.syncedDataManager.SelectedHead()
+	matches := store.syncedDataManager.SelectedHeadMatchesPublished()
+	after, nextSlot, err := store.GetHead(nil)
+	require.NoError(t, err)
+	require.Equal(t, mustRoot(t, child), after)
+	require.Falsef(t, known && selected != after, "selected slot=%d published match=%t after importing child at slot=%d", slot, matches, nextSlot)
+}

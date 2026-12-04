@@ -287,7 +287,6 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	}
 	f.resetProposerBoost(f.Slot())
 	f.invalidateCachedHead()
-	f.clearSelectedHead()
 	currentSlotOnEntry := f.ethClock.GetCurrentSlot()
 
 	// Validate parent payload status path early (before expensive operations)
@@ -553,6 +552,9 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	monitor.ObserveFullBlockProcessingTime(startStateProcess)
 	if status != fork_graph.Success {
 		log.Debug("[OnBlock] AddChainSegment non-success", "status", status.String(), "slot", block.Block.Slot)
+	}
+	if status == fork_graph.Success {
+		f.clearSelectedHead()
 	}
 	// Both newly accepted blocks and blocks the graph validated earlier can advance highestSeen.
 	// A waiter can release f.mu after the arrival-latency check, so compare the slots again

@@ -1686,7 +1686,6 @@ type chainTipAncestorSentinel struct {
 	cfg      *clparams.BeaconChainConfig
 	serve    func(call int, start, count uint64) []*cltypes.SignedBeaconBlock
 	requests []ancestorRequest
-	// serveErr fails the request with the given range instead of answering it.
 	serveErr func(start, count uint64) error
 	// onRequest runs once the request is recorded.
 	onRequest func(ctx context.Context)

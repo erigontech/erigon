@@ -31,6 +31,7 @@ import (
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
@@ -881,4 +882,38 @@ func TestPayloadPreparationCollectionWithExecutionModule(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestPreparationAfterDuplicateBlock(t *testing.T) {
+	blocks, anchor, _ := tests.GetCapellaRandom()
+	cfg := anchor.BeaconConfig()
+	clock := eth_clock.NewEthereumClock(anchor.GenesisTime(), anchor.GenesisValidatorsRoot(), cfg)
+	synced := synced_data.NewSyncedDataManager(cfg, true)
+	graph, err := fork_graph.NewForkGraphDisk(anchor, synced, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+	require.NoError(t, err)
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusValidated, nil)
+	store, err := forkchoice.NewForkChoiceStore(clock, anchor, engine, pool.NewOperationsPool(cfg), graph, beaconevents.NewEventEmitter(), synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+	block := blocks[0]
+	store.OnTick(uint64(clock.GetSlotTime(block.Block.Slot).UnixMilli()))
+	require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
+	root, slot, err := store.GetHead(nil)
+	require.NoError(t, err)
+	require.Equal(t, block.Block.Slot, slot)
+	head, err := store.GetStateAtBlockRoot(root)
+	require.NoError(t, err)
+	require.NoError(t, synced.OnHeadState(head))
+	handler := &ApiHandler{syncedData: synced}
+	_, err = handler.checkPreparationHead(root, slot+1, gloasPayloadPathPreFork)
+	require.NoError(t, err)
+
+	require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
+	_, preparationErr := handler.checkPreparationHead(root, slot+1, gloasPayloadPathPreFork)
+	next, _, err := store.GetHead(nil)
+	require.NoError(t, err)
+	require.Equal(t, root, next)
+	_, err = handler.checkPreparationHead(root, slot+1, gloasPayloadPathPreFork)
+	require.NoError(t, err)
+	require.NoError(t, preparationErr, "preparing on the same published head after duplicate import")
 }
