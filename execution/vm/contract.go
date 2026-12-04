@@ -23,7 +23,7 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
 
-	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/cache"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -83,25 +83,20 @@ func (c *Contract) analysedJumpdest(dest *uint256.Int) bool {
 
 // jumpdestAnalysis returns the cached JUMPDEST analysis of the code or computes it.
 func (c *Contract) jumpdestAnalysis() bitvec {
-	var codeHash common.Hash
-	isCodeHashZero := c.CodeHash.IsZero()
-	if !isCodeHashZero {
-		codeHash = c.CodeHash.Value()
+	if c.CodeHash.IsZero() {
+		return codeBitmap(c.Code)
 	}
-
-	if !isCodeHashZero {
-		if analysis, ok := jumpDestCache.Get(codeHash[:]); ok {
-			return analysis
-		}
+	codeHash := c.CodeHash.Value()
+	if analysis, ok := jumpDestCache.Get(codeHash[:]); ok {
+		return analysis
 	}
 
 	analysis := codeBitmap(c.Code)
-
-	if !isCodeHashZero {
-		// content-addressed by codeHash and never unwound, so txNum is irrelevant
+	// A speculative read can pair bytecode with a hash from another state version.
+	// A verified bitmap stays valid across unwinds, so it needs no transaction number.
+	if crypto.Keccak256Hash(c.Code) == codeHash {
 		jumpDestCache.Put(codeHash[:], analysis, 0)
 	}
-
 	return analysis
 }
 
