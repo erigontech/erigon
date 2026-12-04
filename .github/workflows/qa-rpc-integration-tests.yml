@@ -87,7 +87,12 @@ jobs:
           fi
           if [[ "$BRANCH" == release/* ]]; then
             VERSION="${BRANCH#release/}"
-            echo "ERIGON_REFERENCE_DATA_DIR=/opt/erigon-versions/reference-version-${VERSION}/datadir" >> $GITHUB_ENV
+            REF_DIR="/opt/erigon-versions/reference-version-${VERSION}/datadir"
+            if [ ! -d "$REF_DIR" ]; then
+              echo "Warning: $REF_DIR not found; using default reference data dir."
+              REF_DIR="/opt/erigon-versions/reference-version/datadir"
+            fi
+            echo "ERIGON_REFERENCE_DATA_DIR=$REF_DIR" >> $GITHUB_ENV
           else
             echo "ERIGON_REFERENCE_DATA_DIR=/opt/erigon-versions/reference-version/datadir" >> $GITHUB_ENV
           fi
