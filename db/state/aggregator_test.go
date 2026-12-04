@@ -678,7 +678,8 @@ func TestAggregator_BuildFiles_AlreadyBuiltStepIsNoop(t *testing.T) {
 // are visible in the aggregator but invisible to Inventory, and
 // mode-B unwind's cleanup path silently skips them.
 func TestAggregator_OpenFolder_NotifiesForFilesLandedByDownloader(t *testing.T) {
-	t.Parallel()
+	// Legacy-shaped commitment fixture; its schema switch is global.
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	const stepSize = uint64(10)
 	db, agg := testDbAndAggregatorv3(t, stepSize)
 
@@ -739,7 +740,8 @@ func TestAggregator_OpenFolder_NotifiesForFilesLandedByDownloader(t *testing.T) 
 // non-existent path — and every post-advance Seed logs a WARN. Seen
 // live in the 2026-07-{27,28,29} continuous-soak logs.
 func TestAggregator_OpenFolder_NotifiesSnapRelativePaths(t *testing.T) {
-	t.Parallel()
+	// Legacy-shaped commitment fixture; its schema switch is global.
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	const stepSize = uint64(10)
 	db, agg := testDbAndAggregatorv3(t, stepSize)
 
@@ -773,7 +775,8 @@ func TestAggregator_OpenFolder_NotifiesSnapRelativePaths(t *testing.T) {
 // against an existing datadir. Without this, the restart-scenario is
 // silently broken and the "unwind cleanup didn't run" surface repeats.
 func TestAggregator_Files_ReflectsOnDiskAfterOpenFolder(t *testing.T) {
-	t.Parallel()
+	// Legacy-shaped commitment fixture; its schema switch is global.
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	const stepSize = uint64(10)
 	db, agg := testDbAndAggregatorv3(t, stepSize)
 	dirs := agg.Dirs()
@@ -816,7 +819,8 @@ func TestAggregator_Files_ReflectsOnDiskAfterOpenFolder(t *testing.T) {
 // Inventory silently misses the new files until the next unrelated
 // OpenFolder or scan tick fires.
 func TestAggregator_ReloadFiles_NotifiesForFilesLandedByRename(t *testing.T) {
-	t.Parallel()
+	// Legacy-shaped commitment fixture; its schema switch is global.
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	const stepSize = uint64(10)
 	db, agg := testDbAndAggregatorv3(t, stepSize)
 	dirs := agg.Dirs()
@@ -1662,7 +1666,9 @@ func TestGetStateIndicesSaltReadOnlyKeepsMalformedFile(t *testing.T) {
 // as pruned past files it does not have. CheckFilesDBGap then reads the
 // datadir as corrupt and refuses to open it.
 func TestAggregator_PruneDoesNotOutrunAnIndexsOwnFiles(t *testing.T) {
-	t.Parallel()
+	// generateCommitmentFile builds a legacy-shaped commitment file, and the
+	// schema switch it needs is global, so this cannot run in parallel.
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	const stepSize = uint64(10)
 	db, agg := testDbAndAggregatorv3(t, stepSize)
 	dirs := agg.Dirs()
