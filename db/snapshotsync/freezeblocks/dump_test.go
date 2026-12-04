@@ -28,14 +28,13 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/kv"
@@ -47,8 +46,6 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
-	"github.com/erigontech/erigon/execution/engineapi"
-	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
@@ -324,20 +321,14 @@ func TestDumpTxsCollectsNothingAfterFailedTx(t *testing.T) {
 	require.Zero(t, afterFailure)
 }
 
-func buildDumpTxChain(t *testing.T) (*execmoduletester.ExecModuleTester, []types.Transactions) {
+func buildDumpTxChain(t *testing.T) (kv.RwDB, []types.Transactions) {
 	t.Helper()
 	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	require.NoError(t, err)
 	otherKey, err := crypto.HexToECDSA("8a1f9a8f95be41cd7ccb6168179afb4504aefe388d1e14474d32c45c72ce7b7a")
 	require.NoError(t, err)
 	keys := []*ecdsa.PrivateKey{key, otherKey}
-	genesis := &types.Genesis{Config: chain.AllProtocolChanges, Alloc: types.GenesisAlloc{}}
-	for _, key := range keys {
-		genesis.Alloc[crypto.PubkeyToAddress(key.PublicKey)] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
-	}
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
-	api := engineapi.NewTestingImpl(engineapi.NewEngineServer(m.Log, m.ChainConfig, m.ExecModule, nil, false, false, true, true, nil, nil, 0, 0))
-	parent := m.Genesis
+	config := chain.AllProtocolChanges
 	blocks := []types.Transactions{nil}
 	fee := *uint256.NewInt(2 * common.GWei)
 	var nonces [2]uint64
@@ -349,17 +340,17 @@ func buildDumpTxChain(t *testing.T) (*execmoduletester.ExecModuleTester, []types
 		{unprotected, types.LegacyTxType, types.AccessListTxType, types.DynamicFeeTxType, types.BlobTxType, types.SetCodeTxType},
 		{types.SetCodeTxType, types.BlobTxType, types.DynamicFeeTxType, types.AccessListTxType, types.LegacyTxType, unprotected},
 	} {
-		raw := make([]hexutil.Bytes, 0, len(kinds))
+		txns := make(types.Transactions, 0, len(kinds))
 		for j, kind := range kinds {
 			sender := j % len(keys)
 			key, nonce := keys[sender], nonces[sender]
 			to := common.Address{0xda, byte(nonce)}
-			signer := types.LatestSigner(m.ChainConfig)
+			signer := types.LatestSigner(config)
 			fields := func() types.CommonTx {
 				return types.CommonTx{To: &to, Nonce: nonce, GasLimit: 200_000, Data: []byte{byte(nonce), kind}}
 			}
 			dynamic := func() types.DynamicFeeTransaction {
-				return types.DynamicFeeTransaction{CommonTx: fields(), ChainID: *m.ChainConfig.ChainID, FeeCap: fee, TipCap: *uint256.NewInt(7)}
+				return types.DynamicFeeTransaction{CommonTx: fields(), ChainID: *config.ChainID, FeeCap: fee, TipCap: *uint256.NewInt(7)}
 			}
 			var tx types.Transaction
 			switch kind {
@@ -369,55 +360,57 @@ func buildDumpTxChain(t *testing.T) (*execmoduletester.ExecModuleTester, []types
 				}
 				tx = &types.LegacyTx{CommonTx: fields(), GasPrice: fee}
 			case types.AccessListTxType:
-				tx = &types.AccessListTx{LegacyTx: types.LegacyTx{CommonTx: fields(), GasPrice: fee}, ChainID: *m.ChainConfig.ChainID, AccessList: types.AccessList{{Address: to, StorageKeys: []common.Hash{{byte(nonce)}}}}}
+				tx = &types.AccessListTx{LegacyTx: types.LegacyTx{CommonTx: fields(), GasPrice: fee}, ChainID: *config.ChainID, AccessList: types.AccessList{{Address: to, StorageKeys: []common.Hash{{byte(nonce)}}}}}
 			case types.DynamicFeeTxType:
 				d := dynamic()
 				tx = &d
 			case types.BlobTxType:
 				tx = &types.BlobTx{DynamicFeeTransaction: dynamic(), MaxFeePerBlobGas: fee, BlobVersionedHashes: []common.Hash{{1, byte(nonce)}}}
 			case types.SetCodeTxType:
-				auth, err := types.SignAuthorization(key, *m.ChainConfig.ChainID, common.Address{}, nonce+1)
-				require.NoError(t, err)
+				auth, authErr := types.SignAuthorization(key, *config.ChainID, common.Address{}, nonce+1)
+				require.NoError(t, authErr)
 				tx = &types.SetCodeTransaction{DynamicFeeTransaction: dynamic(), Authorizations: []types.Authorization{auth}}
 				nonces[sender]++
 			}
-			signed, err := types.SignTx(tx, *signer, key)
-			require.NoError(t, err)
-			var buf bytes.Buffer
-			require.NoError(t, signed.MarshalBinary(&buf))
-			raw = append(raw, buf.Bytes())
+			signed, signErr := types.SignTx(tx, *signer, key)
+			require.NoError(t, signErr)
+			txns = append(txns, signed)
 			nonces[sender]++
 		}
-		slot := hexutil.Uint64(len(blocks))
-		gasLimit := hexutil.Uint64(parent.GasLimit())
-		_, err := api.CommitBlockV1(t.Context(), &engine_types.PayloadAttributes{
-			Timestamp:             hexutil.Uint64(parent.Time() + 1),
-			Withdrawals:           []*types.Withdrawal{},
-			ParentBeaconBlockRoot: &common.Hash{0xab},
-			SlotNumber:            &slot,
-			TargetGasLimit:        &gasLimit,
-		}, &raw, nil)
-		require.NoError(t, err)
-		parent = m.Current(nil)
-		require.Equal(t, uint64(slot), parent.NumberU64())
-		require.Len(t, parent.Transactions(), len(kinds))
-		blocks = append(blocks, parent.Transactions())
+		blocks = append(blocks, txns)
 	}
-	return m, blocks
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	for i, txns := range blocks {
+		raw := make([][]byte, len(txns))
+		for j, txn := range txns {
+			var buf bytes.Buffer
+			require.NoError(t, txn.MarshalBinary(&buf))
+			raw[j] = buf.Bytes()
+		}
+		hash := common.Hash{byte(i + 1)}
+		require.NoError(t, rawdb.WriteCanonicalHash(tx, hash, uint64(i)))
+		_, err := rawdb.WriteRawBody(tx, hash, uint64(i), &types.RawBody{Transactions: raw})
+		require.NoError(t, err)
+	}
+	require.NoError(t, tx.Commit())
+	return db, blocks
 }
 
-func collectDumpTxs(m *execmoduletester.ExecModuleTester, from, to int) ([][]byte, error) {
+func collectDumpTxs(t *testing.T, db kv.RoDB, from, to int) ([][]byte, error) {
 	values := make([][]byte, 0)
-	_, err := freezeblocks.DumpTxs(m.Ctx, m.DB, m.ChainConfig, uint64(from), uint64(to), nil, func(v []byte) error {
+	_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, uint64(from), uint64(to), nil, func(v []byte) error {
 		values = append(values, bytes.Clone(v))
 		return nil
 	}, 3, log.LvlError, log.New())
 	return values, err
 }
 
-func storeDumpTxVariants(t *testing.T, m *execmoduletester.ExecModuleTester, blocks []types.Transactions, senderParity int) {
+func storeDumpTxVariants(t *testing.T, db kv.RwDB, blocks []types.Transactions, senderParity int) {
 	t.Helper()
-	tx, err := m.DB.BeginRw(t.Context())
+	tx, err := db.BeginRw(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
 	for i, txns := range blocks {
@@ -461,7 +454,7 @@ func storeDumpTxVariants(t *testing.T, m *execmoduletester.ExecModuleTester, blo
 }
 
 func TestDumpTxsPreservesOrderedRecordsAcrossBlockRanges(t *testing.T) {
-	m, blocks := buildDumpTxChain(t)
+	db, blocks := buildDumpTxChain(t)
 	offsets := []int{0}
 	for _, txns := range blocks {
 		offsets = append(offsets, offsets[len(offsets)-1]+2+len(txns))
@@ -471,8 +464,8 @@ func TestDumpTxsPreservesOrderedRecordsAcrossBlockRanges(t *testing.T) {
 		"327af41a8b3e0342d806f82e9f58889284c78c01edb9da5d47aa89aa0ef6729c",
 	} {
 		t.Run(fmt.Sprintf("stored-senders-on-parity-%d", mode), func(t *testing.T) {
-			storeDumpTxVariants(t, m, blocks, mode)
-			all, err := collectDumpTxs(m, 0, len(blocks))
+			storeDumpTxVariants(t, db, blocks, mode)
+			all, err := collectDumpTxs(t, db, 0, len(blocks))
 			require.NoError(t, err)
 			require.Len(t, all, offsets[len(blocks)])
 			for i, v := range all {
@@ -489,7 +482,7 @@ func TestDumpTxsPreservesOrderedRecordsAcrossBlockRanges(t *testing.T) {
 			require.Equal(t, digest, fmt.Sprintf("%x", sha256.Sum256(frame)))
 			for from := 0; from <= len(blocks); from++ {
 				for to := from; to <= len(blocks)+1; to++ {
-					got, err := collectDumpTxs(m, from, to)
+					got, err := collectDumpTxs(t, db, from, to)
 					require.NoError(t, err)
 					require.Equal(t, all[offsets[from]:offsets[min(to, len(blocks))]], got, "range [%d,%d)", from, to)
 				}
@@ -582,54 +575,56 @@ func (t forAmountObserverTx) ForAmount(table string, prefix []byte, amount uint3
 func TestDumpTxsWaitsForParsersOnCursorError(t *testing.T) {
 	records := signedDumpRecords(t, 5)
 	errCursor := errors.New("cursor failed")
-	cursorFailed := make(chan struct{})
 	db := forAmountObserverDB{RoDB: storedDumpBlock(t, records...), onRow: func(row int) error {
 		if row == 3 {
-			close(cursorFailed)
 			return errCursor
 		}
 		return nil
 	}}
-	release := make(chan struct{})
-	var got [][]byte
-	done := make(chan error, 1)
-	go func() {
-		_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
-			got = append(got, bytes.Clone(v))
-			if len(got) == 4 {
-				<-release
-			}
-			return nil
-		}, 1, log.LvlError, log.New())
-		done <- err
-	}()
-	<-cursorFailed
-	select {
-	case err := <-done:
-		t.Fatalf("DumpTxs returned while a collector was still running: %v", err)
-	case <-time.After(100 * time.Millisecond):
-	}
-	close(release)
-	err := <-done
-	require.ErrorIs(t, err, errCursor)
-	require.ErrorContains(t, err, "block: 1")
-	require.Len(t, got, 4)
-	require.Nil(t, got[0])
-	for i, v := range got[1:] {
-		require.Equal(t, records[i], v[1+20:], "record %d", i)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var got [][]byte
+		done := make(chan error, 1)
+		go func() {
+			_, err := freezeblocks.DumpTxs(t.Context(), db, chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
+				got = append(got, bytes.Clone(v))
+				if len(got) == 4 {
+					<-release
+				}
+				return nil
+			}, 1, log.LvlError, log.New())
+			done <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			close(release)
+			t.Fatalf("DumpTxs returned while a collector was still running: %v", err)
+		default:
+		}
+		close(release)
+		err := <-done
+		require.ErrorIs(t, err, errCursor)
+		require.ErrorContains(t, err, "block: 1")
+		require.Len(t, got, 4)
+		require.Nil(t, got[0])
+		for i, v := range got[1:] {
+			require.Equal(t, records[i], v[1+20:], "record %d", i)
+		}
+	})
 }
 
 func TestDumpTxsPrefersRowErrorOverCursorError(t *testing.T) {
 	valid := signedDumpRecords(t, 5)
 	errCollect := errors.New("collector failed")
 	for name, tc := range map[string]struct {
-		records [][]byte
-		collect func(n int) error
-		cause   error
+		records   [][]byte
+		cursorRow int
+		collect   func(n int) error
+		cause     error
 	}{
-		"decode": {slices.Concat(valid[:3], [][]byte{{types.DynamicFeeTxType, 0xc0}}, valid[3:]), func(int) error { return nil }, rlp.EOL},
-		"collect": {valid, func(n int) error {
+		"decode": {slices.Concat(valid[:3], [][]byte{{types.DynamicFeeTxType, 0xc0}}, valid[3:]), 5, func(int) error { return nil }, rlp.EOL},
+		"collect": {valid, 4, func(n int) error {
 			if n == 4 {
 				return errCollect
 			}
@@ -640,7 +635,7 @@ func TestDumpTxsPrefersRowErrorOverCursorError(t *testing.T) {
 			errCursor := errors.New("cursor failed")
 			var cursorFailed atomic.Bool
 			db := forAmountObserverDB{RoDB: storedDumpBlock(t, tc.records...), onRow: func(row int) error {
-				if row == 4 {
+				if row == tc.cursorRow {
 					cursorFailed.Store(true)
 					return errCursor
 				}
@@ -657,5 +652,26 @@ func TestDumpTxsPrefersRowErrorOverCursorError(t *testing.T) {
 			require.ErrorContains(t, err, "block: 1")
 			require.Equal(t, 4, n)
 		})
+	}
+}
+
+func TestDumpTxsHashesFrameTransactionFromStoredEncoding(t *testing.T) {
+	txn := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, Nonce: 3, Frames: []types.Frame{{}}}
+	var bare, wrapped bytes.Buffer
+	require.NoError(t, txn.MarshalBinary(&bare))
+	require.NoError(t, txn.EncodeRLP(&wrapped))
+	stored := [][]byte{bare.Bytes(), wrapped.Bytes()}
+	var got [][]byte
+	_, err := freezeblocks.DumpTxs(t.Context(), storedDumpBlock(t, stored...), chain.AllProtocolChanges, 1, 2, nil, func(v []byte) error {
+		if v != nil {
+			got = append(got, bytes.Clone(v))
+		}
+		return nil
+	}, 1, log.LvlError, log.New())
+	require.NoError(t, err)
+	require.Len(t, got, len(stored))
+	for i, v := range got {
+		require.Equal(t, txn.Hash()[0], v[0], "record %d hash prefix", i)
+		require.Equal(t, stored[i], v[1+20:], "record %d", i)
 	}
 }
