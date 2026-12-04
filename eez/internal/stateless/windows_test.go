@@ -50,8 +50,8 @@ func oracleHash(t *testing.T, w *window, key string) common.Hash {
 	return h
 }
 
-// TestCheckpoint2175 is T-WIT-2: the state root after each transaction
-// equals the root the composer recorded for it.
+// TestCheckpoint2175: the state root after each transaction equals the root
+// the composer recorded for it.
 func TestCheckpoint2175(t *testing.T) {
 	w := loadWindow(t, "stateless-checkpoint-2175")
 	block := w.blocks[0]
@@ -67,7 +67,8 @@ func TestCheckpoint2175(t *testing.T) {
 	require.Equal(t, block.Root(), res.StateRoot)
 }
 
-// TestOutbound630 is T-WIT-3.
+// TestOutbound630 executes a window to its recorded final state root; its
+// five-argument events are not outbound calls.
 func TestOutbound630(t *testing.T) {
 	w := loadWindow(t, "nonzero-outbound-630")
 	results := verifyWindow(t, w)

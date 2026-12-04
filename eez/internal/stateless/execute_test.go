@@ -102,7 +102,8 @@ func (w *window) witness(i int) *Witness {
 	return &Witness{State: conv(fw.State), Codes: conv(fw.Codes), Headers: conv(fw.Headers)}
 }
 
-// TestBlock13 is T-WIT-1.
+// TestBlock13 executes a recorded block to its state root and refuses it with
+// another root, without the parent's root node, or with forged commitments.
 func TestBlock13(t *testing.T) {
 	w := loadWindow(t, "stateless-block-13")
 	block := w.blocks[0]
