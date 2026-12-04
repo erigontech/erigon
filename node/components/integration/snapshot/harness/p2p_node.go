@@ -726,6 +726,21 @@ func newP2PNodeAtWithSwarm(t *testing.T, baseDir string, logger log.Logger, mode
 	unregPeer, err := sp.EnablePeerEventAutoWire(ctx)
 	require.NoError(t, err)
 
+	d.SetNodeSourceFn(func() dl.NodeSource {
+		return &dl.PeerNodeSource{PeersFn: func() []*enode.Node {
+			var nodes []*enode.Node
+			for _, srv := range sp.Servers {
+				if p2pSrv := srv.GetP2PServer(); p2pSrv != nil {
+					for _, p := range p2pSrv.Peers() {
+						nodes = append(nodes, p.Node())
+					}
+				}
+			}
+			return nodes
+		}}
+	})
+	d.StartTorrentPeerManager(ctx)
+
 	// Wire the rest of the stack.
 	require.NoError(t, dlProvider.BindBus(ctx, bus))
 	mx := &manifest_exchange.Provider{}
