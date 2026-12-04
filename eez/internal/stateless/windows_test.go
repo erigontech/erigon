@@ -92,8 +92,7 @@ func TestOutbound630(t *testing.T) {
 	require.NotZero(t, seen)
 }
 
-// TestDevnetWindows is T-WIT-4 on the devnet recordings: 855fe06 with reth
-// witnesses, 143d87e with witnesses an Erigon sequencer stored.
+// TestDevnetWindows executes each devnet recording on its witnesses.
 func TestDevnetWindows(t *testing.T) {
 	for _, name := range []string{
 		"captured-devnet-window-84", "captured-devnet-window-468", "captured-devnet-anchor-402",

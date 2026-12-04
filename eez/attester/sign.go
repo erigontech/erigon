@@ -15,9 +15,8 @@
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
 // Package attester validates a settlement window a composer streams and signs
-// its batch's public-inputs hash for a single-signer ECDSA proof system, as
-// eez-association/eez-rollup0's eez-proof-signer does (its SPEC.md at
-// 4e80655, eez-core-protocol 143d87e).
+// its batch's public-inputs hash for a single-signer ECDSA proof system
+// (proof-signer SPEC).
 package attester
 
 import (

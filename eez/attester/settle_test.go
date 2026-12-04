@@ -78,8 +78,8 @@ func (r *request) gates() error {
 }
 
 // TestGatesAdmitRecordedBatches: every recorded batch passes the profile
-// and state-chain gates, but window 468's, timeless with terminal system
-// transactions, which the live profile now requires.
+// and state-chain gates, but window 468's: timeless, with terminal system
+// transactions, which need the live profile.
 func TestGatesAdmitRecordedBatches(t *testing.T) {
 	for _, name := range settledWindows {
 		t.Run(name, func(t *testing.T) {

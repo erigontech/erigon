@@ -49,11 +49,11 @@ type Limits struct {
 	Idle, Request time.Duration
 }
 
-// DefaultLimits are the reference signer's.
+// DefaultLimits are the proof-signer SPEC's defaults.
 var DefaultLimits = Limits{Blocks: 512, Bytes: 512 << 20, WitnessItems: 1_000_000, Idle: 120 * time.Second, Request: 600 * time.Second}
 
-// maxRequestMessage caps a decoded request whatever Bytes allows; replies
-// fit maxReply, the reference composer's frame limit being 64 KiB.
+// maxRequestMessage caps a decoded request whatever Bytes allows, maxReply a
+// reply (proof-signer SPEC §4.1).
 const (
 	maxRequestMessage = 256 << 20
 	maxReply          = 1024
