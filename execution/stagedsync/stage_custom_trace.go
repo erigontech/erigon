@@ -336,6 +336,7 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 	var cumulativeBlobGasUsedInBlock uint64
 	// The reduce side runs on a single goroutine, so one writer serves the whole batch.
 	var receipts rawtemporaldb.ReceiptWriter
+	storeFirstLogIndex := produce.ReceiptDomain && rawtemporaldb.ReceiptStoresFirstLogIdx(tx)
 
 	txNumsReader := cfg.BlockReader.TxnumReader()
 	fromTxNum, _ := txNumsReader.Min(ctx, tx, fromBlock)
@@ -355,20 +356,23 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 			putter := doms.AsPutDel(tx)
 
 			if produce.ReceiptDomain {
-				var logIndexAfterTx uint32
+				var logIndex uint32
 				var cumGasUsed uint64
 
 				if !txTask.IsBlockEnd() {
 					if txTask.TxIndex >= 0 {
 						receipt := blockResult.Receipts[txTask.TxIndex]
 						if receipt != nil {
-							logIndexAfterTx = receipt.FirstLogIndexWithinBlock + uint32(len(result.Logs))
+							logIndex = receipt.FirstLogIndexWithinBlock
+							if !storeFirstLogIndex {
+								logIndex += uint32(len(receipt.Logs))
+							}
 							cumGasUsed = receipt.CumulativeGasUsed
 						}
 					}
 				}
 
-				if err := receipts.AppendMetadata(putter, logIndexAfterTx, cumGasUsed, cumulativeBlobGasUsedInBlock, txTask.TxNum); err != nil {
+				if err := receipts.AppendMetadata(putter, logIndex, cumGasUsed, cumulativeBlobGasUsedInBlock, txTask.TxNum); err != nil {
 					return err
 				}
 

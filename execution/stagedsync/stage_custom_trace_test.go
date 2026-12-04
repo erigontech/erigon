@@ -28,6 +28,9 @@ import (
 	"github.com/erigontech/erigon/db/kv/kvcfg"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
+	"github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 )
@@ -71,6 +74,50 @@ func TestCustomTraceReceiptDomain(t *testing.T) {
 		return nil
 	})
 	require.NoError(err)
+}
+
+func TestCustomTraceReplaysLiveLogIndices(t *testing.T) {
+	for _, format := range []version.Version{version.V1_0, version.V1_1} {
+		t.Run(format.String(), func(t *testing.T) {
+			current := statecfg.Schema.ReceiptDomain.FileVersion.DataKV.Current
+			statecfg.Schema.ReceiptDomain.FileVersion.DataKV.Current = format
+			t.Cleanup(func() { statecfg.Schema.ReceiptDomain.FileVersion.DataKV.Current = current })
+			m, chain := rpcdaemontest.CreateTestExecModuleNoInsert(t)
+			m.DB.(state.HasAgg).Agg().(*state.Aggregator).SetProduceMod(false)
+			require.NoError(t, m.InsertChain(chain))
+
+			readIndices := func() (indices []uint32) {
+				t.Helper()
+				require.NoError(t, m.DB.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
+					for i, block := range chain.Blocks {
+						first, err := m.BlockReader.TxnumReader().Min(t.Context(), tx, block.NumberU64())
+						if err != nil {
+							return err
+						}
+						for j, receipt := range chain.Receipts[i] {
+							if len(receipt.Logs) == 0 {
+								continue
+							}
+							txNum := first + 1 + uint64(j)
+							_, _, index, err := rawtemporaldb.ReceiptAsOf(tx, txNum+1)
+							if err != nil {
+								return err
+							}
+							indices = append(indices, index)
+						}
+					}
+					return nil
+				}))
+				return indices
+			}
+			live := readIndices()
+			require.NotEmpty(t, live, "the two formats differ only on transactions with logs")
+			cfg := stagedsync.StageCustomTraceCfg([]string{"receipt"}, m.DB, m.Dirs, m.BlockReader, m.ChainConfig, m.Engine, m.Cfg().Genesis, m.Cfg().Sync)
+			require.NoError(t, stagedsync.StageCustomTraceReset(t.Context(), m.DB, cfg.Produce))
+			require.NoError(t, stagedsync.SpawnCustomTrace(cfg, t.Context(), m.Log))
+			require.Equal(t, live, readIndices())
+		})
+	}
 }
 
 func TestCustomTraceInvalidProduceMode(t *testing.T) {
