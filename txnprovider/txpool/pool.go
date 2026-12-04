@@ -2796,10 +2796,55 @@ func (p *TxPool) updateGasLimitMarker(mt *metaTxn, blockGasLimit uint64) uint64 
 func (p *TxPool) refreshSender(cacheView kvcache.CacheView, senderID uint64) error {
 	nonce, balance, codeHash, err := p.senders.info(cacheView, senderID)
 	if err != nil {
+		if errors.Is(err, ErrSenderIDNotRegistered) {
+			// Every mt still in a sub-pool must have its senderID in
+			// senderID2Addr. The dump goes out before the panic so the state
+			// reaches the log even if the crash cuts buffers short, and it is a
+			// panic rather than an error because Fetch's caller logs and carries
+			// on — which would let the divergence recur instead of stopping with
+			// a salvageable datadir.
+			p.dumpQueuedOrphanDiagnostic(senderID, p.lastSeenBlock.Load(), p.logger)
+			panic(fmt.Sprintf("txpool.refreshSender senderID=%d not in senderID2Addr — see diagnostic above; datadir preserved for post-mortem", senderID))
+		}
 		return err
 	}
 	p.onSenderStateChange(senderID, nonce, balance, codeHash, p.blockGasLimit.Load())
 	return nil
+}
+
+// dumpQueuedOrphanDiagnostic emits everything known about a queued metaTxn whose
+// senderID has gone missing from senders.senderID2Addr. The first occurrence
+// crashed with nothing but "must not happen", which said nothing about which mt
+// it was, which sub-pool it believed it was in, or whether p.all still knew it.
+func (p *TxPool) dumpQueuedOrphanDiagnostic(senderID uint64, blockNum uint64, logger log.Logger) {
+	logger.Error("[txpool] queued.best.ms senderID unregistered — capturing diagnostic",
+		"senderID", senderID,
+		"blockNum", blockNum,
+		"queued.best.len", p.queued.best.Len(),
+		"queued.worst.len", p.queued.worst.Len(),
+		"pending.best.len", p.pending.best.Len(),
+		"baseFee.best.len", p.baseFee.best.Len(),
+		"all.count(senderID)", p.all.count(senderID),
+		"senderID2Addr.len", len(p.senders.senderID2Addr),
+		"senderIDs.len", len(p.senders.senderIDs),
+		"byHash.len", len(p.byHash),
+		"deletedTxns.len", len(p.deletedTxns),
+	)
+	for _, mt := range p.queued.best.ms {
+		if mt.TxnSlot.SenderID != senderID {
+			continue
+		}
+		logger.Error("[txpool] orphan mt in queued.best.ms",
+			"senderID", senderID,
+			"nonce", mt.TxnSlot.Nonce,
+			"idHash", fmt.Sprintf("%x", mt.TxnSlot.IDHash),
+			"bestIndex", mt.bestIndex,
+			"worstIndex", mt.worstIndex,
+			"currentSubPool", mt.currentSubPool,
+			"in_p.all", p.all.get(mt.TxnSlot.SenderID, mt.TxnSlot.Nonce) != nil,
+			"in_p.byHash", p.byHash[string(mt.TxnSlot.IDHash[:])] != nil,
+		)
+	}
 }
 
 // onSenderStateChange refreshes pool eligibility and ordering for one sender.

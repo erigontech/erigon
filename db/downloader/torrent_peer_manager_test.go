@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/metainfo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -59,6 +60,46 @@ func TestTorrentPeerManager_TracksPeersWithBT(t *testing.T) {
 	assert.Equal(t, 1, m.PeerCount(), "peer should be tracked again when it rejoins DevP2P")
 }
 
+// TestTorrentPeerManager_LateSetSelfIPUpgradesAddrs pins Bug D's fix: a
+// peer discovered before SetSelfIP arrives only carries its ENR-IP in
+// addrs (no 127.0.0.1 loopback fallback). On a subsequent sync after
+// SetSelfIP records a matching self-IP, the peer's addrs must be
+// recomputed and grow the loopback candidate — otherwise the same-host
+// case (two erigon instances on one box, no hairpin NAT) never
+// recovers.
+func TestTorrentPeerManager_LateSetSelfIPUpgradesAddrs(t *testing.T) {
+	cfg := torrent.NewDefaultClientConfig()
+	cfg.DataDir = t.TempDir()
+	cfg.ListenPort = 0
+	cfg.NoDHT = true
+	client, err := torrent.NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	peerIP := []byte{198, 51, 100, 7} // a non-loopback IP
+	key, _ := crypto.GenerateKey()
+	peer := makeNodeWithBT(t, key, peerIP,
+		&enr.Manifest{KnownBlocks: 100}, enr.BT(42069))
+	source := &mockNodeSource{nodes: []*enode.Node{peer}}
+
+	m := NewTorrentPeerManager(client, func() NodeSource { return source }, log.New())
+
+	// Discovery sync runs BEFORE SetSelfIP — addrs has just the peer IP.
+	m.sync(t.Context())
+	assert.Equal(t, 1, m.PeerCount())
+	got := m.knownPeers[peer.ID()].candidates
+	assert.Len(t, got, 1, "pre-SetSelfIP: addrs should contain only the ENR-IP")
+
+	// SetSelfIP arrives late with a matching self-IP. Next sync must
+	// recompute addrs and add the 127.0.0.1 fallback.
+	m.SetSelfIP(peerIP)
+	m.sync(t.Context())
+	got = m.knownPeers[peer.ID()].candidates
+	assert.Len(t, got, 2, "post-SetSelfIP: addrs should contain ENR-IP plus 127.0.0.1 fallback")
+}
+
 func TestTorrentPeerManager_NilNodeSource(t *testing.T) {
 	client, err := torrent.NewClient(newTestClientConfig(t, t.TempDir()))
 	if err != nil {
@@ -72,6 +113,27 @@ func TestTorrentPeerManager_NilNodeSource(t *testing.T) {
 	// Should not panic when node source returns nil.
 	m.sync(t.Context())
 	assert.Equal(t, 0, m.PeerCount())
+}
+
+func TestTorrentAddedBetweenSyncsStartsWithTheKnownPeers(t *testing.T) {
+	d := newDownloaderTest(t).downloader
+	key, _ := crypto.GenerateKey()
+	peer := makeNodeWithBT(t, key, []byte{198, 51, 100, 7}, &enr.Manifest{KnownBlocks: 100}, enr.BT(42069))
+	pm := NewTorrentPeerManager(d.torrentClient, func() NodeSource { return &mockNodeSource{nodes: []*enode.Node{peer}} }, log.New())
+	// Only reachable peers are handed out, and nothing is listening on the
+	// fixture's address.
+	pm.probe = func(context.Context, string) bool { return true }
+	d.peerManager.Store(pm)
+	pm.sync(t.Context())
+
+	tor, isNew, err := d.addTorrent("v1.1-000000-000500-headers.seg", metainfo.Hash{1})
+	require.NoError(t, err)
+	require.True(t, isNew)
+	var addrs []string
+	for _, p := range tor.KnownSwarm() {
+		addrs = append(addrs, p.Addr.String())
+	}
+	require.Contains(t, addrs, "198.51.100.7:42069")
 }
 
 // fakeReachability drives a TorrentPeerManager without dialing: it answers reachability per address and
@@ -245,23 +307,4 @@ func TestStartTorrentPeerManagerRespectsDisabledDialing(t *testing.T) {
 			require.Equal(t, dial, d.peerManager.Load() != nil)
 		})
 	}
-}
-
-// A peer advertising our own external IP also gets a loopback candidate: a host
-// without hairpin NAT cannot reach itself through its external address. SetSelfIP
-// can land after the peer was first seen, so candidates are recomputed each cycle.
-func TestTorrentPeerManagerFallsBackToLoopbackForASameHostPeer(t *testing.T) {
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	peerIP := []byte{198, 51, 100, 7}
-	source := &mockNodeSource{nodes: []*enode.Node{makeNodeWithBT(t, key, peerIP, &enr.Manifest{KnownBlocks: 1}, 42069)}}
-	m, f := newFakeReachabilityManager(t, source)
-	f.reachable["127.0.0.1:42069"] = true // only the loopback address answers
-
-	m.sync(t.Context())
-	require.Empty(t, f.injected, "with no self IP there is no loopback candidate to try")
-
-	m.SetSelfIP(peerIP)
-	m.sync(t.Context())
-	require.Equal(t, []string{"127.0.0.1:42069"}, f.injected)
 }

@@ -3294,6 +3294,9 @@ func TestOnNewBlock_QueuedOrphanSenderIDPanicsWithDiagnostic(t *testing.T) {
 		Data:    serialiseAcc(0),
 	})
 	req.NoError(pool.OnNewBlock(ctx, initChange, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	// Admission is gated on the pool having started; this test drives OnNewBlock
+	// directly rather than running the pool.
+	pool.started.Store(true)
 
 	// Add a nonce=5 tx so addr1 lands in queued (nonce gap: DB says 0, tx says 5).
 	txn := newTestTxnSlot(5, 0, 300_000, 300_000, 100_000)

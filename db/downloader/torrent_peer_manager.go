@@ -206,6 +206,16 @@ func (m *TorrentPeerManager) sync(ctx context.Context) {
 		}
 		m.knownPeers[id] = p
 	}
+	// Publish every peer whose endpoint answered, not just the ones injected on
+	// this pass: a torrent added between syncs reads this to start with them.
+	reachable := make([]torrent.PeerInfo, 0, len(m.knownPeers))
+	for id := range m.knownPeers {
+		if p := m.knownPeers[id]; p.reachable {
+			reachable = append(reachable, p.addr)
+		}
+	}
+	m.reachablePeers.Store(&reachable)
+
 	for _, pi := range toInject {
 		m.inject(pi)
 	}
