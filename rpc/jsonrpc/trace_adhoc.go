@@ -458,15 +458,19 @@ func (args *TraceCallParam) ToTransaction(globalGasCap uint64, baseFee *uint256.
 }
 
 func (ot *OeTracer) Tracer() *tracers.Tracer {
+	hooks := &tracing.Hooks{
+		OnTxStart: ot.OnTxStart,
+		OnTxEndV2: ot.OnTxEndV2,
+		OnEnterV2: ot.OnEnterV2,
+		OnExitV2:  ot.OnExitV2,
+	}
+	// An opcode or fault hook makes the EVM run its slower traced loop.
+	if ot.r.VmTrace != nil {
+		hooks.OnOpcodeV2 = ot.OnOpcodeV2
+		hooks.OnFaultV2 = ot.OnFaultV2
+	}
 	return &tracers.Tracer{
-		Hooks: &tracing.Hooks{
-			OnTxStart:  ot.OnTxStart,
-			OnTxEndV2:  ot.OnTxEndV2,
-			OnEnterV2:  ot.OnEnterV2,
-			OnExitV2:   ot.OnExitV2,
-			OnOpcodeV2: ot.OnOpcodeV2,
-			OnFaultV2:  ot.OnFaultV2,
-		},
+		Hooks:     hooks,
 		GetResult: ot.GetResult,
 		Stop:      ot.Stop,
 	}
