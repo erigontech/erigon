@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -129,4 +130,28 @@ func (r *panicOnceReader) ReadAccountData(addr accounts.Address) (*accounts.Acco
 		panic("injected exec panic")
 	}
 	return r.NoopReader.ReadAccountData(addr)
+}
+
+func TestExecuteBlockEphemerallyHashesFinalizeLogs(t *testing.T) {
+	t.Parallel()
+	finalizeLog := &types.Log{Address: common.HexToAddress("0xfeed"), Topics: []common.Hash{common.HexToHash("0x01")}, Data: []byte{1}}
+	engine := &logOnFinalizeEngine{FakeEthash: ethash.NewFaker(), log: finalizeLog}
+	block := types.NewBlock(&types.Header{Number: *uint256.NewInt(1), GasLimit: 1_000_000}, nil, nil, nil, nil, nil)
+
+	res, err := ExecuteBlockEphemerally(chain.TestChainBerlinConfig, &vm.Config{}, nil, engine, block,
+		state.NewNoopReader(), state.NewNoopWriter(), nil, nil, log.New())
+	require.NoError(t, err)
+	require.Equal(t, types.RlpHashLogs(types.Logs{finalizeLog}), res.LogsHash)
+}
+
+type logOnFinalizeEngine struct {
+	*ethash.FakeEthash
+	log *types.Log
+}
+
+func (e *logOnFinalizeEngine) FinalizeAndAssemble(config *chain.Config, header *types.Header, ibs *state.TransactionState,
+	txs types.Transactions, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain rules.ChainReader, syscall rules.SystemCall, call rules.Call, logger log.Logger,
+) (*types.Block, types.FlatRequests, error) {
+	ibs.AddLog(e.log)
+	return e.FakeEthash.FinalizeAndAssemble(config, header, ibs, txs, uncles, receipts, withdrawals, chain, syscall, call, logger)
 }
