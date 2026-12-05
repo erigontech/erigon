@@ -277,7 +277,7 @@ func (w *WriterSharded) BuildTo(fw io.Writer) (int, error) {
 		return 0, fmt.Errorf("WriterSharded: no keys added")
 	}
 
-	m, err := mmap.OpenRw(w.tmpFile, sz)
+	m, err := mmap.OpenScratch(w.tmpFile, sz)
 	if err != nil {
 		return 0, fmt.Errorf("%s %w", w.tmpFilePath, err)
 	}

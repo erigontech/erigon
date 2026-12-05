@@ -183,3 +183,20 @@ func TestReadParticipationsReturnsBlockRootError(t *testing.T) {
 	_, _, err = hr.ReadParticipations(tx, getter, 3)
 	require.ErrorContains(t, err, "invalid block root length")
 }
+
+func TestReadValidatorsForHistoricalStateUsesGloasLayout(t *testing.T) {
+	db, blocks, expected, hr, _ := setupGloasReplay(t, "missed_slot_payload_availability")
+	tx, err := db.BeginRo(context.Background())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	slot := blocks[len(blocks)-1].Block.Slot
+
+	got, err := hr.ReadValidatorsForHistoricalState(tx, state_accessors.GetValFnTxAndSnapshot(tx, nil), slot)
+
+	require.NoError(t, err)
+	want, err := expected[slot].ValidatorSet().HashSSZProgressive()
+	require.NoError(t, err)
+	gotRoot, err := got.HashSSZProgressive()
+	require.NoError(t, err, "the registry of a Gloas slot is read in the binary layout")
+	require.Equal(t, want, gotRoot)
+}

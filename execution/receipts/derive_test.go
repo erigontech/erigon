@@ -26,6 +26,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
@@ -143,10 +144,10 @@ func counterCalls(t *testing.T) (*chain.Config, types.Transactions, *types.Heade
 func TestDeriveForRangeVersionedSeesEarlierTxs(t *testing.T) {
 	t.Parallel()
 	cfg, txns, header, reader := counterCalls(t)
-	derive := func(ibs *state.IntraBlockState, fromIdx int) types.Receipts {
-		defer ibs.Close()
+	derive := func(ts *state.TransactionState, fromIdx int) types.Receipts {
+		defer ts.Close()
 		gp := new(protocol.GasPool).AddGas(header.GasLimit)
-		receipts, err := DeriveForRange(context.Background(), cfg, ethash.NewFaker(), header, txns, fromIdx, len(txns), ibs, gp, nil)
+		receipts, err := DeriveForRange(context.Background(), cfg, ethash.NewFaker(), header, txns, fromIdx, len(txns), ts, gp, nil)
 		require.NoError(t, err)
 		return receipts
 	}
@@ -191,10 +192,10 @@ func TestDerivePriorReceiptsChecksCachedIndex(t *testing.T) {
 			require.NoError(t, rawdb.WriteReceiptCacheV2(sd.AsPutDel(tx), nil, blockStartTxNum+2))
 			require.NoError(t, sd.Flush(t.Context(), tx))
 
-			ibs := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
-			defer ibs.Close()
+			ts := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
+			defer ts.Close()
 			gp := new(protocol.GasPool).AddGas(header.GasLimit)
-			got, err := DerivePriorReceipts(t.Context(), cfg, ethash.NewFaker(), header, txns, 2, blockStartTxNum, tx, ibs, gp, nil)
+			got, err := DerivePriorReceipts(t.Context(), cfg, ethash.NewFaker(), header, txns, 2, blockStartTxNum, tx, ts, gp, nil)
 			require.NoError(t, err)
 			require.Len(t, got, 2)
 			for i, r := range got {
@@ -221,9 +222,38 @@ func TestDerivePriorReceiptsReturnsCacheReadError(t *testing.T) {
 	require.NoError(t, rawdb.WriteReceiptCacheV2(sd.AsPutDel(tx), nil, blockStartTxNum+1))
 	require.NoError(t, sd.Flush(t.Context(), tx))
 
-	ibs := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
-	defer ibs.Close()
+	ts := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
+	defer ts.Close()
 	gp := new(protocol.GasPool).AddGas(header.GasLimit)
-	_, err := DerivePriorReceipts(t.Context(), cfg, ethash.NewFaker(), header, txns, 1, blockStartTxNum, tx, ibs, gp, nil)
+	_, err := DerivePriorReceipts(t.Context(), cfg, ethash.NewFaker(), header, txns, 1, blockStartTxNum, tx, ts, gp, nil)
 	require.ErrorIs(t, err, rlp.ErrValueTooLarge)
+}
+
+// Four calls that each emit one log, on one reused state: the logs must be
+// numbered 0, 1, 2, 3 across the block.
+func TestDeriveForRangeLogIndexIsBlockWide(t *testing.T) {
+	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+	sender := accounts.InternAddress(crypto.PubkeyToAddress(key.PublicKey))
+	cfg := chain.TestChainBerlinConfig
+	signer := types.LatestSignerForChainID(cfg.ChainID)
+	counter := common.HexToAddress("0x00000000000000000000000000000000c0ffee01")
+	var txns types.Transactions
+	for nonce := range uint64(4) {
+		txn, err := types.SignTx(types.NewTransaction(nonce, counter, uint256.NewInt(7), 100_000, uint256.NewInt(1), nil), *signer, key)
+		require.NoError(t, err)
+		txns = append(txns, txn)
+	}
+	header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 1_000_000}
+	reader := fundedReader{NoopReader: state.NewNoopReader(), funded: sender, counter: accounts.InternAddress(counter)}
+
+	ts := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
+	defer ts.Close()
+	gp := new(protocol.GasPool).AddGas(header.GasLimit)
+	got, err := DeriveForRange(context.Background(), cfg, ethash.NewFaker(), header, txns, 0, len(txns), ts, gp, nil)
+	require.NoError(t, err)
+	for i, r := range got {
+		require.Len(t, r.Logs, 1)
+		require.Equal(t, hexutil.Uint(i), r.Logs[0].Index, "tx %d log Index", i)
+	}
 }
