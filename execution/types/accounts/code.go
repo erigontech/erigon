@@ -18,12 +18,11 @@ package accounts
 
 import "github.com/erigontech/erigon/common/crypto"
 
-// Code pairs EVM bytecode with its interned CodeHash.
+// Code pairs EVM bytecode with an interned code hash. Treat Bytes as read-only
+// because it may share its backing array with a cache.
 //
-// INVARIANT: Hash == Keccak256(Bytes), computed once at construction. Bytes is
-// a non-mutating borrow (often of a cache-owned slice) and must not be
-// modified, so equality reduces to comparing the interned Hash without
-// re-hashing. Code has no mutating method by design.
+// NewCode computes Hash from Bytes. A partial state read can carry just Hash.
+// A speculative read can return a hash and bytes from different state versions.
 type Code struct {
 	Hash  CodeHash
 	Bytes []byte

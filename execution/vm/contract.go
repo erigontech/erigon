@@ -92,7 +92,8 @@ func (c *Contract) jumpdestAnalysis() bitvec {
 	}
 
 	analysis := codeBitmap(c.Code)
-	// A speculative read can pair bytecode with a hash from another state version.
+	// A speculative read can pair new bytecode with the old hash when an account
+	// changes code, for example through SETCODEFROM (EIP-8298).
 	// A verified bitmap stays valid across unwinds, so it needs no transaction number.
 	if crypto.Keccak256Hash(c.Code) == codeHash {
 		jumpDestCache.Put(codeHash[:], analysis, 0)
