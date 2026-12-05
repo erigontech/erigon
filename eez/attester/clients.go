@@ -105,7 +105,7 @@ type clients struct {
 }
 
 func newClients(limits Admission, logger log.Logger) *clients {
-	return &clients{limits: limits, logger: logger, byID: map[string]*client{}, warned: warnings()}
+	return &clients{limits: limits, logger: logger, byID: map[string]*client{}, warned: perMinute(refusalWarnings)}
 }
 
 // identify returns the certificate hash of the peer of ctx, empty without a
@@ -140,12 +140,12 @@ func (c *clients) admit(ctx context.Context, id, name string, now time.Time) (co
 			name:      name,
 			certified: id != "",
 			streams:   rate.NewLimiter(rate.Limit(c.limits.StreamRate), streamBurst*c.limits.StreamRate),
-			malformed: rate.NewLimiter(rate.Limit(float64(c.limits.Malformed)/60), c.limits.Malformed),
+			malformed: perMinute(c.limits.Malformed),
 			warned:    c.warned,
 			open:      map[*admitted]context.CancelCauseFunc{},
 		}
 		if id != "" {
-			cl.warned = warnings()
+			cl.warned = perMinute(refusalWarnings)
 			c.byID[id] = cl
 		}
 	}
@@ -215,8 +215,7 @@ func (c *clients) sweep(now time.Time) {
 	}
 }
 
-func warnings() *rate.Limiter {
-	return rate.NewLimiter(rate.Limit(float64(refusalWarnings)/60), refusalWarnings)
-}
+// perMinute allows n events a minute, and n at once.
+func perMinute(n int) *rate.Limiter { return rate.NewLimiter(rate.Limit(float64(n)/60), n) }
 
 func full(l *rate.Limiter, now time.Time) bool { return l.TokensAt(now) >= float64(l.Burst()) }
