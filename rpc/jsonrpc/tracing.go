@@ -599,7 +599,9 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 			cur := state.AcquireExec(reader, bs, blockCtx.BlockNumber, txIndex)
 			cur.SetNoConflictDetection()
 			txIndex++
-			_, err = transactions.TraceTx(ctx, api.engine(), transaction, msg, blockCtx, txCtx, nil, common.Hash{}, txnIndex, cur, config, chainConfig, stream, api.evmCallTimeout, precompiles)
+			txBlockCtx := blockCtx
+			txn.ZeroUnpricedBlobBaseFee(&txBlockCtx)
+			_, err = transactions.TraceTx(ctx, api.engine(), transaction, msg, txBlockCtx, txCtx, nil, common.Hash{}, txnIndex, cur, config, chainConfig, stream, api.evmCallTimeout, precompiles)
 			if err != nil {
 				state.ReleasePooled(cur)
 				return err
