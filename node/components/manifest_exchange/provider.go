@@ -49,6 +49,7 @@ import (
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 	"github.com/erigontech/erigon/node/components/snapshotauth/ucan"
 	"github.com/erigontech/erigon/node/components/storage/flow"
+	"github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/p2p/enr"
 )
 
@@ -84,6 +85,8 @@ type Provider struct {
 	hConnected        func(sentry.PeerConnected)
 	hDisconnected     func(sentry.PeerDisconnected)
 	hForkBootstrapReq func(flow.ForkBootstrapRequired)
+
+	parentFilesPublic func(...[20]byte)
 
 	// inflight tracks peer IDs whose manifest fetch is still in progress
 	// so concurrent PeerConnected events for the same peer don't stack.
@@ -198,6 +201,17 @@ func (p *Provider) SetForkPostCutValidator(fn ForkPostCutValidatorFn) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.forkPostCutValidator = fn
+}
+
+// SetParentFilesPublic receives the files a fork's pinned parent manifest
+// lists, before any of them is requested.
+func (p *Provider) SetParentFilesPublic(fn func(...[20]byte)) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.parentFilesPublic = fn
 }
 
 // SetCacheDir configures the on-disk cache directory for validated
@@ -422,6 +436,7 @@ func (p *Provider) onForkBootstrapRequired(e flow.ForkBootstrapRequired) {
 	bus := p.bus
 	ctx := p.ctx
 	logger := p.log
+	parentFilesPublic := p.parentFilesPublic
 	if fetcher == nil || bus == nil || ctx == nil {
 		p.mu.Unlock()
 		return
@@ -451,6 +466,9 @@ func (p *Provider) onForkBootstrapRequired(e flow.ForkBootstrapRequired) {
 			return
 		}
 		out := v2ToPeerManifest(ForkBootstrapParentPeerID, "fork-bootstrap", manifest)
+		if parentFilesPublic != nil {
+			parentFilesPublic(torrentHashes(out)...)
+		}
 		if logger != nil {
 			logger.Info("[manifest_exchange] fork bootstrap: publishing parent manifest as synthetic peer event",
 				"parent", e.Parent,
@@ -863,4 +881,21 @@ func (p *Provider) clearInflight(peerID string) {
 		return
 	}
 	delete(p.inflight, peerID)
+}
+
+func torrentHashes(m flow.PeerManifestReceived) [][20]byte {
+	var out [][20]byte
+	add := func(entries []*snapshot.FileEntry) {
+		for _, e := range entries {
+			out = append(out, e.TorrentHash)
+		}
+	}
+	add(m.Blocks)
+	add(m.Caplin)
+	add(m.Meta)
+	add(m.Salt)
+	for _, entries := range m.Domains {
+		add(entries)
+	}
+	return out
 }

@@ -17,25 +17,13 @@
 package snapshotauth
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
 
-	"github.com/mr-tron/base58"
-
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
-	"github.com/erigontech/erigon/p2p/enode"
 )
-
-// didKeySecp256k1Prefix is the secp256k1-pub multicodec (0xe7) in
-// unsigned-varint form, the leading bytes of a did:key payload for a
-// secp256k1 public key.
-var didKeySecp256k1Prefix = []byte{0xe7, 0x01}
 
 // TrustRoot is an identity we are configured to trust, named by its
 // SCID. It holds no key: which keys speak for an identity is what that
@@ -159,39 +147,9 @@ func parseRootIdentity(elem string) (TrustRoot, error) {
 			return TrustRoot{}, fmt.Errorf("did:scid does not carry a base58 sha256 identifier")
 		}
 		return TrustRoot{SCID: id, DID: elem}, nil
-	case strings.HasPrefix(elem, "did:web:"):
-		return TrustRoot{}, fmt.Errorf("did:web trust roots are not yet supported")
-	case strings.HasPrefix(elem, "did:"):
-		pub, err := didKeyPubkey(elem)
-		if err != nil {
-			return TrustRoot{}, err
-		}
-		return frozenRoot(pub, elem)
-	case strings.HasPrefix(elem, "enr:"), strings.HasPrefix(elem, "enode://"):
-		n, err := enode.Parse(enode.ValidSchemes, elem)
-		if err != nil {
-			return TrustRoot{}, fmt.Errorf("parse node record: %w", err)
-		}
-		pub := n.Pubkey()
-		if pub == nil {
-			return TrustRoot{}, fmt.Errorf("node record carries no secp256k1 key")
-		}
-		return frozenRoot(crypto.CompressPubkey(pub), elem)
 	default:
-		pub, err := hex.DecodeString(strings.TrimPrefix(elem, "0x"))
-		if err != nil {
-			return TrustRoot{}, fmt.Errorf("not an enr:, did:, or hex pubkey")
-		}
-		return frozenRoot(pub, elem)
+		return TrustRoot{}, fmt.Errorf("a trust root is an identity: %s<scid> or %q", scid.DIDPrefix, DevRootSpec)
 	}
-}
-
-// TrustRootForKey returns the identity a bare public key amounts to: a
-// frozen one, holding that key and unable to rotate. Use it where a key
-// arrives from somewhere that predates identities — an old config
-// field, a manifest written before the log existed.
-func TrustRootForKey(pub []byte) (TrustRoot, error) {
-	return frozenRoot(pub, hex.EncodeToString(pub))
 }
 
 // frozenRoot wraps a bare key into the identity it amounts to. The DID
@@ -203,35 +161,6 @@ func frozenRoot(pub []byte, spelling string) (TrustRoot, error) {
 		return TrustRoot{}, err
 	}
 	return TrustRoot{SCID: g.SCID, DID: spelling, log: []map[string]any{g.Doc}}, nil
-}
-
-func didKeyPubkey(did string) ([]byte, error) {
-	const prefix = "did:key:z"
-	if !strings.HasPrefix(did, prefix) {
-		return nil, fmt.Errorf("only did:key with base58btc multibase (z...) is supported")
-	}
-	decoded, err := base58.Decode(strings.TrimPrefix(did, prefix))
-	if err != nil {
-		return nil, fmt.Errorf("base58 decode: %w", err)
-	}
-	if !bytes.HasPrefix(decoded, didKeySecp256k1Prefix) {
-		return nil, fmt.Errorf("did:key is not a secp256k1 key")
-	}
-	pub := decoded[len(didKeySecp256k1Prefix):]
-	if err := validateCompressedPubkey(pub); err != nil {
-		return nil, err
-	}
-	return pub, nil
-}
-
-func validateCompressedPubkey(pub []byte) error {
-	if len(pub) != 33 {
-		return fmt.Errorf("compressed secp256k1 pubkey must be 33 bytes, got %d", len(pub))
-	}
-	if _, err := crypto.DecompressPubkey(pub); err != nil {
-		return fmt.Errorf("invalid compressed secp256k1 pubkey: %w", err)
-	}
-	return nil
 }
 
 // LogResolver fetches the entries of an append-only log by the SCID it
@@ -338,13 +267,8 @@ func TrustRootPin(roots []TrustRoot) string {
 }
 
 // TrustRootPinMatches reports whether a value read back from a datadir
-// still names the configured roots, accepting the opaque 32-byte hash
-// that datadirs created before the pin was readable hold.
-func TrustRootPinMatches(stored []byte, spec string, roots []TrustRoot) bool {
-	if len(stored) == sha256.Size {
-		legacy, err := legacyFingerprint(spec)
-		return err == nil && bytes.Equal(stored, legacy[:])
-	}
+// still names the configured roots.
+func TrustRootPinMatches(stored []byte, roots []TrustRoot) bool {
 	pin := TrustRootPin(roots)
 	if string(stored) == pin {
 		return true

@@ -17,7 +17,9 @@
 package snapshotauth
 
 import (
+	"context"
 	"crypto/sha256"
+	"fmt"
 	"strings"
 	"sync"
 
@@ -40,7 +42,7 @@ const DevSecretPhrase = "DEVCHAINROOT"
 
 var devOnce = sync.OnceValues(func() (scid.Signer, error) {
 	secret := sha256.Sum256([]byte(DevSecretPhrase))
-	_, signer, err := FrozenRoot(secret[:])
+	_, signer, err := frozenRootFromSeed(secret[:])
 	return signer, err
 })
 
@@ -79,4 +81,18 @@ func DevGrantorFor(spec string) *Grantor {
 		}
 	}
 	return nil
+}
+
+// frozenRootFromSeed returns the log and signer of a frozen identity: one
+// that holds the key the seed derives and can never rotate.
+func frozenRootFromSeed(seed []byte) ([]map[string]any, scid.Signer, error) {
+	signer, err := scid.SeedKeyring{Seed: seed}.At(context.Background(), 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("frozen root: %w", err)
+	}
+	g, err := scid.FrozenKey(signer.PublicKey())
+	if err != nil {
+		return nil, nil, err
+	}
+	return []map[string]any{g.Doc}, signer, nil
 }

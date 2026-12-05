@@ -72,7 +72,8 @@ if [[ "$rpc_startup_chainid" != "$HOODI_CHAIN_ID" ]]; then
     # Mint a fork-transition UCAN authorising hoodi, fire it.
     reset_ucan="$PARENT_DATADIR/fork-transition-ucan-startup-reset.b64"
     "${INTEGRATION_BIN:-./build/bin/integration}" mint_fork_transition \
-        --trust-root-key="${TRUST_ROOT_KEY:-$PARENT_DATADIR/fork-test-trust-root.hex}" \
+        --root-seed="${ROOT_SEED:-$PARENT_DATADIR/fork-root.seed}" \
+        --root-log="${ROOT_LOG:-$PARENT_DATADIR/fork-root.json}" \
         --chain=hoodi --validity=1h --out="$reset_ucan" >/dev/null 2>&1
     if [[ ! -s "$reset_ucan" ]]; then
         fail "startup-reset: could not mint UCAN"

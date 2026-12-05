@@ -18,21 +18,14 @@ LOG="${LOG:-/tmp/erigon-hoodi-fork-child.log}"
 BIN="${BIN:-./build/bin/erigon}"
 INTEGRATION_BIN="${INTEGRATION_BIN:-./build/bin/integration}"
 
-# Trust-root key for debug_setFork authority. The node roots at BOTH that
-# key's frozen identity and "dev": transitions are minted under the key, and
-# manifests are published under dev, because a node's proof bundle is rooted
-# at its own identity and nothing grants authority under the frozen identity a
-# bare key amounts to. One root cannot serve both.
-#
-# Trust-root key for debug_setFork UCAN authority. Auto-provisioned
-# per-datadir on first boot; the fingerprint gate then locks it in.
-# The fork's trust root is INDEPENDENT of the parent's — a caller
-# transitioning back from this datadir must mint with the fork's key.
-TRUST_ROOT_KEY="${TRUST_ROOT_KEY:-$DATADIR/fork-test-trust-root.hex}"
+# The node roots at BOTH the fork operator's root and "dev": transitions are
+# minted under the operator root, and manifests are published under dev. The
+# operator root is an identity minted once per datadir; see fork-root.sh.
 mkdir -p "$DATADIR"
-TRUST_ROOT_PUB=$("$INTEGRATION_BIN" trust_root_pubkey --key "$TRUST_ROOT_KEY" --generate-if-missing 2>/dev/null)
-[[ -n "$TRUST_ROOT_PUB" ]] || { echo "FAIL: could not provision/derive trust-root pubkey" >&2; exit 1; }
-echo "[launcher] trust-root pubkey: $TRUST_ROOT_PUB (key: $TRUST_ROOT_KEY)" >&2
+FORK_ROOT=$(INTEGRATION_BIN="$INTEGRATION_BIN" "$(dirname "$0")/fork-root.sh" "$DATADIR") ||
+  { echo "FAIL: could not provision the fork operator root" >&2; exit 1; }
+echo "[launcher] fork operator root: $FORK_ROOT" >&2
+
 # SNAPSHOT_DELEGATION points at a proof bundle, written by
 # `integration grant_snapshot_authority` — the delegations joining a trust
 # root to this node's identity plus the issuer logs they are checked against.
@@ -61,7 +54,8 @@ exec "$BIN" \
   --prune.mode=minimal \
   --snap.p2p-manifest \
   --snap.lifecycle-driven-by-storage \
-  --snapshot.trust-roots="${SNAPSHOT_TRUST_ROOTS:-$TRUST_ROOT_PUB,dev}" \
+  --snapshot.trust-roots="${SNAPSHOT_TRUST_ROOTS:-$FORK_ROOT,dev}" \
+  --snapshot.identity-logs="$DATADIR/identity-logs" \
   --snapshot.quorum="${SNAPSHOT_QUORUM:-1}" \
   "${DELEGATION_FLAG[@]}" \
   --http.api=eth,erigon,engine,debug,net,web3,trace,txpool,admin \

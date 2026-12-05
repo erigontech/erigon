@@ -30,14 +30,8 @@ BIN="${BIN:-./build/bin/erigon}"
 INTEGRATION_BIN="${INTEGRATION_BIN:-./build/bin/integration}"
 CHECKPOINT_URL="${CHECKPOINT_URL:-https://checkpoint-sync.hoodi.ethpandaops.io}"
 
-# Trust-root key — separate from the master publisher's key. Consumers
-# pin BOTH publishers' trust-roots via --snapshot.trust-roots=<pk1>,<pk2>.
-TRUST_ROOT_KEY="${TRUST_ROOT_KEY:-$DATADIR/archive-publisher-trust-root.hex}"
 mkdir -p "$DATADIR"
-TRUST_ROOT_PUB=$("$INTEGRATION_BIN" trust_root_pubkey --key "$TRUST_ROOT_KEY" --generate-if-missing 2>/dev/null)
-[[ -n "$TRUST_ROOT_PUB" ]] || { echo "FAIL: could not provision/derive archive-publisher trust-root pubkey" >&2; exit 1; }
-echo "[archive-publisher] trust-root pubkey: $TRUST_ROOT_PUB (key: $TRUST_ROOT_KEY)" >&2
-echo "[archive-publisher] consumers pin via: --snapshot.trust-roots=$TRUST_ROOT_PUB" >&2
+echo "[archive-publisher] consumers pin via: --snapshot.trust-roots=${SNAPSHOT_TRUST_ROOTS:-dev}" >&2
 
 export USE_STATE_CACHE=false
 export ERIGON_MERGE_MIN_AGE_STEPS="${ERIGON_MERGE_MIN_AGE_STEPS:-6}"
@@ -57,9 +51,8 @@ exec "$BIN" \
   --caplin.checkpoint-sync-url="$CHECKPOINT_URL" \
   --snap.bootstrap-from-preverified \
   --snap.p2p-manifest \
-  --snapshot.trust-roots="$TRUST_ROOT_PUB" \
+  --snapshot.trust-roots="${SNAPSHOT_TRUST_ROOTS:-dev}" \
   --snapshot.quorum="${SNAPSHOT_QUORUM:-1}" \
-  --nodekey="$TRUST_ROOT_KEY" \
   "${PIN_ARGS[@]}" \
   --nat="extip:$PUB_ADVERTISE_IP" \
   --http.api=eth,erigon,engine,debug,net,web3,trace,txpool,admin \

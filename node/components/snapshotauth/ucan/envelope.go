@@ -33,12 +33,12 @@ import (
 
 // DelegationTag names what the envelope holds. A reader has to know that
 // before it interprets anything inside.
-const DelegationTag = "ucan/dlg@1.0.0"
+const DelegationTag = "ucan/dlg@1.0.0-rc.1"
 
 // InvocationTag names an envelope that carries an act rather than a grant.
 // A revocation is one, which is why it has no validity window: it names a
 // CID and is idempotent.
-const InvocationTag = "ucan/inv@1.0.0"
+const InvocationTag = "ucan/inv@1.0.0-rc.1"
 
 // DIDPrefix is what an issuer or audience must start with. UCAN 1.0 addresses
 // identities, and a bare key is not one — accepting a key here would

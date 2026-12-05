@@ -79,7 +79,7 @@ func TestEnvelope_CarriesTheDelegationTag(t *testing.T) {
 func TestEnvelope_RefusesAnotherTag(t *testing.T) {
 	raw, err := Encode(sampleDelegation(), scid.Secp256k1, []byte("sig"))
 	require.NoError(t, err)
-	swapped := []byte(replaceOnce(string(raw), DelegationTag, "ucan/inv@1.0.0"))
+	swapped := []byte(replaceOnce(string(raw), DelegationTag, InvocationTag))
 
 	_, _, err = Decode(swapped)
 	require.Error(t, err)

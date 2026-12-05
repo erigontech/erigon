@@ -104,21 +104,3 @@ func VerifyForkTransition(raw []byte, chainName string, roots []ResolvedRoot, at
 	}
 	return fmt.Errorf("fork transition: %w", last)
 }
-
-// FrozenRoot returns the log and signer of the identity a bare key amounts
-// to: one that holds that key and can never rotate.
-//
-// Configuring a key as a trust root has always meant exactly this, so an
-// operator who holds the key can issue under it without first minting an
-// identity they would then have to keep.
-func FrozenRoot(seed []byte) ([]map[string]any, scid.Signer, error) {
-	signer, err := scid.SeedKeyring{Seed: seed}.At(context.Background(), 0)
-	if err != nil {
-		return nil, nil, fmt.Errorf("frozen root: %w", err)
-	}
-	g, err := scid.FrozenKey(signer.PublicKey())
-	if err != nil {
-		return nil, nil, err
-	}
-	return []map[string]any{g.Doc}, signer, nil
-}

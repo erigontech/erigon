@@ -24,7 +24,8 @@ PARENT_DATADIR="${PARENT_DATADIR:-/erigon/tmp/erigon-hoodi-fork-parent}"
 PARENT_RPC="${PARENT_RPC:-http://127.0.0.1:19645}"
 FORK_CHAIN_NAME="${FORK_CHAIN_NAME:-hoodi-fork-rpc-$(date +%s)}"
 CUT_BUFFER="${CUT_BUFFER:-1000}"
-TRUST_ROOT_KEY="${TRUST_ROOT_KEY:-$PARENT_DATADIR/fork-test-trust-root.hex}"
+ROOT_SEED="${ROOT_SEED:-$PARENT_DATADIR/fork-root.seed}"
+ROOT_LOG="${ROOT_LOG:-$PARENT_DATADIR/fork-root.json}"
 
 INTEGRATION_BIN="${INTEGRATION_BIN:-./build/bin/integration}"
 
@@ -34,7 +35,7 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 command -v jq >/dev/null 2>&1 || fail "jq is required"
 [[ -d "$PARENT_DATADIR" ]] || fail "PARENT_DATADIR=$PARENT_DATADIR does not exist"
 [[ -x "$INTEGRATION_BIN" ]] || fail "INTEGRATION_BIN=$INTEGRATION_BIN is not executable (run: make integration)"
-[[ -s "$TRUST_ROOT_KEY" ]] || fail "TRUST_ROOT_KEY=$TRUST_ROOT_KEY missing — the parent launcher provisions it; check the running erigon was started via erigon-launch-hoodi-fork-parent.sh"
+[[ -s "$ROOT_SEED" && -s "$ROOT_LOG" ]] || fail "fork operator root missing at $ROOT_SEED / $ROOT_LOG — the parent launcher provisions it; check the running erigon was started via erigon-launch-hoodi-fork-parent.sh"
 
 rpc_call() {
     curl -s --max-time 5 -X POST -H "Content-Type: application/json" \
@@ -90,7 +91,7 @@ fi
 stage "Phase 3a: mint fork-transition UCAN"
 ucan_file="$PARENT_DATADIR/fork-transition-ucan-$FORK_CHAIN_NAME.b64"
 "$INTEGRATION_BIN" mint_fork_transition \
-    --trust-root-key="$TRUST_ROOT_KEY" \
+    --root-seed="$ROOT_SEED" --root-log="$ROOT_LOG" \
     --chain="$FORK_CHAIN_NAME" \
     --validity=1h \
     --out="$ucan_file" 2>&1 | tail -5

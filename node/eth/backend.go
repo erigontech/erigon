@@ -473,27 +473,7 @@ func New(
 				return fmt.Errorf("parsing snapshot trust roots: %w", err)
 			}
 		}
-		pin := snapshotauth.TrustRootPin(trustRoots)
-		stored, err := tx.GetOne(kv.DatabaseInfo, kvcfg.SnapTrustPin)
-		if err != nil {
-			return err
-		}
-		switch {
-		case stored == nil:
-			if err := tx.Put(kv.DatabaseInfo, kvcfg.SnapTrustPin, []byte(pin)); err != nil {
-				return err
-			}
-		case !snapshotauth.TrustRootPinMatches(stored, trustSpec, trustRoots):
-			return fmt.Errorf("snapshot trust root universe changed since the datadir was created (pinned to %q, configured %q); changing trust roots mid-life is prohibited — reset the datadir to rotate", stored, pin)
-		default:
-			// A datadir written before the pin was readable still holds
-			// the opaque hash. It matched, so replace it in place.
-			if err := tx.Put(kv.DatabaseInfo, kvcfg.SnapTrustPin, []byte(pin)); err != nil {
-				return err
-			}
-		}
-
-		return nil
+		return pinTrustRoots(tx, trustRoots)
 	}); err != nil {
 		return nil, err
 	}
@@ -755,6 +735,7 @@ func New(
 	// demands of others.
 	var swarmBundle func(context.Context) ([]byte, error)
 	var swarmGate *swarmauth.Gate
+	var forkPublic *downloader.PublicSet
 
 	if backend.components.Downloader != nil && backend.components.Downloader.Downloader != nil &&
 		backend.components.Storage != nil && config.Snapshot.P2PManifest {
@@ -1085,6 +1066,10 @@ func New(
 
 			mx := &manifestexchange.Provider{}
 			backend.manifestExchange = mx
+			if config.Snapshot.SwarmAuth && chainConfig.Parent != "" {
+				forkPublic = downloader.NewPublicSet(chainConfig.ParentManifestHash)
+				mx.SetParentFilesPublic(forkPublic.Add)
+			}
 
 			// Consumer-side canonical validation + on-disk cache per
 			// docs/plans/20260515-three-layer-snapshot-distribution.md.
@@ -1230,6 +1215,11 @@ func New(
 		case stack.Config().P2P.PrivateKey == nil:
 			return nil, errors.New("--snapshot.swarm-auth needs the devp2p key, which is what this node's identity binds")
 		}
+		gateRoots, rerr := forkSwarmRoots(chainConfig, swarmGate.Roots)
+		if rerr != nil {
+			return nil, rerr
+		}
+		swarmGate.Roots = gateRoots
 		socket, serr := swarmauth.Listen(ctx, swarmauth.Config{
 			Addr:   fmt.Sprintf(":%d", downloaderCfg.ClientConfig.ListenPort),
 			DID:    backend.snapshotIdentity.DID,
@@ -1242,6 +1232,15 @@ func New(
 			return nil, fmt.Errorf("authorized swarm socket: %w", serr)
 		}
 		dl.AttachSwarmSocket(socket)
+		if forkPublic != nil {
+			pub, perr := swarmauth.ListenPublic(ctx, fmt.Sprintf(":%d", downloaderCfg.ClientConfig.ListenPort), forkPublic.Private)
+			if perr != nil {
+				return nil, fmt.Errorf("public torrent socket: %w", perr)
+			}
+			dl.AttachPublicSocket(pub)
+			logger.Info("[swarmauth] fork: parent files are served to anyone over TCP, the fork's own to members only",
+				"addr", pub.Addr())
+		}
 		logger.Info("[swarmauth] authorized swarm enabled — QUIC only, and every member needs a grant",
 			"addr", socket.Addr(), "did", backend.snapshotIdentity.DID)
 	}

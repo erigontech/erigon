@@ -42,11 +42,10 @@ INTEGRATION_BIN="${INTEGRATION_BIN:-./build/bin/integration}"
 
 mkdir -p "$DATADIR"
 
-# Each node roots at its own key plus "dev": transitions are minted under the
-# key, manifests published under dev. One root cannot serve both.
-TRUST_ROOT_KEY="${TRUST_ROOT_KEY:-$DATADIR/fork-trust-root.hex}"
-TRUST_ROOT_PUB=$("$INTEGRATION_BIN" trust_root_pubkey --key "$TRUST_ROOT_KEY" --generate-if-missing 2>/dev/null)
-[[ -n "$TRUST_ROOT_PUB" ]] || { echo "FAIL: node $NODE could not derive a trust-root pubkey" >&2; exit 1; }
+# Each node roots at its own operator root plus "dev": transitions are minted
+# under the operator root, manifests published under dev. See fork-root.sh.
+FORK_ROOT=$(INTEGRATION_BIN="$INTEGRATION_BIN" "$(dirname "$0")/fork-root.sh" "$DATADIR") ||
+  { echo "FAIL: node $NODE could not provision its fork operator root" >&2; exit 1; }
 
 VALIDATOR_FLAGS=()
 if [[ -n "${VALIDATOR_COUNT:-}" ]]; then
@@ -97,7 +96,8 @@ exec "$BIN" \
   --prune.mode=minimal \
   --snap.p2p-manifest \
   --snap.lifecycle-driven-by-storage \
-  --snapshot.trust-roots="${SNAPSHOT_TRUST_ROOTS:-$TRUST_ROOT_PUB,dev}" \
+  --snapshot.trust-roots="${SNAPSHOT_TRUST_ROOTS:-$FORK_ROOT,dev}" \
+  --snapshot.identity-logs="$DATADIR/identity-logs" \
   --snapshot.quorum="${SNAPSHOT_QUORUM:-1}" \
   "${DELEGATION_FLAG[@]}" \
   "${VALIDATOR_FLAGS[@]}" \

@@ -36,7 +36,11 @@ func (s *Ethereum) verifyForkTransitionAuthority(targetChainName, authorityUCAN 
 	if err != nil {
 		return fmt.Errorf("authority_rejected: resolve trust roots: %w", err)
 	}
-	return verifyForkTransition(targetChainName, authorityUCAN, roots, time.Now())
+	var logs snapshotauth.LogResolver
+	if s.config != nil && s.config.Snapshot.IdentityLogDir != "" {
+		logs = snapshotauth.DirLogResolver(s.config.Snapshot.IdentityLogDir)
+	}
+	return verifyForkTransition(targetChainName, authorityUCAN, roots, logs, time.Now())
 }
 
 // verifyForkTransition is the pure verification: the presented bundle must
@@ -44,7 +48,7 @@ func (s *Ethereum) verifyForkTransitionAuthority(targetChainName, authorityUCAN 
 // move onto this chain. An empty root set is refused — there is deliberately
 // no opt-out, because an operator who left the snapshot side open should not
 // thereby get an unauthenticated fork-transition surface.
-func verifyForkTransition(targetChainName, authorityUCAN string, roots []snapshotauth.TrustRoot, now time.Time) error {
+func verifyForkTransition(targetChainName, authorityUCAN string, roots []snapshotauth.TrustRoot, logs snapshotauth.LogResolver, now time.Time) error {
 	if strings.TrimSpace(authorityUCAN) == "" {
 		return errors.New("authority_rejected: authority UCAN is required")
 	}
@@ -59,7 +63,7 @@ func verifyForkTransition(targetChainName, authorityUCAN string, roots []snapsho
 	if err != nil {
 		return fmt.Errorf("authority_rejected: authority UCAN is not valid base64: %w", err)
 	}
-	resolved, err := snapshotauth.ResolveTrustRoots(roots, nil)
+	resolved, err := snapshotauth.ResolveTrustRoots(roots, logs)
 	if err != nil {
 		return fmt.Errorf("authority_rejected: %w", err)
 	}

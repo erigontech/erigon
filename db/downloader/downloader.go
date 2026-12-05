@@ -114,6 +114,7 @@ type Downloader struct {
 	lock           sync.RWMutex
 	torrentClient  *torrent.Client
 	swarmSocket    SwarmSocket
+	publicSocket   SwarmSocket
 	torrentStorage storage.ClientImplCloser
 
 	// sweepOrphansEvery paces the running-node orphan sidecar sweep.
@@ -2280,19 +2281,29 @@ func (d *Downloader) waitAndSaveMetainfoOnComplete(t *torrent.Torrent) {
 		return
 	case <-t.Complete().On():
 	}
-	d.lock.RLock()
-	defer d.lock.RUnlock()
-	select {
-	case <-t.Closed():
-		return
-	default:
-	}
-	if err := d.saveMetainfoFromTorrent(t); err != nil {
+	if err := d.persistMetainfo(t); err != nil {
 		d.log(log.LvlWarn, "error saving metainfo post-complete",
 			"name", t.Name(),
 			"infohash", t.InfoHash(),
 			"err", err)
 	}
+}
+
+// persistMetainfo writes a completed torrent's metainfo unless it is already
+// on disk. A download is reported finished only after this, because what
+// follows verifies the file against that metainfo.
+func (d *Downloader) persistMetainfo(t *torrent.Torrent) error {
+	d.lock.RLock()
+	defer d.lock.RUnlock()
+	select {
+	case <-t.Closed():
+		return nil
+	default:
+	}
+	if err := d.saveMetainfoFromTorrent(t); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return nil
 }
 
 func webseedMetainfoUrl(webseedUrlBase, snapshotName string) string {
@@ -2519,6 +2530,11 @@ func (d *Downloader) lockingClose() {
 			d.log(log.LvlWarn, "Error closing the swarm socket", "err", err)
 		}
 	}
+	if d.publicSocket != nil {
+		if err := d.publicSocket.Close(); err != nil {
+			d.log(log.LvlWarn, "Error closing the public socket", "err", err)
+		}
+	}
 	if err := d.torrentStorage.Close(); err != nil {
 		d.log(log.LvlWarn, "Error closing torrent storage", "err", err)
 	}
@@ -2568,6 +2584,16 @@ type SwarmSocket interface {
 func (d *Downloader) AttachSwarmSocket(s SwarmSocket) {
 	d.lock.Lock()
 	d.swarmSocket = s
+	d.lock.Unlock()
+	d.torrentClient.AddDialer(s)
+	d.torrentClient.AddListener(s)
+}
+
+// AttachPublicSocket adds a socket for the torrents anyone may have, beside a
+// closed swarm's own.
+func (d *Downloader) AttachPublicSocket(s SwarmSocket) {
+	d.lock.Lock()
+	d.publicSocket = s
 	d.lock.Unlock()
 	d.torrentClient.AddDialer(s)
 	d.torrentClient.AddListener(s)

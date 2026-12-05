@@ -166,6 +166,11 @@ type Config struct {
 	// design rule; only populated for fork configs (Parent != "").
 	ValidParentTrustRoots []string `json:"validParentTrustRoots,omitempty"`
 
+	// ForkRoot is the identity, as did:scid, whose grants admit a peer to
+	// the fork's closed swarm. The parent's roots do not: membership of the
+	// parent is not membership of every fork cut from it.
+	ForkRoot string `json:"forkRoot,omitempty"`
+
 	// MinForkUnwindBlock is the absolute block-number floor a setHead
 	// target must be >= on this fork chain. Only meaningful when
 	// Parent != "". Zero is interpreted as CutBlock — the fork can be

@@ -59,6 +59,7 @@ Keep the seed off the nodes. A root is meant to stay cold — consumers
 learn its log from whoever carries one, held to the anchor this command
 prints, so the root itself never has to be online.
 
+Prints the anchor consumers pin with --snapshot.trust-roots on stdout.
 Grant a node authority under it with 'integration
 grant_snapshot_authority'.`,
 	SilenceUsage: true,
@@ -91,7 +92,7 @@ grant_snapshot_authority'.`,
 			return fmt.Errorf("derive anchor: %w", err)
 		}
 		logger.Info("[mint_snapshot_root] wrote root log", "path", mintRootOutFile, "seed", mintRootSeedFile)
-		logger.Info("[mint_snapshot_root] consumers pin", "trust_roots", anchor)
+		fmt.Println(anchor)
 
 		return nil
 	},

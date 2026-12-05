@@ -18,10 +18,14 @@ package harness
 
 import (
 	"context"
+	"net"
+	"testing"
 	"time"
 
+	"github.com/anacrolix/torrent/metainfo"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/node/components/snapshotauth"
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 	"github.com/erigontech/erigon/node/components/swarmauth"
@@ -68,6 +72,25 @@ func (n *P2PNode) attachSwarmSocket() {
 
 	n.swarmSock = socket
 	n.dCore.AttachSwarmSocket(socket)
+}
+
+// NewP2PNodeForkPrivate is a fork node: a closed swarm for its own files,
+// and a public TCP socket for the files private does not claim.
+func NewP2PNodeForkPrivate(t *testing.T, logger log.Logger, private func(metainfo.Hash) bool) *P2PNode {
+	t.Helper()
+	n := NewP2PNodeWithSwarmAuth(t, logger)
+	pub, err := swarmauth.ListenPublic(n.ctx, "127.0.0.1:0", private)
+	require.NoError(t, err)
+	n.publicTCP = pub
+	n.dCore.AttachPublicSocket(pub)
+	return n
+}
+
+// PublicTCPAddr is where anyone reaches a fork node's public files.
+func (n *P2PNode) PublicTCPAddr() net.Addr {
+	n.T.Helper()
+	require.NotNil(n.T, n.publicTCP, "this node has no public socket")
+	return n.publicTCP.Addr()
 }
 
 // SwarmSocketAddr is where peers reach this node's closed swarm.

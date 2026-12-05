@@ -67,3 +67,13 @@ func TestSwarmAuth_RefusesToRunAlongsideTheDHT(t *testing.T) {
 	err := applyCfgOpts(cfg, NewCfgOpts{SwarmAuth: g.Some(true), EnableDHT: g.Some(true)})
 	require.ErrorContains(t, err, "cannot use the DHT")
 }
+
+// A closed swarm's public socket judges each connection by the torrent its
+// handshake names, which an encrypted handshake hides.
+func TestSwarmAuth_KeepsHandshakesReadable(t *testing.T) {
+	cfg := defaultTorrentClientConfig()
+	require.NoError(t, applyCfgOpts(cfg, NewCfgOpts{SwarmAuth: g.Some(true)}))
+	assert.Equal(t, PlaintextHandshakes, cfg.HeaderObfuscationPolicy)
+	assert.False(t, cfg.HeaderObfuscationPolicy.Preferred)
+	assert.True(t, cfg.HeaderObfuscationPolicy.RequirePreferred)
+}

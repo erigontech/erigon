@@ -30,12 +30,8 @@ var frozenEpoch = time.Unix(0, 0).UTC()
 
 // FrozenKey mints the identity a bare public key amounts to: a log of one
 // entry naming that key and committing to no successor, so nothing can ever
-// extend it. Losing or rotating the key ends the identity.
-//
-// It exists so that a key configured where an identity is wanted becomes a
-// real identity rather than a second kind of authority. The cost of writing a
-// key instead of a log is then visible — the identity is frozen — instead of
-// being hidden behind an identifier that silently cannot rotate.
+// extend it. Losing or rotating the key ends the identity, which is all a
+// test root like dev needs and why a real root is minted to rotate.
 func FrozenKey(pub []byte) (*Genesis, error) {
 	suite, err := SuiteForKey(pub)
 	if err != nil {

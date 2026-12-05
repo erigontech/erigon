@@ -18,50 +18,44 @@ package forkfrom
 
 import (
 	"encoding/hex"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/node/components/snapshotauth"
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 )
 
-func keyHex(t *testing.T) string {
+func rootDID(t *testing.T) string {
 	t.Helper()
 	k, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	return hex.EncodeToString(crypto.CompressPubkey(&k.PublicKey))
-}
-
-// Whatever an operator writes, what is recorded is the identity.
-func TestParseValidParentTrustRoots_RecordsIdentities(t *testing.T) {
-	got, err := parseValidParentTrustRoots(keyHex(t))
+	g, err := scid.FrozenKey(crypto.CompressPubkey(&k.PublicKey))
 	require.NoError(t, err)
-	require.Len(t, got, 1)
-	require.True(t, strings.HasPrefix(got[0], scid.DIDPrefix), got[0])
-	_, ok := scid.ParseDID(got[0])
-	require.True(t, ok)
+	return scid.DIDPrefix + g.SCID
 }
 
-func TestParseValidParentTrustRoots_OneKeyIsOneIdentityHoweverSpelled(t *testing.T) {
+func TestParseValidParentTrustRoots_RecordsTheDevRootAsItsIdentity(t *testing.T) {
+	dev, err := snapshotauth.DevRoot()
+	require.NoError(t, err)
+	got, err := parseValidParentTrustRoots(snapshotauth.DevRootSpec)
+	require.NoError(t, err)
+	require.Equal(t, []string{scid.DIDPrefix + dev.SCID}, got)
+}
+
+func TestParseValidParentTrustRoots_RefusesABareKey(t *testing.T) {
 	k, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	pub := crypto.CompressPubkey(&k.PublicKey)
-
-	viaHex, err := parseValidParentTrustRoots(hex.EncodeToString(pub))
-	require.NoError(t, err)
-	viaPrefixed, err := parseValidParentTrustRoots("0x" + hex.EncodeToString(pub))
-	require.NoError(t, err)
-
-	require.Equal(t, viaHex, viaPrefixed)
+	_, err = parseValidParentTrustRoots(hex.EncodeToString(crypto.CompressPubkey(&k.PublicKey)))
+	require.ErrorContains(t, err, "a trust root is an identity")
 }
 
 func TestParseValidParentTrustRoots_MultipleEntries(t *testing.T) {
-	got, err := parseValidParentTrustRoots(keyHex(t) + "," + keyHex(t) + "," + keyHex(t))
+	got, err := parseValidParentTrustRoots(rootDID(t) + "," + rootDID(t) + "," + rootDID(t))
 	require.NoError(t, err)
 	require.Len(t, got, 3)
-	require.Len(t, uniq(got), 3, "distinct keys are distinct identities")
+	require.Len(t, uniq(got), 3, "distinct identities stay distinct")
 }
 
 func TestParseValidParentTrustRoots_TakesADIDSCIDDirectly(t *testing.T) {
@@ -72,7 +66,7 @@ func TestParseValidParentTrustRoots_TakesADIDSCIDDirectly(t *testing.T) {
 }
 
 func TestParseValidParentTrustRoots_ToleratesExtraWhitespace(t *testing.T) {
-	got, err := parseValidParentTrustRoots("  " + keyHex(t) + "  ,  " + keyHex(t) + "  ")
+	got, err := parseValidParentTrustRoots("  " + rootDID(t) + "  ,  " + rootDID(t) + "  ")
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 }
@@ -83,18 +77,13 @@ func TestParseValidParentTrustRoots_RejectsEmptyInput(t *testing.T) {
 	require.Contains(t, err.Error(), "empty input")
 }
 
-func TestParseValidParentTrustRoots_RejectsMalformedHex(t *testing.T) {
-	_, err := parseValidParentTrustRoots("not-hex-at-all")
+func TestParseValidParentTrustRoots_RejectsMalformedInput(t *testing.T) {
+	_, err := parseValidParentTrustRoots("not-an-identity")
 	require.Error(t, err)
 }
 
-func TestParseValidParentTrustRoots_RejectsWrongLengthPubkey(t *testing.T) {
-	_, err := parseValidParentTrustRoots(hex.EncodeToString(make([]byte, 32)))
-	require.ErrorContains(t, err, "32-byte")
-}
-
 func TestParseValidParentTrustRoots_IgnoresEmptyComponents(t *testing.T) {
-	got, err := parseValidParentTrustRoots(keyHex(t) + ",,")
+	got, err := parseValidParentTrustRoots(rootDID(t) + ",,")
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 }
@@ -116,4 +105,22 @@ func uniq(in []string) []string {
 		out = append(out, s)
 	}
 	return out
+}
+
+func TestParseForkRoot_RecordsOneIdentity(t *testing.T) {
+	did := rootDID(t)
+	got, err := parseForkRoot(did)
+	require.NoError(t, err)
+	require.Equal(t, did, got)
+}
+
+func TestParseForkRoot_RefusesSeveral(t *testing.T) {
+	_, err := parseForkRoot(rootDID(t) + "," + rootDID(t))
+	require.Error(t, err)
+}
+
+// Anyone can sign as the development root, so it cannot keep a fork private.
+func TestParseForkRoot_RefusesTheDevelopmentRoot(t *testing.T) {
+	_, err := parseForkRoot(snapshotauth.DevRootSpec)
+	require.ErrorContains(t, err, "development")
 }
