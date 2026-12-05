@@ -819,17 +819,17 @@ func (s *simulator) simulateBlock(
 	}
 	err = engine.Initialize(s.chainConfig, chainReader, header, startState, systemCallCustom, s.logger, vmConfig.Tracer)
 	if err != nil {
-		state.ReleaseExec(startState)
+		state.ReleasePooled(startState)
 		return nil, nil, err
 	}
 	// Logs of the pre-execution system calls are not returned and must not take a log index.
 	startState.ResetLogs()
 	startState.EndTransaction()
 	if err := recordPhase(startState); err != nil {
-		state.ReleaseExec(startState)
+		state.ReleasePooled(startState)
 		return nil, nil, err
 	}
-	state.ReleaseExec(startState)
+	state.ReleasePooled(startState)
 
 	callResults := make([]ethapi.CallResult, 0, len(bsc.Calls))
 	for callIndex := range bsc.Calls {
@@ -841,7 +841,7 @@ func (s *simulator) simulateBlock(
 		callResult, txn, receipt, err := s.simulateCall(ctx, blockCtx, callCur, callIndex, call, header,
 			&gasUsed, tracer, vmConfig, activePrecompiles)
 		if err != nil {
-			state.ReleaseExec(callCur)
+			state.ReleasePooled(callCur)
 			return nil, nil, err
 		}
 		txnList = append(txnList, txn)
@@ -849,10 +849,10 @@ func (s *simulator) simulateBlock(
 		callResults = append(callResults, *callResult)
 		callCur.EndTransaction()
 		if err := recordPhase(callCur); err != nil {
-			state.ReleaseExec(callCur)
+			state.ReleasePooled(callCur)
 			return nil, nil, err
 		}
-		state.ReleaseExec(callCur)
+		state.ReleasePooled(callCur)
 	}
 	header.GasUsed = gasUsed.BlockGasUsed()
 	if s.chainConfig.IsCancun(header.Time) {
@@ -867,7 +867,7 @@ func (s *simulator) simulateBlock(
 		}
 	}
 	endState := state.AcquireExec(stateReader, bs, blockNumber, len(bsc.Calls))
-	defer state.ReleaseExec(endState)
+	defer state.ReleasePooled(endState)
 	if s.traceTransfers {
 		endState.SetHooks(vmConfig.Tracer)
 	}

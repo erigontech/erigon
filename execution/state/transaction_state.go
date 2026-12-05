@@ -432,7 +432,7 @@ func ReleasePooled(ts *TransactionState) {
 // parallel path (conflict detection on, unlike NewPooled), bound to the block's shared
 // store bs (a private empty store when bs is nil) and to the transaction's (blockNum,
 // txIndex) context. Release it with ReleaseExec once the result's reads/writes are
-// extracted.
+// extracted, or with ReleasePooled when its reads never escape.
 func AcquireExec(stateReader StateReader, bs *BlockState, blockNum uint64, txIndex int) *TransactionState {
 	ts, ok := tsPool.Get().(*TransactionState)
 	if !ok {
@@ -479,7 +479,9 @@ func (ts *TransactionState) resetForPool(reuseReads bool) bool {
 	// instead of the empty set Reset installs. An executor run's reads escape into
 	// result.TxIn, so Reset's fresh empty set hands them over and this is skipped.
 	if reuseReads {
-		reads.clearForReuse()
+		if reads.entries() > 0 { // ResetCallIO already cleared and pruned a finalized tx's maps
+			reads.clearForReuse()
+		}
 		ts.reads = reads
 	}
 	// Reset only bumps the probe epoch; a pooled ts would collect every

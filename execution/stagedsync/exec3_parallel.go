@@ -3449,8 +3449,8 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			ts.SetVersion(finalVersion.Incarnation)
 			ts.StartAccessRecording()
 
-			// Syscalls share the main ts so their writes land in
-			// ts.VersionedWrites and reach finalizeWrites. A separate state
+			// Syscalls share the main ts so their writes land in its write
+			// set and reach finalizedBlockWrites. A separate state
 			// would strand those writes and never feed them to the commitment
 			// calculator, producing a wrong trie root when an EIP-7002/7251 SSTORE
 			// changes a previously-untouched slot.

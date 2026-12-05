@@ -227,15 +227,15 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 		// Execute the transaction message
 		_, err = protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, api.engine())
 		if err != nil {
-			state.ReleaseExec(cur)
+			state.ReleasePooled(cur)
 			return nil, err
 		}
 		if err := ethapi.FinalizeCallTx(cur, rules); err != nil {
-			state.ReleaseExec(cur)
+			state.ReleasePooled(cur)
 			return nil, err
 		}
 		cancelled := evm.Cancelled()
-		state.ReleaseExec(cur)
+		state.ReleasePooled(cur)
 		if cancelled {
 			return nil, fmt.Errorf("execution aborted (timeout = %v)", timeout)
 		}
@@ -251,7 +251,7 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 		ov := state.AcquireExec(stateReader, bs, blockNum, txIndex)
 		ov.SetNoConflictDetection()
 		err := stateOverride.Override(ov, vm.ActivePrecompiledContracts(rules), rules)
-		state.ReleaseExec(ov)
+		state.ReleasePooled(ov)
 		if err != nil {
 			return nil, err
 		}
@@ -274,7 +274,7 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 			cur := state.AcquireExec(stateReader, bs, blockNum, txIndex)
 			txIndex++
 			jsonResult, rerr := func() (map[string]any, error) {
-				defer state.ReleaseExec(cur)
+				defer state.ReleasePooled(cur)
 				cur.SetNoConflictDetection()
 				if gasBudget == 0 {
 					return nil, clientLimitExceededError("the transactions of the request used all of --rpc.gascap")

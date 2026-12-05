@@ -314,7 +314,7 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 	}
 
 	cur := state.AcquireExec(reader, ts.BlockState(), blockCtx.BlockNumber, txnIndex)
-	defer state.ReleaseExec(cur)
+	defer state.ReleasePooled(cur)
 	cur.SetNoConflictDetection()
 	api.shareCodeByHash(cur)
 
@@ -601,14 +601,14 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 			txIndex++
 			_, err = transactions.TraceTx(ctx, api.engine(), transaction, msg, blockCtx, txCtx, nil, common.Hash{}, txnIndex, cur, config, chainConfig, stream, api.evmCallTimeout, precompiles)
 			if err != nil {
-				state.ReleaseExec(cur)
+				state.ReleasePooled(cur)
 				return err
 			}
 			if err := ethapi.FinalizeCallTx(cur, rules); err != nil {
-				state.ReleaseExec(cur)
+				state.ReleasePooled(cur)
 				return err
 			}
-			state.ReleaseExec(cur)
+			state.ReleasePooled(cur)
 		}
 		stream.WriteArrayEnd()
 
