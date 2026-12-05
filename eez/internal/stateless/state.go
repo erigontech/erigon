@@ -40,7 +40,8 @@ var (
 )
 
 // witnessState serves reads from the trie a witness proves and buffers
-// writes, which root puts on that trie.
+// writes, which root puts on that trie: reads take the writes since, then the
+// trie.
 type witnessState struct {
 	t     *trie.Trie
 	codes map[common.Hash][]byte
@@ -48,10 +49,8 @@ type witnessState struct {
 	// an extension's child: each is a branch.
 	branches map[string]struct{}
 
-	// writes are the block's writes so far; since, from the first root on,
-	// those after the last, which t holds.
+	// writes are those since the last root.
 	*writes
-	since *writes
 	// failed is the error of a root that left t part way.
 	failed error
 }
@@ -225,19 +224,15 @@ func (s *witnessState) TracePrefix() string   { return "" }
 func (s *witnessState) UpdateAccountData(address accounts.Address, _, account *accounts.Account) error {
 	acc := new(accounts.Account)
 	acc.Copy(account)
-	for _, w := range s.buffers() {
-		w.accounts[address.Value()] = acc
-	}
+	s.accounts[address.Value()] = acc
 	return nil
 }
 
 func (s *witnessState) DeleteAccount(address accounts.Address, _ *accounts.Account) error {
 	addr := address.Value()
-	for _, w := range s.buffers() {
-		w.accounts[addr] = nil
-		delete(w.storage, addr)
-		w.wiped[addr] = struct{}{}
-	}
+	s.accounts[addr] = nil
+	delete(s.storage, addr)
+	s.wiped[addr] = struct{}{}
 	return nil
 }
 
@@ -248,52 +243,31 @@ func (s *witnessState) UpdateAccountCode(_ accounts.Address, _ uint64, codeHash 
 
 func (s *witnessState) WriteAccountStorage(address accounts.Address, _ uint64, key accounts.StorageKey, _, value uint256.Int) error {
 	addr := address.Value()
-	for _, w := range s.buffers() {
-		if w.storage[addr] == nil {
-			w.storage[addr] = map[common.Hash]uint256.Int{}
-		}
-		w.storage[addr][key.Value()] = value
+	if s.storage[addr] == nil {
+		s.storage[addr] = map[common.Hash]uint256.Int{}
 	}
+	s.storage[addr][key.Value()] = value
 	return nil
 }
 
 func (s *witnessState) CreateContract(address accounts.Address) error {
+	// Creation destroys the address's storage, earlier transactions' writes
+	// included.
 	addr := address.Value()
-	for _, w := range s.buffers() {
-		// Creation destroys the address's storage, earlier transactions'
-		// writes included.
-		delete(w.storage, addr)
-		w.wiped[addr] = struct{}{}
-	}
+	delete(s.storage, addr)
+	s.wiped[addr] = struct{}{}
 	return nil
 }
 
-func (s *witnessState) buffers() []*writes {
-	if s.since == nil {
-		return []*writes{s.writes}
-	}
-	return []*writes{s.writes, s.since}
-}
-
-// root returns the root the buffered writes give the witness's state,
-// putting those since the previous call on t, where the keys they leave alone
-// keep the witness's values. Once one fails, every later one does: t is left
-// part way.
+// root puts the buffered writes on t and returns its root. Once one fails,
+// every later one does: t is left part way.
 func (s *witnessState) root() (common.Hash, error) {
 	if s.failed != nil {
 		return common.Hash{}, s.failed
 	}
-	w := s.since
-	if w == nil {
-		w = s.writes
-	}
-	root, err := s.apply(w)
+	root, err := s.apply(s.writes)
 	s.failed = err
-	if s.since == nil {
-		s.since = newWrites()
-	} else {
-		s.since.clear()
-	}
+	s.writes.clear()
 	return root, err
 }
 
@@ -316,11 +290,10 @@ func (s *witnessState) apply(w *writes) (common.Hash, error) {
 		if acc == nil {
 			continue
 		}
-		if _, ok := w.wiped[addr]; ok {
-			acc = withRoot(acc, empty.RootHash)
-		}
+		// The trie derives an account's root from the storage it holds for
+		// it; one new to it has none, whatever root acc carries.
 		addrHash := crypto.Keccak256Hash(addr[:])
-		s.t.UpdateAccount(addrHash[:], acc)
+		s.t.UpdateAccount(addrHash[:], withRoot(acc, empty.RootHash))
 	}
 	for addr, slots := range w.storage {
 		acc := w.accounts[addr]
