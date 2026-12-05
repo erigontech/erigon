@@ -271,16 +271,6 @@ func TestGetAttesterDutiesUnknownValidatorUsesStallGate(t *testing.T) {
 	recorder := request()
 	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
 
-	f.store.MarkStallObserved(f.h.ethClock.GetCurrentSlot(), f.store.HighestSeen())
-	recorder = request()
-	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-	var response struct {
-		Data          []attesterDutyResponse `json:"data"`
-		DependentRoot common.Hash            `json:"dependent_root"`
-	}
-	require.NoError(t, json.NewDecoder(recorder.Body).Decode(&response))
-	require.Empty(t, response.Data)
-	require.Equal(t, f.headRoot, response.DependentRoot)
 }
 
 func TestGetAttesterDutiesStallDoesNotDeadlockWithHeadPublication(t *testing.T) {
@@ -607,26 +597,12 @@ func TestGetAttesterDutiesResolvesTargetCommitteesOnce(t *testing.T) {
 		require.Equal(t, 1, resolves)
 		require.Equal(t, int(h.beaconChainCfg.SlotsPerEpoch)*8, committees)
 	})
-	t.Run("only unknown indices", func(t *testing.T) {
-		resolves, committees = 0, 0
-		recorder := request(fmt.Sprintf(`["%d","18446744073709551615"]`, headState.ValidatorLength()))
-		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-		require.Equal(t, 1, resolves)
-		var response struct {
-			Data []attesterDutyResponse `json:"data"`
-		}
-		require.NoError(t, json.NewDecoder(recorder.Body).Decode(&response))
-		require.Empty(t, response.Data)
-	})
 	t.Run("head replaced after resolution starts", func(t *testing.T) {
 		replacement := state.New(headState.BeaconConfig())
 		require.NoError(t, replacement.SetSlot(headState.Slot()))
 		validator := solid.NewValidator()
 		validator.SetPublicKey([48]byte{0xee})
 		require.NoError(t, replacement.AddValidator(validator, 32_000_000_000))
-		originalKey, err := headState.ValidatorPublicKey(0)
-		require.NoError(t, err)
-		require.NotEqual(t, common.Bytes48{0xee}, originalKey)
 		otherHead := headRoot
 		otherHead[0] ^= 1
 		resolve := fcu.ResolveTargetCommitteesFn

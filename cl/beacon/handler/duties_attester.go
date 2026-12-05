@@ -228,12 +228,6 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 		if err != nil {
 			return err
 		}
-		for i := range resp {
-			resp[i].Pubkey, err = s.ValidatorPublicKey(int(resp[i].ValidatorIndex))
-			if err != nil {
-				return err
-			}
-		}
 		return nil
 	}); err != nil {
 		return nil, err
@@ -255,14 +249,14 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 		if err != nil {
 			return nil, err
 		}
+	}
+	if !useHistory {
 		for i := range resp {
 			resp[i].Pubkey, err = a.syncedData.ValidatorPublicKeyByIndex(int(resp[i].ValidatorIndex))
 			if err != nil {
 				return nil, err
 			}
 		}
-	}
-	if !useHistory {
 		return newBeaconResponse(resp).WithOptimistic(optimistic).With("dependent_root", dependentRoot), nil
 	}
 
