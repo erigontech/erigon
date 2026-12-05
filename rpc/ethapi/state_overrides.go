@@ -127,8 +127,7 @@ func (so *StateOverrides) OverrideTo(ts *state.TransactionState, precompiles vm.
 	// Where EIP-161 is active, an account the overrides write and leave empty does not exist
 	// after them (EIP-7523), unless the override sets a non-zero slot.
 	for _, addr := range addrs {
-		account := (*so)[addr]
-		if !state.EIP161EmptyRemoval(rules.IsEIP161Enabled(), rules.IsAura, addr) || !account.writesAccount() || account.hasStorage() {
+		if !(*so)[addr].removedIfEmpty(rules, addr) {
 			continue
 		}
 		empty, err := ts.Empty(addr)
@@ -146,6 +145,12 @@ func (so *StateOverrides) OverrideTo(ts *state.TransactionState, precompiles vm.
 	overrideRules := *rules
 	overrideRules.DisabledEIPs = append(slices.Clone(rules.DisabledEIPs), 161)
 	return EndCallTx(ts, &overrideRules, stateWriter)
+}
+
+// removedIfEmpty reports whether the account at addr does not exist after the overrides when
+// they leave it with nonce 0, balance 0 and no code.
+func (account Account) removedIfEmpty(rules *chain.Rules, addr accounts.Address) bool {
+	return state.EIP161EmptyRemoval(rules.IsEIP161Enabled(), rules.IsAura, addr) && account.writesAccount() && !account.hasStorage()
 }
 
 // writesAccount reports whether the override sets a field or a storage slot of the account.

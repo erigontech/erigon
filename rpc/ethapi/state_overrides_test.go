@@ -407,26 +407,35 @@ func TestStateOverrideRemovesEmptiedAccounts(t *testing.T) {
 			if amsterdam && tc.preEIP161 {
 				continue
 			}
-			t.Run(fmt.Sprintf("%s/amsterdam=%v", tc.name, amsterdam), func(t *testing.T) {
-				reader := tc.reader
-				if reader == nil {
-					reader = state.NewNoopReader()
-				}
-				ibs := newVersionedCallState(reader)
-				defer ibs.Close()
-				overrides := StateOverrides{addr: tc.account}
-				rules := &chain.Rules{IsSpuriousDragon: !tc.preEIP161, IsAmsterdam: amsterdam}
-				if tc.disabled {
-					rules.DisabledEIPs = []int{161}
-				}
-				require.NoError(t, overrides.Override(ibs, vm.PrecompiledContracts{}, rules))
-				exists, err := ibs.Exist(addr)
-				require.NoError(t, err)
-				require.Equal(t, tc.exists, exists)
-				value, err := ibs.GetState(addr, accounts.InternKey(slot))
-				require.NoError(t, err)
-				require.Equal(t, tc.value, value.Uint64())
-			})
+			for _, throughReader := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/amsterdam=%v/reader=%v", tc.name, amsterdam, throughReader), func(t *testing.T) {
+					reader := tc.reader
+					if reader == nil {
+						reader = state.NewNoopReader()
+					}
+					overrides := StateOverrides{addr: tc.account}
+					rules := &chain.Rules{IsSpuriousDragon: !tc.preEIP161, IsAmsterdam: amsterdam}
+					if tc.disabled {
+						rules.DisabledEIPs = []int{161}
+					}
+					if throughReader {
+						var err error
+						reader, err = NewOverrideReader(reader, &overrides, rules)
+						require.NoError(t, err)
+					}
+					ibs := newVersionedCallState(reader)
+					defer ibs.Close()
+					if !throughReader {
+						require.NoError(t, overrides.Override(ibs, vm.PrecompiledContracts{}, rules))
+					}
+					exists, err := ibs.Exist(addr)
+					require.NoError(t, err)
+					require.Equal(t, tc.exists, exists)
+					value, err := ibs.GetState(addr, accounts.InternKey(slot))
+					require.NoError(t, err)
+					require.Equal(t, tc.value, value.Uint64())
+				})
+			}
 		}
 	}
 }

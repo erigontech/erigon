@@ -63,19 +63,6 @@ func DoCall(
 		}
 	*/
 
-	reader := stateReader
-	if stateOverrides != nil {
-		overrideReader, err := ethapi2.NewOverrideReader(stateReader, stateOverrides)
-		if err != nil {
-			return nil, err
-		}
-		reader = overrideReader
-	}
-
-	ts := state.NewPooled(reader)
-	defer state.ReleasePooled(ts)
-	VersionedCallState(ts)
-
 	// Setup context so it may be cancelled the call has completed
 	// or, in case of unmetered gas, setup a context with a timeout.
 	var cancel context.CancelFunc
@@ -104,9 +91,31 @@ func DoCall(
 		}
 	}
 	args.ZeroUnpricedBlobBaseFee(&blockCtx)
+
+	// State, code and balance overrides are read through the base view; only a
+	// MovePrecompileTo override changes the EVM's precompile set.
+	reader := stateReader
+	var precompiles vm.PrecompiledContracts
+	if stateOverrides != nil {
+		rules := blockCtx.Rules(chainConfig)
+		if reader, err = ethapi2.NewOverrideReader(stateReader, stateOverrides, rules); err != nil {
+			return nil, err
+		}
+		if precompiles, err = stateOverrides.ActivePrecompiles(rules); err != nil {
+			return nil, err
+		}
+	}
+
+	ts := state.NewPooled(reader)
+	defer state.ReleasePooled(ts)
+	VersionedCallState(ts)
+
 	txCtx := protocol.NewEVMTxContext(msg)
 	vmConfig := vm.Config{NoBaseFee: true, NoReceipts: true, NoBAL: true}
 	evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, vmConfig), txCtx, ts, chainConfig, vmConfig)
+	if precompiles != nil {
+		evm.SetPrecompiles(precompiles)
+	}
 	// stop() runs before cancel() (LIFO), so the callback cannot fire for a later call, and
 	// this EVM is not reused, so a callback already running needs no join.
 	var timedOut atomic.Bool
@@ -115,16 +124,6 @@ func DoCall(
 		evm.Cancel()
 	})
 	defer stop()
-
-	// State, code and balance overrides are read through the base view; only a
-	// MovePrecompileTo override changes the EVM's precompile set.
-	if stateOverrides != nil {
-		precompiles, err := stateOverrides.ActivePrecompiles(blockCtx.Rules(chainConfig))
-		if err != nil {
-			return nil, err
-		}
-		evm.SetPrecompiles(precompiles)
-	}
 
 	result, err := ApplyCallMessage(evm, msg, engine)
 	if err != nil {
@@ -348,9 +347,10 @@ func NewReusableCaller(
 	txCtx := protocol.NewEVMTxContext(msg)
 	vmConfig := vm.Config{NoBaseFee: true, NoReceipts: true, NoBAL: true}
 
+	rules := blockCtx.Rules(chainConfig)
 	reader := stateReader
 	if stateOverrides != nil {
-		overrideReader, err := ethapi2.NewOverrideReader(stateReader, stateOverrides)
+		overrideReader, err := ethapi2.NewOverrideReader(stateReader, stateOverrides, rules)
 		if err != nil {
 			return nil, err
 		}
@@ -366,7 +366,7 @@ func NewReusableCaller(
 		callTimeout:    callTimeout,
 		stateReader:    reader,
 		stateOverrides: stateOverrides,
-		rules:          blockCtx.Rules(chainConfig),
+		rules:          rules,
 		message:        msg,
 	}, nil
 }
