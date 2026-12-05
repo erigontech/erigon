@@ -428,12 +428,14 @@ func TestNewPayloadRejectsMoreTransactionsThanGasLimitAllows(t *testing.T) {
 	}
 }
 
-func TestNewPayloadOverBlobLimitOnBadParentWithUnknownAncestor(t *testing.T) {
+func TestNewPayloadOverBlobLimit(t *testing.T) {
 	t.Parallel()
 
 	cfg := prePragueChainConfig()
+	parent := makeParentHeader(1000)
+	parent.Number.SetUint64(99)
 	header := makeParentHeader(1001)
-	header.ParentHash = common.Hash{0x1}
+	header.ParentHash = parent.Hash()
 	blobHashes := make([]common.Hash, cfg.GetMaxBlobsPerBlock(header.Time)+1)
 	for i := range blobHashes {
 		blobHashes[i] = common.Hash{kzg.BlobCommitmentVersionKZG, byte(i)}
@@ -448,17 +450,26 @@ func TestNewPayloadOverBlobLimitOnBadParentWithUnknownAncestor(t *testing.T) {
 		MaxFeePerBlobGas:    *uint256.NewInt(1),
 		BlobVersionedHashes: blobHashes,
 	}}
-	header.UncleHash = empty.UncleHash
-	header.TxHash = types.DeriveSha(txs)
-	withdrawals := types.Withdrawals{}
-	withdrawalsHash := types.DeriveSha(withdrawals)
-	header.WithdrawalsHash = &withdrawalsHash
-	header.BlobGasUsed = new(uint64)
+	header.BlobGasUsed = common.NewUint64(misc.GetBlobGasUsed(len(blobHashes)))
 	header.ExcessBlobGas = new(uint64)
 	header.ParentBeaconBlockRoot = &common.Hash{}
-	block := types.NewBlockFromStorage(header.Hash(), header, txs, nil, withdrawals, nil)
+	block := types.NewBlock(header, txs, nil, nil, types.Withdrawals{}, nil)
 	payload, err := engine_types.ExecutionPayloadFromBlock(block)
 	require.NoError(t, err)
+	t.Run("validated noncanonical parent", func(t *testing.T) {
+		stub := &stubExecutionModule{
+			getHeaderFunc:   getHeaderReturning(header.ParentHash, parent),
+			isValidatedFunc: func(hash common.Hash) bool { return hash == header.ParentHash },
+		}
+		downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
+		srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
+		status, err := srv.NewPayloadV3(t.Context(), payload, blobHashes, header.ParentBeaconBlockRoot)
+		require.NoError(t, err)
+		require.Equal(t, engine_types.InvalidStatus, status.Status)
+		require.Equal(t, &header.ParentHash, status.LatestValidHash)
+		require.EqualError(t, status.ValidationError.Error(), misc.ErrMaxBlobGasUsed.Error())
+		require.True(t, srv.isKnownBadBlock(payload.BlockHash))
+	})
 
 	stub := &stubExecutionModule{}
 	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
@@ -518,6 +529,9 @@ func TestBadDescendantsRefreshLatestValidHash(t *testing.T) {
 			srv.blockDownloader.ReportBadHeaderWithParent(rejected.Hash(), ancestor.Hash(), engine_block_downloader.ValidAncestor{}, "invalid block")
 
 			status := newPayloadV2(t, srv, child)
+			require.Equal(t, engine_types.InvalidStatus, status.Status)
+			require.Nil(t, status.LatestValidHash)
+			status = forkchoiceV2AndWait(t, srv, child.Hash())
 			require.Equal(t, engine_types.InvalidStatus, status.Status)
 			require.Nil(t, status.LatestValidHash)
 			require.Equal(t, engine_types.ValidStatus, newPayloadV2(t, srv, ancestor).Status)

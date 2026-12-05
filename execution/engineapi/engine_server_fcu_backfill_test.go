@@ -125,9 +125,23 @@ func TestForkchoiceMissingSegmentOfBadBlockWithUnknownAncestor(t *testing.T) {
 
 	missingHash := common.Hash{0x42}
 	srv, downloader, _, head := newMissingSegmentServer(t, missingHash)
-	downloader.ReportBadHeader(missingHash, nil, "invalid block")
+	parentHash := common.Hash{0x43}
+	downloader.ReportBadHeaderWithParent(missingHash, parentHash, engine_block_downloader.ValidAncestor{}, "invalid block")
+	state := &engine_types.ForkChoiceState{HeadHash: head.Hash()}
 
-	status, err := srv.HandleForkChoice(t.Context(), "test", &engine_types.ForkChoiceState{HeadHash: head.Hash()})
+	lookupErr := errors.New("parent lookup failed")
+	stub := srv.executionService.(*stubExecutionModule)
+	stub.isCanonicalHashFunc = func(_ context.Context, hash common.Hash) (bool, error) {
+		require.Equal(t, parentHash, hash)
+		return false, lookupErr
+	}
+	status, err := srv.HandleForkChoice(t.Context(), "test", state)
+	require.ErrorIs(t, err, lookupErr)
+	require.Nil(t, status)
+	require.True(t, srv.isKnownBadBlock(state.HeadHash))
+
+	stub.isCanonicalHashFunc = nil
+	status, err = srv.HandleForkChoice(t.Context(), "test", state)
 	require.NoError(t, err)
 	require.Equal(t, engine_types.InvalidStatus, status.Status)
 	require.Nil(t, status.LatestValidHash)
