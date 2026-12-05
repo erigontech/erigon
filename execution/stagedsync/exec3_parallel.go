@@ -1278,10 +1278,8 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 					executor.coinbase = accounts.InternAddress(h.Coinbase)
 				}
 			}
-			// Bind the block's shared store into the config once, and warm the rules
-			// cache single-threaded before workers race to read it.
+			// Bind the block's shared store into the config once.
 			bc.BlockState = executor.blockState
-			t.Rules()
 		}
 
 		executor.tasks = append(executor.tasks, t)

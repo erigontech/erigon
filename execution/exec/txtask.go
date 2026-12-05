@@ -213,6 +213,10 @@ type TxTask struct {
 // plus this tx's position. The executor constructs tasks this way as it initializes a
 // block, so TxTask is never assembled field-by-field outside the exec package.
 func (bc *BlockContext) NewTask(txNum uint64, txIndex int) *TxTask {
+	// Workers share bc, so the rules are cached here, before any task is published.
+	if bc.rules == nil {
+		bc.rules = bc.EvmBlockContext.Rules(bc.Config)
+	}
 	return &TxTask{BlockContext: bc, TxNum: txNum, TxIndex: txIndex}
 }
 
@@ -355,11 +359,10 @@ func (t *TxTask) BlockGasLimit() uint64 {
 }
 
 func (t *TxTask) Rules() *chain.Rules {
-	if t.rules == nil {
-		t.rules = t.EvmBlockContext.Rules(t.Config)
+	if t.rules != nil {
+		return t.rules
 	}
-
-	return t.rules
+	return t.EvmBlockContext.Rules(t.Config)
 }
 
 func (t *TxTask) ResetTx(txNum uint64, txIndex int) {

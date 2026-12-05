@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -672,4 +673,14 @@ func TestHistoricalSystemCallUsesLocalReader(t *testing.T) {
 			require.NoError(t, result.Err)
 		})
 	}
+}
+
+func TestTasksOfOneBlockReadRulesConcurrently(t *testing.T) {
+	bc := &BlockContext{Header: &types.Header{}, Config: chain.TestChainBerlinConfig}
+	tasks := []*TxTask{bc.NewTask(1, 0), bc.NewTask(2, 1)}
+	var wg sync.WaitGroup
+	for _, task := range tasks {
+		wg.Go(func() { require.True(t, task.Rules().IsBerlin) })
+	}
+	wg.Wait()
 }
