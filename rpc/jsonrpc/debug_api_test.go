@@ -378,6 +378,20 @@ func TestTraceBlockSeesStateOverrides(t *testing.T) {
 	}
 }
 
+func TestTraceBlockRejectsInvalidOverridesBeforeWriting(t *testing.T) {
+	m, _, _ := gasTracingTestChain(t)
+	api := newDebugApiForTest(m)
+	storage := map[common.Hash]common.Hash{}
+	config := &tracersConfig.TraceConfig{StateOverrides: &ethapi.StateOverrides{
+		accounts.InternAddress(common.HexToAddress("0x2000")): {State: &storage, StateDiff: &storage},
+	}}
+	var buf bytes.Buffer
+	stream := jsonstream.New(&buf)
+	require.ErrorContains(t, api.TraceBlockByNumber(m.Ctx, 1, config, stream), "has both 'state' and 'stateDiff'")
+	require.NoError(t, stream.Flush())
+	require.Empty(t, buf.String())
+}
+
 func TestTraceTransactionSeesStateOverrides(t *testing.T) {
 	m, generated, _ := gasTracingTestChain(t)
 	api := newDebugApiForTest(m)
