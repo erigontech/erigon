@@ -54,9 +54,9 @@ type witnessState struct {
 	// decodable is how many more nodes t may decode.
 	decodable int
 	codes     map[common.Hash][]byte
-	// branches holds the hash nodes t decoded as an extension's child: each
-	// is a branch.
-	branches map[*trie.HashNode]struct{}
+	// branches holds the nibble paths of the hash nodes t decoded as an
+	// extension's child: each is a branch.
+	branches map[string]struct{}
 
 	// The writes since the last root.
 	accounts map[common.Address]*accounts.Account // nil for a deleted account
@@ -82,7 +82,7 @@ func newWitnessState(nodes, codes [][]byte, root common.Hash, maxNodes int) (*wi
 		nodes:     make(map[common.Hash][]byte, len(nodes)),
 		decodable: maxNodes,
 		codes:     make(map[common.Hash][]byte, len(codes)),
-		branches:  map[*trie.HashNode]struct{}{},
+		branches:  map[string]struct{}{},
 		accounts:  map[common.Address]*accounts.Account{},
 		storage:   map[common.Address]map[common.Hash]uint256.Int{},
 		wiped:     map[common.Address]struct{}{},
@@ -104,8 +104,8 @@ func newWitnessState(nodes, codes [][]byte, root common.Hash, maxNodes int) (*wi
 	return s, nil
 }
 
-// decode returns the node the witness holds for hash, nil if none.
-func (s *witnessState) decode(hash common.Hash, storage bool) (trie.Node, error) {
+// decode returns the node the witness holds for hash at path, nil if none.
+func (s *witnessState) decode(path []byte, hash common.Hash, storage bool) (trie.Node, error) {
 	enc, ok := s.nodes[hash]
 	if !ok {
 		return nil, nil
@@ -113,13 +113,13 @@ func (s *witnessState) decode(hash common.Hash, storage bool) (trie.Node, error)
 	if s.decodable--; s.decodable < 0 {
 		return nil, errNodeLimit
 	}
-	n, err := trie.DecodeNode(enc, storage)
+	n, err := trie.DecodeNode(enc, len(path), storage)
 	if err != nil {
 		return nil, fmt.Errorf("witness node %x: %w", hash, err)
 	}
 	if ext, ok := n.(*trie.ShortNode); ok {
-		if child, ok := ext.Val.(*trie.HashNode); ok {
-			s.branches[child] = struct{}{}
+		if _, ok := ext.Val.(*trie.HashNode); ok {
+			s.branches[string(path)+string(ext.Key)] = struct{}{}
 		}
 	}
 	return n, nil
@@ -431,8 +431,7 @@ func (s *witnessState) collapsesOntoHash(key []byte, storage bool) (bool, error)
 			return false, nil
 		}
 		// The collapse extends a branch into an extension.
-		hn, _ := sibling.(*trie.HashNode)
-		_, branch := s.branches[hn]
+		_, branch := s.branches[string(path)]
 		return !branch, nil
 	}
 	return false, nil

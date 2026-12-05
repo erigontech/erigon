@@ -27,7 +27,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/execution/commitment/nibbles"
 	"github.com/erigontech/erigon/execution/rlp"
 )
 
@@ -55,12 +54,13 @@ func TestDecodeNode(t *testing.T) {
 	leaf := accountLeaf(t, storageRoot)
 	h := crypto.Keccak256Hash(leaf)
 
-	n, err := DecodeNode(leaf, false)
+	// The leaf's key holds 62 nibbles.
+	n, err := DecodeNode(leaf, 2, false)
 	require.NoError(t, err)
 	acc := n.(*ShortNode).Val.(*AccountNode)
 	require.Equal(t, storageRoot, acc.Root)
 	require.Equal(t, NewHashNode(storageRoot[:]), acc.Storage)
-	n, err = DecodeNode(leaf, true)
+	n, err = DecodeNode(leaf, 66, true)
 	require.NoError(t, err)
 	require.IsType(t, ValueNode{}, n.(*ShortNode).Val)
 
@@ -68,18 +68,26 @@ func TestDecodeNode(t *testing.T) {
 	branchValue := encodeList(t, append(slices.Clone(empty), []byte{1})...)
 	withChild := slices.Clone(empty)
 	withChild[0] = h[:]
+	withLeaf := slices.Clone(empty)
+	withLeaf[0] = rlp.RawValue(encodeList(t, []byte{0x31}, []byte{1}))
 	for name, tc := range map[string]struct {
-		enc []byte
-		err string
+		enc     []byte
+		depth   int
+		storage bool
+		err     string
 	}{
-		"branch value":              {encodeList(t, append(withChild, []byte{1})...), "branch holding a value"},
-		"embedded branch value":     {encodeList(t, []byte{0x11}, rlp.RawValue(branchValue)), "branch holding a value"},
-		"extension without nibbles": {encodeList(t, []byte{0}, h[:]), "extension without nibbles"},
-		"keyless":                   {encodeList(t, []byte{}, h[:]), "without a key"},
-		"oversized":                 {encodeList(t, append([]byte{0}, make([]byte, 4<<20)...), h[:]), "over 532"},
+		"short leaf":                {leaf, 0, false, "*trie.ShortNode at nibble 0 of keys ending at 64"},
+		"long leaf":                 {leaf, 10, false, "*trie.ShortNode at nibble 10"},
+		"branch past the key":       {encodeList(t, append(withChild, []byte{})...), 64, false, "*trie.FullNode at nibble 64"},
+		"embedded leaf off the key": {encodeList(t, append(withLeaf, []byte{})...), 64, true, "*trie.ShortNode at nibble 65 of keys ending at 128"},
+		"branch value":              {encodeList(t, append(withChild, []byte{1})...), 0, false, "branch holding a value"},
+		"embedded branch value":     {encodeList(t, []byte{0x11}, rlp.RawValue(branchValue)), 0, false, "branch holding a value"},
+		"extension without nibbles": {encodeList(t, []byte{0}, h[:]), 0, false, "extension without nibbles"},
+		"keyless":                   {encodeList(t, []byte{}, h[:]), 0, false, "without a key"},
+		"oversized":                 {encodeList(t, append([]byte{0}, make([]byte, 4<<20)...), h[:]), 0, false, "over 532"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := DecodeNode(tc.enc, false)
+			_, err := DecodeNode(tc.enc, tc.depth, tc.storage)
 			require.ErrorContains(t, err, tc.err)
 		})
 	}
@@ -117,18 +125,15 @@ func TestResolve(t *testing.T) {
 		byHash[crypto.Keccak256Hash(n)] = n
 	}
 	decoded := 0
-	resolve := func(h common.Hash, storage bool) (Node, error) {
+	resolve := func(path []byte, h common.Hash, storage bool) (Node, error) {
 		enc, ok := byHash[h]
 		if !ok {
 			return nil, nil
 		}
 		decoded++
-		return DecodeNode(enc, storage)
+		return DecodeNode(enc, len(path), storage)
 	}
-	path := func(key []byte) []byte {
-		p := nibbles.KeybytesToHex(key)
-		return p[:len(p)-1]
-	}
+	path := func(key []byte) []byte { return nibblizeKey(key, false) }
 
 	tr := NewInMemoryTrie(NewHashNode(root[:]))
 	_, ok := tr.GetAccount(keys[0])
@@ -167,11 +172,11 @@ func TestResolve(t *testing.T) {
 
 	t.Run("lacking", func(t *testing.T) {
 		tr := NewInMemoryTrie(NewHashNode(root[:]))
-		lacking := func(h common.Hash, storage bool) (Node, error) {
+		lacking := func(path []byte, h common.Hash, storage bool) (Node, error) {
 			if storage {
 				return nil, nil
 			}
-			return resolve(h, storage)
+			return resolve(path, h, storage)
 		}
 		require.NoError(t, tr.Resolve(path(concat(keys[0], slot...)), lacking))
 		_, ok := tr.GetAccount(keys[0])
@@ -180,7 +185,7 @@ func TestResolve(t *testing.T) {
 		require.False(t, ok)
 
 		failing := errors.New("failing")
-		err := tr.Resolve(path(concat(keys[0], slot...)), func(common.Hash, bool) (Node, error) { return nil, failing })
+		err := tr.Resolve(path(concat(keys[0], slot...)), func([]byte, common.Hash, bool) (Node, error) { return nil, failing })
 		require.ErrorIs(t, err, failing)
 	})
 }

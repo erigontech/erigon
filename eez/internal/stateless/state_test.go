@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/execution/commitment/trie"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -251,6 +252,22 @@ func TestNodeLimit(t *testing.T) {
 	}
 	require.NoError(t, read(10*clones))
 	require.ErrorIs(t, read(clones), errNodeLimit)
+}
+
+// TestWitnessLeavesEndAtTheKey: a storage trie whose root is a leaf ending
+// short of a slot's 64 nibbles is refused at the read, not met by a write.
+func TestWitnessLeavesEndAtTheKey(t *testing.T) {
+	leaf, err := rlp.EncodeToBytes([][]byte{{0x20}, {1}})
+	require.NoError(t, err)
+	aliceHash := crypto.Keccak256Hash(alice[:])
+	tr := trie.New(common.Hash{})
+	tr.UpdateAccount(aliceHash[:], &accounts.Account{Nonce: 1, Root: crypto.Keccak256Hash(leaf), CodeHash: accounts.EmptyCodeHash})
+	nodes, err := tr.RLPEncode()
+	require.NoError(t, err)
+	ws, err := newWitnessState(append(nodes, leaf), nil, tr.Hash(), 0)
+	require.NoError(t, err)
+	_, _, err = ws.ReadAccountStorage(accounts.InternAddress(alice), accounts.InternKey(slot1))
+	require.ErrorContains(t, err, "at nibble 64 of keys ending at 128")
 }
 
 // nibbles returns the first two nibbles of slot's key in alice's storage trie.

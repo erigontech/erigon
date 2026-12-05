@@ -24,7 +24,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
@@ -883,12 +882,12 @@ func RLPDecode(encodedNodes [][]byte) (*Trie, error) {
 // hashes.
 const maxNodeSize = 3 + 16*(1+length.Hash) + 1
 
-// DecodeNode decodes enc, a node of an account trie or, if storage, of a
-// storage trie, as RLPDecode decodes one: an account trie's leaf holds an
-// AccountNode, and a child referred to by hash is a HashNode. It refuses a
-// node longer than maxNodeSize, and a branch holding a value, which keys of
-// one length never give.
-func DecodeNode(enc []byte, storage bool) (Node, error) {
+// DecodeNode decodes enc, the node at depth nibbles of a state trie, in a
+// storage trie if storage: an account trie's leaf holds an AccountNode, and
+// a child referred to by hash is a HashNode. It refuses a node no state trie
+// holds there: one longer than maxNodeSize, a leaf not ending at its key's
+// 64 nibbles, a node below them, or a branch holding a value.
+func DecodeNode(enc []byte, depth int, storage bool) (Node, error) {
 	if len(enc) > maxNodeSize {
 		return nil, fmt.Errorf("node of %d bytes, over %d", len(enc), maxNodeSize)
 	}
@@ -896,33 +895,82 @@ func DecodeNode(enc []byte, storage bool) (Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	if holdsBranchValue(n) {
-		return nil, errors.New("branch holding a value")
+	end := 2 * length.Hash
+	if storage {
+		end *= 2
 	}
-	return resolveHashNodes(n, nil, storage)
+	return stateNode(n, depth, end, storage)
 }
 
-// holdsBranchValue reports whether n, or a node it embeds, is a branch
-// holding a value.
-func holdsBranchValue(n Node) bool {
+// stateNode checks n, embedded nodes included, at depth nibbles of a trie
+// whose keys end at end, and puts the values of an account trie's leaves in
+// AccountNodes.
+func stateNode(n Node, depth, end int, storage bool) (Node, error) {
 	switch n := n.(type) {
 	case *ShortNode:
-		return holdsBranchValue(n.Val)
+		if !nibbles.HasTerm(n.Key) {
+			if depth+len(n.Key) >= end {
+				return nil, misplaced(n, depth, end)
+			}
+			val, err := stateNode(n.Val, depth+len(n.Key), end, storage)
+			if err != nil {
+				return nil, err
+			}
+			n.Val = val
+			return n, nil
+		}
+		if depth+len(n.Key)-1 != end {
+			return nil, misplaced(n, depth, end)
+		}
+		if storage {
+			return n, nil
+		}
+		val, _ := n.Val.(ValueNode)
+		acc, err := decodeAccountNode(val, nil)
+		if err != nil {
+			return nil, fmt.Errorf("account leaf: %w", err)
+		}
+		if acc == nil {
+			return nil, errors.New("account leaf without an account")
+		}
+		n.Val = acc
+		return n, nil
 	case *FullNode:
-		return n.Children[16] != nil || slices.ContainsFunc(n.Children[:16], holdsBranchValue)
+		if depth >= end {
+			return nil, misplaced(n, depth, end)
+		}
+		if n.Children[16] != nil {
+			return nil, errors.New("branch holding a value")
+		}
+		for i, c := range n.Children[:16] {
+			c, err := stateNode(c, depth+1, end, storage)
+			if err != nil {
+				return nil, err
+			}
+			n.Children[i] = c
+		}
+		return n, nil
+	case *HashNode:
+		if depth >= end {
+			return nil, misplaced(n, depth, end)
+		}
 	}
-	return false
+	return n, nil
+}
+
+func misplaced(n Node, depth, end int) error {
+	return fmt.Errorf("%T at nibble %d of keys ending at %d", n, depth, end)
 }
 
 // Resolve replaces in place each HashNode on the nibble path path, the node
-// at its end included, by the node resolve returns for its hash; storage
-// tells resolve the node lies in a storage trie. The walk ends where resolve
-// returns nil or path leaves the trie.
-func (t *Trie) Resolve(path []byte, resolve func(hash common.Hash, storage bool) (Node, error)) error {
+// at its end included, by the node resolve returns for it, given its path,
+// its hash, and whether it lies in a storage trie. The walk ends where
+// resolve returns nil or path leaves the trie.
+func (t *Trie) Resolve(path []byte, resolve func(path []byte, hash common.Hash, storage bool) (Node, error)) error {
 	at, storage := &t.RootNode, false
 	for pos := 0; ; {
 		if h, ok := (*at).(*HashNode); ok {
-			n, err := resolve(common.BytesToHash(h.hash), storage)
+			n, err := resolve(path[:pos], common.BytesToHash(h.hash), storage)
 			if n == nil || err != nil {
 				return err
 			}
