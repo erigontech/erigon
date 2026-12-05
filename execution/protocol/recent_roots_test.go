@@ -43,7 +43,7 @@ func recentRootTestEnv(t *testing.T) (*vm.EVM, *types.FrameTransaction) {
 	key := common.HexToHash("0x5f027aa1cbe2df279bf6518edd4b44ea5409fd800189ec35224e10ab05e574c3")
 	entry := common.HexToHash("0x0a0d1254c851be5a133b4c9a9e300f5602fc0f43dbe65aa6a66930d4ca0a51b8")
 	data := common.FromHex("b9382d35273c75a50631a3e84d3c75ec9266e2b18c35a627e16cdbf26a18ca8500000000000000010000000000000000000000000000000000000000000000000000000000000002")
-	ibs := evm.IntraBlockState()
+	ibs := evm.TransactionState()
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(address), RecentRootCode, tracing.CodeChangeUnspecified))
 	require.NoError(t, ibs.SetState(accounts.InternAddress(address), accounts.InternKey(key), *new(uint256.Int).SetBytes(entry[:])))
 	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
@@ -61,7 +61,7 @@ func TestFrameValidationRecentRoot(t *testing.T) {
 			var deadline uint64
 			if expiry {
 				deadline = evm.Context.Time + 1
-				require.NoError(t, evm.IntraBlockState().SetCode(accounts.InternAddress(types.FrameExpiryVerifier), frameExpiryCode, tracing.CodeChangeUnspecified))
+				require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(types.FrameExpiryVerifier), frameExpiryCode, tracing.CodeChangeUnspecified))
 				tx.Frames = append([]types.Frame{{
 					Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier,
 					Data: binary.BigEndian.AppendUint64(nil, deadline), Limits: mdgas.MdGas{Execution: 5_000},
@@ -88,8 +88,8 @@ func TestFrameValidationRecentRootAddressAsSender(t *testing.T) {
 			evm, tx := frameTestEnv(t)
 			tx.SenderAddress = types.FrameRecentRootVerifier
 			sender := accounts.InternAddress(tx.SenderAddress)
-			require.NoError(t, evm.IntraBlockState().SetBalance(sender, *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
-			require.NoError(t, evm.IntraBlockState().SetCode(sender, []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
+			require.NoError(t, evm.TransactionState().SetBalance(sender, *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
+			require.NoError(t, evm.TransactionState().SetCode(sender, []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
 			tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
 			if explicit {
 				tx.Frames[0].Target = &tx.SenderAddress
@@ -215,7 +215,7 @@ func TestFrameRecentRootPayloadSlot(t *testing.T) {
 	evm.Context.SlotNumber = 8193
 	_, err = applyFrameTest(t, evm, tx)
 	require.ErrorIs(t, err, vm.ErrExecutionReverted)
-	nonce, err := evm.IntraBlockState().GetNonce(accounts.InternAddress(tx.SenderAddress))
+	nonce, err := evm.TransactionState().GetNonce(accounts.InternAddress(tx.SenderAddress))
 	require.NoError(t, err)
 	require.Zero(t, nonce)
 }
@@ -228,7 +228,7 @@ func TestFrameValidationRecentRootCodeAndStorage(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			evm, tx := recentRootTestEnv(t)
-			require.NoError(t, evm.IntraBlockState().SetCode(accounts.InternAddress(types.FrameRecentRootVerifier), code, tracing.CodeChangeUnspecified))
+			require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(types.FrameRecentRootVerifier), code, tracing.CodeChangeUnspecified))
 			_, err := ValidateFrameTransaction(evm, tx)
 			require.ErrorContains(t, err, "non-canonical recent root verifier code")
 		})
@@ -236,7 +236,7 @@ func TestFrameValidationRecentRootCodeAndStorage(t *testing.T) {
 	t.Run("entry removed", func(t *testing.T) {
 		evm, tx := recentRootTestEnv(t)
 		refs := recentRootReferences(tx.Frames[0].Data)
-		require.NoError(t, evm.IntraBlockState().SetState(accounts.InternAddress(types.FrameRecentRootVerifier), accounts.InternKey(refs[0].StorageKey), uint256.Int{}))
+		require.NoError(t, evm.TransactionState().SetState(accounts.InternAddress(types.FrameRecentRootVerifier), accounts.InternKey(refs[0].StorageKey), uint256.Int{}))
 		_, err := ValidateFrameTransaction(evm, tx)
 		require.ErrorIs(t, err, vm.ErrExecutionReverted)
 	})
@@ -247,7 +247,7 @@ func TestFrameValidationRecentRootNestedCall(t *testing.T) {
 	code := program.New().Mstore(tx.Frames[0].Data, 0).
 		StaticCall(uint256.NewInt(20_000), types.FrameRecentRootVerifier, 0, len(tx.Frames[0].Data), 0, 0).
 		Op(vm.POP).Push(3).Push0().Push0().Op(vm.APPROVE).Bytes()
-	require.NoError(t, evm.IntraBlockState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
+	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
 	tx.Frames[1].Limits.Execution = 30_000
 	_, err := ValidateFrameTransaction(evm, tx)
 	require.ErrorContains(t, err, "SLOTNUM")
@@ -304,7 +304,7 @@ func TestFrameValidationRecentRootMultipleTuples(t *testing.T) {
 			}
 			require.Len(t, refs, count)
 			for _, ref := range refs {
-				require.NoError(t, evm.IntraBlockState().SetState(accounts.InternAddress(types.FrameRecentRootVerifier), accounts.InternKey(ref.StorageKey), *new(uint256.Int).SetBytes(ref.EntryHash[:])))
+				require.NoError(t, evm.TransactionState().SetState(accounts.InternAddress(types.FrameRecentRootVerifier), accounts.InternKey(ref.StorageKey), *new(uint256.Int).SetBytes(ref.EntryHash[:])))
 			}
 			tx.Frames[0].Limits.Execution = 90_000
 			validation, err := ValidateFrameTransaction(evm, tx)

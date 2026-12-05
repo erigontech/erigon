@@ -17,20 +17,93 @@
 package stages
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/rpc"
+	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
+
+type historyRetryErrorDB struct {
+	kv.RwDB
+	fail func() error
+}
+
+func (d historyRetryErrorDB) BeginRw(context.Context) (kv.RwTx, error) {
+	return nil, d.fail()
+}
+
+func TestDownloadHistoricalBlocksWaitsAfterDownloaderError(t *testing.T) {
+	_, beaconCfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	blocks, _, head := tests.GetPhase0Random()
+	block := blocks[len(blocks)-1]
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, beaconCfg)
+	digest, err := clock.ComputeForkDigest(block.Block.Slot / beaconCfg.SlotsPerEpoch)
+	require.NoError(t, err)
+	var response bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, block, digest[:]...))
+
+	for _, tc := range []struct {
+		name       string
+		cancelWait bool
+		wait       time.Duration
+	}{
+		{name: "retry", wait: time.Second},
+		{name: "shutdown", cancelWait: true, wait: 100 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				wantErr := errors.New("history index write transaction unavailable")
+				var failedAt time.Time
+				sentinel := &forwardSyncTipSentinel{firstBlocks: response.Bytes()}
+				cfg := &Cfg{
+					state:     head,
+					beaconCfg: beaconCfg,
+					ethClock:  clock,
+					rpc:       rpc.NewBeaconRpcP2P(ctx, sentinel, beaconCfg, clock),
+					indiciesDB: historyRetryErrorDB{fail: func() error {
+						failedAt = time.Now()
+						if tc.cancelWait {
+							time.AfterFunc(tc.wait, cancel)
+						}
+						return wantErr
+					}},
+				}
+
+				action := ConsensusClStages().Stages[DownloadHistoricalBlocks].ActionFunc
+				err := action(ctx, log.New(), cfg, Args{})
+				require.ErrorIs(t, err, wantErr)
+				require.False(t, cfg.hasDownloaded)
+				require.Equal(t, tc.wait, time.Since(failedAt))
+				if tc.cancelWait {
+					require.ErrorIs(t, err, context.Canceled)
+				}
+			})
+		})
+	}
+}
 
 func TestProcessBlockPreservesStateRootForUnacceptedBlock(t *testing.T) {
 	for _, tc := range []struct {

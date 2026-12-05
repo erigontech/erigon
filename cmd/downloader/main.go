@@ -606,13 +606,22 @@ func manifest() error {
 		//".ef", ".efi", //e3 idx
 		".txt", // salt-state.txt, salt-blocks.txt, manifest.txt
 	}
-	for _, sub := range []struct{ path, prefix string }{
-		{dirs.Snap, ""},
-		{dirs.SnapDomain, "domain/"},
-		{dirs.SnapHistory, "history/"},
-		{dirs.SnapIdx, "idx/"},
+	torrentsOnly := []string{".torrent"} // SeedableFiles already lists the caplin .txt files
+	for _, sub := range []struct {
+		path, prefix string
+		exts         []string
+	}{
+		{dirs.Snap, "", extList},
+		{dirs.SnapDomain, "domain/", extList},
+		{dirs.SnapHistory, "history/", extList},
+		{dirs.SnapIdx, "idx/", extList},
+		{dirs.SnapAccessors, "accessor/", torrentsOnly},
+		{dirs.SnapCaplin, "caplin/", torrentsOnly},
 	} {
-		l, err := dir.ListFiles(sub.path, extList...)
+		l, err := dir.ListFiles(sub.path, sub.exts...)
+		if errors.Is(err, fs.ErrNotExist) && sub.path == dirs.SnapCaplin {
+			continue // optional, as in SeedableFiles
+		}
 		if err != nil {
 			return err
 		}

@@ -30,3 +30,13 @@ func NewAccumulation() *Accumulation {
 		RecentReceipts: NewRecentReceipts(512),
 	}
 }
+
+// Checkpoint returns separate restore functions so a failed commit can roll back
+// the receipt cache even after state changes have been published.
+func Checkpoint(accumulator *Accumulator, receipts *RecentReceipts) (restoreChanges, restoreReceipts func()) {
+	restoreChanges = accumulator.Checkpoint()
+	if receipts != nil {
+		restoreReceipts = receipts.Snapshot()
+	}
+	return restoreChanges, restoreReceipts
+}

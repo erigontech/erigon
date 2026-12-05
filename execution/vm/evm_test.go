@@ -18,6 +18,7 @@ package vm
 
 import (
 	"math"
+	"slices"
 	"testing"
 	"unsafe"
 
@@ -32,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
@@ -273,7 +275,7 @@ func TestSpeculativeRunStopsAtTheJumpAfterADependency(t *testing.T) {
 	vmap := state.NewVersionMap(nil)
 	vmap.WriteBalance(accounts.InternAddress(other), state.Version{TxIndex: 1}, *uint256.NewInt(7), false)
 
-	run := func(inc state.Incarnation) (*state.IntraBlockState, mdgas.MdGas) {
+	run := func(inc state.Incarnation) (*state.TransactionState, mdgas.MdGas) {
 		ibs := state.NewWithVersionMap(state.NewNoopReader(), vmap)
 		t.Cleanup(ibs.Close)
 		ibs.SetTxContext(1, 2)
@@ -329,4 +331,67 @@ func TestZeroValueCallToCodeReadsNoCalleeBalance(t *testing.T) {
 	reads := ibs.Reads()
 	_, balanceRead := reads.GetBalance(callee)
 	require.False(t, balanceRead, "a zero-value call to an account with code depends on no balance")
+}
+
+func TestSetCodeFromNewAuthority(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = common.NewUint64(0)
+	authority := accounts.InternAddress(common.Address{19: 0x20})
+	current := accounts.InternAddress(common.Address{19: 0x21})
+	ibs := state.New(state.NewNoopReader())
+	defer ibs.Close()
+	require.NoError(t, ibs.SetCode(authority, types.AddressToDelegation(current), tracing.CodeChangeAuthorization))
+	adopted := accounts.NewCode([]byte{byte(STOP)})
+	require.NoError(t, ibs.AdoptCode(authority, adopted))
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, config, Config{})
+	code := []byte{byte(PUSH1), 0x20, byte(SETCODEFROM), byte(STOP)}
+	_, _, _, err := evm.Run(Contract{addr: current, Code: code}, mdgas.MdGas{Execution: 15_000}, nil, false)
+	require.NoError(t, err)
+	got, err := ibs.GetCodeHash(current)
+	require.NoError(t, err)
+	require.Equal(t, adopted.Hash, got)
+}
+
+func TestCreateWithoutAdoptionDoesNotReadCode(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = common.NewUint64(0)
+	ibs := state.New(state.NewNoopReader())
+	defer ibs.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, config, Config{})
+	initcode := []byte{byte(PUSH1), 1, byte(PUSH0), byte(RETURN)}
+	ret, created, _, _, err := evm.Create(accounts.ZeroAddress, initcode, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, nil, false)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0}, ret)
+	reads := ibs.Reads()
+	_, recorded := reads.GetCode(created)
+	require.False(t, recorded, "depositing runtime code must not depend on a prior bytecode read")
+}
+
+func TestCreateReportsAdoptedCode(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = common.NewUint64(0)
+	ibs := state.New(state.NewNoopReader())
+	defer ibs.Close()
+	source := accounts.InternAddress(common.Address{19: 0x20})
+	creator := accounts.InternAddress(common.Address{19: 0x21})
+	adopted := []byte{byte(PUSH1), 0x2a, byte(POP), byte(STOP)}
+	require.NoError(t, ibs.SetCode(source, slices.Clone(adopted), tracing.CodeChangeUnspecified))
+	require.NoError(t, ibs.SetNonce(source, 1, tracing.NonceChangeUnspecified))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, config, Config{})
+	// The initcode adopts the source code, then returns one different byte.
+	initcode := []byte{
+		byte(PUSH1), source.Value()[19], byte(SETCODEFROM), byte(POP),
+		byte(PUSH1), 0xfe, byte(PUSH0), byte(MSTORE8),
+		byte(PUSH1), 1, byte(PUSH0), byte(RETURN),
+	}
+	ret, created, _, _, err := evm.Create(creator, initcode, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, nil, false)
+	require.NoError(t, err)
+	require.Equal(t, adopted, ret)
+
+	ret[0] = byte(STOP)
+	for _, addr := range []accounts.Address{source, created} {
+		code, err := ibs.GetCode(addr)
+		require.NoError(t, err)
+		require.Equal(t, adopted, code, "stored code at %s", addr)
+	}
 }

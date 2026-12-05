@@ -72,7 +72,7 @@ type logEmittingSyscallEngine struct {
 	calls    int
 }
 
-func (e *logEmittingSyscallEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.IntraBlockState,
+func (e *logEmittingSyscallEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain rules.ChainReader,
 	syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
@@ -85,7 +85,7 @@ func (e *logEmittingSyscallEngine) Finalize(config *chain.Config, header *types.
 }
 
 // putLogEmittingContract writes LOG1 bytecode at addr so every system call to it
-// appends exactly one log to the caller's IntraBlockState.
+// appends exactly one log to the caller's TransactionState.
 func putLogEmittingContract(putter kv.TemporalPutDel, addr common.Address) error {
 	code := []byte{byte(vm.PUSH1), logIndexTopic[31], byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.LOG1), byte(vm.STOP)}
 	acc := accounts.NewAccount()

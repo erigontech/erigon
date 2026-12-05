@@ -83,13 +83,11 @@ const (
 	fromBlockStart resumePoint = -1
 	afterBlockInit resumePoint = 0
 	afterTx0       resumePoint = 1
+	afterTx1       resumePoint = 2
 	beforeBlockEnd resumePoint = 3
 )
 
-// resumeBALFixture is a three-transaction Amsterdam block over a tiny genesis.
-// The block-start system call writes storage, tx0 stores the target's balance,
-// tx1 tops the target up and tx2 stores the balance again, so every resumed
-// prefix writes storage and the suffix changes a slot the prefix wrote.
+// resumeBALFixture checkpoints the state after a prefix of a three-transaction block.
 type resumeBALFixture struct {
 	config  *chain.Config
 	engine  rules.Engine
@@ -104,6 +102,8 @@ type resumeBALFixture struct {
 	fromStateFiles bool
 }
 
+// newResumeBALFixture stores the target's balance in the same slot before and after
+// a transfer. A checkpoint between those writes tests whether the final BAL retains both.
 func newResumeBALFixture(t *testing.T) *resumeBALFixture {
 	t.Helper()
 	config := chain.TestChainOsakaConfig.Copy()
@@ -114,14 +114,27 @@ func newResumeBALFixture(t *testing.T) *resumeBALFixture {
 	observer := common.HexToAddress("0x0000000000000000000000000000000000000b22")
 	observerCode := append([]byte{byte(vm.PUSH20)}, target[:]...)
 	observerCode = append(observerCode, byte(vm.BALANCE), byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.STOP))
-	// Stands in for the EIP-4788 contract: the block-start system call stores 1 in slot 0.
-	beaconRootsCode := []byte{byte(vm.PUSH1), 1, byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.STOP)}
 	alloc := types.GenesisAlloc{
-		sender:                            {Balance: big.NewInt(1_000_000_000_000_000_000)},
-		target:                            {Balance: big.NewInt(7)},
-		observer:                          {Balance: new(big.Int), Nonce: 1, Code: observerCode},
-		params.BeaconRootsAddress.Value(): {Balance: new(big.Int), Nonce: 1, Code: beaconRootsCode},
+		sender:   {Balance: big.NewInt(1_000_000_000_000_000_000)},
+		target:   {Balance: big.NewInt(7)},
+		observer: {Balance: new(big.Int), Nonce: 1, Code: observerCode},
 	}
+	gasPrice := uint256.NewInt(1_000_000_000)
+	fx := buildResumeFixture(t, config, alloc, []*types.LegacyTx{
+		{CommonTx: types.CommonTx{Nonce: 0, To: &observer, GasLimit: 1_000_000}, GasPrice: *gasPrice},
+		{CommonTx: types.CommonTx{Nonce: 1, To: &target, Value: *uint256.NewInt(1), GasLimit: 21_000}, GasPrice: *gasPrice},
+		{CommonTx: types.CommonTx{Nonce: 2, To: &observer, GasLimit: 1_000_000}, GasPrice: *gasPrice},
+	})
+	require.True(t, hasStorageChangeAt(fx.block.BlockAccessList(), 0), "the block start must write storage")
+	require.True(t, hasStorageChangeAt(fx.block.BlockAccessList(), 1), "tx0 must write storage")
+	return fx
+}
+
+func buildResumeFixture(t *testing.T, config *chain.Config, alloc types.GenesisAlloc, unsigned []*types.LegacyTx) *resumeBALFixture {
+	t.Helper()
+	// The test beacon roots contract writes 1 to slot 0 at block start.
+	beaconRootsCode := []byte{byte(vm.PUSH1), 1, byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.STOP)}
+	alloc[params.BeaconRootsAddress.Value()] = types.GenesisAccount{Balance: new(big.Int), Nonce: 1, Code: beaconRootsCode}
 	for _, contract := range []accounts.Address{
 		config.GetWithdrawalRequestContract(), config.GetConsolidationRequestContract(),
 		config.GetBuilderDepositContract(), config.GetBuilderExitContract(),
@@ -134,23 +147,16 @@ func newResumeBALFixture(t *testing.T) *resumeBALFixture {
 
 	engine := merge.New(ethash.NewFaker())
 	t.Cleanup(func() { engine.Close() })
-	fx := &resumeBALFixture{config: config, engine: engine, alloc: alloc, genesis: genesis, senders: []common.Address{sender, sender, sender}}
+	fx := &resumeBALFixture{config: config, engine: engine, alloc: alloc, genesis: genesis, senders: make([]common.Address, len(unsigned))}
 
 	signer := types.LatestSignerForChainID(config.ChainID)
-	gasPrice := uint256.NewInt(1_000_000_000)
-	var txs types.Transactions
-	for _, txn := range []*types.LegacyTx{
-		{CommonTx: types.CommonTx{Nonce: 0, To: &observer, GasLimit: 1_000_000}, GasPrice: *gasPrice},
-		{CommonTx: types.CommonTx{Nonce: 1, To: &target, Value: *uint256.NewInt(1), GasLimit: 21_000}, GasPrice: *gasPrice},
-		{CommonTx: types.CommonTx{Nonce: 2, To: &observer, GasLimit: 1_000_000}, GasPrice: *gasPrice},
-	} {
-		signed, err := types.SignTx(txn, *signer, senderIsCoinbaseKey.key)
+	txs := make(types.Transactions, len(unsigned))
+	for i, txn := range unsigned {
+		txs[i], err = types.SignTx(txn, *signer, senderIsCoinbaseKey.key)
 		require.NoError(t, err)
-		txs = append(txs, signed)
+		fx.senders[i] = senderIsCoinbaseKey.rawAddress
 	}
-	fx.block = fx.assembleBlock(t, txs, common.HexToAddress("0x000000000000000000000000000000000000c01b"))
-	require.True(t, hasStorageChangeAt(fx.block.BlockAccessList(), 0), "the block start must write storage")
-	require.True(t, hasStorageChangeAt(fx.block.BlockAccessList(), 1), "tx0 must write storage")
+	fx.block = fx.assembleBlock(t, txs, common.HexToAddress("0xc01b"))
 	return fx
 }
 
@@ -203,8 +209,13 @@ func (fx *resumeBALFixture) seed(t *testing.T, db kv.TemporalRwDB, point resumeP
 			}
 			return domains.DomainPut(kv.AccountsDomain, tx, addr[:], accounts.SerialiseV3(&acc), txNum, nil)
 		}
+		genesisCode := make(map[accounts.CodeHash][]byte)
 		for addr, ga := range fx.alloc {
-			if err := putAccount(addr, allocAccount(ga), ga.Code, resumeBALGenesisTxNum); err != nil {
+			acc := allocAccount(ga)
+			if len(ga.Code) > 0 {
+				genesisCode[acc.CodeHash] = ga.Code
+			}
+			if err := putAccount(addr, acc, ga.Code, resumeBALGenesisTxNum); err != nil {
 				return err
 			}
 		}
@@ -237,11 +248,17 @@ func (fx *resumeBALFixture) seed(t *testing.T, db kv.TemporalRwDB, point resumeP
 							changed = true
 						}
 					}
+					var code []byte
 					for _, cc := range changes.CodeChanges {
-						require.NotEqual(t, index, cc.Index, "the prefix must not change code")
+						if cc.Index == index {
+							code = genesisCode[cc.CodeHash]
+							require.NotEmpty(t, code, "the fixture adopts code from genesis")
+							acc.CodeHash = cc.CodeHash
+							changed = true
+						}
 					}
 					if changed {
-						if err := putAccount(changes.Address, acc, nil, txNum); err != nil {
+						if err := putAccount(changes.Address, acc, code, txNum); err != nil {
 							return err
 						}
 					}
@@ -426,7 +443,7 @@ func (fx *resumeBALFixture) moveToStateFiles(t *testing.T, db kv.TemporalRwDB, d
 
 // exec runs block through the parallel executor from point and returns the
 // invalid-block verdict and the operational error, at most one of them set.
-func (fx *resumeBALFixture) exec(t *testing.T, block *types.Block, point resumePoint) (*blockVerdict, error) {
+func (fx *resumeBALFixture) exec(t *testing.T, block *types.Block, point resumePoint) (*RejectedBlockError, error) {
 	t.Helper()
 	ctx := context.Background()
 	logger := log.New()
@@ -531,12 +548,12 @@ func TestResumedBlockValidatesBlockAccessList(t *testing.T) {
 			require.NoError(t, err)
 			if !tc.wantMismatch {
 				if verdict != nil {
-					t.Fatal(verdict.err)
+					t.Fatal(verdict)
 				}
 				return
 			}
 			require.NotNil(t, verdict)
-			require.ErrorContains(t, verdict.err, "block access list mismatch")
+			require.ErrorContains(t, verdict, "block access list mismatch")
 		})
 	}
 }
@@ -563,12 +580,12 @@ func TestResumedBlockFromStateFilesValidatesBlockAccessList(t *testing.T) {
 			require.NoError(t, err)
 			if !tc.wantMismatch {
 				if verdict != nil {
-					t.Fatal(verdict.err)
+					t.Fatal(verdict)
 				}
 				return
 			}
 			require.NotNil(t, verdict)
-			require.ErrorContains(t, verdict.err, "block access list mismatch")
+			require.ErrorContains(t, verdict, "block access list mismatch")
 		})
 	}
 }
@@ -613,7 +630,7 @@ func TestResumedBlockWithWrongRequestsHashIsInvalid(t *testing.T) {
 		verdict, err := fx.exec(t, block, point)
 		require.NoError(t, err, "resume point %d", point)
 		require.NotNil(t, verdict, "resume point %d", point)
-		require.ErrorIs(t, verdict.err, rules.ErrInvalidBlock, "resume point %d", point)
+		require.ErrorIs(t, verdict, rules.ErrInvalidBlock, "resume point %d", point)
 	}
 }
 
@@ -621,7 +638,7 @@ func TestResumedBlockWithWrongRequestsHashIsInvalid(t *testing.T) {
 // has had time to take the block's tx results.
 type panicFinalizeEngine struct{ rules.Engine }
 
-func (panicFinalizeEngine) Finalize(*chain.Config, *types.Header, *state.IntraBlockState, []*types.Header,
+func (panicFinalizeEngine) Finalize(*chain.Config, *types.Header, *state.TransactionState, []*types.Header,
 	types.Receipts, []*types.Withdrawal, rules.ChainReader, rules.SystemCall, bool, log.Logger,
 ) (types.FlatRequests, error) {
 	time.Sleep(50 * time.Millisecond)

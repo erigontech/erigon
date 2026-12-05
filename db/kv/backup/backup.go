@@ -92,7 +92,8 @@ func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bo
 	if err != nil {
 		return nil, nil, err
 	}
-	if err = checkDst(ctx, from, to, label, tables, logger); err != nil {
+	err = checkDst(ctx, from, to, label, tables, logger)
+	if err != nil {
 		return nil, nil, err
 	}
 	dst, err := mdbx2.New(label, logger).Path(to).

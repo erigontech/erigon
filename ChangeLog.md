@@ -3,6 +3,12 @@
 ### Breaking Changes
 
 - db: latest state values in `chaindata` are now ordered by step, so a commit and prune rewrite about 60% fewer pages. The first start converts the existing `chaindata`. It needs free disk space for a second copy of the latest-state tables and for temporary files of the largest one; if it fails, the old `chaindata` stays usable. The DB schema version becomes 7.2: older Erigon versions and an older local `rpcdaemon --datadir` refuse the datadir. Don't run older `integration` or `erigon seg` on it: they don't check the version. To downgrade, remove `chaindata/`. Stop a local `rpcdaemon` before the first start and upgrade it together with `erigon`. The standalone `downloader` and `erigon seg` refuse `chaindata` until that start (#27249).
+- rpc, txpool: the private ETHBACKEND API is now version 5.1.0. Frame validation includes EIP-8151 signer dependencies; upgrade standalone `rpcdaemon` and `txpool` together with `erigon` (#27286).
+
+### Added
+
+- txpool: apply EIP-8151 public-mempool policy at the Bogota devnet-3 spec level. Revalidate frame transactions when a recovered signer's code class changes, and reserve separate limits for canonical transaction signatures, other digests, and paymaster recoveries (#27286).
+- execution, txpool: implement EIP-8298 at the Bogota devnet-2 spec level. `SETCODEFROM` lets an account adopt another account's deployed code. Block access lists record the adopted code hash (#26570).
 
 # Erigon v3.9.0 — TBD
 
