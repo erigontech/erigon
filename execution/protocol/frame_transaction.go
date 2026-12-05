@@ -17,6 +17,7 @@
 package protocol
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -55,14 +56,14 @@ func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refun
 		return nil, err
 	}
 	if !tx.UsesLegacyNonce() {
-		// EIP-8250 requires the manager to be predeployed. Otherwise nonce writes
-		// create an empty account that finalization deletes, allowing replay.
-		exists, err := st.state.Exist(accounts.InternAddress(types.FrameNonceManager))
+		// EIP-8250 keyed nonces live in the storage of the nonce manager.
+		// A chain whose manager lacks its canonical code cannot hold them, so the transaction is invalid.
+		code, err := st.state.GetCode(accounts.InternAddress(types.FrameNonceManager))
 		if err != nil {
 			return nil, err
 		}
-		if !exists {
-			return nil, errors.New("nonce manager does not exist")
+		if !bytes.Equal(code, types.FrameNonceManagerCode) {
+			return nil, ErrNonceManagerMissing
 		}
 	}
 	if st.msg.CheckNonce() && tx.UsesLegacyNonce() {

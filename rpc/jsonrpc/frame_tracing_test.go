@@ -329,6 +329,7 @@ func TestFramePrestateTracerKeyedNonce(t *testing.T) {
 	manager := accounts.InternAddress(types.FrameNonceManager)
 	slot := types.FrameNonceSlot(tx.SenderAddress, tx.NonceKeys[0])
 	require.NoError(t, evm.TransactionState().SetNonce(manager, 1, tracing.NonceChangeUnspecified))
+	require.NoError(t, evm.TransactionState().SetCode(manager, types.FrameNonceManagerCode, tracing.CodeChangeUnspecified))
 	require.NoError(t, evm.TransactionState().SetState(manager, accounts.InternKey(slot), uint256.Int{1}))
 	var trace map[common.Address]struct {
 		Storage map[common.Hash]common.Hash `json:"storage"`

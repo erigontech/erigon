@@ -59,7 +59,7 @@ func TestFramePoolConsumedNonceReply(t *testing.T) {
 	sender := common.HexToAddress("0x1000")
 	genesis := &types.Genesis{Config: cfg, GasLimit: 30_000_000, Alloc: types.GenesisAlloc{
 		sender: {Nonce: 1, Balance: big.NewInt(1_000_000_000_000_000_000), Code: []byte{0x60, 3, 0x5f, 0x5f, 0xaa}},
-		types.FrameNonceManager: {Nonce: 1, Storage: map[common.Hash]common.Hash{
+		types.FrameNonceManager: {Nonce: 1, Code: types.FrameNonceManagerCode, Storage: map[common.Hash]common.Hash{
 			types.FrameNonceSlot(sender, uint256.Int{1}): common.BigToHash(big.NewInt(1)),
 		}},
 	}}
