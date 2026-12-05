@@ -1213,6 +1213,23 @@ func TestResetForPoolCarriesNothingToTheNextCall(t *testing.T) {
 	require.False(t, ts.AddressInAccessList(addr))
 }
 
+// A finished call tx keeps its read-set maps, so a later tx on the state or a
+// pooled release reuses them.
+func TestResetCallIOKeepsTheReadMaps(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	ts, vm := newNoMaterializeIBS(NewNoopReader())
+	startNoMaterializeTx(ts, vm, 0)
+	_, err := ts.GetBalance(addr)
+	require.NoError(t, err)
+	require.NotEmpty(t, ts.reads.address)
+
+	ts.ResetCallIO()
+	require.NotNil(t, ts.reads.address, "the read set keeps its maps")
+	require.Empty(t, ts.reads.address)
+	require.True(t, ts.resetForPool(true))
+	require.NotNil(t, ts.reads.address)
+}
+
 // The caller reads a call's output after its ts goes back to the pool, so the
 // next call must not write into that buffer.
 func TestResetForPoolDropsTheOutputBuffer(t *testing.T) {

@@ -75,18 +75,30 @@ func TestOverrideReader(t *testing.T) {
 		wantUnlisted uint64
 		wantCode     []byte
 	}{
-		{name: "full state hides unlisted slots", base: &baseAccount, override: Account{State: &overrideSlots},
-			wantExists: true, wantNonce: 7, wantBalance: 100, wantListed: 9, wantUnlisted: 0},
-		{name: "state diff keeps unlisted slots", base: &baseAccount, override: Account{StateDiff: &overrideSlots},
-			wantExists: true, wantNonce: 7, wantBalance: 100, wantListed: 9, wantUnlisted: 2},
-		{name: "absent base account", override: Account{Balance: &balance},
-			wantExists: true, wantBalance: 5, wantListed: 1, wantUnlisted: 2},
-		{name: "code only", base: &baseAccount, override: Account{Code: &code},
-			wantExists: true, wantNonce: 7, wantBalance: 100, wantListed: 1, wantUnlisted: 2, wantCode: code},
-		{name: "precompile move only", base: &baseAccount, override: Account{MovePrecompileTo: &moveTo},
-			wantExists: true, wantNonce: 7, wantBalance: 100, wantListed: 1, wantUnlisted: 2, wantCode: []byte{0xfe}},
-		{name: "precompile move only, absent base account", override: Account{MovePrecompileTo: &moveTo},
-			wantListed: 1, wantUnlisted: 2, wantCode: []byte{0xfe}},
+		{
+			name: "full state hides unlisted slots", base: &baseAccount, override: Account{State: &overrideSlots},
+			wantExists: true, wantNonce: 7, wantBalance: 100, wantListed: 9, wantUnlisted: 0,
+		},
+		{
+			name: "state diff keeps unlisted slots", base: &baseAccount, override: Account{StateDiff: &overrideSlots},
+			wantExists: true, wantNonce: 7, wantBalance: 100, wantListed: 9, wantUnlisted: 2,
+		},
+		{
+			name: "absent base account", override: Account{Balance: &balance},
+			wantExists: true, wantBalance: 5, wantListed: 1, wantUnlisted: 2,
+		},
+		{
+			name: "code only", base: &baseAccount, override: Account{Code: &code},
+			wantExists: true, wantNonce: 7, wantBalance: 100, wantListed: 1, wantUnlisted: 2, wantCode: code,
+		},
+		{
+			name: "precompile move only", base: &baseAccount, override: Account{MovePrecompileTo: &moveTo},
+			wantExists: true, wantNonce: 7, wantBalance: 100, wantListed: 1, wantUnlisted: 2, wantCode: []byte{0xfe},
+		},
+		{
+			name: "precompile move only, absent base account", override: Account{MovePrecompileTo: &moveTo},
+			wantListed: 1, wantUnlisted: 2, wantCode: []byte{0xfe},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

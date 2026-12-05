@@ -2954,6 +2954,17 @@ func (ts *TransactionState) ResetIO() {
 	ts.stateReadErr = nil
 }
 
+// ResetCallIO is ResetIO for a state whose reads never escape, such as an RPC
+// replay: the read set keeps its maps for the next tx or for ReleasePooled.
+func (ts *TransactionState) ResetCallIO() {
+	reads := ts.reads
+	ts.ResetIO()
+	if reads.entries() <= maxPooledEntries {
+		reads.clearForReuse()
+		ts.reads = reads
+	}
+}
+
 // ResetReads clears tracked reads without affecting writes.
 func (ts *TransactionState) ResetReads() {
 	ts.reads = ReadSet{}

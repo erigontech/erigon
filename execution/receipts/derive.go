@@ -148,7 +148,7 @@ func EndTx(ts *state.TransactionState, rules *chain.Rules, stateWriter state.Sta
 			return err
 		}
 	}
-	ts.ResetIO()
+	ts.ResetCallIO()
 	return nil
 }
 
