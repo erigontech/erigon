@@ -249,7 +249,7 @@ func TestCallManyMixedTraceTypesKeepSequentialState(t *testing.T) {
 	require.Equal(t, control[1].StateDiff, mixed[1].StateDiff)
 }
 
-// Pins the trace-only path: without stateDiff, ibs is never reset, so each call
+// Pins the trace-only path: without stateDiff, ts is never reset, so each call
 // still executes on top of the previous calls' state (whole-block replay
 // semantics). Call 1 deploys a contract, call 2 invokes it and must see its
 // runtime code.
@@ -280,7 +280,7 @@ func TestCallManyTraceOnlyKeepsSequentialState(t *testing.T) {
 	require.Equal(t, "0x000000000000000000000000000000000000000000000000000000000000002a", invoked.Output.String())
 }
 
-// The bundle mixes trace types because a stateDiff call resets ibs, so the
+// The bundle mixes trace types because a stateDiff call resets ts, so the
 // overrides must survive outside it.
 func TestCallManyStateOverridesApplyToEveryCall(t *testing.T) {
 	m, _, bankAddr := fundedBankGenesis(t, chain.AllProtocolChanges)
@@ -325,6 +325,43 @@ func TestCallManyStateDiffBaselineIncludesStateOverrides(t *testing.T) {
 	require.True(t, ok, "sender balance must be reported as changed, got %v", results[1].StateDiff)
 	want := new(uint256.Int).SubUint64((*uint256.Int)(overriddenBalance), 1)
 	require.Equal(t, hexutil.U256(*want), *balance["*"].From)
+}
+
+// Before Cancun a contract destroyed by one call and recreated at the same address
+// by a later one must start with empty storage, not the storage it had in the db.
+func TestCallManyRecreatedContractSeesEmptyStorage(t *testing.T) {
+	bankKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+	bankAddr := crypto.PubkeyToAddress(bankKey.PublicKey)
+	// Runtime: with calldata return slot 0, without it SELFDESTRUCT.
+	runtime := []byte{0x36, 0x60, 0x06, 0x57, 0x33, 0xff, 0x5b, 0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3}
+	initCode := append([]byte{0x60, byte(len(runtime)), 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, byte(len(runtime)), 0x60, 0x00, 0xf3}, runtime...)
+	// Factory: CREATE2 the init code appended to it with salt 0.
+	factoryCode := append([]byte{0x60, byte(len(initCode)), 0x60, 0x11, 0x60, 0x00, 0x39, 0x60, 0x00, 0x60, byte(len(initCode)), 0x60, 0x00, 0x60, 0x00, 0xf5, 0x00}, initCode...)
+	factory := common.HexToAddress("0x00000000000000000000000000000000cafe0002")
+	target := types.CreateAddress2(factory, [32]byte{}, accounts.InternCodeHash(crypto.Keccak256Hash(initCode)))
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.CancunTime, cfg.PragueTime, cfg.OsakaTime, cfg.AmsterdamTime = nil, nil, nil, nil
+	gspec := &types.Genesis{
+		Config: cfg,
+		Alloc: types.GenesisAlloc{
+			bankAddr: {Balance: big.NewInt(1_000_000_000_000_000_000)},
+			factory:  {Code: factoryCode},
+			target:   {Nonce: 1, Code: runtime, Storage: map[common.Hash]common.Hash{{}: common.HexToHash("0x07")}},
+		},
+	}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(gspec), execmoduletester.WithKey(bankKey))
+	api := newTraceApiForTest(m)
+
+	bundle := fmt.Sprintf(`[
+	[{"from":%[1]q,"to":%[2]q,"gas":"0x30000"},["trace"]],
+	[{"from":%[1]q,"to":%[3]q,"gas":"0x30000"},["trace"]],
+	[{"from":%[1]q,"to":%[2]q,"gas":"0x30000","data":"0x01"},["trace"]]
+]`, bankAddr, target, factory)
+	results, err := api.CallMany(context.Background(), json.RawMessage(bundle), nil, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, results, 3)
+	require.Equal(t, "0x0000000000000000000000000000000000000000000000000000000000000000", results[2].Output.String())
 }
 
 func TestCallManyStorageOverrideAppliesToEveryCall(t *testing.T) {
@@ -2917,21 +2954,21 @@ func TestOeTracerStateGasUsagePresence(t *testing.T) {
 }
 
 func TestOeTracerStateGasAfterCall(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	t.Cleanup(ibs.Close)
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
 	parent := accounts.InternAddress(common.HexToAddress("0x2000"))
 	child := accounts.InternAddress(common.HexToAddress("0x1000"))
-	require.NoError(t, ibs.SetCode(parent, []byte{
+	require.NoError(t, ts.SetCode(parent, []byte{
 		byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0),
 		byte(vm.PUSH2), 0x10, 0x00, byte(vm.GAS), byte(vm.CALL), byte(vm.POP), byte(vm.STOP),
 	}, tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetCode(child, []byte{
+	require.NoError(t, ts.SetCode(child, []byte{
 		byte(vm.PUSH1), 1, byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.STOP),
 	}, tracing.CodeChangeUnspecified))
 	result := &TraceCallResult{VmTrace: &VmTrace{}}
 	tracer := &OeTracer{r: result}
 	hooks := tracer.Tracer().Hooks
-	env := vm.NewEVM(evmtypes.BlockContext{Transfer: misc.Transfer}, evmtypes.TxContext{}, ibs,
+	env := vm.NewEVM(evmtypes.BlockContext{Transfer: misc.Transfer}, evmtypes.TxContext{}, ts,
 		chain.AllProtocolChanges, vm.Config{Tracer: hooks})
 	hooks.OnTxStart(env.GetVMContext(), nil, accounts.ZeroAddress)
 	_, remaining, _, err := env.Call(accounts.ZeroAddress, parent, nil,
@@ -2955,11 +2992,11 @@ func TestOeTracerStateGasRemaining(t *testing.T) {
 		{name: "failed state charge", executionGas: 13_000, wantErr: vm.ErrOutOfGas},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ibs := state.New(state.NewNoopReader())
-			t.Cleanup(ibs.Close)
+			ts := state.New(state.NewNoopReader())
+			t.Cleanup(ts.Close)
 			result := &TraceCallResult{VmTrace: &VmTrace{}}
 			tracer := &OeTracer{r: result}
-			env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges,
+			env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges,
 				vm.Config{Tracer: tracer.Tracer().Hooks})
 			contract := *vm.NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 			contract.Code = []byte{byte(vm.PUSH1), 1, byte(vm.PUSH0), byte(vm.SSTORE)}

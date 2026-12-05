@@ -55,7 +55,7 @@ func DeriveForRange(
 	txns types.Transactions,
 	fromIdx int,
 	toIdx int,
-	ibs *state.TransactionState,
+	ts *state.TransactionState,
 	gp *protocol.GasPool,
 	getHeader GetHeaderFunc,
 ) (types.Receipts, error) {
@@ -77,7 +77,7 @@ func DeriveForRange(
 	// Each tx runs in a fresh per-transaction state over the one shared block store,
 	// not a single reused state re-pointed across the block; EndTx publishes each tx's
 	// writes to that store so the next tx reads them.
-	bs, reader := ibs.BlockState(), ibs.StateReader()
+	bs, reader := ts.BlockState(), ts.StateReader()
 
 	// If starting mid-block, we need to replay 0..fromIdx-1 first to get
 	// cumulative gas and state to the right point. We discard those receipts.
@@ -134,19 +134,19 @@ func DeriveForRange(
 
 // EndTx publishes a versioned state's finished tx to its version map, where the next tx reads it.
 // A non-nil stateWriter also receives the tx's writes.
-func EndTx(ibs *state.TransactionState, rules *chain.Rules, stateWriter state.StateWriter) error {
-	writes, err := ibs.FinalizedWrites(rules)
+func EndTx(ts *state.TransactionState, rules *chain.Rules, stateWriter state.StateWriter) error {
+	writes, err := ts.FinalizedWrites(rules)
 	defer writes.ReleaseMaps() // the flush copies values into version-map cells
 	if err != nil {
 		return err
 	}
-	ibs.FlushWritesToVersionMap(writes)
+	ts.FlushWritesToVersionMap(writes)
 	if stateWriter != nil {
-		if err := ibs.WriteFlushedTo(writes, stateWriter); err != nil {
+		if err := ts.WriteFlushedTo(writes, stateWriter); err != nil {
 			return err
 		}
 	}
-	ibs.ResetIO()
+	ts.ResetIO()
 	return nil
 }
 
@@ -166,11 +166,11 @@ func DeriveBlockReceipts(
 	engine rules.EngineReader,
 	header *types.Header,
 	txns types.Transactions,
-	ibs *state.TransactionState,
+	ts *state.TransactionState,
 	gp *protocol.GasPool,
 	getHeader GetHeaderFunc,
 ) (types.Receipts, error) {
-	return DeriveForRange(ctx, cfg, engine, header, txns, 0, len(txns), ibs, gp, getHeader)
+	return DeriveForRange(ctx, cfg, engine, header, txns, 0, len(txns), ts, gp, getHeader)
 }
 
 // DeriveFields populates BlockHash, FirstLogIndexWithinBlock, and (when
@@ -207,7 +207,7 @@ func DerivePriorReceipts(
 	startTxIndex int,
 	blockStartTxNum uint64,
 	tx kv.TemporalTx,
-	ibs *state.TransactionState,
+	ts *state.TransactionState,
 	gp *protocol.GasPool,
 	getHeader GetHeaderFunc,
 ) (types.Receipts, error) {
@@ -245,5 +245,5 @@ func DerivePriorReceipts(
 	}
 
 	// Fall back to replay.
-	return DeriveForRange(ctx, cfg, engine, header, txns, 0, startTxIndex, ibs, gp, getHeader)
+	return DeriveForRange(ctx, cfg, engine, header, txns, 0, startTxIndex, ts, gp, getHeader)
 }

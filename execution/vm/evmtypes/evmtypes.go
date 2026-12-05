@@ -134,7 +134,7 @@ type (
 
 	// PostApplyMessageFunc is an extension point to execute custom logic at the end of core.ApplyMessage.
 	// Used to clear out the authority code at end of tx.
-	PostApplyMessageFunc func(ibs TransactionState, sender accounts.Address, coinbase accounts.Address, result *ExecutionResult, chainRules *chain.Rules)
+	PostApplyMessageFunc func(ts TransactionState, sender accounts.Address, coinbase accounts.Address, result *ExecutionResult, chainRules *chain.Rules)
 )
 
 // TransactionState is an EVM database for full state querying.

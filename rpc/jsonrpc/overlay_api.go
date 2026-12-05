@@ -480,18 +480,17 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 	firstTxIndex := statedb.TxnIndex()
 	bs, reader := statedb.BlockState(), statedb.StateReader()
 
+	// State overrides are a property of the base view: they apply through a reader every
+	// transaction reads, not as a synthetic transaction in the version map.
 	hasStateOverrides := stateOverride != nil && len(*stateOverride) > 0
+	var precompiles vm.PrecompiledContracts
 	if hasStateOverrides {
-		// The request's state overrides are this run's pre-block state: publish them to
-		// the shared store just before the first transaction, so every transaction reads
-		// them.
-		ov := state.AcquireExec(reader, bs, blockNum, firstTxIndex-1)
-		ov.SetNoConflictDetection()
-		if err := stateOverride.Override(ov, nil, rules); err != nil {
-			state.ReleaseExec(ov)
+		if precompiles, err = stateOverride.ActivePrecompiles(rules); err != nil {
 			return nil, err
 		}
-		state.ReleaseExec(ov)
+		if reader, err = ethapi.NewOverrideReader(reader, stateOverride); err != nil {
+			return nil, err
+		}
 	}
 
 	// Assertions can observe earlier transactions' fee effects, so any frame
@@ -519,11 +518,12 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 			gp.Reset(math.MaxUint64, math.MaxUint64)
 		}
 		cur := state.AcquireExec(reader, bs, blockNum, firstTxIndex+idx)
-		// Each tx's logs keep their block-wide index: seed from the running block count
-		// the finished transactions left in the shared store.
-		cur.ResumeLogIndexAt(bs.Receipts().LogIndex())
+		// Each tx's logs take their block-wide index from the running block count the
+		// finished transactions left in the shared store.
+		firstLogIndex := bs.Receipts().LogIndex()
 		txCtx = protocol.NewEVMTxContext(msg)
 		evm = vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vm.Config{})
+		evm.SetPrecompiles(precompiles)
 		storeEVM(evm)
 
 		_, err = protocol.ApplyMessage(evm, msg, gp, true /* refunds */, relaxedReplay /* gasBailout */, api.engine())
@@ -548,6 +548,7 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 		// Execution has already removed reverted logs. Collect the surviving logs
 		// independently of transaction status, as receipt construction does.
 		txLogs := cur.GetLogs(cur.TxnIndex(), txn.Hash(), blockNum, header.Hash())
+		txLogs.Reindex(firstLogIndex)
 		for _, l := range txLogs {
 			l.TxIndex = hexutil.Uint(idx)
 		}

@@ -108,8 +108,8 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 			return nil, err
 		}
 	}
-	ibs := state.NewVersionedCall(stateReader)
-	defer ibs.Close()
+	ts := state.NewVersionedCall(stateReader)
+	defer ts.Close()
 
 	parent, err := api.headerByHashAndNumber(ctx, tx, hash, stateBlockNumber)
 	if err != nil {
@@ -146,7 +146,7 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 
 	txCtx := protocol.NewEVMTxContext(firstMsg)
 	// Get a new instance of the EVM
-	evm := vm.NewEVM(blockCtx, txCtx, ibs, chainConfig, vm.Config{})
+	evm := vm.NewEVM(blockCtx, txCtx, ts, chainConfig, vm.Config{})
 
 	timeoutMilliSeconds := int64(5000)
 	if timeoutMilliSecondsPtr != nil {
@@ -169,7 +169,7 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 	// Each call runs in a fresh per-transaction state over the one shared block store,
 	// not a single reused state re-pointed across the bundle; FinalizeCallTx publishes
 	// its writes there so the next call reads them.
-	bs, reader := ibs.BlockState(), ibs.StateReader()
+	bs, reader := ts.BlockState(), ts.StateReader()
 	for i, txn := range txs {
 		cur := state.AcquireExec(reader, bs, blockCtx.BlockNumber, i)
 		cur.SetNoConflictDetection()
