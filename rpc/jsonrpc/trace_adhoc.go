@@ -78,7 +78,8 @@ type TraceCallParam struct {
 	txHash               *common.Hash
 	traceTypes           []string
 
-	// Converted as ethapi.CallArgs converts them for eth_call.
+	// Converted as ethapi.CallArgs converts them for eth_call, except that ToMessage rejects
+	// an empty BlobVersionedHashes list, which eth_call passes to execution.
 	Nonce               *hexutil.Uint64           `json:"nonce"`
 	ChainID             *hexutil.U256             `json:"chainId"`
 	BlobVersionedHashes []common.Hash             `json:"blobVersionedHashes"`
@@ -236,14 +237,17 @@ func (args *TraceCallParam) toCallArgs() ethapi.CallArgs {
 // and a call with no gas price is not repriced to the base fee. Unlike eth_call, blob fields
 // without a blob hash are rejected as invalid params at every fork.
 func (args *TraceCallParam) ToMessage(globalGasCap uint64, baseFee *uint256.Int) (*types.Message, error) {
-	if (args.BlobVersionedHashes != nil || args.MaxFeePerBlobGas != nil) && len(args.BlobVersionedHashes) == 0 {
-		return nil, &rpc.InvalidParamsError{Message: types.ErrBlobTxnEmptyBlobs.Error()}
+	if args.BlobVersionedHashes == nil && args.MaxFeePerBlobGas != nil {
+		return nil, &callValidationError{err: ethapi.ErrBlobFeeCapWithoutBlobHashes, code: rpc.ErrCodeInvalidParams}
+	}
+	if args.BlobVersionedHashes != nil && len(args.BlobVersionedHashes) == 0 {
+		return nil, &callValidationError{err: types.ErrBlobTxnEmptyBlobs, code: rpc.ErrCodeInvalidParams}
 	}
 	callArgs := args.toCallArgs()
 	return callArgs.ToMessage(globalGasCap, baseFee)
 }
 
-// callValidationError is a call rejected before execution, with the code eth_simulateV1 gives it.
+// callValidationError is a call rejected before execution, with the error code it is reported with.
 type callValidationError struct {
 	err  error
 	code int
