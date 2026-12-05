@@ -3,6 +3,7 @@ package stagedsync
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -444,7 +445,7 @@ type Progress struct {
 	prevExecutedBlockNum    int64
 	prevExecutedTxNum       uint64
 	prevExecutedGas         int64
-	prevExecCount           uint64
+	prevKeptRuns            int64
 	prevActivations         int64
 	prevTaskDuration        time.Duration
 	prevTaskReadDuration    time.Duration
@@ -454,8 +455,7 @@ type Progress struct {
 	prevTaskGas             int64
 	prevBlockCount          int64
 	prevBlockDuration       time.Duration
-	prevAbortCount          uint64
-	prevInvalidCount        uint64
+	prevReruns              [rerunCauses]int64
 	prevReadCount           int64
 	prevAccountReadCount    int64
 	prevStorageReadCount    int64
@@ -469,6 +469,40 @@ type Progress struct {
 	prevDomainMetrics       *kvmetrics.DomainMetrics
 	logPrefix               string
 	logger                  log.Logger
+}
+
+// publishReruns adds the runs and re-runs accumulated since its last call to the counters.
+func (p *Progress) publishReruns(te *txExecutor) (execs uint64, curReruns [rerunCauses]int, repeats int) {
+	execMode := "other"
+	switch {
+	case te.isForkValidation:
+		execMode = "newpayload"
+	case te.isApplyingBlocks:
+		execMode = "applyingblocks"
+	}
+	kept := te.keptRuns.Load()
+	total := kept
+	for cause, reason := range rerunReasons {
+		reruns := te.reruns[cause].Load()
+		curReruns[cause] = int(reruns - p.prevReruns[cause])
+		p.prevReruns[cause] = reruns
+		repeats += curReruns[cause]
+		total += reruns
+		mxDiscardsTotal.WithLabelValues(execMode, reason).AddInt(curReruns[cause])
+	}
+	execs = uint64(kept-p.prevKeptRuns) + uint64(repeats)
+	p.prevKeptRuns = kept
+	mxExecsTotal.WithLabelValues(execMode).AddUint64(execs)
+	mxRepeatsTotal.WithLabelValues(execMode).AddInt(repeats)
+	mxExecTriggers.SetInt(int(total))
+	return execs, curReruns, repeats
+}
+
+// FlushReruns publishes the re-run totals that accumulated after the last LogExecution.
+func (p *Progress) FlushReruns(te *txExecutor) {
+	p.logMu.Lock()
+	defer p.logMu.Unlock()
+	p.publishReruns(te)
 }
 
 func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
@@ -551,9 +585,6 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 
 	uncommitedGas := uint64(te.executedGas.Load() - te.committedGas.Load())
 
-	execCount := uint64(te.execCount.Load())
-	abortCount := uint64(te.abortCount.Load())
-	invalidCount := uint64(te.invalidCount.Load())
 	readCount := te.readCount.Load()
 	writeCount := uint64(te.writeCount.Load())
 
@@ -563,12 +594,11 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 		readCount = totalReadCount
 	}
 
-	execDiff := execCount - p.prevExecCount
+	execDiff, curReruns, repeats := p.publishReruns(te)
 
-	repeats := max(int(execDiff)-max(int(te.lastExecutedTxNum.Load())-int(p.prevExecutedTxNum), 0), 0)
 	var repeatRatio float64
 
-	if repeats > 0 {
+	if execDiff > 0 {
 		repeatRatio = 100.0 * float64(repeats) / float64(execDiff)
 	}
 
@@ -588,26 +618,8 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 	mxTaskMgasSec.Set(float64(curTaskGasPerSec / 1e6))
 	mxExecCPUs.Set(float64(curTaskDur) / float64(interval))
 
-	abortDiff := abortCount - p.prevAbortCount
-	invalidDiff := invalidCount - p.prevInvalidCount
-
 	mxExecRepeats.SetInt(repeats)
-	execMode := "other"
-	switch {
-	case te.isForkValidation:
-		execMode = "newpayload"
-	case te.isApplyingBlocks:
-		execMode = "applyingblocks"
-	}
-	mxExecsTotal.WithLabelValues(execMode).AddUint64(execDiff)
-	mxRepeatsTotal.WithLabelValues(execMode).AddInt(repeats)
-	mxDiscardsTotal.WithLabelValues(execMode, "abort").AddUint64(abortDiff)
-	mxDiscardsTotal.WithLabelValues(execMode, "invalid").AddUint64(invalidDiff)
-	mxExecTriggers.SetInt(int(execCount))
 
-	p.prevExecCount = execCount
-	p.prevAbortCount = abortCount
-	p.prevInvalidCount = invalidCount
 	p.prevReadCount = readCount
 	p.prevWriteCount = writeCount
 
@@ -646,12 +658,13 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 	mxExecTxnPerBlock.Set(float64(executedDiffBlocks) / float64(executedDiffTxs))
 
 	var execVals []any
-	if p.logger.Enabled(context.Background(), log.LvlInfo) {
+	if p.logger.Enabled(context.Background(), execLogLvl(te.isForkValidation, log.LvlInfo)) {
 		execVals = []any{
 			"exec", common.PrettyCounter(execDiff),
 			"repeat%", fmt.Sprintf("%.2f", repeatRatio),
-			"abort", common.PrettyCounter(abortDiff),
-			"invalid", common.PrettyCounter(invalidDiff),
+			"abort", common.PrettyCounter(curReruns[rerunAbort]),
+			"invalid", common.PrettyCounter(curReruns[rerunInvalid]),
+			"other", common.PrettyCounter(repeats - curReruns[rerunAbort] - curReruns[rerunInvalid]),
 			"tgas/s", common.PrettyCounter(curTaskGasPerSec),
 			"tcpus", fmt.Sprintf("%.1f", float64(curTaskDur)/float64(interval)),
 			"tdur", common.Round(avgTaskDur, 0).String(),
@@ -704,7 +717,7 @@ func (p *Progress) LogCommitments(rs *state.StateV3, pe *parallelExecutor, steps
 	}
 
 	var commitVals []any
-	if p.logger.Enabled(context.Background(), log.LvlInfo) {
+	if p.logger.Enabled(context.Background(), execLogLvl(te.isForkValidation, log.LvlInfo)) {
 		rs.Domains().Metrics().RLock()
 		commitVals = []any{
 			"bdur", common.Round(commitedBlockDur, 0),
@@ -767,7 +780,8 @@ func (p *Progress) log(mode string, suffix string, te *txExecutor, rs *state.Sta
 	blk uint64, blks int64, txs uint64, txsSec uint64, gasSec uint64, uncommitedGas uint64, stepsInDb float64, extraVals []any,
 ) {
 	mxExecStepsInDB.Set(stepsInDb * 100)
-	if !p.logger.Enabled(context.Background(), log.LvlInfo) {
+	lvl := execLogLvl(te.isForkValidation, log.LvlInfo)
+	if !p.logger.Enabled(context.Background(), lvl) {
 		return
 	}
 	alloc, sys := dbg.MemUsage()
@@ -794,8 +808,10 @@ func (p *Progress) log(mode string, suffix string, te *txExecutor, rs *state.Sta
 		"gas/s", common.PrettyCounter(gasSec),
 	}...)
 
-	if len(extraVals) > 0 {
-		vals = append(vals, extraVals...)
+	for i := 0; i+1 < len(extraVals); i += 2 {
+		if extraVals[i] == "buf" || strings.ContainsAny(fmt.Sprint(extraVals[i+1]), "123456789") {
+			vals = append(vals, extraVals[i], extraVals[i+1])
+		}
 	}
 
 	if stepsInDb > 0 {
@@ -818,5 +834,14 @@ func (p *Progress) log(mode string, suffix string, te *txExecutor, rs *state.Sta
 		"isApplyingBlocks", te.isApplyingBlocks,
 	}...)
 
-	p.logger.Info(fmt.Sprintf("[%s]%s%s", p.logPrefix, suffix, mode), vals...)
+	p.logger.Log(lvl, fmt.Sprintf("[%s]%s%s", p.logPrefix, suffix, mode), vals...)
+}
+
+// execLogLvl keeps the per-block log lines of fork validation (newPayload) at Trace. The
+// forkchoice head line stays at Info: it reports each new head, not every validated block.
+func execLogLvl(isForkValidation bool, lvl log.Lvl) log.Lvl {
+	if isForkValidation {
+		return log.LvlTrace
+	}
+	return lvl
 }

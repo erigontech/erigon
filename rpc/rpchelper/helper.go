@@ -45,6 +45,20 @@ func (e NonCanonicalHashError) Error() string {
 	return fmt.Sprintf("hash %x is not currently canonical", e.hash)
 }
 
+// CanonicalBlockNumberByHash returns the height of a known hash and whether hash is
+// the canonical block at that height.
+func CanonicalBlockNumberByHash(ctx context.Context, hash common.Hash, tx kv.Tx, br dbservices.FullBlockReader) (number uint64, known, canonical bool, err error) {
+	n, err := br.HeaderNumber(ctx, tx, hash)
+	if err != nil || n == nil {
+		return 0, false, false, err
+	}
+	ch, ok, err := br.CanonicalHash(ctx, tx, *n)
+	if err != nil {
+		return 0, false, false, err
+	}
+	return *n, true, ok && ch == hash, nil
+}
+
 // BlockNotExecutedError reports a block past the execution stage's progress.
 type BlockNotExecutedError struct{ Block, LastExecuted uint64 }
 
@@ -159,20 +173,15 @@ func resolveBlockNumber(ctx context.Context, requireCanonical bool, blockNrOrHas
 			return blockNumber, hash, blockNumber == plainStateBlockNumber, false, nil
 		}
 	} else {
-		number, err := br.HeaderNumber(ctx, tx, hash)
+		var known, canonical bool
+		blockNumber, known, canonical, err = CanonicalBlockNumberByHash(ctx, hash, tx, br)
 		if err != nil {
 			return 0, common.Hash{}, false, false, err
 		}
-		if number == nil {
+		if !known {
 			return 0, common.Hash{}, false, false, rpc.BlockNotFoundErr{BlockId: blockNrOrHash.String()}
 		}
-		blockNumber = *number
-
-		ch, ok, err := br.CanonicalHash(ctx, tx, blockNumber)
-		if err != nil {
-			return 0, common.Hash{}, false, false, err
-		}
-		if requireCanonical && (!ok || ch != hash) {
+		if requireCanonical && !canonical {
 			return 0, common.Hash{}, false, false, NonCanonicalHashError{hash}
 		}
 	}

@@ -808,34 +808,32 @@ func TestGetRandaoHistoricalEpochBoundary(t *testing.T) {
 	}
 }
 
-func requireCommitteeStatus(t *testing.T, h *ApiHandler, stateID string, epoch uint64, want int) {
+func requireCommitteeStatus(t *testing.T, h *ApiHandler, stateID string, epoch uint64, want int) *httptest.ResponseRecorder {
 	t.Helper()
 
 	path := fmt.Sprintf("/eth/v1/beacon/states/%s/committees?epoch=%d", stateID, epoch)
 	rec := httptest.NewRecorder()
 	h.mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
-	require.Equal(t, want, rec.Code, "GET %s", path)
+	require.Equal(t, want, rec.Code, "GET %s: %s", path, rec.Body.String())
+	return rec
 }
 
 func TestGetCommitteesHeadSeedBounds(t *testing.T) {
 	_, blocks, _, _, head, h, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	headEpoch := state.Epoch(head)
-	recentSlot := blocks[0].Block.Slot
+	recentSlot := blocks[len(blocks)-1-int(h.beaconChainCfg.SlotsPerEpoch)].Block.Slot
 	require.Less(t, recentSlot/h.beaconChainCfg.SlotsPerEpoch, headEpoch)
 	require.NotEqual(t, head.GetRandaoMixes(headEpoch), head.GetRandaoMixes(headEpoch+1))
 
-	for _, stateID := range []string{"head", strconv.FormatUint(recentSlot, 10)} {
-		t.Run(stateID, func(t *testing.T) {
-			for _, tc := range []struct {
-				epoch uint64
-				code  int
-			}{
-				{headEpoch + 2, http.StatusOK},
-				{headEpoch + 3, http.StatusBadRequest},
-			} {
-				requireCommitteeStatus(t, h, stateID, tc.epoch, tc.code)
-			}
-		})
+	for _, tc := range []struct {
+		stateID string
+		epoch   uint64
+	}{
+		{"head", headEpoch},
+		{strconv.FormatUint(recentSlot, 10), recentSlot / h.beaconChainCfg.SlotsPerEpoch},
+	} {
+		requireCommitteeStatus(t, h, tc.stateID, tc.epoch+2, http.StatusOK)
+		requireCommitteeStatus(t, h, tc.stateID, tc.epoch+3, http.StatusBadRequest)
 	}
 }
 
@@ -904,6 +902,25 @@ func TestGetCommitteesMissingRandaoMixReturns404(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(missing.Body.Bytes(), &response))
 	require.Contains(t, response.Message, "randao mix")
+}
+
+func TestGetCommitteesArchiveRejectsNoncanonicalRoot(t *testing.T) {
+	db, _, _, _, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	fcu.FinalizedSlotVal = post.Slot() + 1
+	epoch := post.Slot()/h.beaconChainCfg.SlotsPerEpoch - 1
+	requireCommitteeStatus(t, h, fmt.Sprint(post.Slot()), epoch, http.StatusOK)
+
+	side := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{
+		Slot:       post.Slot(),
+		ParentRoot: common.Hash{0x01},
+		Root:       common.Hash{0x02},
+		BodyRoot:   common.Hash{0x03},
+	}}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockHeaderAndIndicies(tx, side, false)
+	}))
+	rec := requireCommitteeStatus(t, h, side.Header.Root.Hex(), epoch, http.StatusNotFound)
+	require.Contains(t, rec.Body.String(), "state not found")
 }
 
 func TestGetCommitteesMalformedRandaoMixReturns500(t *testing.T) {
@@ -1083,7 +1100,7 @@ func TestResponseValidatorsDoesNotParkResponseInPool(t *testing.T) {
 	t.Cleanup(func() { stringsBuilderPool = saved })
 
 	const count = 16
-	validators := solid.NewValidatorSetWithLength(count, count)
+	validators := solid.NewValidatorSetWithLength(count, count, false)
 	balances := solid.NewUint64ListSSZ(count)
 	for i := range count {
 		balances.Append(uint64(i))

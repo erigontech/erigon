@@ -16,6 +16,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/execution/blockreplay"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
@@ -164,6 +165,37 @@ func TestPoolDependencyChainRunsBoundedByNamedReruns(t *testing.T) {
 	}
 }
 
+func sumExecMetric(cv *metrics.CounterVec, labels ...string) float64 {
+	var total float64
+	for _, mode := range []string{"newpayload", "applyingblocks", "other"} {
+		total += cv.WithLabelValues(append([]string{mode}, labels...)...).GetValue()
+	}
+	return total
+}
+
+func TestPoolRepeatMetricsCountInPoolReruns(t *testing.T) {
+	var runs, reruns atomic.Int64
+	poolOnRun = func(run int) {
+		runs.Add(1)
+		if run > 1 {
+			reruns.Add(1)
+		}
+	}
+	t.Cleanup(func() { poolOnRun = nil })
+	execsBefore, repeatsBefore := sumExecMetric(mxExecsTotal), sumExecMetric(mxRepeatsTotal)
+	abortsBefore := sumExecMetric(mxDiscardsTotal, "abort")
+
+	require.NoError(t, runPoolReplay(t, context.Background(), counterChainFixture(t, poolTestTxs), "16", nil))
+
+	require.Equal(t, float64(runs.Load()), sumExecMetric(mxExecsTotal)-execsBefore, "exec_execs_total must count every run")
+	require.Equal(t, float64(reruns.Load()), sumExecMetric(mxRepeatsTotal)-repeatsBefore, "exec_repeats_total must count every in-pool re-run")
+
+	aborts := sumExecMetric(mxDiscardsTotal, "abort") - abortsBefore
+	t.Logf("runs=%d reruns=%d aborts=%v", runs.Load(), reruns.Load(), aborts)
+	require.Positive(t, reruns.Load(), "the counter chain must re-run")
+	require.Positive(t, aborts, "the counter chain must abort on an unfinished write")
+}
+
 func TestPoolReexecSignalRequeuesParkedTask(t *testing.T) {
 	pe := &parallelExecutor{}
 	pe.workersCtx = t.Context()
@@ -177,6 +209,7 @@ func TestPoolReexecSignalRequeuesParkedTask(t *testing.T) {
 	require.False(t, pt.parked, "the re-exec signal left the task parked")
 	require.Equal(t, 1, pe.pool.queue.Len(), "the re-exec signal did not queue the task on the pool")
 	require.Same(t, pt, pe.pool.pop())
+	require.Equal(t, int64(1), pe.reruns[rerunInvalid].Load(), "a requeued parked task counts one apply-loop rejection")
 
 	be.signalSelfLoopReexec(0, -1)
 	require.True(t, pt.pending, "a signal for a running task must latch")
@@ -274,6 +307,11 @@ func TestPoolStepConsumesSignalLatchedBeforePark(t *testing.T) {
 			require.Empty(t, be.wakeAt)
 			require.Empty(t, be.wakeValidated)
 		}
+		wantInvalid := int64(0)
+		if pending {
+			wantInvalid = 1
+		}
+		require.Equal(t, wantInvalid, pe.reruns[rerunInvalid].Load(), "a re-exec signal counts one apply-loop rejection")
 	}
 }
 
@@ -404,7 +442,7 @@ func TestPoolBALSeededBlockMatchesUnseeded(t *testing.T) {
 func TestPoolSettleWaitsForReadTargetUnlessBAL(t *testing.T) {
 	for _, hasBAL := range []bool{false, true} {
 		pe, be := newPoolUnit(t, 3)
-		be.versionMap.HasBAL = hasBAL
+		be.blockState.HasBAL = hasBAL
 		pt := newPoolUnitTask(be, 2)
 
 		require.False(t, pt.settle(pe.pool, &exec.TxResult{}, 0))
@@ -443,15 +481,15 @@ func TestNamedRerunWaitsForAFeeRecipientCellToSettle(t *testing.T) {
 	writer := state.Version{TxIndex: 1}
 	balance := *uint256.NewInt(7)
 
-	be.versionMap.WriteBalance(feeRecipient, writer, balance, false)
+	be.blockState.WriteBalance(feeRecipient, writer, balance, false)
 	writes := &state.WriteSet{}
 	writes.SetBalance(feeRecipient, &state.VersionedWrite[uint256.Int]{
 		WriteHeader: state.WriteHeader{Address: feeRecipient, Path: state.BalancePath, Version: writer},
 		Val:         balance,
 	})
-	be.versionMap.MarkWritesValidated(writes, func(addr accounts.Address) bool { return addr == feeRecipient })
+	be.blockState.MarkWritesValidated(writes, func(addr accounts.Address) bool { return addr == feeRecipient })
 	be.signalValidated(1)
-	_, read, _ := be.versionMap.ReadBalance(feeRecipient, 3)
+	_, read, _ := be.blockState.ReadBalance(feeRecipient, 3)
 	require.Equal(t, state.MVReadResultDependency, read.Status())
 	require.Equal(t, 1, read.DepIdx())
 	require.False(t, pt.rerunAfter(read.DepIdx()), "validation did not settle the fee recipient cell, so the reader must wait")

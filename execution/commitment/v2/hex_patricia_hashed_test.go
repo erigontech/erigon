@@ -1891,3 +1891,54 @@ func TestComputeCellHashKeepsLeafPath(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, path, hph.root.hashedExtension[:hph.root.hashedExtLen])
 }
+
+type cancelAfterAccountsContext struct {
+	*MockState
+	left   int
+	cancel context.CancelFunc
+}
+
+func (c *cancelAfterAccountsContext) Account(plainKey []byte) (*commitment.Update, error) {
+	if c.left--; c.left == 0 {
+		c.cancel()
+	}
+	return c.MockState.Account(plainKey)
+}
+
+func TestHexPatriciaHashed_ProcessCancelledMidWalkLeavesTrieReusable(t *testing.T) {
+	t.Parallel()
+	ub := NewUpdateBuilder()
+	for i := range 64 {
+		ub.Balance(addrHex(findAddressForNibble(i%16, 5000+i)), uint64(100+i))
+	}
+	keys, upds := ub.Build()
+	oracle, _ := sequentialRoot(t, keys, upds)
+
+	ms := NewMockState(t)
+	require.NoError(t, ms.applyPlainUpdates(keys, upds))
+	touchAll := func() *commitment.Updates {
+		ut := commitment.NewUpdates(commitment.ModeDirect, t.TempDir(), commitment.KeyToHexNibbleHash)
+		t.Cleanup(ut.Close)
+		for _, k := range keys {
+			ut.TouchPlainKey(string(k), nil, nil)
+		}
+		return ut
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	hph := NewHexPatriciaHashed(length.Addr, &cancelAfterAccountsContext{MockState: ms, left: 20, cancel: cancel}, commitment.DefaultTrieConfig())
+	root, touched, checked, present := hph.root, hph.rootTouched, hph.rootChecked, hph.rootPresent
+	_, err := hph.Process(ctx, touchAll(), "", nil, commitment.WarmupConfig{})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, root, hph.root)
+	require.Equal(t, []bool{touched, checked, present}, []bool{hph.rootTouched, hph.rootChecked, hph.rootPresent})
+
+	require.NotPanics(t, func() { _, err = hph.EncodeCurrentState(nil) }, "an interrupted round left the trie positioned inside its walk")
+	require.NoError(t, err)
+
+	hph.ResetContext(ms)
+	got, err := hph.Process(t.Context(), touchAll(), "", nil, commitment.WarmupConfig{})
+	require.NoError(t, err)
+	require.Equal(t, oracle, got, "a retry after an interrupted round must give the sequential root")
+}

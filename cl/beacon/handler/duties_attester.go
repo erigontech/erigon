@@ -74,8 +74,9 @@ func (a *ApiHandler) getDependentRoot(getBlockRootAtSlot func(uint64) (common.Ha
 	return root, nil
 }
 
-func (a *ApiHandler) getHistoricalAttesterDependentRoot(tx kv.Tx, stateGetter state_accessors.GetValFn, epoch uint64) (common.Hash, error) {
-	if epoch <= 1 {
+func (a *ApiHandler) getHistoricalDependentRoot(tx kv.Tx, stateGetter state_accessors.GetValFn, epoch uint64, attester bool) (common.Hash, error) {
+	dependentRootSlot := computeDependentRootSlot(epoch, a.beaconChainCfg.SlotsPerEpoch, attester)
+	if dependentRootSlot == 0 {
 		rootBytes, err := stateGetter(kv.BlockRoot, base_encoding.Encode64ToBytes4(0))
 		if err != nil {
 			return common.Hash{}, err
@@ -93,7 +94,6 @@ func (a *ApiHandler) getHistoricalAttesterDependentRoot(tx kv.Tx, stateGetter st
 		return root, nil
 	}
 
-	dependentRootSlot := (epoch-1)*a.beaconChainCfg.SlotsPerEpoch - 1
 	dependentRootBytes, err := stateGetter(kv.BlockRoot, base_encoding.Encode64ToBytes4(dependentRootSlot))
 	if err != nil {
 		return common.Hash{}, err
@@ -138,6 +138,9 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 	if err := json.NewDecoder(r.Body).Decode(&idxsStr); err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("could not decode request body: %w. request body is required", err))
 	}
+	if len(idxsStr) == 0 {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("validator index list is empty"))
+	}
 	idxSet := map[int]struct{}{}
 	// convert the request to uint64
 	for _, idxStr := range idxsStr {
@@ -175,9 +178,6 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 			return err
 		}
 		dependentRoot = root
-		if len(idxSet) == 0 {
-			return nil
-		}
 		// get active validator indicies
 		committeeCount := s.CommitteeCount(epoch)
 		// now start obtaining the committees from the head state
@@ -197,7 +197,7 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 					}
 					duty := attesterDutyResponse{
 						Pubkey:                  publicKey,
-						ValidatorIndex:          idx,
+						ValidatorIndex:          uint64(idx),
 						CommitteeIndex:          committeeIndex,
 						CommitteeLength:         uint64(len(idxs)),
 						ValidatorCommitteeIndex: uint64(vIdx),
@@ -235,12 +235,9 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 
 	stateGetter := state_accessors.GetValFnTxAndSnapshot(tx, snRoTx)
 
-	dependentRoot, err = a.getHistoricalAttesterDependentRoot(tx, stateGetter, epoch)
+	dependentRoot, err = a.getHistoricalDependentRoot(tx, stateGetter, epoch, true)
 	if err != nil {
 		return nil, err
-	}
-	if len(idxSet) == 0 {
-		return newBeaconResponse([]string{}).WithOptimistic(optimistic).With("dependent_root", dependentRoot), nil
 	}
 
 	// finality case

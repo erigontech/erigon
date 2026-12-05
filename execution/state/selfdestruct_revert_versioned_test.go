@@ -23,10 +23,9 @@ func TestSelfdestruct_RevertPreservesPriorBalanceWrite(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0x5DBA1"))
 	reader := newAccountStateReader()
 	vm := NewVersionMap(nil)
-	ibs := New(reader)
+	ibs := NewWithVersionMap(reader, vm)
 	ibs.SetTxContext(0, 0)
 	ibs.SetVersion(0)
-	ibs.SetVersionMap(vm)
 
 	// Balance written BEFORE the snapshot; no prior SelfDestructPath write, so the
 	// revert takes the wasCommited branch that previously deleted the balance cell.
@@ -58,10 +57,9 @@ func TestEIP8246_Selfdestruct_PreservesBumpedNonce(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0x8246F"))
 	reader := newAccountStateReader()
 	vm := NewVersionMap(nil)
-	ibs := New(reader)
+	ibs := NewWithVersionMap(reader, vm)
 	ibs.SetTxContext(0, 0)
 	ibs.SetVersion(0)
-	ibs.SetVersionMap(vm)
 
 	require.NoError(t, ibs.CreateAccount(addr, true))
 	require.NoError(t, ibs.SetCode(addr, []byte("twenty-two-byte-code!!"), tracing.CodeChangeUnspecified))
