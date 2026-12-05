@@ -225,10 +225,7 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 				committee, err := s.GetBeaconCommitee(slot, committeeIndex)
 				return committee, committeeCount, err
 			})
-		if err != nil {
-			return err
-		}
-		return nil
+		return err
 	}); err != nil {
 		return nil, err
 	}
