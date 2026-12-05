@@ -970,11 +970,23 @@ func (t *Trie) Resolve(path []byte, resolve func(path []byte, hash common.Hash, 
 	at, storage := &t.RootNode, false
 	for pos := 0; ; {
 		if h, ok := (*at).(*HashNode); ok {
-			n, err := resolve(path[:pos], common.BytesToHash(h.hash), storage)
+			hash := common.BytesToHash(h.hash)
+			n, err := resolve(path[:pos], hash, storage)
 			if n == nil || err != nil {
 				return err
 			}
+			// The node keeps the hash it was referred to by until a write
+			// resets it.
+			switch n := n.(type) {
+			case *FullNode:
+				n.ref = nodeRef{data: hash, len: length.Hash}
+			case *ShortNode:
+				n.ref = nodeRef{data: hash, len: length.Hash}
+			}
 			*at = n
+		}
+		if pos == len(path) {
+			return nil
 		}
 		switch n := (*at).(type) {
 		case *ShortNode:
@@ -987,14 +999,8 @@ func (t *Trie) Resolve(path []byte, resolve func(path []byte, hash common.Hash, 
 			}
 			at, pos = &n.Val, pos+len(key)
 		case *FullNode:
-			if pos == len(path) {
-				return nil
-			}
 			at, pos = &n.Children[path[pos]], pos+1
 		case *DuoNode:
-			if pos == len(path) {
-				return nil
-			}
 			switch i1, i2 := n.childrenIdx(); path[pos] {
 			case i1:
 				at = &n.child1
@@ -1005,9 +1011,6 @@ func (t *Trie) Resolve(path []byte, resolve func(path []byte, hash common.Hash, 
 			}
 			pos++
 		case *AccountNode:
-			if pos == len(path) {
-				return nil
-			}
 			at, storage = &n.Storage, true
 		default:
 			return nil

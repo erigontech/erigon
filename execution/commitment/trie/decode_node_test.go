@@ -143,6 +143,7 @@ func TestResolve(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, uint64(1), acc.Nonce)
 	require.Equal(t, 2, decoded, "the root and the account's leaf")
+	require.Equal(t, root[:], tr.RootNode.reference())
 	_, ok = tr.Get(concat(keys[0], slot...))
 	require.False(t, ok)
 
