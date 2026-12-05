@@ -1089,7 +1089,11 @@ func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, c
 			continue
 		}
 
+		visibleFilesEnd := ac.d[id].files.EndTxNum()
 		g.Go(func() error {
+			if has, err := d.hasRowsNotInVisibleFiles(workerCtx, db, visibleFilesEnd, txFrom); err != nil || has {
+				return err
+			}
 			var collation Collation
 			if err := db.View(workerCtx, func(tx kv.Tx) (err error) {
 				collation, err = d.collate(workerCtx, step, txFrom, txTo, tx)
@@ -1123,7 +1127,11 @@ func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, c
 			continue
 		}
 
+		visibleFilesEnd := ac.iis[iikey].files.EndTxNum()
 		g.Go(func() error {
+			if has, err := ii.hasRowsNotInVisibleFiles(workerCtx, db, visibleFilesEnd, txFrom); err != nil || has {
+				return err
+			}
 			var collation InvertedIndexCollation
 			err := db.View(workerCtx, func(tx kv.Tx) (err error) {
 				collation, err = ii.collate(workerCtx, step, tx)
@@ -2442,7 +2450,7 @@ func (at *AggregatorRoTx) HistoryCoverageStart(name kv.Domain) uint64 {
 // HistoryRecordedInDB reports whether the DB holds history records of a given
 // domain for any txNum in [fromTxNum, toTxNum); history files are not consulted.
 func (at *AggregatorRoTx) HistoryRecordedInDB(name kv.Domain, fromTxNum, toTxNum uint64, tx kv.Tx) (bool, error) {
-	return at.d[name].ht.iit.HasTxNumsInDB(fromTxNum, toTxNum, tx)
+	return at.d[name].d.HasTxNumsInDB(fromTxNum, toTxNum, tx)
 }
 
 // Returns the first known txNum available in a standalone inverted index (files, then DB)

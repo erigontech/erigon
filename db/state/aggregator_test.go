@@ -41,6 +41,8 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
@@ -977,4 +979,60 @@ func TestAggregatorOpenFolderHidesDataOnlyDomainFile(t *testing.T) {
 	at := agg.BeginFilesRo()
 	defer at.Close()
 	require.Equal(t, "0-1,1-2", at.d[kv.AccountsDomain].files.String(10))
+}
+
+// A list without files may hold rows older than the step being built, e.g. after a partial backfill.
+func TestAggregator_BuildFiles_KeepsOlderRowsVisible(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	const stepSize = uint64(10)
+	db, agg := testDbAndAggregatorv3(t, stepSize)
+	generateStateFiles(t, agg.Dirs(), []testFileRange{{0, 3}})
+	generateCommitmentFile(t, agg.Dirs(), []testFileRange{{0, 3}})
+	require.NoError(t, agg.OpenFolder(db))
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		at := agg.BeginFilesRo()
+		defer at.Close()
+		for domain, txNums := range map[kv.Domain][]uint64{
+			kv.AccountsDomain: {3 * stepSize, 4 * stepSize},
+			kv.ReceiptDomain:  {1},
+		} {
+			w := at.d[domain].NewWriter(db)
+			defer w.Close()
+			for _, txNum := range txNums {
+				if err := w.PutWithPrev([]byte{byte(txNum)}, []byte{7}, txNum, nil); err != nil {
+					return err
+				}
+			}
+			if err := w.Flush(t.Context(), tx); err != nil {
+				return err
+			}
+		}
+		w := at.searchII(kv.LogAddrIdx).NewWriter(db)
+		defer w.close()
+		if err := w.Add([]byte{1}, 1); err != nil {
+			return err
+		}
+		return w.Flush(t.Context(), tx)
+	}))
+
+	require.NoError(t, agg.BuildFiles(db, 4*stepSize, collateAll))
+
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		at := agg.BeginFilesRo()
+		defer at.Close()
+		require.Equal(t, 4*stepSize, at.d[kv.AccountsDomain].files.EndTxNum(), "other lists keep building")
+
+		v, _, ok, err := at.d[kv.ReceiptDomain].GetLatest([]byte{1}, tx)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, []byte{7}, v)
+
+		it, err := at.IndexRange(kv.LogAddrIdx, []byte{1}, -1, -1, order.Asc, -1, tx)
+		require.NoError(t, err)
+		txNums, err := stream.ToArray(it)
+		require.NoError(t, err)
+		require.Equal(t, []uint64{1}, txNums)
+		return nil
+	}))
 }
