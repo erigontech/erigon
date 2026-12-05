@@ -153,9 +153,6 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 			}
 			return nil, err
 		}
-		if len(stateToAdvance.GetActiveValidatorsIndices(epoch)) == 0 {
-			return nil, proposerDutiesUnavailable(epoch, stateEpoch)
-		}
 		if err := fillProposerDutiesFromState(duties, stateToAdvance, epoch, expectedSlot); err != nil {
 			return nil, err
 		}
@@ -215,16 +212,13 @@ func (a *ApiHandler) copyHeadStateForDuties(s *state.CachingBeaconState) (*state
 }
 
 func fillProposerDutiesFromState(duties []proposerDuties, s *state.CachingBeaconState, epoch, expectedSlot uint64) error {
+	if len(s.GetActiveValidatorsIndices(epoch)) == 0 {
+		return proposerDutiesUnavailable(epoch, state.Epoch(s))
+	}
 	if s.Version() >= clparams.FuluVersion {
-		proposer, ok := s.ProposerIndexFromLookahead(expectedSlot)
+		_, ok := s.ProposerIndexFromLookahead(expectedSlot)
 		if !ok {
 			return fmt.Errorf("proposer lookahead does not cover epoch %d", epoch)
-		}
-		// An empty active set can leave validator zero in Fulu's lookahead.
-		if s.Version() == clparams.FuluVersion &&
-			(proposer >= uint64(s.ValidatorLength()) || !s.ValidatorSet().Get(int(proposer)).Active(epoch)) &&
-			len(s.GetActiveValidatorsIndices(epoch)) == 0 {
-			return proposerDutiesUnavailable(epoch, state.Epoch(s))
 		}
 		return fillProposerDuties(duties, s.BeaconState, expectedSlot, func(i int) uint64 {
 			proposerIndex, _ := s.ProposerIndexFromLookahead(expectedSlot + uint64(i))

@@ -1035,10 +1035,8 @@ func TestGetDutiesProposerFutureEpochBounds(t *testing.T) {
 				fcu.HighestSeenVal = postState.Slot()
 				fcu.StallObservedVal = true
 			}
-			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/validator/duties/proposer/"+strconv.FormatUint(tc.epoch, 10), http.NoBody)
-			recorder := httptest.NewRecorder()
-			handler.mux.ServeHTTP(recorder, request)
-			require.Equal(t, tc.code, recorder.Code, recorder.Body.String())
+			code, body := getProposerDutiesStatus(t, handler, "/eth/v1/validator/duties/proposer/"+strconv.FormatUint(tc.epoch, 10))
+			require.Equal(t, tc.code, code, body)
 		})
 	}
 }
