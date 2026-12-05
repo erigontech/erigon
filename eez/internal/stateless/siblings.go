@@ -92,7 +92,8 @@ func siblingHashes(block *types.Block, res *Result, prefixes []int) ([]common.Ha
 			h.GasUsed = res.Receipts[n-1].CumulativeGasUsed
 		}
 		h.Root = res.PrefixRoots[i]
-		out[i] = h.CalcHash()
+		// Hash would keep its first result.
+		out[i] = types.RlpHash(h)
 	}
 	return out, nil
 }
