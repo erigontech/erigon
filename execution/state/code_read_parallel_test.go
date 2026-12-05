@@ -167,10 +167,14 @@ func TestPriorTxCodeWriteHashSurvivesReadSetHit(t *testing.T) {
 type segmentCodeReader struct {
 	codeReader
 	segmentReads, fullReads int
+	fullRead                func(accounts.Address) ([]byte, error)
 }
 
 func (r *segmentCodeReader) ReadAccountCode(addr accounts.Address) ([]byte, error) {
 	r.fullReads++
+	if r.fullRead != nil {
+		return r.fullRead(addr)
+	}
 	return r.codeReader.ReadAccountCode(addr)
 }
 
@@ -301,18 +305,58 @@ func TestCodeSegment_LaterReadSeesFullCode(t *testing.T) {
 
 func TestCodeSegment_LowerTxCodeWriteInvalidatesTheRead(t *testing.T) {
 	vm := NewVersionMap(nil)
-	ibs, _, addr, _ := newSegmentRead(t, vm)
+	ibs, reader, addr, _ := newSegmentRead(t, vm)
+	t.Cleanup(ibs.Close)
 	_, err := segmentOf(ibs, addr, 5)
 	require.NoError(t, err)
 
 	ws := &WriteSet{}
 	lowerCode := accounts.NewCode([]byte{0x60, 0x00})
 	ws.SetCode(addr, &VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr, Path: CodePath, Version: Version{TxIndex: 1}, valStatus: ValueChanged}, Val: lowerCode})
-	vm.FlushWrites(ws, true)
+	reader.fullRead = func(addr accounts.Address) ([]byte, error) {
+		vm.FlushWrites(ws, true)
+		reader.account.CodeHash, reader.code = lowerCode.Hash, lowerCode.Bytes
+		return reader.codeReader.ReadAccountCode(addr)
+	}
 
+	got, err := ibs.ResolveCode(addr, false)
+	require.NoError(t, err)
+	require.Equal(t, lowerCode, got)
 	io := NewVersionedIO(6)
 	io.RecordReads(Version{TxIndex: 5}, ibs.Reads())
 	require.Equal(t, VersionInvalid, vm.ValidateVersion(5, io, validateEqualVersion, false, ""))
+
+	retry := NewWithVersionMap(reader, vm)
+	t.Cleanup(retry.Close)
+	retry.SetTxContext(100, 5)
+	retry.SetVersion(1)
+	got, err = retry.ResolveCode(addr, false)
+	require.NoError(t, err)
+	require.Equal(t, lowerCode, got)
+	require.Equal(t, VersionValid, vm.ValidateReadSet(5, retry.Reads(), validateEqualVersion, false, ""))
+}
+
+func TestCodeSegment_FullReadKeepsTheHashOfTheFetchedBytes(t *testing.T) {
+	ibs, reader, addr, firstBytes := newSegmentRead(t, NewVersionMap(nil))
+	t.Cleanup(ibs.Close)
+	_, err := segmentOf(ibs, addr, 1)
+	require.NoError(t, err)
+
+	firstHash := reader.account.CodeHash
+	second := accounts.NewCode([]byte{4, 5, 6})
+	reader.code, reader.account.CodeHash = second.Bytes, second.Hash
+	// The next account lookup sees the original version again.
+	reader.fullRead = func(addr accounts.Address) ([]byte, error) {
+		code, err := reader.codeReader.ReadAccountCode(addr)
+		reader.code, reader.account.CodeHash = firstBytes, firstHash
+		return code, err
+	}
+	for range 2 {
+		got, err := ibs.ResolveCode(addr, false)
+		require.NoError(t, err)
+		require.Equal(t, second, got)
+	}
+	require.Equal(t, 1, reader.fullReads)
 }
 
 func TestCodeSegment_LowerTxSelfDestructInvalidatesTheRead(t *testing.T) {

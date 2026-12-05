@@ -58,6 +58,7 @@ import (
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -95,6 +96,7 @@ type resumeBALFixture struct {
 	genesis *types.Block
 	block   *types.Block
 	senders []common.Address
+	hooks   *tracing.Hooks
 	// wipeHistory drops the account, storage and code history after seeding.
 	wipeHistory bool
 	// fromStateFiles moves the seeded state into the files of the first step and
@@ -156,7 +158,9 @@ func buildResumeFixture(t *testing.T, config *chain.Config, alloc types.GenesisA
 		require.NoError(t, err)
 		fx.senders[i] = senderIsCoinbaseKey.rawAddress
 	}
-	fx.block = fx.assembleBlock(t, txs, common.HexToAddress("0xc01b"))
+	fx.block, _ = fx.assembleBlock(t, txs, common.HexToAddress("0xc01b"), *config.AmsterdamTime)
+	require.True(t, config.IsAmsterdam(fx.block.Time()))
+	require.NotEmpty(t, fx.block.BlockAccessList())
 	return fx
 }
 
@@ -288,8 +292,8 @@ func (fx *resumeBALFixture) seed(t *testing.T, db kv.TemporalRwDB, point resumeP
 }
 
 // assembleBlock builds block 1 with the production block assembler, so the
-// header carries the real state root, receipts and block access list hash.
-func (fx *resumeBALFixture) assembleBlock(t *testing.T, txs types.Transactions, coinbase common.Address) *types.Block {
+// header carries the real state and receipt roots and any block access list hash.
+func (fx *resumeBALFixture) assembleBlock(t *testing.T, txs types.Transactions, coinbase common.Address, timestamp uint64) (*types.Block, types.Receipts) {
 	t.Helper()
 	ctx := context.Background()
 	logger := log.New()
@@ -306,14 +310,16 @@ func (fx *resumeBALFixture) assembleBlock(t *testing.T, txs types.Transactions, 
 	header.Root = parent.Root
 	header.Number = *uint256.NewInt(1)
 	header.GasLimit = parent.GasLimit
-	header.Time = *fx.config.AmsterdamTime
+	header.Time = timestamp
 	header.BaseFee = misc.CalcBaseFee(fx.config, parent)
 	excessBlobGas := misc.CalcExcessBlobGas(fx.config, parent, header.Time)
 	header.ExcessBlobGas = &excessBlobGas
 	header.BlobGasUsed = new(uint64)
 	header.ParentBeaconBlockRoot = &common.Hash{}
-	slot := header.Number.Uint64()
-	header.SlotNumber = &slot
+	if fx.config.IsAmsterdam(timestamp) {
+		slot := header.Number.Uint64()
+		header.SlotNumber = &slot
+	}
 
 	tx, err := db.BeginTemporalRo(ctx)
 	require.NoError(t, err)
@@ -336,7 +342,6 @@ func (fx *resumeBALFixture) assembleBlock(t *testing.T, txs types.Transactions, 
 		Receipts:    types.Receipts{},
 		Withdrawals: []*types.Withdrawal{},
 	})
-	require.True(t, ba.HasBAL())
 	require.NoError(t, ba.Initialize(ibs, tx, logger))
 	_, _, err = ba.AddTransactions(ctx, nil, txs, accounts.InternAddress(coinbase), &vm.Config{}, ibs, nil, "resume-bal", logger)
 	require.NoError(t, err)
@@ -357,9 +362,7 @@ func (fx *resumeBALFixture) assembleBlock(t *testing.T, txs types.Transactions, 
 	finalHeader.Root = common.BytesToHash(root)
 	block := types.NewBlockForAsembling(finalHeader, ba.Txns, ba.Uncles, ba.Receipts, ba.Withdrawals, types.NewBlockAccessListSidecar(ba.BlockAccessList))
 	block.SendersToTxs(fx.senders)
-	require.True(t, fx.config.IsAmsterdam(block.Time()))
-	require.NotEmpty(t, block.BlockAccessList())
-	return block
+	return block, ba.Receipts
 }
 
 // withAccessList commits block 1 to bal: transactions and state root stay
@@ -487,7 +490,7 @@ func (fx *resumeBALFixture) exec(t *testing.T, block *types.Block, point resumeP
 
 	syncCfg := ethconfig.Defaults.Sync
 	syncCfg.ExecWorkerCount = 2
-	cfg := StageExecuteBlocksCfg(db, prune.DefaultMode, 512*datasize.MB, fx.config, fx.engine, &vm.Config{}, nil, false, false, dirs, blockReader, nil, syncCfg, false, nil)
+	cfg := StageExecuteBlocksCfg(db, prune.DefaultMode, 512*datasize.MB, fx.config, fx.engine, &vm.Config{Tracer: fx.hooks}, nil, false, false, dirs, blockReader, nil, syncCfg, false, nil)
 
 	rwTx, err := db.BeginTemporalRw(ctx)
 	require.NoError(t, err)
