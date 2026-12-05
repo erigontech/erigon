@@ -427,8 +427,11 @@ Behaviour changes follow TDD (see `CLAUDE.md`).
   integration, KeyIndex persistence for `.ef` absence proofs.
 - **Cocoon alignment** belongs to the cocoon track: identity moves from the v1 infohash to the
   root in the content store, registries, claim URIs and UCAN policies; the content store builds
-  v2 torrents; fetches check the root. The §8.6 table is the input. Doing it before cocoon's
-  first release avoids an on-chain migration of `bytes20` registry values.
+  v2 torrents; fetches check the root. The §8.6 table and Appendix A are the input.
+  **Sequencing:** the Erigon DA layer is expected to release before any non-POC cocoon, so cocoon
+  adopts the released format rather than shaping it. Two consequences: Erigon's release must not
+  bake in snapshot-only assumptions (§8.5), and cocoon should move to root identity before its
+  first release, which avoids an on-chain migration of `bytes20` registry values.
 
 ## Gated steps — change soaked behaviour
 
@@ -462,3 +465,46 @@ not change, because identity is already the root.
 If N6 passes: producers generate the proof, carriers and sparse consumers verify it, and voters
 stop vouching for `parity_root`.
 **Exit:** a sparse consumer accepts parity with no trust in the quorum.
+
+---
+
+# Appendix A — Cocoon BitTorrent survey (2026-12-05)
+
+Survey of `/erigon/cocoon` on branch `dark-pools-spec`; references are into that repo. Kept as
+input for the cocoon alignment track. Only `internal/content` is code; the rest are designs.
+
+| Component (key files) | Distributes | Identity | Construction | Partial reads / encryption |
+|---|---|---|---|---|
+| content store (`pocs/services/internal/content/{torrent,bencode,cid,store,component}.go`) | UCAN envelopes, a few KB to tens of KB (`torrent.go:8-10`) | v1 infohash: disk key and on-chain inscription value (`store.go:6-8, 66-70`); also CIDv1 0x1e (btv1-ih) + sha1; content CID = CIDv1 raw + sha2-256, bridged in `cidnames.jsonl` | own bencode; v1, single file, fixed 16 KiB pieces, name `envelope.bin` | whole object; `GetByInfohash` does not re-check bytes (`store.go:229`) |
+| torrent-ccip (`pocs/torrent-ccip/{README.md,docs/design.md,docs/encryption.md}`, `docs/site/platform/components/data-storage.md`) | arbitrary data, up to 2 GB `.seg` (`design.md:132`), `registry.toml`, encrypted envelopes | `bytes20` v1 infohash; contract maps `keccak(name)` → infohash (`design.md:403,431`); inscriptions `data:application/x-torrent,…` (`:1334`); ACL by `keccak(infohash)` (`encryption.md:311`) | Erigon downloader; v1 per ENR (`design.md:1072`); piece length unspecified | encrypt-then-torrent: AES-GCM ciphertext in a DAG-CBOR UCAN container (`encryption.md:106-140`) |
+| webf / web-hosting (`pocs/webf/docs/*`, `docs/site/platform/components/web-hosting.md`) | site zips (1 GB cache default), `webf-manifest.toml`, encrypted TLS certs | name → infohash + version in `WebRegistry` (`design.md:89-124`); ENR carries the manifest infohash (`deployment.md:162`) | via torrent-ccip | whole zip; certs encrypted |
+| sparse-snapshots / partial-state (`docs/site/integration/pocs/sparse-snapshots.md`, `pocs/partial-state/docs/*`) | Erigon `.kv`/`.seg` | snapshot torrents via `chain.toml` | anacrolix reader; "256KB pieces" | range reads by piece; BAL-driven prefetch (`geth-mapping.md:104`) |
+| proof-pipeline (`pocs/proof-pipeline/docs/design.md`) | proof segments | snapshot naming + `chain.toml` | existing snapshot torrents (`:182, :294`); gossip for live proofs | — |
+| identity (`pocs/identity/docs/*`, `docs/site/platform/components/identity.md`) | encrypted claim evidence | `uri = torrent:<infohash>` (`design.md:155-161`); `data = keccak(salt‖plaintext)` | via torrent-ccip | encrypted |
+| tokens (`pocs/tokens/docs/{design,distribution}.md`) | fund documents, NAV documents, DVP messages | infohash + `docId`; `dataHash = keccak256(document)` (`design.md:550`) | via torrent-ccip | encrypted |
+| auth (`pocs/auth/docs/design.md`, `docs/site/platform/components/authorization.md`) | UCANs and delegation chains | "CID" resolved via BitTorrent (`authorization.md:134`) | via torrent-ccip | — |
+| claimapp (`pocs/services/internal/claimapp/evidence.go:9`) | evidence references | opaque hash string, folded with keccak | — | — |
+| kms-plan (`pocs/services/docs/kms-plan.md:134,421`) | planned CRDT ciphertext checkpoints | infohash/CID via `internal/content` | as content store | encrypted |
+
+Further findings:
+
+- **Mutable names.** `bulkRegister` overwrites without checking `active` and remove + register
+  re-points a name (torrent-ccip `design.md:593-611`); `registry.toml` and `webf-manifest.toml`
+  are rebuilt under a fixed name with a new infohash (`design.md:1095`, webf `deployment.md:212`).
+- **Recipient changes re-publish.** Adding a recipient yields a new infohash
+  (`encryption.md:901-908, 1204-1205`; identity `workflows.md:643`), which contradicts identity
+  `design.md:93` ("no on-chain tx").
+- **Circular reference.** A delegation inside an envelope would have to name the infohash of the
+  envelope that contains it; the pseudocode uses `name` instead (`encryption.md:468`).
+- **Security claims rest on SHA-1 per piece** (torrent-ccip `design.md:869-871`), and the
+  inscription validator skips the data-to-infohash check (`design.md:1431-1435`).
+- **Empty payload.** `torrent.go:74-78` emits a piece for an empty payload; BEP 52 gives empty
+  files no `pieces root`.
+- **Inconsistent in cocoon's own docs:** sparse-snapshots states 256 KB pieces (`:14, :51`) but a
+  2 MiB read-ahead described as "1 piece ahead" (`:61`); auth's "token CID" is
+  `keccak256(token)` (`auth design.md:587`), not a CID.
+- **ENR keys** `ccip-registry` and `webf` carry v1 infohashes.
+- No multi-file torrents or BEP 47 pad files anywhere; webf zips pack many objects inside one
+  single-file torrent, and inscriptions attach several infohashes per transaction
+  (`design.md:1346-1348`).
+
