@@ -521,7 +521,7 @@ func TestInvIndexScanPruneKeys(t *testing.T) {
 	require.NoError(t, tx.Commit())
 	tx = mdbxtest.BeginRw(t, db)
 
-	stat := scanPrune(t.Context())
+	stat := scanPrune(&cancelledAfter{t.Context(), 10}) // too few chunks to walk through the gap
 	require.Equal(t, prune.Done, stat.Progress)
 	require.EqualValues(t, 3*(last-2+8-pruneKeysChunk), stat.PruneCountTx)
 	require.Equal(t, []uint64{0, 1, far + 8, far + 9}, left())

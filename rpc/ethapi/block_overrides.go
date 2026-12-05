@@ -17,6 +17,7 @@
 package ethapi
 
 import (
+	"fmt"
 	"maps"
 
 	"github.com/holiman/uint256"
@@ -65,6 +66,9 @@ func (overrides *BlockOverrides) Override(context *evmtypes.BlockContext) error 
 	}
 	if overrides.BlockHash != nil {
 		return &rpc.InvalidParamsError{Message: `block override "blockHash" is not supported for this RPC method`}
+	}
+	if overrides.Number != nil && !(*uint256.Int)(overrides.Number).IsUint64() {
+		return &rpc.InvalidParamsError{Message: fmt.Sprintf(`block override "number" does not fit in 64 bits: %s`, (*uint256.Int)(overrides.Number).Dec())}
 	}
 	if overrides.Number != nil {
 		context.BlockNumber = overrides.Number.Uint64()

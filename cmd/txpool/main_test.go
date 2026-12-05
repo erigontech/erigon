@@ -71,6 +71,7 @@ func TestTxpoolAPIVersions(t *testing.T) {
 		wantErr   string
 	}{
 		{name: "legacy backend", version: &typesproto.VersionReply{Major: 4, Minor: 2}, wantErr: "incompatible ETHBACKEND versions"},
+		{name: "backend without signer metadata", version: &typesproto.VersionReply{Major: 5, Minor: 0, Patch: 1}, wantErr: "incompatible ETHBACKEND versions"},
 		{name: "matching version", version: current, wantErr: "label: txpool"},
 		{name: "patch difference", version: &typesproto.VersionReply{Major: current.Major, Minor: current.Minor, Patch: current.Patch + 1}, wantErr: "label: txpool"},
 		{name: "version RPC failure", err: status.Error(codes.Unavailable, "backend unavailable"), wantErr: "could not get ETHBACKEND version"},
