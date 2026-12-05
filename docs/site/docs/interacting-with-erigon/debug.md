@@ -23,7 +23,7 @@ The `debug` namespace is intended for debugging and development purposes, not fo
 
 #### Performance Considerations
 
-* Tracing methods (`debug_traceBlockByHash`, `debug_traceBlockByNumber`, `debug_traceTransaction`, `debug_traceCall`, `debug_traceCallMany`) support streaming for large results to reduce memory usage
+* Tracing methods (`debug_traceBlock`, `debug_traceBlockByHash`, `debug_traceBlockByNumber`, `debug_traceTransaction`, `debug_traceCall`, `debug_traceCallMany`) support streaming for large results to reduce memory usage
 * The `AccountRangeMaxResults` constant limits account range queries to 8192 results, or 256 when storage is included;
 * Memory and garbage collection (GC) control methods allow fine-tuning of node performance.
 * Some methods like `debug_accountRange` have compatibility layers for both Geth and legacy Erigon parameter formats `debug_api`
@@ -308,6 +308,31 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_storageRangeAt","params":["0xd3
 | Type   | Description                                         |
 | ------ | --------------------------------------------------- |
 | Object | StorageRangeResult with key/value pairs and nextKey |
+
+### debug\_traceBlock
+
+Returns Geth style transaction traces for an RLP-encoded block, which the node does not need to know. The block is traced on the state at the end of its parent, which must be a canonical, executed block whose state history is kept. Of the header, only the number (the parent's plus one), the gas limit (which must follow the parent's as in a valid block) and the blob gas price are checked, and each transaction's gas may not exceed that gas limit. The block's system calls run before its transactions, and a transaction that cannot run gets an error in its own entry. The transactions together are not bounded by the gas limit: the whole request ends at the server's EVM timeout (`--rpc.evmtimeout`), which also bounds the size of the answer.
+
+#### Parameters
+
+| Parameter | Type              | Description                 |
+| --------- | ----------------- | --------------------------- |
+| block     | DATA              | RLP-encoded block           |
+| config    | Object (optional) | Trace configuration options |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_traceBlock","params":["0xf9...",{}],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+
+
+#### Returns
+
+| Type  | Description                        |
+| ----- | ---------------------------------- |
+| Array | Array of transaction trace objects |
 
 ### debug\_traceBlockByHash
 

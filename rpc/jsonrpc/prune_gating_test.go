@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
@@ -312,6 +313,24 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	{"debug_traceBlockByHash", gatedByBlockHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return streamedResult(func(stream *jsonstream.Stream) error {
 			return apis.debug.TraceBlockByHash(ctx, ref.hash, &tracersConfig.TraceConfig{}, stream)
+		})
+	}},
+	// A supplied block is traced on its parent's end state, which only the state history keeps.
+	{"debug_traceBlock", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
+		rawParent, err := apis.debug.GetRawHeader(ctx, rpc.BlockNumberOrHashWithHash(ref.hash, true))
+		if err != nil {
+			return nil, err
+		}
+		var parent types.Header
+		if err := rlp.DecodeBytes(rawParent, &parent); err != nil {
+			return nil, err
+		}
+		raw, err := rlp.EncodeToBytes(types.NewBlockWithHeader(&types.Header{ParentHash: ref.hash, Number: *uint256.NewInt(ref.num + 1), Difficulty: *uint256.NewInt(1), GasLimit: parent.GasLimit}, nil))
+		if err != nil {
+			return nil, err
+		}
+		return streamedResult(func(stream *jsonstream.Stream) error {
+			return apis.debug.TraceBlock(ctx, raw, &tracersConfig.TraceConfig{}, stream)
 		})
 	}},
 	{"debug_traceTransaction", gatedByBlockHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {

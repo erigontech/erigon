@@ -528,7 +528,7 @@ func TestSimulateV1SystemCallSelfDestructKeepsBalanceWithoutCalls(t *testing.T) 
 	require.Equal(t, hexutil.Encode(common.LeftPadBytes(want.Bytes(), 32)), result[1].Calls[0].ReturnData)
 }
 
-func systemContractsGenesis(t *testing.T, cfg *chain.Config) (*execmoduletester.ExecModuleTester, *ecdsa.PrivateKey, common.Address) {
+func systemContractsGenesis(t testing.TB, cfg *chain.Config) (*execmoduletester.ExecModuleTester, *ecdsa.PrivateKey, common.Address) {
 	t.Helper()
 	code := func(s string) []byte {
 		b, err := hexutil.Decode(s)
