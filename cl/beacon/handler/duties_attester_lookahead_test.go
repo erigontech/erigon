@@ -270,7 +270,6 @@ func TestGetAttesterDutiesUnknownValidatorUsesStallGate(t *testing.T) {
 
 	recorder := request()
 	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
-
 }
 
 func TestGetAttesterDutiesStallDoesNotDeadlockWithHeadPublication(t *testing.T) {
