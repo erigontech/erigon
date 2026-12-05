@@ -1343,9 +1343,7 @@ func (ii *InvertedIndex) HasTxNumsInDB(fromTxNum, toTxNum uint64, tx kv.Tx) (boo
 	return binary.BigEndian.Uint64(k) < toTxNum, nil
 }
 
-// Example: no visible files, the DB has a row at txNum 5, and we want to build file 100-200.
-// Row 5 is not in that file. But reads see that files end at 200, 5 < 200, and ignore row 5 in the DB.
-// So don't build the file.
+// Reads ignore DB rows before files.EndTxNum(), see getLatestFromDb.
 func (ii *InvertedIndex) hasRowsNotInVisibleFiles(ctx context.Context, db kv.RoDB, visibleFilesEnd, buildFrom uint64) (has bool, err error) {
 	err = db.View(ctx, func(tx kv.Tx) (err error) {
 		has, err = ii.HasTxNumsInDB(visibleFilesEnd, buildFrom, tx)
