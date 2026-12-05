@@ -113,8 +113,10 @@ different objects (see `docs/domain-epoch-unwind.md`).
 several:
 
 - one single-file torrent per data file (no BEP 47 pad files are needed);
-- `name` = the file name, `piece length` = **8 MiB** (expected; today's constant is 2 MiB), no
-  extra info keys;
+- `name` = the file name, no extra info keys;
+- `piece length` = **8 MiB** for snapshot files (expected; today's constant is 2 MiB). Other
+  object classes may use other powers of two ≥ 16 KiB (§8.5), so the piece length is recorded in
+  the entry, not assumed;
 - hybrid era: `meta version = 2`, `file tree`, plus the v1 `length` and `pieces`.
 
 **Hybrid era.** The info dict contains the v1 `pieces` (SHA-1 per piece), which cannot be
@@ -143,6 +145,7 @@ Every file entry (domain, block, caplin, accessor) carries:
 |---|---|---|
 | `name` | file name (rules: `20261201-snapshot-name-rules.md`) | yes |
 | `size` | length in bytes | yes |
+| `piece_length` | torrent piece length (power of two ≥ 16 KiB) | yes |
 | `root` | §4 content root | yes |
 | `hash`, `hash_v2` | locators (§5) | no |
 | `proof_root`, `at_block`, `at_tx_num`, … | chain anchor (§7) | yes |
@@ -202,8 +205,8 @@ A stripe is recoverable while any `k` of its `k + m` pieces exist. Sampling ther
 detect it with probability `1 − 2^-s`.
 
 **Sampling is at the chunk level.** A sample is one 16 KiB chunk (a v2 leaf block) of a randomly
-chosen piece, verified against the data or parity root, never a whole 8 MiB piece. Its proof is
-the chunk's path inside the piece (9 hashes for 8 MiB = 2^9 chunks) plus the piece's path to the
+chosen piece, verified against the data or parity root, never a whole piece. Its proof is
+the chunk's path inside the piece (9 hashes for an 8 MiB piece = 2^9 chunks) plus the piece's path to the
 root (from the piece layer), about 1 KiB in all for a 4 GiB file. Both come from BEP 52 hash
 requests or the piece layer, so chunk-level sampling needs v2 torrents. The choice of samples
 stays local to the sampler.
@@ -228,6 +231,27 @@ Without it, sampling is only meaningful if the parity root is trusted. The proof
   before any implementation (Part B, N6).
 - **Interim:** until the proof exists, `parity_root` rests on the same trust as the rest of the
   entry: voters hold the full file, recompute parity and vote on it.
+
+### 8.5 Beyond snapshots
+
+The layer is written for snapshot files but must extend to other data, first cocoon's auxiliary
+data, which will likely use different piece sizes. What makes that cheap:
+
+- **The root does not depend on the piece size.** It is a tree over 16 KiB chunks (§4), so an
+  object keeps its identity whatever piece length it is distributed with.
+- **The chunk is fixed, the piece is not.** Sampling and its proofs work on 16 KiB chunks for any
+  object; only the proof length changes (`log2(piece_length / 16 KiB)` hashes inside the piece).
+- **Coding parameters are per object.** A shard is one piece of that object, and `piece_length`,
+  `k`, `m` and the field are recorded in its entry and `da` block, never assumed from the class.
+  The `.parity` file uses its data's piece length.
+
+So nothing in §4–§8 may assume 8 MiB or snapshot names; snapshot-specific parts are the piece
+length chosen for them and the chain anchors (§7). What stays open for other data:
+
+- the anchor that says it is the *right* data (cocoon defines it; §7 covers only snapshots);
+- objects smaller than one stripe (`k` pieces), and objects smaller than one chunk, where
+  erasure coding gives little: replication, or packing several objects, which conflicts with
+  one torrent per object.
 
 ## 9. Verification per role
 
@@ -272,6 +296,7 @@ ranges that are checked against the piece layer of the same root.
    size, is unverified. Sampling depends on it.
 7. Whether `preverified.toml` carries the v2 infohash, which would make the pinned genesis
    independent of SHA-1 (G2).
+8. Extension to cocoon auxiliary data (§8.5): its anchor, and objects smaller than a stripe.
 
 ---
 
@@ -292,7 +317,7 @@ Behaviour changes follow TDD (see `CLAUDE.md`).
 
 ### N1 — Format room and versioning rule
 
-- Define the optional entry fields now: `root`, `size`, `hash_v2`, the `da` block (§8.1) and the
+- Define the optional entry fields now: `root`, `size`, `piece_length`, `hash_v2`, the `da` block (§8.1) and the
   history anchor fields (§7). `ParseV2` already ignores unknown fields.
 - `meta` and `salt` are `name → infohash` maps today; they become entry lists like the others
   (the one shape change, so it goes first).
@@ -334,8 +359,11 @@ Behaviour changes follow TDD (see `CLAUDE.md`).
 - Producers compute parity; voters recompute it and vote on `parity_root` (interim trust, §8.4).
 - Decide open questions 2 and 3 by measuring serving cost per parity block and degraded-read
   latency at candidate `k`.
+- The codec and the sampler take `piece_length`, `k`, `m` and the field from the entry, with no
+  snapshot-specific constants, so cocoon data can use them unchanged (§8.5).
 - **Tests:** parity is deterministic across producers; a wrong `parity_root` is not ratified;
-  decoding any `k` pieces of a stripe restores the data root.
+  decoding any `k` pieces of a stripe restores the data root; the same holds at two different
+  piece lengths.
 
 ### N5 — Sampling, repair, carriers
 
