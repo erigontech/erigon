@@ -39,6 +39,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
+	"golang.org/x/time/rate"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
@@ -106,6 +107,8 @@ type Aggregator struct {
 	buildingFiles atomic.Bool
 	mergingFiles  atomic.Bool
 
+	deferredDomainWarnings [kv.DomainLen]rate.Sometimes
+
 	ctx       context.Context
 	ctxCancel context.CancelFunc
 
@@ -158,6 +161,9 @@ func newAggregator(ctx context.Context, dirs datadir.Dirs, logger log.Logger) (*
 		workers:            workersCfg{merge: dbg.MergeWorkers, collateAndBuild: dbg.CollateWorkers},
 
 		produce: true,
+	}
+	for id := range a.deferredDomainWarnings {
+		a.deferredDomainWarnings[id].Interval = time.Minute
 	}
 	empty := &aggregatorVisible{}
 	a.visible.Store(empty)
@@ -733,6 +739,11 @@ func (a *Aggregator) WaitForFiles() {
 	}
 }
 
+// JoinFileJobs waits for all submitted builds and their merges, including a merge
+// that has been queued but has yet to start. Use it when the caller controls file
+// job submission and can stop submitting new work until the wait returns.
+func (a *Aggregator) JoinFileJobs() { a.background.Wait() }
+
 // StopMaintenance refuses new background work and waits for the running work,
 // which may still use the database. Files stay open for live readers.
 func (a *Aggregator) StopMaintenance() {
@@ -1048,17 +1059,37 @@ func (sf AggV3StaticFiles) CleanupOnError() {
 
 var errStepNotReady = errors.New("step not ready")
 
-func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, collateToTxNum uint64, filesDone <-chan struct{}) error {
+// The collation limit includes its last transaction. The build range ends before toStep.
+func (a *Aggregator) snapshotBuildEnd(toStep kv.Step, collateToTxNum uint64) kv.Step {
+	endTxNum := collateToTxNum
+	if endTxNum < math.MaxUint64 {
+		endTxNum++
+	}
+	end := kv.Step(endTxNum / a.StepSize())
+	if end < toStep {
+		a.logger.Debug("[snapshots] holding state collation until no unwind can reach the step",
+			"step", end, "collateToTxNum", collateToTxNum, "requestedEndStep", toStep)
+	}
+	return min(toStep, end)
+}
+
+func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step, buildEnd kv.Step, limiter *semaphore.Weighted, filesDone <-chan struct{}) error {
+	ac := a.BeginFilesRo()
+	defer ac.Close()
+	domains, err := ac.prepareBuildStep(ctx, db, step, buildEnd)
+	if err != nil {
+		return err
+	}
+	// Reserve the step first so other snapshot jobs can build while MDBX is busy.
+	if limiter != nil {
+		if err := limiter.Acquire(ctx, 1); err != nil {
+			return err
+		}
+		defer limiter.Release(1)
+	}
 	// Pin worker counts while collation and building read compressor settings.
 	a.LockWorkersEditing()
 	defer a.UnlockWorkersEditing()
-
-	if stepLastTxNum := step.LastTxNum(a.stepSize.Load()); stepLastTxNum > collateToTxNum {
-		a.logger.Debug("[snapshots] holding state collation until no unwind can reach the step",
-			"step", step, "stepLastTxNum", stepLastTxNum, "collateToTxNum", collateToTxNum,
-			"lastStepInDB", lastIdInDB(db, a.d[kv.AccountsDomain]))
-		return errStepNotReady
-	}
 	a.observeMaintenance(ctx, MaintenanceEvent{Point: MaintenanceBuildStarted, FilesDone: filesDone})
 
 	var (
@@ -1072,18 +1103,7 @@ func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, c
 	g, workerCtx := errgroup.WithContext(ctx)
 	g.SetLimit(a.workers.getCollateAndBuild())
 
-	ac := a.BeginFilesRo()
-	defer ac.Close()
-	for id, d := range a.d {
-		if !d.Enabled {
-			continue
-		}
-
-		firstStepNotInFiles := ac.d[id].FirstStepNotInFiles()
-		if step < firstStepNotInFiles {
-			continue
-		}
-
+	for _, d := range domains {
 		g.Go(func() error {
 			var collation Collation
 			if err := db.View(workerCtx, func(tx kv.Tx) (err error) {
@@ -1187,11 +1207,12 @@ func (a *Aggregator) BuildFiles2(ctx context.Context, db kv.RoDB, fromStep, toSt
 	}
 	started := a.background.TryGo(func() {
 		defer a.buildingFiles.Store(false)
+		toStep = a.snapshotBuildEnd(toStep, collateToTxNum)
 		if toStep > fromStep {
 			log.Info("[agg] build", "fromStep", fromStep, "toStep", toStep)
 		}
 		for step := fromStep; step < toStep; step++ { //`step` must be fully-written - means `step+1` records must be visible
-			if err := a.buildFiles(ctx, db, step, collateToTxNum, nil); err != nil {
+			if err := a.buildFiles(ctx, db, step, toStep, nil, nil); err != nil {
 				if errors.Is(err, errStepNotReady) {
 					break
 				}
@@ -1821,6 +1842,8 @@ type aggregatorVisible struct {
 	visibleEnd   uint64                          // every list is cut here; below filesEnd means a gap
 	filesEnd     uint64                          // dirtyFilesEndTxNumMinimax when this generation was built
 
+	unalignedDomain [kv.DomainLen]bool // A build needs the alignment that produced these file ends.
+
 	refcnt  atomic.Int32       // live readers
 	retired retiredFiles       // mappings detached when the next generation was published
 	next    *aggregatorVisible // oldest→newest linked-list link (set under dirtyFilesLock)
@@ -1904,6 +1927,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 	}
 	next.minimaxTxNum = next.stateMinimaxTxNum()
 	next.visibleEnd, next.filesEnd = toTxNum, dirtyEnd
+	next.unalignedDomain = a.unalignedDomain
 
 	if a.visibilityLoweringForbidden.Load() {
 		prev := a.visible.Load()
@@ -2281,21 +2305,10 @@ func (a *Aggregator) buildFilesInBackground(db kv.RoDB, toTxNum uint64, doMerge 
 	}
 
 	step := kv.Step(a.EndTxNumMinimax() / a.StepSize())
+	limiter := a.snapshotBuildSema
 
 	started := a.background.TryGo(func() {
 		defer a.buildingFiles.Store(false)
-
-		if a.snapshotBuildSema != nil {
-			// we are inside own goroutine - it's fine to block here
-			if err := a.snapshotBuildSema.Acquire(a.ctx, 1); err != nil { // TODO: not sure if this ctx is correct
-				if !errors.Is(err, context.Canceled) && !errors.Is(err, common.ErrStopped) {
-					a.logger.Warn("[snapshots] buildFilesInBackground", "err", err)
-				}
-				close(fin)
-				return //nolint
-			}
-			defer a.snapshotBuildSema.Release(1)
-		}
 
 		lastInDB := max(
 			lastIdInDB(db, a.d[kv.AccountsDomain]),
@@ -2373,12 +2386,10 @@ func (a *Aggregator) buildFilesInBackground(db kv.RoDB, toTxNum uint64, doMerge 
 			}
 		}
 
-		// trying to create as much small-step-files as possible:
-		// - to reduce amount of small merges
-		// - to remove old data from db as early as possible
-		// - during files build, may happen commit of new data. on each loop step getting latest id in db
-		for ; step < lastInDB; step++ { //`step` must be fully-written - means `step+1` records must be visible
-			if err := a.buildFiles(a.ctx, db, step, collateToTxNum, fin); err != nil {
+		// Build all eligible steps before merging so the next prune can reclaim their MDBX rows.
+		buildEnd := a.snapshotBuildEnd(lastInDB, collateToTxNum)
+		for ; step < buildEnd; step++ {
+			if err := a.buildFiles(a.ctx, db, step, buildEnd, limiter, fin); err != nil {
 				if errors.Is(err, errStepNotReady) {
 					break
 				}
@@ -2950,6 +2961,18 @@ func (at *AggregatorRoTx) DebugTraceKey(ctx context.Context, domain kv.Domain, k
 }
 
 func (at *AggregatorRoTx) Unwind(ctx context.Context, tx kv.RwTx, txNumUnwindTo uint64, changeset *[kv.DomainLen][]kv.DomainEntryDiff) error {
+	// A receipt step is frozen as soon as the builder reserves it, even before
+	// its file is visible. Check both reservations before unwinding any domain.
+	for _, domain := range []kv.Domain{kv.ReceiptDomain, kv.RCacheDomain} {
+		start, _, err := readSnapshotStart(tx, at.d[domain].d.ValuesTable)
+		if err != nil {
+			return err
+		}
+		if txNumUnwindTo < start.frozenEnd {
+			return fmt.Errorf("cannot unwind to txNum %d: %s snapshot reservation ends at %d", txNumUnwindTo, domain, start.frozenEnd)
+		}
+	}
+
 	logEvery := time.NewTicker(30 * time.Second)
 	defer logEvery.Stop()
 

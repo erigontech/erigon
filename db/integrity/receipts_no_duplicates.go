@@ -46,12 +46,7 @@ func CheckReceiptsNoDups(ctx context.Context, sc SamplerCfg, db kv.TemporalRoDB,
 	return parallelChunkCheck(ctx, sc.NewSampler(), fromBlock, toBlock, db, blockReader, failFast, string(ReceiptsNoDups), receiptsNoDupsRange)
 }
 
-func checkCumGas(ctx context.Context, fromBlock, toBlock uint64, db kv.TemporalRoDB, blockReader dbservices.FullBlockReader, failFast bool, probs *problems) (err error) {
-	tx, err := db.BeginTemporalRo(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+func checkCumGas(ctx context.Context, fromBlock, toBlock uint64, tx kv.TemporalTx, blockReader dbservices.FullBlockReader, failFast bool, probs *problems) (err error) {
 	txNumsReader := blockReader.TxnumReader()
 	fromTxNum, err := txNumsReader.Min(ctx, tx, fromBlock)
 	if err != nil {
@@ -69,12 +64,7 @@ func checkCumGas(ctx context.Context, fromBlock, toBlock uint64, db kv.TemporalR
 	_min = fromTxNum
 	_max, _ = txNumsReader.Max(ctx, tx, fromBlock)
 
-	cumGasTx, err := db.BeginTemporalRo(ctx)
-	if err != nil {
-		return err
-	}
-	defer cumGasTx.Rollback()
-	cumGasIt, err := cumGasTx.Debug().TraceKey(kv.ReceiptDomain, rawtemporaldb.CumulativeGasUsedInBlockKey, fromTxNum, toTxNum)
+	cumGasIt, err := tx.Debug().TraceKey(kv.ReceiptDomain, rawtemporaldb.CumulativeGasUsedInBlockKey, fromTxNum, toTxNum)
 	if err != nil {
 		return err
 	}
@@ -121,12 +111,7 @@ func checkCumGas(ctx context.Context, fromBlock, toBlock uint64, db kv.TemporalR
 	return nil
 }
 
-func checkLogIdx(ctx context.Context, fromBlock, toBlock uint64, db kv.TemporalRoDB, blockReader dbservices.FullBlockReader, failFast bool, probs *problems) (err error) {
-	tx, err := db.BeginTemporalRo(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+func checkLogIdx(ctx context.Context, fromBlock, toBlock uint64, tx kv.TemporalTx, blockReader dbservices.FullBlockReader, failFast bool, probs *problems) (err error) {
 	txNumsReader := blockReader.TxnumReader()
 	fromTxNum, err := txNumsReader.Min(ctx, tx, fromBlock)
 	if err != nil {
@@ -144,13 +129,7 @@ func checkLogIdx(ctx context.Context, fromBlock, toBlock uint64, db kv.TemporalR
 	_min = fromTxNum
 	_max, _ = txNumsReader.Max(ctx, tx, fromBlock)
 
-	logIdxTx, err := db.BeginTemporalRo(ctx)
-	if err != nil {
-		return err
-	}
-	defer logIdxTx.Rollback()
-
-	logIdxAfterTxIt, err := logIdxTx.Debug().TraceKey(kv.ReceiptDomain, rawtemporaldb.LogIndexAfterTxKey, fromTxNum, toTxNum)
+	logIdxAfterTxIt, err := tx.Debug().TraceKey(kv.ReceiptDomain, rawtemporaldb.LogIndexAfterTxKey, fromTxNum, toTxNum)
 	if err != nil {
 		return err
 	}
@@ -196,25 +175,28 @@ func checkLogIdx(ctx context.Context, fromBlock, toBlock uint64, db kv.TemporalR
 	return nil
 }
 
-// ReceiptsNoDupsRange checks one block range on its own. Callers inside a fan-out use
-// receiptsNoDupsRange instead, so that one tally covers every chunk.
-func ReceiptsNoDupsRange(ctx context.Context, fromBlock, toBlock uint64, db kv.TemporalRoDB, blockReader dbservices.FullBlockReader, failFast bool) error {
+// ReceiptsNoDupsRangeTx checks receipts for complete blocks in [fromBlock, toBlock).
+// Pass the write transaction to check freshly flushed receipts before commit.
+func ReceiptsNoDupsRangeTx(ctx context.Context, fromBlock, toBlock uint64, tx kv.TemporalTx, blockReader dbservices.FullBlockReader, failFast bool) error {
 	if toBlock <= fromBlock {
 		return nil
 	}
 	var probs problems
-	err := receiptsNoDupsRange(ctx, fromBlock, toBlock-1, db, blockReader, failFast, &probs)
+	err := checkReceiptRange(ctx, fromBlock, toBlock-1, tx, blockReader, failFast, &probs)
 	return errors.Join(err, probs.verdict(string(ReceiptsNoDups)))
 }
 
-func receiptsNoDupsRange(ctx context.Context, fromBlock, toBlock uint64, db kv.TemporalRoDB, blockReader dbservices.FullBlockReader, failFast bool, probs *problems) (err error) {
-	if err := checkCumGas(ctx, fromBlock, toBlock, db, blockReader, failFast, probs); err != nil {
+func receiptsNoDupsRange(ctx context.Context, fromBlock, toBlock uint64, db kv.TemporalRoDB, blockReader dbservices.FullBlockReader, failFast bool, probs *problems) error {
+	return db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		return checkReceiptRange(ctx, fromBlock, toBlock, tx, blockReader, failFast, probs)
+	})
+}
+
+func checkReceiptRange(ctx context.Context, fromBlock, toBlock uint64, tx kv.TemporalTx, blockReader dbservices.FullBlockReader, failFast bool, probs *problems) error {
+	if err := checkCumGas(ctx, fromBlock, toBlock, tx, blockReader, failFast, probs); err != nil {
 		return err
 	}
-	if err := checkLogIdx(ctx, fromBlock, toBlock, db, blockReader, failFast, probs); err != nil {
-		return err
-	}
-	return nil
+	return checkLogIdx(ctx, fromBlock, toBlock, tx, blockReader, failFast, probs)
 }
 
 func ValidateDomainProgress(ctx context.Context, db kv.TemporalRoDB, domain kv.Domain, txNumsReader rawdbv3.TxNumsReader) (err error) {
