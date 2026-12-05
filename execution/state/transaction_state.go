@@ -456,6 +456,9 @@ func ReleaseExec(ibs *TransactionState) {
 // for every later one.
 const maxPooledEntries = 16 * 1024
 
+// Log memory a call's pooled state may keep: many of them can sit idle at once.
+const maxPooledLogBytes = 2 << 20
+
 // resetForPool clears everything one call left and reports whether ibs is
 // small enough to pool.
 func (ibs *TransactionState) resetForPool(reuseReads bool) bool {
@@ -471,6 +474,9 @@ func (ibs *TransactionState) resetForPool(reuseReads bool) bool {
 	if reuseReads {
 		reads.clearForReuse()
 		ibs.reads = reads
+		if ibs.logs.keptBytes() > maxPooledLogBytes {
+			ibs.logs.release()
+		}
 	}
 	// Reset only bumps the probe epoch; a pooled ibs would collect every
 	// address later calls touch.
