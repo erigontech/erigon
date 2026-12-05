@@ -72,7 +72,7 @@ type PrecompiledContract interface {
 // RunState receives Run's output and remaining gas. This step also runs on cache
 // hits; its result must not be cached because the state can change between calls.
 type StatefulPrecompiledContract interface {
-	RunState(ibs *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error)
+	RunState(ts *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error)
 }
 
 // PrecompiledContracts contains the precompiled contracts supported at the given fork.
@@ -283,10 +283,10 @@ func ActivePrecompiles(rules *chain.Rules) []accounts.Address {
 }
 
 // RunPrecompiledContract charges the input-dependent gas, runs the precompile,
-// then performs its optional state-dependent step. That step requires a non-nil ibs.
+// then performs its optional state-dependent step. That step requires a non-nil ts.
 // It returns the output, remaining gas, and any error. Paid charges are deducted
 // even on error; the caller burns any remaining execution gas on exceptional halt.
-func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, ibs *state.TransactionState, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
+func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, ts *state.TransactionState, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	gasCost := p.RequiredGas(input)
 	if suppliedGas.Execution < gasCost {
 		return nil, suppliedGas, ErrOutOfGas
@@ -302,7 +302,7 @@ func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdg
 		return output, remaining, err
 	}
 	if stateful, ok := p.(StatefulPrecompiledContract); ok {
-		return stateful.RunState(ibs, output, remaining, tracer)
+		return stateful.RunState(ts, output, remaining, tracer)
 	}
 	return output, remaining, nil
 }
@@ -353,18 +353,18 @@ type ecrecoverAccountCode struct {
 	ecrecover
 }
 
-func (*ecrecoverAccountCode) RunState(ibs *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
+func (*ecrecoverAccountCode) RunState(ts *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	if len(output) == 0 {
 		return nil, gas, nil
 	}
 	signer := accounts.InternAddress(common.BytesToAddress(output))
-	accessGas := codeAccessGas(ibs, signer, tracer)
+	accessGas := codeAccessGas(ts, signer, tracer)
 	remaining, _, ok := useMdGas(gas, accessGas, mdgas.ExecutionGas, tracer, tracing.GasChangeCallPrecompiledContract)
 	if !ok {
 		return nil, gas, ErrOutOfGas
 	}
-	recordCodeAccess(ibs, signer, tracer)
-	code, err := ibs.GetCode(signer)
+	recordCodeAccess(ts, signer, tracer)
+	code, err := ts.GetCode(signer)
 	if err != nil {
 		return nil, remaining, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
@@ -374,22 +374,22 @@ func (*ecrecoverAccountCode) RunState(ibs *state.TransactionState, output []byte
 	return output, remaining, nil
 }
 
-func codeAccessGas(ibs *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) uint64 {
+func codeAccessGas(ts *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) uint64 {
 	if tracer != nil && tracer.OnAccountAccess != nil {
 		tracer.OnAccountAccess(address)
 	}
 	gasCost := params.ExtCodeWarmAccessGasEIP8038
-	if !ibs.AddressInAccessList(address) {
+	if !ts.AddressInAccessList(address) {
 		gasCost += params.ColdAccountAccessCostEIP8038 - params.WarmStorageReadCostEIP2929
 	}
 	return gasCost
 }
 
-func recordCodeAccess(ibs *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) {
+func recordCodeAccess(ts *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) {
 	// A frame revert restores the address's previous warmth. The paid read
 	// remains in the block access list.
-	ibs.AddAddressToAccessList(address)
-	ibs.MarkAddressAccess(address, false)
+	ts.AddAddressToAccessList(address)
+	ts.MarkAddressAccess(address, false)
 	if tracer != nil && tracer.OnAccountRead != nil {
 		tracer.OnAccountRead(address)
 	}

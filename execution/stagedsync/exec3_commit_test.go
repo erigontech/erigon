@@ -11,7 +11,7 @@ import (
 func TestCommitFailureMovesOwnershipToExecLoop(t *testing.T) {
 	pe, be := newPoolUnit(t, 1)
 	pe.commits = newCommitQueue(t.Context())
-	result := &exec.TxResult{Task: newPoolUnitTask(be, 0).tv}
+	result := &exec.TxResult{TxTask: newPoolUnitTask(be, 0).tv}
 
 	pe.commit(commitItem{result: result}) // no database: the in-order work panics
 
