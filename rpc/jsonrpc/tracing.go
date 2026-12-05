@@ -161,10 +161,6 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 			state.ReleaseExec(ov)
 			return err
 		}
-		if err := ethapi.FinalizeCallTx(ov, rules); err != nil {
-			state.ReleaseExec(ov)
-			return err
-		}
 		state.ReleaseExec(ov)
 	}
 

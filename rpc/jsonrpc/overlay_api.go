@@ -491,10 +491,6 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 			state.ReleaseExec(ov)
 			return nil, err
 		}
-		if err := ethapi.FinalizeCallTx(ov, rules); err != nil {
-			state.ReleaseExec(ov)
-			return nil, err
-		}
 		state.ReleaseExec(ov)
 	}
 
