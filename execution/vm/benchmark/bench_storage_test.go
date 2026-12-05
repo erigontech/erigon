@@ -35,7 +35,7 @@ func BenchmarkSLOADCold(b *testing.B) {
 			b.ReportAllocs()
 			// Gas: 2100 per cold SLOAD + overhead
 			vmenv := benchConfig(b, uint64(n)*2200+100_000)
-			statedb := vmenv.IntraBlockState()
+			statedb := vmenv.TransactionState()
 			deployContract(b, statedb, addrContract, code)
 			setStorage(b, statedb, addrContract, slots)
 			callComplete(b, vmenv, addrContract, nil)
@@ -63,7 +63,7 @@ func BenchmarkSLOADWarm(b *testing.B) {
 		b.Run(fmt.Sprintf("%dslots", n), func(b *testing.B) {
 			b.ReportAllocs()
 			vmenv := benchConfig(b, 100_000_000)
-			statedb := vmenv.IntraBlockState()
+			statedb := vmenv.TransactionState()
 			deployContract(b, statedb, addrContract, code)
 			setStorage(b, statedb, addrContract, slots)
 			callOOG(b, vmenv, addrContract)
@@ -92,11 +92,11 @@ func BenchmarkSLOADCommitted(b *testing.B) {
 	code := p.Op(vm.STOP).Bytes()
 
 	b.ReportAllocs()
-	vmenv := newCommittedBenchEnv(b, 10_000_000, func(statedb *state.IntraBlockState) {
+	vmenv := newCommittedBenchEnv(b, 10_000_000, func(statedb *state.TransactionState) {
 		deployContract(b, statedb, addrContract, code)
 		setStorage(b, statedb, addrContract, slots)
 	})
-	statedb := vmenv.IntraBlockState()
+	statedb := vmenv.TransactionState()
 	v, err := statedb.GetState(addrContract, accounts.InternKey(uint256.NewInt(1).Bytes32()))
 	require.NoError(b, err)
 	require.EqualValues(b, 0xDEAD, v.Uint64(), "storage must come from the DB")
@@ -125,7 +125,7 @@ func BenchmarkSSTORE(b *testing.B) {
 
 		b.ReportAllocs()
 		vmenv := benchConfig(b, uint64(n)*22_100+100_000)
-		statedb := vmenv.IntraBlockState()
+		statedb := vmenv.TransactionState()
 		deployContract(b, statedb, addrContract, code)
 		callComplete(b, vmenv, addrContract, nil)
 		for b.Loop() {
@@ -147,7 +147,7 @@ func BenchmarkSSTORE(b *testing.B) {
 
 		b.ReportAllocs()
 		vmenv := benchConfig(b, uint64(n)*5200+100_000)
-		statedb := vmenv.IntraBlockState()
+		statedb := vmenv.TransactionState()
 		deployContract(b, statedb, addrContract, code)
 		setStorage(b, statedb, addrContract, slots)
 		callComplete(b, vmenv, addrContract, nil)
@@ -170,7 +170,7 @@ func BenchmarkSSTORE(b *testing.B) {
 
 		b.ReportAllocs()
 		vmenv := benchConfig(b, uint64(n)*5200+100_000)
-		statedb := vmenv.IntraBlockState()
+		statedb := vmenv.TransactionState()
 		deployContract(b, statedb, addrContract, code)
 		setStorage(b, statedb, addrContract, slots)
 		callComplete(b, vmenv, addrContract, nil)
@@ -196,7 +196,7 @@ func BenchmarkTransientStorage(b *testing.B) {
 		b.Run(fmt.Sprintf("%dslots", n), func(b *testing.B) {
 			b.ReportAllocs()
 			vmenv := benchConfig(b, 100_000_000)
-			statedb := vmenv.IntraBlockState()
+			statedb := vmenv.TransactionState()
 			deployContract(b, statedb, addrContract, code)
 			callOOG(b, vmenv, addrContract)
 			for b.Loop() {
@@ -223,7 +223,7 @@ func BenchmarkStorageDiversity(b *testing.B) {
 		b.Run(fmt.Sprintf("%dslots", n), func(b *testing.B) {
 			b.ReportAllocs()
 			vmenv := benchConfig(b, uint64(n)*2200+100_000)
-			statedb := vmenv.IntraBlockState()
+			statedb := vmenv.TransactionState()
 			deployContract(b, statedb, addrContract, code)
 			setStorage(b, statedb, addrContract, slots)
 			callComplete(b, vmenv, addrContract, nil)
@@ -236,7 +236,7 @@ func BenchmarkStorageDiversity(b *testing.B) {
 
 // BenchmarkAddressDiversity measures repeated BALANCE over n distinct warm
 // accounts, the way an airdrop or batch contract walks a holder list. The sweep
-// assumes IntraBlockState interns addresses through a 256-entry direct-mapped table and
+// assumes TransactionState interns addresses through a 256-entry direct-mapped table and
 // covers the miss side the call benchmarks never reach — they touch a handful of
 // addresses and hit every time.
 //
@@ -260,7 +260,7 @@ func BenchmarkAddressDiversity(b *testing.B) {
 		b.Run(fmt.Sprintf("%daccounts", n), func(b *testing.B) {
 			b.ReportAllocs()
 			vmenv := benchConfig(b, 100_000_000)
-			statedb := vmenv.IntraBlockState()
+			statedb := vmenv.TransactionState()
 			deployContract(b, statedb, addrContract, code)
 			for i, a := range addrs {
 				addr := accounts.InternAddress(a)

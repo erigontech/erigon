@@ -27,7 +27,7 @@ import (
 )
 
 // See https://github.com/ethereum/EIPs/blob/master/EIPS/eip-7002.md#system-call
-func DequeueWithdrawalRequests7002(syscall rules.SystemCall, state *state.IntraBlockState, withdrawalRequestAddress accounts.Address) (*types.FlatRequest, error) {
+func DequeueWithdrawalRequests7002(syscall rules.SystemCall, state *state.TransactionState, withdrawalRequestAddress accounts.Address) (*types.FlatRequest, error) {
 	codeSize, err := state.GetCodeSize(withdrawalRequestAddress)
 	if err != nil {
 		return nil, err

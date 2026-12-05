@@ -73,7 +73,7 @@ type rulesEngineWithInitError struct {
 }
 
 func (e rulesEngineWithInitError) Initialize(config *chain.Config, chainReader rules.ChainHeaderReader, header *types.Header,
-	ibs *state.IntraBlockState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
+	ibs *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
 ) error {
 	return e.initializeErr
 }
@@ -85,7 +85,7 @@ type rulesEngineWithFinalizeBalance struct {
 	beneficiary accounts.Address
 }
 
-func (e rulesEngineWithFinalizeBalance) Finalize(_ *chain.Config, _ *types.Header, ibs *state.IntraBlockState,
+func (e rulesEngineWithFinalizeBalance) Finalize(_ *chain.Config, _ *types.Header, ibs *state.TransactionState,
 	_ []*types.Header, _ types.Receipts, _ []*types.Withdrawal, _ rules.ChainReader, _ rules.SystemCall,
 	_ bool, _ log.Logger,
 ) (types.FlatRequests, error) {
@@ -352,7 +352,7 @@ type rulesEngineWithErrors struct {
 	finalizeErr error
 }
 
-func (e rulesEngineWithErrors) Finalize(config *chain.Config, header *types.Header, ibs *state.IntraBlockState,
+func (e rulesEngineWithErrors) Finalize(config *chain.Config, header *types.Header, ibs *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
 	chainReader rules.ChainReader, syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {

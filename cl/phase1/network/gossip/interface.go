@@ -27,6 +27,9 @@ type Gossip interface {
 	// message is still worth publishing; PublishBackground checks it both
 	// at admission and again just before the actual publish.
 	PublishBackground(name string, data []byte, expiry time.Time, logCtx ...any) error
+	// PublishBackgroundToForkDigest is PublishBackground for the topic of
+	// the given fork digest instead of the current one.
+	PublishBackgroundToForkDigest(forkDigest common.Bytes4, name string, data []byte, expiry time.Time, logCtx ...any) error
 	SubscribeWithExpiry(name string, expiry time.Time) error
 	// BanPeer queues a ban of pid without blocking.
 	BanPeer(pid peer.ID)

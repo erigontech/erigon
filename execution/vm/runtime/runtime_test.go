@@ -507,7 +507,7 @@ func TestDelegationDesignatorIsFollowedOnlyFromPrague(t *testing.T) {
 	const gasLimit = uint64(1_000_000)
 	childGas := uint256.NewInt(0x10000)
 
-	newState := func(t *testing.T, callerCode []byte) *state.IntraBlockState {
+	newState := func(t *testing.T, callerCode []byte) *state.TransactionState {
 		statedb := state.New(state.NewNoopReader())
 		t.Cleanup(statedb.Close)
 		require.NoError(t, statedb.SetCode(recipient, types.AddressToDelegation(delegatedTo), tracing.CodeChangeUnspecified))
@@ -989,7 +989,7 @@ func TestGasTracingNoUnderflowOnStateGas(t *testing.T) {
 // runZeroValueSystemCall executes a zero-value system call (caller =
 // SystemAddress) to a trivial contract and returns the state, the call-level
 // BAL and the balance-change tracer events seen on SystemAddress.
-func runZeroValueSystemCall(t *testing.T, aura bool) (*state.IntraBlockState, types.BlockAccessList, int) {
+func runZeroValueSystemCall(t *testing.T, aura bool) (*state.TransactionState, types.BlockAccessList, int) {
 	t.Helper()
 
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
@@ -1229,7 +1229,7 @@ func TestStorageCachesMatchVersionedPath(t *testing.T) {
 	loadTo(p, 1, 160)
 	p.Return(0, 192)
 
-	run := func(statedb *state.IntraBlockState) (uint64, []byte) {
+	run := func(statedb *state.TransactionState) (uint64, []byte) {
 		t.Helper()
 		defer statedb.Close()
 		top := accounts.InternAddress(common.HexToAddress("0x2000"))
@@ -1241,7 +1241,7 @@ func TestStorageCachesMatchVersionedPath(t *testing.T) {
 		require.NoError(t, err)
 		return gasLimit - left.Total(), ret
 	}
-	versioned := func() *state.IntraBlockState {
+	versioned := func() *state.TransactionState {
 		ibs := state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
 		return ibs
 	}
@@ -1251,7 +1251,7 @@ func TestStorageCachesMatchVersionedPath(t *testing.T) {
 	wantGas, want := run(versioned())
 	dbg.TraceTransactionIO = false
 	require.Equal(t, uint64(5), new(uint256.Int).SetBytes(want[96:128]).Uint64(), "a reverted DELEGATECALL wrote the slot")
-	for name, statedb := range map[string]*state.IntraBlockState{"versioned": versioned(), "serial": state.New(state.NewNoopReader())} {
+	for name, statedb := range map[string]*state.TransactionState{"versioned": versioned(), "serial": state.New(state.NewNoopReader())} {
 		gas, got := run(statedb)
 		require.Equal(t, want, got, name)
 		require.Equal(t, wantGas, gas, name)
