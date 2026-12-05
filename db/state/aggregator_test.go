@@ -999,14 +999,16 @@ func TestAggregator_BuildFiles_KeepsOlderRowsVisible(t *testing.T) {
 			kv.AccountsDomain: {3 * stepSize, 4 * stepSize},
 			kv.ReceiptDomain:  {1},
 		} {
-			w := at.d[domain].NewWriter(db)
-			defer w.Close()
-			for _, txNum := range txNums {
-				if err := w.PutWithPrev([]byte{byte(txNum)}, []byte{7}, txNum, nil); err != nil {
-					return err
+			if err := func() error {
+				w := at.d[domain].NewWriter(db)
+				defer w.Close()
+				for _, txNum := range txNums {
+					if err := w.PutWithPrev([]byte{byte(txNum)}, []byte{7}, txNum, nil); err != nil {
+						return err
+					}
 				}
-			}
-			if err := w.Flush(t.Context(), tx); err != nil {
+				return w.Flush(t.Context(), tx)
+			}(); err != nil {
 				return err
 			}
 		}
