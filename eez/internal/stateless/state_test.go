@@ -301,7 +301,7 @@ func TestWitnessLeavesEndAtTheKey(t *testing.T) {
 	require.NoError(t, err)
 	aliceHash := crypto.Keccak256Hash(alice[:])
 	tr := trie.New(common.Hash{})
-	tr.UpdateAccount(aliceHash[:], &accounts.Account{Nonce: 1, Root: crypto.Keccak256Hash(leaf), CodeHash: accounts.EmptyCodeHash})
+	tr.UpdateAccount(aliceHash[:], withRoot(eoa(), crypto.Keccak256Hash(leaf)))
 	nodes, err := tr.RLPEncode()
 	require.NoError(t, err)
 	ws, err := newWitnessState(append(nodes, leaf), nil, tr.Hash(), 0)
