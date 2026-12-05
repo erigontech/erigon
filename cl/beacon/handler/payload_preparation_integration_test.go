@@ -1158,3 +1158,46 @@ func TestPreparationUsesPublishedSelectionWithoutGetHead(t *testing.T) {
 		require.Zero(t, f.store.getHeadCalls)
 	})
 }
+
+func TestPreparationTickBeforeFirstHeadState(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		blocks, anchor, _ := tests.GetCapellaRandom()
+		ctrl := gomock.NewController(t)
+		engine := execution_client.NewMockExecutionEngine(ctrl)
+		engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusValidated, nil).Times(2)
+		store, synced, clock := newPreparationImportStore(t, anchor, engine)
+		config := anchor.BeaconConfig()
+		currentSlot := max(config.CapellaForkEpoch*config.SlotsPerEpoch, blocks[1].Block.Slot) + config.SlotsPerEpoch
+		elapsed := currentSlot*config.SecondsPerSlot + config.SecondsPerSlot/2
+		observed := &observedPreparationStore{ForkChoiceStore: store}
+		handler := &ApiHandler{
+			logger: log.Root(), beaconChainCfg: config, syncedData: synced, forkchoiceStore: observed,
+			ethClock:        eth_clock.NewEthereumClock(uint64(time.Now().Unix())-elapsed, anchor.GenesisValidatorsRoot(), config),
+			validatorParams: validator_params.NewValidatorParams(),
+		}
+		handler.validatorParams.SetFeeRecipient(7, common.Address{1})
+		outcome := payloadPreparationOutcomes.WithLabelValues("not_synced")
+		stale := payloadPreparationOutcomes.WithLabelValues("stale_head")
+		before, staleBefore := outcome.GetValue(), stale.GetValue()
+
+		importBlock := func(block *cltypes.SignedBeaconBlock) {
+			require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
+			require.True(t, synced.Syncing())
+			_, _, selected := synced.SelectedHead()
+			require.False(t, selected)
+		}
+		store.OnTick(uint64(clock.GetSlotTime(blocks[1].Block.Slot).UnixMilli()))
+		importBlock(blocks[0])
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go handler.preparePayloadLoop(ctx)
+		synctest.Wait()
+		importBlock(blocks[1])
+		time.Sleep(time.Duration(config.SecondsPerSlot) * time.Second / 4)
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+
+		require.EqualValues(t, 2, outcome.GetValue()-before, "before first head state: GetHead calls %d, stale_head ticks %.0f", observed.getHeadCalls, stale.GetValue()-staleBefore)
+	})
+}

@@ -1,3 +1,19 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
 package stages
 
 import (
@@ -10,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
@@ -29,6 +46,13 @@ func (s *stallRangePeer) SendRequest(ctx context.Context, req *sentinelproto.Req
 }
 
 func newStallProbeFixture(t *testing.T, head, clockSlot, secondsPerSlot uint64) *stallProbeFixture {
+	t.Helper()
+	f := newSyncingStallProbeFixture(t, head, clockSlot, secondsPerSlot)
+	require.NoError(t, f.cfg.syncedData.OnHeadState(f.graph.parentState))
+	return f
+}
+
+func newSyncingStallProbeFixture(t *testing.T, head, clockSlot, secondsPerSlot uint64) *stallProbeFixture {
 	t.Helper()
 	base := newForwardSyncTipFixture(t, 0, true)
 	cfg := base.cfg
@@ -310,4 +334,96 @@ func TestStallProbeResamplesWhilePeerIsSlow(t *testing.T) {
 		f.through(t, 75)
 		require.Lenf(t, f.peer.requests, 2, "requests through slots 74 and 75=%d", len(f.peer.requests))
 	})
+}
+
+var stallProbeRangeReplies = []struct {
+	name           string
+	head, slot     uint64
+	valid, invalid []uint64
+}{
+	{"at_head", 64, 73, []uint64{65}, []uint64{64}},
+	{"below_head", 71, 88, []uint64{74, 80}, []uint64{69, 80}},
+	{"above_last", 75, 89, []uint64{89}, []uint64{90}},
+	{
+		"above_capped_last", 80, 80 + maxChainTipRequestCount + 8,
+		[]uint64{83, 80 + maxChainTipRequestCount},
+		[]uint64{83, 81 + maxChainTipRequestCount},
+	},
+	{"descending_interior", 69, 84, []uint64{70, 74, 80, 83}, []uint64{70, 80, 74, 83}},
+	{"duplicate_interior", 77, 97, []uint64{78, 85, 86, 97}, []uint64{78, 85, 85, 97}},
+}
+
+func checkStallProbeReply(t *testing.T, head, slot uint64, slots []uint64, marked, want bool) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		f := newStallProbeFixture(t, head, slot-1, 6)
+		store := f.cfg.forkChoice
+		if marked {
+			store.MarkStallObserved(slot-1, head)
+		}
+		require.Equal(t, marked, store.StallObserved(slot))
+		var blocks []*cltypes.SignedBeaconBlock
+		for _, replySlot := range slots {
+			block := cltypes.NewSignedBeaconBlock(f.cfg.beaconCfg, f.tip.Version())
+			block.Block.Slot = replySlot
+			blocks = append(blocks, block)
+		}
+		f.peer.serve = func(int, uint64, uint64) []*cltypes.SignedBeaconBlock { return blocks }
+		f.start(t)
+		f.through(t, slot)
+		require.Len(t, f.peer.requests, 1)
+		observed := store.StallObserved(slot)
+		require.Equal(t, want, observed, "reply %v, mark before=%t after=%t", slots, marked, observed)
+		require.False(t, store.StallObserved(slot-1+f.cfg.beaconCfg.SlotsPerEpoch), "reply %v renewed the mark", slots)
+	})
+}
+
+func TestStallProbeClearsMarkForIncreasingBlocksInRequestedRange(t *testing.T) {
+	for _, tc := range stallProbeRangeReplies {
+		t.Run(tc.name, func(t *testing.T) {
+			checkStallProbeReply(t, tc.head, tc.slot, tc.valid, true, false)
+		})
+	}
+}
+
+func TestStallProbePreservesMarkStateForInvalidRangeReplies(t *testing.T) {
+	for _, tc := range stallProbeRangeReplies {
+		for _, marked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/marked_%t", tc.name, marked), func(t *testing.T) {
+				checkStallProbeReply(t, tc.head, tc.slot, tc.invalid, marked, marked)
+			})
+		}
+	}
+}
+
+func TestStallProbeSendsRequestsOnlyWhileHeadStateIsPublished(t *testing.T) {
+	for _, tc := range []struct{ head, slot, secondsPerSlot, syncingSlots uint64 }{
+		{64, 73, 3, 2},
+		{76, 119, 12, 5},
+	} {
+		t.Run(fmt.Sprintf("head_%d", tc.head), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newSyncingStallProbeFixture(t, tc.head, tc.slot, tc.secondsPerSlot)
+				synced := f.cfg.syncedData
+				require.True(t, synced.Syncing())
+				f.start(t)
+				lastSyncingSlot := tc.slot + tc.syncingSlots
+				f.through(t, lastSyncingSlot)
+				before := len(f.peer.requests)
+
+				require.NoError(t, synced.OnHeadState(f.graph.parentState))
+				require.False(t, synced.Syncing())
+				f.through(t, lastSyncingSlot+1)
+				after := len(f.peer.requests)
+				require.Len(t, f.peer.requests[before:], 1, "next stationary slot after head publication")
+				require.Equal(t, tc.head+1, f.peer.requests[before].start)
+
+				synced.UnsetHeadState()
+				require.True(t, synced.Syncing())
+				f.through(t, lastSyncingSlot+2)
+				counts := []int{before, after - before, len(f.peer.requests) - after}
+				require.Equal(t, []int{0, 1, 0}, counts, "requests before publication, after publication, after removal: %v", counts)
+			})
+		})
+	}
 }

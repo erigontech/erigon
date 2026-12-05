@@ -186,8 +186,6 @@ func TestStallReadinessOnAttestationAndAggregateTopics(t *testing.T) {
 	for _, topic := range []string{clgossip.TopicNameBeaconAttestation(0), clgossip.TopicNameBeaconAggregateAndProof} {
 		t.Run(topic, func(t *testing.T) {
 			forkChoice := forkchoice_mock.NewForkChoiceStorageMock(t)
-			forkChoice.HighestSeenVal, forkChoice.HeadSlotVal = 71, 68
-			forkChoice.HeadVal = common.Hash{6: 0x51, 31: 0xce}
 			forkChoice.StallObservedVal = true
 			matches := true
 			gm, m := newGossipManagerWithOneService(t, topic, forkChoice, func() bool {
@@ -198,14 +196,21 @@ func TestStallReadinessOnAttestationAndAggregateTopics(t *testing.T) {
 			m.aggregateAndProof.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(new(services.SignedAggregateAndProofForGossip), nil).AnyTimes()
 			m.aggregateAndProof.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 			require.NoError(t, gm.SubscribeWithExpiry(topic, time.Now().Add(time.Minute)))
-			require.NoError(t, gm.Publish(t.Context(), topic, []byte("stalled")))
-			forkChoice.HeadVal[31] ^= 1
-			matches = false
-			require.EqualError(t, gm.Publish(t.Context(), topic, []byte("unpublished sibling")), pubsub.RejectValidationIgnored)
-			matches = true
-			require.NoError(t, gm.Publish(t.Context(), topic, []byte("published sibling")))
-			forkChoice.StallObservedVal = false
-			require.EqualError(t, gm.Publish(t.Context(), topic, []byte("not stalled")), pubsub.RejectValidationIgnored)
+			t.Run("matches=true/initial", func(t *testing.T) {
+				require.NoError(t, gm.Publish(t.Context(), topic, []byte("stalled")))
+			})
+			t.Run("matches=false/unpublished_sibling", func(t *testing.T) {
+				matches = false
+				require.EqualError(t, gm.Publish(t.Context(), topic, []byte("unpublished sibling")), pubsub.RejectValidationIgnored)
+			})
+			t.Run("matches=true/published_sibling", func(t *testing.T) {
+				matches = true
+				require.NoError(t, gm.Publish(t.Context(), topic, []byte("published sibling")))
+			})
+			t.Run("matches=true/not_stalled", func(t *testing.T) {
+				forkChoice.StallObservedVal = false
+				require.EqualError(t, gm.Publish(t.Context(), topic, []byte("not stalled")), pubsub.RejectValidationIgnored)
+			})
 		})
 	}
 }

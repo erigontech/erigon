@@ -296,7 +296,6 @@ func (s *SyncedDataManager) StateHead() (common.Hash, uint64, bool) {
 	return head.root, head.slot, true
 }
 
-// SelectedHeadMatchesPublished reports whether the selected head matches the published state.
 func (s *SyncedDataManager) SelectedHeadMatchesPublished() bool {
 	selected, _, selectedKnown := s.SelectedHead()
 	published, _, publishedKnown := s.StateHead()
