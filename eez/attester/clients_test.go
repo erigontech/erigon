@@ -317,3 +317,18 @@ func TestEndpointStops(t *testing.T) {
 		t.Fatal("the endpoint does not stop")
 	}
 }
+
+// TestUncertifiedClientsShareWarnings: streams without a certificate, each a
+// client of its own, take their refusal warnings from one budget.
+func TestUncertifiedClientsShareWarnings(t *testing.T) {
+	c := newClients(DefaultAdmission, log.New())
+	now := time.Now()
+	_, a1, err := c.admit(t.Context(), "", "a1", now)
+	require.NoError(t, err)
+	_, a2, err := c.admit(t.Context(), "", "a2", now)
+	require.NoError(t, err)
+	for range refusalWarnings {
+		require.True(t, a1.warn(now))
+	}
+	require.False(t, a2.warn(now))
+}

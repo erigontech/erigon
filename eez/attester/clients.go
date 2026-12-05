@@ -99,10 +99,13 @@ type clients struct {
 	// byID holds the clients with a certificate, by its hash.
 	byID  map[string]*client
 	swept time.Time
+	// warned limits the warnings of the clients without a certificate, each
+	// a stream of its own, together.
+	warned *rate.Limiter
 }
 
 func newClients(limits Admission, logger log.Logger) *clients {
-	return &clients{limits: limits, logger: logger, byID: map[string]*client{}}
+	return &clients{limits: limits, logger: logger, byID: map[string]*client{}, warned: warnings()}
 }
 
 // identify returns the certificate hash of the peer of ctx, empty without a
@@ -138,10 +141,11 @@ func (c *clients) admit(ctx context.Context, id, name string, now time.Time) (co
 			certified: id != "",
 			streams:   rate.NewLimiter(rate.Limit(c.limits.StreamRate), streamBurst*c.limits.StreamRate),
 			malformed: rate.NewLimiter(rate.Limit(float64(c.limits.Malformed)/60), c.limits.Malformed),
-			warned:    rate.NewLimiter(rate.Limit(float64(refusalWarnings)/60), refusalWarnings),
+			warned:    c.warned,
 			open:      map[*admitted]context.CancelCauseFunc{},
 		}
 		if id != "" {
+			cl.warned = warnings()
 			c.byID[id] = cl
 		}
 	}
@@ -209,6 +213,10 @@ func (c *clients) sweep(now time.Time) {
 			delete(c.byID, id)
 		}
 	}
+}
+
+func warnings() *rate.Limiter {
+	return rate.NewLimiter(rate.Limit(float64(refusalWarnings)/60), refusalWarnings)
 }
 
 func full(l *rate.Limiter, now time.Time) bool { return l.TokensAt(now) >= float64(l.Burst()) }
