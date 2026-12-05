@@ -120,21 +120,21 @@ func TestCallBlockParallelMatchesSequential(t *testing.T) {
 	cachedReader := state.NewCachedReader(stateReader, sc)
 	noop := state.NewNoopWriter()
 	cachedWriter := state.NewCachedWriter(noop, sc)
-	ibs := state.New(cachedReader)
-	defer ibs.Close()
-	transactions.VersionedBlockState(ibs)
-	ibs.SetTxContext(block.NumberU64(), -1)
+	ts := state.New(cachedReader)
+	defer ts.Close()
+	transactions.VersionedBlockState(ts)
+	ts.WithTxContext(block.NumberU64(), -1)
 
 	logger := log.New("component", "trace_filtering_test")
 	consensusHeaderReader := consensuschain.NewReader(cfg, tx, api._blockReader, logger)
 	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader,
-		block.HeaderNoCopy(), cfg, ibs, logger, nil)
+		block.HeaderNoCopy(), cfg, ts, logger, nil)
 	require.NoError(t, err)
-	err = ethapi.FinalizeCallTxTo(ibs, rules, cachedWriter)
+	err = ethapi.FinalizeCallTxTo(ts, rules, cachedWriter)
 	require.NoError(t, err)
 
 	// Parallel path — creates its own MDBX read transactions per worker; does
-	// not modify stateReader/ibs, so it is safe to call first.
+	// not modify stateReader/ts, so it is safe to call first.
 	parallelResults, err := api.doCallBlockParallel(ctx, tx, baseTxNum, txs, msgs, callParams, header, nil)
 	require.NoError(t, err)
 	require.Len(t, parallelResults, len(txs))
@@ -828,17 +828,17 @@ type rewardWriteFinalizeEngine struct {
 	writeData []byte
 }
 
-func (e *rewardWriteFinalizeEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.TransactionState,
+func (e *rewardWriteFinalizeEngine) Finalize(config *chain.Config, header *types.Header, ts *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chainReader protocolrules.ChainReader,
 	syscall protocolrules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
 	if _, err := syscall(e.contract, e.writeData); err != nil {
 		return nil, err
 	}
-	return e.Engine.Finalize(config, header, ibs, uncles, receipts, withdrawals, chainReader, syscall, skipReceiptsEval, logger)
+	return e.Engine.Finalize(config, header, ts, uncles, receipts, withdrawals, chainReader, syscall, skipReceiptsEval, logger)
 }
 
-func (e *rewardWriteFinalizeEngine) FinalizeAndAssemble(config *chain.Config, header *types.Header, ibs *state.TransactionState,
+func (e *rewardWriteFinalizeEngine) FinalizeAndAssemble(config *chain.Config, header *types.Header, ts *state.TransactionState,
 	txs types.Transactions, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
 	chainReader protocolrules.ChainReader, syscall protocolrules.SystemCall, call protocolrules.Call, logger log.Logger,
 ) (*types.Block, types.FlatRequests, error) {
@@ -847,7 +847,7 @@ func (e *rewardWriteFinalizeEngine) FinalizeAndAssemble(config *chain.Config, he
 	if _, err := syscall(e.contract, e.writeData); err != nil {
 		return nil, nil, err
 	}
-	return e.Engine.FinalizeAndAssemble(config, header, ibs, txs, uncles, receipts, withdrawals, chainReader, syscall, call, logger)
+	return e.Engine.FinalizeAndAssemble(config, header, ts, txs, uncles, receipts, withdrawals, chainReader, syscall, call, logger)
 }
 
 // TestCallBlockParallelRewardSeesPostTxState pins issue #26963: when

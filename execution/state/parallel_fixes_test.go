@@ -77,19 +77,19 @@ func TestVersionedWriteVersion(t *testing.T) {
 // access list, preventing stale warm addresses from leaking between
 // TX executions on the same worker.
 func TestAccessListResetInIBSReset(t *testing.T) {
-	ibs := New(nil)
-	defer ibs.Close()
+	ts := New(nil)
+	defer ts.Close()
 
 	// Add an address to the access list
 	testAddr := accounts.InternAddress([20]byte{0x42})
-	ibs.AddAddressToAccessList(testAddr)
-	assert.True(t, ibs.AddressInAccessList(testAddr), "Address should be warm")
+	ts.AddAddressToAccessList(testAddr)
+	assert.True(t, ts.AddressInAccessList(testAddr), "Address should be warm")
 
 	// Reset
-	ibs.Reset()
+	ts.Reset()
 
 	// Address should be cold after reset
-	assert.False(t, ibs.AddressInAccessList(testAddr), "Address should be cold after Reset")
+	assert.False(t, ts.AddressInAccessList(testAddr), "Address should be cold after Reset")
 }
 
 // TestAddressAccessResetInIBSReset verifies that IBS.Reset() clears BAL
@@ -99,39 +99,39 @@ func TestAccessListResetInIBSReset(t *testing.T) {
 // transaction never calls Prepare, so it would harvest the leftovers into
 // its own block's access list as phantom entries.
 func TestAddressAccessResetInIBSReset(t *testing.T) {
-	ibs := New(nil)
-	defer ibs.Close()
+	ts := New(nil)
+	defer ts.Close()
 	sender := accounts.InternAddress([20]byte{0x01})
 	coinbase := accounts.InternAddress([20]byte{0x02})
 	leaked := accounts.InternAddress([20]byte{0x42})
 	// Prepare enables access recording at tx start.
-	ibs.Prepare(&chain.Rules{}, sender, coinbase, accounts.NilAddress, nil, nil)
-	ibs.MarkAddressAccess(leaked, false)
+	ts.Prepare(&chain.Rules{}, sender, coinbase, accounts.NilAddress, nil, nil)
+	ts.MarkAddressAccess(leaked, false)
 	// Tx aborts: AccessedAddresses is never harvested. The worker resets
 	// the shared IBS before the next task.
-	ibs.Reset()
-	assert.Empty(t, ibs.reads.access, "no recorded accesses should survive Reset")
+	ts.Reset()
+	assert.Empty(t, ts.reads.access, "no recorded accesses should survive Reset")
 }
 
 // TestTransientStorageResetInIBSReset verifies that IBS.Reset() clears
 // transient storage (EIP-1153).
 func TestTransientStorageResetInIBSReset(t *testing.T) {
-	ibs := New(nil)
-	defer ibs.Close()
+	ts := New(nil)
+	defer ts.Close()
 
 	testAddr := accounts.InternAddress([20]byte{0x42})
 	testKey := TransientKey(*uint256.NewInt(1))
 
 	// Set transient storage
-	ibs.SetTransientState(testAddr, &testKey, uint256.NewInt(42))
-	val := ibs.GetTransientState(testAddr, testKey)
+	ts.SetTransientState(testAddr, &testKey, uint256.NewInt(42))
+	val := ts.GetTransientState(testAddr, testKey)
 	assert.False(t, val.IsZero(), "Transient storage should be set")
 
 	// Reset
-	ibs.Reset()
+	ts.Reset()
 
 	// Transient storage should be cleared
-	val = ibs.GetTransientState(testAddr, testKey)
+	val = ts.GetTransientState(testAddr, testKey)
 	assert.True(t, val.IsZero(), "Transient storage should be zero after Reset")
 }
 
@@ -287,33 +287,33 @@ func TestSelfDestructKeepsDirtyStorageReadableSameTx(t *testing.T) {
 
 	vm := NewVersionMap(nil)
 
-	ibs := NewWithVersionMap(&emptyReader{}, vm)
-	defer ibs.Close()
-	ibs.SetTxContext(100, 0)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(&emptyReader{}, vm)
+	defer ts.Close()
+	ts.WithTxContext(100, 0)
+	ts.SetVersion(0)
 
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	require.NoError(t, ibs.SetState(addr, slot0, *uint256.NewInt(42)))
-	require.NoError(t, ibs.SetState(addr, slot1, *uint256.NewInt(99)))
+	require.NoError(t, ts.CreateAccount(addr, true))
+	require.NoError(t, ts.SetState(addr, slot0, *uint256.NewInt(42)))
+	require.NoError(t, ts.SetState(addr, slot1, *uint256.NewInt(99)))
 
-	_, err := ibs.Selfdestruct(addr, false)
+	_, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
 
 	// After SELFDESTRUCT, same-tx reads must still see the dirty values.
-	got0, err := ibs.GetState(addr, slot0)
+	got0, err := ts.GetState(addr, slot0)
 	require.NoError(t, err)
 	assert.Equal(t, uint64(42), got0.Uint64(), "slot0 must read back as 42, not 0, after SELFDESTRUCT")
-	got1, err := ibs.GetState(addr, slot1)
+	got1, err := ts.GetState(addr, slot1)
 	require.NoError(t, err)
 	assert.Equal(t, uint64(99), got1.Uint64(), "slot1 must read back as 99, not 0, after SELFDESTRUCT")
 
 	// SelfDestructPath is still recorded.
-	destructed, err := ibs.HasSelfdestructed(addr)
+	destructed, err := ts.HasSelfdestructed(addr)
 	require.NoError(t, err)
 	assert.True(t, destructed)
 
 	// And it must NOT have emitted spurious StoragePath=0 writes.
-	for waddr, slots := range ibs.Writes().Storages() {
+	for waddr, slots := range ts.Writes().Storages() {
 		if waddr != addr {
 			continue
 		}

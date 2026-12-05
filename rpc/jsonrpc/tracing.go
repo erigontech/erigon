@@ -124,11 +124,11 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 	}
 	engine := api.engine()
 
-	ibs, blockCtx, stateReader, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, 0)
+	ts, blockCtx, stateReader, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, 0)
 	if err != nil {
 		return err
 	}
-	defer ibs.Close()
+	defer ts.Close()
 	if hsr, ok := stateReader.(state.HistoricalStateReader); ok && canTraceTxnsInParallel(config) && !api.remoteBlocks {
 		if workers := debugTraceBlockWorkers(block.Transactions().Len()); workers > 1 {
 			err := api.traceBlockParallel(ctx, tx, block, hsr.GetTxNum(), config, chainConfig, rules, signer, stream, workers)
@@ -145,8 +145,8 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 	}
 
 	txns := block.Transactions()
-	firstTxIndex := ibs.TxnIndex()
-	bs, reader := ibs.BlockState(), ibs.StateReader()
+	firstTxIndex := ts.TxnIndex()
+	bs, reader := ts.BlockState(), ts.StateReader()
 
 	// State overrides are a property of the base view: they apply through a reader every
 	// transaction reads, and precompile moves apply to the EVM's precompile set. Neither
@@ -170,9 +170,6 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 		cur := state.AcquireExec(reader, bs, blockCtx.BlockNumber, firstTxIndex+txnIndex)
 		cur.SetNoConflictDetection()
 		api.shareCodeByHash(cur)
-		// Each tx's logs keep their block-wide index: seed this state's log numbering
-		// from the running block count the finished transactions left in the shared store.
-		cur.ResumeLogIndexAt(bs.Receipts().LogIndex())
 		usage := api.writeTxnTrace(ctx, stream, block, txnIndex, cur, blockCtx, rules, signer, config, chainConfig, precompiles)
 		gasUsed.BlockExecution += usage.BlockExecutionGasUsed
 		gasUsed.BlockState += usage.BlockStateGasUsed
@@ -197,7 +194,7 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 
 // writeTxnTrace writes the {txHash, result} object of the txn at txnIndex and returns its gas.
 // A transaction's error is answered inside its own object; the block trace goes on.
-func (api *DebugAPIImpl) writeTxnTrace(ctx context.Context, s *jsonstream.Stream, block *types.Block, txnIndex int, ibs *state.TransactionState,
+func (api *DebugAPIImpl) writeTxnTrace(ctx context.Context, s *jsonstream.Stream, block *types.Block, txnIndex int, ts *state.TransactionState,
 	blockCtx evmtypes.BlockContext, rules *chain.Rules, signer *types.Signer, config *tracersConfig.TraceConfig, chainConfig *chain.Config,
 	precompiles vm.PrecompiledContracts,
 ) (usage mdgas.TxnGasUsage) {
@@ -216,7 +213,7 @@ func (api *DebugAPIImpl) writeTxnTrace(ctx context.Context, s *jsonstream.Stream
 			GasPrice:   *msg.GasPrice(),
 			BlobHashes: msg.BlobHashes(),
 		}
-		usage, err = transactions.TraceTx(ctx, api.engine(), txn, msg, blockCtx, txCtx, &block.HeaderNoCopy().Number, block.Hash(), txnIndex, ibs, config, chainConfig, s, api.evmCallTimeout, precompiles)
+		usage, err = transactions.TraceTx(ctx, api.engine(), txn, msg, blockCtx, txCtx, &block.HeaderNoCopy().Number, block.Hash(), txnIndex, ts, config, chainConfig, s, api.evmCallTimeout, precompiles)
 		return err
 	})
 	s.WriteObjectEnd()
@@ -290,11 +287,11 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 	}
 	engine := api.engine()
 
-	ibs, blockCtx, reader, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, txnIndex)
+	ts, blockCtx, reader, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, txnIndex)
 	if err != nil {
 		return err
 	}
-	defer ibs.Close()
+	defer ts.Close()
 
 	var precompiles vm.PrecompiledContracts
 	if config != nil {
@@ -316,18 +313,19 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 		}
 	}
 
-	cur := state.AcquireExec(reader, ibs.BlockState(), blockCtx.BlockNumber, txnIndex)
+	cur := state.AcquireExec(reader, ts.BlockState(), blockCtx.BlockNumber, txnIndex)
 	defer state.ReleaseExec(cur)
 	cur.SetNoConflictDetection()
 	api.shareCodeByHash(cur)
 
 	// The state is built from history at txnIndex, so the earlier transactions of
-	// the block never ran and the log counter they left has to be handed in.
+	// the block never ran and the log count they left has to be handed in, on the
+	// block context, for this transaction's logs to take their block-wide index.
 	firstLogIndex, err := rawtemporaldb.FirstLogIndex(tx, txNum, txnIndex)
 	if err != nil {
 		return err
 	}
-	cur.ResumeLogIndexAt(firstLogIndex)
+	cur.BlockState().ResumeBlockLogIndexAt(firstLogIndex)
 
 	msg, txCtx, err := transactions.ComputeTxContext(cur, rules, signer, block, txnIndex)
 	if err != nil {
@@ -494,15 +492,15 @@ func (api *DebugAPIImpl) TraceCall(ctx context.Context, args ethapi.CallArgs, re
 		}
 	}
 
-	ibs := state.NewVersionedCall(reader)
-	defer ibs.Close()
+	ts := state.NewVersionedCall(reader)
+	defer ts.Close()
 
 	args.ZeroUnpricedBlobBaseFee(&blockCtx)
 	txCtx := protocol.NewEVMTxContext(msg)
 	// The overrides above are finalized; the message is not.
-	ibs.SetNoOrigins()
+	ts.SetNoOrigins()
 	// Trace the transaction and return
-	_, err = transactions.TraceTx(ctx, engine, transaction, msg, blockCtx, txCtx, nil, common.Hash{}, 0, ibs, config, chainConfig, stream, api.evmCallTimeout, precompiles)
+	_, err = transactions.TraceTx(ctx, engine, transaction, msg, blockCtx, txCtx, nil, common.Hash{}, 0, ts, config, chainConfig, stream, api.evmCallTimeout, precompiles)
 	return err
 }
 
@@ -600,7 +598,6 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 			txCtx = protocol.NewEVMTxContext(msg)
 			cur := state.AcquireExec(reader, bs, blockCtx.BlockNumber, txIndex)
 			cur.SetNoConflictDetection()
-			cur.ResumeLogIndexAt(bs.Receipts().LogIndex())
 			txIndex++
 			_, err = transactions.TraceTx(ctx, api.engine(), transaction, msg, blockCtx, txCtx, nil, common.Hash{}, txnIndex, cur, config, chainConfig, stream, api.evmCallTimeout, precompiles)
 			if err != nil {
