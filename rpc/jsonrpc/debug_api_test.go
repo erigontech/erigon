@@ -26,6 +26,7 @@ import (
 	"math/big"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -2744,11 +2745,6 @@ func testIntermediateRoots(t *testing.T, v3 bool, cfg *chain.Config) {
 		}
 	}
 	require.Equal(t, 23, txs)
-
-	// A request past its EVM timeout gets the abort error, not roots.
-	api.evmCallTimeout = time.Nanosecond
-	_, err = api.IntermediateRoots(ctx, block1, nil)
-	require.EqualError(t, err, "execution aborted (timeout = 1ns)")
 }
 
 // stateRootAsOf rebuilds the state root as of txNum from the flat state with the in-memory hex
@@ -2790,6 +2786,39 @@ func stateRootAsOf(t *testing.T, tx kv.TemporalTx, txNum uint64) common.Hash {
 		accountTrie.UpdateAccount(crypto.Keccak256(k), &acc)
 	}
 	return accountTrie.Hash()
+}
+
+// TestIntermediateRootsTimeout pins that a replay past the EVM timeout ends with the abort error. The block's only
+// transaction runs about 80 ms of pairing checks, far past the 1 ms timeout and a timer tick on Windows,
+// whose clock moves only on the tick, so the result does not depend on the clock's resolution.
+func TestIntermediateRootsTimeout(t *testing.T) {
+	previousSchema := statecfg.Schema
+	statecfg.EnableHistoricalCommitment()
+	t.Cleanup(func() { statecfg.Schema = previousSchema })
+	gspec := &types.Genesis{Config: chain.TestChainOsakaConfig.Copy(), GasLimit: 30_000_000, Alloc: types.GenesisAlloc{
+		testAddr: {Balance: new(big.Int).Mul(big.NewInt(100), big.NewInt(common.Ether))},
+	}}
+	m := execmoduletester.New(t, execmoduletester.WithKey(testKey), execmoduletester.WithGenesisSpec(gspec))
+	// The generators of G1 and G2 (EIP-197 encoding); every pair is checked and multiplied into the product.
+	pair := common.FromHex("0x" + strings.Repeat("0", 63) + "1" + strings.Repeat("0", 63) + "2" +
+		"198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c2" +
+		"1800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed" +
+		"090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b" +
+		"12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa")
+	pairing := common.BytesToAddress([]byte{8})
+	txn, err := types.SignTx(types.NewTransaction(0, pairing, uint256.NewInt(0), 16_000_000, uint256.NewInt(1_000_000_000_000), bytes.Repeat(pair, 400)),
+		*types.LatestSignerForChainID(nil), testKey)
+	require.NoError(t, err)
+	chain, err := m.GenerateChain(1, func(_ int, block *blockgen.BlockGen) { block.AddTx(txn) })
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chain))
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
+	api := newDebugApiForTest(m)
+	api.evmCallTimeout = time.Millisecond
+	_, err = api.IntermediateRoots(t.Context(), chain.TopBlock.Hash(), nil)
+	require.EqualError(t, err, "execution aborted (timeout = 1ms)")
 }
 
 func TestIntermediateRootsPrunedCommitmentHistory(t *testing.T) {
