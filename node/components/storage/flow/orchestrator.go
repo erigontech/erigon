@@ -1417,6 +1417,14 @@ func (o *Orchestrator) RequeueForDownload(name string) bool {
 	if o == nil {
 		return false
 	}
+	// A name the inventory holds in flux was removed locally with intent to
+	// rebuild, so the local producer owns it. A peer still advertising it
+	// does not make it ours to fetch: the refetch lands a member whose
+	// siblings have already moved to another range.
+	if inv := o.storage.Inventory(); inv != nil && inv.IsProducing(name) {
+		o.log.Debug("[flow] not re-fetching a file the node is producing", "file", name)
+		return false
+	}
 	o.peerMu.Lock()
 	if _, inFlight := o.pending[name]; inFlight {
 		o.peerMu.Unlock()
