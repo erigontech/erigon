@@ -311,3 +311,37 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	t.Cleanup(func() { log.Root().SetHandler(oldHandler) })
 	return &logs
 }
+
+func TestViewNextEpochState(t *testing.T) {
+	graph, parent, block := newEpochBoundaryGraph(t, tests.GetBellatrixRandom)
+	advanced := precomputedEpochState(t, parent, block)
+	parentRoot := block.Block.ParentRoot
+	view := func(root common.Hash, slot uint64) (*state.CachingBeaconState, bool) {
+		var seen *state.CachingBeaconState
+		found, err := graph.ViewNextEpochState(root, slot, func(s *state.CachingBeaconState) error {
+			seen = s
+			return nil
+		})
+		require.NoError(t, err)
+		return seen, found
+	}
+
+	_, found := view(parentRoot, advanced.Slot())
+	require.False(t, found, "no state is set yet")
+
+	graph.SetNextEpochState(parentRoot, advanced)
+	seen, found := view(parentRoot, advanced.Slot())
+	require.True(t, found)
+	require.Same(t, advanced, seen)
+
+	_, found = view(common.Hash{0xff}, advanced.Slot())
+	require.False(t, found, "another parent root")
+	_, found = view(parentRoot, advanced.Slot()+1)
+	require.False(t, found, "another slot")
+
+	_, result, err := graph.AddChainSegment(block, true)
+	require.NoError(t, err)
+	require.Equal(t, Success, result)
+	_, found = view(parentRoot, advanced.Slot())
+	require.False(t, found, "taken by the block import")
+}
