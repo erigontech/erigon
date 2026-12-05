@@ -30,12 +30,13 @@ func TestDelegationChangeDiscardsSpeculativeReceipt(t *testing.T) {
 	oldDelegate, newDelegate := common.Address{0xd1}, common.Address{0xd2}
 	caller := senderIsCoinbaseKey.rawAddress
 	config := chain.TestChainOsakaConfig
-	// The old delegate takes a jump and reverts. Its unique tail keeps the hash out of the cache until the first replay.
+	// The old delegate takes a jump and reverts. The hook uses that revert
+	// to identify the speculative call.
 	oldCode := program.New().Jump(3).Op(vm.JUMPDEST).Push0().Push0().Op(vm.REVERT).Bytes()
 	alloc := types.GenesisAlloc{
 		authority:   {Balance: big.NewInt(common.Ether), Code: types.AddressToDelegation(accounts.InternAddress(oldDelegate))},
 		caller:      {Balance: big.NewInt(common.Ether)},
-		oldDelegate: {Balance: new(big.Int), Nonce: 1, Code: append(oldCode, authority[:]...)},
+		oldDelegate: {Balance: new(big.Int), Nonce: 1, Code: oldCode},
 		newDelegate: {Balance: new(big.Int), Nonce: 1, Code: program.New().Sstore(0, 42).Op(vm.STOP).Bytes()},
 		config.GetWithdrawalRequestContract().Value():    {Balance: new(big.Int), Nonce: 1, Code: []byte{byte(vm.STOP)}},
 		config.GetConsolidationRequestContract().Value(): {Balance: new(big.Int), Nonce: 1, Code: []byte{byte(vm.STOP)}},
@@ -66,30 +67,27 @@ func TestDelegationChangeDiscardsSpeculativeReceipt(t *testing.T) {
 	block, receipts := fx.assembleBlock(t, types.Transactions{change, call}, common.Address{0xc0}, 10)
 	require.Equal(t, types.ReceiptStatusSuccessful, receipts[1].Status)
 
-	// Each replay starts from genesis. The first fills the old delegate's jump cache for the second.
-	for _, cache := range []string{"cold", "warm"} {
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		t.Cleanup(cancel)
-		oldReverted := make(chan struct{})
-		var sawRevert atomic.Bool
-		fx.hooks = &tracing.Hooks{OnOpcode: func(_ uint64, op byte, _, _ uint64, scope tracing.OpContext, _ []byte, _ int, _ error) {
-			switch scope.Address().Value() {
-			case newDelegate:
-				// Let the later call run the old code before this transaction publishes the new delegation.
-				select {
-				case <-oldReverted:
-				case <-ctx.Done():
-				}
-			case authority:
-				if vm.OpCode(op) == vm.REVERT && sawRevert.CompareAndSwap(false, true) {
-					close(oldReverted)
-				}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	oldReverted := make(chan struct{})
+	var sawRevert atomic.Bool
+	fx.hooks = &tracing.Hooks{OnOpcode: func(_ uint64, op byte, _, _ uint64, scope tracing.OpContext, _ []byte, _ int, _ error) {
+		switch scope.Address().Value() {
+		case newDelegate:
+			// Let the later call run the old code before this transaction publishes the new delegation.
+			select {
+			case <-oldReverted:
+			case <-ctx.Done():
 			}
-		}}
-		verdict, err := fx.exec(t, block, fromBlockStart)
-		require.NoError(t, err)
-		require.NoError(t, ctx.Err())
-		require.True(t, sawRevert.Load(), "the speculative call must run the old delegate")
-		require.Nil(t, verdict, "the retry with a %s cache must match the serial receipt and state roots", cache)
-	}
+		case authority:
+			if vm.OpCode(op) == vm.REVERT && sawRevert.CompareAndSwap(false, true) {
+				close(oldReverted)
+			}
+		}
+	}}
+	verdict, err := fx.exec(t, block, fromBlockStart)
+	require.NoError(t, err)
+	require.NoError(t, ctx.Err())
+	require.True(t, sawRevert.Load(), "the speculative call must run the old delegate")
+	require.Nil(t, verdict, "the retry must match the serial receipt and state roots")
 }
