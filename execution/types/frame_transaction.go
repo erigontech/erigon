@@ -585,10 +585,7 @@ func (tx *FrameTransaction) AsMessage(_ Signer, baseFee *uint256.Int, rules *cha
 }
 
 func (tx *FrameTransaction) DecodeRLP(s *rlp.Stream) error {
-	if err := s.Decode((*frameTransactionRLP)(tx)); err != nil {
-		return err
-	}
-	return tx.validateNonceKeys()
+	return s.Decode((*frameTransactionRLP)(tx))
 }
 
 func (tx *FrameTransaction) validateNonceKeys() error {
