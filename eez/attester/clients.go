@@ -62,6 +62,10 @@ var DefaultAdmission = Admission{Streams: 128, ClientStreams: 4, StreamRate: 20,
 // streamBurst is how many seconds' worth of streams a client opens at once.
 const streamBurst = 10
 
+// refusalWarnings is how many refusals of a client per minute, and at once,
+// log as warnings; the rest log at debug.
+const refusalWarnings = 10
+
 func (a Admission) validate() error {
 	for _, n := range []int{a.Streams, a.ClientStreams, a.StreamRate, a.Malformed} {
 		if n <= 0 || n >= 1<<27 {
@@ -79,9 +83,9 @@ var errMalformed = status.Error(codes.PermissionDenied, "too many malformed requ
 type client struct {
 	name string
 	// certified clients outlive their streams.
-	certified          bool
-	streams, malformed *rate.Limiter
-	banned             time.Time
+	certified                  bool
+	streams, malformed, warned *rate.Limiter
+	banned                     time.Time
 	// open ends each open stream.
 	open map[*admitted]context.CancelCauseFunc
 }
@@ -134,6 +138,7 @@ func (c *clients) admit(ctx context.Context, id, name string, now time.Time) (co
 			certified: id != "",
 			streams:   rate.NewLimiter(rate.Limit(c.limits.StreamRate), streamBurst*c.limits.StreamRate),
 			malformed: rate.NewLimiter(rate.Limit(float64(c.limits.Malformed)/60), c.limits.Malformed),
+			warned:    rate.NewLimiter(rate.Limit(float64(refusalWarnings)/60), refusalWarnings),
 			open:      map[*admitted]context.CancelCauseFunc{},
 		}
 		if id != "" {
@@ -188,6 +193,9 @@ func (a *admitted) malformed(now time.Time) {
 
 func (a *admitted) name() string { return a.client.name }
 
+// warn reports whether a refusal of the client logs as a warning.
+func (a *admitted) warn(now time.Time) bool { return a.client.warned.AllowN(now, 1) }
+
 // sweep forgets the clients no limit of which would be any different for a
 // new one. Called with c.mu held.
 func (c *clients) sweep(now time.Time) {
@@ -197,8 +205,10 @@ func (c *clients) sweep(now time.Time) {
 	c.swept = now
 	for id, cl := range c.byID {
 		if len(cl.open) == 0 && !now.Before(cl.banned) &&
-			cl.streams.TokensAt(now) >= float64(cl.streams.Burst()) && cl.malformed.TokensAt(now) >= float64(cl.malformed.Burst()) {
+			full(cl.streams, now) && full(cl.malformed, now) && full(cl.warned, now) {
 			delete(c.byID, id)
 		}
 	}
 }
+
+func full(l *rate.Limiter, now time.Time) bool { return l.TokensAt(now) >= float64(l.Burst()) }

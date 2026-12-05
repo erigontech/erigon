@@ -653,6 +653,35 @@ func TestSessionControlsAreQuiet(t *testing.T) {
 	require.Equal(t, before, rejections(codes.Unimplemented).GetValueUint64())
 }
 
+// TestRefusalWarningsAreBounded: a client's refusals log as warnings at a
+// bounded rate, the rest at debug.
+func TestRefusalWarningsAreBounded(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	ss := newSession(t, w)
+	records := make(chan *log.Record, 256)
+	ss.svc.logger.SetHandler(log.ChannelHandler(records))
+	ready, _ := ss.handle(t.Context(), w.begin(t))
+	require.NotNil(t, ready.GetReady())
+	f := w.finalize(ready.SessionId, 2, w.terminal().Time)
+	f.GetFinalize().Settlement.AbiCalldata = make([]byte, maxCalldata+1)
+	const refusals = 3 * refusalWarnings
+	for range refusals {
+		r, _ := ss.handle(t.Context(), f)
+		require.Equal(t, int32(codes.InvalidArgument), r.GetRejected().GetCode())
+	}
+	var warned, logged int
+	for len(records) > 0 {
+		if r := <-records; r.Msg == "[eez] request rejected" {
+			logged++
+			if r.Lvl == log.LvlWarn {
+				warned++
+			}
+		}
+	}
+	require.Equal(t, refusals, logged)
+	require.Equal(t, refusalWarnings, warned)
+}
+
 // TestUnsettledParentIsNotSigned: a window every gate passes gets no proof
 // while L1 settled the rollup elsewhere.
 func TestUnsettledParentIsNotSigned(t *testing.T) {

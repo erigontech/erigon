@@ -518,8 +518,10 @@ func (ss *session) reject(f *provepb.ClientFrame, bound bool, err error) *provep
 	}
 	logf := ss.svc.logger.Debug
 	if !rf.expected {
-		logf = ss.svc.logger.Warn
 		rejections(rf.code).Inc()
+		if ss.client.warn(time.Now()) {
+			logf = ss.svc.logger.Warn
+		}
 	}
 	logf("[eez] request rejected", "event", "eez.proof_signer.request_rejected", "client", ss.client.name(), "request", f.GetRequestId(), "phase", phase(f), "gate", rf.gate, "code", rf.code, "err", err)
 	return out
