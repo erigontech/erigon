@@ -908,7 +908,7 @@ func (a *ApiHandler) preparationHead(ctx context.Context) (common.Hash, uint64, 
 		return root, slot, nil
 	}
 	if ctx.Err() != nil {
-		return common.Hash{}, 0, synced_data.ErrNotSynced
+		return common.Hash{}, 0, ctx.Err()
 	}
 	if a.syncedData.Syncing() {
 		return common.Hash{}, 0, synced_data.ErrNotSynced

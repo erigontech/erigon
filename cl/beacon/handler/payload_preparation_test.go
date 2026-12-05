@@ -3814,3 +3814,34 @@ func TestPreparationTickReportsHeadReadFailure(t *testing.T) {
 		require.Contains(t, output.String(), lookupErr.Error(), "head read failure must reach the operator log")
 	})
 }
+
+func TestPreparationCancellationWithPublishedStateDoesNotCountNotSynced(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := payloadPreparationLoopConfig(12, 1, 1)
+		slot := config.SlotsPerEpoch + 1
+		ctrl := gomock.NewController(t)
+		handler, root, _, _ := newPayloadPreparationLoopHarness(t, ctrl, &config, slot, slot, 6*time.Second)
+		synced := synced_data.NewSyncedDataManager(&config, true)
+		head := state.New(&config)
+		require.NoError(t, head.SetSlot(slot))
+		require.NoError(t, synced.OnOwnedHeadStateWithBlockRoot(head, root))
+		handler.syncedData = synced
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		clock := eth_clock.NewMockEthereumClock(ctrl)
+		clock.EXPECT().GetCurrentSlot().DoAndReturn(func() uint64 {
+			cancel()
+			return slot
+		})
+		clock.EXPECT().GetSlotTime(slot + 1).Return(time.Now().Add(6 * time.Second))
+		handler.ethClock = clock
+		notSynced := payloadPreparationOutcomes.WithLabelValues("not_synced")
+		before := notSynced.GetValue()
+
+		handler.preparePayloadLoop(ctx)
+
+		require.False(t, synced.Syncing())
+		require.Zero(t, notSynced.GetValue()-before, "canceled tick with published state incremented not_synced")
+	})
+}
