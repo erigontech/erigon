@@ -117,9 +117,13 @@ type parallelExecutor struct {
 	blockExecutors map[uint64]*blockExecutor
 	// consumers is the fan-out registry (apply loop + commitment calculator), set
 	// before execLoop starts. The exec loop closes it on exit to drain the consumers.
-	consumers   *resultStream
-	maxBlockNum uint64 // set before execLoop; exec loop exits when reached
-	accumulator *shards.Accumulator
+	consumers *resultStream
+	// unfoldedWrites counts the state writes published to the apply loop and not
+	// yet folded into sd.mem. The batch-size cut adds them to the sd.mem size, so
+	// the cut does not depend on how far the apply loop got.
+	unfoldedWrites atomic.Int64
+	maxBlockNum    uint64 // set before execLoop; exec loop exits when reached
+	accumulator    *shards.Accumulator
 	// changesetWindowStart is the first block of the batch that must capture a
 	// changeset; blocks below it run without one.
 	changesetWindowStart uint64
@@ -664,6 +668,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					if !finalized && foldErr == nil {
 						foldErr = pe.foldTx(ctx, rwTx, applyResult)
 					}
+					pe.unfoldedWrites.Add(-int64(writeCount))
 					if applyResult.txIO != nil {
 						if balBuilder == nil {
 							balBuilder = state.NewBlockAccessListBuilder()
@@ -1145,11 +1150,14 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 				if blockResult.Err == nil {
 					// AfterCommitment estimate in per-block mode (commitment already
 					// computed); BeforeCommitment in batch mode.
+					// Read before sd.mem: the apply loop decrements after folding, so a
+					// fold in between is counted twice rather than missed.
+					unfolded := uint64(pe.unfoldedWrites.Load()) * unfoldedWriteSizeEstimate
 					var sizeEst uint64
 					if dbg.BatchCommitments {
-						sizeEst = pe.rs.SizeEstimateBeforeCommitment()
+						sizeEst = pe.rs.SizeEstimateBeforeCommitment() + 2*unfolded // BeforeCommitment doubles for commitment
 					} else {
-						sizeEst = pe.rs.SizeEstimateAfterCommitment()
+						sizeEst = pe.rs.SizeEstimateAfterCommitment() + unfolded
 					}
 					batchLimit := pe.cfg.batchSize.Bytes()
 					switch execLoopShouldExit(blockResult, sizeEst, batchLimit, pe.maxBlockNum, dbg.StopAfterBlock) {
@@ -1163,6 +1171,11 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 						} else {
 							terminal = true
 						}
+					}
+					// The estimate can fall back under the limit once unfolded writes
+					// fold, so the catch-up block ends the batch on its own.
+					if sizeCutPending {
+						terminal = true
 					}
 					if terminal {
 						kind := stopMoreWork
@@ -1493,6 +1506,10 @@ const (
 	// execLoopExitStopAfter: dbg.StopAfterBlock crossed (debug only).
 	execLoopExitStopAfter
 )
+
+// unfoldedWriteSizeEstimate is the rough sd.mem growth, in bytes, of folding one
+// state write: its key and value plus its share of the tx's receipt and indexes.
+const unfoldedWriteSizeEstimate = 128
 
 // execLoopShouldExit evaluates the exec-loop's per-blockResult exit decision in
 // priority order (size-limit > max-reached > exhausted > stop-after). Pure so the
@@ -3340,7 +3357,9 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			applyResult.versionMap = be.blockState.VersionMap
 			if result.writes != nil {
 				applyResult.writes = result.writes
-				be.applyCount += applyResult.writes.Count()
+				n := applyResult.writes.Count()
+				be.applyCount += n
+				pe.unfoldedWrites.Add(int64(n))
 			}
 
 			if err := be.sendResult(ctx, &applyResult, false); err != nil {
@@ -3506,7 +3525,9 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 
 				// A read-only versionMap-slice view over the finalize write-set.
 				finalizeWrites = state.NewVersionMapWriteView(ivw, be.blockState.VersionMap, finalVersion.TxIndex)
-				be.applyCount += finalizeWrites.Count()
+				n := finalizeWrites.Count()
+				be.applyCount += n
+				pe.unfoldedWrites.Add(int64(n))
 			}
 		}
 
