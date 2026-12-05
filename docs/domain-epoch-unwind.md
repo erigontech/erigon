@@ -31,9 +31,10 @@ unwound — so the cache can afford to be lazy because something correct sits be
 ## 2. The idea — push the same trick into the DB
 
 Today a domain unwind is **eager changeset replay**, `O(number of changed keys)`:
-per key, delete the current `^step + key` row from the values table and `Put` back the
-prior value from the `DomainEntryDiff`, then prune history above the txNum
-(`db/state/domain.go:1231-1314`). The "latest" values table is a *materialized*
+per key, delete every row above the target step from the values table, then prune history
+above the txNum (`DomainRoTx.unwind` in `db/state/domain.go`). The prior value from the
+`DomainEntryDiff` goes back only for a step that is partly retained, and only when the
+retained value is different. The "latest" values table is a *materialized*
 newest-version overlay; the multi-version store underneath is history
 (`Tbl*HistoryVals`) + the inverted index (`Tbl*Idx`).
 
@@ -76,11 +77,11 @@ written in the unwind's rwtx so it is crash-consistent.
    collations." Without the reset, use `uint32`.
 3. **One row per key and step.** A later write in the same step overwrites the row, as
    today, so a hot key does not get one row per write. History already records every
-   txNum change.
+   txNum change, except for commitment (§8).
 
 ## 4. Read path
 
-- **Single `GetLatest`** (`domain.go:1621-1662`): after decoding, add
+- **Single `GetLatest`** (`DomainRoTx.getLatest`): after decoding, add
   `if epoch != cur && txNum >= floor` → the latest slot is not the answer → fall
   through to **`GetAsOf(key, floorTxNum)` = a history read** (inverted-index probe +
   history-value fetch). The correct post-unwind value of a non-re-written key is its
@@ -96,7 +97,7 @@ written in the unwind's rwtx so it is crash-consistent.
 
 ## 5. Write path
 
-- `DomainPut` (`domain.go:351-505`) already takes `txNum`; it additionally reads the
+- `DomainPut` already takes `txNum`; it additionally reads the
   current global epoch and stamps `txNum||epoch` into the latest encoding. One
   encode/decode site set, flowing through `DomainBufferedWriter`.
 - **Unwind flips from write-heavy to write-free:** `epoch++; floor = min(floor,txN)`
@@ -142,7 +143,7 @@ retained set is bounded and the exec-side changeset coupling still goes away.
 
 ## 7. Collation = the GC point (no epochs in snapshots)
 
-Collation (`domain.go:647-813`) reads a step's latest entries, strips `^step`, writes
+Collation (`Domain.collate`) reads a step's latest entries, strips `^step`, writes
 `key||value` into `.kv` — no step/txNum/epoch survives (provenance is only the
 filename's txNum range). Under this model:
 
@@ -162,7 +163,7 @@ There is a pre-existing mechanism worth folding into this analysis. The commitme
 domain stores its serialized trie state under the reserved key
 `commitmentdb.KeyCommitmentState` — a regular domain entry that is collated into every
 step's snapshot (special-cased in `merge.go`: "no replacement for state key") and read
-back by `SeekCommitment` (`aggregator.go:2184`) to restore the trie on restart. So
+back by `SeekCommitment` to restore the trie on restart. So
 each frozen step carries a point-in-time commitment-state record: **effectively a
 coarse commitment history already embedded in the snapshots**, by a bespoke path
 separate from the domain's (disabled) history.
@@ -245,16 +246,16 @@ Keccak throws away the web/torrent standardization.
 Commitment is the decisive case. Confirmed mechanics:
 
 - Commitment latest = trie branch nodes keyed by nibble prefix (`TblCommitmentVals`).
-- **`HistoryDisabled: true`** (`statecfg/state_schema.go:274`). This forces
-  `discardHistory` in the domain writer (`domain.go:385`), and `AddPrevValue` returns
+- **`HistoryDisabled: true`** (`statecfg/state_schema.go`). This forces
+  `discardHistory` in the domain writer (`DomainRoTx.newWriter`), and `AddPrevValue` returns
   at `if w.discard { return nil }` *before* touching the inverted index — so
   commitment populates **neither history values nor the inverted index**
   (`TblCommitmentIdx` stays empty). §4's "stale → `GetAsOf(floor)`" does not exist for
   commitment, and the touched set is *not* recoverable from a commitment index.
 - **Commitment unwind today is changeset replay, not recompute.** Domain writes feed
-  `w.diff.DomainUpdate(k, step, preval)` (`domain.go:360-377`), gated only on
+  `w.diff.DomainUpdate(k, step, preval)` (`DomainBufferedWriter.PutWithPrevDiff`), gated only on
   `w.diff != nil` — independent of history. Unwind iterates `domainDiffs` and restores
-  prior branch values (`domain.go:1269`). So commitment already keeps a **bounded,
+  prior branch values. So commitment already keeps a **bounded,
   per-block prior-value store (the `DomainDiff` changeset)** for the unwind window.
   (`RebuildCommitmentFiles` in `squeeze.go` is a separate offline rebuild, not normal
   unwind.)

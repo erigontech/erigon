@@ -1228,11 +1228,9 @@ func TestSharedDomain_UnwindAcrossStepBoundary(t *testing.T) {
 // shape than live writes and deserve their own coverage. The forward flush
 // emits a tombstone: a `^step + addr` row with an empty value, which
 // getLatestFromDb treats as "key absent". If the SharedDomains Flush path
-// drops the delete-diff when collapsing `unwindChangeset`, the step-1
-// tombstone survives in MDBX, and because reads take the newest step first,
-// the orphan tombstone becomes the new "latest" even though the older step-0
-// entry was restored. The account then appears deleted rather than being
-// returned to its pre-unwind value.
+// keeps only the step-1 diff when collapsing `unwindChangeset`, the unwind
+// removes the tombstone but keeps the step-0 row, so the account gets its
+// block-5 value back instead of its block-0 value.
 //
 // The test must go through doms.Unwind()+doms.Flush() (not rwTx.Unwind
 // directly) because the buggy code paths live in TemporalMemBatch.Unwind
@@ -1335,23 +1333,13 @@ func TestSharedDomain_UnwindWithDeleteAcrossStepBoundary(t *testing.T) {
 	require.NoError(doms.Flush(ctx, rwTx))
 
 	// Assertion 1: addr must be restored to acc1 (the block-0 value).
-	// Pre-fix failure mode: TemporalMemBatch.Unwind collapses both diff
-	// entries into the same "addr" map key; only one survives (the
-	// sorted-last one, which is the step-0 entry). Flush replays only
-	// that one, leaving the step-1 tombstone in MDBX. getLatestFromDb looks
-	// at the newest step first, finds the tombstone, and the caller reads
-	// "addr is absent" instead of acc1.
 	v, _, err = rwTx.GetLatest(kv.AccountsDomain, addr, kv.GetLatestOptions{})
 	require.NoError(err)
-	require.NotEmptyf(v,
-		"post-unwind: addr must be restored (got empty slice — step-1 tombstone "+
-			"was not cleaned up; getLatestFromDb reads it as 'deleted')")
+	require.NotEmpty(v, "post-unwind: addr must be restored")
 	var post accounts.Account
 	require.NoError(accounts.DeserialiseV3(&post, v))
 	require.Equal(uint64(1), post.Nonce,
-		"post-unwind: nonce must be block-0 value (1); got %d — restore wrote "+
-			"wrong step entry or was shadowed by a stale higher-step tombstone",
-		post.Nonce)
+		"post-unwind: nonce must be the block-0 value; 2 means that the step-0 diff was lost")
 	require.Equal(uint64(100), post.Balance.Uint64())
 
 	// Assertion 2: no addr rows with step > unwindTarget/stepSize. This

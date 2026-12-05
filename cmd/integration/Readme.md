@@ -64,7 +64,7 @@ In Erigon3 - better do `rm -rf chaindata`
 In Erigon3 - better do `rm -rf chaindata`
 
 ```sh
-0. You will need 2x disk space (can be different disks).
+0. You will need 2x disk space (can be different disks). Step 5 needs space for one more chaindata on the new disk.
 1. Stop Erigon
 2. Build integration: cd erigon; make integration
 3. Run: ./build/bin/integration mdbx_to_mdbx --datadir /existing/erigon/path/ --chaindata /existing/erigon/path/chaindata/ --chaindata.to /erigon-new/chaindata/
