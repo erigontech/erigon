@@ -151,6 +151,7 @@ func TestGetDutiesProposerHistoricalFuluAndGloasForkEpochUsesRecomputed(t *testi
 		require.NoError(t, validators.AddValidator(validator, uint64(index), 0))
 		return true
 	})
+	validators.SetSlot(slot)
 	handler.stateReader = historical_states_reader.NewHistoricalStatesReader(cfg, nil, validators, preState, nil, handler.syncedData)
 	require.NoError(t, archivedState.UpgradeToFulu())
 	expected := firstEpochProposers(archivedState)
