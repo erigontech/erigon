@@ -162,7 +162,8 @@ func TestCustomTracePublishesFilesAfterCompletedReplay(t *testing.T) {
 	t.Run("cancel_during_build", func(t *testing.T) { testCustomTracePublication(t, true) })
 }
 
-func testCustomTracePublication(t *testing.T, cancelDuringBuild bool) {
+func completedReceiptReplay(t *testing.T) (kv.TemporalRwDB, stagedsync.CustomTraceCfg) {
+	t.Helper()
 	ctx := t.Context()
 	dirs := datadir.New(t.TempDir())
 	db := temporaltest.NewTestDB(t, dirs, temporaltest.WithStepSize(4))
@@ -183,30 +184,33 @@ func testCustomTracePublication(t *testing.T, cancelDuringBuild bool) {
 	require.NoError(t, batch.Replace(ctx, target, target))
 	require.NoError(t, rawtemporaldb.AppendReceiptMetadata(batch.WriterForBlock(doms, tx, 1, common.Hash{1}), 1, 21_000, 0, 4))
 	require.NoError(t, doms.Commit(ctx, tx, func(kv.RwTx) error { return batch.Finish(ctx, reader) }))
+	return db, cfg
+}
 
-	// The previous batch is building only step 0. Hold it until the command is waiting for files.
+func testCustomTracePublication(t *testing.T, cancelDuringBuild bool) {
+	db, cfg := completedReceiptReplay(t)
 	agg := db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
-	started, release := make(chan struct{}), make(chan struct{})
-	agg.SetMaintenanceObserver(func(ctx context.Context, event dbstate.MaintenanceEvent) {
-		if event.Point == dbstate.MaintenanceBuildStarted {
-			close(started)
-			select {
-			case <-release:
-			case <-ctx.Done():
-			}
-		}
-	})
-	require.NoError(t, db.BuildFiles2(ctx, 0, 1, 3, false))
-	previousBuild := agg.WaitForBuildAndMerge(ctx)
-	select {
-	case <-started:
-	case <-previousBuild:
-		t.Fatal("the previous build finished before collation started")
-	}
-	agg.SetMaintenanceObserver(nil)
 	synctest.Test(t, func(t *testing.T) {
-		// Join the file jobs that run under the test clock before leaving the bubble.
 		defer agg.StopMaintenance()
+		// Hold the previous batch's step 0 build until the command is waiting for files.
+		started, release := make(chan struct{}), make(chan struct{})
+		agg.SetMaintenanceObserver(func(ctx context.Context, event dbstate.MaintenanceEvent) {
+			if event.Point == dbstate.MaintenanceBuildStarted {
+				close(started)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			}
+		})
+		require.NoError(t, db.BuildFiles2(t.Context(), 0, 1, 3, false))
+		synctest.Wait()
+		select {
+		case <-started:
+		default:
+			t.Fatal("the previous build did not reach collation")
+		}
+		agg.SetMaintenanceObserver(nil)
 		runCtx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		result := make(chan error, 1)
@@ -218,17 +222,17 @@ func testCustomTracePublication(t *testing.T, cancelDuringBuild bool) {
 			assert.Empty(t, result, "the command must drain the running build before returning")
 		}
 		close(release)
-		<-previousBuild
 		if cancelDuringBuild {
 			require.ErrorIs(t, <-result, context.Canceled)
 		} else {
 			require.NoError(t, <-result)
 		}
 	})
-	if cancelDuringBuild {
-		return
-	}
-	require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+	require.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
+		if cancelDuringBuild {
+			require.EqualValues(t, 4, tx.Debug().TxNumsInFiles(kv.ReceiptDomain), "only the previous build should publish")
+			return nil
+		}
 		// Block 2 ends at transaction 8. Only the first two four-transaction steps can be published.
 		require.Equal(t, uint64(8), tx.Debug().TxNumsInFiles(kv.ReceiptDomain))
 		value, found, _, _, err := tx.Debug().GetLatestFromFiles(kv.ReceiptDomain, rawtemporaldb.LogIndexAfterTxKey, 8)
@@ -237,6 +241,74 @@ func testCustomTracePublication(t *testing.T, cancelDuringBuild bool) {
 		require.Equal(t, []byte{1}, value)
 		return nil
 	}))
+}
+
+func TestCustomTraceFinishesFileBuildOnCancel(t *testing.T) {
+	db, cfg := completedReceiptReplay(t)
+	agg := db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	agg.SetMaintenanceObserver(func(_ context.Context, event dbstate.MaintenanceEvent) {
+		if event.Point == dbstate.MaintenanceBuildStarted {
+			cancel()
+		}
+	})
+	require.ErrorIs(t, stagedsync.SpawnCustomTrace(cfg, ctx, log.New()), context.Canceled)
+	files := agg.BeginFilesRo()
+	defer files.Close()
+	require.EqualValues(t, 8, files.TxNumsInFiles(kv.ReceiptDomain))
+}
+
+type failPruneDuringBuild struct {
+	kv.TemporalRwDB
+	dbstate.HasAgg
+	err error
+}
+
+func (db failPruneDuringBuild) UpdateTemporal(ctx context.Context, f func(kv.TemporalRwTx) error) error {
+	if db.Agg().(*dbstate.Aggregator).HasBackgroundFilesBuild2() {
+		return db.err
+	}
+	return db.TemporalRwDB.UpdateTemporal(ctx, f)
+}
+
+func TestCustomTraceWaitsForPublicationOnPruneError(t *testing.T) {
+	ctx := t.Context()
+	seed, chain := rpcdaemontest.CreateTestExecModuleNoInsert(t)
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(seed.Cfg().Genesis), execmoduletester.WithStepSize(5))
+	agg := m.DB.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
+	agg.SetProduceMod(false)
+	require.NoError(t, m.InsertChain(chain.Slice(0, 7)))
+	// Make the replay's first step eligible for collation.
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error { return tx.ClearTable(kv.ChangeSets3) }))
+	require.NoError(t, stagedsync.StageCustomTraceReset(ctx, m.DB, stagedsync.Produce{ReceiptDomain: true}))
+
+	synctest.Test(t, func(t *testing.T) {
+		defer agg.StopMaintenance()
+		release := make(chan struct{})
+		agg.SetMaintenanceObserver(func(ctx context.Context, event dbstate.MaintenanceEvent) {
+			if event.Point == dbstate.MaintenanceFilesBuilt {
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			}
+		})
+		pruneErr := errors.New("prune interrupted")
+		db := failPruneDuringBuild{m.DB, m.DB.(dbstate.HasAgg), pruneErr}
+		syncCfg := m.Cfg().Sync
+		syncCfg.MaxReorgDepth = 1
+		cfg := stagedsync.StageCustomTraceCfg([]string{"receipt"}, db, m.Dirs, m.BlockReader, m.ChainConfig, m.Engine, m.Cfg().Genesis, syncCfg)
+		result := make(chan error, 1)
+		go func() { result <- stagedsync.SpawnCustomTrace(cfg, t.Context(), m.Log) }()
+		synctest.Wait()
+		assert.Empty(t, result, "replay returned before its snapshot was published")
+		close(release)
+		require.ErrorIs(t, <-result, pruneErr)
+		files := agg.BeginFilesRo()
+		defer files.Close()
+		require.EqualValues(t, 5, files.TxNumsInFiles(kv.ReceiptDomain))
+	})
 }
 
 type afterReceiptBackfillCommit struct {

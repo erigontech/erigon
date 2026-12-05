@@ -159,13 +159,46 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 	}
 
 	log.Info("[stage_custom_trace] start params", "produce", cfg.Produce)
-	txNumsReader := cfg.ExecArgs.BlockReader.TxnumReader()
 
 	// what this re-derives lags the state until it finishes, and must not clamp the files it
 	// re-executes from
 	defer unalignProduced(agg, cfg.Produce)()
 
 	defer cfg.ExecArgs.BlockReader.Snapshots().(*blocksnapshots.RoSnapshots).MadvNormal().DisableReadAhead()
+	if err := replayCustomTraceBatches(ctx, cfg, agg, logger); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	tx, err := cfg.db.BeginTemporalRo(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	log.Info("SpawnCustomTrace finish",
+		"accounts", tx.Debug().DomainProgress(kv.AccountsDomain),
+		"receipts", tx.Debug().DomainProgress(kv.ReceiptDomain),
+		"rcache", tx.Debug().DomainProgress(kv.RCacheDomain))
+
+	txNumsReader := cfg.ExecArgs.BlockReader.TxnumReader()
+	if cfg.Produce.ReceiptDomain {
+		if err := integrity.ValidateDomainProgress(ctx, cfg.db, kv.ReceiptDomain, txNumsReader); err != nil {
+			return err
+		}
+	}
+	if cfg.Produce.RCacheDomain {
+		if err := integrity.ValidateDomainProgress(ctx, cfg.db, kv.RCacheDomain, txNumsReader); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func replayCustomTraceBatches(ctx context.Context, cfg CustomTraceCfg, agg *dbstate.Aggregator, logger log.Logger) error {
+	// Keep the domains unaligned until all scheduled files are published, including on error.
+	defer waitForCustomTraceFiles(ctx, agg, logger)
 	prune := func() error {
 		return cfg.db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
 			_, err := tx.PruneSmallBatches(ctx, 10*time.Hour)
@@ -183,10 +216,8 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 		}
 		// Publication can still be pending when replay is already complete. BuildFiles2
 		// ignores overlapping requests, so read the final range after the previous build publishes.
-		if batch.end == batch.target && agg.HasBackgroundFilesBuild2() {
-			if err := waitForCustomTraceFiles(ctx, agg, logger); err != nil {
-				return err
-			}
+		if batch.end == batch.target {
+			waitForCustomTraceFiles(ctx, agg, logger)
 		}
 		if err := buildCustomTraceFiles(ctx, cfg, batch.end); err != nil {
 			return err
@@ -197,38 +228,11 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 			}
 		}
 		if batch.end == batch.target {
-			break
+			return nil
 		}
 		target = batch.target
 		indexCursor = batch.end
 	}
-
-	if err := waitForCustomTraceFiles(ctx, agg, logger); err != nil {
-		return err
-	}
-
-	tx, err := cfg.db.BeginTemporalRo(context.Background())
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	log.Info("SpawnCustomTrace finish",
-		"accounts", tx.Debug().DomainProgress(kv.AccountsDomain),
-		"receipts", tx.Debug().DomainProgress(kv.ReceiptDomain),
-		"rcache", tx.Debug().DomainProgress(kv.RCacheDomain))
-
-	if cfg.Produce.ReceiptDomain {
-		if err := integrity.ValidateDomainProgress(ctx, cfg.db, kv.ReceiptDomain, txNumsReader); err != nil {
-			return err
-		}
-	}
-	if cfg.Produce.RCacheDomain {
-		if err := integrity.ValidateDomainProgress(ctx, cfg.db, kv.RCacheDomain, txNumsReader); err != nil {
-			return err
-		}
-	}
-
-	return nil
 }
 
 type customTraceRange struct {
@@ -353,20 +357,27 @@ func buildCustomTraceFiles(ctx context.Context, cfg CustomTraceCfg, endTxNum uin
 	}); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	toStep := kv.Step(endTxNum / cfg.db.StepSize())
-	return cfg.db.BuildFiles2(ctx, fromStep, toStep, collateToTxNum, true)
+	// Replay may stop submitting batches while an accepted build is still publishing.
+	return cfg.db.BuildFiles2(context.WithoutCancel(ctx), fromStep, toStep, collateToTxNum, true)
 }
 
-func waitForCustomTraceFiles(ctx context.Context, agg *dbstate.Aggregator, logger log.Logger) error {
-	// Keep the domains unaligned until publication finishes, even on cancellation.
-	done := agg.WaitForBuildAndMerge(context.WithoutCancel(ctx))
+func waitForCustomTraceFiles(ctx context.Context, agg *dbstate.Aggregator, logger log.Logger) {
+	done := make(chan struct{})
+	go func() {
+		agg.JoinFileJobs()
+		close(done)
+	}()
 	interrupted := ctx.Done()
 	logEvery := time.NewTicker(20 * time.Second)
 	defer logEvery.Stop()
 	for {
 		select {
 		case <-done:
-			return ctx.Err()
+			return
 		case <-interrupted:
 			logger.Warn("[snapshots] user has interrupted process, waiting for build & merge files")
 			interrupted = nil
