@@ -1024,9 +1024,10 @@ func TestComputeLeafRefsAllocations(t *testing.T) {
 		if len(f.hashes) == 0 {
 			want = 0
 		}
-		allocs := testing.AllocsPerRun(10, func() { _, _ = ComputeLeafRefs(f.key, f.data) })
-		if want == 0 || !race.Enabled {
-			require.Equal(t, want, allocs, "key %x", f.key)
+		if want != 0 && race.Enabled {
+			continue
 		}
+		allocs := testing.AllocsPerRun(10, func() { _, _ = ComputeLeafRefs(f.key, f.data) })
+		require.Equal(t, want, allocs, "key %x", f.key)
 	}
 }
