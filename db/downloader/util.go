@@ -154,9 +154,10 @@ func ensureCantLeaveDir(fName, root string) (string, error) {
 	return filepath.ToSlash(fName), nil // torrent names are slash-separated
 }
 
-// BuildTorrentIfNeed creates a hybrid (BitTorrent v1 and v2) .torrent for fName if there isn't one.
+// BuildTorrentIfNeed creates a .torrent for fName if there isn't one. It is hybrid (BitTorrent v1
+// and v2) when dbg.DownloaderHybridTorrents is set and fName is not nested.
 func BuildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *AtomicTorrentFS) (ok bool, err error) {
-	return buildTorrentIfNeed(ctx, fName, root, torrentFiles, true)
+	return buildTorrentIfNeed(ctx, fName, root, torrentFiles, dbg.DownloaderHybridTorrents)
 }
 
 func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *AtomicTorrentFS, hybrid bool) (ok bool, err error) {
@@ -180,7 +181,8 @@ func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *A
 
 	fPath := filepath.Join(root, fName)
 
-	if !hybrid {
+	// A nested name would be a v2 file tree path component containing "/".
+	if !hybrid || strings.Contains(fName, "/") {
 		info := &metainfo.Info{PieceLength: downloadercfg.DefaultPieceSize}
 		if err = info.BuildFromFilePath(fPath); err != nil {
 			return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)

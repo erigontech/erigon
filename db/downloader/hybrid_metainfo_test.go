@@ -12,75 +12,96 @@ import (
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 )
 
+func enableHybridTorrents(t *testing.T) {
+	prev := dbg.DownloaderHybridTorrents
+	dbg.DownloaderHybridTorrents = true
+	t.Cleanup(func() { dbg.DownloaderHybridTorrents = prev })
+}
+
+func writeSnapshot(t *testing.T, root, name string, size int) []byte {
+	data := make([]byte, size)
+	_, _ = rand.NewChaCha8([32]byte{byte(size)}).Read(data)
+	path := filepath.Join(root, filepath.FromSlash(name))
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, data, 0o644))
+	return data
+}
+
+func buildAndLoadTorrent(t *testing.T, root, name string) (*metainfo.MetaInfo, metainfo.Info) {
+	created, err := BuildTorrentIfNeed(t.Context(), name, root, NewAtomicTorrentFS(root))
+	require.NoError(t, err)
+	require.True(t, created)
+	mi, err := metainfo.LoadFromFile(filepath.Join(root, filepath.FromSlash(name)+".torrent"))
+	require.NoError(t, err)
+	info, err := mi.UnmarshalInfo()
+	require.NoError(t, err)
+	return mi, info
+}
+
 func TestBuildTorrentIfNeedMakesHybridMetainfo(t *testing.T) {
+	enableHybridTorrents(t)
 	const pieceLength = downloadercfg.DefaultPieceSize
-	for _, tc := range []struct {
-		name string
-		size int
-	}{
-		{"v1.0-000000-000500-headers.seg", 1},
-		{"v1.0-000000-000500-bodies.seg", merkle.BlockSize + 1},
-		{"idx/v1.0-accounts.0-64.ef", pieceLength},
-		{"domain/v2.0-accounts.0-1024.kv", 2*pieceLength + 123},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require := require.New(t)
-			root := t.TempDir()
-			data := make([]byte, tc.size)
-			rng := rand.NewChaCha8([32]byte{byte(tc.size)})
-			_, _ = rng.Read(data)
-			path := filepath.Join(root, filepath.FromSlash(tc.name))
-			require.NoError(os.MkdirAll(filepath.Dir(path), 0o755))
-			require.NoError(os.WriteFile(path, data, 0o644))
+	for _, size := range []int{1, merkle.BlockSize + 1, pieceLength, 2*pieceLength + 123} {
+		require := require.New(t)
+		root := t.TempDir()
+		const name = "v1.0-000000-000500-headers.seg"
+		data := writeSnapshot(t, root, name, size)
+		mi, info := buildAndLoadTorrent(t, root, name)
 
-			tf := NewAtomicTorrentFS(root)
-			created, err := BuildTorrentIfNeed(t.Context(), tc.name, root, tf)
-			require.NoError(err)
-			require.True(created)
+		require.True(info.HasV1())
+		require.True(info.HasV2())
+		require.False(info.IsDir())
+		require.Equal(name, info.Name)
+		require.EqualValues(size, info.Length)
+		v1Pieces, err := metainfo.GeneratePieces(bytes.NewReader(data), pieceLength, nil)
+		require.NoError(err)
+		require.Equal(v1Pieces, info.Pieces)
 
-			mi, err := metainfo.LoadFromFile(filepath.Join(root, filepath.FromSlash(tc.name)+".torrent"))
-			require.NoError(err)
-			info, err := mi.UnmarshalInfo()
-			require.NoError(err)
+		files := info.UpvertedFiles()
+		require.Len(files, 1)
+		require.Empty(files[0].BestPath())
+		require.True(files[0].PiecesRoot.Ok)
+		wholeFile := merkle.NewHash()
+		_, _ = wholeFile.Write(data)
+		require.Equal(wholeFile.Sum(nil), files[0].PiecesRoot.Value[:])
+		require.NoError(metainfo.ValidatePieceLayers(mi.PieceLayers, &info.FileTree, info.PieceLength))
 
-			require.True(info.HasV1())
-			require.True(info.HasV2())
-			require.False(info.IsDir())
-			require.Equal(tc.name, info.Name)
-			require.EqualValues(tc.size, info.Length)
-			v1Pieces, err := metainfo.GeneratePieces(bytes.NewReader(data), pieceLength, nil)
-			require.NoError(err)
-			require.Equal(v1Pieces, info.Pieces)
-
-			files := info.UpvertedFiles()
-			require.Len(files, 1)
-			require.Empty(files[0].BestPath())
-			require.EqualValues(tc.size, files[0].Length)
-			require.True(files[0].PiecesRoot.Ok)
-			wholeFile := merkle.NewHash()
-			_, _ = wholeFile.Write(data)
-			require.Equal(wholeFile.Sum(nil), files[0].PiecesRoot.Value[:])
-
-			require.NoError(metainfo.ValidatePieceLayers(mi.PieceLayers, &info.FileTree, info.PieceLength))
-			require.Equal(tc.size > pieceLength, len(mi.PieceLayers) == 1)
-
-			spec, err := torrent.TorrentSpecFromMetaInfoErr(mi)
-			require.NoError(err)
-			require.True(spec.InfoHashV2.Ok)
-		})
+		spec, err := torrent.TorrentSpecFromMetaInfoErr(mi)
+		require.NoError(err)
+		require.True(spec.InfoHashV2.Ok)
 	}
+}
+
+// Releases whose torrent client lays a v2 single-file torrent out as a directory would misplace
+// hybrid snapshots, so hybrid generation is opt-in.
+func TestBuildTorrentIfNeedDefaultsToV1(t *testing.T) {
+	root := t.TempDir()
+	writeSnapshot(t, root, "v1.0-000000-000500-headers.seg", 3)
+	_, info := buildAndLoadTorrent(t, root, "v1.0-000000-000500-headers.seg")
+	require.False(t, info.HasV2())
+}
+
+// A nested name can't be a single v2 file tree path component.
+func TestBuildTorrentIfNeedNestedNameStaysV1(t *testing.T) {
+	enableHybridTorrents(t)
+	root := t.TempDir()
+	writeSnapshot(t, root, "idx/v1.0-accounts.0-64.ef", 3)
+	_, info := buildAndLoadTorrent(t, root, "idx/v1.0-accounts.0-64.ef")
+	require.False(t, info.HasV2())
+	require.Equal(t, "idx/v1.0-accounts.0-64.ef", info.Name)
 }
 
 // chain.toml consumers on older nodes reject v2 metadata, so its torrent stays v1.
 func TestBuildChainTomlTorrentStaysV1(t *testing.T) {
+	enableHybridTorrents(t)
 	require := require.New(t)
 	snapDir := t.TempDir()
 	require.NoError(os.WriteFile(ChainTomlPath(snapDir), []byte("[a]\n"), 0o644))
-	tf := NewAtomicTorrentFS(snapDir)
-	_, err := BuildChainTomlTorrent(snapDir, tf)
+	_, err := BuildChainTomlTorrent(snapDir, NewAtomicTorrentFS(snapDir))
 	require.NoError(err)
 	mi, err := metainfo.LoadFromFile(ChainTomlPath(snapDir) + ".torrent")
 	require.NoError(err)
@@ -90,12 +111,11 @@ func TestBuildChainTomlTorrentStaysV1(t *testing.T) {
 }
 
 func TestHybridSnapshotVerifiesComplete(t *testing.T) {
+	enableHybridTorrents(t)
 	require := require.New(t)
 	test := newDownloaderTest(t)
 	name := "v1.0-000000-000500-headers.seg"
-	data := make([]byte, 2*downloadercfg.DefaultPieceSize+123)
-	_, _ = rand.NewChaCha8([32]byte{}).Read(data)
-	require.NoError(os.WriteFile(filepath.Join(test.dirs.Snap, name), data, 0o644))
+	writeSnapshot(t, test.dirs.Snap, name, 2*downloadercfg.DefaultPieceSize+123)
 	require.NoError(test.downloader.AddNewSeedableFile(t.Context(), name))
 	require.NoError(test.downloader.VerifyData(test.downloader.ctx, nil, false))
 	tt, ok := test.downloader.torrentsByName[name]
