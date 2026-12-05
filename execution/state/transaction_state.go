@@ -380,6 +380,7 @@ func (ibs *TransactionState) ResetReader(stateReader StateReader) {
 	ibs.accessList = accessList{addresses: make(map[accounts.Address]int)}
 	ibs.sdProbe = nil
 	ibs.committedBase = nil
+	ibs.deferredCredits = nil
 	ibs.journal.dirties = make(map[accounts.Address]int)
 	ibs.transientStorage = newTransientStorage()
 	if cap(ibs.journal.entries) > maxKeptJournalEntries {

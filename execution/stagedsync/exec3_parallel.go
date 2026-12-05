@@ -2316,7 +2316,7 @@ func precompileCallRunsOutOfGas(txTask *exec.TxTask, to accounts.Address) bool {
 // be merged into the recorded read set.
 func applyDeferredCredits(credits map[accounts.Address]uint256.Int, version state.Version, vm *state.VersionMap, stateReader state.StateReader, reads *state.ReadSet) (*state.WriteSet, error) {
 	writes := &state.WriteSet{}
-	reader := state.NewVersionedStateReader(version.TxIndex, state.ReadSet{}, vm, stateReader)
+	reader := vm.ApplyView(version.TxIndex, stateReader)
 	for addr, amount := range credits {
 		acc, err := reader.ReadAccountData(addr)
 		if err != nil {

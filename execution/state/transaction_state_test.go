@@ -1299,6 +1299,7 @@ func TestResetReaderReleasesWhatATransactionGrew(t *testing.T) {
 	ibs.readSelfDestructMemo(addr)
 	_, err := ibs.committedAccount(addr)
 	require.NoError(t, err)
+	ibs.deferredCredits = map[accounts.Address]uint256.Int{addr: *uint256.NewInt(7)}
 	ibs.Reset()
 	require.NotZero(t, ibs.accessList.entries(), "Reset keeps the access list's peak")
 
@@ -1307,6 +1308,7 @@ func TestResetReaderReleasesWhatATransactionGrew(t *testing.T) {
 	require.Zero(t, ibs.accessList.entries())
 	require.Nil(t, ibs.sdProbe)
 	require.Nil(t, ibs.committedBase)
+	require.Nil(t, ibs.deferredCredits)
 	ibs.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(1))))
 	require.True(t, ibs.AddressInAccessList(addr))
 }
