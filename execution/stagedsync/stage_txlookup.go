@@ -212,13 +212,8 @@ func PruneTxLookup(s *PruneState, tx kv.RwTx, cfg TxLookupCfg, ctx context.Conte
 
 	newestToDelete := rawdb.TxLookupKey(blockTo-1, common.Hash{})
 
-	c, err := tx.Cursor(kv.TxLookup)
-	if err != nil {
-		return err
-	}
-	defer c.Close()
 	for pruneCtx.Err() == nil {
-		k, _, err := c.Last()
+		k, err := kv.LastKey(tx, kv.TxLookup)
 		if err != nil {
 			return err
 		}

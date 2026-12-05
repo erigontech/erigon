@@ -154,12 +154,12 @@ func openRawDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, log
 	if !applyMigrations || opts.GetLabel() != dbcfg.ChainDB {
 		return db, nil
 	}
-	legacyTxLookup, err := migrations.HasLegacyTxLookup(db)
+	needsUpgrade, err := migrations.NeedsUpgrade(db)
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
-	if legacyTxLookup {
+	if needsUpgrade {
 		db.Close()
 		if err := applyExclusive(); err != nil {
 			return nil, err

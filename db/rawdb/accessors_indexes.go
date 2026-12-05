@@ -43,14 +43,16 @@ func TxLookupKey(blockNum uint64, txnHash common.Hash) []byte {
 // ReadTxLookupEntry retrieves the positional metadata associated with a transaction
 // hash to allow retrieving the transaction or receipt by hash.
 // It does one seek per bucket in the table, newest first.
-func ReadTxLookupEntry(db kv.Getter, txnHash common.Hash) (blockNumber *uint64, txNum *uint64, err error) {
+func ReadTxLookupEntry(tx kv.Tx, txnHash common.Hash) (blockNumber *uint64, txNum *uint64, err error) {
+	c, err := tx.Cursor(kv.TxLookup)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer c.Close()
 	seek := append(make([]byte, 4, 4+len(txnHash)), txnHash[:]...)
 	for {
-		var k, v []byte
-		if err := db.ForAmount(kv.TxLookup, seek, 1, func(foundK, foundV []byte) error {
-			k, v = foundK, foundV
-			return nil
-		}); err != nil {
+		k, v, err := c.Seek(seek)
+		if err != nil {
 			return nil, nil, err
 		}
 		if k == nil {

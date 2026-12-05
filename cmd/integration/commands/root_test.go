@@ -78,9 +78,9 @@ func TestOpenRawDBUpgradesTxLookupWithoutPendingMigrations(t *testing.T) {
 	db, err := openRawDB(t.Context(), opts, true, logger)
 	require.NoError(t, err)
 	defer db.Close()
-	legacy, err := migrations.HasLegacyTxLookup(db)
+	needsUpgrade, err := migrations.NeedsUpgrade(db)
 	require.NoError(t, err)
-	require.False(t, legacy)
+	require.False(t, needsUpgrade)
 }
 
 func TestOpenRawDBCreatesTableAfterUncleanShutdown(t *testing.T) {

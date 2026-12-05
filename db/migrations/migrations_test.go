@@ -388,35 +388,61 @@ func TestTxLookupUpgradeKeepsRows(t *testing.T) {
 	}
 }
 
-type failingUpdateDB struct{ kv.RwDB }
+type failingDB struct {
+	kv.RwDB
+	table string
+}
 
-func (failingUpdateDB) Update(context.Context, func(tx kv.RwTx) error) error {
-	return errors.New("disk full")
+func (db failingDB) Update(ctx context.Context, f func(tx kv.RwTx) error) error {
+	return db.RwDB.Update(ctx, func(tx kv.RwTx) error { return f(failingTx{tx, db.table}) })
+}
+
+type failingTx struct {
+	kv.RwTx
+	table string
+}
+
+func (tx failingTx) Put(table string, k, v []byte) error {
+	if table == tx.table {
+		return errors.New("disk full")
+	}
+	return tx.RwTx.Put(table, k, v)
+}
+
+func (tx failingTx) ClearTable(table string) error {
+	if table == tx.table {
+		return errors.New("disk full")
+	}
+	return tx.RwTx.ClearTable(table)
 }
 
 func TestFailedApplyKeepsTxLookupAndVersionInSync(t *testing.T) {
-	db, migrationsDB := mdbxtest.NewTestDB(t, dbcfg.ChainDB), newTestMigrationsDB(t)
-	migrator := NewMigrator(dbcfg.ChainDB)
-	last := len(migrator.Migrations) - 1
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return tx.Put(kv.TxLookup, make([]byte, length.Hash), make([]byte, 16))
-	}))
-	require.NoError(t, migrationsDB.Update(t.Context(), func(tx kv.RwTx) error {
-		for _, m := range migrator.Migrations[:last] {
-			if err := tx.Put(kv.Migrations, []byte(m.Name), []byte{1}); err != nil {
+	for _, failingTable := range []string{kv.TxLookup, kv.DatabaseInfo} {
+		t.Run(failingTable, func(t *testing.T) {
+			db, migrationsDB := mdbxtest.NewTestDB(t, dbcfg.ChainDB), newTestMigrationsDB(t)
+			migrator := NewMigrator(dbcfg.ChainDB)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				return tx.Put(kv.TxLookup, make([]byte, length.Hash), make([]byte, 16))
+			}))
+			require.NoError(t, migrationsDB.Update(t.Context(), func(tx kv.RwTx) error {
+				for _, m := range migrator.Migrations {
+					if err := tx.Put(kv.Migrations, []byte(m.Name), []byte{1}); err != nil {
+						return err
+					}
+				}
+				return nil
+			}))
+			require.ErrorContains(t, migrator.Apply(failingDB{db, failingTable}, migrationsDB, t.TempDir(), "", log.New()), "disk full")
+			legacy, err := HasLegacyTxLookup(db)
+			require.NoError(t, err)
+			require.True(t, legacy)
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+				_, _, _, stamped, err := rawdb.ReadDBSchemaVersion(tx)
+				require.False(t, stamped)
 				return err
-			}
-		}
-		return nil
-	}))
-	require.Error(t, migrator.Apply(db, failingUpdateDB{migrationsDB}, t.TempDir(), "", log.New()))
-	legacy, err := HasLegacyTxLookup(db)
-	require.NoError(t, err)
-	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		_, _, _, stamped, err := rawdb.ReadDBSchemaVersion(tx)
-		require.Equal(t, stamped, !legacy)
-		return err
-	}))
+			}))
+		})
+	}
 }
 
 func TestVerifyVersionRefusesNewerDB(t *testing.T) {

@@ -2,7 +2,7 @@
 
 ### Breaking Changes
 
-- db: the transaction lookup table in `chaindata` is now ordered by block, so prune no longer scans it. The first start converts the table, and the DB schema version becomes 7.3: older Erigon versions and an older local `rpcdaemon --datadir` refuse the datadir. To downgrade, remove `chaindata/`. Stop a local `rpcdaemon` before the first start and upgrade it together with `erigon` (#27312).
+- db: the transaction lookup table in `chaindata` is now ordered by block, so prune no longer scans it. The first start converts the table, and the DB schema version becomes 7.3: older Erigon versions and an older local `rpcdaemon --datadir` refuse the datadir. To downgrade, remove `chaindata/`. Stop a local `rpcdaemon` before the first start. The private KV API is now version 7.5.0: upgrade standalone `rpcdaemon` and `txpool` together with `erigon` (#27312).
 
 # Erigon v3.9.0 — TBD
 
