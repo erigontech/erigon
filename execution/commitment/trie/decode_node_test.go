@@ -52,26 +52,26 @@ func leafOf(t *testing.T, val []byte) []byte {
 	return encodeList(t, append([]byte{0x20}, bytes.Repeat([]byte{3}, 31)...), val)
 }
 
-// TestDecodeNode: an account trie's leaf decodes into an account whose
+// TestDecodeStateNode: an account trie's leaf decodes into an account whose
 // storage is known by hash; nodes no state trie holds are refused, a
 // key-less short node with an error, not a panic.
-func TestDecodeNode(t *testing.T) {
+func TestDecodeStateNode(t *testing.T) {
 	storageRoot := common.Hash{1}
 	leaf := accountLeaf(t, storageRoot)
 	h := crypto.Keccak256Hash(leaf)
 
 	// The leaf's key holds 62 nibbles.
-	n, err := DecodeNode(leaf, 2, false)
+	n, err := DecodeStateNode(leaf, 2, false)
 	require.NoError(t, err)
 	acc := n.(*ShortNode).Val.(*AccountNode)
 	require.Equal(t, storageRoot, acc.Root)
 	require.Equal(t, NewHashNode(storageRoot[:]), acc.Storage)
-	n, err = DecodeNode(leaf, 66, true)
+	n, err = DecodeStateNode(leaf, 66, true)
 	require.NoError(t, err)
 	require.IsType(t, ValueNode{}, n.(*ShortNode).Val)
 
 	for _, val := range []string{"f8", "b8", "f901", "c301b901", "c28501", "c2c501", "c0", "c3010203"} {
-		_, err := DecodeNode(leafOf(t, common.FromHex(val)), 2, false)
+		_, err := DecodeStateNode(leafOf(t, common.FromHex(val)), 2, false)
 		require.ErrorContains(t, err, "account leaf", val)
 	}
 
@@ -80,10 +80,19 @@ func TestDecodeNode(t *testing.T) {
 	branch := slices.Clone(empty)
 	branch[0], branch[1] = h[:], h[:]
 	// Hash children of a branch at a key's last nibble end at the key.
-	_, err = DecodeNode(encodeList(t, append(branch, []byte{})...), 63, false)
+	_, err = DecodeStateNode(encodeList(t, append(branch, []byte{})...), 63, false)
 	require.NoError(t, err)
-	_, err = DecodeNode(encodeList(t, append(branch, []byte{})...), 127, true)
+	_, err = DecodeStateNode(encodeList(t, append(branch, []byte{})...), 127, true)
 	require.NoError(t, err)
+
+	// A branch of 16 hashes is the longest node.
+	full := slices.Repeat([]any{h[:]}, 16)
+	longest := encodeList(t, append(slices.Clone(full), []byte{})...)
+	require.Len(t, longest, maxStateNodeSize)
+	_, err = DecodeStateNode(longest, 0, false)
+	require.NoError(t, err)
+	oversized := encodeList(t, append(slices.Clone(full), []byte{0xff})...)
+	require.Len(t, oversized, maxStateNodeSize+1)
 
 	withLeaf := slices.Clone(branch)
 	withLeaf[0] = rlp.RawValue(encodeList(t, []byte{0x31}, []byte{1}))
@@ -107,10 +116,10 @@ func TestDecodeNode(t *testing.T) {
 		"embedded empty branch":     {encodeList(t, append(withEmpty, []byte{})...), 0, false, "fewer than two children"},
 		"extension without nibbles": {encodeList(t, []byte{0}, h[:]), 0, false, "extension without nibbles"},
 		"keyless":                   {encodeList(t, []byte{}, h[:]), 0, false, "without a key"},
-		"oversized":                 {encodeList(t, append([]byte{0}, make([]byte, 4<<20)...), h[:]), 0, false, "over 532"},
+		"oversized":                 {oversized, 0, false, "over 532"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := DecodeNode(tc.enc, tc.depth, tc.storage)
+			_, err := DecodeStateNode(tc.enc, tc.depth, tc.storage)
 			require.ErrorContains(t, err, tc.err)
 		})
 	}
@@ -154,7 +163,7 @@ func TestResolve(t *testing.T) {
 			return nil, nil
 		}
 		decoded++
-		return DecodeNode(enc, len(path), storage)
+		return DecodeStateNode(enc, len(path), storage)
 	}
 	path := func(key []byte) []byte { return nibblizeKey(key, false) }
 

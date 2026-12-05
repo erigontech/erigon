@@ -112,7 +112,7 @@ func (s *witnessState) decode(path []byte, hash common.Hash, storage bool) (trie
 	if s.decodable--; s.decodable < 0 {
 		return nil, errNodeLimit
 	}
-	n, err := trie.DecodeNode(enc, len(path), storage)
+	n, err := trie.DecodeStateNode(enc, len(path), storage)
 	if err != nil {
 		return nil, fmt.Errorf("witness node %x: %w", hash, err)
 	}
