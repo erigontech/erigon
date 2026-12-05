@@ -45,6 +45,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/u256"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/kvcache"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/prune"
@@ -2632,8 +2633,19 @@ func testIntermediateRoots(t *testing.T, v3 bool, cfg *chain.Config) {
 	// genesis, as the tester's own request contracts are written to state but not to the trie.
 	system := types.GenesisAccount{Code: common.FromHex("0x5f35435500"), Nonce: 1, Balance: new(big.Int)}
 	bankKey, bankAddress := testKey, testAddr
+	// The factory deploys its calldata with CREATE2 and salt 0. The contract stores slots 0 and 1
+	// on creation; a call stores slot 2, a call with data self-destructs it. Before Cancun that
+	// wipes all three, and the factory can then create it again in the same block, with slots 0
+	// and 1 only.
+	factory := types.CreateAddress(bankAddress, 16)
+	factoryCode := common.FromHex("0x600f600c600039600f6000f3" + "366000600037600036600060" + "00f500")
+	initCode := common.FromHex("0x60016000556002600155600d6016600039600d6000f336600a576003600255005b33ff")
+	contract := types.CreateAddress2(factory, [32]byte{}, accounts.InternCodeHash(crypto.Keccak256Hash(initCode)))
+	// The contract's address already has storage, which its creation clears: no transaction makes such an account, a
+	// genesis can.
 	gspec := &types.Genesis{Config: cfg.Copy(), Alloc: types.GenesisAlloc{
 		bankAddress:                                {Balance: new(big.Int).Mul(big.NewInt(100), big.NewInt(common.Ether))},
+		contract:                                   {Balance: big.NewInt(1), Storage: map[common.Hash]common.Hash{{5}: {7}}},
 		params.BeaconRootsAddress.Value():          system,
 		params.HistoryStorageAddress.Value():       system,
 		params.WithdrawalRequestAddress.Value():    system,
@@ -2650,14 +2662,6 @@ func testIntermediateRoots(t *testing.T, v3 bool, cfg *chain.Config) {
 	m := execmoduletester.New(t, execmoduletester.WithKey(bankKey), execmoduletester.WithoutSystemContracts(),
 		execmoduletester.WithGenesisSpec(gspec))
 	signer := types.LatestSignerForChainID(nil)
-	// The factory deploys its calldata with CREATE2 and salt 0. The contract stores slots 0 and 1
-	// on creation; a call stores slot 2, a call with data self-destructs it. Before Cancun that
-	// wipes all three, and the factory can then create it again in the same block, with slots 0
-	// and 1 only.
-	factory := types.CreateAddress(bankAddress, 16)
-	factoryCode := common.FromHex("0x600f600c600039600f6000f3" + "366000600037600036600060" + "00f500")
-	initCode := common.FromHex("0x60016000556002600155600d6016600039600d6000f336600a576003600255005b33ff")
-	contract := types.CreateAddress2(factory, [32]byte{}, accounts.InternCodeHash(crypto.Keccak256Hash(initCode)))
 	send := func(block *blockgen.BlockGen, to *common.Address, value uint64, gas uint64, data []byte) {
 		nonce := block.TxNonce(bankAddress)
 		var txn types.Transaction = types.NewContractCreation(nonce, uint256.NewInt(value), gas+stateGas, uint256.NewInt(1_000_000_000_000), data)
@@ -2745,6 +2749,17 @@ func testIntermediateRoots(t *testing.T, v3 bool, cfg *chain.Config) {
 		}
 	}
 	require.Equal(t, 23, txs)
+
+	// The creation in block 6 ran and cleared the storage that the contract's address had in the genesis.
+	key := dbutils.GenerateStoragePlainKey(contract, common.Hash{5})
+	stored, _, err := tx.GetAsOf(kv.StorageDomain, key, 1)
+	require.NoError(t, err)
+	require.NotEmpty(t, stored)
+	block7, err := api._txNumReader.Min(ctx, tx, 7)
+	require.NoError(t, err)
+	stored, _, err = tx.GetAsOf(kv.StorageDomain, key, block7)
+	require.NoError(t, err)
+	require.Empty(t, stored)
 }
 
 // stateRootAsOf rebuilds the state root as of txNum from the flat state with the in-memory hex

@@ -1004,12 +1004,12 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 	defer stopEVMTimeout()
 	// The block is replayed only to learn which keys each transaction wrote; their values are
 	// read from history. The first root also folds the block's initial system call.
-	written := writtenKeys{}
+	written := writtenKeys{keys: map[string]struct{}{}}
 	ibs.SetTxContext(blockNum, -1)
 	if err := protocol.InitializeBlockExecution(fullEngine, consensuschain.NewReader(chainConfig, tx, api._blockReader, log.Root()), header, chainConfig, ibs, log.Root(), nil); err != nil {
 		return nil, err
 	}
-	if err := ethapi.FinalizeCallTxTo(ibs, chainRules, written); err != nil {
+	if err := ethapi.FinalizeCallTxTo(ibs, chainRules, &written); err != nil {
 		return nil, err
 	}
 	roots := make([]common.Hash, 0, len(block.Transactions()))
@@ -1028,17 +1028,27 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 		if evm.Cancelled() {
 			return nil, fmt.Errorf("execution aborted (timeout = %v)", api.evmCallTimeout)
 		}
-		if err := ethapi.FinalizeCallTxTo(ibs, chainRules, written); err != nil {
+		if err := ethapi.FinalizeCallTxTo(ibs, chainRules, &written); err != nil {
 			return nil, err
 		}
 		txNum := minTxNum + 1 + uint64(i)
 		sdCtx.SetStateReader(commitmentdb.NewCommitmentSplitStateReader(trie, commitmentdb.NewHistoryStateReader(tx, txNum+1), false))
-		for k := range written {
+		for _, addr := range written.created {
+			// The executor clears the old storage of a created contract; fold those slots as well.
+			if err := visitStorageSlotsAsOf(ctx, tx, addr[:], txNum, func(k []byte) bool {
+				written.keys[string(k)] = struct{}{}
+				return true
+			}); err != nil {
+				return nil, err
+			}
+		}
+		for k := range written.keys {
 			if err := sdCtx.TouchKeyFromState(tx, []byte(k)); err != nil {
 				return nil, err
 			}
 		}
-		clear(written)
+		clear(written.keys)
+		written.created = written.created[:0]
 		root, err := domains.ComputeCommitment(ctx, tx, false, blockNum, latestTxNum, "intermediateRoots", nil)
 		if err != nil {
 			return nil, err
@@ -1070,29 +1080,35 @@ func (r blockTrieReader) CloneForWorker(_ context.Context, tx kv.TemporalTx) com
 	return r.Clone(tx)
 }
 
-// writtenKeys records the account and storage keys a replayed transaction writes. Every written
-// account ends in UpdateAccountData or DeleteAccount, so code and contract creation add no key,
-// and the trie drops a deleted account's storage with it.
-type writtenKeys map[string]struct{}
+// writtenKeys records the account and storage keys a replayed transaction writes, and the contracts it creates, whose
+// old storage the executor clears. Every written account ends in UpdateAccountData or DeleteAccount, so code adds no
+// key, and the trie drops a deleted account's storage with it.
+type writtenKeys struct {
+	keys    map[string]struct{}
+	created []common.Address
+}
 
-func (w writtenKeys) UpdateAccountData(address accounts.Address, _, _ *accounts.Account) error {
+func (w *writtenKeys) UpdateAccountData(address accounts.Address, _, _ *accounts.Account) error {
 	addr := address.Value()
-	w[string(addr[:])] = struct{}{}
+	w.keys[string(addr[:])] = struct{}{}
 	return nil
 }
 
-func (w writtenKeys) UpdateAccountCode(accounts.Address, uint64, accounts.CodeHash, []byte) error {
+func (w *writtenKeys) UpdateAccountCode(accounts.Address, uint64, accounts.CodeHash, []byte) error {
 	return nil
 }
 
-func (w writtenKeys) DeleteAccount(address accounts.Address, _ *accounts.Account) error {
+func (w *writtenKeys) DeleteAccount(address accounts.Address, _ *accounts.Account) error {
 	return w.UpdateAccountData(address, nil, nil)
 }
 
-func (w writtenKeys) WriteAccountStorage(address accounts.Address, _ uint64, key accounts.StorageKey, _, _ uint256.Int) error {
+func (w *writtenKeys) WriteAccountStorage(address accounts.Address, _ uint64, key accounts.StorageKey, _, _ uint256.Int) error {
 	addr, slot := address.Value(), key.Value()
-	w[string(addr[:])+string(slot[:])] = struct{}{}
+	w.keys[string(addr[:])+string(slot[:])] = struct{}{}
 	return nil
 }
 
-func (w writtenKeys) CreateContract(accounts.Address) error { return nil }
+func (w *writtenKeys) CreateContract(address accounts.Address) error {
+	w.created = append(w.created, address.Value())
+	return nil
+}
