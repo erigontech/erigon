@@ -838,6 +838,10 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 	for _, base := range [][]byte{nil, {0}, {1}, {2}, full(32, 0xff), full(33, 0xa7), full(512, 0xa7), bn254FrInverseExp, bn254FrModulus} {
 		f.Add(base, bn254FrInverseExp, bn254FrModulus)
 	}
+	for _, base := range [][]byte{nil, full(32, 0), full(32, 0xc5), full(33, 0xa7)} {
+		f.Add(base, []byte{3}, full(32, 0xc5))
+		f.Add(base, make([]byte, 40), full(32, 0xc5))
+	}
 	p := &bigModExp{eip2565: true, osaka: true}
 	f.Fuzz(func(t *testing.T, base, exp, mod []byte) {
 		if len(base) > 512 || len(exp) > 512 || len(mod) > 512 {
