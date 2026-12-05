@@ -3,7 +3,14 @@
 **Status:** design. Part A is the spec; Part B is the delivery plan.
 
 **Prerequisite (upstream):** Erigon creates and serves BitTorrent v2 **hybrid** torrents
-(BEP 52 + v1). The v1 half is dropped in a later release.
+(BEP 52 + v1). The v1 half is dropped in a later release. This branch keeps soaking on v1
+until that transition is merged in.
+
+**Release target:** the first release of this model, Erigon 3.11 or 3.12. Nothing of it has
+been released yet, so release 1 defines the format; there is no installed base to migrate.
+
+**Docs and code:** the model was built iteratively and the older docs disagree with the code in
+places. Where they disagree, §2 (read from the code) is the reference, not the older docs.
 
 **Supersedes:**
 - [Proposal 2](20260613-proposal-2-content-addressed-names.md) — the identity scheme and its
@@ -62,9 +69,10 @@ Two things, in this order:
   so the hook never fires on the peer path. `ApplyV2AnchorsToInventory` is reached only through
   `ApplyV2Manifest`, which has no production caller.
 
-**Sequencing fact.** A hybrid info dict adds `meta version` and `file tree`, so **every v1
-infohash changes at the hybrid release**. The whole canonical set is re-voted then in any case.
-That release is the cheapest moment to move identity to the root (Part B, P1).
+**Sequencing fact.** Whatever identity release 1 ships becomes the installed base. Shipping it
+keyed on v1 infohashes and moving to roots later is a migration of every manifest and every
+vote; shipping it keyed on roots costs nothing extra. (A hybrid info dict also changes every v1
+infohash, so v1-keyed votes would not survive the upstream transition either.)
 
 ## 3. Roles
 
@@ -209,7 +217,7 @@ Without it, sampling is only meaningful if the parity root is trusted. The proof
 - **Form:** a STARK (hash-based, post-quantum). Prover cost and proof size for GiB-scale files
   committed under SHA-256 are unknown; FRI applied directly to the committed codeword avoids
   proving SHA-256 inside the circuit but opens 16 KiB leaves per query. A feasibility gate comes
-  before any implementation (Part B, P7).
+  before any implementation (Part B, L6).
 - **Interim:** until the proof exists, `parity_root` rests on the same trust as the rest of the
   entry: voters hold the full file, recompute parity and vote on it.
 
@@ -254,24 +262,31 @@ ranges that are checked against the piece layer of the same root.
 6. Block-level (16 KiB) verification for sparse reads: anacrolix decodes BEP 52 hash messages,
    but whether its reader can verify below piece size is unverified.
 7. Whether `preverified.toml` carries the v2 infohash, which would make the pinned genesis
-   independent of SHA-1 (P1).
+   independent of SHA-1 (R1.1).
 
 ---
 
 # Part B — Delivery plan
 
-Each phase is a set of PRs on the snapshot-flow line. Behaviour changes follow TDD
-(see `CLAUDE.md`).
+The decision point is **what goes into release 1** (3.11 or 3.12). The rule used below: release 1
+carries everything that would be a migration to add later, and nothing that can be added later
+as an optional field.
 
-## P0 — Hybrid torrents (upstream, prerequisite)
+Behaviour changes follow TDD (see `CLAUDE.md`).
+
+## Release 1
+
+### R1.0 — Upstream hybrid torrents merged into the branch (prerequisite)
 
 A v2/hybrid torrent builder (anacrolix has none), hybrid torrents for all data files, and the
-downloader accepting them. Not part of this plan; the phases below are timed against it.
+downloader accepting them. Until this is merged in, R1.1 can be built and unit tested against
+hybrid torrents made in tests, but not soaked. **The release 1 soak gate runs on hybrid
+torrents**, so the 3.11 vs 3.12 choice follows the upstream transition.
 
-## P1 — Identity moves to the root (ships in the hybrid release)
+### R1.1 — Identity is the root
 
 - `FileEntry` gains `Root [32]byte` and `Size`; wire entries gain `root`, `size`, `hash_v2`.
-  Manifest format version increments.
+  `meta` and `salt` are `name → infohash` maps today and become entry lists like the others.
 - `CanonicalView` keys on `(name, root)`; the download gate and `ValidateAdvertisement` follow.
 - Pinned genesis: roots are read from the `file tree` of the hybrid torrents listed in
   `preverified.toml`, so no upstream format change is needed (open question 7).
@@ -280,64 +295,71 @@ downloader accepting them. Not part of this plan; the phases below are timed aga
 - **Tests:** a torrent whose `pieces root` differs from the entry is rejected; two entries with
   the same root and different locators count as one vote; a wrong locator leads to a retry, not
   acceptance.
-- **Exit:** a soak over hybrid torrents with the quorum keyed on roots.
-- **Why now:** the hybrid release re-votes every file anyway. Landing P1 later would mean a
-  second full re-vote; landing it here makes the v1 drop (P4) vote-free.
 
-## P2 — Chain anchors that actually run
+### R1.2 — Chain anchors that actually run
 
 - Fix the peer path: `convert.go` copies anchors into peer entries; wire
   `ApplyV2AnchorsToInventory`.
-- Replace `HashProofVerifierStub`: domain `.kv` at a step boundary against the header
-  `StateRoot` (the producer side already reads `CommitmentRootInfo`); `.seg` against header roots.
-- History anchor via qmtree: depends on the qmtree track (twig roots in snapshots, aggregator
-  integration). Tracked there; this plan consumes it.
+- Replace `HashProofVerifierStub` for the kinds that need no new commitment: domain `.kv` at a
+  step boundary against the header `StateRoot` (the producer side already reads
+  `CommitmentRootInfo`), `.seg` against header roots.
 - **Tests:** a file with a mismatched anchor is demoted to `TrustNone` on the peer path (today
   the hook never fires there).
-- **Exit:** anchors are verified for every file kind that has one.
 
-## P3 — Verified sparse reads
+### R1.3 — Format room for later phases
 
-- Otto's virtual datadir fetches ranges and verifies each piece against `root` before use.
-- Investigate block-level verification (open question 6); adopt it only if it is needed.
-- **Tests:** a corrupted piece in a sparse read is rejected and fetched again.
-- **Exit:** Otto runs on a sparse datadir with every read verified.
+- The `da` block (§8.1) and the history anchor fields (§7) are defined as optional entry fields
+  now. Nothing in release 1 writes them. `ParseV2` already ignores unknown fields.
+- Versioning rule: an optional field does not change the format version; only a breaking change
+  does. Needed because `ParseV2` rejects any version other than its own, so a version bump for an
+  additive field would cut release 1 nodes off.
+- **Test:** a release 1 consumer accepts a manifest carrying a `da` block and treats the file as
+  if it had none.
 
-## P4 — Drop v1
+**Release 1 exit:** a soak on hybrid torrents past the current cycle target, with the quorum
+keyed on roots and anchors verified on the peer path.
 
-- A declared manifest action, gated on a minimum client version.
-- An overlap window where producers seed both the hybrid and the v2-only swarm (both derivable
-  from the entry, so no extra storage).
-- v2 infohashes are computed from entries; locators become optional.
-- **Tests:** a v2-only consumer joins via a computed infohash; signed entries are byte-identical
-  before and after the drop.
-- **Exit:** no supported release depends on the hybrid swarm.
+## After release 1
 
-## P5 — Erasure-coded parity
+Each is additive under the R1.3 rule.
 
-- Codec (`klauspost/reedsolomon`, striped, §8.1), the `.parity` file and torrent, and the `da`
-  block in entries.
-- Producers compute parity; voters recompute it and vote on `parity_root` (interim trust, §8.4).
-- Decide open questions 2 and 3 with measurements: serving cost per parity block and degraded
-  read latency at candidate `k`.
-- **Tests:** parity is deterministic across producers; a wrong `parity_root` is not ratified;
-  decoding any `k` pieces of a stripe restores the data root.
-- **Exit:** parity is published and seeded for finalized files.
+### L1 — Verified sparse reads (needs an Otto spec)
 
-## P6 — Sampling, repair, carriers
+There is no Otto spec yet. Its virtual datadir is the main sparse consumer, so the verification
+rules of §9 for sparse consumers should be written into that spec rather than defined here.
+This phase starts once it exists: each piece read verified against `root` before use, block-level
+verification only if needed (open question 6).
 
-- Per-stripe sampling (§8.3) and repair.
-- A carrier mode: hold and serve pieces without running the chain.
-- Decide open question 1.
-- **Tests:** a stripe with more than `m` missing pieces is detected; repair restores the pieces
-  and their roots match.
-- **Exit:** a carrier-only fleet keeps a file recoverable after every full seeder leaves.
+### L2 — History anchors via qmtree
 
-## P7 — Encoding proof
+Depends on the qmtree track (twig roots in snapshots, aggregator integration, KeyIndex
+persistence for `.ef` absence proofs). This plan consumes it.
 
-- **Feasibility gate first:** prover time and memory, proof size and verification time for a
-  representative 4 GiB file at the chosen `k`, `m` and field. A STARK over the codeword and FRI
-  on the committed codeword are both candidates.
-- If it passes: producers generate the proof, carriers and sparse consumers verify it, and voters
-  stop vouching for `parity_root`.
-- **Exit:** a sparse consumer accepts parity with no trust in the quorum.
+### L3 — Drop v1
+
+Follows the upstream v1 drop. Producers seed the hybrid and the v2-only swarm for an overlap
+window (both derivable from the entry); v2 infohashes are computed from entries. Signed entries
+do not change, because identity is already the root.
+
+### L4 — Erasure-coded parity
+
+Codec (`klauspost/reedsolomon`, striped, §8.1), the `.parity` file and torrent, `da` blocks
+written. Producers compute parity; voters recompute it and vote on `parity_root` (interim trust,
+§8.4). Decide open questions 2 and 3 by measuring serving cost per parity block and degraded-read
+latency at candidate `k`.
+**Tests:** parity is deterministic across producers; a wrong `parity_root` is not ratified;
+decoding any `k` pieces of a stripe restores the data root.
+
+### L5 — Sampling, repair, carriers
+
+Per-stripe sampling and repair (§8.3); a carrier mode that holds and serves pieces without
+running the chain; decide open question 1.
+**Exit:** a carrier-only fleet keeps a file recoverable after every full seeder leaves.
+
+### L6 — Encoding proof
+
+**Feasibility gate first:** prover time and memory, proof size and verification time for a
+representative 4 GiB file at the chosen `k`, `m` and field; a STARK over the codeword and FRI on
+the committed codeword are both candidates. If it passes, producers generate the proof, carriers
+and sparse consumers verify it, and voters stop vouching for `parity_root`.
+**Exit:** a sparse consumer accepts parity with no trust in the quorum.
