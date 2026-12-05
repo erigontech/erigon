@@ -1207,12 +1207,14 @@ func (a *Aggregator) BuildFiles2(ctx context.Context, db kv.RoDB, fromStep, toSt
 			a.onFilesChange(nil)
 		}
 
-		if doMerge {
-			a.background.TryGo(func() {
-				if err := a.mergeLoop(ctx); err != nil {
+		if doMerge && a.tryStartMerge() {
+			if !a.background.TryGo(func() {
+				if err := a.runMergeLoop(ctx); err != nil {
 					panic(err)
 				}
-			})
+			}) {
+				a.mergingFiles.Store(false)
+			}
 		}
 	})
 	if !started {
@@ -1263,11 +1265,22 @@ func (a *Aggregator) MergeLoop(ctx context.Context) error {
 	return a.mergeLoop(ctx)
 }
 
-func (a *Aggregator) mergeLoop(ctx context.Context) (err error) {
-	if dbg.NoMerge() || !a.mergingFiles.CompareAndSwap(false, true) {
-		return nil // currently merging or merge is prohibited
+func (a *Aggregator) mergeLoop(ctx context.Context) error {
+	if !a.tryStartMerge() {
+		return nil
 	}
+	return a.runMergeLoop(ctx)
+}
 
+// tryStartMerge sets mergingFiles, false when a merge is running or merging is off. A build
+// goroutine calls it before it clears buildingFiles, so WaitForBuildAndMerge never sees both
+// flags clear while a merge is still to start.
+func (a *Aggregator) tryStartMerge() bool {
+	return !dbg.NoMerge() && a.mergingFiles.CompareAndSwap(false, true)
+}
+
+// runMergeLoop must be called after a successful tryStartMerge and clears mergingFiles on return.
+func (a *Aggregator) runMergeLoop(ctx context.Context) (err error) {
 	// Pin worker counts for the duration of the merge; mergeFiles reads
 	// per-domain CompressorCfg.Workers that ExecV3's Preset* calls would race.
 	a.LockWorkersEditing()
@@ -2394,13 +2407,13 @@ func (a *Aggregator) buildFilesInBackground(db kv.RoDB, toTxNum uint64, doMerge 
 			}
 			a.onFilesChange(nil)
 		}
-		if !doMerge {
+		if !doMerge || !a.tryStartMerge() {
 			close(fin)
 			return
 		}
 		merged := a.background.TryGo(func() {
 			defer close(fin)
-			if err := a.mergeLoop(a.ctx); err != nil {
+			if err := a.runMergeLoop(a.ctx); err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, common.ErrStopped) {
 					return
 				}
@@ -2408,6 +2421,7 @@ func (a *Aggregator) buildFilesInBackground(db kv.RoDB, toTxNum uint64, doMerge 
 			}
 		})
 		if !merged {
+			a.mergingFiles.Store(false)
 			close(fin)
 			return
 		}
