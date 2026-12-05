@@ -63,25 +63,22 @@ type seenAggregateIndex struct {
 	index uint64
 }
 
-// seenAggregatorEpochs is how many target epochs seenAggregators keeps: the shared gossip slot window admits at most
-// the current epoch, the previous one and, for MAXIMUM_GOSSIP_CLOCK_DISPARITY, the one before it.
-const seenAggregatorEpochs = forkchoice.MaxTargetCheckpointBlockAge + 2
-
 // seenAggregators records, per target epoch, the root of the first valid aggregate of each aggregator. It keeps the
-// newest seenAggregatorEpochs epochs; an aggregate for an older epoch is never the first one. Keys are added only for
-// aggregates whose signatures verified, so an epoch holds at most one key per validator.
+// newest epochs that the gossip slot window can admit; an aggregate for an older epoch is never the first one. Keys are
+// added only for aggregates whose signatures verified, so an epoch holds at most one key per validator.
 type seenAggregators struct {
 	mu       sync.RWMutex
 	byEpoch  map[uint64]map[uint64]common.Hash // target epoch -> aggregator index -> aggregate root
 	maxEpoch uint64
+	epochs   uint64
 }
 
-func newSeenAggregators() *seenAggregators {
-	return &seenAggregators{byEpoch: make(map[uint64]map[uint64]common.Hash)}
+func newSeenAggregators(epochs uint64) *seenAggregators {
+	return &seenAggregators{byEpoch: make(map[uint64]map[uint64]common.Hash), epochs: epochs}
 }
 
 func (s *seenAggregators) expired(epoch uint64) bool {
-	return s.maxEpoch >= seenAggregatorEpochs && epoch <= s.maxEpoch-seenAggregatorEpochs
+	return s.maxEpoch >= s.epochs && epoch <= s.maxEpoch-s.epochs
 }
 
 // peek returns the root recorded for the aggregator and epoch. An epoch older than the kept ones reports as seen with
@@ -156,7 +153,7 @@ func NewAggregateAndProofService(
 		opPool:                 opPool,
 		test:                   test,
 		batchSignatureVerifier: batchSignatureVerifier,
-		seenAggreatorIndexes:   newSeenAggregators(),
+		seenAggreatorIndexes:   newSeenAggregators(validatorVoteEpochs(beaconCfg, netCfg)),
 		targetStateBuildClaims: newTargetStateBuildClaims(),
 		awaitingBlock: newBlockArrivalQueue(
 			forkchoiceStore,
@@ -319,10 +316,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		// with wrong target.Epoch still reach the reject check below.
 		// Use the wall-clock slot and highest seen slot to widen the accepted epoch
 		// window when the head state lags.
-		stallApplies := stallObserved && stallWideningApplies(a.syncedDataManager, headRoot)
-		// The aggregate passed the shared gossip slot window, so an admitted slot up to the clock-disparity ahead
-		// counts toward the bound even without a stall signal.
-		if maxEpoch := maxValidationEpoch(headState, a.forkchoiceStore.HighestSeen(), max(currentSlot, slot), stallApplies); epoch > maxEpoch {
+		if maxEpoch := validationEpochBound(headState, headRoot, a.syncedDataManager, a.forkchoiceStore, stallObserved, currentSlot, slot); epoch > maxEpoch {
 			return fmt.Errorf("%w: epoch outside validation range: %d (horizon=%d)", ErrIgnore, epoch, maxEpoch)
 		}
 		return nil

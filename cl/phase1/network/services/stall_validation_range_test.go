@@ -59,7 +59,7 @@ type stallValidationFixture struct {
 	committee   []uint32
 }
 
-func TestValidationEpochRangeStallGates(t *testing.T) {
+func TestMaxValidationEpochStallGates(t *testing.T) {
 	_, head, _ := tests.GetElectraRandom()
 	headEpoch := state.Epoch(head)
 	slotsPerEpoch := head.BeaconConfig().SlotsPerEpoch
@@ -83,14 +83,14 @@ func TestValidationEpochRangeStallGates(t *testing.T) {
 			highestSeen: head.Slot() + 1,
 			currentSlot: (headEpoch + 3) * slotsPerEpoch,
 			stall:       true,
-			wantCurrent: headEpoch + 3,
+			wantCurrent: horizon,
 		},
 		{
 			name:        "stall signal below horizon",
 			highestSeen: head.Slot(),
 			currentSlot: (headEpoch + 3) * slotsPerEpoch,
 			stall:       true,
-			wantCurrent: headEpoch + 3,
+			wantCurrent: horizon,
 		},
 		{
 			name:        "past horizon",

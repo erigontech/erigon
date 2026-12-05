@@ -858,9 +858,11 @@ func TestAggregateAndProofAggregatorStaysSeenForTheWholeEpoch(t *testing.T) {
 	require.ErrorIs(t, service.ProcessMessage(context.Background(), nil, &differentAggregate), ErrAggregatorAlreadyKnown)
 }
 
-// With the head in epoch 10, validationEpochRange admits epochs 9 through 14 under the stall signal.
+// On the minimal preset before Deneb the gossip slot window spans six epochs, so seenAggregators keeps epochs 9 to 14.
 func TestSeenAggregatorsKeepEveryEpochTheValidationRangeAdmits(t *testing.T) {
-	seen := newSeenAggregators()
+	minimal := clparams.MainnetBeaconConfig
+	minimal.SlotsPerEpoch = 8
+	seen := newSeenAggregators(validatorVoteEpochs(&minimal, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}))
 	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{1})
 	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{2})
 	seen.add(seenAggregateIndex{epoch: 14, index: 1}, common.Hash{3})
@@ -879,6 +881,20 @@ func TestSeenAggregatorsKeepEveryEpochTheValidationRangeAdmits(t *testing.T) {
 	require.Zero(t, root)
 	seen.add(seenAggregateIndex{epoch: 9, index: 8}, common.Hash{5})
 	require.Len(t, seen.byEpoch, 2)
+}
+
+func TestSeenAggregatorsKeepThreeEpochsOnMainnet(t *testing.T) {
+	seen := newSeenAggregators(validatorVoteEpochs(&clparams.MainnetBeaconConfig, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}))
+	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{1})
+	seen.add(seenAggregateIndex{epoch: 11, index: 1}, common.Hash{2})
+	root, ok := seen.peek(seenAggregateIndex{epoch: 9, index: 8})
+	require.False(t, ok)
+	require.Zero(t, root)
+	seen.add(seenAggregateIndex{epoch: 12, index: 1}, common.Hash{3})
+	require.Len(t, seen.byEpoch, 2)
+	root, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 7})
+	require.True(t, ok)
+	require.Zero(t, root)
 }
 
 func setValidAggregateSelectionProof(t *testing.T, cfg *clparams.BeaconChainConfig, agg *SignedAggregateAndProofForGossip, s *state.CachingBeaconState) {
