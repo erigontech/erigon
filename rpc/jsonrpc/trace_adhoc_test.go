@@ -2652,6 +2652,32 @@ func TestTraceCallRejectsOtherChainID(t *testing.T) {
 	}
 }
 
+func TestTraceCallManyReportsFailingItemIndex(t *testing.T) {
+	m, _, bank := fundedBankGenesis(t, chain.TestChainOsakaConfig)
+	api := newTraceApiForTest(m)
+	call := func(extra string) string {
+		return fmt.Sprintf(`{"from":%q,"to":%q%s}`, bank.Hex(), bank.Hex(), extra)
+	}
+	for name, tc := range map[string]struct {
+		failing string
+		code    int
+	}{
+		"chainId":    {call(`,"chainId":"0x1"`), rpc.ErrCodeInvalidParams},
+		"conversion": {call(`,"blobVersionedHashes":[]`), rpc.ErrCodeInvalidParams},
+		"execution":  {call(`,"gas":"0x1"`), rpc.ErrCodeIntrinsicGas},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bundle := json.RawMessage(fmt.Sprintf(`[[%s,["trace"]],[%s,["trace"]],[%s,["trace"]]]`, call(""), tc.failing, call("")))
+			result, err := api.CallMany(context.Background(), bundle, nil, nil, nil)
+			require.Nil(t, result)
+			requireErrorCode(t, err, tc.code)
+			var dataErr rpc.DataError
+			require.ErrorAs(t, err, &dataErr)
+			require.Equal(t, map[string]int{"index": 1}, dataErr.ErrorData())
+		})
+	}
+}
+
 func TestRawTransactionWithoutTraceTypes(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	api := newTraceApiForTest(m)
