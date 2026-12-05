@@ -1343,17 +1343,17 @@ func (ii *InvertedIndex) HasTxNumsInDB(fromTxNum, toTxNum uint64, tx kv.Tx) (boo
 	return binary.BigEndian.Uint64(k) < toTxNum, nil
 }
 
-// fileWouldSkipRows reports whether a file starting at txFrom would leave older rows only in the DB.
-// Reads and prune treat everything below the end of the files as being in files.
-func (ii *InvertedIndex) fileWouldSkipRows(ctx context.Context, db kv.RoDB, filesEndTxNum, txFrom uint64) (skips bool, err error) {
+// hasOlderRowsNotInFiles: the DB has rows older than txNum that are not in files yet.
+// Don't build a file starting at txNum then: reads would ignore these rows, and prune could delete them.
+func (ii *InvertedIndex) hasOlderRowsNotInFiles(ctx context.Context, db kv.RoDB, filesEndTxNum, txNum uint64) (has bool, err error) {
 	err = db.View(ctx, func(tx kv.Tx) (err error) {
-		skips, err = ii.HasTxNumsInDB(filesEndTxNum, txFrom, tx)
+		has, err = ii.HasTxNumsInDB(filesEndTxNum, txNum, tx)
 		return err
 	})
-	if skips {
-		ii.logger.Warn("[snapshots] file not built: older rows are only in DB", "name", ii.FilenameBase, "filesEndTxNum", filesEndTxNum, "txFrom", txFrom)
+	if has {
+		ii.logger.Warn("[snapshots] file not built: DB has older rows that are not in files yet", "name", ii.FilenameBase, "filesEndTxNum", filesEndTxNum, "txNum", txNum)
 	}
-	return skips, err
+	return has, err
 }
 
 func (ii *InvertedIndex) minTxNumInDB(tx kv.Tx) (uint64, error) {

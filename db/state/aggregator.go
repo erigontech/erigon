@@ -1086,7 +1086,7 @@ func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, c
 
 		filesEndTxNum := ac.d[id].files.EndTxNum()
 		g.Go(func() error {
-			if skips, err := d.fileWouldSkipRows(workerCtx, db, filesEndTxNum, txFrom); err != nil || skips {
+			if has, err := d.hasOlderRowsNotInFiles(workerCtx, db, filesEndTxNum, txFrom); err != nil || has {
 				return err
 			}
 			var collation Collation
@@ -1124,7 +1124,7 @@ func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, c
 
 		filesEndTxNum := ac.iis[iikey].files.EndTxNum()
 		g.Go(func() error {
-			if skips, err := ii.fileWouldSkipRows(workerCtx, db, filesEndTxNum, txFrom); err != nil || skips {
+			if has, err := ii.hasOlderRowsNotInFiles(workerCtx, db, filesEndTxNum, txFrom); err != nil || has {
 				return err
 			}
 			var collation InvertedIndexCollation
