@@ -207,7 +207,7 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 
 	gp := new(protocol.GasPool).AddGas(math.MaxUint64).AddBlobGas(math.MaxUint64)
 	cur := state.AcquireExec(stateReader, nil, blockNum, transactionIndex)
-	defer state.ReleaseExec(cur)
+	defer state.ReleasePooled(cur)
 
 	msg, err := creationTx.AsMessage(*signer, block.BaseFee(), rules)
 	if err != nil {
@@ -515,7 +515,7 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 		}
 		txLogs, err := func() (types.Logs, error) {
 			cur := state.AcquireExec(reader, bs, blockNum, firstTxIndex+idx)
-			defer state.ReleaseExec(cur)
+			defer state.ReleasePooled(cur)
 			// Each tx's logs take their block-wide index from the running block count the
 			// finished transactions left in the shared store.
 			firstLogIndex := bs.Receipts().LogIndex()

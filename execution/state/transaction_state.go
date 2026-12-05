@@ -2406,7 +2406,7 @@ func (ts *TransactionState) WriteFlushedTo(writes *WriteSet, stateWriter StateWr
 
 // WithTxContext binds a state to its transaction's (blockNum, txIndex) context and
 // returns it. Chained onto a constructor it creates a per-tx state already positioned;
-// called on a live state it repositions that state to another transaction.
+// called on a live state it re-points that state to another transaction.
 func (ts *TransactionState) WithTxContext(blockNum uint64, txIndex int) *TransactionState {
 	ts.blockNum, ts.txIndex = blockNum, txIndex
 	// Bump the probe-cache generation so a state reused for another transaction
