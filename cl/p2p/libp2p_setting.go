@@ -38,7 +38,7 @@ func (p *p2pManager) pubsubOptions(beaconConfig *clparams.BeaconChainConfig) ([]
 	}
 	oneSlotDuration := time.Duration(beaconConfig.SecondsPerSlot) * time.Second
 	oneEpochDuration := time.Duration(beaconConfig.SlotsPerEpoch) * oneSlotDuration
-	seenTTL := seenMessagesTTL(beaconConfig)
+	seenTTL := 2 * oneEpochDuration // seen_ttl of the consensus p2p spec
 
 	thresholds := &pubsub.PeerScoreThresholds{
 		GossipThreshold:             -4000,
@@ -80,12 +80,6 @@ func (p *p2pManager) pubsubOptions(beaconConfig *clparams.BeaconChainConfig) ([]
 		pubsub.WithMessagePriority(gossipMessageHasPriority),
 	}
 	return psOpts, nil
-}
-
-// seenMessagesTTL is seen_ttl of the consensus p2p spec: message IDs are kept for two epochs,
-// the window in which an attestation stays valid since Deneb.
-func seenMessagesTTL(beaconConfig *clparams.BeaconChainConfig) time.Duration {
-	return 2 * time.Duration(beaconConfig.SlotsPerEpoch) * time.Duration(beaconConfig.SecondsPerSlot) * time.Second
 }
 
 func gossipMessageHasPriority(m *pubsub.Message) bool {
