@@ -31,18 +31,18 @@ import (
 // existence, carried balance, incarnation and self-destruct clear across create and
 // revert.
 
-func requireAccount(t *testing.T, ibs *IntraBlockState, addr accounts.Address, balance uint64, nonce uint64, codeHash accounts.CodeHash) {
+func requireAccount(t *testing.T, ts *TransactionState, addr accounts.Address, balance uint64, nonce uint64, codeHash accounts.CodeHash) {
 	t.Helper()
-	exist, err := ibs.Exist(addr)
+	exist, err := ts.Exist(addr)
 	require.NoError(t, err)
 	require.True(t, exist, "account exists")
-	bal, err := ibs.GetBalance(addr)
+	bal, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, *uint256.NewInt(balance), bal, "balance")
-	n, err := ibs.GetNonce(addr)
+	n, err := ts.GetNonce(addr)
 	require.NoError(t, err)
 	require.Equal(t, nonce, n, "nonce")
-	ch, err := ibs.GetCodeHash(addr)
+	ch, err := ts.GetCodeHash(addr)
 	require.NoError(t, err)
 	require.Equal(t, codeHash, ch, "code hash")
 }
@@ -50,17 +50,17 @@ func requireAccount(t *testing.T, ibs *IntraBlockState, addr accounts.Address, b
 func TestCreateAccount_FreshEOA(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xca, 0x01})
-	ibs := revertIBS(&emptyReader{})
+	ts := revertIBS(&emptyReader{})
 
-	snap := ibs.PushSnapshot()
-	require.NoError(t, ibs.CreateAccount(addr, false))
-	requireAccount(t, ibs, addr, 0, 0, accounts.EmptyCodeHash)
-	inc, err := ibs.GetIncarnation(addr)
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.CreateAccount(addr, false))
+	requireAccount(t, ts, addr, 0, 0, accounts.EmptyCodeHash)
+	inc, err := ts.GetIncarnation(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(0), inc, "a fresh non-contract create has incarnation 0")
 
-	ibs.RevertToSnapshot(snap, nil)
-	exist, err := ibs.Exist(addr)
+	ts.RevertToSnapshot(snap, nil)
+	exist, err := ts.Exist(addr)
 	require.NoError(t, err)
 	require.False(t, exist, "revert drops the fresh account")
 }
@@ -68,13 +68,13 @@ func TestCreateAccount_FreshEOA(t *testing.T) {
 func TestCreateAccount_FreshContractBumpsIncarnation(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xca, 0x02})
-	ibs := revertIBS(&emptyReader{})
+	ts := revertIBS(&emptyReader{})
 
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	inc, err := ibs.GetIncarnation(addr)
+	require.NoError(t, ts.CreateAccount(addr, true))
+	inc, err := ts.GetIncarnation(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), inc, "a fresh contract create bumps incarnation to 1")
-	destructed, err := ibs.HasSelfdestructed(addr)
+	destructed, err := ts.HasSelfdestructed(addr)
 	require.NoError(t, err)
 	require.False(t, destructed)
 }
@@ -82,15 +82,15 @@ func TestCreateAccount_FreshContractBumpsIncarnation(t *testing.T) {
 func TestCreateAccount_OverExistingEOACarriesBalance(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xca, 0x03})
-	ibs := revertIBS(committedAccountReader(addr, 7, 1000, nil))
+	ts := revertIBS(committedAccountReader(addr, 7, 1000, nil))
 
-	snap := ibs.PushSnapshot()
-	require.NoError(t, ibs.CreateAccount(addr, true))
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.CreateAccount(addr, true))
 	// The balance carries over the create; nonce and code reset.
-	requireAccount(t, ibs, addr, 1000, 0, accounts.EmptyCodeHash)
+	requireAccount(t, ts, addr, 1000, 0, accounts.EmptyCodeHash)
 
-	ibs.RevertToSnapshot(snap, nil)
-	requireAccount(t, ibs, addr, 1000, 7, accounts.EmptyCodeHash)
+	ts.RevertToSnapshot(snap, nil)
+	requireAccount(t, ts, addr, 1000, 7, accounts.EmptyCodeHash)
 }
 
 func TestCreateAccount_OverExistingContractResetsAndCarriesBalance(t *testing.T) {
@@ -100,22 +100,22 @@ func TestCreateAccount_OverExistingContractResetsAndCarriesBalance(t *testing.T)
 	acc := accounts.NewAccount()
 	acc.Nonce, acc.Balance, acc.Incarnation = 3, *uint256.NewInt(500), 2
 	acc.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
-	ibs := revertIBS(&fieldReader{addr: addr, account: &acc, code: code})
+	ts := revertIBS(&fieldReader{addr: addr, account: &acc, code: code})
 
-	snap := ibs.PushSnapshot()
-	require.NoError(t, ibs.CreateAccount(addr, true))
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.CreateAccount(addr, true))
 	// The balance carries; nonce and code reset to the fresh account's.
-	requireAccount(t, ibs, addr, 500, 0, accounts.EmptyCodeHash)
+	requireAccount(t, ts, addr, 500, 0, accounts.EmptyCodeHash)
 
-	ibs.RevertToSnapshot(snap, nil)
-	ch, err := ibs.GetCodeHash(addr)
+	ts.RevertToSnapshot(snap, nil)
+	ch, err := ts.GetCodeHash(addr)
 	require.NoError(t, err)
 	require.Equal(t, acc.CodeHash, ch, "revert restores the prior contract's code hash")
 	// Incarnation is not restored to the prior 2: CreateAccount stamps a synthetic
 	// incarnation read that the revert does not drop. The EVM's CREATE collision check
 	// keeps this fixture from reaching CreateAccount, so only direct IBS callers observe
 	// it; pinned here so the characterization records the current value rather than hiding it.
-	inc, err := ibs.GetIncarnation(addr)
+	inc, err := ts.GetIncarnation(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(0), inc, "incarnation is not restored on revert")
 }
@@ -123,10 +123,10 @@ func TestCreateAccount_OverExistingContractResetsAndCarriesBalance(t *testing.T)
 func TestCreateAccount_CarriesSameTxCreditToAbsentAddress(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xca, 0x05})
-	ibs := revertIBS(&emptyReader{})
+	ts := revertIBS(&emptyReader{})
 
 	// The EVM credits funds to a not-yet-created address, then CREATE deploys there.
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(250), tracing.BalanceChangeUnspecified))
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	requireAccount(t, ibs, addr, 250, 0, accounts.EmptyCodeHash)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(250), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.CreateAccount(addr, true))
+	requireAccount(t, ts, addr, 250, 0, accounts.EmptyCodeHash)
 }

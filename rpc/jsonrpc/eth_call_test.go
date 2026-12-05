@@ -1164,12 +1164,10 @@ func TestEthCallNonCanonical(t *testing.T) {
 	require.EqualError(t, err, "hash 3fcb7c0d4569fddc89cbea54b42f163e0c789351d98810a513895ab44b47020b is not currently canonical")
 }
 
-func TestEthCallToPrunedBlock(t *testing.T) {
-	pruneTo := uint64(3)
+func TestEthCallToOldBlock(t *testing.T) {
 	ethCallBlockNumber := rpc.BlockNumber(2)
 
 	m, bankAddress, contractAddress, _ := chainWithDeployedContract(t)
-	doPrune(t, m.DB, pruneTo)
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 
 	callData := hexutil.MustDecode("0x2e64cec1")
@@ -2353,30 +2351,6 @@ func chainWithDeployedContractAndConfig(t testing.TB, cfg *chain.Config) (*execm
 	return m, bankAddress, contractAddr, receiverAddress
 }
 
-func doPrune(t *testing.T, db kv.RwDB, pruneTo uint64) {
-	ctx := context.Background()
-	//logger := testlog.Logger(t, log.LvlCrit)
-	tx, err := db.BeginRw(ctx)
-	require.NoError(t, err)
-	defer tx.Rollback()
-
-	logEvery := time.NewTicker(20 * time.Second)
-	defer logEvery.Stop()
-
-	err = rawdb.PruneTableDupSort(tx, kv.TblAccountVals, "", pruneTo, logEvery, ctx)
-	require.NoError(t, err)
-
-	// kv.StorageChangeSetDeprecated is no longer part of the active
-	// schema (drop_legacy_e2_tables migration drops it), so there is
-	// nothing to prune from that table.
-
-	//err = rawdb.PruneTable(tx, kv.RCacheDomain, pruneTo, ctx, math.MaxInt32, time.Hour, logger, "")
-	//require.NoError(t, err)
-
-	err = tx.Commit()
-	require.NoError(t, err)
-}
-
 func TestOptimizeWarmAddrAndAdjustGas(t *testing.T) {
 	addr := common.HexToAddress("0xbeefbabeea323f07c59926295205d3b7a17e8638")
 	other := common.HexToAddress("0x0000000000000000000000000000000000000001")
@@ -3093,4 +3067,49 @@ func TestSimulateGasLimitAmsterdam(t *testing.T) {
 	var rpcErr rpc.Error
 	require.ErrorAs(t, err, &rpcErr)
 	require.Equal(t, rpc.ErrCodeBlockGasLimitReached, rpcErr.ErrorCode())
+}
+
+// An explicit gas of 0 is a gas limit like any other: only a missing gas falls back to --rpc.gascap.
+func TestCallGasDefaultsOnlyWhenMissing(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	to := common.HexToAddress("0x000000000000000000000000000000000000dead")
+	txIndex := -1
+	stateCtx := StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), TransactionIndex: &txIndex}
+	bundles := func(args ethapi.CallArgs) []Bundle { return []Bundle{{Transactions: []ethapi.CallArgs{args}}} }
+	calls := func(gasCap uint64) map[string]func(ethapi.CallArgs) error {
+		debugApi := NewPrivateDebugAPI(newBaseApiForTest(m), m.DB, nil, &rpccfg.DebugApiConfig{GasCap: gasCap})
+		graphqlApi := NewGraphQLAPI(newBaseApiForTest(m), m.DB, nil, nil, &rpccfg.GraphQLApiConfig{GasCap: gasCap})
+		return map[string]func(ethapi.CallArgs) error{
+			"debug_traceCallMany": func(args ethapi.CallArgs) error {
+				return debugApi.TraceCallMany(m.Ctx, bundles(args), stateCtx, nil, jsonstream.New(&bytes.Buffer{}))
+			},
+			"graphql": func(args ethapi.CallArgs) error {
+				_, err := graphqlApi.Call(m.Ctx, rpc.LatestBlockNumber, args)
+				return err
+			},
+		}
+	}
+	ethApi := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	withGasCap := calls(rpccfg.DefaultGasCap)
+	withGasCap["eth_call"] = func(args ethapi.CallArgs) error {
+		_, err := ethApi.Call(m.Ctx, args, nil, nil, nil)
+		return err
+	}
+	withGasCap["eth_callMany"] = func(args ethapi.CallArgs) error {
+		_, err := ethApi.CallMany(m.Ctx, bundles(args), stateCtx, nil, nil)
+		return err
+	}
+	zero := hexutil.Uint64(0)
+	for name, call := range withGasCap {
+		t.Run(name, func(t *testing.T) {
+			require.ErrorIs(t, call(ethapi.CallArgs{To: &to, Gas: &zero}), protocol.ErrIntrinsicGas)
+			require.NoError(t, call(ethapi.CallArgs{To: &to}))
+		})
+	}
+	// The eth namespace turns --rpc.gascap=0 into no cap when it starts; these two get the flag as it is.
+	for name, call := range calls(0) {
+		t.Run(name+"/no gas cap", func(t *testing.T) {
+			require.NoError(t, call(ethapi.CallArgs{To: &to}))
+		})
+	}
 }

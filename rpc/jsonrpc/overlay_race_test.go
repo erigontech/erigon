@@ -239,7 +239,7 @@ type unpublishOverlayTxnReader struct {
 	events *shards.Events
 }
 
-func (r unpublishOverlayTxnReader) TxnLookup(ctx context.Context, tx kv.Getter, txnHash common.Hash) (uint64, uint64, bool, error) {
+func (r unpublishOverlayTxnReader) TxnLookup(ctx context.Context, tx kv.Tx, txnHash common.Hash) (uint64, uint64, bool, error) {
 	blockNum, txNum, ok, err := r.TxnReader.TxnLookup(ctx, tx, txnHash)
 	if err == nil && ok {
 		r.events.PublishOverlay(nil)
@@ -247,7 +247,7 @@ func (r unpublishOverlayTxnReader) TxnLookup(ctx context.Context, tx kv.Getter, 
 	return blockNum, txNum, ok, err
 }
 
-func (r rejectOverlayTxnReader) TxnLookup(ctx context.Context, tx kv.Getter, txnHash common.Hash) (uint64, uint64, bool, error) {
+func (r rejectOverlayTxnReader) TxnLookup(ctx context.Context, tx kv.Tx, txnHash common.Hash) (uint64, uint64, bool, error) {
 	if carriesOverlayView(tx) {
 		return 0, 0, false, errors.New("unexpected overlay transaction lookup")
 	}
@@ -260,7 +260,7 @@ type staticTxnReader struct {
 	txNum       uint64
 }
 
-func (r staticTxnReader) TxnLookup(context.Context, kv.Getter, common.Hash) (uint64, uint64, bool, error) {
+func (r staticTxnReader) TxnLookup(context.Context, kv.Tx, common.Hash) (uint64, uint64, bool, error) {
 	return r.blockNumber, r.txNum, true, nil
 }
 
