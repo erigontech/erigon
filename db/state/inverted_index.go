@@ -1328,8 +1328,8 @@ func (iit *InvertedIndexRoTx) stepsRangeInDB(tx kv.Tx) (from, to float64) {
 // HasTxNumsInDB reports whether the DB holds index records for any txNum in
 // [fromTxNum, toTxNum). It seeks the txNum-ordered keys table, so the cost does
 // not grow with the number of keys the index holds.
-func (iit *InvertedIndexRoTx) HasTxNumsInDB(fromTxNum, toTxNum uint64, tx kv.Tx) (bool, error) {
-	c, err := tx.CursorDupSort(iit.ii.KeysTable)
+func (ii *InvertedIndex) HasTxNumsInDB(fromTxNum, toTxNum uint64, tx kv.Tx) (bool, error) {
+	c, err := tx.CursorDupSort(ii.KeysTable)
 	if err != nil {
 		return false, err
 	}
@@ -1341,6 +1341,19 @@ func (iit *InvertedIndexRoTx) HasTxNumsInDB(fromTxNum, toTxNum uint64, tx kv.Tx)
 		return false, err
 	}
 	return binary.BigEndian.Uint64(k) < toTxNum, nil
+}
+
+// fileWouldSkipRows reports whether a file starting at txFrom would leave older rows only in the DB.
+// Reads and prune treat everything below the end of the files as being in files.
+func (ii *InvertedIndex) fileWouldSkipRows(ctx context.Context, db kv.RoDB, filesEndTxNum, txFrom uint64) (skips bool, err error) {
+	err = db.View(ctx, func(tx kv.Tx) (err error) {
+		skips, err = ii.HasTxNumsInDB(filesEndTxNum, txFrom, tx)
+		return err
+	})
+	if skips {
+		ii.logger.Warn("[snapshots] file not built: older rows are only in DB", "name", ii.FilenameBase, "filesEndTxNum", filesEndTxNum, "txFrom", txFrom)
+	}
+	return skips, err
 }
 
 func (ii *InvertedIndex) minTxNumInDB(tx kv.Tx) (uint64, error) {

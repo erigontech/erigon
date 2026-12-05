@@ -1720,7 +1720,7 @@ func TestInvIndexHasTxNumsInDB(t *testing.T) {
 		{17, 18, true},
 		{18, 100, false},
 	} {
-		got, err := ic.HasTxNumsInDB(tc.from, tc.to, tx)
+		got, err := ii.HasTxNumsInDB(tc.from, tc.to, tx)
 		require.NoError(t, err)
 		require.Equal(t, tc.want, got, "txNums [%d, %d)", tc.from, tc.to)
 	}
