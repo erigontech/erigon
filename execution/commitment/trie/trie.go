@@ -886,7 +886,8 @@ const maxNodeSize = 3 + 16*(1+length.Hash) + 1
 // storage trie if storage: an account trie's leaf holds an AccountNode, and
 // a child referred to by hash is a HashNode. It refuses a node no state trie
 // holds there: one longer than maxNodeSize, a leaf not ending at its key's
-// 64 nibbles, a node below them, or a branch holding a value.
+// 64 nibbles, a node below them, a branch holding a value, or an account
+// trie's leaf holding no account.
 func DecodeNode(enc []byte, depth int, storage bool) (Node, error) {
 	if len(enc) > maxNodeSize {
 		return nil, fmt.Errorf("node of %d bytes, over %d", len(enc), maxNodeSize)
@@ -926,12 +927,12 @@ func stateNode(n Node, depth, end int, storage bool) (Node, error) {
 			return n, nil
 		}
 		val, _ := n.Val.(ValueNode)
+		if err := checkAccount(val); err != nil {
+			return nil, fmt.Errorf("account leaf: %w", err)
+		}
 		acc, err := decodeAccountNode(val, nil)
 		if err != nil {
 			return nil, fmt.Errorf("account leaf: %w", err)
-		}
-		if acc == nil {
-			return nil, errors.New("account leaf without an account")
 		}
 		n.Val = acc
 		return n, nil
@@ -960,6 +961,29 @@ func stateNode(n Node, depth, end int, storage bool) (Node, error) {
 
 func misplaced(n Node, depth, end int) error {
 	return fmt.Errorf("%T at nibble %d of keys ending at %d", n, depth, end)
+}
+
+// checkAccount refuses val unless it is the RLP list of an account's nonce,
+// balance, storage root and code hash: Account.DecodeForHashing indexes past
+// the end of a truncated one.
+func checkAccount(val []byte) error {
+	fields, rest, err := rlp.SplitList(val)
+	if err != nil {
+		return err
+	}
+	for i, size := range [...]int{8, 32, length.Hash, length.Hash} {
+		var f []byte
+		if f, fields, err = rlp.SplitString(fields); err != nil {
+			return err
+		}
+		if len(f) > size || i >= 2 && len(f) != size {
+			return fmt.Errorf("account field %d of %d bytes", i, len(f))
+		}
+	}
+	if len(fields) > 0 || len(rest) > 0 {
+		return errors.New("bytes past the account")
+	}
+	return nil
 }
 
 // Resolve replaces in place each HashNode on the nibble path path, the node

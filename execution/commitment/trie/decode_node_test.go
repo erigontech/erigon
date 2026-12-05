@@ -43,7 +43,13 @@ func accountLeaf(t *testing.T, root common.Hash) []byte {
 	acc := testAccount(1, uint256.Int{}, withRoot(root))
 	enc := make([]byte, acc.EncodingLengthForHashing())
 	acc.EncodeForHashing(enc)
-	return encodeList(t, append([]byte{0x20}, bytes.Repeat([]byte{3}, 31)...), enc)
+	return leafOf(t, enc)
+}
+
+// leafOf returns a leaf of a 62-nibble key holding val.
+func leafOf(t *testing.T, val []byte) []byte {
+	t.Helper()
+	return encodeList(t, append([]byte{0x20}, bytes.Repeat([]byte{3}, 31)...), val)
 }
 
 // TestDecodeNode: an account trie's leaf decodes into an account whose
@@ -63,6 +69,11 @@ func TestDecodeNode(t *testing.T) {
 	n, err = DecodeNode(leaf, 66, true)
 	require.NoError(t, err)
 	require.IsType(t, ValueNode{}, n.(*ShortNode).Val)
+
+	for _, val := range []string{"f8", "b8", "f901", "c301b901", "c28501", "c2c501", "c0", "c3010203"} {
+		_, err := DecodeNode(leafOf(t, common.FromHex(val)), 2, false)
+		require.ErrorContains(t, err, "account leaf", val)
+	}
 
 	empty := slices.Repeat([]any{[]byte{}}, 16)
 	branchValue := encodeList(t, append(slices.Clone(empty), []byte{1})...)
