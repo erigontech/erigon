@@ -301,17 +301,16 @@ func (s *witnessState) root() (common.Hash, error) {
 // after every insertion: one that collapses a branch needs its remaining
 // child, which an insertion into the same branch may spare.
 func (s *witnessState) apply(w *writes) (common.Hash, error) {
-	t := s.t
 	for addr := range w.wiped {
 		// The deletion below removes an account left deleted with its storage.
 		if w.accounts[addr] == nil {
 			continue
 		}
 		addrHash := crypto.Keccak256Hash(addr[:])
-		if _, ok := t.GetAccount(addrHash[:]); !ok {
+		if _, ok := s.t.GetAccount(addrHash[:]); !ok {
 			return common.Hash{}, fmt.Errorf("%w: account %x", ErrIncompleteWitness, addr)
 		}
-		t.DeleteSubtree(addrHash[:])
+		s.t.DeleteSubtree(addrHash[:])
 	}
 	for addr, acc := range w.accounts {
 		if acc == nil {
@@ -321,7 +320,7 @@ func (s *witnessState) apply(w *writes) (common.Hash, error) {
 			acc = withRoot(acc, empty.RootHash)
 		}
 		addrHash := crypto.Keccak256Hash(addr[:])
-		t.UpdateAccount(addrHash[:], acc)
+		s.t.UpdateAccount(addrHash[:], acc)
 	}
 	for addr, slots := range w.storage {
 		acc := w.accounts[addr]
@@ -331,7 +330,7 @@ func (s *witnessState) apply(w *writes) (common.Hash, error) {
 		addrHash := crypto.Keccak256Hash(addr[:])
 		for k, v := range slots {
 			if !v.IsZero() {
-				t.Update(dbutils.GenerateCompositeTrieKey(addrHash, crypto.Keccak256Hash(k[:])), v.Bytes())
+				s.t.Update(dbutils.GenerateCompositeTrieKey(addrHash, crypto.Keccak256Hash(k[:])), v.Bytes())
 			}
 		}
 		for k, v := range slots {
@@ -341,14 +340,14 @@ func (s *witnessState) apply(w *writes) (common.Hash, error) {
 				}
 			}
 		}
-		ok, root, err := t.DeepHash(addrHash[:])
+		ok, root, err := s.t.DeepHash(addrHash[:])
 		if err != nil {
 			return common.Hash{}, err
 		}
 		if !ok {
 			return common.Hash{}, fmt.Errorf("%w: storage of %x", ErrIncompleteWitness, addr)
 		}
-		t.UpdateAccount(addrHash[:], withRoot(acc, root))
+		s.t.UpdateAccount(addrHash[:], withRoot(acc, root))
 	}
 	for addr, acc := range w.accounts {
 		if acc == nil {
@@ -358,7 +357,7 @@ func (s *witnessState) apply(w *writes) (common.Hash, error) {
 			}
 		}
 	}
-	return t.Hash(), nil
+	return s.t.Hash(), nil
 }
 
 // withRoot returns a copy of acc with the storage root root.
@@ -374,16 +373,15 @@ func withRoot(acc *accounts.Account, root common.Hash) *accounts.Account {
 // canonical result depends on that child's node kind: a witness holding the
 // child by hash alone cannot give it.
 func (s *witnessState) deleteKey(key []byte, storage bool) error {
-	t := s.t
 	var present bool
 	if storage {
-		v, ok := t.Get(key)
+		v, ok := s.t.Get(key)
 		if !ok {
 			return fmt.Errorf("%w: deleted slot %x", ErrIncompleteWitness, key)
 		}
 		present = len(v) > 0
 	} else {
-		acc, ok := t.GetAccount(key)
+		acc, ok := s.t.GetAccount(key)
 		if !ok {
 			return fmt.Errorf("%w: deleted account %x", ErrIncompleteWitness, key)
 		}
@@ -395,7 +393,7 @@ func (s *witnessState) deleteKey(key []byte, storage bool) error {
 	if s.collapsesOntoHash(key, storage) {
 		return fmt.Errorf("%w: sibling of deleted %x", ErrIncompleteWitness, key)
 	}
-	t.Delete(key)
+	s.t.Delete(key)
 	return nil
 }
 
@@ -404,7 +402,6 @@ func (s *witnessState) deleteKey(key []byte, storage bool) error {
 // branch. Only the deepest branch on key's path loses a child; the storage
 // trie starts below the account's 64 nibbles.
 func (s *witnessState) collapsesOntoHash(key []byte, storage bool) bool {
-	t := s.t
 	path := make([]byte, 0, 2*len(key))
 	for _, b := range key {
 		path = append(path, b>>4, b&0x0f)
@@ -414,7 +411,7 @@ func (s *witnessState) collapsesOntoHash(key []byte, storage bool) bool {
 		from = 2 * length.Hash
 	}
 	for depth := len(path) - 1; depth >= from; depth-- {
-		n := t.GetNode(path[:depth])
+		n := s.t.GetNode(path[:depth])
 		if acc, ok := n.(*trie.AccountNode); ok {
 			// GetNode yields the account, not its storage root, at its path.
 			n = acc.Storage
@@ -430,7 +427,7 @@ func (s *witnessState) collapsesOntoHash(key []byte, storage bool) bool {
 			if nibble == path[depth] {
 				continue
 			}
-			if c := t.GetNode(append(path[:depth:depth], nibble)); c != nil {
+			if c := s.t.GetNode(append(path[:depth:depth], nibble)); c != nil {
 				if sibling != nil {
 					return false
 				}

@@ -302,9 +302,10 @@ func TestRootCollapsesOntoAnExtensionChild(t *testing.T) {
 	require.Equal(t, pre, cleared)
 }
 
-// TestRootMatchesTheWitness: each prefix's root, put on the previous
-// prefix's trie, is the one the writes so far give the witness, missing nodes
-// included, up to the first failure, after which every root fails.
+// TestRootMatchesTheWitness: each prefix's root, its writes put on the trie
+// after the previous prefix's, is the one the writes so far give the
+// witness, missing nodes included, up to the first failure, after which every
+// root fails.
 func TestRootMatchesTheWitness(t *testing.T) {
 	for seed := range uint64(300) {
 		rnd := rand.New(rand.NewPCG(seed, 0))
