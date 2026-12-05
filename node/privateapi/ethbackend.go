@@ -572,8 +572,8 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 	} else {
 		reader = state.NewHistoryReaderV3(tx, maxTxNum+1)
 	}
-	ibs := state.NewVersionedCall(reader)
-	defer ibs.Close()
+	ts := state.NewVersionedCall(reader)
+	defer ts.Close()
 	// The validation hook rejects BLOCKHASH but does not stop the opcode from calling GetHash, where
 	// an error would be taken for the node's failure, not for an invalid transaction.
 	noBlockHash := func(uint64) (common.Hash, error) { return common.Hash{}, nil }
@@ -604,14 +604,14 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 	if cap := frame.ExecutionFeeCap(&blockContext.BlobBaseFee); blockContext.BaseFee.Gt(cap) {
 		blockContext.BaseFee.Set(cap)
 	}
-	evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ibs, s.chainConfig, vm.Config{})
+	evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ts, s.chainConfig, vm.Config{})
 	defer context.AfterFunc(ctx, evm.Cancel)()
 	result, err := protocol.ValidateFrameTransaction(evm, frame)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		if stateErr := ibs.StateReadError(); stateErr != nil {
+		if stateErr := ts.StateReadError(); stateErr != nil {
 			return nil, stateErr
 		}
 		if errors.Is(err, protocol.ErrNonceTooLow) {

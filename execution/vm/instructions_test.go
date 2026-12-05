@@ -453,9 +453,9 @@ func TestCreate2TraceWiring(t *testing.T) {
 }
 
 func TestCreate2InitCodeAllocations(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 	evm.depth = int(params.CallCreateDepth) + 1 // exclude child execution from the allocation count.
 	scope := evm.getCallContext(*NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{}), nil, mdgas.MdGas{Execution: 500_000})
 	defer evm.putCallContext(scope)
@@ -1204,13 +1204,13 @@ func ptrToByte(v byte) *byte {
 
 func TestLogDataSurvivesMemoryAndArenaReuse(t *testing.T) {
 	t.Parallel()
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 	scope := &CallContext{Contract: *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})}
 	op := makeLog(3)
 	for i, size := range []int{1024 * 1024, 1024, 32, 0, 1024 * 1024} {
-		ibs.WithTxContext(1, 0)
+		ts.WithTxContext(1, 0)
 		scope.Memory.Resize(uint64(size + 6))
 		data := bytes.Repeat([]byte{byte(i + 1)}, size)
 		scope.Memory.Set(6, uint64(size), data)
@@ -1222,12 +1222,12 @@ func TestLogDataSurvivesMemoryAndArenaReuse(t *testing.T) {
 		_, _, err := op(0, evm, scope)
 		require.NoError(t, err)
 		clear(scope.Memory.Data())
-		logs := ibs.GetRawLogs(0)
+		logs := ts.GetRawLogs(0)
 		require.Len(t, logs, 1)
 		require.Equal(t, []common.Hash{{}, {}, {}}, logs[0].Topics)
 		require.Len(t, logs[0].Data, size)
 		require.True(t, bytes.Equal(data, logs[0].Data), "log data changed for size %d", size)
-		ibs.Reset()
+		ts.Reset()
 	}
 }
 
@@ -1349,19 +1349,19 @@ func TestPutReleasesFrameSlotKeys(t *testing.T) {
 // state read error, so the executor does not judge the block by the call it aborted.
 func TestBlockhashRecordsAHeaderReadError(t *testing.T) {
 	t.Parallel()
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	readErr := errors.New("header read failed")
 	blockCtx := gasTraceBlockContext()
 	blockCtx.BlockNumber = 10
 	blockCtx.GetHash = func(uint64) (common.Hash, error) { return common.Hash{}, readErr }
-	evm := NewEVM(blockCtx, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
+	evm := NewEVM(blockCtx, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 	c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	c.Code = []byte{byte(PUSH1), 9, byte(BLOCKHASH)}
 
 	_, _, _, err := evm.run(*c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 	require.ErrorIs(t, err, readErr)
-	require.ErrorIs(t, ibs.StateReadError(), readErr)
+	require.ErrorIs(t, ts.StateReadError(), readErr)
 }
 
 type segmentCodeReader struct {
@@ -1414,11 +1414,11 @@ func runExtCodeCopy(t *testing.T, segments bool, memOffset, codeOffset, length u
 		code[i] = byte(i + 1)
 	}
 	reader := &segmentCodeReader{addr: addr, code: code, refuse: !segments}
-	ibs := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
-	ibs.WithTxContext(100, 1)
-	ibs.SetVersion(0)
+	ts := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
+	ts.WithTxContext(100, 1)
+	ts.SetVersion(0)
 
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 	callContext := &CallContext{cacheGen: 1}
 	callContext.Memory.Resize(memSize)
 	callContext.Memory.Set(0, memSize, bytes.Repeat([]byte{0xff}, int(memSize)))
