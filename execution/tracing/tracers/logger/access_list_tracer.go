@@ -231,20 +231,10 @@ func (a *AccessListTracer) markUsedBeforeCreation(addr common.Address) {
 	a.usedBeforeCreation[addr] = struct{}{}
 }
 
-// StateAccessOpcodes are the only opcodes the access-list and prestate tracers react to; the rest
-// fall through their switch, so the interpreter is told not to deliver them at all.
-var StateAccessOpcodes = tracing.NewOpcodeMask(
-	byte(vm.SLOAD), byte(vm.SSTORE),
-	byte(vm.EXTCODECOPY), byte(vm.EXTCODEHASH), byte(vm.EXTCODESIZE),
-	byte(vm.BALANCE), byte(vm.SELFDESTRUCT),
-	byte(vm.DELEGATECALL), byte(vm.CALL), byte(vm.STATICCALL), byte(vm.CALLCODE),
-	byte(vm.CREATE), byte(vm.CREATE2),
-)
-
 func (a *AccessListTracer) Hooks() *tracing.Hooks {
 	return &tracing.Hooks{
 		OnOpcodeV2:      a.OnOpcodeV2,
-		OnOpcodeMask:    StateAccessOpcodes,
+		OnOpcodeMask:    tracers.StateAccessOpcodes,
 		OnAccountAccess: a.OnAccountAccess,
 	}
 }
