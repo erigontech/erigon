@@ -1475,6 +1475,11 @@ func (e *EngineServer) getBlobs(ctx context.Context, blobHashes []common.Hash, v
 	if version == clparams.GloasVersion && len(cellMask) != goethkzg.CellsPerExtBlob/8 {
 		return nil, &rpc.InvalidParamsError{Message: "indices_bitarray must be 16 bytes"}
 	}
+	// engine_getBlobsV2 and engine_getBlobsV3 MUST return null if syncing
+	if (version == clparams.ElectraVersion || version == clparams.FuluVersion) &&
+		e.blockDownloader != nil && e.blockDownloader.Status() == engine_block_downloader.Syncing {
+		return nil, nil
+	}
 	if e.blobGetter == nil {
 		return nil, txpool.ErrPoolDisabled
 	}
