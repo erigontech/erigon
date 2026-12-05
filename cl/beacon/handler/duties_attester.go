@@ -154,17 +154,6 @@ func appendEpochAttesterDuties(resp []attesterDutyResponse, idxSet map[int]struc
 	return resp, nil
 }
 
-func fillAttesterDutyKeys(duties []attesterDutyResponse, s *state.CachingBeaconState) error {
-	for i := range duties {
-		key, err := s.ValidatorPublicKey(int(duties[i].ValidatorIndex))
-		if err != nil {
-			return err
-		}
-		duties[i].Pubkey = key
-	}
-	return nil
-}
-
 func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
 	if err := a.refuseLaggingHead(); err != nil {
 		return nil, err
@@ -207,7 +196,6 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 	lowestAvailableSlot := a.forkchoiceStore.LowestAvailableSlot()
 	var dependentRoot common.Hash
 	var servedHeadRoot common.Hash
-	var servedValidatorCount int
 	var optimistic, useHistory, stallAdvance bool
 
 	if err := a.syncedData.ViewHeadStateWithIdentity(func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
@@ -229,7 +217,6 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 		}
 		dependentRoot = root
 		if stallAdvance {
-			servedValidatorCount = s.ValidatorLength()
 			return nil
 		}
 		committeeCount := s.CommitteeCount(epoch)
@@ -241,7 +228,13 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 		if err != nil {
 			return err
 		}
-		return fillAttesterDutyKeys(resp, s)
+		for i := range resp {
+			resp[i].Pubkey, err = s.ValidatorPublicKey(int(resp[i].ValidatorIndex))
+			if err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
 		return nil, err
 	}
@@ -254,30 +247,16 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 		if err != nil {
 			return nil, err
 		}
-		// Indices above the head's validator count cannot appear in a stalled target's committees,
-		// and dropping them lets a request of only unknown indices skip the slot walk.
-		for index := range idxSet {
-			if index < 0 || index >= servedValidatorCount {
-				delete(idxSet, index)
-			}
-		}
-		if len(idxSet) > 0 {
-			resp, err = appendEpochAttesterDuties(resp, idxSet, expectedSlot, a.beaconChainCfg.SlotsPerEpoch,
-				func(slot, committeeIndex uint64) ([]uint32, uint64, error) {
-					committee, committeesAtSlot := view(slot, committeeIndex)
-					return committee, committeesAtSlot, nil
-				})
-			if err != nil {
-				return nil, err
-			}
-		}
-		if len(resp) > 0 {
-			err = a.syncedData.ViewHeadStateWithIdentity(func(s *state.CachingBeaconState, root common.Hash, _ uint64) error {
-				if root != servedHeadRoot {
-					return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, errors.New("head changed during attester duty calculation"))
-				}
-				return fillAttesterDutyKeys(resp, s)
+		resp, err = appendEpochAttesterDuties(resp, idxSet, expectedSlot, a.beaconChainCfg.SlotsPerEpoch,
+			func(slot, committeeIndex uint64) ([]uint32, uint64, error) {
+				committee, committeesAtSlot := view(slot, committeeIndex)
+				return committee, committeesAtSlot, nil
 			})
+		if err != nil {
+			return nil, err
+		}
+		for i := range resp {
+			resp[i].Pubkey, err = a.syncedData.ValidatorPublicKeyByIndex(int(resp[i].ValidatorIndex))
 			if err != nil {
 				return nil, err
 			}
