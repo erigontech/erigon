@@ -32,6 +32,12 @@ import (
 
 var osPageSize = uintptr(os.Getpagesize())
 
+// OpenScratch maps the first size bytes of f for temporary use.
+// The size must be positive. The file must be open for reading and writing
+// and already contain at least size bytes.
+//
+// After OpenScratch succeeds, you may close f and keep using the view.
+// To release it, call [Scratch.Unmap] on the original slice.
 func OpenScratch(f *os.File, size int) (Scratch, error) {
 	m, err := OpenRw(f, size)
 	return Scratch(m), err

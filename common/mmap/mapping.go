@@ -30,8 +30,8 @@ type Ro []byte
 // force them out.
 type Rw []byte
 
-// Scratch is a writable view of a temporary file. The view stays valid after
-// the file is closed. Unmap releases it without forcing dirty pages to disk.
+// Scratch is a writable view of a temporary file. [Scratch.Unmap] releases
+// the view without forcing dirty pages to disk.
 type Scratch []byte
 
 // OpenRo by-default sets MADV_RANDOM - because all files size >> RAM
@@ -53,8 +53,9 @@ func OpenRo(f *os.File, size int) (Ro, error) {
 	return Ro(m), nil
 }
 
-// OpenRw returns a writable mapping that flushes the file when unmapped on
-// Windows, so use [OpenScratch] for disposable work files.
+// OpenRw returns a writable file mapping. On Windows, [Rw.Unmap] flushes the
+// file through its original handle, so keep f open until Unmap returns.
+// Use [OpenScratch] for disposable work files.
 func OpenRw(f *os.File, size int) (Rw, error) {
 	if err := checkSize(f, size); err != nil {
 		return nil, err
@@ -66,9 +67,10 @@ func OpenRw(f *os.File, size int) (Rw, error) {
 	return Rw(m), nil
 }
 
-// checkSize keeps both platforms alike: unix rejects size<=0 with EINVAL, while
-// Windows maps the whole file and returns a zero-length slice that Unmap skips,
-// leaking the view.
+// checkSize requires an explicit positive length. mmap-go treats a negative
+// length as the size of the whole file. On Windows, a zero length can map a
+// non-empty file but leave the Go slice empty. Unmap would then skip the view
+// and leak it.
 func checkSize(f *os.File, size int) error {
 	if size <= 0 {
 		return fmt.Errorf("mmap %s: size must be positive, got %d", f.Name(), size)

@@ -24,10 +24,18 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// OpenScratch maps the first size bytes of f for temporary use.
+// The size must be positive. The file must be open for reading and writing
+// and already contain at least size bytes.
+//
+// After OpenScratch succeeds, you may close f and keep using the view.
+// To release it, call [Scratch.Unmap] on the original slice.
 func OpenScratch(f *os.File, size int) (Scratch, error) {
 	if err := checkSize(f, size); err != nil {
 		return nil, err
 	}
+	// mmap-go calls FlushFileBuffers under a process-wide lock when it unmaps
+	// a writable file. Map scratch files directly to avoid that flush.
 	section, err := windows.CreateFileMapping(windows.Handle(f.Fd()), nil, windows.PAGE_READWRITE, 0, 0, nil)
 	runtime.KeepAlive(f)
 	if err != nil {
