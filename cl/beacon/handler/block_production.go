@@ -1778,10 +1778,13 @@ func (a *ApiHandler) produceBeaconBody(
 		pendingBid.Message.ParentBlockHash = payloadSource.head
 	}
 	head := payloadSource.head
-	gloasWithdrawalsState, err := withdrawalsStateForExecutionPayloadSource(baseState, payloadSource)
+	parentPayloadState, err := parentPayloadAppliedState(baseState, payloadSource)
 	if err != nil {
-		return nil, nil, fmt.Errorf("produceBeaconBody: derive withdrawals state: %w", err)
+		return nil, nil, fmt.Errorf("produceBeaconBody: derive parent payload state: %w", err)
 	}
+	// Block processing applies a FULL parent payload before the operations: its execution requests can
+	// start an exit, and it sets the payload availability bit that the head flag of a vote reads.
+	operationsState := cmp.Or(parentPayloadState, baseState)
 	if payloadSource.parentExecutionRequests != nil {
 		beaconBody.ParentExecutionRequests = payloadSource.parentExecutionRequests
 	}
@@ -1820,7 +1823,7 @@ func (a *ApiHandler) produceBeaconBody(
 		} else {
 			feeRecipient = a.feeRecipientForProposal(baseState, targetSlot, proposerIndex, stateVersion)
 		}
-		withdrawals, err := a.expectedWithdrawals(baseState, gloasWithdrawalsState, targetSlot)
+		withdrawals, err := a.expectedWithdrawals(baseState, parentPayloadState, targetSlot)
 		if err != nil {
 			executionErr = fmt.Errorf("produceBeaconBody: expected withdrawals: %w", err)
 			return
@@ -2059,10 +2062,10 @@ func (a *ApiHandler) produceBeaconBody(
 			log.Info("BlockProduction: GetBlockOperations&findBestAttestations took", "duration", time.Since(start), "poolSize", poolSize, "localAggregates", localAggregates, "selectedAtts", attCount)
 		}()
 		beaconBody.AttesterSlashings, beaconBody.ProposerSlashings, beaconBody.VoluntaryExits, beaconBody.ExecutionChanges = a.getBlockOperations(
-			baseState,
+			operationsState,
 			targetSlot,
 		)
-		beaconBody.Attestations = a.findBestAttestationsForBlockProduction(baseState)
+		beaconBody.Attestations = a.findBestAttestationsForBlockProduction(operationsState)
 	})
 	wg.Wait()
 	if syncAggregateErr != nil {
