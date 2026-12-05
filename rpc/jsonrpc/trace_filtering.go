@@ -217,11 +217,18 @@ func (api *TraceAPIImpl) Block(ctx context.Context, blockNr rpc.BlockNumber, tra
 	if err != nil {
 		return nil, err
 	}
+	// The reward amounts and the consensus rules stay those of the canonical block: other overridden
+	// header fields would break the uncle distances and the PoW/PoS choice. Only the beneficiary
+	// follows feeRecipient, as the transaction fees do.
+	rewardHeader := block.Header()
+	if traceConfig != nil && traceConfig.BlockOverrides != nil && traceConfig.BlockOverrides.FeeRecipient != nil {
+		rewardHeader.Coinbase = *traceConfig.BlockOverrides.FeeRecipient
+	}
 	var rewards []protocolrules.Reward
 	traces, wdiffs, err := api.callBlock(ctx, tx, block, []string{TraceTypeTrace}, cfg, traceConfig,
 		func(syscall protocolrules.SystemCall) error {
 			var err error
-			rewards, err = api.engine().CalculateRewards(cfg, block.Header(), block.Uncles(), syscall)
+			rewards, err = api.engine().CalculateRewards(cfg, rewardHeader, block.Uncles(), syscall)
 			return err
 		})
 	if err != nil {
@@ -879,7 +886,8 @@ func (api *TraceAPIImpl) callBlock(
 		})
 	}
 
-	getHash := protocol.GetHashFn(header, func(hash common.Hash, number uint64) (*types.Header, error) {
+	rewardCtx := blockCtx
+	rewardCtx.GetHash = protocol.GetHashFn(header, func(hash common.Hash, number uint64) (*types.Header, error) {
 		return api._blockReader.Header(ctx, dbtx, hash, number)
 	})
 	// Parallel path: reward/finalize may need post-tx history. Allocate that
@@ -898,8 +906,7 @@ func (api *TraceAPIImpl) callBlock(
 			}
 			ibsForCall = parallelRewardIbs
 		}
-		ret, err := protocol.SysCallContract(contract, data, cfg, ibsForCall, header, engine, false /* constCall */, vm.Config{}, getHash)
-		return ret, err
+		return protocol.SysCallContractWithBlockContext(contract, data, cfg, ibsForCall, rewardCtx, false /* constCall */, vm.Config{})
 	}
 
 	if withSyscall != nil {
