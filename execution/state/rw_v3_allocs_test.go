@@ -356,8 +356,8 @@ func TestApplyWritesSkipsCategoriesTheTxDidNotWrite(t *testing.T) {
 		txNum++
 		require.NoError(t, ApplyWrites(view, domains, tx, 1, txNum, false))
 	})
-	// Measured 60 when every category is ranged and 15 when only the written ones are.
-	require.Less(t, allocs, 30.0, "a balance and nonce write costs %v allocations", allocs)
+	// Measured 4; one empty category whose iterator does not inline makes it 11.
+	require.Less(t, allocs, 8.0, "a balance and nonce write costs %v allocations", allocs)
 }
 
 // latestReads counts the reads of one domain ApplyWrites sends to the database.
@@ -374,7 +374,7 @@ func (s *latestReads) GetLatest(name kv.Domain, k []byte, opts kv.GetLatestOptio
 	return s.TemporalTx.GetLatest(name, k, opts)
 }
 
-func storageFoldView(addr accounts.Address, key accounts.StorageKey, vw *VersionedWrite[uint256.Int]) WriteSetView {
+func storageFoldView(addr accounts.Address, key accounts.StorageKey, vw *VersionedWrite[uint256.Int]) *WriteSet {
 	vw.WriteHeader.Address, vw.WriteHeader.Key, vw.WriteHeader.Path = addr, key, StoragePath
 	ws := &WriteSet{}
 	ws.SetStorage(addr, key, vw)
