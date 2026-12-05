@@ -1,0 +1,22 @@
+name: Set up GCC 14
+description: >
+  Build the C and C++ code of the following steps with gcc-14 and g++-14.
+  Fails when the runner does not have them. Linux only.
+
+runs:
+  using: composite
+  steps:
+    - name: Select gcc-14 and g++-14
+      shell: bash
+      run: |
+        for compiler in gcc-14 g++-14; do
+          if ! command -v "$compiler" > /dev/null; then
+            echo "::error::$compiler is not installed on this runner"
+            exit 1
+          fi
+          "$compiler" --version | head -n 1
+        done
+        {
+          echo "CC=gcc-14"
+          echo "CXX=g++-14"
+        } >> "$GITHUB_ENV"
