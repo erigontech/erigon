@@ -264,7 +264,7 @@ func subscribeToStateChanges(ctx context.Context, client StateChangesClient, cac
 	}
 }
 
-func checkDbCompatibility(ctx context.Context, db kv.RoDB) error {
+func checkDbCompatibility(ctx context.Context, db kv.RoDB, dirs datadir.Dirs) error {
 	// DB schema version compatibility check
 	var compatErr error
 	var compatTx kv.Tx
@@ -295,8 +295,8 @@ func checkDbCompatibility(ctx context.Context, db kv.RoDB) error {
 		log.Info("DB schemas compatible", "reader", fmt.Sprintf("%d.%d.%d", dbSchemaVersion.Major, dbSchemaVersion.Minor, dbSchemaVersion.Patch),
 			"database", fmt.Sprintf("%d.%d.%d", major, minor, patch))
 	}
-
-	return nil
+	compatTx.Rollback()
+	return dbstate.CheckChaindataTrie(ctx, db, dirs)
 }
 
 func EmbeddedServices(ctx context.Context,
@@ -317,7 +317,7 @@ func EmbeddedServices(ctx context.Context,
 		// Remote RPCDaemon: use coherent cache fed by StateChanges stream.
 		stateCache = kvcache.New(stateCacheCfg)
 	default:
-		stateCache = kvcache.NewLatestBatchCache()
+		stateCache = kvcache.NewSnapshotBatchCache()
 	}
 
 	subscribeToStateChangesLoop(ctx, stateDiffClient, stateCache)
@@ -333,7 +333,7 @@ func EmbeddedServices(ctx context.Context,
 	return
 }
 
-func checkDatadirCompatibility(ctx context.Context, dirs datadir.Dirs, logger log.Logger) error {
+func checkDatadirCompatibility(dirs datadir.Dirs) error {
 	// using salt files as proxy for empty directory or not
 	ok, err := dbstate.CheckSaltFilesExist(dirs)
 	if err != nil {
@@ -342,7 +342,7 @@ func checkDatadirCompatibility(ctx context.Context, dirs datadir.Dirs, logger lo
 	if !ok {
 		return dbstate.ErrCannotStartWithoutSaltFiles
 	}
-	if _, _, err := utils.SetCommitmentV3FromDatadir(ctx, dirs, logger, nil); err != nil {
+	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
 		return err
 	}
 	return dbstate.CheckSnapshotsCompatibility(dirs)
@@ -393,7 +393,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		//    at first start RpcDaemon may start earlier than Erigon
 		//    Accede mode will check db existence (may wait with retries). It's ok to fail in this case - some supervisor will restart us.
 
-		if err := checkDatadirCompatibility(ctx, cfg.Dirs, logger); err != nil {
+		if err := checkDatadirCompatibility(cfg.Dirs); err != nil {
 			return nil, nil, nil, nil, nil, nil, nil, ff, err
 		}
 
@@ -403,7 +403,8 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		if err != nil {
 			return nil, nil, nil, nil, nil, nil, nil, ff, err
 		}
-		if compatErr := checkDbCompatibility(ctx, rawDB); compatErr != nil {
+		if compatErr := checkDbCompatibility(ctx, rawDB, cfg.Dirs); compatErr != nil {
+			rawDB.Close()
 			return nil, nil, nil, nil, nil, nil, nil, ff, compatErr
 		}
 
@@ -489,7 +490,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		}
 		onNewSnapshot()
 
-		stateCache = kvcache.NewLatestBatchCache()
+		stateCache = kvcache.NewSnapshotBatchCache()
 	}
 	// If DB can't be configured - used PrivateApiAddr as remote DB
 	if db == nil {
@@ -500,7 +501,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		if cfg.StateCache.CacheSize > 0 {
 			stateCache = kvcache.New(cfg.StateCache)
 		} else {
-			stateCache = kvcache.NewLatestBatchCache()
+			stateCache = kvcache.NewSnapshotBatchCache()
 		}
 		logger.Info("if you run RPCDaemon on same machine with Erigon add --datadir option")
 	}
@@ -1110,7 +1111,7 @@ func (e *remoteRulesEngine) Close() error {
 	return e.engine.Close()
 }
 
-func (e *remoteRulesEngine) Initialize(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header, state *state.IntraBlockState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks) error {
+func (e *remoteRulesEngine) Initialize(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header, state *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks) error {
 	if err := e.validateEngineReady(); err != nil {
 		return err
 	}
@@ -1155,14 +1156,14 @@ func (e *remoteRulesEngine) Prepare(_ rules.ChainHeaderReader, _ *types.Header) 
 	panic("remoteRulesEngine.Prepare not supported")
 }
 
-func (e *remoteRulesEngine) Finalize(config *chain.Config, header *types.Header, state *state.IntraBlockState, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain rules.ChainReader, syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger) (types.FlatRequests, error) {
+func (e *remoteRulesEngine) Finalize(config *chain.Config, header *types.Header, state *state.TransactionState, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain rules.ChainReader, syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger) (types.FlatRequests, error) {
 	if err := e.validateEngineReady(); err != nil {
 		return nil, err
 	}
 	return e.engine.Finalize(config, header, state, uncles, receipts, withdrawals, chain, syscall, skipReceiptsEval, logger)
 }
 
-func (e *remoteRulesEngine) FinalizeAndAssemble(_ *chain.Config, _ *types.Header, _ *state.IntraBlockState, _ types.Transactions, _ []*types.Header, _ types.Receipts, _ []*types.Withdrawal, _ rules.ChainReader, _ rules.SystemCall, _ rules.Call, _ log.Logger) (*types.Block, types.FlatRequests, error) {
+func (e *remoteRulesEngine) FinalizeAndAssemble(_ *chain.Config, _ *types.Header, _ *state.TransactionState, _ types.Transactions, _ []*types.Header, _ types.Receipts, _ []*types.Withdrawal, _ rules.ChainReader, _ rules.SystemCall, _ rules.Call, _ log.Logger) (*types.Block, types.FlatRequests, error) {
 	panic("remoteRulesEngine.FinalizeAndAssemble not supported")
 }
 

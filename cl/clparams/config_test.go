@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
@@ -49,6 +50,16 @@ func TestChiadoDoesNotConfigureStaticPeers(t *testing.T) {
 
 	require.NotEmpty(t, network.BootNodes)
 	require.Empty(t, network.StaticPeers)
+}
+
+func TestGetConfigsByNetworkNameResolvesBloatnet(t *testing.T) {
+	network, beacon, id, err := GetConfigsByNetworkName(networkname.Bloatnet)
+	require.NoError(t, err)
+
+	require.Equal(t, NetworkType(chainspec.BloatnetNetworkID), id)
+	bloatnetNetwork, bloatnetBeacon := GetConfigsByNetwork(chainspec.BloatnetNetworkID)
+	require.Equal(t, bloatnetNetwork, network)
+	require.Equal(t, bloatnetBeacon, beacon)
 }
 
 func TestGnosisNetworksUseConfiguredBlockRequestWindow(t *testing.T) {
