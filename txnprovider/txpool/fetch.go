@@ -1218,9 +1218,9 @@ func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *s
 }
 
 // frameTxnBodyFields is the number of fields in a bare frame transaction body:
-// chain id, nonce keys, nonce, sender, frames, signatures, fees and blob
+// chain id, nonce keys, nonce, sender, frames, fees and blob
 // versioned hashes.
-const frameTxnBodyFields = 8
+const frameTxnBodyFields = 7
 
 // hasBlobTxn reports whether a Transactions payload contains a blob transaction
 // or a frame transaction that carries blobs, wrapped or bare. Malformed payloads, and payloads

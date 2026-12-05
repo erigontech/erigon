@@ -24,6 +24,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/chain"
 )
 
@@ -31,9 +32,8 @@ func BenchmarkFrameTransactionEncodingSize(b *testing.B) {
 	for _, size := range []int{0, 128 << 10} {
 		b.Run(fmt.Sprint(size), func(b *testing.B) {
 			tx := FrameTransaction{
-				NonceKeys:  nil,
-				Frames:     []Frame{{Data: make([]byte, size)}},
-				Signatures: []FrameSignature{{Scheme: FrameSignatureP256, Signature: make([]byte, 128)}},
+				NonceKeys: nil,
+				Frames:    []Frame{{Data: make([]byte, size)}},
 			}
 			b.ReportAllocs()
 			for b.Loop() {
@@ -65,7 +65,7 @@ func BenchmarkFrameTransactionGasLimits(b *testing.B) {
 }
 
 func BenchmarkFrameTransactionValidate(b *testing.B) {
-	for name, scheme := range map[string]uint8{"secp256k1": FrameSignatureSecp256k1, "p256": FrameSignatureP256} {
+	for name, scheme := range map[string]common.Address{"secp256k1": FrameSecp256k1Verifier, "p256": FrameP256Verifier} {
 		b.Run(name, func(b *testing.B) {
 			tx, _ := signedFrameTransaction(b, scheme, nil)
 			b.Run("repeated", func(b *testing.B) {
@@ -99,11 +99,12 @@ func BenchmarkFrameTransactionValidateArbitrary(b *testing.B) {
 		b.Run(fmt.Sprintf("mixed=%t", mixed), func(b *testing.B) {
 			tx := &FrameTransaction{NonceKeys: nil, Frames: []Frame{{}}}
 			if mixed {
-				tx, _ = signedFrameTransaction(b, FrameSignatureSecp256k1, nil)
+				tx, _ = signedFrameTransaction(b, FrameSecp256k1Verifier, nil)
 				hash := tx.SigningHash(nil)
-				tx.Signatures[0].Message = hash[:]
+				copy(tx.Frames[0].Data[32:64], hash[:])
 			}
-			tx.Signatures = append(tx.Signatures, FrameSignature{Scheme: FrameSignatureArbitrary, Signature: make([]byte, 128<<10)})
+			proof := (FrameClaim{Key: common.Hash{1}}).ProofFrame(make([]byte, 128<<10), 10_000)
+			tx.Frames = append([]Frame{proof}, tx.Frames...)
 			require.NoError(b, tx.Validate())
 			b.ReportAllocs()
 			for b.Loop() {
@@ -117,7 +118,7 @@ func BenchmarkFrameTransactionValidateArbitrary(b *testing.B) {
 
 func BenchmarkFrameTransactionExecutionSetup(b *testing.B) {
 	for _, size := range []int{0, 128 << 10} {
-		for name, scheme := range map[string]uint8{"secp256k1": FrameSignatureSecp256k1, "p256": FrameSignatureP256} {
+		for name, scheme := range map[string]common.Address{"secp256k1": FrameSecp256k1Verifier, "p256": FrameP256Verifier} {
 			b.Run(fmt.Sprintf("%s/%d", name, size), func(b *testing.B) {
 				tx, _ := signedFrameTransaction(b, scheme, bytes.Repeat([]byte{1}, size))
 				var encoded bytes.Buffer

@@ -850,7 +850,6 @@ type RPCTransaction struct {
 	NonceKeys            *types.FrameNonceKeys   `json:"nonceKeys,omitempty" ethjson:"objects"`
 	Sender               *common.Address         `json:"sender,omitempty" ethjson:"data"`
 	Frames               types.Frames            `json:"frames,omitempty" ethjson:"objects"`
-	Signatures           *types.FrameSignatures  `json:"signatures,omitempty" ethjson:"objects"`
 	BlockHash            *common.Hash            `json:"blockHash" ethjson:"data"`
 	BlockNumber          *hexutil.U256           `json:"blockNumber" ethjson:"quantity"`
 	BlockTimestamp       *hexutil.Uint64         `json:"blockTimestamp" ethjson:"quantity"`
@@ -960,11 +959,6 @@ func newRPCTransaction(txn types.Transaction, baseFee, blobBaseFee *uint256.Int,
 			keys := types.FrameNonceKeys(frame.NonceKeys)
 			result.NonceKeys = &keys
 			result.Frames = frame.Frames
-			signatures := types.FrameSignatures(frame.Signatures)
-			if signatures == nil {
-				signatures = types.FrameSignatures{}
-			}
-			result.Signatures = &signatures
 			result.MaxFee = (*hexutil.U256)(&frame.Fees.MaxFee)
 			result.BlobVersionedHashes = frame.BlobVersionedHashes
 			result.Accesses, result.YParity, result.V, result.R, result.S = nil, nil, nil, nil, nil

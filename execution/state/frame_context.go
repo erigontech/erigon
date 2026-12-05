@@ -38,6 +38,7 @@ type FrameContext struct {
 	LegacyNonce    uint64 // Sender's account nonce before any frame executes, for TXPARAM.
 	journal        *journal
 	undo           journalExtra
+	claims         map[types.FrameClaim]struct{}
 	storageOwners  map[frameStorageSlot]uint8 // Charging frame index plus one; zero means no outstanding charge.
 	journalStart   int
 	logStart       int
@@ -69,6 +70,20 @@ func (ctx *FrameContext) SigningHash() common.Hash {
 		ctx.signingHashSet = true
 	}
 	return ctx.signingHash
+}
+
+// RecordClaim publishes a successful proof. A failed proof rejects the whole
+// transaction, so the claim set needs no rollback journal.
+func (ctx *FrameContext) RecordClaim(claim types.FrameClaim) {
+	if ctx.claims == nil {
+		ctx.claims = make(map[types.FrameClaim]struct{})
+	}
+	ctx.claims[claim] = struct{}{}
+}
+
+func (ctx *FrameContext) HasClaim(claim types.FrameClaim) bool {
+	_, ok := ctx.claims[claim]
+	return ok
 }
 
 func (ctx *FrameContext) NonceKeysHash() common.Hash {

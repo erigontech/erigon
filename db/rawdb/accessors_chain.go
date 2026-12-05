@@ -487,7 +487,7 @@ func canonicalTransactions(db kv.Getter, txnID uint64, amount uint32, txnHashes 
 			return err
 		}
 		if txnHashes {
-			if err := encodings.Add(v); err != nil {
+			if err := encodings.Add(v, txs[i]); err != nil {
 				return err
 			}
 		}

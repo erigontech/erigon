@@ -154,6 +154,8 @@ func TestFrameTraceBlockAfterTracerError(t *testing.T) {
 }
 
 type frameCallTrace struct {
+	Input        hexutil.Bytes     `json:"input"`
+	Output       hexutil.Bytes     `json:"output"`
 	Type         string            `json:"type"`
 	From         common.Address    `json:"from"`
 	To           common.Address    `json:"to"`
@@ -193,19 +195,78 @@ func TestFrameCallTracerDefaultVerification(t *testing.T) {
 	require.NoError(t, err)
 	tx.SenderAddress = crypto.PubkeyToAddress(key.PublicKey)
 	require.NoError(t, evm.TransactionState().SetBalance(accounts.InternAddress(tx.SenderAddress), uint256.Int{10_000_000}, tracing.BalanceChangeUnspecified))
-	tx.Signatures = []types.FrameSignature{{Scheme: types.FrameSignatureSecp256k1, Signature: make([]byte, 65)}}
+	proof := (types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(tx.SenderAddress[:])}).ProofFrame(make([]byte, 65), 3100)
+	tx.Frames = append([]types.Frame{proof}, tx.Frames...)
 	hash := tx.SigningHash(nil)
 	sig, err := crypto.Sign(hash[:], key)
 	require.NoError(t, err)
-	tx.Signatures[0].Signature = append([]byte{sig[64]}, sig[:64]...)
+	copy(tx.Frames[0].Data[64:], append([]byte{sig[64]}, sig[:64]...))
 	var trace frameCallTrace
 	require.NoError(t, json.Unmarshal(traceFrameRPC(t, evm, tx, "callTracer", json.RawMessage(`{}`)), &trace))
-	require.Len(t, trace.Calls, 2)
-	require.Equal(t, "STATICCALL", trace.Calls[0].Type)
-	require.Equal(t, tx.SenderAddress, trace.Calls[0].To)
-	require.EqualValues(t, params.WarmStorageReadCostEIP2929, trace.Calls[0].GasUsed)
-	require.Empty(t, trace.Calls[0].Calls)
-	require.Empty(t, trace.Calls[0].Error)
+	require.Len(t, trace.Calls, 3)
+	require.Equal(t, types.FrameSecp256k1Verifier, trace.Calls[0].To)
+	require.Equal(t, hash, common.Hash(trace.Calls[0].Input[32:64]))
+	require.EqualValues(t, 3100, trace.Calls[0].GasUsed)
+	require.Equal(t, "STATICCALL", trace.Calls[1].Type)
+	require.Equal(t, tx.SenderAddress, trace.Calls[1].To)
+	require.EqualValues(t, params.WarmStorageReadCostEIP2929, trace.Calls[1].GasUsed)
+	require.Empty(t, trace.Calls[1].Calls)
+	require.Empty(t, trace.Calls[1].Error)
+}
+
+func TestFrameContractProofTracing(t *testing.T) {
+	verifier := common.HexToAddress("0x4141")
+	identity := common.HexToAddress("0x04")
+	wantOutput := hexutil.Bytes{0x2a}
+	proofEnv := func(t *testing.T, exit vm.OpCode) (*vm.EVM, *types.FrameTransaction) {
+		t.Helper()
+		evm, tx := frameTraceTestEnv(t)
+		code := program.New().StaticCall(uint256.NewInt(1000), identity, 0, 0, 0, 0).Op(vm.POP).
+			Mstore(wantOutput, 0).Push(len(wantOutput)).Push0().Op(exit).Bytes()
+		require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(verifier), code, tracing.CodeChangeUnspecified))
+		proof := (types.FrameClaim{Verifier: verifier, Key: common.Hash{1}}).ProofFrame(nil, 8000)
+		tx.Frames = append([]types.Frame{proof}, tx.Frames...)
+		return evm, tx
+	}
+
+	t.Run("callTracer return data", func(t *testing.T) {
+		evm, tx := proofEnv(t, vm.RETURN)
+		var trace frameCallTrace
+		require.NoError(t, json.Unmarshal(traceFrameRPC(t, evm, tx, "callTracer", json.RawMessage(`{}`)), &trace))
+		require.Len(t, trace.Calls, 3)
+		proof := trace.Calls[0]
+		require.Equal(t, verifier, proof.To)
+		require.Equal(t, wantOutput, proof.Output)
+		require.EqualValues(t, 8000, proof.GasUsed)
+		require.Len(t, proof.Calls, 1)
+		require.Equal(t, identity, proof.Calls[0].To)
+	})
+	t.Run("Parity return data", func(t *testing.T) {
+		evm, tx := proofEnv(t, vm.RETURN)
+		result, _ := traceParityFrame(t, evm, tx, false)
+		require.Greater(t, len(result.Trace), 1, "missing proof frame trace")
+		proof := result.Trace[1]
+		require.Equal(t, []int{0}, proof.TraceAddress)
+		require.IsType(t, &TraceResult{}, proof.Result)
+		require.Equal(t, wantOutput, proof.Result.(*TraceResult).Output)
+	})
+	t.Run("revert data at frame exit", func(t *testing.T) {
+		evm, tx := proofEnv(t, vm.REVERT)
+		// A reverted proof invalidates the transaction before RPC can return a trace.
+		var revertData hexutil.Bytes
+		cfg := evm.Config()
+		cfg.Tracer = &tracing.Hooks{OnExitV2: func(depth int, output []byte, _ mdgas.MdGasUsage, _ error, reverted bool) {
+			if depth == 1 && reverted {
+				revertData = bytes.Clone(output)
+			}
+		}}
+		evm.ResetBetweenBlocks(evm.Context, evm.TxContext, evm.TransactionState(), cfg, evm.ChainRules())
+		msg, err := tx.AsMessage(types.Signer{}, nil, evm.ChainRules())
+		require.NoError(t, err)
+		_, err = protocol.ApplyMessage(evm, msg, protocol.NewGasPool(30_000_000, 0), true, false, nil)
+		require.ErrorIs(t, err, vm.ErrExecutionReverted)
+		require.Equal(t, wantOutput, revertData)
+	})
 }
 
 func TestFrameCallTracerOnlyTopCall(t *testing.T) {
@@ -614,13 +675,12 @@ func TestFrameParityTracerStackResults(t *testing.T) {
 	}{
 		{vm.TXPARAM, program.New().Push(9).Op(vm.TXPARAM, vm.STOP).Bytes(), "0x2"},
 		{vm.FRAMEPARAM, program.New().Push0().Push(1).Op(vm.FRAMEPARAM, vm.STOP).Bytes(), "0x2000"},
-		{vm.SIGPARAM, program.New().Push(3).Push0().Op(vm.SIGPARAM, vm.STOP).Bytes(), "0x3"},
+		{vm.HASCLAIM, program.New().Push0().Push0().Push0().Op(vm.HASCLAIM, vm.STOP).Bytes(), "0x0"},
 		{vm.FRAMEDATALOAD, program.New().Push(1).Push(1).Op(vm.FRAMEDATALOAD, vm.STOP).Bytes(), "0xbbcc" + strings.Repeat("00", 30)},
 	} {
 		t.Run(tc.op.String(), func(t *testing.T) {
 			evm, tx := frameTraceTestEnv(t)
 			tx.Frames[1].Data = []byte{0xaa, 0xbb, 0xcc}
-			tx.Signatures = []types.FrameSignature{{Scheme: types.FrameSignatureArbitrary, Signature: []byte{0xdd, 0xee, 0xff}}}
 			target := accounts.InternAddress(*tx.Frames[1].Target)
 			require.NoError(t, evm.TransactionState().SetCode(target, tc.code, tracing.CodeChangeUnspecified))
 			result, receipt := traceParityFrame(t, evm, tx, true)
@@ -634,33 +694,19 @@ func TestFrameParityTracerStackResults(t *testing.T) {
 	}
 }
 
-func TestFrameParityTracerMemoryCopies(t *testing.T) {
-	for _, tc := range []struct {
-		op   vm.OpCode
-		want string
-	}{
-		{vm.FRAMEDATACOPY, "0xbbcc0000"},
-		{vm.SIGDATACOPY, "0xeeff0000"},
-	} {
-		t.Run(tc.op.String(), func(t *testing.T) {
-			evm, tx := frameTraceTestEnv(t)
-			tx.Frames[1].Data = []byte{0xaa, 0xbb, 0xcc}
-			tx.Signatures = []types.FrameSignature{
-				{Scheme: types.FrameSignatureArbitrary, Signature: []byte{0x99}},
-				{Scheme: types.FrameSignatureArbitrary, Signature: []byte{0xdd, 0xee, 0xff}},
-			}
-			code := program.New().Push(1).Push(4).Push(1).Push(32).Op(tc.op, vm.STOP).Bytes()
-			target := accounts.InternAddress(*tx.Frames[1].Target)
-			require.NoError(t, evm.TransactionState().SetCode(target, code, tracing.CodeChangeUnspecified))
-			result, receipt := traceParityFrame(t, evm, tx, true)
-			require.Equal(t, types.ReceiptStatusSuccessful, receipt.Status)
-			ops := result.VmTrace.Ops[1].Sub.Ops
-			op := ops[len(ops)-2]
-			require.Equal(t, tc.op.String(), op.Op)
-			require.NotNil(t, op.Ex)
-			require.Equal(t, &VmTraceMem{Off: 32, Data: tc.want}, op.Ex.Mem)
-		})
-	}
+func TestFrameParityTracerDataCopy(t *testing.T) {
+	evm, tx := frameTraceTestEnv(t)
+	tx.Frames[1].Data = []byte{0xaa, 0xbb, 0xcc}
+	code := program.New().Push(1).Push(4).Push(1).Push(32).Op(vm.FRAMEDATACOPY, vm.STOP).Bytes()
+	target := accounts.InternAddress(*tx.Frames[1].Target)
+	require.NoError(t, evm.TransactionState().SetCode(target, code, tracing.CodeChangeUnspecified))
+	result, receipt := traceParityFrame(t, evm, tx, true)
+	require.Equal(t, types.ReceiptStatusSuccessful, receipt.Status)
+	ops := result.VmTrace.Ops[1].Sub.Ops
+	op := ops[len(ops)-2]
+	require.Equal(t, vm.FRAMEDATACOPY.String(), op.Op)
+	require.NotNil(t, op.Ex)
+	require.Equal(t, &VmTraceMem{Off: 32, Data: "0xbbcc0000"}, op.Ex.Mem)
 }
 
 func TestFrameParityTracerStateGas(t *testing.T) {

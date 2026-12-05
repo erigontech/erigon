@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -97,7 +98,7 @@ func (b *frameValidationBackend) FrameValidation(ctx context.Context, req *remot
 		if !frame.UsesLegacyNonce() {
 			dependencies = append(dependencies, gointerfaces.ConvertAddressToH160(types.FrameNonceManager))
 		}
-		if first := &frame.Frames[0]; first.IsExpiryVerifier() {
+		if first := frame.ExpiryFrame(); first != nil {
 			expiry = binary.BigEndian.Uint64(first.Data)
 			dependencies = append(dependencies, gointerfaces.ConvertAddressToH160(types.FrameExpiryVerifier))
 		}
@@ -174,25 +175,26 @@ func TestFramePoolBogotaActivation(t *testing.T) {
 	})
 }
 
-func TestFramePoolPrecheckBeforeSignatures(t *testing.T) {
+func TestFramePoolPrecheckBeforeProofs(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		signatures int
-		limits     mdgas.MdGas
-		want       string
+		name   string
+		proofs int
+		limits mdgas.MdGas
+		want   string
 	}{
-		{"signatures", 15, mdgas.MdGas{Execution: 100}, "frame signature validation exceeds gas limit"},
-		{"prefix execution", 1, mdgas.MdGas{Execution: 93_301}, "frame validation exceeds gas limit"},
+		{"proofs", 15, mdgas.MdGas{Execution: 100}, "frame validation exceeds gas limit"},
+		{"prefix execution", 1, mdgas.MdGas{Execution: 93_001}, "frame validation exceeds gas limit"},
 		{"prefix state", 1, mdgas.MdGas{Execution: 100, State: 500_001}, "frame validation exceeds gas limit"},
-		{"within budget", 1, mdgas.MdGas{Execution: 93_300, State: 500_000}, "invalid frame signature 0"},
+		{"within budget", 1, mdgas.MdGas{Execution: 93_000, State: 500_000}, "verification frame 0 failed: invalid native proof"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			frame := framePoolSlot(t, common.Address{1}, 1, 2).Txn.(*types.FrameTransaction)
 			frame.Frames[0].Limits = tc.limits
-			frame.Signatures = make([]types.FrameSignature, tc.signatures)
-			for i := range frame.Signatures {
-				frame.Signatures[i].Scheme = types.FrameSignatureP256
+			proofs := make([]types.Frame, tc.proofs)
+			for i := range proofs {
+				proofs[i] = (types.FrameClaim{Verifier: types.FrameP256Verifier, Key: common.Hash{1}}).ProofFrame(nil, 7000)
 			}
+			frame.Frames = slices.Concat(proofs, frame.Frames)
 			var encoded bytes.Buffer
 			require.NoError(t, frame.MarshalBinary(&encoded))
 			for _, withSender := range []bool{false, true} {
@@ -219,7 +221,7 @@ func TestFramePoolPrecheckBeforeSignatures(t *testing.T) {
 	}
 }
 
-func TestFramePoolDirectAdmissionChecksSignatures(t *testing.T) {
+func TestFramePoolDirectAdmissionChecksProofs(t *testing.T) {
 	for _, name := range []string{"constructed", "replaced parsed transaction"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, pool, sender := keyedFramePoolEnv(t)
@@ -234,9 +236,9 @@ func TestFramePoolDirectAdmissionChecksSignatures(t *testing.T) {
 				parsed.Txn = frame
 				slot = &parsed
 			}
-			frame.Signatures = []types.FrameSignature{{Signature: []byte{1}}}
 			require.NoError(t, frame.Validate())
-			frame.Signatures = append(frame.Signatures, types.FrameSignature{Scheme: types.FrameSignatureSecp256k1, Signature: make([]byte, 65)})
+			proof := (types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.Hash{1}}).ProofFrame(make([]byte, 65), 3100)
+			frame.Frames = append([]types.Frame{proof}, frame.Frames...)
 			var txns TxnSlots
 			txns.Append(slot, sender[:], true)
 			reasons, err := pool.AddLocalTxns(ctx, txns)
@@ -281,10 +283,11 @@ func TestFramePoolBudgetDoesNotRestrictMinedTransactions(t *testing.T) {
 	s.FillBytes(signature[32:64])
 	copy(signature[64:], pub)
 	frame := framePoolSlot(t, sender, 1, 2).Txn.(*types.FrameTransaction)
-	frame.Signatures = make([]types.FrameSignature, 15)
-	for i := range frame.Signatures {
-		frame.Signatures[i] = types.FrameSignature{Scheme: types.FrameSignatureP256, Signer: signer[:], Message: message[:], Signature: signature}
+	proofs := make([]types.Frame, 15)
+	for i := range proofs {
+		proofs[i] = (types.FrameClaim{Verifier: types.FrameP256Verifier, Key: common.BytesToHash(signer[:]), Message: message}).ProofFrame(signature, 7000)
 	}
+	frame.Frames = slices.Concat(proofs, frame.Frames)
 	require.NoError(t, frame.Validate())
 	var encoded bytes.Buffer
 	require.NoError(t, frame.MarshalBinary(&encoded))
@@ -2773,12 +2776,14 @@ func TestFramePoolExpiry(t *testing.T) {
 		elapsed                time.Duration
 		gnosis                 bool
 		expired                bool
+		withProof              bool
 		verifierChanged        bool
 		verifierBalanceChanged bool
 	}{
 		{name: "before deadline", deadline: 100, blockTime: 87, baseFee: 1},
 		{name: "at deadline", deadline: 100, blockTime: 88, baseFee: 1},
 		{name: "waiting for base fee", deadline: 100, blockTime: 87, baseFee: 2},
+		{name: "expired after proof", deadline: 100, blockTime: 89, baseFee: 1, withProof: true, expired: true},
 		{name: "expired", deadline: 100, blockTime: 89, baseFee: 1, expired: true},
 		{name: "expired below base fee", deadline: 100, blockTime: 89, baseFee: 2, expired: true},
 		{name: "expired zero deadline", baseFee: 1, expired: true},
@@ -2811,6 +2816,10 @@ func TestFramePoolExpiry(t *testing.T) {
 						{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 100}},
 					},
 					Fees: types.FrameFees{TipCap: *uint256.NewInt(1)},
+				}
+				if tc.withProof {
+					proof := (types.FrameClaim{Verifier: common.Address{9}, Key: common.Hash{1}}).ProofFrame(nil, 5000)
+					tx.Frames = append([]types.Frame{proof}, tx.Frames...)
 				}
 				tx.Fees.MaxFee.SetUint64(tx.GetGasLimit())
 				var encoded bytes.Buffer

@@ -587,7 +587,7 @@ func TestGrpcServerParkedFrame(t *testing.T) {
 	checkMetrics(1, 0)
 }
 
-func TestGrpcServerCachedFrameRejectionBeforeSignatures(t *testing.T) {
+func TestGrpcServerCachedFrameRejectionBeforeProofs(t *testing.T) {
 	for _, tc := range []struct {
 		reason txpoolcfg.DiscardReason
 		want   txpoolproto.ImportResult
@@ -599,11 +599,13 @@ func TestGrpcServerCachedFrameRejectionBeforeSignatures(t *testing.T) {
 			ctx, pool, sender := keyedFramePoolEnv(t)
 			pool.chainID.SetUint64(1)
 			frame := framePoolSlot(t, sender, 1, 2).Txn.(*types.FrameTransaction)
-			// Invalid signatures make a repeated signature check observable without instrumenting the verifier.
-			frame.Signatures = []types.FrameSignature{{Scheme: types.FrameSignatureSecp256k1, Signer: sender[:], Signature: make([]byte, 65)}}
+			// The cached rejection must take precedence over the invalid proof.
+			proof := (types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.Hash{1}}).ProofFrame(make([]byte, 65), 3100)
+			frame.Frames = append([]types.Frame{proof}, frame.Frames...)
 			var encoded bytes.Buffer
 			require.NoError(t, frame.MarshalBinary(&encoded))
-			hash := crypto.Keccak256Hash(encoded.Bytes())
+			hash, err := types.TransactionHashFromEncoding(encoded.Bytes())
+			require.NoError(t, err)
 			pool.frameRejections.Add(string(hash[:]), frameRejection{generation: pool.stateGeneration, reason: tc.reason})
 			server := NewGrpcServer(ctx, pool, pool.poolDB, nil, pool.chainID, pool.logger)
 			reply, err := server.Add(ctx, &txpoolproto.AddRequest{RlpTxs: [][]byte{encoded.Bytes()}})
@@ -663,7 +665,8 @@ func TestGrpcServerFramePrefixRejectionKnownToGossip(t *testing.T) {
 	frame.Frames[0].Limits.Execution = 150_000
 	var encoded bytes.Buffer
 	require.NoError(t, frame.MarshalBinary(&encoded))
-	hash := crypto.Keccak256Hash(encoded.Bytes())
+	hash, err := types.TransactionHashFromEncoding(encoded.Bytes())
+	require.NoError(t, err)
 	server := NewGrpcServer(ctx, pool, pool.poolDB, nil, pool.chainID, pool.logger)
 	request := &txpoolproto.AddRequest{RlpTxs: [][]byte{encoded.Bytes()}}
 	reply, err := server.Add(ctx, request)

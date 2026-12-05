@@ -438,7 +438,7 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
 		}
 
 		// Check if code is a delegation and if so, charge for resolution.
-		dd, ok, err := evm.intraBlockState.GetDelegatedDesignation(addr)
+		dd, ok, err := evm.CallDelegation(addr)
 		if err != nil {
 			return mdgas.MdGasCost{}, err
 		}

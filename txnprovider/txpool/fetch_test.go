@@ -977,6 +977,8 @@ func TestFramePolicyRejectionKeepsOrdinaryTransactions(t *testing.T) {
 	require.NoError(t, frame.Validate())
 	var encoded bytes.Buffer
 	require.NoError(t, frame.MarshalBinary(&encoded))
+	hash, err := types.TransactionHashFromEncoding(encoded.Bytes())
+	require.NoError(t, err)
 	ordinary := tpEncodeTests[1].txns
 	txns := [][]byte{ordinary[0], encoded.Bytes(), ordinary[1]}
 
@@ -989,7 +991,7 @@ func TestFramePolicyRejectionKeepsOrdinaryTransactions(t *testing.T) {
 			pool := NewMockPool(ctrl)
 			pool.EXPECT().Started().Return(true)
 			pool.EXPECT().IdHashKnown(gomock.Any(), gomock.Any()).Return(false, nil).AnyTimes()
-			pool.EXPECT().RejectFramePrefix(crypto.Keccak256Hash(encoded.Bytes()))
+			pool.EXPECT().RejectFramePrefix(hash)
 			pool.EXPECT().AddRemoteTxns(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 				Do(func(_ context.Context, slots TxnSlots, _ PeerID, _ sentryproto.SentryClient) {
 					require.Len(t, slots.Txns, len(ordinary))
@@ -1022,7 +1024,8 @@ func TestFramePolicyRejectionDeduplicatesGossip(t *testing.T) {
 	require.NoError(t, frame.Validate())
 	var encoded bytes.Buffer
 	require.NoError(t, frame.MarshalBinary(&encoded))
-	hash := crypto.Keccak256Hash(encoded.Bytes())
+	hash, err := types.TransactionHashFromEncoding(encoded.Bytes())
+	require.NoError(t, err)
 	ctrl := gomock.NewController(t)
 	sentry := sentryproto.NewMockSentryServer(ctrl)
 	sentry.EXPECT().PenalizePeer(gomock.Any(), gomock.Any()).Times(0)
@@ -1171,7 +1174,8 @@ func TestPenalizePeerForMalformedMessages(t *testing.T) {
 		oversizedTxns[i] = txn
 	}
 	frame := framePoolSlot(t, [20]byte{1}, 1, 2).Txn.(*types.FrameTransaction)
-	frame.Signatures = []types.FrameSignature{{Scheme: types.FrameSignatureSecp256k1, Signature: make([]byte, 65)}}
+	proof := (types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.Hash{1}}).ProofFrame(make([]byte, 65), 3100)
+	frame.Frames = append([]types.Frame{proof}, frame.Frames...)
 	var invalidFrame bytes.Buffer
 	require.NoError(t, frame.MarshalBinary(&invalidFrame))
 	key, err := crypto.GenerateKey()
@@ -1201,12 +1205,12 @@ func TestPenalizePeerForMalformedMessages(t *testing.T) {
 			data: []byte{0xff, 0xfe},
 		},
 		{
-			name: "invalid frame signature Transactions66",
+			name: "invalid frame proof Transactions66",
 			id:   sentryproto.MessageId_TRANSACTIONS_66,
 			data: EncodeTransactions([][]byte{invalidFrame.Bytes()}, nil),
 		},
 		{
-			name: "invalid frame signature PooledTransactions66",
+			name: "invalid frame proof PooledTransactions66",
 			id:   sentryproto.MessageId_POOLED_TRANSACTIONS_66,
 			data: EncodePooledTransactions66([][]byte{invalidFrame.Bytes()}, 1, nil),
 		},

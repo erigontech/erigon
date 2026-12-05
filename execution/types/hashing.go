@@ -175,6 +175,13 @@ func TransactionHashFromEncoding(enc []byte) (common.Hash, error) {
 	if err != nil {
 		return common.Hash{}, err
 	}
+	if binary[0] == FrameTxType {
+		txn, err := DecodeTransaction(binary)
+		if err != nil {
+			return common.Hash{}, err
+		}
+		return txn.Hash(), nil
+	}
 	return crypto.Keccak256Hash(binary), nil
 }
 
@@ -233,8 +240,15 @@ func (e *TxnEncodings) Release() {
 }
 
 // Add takes stored, the encoding of the next transaction, which the caller has already decoded:
-// only its RLP string wrapper, if any, is removed, its fields are not checked again.
-func (e *TxnEncodings) Add(stored []byte) error {
+// frame IDs bind the signing hash and witnesses. Other types hash their binary encoding.
+func (e *TxnEncodings) Add(stored []byte, txn Transaction) error {
+	if txn.Type() == FrameTxType {
+		if len(e.msgs) > 0 {
+			e.hashBatch()
+		}
+		e.hashes = append(e.hashes, txn.Hash())
+		return nil
+	}
 	binary := stored
 	if TypedTransactionMarshalledAsRlpString(stored) {
 		var err error

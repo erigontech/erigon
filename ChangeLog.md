@@ -2,6 +2,7 @@
 
 ### Breaking Changes
 
+- execution, rpc: EIP-8141 frame transactions use the Bogota devnet-3 proof format. Use mode 3 for leading `PROOF` frames and mode 4 for trailing `ASSERT` frames. The four keyed-nonce `TXPARAM` selectors are `0x0C` through `0x0F`. The `signatures` field is removed, and the type `0x06` transaction hash now commits to the signing hash and proof digests. Hashing the raw transaction bytes no longer yields its RPC transaction hash (#27329).
 - rpc, txpool: the private ETHBACKEND API is now version 5.1.0. Frame validation includes EIP-8151 signer dependencies; upgrade standalone `rpcdaemon` and `txpool` together with `erigon` (#27286).
 
 ### Added
