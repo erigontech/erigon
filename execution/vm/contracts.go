@@ -368,7 +368,7 @@ func (*ecrecoverAccountCode) RunState(ts *state.TransactionState, output []byte,
 	if err != nil {
 		return nil, remaining, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
-	if _, delegated := types.ParseDelegation(code); len(code) != 0 && !delegated {
+	if !types.EcrecoverCodeAllowed(code) {
 		return nil, remaining, nil
 	}
 	return output, remaining, nil

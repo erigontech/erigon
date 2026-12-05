@@ -253,6 +253,16 @@ func (e *callValidationError) Error() string  { return e.err.Error() }
 func (e *callValidationError) ErrorCode() int { return e.code }
 func (e *callValidationError) Unwrap() error  { return e.err }
 
+// callItemError reports the zero-based index of the failing trace_callMany item in error.data.
+type callItemError struct {
+	err   error
+	index int
+}
+
+func (e *callItemError) Error() string  { return e.err.Error() }
+func (e *callItemError) ErrorData() any { return map[string]int{"index": e.index} }
+func (e *callItemError) Unwrap() error  { return e.err }
+
 // callError gives a call that fails validation the error code eth_simulateV1 gives it, and
 // returns any other error unchanged.
 func callError(err error) error {
@@ -1533,7 +1543,7 @@ func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, pa
 	}
 	for i := range callParams {
 		if err := ethapi.CheckChainID(callParams[i].ChainID, chainConfig.ChainID); err != nil {
-			return nil, fmt.Errorf("call %d: %w", i, err)
+			return nil, &callItemError{fmt.Errorf("call %d: %w", i, err), i}
 		}
 	}
 	var baseFee *uint256.Int
@@ -1571,13 +1581,13 @@ func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, pa
 		args := &callParams[i]
 		msgs[i], err = args.ToMessage(api.gasCap, baseFee)
 		if err != nil {
-			return nil, fmt.Errorf("convert callParam to msg: %w", err)
+			return nil, &callItemError{fmt.Errorf("convert callParam to msg: %w", err), i}
 		}
 		msgs[i].SetSkipExecutionGasCap(true)
 
 		txns[i], err = args.ToTransaction(api.gasCap, baseFee)
 		if err != nil {
-			return nil, fmt.Errorf("convert callParam to txn: %w", err)
+			return nil, &callItemError{fmt.Errorf("convert callParam to txn: %w", err), i}
 		}
 	}
 
@@ -1732,7 +1742,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 			if tracer != nil {
 				tracer.Hooks.EmitTxEnd(nil, mdgas.TxnGasUsage{}, err)
 			}
-			return nil, nil, fmt.Errorf("first run for txIndex %d error: %w", txIndex, err)
+			return nil, nil, &callItemError{fmt.Errorf("first run for txIndex %d error: %w", txIndex, err), txIndex}
 		}
 
 		if tracer != nil && tracer.Hooks.HasTxEndHook() {
