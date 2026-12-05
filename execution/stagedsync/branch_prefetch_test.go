@@ -41,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/internal/commitmenttest"
 )
 
 func TestPrefetchedBranchesYieldToMemBatch(t *testing.T) {
@@ -49,8 +50,8 @@ func TestPrefetchedBranchesYieldToMemBatch(t *testing.T) {
 	r := &asOfStateReader{sd: doms, roTx: tx, prefetched: p}
 
 	flushed, untouched, absent := []byte{0x40, 0x12, 0x02}, []byte{0x40, 0x34, 0x02}, []byte{0x40, 0x56, 0x02}
-	p.put(flushed, []byte("prefetched-flushed"), 3)
-	p.put(untouched, []byte("prefetched-untouched"), 3)
+	p.put(flushed, []byte("prefetched-flushed"), 3, &pathLeafRefs{})
+	p.put(untouched, []byte("prefetched-untouched"), 3, &pathLeafRefs{})
 	require.NoError(t, doms.DomainPut(kv.CommitmentDomain, tx, flushed, []byte("mem-flushed"), 5, nil))
 
 	got, _, err := r.Read(kv.CommitmentDomain, flushed, 16)
@@ -70,7 +71,7 @@ func TestPrefetchedBranchesYieldToMemBatch(t *testing.T) {
 	var unwound [kv.DomainLen][]kv.DomainEntryDiff
 	unwound[kv.CommitmentDomain] = []kv.DomainEntryDiff{{Key: string(outside) + string(binary.BigEndian.AppendUint64(nil, ^uint64(2)))}}
 	doms.Unwind(32, &unwound)
-	p.put(outside, []byte("prefetched-past-unwind"), 3)
+	p.put(outside, []byte("prefetched-past-unwind"), 3, &pathLeafRefs{})
 	_, maxStep, inMem := doms.GetLatestFromMemory(kv.CommitmentDomain, outside)
 	require.False(t, inMem)
 	require.NotEqual(t, kv.NoStepBound, maxStep)
@@ -81,9 +82,9 @@ func TestPrefetchedBranchesYieldToMemBatch(t *testing.T) {
 
 func TestBranchPrefetcherStopsAtByteCap(t *testing.T) {
 	p := newPrefetchRecords()
-	p.put([]byte("kept"), []byte("value"), 0)
+	p.put([]byte("kept"), []byte("value"), 0, &pathLeafRefs{})
 	p.bytes.Store(branchPrefetchMaxBytes)
-	p.put([]byte("overflow"), []byte("dropped"), 0)
+	p.put([]byte("overflow"), []byte("dropped"), 0, &pathLeafRefs{})
 	_, _, ok := p.get([]byte("overflow"))
 	require.False(t, ok)
 	value, _, ok := p.get([]byte("kept"))
@@ -109,7 +110,7 @@ func TestBranchPrefetcherCountsDropped(t *testing.T) {
 func TestParentRecordsOnlyForOneVerifiedChildOfTheReadHead(t *testing.T) {
 	t.Cleanup(func() { commitmentdb.PublishParentRecords(nil) })
 	p := newPrefetchRecords()
-	p.put([]byte{0x12}, []byte("parent-record"), 4)
+	p.put([]byte{0x12}, []byte("parent-record"), 4, &pathLeafRefs{})
 	head := common.Hash{9}
 	child := commitTarget{blockNum: 10, blockHash: common.Hash{10}, parentHash: head}
 	calc := func() *commitmentCalculator {
@@ -236,7 +237,7 @@ func TestComputeAheadReadsPrefetchedBranches(t *testing.T) {
 	addr := common.Address{19: 1}
 	acc := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(5), CodeHash: accounts.EmptyCodeHash}
 	require.NoError(t, doms.DomainPut(kv.AccountsDomain, tx, addr[:], accounts.SerialiseV3(&acc), 1, nil))
-	p.put([]byte{0x40, 0x00}, []byte{0x0f}, 0)
+	p.put([]byte{0x40, 0x00}, []byte{0x0f}, 0, &pathLeafRefs{})
 	cc.handleBlockRequest(ctx, &blockRequest{
 		blockNum:   1,
 		firstTxNum: 1,
@@ -256,14 +257,37 @@ func TestComputeAheadReadsPrefetchedBranches(t *testing.T) {
 func TestBranchPrefetcherKeepsTheFirstRecordOfAKey(t *testing.T) {
 	p := newPrefetchRecords()
 	key := []byte{0x42, 0x00}
-	first := p.put(key, []byte{1, 2, 3}, 4)
+	first := p.put(key, []byte{1, 2, 3}, 4, &pathLeafRefs{})
 	size := p.bytes.Load()
-	second := p.put(key, []byte{1, 2, 3}, 4)
+	second := p.put(key, []byte{1, 2, 3}, 4, &pathLeafRefs{})
 	require.Same(t, &first[0], &second[0], "a second read of a key must not replace the record a fold may already hold")
 	got, _, ok := p.get(key)
 	require.True(t, ok)
 	require.Same(t, &first[0], &got[0])
 	require.Equal(t, size, p.bytes.Load())
+}
+
+func TestBranchPrefetcherSetsLeafRefsAfterThePath(t *testing.T) {
+	suffix := v3.PackPath(bytes.Repeat([]byte{1}, 62), nil)
+	value := bytes.Repeat([]byte{7}, 32)
+	data := commitmenttest.Record(&commitmenttest.RecordSpec{ChildMask: 0x000a, LeafMask: 0x000a,
+		Leaves: [16]commitmenttest.Leaf{1: {Suffix: suffix, Value: value}, 3: {Suffix: suffix, Value: value}}})
+	key := v3.StorageNodeKey([32]byte{1}, []byte{5}, nil)
+	want, err := v3.ComputeLeafRefs(key, data)
+	require.NoError(t, err)
+	require.Len(t, want.Refs, 2)
+
+	p := newPrefetchRecords()
+	var refs pathLeafRefs
+	stored := p.put(key, data, 0, &refs)
+	require.Nil(t, p.leafRefs(key, stored), "refs are set once the path is walked")
+	p.put(key, data, 0, &refs)
+	require.Len(t, refs.refs, 1, "a record another put stored first is not hashed again")
+	size := p.bytes.Load()
+	refs.set(p)
+	require.Equal(t, want, p.leafRefs(key, stored))
+	require.Equal(t, size+64, p.bytes.Load())
+	require.Empty(t, refs.refs)
 }
 
 func TestBranchPrefetcherReusesTheQueueOfAClosedOne(t *testing.T) {
