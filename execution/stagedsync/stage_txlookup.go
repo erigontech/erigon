@@ -190,6 +190,8 @@ func UnwindTxLookup(u *UnwindState, s *StageState, tx kv.RwTx, cfg TxLookupCfg, 
 	return nil
 }
 
+const pruneTxLookupBatch = 2_000
+
 func PruneTxLookup(s *PruneState, tx kv.RwTx, cfg TxLookupCfg, ctx context.Context) (err error) {
 	if dbg.NoPrune() {
 		return s.Done(tx)
@@ -220,7 +222,8 @@ func PruneTxLookup(s *PruneState, tx kv.RwTx, cfg TxLookupCfg, ctx context.Conte
 		if bytes.Compare(k, newestToDelete) < 0 {
 			return s.DoneAt(tx, blockTo)
 		}
-		if _, err := tx.DeleteRange(kv.TxLookup, bytes.Clone(k[:4]), nil, 0); err != nil { // the oldest bucket
+		// The oldest bucket, in batches: the budget is checked only between calls.
+		if _, err := tx.DeleteRange(kv.TxLookup, bytes.Clone(k[:4]), nil, pruneTxLookupBatch); err != nil {
 			return fmt.Errorf("prune TxLookup: %w", err)
 		}
 	}

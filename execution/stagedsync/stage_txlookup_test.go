@@ -89,6 +89,43 @@ func TestPruneTxLookup(t *testing.T) {
 	}
 }
 
+// cancelAfterDeleteTx ends the prune budget after the first DeleteRange call.
+type cancelAfterDeleteTx struct {
+	kv.TemporalRwTx
+	cancel context.CancelFunc
+}
+
+func (c cancelAfterDeleteTx) DeleteRange(table string, from, to []byte, limit int) (uint64, error) {
+	defer c.cancel()
+	return c.TemporalRwTx.DeleteRange(table, from, to, limit)
+}
+
+// A bucket holds thousands of keys on mainnet, so deleting one must not run past the
+// prune budget, which is checked only between DeleteRange calls.
+func TestPruneTxLookupStopsInsideABucket(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	tx, err := db.BeginTemporalRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	const txsPerBlock = 3
+	for block := uint64(1); block < 2*rawdb.TxLookupBucketBlocks; block++ {
+		for i := range uint64(txsPerBlock) {
+			hash := sha256.Sum256(binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, block), i))
+			require.NoError(t, tx.Put(kv.TxLookup, rawdb.TxLookupKey(block, hash), make([]byte, 16)))
+		}
+	}
+	secondBucket := uint64(rawdb.TxLookupBucketBlocks * txsPerBlock)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	s := &PruneState{ID: stages.TxLookup, ForwardProgress: 5_000}
+	cfg := TxLookupCfg{blockReader: txlBlockReader{frozen: rawdb.TxLookupBucketBlocks - 1}}
+	require.NoError(t, PruneTxLookup(s, cancelAfterDeleteTx{tx, cancel}, cfg, ctx))
+
+	left, err := tx.Count(kv.TxLookup)
+	require.NoError(t, err)
+	require.Greater(t, left, secondBucket, "the first DeleteRange call deleted the whole bucket")
+}
+
 func requireTxLookup(t *testing.T, tx kv.Tx, block uint64, exists bool) {
 	t.Helper()
 	blockNum, txNum, err := rawdb.ReadTxLookupEntry(tx, txlTxHash(block))
