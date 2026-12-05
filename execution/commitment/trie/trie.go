@@ -888,8 +888,8 @@ const maxStateNodeSize = 3 + 16*(1+length.Hash) + 1
 // AccountNode, and a child referred to by hash is a HashNode. It refuses a
 // node no state trie holds there: one longer than maxStateNodeSize, a leaf
 // not ending at its key's 64 nibbles, a node below them, a branch holding a
-// value or fewer than two children, or an account trie's leaf holding no
-// account.
+// value or fewer than two children, a storage value over 32 bytes, or an
+// account trie's leaf holding no account.
 func DecodeStateNode(enc []byte, depth int, storage bool) (Node, int, error) {
 	if len(enc) > maxStateNodeSize {
 		return nil, 0, fmt.Errorf("node of %d bytes, over %d", len(enc), maxStateNodeSize)
@@ -925,10 +925,13 @@ func stateNode(n Node, depth, end int, storage bool) (int, error) {
 		if depth+len(n.Key)-1 != end {
 			return 0, misplaced(n, depth, end)
 		}
+		val, _ := n.Val.(ValueNode)
 		if storage {
+			if len(val) > length.Hash {
+				return 0, fmt.Errorf("storage value of %d bytes", len(val))
+			}
 			return 1, nil
 		}
-		val, _ := n.Val.(ValueNode)
 		if err := checkAccount(val); err != nil {
 			return 0, fmt.Errorf("account leaf: %w", err)
 		}

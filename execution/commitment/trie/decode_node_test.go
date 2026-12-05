@@ -53,8 +53,8 @@ func leafOf(t *testing.T, val []byte) []byte {
 }
 
 // TestDecodeStateNode: an account trie's leaf decodes into an account whose
-// storage is known by hash; nodes no state trie holds are refused, a
-// key-less short node with an error, not a panic.
+// storage is known by hash, a storage trie's leaf into its value; nodes no
+// state trie holds are refused with an error, not a panic.
 func TestDecodeStateNode(t *testing.T) {
 	storageRoot := common.Hash{1}
 	leaf := accountLeaf(t, storageRoot)
@@ -67,9 +67,17 @@ func TestDecodeStateNode(t *testing.T) {
 	acc := n.(*ShortNode).Val.(*AccountNode)
 	require.Equal(t, storageRoot, acc.Root)
 	require.Equal(t, NewHashNode(storageRoot[:]), acc.Storage)
-	n, _, err = DecodeStateNode(leaf, 66, true)
+
+	value := func(n int) []byte {
+		enc, err := rlp.EncodeToBytes(bytes.Repeat([]byte{0xff}, n))
+		require.NoError(t, err)
+		return leafOf(t, enc)
+	}
+	n, _, err = DecodeStateNode(value(32), 66, true)
 	require.NoError(t, err)
-	require.IsType(t, ValueNode{}, n.(*ShortNode).Val)
+	require.Equal(t, ValueNode(bytes.Repeat([]byte{0xff}, 32)), n.(*ShortNode).Val)
+	_, _, err = DecodeStateNode(value(33), 66, true)
+	require.ErrorContains(t, err, "storage value of 33 bytes")
 
 	for _, val := range []string{"f8", "b8", "f901", "c301b901", "c28501", "c2c501", "c0", "c3010203"} {
 		_, _, err := DecodeStateNode(leafOf(t, common.FromHex(val)), 2, false)
