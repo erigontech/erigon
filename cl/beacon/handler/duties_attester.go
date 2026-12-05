@@ -49,21 +49,21 @@ type attesterDutyResponse struct {
 	Slot                    uint64         `json:"slot,string"`
 }
 
-func computeDependentRootSlot(epoch, slotsPerEpoch uint64, attester bool) uint64 {
+func computeDependentRootSlot(epoch, slotsPerEpoch uint64, usePreviousEpochRule bool) uint64 {
 	switch {
 	case epoch == 0:
 		return 0
-	case attester && epoch <= 1:
+	case usePreviousEpochRule && epoch <= 1:
 		return 0
-	case attester:
+	case usePreviousEpochRule:
 		return (epoch-1)*slotsPerEpoch - 1
 	default:
 		return epoch*slotsPerEpoch - 1
 	}
 }
 
-func (a *ApiHandler) getDependentRoot(getBlockRootAtSlot func(uint64) (common.Hash, error), headRoot common.Hash, headSlot, epoch uint64, attester bool) (common.Hash, error) {
-	dependentRootSlot := computeDependentRootSlot(epoch, a.beaconChainCfg.SlotsPerEpoch, attester)
+func (a *ApiHandler) getDependentRoot(getBlockRootAtSlot func(uint64) (common.Hash, error), headRoot common.Hash, headSlot, epoch uint64, usePreviousEpochRule bool) (common.Hash, error) {
+	dependentRootSlot := computeDependentRootSlot(epoch, a.beaconChainCfg.SlotsPerEpoch, usePreviousEpochRule)
 	if dependentRootSlot >= headSlot {
 		return headRoot, nil
 	}
@@ -74,8 +74,8 @@ func (a *ApiHandler) getDependentRoot(getBlockRootAtSlot func(uint64) (common.Ha
 	return root, nil
 }
 
-func (a *ApiHandler) getHistoricalDependentRoot(tx kv.Tx, stateGetter state_accessors.GetValFn, epoch uint64, attester bool) (common.Hash, error) {
-	dependentRootSlot := computeDependentRootSlot(epoch, a.beaconChainCfg.SlotsPerEpoch, attester)
+func (a *ApiHandler) getHistoricalDependentRoot(tx kv.Tx, stateGetter state_accessors.GetValFn, epoch uint64, usePreviousEpochRule bool) (common.Hash, error) {
+	dependentRootSlot := computeDependentRootSlot(epoch, a.beaconChainCfg.SlotsPerEpoch, usePreviousEpochRule)
 	if dependentRootSlot == 0 {
 		rootBytes, err := stateGetter(kv.BlockRoot, base_encoding.Encode64ToBytes4(0))
 		if err != nil {
