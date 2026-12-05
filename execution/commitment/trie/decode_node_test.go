@@ -48,8 +48,8 @@ func accountLeaf(t *testing.T, root common.Hash) []byte {
 }
 
 // TestDecodeNode: an account trie's leaf decodes into an account whose
-// storage is known by hash; nodes keys of one length never give are refused,
-// a key-less short node with an error, not a panic.
+// storage is known by hash; nodes no state trie holds are refused, a
+// key-less short node with an error, not a panic.
 func TestDecodeNode(t *testing.T) {
 	storageRoot := common.Hash{1}
 	leaf := accountLeaf(t, storageRoot)
@@ -76,6 +76,7 @@ func TestDecodeNode(t *testing.T) {
 		"embedded branch value":     {encodeList(t, []byte{0x11}, rlp.RawValue(branchValue)), "branch holding a value"},
 		"extension without nibbles": {encodeList(t, []byte{0}, h[:]), "extension without nibbles"},
 		"keyless":                   {encodeList(t, []byte{}, h[:]), "without a key"},
+		"oversized":                 {encodeList(t, append([]byte{0}, make([]byte, 4<<20)...), h[:]), "over 532"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := DecodeNode(tc.enc, false)

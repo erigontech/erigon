@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/empty"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -878,11 +879,19 @@ func RLPDecode(encodedNodes [][]byte) (*Trie, error) {
 	return NewInMemoryTrie(resolved), nil
 }
 
+// maxNodeSize is the length of a state trie's longest node, a branch of 16
+// hashes.
+const maxNodeSize = 3 + 16*(1+length.Hash) + 1
+
 // DecodeNode decodes enc, a node of an account trie or, if storage, of a
 // storage trie, as RLPDecode decodes one: an account trie's leaf holds an
 // AccountNode, and a child referred to by hash is a HashNode. It refuses a
-// branch holding a value, which keys of one length never give.
+// node longer than maxNodeSize, and a branch holding a value, which keys of
+// one length never give.
 func DecodeNode(enc []byte, storage bool) (Node, error) {
+	if len(enc) > maxNodeSize {
+		return nil, fmt.Errorf("node of %d bytes, over %d", len(enc), maxNodeSize)
+	}
 	n, err := decodeTrieNode(enc)
 	if err != nil {
 		return nil, err
