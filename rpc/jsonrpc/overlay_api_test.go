@@ -193,6 +193,22 @@ func TestOverlayGetLogsStateOverrideWithoutRules(t *testing.T) {
 	require.Equal(t, controlTarget, logs[0].Address)
 }
 
+func TestOverlayGetLogsRejectsInvalidPrecompileMove(t *testing.T) {
+	failedTarget := common.HexToAddress("0x00000000000000000000000000000000000000aa")
+	target := common.HexToAddress("0x00000000000000000000000000000000000000bb")
+	revertCode := []byte{byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.REVERT)}
+	logCode := []byte{byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.LOG0)}
+	setup := newOverlayGetLogsTestSetup(t, map[common.Address][]byte{failedTarget: revertCode, target: logCode}, failedTarget, 100_000, target)
+
+	moveTo := common.HexToAddress("0x00000000000000000000000000000000000000cc")
+	_, err := setup.api.GetLogs(setup.m.Ctx, filters.FilterCriteria{
+		FromBlock: setup.blockNumber,
+		ToBlock:   setup.blockNumber,
+		Addresses: []common.Address{target},
+	}, &ethapi.StateOverrides{accounts.InternAddress(target): {MovePrecompileTo: &moveTo}}, setup.rules)
+	require.ErrorContains(t, err, "is not a precompile")
+}
+
 // Raising an out-of-gas transaction's limit to the RPC cap would make it
 // succeed and emit a log that was absent from the original execution.
 func TestOverlayGetLogsPreservesFailedTxOutcome(t *testing.T) {

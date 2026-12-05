@@ -1055,7 +1055,7 @@ func (iit *InvertedIndexRoTx) pruneKeys(ctx context.Context, rwTx kv.RwTx, txFro
 		txFrom = binary.BigEndian.Uint64(k)
 		txFrom += min(txTo-txFrom, pruneKeysChunk)
 		binary.BigEndian.PutUint64(to[:], txFrom)
-		n, err := rwTx.DeleteRange(iit.ii.KeysTable, from[:], to[:])
+		n, err := rwTx.DeleteRange(iit.ii.KeysTable, from[:], to[:], 0)
 		if err != nil {
 			return rows, false, err
 		}

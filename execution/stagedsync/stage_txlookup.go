@@ -220,7 +220,7 @@ func PruneTxLookup(s *PruneState, tx kv.RwTx, cfg TxLookupCfg, ctx context.Conte
 		if bytes.Compare(k, newestToDelete) < 0 {
 			return s.DoneAt(tx, blockTo)
 		}
-		if _, err := tx.DeleteRange(kv.TxLookup, bytes.Clone(k[:4]), nil); err != nil { // the oldest bucket
+		if _, err := tx.DeleteRange(kv.TxLookup, bytes.Clone(k[:4]), nil, 0); err != nil { // the oldest bucket
 			return fmt.Errorf("prune TxLookup: %w", err)
 		}
 	}

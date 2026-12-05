@@ -47,13 +47,13 @@ func TestAssertFailureWithoutPaymentApproval(t *testing.T) {
 func TestAssertRollback(t *testing.T) {
 	t.Parallel()
 	evm, tx := frameTestEnv(t)
-	ibs := evm.TransactionState()
+	ts := evm.TransactionState()
 	sender := accounts.InternAddress(tx.SenderAddress)
 	body := common.HexToAddress("0x2000")
 	assertion := common.HexToAddress("0x3000")
-	require.NoError(t, ibs.SetCode(sender, program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(body), program.New().Sstore(0, 1).Push0().Push0().Op(vm.LOG0).Bytes(), tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(assertion), program.New().Push0().Push0().Op(vm.REVERT).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(sender, program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(body), program.New().Sstore(0, 1).Push0().Push0().Op(vm.LOG0).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(assertion), program.New().Push0().Push0().Op(vm.REVERT).Bytes(), tracing.CodeChangeUnspecified))
 	tx.Fees.MaxFee.SetUint64(1_000_000)
 	tx.Fees.TipCap.SetUint64(1)
 	tx.Frames = []types.Frame{
@@ -75,24 +75,24 @@ func TestAssertRollback(t *testing.T) {
 	require.Empty(t, result.FrameReceipts[1].Logs)
 	require.Zero(t, result.BlockStateGasUsed)
 	require.Zero(t, result.FrameReceipts[3].GasUsed)
-	value, err := ibs.GetState(accounts.InternAddress(body), accounts.InternKey(common.Hash{}))
+	value, err := ts.GetState(accounts.InternAddress(body), accounts.InternKey(common.Hash{}))
 	require.NoError(t, err)
 	require.True(t, value.IsZero())
-	nonce, err := ibs.GetNonce(sender)
+	nonce, err := ts.GetNonce(sender)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, nonce)
-	balance, err := ibs.GetBalance(sender)
+	balance, err := ts.GetBalance(sender)
 	require.NoError(t, err)
 	require.Equal(t, uint256.NewInt(10_000_000-result.ReceiptGasUsed), &balance)
 }
 
 func TestAssertRollbackPreservesLaterSnapshot(t *testing.T) {
 	evm, tx := frameTestEnv(t)
-	ibs := evm.TransactionState()
+	ts := evm.TransactionState()
 	sender := accounts.InternAddress(tx.SenderAddress)
 	assertion := common.HexToAddress("0x3000")
-	require.NoError(t, ibs.SetCode(sender, program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(assertion), program.New().Push0().Push0().Op(vm.REVERT).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(sender, program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(assertion), program.New().Push0().Push0().Op(vm.REVERT).Bytes(), tracing.CodeChangeUnspecified))
 	tx.Fees.MaxFee.SetUint64(1_000_000)
 	tx.Fees.TipCap.SetUint64(1)
 	tx.Frames = []types.Frame{
@@ -100,27 +100,27 @@ func TestAssertRollbackPreservesLaterSnapshot(t *testing.T) {
 		{Mode: types.FrameAssert, Target: &assertion, Limits: mdgas.MdGas{Execution: 10_000}},
 	}
 	snapshot := -1
-	ibs.SetHooks(&tracing.Hooks{OnBalanceChange: func(_ accounts.Address, _, _ uint256.Int, reason tracing.BalanceChangeReason) {
+	ts.SetHooks(&tracing.Hooks{OnBalanceChange: func(_ accounts.Address, _, _ uint256.Int, reason tracing.BalanceChangeReason) {
 		if reason == tracing.BalanceIncreaseGasReturn {
-			snapshot = ibs.PushSnapshot()
+			snapshot = ts.PushSnapshot()
 		}
 	}})
 	result, err := applyFrameTest(t, evm, tx)
 	require.NoError(t, err)
 	require.ErrorIs(t, result.Err, vm.ErrExecutionReverted)
 	require.NotEqual(t, -1, snapshot)
-	require.NotPanics(t, func() { ibs.RevertToSnapshot(snapshot, nil) })
+	require.NotPanics(t, func() { ts.RevertToSnapshot(snapshot, nil) })
 }
 
 func TestAssertBalanceTrace(t *testing.T) {
 	t.Parallel()
 	evm, tx := frameTestEnv(t)
-	ibs := evm.TransactionState()
+	ts := evm.TransactionState()
 	target := common.HexToAddress("0x2000")
 	assertion := common.HexToAddress("0x3000")
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
 	code := program.New().Push0().Push0().Op(vm.TXTRACE).AssertEq(2)
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(assertion), code.Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(assertion), code.Bytes(), tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 		{Mode: types.FrameSender, Target: &target, Value: *uint256.NewInt(5), Limits: mdgas.MdGas{Execution: 20_000, State: params.StateGasNewAccount}},
@@ -146,11 +146,11 @@ func TestTxTraceValidationErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
-			ibs := evm.TransactionState()
+			ts := evm.TransactionState()
 			target := common.HexToAddress("0x2000")
-			require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
 			code := program.New().Push(tc.index).Push(2).Op(vm.TXTRACE, vm.STOP).Bytes()
-			require.NoError(t, ibs.SetCode(accounts.InternAddress(target), code, tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetCode(accounts.InternAddress(target), code, tracing.CodeChangeUnspecified))
 			tx.Frames = []types.Frame{
 				{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 				{Mode: tc.mode, Target: &target, Limits: mdgas.MdGas{Execution: 10_000}},
@@ -187,14 +187,14 @@ func TestAssertStateReadErrorAbortsTransaction(t *testing.T) {
 		} {
 			t.Run(tc.name+"/"+caller.name, func(t *testing.T) {
 				evm, tx := frameTestEnv(t)
-				ibs := evm.TransactionState()
-				require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
-				require.NoError(t, ibs.SetCode(accounts.InternAddress(target), program.New().Append(tc.args.Bytes()).Op(tc.op, vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
-				require.NoError(t, ibs.SetCode(accounts.InternAddress(body), program.New().Sstore(0, 1).Bytes(), tracing.CodeChangeUnspecified))
+				ts := evm.TransactionState()
+				require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
+				require.NoError(t, ts.SetCode(accounts.InternAddress(target), program.New().Append(tc.args.Bytes()).Op(tc.op, vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
+				require.NoError(t, ts.SetCode(accounts.InternAddress(body), program.New().Sstore(0, 1).Bytes(), tracing.CodeChangeUnspecified))
 				frameTarget := target
 				if caller.code != nil {
 					// The parent catches the failed child call and completes successfully.
-					require.NoError(t, ibs.SetCode(accounts.InternAddress(parent), caller.code.Op(vm.POP, vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
+					require.NoError(t, ts.SetCode(accounts.InternAddress(parent), caller.code.Op(vm.POP, vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
 					frameTarget = parent
 				}
 				tx.Frames = []types.Frame{
@@ -208,17 +208,17 @@ func TestAssertStateReadErrorAbortsTransaction(t *testing.T) {
 				config.Tracer = &tracing.Hooks{
 					OnOpcode: func(_ uint64, op byte, _, _ uint64, _ tracing.OpContext, _ []byte, _ int, _ error) {
 						if vm.OpCode(op) == tc.op {
-							ibs.RecordStateReadError(readErr)
+							ts.RecordStateReadError(readErr)
 						}
 					},
 				}
-				evm.ResetBetweenBlocks(evm.Context, evm.TxContext, ibs, config, evm.ChainRules())
+				evm.ResetBetweenBlocks(evm.Context, evm.TxContext, ts, config, evm.ChainRules())
 
 				result, err := applyFrameTest(t, evm, tx)
 				require.ErrorIs(t, err, readErr)
 				require.Nil(t, result)
-				require.ErrorIs(t, ibs.StateReadError(), readErr)
-				value, err := ibs.GetState(accounts.InternAddress(body), accounts.InternKey(common.Hash{}))
+				require.ErrorIs(t, ts.StateReadError(), readErr)
+				value, err := ts.GetState(accounts.InternAddress(body), accounts.InternKey(common.Hash{}))
 				require.NoError(t, err)
 				require.True(t, value.IsZero())
 			})
@@ -229,16 +229,16 @@ func TestAssertStateReadErrorAbortsTransaction(t *testing.T) {
 func TestTxTraceOmitsRestoredBalance(t *testing.T) {
 	t.Parallel()
 	evm, tx := frameTestEnv(t)
-	ibs := evm.TransactionState()
+	ts := evm.TransactionState()
 	relay := common.HexToAddress("0x2000")
 	assertion := common.HexToAddress("0x3000")
 	sink := common.HexToAddress("0x4000")
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetBalance(accounts.InternAddress(sink), *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetBalance(accounts.InternAddress(sink), *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
 	// The relay forwards the value it receives, so its own balance ends unchanged.
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(relay), program.New().Call(uint256.NewInt(0), sink, 5, 0, 0, 0, 0).Op(vm.POP, vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(relay), program.New().Call(uint256.NewInt(0), sink, 5, 0, 0, 0, 0).Op(vm.POP, vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
 	code := program.New().Push0().Push0().Op(vm.TXTRACE).AssertEq(2) // payer and sink
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(assertion), code.Op(vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(assertion), code.Op(vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 		{Mode: types.FrameSender, Target: &relay, Value: *uint256.NewInt(5), Limits: mdgas.MdGas{Execution: 50_000}},
@@ -247,7 +247,7 @@ func TestTxTraceOmitsRestoredBalance(t *testing.T) {
 	result, err := applyFrameTest(t, evm, tx)
 	require.NoError(t, err)
 	require.NoError(t, result.Err)
-	balance, err := ibs.GetBalance(accounts.InternAddress(sink))
+	balance, err := ts.GetBalance(accounts.InternAddress(sink))
 	require.NoError(t, err)
 	require.Equal(t, uint256.NewInt(6), &balance)
 }

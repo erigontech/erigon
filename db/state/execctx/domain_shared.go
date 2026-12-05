@@ -766,6 +766,10 @@ func (sd *SharedDomains) AsPutDelWithDiff(tx kv.TemporalTx, diff *kv.DomainDiff)
 	return &commitmentDiffPutDel{temporalPutDel{sd, tx}, diff}
 }
 
+type LatestInDBWalker interface {
+	WalkLatestInDB(domain kv.Domain, from, to []byte, roTx kv.Tx, visit func(k, v []byte) bool) error
+}
+
 // commitmentDiffSwapper must be implemented by every mem batch behind
 // SharedDomains: the only alternative is redirecting all domain writers,
 // which is unsafe now that DomainPut takes no lock.
@@ -1293,11 +1297,10 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 		if ttx, ok := tx.(kv.TemporalTx); ok {
 			provider := func(contractHash []byte, budget int) map[string][]byte {
 				m := map[string][]byte{}
-				c, cerr := ttx.CursorDupSort(kv.TblCommitmentVals)
-				if cerr != nil {
+				walker, ok := ttx.AggTx().(LatestInDBWalker)
+				if !ok {
 					return m
 				}
-				defer c.Close()
 				evenFrom, evenTo, oddFrom, oddTo := branchcache.ContractTrunkKeyRanges(branchcache.ContractNibbles(contractHash))
 				// Bound the scan by what this step can pin — gathering further is
 				// pure waste on the Commit path, and a key left out of the hint
@@ -1306,21 +1309,12 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 				// stop immediately.
 				scanned := 0
 				scan := func(from, to []byte) {
-					for k, v, err := c.Seek(from); k != nil; k, v, err = c.NextNoDup() {
-						if err != nil {
-							return // best-effort residency hint: keep what was gathered
-						}
-						if to != nil && bytes.Compare(k, to) >= 0 {
-							return
-						}
-						if len(v) < 8 {
-							continue
-						}
-						m[string(k)] = bytes.Clone(v[8:])
-						if scanned += len(k) + len(v); scanned >= budget {
-							return
-						}
-					}
+					// best-effort residency hint: on error keep what was gathered
+					_ = walker.WalkLatestInDB(kv.CommitmentDomain, from, to, tx, func(k, v []byte) bool {
+						m[string(k)] = v
+						scanned += len(k) + len(v)
+						return scanned < budget
+					})
 				}
 				scan(evenFrom, evenTo)
 				scan(oddFrom, oddTo)
