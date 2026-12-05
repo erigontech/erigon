@@ -79,9 +79,9 @@ func WithPrefixRoots(prefixes []int) Option {
 	return func(o *options) { o.prefixes = prefixes }
 }
 
-// WithNodeLimit bounds the trie nodes a witness decodes into at n, a node
-// being decoded at each reference to it: a witness from an untrusted source
-// can repeat one at little cost.
+// WithNodeLimit bounds at n the witness nodes the block's execution decodes,
+// a node being decoded on each path that reaches it: a witness from an
+// untrusted source can repeat one at little cost.
 func WithNodeLimit(n int) Option {
 	return func(o *options) { o.maxNodes = n }
 }

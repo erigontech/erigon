@@ -220,30 +220,37 @@ func TestWipeNeedsTheAccount(t *testing.T) {
 	}
 }
 
-// TestNodeLimit: a witness touching many accounts with equal storage, each
-// decoding it again, stays within a budget of nodes; a smaller budget
-// refuses it.
+// TestNodeLimit: reads of accounts with equal storage, which the witness
+// holds once, decode each account's own paths, not the whole storage for
+// each; the reads stop at the limit.
 func TestNodeLimit(t *testing.T) {
+	const clones = 200
 	var accs []common.Address
 	var slots []common.Hash
-	for i := range 40 {
+	for i := range clones {
 		accs = append(accs, common.BytesToAddress([]byte{0xc1, byte(i)}))
-		slots = append(slots, common.Hash{31: byte(i + 1)})
+		slots = append(slots, common.Hash{31: byte(i)})
 	}
 	storage := map[common.Address][]common.Hash{}
 	var keys [][]byte
-	for _, a := range accs {
+	for i, a := range accs {
 		storage[a] = slots
-		for _, s := range slots {
-			keys = append(keys, slotKey(a, s))
-		}
+		keys = append(keys, slotKey(a, slots[i]))
 	}
 	tr := stateTrie(accs, storage)
 	nodes := proofNodes(t, tr, true, keys...)
-	_, err := newWitnessState(nodes, nil, tr.Hash(), 10_000)
-	require.NoError(t, err)
-	_, err = newWitnessState(nodes, nil, tr.Hash(), 1_000)
-	require.ErrorIs(t, err, trie.ErrDecodeLimit)
+	read := func(maxNodes int) error {
+		ws, err := newWitnessState(nodes, nil, tr.Hash(), maxNodes)
+		require.NoError(t, err)
+		for i, a := range accs {
+			if _, _, err := ws.ReadAccountStorage(accounts.InternAddress(a), accounts.InternKey(slots[i])); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	require.NoError(t, read(10*clones))
+	require.ErrorIs(t, read(clones), errNodeLimit)
 }
 
 // nibbles returns the first two nibbles of slot's key in alice's storage trie.

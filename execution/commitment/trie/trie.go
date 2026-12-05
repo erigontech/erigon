@@ -24,6 +24,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
@@ -841,39 +842,6 @@ func (t *Trie) RLPEncode() ([][]byte, error) {
 // RLPDecode reconstructs a trie from RLP-encoded nodes produced by RLPEncode.
 // The first element must be the root node.
 func RLPDecode(encodedNodes [][]byte) (*Trie, error) {
-	return rlpDecode(encodedNodes, nil)
-}
-
-// ErrDecodeLimit reports nodes RLPDecodeLimited refuses to build a trie of.
-var ErrDecodeLimit = errors.New("trie over the decode limits")
-
-// RLPDecodeLimited is RLPDecode for nodes from an untrusted source. It fails
-// rather than build over maxNodes nodes, a node being built at each reference
-// to it, a path over maxDepth nibbles, or a branch holding a value, which keys
-// of one length never give.
-func RLPDecodeLimited(encodedNodes [][]byte, maxNodes, maxDepth int) (*Trie, error) {
-	return rlpDecode(encodedNodes, &decodeLimit{nodes: maxNodes, depth: maxDepth})
-}
-
-// decodeLimit is what resolveHashNodes may still build: nodes, and paths of
-// depth nibbles.
-type decodeLimit struct{ nodes, depth int }
-
-// enter takes a node at depth nibbles from l; a nil l bounds nothing.
-func (l *decodeLimit) enter(depth int) error {
-	if l == nil {
-		return nil
-	}
-	if l.nodes--; l.nodes < 0 {
-		return fmt.Errorf("%w: over the node budget", ErrDecodeLimit)
-	}
-	if depth > l.depth {
-		return fmt.Errorf("%w: a path over %d nibbles", ErrDecodeLimit, l.depth)
-	}
-	return nil
-}
-
-func rlpDecode(encodedNodes [][]byte, lim *decodeLimit) (*Trie, error) {
 	if len(encodedNodes) == 0 {
 		return New(common.Hash{}), nil
 	}
@@ -902,12 +870,92 @@ func rlpDecode(encodedNodes [][]byte, lim *decodeLimit) (*Trie, error) {
 	}
 
 	// Resolve all HashNodes by looking them up in the map
-	resolved, err := resolveHashNodes(rootNode, nodeMap /* insideStorageTree */, false, lim, 0)
+	resolved, err := resolveHashNodes(rootNode, nodeMap /* insideStorageTree */, false)
 	if err != nil {
 		return nil, err
 	}
 
 	return NewInMemoryTrie(resolved), nil
+}
+
+// DecodeNode decodes enc, a node of an account trie or, if storage, of a
+// storage trie, as RLPDecode decodes one: an account trie's leaf holds an
+// AccountNode, and a child referred to by hash is a HashNode. It refuses a
+// branch holding a value, which keys of one length never give.
+func DecodeNode(enc []byte, storage bool) (Node, error) {
+	n, err := decodeTrieNode(enc)
+	if err != nil {
+		return nil, err
+	}
+	if holdsBranchValue(n) {
+		return nil, errors.New("branch holding a value")
+	}
+	return resolveHashNodes(n, nil, storage)
+}
+
+// holdsBranchValue reports whether n, or a node it embeds, is a branch
+// holding a value.
+func holdsBranchValue(n Node) bool {
+	switch n := n.(type) {
+	case *ShortNode:
+		return holdsBranchValue(n.Val)
+	case *FullNode:
+		return n.Children[16] != nil || slices.ContainsFunc(n.Children[:16], holdsBranchValue)
+	}
+	return false
+}
+
+// Resolve replaces in place each HashNode on the nibble path path, the node
+// at its end included, by the node resolve returns for its hash; storage
+// tells resolve the node lies in a storage trie. The walk ends where resolve
+// returns nil or path leaves the trie.
+func (t *Trie) Resolve(path []byte, resolve func(hash common.Hash, storage bool) (Node, error)) error {
+	at, storage := &t.RootNode, false
+	for pos := 0; ; {
+		if h, ok := (*at).(*HashNode); ok {
+			n, err := resolve(common.BytesToHash(h.hash), storage)
+			if n == nil || err != nil {
+				return err
+			}
+			*at = n
+		}
+		switch n := (*at).(type) {
+		case *ShortNode:
+			key := n.Key
+			if nibbles.HasTerm(key) {
+				key = key[:len(key)-1]
+			}
+			if !bytes.HasPrefix(path[pos:], key) {
+				return nil
+			}
+			at, pos = &n.Val, pos+len(key)
+		case *FullNode:
+			if pos == len(path) {
+				return nil
+			}
+			at, pos = &n.Children[path[pos]], pos+1
+		case *DuoNode:
+			if pos == len(path) {
+				return nil
+			}
+			switch i1, i2 := n.childrenIdx(); path[pos] {
+			case i1:
+				at = &n.child1
+			case i2:
+				at = &n.child2
+			default:
+				return nil
+			}
+			pos++
+		case *AccountNode:
+			if pos == len(path) {
+				return nil
+			}
+			at, storage = &n.Storage, true
+		default:
+			return nil
+		}
+	}
 }
 
 // decodeTrieNode decodes an RLP-encoded trie node for trie reconstruction.
@@ -1066,21 +1114,14 @@ func decodeAccountNode(val ValueNode, nodeMap map[common.Hash]Node) (*AccountNod
 
 // resolveHashNodes recursively replaces HashNodes with their actual nodes from the map
 // and converts ValueNodes containing account data back into AccountNodes.
-func resolveHashNodes(node Node, nodeMap map[common.Hash]Node, insideStorageTree bool, lim *decodeLimit, depth int) (Node, error) {
+func resolveHashNodes(node Node, nodeMap map[common.Hash]Node, insideStorageTree bool) (Node, error) {
 	if node == nil {
 		return nil, nil
 	}
 
 	switch n := node.(type) {
 	case *ShortNode:
-		if err := lim.enter(depth); err != nil {
-			return nil, err
-		}
-		keyLen := len(n.Key)
-		if keyLen > 0 && n.Key[keyLen-1] == 16 {
-			keyLen--
-		}
-		resolved, err := resolveHashNodes(n.Val, nodeMap, insideStorageTree, lim, depth+keyLen)
+		resolved, err := resolveHashNodes(n.Val, nodeMap, insideStorageTree)
 		if err != nil {
 			return nil, err
 		}
@@ -1099,7 +1140,7 @@ func resolveHashNodes(node Node, nodeMap map[common.Hash]Node, insideStorageTree
 			}
 			// Resolve storage if present
 			if an.Storage != nil {
-				resolvedStorage, err := resolveHashNodes(an.Storage, nodeMap /* insideStorageTree */, true, lim, depth+keyLen)
+				resolvedStorage, err := resolveHashNodes(an.Storage, nodeMap /* insideStorageTree */, true)
 				if err != nil {
 					return nil, err
 				}
@@ -1117,16 +1158,10 @@ func resolveHashNodes(node Node, nodeMap map[common.Hash]Node, insideStorageTree
 		}, nil
 
 	case *FullNode:
-		if err := lim.enter(depth); err != nil {
-			return nil, err
-		}
-		if lim != nil && n.Children[16] != nil {
-			return nil, errors.New("branch holding a value")
-		}
 		newNode := &FullNode{}
 		for i := range 17 {
 			if n.Children[i] != nil {
-				resolved, err := resolveHashNodes(n.Children[i], nodeMap, insideStorageTree, lim, depth+1)
+				resolved, err := resolveHashNodes(n.Children[i], nodeMap, insideStorageTree)
 				if err != nil {
 					return nil, err
 				}
@@ -1139,7 +1174,7 @@ func resolveHashNodes(node Node, nodeMap map[common.Hash]Node, insideStorageTree
 		hash := common.BytesToHash(n.hash)
 		if resolved, ok := nodeMap[hash]; ok {
 			// Recursively resolve the looked-up node
-			return resolveHashNodes(resolved, nodeMap, insideStorageTree, lim, depth)
+			return resolveHashNodes(resolved, nodeMap, insideStorageTree)
 		}
 		// HashNode not in map, keep as is (partial trie)
 		return n, nil
@@ -1147,7 +1182,7 @@ func resolveHashNodes(node Node, nodeMap map[common.Hash]Node, insideStorageTree
 	case *HashNode:
 		hash := common.BytesToHash(n.hash)
 		if resolved, ok := nodeMap[hash]; ok {
-			return resolveHashNodes(resolved, nodeMap, insideStorageTree, lim, depth)
+			return resolveHashNodes(resolved, nodeMap, insideStorageTree)
 		}
 		return n, nil
 
@@ -1155,11 +1190,8 @@ func resolveHashNodes(node Node, nodeMap map[common.Hash]Node, insideStorageTree
 		return n, nil
 
 	case *AccountNode:
-		if err := lim.enter(depth); err != nil {
-			return nil, err
-		}
 		if n.Storage != nil {
-			resolved, err := resolveHashNodes(n.Storage, nodeMap /* inside storage tree */, true, lim, depth)
+			resolved, err := resolveHashNodes(n.Storage, nodeMap /* inside storage tree */, true)
 			if err != nil {
 				return nil, err
 			}

@@ -1,0 +1,185 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package trie
+
+import (
+	"bytes"
+	"errors"
+	"slices"
+	"testing"
+
+	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/execution/commitment/nibbles"
+	"github.com/erigontech/erigon/execution/rlp"
+)
+
+func encodeList(t *testing.T, items ...any) []byte {
+	t.Helper()
+	enc, err := rlp.EncodeToBytes(items)
+	require.NoError(t, err)
+	return enc
+}
+
+// accountLeaf returns the leaf of an account with storage root root.
+func accountLeaf(t *testing.T, root common.Hash) []byte {
+	t.Helper()
+	acc := testAccount(1, uint256.Int{}, withRoot(root))
+	enc := make([]byte, acc.EncodingLengthForHashing())
+	acc.EncodeForHashing(enc)
+	return encodeList(t, append([]byte{0x20}, bytes.Repeat([]byte{3}, 31)...), enc)
+}
+
+// TestDecodeNode: an account trie's leaf decodes into an account whose
+// storage is known by hash; nodes keys of one length never give are refused,
+// a key-less short node with an error, not a panic.
+func TestDecodeNode(t *testing.T) {
+	storageRoot := common.Hash{1}
+	leaf := accountLeaf(t, storageRoot)
+	h := crypto.Keccak256Hash(leaf)
+
+	n, err := DecodeNode(leaf, false)
+	require.NoError(t, err)
+	acc := n.(*ShortNode).Val.(*AccountNode)
+	require.Equal(t, storageRoot, acc.Root)
+	require.Equal(t, NewHashNode(storageRoot[:]), acc.Storage)
+	n, err = DecodeNode(leaf, true)
+	require.NoError(t, err)
+	require.IsType(t, ValueNode{}, n.(*ShortNode).Val)
+
+	empty := slices.Repeat([]any{[]byte{}}, 16)
+	branchValue := encodeList(t, append(slices.Clone(empty), []byte{1})...)
+	withChild := slices.Clone(empty)
+	withChild[0] = h[:]
+	for name, tc := range map[string]struct {
+		enc []byte
+		err string
+	}{
+		"branch value":              {encodeList(t, append(withChild, []byte{1})...), "branch holding a value"},
+		"embedded branch value":     {encodeList(t, []byte{0x11}, rlp.RawValue(branchValue)), "branch holding a value"},
+		"extension without nibbles": {encodeList(t, []byte{0}, h[:]), "extension without nibbles"},
+		"keyless":                   {encodeList(t, []byte{}, h[:]), "without a key"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := DecodeNode(tc.enc, false)
+			require.ErrorContains(t, err, tc.err)
+		})
+	}
+}
+
+// TestResolve: a trie known by its root's hash decodes, path by path, the
+// nodes the resolver gives, through a branch a deletion leaves with two
+// children too; each path through a node shared by hash holds its own copy.
+func TestResolve(t *testing.T) {
+	// Three accounts under distinct nibbles of the root, the first two with
+	// equal storage.
+	var keys [][]byte
+	for i, seen := 0, map[byte]bool{}; len(keys) < 3; i++ {
+		k := crypto.Keccak256([]byte{byte(i)})
+		if !seen[k[0]>>4] {
+			seen[k[0]>>4] = true
+			keys = append(keys, k)
+		}
+	}
+	slot := crypto.Keccak256([]byte("slot"))
+	source := func() *Trie {
+		tr := New(common.Hash{})
+		for _, k := range keys[:2] {
+			tr.UpdateAccount(k, testAccount(1, uint256.Int{}))
+			tr.Update(concat(k, slot...), []byte{1})
+		}
+		tr.UpdateAccount(keys[2], testAccount(2, uint256.Int{}))
+		return tr
+	}
+	root := source().Hash()
+	nodes, err := source().RLPEncode()
+	require.NoError(t, err)
+	byHash := map[common.Hash][]byte{}
+	for _, n := range nodes {
+		byHash[crypto.Keccak256Hash(n)] = n
+	}
+	decoded := 0
+	resolve := func(h common.Hash, storage bool) (Node, error) {
+		enc, ok := byHash[h]
+		if !ok {
+			return nil, nil
+		}
+		decoded++
+		return DecodeNode(enc, storage)
+	}
+	path := func(key []byte) []byte {
+		p := nibbles.KeybytesToHex(key)
+		return p[:len(p)-1]
+	}
+
+	tr := NewInMemoryTrie(NewHashNode(root[:]))
+	_, ok := tr.GetAccount(keys[0])
+	require.False(t, ok)
+	require.NoError(t, tr.Resolve(path(keys[0]), resolve))
+	acc, ok := tr.GetAccount(keys[0])
+	require.True(t, ok)
+	require.Equal(t, uint64(1), acc.Nonce)
+	require.Equal(t, 2, decoded, "the root and the account's leaf")
+	_, ok = tr.Get(concat(keys[0], slot...))
+	require.False(t, ok)
+
+	for _, k := range keys[:2] {
+		require.NoError(t, tr.Resolve(path(concat(k, slot...)), resolve))
+	}
+	require.Equal(t, 5, decoded, "each account's storage root, and the second account's leaf")
+	tr.Update(concat(keys[0], slot...), []byte{2})
+	v, ok := tr.Get(concat(keys[1], slot...))
+	require.True(t, ok)
+	require.Equal(t, []byte{1}, v)
+	want := source()
+	want.Update(concat(keys[0], slot...), []byte{2})
+	require.Equal(t, want.Hash(), tr.Hash())
+
+	tr = NewInMemoryTrie(NewHashNode(root[:]))
+	require.NoError(t, tr.Resolve(path(keys[2]), resolve))
+	tr.Delete(keys[2])
+	_, ok = tr.GetAccount(keys[1])
+	require.False(t, ok)
+	require.NoError(t, tr.Resolve(path(keys[1]), resolve))
+	_, ok = tr.GetAccount(keys[1])
+	require.True(t, ok)
+	want = source()
+	want.Delete(keys[2])
+	require.Equal(t, want.Hash(), tr.Hash())
+
+	t.Run("lacking", func(t *testing.T) {
+		tr := NewInMemoryTrie(NewHashNode(root[:]))
+		lacking := func(h common.Hash, storage bool) (Node, error) {
+			if storage {
+				return nil, nil
+			}
+			return resolve(h, storage)
+		}
+		require.NoError(t, tr.Resolve(path(concat(keys[0], slot...)), lacking))
+		_, ok := tr.GetAccount(keys[0])
+		require.True(t, ok)
+		_, ok = tr.Get(concat(keys[0], slot...))
+		require.False(t, ok)
+
+		failing := errors.New("failing")
+		err := tr.Resolve(path(concat(keys[0], slot...)), func(common.Hash, bool) (Node, error) { return nil, failing })
+		require.ErrorIs(t, err, failing)
+	})
+}

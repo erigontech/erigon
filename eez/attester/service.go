@@ -42,8 +42,7 @@ import (
 
 // Limits bound one session (proof-signer SPEC §3.1, §4.1).
 type Limits struct {
-	// WitnessItems also bounds the trie nodes a block's witness decodes into,
-	// which can repeat a node at little cost.
+	// WitnessItems also bounds the witness nodes a block's execution decodes.
 	Blocks, Bytes, WitnessItems uint64
 	// Idle bounds each wait for the client, to send a frame or to take a
 	// reply. Request bounds each block's validation and each finalization:
