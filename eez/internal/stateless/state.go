@@ -39,21 +39,20 @@ var (
 )
 
 // witnessState serves reads from the trie a witness proves and buffers
-// writes, which apply puts on a trie.
+// writes, which root puts on that trie.
 type witnessState struct {
-	// t is the witness's trie: only the block's final apply changes it.
 	t     *trie.Trie
 	codes map[common.Hash][]byte
 	// branches holds the nibble paths of the hash nodes the witness holds as
 	// an extension's child: each is a branch.
 	branches map[string]struct{}
 
-	// writes are the block's writes so far; since, from the first
-	// pendingRoot on, those after the last, whose trie prefix holds the ones
-	// before.
+	// writes are the block's writes so far; since, from the first root on,
+	// those after the last, which t holds.
 	*writes
-	since  *writes
-	prefix *trie.Trie
+	since *writes
+	// failed is the error of a root that left t part way.
+	failed error
 }
 
 type writes struct {
@@ -267,22 +266,20 @@ func (s *witnessState) buffers() []*writes {
 	return []*writes{s.writes, s.since}
 }
 
-// pendingRoot returns the root the buffered writes give the witness's state,
-// leaving t as it is: it puts the writes since the previous call on that
-// call's trie.
-func (s *witnessState) pendingRoot() (common.Hash, error) {
+// root returns the root the buffered writes give the witness's state,
+// putting those since the previous call on t, where the keys they leave alone
+// keep the witness's values. Once one fails, every later one does: t is left
+// part way.
+func (s *witnessState) root() (common.Hash, error) {
+	if s.failed != nil {
+		return common.Hash{}, s.failed
+	}
 	w := s.since
-	if s.prefix == nil {
-		// The copy keeps the node hashes t caches: it rehashes only the paths
-		// the writes change.
-		s.t.Hash()
-		s.prefix, w = s.t.Copy(), s.writes
+	if w == nil {
+		w = s.writes
 	}
-	root, err := s.apply(w, s.prefix)
-	if err != nil {
-		// A failed apply leaves its trie part way.
-		s.prefix = nil
-	}
+	root, err := s.apply(w)
+	s.failed = err
 	if s.since == nil {
 		s.since = newWrites()
 	} else {
@@ -291,20 +288,11 @@ func (s *witnessState) pendingRoot() (common.Hash, error) {
 	return root, err
 }
 
-// root returns the root the block's writes give the witness's state. Without
-// a pendingRoot before it, it puts them on t.
-func (s *witnessState) root() (common.Hash, error) {
-	if s.prefix != nil {
-		return s.pendingRoot()
-	}
-	return s.apply(s.writes, s.t)
-}
-
-// apply puts w on t, the witness's trie or a copy, and returns its root,
-// leaving w as it is. Deletions come after every insertion: one that
-// collapses a branch needs its remaining child, which an insertion into the
-// same branch may spare.
-func (s *witnessState) apply(w *writes, t *trie.Trie) (common.Hash, error) {
+// apply puts w on t and returns its root, leaving w as it is. Deletions come
+// after every insertion: one that collapses a branch needs its remaining
+// child, which an insertion into the same branch may spare.
+func (s *witnessState) apply(w *writes) (common.Hash, error) {
+	t := s.t
 	for addr := range w.wiped {
 		// The deletion below removes an account left deleted with its storage.
 		if w.accounts[addr] == nil {
@@ -339,7 +327,7 @@ func (s *witnessState) apply(w *writes, t *trie.Trie) (common.Hash, error) {
 		}
 		for k, v := range slots {
 			if v.IsZero() {
-				if err := s.deleteKey(t, dbutils.GenerateCompositeTrieKey(addrHash, crypto.Keccak256Hash(k[:])), true); err != nil {
+				if err := s.deleteKey(dbutils.GenerateCompositeTrieKey(addrHash, crypto.Keccak256Hash(k[:])), true); err != nil {
 					return common.Hash{}, err
 				}
 			}
@@ -356,7 +344,7 @@ func (s *witnessState) apply(w *writes, t *trie.Trie) (common.Hash, error) {
 	for addr, acc := range w.accounts {
 		if acc == nil {
 			addrHash := crypto.Keccak256Hash(addr[:])
-			if err := s.deleteKey(t, addrHash[:], false); err != nil {
+			if err := s.deleteKey(addrHash[:], false); err != nil {
 				return common.Hash{}, err
 			}
 		}
@@ -376,7 +364,8 @@ func withRoot(acc *accounts.Account, root common.Hash) *accounts.Account {
 // t. Deleting can reduce a branch to its one remaining child, and the
 // canonical result depends on that child's node kind: a witness holding the
 // child by hash alone cannot give it.
-func (s *witnessState) deleteKey(t *trie.Trie, key []byte, storage bool) error {
+func (s *witnessState) deleteKey(key []byte, storage bool) error {
+	t := s.t
 	var present bool
 	if storage {
 		v, ok := t.Get(key)
@@ -394,7 +383,7 @@ func (s *witnessState) deleteKey(t *trie.Trie, key []byte, storage bool) error {
 	if !present {
 		return nil
 	}
-	if s.collapsesOntoHash(t, key, storage) {
+	if s.collapsesOntoHash(key, storage) {
 		return fmt.Errorf("%w: sibling of deleted %x", ErrIncompleteWitness, key)
 	}
 	t.Delete(key)
@@ -405,7 +394,8 @@ func (s *witnessState) deleteKey(t *trie.Trie, key []byte, storage bool) error {
 // branch with a single child known only by hash and not known to be a
 // branch. Only the deepest branch on key's path loses a child; the storage
 // trie starts below the account's 64 nibbles.
-func (s *witnessState) collapsesOntoHash(t *trie.Trie, key []byte, storage bool) bool {
+func (s *witnessState) collapsesOntoHash(key []byte, storage bool) bool {
+	t := s.t
 	path := make([]byte, 0, 2*len(key))
 	for _, b := range key {
 		path = append(path, b>>4, b&0x0f)

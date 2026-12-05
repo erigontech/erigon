@@ -236,12 +236,11 @@ func writeSlot(t *testing.T, ws *witnessState, slot common.Hash, value uint64) {
 	require.NoError(t, ws.WriteAccountStorage(addr, 0, accounts.InternKey(slot), uint256.Int{}, *uint256.NewInt(value)))
 }
 
-// TestPendingRootCollapsesOntoAnExtensionChild: a slot one prefix writes and
-// a later one clears leaves the parent's root. The write splits the extension
+// TestRootCollapsesOntoAnExtensionChild: a slot one prefix writes and a
+// later one clears leaves the parent's root. The write splits the extension
 // above a branch the witness holds by hash; clearing it collapses onto that
-// branch, which the witness shows to be one, on a prefix's trie as on the
-// witness's own.
-func TestPendingRootCollapsesOntoAnExtensionChild(t *testing.T) {
+// branch, which the witness shows to be one.
+func TestRootCollapsesOntoAnExtensionChild(t *testing.T) {
 	var a, b, x common.Hash
 	for i := 1; i < 256 && a == (common.Hash{}); i++ {
 		for j := i + 1; j < 256; j++ {
@@ -268,33 +267,19 @@ func TestPendingRootCollapsesOntoAnExtensionChild(t *testing.T) {
 	ws, err := newWitnessState(nodes, nil, pre)
 	require.NoError(t, err)
 	writeSlot(t, ws, x, 5)
-	set, err := ws.pendingRoot()
+	set, err := ws.root()
 	require.NoError(t, err)
 	require.NotEqual(t, pre, set)
-	prefix := ws.prefix
 	writeSlot(t, ws, x, 0)
-	cleared, err := ws.pendingRoot()
+	cleared, err := ws.root()
 	require.NoError(t, err)
 	require.Equal(t, pre, cleared)
-	require.Same(t, prefix, ws.prefix)
-	root, err := ws.root()
-	require.NoError(t, err)
-	require.Equal(t, pre, root)
-
-	live, err := newWitnessState(nodes, nil, pre)
-	require.NoError(t, err)
-	for _, v := range []uint64{5, 0} {
-		writeSlot(t, live, x, v)
-		root, err = live.apply(live.writes, live.t)
-		require.NoError(t, err)
-	}
-	require.Equal(t, pre, root)
 }
 
-// TestPendingRootMatchesTheWitness: each prefix's root, put on the previous
+// TestRootMatchesTheWitness: each prefix's root, put on the previous
 // prefix's trie, is the one the writes so far give the witness, missing nodes
-// and earlier failures included.
-func TestPendingRootMatchesTheWitness(t *testing.T) {
+// included, up to the first failure, after which every root fails.
+func TestRootMatchesTheWitness(t *testing.T) {
 	for seed := range uint64(300) {
 		rnd := rand.New(rand.NewPCG(seed, 0))
 		addrs := make([]common.Address, 12)
@@ -383,11 +368,7 @@ func TestPendingRootMatchesTheWitness(t *testing.T) {
 				require.NoError(t, write(ws))
 				writes = append(writes, write)
 			}
-			// The last is the block's root.
-			got, gotErr := ws.pendingRoot()
-			if prefix == prefixes-1 {
-				got, gotErr = ws.root()
-			}
+			got, gotErr := ws.root()
 			fresh, err := newWitnessState(nodes, nil, pre)
 			require.NoError(t, err)
 			for _, write := range writes {
@@ -397,7 +378,9 @@ func TestPendingRootMatchesTheWitness(t *testing.T) {
 			if wantErr != nil {
 				require.ErrorIs(t, wantErr, ErrIncompleteWitness, "seed %d prefix %d", seed, prefix)
 				require.ErrorIs(t, gotErr, ErrIncompleteWitness, "seed %d prefix %d", seed, prefix)
-				continue
+				_, gotErr = ws.root()
+				require.ErrorIs(t, gotErr, ErrIncompleteWitness, "seed %d prefix %d", seed, prefix)
+				break
 			}
 			require.NoError(t, gotErr, "seed %d prefix %d", seed, prefix)
 			require.Equal(t, want, got, "seed %d prefix %d", seed, prefix)
