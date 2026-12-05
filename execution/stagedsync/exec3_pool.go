@@ -319,6 +319,8 @@ func (pt *poolTask) rerunTarget(t int) (int, bool) {
 }
 
 func (pt *poolTask) publish(p *taskPool) bool {
+	pt.result.ReadAddrs = pt.result.TxIn.AddrPaths()
+	pt.result.WriteAddrs = pt.result.TxOut.AddrPaths()
 	pt.send(p, pt.result)
 	pt.result = nil
 	pt.next = psReexec
