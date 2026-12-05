@@ -35,8 +35,23 @@ short-lived topic branch or a dead label.
    only a name. Non-zero names commits that exist nowhere else — fold them in
    first.
 
+   The count is of SHAs, not of content: a commit that reached the feature
+   branch by cherry-pick or by being rewritten stays "unique" for ever. Before
+   folding a non-zero label, try the fold and see whether it is empty:
+
+   ```bash
+   git cherry-pick --no-commit <sha>   # "nothing to commit" means already there
+   ```
+
 6. **Re-point a worktree whose branch was folded in.** A worktree still sitting
-   on a collapsed label is how the next fork starts.
+   on a collapsed label is how the next fork starts. Git refuses to delete a
+   branch a worktree has checked out, so a label pinned this way survives every
+   collapse until the worktree moves:
+
+   ```bash
+   git -C <worktree> checkout --detach <feature-branch>
+   git branch -d <label>
+   ```
 
 ## Checking the state of a stream
 
