@@ -904,8 +904,15 @@ func TestDeleteRange(t *testing.T) {
 			from, to []byte
 			limit    int
 		}{
-			{[]byte("b"), []byte("d"), 0}, {nil, []byte("c"), 0}, {[]byte("c"), nil, 0}, {nil, nil, 0}, {[]byte("d"), []byte("b"), 0}, {[]byte("x"), nil, 0},
-			{nil, nil, 2}, {[]byte("b"), []byte("d"), 1}, {[]byte("b"), []byte("d"), 9},
+			{[]byte("b"), []byte("d"), 0},
+			{nil, []byte("c"), 0},
+			{[]byte("c"), nil, 0},
+			{nil, nil, 0},
+			{[]byte("d"), []byte("b"), 0},
+			{[]byte("x"), nil, 0},
+			{nil, nil, 2},
+			{[]byte("b"), []byte("d"), 1},
+			{[]byte("b"), []byte("d"), 9},
 		} {
 			t.Run(fmt.Sprintf("%s/%s-%s/%d", table, r.from, r.to, r.limit), func(t *testing.T) {
 				_, rwTx := newTestTx(t)
