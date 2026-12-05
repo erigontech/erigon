@@ -1343,15 +1343,15 @@ func (ii *InvertedIndex) HasTxNumsInDB(fromTxNum, toTxNum uint64, tx kv.Tx) (boo
 	return binary.BigEndian.Uint64(k) < toTxNum, nil
 }
 
-// hasOlderRowsNotInFiles: the DB has rows older than txNum that are not in files yet.
-// Don't build a file starting at txNum then: reads would ignore these rows, and prune could delete them.
-func (ii *InvertedIndex) hasOlderRowsNotInFiles(ctx context.Context, db kv.RoDB, filesEndTxNum, txNum uint64) (has bool, err error) {
+// Example: no visible files, the DB has a row at txNum 5, and we want to build file 100-200.
+// After that, reads expect txNum 5 to be in visible files, but it's only in the DB. So don't build the file.
+func (ii *InvertedIndex) hasRowsNotInVisibleFiles(ctx context.Context, db kv.RoDB, visibleFilesEnd, buildFrom uint64) (has bool, err error) {
 	err = db.View(ctx, func(tx kv.Tx) (err error) {
-		has, err = ii.HasTxNumsInDB(filesEndTxNum, txNum, tx)
+		has, err = ii.HasTxNumsInDB(visibleFilesEnd, buildFrom, tx)
 		return err
 	})
 	if has {
-		ii.logger.Warn("[snapshots] file not built: DB has older rows that are not in files yet", "name", ii.FilenameBase, "filesEndTxNum", filesEndTxNum, "txNum", txNum)
+		ii.logger.Warn("[snapshots] file not built: DB has older rows that are not in visible files", "name", ii.FilenameBase, "visibleFilesEnd", visibleFilesEnd, "buildFrom", buildFrom)
 	}
 	return has, err
 }
