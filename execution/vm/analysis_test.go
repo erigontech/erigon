@@ -128,9 +128,8 @@ func TestJumpdestCacheAfterSpeculativeCodeRead(t *testing.T) {
 
 			versions := state.NewVersionMap(nil)
 			reader := &codeChangeOnRead{current: original, next: next, versions: versions}
-			tx := state.NewWithVersionMap(reader, versions)
+			tx := state.NewWithVersionMap(reader, versions).WithTxContext(1, 1)
 			t.Cleanup(tx.Close)
-			tx.SetTxContext(1, 1)
 			code, err := tx.ResolveCode(addr, false)
 			require.NoError(t, err)
 

@@ -40,9 +40,9 @@ func TestDelegationChangeDiscardsSpeculativeReceipt(t *testing.T) {
 		config.GetWithdrawalRequestContract().Value():    {Balance: new(big.Int), Nonce: 1, Code: []byte{byte(vm.STOP)}},
 		config.GetConsolidationRequestContract().Value(): {Balance: new(big.Int), Nonce: 1, Code: []byte{byte(vm.STOP)}},
 	}
-	genesis, ibs, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: config, GasLimit: 30_000_000, Alloc: alloc})
+	genesis, ts, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: config, GasLimit: 30_000_000, Alloc: alloc})
 	require.NoError(t, err)
-	ibs.Close()
+	ts.Close()
 	engine := merge.New(ethash.NewFaker())
 	t.Cleanup(func() { engine.Close() })
 	fx := &resumeBALFixture{config: config, engine: engine, alloc: alloc, genesis: genesis, senders: []common.Address{authority, caller}}

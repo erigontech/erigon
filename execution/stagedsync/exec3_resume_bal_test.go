@@ -331,9 +331,9 @@ func (fx *resumeBALFixture) assembleBlock(t *testing.T, txs types.Transactions, 
 	require.NoError(t, err)
 	domains.SetTxNum(txNum)
 	stateReader := state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
-	ibs := state.New(stateReader)
-	defer ibs.Close()
-	ibs.SetTxContext(header.Number.Uint64(), -1)
+	ts := state.New(stateReader)
+	defer ts.Close()
+	ts.WithTxContext(header.Number.Uint64(), -1)
 
 	ba := exec.NewBlockAssembler(exec.AssemblerCfg{ChainConfig: fx.config, Engine: fx.engine}, &exec.AssembledBlock{
 		Header:      header,
@@ -342,11 +342,11 @@ func (fx *resumeBALFixture) assembleBlock(t *testing.T, txs types.Transactions, 
 		Receipts:    types.Receipts{},
 		Withdrawals: []*types.Withdrawal{},
 	})
-	require.NoError(t, ba.Initialize(ibs, tx, logger))
-	_, _, err = ba.AddTransactions(ctx, nil, txs, accounts.InternAddress(coinbase), &vm.Config{}, ibs, nil, "resume-bal", logger)
+	require.NoError(t, ba.Initialize(ts, tx, logger))
+	_, _, err = ba.AddTransactions(ctx, nil, txs, accounts.InternAddress(coinbase), &vm.Config{}, ts, nil, "resume-bal", logger)
 	require.NoError(t, err)
 	require.Len(t, ba.Txns, len(txs))
-	assembled, err := ba.AssembleBlock(ibs, tx, logger)
+	assembled, err := ba.AssembleBlock(ts, tx, logger)
 	require.NoError(t, err)
 
 	for _, ws := range ba.WriteSets() {
