@@ -420,6 +420,19 @@ func (rw *WorkerContext) newRunState(txTask Task) *state.TransactionState {
 	return state.AcquireExec(reader, txTask.BlockState(), txTask.Version().BlockNum, txTask.Version().TxIndex)
 }
 
+func resetRegionHits(tx kv.TemporalTx, blockNum uint64) {
+	type resettable interface {
+		ResetRegionHits(blockNum uint64)
+	}
+
+	if tx == nil {
+		return
+	}
+	if r, ok := tx.AggTx().(resettable); ok {
+		r.ResetRegionHits(blockNum)
+	}
+}
+
 func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
 	if txTask.IsHistoric() && !rw.historyMode {
 		// in case if we cancelled execution and commitment happened in the middle of the block, we have to process block
@@ -449,6 +462,7 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
 	}
 
 	rw.resetTxNum(txTask.Version().TxNum)
+	resetRegionHits(rw.chainTx, txTask.Version().BlockNum)
 
 	// The per-run state is pooled and released after the run. result.TxIn escapes its
 	// read set, so the release hands those maps over (Reset rebinds fresh) rather than

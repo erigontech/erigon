@@ -773,7 +773,6 @@ func blocksReadAheadFunc(ctx context.Context, tx kv.Tx, blockNum uint64, engine 
 	if !ok {
 		return nil
 	}
-
 	stateReader := state.NewReaderV3(execctx.NewTemporalTxStateGetter(ttx))
 	senders := block.Body().SendersFromTxs()
 
@@ -790,6 +789,7 @@ func blocksReadAheadFunc(ctx context.Context, tx kv.Tx, blockNum uint64, engine 
 	}
 
 	for _, txn := range block.Transactions() {
+		resetRegionHits(ttx, blockNum)
 		toaddr := txn.GetTo()
 		if toaddr != nil {
 			to := accounts.InternAddress(*toaddr)
