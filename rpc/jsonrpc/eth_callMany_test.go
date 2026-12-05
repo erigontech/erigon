@@ -396,6 +396,46 @@ func TestCallMany(t *testing.T) {
 	}
 }
 
+// A state override applies after the replayed transactions, so a replayed tx neither
+// sees it nor hides it with its own write.
+func TestCallManyStateOverrideAppliesAfterReplay(t *testing.T) {
+	key, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	key1, _ := crypto.HexToECDSA("49a7b37aa6f6645917e7b807e9d1c00d4fa71f18343b0d4122a4d2df64dd6fee")
+	address := crypto.PubkeyToAddress(key.PublicKey)
+	address1 := crypto.PubkeyToAddress(key1.PublicKey)
+	backend := backends.NewSimulatedBackend(t, types.GenesisAlloc{
+		address:  {Balance: big.NewInt(9000000000000000000)},
+		address1: {Balance: big.NewInt(200000000000000000)},
+	}, 10000000)
+	defer backend.Close()
+	chainID := uint256.NewInt(1337)
+	opts, _ := bind.NewKeyedTransactorWithChainID(key, chainID)
+	opts1, _ := bind.NewKeyedTransactorWithChainID(key1, chainID)
+	_, _, token, err := contracts.DeployToken(opts, backend, address1)
+	require.NoError(t, err)
+	_, err = token.Mint(opts1, address, big.NewInt(1)) // tx 1 of block 1: address1 pays its gas
+	require.NoError(t, err)
+	backend.Commit()
+	api := newEthApiForTest(NewBaseApi(nil, kvcache.New(kvcache.DefaultCoherentConfig), backend.BlockReader(), backend.Engine(), &rpccfg.BaseApiConfig{Dirs: datadir.New(t.TempDir())}), backend.DB(), nil, nil)
+
+	// PUSH20 address1 BALANCE PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN
+	code := hexutil.Bytes(append(append([]byte{0x73}, address1[:]...), 0x31, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3))
+	probe := common.HexToAddress("0x00000000000000000000000000000000000000cc")
+	want := uint256.NewInt(12345)
+	balance := (*hexutil.U256)(want)
+	overrides := ethapi.StateOverrides{
+		accounts.InternAddress(probe):    {Code: &code},
+		accounts.InternAddress(address1): {Balance: &balance},
+	}
+	txIndex := 2 // replay the deployment and the mint, then run the bundle
+	timeout := int64(50000)
+	res, err := api.CallMany(context.Background(), []Bundle{{Transactions: []ethapi.CallArgs{{From: &address, To: &probe}}}},
+		StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(1), TransactionIndex: &txIndex}, &overrides, &timeout)
+	require.NoError(t, err)
+	require.NotContains(t, res[0][0], "error")
+	require.Equal(t, hex.EncodeToString(want.PaddedBytes(32)), res[0][0]["value"])
+}
+
 // countingWriter counts the transport writes a stream makes, and can fail one.
 type countingWriter struct {
 	writes int

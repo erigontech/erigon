@@ -421,7 +421,7 @@ func clearTable(ctx context.Context, db kv.RoDB, tx kv.RwTx, table string) error
 	for i := 0; i+1 < len(bounds); i++ {
 		ra.SetPos(bounds[i])
 		t := time.Now()
-		n, err := tx.DeleteRange(table, bounds[i], bounds[i+1])
+		n, err := tx.DeleteRange(table, bounds[i], bounds[i+1], 0)
 		if took := time.Since(t); took > 500*time.Millisecond {
 			log.Warn("[clear] delete", "table", table, "took", took)
 		}
