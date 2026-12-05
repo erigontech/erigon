@@ -55,6 +55,8 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
 	"github.com/erigontech/erigon/execution/commitment/trie"
+	"github.com/erigontech/erigon/execution/commitment/v2/branch"
+	"github.com/erigontech/erigon/execution/commitment/v2/branchcache"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
@@ -64,6 +66,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/program"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
@@ -903,6 +906,51 @@ func TestCreateAccessListStateOverridePrecompile(t *testing.T) {
 	})
 }
 
+func TestCreateAccessListEcrecoverWarmGas(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = new(uint64)
+	m, _, bank := fundedBankGenesis(t, config)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	owner := crypto.PubkeyToAddress(key.PublicKey)
+	hash := crypto.Keccak256Hash([]byte("access list"))
+	signature, err := crypto.Sign(hash[:], key)
+	require.NoError(t, err)
+	input := make([]byte, 128)
+	copy(input, hash[:])
+	input[63] = signature[64] + 27
+	copy(input[64:], signature[:64])
+	contract := common.HexToAddress("0x1000")
+	precompile := common.HexToAddress("0x01")
+	for _, forwardedGas := range []uint64{3_200, 6_099} {
+		t.Run(fmt.Sprint(forwardedGas), func(t *testing.T) {
+			code := hexutil.Bytes(program.New().Mstore(input, 0).
+				StaticCall(uint256.NewInt(forwardedGas), precompile, 0, 128, 32, 32).
+				Push0().Op(vm.MSTORE).Return(0, 64).Bytes())
+			overrides := &ethapi.StateOverrides{accounts.InternAddress(contract): {Code: &code}}
+			gas := hexutil.Uint64(100_000)
+			args := ethapi.CallArgs{From: &bank, To: &contract, Gas: &gas}
+			output, err := api.Call(context.Background(), args, nil, overrides, nil)
+			require.NoError(t, err)
+			require.Len(t, output, 64)
+			require.Equal(t, make([]byte, 32), []byte(output[:32]))
+
+			result, err := api.CreateAccessList(context.Background(), args, nil, overrides, nil)
+			require.NoError(t, err)
+			require.Empty(t, result.Error)
+			require.Len(t, *result.Accesslist, 1)
+			require.Equal(t, owner, (*result.Accesslist)[0].Address)
+			require.Empty(t, (*result.Accesslist)[0].StorageKeys)
+			args.AccessList = result.Accesslist
+			output, err = api.Call(context.Background(), args, nil, overrides, nil)
+			require.NoError(t, err)
+			expected := append(common.LeftPadBytes([]byte{1}, 32), common.LeftPadBytes(owner[:], 32)...)
+			require.Equal(t, expected, []byte(output))
+		})
+	}
+}
+
 func TestCreateAccessListTimeoutCoversEveryRun(t *testing.T) {
 	cfg := chain.AllProtocolChanges.Copy()
 	cfg.AmsterdamTime = nil // Amsterdam caps execution gas, and each new slot must stay affordable
@@ -1096,12 +1144,10 @@ func TestEthCallNonCanonical(t *testing.T) {
 	require.EqualError(t, err, "hash 3fcb7c0d4569fddc89cbea54b42f163e0c789351d98810a513895ab44b47020b is not currently canonical")
 }
 
-func TestEthCallToPrunedBlock(t *testing.T) {
-	pruneTo := uint64(3)
+func TestEthCallToOldBlock(t *testing.T) {
 	ethCallBlockNumber := rpc.BlockNumber(2)
 
 	m, bankAddress, contractAddress, _ := chainWithDeployedContract(t)
-	doPrune(t, m.DB, pruneTo)
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 
 	callData := hexutil.MustDecode("0x2e64cec1")
@@ -1449,7 +1495,7 @@ func testGetProofIgnoresNewerSharedBranchCache(t *testing.T, v3 bool) {
 	require.NoError(t, err)
 	defer roTx.Rollback()
 
-	provider, ok := roTx.AggTx().(commitment.BranchCacheProvider)
+	provider, ok := roTx.AggTx().(branchcache.BranchCacheProvider)
 	require.True(t, ok)
 	branchCache := provider.BranchCache()
 	require.NotNil(t, branchCache)
@@ -1459,7 +1505,7 @@ func testGetProofIgnoresNewerSharedBranchCache(t *testing.T, v3 bool) {
 	rootKey := nibbles.HexToCompact(nil)
 	_, snapshotTxNum, err := rawdbv3.TxNums.Last(roTx)
 	require.NoError(t, err)
-	newerRootBranch := make(commitment.BranchData, 4)
+	newerRootBranch := make(branch.BranchData, 4)
 	branchCache.Put(rootKey, newerRootBranch, 0, snapshotTxNum+1)
 	cachedRootBranch, _, ok := branchCache.Get(rootKey)
 	require.True(t, ok)
@@ -1774,6 +1820,15 @@ func testGetProofRequestShapes(t *testing.T, v3 bool) {
 		var notFound rpc.BlockNotFoundErr
 		require.ErrorAs(t, err, &notFound)
 		require.Nil(t, proof)
+	})
+
+	t.Run("non-canonical hash", func(t *testing.T) {
+		side := writeNonCanonicalTestBlock(t, m)
+		for _, requireCanonical := range []bool{true, false} {
+			proof, err := api.GetProof(ctx, bankAddr, nil, bnhPtr(rpc.BlockNumberOrHashWithHash(side.Hash(), requireCanonical)))
+			require.ErrorAs(t, err, &rpchelper.NonCanonicalHashError{}, "requireCanonical=%v", requireCanonical)
+			require.Nil(t, proof)
+		}
 	})
 
 	t.Run("too many keys", func(t *testing.T) {
@@ -2274,30 +2329,6 @@ func chainWithDeployedContractAndConfig(t testing.TB, cfg *chain.Config) (*execm
 	require.Equal(t, nFillerAccounts, createdFillers, "all filler transfers should have created their accounts")
 
 	return m, bankAddress, contractAddr, receiverAddress
-}
-
-func doPrune(t *testing.T, db kv.RwDB, pruneTo uint64) {
-	ctx := context.Background()
-	//logger := testlog.Logger(t, log.LvlCrit)
-	tx, err := db.BeginRw(ctx)
-	require.NoError(t, err)
-	defer tx.Rollback()
-
-	logEvery := time.NewTicker(20 * time.Second)
-	defer logEvery.Stop()
-
-	err = rawdb.PruneTableDupSort(tx, kv.TblAccountVals, "", pruneTo, logEvery, ctx)
-	require.NoError(t, err)
-
-	// kv.StorageChangeSetDeprecated is no longer part of the active
-	// schema (drop_legacy_e2_tables migration drops it), so there is
-	// nothing to prune from that table.
-
-	//err = rawdb.PruneTable(tx, kv.RCacheDomain, pruneTo, ctx, math.MaxInt32, time.Hour, logger, "")
-	//require.NoError(t, err)
-
-	err = tx.Commit()
-	require.NoError(t, err)
 }
 
 func TestOptimizeWarmAddrAndAdjustGas(t *testing.T) {
@@ -2954,7 +2985,7 @@ func TestExecutionGasCapAmsterdam(t *testing.T) {
 	})
 	t.Run("trace_call", func(t *testing.T) {
 		api := NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{GasCap: gasCap})
-		res, err := api.Call(ctx, TraceCallParam{From: &bank, To: &contract, Gas: &gas}, []string{TraceTypeTrace}, &latest, nil)
+		res, err := api.Call(ctx, TraceCallParam{From: &bank, To: &contract, Gas: &gas}, []string{TraceTypeTrace}, &latest, nil, nil)
 		require.NoError(t, err)
 		requireGasLeft(t, res.Output)
 	})
@@ -3016,4 +3047,49 @@ func TestSimulateGasLimitAmsterdam(t *testing.T) {
 	var rpcErr rpc.Error
 	require.ErrorAs(t, err, &rpcErr)
 	require.Equal(t, rpc.ErrCodeBlockGasLimitReached, rpcErr.ErrorCode())
+}
+
+// An explicit gas of 0 is a gas limit like any other: only a missing gas falls back to --rpc.gascap.
+func TestCallGasDefaultsOnlyWhenMissing(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	to := common.HexToAddress("0x000000000000000000000000000000000000dead")
+	txIndex := -1
+	stateCtx := StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), TransactionIndex: &txIndex}
+	bundles := func(args ethapi.CallArgs) []Bundle { return []Bundle{{Transactions: []ethapi.CallArgs{args}}} }
+	calls := func(gasCap uint64) map[string]func(ethapi.CallArgs) error {
+		debugApi := NewPrivateDebugAPI(newBaseApiForTest(m), m.DB, nil, &rpccfg.DebugApiConfig{GasCap: gasCap})
+		graphqlApi := NewGraphQLAPI(newBaseApiForTest(m), m.DB, nil, nil, &rpccfg.GraphQLApiConfig{GasCap: gasCap})
+		return map[string]func(ethapi.CallArgs) error{
+			"debug_traceCallMany": func(args ethapi.CallArgs) error {
+				return debugApi.TraceCallMany(m.Ctx, bundles(args), stateCtx, nil, jsonstream.New(&bytes.Buffer{}))
+			},
+			"graphql": func(args ethapi.CallArgs) error {
+				_, err := graphqlApi.Call(m.Ctx, rpc.LatestBlockNumber, args)
+				return err
+			},
+		}
+	}
+	ethApi := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	withGasCap := calls(rpccfg.DefaultGasCap)
+	withGasCap["eth_call"] = func(args ethapi.CallArgs) error {
+		_, err := ethApi.Call(m.Ctx, args, nil, nil, nil)
+		return err
+	}
+	withGasCap["eth_callMany"] = func(args ethapi.CallArgs) error {
+		_, err := ethApi.CallMany(m.Ctx, bundles(args), stateCtx, nil, nil)
+		return err
+	}
+	zero := hexutil.Uint64(0)
+	for name, call := range withGasCap {
+		t.Run(name, func(t *testing.T) {
+			require.ErrorIs(t, call(ethapi.CallArgs{To: &to, Gas: &zero}), protocol.ErrIntrinsicGas)
+			require.NoError(t, call(ethapi.CallArgs{To: &to}))
+		})
+	}
+	// The eth namespace turns --rpc.gascap=0 into no cap when it starts; these two get the flag as it is.
+	for name, call := range calls(0) {
+		t.Run(name+"/no gas cap", func(t *testing.T) {
+			require.NoError(t, call(ethapi.CallArgs{To: &to}))
+		})
+	}
 }

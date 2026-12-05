@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/c2h5oh/datasize"
+	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
@@ -41,6 +42,10 @@ import (
 	"github.com/erigontech/erigon/db/state/changeset"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/blockmetrics"
+	"github.com/erigontech/erigon/execution/builder"
+	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/engineapi/engine_types"
+	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -396,13 +401,40 @@ func TestForkValidatorSuspendsReadAheadBeforeItsOwnUnwind(t *testing.T) {
 	}
 	fv := newForkValidator(t.Context(), 10, &PipelineExecutor{}, reader, 16, nil)
 
-	// Stop at the suspension boundary; this test needs no execution pipeline to
-	// prove that suspension failure aborts before the validator stages its unwind.
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	tx, sd := temporaltest.NewTestTxSD(t, db)
+	require.NoError(t, sd.InitBlockOverlay(tx))
+
 	suspendErr := errors.New("read-ahead suspension cancelled")
-	_, _, _, criticalErr := fv.ValidatePayload(t.Context(), nil, nil, payloadHeader, &types.Body{}, false, func() error {
+	_, _, _, criticalErr := fv.ValidatePayload(t.Context(), sd, sd.BlockOverlay(), payloadHeader, &types.Body{}, false, func() error {
 		return suspendErr
 	}, log.New())
 	require.ErrorIs(t, criticalErr, suspendErr)
+	require.Nil(t, sd.BlockOverlay(), "an unadopted validation must not leave its block overlay open")
+	require.Nil(t, sd.GetCommitmentCtx(), "an unadopted validation must not leave its domains open")
+}
+
+func TestValidatePayloadClosesOnlyIncomingDomainsForKnownHash(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	tx, retained := temporaltest.NewTestTxSD(t, db)
+	incoming, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+	require.NoError(t, err)
+	t.Cleanup(incoming.Close)
+	require.NoError(t, incoming.InitBlockOverlay(tx))
+
+	header := &types.Header{Number: *uint256.NewInt(1)}
+	fv := newForkValidator(t.Context(), 1, &PipelineExecutor{}, nil, 16, nil)
+	fv.sharedDom = retained
+	fv.validHashes.Add(header.Hash(), true)
+
+	status, hash, validationErr, criticalErr := fv.ValidatePayload(t.Context(), incoming, incoming.BlockOverlay(), header, &types.Body{}, false, nil, log.New())
+	require.NoError(t, criticalErr)
+	require.NoError(t, validationErr)
+	require.Equal(t, engine_types.ValidStatus, status)
+	require.Equal(t, header.Hash(), hash)
+	require.Nil(t, incoming.GetCommitmentCtx())
+	require.Same(t, retained, fv.sharedDom)
+	require.NotNil(t, retained.GetCommitmentCtx())
 }
 
 func TestForkValidatorBuildsBlockMetricsCacheOnlyWhenEnabled(t *testing.T) {
@@ -453,4 +485,231 @@ func TestBeginOverlayOrRoPanicReleasesLock(t *testing.T) {
 func TestCacheCodeByHashIsNilWithoutStateCache(t *testing.T) {
 	require.True(t, (&Cache{}).CodeByHash() == nil)
 	require.True(t, (&Cache{execModule: &ExecModule{}}).CodeByHash() == nil, "a nil *StateCache must not become a non-nil CodeByHash")
+}
+
+func TestBeginPayloadStopsMempoolWarmupBetweenRounds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var rounds int
+		module := newMempoolWarmupTestModule(t.Context(), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+			rounds++
+			return nil, nil
+		})
+		defer module.stopMempoolWarmup()
+		module.prepareMempoolWarmup()(&types.Header{})
+		done := module.mempoolWarmup.done
+		synctest.Wait()
+		require.Equal(t, 1, rounds)
+		select {
+		case <-done:
+			t.Fatal("the pass must remain alive between rounds")
+		default:
+		}
+		start := time.Now()
+		end := module.BeginPayload()
+		defer end()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("BeginPayload must stop the pass between rounds")
+		}
+		require.Equal(t, start, time.Now(), "BeginPayload should wake the pass before the next timer tick")
+		require.Equal(t, 1, rounds)
+	})
+}
+
+func TestBeginPayloadDoesNotWaitForMempoolWarmup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		module := newMempoolWarmupTestModule(t.Context(), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+			<-release
+			return nil, nil
+		})
+		module.prepareMempoolWarmup()(&types.Header{})
+		synctest.Wait()
+		var returned atomic.Bool
+		go func() {
+			end := module.BeginPayload()
+			returned.Store(true)
+			end()
+		}()
+		synctest.Wait()
+		require.True(t, returned.Load(), "a payload must not wait for a running warmup pass")
+		close(release)
+		done := module.mempoolWarmup.done
+		module.resetMempoolWarmup()
+		select {
+		case <-done:
+		default:
+			t.Fatal("a head change must wait for the cancelled pass")
+		}
+	})
+}
+
+func TestMempoolWarmupSkipsACallbackPreparedBeforeANewerPayload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var rounds int
+		module := newMempoolWarmupTestModule(t.Context(), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+			rounds++
+			return nil, nil
+		})
+		defer module.stopMempoolWarmup()
+		start := module.prepareMempoolWarmup()
+		module.BeginPayload()()
+		start(&types.Header{})
+		synctest.Wait()
+		require.Zero(t, rounds, "a callback prepared before a newer payload must not start a pass")
+		require.Nil(t, module.mempoolWarmup.done)
+	})
+}
+
+func TestMempoolWarmupStartsCommittedHeadAfterOverlappingPayload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var rounds int
+		module := newMempoolWarmupTestModule(t.Context(), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+			rounds++
+			return nil, nil
+		})
+		defer module.stopMempoolWarmup()
+		end := module.BeginPayload()
+		module.prepareMempoolWarmup()(&types.Header{})
+		synctest.Wait()
+		require.Zero(t, rounds, "a pass must not start while a payload is active")
+		end()
+		synctest.Wait()
+		require.Equal(t, 1, rounds, "the last payload to return must start the committed head's pass")
+
+		end = module.BeginPayload()
+		start := module.prepareMempoolWarmup()
+		module.BeginPayload()()
+		start(&types.Header{})
+		end()
+		synctest.Wait()
+		require.Equal(t, 1, rounds, "a payload that began after the forkchoice must supersede its head")
+	})
+}
+
+func TestMempoolWarmupNewerForkchoiceDropsPendingHead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var heads []common.Hash
+		module := newMempoolWarmupTestModule(t.Context(), func(_ context.Context, head common.Hash, _, _ uint64, _ int, _ mapset.Set[[32]byte]) (types.Transactions, error) {
+			heads = append(heads, head)
+			return nil, nil
+		})
+		defer module.stopMempoolWarmup()
+		older := &types.Header{Number: *uint256.NewInt(1)}
+		newer := &types.Header{Number: *uint256.NewInt(2), ParentHash: older.Hash()}
+
+		endBuild := module.BeginPayload()
+		module.prepareMempoolWarmup()(older)
+		synctest.Wait()
+		require.Empty(t, heads)
+
+		startNewer := module.prepareMempoolWarmup()
+		module.resetMempoolWarmup()
+		endBuild()
+		startNewer(newer)
+		synctest.Wait()
+		require.Equal(t, []common.Hash{newer.Hash()}, heads,
+			"after a forkchoice stops the warmup, only its own committed head may start a pass")
+	})
+}
+
+func TestMempoolWarmupConcurrentLifecycle(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	var running atomic.Int32
+	module := newMempoolWarmupTestModule(ctx, func(ctx context.Context, _ common.Hash, _, _ uint64, _ int, _ mapset.Set[[32]byte]) (types.Transactions, error) {
+		running.Add(1)
+		defer running.Add(-1)
+		return nil, ctx.Err()
+	})
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			for i := range 300 {
+				switch (g + i) % 3 {
+				case 0:
+					end := module.BeginPayload()
+					end()
+				case 1:
+					module.prepareMempoolWarmup()(&types.Header{Number: *uint256.NewInt(uint64(i))})
+				default:
+					module.stopMempoolWarmup()
+				}
+			}
+		})
+	}
+	wg.Wait()
+	cancel()
+	module.resetMempoolWarmup()
+	module.prepareMempoolWarmup()(&types.Header{})
+	module.BeginPayload()()
+	require.Nil(t, module.mempoolWarmup.cancel, "no pass may start after the background context ends")
+	require.Zero(t, running.Load())
+	require.Zero(t, module.mempoolWarmup.active)
+}
+
+func TestMempoolWarmupBuilderHoldsPayloadGuard(t *testing.T) {
+	previous := dbg.MempoolWarmup
+	dbg.MempoolWarmup = true
+	t.Cleanup(func() { dbg.MempoolWarmup = previous })
+	var activeWhileBuilding int
+	module := &ExecModule{readAheader: exec.NewBlockReadAheader()}
+	module.builderFunc = func(context.Context, *builder.Parameters, *atomic.Bool) (*types.BlockWithReceipts, error) {
+		activeWhileBuilding = module.mempoolWarmup.active
+		return nil, nil
+	}
+	module.SetMempoolWarmup(func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+		return nil, nil
+	})
+	_, err := module.builderFunc(t.Context(), nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, activeWhileBuilding, "a block build must hold the payload guard")
+	require.Zero(t, module.mempoolWarmup.active)
+}
+
+func TestMempoolWarmupDrainDropsPendingHead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var rounds int
+		module := newMempoolWarmupTestModule(t.Context(), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+			rounds++
+			return nil, nil
+		})
+		defer module.stopMempoolWarmup()
+		endBuild := module.BeginPayload()
+		module.prepareMempoolWarmup()(&types.Header{})
+		module.Drain()
+		endBuild()
+		synctest.Wait()
+		require.Zero(t, rounds, "a payload that returns after Drain must not start a pass")
+		require.Nil(t, module.mempoolWarmup.cancel)
+	})
+}
+
+func TestMempoolWarmupKeepsPendingHeadAcrossUncommittedForkchoice(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var rounds int
+		module := newMempoolWarmupTestModule(t.Context(), func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+			rounds++
+			return nil, nil
+		})
+		defer module.stopMempoolWarmup()
+		endBuild := module.BeginPayload()
+		module.prepareMempoolWarmup()(&types.Header{})
+		module.prepareMempoolWarmup()
+		endBuild()
+		synctest.Wait()
+		require.Equal(t, 1, rounds, "a forkchoice that does not change the head must keep the pending head")
+	})
+}
+
+func newMempoolWarmupTestModule(ctx context.Context, provide exec.MempoolTransactions) *ExecModule {
+	return &ExecModule{
+		backgroundCtx: ctx,
+		config:        chain.TestChainBerlinConfig,
+		readAheader:   exec.NewBlockReadAheader(),
+		logger:        log.New(),
+		semaphore:     semaphore.NewWeighted(1),
+		mempoolWarmup: &mempoolWarmup{provide: provide},
+	}
 }

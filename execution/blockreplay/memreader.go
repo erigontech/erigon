@@ -160,6 +160,10 @@ func (r *memBlockReader) BlockWithSenders(ctx context.Context, tx kv.Getter, has
 	return nil, nil, nil
 }
 
+func (r *memBlockReader) BlockWithSendersAndTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockNum uint64) (*types.Block, []common.Address, error) {
+	return r.BlockWithSenders(ctx, tx, hash, blockNum)
+}
+
 func (r *memBlockReader) BlockByNumber(ctx context.Context, db kv.Tx, number uint64) (*types.Block, error) {
 	if r.has(number) {
 		return r.blocks[number], nil

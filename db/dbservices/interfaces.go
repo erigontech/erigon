@@ -102,6 +102,9 @@ type FullBlockReader interface {
 	TxnReader
 	CanonicalReader
 
+	// BlockWithSendersAndTxnHashes is BlockWithSenders for callers that read every txn hash.
+	BlockWithSendersAndTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockNum uint64) (block *types.Block, senders []common.Address, err error)
+
 	FrozenBlocks() uint64
 	// FrozenBlocksObserved reports the count and whether it was observed rather than defaulted.
 	FrozenBlocksObserved() (uint64, bool)
@@ -127,8 +130,7 @@ type BlockRetire interface {
 	PruneAncientBlocks(tx kv.RwTx, limit int, timeout time.Duration) (deleted int, err error)
 	BuildFilesInBackground(
 		ctx context.Context,
-		minBlockNum uint64,
-		irreversibleBlock uint64,
+		retireToBlock uint64,
 		lvl log.Lvl,
 		seeder SeederClient,
 		onFinishRetire func() error,

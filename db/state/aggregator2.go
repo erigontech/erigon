@@ -14,8 +14,11 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 )
 
 // AggOpts is an Aggregator builder and contains only runtime-changeable configs (which may vary between Erigon nodes)
@@ -250,6 +253,75 @@ func CheckMixedCommitmentFiles(d datadir.Dirs) error {
 	return nil
 }
 
+// CheckChaindataSchema refuses a chaindata whose domain values still have the old keys.
+func CheckChaindataSchema(db kv.RoDB) error {
+	if !kv.HasLegacyDomainVals(db) {
+		return nil
+	}
+	return fmt.Errorf("%s has an older DB schema", db.Path())
+}
+
+func CheckChaindataTrie(ctx context.Context, db kv.RoDB, d datadir.Dirs) error {
+	if err := CheckChaindataSchema(db); err != nil {
+		return err
+	}
+	v3 := statecfg.ExperimentalCommitmentV3
+	ownKey, otherKey := commitment.KeyCommitmentState, commitment.KeyCommitmentV3State
+	if v3 {
+		ownKey, otherKey = otherKey, ownKey
+	}
+	var ownFound, otherFound bool
+	if err := db.View(ctx, func(tx kv.Tx) (err error) {
+		c, err := tx.Cursor(kv.TblCommitmentVals)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		if _, _, otherFound, err = seekVals(c, nil, otherKey, 0, kv.NoStepBound); err != nil || !otherFound {
+			return err
+		}
+		_, _, ownFound, err = seekVals(c, nil, ownKey, 0, kv.NoStepBound)
+		return err
+	}); err != nil || !otherFound {
+		return err
+	}
+	if err := CheckExecResetDone(d); err != nil {
+		return err
+	}
+	filesV3, filesFound, err := CommitmentV3OfFiles(d)
+	if err != nil {
+		return err
+	}
+	mismatch, selected, selectHeld := commitmentdb.OtherTrieMismatch(v3)
+	path := db.Path()
+	if filesFound && filesV3 != v3 {
+		msg := fmt.Sprintf("chaindata %s and the commitment files hold %s: %s", path, mismatch, selectHeld)
+		if v3 {
+			msg += ", or convert the files with `integration commitment convert --v3` and run `integration stage_exec --reset`"
+		}
+		return errors.New(msg)
+	}
+	msg := fmt.Sprintf("chaindata %s holds %s: to run with the %s trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '%s'`)", path, mismatch, selected, strings.ReplaceAll(path, "'", `'\''`))
+	if !filesFound && !ownFound {
+		msg += "; or " + selectHeld
+	}
+	return errors.New(msg)
+}
+
+func CommitmentV3OfFiles(d datadir.Dirs) (v3, found bool, err error) {
+	for _, dirPath := range []string{d.SnapDomain, d.SnapHistory} {
+		legacyName, v3Name, err := commitmentFileNames(dirPath)
+		if err != nil {
+			return false, false, err
+		}
+		if v3Name != "" {
+			return true, true, nil
+		}
+		found = found || legacyName != ""
+	}
+	return false, found, nil
+}
+
 func CheckSnapshotsCompatibility(d datadir.Dirs) error {
 	if err := CheckMixedCommitmentFiles(d); err != nil {
 		return err
@@ -259,7 +331,8 @@ func CheckSnapshotsCompatibility(d datadir.Dirs) error {
 			if statecfg.Schema.CommitmentDomain.CommitmentV3Records && major < 3 {
 				return fmt.Errorf("commitment file %s is legacy (v%d) but commitment v3 is enabled; "+
 					"convert the datadir with `integration commitment convert --v3`, "+
-					"or roll back an interrupted conversion with `integration commitment convert --restore`; "+rebuildV3Advice, name, major)
+					"or roll back an interrupted conversion with `integration commitment convert --restore`; "+rebuildV3Advice+
+					"; to keep the legacy commitment trie, run erigon with --experimental.commitment-v3=false (other tools: ERIGON_COMMITMENT_V3=false)", name, major)
 			}
 			if !statecfg.ExperimentalCommitmentV3 && major >= 3 {
 				return fmt.Errorf("commitment file %s requires commitment v3; run erigon with --experimental.commitment-v3 (other tools: ERIGON_COMMITMENT_V3=true), "+

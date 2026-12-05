@@ -266,9 +266,10 @@ type VersionMap struct {
 	// Account lookup is lock-free. Each entry's RWMutex guards only its own cells.
 	s atomic.Pointer[xsync.Map[accounts.Address, *AddressEntry]]
 	// nonEmpty latches before the first entry is taken: nothing removes entries.
-	nonEmpty atomic.Bool
-	HasBAL   bool // When true, all significant writes are pre-populated from BAL
-	bal      types.BlockAccessList
+	nonEmpty    atomic.Bool
+	HasBAL      bool // A non-empty block access list is available for seeding.
+	bal         types.BlockAccessList
+	adoptedCode map[accounts.CodeHash]*balAdoption
 	// derivedRemovals holds the account and tx of each removal that SeedEmptyRemovals derives from
 	// bal and the pre-block state, where it seeds a deleted balance. Seeding writes it before
 	// execution, and it is read-only after.
@@ -547,9 +548,8 @@ func (vm *VersionMap) StorageKeys(addr accounts.Address) []accounts.StorageKey {
 	return keys
 }
 
-// WriteChanges pre-populates the version map from a BAL (EIP-7928), routing each
-// per-path change through the typed Write primitive so the value type is enforced at
-// compile time.
+// WriteChanges seeds the version map with values carried in the block access list.
+// SeedAdoptedCode fills in adopted bytecode once a pre-block state reader is available.
 func (vm *VersionMap) WriteChanges(changes types.BlockAccessList) {
 	for i := range changes {
 		accountChanges := &changes[i]
@@ -613,18 +613,118 @@ func (vm *VersionMap) WriteChanges(changes types.BlockAccessList) {
 			seed(e.Nonce, int(nonceChange.Index)-1)
 		}
 		for _, codeChange := range accountChanges.CodeChanges {
-			// Seed the whole code trio together: a CodePath cell without its
-			// CodeHashPath/CodeSizePath siblings lets a reader see code but no code hash.
-			code := accounts.NewCode(codeChange.Bytecode)
 			v := Version{TxIndex: int(codeChange.Index) - 1}
-			vm.WriteCode(addr, v, code, true)
-			vm.WriteCodeHash(addr, v, code.Hash, true)
-			vm.WriteCodeSize(addr, v, code.Len(), true)
-			seed(e.Code, v.TxIndex)
+			hash := codeChange.CodeHash
+			if !codeChange.IsAdoption() {
+				code := accounts.NewCode(codeChange.Bytecode)
+				vm.seedCodeBytes(addr, v, e, code)
+				hash = code.Hash
+			} else {
+				if vm.adoptedCode == nil {
+					vm.adoptedCode = make(map[accounts.CodeHash]*balAdoption)
+				}
+				ref := vm.adoptedCode[hash]
+				if ref == nil {
+					vm.adoptedCode[hash] = &balAdoption{firstAdoptionIndex: codeChange.Index}
+				} else {
+					ref.firstAdoptionIndex = min(ref.firstAdoptionIndex, codeChange.Index)
+				}
+			}
+			vm.WriteCodeHash(addr, v, hash, true)
 			seed(e.CodeHash, v.TxIndex)
-			seed(e.CodeSize, v.TxIndex)
 		}
 	}
+}
+
+type balAdoption struct {
+	firstAdoptionIndex uint32
+	code               accounts.Code
+}
+
+func (vm *VersionMap) seedCodeBytes(addr accounts.Address, v Version, e *AddressEntry, code accounts.Code) {
+	vm.WriteCode(addr, v, code, true)
+	vm.WriteCodeSize(addr, v, code.Len(), true)
+	seed(e.Code, v.TxIndex)
+	seed(e.CodeSize, v.TxIndex)
+}
+
+// SeedAdoptedCode fills in bytecode and size so parallel workers can read the
+// new code before the adopting transaction executes. An adoption entry gives
+// only the hash. The bytes must come from an inline change at a lower block
+// access index than the first adoption of that hash, or from pre-block code at
+// an address listed in the BAL.
+func (vm *VersionMap) SeedAdoptedCode(base StateReader) error {
+	missing := 0
+	for _, ref := range vm.adoptedCode {
+		if ref.code.IsEmpty() {
+			missing++
+		}
+	}
+	if missing == 0 {
+		return nil
+	}
+inlineSources:
+	for i := range vm.bal {
+		account := &vm.bal[i]
+		for _, change := range account.CodeChanges {
+			if change.IsAdoption() || len(change.Bytecode) == 0 {
+				continue
+			}
+			addr := accounts.InternAddress(account.Address)
+			balIndex := int(change.Index)
+			// ReadCode can return an older write at the same address if this deposit's cell is missing.
+			code, read, ok := vm.ReadCode(addr, balIndex)
+			if !ok || read.DepIdx() != balIndex-1 {
+				return fmt.Errorf("missing inline code seed for %s at block access index %d", addr, balIndex)
+			}
+			if ref := vm.adoptedCode[code.Hash]; ref != nil && ref.code.IsEmpty() && change.Index < ref.firstAdoptionIndex {
+				ref.code = code
+				missing--
+				if missing == 0 {
+					break inlineSources
+				}
+			}
+		}
+	}
+	for i := range vm.bal {
+		if missing == 0 {
+			break
+		}
+		addr := accounts.InternAddress(vm.bal[i].Address)
+		acc, err := base.ReadAccountData(addr)
+		if err != nil {
+			return fmt.Errorf("read pre-block account %s: %w", addr, err)
+		}
+		if acc == nil || acc.IsEmptyCodeHash() {
+			continue
+		}
+		if ref := vm.adoptedCode[acc.CodeHash]; ref != nil && ref.code.IsEmpty() {
+			raw, err := base.ReadAccountCode(addr)
+			if err != nil {
+				return fmt.Errorf("read pre-block code at %s: %w", addr, err)
+			}
+			// The version map can outlive the transaction that owns the reader's bytes.
+			code := accounts.NewCode(bytes.Clone(raw))
+			if code.IsEmpty() || code.Hash != acc.CodeHash {
+				return fmt.Errorf("pre-block code does not match %s at %s", acc.CodeHash, addr)
+			}
+			ref.code = code
+			missing--
+		}
+	}
+	if missing != 0 {
+		return fmt.Errorf("%w: %d adopted code hashes have no source", types.ErrInvalidBlockAccessList, missing)
+	}
+	for i := range vm.bal {
+		account := &vm.bal[i]
+		for _, change := range account.CodeChanges {
+			if change.IsAdoption() {
+				addr := accounts.InternAddress(account.Address)
+				vm.seedCodeBytes(addr, Version{TxIndex: int(change.Index) - 1}, vm.load(addr), vm.adoptedCode[change.CodeHash].code)
+			}
+		}
+	}
+	return nil
 }
 
 func seed[T any](cells *btree.Map[int, *WriteCell[T]], txIdx int) {
@@ -1957,8 +2057,9 @@ func (vm *VersionMap) DropWrite(addr accounts.Address, path AccountPath, key acc
 	vm.Delete(addr, path, key, v.TxIndex, false)
 }
 
-// resetToSeed puts the value the access list seeds for addr's path at v.TxIndex, or the deleted balance
-// of a removal that seeding derives there, back into the cell there, and reports whether there is one.
+// resetToSeed restores the BAL value for this path and transaction index and
+// reports whether it found one. This includes balances marked deleted by
+// account removals inferred from the BAL.
 func (vm *VersionMap) resetToSeed(addr accounts.Address, path AccountPath, key accounts.StorageKey, v Version) bool {
 	ac := vm.balAccount(addr)
 	e := vm.load(addr)
@@ -1993,6 +2094,9 @@ func (vm *VersionMap) resetToSeed(addr accounts.Address, path AccountPath, key a
 			return false
 		}
 		code := accounts.NewCode(c.Bytecode)
+		if c.IsAdoption() {
+			code = vm.adoptedCode[c.CodeHash].code
+		}
 		switch path {
 		case CodePath:
 			resetCell(vm, e.Code, v, code, eqCode, &stamped)
@@ -2069,6 +2173,8 @@ func (v VersionValidity) String() string {
 		return "invalid"
 	case VersionTooEarly:
 		return "too early"
+	case VersionStale:
+		return "stale"
 	default:
 		return "unknown"
 	}
@@ -2078,6 +2184,9 @@ const (
 	VersionValid VersionValidity = iota
 	VersionInvalid
 	VersionTooEarly
+	// VersionStale is an invalid read that does not stop ValidateReadSet. Only a checkVersion that
+	// collects every stale writer returns it; an unresolved Estimate is stale only for such a callback.
+	VersionStale
 )
 
 func wipedByDestruct(path AccountPath) bool {
@@ -2132,7 +2241,7 @@ func eqAccount(a, b *accounts.Account) bool {
 // validateReadImpl is the recursive validation core. Cross-validate probes pass
 // recursive=true: a synthetic probe carries no recorded value of its own and must not
 // invalidate on a bare Done entry.
-func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path AccountPath, key accounts.StorageKey, source ReadSource, version Version,
+func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path AccountPath, key accounts.StorageKey, source ReadSource, version Version, fromRecord bool,
 	rr ReadResult,
 	checkVersion func(readVersion, writeVersion Version) VersionValidity,
 	traceInvalid bool, tracePrefix string, recursive bool,
@@ -2184,7 +2293,7 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 			// destruct cross-checks so a concurrent lower-tx create or SELFDESTRUCT invalidates it.
 			if valid == VersionValid && path == AddressPath && rr.Version().TxIndex == originIndex {
 				valid = vm.validateReadImpl(txIndex, addr, SelfDestructPath, accounts.StorageKey{}, StorageRead,
-					version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+					version, false, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
 				if valid == VersionValid {
 					if _, incRR, ok := vm.ReadIncarnation(addr, txIndex); ok && incRR.resolved() {
 						valid = VersionInvalid
@@ -2242,14 +2351,15 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 		}
 	case MVReadResultDependency:
 		valid = VersionInvalid
+		if version != rr.Version() && checkVersion(version, rr.Version()) == VersionStale {
+			valid = VersionStale
+		}
 	case MVReadResultNone:
 		switch {
-		case source == MapRead && !recursive &&
-			(path == BalancePath || path == NoncePath || path == IncarnationPath || path == CodeHashPath):
-			// A sub-field read with no dedicated cell is recorded folded onto AddressPath,
-			// so validate it against AddressPath at that version.
+		case source == MapRead && fromRecord:
+			// The field still has no cell, so the read depends on the record that served it.
 			valid = vm.validateReadImpl(txIndex, addr, AddressPath, accounts.StorageKey{}, source,
-				version, vm.ReadStatus(addr, AddressPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+				version, false, vm.ReadStatus(addr, AddressPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
 		case source != StorageRead:
 			valid = VersionInvalid
 		default:
@@ -2261,16 +2371,16 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 				// at base and after, so the base read is not stale — invalidating it livelocked).
 				if path != AddressPath {
 					if valid = vm.validateReadImpl(txIndex, addr, AddressPath, accounts.StorageKey{}, source,
-						version, vm.ReadStatus(addr, AddressPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true); valid == VersionValid {
+						version, false, vm.ReadStatus(addr, AddressPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true); valid == VersionValid {
 						valid = vm.validateReadImpl(txIndex, addr, SelfDestructPath, accounts.StorageKey{}, source,
-							version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+							version, false, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
 					} else {
 						vm.validateReadImpl(txIndex, addr, SelfDestructPath, accounts.StorageKey{}, source,
-							version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+							version, false, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
 					}
 				} else {
 					valid = vm.validateReadImpl(txIndex, addr, SelfDestructPath, accounts.StorageKey{}, source,
-						version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+						version, false, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
 
 					// A prior tx re-creating this account makes a nil AddressPath read stale;
 					// IncarnationPath is the specific signal (written only by CreateAccount and
@@ -2382,8 +2492,13 @@ func (vm *VersionMap) validateAccountAtSeed(addr accounts.Address, tr VersionedR
 // read-set in parallel, before the exec loop commits.
 func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(readVersion, writeVersion Version) VersionValidity, traceInvalid bool, tracePrefix string) (valid VersionValidity) {
 	valid = VersionValid
-	// ok latches valid and stops the scan on the first invalid result.
-	ok := func(v VersionValidity) bool { valid = v; return v == VersionValid }
+	// ok keeps the last non-valid result and stops the scan unless that result is only stale.
+	ok := func(v VersionValidity) bool {
+		if v != VersionValid {
+			valid = v
+		}
+		return v == VersionValid || v == VersionStale
+	}
 	// validatePath validates any non-storage path on the plain ReadStatus result:
 	// validation never compares the recorded value, so version + status is the
 	// authoritative basis for every path except storage, which needs the wipe-aware
@@ -2392,7 +2507,7 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 		if (hdr.Version.TxIndex == originIndex || hdr.Source == StorageRead && hdr.Version == UnknownVersion) && vm.hasNoCells(addr, path) {
 			return VersionValid
 		}
-		return vm.validateReadImpl(txIdx, addr, path, accounts.NilKey, hdr.Source, hdr.Version,
+		return vm.validateReadImpl(txIdx, addr, path, accounts.NilKey, hdr.Source, hdr.Version, hdr.fromRecord,
 			vm.ReadStatus(addr, path, accounts.NilKey, txIdx), checkVersion, traceInvalid, tracePrefix, false)
 	}
 
@@ -2439,7 +2554,7 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 			if wipe == wipeCreate && rr.resolved() && tr.Version.TxIndex == originIndex && tr.Val.IsZero() {
 				continue
 			}
-			if !ok(vm.validateReadImpl(txIdx, a, StoragePath, k, tr.Source, tr.Version, rr, checkVersion, traceInvalid, tracePrefix, false)) {
+			if !ok(vm.validateReadImpl(txIdx, a, StoragePath, k, tr.Source, tr.Version, false, rr, checkVersion, traceInvalid, tracePrefix, false)) {
 				return
 			}
 		}
@@ -2590,6 +2705,11 @@ type Version struct {
 }
 
 var UnknownVersion = Version{TxIndex: UnknownDep, Incarnation: -1}
+
+// BlockStartTxNum is the global transaction number of this block's initialization task (index -1).
+func (v Version) BlockStartTxNum() uint64 {
+	return v.TxNum - uint64(v.TxIndex+1)
+}
 
 func (v Version) blockAccessIndex() uint32 {
 	return uint32(v.TxIndex + 1)

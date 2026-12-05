@@ -27,7 +27,9 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"time"
 
+	"github.com/dlclark/regexp2/v2"
 	"github.com/dop251/goja"
 	"github.com/holiman/uint256"
 
@@ -53,11 +55,19 @@ func init() {
 		panic(err)
 	}
 	tracers.RegisterLookup(true, newJsTracer)
+	// goja runs some patterns on regexp2, whose matches ignore Interrupt and by default never time out.
+	// A pattern takes the timeout when it is compiled, so the timeout is set first.
+	regexp2.DefaultMatchTimeout = regexpMatchTimeout
+	bigIntProgram = goja.MustCompile("bigInt", bigIntegerJS, false)
 }
 
-// bigIntProgram is compiled once and the exported function mostly invoked to convert
-// hex strings into big ints.
-var bigIntProgram = goja.MustCompile("bigInt", bigIntegerJS, false)
+// regexpMatchTimeout bounds, to about one second, how long a trace can run past its deadline inside one
+// regexp2 match: regexp2 has no per-match cancel, adds its clock period to the deadline and checks it
+// from time to time, so it cannot use the deadline of each trace.
+const regexpMatchTimeout = time.Second
+
+// bigIntProgram converts hex strings into big ints. Only init compiles it, after it sets the regexp2 timeout.
+var bigIntProgram *goja.Program
 
 // maxCallStackSize leaves room for a tracer that walks the call tree through a native callback
 // such as Array.map, which uses two frames per EVM call frame (up to 1024 when the 63/64 gas rule
@@ -66,7 +76,10 @@ var bigIntProgram = goja.MustCompile("bigInt", bigIntegerJS, false)
 // such a tracer run for seconds.
 const maxCallStackSize = 4096
 
-var errStackOverflow = fmt.Errorf("tracer exceeded the maximum call stack size of %d", maxCallStackSize)
+var (
+	errStackOverflow = fmt.Errorf("tracer exceeded the maximum call stack size of %d", maxCallStackSize)
+	errInvalidThrow  = errors.New("the tracer threw a value that cannot be printed")
+)
 
 type (
 	toBigFn   = func(vm *goja.Runtime, val string) (goja.Value, error)
@@ -121,11 +134,12 @@ type jsTracer struct {
 	obj               *goja.Object          // Trace object
 
 	// Methods exposed by tracer
-	result goja.Callable
-	fault  goja.Callable
-	step   goja.Callable
-	enter  goja.Callable
-	exit   goja.Callable
+	result      goja.Callable
+	fault       goja.Callable
+	step        goja.Callable
+	enter       goja.Callable
+	exit        goja.Callable
+	accountRead goja.Callable
 
 	// Underlying structs being passed into JS
 	log         *steplog
@@ -143,23 +157,26 @@ type jsTracer struct {
 // the name of a built-in JS tracer or a Javascript snippet which
 // evaluates to an expression returning an object with certain methods.
 // The methods `result` and `fault` are required to be present.
-// The methods `step`, `enter`, and `exit` are optional, but note that
+// The methods `step`, `enter`, `exit`, and `accountRead` are optional, but note that
 // `enter` and `exit` always go together.
+// accountRead(addr, db, ctx) receives a byte-buffer address before a precompile
+// reads that account, after the account access gas is paid. ctx contains the
+// transaction context available so far; completion fields such as gasUsed are not set yet.
 func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer *tracers.Tracer, err error) {
 	if c, ok := assetTracers[code]; ok {
 		code = c
 	}
 	vm := goja.New()
 	vm.SetMaxCallStackSize(maxCallStackSize)
+	if ctx != nil && ctx.Ctx != nil {
+		defer context.AfterFunc(ctx.Ctx, func() { vm.Interrupt("execution timeout") })()
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			tracer, err = nil, uncatchableError(r)
 		}
-		err = describeStackOverflow(err)
+		err = plainError(vm, err)
 	}()
-	if ctx != nil && ctx.Ctx != nil {
-		defer context.AfterFunc(ctx.Ctx, func() { vm.Interrupt("execution timeout") })()
-	}
 	// By default field names are exported to JS as is, i.e. capitalized.
 	vm.SetFieldNameMapper(goja.UncapFieldNameMapper())
 	t := &jsTracer{
@@ -189,43 +206,56 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 	// ToObject on null/undefined and a getter that throws both panic;
 	// vm.Try returns either as an error.
 	var obj *goja.Object
-	var resultV, faultV, stepV, enterV, exitV, setupV goja.Value
-	if ex := vm.Try(func() {
-		obj = ret.ToObject(vm)
-		resultV = obj.Get("result")
-		faultV = obj.Get("fault")
-		stepV = obj.Get("step")
-		enterV = obj.Get("enter")
-		exitV = obj.Get("exit")
-		setupV = obj.Get("setup")
-	}); ex != nil {
+	if ex := vm.Try(func() { obj = ret.ToObject(vm) }); ex != nil {
 		return nil, ex
 	}
-	result, ok := goja.AssertFunction(resultV)
-	if !ok {
+	method := func(name string) (fn goja.Callable, ok bool, err error) {
+		// vm.Try does not catch stack overflow or interrupt; they panic through it.
+		defer func() {
+			if r := recover(); r != nil {
+				fn, ok, err = nil, false, fmt.Errorf("trace object property %s: %w", name, plainError(vm, uncatchableError(r)))
+			}
+		}()
+		if ex := vm.Try(func() { fn, ok = goja.AssertFunction(obj.Get(name)) }); ex != nil {
+			return nil, false, fmt.Errorf("trace object property %s: %w", name, plainError(vm, ex))
+		}
+		return fn, ok, nil
+	}
+	t.obj = obj
+	var ok bool
+	if t.result, ok, err = method("result"); err != nil {
+		return nil, err
+	} else if !ok {
 		return nil, errors.New("trace object must expose a function result()")
 	}
-	fault, ok := goja.AssertFunction(faultV)
-	if !ok {
+	if t.fault, ok, err = method("fault"); err != nil {
+		return nil, err
+	} else if !ok {
 		return nil, errors.New("trace object must expose a function fault()")
 	}
-	step, ok := goja.AssertFunction(stepV)
-	t.traceStep = ok
-	enter, hasEnter := goja.AssertFunction(enterV)
-	exit, hasExit := goja.AssertFunction(exitV)
-	if hasEnter != hasExit {
+	if t.step, t.traceStep, err = method("step"); err != nil {
+		return nil, err
+	}
+	if t.enter, t.traceFrame, err = method("enter"); err != nil {
+		return nil, err
+	}
+	var hasExit bool
+	if t.exit, hasExit, err = method("exit"); err != nil {
+		return nil, err
+	}
+	if t.traceFrame != hasExit {
 		return nil, errors.New("trace object must expose either both or none of enter() and exit()")
 	}
-	t.traceFrame = hasEnter
-	t.obj = obj
-	t.step = step
-	t.enter = enter
-	t.exit = exit
-	t.result = result
-	t.fault = fault
+	if t.accountRead, _, err = method("accountRead"); err != nil {
+		return nil, err
+	}
 
 	// Pass in config
-	if setup, ok := goja.AssertFunction(setupV); ok {
+	setup, hasSetup, err := method("setup")
+	if err != nil {
+		return nil, err
+	}
+	if hasSetup {
 		cfgStr := "{}"
 		if cfg != nil {
 			cfgStr = string(cfg)
@@ -247,16 +277,20 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 	t.frameValue = t.frame.setupObject()
 	t.frameResultValue = t.frameResult.setupObject()
 	t.logValue = t.log.setupObject()
+	hooks := &tracing.Hooks{
+		OnTxStart:           t.OnTxStart,
+		OnSystemCallStartV2: t.OnSystemCallStartV2,
+		OnTxEndV2:           t.OnTxEndV2,
+		OnEnterV2:           t.OnEnterV2,
+		OnExitV2:            t.OnExitV2,
+		OnOpcodeV2:          t.OnOpcodeV2,
+		OnFaultV2:           t.OnFaultV2,
+	}
+	if t.accountRead != nil {
+		hooks.OnAccountRead = t.OnAccountRead
+	}
 	return &tracers.Tracer{
-		Hooks: &tracing.Hooks{
-			OnTxStart:           t.OnTxStart,
-			OnSystemCallStartV2: t.OnSystemCallStartV2,
-			OnTxEndV2:           t.OnTxEndV2,
-			OnEnterV2:           t.OnEnterV2,
-			OnExitV2:            t.OnExitV2,
-			OnOpcodeV2:          t.OnOpcodeV2,
-			OnFaultV2:           t.OnFaultV2,
-		},
+		Hooks:     hooks,
 		GetResult: t.GetResult,
 		Stop:      t.Stop,
 	}, nil
@@ -275,7 +309,7 @@ func (t *jsTracer) OnSystemCallStartV2(env *tracing.VMContext) {
 func (t *jsTracer) onExecutionStart(env *tracing.VMContext, gasLimit uint64) {
 	t.env = env
 
-	db := &dbObj{ibs: env.IntraBlockState, vm: t.vm, toBig: t.toBig, toBuf: t.toBuf, fromBuf: t.fromBuf}
+	db := &dbObj{ibs: env.TransactionState, vm: t.vm, toBig: t.toBig, toBuf: t.toBuf, fromBuf: t.fromBuf}
 	t.dbValue = db.setupObject()
 	t.activePrecompiles = vm.ActivePrecompiles(env.Rules)
 	t.ctx["block"] = t.vm.ToValue(t.env.BlockNumber)
@@ -330,6 +364,10 @@ func (t *jsTracer) onStart(from accounts.Address, to accounts.Address, create bo
 	t.ctx["from"] = t.vm.ToValue(fromValue[:])
 	toValue := to.Value()
 	t.ctx["to"] = t.vm.ToValue(toValue[:])
+	// goja turns a nil slice into null, which the buffer helpers reject; an empty call has an empty buffer.
+	if input == nil {
+		input = []byte{}
+	}
 	t.ctx["input"] = t.vm.ToValue(input)
 	if gas.State != 0 {
 		t.ctx["stateGas"] = t.vm.ToValue(gas.State)
@@ -359,11 +397,26 @@ func (t *jsTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.Md
 	log.pc = pc
 	log.gas = gas
 	log.cost = cost
-	log.refund = t.env.IntraBlockState.GetRefund()
+	log.refund = t.env.TransactionState.GetRefund()
 	log.depth = depth
 	log.err = err
 	if _, err := t.step(t.obj, t.logValue, t.dbValue); err != nil {
 		t.onError("step", err)
+	}
+}
+
+func (t *jsTracer) OnAccountRead(addr accounts.Address) {
+	if t.err != nil {
+		return
+	}
+	address := addr.Value()
+	value, err := t.toBuf(t.vm, address[:])
+	if err != nil {
+		t.onError("accountRead", err)
+		return
+	}
+	if _, err := t.accountRead(t.obj, value, t.dbValue, t.vm.ToValue(t.ctx)); err != nil {
+		t.onError("accountRead", err)
 	}
 }
 
@@ -382,7 +435,7 @@ func (t *jsTracer) OnFaultV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdG
 
 // onEnd is called after the call finishes to finalize the tracing.
 func (t *jsTracer) onEnd(output []byte, err error) {
-	t.ctx["output"] = t.vm.ToValue(bytes.Clone(output))
+	t.ctx["output"] = t.vm.ToValue(append([]byte{}, output...))
 	if err != nil {
 		t.ctx["error"] = t.vm.ToValue(err.Error())
 	}
@@ -446,22 +499,43 @@ func (t *jsTracer) GetResult() (json.RawMessage, error) {
 	ctx := t.vm.ToValue(t.ctx)
 	res, err := t.result(t.obj, ctx, t.dbValue)
 	if err != nil {
-		return nil, wrapError("result", err)
+		return nil, wrapError(t.vm, "result", err)
 	}
-	encoded, err := marshalResult(res)
+	var encoded []byte
+	// json.Marshal may call errors.Is on a toJSON error, which runs JavaScript.
+	if ex := t.vm.Try(func() { encoded, err = marshalResult(t.vm, res) }); ex != nil {
+		err = ex
+	}
+	if err != nil {
+		return nil, plainError(t.vm, err)
+	}
+	return json.RawMessage(encoded), plainError(t.vm, t.err)
+}
+
+func marshalResult(vm *goja.Runtime, res goja.Value) (encoded []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			encoded, err = nil, wrapError(vm, "result", uncatchableError(r))
+		}
+	}()
+	if !goja.IsString(res) && !goja.IsBigInt(res) {
+		return json.Marshal(res)
+	}
+	// A string or BigInt is stringified as the "" property of an object without a prototype, as
+	// JSON.stringify does: a string keeps its UTF-16 code units and runs no toJSON hook, and a BigInt
+	// hook gets the key "". json.Marshal does not encode a long concatenated string as a string.
+	holder := vm.CreateObject(nil)
+	if err := holder.Set("", res); err != nil {
+		return nil, err
+	}
+	encoded, err = json.Marshal(holder)
 	if err != nil {
 		return nil, err
 	}
-	return json.RawMessage(encoded), t.err
-}
-
-func marshalResult(res goja.Value) (encoded []byte, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			encoded, err = nil, wrapError("result", uncatchableError(r))
-		}
-	}()
-	return json.Marshal(res)
+	if string(encoded) == "{}" { // a toJSON hook returned undefined, a Symbol or a function
+		return json.Marshal(goja.Undefined())
+	}
+	return encoded[len(`{"":`) : len(encoded)-1], nil
 }
 
 // Stop terminates execution of the tracer at the first opportune moment.
@@ -473,11 +547,32 @@ func (t *jsTracer) Stop(err error) {
 // and returns an error. It in turn pings the EVM to cancel its
 // execution.
 func (t *jsTracer) onError(context string, err error) {
-	t.err = wrapError(context, err)
+	t.err = wrapError(t.vm, context, err)
 }
 
-func wrapError(context string, err error) error {
-	return fmt.Errorf("%w    in server-side tracer function '%v'", describeStackOverflow(err), context)
+func wrapError(vm *goja.Runtime, context string, err error) error {
+	return fmt.Errorf("%w    in server-side tracer function '%v'", plainError(vm, err), context)
+}
+
+func plainError(vm *goja.Runtime, err error) (plain error) {
+	exception, ok := errors.AsType[*goja.Exception](err)
+	if !ok {
+		return describeStackOverflow(err)
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			plain = uncatchableError(r)
+			if _, ok := errors.AsType[*goja.Exception](plain); ok {
+				plain = errInvalidThrow
+			}
+			plain = describeStackOverflow(plain)
+		}
+	}()
+	var msg string
+	if ex := vm.Try(func() { msg = exception.Error() }); ex != nil {
+		return errInvalidThrow
+	}
+	return errors.New(msg)
 }
 
 // uncatchableError returns the goja error that vm.Try does not catch and that reaches Go as a panic,
@@ -614,7 +709,6 @@ func (t *jsTracer) setBuiltinFunctions() {
 // suitable for JS consumption.
 func (t *jsTracer) setTypeConverters() error {
 	// Inject bigint logic.
-	// TODO: To be replaced after goja adds support for native JS bigint.
 	toBigCode, err := t.vm.RunProgram(bigIntProgram)
 	if err != nil {
 		return err
@@ -779,7 +873,7 @@ func (s *stackObj) setupObject() *goja.Object {
 }
 
 type dbObj struct {
-	ibs     tracing.IntraBlockState
+	ibs     tracing.TransactionState
 	vm      *goja.Runtime
 	toBig   toBigFn
 	toBuf   toBufFn

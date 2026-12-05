@@ -122,7 +122,9 @@ type WorkerContext struct {
 	chain      rules.ChainReader
 
 	evm *vm.EVM
-	ibs *state.IntraBlockState
+	// ibsRead holds the last run's per-tx read metrics, captured before the pooled
+	// per-run state is released so RunTxTask's deferred metrics can still read them.
+	ibsRead ibsReadCounters
 
 	dirs datadir.Dirs
 
@@ -133,6 +135,26 @@ type WorkerContext struct {
 	// a non-blocking TrySend hands them off; Close flushes the rest.
 	collectorAcc *kvmetrics.DomainMetrics
 	codeBuf      []byte
+}
+
+// ibsReadCounters snapshots a per-run state's read metrics at the end of a run, before
+// the pooled state is released.
+type ibsReadCounters struct {
+	readDuration, accountDuration, storageDuration, codeDuration time.Duration
+	readCount, accountCount, storageCount, codeCount             int64
+}
+
+func readCountersOf(ibs *state.TransactionState) ibsReadCounters {
+	return ibsReadCounters{
+		readDuration:    ibs.ReadDuration(),
+		accountDuration: ibs.AccountReadDuration(),
+		storageDuration: ibs.StorageReadDuration(),
+		codeDuration:    ibs.CodeReadDuration(),
+		readCount:       ibs.ReadCount(),
+		accountCount:    ibs.AccountReadCount(),
+		storageCount:    ibs.StorageReadCount(),
+		codeCount:       ibs.CodeReadCount(),
+	}
 }
 
 // installWorkerGetHash points the EVM's BLOCKHASH lookup at the worker's own
@@ -156,7 +178,6 @@ func NewWorkerContext(ctx context.Context, background bool, metrics *WorkerMetri
 		chainDb: chainDb,
 
 		logger: logger,
-		ctx:    ctx,
 
 		background:  background,
 		blockReader: blockReader,
@@ -172,9 +193,38 @@ func NewWorkerContext(ctx context.Context, background bool, metrics *WorkerMetri
 		readMetrics:  kvmetrics.NewDomainMetrics(),
 		collectorAcc: kvmetrics.NewDomainMetrics(),
 	}
-	w.ibs = state.New(w.stateReader)
-	w.stopCancel = context.AfterFunc(ctx, w.evm.Cancel)
+	w.watchCtx(ctx)
 	return w
+}
+
+func (rw *WorkerContext) watchCtx(ctx context.Context) {
+	rw.ctx = ctx
+	// Bound to this run's EVM: Park replaces it, so a late cancel cannot reach the next run.
+	rw.stopCancel = context.AfterFunc(ctx, rw.evm.Cancel)
+}
+
+// Rebind prepares a parked worker for an executor run under ctx.
+func (rw *WorkerContext) Rebind(ctx context.Context, metrics *WorkerMetrics) {
+	rw.lock.Lock()
+	defer rw.lock.Unlock()
+	rw.metrics = metrics
+	rw.watchCtx(ctx)
+}
+
+// Park drops what an executor run bound to the worker.
+func (rw *WorkerContext) Park() {
+	rw.lock.Lock()
+	defer rw.lock.Unlock()
+	if rw.stopCancel != nil {
+		rw.stopCancel()
+		rw.stopCancel = nil
+	}
+	_ = rw.bindTx(nil)
+	rw.flushCollector()
+	// A new worker's EVM: no tracer, contexts or call-output buffers of the run.
+	rw.evm = vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, rw.chainConfig, vm.Config{})
+	rw.rs, rw.stateReader, rw.historyMode, rw.prevBlockReg, rw.chain = nil, nil, false, nil, nil
+	rw.ctx, rw.metrics = nil, nil
 }
 
 func (rw *WorkerContext) ResetState(rs *state.StateV3Buffered, chainTx kv.TemporalTx, stateReader state.StateReader) error {
@@ -199,9 +249,15 @@ func (rw *WorkerContext) ResetState(rs *state.StateV3Buffered, chainTx kv.Tempor
 func (rw *WorkerContext) Close() {
 	rw.lock.Lock()
 	defer rw.lock.Unlock()
-	rw.stopCancel()
-	rw.ibs.Close()
+	if rw.stopCancel != nil {
+		rw.stopCancel()
+		rw.stopCancel = nil
+	}
 	_ = rw.bindTx(nil)
+	rw.flushCollector()
+}
+
+func (rw *WorkerContext) flushCollector() {
 	if dbg.KVReadLevelledMetrics && rw.rs != nil {
 		if c := rw.rs.Domains().Collector(); c != nil {
 			c.Send(kvmetrics.SourceExec, rw.collectorAcc)
@@ -275,15 +331,15 @@ func (rw *WorkerContext) RunTxTask(txTask Task) (result *TxResult) {
 		start := time.Now()
 		defer func() {
 			rw.metrics.Duration.Add(time.Since(start))
-			if readDuration := rw.ibs.ReadDuration(); readDuration > 0 {
-				rw.metrics.ReadDuration.Add(rw.ibs.ReadDuration())
-				rw.metrics.ReadCount.Add(rw.ibs.ReadCount())
-				rw.metrics.AccountReadDuration.Add(rw.ibs.AccountReadDuration())
-				rw.metrics.AccountReadCount.Add(rw.ibs.AccountReadCount())
-				rw.metrics.StorageReadDuration.Add(rw.ibs.StorageReadDuration())
-				rw.metrics.StorageReadCount.Add(rw.ibs.StorageReadCount())
-				rw.metrics.CodeReadDuration.Add(rw.ibs.CodeReadDuration())
-				rw.metrics.CodeReadCount.Add(rw.ibs.CodeReadCount())
+			if rw.ibsRead.readDuration > 0 {
+				rw.metrics.ReadDuration.Add(rw.ibsRead.readDuration)
+				rw.metrics.ReadCount.Add(rw.ibsRead.readCount)
+				rw.metrics.AccountReadDuration.Add(rw.ibsRead.accountDuration)
+				rw.metrics.AccountReadCount.Add(rw.ibsRead.accountCount)
+				rw.metrics.StorageReadDuration.Add(rw.ibsRead.storageDuration)
+				rw.metrics.StorageReadCount.Add(rw.ibsRead.storageCount)
+				rw.metrics.CodeReadDuration.Add(rw.ibsRead.codeDuration)
+				rw.metrics.CodeReadCount.Add(rw.ibsRead.codeCount)
 			}
 			if result != nil {
 				// EIP-8037: per-tx max(regular, state) overestimates vs the true block gas
@@ -334,12 +390,6 @@ func (rw *WorkerContext) SetReader(reader state.StateReader) {
 	case historic:
 		typedReader.SetTx(rw.chainTx)
 	}
-	rw.ibs.Close()
-	if rw.prevBlockReg != nil {
-		rw.ibs = state.New(state.NewPrevBlockReader(rw.stateReader, rw.prevBlockReg))
-	} else {
-		rw.ibs = state.New(rw.stateReader)
-	}
 
 	switch reader.(type) {
 	case *state.HistoryReaderV3:
@@ -358,8 +408,16 @@ func (rw *WorkerContext) EnablePrevBlockReads(reg *state.PrevBlockList) {
 	rw.lock.Lock()
 	defer rw.lock.Unlock()
 	rw.prevBlockReg = reg
-	rw.ibs.Close()
-	rw.ibs = state.New(state.NewPrevBlockReader(rw.stateReader, reg))
+}
+
+// newRunState builds the committed-base reader for this worker and acquires a pooled
+// per-run state over it, bound to the task's block store; release with state.ReleaseExec.
+func (rw *WorkerContext) newRunState(txTask Task) *state.TransactionState {
+	reader := rw.stateReader
+	if rw.prevBlockReg != nil {
+		reader = state.NewPrevBlockReader(rw.stateReader, rw.prevBlockReg)
+	}
+	return state.AcquireExec(reader, txTask.BlockState(), txTask.Version().BlockNum, txTask.Version().TxIndex)
 }
 
 func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
@@ -392,7 +450,16 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
 
 	rw.resetTxNum(txTask.Version().TxNum)
 
-	if err := txTask.Reset(rw.evm, rw.ibs, callTracer); err != nil {
+	// The per-run state is pooled and released after the run. result.TxIn escapes its
+	// read set, so the release hands those maps over (Reset rebinds fresh) rather than
+	// reusing them; the read metrics are captured before the release clears them.
+	ibs := rw.newRunState(txTask)
+	defer func() {
+		rw.ibsRead = readCountersOf(ibs)
+		state.ReleaseExec(ibs)
+	}()
+
+	if err := txTask.Reset(rw.evm, ibs, callTracer); err != nil {
 		return &TxResult{
 			Task: txTask,
 			Err:  err,
@@ -408,7 +475,7 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
 		rw.installWorkerGetHash(txTask)
 	}
 
-	result := txTask.Execute(rw.evm, rw.engine, rw.genesis, rw.ibs, rw.chainConfig, rw.chain, rw.dirs, true)
+	result := txTask.Execute(rw.evm, rw.engine, rw.genesis, ibs, rw.chainConfig, rw.chain, rw.dirs, true)
 	// The EVM can return a nil error after cancellation; reject that result.
 	if err := rw.ctx.Err(); err != nil {
 		return &TxResult{Task: txTask, Err: err, Operational: true}
@@ -424,49 +491,4 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask Task) *TxResult {
 	}
 
 	return result
-}
-
-func NewWorkersPool(ctx context.Context, background bool, chainDb kv.TemporalRoDB,
-	rs *state.StateV3Buffered, stateReader state.StateReader, blockReader dbservices.FullBlockReader, chainConfig *chain.Config, genesis *types.Genesis,
-	engine rules.Engine, workerCount int, metrics *WorkerMetrics, dirs datadir.Dirs, logger log.Logger,
-) (reconWorkers []*WorkerContext, applyWorker *WorkerContext, clear func(), err error) {
-	reconWorkers = make([]*WorkerContext, workerCount)
-
-	// Worker contexts are driven per-task by the dispatcher (goroutine-per-task,
-	// joined via pe.runWG on shutdown), so the pool owns no goroutines of its own.
-	gctx := ctx
-
-	// Assigned before the fallible ResetState loop so every early return hands
-	// back a callable closure — the teardown path invokes it unconditionally.
-	var clearDone bool
-	clear = func() {
-		if clearDone {
-			return
-		}
-		clearDone = true
-		for _, w := range reconWorkers {
-			if w != nil {
-				w.Close()
-			}
-		}
-	}
-
-	for i := range workerCount {
-		reconWorkers[i] = NewWorkerContext(gctx, background, metrics, chainDb, blockReader, chainConfig, genesis, engine, dirs, logger)
-
-		if rs != nil {
-			reader := stateReader
-
-			if reader == nil {
-				reader = state.NewReaderV3(rs.Domains().AsGetterMetered(nil, reconWorkers[i].readMetrics))
-			}
-
-			if err = reconWorkers[i].ResetState(rs, nil, reader); err != nil {
-				return
-			}
-		}
-	}
-	applyWorker = NewWorkerContext(ctx, false, nil, chainDb, blockReader, chainConfig, genesis, engine, dirs, logger)
-
-	return reconWorkers, applyWorker, clear, err
 }

@@ -43,7 +43,7 @@ var BuilderExitRequestCode = common.FromHex(
 )
 
 // https://eips.ethereum.org/EIPS/eip-8282
-func DequeueBuilderDepositRequests(syscall rules.SystemCall, state *state.IntraBlockState, builderDepositAddress accounts.Address) (*types.FlatRequest, error) {
+func DequeueBuilderDepositRequests(syscall rules.SystemCall, state *state.TransactionState, builderDepositAddress accounts.Address) (*types.FlatRequest, error) {
 	codeSize, err := state.GetCodeSize(builderDepositAddress)
 	if err != nil {
 		return nil, err
@@ -64,7 +64,7 @@ func DequeueBuilderDepositRequests(syscall rules.SystemCall, state *state.IntraB
 }
 
 // https://eips.ethereum.org/EIPS/eip-8282
-func DequeueBuilderExitRequests(syscall rules.SystemCall, state *state.IntraBlockState, builderExitAddress accounts.Address) (*types.FlatRequest, error) {
+func DequeueBuilderExitRequests(syscall rules.SystemCall, state *state.TransactionState, builderExitAddress accounts.Address) (*types.FlatRequest, error) {
 	codeSize, err := state.GetCodeSize(builderExitAddress)
 	if err != nil {
 		return nil, err

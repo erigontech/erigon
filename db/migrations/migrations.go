@@ -173,6 +173,13 @@ func (m *Migrator) PendingMigrations(tx kv.Tx) ([]Migration, error) {
 }
 
 func (m *Migrator) VerifyVersion(db kv.RwDB, chaindata string) error {
+	removeTarget := "<chaindata>"
+	if chaindata != "" {
+		removeTarget = dir.ShellQuote(chaindata)
+	}
+	if kv.HasLegacyDomainVals(db) {
+		return fmt.Errorf("%s has an older DB schema, try `rm -rf %s` to rebuild it from snapshots", chaindata, removeTarget)
+	}
 	if err := db.View(context.Background(), func(tx kv.Tx) error {
 		major, minor, _, ok, err := rawdb.ReadDBSchemaVersion(tx)
 		if err != nil {
@@ -185,8 +192,8 @@ func (m *Migrator) VerifyVersion(db kv.RwDB, chaindata string) error {
 					chaindata, major, minor, kv.DBSchemaVersion.Major, kv.DBSchemaVersion.Minor, chaindata)
 			case major < kv.DBSchemaVersion.Major:
 				return fmt.Errorf(
-					"cannot switch major DB version, db: %d, erigon: %d, try \"rm -rf %s\" if you are sure that you are running right version of erigon on right datadir",
-					major, kv.DBSchemaVersion.Major, chaindata,
+					"cannot switch major DB version, db: %d, erigon: %d, try `rm -rf %s` if you are sure that you are running right version of erigon on right datadir",
+					major, kv.DBSchemaVersion.Major, removeTarget,
 				)
 			}
 		}

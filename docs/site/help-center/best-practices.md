@@ -77,7 +77,7 @@ vmtouch -vldt /your/datadir/snapshots/domain
 export ERIGON_SNAPSHOT_MADV_RND=false
 ```
 
-**Reduce database fragmentation** — set a larger page size at first sync (cannot be changed afterwards):
+**Reduce database fragmentation** — set a larger page size at first sync (to change it afterwards, use `erigon db compact --db.pagesize`):
 
 ```bash
 --db.pagesize=64kb

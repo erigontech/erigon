@@ -18,6 +18,17 @@ const (
 	psRecheck
 )
 
+const (
+	rerunAbort       = iota // the run recorded a read dependency
+	rerunInvalid            // the apply loop rejected a sent result
+	rerunPoolInvalid        // the worker's own validation failed
+	rerunError              // a speculative run failed
+	rerunSender             // a deferred-charge run failed or touched its sender
+	rerunCauses
+)
+
+var rerunReasons = [rerunCauses]string{"abort", "invalid", "pool_invalid", "error", "sender"}
+
 type poolTask struct {
 	be         *blockExecutor
 	tv         *taskVersion
@@ -26,10 +37,11 @@ type poolTask struct {
 	result     *exec.TxResult
 	reruns     int
 
-	mu      sync.Mutex
-	parked  bool
-	pending bool
-	fin     bool
+	mu            sync.Mutex
+	parked        bool
+	pending       bool
+	pendingTarget int
+	fin           bool
 }
 
 type poolWorker struct {
@@ -176,10 +188,9 @@ func (pt *poolTask) waitThen(t, next int) bool {
 const poolNamedReruns = 3
 
 func (pt *poolTask) rerunAfter(named int) bool {
-	pt.reruns++
-	if pt.reruns <= poolNamedReruns {
+	if t, ok := pt.rerunTarget(named); ok {
 		pt.next = psReexec
-		return !pt.be.requeueAt(pt.tv.index, named, pt, pt.be.wakeValidated)
+		return !pt.be.requeueAt(pt.tv.index, t, pt, pt.be.wakeValidated)
 	}
 	return pt.waitThen(pt.tv.index-1, psReexec)
 }
@@ -187,8 +198,17 @@ func (pt *poolTask) rerunAfter(named int) bool {
 // rerunAfterPredecessor re-runs the task once its predecessor commits: the predecessor's deferred sender charge
 // (pre-Amsterdam) lands only at commit, so waking on its validation could repeat the same failure.
 func (pt *poolTask) rerunAfterPredecessor() bool {
-	pt.reruns++
-	return pt.waitThen(pt.tv.index-1, psReexec)
+	t, _ := pt.rerunTarget(pt.tv.index - 1)
+	return pt.waitThen(t, psReexec)
+}
+
+// rerunStale re-runs a task whose read set failed validation: after its blocker validates, or after
+// tx-1 commits when the scan stopped at a check that names no writer.
+func (pt *poolTask) rerunStale(blocker int, scanned bool) bool {
+	if !scanned {
+		return pt.rerunAfterPredecessor()
+	}
+	return pt.rerunAfter(blocker)
 }
 
 func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
@@ -207,9 +227,10 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 			}
 			pt.next = psRun
 		case psRecheck:
-			valid, _, blocker := be.selfLoopEvaluate(tv, pt.result)
+			valid, _, blocker, scanned := be.selfLoopEvaluate(tv, pt.result)
 			if !valid {
-				if !pt.rerunAfter(blocker) {
+				p.pe.reruns[rerunPoolInvalid].Add(1)
+				if !pt.rerunStale(blocker, scanned) {
 					return
 				}
 				continue
@@ -254,10 +275,12 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	// A run that recorded a read dependency is void whatever it returned (a cancelled frame tx returns an error).
 	// A recorded dependency always names a lower tx.
 	if result.Dep >= 0 && result.Dep < tv.version.TxIndex && !result.Operational {
+		p.pe.reruns[rerunAbort].Add(1)
 		return pt.rerunAfter(be.taskIndexOf(result.Dep))
 	}
 	if txTask, ok := tv.Task.(*exec.TxTask); ok && txTask.ChargesSenderAtValidation(int(tv.version.Incarnation)) &&
 		(result.Err != nil || touchedSenderAccount(txTask, result)) {
+		p.pe.reruns[rerunSender].Add(1)
 		return pt.rerunAfterPredecessor()
 	}
 	if result.Err != nil {
@@ -265,24 +288,34 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 			pt.send(p, result)
 			return false
 		}
+		p.pe.reruns[rerunError].Add(1)
 		return pt.rerunAfterPredecessor()
 	}
 	be.selfLoopFlush(tv.version, result, pt.prevWrites)
 	pt.prevWrites = result.TxOut
 
-	valid, target, blocker := be.selfLoopEvaluate(tv, result)
+	valid, target, blocker, scanned := be.selfLoopEvaluate(tv, result)
 	if !valid {
-		return pt.rerunAfter(blocker)
+		p.pe.reruns[rerunPoolInvalid].Add(1)
+		return pt.rerunStale(blocker, scanned)
 	}
 	return pt.settle(p, result, target)
 }
 
 func (pt *poolTask) settle(p *taskPool, result *exec.TxResult, target int) bool {
 	pt.result = result
-	if !pt.be.versionMap.HasBAL {
+	if !pt.be.blockState.HasBAL {
 		return pt.waitThen(target, psRecheck)
 	}
 	return pt.publish(p)
+}
+
+func (pt *poolTask) rerunTarget(t int) (int, bool) {
+	pt.reruns++
+	if pt.reruns > poolNamedReruns {
+		return pt.tv.index - 1, false
+	}
+	return t, true
 }
 
 func (pt *poolTask) publish(p *taskPool) bool {
@@ -294,8 +327,10 @@ func (pt *poolTask) publish(p *taskPool) bool {
 	pt.mu.Lock()
 	if pt.pending {
 		pt.pending = false
+		target, _ := pt.rerunTarget(pt.pendingTarget)
 		pt.mu.Unlock()
-		return pt.rerunAfterPredecessor()
+		p.pe.reruns[rerunInvalid].Add(1)
+		return pt.waitThen(target, psReexec)
 	}
 	pt.parked = true
 	pt.mu.Unlock()
