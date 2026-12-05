@@ -337,7 +337,7 @@ func TestTargetBeaconCommitteeLimitsUncachedBuilds(t *testing.T) {
 
 	setBuildsInFlight(maxConcurrentTargetCommitteeBuilds)
 	_, _, err := store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, nil)
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
 	require.Empty(t, graph.stateRoots())
 	require.Len(t, store.targetStateBuilds, maxConcurrentTargetCommitteeBuilds)
 	headerCalls, blockCalls := graph.forkGraphCalls()
