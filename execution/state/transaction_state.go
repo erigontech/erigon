@@ -336,7 +336,7 @@ func (ibs *TransactionState) hasWrite(addr accounts.Address, path AccountPath, k
 // Reset clears out all ephemeral state objects from the state db, but keeps
 // the underlying state trie to avoid reloading data for the next operations.
 func (ibs *TransactionState) Reset() {
-	clear(ibs.deferredCredits)
+	ibs.deferredCredits = nil
 	ibs.deferCredits = false
 	ibs.lastCode = accounts.Code{}
 	ibs.logs.reset()
@@ -380,7 +380,6 @@ func (ibs *TransactionState) ResetReader(stateReader StateReader) {
 	ibs.accessList = accessList{addresses: make(map[accounts.Address]int)}
 	ibs.sdProbe = nil
 	ibs.committedBase = nil
-	ibs.deferredCredits = nil
 	ibs.journal.dirties = make(map[accounts.Address]int)
 	ibs.transientStorage = newTransientStorage()
 	if cap(ibs.journal.entries) > maxKeptJournalEntries {
@@ -1107,7 +1106,7 @@ func (ibs *TransactionState) AddBalance(addr accounts.Address, amount uint256.In
 }
 
 func (ibs *TransactionState) tryDeferCredit(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) (bool, error) {
-	if !ibs.deferCredits || reason != tracing.BalanceChangeTransfer || addr == ibs.deferredSender || ibs.tracingHooks != nil {
+	if !ibs.deferCredits || reason != tracing.BalanceChangeTransfer || addr == ibs.deferredSender {
 		return false, nil
 	}
 	if _, read := ibs.reads.GetBalance(addr); read || ibs.hasWrite(addr, BalancePath, accounts.NilKey) {
@@ -1157,7 +1156,7 @@ func (ibs *TransactionState) DeferredCredits() map[accounts.Address]uint256.Int 
 	if len(ibs.deferredCredits) == 0 {
 		return nil
 	}
-	return maps.Clone(ibs.deferredCredits)
+	return ibs.deferredCredits
 }
 
 func (ibs *TransactionState) materializeDeferredCredit(addr accounts.Address) error {
@@ -3064,7 +3063,7 @@ func (ibs *TransactionState) Reads() ReadSet {
 }
 
 func (ibs *TransactionState) ResetIO() {
-	clear(ibs.deferredCredits)
+	ibs.deferredCredits = nil
 	ibs.deferCredits = false
 	ibs.reads = ReadSet{}
 	ibs.writes.recycle()
