@@ -962,12 +962,16 @@ func decodeTrieShort(elems []byte) (*ShortNode, error) {
 		}, nil
 	}
 
+	key := kb.ToHex()
+	if len(key) == 0 {
+		return nil, errors.New("extension without nibbles")
+	}
 	val, _, err := decodeTrieRef(rest)
 	if err != nil {
 		return nil, err
 	}
 	return &ShortNode{
-		Key: kb.ToHex(),
+		Key: key,
 		Val: val,
 	}, nil
 }

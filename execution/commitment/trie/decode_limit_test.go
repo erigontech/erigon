@@ -117,6 +117,15 @@ func TestRLPDecodeLimited(t *testing.T) {
 		_, err := RLPDecodeLimited(rooted(nodes), 1000, 128)
 		require.ErrorContains(t, err, "branch holding a value")
 	})
+	t.Run("extension without nibbles", func(t *testing.T) {
+		nodes := repeated(t, 0)
+		for range 1000 {
+			h := crypto.Keccak256Hash(nodes[len(nodes)-1])
+			nodes = append(nodes, encodeList(t, []byte{0}, h[:]))
+		}
+		_, err := RLPDecodeLimited(rooted(nodes), 1_000_000, 128)
+		require.ErrorContains(t, err, "extension without nibbles")
+	})
 	t.Run("keyless", func(t *testing.T) {
 		h := crypto.Keccak256Hash(repeated(t, 0)[0])
 		_, err := RLPDecode([][]byte{encodeList(t, []byte{}, h[:])})
