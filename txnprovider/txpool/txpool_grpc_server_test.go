@@ -604,9 +604,8 @@ func TestGrpcServerCachedFrameRejectionBeforeProofs(t *testing.T) {
 			frame.Frames = append([]types.Frame{proof}, frame.Frames...)
 			var encoded bytes.Buffer
 			require.NoError(t, frame.MarshalBinary(&encoded))
-			decoded, err := types.DecodeTransaction(encoded.Bytes())
+			hash, err := types.TransactionHashFromEncoding(encoded.Bytes())
 			require.NoError(t, err)
-			hash := decoded.Hash()
 			pool.frameRejections.Add(string(hash[:]), frameRejection{generation: pool.stateGeneration, reason: tc.reason})
 			server := NewGrpcServer(ctx, pool, pool.poolDB, nil, pool.chainID, pool.logger)
 			reply, err := server.Add(ctx, &txpoolproto.AddRequest{RlpTxs: [][]byte{encoded.Bytes()}})
@@ -666,9 +665,8 @@ func TestGrpcServerFramePrefixRejectionKnownToGossip(t *testing.T) {
 	frame.Frames[0].Limits.Execution = 150_000
 	var encoded bytes.Buffer
 	require.NoError(t, frame.MarshalBinary(&encoded))
-	decoded, err := types.DecodeTransaction(encoded.Bytes())
+	hash, err := types.TransactionHashFromEncoding(encoded.Bytes())
 	require.NoError(t, err)
-	hash := decoded.Hash()
 	server := NewGrpcServer(ctx, pool, pool.poolDB, nil, pool.chainID, pool.logger)
 	request := &txpoolproto.AddRequest{RlpTxs: [][]byte{encoded.Bytes()}}
 	reply, err := server.Add(ctx, request)

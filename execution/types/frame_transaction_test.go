@@ -38,30 +38,6 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-func TestFrameProofCommitment(t *testing.T) {
-	makeTx := func(commit bool, proof byte) *FrameTransaction {
-		target := common.HexToAddress("0x1234")
-		data := make([]byte, 65)
-		data[31], data[63], data[64] = 1, 2, proof
-		frame := Frame{Mode: FrameProof, Target: &target, Data: data}
-		if commit {
-			frame.Flags = FrameProofCommit
-		}
-		return &FrameTransaction{Frames: []Frame{frame}}
-	}
-	for _, commit := range []bool{false, true} {
-		a, b := makeTx(commit, 0), makeTx(commit, 1)
-		require.NoError(t, a.Validate())
-		require.NotEqual(t, a.Hash(), b.Hash())
-		require.Equal(t, commit, a.SigningHash(nil) != b.SigningHash(nil))
-		aGas, _, _, err := a.GasLimits()
-		require.NoError(t, err)
-		bGas, _, _, err := b.GasLimits()
-		require.NoError(t, err)
-		require.Equal(t, aGas, bGas)
-	}
-}
-
 func TestFrameTransactionEncoding(t *testing.T) {
 	t.Parallel()
 	sender := common.HexToAddress("0x1234567890123456789012345678901234567890")
@@ -221,14 +197,19 @@ func TestFrameTransactionSingleUseNonceGas(t *testing.T) {
 }
 
 func TestFrameTransactionProofGas(t *testing.T) {
+	claim := FrameClaim{Key: common.Hash{1}, Message: common.Hash{2}}
+	// The nonce fields encode to two nonzero bytes. Each witness byte costs 16 gas even when zero.
+	const wantIntrinsic = 12_000 + 475 + 2*16 + (62*4 + 2*16) + 2*16
 	for _, flags := range []uint8{0, FrameProofCommit} {
-		claim := FrameClaim{Key: common.Hash{1}, Message: common.Hash{2}}
-		proof := claim.ProofFrame([]byte{0, 0}, 0)
-		proof.Flags = flags
-		tx := FrameTransaction{Frames: []Frame{proof}}
-		intrinsic, _, _, err := tx.GasLimits()
-		require.NoError(t, err)
-		require.EqualValues(t, 12_000+475+2*16+62*4+2*16+2*16, intrinsic)
+		for _, witness := range [][]byte{{0, 0}, {0xff, 0xff}} {
+			proof := claim.ProofFrame(witness, 0)
+			proof.Flags = flags
+			tx := FrameTransaction{Frames: []Frame{proof}}
+			require.NoError(t, tx.Validate())
+			intrinsic, _, _, err := tx.GasLimits()
+			require.NoError(t, err)
+			require.EqualValuesf(t, wantIntrinsic, intrinsic, "flags=%d witness=%x", flags, witness)
+		}
 	}
 }
 

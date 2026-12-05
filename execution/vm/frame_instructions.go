@@ -167,11 +167,7 @@ func opFrameDataCopy(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, er
 	if !index.IsUint64() || index.Uint64() >= uint64(len(ctx.Transaction.Frames)) || ctx.Transaction.Frames[index.Uint64()].Mode == types.FrameProof {
 		return pc, nil, ErrFrameParameter
 	}
-	copyFrameData(call, ctx.Transaction.Frames[index.Uint64()].Data)
-	return pc, nil, nil
-}
-
-func copyFrameData(call *CallContext, data []byte) {
+	data := ctx.Transaction.Frames[index.Uint64()].Data
 	memOffset, dataOffset, length := call.Stack.pop3()
 	call.Stack.drop()
 	offset, overflow := dataOffset.Uint64WithOverflow()
@@ -179,4 +175,5 @@ func copyFrameData(call *CallContext, data []byte) {
 		offset = math.MaxUint64
 	}
 	call.Memory.SetFromData(memOffset.Uint64(), length.Uint64(), offset, data)
+	return pc, nil, nil
 }

@@ -977,6 +977,8 @@ func TestFramePolicyRejectionKeepsOrdinaryTransactions(t *testing.T) {
 	require.NoError(t, frame.Validate())
 	var encoded bytes.Buffer
 	require.NoError(t, frame.MarshalBinary(&encoded))
+	hash, err := types.TransactionHashFromEncoding(encoded.Bytes())
+	require.NoError(t, err)
 	ordinary := tpEncodeTests[1].txns
 	txns := [][]byte{ordinary[0], encoded.Bytes(), ordinary[1]}
 
@@ -989,9 +991,7 @@ func TestFramePolicyRejectionKeepsOrdinaryTransactions(t *testing.T) {
 			pool := NewMockPool(ctrl)
 			pool.EXPECT().Started().Return(true)
 			pool.EXPECT().IdHashKnown(gomock.Any(), gomock.Any()).Return(false, nil).AnyTimes()
-			decoded, err := types.DecodeTransaction(encoded.Bytes())
-			require.NoError(t, err)
-			pool.EXPECT().RejectFramePrefix(decoded.Hash())
+			pool.EXPECT().RejectFramePrefix(hash)
 			pool.EXPECT().AddRemoteTxns(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 				Do(func(_ context.Context, slots TxnSlots, _ PeerID, _ sentryproto.SentryClient) {
 					require.Len(t, slots.Txns, len(ordinary))
@@ -1024,9 +1024,8 @@ func TestFramePolicyRejectionDeduplicatesGossip(t *testing.T) {
 	require.NoError(t, frame.Validate())
 	var encoded bytes.Buffer
 	require.NoError(t, frame.MarshalBinary(&encoded))
-	decoded, err := types.DecodeTransaction(encoded.Bytes())
+	hash, err := types.TransactionHashFromEncoding(encoded.Bytes())
 	require.NoError(t, err)
-	hash := decoded.Hash()
 	ctrl := gomock.NewController(t)
 	sentry := sentryproto.NewMockSentryServer(ctrl)
 	sentry.EXPECT().PenalizePeer(gomock.Any(), gomock.Any()).Times(0)
