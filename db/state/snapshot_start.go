@@ -17,9 +17,7 @@
 package state
 
 import (
-	"bytes"
 	"context"
-	"encoding/binary"
 	"fmt"
 
 	"github.com/erigontech/erigon/db/kv"
@@ -74,66 +72,27 @@ func (w *DomainBufferedWriter) recordSnapshotStart(tx kv.RwTx) error {
 		return nil
 	}
 	if !found {
-		existing, err := kv.FirstKey(tx, w.valsTable)
+		// Rows written before the start was recorded may predate this batch.
+		legacy, err := legacySnapshotStart(tx, w.name, w.valsTable)
 		if err != nil {
 			return err
 		}
-		if existing != nil {
-			// Older binaries wrote no start record. Their rows may predate this batch.
-			legacy, err := legacySnapshotStart(tx, w.name, w.valsTable, w.largeVals)
-			if err != nil {
-				return err
-			}
-			first = min(first, legacy.ToTxNum(w.h.ii.stepSize))
-		}
+		first = min(w.minWriteStep, legacy).ToTxNum(w.h.ii.stepSize)
 	}
 	return (snapshotStart{firstTxNum: first}).save(tx, w.valsTable)
 }
 
-// Receipt steps are stored in reverse order within each logical key. Receipt
-// metadata uses three keys and the receipt cache uses one, so finding the oldest
-// step needs a bounded number of seeks even when millions of receipts are in MDBX.
-func legacySnapshotStart(tx kv.Tx, name kv.Domain, table string, largeValues bool) (kv.Step, error) {
+// A receipt backfill can start late. Other domains with existing rows and no
+// recorded start keep their genesis start.
+func legacySnapshotStart(tx kv.Tx, name kv.Domain, table string) (kv.Step, error) {
+	last, err := kv.LastKey(tx, table)
+	if err != nil || last == nil {
+		return kv.NoStepBound, err
+	}
 	if !isReceiptDomain(name) {
-		return 0, nil // A late start cannot be proven without scanning these tables.
+		return 0, nil
 	}
-	if largeValues {
-		first, err := kv.FirstKey(tx, table)
-		if err != nil || first == nil {
-			return kv.NoStepBound, err
-		}
-		last, err := kv.LastKey(tx, table)
-		if err != nil {
-			return 0, err
-		}
-		if len(first) < 8 || len(last) < 8 || !bytes.Equal(first[:len(first)-8], last[:len(last)-8]) {
-			return 0, nil // A different key layout cannot certify a nonzero start.
-		}
-		return kv.Step(^binary.BigEndian.Uint64(last[len(last)-8:])), nil
-	}
-
-	c, err := tx.CursorDupSort(table)
-	if err != nil {
-		return 0, err
-	}
-	defer c.Close()
-	oldest := kv.NoStepBound
-	for k, _, err := c.First(); ; k, _, err = c.NextNoDup() {
-		if err != nil || k == nil {
-			return oldest, err
-		}
-		v, err := c.LastDup()
-		if err != nil {
-			return 0, err
-		}
-		if len(v) < 8 {
-			return 0, fmt.Errorf("invalid %s value: missing step", table)
-		}
-		oldest = min(oldest, kv.Step(^binary.BigEndian.Uint64(v)))
-		if oldest == 0 {
-			return oldest, nil
-		}
-	}
+	return valsKeyStep(last), nil
 }
 
 // A ready domain returns a reservation if the builder still needs to record it in MDBX.
@@ -158,7 +117,7 @@ func (d *Domain) checkSnapshotStep(tx kv.Tx, next, step, buildEnd kv.Step) (bool
 		s.firstTxNum = 0
 	default:
 		if !found {
-			first, err := legacySnapshotStart(tx, d.Name, d.ValuesTable, d.LargeValues)
+			first, err := legacySnapshotStart(tx, d.Name, d.ValuesTable)
 			if err != nil || first == kv.NoStepBound {
 				return false, nil, err
 			}

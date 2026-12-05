@@ -405,7 +405,7 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 				return result.Err
 			}
 
-			txTask := result.Task.(*exec.TxTask)
+			txTask := result.TxTask
 			if txTask.TxNum >= batch.end {
 				return nil
 			}

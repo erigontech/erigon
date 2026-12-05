@@ -73,7 +73,7 @@ func TestAggregatorBuildKeepsBackfilledReceiptVisible(t *testing.T) {
 		mustBuild bool
 	}{
 		{
-			name: "older_receipt_sorts_after_newer_key", domain: kv.ReceiptDomain,
+			name: "older_receipt_on_different_key", domain: kv.ReceiptDomain,
 			receipts: []snapshotTestEntry{{key: 2, txNum: 1}, {key: 1, txNum: stepSize}},
 		},
 		{
@@ -94,7 +94,7 @@ func TestAggregatorBuildKeepsBackfilledReceiptVisible(t *testing.T) {
 			nextWrite: &snapshotTestEntry{key: 1, txNum: stepSize},
 		},
 		{
-			name: "oldest_legacy_receipt_under_first_key", domain: kv.ReceiptDomain, legacy: true,
+			name: "legacy_receipts_start_at_build_step", domain: kv.ReceiptDomain, legacy: true,
 			receipts: []snapshotTestEntry{{key: 1, txNum: stepSize}, {key: 2, txNum: buildEnd}}, mustBuild: true,
 		},
 		{

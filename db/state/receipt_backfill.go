@@ -293,60 +293,61 @@ func (dt *DomainRoTx) writeReceiptBoundary(ctx context.Context, tx kv.TemporalRw
 }
 
 func (dt *DomainRoTx) clearReceiptRange(ctx context.Context, tx kv.RwTx, from, end, historyEnd uint64) error {
-	h := dt.ht.h
-	rangeDeleter, ok := tx.(kv.HasDeleteRange)
-	if !ok {
-		return fmt.Errorf("DeleteRange not supported by %T", tx)
+	if err := dt.clearReceiptHistory(ctx, tx, from, historyEnd); err != nil {
+		return err
 	}
-	if _, err := rangeDeleter.DeleteRange(h.KeysTable, hexutil.EncodeTs(from), hexutil.EncodeTs(historyEnd)); err != nil {
+	// Newer steps sort first. Step zero extends to the end of the table.
+	newest := kv.Step((end - 1) / dt.stepSize)
+	var stop []byte
+	if oldest := kv.Step(from / dt.stepSize); oldest > 0 {
+		stop = valsKey(nil, nil, oldest-1)
+	}
+	_, err := tx.DeleteRange(dt.d.ValuesTable, valsKey(nil, nil, newest), stop, 0)
+	return err
+}
+
+func (dt *DomainRoTx) clearReceiptHistory(ctx context.Context, tx kv.RwTx, from, end uint64) error {
+	h := dt.ht.h
+	lo, hi := hexutil.EncodeTs(from), hexutil.EncodeTs(end)
+	if _, err := tx.DeleteRange(h.KeysTable, lo, hi, 0); err != nil {
 		return err
 	}
 	keys := receiptKeys[dt.name]
-	clearVersions := func(table string, large bool, first, last uint64) error {
-		if large {
-			for _, key := range keys {
-				lo := binary.BigEndian.AppendUint64(bytes.Clone(key), first)
-				hi := binary.BigEndian.AppendUint64(bytes.Clone(key), last)
-				// These keys end in a fixed-width number. A trailing zero gives
-				// an exclusive upper bound even when last is MaxUint64.
-				if _, err := rangeDeleter.DeleteRange(table, lo, append(hi, 0)); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		c, err := tx.RwCursorDupSort(table)
-		if err != nil {
-			return err
-		}
-		defer c.Close()
-		lo := hexutil.EncodeTs(first)
+	if h.HistoryLargeValues {
 		for _, key := range keys {
-			v, scanErr := c.SeekBothRange(key, lo)
-			for scanErr == nil && v != nil {
-				if len(v) < 8 {
-					return fmt.Errorf("%s: missing version prefix for key %x", table, key)
-				}
-				if binary.BigEndian.Uint64(v) > last {
-					break
-				}
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				if err := c.DeleteCurrent(); err != nil {
-					return err
-				}
-				_, v, scanErr = c.NextDup()
-			}
-			if scanErr != nil {
-				return scanErr
+			startKey := append(bytes.Clone(key), lo...)
+			endKey := append(bytes.Clone(key), hi...)
+			if _, err := tx.DeleteRange(h.ValuesTable, startKey, endKey, 0); err != nil {
+				return err
 			}
 		}
 		return nil
 	}
-	if err := clearVersions(h.ValuesTable, h.HistoryLargeValues, from, historyEnd-1); err != nil {
+	c, err := tx.RwCursorDupSort(h.ValuesTable)
+	if err != nil {
 		return err
 	}
-	// Domain values are ordered by descending step within each logical key.
-	return clearVersions(dt.d.ValuesTable, dt.d.LargeValues, ^((end - 1) / dt.stepSize), ^(from / dt.stepSize))
+	defer c.Close()
+	for _, key := range keys {
+		v, scanErr := c.SeekBothRange(key, lo)
+		for scanErr == nil && v != nil {
+			if len(v) < 8 {
+				return fmt.Errorf("%s: missing transaction number for key %x", h.ValuesTable, key)
+			}
+			if binary.BigEndian.Uint64(v) >= end {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := c.DeleteCurrent(); err != nil {
+				return err
+			}
+			_, v, scanErr = c.NextDup()
+		}
+		if scanErr != nil {
+			return scanErr
+		}
+	}
+	return nil
 }
