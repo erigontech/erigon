@@ -49,11 +49,7 @@ type prefetchedRecord struct {
 }
 
 func (r prefetchedRecord) size(key string) int64 {
-	n := len(key) + len(r.data)
-	if r.refs != nil {
-		n += 32 * len(r.refs.Refs)
-	}
-	return int64(n)
+	return int64(len(key) + len(r.data))
 }
 
 type prefetchedShard struct {
