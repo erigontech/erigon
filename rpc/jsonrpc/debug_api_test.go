@@ -474,6 +474,21 @@ func TestTraceCallManySeesStateOverrides(t *testing.T) {
 	}
 }
 
+func TestTraceCallManyRejectsInvalidPrecompileMoveBeforeWriting(t *testing.T) {
+	m, _, calls := gasTracingTestChain(t)
+	api := newDebugApiForTest(m)
+	moveTo := common.HexToAddress("0x3000")
+	config := &tracersConfig.TraceConfig{StateOverrides: &ethapi.StateOverrides{
+		accounts.InternAddress(common.HexToAddress("0x2000")): {MovePrecompileTo: &moveTo},
+	}}
+	var buf bytes.Buffer
+	stream := jsonstream.New(&buf)
+	err := api.TraceCallMany(m.Ctx, []Bundle{{Transactions: calls}}, StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(1), TransactionIndex: new(0)}, config, stream)
+	require.ErrorContains(t, err, "is not a precompile")
+	require.NoError(t, stream.Flush())
+	require.Empty(t, buf.String())
+}
+
 func TestTraceBlockGasExcludesSystemChanges(t *testing.T) {
 	m, generated, _ := gasTracingTestChain(t)
 	api := newDebugApiForTest(m)

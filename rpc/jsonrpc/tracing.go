@@ -567,18 +567,21 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 		config.BlockOverrides.OverrideBlockContext(&blockCtx, overrideBlockHash)
 	}
 	rules := blockCtx.Rules(chainConfig)
+	if _, err := config.StateOverrides.ActivePrecompiles(rules); err != nil {
+		return err
+	}
 
 	stream.WriteArrayStart()
 	// Every transaction of the request gets the next index, so each sees the ones before it.
 	txIndex := 0
 	for _, bundle := range bundles {
-		stream.WriteArrayStart()
 		// first change block context
 		bundle.BlockOverride.OverrideBlockContext(&blockCtx, overrideBlockHash)
 		precompiles, err := config.StateOverrides.ActivePrecompiles(blockCtx.Rules(chainConfig))
 		if err != nil {
 			return err
 		}
+		stream.WriteArrayStart()
 		// A bundle is a block of its own, so its logs number from zero. Only the
 		// logs are reset: the overrides and state changes have to survive.
 		bs.ResetBlockLogs()
