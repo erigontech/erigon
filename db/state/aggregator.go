@@ -103,6 +103,8 @@ type Aggregator struct {
 
 	// To keep DB small - need move data to small files ASAP.
 	// It means goroutine which creating small files - can't be locked by merge or indexing.
+	// A build that starts a merge sets mergingFiles before it clears buildingFiles, so
+	// WaitForBuildAndMerge never sees both flags clear while a merge is still to start.
 	buildingFiles atomic.Bool
 	mergingFiles  atomic.Bool
 
@@ -1262,19 +1264,13 @@ func (a *Aggregator) MergeLoop(ctx context.Context) error {
 		return nil
 	}
 	defer a.background.Done()
-	return a.mergeLoop(ctx)
-}
-
-func (a *Aggregator) mergeLoop(ctx context.Context) error {
 	if !a.tryStartMerge() {
 		return nil
 	}
 	return a.runMergeLoop(ctx)
 }
 
-// tryStartMerge sets mergingFiles, false when a merge is running or merging is off. A build
-// goroutine calls it before it clears buildingFiles, so WaitForBuildAndMerge never sees both
-// flags clear while a merge is still to start.
+// tryStartMerge sets mergingFiles, false when a merge is running or merging is off.
 func (a *Aggregator) tryStartMerge() bool {
 	return !dbg.NoMerge() && a.mergingFiles.CompareAndSwap(false, true)
 }
