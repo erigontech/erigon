@@ -404,9 +404,14 @@ func (a *ApiHandler) preparePayloadLoopWith(
 			observePreparationOutcome(errPreparationTooLate)
 			continue
 		}
-		selectedRoot, selectedSlot, selected := a.syncedData.SelectedHead()
-		if !selected {
-			observePreparationOutcome(synced_data.ErrNotSynced)
+		selectedRoot, selectedSlot, err := a.preparationHead(ctx)
+		if err != nil {
+			observePreparationOutcome(err)
+			if !isExpectedPreparationSkip(err) {
+				failureLog.Do(func() {
+					logger.Warn("PayloadPreparation: head read failed", "slot", targetSlot, "err", err)
+				})
+			}
 			continue
 		}
 		if a.payloadPreparationGate.producedBlockPending(currentSlot, selectedSlot, time.Now()) {
@@ -780,11 +785,7 @@ func (a *ApiHandler) preparePayloadForWithScratch(
 	if len(payloadID) == 0 {
 		return key, errNoPayloadID
 	}
-	selectedRoot, _, selected := a.syncedData.SelectedHead()
-	if !selected || selectedRoot != baseBlockRoot {
-		return key, errPreparationHeadChanged
-	}
-	if err := a.checkPreparationParent(baseBlockRoot, targetSlot, payloadSource.gloasPath); err != nil {
+	if _, err := a.checkPreparationHead(baseBlockRoot, targetSlot, payloadSource.gloasPath); err != nil {
 		return key, err
 	}
 
@@ -860,11 +861,8 @@ func (a *ApiHandler) startPayloadBuildForPreparation(
 		if cause := context.Cause(ctx); cause != nil {
 			return nil, cause
 		}
-		selectedRoot, selectedSlot, selected := a.syncedData.SelectedHead()
-		if !selected || selectedRoot != baseBlockRoot {
-			return nil, errPreparationHeadChanged
-		}
-		if err := a.checkPreparationParent(baseBlockRoot, targetSlot, path); err != nil {
+		selectedSlot, err := a.checkPreparationHead(baseBlockRoot, targetSlot, path)
+		if err != nil {
 			return nil, err
 		}
 		payloadID, err := a.startPayloadBuildAttempt(ctx, payloadBuilder, preparationSlot, selectedSlot, head, attrs)
@@ -885,18 +883,37 @@ func (a *ApiHandler) startPayloadBuildForPreparation(
 	}
 }
 
-func (a *ApiHandler) checkPreparationParent(root common.Hash, targetSlot uint64, path gloasPayloadPath) error {
-	if path == gloasPayloadPathPreFork {
-		return nil
-	}
-	currentPath, err := a.resolveGloasPayloadPath(root, targetSlot)
+func (a *ApiHandler) checkPreparationHead(root common.Hash, targetSlot uint64, path gloasPayloadPath) (uint64, error) {
+	selectedRoot, selectedSlot, err := a.preparationHead(context.Background())
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if currentPath != path {
-		return errGloasPayloadPending
+	if selectedRoot != root {
+		return 0, errPreparationHeadChanged
 	}
-	return nil
+	if path != gloasPayloadPathPreFork {
+		currentPath, err := a.resolveGloasPayloadPath(root, targetSlot)
+		if err != nil {
+			return 0, err
+		}
+		if currentPath != path {
+			return 0, errGloasPayloadPending
+		}
+	}
+	return selectedSlot, nil
+}
+
+func (a *ApiHandler) preparationHead(ctx context.Context) (common.Hash, uint64, error) {
+	if root, slot, ok := a.syncedData.SelectedHead(); ok {
+		return root, slot, nil
+	}
+	if ctx.Err() != nil {
+		return common.Hash{}, 0, ctx.Err()
+	}
+	if a.syncedData.Syncing() {
+		return common.Hash{}, 0, synced_data.ErrNotSynced
+	}
+	return a.forkchoiceStore.GetHead(nil)
 }
 
 func (a *ApiHandler) startPayloadBuildAttempt(

@@ -78,6 +78,10 @@ func (s *SyncedDataManager) OnSelectedHead(blockRoot common.Hash, blockSlot uint
 	s.selectedHead.Store(&headIdentity{root: blockRoot, slot: blockSlot})
 }
 
+func (s *SyncedDataManager) ClearSelectedHead() {
+	s.selectedHead.Store(nil)
+}
+
 func (s *SyncedDataManager) SelectedHead() (common.Hash, uint64, bool) {
 	if !s.enabled {
 		return common.Hash{}, 0, false
@@ -290,6 +294,12 @@ func (s *SyncedDataManager) StateHead() (common.Hash, uint64, bool) {
 		return common.Hash{}, 0, false
 	}
 	return head.root, head.slot, true
+}
+
+func (s *SyncedDataManager) SelectedHeadMatchesPublished() bool {
+	selected, _, selectedKnown := s.SelectedHead()
+	published, _, publishedKnown := s.StateHead()
+	return selectedKnown && publishedKnown && selected == published
 }
 
 func (s *SyncedDataManager) CommitteeCount(epoch uint64) uint64 {

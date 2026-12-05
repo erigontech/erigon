@@ -25,9 +25,49 @@ import (
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
+	clgossip "github.com/erigontech/erigon/cl/gossip"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
+	"github.com/erigontech/erigon/cl/phase1/network/services"
+	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
 )
+
+func anyPublishedHead() bool { return true }
+
+func TestStallGateUsesPublishedSelectionWhenHeadIsBehind(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	anchor := state.New(cfg)
+	require.NoError(t, anchor.SetSlot(48))
+	manager := synced_data.NewSyncedDataManager(cfg, true)
+	store, err := forkchoice.NewForkChoiceStore(nil, anchor, nil, pool.NewOperationsPool(cfg), nil, nil, manager, nil,
+		public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+	currentSlot := uint64(56)
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GetCurrentSlot().DoAndReturn(func() uint64 { return currentSlot }).AnyTimes()
+	ready := withHeadSlotReadyOrStall(store, clock, manager.SelectedHeadMatchesPublished)
+	require.True(t, ready("", nil, clparams.Phase0Version))
+
+	currentSlot++
+	require.False(t, ready("", nil, clparams.Phase0Version))
+	store.MarkStallObserved(currentSlot, store.HighestSeen())
+	manager.OnSelectedHead(common.Hash{}, anchor.Slot())
+	require.False(t, ready("", nil, clparams.Phase0Version))
+	require.NoError(t, manager.OnHeadState(anchor))
+	require.False(t, ready("", nil, clparams.Phase0Version))
+	manager.OnSelectedHead(manager.HeadRoot(), anchor.Slot())
+	require.True(t, ready("", nil, clparams.Phase0Version))
+	currentSlot += cfg.SlotsPerEpoch
+	require.False(t, ready("", nil, clparams.Phase0Version))
+}
 
 // PTC votes are due at one point in the slot, so a single peer can forward the
 // whole committee's votes in one burst.
@@ -140,4 +180,37 @@ func TestSyncCommitteeMessageRateLimiterRefillsOneMessageAtATime(t *testing.T) {
 	now = now.Add(time.Millisecond)
 	require.True(t, condition(pid, syncCommitteeGossipMessage(0), clparams.FuluVersion), "a refilled token was not admitted")
 	require.False(t, condition(pid, syncCommitteeGossipMessage(0), clparams.FuluVersion))
+}
+
+func TestStallReadinessOnAttestationAndAggregateTopics(t *testing.T) {
+	for _, topic := range []string{clgossip.TopicNameBeaconAttestation(0), clgossip.TopicNameBeaconAggregateAndProof} {
+		t.Run(topic, func(t *testing.T) {
+			forkChoice := forkchoice_mock.NewForkChoiceStorageMock(t)
+			forkChoice.StallObservedVal = true
+			matches := true
+			gm, m := newGossipManagerWithOneService(t, topic, forkChoice, func() bool {
+				return matches
+			}, 83)
+			m.attestation.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(new(services.AttestationForGossip), nil).AnyTimes()
+			m.attestation.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			m.aggregateAndProof.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(new(services.SignedAggregateAndProofForGossip), nil).AnyTimes()
+			m.aggregateAndProof.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			require.NoError(t, gm.SubscribeWithExpiry(topic, time.Now().Add(time.Minute)))
+			t.Run("matches=true/initial", func(t *testing.T) {
+				require.NoError(t, gm.Publish(t.Context(), topic, []byte("stalled")))
+			})
+			t.Run("matches=false/unpublished_sibling", func(t *testing.T) {
+				matches = false
+				require.EqualError(t, gm.Publish(t.Context(), topic, []byte("unpublished sibling")), pubsub.RejectValidationIgnored)
+			})
+			t.Run("matches=true/published_sibling", func(t *testing.T) {
+				matches = true
+				require.NoError(t, gm.Publish(t.Context(), topic, []byte("published sibling")))
+			})
+			t.Run("matches=true/not_stalled", func(t *testing.T) {
+				forkChoice.StallObservedVal = false
+				require.EqualError(t, gm.Publish(t.Context(), topic, []byte("not stalled")), pubsub.RejectValidationIgnored)
+			})
+		})
+	}
 }
