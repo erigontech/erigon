@@ -121,9 +121,9 @@ type Action int32
 
 const (
 	Action_STORAGE     Action = 0 // Change only in the storage
-	Action_UPSERT      Action = 1 // Change of balance or nonce (and optionally storage)
-	Action_CODE        Action = 2 // Change of code (and optionally storage)
-	Action_UPSERT_CODE Action = 3 // Change in (balance or nonce) and code (and optionally storage)
+	Action_UPSERT      Action = 1 // Account record, with optional storage changes
+	Action_CODE        Action = 2 // Bytecode, with optional storage changes
+	Action_UPSERT_CODE Action = 3 // Account record and bytecode, with optional storage changes
 	Action_REMOVE      Action = 4 // Account is deleted
 )
 

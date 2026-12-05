@@ -737,16 +737,16 @@ type stepHooks interface {
 
 // runHaltedStep sends the events of tc to l. The refund is 4 at the first step and 7 at the
 // second; what the opcode changes after the capture of the second step must not reach its entry.
-func runHaltedStep(l stepHooks, ibs *mockIBS, tc haltedStepCase) {
-	ibs.refund = 4
+func runHaltedStep(l stepHooks, ts *mockIBS, tc haltedStepCase) {
+	ts.refund = 4
 	rData := []byte{0x22}
 	scope := &mockOpContext{stack: []uint256.Int{*uint256.NewInt(5)}, memory: bytes.Repeat([]byte{0x11}, 32)}
 	l.OnOpcodeV2(0, byte(vm.PUSH1), mdgas.MdGas{Execution: 100, State: 50}, mdgas.MdGasCost{Execution: 3}, scope, rData, 1, nil)
-	ibs.refund = 7
+	ts.refund = 7
 	l.OnOpcodeV2(1, byte(tc.op), mdgas.MdGas{Execution: 97, State: 50}, mdgas.MdGasCost{Execution: 8, State: 20}, scope, rData, 1, tc.stepErr)
 	scope.stack = nil
 	scope.memory[0], rData[0] = 0xff, 0xff
-	ibs.refund = 9
+	ts.refund = 9
 	if tc.written {
 		l.OnExitV2(1, nil, mdgas.MdGasUsage{}, nil, false) // a child frame of the step ends
 	}
@@ -784,9 +784,9 @@ func TestJsonStreamLogger_HaltedStepHasErrorAndNoCost(t *testing.T) {
 			var buf bytes.Buffer
 			stream := jsonstream.New(&buf)
 			l := NewJsonStreamLogger(&LogConfig{Limit: tc.limit, DisableStorage: true, EnableMemory: true, EnableReturnData: true}, t.Context(), stream)
-			ibs := &mockIBS{}
-			l.env = &tracing.VMContext{TransactionState: ibs}
-			runHaltedStep(l, ibs, tc)
+			ts := &mockIBS{}
+			l.env = &tracing.VMContext{TransactionState: ts}
+			runHaltedStep(l, ts, tc)
 			closeStreamLikeCaller(l, stream)
 			require.NoError(t, stream.Flush())
 

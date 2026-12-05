@@ -626,17 +626,6 @@ func (w diffTrackingWriter) CreateContract(address accounts.Address) error {
 	return nil
 }
 
-// simOverrideReader serves overridden accounts from a separate state that holds the
-// overrides, so a versioned state sees them as pre-state: the version map cannot hold
-// writes below the system-call index, and versioned reads skip cached state objects.
-type simOverrideReader struct {
-	state.StateReader
-	overrides  *state.TransactionState
-	overridden map[accounts.Address]struct{}
-}
-
-var _ state.StateReader = (*simOverrideReader)(nil)
-
 // maxSimReplacedSlots bounds the "state" overrides of one request: replacing an account's storage loads all its stored slots into memory.
 const maxSimReplacedSlots = 100_000
 
@@ -692,80 +681,25 @@ func visitStorageSlotsAsOf(ctx context.Context, tx kv.TemporalTx, prefix []byte,
 	return nil
 }
 
-func commitSimOverrides(stateOverrides *ethapi.StateOverrides, base state.StateReader, precompiles vm.PrecompiledContracts, rules *chain.Rules, stateWriter state.StateWriter) (*simOverrideReader, error) {
-	overridden := make(map[accounts.Address]struct{}, len(*stateOverrides))
+// commitSimOverrides applies a simulated block's state overrides to its state writer, so
+// they enter the block access list and the computed state root, and returns a reader that
+// serves them to execution through the base view. Execution reads the overrides through
+// the reader; it does not re-derive them from the version map.
+func commitSimOverrides(stateOverrides *ethapi.StateOverrides, base state.StateReader, precompiles vm.PrecompiledContracts, rules *chain.Rules, stateWriter state.StateWriter) (state.StateReader, error) {
 	for addr, account := range *stateOverrides {
-		overridden[addr] = struct{}{}
-		// The version map hides the replaced storage from this block only; the writer must drop the stored slots.
+		// The reader hides the replaced storage from this block only; the writer must drop the stored slots.
 		if account.State != nil {
 			if err := stateWriter.CreateContract(addr); err != nil {
 				return nil, err
 			}
 		}
 	}
-	overrides := state.NewVersionedBlock(base)
-	if err := stateOverrides.OverrideTo(overrides, precompiles, rules, stateWriter); err != nil {
-		overrides.Close()
+	writeSide := state.NewVersionedBlock(base)
+	defer writeSide.Close()
+	if err := stateOverrides.OverrideTo(writeSide, precompiles, rules, stateWriter); err != nil {
 		return nil, err
 	}
-	return &simOverrideReader{StateReader: base, overrides: overrides, overridden: overridden}, nil
-}
-
-func (r *simOverrideReader) Close() { r.overrides.Close() }
-
-func (r *simOverrideReader) isOverridden(address accounts.Address) bool {
-	_, ok := r.overridden[address]
-	return ok
-}
-
-func (r *simOverrideReader) ReadAccountData(address accounts.Address) (*accounts.Account, error) {
-	if !r.isOverridden(address) {
-		return r.StateReader.ReadAccountData(address)
-	}
-	exists, err := r.overrides.Exist(address)
-	if err != nil || !exists {
-		return nil, err
-	}
-	account := accounts.NewAccount()
-	if account.Balance, err = r.overrides.GetBalance(address); err != nil {
-		return nil, err
-	}
-	if account.Nonce, err = r.overrides.GetNonce(address); err != nil {
-		return nil, err
-	}
-	if account.CodeHash, err = r.overrides.GetCodeHash(address); err != nil {
-		return nil, err
-	}
-	if account.Incarnation, err = r.overrides.GetIncarnation(address); err != nil {
-		return nil, err
-	}
-	return &account, nil
-}
-
-func (r *simOverrideReader) ReadAccountDataForDebug(address accounts.Address) (*accounts.Account, error) {
-	return r.ReadAccountData(address)
-}
-
-func (r *simOverrideReader) ReadAccountStorage(address accounts.Address, key accounts.StorageKey) (uint256.Int, bool, error) {
-	if !r.isOverridden(address) {
-		return r.StateReader.ReadAccountStorage(address, key)
-	}
-	value, err := r.overrides.GetState(address, key)
-	return value, !value.IsZero(), err
-}
-
-func (r *simOverrideReader) ReadAccountCode(address accounts.Address) ([]byte, error) {
-	if !r.isOverridden(address) {
-		return r.StateReader.ReadAccountCode(address)
-	}
-	return r.overrides.GetCode(address)
-}
-
-func (r *simOverrideReader) ReadAccountCodeSize(address accounts.Address) (int, error) {
-	if !r.isOverridden(address) {
-		return r.StateReader.ReadAccountCodeSize(address)
-	}
-	return r.overrides.GetCodeSize(address)
+	return ethapi.NewOverrideReader(base, stateOverrides)
 }
 
 func (s *simulator) simulateBlock(
@@ -830,35 +764,33 @@ func (s *simulator) simulateBlock(
 		if err := s.checkStorageReplacements(ctx, bsc.StateOverrides, sharedDomains, tx, latest, firstMinTxNum, maxSimReplacedSlots); err != nil {
 			return nil, nil, err
 		}
-		overrideReader, err := commitSimOverrides(bsc.StateOverrides, stateReader, activePrecompiles, rules, stateWriter)
+		stateReader, err = commitSimOverrides(bsc.StateOverrides, stateReader, activePrecompiles, rules, stateWriter)
 		if err != nil {
 			return nil, nil, err
 		}
-		defer overrideReader.Close()
-		stateReader = overrideReader
 	}
-	intraBlockState := state.NewVersionedBlock(stateReader)
-	defer intraBlockState.Close()
-	intraBlockState.SetTxContext(blockNumber, -1)
+	// The block's phases each run on their own state over this shared store, so a
+	// phase's writes reach the next through the version map and the state writer.
+	bs := state.NewBlockState(nil)
 
 	var balIO *state.VersionedIO
 	if balMode {
 		balIO = &state.VersionedIO{}
 	}
-	recordPhase := func() error {
+	recordPhase := func(cur *state.TransactionState) error {
 		// The finalized writes carry the EIP-161 removals, so the next call reads them from the version map.
-		writes, err := intraBlockState.FinalizedWrites(rules)
+		writes, err := cur.FinalizedWrites(rules)
 		if err != nil {
 			return err
 		}
 		if balMode {
-			intraBlockState.MergeTxIOInto(balIO, writes)
+			cur.MergeTxIOInto(balIO, writes)
 		}
-		intraBlockState.FlushWritesToVersionMap(writes)
-		if err := intraBlockState.WriteFlushedTo(writes, stateWriter); err != nil {
+		cur.FlushWritesToVersionMap(writes)
+		if err := cur.WriteFlushedTo(writes, stateWriter); err != nil {
 			return fmt.Errorf("apply simulated writes: %w", err)
 		}
-		intraBlockState.ResetIO()
+		cur.ResetIO()
 		return nil
 	}
 
@@ -866,7 +798,6 @@ func (s *simulator) simulateBlock(
 	if s.traceTransfers {
 		// Transfers must be recorded as if they were logs: use a tracer that records all logs and ether transfers
 		vmConfig.Tracer = tracer.Hooks()
-		intraBlockState.SetHooks(vmConfig.Tracer)
 	}
 
 	// Apply pre-transaction state modifications before block execution.
@@ -874,40 +805,54 @@ func (s *simulator) simulateBlock(
 	if !ok {
 		return nil, nil, errors.New("rules engine reader does not support full rules.Engine")
 	}
-	systemCallCustom := func(contract accounts.Address, data []byte, ibs *state.TransactionState, callHeader *types.Header, constCall bool) ([]byte, error) {
+	systemCallCustom := func(contract accounts.Address, data []byte, ts *state.TransactionState, callHeader *types.Header, constCall bool) ([]byte, error) {
 		callCtx := protocol.NewEVMBlockContext(callHeader, blockCtx.GetHash, engine, accounts.NilAddress, s.chainConfig)
-		return protocol.SysCallContractWithBlockContext(contract, data, s.chainConfig, ibs, callCtx, constCall, vmConfig)
+		return protocol.SysCallContractWithBlockContext(contract, data, s.chainConfig, ts, callCtx, constCall, vmConfig)
 	}
 	chainReader := &simulatedChainReader{
 		Reader: consensuschain.NewReader(s.chainConfig, tx, s.blockReader, s.logger),
 		parent: parent,
 	}
-	err = engine.Initialize(s.chainConfig, chainReader, header, intraBlockState, systemCallCustom, s.logger, vmConfig.Tracer)
+	startState := state.AcquireExec(stateReader, bs, blockNumber, -1)
+	if s.traceTransfers {
+		startState.SetHooks(vmConfig.Tracer)
+	}
+	err = engine.Initialize(s.chainConfig, chainReader, header, startState, systemCallCustom, s.logger, vmConfig.Tracer)
 	if err != nil {
+		state.ReleaseExec(startState)
 		return nil, nil, err
 	}
 	// Logs of the pre-execution system calls are not returned and must not take a log index.
-	intraBlockState.ResetLogs()
-	intraBlockState.EndTransaction()
-	if err := recordPhase(); err != nil {
+	startState.ResetLogs()
+	startState.EndTransaction()
+	if err := recordPhase(startState); err != nil {
+		state.ReleaseExec(startState)
 		return nil, nil, err
 	}
+	state.ReleaseExec(startState)
 
 	callResults := make([]ethapi.CallResult, 0, len(bsc.Calls))
 	for callIndex := range bsc.Calls {
 		call := &bsc.Calls[callIndex]
-		callResult, txn, receipt, err := s.simulateCall(ctx, blockCtx, intraBlockState, callIndex, call, header,
+		callCur := state.AcquireExec(stateReader, bs, blockNumber, callIndex)
+		if s.traceTransfers {
+			callCur.SetHooks(vmConfig.Tracer)
+		}
+		callResult, txn, receipt, err := s.simulateCall(ctx, blockCtx, callCur, callIndex, call, header,
 			&gasUsed, tracer, vmConfig, activePrecompiles)
 		if err != nil {
+			state.ReleaseExec(callCur)
 			return nil, nil, err
 		}
 		txnList = append(txnList, txn)
 		receiptList = append(receiptList, receipt)
 		callResults = append(callResults, *callResult)
-		intraBlockState.EndTransaction()
-		if err := recordPhase(); err != nil {
+		callCur.EndTransaction()
+		if err := recordPhase(callCur); err != nil {
+			state.ReleaseExec(callCur)
 			return nil, nil, err
 		}
+		state.ReleaseExec(callCur)
 	}
 	header.GasUsed = gasUsed.BlockGasUsed()
 	if s.chainConfig.IsCancun(header.Time) {
@@ -921,22 +866,25 @@ func (s *simulator) simulateBlock(
 			withdrawals = *bsc.BlockOverrides.Withdrawals
 		}
 	}
-	systemCall := func(contract accounts.Address, data []byte) ([]byte, error) {
-		return systemCallCustom(contract, data, intraBlockState, header, false)
+	endState := state.AcquireExec(stateReader, bs, blockNumber, len(bsc.Calls))
+	defer state.ReleaseExec(endState)
+	if s.traceTransfers {
+		endState.SetHooks(vmConfig.Tracer)
 	}
-	intraBlockState.SetTxContext(blockNumber, len(bsc.Calls))
-	intraBlockState.ResetIO()
 	if balMode {
 		// Withdrawal recipients left absent still belong in the BAL as accessed.
-		intraBlockState.StartAccessRecording()
+		endState.StartAccessRecording()
 	}
-	block, _, err := engine.FinalizeAndAssemble(s.chainConfig, header, intraBlockState, txnList, nil,
+	systemCall := func(contract accounts.Address, data []byte) ([]byte, error) {
+		return systemCallCustom(contract, data, endState, header, false)
+	}
+	block, _, err := engine.FinalizeAndAssemble(s.chainConfig, header, endState, txnList, nil,
 		receiptList, withdrawals, nil, systemCall, nil, s.logger)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	if err := recordPhase(); err != nil {
+	if err := recordPhase(endState); err != nil {
 		return nil, nil, err
 	}
 	if balMode {
@@ -1097,8 +1045,6 @@ func (s *simulator) simulateCall(
 	// sanitizeCall fills zero dynamic fees when the block has a base fee, even one overridden
 	// before London; only the fields the caller named make a dynamic fee call.
 	dynamicFeeArgs := call.MaxFeePerGas != nil || call.MaxPriorityFeePerGas != nil
-	// sanitizeCall reads the nonce, which a versioned state resolves at the current index.
-	intraBlockState.SetTxContext(header.Number.Uint64(), callIndex)
 	err := s.sanitizeCall(call, intraBlockState, &blockCtx, header.BaseFee, *gasUsed, globalGasCap)
 	if err != nil {
 		return nil, nil, nil, err

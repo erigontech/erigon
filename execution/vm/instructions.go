@@ -870,10 +870,10 @@ func opSload(pc uint64, evm *EVM, scope *CallContext) (_ uint64, _ []byte, err e
 		*loc = scope.slots.val[i]
 		return pc, nil, nil
 	}
-	ibs := evm.TransactionState()
+	ts := evm.TransactionState()
 	word, key := *loc, scope.peekStorageKey(evm)
-	if *loc, err = ibs.GetState(scope.Contract.Address(), key); err == nil {
-		stamp, _ := ibs.ReadStamp()
+	if *loc, err = ts.GetState(scope.Contract.Address(), key); err == nil {
+		stamp, _ := ts.ReadStamp()
 		scope.slots.put(stamp, word, key, *loc)
 	}
 	return pc, nil, err
@@ -1446,6 +1446,18 @@ func opStop(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	return pc, nil, errStopToken
 }
 
+func opSetCodeFrom(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
+	if scope.adoption.IsEmpty() {
+		scope.Stack.peek().Clear()
+		return pc, nil, nil
+	}
+	scope.Stack.peek().SetOne()
+	if scope.writeAdoption {
+		return pc, nil, evm.TransactionState().AdoptCode(scope.Address(), scope.adoption)
+	}
+	return pc, nil, nil
+}
+
 func opSelfdestruct(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	if evm.readOnly {
 		return pc, nil, ErrWriteProtection
@@ -1453,16 +1465,16 @@ func opSelfdestruct(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, er
 	beneficiaryAddr := scope.peekAddress(evm)
 	scope.Stack.drop()
 	self := scope.Contract.Address()
-	ibs := evm.TransactionState()
-	balance, err := ibs.GetBalance(self)
+	ts := evm.TransactionState()
+	balance, err := ts.GetBalance(self)
 	if err != nil {
 		return pc, nil, err
 	}
 
-	if err := ibs.AddBalance(beneficiaryAddr, balance, tracing.BalanceIncreaseSelfdestruct); err != nil {
+	if err := ts.AddBalance(beneficiaryAddr, balance, tracing.BalanceIncreaseSelfdestruct); err != nil {
 		return pc, nil, err
 	}
-	if _, err := ibs.Selfdestruct(self, false); err != nil {
+	if _, err := ts.Selfdestruct(self, false); err != nil {
 		return pc, nil, err
 	}
 	tracer := evm.Config().Tracer
@@ -1479,8 +1491,8 @@ func opSelfdestruct6780(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte
 	beneficiaryAddr := scope.peekAddress(evm)
 	scope.Stack.drop()
 	self := scope.Contract.Address()
-	ibs := evm.TransactionState()
-	balance, err := ibs.GetBalance(self)
+	ts := evm.TransactionState()
+	balance, err := ts.GetBalance(self)
 	if err != nil {
 		return pc, nil, err
 	}
@@ -1489,7 +1501,7 @@ func opSelfdestruct6780(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte
 	// Bogota's SENDALL preserves code, storage, and nonce even for a contract
 	// created in the current transaction.
 	if !rules.IsBogota {
-		clearContract, err = ibs.IsNewContract(self)
+		clearContract, err = ts.IsNewContract(self)
 		if err != nil {
 			return pc, nil, err
 		}
@@ -1498,24 +1510,24 @@ func opSelfdestruct6780(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte
 	// Before Amsterdam, a contract created in this transaction burns its balance
 	// when it names itself as the beneficiary.
 	if toOtherAccount || (clearContract && !rules.IsAmsterdam) {
-		if err := ibs.SubBalance(self, balance, tracing.BalanceDecreaseSelfdestruct); err != nil {
+		if err := ts.SubBalance(self, balance, tracing.BalanceDecreaseSelfdestruct); err != nil {
 			return pc, nil, err
 		}
 	}
 	if toOtherAccount {
-		if err := ibs.AddBalance(beneficiaryAddr, balance, tracing.BalanceIncreaseSelfdestruct); err != nil {
+		if err := ts.AddBalance(beneficiaryAddr, balance, tracing.BalanceIncreaseSelfdestruct); err != nil {
 			return pc, nil, err
 		}
 	}
 	if clearContract {
 		// Amsterdam preserves any balance left in the account when the contract
 		// is cleared at transaction end.
-		if _, err := ibs.Selfdestruct(self, rules.IsAmsterdam); err != nil {
+		if _, err := ts.Selfdestruct(self, rules.IsAmsterdam); err != nil {
 			return pc, nil, err
 		}
 	}
 	if rules.IsEIPEnabled(7708) && !balance.IsZero() && toOtherAccount { // EIP-7708
-		ibs.AddLog(misc.EthTransferLog(self.Value(), beneficiaryAddr.Value(), balance))
+		ts.AddLog(misc.EthTransferLog(self.Value(), beneficiaryAddr.Value(), balance))
 	}
 	tracer := evm.Config().Tracer
 	depth := evm.callTraceDepth(evm.depth)
@@ -1625,7 +1637,7 @@ func makeLog(size int) executionFunc {
 		if evm.readOnly {
 			return pc, nil, ErrWriteProtection
 		}
-		stack, ibs := &scope.Stack, evm.TransactionState()
+		stack, ts := &scope.Stack, evm.TransactionState()
 		mStart, mSize := stack.pop2Uint64()
 		if evm.config.NoReceipts && (evm.config.Tracer == nil || evm.config.Tracer.OnLog == nil) {
 			for range size {
@@ -1634,7 +1646,7 @@ func makeLog(size int) executionFunc {
 			return pc, nil, nil
 		}
 		mem := scope.Memory.GetPtr(mStart, mSize)
-		log := ibs.AllocLog(scope.Contract.Address().Value(), size, 0)
+		log := ts.AllocLog(scope.Contract.Address().Value(), size, 0)
 		// This is a non-consensus field, but assigned here because
 		// execution/state doesn't know the current block number.
 		log.BlockNumber = hexutil.Uint64(evm.Context.BlockNumber)
@@ -1643,7 +1655,7 @@ func makeLog(size int) executionFunc {
 		}
 		// Append fills a new buffer without zeroing it before the copy.
 		log.Data = append(log.Data, mem...)
-		ibs.NotifyLog(log)
+		ts.NotifyLog(log)
 		return pc, nil, nil
 	}
 }

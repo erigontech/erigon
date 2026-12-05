@@ -520,14 +520,14 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 		if err := overrideBlockContext(traceConfig, &blockCtx); err != nil {
 			return nil, err
 		}
-		ibs := state.NewVersionedCall(state.NewHistoryReaderV3(dbtx, txNum)).WithTxContext(blockNum, txIndex)
-		defer ibs.Close()
+		ts := state.NewVersionedCall(state.NewHistoryReaderV3(dbtx, txNum)).WithTxContext(blockNum, txIndex)
+		defer ts.Close()
 
 		evmTxCtx := protocol.NewEVMTxContext(msg)
-		evm := vm.NewEVM(blockCtx, evmTxCtx, ibs, chainConfig, vmConfig)
+		evm := vm.NewEVM(blockCtx, evmTxCtx, ts, chainConfig, vmConfig)
 
 		gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
-		ibs.SetHooks(ot.Tracer().Hooks)
+		ts.SetHooks(ot.Tracer().Hooks)
 
 		if ot.Tracer() != nil && ot.Tracer().Hooks.OnTxStart != nil {
 			ot.Tracer().OnTxStart(evm.GetVMContext(), txn, msg.From())
@@ -559,7 +559,7 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 			ot.Tracer().EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
 		}
 		traceResult.Output = bytes.Clone(execResult.ReturnData)
-		if err := ethapi.FinalizeCallTx(ibs, evm.ChainRules()); err != nil {
+		if err := ethapi.FinalizeCallTx(ts, evm.ChainRules()); err != nil {
 			return nil, err
 		}
 		return traceResult, nil
@@ -762,20 +762,21 @@ func (api *TraceAPIImpl) callBlock(
 	cachedReader := state.NewCachedReader(stateReader, stateCache)
 	noop := state.NewNoopWriter()
 	cachedWriter := state.NewCachedWriter(noop, stateCache)
-	ibs := state.NewVersionedBlock(cachedReader)
-	defer ibs.Close()
-	// The block-start system calls come before tx 0, as block execution runs them.
-	ibs.SetTxContext(block.NumberU64(), -1)
 
 	logger := log.New("component", "trace_filtering")
 	consensusHeaderReader := consensuschain.NewReader(cfg, dbtx, api._blockReader, logger)
-	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader, block.HeaderNoCopy(), cfg, ibs, logger, nil)
+	// The block-start system calls come before tx 0, as block execution runs them.
+	startState := state.AcquireExec(cachedReader, nil, block.NumberU64(), -1)
+	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader, block.HeaderNoCopy(), cfg, startState, logger, nil)
 	if err != nil {
+		state.ReleaseExec(startState)
 		return nil, nil, err
 	}
-	if err := ethapi.FinalizeCallTxTo(ibs, rules, cachedWriter); err != nil {
+	if err := ethapi.FinalizeCallTxTo(startState, rules, cachedWriter); err != nil {
+		state.ReleaseExec(startState)
 		return nil, nil, err
 	}
+	state.ReleaseExec(startState)
 
 	msgs := make([]*types.Message, len(txs))
 	for i, txn := range txs {
@@ -798,7 +799,7 @@ func (api *TraceAPIImpl) callBlock(
 	// so workers never share mutable state and need no conflict detection.
 	// vmTrace is excluded because the parallel path does not initialise
 	// traceResult.VmTrace.
-	// Parallel leaves ibs at InitializeBlockExecution only; block-end system
+	// Parallel leaves ts at InitializeBlockExecution only; block-end system
 	// calls (AuRa rewards) rebuild post-tx state from history below.
 	hasStateDiff := false
 	hasVmTrace := false
@@ -830,16 +831,17 @@ func (api *TraceAPIImpl) callBlock(
 	canParallel := isHistoricalStateReader && !hasStateDiff && !hasVmTrace && len(txs) > 1 && !api.remoteBlocks
 	// When BlockOverrides reshape tx execution, keep the history reader pinned
 	// at baseTxNum. Advancing it would let a cache miss pull canonical writes
-	// that the overridden replay never made; ibs already carries the simulated
+	// that the overridden replay never made; ts already carries the simulated
 	// post-state for the reward syscall.
 	freezeHistoryForOverrides := withSyscall != nil && hasBlockOverrides
 	if canParallel && !freezeHistoryForOverrides {
 		traces, cmErr = api.doCallBlockParallel(ctx, dbtx, baseTxNum, txs, msgs, callParams, header, traceConfig)
 		usedParallel = cmErr == nil
 	}
+	bs := state.NewBlockState(nil)
 	if errors.Is(cmErr, errNoReplayReadTx) {
 		advanceTxNum := !freezeHistoryForOverrides
-		traces, _, cmErr = api.doCallBlock(ctx, dbtx, stateReader, stateCache, cachedWriter, ibs, txs, msgs, callParams,
+		traces, _, cmErr = api.doCallBlock(ctx, dbtx, stateReader, stateCache, cachedWriter, cachedReader, bs, txs, msgs, callParams,
 			header, true /* requireCanonical */, advanceTxNum, false /* noBaseFee */, traceConfig, nil /* overrides */)
 	}
 
@@ -847,7 +849,8 @@ func (api *TraceAPIImpl) callBlock(
 		return nil, nil, cmErr
 	}
 	// Withdrawals and the block-end system calls see every tx.
-	ibs.SetTxContext(block.NumberU64(), len(txs))
+	endState := state.AcquireExec(cachedReader, bs, block.NumberU64(), len(txs))
+	defer state.ReleaseExec(endState)
 
 	// Collect balance diffs for beacon chain withdrawals; prev is read only when stateDiff is requested.
 	wdiffs := make([]withdrawalBalanceDiff, 0, len(block.Withdrawals()))
@@ -857,11 +860,11 @@ func (api *TraceAPIImpl) callBlock(
 		if hasStateDiff {
 			addr := accounts.InternAddress(w.Address)
 			var err error
-			prev, err = ibs.GetBalance(addr)
+			prev, err = endState.GetBalance(addr)
 			if err != nil {
 				return nil, nil, err
 			}
-			existed, err = ibs.Exist(addr)
+			existed, err = endState.Exist(addr)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -883,7 +886,7 @@ func (api *TraceAPIImpl) callBlock(
 	// IBS only on the first syscall. Ethash and post-Merge CalculateRewards
 	// often never call syscall, so eager allocation would be wasted on every
 	// mainnet trace_block (issue #26963).
-	syscallIbs := ibs
+	syscallIbs := endState
 	var parallelRewardIbs *state.TransactionState
 	syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
 		ibsForCall := syscallIbs
@@ -891,8 +894,7 @@ func (api *TraceAPIImpl) callBlock(
 			if parallelRewardIbs == nil {
 				// History at baseTxNum+len(txs) is the block-end txNum: after all
 				// user txs, before the reward call's own writes.
-				parallelRewardIbs = state.NewVersionedCall(state.NewHistoryReaderV3(dbtx, baseTxNum+uint64(len(txs))))
-				parallelRewardIbs.SetTxContext(block.NumberU64(), len(txs))
+				parallelRewardIbs = state.NewVersionedCall(state.NewHistoryReaderV3(dbtx, baseTxNum+uint64(len(txs)))).WithTxContext(block.NumberU64(), len(txs))
 			}
 			ibsForCall = parallelRewardIbs
 		}
@@ -971,8 +973,8 @@ func (api *TraceAPIImpl) doCallBlockParallel(
 
 		return func(txIndex int) error {
 			msg := msgs[txIndex]
-			workerIbs := state.NewVersionedCall(state.NewHistoryReaderV3(workerTx, baseTxNum+uint64(txIndex))).WithTxContext(blockCtx.BlockNumber, txIndex)
-			defer workerIbs.Close()
+			workerTs := state.NewVersionedCall(state.NewHistoryReaderV3(workerTx, baseTxNum+uint64(txIndex))).WithTxContext(blockCtx.BlockNumber, txIndex)
+			defer workerTs.Close()
 
 			traceResult := &TraceCallResult{Trace: []*ParityTrace{}, TransactionHash: callParams[txIndex].txHash}
 
@@ -986,10 +988,10 @@ func (api *TraceAPIImpl) doCallBlockParallel(
 			tracer := ot.Tracer()
 			vmConfig := vm.Config{Tracer: tracer.Hooks}
 
-			workerIbs.SetHooks(tracer.Hooks)
+			workerTs.SetHooks(tracer.Hooks)
 
 			txCtx := protocol.NewEVMTxContext(msg)
-			evm := vm.NewEVM(blockCtx, txCtx, workerIbs, chainConfig, vmConfig)
+			evm := vm.NewEVM(blockCtx, txCtx, workerTs, chainConfig, vmConfig)
 			gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
 
 			if tracer.Hooks.OnTxStart != nil {
@@ -1006,7 +1008,7 @@ func (api *TraceAPIImpl) doCallBlockParallel(
 				tracer.Hooks.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
 			}
 
-			if err := ethapi.FinalizeCallTx(workerIbs, chainRules); err != nil {
+			if err := ethapi.FinalizeCallTx(workerTs, chainRules); err != nil {
 				return err
 			}
 
@@ -1067,16 +1069,16 @@ func (api *TraceAPIImpl) callTransaction(
 	cachedReader := state.NewCachedReader(stateReader, stateCache)
 	noop := state.NewNoopWriter()
 	cachedWriter := state.NewCachedWriter(noop, stateCache)
-	ibs := state.NewVersionedCall(cachedReader)
-	defer ibs.Close()
+	ts := state.NewVersionedCall(cachedReader)
+	defer ts.Close()
 
 	logger := log.New("component", "trace_filtering")
 	consensusHeaderReader := consensuschain.NewReader(cfg, dbtx, api._blockReader, logger)
-	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader, header, cfg, ibs, logger, nil)
+	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader, header, cfg, ts, logger, nil)
 	if err != nil {
 		return nil, err
 	}
-	if err := ethapi.FinalizeCallTxTo(ibs, rules, cachedWriter); err != nil {
+	if err := ethapi.FinalizeCallTxTo(ts, rules, cachedWriter); err != nil {
 		return nil, err
 	}
 
@@ -1086,7 +1088,7 @@ func (api *TraceAPIImpl) callTransaction(
 		traceTypes: traceTypes,
 	}
 
-	return api.doCall(ctx, dbtx, stateReader, stateCache, cachedWriter, ibs, txn, callParam,
+	return api.doCall(ctx, dbtx, stateReader, stateCache, cachedWriter, ts, txn, callParam,
 		header, true /* requireCanonical */, txIndex, traceConfig)
 }
 

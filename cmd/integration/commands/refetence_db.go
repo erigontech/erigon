@@ -94,7 +94,10 @@ var cmdMdbxToMdbx = &cobra.Command{
 		if toChaindata == "" {
 			return errors.New("--chaindata.to is required: it names the db to copy --chaindata into")
 		}
-		from, to := backup.OpenPair(chaindata, toChaindata, dbcfg.ChainDB, 0, logger)
+		from, to, err := backup.OpenPair(chaindata, toChaindata, dbcfg.ChainDB, 0, logger)
+		if err != nil {
+			return err
+		}
 		return backup.Kv2kv(ctx, from, to, nil, logger)
 	},
 }
@@ -348,7 +351,7 @@ func fToMdbx(ctx context.Context, logger log.Logger, to string) error {
 
 MainLoop:
 	for {
-		bucket := ""
+		bucket, dupSort := "", false
 		for { // header
 			if !fileScanner.Scan() {
 				break
@@ -362,6 +365,9 @@ MainLoop:
 			if ok && k == "database" {
 				bucket = v
 			}
+			if ok && k == "dupsort" {
+				dupSort = v == "1"
+			}
 		}
 		err = fileScanner.Err()
 		if err != nil {
@@ -369,6 +375,9 @@ MainLoop:
 		}
 		if bucket == "" {
 			panic("bucket not parse")
+		}
+		if dupSort != (dst.AllTables()[bucket].Flags&kv.DupSort != 0) {
+			return fmt.Errorf("table %s in the dump has other flags than in %s", bucket, to)
 		}
 
 		c, err := dstTx.RwCursor(bucket)
