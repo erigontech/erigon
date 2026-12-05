@@ -1407,14 +1407,16 @@ func (e *EngineServer) HandleForkChoice(
 		status == execmodule.ExecutionStatusTooFarAway {
 		return &engine_types.PayloadStatus{Status: engine_types.SyncingStatus}, nil
 	}
+	latestValidHash := &result.LatestValidHash
 	if status == execmodule.ExecutionStatusBadBlock {
-		ancestorHash := chainreader.ForkChoiceValidAncestor(header.ParentHash, result.LatestValidHash)
-		ancestor, lookupErr := e.blockDownloader.ResolveValidAncestor(ctx, ancestorHash)
-		return e.recordBadBlock(headerHash, header.ParentHash, result.ValidationError, ancestor, lookupErr)
+		latestValidHash, err = e.blockDownloader.ReportForkChoiceRejection(ctx, result, headerHash, header.ParentHash)
+		if err != nil {
+			return nil, err
+		}
 	}
 	payloadStatus := &engine_types.PayloadStatus{
 		Status:          convertGrpcStatusToEngineStatus(status),
-		LatestValidHash: &result.LatestValidHash,
+		LatestValidHash: latestValidHash,
 	}
 
 	if result.ValidationError != "" {

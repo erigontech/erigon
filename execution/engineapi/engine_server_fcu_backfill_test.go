@@ -22,15 +22,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/engineapi/engine_block_downloader"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/execmodule"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/p2p"
+	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
+	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
@@ -38,6 +45,73 @@ import (
 type initialHeaderRecorder struct {
 	p2p.Fetcher
 	requested chan common.Hash
+}
+
+type rejectingHeaderEngine struct {
+	rules.Engine
+	rejected common.Hash
+}
+
+func (e *rejectingHeaderEngine) VerifyHeader(chain rules.ChainHeaderReader, header *types.Header, seal bool) error {
+	if header.Hash() == e.rejected {
+		return rules.ErrInvalidBlock
+	}
+	return e.Engine.VerifyHeader(chain, header, seal)
+}
+
+func TestForkchoiceRejectsStoredHeaderAndItsDescendants(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		parentValidated bool
+	}{{"validated parent", true}, {"parent awaiting validation", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			engine := &rejectingHeaderEngine{Engine: merge.NewFaker(ethash.NewFaker())}
+			m := execmoduletester.New(t, execmoduletester.WithEngine(engine),
+				execmoduletester.WithGenesisSpec(&types.Genesis{Config: preCancunChainConfig(), Difficulty: uint256.NewInt(1)}))
+			srv := newEngineServerWithReorgDepth(t, m, m.ExecModule, 0)
+			chain, err := m.GenerateChain(4, nil)
+			require.NoError(t, err)
+			parent, rejected, child, head := chain.Blocks[0], chain.Blocks[1], chain.Blocks[2], chain.Blocks[3]
+			_, err = m.InsertBlocks(ctx, chain.Blocks[:1])
+			require.NoError(t, err)
+			var wantAncestor *common.Hash
+			if tc.parentValidated {
+				require.Equal(t, engine_types.ValidStatus, forkchoiceV2AndWait(t, srv, parent.Hash()).Status)
+				wantAncestor = new(parent.Hash())
+			}
+
+			// The rejected body is already on disk. Its descendants are only in the insertion overlay.
+			require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error { return rawdb.WriteBlock(tx, rejected) }))
+			_, err = m.InsertBlocks(ctx, chain.Blocks[1:])
+			require.NoError(t, err)
+			engine.rejected = rejected.Hash()
+			status := forkchoiceV2AndWait(t, srv, head.Hash())
+			require.Equal(t, engine_types.InvalidStatus, status.Status)
+			t.Run("latest valid ancestor", func(t *testing.T) {
+				require.Equal(t, wantAncestor, status.LatestValidHash)
+			})
+			t.Run("stored bodies", func(t *testing.T) {
+				fresh := newEngineServerWithReorgDepth(t, m, m.ExecModule, 0)
+				v1, v2 := bodiesServedByHash(t, fresh, parent.Hash(), rejected.Hash(), child.Hash(), head.Hash())
+				require.Equal(t, []bool{true, false, false, false}, v1)
+				require.Equal(t, v1, v2)
+				require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+					body, err := rawdb.ReadRawBody(tx, rejected.Hash(), rejected.NumberU64())
+					require.Nil(t, body)
+					return err
+				}))
+			})
+			if !tc.parentValidated {
+				require.Equal(t, engine_types.ValidStatus, forkchoiceV2AndWait(t, srv, parent.Hash()).Status)
+			}
+			for _, block := range chain.Blocks[1:] {
+				status := forkchoiceV2AndWait(t, srv, block.Hash())
+				require.Equal(t, engine_types.InvalidStatus, status.Status)
+				require.Equal(t, new(parent.Hash()), status.LatestValidHash)
+			}
+		})
+	}
 }
 
 func (f *initialHeaderRecorder) FetchHeadersBackwards(_ context.Context, hash common.Hash, _ uint64, _ *p2p.PeerId, _ ...p2p.FetcherOption) (p2p.FetcherResponse[[]*types.Header], error) {

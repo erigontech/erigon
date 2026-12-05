@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -130,6 +131,10 @@ func (e *EngineBlockDownloader) ReportBadHeader(badHeader common.Hash, latestVal
 func (e *EngineBlockDownloader) ReportBadHeaderWithParent(badHeader, parent common.Hash, ancestor ValidAncestor, validationErr string) *common.Hash {
 	e.lock.Lock()
 	defer e.lock.Unlock()
+	return e.reportBadHeaderLocked(badHeader, parent, ancestor, validationErr).latestValidHash()
+}
+
+func (e *EngineBlockDownloader) reportBadHeaderLocked(badHeader, parent common.Hash, ancestor ValidAncestor, validationErr string) ValidAncestor {
 	entry, _ := e.badHeaders.Peek(badHeader)
 	entry.ValidationErr = validationErr
 	if parent != (common.Hash{}) {
@@ -139,7 +144,7 @@ func (e *EngineBlockDownloader) ReportBadHeaderWithParent(badHeader, parent comm
 		entry.ancestor = ancestor
 	}
 	e.badHeaders.Add(badHeader, entry)
-	return entry.ancestor.latestValidHash()
+	return entry.ancestor
 }
 
 func (e *EngineBlockDownloader) IsBadHeader(h common.Hash) (bad bool, latestValidHash *common.Hash, validationErr string) {
@@ -190,6 +195,30 @@ func (e *EngineBlockDownloader) reportRejectedDownload(ctx context.Context, conf
 		e.ReportBadHeaderWithParent(hash, common.Hash{}, ancestor, reason)
 	}
 	return err
+}
+
+// ReportForkChoiceRejection keeps the parent links after the execution module removes
+// rejected headers. A download may also know that the requested block descends from its batch tip.
+func (e *EngineBlockDownloader) ReportForkChoiceRejection(ctx context.Context, result execmodule.ForkChoiceResult, head, parent common.Hash, descendants ...common.Hash) (*common.Hash, error) {
+	hashes := []common.Hash{head}
+	confirmed := result.LatestValidHash
+	if rejected := result.RejectedHeaders; rejected != nil {
+		hashes, parent = rejected.Hashes, rejected.ParentHash
+	} else if confirmed != parent {
+		// An older recovery checkpoint can still have valid descendants.
+		confirmed = common.Hash{}
+	}
+	ancestor, err := e.ResolveValidAncestor(ctx, confirmed)
+	e.lock.Lock()
+	defer e.lock.Unlock()
+	for _, hash := range slices.Backward(hashes) {
+		ancestor = e.reportBadHeaderLocked(hash, parent, ancestor, result.ValidationError)
+		parent = hash
+	}
+	for _, hash := range descendants {
+		e.reportBadHeaderLocked(hash, common.Hash{}, ancestor, result.ValidationError)
+	}
+	return ancestor.latestValidHash(), err
 }
 
 func (e *EngineBlockDownloader) Status() Status {
@@ -402,33 +431,31 @@ func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *
 			lastValidHash,
 		)
 	}
-	fcuStatus, validationErr, executorHead, err := e.chainRW.UpdateForkChoice(ctx, block.Hash(), common.Hash{}, common.Hash{}, 0)
+	result, err := e.chainRW.UpdateForkChoiceResult(ctx, block.Hash(), common.Hash{}, common.Hash{}, 0)
 	if err != nil {
 		return err
 	}
-	if fcuStatus == execmodule.ExecutionStatusTooFarAway {
+	if result.Status == execmodule.ExecutionStatusTooFarAway {
 		e.logger.Debug(
 			"[EngineBlockDownloader] continuing block batch download after fork choice answered too far away",
 			"tip", block.Hash(),
-			"executorHead", executorHead,
-			"err", common.Deref(validationErr),
+			"executorHead", result.LatestValidHash,
+			"err", result.ValidationError,
 		)
 		return nil
 	}
-	if fcuStatus == execmodule.ExecutionStatusBadBlock {
-		ve := common.Deref(validationErr)
-		ancestor := chainreader.ForkChoiceValidAncestor(block.ParentHash(), executorHead)
-		if err := e.reportRejectedDownload(ctx, ancestor, ve, block.Hash(), requested); err != nil {
+	if result.Status == execmodule.ExecutionStatusBadBlock {
+		if _, err := e.ReportForkChoiceRejection(ctx, result, block.Hash(), block.ParentHash(), requested); err != nil {
 			return err
 		}
-		return fmt.Errorf("bad block when updating fork choice for batch download: tip=%s, err=%s", block.Hash(), ve)
+		return fmt.Errorf("bad block when updating fork choice for batch download: tip=%s, err=%s", block.Hash(), result.ValidationError)
 	}
-	if fcuStatus != execmodule.ExecutionStatusSuccess {
+	if result.Status != execmodule.ExecutionStatusSuccess {
 		return fmt.Errorf(
 			"unsuccessful status when updating fork choice for batch download: status=%s, tip=%s, executorHead=%s",
-			fcuStatus,
+			result.Status,
 			block.Hash(),
-			executorHead,
+			result.LatestValidHash,
 		)
 	}
 	return nil
