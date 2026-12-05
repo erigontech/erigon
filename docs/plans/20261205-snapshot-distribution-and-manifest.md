@@ -113,7 +113,8 @@ different objects (see `docs/domain-epoch-unwind.md`).
 several:
 
 - one single-file torrent per data file (no BEP 47 pad files are needed);
-- `name` = the file name, `piece length` = 2 MiB (the current constant), no extra info keys;
+- `name` = the file name, `piece length` = **8 MiB** (expected; today's constant is 2 MiB), no
+  extra info keys;
 - hybrid era: `meta version = 2`, `file tree`, plus the v1 `length` and `pieces`.
 
 **Hybrid era.** The info dict contains the v1 `pieces` (SHA-1 per piece), which cannot be
@@ -175,7 +176,7 @@ All anchors are checked behind `ProofRootVerifier`.
 
 ### 8.1 Encoding
 
-- **Systematic Reed–Solomon over pieces.** A piece (2 MiB) is a shard. The data file is the
+- **Systematic Reed–Solomon over pieces.** A piece (8 MiB) is a shard; a 4 GiB file has 512 of them. The data file is the
   systematic part and stays byte-identical on disk.
 - **Striped.** Pieces are grouped into stripes of `k` data pieces with `m` parity pieces each.
   Serving or rebuilding one parity block reads `k` blocks, not the whole file. With
@@ -198,8 +199,14 @@ or random) is open.
 A stripe is recoverable while any `k` of its `k + m` pieces exist. Sampling therefore runs
 **per stripe**: a uniform sample over the whole file can miss one unrecoverable stripe. With
 `m = k`, an unrecoverable stripe misses at least half its pieces, so `s` samples on that stripe
-detect it with probability `1 − 2^-s`. A sample is one 16 KiB block of a randomly chosen piece,
-verified against the data or parity root. The choice of samples stays local to the sampler.
+detect it with probability `1 − 2^-s`.
+
+**Sampling is at the chunk level.** A sample is one 16 KiB chunk (a v2 leaf block) of a randomly
+chosen piece, verified against the data or parity root, never a whole 8 MiB piece. Its proof is
+the chunk's path inside the piece (9 hashes for 8 MiB = 2^9 chunks) plus the piece's path to the
+root (from the piece layer), about 1 KiB in all for a 4 GiB file. Both come from BEP 52 hash
+requests or the piece layer, so chunk-level sampling needs v2 torrents. The choice of samples
+stays local to the sampler.
 
 Repair: fetch any `k` pieces of a stripe, decode, re-encode the missing pieces, check them
 against the roots, seed them.
@@ -250,7 +257,7 @@ Without it, sampling is only meaningful if the parity root is trusted. The proof
 - **A hybrid infohash cannot be derived from the content root**, because it covers the SHA-1
   `pieces`. Only a v2-only infohash can be (§5).
 
-HTTP transports remain possible but peripheral: a plain HTTP source can serve 2 MiB-aligned
+HTTP transports remain possible but peripheral: a plain HTTP source can serve piece-aligned
 ranges that are checked against the piece layer of the same root.
 
 ## 11. Open questions
@@ -260,8 +267,9 @@ ranges that are checked against the piece layer of the same root.
 3. Whether producers store parity or compute it on request.
 4. Encoding proof: prover cost, proof size, field (§8.4).
 5. Absence proofs for `.ef` (§7); depends on KeyIndex persistence on the qmtree track.
-6. Block-level (16 KiB) verification for sparse reads: anacrolix decodes BEP 52 hash messages,
-   but whether its reader can verify below piece size is unverified.
+6. Chunk-level (16 KiB) proofs for sampling and sparse reads: anacrolix decodes BEP 52 hash
+   messages, but whether it can serve and request chunk-level proofs, and verify below piece
+   size, is unverified. Sampling depends on it.
 7. Whether `preverified.toml` carries the v2 infohash, which would make the pinned genesis
    independent of SHA-1 (G2).
 
@@ -332,8 +340,10 @@ Behaviour changes follow TDD (see `CLAUDE.md`).
 ### N5 — Sampling, repair, carriers
 
 - Per-stripe sampling and repair (§8.3), off by default.
-- On v1 a sample is a whole piece checked against the v1 piece hash (2 MiB, not 16 KiB). The
-  procedure does not change when v2 brings block-level proofs, only the sample size.
+- Samples are 16 KiB chunks with Merkle proofs (§8.3). v1 piece hashes cannot verify a chunk, so
+  on v1 this step builds and tests the procedure, the per-stripe selection and repair against
+  roots recorded in N2, with proofs computed locally in tests. Sampling over the network starts
+  with G1, through BEP 52 hash requests (open question 6).
 - A carrier mode: hold and serve pieces without running the chain. Decide open question 1.
 - **Exit:** a carrier-only fleet keeps a file recoverable after every full seeder leaves.
 
