@@ -411,7 +411,7 @@ func TestBlockServiceSharesStorageBackoffAcrossPendingWrites(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		db := &blockWriteOutageDB{RwDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB)}
 		db.failing.Store(true)
-		service := &blockService{db: db, forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+		service := &blockService{db: db, forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 		var roots [][32]byte
 		for slot := uint64(1); slot <= 8; slot++ {
 			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
@@ -470,7 +470,7 @@ func TestBlockServiceExpiresJobsDuringStorageFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		db := &blockWriteOutageDB{RwDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB)}
 		db.failing.Store(true)
-		service := &blockService{db: db, forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+		service := &blockService{db: db, forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 		handles := make(map[[32]byte]PublishedBlockJob)
 		for slot := uint64(1); slot <= 8; slot++ {
 			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
@@ -521,7 +521,7 @@ func TestPublishedBlockJobBacksOffExecutionFailures(t *testing.T) {
 		{name: "interleaved with missing segment", interveningError: forkchoice.ErrMissingSegment},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+			service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 			root, err := block.Block.HashSSZ()
 			require.NoError(t, err)
@@ -571,7 +571,7 @@ func TestPublishedBlockJobUpgradeResetsExecutionBackoff(t *testing.T) {
 			require.NoError(t, err)
 			fcu := mock_services.NewForkChoiceStorageMock(t)
 			fcu.OnBlockErr = forkchoice.ErrNewPayloadNoStatus
-			service := &blockService{db: mdbxtest.NewTestDB(t, dbcfg.ChainDB), forkchoiceStore: fcu}
+			service := &blockService{db: mdbxtest.NewTestDB(t, dbcfg.ChainDB), forkchoiceStore: fcu, gossipImportTimeout: time.Minute}
 			if previousStore == "block-only" {
 				service.ScheduleBlockForLaterProcessing(block)
 			} else {
@@ -606,7 +606,7 @@ func TestPublishedBlockJobUpgradeResetsExecutionBackoff(t *testing.T) {
 }
 
 func TestPublishedBlockJobBackoffDoesNotExtendExpiry(t *testing.T) {
-	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
