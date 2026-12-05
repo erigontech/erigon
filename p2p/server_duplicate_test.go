@@ -73,12 +73,10 @@ func keysOrdered() (lower, higher *ecdsa.PrivateKey) {
 	return b, a
 }
 
-// dupTestServer starts a server whose every connection to remote is held open.
-func dupTestServer(t *testing.T, local, remote *ecdsa.PrivateKey) (*Server, func() []*heldTransport) {
-	var (
-		mu         sync.Mutex
-		transports []*heldTransport
-	)
+// dupTestServer starts a server whose every connection is held open. Each
+// connection takes the key and capabilities of the next connect call.
+func dupTestServer(t *testing.T, local *ecdsa.PrivateKey, mod func(*Config)) (*Server, *heldConns) {
+	h := &heldConns{}
 	config := Config{
 		PrivateKey:      local,
 		MaxPeers:        10,
@@ -87,33 +85,55 @@ func dupTestServer(t *testing.T, local, remote *ecdsa.PrivateKey) (*Server, func
 		NoDiscovery:     true,
 		Protocols:       []Protocol{discard},
 	}
+	if mod != nil {
+		mod(&config)
+	}
 	srv := &Server{
 		Config: config,
 		newTransport: func(net.Conn, *ecdsa.PublicKey) transport {
-			h := &heldTransport{
-				pubkey: &remote.PublicKey,
-				phs:    protoHandshake{Pubkey: crypto.MarshalPubkey(&remote.PublicKey), Caps: []Cap{discard.cap()}},
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			tr := &heldTransport{
+				pubkey: &h.key.PublicKey,
+				phs:    protoHandshake{Pubkey: crypto.MarshalPubkey(&h.key.PublicKey), Caps: h.caps},
 				closed: make(chan struct{}),
 			}
-			mu.Lock()
-			transports = append(transports, h)
-			mu.Unlock()
-			return h
+			h.transports = append(h.transports, tr)
+			return tr
 		},
 	}
 	require.NoError(t, srv.TestStart(log.New()))
 	t.Cleanup(srv.Stop)
-	return srv, func() []*heldTransport {
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]*heldTransport(nil), transports...)
-	}
+	h.srv = srv
+	return srv, h
 }
 
-func setupHeldConn(t *testing.T, srv *Server, flags connFlag, dest *enode.Node) error {
+type heldConns struct {
+	srv        *Server
+	mu         sync.Mutex
+	key        *ecdsa.PrivateKey
+	caps       []Cap
+	transports []*heldTransport
+}
+
+// connect sets up a connection to key. Outbound connections dial its node.
+func (h *heldConns) connect(t *testing.T, flags connFlag, key *ecdsa.PrivateKey, caps []Cap) error {
+	h.mu.Lock()
+	h.key, h.caps = key, caps
+	h.mu.Unlock()
+	var dest *enode.Node
+	if flags&inboundConn == 0 {
+		dest = enode.NewV4(&key.PublicKey, net.IP{127, 0, 0, 1}, 30303, 30303)
+	}
 	fd, other := net.Pipe()
 	t.Cleanup(func() { fd.Close(); other.Close() })
-	return srv.SetupConn(fd, flags, dest)
+	return h.srv.SetupConn(fd, flags, dest)
+}
+
+func (h *heldConns) get() []*heldTransport {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]*heldTransport(nil), h.transports...)
 }
 
 // When two nodes dial each other at once, each side must keep the same
@@ -121,32 +141,105 @@ func setupHeldConn(t *testing.T, srv *Server, flags connFlag, dest *enode.Node) 
 // other kept and the pair ends with none.
 func TestServerKeepsTheConnectionTheLowerIDDialled(t *testing.T) {
 	remote, local := keysOrdered()
-	srv, transports := dupTestServer(t, local, remote)
-	remoteNode := enode.NewV4(&remote.PublicKey, net.IP{127, 0, 0, 1}, 30303, 30303)
+	srv, conns := dupTestServer(t, local, nil)
 
-	require.NoError(t, setupHeldConn(t, srv, dynDialedConn, remoteNode))
-	require.NoError(t, setupHeldConn(t, srv, inboundConn, nil))
+	require.NoError(t, conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}))
+	require.NoError(t, conns.connect(t, inboundConn, remote, []Cap{discard.cap()}))
 
 	require.Eventually(t, func() bool {
 		ps := srv.Peers()
 		return len(ps) == 1 && ps[0].Inbound()
 	}, 2*time.Second, 10*time.Millisecond, "the inbound connection, dialled by the lower ID, is the peer")
-	ts := transports()
+	ts := conns.get()
 	require.Len(t, ts, 2)
 	require.True(t, ts[0].isClosed(), "the connection this node dialled was closed")
 	require.False(t, ts[1].isClosed(), "the connection the lower ID dialled stays open")
 }
 
+// Subscribers track peers by node ID, so the replacement must not start before
+// the Drop event of the peer it replaces is published.
+func TestServerPublishesTheDropBeforeTheReplacementStarts(t *testing.T) {
+	remote, local := keysOrdered()
+	srv, conns := dupTestServer(t, local, nil)
+	replacementStarted := make(chan struct{})
+	srv.newPeerHook = func(p *Peer) {
+		if p.Inbound() {
+			close(replacementStarted)
+		}
+	}
+	events := make(chan *PeerEvent) // unbuffered: the Drop stays unpublished until read
+	sub := srv.SubscribeEvents(events)
+	defer sub.Unsubscribe()
+
+	errc := make(chan error, 1)
+	go func() { errc <- conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}) }()
+	require.Equal(t, PeerEventTypeAdd, (<-events).Type)
+	require.NoError(t, <-errc)
+	go func() { errc <- conns.connect(t, inboundConn, remote, []Cap{discard.cap()}) }()
+
+	select {
+	case <-replacementStarted:
+		t.Fatal("the replacement started before the Drop of the peer it replaces was published")
+	case <-time.After(200 * time.Millisecond):
+	}
+	require.Equal(t, PeerEventTypeDrop, (<-events).Type)
+	require.Equal(t, PeerEventTypeAdd, (<-events).Type)
+	require.NoError(t, <-errc)
+}
+
 func TestServerRefusesADuplicateTheHigherIDDialled(t *testing.T) {
 	local, remote := keysOrdered()
-	srv, transports := dupTestServer(t, local, remote)
-	remoteNode := enode.NewV4(&remote.PublicKey, net.IP{127, 0, 0, 1}, 30303, 30303)
+	srv, conns := dupTestServer(t, local, nil)
 
-	require.NoError(t, setupHeldConn(t, srv, dynDialedConn, remoteNode))
-	require.ErrorIs(t, setupHeldConn(t, srv, inboundConn, nil), DiscAlreadyConnected)
+	require.NoError(t, conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}))
+	require.ErrorIs(t, conns.connect(t, inboundConn, remote, []Cap{discard.cap()}), DiscAlreadyConnected)
 
 	ps := srv.Peers()
 	require.Len(t, ps, 1)
 	require.False(t, ps[0].Inbound())
-	require.False(t, transports()[0].isClosed())
+	require.False(t, conns.get()[0].isClosed())
+}
+
+// A preferred duplicate the server would not admit must not evict the peer it
+// duplicates, or the pair ends with no connection.
+func TestServerKeepsThePeerWhenThePreferredDuplicateIsRefused(t *testing.T) {
+	tests := []struct {
+		name    string
+		mod     func(*Config)
+		prepare func(t *testing.T, conns *heldConns)
+		caps    []Cap
+		wantErr error
+	}{
+		{name: "no matching capabilities", wantErr: DiscAlreadyConnected},
+		{
+			name: "inbound quota full",
+			mod:  func(c *Config) { c.MaxPeers, c.NoDial, c.DialRatio = 2, false, 2 },
+			prepare: func(t *testing.T, conns *heldConns) {
+				require.NoError(t, conns.connect(t, inboundConn, newkey(), []Cap{discard.cap()}))
+			},
+			caps:    []Cap{discard.cap()},
+			wantErr: DiscTooManyPeers,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			remote, local := keysOrdered()
+			srv, conns := dupTestServer(t, local, tt.mod)
+			require.NoError(t, conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}))
+			if tt.prepare != nil {
+				tt.prepare(t, conns)
+			}
+			require.ErrorIs(t, conns.connect(t, inboundConn, remote, tt.caps), tt.wantErr)
+
+			require.False(t, conns.get()[0].isClosed(), "the working peer stays connected")
+			require.Eventually(t, func() bool {
+				for _, p := range srv.Peers() {
+					if p.ID() == enode.PubkeyToIDV4(&remote.PublicKey) {
+						return !p.Inbound()
+					}
+				}
+				return false
+			}, 2*time.Second, 10*time.Millisecond)
+		})
+	}
 }
