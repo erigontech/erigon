@@ -155,3 +155,28 @@ func (e *logOnFinalizeEngine) FinalizeAndAssemble(config *chain.Config, header *
 	ibs.AddLog(e.log)
 	return e.FakeEthash.FinalizeAndAssemble(config, header, ibs, txs, uncles, receipts, withdrawals, chain, syscall, call, logger)
 }
+
+func TestExecuteBlockEphemerallyNumbersOnLogBlockWide(t *testing.T) {
+	t.Parallel()
+	engine := &logOnFinalizeEngine{FakeEthash: ethash.NewFaker(), log: &types.Log{Address: common.HexToAddress("0xfeed")}}
+	initEngine := &logOnInitializeEngine{logOnFinalizeEngine: engine}
+	block := types.NewBlock(&types.Header{Number: *uint256.NewInt(1), GasLimit: 1_000_000}, nil, nil, nil, nil, nil)
+	var indices []uint
+	hooks := &tracing.Hooks{OnLog: func(l *types.Log) { indices = append(indices, uint(l.Index)) }}
+
+	_, err := ExecuteBlockEphemerally(chain.TestChainBerlinConfig, &vm.Config{Tracer: hooks}, nil, initEngine, block,
+		state.NewNoopReader(), state.NewNoopWriter(), nil, nil, log.New())
+	require.NoError(t, err)
+	require.Equal(t, []uint{0, 1}, indices)
+}
+
+type logOnInitializeEngine struct {
+	*logOnFinalizeEngine
+}
+
+func (e *logOnInitializeEngine) Initialize(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header,
+	ibs *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
+) error {
+	ibs.AddLog(e.log)
+	return e.FakeEthash.Initialize(config, chain, header, ibs, syscall, logger, tracer)
+}
