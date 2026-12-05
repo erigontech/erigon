@@ -29,6 +29,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/execution/rlp"
 )
 
 func TestRoundtrip(t *testing.T) {
@@ -58,6 +59,30 @@ func TestRoundtrip(t *testing.T) {
 		if have != want {
 			t.Errorf("test %d: have\n%v\nwant:\n%v\n", i, have, want)
 		}
+	}
+}
+
+func TestRoundtripLargeElement(t *testing.T) {
+	t.Parallel()
+
+	payload := bytes.Repeat([]byte{0xff}, 40*1024)
+	want, err := rlp.EncodeToBytes(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out strings.Builder
+	in := newInStream(bytes.NewReader(want), 0)
+	if err := rlpToText(in, &out); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := textToRlp(strings.NewReader(out.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("roundtrip mismatch")
 	}
 }
 

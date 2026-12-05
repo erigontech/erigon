@@ -83,9 +83,9 @@ func TestJSONLoggerHaltedStepHasErrorAndNoCost(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
 			l := NewJSONLogger(&LogConfig{EnableMemory: true, EnableReturnData: true}, &buf)
-			ibs := &mockIBS{}
-			l.env = &tracing.VMContext{TransactionState: ibs, Rules: &chain.Rules{}}
-			runHaltedStep(l, ibs, tc)
+			ts := &mockIBS{}
+			l.env = &tracing.VMContext{TransactionState: ts, Rules: &chain.Rules{}}
+			runHaltedStep(l, ts, tc)
 			l.OnExitV2(0, nil, mdgas.MdGasUsage{}, nil, false)
 
 			var steps []map[string]json.RawMessage

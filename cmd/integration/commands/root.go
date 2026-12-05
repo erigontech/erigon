@@ -154,7 +154,12 @@ func openRawDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, log
 	if !applyMigrations || opts.GetLabel() != dbcfg.ChainDB {
 		return db, nil
 	}
-	if kv.HasLegacyDomainVals(db) {
+	needsUpgrade, err := migrations.NeedsUpgrade(db)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	if needsUpgrade {
 		db.Close()
 		if err := applyExclusive(); err != nil {
 			return nil, err

@@ -202,6 +202,23 @@ func (m *Migrator) VerifyVersion(db kv.RwDB, chaindata string) error {
 	return nil
 }
 
+// NeedsUpgrade reports whether db has an older schema, so Apply must run with exclusive access:
+// an older rpcdaemon that has db open checks the version only at startup.
+func NeedsUpgrade(db kv.RoDB) (bool, error) {
+	if kv.HasLegacyDomainVals(db) {
+		return true, nil
+	}
+	var older bool
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		major, minor, _, ok, err := rawdb.ReadDBSchemaVersion(tx)
+		older = ok && (major < kv.DBSchemaVersion.Major || major == kv.DBSchemaVersion.Major && minor < kv.DBSchemaVersion.Minor)
+		return err
+	}); err != nil || older {
+		return older, err
+	}
+	return HasLegacyTxLookup(db)
+}
+
 // StampVersion refuses a DB from a newer schema or one that Apply must convert, then marks it with this binary's schema.
 // It runs on every open: applied migrations are recorded outside chaindata, so a re-created chaindata has no pending ones.
 func (m *Migrator) StampVersion(db kv.RwDB, chaindata string) error {
@@ -316,9 +333,18 @@ func (m *Migrator) Apply(db kv.RwDB, migrationsDB kv.RwDB, dataDir, chaindata st
 		}
 		logger.Info("Applied migration", "name", v.Name)
 	}
+	legacyTxLookup, err := HasLegacyTxLookup(db)
+	if err != nil {
+		return fmt.Errorf("migrator.Apply: %w", err)
+	}
 	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
 		if kv.HasLegacyDomainVals(db) {
 			if err := upgradeDomainVals(tx, db.AllTables(), dirs.Tmp, logger); err != nil {
+				return err
+			}
+		}
+		if legacyTxLookup {
+			if err := upgradeTxLookup(tx, dirs.Tmp, logger); err != nil {
 				return err
 			}
 		}

@@ -17,6 +17,7 @@
 package stagedsync
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -29,10 +30,8 @@ import (
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
-	mdbx2 "github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/rawdb"
-	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -125,8 +124,7 @@ func txnLookupTransform(logPrefix string, tx kv.RwTx, blockFrom, blockTo uint64,
 
 		for i, txn := range body.Transactions {
 			binary.BigEndian.PutUint64(data[8:], firstTxNumInBlock+uint64(i)+1)
-			txHash := txn.Hash()
-			if err := next(k, txHash[:], data); err != nil {
+			if err := next(k, rawdb.TxLookupKey(blocknum, txn.Hash()), data); err != nil {
 				return err
 			}
 		}
@@ -192,78 +190,18 @@ func UnwindTxLookup(u *UnwindState, s *StageState, tx kv.RwTx, cfg TxLookupCfg, 
 	return nil
 }
 
-func PruneTxLookup(s *PruneState, tx kv.RwTx, cfg TxLookupCfg, ctx context.Context, logger log.Logger) (err error) {
+const pruneTxLookupBatch = 2_000
+
+func PruneTxLookup(s *PruneState, tx kv.RwTx, cfg TxLookupCfg, ctx context.Context) (err error) {
 	if dbg.NoPrune() {
 		return s.Done(tx)
 	}
-	logPrefix := s.LogPrefix()
 
 	blockTo := cfg.blockReader.CanPruneTo(s.ForwardProgress)
+	blockTo -= blockTo % rawdb.TxLookupBucketBlocks // only whole buckets
 	if blockTo == 0 {
 		return nil
 	}
-
-	txNumReader := cfg.blockReader.TxnumReader()
-	// blockTo is exclusive, so the range ends at its first txNum: Min(blockTo) ==
-	// Max(blockTo-1)+1. A block is [Min system][Min+1..Min+len txns][Max system] and
-	// only the txns get rows, so Max(blockTo) took every lookup blockTo has.
-	txTo, err := txNumReader.Min(ctx, tx, blockTo)
-	if err != nil {
-		return fmt.Errorf("txNumReader.Min(%d): %w", blockTo, err)
-	}
-	if txTo == 0 {
-		return nil
-	}
-
-	prevStat, err := state.GetPruneValProgress(tx, []byte(kv.TxLookup))
-	if err != nil {
-		return err
-	}
-	// A record left by the pre-fix floor carries a non-zero TxFrom. Its cursor already
-	// passed rows this floor must delete, and its TxTo came from Max(blockTo) so it
-	// always covers the new Min(blockTo) — it must not short-circuit below.
-	staleFloor := prevStat.TxFrom != 0
-
-	// A completed rotation that covers current txTo — nothing more to do.
-	if !staleFloor && prevStat.TxTo >= txTo && prevStat.ValueProgress == prune.Done {
-		return nil
-	}
-
-	// Rolling scan: preserve cursor position across txTo advances so each B-tree page
-	// is visited sequentially once per rotation instead of restarting from First() on
-	// every prune cycle. Restart on a completed rotation, and on one left by the
-	// pre-fix floor.
-	if prevStat.ValueProgress == prune.Done || staleFloor {
-		prevStat.ValueProgress = prune.First
-		prevStat.LastPrunedValue = nil
-	}
-	// A rotation may span a blockTo advance: it resumes from a cursor that already
-	// passed rows the widened range now covers. Record the bound the rotation started
-	// with, so completing it does not claim coverage it never achieved.
-	rotationTxTo := txTo
-	if prevStat.ValueProgress == prune.InProgress && prevStat.TxTo > 0 && prevStat.TxTo < txTo {
-		rotationTxTo = prevStat.TxTo
-	}
-
-	// Sync range params so TableScanningPrune won't reset the cursor mid-rotation.
-	prevStat.TxFrom = 0
-	prevStat.TxTo = txTo
-
-	valsRwCursor, err := tx.RwCursor(kv.TxLookup)
-	if err != nil {
-		return fmt.Errorf("create TxLookup cursor: %w", err)
-	}
-	defer valsRwCursor.Close()
-	var valsCursor kv.PseudoDupSortRwCursor
-	switch c := valsRwCursor.(type) {
-	case *mdbx2.MdbxCursor:
-		valsCursor = &mdbx2.MdbxCursorPseudoDupSort{MdbxCursor: c}
-	default:
-		valsCursor = &kv.RwCursorPseudoDupSort{RwCursor: c}
-	}
-
-	logEvery := time.NewTicker(logInterval)
-	defer logEvery.Stop()
 
 	// Chain-tip budget: this runs on the newPayload path, next to the exec-stage
 	// prune that already takes a third of a slot.
@@ -274,29 +212,21 @@ func PruneTxLookup(s *PruneState, tx kv.RwTx, cfg TxLookupCfg, ctx context.Conte
 	pruneCtx, pruneCancel := context.WithTimeout(ctx, pruneTimeout)
 	defer pruneCancel()
 
-	// txFrom stays 0: this table is keyed by txn hash, so it is not sorted by txNum.
-	// The scan cannot seek to a floor nor stop at a ceiling — it walks every key and
-	// tests it — so a floor above 0 skips rows without skipping any work.
-	pruneStat, err := prune.TableScanningPrune(pruneCtx, logPrefix, "txlookup", 0, txTo,
-		logEvery, logger, nil, valsCursor, prevStat, prune.ValueOffset8StorageMode)
-	if err != nil {
-		return fmt.Errorf("prune TxLookup: %w", err)
-	}
-	logger.Debug(fmt.Sprintf("[%s] prune", logPrefix), "scanned", pruneStat.ScanCountKeys,
-		"pruned", pruneStat.PruneCountValues, "status", pruneStat.ValueProgress.String(), "blockTo", blockTo)
-	defer func() {
-		pruneStat.TxFrom, pruneStat.TxTo = 0, rotationTxTo
-		if e := state.SavePruneValProgress(tx, kv.TxLookup, pruneStat); e != nil {
-			logger.Error("[snapshots] save prune val progress", "name", "txlookup", "err", e)
-		}
-	}()
+	newestToDelete := rawdb.TxLookupKey(blockTo-1, common.Hash{})
 
-	if pruneStat.ValueProgress == prune.Done {
-		if err := s.DoneAt(tx, blockTo); err != nil {
+	for pruneCtx.Err() == nil {
+		k, err := kv.LastKey(tx, kv.TxLookup)
+		if err != nil {
 			return err
 		}
+		if bytes.Compare(k, newestToDelete) < 0 {
+			return s.DoneAt(tx, blockTo)
+		}
+		// The oldest bucket, in batches: the budget is checked only between calls.
+		if _, err := tx.DeleteRange(kv.TxLookup, bytes.Clone(k[:4]), nil, pruneTxLookupBatch); err != nil {
+			return fmt.Errorf("prune TxLookup: %w", err)
+		}
 	}
-
 	return nil
 }
 
@@ -314,8 +244,7 @@ func deleteTxLookupRange(tx kv.RwTx, logPrefix string, blockFrom, blockTo uint64
 		}
 
 		for _, txn := range body.Transactions {
-			txHash := txn.Hash()
-			if err := next(k, txHash[:], nil); err != nil {
+			if err := next(k, rawdb.TxLookupKey(blocknum, txn.Hash()), nil); err != nil {
 				return err
 			}
 		}

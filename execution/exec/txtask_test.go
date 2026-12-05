@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -66,7 +67,7 @@ func TestAwaitDrainExitsOnContextCancel(t *testing.T) {
 	// Simulate a worker that produced txnum=5 but the worker responsible for
 	// txnum=0 already panicked without producing a result.
 	bgCtx := context.Background()
-	err := q.Add(bgCtx, &TxResult{Task: &TxTask{TxNum: 5}})
+	err := q.Add(bgCtx, &TxResult{TxTask: &TxTask{TxNum: 5}})
 	require.NoError(t, err)
 
 	// Let AwaitDrain move the item from the channel into the heap.
@@ -145,14 +146,16 @@ func TestCreateReceiptTxIndex(t *testing.T) {
 	txs := make(types.Transactions, txIndex+1)
 	txs[txIndex] = signedTx
 	txTask := &TxTask{
+		BlockContext: &BlockContext{
+			Header: &types.Header{Number: *uint256.NewInt(blockNumber)},
+			Txs:    txs,
+			Config: config,
+		},
 		TxNum:   txNum,
 		TxIndex: txIndex,
-		Header:  &types.Header{Number: *uint256.NewInt(blockNumber)},
-		Txs:     txs,
-		Config:  config,
 	}
 	result := &TxResult{
-		Task: txTask,
+		TxTask: txTask,
 		ExecutionResult: evmtypes.ExecutionResult{
 			ReceiptGasUsed: receiptGasUsed,
 		},
@@ -183,7 +186,7 @@ type logEmittingFinalizeEngine struct {
 	failAt   int
 }
 
-func (e *logEmittingFinalizeEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.TransactionState,
+func (e *logEmittingFinalizeEngine) Finalize(config *chain.Config, header *types.Header, ts *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chainReader rules.ChainReader,
 	syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
@@ -250,23 +253,25 @@ func TestHistoricalBlockEndLogs(t *testing.T) {
 			}
 			var completions int
 			txTask := &TxTask{
-				TxNum:   1,
-				TxIndex: 0,
-				Header: &types.Header{
-					Number:   *uint256.NewInt(1),
-					GasLimit: 10_000_000,
-				},
-				Config: chain.TestChainBerlinConfig,
-				Engine: engine,
-				Hooks: &tracing.Hooks{
-					OnTxEndV2: func(receipt *types.Receipt, txnGasUsage mdgas.TxnGasUsage, err error) {
-						require.Nil(t, receipt)
-						require.Zero(t, txnGasUsage)
-						completions++
+				BlockContext: &BlockContext{
+					Header: &types.Header{
+						Number:   *uint256.NewInt(1),
+						GasLimit: 10_000_000,
+					},
+					Config: chain.TestChainBerlinConfig,
+					Engine: engine,
+					Hooks: &tracing.Hooks{
+						OnTxEndV2: func(receipt *types.Receipt, txnGasUsage mdgas.TxnGasUsage, err error) {
+							require.Nil(t, receipt)
+							require.Zero(t, txnGasUsage)
+							completions++
+						},
 					},
 				},
+				TxNum:   1,
+				TxIndex: 0,
 			}
-			result := &TxResult{Task: txTask}
+			result := &TxResult{TxTask: txTask}
 
 			rws := NewResultsQueue(1, 1)
 			_, err = rws.Drain(t.Context(), result)
@@ -345,16 +350,18 @@ func TestHistoricalBlockEndRewardSeesPreRewardState(t *testing.T) {
 		calls:    1,
 	}
 	txTask := &TxTask{
+		BlockContext: &BlockContext{
+			Header: &types.Header{
+				Number:   *uint256.NewInt(1),
+				GasLimit: 10_000_000,
+			},
+			Config: chain.TestChainBerlinConfig,
+			Engine: engine,
+		},
 		TxNum:   blockEndTxNum,
 		TxIndex: 0,
-		Header: &types.Header{
-			Number:   *uint256.NewInt(1),
-			GasLimit: 10_000_000,
-		},
-		Config: chain.TestChainBerlinConfig,
-		Engine: engine,
 	}
-	result := &TxResult{Task: txTask}
+	result := &TxResult{TxTask: txTask}
 
 	rws := NewResultsQueue(1, 1)
 	_, err = rws.Drain(t.Context(), result)
@@ -378,7 +385,7 @@ func TestChargesSenderAtValidationIncludesValueCall(t *testing.T) {
 	task := func(value uint64) *TxTask {
 		txn := &types.LegacyTx{CommonTx: types.CommonTx{To: &to, Value: *uint256.NewInt(value), GasLimit: 21000}, GasPrice: *uint256.NewInt(1)}
 		txn.SetSender(sender)
-		return &TxTask{Header: &types.Header{}, Config: chain.TestChainBerlinConfig, Txs: types.Transactions{txn}}
+		return &TxTask{BlockContext: &BlockContext{Header: &types.Header{}, Config: chain.TestChainBerlinConfig, Txs: types.Transactions{txn}}}
 	}
 	require.True(t, task(0).ChargesSenderAtValidation(0))
 	require.True(t, task(1).ChargesSenderAtValidation(0))
@@ -388,7 +395,7 @@ func TestChargesSenderAtValidationIncludesValueCall(t *testing.T) {
 func TestTxSenderInvalidSignatureInvalidatesBlock(t *testing.T) {
 	to := common.HexToAddress("0xbb")
 	txn := &types.LegacyTx{CommonTx: types.CommonTx{To: &to, GasLimit: 21000, V: *uint256.NewInt(27)}, GasPrice: *uint256.NewInt(1)}
-	task := &TxTask{Header: &types.Header{}, Config: chain.TestChainBerlinConfig, Txs: types.Transactions{txn}}
+	task := &TxTask{BlockContext: &BlockContext{Header: &types.Header{}, Config: chain.TestChainBerlinConfig, Txs: types.Transactions{txn}}}
 	_, err := task.TxSender()
 	require.ErrorIs(t, err, rules.ErrInvalidBlock)
 }
@@ -397,7 +404,7 @@ func TestTxSenderInvalidSignatureInvalidatesBlock(t *testing.T) {
 func TestTxMessageReportsBadSignatureFirst(t *testing.T) {
 	to := common.HexToAddress("0xbb")
 	txn := &types.SetCodeTransaction{DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{To: &to, GasLimit: 21000, V: *uint256.NewInt(1)}, ChainID: *uint256.NewInt(1)}}
-	task := &TxTask{Header: &types.Header{BaseFee: uint256.NewInt(1)}, Config: chain.AllProtocolChanges, Txs: types.Transactions{txn}}
+	task := &TxTask{BlockContext: &BlockContext{Header: &types.Header{BaseFee: uint256.NewInt(1)}, Config: chain.AllProtocolChanges, Txs: types.Transactions{txn}}}
 	_, err := task.TxMessage()
 	require.ErrorIs(t, err, rules.ErrInvalidBlock)
 }
@@ -409,7 +416,7 @@ func TestChargesSenderAtValidationIncludesCreation(t *testing.T) {
 	task := func(value uint64) *TxTask {
 		txn := &types.LegacyTx{CommonTx: types.CommonTx{Value: *uint256.NewInt(value), GasLimit: 100000}, GasPrice: *uint256.NewInt(1)}
 		txn.SetSender(sender)
-		return &TxTask{Header: &types.Header{}, Config: chain.TestChainBerlinConfig, Txs: types.Transactions{txn}}
+		return &TxTask{BlockContext: &BlockContext{Header: &types.Header{}, Config: chain.TestChainBerlinConfig, Txs: types.Transactions{txn}}}
 	}
 	require.True(t, task(0).ChargesSenderAtValidation(0))
 	require.True(t, task(1).ChargesSenderAtValidation(0))
@@ -450,26 +457,26 @@ func TestExecuteReportsFailedWriteSetAsOperational(t *testing.T) {
 			armed := false
 			reader := failingAccountReader{state.NewNoopReader(), sender, slotOwner, &armed, want}
 			versionMap := state.NewVersionMap(nil)
-			ibs := state.NewWithVersionMap(state.NewVersionedStateReader(0, state.ReadSet{}, versionMap, reader), versionMap)
-			defer ibs.Close()
-			ibs.SetTxContext(1, txIndex)
+			ts := state.NewWithVersionMap(state.NewVersionedStateReader(0, state.ReadSet{}, versionMap, reader), versionMap)
+			defer ts.Close()
+			ts.WithTxContext(1, txIndex)
 
 			// A storage-only write carries no balance, nonce or code hash, so only
 			// FinalizedWrites reads the account, to decide EIP-161 removal; that base read fails.
-			require.NoError(t, ibs.SetState(slotOwner, accounts.InternKey(common.HexToHash("0x07")), *uint256.NewInt(9)))
-			require.NoError(t, ibs.StateReadError())
+			require.NoError(t, ts.SetState(slotOwner, accounts.InternKey(common.HexToHash("0x07")), *uint256.NewInt(9)))
+			require.NoError(t, ts.StateReadError())
 			armed = true
 
 			engine := ethash.NewFaker()
 			header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, Coinbase: common.HexToAddress("0xcc")}
 			getHash := func(uint64) (common.Hash, error) { return common.Hash{}, nil }
 			blockContext := protocol.NewEVMBlockContext(header, getHash, engine, accounts.InternAddress(header.Coinbase), config)
-			evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ibs, config, vm.Config{})
+			evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ts, config, vm.Config{})
 
 			txn := &types.LegacyTx{CommonTx: types.CommonTx{To: &to, GasLimit: 21000}, GasPrice: *uint256.NewInt(1)}
 			txn.SetSender(sender)
-			task := &TxTask{TxNum: 1, TxIndex: txIndex, Header: header, Config: config, Txs: types.Transactions{txn}, EvmBlockContext: blockContext}
-			result := task.Execute(evm, engine, nil, ibs, config, nil, datadir.Dirs{}, false)
+			task := &TxTask{BlockContext: &BlockContext{Header: header, Config: config, Txs: types.Transactions{txn}, EvmBlockContext: blockContext, DeferFinalization: true}, TxNum: 1, TxIndex: txIndex}
+			result := task.Execute(evm, engine, nil, ts, config, nil, datadir.Dirs{})
 
 			require.ErrorIs(t, result.Err, want)
 			require.True(t, result.Operational)
@@ -512,10 +519,12 @@ func TestCreateReceiptBlobGasUsed(t *testing.T) {
 			signedTx, err := types.SignTx(tc.tx, *signer, key)
 			require.NoError(t, err)
 			result := &TxResult{
-				Task: &TxTask{
-					Header: &types.Header{Number: *uint256.NewInt(1)},
-					Txs:    types.Transactions{signedTx},
-					Config: config,
+				TxTask: &TxTask{
+					BlockContext: &BlockContext{
+						Header: &types.Header{Number: *uint256.NewInt(1)},
+						Txs:    types.Transactions{signedTx},
+						Config: config,
+					},
 				},
 			}
 			receipt, err := result.CreateReceipt(0, 21_000, 0)
@@ -533,10 +542,10 @@ func TestResetBlockStartHashReader(t *testing.T) {
 	oldHash := common.HexToHash("0x1")
 	want := common.HexToHash("0x2")
 	evm := vm.NewEVM(evmtypes.BlockContext{GetHash: func(uint64) (common.Hash, error) { return oldHash, nil }}, evmtypes.TxContext{}, nil, cfg, vm.Config{})
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	task := &TxTask{TxIndex: -1, Header: &types.Header{Number: *uint256.NewInt(3)}, Config: cfg, EvmBlockContext: evmtypes.BlockContext{GetHash: func(uint64) (common.Hash, error) { return want, nil }}}
-	require.NoError(t, task.Reset(evm, ibs, nil))
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	task := &TxTask{BlockContext: &BlockContext{Header: &types.Header{Number: *uint256.NewInt(3)}, Config: cfg, EvmBlockContext: evmtypes.BlockContext{GetHash: func(uint64) (common.Hash, error) { return want, nil }}}, TxIndex: -1}
+	require.NoError(t, task.Reset(evm, ts, nil))
 	got, err := evm.Context.GetHash(1)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
@@ -563,13 +572,13 @@ func (e *historicalHashEngine) check(syscall rules.SystemCall) error {
 	return nil
 }
 
-func (e *historicalHashEngine) Initialize(cfg *chain.Config, reader rules.ChainHeaderReader, header *types.Header, ibs *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks) error {
+func (e *historicalHashEngine) Initialize(cfg *chain.Config, reader rules.ChainHeaderReader, header *types.Header, ts *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks) error {
 	return e.check(func(addr accounts.Address, data []byte) ([]byte, error) {
-		return syscall(addr, data, ibs, header, false)
+		return syscall(addr, data, ts, header, false)
 	})
 }
 
-func (e *historicalHashEngine) Finalize(cfg *chain.Config, header *types.Header, ibs *state.TransactionState, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, reader rules.ChainReader, syscall rules.SystemCall, skip bool, logger log.Logger) (types.FlatRequests, error) {
+func (e *historicalHashEngine) Finalize(cfg *chain.Config, header *types.Header, ts *state.TransactionState, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, reader rules.ChainReader, syscall rules.SystemCall, skip bool, logger log.Logger) (types.FlatRequests, error) {
 	return nil, e.check(syscall)
 }
 
@@ -625,8 +634,11 @@ func TestHistoricalSystemCallUsesLocalReader(t *testing.T) {
 				taskHeader.ParentHash = common.Hash{1}
 			}
 			task := &TxTask{
-				TxNum: 1, TxIndex: tc.index, Header: taskHeader, Config: cfg.ChainConfig, Engine: engine,
-				EvmBlockContext: evmtypes.BlockContext{BlockNumber: 3, GetHash: func(uint64) (common.Hash, error) { return common.Hash{}, errors.New("producer reader used") }},
+				BlockContext: &BlockContext{
+					Header: taskHeader, Config: cfg.ChainConfig, Engine: engine,
+					EvmBlockContext: evmtypes.BlockContext{BlockNumber: 3, GetHash: func(uint64) (common.Hash, error) { return common.Hash{}, errors.New("producer reader used") }},
+				},
+				TxNum: 1, TxIndex: tc.index,
 			}
 			if tc.nilEngine {
 				task.Engine = nil
@@ -643,7 +655,7 @@ func TestHistoricalSystemCallUsesLocalReader(t *testing.T) {
 				require.NoError(t, result.Err)
 				return
 			}
-			result := &TxResult{Task: task}
+			result := &TxResult{TxTask: task}
 			queue := NewResultsQueue(1, 1)
 			_, err := queue.Drain(t.Context(), result)
 			require.NoError(t, err)
@@ -661,4 +673,14 @@ func TestHistoricalSystemCallUsesLocalReader(t *testing.T) {
 			require.NoError(t, result.Err)
 		})
 	}
+}
+
+func TestTasksOfOneBlockReadRulesConcurrently(t *testing.T) {
+	bc := &BlockContext{Header: &types.Header{}, Config: chain.TestChainBerlinConfig}
+	tasks := []*TxTask{bc.NewTask(1, 0), bc.NewTask(2, 1)}
+	var wg sync.WaitGroup
+	for _, task := range tasks {
+		wg.Go(func() { require.True(t, task.Rules().IsBerlin) })
+	}
+	wg.Wait()
 }

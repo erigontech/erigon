@@ -39,12 +39,14 @@ import (
 
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/migrations"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/node/nodecfg"
 	"github.com/erigontech/erigon/p2p"
@@ -523,4 +525,63 @@ func TestOpenDatabaseClosesDBAfterFailedUpgrade(t *testing.T) {
 	db, err = opts.Exclusive(true).Open(t.Context())
 	require.NoError(t, err)
 	db.Close()
+}
+
+func TestOpenDatabaseUpgradesTxLookupExclusively(t *testing.T) {
+	const holdPathEnv = "ERIGON_TEST_HOLD_TXLOOKUP_CHAINDATA"
+	if path := os.Getenv(holdPathEnv); path != "" {
+		db := mdbx.New(dbcfg.ChainDB, log.New()).Path(path).Accede(true).MustOpen()
+		defer db.Close()
+		fmt.Println("holding")
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		return
+	}
+	for name, makeOld := range map[string]func(tx kv.RwTx) error{
+		"old keys": func(tx kv.RwTx) error {
+			return tx.Put(kv.TxLookup, make([]byte, length.Hash), make([]byte, 16))
+		},
+		"old version, empty table": func(tx kv.RwTx) error {
+			v := binary.BigEndian.AppendUint32(nil, kv.DBSchemaVersion.Major)
+			v = binary.BigEndian.AppendUint32(v, kv.DBSchemaVersion.Minor-1)
+			return tx.Put(kv.DatabaseInfo, kv.DBSchemaVersionKey, append(v, 0, 0, 0, 0))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := testNodeConfig(t)
+			open := func() (kv.RwDB, error) {
+				return OpenDatabase(t.Context(), cfg, dbcfg.ChainDB, "", false, log.New())
+			}
+			db, err := open() // applies all migrations
+			require.NoError(t, err)
+			require.NoError(t, db.Update(t.Context(), makeOld))
+
+			holder := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestOpenDatabaseUpgradesTxLookupExclusively$")
+			holder.Env = append(os.Environ(), holdPathEnv+"="+cfg.Dirs.Chaindata)
+			stdin, err := holder.StdinPipe()
+			require.NoError(t, err)
+			stdout, err := holder.StdoutPipe()
+			require.NoError(t, err)
+			require.NoError(t, holder.Start())
+			out := bufio.NewReader(stdout)
+			for line := ""; strings.TrimSpace(line) != "holding"; { // the child may log first
+				line, err = out.ReadString('\n')
+				require.NoError(t, err)
+			}
+			db.Close()
+
+			if db, err = open(); err == nil {
+				db.Close()
+			}
+			require.Error(t, err, "upgraded a chaindata that another process has open")
+
+			require.NoError(t, stdin.Close())
+			require.NoError(t, holder.Wait())
+			db, err = open()
+			require.NoError(t, err)
+			defer db.Close()
+			needsUpgrade, err := migrations.NeedsUpgrade(db)
+			require.NoError(t, err)
+			require.False(t, needsUpgrade)
+		})
+	}
 }

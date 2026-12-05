@@ -53,8 +53,7 @@ type StorageMode int
 const (
 	DefaultStorageMode StorageMode = iota
 	KeyStorageMode
-	PrefixValStorageMode    // TODO: change name
-	ValueOffset8StorageMode // txNum at val[8:16], used by TxLookup
+	PrefixValStorageMode // TODO: change name
 )
 
 const logPollEvery = 1024
@@ -247,8 +246,6 @@ func TableScanningPrune(
 			return binary.BigEndian.Uint64(val)
 		case DefaultStorageMode:
 			return binary.BigEndian.Uint64(val)
-		case ValueOffset8StorageMode:
-			return binary.BigEndian.Uint64(val[8:])
 		default:
 			return 0
 		}
