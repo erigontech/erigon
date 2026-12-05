@@ -18,7 +18,6 @@ package stateless
 import (
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/holiman/uint256"
 
@@ -97,28 +96,28 @@ func newWitnessState(nodes, codes [][]byte, root common.Hash) (*witnessState, er
 		s.t = trie.New(common.Hash{})
 		return s, nil
 	}
-	ordered := make([][]byte, 0, len(nodes))
+	byHash := make(map[common.Hash][]byte, len(nodes))
 	for _, n := range nodes {
-		if crypto.Keccak256Hash(n) == root {
-			ordered = append(ordered, n)
-			break
-		}
+		byHash[crypto.Keccak256Hash(n)] = n
 	}
-	if len(ordered) == 0 {
+	rootNode, ok := byHash[root]
+	if !ok {
 		return nil, fmt.Errorf("%w %x", ErrMissingParentState, root)
 	}
-	ordered = append(ordered, nodes...)
-	t, err := trie.RLPDecode(ordered)
+	if err := checkShape(byHash, root); err != nil {
+		return nil, err
+	}
+	t, err := trie.RLPDecode(append([][]byte{rootNode}, nodes...))
 	if err != nil {
 		return nil, err
 	}
 	s.t = t
-	extensionChildren(t.RootNode, nil, s.branches)
+	extensionChildren(t.RootNode, make([]byte, 0, maxDepth), s.branches)
 	return s, nil
 }
 
 // extensionChildren adds to out the nibble path of each hash node under n, at
-// path, that is an extension's child.
+// path, that is an extension's child. The calls share path's array.
 func extensionChildren(n trie.Node, path []byte, out map[string]struct{}) {
 	switch n := n.(type) {
 	case *trie.ShortNode:
@@ -126,7 +125,7 @@ func extensionChildren(n trie.Node, path []byte, out map[string]struct{}) {
 		if len(key) > 0 && key[len(key)-1] == 16 {
 			key = key[:len(key)-1] // a leaf's terminator
 		}
-		path = append(slices.Clip(path), key...)
+		path = append(path, key...)
 		if isHash(n.Val) {
 			out[string(path)] = struct{}{}
 		}
@@ -134,7 +133,7 @@ func extensionChildren(n trie.Node, path []byte, out map[string]struct{}) {
 	case *trie.FullNode:
 		for i, c := range n.Children[:16] {
 			if c != nil {
-				extensionChildren(c, append(slices.Clip(path), byte(i)), out)
+				extensionChildren(c, append(path, byte(i)), out)
 			}
 		}
 	case *trie.AccountNode:
