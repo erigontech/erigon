@@ -1600,7 +1600,7 @@ func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, pa
 	noop := state.NewNoopWriter()
 	cachedWriter := state.NewCachedWriter(noop, stateCache)
 
-	trace, _, err := api.doCallBlock(ctx, tx, stateReader, stateCache, cachedWriter, cachedReader,
+	trace, _, err := api.doCallBlock(ctx, tx, stateReader, stateCache, cachedWriter, cachedReader, state.NewBlockState(nil),
 		txns, msgs, callParams, overrideHeader(traceConfig, parentHeader), parentNrOrHash.RequireCanonical, false /* advanceTxNum */, true /* noBaseFee */, traceConfig, overrides)
 	if err != nil {
 		return nil, callError(err)
@@ -1608,11 +1608,12 @@ func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, pa
 	return trace, nil
 }
 
+// bs carries the calls' writes to the next call: the cache alone drops storage wipes.
 // advanceTxNum moves the history reader with the transaction index. Block
 // replay needs it; an ad-hoc bundle must not, or a call reads state left by a
 // real transaction it never executed.
 func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReader state.StateReader,
-	stateCache *shards.StateCache, cachedWriter state.StateWriter, cachedReader state.StateReader,
+	stateCache *shards.StateCache, cachedWriter state.StateWriter, cachedReader state.StateReader, bs *state.BlockState,
 	txns []types.Transaction, msgs []*types.Message, callParams []TraceCallParam,
 	header *types.Header, requireCanonical, advanceTxNum, noBaseFee bool,
 	traceConfig *config.TraceConfig, overrides *ethapi.StateOverrides,
@@ -1706,7 +1707,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 			sd = &StateDiff{sdMap: sdMap}
 		}
 
-		cur := state.AcquireExec(cachedReader, state.NewBlockState(nil), blockCtx.BlockNumber, txIndex)
+		cur := state.AcquireExec(cachedReader, bs, blockCtx.BlockNumber, txIndex)
 		cur.SetNoConflictDetection()
 		if tracer != nil {
 			cur.SetHooks(tracer.Hooks)

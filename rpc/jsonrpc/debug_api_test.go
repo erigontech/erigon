@@ -503,6 +503,25 @@ func TestTraceCallManyRejectsInvalidPrecompileMoveBeforeWriting(t *testing.T) {
 	require.Empty(t, buf.String())
 }
 
+func TestTraceCallManyRejectsFirstBundlePrecompileMoveBeforeWriting(t *testing.T) {
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.PragueTime, cfg.OsakaTime, cfg.AmsterdamTime = common.NewUint64(100), common.NewUint64(100), common.NewUint64(100)
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: cfg, GasLimit: 60_000_000, Timestamp: 100}))
+	api := newDebugApiForTest(m)
+	moveTo := common.HexToAddress("0x3000")
+	config := &tracersConfig.TraceConfig{StateOverrides: &ethapi.StateOverrides{
+		accounts.InternAddress(common.BytesToAddress([]byte{0x0b})): {MovePrecompileTo: &moveTo},
+	}}
+	prePrague := hexutil.Uint64(99)
+	bundles := []Bundle{{Transactions: []ethapi.CallArgs{{To: &moveTo}}, BlockOverride: ethapi.BlockOverrides{Time: &prePrague}}}
+	var buf bytes.Buffer
+	stream := jsonstream.New(&buf)
+	err := api.TraceCallMany(m.Ctx, bundles, StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(0), TransactionIndex: new(0)}, config, stream)
+	require.ErrorContains(t, err, "is not a precompile")
+	require.NoError(t, stream.Flush())
+	require.Empty(t, buf.String())
+}
+
 func TestTraceBlockGasExcludesSystemChanges(t *testing.T) {
 	m, generated, _ := gasTracingTestChain(t)
 	api := newDebugApiForTest(m)
