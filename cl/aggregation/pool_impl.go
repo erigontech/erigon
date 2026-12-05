@@ -585,11 +585,16 @@ func (p *aggregationPoolImpl) maxCommitteeAggregates() int {
 	return 2 * int(p.beaconConfig.SlotsPerEpoch*p.beaconConfig.MaxCommitteesPerSlot) * maxDataPerCommittee
 }
 
+// slotIsStale applies the same expiry as gossip, including clock disparity.
 func (p *aggregationPoolImpl) slotIsStale(targetSlot uint64) bool {
-	curSlot := p.ethClock.GetCurrentSlot()
-	if curSlot <= targetSlot {
-		// Avoid subtracting unsigned integers
+	now := p.ethClock.Now()
+	if !now.After(p.ethClock.GetSlotTime(0)) {
 		return false
 	}
-	return curSlot-targetSlot > p.netConfig.AttestationPropagationSlotRange
+	currentSlot := p.ethClock.GetSlotByTime(now)
+	if targetSlot >= currentSlot {
+		return false
+	}
+	endSlot := clparams.GossipSlotWindowEndSlot(p.beaconConfig, p.netConfig, targetSlot, currentSlot)
+	return now.Add(-time.Duration(p.netConfig.MaximumGossipClockDisparity)).After(p.ethClock.GetSlotTime(endSlot))
 }
