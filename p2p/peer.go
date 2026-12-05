@@ -334,7 +334,7 @@ func (p *Peer) readLoop(errc chan<- error) {
 func (p *Peer) handle(msg Msg) error {
 	switch {
 	case msg.Code == pingMsg:
-		msg.Discard()
+		msg.Release()
 		select {
 		case p.pingRecv <- struct{}{}:
 		case <-p.closed:
@@ -342,14 +342,14 @@ func (p *Peer) handle(msg Msg) error {
 	case msg.Code == discMsg:
 		// This is the last message.
 		// We don't need to discard because the connection will be closed after it.
-		reason, err := DisconnectMessagePayloadDecode(msg.Payload)
+		reason, err := DisconnectMessagePayloadDecode(msg.Data)
 		if err != nil {
 			p.log.Debug("[p2p] Peer.handle: failed to rlp.Decode msg.Payload", "err", err)
 		}
 		return reason
 	case msg.Code < baseProtocolLength:
 		// ignore other base protocol messages
-		msg.Discard()
+		msg.Release()
 		return nil
 	default:
 		// it's a subprotocol message
