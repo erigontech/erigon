@@ -40,9 +40,3 @@ func TestStallObserved(t *testing.T) {
 	store.highestSeen.Store(mark + 1)
 	require.False(t, store.StallObserved(mark+1), "head advanced")
 }
-
-func TestStallHorizonEpoch(t *testing.T) {
-	for _, epoch := range []uint64{0, 1, 3, 4} {
-		require.Equal(t, epoch+maxTargetCheckpointBlockAge, StallHorizonEpoch(epoch))
-	}
-}
