@@ -253,10 +253,24 @@ unseeded_publisher_files() {
       done | sort
 }
 
+# A cycle dir is reused by cycle number and leg, so the previous run's exit
+# code, verdict and consumer logs sit there until this run happens to
+# overwrite them — and verdict.txt is appended, not replaced. A reader then
+# cannot tell which run the dir describes. Start it empty.
+fresh_cycle_dir() {
+  local dir="$1"
+  case "$dir" in
+    "$RESULTS_DIR"/cycle-*) ;;
+    *) echo "[continuous-soak] refusing to clear $dir — not a cycle dir" >&2; exit 1 ;;
+  esac
+  rm -rf "$dir"
+  mkdir -p "$dir"
+}
+
 run_leg_p() {
   local cycle="$1"
   local out="$RESULTS_DIR/cycle-$(printf '%03d' "$cycle")-legP"
-  mkdir -p "$out"
+  fresh_cycle_dir "$out"
   echo "[continuous-soak] cycle $cycle leg P → $out"
   local rc=0
   env -u PUBLISHER_ENR \
@@ -273,7 +287,7 @@ run_leg_p() {
 run_leg_m() {
   local cycle="$1"
   local out="$RESULTS_DIR/cycle-$(printf '%03d' "$cycle")-legM"
-  mkdir -p "$out"
+  fresh_cycle_dir "$out"
   echo "[continuous-soak] cycle $cycle leg M → $out"
 
   if [[ "$REFRESH_BEFORE_LEG_M" == "1" ]]; then
