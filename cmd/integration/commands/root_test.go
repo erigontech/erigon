@@ -17,7 +17,11 @@
 package commands
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/binary"
+	"fmt"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -40,7 +44,10 @@ import (
 	"github.com/erigontech/erigon/db/migrations"
 )
 
-const uncleanShutdownPathEnv = "ERIGON_TEST_UNCLEAN_SHUTDOWN_PATH"
+const (
+	uncleanShutdownPathEnv = "ERIGON_TEST_UNCLEAN_SHUTDOWN_PATH"
+	holdPathEnv            = "ERIGON_TEST_HOLD_CHAINDATA_PATH"
+)
 
 func TestOpenRawDBCreatesTableForPendingMigration(t *testing.T) {
 	ctx := t.Context()
@@ -81,6 +88,43 @@ func TestOpenRawDBUpgradesTxLookupWithoutPendingMigrations(t *testing.T) {
 	needsUpgrade, err := migrations.NeedsUpgrade(db)
 	require.NoError(t, err)
 	require.False(t, needsUpgrade)
+}
+
+// An older schema needs the exclusive open even when TxLookup has no legacy
+// keys: an older rpcdaemon that holds the db checks the version only at startup.
+func TestOpenRawDBNeedsExclusiveAccessForAnOlderSchema(t *testing.T) {
+	logger := log.New()
+	dataDir := useTestDatadir(t)
+	markMigrationsAppliedExcept(t, dataDir, logger)
+	chaindataPath := filepath.Join(dataDir, "chaindata")
+	opts := kv2.New(dbcfg.ChainDB, logger).Path(chaindataPath)
+	old, err := opts.Open(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, old.Update(t.Context(), func(tx kv.RwTx) error {
+		var version [12]byte
+		binary.BigEndian.PutUint32(version[:], 7)
+		binary.BigEndian.PutUint32(version[4:], 2)
+		return tx.Put(kv.DatabaseInfo, kv.DBSchemaVersionKey, version[:])
+	}))
+	old.Close()
+	holdChaindata(t, chaindataPath)
+
+	db, err := openRawDB(t.Context(), opts, true, logger)
+	if db != nil {
+		db.Close()
+	}
+	require.Error(t, err, "the upgrade must not run while another handle holds the db")
+}
+
+func TestOpenRawDBHoldHelperProcess(t *testing.T) {
+	path := os.Getenv(holdPathEnv)
+	if path == "" {
+		return
+	}
+	db := kv2.New(dbcfg.ChainDB, log.New()).Path(path).MustOpen()
+	defer db.Close()
+	fmt.Println("held")
+	_, _ = io.Copy(io.Discard, os.Stdin) // hold the db until the parent closes stdin
 }
 
 func TestOpenRawDBCreatesTableAfterUncleanShutdown(t *testing.T) {
@@ -254,6 +298,22 @@ func leaveChaindataUnclean(t *testing.T, path string) {
 	cmd.Env = append(os.Environ(), uncleanShutdownPathEnv+"="+path)
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(output))
+}
+
+// holdChaindata keeps path open in another process until the test ends.
+func holdChaindata(t *testing.T, path string) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestOpenRawDBHoldHelperProcess$")
+	cmd.Env = append(os.Environ(), holdPathEnv+"="+path)
+	stdin, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	stdout, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() { stdin.Close(); _ = cmd.Wait() })
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "held\n", line)
 }
 
 func useTestDatadir(t *testing.T) string {

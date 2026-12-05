@@ -25,7 +25,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
@@ -77,7 +76,7 @@ func TestPruneTxLookup(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &PruneState{ID: stages.TxLookup, ForwardProgress: blocks}
-			require.NoError(t, PruneTxLookup(s, tx, TxLookupCfg{blockReader: txlBlockReader{frozen: tc.frozen}}, tc.ctx, log.New()))
+			require.NoError(t, PruneTxLookup(s, tx, TxLookupCfg{blockReader: txlBlockReader{frozen: tc.frozen}}, tc.ctx))
 			for block := uint64(1); block <= blocks; block += 37 {
 				requireTxLookup(t, tx, block, block >= tc.first)
 			}
