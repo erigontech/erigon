@@ -1074,7 +1074,8 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 						"tasks", len(blockExecutor.tasks), "exec", blockExecutor.cntExec,
 						"spec", blockExecutor.cntSpecExec,
 						"valFail", blockExecutor.cntValidationFail,
-						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec))/1e3))
+						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec))/1e3),
+						"sdDetached", exec.ProbeSendersDetached.Swap(0), "sdKept", exec.ProbeSendersKept.Swap(0), "sdWaitedTx", exec.ProbeSenderWaits.Swap(0))
 					npStart, pe.commits.process = time.Now(), 0
 				}
 				// Covers an empty block that created no accumulator via a tx-result; the

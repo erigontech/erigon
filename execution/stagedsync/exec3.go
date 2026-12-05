@@ -636,6 +636,10 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 			// Ship the block's config; the executor builds the per-tx tasks from it on
 			// init. Every task of a block that starts at or before the last frozen txNum
 			// reads history, so all of them seed origins from one pinned base.
+			var senders *exec.SendersRecovery
+			if te.cfg.readAheader != nil {
+				senders = te.cfg.readAheader.DetachedSendersRecovery(b.Hash())
+			}
 			blockCtx := &exec.BlockContext{
 				Header:            header,
 				Uncles:            b.Uncles(),
@@ -648,6 +652,7 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 				Hooks:             te.hooks,
 				Logger:            te.logger,
 				DeferFinalization: true,
+				Senders:           senders,
 			}
 
 			blockStartTxNum := inputTxNum

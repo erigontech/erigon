@@ -186,6 +186,8 @@ type BlockContext struct {
 	// BlockState is the block's shared store the per-run state is constructed over,
 	// or nil for a standalone run that uses a private store.
 	BlockState *state.BlockState
+	// Senders is the block's sender recovery, still running, or nil.
+	Senders *SendersRecovery
 
 	rules *chain.Rules
 }
@@ -259,6 +261,12 @@ func (t *TxTask) TxSender() (accounts.Address, error) {
 	}
 	if sender, ok := t.Tx().GetSender(); ok {
 		return sender, nil
+	}
+	if t.Senders != nil {
+		if sender, ok := t.Senders.Sender(t.TxIndex); ok {
+			t.Tx().SetSender(sender)
+			return sender, nil
+		}
 	}
 	if t.signer == nil {
 		t.signer = types.MakeSigner(t.Config, t.BlockNumber(), t.Header.Time)
