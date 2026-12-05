@@ -65,3 +65,15 @@ func NewTraceAPI(base *BaseAPI, kv kv.TemporalRoDB, cfg *rpccfg.TraceApiConfig) 
 		compatibility: cfg.Compatibility,
 	}
 }
+
+// traceRPC serves the trace namespace. It decodes the positional block overrides of trace_call
+// and trace_callMany with checkedBlockOverrides, so an unknown member is an error.
+type traceRPC struct{ *TraceAPIImpl }
+
+func (api traceRPC) Call(ctx context.Context, call TraceCallParam, types []string, blockNr *rpc.BlockNumberOrHash, callConfig *TraceCallConfig, blockOverrides *checkedBlockOverrides) (*TraceCallResult, error) {
+	return api.TraceAPIImpl.Call(ctx, call, types, blockNr, callConfig, (*ethapi.BlockOverrides)(blockOverrides))
+}
+
+func (api traceRPC) CallMany(ctx context.Context, calls json.RawMessage, blockNr *rpc.BlockNumberOrHash, callConfig *TraceCallConfig, blockOverrides *checkedBlockOverrides) ([]*TraceCallResult, error) {
+	return api.TraceAPIImpl.CallMany(ctx, calls, blockNr, callConfig, (*ethapi.BlockOverrides)(blockOverrides))
+}

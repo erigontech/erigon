@@ -22,6 +22,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"reflect"
 	"strings"
 
 	"github.com/holiman/uint256"
@@ -112,7 +114,10 @@ func (c *TraceCallConfig) UnmarshalJSON(data []byte) error {
 	}
 	switch addresses {
 	case 0:
-		return json.Unmarshal(data, (*config.TraceConfig)(c))
+		if err := checkKeys(maps.Keys(members), reflect.TypeFor[config.TraceConfig](), "trace settings"); err != nil {
+			return err
+		}
+		return (*DebugTraceCallConfig)(c).UnmarshalJSON(data)
 	case len(members):
 		var overrides ethapi.StateOverrides
 		if err := json.Unmarshal(data, &overrides); err != nil {
