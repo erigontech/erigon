@@ -233,15 +233,6 @@ func (c ChainReaderWriterEth1) KnownValidHash(ctx context.Context, hash common.H
 	return c.LatestValidHash(ctx, hash)
 }
 
-// ForkChoiceValidAncestor uses the executor's recovery checkpoint only when it matches
-// the rejected block's parent. An older checkpoint may still have valid descendants.
-func ForkChoiceValidAncestor(parentHash, checkpoint common.Hash) common.Hash {
-	if checkpoint != parentHash {
-		return common.Hash{}
-	}
-	return parentHash
-}
-
 // LatestValidHash encodes a confirmed valid ancestor for the Engine API.
 // It returns nil (Engine API null) for a zero input hash or a missing header. For proof of work,
 // it returns a non-nil pointer to the zero hash. For proof of stake, it returns the ancestor's hash.

@@ -280,9 +280,12 @@ func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
 	_, err = forkchoice()
 	require.ErrorIs(t, err, rules.ErrUnknownAncestor)
 
-	// Catch-up can record a canonical parent before execution reaches its height.
+	// Catch-up can record the proposed chain as canonical before execution reaches it.
 	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
-		return rawdb.WriteCanonicalHash(tx, parent.Hash(), parent.NumberU64())
+		if err := rawdb.WriteCanonicalHash(tx, parent.Hash(), parent.NumberU64()); err != nil {
+			return err
+		}
+		return rawdb.WriteCanonicalHash(tx, head.Hash(), head.NumberU64())
 	}))
 	engine.err = rules.ErrInvalidBlock
 	result, err := forkchoice()
@@ -290,6 +293,9 @@ func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
 	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
 	require.Equal(t, common.Hash{}, result.LatestValidHash, "the canonical parent has not been executed")
 	require.Contains(t, result.ValidationError, engine.err.Error())
+	stored, err := m.ExecModule.GetBody(t.Context(), new(head.Hash()), new(head.NumberU64()))
+	require.NoError(t, err)
+	require.NotNil(t, stored, "the canonical index still references the rejected head")
 
 	parentResult := updateForkChoice(t, m, parent.Hash(), common.Hash{}, common.Hash{})
 	require.Equal(t, execmodule.ExecutionStatusSuccess, parentResult.Status)

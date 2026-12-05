@@ -81,8 +81,16 @@ type ForkChoiceResult struct {
 	LatestValidHash common.Hash
 	ValidationError string
 	MissingHash     common.Hash
+	RejectedHeaders *RejectedHeaders
 	// UpdateInProgress distinguishes admitted asynchronous work from a Busy rejection.
 	UpdateInProgress bool
+}
+
+// RejectedHeaders contains the hashes from the requested head down to the header
+// that failed verification, inclusive. Its parent may still be awaiting validation.
+type RejectedHeaders struct {
+	Hashes     []common.Hash
+	ParentHash common.Hash
 }
 
 // ForkChoiceState is the native return type for GetForkChoice.

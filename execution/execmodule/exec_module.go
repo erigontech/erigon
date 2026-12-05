@@ -968,12 +968,24 @@ func (e *ExecModule) PurgeBadBlock(ctx context.Context, hash common.Hash, number
 		if err != nil || canonical == hash {
 			return err
 		}
-		return e.purgeBlockData(ctx, tx, func(store kv.RwTx) error {
-			if rawdb.ReadHeadBlockHash(store) == hash {
-				return nil
+		return e.purgeNoncanonicalBlocks(ctx, tx, number, []common.Hash{hash})
+	})
+}
+
+// hashes runs from headNumber down the rejected branch. Use the known hashes in
+// each store because the insertion overlay can hold a child whose parent is on disk.
+func (e *ExecModule) purgeNoncanonicalBlocks(ctx context.Context, baseTx kv.TemporalTx, headNumber uint64, hashes []common.Hash) error {
+	return e.purgeBlockData(ctx, baseTx, func(store kv.RwTx) error {
+		head := rawdb.ReadHeadBlockHash(store)
+		for i, hash := range hashes {
+			if hash == head {
+				break
 			}
-			return rawdb.DeleteBadBlock(store, hash, number)
-		})
+			if err := rawdb.DeleteBadBlock(store, hash, headNumber-uint64(i)); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
