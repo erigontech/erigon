@@ -28,13 +28,18 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/execution/blockreplay"
 	"github.com/erigontech/erigon/execution/chain"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/tracing/calltracer"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
 
 func balanceCreditFixture(t *testing.T, n int) *blockreplay.Fixture {
@@ -332,7 +337,23 @@ func TestParallelBalanceDeltaTopLevelCredit(t *testing.T) {
 		tx.SetSender(accounts.InternAddress(fx.Senders[i]))
 		transactions[i] = tx
 	}
-	rewriteFixtureBlock(t, fx, block, transactions, nil, func(i int) uint64 { return uint64(i+1) * 21005 })
+	header := rewriteFixtureBlock(t, fx, block, transactions, nil, func(i int) uint64 { return uint64(i+1) * 21005 })
+
+	config := chainspec.Mainnet.Config
+	blockContext := protocol.NewEVMBlockContext(header, nil, nil, accounts.InternAddress(header.Coinbase), config)
+	ibs := state.AcquireExec(blockreplay.NewInMemReader(fx), nil, header.Number.Uint64(), 0)
+	defer state.ReleaseExec(ibs)
+	evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ibs, config, vm.Config{})
+	task := &exec.TxTask{Header: header, Config: config, Txs: transactions, EvmBlockContext: blockContext}
+	require.NoError(t, task.Reset(evm, ibs, calltracer.NewCallTracer(nil)))
+	result := task.Execute(evm, nil, nil, ibs, config, nil, datadir.Dirs{}, false)
+	require.NoError(t, result.Err)
+	require.False(t, result.ExecutionResult.Failed())
+	recipient := accounts.InternAddress(counterAddr)
+	require.Equal(t, map[accounts.Address]uint256.Int{recipient: *uint256.NewInt(1)}, result.DeferredCredits)
+	_, wroteBalance := result.TxOut.GetBalance(recipient)
+	require.False(t, wroteBalance)
+
 	c := countPool(t)
 	err = runPoolReplay(t, context.Background(), fx, "16", counterBalanceIs(t, *uint256.NewInt(100 + txs)))
 	require.NoError(t, err)
