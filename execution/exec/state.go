@@ -160,7 +160,7 @@ func (rw *WorkerContext) SetExecuteOverride(fn func(txTask *TxTask, evm *vm.EVM,
 // task, which may run without a Reset. PostApplyMessage deferral and the Dep verdict
 // are carried inside TxTask.Execute.
 func (rw *WorkerContext) runWithDepCancel(txTask *TxTask, ts *state.TransactionState) *TxResult {
-	if txTask.DeferFinalization {
+	if txTask.BlockState != nil {
 		ts.SetCancel(rw.evm.Cancel)
 		defer func() {
 			ts.SetCancel(nil)

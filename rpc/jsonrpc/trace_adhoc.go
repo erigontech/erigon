@@ -1740,7 +1740,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		}
 		execResult, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
 		if err != nil {
-			state.ReleaseExec(cur)
+			state.ReleasePooled(cur)
 			if tracer != nil {
 				tracer.Hooks.EmitTxEnd(nil, mdgas.TxnGasUsage{}, err)
 			}
@@ -1754,10 +1754,10 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		chainRules := blockCtx.Rules(chainConfig)
 		traceResult.Output = bytes.Clone(execResult.ReturnData)
 		if err := finalizeTraceTx(cur, chainRules, cloneReader, sd, cachedWriter); err != nil {
-			state.ReleaseExec(cur)
+			state.ReleasePooled(cur)
 			return nil, nil, err
 		}
-		state.ReleaseExec(cur)
+		state.ReleasePooled(cur)
 		if !traceTypeTrace {
 			traceResult.Trace = []*ParityTrace{}
 		}
@@ -1768,7 +1768,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 }
 
 func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader state.StateReader,
-	stateCache *shards.StateCache, cachedWriter state.StateWriter, ts *state.TransactionState,
+	stateCache *shards.StateCache, cachedWriter state.StateWriter,
 	txn types.Transaction, callParam TraceCallParam,
 	header *types.Header, requireCanonical bool, txIndex int,
 	traceConfig *config.TraceConfig,
@@ -1860,7 +1860,7 @@ func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader sta
 		sd = &StateDiff{sdMap: sdMap}
 	}
 
-	cur := state.AcquireExec(ts.StateReader(), state.NewBlockState(nil), blockCtx.BlockNumber, txIndex)
+	cur := state.AcquireExec(state.NewCachedReader(stateReader, stateCache), nil, blockCtx.BlockNumber, txIndex)
 	cur.SetNoConflictDetection()
 	txCtx := protocol.NewEVMTxContext(msg)
 	evm := vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vmConfig)
@@ -1871,7 +1871,7 @@ func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader sta
 	}
 	execResult, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
 	if err != nil {
-		state.ReleaseExec(cur)
+		state.ReleasePooled(cur)
 		vmConfig.Tracer.EmitTxEnd(nil, mdgas.TxnGasUsage{}, err)
 		return nil, fmt.Errorf("first run for txIndex %d error: %w", txIndex, err)
 	}
@@ -1879,10 +1879,10 @@ func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader sta
 
 	traceResult.Output = bytes.Clone(execResult.ReturnData)
 	if err := finalizeTraceTx(cur, chainRules, cloneReader, sd, cachedWriter); err != nil {
-		state.ReleaseExec(cur)
+		state.ReleasePooled(cur)
 		return nil, err
 	}
-	state.ReleaseExec(cur)
+	state.ReleasePooled(cur)
 	if !traceTypeTrace {
 		traceResult.Trace = []*ParityTrace{}
 	}

@@ -167,20 +167,20 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		cur := state.AcquireExec(reader, bs, blockCtx.BlockNumber, firstTxIndex+txnIndex)
-		cur.SetNoConflictDetection()
-		api.shareCodeByHash(cur)
-		usage := api.writeTxnTrace(ctx, stream, block, txnIndex, cur, blockCtx, rules, signer, config, chainConfig, precompiles)
-		gasUsed.BlockExecution += usage.BlockExecutionGasUsed
-		gasUsed.BlockState += usage.BlockStateGasUsed
-
-		// Trace output can fail after execution. Finalize even then so the next
-		// transaction starts with its own storage originals, journal and refunds.
-		if err := ethapi.FinalizeCallTx(cur, rules); err != nil {
-			state.ReleaseExec(cur)
+		if err := func() error {
+			cur := state.AcquireExec(reader, bs, blockCtx.BlockNumber, firstTxIndex+txnIndex)
+			defer state.ReleasePooled(cur)
+			cur.SetNoConflictDetection()
+			api.shareCodeByHash(cur)
+			usage := api.writeTxnTrace(ctx, stream, block, txnIndex, cur, blockCtx, rules, signer, config, chainConfig, precompiles)
+			gasUsed.BlockExecution += usage.BlockExecutionGasUsed
+			gasUsed.BlockState += usage.BlockStateGasUsed
+			// Trace output can fail after execution. Finalize even then so the next
+			// transaction starts with its own storage originals, journal and refunds.
+			return ethapi.FinalizeCallTx(cur, rules)
+		}(); err != nil {
 			return err
 		}
-		state.ReleaseExec(cur)
 
 		if err := stream.Flush(); err != nil { // Client can use result of 1 tx-trace
 			return err
@@ -314,7 +314,7 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 	}
 
 	cur := state.AcquireExec(reader, ts.BlockState(), blockCtx.BlockNumber, txnIndex)
-	defer state.ReleaseExec(cur)
+	defer state.ReleasePooled(cur)
 	cur.SetNoConflictDetection()
 	api.shareCodeByHash(cur)
 
@@ -333,7 +333,7 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 	}
 	txCtx.TxHash = hash
 
-	// The overrides above are finalized; the message is not.
+	// The message is never finalized.
 	cur.SetNoOrigins()
 	// Trace the transaction and return
 	_, err = transactions.TraceTx(ctx, engine, block.Transactions()[txnIndex], msg, blockCtx, txCtx, &block.HeaderNoCopy().Number, block.Hash(), txnIndex, cur, config, chainConfig, stream, api.evmCallTimeout, precompiles)
@@ -497,7 +497,7 @@ func (api *DebugAPIImpl) TraceCall(ctx context.Context, args ethapi.CallArgs, re
 
 	args.ZeroUnpricedBlobBaseFee(&blockCtx)
 	txCtx := protocol.NewEVMTxContext(msg)
-	// The overrides above are finalized; the message is not.
+	// The message is never finalized.
 	ts.SetNoOrigins()
 	// Trace the transaction and return
 	_, err = transactions.TraceTx(ctx, engine, transaction, msg, blockCtx, txCtx, nil, common.Hash{}, 0, ts, config, chainConfig, stream, api.evmCallTimeout, precompiles)
@@ -601,14 +601,14 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 			txIndex++
 			_, err = transactions.TraceTx(ctx, api.engine(), transaction, msg, blockCtx, txCtx, nil, common.Hash{}, txnIndex, cur, config, chainConfig, stream, api.evmCallTimeout, precompiles)
 			if err != nil {
-				state.ReleaseExec(cur)
+				state.ReleasePooled(cur)
 				return err
 			}
 			if err := ethapi.FinalizeCallTx(cur, rules); err != nil {
-				state.ReleaseExec(cur)
+				state.ReleasePooled(cur)
 				return err
 			}
-			state.ReleaseExec(cur)
+			state.ReleasePooled(cur)
 		}
 		stream.WriteArrayEnd()
 
