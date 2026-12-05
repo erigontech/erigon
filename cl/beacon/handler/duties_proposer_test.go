@@ -23,6 +23,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -562,7 +563,6 @@ func TestGetDutiesProposerAdvancesHeadCopyAcrossTargetFork(t *testing.T) {
 	recomputed, err := head.GetBeaconProposerIndices(targetEpoch)
 	require.NoError(t, err)
 	require.NoError(t, manager.OnHeadStateWithBlockRoot(head, manager.HeadRoot()))
-	fcu.HighestSeenVal = head.Slot()
 	fcu.StallObservedVal = true
 
 	expectedState, err := head.Copy()
@@ -596,7 +596,6 @@ func TestGetDutiesProposerAdvancesHeadCopyAcrossTargetFork(t *testing.T) {
 		})
 	}
 	setDutiesClockEpoch(handler, farEpoch)
-	fcu.HighestSeenVal = head.Slot() + 1
 	fcu.StallObservedVal = false
 	for _, version := range []string{"v1", "v2"} {
 		t.Run("closed_"+version, func(t *testing.T) {
@@ -642,7 +641,6 @@ func TestGetDutiesProposerAdvancesFuluHeadCopyAcrossTargetFork(t *testing.T) {
 	require.NoError(t, manager.OnHeadStateWithBlockRoot(fuluHead, headRoot))
 	seedEpoch := headEpoch + 2
 	setDutiesClockEpoch(handler, seedEpoch)
-	fcu.HighestSeenVal = fuluHead.Slot() + 1
 	fcu.StallObservedVal = false
 	for _, version := range []string{"v1", "v2"} {
 		t.Run("seed_horizon_closed_"+version, func(t *testing.T) {
@@ -651,7 +649,6 @@ func TestGetDutiesProposerAdvancesFuluHeadCopyAcrossTargetFork(t *testing.T) {
 			require.Equal(t, http.StatusOK, code, body)
 		})
 	}
-	fcu.HighestSeenVal = fuluHead.Slot()
 	fcu.StallObservedVal = true
 
 	expectedState, err := fuluHead.Copy()
@@ -684,7 +681,6 @@ func TestGetDutiesProposerAdvancesFuluHeadCopyAcrossTargetFork(t *testing.T) {
 		})
 	}
 	setDutiesClockEpoch(handler, farEpoch)
-	fcu.HighestSeenVal = fuluHead.Slot() + 1
 	fcu.StallObservedVal = false
 	for _, version := range []string{"v1", "v2"} {
 		t.Run("closed_"+version, func(t *testing.T) {
@@ -752,7 +748,6 @@ func TestGetDutiesProposerFuluEpochBounds(t *testing.T) {
 	fuluHead.AppendPendingConsolidation(&solid.PendingConsolidation{SourceIndex: source, TargetIndex: target})
 	require.NoError(t, fuluHead.UpgradeToFulu())
 	require.NoError(t, manager.OnHeadStateWithBlockRoot(fuluHead, headRoot))
-	fcu.HighestSeenVal = fuluHead.Slot()
 	fcu.StallObservedVal = true
 
 	t.Run("beyond_seed", func(t *testing.T) {
@@ -827,17 +822,14 @@ func TestGetDutiesProposerRequiresStallGateForFuluAdvance(t *testing.T) {
 
 	for _, test := range []struct {
 		name          string
-		highestSeen   uint64
 		stallObserved bool
 		selectedRoot  common.Hash
 		code          int
 	}{
-		{name: "orphaned block above the head", highestSeen: fuluHead.Slot() + 1, stallObserved: true, selectedRoot: headRoot, code: http.StatusOK},
-		{name: "no stall signal", highestSeen: fuluHead.Slot(), stallObserved: false, selectedRoot: headRoot, code: http.StatusServiceUnavailable},
-		{name: "selected head moved", highestSeen: fuluHead.Slot(), stallObserved: true, selectedRoot: common.Hash{0xaa}, code: http.StatusServiceUnavailable},
+		{name: "no stall signal", stallObserved: false, selectedRoot: headRoot, code: http.StatusServiceUnavailable},
+		{name: "selected head moved", stallObserved: true, selectedRoot: common.Hash{0xaa}, code: http.StatusServiceUnavailable},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			fcu.HighestSeenVal = test.highestSeen
 			fcu.StallObservedVal = test.stallObserved
 			manager.OnSelectedHead(test.selectedRoot, fuluHead.Slot())
 			for _, version := range []string{"v1", "v2"} {
@@ -989,7 +981,6 @@ func TestGetDutiesProposerPreFuluThroughStall(t *testing.T) {
 	expectedProposers, err := expectedState.GetBeaconProposerIndices(targetEpoch)
 	require.NoError(t, err)
 	setDutiesClockEpoch(handler, targetEpoch)
-	fcu.HighestSeenVal = postState.Slot() + 1
 	fcu.StallObservedVal = true
 	for _, version := range []string{"v1", "v2"} {
 		t.Run("open_"+version, func(t *testing.T) {
@@ -999,7 +990,6 @@ func TestGetDutiesProposerPreFuluThroughStall(t *testing.T) {
 			requireProposerDuties(t, response.Data, expectedState, targetSlot, expectedProposers)
 		})
 	}
-	fcu.HighestSeenVal = postState.Slot() + 1
 	fcu.StallObservedVal = false
 	for _, version := range []string{"v1", "v2"} {
 		t.Run("closed_"+version, func(t *testing.T) {
@@ -1029,10 +1019,8 @@ func TestGetDutiesProposerFutureEpochBounds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setDutiesClockEpoch(handler, tc.clockEpoch)
-			fcu.HighestSeenVal = postState.Slot() + 1
 			fcu.StallObservedVal = false
 			if tc.stall {
-				fcu.HighestSeenVal = postState.Slot()
 				fcu.StallObservedVal = true
 			}
 			code, body := getProposerDutiesStatus(t, handler, "/eth/v1/validator/duties/proposer/"+strconv.FormatUint(tc.epoch, 10))
@@ -1508,7 +1496,6 @@ func TestProposerStallAfterLastValidatorExit(t *testing.T) {
 	require.Empty(t, head.GetActiveValidatorsIndices(lastExit))
 	require.NoError(t, manager.OnHeadState(head))
 	selectCurrentHead(manager)
-	fcu.HighestSeenVal = head.Slot()
 	fcu.StallObservedVal = true
 	setDutiesClockEpoch(handler, lastExit)
 
@@ -1539,7 +1526,6 @@ func TestProposerStallAfterLastValidatorExitAcrossSyncCommitteeRollover(t *testi
 	require.NoError(t, transition.DefaultMachine.ProcessBlockHeader(head, head.Slot(), proposer, parentRoot, [32]byte{}))
 	require.NoError(t, manager.OnHeadState(head))
 	selectCurrentHead(manager)
-	fcu.HighestSeenVal = head.Slot()
 	fcu.StallObservedVal = true
 	setDutiesClockEpoch(handler, rolloverEpoch)
 
@@ -1570,7 +1556,6 @@ func TestProposerFuluLookaheadWithoutActiveValidators(t *testing.T) {
 	require.Empty(t, head.GetActiveValidatorsIndices(lastExit))
 	require.NoError(t, manager.OnHeadState(head))
 	selectCurrentHead(manager)
-	fcu.HighestSeenVal = head.Slot()
 	fcu.StallObservedVal = true
 	for _, tc := range []struct {
 		name  string
@@ -1624,7 +1609,6 @@ func TestProposerGloasLookaheadWithoutActiveValidators(t *testing.T) {
 			require.Empty(t, head.GetActiveValidatorsIndices(targetEpoch))
 			require.NoError(t, manager.OnHeadState(head))
 			selectCurrentHead(manager)
-			fcu.HighestSeenVal = head.Slot()
 			fcu.StallObservedVal = true
 			setDutiesClockEpoch(handler, targetEpoch)
 
@@ -1667,7 +1651,6 @@ func TestProposerGloasSyncCommitteeRolloverWithoutActiveValidators(t *testing.T)
 	require.Empty(t, cleanHead.GetActiveValidatorsIndices(rolloverEpoch))
 	require.NoError(t, manager.OnHeadState(head))
 	selectCurrentHead(manager)
-	fcu.HighestSeenVal = head.Slot()
 	fcu.StallObservedVal = true
 	setDutiesClockEpoch(handler, targetEpoch)
 
@@ -1736,4 +1719,43 @@ func TestProposerGateReadsTheSelectedHeadAfterTheStallSignal(t *testing.T) {
 	path := "/eth/v1/validator/duties/proposer/" + strconv.FormatUint(epoch, 10)
 	code, body := getProposerDutiesStatus(t, handler, path)
 	require.Equal(t, http.StatusServiceUnavailable, code, body)
+}
+
+func TestGetDutiesProposerStallAdvanceIsCachedPerHeadRootAndEpoch(t *testing.T) {
+	_, _, _, _, postState, handler, _, syncedData, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	manager, ok := syncedData.(*synced_data.SyncedDataManager)
+	require.True(t, ok)
+	targetEpoch := state.Epoch(postState) + 3
+	setDutiesClockEpoch(handler, targetEpoch)
+	fcu.StallObservedVal = true
+	path := "/eth/v1/validator/duties/proposer/" + strconv.FormatUint(targetEpoch, 10)
+	headRoot := manager.HeadRoot()
+	key := stallDutiesKey{headRoot: headRoot, epoch: targetEpoch}
+	require.Zero(t, handler.stallProposerDuties.Len())
+
+	first := getProposerDutiesForPath(t, handler, path)
+	require.Equal(t, 1, handler.stallProposerDuties.Len())
+	cached, ok := handler.stallProposerDuties.Get(key)
+	require.True(t, ok)
+	require.Equal(t, first.Data, cached)
+
+	first.Data[0].ValidatorIndex++
+	stored, _ := handler.stallProposerDuties.Get(key)
+	require.NotEqual(t, first.Data[0].ValidatorIndex, stored[0].ValidatorIndex, "the cache must not alias a served slice")
+
+	poisoned := slices.Clone(cached)
+	poisoned[0].ValidatorIndex = 1<<40 + 7
+	handler.stallProposerDuties.Add(key, poisoned)
+	second := getProposerDutiesForPath(t, handler, path)
+	require.Equal(t, poisoned[0].ValidatorIndex, second.Data[0].ValidatorIndex, "a repeated request must read the cache instead of advancing the state")
+	second.Data[1].ValidatorIndex++
+	again, _ := handler.stallProposerDuties.Get(key)
+	require.Equal(t, poisoned, again, "the cache must not alias a served slice")
+
+	otherRoot := common.Hash{0xbb}
+	require.NoError(t, manager.OnHeadStateWithBlockRoot(postState, otherRoot))
+	manager.OnSelectedHead(otherRoot, postState.Slot())
+	third := getProposerDutiesForPath(t, handler, path)
+	require.Equal(t, cached, third.Data, "a new head root must advance the state again")
+	require.Equal(t, 2, handler.stallProposerDuties.Len())
 }
