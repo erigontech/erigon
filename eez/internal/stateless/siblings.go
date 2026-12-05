@@ -17,13 +17,16 @@
 package stateless
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"slices"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/commitment/trie"
 	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -33,7 +36,8 @@ import (
 var errFinalization = errors.New("finalization changes the state")
 
 // Siblings verifies block on w and returns, with its result, the hashes of
-// its siblings that carry its first n transactions for each n of prefixes:
+// its siblings that carry its first n transactions for each n of prefixes,
+// in ascending order:
 // block's header over those transactions, their receipts and the state they
 // leave. Their roots come from block's one execution, as executing each
 // prefix would leave them where finalization changes no state; a block whose
@@ -57,13 +61,34 @@ func siblingHashes(block *types.Block, res *Result, prefixes []int) ([]common.Ha
 	if unfinalized := res.PrefixRoots[len(prefixes)]; unfinalized != res.StateRoot {
 		return nil, fmt.Errorf("%w: block %d: root %x before it, %x after", errFinalization, block.NumberU64(), unfinalized, res.StateRoot)
 	}
+	// The tries and the bloom take each transaction and its receipt once, in
+	// order: each root rehashes only the paths the prefix adds.
 	txs := block.Transactions()
+	txTrie, receiptTrie := trie.NewTestRLPTrie(common.Hash{}), trie.NewTestRLPTrie(common.Hash{})
+	var bloom types.Bloom
+	var buf bytes.Buffer
+	added := 0
 	out := make([]common.Hash, len(prefixes))
 	for i, n := range prefixes {
+		if n < added {
+			return nil, fmt.Errorf("block %d: prefix of %d after one of %d", block.NumberU64(), n, added)
+		}
+		for ; added < n; added++ {
+			key, err := rlp.EncodeToBytes(uint64(added))
+			if err != nil {
+				return nil, err
+			}
+			buf.Reset()
+			txs.EncodeIndex(added, &buf)
+			txTrie.Update(key, bytes.Clone(buf.Bytes()))
+			buf.Reset()
+			res.Receipts.EncodeIndex(added, &buf)
+			receiptTrie.Update(key, bytes.Clone(buf.Bytes()))
+			b := types.CreateBloom(res.Receipts[added : added+1])
+			bloom.Or(&b)
+		}
 		h := types.CopyHeader(block.Header())
-		h.TxHash = types.DeriveSha(txs[:n])
-		h.ReceiptHash = types.DeriveSha(res.Receipts[:n])
-		h.Bloom = types.CreateBloom(res.Receipts[:n])
+		h.TxHash, h.ReceiptHash, h.Bloom = txTrie.Hash(), receiptTrie.Hash(), bloom
 		h.GasUsed = 0
 		if n > 0 {
 			h.GasUsed = res.Receipts[n-1].CumulativeGasUsed
