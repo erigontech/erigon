@@ -48,7 +48,7 @@ func checkVisibleFiles(layout []uint16, toStep uint8) error {
 		if v.src == nil || !canBeVisible(v.src) || v.startTxNum != v.src.startTxNum || v.endTxNum != v.src.endTxNum || v.i != i { // 1
 			return fmt.Errorf("visible %d-%d: not an eligible dirty file", v.startTxNum, v.endTxNum)
 		}
-		if _, ok := dirty.Get(v.src); !ok { // 1
+		if got, ok := dirty.Get(v.src); !ok || got != v.src { // 1
 			return fmt.Errorf("visible %d-%d: not in dirty files", v.startTxNum, v.endTxNum)
 		}
 		if i > 0 && visible[i-1].endTxNum > v.startTxNum { // 2
