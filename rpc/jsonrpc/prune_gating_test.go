@@ -25,7 +25,6 @@ import (
 	"math/big"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -785,8 +784,7 @@ type prunedHistoryConfig struct {
 // advances, so the chain is PoS and the forkchoice is driven block by block.
 func setupPhysicallyPrunedHistory(t *testing.T, cfg prunedHistoryConfig) (pruneGatingAPIs, pruneGatingChain) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
+	ctx := t.Context()
 	opts := []execmoduletester.Option{
 		execmoduletester.WithChainConfig(chain.AllProtocolChanges),
 		execmoduletester.WithMaxReorgDepth(prunedHistoryMaxReorgDepth),

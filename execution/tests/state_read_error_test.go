@@ -150,15 +150,15 @@ type creditingEngine struct {
 	beneficiary common.Address
 }
 
-func (e creditingEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.TransactionState,
+func (e creditingEngine) Finalize(config *chain.Config, header *types.Header, ts *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
 	chainReader rules.ChainReader, syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
-	requests, err := e.Engine.Finalize(config, header, ibs, uncles, receipts, withdrawals, chainReader, syscall, skipReceiptsEval, logger)
+	requests, err := e.Engine.Finalize(config, header, ts, uncles, receipts, withdrawals, chainReader, syscall, skipReceiptsEval, logger)
 	if err != nil || header.Number.Uint64() != 2 {
 		return requests, err
 	}
-	return requests, ibs.AddBalance(accounts.InternAddress(e.beneficiary), *uint256.NewInt(1), tracing.BalanceIncreaseWithdrawal)
+	return requests, ts.AddBalance(accounts.InternAddress(e.beneficiary), *uint256.NewInt(1), tracing.BalanceIncreaseWithdrawal)
 }
 
 // A state read that fails says nothing about the block: execution must stop

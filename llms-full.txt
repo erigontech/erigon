@@ -7163,7 +7163,7 @@ Performs multiple call traces on top of the same block. i.e. transaction `n` wil
 
 All calls share the block environment of the selected block, so `NUMBER` and `TIMESTAMP` do not advance between them. Each call follows the rules of [trace_call](https://docs.erigon.tech/interacting-with-erigon/trace#trace_call). The state overrides of the trace settings are applied once, before the first call. An empty array returns `[]`.
 
-If a call fails validation, the whole request returns one error and no results. The message gives the zero-based index of the failing call (`first run for txIndex N error: …` or `call N: …`); errors found while decoding or converting a call object do not include it.
+If a call fails validation, the whole request returns one error and no results. The error gives the zero-based index of the failing call in `error.data.index`, for example `"data": {"index": 1}`; errors found while decoding a call object do not include it.
 
 #### Parameters
 
