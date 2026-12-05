@@ -399,7 +399,11 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 		if err != nil {
 			return nil, err
 		}
-		if has && !dbg.OnlyCreateDB {
+		needsUpgrade, err := migrations.NeedsUpgrade(db)
+		if err != nil {
+			return nil, err
+		}
+		if needsUpgrade || has && !dbg.OnlyCreateDB {
 			logger.Info("Re-Opening DB in exclusive mode to apply migrations")
 			db.Close()
 			db, err = openFunc(true)
