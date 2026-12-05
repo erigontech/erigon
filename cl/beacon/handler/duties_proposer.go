@@ -411,6 +411,9 @@ func (a *ApiHandler) proposerDutiesForMissedEpoch(ctx context.Context, tx kv.Tx,
 		return nil, err
 	}
 	if priorState == nil {
+		if !a.stateReader.ValidatorTableCovers(*slot) {
+			return nil, a.missingValidatorTableCoverage(epoch, *slot)
+		}
 		return nil, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), fmt.Errorf("state at canonical block slot %d is unavailable for missed epoch %d", *slot, epoch))
 	}
 	if err := transition.DefaultMachine.ProcessSlots(priorState, expectedSlot); err != nil {
