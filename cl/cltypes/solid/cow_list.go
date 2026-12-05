@@ -240,21 +240,6 @@ func (l *cowList[E]) append(elem []byte) {
 	l.l++
 }
 
-// pop drops the last element, which must already be zero.
-func (l *cowList[E]) pop() {
-	l.l--
-	ci, off := l.locate(l.l)
-	if off == 0 || l.l == 0 {
-		l.chunks[ci].Store(nil)
-		l.chunks = l.chunks[:ci]
-	} else {
-		ch := l.privateChunk(ci)
-		ch.tree = nil
-		ch.rootValid.Store(false)
-	}
-	l.dropTop()
-}
-
 func (l *cowList[E]) readInto(dst []byte, from int) {
 	size := l.elemSize()
 	for len(dst) > 0 && from < l.l {

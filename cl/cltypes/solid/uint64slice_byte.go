@@ -93,29 +93,20 @@ func (arr *byteBasedUint64Slice) replace(values []uint64) error {
 	return arr.DecodeSSZ(buf, 0)
 }
 
-// Range iterates over the slice chunk by chunk.
 func (arr *byteBasedUint64Slice) Range(fn func(index int, value uint64, length int) bool) {
-	for i := 0; i < arr.l; {
-		ci, off := arr.list.locate(i / 4)
-		data := arr.list.chunks[ci].Load().data
-		end := min(arr.l, i+(arr.list.layout.chunkLeaves()-off)*4-i%4)
-		for p := off*32 + i%4*8; i < end; i, p = i+1, p+8 {
-			if !fn(i, binary.LittleEndian.Uint64(data[p:]), arr.l) {
-				return
-			}
+	for i := 0; i < arr.l; i++ {
+		if !fn(i, arr.Get(i), arr.l) {
+			return
 		}
 	}
 }
 
 // Pop removes and returns the last element of the slice.
 func (arr *byteBasedUint64Slice) Pop() uint64 {
-	i := arr.l - 1
-	v := arr.Get(i)
-	arr.Set(i, 0)
+	v := arr.Get(arr.l - 1)
+	buf, _ := arr.EncodeSSZ(nil)
+	arr.list.decode(buf[:len(buf)-8])
 	arr.l--
-	if i%4 == 0 {
-		arr.list.pop()
-	}
 	return v
 }
 
