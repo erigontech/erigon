@@ -18,15 +18,16 @@ package state
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 
 	"github.com/erigontech/erigon/db/kv"
 )
 
-// Reads and pruning treat everything below the file end as frozen. A fileless
-// domain tracks its earliest write in firstTxNum. Writers can lower that start
-// until the builder reserves its first file. frozenEnd is the exclusive end
-// of the reserved range, including receipt files still being built.
+// Reads and pruning treat everything below the file end as frozen. firstTxNum
+// marks the first snapshot step. Receipt builders choose it from MDBX when reserving
+// the first file. Other domains track their earliest write until that reservation.
+// frozenEnd is the exclusive end protected from writes, even before publication.
 type snapshotStart struct {
 	firstTxNum, frozenEnd uint64
 }
@@ -59,7 +60,7 @@ func (s snapshotStart) save(tx kv.RwTx, table string) error {
 	return tx.Put(kv.TblPruningValsProg, snapshotStartKey(table), encodeRange(s.firstTxNum, s.frozenEnd))
 }
 
-func (w *DomainBufferedWriter) recordSnapshotStart(tx kv.RwTx) error {
+func (w *DomainBufferedWriter) checkSnapshotWrite(tx kv.RwTx) error {
 	s, found, err := readSnapshotStart(tx, w.valsTable)
 	if err != nil {
 		return err
@@ -68,31 +69,38 @@ func (w *DomainBufferedWriter) recordSnapshotStart(tx kv.RwTx) error {
 	if end := max(s.frozenEnd, w.visibleEnd); first < end {
 		return fmt.Errorf("cannot write %s step %d: snapshot already covers txNums below %d", w.name, w.minWriteStep, end)
 	}
-	if found && first >= s.firstTxNum {
+	if isReceiptDomain(w.name) || (found && first >= s.firstTxNum) {
 		return nil
 	}
 	if !found {
-		// Rows written before the start was recorded may predate this batch.
-		legacy, err := legacySnapshotStart(tx, w.name, w.valsTable)
+		// A non-receipt domain with existing rows and no recorded start keeps its genesis start.
+		key, err := kv.FirstKey(tx, w.valsTable)
 		if err != nil {
 			return err
 		}
-		first = min(w.minWriteStep, legacy).ToTxNum(w.h.ii.stepSize)
+		if key != nil {
+			first = 0
+		}
 	}
 	return (snapshotStart{firstTxNum: first}).save(tx, w.valsTable)
 }
 
-// A receipt backfill can start late. Other domains with existing rows and no
-// recorded start keep their genesis start.
-func legacySnapshotStart(tx kv.Tx, name kv.Domain, table string) (kv.Step, error) {
-	last, err := kv.LastKey(tx, table)
-	if err != nil || last == nil {
-		return kv.NoStepBound, err
+// An unwind can remove a step's last value row while earlier receipts in its history
+// are still readable. The first file must cover the oldest step in either table.
+func (d *Domain) firstReceiptStepInDB(tx kv.Tx) (kv.Step, error) {
+	valueKey, err := kv.LastKey(tx, d.ValuesTable)
+	if err != nil {
+		return 0, err
 	}
-	if !isReceiptDomain(name) {
-		return 0, nil
+	first := kv.NoStepBound
+	if valueKey != nil {
+		first = valsKeyStep(valueKey)
 	}
-	return valsKeyStep(last), nil
+	historyKey, err := kv.FirstKey(tx, d.History.KeysTable)
+	if err != nil || historyKey == nil {
+		return first, err
+	}
+	return min(first, kv.Step(binary.BigEndian.Uint64(historyKey)/d.stepSize)), nil
 }
 
 // A ready domain returns a reservation if the builder still needs to record it in MDBX.
@@ -115,15 +123,15 @@ func (d *Domain) checkSnapshotStep(tx kv.Tx, next, step, buildEnd kv.Step) (bool
 		ready = s.frozenEnd == 0 || s.firstTxNum < d.stepSize
 		reserved = found && s.firstTxNum == 0 && (!receipt || s.frozenEnd >= end)
 		s.firstTxNum = 0
-	default:
-		if !found {
-			first, err := legacySnapshotStart(tx, d.Name, d.ValuesTable)
-			if err != nil || first == kv.NoStepBound {
-				return false, nil, err
-			}
-			s.firstTxNum = first.ToTxNum(d.stepSize)
+	case receipt && s.frozenEnd == 0:
+		first, err := d.firstReceiptStepInDB(tx)
+		if err != nil || step != first {
+			return false, nil, err
 		}
-		ready = kv.Step(s.firstTxNum/d.stepSize) == step
+		ready = true
+		s.firstTxNum = step.ToTxNum(d.stepSize)
+	default:
+		ready = found && kv.Step(s.firstTxNum/d.stepSize) == step
 		reserved = s.frozenEnd >= end
 	}
 	if !ready || (reserved && (!receipt || s.frozenEnd >= buildEnd.ToTxNum(d.stepSize))) {

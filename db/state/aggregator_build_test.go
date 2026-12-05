@@ -26,6 +26,8 @@ import (
 	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
+	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
 type snapshotTestEntry struct {
@@ -65,12 +67,10 @@ func TestAggregatorBuildKeepsBackfilledReceiptVisible(t *testing.T) {
 	const stepSize = uint64(10)
 	const buildEnd = 2 * stepSize
 	for _, tc := range []struct {
-		name      string
-		domain    kv.Domain
-		receipts  []snapshotTestEntry
-		legacy    bool
-		nextWrite *snapshotTestEntry
-		mustBuild bool
+		name     string
+		domain   kv.Domain
+		receipts []snapshotTestEntry
+		filesEnd uint64
 	}{
 		{
 			name: "older_receipt_on_different_key", domain: kv.ReceiptDomain,
@@ -82,24 +82,11 @@ func TestAggregatorBuildKeepsBackfilledReceiptVisible(t *testing.T) {
 		},
 		{
 			name: "receipt_at_start_of_build_step", domain: kv.ReceiptDomain,
-			receipts: []snapshotTestEntry{{key: 1, txNum: stepSize}, {key: 1, txNum: buildEnd}}, mustBuild: true,
+			receipts: []snapshotTestEntry{{key: 1, txNum: stepSize}, {key: 2, txNum: buildEnd}}, filesEnd: buildEnd,
 		},
 		{
-			name: "existing_receipts_before_upgrade", domain: kv.ReceiptDomain, legacy: true,
-			receipts: []snapshotTestEntry{{key: 2, txNum: 1}, {key: 1, txNum: stepSize}},
-		},
-		{
-			name: "first_write_after_upgrade", domain: kv.ReceiptDomain, legacy: true,
-			receipts:  []snapshotTestEntry{{key: 2, txNum: 1}},
-			nextWrite: &snapshotTestEntry{key: 1, txNum: stepSize},
-		},
-		{
-			name: "legacy_receipts_start_at_build_step", domain: kv.ReceiptDomain, legacy: true,
-			receipts: []snapshotTestEntry{{key: 1, txNum: stepSize}, {key: 2, txNum: buildEnd}}, mustBuild: true,
-		},
-		{
-			name: "late_receipt_cache_before_upgrade", domain: kv.RCacheDomain, legacy: true,
-			receipts: []snapshotTestEntry{{key: 0, txNum: stepSize}, {key: 0, txNum: buildEnd}}, mustBuild: true,
+			name: "receipt_cache_with_pruned_history", domain: kv.RCacheDomain,
+			receipts: []snapshotTestEntry{{key: 0, txNum: stepSize}}, filesEnd: buildEnd,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -112,17 +99,23 @@ func TestAggregatorBuildKeepsBackfilledReceiptVisible(t *testing.T) {
 
 			at := agg.BeginFilesRo()
 			require.Zero(t, at.TxNumsInFiles(tc.domain))
-			require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[tc.domain], tc.receipts...))
+			for _, entry := range tc.receipts {
+				require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[tc.domain], entry))
+			}
+			if tc.domain == kv.RCacheDomain {
+				// The receipt cache can retain its values after its recent history is pruned.
+				require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+					return at.d[tc.domain].clearReceiptHistory(ctx, tx, 0, buildEnd)
+				}))
+			}
+			require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
+				_, found, err := readSnapshotStart(tx, agg.d[tc.domain].ValuesTable)
+				require.False(t, found, "ordinary receipt writes must not record the first snapshot step")
+				return err
+			}))
 			// A write in the next step lets the background builder collate the target step.
 			require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[kv.AccountsDomain],
 				snapshotTestEntry{1, stepSize}, snapshotTestEntry{2, buildEnd}))
-			if tc.legacy {
-				// Simulate rows written before the writer recorded a domain's first step.
-				require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error { return tx.ClearTable(kv.TblPruningValsProg) }))
-			}
-			if tc.nextWrite != nil {
-				require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[tc.domain], *tc.nextWrite))
-			}
 			at.Close()
 
 			requireSnapshotTestValues(t, db, agg, tc.domain, tc.receipts...)
@@ -136,11 +129,60 @@ func TestAggregatorBuildKeepsBackfilledReceiptVisible(t *testing.T) {
 			at = agg.BeginFilesRo()
 			defer at.Close()
 			require.Equal(t, buildEnd, at.TxNumsInFiles(kv.AccountsDomain))
-			if tc.mustBuild {
-				require.Equal(t, buildEnd, at.TxNumsInFiles(tc.domain), "all receipt data fits in the new snapshot")
-			}
+			require.Equal(t, tc.filesEnd, at.TxNumsInFiles(tc.domain))
 		})
 	}
+}
+
+func TestFirstReceiptSnapshotKeepsHistoryAfterUnwind(t *testing.T) {
+	saved := statecfg.Schema.RCacheDomain
+	statecfg.EnableHistoricalRCache()
+	t.Cleanup(func() { statecfg.Schema.RCacheDomain = saved })
+
+	ctx := t.Context()
+	db, agg := testDbAndAggregatorv3(t, 10)
+	agg.EnableDomain(kv.RCacheDomain)
+	at := agg.BeginFilesRo()
+	defer at.Close()
+	rcache := at.d[kv.RCacheDomain]
+	key, receipt := rawtemporaldb.ReceiptCacheKey, []byte("receipt at tx 2")
+	var removed kv.DomainDiff
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+		w := rcache.NewWriter(db)
+		defer w.Close()
+		require.NoError(t, w.PutWithPrev(key, receipt, 2, nil))
+		require.NoError(t, w.PutWithPrev(key, []byte{}, 4, receipt))
+		require.NoError(t, w.PutWithPrevDiff(key, []byte("receipt at tx 7"), 7, []byte{}, &removed))
+		require.NoError(t, w.Flush(ctx, tx))
+		// An upgraded datadir has the receipts but no snapshot start record.
+		return tx.Delete(kv.TblPruningValsProg, snapshotStartKey(rcache.d.ValuesTable))
+	}))
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+		diffs := new([kv.DomainLen][]kv.DomainEntryDiff)
+		diffs[kv.RCacheDomain] = removed.GetDiffSet()
+		require.NoError(t, at.Unwind(ctx, tx, 6, diffs))
+		// The unwind removed the only step-0 value row. Transaction 2 still has a receipt in history.
+		w := rcache.NewWriter(db)
+		defer w.Close()
+		require.NoError(t, w.PutWithPrev(key, []byte("receipt at tx 11"), 11, nil))
+		return w.Flush(ctx, tx)
+	}))
+
+	requireReceipt := func() {
+		t.Helper()
+		files := agg.BeginFilesRo()
+		defer files.Close()
+		require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
+			got, _, err := files.GetAsOf(kv.RCacheDomain, key, 3, tx)
+			require.NoError(t, err)
+			require.Equal(t, receipt, got)
+			return nil
+		}))
+	}
+	requireReceipt()
+	require.NoError(t, agg.buildFiles(ctx, db, 1, 2, nil, nil))
+	testAggregatorPrune(t, db, agg)
+	requireReceipt()
 }
 
 func TestReceiptSnapshotCannotSkipBackfill(t *testing.T) {
@@ -721,42 +763,41 @@ func (db backfillBeforeSnapshotReservation) Update(ctx context.Context, f func(k
 
 func TestSnapshotStartMovesToEarlierCommittedBatch(t *testing.T) {
 	const stepSize = uint64(10)
-	ctx := t.Context()
-	db, agg := testDbAndAggregatorv3(t, stepSize)
-	at := agg.BeginFilesRo()
-	defer at.Close()
-	storage := at.d[kv.StorageDomain]
-	require.NoError(t, writeSnapshotTestValues(ctx, db, storage, snapshotTestEntry{1, 24}))
+	for _, domain := range []kv.Domain{kv.StorageDomain, kv.ReceiptDomain} {
+		t.Run(domain.String(), func(t *testing.T) {
+			ctx := t.Context()
+			db, agg := testDbAndAggregatorv3(t, stepSize)
+			at := agg.BeginFilesRo()
+			defer at.Close()
+			d := at.d[domain]
+			require.NoError(t, writeSnapshotTestValues(ctx, db, d, snapshotTestEntry{1, 24}))
 
-	// Step 2 is eligible in the initial read. Commit an earlier batch immediately
-	// before the builder gets the MDBX writer lock to reserve it.
-	racingDB := backfillBeforeSnapshotReservation{
-		RwDB: db,
-		backfill: func() error {
-			return writeSnapshotTestValues(ctx, db, storage, snapshotTestEntry{2, 11})
-		},
+			// Step 2 is eligible in the initial read. Commit an earlier batch immediately
+			// before the builder gets the MDBX writer lock to reserve it.
+			earlier := snapshotTestEntry{2, 11}
+			racingDB := backfillBeforeSnapshotReservation{
+				RwDB:     db,
+				backfill: func() error { return writeSnapshotTestValues(ctx, db, d, earlier) },
+			}
+			domains, err := at.prepareBuildStep(ctx, racingDB, 2, 3)
+			require.NoError(t, err)
+			require.NotContains(t, domains, d.d)
+			requireSnapshotTestValues(t, db, agg, domain, earlier)
+			domains, err = at.prepareBuildStep(ctx, db, 1, 2)
+			require.NoError(t, err)
+			require.Contains(t, domains, d.d)
+
+			// Resetting the source tables also releases a reservation left before file creation.
+			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+				for _, table := range d.d.Tables() {
+					require.NoError(t, tx.ClearTable(table))
+					require.NoError(t, ResetSnapshotProgress(tx, table))
+				}
+				return nil
+			}))
+			entry := snapshotTestEntry{2, 1}
+			require.NoError(t, writeSnapshotTestValues(ctx, db, d, entry))
+			requireSnapshotTestValues(t, db, agg, domain, entry)
+		})
 	}
-	domains, err := at.prepareBuildStep(ctx, racingDB, 2, 3)
-	require.NoError(t, err)
-	require.NotContains(t, domains, storage.d)
-	requireSnapshotTestValues(t, db, agg, kv.StorageDomain, snapshotTestEntry{2, 11})
-	domains, err = at.prepareBuildStep(ctx, db, 1, 2)
-	require.NoError(t, err)
-	require.Contains(t, domains, storage.d)
-
-	// Resetting the source tables also releases a reservation left before file creation.
-	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-		for _, table := range storage.d.Tables() {
-			if err := tx.ClearTable(table); err != nil {
-				return err
-			}
-			if err := ResetSnapshotProgress(tx, table); err != nil {
-				return err
-			}
-		}
-		return nil
-	}))
-	entry := snapshotTestEntry{2, 1}
-	require.NoError(t, writeSnapshotTestValues(ctx, db, storage, entry))
-	requireSnapshotTestValues(t, db, agg, kv.StorageDomain, entry)
 }

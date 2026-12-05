@@ -686,7 +686,7 @@ func (w *DomainBufferedWriter) flushValues(ctx context.Context, tx kv.RwTx) erro
 		if w.checkWritesBefore != kv.NoStepBound {
 			return fmt.Errorf("cannot write %s step %d: first snapshot starts at step %d", w.name, w.minWriteStep, w.checkWritesBefore-1)
 		}
-		if err := w.recordSnapshotStart(tx); err != nil {
+		if err := w.checkSnapshotWrite(tx); err != nil {
 			return err
 		}
 	}
