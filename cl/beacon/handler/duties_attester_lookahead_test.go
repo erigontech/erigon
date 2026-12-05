@@ -735,10 +735,11 @@ func TestAttesterDutiesAndPoolGossipUseTargetCommittee(t *testing.T) {
 			}
 			require.NoError(t, json.NewDecoder(recorder.Body).Decode(&duties))
 			require.Len(t, duties.Data, 1, recorder.Body.String())
-			require.Equal(t, targetCount, duties.Data[0].CommitteesAtSlot)
+			duty := duties.Data[0]
+			require.Equal(t, targetCount, duty.CommitteesAtSlot)
 
 			data := &solid.AttestationData{
-				Slot:            attestationSlot,
+				Slot:            duty.Slot,
 				BeaconBlockRoot: f.headRoot,
 				Source:          f.store.FinalizedCheckpoint(),
 				Target:          solid.Checkpoint{Epoch: targetEpoch, Root: f.headRoot},
@@ -752,13 +753,16 @@ func TestAttesterDutiesAndPoolGossipUseTargetCommittee(t *testing.T) {
 				requestBody []byte
 				requestPath = "/eth/v2/beacon/pool/attestations"
 			)
+			if !electra {
+				data.CommitteeIndex = duty.CommitteeIndex
+			}
 			if electra {
-				attestation := &solid.SingleAttestation{AttesterIndex: validatorIndex, Data: data}
+				attestation := &solid.SingleAttestation{CommitteeIndex: duty.CommitteeIndex, AttesterIndex: validatorIndex, Data: data}
 				copy(attestation.Signature[:], signature)
 				requestBody, err = json.Marshal([]*solid.SingleAttestation{attestation})
 			} else {
 				attestation := &solid.Attestation{
-					AggregationBits: solid.BitlistFromBytes(committeeBitlist(len(committee), 0), int(cfg.MaxValidatorsPerCommittee)),
+					AggregationBits: solid.BitlistFromBytes(committeeBitlist(int(duty.CommitteeLength), int(duty.ValidatorCommitteeIndex)), int(cfg.MaxValidatorsPerCommittee)),
 					Data:            data,
 				}
 				copy(attestation.Signature[:], signature)
@@ -774,8 +778,8 @@ func TestAttesterDutiesAndPoolGossipUseTargetCommittee(t *testing.T) {
 				t.Context(), f.store, aggregationPool, f.h.ethClock, f.h.syncedData, cfg,
 				&netCfg, beaconevents.NewEventEmitter(), services.NewBatchSignatureVerifier(t.Context(), nil),
 			)
-			expectedSubnet := subnets.ComputeSubnetForAttestation(targetCount, attestationSlot, 0, cfg.SlotsPerEpoch, netCfg.AttestationSubnetCount)
-			require.NotEqual(t, subnets.ComputeSubnetForAttestation(headCount, attestationSlot, 0, cfg.SlotsPerEpoch, netCfg.AttestationSubnetCount), expectedSubnet)
+			expectedSubnet := subnets.ComputeSubnetForAttestation(targetCount, duty.Slot, duty.CommitteeIndex, cfg.SlotsPerEpoch, netCfg.AttestationSubnetCount)
+			require.NotEqual(t, subnets.ComputeSubnetForAttestation(headCount, duty.Slot, duty.CommitteeIndex, cfg.SlotsPerEpoch, netCfg.AttestationSubnetCount), expectedSubnet)
 			gossipManager := gossip_mock.NewMockGossip(gomock.NewController(t))
 			gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), clgossip.TopicNameBeaconAttestation(expectedSubnet), gomock.Any()).Return(nil).Times(1)
 			f.h.gossipManager = gossipManager
