@@ -90,11 +90,10 @@ type Config struct {
 	Logger log.Logger
 }
 
-// Service serves prove.v1.Prover/ProveStream as a baseline prover: one
+// Service runs the sessions an Endpoint admits as a baseline prover: one
 // session at a time, its blocks executed in order, Resume, Rewind, Cancel
 // and subrange finalization unsupported (control-RPC SPEC §1).
 type Service struct {
-	provepb.UnimplementedProverServer
 	profile  profile
 	replayer replayer
 	l1       provenance
@@ -167,14 +166,8 @@ type received struct {
 	err   error
 }
 
-// ProveStream runs one session: Begin, Blocks, then a Finalize whose Proof
-// ends the stream. An Endpoint adds admission.
-func (s *Service) ProveStream(stream provepb.Prover_ProveStreamServer) error {
-	return s.run(stream.Context(), stream, nil)
-}
-
-// run is ProveStream under ctx; client is nil for a composer in the same
-// process.
+// run serves one session of client: Begin, Blocks, then a Finalize whose
+// Proof ends the stream.
 func (s *Service) run(ctx context.Context, stream provepb.Prover_ProveStreamServer, client *admitted) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
@@ -275,8 +268,7 @@ func ended(ctx context.Context) error {
 
 // session is a stream's baseline session: its anchor and validated prefix.
 type session struct {
-	svc *Service
-	// client is nil for a composer in the same process.
+	svc    *Service
 	client *admitted
 	bound  bool
 	id     []byte

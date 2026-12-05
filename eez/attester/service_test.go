@@ -79,6 +79,14 @@ func newService(t *testing.T, w *window, limits Limits) *Service {
 	return svc
 }
 
+// newSession is a session of w's service for a client of an endpoint.
+func newSession(t *testing.T, w *window) *session {
+	t.Helper()
+	_, client, err := newClients(DefaultAdmission, log.Root()).admit(t.Context(), "", "test", time.Now())
+	require.NoError(t, err)
+	return &session{svc: newService(t, w, DefaultLimits), client: client}
+}
+
 // config is the attester of w's deployment, on an L1 that settled w's
 // parent.
 func (w *window) config(t *testing.T) Config {
@@ -364,7 +372,7 @@ func TestUnreadRepliesEndTheStream(t *testing.T) {
 // nothing and signs nothing, and the session can retry it.
 func TestOperationDeadline(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
-	ss := &session{svc: newService(t, w, DefaultLimits)}
+	ss := newSession(t, w)
 	late, cancel := context.WithCancel(t.Context())
 	cancel()
 	ready, _ := ss.handle(t.Context(), w.begin(t))
@@ -533,7 +541,7 @@ func TestFinalizeRefusalIsBound(t *testing.T) {
 // before it is decoded.
 func TestFinalizeRefusesOversizedCalldata(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-mixed-774")
-	ss := &session{svc: newService(t, w, DefaultLimits)}
+	ss := newSession(t, w)
 	ready, _ := ss.handle(t.Context(), w.begin(t))
 	require.NotNil(t, ready.GetReady())
 	calldata := append(bytes.Clone(w.PostBatch), make([]byte, maxCalldata)...)
@@ -556,7 +564,7 @@ func TestFinalizeRefusesAliasedCalldata(t *testing.T) {
 	calldata, err := testfixtures.AliasLast(enc, 36, 36+9*32, 1024)
 	require.NoError(t, err)
 
-	ss := &session{svc: newService(t, w, DefaultLimits)}
+	ss := newSession(t, w)
 	ready, _ := ss.handle(t.Context(), w.begin(t))
 	require.NotNil(t, ready.GetReady())
 	f := w.finalize(ready.SessionId, 2, w.terminal().Time)

@@ -168,9 +168,6 @@ func (a *admitted) leave() {
 // malformed records a malformed request; past the limit the client's streams
 // end, and a certified client is banned.
 func (a *admitted) malformed(now time.Time) {
-	if a == nil {
-		return
-	}
 	c, cl := a.clients, a.client
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -189,12 +186,7 @@ func (a *admitted) malformed(now time.Time) {
 	c.logger.Warn("[eez] client banned for malformed requests", "event", "eez.proof_signer.client_banned", "client", cl.name, "for", c.limits.Ban)
 }
 
-func (a *admitted) name() string {
-	if a == nil {
-		return "in-process"
-	}
-	return a.client.name
-}
+func (a *admitted) name() string { return a.client.name }
 
 // sweep forgets the clients no limit of which would be any different for a
 // new one. Called with c.mu held.
