@@ -424,6 +424,10 @@ func (t *attestationTestSuite) addValidAttestationPath(data *solid.AttestationDa
 }
 
 func (t *attestationTestSuite) setupTargetShufflingAttestation(version clparams.StateVersion) (*state.CachingBeaconState, uint64, uint64) {
+	return t.setupTargetShufflingAttestationAt(version, 0)
+}
+
+func (t *attestationTestSuite) setupTargetShufflingAttestationAt(version clparams.StateVersion, slotOffset uint64) (*state.CachingBeaconState, uint64, uint64) {
 	cfg := clparams.MainnetBeaconConfig
 	if version >= clparams.ElectraVersion {
 		cfg.AltairForkEpoch = 0
@@ -445,7 +449,7 @@ func (t *attestationTestSuite) setupTargetShufflingAttestation(version clparams.
 	}
 	t.ethClock = eth_clock.NewMockEthereumClock(t.gomockCtrl)
 	expectClockInGossipWindow(t.ethClock, &t.latestSlot)
-	slot := headState.Slot()
+	slot := headState.Slot() + slotOffset
 	epoch := slot / cfg.SlotsPerEpoch
 	t.ethClock.EXPECT().GetEpochAtSlot(slot).Return(epoch).Times(1)
 	t.ethClock.EXPECT().GetCurrentSlot().Return(slot).Times(1)
@@ -903,7 +907,8 @@ func (t *attestationTestSuite) TestAttestationForPublishingDerivesTargetSubnet()
 
 func (t *attestationTestSuite) assertPublishingSubnetUsesTargetCount(version clparams.StateVersion) {
 	const attestationSubnetCount = 64
-	headState, slot, epoch := t.setupTargetShufflingAttestation(version)
+	headState, slot, epoch := t.setupTargetShufflingAttestationAt(version, 1)
+	t.Require().NotZero(slot % t.beaconConfig.SlotsPerEpoch)
 	t.attService.(*attestationService).netCfg.AttestationSubnetCount = attestationSubnetCount
 	var countUsed uint64
 	computeSubnetForAttestation = func(committeePerSlot, slot, committeeIndex, slotsPerEpoch, attSubnetCount uint64) uint64 {
@@ -922,6 +927,9 @@ func (t *attestationTestSuite) assertPublishingSubnetUsesTargetCount(version clp
 	t.addTargetShufflingAncestors(data)
 	slotsPerEpoch := t.beaconConfig.SlotsPerEpoch
 	wantSubnet := subnets.ComputeSubnetForAttestation(targetCount, slot, 0, slotsPerEpoch, attestationSubnetCount)
+	headSubnet := subnets.ComputeSubnetForAttestation(headCount, slot, 0, slotsPerEpoch, attestationSubnetCount)
+	t.Require().NotZero(wantSubnet)
+	t.Require().NotEqual(headSubnet, wantSubnet)
 	t.aggregationPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 
 	msg := &AttestationForGossip{ImmediateProcess: true}
