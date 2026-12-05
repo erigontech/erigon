@@ -1235,6 +1235,19 @@ func TestResetCallIOKeepsTheReadMaps(t *testing.T) {
 	require.NotNil(t, ts.reads.address)
 	require.Contains(t, ts.reads.storage, addr, "the pooled release keeps the slot map of the finished tx")
 	require.Empty(t, ts.reads.storage[addr])
+	require.False(t, ts.reads.hasAddr(addr), "a kept empty slot map is not a read")
+	require.False(t, ts.reads.hasAnyReadAt(addr), "a kept empty slot map is not a read")
+}
+
+func TestResetForPoolClearsAccessOnlyMarks(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	ts := New(NewNoopReader())
+	ts.StartAccessRecording()
+	ts.MarkAddressAccess(addr, false)
+	require.True(t, ts.AccessedAddr(addr))
+
+	require.True(t, ts.resetForPool(true))
+	require.False(t, ts.AccessedAddr(addr))
 }
 
 // The caller reads a call's output after its ts goes back to the pool, so the

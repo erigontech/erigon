@@ -479,9 +479,11 @@ func (ts *TransactionState) resetForPool(reuseReads bool) bool {
 	// instead of the empty set Reset installs. An executor run's reads escape into
 	// result.TxIn, so Reset's fresh empty set hands them over and this is skipped.
 	if reuseReads {
-		if reads.entries() > 0 { // ResetCallIO already cleared and pruned a finalized tx's maps
+		// Skipped after ResetCallIO, which already cleared and pruned the maps.
+		if reads.entries() > 0 {
 			reads.clearForReuse()
 		}
+		reads.access = nil
 		ts.reads = reads
 	}
 	// Reset only bumps the probe epoch; a pooled ts would collect every

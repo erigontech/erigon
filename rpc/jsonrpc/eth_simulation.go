@@ -790,7 +790,11 @@ func (s *simulator) simulateBlock(
 		if err := cur.WriteFlushedTo(writes, stateWriter); err != nil {
 			return fmt.Errorf("apply simulated writes: %w", err)
 		}
-		cur.ResetIO()
+		if balMode {
+			cur.ResetIO() // balIO keeps the read set
+		} else {
+			cur.ResetCallIO()
+		}
 		return nil
 	}
 
