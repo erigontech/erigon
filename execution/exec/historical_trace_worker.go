@@ -558,9 +558,6 @@ func CustomTraceMapReduce(ctx context.Context, fromBlock, toBlock uint64, consum
 			// use history reader instead of state reader to catch up to the tx where we left off
 			HistoryExecution: true,
 		}
-		// Workers consume this block's tasks concurrently and share bc, so precompute
-		// the rules rather than let Rules() race to cache them.
-		bc.rules = bc.EvmBlockContext.Rules(bc.Config)
 		for txIndex := -1; txIndex <= len(txs); txIndex++ {
 			// Do not oversend, wait for the result heap to go under certain size
 			in.Add(ctx, bc.NewTask(inputTxNum, txIndex))

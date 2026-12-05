@@ -144,8 +144,6 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 		}
 	}
 
-	stream.WriteArrayStart()
-
 	txns := block.Transactions()
 	firstTxIndex := ts.TxnIndex()
 	bs, reader := ts.BlockState(), ts.StateReader()
@@ -163,6 +161,7 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 		}
 	}
 
+	stream.WriteArrayStart()
 	var gasUsed protocol.GasUsed
 	for txnIndex := range txns {
 		if err := ctx.Err(); err != nil {
@@ -335,7 +334,7 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 	txCtx.TxHash = hash
 
 	// The overrides above are finalized; the message is not.
-	ts.SetNoOrigins()
+	cur.SetNoOrigins()
 	// Trace the transaction and return
 	_, err = transactions.TraceTx(ctx, engine, block.Transactions()[txnIndex], msg, blockCtx, txCtx, &block.HeaderNoCopy().Number, block.Hash(), txnIndex, cur, config, chainConfig, stream, api.evmCallTimeout, precompiles)
 	return err
@@ -565,18 +564,21 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 		config.BlockOverrides.OverrideBlockContext(&blockCtx, overrideBlockHash)
 	}
 	rules := blockCtx.Rules(chainConfig)
+	if _, err := config.StateOverrides.ActivePrecompiles(rules); err != nil {
+		return err
+	}
 
 	stream.WriteArrayStart()
 	// Every transaction of the request gets the next index, so each sees the ones before it.
 	txIndex := 0
 	for _, bundle := range bundles {
-		stream.WriteArrayStart()
 		// first change block context
 		bundle.BlockOverride.OverrideBlockContext(&blockCtx, overrideBlockHash)
 		precompiles, err := config.StateOverrides.ActivePrecompiles(blockCtx.Rules(chainConfig))
 		if err != nil {
 			return err
 		}
+		stream.WriteArrayStart()
 		// A bundle is a block of its own, so its logs number from zero. Only the
 		// logs are reset: the overrides and state changes have to survive.
 		bs.ResetBlockLogs()

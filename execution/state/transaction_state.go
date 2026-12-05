@@ -572,10 +572,10 @@ func (ts *TransactionState) NotifyLog(lp *types.Log) {
 	if ts.tracingHooks != nil && ts.tracingHooks.OnLog != nil {
 		// The hook may retain the value; the arena entry is reused by later blocks.
 		logCopy := lp.Copy()
-		// The arena numbers a transaction's logs from zero; the block-wide index the
-		// hook expects is that local position offset by the block count so far, which
-		// the shared receipt accumulator — not this transaction's state — carries.
-		logCopy.Index = hexutil.Uint(ts.blockState.receipts.LogIndex() + uint32(lp.Index))
+		// The arena index counts the logs EndTransaction already folded into the shared
+		// receipt accumulator; the block-wide index is the accumulator's count plus this
+		// log's position among the unfolded ones.
+		logCopy.Index = hexutil.Uint(ts.blockState.receipts.LogIndex() + uint32(int(lp.Index)-ts.logs.folded))
 		ts.tracingHooks.OnLog(logCopy)
 	}
 }

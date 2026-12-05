@@ -189,14 +189,6 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 		return nil, err
 	}
 
-	// State overrides are this run's pre-block base state, applied through a reader the
-	// replayed transactions and the bundle calls all read.
-	var reader state.StateReader = stateReader
-	if stateOverride != nil && len(*stateOverride) > 0 {
-		if reader, err = ethapi.NewOverrideReader(stateReader, stateOverride); err != nil {
-			return nil, err
-		}
-	}
 	// Each transaction runs in a fresh per-transaction state over the one shared block
 	// store; FinalizeCallTx publishes its writes there so the next one reads them.
 	bs := state.NewBlockState(nil)
@@ -227,7 +219,7 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 		if err != nil {
 			return nil, err
 		}
-		cur := state.AcquireExec(reader, bs, blockNum, idx)
+		cur := state.AcquireExec(stateReader, bs, blockNum, idx)
 		cur.SetNoConflictDetection()
 		txCtx = protocol.NewEVMTxContext(msg)
 		evm = vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vm.Config{})
@@ -254,6 +246,17 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 	// The bundle calls start after the replayed transactions; each gets the next index,
 	// so it sees the ones before it.
 	txIndex := len(replayTransactions)
+	// The overrides apply after the replay: in the version map they win over the replayed writes.
+	if stateOverride != nil && len(*stateOverride) > 0 {
+		ov := state.AcquireExec(stateReader, bs, blockNum, txIndex)
+		ov.SetNoConflictDetection()
+		err := stateOverride.Override(ov, vm.ActivePrecompiledContracts(rules), rules)
+		state.ReleaseExec(ov)
+		if err != nil {
+			return nil, err
+		}
+		txIndex++
+	}
 	gasBudget := api.GasCap // shared by the whole request, as in eth_simulateV1: return data costs memory gas
 	if gasBudget == 0 {
 		gasBudget = math.MaxUint64 / 2 // --rpc.gascap=0 means no cap
@@ -268,7 +271,7 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 		results := make([]map[string]any, len(bundle.Transactions))
 		for i := range bundle.Transactions {
 			txn := &bundle.Transactions[i]
-			cur := state.AcquireExec(reader, bs, blockNum, txIndex)
+			cur := state.AcquireExec(stateReader, bs, blockNum, txIndex)
 			txIndex++
 			jsonResult, rerr := func() (map[string]any, error) {
 				defer state.ReleaseExec(cur)
