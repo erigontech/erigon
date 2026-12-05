@@ -483,7 +483,11 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 	// State overrides are a property of the base view: they apply through a reader every
 	// transaction reads, not as a synthetic transaction in the version map.
 	hasStateOverrides := stateOverride != nil && len(*stateOverride) > 0
+	var precompiles vm.PrecompiledContracts
 	if hasStateOverrides {
+		if precompiles, err = stateOverride.ActivePrecompiles(rules); err != nil {
+			return nil, err
+		}
 		if reader, err = ethapi.NewOverrideReader(reader, stateOverride); err != nil {
 			return nil, err
 		}
@@ -519,6 +523,7 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 		firstLogIndex := bs.Receipts().LogIndex()
 		txCtx = protocol.NewEVMTxContext(msg)
 		evm = vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vm.Config{})
+		evm.SetPrecompiles(precompiles)
 		storeEVM(evm)
 
 		_, err = protocol.ApplyMessage(evm, msg, gp, true /* refunds */, relaxedReplay /* gasBailout */, api.engine())

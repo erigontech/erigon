@@ -137,7 +137,7 @@ func (t *testExecTask) replay(txTask *exec.TxTask, evm *vm.EVM, ts *state.Transa
 			// extra recorded read) and abort on a nonce mismatch.
 			if i == 0 {
 				if nonce, _, ok := ts.VersionMap().ReadNonce(k.addr, version.TxIndex); ok && int(nonce) != t.nonce {
-					return &exec.TxResult{Err: fmt.Errorf("invalid nonce: got: %d, expected: %d", nonce, t.nonce)}
+					return &exec.TxResult{Err: fmt.Errorf("invalid nonce: got: %d, expected: %d", nonce, t.nonce), Dep: ts.DepTxIndex()}
 				}
 			}
 
@@ -158,7 +158,7 @@ func (t *testExecTask) replay(txTask *exec.TxTask, evm *vm.EVM, ts *state.Transa
 	}
 
 	if dep != -1 {
-		return &exec.TxResult{Err: fmt.Errorf("dependency error")}
+		return &exec.TxResult{Err: fmt.Errorf("dependency error"), Dep: ts.DepTxIndex()}
 	}
 
 	// The real deferred path carries the read-dependency verdict (UnknownDep when

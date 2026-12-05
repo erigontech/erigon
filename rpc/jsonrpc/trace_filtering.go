@@ -838,9 +838,10 @@ func (api *TraceAPIImpl) callBlock(
 		traces, cmErr = api.doCallBlockParallel(ctx, dbtx, baseTxNum, txs, msgs, callParams, header, traceConfig)
 		usedParallel = cmErr == nil
 	}
+	bs := state.NewBlockState(nil)
 	if errors.Is(cmErr, errNoReplayReadTx) {
 		advanceTxNum := !freezeHistoryForOverrides
-		traces, _, cmErr = api.doCallBlock(ctx, dbtx, stateReader, stateCache, cachedWriter, cachedReader, txs, msgs, callParams,
+		traces, _, cmErr = api.doCallBlock(ctx, dbtx, stateReader, stateCache, cachedWriter, cachedReader, bs, txs, msgs, callParams,
 			header, true /* requireCanonical */, advanceTxNum, false /* noBaseFee */, traceConfig, nil /* overrides */)
 	}
 
@@ -848,7 +849,7 @@ func (api *TraceAPIImpl) callBlock(
 		return nil, nil, cmErr
 	}
 	// Withdrawals and the block-end system calls see every tx.
-	endState := state.AcquireExec(cachedReader, nil, block.NumberU64(), len(txs))
+	endState := state.AcquireExec(cachedReader, bs, block.NumberU64(), len(txs))
 	defer state.ReleaseExec(endState)
 
 	// Collect balance diffs for beacon chain withdrawals; prev is read only when stateDiff is requested.

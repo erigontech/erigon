@@ -327,6 +327,43 @@ func TestCallManyStateDiffBaselineIncludesStateOverrides(t *testing.T) {
 	require.Equal(t, hexutil.U256(*want), *balance["*"].From)
 }
 
+// Before Cancun a contract destroyed by one call and recreated at the same address
+// by a later one must start with empty storage, not the storage it had in the db.
+func TestCallManyRecreatedContractSeesEmptyStorage(t *testing.T) {
+	bankKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+	bankAddr := crypto.PubkeyToAddress(bankKey.PublicKey)
+	// Runtime: with calldata return slot 0, without it SELFDESTRUCT.
+	runtime := []byte{0x36, 0x60, 0x06, 0x57, 0x33, 0xff, 0x5b, 0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3}
+	initCode := append([]byte{0x60, byte(len(runtime)), 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, byte(len(runtime)), 0x60, 0x00, 0xf3}, runtime...)
+	// Factory: CREATE2 the init code appended to it with salt 0.
+	factoryCode := append([]byte{0x60, byte(len(initCode)), 0x60, 0x11, 0x60, 0x00, 0x39, 0x60, 0x00, 0x60, byte(len(initCode)), 0x60, 0x00, 0x60, 0x00, 0xf5, 0x00}, initCode...)
+	factory := common.HexToAddress("0x00000000000000000000000000000000cafe0002")
+	target := types.CreateAddress2(factory, [32]byte{}, accounts.InternCodeHash(crypto.Keccak256Hash(initCode)))
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.CancunTime, cfg.PragueTime, cfg.OsakaTime, cfg.AmsterdamTime = nil, nil, nil, nil
+	gspec := &types.Genesis{
+		Config: cfg,
+		Alloc: types.GenesisAlloc{
+			bankAddr: {Balance: big.NewInt(1_000_000_000_000_000_000)},
+			factory:  {Code: factoryCode},
+			target:   {Nonce: 1, Code: runtime, Storage: map[common.Hash]common.Hash{{}: common.HexToHash("0x07")}},
+		},
+	}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(gspec), execmoduletester.WithKey(bankKey))
+	api := newTraceApiForTest(m)
+
+	bundle := fmt.Sprintf(`[
+	[{"from":%[1]q,"to":%[2]q,"gas":"0x30000"},["trace"]],
+	[{"from":%[1]q,"to":%[3]q,"gas":"0x30000"},["trace"]],
+	[{"from":%[1]q,"to":%[2]q,"gas":"0x30000","data":"0x01"},["trace"]]
+]`, bankAddr, target, factory)
+	results, err := api.CallMany(context.Background(), json.RawMessage(bundle), nil, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, results, 3)
+	require.Equal(t, "0x0000000000000000000000000000000000000000000000000000000000000000", results[2].Output.String())
+}
+
 func TestCallManyStorageOverrideAppliesToEveryCall(t *testing.T) {
 	bankKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	require.NoError(t, err)

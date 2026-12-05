@@ -39,7 +39,7 @@ type GetHeaderFunc = func(hash common.Hash, number uint64) (*types.Header, error
 // transaction, and finalize — and returns the versioned I/O its Block Access
 // List is built from.
 //
-// The caller provides an ts whose state reader is positioned before the
+// The caller provides a TransactionState whose state reader is positioned before the
 // block's init system call (history reader at txIndex -1) and which has a
 // VersionMap set so reads are recorded, mirroring the block builder. A failure
 // of the block wraps rules.ErrInvalidBlock; any other error is the node's.

@@ -568,15 +568,17 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 		return err
 	}
 
-	stream.WriteArrayStart()
 	// Every transaction of the request gets the next index, so each sees the ones before it.
 	txIndex := 0
-	for _, bundle := range bundles {
+	for i, bundle := range bundles {
 		// first change block context
 		bundle.BlockOverride.OverrideBlockContext(&blockCtx, overrideBlockHash)
 		precompiles, err := config.StateOverrides.ActivePrecompiles(blockCtx.Rules(chainConfig))
 		if err != nil {
 			return err
+		}
+		if i == 0 {
+			stream.WriteArrayStart()
 		}
 		stream.WriteArrayStart()
 		// A bundle is a block of its own, so its logs number from zero. Only the
