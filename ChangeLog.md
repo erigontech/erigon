@@ -1,5 +1,14 @@
 # Erigon v3.10.0 — TBD
 
+### Breaking Changes
+
+- rpc, txpool: the private ETHBACKEND API is now version 5.1.0. Frame validation includes EIP-8151 signer dependencies; upgrade standalone `rpcdaemon` and `txpool` together with `erigon` (#27286).
+
+### Added
+
+- txpool: apply EIP-8151 public-mempool policy at the Bogota devnet-3 spec level. Revalidate frame transactions when a recovered signer's code class changes, and reserve separate limits for canonical transaction signatures, other digests, and paymaster recoveries (#27286).
+- execution, txpool: implement EIP-8298 at the Bogota devnet-2 spec level. `SETCODEFROM` lets an account adopt another account's deployed code. Block access lists record the adopted code hash (#26570).
+
 # Erigon v3.9.0 — TBD
 
 ### Breaking Changes
