@@ -63,6 +63,10 @@ type ForkChoiceStorageReader interface {
 	ProposerBoostRoot() common.Hash
 	GetStateAtBlockRoot(blockRoot common.Hash) (*state.CachingBeaconState, error)
 	GetOwnedStateAtBlockRoot(blockRoot common.Hash, reuse *state.CachingBeaconState) (*state.CachingBeaconState, error)
+	// GetPooledStateAtBlockRoot returns an exclusively-owned state the caller must ReleaseOwnedState
+	// once done; only for callers that retain nothing from it beyond their own scope.
+	GetPooledStateAtBlockRoot(blockRoot common.Hash) (*state.CachingBeaconState, error)
+	ReleaseOwnedState(st *state.CachingBeaconState)
 	// State-view callbacks must not call fork choice, mutate the state or keep it after returning.
 	ViewStateAtBlockRoot(blockRoot common.Hash, fn func(*state.CachingBeaconState) error) error
 	ViewCurrentStateAtBlockRoot(blockRoot common.Hash, fn func(*state.CachingBeaconState) error) error

@@ -210,13 +210,14 @@ func (e *expectedProposers) read(ctx context.Context, parentRoot common.Hash, pa
 			return proposer, nil
 		}
 	}
-	parentState, err := e.forkChoice.GetStateAtBlockRoot(parentRoot)
+	parentState, err := e.forkChoice.GetPooledStateAtBlockRoot(parentRoot)
 	if err != nil {
 		return 0, fmt.Errorf("%w: get parent state for the expected proposer: %w", ErrIgnore, err)
 	}
 	if parentState == nil {
 		return 0, fmt.Errorf("%w: parent state for the expected proposer not found", ErrIgnore)
 	}
+	defer e.forkChoice.ReleaseOwnedState(parentState)
 	if err := transition.DefaultMachine.ProcessSlots(parentState, slot); err != nil {
 		return 0, fmt.Errorf("%w: advance parent state for the expected proposer: %w", ErrIgnore, err)
 	}

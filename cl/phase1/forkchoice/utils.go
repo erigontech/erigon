@@ -343,6 +343,45 @@ func (f *ForkChoiceStore) Ancestor(root common.Hash, slot uint64) ForkChoiceNode
 	return node
 }
 
+// checkpointBaseStatePoolSize is the fixed warm reservation of copy destinations. Each is resident
+// for the process lifetime, so keep it small: it is sized to the peak concurrent copy-destination
+// demand — block validation (maxConcurrentBlockValidationContexts) dominates, with checkpoint
+// builds and the other gossip readers rarely overlapping it. Demand beyond this falls back to a
+// fresh allocation rather than reserving for a rare peak.
+const checkpointBaseStatePoolSize = 4
+
+// acquireBaseState returns a beacon state to serve as a copy destination, reused from the warm
+// reservation when one is available. It is marked pool-eligible so releaseBaseState knows it is a
+// genuine current-fork destination (not a replayed state) and can return it to the reservation.
+// The caller must releaseBaseState it once the build no longer references it.
+func (f *ForkChoiceStore) acquireBaseState() *state.CachingBeaconState {
+	var s *state.CachingBeaconState
+	select {
+	case s = <-f.checkpointBaseStates:
+	default:
+		s = state.New(f.beaconCfg)
+	}
+	f.poolDestinations.Store(s, struct{}{})
+	return s
+}
+
+func (f *ForkChoiceStore) releaseBaseState(s *state.CachingBeaconState) {
+	if s == nil {
+		return
+	}
+	// Only a current-fork copy destination this store handed out re-enters the reservation. A
+	// replayed historical state (or a stale cross-fork destination whose eligibility was moved
+	// away) is dropped to GC so the reservation never pins anything but reusable current-fork copies.
+	if _, ok := f.poolDestinations.Load(s); !ok {
+		return
+	}
+	select {
+	case f.checkpointBaseStates <- s:
+	default:
+		f.poolDestinations.Delete(s)
+	}
+}
+
 // getCheckpointState computes and caches checkpoint states.
 func (f *ForkChoiceStore) getCheckpointState(checkpoint solid.Checkpoint) (*checkpointState, error) {
 	if cached, ok := f.checkpointStates.Load(checkpoint); ok {
@@ -363,15 +402,23 @@ func (f *ForkChoiceStore) getCheckpointState(checkpoint solid.Checkpoint) (*chec
 				cached = cs.(*checkpointState)
 				return
 			}
-			baseState, current, err = f.copyCurrentStateLocked(checkpoint.Root, nil)
+			reuse := f.acquireBaseState()
+			baseState, current, err = f.copyCurrentStateLocked(checkpoint.Root, reuse)
+			if baseState != reuse {
+				f.releaseBaseState(reuse)
+			}
 		}()
 		if cached != nil || err != nil {
+			f.releaseBaseState(baseState)
 			return cached, err
 		}
 		if !current {
+			f.releaseBaseState(baseState)
 			return f.replayCheckpointStateOnce(checkpoint)
 		}
-		return f.buildCheckpointState(checkpoint, baseState)
+		cs, buildErr := f.buildCheckpointState(checkpoint, baseState)
+		f.releaseBaseState(baseState)
+		return cs, buildErr
 	})
 }
 
@@ -382,13 +429,21 @@ func (f *ForkChoiceStore) getCheckpointStateLocked(checkpoint solid.Checkpoint) 
 	if f.forkGraph == nil {
 		return nil, errors.New("getCheckpointState: forkGraph not initialized")
 	}
-	baseState, current, err := f.copyCurrentStateLocked(checkpoint.Root, nil)
+	reuse := f.acquireBaseState()
+	baseState, current, err := f.copyCurrentStateLocked(checkpoint.Root, reuse)
+	if baseState != reuse {
+		f.releaseBaseState(reuse)
+	}
 	if err != nil {
+		f.releaseBaseState(baseState)
 		return nil, err
 	}
 	if current {
-		return f.buildCheckpointState(checkpoint, baseState)
+		cs, buildErr := f.buildCheckpointState(checkpoint, baseState)
+		f.releaseBaseState(baseState)
+		return cs, buildErr
 	}
+	f.releaseBaseState(baseState)
 	return f.replayCheckpointStateOnce(checkpoint)
 }
 
