@@ -81,7 +81,7 @@ Besides the parameters described for each method, Erigon accepts optional traili
 | `trace_get` | 3. trace settings |
 | `trace_filter` | 2. trace settings |
 
-The trace settings object accepts the following members. Member names are matched case-insensitively. In `trace_call` and `trace_callMany`, a member the trace settings do not define, two names for the same member, or an unknown `blockOverrides` member returns `-32602`; the other methods ignore unknown members.
+The trace settings object accepts the following members. Member names are matched case-insensitively. In `trace_call` and `trace_callMany`, a member the trace settings do not define, two spellings of the same member that differ only in case, or an unknown `blockOverrides` member returns `-32602`; a member repeated with the same spelling keeps its last value. The other methods ignore unknown members.
 
 | Member | Type | Accepted by | Description |
 | --- | --- | --- | --- |

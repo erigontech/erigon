@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"reflect"
 	"slices"
@@ -128,19 +129,24 @@ func (b *SimulatedBlock) UnmarshalJSON(input []byte) error {
 	return nil
 }
 
-// checkOverrideKeys returns an error for a key of the JSON object that does not
-// name a field of t, or that names a field another key already names. Names
-// match case-insensitively, as in encoding/json, and fields of embedded structs
-// count as fields of t. Repeated identical keys cannot be seen here;
-// encoding/json keeps the last one.
+// checkOverrideKeys runs checkKeys on the keys of a JSON object.
 func checkOverrideKeys(input json.RawMessage, t reflect.Type, what string) error {
-	var keys map[string]json.RawMessage
-	if err := json.Unmarshal(input, &keys); err != nil || keys == nil {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(input, &members); err != nil || members == nil {
 		return nil
 	}
+	return checkKeys(maps.Keys(members), t, what)
+}
+
+// checkKeys returns an error for a key that does not name a field of t, or that
+// names a field another key already names. Names match case-insensitively, as in
+// encoding/json, and fields of embedded structs count as fields of t. The keys
+// come from a decoded object, so only different spellings of a name are rejected:
+// for a key repeated with the same spelling, encoding/json keeps the last value.
+func checkKeys(keys iter.Seq[string], t reflect.Type, what string) error {
 	names := jsonFieldNames(t)
 	seen := make(map[string]string)
-	for _, key := range slices.Sorted(maps.Keys(keys)) {
+	for _, key := range slices.Sorted(keys) {
 		i := slices.IndexFunc(names, func(name string) bool { return strings.EqualFold(key, name) })
 		if i < 0 {
 			return fmt.Errorf("unknown field %q in %s", truncateKey(key), what)
