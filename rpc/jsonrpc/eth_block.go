@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/erigontech/erigon/common"
@@ -229,13 +230,14 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 	defer tx.Rollback()
 
 	var b *types.Block
+	var isHead bool
 	if number == rpc.PendingBlockNumber {
 		b, err = api.blockByNumber(ctx, number, tx)
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		blockNum, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(number), tx, api._blockReader)
+		blockNum, hash, latest, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(number), tx, api._blockReader)
 		if err != nil {
 			if errors.As(err, &rpc.BlockNotFoundErr{}) {
 				return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
@@ -245,7 +247,11 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 		if err := api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum); err != nil {
 			return nil, err
 		}
-		b, err = api.readBlockByNumber(ctx, tx, blockNum, true)
+		isHead = latest || number == rpc.LatestBlockNumber
+		if head := api.headBlockCache(fullTx).Load(); head != nil && *head.Hash == hash {
+			return head, nil
+		}
+		b, err = api.readBlock(ctx, tx, hash, blockNum, true)
 		if err != nil {
 			if errors.As(err, &rpc.BlockNotFoundErr{}) {
 				return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
@@ -263,8 +269,25 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 	if number == rpc.PendingBlockNumber {
 		response.MarkPending()
 	}
+	if isHead {
+		if err := response.PreEncode(); err != nil {
+			return nil, err
+		}
+		api.headBlockCache(fullTx).Store(response)
+	}
 
 	return response, nil
+}
+
+// headBlockCache holds the latest block as eth_getBlockByNumber and eth_getBlockByHash return it,
+// already encoded: clients polling the head repeat the same query until the next block. It is
+// matched by hash, as the result for a block hash never changes, and is filled only by queries by
+// number that resolve to the head, so blocks below the head do not replace it.
+func (api *APIImpl) headBlockCache(fullTx bool) *atomic.Pointer[ethapi.RPCBlock] {
+	if fullTx {
+		return &api.headBlockFull
+	}
+	return &api.headBlockHashes
 }
 
 func (api *BaseAPI) marshalBlock(ctx context.Context, tx kv.TemporalTx, block *types.Block, fullTx, useReceipts bool) (*ethapi.RPCBlock, error) {
@@ -361,6 +384,9 @@ func (api *APIImpl) GetBlockByHash(ctx context.Context, numberOrHash rpc.BlockNu
 	err = api.BaseAPI.checkPruneBlocks(ctx, tx, blockNumber)
 	if err != nil {
 		return nil, err
+	}
+	if head := api.headBlockCache(fullTx).Load(); head != nil && *head.Hash == hash {
+		return head, nil
 	}
 
 	block, err := api.readBlockByHash(ctx, tx, hash, true)
