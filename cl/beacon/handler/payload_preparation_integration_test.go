@@ -19,6 +19,7 @@ package handler
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"math/big"
 	"sync"
@@ -54,6 +55,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/validator/attestation_producer"
+	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -884,17 +886,23 @@ func TestPayloadPreparationCollectionWithExecutionModule(t *testing.T) {
 	}
 }
 
-func TestPreparationAfterDuplicateBlock(t *testing.T) {
-	blocks, anchor, _ := tests.GetCapellaRandom()
+func newPreparationImportStore(t *testing.T, anchor *state.CachingBeaconState, engine execution_client.ExecutionEngine) (*forkchoice.ForkChoiceStore, *synced_data.SyncedDataManager, eth_clock.EthereumClock) {
+	t.Helper()
 	cfg := anchor.BeaconConfig()
 	clock := eth_clock.NewEthereumClock(anchor.GenesisTime(), anchor.GenesisValidatorsRoot(), cfg)
 	synced := synced_data.NewSyncedDataManager(cfg, true)
 	graph, err := fork_graph.NewForkGraphDisk(anchor, synced, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
 	require.NoError(t, err)
-	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
-	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusValidated, nil)
 	store, err := forkchoice.NewForkChoiceStore(clock, anchor, engine, pool.NewOperationsPool(cfg), graph, beaconevents.NewEventEmitter(), synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
 	require.NoError(t, err)
+	return store, synced, clock
+}
+
+func TestPreparationAfterDuplicateBlock(t *testing.T) {
+	blocks, anchor, _ := tests.GetCapellaRandom()
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusValidated, nil)
+	store, synced, clock := newPreparationImportStore(t, anchor, engine)
 	block := blocks[0]
 	store.OnTick(uint64(clock.GetSlotTime(block.Block.Slot).UnixMilli()))
 	require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
@@ -916,4 +924,237 @@ func TestPreparationAfterDuplicateBlock(t *testing.T) {
 	_, err = handler.checkPreparationHead(root, slot+1, gloasPayloadPathPreFork)
 	require.NoError(t, err)
 	require.NoError(t, preparationErr, "preparing on the same published head after duplicate import")
+}
+
+type observedPreparationStore struct {
+	*forkchoice.ForkChoiceStore
+	getHeadCalls int
+	afterBuild   func()
+}
+
+func (s *observedPreparationStore) GetHead(aux *state.CachingBeaconState) (common.Hash, uint64, error) {
+	s.getHeadCalls++
+	return s.ForkChoiceStore.GetHead(aux)
+}
+
+func (s *observedPreparationStore) TryBeginPayloadPreparation(ctx context.Context, firstSlot, lastSlot uint64) (context.Context, func() bool, bool) {
+	buildCtx, finish, ok := s.ForkChoiceStore.TryBeginPayloadPreparation(ctx, firstSlot, lastSlot)
+	if !ok || s.afterBuild == nil {
+		return buildCtx, finish, ok
+	}
+	return buildCtx, func() bool {
+		interrupted := finish()
+		if s.afterBuild != nil {
+			s.afterBuild()
+			s.afterBuild = nil
+		}
+		return interrupted
+	}, true
+}
+
+type siblingPreparation struct {
+	handler           *ApiHandler
+	store             *observedPreparationStore
+	sibling           *cltypes.SignedBeaconBlock
+	root, siblingRoot common.Hash
+	slot              uint64
+	builds            []common.Hash
+	executionHead     common.Hash
+	payloadID         []byte
+}
+
+func signedPreparationSibling(t *testing.T, parent *state.CachingBeaconState, original *cltypes.SignedBeaconBlock) *cltypes.SignedBeaconBlock {
+	t.Helper()
+	data, err := original.EncodeSSZ(nil)
+	require.NoError(t, err)
+	block := cltypes.NewSignedBeaconBlock(parent.BeaconConfig(), original.Version())
+	require.NoError(t, block.DecodeSSZ(data, int(original.Version())))
+	block.Block.Body.Graffiti[0] ^= 1
+	require.NoError(t, transition.TransitionState(parent, block, nil, false))
+	block.Block.StateRoot, err = parent.HashSSZ()
+	require.NoError(t, err)
+	domain, err := parent.GetDomain(parent.BeaconConfig().DomainBeaconProposer, state.Epoch(parent))
+	require.NoError(t, err)
+	signingRoot, err := fork.ComputeSigningRoot(block.Block, domain)
+	require.NoError(t, err)
+	var scalar [32]byte
+	binary.BigEndian.PutUint64(scalar[24:], block.Block.ProposerIndex+1)
+	key, err := bls.NewPrivateKeyFromBytes(scalar[:])
+	require.NoError(t, err)
+	copy(block.Signature[:], key.Sign(signingRoot[:]).Bytes())
+	return block
+}
+
+func newSiblingPreparation(t *testing.T, index int, siblingWins bool) *siblingPreparation {
+	t.Helper()
+	blocks, pre, _ := tests.GetCapellaRandom()
+	cfg := *pre.BeaconConfig()
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
+	cfg.BlobSchedule, cfg.GasLimitSchedule = nil, nil
+	cfg.InitializeForkSchedule()
+	anchor := state.New(&cfg)
+	require.NoError(t, pre.CopyInto(anchor))
+	engine := newPayloadBuildEngine(t, gomock.NewController(t))
+	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusValidated, nil).AnyTimes()
+	store, synced, _ := newPreparationImportStore(t, anchor, engine)
+	head := blocks[index]
+	slot := head.Block.Slot
+	elapsed := slot*cfg.SecondsPerSlot + cfg.SecondsPerSlot/2
+	store.OnTick(utils.SecondsToMilliseconds(anchor.GenesisTime() + elapsed))
+	for _, block := range blocks[:index] {
+		require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
+	}
+	parent, err := store.GetStateAtBlockRoot(head.Block.ParentRoot)
+	require.NoError(t, err)
+	require.NotNil(t, parent)
+	sibling := signedPreparationSibling(t, parent, head)
+	root, err := head.Block.HashSSZ()
+	require.NoError(t, err)
+	siblingRoot, err := sibling.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NotEqual(t, root, siblingRoot)
+	if (bytes.Compare(siblingRoot[:], root[:]) > 0) != siblingWins {
+		head, sibling = sibling, head
+		root, siblingRoot = siblingRoot, root
+	}
+	require.NoError(t, store.OnBlock(t.Context(), head, true, true, false))
+	publishedRoot, publishedSlot, err := store.GetHead(nil)
+	require.NoError(t, err)
+	require.Equal(t, common.Hash(root), publishedRoot)
+	require.Equal(t, slot, publishedSlot)
+	headState, err := store.GetStateAtBlockRoot(root)
+	require.NoError(t, err)
+	require.NoError(t, synced.OnHeadStateWithBlockRoot(headState, root))
+	proposer, err := headState.GetBeaconProposerIndexForSlot(slot + 1)
+	require.NoError(t, err)
+	validators := validator_params.NewValidatorParams()
+	validators.SetFeeRecipient(proposer, common.Address{0x42})
+	observed := &observedPreparationStore{ForkChoiceStore: store}
+	f := &siblingPreparation{
+		store: observed, root: root, sibling: sibling, siblingRoot: siblingRoot, slot: slot,
+		executionHead: head.Block.Body.ExecutionPayload.BlockHash,
+		payloadID:     binary.LittleEndian.AppendUint64(nil, slot+1),
+		handler: &ApiHandler{
+			logger: log.Root(), validatorParams: validators, beaconChainCfg: &cfg, engine: engine,
+			syncedData: synced, forkchoiceStore: observed,
+			ethClock: eth_clock.NewEthereumClock(uint64(time.Now().Unix())-elapsed, anchor.GenesisValidatorsRoot(), &cfg),
+		},
+	}
+	engine.startPayloadBuild = func(_ context.Context, head common.Hash, _ *engine_types.PayloadAttributes) ([]byte, error) {
+		f.builds = append(f.builds, head)
+		return f.payloadID, nil
+	}
+	f.requireSelected(t, f.root)
+	return f
+}
+
+func (f *siblingPreparation) requireSelected(t *testing.T, want common.Hash) {
+	t.Helper()
+	root, slot, ok := f.handler.syncedData.SelectedHead()
+	require.True(t, ok, "SelectedHead returned root %s, slot %d, selected %t", root, slot, ok)
+	require.Equal(t, want, root)
+	require.Equal(t, f.slot, slot)
+}
+
+func (f *siblingPreparation) importSibling(t *testing.T) {
+	t.Helper()
+	require.NoError(t, f.store.OnBlock(t.Context(), f.sibling, true, true, false))
+	root, slot, selected := f.handler.syncedData.SelectedHead()
+	require.False(t, selected, "selection after sibling import: %s at slot %d", root, slot)
+	header, ok := f.store.GetHeader(f.siblingRoot)
+	require.True(t, ok)
+	require.Equal(t, f.slot, header.Slot)
+}
+
+func (f *siblingPreparation) tick(t *testing.T, want common.Hash) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+	defer cancel()
+	f.handler.preparePayloadLoopWith(ctx, func(ctx context.Context, key preparationKey, scratch *payloadPreparationScratch) (preparationKey, error) {
+		f.requireSelected(t, want)
+		require.Equal(t, want, key.headRoot)
+		require.Equal(t, f.slot+1, key.targetSlot)
+		return f.handler.preparePayloadForWithScratch(ctx, key, scratch)
+	})
+}
+
+func (f *siblingPreparation) requirePrepared(t *testing.T) {
+	t.Helper()
+	require.Equal(t, []common.Hash{f.executionHead}, f.builds, "builder calls for slot %d: %d", f.slot+1, len(f.builds))
+	record := f.handler.preparedPayload.payloads[f.slot+1]
+	require.Equal(t, f.root, record.head)
+	require.Equal(t, f.payloadID, record.id)
+}
+
+func testPreparationAtBothHeads(t *testing.T, siblingWins bool, run func(*testing.T, *siblingPreparation)) {
+	t.Helper()
+	for i, name := range []string{"first_block", "second_block"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				run(t, newSiblingPreparation(t, i, siblingWins))
+			})
+		})
+	}
+}
+
+func TestPreparationTickBuildsOnUnchangedHeadAfterSiblingImport(t *testing.T) {
+	testPreparationAtBothHeads(t, false, func(t *testing.T, f *siblingPreparation) {
+		f.importSibling(t)
+		f.tick(t, f.root)
+		defer func() {
+			head, _, err := f.store.ForkChoiceStore.GetHead(nil)
+			require.NoError(t, err)
+			require.Equal(t, f.root, head)
+		}()
+		f.requirePrepared(t)
+		f.requireSelected(t, f.root)
+		require.Positive(t, f.store.getHeadCalls)
+	})
+}
+
+func TestPreparationKeepsStartedBuildWhenSiblingLeavesHeadUnchanged(t *testing.T) {
+	testPreparationAtBothHeads(t, false, func(t *testing.T, f *siblingPreparation) {
+		f.store.afterBuild = func() { f.importSibling(t) }
+		_, err := preparePayloadForTest(t, f.handler, f.slot+1)
+		require.Equal(t, []common.Hash{f.executionHead}, f.builds)
+		require.NoError(t, err, "final head check after sibling import")
+		f.requireSelected(t, f.root)
+		require.Positive(t, f.store.getHeadCalls)
+		f.requirePrepared(t)
+	})
+}
+
+func TestPreparationDropsStartedBuildWhenSiblingWins(t *testing.T) {
+	testPreparationAtBothHeads(t, true, func(t *testing.T, f *siblingPreparation) {
+		f.store.afterBuild = func() { f.importSibling(t) }
+		_, err := preparePayloadForTest(t, f.handler, f.slot+1)
+		require.Equal(t, []common.Hash{f.executionHead}, f.builds)
+		require.ErrorIs(t, err, errPreparationHeadChanged)
+		require.Empty(t, f.handler.preparedPayload.payloads)
+		head, _, err := f.store.ForkChoiceStore.GetHead(nil)
+		require.NoError(t, err)
+		require.Equal(t, f.siblingRoot, head)
+	})
+}
+
+func TestPreparationTickRepublishesWinningSiblingBeforeStateCatchesUp(t *testing.T) {
+	testPreparationAtBothHeads(t, true, func(t *testing.T, f *siblingPreparation) {
+		f.importSibling(t)
+		require.Equal(t, f.root, f.handler.syncedData.HeadRoot())
+		f.tick(t, f.siblingRoot)
+		f.requireSelected(t, f.siblingRoot)
+		require.Positive(t, f.store.getHeadCalls)
+		require.Empty(t, f.builds)
+		require.Empty(t, f.handler.preparedPayload.payloads)
+	})
+}
+
+func TestPreparationUsesPublishedSelectionWithoutGetHead(t *testing.T) {
+	testPreparationAtBothHeads(t, false, func(t *testing.T, f *siblingPreparation) {
+		f.tick(t, f.root)
+		f.requirePrepared(t)
+		_, err := f.handler.checkPreparationHead(f.siblingRoot, f.slot+1, gloasPayloadPathPreFork)
+		require.ErrorIs(t, err, errPreparationHeadChanged)
+		require.Zero(t, f.store.getHeadCalls)
+	})
 }
