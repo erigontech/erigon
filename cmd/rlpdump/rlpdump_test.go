@@ -62,6 +62,35 @@ func TestRoundtrip(t *testing.T) {
 	}
 }
 
+func TestDumpPositions(t *testing.T) {
+	previous := *showpos
+	*showpos = true
+	t.Cleanup(func() { *showpos = previous })
+
+	for _, tc := range []struct {
+		name string
+		hex  string
+		want string
+	}{
+		{"empty input", "", ""},
+		{"single byte", "01", "0: 01\n"},
+		{"consecutive elements", "8200ff02", "0: 00ff\n3: 02\n"},
+		{"nested list", "c5c1018200ff", "0: [\n1:   [\n2:     01,\n  ],\n3:   00ff,\n]\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := common.FromHex(tc.hex)
+			in := newInStream(bytes.NewReader(data), int64(len(data)))
+			var out strings.Builder
+			if err := rlpToText(in, &out); err != nil {
+				t.Fatal(err)
+			}
+			if got := out.String(); got != tc.want {
+				t.Errorf("output = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRoundtripLargeElement(t *testing.T) {
 	t.Parallel()
 
