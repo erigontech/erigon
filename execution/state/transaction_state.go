@@ -164,9 +164,13 @@ type TransactionState struct {
 	// Versioned storage used for parallel tx processing, versions
 	// are maintaned across transactions until they are reset
 	// at the block level.
-	blockState *BlockState
-	writes     WriteSet
-	reads      ReadSet
+	blockState       *BlockState
+	writes           WriteSet
+	reads            ReadSet
+	deferredCredits  map[accounts.Address]uint256.Int
+	deferCredits     bool
+	deferredSender   accounts.Address
+	deferredCoinbase accounts.Address
 	// origins collects committed pre-block base cells (at originIndex) that a cold
 	// read resolves this tx. Reads record here (tx-local, lock-free) instead of writing the
 	// shared versionMap mid-execution; the executor publishes them batched at flush, so the
@@ -332,6 +336,8 @@ func (ibs *TransactionState) hasWrite(addr accounts.Address, path AccountPath, k
 // Reset clears out all ephemeral state objects from the state db, but keeps
 // the underlying state trie to avoid reloading data for the next operations.
 func (ibs *TransactionState) Reset() {
+	ibs.deferredCredits = nil
+	ibs.deferCredits = false
 	ibs.lastCode = accounts.Code{}
 	ibs.logs.reset()
 	ibs.clearJournalAndRefund()
@@ -709,15 +715,11 @@ func (ibs *TransactionState) Empty(addr accounts.Address) (empty bool, err error
 	return ibs.emptyFromFields(addr, account)
 }
 
-// emptyFromFields computes the EIP-161 emptiness verdict for an
-// account that accountBase resolved as existing, reading the current
-// balance/nonce/codeHash per-field (short-circuiting on the first non-empty
-// field) instead of reconstructing the whole account. The per-field refresh
-// reads apply the same self-destruct gate as the whole-account path.
 // emptyFromWarmReads answers Empty from reads this attempt already recorded, so that a
-// repeat Empty looks each one up once. ok is false when the full path must decide: addr
-// has an own write, a read is missing, or the account read found no account (a field cell
-// can exist with no account record, so a recorded balance does not prove existence).
+// repeat Empty looks each one up once. One recorded non-empty field decides. ok is false
+// when the full path must decide: addr has an own write, a read is missing and no recorded
+// field is non-empty, or the account read found no account (a field cell can exist with no
+// account record, so a recorded balance does not prove existence).
 func (ibs *TransactionState) emptyFromWarmReads(addr accounts.Address) (empty, ok bool) {
 	if !ibs.warmReadable(addr) {
 		return false, false
@@ -726,28 +728,68 @@ func (ibs *TransactionState) emptyFromWarmReads(addr accounts.Address) (empty, o
 	if !ok || !warmSource(account.Source) || account.Val == nil || account.Val.IsNil() {
 		return false, false
 	}
-	balance, ok := ibs.reads.GetBalance(addr)
-	if !ok || !warmSource(balance.Source) {
-		return false, false
+	var codeHash VersionedRead[accounts.CodeHash]
+	var hasCodeHash bool
+	if ibs.deferCredits {
+		codeHash, hasCodeHash = ibs.warmCodeHash(addr)
+		if hasCodeHash && !codeHash.Val.IsEmpty() {
+			return false, true
+		}
 	}
-	if !balance.Val.IsZero() {
+	balance, hasBalance := ibs.reads.GetBalance(addr)
+	hasBalance = hasBalance && warmSource(balance.Source)
+	if hasBalance && !balance.Val.IsZero() {
 		return false, true
 	}
-	nonce, ok := ibs.reads.GetNonce(addr)
-	if !ok || !warmSource(nonce.Source) {
-		return false, false
-	}
-	if nonce.Val != 0 {
+	nonce, hasNonce := ibs.reads.GetNonce(addr)
+	hasNonce = hasNonce && warmSource(nonce.Source)
+	if hasNonce && nonce.Val != 0 {
 		return false, true
 	}
-	codeHash, ok := ibs.reads.GetCodeHash(addr)
-	if !ok || !warmSource(codeHash.Source) {
+	if !ibs.deferCredits {
+		codeHash, hasCodeHash = ibs.warmCodeHash(addr)
+		if hasCodeHash && !codeHash.Val.IsEmpty() {
+			return false, true
+		}
+	}
+	if !hasBalance || !hasNonce || !hasCodeHash {
 		return false, false
 	}
 	return codeHash.Val == accounts.EmptyCodeHash, true
 }
 
+func (ibs *TransactionState) warmCodeHash(addr accounts.Address) (VersionedRead[accounts.CodeHash], bool) {
+	codeHash, ok := ibs.reads.GetCodeHash(addr)
+	return codeHash, ok && warmSource(codeHash.Source)
+}
+
+// emptyFromFields computes the EIP-161 emptiness verdict for an
+// account that accountBase resolved as existing, reading the current
+// balance/nonce/codeHash per-field (short-circuiting on the first non-empty
+// field) instead of reconstructing the whole account. The per-field refresh
+// reads apply the same self-destruct gate as the whole-account path.
 func (ibs *TransactionState) emptyFromFields(addr accounts.Address, account *accounts.Account) (bool, error) {
+	if ibs.creditMayDefer(addr, account) {
+		codeHash, _, _, err := refreshCodeHash(ibs, addr, account.CodeHash)
+		if err != nil {
+			return false, err
+		}
+		if !codeHash.IsEmpty() {
+			return false, nil
+		}
+		nonce, _, _, err := refreshNonce(ibs, addr, account.Nonce)
+		if err != nil {
+			return false, err
+		}
+		if nonce != 0 {
+			return false, nil
+		}
+		balance, _, _, err := refreshBalance(ibs, addr, account.Balance)
+		if err != nil {
+			return false, err
+		}
+		return balance.IsZero() && codeHash == accounts.EmptyCodeHash, nil
+	}
 	balance, _, _, err := refreshBalance(ibs, addr, account.Balance)
 	if err != nil {
 		return false, err
@@ -777,6 +819,11 @@ func (ibs *TransactionState) GetBalance(addr accounts.Address) (uint256.Int, err
 }
 
 func (ibs *TransactionState) getBalance(addr accounts.Address) (uint256.Int, bool, error) {
+	if len(ibs.deferredCredits) != 0 {
+		if err := ibs.materializeDeferredCredit(addr); err != nil {
+			return uint256.Int{}, false, err
+		}
+	}
 	balance, source, _, err := readBalance(ibs, addr)
 
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
@@ -1028,6 +1075,12 @@ func (ibs *TransactionState) AddBalance(addr accounts.Address, amount uint256.In
 	if amount.IsZero() {
 		return ibs.TouchAccount(addr)
 	}
+	if deferred, err := ibs.tryDeferCredit(addr, amount, reason); err != nil || deferred {
+		if deferred && dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
+			fmt.Printf("%d (%d.%d) AddBalance %x, deferred +%s\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, amount.String())
+		}
+		return err
+	}
 
 	prev, wasCommited, err := ibs.getBalance(addr)
 	if err != nil {
@@ -1050,6 +1103,74 @@ func (ibs *TransactionState) AddBalance(addr accounts.Address, amount uint256.In
 	update := u256.Add(prev, amount)
 
 	return ibs.writeBalance(addr, &prev, update, wasCommited, reason)
+}
+
+func (ibs *TransactionState) tryDeferCredit(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) (bool, error) {
+	if !ibs.deferCredits || reason != tracing.BalanceChangeTransfer || addr == ibs.deferredSender {
+		return false, nil
+	}
+	if _, read := ibs.reads.GetBalance(addr); read || ibs.hasWrite(addr, BalancePath, accounts.NilKey) {
+		return false, nil
+	}
+	base, _, _, err := ibs.accountBase(addr, true)
+	if err != nil || base == nil {
+		return false, err
+	}
+	if !ibs.creditMayDefer(addr, base) {
+		return false, nil
+	}
+	hash, _, _, err := refreshCodeHash(ibs, addr, base.CodeHash)
+	if err != nil {
+		return false, err
+	}
+	if hash.IsEmpty() {
+		nonce, _, _, err := refreshNonce(ibs, addr, base.Nonce)
+		if err != nil || nonce == 0 {
+			return false, err
+		}
+	}
+	prev := ibs.deferredCredits[addr]
+	next, overflow := u256.AddOverflow(prev, amount)
+	if overflow {
+		return false, nil
+	}
+	ibs.journal.deferredCredit(addr, prev)
+	if ibs.deferredCredits == nil {
+		ibs.deferredCredits = make(map[accounts.Address]uint256.Int)
+	}
+	ibs.deferredCredits[addr] = next
+	return true, nil
+}
+
+func (ibs *TransactionState) creditMayDefer(addr accounts.Address, base *accounts.Account) bool {
+	return ibs.deferCredits && (!base.CodeHash.IsEmpty() || addr == ibs.deferredCoinbase)
+}
+
+func (ibs *TransactionState) EnableDeferredCredits(sender, coinbase accounts.Address) {
+	ibs.deferCredits = true
+	ibs.deferredSender = sender
+	ibs.deferredCoinbase = coinbase
+}
+
+func (ibs *TransactionState) DeferredCredits() map[accounts.Address]uint256.Int {
+	if len(ibs.deferredCredits) == 0 {
+		return nil
+	}
+	return ibs.deferredCredits
+}
+
+func (ibs *TransactionState) materializeDeferredCredit(addr accounts.Address) error {
+	credit := ibs.deferredCredits[addr]
+	if credit.IsZero() {
+		return nil
+	}
+	ibs.journal.deferredCredit(addr, credit)
+	delete(ibs.deferredCredits, addr)
+	base, wasCommitted, err := ibs.getBalance(addr)
+	if err != nil {
+		return err
+	}
+	return ibs.writeBalance(addr, &base, u256.Add(base, credit), wasCommitted, tracing.BalanceChangeTransfer)
 }
 
 // TouchAccount materializes an empty account and records the zero-balance touch
@@ -1379,6 +1500,9 @@ func (ibs *TransactionState) SetBalance(addr accounts.Address, amount uint256.In
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *TransactionState) SetNonce(addr accounts.Address, nonce uint64, reason tracing.NonceChangeReason) error {
+	if err := ibs.materializeDeferredCredit(addr); err != nil {
+		return err
+	}
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) SetNonce %x, %d\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, nonce)
 	}
@@ -1441,6 +1565,9 @@ func printCode(c []byte) (int, string) {
 // DESCRIBED: docs/programmers_guide/guide.md#code-hash
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ibs *TransactionState) SetCode(addr accounts.Address, code []byte, reason tracing.CodeChangeReason) error {
+	if err := ibs.materializeDeferredCredit(addr); err != nil {
+		return err
+	}
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		lenc, cs := printCode(code)
 		fmt.Printf("%d (%d.%d) SetCode %x, %d: %s\n", ibs.blockNum, ibs.txIndex, ibs.version, addr, lenc, cs)
@@ -1739,6 +1866,9 @@ func (ibs *TransactionState) GetIncarnation(addr accounts.Address) (uint64, erro
 // the balance is left untouched (EIP-8246) and only cleared at finalization if
 // the account ends up empty.
 func (ibs *TransactionState) Selfdestruct(addr accounts.Address, preserveBalance bool) (bool, error) {
+	if err := ibs.materializeDeferredCredit(addr); err != nil {
+		return false, err
+	}
 	if dbg.TraceTransactionIO && (ibs.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) SelfDestruct %x\n", ibs.blockNum, ibs.txIndex, ibs.version, addr)
 	}
@@ -2956,6 +3086,8 @@ func (ibs *TransactionState) Reads() ReadSet {
 }
 
 func (ibs *TransactionState) ResetIO() {
+	ibs.deferredCredits = nil
+	ibs.deferCredits = false
 	ibs.reads = ReadSet{}
 	ibs.writes.recycle()
 	ibs.dep = UnknownDep

@@ -46,6 +46,7 @@ const (
 	kindResetObject
 	kindSelfdestruct
 	kindBalance
+	kindDeferredCredit
 	kindNonce
 	kindStorage
 	kindCode
@@ -229,6 +230,10 @@ func (j *journal) balanceChange(account accounts.Address, prev uint256.Int, wasC
 	j.dirties[account]++
 }
 
+func (j *journal) deferredCredit(account accounts.Address, prev uint256.Int) {
+	j.push(journalEntry{kind: kindDeferredCredit, account: account, value: prev})
+}
+
 func (j *journal) nonceChange(account accounts.Address, prev uint64, wasCommitted bool) {
 	j.push(journalEntry{kind: kindNonce, account: account, aux: prev, flags: commitFlag(wasCommitted)})
 	j.dirties[account]++
@@ -276,7 +281,7 @@ func (j *journal) transientStorageChange(account accounts.Address, slot int, pre
 // dropping either loses a recreated account from dirties, diverging the state root.
 func (je *journalEntry) dirtied() (accounts.Address, bool) {
 	switch je.kind {
-	case kindTransientStorage, kindRefund, kindAccessListAddAccount, kindAccessListAddSlot:
+	case kindTransientStorage, kindRefund, kindDeferredCredit, kindAccessListAddAccount, kindAccessListAddSlot:
 		return accounts.NilAddress, false
 	case kindFrameApproval, kindFrameStateGas, kindFrameStorageOwner, kindFrameTransient:
 		return accounts.NilAddress, false
@@ -291,6 +296,13 @@ var ripemd = accounts.InternAddress(common.HexToAddress("00000000000000000000000
 // revert undoes the change recorded by this entry.
 func (je *journalEntry) revert(s *TransactionState) error {
 	switch je.kind {
+	case kindDeferredCredit:
+		if je.value.IsZero() {
+			delete(s.deferredCredits, je.account)
+		} else {
+			s.deferredCredits[je.account] = je.value
+		}
+		return nil
 	case kindFrameTransient:
 		s.transientStorage = je.extra.prevTransient
 		return nil

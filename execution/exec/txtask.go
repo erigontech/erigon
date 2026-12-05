@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -96,10 +97,11 @@ type TxResult struct {
 	ExecutionResult evmtypes.ExecutionResult
 	Err             error
 	// Operational reports that Err is an execution infrastructure failure, not a block-validity verdict.
-	Operational bool
-	Coinbase    accounts.Address
-	TxIn        state.ReadSet
-	TxOut       *state.WriteSet
+	Operational     bool
+	Coinbase        accounts.Address
+	TxIn            state.ReadSet
+	TxOut           *state.WriteSet
+	DeferredCredits map[accounts.Address]uint256.Int
 
 	Receipt *types.Receipt
 	Logs    []*types.Log
@@ -219,6 +221,8 @@ type TxTask struct {
 	Engine rules.Engine
 	Logger log.Logger
 	Trace  bool
+
+	NoDeferredCredits atomic.Bool
 
 	message      *types.Message
 	signer       *types.Signer
@@ -528,6 +532,9 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			if err != nil {
 				return evmtypes.ExecutionResult{}, err
 			}
+			if !calcFees && !rules.IsAmsterdam && t.Hooks == nil && !t.NoDeferredCredits.Load() {
+				ibs.EnableDeferredCredits(message.From(), result.Coinbase)
+			}
 
 			// Apply the transaction to the current state (included in the env).
 			var applyRes *evmtypes.ExecutionResult
@@ -581,6 +588,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			result.TxOut = nil
 		} else {
 			result.TxIn = ibs.Reads()
+			result.DeferredCredits = ibs.DeferredCredits()
 		}
 	}
 
