@@ -148,8 +148,6 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 		precompiles = vm.ActivePrecompiledContracts(rules)
 	}
 
-	stream.WriteArrayStart()
-
 	txns := block.Transactions()
 	firstTxIndex := ibs.TxnIndex()
 	bs, reader := ibs.BlockState(), ibs.StateReader()
@@ -170,6 +168,7 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 		state.ReleaseExec(ov)
 	}
 
+	stream.WriteArrayStart()
 	var gasUsed protocol.GasUsed
 	for txnIndex := range txns {
 		if err := ctx.Err(); err != nil {
