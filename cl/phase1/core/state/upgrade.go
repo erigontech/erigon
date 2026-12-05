@@ -391,10 +391,6 @@ func (b *CachingBeaconState) UpgradeToHeze() error {
 	forkData.CurrentVersion = utils.Uint32ToBytes4(uint32(cfg.HezeForkVersion))
 	b.SetFork(forkData)
 
-	bid := b.GetLatestExecutionPayloadBid().Copy()
-	bid.InclusionListBits = solid.NewBitVector(clparams.InclusionListCommitteeSize)
-	b.SetLatestExecutionPayloadBid(bid)
-
 	b.SetEth1Data(&cltypes.Eth1Data{})
 	b.ResetEth1DataVotes()
 	b.SetEth1DepositIndex(0)

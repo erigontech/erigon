@@ -32,14 +32,12 @@ func newHezeTestState(t *testing.T) *BeaconState {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
 	state := New(&cfg)
-	state.version = clparams.HezeVersion
+	state.SetVersion(clparams.HezeVersion)
 	state.slot = 33
 	state.latestExecutionPayloadHeader = cltypes.NewEth1Header(clparams.HezeVersion)
 	state.latestExecutionPayloadBid = &cltypes.ExecutionPayloadBid{
 		BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobsCommittmentsPerBlock, 48),
-		InclusionListBits:  solid.NewBitVector(clparams.InclusionListCommitteeSize),
 	}
-	require.NoError(t, state.latestExecutionPayloadBid.InclusionListBits.SetBitAt(2, true))
 	return state
 }
 
@@ -69,8 +67,7 @@ func TestHezeStateHashSkipsRemovedFields(t *testing.T) {
 
 func TestHezeStateSSZRoundTrip(t *testing.T) {
 	gloas := newHezeTestState(t)
-	gloas.version = clparams.GloasVersion
-	gloas.latestExecutionPayloadBid.InclusionListBits = nil
+	gloas.SetVersion(clparams.GloasVersion)
 	gloasEncoded, err := gloas.EncodeSSZ(nil)
 	require.NoError(t, err)
 
@@ -78,15 +75,13 @@ func TestHezeStateSSZRoundTrip(t *testing.T) {
 	state.eth1DepositIndex = 5
 	encoded, err := state.EncodeSSZ(nil)
 	require.NoError(t, err)
-	// eth1_data, the eth1_data_votes offset, eth1_deposit_index and deposit_requests_start_index are gone;
-	// inclusion_list_bits adds 2 bytes.
-	require.Equal(t, len(gloasEncoded)-72-4-8-8+2, len(encoded))
+	// eth1_data, the eth1_data_votes offset, eth1_deposit_index and deposit_requests_start_index are gone.
+	require.Equal(t, len(gloasEncoded)-72-4-8-8, len(encoded))
 	require.Equal(t, len(encoded), state.EncodingSizeSSZ())
 
 	decoded := New(state.beaconConfig)
 	require.NoError(t, decoded.DecodeSSZ(encoded, int(clparams.HezeVersion)))
 	require.Equal(t, uint64(33), decoded.slot)
-	require.True(t, decoded.latestExecutionPayloadBid.InclusionListBits.GetBitAt(2))
 
 	want, err := state.HashSSZ()
 	require.NoError(t, err)
@@ -99,11 +94,10 @@ func TestHezeStateSSZRoundTrip(t *testing.T) {
 	require.Equal(t, encoded, reencoded)
 }
 
-func TestHezeStateCopyKeepsInclusionListBits(t *testing.T) {
+func TestHezeStateCopyKeepsHash(t *testing.T) {
 	state := newHezeTestState(t)
 	copied, err := state.Copy()
 	require.NoError(t, err)
-	require.True(t, copied.latestExecutionPayloadBid.InclusionListBits.GetBitAt(2))
 
 	want, err := state.HashSSZ()
 	require.NoError(t, err)

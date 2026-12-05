@@ -23,60 +23,36 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common/ssz"
 )
 
-func newHezeBid(t *testing.T) *ExecutionPayloadBid {
-	t.Helper()
-	body := NewBeaconBody(&clparams.MainnetBeaconConfig, clparams.HezeVersion)
-	bid := body.SignedExecutionPayloadBid.Message
-	require.NotNil(t, bid.InclusionListBits)
-	require.NoError(t, bid.InclusionListBits.SetBitAt(3, true))
-	bid.Slot = 7
-	return bid
-}
+func TestHezeBidMatchesGloas(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	gloas := NewBeaconBody(cfg, clparams.GloasVersion).SignedExecutionPayloadBid
+	heze := NewBeaconBody(cfg, clparams.HezeVersion).SignedExecutionPayloadBid
+	for _, signed := range []*SignedExecutionPayloadBid{gloas, heze} {
+		signed.Message.Slot = 7
+		signed.Message.BlobKzgCommitments.Append(&KZGCommitment{1})
+	}
 
-func TestHezeBidSSZ(t *testing.T) {
-	bid := newHezeBid(t)
-	encoded, err := bid.EncodeSSZ(nil)
-	require.NoError(t, err)
-	require.Equal(t, bid.EncodingSizeSSZ(), len(encoded))
-	require.Equal(t, []byte{0x08, 0x00}, encoded[len(encoded)-2:])
-
-	decoded := &ExecutionPayloadBid{}
-	require.NoError(t, decoded.DecodeSSZ(encoded, int(clparams.HezeVersion)))
-	require.True(t, decoded.InclusionListBits.GetBitAt(3))
-	require.Equal(t, uint64(7), decoded.Slot)
-
-	root, err := bid.HashSSZ()
-	require.NoError(t, err)
-	decodedRoot, err := decoded.HashSSZ()
-	require.NoError(t, err)
-	require.Equal(t, root, decodedRoot)
-
-	empty := bid.Copy()
-	empty.InclusionListBits = solid.NewBitVector(clparams.InclusionListCommitteeSize)
-	emptyRoot, err := empty.HashSSZ()
-	require.NoError(t, err)
-	require.NotEqual(t, root, emptyRoot)
-
-	gloas := bid.Copy()
-	gloas.InclusionListBits = nil
 	gloasEncoded, err := gloas.EncodeSSZ(nil)
 	require.NoError(t, err)
-	require.Equal(t, len(gloasEncoded)+2, len(encoded))
-	gloasDecoded := &ExecutionPayloadBid{}
-	require.NoError(t, gloasDecoded.DecodeSSZ(gloasEncoded, int(clparams.GloasVersion)))
-	require.Nil(t, gloasDecoded.InclusionListBits)
-}
+	hezeEncoded, err := heze.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, gloasEncoded, hezeEncoded)
 
-func TestHezeBidCopyKeepsInclusionListBits(t *testing.T) {
-	bid := newHezeBid(t)
-	copied := bid.Copy()
-	require.True(t, copied.InclusionListBits.GetBitAt(3))
-	require.NoError(t, copied.InclusionListBits.SetBitAt(4, true))
-	require.False(t, bid.InclusionListBits.GetBitAt(4))
+	gloasRoot, err := gloas.HashSSZ()
+	require.NoError(t, err)
+	hezeRoot, err := heze.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, gloasRoot, hezeRoot)
+
+	decoded := &SignedExecutionPayloadBid{}
+	require.NoError(t, decoded.DecodeSSZStrict(gloasEncoded, int(clparams.HezeVersion)))
+	require.Equal(t, uint64(7), decoded.Message.Slot)
+	decodedRoot, err := decoded.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, hezeRoot, decodedRoot)
 }
 
 func TestHezeBeaconBodyDropsEth1Fields(t *testing.T) {
@@ -88,8 +64,8 @@ func TestHezeBeaconBodyDropsEth1Fields(t *testing.T) {
 	require.NoError(t, err)
 	encoded, err := heze.EncodeSSZ(nil)
 	require.NoError(t, err)
-	// eth1_data (72 bytes) and the deposits offset (4 bytes) are gone, inclusion_list_bits adds 2 bytes.
-	require.Equal(t, len(gloasEncoded)-72-4+2, len(encoded))
+	// eth1_data (72 bytes) and the deposits offset (4 bytes) are gone.
+	require.Equal(t, len(gloasEncoded)-72-4, len(encoded))
 
 	root, err := heze.HashSSZ()
 	require.NoError(t, err)
@@ -122,7 +98,7 @@ func TestHezeBeaconBodyDropsEth1Fields(t *testing.T) {
 func TestHezeBeaconBodyJSON(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	body := NewBeaconBody(cfg, clparams.HezeVersion)
-	require.NoError(t, body.SignedExecutionPayloadBid.Message.InclusionListBits.SetBitAt(1, true))
+	body.SignedExecutionPayloadBid.Message.Slot = 1
 
 	encoded, err := json.Marshal(body)
 	require.NoError(t, err)
@@ -130,7 +106,6 @@ func TestHezeBeaconBodyJSON(t *testing.T) {
 	require.NoError(t, json.Unmarshal(encoded, &fields))
 	require.NotContains(t, fields, "eth1_data")
 	require.NotContains(t, fields, "deposits")
-	require.Contains(t, string(fields["signed_execution_payload_bid"]), `"inclusion_list_bits":"0x0200"`)
 
 	decoded := NewBeaconBody(cfg, clparams.HezeVersion)
 	require.NoError(t, json.Unmarshal(encoded, decoded))
@@ -143,7 +118,6 @@ func TestHezeBeaconBodyJSON(t *testing.T) {
 	gloasEncoded, err := json.Marshal(NewBeaconBody(cfg, clparams.GloasVersion))
 	require.NoError(t, err)
 	require.Contains(t, string(gloasEncoded), `"eth1_data"`)
-	require.NotContains(t, string(gloasEncoded), "inclusion_list_bits")
 }
 
 func marshalBodyFields(t *testing.T, version clparams.StateVersion) map[string]any {
@@ -160,24 +134,6 @@ func unmarshalBody(t *testing.T, version clparams.StateVersion, fields map[strin
 	encoded, err := json.Marshal(fields)
 	require.NoError(t, err)
 	return json.Unmarshal(encoded, NewBeaconBody(&clparams.MainnetBeaconConfig, version))
-}
-
-func TestBeaconBodyJSONInclusionListBitsFollowFork(t *testing.T) {
-	bidMessage := func(fields map[string]any) map[string]any {
-		return fields["signed_execution_payload_bid"].(map[string]any)["message"].(map[string]any)
-	}
-
-	gloas := marshalBodyFields(t, clparams.GloasVersion)
-	require.NoError(t, unmarshalBody(t, clparams.GloasVersion, gloas))
-	bidMessage(gloas)["inclusion_list_bits"] = "0x0000"
-	require.Error(t, unmarshalBody(t, clparams.GloasVersion, gloas))
-
-	heze := marshalBodyFields(t, clparams.HezeVersion)
-	require.NoError(t, unmarshalBody(t, clparams.HezeVersion, heze))
-	bidMessage(heze)["inclusion_list_bits"] = nil
-	require.Error(t, unmarshalBody(t, clparams.HezeVersion, heze))
-	delete(bidMessage(heze), "inclusion_list_bits")
-	require.Error(t, unmarshalBody(t, clparams.HezeVersion, heze))
 }
 
 func TestHezeBeaconBodyJSONRejectsRemovedFields(t *testing.T) {
@@ -247,17 +203,6 @@ func TestBeaconBodyShortBufferKeepsTheReceiver(t *testing.T) {
 	}
 }
 
-func TestBidJSONIntoReusedHezeBidDropsInclusionListBits(t *testing.T) {
-	gloas := newHezeBid(t).Copy()
-	gloas.InclusionListBits = nil
-	encoded, err := json.Marshal(gloas)
-	require.NoError(t, err)
-
-	reused := newHezeBid(t)
-	require.NoError(t, json.Unmarshal(encoded, reused))
-	require.Nil(t, reused.InclusionListBits)
-}
-
 func TestHezeBodyDecodeIntoReusedGloasBodyDropsRemovedFields(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	newGloasBody := func() *BeaconBody {
@@ -306,18 +251,4 @@ func TestSignedBeaconBlockEncodingSizeMatchesEncoding(t *testing.T) {
 			require.Equal(t, len(encoded)-100, blk.Block.EncodingSizeSSZ())
 		})
 	}
-}
-
-func TestBidStrictDecodeRejectsTheOtherForkLayoutWithCommitments(t *testing.T) {
-	heze := newHezeBid(t)
-	heze.BlobKzgCommitments.Append(&KZGCommitment{1})
-	gloas := heze.Copy()
-	gloas.InclusionListBits = nil
-	hezeEncoded, err := heze.EncodeSSZ(nil)
-	require.NoError(t, err)
-	gloasEncoded, err := gloas.EncodeSSZ(nil)
-	require.NoError(t, err)
-
-	require.Error(t, new(ExecutionPayloadBid).DecodeSSZStrict(gloasEncoded, int(clparams.HezeVersion)))
-	require.Error(t, new(ExecutionPayloadBid).DecodeSSZStrict(hezeEncoded, int(clparams.GloasVersion)))
 }

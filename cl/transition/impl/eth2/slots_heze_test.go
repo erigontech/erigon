@@ -43,7 +43,6 @@ func requireHezeAt(t *testing.T, s *state.CachingBeaconState, slot uint64) {
 	require.Equal(t, slot, s.Slot())
 	require.Equal(t, clparams.HezeVersion, s.Version())
 	require.Equal(t, common.Bytes4(utils.Uint32ToBytes4(uint32(s.BeaconConfig().HezeForkVersion))), s.Fork().CurrentVersion)
-	require.NotNil(t, s.GetLatestExecutionPayloadBid().InclusionListBits)
 }
 
 func TestProcessSlotsUpgradesToHezeAfterGloasEpoch(t *testing.T) {

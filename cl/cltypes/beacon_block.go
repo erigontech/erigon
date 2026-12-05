@@ -307,7 +307,11 @@ func NewBeaconBody(beaconCfg *clparams.BeaconChainConfig, version clparams.State
 	} else {
 		body.resetGloasProgressiveLists()
 		// GLOAS: SignedExecutionPayloadBid and PayloadAttestations replace above
-		body.SignedExecutionPayloadBid = newSignedExecutionPayloadBid(beaconCfg, version)
+		body.SignedExecutionPayloadBid = &SignedExecutionPayloadBid{
+			Message: &ExecutionPayloadBid{
+				BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](maxBlobCommitmentsForConfig(beaconCfg), 48),
+			},
+		}
 		body.ParentExecutionRequests = NewExecutionRequestsWithVersion(beaconCfg, version)
 	}
 
@@ -466,7 +470,11 @@ func (b *BeaconBody) ensureNilFields() {
 	// [New in Gloas:EIP7732] Initialize GLOAS fields if nil
 	if b.Version >= clparams.GloasVersion {
 		if b.SignedExecutionPayloadBid == nil {
-			b.SignedExecutionPayloadBid = newSignedExecutionPayloadBid(b.beaconCfg, b.Version)
+			b.SignedExecutionPayloadBid = &SignedExecutionPayloadBid{
+				Message: &ExecutionPayloadBid{
+					BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](maxBlobCommitmentsForConfig(b.beaconCfg), 48),
+				},
+			}
 		}
 		if b.PayloadAttestations == nil {
 			ptcSize := clparams.MaxPtcSize
@@ -538,7 +546,11 @@ func (b *BeaconBody) decodeSSZ(buf []byte, version int, strict bool) error {
 	}
 	// [New in Gloas:EIP7732] Initialize GLOAS fields for decoding
 	if b.Version >= clparams.GloasVersion {
-		b.SignedExecutionPayloadBid = newSignedExecutionPayloadBid(b.beaconCfg, b.Version)
+		b.SignedExecutionPayloadBid = &SignedExecutionPayloadBid{
+			Message: &ExecutionPayloadBid{
+				BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](maxBlobCommitmentsForConfig(b.beaconCfg), 48),
+			},
+		}
 		b.ParentExecutionRequests = NewExecutionRequestsWithVersion(b.beaconCfg, b.Version)
 	}
 	var err error
@@ -861,7 +873,11 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 		tmp.Deposits = solid.NewStaticProgressiveListSSZ[*Deposit](limits.deposits, 1240)
 		tmp.VoluntaryExits = solid.NewStaticProgressiveListSSZ[*SignedVoluntaryExit](limits.voluntaryExits, 112)
 		tmp.ExecutionChanges = solid.NewStaticProgressiveListSSZ[*SignedBLSToExecutionChange](limits.executionChanges, 172)
-		tmp.SignedExecutionPayloadBid = newSignedExecutionPayloadBid(b.beaconCfg, clparams.GloasVersion)
+		tmp.SignedExecutionPayloadBid = &SignedExecutionPayloadBid{
+			Message: &ExecutionPayloadBid{
+				BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](maxBlobCommitmentsForConfig(b.beaconCfg), 48),
+			},
+		}
 		tmp.PayloadAttestations = solid.NewStaticProgressiveListSSZ[*PayloadAttestation](maxPayloadAttestationsForConfig(b.beaconCfg), PayloadAttestationSSZSizeWithPtcSize(ptcSize))
 		tmp.ParentExecutionRequests = NewExecutionRequestsWithVersion(b.beaconCfg, b.Version)
 	}
@@ -902,9 +918,6 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 	if b.Version >= clparams.GloasVersion {
 		if tmp.SignedExecutionPayloadBid == nil || tmp.SignedExecutionPayloadBid.Message == nil {
 			return errors.New("gloas beacon body contains a null execution payload bid")
-		}
-		if err := tmp.SignedExecutionPayloadBid.Message.ValidateInclusionListBits(b.Version); err != nil {
-			return err
 		}
 		if err := solid.RangeErr(&tmp.SignedExecutionPayloadBid.Message.BlobKzgCommitments, func(i int, commitment *KZGCommitment, _ int) error {
 			if commitment == nil {

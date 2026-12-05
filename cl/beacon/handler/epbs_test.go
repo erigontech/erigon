@@ -2963,28 +2963,6 @@ func TestPostExecutionPayloadBidsRejectsTrailingJSON(t *testing.T) {
 	require.Contains(t, recorder.Body.String(), "trailing data")
 }
 
-func TestPostExecutionPayloadBidRejectsInclusionListBitsBeforeHeze(t *testing.T) {
-	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	scheduleForksThroughGloas(handler.beaconChainCfg)
-	body, err := json.Marshal(&cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(12, 3, 1000)})
-	require.NoError(t, err)
-	var fields map[string]any
-	require.NoError(t, json.Unmarshal(body, &fields))
-	fields["message"].(map[string]any)["inclusion_list_bits"] = "0x0000"
-	body, err = json.Marshal(fields)
-	require.NoError(t, err)
-
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_bids", bytes.NewReader(body))
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Eth-Consensus-Version", "gloas")
-	recorder := httptest.NewRecorder()
-
-	handler.PostEthV1BeaconExecutionPayloadBid(recorder, request)
-
-	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
-	require.Contains(t, recorder.Body.String(), "inclusion_list_bits")
-}
-
 func TestPostExecutionPayloadBidRejectsIgnoredBid(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	scheduleForksThroughGloas(handler.beaconChainCfg)
@@ -3040,7 +3018,7 @@ func TestPostExecutionPayloadBidRejectsHardIgnore(t *testing.T) {
 func TestPostExecutionPayloadBidRejectsOversizedSSZ(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_bid", strings.NewReader(strings.Repeat("\x00", int(maxSignedExecutionPayloadBidSSZSize(clparams.GloasVersion))+1)))
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_bid", strings.NewReader(strings.Repeat("\x00", int(maxSignedExecutionPayloadBidSSZSize())+1)))
 	request.Header.Set("Content-Type", "application/octet-stream")
 	request.Header.Set("Eth-Consensus-Version", "gloas")
 	recorder := httptest.NewRecorder()
@@ -3221,7 +3199,6 @@ func TestGetValidatorExecutionPayloadBidLabelsTheSlotFork(t *testing.T) {
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 	require.Equal(t, "heze", recorder.Header().Get("Eth-Consensus-Version"))
 	require.Contains(t, recorder.Body.String(), `"version":"heze"`)
-	require.Contains(t, recorder.Body.String(), `"inclusion_list_bits"`)
 }
 
 func TestGetValidatorExecutionPayloadBidBuildsUnsignedBidWithoutGossip(t *testing.T) {
@@ -4888,24 +4865,6 @@ func validTestExecutionPayloadEnvelopeBody(t *testing.T, cfg *clparams.BeaconCha
 	return body
 }
 
-func TestPostExecutionPayloadBidRejectsGloasLayoutForHezeSlot(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
-	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch = 0, 0, 0, 0
-	handler := &ApiHandler{beaconChainCfg: &cfg}
-	body, err := json.Marshal(&cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(12, 3, 1000)})
-	require.NoError(t, err)
-
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_bid", bytes.NewReader(body))
-	request.Header.Set("Content-Type", "application/json")
-	recorder := httptest.NewRecorder()
-
-	handler.postEthV1BeaconExecutionPayloadBidLegacy(recorder, request)
-
-	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
-	require.Contains(t, recorder.Body.String(), "inclusion_list_bits")
-}
-
 func TestPostExecutionPayloadBidPublishesOnTheBidSlotFork(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
@@ -4925,7 +4884,6 @@ func TestPostExecutionPayloadBidPublishesOnTheBidSlotFork(t *testing.T) {
 	handler.sentinel = &nonNilSentinelClient{}
 
 	bid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(cfg.SlotsPerEpoch, 3, 1000)}
-	bid.Message.InclusionListBits = solid.NewBitVector(clparams.InclusionListCommitteeSize)
 	body, err := json.Marshal(bid)
 	require.NoError(t, err)
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_bid", bytes.NewReader(body))
@@ -4945,11 +4903,7 @@ func TestPostExecutionPayloadBidTakesTheForkFromTheHeader(t *testing.T) {
 	fuluBid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(1, 3, 1000)}
 	gloasBid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(cfg.SlotsPerEpoch, 3, 1000)}
 	hezeBid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(2*cfg.SlotsPerEpoch, 3, 1000)}
-	hezeBid.Message.InclusionListBits = solid.NewBitVector(clparams.InclusionListCommitteeSize)
 	hezeBid.Message.BlobKzgCommitments.Append(&cltypes.KZGCommitment{})
-	gloasLayoutAtHezeSlot := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(2*cfg.SlotsPerEpoch, 3, 1000)}
-	hezeLayoutAtGloasSlot := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(cfg.SlotsPerEpoch, 3, 1000)}
-	hezeLayoutAtGloasSlot.Message.InclusionListBits = solid.NewBitVector(clparams.InclusionListCommitteeSize)
 
 	for name, tc := range map[string]struct {
 		bid      *cltypes.SignedExecutionPayloadBid
@@ -4959,8 +4913,6 @@ func TestPostExecutionPayloadBidTakesTheForkFromTheHeader(t *testing.T) {
 		wantCode int
 		wantErr  string
 	}{
-		"LegacyGloasLayoutAtHezeSlot": {bid: gloasLayoutAtHezeSlot, ssz: true, legacy: true, wantCode: http.StatusBadRequest, wantErr: "inclusion_list_bits"},
-		"LegacyHezeLayoutAtGloasSlot": {bid: hezeLayoutAtGloasSlot, ssz: true, legacy: true, wantCode: http.StatusBadRequest, wantErr: "inclusion_list_bits"},
 		"LegacyFuluSlotSSZ":           {bid: fuluBid, ssz: true, legacy: true, wantCode: http.StatusBadRequest, wantErr: "not available before Gloas"},
 		"LegacyHezeSSZWithoutHeader":  {bid: hezeBid, ssz: true, legacy: true, wantCode: http.StatusOK},
 		"LegacyGloasSSZWithoutHeader": {bid: gloasBid, ssz: true, legacy: true, wantCode: http.StatusOK},

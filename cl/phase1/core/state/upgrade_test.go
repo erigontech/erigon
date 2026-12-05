@@ -133,9 +133,10 @@ func TestUpgradeToHezeStateRootMatchesDecodedState(t *testing.T) {
 	require.NoError(t, s.AddEth1DataVote(&cltypes.Eth1Data{DepositCount: 6}))
 	s.SetEth1DepositIndex(7)
 	s.SetDepositRequestsStartIndex(7)
-	preBid := s.GetLatestExecutionPayloadBid().Copy()
+	preBidRoot, err := s.GetLatestExecutionPayloadBid().HashSSZ()
+	require.NoError(t, err)
 	preVersion := s.Fork().CurrentVersion
-	_, err := s.HashSSZ()
+	_, err = s.HashSSZ()
 	require.NoError(t, err)
 
 	require.NoError(t, s.UpgradeToHeze())
@@ -144,11 +145,9 @@ func TestUpgradeToHezeStateRootMatchesDecodedState(t *testing.T) {
 	require.Equal(t, preVersion, s.Fork().PreviousVersion)
 	require.Equal(t, Epoch(s.BeaconState), s.Fork().Epoch)
 
-	bid := s.GetLatestExecutionPayloadBid()
-	require.NotNil(t, bid.InclusionListBits)
-	require.Empty(t, bid.InclusionListBits.GetOnIndices())
-	require.Equal(t, preBid.BlockHash, bid.BlockHash)
-	require.Equal(t, preBid.ExecutionRequestsRoot, bid.ExecutionRequestsRoot)
+	bidRoot, err := s.GetLatestExecutionPayloadBid().HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, preBidRoot, bidRoot)
 
 	actual, err := s.HashSSZ()
 	require.NoError(t, err)
@@ -163,17 +162,6 @@ func TestUpgradeToHezeStateRootMatchesDecodedState(t *testing.T) {
 	require.Equal(t, fresh.Eth1DataVotes().Len(), s.Eth1DataVotes().Len())
 	require.Equal(t, fresh.Eth1DepositIndex(), s.Eth1DepositIndex())
 	require.Equal(t, fresh.GetDepositRequestsStartIndex(), s.GetDepositRequestsStartIndex())
-}
-
-func TestUpgradeToHezeIgnoresConfiguredInclusionListCommitteeSize(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	cfg.InclusionListCommitteeSize = 8
-	s := gloasStateForHezeUpgrade(t, &cfg)
-
-	require.NoError(t, s.UpgradeToHeze())
-	encoded, err := s.EncodeSSZ(nil)
-	require.NoError(t, err)
-	require.NoError(t, New(&cfg).DecodeSSZ(encoded, int(clparams.HezeVersion)))
 }
 
 func TestUpgradeToHezeWithUnsetDepositRequestsStartIndex(t *testing.T) {

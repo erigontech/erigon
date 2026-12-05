@@ -835,8 +835,6 @@ type BeaconChainConfig struct {
 	BuilderPendingWithdrawalsLimit       uint64     `yaml:"BUILDER_PENDING_WITHDRAWALS_LIMIT" spec:"true" json:"BUILDER_PENDING_WITHDRAWALS_LIMIT,string"`   // BuilderPendingWithdrawalsLimit defines the maximum number of pending withdrawals for builders.
 	MaxBuildersPerWithdrawalsSweep       uint64     `yaml:"MAX_BUILDERS_PER_WITHDRAWALS_SWEEP" spec:"true" json:"MAX_BUILDERS_PER_WITHDRAWALS_SWEEP,string"` // MaxBuildersPerWithdrawalsSweep bounds the size of the sweep searching for builder withdrawals per slot.
 	MinBuilderWithdrawabilityDelay       uint64     `yaml:"MIN_BUILDER_WITHDRAWABILITY_DELAY" spec:"true" json:"MIN_BUILDER_WITHDRAWABILITY_DELAY,string"`   // MinBuilderWithdrawabilityDelay is the shortest amount of time a builder has to wait to withdraw.
-	// Heze
-	InclusionListCommitteeSize uint64 `yaml:"INCLUSION_LIST_COMMITTEE_SIZE" spec:"true" json:"INCLUSION_LIST_COMMITTEE_SIZE,string"` // InclusionListCommitteeSize is the number of validators in the inclusion list committee (EIP-7805).
 }
 
 // GetBlobParameters returns the blob parameters at a given epoch
@@ -1303,8 +1301,6 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	BuilderPendingWithdrawalsLimit:       1 << 20,
 	MaxBuildersPerWithdrawalsSweep:       1 << 14,
 	MinBuilderWithdrawabilityDelay:       64,
-	// Heze
-	InclusionListCommitteeSize: 16,
 }
 
 func mainnetConfig() BeaconChainConfig {
@@ -1388,9 +1384,6 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	}
 	if beaconCfg.MaxValidatorsPerCommittee > MaxSupportedValidatorsPerCommittee {
 		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("MAX_VALIDATORS_PER_COMMITTEE exceeds supported limit: %d > %d", beaconCfg.MaxValidatorsPerCommittee, uint64(MaxSupportedValidatorsPerCommittee))
-	}
-	if beaconCfg.InclusionListCommitteeSize != InclusionListCommitteeSize {
-		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("INCLUSION_LIST_COMMITTEE_SIZE is not supported: %d != %d", beaconCfg.InclusionListCommitteeSize, InclusionListCommitteeSize)
 	}
 
 	// setup network config

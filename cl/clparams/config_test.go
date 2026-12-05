@@ -161,23 +161,6 @@ func TestCustomConfigBoundsMaxValidatorsPerCommittee(t *testing.T) {
 	}
 }
 
-func TestCustomConfigRejectsUnsupportedInclusionListCommitteeSize(t *testing.T) {
-	for _, size := range []uint64{8, InclusionListCommitteeSize, 32} {
-		t.Run(fmt.Sprint(size), func(t *testing.T) {
-			configPath := filepath.Join(t.TempDir(), "config.yaml")
-			require.NoError(t, os.WriteFile(configPath, fmt.Appendf(nil, "INCLUSION_LIST_COMMITTEE_SIZE: %d\n", size), 0o644))
-
-			beaconCfg, _, err := CustomConfig(configPath)
-			if size != InclusionListCommitteeSize {
-				require.EqualError(t, err, fmt.Sprintf("INCLUSION_LIST_COMMITTEE_SIZE is not supported: %d != %d", size, InclusionListCommitteeSize))
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, size, beaconCfg.InclusionListCommitteeSize)
-		})
-	}
-}
-
 const forksThroughFulu = "ALTAIR_FORK_EPOCH: 0\nBELLATRIX_FORK_EPOCH: 0\nCAPELLA_FORK_EPOCH: 0\nDENEB_FORK_EPOCH: 0\nELECTRA_FORK_EPOCH: 0\nFULU_FORK_EPOCH: 0\n"
 
 func TestCustomConfigRejectsForkEpochsOutOfOrder(t *testing.T) {
@@ -575,11 +558,9 @@ func TestHezeForkConfig(t *testing.T) {
 	for _, cfg := range []BeaconChainConfig{MainnetBeaconConfig, BeaconConfigs[chainspec.SepoliaChainID]} {
 		require.EqualValues(t, 0x08000000, cfg.HezeForkVersion, cfg.ConfigName)
 		require.Equal(t, uint64(math.MaxUint64), cfg.HezeForkEpoch, cfg.ConfigName)
-		require.EqualValues(t, 16, cfg.InclusionListCommitteeSize, cfg.ConfigName)
 	}
 	minimal := MainnetBeaconConfig
 	ApplyMinimalPreset(&minimal)
-	require.EqualValues(t, 16, minimal.InclusionListCommitteeSize)
 }
 
 func TestHezeForkSchedule(t *testing.T) {

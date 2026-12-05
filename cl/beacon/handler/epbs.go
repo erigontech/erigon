@@ -60,12 +60,8 @@ const (
 	executionPayloadEnvelopeRebuildTimeout = 5 * time.Second
 )
 
-func maxSignedExecutionPayloadBidSSZSize(version clparams.StateVersion) int64 {
-	emptyBid := &cltypes.ExecutionPayloadBid{}
-	if version >= clparams.HezeVersion {
-		emptyBid.InclusionListBits = solid.NewBitVector(clparams.InclusionListCommitteeSize)
-	}
-	emptyBidSize := (&cltypes.SignedExecutionPayloadBid{Message: emptyBid}).EncodingSizeSSZ()
+func maxSignedExecutionPayloadBidSSZSize() int64 {
+	emptyBidSize := (&cltypes.SignedExecutionPayloadBid{Message: &cltypes.ExecutionPayloadBid{}}).EncodingSizeSSZ()
 	return int64(emptyBidSize + cltypes.MaxBlobsCommittmentsPerBlock*length.Bytes48)
 }
 
@@ -1737,21 +1733,12 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadBid(w http.ResponseWriter, r
 			return
 		}
 	case "application/octet-stream":
-		limit := maxSignedExecutionPayloadBidSSZSize(version)
-		if header == "" {
-			limit = maxSignedExecutionPayloadBidSSZSize(clparams.HezeVersion)
-		}
-		octets, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+		octets, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSignedExecutionPayloadBidSSZSize()))
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
-		if header == "" {
-			err = decodeExecutionPayloadBidSSZWithoutVersion(req, octets)
-		} else {
-			err = req.DecodeSSZStrict(octets, int(version))
-		}
-		if err != nil {
+		if err := req.DecodeSSZStrict(octets, int(version)); err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
@@ -1772,10 +1759,6 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadBid(w http.ResponseWriter, r
 	}
 	if header != "" && version != bidVersion {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("Eth-Consensus-Version %s does not match the fork %s of the bid slot", header, bidVersion)).WriteTo(w)
-		return
-	}
-	if err := req.Message.ValidateInclusionListBits(bidVersion); err != nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
 
@@ -1975,21 +1958,6 @@ func (a *ApiHandler) GetEthV1ValidatorExecutionPayloadBid(w http.ResponseWriter,
 			errors.New("pending execution payload bid capacity is unavailable"))
 	}
 	return newBeaconResponse(storedBid).WithVersion(baseState.Version()), nil
-}
-
-// decodeExecutionPayloadBidSSZWithoutVersion tries the Gloas layout, then the Heze layout.
-func decodeExecutionPayloadBidSSZWithoutVersion(bid *cltypes.SignedExecutionPayloadBid, octets []byte) error {
-	var firstErr error
-	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.HezeVersion} {
-		err := bid.DecodeSSZStrict(octets, int(version))
-		if err == nil {
-			return nil
-		}
-		if firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
 }
 
 func executionPayloadValueGwei(value *big.Int) (uint64, error) {

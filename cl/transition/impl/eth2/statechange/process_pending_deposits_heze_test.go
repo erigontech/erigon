@@ -78,7 +78,7 @@ func TestProcessPendingDepositsTopsUpExistingValidatorWithBlsCredentialsInHeze(t
 	validator := s.ValidatorSet().Get(5)
 	creds := validator.WithdrawalCredentials()
 	creds[0] = byte(cfg.BLSWithdrawalPrefixByte)
-	validator.SetWithdrawalCredentials(creds)
+	require.NoError(t, s.SetWithdrawalCredentialForValidatorAtIndex(5, creds))
 	balance, err := s.ValidatorBalance(5)
 	require.NoError(t, err)
 
