@@ -67,6 +67,7 @@ type Option func(*options)
 
 type options struct {
 	prefixes []int
+	maxNodes int
 }
 
 // WithPrefixRoots records, for each n of prefixes, the state root after the
@@ -76,6 +77,13 @@ type options struct {
 // needs, no other.
 func WithPrefixRoots(prefixes []int) Option {
 	return func(o *options) { o.prefixes = prefixes }
+}
+
+// WithNodeLimit bounds the trie nodes a witness decodes into at n, a node
+// being decoded at each reference to it: a witness from an untrusted source
+// can repeat one at little cost.
+func WithNodeLimit(n int) Option {
+	return func(o *options) { o.maxNodes = n }
 }
 
 // Verify executes block on its witness and requires the header's state root.
@@ -109,7 +117,7 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 	if err := block.Body().MatchesHeader(header); err != nil {
 		return nil, fmt.Errorf("%w: block %d: %w", ErrBodyMismatch, block.NumberU64(), err)
 	}
-	ws, err := newWitnessState(w.State, w.Codes, headers.parent.Root)
+	ws, err := newWitnessState(w.State, w.Codes, headers.parent.Root, o.maxNodes)
 	if err != nil {
 		return nil, err
 	}
@@ -214,7 +222,7 @@ func PreState(chainConfig *chain.Config, block *types.Block, w *Witness) (state.
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	ws, err := newWitnessState(w.State, w.Codes, headers.parent.Root)
+	ws, err := newWitnessState(w.State, w.Codes, headers.parent.Root, 0)
 	if err != nil {
 		return nil, nil, nil, err
 	}

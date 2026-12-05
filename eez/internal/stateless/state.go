@@ -18,6 +18,7 @@ package stateless
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/holiman/uint256"
 
@@ -80,9 +81,15 @@ var (
 	_ state.StateWriter = (*witnessState)(nil)
 )
 
+// maxDepth is the nibbles of an account key and a storage key: no witness
+// node lies deeper.
+const maxDepth = 4 * length.Hash
+
 // newWitnessState builds the state whose root is root from witness trie
-// nodes in any order and the bytecodes they reference.
-func newWitnessState(nodes, codes [][]byte, root common.Hash) (*witnessState, error) {
+// nodes in any order and the bytecodes they reference. maxNodes, if not zero,
+// bounds the trie nodes the nodes decode into, a node being decoded at each
+// reference to it.
+func newWitnessState(nodes, codes [][]byte, root common.Hash, maxNodes int) (*witnessState, error) {
 	s := &witnessState{
 		codes:    make(map[common.Hash][]byte, len(codes)),
 		branches: map[string]struct{}{},
@@ -95,18 +102,20 @@ func newWitnessState(nodes, codes [][]byte, root common.Hash) (*witnessState, er
 		s.t = trie.New(common.Hash{})
 		return s, nil
 	}
-	byHash := make(map[common.Hash][]byte, len(nodes))
+	ordered := make([][]byte, 0, len(nodes)+1)
 	for _, n := range nodes {
-		byHash[crypto.Keccak256Hash(n)] = n
+		if crypto.Keccak256Hash(n) == root {
+			ordered = append(ordered, n)
+			break
+		}
 	}
-	rootNode, ok := byHash[root]
-	if !ok {
+	if len(ordered) == 0 {
 		return nil, fmt.Errorf("%w %x", ErrMissingParentState, root)
 	}
-	if err := checkShape(byHash, root); err != nil {
-		return nil, err
+	if maxNodes == 0 {
+		maxNodes = math.MaxInt
 	}
-	t, err := trie.RLPDecode(append([][]byte{rootNode}, nodes...))
+	t, err := trie.RLPDecodeLimited(append(ordered, nodes...), maxNodes, maxDepth)
 	if err != nil {
 		return nil, err
 	}

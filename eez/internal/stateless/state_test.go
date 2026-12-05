@@ -97,7 +97,7 @@ func TestDeleteNeedsSibling(t *testing.T) {
 			{proofNodes(t, tr, false, aliceHash[:], bobHash[:]), nil},
 			{proofNodes(t, tr, false, aliceHash[:]), ErrIncompleteWitness},
 		} {
-			ws, err := newWitnessState(tc.nodes, nil, tr.Hash())
+			ws, err := newWitnessState(tc.nodes, nil, tr.Hash(), 0)
 			require.NoError(t, err)
 			require.NoError(t, ws.DeleteAccount(accounts.InternAddress(alice), nil))
 			root, err := ws.root()
@@ -126,7 +126,7 @@ func TestDeleteNeedsSibling(t *testing.T) {
 			{proofNodes(t, tr, true, slotKey(alice, slot1), slotKey(alice, slot2)), nil},
 			{proofNodes(t, tr, true, slotKey(alice, slot1)), ErrIncompleteWitness},
 		} {
-			ws, err := newWitnessState(tc.nodes, nil, tr.Hash())
+			ws, err := newWitnessState(tc.nodes, nil, tr.Hash(), 0)
 			require.NoError(t, err)
 			addr := accounts.InternAddress(alice)
 			acc, err := ws.ReadAccountData(addr)
@@ -146,7 +146,7 @@ func TestDeleteNeedsSibling(t *testing.T) {
 // wrote storage starts without it.
 func TestCreationClearsStorage(t *testing.T) {
 	tr := stateTrie([]common.Address{alice}, map[common.Address][]common.Hash{alice: {slot1}})
-	ws, err := newWitnessState(proofNodes(t, tr, true, slotKey(alice, slot1), slotKey(alice, slot2)), nil, tr.Hash())
+	ws, err := newWitnessState(proofNodes(t, tr, true, slotKey(alice, slot1), slotKey(alice, slot2)), nil, tr.Hash(), 0)
 	require.NoError(t, err)
 	writeSlot(t, ws, slot2, 7)
 	addr := accounts.InternAddress(alice)
@@ -168,7 +168,7 @@ func TestCreationClearsStorage(t *testing.T) {
 func TestDeletionClearsStorage(t *testing.T) {
 	tr := stateTrie([]common.Address{alice}, map[common.Address][]common.Hash{alice: {slot1, slot2}})
 	aliceHash := crypto.Keccak256Hash(alice[:])
-	ws, err := newWitnessState(proofNodes(t, tr, true, slotKey(alice, slot1)), nil, tr.Hash())
+	ws, err := newWitnessState(proofNodes(t, tr, true, slotKey(alice, slot1)), nil, tr.Hash(), 0)
 	require.NoError(t, err)
 	addr := accounts.InternAddress(alice)
 	require.NoError(t, ws.DeleteAccount(addr, nil))
@@ -211,13 +211,39 @@ func TestWipeNeedsTheAccount(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			ws, err := newWitnessState(nodes, nil, tr.Hash())
+			ws, err := newWitnessState(nodes, nil, tr.Hash(), 0)
 			require.NoError(t, err)
 			require.NoError(t, write(ws))
 			_, err = ws.root()
 			require.ErrorIs(t, err, ErrIncompleteWitness)
 		})
 	}
+}
+
+// TestNodeLimit: a witness touching many accounts with equal storage, each
+// decoding it again, stays within a budget of nodes; a smaller budget
+// refuses it.
+func TestNodeLimit(t *testing.T) {
+	var accs []common.Address
+	var slots []common.Hash
+	for i := range 40 {
+		accs = append(accs, common.BytesToAddress([]byte{0xc1, byte(i)}))
+		slots = append(slots, common.Hash{31: byte(i + 1)})
+	}
+	storage := map[common.Address][]common.Hash{}
+	var keys [][]byte
+	for _, a := range accs {
+		storage[a] = slots
+		for _, s := range slots {
+			keys = append(keys, slotKey(a, s))
+		}
+	}
+	tr := stateTrie(accs, storage)
+	nodes := proofNodes(t, tr, true, keys...)
+	_, err := newWitnessState(nodes, nil, tr.Hash(), 10_000)
+	require.NoError(t, err)
+	_, err = newWitnessState(nodes, nil, tr.Hash(), 1_000)
+	require.ErrorIs(t, err, trie.ErrDecodeLimit)
 }
 
 // nibbles returns the first two nibbles of slot's key in alice's storage trie.
@@ -264,7 +290,7 @@ func TestRootCollapsesOntoAnExtensionChild(t *testing.T) {
 	pre := tr.Hash()
 	nodes := proofNodes(t, tr, true, slotKey(alice, x))
 
-	ws, err := newWitnessState(nodes, nil, pre)
+	ws, err := newWitnessState(nodes, nil, pre, 0)
 	require.NoError(t, err)
 	writeSlot(t, ws, x, 5)
 	set, err := ws.root()
@@ -311,7 +337,7 @@ func TestRootMatchesTheWitness(t *testing.T) {
 			nodes = kept
 		}
 
-		ws, err := newWitnessState(nodes, nil, pre)
+		ws, err := newWitnessState(nodes, nil, pre, 0)
 		require.NoError(t, err)
 		var writes []func(*witnessState) error
 		const prefixes = 6
@@ -369,7 +395,7 @@ func TestRootMatchesTheWitness(t *testing.T) {
 				writes = append(writes, write)
 			}
 			got, gotErr := ws.root()
-			fresh, err := newWitnessState(nodes, nil, pre)
+			fresh, err := newWitnessState(nodes, nil, pre, 0)
 			require.NoError(t, err)
 			for _, write := range writes {
 				require.NoError(t, write(fresh))
@@ -410,7 +436,7 @@ func TestApplyInsertsBeforeDeleting(t *testing.T) {
 	tr := stateTrie([]common.Address{alice}, map[common.Address][]common.Hash{alice: {b, d}})
 	nodes := proofNodes(t, tr, true, slotKey(alice, b), slotKey(alice, c))
 	for range 50 {
-		ws, err := newWitnessState(nodes, nil, tr.Hash())
+		ws, err := newWitnessState(nodes, nil, tr.Hash(), 0)
 		require.NoError(t, err)
 		writeSlot(t, ws, b, 0)
 		writeSlot(t, ws, c, 7)

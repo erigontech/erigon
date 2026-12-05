@@ -60,8 +60,9 @@ type observation struct {
 // replayer executes window blocks statelessly under the configured chain
 // rules, which the composer cannot override.
 type replayer struct {
-	config *chain.Config
-	engine rules.Engine
+	config   *chain.Config
+	engine   rules.Engine
+	maxNodes int
 }
 
 // check executes w, claimed as the child of parent, whose state root is
@@ -97,9 +98,9 @@ func (r *replayer) check(w *provepb.BlockWitness, parent, parentRoot common.Hash
 	)
 	if len(txs) == 0 || slices.ContainsFunc(txs, isSystemCall) {
 		c.plan = checkpoints(txs)
-		res, c.sealed, err = stateless.Siblings(r.config, r.engine, block, wit, c.plan)
+		res, c.sealed, err = stateless.Siblings(r.config, r.engine, block, wit, c.plan, stateless.WithNodeLimit(r.maxNodes))
 	} else {
-		res, err = stateless.Verify(r.config, r.engine, block, wit)
+		res, err = stateless.Verify(r.config, r.engine, block, wit, stateless.WithNodeLimit(r.maxNodes))
 	}
 	if err != nil {
 		return nil, refuse(codes.FailedPrecondition, "block %d: %w", block.NumberU64(), err)

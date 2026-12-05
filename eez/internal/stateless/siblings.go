@@ -42,8 +42,9 @@ var errFinalization = errors.New("finalization changes the state")
 // leave. Their roots come from block's one execution, as executing each
 // prefix would leave them where finalization changes no state; a block whose
 // finalization does is refused.
-func Siblings(config *chain.Config, engine rules.Engine, block *types.Block, w *Witness, prefixes []int) (*Result, []common.Hash, error) {
-	res, err := Verify(config, engine, block, w, WithPrefixRoots(append(slices.Clone(prefixes), len(block.Transactions()))))
+func Siblings(config *chain.Config, engine rules.Engine, block *types.Block, w *Witness, prefixes []int, opts ...Option) (*Result, []common.Hash, error) {
+	opts = append(slices.Clip(opts), WithPrefixRoots(append(slices.Clone(prefixes), len(block.Transactions()))))
+	res, err := Verify(config, engine, block, w, opts...)
 	if err != nil {
 		return nil, nil, err
 	}

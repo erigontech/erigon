@@ -42,6 +42,8 @@ import (
 
 // Limits bound one session (proof-signer SPEC §3.1, §4.1).
 type Limits struct {
+	// WitnessItems also bounds the trie nodes a block's witness decodes into,
+	// which can repeat a node at little cost.
 	Blocks, Bytes, WitnessItems uint64
 	// Idle bounds each wait for the client, to send a frame or to take a
 	// reply. Request bounds each block's validation and each finalization:
@@ -151,7 +153,7 @@ func New(ctx context.Context, cfg Config) (*Service, error) {
 	}
 	return &Service{
 		profile:  profile{rollupID: section.RollupID, proofSystem: cfg.ProofSystem, vkey: cfg.VKey, chainID: cfg.Chain.ChainID.Uint64()},
-		replayer: replayer{config: cfg.Chain, engine: engine},
+		replayer: replayer{config: cfg.Chain, engine: engine, maxNodes: int(min(cfg.Limits.WitnessItems, math.MaxInt))},
 		l1:       provenance{l1: cfg.L1, registry: section.Registry},
 		signer:   sg,
 		limits:   cfg.Limits,
