@@ -682,9 +682,12 @@ func pendingActivationHead(t *testing.T, head *state.CachingBeaconState) {
 // The duties endpoint and the pool endpoint both derive the committee count of the target epoch, so an
 // attestation the pool publishes joins the subnet the duties report for its slot.
 func TestAttesterDutiesAndPoolGossipUseTargetCommittee(t *testing.T) {
-	for _, electra := range []bool{false, true} {
-		name := map[bool]string{false: "v1", true: "v2"}[electra]
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		electra bool
+	}{{"v1", false}, {"v2", true}} {
+		electra := tc.electra
+		t.Run(tc.name, func(t *testing.T) {
 			f := newAttesterDutiesFixtureWithHead(t, clparams.ElectraVersion, func(head *state.CachingBeaconState) {
 				pendingActivationHead(t, head)
 				if !electra {
@@ -703,18 +706,9 @@ func TestAttesterDutiesAndPoolGossipUseTargetCommittee(t *testing.T) {
 			headCount := f.head.CommitteeCount(targetEpoch)
 			require.NotEqual(t, headCount, targetCount)
 
-			var (
-				attestationSlot uint64
-				committee       []uint32
-			)
-			for slot := targetSlot + 1; slot < targetSlot+cfg.SlotsPerEpoch && committee == nil; slot++ {
-				if slot%cfg.SlotsPerEpoch == 0 {
-					continue
-				}
-				committee, err = expectedState.GetBeaconCommitee(slot, 0)
-				require.NoError(t, err)
-				attestationSlot = slot
-			}
+			attestationSlot := targetSlot + 1
+			committee, err := expectedState.GetBeaconCommitee(attestationSlot, 0)
+			require.NoError(t, err)
 			require.NotEmpty(t, committee)
 			validatorIndex := uint64(committee[0])
 
@@ -753,14 +747,12 @@ func TestAttesterDutiesAndPoolGossipUseTargetCommittee(t *testing.T) {
 				requestBody []byte
 				requestPath = "/eth/v2/beacon/pool/attestations"
 			)
-			if !electra {
-				data.CommitteeIndex = duty.CommitteeIndex
-			}
 			if electra {
 				attestation := &solid.SingleAttestation{CommitteeIndex: duty.CommitteeIndex, AttesterIndex: validatorIndex, Data: data}
 				copy(attestation.Signature[:], signature)
 				requestBody, err = json.Marshal([]*solid.SingleAttestation{attestation})
 			} else {
+				data.CommitteeIndex = duty.CommitteeIndex
 				attestation := &solid.Attestation{
 					AggregationBits: solid.BitlistFromBytes(committeeBitlist(int(duty.CommitteeLength), int(duty.ValidatorCommitteeIndex)), int(cfg.MaxValidatorsPerCommittee)),
 					Data:            data,

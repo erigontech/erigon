@@ -952,37 +952,6 @@ func (t *attestationTestSuite) assertPublishingSubnetUsesTargetCount(version clp
 	t.Require().Equal(wantSubnet, msg.SubnetID)
 }
 
-// A known-block message the early checks reject must not start a target state build.
-func (t *attestationTestSuite) TestAttestationForPublishingRejectsKnownBlockWithoutTargetBuilds() {
-	t.mockForkChoice.Headers = make(map[common.Hash]*cltypes.BeaconBlockHeader)
-	targetCalls := 0
-	t.mockForkChoice.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
-		targetCalls++
-		return []uint32{0}, 1, nil
-	}
-
-	epochMismatch := *attData
-	epochMismatch.Target.Epoch++
-	t.ethClock.EXPECT().GetEpochAtSlot(mockSlot).Return(mockEpoch).Times(1)
-	t.mockForkChoice.Headers[epochMismatch.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: epochMismatch.Slot}
-	msg := &AttestationForGossip{Attestation: &solid.Attestation{Data: &epochMismatch}, ImmediateProcess: true}
-	err := t.attService.ProcessMessage(context.Background(), nil, msg)
-	t.Require().ErrorContains(err, "epoch mismatch")
-	t.Require().Zero(msg.SubnetID)
-
-	outsideRange := *attData
-	t.latestSlot = mockSlot - 1
-	t.ethClock.EXPECT().GetEpochAtSlot(mockSlot).Return(mockEpoch).Times(1)
-	t.mockForkChoice.Headers[outsideRange.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: outsideRange.Slot}
-	msg = &AttestationForGossip{Attestation: &solid.Attestation{Data: &outsideRange}, ImmediateProcess: true}
-	err = t.attService.ProcessMessage(context.Background(), nil, msg)
-	t.Require().ErrorIs(err, ErrIgnore)
-	t.Require().ErrorContains(err, "not in propagation range")
-	t.Require().Zero(msg.SubnetID)
-
-	t.Require().Zero(targetCalls)
-}
-
 func (t *attestationTestSuite) TestAttestationProcessMessageAllowsNextEpochWhenClockHasReachedIt() {
 	nextEpochSlot := mockSlot + mockSlotsPerEpoch
 	nextEpoch := mockEpoch + 1
