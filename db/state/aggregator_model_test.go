@@ -25,7 +25,6 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
-	"os"
 	"path/filepath"
 	"slices"
 	"sync/atomic"
@@ -36,6 +35,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -184,7 +184,7 @@ func (r *aggModelRun) begin() {
 	if r.tx != nil {
 		return
 	}
-	tx, err := r.db.BeginTemporalRw(r.ctx)
+	tx, err := r.db.BeginTemporalRw(r.ctx) //nolint:gocritic // the tx stays open on r until commit or a restart
 	r.noErr(err)
 	sd, err := execctx.NewSharedDomains(r.ctx, tx, log.New(), execctx.WithoutSharedBranchCache())
 	if err != nil {
@@ -279,7 +279,8 @@ func (r *aggModelRun) unwindTo(in *opInput) {
 	i := int(in.next()) % len(r.blocks)
 	txNum := r.blocks[i].fromTxNum
 	var diffs [kv.DomainLen][]kv.DomainEntryDiff
-	for _, b := range slices.Backward(r.blocks[i:]) {
+	for j := len(r.blocks) - 1; j >= i; j-- {
+		b := &r.blocks[j]
 		for d := range diffs {
 			if diffs[d] == nil {
 				diffs[d] = b.diffs[d]
@@ -301,9 +302,9 @@ func (r *aggModelRun) unwindTo(in *opInput) {
 // finalize moves final to the start of a later committed block: its changesets go.
 func (r *aggModelRun) finalize(in *opInput) {
 	var starts []uint64
-	for _, b := range r.committed.blocks {
-		if b.fromTxNum > r.final {
-			starts = append(starts, b.fromTxNum)
+	for j := range r.committed.blocks {
+		if from := r.committed.blocks[j].fromTxNum; from > r.final {
+			starts = append(starts, from)
 		}
 	}
 	if r.committed.model.head > r.final {
@@ -401,11 +402,11 @@ func (r *aggModelRun) refillReceipts() {
 	tables := r.db.Debug().DomainTables(kv.ReceiptDomain)
 	r.db.Close()
 	r.cancel()
-	for _, dir := range []string{r.dirs.SnapDomain, r.dirs.SnapHistory, r.dirs.SnapIdx, r.dirs.SnapAccessors} {
-		files, err := filepath.Glob(filepath.Join(dir, "*-receipt.*"))
+	for _, d := range []string{r.dirs.SnapDomain, r.dirs.SnapHistory, r.dirs.SnapIdx, r.dirs.SnapAccessors} {
+		files, err := filepath.Glob(filepath.Join(d, "*-receipt.*"))
 		r.noErr(err)
 		for _, f := range files {
-			r.noErr(os.Remove(f))
+			r.noErr(dir.RemoveFile(f))
 		}
 	}
 	db := r.openDB()
