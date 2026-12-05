@@ -1826,6 +1826,13 @@ func TestOeTracerDepthLabel(t *testing.T) {
 	}
 }
 
+func TestOeTracerHooksOpcodesOnlyForVmTrace(t *testing.T) {
+	hooks := (&OeTracer{r: &TraceCallResult{}}).Tracer().Hooks
+	require.False(t, hooks.HasOpcodeHook() || hooks.HasFaultHook())
+	hooks = (&OeTracer{r: &TraceCallResult{VmTrace: &VmTrace{}}}).Tracer().Hooks
+	require.True(t, hooks.HasOpcodeHook() && hooks.HasFaultHook())
+}
+
 // vmTraceSteps summarizes a vmTrace as one line per operation, with the operations of a sub indented below it
 // and an empty sub shown as "sub{}".
 func vmTraceSteps(trace *VmTrace) []string {
