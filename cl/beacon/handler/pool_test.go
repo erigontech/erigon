@@ -784,7 +784,6 @@ func TestPoolV1AttestationsPublishesOnMessageEpochForkDigest(t *testing.T) {
 	require.NoError(t, err)
 	clock.EXPECT().ComputeForkDigest(messageEpoch).Return(messageDigest, nil).Times(1)
 	syncedData.EXPECT().Syncing().Return(false).Times(1)
-	syncedData.EXPECT().CommitteeCount(messageEpoch).Return(uint64(1)).Times(1)
 
 	requestBody, err := json.Marshal([]*solid.Attestation{{
 		AggregationBits: solid.BitlistFromBytes([]byte{1}, int(cfg.MaxValidatorsPerCommittee)),
@@ -795,17 +794,18 @@ func TestPoolV1AttestationsPublishesOnMessageEpochForkDigest(t *testing.T) {
 	}})
 	require.NoError(t, err)
 
-	service.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(ctx context.Context, subnetID *uint64, msg *services.AttestationForGossip) error {
+	service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).DoAndReturn(
+		func(_ context.Context, _ *uint64, msg *services.AttestationForGossip) error {
 			require.NotNil(t, msg.TopicForkDigest)
 			require.Equal(t, messageDigest, *msg.TopicForkDigest)
+			msg.SubnetID = 7
 			return nil
 		},
 	).Times(1)
 	gossipManager.EXPECT().PublishToForkDigest(
 		gomock.Any(),
 		messageDigest,
-		gomock.Any(),
+		clgossip.TopicNameBeaconAttestation(7),
 		gomock.Any(),
 	).Return(nil).Times(1)
 	handler := &ApiHandler{
@@ -847,7 +847,6 @@ func TestPoolV2AttestationsPublishesOnMessageEpochForkDigest(t *testing.T) {
 	require.NoError(t, err)
 	clock.EXPECT().ComputeForkDigest(messageEpoch).Return(messageDigest, nil).Times(1)
 	syncedData.EXPECT().Syncing().Return(false).Times(1)
-	syncedData.EXPECT().CommitteeCount(messageEpoch).Return(uint64(1)).Times(1)
 
 	requestBody, err := json.Marshal([]*solid.SingleAttestation{{
 		Data: &solid.AttestationData{
@@ -857,10 +856,11 @@ func TestPoolV2AttestationsPublishesOnMessageEpochForkDigest(t *testing.T) {
 	}})
 	require.NoError(t, err)
 
-	service.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(ctx context.Context, subnetID *uint64, msg *services.AttestationForGossip) error {
+	service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).DoAndReturn(
+		func(_ context.Context, _ *uint64, msg *services.AttestationForGossip) error {
 			require.NotNil(t, msg.TopicForkDigest)
 			require.Equal(t, messageDigest, *msg.TopicForkDigest)
+			msg.SubnetID = 7
 			return nil
 		},
 	).Times(1)
@@ -868,7 +868,7 @@ func TestPoolV2AttestationsPublishesOnMessageEpochForkDigest(t *testing.T) {
 	gossipManager.EXPECT().PublishToForkDigest(
 		gomock.Any(),
 		messageDigest,
-		gomock.Any(),
+		clgossip.TopicNameBeaconAttestation(7),
 		gomock.Any(),
 	).Return(publishErr).Times(1)
 	handler := &ApiHandler{
@@ -1981,16 +1981,20 @@ func TestPoolAttestationsWaitForUnseenBlock(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			attestationService := services_mock.NewMockAttestationService(ctrl)
 			gomock.InOrder(
-				attestationService.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				attestationService.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).DoAndReturn(
 					func(context.Context, *uint64, *services.AttestationForGossip) error {
 						time.AfterFunc(100*time.Millisecond, func() { store.arrived.Store(true) })
 						return blockNotSeen
 					}),
-				attestationService.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil),
+				attestationService.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).DoAndReturn(
+					func(_ context.Context, _ *uint64, msg *services.AttestationForGossip) error {
+						msg.SubnetID = 4
+						return nil
+					}),
 			)
 			handler.attestationService = attestationService
 			mockGossip := gossip_mock.NewMockGossip(ctrl)
-			mockGossip.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(1)
+			mockGossip.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), clgossip.TopicNameBeaconAttestation(4), gomock.Any()).Return(nil).Times(1)
 			handler.gossipManager = mockGossip
 
 			recorder := servePoolAttestations(t, handler, tt)
