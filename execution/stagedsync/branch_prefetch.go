@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"hash/maphash"
+	"math/bits"
 	"sync"
 	"sync/atomic"
 
@@ -163,7 +164,9 @@ func (p *branchPrefetcher) put(key, data []byte, step kv.Step, refs *pathLeafRef
 	s.records[string(key)] = r
 	p.bytes.Add(r.size(string(key)))
 	s.mu.Unlock()
-	refs.add(key, data)
+	if n := refs.add(key, data); n > 0 {
+		p.bytes.Add(int64(32 * n)) // charged now, so the cap counts hashes that set publishes later
+	}
 	return data
 }
 
@@ -173,19 +176,19 @@ type pathLeafRefs struct {
 	batch   v3.LeafRefBatch
 	keys    []byte
 	keyEnds []int
-	data    [][]byte
 	refs    []*commitment.LeafRefs
 }
 
-func (b *pathLeafRefs) add(key, data []byte) {
+// add queues the record's long leaves and returns how many hashes it queued.
+func (b *pathLeafRefs) add(key, data []byte) int {
 	refs, _ := b.batch.Add(key, data)
 	if refs == nil {
-		return
+		return 0
 	}
 	b.keys = append(b.keys, key...)
 	b.keyEnds = append(b.keyEnds, len(b.keys))
-	b.data = append(b.data, data)
 	b.refs = append(b.refs, refs)
+	return bits.OnesCount16(refs.Mask)
 }
 
 func (b *pathLeafRefs) set(p *branchPrefetcher) {
@@ -196,16 +199,14 @@ func (b *pathLeafRefs) set(p *branchPrefetcher) {
 		start = end
 		s := p.shard(key)
 		s.mu.Lock()
-		if r, ok := s.records[string(key)]; ok && len(r.data) > 0 && &r.data[0] == &b.data[i][0] {
+		if r, ok := s.records[string(key)]; ok { // the first record of a key stays: this worker stored it
 			r.refs = b.refs[i]
 			s.records[string(key)] = r
-			p.bytes.Add(int64(32 * len(r.refs.Refs)))
 		}
 		s.mu.Unlock()
 	}
-	clear(b.data)
 	clear(b.refs)
-	b.keys, b.keyEnds, b.data, b.refs = b.keys[:0], b.keyEnds[:0], b.data[:0], b.refs[:0]
+	b.keys, b.keyEnds, b.refs = b.keys[:0], b.keyEnds[:0], b.refs[:0]
 }
 
 func (p *branchPrefetcher) run(ctx context.Context, db kv.TemporalRoDB) {

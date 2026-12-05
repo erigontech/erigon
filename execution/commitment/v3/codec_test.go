@@ -957,35 +957,36 @@ func TestComputeLeafRefsPreservesMaskAndFoldedRefs(t *testing.T) {
 	}
 }
 
-// One batch over all fixtures, with a record that fails in the middle, gives the same refs as ComputeLeafRefs,
-// twice over the same batch.
+// Two batches over the two halves of the fixtures, the first with a record that fails in the middle, give the same
+// refs as ComputeLeafRefs, and the second Hash leaves the refs of the first one as they were.
 func TestLeafRefBatchMatchesComputeLeafRefs(t *testing.T) {
 	bad := newNode(PlaneAccount, 3)
 	bad.addLeaf(2, 5, 0)
 	bad.addLeaf(11, 9, 0xff)
 	badKey, badData := AccountNodeKey(bad.path, nil), encodeRecord(bad, 1, nil)
 	fixtures := leafRefFixtures(t)
+	got := make([]*commitment.LeafRefs, len(fixtures))
 	var b LeafRefBatch
-	for range 2 {
-		got := make([]*commitment.LeafRefs, len(fixtures))
-		for i, f := range fixtures {
+	half := len(fixtures) / 2
+	for _, r := range [][2]int{{0, half}, {half, len(fixtures)}} {
+		for i := r[0]; i < r[1]; i++ {
 			var err error
-			got[i], err = b.Add(f.key, f.data)
-			require.NoError(t, err, "key %x", f.key)
-			if i == len(fixtures)/2 {
+			got[i], err = b.Add(fixtures[i].key, fixtures[i].data)
+			require.NoError(t, err, "key %x", fixtures[i].key)
+			if i == half/2 {
 				refs, err := b.Add(badKey, badData)
 				require.Nil(t, refs)
 				require.ErrorIs(t, err, errAccountLeafFlags)
 			}
 		}
 		b.Hash()
-		for i, f := range fixtures {
-			if len(f.hashes) == 0 {
-				require.Nil(t, got[i], "key %x", f.key)
-				continue
-			}
-			require.Equal(t, &commitment.LeafRefs{Mask: f.mask, Refs: f.hashes}, got[i], "key %x", f.key)
+	}
+	for i, f := range fixtures {
+		if len(f.hashes) == 0 {
+			require.Nil(t, got[i], "key %x", f.key)
+			continue
 		}
+		require.Equal(t, &commitment.LeafRefs{Mask: f.mask, Refs: f.hashes}, got[i], "key %x", f.key)
 	}
 }
 

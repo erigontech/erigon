@@ -40,47 +40,29 @@ func (c *meteredContext) LeafRefs(key, data []byte) *commitment.LeafRefs {
 }
 
 func ComputeLeafRefs(key, data []byte) (*commitment.LeafRefs, error) {
-	if len(key) < 2 || len(data) == 0 {
-		return nil, nil
-	}
-	plane, depth := key[0], int(key[len(key)-1])
-	if depth == 0 || depth > 63 || plane != PlaneAccount && plane != PlaneStorage || Validate(data, depth) != nil {
-		return nil, nil
-	}
-	record := Record{data: data, depth: depth}
-	l := record.layout()
-	if l.leaf == 0 {
-		return nil, nil
-	}
 	var path [64]byte
-	n := node{path: path[:depth], record: record, layout: l, plane: plane, childMask: l.child, leafMask: l.leaf, hashMask: l.child &^ l.leaf}
+	n, ok := leafRefNode(key, data, &path)
+	if !ok {
+		return nil, nil
+	}
 	var small [2 * leafRefScratch]byte
-	var msgs [16][]byte
-	enc, count := small[:0], 0
-	if bits.OnesCount16(l.leaf) > 2 {
+	enc := small[:0]
+	if bits.OnesCount16(n.leafMask) > 2 {
 		var encodings [16 * leafRefScratch]byte
 		enc = encodings[:0]
 	}
-	var mask uint16
-	for m := l.leaf; m != 0; m &= m - 1 {
-		nib := bits.TrailingZeros16(m)
-		start := len(enc)
-		var err error
-		if enc, err = appendLeafEncoding(&n, nib, false, enc); err != nil {
-			return nil, err
-		}
-		if len(enc)-start < 32 {
-			continue
-		}
-		mask |= uint16(1) << nib
-		msgs[count] = enc[start:]
-		count++
+	var endsBuf [16]int
+	enc, ends, mask, err := appendLongLeaves(&n, enc, endsBuf[:0])
+	if err != nil || mask == 0 {
+		return nil, err
 	}
-	if mask == 0 {
-		return nil, nil
+	var msgs [16][]byte // filled here: a store through a parameter moves enc's arrays to the heap
+	start := 0
+	for i, end := range ends {
+		msgs[i], start = enc[start:end], end
 	}
-	refs := &commitment.LeafRefs{Mask: mask, Refs: make([][32]byte, count)}
-	keccak.SumMany256(msgs[:count], refs.Refs)
+	refs := &commitment.LeafRefs{Mask: mask, Refs: make([][32]byte, len(ends))}
+	keccak.SumMany256(msgs[:len(ends)], refs.Refs)
 	return refs, nil
 }
 

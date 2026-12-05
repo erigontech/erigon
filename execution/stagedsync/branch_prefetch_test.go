@@ -267,27 +267,87 @@ func TestBranchPrefetcherKeepsTheFirstRecordOfAKey(t *testing.T) {
 	require.Equal(t, size, p.bytes.Load())
 }
 
-func TestBranchPrefetcherSetsLeafRefsAfterThePath(t *testing.T) {
+// storageLeafRecord is a depth-1 storage record with two long leaves of value v.
+func storageLeafRecord(v byte) []byte {
 	suffix := v3.PackPath(bytes.Repeat([]byte{1}, 62), nil)
-	value := bytes.Repeat([]byte{7}, 32)
-	data := commitmenttest.Record(&commitmenttest.RecordSpec{ChildMask: 0x000a, LeafMask: 0x000a,
+	value := bytes.Repeat([]byte{v}, 32)
+	return commitmenttest.Record(&commitmenttest.RecordSpec{ChildMask: 0x000a, LeafMask: 0x000a,
 		Leaves: [16]commitmenttest.Leaf{1: {Suffix: suffix, Value: value}, 3: {Suffix: suffix, Value: value}}})
-	key := v3.StorageNodeKey([32]byte{1}, []byte{5}, nil)
-	want, err := v3.ComputeLeafRefs(key, data)
-	require.NoError(t, err)
-	require.Len(t, want.Refs, 2)
+}
 
+func TestBranchPrefetcherSetsLeafRefsAfterThePath(t *testing.T) {
+	keys := [][]byte{v3.StorageNodeKey([32]byte{1}, []byte{5}, nil), v3.StorageNodeKey([32]byte{1}, []byte{6}, nil)}
+	records := [][]byte{storageLeafRecord(7), storageLeafRecord(9)}
 	p := newPrefetchRecords()
 	var refs pathLeafRefs
-	stored := p.put(key, data, 0, &refs)
-	require.Nil(t, p.leafRefs(key, stored), "refs are set once the path is walked")
-	p.put(key, data, 0, &refs)
-	require.Len(t, refs.refs, 1, "a record another put stored first is not hashed again")
+	stored := make([][]byte, 2)
+	for i := range keys {
+		stored[i] = p.put(keys[i], records[i], 0, &refs)
+		require.Nil(t, p.leafRefs(keys[i], stored[i]), "refs are set once the path is walked")
+	}
+	require.Equal(t, int64(len(keys[0])+len(records[0])+64)*2, p.bytes.Load(), "the queued hashes are charged at once")
+	p.put(keys[0], records[0], 0, &refs)
+	require.Len(t, refs.refs, 2, "a record another put stored first is not hashed again")
 	size := p.bytes.Load()
 	refs.set(p)
-	require.Equal(t, want, p.leafRefs(key, stored))
-	require.Equal(t, size+64, p.bytes.Load())
+	for i := range keys {
+		want, err := v3.ComputeLeafRefs(keys[i], records[i])
+		require.NoError(t, err)
+		require.Len(t, want.Refs, 2)
+		require.Equal(t, want, p.leafRefs(keys[i], stored[i]), "key %x", keys[i])
+	}
+	require.Equal(t, size, p.bytes.Load())
 	require.Empty(t, refs.refs)
+}
+
+func TestBranchPrefetcherCapCountsQueuedLeafRefs(t *testing.T) {
+	key, data := v3.StorageNodeKey([32]byte{1}, []byte{5}, nil), storageLeafRecord(7)
+	p := newPrefetchRecords()
+	var refs pathLeafRefs
+	p.bytes.Store(branchPrefetchMaxBytes - int64(len(key)+len(data)) - 1)
+	p.put(key, data, 0, &refs)
+	other := v3.StorageNodeKey([32]byte{2}, []byte{5}, nil)
+	p.put(other, data, 0, &refs)
+	_, _, ok := p.get(other)
+	require.False(t, ok, "the first record's two queued hashes take the cache over its cap")
+}
+
+// walkChunk sets the refs of each path before it walks the next one, and each record gets its own refs.
+func TestBranchPrefetcherSetsLeafRefsPerPath(t *testing.T) {
+	p := newPrefetchRecords()
+	p.work = make(chan prefetchItem, 1)
+	root := commitmenttest.Record(&commitmenttest.RecordSpec{ChildMask: 0x000a}) // hash children at nibbles 1 and 3
+	var keys []string
+	stored := map[string][]byte{}
+	var refs pathLeafRefs
+	read := func(key []byte) []byte {
+		if data, _, ok := p.get(key); ok {
+			return data
+		}
+		data := root
+		if key[len(key)-1] != 0 {
+			if len(keys) == 1 {
+				require.NotNil(t, p.leafRefs([]byte(keys[0]), stored[keys[0]]), "the first path's refs are set before the second path starts")
+			}
+			data = storageLeafRecord(byte(7 + 2*len(keys)))
+			keys = append(keys, string(key))
+		}
+		data = p.put(key, data, 0, &refs)
+		stored[string(key)] = data
+		return data
+	}
+	p.work <- prefetchItem{account: common.Hash{1}, slot: common.Hash{0x30}, storage: true}
+	p.walkChunk(prefetchItem{account: common.Hash{1}, slot: common.Hash{0x10}, storage: true}, read, &refs)
+	require.Len(t, keys, 2)
+	var got []*commitment.LeafRefs
+	for _, k := range keys {
+		want, err := v3.ComputeLeafRefs([]byte(k), stored[k])
+		require.NoError(t, err)
+		require.Len(t, want.Refs, 2)
+		got = append(got, p.leafRefs([]byte(k), stored[k]))
+		require.Equal(t, want, got[len(got)-1], "key %x", k)
+	}
+	require.NotEqual(t, got[0].Refs, got[1].Refs)
 }
 
 func TestBranchPrefetcherReusesTheQueueOfAClosedOne(t *testing.T) {
