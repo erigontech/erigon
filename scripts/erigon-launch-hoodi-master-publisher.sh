@@ -60,6 +60,11 @@ if [[ -n "${SOAK_COMMITMENT_V3:-}" ]]; then
   PIN_ARGS+=(--experimental.commitment-v3="$SOAK_COMMITMENT_V3")
 fi
 
+# Set SOAK_NO_PUBLIC_TRACKERS to run the swarm on its own trackers alone.
+if [[ -n "${SOAK_NO_PUBLIC_TRACKERS:-}" ]]; then
+  PIN_ARGS+=(--torrent.trackers.public.disable)
+fi
+
 # The swarm roots at the shared development identity, whose signing key is
 # published, so this node can grant itself authority under it and consumers
 # pinning "dev" accept it. The devp2p key is erigon's own <datadir>/nodekey:

@@ -94,6 +94,14 @@ if [[ -n "${SOAK_COMMITMENT_V3:-}" ]]; then
   EXTRA_ARGS+=(--experimental.commitment-v3="$SOAK_COMMITMENT_V3")
 fi
 
+# Set SOAK_NO_PUBLIC_TRACKERS to run the swarm on its own trackers alone, so a
+# round answers whether discovery still completes without the public ones.
+# Every node in the swarm must agree, or the ones that kept them hide the
+# answer.
+if [[ -n "${SOAK_NO_PUBLIC_TRACKERS:-}" ]]; then
+  EXTRA_ARGS+=(--torrent.trackers.public.disable)
+fi
+
 exec "$BIN" \
   --datadir="$DATADIR" \
   --chain=hoodi --prune.mode=minimal \

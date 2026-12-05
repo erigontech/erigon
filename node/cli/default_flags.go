@@ -172,6 +172,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.TorrentDownloadSlotsFlag, // Deprecated (v3.0) - kept for backward compatibility, no effect
 	&utils.TorrentStaticPeersFlag,
 	&utils.TorrentDisableTrackers,
+	&utils.TorrentNoPublicTrackers,
 	&utils.TorrentUploadRateFlag,
 	&utils.TorrentDownloadRateFlag,
 	&utils.TorrentWebseedDownloadRateFlag,

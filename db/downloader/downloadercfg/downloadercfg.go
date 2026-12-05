@@ -125,6 +125,11 @@ type Cfg struct {
 	// downloader that must not disclose what it holds can see it.
 	SwarmAuth bool
 
+	// NoPublicTrackers withholds the built-in public tracker list without
+	// disabling trackers outright, so a test fleet announces only to the
+	// trackers its own peers serve.
+	NoPublicTrackers bool
+
 	LogPrefix string
 }
 
@@ -231,7 +236,10 @@ type NewCfgOpts struct {
 	DisableTCP      g.Option[bool]
 	// SwarmAuth closes the swarm: peers reach this node only over an
 	// authenticated QUIC socket, and only with a grant from a trust root.
-	SwarmAuth                g.Option[bool]
+	SwarmAuth g.Option[bool]
+	// NoPublicTrackers withholds the built-in public tracker list. Unlike
+	// DisableTrackers it leaves the swarm's own trackers in use.
+	NoPublicTrackers         g.Option[bool]
 	Verify                   bool
 	UploadRateLimit          g.Option[rate.Limit]
 	DownloadRateLimit        g.Option[rate.Limit]
@@ -359,6 +367,7 @@ func New(
 		VerifyTorrentData: opts.Verify,
 		LogPrefix:         "[Downloader] ",
 		SwarmAuth:         opts.SwarmAuth.UnwrapOr(false),
+		NoPublicTrackers:  opts.NoPublicTrackers.UnwrapOr(false),
 	}
 
 	cfg.WebSeedUrls = make([]string, 0, len(webseeds))
