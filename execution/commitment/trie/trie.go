@@ -951,10 +951,6 @@ func stateNode(n Node, depth, end int, storage bool) (Node, error) {
 			n.Children[i] = c
 		}
 		return n, nil
-	case *HashNode:
-		if depth >= end {
-			return nil, misplaced(n, depth, end)
-		}
 	}
 	return n, nil
 }
