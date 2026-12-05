@@ -28,6 +28,9 @@ import (
 	"github.com/erigontech/erigon/p2p/enr"
 )
 
+// permitAll stands in where the test is about the URL, not the grant.
+func permitAll(enode.ID) bool { return true }
+
 func trackerNode(t *testing.T, ip net.IP, entries ...enr.Entry) *enode.Node {
 	t.Helper()
 	key, err := crypto.GenerateKey()
@@ -52,7 +55,7 @@ func TestDiscoveredTrackers_AnnounceURL(t *testing.T) {
 	nodes := []*enode.Node{
 		trackerNode(t, net.IPv4(203, 0, 113, 7), enr.Tracker(42070)),
 	}
-	assert.Equal(t, []string{"udp://203.0.113.7:42070/announce"}, DiscoveredTrackers(nodes))
+	assert.Equal(t, []string{"udp://203.0.113.7:42070/announce"}, DiscoveredTrackers(nodes, permitAll))
 }
 
 // An IPv6 host must be bracketed or the port parses as part of the address.
@@ -60,7 +63,7 @@ func TestDiscoveredTrackers_BracketsIPv6(t *testing.T) {
 	nodes := []*enode.Node{
 		trackerNode(t, net.ParseIP("2001:db8::1"), enr.Tracker(42070)),
 	}
-	assert.Equal(t, []string{"udp://[2001:db8::1]:42070/announce"}, DiscoveredTrackers(nodes))
+	assert.Equal(t, []string{"udp://[2001:db8::1]:42070/announce"}, DiscoveredTrackers(nodes, permitAll))
 }
 
 // Most peers run no tracker, so the common case is no entry at all.
@@ -69,13 +72,13 @@ func TestDiscoveredTrackers_SkipsNodesWithoutTheEntry(t *testing.T) {
 		trackerNode(t, net.IPv4(203, 0, 113, 7)),
 		trackerNode(t, net.IPv4(203, 0, 113, 8), enr.Tracker(42070)),
 	}
-	assert.Equal(t, []string{"udp://203.0.113.8:42070/announce"}, DiscoveredTrackers(nodes))
+	assert.Equal(t, []string{"udp://203.0.113.8:42070/announce"}, DiscoveredTrackers(nodes, permitAll))
 }
 
 // A zero port is an entry that says nothing, not a tracker on port 0.
 func TestDiscoveredTrackers_SkipsZeroPort(t *testing.T) {
 	nodes := []*enode.Node{trackerNode(t, net.IPv4(203, 0, 113, 7), enr.Tracker(0))}
-	assert.Empty(t, DiscoveredTrackers(nodes))
+	assert.Empty(t, DiscoveredTrackers(nodes, permitAll))
 }
 
 // Two nodes behind one address would otherwise announce the same tracker twice
@@ -85,7 +88,7 @@ func TestDiscoveredTrackers_Deduplicates(t *testing.T) {
 		trackerNode(t, net.IPv4(203, 0, 113, 7), enr.Tracker(42070)),
 		trackerNode(t, net.IPv4(203, 0, 113, 7), enr.Tracker(42070)),
 	}
-	assert.Len(t, DiscoveredTrackers(nodes), 1)
+	assert.Len(t, DiscoveredTrackers(nodes, permitAll), 1)
 }
 
 // A tracker learned from a record is only useful once the torrents actually
@@ -96,7 +99,7 @@ func TestPublishDiscoveredTrackers_AnnouncesToWhatItFound(t *testing.T) {
 		trackerNode(t, net.IPv4(203, 0, 113, 8)),
 	}
 	var got [][][]string
-	n := publishDiscoveredTrackers(nodes, func(announce [][]string) { got = append(got, announce) })
+	n := publishDiscoveredTrackers(nodes, permitAll, func(announce [][]string) { got = append(got, announce) })
 
 	assert.Equal(t, 1, n)
 	require.Len(t, got, 1)
@@ -107,8 +110,28 @@ func TestPublishDiscoveredTrackers_AnnouncesToWhatItFound(t *testing.T) {
 func TestPublishDiscoveredTrackers_SilentWhenNoneAdvertise(t *testing.T) {
 	nodes := []*enode.Node{trackerNode(t, net.IPv4(203, 0, 113, 8))}
 	called := false
-	n := publishDiscoveredTrackers(nodes, func([][]string) { called = true })
+	n := publishDiscoveredTrackers(nodes, permitAll, func([][]string) { called = true })
 
 	assert.Zero(t, n)
 	assert.False(t, called)
+}
+
+// Announcing to a tracker tells whoever runs it every info-hash this node
+// holds, so a node may only be used as one if a trust root said it may.
+func TestDiscoveredTrackers_SkipsANodeWithoutAGrant(t *testing.T) {
+	granted := trackerNode(t, net.IPv4(203, 0, 113, 7), enr.Tracker(42070))
+	ungranted := trackerNode(t, net.IPv4(203, 0, 113, 8), enr.Tracker(42071))
+
+	permit := func(id enode.ID) bool { return id == granted.ID() }
+
+	assert.Equal(t,
+		[]string{"udp://203.0.113.7:42070/announce"},
+		DiscoveredTrackers([]*enode.Node{granted, ungranted}, permit))
+}
+
+// A nil predicate permits nothing: a caller that has no trust context must
+// not be the reason an ungranted tracker is used.
+func TestDiscoveredTrackers_NoPredicatePermitsNothing(t *testing.T) {
+	nodes := []*enode.Node{trackerNode(t, net.IPv4(203, 0, 113, 7), enr.Tracker(42070))}
+	assert.Empty(t, DiscoveredTrackers(nodes, nil))
 }

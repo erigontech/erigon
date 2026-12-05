@@ -50,6 +50,7 @@ import (
 	"github.com/erigontech/erigon/node/components/snapshotauth/ucan"
 	"github.com/erigontech/erigon/node/components/storage/flow"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
+	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/enr"
 )
 
@@ -259,6 +260,20 @@ func (p *Provider) SetTrust(cfg *TrustConfig) error {
 		p.trustState = nil
 	}
 	return nil
+}
+
+// TrackerPermit answers whether a peer may be used as one of the swarm's
+// trackers, for the downloader to consult before it announces. Without a
+// trust gate nothing is permitted: announcing names every info-hash this node
+// holds, and an ungated node cannot tell who is asking.
+func (p *Provider) TrackerPermit(id enode.ID) bool {
+	p.mu.Lock()
+	state := p.trustState
+	p.mu.Unlock()
+	if state == nil {
+		return false
+	}
+	return state.mayTrack(id.String(), time.Now())
 }
 
 // BindBus wires the component to the framework event bus. After this
@@ -852,7 +867,17 @@ func (p *Provider) gateOnBundle(
 	if votes {
 		identity = []byte(accepted.Voter)
 	}
-	state.markVerified(peerID, chainExpiry(accepted.Chain), identity)
+	// Admission says the peer is worth downloading from; it does not say the
+	// peer is worth telling what we hold. The tracker command is its own
+	// grant, so it is asked for separately and a refusal is not a rejection.
+	mayTrack := false
+	if cfg.TrackCommand != "" {
+		if _, trackErr := snapshotauth.AcceptBundle(bundle.Delegations, cfg.Verifier.RootDIDs(),
+			audience, cfg.TrackCommand, now, resolve, cfg.Revocations); trackErr == nil {
+			mayTrack = true
+		}
+	}
+	state.markVerified(peerID, chainExpiry(accepted.Chain), identity, mayTrack)
 	logger.Debug("[manifest_exchange] trust gate: peer trusted",
 		"peer", peerID, "root", accepted.Root, "voter", accepted.Voter)
 	return identity, nil

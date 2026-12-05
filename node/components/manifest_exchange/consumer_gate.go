@@ -78,6 +78,7 @@ func TrustConfigFor(chain, spec, identityLogDir, ratchetPath, documentDir string
 		Fetcher:         fetcher,
 		RequiredCommand: snapshotauth.CommandAdvertise,
 		ServeCommand:    snapshotauth.CommandActivateSnapshot,
+		TrackCommand:    snapshotauth.CommandActivateTrack,
 		CutBlock:        cutBlock,
 		Ratchet:         ratchet,
 	}, nil

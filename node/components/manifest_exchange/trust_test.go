@@ -957,3 +957,28 @@ func TestTrustGate_RefusesABundleTheCIDDoesNotName(t *testing.T) {
 	require.Equal(t, 0, te.receivedCount(),
 		"a bundle the manifest's CID does not name must be refused")
 }
+
+// A peer admitted for snapshots is not thereby a tracker: telling it what we
+// hold is a separate grant, so the verdict carries the two answers apart.
+func TestMayTrackIsSeparateFromAdmission(t *testing.T) {
+	s := newTrustState()
+	now := time.Now()
+
+	s.markVerified("admitted-only", now.Add(time.Hour), []byte("did:scid:x"), false)
+	s.markVerified("may-track", now.Add(time.Hour), []byte("did:scid:y"), true)
+
+	_, trusted := s.trusted("admitted-only", now)
+	require.True(t, trusted, "admission is unaffected by the tracker grant")
+	require.False(t, s.mayTrack("admitted-only", now))
+	require.True(t, s.mayTrack("may-track", now))
+
+	require.False(t, s.mayTrack("never-seen", now), "an unknown peer confers nothing")
+}
+
+// A lapsed verdict confers no tracker, or a grant would outlive its chain.
+func TestMayTrackExpiresWithTheVerdict(t *testing.T) {
+	s := newTrustState()
+	now := time.Now()
+	s.markVerified("peer", now.Add(-time.Second), []byte("did:scid:y"), true)
+	require.False(t, s.mayTrack("peer", now))
+}

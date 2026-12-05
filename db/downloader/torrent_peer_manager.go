@@ -39,6 +39,10 @@ type TorrentPeerManager struct {
 
 	// selfIP is this node's externally-advertised IP, set from outside sync's goroutine.
 	selfIP atomic.Pointer[net.IP]
+
+	// trackerPermit resolves the predicate deciding which discovered nodes
+	// may serve as trackers. Nil, or a nil result, permits none.
+	trackerPermit func() TrackerPermit
 }
 
 const (
@@ -144,6 +148,26 @@ func (m *TorrentPeerManager) Run(ctx context.Context) {
 // The torrent client dials a peer once per torrent and keeps no memory of failures across torrents, so an
 // endpoint that does not answer (NAT, firewall) would cost thousands of dials, each waiting for its timeout.
 // Each endpoint is checked with one dial first; an unreachable one is checked again later.
+// syncTrackers hands the swarm's own trackers to every torrent.
+//
+// Trackers go on completed torrents too, unlike peers: a peer is a dial
+// target and re-dialling one that has everything is wasted, but a tracker is
+// how someone else finds what we have finished.
+func (m *TorrentPeerManager) syncTrackers(nodes []*enode.Node) {
+	if m.trackerPermit == nil || m.client == nil {
+		return
+	}
+	permit := m.trackerPermit()
+	n := publishDiscoveredTrackers(nodes, permit, func(announce [][]string) {
+		for _, t := range m.client.Torrents() {
+			t.AddTrackers(announce)
+		}
+	})
+	if n > 0 {
+		m.logger.Debug("[bt-peers] announcing to the swarm's trackers", "count", n)
+	}
+}
+
 func (m *TorrentPeerManager) sync(ctx context.Context) {
 	ns := m.nodeSourceFn()
 	if ns == nil {
@@ -152,6 +176,7 @@ func (m *TorrentPeerManager) sync(ctx context.Context) {
 
 	nodes := ns.AllNodes() // may resolve each peer over the network, so the clock is read after it
 	now := m.now()
+	m.syncTrackers(nodes)
 	currentPeers := make(map[enode.ID]struct{})
 	var due []enode.ID
 

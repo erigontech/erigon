@@ -19,7 +19,6 @@ package harness
 import (
 	"context"
 	"crypto/ecdsa"
-	g "github.com/anacrolix/generics"
 	"net"
 	"os"
 	"path/filepath"
@@ -28,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	g "github.com/anacrolix/generics"
 	anatorrent "github.com/anacrolix/torrent"
 	"github.com/stretchr/testify/require"
 

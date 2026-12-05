@@ -1066,6 +1066,11 @@ func New(
 
 			mx := &manifestexchange.Provider{}
 			backend.manifestExchange = mx
+			// Who may be one of our trackers is the gate's answer, not the
+			// node's own claim: announcing names every info-hash we hold.
+			if dl := backend.components.Downloader.Downloader; dl != nil {
+				dl.SetTrackerPermit(mx.TrackerPermit)
+			}
 			if config.Snapshot.SwarmAuth && chainConfig.Parent != "" {
 				forkPublic = downloader.NewPublicSet(chainConfig.ParentManifestHash)
 				mx.SetParentFilesPublic(forkPublic.Add)

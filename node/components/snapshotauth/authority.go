@@ -41,6 +41,12 @@ const (
 	// to the transport and being believed about canonicity are separate
 	// questions, and a private fork grants the first far more widely.
 	CommandSwarmJoin = "/swarm/join"
+
+	// Running a tracker for the swarm is a capability, not something a node
+	// can claim for itself: announcing to one names every info-hash the
+	// announcer holds, so a self-asserted tracker is a disclosure channel
+	// anybody can open.
+	CommandActivateTrack = "/activate/track"
 )
 
 // MintSelfAuthority mints the credential a node with no operator behind it

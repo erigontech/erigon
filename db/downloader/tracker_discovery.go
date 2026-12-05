@@ -24,15 +24,30 @@ import (
 	"github.com/erigontech/erigon/p2p/enr"
 )
 
+// TrackerPermit reports whether a node may be used as one of the swarm's
+// trackers. Announcing names every info-hash this node holds to whoever runs
+// the tracker, so the answer comes from a grant traceable to a trust root,
+// never from the node's own record.
+type TrackerPermit func(enode.ID) bool
+
 // DiscoveredTrackers returns the announce URLs of the nodes advertising a
 // tracker, so the swarm's trackers are learned from the records we already
 // have rather than configured.
-func DiscoveredTrackers(nodes []*enode.Node) []string {
+//
+// A nil permit admits nothing: a caller with no trust context must not be the
+// reason an ungranted tracker is used.
+func DiscoveredTrackers(nodes []*enode.Node, permit TrackerPermit) []string {
+	if permit == nil {
+		return nil
+	}
 	seen := make(map[string]struct{}, len(nodes))
 	urls := make([]string, 0, len(nodes))
 	for _, node := range nodes {
 		var port enr.Tracker
 		if err := node.Record().Load(&port); err != nil || port == 0 {
+			continue
+		}
+		if !permit(node.ID()) {
 			continue
 		}
 		ip := node.IP()
@@ -55,8 +70,8 @@ func DiscoveredTrackers(nodes []*enode.Node) []string {
 // Unlike peers, trackers go on completed torrents too: a peer is a dial
 // target, and re-dialling one that has everything is wasted, but a tracker is
 // how someone else finds what we have finished.
-func publishDiscoveredTrackers(nodes []*enode.Node, addTo func(announce [][]string)) int {
-	urls := DiscoveredTrackers(nodes)
+func publishDiscoveredTrackers(nodes []*enode.Node, permit TrackerPermit, addTo func(announce [][]string)) int {
+	urls := DiscoveredTrackers(nodes, permit)
 	if len(urls) == 0 {
 		return 0
 	}

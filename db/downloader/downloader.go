@@ -266,6 +266,10 @@ type Downloader struct {
 	// most once per Downloader lifetime; nil by default.
 	onManifestDiscoveryComplete func()
 
+	// trackerPermit answers whether a discovered node may be used as one of
+	// the swarm's trackers. Nil permits none.
+	trackerPermit TrackerPermit
+
 	// nodeSourceFn lazily resolves the P2P node source for chain.toml discovery.
 	// Returns nil if P2P is not yet available. Called each discovery iteration.
 	nodeSourceFn func() NodeSource
@@ -1211,6 +1215,21 @@ func (d *Downloader) SetNodeSourceFn(fn func() NodeSource) {
 	d.nodeSourceFn = fn
 }
 
+// SetTrackerPermit supplies the answer to "may this node be one of our
+// trackers", which only the trust layer can give. Until it is set nothing is
+// permitted, so a node without a gate announces to no discovered tracker.
+func (d *Downloader) SetTrackerPermit(permit TrackerPermit) {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	d.trackerPermit = permit
+}
+
+func (d *Downloader) trackerPermitFn() TrackerPermit {
+	d.lock.RLock()
+	defer d.lock.RUnlock()
+	return d.trackerPermit
+}
+
 // EnableP2PManifest enables P2P manifest mode. When enabled, the snapshot stage
 // will wait for the first chain.toml discovery before building download requests.
 func (d *Downloader) EnableP2PManifest() {
@@ -1245,6 +1264,7 @@ func (d *Downloader) StartTorrentPeerManager(ctx context.Context) {
 	}
 
 	pm := NewTorrentPeerManager(d.torrentClient, fn, d.logger)
+	pm.trackerPermit = d.trackerPermitFn
 	d.peerManager.Store(pm)
 	d.wg.Go(func() {
 		pm.Run(ctx)
@@ -3161,7 +3181,7 @@ func (d *Downloader) delayedGotInfoHandler(t *torrent.Torrent, name string) {
 // Downloader.lock.
 func (d *Downloader) afterAdd(t *torrent.Torrent) {
 	// Should be disabled by no download rate or the disable trackers flag.
-	t.AddTrackers(Trackers)
+	t.AddTrackers(publicTrackersFor(d.cfg))
 	t.AllowDataUpload()
 }
 
