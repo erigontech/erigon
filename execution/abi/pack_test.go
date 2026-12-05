@@ -21,6 +21,7 @@ package abi
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -47,7 +48,6 @@ func TestPack(t *testing.T) {
 			}
 			var packed []byte
 			packed, err = inAbi.Pack("method", test.unpacked)
-
 			if err != nil {
 				t.Fatalf("test %d (%v) failed: %v", i, test.def, err)
 			}
@@ -77,7 +77,7 @@ func TestMethodPack(t *testing.T) {
 		t.Errorf("expected %x got %x", sig, packed)
 	}
 
-	var addrA, addrB = common.Address{1}, common.Address{2}
+	addrA, addrB := common.Address{1}, common.Address{2}
 	sig = abi.Methods["sliceAddress"].ID
 	sig = append(sig, common.LeftPadBytes([]byte{32}, 32)...)
 	sig = append(sig, common.LeftPadBytes([]byte{2}, 32)...)
@@ -92,7 +92,7 @@ func TestMethodPack(t *testing.T) {
 		t.Errorf("expected %x got %x", sig, packed)
 	}
 
-	var addrC, addrD = common.Address{3}, common.Address{4}
+	addrC, addrD := common.Address{3}, common.Address{4}
 	sig = abi.Methods["sliceMultiAddress"].ID
 	sig = append(sig, common.LeftPadBytes([]byte{64}, 32)...)
 	sig = append(sig, common.LeftPadBytes([]byte{160}, 32)...)
@@ -175,6 +175,44 @@ func TestMethodPack(t *testing.T) {
 	}
 	if !bytes.Equal(packed, sig) {
 		t.Errorf("expected %x got %x", sig, packed)
+	}
+
+	// a *big.Int that does not fit in the parameter type must not be packed:
+	// it would be wrapped into a different number without an error
+	pow2 := func(e uint) *big.Int { return new(big.Int).Lsh(big.NewInt(1), e) }
+	rangeCases := []struct {
+		typ string
+		val *big.Int
+		ok  bool
+	}{
+		{"uint256", big.NewInt(-1), false},
+		{"uint256", pow2(256), false},
+		{"uint256", MaxUint256, true},
+		{"uint128", pow2(128), false},
+		{"uint128", new(big.Int).Sub(pow2(128), big.NewInt(1)), true},
+		{"uint24", pow2(24), false},
+		{"int256", pow2(256), false},
+		{"int256", new(big.Int).Neg(pow2(256)), false},
+		{"int256", pow2(255), false},
+		{"int256", MaxInt256, true},
+		{"int256", new(big.Int).Neg(pow2(255)), true},
+		{"int24", pow2(23), false},
+		{"int24", new(big.Int).Neg(new(big.Int).Add(pow2(23), big.NewInt(1))), false},
+		{"int24", new(big.Int).Sub(pow2(23), big.NewInt(1)), true},
+		{"int24", new(big.Int).Neg(pow2(23)), true},
+	}
+	for _, tc := range rangeCases {
+		ty, err := NewType(tc.typ, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = Arguments{{Type: ty}}.Pack(tc.val)
+		if tc.ok && err != nil {
+			t.Errorf("%s %v: unexpected error %v", tc.typ, tc.val, err)
+		}
+		if !tc.ok && !errors.Is(err, errOutOfRange) {
+			t.Errorf("%s %v: expected %v, got %v", tc.typ, tc.val, errOutOfRange, err)
+		}
 	}
 }
 

@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/execution/p2p/p2pcfg"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/p2p/protocols/eth"
@@ -45,9 +46,9 @@ type BackwardBlockDownloader struct {
 	logger        log.Logger
 	fetcher       Fetcher
 	balFetcher    BALFetcher
-	peerPenalizer *PeerPenalizer
 	peerTracker   *PeerTracker
 	tmpDir        string
+	blockDownload p2pcfg.BlockDownload
 }
 
 type BackwardBlockDownloaderOption func(*BackwardBlockDownloader)
@@ -58,10 +59,15 @@ func WithBALFetcher(balFetcher BALFetcher) BackwardBlockDownloaderOption {
 	}
 }
 
+func WithBlockDownloadConfig(blockDownload p2pcfg.BlockDownload) BackwardBlockDownloaderOption {
+	return func(bbd *BackwardBlockDownloader) {
+		bbd.blockDownload = blockDownload
+	}
+}
+
 func NewBackwardBlockDownloader(
 	logger log.Logger,
 	fetcher Fetcher,
-	peerPenalizer *PeerPenalizer,
 	peerTracker *PeerTracker,
 	tmpDir string,
 	opts ...BackwardBlockDownloaderOption,
@@ -69,13 +75,14 @@ func NewBackwardBlockDownloader(
 	bbd := &BackwardBlockDownloader{
 		logger:        logger,
 		fetcher:       fetcher,
-		peerPenalizer: peerPenalizer,
 		peerTracker:   peerTracker,
 		tmpDir:        tmpDir,
+		blockDownload: p2pcfg.DefaultBlockDownload,
 	}
 	for _, opt := range opts {
 		opt(bbd)
 	}
+	bbd.blockDownload = bbd.blockDownload.WithDefaults()
 	return bbd
 }
 
@@ -121,7 +128,7 @@ func (bbd *BackwardBlockDownloader) fetchBlocksBackwardsByHash(
 ) error {
 	bbd.logger.Debug("[backward-block-downloader] fetching blocks backwards by hash", "hash", hash)
 	// 1. Get all peers
-	config := applyBbdOptions(opts...)
+	config := applyBbdOptions(bbd.blockDownload, opts...)
 	peers, err := bbd.loadPeers(config)
 	if err != nil {
 		return err
@@ -136,7 +143,7 @@ func (bbd *BackwardBlockDownloader) fetchBlocksBackwardsByHash(
 	}
 
 	// 3. Download the header chain backwards in an etl collector until we connect it to a known local header.
-	//    Note we fetch headers in batches of min(config.blocksBatchSize,1024) from 1 peer and send every following
+	//    Note we fetch headers in batches of min(config.BlocksBatchSize,1024) from 1 peer and send every following
 	//    request to the next available peer (in rotating fashion) to distribute the requests across all peers.
 	bbd.logger.Info(
 		"[backward-block-downloader] downloading header chain backward from initial header",
@@ -151,7 +158,7 @@ func (bbd *BackwardBlockDownloader) fetchBlocksBackwardsByHash(
 		return err
 	}
 
-	// 4. Start forward downloading the bodies in batches of config.blocksBatchSize from the next in-turn peer.
+	// 4. Start forward downloading the bodies in batches of config.BlocksBatchSize from the next in-turn peer.
 	//    Upon every complete batch we construct the blocks and feed them to the result feed.
 	bbd.logger.Info(
 		"[backward-block-downloader] starting forward downloading of blocks",
@@ -186,8 +193,8 @@ func (bbd *BackwardBlockDownloader) downloadInitialHeader(
 	peersHeadersResponses := make([][]*types.Header, len(peers.all))
 	eg := errgroup.Group{}
 	fetcherOpts := []FetcherOption{
-		WithResponseTimeout(config.initialHeaderFetchTimeout),
-		WithMaxRetries(config.initialHeaderFetchRetries),
+		WithResponseTimeout(config.InitialHeaderFetchTimeout),
+		WithMaxRetries(config.InitialHeaderFetchRetries),
 	}
 	for _, peer := range peers.all {
 		eg.Go(func() error {
@@ -257,14 +264,30 @@ func (bbd *BackwardBlockDownloader) downloadHeaderChainBackwards(
 	}
 
 	fetcherOpts := []FetcherOption{
-		WithResponseTimeout(config.headerChainBatchFetchTimeout),
-		WithMaxRetries(config.headerChainBatchFetchRetries),
+		WithResponseTimeout(config.HeaderChainBatchFetchTimeout),
+		WithMaxRetries(config.HeaderChainBatchFetchRetries),
 	}
 	logProgressTicker := time.NewTicker(30 * time.Second)
 	defer logProgressTicker.Stop()
 	chainLen := uint64(1)
+	var peersRefreshedAt uint64
+	rangeOpts := []FetcherOption{
+		WithResponseTimeout(config.HeaderChainBatchFetchTimeout),
+		WithMaxRetries(0),
+		WithoutFailureTracking(),
+	}
+	fetchCtx, cancelFetches := context.WithCancel(ctx)
+	defer cancelFetches()
+	inFlight := make(map[uint64]chan headerBatchResult)
+	rangeFailed := make(map[PeerId]bool)
+	var window int
+	initialNum := initialHeader.Number.Uint64()
+	var nextRangeTop uint64
+	if initialNum > 0 {
+		nextRangeTop = initialNum - 1
+	}
 	lastHeader := initialHeader
-	maxHeadersBatchLen := min(config.blocksBatchSize, eth.MaxHeadersServe)
+	maxHeadersBatchLen := min(config.BlocksBatchSize, eth.MaxHeadersServe)
 	var connectionPoint *types.Header
 	// the initial header may be the connection point
 	h, err := headerReader.HeaderByHash(ctx, initialHeader.Hash())
@@ -302,16 +325,6 @@ func (bbd *BackwardBlockDownloader) downloadHeaderChainBackwards(
 			break
 		}
 
-		peerId, err := peers.nextAvailablePeer()
-		if err != nil {
-			return nil, fmt.Errorf(
-				"no peers available before reaching connection point num=%d, hash=%s: %w",
-				parentNum,
-				parentHash,
-				err,
-			)
-		}
-
 		select {
 		case <-logProgressTicker.C:
 			progressLogArgs := []any{
@@ -331,23 +344,90 @@ func (bbd *BackwardBlockDownloader) downloadHeaderChainBackwards(
 			}
 		}
 
-		peerIndex := peers.peerIdToIndex[peerId]
-		resp, err := bbd.fetcher.FetchHeadersBackwards(ctx, parentHash, amount, &peerId, fetcherOpts...)
-		if err != nil {
-			bbd.logger.Debug(
-				"[backward-block-downloader] could not fetch headers batch from peer",
-				"num", parentNum,
-				"hash", parentHash,
-				"amount", amount,
-				"peerId", peerId.String(),
-				"err", err,
-			)
-			peers.exhaustedPeers[peerIndex] = true
-			continue
+		if nextRangeTop > parentNum {
+			nextRangeTop = parentNum
+		}
+		for len(inFlight) < window && nextRangeTop > 0 && initialNum-nextRangeTop <= config.chainLengthLimit {
+			rangePeer, ok := peers.nextAvailablePeerNotIn(rangeFailed)
+			if !ok {
+				break
+			}
+			top := nextRangeTop
+			n := min(top, maxHeadersBatchLen)
+			launchedAt := peersRefreshedAt
+			result := make(chan headerBatchResult, 1)
+			inFlight[top] = result
+			nextRangeTop -= n
+			go func() {
+				rangeCtx, cancel := context.WithTimeout(fetchCtx, config.HeaderChainBatchFetchTimeout)
+				defer cancel()
+				resp, err := bbd.fetcher.FetchHeaders(rangeCtx, top-n+1, top+1, &rangePeer, rangeOpts...)
+				result <- headerBatchResult{headers: resp.Data, peerId: rangePeer, err: err, peersRefreshedAt: launchedAt}
+			}()
 		}
 
+		var headers []*types.Header
+		if result, ok := inFlight[parentNum]; ok {
+			delete(inFlight, parentNum)
+			var res headerBatchResult
+			select {
+			case res = <-result:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if res.err == nil && len(res.headers) > 0 && res.headers[len(res.headers)-1].Hash() == parentHash {
+				headers = res.headers
+			} else {
+				bbd.logger.Debug(
+					"[backward-block-downloader] headers range by number does not link to the walk",
+					"num", parentNum,
+					"hash", parentHash,
+					"peerId", res.peerId.String(),
+					"err", res.err,
+				)
+				if res.peersRefreshedAt == peersRefreshedAt {
+					rangeFailed[res.peerId] = true
+				}
+			}
+		}
+		if headers == nil {
+			peerId, err := peers.nextAvailablePeer()
+			if err != nil && config.peerId == nil && chainLen > peersRefreshedAt {
+				if connected := bbd.peerTracker.ListPeers(); len(connected) > 0 {
+					peersRefreshedAt = chainLen
+					peers = newPeersContext(connected)
+					clear(rangeFailed)
+					peerId, err = peers.nextAvailablePeer()
+				}
+			}
+			if err != nil {
+				return nil, fmt.Errorf(
+					"no peers available before reaching connection point num=%d, hash=%s: %w",
+					parentNum,
+					parentHash,
+					err,
+				)
+			}
+
+			peerIndex := peers.peerIdToIndex[peerId]
+			resp, err := bbd.fetcher.FetchHeadersBackwards(ctx, parentHash, amount, &peerId, fetcherOpts...)
+			if err != nil {
+				bbd.logger.Debug(
+					"[backward-block-downloader] could not fetch headers batch from peer",
+					"num", parentNum,
+					"hash", parentHash,
+					"amount", amount,
+					"peerId", peerId.String(),
+					"err", err,
+				)
+				peers.exhaustedPeers[peerIndex] = true
+				continue
+			}
+			headers = resp.Data
+		}
+		window = min(max(2*window, 1), config.MaxParallelHeaderDownloads)
+
 		// collect the headers batch into the etl and check for a connecting point
-		headers := resp.Data
 		for _, header := range slices.Backward(headers) {
 			headerNum := header.Number.Uint64()
 			if headerNum == 0 {
@@ -388,7 +468,7 @@ func (bbd *BackwardBlockDownloader) downloadBlocks(
 ) error {
 	logProgressTicker := time.NewTicker(30 * time.Second)
 	defer logProgressTicker.Stop()
-	headers := make([]*types.Header, 0, config.blocksBatchSize)
+	headers := make([]*types.Header, 0, min(config.BlocksBatchSize, eth.MaxHeadersServe))
 	headerCollectorLoadFunc := func(k, v []byte, table etl.CurrentTableReader, next etl.LoadNextFunc) error {
 		var header types.Header
 		err := rlp.DecodeBytes(v, &header)
@@ -396,7 +476,7 @@ func (bbd *BackwardBlockDownloader) downloadBlocks(
 			return err
 		}
 		headers = append(headers, &header)
-		if uint64(len(headers)) < config.blocksBatchSize {
+		if uint64(len(headers)) < config.BlocksBatchSize {
 			return nil // keep accumulating headers
 		}
 		// we've accumulated enough headers in the batch - time to fetch them from peers and send to the result feed
@@ -437,12 +517,15 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 	if config.peerId == nil {
 		current := bbd.peerTracker.ListPeersMayHaveBlockNum(headers[len(headers)-1].Number.Uint64())
 		if len(current) == 0 {
+			current = bbd.peerTracker.ListPeers()
+		}
+		if len(current) == 0 {
 			return errors.New("no peers available")
 		}
 		peers = newPeersContext(current)
 	}
 	// split the headers into batches
-	neededPeers := min(len(headers), config.maxParallelBodyDownloads)
+	neededPeers := min(len(headers), config.MaxParallelBodyDownloads)
 	availablePeers, err := peers.nextAvailablePeers(neededPeers)
 	if err != nil {
 		return err
@@ -474,10 +557,6 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 	}
 
 	// download from available peers until all batches are downloaded
-	fetcherOpts := []FetcherOption{
-		WithResponseTimeout(config.bodiesBatchFetchTimeout),
-		WithMaxRetries(config.bodiesBatchFetchRetries),
-	}
 	type batchAssignment struct {
 		peerId     PeerId
 		batchIndex int
@@ -487,6 +566,8 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 	balBatches := make([]map[common.Hash]*types.BlockAccessListSidecar, len(availablePeers))
 	pendingBatches := true
 	attempts := 1
+	var maxRetries uint64
+	lastResort := false
 	for pendingBatches {
 		// assign remaining batches to available peers
 		var peerIndex int
@@ -526,10 +607,10 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 					balReqs        []BALRequest
 				)
 				balPrimary := peerId
-				var batchEg errgroup.Group
+				batchEg, batchCtx := errgroup.WithContext(ctx)
 				batchEg.Go(func() error {
 					var err error
-					bodiesResponse, err = bbd.fetcher.FetchBodies(ctx, headerBatch, &peerId, fetcherOpts...)
+					bodiesResponse, err = bbd.fetcher.FetchBodies(batchCtx, headerBatch, &peerId, WithResponseTimeout(config.BodiesBatchFetchTimeout), WithMaxRetries(maxRetries))
 					return err
 				})
 				if bbd.balFetcher != nil {
@@ -544,7 +625,7 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 						balPeers = append(balPeers, peerId)
 					}
 					batchEg.Go(func() error {
-						balsResponse = bbd.balFetcher.Fetch(ctx, balReqs, &balPrimary, balPeers, config.balsBatchFetchTimeout, config.balsRequestTimeout)
+						balsResponse = bbd.balFetcher.Fetch(batchCtx, balReqs, &balPrimary, balPeers, config.BALsBatchFetchTimeout, config.BALsRequestTimeout)
 						return nil
 					})
 				}
@@ -562,57 +643,30 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 					return nil
 				}
 
-				bodies := bodiesResponse.Data
-				bodyBatch := make([]*types.Body, 0, len(headerBatch))
-				for i, header := range headerBatch {
-					body := bodies[i]
-					err := body.MatchesHeader(header)
-					if err != nil {
+				if bbd.balFetcher != nil {
+					if want := len(balReqs); len(balsResponse) < want {
 						bbd.logger.Debug(
-							"[backward-block-downloader] body does not match header, penalizing peer",
-							"num", header.Number.Uint64(),
-							"hash", header.Hash(),
-							"peerId", peerId.String(),
-							"err", err,
-						)
-						err = bbd.peerPenalizer.Penalize(ctx, &peerId)
-						if err != nil {
-							bbd.logger.Debug(
-								"[backward-block-downloader] could not penalize peer",
-								"peerId", peerId.String(),
-								"err", err,
-							)
-						}
-						break
-					}
-					bodyBatch = append(bodyBatch, body)
-				}
-				if len(bodyBatch) == len(headerBatch) {
-					if bbd.balFetcher != nil {
-						if want := len(balReqs); len(balsResponse) < want {
-							bbd.logger.Debug(
-								"[backward-block-downloader] BALs download miss for batch",
-								"fromNum", headerBatch[0].Number.Uint64(),
-								"toNum", headerBatch[len(headerBatch)-1].Number.Uint64(),
-								"got", len(balsResponse),
-								"want", want,
-								"bodyPeerId", peerId.String(),
-								"balLeadPeerId", balPrimary.String(),
-							)
-						}
-					}
-					bodyBatches[batchIndex] = bodyBatch
-					if len(balsResponse) > 0 {
-						balBatches[batchIndex] = balsResponse
-						bbd.logger.Trace(
-							"[backward-block-downloader] fetched BALs for batch",
+							"[backward-block-downloader] BALs download miss for batch",
 							"fromNum", headerBatch[0].Number.Uint64(),
-							"fromHash", headerBatch[0].Hash(),
 							"toNum", headerBatch[len(headerBatch)-1].Number.Uint64(),
-							"toHash", headerBatch[len(headerBatch)-1].Hash(),
 							"got", len(balsResponse),
+							"want", want,
+							"bodyPeerId", peerId.String(),
+							"balLeadPeerId", balPrimary.String(),
 						)
 					}
+				}
+				bodyBatches[batchIndex] = bodiesResponse.Data
+				if len(balsResponse) > 0 {
+					balBatches[batchIndex] = balsResponse
+					bbd.logger.Trace(
+						"[backward-block-downloader] fetched BALs for batch",
+						"fromNum", headerBatch[0].Number.Uint64(),
+						"fromHash", headerBatch[0].Hash(),
+						"toNum", headerBatch[len(headerBatch)-1].Number.Uint64(),
+						"toHash", headerBatch[len(headerBatch)-1].Hash(),
+						"got", len(balsResponse),
+					)
 				}
 				return nil
 			})
@@ -622,10 +676,14 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 			panic(err) // workers do not return errs
 		}
 		// mark peers as exhausted for those that had unsuccessful fetches
-		var incompleteBatches int
 		for _, assignment := range batchAssignments {
 			if bodyBatches[assignment.batchIndex] == nil {
 				peers.exhaustedPeers[peers.peerIdToIndex[assignment.peerId]] = true
+			}
+		}
+		var incompleteBatches int
+		for batchIndex := range headerBatches {
+			if bodyBatches[batchIndex] == nil {
 				incompleteBatches++
 			}
 		}
@@ -633,6 +691,17 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 			attempts++
 			// recalculate the available peers as some have become exhausted
 			availablePeers, err = peers.nextAvailablePeers(incompleteBatches)
+			if err != nil && !lastResort {
+				lastResort = true
+				clear(peers.exhaustedPeers)
+				if config.peerId == nil {
+					if connected := bbd.peerTracker.ListPeers(); len(connected) > 0 {
+						peers = newPeersContext(connected)
+					}
+				}
+				maxRetries = config.BodiesBatchFetchRetries
+				availablePeers, err = peers.nextAvailablePeers(incompleteBatches)
+			}
 			if err != nil {
 				return err
 			}
@@ -647,6 +716,9 @@ func (bbd *BackwardBlockDownloader) downloadBlocksForHeaders(
 		for i, body := range bodyBatch {
 			header := headerBatches[batchIndex][i]
 			bal := balMap[header.Hash()]
+			if bal != nil && bal.ValidateForBlock(header.GasLimit, len(body.Transactions)) != nil {
+				bal = nil
+			}
 			if bal == nil && header.HasBAL() && !header.HasNonEmptyBAL() {
 				bal = types.NewBlockAccessListSidecar(types.BlockAccessList{})
 			}
@@ -693,6 +765,13 @@ func newPeersContext(peers []*PeerId) peersContext {
 	}
 }
 
+type headerBatchResult struct {
+	headers          []*types.Header
+	peerId           PeerId
+	err              error
+	peersRefreshedAt uint64
+}
+
 type peersContext struct {
 	all              []*PeerId
 	peerIdToIndex    map[PeerId]int
@@ -713,6 +792,19 @@ func (pc *peersContext) nextAvailablePeer() (PeerId, error) {
 	peer := pc.peerIndexToId[pc.currentPeerIndex]
 	pc.incrementCurrentPeerIndex()
 	return peer, nil
+}
+
+func (pc *peersContext) nextAvailablePeerNotIn(skip map[PeerId]bool) (PeerId, bool) {
+	for range pc.all {
+		peer, err := pc.nextAvailablePeer()
+		if err != nil {
+			return PeerId{}, false
+		}
+		if !skip[peer] {
+			return peer, true
+		}
+	}
+	return PeerId{}, false
 }
 
 func (pc *peersContext) nextAvailablePeers(n int) ([]PeerId, error) {

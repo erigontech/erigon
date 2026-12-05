@@ -17,12 +17,13 @@
 package freezeblocks
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"slices"
 	"sort"
+	"sync"
 	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -31,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
@@ -38,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/recsplit"
+	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/snaptype"
@@ -81,6 +84,11 @@ func (r *RemoteBlockReader) MinimumBlockAvailable(ctx context.Context, tx kv.Tx)
 		return 0, err
 	}
 
+	// Older servers report 1 for an unpruned MDBX range even though genesis
+	// is retained.
+	if reply.BlockNum == 1 {
+		return 0, nil
+	}
 	return reply.BlockNum, nil
 }
 
@@ -158,17 +166,18 @@ func (r *RemoteBlockReader) FrozenBlocks() uint64 {
 	return value
 }
 
-// FrozenBlocksObserved reports the count and whether the backend ever answered. The
-// context-free signature leaves no way to honor cancellation, so a fetch is bounded by an
-// internal timeout and runs on a goroutine of its own: this getter is reached with a read
-// transaction open, so a caller that has a value to serve must not pay for the next one.
-// The count only grows, so a stale-low answer stays conservative for the availability gates.
+// FrozenBlocksObserved reports the count and whether it was successfully observed.
+// Stale observations are served while a refresh runs in the background; before
+// the first observation, it waits at most one fetch timeout. Failed attempts
+// back off for the cache TTL.
 func (r *RemoteBlockReader) FrozenBlocksObserved() (uint64, bool) {
 	value, observed, fresh := r.frozenBlocks.Load()
 	if fresh {
 		return value, observed
 	}
-	refreshed := r.frozenBlocks.Go(r.fetchFrozenBlocks)
+	refreshed := r.frozenBlocks.Go(func() (uint64, bool, error) {
+		return r.fetchFrozenBlocks(context.Background())
+	})
 	if observed {
 		return value, true
 	}
@@ -180,8 +189,35 @@ func (r *RemoteBlockReader) FrozenBlocksObserved() (uint64, bool) {
 	return value, observed
 }
 
-func (r *RemoteBlockReader) fetchFrozenBlocks() (uint64, bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), r.frozenBlocksTimeout)
+// The frozen range only grows, so a cached positive answer remains valid.
+func (r *RemoteBlockReader) IsFrozen(ctx context.Context, blockNum uint64) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	frozen, observed, _ := r.frozenBlocks.Load()
+	if observed && frozen > 0 && blockNum <= frozen {
+		return true, nil
+	}
+	// One caller's cancellation must not fail a shared refresh or start its
+	// failure backoff. The fetch retains its own timeout.
+	refresh := func() (uint64, bool, error) {
+		return r.fetchFrozenBlocks(context.WithoutCancel(ctx))
+	}
+	frozen, startedFetch, err := r.frozenBlocks.ProduceAsync(ctx, refresh)
+	if !startedFetch && err == nil && ctx.Err() == nil && (frozen == 0 || blockNum > frozen) {
+		// A shared fetch may have started before this request's database view.
+		// Its lower count cannot rule the block out. The next fetch starts after
+		// this request, so its result is fresh even if another caller starts it.
+		frozen, _, err = r.frozenBlocks.ProduceAsync(ctx, refresh)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return false, ctxErr
+	}
+	return frozen > 0 && blockNum <= frozen, err
+}
+
+func (r *RemoteBlockReader) fetchFrozenBlocks(ctx context.Context) (uint64, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, r.frozenBlocksTimeout)
 	defer cancel()
 	reply, err := r.client.FrozenBlocks(ctx, &emptypb.Empty{})
 	if err != nil {
@@ -279,7 +315,7 @@ func (r *RemoteBlockReader) TxnByIdxInBlock(ctx context.Context, tx kv.Getter, b
 	return b.Transactions[i], true, nil
 }
 
-func (r *RemoteBlockReader) TxnHashByIdxInBlock(ctx context.Context, tx kv.Getter, blockNum uint64, i int) (common.Hash, bool, error) {
+func (r *RemoteBlockReader) TxnHashByIdxInBlock(ctx context.Context, tx kv.Getter, blockNum, _ uint64, i int) (common.Hash, bool, error) {
 	txn, ok, err := r.TxnByIdxInBlock(ctx, tx, blockNum, i)
 	if err != nil || !ok {
 		return common.Hash{}, false, err
@@ -289,6 +325,12 @@ func (r *RemoteBlockReader) TxnHashByIdxInBlock(ctx context.Context, tx kv.Gette
 
 func (r *RemoteBlockReader) HasSenders(ctx context.Context, _ kv.Getter, hash common.Hash, blockHeight uint64) (bool, error) {
 	panic("HasSenders is low-level method, don't use it in RPCDaemon")
+}
+
+// BlockWithSendersAndTxnHashes is BlockWithSenders: the block comes from the backend as RLP, so
+// its txns are hashed on demand.
+func (r *RemoteBlockReader) BlockWithSendersAndTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.Block, []common.Address, error) {
+	return r.BlockWithSenders(ctx, tx, hash, blockHeight)
 }
 
 func (r *RemoteBlockReader) BlockWithSenders(ctx context.Context, _ kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, senders []common.Address, err error) {
@@ -331,15 +373,19 @@ func (r *RemoteBlockReader) Header(ctx context.Context, tx kv.Getter, hash commo
 	return block.Header(), nil
 }
 
-func (r *RemoteBlockReader) Body(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (body *types.Body, txCount uint32, err error) {
-	block, _, err := r.BlockWithSenders(ctx, tx, hash, blockHeight)
+func (r *RemoteBlockReader) Body(ctx context.Context, _ kv.Getter, hash common.Hash, blockHeight uint64) (*types.Body, uint32, error) {
+	reply, err := r.client.BlockBody(ctx, &remoteproto.BlockRequest{BlockHash: gointerfaces.ConvertHashToH256(hash), BlockHeight: blockHeight})
 	if err != nil {
 		return nil, 0, err
 	}
-	if block == nil {
+	if len(reply.BodyRlp) == 0 {
 		return nil, 0, nil
 	}
-	return block.Body(), uint32(len(block.Body().Transactions)), nil
+	body := new(types.Body)
+	if err := rlp.DecodeBytes(reply.BodyRlp, body); err != nil {
+		return nil, 0, err
+	}
+	return body, reply.TxCount, nil
 }
 
 func (r *RemoteBlockReader) IsCanonical(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (bool, error) {
@@ -351,6 +397,14 @@ func (r *RemoteBlockReader) IsCanonical(ctx context.Context, tx kv.Getter, hash 
 		return false, nil
 	}
 	return expected == hash, nil
+}
+
+func (r *RemoteBlockReader) BodyWithRawTransactions(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.RawBody, error) {
+	body, err := r.BodyWithTransactions(ctx, tx, hash, blockHeight)
+	if err != nil || body == nil {
+		return nil, err
+	}
+	return body.BinaryRawBody()
 }
 
 func (r *RemoteBlockReader) BodyWithTransactions(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (body *types.Body, err error) {
@@ -428,6 +482,7 @@ func (r *RemoteBlockReader) TxnumReader() rawdbv3.TxNumsReader {
 type BlockReader struct {
 	sn           *blocksnapshots.RoSnapshots
 	txNumsReader rawdbv3.TxNumsReader
+	txNumCache   *BlockTxNumLookupCache
 
 	// files are immutable: no reorgs, on updates - means no invalidation needed
 	headerByNumCache   *lru.Cache[uint64, *types.Header]
@@ -441,7 +496,7 @@ var (
 
 func NewBlockReader(snapshots dbservices.BlockSnapshots) *BlockReader {
 	sn, _ := snapshots.(*blocksnapshots.RoSnapshots)
-	br := &BlockReader{sn: sn}
+	br := &BlockReader{sn: sn, txNumCache: NewBlockTxNumLookupCache(20)}
 	br.headerByNumCache, _ = lru.New[uint64, *types.Header](headerByNumCacheSize)
 	br.canonicalHashCache, _ = lru.New[uint64, common.Hash](canonicalHashCacheSize)
 	br.txNumsReader = rawdbv3.TxNums.WithCustomReadTxNumFunc(TxBlockIndexFromBlockReader(br))
@@ -462,24 +517,37 @@ func (r *BlockReader) FrozenBlocks() uint64 { return r.sn.BlocksAvailable() }
 
 func (r *BlockReader) FrozenBlocksObserved() (uint64, bool) { return r.sn.BlocksAvailable(), true }
 
+func (r *BlockReader) IsFrozen(_ context.Context, blockNum uint64) (bool, error) {
+	frozen := r.sn.BlocksAvailable()
+	return frozen > 0 && blockNum <= frozen, nil
+}
+
 // FrozenBlocksInView is FrozenBlocks as seen by tx: a caller that then reads the block
 // must ask the same generation it reads from, not the live set that may be ahead of it.
 func (r *BlockReader) FrozenBlocksInView(tx kv.Getter) uint64 { return r.view(tx).BlocksAvailable() }
 
+// MinimumBlockAvailable returns a best-effort block-availability floor from tx's
+// pinned snapshots, falling back to MDBX when the snapshot set is incomplete.
+// If MDBX has no body after genesis, it keeps the bound from the available snapshot
+// types; this does not guarantee that a complete block exists at that height.
+// tx must carry a pinned block-files view, even for MDBX-only reads.
+// A nil tx or a tx without that view causes a panic.
 func (r *BlockReader) MinimumBlockAvailable(ctx context.Context, tx kv.Tx) (uint64, error) {
+	view := r.view(tx)
 	var snapshotMin uint64
-	if r.FrozenBlocks() > 0 {
-		// Frozen segments that leave no block complete are not an answer on their own: the
-		// database is what still holds one, where it holds anything at all.
-		segmentsMin, complete := r.sn.SegmentsMin()
-		if complete {
-			return segmentsMin, nil
+	if view.BlocksAvailable() > 0 {
+		complete := true
+		for _, snapType := range snaptype2.BlockSnapshotTypes {
+			segments := view.Segments(snapType)
+			if len(segments) == 0 {
+				complete = false
+				continue
+			}
+			snapshotMin = max(snapshotMin, segments[0].From())
 		}
-		snapshotMin = segmentsMin
-	}
-
-	if tx == nil {
-		return 0, errors.New("MinimumBlockAvailable: no snapshot or DB available")
+		if complete {
+			return snapshotMin, nil
+		}
 	}
 
 	dbMinBlock, found, err := r.findFirstCompleteBlock(tx)
@@ -493,9 +561,8 @@ func (r *BlockReader) MinimumBlockAvailable(ctx context.Context, tx kv.Tx) (uint
 	return dbMinBlock, nil
 }
 
-// findFirstCompleteBlock finds the first block (after genesis) where block body is
-// available, and whether there is one: a database holding nothing beyond genesis gives no
-// answer, which is not the same as answering genesis.
+// findFirstCompleteBlock reports the retained MDBX range, including genesis when
+// block 1 is present. Genesis alone gives no answer about the contiguous range.
 func (r *BlockReader) findFirstCompleteBlock(tx kv.Tx) (uint64, bool, error) {
 	secondKey, err := rawdbv3.SecondKey(tx, kv.BlockBody)
 	if err != nil {
@@ -507,12 +574,15 @@ func (r *BlockReader) findFirstCompleteBlock(tx kv.Tx) (uint64, bool, error) {
 	}
 
 	result := binary.BigEndian.Uint64(secondKey[:8])
+	if result == 1 {
+		result = 0
+	}
 	return result, true, nil
 }
 func (r *BlockReader) FreezingCfg() ethconfig.BlocksFreezing { return r.sn.Cfg() }
 
 func (r *BlockReader) HeadersRange(ctx context.Context, walker func(header *types.Header) error) error {
-	return ForEachHeader(ctx, r.sn, walker)
+	return ForEachHeader(r.sn, walker)
 }
 
 // HasBlockFilesRoTx is a tx (e.g. a temporal tx) that can carry a block-files
@@ -762,15 +832,54 @@ func (r *BlockReader) Header(ctx context.Context, tx kv.Getter, hash common.Hash
 }
 
 func (r *BlockReader) BodyWithTransactions(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (body *types.Body, err error) {
+	return readBody(ctx, r, tx, hash, blockHeight, rawdb.ReadBodyWithTransactions,
+		func(body *types.Body, baseTxnID uint64, txCount uint32, txnSeg *snapshotsync.VisibleSegment, buf []byte) (*types.Body, error) {
+			txs, senders, err := r.txsFromSnapshot(baseTxnID, txCount, txnSeg, buf, false)
+			if err != nil || txs == nil {
+				return nil, err
+			}
+			body.Transactions = txs
+			body.SendersToTxs(senders)
+			return body, nil
+		})
+}
+
+// BodyWithRawTransactions is BodyWithTransactions with each transaction left in its binary
+// (canonical EIP-2718) encoding instead of decoded.
+func (r *BlockReader) BodyWithRawTransactions(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.RawBody, error) {
+	return readBody(ctx, r, tx, hash, blockHeight, rawdb.ReadRawBody,
+		func(body *types.Body, baseTxnID uint64, txCount uint32, txnSeg *snapshotsync.VisibleSegment, buf []byte) (*types.RawBody, error) {
+			txs := make([][]byte, txCount)
+			ok, err := frozenTxns(baseTxnID, txCount, txnSeg, buf, func(i uint32, _, stored []byte) error {
+				txn, err := types.BinaryFromStoredTxn(stored)
+				if err != nil {
+					return err
+				}
+				txs[i] = bytes.Clone(txn)
+				return nil
+			})
+			if err != nil || !ok {
+				return nil, err
+			}
+			return &types.RawBody{Transactions: txs, Uncles: body.Uncles, Withdrawals: body.Withdrawals}, nil
+		})
+}
+
+// readBody finds the body of block hash at blockHeight: in the db through fromDB, or else in the
+// block files, where fromFiles reads the txns of the frozen body. It returns nil when neither holds it.
+func readBody[B any](ctx context.Context, r *BlockReader, tx kv.Getter, hash common.Hash, blockHeight uint64,
+	fromDB func(kv.Getter, common.Hash, uint64) (*B, error),
+	fromFiles func(body *types.Body, baseTxnID uint64, txCount uint32, txnSeg *snapshotsync.VisibleSegment, buf []byte) (*B, error),
+) (*B, error) {
 	var dbgPrefix string
 	dbgLogs := dbg.Enabled(ctx)
 	if dbgLogs {
-		dbgPrefix = fmt.Sprintf("[dbg] BlockReader(blocksInView=%d).BodyWithTransactions(hash=%x,blk=%d) -> ", r.FrozenBlocksInView(tx), hash, blockHeight)
+		dbgPrefix = fmt.Sprintf("[dbg] BlockReader(blocksInView=%d).readBody(hash=%x,blk=%d) -> ", r.FrozenBlocksInView(tx), hash, blockHeight)
 	}
 
 	maxBlockNumInFiles := r.FrozenBlocksInView(tx)
 	if blockHeight == 0 || maxBlockNumInFiles == 0 || blockHeight > maxBlockNumInFiles {
-		body, err = rawdb.ReadBodyWithTransactions(tx, hash, blockHeight)
+		body, err := fromDB(tx, hash, blockHeight)
 		if err != nil {
 			return nil, err
 		}
@@ -798,13 +907,10 @@ func (r *BlockReader) BodyWithTransactions(ctx context.Context, tx kv.Getter, ha
 		if dbgLogs {
 			log.Info(dbgPrefix + "requested hash is not the block held at this height")
 		}
-		return rawdb.ReadBodyWithTransactions(tx, hash, blockHeight)
+		return fromDB(tx, hash, blockHeight)
 	}
 
-	var baseTxnID uint64
-	var txCount uint32
-	var buf []byte
-	body, baseTxnID, txCount, buf, err = r.bodyFromSnapshot(blockHeight, seg, buf)
+	body, baseTxnID, txCount, buf, err := r.bodyFromSnapshot(blockHeight, seg, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -824,23 +930,18 @@ func (r *BlockReader) BodyWithTransactions(ctx context.Context, tx kv.Getter, ha
 		return nil, nil
 	}
 
-	txs, senders, err := r.txsFromSnapshot(baseTxnID, txCount, txnSeg, buf)
+	res, err := fromFiles(body, baseTxnID, txCount, txnSeg, buf)
 	if err != nil {
 		return nil, err
 	}
-
-	if txs == nil {
-		if dbgLogs {
-			log.Info(dbgPrefix + "got nil txs from file")
-		}
-		return nil, nil
-	}
 	if dbgLogs {
-		log.Info(dbgPrefix+"got non-nil txs from file", "len(txs)", len(txs))
+		if res == nil {
+			log.Info(dbgPrefix + "got nil txs from file")
+		} else {
+			log.Info(dbgPrefix+"got non-nil txs from file", "len(txs)", txCount)
+		}
 	}
-	body.Transactions = txs
-	body.SendersToTxs(senders)
-	return body, nil
+	return res, nil
 }
 
 func (r *BlockReader) BodyRlp(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (bodyRlp rlp.RawValue, err error) {
@@ -927,6 +1028,13 @@ func (r *BlockReader) BlockWithSenders(ctx context.Context, tx kv.Getter, hash c
 	return r.blockWithSenders(ctx, tx, hash, blockHeight, false)
 }
 
+// BlockWithSendersAndTxnHashes is BlockWithSenders for callers that read every txn hash: the
+// hashes come from the stored encodings (see types.TxnEncodings) instead of a re-encode per
+// Hash() call.
+func (r *BlockReader) BlockWithSendersAndTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, senders []common.Address, err error) {
+	return r.blockWithSenders(ctx, tx, hash, blockHeight, true)
+}
+
 func (r *BlockReader) CanonicalBodyForStorage(ctx context.Context, tx kv.Getter, blockNum uint64) (*types.BodyForStorage, error) {
 	bodySeg, ok := r.viewSingleFile(tx, snaptype2.Bodies, blockNum)
 	if !ok {
@@ -945,7 +1053,7 @@ func (r *BlockReader) CanonicalBodyForStorage(ctx context.Context, tx kv.Getter,
 	return b, err
 }
 
-func (r *BlockReader) blockWithSenders(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64, forceCanonical bool) (block *types.Block, senders []common.Address, err error) {
+func (r *BlockReader) blockWithSenders(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64, txnHashes bool) (block *types.Block, senders []common.Address, err error) {
 	var dbgPrefix string
 	dbgLogs := dbg.Enabled(ctx)
 	if dbgLogs {
@@ -982,20 +1090,7 @@ func (r *BlockReader) blockWithSenders(ctx context.Context, tx kv.Getter, hash c
 			}
 			hash = canonicalHash
 		}
-		if forceCanonical {
-			canonicalHash, ok, cerr := r.CanonicalHash(ctx, tx, blockHeight)
-			if cerr != nil {
-				return nil, nil, fmt.Errorf("requested non-canonical hash %x. canonical=%x", hash, canonicalHash)
-			}
-			if !ok || canonicalHash != hash {
-				if dbgLogs {
-					log.Info(dbgPrefix + fmt.Sprintf("this hash is not canonical now. current one is %x", canonicalHash))
-				}
-				return nil, nil, nil
-			}
-		}
-
-		block, senders, err := rawdb.ReadBlockWithSenders(tx, hash, blockHeight)
+		block, senders, err := rawdb.ReadBlockWithSenders(tx, hash, blockHeight, txnHashes)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1042,7 +1137,7 @@ func (r *BlockReader) blockWithSenders(ctx context.Context, tx kv.Getter, hash c
 		if dbgLogs {
 			log.Info(dbgPrefix + fmt.Sprintf("requested hash does not match header %x held at this height", h.Hash()))
 		}
-		return rawdb.ReadBlockWithSenders(tx, hash, blockHeight)
+		return rawdb.ReadBlockWithSenders(tx, hash, blockHeight, txnHashes)
 	}
 
 	var b *types.Body
@@ -1077,7 +1172,7 @@ func (r *BlockReader) blockWithSenders(ctx context.Context, tx kv.Getter, hash c
 			}
 			return readFromDB()
 		}
-		txs, senders, err = r.txsFromSnapshot(baseTxnId, txCount, txnSeg, buf)
+		txs, senders, err = r.txsFromSnapshot(baseTxnId, txCount, txnSeg, buf, txnHashes)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1254,7 +1349,39 @@ func BodyForStorageFromSnapshot(blockHeight uint64, sn *snapshotsync.VisibleSegm
 	return b, buf, nil
 }
 
-func (r *BlockReader) txsFromSnapshot(baseTxnID uint64, txCount uint32, txsSeg *snapshotsync.VisibleSegment, buf []byte) (txs []types.Transaction, senders []common.Address, err error) {
+func (r *BlockReader) txsFromSnapshot(baseTxnID uint64, txCount uint32, txsSeg *snapshotsync.VisibleSegment, buf []byte, txnHashes bool) (txs []types.Transaction, senders []common.Address, err error) {
+	txs = make([]types.Transaction, txCount)
+	senders = make([]common.Address, txCount)
+	var encodings *types.TxnEncodings
+	if txnHashes {
+		encodings = types.NewTxnEncodings(int(txCount))
+		defer encodings.Release()
+	}
+	ok, err := frozenTxns(baseTxnID, txCount, txsSeg, buf, func(i uint32, sender, txRlp []byte) error {
+		senders[i].SetBytes(sender)
+		var err error
+		if txs[i], err = types.DecodeTransaction(txRlp); err != nil {
+			return err
+		}
+		txs[i].SetSender(accounts.InternAddress(senders[i]))
+		if txnHashes {
+			return encodings.Add(txRlp)
+		}
+		return nil
+	})
+	if err != nil || !ok {
+		return nil, nil, err
+	}
+	if txnHashes {
+		encodings.CacheHashes(txs)
+	}
+	return txs, senders, nil
+}
+
+// frozenTxns calls fn with the sender and the stored encoding of each of txCount frozen txns
+// from baseTxnID; both slices are only valid during the call. ok is false when the segment does
+// not hold them.
+func frozenTxns(baseTxnID uint64, txCount uint32, txsSeg *snapshotsync.VisibleSegment, buf []byte, fn func(i uint32, sender, txn []byte) error) (ok bool, err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			panic(fmt.Errorf("%+v, snapshot: %d-%d, trace: %s", rec, txsSeg.From(), txsSeg.To(), dbg.Stack()))
@@ -1264,63 +1391,58 @@ func (r *BlockReader) txsFromSnapshot(baseTxnID uint64, txCount uint32, txsSeg *
 	idxTxnHash := txsSeg.Src().Index(snaptype2.Indexes.TxnHash)
 
 	if idxTxnHash == nil {
-		return nil, nil, nil
+		return false, nil
 	}
 	if baseTxnID < idxTxnHash.BaseDataID() {
-		return nil, nil, fmt.Errorf(".idx file has wrong baseDataID? %d<%d, %s", baseTxnID, idxTxnHash.BaseDataID(), txsSeg.Src().FileName())
+		return false, fmt.Errorf(".idx file has wrong baseDataID? %d<%d, %s", baseTxnID, idxTxnHash.BaseDataID(), txsSeg.Src().FileName())
 	}
-
-	txs = make([]types.Transaction, txCount)
-	senders = make([]common.Address, txCount)
 	if txCount == 0 {
-		return txs, senders, nil
+		return true, nil
 	}
 	txnOffset := idxTxnHash.OrdinalLookup(baseTxnID - idxTxnHash.BaseDataID())
 	if txsSeg.Src() == nil {
-		return nil, nil, nil
+		return false, nil
 	}
 	gg := txsSeg.Src().MakeGetter()
 	gg.Reset(txnOffset)
 	for i := range txCount {
 		if !gg.HasNext() {
-			return nil, nil, nil
+			return false, nil
 		}
 		buf, _ = gg.Next(buf[:0])
 		if len(buf) < 1+20 {
-			return nil, nil, fmt.Errorf("segment %s has too short record: len(buf)=%d < 21", txsSeg.Src().FileName(), len(buf))
+			return false, fmt.Errorf("segment %s has too short record: len(buf)=%d < 21", txsSeg.Src().FileName(), len(buf))
 		}
-		senders[i].SetBytes(buf[1 : 1+20])
-		txRlp := buf[1+20:]
-		txs[i], err = types.DecodeTransaction(txRlp)
-		if err != nil {
-			return nil, nil, err
+		if err := fn(i, buf[1:1+20], buf[1+20:]); err != nil {
+			return false, err
 		}
-		txs[i].SetSender(accounts.InternAddress(senders[i]))
 	}
-
-	return txs, senders, nil
+	return true, nil
 }
 
 // txnRlpByID returns the sender and the stored encoding of a frozen transaction, or nils when it is missing.
-func txnRlpByID(txnID uint64, sn *snapshotsync.VisibleSegment, buf []byte) (sender, txnRlp []byte) {
+// Both alias grown, the buffer after gg.Next.
+func txnRlpByID(txnID uint64, sn *snapshotsync.VisibleSegment, buf []byte) (sender, txnRlp, grown []byte) {
 	idxTxnHash := sn.Src().Index(snaptype2.Indexes.TxnHash)
 
 	offset := idxTxnHash.OrdinalLookup(txnID - idxTxnHash.BaseDataID())
 	gg := sn.Src().MakeGetter()
 	gg.Reset(offset)
 	if !gg.HasNext() {
-		return nil, nil
+		return nil, nil, buf
 	}
 	buf, _ = gg.Next(buf[:0])
-	return buf[1 : 1+20], buf[1+20:]
+	if len(buf) < 1+20 { // a system transaction without data is an empty word
+		return nil, nil, buf
+	}
+	return buf[1 : 1+20], buf[1+20:], buf
 }
 
-func (r *BlockReader) txnByHash(txnHash common.Hash, segments []*snapshotsync.VisibleSegment, buf []byte) (types.Transaction, uint64, uint64, bool, error) {
-	for _, sn := range slices.Backward(segments) {
+func (r *BlockReader) txnByHash(txnHash common.Hash, view *blocksnapshots.View) (uint64, uint64, bool, error) {
+	var buf []byte
+	for _, sn := range slices.Backward(view.Segments(snaptype2.Transactions)) {
 		idxTxnHash := sn.Src().Index(snaptype2.Indexes.TxnHash)
-		idxTxnHash2BlockNum := sn.Src().Index(snaptype2.Indexes.TxnHash2BlockNum)
-
-		if idxTxnHash == nil || idxTxnHash2BlockNum == nil {
+		if idxTxnHash == nil {
 			continue
 		}
 
@@ -1337,35 +1459,35 @@ func (r *BlockReader) txnByHash(txnHash common.Hash, segments []*snapshotsync.Vi
 			continue
 		}
 		buf, _ = gg.Next(buf[:0])
-		sender, txnRlp := buf[1:1+20], buf[1+20:]
-
-		txn, err := types.DecodeTransaction(txnRlp)
+		txnRlp := buf[1+20:]
+		hash, err := types.TransactionHashFromEncoding(txnRlp)
 		if err != nil {
-			return nil, 0, 0, false, err
+			return 0, 0, false, err
 		}
-
-		txn.SetSender(accounts.InternAddress(*(*common.Address)(sender))) // see: https://tip.golang.org/ref/spec#Conversions_from_slice_to_array_pointer
-
-		reader2 := recsplit.NewIndexReader(idxTxnHash2BlockNum)
-		blockNum, ok := reader2.Lookup(txnHash[:])
-		if !ok {
+		// final txnHash check  - completely avoid false-positives
+		if hash != txnHash {
 			continue
 		}
 
-		// final txnHash check  - completely avoid false-positives
-		if txn.Hash() == txnHash {
-			return txn, blockNum, idxTxnHash.BaseDataID() + txNumInFile, true, nil
+		txNum := idxTxnHash.BaseDataID() + txNumInFile
+		blockNum, ok, err := blockNumInBodies(view.Bodies(), r.txNumCache, txNum)
+		if err != nil {
+			return 0, 0, false, err
 		}
+		if !ok { // the view has no bodies for the txn's block
+			return 0, 0, false, nil
+		}
+		return blockNum, txNum, true, nil
 	}
 
-	return nil, 0, 0, false, nil
+	return 0, 0, false, nil
 }
 
 // TxnByIdxInBlock returns the i-th transaction of the block, excluding the
 // system transactions at the block boundaries. ok is false when the block or
 // that transaction does not exist.
 func (r *BlockReader) TxnByIdxInBlock(ctx context.Context, tx kv.Getter, blockNum uint64, txIdxInBlock int) (types.Transaction, bool, error) {
-	sender, txnRlp, err := r.txnRlpByIdxInBlock(ctx, tx, blockNum, txIdxInBlock)
+	sender, txnRlp, err := r.txnRlpByIdxInBlock(ctx, tx, blockNum, txIdxInBlock, true)
 	if err != nil || txnRlp == nil {
 		return nil, false, err
 	}
@@ -1379,19 +1501,57 @@ func (r *BlockReader) TxnByIdxInBlock(ctx context.Context, tx kv.Getter, blockNu
 	return txn, true, nil
 }
 
+var txnRlpBufPool = sync.Pool{New: func() any { b := make([]byte, 0, 16*1024); return &b }}
+
+// maxPooledTxnRlp bounds what one pooled buffer keeps alive after an outlier transaction.
+const maxPooledTxnRlp = 256 * 1024
+
 // TxnHashByIdxInBlock is TxnByIdxInBlock that hashes the stored encoding instead of decoding it.
-func (r *BlockReader) TxnHashByIdxInBlock(ctx context.Context, tx kv.Getter, blockNum uint64, txIdxInBlock int) (common.Hash, bool, error) {
-	_, txnRlp, err := r.txnRlpByIdxInBlock(ctx, tx, blockNum, txIdxInBlock)
-	if err != nil || txnRlp == nil {
-		return common.Hash{}, false, err
+// txNum must be the txNum of the i-th transaction: for a block in files it alone selects the transaction.
+func (r *BlockReader) TxnHashByIdxInBlock(ctx context.Context, tx kv.Getter, blockNum, txNum uint64, txIdxInBlock int) (common.Hash, bool, error) {
+	var txnRlp []byte
+	if seg, ok := r.frozenTxnSegment(tx, blockNum, txNum, txIdxInBlock); ok {
+		buf := txnRlpBufPool.Get().(*[]byte)
+		defer func() {
+			if cap(*buf) <= maxPooledTxnRlp {
+				txnRlpBufPool.Put(buf)
+			}
+		}()
+		_, txnRlp, *buf = txnRlpByID(txNum, seg, *buf)
+	} else {
+		var err error
+		if _, txnRlp, err = r.txnRlpByIdxInBlock(ctx, tx, blockNum, txIdxInBlock, false); err != nil {
+			return common.Hash{}, false, err
+		}
+	}
+	if txnRlp == nil {
+		return common.Hash{}, false, nil
 	}
 	hash, err := types.TransactionHashFromEncoding(txnRlp)
 	return hash, err == nil, err
 }
 
-// txnRlpByIdxInBlock returns the sender (frozen blocks only) and the stored encoding of the i-th
-// transaction; the encoding is nil when the block or that transaction does not exist.
-func (r *BlockReader) txnRlpByIdxInBlock(ctx context.Context, tx kv.Getter, blockNum uint64, txIdxInBlock int) ([]byte, []byte, error) {
+// frozenTxnSegment returns the transactions file holding txNum of a frozen block. Block files use
+// the canonical txNum as transaction id, so the transaction is found without reading the body.
+// A negative index (system transaction) keeps the body path.
+func (r *BlockReader) frozenTxnSegment(tx kv.Getter, blockNum, txNum uint64, txIdxInBlock int) (*snapshotsync.VisibleSegment, bool) {
+	if txIdxInBlock < 0 || blockNum == 0 || blockNum > r.FrozenBlocksInView(tx) {
+		return nil, false
+	}
+	seg, ok := r.viewSingleFile(tx, snaptype2.Transactions, blockNum)
+	if !ok {
+		return nil, false
+	}
+	idx := seg.Src().Index(snaptype2.Indexes.TxnHash)
+	if idx == nil || txNum < idx.BaseDataID() || txNum >= idx.BaseDataID()+idx.KeyCount() {
+		return nil, false
+	}
+	return seg, true
+}
+
+// txnRlpByIdxInBlock returns the stored sender, nil when there is none, and the stored encoding
+// of the i-th transaction; the encoding is nil when the block or that transaction does not exist.
+func (r *BlockReader) txnRlpByIdxInBlock(ctx context.Context, tx kv.Getter, blockNum uint64, txIdxInBlock int, withSender bool) ([]byte, []byte, error) {
 	maxBlockNumInFiles := r.FrozenBlocksInView(tx)
 	if blockNum == 0 || maxBlockNumInFiles == 0 || blockNum > maxBlockNumInFiles {
 		canonicalHash, ok, err := r.CanonicalHash(ctx, tx, blockNum)
@@ -1399,7 +1559,14 @@ func (r *BlockReader) txnRlpByIdxInBlock(ctx context.Context, tx kv.Getter, bloc
 			return nil, nil, err
 		}
 		txnRlp, err := rawdb.TxnRlpByIdxInBlock(tx, canonicalHash, blockNum, txIdxInBlock)
-		return nil, txnRlp, err
+		if err != nil || txnRlp == nil || !withSender {
+			return nil, txnRlp, err
+		}
+		senders, err := tx.GetOne(kv.Senders, dbutils.BlockBodyKey(blockNum, canonicalHash))
+		if err != nil || len(senders) < (txIdxInBlock+1)*length.Addr {
+			return nil, txnRlp, err
+		}
+		return senders[txIdxInBlock*length.Addr : (txIdxInBlock+1)*length.Addr], txnRlp, nil
 	}
 
 	seg, ok := r.viewSingleFile(tx, snaptype2.Bodies, blockNum)
@@ -1413,7 +1580,7 @@ func (r *BlockReader) txnRlpByIdxInBlock(ctx context.Context, tx kv.Getter, bloc
 	}
 
 	// if block has no transactions, or requested txNum out of non-system transactions length
-	if b.TxCount == 2 || txIdxInBlock == -1 || txIdxInBlock >= int(b.TxCount-2) {
+	if b.TxCount == 2 || txIdxInBlock < 0 || txIdxInBlock >= int(b.TxCount-2) {
 		return nil, nil, nil
 	}
 
@@ -1421,7 +1588,7 @@ func (r *BlockReader) txnRlpByIdxInBlock(ctx context.Context, tx kv.Getter, bloc
 	if !ok {
 		return nil, nil, nil
 	}
-	sender, txnRlp := txnRlpByID(b.BaseTxnID.At(txIdxInBlock), txnSeg, nil)
+	sender, txnRlp, _ := txnRlpByID(b.BaseTxnID.At(txIdxInBlock), txnSeg, nil)
 	return sender, txnRlp, nil
 }
 
@@ -1436,12 +1603,7 @@ func (r *BlockReader) TxnLookup(_ context.Context, tx kv.Getter, txnHash common.
 		return *blockNumPointer, *txNumPointer, true, nil
 	}
 
-	segments := r.viewType(tx, snaptype2.Transactions)
-	_, blockNum, txNum, ok, err = r.txnByHash(txnHash, segments, nil)
-	if err != nil {
-		return 0, 0, false, err
-	}
-	return blockNum, txNum, ok, nil
+	return r.txnByHash(txnHash, r.view(tx))
 }
 
 func (r *BlockReader) FirstTxnNumNotInSnapshots(tx kv.Getter) uint64 {
@@ -1566,7 +1728,14 @@ func (r *BlockReader) CurrentBlock(tx kv.Tx) (*types.Block, error) {
 	if headNumber == nil {
 		return nil, nil
 	}
-	block, _, err := r.blockWithSenders(context.Background(), tx, headHash, *headNumber, true)
+	canonicalHash, ok, err := r.CanonicalHash(context.Background(), tx, *headNumber)
+	if err != nil {
+		return nil, fmt.Errorf("failed CanonicalHash: %w", err)
+	}
+	if !ok || canonicalHash != headHash {
+		return nil, nil
+	}
+	block, _, err := r.BlockWithSenders(context.Background(), tx, headHash, *headNumber)
 	return block, err
 }
 
@@ -1668,15 +1837,45 @@ func (r *BlockReader) BlockForTxNum(ctx context.Context, tx kv.Tx, txnNum uint64
 }
 
 func TxBlockIndexFromBlockReader(r dbservices.FullBlockReader) rawdbv3.TxBlockIndex {
-	return &txBlockIndexWithBlockReader{
-		r:     r,
-		cache: NewBlockTxNumLookupCache(20),
+	return &txBlockIndexWithBlockReader{r: r}
+}
+
+// bodiesTxns returns the first txNum and the txn count of a block in bodies.
+func bodiesTxns(bodies *snapshotsync.VisibleSegment) func(blockNum uint64) (types.BaseTxnID, uint32, error) {
+	var g *seg.Getter
+	var buf []byte
+	return func(blockNum uint64) (types.BaseTxnID, uint32, error) {
+		index := bodies.Src().Index()
+		if index == nil {
+			return 0, 0, fmt.Errorf("no index for bodies.seg(%d-%d)", bodies.From(), bodies.To())
+		}
+		if g == nil {
+			g = bodies.Src().MakeGetter()
+		}
+		g.Reset(index.OrdinalLookup(blockNum - index.BaseDataID()))
+		if !g.HasNext() {
+			return 0, 0, fmt.Errorf("empty block: %d in file bodies.seg(%d-%d)", blockNum, bodies.From(), bodies.To())
+		}
+		buf, _ = g.Next(buf[:0])
+		baseTxnID, txCount, err := types.DecodeOnlyTxMetadataFromBody(buf)
+		if err != nil {
+			return 0, 0, fmt.Errorf("block %d in file bodies.seg(%d-%d): %w", blockNum, bodies.From(), bodies.To(), err)
+		}
+		return baseTxnID, txCount, nil
+	}
+}
+
+// bodiesMaxTxNum returns the last txNum of a block in bodies.
+func bodiesMaxTxNum(bodies *snapshotsync.VisibleSegment) GetMaxTxNum {
+	txns := bodiesTxns(bodies)
+	return func(blockNum uint64) (uint64, error) {
+		baseTxnID, txCount, err := txns(blockNum)
+		return baseTxnID.U64() + uint64(txCount) - 1, err
 	}
 }
 
 type txBlockIndexWithBlockReader struct {
-	r     dbservices.FullBlockReader
-	cache *BlockTxNumLookupCache
+	r dbservices.FullBlockReader
 }
 
 func (t *txBlockIndexWithBlockReader) MaxTxNum(ctx context.Context, tx kv.Tx, c kv.Cursor, blockNum uint64) (maxTxNum uint64, ok bool, err error) {
@@ -1687,6 +1886,25 @@ func (t *txBlockIndexWithBlockReader) MaxTxNum(ctx context.Context, tx kv.Tx, c 
 	r := t.r
 	if ok || r == nil {
 		return
+	}
+	// Only snapshot bodies use canonical txNums. MDBX body IDs also count side forks.
+	if br, local := r.(*BlockReader); local {
+		bodySeg, found := br.viewSingleFile(tx, snaptype2.Bodies, blockNum)
+		if !found {
+			return 0, false, nil
+		}
+		b, _, err := BodyForTxnFromSnapshot(blockNum, bodySeg, nil)
+		if err != nil || b == nil {
+			return 0, false, err
+		}
+		return b.BaseTxnID.U64() + uint64(b.TxCount) - 1, true, nil
+	}
+	frozen, observed := r.FrozenBlocksObserved()
+	if !observed {
+		return 0, false, fmt.Errorf("cannot resolve txNum for block %d: remote frozen range is unknown", blockNum)
+	}
+	if frozen == 0 || blockNum > frozen {
+		return 0, false, nil
 	}
 	b, err := r.CanonicalBodyForStorage(ctx, tx, blockNum)
 	if err != nil {
@@ -1704,70 +1922,42 @@ func (t *txBlockIndexWithBlockReader) BlockNumber(ctx context.Context, tx kv.Tx,
 	if !isBlockReader {
 		return t.r.BlockForTxNum(ctx, tx, txNum)
 	}
-	var buf []byte
-	var b *types.BodyOnlyTxn
-	view := br.view(tx)
-
-	getMaxTxNum := func(seg *snapshotsync.VisibleSegment) GetMaxTxNum {
-		return func(i uint64) (uint64, error) {
-			b, buf, err = BodyForTxnFromSnapshot(i, seg, buf)
-			if err != nil {
-				return 0, err
-			}
-			if b == nil {
-				return 0, fmt.Errorf("BlockReader.BlockNumber: empty block: %d in file bodies.seg(%d-%d)", i, seg.From(), seg.To())
-			}
-			return b.BaseTxnID.U64() + uint64(b.TxCount) - 1, nil
-		}
+	blockNum, ok, err = blockNumInBodies(br.view(tx).Bodies(), br.txNumCache, txNum)
+	if err != nil || ok {
+		return blockNum, ok, err
 	}
+	return rawdbv3.DefaultTxBlockIndexInstance.BlockNumber(ctx, tx, txNum)
+}
 
-	// find the file
-	bodies := view.Bodies()
-	cache := t.cache
-	var maxTxNum uint64
-
-	blockIndex := sort.Search(len(bodies), func(i int) bool {
+// blockNumInBodies returns the block of txNum; ok is false when the bodies files do not cover txNum.
+func blockNumInBodies(bodies []*snapshotsync.VisibleSegment, cache *BlockTxNumLookupCache, txNum uint64) (blockNum uint64, ok bool, err error) {
+	i := sort.Search(len(bodies), func(i int) bool {
 		if err != nil {
 			return true
 		}
-		seg := bodies[i]
-		ran := seg.Range
-		maxTxNum, err = cache.GetLastMaxTxNum(ran, getMaxTxNum(seg))
-		if err != nil {
-			return true
-		}
-		return maxTxNum >= txNum
+		var maxTxNum uint64
+		maxTxNum, err = cache.GetLastMaxTxNum(bodies[i].Range, bodiesMaxTxNum(bodies[i]))
+		return err != nil || maxTxNum >= txNum
 	})
-
+	if err != nil || i == len(bodies) {
+		return 0, false, err
+	}
+	seg := bodies[i]
+	blockNum, err = cache.Find(seg.Range, txNum, bodiesMaxTxNum(seg))
 	if err != nil {
 		return 0, false, err
 	}
-
-	if blockIndex == len(bodies) {
-		// not in snapshots
-		blockNum, ok, err = rawdbv3.DefaultTxBlockIndexInstance.BlockNumber(ctx, tx, txNum)
+	if blockNum >= seg.To() {
+		return 0, false, fmt.Errorf("blockNumInBodies: not found block: %d in file (%d-%d), searching for %d", blockNum, seg.From(), seg.To(), txNum)
+	}
+	if i == 0 && blockNum == seg.From() { // Find answers the first block for any txNum before it
+		baseTxnID, _, err := bodiesTxns(seg)(blockNum)
 		if err != nil {
-			return
+			return 0, false, err
 		}
-		r := t.r
-		if ok || r == nil {
-			return
+		if txNum < baseTxnID.U64() {
+			return 0, false, nil
 		}
-
-		return 0, false, nil
 	}
-
-	seg := bodies[blockIndex]
-	ran := seg.Range
-
-	blkNum, err := cache.Find(ran, txNum, getMaxTxNum(seg))
-	if err != nil {
-		return 0, false, err
-	}
-
-	if blkNum >= ran.To() {
-		return 0, false, fmt.Errorf("BlockReader.BlockNumber: not found block: %d in file (%d-%d), searching for %d", blkNum, ran.From(), ran.To(), txNum)
-	}
-
-	return blkNum, true, nil
+	return blockNum, true, nil
 }

@@ -21,25 +21,34 @@ package tracetest
 
 import (
 	"encoding/json"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/execution/chain"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/testutil"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
 	debugtracer "github.com/erigontech/erigon/execution/tracing/tracers/debug"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
+	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
 // prestateTrace is the result of a prestateTrace run.
@@ -63,6 +72,70 @@ type testcase struct {
 
 func TestPrestateTracerLegacy(t *testing.T) {
 	testPrestateTracer("prestateTracerLegacy", "prestate_tracer_legacy", t)
+}
+
+func TestPrestateTracerLegacySetCodeFrom(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = new(uint64)
+	sender := accounts.InternAddress(common.HexToAddress("0x1000"))
+	contract := accounts.InternAddress(common.HexToAddress("0x2000"))
+	initialBalance := uint256.NewInt(1_000_000)
+
+	trace := func(t *testing.T, code []byte, gasLimit uint64) (prestateTrace, *evmtypes.ExecutionResult) {
+		t.Helper()
+		ibs := state.New(state.NewNoopReader())
+		defer ibs.Close()
+		require.NoError(t, ibs.SetBalance(sender, *initialBalance, tracing.BalanceChangeUnspecified))
+		require.NoError(t, ibs.SetCode(contract, code, tracing.CodeChangeUnspecified))
+
+		block := evmtypes.BlockContext{
+			CanTransfer: protocol.CanTransfer,
+			Transfer:    misc.Transfer,
+			Coinbase:    accounts.ZeroAddress,
+			GasLimit:    gasLimit,
+			BaseFee:     *uint256.NewInt(1),
+		}
+		tx := types.NewTransaction(0, contract.Value(), nil, gasLimit, uint256.NewInt(2), nil)
+		tx.SetSender(sender)
+		msg, err := tx.AsMessage(*types.MakeSigner(config, block.BlockNumber, block.Time), &block.BaseFee, block.Rules(config))
+		require.NoError(t, err)
+		tracer, err := tracers.New("prestateTracerLegacy", nil, nil)
+		require.NoError(t, err)
+		ibs.SetHooks(tracer.Hooks)
+		evm := vm.NewEVM(block, protocol.NewEVMTxContext(msg), ibs, config, vm.Config{Tracer: tracer.Hooks})
+		tracer.OnTxStart(evm.GetVMContext(), tx, sender)
+		result, err := protocol.NewTxnExecutor(evm, msg, protocol.NewGasPool(gasLimit, 0)).Execute(true, false)
+		require.NoError(t, err)
+		tracer.EmitTxEnd(result.ReceiptForTracing(), result.TxnGasUsage, nil)
+		out, err := tracer.GetResult()
+		require.NoError(t, err)
+		var pre prestateTrace
+		require.NoError(t, json.Unmarshal(out, &pre))
+		return pre, result
+	}
+
+	t.Run("sender balance before gas payment", func(t *testing.T) {
+		const gasLimit = uint64(100_000)
+		pre, result := trace(t, []byte{byte(vm.ORIGIN), byte(vm.SETCODEFROM), byte(vm.STOP)}, gasLimit)
+		require.NoError(t, result.Err)
+		require.Less(t, result.ReceiptGasUsed, gasLimit)
+		require.Contains(t, pre, sender)
+		require.Equal(t, initialBalance.Hex(), pre[sender].Balance)
+	})
+	const source = 0x42
+	readSource := []byte{byte(vm.PUSH1), source, byte(vm.SETCODEFROM), byte(vm.STOP)}
+	address := accounts.InternAddress(common.Address{19: source})
+	t.Run("paid source read", func(t *testing.T) {
+		pre, result := trace(t, readSource, 100_000)
+		require.NoError(t, result.Err)
+		require.Contains(t, pre, address)
+	})
+	t.Run("unpaid source read", func(t *testing.T) {
+		const gasThroughPush = params.TxBaseEIP2780 + params.ColdAccountAccessEIP2780 + vm.GasFastestStep
+		pre, result := trace(t, readSource, gasThroughPush)
+		require.ErrorIs(t, result.Err, vm.ErrOutOfGas)
+		require.NotContains(t, pre, address)
+	})
 }
 
 func TestPrestateTracer(t *testing.T) {
@@ -89,9 +162,7 @@ func testPrestateTracer(tracerName string, dirPath string, t *testing.T) {
 		t.Run(camel(strings.TrimSuffix(file.Name(), ".json")), func(t *testing.T) {
 			t.Parallel()
 
-			var (
-				test = new(testcase)
-			)
+			test := new(testcase)
 			// Call tracer test found, read if from disk
 			if blob, err := os.ReadFile(filepath.Join("testdata", dirPath, file.Name())); err != nil {
 				t.Fatalf("failed to read testcase: %v", err)
@@ -165,7 +236,7 @@ func testPrestateTracer(tracerName string, dirPath string, t *testing.T) {
 			if err != nil {
 				t.Fatalf("failed to execute transaction: %v", err)
 			}
-			tracer.OnTxEnd(&types.Receipt{GasUsed: vmRet.ReceiptGasUsed}, nil)
+			tracer.EmitTxEnd(&types.Receipt{GasUsed: vmRet.ReceiptGasUsed}, vmRet.TxnGasUsage, nil)
 			// Retrieve the trace result and compare against the expected
 			res, err := tracer.GetResult()
 			if err != nil {
@@ -191,6 +262,127 @@ func testPrestateTracer(tracerName string, dirPath string, t *testing.T) {
 			if string(want) != string(res) {
 				t.Fatalf("trace mismatch\n have: %v\n want: %v\n", string(res), string(want))
 			}
+			if tracer.MarshalFastJSONTo != nil {
+				fast, err := jsonstream.Marshal(fastJSON(tracer.MarshalFastJSONTo))
+				require.NoError(t, err)
+				require.Equal(t, string(res), string(fast))
+			}
 		})
 	}
+}
+
+func tracePrestateDiff(t *testing.T, config *chain.Config, alloc types.GenesisAlloc, to common.Address) (pre, post map[common.Address]json.RawMessage) {
+	t.Helper()
+	privkey, err := crypto.HexToECDSA("0000000000000000deadbeef00000000000000000000000000000000deadbeef")
+	require.NoError(t, err)
+	signer := types.LatestSigner(config)
+	tx, err := types.SignNewTx(privkey, *signer, &types.LegacyTx{
+		GasPrice: *uint256.NewInt(0),
+		CommonTx: types.CommonTx{GasLimit: 5000000, To: &to},
+	})
+	require.NoError(t, err)
+	origin, _ := signer.Sender(tx)
+	alloc[origin.Value()] = types.GenesisAccount{Balance: big.NewInt(500000000000000)}
+	context := evmtypes.BlockContext{
+		CanTransfer: protocol.CanTransfer,
+		Transfer:    misc.Transfer,
+		Coinbase:    accounts.ZeroAddress,
+		BlockNumber: 8000000,
+		Time:        5,
+		Difficulty:  *uint256.NewInt(0x30000),
+		GasLimit:    uint64(6000000),
+	}
+	rules := context.Rules(config)
+	m := execmoduletester.New(t)
+	dbTx, err := m.DB.BeginTemporalRw(m.Ctx)
+	require.NoError(t, err)
+	defer dbTx.Rollback()
+	statedb, err := testutil.MakePreState(rules, m.DB, dbTx, alloc, context.BlockNumber)
+	require.NoError(t, err)
+	tracer, err := tracers.New("prestateTracer", nil, json.RawMessage(`{"diffMode":true}`))
+	require.NoError(t, err)
+	statedb.SetHooks(tracer.Hooks)
+	txContext := evmtypes.TxContext{Origin: origin, GasPrice: *uint256.NewInt(0)}
+	evm := vm.NewEVM(context, txContext, statedb, config, vm.Config{Tracer: tracer.Hooks})
+	msg, err := tx.AsMessage(*signer, nil, rules)
+	require.NoError(t, err)
+	tracer.OnTxStart(evm.GetVMContext(), tx, msg.From())
+	st := protocol.NewTxnExecutor(evm, msg, new(protocol.GasPool).AddGas(tx.GetGasLimit()))
+	vmRet, err := st.Execute(true, false)
+	require.NoError(t, err)
+	tracer.EmitTxEnd(&types.Receipt{GasUsed: vmRet.ReceiptGasUsed}, vmRet.TxnGasUsage, nil)
+	res, err := tracer.GetResult()
+	require.NoError(t, err)
+	var out struct {
+		Pre  map[common.Address]json.RawMessage `json:"pre"`
+		Post map[common.Address]json.RawMessage `json:"post"`
+	}
+	require.NoError(t, json.Unmarshal(res, &out))
+	return out.Pre, out.Post
+}
+
+func TestPrestateDiffModeSelfdestructSurvivesUnrelatedRevert(t *testing.T) {
+	var (
+		driver    = common.HexToAddress("0x00000000000000000000000000000000000000aa")
+		reverter  = common.HexToAddress("0x00000000000000000000000000000000000000bb")
+		destroyed = common.HexToAddress("0x00000000000000000000000000000000000000dd")
+	)
+	selfdestruct := []byte{byte(vm.PUSH1), 0xee, byte(vm.SELFDESTRUCT)}
+
+	run := func(callReverter bool) json.RawMessage {
+		code := evmCallTo(0xdd)
+		if callReverter {
+			code = append(code, evmCallTo(0xbb)...)
+		}
+		code = append(code, byte(vm.STOP))
+		alloc := types.GenesisAlloc{
+			driver:    {Nonce: 1, Code: code},
+			reverter:  {Nonce: 1, Code: evmRevert},
+			destroyed: {Nonce: 1, Code: selfdestruct, Balance: big.NewInt(7)},
+		}
+		_, post := tracePrestateDiff(t, chainspec.Mainnet.Config, alloc, driver)
+		return post[destroyed]
+	}
+
+	require.Nil(t, run(false), "self-destructed account must not appear in post")
+	require.Nil(t, run(true), "a later, unrelated reverted call must not resurrect the self-destructed account in post")
+}
+
+func TestPrestateDiffModeFailedCreateDoesNotMarkCollidedAccountCreated(t *testing.T) {
+	cancun := *chain.AllProtocolChanges
+	cancun.PragueTime, cancun.OsakaTime, cancun.AmsterdamTime = nil, nil, nil
+
+	driver := common.HexToAddress("0x00000000000000000000000000000000000000aa")
+	victim := types.CreateAddress(driver, 1)
+	code := []byte{
+		byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.CREATE), byte(vm.POP),
+		byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00,
+		byte(vm.PUSH20),
+	}
+	code = append(code, victim[:]...)
+	code = append(code, byte(vm.GAS), byte(vm.CALL), byte(vm.POP), byte(vm.STOP))
+	alloc := types.GenesisAlloc{
+		driver: {Nonce: 1, Code: code},
+		victim: {Nonce: 1, Code: []byte{byte(vm.PUSH1), 0xee, byte(vm.SELFDESTRUCT)}, Balance: big.NewInt(7)},
+	}
+
+	_, post := tracePrestateDiff(t, &cancun, alloc, driver)
+	require.NotNil(t, post[victim], "a CREATE that collided with the account must not let its SELFDESTRUCT delete it under EIP-6780")
+}
+
+func TestPrestateDiffModeRevertedSelfdestructIsNotDeleted(t *testing.T) {
+	var (
+		driver    = common.HexToAddress("0x00000000000000000000000000000000000000aa")
+		middle    = common.HexToAddress("0x00000000000000000000000000000000000000cc")
+		destroyed = common.HexToAddress("0x00000000000000000000000000000000000000dd")
+	)
+	alloc := types.GenesisAlloc{
+		driver:    {Nonce: 1, Code: append(evmCallTo(0xcc), byte(vm.STOP))},
+		middle:    {Nonce: 1, Code: append(evmCallTo(0xdd), evmRevert...)},
+		destroyed: {Nonce: 1, Code: []byte{byte(vm.PUSH1), 0xee, byte(vm.SELFDESTRUCT)}, Balance: big.NewInt(7)},
+	}
+
+	pre, post := tracePrestateDiff(t, chainspec.Mainnet.Config, alloc, driver)
+	require.Nil(t, pre[destroyed], "reverted SELFDESTRUCT must leave the account out of pre")
+	require.Nil(t, post[destroyed], "reverted SELFDESTRUCT must leave the account out of post")
 }

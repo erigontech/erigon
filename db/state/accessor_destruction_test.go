@@ -21,8 +21,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/erigontech/erigon/common/log/v3"
 )
 
 // closeAccessorHandles drops the item's accessor handles while leaving the
@@ -48,8 +46,7 @@ func closeAccessorHandles(item *FilesItem) {
 // item happens to hold open misses any member that reached disk without being
 // opened, and nothing else ever removes it.
 func TestCloseFilesAndRemove_RemovesAccessorsItNeverOpened(t *testing.T) {
-	logger := log.New()
-	db, d := testDbAndDomain(t, logger)
+	db, d := testDbAndDomain(t)
 	item := collateOneStep(t, db, d)
 
 	btPath, kveiPath := d.kvBtAccessorPathForItem(item), d.kvExistenceIdxPathForItem(item)
@@ -69,8 +66,7 @@ func TestCloseFilesAndRemove_RemovesAccessorsItNeverOpened(t *testing.T) {
 // set's life has to name every member, including the ones no handle was held
 // on.
 func TestSetMemberPaths_NamesAccessorsNoHandleWasHeldOn(t *testing.T) {
-	logger := log.New()
-	db, d := testDbAndDomain(t, logger)
+	db, d := testDbAndDomain(t)
 	item := collateOneStep(t, db, d)
 
 	btPath := d.kvBtAccessorPathForItem(item)

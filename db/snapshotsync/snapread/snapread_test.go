@@ -18,6 +18,7 @@ package snapread
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -31,7 +32,6 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
-	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	dbstate "github.com/erigontech/erigon/db/state"
@@ -40,7 +40,6 @@ import (
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
-	"github.com/erigontech/erigon/execution/execfinality"
 )
 
 func TestReceiptsFrontierOfSegmentsFromABlockRange(t *testing.T) {
@@ -208,11 +207,14 @@ func TestRcacheHistoryEnd(t *testing.T) {
 			defer tx.Rollback()
 
 			end, err := rcacheHistoryEnd(tx)
+			require.NoError(t, err)
 			if tt.missingStep != "" && !tt.lateStart {
-				require.ErrorContains(t, err, "gap", "in a gap HistorySeek returns a later receipt instead of failing")
+				require.Equal(t, uint64(3), end, "the files are visible only below the gap")
+				_, ok, seekErr := tx.HistorySeek(kv.RCacheDomain, rawtemporaldb.ReceiptCacheKey, 5)
+				require.NoError(t, seekErr)
+				require.False(t, ok, "past the gap HistorySeek must not return another transaction's receipt")
 				return
 			}
-			require.NoError(t, err)
 			require.Equal(t, uint64(13), end, "HistorySeek serves only txNums below the last write")
 			_, _, err = tx.HistorySeek(kv.RCacheDomain, rawtemporaldb.ReceiptCacheKey, 1)
 			require.Equal(t, tt.lateStart, err != nil, "before the first file HistorySeek fails instead of answering")
@@ -243,7 +245,7 @@ func buildRcacheFiles(t *testing.T, dirs datadir.Dirs) {
 	require.NoError(t, sd.DomainPut(kv.StorageDomain, rwTx, make([]byte, 52), []byte{1}, 17, nil))
 	require.NoError(t, sd.Flush(ctx, rwTx))
 	require.NoError(t, rwTx.Commit())
-	require.NoError(t, db.BuildFiles2(ctx, 0, 8, execfinality.NewContext(^uint64(0), ^uint64(0), 0, false, rawdbv3.TxNums), false))
+	require.NoError(t, db.BuildFiles2(ctx, 0, 8, math.MaxUint64, false))
 }
 
 type fakeFile struct{ start, end uint64 }

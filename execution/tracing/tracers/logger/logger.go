@@ -25,12 +25,12 @@ import (
 	"maps"
 	"os"
 	"slices"
-	"strings"
 
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
 	"github.com/erigontech/erigon/execution/types"
@@ -65,8 +65,8 @@ type LogConfig struct {
 type StructLog struct {
 	Pc            uint64
 	Op            vm.OpCode
-	Gas           uint64
-	GasCost       uint64
+	Gas           mdgas.MdGas
+	GasCost       mdgas.MdGasCost
 	Memory        []byte
 	MemorySize    int
 	Stack         []uint256.Int
@@ -80,15 +80,17 @@ type StructLog struct {
 // StructLogRes stores a structured log emitted by the EVM while replaying a
 // transaction in debug mode
 type StructLogRes struct {
-	Pc      uint64             `json:"pc"`
-	Op      string             `json:"op"`
-	Gas     uint64             `json:"gas"`
-	GasCost uint64             `json:"gasCost"`
-	Depth   int                `json:"depth"`
-	Error   error              `json:"error,omitempty"`
-	Stack   *[]string          `json:"stack,omitempty"`
-	Memory  *[]string          `json:"memory,omitempty"`
-	Storage *map[string]string `json:"storage,omitempty"`
+	Pc           uint64             `json:"pc"`
+	Op           string             `json:"op"`
+	Gas          uint64             `json:"gas"`
+	StateGas     uint64             `json:"stateGasReservoir,omitempty"`
+	GasCost      uint64             `json:"gasCost"`
+	StateGasCost int64              `json:"stateGasCost,omitempty"`
+	Depth        int                `json:"depth"`
+	Error        error              `json:"error,omitempty"`
+	Stack        *[]string          `json:"stack,omitempty"`
+	Memory       *[]string          `json:"memory,omitempty"`
+	Storage      *map[string]string `json:"storage,omitempty"`
 }
 
 // StructLogger is an EVM state logger and implements Tracer.
@@ -104,8 +106,9 @@ type StructLogger struct {
 	output  []byte
 	err     error
 	env     *tracing.VMContext
-
-	gasUsed uint64
+	// lastLogged is set while the last entry is the step the interpreter runs, so that a halt
+	// found while its opcode runs (OnFaultV2) can still mark it.
+	lastLogged bool
 }
 
 // NewStructLogger returns a new logger
@@ -123,9 +126,10 @@ func (l *StructLogger) Hooks() *tracing.Hooks {
 	return &tracing.Hooks{
 		OnTxStart:           l.OnTxStart,
 		OnSystemCallStartV2: l.OnSystemCallStartV2,
-		OnTxEnd:             l.OnTxEnd,
-		OnExit:              l.OnExit,
-		OnOpcode:            l.OnOpcode,
+		OnTxEndV2:           l.OnTxEndV2,
+		OnExitV2:            l.OnExitV2,
+		OnOpcodeV2:          l.OnOpcodeV2,
+		OnFaultV2:           l.OnFaultV2,
 		Flush:               l.Flush,
 	}
 }
@@ -146,19 +150,14 @@ func (l *StructLogger) OnSystemCallStartV2(env *tracing.VMContext) {
 	l.env = env
 }
 
-func (l *StructLogger) OnTxEnd(receipt *types.Receipt, err error) {
-	if err != nil {
-		// Don't override vm error
-		if l.err == nil {
-			l.err = err
-		}
-		return
+func (l *StructLogger) OnTxEndV2(receipt *types.Receipt, txnGasUsage mdgas.TxnGasUsage, err error) {
+	if err != nil && l.err == nil {
+		l.err = err
 	}
-	l.gasUsed = receipt.GasUsed
 }
 
-// OnOpcode also tracks SLOAD/SSTORE ops to track storage change.
-func (l *StructLogger) OnOpcode(pc uint64, opcode byte, gas, cost uint64, scope tracing.OpContext, rData []byte, depth int, err error) {
+// OnOpcodeV2 also tracks SLOAD/SSTORE ops to track storage change.
+func (l *StructLogger) OnOpcodeV2(pc uint64, opcode byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, rData []byte, depth int, err error) {
 	op := vm.OpCode(opcode)
 	memory := scope.MemoryData()
 	stack := scope.StackData()
@@ -166,6 +165,7 @@ func (l *StructLogger) OnOpcode(pc uint64, opcode byte, gas, cost uint64, scope 
 
 	// check if already accumulated the specified number of logs
 	if l.cfg.Limit != 0 && l.cfg.Limit <= len(l.logs) {
+		l.lastLogged = false
 		return
 	}
 
@@ -192,16 +192,16 @@ func (l *StructLogger) OnOpcode(pc uint64, opcode byte, gas, cost uint64, scope 
 			l.storage[contractAddr] = make(Storage)
 		}
 		// capture SLOAD opcodes and record the read entry in the local storage
-		if op == vm.SLOAD && stackLen >= 1 {
+		if op == vm.SLOAD && stackLen >= 1 && err == nil {
 			var (
 				address = common.Hash(stack[stackLen-1].Bytes32())
 				value   uint256.Int
 			)
-			value, _ = l.env.IntraBlockState.GetState(contractAddr, accounts.InternKey(address))
+			value, _ = l.env.TransactionState.GetState(contractAddr, accounts.InternKey(address))
 			l.storage[contractAddr][address] = value.Bytes32()
 		}
 		// capture SSTORE opcodes and record the written entry in the local storage.
-		if op == vm.SSTORE && stackLen >= 2 {
+		if op == vm.SSTORE && stackLen >= 2 && err == nil {
 			var (
 				value   = common.Hash(stack[stackLen-2].Bytes32())
 				address = common.Hash(stack[stackLen-1].Bytes32())
@@ -215,17 +215,33 @@ func (l *StructLogger) OnOpcode(pc uint64, opcode byte, gas, cost uint64, scope 
 		rdata = make([]byte, len(rData))
 		copy(rdata, rData)
 	}
+	if err != nil {
+		cost = mdgas.MdGasCost{}
+	}
 	// create a new snapshot of the EVM.
-	log := StructLog{pc, op, gas, cost, mem, len(memory), stck, rdata, storage, depth, l.env.IntraBlockState.GetRefund(), err}
+	log := StructLog{pc, op, gas, cost, mem, len(memory), stck, rdata, storage, depth, l.env.TransactionState.GetRefund(), err}
 	l.logs = append(l.logs, log)
+	l.lastLogged = true
 }
 
-// OnExit is called after the call finishes to finalize the tracing.
-func (l *StructLogger) OnExit(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
+// OnFaultV2 marks the last step with the exceptional halt of its opcode. A REVERT that
+// completes also ends with an error here, but it is not a halt.
+func (l *StructLogger) OnFaultV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, depth int, err error) {
+	if !l.lastLogged || errors.Is(err, vm.ErrExecutionReverted) {
+		return
+	}
+	if last := &l.logs[len(l.logs)-1]; last.Pc == pc && last.Op == vm.OpCode(op) && last.Depth == depth {
+		last.Err, last.GasCost = err, mdgas.MdGasCost{}
+	}
+}
+
+// OnExitV2 is called after the call finishes to finalize the tracing.
+func (l *StructLogger) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {
+	l.lastLogged = false
 	if depth != 0 {
 		return
 	}
-	l.output = output
+	l.output = slices.Clone(output)
 	l.err = err
 	if l.cfg.Debug {
 		fmt.Printf("0x%x\n", output)
@@ -274,12 +290,14 @@ func FormatLogs(logs []StructLog) []StructLogRes {
 	for index := range logs {
 		trace := &logs[index]
 		formatted[index] = StructLogRes{
-			Pc:      trace.Pc,
-			Op:      trace.Op.String(),
-			Gas:     trace.Gas,
-			GasCost: trace.GasCost,
-			Depth:   trace.Depth,
-			Error:   trace.Err,
+			Pc:           trace.Pc,
+			Op:           trace.Op.String(),
+			Gas:          trace.Gas.Execution,
+			StateGas:     trace.Gas.State,
+			GasCost:      trace.GasCost.Execution,
+			StateGasCost: trace.GasCost.State,
+			Depth:        trace.Depth,
+			Error:        trace.Err,
 		}
 		if trace.Stack != nil {
 			stack := make([]string, len(trace.Stack))
@@ -311,7 +329,7 @@ func FormatLogs(logs []StructLog) []StructLogRes {
 func WriteTrace(writer io.Writer, logs []StructLog) {
 	for i := range logs {
 		log := &logs[i]
-		fmt.Fprintf(writer, "%-16spc=%08d gas=%v cost=%v", log.Op, log.Pc, log.Gas, log.GasCost)
+		fmt.Fprintf(writer, "%-16spc=%08d gas=%v cost=%v stateGasCost=%v stateGasReservoir=%v", log.Op, log.Pc, log.Gas.Execution, log.GasCost.Execution, log.GasCost.State, log.Gas.State)
 		if log.Err != nil {
 			fmt.Fprintf(writer, " ERROR: %v", log.Err)
 		}
@@ -353,97 +371,4 @@ func WriteLogs(writer io.Writer, logs []*types.Log) {
 		fmt.Fprint(writer, hex.Dump(log.Data))
 		fmt.Fprintln(writer)
 	}
-}
-
-type mdLogger struct {
-	out io.Writer
-	cfg *LogConfig
-	env *tracing.VMContext
-}
-
-// NewMarkdownLogger creates a logger which outputs information in a format adapted
-// for human readability, and is also a valid markdown table
-func NewMarkdownLogger(cfg *LogConfig, writer io.Writer) *mdLogger {
-	l := &mdLogger{writer, cfg, nil}
-	if l.cfg == nil {
-		l.cfg = &LogConfig{}
-	}
-	return l
-}
-
-func (t *mdLogger) Hooks() *tracing.Hooks {
-	return &tracing.Hooks{
-		OnTxStart:           t.OnTxStart,
-		OnSystemCallStartV2: t.OnSystemCallStartV2,
-		OnEnter:             t.OnEnter,
-		OnExit:              t.OnExit,
-		OnOpcode:            t.OnOpcode,
-		OnFault:             t.OnFault,
-	}
-}
-
-func (t *mdLogger) OnTxStart(env *tracing.VMContext, tx types.Transaction, from accounts.Address) {
-	t.env = env
-}
-
-func (t *mdLogger) OnSystemCallStartV2(env *tracing.VMContext) {
-	t.env = env
-}
-
-func (t *mdLogger) captureStartOrEnter(from, to accounts.Address, create bool, input []byte, gas uint64, value *uint256.Int) {
-	if !create {
-		fmt.Fprintf(t.out, "From: `%v`\nTo: `%v`\nData: `0x%x`\nGas: `%d`\nValue `%v` wei\n",
-			from.String(), to.String(),
-			input, gas, value)
-	} else {
-		fmt.Fprintf(t.out, "From: `%v`\nCreate at: `%v`\nData: `0x%x`\nGas: `%d`\nValue `%v` wei\n",
-			from.String(), to.String(),
-			input, gas, value)
-	}
-
-	fmt.Fprintf(t.out, `
-|  Pc   |      Op     | Cost |   Stack   |   RStack  |  Refund |
-|-------|-------------|------|-----------|-----------|---------|
-`)
-}
-
-func (t *mdLogger) OnEnter(depth int, typ byte, from accounts.Address, to accounts.Address, precompile bool, input []byte, gas uint64, value uint256.Int, code []byte) {
-	if depth != 0 {
-		return
-	}
-	create := vm.OpCode(typ) == vm.CREATE
-	t.captureStartOrEnter(from, to, create, input, gas, &value)
-}
-
-func (t *mdLogger) OnExit(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
-	if depth == 0 {
-		fmt.Fprintf(t.out, "\nOutput: `%#x`\nConsumed gas: `%d`\nError: `%v`\n",
-			output, gasUsed, err)
-	}
-}
-
-// OnOpcode also tracks SLOAD/SSTORE ops to track storage change.
-func (t *mdLogger) OnOpcode(pc uint64, op byte, gas, cost uint64, scope tracing.OpContext, rData []byte, depth int, err error) {
-	stack := scope.StackData()
-
-	fmt.Fprintf(t.out, "| %4d  | %10v  |  %3d |", pc, op, cost)
-
-	if !t.cfg.DisableStack {
-		// format stack
-		a := make([]string, 0, len(stack))
-		for _, elem := range stack {
-			a = append(a, elem.String())
-		}
-		b := fmt.Sprintf("[%v]", strings.Join(a, ","))
-		fmt.Fprintf(t.out, "%10v |", b)
-	}
-	fmt.Fprintf(t.out, "%10v |", t.env.IntraBlockState.GetRefund())
-	fmt.Fprintln(t.out, "")
-	if err != nil {
-		fmt.Fprintf(t.out, "Error: %v\n", err)
-	}
-}
-
-func (t *mdLogger) OnFault(pc uint64, op byte, gas, cost uint64, scope tracing.OpContext, depth int, err error) {
-	fmt.Fprintf(t.out, "\nError: at pc=%d, op=%v: %v\n", pc, op, err)
 }

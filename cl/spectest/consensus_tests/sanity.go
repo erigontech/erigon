@@ -26,7 +26,6 @@ import (
 
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
-	"github.com/erigontech/erigon/cl/transition/machine"
 )
 
 var SanitySlots = spectest.HandlerFunc(func(t *testing.T, root fs.FS, c spectest.TestCase) (err error) {
@@ -37,6 +36,7 @@ var SanitySlots = spectest.HandlerFunc(func(t *testing.T, root fs.FS, c spectest
 
 	testState, err := spectest.ReadBeaconState(root, c.Version(), spectest.PreSsz)
 	require.NoError(t, err)
+	freezeSibling(t, testState)
 
 	expectedState, err := spectest.ReadBeaconState(root, c.Version(), spectest.PostSsz)
 	require.NoError(t, err)
@@ -80,8 +80,11 @@ var SanityBlocks = spectest.HandlerFunc(func(t *testing.T, root fs.FS, c spectes
 	require.NoError(t, err)
 
 	var block *cltypes.SignedBeaconBlock
+	checkPrevious := func() {}
 	for _, block = range blocks {
-		err = machine.TransitionState(c.Machine, testState, block)
+		checkPrevious()
+		checkPrevious = freezeSibling(t, testState)
+		err = transitionStateWithPrecomputedCheck(t, c.Machine, testState, block)
 		if err != nil {
 			break
 		}

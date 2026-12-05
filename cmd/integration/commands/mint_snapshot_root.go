@@ -17,6 +17,7 @@
 package commands
 
 import (
+	"fmt"
 	"os"
 	"time"
 
@@ -58,44 +59,41 @@ Keep the seed off the nodes. A root is meant to stay cold — consumers
 learn its log from whoever carries one, held to the anchor this command
 prints, so the root itself never has to be online.
 
+Prints the anchor consumers pin with --snapshot.trust-roots on stdout.
 Grant a node authority under it with 'integration
 grant_snapshot_authority'.`,
-	Run: func(cmd *cobra.Command, args []string) {
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		logger := debug.SetupCobra(cmd, "integration")
 
 		if _, err := os.Stat(mintRootOutFile); err == nil {
-			logger.Error("refusing to mint over an existing root log; a second root is a second identity",
-				"path", mintRootOutFile)
-			os.Exit(1)
+			return fmt.Errorf("refusing to mint over an existing root log; a second root is a second identity path=%v", mintRootOutFile)
 		}
 		seed, err := snapshotauth.AuthoritySeedStore{Path: mintRootSeedFile}.LoadOrCreate()
 		if err != nil {
-			logger.Error("load or create seed", "path", mintRootSeedFile, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("load or create seed path=%v: %w", mintRootSeedFile, err)
 		}
 
 		rootLog, err := snapshotauth.MintRoot(cmd.Context(), seed, mintRootChain,
 			common.HexToHash(mintRootGenesisHash), time.Now())
 		if err != nil {
-			logger.Error("mint root", "chain", mintRootChain, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("mint root chain=%v: %w", mintRootChain, err)
 		}
 		raw, err := scid.MarshalLog(rootLog)
 		if err != nil {
-			logger.Error("render root log", "err", err)
-			os.Exit(1)
+			return fmt.Errorf("render root log: %w", err)
 		}
 		if err := os.WriteFile(mintRootOutFile, raw, 0o600); err != nil {
-			logger.Error("write root log", "path", mintRootOutFile, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("write root log path=%v: %w", mintRootOutFile, err)
 		}
 
 		anchor, err := snapshotauth.AnchorSpelling(rootLog)
 		if err != nil {
-			logger.Error("derive anchor", "err", err)
-			os.Exit(1)
+			return fmt.Errorf("derive anchor: %w", err)
 		}
 		logger.Info("[mint_snapshot_root] wrote root log", "path", mintRootOutFile, "seed", mintRootSeedFile)
-		logger.Info("[mint_snapshot_root] consumers pin", "trust_roots", anchor)
+		fmt.Println(anchor)
+
+		return nil
 	},
 }

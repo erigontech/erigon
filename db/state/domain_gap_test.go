@@ -18,16 +18,48 @@ package state
 
 import (
 	"math"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/background"
-	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
+
+func TestCheckFilesDBGapChecksHistory(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	for _, path := range []string{
+		"history/v1.0-accounts.2-3.v",
+		"idx/v1.0-accounts.2-3.ef",
+		"accessor/v2.0-accounts.2-3.vi",
+		"history/v1.0-accounts.1-2.v",
+		"idx/v1.0-accounts.1-2.ef",
+		"accessor/v2.0-accounts.1-2.vi",
+	} {
+		t.Run(path, func(t *testing.T) {
+			db, agg := testDbAndAggregatorv3(t, 10)
+			ranges := []testFileRange{{0, 1}, {1, 2}, {2, 3}}
+			generateStateFiles(t, agg.Dirs(), ranges)
+			generateCommitmentFile(t, agg.Dirs(), ranges)
+			require.NoError(t, dir.RemoveFile(filepath.Join(agg.Dirs().Snap, filepath.FromSlash(path))))
+			require.NoError(t, agg.OpenFolder(db))
+			tx, err := db.BeginRw(t.Context())
+			require.NoError(t, err)
+			defer tx.Rollback()
+			require.NoError(t, SavePruneValProgress(tx, agg.d[kv.AccountsDomain].History.ValuesTable, &prune.Stat{TxTo: 30}))
+			at := agg.BeginFilesRo()
+			defer at.Close()
+			err = at.CheckFilesDBGap(tx)
+			require.ErrorContains(t, err, "history accounts")
+			require.ErrorContains(t, err, "snapshots index", "a lost accessor is rebuilt, not a reason to reset the datadir")
+		})
+	}
+}
 
 // TestDomain_RmStateLatestHole reproduces the silent files<->DB gap that
 // `snapshots rm-state --latest` opens when run without `stage_exec --reset`:
@@ -36,13 +68,12 @@ import (
 // returns a STALE older value instead of surfacing the gap.
 func TestDomain_RmStateLatestHole(t *testing.T) {
 	t.Parallel()
-	logger := log.New()
 	ctx := t.Context()
 	logEvery := time.NewTicker(time.Hour)
 	defer logEvery.Stop()
 
 	const aggStep = uint64(4)
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep)
 
 	tx, err := db.BeginRw(ctx)
 	require.NoError(t, err)
@@ -52,7 +83,7 @@ func TestDomain_RmStateLatestHole(t *testing.T) {
 	v1, v2 := []byte("v1-old"), []byte("v2-latest")
 
 	drt := d.beginForTests()
-	w := drt.NewWriter()
+	w := drt.NewWriter(db)
 	require.NoError(t, w.PutWithPrev(k, v1, 1, nil))        // step 0
 	require.NoError(t, w.PutWithPrev(k, v2, aggStep+1, v1)) // step 1 (the true latest)
 	require.NoError(t, w.Flush(ctx, tx))
@@ -100,19 +131,18 @@ func TestDomain_RmStateLatestHole(t *testing.T) {
 // and never false-positives. Removing the newest file breaks that and is caught.
 func TestInvertedIndex_RmStateLatestHole(t *testing.T) {
 	t.Parallel()
-	logger := log.New()
 	ctx := t.Context()
 	logEvery := time.NewTicker(time.Hour)
 	defer logEvery.Stop()
 
 	const aggStep = uint64(4)
-	db, ii := testDbAndInvertedIndex(t, aggStep, logger)
+	db, ii := testDbAndInvertedIndex(t, aggStep)
 	tx, err := db.BeginRw(ctx)
 	require.NoError(t, err)
 	defer tx.Rollback()
 
 	ic := ii.beginForTests()
-	w := ic.NewWriter()
+	w := ic.NewWriter(db)
 	require.NoError(t, w.Add([]byte("k"), 1))         // step 0
 	require.NoError(t, w.Add([]byte("k"), aggStep+1)) // step 1
 	require.NoError(t, w.Flush(ctx, tx))
@@ -151,13 +181,12 @@ func TestInvertedIndex_RmStateLatestHole(t *testing.T) {
 // on disk, not about which of them a particular view has chosen to show.
 func TestDomain_UnwindTruncatedVisibleSetIsNotAGap(t *testing.T) {
 	t.Parallel()
-	logger := log.New()
 	ctx := t.Context()
 	logEvery := time.NewTicker(time.Hour)
 	defer logEvery.Stop()
 
 	const aggStep = uint64(4)
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep)
 
 	tx, err := db.BeginRw(ctx)
 	require.NoError(t, err)
@@ -165,7 +194,7 @@ func TestDomain_UnwindTruncatedVisibleSetIsNotAGap(t *testing.T) {
 
 	k := []byte("unwind-key")
 	drt := d.beginForTests()
-	w := drt.NewWriter()
+	w := drt.NewWriter(db)
 	require.NoError(t, w.PutWithPrev(k, []byte("v1"), 1, nil))
 	require.NoError(t, w.PutWithPrev(k, []byte("v2"), aggStep+1, []byte("v1")))
 	require.NoError(t, w.Flush(ctx, tx))
@@ -187,7 +216,8 @@ func TestDomain_UnwindTruncatedVisibleSetIsNotAGap(t *testing.T) {
 	// What an unwind does: build a view whose ceiling is the unwind target, so
 	// the step-1 file is hidden. Nothing is removed from disk.
 	dv, hv, iv := d.calcVisibleFiles(aggStep)
-	unwound := d.beginFilesRo(dv, hv, iv)
+	unwound := &DomainRoTx{}
+	d.initFilesRo(unwound, &HistoryRoTx{}, &InvertedIndexRoTx{}, dv, hv, iv)
 	defer unwound.Close()
 	require.Less(t, unwound.files.EndTxNum(), 2*aggStep,
 		"the unwind view must really be truncated, or this test proves nothing")
@@ -206,11 +236,10 @@ func TestDomain_UnwindTruncatedVisibleSetIsNotAGap(t *testing.T) {
 // hole that was never there.
 func TestDomain_HistoryBehindDomainKeepsDomainFiles(t *testing.T) {
 	t.Parallel()
-	logger := log.New()
 	ctx := t.Context()
 
 	const aggStep = uint64(4)
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep)
 
 	tx, err := db.BeginRw(ctx)
 	require.NoError(t, err)
@@ -218,7 +247,7 @@ func TestDomain_HistoryBehindDomainKeepsDomainFiles(t *testing.T) {
 
 	k := []byte("behind-key")
 	drt := d.beginForTests()
-	w := drt.NewWriter()
+	w := drt.NewWriter(db)
 	require.NoError(t, w.PutWithPrev(k, []byte("v1"), 1, nil))
 	require.NoError(t, w.PutWithPrev(k, []byte("v2"), aggStep+1, []byte("v1")))
 	require.NoError(t, w.Flush(ctx, tx))
@@ -254,13 +283,12 @@ func TestDomain_HistoryBehindDomainKeepsDomainFiles(t *testing.T) {
 // measurement reports a hole in values the .kv files cover in full.
 func TestDomain_HistoryBehindDomainIsNotAValuesGap(t *testing.T) {
 	t.Parallel()
-	logger := log.New()
 	ctx := t.Context()
 	logEvery := time.NewTicker(time.Hour)
 	defer logEvery.Stop()
 
 	const aggStep = uint64(4)
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep)
 
 	tx, err := db.BeginRw(ctx)
 	require.NoError(t, err)
@@ -268,7 +296,7 @@ func TestDomain_HistoryBehindDomainIsNotAValuesGap(t *testing.T) {
 
 	k := []byte("values-gap-key")
 	drt := d.beginForTests()
-	w := drt.NewWriter()
+	w := drt.NewWriter(db)
 	require.NoError(t, w.PutWithPrev(k, []byte("v1"), 1, nil))
 	require.NoError(t, w.PutWithPrev(k, []byte("v2"), aggStep+1, []byte("v1")))
 	require.NoError(t, w.Flush(ctx, tx))

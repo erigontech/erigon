@@ -150,10 +150,12 @@ func NewModelDriver(m *Model) *ModelDriver {
 func (d *ModelDriver) Establish(a Actor, c Coordinate, declared []Member) error {
 	return d.M.BeginEstablish(a, c, declared)
 }
+
 func (d *ModelDriver) Add(a Actor, c Coordinate, name string) error { return d.M.AddMember(a, c, name) }
 func (d *ModelDriver) Publish(a Actor, c Coordinate) error          { return d.M.Publish(a, c) }
 func (d *ModelDriver) Retire(a Actor, c Coordinate) error           { return d.M.BeginRetire(a, c) }
 func (d *ModelDriver) Invalidate(a Actor, c Coordinate) error       { return d.M.BeginInvalidate(a, c) }
+
 func (d *ModelDriver) Remove(a Actor, c Coordinate, name string) error {
 	return d.M.RemoveMember(a, c, name)
 }

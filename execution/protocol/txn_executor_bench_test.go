@@ -52,9 +52,10 @@ func BenchmarkSysCallContract(b *testing.B) {
 	chainConfig := chainspec.Mainnet.Config
 	engine := ethash.NewFaker()
 
-	newIBS := func(b *testing.B) *state.IntraBlockState {
+	newIBS := func(b *testing.B) *state.TransactionState {
 		b.Helper()
-		ibs := state.New(state.NewNoopReader())
+		ibs := state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
+		ibs.SetNoConflictDetection()
 		require.NoError(b, ibs.CreateAccount(contract, false))
 		require.NoError(b, ibs.SetCode(contract, code, tracing.CodeChangeUnspecified))
 		return ibs
@@ -64,7 +65,7 @@ func BenchmarkSysCallContract(b *testing.B) {
 		ibs := newIBS(b)
 		b.ReportAllocs()
 		for b.Loop() {
-			if _, err := SysCallContract(contract, root[:], chainConfig, ibs, header, engine, false, vm.Config{}); err != nil {
+			if _, err := SysCallContract(contract, root[:], chainConfig, ibs, header, engine, false, vm.Config{}, nil); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -75,7 +76,7 @@ func BenchmarkSysCallContract(b *testing.B) {
 		evm := NewSysCallEVM(chainConfig, vm.Config{})
 		b.ReportAllocs()
 		for b.Loop() {
-			if _, err := SysCallContractWithEVM(evm, contract, root[:], chainConfig, ibs, header, engine, false, vm.Config{}); err != nil {
+			if _, err := SysCallContractWithEVM(evm, contract, root[:], chainConfig, ibs, header, engine, false, vm.Config{}, nil); err != nil {
 				b.Fatal(err)
 			}
 		}

@@ -88,11 +88,11 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 	}
 	defer func(start time.Time) { log.Trace("Executing EVM call finished", "runtime", time.Since(start)) }(time.Now())
 
-	stateBlockNumber, hash, latest, err := rpchelper.GetBlockNumber(ctx, stateBlockNumberOrHash, tx, api._blockReader, api.filters)
+	stateBlockNumber, hash, latest, err := rpchelper.GetCanonicalBlockNumber(ctx, stateBlockNumberOrHash, tx, api._blockReader)
 	if err != nil {
 		return nil, err
 	}
-	if err := api.BaseAPI.checkPruneHistory(ctx, tx, stateBlockNumber); err != nil {
+	if err := api.BaseAPI.checkPruneStateAfterSystemTx(ctx, tx, stateBlockNumber); err != nil {
 		return nil, err
 	}
 	var stateReader state.StateReader
@@ -108,10 +108,13 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 			return nil, err
 		}
 	}
-	ibs := state.New(stateReader)
+	ibs := state.NewVersionedCall(stateReader)
 	defer ibs.Close()
 
-	parent, _ := api.headerByNumber(ctx, rpc.BlockNumber(stateBlockNumber), tx)
+	parent, err := api.headerByHashAndNumber(ctx, tx, hash, stateBlockNumber)
+	if err != nil {
+		return nil, err
+	}
 	if parent == nil {
 		return nil, fmt.Errorf("block %d(%x) not found", stateBlockNumber, hash)
 	}
@@ -149,7 +152,7 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 	if timeoutMilliSecondsPtr != nil {
 		timeoutMilliSeconds = *timeoutMilliSecondsPtr
 	}
-	timeout := time.Millisecond * time.Duration(timeoutMilliSeconds)
+	timeout := capEVMTimeout(api.evmCallTimeout, timeoutMilliSeconds)
 
 	_, storeEVM, cleanup := setupEVMTimeout(ctx, timeout)
 	defer cleanup()
@@ -163,7 +166,8 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 	defer crypto.ReturnToPool(bundleHash)
 
 	results := make([]map[string]any, 0, len(txs))
-	for _, txn := range txs {
+	for i, txn := range txs {
+		ibs.SetTxContext(blockCtx.BlockNumber, i)
 		msg, err := txn.AsMessage(*signer, header.BaseFee, rules)
 		if err != nil {
 			return nil, err
@@ -181,7 +185,7 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 		if evm.Cancelled() {
 			return nil, fmt.Errorf("execution aborted (timeout = %v)", timeout)
 		}
-		if err := ibs.FinalizeTx(rules, state.NewNoopWriter()); err != nil {
+		if err := ethapi.FinalizeCallTx(ibs, rules); err != nil {
 			return nil, err
 		}
 
@@ -221,7 +225,7 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 			return nil, err
 		}
 	} else {
-		blockNum, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(number), tx, api._blockReader, api.filters)
+		blockNum, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(number), tx, api._blockReader)
 		if err != nil {
 			if errors.As(err, &rpc.BlockNotFoundErr{}) {
 				return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
@@ -231,7 +235,7 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 		if err := api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum); err != nil {
 			return nil, err
 		}
-		b, err = api.blockByNumber(ctx, rpc.BlockNumber(blockNum), tx)
+		b, err = api.readBlockByNumber(ctx, tx, blockNum, true)
 		if err != nil {
 			if errors.As(err, &rpc.BlockNotFoundErr{}) {
 				return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
@@ -242,12 +246,38 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 	if b == nil {
 		return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
 	}
-	response := ethapi.RPCMarshalBlock(b, true, fullTx)
+	response, err := api.marshalBlock(ctx, tx, b, fullTx, number != rpc.PendingBlockNumber)
+	if err != nil {
+		return nil, err
+	}
 	if number == rpc.PendingBlockNumber {
 		response.MarkPending()
 	}
 
 	return response, nil
+}
+
+func (api *BaseAPI) marshalBlock(ctx context.Context, tx kv.TemporalTx, block *types.Block, fullTx, useReceipts bool) (*ethapi.RPCBlock, error) {
+	if fullTx {
+		for i, txn := range block.Transactions() {
+			if txn.Type() != types.FrameTxType {
+				continue
+			}
+			blobFee, err := api.frameBlobBaseFee(ctx, tx, block.HeaderNoCopy(), block.Transactions()[i:]...)
+			if err != nil {
+				return nil, err
+			}
+			var receipts types.Receipts
+			if useReceipts {
+				receipts, err = api.canonicalReceiptsGasUsed(ctx, tx, block)
+				if err != nil {
+					return nil, err
+				}
+			}
+			return ethapi.RPCMarshalBlockWithFramePrices(block, true, true, blobFee, receipts), nil
+		}
+	}
+	return ethapi.RPCMarshalBlock(block, true, fullTx), nil
 }
 
 // GetHeaderByNumber implements eth_getHeaderByNumber. Returns a block's header given a block
@@ -313,7 +343,7 @@ func (api *APIImpl) GetBlockByHash(ctx context.Context, numberOrHash rpc.BlockNu
 	}
 	defer tx.Rollback()
 
-	blockNumber, _, _, err := rpchelper.GetBlockNumber(ctx, numberOrHash, tx, api._blockReader, api.filters)
+	blockNumber, _, _, err := rpchelper.GetBlockNumber(ctx, numberOrHash, tx, api._blockReader)
 	if err != nil {
 		return nil, nil
 	}
@@ -323,7 +353,7 @@ func (api *APIImpl) GetBlockByHash(ctx context.Context, numberOrHash rpc.BlockNu
 		return nil, err
 	}
 
-	block, err := api.blockByHashWithSenders(ctx, tx, hash)
+	block, err := api.readBlockByHash(ctx, tx, hash, true)
 	if err != nil {
 		return nil, err
 	}
@@ -332,7 +362,10 @@ func (api *APIImpl) GetBlockByHash(ctx context.Context, numberOrHash rpc.BlockNu
 	}
 	number := block.NumberU64()
 
-	response := ethapi.RPCMarshalBlock(block, true, fullTx)
+	response, err := api.marshalBlock(ctx, tx, block, fullTx, true)
+	if err != nil {
+		return nil, err
+	}
 	if int64(number) == rpc.PendingBlockNumber.Int64() {
 		response.MarkPending()
 	}
@@ -372,10 +405,10 @@ func blockAccessListPrunedHistoryError() *rpc.CustomError {
 }
 
 func (api *BaseAPI) blockAccessListBytes(ctx context.Context, tx kv.TemporalTx, numberOrHash rpc.BlockNumberOrHash) ([]byte, error) {
-	if numberOrHash.BlockNumber != nil && *numberOrHash.BlockNumber == rpc.PendingBlockNumber {
+	if numberOrHash.IsPending() {
 		return nil, errBlockAccessListNotFound
 	}
-	blockNum, blockHash, _, err := rpchelper.GetCanonicalBlockNumber(ctx, numberOrHash, tx, api._blockReader, api.filters)
+	blockNum, blockHash, _, err := rpchelper.GetCanonicalBlockNumber(ctx, numberOrHash, tx, api._blockReader)
 	if err != nil {
 		if errors.As(err, &rpc.BlockNotFoundErr{}) {
 			return nil, errBlockAccessListNotFound
@@ -401,8 +434,8 @@ func (api *BaseAPI) blockAccessListBytes(ctx context.Context, tx kv.TemporalTx, 
 		return nil, err
 	}
 	if len(data) == 0 {
-		data, err = api.balRegenerator.GetBlockAccessListBytes(ctx, chainConfig, tx, blockHash, blockNum)
-		if errors.Is(err, state.PrunedError) {
+		data, err = api.balRegenerator.GetBlockAccessListBytes(ctx, chainConfig, tx, blockHash, blockNum, nil)
+		if errors.Is(err, state.ErrPruned) {
 			return nil, blockAccessListPrunedHistoryError()
 		}
 		if err != nil {
@@ -437,16 +470,11 @@ func (api *APIImpl) GetBlockTransactionCountByNumber(ctx context.Context, blockN
 		return &n, nil
 	}
 
-	blockNum, blockHash, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(blockNr), tx, api._blockReader, nil)
+	blockNum, blockHash, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(blockNr), tx, api._blockReader)
 	if err != nil {
 		if errors.As(err, &rpc.BlockNotFoundErr{}) {
 			return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
 		}
-		return nil, err
-	}
-
-	err = api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum)
-	if err != nil {
 		return nil, err
 	}
 
@@ -480,16 +508,11 @@ func (api *APIImpl) GetBlockTransactionCountByHash(ctx context.Context, blockHas
 	}
 	defer tx.Rollback()
 
-	blockNum, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHash{BlockHash: &blockHash}, tx, api._blockReader, nil)
+	blockNum, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHash{BlockHash: &blockHash}, tx, api._blockReader)
 	if err != nil {
 		// (Compatibility) Every other node just return `null` for when the block does not exist.
 		log.Debug("eth_getBlockTransactionCountByHash GetBlockNumber failed", "err", err)
 		return nil, nil
-	}
-
-	err = api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum)
-	if err != nil {
-		return nil, err
 	}
 
 	body, txCount, err := api._blockReader.Body(ctx, tx, blockHash, blockNum)

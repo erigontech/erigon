@@ -110,7 +110,7 @@ func Benchmark_SharedDomains_GetLatest(t *testing.B) {
 			err = domains.Flush(ctx, rwTx)
 			require.NoError(t, err)
 			if i/stepSize > 3 {
-				err = agg.BuildFiles(db, i-(2*stepSize), unboundedFinalityCtx)
+				err = agg.BuildFiles(db, i-(2*stepSize), collateAll)
 				require.NoError(t, err)
 			}
 		}
@@ -262,6 +262,7 @@ func generateTestDataForDomainCommitment(tb testing.TB, keySize1, keySize2, tota
 
 	return doms
 }
+
 func generateRandomKey(r *rndGen, size uint64) string {
 	return string(generateRandomKeyBytes(r, size))
 }
@@ -313,6 +314,7 @@ func generateArbitraryValueUpdates(r *rndGen, totalTx, keyTxsLimit, maxSize uint
 
 	return updates
 }
+
 func generateRandomTxNum(r *rndGen, maxTxNum uint64, usedTxNums map[uint64]bool) uint64 {
 	txNum := uint64(r.IntN(int(maxTxNum)))
 	for usedTxNums[txNum] {
@@ -363,7 +365,7 @@ func BenchmarkPruneSmallBatches(b *testing.B) {
 	domains.Close()
 
 	// Build snapshot files so there is data to prune
-	err = agg.BuildFiles(db, maxTx, unboundedFinalityCtx)
+	err = agg.BuildFiles(db, maxTx, collateAll)
 	require.NoError(b, err)
 
 	b.ResetTimer()
@@ -411,6 +413,9 @@ func generateSharedDomainsUpdatesForBench(b *testing.B, domains *execctx.SharedD
 		key, existed := getKey()
 
 		r := rnd.IntN(101)
+		if (r <= 33 || r > 80) && len(key) > length.Addr {
+			key = key[:length.Addr]
+		}
 		switch {
 		case r <= 33:
 			acc := accounts3.Account{

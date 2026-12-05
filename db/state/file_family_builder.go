@@ -91,7 +91,7 @@ func staticFilesToFamily(dom kv.Domain, sf StaticFiles, txFrom, txTo uint64) (*D
 
 	history := newFilesItem(txFrom, txTo)
 	history.decompressor = sf.historyDecomp
-	history.index = sf.historyIdx
+	history.vAccessor = sf.historyIdx
 
 	return NewDomainFileFamily(dom, values, index, history)
 }

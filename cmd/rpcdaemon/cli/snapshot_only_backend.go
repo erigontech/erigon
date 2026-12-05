@@ -19,7 +19,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 
 	"google.golang.org/grpc"
 
@@ -71,7 +70,7 @@ func (b *snapshotOnlyBackend) Subscribe(context.Context, func(*remoteproto.Subsc
 	return errNotServedSnapshotOnly
 }
 
-func (b *snapshotOnlyBackend) SubscribeLogs(context.Context, func(*remoteproto.SubscribeLogsReply), *atomic.Value) error {
+func (b *snapshotOnlyBackend) SubscribeLogs(context.Context, func(*remoteproto.SubscribeLogsReply), func(func(*remoteproto.LogsFilterRequest) error)) error {
 	return errNotServedSnapshotOnly
 }
 

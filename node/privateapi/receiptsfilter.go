@@ -22,11 +22,16 @@ import (
 	"io"
 	"sync"
 
+	"github.com/holiman/uint256"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/notifications"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/ethutils"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/node/shards"
@@ -38,6 +43,8 @@ type ReceiptsFilterAggregator struct {
 	receiptsFilterLock sync.Mutex
 	nextFilterId       uint64
 	events             *shards.Events
+	chainConfig        *chain.Config
+	signer             *types.Signer
 }
 
 type ReceiptsFilter struct {
@@ -46,7 +53,7 @@ type ReceiptsFilter struct {
 	sender      remoteproto.ETHBACKEND_SubscribeReceiptsServer
 }
 
-func NewReceiptsFilterAggregator(events *shards.Events) *ReceiptsFilterAggregator {
+func NewReceiptsFilterAggregator(events *shards.Events, chainConfig *chain.Config) *ReceiptsFilterAggregator {
 	return &ReceiptsFilterAggregator{
 		aggReceiptsFilter: ReceiptsFilter{
 			txHashes: make(map[common.Hash]int),
@@ -54,6 +61,8 @@ func NewReceiptsFilterAggregator(events *shards.Events) *ReceiptsFilterAggregato
 		receiptsFilters: make(map[uint64]*ReceiptsFilter),
 		nextFilterId:    0,
 		events:          events,
+		chainConfig:     chainConfig,
+		signer:          types.LatestSigner(chainConfig),
 	}
 }
 
@@ -75,17 +84,31 @@ func (a *ReceiptsFilterAggregator) checkEmpty() {
 	a.events.EmptyReceiptSubscription(isEmpty)
 }
 
-func (a *ReceiptsFilterAggregator) removeReceiptsFilter(filterId uint64, filter *ReceiptsFilter) {
+func (a *ReceiptsFilterAggregator) removeReceiptsFilter(filterId uint64) {
 	a.receiptsFilterLock.Lock()
 	defer a.receiptsFilterLock.Unlock()
+	a.removeReceiptsFilterLocked(filterId)
+}
+
+func (a *ReceiptsFilterAggregator) removeReceiptsFilterLocked(filterId uint64) {
+	filter, ok := a.receiptsFilters[filterId]
+	if !ok {
+		return
+	}
 	a.subtractReceiptsFilters(filter)
 	delete(a.receiptsFilters, filterId)
 	a.checkEmpty()
 }
 
-func (a *ReceiptsFilterAggregator) updateReceiptsFilter(filter *ReceiptsFilter, filterReq *remoteproto.ReceiptsFilterRequest) {
+// updateReceiptsFilter applies filterReq and, if it asks, acks it on the stream. The ack
+// is sent under receiptsFilterLock like every receipt, so the stream has one sender at a time.
+func (a *ReceiptsFilterAggregator) updateReceiptsFilter(filterId uint64, filterReq *remoteproto.ReceiptsFilterRequest) error {
 	a.receiptsFilterLock.Lock()
 	defer a.receiptsFilterLock.Unlock()
+	filter, ok := a.receiptsFilters[filterId]
+	if !ok {
+		return nil
+	}
 	a.subtractReceiptsFilters(filter)
 	filter.txHashes = make(map[common.Hash]int)
 
@@ -107,6 +130,10 @@ func (a *ReceiptsFilterAggregator) updateReceiptsFilter(filter *ReceiptsFilter, 
 
 	a.addReceiptsFilters(filter)
 	a.checkEmpty()
+	if !filterReq.GetAck() {
+		return nil
+	}
+	return filter.sender.Send(&remoteproto.SubscribeReceiptsReply{FilterApplied: true})
 }
 
 func (a *ReceiptsFilterAggregator) addReceiptsFilters(filter *ReceiptsFilter) {
@@ -127,12 +154,14 @@ func (a *ReceiptsFilterAggregator) subtractReceiptsFilters(filter *ReceiptsFilte
 }
 
 func (a *ReceiptsFilterAggregator) subscribeReceipts(server remoteproto.ETHBACKEND_SubscribeReceiptsServer) error {
-	filterId, filter := a.insertReceiptsFilter(server)
-	defer a.removeReceiptsFilter(filterId, filter)
+	filterId, _ := a.insertReceiptsFilter(server)
+	defer a.removeReceiptsFilter(filterId)
 	var filterReq *remoteproto.ReceiptsFilterRequest
 	var recvErr error
 	for filterReq, recvErr = server.Recv(); recvErr == nil; filterReq, recvErr = server.Recv() {
-		a.updateReceiptsFilter(filter, filterReq)
+		if err := a.updateReceiptsFilter(filterId, filterReq); err != nil {
+			return fmt.Errorf("acking receipts filter request: %w", err)
+		}
 	}
 	if !errors.Is(recvErr, io.EOF) {
 		return fmt.Errorf("receiving receipts filter request: %w", recvErr)
@@ -145,7 +174,7 @@ func (a *ReceiptsFilterAggregator) subscribeReceipts(server remoteproto.ETHBACKE
 func (a *ReceiptsFilterAggregator) distributeReceipts(receipts []*notifications.ReceiptNotification) {
 	a.receiptsFilterLock.Lock()
 	defer a.receiptsFilterLock.Unlock()
-	filtersToDelete := make(map[uint64]*ReceiptsFilter)
+	filtersToDelete := make(map[uint64]struct{})
 	// Each stream's latest receipt is held back until the next one shows whether it ends its block.
 	held := make(map[uint64]*remoteproto.SubscribeReceiptsReply)
 	send := func(filterId uint64, reply *remoteproto.SubscribeReceiptsReply, lastInBlock bool) {
@@ -154,7 +183,7 @@ func (a *ReceiptsFilterAggregator) distributeReceipts(receipts []*notifications.
 			reply.LastInBlock = true
 		}
 		if err := a.receiptsFilters[filterId].sender.Send(reply); err != nil {
-			filtersToDelete[filterId] = a.receiptsFilters[filterId]
+			filtersToDelete[filterId] = struct{}{}
 		}
 	}
 	for _, rn := range receipts {
@@ -173,7 +202,7 @@ func (a *ReceiptsFilterAggregator) distributeReceipts(receipts []*notifications.
 				}
 			}
 			if reply == nil {
-				reply = receiptNotificationToProto(rn)
+				reply = a.receiptNotificationToProto(rn)
 			}
 			if prev := held[filterId]; prev != nil {
 				send(filterId, prev, prev.BlockNumber != reply.BlockNumber)
@@ -184,14 +213,13 @@ func (a *ReceiptsFilterAggregator) distributeReceipts(receipts []*notifications.
 	for filterId, reply := range held {
 		send(filterId, reply, true)
 	}
-	for filterId, filter := range filtersToDelete {
-		a.subtractReceiptsFilters(filter)
-		delete(a.receiptsFilters, filterId)
+	for filterId := range filtersToDelete {
+		a.removeReceiptsFilterLocked(filterId)
 	}
 }
 
 // receiptNotificationToProto converts a native ReceiptNotification to protobuf for gRPC.
-func receiptNotificationToProto(rn *notifications.ReceiptNotification) *remoteproto.SubscribeReceiptsReply {
+func (a *ReceiptsFilterAggregator) receiptNotificationToProto(rn *notifications.ReceiptNotification) *remoteproto.SubscribeReceiptsReply {
 	receipt := rn.Receipt
 	blockNum := receipt.BlockNumber.Uint64()
 	var blockTimestamp uint64
@@ -205,7 +233,6 @@ func receiptNotificationToProto(rn *notifications.ReceiptNotification) *remotepr
 		protoLogs = append(protoLogs, logNotificationToProto(&notifications.LogNotification{
 			Log:            l,
 			BlockTimestamp: blockTimestamp,
-			Removed:        rn.Removed,
 		}))
 	}
 
@@ -223,6 +250,17 @@ func receiptNotificationToProto(rn *notifications.ReceiptNotification) *remotepr
 		BlobGasUsed:       receipt.BlobGasUsed,
 	}
 
+	if receipt.Payer != nil {
+		protoReceipt.Payer = gointerfaces.ConvertAddressToH160(*receipt.Payer)
+	}
+	for _, frame := range receipt.FrameReceipts {
+		logs := make([]*remoteproto.SubscribeLogsReply, 0, len(frame.Logs))
+		for _, l := range frame.Logs {
+			logs = append(logs, logNotificationToProto(&notifications.LogNotification{Log: l, BlockTimestamp: blockTimestamp}))
+		}
+		protoReceipt.FrameReceipts = append(protoReceipt.FrameReceipts, &remoteproto.FrameReceipt{Status: frame.Status, ExecutionGasUsed: frame.GasUsed.Execution, StateGasUsed: frame.GasUsed.State, Logs: logs})
+	}
+
 	// Add contract address if present
 	if receipt.ContractAddress != (common.Address{}) {
 		protoReceipt.ContractAddress = gointerfaces.ConvertAddressToH160(receipt.ContractAddress)
@@ -230,8 +268,7 @@ func receiptNotificationToProto(rn *notifications.ReceiptNotification) *remotepr
 
 	// Add transaction data (from/to)
 	if rn.Tx != nil {
-		signer := types.MakeSigner(nil, blockNum, 0)
-		if sender, err := rn.Tx.Sender(*signer); err == nil {
+		if sender, err := rn.Tx.Sender(*a.signer); err == nil {
 			protoReceipt.From = gointerfaces.ConvertAddressToH160(sender.Value())
 		}
 		if to := rn.Tx.GetTo(); to != nil {
@@ -251,5 +288,30 @@ func receiptNotificationToProto(rn *notifications.ReceiptNotification) *remotepr
 		}
 	}
 
+	// The RPC side has neither the transaction nor the chain config the fees are derived from.
+	if rn.Tx != nil && rn.Header != nil {
+		var blobPrice *uint256.Int
+		if numBlobs := len(rn.Tx.GetBlobHashes()); numBlobs > 0 {
+			blobPrice = a.blobGasPrice(rn.Tx, rn.Header)
+			protoReceipt.BlobGasUsed = misc.GetBlobGasUsed(numBlobs)
+			if blobPrice != nil {
+				protoReceipt.BlobGasPrice = gointerfaces.ConvertUint256IntToH256(blobPrice)
+			}
+		}
+		protoReceipt.EffectiveGasPrice = gointerfaces.ConvertUint256IntToH256(ethutils.ReceiptGasPrice(rn.Tx, receipt.GasUsed, rn.Header.BaseFee, blobPrice))
+	}
+
 	return protoReceipt
+}
+
+func (a *ReceiptsFilterAggregator) blobGasPrice(txn types.Transaction, header *types.Header) *uint256.Int {
+	if header.ExcessBlobGas == nil {
+		return nil
+	}
+	price, err := misc.GetBlobGasPrice(a.chainConfig, *header.ExcessBlobGas, header.Time)
+	if err != nil {
+		log.Warn("[rpc] cannot derive the blob gas price of a subscribed receipt", "err", err, "txHash", txn.Hash())
+		return nil
+	}
+	return &price
 }

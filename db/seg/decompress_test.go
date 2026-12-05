@@ -362,7 +362,7 @@ func prepareLoremDictUncompressed(t *testing.T) *Decompressor {
 }
 
 func TestUncompressed(t *testing.T) {
-	var loremStrings = append(strings.Split(rmNewLine(lorem), " "), "") // including emtpy string - to trigger corner cases
+	loremStrings := append(strings.Split(rmNewLine(lorem), " "), "") // including emtpy string - to trigger corner cases
 	d := prepareLoremDictUncompressed(t)
 	defer d.Close()
 	g := d.MakeGetter()
@@ -394,7 +394,7 @@ func TestUncompressed(t *testing.T) {
 	})
 	t.Run("BinarySearch end of file", func(t *testing.T) {
 		require := require.New(t)
-		//last word is `voluptate`
+		// last word is `voluptate`
 		_, ok := g.BinarySearch([]byte("voluptate"), d.Count(), func(i uint64) (offset uint64) { return offsets[i] })
 		require.True(ok)
 		k, _ := g.Next(nil)
@@ -409,7 +409,7 @@ func TestUncompressed(t *testing.T) {
 
 	t.Run("BinarySearch begin of file", func(t *testing.T) {
 		require := require.New(t)
-		//first word is ``
+		// first word is ``
 		_, ok := g.BinarySearch([]byte(""), d.Count(), func(i uint64) (offset uint64) { return offsets[i] })
 		require.True(ok)
 		k, _ := g.Next(nil)
@@ -420,11 +420,10 @@ func TestUncompressed(t *testing.T) {
 		k, _ = g.Next(nil)
 		require.Empty(string(k))
 	})
-
 }
 
 func TestDecompressor_OpenCorrupted(t *testing.T) {
-	var loremStrings = append(strings.Split(rmNewLine(lorem), " "), "") // including emtpy string - to trigger corner cases
+	loremStrings := append(strings.Split(rmNewLine(lorem), " "), "") // including emtpy string - to trigger corner cases
 	logger := log.New()
 	tmpDir := t.TempDir()
 
@@ -520,7 +519,7 @@ func TestDecompressor_OpenCorrupted(t *testing.T) {
 		require.NoError(t, err)
 
 		fpath := filepath.Join(tmpDir, "1gibberish")
-		err = os.WriteFile(fpath, aux, 0644)
+		err = os.WriteFile(fpath, aux, 0o644)
 		require.NoError(t, err)
 
 		d, err := NewDecompressor(fpath)
@@ -532,7 +531,7 @@ func TestDecompressor_OpenCorrupted(t *testing.T) {
 		require.NoError(t, err)
 
 		aux = make([]byte, compressedMinSize)
-		err = os.WriteFile(fpath, aux, 0644)
+		err = os.WriteFile(fpath, aux, 0o644)
 		require.NoError(t, err)
 
 		d, err = NewDecompressor(fpath)
@@ -548,7 +547,7 @@ func TestDecompressor_OpenCorrupted(t *testing.T) {
 		binary.BigEndian.PutUint64(aux[16:24], 10) // pattern dict size in bytes
 
 		fpath := filepath.Join(tmpDir, "invalidPatternDictionarySize")
-		err := os.WriteFile(fpath, aux, 0644)
+		err := os.WriteFile(fpath, aux, 0o644)
 		require.NoError(t, err)
 
 		d, err := NewDecompressor(fpath)
@@ -564,7 +563,7 @@ func TestDecompressor_OpenCorrupted(t *testing.T) {
 		binary.BigEndian.PutUint64(aux[24:32], 10) // dict size in bytes
 
 		fpath := filepath.Join(tmpDir, "invalidDictionarySize")
-		err := os.WriteFile(fpath, aux, 0644)
+		err := os.WriteFile(fpath, aux, 0o644)
 		require.NoError(t, err)
 
 		d, err := NewDecompressor(fpath)
@@ -581,12 +580,25 @@ func TestDecompressor_OpenCorrupted(t *testing.T) {
 		// dict size in bytes 0
 
 		fpath := filepath.Join(tmpDir, "fileSizeShouldBeMinimal")
-		err := os.WriteFile(fpath, aux, 0644)
+		err := os.WriteFile(fpath, aux, 0o644)
 		require.NoError(t, err)
 
 		d, err := NewDecompressor(fpath)
 		require.ErrorIsf(t, err, &ErrCompressedFileCorrupted{},
 			"file contains incorrect dictionary size in bytes, got error %v", err)
+		require.Nil(t, d)
+	})
+	t.Run("truncatedAfterPatternDictionary", func(t *testing.T) {
+		aux := make([]byte, 32)
+		binary.BigEndian.PutUint64(aux[16:24], 1) // pattern dict size in bytes
+		aux[24] = 1
+
+		fpath := filepath.Join(tmpDir, "truncatedAfterPatternDictionary")
+		err := os.WriteFile(fpath, aux, 0o644)
+		require.NoError(t, err)
+
+		d, err := NewDecompressor(fpath)
+		require.ErrorIsf(t, err, &ErrCompressedFileCorrupted{}, "got error %v", err)
 		require.Nil(t, d)
 	})
 }
@@ -1385,4 +1397,72 @@ func TestGetterNextRejectsUnderflowedWordLen(t *testing.T) {
 	buf, offset := g.Next([]byte{1, 2, 3})
 	require.Nil(t, buf)
 	require.Zero(t, offset)
+}
+
+func TestDecompressorTruncatedDictVarint(t *testing.T) {
+	// A 0x80 byte starts a varint that never terminates; 0x01 is a complete one-byte varint.
+	patternDict := func(dict ...byte) []byte {
+		aux := make([]byte, 24+len(dict)+8)                       // trailing bytes hold the position dict size
+		binary.BigEndian.PutUint64(aux[16:24], uint64(len(dict))) // pattern dict size in bytes
+		copy(aux[24:], dict)
+		return aux
+	}
+	positionDict := func(dict ...byte) []byte {
+		aux := make([]byte, 24+8+len(dict))
+		binary.BigEndian.PutUint64(aux[24:32], uint64(len(dict))) // position dict size in bytes
+		copy(aux[32:], dict)
+		return aux
+	}
+
+	for name, tc := range map[string]struct {
+		file   []byte
+		reason string
+	}{
+		"patternDepth":  {patternDict(0x80), "invalid pattern depth varint"},
+		"patternLength": {patternDict(0x01, 0x80), "invalid pattern length varint"},
+		"positionDepth": {positionDict(0x80), "invalid position depth varint"},
+		"positionValue": {positionDict(0x01, 0x80), "invalid position varint"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fpath := filepath.Join(t.TempDir(), name)
+			require.NoError(t, os.WriteFile(fpath, tc.file, 0o644))
+
+			d, err := NewDecompressor(fpath)
+			require.ErrorIs(t, err, &ErrCompressedFileCorrupted{})
+			require.Nil(t, d)
+
+			var corrupted *ErrCompressedFileCorrupted
+			require.ErrorAs(t, err, &corrupted)
+			require.Contains(t, corrupted.Reason, tc.reason)
+		})
+	}
+}
+
+func TestDecompressorRejectsDepthsOutOfTreeOrder(t *testing.T) {
+	t.Run("patterns", func(t *testing.T) {
+		dict := []byte{50, 0, 1, 0}
+		aux := make([]byte, 24+len(dict)+8)
+		binary.BigEndian.PutUint64(aux[16:24], uint64(len(dict)))
+		copy(aux[24:], dict)
+
+		fpath := filepath.Join(t.TempDir(), "patternDepths")
+		require.NoError(t, os.WriteFile(fpath, aux, 0o644))
+
+		d, err := NewDecompressor(fpath)
+		require.ErrorIs(t, err, &ErrCompressedFileCorrupted{})
+		require.Nil(t, d)
+	})
+	t.Run("positions", func(t *testing.T) {
+		dict := []byte{50, 0, 1, 1}
+		aux := make([]byte, 24+8+len(dict))
+		binary.BigEndian.PutUint64(aux[24:32], uint64(len(dict)))
+		copy(aux[32:], dict)
+
+		fpath := filepath.Join(t.TempDir(), "positionDepths")
+		require.NoError(t, os.WriteFile(fpath, aux, 0o644))
+
+		d, err := NewDecompressor(fpath)
+		require.ErrorIs(t, err, &ErrCompressedFileCorrupted{})
+		require.Nil(t, d)
+	})
 }

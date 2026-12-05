@@ -129,13 +129,21 @@ Only replace these values when the user explicitly requests another release.
 5. **Install Dockerfile.local** for local builds:
    Ensure `clients/erigon/Dockerfile.local` exists with the correct content.
    Key requirements:
-   - Base image: `golang:1.25.7-trixie` (Debian, not Alpine)
+   - Base image: read it from the repo rather than pinning it here, because a
+     second copy of the Go version goes stale the moment `go.mod` moves and the
+     build then fails with "go.mod requires go >= X":
+     ```bash
+     BUILDER_IMAGE=$(sed -n 's/^ARG BUILDER_IMAGE="\([^"]*\)".*/\1/p' "$ERIGON_PATH/Dockerfile" | head -1)
+     ```
+     Debian, not Alpine. If that yields nothing, fall back to the `go` line in
+     `go.mod`: `golang:<major.minor>-trixie`.
    - Build command: `make erigon`
    - Runtime: `debian:13-slim` with `bash curl jq libstdc++6 libgcc-s1`
 
-   If `clients/erigon/Dockerfile.local` doesn't already exist, write the correct version:
+   If `clients/erigon/Dockerfile.local` doesn't already exist, write it with
+   that image substituted for `${BUILDER_IMAGE}`:
    ```dockerfile
-   FROM golang:1.25.7-trixie AS builder
+   FROM ${BUILDER_IMAGE} AS builder
    ARG local_path=erigon
    COPY $local_path erigon
    RUN apt-get update && apt-get install -y bash build-essential ca-certificates git \
@@ -162,8 +170,7 @@ Only replace these values when the user explicitly requests another release.
 6b. **EngineX client configuration:**
    Mirror the selected row from `.github/workflows/test-hive-eest.yml`. For every
    stable or devnet EngineX run, patch `clients/erigon/erigon.sh` with
-   `--fcu.background.prune=false --fcu.timeout=0`. Devnet runs also bake
-   `ERIGON_EXEC3_PARALLEL=true` into the client image. Add `--experimental.bal`
+   `--fcu.background.prune=false --fcu.timeout=0`. Add `--experimental.bal`
    only for the Amsterdam family; use a separate client image when running it
    alongside other EngineX families.
 

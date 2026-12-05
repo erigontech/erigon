@@ -35,10 +35,10 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/execution/builder/buildercfg"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/p2p/p2pcfg"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash/ethashcfg"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/rpc/gasprice/gaspricecfg"
@@ -80,15 +80,15 @@ var LightClientGPO = gaspricecfg.Config{
 // Defaults contains default settings for use on the Ethereum main net.
 var Defaults = Config{
 	Sync: Sync{
-		ExecWorkerCount:            dbg.Exec3Workers, //only half of CPU, other half will spend for snapshots build/merge/prune
-		BodyCacheLimit:             256 * 1024 * 1024,
-		BodyDownloadTimeoutSeconds: 2,
-		//LoopBlockLimit:             100_000,
+		ExecWorkerCount: dbg.Exec3Workers, // only half of CPU, other half will spend for snapshots build/merge/prune
+		BodyCacheLimit:  256 * 1024 * 1024,
+		// LoopBlockLimit:             100_000,
 		ParallelStateFlushing:    true,
 		ChaosMonkey:              false,
 		AlwaysGenerateChangesets: !dbg.BatchCommitments,
 		MaxReorgDepth:            dbg.MaxReorgDepth,
 		PersistReceiptsCacheV2:   true,
+		BlockDownload:            p2pcfg.DefaultBlockDownload,
 	},
 	Ethash: ethashcfg.Config{
 		CachesInMem:      2,
@@ -240,6 +240,20 @@ type BlocksFreezing struct {
 	// development identity, whose signing key is published.
 	TrustRoots string
 
+	// SignatureSuites overrides the chain's signature policy
+	// (--snapshot.signature-suites): the suite new identities are minted in
+	// first, then any further suites to accept. Empty uses the chain's
+	// policy, which a fork inherits from its parent.
+	SignatureSuites string
+
+	// SwarmAuth closes the snapshot swarm (--snapshot.swarm-auth): peers
+	// reach this node only over an authenticated QUIC socket, and only
+	// with a grant from a configured trust root. Off by default, because
+	// on a public chain a snapshot is public and more seeders is better;
+	// on a private rollup or fork, knowing an info-hash would otherwise be
+	// enough to read the chain's data.
+	SwarmAuth bool
+
 	// QuorumFloor overrides the canonical quorum floor Q_floor — the
 	// minimum number of distinct trust-verified publishers that must
 	// advertise an entry before it is promoted to canonical
@@ -326,8 +340,11 @@ type Config struct {
 	BadBlockHash common.Hash // hash of the block marked as bad
 
 	Snapshot     BlocksFreezing
-	Downloader   *downloadercfg.Cfg
 	CaplinConfig clparams.CaplinConfig
+
+	// TorrentTrackerPort is the UDP port this node serves a BitTorrent
+	// tracker on, advertised in the "tr" ENR entry. Zero serves none.
+	TorrentTrackerPort int
 
 	Dirs datadir.Dirs
 
@@ -375,8 +392,10 @@ type Config struct {
 	// Whether to avoid overriding chain config already stored in the DB
 	KeepStoredChainConfig bool
 
-	// Account Abstraction
-	AllowAA bool
+	// GenesisFromFile marks a genesis supplied through --override.genesis.
+	// On restart, its block hash after fork overrides must match the stored genesis hash.
+	// The chain config may differ, subject to the writer's compatibility checks.
+	GenesisFromFile bool
 
 	// fork choice update timeout
 	FcuTimeout         time.Duration
@@ -417,11 +436,10 @@ type Sync struct {
 	ExecWorkerCount  int
 	ReconWorkerCount int
 
-	BodyCacheLimit             datasize.ByteSize
-	BodyDownloadTimeoutSeconds int // TODO: change to duration
-	BreakAfterStage            string
-	LoopBlockLimit             uint
-	ParallelStateFlushing      bool
+	BodyCacheLimit        datasize.ByteSize
+	BreakAfterStage       string
+	LoopBlockLimit        uint
+	ParallelStateFlushing bool
 
 	ChaosMonkey              bool
 	AlwaysGenerateChangesets bool
@@ -431,4 +449,20 @@ type Sync struct {
 	SnapshotDownloadToBlock  uint64 // exclusive [0,toBlock)
 
 	SlowBlockThreshold *time.Duration
+
+	BlockDownload p2pcfg.BlockDownload
+
+	// ExecutionPathReporter, when set, is told how each executed block runs.
+	ExecutionPathReporter func(BlockExecutionPath) `toml:"-"`
+}
+
+// BlockExecutionPath is the executor a block runs on. Reason says why a block
+// runs sequentially, and AccessList whether its access list seeds the parallel
+// scheduler.
+type BlockExecutionPath struct {
+	Number     uint64
+	Hash       common.Hash
+	Path       string // "parallel" or "sequential"
+	Reason     string
+	AccessList bool
 }

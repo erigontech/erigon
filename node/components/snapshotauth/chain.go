@@ -175,7 +175,7 @@ func (v *Verifier) Verify(leafCBOR []byte, audience []byte, requireCaps []string
 	// publisher identity would be fooled by a crafted UCAN with
 	// issuer != audience, so reject that shape here.
 	if leafHasContentHashCap(leaf) && !equalBytes(leaf.Issuer, leaf.Audience) {
-		return nil, fmt.Errorf("Content UCAN leaf must be self-issued (issuer == audience)")
+		return nil, errors.New("content UCAN leaf must be self-issued (issuer == audience)")
 	}
 
 	return &VerifyResult{

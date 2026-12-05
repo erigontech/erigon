@@ -37,7 +37,7 @@ import (
 //
 // The signer returned is the key the identity's log names as its authority
 // now, so what the node signs with is what a verifier will check against.
-func EnsureNodeIdentity(ctx context.Context, datadir, backupDir string, nodeKey *ecdsa.PrivateKey, logger log.Logger) (*NodeIdentity, scid.Signer, error) {
+func EnsureNodeIdentity(ctx context.Context, datadir, backupDir string, nodeKey *ecdsa.PrivateKey, mint *scid.Suite, logger log.Logger) (*NodeIdentity, scid.Signer, error) {
 	if nodeKey == nil {
 		return nil, nil, nil
 	}
@@ -61,7 +61,10 @@ func EnsureNodeIdentity(ctx context.Context, datadir, backupDir string, nodeKey 
 		BackupPath: backup(DefaultNodeIdentityFileName),
 	}
 	now := time.Now()
-	ring := scid.SeedKeyring{Seed: seed}
+	// mint decides the suite a new authority chain derives in. It does not
+	// move an identity that already exists: a log commits to its successor by
+	// hash, so changing suite is a rotation.
+	ring := scid.SeedKeyring{Seed: seed, Suite: mint}
 	id, err := store.LoadOrMint(ctx, ring, [][]byte{crypto.CompressPubkey(&nodeKey.PublicKey)}, now)
 	if err != nil {
 		return nil, nil, err

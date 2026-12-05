@@ -19,7 +19,7 @@ type GetMaxTxNum func(blockNum uint64) (uint64, error)
 type BlockTxNumLookupCache struct {
 	mu      sync.RWMutex
 	cache   map[snapshotsync.Range][]atomic.Uint64
-	cadence float64
+	cadence uint64
 }
 
 func NewBlockTxNumLookupCache(cadence int) *BlockTxNumLookupCache {
@@ -29,7 +29,7 @@ func NewBlockTxNumLookupCache(cadence int) *BlockTxNumLookupCache {
 
 	return &BlockTxNumLookupCache{
 		cache:   make(map[snapshotsync.Range][]atomic.Uint64),
-		cadence: float64(cadence),
+		cadence: uint64(cadence),
 	}
 }
 
@@ -55,8 +55,7 @@ func (c *BlockTxNumLookupCache) ensureLookup(r snapshotsync.Range) []atomic.Uint
 		return lookup
 	}
 
-	rangeLen := float64(r.To() - r.From())
-	size := int(rangeLen/c.cadence) + 1
+	size := int((r.To()-r.From()+c.cadence-1)/c.cadence) + 1
 
 	lookup := make([]atomic.Uint64, size)
 	for i := range lookup {
@@ -90,7 +89,6 @@ func (c *BlockTxNumLookupCache) Find(r snapshotsync.Range, queryTxNum uint64, ge
 		}
 
 		return txNum >= queryTxNum
-
 	})
 
 	if err != nil {
@@ -151,5 +149,5 @@ func (c *BlockTxNumLookupCache) index2BlkNum(r snapshotsync.Range, lookupSize, i
 	if idxlookupIdx == lookupSize-1 {
 		return r.To() - 1
 	}
-	return r.From() + uint64(idxlookupIdx)*uint64(c.cadence)
+	return r.From() + uint64(idxlookupIdx)*c.cadence
 }

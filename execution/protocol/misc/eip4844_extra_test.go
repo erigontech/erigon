@@ -102,7 +102,7 @@ func TestCalcExcessBlobGas_BelowTargetIsZero(t *testing.T) {
 
 func TestCalcExcessBlobGas_AboveTarget(t *testing.T) {
 	t.Parallel()
-	cfg := copyConfig(chain.AllProtocolChanges)
+	cfg := chain.AllProtocolChanges.Copy()
 	cfg.OsakaTime = nil // keep the pre-Osaka subtraction branch
 
 	target := cfg.GetTargetBlobsPerBlock(0)
@@ -119,8 +119,8 @@ func TestFakeExponential_Overflow(t *testing.T) {
 	t.Parallel()
 	factor := new(uint256.Int).SetAllOne()
 	denom := uint256.NewInt(2)
-	_, err := FakeExponential(factor, denom, 1)
-	require.ErrorContains(t, err, "overflow")
+	_, overflow := FakeExponential(factor, denom, 1)
+	require.True(t, overflow)
 }
 
 func TestValidateBlobs(t *testing.T) {

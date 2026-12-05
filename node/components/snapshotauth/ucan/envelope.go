@@ -27,16 +27,18 @@ import (
 	"strings"
 
 	"github.com/fxamacker/cbor/v2"
+
+	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 )
 
 // DelegationTag names what the envelope holds. A reader has to know that
 // before it interprets anything inside.
-const DelegationTag = "ucan/dlg@1.0.0"
+const DelegationTag = "ucan/dlg@1.0.0-rc.1"
 
 // InvocationTag names an envelope that carries an act rather than a grant.
 // A revocation is one, which is why it has no validity window: it names a
 // CID and is idempotent.
-const InvocationTag = "ucan/inv@1.0.0"
+const InvocationTag = "ucan/inv@1.0.0-rc.1"
 
 // DIDPrefix is what an issuer or audience must start with. UCAN 1.0 addresses
 // identities, and a bare key is not one — accepting a key here would
@@ -62,8 +64,8 @@ type Delegation struct {
 }
 
 // Encode renders the signed envelope: [signature, {h, <tag>: payload}].
-func Encode(d *Delegation, signature []byte) ([]byte, error) {
-	body, err := signingBytes(d)
+func Encode(d *Delegation, suite *scid.Suite, signature []byte) ([]byte, error) {
+	body, err := signingBytes(d, suite)
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +75,7 @@ func Encode(d *Delegation, signature []byte) ([]byte, error) {
 // signingBytes renders what the signature is taken over: the body alone, with
 // the varsig header inside it, so the algorithm cannot be swapped without
 // invalidating the signature.
-func signingBytes(d *Delegation) ([]byte, error) {
+func signingBytes(d *Delegation, suite *scid.Suite) ([]byte, error) {
 	if err := d.validate(); err != nil {
 		return nil, err
 	}
@@ -84,16 +86,16 @@ func signingBytes(d *Delegation) ([]byte, error) {
 	if spec.Nonce == nil {
 		spec.Nonce = []byte{}
 	}
-	return bodyBytes(DelegationTag, &spec)
+	return bodyBytes(DelegationTag, &spec, suite)
 }
 
-func bodyBytes(tag string, payload any) ([]byte, error) {
+func bodyBytes(tag string, payload any, suite *scid.Suite) ([]byte, error) {
 	enc, err := deterministic()
 	if err != nil {
 		return nil, err
 	}
 	return enc.Marshal(map[string]any{
-		"h": varsigHeader,
+		"h": suite.VarsigHeader(),
 		tag: payload,
 	})
 }
@@ -110,48 +112,51 @@ func encodeEnvelope(body []byte, signature []byte) ([]byte, error) {
 // the issuer's authorities at the moment of issuance, which only a resolver
 // can answer.
 func Decode(raw []byte) (*Delegation, []byte, error) {
-	d, signature, _, err := decodeEnvelope(raw)
+	d, signature, _, _, err := decodeEnvelope(raw)
 	return d, signature, err
 }
 
-func decodeEnvelope(raw []byte) (*Delegation, []byte, []byte, error) {
-	payload, signature, body, err := splitEnvelope(raw, DelegationTag)
+func decodeEnvelope(raw []byte) (d *Delegation, signature, body, header []byte, err error) {
+	payload, signature, body, header, err := splitEnvelope(raw, DelegationTag)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	var d Delegation
-	if err := cbor.Unmarshal(payload, &d); err != nil {
-		return nil, nil, nil, fmt.Errorf("ucan delegation: %w", err)
+	var payloadDelegation Delegation
+	if err := cbor.Unmarshal(payload, &payloadDelegation); err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("ucan delegation: %w", err)
 	}
-	if err := d.validate(); err != nil {
-		return nil, nil, nil, err
+	if err := payloadDelegation.validate(); err != nil {
+		return nil, nil, nil, nil, err
 	}
-	return &d, signature, body, nil
+	return &payloadDelegation, signature, body, header, nil
 }
 
 // splitEnvelope takes an envelope apart without interpreting its payload, and
 // refuses one carrying a different tag: a reader has to know what it is
 // holding before it reads it.
-func splitEnvelope(raw []byte, tag string) (payload cbor.RawMessage, signature []byte, body []byte, err error) {
+func splitEnvelope(raw []byte, tag string) (payload cbor.RawMessage, signature []byte, body []byte, header []byte, err error) {
 	var outer []cbor.RawMessage
 	if err := cbor.Unmarshal(raw, &outer); err != nil {
-		return nil, nil, nil, fmt.Errorf("ucan envelope: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("ucan envelope: %w", err)
 	}
 	if len(outer) != 2 {
-		return nil, nil, nil, fmt.Errorf("ucan envelope: %d elements, want 2", len(outer))
+		return nil, nil, nil, nil, fmt.Errorf("ucan envelope: %d elements, want 2", len(outer))
 	}
 	if err := cbor.Unmarshal(outer[0], &signature); err != nil {
-		return nil, nil, nil, fmt.Errorf("ucan envelope signature: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("ucan envelope signature: %w", err)
 	}
 	var fields map[string]cbor.RawMessage
 	if err := cbor.Unmarshal(outer[1], &fields); err != nil {
-		return nil, nil, nil, fmt.Errorf("ucan envelope body: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("ucan envelope body: %w", err)
 	}
 	payload, ok := fields[tag]
 	if !ok {
-		return nil, nil, nil, fmt.Errorf("ucan envelope: not a %s", tag)
+		return nil, nil, nil, nil, fmt.Errorf("ucan envelope: not a %s", tag)
 	}
-	return payload, signature, outer[1], nil
+	if err := cbor.Unmarshal(fields["h"], &header); err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("ucan envelope: h: %w", err)
+	}
+	return payload, signature, outer[1], header, nil
 }
 
 func (d *Delegation) validate() error {

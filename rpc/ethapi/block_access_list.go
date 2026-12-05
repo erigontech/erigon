@@ -45,8 +45,9 @@ type RPCNonceChange struct {
 }
 
 type RPCCodeChange struct {
-	Index hexutil.Uint64 `json:"index"`
-	Code  hexutil.Bytes  `json:"code"`
+	Index    hexutil.Uint64 `json:"index"`
+	Code     hexutil.Bytes  `json:"code"`
+	CodeHash *common.Hash   `json:"codeHash,omitempty"`
 }
 
 // RPCAccountAccess is the JSON-RPC response element for eth_getBlockAccessList (EIP-7928).
@@ -85,9 +86,7 @@ func MarshalBlockAccessList(bal types.BlockAccessList) []*RPCAccountAccess {
 			}
 			entry.StorageChanges[j] = slot
 		}
-		for j, sr := range ac.StorageReads {
-			entry.StorageReads[j] = sr.Value()
-		}
+		copy(entry.StorageReads, ac.StorageReads)
 		for j, bc := range ac.BalanceChanges {
 			v := bc.Value.ToBig()
 			entry.BalanceChanges[j] = &RPCBalanceChange{
@@ -105,6 +104,10 @@ func MarshalBlockAccessList(bal types.BlockAccessList) []*RPCAccountAccess {
 			entry.CodeChanges[j] = &RPCCodeChange{
 				Index: hexutil.Uint64(cc.Index),
 				Code:  cc.Bytecode,
+			}
+			if cc.IsAdoption() {
+				hash := cc.CodeHash.Value()
+				entry.CodeChanges[j].CodeHash = &hash
 			}
 		}
 		result[i] = entry

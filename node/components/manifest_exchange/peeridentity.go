@@ -27,6 +27,7 @@ import (
 	"github.com/mr-tron/base58"
 
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/node/components/cidstore"
 	"github.com/erigontech/erigon/node/components/snapshotauth"
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 	"github.com/erigontech/erigon/p2p/enr"
@@ -57,6 +58,8 @@ func verifyPeerIdentity(
 	peerID string,
 	claimed enr.SCID,
 	logHashHex string,
+	logCID string,
+	store *cidstore.Store,
 	peerIP net.IP,
 	peerPort uint16,
 	peerPub *ecdsa.PublicKey,
@@ -81,9 +84,11 @@ func verifyPeerIdentity(
 	var logHash [20]byte
 	copy(logHash[:], raw)
 
-	logBytes, err := fetcher.FetchPeerIdentityLog(ctx, peerID, logHash, peerIP, peerPort)
+	logBytes, err := sidecar(store, "identity log", logCID, func() ([]byte, error) {
+		return fetcher.FetchPeerIdentityLog(ctx, peerID, logHash, peerIP, peerPort)
+	})
 	if err != nil {
-		return nil, fmt.Errorf("peer %s: fetch identity log: %w", peerID, err)
+		return nil, fmt.Errorf("peer %s: %w", peerID, err)
 	}
 	entries, err := scid.ParseLog(logBytes)
 	if err != nil {

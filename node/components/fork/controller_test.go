@@ -57,6 +57,7 @@ func (f *fakeRuntime) BackgroundCtx() context.Context        { return context.Ba
 func (f *fakeRuntime) Restartables() map[string]rpchelper.ChainConfigRestartable {
 	return f.restartables
 }
+
 func (f *fakeRuntime) Reconfigurables() map[string]rpchelper.ChainConfigReconfigurable {
 	return f.reconfigs
 }

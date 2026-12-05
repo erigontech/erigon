@@ -55,8 +55,8 @@ func TestChecks_StructurallyImplementBatchValidator(t *testing.T) {
 	// Compile-time: each Check type's ValidateBatch must accept ctx
 	// and return error. The variable declarations below fail to
 	// compile if the methods drift from the contract.
-	var _ = (BlocksCheck{}).Name
-	var _ = (BlocksCheck{}).ValidateBatch
-	var _ = (InvertedIndexCheck{}).Name
-	var _ = (InvertedIndexCheck{}).ValidateBatch
+	_ = (BlocksCheck{}).Name
+	_ = (BlocksCheck{}).ValidateBatch
+	_ = (InvertedIndexCheck{}).Name
+	_ = (InvertedIndexCheck{}).ValidateBatch
 }

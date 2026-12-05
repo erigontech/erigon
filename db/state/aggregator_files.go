@@ -95,34 +95,22 @@ type MergeResult struct {
 	iis   [kv.StandaloneIdxLen]*FilesItem
 }
 
-// A single per-domain merge round can populate any subset of {values,
-// history, idx}. Values-only, values+history+idx, and history+idx-only
-// are all valid outputs — history/idx merge when values doesn't need
-// it (see DomainRoTx.findMergeRange: history only runs when !r.any()
-// on values). Each slot must be checked independently or the Inventory
-// notification silently drops the ones the caller did produce and
-// NotifyOnFilesChange panics on empty names.
 func (mf MergeResult) FilePaths(relative string) (fPaths []string) {
 	for id := range mf.d {
-		if mf.d[id] != nil {
-			fPaths = append(fPaths, mf.d[id].FilePaths(relative)...)
-		}
-		if mf.dHist[id] != nil {
-			fPaths = append(fPaths, mf.dHist[id].FilePaths(relative)...)
-		}
-		if mf.dIdx[id] != nil {
-			fPaths = append(fPaths, mf.dIdx[id].FilePaths(relative)...)
+		for _, item := range []*FilesItem{mf.d[id], mf.dHist[id], mf.dIdx[id]} {
+			if item != nil {
+				fPaths = append(fPaths, item.FilePaths(relative)...)
+			}
 		}
 	}
-
 	for _, ii := range mf.iis {
-		if ii == nil {
-			continue
+		if ii != nil {
+			fPaths = append(fPaths, ii.FilePaths(relative)...)
 		}
-		fPaths = append(fPaths, ii.FilePaths(relative)...)
 	}
 	return fPaths
 }
+
 func (mf *MergeResult) Close() {
 	if mf == nil {
 		return

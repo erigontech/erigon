@@ -44,6 +44,8 @@ import (
 // ErrIntegrity is useful to differentiate integrity errors from program errors.
 var ErrIntegrity = errors.New("integrity error")
 
+var ErrSkipped = errors.New("integrity check skipped")
+
 // Specific commitment-validation error classes. All wrap ErrIntegrity so
 // `errors.Is(err, ErrIntegrity)` keeps working for the integrity tool's
 // existing classifier. Callers (publisher / consumer validators) MUST

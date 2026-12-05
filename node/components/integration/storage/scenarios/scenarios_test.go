@@ -30,7 +30,6 @@ package scenarios_test
 
 import (
 	"context"
-	"errors"
 	"strconv"
 	"testing"
 	"time"
@@ -124,7 +123,7 @@ func TestScenario03_PendingTimesOutWithErrPending(t *testing.T) {
 	})
 
 	require.Error(t, obs.Err)
-	require.True(t, errors.Is(obs.Err, views.ErrPending),
+	require.ErrorIs(t, obs.Err, views.ErrPending,
 		"expected ErrPending for declared-but-not-local read past ctx; got %v", obs.Err)
 	require.GreaterOrEqual(t, obs.Latency, 80*time.Millisecond-scheduleSkew,
 		"read must wait until ctx deadline before returning Pending; got %v", obs.Latency)
@@ -143,7 +142,7 @@ func TestScenario04_MissingReturnsNotFoundImmediately(t *testing.T) {
 	})
 
 	require.Error(t, obs.Err)
-	require.True(t, errors.Is(obs.Err, harness.ErrNotFound),
+	require.ErrorIs(t, obs.Err, harness.ErrNotFound,
 		"expected ErrNotFound for missing file; got %v", obs.Err)
 	require.Less(t, obs.Latency, 50*time.Millisecond,
 		"missing-file read must not wait; got %v", obs.Latency)
@@ -240,7 +239,7 @@ func TestScenario07_PhaseBoundaryReadsSplitReadyAndPending(t *testing.T) {
 	require.Equal(t, "v1.0-accounts.512-768.kv", latest.Value)
 
 	require.Error(t, older.Err)
-	require.True(t, errors.Is(older.Err, views.ErrPending),
+	require.ErrorIs(t, older.Err, views.ErrPending,
 		"Phase-1 older must read Pending until backfill lands")
 }
 

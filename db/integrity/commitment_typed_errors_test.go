@@ -17,7 +17,6 @@
 package integrity
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -50,7 +49,7 @@ func TestCommitmentTypedErrors_WrapErrIntegrity(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			require.True(t, errors.Is(c.err, ErrIntegrity),
+			require.ErrorIs(t, c.err, ErrIntegrity,
 				"%s must wrap ErrIntegrity so the integrity tool's classifier treats it as an integrity error, not a system error",
 				c.name)
 		})
@@ -78,7 +77,7 @@ func TestCommitmentTypedErrors_DistinctIdentities(t *testing.T) {
 			if i == j {
 				continue
 			}
-			require.False(t, errors.Is(a, b),
+			require.NotErrorIs(t, a, b,
 				"sentinel %v unexpectedly matches sentinel %v — callers branching on errors.Is would conflate them", a, b)
 		}
 	}

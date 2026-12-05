@@ -18,8 +18,6 @@ package storage
 
 import (
 	"bytes"
-	"github.com/erigontech/erigon/db/kv/rawdbv3"
-	"github.com/erigontech/erigon/execution/execfinality"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +28,8 @@ import (
 	dirutil "github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/holiman/uint256"
+
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/db/seg"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 // v4EmitFixture is a controlled aggregator + temporal DB with a small
@@ -106,7 +107,7 @@ func (f *v4EmitFixture) applyWrites(writes []v4Write) {
 // buildFilesUpTo retires + merges MDBX history into files up to txN.
 func (f *v4EmitFixture) buildFilesUpTo(txN uint64) {
 	f.t.Helper()
-	require.NoError(f.t, f.agg.BuildFiles(f.db, txN, execfinality.NewContext(^uint64(0), ^uint64(0), 0, false, rawdbv3.TxNums)))
+	require.NoError(f.t, f.agg.BuildFiles(f.db, txN, ^uint64(0)))
 }
 
 // TestV4EmitCoversInWindowTouches drives the production wiring of
@@ -136,11 +137,11 @@ func TestV4EmitCoversInWindowTouches(t *testing.T) {
 	// Fake serialized accounts — this test is about the emit path,
 	// not account decoding, so opaque bytes are fine. The key
 	// property is that reading back the emit yields the SAME bytes.
-	valA5 := []byte("A-at-5")
-	valA20 := []byte("A-at-20")
-	valB10 := []byte("B-at-10")
-	valC22 := []byte("C-first-at-22")
-	valD30 := []byte("D-at-30-past-target")
+	valA5 := acctVal(5)
+	valA20 := acctVal(20)
+	valB10 := acctVal(10)
+	valC22 := acctVal(22)
+	valD30 := acctVal(30)
 
 	writes := []v4Write{
 		// step 0 (txN 0-15)
@@ -234,12 +235,12 @@ func TestV4EmitPreWindowKeyFallsThroughToBaseline(t *testing.T) {
 	// address on the frozen datadir — one funding event long past,
 	// no other touches, absent from post-unwind state.
 	addrEarly := bytes.Repeat([]byte{0xEE}, 20)
-	valEarly := []byte("Early-balance-1000")
+	valEarly := acctVal(5)
 
 	// A distractor address touched in-window so v4 emit produces
 	// a non-empty file (matching production shape).
 	addrInWindow := bytes.Repeat([]byte{0x11}, 20)
-	valInWindow := []byte("Distractor-at-20")
+	valInWindow := acctVal(20)
 
 	f.applyWrites([]v4Write{
 		{txN: 5, key: addrEarly, val: valEarly},
@@ -350,8 +351,8 @@ func TestV4EmitAfterPruneSimulation(t *testing.T) {
 	// If walker returns empty after prune, in-window write is lost →
 	// v4 emit doesn't include it → reads at target return pre-window value.
 	addrUpdated := bytes.Repeat([]byte{0xEE}, 20)
-	valPreWindow := []byte("balance-at-5-should-be-stale")
-	valInWindow := []byte("balance-at-20-should-win-at-target")
+	valPreWindow := acctVal(5)
+	valInWindow := acctVal(20)
 
 	f.applyWrites([]v4Write{
 		{txN: 5, key: addrUpdated, val: valPreWindow},
@@ -412,8 +413,8 @@ func TestV4EmitTombstoneRecreateAcrossSteps(t *testing.T) {
 	f := setupV4EmitFixture(t, stepSize)
 
 	addr := bytes.Repeat([]byte{0x86}, 20)
-	valFund := []byte("initial-funding")
-	valRecreate := []byte("recreated-with-balance")
+	valFund := acctVal(5)
+	valRecreate := acctVal(40)
 
 	// txN 5 (step 0): funded
 	// txN 10 (step 0): deleted (tombstone)
@@ -467,8 +468,8 @@ func TestV4EmitTombstoneRecreateAfterPrune(t *testing.T) {
 	f := setupV4EmitFixture(t, stepSize)
 
 	addr := bytes.Repeat([]byte{0x86}, 20)
-	valFund := []byte("initial-funding")
-	valRecreate := []byte("recreated-with-balance")
+	valFund := acctVal(5)
+	valRecreate := acctVal(40)
 
 	f.applyWrites([]v4Write{
 		{txN: 5, key: addr, val: valFund},
@@ -510,4 +511,15 @@ func TestV4EmitTombstoneRecreateAfterPrune(t *testing.T) {
 		"walker must yield addr even under prune — the recreation event MUST be visible")
 	require.True(t, ok, "GetAsOf must find addr at target with the recreated value")
 	require.Equal(t, valRecreate, got, "GetAsOf must return recreated value, not tombstone")
+}
+
+// acctVal builds an accounts-domain value. The touch path deserializes what
+// DomainPut is given, so a marker string is not a value; the nonce is what
+// tells one write from another.
+func acctVal(nonce uint64) []byte {
+	return accounts.SerialiseV3(&accounts.Account{
+		Nonce:    nonce,
+		Balance:  *uint256.NewInt(nonce * 1_000),
+		CodeHash: accounts.EmptyCodeHash,
+	})
 }

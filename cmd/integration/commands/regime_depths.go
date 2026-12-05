@@ -17,6 +17,7 @@
 package commands
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -47,52 +48,46 @@ File layout at soak-driver call time governs which target blocks satisfy
 each regime — the subcommand computes them fresh per invocation. Fails
 loudly (exit 1) if any regime is unreachable, so the driver never runs
 with silent regime-coverage loss.`,
-	Run: func(cmd *cobra.Command, args []string) {
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		logger := debug.SetupCobra(cmd, "integration")
 		ctx := cmd.Context()
 
 		dirs := datadir.New(datadirCli)
-		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, dirs.Chaindata), true, chain, logger)
+		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, dirs.Chaindata), true, logger)
 		if err != nil {
-			logger.Error("open DB", "err", err)
-			os.Exit(2)
+			return fmt.Errorf("open DB: %w", err)
 		}
 		defer db.Close()
 
 		tx, err := db.BeginTemporalRo(ctx)
 		if err != nil {
-			logger.Error("begin temporal ro", "err", err)
-			os.Exit(2)
+			return fmt.Errorf("begin temporal ro: %w", err)
 		}
 		defer tx.Rollback()
 
 		stepSize := tx.Debug().StepSize()
 		if stepSize == 0 {
-			logger.Error("aggregator StepSize == 0")
-			os.Exit(2)
+			return errors.New("aggregator StepSize == 0")
 		}
 
 		headPtr := rawdb.ReadCurrentBlockNumber(tx)
 		if headPtr == nil {
-			logger.Error("ReadCurrentBlockNumber returned nil")
-			os.Exit(2)
+			return errors.New("ReadCurrentBlockNumber returned nil")
 		}
 		headBlock := *headPtr
 
 		changesetFloor, err := rawtemporaldb.CanUnwindToBlockNum(tx)
 		if err != nil {
-			logger.Error("CanUnwindToBlockNum", "err", err)
-			os.Exit(2)
+			return fmt.Errorf("CanUnwindToBlockNum: %w", err)
 		}
 
 		commitmentFiles, err := scanCommitmentKVFiles(dirs.SnapDomain, stepSize)
 		if err != nil {
-			logger.Error("scan commitment .kv files", "err", err)
-			os.Exit(2)
+			return fmt.Errorf("scan commitment .kv files: %w", err)
 		}
 		if len(commitmentFiles) == 0 {
-			logger.Error("no commitment .kv files found")
-			os.Exit(2)
+			return errors.New("no commitment .kv files found")
 		}
 
 		maxEndStep := uint64(0)
@@ -120,9 +115,7 @@ with silent regime-coverage loss.`,
 		// and head. Pick middle of the window; fall back to floor+1 for
 		// very narrow windows.
 		if headBlock <= changesetFloor+1 {
-			logger.Error("regime 1 unreachable: no room between changesetFloor and head",
-				"head", headBlock, "changesetFloor", changesetFloor)
-			os.Exit(1)
+			return fmt.Errorf("regime 1 unreachable: no room between changesetFloor and head head=%v changesetFloor=%v", headBlock, changesetFloor)
 		}
 		r1Target := (changesetFloor + headBlock) / 2
 		if r1Target <= changesetFloor {
@@ -132,13 +125,10 @@ with silent regime-coverage loss.`,
 		// Regime 2: in MDBX — target step > maxEndStep (no file yet), below changesetFloor.
 		blockMaxStep, err := blockAtStepEnd(maxEndStep)
 		if err != nil {
-			logger.Error("blockAtStepEnd(maxEndStep)", "err", err, "maxEndStep", maxEndStep)
-			os.Exit(2)
+			return fmt.Errorf("blockAtStepEnd(maxEndStep) maxEndStep=%v: %w", maxEndStep, err)
 		}
 		if changesetFloor <= blockMaxStep {
-			logger.Error("regime 2 unreachable: changesetFloor is inside the in-MDBX region",
-				"blockMaxStep", blockMaxStep, "changesetFloor", changesetFloor)
-			os.Exit(1)
+			return fmt.Errorf("regime 2 unreachable: changesetFloor is inside the in-MDBX region blockMaxStep=%v changesetFloor=%v", blockMaxStep, changesetFloor)
 		}
 		r2Target := (blockMaxStep + changesetFloor) / 2
 
@@ -159,18 +149,15 @@ with silent regime-coverage loss.`,
 					fmt.Printf("REBUILD_TARGET=%d\n", bn)
 				}
 			}
-			logger.Error("regime 3 unreachable: no commitment .kv file with width==1")
-			os.Exit(1)
+			return errors.New("regime 3 unreachable: no commitment .kv file with width==1")
 		}
 		r3Lo, err := blockAtStepEnd(perStepFile.fromStep)
 		if err != nil {
-			logger.Error("blockAtStepEnd(per-step from)", "err", err)
-			os.Exit(2)
+			return fmt.Errorf("blockAtStepEnd(per-step from): %w", err)
 		}
 		r3Hi, err := blockAtStepEnd(perStepFile.toStep)
 		if err != nil {
-			logger.Error("blockAtStepEnd(per-step to)", "err", err)
-			os.Exit(2)
+			return fmt.Errorf("blockAtStepEnd(per-step to): %w", err)
 		}
 		r3Target := (r3Lo + r3Hi) / 2
 
@@ -221,8 +208,7 @@ with silent regime-coverage loss.`,
 			break
 		}
 		if multiStepFile == nil {
-			logger.Error("regime 4 unreachable: no multi-step commitment .kv file (fromStep>0, width>1) whose txN range maps to distinct blocks in the datadir; every candidate collapses to a single block via blockAtStepEnd")
-			os.Exit(1)
+			return errors.New("regime 4 unreachable: no multi-step commitment .kv file (fromStep>0, width>1) whose txN range maps to distinct blocks in the datadir; every candidate collapses to a single block via blockAtStepEnd")
 		}
 		r4Target := (r4Lo + r4Hi) / 2
 
@@ -231,8 +217,7 @@ with silent regime-coverage loss.`,
 		// anomaly we saw at cleanrun6 block 3,007,257).
 		headTxN, err := rawdbv3.TxNums.Max(ctx, tx, headBlock)
 		if err != nil {
-			logger.Error("TxNums.Max(head)", "err", err)
-			os.Exit(2)
+			return fmt.Errorf("TxNums.Max(head): %w", err)
 		}
 		targets := []*uint64{&r1Target, &r2Target, &r3Target, &r4Target}
 		for _, t := range targets {
@@ -260,6 +245,8 @@ with silent regime-coverage loss.`,
 			headBlock-r3Target,
 			headBlock-r4Target,
 		)
+
+		return nil
 	},
 }
 

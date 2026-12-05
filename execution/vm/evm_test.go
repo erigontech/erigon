@@ -18,14 +18,59 @@ package vm
 
 import (
 	"math"
+	"slices"
 	"testing"
 	"unsafe"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/tracing"
+	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
+
+func TestFrameGasUsageRevert(t *testing.T) {
+	for _, typ := range []OpCode{CALLCODE, CREATE} {
+		for _, tc := range []struct {
+			name      string
+			ending    []byte
+			execution uint64
+		}{
+			{name: "revert", ending: []byte{byte(PUSH0), byte(PUSH0), byte(REVERT)}, execution: 12_110},
+			{name: "exceptional halt", ending: []byte{byte(INVALID)}, execution: 200_000},
+		} {
+			t.Run(typ.String()+"/"+tc.name, func(t *testing.T) {
+				ibs := state.New(state.NewNoopReader())
+				defer ibs.Close()
+				evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
+				initial := mdgas.MdGas{Execution: 200_000, State: params.StateGasPerStorageSet / 2}
+				code := append([]byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(SSTORE)}, tc.ending...)
+				var remaining mdgas.MdGas
+				var used mdgas.MdGasUsage
+				var err error
+				if typ == CREATE {
+					_, _, remaining, used, err = evm.Create(accounts.ZeroAddress, code, initial, uint256.Int{}, nil, false)
+				} else {
+					address := accounts.InternAddress(common.HexToAddress("0x1000"))
+					require.NoError(t, ibs.SetCode(address, code, tracing.CodeChangeUnspecified))
+					_, remaining, used, err = evm.CallCode(accounts.ZeroAddress, address, nil, initial, uint256.Int{})
+				}
+				require.Error(t, err)
+				require.Equal(t, mdgas.MdGas{Execution: initial.Execution - tc.execution, State: initial.State}, remaining)
+				require.Equal(t, mdgas.MdGasUsage{Execution: tc.execution}, used)
+			})
+		}
+	}
+}
 
 // TestDeriveFrameExecutionGasUsed covers the EIP-8037 cases where the formula
 // Execution = (inputTotal − gasRemainingTotal) − stateGasUsed must hold,
@@ -133,6 +178,58 @@ func TestEVMFitsItsSizeClass(t *testing.T) {
 	}
 }
 
+func TestNestedCallsReuseOneFrameContext(t *testing.T) {
+	t.Parallel()
+
+	ibs := state.New(state.NewNoopReader())
+	defer ibs.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	callee := accounts.InternAddress(common.HexToAddress("0x2000"))
+	call := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x20, 0x00, byte(GAS), byte(CALL), byte(POP)}
+	require.NoError(t, ibs.SetCode(caller, append(call, call...), tracing.CodeChangeUnspecified))
+	require.NoError(t, ibs.SetCode(callee, []byte{byte(STOP)}, tracing.CodeChangeUnspecified))
+
+	var nested []*CallContext
+	var parked []*CallContext
+	var evm *EVM
+	hooks := &tracing.Hooks{OnOpcode: func(_ uint64, _ byte, _, _ uint64, scope tracing.OpContext, _ []byte, depth int, _ error) {
+		switch depth {
+		case 1:
+			// Between the two CALLs the returned nested context sits in the
+			// spare slot; without the parking it would have gone to the pool.
+			parked = append(parked, evm.spareFrame)
+		case 2:
+			nested = append(nested, scope.(*CallContext))
+		}
+	}}
+	evm = NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: hooks})
+	_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	require.Len(t, nested, 2)
+	require.Same(t, nested[0], nested[1], "the second nested call reuses the first one's context")
+	// The pool would hand the same context back too, so the spare slot is what
+	// distinguishes parking from a pool round-trip.
+	require.Contains(t, parked, nested[0], "the returned nested context parks on the EVM")
+	require.Nil(t, evm.spareFrame, "the outermost frame returns the spare context to the pool")
+}
+
+func TestCreateCollisionCheckOfAnAbsentAccountReadsOnlyExistence(t *testing.T) {
+	t.Parallel()
+
+	ibs := state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
+	defer ibs.Close()
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
+	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
+
+	collision, err := evm.hasCreateCollision(addr)
+	require.NoError(t, err)
+	require.False(t, collision)
+	reads := ibs.Reads()
+	_, nonceRead := reads.GetNonce(addr)
+	_, codeHashRead := reads.GetCodeHash(addr)
+	require.False(t, nonceRead || codeHashRead, "an absent account needs no nonce or code hash read")
+}
+
 func TestZeroUnpricedBaseFee(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -157,5 +254,144 @@ func TestZeroUnpricedBaseFee(t *testing.T) {
 			}
 			require.Equal(t, want, &got.BaseFee)
 		})
+	}
+}
+
+// A run that reads an unfinished write is cancelled at its next jump: the loop after the read does not finish and
+// the marker store after it does not run. A re-run once the write is done runs to the end.
+func TestSpeculativeRunStopsAtTheJumpAfterADependency(t *testing.T) {
+	t.Parallel()
+
+	contract := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	other := common.HexToAddress("0x0b")
+	code := append([]byte{byte(PUSH20)}, other[:]...)
+	code = append(code,
+		byte(BALANCE), byte(POP), // reads the unfinished write
+		byte(PUSH1), 100, // loop counter
+		byte(JUMPDEST), byte(PUSH1), 1, byte(SWAP1), byte(SUB), byte(DUP1), byte(PUSH1), 25, byte(JUMPI),
+		byte(POP), byte(PUSH1), 1, byte(PUSH1), 1, byte(SSTORE), byte(STOP)) // marker: slot 1 = 1
+	marker := accounts.InternKey(common.BigToHash(common.Big1))
+
+	vmap := state.NewVersionMap(nil)
+	vmap.WriteBalance(accounts.InternAddress(other), state.Version{TxIndex: 1}, *uint256.NewInt(7), false)
+
+	run := func(inc state.Incarnation) (*state.TransactionState, mdgas.MdGas) {
+		ibs := state.NewWithVersionMap(state.NewNoopReader(), vmap)
+		t.Cleanup(ibs.Close)
+		ibs.SetTxContext(1, 2)
+		ibs.SetVersion(inc)
+		require.NoError(t, ibs.SetCode(contract, code, tracing.CodeChangeUnspecified))
+		evm := NewEVM(evmtypes.BlockContext{Transfer: misc.Transfer}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
+		ibs.SetCancel(evm.Cancel)
+		defer ibs.SetCancel(nil)
+		_, left, _, err := evm.Call(accounts.ZeroAddress, contract, nil, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+		return ibs, left
+	}
+
+	ibs, leftCancelled := run(0)
+	require.True(t, ibs.HadInvalidRead())
+	v, err := ibs.GetState(contract, marker)
+	require.NoError(t, err)
+	require.True(t, v.IsZero(), "the cancelled run stopped before the marker store")
+
+	vmap.WriteBalance(accounts.InternAddress(other), state.Version{TxIndex: 1}, *uint256.NewInt(7), true)
+	ibs, leftFull := run(1)
+	require.False(t, ibs.HadInvalidRead())
+	v, err = ibs.GetState(contract, marker)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), v.Uint64(), "the re-run reaches the marker store")
+	require.Greater(t, leftCancelled.Execution, leftFull.Execution, "the cancelled run used less gas")
+}
+
+func TestZeroValueCallToCodeReadsNoCalleeBalance(t *testing.T) {
+	t.Parallel()
+
+	vm := state.NewVersionMap(nil)
+	callee := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	code := []byte{byte(STOP)}
+	account := accounts.NewAccount()
+	account.Nonce = 1
+	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
+	v0 := state.Version{TxIndex: 0}
+	vm.WriteAddress(callee, v0, &account, true)
+	vm.WriteNonce(callee, v0, 1, true)
+	vm.WriteBalance(callee, v0, uint256.Int{}, true)
+	vm.WriteCodeHash(callee, v0, account.CodeHash, true)
+	vm.WriteCode(callee, v0, accounts.NewCode(code), true)
+	vm.WriteCodeSize(callee, v0, len(code), true)
+
+	ibs := state.NewWithVersionMap(state.NewNoopReader(), vm)
+	defer ibs.Close()
+	ibs.SetTxContext(1, 1)
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
+	_, _, _, err := evm.Call(accounts.ZeroAddress, callee, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+
+	reads := ibs.Reads()
+	_, balanceRead := reads.GetBalance(callee)
+	require.False(t, balanceRead, "a zero-value call to an account with code depends on no balance")
+}
+
+func TestSetCodeFromNewAuthority(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = common.NewUint64(0)
+	authority := accounts.InternAddress(common.Address{19: 0x20})
+	current := accounts.InternAddress(common.Address{19: 0x21})
+	ibs := state.New(state.NewNoopReader())
+	defer ibs.Close()
+	require.NoError(t, ibs.SetCode(authority, types.AddressToDelegation(current), tracing.CodeChangeAuthorization))
+	adopted := accounts.NewCode([]byte{byte(STOP)})
+	require.NoError(t, ibs.AdoptCode(authority, adopted))
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, config, Config{})
+	code := []byte{byte(PUSH1), 0x20, byte(SETCODEFROM), byte(STOP)}
+	_, _, _, err := evm.Run(Contract{addr: current, Code: code}, mdgas.MdGas{Execution: 15_000}, nil, false)
+	require.NoError(t, err)
+	got, err := ibs.GetCodeHash(current)
+	require.NoError(t, err)
+	require.Equal(t, adopted.Hash, got)
+}
+
+func TestCreateWithoutAdoptionDoesNotReadCode(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = common.NewUint64(0)
+	ibs := state.New(state.NewNoopReader())
+	defer ibs.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, config, Config{})
+	initcode := []byte{byte(PUSH1), 1, byte(PUSH0), byte(RETURN)}
+	ret, created, _, _, err := evm.Create(accounts.ZeroAddress, initcode, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, nil, false)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0}, ret)
+	reads := ibs.Reads()
+	_, recorded := reads.GetCode(created)
+	require.False(t, recorded, "depositing runtime code must not depend on a prior bytecode read")
+}
+
+func TestCreateReportsAdoptedCode(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = common.NewUint64(0)
+	ibs := state.New(state.NewNoopReader())
+	defer ibs.Close()
+	source := accounts.InternAddress(common.Address{19: 0x20})
+	creator := accounts.InternAddress(common.Address{19: 0x21})
+	adopted := []byte{byte(PUSH1), 0x2a, byte(POP), byte(STOP)}
+	require.NoError(t, ibs.SetCode(source, slices.Clone(adopted), tracing.CodeChangeUnspecified))
+	require.NoError(t, ibs.SetNonce(source, 1, tracing.NonceChangeUnspecified))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, config, Config{})
+	// The initcode adopts the source code, then returns one different byte.
+	initcode := []byte{
+		byte(PUSH1), source.Value()[19], byte(SETCODEFROM), byte(POP),
+		byte(PUSH1), 0xfe, byte(PUSH0), byte(MSTORE8),
+		byte(PUSH1), 1, byte(PUSH0), byte(RETURN),
+	}
+	ret, created, _, _, err := evm.Create(creator, initcode, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, nil, false)
+	require.NoError(t, err)
+	require.Equal(t, adopted, ret)
+
+	ret[0] = byte(STOP)
+	for _, addr := range []accounts.Address{source, created} {
+		code, err := ibs.GetCode(addr)
+		require.NoError(t, err)
+		require.Equal(t, adopted, code, "stored code at %s", addr)
 	}
 }

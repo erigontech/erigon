@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 	btree2 "github.com/tidwall/btree"
 
-	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
@@ -52,8 +51,8 @@ func TestCursorHeapPriority_MaxUint64TieBreak(t *testing.T) {
 	// RAM must win so DomainDelPrefix picks up the current uncommitted value.
 	var h CursorHeap
 	heap.Init(&h)
-	heap.Push(&h, &CursorItem{t: DB_CURSOR, key: []byte("key1"), val: []byte("0f"), endTxNum: ^uint64(0), reverse: true})
-	heap.Push(&h, &CursorItem{t: RAM_CURSOR, key: []byte("key1"), val: []byte("15"), endTxNum: ^uint64(0), reverse: true})
+	heap.Push(&h, &CursorItem{t: DB_CURSOR, key: []byte("key1"), val: []byte("0f"), endTxNum: collateAll, reverse: true})
+	heap.Push(&h, &CursorItem{t: RAM_CURSOR, key: []byte("key1"), val: []byte("15"), endTxNum: collateAll, reverse: true})
 
 	top := heap.Pop(&h).(*CursorItem)
 	assert.Equal(t, RAM_CURSOR, top.t, "RAM must beat DB when endTxNum is equal")
@@ -94,10 +93,10 @@ func TestCursorHeapMergeLoop_RAMOverridesDB(t *testing.T) {
 	// DB has key1=0x0f (stale), key2=0xBB
 	// Simulating: RAM_CURSOR items are pushed first, then DB_CURSOR items,
 	// but insertion order shouldn't matter — heap ordering should handle it.
-	heap.Push(&h, &CursorItem{t: DB_CURSOR, key: key1, val: []byte{0x0f}, endTxNum: ^uint64(0), reverse: true})
-	heap.Push(&h, &CursorItem{t: RAM_CURSOR, key: key1, val: []byte{0x15}, endTxNum: ^uint64(0), reverse: true})
-	heap.Push(&h, &CursorItem{t: DB_CURSOR, key: key2, val: []byte{0xBB}, endTxNum: ^uint64(0), reverse: true})
-	heap.Push(&h, &CursorItem{t: RAM_CURSOR, key: key2, val: []byte{0xAA}, endTxNum: ^uint64(0), reverse: true})
+	heap.Push(&h, &CursorItem{t: DB_CURSOR, key: key1, val: []byte{0x0f}, endTxNum: collateAll, reverse: true})
+	heap.Push(&h, &CursorItem{t: RAM_CURSOR, key: key1, val: []byte{0x15}, endTxNum: collateAll, reverse: true})
+	heap.Push(&h, &CursorItem{t: DB_CURSOR, key: key2, val: []byte{0xBB}, endTxNum: collateAll, reverse: true})
+	heap.Push(&h, &CursorItem{t: RAM_CURSOR, key: key2, val: []byte{0xAA}, endTxNum: collateAll, reverse: true})
 
 	// Run the same merge loop as debugIteratePrefixLatest
 	type result struct {
@@ -145,12 +144,11 @@ func TestDomain_IteratePrefix_PrefersFilesOverDB(t *testing.T) {
 	}
 	t.Parallel()
 
-	logger := log.New()
 	ctx := t.Context()
 	require := require.New(t)
 
 	stepSize := uint64(16)
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize)
 
 	// Write a key at step 0 (txNum=1) with V0, then at step 1 (txNum=17) with V1.
 	var key [8]byte
@@ -167,7 +165,7 @@ func TestDomain_IteratePrefix_PrefersFilesOverDB(t *testing.T) {
 	defer tx.Rollback()
 
 	dt := d.beginForTests()
-	writer := dt.NewWriter()
+	writer := dt.NewWriter(db)
 
 	require.NoError(writer.PutWithPrev(key[:], v0[:], 1, nil))
 	require.NoError(writer.Flush(ctx, tx))
@@ -240,14 +238,12 @@ func TestDomainLatestIterFile_PrefersFilesOverDB(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
 	}
-	t.Parallel()
 
-	logger := log.New()
 	ctx := context.Background()
 	require := require.New(t)
 
 	stepSize := uint64(16)
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize)
 
 	// Write a key at step 0 (txNum=1) with V0, then at step 1 (txNum=17) with V1.
 	var key [8]byte
@@ -263,7 +259,7 @@ func TestDomainLatestIterFile_PrefersFilesOverDB(t *testing.T) {
 	defer tx.Rollback()
 
 	dt := d.beginForTests()
-	writer := dt.NewWriter()
+	writer := dt.NewWriter(db)
 
 	require.NoError(writer.PutWithPrev(key[:], v0[:], 1, nil))
 	require.NoError(writer.Flush(ctx, tx))
@@ -305,9 +301,7 @@ func TestDomainLatestIterFile_PrefersFilesOverDB(t *testing.T) {
 
 	// DebugRangeLatest (which uses DomainLatestIterFile) should return V1
 	// (from files), not V0 (from the stale DB entry at step 0).
-	roTx, err := db.BeginRo(ctx)
-	require.NoError(err)
-	defer roTx.Rollback()
+	roTx := beginRo(t, db)
 
 	dt = d.beginForTests()
 	defer dt.Close()
@@ -346,12 +340,11 @@ func TestDomainLatestIterFile_PrefersFilesOverDB_LargeValues(t *testing.T) {
 	}
 	t.Parallel()
 
-	logger := log.New()
 	ctx := context.Background()
 	require := require.New(t)
 
 	stepSize := uint64(16)
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.CodeDomain, stepSize, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.CodeDomain, stepSize)
 
 	// Write a key at step 0 (txNum=1) with V0, then at step 1 (txNum=17) with V1.
 	var key [8]byte
@@ -367,7 +360,7 @@ func TestDomainLatestIterFile_PrefersFilesOverDB_LargeValues(t *testing.T) {
 	defer tx.Rollback()
 
 	dt := d.beginForTests()
-	writer := dt.NewWriter()
+	writer := dt.NewWriter(db)
 
 	require.NoError(writer.PutWithPrev(key[:], v0[:], 1, nil))
 	require.NoError(writer.Flush(ctx, tx))
@@ -405,9 +398,7 @@ func TestDomainLatestIterFile_PrefersFilesOverDB_LargeValues(t *testing.T) {
 
 	// DebugRangeLatest (which uses DomainLatestIterFile) should return V1
 	// (from files), not V0 (from the stale DB entry at step 0).
-	roTx, err := db.BeginRo(ctx)
-	require.NoError(err)
-	defer roTx.Rollback()
+	roTx := beginRo(t, db)
 
 	dt = d.beginForTests()
 	defer dt.Close()

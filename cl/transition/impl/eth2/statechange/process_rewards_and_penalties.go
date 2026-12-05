@@ -17,7 +17,6 @@
 package statechange
 
 import (
-	"fmt"
 	"runtime"
 
 	"github.com/erigontech/erigon/cl/abstract"
@@ -49,14 +48,8 @@ func getFlagsTotalBalances(s abstract.BeaconState, flagsUnslashedIndiciesSet [][
 			to = s.ValidatorLength()
 		}
 		wp.AddWork(func() error {
-			for validatorIndex := from; validatorIndex < to; validatorIndex++ {
-				if validatorIndex >= s.ValidatorLength() {
-					break
-				}
-				effectiveBalance, err := s.ValidatorEffectiveBalance(validatorIndex)
-				if err != nil {
-					return fmt.Errorf("failed to get validator effective balance: %w", err)
-				}
+			for validatorIndex, validator := range s.ValidatorSet().All(from, to) {
+				effectiveBalance := validator.EffectiveBalance()
 				for weight := range weights {
 					if flagsUnslashedIndiciesSet[weight][validatorIndex] {
 						flagsTotalBalancesShards[weight][workerID] += effectiveBalance
@@ -102,21 +95,27 @@ func processRewardsAndPenaltiesPostAltair(s abstract.BeaconState, eligibleValida
 	}
 	rewardDenominator := (totalActiveBalance / beaconConfig.EffectiveBalanceIncrement) * beaconConfig.WeightDenominator
 	inactivityLeaking := state.InactivityLeaking(s)
+	balances := make([]uint64, len(eligibleValidators))
 
-	return threading.ParallellForLoop(runtime.NumCPU(), 0, len(eligibleValidators), func(i int) error {
+	// Each penalty is clamped at zero before the next reward, as in the spec,
+	// so a single net delta would differ once a penalty exceeds the balance.
+	if err := threading.ParallellForLoop(runtime.NumCPU(), 0, len(eligibleValidators), func(i int) error {
 		index := eligibleValidators[i]
 		baseReward, err := s.BaseReward(index)
 		if err != nil {
 			return err
 		}
-		delta := int64(0)
+		balance, err := s.ValidatorBalance(int(index))
+		if err != nil {
+			return err
+		}
 		for flagIdx := range weights {
 			if flagsUnslashedIndiciesSet[flagIdx][index] {
 				if !inactivityLeaking {
-					delta += int64((baseReward * rewardMultipliers[flagIdx]) / rewardDenominator)
+					balance += (baseReward * rewardMultipliers[flagIdx]) / rewardDenominator
 				}
 			} else if flagIdx != int(beaconConfig.TimelyHeadFlagIndex) {
-				delta -= int64(baseReward * weights[flagIdx] / beaconConfig.WeightDenominator)
+				balance -= min(balance, baseReward*weights[flagIdx]/beaconConfig.WeightDenominator)
 			}
 		}
 		if !flagsUnslashedIndiciesSet[beaconConfig.TimelyTargetFlagIndex][index] {
@@ -129,17 +128,20 @@ func processRewardsAndPenaltiesPostAltair(s abstract.BeaconState, eligibleValida
 			if err != nil {
 				return err
 			}
-			delta -= int64((effectiveBalance * inactivityScore) / inactivityPenaltyDenominator)
+			balance -= min(balance, (effectiveBalance*inactivityScore)/inactivityPenaltyDenominator)
 		}
-		if delta > 0 {
-			if err := state.IncreaseBalance(s, index, uint64(delta)); err != nil {
-				return err
-			}
-		} else if err := state.DecreaseBalance(s, index, uint64(-delta)); err != nil {
+		balances[i] = balance
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	for i, index := range eligibleValidators {
+		if err := s.SetValidatorBalance(int(index), balances[i]); err != nil {
 			return err
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // processRewardsAndPenaltiesPhase0 process rewards and penalties for phase0 state.
@@ -153,7 +155,7 @@ func processRewardsAndPenaltiesPhase0(s abstract.BeaconState, eligibleValidators
 	// Make buffer for flag indexes totTargetal balances.
 	var unslashedMatchingSourceBalanceIncrements, unslashedMatchingTargetBalanceIncrements, unslashedMatchingHeadBalanceIncrements uint64
 	// Compute all total balances for each enable unslashed validator indicies with all flags on.
-	s.ForEachValidator(func(validator solid.Validator, idx, total int) bool {
+	s.ForEachValidator(func(validator solid.ValidatorView, idx, total int) bool {
 		if validator.Slashed() {
 			return true
 		}
@@ -255,7 +257,7 @@ func processRewardsAndPenaltiesPhase0(s abstract.BeaconState, eligibleValidators
 	}
 	// Lastly process late attestations
 
-	s.ForEachValidator(func(validator solid.Validator, index, total int) bool {
+	s.ForEachValidator(func(validator solid.ValidatorView, index, total int) bool {
 		var previousMatchingSourceAttester bool
 		var attestation *solid.PendingAttestation
 		if previousMatchingSourceAttester, err = s.ValidatorIsPreviousMatchingSourceAttester(index); err != nil {

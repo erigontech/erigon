@@ -178,8 +178,7 @@ func (p *Provider) regenerateBoundaryStepFiles(
 
 	// Encode the commitment anchor once — every regen of the
 	// commitment domain plants the same blob.
-	commitmentState := commitmentdb.NewCommitmentState(lastTxNum, toBlock, recompute.encodedTrieState)
-	commitmentAnchor, err := commitmentState.Encode()
+	_, commitmentAnchor, err := commitmentdb.CommitmentStateRecord(recompute.encodedTrieState, lastTxNum, toBlock)
 	if err != nil {
 		return nil, fmt.Errorf("encode commitment anchor: %w", err)
 	}
@@ -252,7 +251,7 @@ func (p *Provider) regenerateBoundaryStepFiles(
 		// a txN below that horizon. Regen's per-key AsOf would then
 		// raise "data before txNum=<horizon> not available".
 		// overrideActionForDomain resolves this per-domain.
-		ixStart := tx.Debug().HistoryStartFrom(kvDomain)
+		ixStart, _ := tx.Debug().HistoryStartFrom(kvDomain)
 		ixCoversTarget := ixStart <= lastTxNum+1
 		if !ixCoversTarget {
 			p.logger.Warn("mode-B unwind: domain IX pruned past target",

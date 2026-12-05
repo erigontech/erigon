@@ -19,6 +19,7 @@ package freezeblocks
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/erigontech/erigon/common"
@@ -37,7 +38,6 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
-	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
@@ -264,8 +264,7 @@ func buildEraReceiptsFiles(ctx context.Context, db *temporal.DB, br *BlockReader
 	if toStep <= fromStep {
 		return nil
 	}
-	finality := execfinality.NewContext(^uint64(0), ^uint64(0), 0, false, br.TxnumReader())
-	if err := agg.BuildFiles2(ctx, db, fromStep, toStep, finality, true); err != nil {
+	if err := agg.BuildFiles2(ctx, db, fromStep, toStep, math.MaxUint64, true); err != nil {
 		return err
 	}
 	<-agg.WaitForBuildAndMerge(ctx)

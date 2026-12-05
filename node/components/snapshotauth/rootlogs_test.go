@@ -48,11 +48,10 @@ func TestRootLogs_ResolveAConfiguredRootWithoutRefetching(t *testing.T) {
 	require.Equal(t, 0, calls, "the root's log is already held")
 }
 
-// A bare-key root carries its own synthetic log and is resolvable the same
-// way, with no resolver involved at all.
+// A frozen root carries its own log and is resolvable the same way, with no
+// resolver involved at all.
 func TestRootLogs_ResolveAFrozenRoot(t *testing.T) {
-	hexPub, _ := compressedPubkeyHex(t)
-	roots, err := ParseTrustRoots(hexPub)
+	roots, err := ParseTrustRoots(DevRootSpec)
 	require.NoError(t, err)
 	resolved, err := ResolveTrustRoots(roots, nil)
 	require.NoError(t, err)
@@ -97,11 +96,10 @@ func TestFirstOf_ReportsTheLastFailureWhenNoneAnswer(t *testing.T) {
 }
 
 // A chain names its root the way a delegation can: by the identity's own
-// identifier. A bare key configured as a root is a real identity, so what it
-// is named here is that identity, never the spelling in the config file.
+// identifier. What a root is named here is its identity, never the spelling
+// in the config file.
 func TestRootDIDs_NamesTheIdentityNotTheSpelling(t *testing.T) {
-	hexPub, _ := compressedPubkeyHex(t)
-	roots, err := ParseTrustRoots(hexPub)
+	roots, err := ParseTrustRoots(DevRootSpec)
 	require.NoError(t, err)
 	resolved, err := ResolveTrustRoots(roots, nil)
 	require.NoError(t, err)

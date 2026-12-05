@@ -101,7 +101,10 @@ func TestCreation(t *testing.T) {
 				{7836331, 1741159776, ID{Hash: ChecksumToBytes(0xed88b5fd), Activation: 1741159776, Next: 1760427360}}, // First Prague block
 				{9412738, 1760427360, ID{Hash: ChecksumToBytes(0xe2ae4999), Activation: 1760427360, Next: 1761017184}}, // First Osaka block (approx)
 				{9461890, 1761017184, ID{Hash: ChecksumToBytes(0x56078a1e), Activation: 1761017184, Next: 1761607008}}, // First BPO1 block (approx)
-				{12000000, 1800000000, ID{Hash: ChecksumToBytes(0x268956b6), Activation: 1761607008, Next: 0}},         // Future BPO2 block (mock)
+				{futureBn, 1761607008, ID{Hash: ChecksumToBytes(0x268956b6), Activation: 1761607008, Next: 1791294816}},
+				{futureBn, 1791294815, ID{Hash: ChecksumToBytes(0x268956b6), Activation: 1761607008, Next: 1791294816}},
+				{futureBn, 1791294816, ID{Hash: ChecksumToBytes(0x6c1d9423), Activation: 1791294816, Next: 0}},
+				{12000000, 1800000000, ID{Hash: ChecksumToBytes(0x6c1d9423), Activation: 1791294816, Next: 0}},
 			},
 		},
 		{
@@ -112,7 +115,10 @@ func TestCreation(t *testing.T) {
 				{60412, 1742999832, ID{Hash: ChecksumToBytes(0x0929e24e), Activation: 1742999832, Next: 1761677592}},   // First Prague block
 				{1526774, 1761677592, ID{Hash: ChecksumToBytes(0xe7e0e7ff), Activation: 1761677592, Next: 1762365720}}, // First Osaka block (approx)
 				{1584118, 1762365720, ID{Hash: ChecksumToBytes(0x3893353e), Activation: 1762365720, Next: 1762955544}}, // First BPO1 block (approx)
-				{8000000, 1800000000, ID{Hash: ChecksumToBytes(0x23aa1351), Activation: 1762955544, Next: 0}},          // Future BPO2 block (mock)
+				{futureBn, 1762955544, ID{Hash: ChecksumToBytes(0x23aa1351), Activation: 1762955544, Next: 1797361944}},
+				{futureBn, 1797361943, ID{Hash: ChecksumToBytes(0x23aa1351), Activation: 1762955544, Next: 1797361944}},
+				{futureBn, 1797361944, ID{Hash: ChecksumToBytes(0x3ae0b2e6), Activation: 1797361944, Next: 0}},
+				{8000000, 1800000000, ID{Hash: ChecksumToBytes(0x3ae0b2e6), Activation: 1797361944, Next: 0}},
 			},
 		},
 		{
@@ -266,6 +272,30 @@ func TestEncoding(t *testing.T) {
 		}
 		if !bytes.Equal(have, tt.want) {
 			t.Errorf("test %d: RLP mismatch: have %x, want %x", i, have, tt.want)
+		}
+	}
+}
+
+func TestValidationAtForkActivation(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		headHeight uint64
+		headTime   uint64
+		id         ID
+		err        error
+	}{
+		{"exactly on Petersburg, remote Byzantium aware of Petersburg", 7280000, 0, ID{Hash: ChecksumToBytes(0xa00bc324), Next: 7280000}, nil},
+		{"exactly on Petersburg, remote Byzantium unaware of Petersburg", 7280000, 0, ID{Hash: ChecksumToBytes(0xa00bc324), Next: 0}, ErrRemoteStale},
+		{"exactly on Shanghai, remote Gray Glacier aware of Shanghai", 17034870, 1681338455, ID{Hash: ChecksumToBytes(0xf0afd0e3), Next: 1681338455}, nil},
+		{"exactly on Shanghai, remote Gray Glacier unaware of Shanghai", 17034870, 1681338455, ID{Hash: ChecksumToBytes(0xf0afd0e3), Next: 0}, ErrRemoteStale},
+		{"head at maxuint64, incompatible remote", math.MaxUint64, math.MaxUint64, ID{Hash: ChecksumToBytes(0xdeadbeef), Next: 0}, ErrLocalIncompatibleOrStale},
+	}
+	heightForks, timeForks := GatherForks(chainspec.Mainnet.Config, 0 /* genesisTime */)
+	for _, tt := range tests {
+		filter := newFilter(heightForks, timeForks, chainspec.Mainnet.GenesisHash, tt.headHeight, tt.headTime)
+		if err := filter(tt.id); !errors.Is(err, tt.err) {
+			t.Errorf("%s: validation error mismatch: have %v, want %v", tt.name, err, tt.err)
 		}
 	}
 }

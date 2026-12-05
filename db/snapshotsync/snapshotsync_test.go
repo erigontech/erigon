@@ -20,6 +20,9 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -27,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/db/config3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
@@ -36,9 +40,12 @@ import (
 	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/snaptype2"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
+	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/node/gointerfaces/downloaderproto"
 )
 
 func beginTestRoTx(t *testing.T) kv.Tx {
@@ -64,10 +71,10 @@ type fakeSnapshots struct {
 
 func (f fakeSnapshots) SegmentsMax() uint64 { return f.max }
 
-// fakeBlockReader stubs the blockReader interface for getMinimumBlocksToDownload,
+// fakeBlockReader stubs the BlockReader interface for getMinimumBlocksToDownload,
 // implementing only the methods that function touches.
 type fakeBlockReader struct {
-	blockReader
+	BlockReader
 	frozenMax uint64
 	bodies    []frozenBody
 }
@@ -295,6 +302,80 @@ func TestBlackListForPruning_ChainHistoryExpiry(t *testing.T) {
 	}
 }
 
+func TestLegacyCommitmentFiles(t *testing.T) {
+	items := snapcfg.PreverifiedItems{
+		{Name: "domain/v2.2-commitment.0-16.kv"},
+		{Name: "domain/v2.0-commitment.0-16.kvi"},
+		{Name: "domain/v2.2-commitment.16-32.kv"},
+		{Name: "domain/v3.0-commitment.16-32.kv"},
+		{Name: "domain/v2.0-commitment.16-32.bt"},
+		{Name: "domain/v3.0-commitment.32-48.kv"},
+		{Name: "domain/v2.0-commitment.32-48.bt"},
+		{Name: "history/v2.0-commitment.0-16.v"},
+		{Name: "idx/v2.0-commitment.0-16.ef"},
+		{Name: "accessor/v2.0-commitment.0-16.vi"},
+		{Name: "history/v2.0-commitment.16-32.v"},
+		{Name: "history/v3.0-commitment.16-32.v"},
+		{Name: "idx/v2.0-commitment.16-32.ef"},
+		{Name: "history/v3.0-commitment.32-48.v"},
+		{Name: "idx/v2.0-commitment.32-48.ef"},
+		{Name: "idx/v2.0-commitment.48-64.ef"},
+		{Name: "domain/v2.0-accounts.0-16.kv"},
+		{Name: "domain/v2.0-accounts.0-16.bt"},
+		{Name: "domain/v2.0-storage.0-16.kv"},
+		{Name: "domain/v2.0-storage.0-16.kvei"},
+		{Name: "domain/v2.0-code.0-16.kv"},
+		{Name: "domain/v2.0-accounts.16-32.kv"},
+		{Name: "history/v2.0-accounts.0-16.v"},
+		{Name: "idx/v2.0-storage.0-16.ef"},
+		{Name: "accessor/v2.0-accounts.0-16.vi"},
+		{Name: "v1.0-000000-000100-transactions.seg"},
+	}
+	for _, v3 := range []bool{true, false} {
+		for _, reverse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("v3=%t/reverse=%t", v3, reverse), func(t *testing.T) {
+				t.Cleanup(statecfg.SetCommitmentV3(v3))
+				ordered := slices.Clone(items)
+				if reverse {
+					slices.Reverse(ordered)
+				}
+				want := map[string]bool{}
+				var names []string
+				mixedRange := []string{"history/v2.0-commitment.16-32.v", "history/v3.0-commitment.16-32.v", "idx/v2.0-commitment.16-32.ef"}
+				if v3 {
+					names = []string{"domain/v2.2-commitment.0-16.kv", "domain/v2.0-commitment.0-16.kvi", "domain/v2.2-commitment.16-32.kv", "history/v2.0-commitment.0-16.v", "idx/v2.0-commitment.0-16.ef", "accessor/v2.0-commitment.0-16.vi", "idx/v2.0-commitment.48-64.ef", "domain/v2.0-accounts.0-16.kv", "domain/v2.0-accounts.0-16.bt", "domain/v2.0-storage.0-16.kv", "domain/v2.0-storage.0-16.kvei"}
+				} else {
+					names = []string{"domain/v3.0-commitment.16-32.kv", "domain/v3.0-commitment.32-48.kv", "domain/v2.0-commitment.32-48.bt", "history/v3.0-commitment.32-48.v", "idx/v2.0-commitment.32-48.ef"}
+				}
+				for _, name := range names {
+					want[name] = false
+				}
+				for _, name := range mixedRange {
+					want[name] = true
+				}
+				if v3 {
+					want["domain/v2.2-commitment.0-16.kv"] = true
+					want["domain/v2.0-accounts.0-16.kv"] = true
+					want["domain/v2.0-accounts.0-16.bt"] = true
+					want["domain/v2.0-storage.0-16.kv"] = true
+					want["domain/v2.0-storage.0-16.kvei"] = true
+				}
+				require.Equal(t, want, incompatibleCommitmentFiles(ordered, 0))
+			})
+		}
+	}
+}
+
+func TestCommitmentFilterKeepsARealManifestWithV3Off(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	cfg, ok := snapcfg.KnownCfg(networkname.Mainnet)
+	require.True(t, ok)
+	require.True(t, slices.ContainsFunc(cfg.Preverified.Items, func(p snapcfg.PreverifiedItem) bool {
+		return strings.Contains(p.Name, "commitment.")
+	}))
+	require.Empty(t, incompatibleCommitmentFiles(cfg.Preverified.Items, 0))
+}
+
 // TestBuildBlackListForPruning_CommitmentHistory locks down the commitment
 // history filter folded into buildBlackListForPruning: commitment-domain
 // state-history files (idx/history/accessor) with To <= minCommitmentHistoryStep
@@ -470,6 +551,42 @@ func TestGetMinimumBlocksToDownload_MinBlock(t *testing.T) {
 	assert.Equal(t, kv.Step(199), historyStep)
 	assert.Equal(t, kv.Step(199), commitmentStep)
 	assert.Equal(t, kv.Step(99), receiptsStep)
+}
+
+// The state files end inside a block, so execution resumes there and replays the block's prefix
+// from history. The history cutoff must keep the step that the block starts in.
+func TestGetMinimumBlocksToDownload_KeepsHistoryOfTheResumedBlock(t *testing.T) {
+	const stepSize = 100
+	for _, tc := range []struct {
+		name            string
+		baseTxNum       uint64
+		txCount         uint64
+		historyPruneTo  uint64
+		wantHistoryStep kv.Step
+	}{
+		{"state ends inside a block that starts a step earlier", 14_850, 200, 300, 147},
+		{"state ends between blocks", 14_950, 50, 300, 299},
+		{"cutoff below the resumed block", 14_850, 200, 100, 99},
+		{"cutoff below the frozen bodies", 14_850, 200, 50, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			br := &fakeBlockReader{
+				frozenMax: 1000,
+				bodies: []frozenBody{
+					{blockNum: 100, baseTxNum: 10_000, txCount: 2},
+					{blockNum: 150, baseTxNum: tc.baseTxNum, txCount: tc.txCount},
+					{blockNum: 151, baseTxNum: tc.baseTxNum + tc.txCount, txCount: 2},
+					{blockNum: 300, baseTxNum: 30_000, txCount: 2},
+				},
+			}
+			// maxStateStep=150: the state files hold txNums below 15_000. The history cutoff is at
+			// step 299 for block 300 and at step 99 for block 100; block 50 is not frozen, so no
+			// history is skipped.
+			_, historyStep, _, _, err := getMinimumBlocksToDownload(context.Background(), br, beginTestRoTx(t), 150, stepSize, tc.historyPruneTo, 300, 300)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantHistoryStep, historyStep)
+		})
+	}
 }
 
 // TestGetMinimumBlocksToDownload_CutoffBelowFrozenBodies pins sentinel
@@ -685,4 +802,527 @@ func TestBlackListForPruningKeepsWholeEpochWindow(t *testing.T) {
 	blackList, err := buildBlackListForPruning(prune.FullMode, &chain.Config{}, 0, 0, 0, math.MaxUint64, window+150_000, preverified)
 	require.NoError(t, err)
 	require.Equal(t, map[string]struct{}{name(0, window): {}}, blackList)
+}
+
+type requestListBlockReader struct {
+	fakeBlockReader
+	freezing ethconfig.BlocksFreezing
+}
+
+func (r *requestListBlockReader) FreezingCfg() ethconfig.BlocksFreezing {
+	return r.freezing
+}
+
+func (*requestListBlockReader) TxnumReader() rawdbv3.TxNumsReader { return rawdbv3.TxNumsReader{} }
+
+type requestListDownloader struct {
+	dbservices.DownloaderClient
+	names []string
+}
+
+func (d *requestListDownloader) Download(_ context.Context, req *downloaderproto.DownloadRequest) error {
+	for _, item := range req.Items {
+		d.names = append(d.names, item.Path)
+	}
+	return nil
+}
+
+func TestSyncSnapshotsCommitmentRequestList(t *testing.T) {
+	files := []struct {
+		name       string
+		v3, legacy bool
+	}{
+		{"domain/v2.2-commitment.0-16.kv", false, true},
+		{"domain/v3.0-commitment.0-16.kv", true, false},
+		{"domain/v2.0-commitment.0-16.bt", true, true},
+		{"domain/v2.0-accounts.0-16.kv", true, true},
+		{"domain/v2.0-accounts.0-16.bt", true, true},
+		{"domain/v2.0-storage.0-16.kv", true, true},
+		{"domain/v2.0-code.0-16.kv", true, true},
+		{"domain/v2.2-commitment.16-32.kv", false, true},
+		{"domain/v3.0-commitment.16-32.kv", true, false},
+		{"domain/v2.0-commitment.16-32.bt", true, true},
+		{"domain/v2.0-accounts.16-32.kv", true, true},
+		{"domain/v3.0-commitment.32-48.kv", true, false},
+		{"domain/v2.0-commitment.32-48.bt", true, false},
+		{"history/v2.0-commitment.0-16.v", false, true},
+		{"idx/v2.0-commitment.0-16.ef", false, true},
+		{"history/v3.0-commitment.32-48.v", true, false},
+		{"idx/v2.0-commitment.32-48.ef", true, false},
+		{"history/v2.0-accounts.0-16.v", true, true},
+		{"accessor/v2.0-accounts.0-16.vi", true, true},
+	}
+	cfg, ok := snapcfg.KnownCfg(networkname.Mainnet)
+	require.True(t, ok)
+	previous := *cfg
+	t.Cleanup(func() { *cfg = previous })
+	cfg.Local = false
+	cfg.Preverified.Items = nil
+	for _, file := range files {
+		cfg.Preverified.Items = append(cfg.Preverified.Items, snapcfg.PreverifiedItem{Name: file.name, Hash: strings.Repeat("0", 40)})
+	}
+	for _, v3 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v3=%v", v3), func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(v3))
+			dirs := datadir.New(t.TempDir())
+			downloader := &requestListDownloader{}
+			err := SyncSnapshots(t.Context(), "test", "test", false, false, false, BlobRetention{}, prune.ArchiveMode, NoCaplin, nil, &requestListBlockReader{}, &chain.Config{ChainName: networkname.Mainnet}, downloader, ethconfig.Sync{KeepExecutionProofs: true}, 16, dirs.Snap, dirs)
+			require.NoError(t, err)
+			var want []string
+			for _, file := range files {
+				if v3 && file.v3 || !v3 && file.legacy {
+					want = append(want, file.name)
+				}
+			}
+			require.ElementsMatch(t, want, downloader.names)
+		})
+	}
+}
+
+func TestSyncSnapshotsRefusesMixedCommitmentHistory(t *testing.T) {
+	cfg, ok := snapcfg.KnownCfg(networkname.Mainnet)
+	require.True(t, ok)
+	previous := *cfg
+	t.Cleanup(func() { *cfg = previous })
+	cfg.Local = false
+	cfg.Preverified.Items = nil
+	for _, name := range []string{"domain/v2.2-commitment.0-16.kv", "domain/v2.0-accounts.0-16.kv", "history/v2.0-commitment.0-16.v", "history/v3.0-commitment.0-16.v", "accessor/v2.0-commitment.0-16.vi"} {
+		cfg.Preverified.Items = append(cfg.Preverified.Items, snapcfg.PreverifiedItem{Name: name, Hash: strings.Repeat("0", 40)})
+	}
+	for _, keep := range []bool{true, false} {
+		t.Run(fmt.Sprintf("commitment history=%t", keep), func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(false))
+			dirs := datadir.New(t.TempDir())
+			err := SyncSnapshots(t.Context(), "test", "test", false, false, false, BlobRetention{}, prune.ArchiveMode, NoCaplin, nil, &requestListBlockReader{}, &chain.Config{ChainName: networkname.Mainnet}, &requestListDownloader{}, ethconfig.Sync{KeepExecutionProofs: keep}, 16, dirs.Snap, dirs)
+			if !keep {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, "both v2 and v3 commitment history")
+			require.ErrorContains(t, err, "delete the chaindata folder and restart without `--prune.include-commitment-history`")
+		})
+	}
+}
+
+func TestSyncSnapshotsCommitmentV3StateTip(t *testing.T) {
+	legacyFiles := []string{
+		"domain/v2.2-commitment.0-16.kv",
+		"domain/v2.0-commitment.0-16.bt",
+		"domain/v2.0-accounts.0-16.kv",
+		"domain/v2.0-storage.0-16.kv",
+		"domain/v2.0-code.0-16.kv",
+		"domain/v2.2-commitment.16-32.kv",
+		"domain/v2.0-commitment.16-32.bt",
+		"domain/v2.0-accounts.16-32.kv",
+		"domain/v2.0-storage.16-32.kv",
+		"domain/v2.0-code.16-32.kv",
+	}
+	cfg, ok := snapcfg.KnownCfg(networkname.Mainnet)
+	require.True(t, ok)
+	previous := *cfg
+	t.Cleanup(func() { *cfg = previous })
+	cfg.Local = false
+	for _, tc := range []struct {
+		name       string
+		v3         bool
+		disableE3  bool
+		extraFiles []string
+		localFiles []string
+		wantFile   string
+	}{
+		{name: "v3 on legacy only", v3: true, wantFile: ".0-16."},
+		{name: "v3 on legacy only with state downloads disabled", v3: true, disableE3: true},
+		{name: "v3 below state tip", v3: true, extraFiles: []string{"domain/v3.0-commitment.0-16.kv"}, wantFile: ".16-32."},
+		{name: "v3 above a legacy-only range", v3: true, extraFiles: []string{"domain/v3.0-commitment.16-32.kv"}, wantFile: ".0-16."},
+		{name: "v3 commitment split across one accounts range", v3: true, extraFiles: []string{"domain/v3.0-commitment.0-16.kv", "domain/v3.0-commitment.16-32.kv", "domain/v2.0-accounts.0-32.kv"}, wantFile: ".0-32."},
+		{name: "v3 legacy commitment at the code tip", v3: true, extraFiles: []string{"domain/v3.0-commitment.0-16.kv", "domain/v3.0-commitment.16-32.kv", "domain/v2.2-commitment.32-48.kv", "domain/v2.0-code.32-48.kv"}, wantFile: ".32-48."},
+		{name: "v3 code above every commitment", v3: true, extraFiles: []string{"domain/v3.0-commitment.0-16.kv", "domain/v3.0-commitment.16-32.kv", "domain/v2.0-code.32-48.kv"}, wantFile: "steps 32-48"},
+		{name: "v3 on a converted datadir", v3: true, localFiles: []string{"v3.0-commitment.0-16.kv", "v3.0-commitment.16-32.kv"}},
+		{name: "v3 on a datadir converted below the state tip", v3: true, localFiles: []string{"v3.0-commitment.0-16.kv"}, wantFile: ".16-32."},
+		{name: "v3 code above a converted datadir", v3: true, localFiles: []string{"v3.0-commitment.0-16.kv", "v3.0-commitment.16-32.kv"}, extraFiles: []string{"domain/v2.0-code.32-48.kv"}, wantFile: "steps 32-48"},
+		{name: "v3 on a datadir converted only above step 0", v3: true, localFiles: []string{"v3.0-commitment.16-32.kv"}, wantFile: ".0-16."},
+		{name: "v3 on a datadir with a gap in its converted commitment", v3: true, localFiles: []string{"v3.0-commitment.0-16.kv", "v3.0-commitment.32-48.kv"}, wantFile: ".16-32."},
+		{name: "v3 off legacy only"},
+		{name: "v3 off with a v3-only range", extraFiles: []string{"domain/v3.0-commitment.32-48.kv", "domain/v2.0-accounts.32-48.kv"}, wantFile: ".32-48."},
+		{name: "v3 off with a v3-only range below a legacy range", extraFiles: []string{"domain/v3.0-commitment.32-48.kv", "domain/v2.0-accounts.32-48.kv", "domain/v2.2-commitment.48-64.kv", "domain/v2.0-accounts.48-64.kv"}, wantFile: ".32-48."},
+		{name: "v3 off with v3 commitment split across one accounts range", extraFiles: []string{"domain/v3.0-commitment.32-48.kv", "domain/v3.0-commitment.48-64.kv", "domain/v2.0-accounts.32-64.kv"}, wantFile: ".32-64."},
+		{name: "v3 off with v3 commitment split across one accounts range below a legacy range", extraFiles: []string{"domain/v3.0-commitment.32-48.kv", "domain/v3.0-commitment.48-64.kv", "domain/v2.0-accounts.32-64.kv", "domain/v2.2-commitment.64-80.kv", "domain/v2.0-accounts.64-80.kv"}, wantFile: ".32-64."},
+		{name: "v3 off with code above every legacy commitment", extraFiles: []string{"domain/v3.0-commitment.32-48.kv", "domain/v2.0-code.32-48.kv"}, wantFile: "steps 32-48"},
+		{name: "v3 off with a commitment index past every history file", extraFiles: []string{"idx/v2.0-commitment.32-48.ef"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(tc.v3))
+			cfg.Preverified.Items = nil
+			for _, name := range legacyFiles {
+				cfg.Preverified.Items = append(cfg.Preverified.Items, snapcfg.PreverifiedItem{Name: name, Hash: strings.Repeat("0", 40)})
+			}
+			for _, name := range tc.extraFiles {
+				cfg.Preverified.Items = append(cfg.Preverified.Items, snapcfg.PreverifiedItem{Name: name, Hash: strings.Repeat("0", 40)})
+			}
+			dirs := datadir.New(t.TempDir())
+			for _, name := range tc.localFiles {
+				require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, name), nil, 0o644))
+			}
+			downloader := &requestListDownloader{}
+			err := SyncSnapshots(t.Context(), "test", "test", false, false, false, BlobRetention{}, prune.ArchiveMode, NoCaplin, nil, &requestListBlockReader{freezing: ethconfig.BlocksFreezing{DisableDownloadE3: tc.disableE3}}, &chain.Config{ChainName: networkname.Mainnet}, downloader, ethconfig.Sync{KeepExecutionProofs: true}, 16, dirs.Snap, dirs)
+			if tc.disableE3 {
+				require.NoError(t, err)
+				for _, name := range downloader.names {
+					require.False(t, strings.HasPrefix(name, "domain/"), name)
+				}
+				return
+			}
+			if tc.wantFile != "" {
+				remedy := "commitment convert --v3"
+				if len(tc.localFiles) > 0 {
+					remedy = "--snap.skip-state-snapshot-download"
+				}
+				if !tc.v3 {
+					remedy = "run with `--experimental.commitment-v3`"
+				}
+				require.ErrorContains(t, err, remedy)
+				require.ErrorContains(t, err, tc.wantFile)
+				require.Empty(t, downloader.names)
+				return
+			}
+			require.NoError(t, err)
+			want := append(slices.Clone(legacyFiles), tc.extraFiles...)
+			if tc.v3 {
+				want = slices.DeleteFunc(want, func(name string) bool {
+					return strings.Contains(name, kv.CommitmentDomain.String())
+				})
+			}
+			require.ElementsMatch(t, want, downloader.names)
+		})
+	}
+}
+
+func TestBlobSidecarDownloadFilter(t *testing.T) {
+	seg := "v1.1-008620-008630-blobsidecars.seg"
+	idx := "v1.1-008620-008630-blocksidecars.idx"
+	require.True(t, isBlobSidecarFile(seg))
+	require.True(t, isBlobSidecarFile(idx), "the blob index is named blocksidecars and must follow its segment")
+	require.False(t, isBlobSidecarFile("v1.1-008620-008630-beaconblocks.seg"))
+	require.False(t, isBlobSidecarFile("v1.1-000000-000500-bodies.seg"))
+
+	for _, name := range []string{seg, idx} {
+		require.False(t, blobSegmentBelow(name, 0), "zero keeps every segment")
+		require.True(t, blobSegmentBelow(name, 8_630_000), "a segment ending at the start slot holds nothing kept")
+		require.False(t, blobSegmentBelow(name, 8_629_999), "the segment holding the start slot is kept")
+		require.False(t, blobSegmentBelow(name, 8_000_000))
+	}
+}
+
+func TestBlobRetentionDownloadFloorKeepsTheServingWindow(t *testing.T) {
+	const window = 131_072 + 32
+	items := snapcfg.PreverifiedItems{
+		{Name: "v1.1-000000-000500-bodies.seg"},
+		{Name: "v1.1-008620-008630-blobsidecars.seg"},
+		{Name: "v1.1-008620-008630-blocksidecars.idx"},
+		{Name: "v1.1-013560-013570-blobsidecars.seg"},
+		{Name: "v1.1-013560-013570-blocksidecars.idx"},
+	}
+	const tip = 13_570_000
+	for _, tc := range []struct {
+		name string
+		r    BlobRetention
+		want uint64
+	}{
+		{name: "no bound downloads everything", r: BlobRetention{ServeWindowSlots: window}, want: 0},
+		{name: "old start slot is the floor", r: BlobRetention{FromSlot: 9_000_000, ServeWindowSlots: window}, want: 9_000_000},
+		{name: "start slot inside the serving window keeps the window", r: BlobRetention{FromSlot: tip - 10, ServeWindowSlots: window}, want: tip - window},
+		{name: "unknown window downloads everything", r: BlobRetention{FromSlot: 9_000_000, ServeWindowSlots: math.MaxUint64}, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.r.SnapshotDir = t.TempDir()
+			floor, err := tc.r.downloadFloor(items)
+			require.NoError(t, err)
+			require.Equal(t, uint64(tc.want), floor)
+		})
+	}
+}
+
+func TestBlobRetentionDownloadFloorKeepsLocalSegmentsContiguous(t *testing.T) {
+	const tip = 13_570_000
+	const window = 131_072 + 32
+	items := snapcfg.PreverifiedItems{}
+	for from := 8_990_000; from < tip; from += 10_000 {
+		items = append(items,
+			snapcfg.PreverifiedItem{Name: fmt.Sprintf("v1.1-%06d-%06d-blobsidecars.seg", from/1000, (from+10_000)/1000)},
+			snapcfg.PreverifiedItem{Name: fmt.Sprintf("v1.1-%06d-%06d-blocksidecars.idx", from/1000, (from+10_000)/1000)},
+		)
+	}
+	r := BlobRetention{SnapshotDir: t.TempDir(), FromSlot: tip, ServeWindowSlots: window}
+	floor, err := r.downloadFloor(items)
+	require.NoError(t, err)
+	require.Equal(t, uint64(tip-window), floor)
+
+	for _, name := range []string{
+		"v1.1-009020-009030-blobsidecars.seg",
+		"v1.1-009000-009010-blobsidecars.seg",
+		"v1.1-009000-009010-blocksidecars.idx",
+		"v1.1-008000-008010-beaconblocks.seg",
+		"v1.1-008500-008510-blocksidecars.idx",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(r.SnapshotDir, name), []byte("segment"), 0o644))
+	}
+	floor, err = r.downloadFloor(items)
+	require.NoError(t, err)
+	for _, p := range items {
+		require.Equal(t, strings.Contains(p.Name, "008990-009000"), skipBlobDownload(p.Name, true, floor),
+			"only segments and indexes before the local prefix may be skipped: %s", p.Name)
+	}
+	require.Equal(t, uint64(9_000_000), floor)
+}
+
+func TestSkipBlobDownload(t *testing.T) {
+	for _, name := range []string{"v1.1-008620-008630-blobsidecars.seg", "v1.1-008620-008630-blocksidecars.idx"} {
+		require.True(t, skipBlobDownload(name, false, 0), "a node without a blob archive downloads no blob file: %s", name)
+		require.False(t, skipBlobDownload(name, true, 0), name)
+		require.True(t, skipBlobDownload(name, true, 8_630_000), name)
+		require.False(t, skipBlobDownload(name, true, 8_629_999), name)
+	}
+	for _, name := range []string{"v1.1-008620-008630-beaconblocks.seg", "v1.1-000000-000500-bodies.seg"} {
+		require.False(t, skipBlobDownload(name, false, 8_630_000), name)
+	}
+}
+
+func TestSnapshotDownloadFiltersRegisteredTypes(t *testing.T) {
+	var caplinBlocks, caplinState, other []string
+	for _, typ := range snaptype.CaplinSnapshotTypes {
+		caplinBlocks = append(caplinBlocks, typ.FileName(snaptype.Version{}, false, 0, 100))
+		caplinBlocks = append(caplinBlocks, typ.IdxFileNames(false, 0, 100)...)
+	}
+	for _, typ := range snaptype.CaplinStateSnapshotTypes {
+		for _, name := range append([]string{typ.FileName(snaptype.Version{}, false, 0, 100)}, typ.IdxFileNames(false, 0, 100)...) {
+			caplinState = append(caplinState, filepath.ToSlash(filepath.Join("caplin", name)))
+		}
+	}
+	for _, typ := range snaptype2.BlockSnapshotTypes {
+		other = append(other, typ.FileName(snaptype.Version{}, false, 0, 100))
+	}
+	other = append(other,
+		filepath.ToSlash(filepath.Join("domain", snaptype2.Domains.FileName(snaptype.Version{}, false, 0, 100))),
+		"salt-blocks.txt", "erigondb.toml")
+	unregistered := []string{
+		"v1.1-000000-000100-beaconblocks-extra.seg",
+		"v1.1-000000-000100-blobsidecars-extra.seg",
+		"caplin/v1.1-000000-000100-BlockProposers.seg",
+	}
+	unregisteredRoot := unregistered[:2]
+	unregisteredPath := unregistered[2:]
+
+	all := slices.Concat(caplinBlocks, caplinState, other, unregistered)
+	wantedRegistered := slices.Concat(caplinBlocks, caplinState, other)
+	items := make(snapcfg.PreverifiedItems, len(all))
+	for i, name := range all {
+		items[i] = snapcfg.PreverifiedItem{Name: name}
+	}
+	for _, tc := range []struct {
+		mode        CaplinMode
+		caplinState bool
+		name        string
+		want        []string
+	}{
+		{mode: NoCaplin, name: "no-caplin-without-state", want: slices.Concat(other, unregisteredRoot)},
+		{mode: OnlyCaplin, name: "only-caplin-without-state", want: caplinBlocks},
+		{mode: OnlyCaplin, caplinState: true, name: "only-caplin-with-state", want: slices.Concat(caplinBlocks, caplinState, unregisteredPath)},
+		{mode: AlsoCaplin, name: "also-caplin-without-state", want: slices.Concat(other, caplinBlocks, unregisteredRoot)},
+		{mode: AlsoCaplin, caplinState: true, name: "also-caplin-with-state", want: slices.Concat(wantedRegistered, unregistered)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := SnapshotsToDownload(
+				context.Background(), "test", false, true, tc.caplinState, BlobRetention{}, prune.ArchiveMode, tc.mode,
+				nil, &requestListBlockReader{}, nil, ethconfig.Defaults.Sync, 1,
+				snapcfg.Preverified{Items: items}, 0, 0,
+			)
+			require.NoError(t, err)
+			gotNames := make([]string, len(got))
+			for i := range got {
+				gotNames[i] = got[i].Name
+			}
+			require.ElementsMatch(t, tc.want, gotNames)
+		})
+	}
+
+	got, err := SnapshotsToDownload(context.Background(), "test", false, false, true, BlobRetention{}, prune.ArchiveMode, AlsoCaplin,
+		nil, &requestListBlockReader{}, nil, ethconfig.Defaults.Sync, 1, snapcfg.Preverified{Items: items}, 0, 0)
+	require.NoError(t, err)
+	gotNames := make([]string, len(got))
+	for i := range got {
+		gotNames[i] = got[i].Name
+	}
+	require.Contains(t, gotNames, "v1.1-000000-000100-blobsidecars-extra.seg")
+	for _, name := range []string{"v1.1-000000000-000000100-blobsidecars.seg", "v1.1-000000000-000000100-blocksidecars.idx"} {
+		require.NotContains(t, gotNames, name)
+	}
+
+	nested := filepath.ToSlash(filepath.Join("caplin", snaptype2.Headers.FileName(snaptype.Version{}, false, 0, 100)))
+	got, err = SnapshotsToDownload(context.Background(), "test", false, true, true, BlobRetention{}, prune.ArchiveMode, AlsoCaplin,
+		nil, &requestListBlockReader{}, nil, ethconfig.Defaults.Sync, 1, snapcfg.Preverified{Items: snapcfg.PreverifiedItems{{Name: nested}}}, 42, 0)
+	require.NoError(t, err)
+	require.Equal(t, []snapcfg.PreverifiedItem{{Name: nested}}, got)
+}
+
+func checkDownloadDecision(t *testing.T, item snapcfg.Preverified, mode CaplinMode, state bool, limit uint64, want bool) {
+	t.Helper()
+	got, err := SnapshotsToDownload(t.Context(), "review", false, true, state, BlobRetention{}, prune.ArchiveMode, mode, nil, &requestListBlockReader{}, nil, ethconfig.Defaults.Sync, 1, item, limit, 32)
+	require.NoError(t, err)
+	require.Equal(t, want, len(got) != 0, "selected %v", got)
+}
+
+func TestDownloadUnknownCaplinPath(t *testing.T) {
+	const name = "caplin/v1.1-000000-000050-NoSuchTable.seg"
+	raw := snapcfg.Preverified{Items: snapcfg.PreverifiedItems{{Name: name}}}
+	require.Empty(t, raw.Typed(snaptype.CaplinSnapshotTypes).Items)
+	for _, state := range []bool{false, true} {
+		t.Run(fmt.Sprintf("state=%t", state), func(t *testing.T) {
+			checkDownloadDecision(t, raw, NoCaplin, state, 0, false)
+		})
+	}
+}
+
+func TestDownloadUnknownCaplinPathIgnoresBlockLimit(t *testing.T) {
+	const name = "caplin/v1.1-000000-000050-BlockProposers.seg"
+	item := snapcfg.Preverified{Items: snapcfg.PreverifiedItems{{Name: name}}}
+	for _, limit := range []uint64{0, 42} {
+		t.Run(fmt.Sprintf("toBlock=%d", limit), func(t *testing.T) {
+			checkDownloadDecision(t, item, AlsoCaplin, true, limit, true)
+		})
+	}
+}
+
+func TestDownloadNameContainingCaplinUsesLocation(t *testing.T) {
+	const name = "domain/caplin-v1.1-000000-000050-headers.seg"
+	checkDownloadDecision(t, snapcfg.Preverified{Items: snapcfg.PreverifiedItems{{Name: name}}}, NoCaplin, false, 0, true)
+}
+
+func TestTypedKeepsTransactionIndexes(t *testing.T) {
+	idx := snaptype2.Transactions.IdxFileNames(false, 0, 500_000)
+	require.Len(t, idx, 2)
+	require.True(t, strings.HasSuffix(idx[1], "-transactions-to-block.idx"), idx[1])
+	var items snapcfg.PreverifiedItems
+	for _, name := range append([]string{snaptype2.Transactions.FileName(snaptype.Version{}, false, 0, 500_000)}, idx...) {
+		items = append(items, snapcfg.PreverifiedItem{Name: name, Hash: name})
+	}
+	typed := snapcfg.Preverified{Items: items}.Typed([]snaptype.Type{snaptype2.Transactions})
+	require.ElementsMatch(t, items, typed.Items)
+}
+
+func TestDownloadTypedCaplinPaths(t *testing.T) {
+	fixtures := []struct {
+		basename string
+		keep     bool
+	}{
+		{basename: "salt-blocks.txt"},
+		{basename: "salt-state.txt"},
+		{basename: "erigondb.toml"},
+		{basename: "v1.0-accounts.0-32.kv"},
+		{basename: snaptype2.Headers.FileName(snaptype.Version{}, false, 0, 50_000), keep: true},
+		{basename: snaptype2.Headers.IdxFileNames(false, 0, 50_000)[0]},
+		{basename: snaptype.BeaconBlocks.FileName(snaptype.Version{}, false, 0, 50_000), keep: true},
+		{basename: snaptype.BeaconBlocks.IdxFileNames(false, 0, 50_000)[0], keep: true},
+		{basename: snaptype.PendingDepositsDump.FileName(snaptype.Version{}, false, 0, 50_000), keep: true},
+		{basename: snaptype.PendingDepositsDump.IdxFileNames(false, 0, 50_000)[0], keep: true},
+	}
+	for _, fixture := range fixtures {
+		name := "caplin/" + fixture.basename
+		raw := snapcfg.Preverified{Items: snapcfg.PreverifiedItems{{Name: name}}}
+		typed := raw.Typed(snaptype2.BlockSnapshotTypes)
+		t.Run("typed/"+fixture.basename, func(t *testing.T) {
+			if fixture.keep {
+				require.Equal(t, raw.Items, typed.Items)
+			} else {
+				require.Empty(t, typed.Items)
+			}
+		})
+	}
+
+	beacon := "caplin/" + snaptype.BeaconBlocks.FileName(snaptype.Version{}, false, 0, 50_000)
+	header := "caplin/" + snaptype2.Headers.FileName(snaptype.Version{}, false, 0, 50_000)
+	cases := []struct {
+		name        string
+		useTyped    bool
+		mode        CaplinMode
+		caplinState bool
+		toBlock     uint64
+		want        bool
+	}{
+		{name: beacon, mode: NoCaplin, caplinState: true, toBlock: 42, want: false},
+		{name: beacon, useTyped: true, mode: OnlyCaplin, caplinState: true, toBlock: 42, want: true},
+		{name: beacon, useTyped: true, mode: AlsoCaplin, caplinState: true, want: true},
+		{name: beacon, useTyped: true, mode: OnlyCaplin, toBlock: 0, want: false},
+		{name: beacon + ".torrent", useTyped: true, mode: AlsoCaplin, caplinState: true, toBlock: 42, want: true},
+		{name: header, mode: NoCaplin, caplinState: true, toBlock: 42, want: false},
+		{name: header, mode: OnlyCaplin, toBlock: 0, want: false},
+		{name: header, mode: OnlyCaplin, caplinState: true, toBlock: 42, want: true},
+		{name: "caplin/salt-blocks.txt", mode: OnlyCaplin, caplinState: true, toBlock: 42, want: true},
+		{name: "caplin/erigondb.toml", mode: AlsoCaplin, caplinState: true, toBlock: 42, want: false},
+		{name: "caplin/v1.0-accounts.0-64.kv", mode: AlsoCaplin, caplinState: true, toBlock: 42, want: true},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("%s/typed=%t/mode=%d/state=%t/toBlock=%d", tc.name, tc.useTyped, tc.mode, tc.caplinState, tc.toBlock), func(t *testing.T) {
+			items := snapcfg.Preverified{Items: snapcfg.PreverifiedItems{{Name: tc.name}}}
+			if tc.useTyped {
+				items = items.Typed(snaptype2.BlockSnapshotTypes)
+			}
+			checkDownloadDecision(t, items, tc.mode, tc.caplinState, tc.toBlock, tc.want)
+		})
+	}
+}
+
+func TestDownloadMalformedRootBlobSidecarIsRejected(t *testing.T) {
+	const name = "v1.1-bad-000050-blobsidecars.seg"
+	items := snapcfg.Preverified{Items: snapcfg.PreverifiedItems{{Name: name}}}
+	require.Empty(t, items.Typed(snaptype.CaplinSnapshotTypes).Items)
+}
+
+func TestDownloadBareCaplinState(t *testing.T) {
+	seg := snaptype.PendingDepositsDump.FileName(snaptype.Version{}, false, 0, 50_000)
+	idx := snaptype.PendingDepositsDump.IdxFileNames(false, 0, 50_000)[0]
+	cases := []struct {
+		name        string
+		mode        CaplinMode
+		caplinState bool
+		toBlock     uint64
+		want        bool
+	}{
+		{name: seg, mode: NoCaplin, want: true},
+		{name: seg, mode: NoCaplin, caplinState: true, toBlock: 42, want: false},
+		{name: seg, mode: OnlyCaplin, caplinState: true, want: false},
+		{name: seg, mode: AlsoCaplin, want: true},
+		{name: seg + ".torrent", mode: AlsoCaplin, caplinState: true, want: true},
+		{name: idx, mode: NoCaplin, want: true},
+		{name: idx, mode: OnlyCaplin, caplinState: true, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("%s/mode=%d/state=%t/toBlock=%d", tc.name, tc.mode, tc.caplinState, tc.toBlock), func(t *testing.T) {
+			checkDownloadDecision(t, snapcfg.Preverified{Items: snapcfg.PreverifiedItems{{Name: tc.name}}}, tc.mode, tc.caplinState, tc.toBlock, tc.want)
+		})
+	}
+}
+
+func TestFilterToBlockSkipsUnparsableSaltPrefixedPath(t *testing.T) {
+	require.True(t, filterToBlock("salt-backup/notes.txt", 42, 0, false))
+	require.False(t, filterToBlock("salt-blocks.txt", 42, 0, false))
+}
+
+// A registry entry can name an index the type does not have: it is dropped, not a crash.
+func TestTypedDropsAnIndexTheTypeDoesNotHave(t *testing.T) {
+	items := snapcfg.Preverified{Items: snapcfg.PreverifiedItems{{Name: "v1.1-000000-000100-domain.idx", Hash: "h"}}}
+	require.NotPanics(t, func() {
+		require.Empty(t, items.Typed([]snaptype.Type{snaptype2.Domains}).Items)
+	})
+}
+
+func TestDownloadCappedKeepsRootErigonDBSettings(t *testing.T) {
+	manifest := snapcfg.Preverified{Items: snapcfg.PreverifiedItems{{Name: "backup/erigondb.toml"}, {Name: "erigondb.toml"}}}
+	for _, headerchain := range []bool{false, true} {
+		t.Run(fmt.Sprintf("headerchain=%t", headerchain), func(t *testing.T) {
+			got, err := SnapshotsToDownload(t.Context(), "test", headerchain, false, false, BlobRetention{}, prune.ArchiveMode, NoCaplin,
+				nil, &requestListBlockReader{}, nil, ethconfig.Defaults.Sync, 1, manifest, 42, 0)
+			require.NoError(t, err)
+			require.Equal(t, []snapcfg.PreverifiedItem{{Name: "erigondb.toml"}}, got)
+		})
+	}
 }

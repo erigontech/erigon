@@ -275,10 +275,10 @@ func coverWordByPatterns(trace bool, input []byte, mf3 *patricia.ACMatcher, outp
 }
 
 func coverWordsByPatternsWorker(trace bool, inputCh chan []*CompressionWord, outCh chan []*CompressionWord, ac *patricia.AhoCorasick, inputSize, outputSize *atomic.Uint64, posMap *posCounter) {
-	var output = make([]byte, 0, 256)
-	var uncovered = make([]int, 256)
-	var patterns = make([]int, 0, 256)
-	var cells = make([]DynamicCell, 0, 256)
+	output := make([]byte, 0, 256)
+	uncovered := make([]int, 256)
+	patterns := make([]int, 0, 256)
+	cells := make([]DynamicCell, 0, 256)
 	mf3 := patricia.NewACMatcher(ac)
 	var numBuf [binary.MaxVarintLen64]byte
 	// A batch holds consecutive words, so the matcher's prefix-resume survives across the whole batch.
@@ -387,6 +387,28 @@ func compressWithPatternCandidates(ctx context.Context, trace bool, cfg Cfg, log
 			coverWordsByPatternsWorker(trace, ch, out, ac, inputSize, outputSize, posMap)
 		})
 	}
+	chClosed, workersDone := false, false
+	defer func() { // on an early return, unblock and wait for the workers
+		if workersDone {
+			return
+		}
+		if !chClosed {
+			close(ch)
+		}
+		stopped := make(chan struct{})
+		go func() { wg.Wait(); close(stopped) }()
+		drain := out
+		for {
+			select {
+			case _, ok := <-drain:
+				if !ok {
+					drain = nil
+				}
+			case <-stopped:
+				return
+			}
+		}
+	}()
 	curBatch := make([]*CompressionWord, 0, coverBatchSize) // consecutive words accumulating for the next batch
 	var freeList []*CompressionWord                         // written words available for reuse
 	t := time.Now()
@@ -506,6 +528,7 @@ func compressWithPatternCandidates(ctx context.Context, trace bool, cfg Cfg, log
 		ch <- curBatch // flush the final partial batch
 	}
 	close(ch)
+	chClosed = true
 	// Drain the out queue if necessary
 	if inCount > outCount {
 		for compressionQueue.Len() > 0 && compressionQueue[0].order == outCount {
@@ -540,6 +563,7 @@ func compressWithPatternCandidates(ctx context.Context, trace bool, cfg Cfg, log
 		return err
 	}
 	wg.Wait()
+	workersDone = true
 	if lvl < log.LvlTrace {
 		log.Log(lvl, fmt.Sprintf("[%s] Replacement preprocessing", logPrefix), "took", time.Since(t))
 	}
@@ -651,7 +675,7 @@ func compressWithPatternCandidates(ctx context.Context, trace bool, cfg Cfg, log
 	if _, err := cw.Write(numBuf[:8]); err != nil {
 		return err
 	}
-	//fmt.Printf("patternsSize = %d\n", patternsSize)
+	// fmt.Printf("patternsSize = %d\n", patternsSize)
 	// Write all the pattens
 	slices.SortFunc(patternList, patternListCmp)
 	for _, p := range patternList {
@@ -1041,7 +1065,7 @@ func extractPatternsInSuperstrings(ctx context.Context, superstringCh chan []uin
 				k--
 			}
 		}
-		//log.Info("Kasai algorithm finished")
+		// log.Info("Kasai algorithm finished")
 		// Checking LCP array
 
 		if dbg.AssertEnabled {
@@ -1065,9 +1089,9 @@ func extractPatternsInSuperstrings(ctx context.Context, superstringCh chan []uin
 				}
 			}
 		}
-		//logger.Info("LCP array checked")
+		// logger.Info("LCP array checked")
 		// Walk over LCP array and compute the scores of the strings
-		var b = inv
+		b := inv
 		j = 0
 		for i := 0; i < n-1; i++ {
 			// Only when there is a drop in LCP value
@@ -1111,7 +1135,7 @@ func extractPatternsInSuperstrings(ctx context.Context, superstringCh chan []uin
 					continue
 				}
 
-				score := uint64(repeats * (l))
+				score := uint64(repeats * l)
 				if score < minPatternScore {
 					prevSkipped = true
 					continue

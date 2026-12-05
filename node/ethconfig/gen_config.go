@@ -9,7 +9,6 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/execution/builder/buildercfg"
 	"github.com/erigontech/erigon/execution/chain"
@@ -31,7 +30,6 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		BatchSize                       datasize.ByteSize
 		BadBlockHash                    common.Hash
 		Snapshot                        BlocksFreezing
-		Downloader                      *downloadercfg.Cfg
 		CaplinConfig                    clparams.CaplinConfig
 		Dirs                            datadir.Dirs
 		ExternalSnapshotDownloaderAddr  string
@@ -51,7 +49,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		OverrideOsakaTime               *uint64 `toml:",omitempty"`
 		OverrideAmsterdamTime           *uint64 `toml:",omitempty"`
 		KeepStoredChainConfig           bool
-		AllowAA                         bool
+		GenesisFromFile                 bool
 		FcuTimeout                      time.Duration
 		FcuBackgroundPrune              bool
 		MCPAddress                      string
@@ -68,7 +66,6 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.BatchSize = c.BatchSize
 	enc.BadBlockHash = c.BadBlockHash
 	enc.Snapshot = c.Snapshot
-	enc.Downloader = c.Downloader
 	enc.CaplinConfig = c.CaplinConfig
 	enc.Dirs = c.Dirs
 	enc.ExternalSnapshotDownloaderAddr = c.ExternalSnapshotDownloaderAddr
@@ -88,7 +85,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.OverrideOsakaTime = c.OverrideOsakaTime
 	enc.OverrideAmsterdamTime = c.OverrideAmsterdamTime
 	enc.KeepStoredChainConfig = c.KeepStoredChainConfig
-	enc.AllowAA = c.AllowAA
+	enc.GenesisFromFile = c.GenesisFromFile
 	enc.FcuTimeout = c.FcuTimeout
 	enc.FcuBackgroundPrune = c.FcuBackgroundPrune
 	enc.MCPAddress = c.MCPAddress
@@ -109,7 +106,6 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		BatchSize                       *datasize.ByteSize
 		BadBlockHash                    *common.Hash
 		Snapshot                        *BlocksFreezing
-		Downloader                      *downloadercfg.Cfg
 		CaplinConfig                    *clparams.CaplinConfig
 		Dirs                            *datadir.Dirs
 		ExternalSnapshotDownloaderAddr  *string
@@ -129,7 +125,7 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		OverrideOsakaTime               *uint64 `toml:",omitempty"`
 		OverrideAmsterdamTime           *uint64 `toml:",omitempty"`
 		KeepStoredChainConfig           *bool
-		AllowAA                         *bool
+		GenesisFromFile                 *bool
 		FcuTimeout                      *time.Duration
 		FcuBackgroundPrune              *bool
 		MCPAddress                      *string
@@ -164,9 +160,6 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.Snapshot != nil {
 		c.Snapshot = *dec.Snapshot
-	}
-	if dec.Downloader != nil {
-		c.Downloader = dec.Downloader
 	}
 	if dec.CaplinConfig != nil {
 		c.CaplinConfig = *dec.CaplinConfig
@@ -225,8 +218,8 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	if dec.KeepStoredChainConfig != nil {
 		c.KeepStoredChainConfig = *dec.KeepStoredChainConfig
 	}
-	if dec.AllowAA != nil {
-		c.AllowAA = *dec.AllowAA
+	if dec.GenesisFromFile != nil {
+		c.GenesisFromFile = *dec.GenesisFromFile
 	}
 	if dec.FcuTimeout != nil {
 		c.FcuTimeout = *dec.FcuTimeout

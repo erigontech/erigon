@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/erigontech/erigon/common"
@@ -33,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/exec"
+	"github.com/erigontech/erigon/execution/notifications"
 	execp2p "github.com/erigontech/erigon/execution/p2p"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync"
@@ -52,7 +54,7 @@ import (
 // an implementation defined in another package (e.g. execmodule.Dispatcher)
 // without creating a circular import.
 type NotificationSender interface {
-	Dispatch(ctx context.Context, tx kv.Tx, stateVersion uint64, accumulator *shards.Accumulator, recentReceipts *shards.RecentReceipts, finishProgressBefore, finishProgressAfter uint64, prevUnwindPoint *uint64) error
+	Dispatch(ctx context.Context, tx kv.Tx, state kv.TemporalGetter, stateVersion uint64, accumulator *shards.Accumulator, recentReceipts *shards.RecentReceipts, finishProgressBefore, finishProgressAfter uint64, prevUnwindPoint *uint64, committedTx kv.TemporalTx) error
 }
 
 type FrozenBlocksReader interface {
@@ -103,13 +105,19 @@ func NewHook(
 func (h *Hook) beforeRun(tx kv.Tx, inSync bool) error {
 	notifications := h.notifications
 	if notifications != nil && notifications.Accumulator != nil && inSync {
-		stateVersion, err := rawdb.GetStateVersion(tx)
-		if err != nil {
-			h.logger.Error("problem reading plain state version", "err", err)
-		}
-		notifications.Accumulator.Reset(stateVersion)
+		notifications.Accumulator.Reset()
 	}
 	return nil
+}
+
+func (h *Hook) BeforeRun(tx kv.Tx, inSync bool) error {
+	if h == nil {
+		return nil
+	}
+	// Cycle start is where a node that fell behind first sees it; waiting for a
+	// cycle to end while still behind would miss fast catch-ups entirely.
+	h.NotifySyncState(tx)
+	return h.beforeRun(tx, inSync)
 }
 
 func (h *Hook) LastNewBlockSeen(n uint64) {
@@ -119,25 +127,28 @@ func (h *Hook) LastNewBlockSeen(n uint64) {
 	h.notifications.NewLastBlockSeen(n)
 }
 
-func (h *Hook) BeforeRun(tx kv.Tx, inSync bool) error {
-	if h == nil {
+func (h *Hook) CheckpointNotifications() func() {
+	if h == nil || h.notifications == nil {
 		return nil
 	}
-	// Cycle start is where a node that fell behind first sees it; waiting for
-	// a cycle to end while still behind would miss fast catch-ups entirely.
-	h.NotifySyncState(tx)
-	return h.beforeRun(tx, inSync)
+	restoreChanges, restoreReceipts := notifications.Checkpoint(h.notifications.Accumulator, h.notifications.RecentReceipts)
+	if restoreReceipts == nil {
+		return restoreChanges
+	}
+	return func() {
+		restoreChanges()
+		restoreReceipts()
+	}
 }
 
 // SendNotifications dispatches all pending notifications (state changes,
-// headers, logs, receipts) via the Dispatcher. The tx is the data source —
-// either the SD's blockOverlay (pre-commit) or a committed DB tx.
+// headers, logs, receipts) via the Dispatcher using committed state.
 //
 // All call sites follow the same pattern:
 //
 //	hook.SendNotifications(tx, finishProgressBefore)
 //	hook.UpdateHead(tx, finishProgressBefore, isSynced)
-func (h *Hook) SendNotifications(tx kv.Tx, finishProgressBefore uint64) error {
+func (h *Hook) SendNotifications(tx kv.TemporalTx, finishProgressBefore uint64) error {
 	if h == nil {
 		return nil
 	}
@@ -156,12 +167,13 @@ func (h *Hook) SendNotifications(tx kv.Tx, finishProgressBefore uint64) error {
 		}
 	}
 	return h.dispatcher.Dispatch(
-		h.ctx, tx, stateVersion,
+		h.ctx, tx, tx, stateVersion,
 		h.notifications.Accumulator,
 		h.notifications.RecentReceipts,
 		finishProgressBefore,
 		finishStageAfterSync,
 		h.sync.PrevUnwindPoint(),
+		tx,
 	)
 }
 
@@ -194,6 +206,8 @@ func (h *Hook) ClearSnapshotDownloadPin() bool {
 
 // NotifySyncState publishes the sync status on the event bus if it changed;
 // dedup and ordering live in Notifications.PublishSyncState.
+// Publishing before execution starts exposes the transition to syncing even
+// when catch-up finishes within one cycle.
 func (h *Hook) NotifySyncState(tx kv.Tx) {
 	if h == nil || h.notifications == nil || h.notifications.Events == nil || h.frozenBlocksReader == nil {
 		return
@@ -217,23 +231,24 @@ func (h *Hook) NotifyStateRetirementDone() {
 	h.notifications.Events.OnStateRetirementDone()
 }
 
+// blockRangeAnnounceDue reports whether to announce BlockRangeUpdate:
+//   - after initialization
+//   - during sync: every 1 minute. A time limit is used to prevent excessive announcements in
+//     case of fast execution due to empty blocks or small SyncLoopBlockLimit
+//   - after sync: every 32 blocks or on unwind of any depth
+func (h *Hook) blockRangeAnnounceDue(finishStageBeforeSync, finishStageAfterSync uint64, isSynced bool) bool {
+	hadUnwind := h.sync != nil && h.sync.PrevUnwindPoint() != nil && *h.sync.PrevUnwindPoint() < finishStageBeforeSync
+	isInitialAnnouncement := h.lastAnnouncedBlockRangeLatestNumber == 0
+	progressed := isSynced && finishStageAfterSync >= h.lastAnnouncedBlockRangeLatestNumber+32
+	shouldPublishByTime := !isSynced && time.Since(h.lastAnnouncedBlockRangeTime) >= 1*time.Minute
+	return hadUnwind || isInitialAnnouncement || progressed || shouldPublishByTime
+}
+
 func (h *Hook) maybeAnnounceBlockRange(finishStageBeforeSync, finishStageAfterSync uint64, isSynced bool) {
 	if h.blockRangePublisher == nil || h.statusDataGetter == nil {
 		return
 	}
-
-	// we want to announce BlockRangeUpdate
-	// - after initialization
-	// - during sync: every 1 minute. A time limit is used to prevent excessive announcements in
-	//									case of fast execution due to empty blocks or small SyncLoopBlockLimit
-	// - after sync: every 32 blocks or on unwind of any depth
-	hadUnwind := h.sync != nil && h.sync.PrevUnwindPoint() != nil && *h.sync.PrevUnwindPoint() < finishStageBeforeSync
-	isInitialAnnouncement := h.lastAnnouncedBlockRangeLatestNumber == 0
-	progressed := finishStageAfterSync >= h.lastAnnouncedBlockRangeLatestNumber+32
-	timeElapsed := time.Since(h.lastAnnouncedBlockRangeTime)
-	shouldPublishByTime := !isSynced && timeElapsed >= 1*time.Minute
-
-	if !hadUnwind && !isInitialAnnouncement && !progressed && !shouldPublishByTime {
+	if !h.blockRangeAnnounceDue(finishStageBeforeSync, finishStageAfterSync, isSynced) {
 		return
 	}
 
@@ -254,23 +269,23 @@ func (h *Hook) maybeAnnounceBlockRange(finishStageBeforeSync, finishStageAfterSy
 		return
 	}
 
-	h.logger.Debug("[hook] publishing block range update", "earliest", packet.Earliest, "latest", packet.Latest, "hadUnwind", hadUnwind, "isSynced", isSynced, "timeElapsed", timeElapsed)
+	h.logger.Debug("[hook] publishing block range update", "earliest", packet.Earliest, "latest", packet.Latest, "isSynced", isSynced)
 	h.blockRangePublisher.PublishBlockRangeUpdate(packet)
 	h.lastAnnouncedBlockRangeLatestNumber = packet.Latest
 	h.lastAnnouncedBlockRangeTime = time.Now()
 }
 
-func addAndVerifyBlockStep(batch kv.RwTx, engine rules.Engine, chainReader rules.ChainReader, currentHeader *types.Header, currentBody *types.RawBody) error {
+func addAndVerifyBlockStep(batch kv.RwTx, engine rules.Engine, chainReader rules.ChainReader, currentHeader *types.Header, currentBody *types.Body) error {
 	currentHeight := currentHeader.Number.Uint64()
 	currentHash := currentHeader.Hash()
 	if chainReader != nil {
 		if err := engine.VerifyHeader(chainReader, currentHeader, true); err != nil {
 			log.Warn("Header Verification Failed", "number", currentHeight, "hash", currentHash, "reason", err)
-			return fmt.Errorf("%w: %w", rules.ErrInvalidBlock, err)
+			return fmt.Errorf("%w: %w", rules.ErrInvalidBlock, rules.InvalidHeader(err))
 		}
 		if err := engine.VerifyUncles(chainReader, currentHeader, currentBody.Uncles); err != nil {
 			log.Warn("Unlcles Verification Failed", "number", currentHeight, "hash", currentHash, "reason", err)
-			return fmt.Errorf("%w: %w", rules.ErrInvalidBlock, err)
+			return fmt.Errorf("%w: %w", rules.ErrInvalidBlock, rules.InvalidHeader(err))
 		}
 	}
 	// Prepare memory state for block execution
@@ -285,9 +300,6 @@ func addAndVerifyBlockStep(batch kv.RwTx, engine rules.Engine, chainReader rules
 		return err
 	}
 	if err := rawdb.WriteHeadHeaderHash(batch, currentHash); err != nil {
-		return err
-	}
-	if _, err := rawdb.WriteRawBodyIfNotExists(batch, currentHash, currentHeight, currentBody); err != nil {
 		return err
 	}
 	if prevHash != currentHash {
@@ -323,7 +335,9 @@ func cleanupProgressIfNeeded(batch kv.RwTx, header *types.Header) error {
 	return nil
 }
 
-func StateStep(ctx context.Context, chainReader rules.ChainReader, engine rules.Engine, sd *execctx.SharedDomains, tx kv.TemporalRwTx, stateSync *stagedsync.Sync, unwindPoint uint64, headersChain []*types.Header, bodiesChain []*types.RawBody) (err error) {
+var ErrStateStepHasMoreWork = errors.New("state step has more work")
+
+func StateStep(chainReader rules.ChainReader, engine rules.Engine, sd *execctx.SharedDomains, tx kv.TemporalRwTx, stateSync *stagedsync.Sync, unwindPoint uint64, headersChain []*types.Header, bodiesChain []*types.Body) (err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			err = fmt.Errorf("%+v, trace: %s", rec, dbg.Stack())
@@ -341,7 +355,7 @@ func StateStep(ctx context.Context, chainReader rules.ChainReader, engine rules.
 		}
 	}
 	lastNum := headersChain[len(headersChain)-1].Number.Uint64()
-	if err := rawdb.TruncateCanonicalChain(ctx, tx, lastNum+1); err != nil {
+	if err := rawdb.TruncateCanonicalChain(tx, lastNum+1); err != nil {
 		return err
 	}
 	// Once we unwound we can start constructing the chain (assumption: len(headersChain) == len(bodiesChain))
@@ -358,11 +372,10 @@ func StateStep(ctx context.Context, chainReader rules.ChainReader, engine rules.
 			return errors.Join(err, cleanupProgressIfNeeded(tx, currentHeader))
 		}
 		if hasMore {
-			// should not ever happen since we exec blocks 1 by 1
 			if err := cleanupProgressIfNeeded(tx, currentHeader); err != nil {
 				return err
 			}
-			return errors.New("unexpected state step has more work")
+			return ErrStateStepHasMoreWork
 		}
 	}
 	return nil
@@ -379,6 +392,7 @@ func NewDefaultStages(ctx context.Context,
 	tracer *tracers.Tracer,
 	afterSnapshotDownload func(ctx context.Context) error,
 	readAheader *exec.BlockReadAheader,
+	execWorkers *atomic.Pointer[[]*exec.WorkerContext],
 ) []*stagedsync.Stage {
 	var tracingHooks *tracing.Hooks
 	if tracer != nil {
@@ -386,7 +400,7 @@ func NewDefaultStages(ctx context.Context,
 	}
 	dirs := cfg.Dirs
 	blockWriter := blockio.NewBlockWriter()
-	snapCfg := stagedsync.StageSnapshotsCfg(db, controlServer.ChainConfig, cfg.Sync, dirs, blockRetire, snapDownloader, blockReader, notifications, cfg.InternalCL && cfg.CaplinConfig.ArchiveBlocks, cfg.CaplinConfig.ArchiveBlobs, cfg.CaplinConfig.ArchiveStates, cfg.Prune, afterSnapshotDownload, cfg.Snapshot.ManifestReady)
+	snapCfg := stagedsync.StageSnapshotsCfg(db, controlServer.ChainConfig, cfg.Sync, dirs, blockRetire, snapDownloader, blockReader, notifications, cfg.InternalCL && cfg.CaplinConfig.ArchiveBlocks, cfg.CaplinConfig.ArchiveBlobs, cfg.CaplinConfig.SnapshotBlobsFromSlot(), cfg.CaplinConfig.ArchiveStates, cfg.Prune, afterSnapshotDownload, cfg.Snapshot.ManifestReady)
 	snapCfg.SetLifecycleDrivenByStorage(cfg.Snapshot.LifecycleDrivenByStorage)
 	snapCfg.SetInitialStateReady(cfg.Snapshot.InitialStateReady)
 	snapCfg.SetRetirementPublishers(cfg.Snapshot.PublishRetirementStart, cfg.Snapshot.PublishRetirementDone)
@@ -394,10 +408,9 @@ func NewDefaultStages(ctx context.Context,
 		ctx,
 		snapCfg,
 		stagedsync.StageHeadersCfg(blockReader),
-		stagedsync.StageBlockHashesCfg(dirs.Tmp, blockWriter),
 		stagedsync.StageBodiesCfg(blockReader, blockWriter),
-		stagedsync.StageSendersCfg(controlServer.ChainConfig, cfg.Sync, dbg.BadBlockHalt, dirs.Tmp, cfg.Prune, blockReader, readAheader),
-		stagedsync.StageExecuteBlocksCfg(db, cfg.Prune, cfg.BatchSize, controlServer.ChainConfig, controlServer.Engine, &vm.Config{Tracer: tracingHooks}, notifications, cfg.StateStream, dbg.BadBlockHalt, dirs, blockReader, cfg.Genesis, cfg.Sync, cfg.ExperimentalBAL, readAheader),
+		stagedsync.StageSendersCfg(controlServer.ChainConfig, dbg.BadBlockHalt, dirs.Tmp, blockReader, readAheader),
+		stagedsync.StageExecuteBlocksCfg(db, cfg.Prune, cfg.BatchSize, controlServer.ChainConfig, controlServer.Engine, &vm.Config{Tracer: tracingHooks}, notifications, cfg.StateStream, dbg.BadBlockHalt, dirs, blockReader, cfg.Genesis, cfg.Sync, cfg.ExperimentalBAL, readAheader).ShareWorkers(execWorkers),
 		stagedsync.StageTxLookupCfg(cfg.Prune, dirs.Tmp, blockReader),
 		stagedsync.StageFinishCfg(),
 	)
@@ -414,13 +427,13 @@ func NewPipelineStages(ctx context.Context,
 	tracer *tracers.Tracer,
 	afterSnapshotDownload func(ctx context.Context) error,
 	readAheader *exec.BlockReadAheader,
+	execWorkers *atomic.Pointer[[]*exec.WorkerContext],
 ) []*stagedsync.Stage {
 	var tracingHooks *tracing.Hooks
 	if tracer != nil {
 		tracingHooks = tracer.Hooks
 	}
 	dirs := cfg.Dirs
-	blockWriter := blockio.NewBlockWriter()
 
 	var depositContract common.Address
 	if cfg.Genesis != nil {
@@ -428,15 +441,15 @@ func NewPipelineStages(ctx context.Context,
 	}
 	_ = depositContract
 
-	snapCfg := stagedsync.StageSnapshotsCfg(db, controlServer.ChainConfig, cfg.Sync, dirs, blockRetire, snapDownloader, blockReader, notifications, cfg.InternalCL && cfg.CaplinConfig.ArchiveBlocks, cfg.CaplinConfig.ArchiveBlobs, cfg.CaplinConfig.ArchiveStates, cfg.Prune, afterSnapshotDownload, cfg.Snapshot.ManifestReady)
+	snapCfg := stagedsync.StageSnapshotsCfg(db, controlServer.ChainConfig, cfg.Sync, dirs, blockRetire, snapDownloader, blockReader, notifications, cfg.InternalCL && cfg.CaplinConfig.ArchiveBlocks, cfg.CaplinConfig.ArchiveBlobs, cfg.CaplinConfig.SnapshotBlobsFromSlot(), cfg.CaplinConfig.ArchiveStates, cfg.Prune, afterSnapshotDownload, cfg.Snapshot.ManifestReady)
 	snapCfg.SetLifecycleDrivenByStorage(cfg.Snapshot.LifecycleDrivenByStorage)
 	snapCfg.SetInitialStateReady(cfg.Snapshot.InitialStateReady)
 	snapCfg.SetRetirementPublishers(cfg.Snapshot.PublishRetirementStart, cfg.Snapshot.PublishRetirementDone)
-	return stagedsync.PipelineStages(ctx,
+	return stagedsync.PipelineStages(
+		ctx,
 		snapCfg,
-		stagedsync.StageBlockHashesCfg(dirs.Tmp, blockWriter),
-		stagedsync.StageSendersCfg(controlServer.ChainConfig, cfg.Sync, dbg.BadBlockHalt, dirs.Tmp, cfg.Prune, blockReader, readAheader),
-		stagedsync.StageExecuteBlocksCfg(db, cfg.Prune, cfg.BatchSize, controlServer.ChainConfig, controlServer.Engine, &vm.Config{Tracer: tracingHooks}, notifications, cfg.StateStream, dbg.BadBlockHalt, dirs, blockReader, cfg.Genesis, cfg.Sync, cfg.ExperimentalBAL, readAheader),
+		stagedsync.StageSendersCfg(controlServer.ChainConfig, dbg.BadBlockHalt, dirs.Tmp, blockReader, readAheader),
+		stagedsync.StageExecuteBlocksCfg(db, cfg.Prune, cfg.BatchSize, controlServer.ChainConfig, controlServer.Engine, &vm.Config{Tracer: tracingHooks}, notifications, cfg.StateStream, dbg.BadBlockHalt, dirs, blockReader, cfg.Genesis, cfg.Sync, cfg.ExperimentalBAL, readAheader).ShareWorkers(execWorkers),
 		stagedsync.StageTxLookupCfg(cfg.Prune, dirs.Tmp, blockReader),
 		stagedsync.StageFinishCfg(),
 	)
@@ -452,15 +465,16 @@ func NewInMemoryExecution(
 	blockWriter *blockio.BlockWriter,
 	logger log.Logger,
 	readAheader *exec.BlockReadAheader,
+	execWorkers *atomic.Pointer[[]*exec.WorkerContext],
 ) *stagedsync.Sync {
 	return stagedsync.New(
 		cfg.Sync,
-		stagedsync.StateStages(ctx,
+		stagedsync.StateStages(
+			ctx,
 			stagedsync.StageHeadersCfg(blockReader),
 			stagedsync.StageBodiesCfg(blockReader, blockWriter),
-			stagedsync.StageBlockHashesCfg(cfg.Dirs.Tmp, blockWriter),
-			stagedsync.StageSendersCfg(controlServer.ChainConfig, cfg.Sync, true /* badBlockHalt */, cfg.Dirs.Tmp, cfg.Prune, blockReader, readAheader),
-			stagedsync.StageExecuteBlocksCfg(db, cfg.Prune, cfg.BatchSize, controlServer.ChainConfig, controlServer.Engine, &vm.Config{}, notifications, cfg.StateStream, true, cfg.Dirs, blockReader, cfg.Genesis, cfg.Sync, cfg.ExperimentalBAL, readAheader),
+			stagedsync.StageSendersCfg(controlServer.ChainConfig, true /* badBlockHalt */, cfg.Dirs.Tmp, blockReader, readAheader),
+			stagedsync.StageExecuteBlocksCfg(db, cfg.Prune, cfg.BatchSize, controlServer.ChainConfig, controlServer.Engine, &vm.Config{}, notifications, cfg.StateStream, true, cfg.Dirs, blockReader, cfg.Genesis, cfg.Sync, cfg.ExperimentalBAL, readAheader).ShareWorkers(execWorkers),
 		),
 		stagedsync.StateUnwindOrder,
 		nil, /* pruneOrder */

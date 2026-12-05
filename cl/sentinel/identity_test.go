@@ -67,7 +67,8 @@ func newTestP2PStack(t *testing.T) (p2p.P2PManager, eth_clock.EthereumClock, *cl
 // startTestSentinel starts one runtime's Sentinel over a stack it borrows.
 func startTestSentinel(t *testing.T, pm p2p.P2PManager, ethClock eth_clock.EthereumClock,
 	networkConfig *clparams.NetworkConfig, beaconConfig *clparams.BeaconChainConfig,
-	peerDasStateReader peerdasstate.PeerDasStateReader) *Sentinel {
+	peerDasStateReader peerdasstate.PeerDasStateReader,
+) *Sentinel {
 	t.Helper()
 	sent, err := New(t.Context(), &SentinelConfig{
 		P2PConfig: p2p.P2PConfig{

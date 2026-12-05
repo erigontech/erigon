@@ -40,8 +40,10 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 )
 
-type Version = version.Version
-type Versions = version.Versions
+type (
+	Version  = version.Version
+	Versions = version.Versions
+)
 
 type FirstKeyGetter func(ctx context.Context) uint64
 
@@ -69,8 +71,10 @@ func (f IndexBuilderFunc) Build(ctx context.Context, info FileInfo, salt uint32,
 	return f(ctx, info, salt, chainConfig, tmpDir, p, lvl, logger)
 }
 
-var saltMap = map[string]uint32{}
-var saltLock sync.RWMutex
+var (
+	saltMap  = map[string]uint32{}
+	saltLock sync.RWMutex
+)
 
 func LoadSalt(baseDir string, autoCreate bool, logger log.Logger) (*uint32, error) {
 	// issue: https://github.com/erigontech/erigon/issues/14300
@@ -198,7 +202,6 @@ func (i Index) HasFile(info FileInfo, dirEntries []string, logger log.Logger) bo
 	}
 
 	idx, err := recsplit.OpenIndex(fPath)
-
 	if err != nil {
 		logger.Debug("[ind] HasFile: opening index", "path", fPath, "err", err)
 		return false
@@ -237,8 +240,10 @@ type SnapType struct {
 // These are raw maps with no mutex protection becuase they are
 // expected to be written to once during program initialization
 // and them be readonly
-var registeredTypes = map[Enum]Type{}
-var namedTypes = map[string]Type{}
+var (
+	registeredTypes = map[Enum]Type{}
+	namedTypes      = map[string]Type{}
+)
 
 func RegisterType(enum Enum, name string, versions Versions, rangeExtractor RangeExtractor, indexes []Index, indexBuilder IndexBuilder) Type {
 	if enum >= MinCaplinEnum && enum < MaxCaplinEnum {
@@ -308,7 +313,7 @@ func (s SnapType) FileName(version Version, epoch bool, from uint64, to uint64) 
 		version = s.versions.Current
 	}
 
-	if IsRawBlockRange(epoch, from, to) {
+	if namedAsV4(s.enum, epoch, from, to) {
 		return SegmentFileNameV4(version, epoch, from, to, s.enum)
 	}
 	return SegmentFileName(version, epoch, from, to, s.enum)
@@ -355,11 +360,31 @@ func (s SnapType) Indexes() []Index {
 	return s.indexes
 }
 
-func (s SnapType) BuildIndexes(ctx context.Context, info FileInfo, indexBuilder IndexBuilder, chainConfig *chain.Config, tmpDir string, p *background.Progress, lvl log.Lvl, logger log.Logger) error {
-	salt, err := GetIndexSalt(info.Dir(), logger)
+// namedAsV4 reports whether these endpoints need the v4 name, which spells the
+// raw block numbers where the step-divided name would round them off. Only a
+// range at least one name unit wide is divided, so a narrower one already keeps
+// its endpoints and must keep the one spelling FileName gives it: a second
+// spelling for the same range is a file the openers do not find.
+//
+// Caplin files are excluded: their ranges are small and rarely 1000-aligned, so
+// the alignment test says nothing about them, and v4 is a block-side lifecycle.
+func namedAsV4(enum Enum, epoch bool, from, to uint64) bool {
+	if IsCaplinType(enum) {
+		return false
+	}
+	if to-from < fileNameBase(epoch) {
+		return false
+	}
+	return IsRawBlockRange(epoch, from, to)
+}
 
-	if err != nil {
-		return err
+func (s SnapType) BuildIndexes(ctx context.Context, info FileInfo, indexBuilder IndexBuilder, chainConfig *chain.Config, tmpDir string, p *background.Progress, lvl log.Lvl, logger log.Logger) error {
+	var salt uint32
+	if !IsCaplinType(s.enum) {
+		var err error
+		if salt, err = GetIndexSalt(info.Dir(), logger); err != nil {
+			return err
+		}
 	}
 
 	if indexBuilder == nil {
@@ -380,12 +405,10 @@ func (s SnapType) HasIndexFiles(info FileInfo, dirEntries []string, logger log.L
 }
 
 func (s SnapType) IdxFileNames(epoch bool, from uint64, to uint64) []string {
-	// .idx names must match their sibling .seg's form (raw-block v4 or tiered)
-	// so the accessor is discovered together with its data.
-	raw := IsRawBlockRange(epoch, from, to)
+	v4 := namedAsV4(s.enum, epoch, from, to)
 	fileNames := make([]string, len(s.indexes))
 	for i, index := range s.indexes {
-		if raw {
+		if v4 {
 			fileNames[i] = IdxFileNameV4(index.Version.Current, epoch, from, to, index.Name)
 		} else {
 			fileNames[i] = IdxFileName(index.Version.Current, epoch, from, to, index.Name)
@@ -411,7 +434,7 @@ func (s SnapType) IdxFileName(ver version.Version, epoch bool, from uint64, to u
 		}
 	}
 
-	if IsRawBlockRange(epoch, from, to) {
+	if namedAsV4(s.enum, epoch, from, to) {
 		return IdxFileNameV4(ver, epoch, from, to, index[0].Name)
 	}
 	return IdxFileName(ver, epoch, from, to, index[0].Name)
@@ -435,9 +458,11 @@ type Enums struct {
 	Unknown Enum
 }
 
-const MinCoreEnum = 1
-const MaxCaplinEnum = 50 // exclusive upper bound of the caplin enum range
-const MinCaplinEnum = 10
+const (
+	MinCoreEnum   = 1
+	MaxCaplinEnum = 50 // exclusive upper bound of the caplin enum range
+	MinCaplinEnum = 10
+)
 
 // MinCaplinStateEnum is the first beacon-state type; BeaconBlocks and BlobSidecars occupy
 // the two slots below it, so a new caplin block type must go here, not at a free tail slot.
@@ -455,16 +480,16 @@ var CaplinEnums = struct {
 	BlobSidecars: MinCaplinEnum + 1,
 }
 
-func (ft Enum) String() string {
-	if t, ok := registeredTypes[ft]; ok {
+func (e Enum) String() string {
+	if t, ok := registeredTypes[e]; ok {
 		return t.Name()
 	}
 
-	panic(fmt.Sprintf("unknown file type: %d", ft))
+	panic(fmt.Sprintf("unknown file type: %d", e))
 }
 
-func (ft Enum) Type() Type {
-	return registeredTypes[ft]
+func (e Enum) Type() Type {
+	return registeredTypes[e]
 }
 
 func (e Enum) FileName(epoch bool, from uint64, to uint64) string {
@@ -588,7 +613,11 @@ func BuildIndexWithSnapName(ctx context.Context, info FileInfo, cfg recsplit.Rec
 	defer d.Close()
 
 	cfg.KeyCount = d.Count()
-	cfg.IndexFile = filepath.Join(info.Dir(), IdxFileName(info.Version, info.Epoch, info.From, info.To, info.CaplinTypeString))
+	idxName := IdxFileName(info.Version, info.Epoch, info.From, info.To, info.CaplinTypeString)
+	if namedAsV4(info.Type.Enum(), info.Epoch, info.From, info.To) {
+		idxName = IdxFileNameV4(info.Version, info.Epoch, info.From, info.To, info.CaplinTypeString)
+	}
+	cfg.IndexFile = filepath.Join(info.Dir(), idxName)
 	rs, err := recsplit.NewRecSplit(cfg, logger)
 	if err != nil {
 		return err
@@ -638,7 +667,6 @@ func ExtractRange(ctx context.Context, f FileInfo, extractor RangeExtractor, ind
 	var lastKeyValue uint64
 
 	sn, err := seg.NewCompressor(ctx, "Snapshot "+f.Type.Name(), f.Path, tmpDir, seg.DefaultCfg, lvl, logger)
-
 	if err != nil {
 		return lastKeyValue, err
 	}
@@ -647,7 +675,6 @@ func ExtractRange(ctx context.Context, f FileInfo, extractor RangeExtractor, ind
 	lastKeyValue, err = extractor.Extract(ctx, f.From, f.To, firstKey, chainDB, chainConfig, func(v []byte) error {
 		return sn.AddWord(v)
 	}, workers, lvl, logger, hashResolver)
-
 	if err != nil {
 		return lastKeyValue, fmt.Errorf("ExtractRange: %w", err)
 	}

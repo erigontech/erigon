@@ -140,3 +140,60 @@ func TestDownloadFailedIsRetried(t *testing.T) {
 		return len(requested) >= 2
 	}, 2*time.Second, "failed download to be re-issued without waiting on a new manifest")
 }
+
+// TestDownloadFailedIsNotRetriedForAFileRemovedLocally pins the other
+// side of TestDownloadFailedIsRetried. A local rebuild that splits an
+// aggregated segment deletes the original, which closes its torrent and
+// surfaces as a download failure. The peer still advertises the name, so
+// the retry refetches a file the node deliberately removed and leaves a
+// block triple with one member under a range the other two no longer
+// use. A name the inventory holds in flux is ours to produce, not to
+// fetch.
+func TestDownloadFailedIsNotRetriedForAFileRemovedLocally(t *testing.T) {
+	bus := newBusForTest()
+	inv := snapshot.NewInventory()
+	o := NewWithStorage(bus, &recordingStorage{inv: inv}, logger())
+	o.offeredDebounce = time.Hour
+	o.redownloadBackoff = 20 * time.Millisecond
+	require.NoError(t, o.Start(context.Background()))
+	t.Cleanup(func() { _ = o.Close() })
+
+	var (
+		mu        sync.Mutex
+		requested []string
+	)
+	require.NoError(t, bus.Subscribe(func(e DownloadRequested) {
+		mu.Lock()
+		requested = append(requested, e.FileName)
+		mu.Unlock()
+	}))
+
+	stateFile := &snapshot.FileEntry{
+		Domain: testDomain, FromStep: 0, ToStep: 256,
+		Name: "v1.0-accounts.0-256.kv",
+	}
+	bus.Publish(PeerManifestReceived{
+		PeerID:  "peer-1",
+		Domains: map[snapshot.Domain][]*snapshot.FileEntry{testDomain: {stateFile}},
+	})
+	waitUntil(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(requested) == 1
+	}, 2*time.Second, "initial DownloadRequested")
+
+	require.NoError(t, inv.AddFile(stateFile.Clone()))
+	inv.RemoveFile(stateFile.Name)
+	require.True(t, inv.IsProducing(stateFile.Name), "removal must mark the set in flux")
+
+	bus.Publish(DownloadFailed{
+		FileName: stateFile.Name,
+		Reason:   `torrent unexpectedly closed: "v1.0-accounts.0-256.kv"`,
+	})
+
+	time.Sleep(10 * o.redownloadBackoff)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, 1, len(requested),
+		"a file the node removed with intent to rebuild must not be re-fetched")
+}

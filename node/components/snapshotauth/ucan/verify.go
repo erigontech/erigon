@@ -27,7 +27,11 @@ import (
 
 // Seal signs a delegation and renders the envelope.
 func Seal(ctx context.Context, d *Delegation, signer scid.Signer) ([]byte, error) {
-	body, err := signingBytes(d)
+	suite, err := signerSuite(signer)
+	if err != nil {
+		return nil, err
+	}
+	body, err := signingBytes(d, suite)
 	if err != nil {
 		return nil, err
 	}
@@ -50,21 +54,25 @@ func Verify(raw []byte, authorities [][]byte, at time.Time) (*Delegation, error)
 	if len(authorities) == 0 {
 		return nil, fmt.Errorf("ucan: no authority to check the signature against")
 	}
-	d, sig, body, err := decodeEnvelope(raw)
+	d, sig, body, header, err := decodeEnvelope(raw)
 	if err != nil {
 		return nil, err
 	}
-	canonical, err := signingBytes(d)
+	suite, err := scid.SuiteForHeader(header)
+	if err != nil {
+		return nil, fmt.Errorf("ucan: %w", err)
+	}
+	canonical, err := signingBytes(d, suite)
 	if err != nil {
 		return nil, err
 	}
 	if !bytes.Equal(canonical, body) {
 		return nil, fmt.Errorf("ucan: envelope is not canonical, so its signature covers bytes no verifier reconstructs")
 	}
-	if err := d.validAt(at); err != nil {
-		return nil, err
+	if validAtErr := d.validAt(at); validAtErr != nil {
+		return nil, validAtErr
 	}
-	ok, err := signedByOneOf(canonical, sig, authorities)
+	ok, err := verifyBody(header, canonical, sig, authorities)
 	if err != nil {
 		return nil, err
 	}

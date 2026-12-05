@@ -54,11 +54,11 @@ type NodeIdentityStore struct {
 // own key is deliberately out of the authority set, and re-minting then would
 // discard the identity and every delegation issued to it.
 func (s NodeIdentityStore) LoadOrMint(ctx context.Context, ring scid.Keyring, nodeKeys [][]byte, now time.Time) (*NodeIdentity, error) {
-	primary, err := readLog(s.Path)
+	primary, err := readOrSetAside(s.Path)
 	if err != nil {
 		return nil, err
 	}
-	backup, err := readLog(s.BackupPath)
+	backup, err := readOrSetAside(s.BackupPath)
 	if err != nil {
 		return nil, err
 	}
@@ -106,6 +106,25 @@ func mintNodeIdentity(ctx context.Context, ring scid.Keyring, nodeKeys [][]byte,
 		return nil, err
 	}
 	return verified([]map[string]any{g.Doc})
+}
+
+// SupersededSuffix names where a node's log goes when its chain stops
+// accepting the suite it was minted in.
+const SupersededSuffix = ".superseded"
+
+// readOrSetAside treats a log in a suite the chain no longer accepts as
+// absent: nothing granted to it can verify any more, so the node mints again.
+// The file is moved rather than deleted, because it is still the record of
+// who this node was.
+func readOrSetAside(path string) (*NodeIdentity, error) {
+	id, err := readLog(path)
+	if !errors.Is(err, scid.ErrSuiteNotAccepted) {
+		return id, err
+	}
+	if err := os.Rename(path, path+SupersededSuffix); err != nil {
+		return nil, fmt.Errorf("setting aside node identity %s: %w", path, err)
+	}
+	return nil, nil
 }
 
 // readLog returns nil when there is nothing at path. Anything there that does

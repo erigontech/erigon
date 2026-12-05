@@ -17,16 +17,18 @@
 package commitmentdb
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"hash/fnv"
 
-	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/rawdbv3"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
 )
 
@@ -41,10 +43,9 @@ import (
 // The function:
 //
 //  1. Looks up a file-side commitment baseline whose end step ≤
-//     maxStep, via tx.Debug().GetLatestFromFilesUpToStep. If found,
-//     restores the patricia trie state from that record's encoded
-//     trieState bytes (the per-file commitment record is exactly the
-//     shape NewCommitmentState writes).
+//     maxStep, via tx.Debug().GetLatestFromFilesUpToStep, under the key
+//     the configured trie's codec stores its state under. If found,
+//     restores the trie state through that same codec.
 //  2. If no baseline found, the trie starts empty (genesis recompute).
 //  3. Touches every account/storage/code key changed in
 //     (baselineTxNum, toTxNum+1] via tx.Debug().HistoryKeyTxNumRange.
@@ -52,7 +53,7 @@ import (
 //     range query is well-defined.
 //  4. Calls trie.Process(updates) to fold the touches into the trie
 //     and compute the root.
-//  5. Encodes the resulting trie state via EncodeCurrentState.
+//  5. Encodes the resulting trie state through the same codec.
 //
 // State reader: SplitStateReader with the commitment branch reads
 // going through StepBoundedFilesStateReader (so the over-step file's
@@ -113,6 +114,11 @@ func recomputeAtTxNumWithoutSDInternal(
 	if stepSize == 0 {
 		return nil, nil, 0, nil, fmt.Errorf("RecomputeAtTxNumWithoutSD: stepSize == 0")
 	}
+	// The trie, the key its state is stored under and the record format are one
+	// choice: pairing a codec with the other variant's key reads the record as
+	// noise and writes an anchor the node cannot restore.
+	variant := CommitmentTrieVariant()
+	stateKey := CommitmentStateKey(variant)
 
 	// Baseline lookup: files only, bounded by maxStep. The file at
 	// endTxNum ≤ maxStep*stepSize always has a commitment record at
@@ -124,7 +130,7 @@ func recomputeAtTxNumWithoutSDInternal(
 	var baselineBytes []byte
 	var baselineFound bool
 	var baselineFileEndStep kv.Step
-	filesVal, fileEndStep, filesHas, err := tx.Debug().GetLatestFromFilesUpToStep(kv.CommitmentDomain, KeyCommitmentState, maxStep)
+	filesVal, fileEndStep, filesHas, err := tx.Debug().GetLatestFromFilesUpToStep(kv.CommitmentDomain, stateKey, maxStep)
 	if err != nil {
 		return nil, nil, 0, nil, fmt.Errorf("GetLatestFromFilesUpToStep(commitment, maxStep=%d): %w", maxStep, err)
 	}
@@ -193,23 +199,16 @@ func recomputeAtTxNumWithoutSDInternal(
 	}()
 
 	trieCtx := NewTrieContextWithBranchCollector(stateReader, stepSize, branches)
-	trie := commitment.NewHexPatriciaHashed(length.Addr, trieCtx, commitment.DefaultTrieConfig())
+	trieCfg := commitment.DefaultTrieConfig()
+	trieCfg.Variant = variant
+	trie, updates := InitializeTrieAndUpdates(commitment.ModeDirect, tmpDir, trieCfg)
+	trie.ResetContext(trieCtx)
 	defer trie.Release()
-
-	updates := commitment.NewUpdates(commitment.ModeDirect, tmpDir, commitment.KeyToHexNibbleHash)
 	defer updates.Close()
 
-	if baselineFound && len(baselineBytes) >= 16 {
-		// Decode the baseline commitment state record. Layout matches
-		// what encodeCommitmentState produces: 8B txNum + 8B blockNum
-		// + 2B trieStateLen + trieState.
-		cs := new(commitmentState)
-		if err = cs.Decode(baselineBytes); err != nil {
-			return nil, nil, 0, nil, fmt.Errorf("decode baseline commitment state: %w", err)
-		}
-		baselineTxNum = cs.txNum
-		if err = trie.SetState(cs.trieState); err != nil {
-			return nil, nil, 0, nil, fmt.Errorf("restore baseline trie state (txNum=%d): %w", cs.txNum, err)
+	if baselineFound {
+		if baselineTxNum, err = restoreCommitmentBaseline(trie, baselineBytes); err != nil {
+			return nil, nil, 0, nil, fmt.Errorf("restore baseline commitment state: %w", err)
 		}
 	}
 
@@ -229,6 +228,11 @@ func recomputeAtTxNumWithoutSDInternal(
 		kv.CodeDomain:       summariseFiles(kv.CodeDomain),
 		kv.CommitmentDomain: summariseFiles(kv.CommitmentDomain),
 	}
+
+	// A ModeCollect trie takes each key's value from the toucher; the others
+	// read it back through the trie context, where a value passed here would be
+	// taken for a deletion.
+	collectsValues := updates.Mode() == commitment.ModeCollect
 
 	touchesByDomain := make(map[kv.Domain]uint64, 3)
 	// Per-domain FNV hash of the walked (key, txN) tuple sequence. Two
@@ -253,6 +257,7 @@ func recomputeAtTxNumWithoutSDInternal(
 		}
 		domHash := fnv.New64a()
 		var txNumBuf [8]byte
+		var prevKey []byte
 		for it.HasNext() {
 			k, txN, terr := it.Next()
 			if terr != nil {
@@ -262,8 +267,23 @@ func recomputeAtTxNumWithoutSDInternal(
 			domHash.Write(k)
 			binary.BigEndian.PutUint64(txNumBuf[:], txN)
 			domHash.Write(txNumBuf[:])
-			updates.TouchPlainKey(string(k), nil, touchFn)
 			touchesByDomain[d]++
+			if !collectsValues {
+				updates.TouchPlainKey(string(k), nil, touchFn)
+				continue
+			}
+			// The walk emits one entry per write, and the value read is the same
+			// for every entry of a key, so only the first needs the read.
+			if bytes.Equal(k, prevKey) {
+				continue
+			}
+			prevKey = append(prevKey[:0], k...)
+			val, _, rerr := stateReader.Read(d, k, stepSize)
+			if rerr != nil {
+				it.Close()
+				return nil, nil, 0, nil, fmt.Errorf("read %s %x at txNum %d: %w", d, k, toTxNum, rerr)
+			}
+			updates.TouchPlainKey(string(k), val, touchFn)
 		}
 		it.Close()
 		touchHashByDomain[d] = domHash.Sum64()
@@ -292,9 +312,13 @@ func recomputeAtTxNumWithoutSDInternal(
 		return nil, nil, baselineTxNum, nil, fmt.Errorf("trie.Process: %w", err)
 	}
 
-	encodedTrieState, err = trie.EncodeCurrentState(nil)
+	blockNum, _, err := rawdbv3.TxNums.FindBlockNum(ctx, tx, toTxNum)
 	if err != nil {
-		return nil, nil, baselineTxNum, nil, fmt.Errorf("EncodeCurrentState: %w", err)
+		return nil, nil, baselineTxNum, nil, fmt.Errorf("FindBlockNum(%d): %w", toTxNum, err)
+	}
+	encodedTrieState, err = encodeCommitmentTrieState(trie, blockNum, toTxNum)
+	if err != nil {
+		return nil, nil, baselineTxNum, nil, err
 	}
 	// Detect retire/merge flipping the visible file set mid-compute.
 	for _, dom := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain, kv.CommitmentDomain} {
@@ -320,4 +344,74 @@ func recomputeAtTxNumWithoutSDInternal(
 		"touchHashCode", fmt.Sprintf("%016x", touchHashByDomain[kv.CodeDomain]),
 	)
 	return root, encodedTrieState, baselineTxNum, branches, nil
+}
+
+// restoreCommitmentBaseline loads a stored commitment-state record into the
+// trie through the codec that wrote it, and reports the txNum it was taken at.
+func restoreCommitmentBaseline(trie commitment.Trie, record []byte) (uint64, error) {
+	if codec, ok := trie.(commitment.TrieStateCodec); ok {
+		_, txNum, err := codec.RestoreState(record)
+		return txNum, err
+	}
+	if len(record) < 16 {
+		return 0, nil
+	}
+	cs := new(commitmentState)
+	if err := cs.Decode(record); err != nil {
+		return 0, err
+	}
+	setter, ok := trie.(interface{ SetState([]byte) error })
+	if !ok {
+		return 0, fmt.Errorf("trie %T restores no state", trie)
+	}
+	if err := setter.SetState(cs.trieState); err != nil {
+		return 0, fmt.Errorf("txNum=%d: %w", cs.txNum, err)
+	}
+	return cs.txNum, nil
+}
+
+// encodeCommitmentTrieState returns the record to store for the trie's current
+// state. CommitmentStateRecord pairs it with the key it belongs under.
+func encodeCommitmentTrieState(trie commitment.Trie, blockNum, txNum uint64) ([]byte, error) {
+	if codec, ok := trie.(commitment.TrieStateCodec); ok {
+		return codec.EncodeState(blockNum, txNum)
+	}
+	encoder, ok := trie.(interface{ EncodeCurrentState([]byte) ([]byte, error) })
+	if !ok {
+		return nil, fmt.Errorf("trie %T encodes no state", trie)
+	}
+	return encoder.EncodeCurrentState(nil)
+}
+
+// CommitmentStateRecord names the key a recomputed trie state is stored under
+// and completes the record the codec expects there. A v3 codec encodes the
+// whole record itself; the older one returns a bare trie state that still needs
+// its txNum and blockNum.
+func CommitmentStateRecord(trieState []byte, txNum, blockNum uint64) (key, value []byte, err error) {
+	variant := CommitmentTrieVariant()
+	if variant == commitment.VariantCommitmentV3 {
+		return CommitmentStateKey(variant), trieState, nil
+	}
+	value, err = NewCommitmentState(txNum, blockNum, trieState).Encode()
+	if err != nil {
+		return nil, nil, err
+	}
+	return CommitmentStateKey(variant), value, nil
+}
+
+// CommitmentStateKey names the key a variant's codec stores its state under.
+func CommitmentStateKey(variant commitment.TrieVariant) []byte {
+	if variant == commitment.VariantCommitmentV3 {
+		return commitment.KeyCommitmentV3State
+	}
+	return KeyCommitmentState
+}
+
+// CommitmentTrieVariant names the trie whose codec owns the stored commitment
+// state. A reader that picks a different one reads the record as noise.
+func CommitmentTrieVariant() commitment.TrieVariant {
+	if statecfg.ExperimentalCommitmentV3 {
+		return commitment.VariantCommitmentV3
+	}
+	return commitment.VariantHexPatriciaTrie
 }

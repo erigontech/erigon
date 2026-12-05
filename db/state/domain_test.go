@@ -22,7 +22,6 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io/fs"
 	"math"
@@ -41,12 +40,14 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/config3"
 	datadir2 "github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/datastruct/btindex"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
@@ -60,7 +61,7 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/types/accounts"
-	accounts3 "github.com/erigontech/erigon/execution/types/accounts"
+	dto "github.com/prometheus/client_model/go"
 )
 
 type rndGen struct {
@@ -77,12 +78,13 @@ func newRnd(seed uint64) *rndGen {
 func (r *rndGen) IntN(n int) int                   { return int(r.Uint64N(uint64(n))) }
 func (r *rndGen) Read(p []byte) (n int, err error) { return r.oldGen.Read(p) } // seems `go1.22` doesn't have `Read` method on `math/v2` generator
 
-func testDbAndDomain(t *testing.T, logger log.Logger) (kv.RwDB, *Domain) {
+func testDbAndDomain(t testing.TB) (kv.RwDB, *Domain) {
 	t.Helper()
-	return testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16, logger)
+	return testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
 }
 
-func testDbAndDomainOfStep(t *testing.T, domainCfg statecfg.DomainCfg, aggStep uint64, logger log.Logger) (kv.RwDB, *Domain) {
+func testDbAndDomainOfStep(t testing.TB, domainCfg statecfg.DomainCfg, aggStep uint64) (kv.RwDB, *Domain) {
+	logger := log.New()
 	t.Helper()
 	dirs := datadir2.New(t.TempDir())
 	cfg := domainCfg
@@ -133,7 +135,7 @@ func TestDomain_OpenFolder(t *testing.T) {
 
 	t.Parallel()
 
-	db, d, txs := filledDomain(t, log.New())
+	db, d, txs := filledDomain(t)
 
 	err := db.UpdateNosync(t.Context(), func(tx kv.RwTx) error {
 		collateAndMerge(t, tx, d, txs)
@@ -151,7 +153,7 @@ func TestDomain_OpenFolder(t *testing.T) {
 
 	err = dir.RemoveFile(fn)
 	require.NoError(t, err)
-	err = os.WriteFile(fn, make([]byte, 33), 0644)
+	err = os.WriteFile(fn, make([]byte, 33), 0o644)
 	require.NoError(t, err)
 
 	scanDirsRes, err := scanDirs(d.dirs)
@@ -164,10 +166,9 @@ func TestDomain_OpenFolder(t *testing.T) {
 func testCollationBuild(t *testing.T, compressDomainVals bool) {
 	t.Helper()
 
-	logger := log.New()
 	logEvery := time.NewTicker(30 * time.Second)
 	defer logEvery.Stop()
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
 	ctx := t.Context()
 
 	if compressDomainVals {
@@ -179,7 +180,7 @@ func testCollationBuild(t *testing.T, compressDomainVals bool) {
 	defer tx.Rollback()
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	var (
@@ -246,7 +247,7 @@ func testCollationBuild(t *testing.T, compressDomainVals bool) {
 		}
 		require.Equal(t, []string{"key1", "value1.2", "key2", "value2.1"}, words)
 		// Check index
-		//require.Equal(t, 2, int(sf.valuesIdx.KeyCount()))
+		// require.Equal(t, 2, int(sf.valuesIdx.KeyCount()))
 		require.Equal(t, 2, int(sf.valuesBt.KeyCount()))
 
 		//r := recsplit.NewIndexReader(sf.valuesIdx)
@@ -306,28 +307,47 @@ func testCollationBuild(t *testing.T, compressDomainVals bool) {
 
 func TestDumpStepRangeToPathWithoutWrites(t *testing.T) {
 	t.Parallel()
-	_, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16, log.New())
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
-	batch := &TemporalMemBatch{}
-	batch.domainWriters[d.Name] = writer
-	require.NoError(t, d.dumpStepRangeToPath(t.Context(), 0, 1, batch, nil, t.TempDir(), false))
+	files, err := d.dumpStepRangeToPath(t.Context(), 0, 1, writer, t.TempDir())
+	require.NoError(t, err)
+	files.CleanupOnError()
 }
 
-// TestDumpStepRangeToPath verifies the dstDir + integrate=false escape hatch on
-// dumpStepRangeOnDisk's body: the .kv plus accessor outputs land in the override
-// directory and the aggregator's view (Domain.dirtyFiles) is not mutated.
+func TestDomain_CollateETLClosesCompressorOnError(t *testing.T) {
+	t.Parallel()
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.CommitmentDomain, 16)
+	domainRoTx := d.beginForTests()
+	defer domainRoTx.Close()
+	writer := domainRoTx.NewWriter(db)
+	defer writer.Close()
+	// The compressor checks for cancellation in batches as it writes the keys and values.
+	for i := range uint64(2048) {
+		key := binary.BigEndian.AppendUint64(nil, i)
+		require.NoError(t, writer.PutWithPrev(key, []byte("value"), 1, nil))
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := d.collateETL(ctx, 0, 1, writer.valsCollector(), "")
+	require.ErrorIs(t, err, context.Canceled)
+	leftovers, err := filepath.Glob(filepath.Join(d.dirs.Tmp, "*.idt"))
+	require.NoError(t, err)
+	require.Empty(t, leftovers, "the values compressor is closed when collateETL fails")
+}
+
+// Dumping to another directory must not change the domain's live files.
 func TestDumpStepRangeToPath(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
 	}
 	t.Parallel()
 
-	logger := log.New()
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
 	ctx := context.Background()
 
 	tx, err := db.BeginRw(ctx)
@@ -336,28 +356,18 @@ func TestDumpStepRangeToPath(t *testing.T) {
 
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	require.NoError(t, writer.PutWithPrev([]byte("k1"), []byte("v1"), 2, nil))
 	require.NoError(t, writer.PutWithPrev([]byte("k2"), []byte("v2"), 3, nil))
 
-	// Snapshot dirtyFiles count before invoking; integrate=false must leave it unchanged.
-	countDirty := func() int {
-		n := 0
-		d.dirtyFiles.Walk(func(items []*FilesItem) bool {
-			n += len(items)
-			return true
-		})
-		return n
-	}
-	beforeDirty := countDirty()
+	beforeDirty := d.dirtyFiles.Len()
 
 	dstDir := t.TempDir()
-	batch := &TemporalMemBatch{}
-	batch.domainWriters[d.Name] = writer
-
-	require.NoError(t, d.dumpStepRangeToPath(ctx, 0, 1, batch, nil, dstDir, false))
+	files, err := d.dumpStepRangeToPath(ctx, 0, 1, writer, dstDir)
+	require.NoError(t, err)
+	files.CleanupOnError()
 
 	// .kv must land in dstDir, not in d.dirs.SnapDomain.
 	expectedKV := d.kvNewFilePathIn(dstDir, 0, 1)
@@ -377,22 +387,19 @@ func TestDumpStepRangeToPath(t *testing.T) {
 		require.NoError(t, err, "expected .kvi at %s", kviPath)
 	}
 
-	// SnapDomain must be free of the new step file because integrate=false skips
-	// integrateDirtyFiles and dstDir overrides the write path.
+	// The output directory must not change the live snapshots directory.
 	snapKV := d.kvNewFilePath(0, 1)
 	_, err = os.Stat(snapKV)
-	require.Truef(t, errors.Is(err, fs.ErrNotExist),
+	require.ErrorIsf(t, err, fs.ErrNotExist,
 		"unexpected file in SnapDomain at %s (err=%v)", snapKV, err)
 
-	// dirtyFiles count is unchanged: integrate=false skips integration.
-	require.Equal(t, beforeDirty, countDirty(), "dirtyFiles must not grow when integrate=false")
+	require.Equal(t, beforeDirty, d.dirtyFiles.Len(), "dumping files must not publish them")
 }
 
 func TestDomain_AfterPrune(t *testing.T) {
-	logger := log.New()
 	logEvery := time.NewTicker(30 * time.Second)
 	defer logEvery.Stop()
-	db, d := testDbAndDomain(t, logger)
+	db, d := testDbAndDomain(t)
 	ctx := t.Context()
 
 	tx, err := db.BeginRw(ctx)
@@ -400,7 +407,7 @@ func TestDomain_AfterPrune(t *testing.T) {
 	defer tx.Rollback()
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	var (
@@ -469,7 +476,7 @@ func TestDomain_AfterPrune(t *testing.T) {
 	require.Equal(t, p2, v)
 }
 
-func fillDomain(t *testing.T, d *Domain, db kv.RwDB, logger log.Logger) uint64 {
+func fillDomain(t *testing.T, d *Domain, db kv.RwDB) uint64 {
 	t.Helper()
 	require := require.New(t)
 	ctx := t.Context()
@@ -481,7 +488,7 @@ func fillDomain(t *testing.T, d *Domain, db kv.RwDB, logger log.Logger) uint64 {
 
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	var prev [32][]byte
@@ -513,10 +520,10 @@ func fillDomain(t *testing.T, d *Domain, db kv.RwDB, logger log.Logger) uint64 {
 	return txs
 }
 
-func filledDomain(t *testing.T, logger log.Logger) (kv.RwDB, *Domain, uint64) {
+func filledDomain(t *testing.T) (kv.RwDB, *Domain, uint64) {
 	t.Helper()
-	db, d := testDbAndDomain(t, logger)
-	txs := fillDomain(t, d, db, logger)
+	db, d := testDbAndDomain(t)
+	txs := fillDomain(t, d, db)
 	return db, d, txs
 }
 
@@ -696,10 +703,9 @@ func TestHistory(t *testing.T) {
 
 	t.Parallel()
 
-	logger := log.New()
 	logEvery := time.NewTicker(30 * time.Second)
 	defer logEvery.Stop()
-	db, d, txs := filledDomain(t, logger)
+	db, d, txs := filledDomain(t)
 	err := db.UpdateNosync(t.Context(), func(tx kv.RwTx) error {
 		collateAndMerge(t, tx, d, txs)
 		return nil
@@ -721,8 +727,49 @@ func (d *Domain) collateBuildIntegrate(ctx context.Context, step kv.Step, tx kv.
 	if err != nil {
 		return err
 	}
-	d.integrateDirtyFiles(sf, txFrom, txTo)
+	reclaimFiles(d.integrateDirtyFiles(sf, txFrom, txTo))
 	return nil
+}
+
+// The per-block read counters must not bring the per-file latency summaries with them: a summary is one shared
+// mutex for every file read of every worker.
+func TestDomain_FileReadObservesNoSummaryUnderBlockReadMetrics(t *testing.T) {
+	prevLevelled, prevSummaries := dbg.KVReadLevelledMetrics, dbg.KVFileReadSummaries
+	t.Cleanup(func() { dbg.KVReadLevelledMetrics, dbg.KVFileReadSummaries = prevLevelled, prevSummaries })
+	dbg.KVReadLevelledMetrics, dbg.KVFileReadSummaries = true, false
+
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	key := bytes.Repeat([]byte{0xa1}, length.Addr)
+	domainRoTx := d.beginForTests()
+	writer := domainRoTx.NewWriter(db)
+	require.NoError(t, writer.PutWithPrev(key, []byte("value"), 1, nil))
+	require.NoError(t, writer.Flush(t.Context(), tx))
+	writer.Close()
+	domainRoTx.Close()
+
+	logEvery := time.NewTicker(30 * time.Second)
+	defer logEvery.Stop()
+	require.NoError(t, d.collateBuildIntegrate(t.Context(), 0, tx, background.NewProgressSet()))
+	roTx := d.beginForTests()
+	defer roTx.Close()
+	_, err = roTx.Prune(t.Context(), tx, 0, 0, d.stepSize, math.MaxUint64, logEvery)
+	require.NoError(t, err)
+
+	sampleCount := func() uint64 {
+		var m dto.Metric
+		require.NoError(t, domainReadMetric(kv.AccountsDomain, 0).Write(&m))
+		return m.GetSummary().GetSampleCount()
+	}
+	before := sampleCount()
+	v, _, found, err := roTx.GetLatest(key, tx)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, []byte("value"), v)
+	require.Equal(t, before, sampleCount())
 }
 
 func collateAndMerge(t *testing.T, tx kv.RwTx, d *Domain, txs uint64) {
@@ -787,7 +834,7 @@ func collateAndMergeOnceWithScanPrune(t *testing.T, d *Domain, tx kv.RwTx, step 
 			domainRoTx := d.beginForTests()
 			defer domainRoTx.Close()
 			r := domainRoTx.findMergeRange(domainRoTx.files.EndTxNum(), maxSpan, maxSpan)
-			if !r.any() {
+			if !r.any() || contiguousEnd(domainRoTx.ht.files) < domainRoTx.ht.files.EndTxNum() { // the fixture skips steps: no merge across them
 				return true
 			}
 			valuesOuts, indexOuts, historyOuts := domainRoTx.staticFilesInRange(r)
@@ -814,7 +861,7 @@ func collateAndMergeOnce(t *testing.T, d *Domain, tx kv.RwTx, step kv.Step, prun
 		txFrom, txTo := step.ToTxNum(d.stepSize), (step + 1).ToTxNum(d.stepSize)
 		domainRoTx := d.beginForTests()
 		defer domainRoTx.Close()
-		stat, err := domainRoTx.OldPrune(ctx, tx, step, txFrom, txTo, math.MaxUint64, logEvery)
+		stat, err := domainRoTx.Prune(ctx, tx, step, txFrom, txTo, math.MaxUint64, logEvery)
 		t.Logf("prune stat: %s  (%d-%d)", stat, txFrom, txTo)
 		require.NoError(t, err)
 	}
@@ -843,8 +890,7 @@ func TestDomain_MergeFiles(t *testing.T) {
 
 	t.Parallel()
 
-	logger := log.New()
-	db, d, txs := filledDomain(t, logger)
+	db, d, txs := filledDomain(t)
 	rwTx, err := db.BeginRw(t.Context())
 	require.NoError(t, err)
 	defer rwTx.Rollback()
@@ -862,8 +908,7 @@ func TestDomain_ScanFiles(t *testing.T) {
 
 	t.Parallel()
 
-	logger := log.New()
-	db, d, txs := filledDomain(t, logger)
+	db, d, txs := filledDomain(t)
 	err := db.UpdateNosync(t.Context(), func(tx kv.RwTx) error {
 		collateAndMerge(t, tx, d, txs)
 		return nil
@@ -883,9 +928,8 @@ func TestDomain_ScanFiles(t *testing.T) {
 }
 
 func TestCommitmentKvWriteVersion(t *testing.T) {
-	t.Parallel()
-	logger := log.New()
-	_, d := testDbAndDomainOfStep(t, statecfg.Schema.CommitmentDomain, 16, logger)
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	_, d := testDbAndDomainOfStep(t, statecfg.Schema.CommitmentDomain, 16)
 
 	d.ReferencesInCommitmentBranches = true
 	require.Equal(t, version.V2_1, d.kvWriteVersion())
@@ -898,14 +942,13 @@ func TestCommitmentKvWriteVersion(t *testing.T) {
 
 func TestNonCommitmentKvWriteVersionUsesCurrent(t *testing.T) {
 	t.Parallel()
-	logger := log.New()
-	_, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16, logger)
+	_, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
 	require.Equal(t, d.FileVersion.DataKV.Current, d.kvWriteVersion())
 	require.Contains(t, d.kvNewFilePath(0, 1), d.FileVersion.DataKV.Current.String()+"-accounts.0-1.kv")
 }
 
 func TestCommitmentKvVersionAcceptance(t *testing.T) {
-	t.Parallel()
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	vers := statecfg.Schema.CommitmentDomain.FileVersion.DataKV
 	require.True(t, vers.Supports(version.V2_0))
 	require.True(t, vers.Supports(version.V2_1))
@@ -926,8 +969,7 @@ func TestDomainRoTx_CursorParentCheck(t *testing.T) {
 	asserts = true
 	defer func() { asserts = false }()
 
-	logger := log.New()
-	db, d := testDbAndDomain(t, logger)
+	db, d := testDbAndDomain(t)
 	ctx, require := t.Context(), require.New(t)
 	tx, err := db.BeginRw(ctx)
 	require.NoError(err)
@@ -935,7 +977,7 @@ func TestDomainRoTx_CursorParentCheck(t *testing.T) {
 
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	val := []byte("value1")
@@ -981,8 +1023,7 @@ func TestDomainRoTx_CursorParentCheck(t *testing.T) {
 // read-tx snapshots in buildFiles interchangeable: later-step data visible in
 // a newer snapshot cannot leak into an earlier step's file.
 func TestDomain_CollationSelectsExactStep(t *testing.T) {
-	logger := log.New()
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.StorageDomain, 16, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.StorageDomain, 16)
 	ctx := t.Context()
 
 	k1 := []byte("key1")
@@ -993,11 +1034,9 @@ func TestDomain_CollationSelectsExactStep(t *testing.T) {
 	// k2 is NOT modified in step 1
 
 	// Write both keys in step 0, then k1 again in step 1, all in one transaction.
-	tx, err := db.BeginRw(ctx)
-	require.NoError(t, err)
-	defer tx.Rollback() //nolint:gocritic
+	tx := mdbxtest.BeginRw(t, db) //nolint:gocritic
 	dt := d.beginForTests()
-	w := dt.NewWriter()
+	w := dt.NewWriter(db)
 
 	// Step 0 writes (txNums 0-15)
 	require.NoError(t, w.PutWithPrev(k1, v1s0, 5, nil))
@@ -1012,9 +1051,7 @@ func TestDomain_CollationSelectsExactStep(t *testing.T) {
 	dt.Close()
 
 	// Collate step 0 — should get k1=v1s0 and k2=v2s0, NOT k1=v1s1.
-	roTx, err := db.BeginRo(ctx)
-	require.NoError(t, err)
-	defer roTx.Rollback()
+	roTx := beginRo(t, db)
 
 	coll, err := d.collate(ctx, 0, 0, 16, roTx)
 	require.NoError(t, err)
@@ -1054,12 +1091,10 @@ func TestDomain_CollationSelectsExactStep(t *testing.T) {
 
 func TestDomain_GetLatestMaxStepBoundsFiles(t *testing.T) {
 	t.Parallel()
-	db, d := testDbAndDomain(t, log.New())
-	tx, err := db.BeginRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
+	db, d := testDbAndDomain(t)
+	tx := mdbxtest.BeginRw(t, db)
 	domainTx := d.beginForTests()
-	writer := domainTx.NewWriter()
+	writer := domainTx.NewWriter(db)
 	key := []byte("key")
 	v0, v1, v2 := []byte("step-0"), []byte("step-1"), []byte("step-2")
 	require.NoError(t, writer.PutWithPrev(key, v0, 5, nil))
@@ -1085,13 +1120,11 @@ func TestDomain_GetLatestMaxStepBoundsFiles(t *testing.T) {
 
 func TestDomain_GetLatestMaxStepSelectsNewestDBValue(t *testing.T) {
 	t.Parallel()
-	db, d := testDbAndDomain(t, log.New())
-	tx, err := db.BeginRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
+	db, d := testDbAndDomain(t)
+	tx := mdbxtest.BeginRw(t, db)
 	domainTx := d.beginForTests()
 	defer domainTx.Close()
-	writer := domainTx.NewWriter()
+	writer := domainTx.NewWriter(db)
 	defer writer.Close()
 	key := []byte("key")
 	v1, v2 := []byte("step-1"), []byte("step-2")
@@ -1107,12 +1140,10 @@ func TestDomain_GetLatestMaxStepSelectsNewestDBValue(t *testing.T) {
 
 func TestDomain_GetLatestMaxStepZeroWithUnitSteps(t *testing.T) {
 	t.Parallel()
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 1, log.New())
-	tx, err := db.BeginRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 1)
+	tx := mdbxtest.BeginRw(t, db)
 	domainTx := d.beginForTests()
-	writer := domainTx.NewWriter()
+	writer := domainTx.NewWriter(db)
 	key := []byte("key")
 	v0, v1 := []byte("step-0"), []byte("step-1")
 	require.NoError(t, writer.PutWithPrev(key, v0, 0, nil))
@@ -1132,12 +1163,10 @@ func TestDomain_GetLatestMaxStepZeroWithUnitSteps(t *testing.T) {
 
 func TestDomain_GetLatestMaxStepRejectsMergedFileSplit(t *testing.T) {
 	t.Parallel()
-	db, d := testDbAndDomain(t, log.New())
-	tx, err := db.BeginRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
+	db, d := testDbAndDomain(t)
+	tx := mdbxtest.BeginRw(t, db)
 	domainTx := d.beginForTests()
-	writer := domainTx.NewWriter()
+	writer := domainTx.NewWriter(db)
 	key := []byte("key")
 	v0, v1 := []byte("step-0"), []byte("step-1")
 	require.NoError(t, writer.PutWithPrev(key, v0, 5, nil))
@@ -1170,15 +1199,14 @@ func TestDomain_Delete(t *testing.T) {
 
 	t.Parallel()
 
-	logger := log.New()
-	db, d := testDbAndDomain(t, logger)
+	db, d := testDbAndDomain(t)
 	ctx, require := t.Context(), require.New(t)
 	tx, err := db.BeginRw(ctx)
 	require.NoError(err)
 	defer tx.Rollback()
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	// Put on even txNum, delete on odd txNum
@@ -1263,9 +1291,8 @@ func TestDomain_Prune_AfterAllWrites(t *testing.T) {
 
 	t.Parallel()
 
-	logger := log.New()
 	keyCount, txCount := uint64(4), uint64(64)
-	db, dom, data := filledDomainFixedSize(t, keyCount, txCount, 16, logger)
+	db, dom, data := filledDomainFixedSize(t, keyCount, txCount, 16)
 	err := db.UpdateNosync(t.Context(), func(tx kv.RwTx) error {
 		collateAndMerge(t, tx, dom, txCount)
 		return nil
@@ -1273,10 +1300,7 @@ func TestDomain_Prune_AfterAllWrites(t *testing.T) {
 	require.NoError(t, err)
 	maxFrozenFiles := (txCount / dom.stepSize) / config3.DefaultStepsInFrozenFile
 
-	ctx := t.Context()
-	roTx, err := db.BeginRo(ctx)
-	require.NoError(t, err)
-	defer roTx.Rollback()
+	roTx := beginRo(t, db)
 
 	// Check the history
 	domainRoTx := dom.beginForTests()
@@ -1293,7 +1317,7 @@ func TestDomain_Prune_AfterAllWrites(t *testing.T) {
 				}
 				continue
 				//fmt.Printf("Put frozen: %d, step=%d, %d\n", keyNum, step, frozenFileNum)
-			} else { //warm data
+			} else { // warm data
 				if keyNum == 0 || keyNum == 1 {
 					continue
 				}
@@ -1322,7 +1346,7 @@ func TestDomain_Prune_AfterAllWrites(t *testing.T) {
 		}
 	}
 
-	//warm keys
+	// warm keys
 	binary.BigEndian.PutUint64(v[:], txCount)
 	for keyNum := uint64(2); keyNum < keyCount; keyNum++ {
 		label := fmt.Sprintf("txNum=%d, keyNum=%d\n", txCount-1, keyNum)
@@ -1342,10 +1366,9 @@ func TestDomain_PruneOnWrite(t *testing.T) {
 
 	t.Parallel()
 
-	logger := log.New()
 	keysCount, txCount := uint64(16), uint64(64)
 
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
 	ctx := t.Context()
 
 	tx, err := db.BeginRw(ctx)
@@ -1353,7 +1376,7 @@ func TestDomain_PruneOnWrite(t *testing.T) {
 	defer tx.Rollback()
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	// keys are encodings of numbers 1..31
@@ -1444,7 +1467,6 @@ func TestDomain_PruneOnWrite(t *testing.T) {
 	from, to := domainRoTx.stepsRangeInDB(tx)
 	require.Equal(t, 3, int(from))
 	require.Equal(t, 4, int(to))
-
 }
 
 func TestDomain_OpenFilesWithDeletions(t *testing.T) {
@@ -1453,9 +1475,8 @@ func TestDomain_OpenFilesWithDeletions(t *testing.T) {
 	}
 
 	t.Parallel()
-	logger := log.New()
 	keyCount, txCount := uint64(4), uint64(125)
-	db, dom, data := filledDomainFixedSize(t, keyCount, txCount, 16, logger)
+	db, dom, data := filledDomainFixedSize(t, keyCount, txCount, 16)
 	defer db.Close()
 	clear(data)
 
@@ -1604,7 +1625,7 @@ func TestDomain_CollationBuildInMem(t *testing.T) {
 	defer logEvery.Stop()
 
 	maxTx := uint64(10000)
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, maxTx, log.New())
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, maxTx)
 	ctx := t.Context()
 	defer d.Close()
 
@@ -1614,7 +1635,7 @@ func TestDomain_CollationBuildInMem(t *testing.T) {
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
 
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	var preval1, preval2, preval3 []byte
@@ -1695,7 +1716,7 @@ func TestDomainContext_getFromFiles(t *testing.T) {
 	}
 	t.Parallel()
 
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 20, log.New())
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 20)
 	defer db.Close()
 	defer d.Close()
 
@@ -1711,21 +1732,20 @@ func TestDomainContext_getFromFiles(t *testing.T) {
 
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	defer func(t time.Time) { fmt.Printf("domain_test.go:1217: %s\n", time.Since(t)) }(time.Now())
 	var prev []byte
 	for i = range vals {
-
 		for j := 0; j < len(keys); j++ {
-			acc := accounts3.Account{
+			acc := accounts.Account{
 				Nonce:       uint64(i),
 				Balance:     *uint256.NewInt(uint64(i * 100_000)),
 				CodeHash:    accounts.EmptyCodeHash,
 				Incarnation: 0,
 			}
-			buf := accounts3.SerialiseV3(&acc)
+			buf := accounts.SerialiseV3(&acc)
 
 			err = writer.PutWithPrev(keys[j], buf, uint64(i), prev)
 			require.NoError(t, err)
@@ -1797,16 +1817,16 @@ type upd struct {
 	value []byte
 }
 
-func filledDomainFixedSize(t *testing.T, keysCount, txCount, aggStep uint64, logger log.Logger) (kv.RwDB, *Domain, map[uint64][]bool) {
+func filledDomainFixedSize(t *testing.T, keysCount, txCount, aggStep uint64) (kv.RwDB, *Domain, map[uint64][]bool) {
 	t.Helper()
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep)
 	ctx := t.Context()
 	tx, err := db.BeginRw(ctx)
 	require.NoError(t, err)
 	defer tx.Rollback()
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	// keys are encodings of numbers 1..31
@@ -1834,7 +1854,7 @@ func filledDomainFixedSize(t *testing.T, keysCount, txCount, aggStep uint64, log
 					continue
 				}
 				//fmt.Printf("Put frozen: %d, step=%d, %d\n", keyNum, step, frozenFileNum)
-			} else { //warm data
+			} else { // warm data
 				if keyNum == 0 || keyNum == 1 {
 					continue
 				}
@@ -1932,7 +1952,7 @@ func TestDomain_GetAfterAggregation(t *testing.T) {
 		t.Skip()
 	}
 
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 5, log.New())
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 5)
 	require := require.New(t)
 
 	tx, err := db.BeginRw(t.Context())
@@ -1946,7 +1966,7 @@ func TestDomain_GetAfterAggregation(t *testing.T) {
 
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	keySize1 := uint64(length.Addr)
@@ -2007,7 +2027,7 @@ func TestDomain_GetAfterAggregation(t *testing.T) {
 }
 
 func TestDomainRange(t *testing.T) {
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 25, log.New())
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 25)
 	require, ctx := require.New(t), t.Context()
 
 	tx, err := db.BeginRw(ctx)
@@ -2021,7 +2041,7 @@ func TestDomainRange(t *testing.T) {
 
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	keySize1 := uint64(2)
@@ -2126,7 +2146,7 @@ func TestDomain_CanScanPruneAfterAggregation(t *testing.T) {
 	t.Parallel()
 
 	aggStep, ctx := uint64(5), t.Context()
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep, log.New())
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, aggStep)
 
 	tx, err := db.BeginRw(ctx)
 	require.NoError(t, err)
@@ -2139,7 +2159,7 @@ func TestDomain_CanScanPruneAfterAggregation(t *testing.T) {
 
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	keySize1 := uint64(length.Addr)
@@ -2222,7 +2242,7 @@ func TestDomain_PruneAfterAggregation(t *testing.T) {
 
 	t.Parallel()
 
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 5, log.New())
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 5)
 	defer db.Close()
 	defer d.Close()
 
@@ -2236,7 +2256,7 @@ func TestDomain_PruneAfterAggregation(t *testing.T) {
 
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	keySize1 := uint64(length.Addr)
@@ -2317,7 +2337,7 @@ func TestDomain_PruneProgress(t *testing.T) {
 		keyCount = 200 // enough keys to make the midpoint test meaningful
 	)
 	ctx := t.Context()
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize, log.New())
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize)
 	d.HistoryLargeValues = false
 
 	rwTx, err := db.BeginRw(ctx)
@@ -2326,7 +2346,7 @@ func TestDomain_PruneProgress(t *testing.T) {
 
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	// Write keyCount keys at txNum=1 (step 0).
@@ -2434,19 +2454,17 @@ func TestDomain_PruneRollingCursorProgress(t *testing.T) {
 		keyCount = 40
 	)
 	ctx := t.Context()
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize, log.New())
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize)
 	d.HistoryLargeValues = false
 
-	rwTx, err := db.BeginRw(ctx)
-	require.NoError(t, err)
-	defer rwTx.Rollback()
+	rwTx := mdbxtest.BeginRw(t, db)
 
 	domRoTx := d.beginForTests()
 	defer domRoTx.Close()
 
 	writeStep := func(step kv.Step) {
 		t.Helper()
-		w := domRoTx.NewWriter()
+		w := domRoTx.NewWriter(db)
 		defer w.Close()
 		txNum := uint64(step)*stepSize + 1 // first txNum of the step
 		var k, v [8]byte
@@ -2535,7 +2553,7 @@ func TestDomain_Unwind(t *testing.T) {
 
 	t.Parallel()
 
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16, log.New())
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
 	defer d.Close()
 	defer db.Close()
 	ctx := t.Context()
@@ -2551,7 +2569,7 @@ func TestDomain_Unwind(t *testing.T) {
 		tx, err := db.BeginRw(ctx)
 		require.NoError(t, err)
 		defer tx.Rollback()
-		writer := domainRoTx.NewWriter()
+		writer := domainRoTx.NewWriter(db)
 		defer writer.Close()
 		var preval1, preval2, preval3, preval4 []byte
 
@@ -2601,7 +2619,7 @@ func TestDomain_Unwind(t *testing.T) {
 
 		domainRoTx := d.beginForTests()
 		defer domainRoTx.Close()
-		writer := domainRoTx.NewWriter()
+		writer := domainRoTx.NewWriter(db)
 		defer writer.Close()
 
 		totalDiff := []kv.DomainEntryDiff{}
@@ -2614,14 +2632,14 @@ func TestDomain_Unwind(t *testing.T) {
 			}
 		}
 
-		err = domainRoTx.unwind(ctx, tx, unwindTo/d.stepSize, unwindTo, totalDiff)
+		err = domainRoTx.unwind(ctx, tx, unwindTo, totalDiff, nil)
 		currTx = unwindTo
 		require.NoError(t, err)
 		domainRoTx.Close()
 		require.NoError(t, tx.Commit())
 
 		t.Log("=====write expected data===== \n\n")
-		tmpDb, expected := testDbAndDomain(t, log.New())
+		tmpDb, expected := testDbAndDomain(t)
 		defer expected.Close()
 		defer tmpDb.Close()
 		writeKeys(t, expected, tmpDb, unwindTo)
@@ -2630,13 +2648,9 @@ func TestDomain_Unwind(t *testing.T) {
 		t.Run("DebugRangeLatest"+suf, func(t *testing.T) {
 			t.Helper()
 
-			etx, err := tmpDb.BeginRo(ctx)
-			require.NoError(t, err)
-			defer etx.Rollback()
+			etx := beginRo(t, tmpDb)
 
-			utx, err := db.BeginRo(ctx)
-			require.NoError(t, err)
-			defer utx.Rollback()
+			utx := beginRo(t, db)
 
 			ectx := expected.beginForTests()
 			defer ectx.Close()
@@ -2653,13 +2667,9 @@ func TestDomain_Unwind(t *testing.T) {
 		t.Run("RangeAsOf"+suf, func(t *testing.T) {
 			t.Helper()
 
-			etx, err := tmpDb.BeginRo(ctx)
-			require.NoError(t, err)
-			defer etx.Rollback()
+			etx := beginRo(t, tmpDb)
 
-			utx, err := db.BeginRo(ctx)
-			require.NoError(t, err)
-			defer utx.Rollback()
+			utx := beginRo(t, db)
 
 			ectx := expected.beginForTests()
 			defer ectx.Close()
@@ -2668,7 +2678,7 @@ func TestDomain_Unwind(t *testing.T) {
 			et, err := ectx.RangeAsOf(t.Context(), etx, nil, nil, unwindTo, order.Asc, -1)
 			require.NoError(t, err)
 
-			ut, err := uc.RangeAsOf(t.Context(), etx, nil, nil, unwindTo, order.Asc, -1)
+			ut, err := uc.RangeAsOf(t.Context(), utx, nil, nil, unwindTo, order.Asc, -1)
 			require.NoError(t, err)
 
 			compareIterators(t, et, ut)
@@ -2676,13 +2686,9 @@ func TestDomain_Unwind(t *testing.T) {
 		t.Run("RangeAsOf"+suf, func(t *testing.T) {
 			t.Helper()
 
-			etx, err := tmpDb.BeginRo(ctx)
-			require.NoError(t, err)
-			defer etx.Rollback()
+			etx := beginRo(t, tmpDb)
 
-			utx, err := db.BeginRo(ctx)
-			require.NoError(t, err)
-			defer utx.Rollback()
+			utx := beginRo(t, db)
 
 			ectx := expected.beginForTests()
 			defer ectx.Close()
@@ -2700,13 +2706,9 @@ func TestDomain_Unwind(t *testing.T) {
 		t.Run("HistoryRange"+suf, func(t *testing.T) {
 			t.Helper()
 
-			etx, err := tmpDb.BeginRo(ctx)
-			require.NoError(t, err)
-			defer etx.Rollback()
+			etx := beginRo(t, tmpDb)
 
-			utx, err := db.BeginRo(ctx)
-			require.NoError(t, err)
-			defer utx.Rollback()
+			utx := beginRo(t, db)
 
 			ectx := expected.beginForTests()
 			defer ectx.Close()
@@ -2779,7 +2781,7 @@ func TestDomain_PruneSimple(t *testing.T) {
 	t.Parallel()
 
 	pruningKey := common.FromHex("701b39aee8d1ee500442d2874a6e6d0cc9dad8d9")
-	writeOneKey := func(t *testing.T, d *Domain, db kv.RwDB, maxTx, stepSize uint64) {
+	writeOneKey := func(t *testing.T, d *Domain, db kv.RwDB, maxTx uint64) {
 		t.Helper()
 
 		ctx := t.Context()
@@ -2789,7 +2791,7 @@ func TestDomain_PruneSimple(t *testing.T) {
 		tx, err := db.BeginRw(ctx)
 		require.NoError(t, err)
 		defer tx.Rollback()
-		writer := domainRoTx.NewWriter()
+		writer := domainRoTx.NewWriter(db)
 		defer writer.Close()
 
 		for i := 0; uint64(i) < maxTx; i++ {
@@ -2867,8 +2869,8 @@ func TestDomain_PruneSimple(t *testing.T) {
 
 	t.Run("simple history inside 1step", func(t *testing.T) {
 		stepSize, pruneFrom, pruneTo := uint64(10), uint64(13), uint64(17)
-		db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize, log.New())
-		writeOneKey(t, d, db, 3*stepSize, stepSize)
+		db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize)
+		writeOneKey(t, d, db, 3*stepSize)
 
 		domainRoTx := d.beginForTests()
 		defer domainRoTx.Close()
@@ -2879,8 +2881,8 @@ func TestDomain_PruneSimple(t *testing.T) {
 
 	t.Run("simple history between 2 steps", func(t *testing.T) {
 		stepSize, pruneFrom, pruneTo := uint64(10), uint64(8), uint64(17)
-		db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize, log.New())
-		writeOneKey(t, d, db, 3*stepSize, stepSize)
+		db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize)
+		writeOneKey(t, d, db, 3*stepSize)
 
 		domainRoTx := d.beginForTests()
 		defer domainRoTx.Close()
@@ -2891,8 +2893,8 @@ func TestDomain_PruneSimple(t *testing.T) {
 
 	t.Run("simple prune whole step", func(t *testing.T) {
 		stepSize, pruneFrom, pruneTo := uint64(10), uint64(0), uint64(10)
-		db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize, log.New())
-		writeOneKey(t, d, db, 3*stepSize, stepSize)
+		db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize)
+		writeOneKey(t, d, db, 3*stepSize)
 
 		ctx := t.Context()
 		rotx, err := db.BeginRo(ctx)
@@ -2934,8 +2936,8 @@ func TestDomain_PruneSimple(t *testing.T) {
 
 	t.Run("simple history discard", func(t *testing.T) {
 		stepSize, pruneFrom, pruneTo := uint64(10), uint64(0), uint64(20)
-		db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize, log.New())
-		writeOneKey(t, d, db, 2*stepSize, stepSize)
+		db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize)
+		writeOneKey(t, d, db, 2*stepSize)
 
 		domainRoTx := d.beginForTests()
 		defer domainRoTx.Close()
@@ -2950,7 +2952,7 @@ func TestDomainContext_findShortenedKey(t *testing.T) {
 		t.Skip()
 	}
 
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 5, log.New())
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 5)
 	tx, err := db.BeginRw(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
@@ -2958,7 +2960,7 @@ func TestDomainContext_findShortenedKey(t *testing.T) {
 	d.HistoryLargeValues = true
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	keySize1 := uint64(length.Addr)
@@ -3032,7 +3034,7 @@ func TestDomainContext_findShortenedKey(t *testing.T) {
 }
 
 func TestCanBuild(t *testing.T) {
-	db, d := testDbAndDomain(t, log.New())
+	db, d := testDbAndDomain(t)
 	tx, err := db.BeginRw(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
@@ -3043,7 +3045,7 @@ func TestCanBuild(t *testing.T) {
 
 	domainRoTx.files = append(domainRoTx.files, visibleFile{startTxNum: 0, endTxNum: d.stepSize})
 
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	k, v := []byte{1}, []byte{1}
@@ -3086,15 +3088,14 @@ func TestTraceKey_LargeVals(t *testing.T) {
 }
 
 func testTraceKey(t *testing.T, largeVals bool) {
-	logger := log.New()
 	logEvery := time.NewTicker(30 * time.Second)
 	defer logEvery.Stop()
 	ctx := t.Context()
 
-	db, d := testDbAndDomain(t, logger)
+	db, d := testDbAndDomain(t)
 	d.HistoryLargeValues = largeVals
 
-	txs := fillDomain(t, d, db, logger)
+	txs := fillDomain(t, d, db)
 	err := db.UpdateNosync(ctx, func(tx kv.RwTx) error {
 		collateAndMerge(t, tx, d, txs)
 		return nil
@@ -3158,10 +3159,9 @@ func TestCommitmentDomain_DebugRangeLatest(t *testing.T) {
 
 	t.Parallel()
 
-	logger := log.New()
 	// testDbAndomainRoTxommitmentDomain creates a test domain with CommitmentDomain configuration.
 	// CommitmentDomain uses AccessorHashMap without enums (i.e. elias fano).
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.CommitmentDomain, 16, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.CommitmentDomain, 16)
 	ctx := t.Context()
 
 	tx, err := db.BeginRw(ctx)
@@ -3170,7 +3170,7 @@ func TestCommitmentDomain_DebugRangeLatest(t *testing.T) {
 
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	// Insert test data: keys 1..31, with updates at different txNums
@@ -3271,8 +3271,7 @@ func TestDomain_DebugRangeLatestFromFiles(t *testing.T) {
 
 	t.Parallel()
 
-	logger := log.New()
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
 	ctx := t.Context()
 
 	tx, err := db.BeginRw(ctx)
@@ -3281,7 +3280,7 @@ func TestDomain_DebugRangeLatestFromFiles(t *testing.T) {
 
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	// Phase 1: Write keys 1-10 to be stored in files
@@ -3321,10 +3320,10 @@ func TestDomain_DebugRangeLatestFromFiles(t *testing.T) {
 	domainRoTx.Close()
 	domainRoTx = d.beginForTests()
 	defer domainRoTx.Close()
-	writer = domainRoTx.NewWriter()
+	writer = domainRoTx.NewWriter(db)
 	defer writer.Close()
 
-	dbOnlyKeyNums := make(map[uint64]bool) //keys only in MDBX
+	dbOnlyKeyNums := make(map[uint64]bool) // keys only in MDBX
 	dbTxNum := txs + 1
 	for keyNum := uint64(11); keyNum <= uint64(20); keyNum++ {
 		var k [8]byte
@@ -3425,8 +3424,7 @@ func TestDomain_IntegrateDirtyFilesNilGuard(t *testing.T) {
 	}
 	t.Parallel()
 
-	logger := log.New()
-	db, d := testDbAndDomain(t, logger) // stepSize=16, accounts domain
+	db, d := testDbAndDomain(t) // stepSize=16, accounts domain
 	ctx := t.Context()
 
 	// -- write data spanning steps 0 and 1 (txNums 1..32) --
@@ -3436,7 +3434,7 @@ func TestDomain_IntegrateDirtyFilesNilGuard(t *testing.T) {
 
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
-	writer := domainRoTx.NewWriter()
+	writer := domainRoTx.NewWriter(db)
 	defer writer.Close()
 
 	var (
@@ -3519,37 +3517,19 @@ func TestDomain_IntegrateDirtyFilesNilGuard(t *testing.T) {
 
 // filledDomainWithHashMapAccessor creates a domain configured to use AccessorHashMap
 // (like CommitmentDomain) for testing buildHashMapAccessor code paths.
-func filledDomainWithHashMapAccessor(t *testing.T, logger log.Logger) (kv.RwDB, *Domain, uint64) {
+func filledDomainWithHashMapAccessor(t *testing.T) (kv.RwDB, *Domain, uint64) {
 	t.Helper()
-	dirs := datadir2.New(t.TempDir())
-
-	// Start with AccountsDomain config but switch to HashMap accessor
 	cfg := statecfg.Schema.AccountsDomain
-	cfg.Accessors = statecfg.AccessorHashMap // Use HashMap instead of BTree
-
-	// Set version to V1_0_standart to enable HashMap accessor building
+	cfg.Accessors = statecfg.AccessorHashMap
+	// V1_0_standart enables HashMap accessor building.
 	cfg.FileVersion = statecfg.DomainVersionTypes{
 		DataKV:       version.V1_0_standart,
 		AccessorBT:   version.V1_0_standart,
 		AccessorKVEI: version.V1_0_standart,
 		AccessorKVI:  version.V1_0_standart,
 	}
-	cfg.Hist.IiCfg.FileVersion = statecfg.IIVersionTypes{
-		DataEF:      version.V1_0_standart,
-		AccessorEFI: version.V1_0_standart,
-	}
-
-	db := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, logger), dirs.Chaindata).MustOpen()
-	t.Cleanup(db.Close)
-	salt := uint32(1)
-
-	d, err := NewDomain(cfg, 16, config3.DefaultStepsInFrozenFile, dirs, logger)
-	require.NoError(t, err)
-	d.salt.Store(&salt)
-	d.DisableFsync()
-	t.Cleanup(d.Close)
-
-	txs := fillDomain(t, d, db, logger)
+	db, d := testDbAndDomainOfStep(t, cfg, 16)
+	txs := fillDomain(t, d, db)
 	return db, d, txs
 }
 
@@ -3567,7 +3547,7 @@ func collateAndMergeWithCollisionRetry(t *testing.T, tx kv.RwTx, d *Domain, txs 
 	}
 
 	// Now set up collision forcing for merge
-	d._testBuildAccessorHook = func(rs *recsplit.RecSplit) {
+	d._testBuildAccessorHook = func(rs *recsplit.RecSplit, _ *seg.Decompressor) {
 		rs.ForceCollisionOnce()
 	}
 
@@ -3595,22 +3575,16 @@ func TestDomain_KeyPosResetOnCollisionRetry(t *testing.T) {
 
 	t.Parallel()
 
-	logger := log.New()
-	db, d, txs := filledDomainWithHashMapAccessor(t, logger)
+	db, d, txs := filledDomainWithHashMapAccessor(t)
 
-	ctx := t.Context()
-	tx, err := db.BeginRw(ctx)
-	require.NoError(t, err)
-	defer tx.Rollback()
+	tx := mdbxtest.BeginRw(t, db)
 
 	// Collate and merge with forced collision retry
 	collateAndMergeWithCollisionRetry(t, tx, d, txs)
 	require.NoError(t, tx.Commit())
 
 	// Verify lookups still work correctly after collision retry
-	roTx, err := db.BeginRo(ctx)
-	require.NoError(t, err)
-	defer roTx.Rollback()
+	roTx := beginRo(t, db)
 
 	domainRoTx := d.beginForTests()
 	defer domainRoTx.Close()
@@ -3654,8 +3628,7 @@ func TestDomain_DeletedKeyNotResurrectedByFiles(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			logger := log.New()
-			db, d := testDbAndDomainOfStep(t, tc.domainCfg, 16, logger)
+			db, d := testDbAndDomainOfStep(t, tc.domainCfg, 16)
 			ctx := t.Context()
 			require := require.New(t)
 
@@ -3665,7 +3638,7 @@ func TestDomain_DeletedKeyNotResurrectedByFiles(t *testing.T) {
 
 			domainRoTx := d.beginForTests()
 			defer domainRoTx.Close()
-			writer := domainRoTx.NewWriter()
+			writer := domainRoTx.NewWriter(db)
 			defer writer.Close()
 
 			key := []byte("key1")
@@ -3691,9 +3664,7 @@ func TestDomain_DeletedKeyNotResurrectedByFiles(t *testing.T) {
 
 			require.NoError(tx.Commit())
 
-			roTx, err := db.BeginRo(ctx)
-			require.NoError(err)
-			defer roTx.Rollback()
+			roTx := beginRo(t, db)
 
 			domainRoTx = d.beginForTests()
 			defer domainRoTx.Close()
@@ -3733,8 +3704,7 @@ func TestDomain_UnwindRestoresDeletionMarker(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			logger := log.New()
-			db, d := testDbAndDomainOfStep(t, tc.domainCfg, 16, logger)
+			db, d := testDbAndDomainOfStep(t, tc.domainCfg, 16)
 			ctx := t.Context()
 			require := require.New(t)
 
@@ -3747,7 +3717,7 @@ func TestDomain_UnwindRestoresDeletionMarker(t *testing.T) {
 
 			domainRoTx := d.beginForTests()
 			defer domainRoTx.Close()
-			writer := domainRoTx.NewWriter()
+			writer := domainRoTx.NewWriter(db)
 			defer writer.Close()
 
 			key := []byte("key1")
@@ -3794,15 +3764,13 @@ func TestDomain_UnwindRestoresDeletionMarker(t *testing.T) {
 			defer domainRoTx.Close()
 
 			// diff for txNum 18: prev was empty (key was deleted) → Value=[]byte{}
-			err = domainRoTx.unwind(ctx, tx, 1, 18, txNum18Diff)
+			err = domainRoTx.unwind(ctx, tx, 18, txNum18Diff, nil)
 			require.NoError(err)
 			domainRoTx.Close()
 			require.NoError(tx.Commit())
 
 			// Phase 4: Verify GetLatest returns empty (deletion marker restored).
-			roTx, err := db.BeginRo(ctx)
-			require.NoError(err)
-			defer roTx.Rollback()
+			roTx := beginRo(t, db)
 
 			domainRoTx = d.beginForTests()
 			defer domainRoTx.Close()
@@ -3818,84 +3786,6 @@ func TestDomain_UnwindRestoresDeletionMarker(t *testing.T) {
 			require.Empty(v, "deleted key should have empty value after unwind, got %q", v)
 		})
 	}
-}
-
-// TestDomainRetireDestPaths_StandardAlignedWhenNoV4One pins the
-// baseline: without a v4 #1 for the step, retire's dest path must be
-// the standard step-aligned form.
-func TestDomainRetireDestPaths_StandardAlignedWhenNoV4One(t *testing.T) {
-	t.Parallel()
-	_, d := testDbAndDomain(t, log.New())
-
-	kvPath, fromTxN, isV4Tail := d.domainRetireDestPaths(kv.Step(3))
-	require.False(t, isV4Tail, "no v4 #1 present — must use step-aligned path")
-	require.Contains(t, kvPath, ".3-4.kv", "step-aligned .kv path shape")
-	require.Equal(t, uint64(3)*d.stepSize, fromTxN,
-		"step-aligned fromTxN must equal step*stepSize")
-}
-
-// TestDomainRetireDestPaths_ChoosesV4TailWhenV4OneExists pins the
-// core wiring on the Domain side: when a v4 #1 for step S exists in
-// dirtyFiles, retire's dest path must be the v4 #2 tail form.
-func TestDomainRetireDestPaths_ChoosesV4TailWhenV4OneExists(t *testing.T) {
-	t.Parallel()
-	_, d := testDbAndDomain(t, log.New())
-
-	stepStart := uint64(3) * d.stepSize
-	stepEnd := uint64(4) * d.stepSize
-	cut := stepStart + 3
-	d.dirtyFiles.Set(&FilesItem{startTxNum: stepStart, endTxNum: cut})
-
-	kvPath, fromTxN, isV4Tail := d.domainRetireDestPaths(kv.Step(3))
-	require.True(t, isV4Tail, "v4 #1 present at step 3 — must switch to v4 #2 form")
-	require.Contains(t, kvPath, fmt.Sprintf(".%d-%d.kv", cut, stepEnd),
-		"v4 #2 .kv path must span [v4 #1.endTxN, stepEnd)")
-	require.Equal(t, cut, fromTxN,
-		"v4 tail fromTxN must equal v4 #1's endTxN — the raw start baked into the file name")
-}
-
-// TestDomainStepSourcesForCollate_V4TailSkipsV4Files pins the skip
-// semantic: when retire is writing v4 #2 (isV4Tail=true), pre-existing
-// v4 boundary files must NOT be added as sources — otherwise their
-// data would duplicate into v4 #2 (already covered by v4 #1). The
-// MDBX source is always included regardless.
-func TestDomainStepSourcesForCollate_V4TailSkipsV4Files(t *testing.T) {
-	t.Parallel()
-	db, d := testDbAndDomain(t, log.New())
-	defer db.Close()
-
-	// Seed a v4 #1 file on disk + register in dirtyFiles so
-	// v4FilesForStep returns it.
-	dirs := datadir2.New(t.TempDir())
-	d.dirs = dirs
-	dir.MustExist(dirs.SnapDomain, dirs.Tmp)
-	stepStart := uint64(3) * d.stepSize
-	cut := stepStart + 3
-	v4Path := d.kvNewFilePathV4(stepStart, cut)
-	writeTestKVFile(t, v4Path, dirs.Tmp, log.New())
-
-	dec, err := seg.NewDecompressor(v4Path)
-	require.NoError(t, err)
-	t.Cleanup(dec.Close)
-	item := newFilesItem(stepStart, cut)
-	item.decompressor = dec
-	d.dirtyFiles.Set(item)
-
-	tx, err := db.BeginRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-
-	// isV4Tail=false: v4 file MUST be included (legacy behaviour).
-	srcs, err := d.stepSourcesForCollate(tx, kv.Step(3), false)
-	require.NoError(t, err)
-	require.Len(t, srcs, 2, "MDBX + v4 = 2 sources when isV4Tail=false")
-	stepSources(srcs).Close()
-
-	// isV4Tail=true: v4 file MUST be skipped (writing to v4 #2).
-	srcs, err = d.stepSourcesForCollate(tx, kv.Step(3), true)
-	require.NoError(t, err)
-	require.Len(t, srcs, 1, "MDBX only = 1 source when isV4Tail=true; v4 stays on disk for background merge")
-	stepSources(srcs).Close()
 }
 
 func TestDomain_GetLatestValSize(t *testing.T) {
@@ -3943,11 +3833,11 @@ func TestDomain_GetLatestValSize(t *testing.T) {
 	}
 
 	t.Run("btree", func(t *testing.T) {
-		db, d, txs := filledDomain(t, log.New())
+		db, d, txs := filledDomain(t)
 		check(t, db, d, txs)
 	})
 	t.Run("hashmap", func(t *testing.T) {
-		db, d, txs := filledDomainWithHashMapAccessor(t, log.New())
+		db, d, txs := filledDomainWithHashMapAccessor(t)
 		check(t, db, d, txs)
 	})
 }
@@ -3956,19 +3846,16 @@ func TestDomain_GetLatestValSize(t *testing.T) {
 // switch: a writer taken from a disabled domain must drop everything instead of
 // quietly collecting and flushing into the DB tables.
 func TestDomainDisabledDiscardsWrites(t *testing.T) {
-	logger := log.New()
 	cfg := statecfg.Schema.AccountsDomain
 	cfg.Hist.IiCfg.Enabled = false
-	db, d := testDbAndDomainOfStep(t, cfg, 16, logger)
+	db, d := testDbAndDomainOfStep(t, cfg, 16)
 	ctx := t.Context()
 
-	tx, err := db.BeginRw(ctx)
-	require.NoError(t, err)
-	defer tx.Rollback()
+	tx := mdbxtest.BeginRw(t, db)
 
 	dc := d.beginForTests()
 	defer dc.Close()
-	w := dc.NewWriter()
+	w := dc.NewWriter(db)
 	defer w.Close()
 
 	require.NoError(t, w.PutWithPrev([]byte("key"), []byte("value"), 0, nil))
@@ -3981,11 +3868,637 @@ func TestDomainDisabledDiscardsWrites(t *testing.T) {
 	}
 }
 
+// TestDomain_HistoryCoverageStart pins that HistoryCoverageStart reports where
+// history coverage begins rather than where the first change happens to be
+// recorded: sparse history held only in the DB covers from txNum 0, while frozen
+// domain files without history files leave the DB covering only what follows them.
+func TestDomain_HistoryCoverageStart(t *testing.T) {
+	t.Parallel()
+
+	t.Run("sparse history in the DB", func(t *testing.T) {
+		t.Parallel()
+		db, d := testDbAndDomain(t)
+		ctx := t.Context()
+		tx := mdbxtest.BeginRw(t, db)
+		dc := d.beginForTests()
+		writer := dc.NewWriter(db)
+		require.NoError(t, writer.PutWithPrev([]byte("key"), []byte("value"), 5, nil))
+		require.NoError(t, writer.Flush(ctx, tx))
+		writer.Close()
+		dc.Close()
+
+		dc = d.beginForTests()
+		defer dc.Close()
+		require.Zero(t, dc.HistoryCoverageStart())
+	})
+
+	t.Run("domain files without history files", func(t *testing.T) {
+		t.Parallel()
+		db, d, _ := filledDomainFixedSize(t, 4, 64, 16)
+		tx := mdbxtest.BeginRw(t, db)
+		collateAndMerge(t, tx, d, 64)
+		for _, table := range []string{d.History.InvertedIndex.KeysTable, d.History.InvertedIndex.ValuesTable, d.History.ValuesTable} {
+			require.NoError(t, tx.ClearTable(table))
+		}
+
+		dc := d.beginForTests()
+		defer dc.Close()
+		dc.ht.files = nil
+		require.NotZero(t, dc.files.EndTxNum())
+		require.Equal(t, dc.files.EndTxNum(), dc.HistoryCoverageStart())
+	})
+
+	t.Run("index files starting after values files", func(t *testing.T) {
+		t.Parallel()
+		db, d, _ := filledDomainFixedSize(t, 4, 64, 16)
+		ctx := t.Context()
+		tx := mdbxtest.BeginRw(t, db)
+		for step := range kv.Step(2) {
+			require.NoError(t, d.collateBuildIntegrate(ctx, step, tx, background.NewProgressSet()))
+		}
+
+		dc := d.beginForTests()
+		defer dc.Close()
+		require.Len(t, dc.ht.iit.files, 2)
+		dc.ht.iit.files = dc.ht.iit.files[1:]
+		require.NotZero(t, dc.ht.iit.files[0].startTxNum)
+		require.Equal(t, dc.ht.iit.files[0].startTxNum, dc.HistoryCoverageStart())
+	})
+
+	t.Run("history values files without index files", func(t *testing.T) {
+		t.Parallel()
+		db, d, _ := filledDomainFixedSize(t, 4, 64, 16)
+		tx := mdbxtest.BeginRw(t, db)
+		collateAndMerge(t, tx, d, 64)
+		for _, table := range []string{d.History.InvertedIndex.KeysTable, d.History.InvertedIndex.ValuesTable, d.History.ValuesTable} {
+			require.NoError(t, tx.ClearTable(table))
+		}
+
+		dc := d.beginForTests()
+		defer dc.Close()
+		require.NotEmpty(t, dc.ht.files)
+		dc.ht.iit.files = nil
+		require.Equal(t, dc.files.EndTxNum(), dc.HistoryCoverageStart())
+	})
+}
+
+// residentBtIndexBytes sums the sizes of the open in-memory .bt indexes of d.
+func residentBtIndexBytes(d *Domain) int64 {
+	var resident int64
+	iter := d.dirtyFiles.Iter()
+	defer iter.Release()
+	for ok := iter.First(); ok; ok = iter.Next() {
+		if item := iter.Item(); item.bindex.InMem() {
+			resident += item.bindex.Size()
+		}
+	}
+	return resident
+}
+
+// visibleBtIndexes returns how many visible .bt indexes of d are in memory, the total, and their summed size.
+func visibleBtIndexes(t *testing.T, d *Domain) (inMem, total int, size int64) {
+	t.Helper()
+	dc := d.beginForTests()
+	defer dc.Close()
+	require.NotEmpty(t, dc.files)
+	for _, f := range dc.files {
+		if f.src.bindex.InMem() {
+			inMem++
+		}
+		size += f.src.bindex.Size()
+	}
+	return inMem, len(dc.files), size
+}
+
+func collateAndMergeDomain(t *testing.T, db kv.RwDB, d *Domain, txs uint64) {
+	t.Helper()
+	require.NoError(t, db.UpdateNosync(t.Context(), func(tx kv.RwTx) error {
+		collateAndMerge(t, tx, d, txs)
+		return nil
+	}))
+}
+
+func residentBudgetBytes(b *btInMemBudget) (resident, retiring int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.resident, b.retiring
+}
+
+func TestBtInMemBudget(t *testing.T) {
+	require.Zero(t, newBtInMemBudget(20<<30-1).limit)
+	require.EqualValues(t, int64(32<<30)/btInMemMaxShare, newBtInMemBudget(32<<30).limit)
+	require.False(t, (&btInMemBudget{}).reserve(1), "a zero limit admits nothing")
+
+	b := &btInMemBudget{limit: 100}
+	a, c := &btindex.BtIndex{}, &btindex.BtIndex{}
+	require.True(t, b.reserve(50))
+	b.admit(a, 50)
+	require.True(t, b.reserve(50))
+	b.admit(c, 50)
+	require.False(t, b.reserve(45), "the limit is reached")
+
+	b.setRetiring([]*btindex.BtIndex{a, c}, true)
+	require.True(t, b.reserve(45), "indexes a merge replaces do not count")
+	require.True(t, b.reserve(45), "nor for the next domain's merge")
+	resident, retiring := residentBudgetBytes(b)
+	require.EqualValues(t, 190, resident)
+	require.EqualValues(t, 100, retiring)
+
+	a.Close()
+	resident, retiring = residentBudgetBytes(b)
+	require.EqualValues(t, 140, resident, "closing a replaced index frees its bytes")
+	require.EqualValues(t, 50, retiring)
+
+	b.setRetiring([]*btindex.BtIndex{c}, false)
+	_, retiring = residentBudgetBytes(b)
+	require.Zero(t, retiring, "a failed merge gives its inputs back")
+	b.release(nil, 90)
+	c.Close()
+	resident, _ = residentBudgetBytes(b)
+	require.Zero(t, resident)
+}
+
+// Replaced indexes that a reader keeps open across several merges still count against twice the limit.
+func TestBtInMemBudgetCeiling(t *testing.T) {
+	b := &btInMemBudget{limit: 100}
+	first, second := &btindex.BtIndex{}, &btindex.BtIndex{}
+	require.True(t, b.reserve(100))
+	b.admit(first, 100)
+	b.setRetiring([]*btindex.BtIndex{first}, true)
+	require.True(t, b.reserve(90), "the first merge output fits")
+	b.admit(second, 90)
+	b.setRetiring([]*btindex.BtIndex{second}, true)
+	require.False(t, b.reserve(20), "190 bytes are still open, so 20 more would exceed twice the limit")
+	require.True(t, b.reserve(10))
+}
+
+func TestDomain_BtIndexInMem(t *testing.T) {
+	if testing.Short() {
+		t.Skip()
+	}
+
+	t.Parallel()
+
+	db, d, txs := filledDomain(t)
+	d.btForceInMem, d.btForceMmap = nil, nil
+	d.btBudget = &btInMemBudget{limit: 1 << 40}
+
+	collateAndMergeDomain(t, db, d, txs)
+	inMem, total, _ := visibleBtIndexes(t, d)
+	require.Equal(t, total, inMem)
+	resident, _ := residentBudgetBytes(d.btBudget)
+	require.Equal(t, residentBtIndexBytes(d), resident, "the budget counts exactly the open in-memory indexes")
+	checkHistory(t, db, d, txs)
+
+	d.Close()
+	resident, retiring := residentBudgetBytes(d.btBudget)
+	require.Zero(t, resident)
+	require.Zero(t, retiring)
+	scanDirsRes, err := scanDirs(d.dirs)
+	require.NoError(t, err)
+	_, err = d.openFolder(t.Context(), scanDirsRes)
+	require.NoError(t, err)
+	inMem, total, _ = visibleBtIndexes(t, d)
+	require.Equal(t, total, inMem)
+	resident, _ = residentBudgetBytes(d.btBudget)
+	require.Equal(t, residentBtIndexBytes(d), resident)
+	checkHistory(t, db, d, txs)
+}
+
+// buildBtIndexSteps builds and integrates the step files of d without merging them.
+func buildBtIndexSteps(t *testing.T, db kv.RwDB, d *Domain, txs uint64) {
+	t.Helper()
+	require.NoError(t, db.UpdateNosync(t.Context(), func(tx kv.RwTx) error {
+		for step := kv.Step(0); step < kv.Step(txs/d.stepSize)-1; step++ {
+			require.NoError(t, d.collateBuildIntegrate(t.Context(), step, tx, background.NewProgressSet()))
+		}
+		return nil
+	}))
+}
+
+// mergeBtIndexOnce runs the first merge of d and integrates its result without closing the inputs, as an
+// aggregator merge does until every domain is merged.
+func mergeBtIndexOnce(t *testing.T, d *Domain) (merged *FilesItem, inputsSize int64) {
+	t.Helper()
+	dc := d.beginForTests()
+	defer dc.Close()
+	maxSpan := d.stepSize * config3.DefaultStepsInFrozenFile
+	r := dc.findMergeRange(dc.files.EndTxNum(), maxSpan, maxSpan)
+	require.True(t, r.any())
+	valuesOuts, indexOuts, historyOuts := dc.staticFilesInRange(r)
+	for _, item := range valuesOuts {
+		require.True(t, item.bindex.InMem())
+		inputsSize += item.bindex.Size()
+	}
+	valuesIn, indexIn, historyIn, err := dc.mergeFiles(t.Context(), valuesOuts, indexOuts, historyOuts, r, nil, true, background.NewProgressSet())
+	require.NoError(t, err)
+	d.integrateMergedDirtyFiles(valuesIn, indexIn, historyIn)
+	return valuesIn, inputsSize
+}
+
+// The in-memory indexes a merge replaces stay open while the merged index opens, also across the domains of one
+// aggregator merge. With the limit at the minimum that counts every merge's inputs as replaced, both merged indexes
+// fit in memory; crediting each merge only with its own inputs would leave the second one memory-mapped.
+func TestDomain_BtIndexInMemMergeReusesInputsBudget(t *testing.T) {
+	if testing.Short() {
+		t.Skip()
+	}
+
+	t.Parallel()
+
+	buildPair := func(budget *btInMemBudget) []*Domain {
+		var domains []*Domain
+		for range 2 {
+			db, d, txs := filledDomain(t)
+			d.btForceInMem, d.btForceMmap, d.btBudget = nil, nil, budget
+			buildBtIndexSteps(t, db, d, txs)
+			domains = append(domains, d)
+		}
+		return domains
+	}
+
+	// Dry run on the same data: resident bytes after the builds, and the input and merged sizes of each merge.
+	probe := &btInMemBudget{limit: 1 << 40}
+	domains := buildPair(probe)
+	builtSize, _ := residentBudgetBytes(probe)
+	var inputs, merged [2]int64
+	for i, d := range domains {
+		m, in := mergeBtIndexOnce(t, d)
+		inputs[i], merged[i] = in, m.bindex.Size()
+	}
+
+	budget := &btInMemBudget{limit: 1 << 40}
+	domains = buildPair(budget)
+	resident, _ := residentBudgetBytes(budget)
+	require.Equal(t, builtSize, resident, "same data, same files")
+	budget.limit = max(builtSize-inputs[0]+merged[0], builtSize-inputs[0]-inputs[1]+merged[0]+merged[1])
+	for i, d := range domains {
+		m, _ := mergeBtIndexOnce(t, d)
+		require.Truef(t, m.bindex.InMem(), "domain %d: the merged index fits once the replaced indexes are not counted", i)
+	}
+}
+
+// When another domain's merge fails, the aggregator closes this domain's merged index without integrating it; the
+// inputs it would have replaced stay open and must count against the budget again.
+func TestDomain_BtIndexInMemFailedMergeGivesInputsBack(t *testing.T) {
+	if testing.Short() {
+		t.Skip()
+	}
+
+	t.Parallel()
+
+	db, d, txs := filledDomain(t)
+	d.btForceInMem, d.btForceMmap, d.btBudget = nil, nil, &btInMemBudget{limit: 1 << 40}
+	buildBtIndexSteps(t, db, d, txs)
+	builtResident, _ := residentBudgetBytes(d.btBudget)
+
+	dc := d.beginForTests()
+	maxSpan := d.stepSize * config3.DefaultStepsInFrozenFile
+	r := dc.findMergeRange(dc.files.EndTxNum(), maxSpan, maxSpan)
+	require.True(t, r.any())
+	valuesOuts, indexOuts, historyOuts := dc.staticFilesInRange(r)
+	valuesIn, indexIn, historyIn, err := dc.mergeFiles(t.Context(), valuesOuts, indexOuts, historyOuts, r, nil, true, background.NewProgressSet())
+	dc.Close()
+	require.NoError(t, err)
+	_, retiring := residentBudgetBytes(d.btBudget)
+	require.Positive(t, retiring)
+
+	valuesIn.closeFiles()
+	indexIn.closeFiles()
+	historyIn.closeFiles()
+	resident, retiring := residentBudgetBytes(d.btBudget)
+	require.Zero(t, retiring, "the inputs count again")
+	require.Equal(t, builtResident, resident)
+}
+
+func TestDomain_BtIndexOverrides(t *testing.T) {
+	if testing.Short() {
+		t.Skip()
+	}
+
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name               string
+		forceInMem, mmap   []string
+		budget             *btInMemBudget
+		wantInMem, wantAll bool
+	}{
+		{name: "no budget", wantInMem: false},
+		{name: "DOMAIN_BT_MEM without budget", forceInMem: []string{"accounts"}, wantInMem: true},
+		{name: "DOMAIN_BT_MMAP over budget", mmap: []string{"accounts"}, budget: &btInMemBudget{limit: 1 << 40}, wantInMem: false},
+		{name: "DOMAIN_BT_MMAP over DOMAIN_BT_MEM", forceInMem: []string{"accounts"}, mmap: []string{"accounts"}, wantInMem: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, d, txs := filledDomain(t)
+			d.btForceInMem, d.btForceMmap, d.btBudget = tc.forceInMem, tc.mmap, tc.budget
+			collateAndMergeDomain(t, db, d, txs)
+			inMem, total, _ := visibleBtIndexes(t, d)
+			if tc.wantInMem {
+				require.Equal(t, total, inMem)
+			} else {
+				require.Zero(t, inMem)
+			}
+		})
+	}
+}
+
+func TestDefaultExistenceFilterModeOffloadsBelow20GiB(t *testing.T) {
+	for _, tc := range []struct {
+		mode  statecfg.ExistenceFilterMode
+		total uint64
+		want  statecfg.ExistenceFilterMode
+	}{
+		{statecfg.ExistenceFilterInMem, 16 << 30, statecfg.ExistenceFilterRandom},
+		{statecfg.ExistenceFilterInMem, 20<<30 - 1, statecfg.ExistenceFilterRandom},
+		{statecfg.ExistenceFilterInMem, 20 << 30, statecfg.ExistenceFilterInMem},
+		{statecfg.ExistenceFilterInMem, 64 << 30, statecfg.ExistenceFilterInMem},
+		{statecfg.ExistenceFilterInMem, 0, statecfg.ExistenceFilterInMem},
+		{statecfg.ExistenceFilterNormal, 16 << 30, statecfg.ExistenceFilterNormal},
+		{statecfg.ExistenceFilterWillNeed, 16 << 30, statecfg.ExistenceFilterWillNeed},
+	} {
+		require.Equal(t, tc.want, defaultExistenceFilterMode(tc.mode, tc.total), "mode %d total %d", tc.mode, tc.total)
+	}
+}
+
+var (
+	equalHashSalt = uint32(0x34e93639)
+	equalHashKeyA = common.FromHex("0x1111111111111111111111111111111111111111" + "0000000000000000000000000000000000000000000000000000000000000001")
+	equalHashKeyB = common.FromHex("0x1111111111111111111111111111111111111111" + "a5a5a5a5a5a5a5a5a5a5a5a5f61ef864ba9c0d52e0955981d75680a900000001")
+)
+
+// storageDomainTxWithFileKey returns a read tx over a storage domain whose only file holds k=v at txNum 1.
+func storageDomainTxWithFileKey(tb testing.TB, salt uint32, k, v []byte) *DomainRoTx {
+	tb.Helper()
+	db, d := testDbAndDomainOfStep(tb, statecfg.Schema.StorageDomain, 16)
+	d.salt.Store(&salt)
+	tx, err := db.BeginRw(tb.Context())
+	require.NoError(tb, err)
+	defer tx.Rollback()
+	domainTx := d.beginForTests()
+	writer := domainTx.NewWriter(db)
+	require.NoError(tb, writer.PutWithPrev(k, v, 1, nil))
+	require.NoError(tb, writer.Flush(tb.Context(), tx))
+	writer.Close()
+	domainTx.Close()
+	require.NoError(tb, d.collateBuildIntegrate(tb.Context(), 0, tx, background.NewProgressSet()))
+	domainTx = d.beginForTests()
+	tb.Cleanup(domainTx.Close)
+	return domainTx
+}
+
+func TestDomainFileCacheDistinctKeysWithEqualHashDoNotAlias(t *testing.T) {
+	t.Parallel()
+
+	keyA, keyB, valA := equalHashKeyA, equalHashKeyB, common.FromHex("0xdeadbeef")
+	hiA, loA := murmur3.Sum128WithSeed(keyA, equalHashSalt)
+	hiB, loB := murmur3.Sum128WithSeed(keyB, equalHashSalt)
+	require.Equal(t, [2]uint64{hiA, loA}, [2]uint64{hiB, loB})
+
+	newDomainTx := func(t *testing.T) *DomainRoTx { return storageDomainTxWithFileKey(t, equalHashSalt, keyA, valA) }
+	requireLatest := func(t *testing.T, dt *DomainRoTx, k, want []byte, wantFound bool) {
+		t.Helper()
+		v, found, _, _, err := dt.getLatestFromFiles(k, nil, kv.NoStepBound)
+		require.NoError(t, err)
+		require.Equal(t, wantFound, found)
+		require.Equal(t, want, v)
+	}
+
+	t.Run("A then B", func(t *testing.T) {
+		dt := newDomainTx(t)
+		requireLatest(t, dt, keyA, valA, true)
+		requireLatest(t, dt, keyB, nil, false)
+	})
+	t.Run("B then A", func(t *testing.T) {
+		dt := newDomainTx(t)
+		requireLatest(t, dt, keyB, nil, false)
+		requireLatest(t, dt, keyA, valA, true)
+	})
+	t.Run("value size", func(t *testing.T) {
+		dt := newDomainTx(t)
+		requireLatest(t, dt, keyA, valA, true)
+		size, found, err := dt.getLatestFromFilesValSize(keyB, 0)
+		require.NoError(t, err)
+		require.False(t, found)
+		require.Zero(t, size)
+	})
+	t.Run("history seek", func(t *testing.T) {
+		dt := newDomainTx(t)
+		found, res, err := dt.ht.iit.seekInFiles(keyA, 0)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, uint64(1), res.txNum)
+		found, _, err = dt.ht.iit.seekInFiles(keyB, 0)
+		require.NoError(t, err)
+		require.False(t, found)
+	})
+	t.Run("history seek, miss first", func(t *testing.T) {
+		dt := newDomainTx(t)
+		found, _, err := dt.ht.iit.seekInFiles(keyB, 0)
+		require.NoError(t, err)
+		require.False(t, found)
+		found, res, err := dt.ht.iit.seekInFiles(keyA, 0)
+		require.NoError(t, err)
+		require.True(t, found, "a cached miss of an equal-hash key must not hide a present key")
+		require.Equal(t, uint64(1), res.txNum)
+	})
+}
+
+func TestDomain_MayContainInFilesUsesExistenceFilters(t *testing.T) {
+	prev := domainExistenceForceInMem
+	domainExistenceForceInMem = []string{kv.AccountsDomain.String()}
+	t.Cleanup(func() { domainExistenceForceInMem = prev })
+	db, d := testDbAndDomain(t)
+	tx := mdbxtest.BeginRw(t, db)
+	domainTx := d.beginForTests()
+	writer := domainTx.NewWriter(db)
+	for i := range 1000 {
+		require.NoError(t, writer.PutWithPrev(fmt.Appendf(nil, "present-%d", i), []byte("v"), 5, nil))
+	}
+	require.NoError(t, writer.Flush(t.Context(), tx))
+	writer.Close()
+	domainTx.Close()
+	require.NoError(t, d.collateBuildIntegrate(t.Context(), 0, tx, background.NewProgressSet()))
+
+	domainTx = d.beginForTests()
+	defer domainTx.Close()
+	require.NotEmpty(t, domainTx.files)
+	for _, f := range domainTx.files {
+		require.True(t, f.src.existence.InMem(), "a freshly built filter follows the domain's filter mode")
+	}
+	for i := range 1000 {
+		require.True(t, domainTx.mayContainInFiles(fmt.Appendf(nil, "present-%d", i)))
+	}
+	absent := 0
+	for i := range 1000 {
+		if !domainTx.mayContainInFiles(fmt.Appendf(nil, "absent-%d", i)) {
+			absent++
+		}
+	}
+	require.Greater(t, absent, 950, "the existence filter drops absent keys apart from its false positives")
+}
+
+func TestDomain_MayContainInFilesWithoutFiles(t *testing.T) {
+	t.Parallel()
+	_, d := testDbAndDomain(t)
+	domainTx := d.beginForTests()
+	defer domainTx.Close()
+	require.False(t, domainTx.mayContainInFiles([]byte("k")))
+}
+
+// A mapped existence filter would read its pages one at a time, so its keys stay for the probed lookup.
+func TestDomain_MayContainInFilesKeepsKeysOfMappedFilters(t *testing.T) {
+	prev := domainExistenceForceRandom
+	domainExistenceForceRandom = []string{kv.AccountsDomain.String()}
+	t.Cleanup(func() { domainExistenceForceRandom = prev })
+	db, d := testDbAndDomain(t)
+	tx := mdbxtest.BeginRw(t, db)
+	domainTx := d.beginForTests()
+	writer := domainTx.NewWriter(db)
+	for i := range 100 {
+		require.NoError(t, writer.PutWithPrev(fmt.Appendf(nil, "present-%d", i), []byte("v"), 5, nil))
+	}
+	require.NoError(t, writer.Flush(t.Context(), tx))
+	writer.Close()
+	domainTx.Close()
+	require.NoError(t, d.collateBuildIntegrate(t.Context(), 0, tx, background.NewProgressSet()))
+
+	domainTx = d.beginForTests()
+	defer domainTx.Close()
+	require.NotEmpty(t, domainTx.files)
+	for _, f := range domainTx.files {
+		require.False(t, f.src.existence.InMem(), "a mapped filter mode keeps the filter mapped")
+	}
+	for i := range 100 {
+		require.True(t, domainTx.mayContainInFiles(fmt.Appendf(nil, "absent-%d", i)))
+	}
+}
+
+func TestDomainCloseFilesAfterStep(t *testing.T) {
+	t.Parallel()
+	d := emptyTestDomain(t, 1)
+	d.scanDirtyFiles([]string{"v1.0-accounts.0-2.kv", "v1.0-accounts.2-4.kv"})
+	d.History.scanDirtyFiles([]string{"v1.0-accounts.0-2.v", "v1.0-accounts.2-4.v"})
+	d.History.InvertedIndex.scanDirtyFiles([]string{"v1.0-accounts.0-2.ef", "v1.0-accounts.2-4.ef"})
+	all := []*DirtyFiles{d.dirtyFiles, d.History.dirtyFiles, d.History.InvertedIndex.dirtyFiles}
+
+	d.closeFilesAfterStep(3)
+	for _, df := range all {
+		require.Equal(t, []string{"0-2", "2-4"}, stepRanges(t, df.Items(), d.stepSize))
+	}
+	d.closeFilesAfterStep(2)
+	for _, df := range all {
+		require.Equal(t, []string{"0-2"}, stepRanges(t, df.Items(), d.stepSize))
+	}
+}
+
+// beginForTests recomputes visible files from dirtyFiles directly instead of
+// using Aggregator's published snapshot. Unsafe to mix with an Aggregator,
+// because it can observe an unsynchronized/torn view of dirtyFiles across
+// entities. Production code goes through Aggregator.BeginFilesRo.
+func (d *Domain) beginForTests() *DomainRoTx {
+	dv, hv, iv := d.calcVisibleFiles(d.dirtyFilesEndTxNumMinimax())
+	dt := &DomainRoTx{}
+	d.initFilesRo(dt, &HistoryRoTx{}, &InvertedIndexRoTx{}, dv, hv, iv)
+	return dt
+}
+
+func (dt *DomainRoTx) canBuild(dbtx kv.Tx) bool { //nolint
+	maxStepInFiles := kv.Step(dt.files.EndTxNum() / dt.stepSize)
+	return maxStepInFiles < dt.d.maxStepInDB(dbtx)
+}
+
+func beginRo(t testing.TB, db kv.RoDB) kv.Tx {
+	t.Helper()
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(tx.Rollback)
+	return tx
+}
+
+// TestDomainRetireDestPaths_StandardAlignedWhenNoV4One pins the
+// baseline: without a v4 #1 for the step, retire's dest path must be
+// the standard step-aligned form.
+func TestDomainRetireDestPaths_StandardAlignedWhenNoV4One(t *testing.T) {
+	t.Parallel()
+	_, d := testDbAndDomain(t)
+
+	kvPath, fromTxN, isV4Tail := d.domainRetireDestPaths(kv.Step(3))
+	require.False(t, isV4Tail, "no v4 #1 present — must use step-aligned path")
+	require.Contains(t, kvPath, ".3-4.kv", "step-aligned .kv path shape")
+	require.Equal(t, uint64(3)*d.stepSize, fromTxN,
+		"step-aligned fromTxN must equal step*stepSize")
+}
+
+// TestDomainRetireDestPaths_ChoosesV4TailWhenV4OneExists pins the
+// core wiring on the Domain side: when a v4 #1 for step S exists in
+// dirtyFiles, retire's dest path must be the v4 #2 tail form.
+func TestDomainRetireDestPaths_ChoosesV4TailWhenV4OneExists(t *testing.T) {
+	t.Parallel()
+	_, d := testDbAndDomain(t)
+
+	stepStart := uint64(3) * d.stepSize
+	stepEnd := uint64(4) * d.stepSize
+	cut := stepStart + 3
+	d.dirtyFiles.Set(&FilesItem{startTxNum: stepStart, endTxNum: cut})
+
+	kvPath, fromTxN, isV4Tail := d.domainRetireDestPaths(kv.Step(3))
+	require.True(t, isV4Tail, "v4 #1 present at step 3 — must switch to v4 #2 form")
+	require.Contains(t, kvPath, fmt.Sprintf(".%d-%d.kv", cut, stepEnd),
+		"v4 #2 .kv path must span [v4 #1.endTxN, stepEnd)")
+	require.Equal(t, cut, fromTxN,
+		"v4 tail fromTxN must equal v4 #1's endTxN — the raw start baked into the file name")
+}
+
+// TestDomainStepSourcesForCollate_V4TailSkipsV4Files pins the skip
+// semantic: when retire is writing v4 #2 (isV4Tail=true), pre-existing
+// v4 boundary files must NOT be added as sources — otherwise their
+// data would duplicate into v4 #2 (already covered by v4 #1). The
+// MDBX source is always included regardless.
+func TestDomainStepSourcesForCollate_V4TailSkipsV4Files(t *testing.T) {
+	t.Parallel()
+	db, d := testDbAndDomain(t)
+	defer db.Close()
+
+	// Seed a v4 #1 file on disk + register in dirtyFiles so
+	// v4FilesForStep returns it.
+	dirs := datadir2.New(t.TempDir())
+	d.dirs = dirs
+	dir.MustExist(dirs.SnapDomain, dirs.Tmp)
+	stepStart := uint64(3) * d.stepSize
+	cut := stepStart + 3
+	v4Path := d.kvNewFilePathV4(stepStart, cut)
+	writeTestKVFile(t, v4Path, dirs.Tmp, log.New())
+
+	dec, err := seg.NewDecompressor(v4Path)
+	require.NoError(t, err)
+	t.Cleanup(dec.Close)
+	item := newFilesItem(stepStart, cut)
+	item.decompressor = dec
+	d.dirtyFiles.Set(item)
+
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	// isV4Tail=false: v4 file MUST be included (legacy behaviour).
+	srcs, err := d.stepSourcesForCollate(tx, kv.Step(3), false)
+	require.NoError(t, err)
+	require.Len(t, srcs, 2, "MDBX + v4 = 2 sources when isV4Tail=false")
+	stepSources(srcs).Close()
+
+	// isV4Tail=true: v4 file MUST be skipped (writing to v4 #2).
+	srcs, err = d.stepSourcesForCollate(tx, kv.Step(3), true)
+	require.NoError(t, err)
+	require.Len(t, srcs, 1, "MDBX only = 1 source when isV4Tail=true; v4 stays on disk for background merge")
+	stepSources(srcs).Close()
+}
+
 // TestDomainRetireDestPaths_TailStartsAtV4CoverageFrontier is the .kv
 // side of TestHistoryRetireDestPaths_TailStartsAtV4CoverageFrontier.
 func TestDomainRetireDestPaths_TailStartsAtV4CoverageFrontier(t *testing.T) {
 	t.Parallel()
-	_, d := testDbAndDomain(t, log.New())
+	_, d := testDbAndDomain(t)
 
 	stepStart := uint64(3) * d.stepSize
 	stepEnd := uint64(4) * d.stepSize
@@ -4012,7 +4525,7 @@ func TestDomain_AccessorNotMatchingItsDataIsRebuilt(t *testing.T) {
 	}
 	t.Parallel()
 
-	db, d, txs := filledDomainWithHashMapAccessor(t, log.New())
+	db, d, txs := filledDomainWithHashMapAccessor(t)
 	err := db.UpdateNosync(t.Context(), func(tx kv.RwTx) error {
 		collateAndMerge(t, tx, d, txs)
 		return nil

@@ -57,7 +57,6 @@ func rotatingRoot(t *testing.T, at time.Time) (ResolvedRoot, []byte, []byte) {
 // An accept-set names identities, so a key that is the identity today
 // is accepted without the operator touching their configuration.
 func TestRootNaming_FollowsARotation(t *testing.T) {
-	rotatedAt := time.Unix(1700001000, 0).UTC()
 	root, _, after := rotatingRoot(t, rotatedAt)
 
 	_, ok := RootNaming([]ResolvedRoot{root}, after, rotatedAt.Add(time.Hour))
@@ -66,7 +65,6 @@ func TestRootNaming_FollowsARotation(t *testing.T) {
 
 // A key that signed while it held authority goes on having signed.
 func TestRootNaming_DoesNotVoidWhatTheOldKeySigned(t *testing.T) {
-	rotatedAt := time.Unix(1700001000, 0).UTC()
 	root, before, after := rotatingRoot(t, rotatedAt)
 
 	_, ok := RootNaming([]ResolvedRoot{root}, before, rotatedAt.Add(-time.Minute))

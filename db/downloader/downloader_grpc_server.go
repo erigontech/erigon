@@ -32,9 +32,7 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 )
 
-var (
-	_ downloaderproto.DownloaderServer = &GrpcServer{}
-)
+var _ downloaderproto.DownloaderServer = &GrpcServer{}
 
 func NewGrpcServer(d *Downloader) (*GrpcServer, error) {
 	svr := &GrpcServer{
@@ -57,14 +55,21 @@ type GrpcServer struct {
 
 func (s *GrpcServer) checkNamesAndLogCall(names []string, callName string) error {
 	for _, name := range names {
-		if name == "" {
-			return errors.New("field 'path' is required")
-		}
-		if filepath.IsAbs(name) {
-			return fmt.Errorf("assert: Downloader.GrpcServer called with absolute path %q, please use filepath.Rel(dirs.Snap, filePath) before RPC", name)
+		if err := checkName(name); err != nil {
+			return err
 		}
 	}
 	s.d.log(log.LvlDebug, fmt.Sprintf("Downloader.%s", callName), "files", names)
+	return nil
+}
+
+func checkName(name string) error {
+	if name == "" {
+		return errors.New("field 'path' is required")
+	}
+	if !filepath.IsLocal(filepath.FromSlash(name)) {
+		return fmt.Errorf("non-local path %q passed to Downloader.GrpcServer, use a path relative to dirs.Snap", name)
+	}
 	return nil
 }
 
@@ -97,11 +102,14 @@ func (s *GrpcServer) Download(ctx context.Context, request *downloaderproto.Down
 // Downloader will be able: seed new files (already existing on FS).
 func (s *GrpcServer) Seed(ctx context.Context, request *downloaderproto.SeedRequest) (_ *emptypb.Empty, err error) {
 	names := request.Paths
-	err = s.checkNamesAndLogCall(names, "Seed")
-	if err != nil {
-		return
-	}
+	s.d.log(log.LvlDebug, "Downloader.Seed", "files", names)
 	for _, name := range names {
+		// Checked per name rather than for the batch: callers pass a list a disk
+		// scan produced, and one bad name must not cost the rest of it.
+		if nameErr := checkName(name); nameErr != nil {
+			err = errors.Join(err, nameErr)
+			continue
+		}
 		addErr := s.d.AddNewSeedableFile(ctx, name)
 		switch {
 		case addErr == nil:
@@ -119,6 +127,9 @@ func (s *GrpcServer) Seed(ctx context.Context, request *downloaderproto.SeedRequ
 // Delete - stop seeding, remove file, remove .torrent
 func (s *GrpcServer) Delete(ctx context.Context, request *downloaderproto.DeleteRequest) (_ *emptypb.Empty, err error) {
 	err = s.checkNamesAndLogCall(request.Paths, "Delete")
+	if err != nil {
+		return
+	}
 	for _, name := range request.Paths {
 		err = errors.Join(err, s.d.Delete(name))
 	}

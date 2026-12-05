@@ -13,7 +13,11 @@ import (
 
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datastruct/btindex"
+	"github.com/erigontech/erigon/db/datastruct/existence"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/mvcc"
+	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
@@ -96,13 +100,13 @@ func TestFileItemWithMissedAccessor(t *testing.T) {
 
 	// create accesssor files for f1, f2
 	for _, fname := range accessorFor(f1) {
-		require.NoError(t, os.WriteFile(fname, []byte("test"), 0644))
+		require.NoError(t, os.WriteFile(fname, []byte("test"), 0o644))
 		f := fname
 		t.Cleanup(func() { _ = dir.RemoveFile(f) })
 	}
 
 	for _, fname := range accessorFor(f2) {
-		require.NoError(t, os.WriteFile(fname, []byte("test"), 0644))
+		require.NoError(t, os.WriteFile(fname, []byte("test"), 0o644))
 		f := fname
 		t.Cleanup(func() { _ = dir.RemoveFile(f) })
 	}
@@ -136,7 +140,7 @@ func TestOpenDirtyFileHelpersLogInvalidMask(t *testing.T) {
 		{
 			name: "accessor",
 			open: func(t *testing.T, logger log.Logger) {
-				openDirtyAccessor(mask, dirEntries, t.TempDir(), version.Versions{}, func(string) error { return nil }, "test", logger)
+				openDirtyAccessor(mask, dirEntries, t.TempDir(), version.Versions{}, func(string, version.Version) error { return nil }, "test", logger)
 			},
 		},
 	}
@@ -169,7 +173,7 @@ func TestOpenDirtyAccessorLogsOpenErrorAtDebug(t *testing.T) {
 	fileName := "v1.0-accounts.0-1.kvi"
 	versions := version.Versions{Current: version.V1_0, MinSupported: version.V1_0}
 
-	openDirtyAccessor("*-accounts.0-1.kvi", []string{fileName}, t.TempDir(), versions, func(string) error {
+	openDirtyAccessor("*-accounts.0-1.kvi", []string{fileName}, t.TempDir(), versions, func(string, version.Version) error {
 		return errors.New("open failed")
 	}, "test", logger)
 
@@ -178,8 +182,8 @@ func TestOpenDirtyAccessorLogsOpenErrorAtDebug(t *testing.T) {
 }
 
 func newBufferedTestLogger() (log.Logger, *bytes.Buffer) {
-	output := new(bytes.Buffer)
 	logger := log.New()
+	output := new(bytes.Buffer)
 	logger.SetHandler(log.StreamHandler(output, log.LogfmtFormat()))
 	return logger, output
 }
@@ -187,9 +191,9 @@ func newBufferedTestLogger() (log.Logger, *bytes.Buffer) {
 // openDirtyFiles must accept a mixed-version file set (v1.0/v2.0/v2.1) without tripping the
 // MustSupport version-acceptance check, opening one dirty item per range from disk.
 func TestOpenDirtyFilesAcceptsMixedVersions(t *testing.T) {
-	t.Parallel()
 	logger := log.New()
-	_, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16, logger)
+	t.Parallel()
+	_, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
 	// Bump this (accounts) domain's read ceiling to v2.1 so the mixed-version fixtures open without
 	// tripping MustSupport; unrelated to commitment-domain versioning.
 	d.FileVersion.DataKV = version.Versions{Current: version.V2_1, MinSupported: version.V1_0}
@@ -228,14 +232,14 @@ func TestOpenDirtyFilesAcceptsMixedVersions(t *testing.T) {
 // Two same-range commitment files of different versions collapse to one dirty item
 // resolved to the highest version (v2.1); the lower v2.0 twin is left on disk, never opened.
 func TestOpenDirtyFilesSameRangePrefersNewestVersion(t *testing.T) {
-	t.Parallel()
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	for _, order := range [][]string{
 		{"v2.0-commitment.0-2.kv", "v2.1-commitment.0-2.kv"},
 		{"v2.1-commitment.0-2.kv", "v2.0-commitment.0-2.kv"},
 	} {
 		t.Run(strings.Join(order, ","), func(t *testing.T) {
 			logger := log.New()
-			_, d := testDbAndDomainOfStep(t, statecfg.Schema.CommitmentDomain, 16, logger)
+			_, d := testDbAndDomainOfStep(t, statecfg.Schema.CommitmentDomain, 16)
 			tmp := t.TempDir()
 			for _, name := range order {
 				writeTestKVFile(t, filepath.Join(d.dirs.SnapDomain, name), tmp, logger)
@@ -262,9 +266,9 @@ func TestOpenDirtyFilesSameRangePrefersNewestVersion(t *testing.T) {
 // the current behaviour so the v4 dispatch below is a strict addition
 // rather than a replacement.
 func TestFilterDirtyFiles_LegacyStepIndexedNaming(t *testing.T) {
+	logger := log.New()
 	t.Parallel()
 	stepSize := uint64(1000)
-	logger := log.New()
 	names := []string{
 		"v1.0-accounts.0-256.kv",
 		"v2.0-accounts.256-288.kv",
@@ -289,9 +293,9 @@ func TestFilterDirtyFiles_LegacyStepIndexedNaming(t *testing.T) {
 // gate for mode-C v4-emit — without it every v4 file on disk gets
 // silently mis-registered.
 func TestFilterDirtyFiles_V4RawTxnumNaming(t *testing.T) {
+	logger := log.New()
 	t.Parallel()
 	stepSize := uint64(1000)
-	logger := log.New()
 	names := []string{
 		"v4.0-accounts.256000-289250.kv", // covers [256000, 289250) — mid-step end
 		"v4.0-accounts.0-1000.kv",        // covers [0, 1000) — one full step
@@ -310,9 +314,9 @@ func TestFilterDirtyFiles_V4RawTxnumNaming(t *testing.T) {
 // on-disk state during mode-C's v4 window) scans each with the correct
 // convention.
 func TestFilterDirtyFiles_MixedVersionsInSameScan(t *testing.T) {
+	logger := log.New()
 	t.Parallel()
 	stepSize := uint64(1000)
-	logger := log.New()
 	names := []string{
 		"v2.0-accounts.256-288.kv",       // legacy: step indices → [256_000, 288_000)
 		"v4.0-accounts.288000-289250.kv", // v4: raw txnums → [288_000, 289_250)
@@ -348,9 +352,9 @@ func TestLastFullyCoveredStep(t *testing.T) {
 // TestFilterDirtyFiles_LowMajorParsesAsLegacy pins that any major
 // version below TxNumNamingPivot's takes the step-multiplied branch.
 func TestFilterDirtyFiles_LowMajorParsesAsLegacy(t *testing.T) {
+	logger := log.New()
 	t.Parallel()
 	stepSize := uint64(1000)
-	logger := log.New()
 	got := filterDirtyFiles([]string{"v0.0-accounts.5-6.kv"}, stepSize, "accounts", "kv", logger)
 	require.Len(t, got, 1)
 	require.Equal(t, uint64(5_000), got[0].startTxNum)
@@ -501,6 +505,171 @@ func writeTestKVFile(t *testing.T, path, tmp string, logger log.Logger) {
 	require.NoError(t, comp.Compress())
 }
 
+func TestDirtyFilesReplaceSameItem(t *testing.T) {
+	t.Parallel()
+	files := newDirtyFiles()
+	item := newFilesItem(0, 16)
+	require.Empty(t, files.replace(item))
+	require.Empty(t, files.replace(item), "the current item must not be retired")
+	current, ok := files.Get(item)
+	require.True(t, ok)
+	require.Same(t, item, current)
+}
+
+func TestRetireSkipsAlreadyDetachedItems(t *testing.T) {
+	t.Parallel()
+	dirty := newDirtyFiles()
+	item := &FilesItem{startTxNum: 0, endTxNum: 16}
+	dirty.Set(item)
+
+	require.Equal(t, []*FilesItem{item}, retire(mvcc.RetireReasonWasDeletedFromDisk, dirty, []*FilesItem{item}, "test", log.New()))
+	require.Empty(t, retire(mvcc.RetireReasonAged, dirty, []*FilesItem{item}, "test", log.New()))
+	require.False(t, item.canDelete.Load())
+
+	reopened := &FilesItem{startTxNum: 0, endTxNum: 16}
+	dirty.Set(reopened)
+	require.Empty(t, retire(mvcc.RetireReasonAged, dirty, []*FilesItem{item}, "test", log.New()))
+	_, ok := dirty.Get(reopened)
+	require.True(t, ok, "a stale item must not detach the reopened file of the same range")
+}
+
+func TestCheckForVisibilityRequiresAccessors(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		acc  statecfg.Accessors
+		open func(*FilesItem)
+	}{
+		{"btree", statecfg.AccessorBTree, func(it *FilesItem) { it.bindex = &btindex.BtIndex{} }},
+		{"hashmap", statecfg.AccessorHashMap, func(it *FilesItem) { it.index = &recsplit.Index{} }},
+		{"existence", statecfg.AccessorExistence, func(it *FilesItem) { it.existence = &existence.Filter{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			it := visibleItem(0, 16)
+			require.False(t, checkForVisibility(it, tc.acc, false))
+			tc.open(it)
+			require.True(t, checkForVisibility(it, tc.acc, false))
+		})
+	}
+}
+
+func TestScanDirtyFilesIgnoresUnrelatedNames(t *testing.T) {
+	t.Parallel()
+	ii := emptyTestInvertedIndex(t, 1)
+	ii.scanDirtyFiles([]string{
+		"v1.0-accounts.0-1.ef",
+		"v1.0-accounts.1-2.efi",
+		"v1.0-accounts.1-2.wrongext",
+		"v1.0-storage.1-2.ef",
+		"accounts.1-2.ef",
+		"README.txt",
+	})
+	require.Equal(t, 1, ii.dirtyFiles.Len())
+}
+
+func TestDirtyFilesEndTxNumMinimax(t *testing.T) {
+	t.Parallel()
+	ii := emptyTestInvertedIndex(t, 1)
+	require.Zero(t, ii.dirtyFilesEndTxNumMinimax())
+	ii.scanDirtyFiles([]string{"v1.0-accounts.0-1.ef", "v1.0-accounts.1-2.ef", "v1.0-accounts.2-4.ef"})
+	require.Equal(t, uint64(4), ii.dirtyFilesEndTxNumMinimax())
+}
+
+func TestOpenDirtyFilesKeepsDataOnlyFile(t *testing.T) {
+	logger := log.New()
+	t.Parallel()
+	_, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
+	names := []string{"v1.0-accounts.0-1.kv"}
+	writeTestKVFile(t, filepath.Join(d.dirs.SnapDomain, names[0]), t.TempDir(), logger)
+
+	d.scanDirtyFiles(names)
+	require.NoError(t, d.openDirtyFiles(t.Context(), names))
+
+	require.Equal(t, 1, d.dirtyFiles.Len())
+	d.dirtyFiles.Scan(func(it *FilesItem) bool {
+		require.NotNil(t, it.decompressor)
+		require.Nil(t, it.bindex)
+		require.Nil(t, it.existence)
+		return true
+	})
+}
+
+func TestOpenDirtyFilesDropsEmptyDataFile(t *testing.T) {
+	logger := log.New()
+	t.Parallel()
+	_, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, 16)
+	names := []string{"v1.0-accounts.0-1.kv", "v1.0-accounts.1-2.kv"}
+	writeTestKVFile(t, filepath.Join(d.dirs.SnapDomain, names[0]), t.TempDir(), logger)
+	require.NoError(t, os.WriteFile(filepath.Join(d.dirs.SnapDomain, names[1]), nil, 0o644))
+
+	d.scanDirtyFiles(names)
+	require.NoError(t, d.openDirtyFiles(t.Context(), names))
+
+	require.Equal(t, 1, d.dirtyFiles.Len())
+	_, found := d.dirtyFiles.Get(&FilesItem{startTxNum: 16, endTxNum: 32})
+	require.False(t, found)
+}
+
+func touchFiles(t *testing.T, dir string, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), nil, 0o644))
+	}
+}
+
+func stepRanges(t *testing.T, items []*FilesItem, stepSize uint64) []string {
+	t.Helper()
+	res := make([]string, len(items))
+	for i, it := range items {
+		from, to := it.StepRange(stepSize)
+		res[i] = fmt.Sprintf("%d-%d", from, to)
+	}
+	return res
+}
+
+func TestDomainMissedBtreeAccessorsNeedsBtAndExistence(t *testing.T) {
+	t.Parallel()
+	d := emptyTestDomain(t, 1)
+	require.True(t, d.Accessors.Has(statecfg.AccessorBTree))
+	d.scanDirtyFiles([]string{"v1.0-accounts.0-1.kv", "v1.0-accounts.1-2.kv", "v1.0-accounts.2-3.kv"})
+	touchFiles(t, d.dirs.SnapDomain,
+		"v1.0-accounts.0-1.bt", "v1.0-accounts.0-1.kvei",
+		"v1.0-accounts.1-2.bt",
+		"v1.0-accounts.2-3.kvei",
+	)
+
+	missed := d.missedBtreeAccessors(d.dirtyFiles.Items(), readDirNames(d.dirs.SnapDomain))
+	require.Equal(t, []string{"1-2", "2-3"}, stepRanges(t, missed, d.stepSize))
+}
+
+func TestMissedMapAccessors(t *testing.T) {
+	t.Parallel()
+	t.Run("domain kvi", func(t *testing.T) {
+		d := emptyTestDomain(t, 1)
+		d.Accessors = statecfg.AccessorHashMap
+		d.scanDirtyFiles([]string{"v1.0-accounts.0-1.kv", "v1.0-accounts.1-2.kv"})
+		touchFiles(t, d.dirs.SnapDomain, "v1.0-accounts.0-1.kvi")
+		missed := d.missedMapAccessors(d.dirtyFiles.Items(), readDirNames(d.dirs.SnapDomain))
+		require.Equal(t, []string{"1-2"}, stepRanges(t, missed, d.stepSize))
+	})
+	t.Run("history vi", func(t *testing.T) {
+		h := emptyTestDomain(t, 1).History
+		h.Accessors = statecfg.AccessorHashMap
+		h.scanDirtyFiles([]string{"v1.0-accounts.0-1.v", "v1.0-accounts.1-2.v"})
+		touchFiles(t, h.dirs.SnapAccessors, "v1.0-accounts.0-1.vi")
+		missed := h.missedMapAccessors(h.dirtyFiles.Items(), readDirNames(h.dirs.SnapAccessors))
+		require.Equal(t, []string{"1-2"}, stepRanges(t, missed, h.stepSize))
+	})
+	t.Run("inverted index efi", func(t *testing.T) {
+		ii := emptyTestInvertedIndex(t, 1)
+		ii.Accessors = statecfg.AccessorHashMap
+		ii.scanDirtyFiles([]string{"v1.0-accounts.0-1.ef", "v1.0-accounts.1-2.ef"})
+		touchFiles(t, ii.dirs.SnapAccessors, "v1.0-accounts.0-1.efi")
+		missed := ii.missedMapAccessors(ii.dirtyFiles.Items(), readDirNames(ii.dirs.SnapAccessors))
+		require.Equal(t, []string{"1-2"}, stepRanges(t, missed, ii.stepSize))
+	})
+}
+
 // TestOpenDirtyFilesReopensV4RawTxNFile pins the restart-safety
 // invariant for mode-C v4 emit: a v4-named .kv file with mid-step
 // endTxN written pre-restart must be successfully re-opened on the
@@ -512,10 +681,10 @@ func writeTestKVFile(t *testing.T, path, tmp string, logger log.Logger) {
 // GetLatest for keys in the v4 file's range would fall through to
 // the older step-aligned file it truncated — pre-unwind stale state).
 func TestOpenDirtyFilesReopensV4RawTxNFile(t *testing.T) {
-	t.Parallel()
 	logger := log.New()
+	t.Parallel()
 	const stepSize = uint64(16)
-	_, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize, logger)
+	_, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize)
 
 	// Mode-C boundary emit shape: fromTxN step-aligned (272*16),
 	// endTxN mid-step (4360 lands inside step 272..273 which spans

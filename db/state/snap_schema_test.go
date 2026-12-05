@@ -8,7 +8,6 @@ import (
 
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
 )
@@ -22,7 +21,7 @@ func TestE2SnapSchema(t *testing.T) {
 	t.Parallel()
 	dirs := setup(t)
 	e2version := NewE2SnapSchemaVersion(version.V1_0_standart, version.V1_0_standart)
-	p := NewE2SnapSchema(dirs, "bodies", e2version)
+	p := NewE2SnapSchemaWithStepAndDir(dirs.Snap, "bodies", []string{"bodies"}, 1000, e2version)
 
 	info, ok := p.Parse("v1.0-000100-000500-bodies.seg")
 	require.True(t, ok)
@@ -50,7 +49,7 @@ func TestE2SnapSchema(t *testing.T) {
 	require.False(t, ok)
 
 	// for transactions
-	p = NewE2SnapSchemaWithIndexTag(dirs, "transactions", []string{"transactions", "transactions-to-block"}, e2version)
+	p = NewE2SnapSchemaWithStepAndDir(dirs.Snap, "transactions", []string{"transactions", "transactions-to-block"}, 1000, e2version)
 	_, ok = p.Parse("v1.0-000100-000500-transactions.seg")
 	require.True(t, ok)
 
@@ -96,7 +95,6 @@ func TestE2SnapSchema(t *testing.T) {
 	require.True(t, p.AccessorIdxFileMetadata().Supported())
 	require.False(t, p.BtIdxFileMetadata().Supported())
 	require.False(t, p.ExistenceFileMetadata().Supported())
-
 }
 
 func TestISSet(t *testing.T) {
@@ -113,7 +111,7 @@ func TestE3SnapSchemaForDomain1(t *testing.T) {
 	ver := version.V1_0_standart
 	stepSize := uint64(config3.DefaultStepSize)
 	p := NewE3SnapSchemaBuilder(statecfg.AccessorBTree|statecfg.AccessorExistence, stepSize).
-		Data(dirs.SnapDomain, "accounts", DataExtensionKv, seg.CompressKeys, ver).
+		Data(dirs.SnapDomain, "accounts", DataExtensionKv, ver).
 		BtIndex(ver).
 		Existence(ver).Build()
 
@@ -172,7 +170,7 @@ func TestE3SnapSchemaForCommitmentDomain(t *testing.T) {
 	stepSize := uint64(config3.DefaultStepSize)
 	ver := version.V1_0_standart
 	p := NewE3SnapSchemaBuilder(statecfg.AccessorHashMap, stepSize).
-		Data(dirs.SnapDomain, "commitments", DataExtensionKv, seg.CompressKeys, ver).
+		Data(dirs.SnapDomain, "commitments", DataExtensionKv, ver).
 		Accessor(dirs.SnapDomain, ver).Build()
 
 	stepFrom := RootNum(stepSize * 288)
@@ -220,7 +218,7 @@ func TestE3SnapSchemaForHistory(t *testing.T) {
 	stepSize := uint64(config3.DefaultStepSize)
 	ver := version.V1_0_standart
 	p := NewE3SnapSchemaBuilder(statecfg.AccessorHashMap, stepSize).
-		Data(dirs.SnapHistory, "accounts", DataExtensionV, seg.CompressKeys, ver).
+		Data(dirs.SnapHistory, "accounts", DataExtensionV, ver).
 		Accessor(dirs.SnapAccessors, ver).Build()
 
 	stepFrom, stepTo := RootNum(stepSize*192), RootNum(stepSize*256)
@@ -271,7 +269,7 @@ func TestE3SnapSchemaForII(t *testing.T) {
 	stepSize := uint64(config3.DefaultStepSize)
 	ver := version.V1_0_standart
 	p := NewE3SnapSchemaBuilder(statecfg.AccessorHashMap, stepSize).
-		Data(dirs.SnapIdx, "logaddrs", DataExtensionEf, seg.CompressNone, ver).
+		Data(dirs.SnapIdx, "logaddrs", DataExtensionEf, ver).
 		Accessor(dirs.SnapAccessors, ver).Build()
 
 	stepFrom, stepTo := RootNum(stepSize*128), RootNum(stepSize*192)
@@ -335,7 +333,7 @@ func TestE3SnapSchema_TxNumNamingConvention(t *testing.T) {
 	// = V1_0 (legacy), Current = V4_0 (new txnum convention).
 	ver := version.Versions{Current: version.V4_0, MinSupported: version.V1_0}
 	p := NewE3SnapSchemaBuilder(statecfg.AccessorBTree|statecfg.AccessorExistence, stepSize).
-		Data(dirs.SnapDomain, "accounts", DataExtensionKv, seg.CompressKeys, ver).
+		Data(dirs.SnapDomain, "accounts", DataExtensionKv, ver).
 		BtIndex(ver).
 		Existence(ver).Build()
 
@@ -395,7 +393,7 @@ func TestE3SnapSchema_TxNumNamingMultiStepRange(t *testing.T) {
 	const stepSize uint64 = 1000
 	ver := version.Versions{Current: version.V4_0, MinSupported: version.V1_0}
 	p := NewE3SnapSchemaBuilder(statecfg.AccessorBTree, stepSize).
-		Data(dirs.SnapDomain, "storage", DataExtensionKv, seg.CompressKeys, ver).
+		Data(dirs.SnapDomain, "storage", DataExtensionKv, ver).
 		BtIndex(ver).Build()
 
 	// 5-step range: txnums [0, 5000) under v4.0 → "0-5000".

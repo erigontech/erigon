@@ -57,9 +57,11 @@ func (a *pathSpyAggregator) StepSize() uint64 { return a.stepSize }
 func (a *pathSpyAggregator) WipeWritableShadowPast(_ context.Context, _ kv.TemporalRwTx, _ uint64) error {
 	return nil
 }
+
 func (a *pathSpyAggregator) HistoryCompressions(_ kv.Domain) (seg.FileCompression, seg.FileCompression) {
 	return seg.CompressNone, seg.CompressNone
 }
+
 func (a *pathSpyAggregator) DomainCompression(_ kv.Domain) seg.FileCompression {
 	return seg.CompressNone
 }
@@ -68,16 +70,19 @@ func (a *pathSpyAggregator) SetUnwindInProgress(_ bool) {}
 func (a *pathSpyAggregator) WaitForBuildAndMergeQuiescence(_ time.Duration) error {
 	return nil
 }
+
 func (a *pathSpyAggregator) DomainKVFilePathV4(domain kv.Domain, fromTxN, toTxN uint64) string {
 	tag := fmt.Sprintf("v4.0-%s.%d-%d.kv", domain, fromTxN, toTxN)
 	a.calls = append(a.calls, pathSpyCall{domain: domain, fromTxN: fromTxN, toTxN: toTxN, returnedPathTag: tag})
 	return tag
 }
+
 func (a *pathSpyAggregator) DomainKVFilePath(domain kv.Domain, fromStep, toStep kv.Step) string {
 	tag := fmt.Sprintf("v2.2-%s.%d-%d.kv", domain, fromStep, toStep)
 	a.calls = append(a.calls, pathSpyCall{domain: domain, fromTxN: uint64(fromStep) * a.stepSize, toTxN: uint64(toStep) * a.stepSize, returnedPathTag: tag})
 	return tag
 }
+
 func (a *pathSpyAggregator) BuildKVAccessors(_ context.Context, _ kv.Domain, _, _ string) (state.StagedAccessors, error) {
 	return nil, nil
 }
@@ -86,6 +91,7 @@ func (a *pathSpyAggregator) EFFilePathV4(_ kv.Domain, _, _ uint64) string      {
 func (a *pathSpyAggregator) BuildHistoryAccessors(_ context.Context, _ kv.Domain, _, _, _ string) error {
 	return nil
 }
+
 func (a *pathSpyAggregator) BuildIndexAccessors(_ context.Context, _ kv.Domain, _, _ string) error {
 	return nil
 }

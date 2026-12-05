@@ -70,7 +70,7 @@ func ComputeShuffledIndexPreInputs(conf *clparams.BeaconChainConfig, seed [32]by
 	return ret
 }
 
-func GetSeed(beaconConfig *clparams.BeaconChainConfig, mix common.Hash, epoch uint64, domain [4]byte) common.Hash {
+func GetSeed(mix common.Hash, epoch uint64, domain [4]byte) common.Hash {
 	epochByteArray := make([]byte, 8)
 	binary.LittleEndian.PutUint64(epochByteArray, epoch)
 	input := append(domain[:], epochByteArray...)
@@ -78,10 +78,10 @@ func GetSeed(beaconConfig *clparams.BeaconChainConfig, mix common.Hash, epoch ui
 	return crypto.Sha256(input)
 }
 
-func ComputeShuffledIndicies(beaconConfig *clparams.BeaconChainConfig, mix common.Hash, out, indicies []uint64, slot uint64) []uint64 {
+func ComputeShuffledIndicies[T uint32 | uint64](beaconConfig *clparams.BeaconChainConfig, mix common.Hash, out, indicies []T, slot uint64) []T {
 	copy(out, indicies)
 	epoch := slot / beaconConfig.SlotsPerEpoch
-	seed := GetSeed(beaconConfig, mix, epoch, beaconConfig.DomainBeaconAttester)
+	seed := GetSeed(mix, epoch, beaconConfig.DomainBeaconAttester)
 	var hashed common.Hash
 	eth2ShuffleHashFunc := func(data []byte) []byte {
 		hashed = crypto.Sha256(data)

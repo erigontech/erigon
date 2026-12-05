@@ -41,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/tests/testutil"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/tracing/tracers/logger"
 	"github.com/erigontech/erigon/execution/vm"
 )
@@ -98,11 +99,14 @@ func stateTestCmd(_ context.Context, ctx *cli.Command) error {
 	cfg := vm.Config{}
 	traceOut := newTraceSink(workers)
 	defer traceOut.flush()
+	// A logger keeps the state of a test between its hooks, so each parallel worker gets its own.
+	newTracer := func() *tracing.Hooks { return nil }
 	if machineFriendlyOutput {
-		cfg.Tracer = logger.NewJSONLogger(config, traceOut).Tracer().Hooks
+		newTracer = func() *tracing.Hooks { return logger.NewJSONLogger(config, traceOut).Tracer().Hooks }
 	} else if ctx.Bool(DebugFlag.Name) {
-		cfg.Tracer = logger.NewStructLogger(config).Tracer().Hooks
+		newTracer = func() *tracing.Hooks { return logger.NewStructLogger(config).Tracer().Hooks }
 	}
+	cfg.Tracer = newTracer()
 
 	filter, err := compileTestFilter(ctx.String(RunFlag.Name), ctx.StringSlice(ExcludeFlag.Name))
 	if err != nil {
@@ -111,8 +115,12 @@ func stateTestCmd(_ context.Context, ctx *cli.Command) error {
 
 	path := ctx.Args().First()
 	if len(path) != 0 {
-		collected := filter.filterFiles(collectFiles(path))
-		results, err := runStateTestsParallel(ctx, cfg, traceOut, collected, workers, filter)
+		files, err := collectFiles(path)
+		if err != nil {
+			return err
+		}
+		collected := filter.filterFiles(files)
+		results, err := runStateTestsParallel(ctx, cfg, newTracer, traceOut, collected, workers, filter)
 		if err != nil {
 			return err
 		}
@@ -191,7 +199,7 @@ func (e *stateTestEnv) Close() {
 	}
 }
 
-func runStateTestsParallel(ctx *cli.Command, cfg vm.Config, traceOut *traceSink, files []string, workers uint64, filter testFilter) ([]testResult, error) {
+func runStateTestsParallel(ctx *cli.Command, cfg vm.Config, newTracer func() *tracing.Hooks, traceOut *traceSink, files []string, workers uint64, filter testFilter) ([]testResult, error) {
 	if workers == 1 {
 		env, err := newStateTestEnv()
 		if err != nil {
@@ -235,8 +243,10 @@ func runStateTestsParallel(ctx *cli.Command, cfg vm.Config, traceOut *traceSink,
 				return
 			}
 			defer env.Close()
+			workerCfg := cfg
+			workerCfg.Tracer = newTracer()
 			for item := range fileCh {
-				r, err := runStateTest(ctx, cfg, traceOut, env, item.fname, filter)
+				r, err := runStateTest(ctx, workerCfg, traceOut, env, item.fname, filter)
 				resultCh <- fileResult{index: item.index, results: r, err: err}
 			}
 		})
@@ -311,7 +321,7 @@ func runStateTest(ctx *cli.Command, cfg vm.Config, traceOut *traceSink, env *sta
 				}
 				defer sd.Close()
 
-				statedb, root, err := test.Run(nil, sd, tx, st, cfg)
+				statedb, root, err := test.Run(sd, tx, st, cfg)
 				if err != nil {
 					result.Pass, result.Error = false, err.Error()
 				}
@@ -327,7 +337,7 @@ func runStateTest(ctx *cli.Command, cfg vm.Config, traceOut *traceSink, env *sta
 				if bench {
 					// Reuse the subtest's tx+sd: a second concurrent rwtx on the same env would deadlock.
 					_, stats, _ := timedExec(true, func() ([]byte, uint64, error) {
-						_, _, gasUsed, _ := test.RunNoVerify(nil, sd, tx, st, cfg)
+						_, _, gasUsed, _ := test.RunNoVerify(sd, tx, st, cfg)
 						return nil, gasUsed, nil
 					})
 					result.Stats = &stats

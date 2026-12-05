@@ -116,7 +116,7 @@ func (s *Merge) VerifyHeader(chain rules.ChainHeaderReader, header *types.Header
 		return rules.ErrUnknownAncestor
 	}
 
-	return s.verifyHeader(chain, header, parent)
+	return VerifyHeaderWithParent(chain.Config(), header, parent)
 }
 
 // VerifyUncles implements rules.Engine, always returning an error for any
@@ -132,13 +132,13 @@ func (s *Merge) VerifyUncles(chain rules.ChainReader, header *types.Header, uncl
 }
 
 // Prepare makes sure difficulty and nonce are correct
-func (s *Merge) Prepare(chain rules.ChainHeaderReader, header *types.Header, state *state.IntraBlockState) error {
+func (s *Merge) Prepare(chain rules.ChainHeaderReader, header *types.Header) error {
 	reached, err := IsTTDReached(chain, header.ParentHash, header.Number.Uint64()-1)
 	if err != nil {
 		return err
 	}
 	if !reached {
-		return s.eth1Engine.Prepare(chain, header, state)
+		return s.eth1Engine.Prepare(chain, header)
 	}
 	header.Difficulty = *ProofOfStakeDifficulty
 	header.Nonce = ProofOfStakeNonce
@@ -154,7 +154,7 @@ func (s *Merge) CalculateRewards(config *chain.Config, header *types.Header, unc
 	return []rules.Reward{}, nil
 }
 
-func (s *Merge) Finalize(config *chain.Config, header *types.Header, state *state.IntraBlockState,
+func (s *Merge) Finalize(config *chain.Config, header *types.Header, state *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
 	chain rules.ChainReader, syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
@@ -279,7 +279,7 @@ func (s *Merge) Finalize(config *chain.Config, header *types.Header, state *stat
 	return rs, nil
 }
 
-func (s *Merge) FinalizeAndAssemble(config *chain.Config, header *types.Header, state *state.IntraBlockState,
+func (s *Merge) FinalizeAndAssemble(config *chain.Config, header *types.Header, state *state.TransactionState,
 	txs types.Transactions, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain rules.ChainReader, syscall rules.SystemCall, call rules.Call, logger log.Logger,
 ) (*types.Block, types.FlatRequests, error) {
 	if !misc.IsPoSHeader(header) {
@@ -311,14 +311,13 @@ func (s *Merge) CalcDifficulty(chain rules.ChainHeaderReader, time, parentTime u
 	return *ProofOfStakeDifficulty
 }
 
-func (c *Merge) TxDependencies(h *types.Header) [][]int {
+func (s *Merge) TxDependencies(h *types.Header) [][]int {
 	return nil
 }
 
-// verifyHeader checks whether a Proof-of-Stake header conforms to the consensus rules of the
+// VerifyHeaderWithParent checks whether a Proof-of-Stake header conforms to the consensus rules of the
 // stock Ethereum rules engine with EIP-3675 modifications.
-func (s *Merge) verifyHeader(chain rules.ChainHeaderReader, header, parent *types.Header) error {
-
+func VerifyHeaderWithParent(config *chain.Config, header, parent *types.Header) error {
 	if uint64(len(header.Extra)) > params.MaximumExtraDataSize {
 		return fmt.Errorf("extra-data longer than %d bytes (%d)", params.MaximumExtraDataSize, len(header.Extra))
 	}
@@ -353,15 +352,15 @@ func (s *Merge) verifyHeader(chain rules.ChainHeaderReader, header, parent *type
 		return errInvalidUncleHash
 	}
 
-	if err := misc.VerifyEip1559Header(chain.Config(), parent, header); err != nil {
+	if err := misc.VerifyEip1559Header(config, parent, header); err != nil {
 		return err
 	}
-	if err := misc.VerifyParentGasLimit(chain.Config(), parent, header); err != nil {
+	if err := misc.VerifyParentGasLimit(config, parent, header); err != nil {
 		return err
 	}
 
 	// Verify existence / non-existence of withdrawalsHash
-	shanghai := chain.Config().IsShanghai(header.Time)
+	shanghai := config.IsShanghai(header.Time)
 	if shanghai && header.WithdrawalsHash == nil {
 		return errors.New("missing withdrawalsHash")
 	}
@@ -369,19 +368,19 @@ func (s *Merge) verifyHeader(chain rules.ChainHeaderReader, header, parent *type
 		return rules.ErrUnexpectedWithdrawals
 	}
 
-	if !chain.Config().IsCancun(header.Time) {
+	if !config.IsCancun(header.Time) {
 		return misc.VerifyAbsenceOfCancunHeaderFields(header)
 	}
 	if err := misc.VerifyPresenceOfCancunHeaderFields(header); err != nil {
 		return err
 	}
-	expectedExcessBlobGas := misc.CalcExcessBlobGas(chain.Config(), parent, header.Time)
+	expectedExcessBlobGas := misc.CalcExcessBlobGas(config, parent, header.Time)
 	if *header.ExcessBlobGas != expectedExcessBlobGas {
 		return fmt.Errorf("invalid excessBlobGas: have %d, want %d", *header.ExcessBlobGas, expectedExcessBlobGas)
 	}
 
 	// Verify existence / non-existence of requestsHash
-	prague := chain.Config().IsPrague(header.Time)
+	prague := config.IsPrague(header.Time)
 	if prague && header.RequestsHash == nil {
 		return errors.New("missing requestsHash")
 	}
@@ -390,12 +389,12 @@ func (s *Merge) verifyHeader(chain rules.ChainHeaderReader, header, parent *type
 	}
 
 	// Verify existence / non-existence of slotNumber & blockAccessListHash
-	amsterdam := chain.Config().IsAmsterdam(header.Time)
+	amsterdam := config.IsAmsterdam(header.Time)
 	if amsterdam {
 		if header.SlotNumber == nil {
 			return rules.ErrMissingSlotNumber
 		}
-		if chain.Config().IsEIPEnabled(7928, header.Time) {
+		if config.IsEIPEnabled(7928, header.Time) {
 			if header.BlockAccessListHash == nil {
 				return rules.ErrMissingBlockAccessListHash
 			}
@@ -437,10 +436,24 @@ func (s *Merge) IsServiceTransaction(sender accounts.Address, syscall rules.Syst
 }
 
 func (s *Merge) Initialize(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header,
-	state *state.IntraBlockState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
+	state *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
 ) error {
 	if !misc.IsPoSHeader(header) {
 		return s.eth1Engine.Initialize(config, chain, header, state, syscall, logger, tracer)
+	}
+
+	if len(config.ZeroNonceStorageAccounts) > 0 && config.IsBogota(header.Time) && header.Number.Sign() != 0 {
+		parent := chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
+		if parent == nil {
+			return rules.ErrUnknownAncestor
+		}
+		if !config.IsBogota(parent.Time) {
+			for _, address := range config.ZeroNonceStorageAccounts {
+				if err := state.SetNonce(accounts.InternAddress(address), 1, tracing.NonceChangeUnspecified); err != nil {
+					return err
+				}
+			}
+		}
 	}
 
 	// See https://hackmd.io/@filoozom/rycoQITlWl
@@ -458,31 +471,35 @@ func (s *Merge) Initialize(config *chain.Config, chain rules.ChainHeaderReader, 
 		}
 	}
 
-	if config.IsCancun(header.Time) && header.ParentBeaconBlockRoot != nil {
-		// Only allocate VMContext when a tracer is attached; this avoids a
-		// heap allocation on every Cancun block during normal (un-traced) import.
-		var vmContext *tracing.VMContext
-		if tracer != nil {
-			random := header.MixDigest
-			execCtx := evmtypes.BlockContext{BlockNumber: header.Number.Uint64(), Time: header.Time}
-			// GasPrice is intentionally zero — system calls have no gas price.
-			vmContext = &tracing.VMContext{
-				Coinbase:        accounts.InternAddress(header.Coinbase),
-				BlockNumber:     header.Number.Uint64(),
-				Time:            header.Time,
-				Random:          &random,
-				ChainConfig:     config,
-				IntraBlockState: state,
-				Rules:           execCtx.Rules(config),
-			}
+	// Only allocate VMContext when a tracer is attached; this avoids a
+	// heap allocation on every block during normal (un-traced) import.
+	var vmContext *tracing.VMContext
+	if tracer != nil {
+		random := header.MixDigest
+		execCtx := evmtypes.BlockContext{BlockNumber: header.Number.Uint64(), Time: header.Time}
+		// GasPrice is intentionally zero — system calls have no gas price.
+		vmContext = &tracing.VMContext{
+			Coinbase:         accounts.InternAddress(header.Coinbase),
+			BlockNumber:      header.Number.Uint64(),
+			Time:             header.Time,
+			Random:           &random,
+			ChainConfig:      config,
+			TransactionState: state,
+			Rules:            execCtx.Rules(config),
 		}
+	}
+	if config.IsCancun(header.Time) && header.ParentBeaconBlockRoot != nil {
 		misc.ApplyBeaconRootEip4788(header.ParentBeaconBlockRoot, func(addr accounts.Address, data []byte) ([]byte, error) {
 			return syscall(addr, data, state, header, false /* constCall */)
 		}, tracer, vmContext)
 	}
-	if config.IsPrague(header.Time) {
-		if err := misc.StoreBlockHashesEip2935(header, state); err != nil {
-			return err
+	if config.IsPrague(header.Time) && header.Number.Sign() != 0 {
+		tracer.EmitSystemCallStart(vmContext)
+		if tracer != nil && tracer.OnSystemCallEnd != nil {
+			defer tracer.OnSystemCallEnd()
+		}
+		if _, err := syscall(params.HistoryStorageAddress, header.ParentHash[:], state, header, false /* constCall */); err != nil {
+			logger.Warn("Failed to call history storage contract", "err", err)
 		}
 	}
 	return nil
@@ -502,8 +519,9 @@ func (s *Merge) GetPostApplyMessageFunc() evmtypes.PostApplyMessageFunc {
 
 func (s *Merge) ValidateBlockPostExecution(chainConfig *chain.Config, header *types.Header,
 	gasUsed, blobGasUsed uint64, checkReceipts, checkBloom bool,
-	receipts types.Receipts, txns types.Transactions, logger log.Logger) error {
-	return rules.DefaultBlockPostValidation(chainConfig, header, gasUsed, blobGasUsed, checkReceipts, checkBloom, receipts, txns, logger)
+	receipts types.Receipts, txns types.Transactions, logger log.Logger,
+) error {
+	return rules.DefaultBlockPostValidation(header, gasUsed, blobGasUsed, checkReceipts, checkBloom, receipts, txns, logger)
 }
 
 func (s *Merge) Close() error {

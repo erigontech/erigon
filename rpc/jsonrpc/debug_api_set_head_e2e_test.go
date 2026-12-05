@@ -68,21 +68,27 @@ func (r *realExecModuleBackend) NetPeerCount() (uint64, error)      { return 0, 
 func (r *realExecModuleBackend) NodesInfo(int) (*remoteproto.NodesInfoReply, error) {
 	return &remoteproto.NodesInfoReply{}, nil
 }
+
 func (r *realExecModuleBackend) Peers(context.Context) (*remoteproto.PeersReply, error) {
 	return &remoteproto.PeersReply{}, nil
 }
+
 func (r *realExecModuleBackend) AddPeer(context.Context, *remoteproto.AddPeerRequest) (*remoteproto.AddPeerReply, error) {
 	return &remoteproto.AddPeerReply{}, nil
 }
+
 func (r *realExecModuleBackend) RemovePeer(context.Context, *remoteproto.RemovePeerRequest) (*remoteproto.RemovePeerReply, error) {
 	return &remoteproto.RemovePeerReply{}, nil
 }
+
 func (r *realExecModuleBackend) AddTrustedPeer(context.Context, *remoteproto.AddPeerRequest) (*remoteproto.AddPeerReply, error) {
 	return nil, nil
 }
+
 func (r *realExecModuleBackend) RemoveTrustedPeer(context.Context, *remoteproto.RemovePeerRequest) (*remoteproto.RemovePeerReply, error) {
 	return nil, nil
 }
+
 func (r *realExecModuleBackend) SetHead(ctx context.Context, targetBlock uint64) error {
 	return r.m.ExecModule.SetHead(ctx, targetBlock)
 }
@@ -96,7 +102,7 @@ func newSetHeadE2EAPI(t *testing.T, m *execmoduletester.ExecModuleTester) *Debug
 	t.Helper()
 	backendServer := privateapi.NewEthBackendServer(
 		m.Ctx, &realExecModuleBackend{m: m}, m.DB, m.Notifications, m.BlockReader,
-		log.New(), builder.NewLatestBlockBuiltStore(), nil,
+		log.New(), builder.NewLatestBlockBuiltStore(), m.ChainConfig,
 	)
 	backendClient := direct.NewEthBackendClientDirect(backendServer)
 	backend := rpcservices.NewRemoteBackend(backendClient, m.DB, m.BlockReader)

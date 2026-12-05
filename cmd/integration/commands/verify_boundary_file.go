@@ -18,6 +18,7 @@ package commands
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -66,43 +67,38 @@ the v4 file stored empty is exactly the "falsely tombstoned live slot"
 pattern that produces SET-vs-RESET gas mismatches on forward re-exec.
 
 `,
-	Run: func(cmd *cobra.Command, args []string) {
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		logger := debug.SetupCobra(cmd, "integration")
 		ctx := cmd.Context()
 
 		domain, ok := parseDomainName(vbfDomainStr)
 		if !ok {
-			logger.Error("invalid --domain; want one of accounts|storage|code|commitment|receipt", "got", vbfDomainStr)
-			return
+			return fmt.Errorf("invalid --domain; want one of accounts|storage|code|commitment|receipt got=%v", vbfDomainStr)
 		}
 		if vbfLastTxN == 0 {
-			logger.Error("--lasttxn is required (typically the file's endTxN - 1)")
-			return
+			return errors.New("--lasttxn is required (typically the file's endTxN - 1)")
 		}
 		if vbfPath == "" {
-			logger.Error("--path is required")
-			return
+			return errors.New("--path is required")
 		}
 
 		dirs := datadir.New(datadirCli)
-		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, dirs.Chaindata), true, chain, logger)
+		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, dirs.Chaindata), true, logger)
 		if err != nil {
-			logger.Error("open DB", "err", err)
-			return
+			return fmt.Errorf("open DB: %w", err)
 		}
 		defer db.Close()
 
 		tx, err := db.BeginTemporalRo(ctx)
 		if err != nil {
-			logger.Error("begin temporal ro", "err", err)
-			return
+			return fmt.Errorf("begin temporal ro: %w", err)
 		}
 		defer tx.Rollback()
 
 		dec, err := seg.NewDecompressor(vbfPath)
 		if err != nil {
-			logger.Error("open v4 file", "path", vbfPath, "err", err)
-			return
+			return fmt.Errorf("open v4 file path=%v: %w", vbfPath, err)
 		}
 		defer dec.Close()
 		g := dec.MakeGetter()
@@ -124,8 +120,7 @@ pattern that produces SET-vs-RESET gas mismatches on forward re-exec.
 		for g.HasNext() {
 			kbuf, _ = g.Next(kbuf[:0])
 			if !g.HasNext() {
-				logger.Error("odd word count in v4 file", "at_idx", total)
-				return
+				return fmt.Errorf("odd word count in v4 file at_idx=%v", total)
 			}
 			vbuf, _ = g.Next(vbuf[:0])
 			total++
@@ -167,6 +162,8 @@ pattern that produces SET-vs-RESET gas mismatches on forward re-exec.
 		} else {
 			fmt.Println("OK: every key with a post-lastTxN history entry matched the v4-stored value.")
 		}
+
+		return nil
 	},
 }
 

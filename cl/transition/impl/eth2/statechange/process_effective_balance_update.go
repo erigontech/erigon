@@ -35,7 +35,7 @@ func ProcessEffectiveBalanceUpdates(s abstract.BeaconState) error {
 	// Iterate over validator set and compute the diff of each validator.
 	var err error
 	var balance uint64
-	s.ForEachValidator(func(validator solid.Validator, index, total int) bool {
+	s.ForEachValidator(func(validator solid.ValidatorView, index, total int) bool {
 		balance, err = s.ValidatorBalance(index)
 		if err != nil {
 			return false
@@ -45,6 +45,9 @@ func ProcessEffectiveBalanceUpdates(s abstract.BeaconState) error {
 			// Set new effective balance
 			maxEffectiveBalance := state.GetMaxEffectiveBalanceByVersion(validator, s.BeaconConfig(), s.Version())
 			effectiveBalance := min(balance-(balance%beaconConfig.EffectiveBalanceIncrement), maxEffectiveBalance)
+			if effectiveBalance == eb {
+				return true
+			}
 			if err = s.SetEffectiveBalanceForValidatorAtIndex(index, effectiveBalance); err != nil {
 				return false
 			}

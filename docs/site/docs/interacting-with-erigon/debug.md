@@ -25,7 +25,7 @@ The `debug` namespace is intended for debugging and development purposes, not fo
 
 * Tracing methods (`debug_traceBlockByHash`, `debug_traceBlockByNumber`, `debug_traceTransaction`, `debug_traceCall`, `debug_traceCallMany`) support streaming for large results to reduce memory usage
 * The `AccountRangeMaxResults` constant limits account range queries to 8192 results, or 256 when storage is included;
-* Memory and GC control methods allow fine-tuning of node performance.
+* Memory and garbage collection (GC) control methods allow fine-tuning of node performance.
 * Some methods like `debug_accountRange` have compatibility layers for both Geth and legacy Erigon parameter formats `debug_api`
 
 #### Integration with Erigon Architecture
@@ -67,6 +67,114 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawReceipts","params":["0x12
 | Type          | Description                                  |
 | ------------- | -------------------------------------------- |
 | Array of DATA | Array of binary-encoded transaction receipts |
+
+### debug\_getRawHeader
+
+Returns the RLP-encoded header of a block.
+
+#### Parameters
+
+| Parameter     | Type                    | Description                                                                  |
+| ------------- | ----------------------- | ---------------------------------------------------------------------------- |
+| blockNrOrHash | QUANTITY \| TAG \| DATA | Block number, tag ("earliest", "latest", "safe", "finalized"), or block hash |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawHeader","params":["0x123456"],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description                                                 |
+| ---- | ----------------------------------------------------------- |
+| DATA | RLP-encoded block header, or `0x` if the block is not found |
+
+### debug\_getRawBlock
+
+Returns the RLP-encoded block, including its transactions.
+
+#### Parameters
+
+| Parameter     | Type                    | Description                                                                  |
+| ------------- | ----------------------- | ---------------------------------------------------------------------------- |
+| blockNrOrHash | QUANTITY \| TAG \| DATA | Block number, tag ("earliest", "latest", "safe", "finalized"), or block hash |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawBlock","params":["0x123456"],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description                                          |
+| ---- | ---------------------------------------------------- |
+| DATA | RLP-encoded block, or `0x` if the block is not found |
+
+### debug\_getRawBlockAccessList
+
+Returns the RLP-encoded block access list ([EIP-7928](https://eips.ethereum.org/EIPS/eip-7928)) of a block. The JSON form of the same list is returned by `eth_getBlockAccessList`.
+
+#### Parameters
+
+| Parameter     | Type                    | Description                                                                  |
+| ------------- | ----------------------- | ---------------------------------------------------------------------------- |
+| blockNrOrHash | QUANTITY \| TAG \| DATA | Block number, tag ("earliest", "latest", "safe", "finalized"), or block hash |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawBlockAccessList","params":["latest"],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description                                                                                                                                                                                                                                                                                                        |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| DATA | RLP-encoded block access list. A list that is not stored is regenerated. The call fails with error code `-32001` (`Resource not found`) for an unknown or pending block or a block before Amsterdam, and with `4444` (`Pruned history unavailable`) when the history needed to regenerate the list has been pruned |
+
+### debug\_getRawTransaction
+
+Returns the EIP-2718 binary encoding of a transaction included in a block. Transactions that are only in the transaction pool are not returned.
+
+#### Parameters
+
+| Parameter | Type           | Description             |
+| --------- | -------------- | ----------------------- |
+| txHash    | DATA, 32 bytes | Hash of the transaction |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawTransaction","params":["0x5c504ed432cb51138bcf09aa5e8a410dd4a1e204ef84bfed1be16dfba1b22060"],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description                                                         |
+| ---- | ------------------------------------------------------------------- |
+| DATA | Binary-encoded transaction, or `0x` if the transaction is not found |
+
+### debug\_getBadBlocks
+
+Returns the most recent bad blocks that the node has seen and rejected.
+
+#### Parameters
+
+None
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_getBadBlocks","params":[],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type            | Description                                                                                                                                                                                               |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Array of Object | One object per bad block, with the fields `hash` (block hash), `block` (the block with full transaction objects, as in `eth_getBlockByHash`) and `rlp` (RLP-encoded block). Empty array if there are none |
 
 ### debug\_accountRange
 
@@ -144,9 +252,9 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_getModifiedAccountsByNumber","p
 
 #### Returns
 
-| Type                    | Description                         |
-| ----------------------- | ----------------------------------- |
-| Array of DATA, 20 Bytes | Array of modified account addresses |
+| Type                    | Description                                                                                          |
+| ----------------------- | ---------------------------------------------------------------------------------------------------- |
+| Array of DATA, 20 Bytes | Array of modified account addresses, or `null` if no account changed in the range (same as Geth)     |
 
 ### debug\_getModifiedAccountsByHash
 
@@ -169,9 +277,9 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_getModifiedAccountsByHash","par
 
 #### Returns
 
-| Type                    | Description                         |
-| ----------------------- | ----------------------------------- |
-| Array of DATA, 20 Bytes | Array of modified account addresses |
+| Type                    | Description                                                                                          |
+| ----------------------- | ---------------------------------------------------------------------------------------------------- |
+| Array of DATA, 20 Bytes | Array of modified account addresses, or `null` if no account changed in the range (same as Geth)     |
 
 ### debug\_storageRangeAt
 
@@ -234,7 +342,7 @@ Returns Geth style transaction traces for a block by number.
 
 | Parameter   | Type              | Description                 |
 | ----------- | ----------------- | --------------------------- |
-| blockNumber | QUANTITY \| TAG   | Block number or tag; `pending` is not supported |
+| blockNumber | QUANTITY \| TAG   | Block number or tag; `pending` is not supported (`-32602`) |
 | config      | Object (optional) | Trace configuration options |
 
 #### Example
@@ -253,7 +361,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_traceBlockByNumber","params":["
 
 ### debug\_traceTransaction
 
-Returns Geth style transaction trace.
+Returns a Geth-style transaction trace.
 
 #### Parameters
 
@@ -278,14 +386,14 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_traceTransaction","params":["0x
 
 ### debug\_traceCall
 
-Returns Geth style call trace.
+Returns a Geth-style call trace.
 
 #### Parameters
 
 | Parameter     | Type                    | Description                                           |
 | ------------- | ----------------------- | ----------------------------------------------------- |
 | args          | Object                  | Call arguments (to, from, gas, gasPrice, value, data) |
-| blockNrOrHash | QUANTITY \| TAG \| DATA | Block number, tag, or hash; `pending` is not supported |
+| blockNrOrHash | QUANTITY \| TAG \| DATA | Block number, tag, or hash; `pending` is not supported (`-32602`) |
 | config        | Object (optional)       | Trace configuration options                           |
 
 #### Example
@@ -311,7 +419,7 @@ Returns Geth style traces for multiple call bundles.
 | Parameter       | Type              | Description                                        |
 | --------------- | ----------------- | -------------------------------------------------- |
 | bundles         | Array             | Array of transaction bundles to trace              |
-| simulateContext | Object            | Simulation context; `blockNumber` does not support `pending` |
+| simulateContext | Object            | Simulation context; `blockNumber` does not support `pending` (`-32602`) |
 | config          | Object (optional) | Trace configuration options                        |
 
 #### Example
@@ -327,6 +435,10 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_traceCallMany","params":[[{"tra
 | Type  | Description                            |
 | ----- | -------------------------------------- |
 | Array | Array of trace results for each bundle |
+
+:::note[callTracer output]
+With `{"tracer": "callTracer", "tracerConfig": {"withLog": true}}`, each entry in `logs` has an `index` that is the log's index **within the block**, matching `eth_getLogs` and the receipts, for `debug_traceTransaction` and `debug_traceBlockByNumber`/`ByHash`. `debug_traceCall` counts from `0x0`, and `debug_traceCallMany` counts within each bundle. A failed `CREATE` or `CREATE2` frame, including one that reverts, has no `to` field.
+:::
 
 ### debug\_setMemoryLimit
 
@@ -351,6 +463,28 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_setMemoryLimit","params":[85899
 | Type     | Description           |
 | -------- | --------------------- |
 | QUANTITY | Previous memory limit |
+
+### debug\_setHead
+
+Rewinds the local chain to the given block number. This is a destructive operation: blocks above the new head must be processed again.
+
+#### Parameters
+
+| Parameter | Type     | Description                                                                                                   |
+| --------- | -------- | ------------------------------------------------------------------------------------------------------------- |
+| number    | QUANTITY | Block number of the new head. It must not be above the current head, and its state history must not be pruned |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_setHead","params":["0x123456"],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+#### Returns
+
+| Type | Description                            |
+| ---- | -------------------------------------- |
+| null | Returns `null` on success, or an error |
 
 ### debug\_setGCPercent
 

@@ -24,7 +24,6 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol"
-	"github.com/erigontech/erigon/execution/protocol/aa"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -51,7 +50,6 @@ type TraceWorker struct {
 	tx           kv.Getter
 	chainConfig  *chain.Config
 	tracer       GenericTracer
-	ibs          *state.IntraBlockState
 	evm          *vm.EVM
 
 	// calculated by .changeBlock()
@@ -76,16 +74,11 @@ func NewTraceWorker(tx kv.TemporalTx, cc *chain.Config, engine rules.EngineReade
 		tracer:       tracer,
 		evm:          vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, cc, vm.Config{}),
 		vmConfig:     &vm.Config{NoBaseFee: true},
-		ibs:          state.New(stateReader),
 	}
 	if tracer != nil {
 		ie.vmConfig.Tracer = tracer.TracingHooks()
 	}
 	return ie
-}
-
-func (e *TraceWorker) Close() {
-	e.ibs.Close()
 }
 
 func (e *TraceWorker) ChangeBlock(header *types.Header) {
@@ -98,54 +91,34 @@ func (e *TraceWorker) ChangeBlock(header *types.Header) {
 	e.signer = types.MakeSigner(e.chainConfig, e.blockNum, header.Time)
 }
 
-func (e *TraceWorker) GetRawLogs(txIdx int) types.Logs { return e.ibs.GetRawLogs(txIdx) }
-func (e *TraceWorker) GetLogs(txIndex int, txnHash common.Hash, blockNumber uint64, blockHash common.Hash) []*types.Log {
-	return e.ibs.GetLogs(txIndex, txnHash, blockNumber, blockHash)
-}
-
-func (e *TraceWorker) ExecTxn(txNum uint64, txIndex int, txn types.Transaction, gasBailout bool) error {
+func (e *TraceWorker) ExecTxn(txNum uint64, txIndex int, txn types.Transaction) error {
 	e.stateReader.SetTxNum(txNum)
-	e.ibs.Reset()
-	e.ibs.SetTxContext(e.blockNum, txIndex)
+	ibs := state.NewPooled(e.stateReader).WithTxContext(e.blockNum, txIndex)
+	defer state.ReleasePooled(ibs)
+	ibs.SetNoConflictDetection()
 
 	msg, err := txn.AsMessage(*e.signer, e.header.BaseFee, e.rules)
-	if txn.Type() != types.AccountAbstractionTxType && err != nil {
+	if err != nil {
 		return err
 	}
 	msg.SetCheckNonce(!e.vmConfig.StatelessExec)
 
 	txContext := protocol.NewEVMTxContext(msg)
-	if e.vmConfig.TraceJumpDest {
-		txContext.TxHash = txn.Hash()
-	}
 	blockCtx := vm.ZeroUnpricedBaseFee(*e.blockCtx, txContext, *e.vmConfig)
-	e.evm.ResetBetweenBlocks(blockCtx, txContext, e.ibs, *e.vmConfig, e.rules)
+	e.evm.ResetBetweenBlocks(blockCtx, txContext, ibs, *e.vmConfig, e.rules)
 
 	gp := new(protocol.GasPool).AddGas(txn.GetGasLimit()).AddBlobGas(txn.GetBlobGas())
 
-	if txn.Type() == types.AccountAbstractionTxType {
-		aaTxn := txn.(*types.AccountAbstractionTransaction)
-		evm := vm.NewEVM(blockCtx, txContext, e.ibs, e.chainConfig, *e.vmConfig)
-		paymasterContext, validationGasUsed, err := aa.ValidateAATransaction(aaTxn, e.ibs, gp, e.header, evm, e.chainConfig)
-		if err != nil {
-			return err
+	// Historical replay must preserve fee debits because contract code can observe the payer's balance.
+	result, err := protocol.ApplyMessage(e.evm, msg, gp, true /* refunds */, false /* gasBailout */, e.engine)
+	if err != nil {
+		if result == nil {
+			return fmt.Errorf("%w: blockNum=%d, txNum=%d", err, e.blockNum, txNum)
 		}
-
-		_, _, err = aa.ExecuteAATransaction(aaTxn, paymasterContext, validationGasUsed, gp, evm, e.header, e.ibs)
-		if err != nil {
-			return err
-		}
-	} else {
-		result, err := protocol.ApplyMessage(e.evm, msg, gp, true /* refunds */, gasBailout /* gasBailout */, e.engine)
-		if err != nil {
-			if result == nil {
-				return fmt.Errorf("%w: blockNum=%d, txNum=%d", err, e.blockNum, txNum)
-			}
-			return fmt.Errorf("%w: blockNum=%d, txNum=%d, %w", err, e.blockNum, txNum, result.Err)
-		}
+		return fmt.Errorf("%w: blockNum=%d, txNum=%d, %w", err, e.blockNum, txNum, result.Err)
 	}
 
-	e.ibs.SoftFinalise()
+	ibs.EndTransaction()
 	if e.vmConfig.Tracer != nil {
 		if e.tracer.Found() {
 			e.tracer.SetTransaction(txn)

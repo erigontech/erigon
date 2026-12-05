@@ -18,6 +18,7 @@ package storage
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 )
 
@@ -129,15 +131,26 @@ func TestRegenerateBoundaryStepFile_NonCommitment(t *testing.T) {
 // commitment-domain path: KeyCommitmentState is REPLACED with the
 // supplied anchor blob regardless of what was in the old file; other
 // keys go through the as-of lookup.
+// Either codec's state key is the anchor record: a v3 datadir stores it under
+// its own key, and a regen that does not recognise it leaves the stale anchor.
 func TestRegenerateBoundaryStepFile_Commitment(t *testing.T) {
 	t.Parallel()
+	for _, stateKey := range [][]byte{commitmentdb.KeyCommitmentState, commitment.KeyCommitmentV3State} {
+		t.Run(fmt.Sprintf("stateKey=%x", stateKey), func(t *testing.T) {
+			t.Parallel()
+			testRegenerateBoundaryStepFileCommitment(t, stateKey)
+		})
+	}
+}
+
+func testRegenerateBoundaryStepFileCommitment(t *testing.T, stateKey []byte) {
 	ctx := context.Background()
 	dir := t.TempDir()
 
 	branchKey := []byte("branch-deadbeef")
 	in := [][2][]byte{
 		{branchKey, []byte("stale-branch-rh-A")},
-		{commitmentdb.KeyCommitmentState, []byte("stale-commitment-state-at-block-2912403")},
+		{stateKey, []byte("stale-commitment-state-at-block-2912403")},
 	}
 	oldPath := writeKV(t, ctx, dir, "v2.0-commitment.264-266.kv", in)
 
@@ -158,8 +171,8 @@ func TestRegenerateBoundaryStepFile_Commitment(t *testing.T) {
 	got := readKV(t, newPath)
 	require.Equal(t, [][2][]byte{
 		{branchKey, []byte("branch-rh-at-anchor")},
-		{commitmentdb.KeyCommitmentState, anchor},
-	}, got, "branch is re-resolved; KeyCommitmentState gets the anchor blob unconditionally")
+		{stateKey, anchor},
+	}, got, "branch is re-resolved; the state record gets the anchor blob unconditionally")
 }
 
 func TestRegenerateBoundaryStepFile_CommitmentRequiresAnchor(t *testing.T) {

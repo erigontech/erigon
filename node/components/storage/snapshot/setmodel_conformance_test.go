@@ -20,6 +20,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/erigontech/erigon/db/state/statecfg"
+
 	"github.com/erigontech/erigon/node/components/storage/snapshot/setmodel"
 )
 
@@ -46,6 +48,7 @@ func kvOnDisk() []string {
 // those are is per-entity — accounts a btree and an existence filter,
 // commitment a hashmap.
 func TestConformance_MembershipNamesEveryAccessor(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	for _, want := range []string{
 		"domain/v2.0-accounts.352-368.bt",
 		"domain/v1.2-accounts.352-368.kvei",

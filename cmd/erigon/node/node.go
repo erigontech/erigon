@@ -30,6 +30,7 @@ import (
 
 	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain/networkname"
@@ -45,15 +46,20 @@ import (
 // ErigonNode represents a single node, that runs sync and p2p network.
 // it also can export the private endpoint for RPC daemon, etc.
 type ErigonNode struct {
+	ctx     context.Context
 	stack   *node.Node
 	backend *eth.Ethereum
 }
 
-// Serve runs the node and blocks the execution. It returns when the node is existed.
+// Serve runs the node and blocks until it is closed; the end of ctx, which a shutdown signal brings, closes it.
 func (eri *ErigonNode) Serve() error {
 	defer eri.Close()
 
 	eri.run()
+	// Only after Start: closing a node that has not started skips its lifecycles' Stop, and the backend already started
+	// work when it was created.
+	stop := context.AfterFunc(eri.ctx, eri.Close)
+	defer stop()
 
 	eri.stack.Wait()
 
@@ -116,20 +122,18 @@ func NewNodConfigUrfave(ctx *cli.Command, debugMux *http.ServeMux, logger log.Lo
 	return nodeConfig, nil
 }
 
-func NewEthConfigUrfave(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg.Config, logger log.Logger) *ethconfig.Config {
+func NewEthConfigUrfave(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg.Config, logger log.Logger) (*ethconfig.Config, *downloadercfg.Cfg) {
 	ethConfig := ethconfig.Defaults // Needs to be a copy, not pointer
-	erigoncli.BuildEthConfig(nodeCtx, ctx, nodeConfig, &ethConfig, logger)
-	return &ethConfig
+	downloaderCfg := erigoncli.BuildEthConfig(nodeCtx, ctx, nodeConfig, &ethConfig, logger)
+	return &ethConfig, downloaderCfg
 }
 
 // New creates a new `ErigonNode`.
-// * ctx - `*cli.Command` from the main function. Necessary to be able to configure the node based on the command-line flags
-// * sync - `stagedsync.StagedSync`, an instance of staged sync, setup just as needed.
-// * optionalParams - additional parameters for running a node.
 func New(
 	ctx context.Context,
 	nodeConfig *nodecfg.Config,
 	ethConfig *ethconfig.Config,
+	downloaderCfg *downloadercfg.Cfg,
 	logger log.Logger,
 	tracer *tracers.Tracer,
 ) (*ErigonNode, error) {
@@ -139,15 +143,15 @@ func New(
 		utils.Fatalf("Failed to create Erigon node: %v", err)
 	}
 
-	ethereum, err := eth.New(ctx, node, ethConfig, logger, tracer)
+	ethereum, err := eth.New(ctx, node, ethConfig, downloaderCfg, logger, tracer)
 	if err != nil {
 		return nil, err
 	}
-	err = ethereum.Init(node, ethConfig, ethereum.ChainConfig())
+	err = ethereum.Init(node, ethConfig)
 	if err != nil {
 		return nil, err
 	}
-	return &ErigonNode{stack: node, backend: ethereum}, nil
+	return &ErigonNode{ctx: ctx, stack: node, backend: ethereum}, nil
 }
 
 func NewNodeConfig(debugMux *http.ServeMux) *nodecfg.Config {

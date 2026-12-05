@@ -339,13 +339,19 @@ func (srv *Server) Self() (ln *enode.Node) {
 func (srv *Server) Stop() {
 	srv.lock.Lock()
 	if !srv.running.CompareAndSwap(true, false) {
-		if srv.nodedb != nil {
-			srv.nodedb.Close()
-		}
 		srv.lock.Unlock()
 		return
 	}
-	srv.quitFunc()
+	srv.release()
+	srv.lock.Unlock()
+	srv.loopWG.Wait()
+}
+
+// release closes what Start opened, as far as it got. The caller holds srv.lock.
+func (srv *Server) release() {
+	if srv.quitFunc != nil {
+		srv.quitFunc()
+	}
 	if srv.listener != nil {
 		// this unblocks listener Accept
 		_ = srv.listener.Close()
@@ -353,8 +359,6 @@ func (srv *Server) Stop() {
 	if srv.nodedb != nil {
 		srv.nodedb.Close()
 	}
-	srv.lock.Unlock()
-	srv.loopWG.Wait()
 }
 
 // sharedUDPConn implements a shared connection. Write sends messages to the underlying connection while read returns
@@ -386,6 +390,12 @@ func (srv *Server) Start(ctx context.Context, logger log.Logger) (err error) {
 	if srv.running.Load() {
 		return errors.New("server already running")
 	}
+	defer func() {
+		if err != nil {
+			// A late NAT goroutine would delete the port mapping of the next server.
+			srv.loopWG.Wait()
+		}
+	}()
 	srv.lock.Lock()
 	defer srv.lock.Unlock()
 
@@ -393,6 +403,7 @@ func (srv *Server) Start(ctx context.Context, logger log.Logger) (err error) {
 	defer func() {
 		if err != nil {
 			srv.running.Store(false)
+			srv.release()
 		}
 	}()
 
@@ -430,12 +441,14 @@ func (srv *Server) Start(ctx context.Context, logger log.Logger) (err error) {
 	if err := srv.setupLocalNode(); err != nil {
 		return err
 	}
+	// setupListening resolves port 0 to a TCP port that may be unavailable for UDP.
+	discAddr := srv.ListenAddr
 	if srv.ListenAddr != "" {
-		if err := srv.setupListening(srv.quitCtx); err != nil {
+		if err := srv.setupListening(); err != nil {
 			return err
 		}
 	}
-	if err := srv.setupDiscovery(srv.quitCtx); err != nil {
+	if err := srv.setupDiscovery(srv.quitCtx, discAddr); err != nil {
 		return err
 	}
 	srv.logger.Info("Setup P2P discovery", "v4", srv.discv4 != nil, "v5", srv.discv5 != nil)
@@ -449,8 +462,8 @@ func (srv *Server) Start(ctx context.Context, logger log.Logger) (err error) {
 func (srv *Server) updateLocalNodeStaticAddrCache() {
 	localNodeAddr := srv.localnode.Node().URLv4()
 	srv.localnodeAddrCache.Store(&localNodeAddr)
-
 }
+
 func (srv *Server) setupLocalNode() error {
 	// Create the devp2p handshake.
 	pubkey := crypto.MarshalPubkey(&srv.PrivateKey.PublicKey)
@@ -517,7 +530,7 @@ func (srv *Server) setupLocalNode() error {
 	return nil
 }
 
-func (srv *Server) setupDiscovery(ctx context.Context) error {
+func (srv *Server) setupDiscovery(ctx context.Context, listenAddr string) (err error) {
 	srv.discmix = enode.NewFairMix(discmixTimeout)
 
 	// Don't listen on UDP endpoint if DHT is disabled.
@@ -525,7 +538,7 @@ func (srv *Server) setupDiscovery(ctx context.Context) error {
 		return nil
 	}
 
-	addr, err := net.ResolveUDPAddr("udp", srv.ListenAddr)
+	addr, err := net.ResolveUDPAddr("udp", listenAddr)
 	if err != nil {
 		return err
 	}
@@ -533,6 +546,11 @@ func (srv *Server) setupDiscovery(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if err != nil {
+			conn.Close()
+		}
+	}()
 
 	var (
 		sconn     discover.UDPConn = conn
@@ -669,7 +687,7 @@ func (srv *Server) maxDialedConns() (limit int) {
 	return limit
 }
 
-func (srv *Server) setupListening(ctx context.Context) error {
+func (srv *Server) setupListening() error {
 	// Launch the listener.
 	listener, err := srv.listenFunc("tcp", srv.ListenAddr)
 	if err != nil {
@@ -726,7 +744,22 @@ func (srv *Server) run() {
 		peers        = make(map[enode.ID]*Peer)
 		inboundCount = 0
 		trusted      = make(map[enode.ID]bool, len(srv.TrustedNodes))
+		// Connections waiting for the peer they supersede to be removed.
+		superseding = make(map[enode.ID]*conn)
 	)
+	addPeer := func(c *conn) error {
+		if err := srv.postHandshakeChecks(peers, inboundCount, c); err != nil {
+			return err
+		}
+		p := srv.launchPeer(c, c.pubkey)
+		peers[c.node.ID()] = p
+		srv.logger.Trace("Adding p2p peer", "peercount", len(peers), "url", p.Node(), "conn", c.flags, "name", p.Fullname())
+		srv.dialsched.peerAdded(c)
+		if p.Inbound() {
+			inboundCount++
+		}
+		return nil
+	}
 	// Put trusted nodes into a map to speed up checks.
 	// Trusted peers are loaded on startup or added via AddTrustedPeer RPC.
 	for _, n := range srv.TrustedNodes {
@@ -782,18 +815,13 @@ running:
 		case c := <-srv.checkpointAddPeer:
 			// At this point the connection is past the protocol handshake.
 			// Its capabilities are known and the remote identity is verified.
-			err := srv.postHandshakeChecks(peers, inboundCount, c)
-			if err == nil {
-				// The handshakes are done and it passed all checks.
-				p := srv.launchPeer(c, c.pubkey)
-				peers[c.node.ID()] = p
-				srv.logger.Trace("Adding p2p peer", "peercount", len(peers), "url", p.Node(), "conn", c.flags, "name", p.Fullname())
-				srv.dialsched.peerAdded(c)
-				if p.Inbound() {
-					inboundCount++
-				}
+			id := c.node.ID()
+			if old := peers[id]; old != nil && superseding[id] == nil && srv.dialledByLowerID(c) && !srv.dialledByLowerID(old.rw) {
+				superseding[id] = c
+				old.Disconnect(NewPeerError(PeerErrorDiscReason, DiscAlreadyConnected, nil, "superseded by the connection the lower node ID dialled"))
+				continue
 			}
-			c.cont <- err
+			c.cont <- addPeer(c)
 
 		case pd := <-srv.delpeer:
 			// A peer disconnected.
@@ -803,6 +831,10 @@ running:
 			srv.dialsched.peerRemoved(pd.rw)
 			if pd.Inbound() {
 				inboundCount--
+			}
+			if c, ok := superseding[pd.ID()]; ok {
+				delete(superseding, pd.ID())
+				c.cont <- addPeer(c)
 			}
 		case <-logTimer.C:
 			vals := []any{"protocol", srv.Config.Protocols[0].Version, "peers", len(peers), "trusted", len(trusted), "inbound", inboundCount}
@@ -820,6 +852,9 @@ running:
 	if srv.discv5 != nil {
 		srv.discv5.Close()
 	}
+	for _, c := range superseding {
+		c.cont <- errServerStopped
+	}
 	// Disconnect all peers.
 	for _, p := range peers {
 		p.Disconnect(NewPeerError(PeerErrorDiscReason, DiscQuitting, nil, "Server.run() spindown"))
@@ -832,6 +867,17 @@ running:
 		srv.logger.Trace("<-delpeer (spindown)")
 		delete(peers, p.ID())
 	}
+}
+
+// dialledByLowerID reports whether c was dialled by whichever of the two nodes
+// has the lower ID. Both ends of a pair decide alike, so when they dial each
+// other at once they keep the same connection.
+func (srv *Server) dialledByLowerID(c *conn) bool {
+	local, remote := srv.localnode.ID(), c.node.ID()
+	if c.is(inboundConn) {
+		return bytes.Compare(remote[:], local[:]) < 0
+	}
+	return bytes.Compare(local[:], remote[:]) < 0
 }
 
 func (srv *Server) postHandshakeChecks(peers map[enode.ID]*Peer, inboundCount int, c *conn) error {
@@ -902,18 +948,14 @@ func (srv *Server) listenLoop(ctx context.Context) {
 		}
 
 		remoteIP := netutil.AddrAddr(fd.RemoteAddr())
-		if err := srv.checkInboundConn(fd, remoteIP); err != nil {
+		if err := srv.checkInboundConn(remoteIP); err != nil {
 			srv.logger.Trace("Rejected inbound connection", "addr", fd.RemoteAddr(), "err", err)
 			_ = fd.Close()
 			slots.Release(1)
 			continue
 		}
 		if remoteIP.IsValid() {
-			var addr *net.TCPAddr
-			if tcp, ok := fd.RemoteAddr().(*net.TCPAddr); ok {
-				addr = tcp
-			}
-			fd = newMeteredConn(fd, true, addr)
+			fd = newMeteredConn(fd, true)
 			srv.logger.Trace("Accepted connection", "addr", fd.RemoteAddr())
 		}
 		go func() {
@@ -925,7 +967,7 @@ func (srv *Server) listenLoop(ctx context.Context) {
 	}
 }
 
-func (srv *Server) checkInboundConn(fd net.Conn, remoteIP netip.Addr) error {
+func (srv *Server) checkInboundConn(remoteIP netip.Addr) error {
 	if !remoteIP.IsValid() {
 		return nil
 	}
@@ -959,14 +1001,14 @@ func (srv *Server) SetupConn(fd net.Conn, flags connFlag, dialDest *enode.Node) 
 		c.transport = srv.newTransport(fd, dialDest.Pubkey())
 	}
 
-	err := srv.setupConn(c, flags, dialDest)
+	err := srv.setupConn(c, dialDest)
 	if err != nil {
 		c.close(err)
 	}
 	return err
 }
 
-func (srv *Server) setupConn(c *conn, flags connFlag, dialDest *enode.Node) error {
+func (srv *Server) setupConn(c *conn, dialDest *enode.Node) error {
 	// Prevent leftover pending conns from entering the handshake.
 	if !srv.running.Load() {
 		return errServerStopped

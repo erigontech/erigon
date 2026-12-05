@@ -17,9 +17,7 @@
 package commands
 
 import (
-	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"os"
 	"text/tabwriter"
@@ -42,49 +40,39 @@ import (
 )
 
 var cmdResetState = &cobra.Command{
-	Use:   "reset_state",
-	Short: "Reset StateStages (5,6,7,8,9,10) and buckets",
-	Run: func(cmd *cobra.Command, args []string) {
+	Use:          "reset_state",
+	Short:        "Reset StateStages (5,6,7,8,9,10) and buckets",
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		logger, ctx := debug.SetupCobra(cmd, "integration"), cmd.Context()
-		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, chaindata), true, chain, logger)
+		clearsCommitmentState = true
+		defer func() { clearsCommitmentState = false }()
+		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, chaindata), true, logger)
 		if err != nil {
-			logger.Error("Opening DB", "error", err)
-			return
+			return fmt.Errorf("opening DB: %w", err)
 		}
 		defer db.Close()
 
 		sn, _, err := allSnapshots(ctx, db, logger)
 		if err != nil {
-			logger.Error("Opening snapshots", "error", err)
-			return
+			return fmt.Errorf("opening snapshots: %w", err)
 		}
 
 		defer sn.Close()
 
 		if err := db.ViewTemporal(ctx, func(tx kv.TemporalTx) error { return printStages(tx, sn) }); err != nil {
-			if !errors.Is(err, context.Canceled) {
-				logger.Error(err.Error())
-			}
-			return
+			return err
 		}
 
 		dirs := datadir.New(datadirCli)
 		br, _ := blocksIO(db, logger)
 		if err = rawdbreset.ResetState(db, ctx, dirs, br, logger); err != nil {
-			if !errors.Is(err, context.Canceled) {
-				logger.Error(err.Error())
-			}
-			return
+			return err
 		}
 
 		// set genesis after reset all buckets
 		fmt.Printf("After reset: \n")
-		if err := db.ViewTemporal(ctx, func(tx kv.TemporalTx) error { return printStages(tx, sn) }); err != nil {
-			if !errors.Is(err, context.Canceled) {
-				logger.Error(err.Error())
-			}
-			return
-		}
+		return db.ViewTemporal(ctx, func(tx kv.TemporalTx) error { return printStages(tx, sn) })
 	},
 }
 
@@ -93,7 +81,7 @@ var cmdClearBadBlocks = &cobra.Command{
 	Short: "Clear table with bad block hashes to allow to process this blocks one more time",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		logger, ctx := debug.SetupCobra(cmd, "integration"), cmd.Context()
-		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, chaindata), true, chain, logger)
+		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, chaindata), true, logger)
 		if err != nil {
 			logger.Error("Opening DB", "error", err)
 			return err
@@ -210,7 +198,11 @@ func printStages(tx kv.TemporalTx, snapshots *blocksnapshots.RoSnapshots) error 
 			fmt.Fprintf(w, "%s \t\t - \t\t - \t\t %d\n", d.String(), step)
 			continue
 		}
-		fmt.Fprintf(w, "%s \t\t %d \t\t %d \t\t %d\n", d.String(), dbg.HistoryStartFrom(d), txNum, step)
+		historyStart, err := dbg.HistoryStartFrom(d)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(w, "%s \t\t %d \t\t %d \t\t %d\n", d.String(), historyStart, txNum, step)
 	}
 	fmt.Fprintf(w, " \t\t  \t\t  \t\t  \n") // newline acts as a table separator, this is a hack to maintain same tabwriter group
 	for _, ii := range []kv.InvertedIdx{kv.LogTopicIdx, kv.LogAddrIdx, kv.TracesFromIdx, kv.TracesToIdx} {
@@ -244,6 +236,7 @@ func printStages(tx kv.TemporalTx, snapshots *blocksnapshots.RoSnapshots) error 
 	//})
 	return nil
 }
+
 func u64or0(in []byte) (v uint64) {
 	if len(in) > 0 {
 		v = binary.BigEndian.Uint64(in)

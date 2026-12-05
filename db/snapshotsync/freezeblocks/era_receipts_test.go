@@ -116,7 +116,7 @@ func requireReceiptsImported(t *testing.T, dirs datadir.Dirs, blocks uint64) {
 
 		for i, txn := range block.Transactions() {
 			txNum := minTxNum + 1 + uint64(i)
-			receipt, ok, err := rawdb.ReadReceiptCacheV2(tx, rawdb.RCacheV2Query{TxNum: txNum, BlockNum: num, BlockHash: hash, TxnHash: txn.Hash()})
+			receipt, ok, err := rawdb.ReadReceiptCacheV2(tx, rawdb.RCacheV2Query{TxNum: txNum, BlockNum: num, BlockHash: hash, TxnHash: txn.Hash()}, i)
 			require.NoError(t, err)
 			require.Truef(t, ok, "block %d txn %d has no receipt", num, i)
 			require.Equal(t, types.ReceiptStatusSuccessful, receipt.Status)
@@ -248,7 +248,7 @@ func TestImportEraReceiptsKeepsPostStateRoots(t *testing.T) {
 	minTxNum, err := br.TxnumReader().Min(t.Context(), tx, num)
 	require.NoError(t, err)
 	for i, txn := range block.Transactions() {
-		receipt, ok, err := rawdb.ReadReceiptCacheV2(tx, rawdb.RCacheV2Query{TxNum: minTxNum + 1 + uint64(i), BlockNum: num, BlockHash: hash, TxnHash: txn.Hash()})
+		receipt, ok, err := rawdb.ReadReceiptCacheV2(tx, rawdb.RCacheV2Query{TxNum: minTxNum + 1 + uint64(i), BlockNum: num, BlockHash: hash, TxnHash: txn.Hash()}, i)
 		require.NoError(t, err)
 		require.True(t, ok)
 		root := eratest.PostStateRoot(num, i)

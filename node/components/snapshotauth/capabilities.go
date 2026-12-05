@@ -51,24 +51,6 @@ const (
 	// prefix-wise (see ParseContentHashCapability), not by exact match.
 	CapContentHashPrefix = "chain.v2:hash:"
 
-	// CapForkedFromPrefix is the prefix of a Fork-Authority-UCAN
-	// capability binding a fork's authority to the specific parent trust
-	// root that vetted ParentManifestHash at fork creation. Dynamic
-	// (parsed prefix-wise via ParseForkedFromCapability), embedded
-	// during MintForkAuthorityUCAN. The form is
-	// fork:from:<33-byte-compressed-secp256k1-pubkey-hex> — the parent
-	// trust root's cryptographic identity. Kind (did/enr/bootnode) is
-	// recoverable from the operator's accept-set lookup keyed by
-	// pubkey; it is not embedded in the capability.
-	//
-	// Embedding this capability ties the fork's authority UCAN
-	// (signed by the fork's trust root) to a specific parent trust
-	// root, closing the trust loop: a fork-follower who trusts the
-	// fork's trust root transitively trusts the fork's claim about
-	// which parent state was vetted. See memory/fork-trust-root-model-
-	// 2026-05-24.
-	CapForkedFromPrefix = "fork:from:"
-
 	// CapForkTransitionPrefix is the prefix of a fork-transition
 	// capability that authorises the audience to invoke debug_setFork
 	// against a running node for a specific target fork. Dynamic
@@ -126,7 +108,7 @@ func ParseCapabilities(s string) ([]string, error) {
 
 // validateCapability accepts the programmatic superset that Mint*
 // callers construct via New: fixed AllCapabilities plus the two dynamic
-// prefix caps (chain.v2:hash:<64-hex>, fork:from:<pubkey-hex>). Rejects
+// prefix caps (chain.v2:hash:<64-hex>, fork:transition:<name>). Rejects
 // typos and malformed prefix payloads at mint time so a bad cap can't
 // slip past to Verify.
 func validateCapability(c string) error {
@@ -145,9 +127,6 @@ func validateCapability(c string) error {
 		if _, err := hex.DecodeString(hashHex); err != nil {
 			return fmt.Errorf("content-hash capability %q: hash is not valid hex", c)
 		}
-		return nil
-	}
-	if _, ok := ParseForkedFromCapability(c); ok {
 		return nil
 	}
 	if _, ok := ParseForkTransitionCapability(c); ok {
@@ -171,19 +150,6 @@ func ParseContentHashCapability(capability string) (hashHex string, ok bool) {
 		return "", false
 	}
 	return strings.TrimPrefix(capability, CapContentHashPrefix), true
-}
-
-// ForkedFromCapability builds a Fork-Authority-UCAN capability binding
-// the fork to a specific parent trust root: fork:from:<pubkey-hex>.
-// parentTrustRootPubkey is the 33-byte compressed secp256k1 public key
-// of the parent trust root that vetted ParentManifestHash at fork-from
-// time. Returns an error on wrong-length input — better to surface a
-// mistake at mint time than ship a malformed UCAN.
-func ForkedFromCapability(parentTrustRootPubkey []byte) (string, error) {
-	if len(parentTrustRootPubkey) != PubKeyLen {
-		return "", fmt.Errorf("ForkedFromCapability: pubkey length %d (want %d)", len(parentTrustRootPubkey), PubKeyLen)
-	}
-	return CapForkedFromPrefix + hex.EncodeToString(parentTrustRootPubkey), nil
 }
 
 // ForkTransitionCapability builds a fork-transition capability for a
@@ -216,22 +182,6 @@ func ParseForkTransitionCapability(capability string) (forkChainName string, ok 
 		return "", false
 	}
 	return name, true
-}
-
-// ParseForkedFromCapability reports whether cap is a forked-from
-// capability and, if so, returns the decoded 33-byte parent trust root
-// pubkey it binds. ok=false for any non-forked-from capability or for
-// a malformed pubkey hex.
-func ParseForkedFromCapability(capability string) (parentTrustRootPubkey []byte, ok bool) {
-	if !strings.HasPrefix(capability, CapForkedFromPrefix) {
-		return nil, false
-	}
-	hexPub := strings.TrimPrefix(capability, CapForkedFromPrefix)
-	pub, err := hex.DecodeString(hexPub)
-	if err != nil || len(pub) != PubKeyLen {
-		return nil, false
-	}
-	return pub, true
 }
 
 func capabilityNamesJoined() string {

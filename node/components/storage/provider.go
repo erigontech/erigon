@@ -560,9 +560,6 @@ func (p *Provider) Initialize(deps Deps) error {
 				}
 			}
 
-			if config.Downloader != nil && config.Downloader.ChainName == "" {
-				return
-			}
 			if config.Snapshot.NoDownloader || downloaderClient == nil || len(frozenFileNames) == 0 {
 				return
 			}
@@ -592,9 +589,6 @@ func (p *Provider) Initialize(deps Deps) error {
 				}
 			}
 
-			if config.Downloader != nil && config.Downloader.ChainName == "" {
-				return
-			}
 			if config.Snapshot.NoDownloader || downloaderClient == nil || len(deletedFiles) == 0 {
 				return
 			}

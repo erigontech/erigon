@@ -47,9 +47,11 @@ func (stubAggregator) StepSize() uint64 { return 390625 }
 func (stubAggregator) WipeWritableShadowPast(_ context.Context, _ kv.TemporalRwTx, _ uint64) error {
 	return nil
 }
+
 func (stubAggregator) HistoryCompressions(_ kv.Domain) (seg.FileCompression, seg.FileCompression) {
 	return seg.CompressNone, seg.CompressNone
 }
+
 func (stubAggregator) DomainCompression(_ kv.Domain) seg.FileCompression {
 	return seg.CompressNone
 }
@@ -68,6 +70,7 @@ func (stubAggregator) EFFilePathV4(_ kv.Domain, _, _ uint64) string      { retur
 func (stubAggregator) BuildHistoryAccessors(_ context.Context, _ kv.Domain, _, _, _ string) error {
 	return nil
 }
+
 func (stubAggregator) BuildIndexAccessors(_ context.Context, _ kv.Domain, _, _ string) error {
 	return nil
 }

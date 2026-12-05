@@ -46,25 +46,25 @@ proof bundle, so a consumer needs nothing but this string.
 Use it to pin a publisher you run yourself. A node that was granted
 authority by somebody else should be trusted through that root instead,
 so that replacing the node does not mean reconfiguring its consumers.`,
-	Run: func(cmd *cobra.Command, args []string) {
-		logger := debug.SetupCobra(cmd, "integration")
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		_ = debug.SetupCobra(cmd, "integration")
 
 		path := filepath.Join(identityAnchorDatadir, snapshotauth.DefaultNodeIdentityFileName)
 		raw, err := os.ReadFile(path)
 		if err != nil {
-			logger.Error("read node identity", "path", path, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("read node identity path=%v: %w", path, err)
 		}
 		entries, err := scid.ParseLog(raw)
 		if err != nil {
-			logger.Error("parse node identity", "path", path, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("parse node identity path=%v: %w", path, err)
 		}
 		anchor, err := snapshotauth.AnchorSpelling(entries)
 		if err != nil {
-			logger.Error("derive anchor", "path", path, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("derive anchor path=%v: %w", path, err)
 		}
 		fmt.Println(anchor)
+
+		return nil
 	},
 }

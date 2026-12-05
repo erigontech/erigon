@@ -2,9 +2,9 @@ package downloader
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anacrolix/torrent"
@@ -16,66 +16,125 @@ import (
 
 // TorrentPeerManager synchronizes the torrent client's peer set with the
 // DevP2P peer set. It periodically scans known DevP2P peers for "bt" ENR
-// entries and adds them as torrent peers. When a DevP2P peer disconnects
-// (disappears from the NodeSource), the torrent client handles the connection
-// drop naturally — there is no explicit "remove peer" in the torrent API.
+// entries and adds a peer to every torrent once its BT endpoint answers; an
+// endpoint that does not answer is checked again later. When a DevP2P peer
+// disconnects (disappears from the NodeSource), the torrent client handles the
+// connection drop naturally — there is no explicit "remove peer" in the torrent API.
 type TorrentPeerManager struct {
 	client       *torrent.Client
 	nodeSourceFn func() NodeSource
 	logger       log.Logger
 
-	mu         sync.Mutex
-	knownPeers map[enode.ID]btPeerInfo // peers we've added to the torrent client
-	selfIP     net.IP                  // our external IP, for same-host loopback fallback
+	// probe, inject and now default to dialing over the client's sockets, adding the peer to every
+	// torrent and the wall clock; tests replace them.
+	probe  func(ctx context.Context, addr string) bool
+	inject func(torrent.PeerInfo)
+	now    func() time.Time
+
+	// knownPeers holds the DevP2P peers with a BT endpoint, reachable or not. Only sync touches it, from Run's one
+	// goroutine, so it needs no lock.
+	knownPeers map[enode.ID]btPeerInfo
+
+	reachablePeers atomic.Pointer[[]torrent.PeerInfo]
+
+	// selfIP is this node's externally-advertised IP, set from outside sync's goroutine.
+	selfIP atomic.Pointer[net.IP]
+
+	// trackerPermit resolves the predicate deciding which discovered nodes
+	// may serve as trackers. Nil, or a nil result, permits none.
+	trackerPermit func() TrackerPermit
 }
 
+const (
+	// btPeerProbeTimeout bounds the one dial that checks a peer's BT endpoint.
+	btPeerProbeTimeout = 10 * time.Second
+	// An unreachable endpoint is checked again after btPeerRetryMin, doubling up to btPeerRetryMax.
+	btPeerRetryMin = time.Minute
+	btPeerRetryMax = 30 * time.Minute
+)
+
 type btPeerInfo struct {
-	// addrs is the set of dial candidates for a peer — usually one (the
-	// ENR-advertised address), but two when the peer is on the same
-	// host: ENR-IP + 127.0.0.1 fallback, so a setup without hairpin NAT
-	// can still reach the local BT port.
-	addrs []torrent.PeerInfo
+	// candidates are the addresses to try, in order: the ENR's, plus a loopback one
+	// when the peer shares our host, which a setup without hairpin NAT cannot reach
+	// through the external IP.
+	candidates []torrent.PeerInfo
+	addr       torrent.PeerInfo // the candidate that answered
+	reachable  bool             // added to the torrents
+	retry      time.Duration    // wait before the next check of an unreachable endpoint
+	retryAt    time.Time
+}
+
+// SetSelfIP records this node's externally-advertised IP, so a peer advertising the
+// same IP also gets a loopback dial candidate. Pass nil to clear.
+func (m *TorrentPeerManager) SetSelfIP(ip net.IP) {
+	m.selfIP.Store(&ip)
+}
+
+func (m *TorrentPeerManager) self() net.IP {
+	if ip := m.selfIP.Load(); ip != nil {
+		return *ip
+	}
+	return nil
+}
+
+func peerCandidates(peerIP, selfIP net.IP, port enr.BT) []torrent.PeerInfo {
+	ips := PeerDialIPs(peerIP, selfIP)
+	out := make([]torrent.PeerInfo, 0, len(ips))
+	for _, ip := range ips {
+		out = append(out, torrent.PeerInfo{Addr: ipPortAddr{IP: ip, Port: int(port)}, Trusted: true})
+	}
+	return out
+}
+
+func sameCandidates(a, b []torrent.PeerInfo) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Addr.String() != b[i].Addr.String() {
+			return false
+		}
+	}
+	return true
+}
+
+// probeCandidates returns the index of the first candidate that answers, or -1.
+func (m *TorrentPeerManager) probeCandidates(ctx context.Context, candidates []torrent.PeerInfo) int {
+	for i, c := range candidates {
+		if m.probe(ctx, c.Addr.String()) {
+			return i
+		}
+	}
+	return -1
 }
 
 func NewTorrentPeerManager(client *torrent.Client, nodeSourceFn func() NodeSource, logger log.Logger) *TorrentPeerManager {
-	return &TorrentPeerManager{
+	m := &TorrentPeerManager{
 		client:       client,
 		nodeSourceFn: nodeSourceFn,
 		logger:       logger,
 		knownPeers:   make(map[enode.ID]btPeerInfo),
+		now:          time.Now,
 	}
-}
-
-// SetSelfIP records this node's externally-advertised IP. When a peer's
-// ENR-IP matches it, sync also installs a 127.0.0.1:<bt> dial candidate
-// for that peer so a same-host (no-hairpin-NAT) setup can reach it.
-// Pass nil to clear.
-func (m *TorrentPeerManager) SetSelfIP(ip net.IP) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.selfIP = ip
+	m.probe = m.dialable
+	m.inject = m.addPeerToAllTorrents
+	return m
 }
 
 // Run starts the peer management loop. It should be called in a goroutine.
 func (m *TorrentPeerManager) Run(ctx context.Context) {
 	// Initial delay to let P2P establish connections.
-	// Tightened from 10s to 2s — the forced discv5 ping-on-connect
-	// makes ENR records (with bt port) available within sub-second
-	// of devp2p handshake.
 	select {
 	case <-ctx.Done():
 		return
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 	}
 
-	// 5s ticker (was 30s) — when a new peer joins, we want them added
-	// to all torrents fast, especially with sparse fleets where one
-	// new peer could be the only source for some files.
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
 	for {
-		m.sync()
+		m.sync(ctx)
 
 		select {
 		case <-ctx.Done():
@@ -85,113 +144,155 @@ func (m *TorrentPeerManager) Run(ctx context.Context) {
 	}
 }
 
-// sync scans the current DevP2P peer set and updates the torrent peer set.
+// sync scans the current DevP2P peer set and adds the peers whose BT endpoint answers to every torrent.
+// The torrent client dials a peer once per torrent and keeps no memory of failures across torrents, so an
+// endpoint that does not answer (NAT, firewall) would cost thousands of dials, each waiting for its timeout.
+// Each endpoint is checked with one dial first; an unreachable one is checked again later.
+// syncTrackers hands the swarm's own trackers to every torrent.
 //
-// On each cycle we (1) record any newly-discovered peers, (2) drop any
-// peers that have left the DevP2P set, and (3) re-publish the entire
-// known-peer list to ALL currently-tracked torrents. The re-publish step
-// matters because torrents are added to the client at different times
-// (chain.toml is applied incrementally, post-tip retire keeps producing
-// new torrents). A peer discovered at sync N must still get added to a
-// torrent that joins the client at sync N+M; tracking only "new peer"
-// transitions misses the symmetric "new torrent" case. anacrolix
-// dedupes on (peer-id, torrent) pairs, so re-publishing existing peers
-// is idempotent — no extra connections, no double-counting.
-func (m *TorrentPeerManager) sync() {
+// Trackers go on completed torrents too, unlike peers: a peer is a dial
+// target and re-dialling one that has everything is wasted, but a tracker is
+// how someone else finds what we have finished.
+func (m *TorrentPeerManager) syncTrackers(nodes []*enode.Node) {
+	if m.trackerPermit == nil || m.client == nil {
+		return
+	}
+	permit := m.trackerPermit()
+	n := publishDiscoveredTrackers(nodes, permit, func(announce [][]string) {
+		for _, t := range m.client.Torrents() {
+			t.AddTrackers(announce)
+		}
+	})
+	if n > 0 {
+		m.logger.Debug("[bt-peers] announcing to the swarm's trackers", "count", n)
+	}
+}
+
+func (m *TorrentPeerManager) sync(ctx context.Context) {
 	ns := m.nodeSourceFn()
 	if ns == nil {
 		return
 	}
 
+	nodes := ns.AllNodes() // may resolve each peer over the network, so the clock is read after it
+	now := m.now()
+	m.syncTrackers(nodes)
 	currentPeers := make(map[enode.ID]struct{})
+	var due []enode.ID
 
-	for _, node := range ns.AllNodes() {
+	for _, node := range nodes {
 		var bt enr.BT
 		if err := node.Record().Load(&bt); err != nil || bt == 0 {
 			continue
 		}
-
 		ip := node.IP()
 		if ip == nil {
 			continue
 		}
-
 		id := node.ID()
 		currentPeers[id] = struct{}{}
-
-		m.mu.Lock()
-		_, already := m.knownPeers[id]
-		// Always (re-)compute addrs so a late SetSelfIP propagates to peers
-		// discovered before it landed — otherwise same-host peers stay stuck
-		// without the 127.0.0.1 fallback forever once cached.
-		dialIPs := PeerDialIPs(ip, m.selfIP)
-		addrs := make([]torrent.PeerInfo, 0, len(dialIPs))
-		for _, dialIP := range dialIPs {
-			addrs = append(addrs, torrent.PeerInfo{
-				Addr:    ipPortAddr{IP: dialIP, Port: int(bt)},
-				Trusted: true,
-			})
-		}
-		m.knownPeers[id] = btPeerInfo{addrs: addrs}
-		m.mu.Unlock()
-
-		if !already {
-			m.logger.Debug("[bt-peers] added torrent peer from ENR",
-				"node", id.TerminalString(),
-				"addr", fmt.Sprintf("%s:%d", ip, bt),
-				"candidates", len(addrs))
+		candidates := peerCandidates(ip, m.self(), bt)
+		p, known := m.knownPeers[id]
+		if !known || !sameCandidates(p.candidates, candidates) {
+			m.knownPeers[id] = btPeerInfo{candidates: candidates}
+			due = append(due, id)
+		} else if !p.reachable && !now.Before(p.retryAt) {
+			due = append(due, id)
 		}
 	}
-
-	// Remove peers that are no longer in the DevP2P peer set.
-	m.mu.Lock()
+	// Forget peers that left the DevP2P peer set; they are checked again if they come back.
 	for id := range m.knownPeers {
 		if _, exists := currentPeers[id]; !exists {
 			delete(m.knownPeers, id)
-			m.logger.Debug("[bt-peers] peer left DevP2P, removed from tracking",
-				"node", id.TerminalString())
+			m.logger.Debug("[bt-peers] peer left DevP2P, removed from tracking", "node", id.TerminalString())
 		}
 	}
+	answered := make([]int, len(due))
+	var probes sync.WaitGroup
+	for i := range due {
+		probes.Go(func() { answered[i] = m.probeCandidates(ctx, m.knownPeers[due[i]].candidates) }) // reads only
+	}
+	probes.Wait()
+	checked := m.now() // a failed check can take its whole timeout; the wait starts after it
 
-	m.mu.Unlock()
-
-	// Re-publish every still-known peer to every current torrent. Picks
-	// up torrents added since each peer's first-discovery sync.
-	pis := m.Peers()
-
-	// Skip torrents we have completely — snapshot files are one-off.
-	// Re-adding a peer to a completed torrent is worse than a no-op:
-	// anacrolix's addPeer unconditionally calls openNewConns, which
-	// re-dials any peer whose PeerConn was dropped after mutual
-	// completion (DropMutuallyCompletePeers default). With ~600 local
-	// torrents in a trusted-peer topology that produces thousands of
-	// dial+RST cycles per hour on loopback and blocks new-torrent
-	// metadata fetches behind the dial queue.
-	if len(pis) > 0 {
-		for _, t := range m.client.Torrents() {
-			if t.Complete().Bool() {
-				continue
-			}
-			t.AddPeers(pis)
+	var toInject []torrent.PeerInfo
+	for i, id := range due {
+		p := m.knownPeers[id]
+		if answered[i] >= 0 {
+			p.reachable = true
+			p.addr = p.candidates[answered[i]]
+			toInject = append(toInject, p.addr)
+			m.logger.Debug("[bt-peers] added torrent peer from ENR", "node", id.TerminalString(), "addr", p.addr.Addr)
+		} else {
+			p.retry = min(max(2*p.retry, btPeerRetryMin), btPeerRetryMax)
+			p.retryAt = checked.Add(p.retry)
+			m.logger.Debug("[bt-peers] no BT endpoint from ENR answers", "node", id.TerminalString(), "candidates", len(p.candidates), "retryIn", p.retry)
 		}
+		m.knownPeers[id] = p
+	}
+	reachablePeers := make([]torrent.PeerInfo, 0, len(m.knownPeers))
+	for id := range m.knownPeers {
+		if p := m.knownPeers[id]; p.reachable {
+			reachablePeers = append(reachablePeers, p.addr)
+		}
+	}
+	m.reachablePeers.Store(&reachablePeers) // before inject, so a torrent added meanwhile misses no peer
+	for _, pi := range toInject {
+		m.inject(pi)
 	}
 }
 
-// Peers returns the dial candidates of every tracked torrent peer.
+// Peers returns the peers whose BT endpoint answered, so a torrent added between
+// syncs starts with them instead of waiting for the next one.
 func (m *TorrentPeerManager) Peers() []torrent.PeerInfo {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var pis []torrent.PeerInfo
-	for _, info := range m.knownPeers {
-		pis = append(pis, info.addrs...)
+	if p := m.reachablePeers.Load(); p != nil {
+		return *p
 	}
-	return pis
+	return nil
 }
 
-// PeerCount returns the number of tracked torrent peers.
+// dialable reports whether addr accepts a connection over the torrent client's own sockets (uTP and TCP,
+// as configured), the way the client would dial it.
+func (m *TorrentPeerManager) dialable(ctx context.Context, addr string) bool {
+	var dialers []torrent.Dialer
+	for _, l := range m.client.Listeners() {
+		if d, ok := l.(torrent.Dialer); ok {
+			dialers = append(dialers, d)
+		}
+	}
+	// torrent.DialFirst cannot be used: it never makes its result channel, so it blocks forever.
+	ctx, cancel := context.WithTimeout(ctx, btPeerProbeTimeout)
+	defer cancel()
+	conns := make(chan net.Conn, len(dialers))
+	for _, d := range dialers {
+		go func() {
+			conn, err := d.Dial(ctx, addr)
+			if err != nil {
+				conn = nil
+			}
+			conns <- conn
+		}()
+	}
+	answered := false
+	for range dialers {
+		if conn := <-conns; conn != nil {
+			answered = true
+			cancel() // the other dials are no longer needed
+			_ = conn.Close()
+		}
+	}
+	return answered
+}
+
+// addPeerToAllTorrents adds the given peer to all currently active torrents.
+func (m *TorrentPeerManager) addPeerToAllTorrents(pi torrent.PeerInfo) {
+	for _, t := range m.client.Torrents() {
+		t.AddPeers([]torrent.PeerInfo{pi})
+	}
+}
+
+// PeerCount returns the number of tracked torrent peers. Like sync, it must not run alongside Run.
 func (m *TorrentPeerManager) PeerCount() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	return len(m.knownPeers)
 }
 

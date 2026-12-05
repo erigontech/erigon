@@ -17,9 +17,14 @@
 package remotedbserver
 
 import (
+	"context"
+	"encoding/binary"
 	"errors"
 	"runtime"
+	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -28,7 +33,10 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 )
 
@@ -188,4 +196,444 @@ func TestKVServerSnapshotsReturnsEmptyIfNoBlockSnapshots(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, reply.BlocksFiles)
 	require.Empty(t, reply.HistoryFiles)
+}
+
+func TestKvServerPagination(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	require, ctx, db := require.New(t), t.Context(), temporaltest.NewTestDB(t, dirs)
+	key := []byte{0xaa}
+	require.NoError(db.Update(ctx, func(tx kv.RwTx) error {
+		for i := uint64(1); i <= 5; i++ {
+			v := binary.BigEndian.AppendUint64(nil, i)
+			if err := tx.Put(kv.TblTracesToIdx, key, v); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+
+	s := NewKvServer(ctx, db, nil, nil, log.New())
+	id, err := s.begin(ctx)
+	require.NoError(err)
+	defer s.rollback(id)
+
+	var txNums []uint64
+	for token, pages := "", 0; pages == 0 || token != ""; pages++ {
+		reply, err := s.IndexRange(ctx, &remoteproto.IndexRangeReq{TxId: id, Table: "tracesto", K: key, FromTs: 0, ToTs: -1, OrderAscend: true, Limit: -1, PageSize: 2, PageToken: token})
+		require.NoError(err)
+		require.LessOrEqual(len(reply.Timestamps), 2)
+		txNums, token = append(txNums, reply.Timestamps...), reply.NextPageToken
+	}
+	require.Equal([]uint64{1, 2, 3, 4, 5}, txNums)
+}
+
+func TestKvServerRangeAsOfPagination(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	require, ctx, db := require.New(t), t.Context(), temporaltest.NewTestDB(t, dirs)
+	require.NoError(db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
+		d, err := execctx.NewSharedDomains(ctx, tx, log.New())
+		if err != nil {
+			return err
+		}
+		defer d.Close()
+		d.SetDisableInlineTouchKey(true)
+		for i := byte(1); i <= 5; i++ {
+			if err := d.DomainPut(kv.AccountsDomain, tx, []byte{i}, []byte{i}, 1, nil); err != nil {
+				return err
+			}
+		}
+		return d.Flush(ctx, tx)
+	}))
+
+	s := NewKvServer(ctx, db, nil, nil, log.New())
+	id, err := s.begin(ctx)
+	require.NoError(err)
+	defer s.rollback(id)
+
+	pages := func(limit int64) (keys []string) {
+		for token, n := "", 0; n == 0 || token != ""; n++ {
+			reply, err := s.RangeAsOf(ctx, &remoteproto.RangeAsOfReq{TxId: id, Table: "accounts", Ts: 10, OrderAscend: true, Limit: limit, PageSize: 2, PageToken: token})
+			require.NoError(err)
+			require.LessOrEqual(len(reply.Keys), 2)
+			for i, k := range reply.Keys {
+				require.Equal(k, reply.Values[i])
+				keys = append(keys, string(k))
+			}
+			token = reply.NextPageToken
+		}
+		return keys
+	}
+	require.Equal([]string{"\x01", "\x02", "\x03", "\x04", "\x05"}, pages(-1))
+	require.Equal([]string{"\x01", "\x02", "\x03"}, pages(3))
+}
+
+// indexJoinTx serves in-memory inverted indexes with the range semantics of TemporalTx.IndexRange.
+type indexJoinTx struct {
+	kv.TemporalTx
+	index map[kv.InvertedIdx]map[string][]uint64
+}
+
+func (tx *indexJoinTx) IndexRange(name kv.InvertedIdx, k []byte, fromTs, toTs int, asc order.By, _ int) (stream.U64, error) {
+	var res []uint64
+	for _, ts := range tx.index[name][string(k)] {
+		if asc && (fromTs < 0 || ts >= uint64(fromTs)) && (toTs < 0 || ts < uint64(toTs)) ||
+			!asc && (fromTs < 0 || ts <= uint64(fromTs)) && (toTs < 0 || ts > uint64(toTs)) {
+			res = append(res, ts)
+		}
+	}
+	if !asc {
+		slices.Reverse(res)
+	}
+	return stream.Array(res), nil
+}
+
+func TestIndexJoinPaginates(t *testing.T) {
+	s := NewKvServer(t.Context(), nil, nil, nil, log.New())
+	s.txs[1] = &threadSafeTx{TemporalTx: &indexJoinTx{index: map[kv.InvertedIdx]map[string][]uint64{
+		kv.LogTopicIdx: {"topic": {1, 3, 4, 5, 7, 8, 9, 11}},
+		kv.LogAddrIdx:  {"a1": {3, 5, 9}, "a2": {4, 7, 8, 11}},
+	}}}
+	clauses := []*remoteproto.IndexJoinClause{
+		{Keys: []*remoteproto.IndexJoinKey{{Table: kv.LogTopicIdx.String(), K: []byte("topic")}}},
+		{Keys: []*remoteproto.IndexJoinKey{{Table: kv.LogAddrIdx.String(), K: []byte("a1")}, {Table: kv.LogAddrIdx.String(), K: []byte("a2")}}},
+	}
+	for _, tc := range []struct {
+		name         string
+		fromTs, toTs int64
+		asc          bool
+		want         []uint64
+	}{
+		{"asc", 2, 11, true, []uint64{3, 4, 5, 7, 8, 9}},
+		{"desc", 11, 3, false, []uint64{11, 9, 8, 7, 5, 4}},
+		{"unbounded", -1, -1, true, []uint64{3, 4, 5, 7, 8, 9, 11}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &remoteproto.IndexJoinReq{TxId: 1, Clauses: clauses, FromTs: tc.fromTs, ToTs: tc.toTs, OrderAscend: tc.asc, PageSize: 2}
+			var got []uint64
+			pages := 0
+			for {
+				reply, err := s.IndexJoin(t.Context(), req)
+				require.NoError(t, err)
+				require.LessOrEqual(t, len(reply.Timestamps), 2)
+				got = append(got, reply.Timestamps...)
+				pages++
+				if reply.NextPageToken == "" {
+					break
+				}
+				req.PageToken = reply.NextPageToken
+			}
+			require.Equal(t, tc.want, got)
+			require.Equal(t, (len(tc.want)+1)/2, pages)
+		})
+	}
+}
+
+// cancelingTx cancels the request context once its index streams have been read a given number of times.
+type cancelingTx struct {
+	*indexJoinTx
+	cancel      context.CancelFunc
+	readsBefore int
+}
+
+type cancelingStream struct {
+	stream.U64
+	tx *cancelingTx
+}
+
+func (it cancelingStream) Next() (uint64, error) {
+	if it.tx.readsBefore--; it.tx.readsBefore == 0 {
+		it.tx.cancel()
+	}
+	return it.U64.Next()
+}
+
+func (tx *cancelingTx) IndexRange(name kv.InvertedIdx, k []byte, fromTs, toTs int, asc order.By, limit int) (stream.U64, error) {
+	it, err := tx.indexJoinTx.IndexRange(name, k, fromTs, toTs, asc, limit)
+	return cancelingStream{it, tx}, err
+}
+
+func TestIndexJoinStopsScanningOnCancel(t *testing.T) {
+	var even, odd []uint64
+	for ts := range uint64(1000) {
+		if ts%2 == 0 {
+			even = append(even, ts)
+		} else {
+			odd = append(odd, ts)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := NewKvServer(t.Context(), nil, nil, nil, log.New())
+	s.txs[1] = &threadSafeTx{TemporalTx: &cancelingTx{
+		indexJoinTx: &indexJoinTx{index: map[kv.InvertedIdx]map[string][]uint64{kv.LogAddrIdx: {"even": even, "odd": odd}}},
+		cancel:      cancel,
+		readsBefore: 10,
+	}}
+	req := &remoteproto.IndexJoinReq{TxId: 1, FromTs: -1, ToTs: -1, OrderAscend: true, Clauses: []*remoteproto.IndexJoinClause{
+		{Keys: []*remoteproto.IndexJoinKey{{Table: kv.LogAddrIdx.String(), K: []byte("even")}}},
+		{Keys: []*remoteproto.IndexJoinKey{{Table: kv.LogAddrIdx.String(), K: []byte("odd")}}},
+	}}
+	_, err := s.IndexJoin(ctx, req)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+// reusedBufKV yields n pairs from one reused buffer, like an MDBX cursor, then fails with err if set.
+type reusedBufKV struct {
+	buf    []byte
+	n      int
+	err    error
+	closed bool
+}
+
+func (it *reusedBufKV) HasNext() bool { return it.n > 0 || it.err != nil }
+func (it *reusedBufKV) Close()        { it.closed = true }
+func (it *reusedBufKV) Next() ([]byte, []byte, error) {
+	if it.n == 0 {
+		return nil, nil, it.err
+	}
+	it.n--
+	it.buf[0] = byte(it.n)
+	return it.buf, it.buf, nil
+}
+
+type rangeTx struct {
+	kv.TemporalTx
+	it *reusedBufKV
+}
+
+func (tx *rangeTx) Range(string, []byte, []byte, order.By, int) (stream.KV, error) { return tx.it, nil }
+
+func TestRangeCopiesPairsAndClosesIterator(t *testing.T) {
+	s := NewKvServer(t.Context(), nil, nil, nil, log.New())
+	it := &reusedBufKV{buf: make([]byte, 1), n: 3}
+	s.txs[1] = &threadSafeTx{TemporalTx: &rangeTx{it: it}}
+	reply, err := s.Range(t.Context(), &remoteproto.RangeReq{TxId: 1, Limit: -1})
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{{2}, {1}, {0}}, reply.Keys)
+	require.Equal(t, [][]byte{{2}, {1}, {0}}, reply.Values)
+	require.True(t, it.closed)
+
+	errNext := errors.New("next failed")
+	it = &reusedBufKV{buf: make([]byte, 1), n: 1, err: errNext}
+	s.txs[1] = &threadSafeTx{TemporalTx: &rangeTx{it: it}}
+	_, err = s.Range(t.Context(), &remoteproto.RangeReq{TxId: 1, Limit: -1})
+	require.ErrorIs(t, err, errNext)
+	require.True(t, it.closed)
+}
+
+// slotLimitedDB has one read-tx slot, handed to waiting readers in arrival order.
+// A reader signals on waiting only once it is queued, so a test that waits for the
+// signal knows the slot cannot be taken ahead of that reader.
+type slotLimitedDB struct {
+	kv.TemporalRoDB
+	mu      sync.Mutex
+	held    bool
+	queue   []chan struct{}
+	waiting chan struct{}
+}
+
+func (db *slotLimitedDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	db.mu.Lock()
+	if !db.held {
+		db.held = true
+		db.mu.Unlock()
+		return &slotTx{db: db}, nil
+	}
+	turn := make(chan struct{})
+	db.queue = append(db.queue, turn)
+	db.mu.Unlock()
+	db.waiting <- struct{}{}
+
+	select {
+	case <-turn:
+		return &slotTx{db: db}, nil
+	case <-ctx.Done():
+		db.mu.Lock()
+		i := slices.Index(db.queue, turn)
+		if i >= 0 {
+			db.queue = slices.Delete(db.queue, i, i+1)
+		}
+		db.mu.Unlock()
+		if i < 0 { // the slot was handed over while ctx was being cancelled
+			db.release()
+		}
+		return nil, ctx.Err()
+	}
+}
+
+func (db *slotLimitedDB) release() {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if len(db.queue) == 0 {
+		db.held = false
+		return
+	}
+	close(db.queue[0])
+	db.queue = db.queue[1:]
+}
+
+func (db *slotLimitedDB) waitQueued(t *testing.T) {
+	t.Helper()
+	select {
+	case <-db.waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no reader queued for the read-tx slot")
+	}
+}
+
+func (db *slotLimitedDB) free() bool {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return !db.held
+}
+
+type slotTx struct {
+	kv.TemporalTx
+	db   *slotLimitedDB
+	once sync.Once
+}
+
+func (tx *slotTx) Rollback() { tx.once.Do(tx.db.release) }
+
+func TestKvServerRollbackUnblocksBeginWaitingForReadTxSlot(t *testing.T) {
+	db := &slotLimitedDB{waiting: make(chan struct{}, 2)}
+	s := NewKvServer(t.Context(), db, nil, nil, log.New())
+	holder, err := s.begin(t.Context())
+	require.NoError(t, err)
+
+	waitCtx, cancelWait := context.WithCancel(t.Context())
+	defer cancelWait()
+	waiterDone := make(chan error, 1)
+	go func() {
+		id, err := s.begin(waitCtx)
+		if err == nil {
+			s.rollback(id)
+		}
+		waiterDone <- err
+	}()
+	db.waitQueued(t)
+
+	rollbackDone := make(chan struct{})
+	go func() {
+		s.rollback(holder)
+		close(rollbackDone)
+	}()
+
+	select {
+	case err := <-waiterDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		cancelWait()
+		<-rollbackDone
+		t.Fatal("begin waiting for a read-tx slot was not unblocked by a concurrent rollback")
+	}
+	<-rollbackDone
+}
+
+func TestKvServerRollbackUnblocksRenewWaitingForReadTxSlot(t *testing.T) {
+	db := &slotLimitedDB{waiting: make(chan struct{}, 2)}
+	s := NewKvServer(t.Context(), db, nil, nil, log.New())
+	renewed, err := s.begin(t.Context())
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	otherID := make(chan uint64, 1)
+	go func() {
+		id, err := s.begin(ctx)
+		if err == nil {
+			otherID <- id
+		}
+	}()
+	db.waitQueued(t)
+
+	renewDone := make(chan error, 1)
+	renewQueued := make(chan struct{})
+	go func() {
+		renewErr := make(chan error, 1)
+		go func() { renewErr <- s.renew(ctx, renewed) }()
+		var other uint64
+		select {
+		case other = <-otherID:
+		case <-ctx.Done():
+			return
+		}
+		select {
+		case <-db.waiting:
+		case <-ctx.Done():
+			return
+		}
+		close(renewQueued)
+		s.rollback(other)
+		renewDone <- <-renewErr
+	}()
+
+	select {
+	case err := <-renewDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		cancel()
+		select {
+		case <-renewQueued:
+			t.Fatal("renew waiting for a read-tx slot was not unblocked by a concurrent rollback")
+		default:
+			t.Fatal("renew did not queue for the read-tx slot")
+		}
+	}
+	s.rollback(renewed)
+}
+
+func TestKvServerRollbackOfRenewingTxDoesNotBlockOtherRollbacks(t *testing.T) {
+	db := &slotLimitedDB{waiting: make(chan struct{}, 2)}
+	s := NewKvServer(t.Context(), db, nil, nil, log.New())
+	renewed, err := s.begin(t.Context())
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	otherID := make(chan uint64, 1)
+	go func() {
+		id, err := s.begin(ctx)
+		if err == nil {
+			otherID <- id
+		}
+	}()
+	db.waitQueued(t)
+
+	renewDone := make(chan error, 1)
+	go func() { renewDone <- s.renew(ctx, renewed) }()
+	var other uint64
+	select {
+	case other = <-otherID:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("renew blocked the begin that waits for the read-tx slot")
+	}
+	db.waitQueued(t)
+
+	renewedRollbackDone := make(chan struct{})
+	go func() {
+		s.rollback(renewed)
+		close(renewedRollbackDone)
+	}()
+	require.Eventually(t, func() bool {
+		if !s.txsMapLock.TryRLock() {
+			return true
+		}
+		defer s.txsMapLock.RUnlock()
+		_, ok := s.txs[renewed]
+		return !ok
+	}, 5*time.Second, time.Millisecond)
+
+	go s.rollback(other)
+
+	select {
+	case err := <-renewDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("rollback of a renewing tx blocked the rollback that frees the read-tx slot")
+	}
+	<-renewedRollbackDone
+	require.True(t, db.free(), "the tx opened by renew must be rolled back")
 }

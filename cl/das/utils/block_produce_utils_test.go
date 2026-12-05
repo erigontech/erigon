@@ -29,7 +29,7 @@ import (
 
 func TestGetDataColumnSidecarsGloasUsesProgressiveLists(t *testing.T) {
 	if clparams.GetBeaconConfig() == nil {
-		clparams.InitGlobalStaticConfig(&clparams.MainnetBeaconConfig, &clparams.CaplinConfig{})
+		clparams.InitGlobalStaticConfig(&clparams.MainnetBeaconConfig)
 	}
 	cfg := *clparams.GetBeaconConfig()
 	cfg.NumberOfColumns = 1
@@ -59,7 +59,7 @@ func TestGetDataColumnSidecarsGloasUsesProgressiveLists(t *testing.T) {
 
 func TestGetDataColumnSidecarsGloasRejectsIncompleteCellVectors(t *testing.T) {
 	if clparams.GetBeaconConfig() == nil {
-		clparams.InitGlobalStaticConfig(&clparams.MainnetBeaconConfig, &clparams.CaplinConfig{})
+		clparams.InitGlobalStaticConfig(&clparams.MainnetBeaconConfig)
 	}
 
 	cfg := *clparams.GetBeaconConfig()
@@ -68,4 +68,17 @@ func TestGetDataColumnSidecarsGloasRejectsIncompleteCellVectors(t *testing.T) {
 		_, err := GetDataColumnSidecarsGloas(&cfg, 3, common.Hash{}, []CellsAndKZGProofs{{Blobs: nil, Proofs: nil}})
 		require.ErrorContains(t, err, "incomplete cell data")
 	})
+}
+
+func TestGetDataColumnSidecarsWithoutBlobs(t *testing.T) {
+	if clparams.GetBeaconConfig() == nil {
+		clparams.InitGlobalStaticConfig(&clparams.MainnetBeaconConfig)
+	}
+	commitments := solid.NewStaticListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobsCommittmentsPerBlock, 48)
+	fulu, err := GetDataColumnSidecars(nil, commitments, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, fulu, 0)
+	gloas, err := GetDataColumnSidecarsGloas(clparams.GetBeaconConfig(), 1, common.Hash{}, nil)
+	require.NoError(t, err)
+	require.Len(t, gloas, 0)
 }

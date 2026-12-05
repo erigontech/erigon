@@ -118,7 +118,7 @@ func TestEpochMigration_CrashAtEveryStep(t *testing.T) {
 	noPrune := dbg.NoPrune()
 	dbg.SetNoPrune(true) // a chain this long gets its old blocks pruned, and the decimal segments are dumped from the DB
 	src := &migrationFixture{
-		ExecModuleTester: createDumpTestKV(t, chain.AllProtocolChanges, crashChainSize),
+		ExecModuleTester: createDumpTestKV(t, chain.AllProtocolChanges, crashChainSize, 1),
 		dirs:             datadir.New(t.TempDir()),
 	}
 	dbg.SetNoPrune(noPrune)
@@ -223,7 +223,7 @@ func TestEpochMigration_WritesMergedTiersLikeTheMerger(t *testing.T) {
 	noPrune := dbg.NoPrune()
 	dbg.SetNoPrune(true)
 	m := &migrationFixture{
-		ExecModuleTester: createDumpTestKV(t, chain.AllProtocolChanges, crashChainSize),
+		ExecModuleTester: createDumpTestKV(t, chain.AllProtocolChanges, crashChainSize, 1),
 		dirs:             datadir.New(t.TempDir()),
 	}
 	dbg.SetNoPrune(noPrune)

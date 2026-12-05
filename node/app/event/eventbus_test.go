@@ -21,6 +21,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/erigontech/erigon/node/app/workerpool"
@@ -59,8 +60,7 @@ type testInterface2 interface {
 	test2() int
 }
 
-type testImpl struct {
-}
+type testImpl struct{}
 
 func (t *testImpl) test1() bool { return true }
 func (t *testImpl) test2() int  { return 10 }
@@ -136,6 +136,24 @@ func TestUnsubscribe(t *testing.T) {
 	}
 }
 
+func TestManagedEventBusUnregisterAllReleasesLockOnError(t *testing.T) {
+	bus := NewServiceBus(&execPool{workerpool.New(runtime.NumCPU())}).GetEventBus("key")
+	owner := &struct{}{}
+	handler := func(int) {}
+	assert.NoError(t, bus.Register(owner, handler))
+	assert.NoError(t, bus.eventBus.Unsubscribe(handler))
+	assert.Error(t, bus.UnregisterAll(owner))
+
+	done := make(chan error, 1)
+	go func() { done <- bus.Register(owner, handler) }()
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Register blocked: UnregisterAll kept registrationLock after an error")
+	}
+}
+
 func TestPublish(t *testing.T) {
 	bus := NewEventBus(&execPool{workerpool.New(runtime.NumCPU())})
 	handler := func(a int, b int) {
@@ -179,59 +197,60 @@ func TestSubcribeOnceAsync(t *testing.T) {
 }
 
 func TestSubscribeAsyncTransactional(t *testing.T) {
-	results := []int{0, 0}
-	numResults := 0
-	resultsMutex := sync.Mutex{}
+	synctest.Test(t, func(t *testing.T) {
+		results := []int{0, 0}
+		numResults := 0
+		resultsMutex := sync.Mutex{}
 
-	bus := NewEventBus(&execPool{workerpool.New(runtime.NumCPU())})
-	err := bus.SubscribeAsync(func(a int, out *[]int, dur string) {
-		sleep, _ := time.ParseDuration(dur)
-		time.Sleep(sleep)
-		resultsMutex.Lock()
-		(*out)[a-1] = a
-		numResults++
-		resultsMutex.Unlock()
+		workers := workerpool.New(runtime.NumCPU())
+		defer workers.Stop()
+		bus := NewEventBus(&execPool{workers})
+		err := bus.SubscribeAsync(func(a int, out *[]int, dur string) {
+			sleep, _ := time.ParseDuration(dur)
+			time.Sleep(sleep)
+			resultsMutex.Lock()
+			(*out)[a-1] = a
+			numResults++
+			resultsMutex.Unlock()
+		})
+		assert.Nil(t, err, "SubscribeAsync failed")
+		bus.Publish(1, &results, "1s")
+		bus.Publish(2, &results, "0s")
+
+		bus.WaitAsync()
+
+		assert.Equal(t, 2, numResults, "result count mismatch")
+		assert.Equal(t, 1, results[0], "results[0]")
+		assert.Equal(t, 2, results[1], "results[1]")
 	})
-	assert.Nil(t, err, "SubscribeAsync failed")
-	bus.Publish(1, &results, "1s")
-	bus.Publish(2, &results, "0s")
-
-	bus.WaitAsync()
-
-	assert.Equal(t, 2, numResults, "result count mismatch")
-	assert.Equal(t, 1, results[0], "results[0]")
-	assert.Equal(t, 2, results[1], "results[1]")
 }
 
 func TestSubscribeAsync(t *testing.T) {
-	results := make(chan int)
+	synctest.Test(t, func(t *testing.T) {
+		results := make(chan int)
 
-	bus := NewEventBus(&execPool{workerpool.New(runtime.NumCPU())})
-	err := bus.SubscribeAsync(func(a int, out chan<- int) {
-		out <- a
-	})
-	assert.Nil(t, err, "SubscribeAsync failed")
+		workers := workerpool.New(runtime.NumCPU())
+		defer workers.Stop()
+		bus := NewEventBus(&execPool{workers})
+		err := bus.SubscribeAsync(func(a int, out chan<- int) {
+			out <- a
+		})
+		assert.Nil(t, err, "SubscribeAsync failed")
 
-	bus.Publish(1, chan<- int(results))
-	bus.Publish(2, chan<- int(results))
+		bus.Publish(1, chan<- int(results))
+		bus.Publish(2, chan<- int(results))
 
-	numResults := 0
-	resultsMutex := sync.Mutex{}
-	go func() {
+		go func() {
+			bus.WaitAsync()
+			close(results)
+		}()
+
+		numResults := 0
 		for range results {
-			resultsMutex.Lock()
 			numResults++
-			resultsMutex.Unlock()
 		}
-	}()
-
-	bus.WaitAsync()
-
-	time.Sleep(10 * time.Millisecond)
-
-	resultsMutex.Lock()
-	assert.Equal(t, numResults, 2, "numResults count unexpected")
-	resultsMutex.Unlock()
+		assert.Equal(t, 2, numResults, "numResults count unexpected")
+	})
 }
 
 func TestInterfaceSubscribe(t *testing.T) {

@@ -17,6 +17,8 @@
 package membatchwithdb_test
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -28,7 +30,12 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/membatchwithdb"
+	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
 )
@@ -41,21 +48,34 @@ func initializeDbNonDupSort(tb testing.TB, rwTx kv.RwTx) {
 	require.NoError(tb, rwTx.Put(kv.HeaderNumber, []byte("CCAA"), []byte("value3")))
 }
 
+func TestTxNumsTruncateMemoryBatch(t *testing.T) {
+	_, tx := newTestTx(t)
+	batch, err := membatchwithdb.NewMemoryBatch(tx)
+	require.NoError(t, err)
+	defer batch.Close()
+
+	for block := uint64(0); block <= 3; block++ {
+		require.NoError(t, rawdbv3.TxNums.Append(batch, block, block*2+1))
+	}
+	require.NoError(t, rawdbv3.TxNums.Truncate(batch, 2))
+	require.NoError(t, rawdbv3.TxNums.Append(batch, 2, 5))
+}
+
 func TestPutAppendHas(t *testing.T) {
 	_, rwTx := newTestTx(t)
 
 	initializeDbNonDupSort(t, rwTx)
 
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 	require.NoError(t, batch.Append(kv.HeaderNumber, []byte("AAAA"), []byte("value1.5")))
-	//MDBX's APPEND checking only keys, not values
+	// MDBX's APPEND checking only keys, not values
 	require.NoError(t, batch.Append(kv.HeaderNumber, []byte("AAAA"), []byte("value1.3")))
 
 	require.NoError(t, batch.Put(kv.HeaderNumber, []byte("AAAA"), []byte("value1.3")))
 	require.NoError(t, batch.Append(kv.HeaderNumber, []byte("CBAA"), []byte("value3.5")))
-	//MDBX's APPEND checking only keys, not values
+	// MDBX's APPEND checking only keys, not values
 	require.NoError(t, batch.Append(kv.HeaderNumber, []byte("CBAA"), []byte("value3.1")))
 	require.NoError(t, batch.AppendDup(kv.HeaderNumber, []byte("CBAA"), []byte("value3.1")))
 	// Pure Go backend allows out-of-order Append (no MDBX ordering check).
@@ -81,7 +101,7 @@ func TestLastMiningDB(t *testing.T) {
 
 	initializeDbNonDupSort(t, rwTx)
 
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 	require.NoError(t, batch.Put(kv.HeaderNumber, []byte("BAAA"), []byte("value4")))
@@ -108,7 +128,7 @@ func TestLastMiningMem(t *testing.T) {
 
 	initializeDbNonDupSort(t, rwTx)
 
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 	require.NoError(t, batch.Put(kv.HeaderNumber, []byte("BAAA"), []byte("value4")))
@@ -134,7 +154,7 @@ func TestDeleteMining(t *testing.T) {
 	_, rwTx := newTestTx(t)
 
 	initializeDbNonDupSort(t, rwTx)
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 	require.NoError(t, batch.Put(kv.HeaderNumber, []byte("BAAA"), []byte("value4")))
@@ -163,7 +183,7 @@ func TestFlush(t *testing.T) {
 	_, rwTx := newTestTx(t)
 
 	initializeDbNonDupSort(t, rwTx)
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 	require.NoError(t, batch.Put(kv.HeaderNumber, []byte("BAAA"), []byte("value4")))
@@ -181,6 +201,76 @@ func TestFlush(t *testing.T) {
 	require.Equal(t, value, []byte("value5"))
 }
 
+func TestFlushDeletionMarkers(t *testing.T) {
+	for _, useDiff := range []bool{false, true} {
+		t.Run(fmt.Sprintf("diff=%t", useDiff), func(t *testing.T) {
+			_, tx := newTestTx(t)
+			require.NoError(t, tx.Put(kv.HeaderNumber, []byte("deleted"), []byte("old")))
+			require.NoError(t, tx.Put(kv.HeaderNumber, []byte("kept"), []byte("old")))
+			require.NoError(t, tx.Put(kv.Headers, []byte("cleared"), []byte("old")))
+			batch, err := membatchwithdb.NewMemoryBatch(tx)
+			require.NoError(t, err)
+			defer batch.Close()
+			require.NoError(t, batch.Delete(kv.HeaderNumber, []byte("deleted")))
+			require.NoError(t, batch.ClearTable(kv.Headers))
+			require.NoError(t, batch.Put(kv.Headers, []byte("written"), []byte("new")))
+			if useDiff {
+				diff, err := batch.Diff()
+				require.NoError(t, err)
+				require.NoError(t, diff.Flush(tx))
+			} else {
+				require.NoError(t, batch.Flush(t.Context(), tx))
+			}
+			for _, row := range []struct {
+				table, key string
+				value      []byte
+			}{
+				{kv.HeaderNumber, "deleted", nil},
+				{kv.HeaderNumber, "kept", []byte("old")},
+				{kv.Headers, "cleared", nil},
+				{kv.Headers, "written", []byte("new")},
+			} {
+				got, err := tx.GetOne(row.table, []byte(row.key))
+				require.NoError(t, err)
+				require.Equal(t, row.value, got, "%s/%s", row.table, row.key)
+			}
+		})
+	}
+}
+
+type deleteErrorTx struct {
+	kv.RwTx
+	err error
+}
+
+func (tx deleteErrorTx) Delete(string, []byte) error { return tx.err }
+
+func TestFlushPropagatesDeleteError(t *testing.T) {
+	_, tx := newTestTx(t)
+	batch, err := membatchwithdb.NewMemoryBatch(tx)
+	require.NoError(t, err)
+	defer batch.Close()
+	require.NoError(t, batch.Delete(kv.HeaderNumber, []byte("deleted")))
+	want := errors.New("delete failed")
+	require.ErrorIs(t, batch.Flush(t.Context(), deleteErrorTx{RwTx: tx, err: want}), want)
+}
+
+func TestFlushCancelledBeforeDeletion(t *testing.T) {
+	_, tx := newTestTx(t)
+	key, value := []byte("deleted"), []byte("value")
+	require.NoError(t, tx.Put(kv.HeaderNumber, key, value))
+	batch, err := membatchwithdb.NewMemoryBatch(tx)
+	require.NoError(t, err)
+	defer batch.Close()
+	require.NoError(t, batch.Delete(kv.HeaderNumber, key))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	assert.ErrorIs(t, batch.Flush(ctx, tx), context.Canceled)
+	got, err := tx.GetOne(kv.HeaderNumber, key)
+	require.NoError(t, err)
+	require.Equal(t, value, got)
+}
+
 // TestFlushAppendPath exercises the Append fast-path used when all in-memory
 // keys are strictly greater than the destination's existing max. This is the
 // common shape for canonical FCU advance.
@@ -188,7 +278,7 @@ func TestFlushAppendPath(t *testing.T) {
 	_, rwTx := newTestTx(t)
 
 	initializeDbNonDupSort(t, rwTx) // seeds AAAA..CCAA
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 	// All keys strictly greater than CCAA → Append path.
@@ -214,7 +304,7 @@ func TestFlushAppendPath(t *testing.T) {
 func TestFlushEmptyDestinationPlain(t *testing.T) {
 	_, rwTx := newTestTx(t)
 
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 	require.NoError(t, batch.Put(kv.HeaderNumber, []byte("AAAA"), []byte("v1")))
@@ -239,7 +329,7 @@ func TestFlushDupsortNonEmptyDestination(t *testing.T) {
 
 	initializeDbDupSort(t, rwTx) // seeds key1=(1.1, 1.3), key3=(3.1, 3.3)
 
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 	require.NoError(t, batch.Put(kv.TblAccountVals, []byte("key2"), []byte("value2.1")))
@@ -268,7 +358,7 @@ func TestFlushDupsortNonEmptyDestination(t *testing.T) {
 func TestFlushEmptyDestinationDupsort(t *testing.T) {
 	_, rwTx := newTestTx(t)
 
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 	require.NoError(t, batch.Put(kv.TblAccountVals, []byte("k1"), []byte("v1a")))
@@ -293,7 +383,7 @@ func TestForEach(t *testing.T) {
 
 	initializeDbNonDupSort(t, rwTx)
 
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 	require.NoError(t, batch.Put(kv.HeaderNumber, []byte("FCAA"), []byte("value5")))
@@ -389,7 +479,7 @@ func TestForAmount(t *testing.T) {
 
 	initializeDbNonDupSort(t, rwTx)
 
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 
@@ -423,7 +513,7 @@ func TestGetOneAfterClearBucket(t *testing.T) {
 
 	initializeDbNonDupSort(t, rwTx)
 
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 
@@ -444,7 +534,7 @@ func TestSeekExactAfterClearBucket(t *testing.T) {
 
 	initializeDbNonDupSort(t, rwTx)
 
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 
@@ -479,7 +569,7 @@ func TestFirstAfterClearBucket(t *testing.T) {
 
 	initializeDbNonDupSort(t, rwTx)
 
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 
@@ -510,7 +600,7 @@ func TestIncReadSequence(t *testing.T) {
 	initializeDbNonDupSort(t, rwTx)
 	require.NoError(t, rwTx.ResetSequence(kv.HeaderNumber, 7))
 
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 
@@ -539,7 +629,7 @@ func TestMemoryMutationUntouchedSequenceFollowsUpdatedTransaction(t *testing.T) 
 	initialTx, err := db.BeginTemporalRo(ctx)
 	require.NoError(t, err)
 	defer initialTx.Rollback()
-	batch, err := membatchwithdb.NewMemoryBatch(initialTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(initialTx)
 	require.NoError(t, err)
 	defer batch.Close()
 
@@ -569,7 +659,7 @@ func TestMemoryMutationReadViewUsesPlainTx(t *testing.T) {
 	require.NoError(t, rwTx.ResetSequence(kv.HeaderNumber, 7))
 	require.NoError(t, rwTx.Put(kv.HeaderNumber, []byte("key"), []byte("value")))
 
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 
@@ -584,7 +674,7 @@ func TestMemoryMutationReadViewUsesPlainTx(t *testing.T) {
 
 func TestMemoryMutationReadViewRollbackDoesNotCloseOverlay(t *testing.T) {
 	_, rwTx := newTestTx(t)
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 	require.NoError(t, batch.Put(kv.HeaderNumber, []byte("key"), []byte("value")))
@@ -607,7 +697,7 @@ func TestMemoryMutationDetachedReadViewUsesPlainTx(t *testing.T) {
 	require.NoError(t, rwTx.ResetSequence(kv.HeaderNumber, 7))
 	require.NoError(t, rwTx.Put(kv.HeaderNumber, []byte("key"), []byte("value")))
 
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 	require.NotNil(t, batch.DetachDB())
@@ -625,7 +715,7 @@ func TestMemoryMutationDetachedSequenceAccessRequiresReadView(t *testing.T) {
 	_, rwTx := newTestTx(t)
 	require.NoError(t, rwTx.ResetSequence(kv.HeaderNumber, 7))
 
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 	require.NoError(t, batch.ResetSequence(kv.EthTx, 9))
@@ -656,7 +746,7 @@ func TestMemoryMutationFlushDoesNotOverwriteUnchangedStateVersion(t *testing.T) 
 	snapshotTx, err := db.BeginTemporalRo(ctx)
 	require.NoError(t, err)
 	defer snapshotTx.Rollback()
-	batch, err := membatchwithdb.NewMemoryBatch(snapshotTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(snapshotTx)
 	require.NoError(t, err)
 	defer batch.Close()
 	require.NoError(t, batch.Put(kv.HeaderNumber, []byte("overlay-key"), []byte("overlay-value")))
@@ -702,7 +792,7 @@ func TestNext(t *testing.T) {
 
 	initializeDbDupSort(t, rwTx)
 
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 
@@ -748,7 +838,7 @@ func TestNextNoDup(t *testing.T) {
 
 	initializeDbDupSort(t, rwTx)
 
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 
@@ -777,7 +867,7 @@ func TestDeleteCurrentDuplicates(t *testing.T) {
 
 	initializeDbDupSort(t, rwTx)
 
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 
@@ -814,7 +904,7 @@ func TestSeekBothRange(t *testing.T) {
 	require.NoError(t, rwTx.Put(kv.TblAccountVals, []byte("key1"), []byte("value1.1")))
 	require.NoError(t, rwTx.Put(kv.TblAccountVals, []byte("key3"), []byte("value3.3")))
 
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 
@@ -900,7 +990,7 @@ func TestMemoryMutationConcurrentReadWrite(t *testing.T) {
 	require.NoError(t, err)
 	defer roTx.Rollback()
 
-	batch, err := membatchwithdb.NewMemoryBatch(roTx.(kv.TemporalTx), "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(roTx.(kv.TemporalTx))
 	require.NoError(t, err)
 	defer batch.Close()
 
@@ -976,6 +1066,45 @@ func TestMemoryMutationConcurrentReadWrite(t *testing.T) {
 	assert.Equal(t, []byte("write-val-0499"), v)
 }
 
+func TestMemoryMutationReadViewCursorObservesNewMarkers(t *testing.T) {
+	for _, operation := range []string{"delete", "clear", "delete duplicate"} {
+		t.Run(operation, func(t *testing.T) {
+			_, rwTx := newTestTx(t)
+			table := kv.HeaderNumber
+			if operation == "delete duplicate" {
+				table = kv.TblAccountVals
+			}
+			key, value := []byte("key"), []byte("value")
+			require.NoError(t, rwTx.Put(table, key, value))
+			batch, err := membatchwithdb.NewMemoryBatch(rwTx)
+			require.NoError(t, err)
+			defer batch.Close()
+			require.NoError(t, batch.Delete(kv.MaxTxNum, []byte("absent")))
+			reader, err := batch.NewReadView(rwTx).Cursor(table)
+			require.NoError(t, err)
+			defer reader.Close()
+			_, got, err := reader.SeekExact(key)
+			require.NoError(t, err)
+			require.Equal(t, value, got)
+
+			switch operation {
+			case "delete":
+				require.NoError(t, batch.Delete(table, key))
+			case "clear":
+				require.NoError(t, batch.ClearTable(table))
+			case "delete duplicate":
+				writer, err := batch.RwCursorDupSort(table)
+				require.NoError(t, err)
+				defer writer.Close()
+				require.NoError(t, writer.DeleteExact(key, value))
+			}
+			_, got, err = reader.SeekExact(key)
+			require.NoError(t, err)
+			require.Nil(t, got)
+		})
+	}
+}
+
 // TestMemoryMutationConcurrentDeleteAndRead verifies that concurrent Delete
 // and OverlayReadView reads don't race.
 func TestMemoryMutationConcurrentDeleteAndRead(t *testing.T) {
@@ -992,7 +1121,7 @@ func TestMemoryMutationConcurrentDeleteAndRead(t *testing.T) {
 	require.NoError(t, err)
 	defer roTx.Rollback()
 
-	batch, err := membatchwithdb.NewMemoryBatch(roTx.(kv.TemporalTx), "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(roTx.(kv.TemporalTx))
 	require.NoError(t, err)
 	defer batch.Close()
 
@@ -1011,6 +1140,10 @@ func TestMemoryMutationConcurrentDeleteAndRead(t *testing.T) {
 			key := fmt.Appendf(nil, "key-%03d", i)
 			_, _ = view.GetOne(kv.HeaderNumber, key)
 			_, _ = view.Has(kv.HeaderNumber, key)
+			if err := view.ForAmount(kv.HeaderNumber, nil, 100, func(k, v []byte) error { return nil }); err != nil {
+				t.Errorf("reader: ForAmount: %v", err)
+				return
+			}
 		}
 	})
 
@@ -1023,6 +1156,204 @@ func TestMemoryMutationConcurrentDeleteAndRead(t *testing.T) {
 	})
 
 	wg.Wait()
+}
+
+func TestMemoryMutationConcurrentClearAndCursorRead(t *testing.T) {
+	_, rwTx := newTestTx(t)
+	initializeDbNonDupSort(t, rwTx)
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
+	require.NoError(t, err)
+	defer batch.Close()
+	cursor, err := batch.NewReadView(rwTx).Cursor(kv.HeaderNumber)
+	require.NoError(t, err)
+	defer cursor.Close()
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	wg.Go(func() {
+		for range 500 {
+			if err := batch.ClearTable(kv.HeaderNumber); err != nil {
+				t.Errorf("writer: ClearTable: %v", err)
+				return
+			}
+		}
+	})
+	for range 500 {
+		_, _, err := cursor.Seek(nil)
+		require.NoError(t, err)
+	}
+}
+
+func TestMemoryMutationConcurrentMarkersInOtherTables(t *testing.T) {
+	_, tx := newTestTx(t)
+	key, value := []byte("key"), []byte("value")
+	require.NoError(t, tx.Put(kv.HeaderNumber, key, value))
+	batch, err := membatchwithdb.NewMemoryBatch(tx)
+	require.NoError(t, err)
+	defer batch.Close()
+	reader, err := batch.NewReadView(tx).Cursor(kv.HeaderNumber)
+	require.NoError(t, err)
+	defer reader.Close()
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	wg.Go(func() {
+		for _, table := range kv.ChaindataTables {
+			if table == kv.HeaderNumber {
+				continue
+			}
+			if err := batch.Delete(table, key); err != nil {
+				t.Errorf("writer: Delete: %v", err)
+				return
+			}
+		}
+	})
+	for range 1000 {
+		_, got, err := reader.SeekExact(key)
+		require.NoError(t, err)
+		require.Equal(t, value, got)
+	}
+}
+
+func TestMemoryMutationConcurrentDeleteDupAndCursorRead(t *testing.T) {
+	_, rwTx := newTestTx(t)
+	initializeDbDupSort(t, rwTx)
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
+	require.NoError(t, err)
+	defer batch.Close()
+	writer, err := batch.RwCursorDupSort(kv.TblAccountVals)
+	require.NoError(t, err)
+	defer writer.Close()
+	reader, err := batch.NewReadView(rwTx).CursorDupSort(kv.TblAccountVals)
+	require.NoError(t, err)
+	defer reader.Close()
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	wg.Go(func() {
+		for range 500 {
+			if err := writer.DeleteExact([]byte("key1"), []byte("value1.1")); err != nil {
+				t.Errorf("writer: DeleteExact: %v", err)
+				return
+			}
+		}
+	})
+	for range 500 {
+		_, value, err := reader.SeekBothExact([]byte("key1"), []byte("value1.3"))
+		require.NoError(t, err)
+		require.Equal(t, []byte("value1.3"), value)
+	}
+	wg.Wait()
+	_, value, err := reader.SeekBothExact([]byte("key1"), []byte("value1.1"))
+	require.NoError(t, err)
+	require.Nil(t, value)
+}
+
+func TestMemoryMutationSeekBothExactCustomDupSort(t *testing.T) {
+	for _, operation := range []string{"DeleteExact", "Delete"} {
+		t.Run(operation, func(t *testing.T) {
+			const table = "CustomDupSort"
+			require.NotContains(t, kv.ChaindataTablesCfg, table)
+			db := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), t.TempDir()).WithTableCfg(func(_ kv.TableCfg) kv.TableCfg {
+				return kv.TableCfg{table: {Flags: kv.DupSort}}
+			}).MustOpen()
+			t.Cleanup(db.Close)
+			tx := mdbxtest.BeginRw(t, db)
+			key, deleted, kept := []byte("key"), []byte("deleted"), []byte("kept")
+			require.NoError(t, tx.Put(table, key, deleted))
+			batch, err := membatchwithdb.NewMemoryBatch(nil)
+			require.NoError(t, err)
+			defer batch.Close()
+			require.NoError(t, batch.Put(table, key, kept))
+			if operation == "Delete" {
+				require.NoError(t, batch.Delete(table, key))
+			} else {
+				writer, err := batch.RwCursorDupSort(table)
+				require.NoError(t, err)
+				defer writer.Close()
+				require.NoError(t, writer.DeleteExact(key, deleted))
+			}
+			reader, err := batch.NewReadView(tx).CursorDupSort(table)
+			require.NoError(t, err)
+			defer reader.Close()
+			_, got, err := reader.SeekBothExact(key, deleted)
+			require.NoError(t, err)
+			require.Nil(t, got)
+			_, got, err = reader.SeekBothExact(key, kept)
+			require.NoError(t, err)
+			if operation == "Delete" {
+				require.Nil(t, got)
+			} else {
+				require.Equal(t, kept, got)
+			}
+		})
+	}
+}
+
+func TestMemoryMutationDeleteExactKeepsEarlierMarkers(t *testing.T) {
+	_, tx := newTestTx(t)
+	key := bytes.Repeat([]byte{1}, 40)
+	values := [][]byte{bytes.Repeat([]byte{2}, 40), bytes.Repeat([]byte{3}, 40), bytes.Repeat([]byte{4}, 40)}
+	for _, value := range values {
+		require.NoError(t, tx.Put(kv.TblAccountVals, key, value))
+	}
+	batch, err := membatchwithdb.NewMemoryBatch(tx)
+	require.NoError(t, err)
+	defer batch.Close()
+	writer, err := batch.RwCursorDupSort(kv.TblAccountVals)
+	require.NoError(t, err)
+	defer writer.Close()
+	deleteKey, deleteValue := bytes.Clone(key), make([]byte, 40)
+	for _, value := range values[:2] {
+		copy(deleteValue, value)
+		require.NoError(t, writer.DeleteExact(deleteKey, deleteValue))
+	}
+	clear(deleteKey)
+	clear(deleteValue)
+	reader, err := batch.NewReadView(tx).CursorDupSort(kv.TblAccountVals)
+	require.NoError(t, err)
+	defer reader.Close()
+	for _, value := range values[:2] {
+		_, got, err := reader.SeekBothExact(key, value)
+		require.NoError(t, err)
+		require.Nil(t, got)
+	}
+	_, got, err := reader.SeekBothExact(key, values[2])
+	require.NoError(t, err)
+	require.Equal(t, values[2], got)
+}
+
+func TestMemoryMutationDeleteOwnsKey(t *testing.T) {
+	_, tx := newTestTx(t)
+	key := bytes.Repeat([]byte{1}, 40)
+	require.NoError(t, tx.Put(kv.Headers, key, []byte("value")))
+	batch, err := membatchwithdb.NewMemoryBatch(tx)
+	require.NoError(t, err)
+	defer batch.Close()
+	deleteKey := bytes.Clone(key)
+	require.NoError(t, batch.Delete(kv.Headers, deleteKey))
+	clear(deleteKey)
+	got, err := batch.NewReadView(tx).GetOne(kv.Headers, key)
+	require.NoError(t, err)
+	require.Nil(t, got)
+}
+
+func TestMemoryMutationReadViewLongKeyLookupAllocations(t *testing.T) {
+	_, tx := newTestTx(t)
+	key, value := bytes.Repeat([]byte{1}, 40), []byte("value")
+	require.NoError(t, tx.Put(kv.Headers, key, value))
+	batch, err := membatchwithdb.NewMemoryBatch(tx)
+	require.NoError(t, err)
+	defer batch.Close()
+	require.NoError(t, batch.Delete(kv.Headers, bytes.Repeat([]byte{2}, 40)))
+	view := batch.NewReadView(tx)
+	var got []byte
+	allocs := testing.AllocsPerRun(1000, func() {
+		got, err = view.GetOne(kv.Headers, key)
+	})
+	require.NoError(t, err)
+	require.Equal(t, value, got)
+	require.Zero(t, allocs)
 }
 
 // erroringDomainReader fails every domain read, so a caller that swallows the
@@ -1044,7 +1375,7 @@ func TestDomainReadErrorsPropagate(t *testing.T) {
 	t.Parallel()
 
 	_, rwTx := newTestTx(t)
-	batch, err := membatchwithdb.NewMemoryBatch(rwTx, "", log.Root())
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 
@@ -1064,4 +1395,195 @@ func TestDomainReadErrorsPropagate(t *testing.T) {
 			require.ErrorIs(t, err, wantErr, "HistorySeek must propagate the DomainReader error")
 		})
 	}
+}
+
+// historyDisabledDomainReader stands in for an in-memory batch that keeps only the latest value per
+// key: it has no historical answer to give, and says so with kv.ErrInMemHistoryDisabled. Receipts
+// are still served from memory, matching the carve-out in TemporalMemBatch.GetAsOf.
+type historyDisabledDomainReader struct{ receipt []byte }
+
+func (r historyDisabledDomainReader) GetAsOf(name kv.Domain, _ []byte, _ uint64) ([]byte, bool, error) {
+	if name == kv.ReceiptDomain {
+		return r.receipt, true, nil
+	}
+	return nil, false, kv.ErrInMemHistoryDisabled
+}
+
+func (r historyDisabledDomainReader) HistorySeek(name kv.Domain, k []byte, ts uint64) ([]byte, bool, error) {
+	return r.GetAsOf(name, k, ts)
+}
+
+// committedTemporalTx answers every history read with a fixed value, standing in for the backing
+// transaction that holds the committed history.
+type committedTemporalTx struct {
+	kv.TemporalTx
+	val []byte
+}
+
+func (t *committedTemporalTx) GetAsOf(kv.Domain, []byte, uint64) ([]byte, bool, error) {
+	return t.val, true, nil
+}
+
+func (t *committedTemporalTx) HistorySeek(kv.Domain, []byte, uint64) ([]byte, bool, error) {
+	return t.val, true, nil
+}
+
+// TestHistoryDisabledFallsThrough covers both overlay read views: when the DomainReader reports that
+// it holds no history, the read must reach the backing tx instead of failing, while receipt reads
+// keep being answered from memory.
+func TestHistoryDisabledFallsThrough(t *testing.T) {
+	t.Parallel()
+
+	_, rwTx := newTestTx(t)
+	committed := []byte("committed")
+	backingTx := &committedTemporalTx{TemporalTx: rwTx, val: committed}
+
+	batch, err := membatchwithdb.NewMemoryBatch(backingTx)
+	require.NoError(t, err)
+	defer batch.Close()
+
+	inMemReceipt := []byte("in-memory receipt")
+	batch.DomainReader = historyDisabledDomainReader{receipt: inMemReceipt}
+
+	key := []byte{0x3}
+	for name, tx := range map[string]kv.TemporalTx{
+		"MemoryMutation":          batch,
+		"OverlayTemporalReadView": batch.NewTemporalReadView(backingTx),
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain} {
+				t.Run(domain.String(), func(t *testing.T) {
+					val, ok, err := tx.GetAsOf(domain, key, 1)
+					require.NoError(t, err, "GetAsOf must fall through to the backing tx")
+					require.True(t, ok)
+					require.Equal(t, committed, val)
+
+					val, ok, err = tx.HistorySeek(domain, key, 1)
+					require.NoError(t, err, "HistorySeek must fall through to the backing tx")
+					require.True(t, ok)
+					require.Equal(t, committed, val)
+				})
+			}
+
+			t.Run("ReceiptDomain", func(t *testing.T) {
+				val, ok, err := tx.GetAsOf(kv.ReceiptDomain, key, 1)
+				require.NoError(t, err)
+				require.True(t, ok)
+				require.Equal(t, inMemReceipt, val, "receipts must still come from the overlay")
+			})
+		})
+	}
+}
+
+func TestFlushDeletesDupPair(t *testing.T) {
+	for _, useDiff := range []bool{false, true} {
+		t.Run(fmt.Sprintf("diff=%t", useDiff), func(t *testing.T) {
+			_, tx := newTestTx(t)
+			initializeDbDupSort(t, tx)
+			batch, err := membatchwithdb.NewMemoryBatch(tx)
+			require.NoError(t, err)
+			defer batch.Close()
+			c, err := batch.RwCursorDupSort(kv.TblAccountVals)
+			require.NoError(t, err)
+			defer c.Close()
+			require.NoError(t, c.DeleteExact([]byte("key1"), []byte("value1.1")))
+			if useDiff {
+				diff, err := batch.Diff()
+				require.NoError(t, err)
+				require.NoError(t, diff.Flush(tx))
+			} else {
+				require.NoError(t, batch.Flush(t.Context(), tx))
+			}
+			require.Equal(t, []string{"key1=value1.3", "key3=value3.1", "key3=value3.3"}, tableRows(t, tx, kv.TblAccountVals))
+		})
+	}
+}
+
+func TestDupSortCursorHidesDeletedKey(t *testing.T) {
+	batch := newBatchOverDbDupSort(t)
+	require.NoError(t, batch.Delete(kv.TblAccountVals, []byte("key1")))
+	c, err := batch.CursorDupSort(kv.TblAccountVals)
+	require.NoError(t, err)
+	defer c.Close()
+	k, v, err := c.SeekExact([]byte("key1"))
+	require.NoError(t, err)
+	require.Nil(t, k)
+	require.Nil(t, v)
+	require.Equal(t, []string{"key3=value3.1", "key3=value3.3"}, tableRows(t, batch, kv.TblAccountVals))
+}
+
+func TestDeleteExactRemovesPairWrittenInOverlay(t *testing.T) {
+	for _, inDb := range []bool{false, true} {
+		for _, useDiff := range []bool{false, true} {
+			t.Run(fmt.Sprintf("inDb=%t/diff=%t", inDb, useDiff), func(t *testing.T) {
+				_, tx := newTestTx(t)
+				key, value := []byte("key2"), []byte("value2.1")
+				if inDb {
+					require.NoError(t, tx.Put(kv.TblAccountVals, key, value))
+				}
+				batch, err := membatchwithdb.NewMemoryBatch(tx)
+				require.NoError(t, err)
+				defer batch.Close()
+				require.NoError(t, batch.Put(kv.TblAccountVals, key, value))
+				c, err := batch.RwCursorDupSort(kv.TblAccountVals)
+				require.NoError(t, err)
+				defer c.Close()
+				require.NoError(t, c.DeleteExact(key, value))
+				k, v, err := c.SeekBothExact(key, value)
+				require.NoError(t, err)
+				require.Nil(t, k)
+				require.Nil(t, v)
+				if useDiff {
+					diff, err := batch.Diff()
+					require.NoError(t, err)
+					require.NoError(t, diff.Flush(tx))
+				} else {
+					require.NoError(t, batch.Flush(t.Context(), tx))
+				}
+				require.Empty(t, tableRows(t, tx, kv.TblAccountVals))
+			})
+		}
+	}
+}
+
+func TestDeleteExactHidesOverlayOnlyPairFromForEach(t *testing.T) {
+	_, tx := newTestTx(t)
+	batch, err := membatchwithdb.NewMemoryBatch(tx)
+	require.NoError(t, err)
+	defer batch.Close()
+	key, value := []byte("key2"), []byte("value2.1")
+	require.NoError(t, batch.Put(kv.TblAccountVals, key, value))
+	c, err := batch.RwCursorDupSort(kv.TblAccountVals)
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.DeleteExact(key, value))
+	var rows []string
+	require.NoError(t, batch.ForEach(kv.TblAccountVals, nil, func(k, v []byte) error {
+		rows = append(rows, fmt.Sprintf("%s=%s", k, v))
+		return nil
+	}))
+	require.Empty(t, rows)
+}
+
+func tableRows(tb testing.TB, tx kv.Tx, table string) []string {
+	tb.Helper()
+	c, err := tx.Cursor(table)
+	require.NoError(tb, err)
+	defer c.Close()
+	var rows []string
+	for k, v, err := c.First(); k != nil; k, v, err = c.Next() {
+		require.NoError(tb, err)
+		rows = append(rows, string(k)+"="+string(v))
+	}
+	it, err := tx.Range(table, nil, nil, order.Asc, kv.Unlim)
+	require.NoError(tb, err)
+	defer it.Close()
+	var rangeRows []string
+	for it.HasNext() {
+		k, v, err := it.Next()
+		require.NoError(tb, err)
+		rangeRows = append(rangeRows, string(k)+"="+string(v))
+	}
+	require.Equal(tb, rows, rangeRows, "cursor and Range disagree")
+	return rows
 }

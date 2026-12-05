@@ -157,6 +157,9 @@ func (me *downloadBatch) wait(ctx context.Context) (err error) {
 	for _, t := range me.torrents {
 		select {
 		case <-t.Complete().On():
+			if err := me.d.persistMetainfo(t); err != nil {
+				return err
+			}
 		case <-t.Closed():
 			// Might have been asynchronously deleted. Don't want to get stuck.
 			return cmp.Or(context.Cause(ctx), fmt.Errorf("torrent unexpectedly closed: %q", t.Name()))

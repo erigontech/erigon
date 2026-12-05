@@ -18,12 +18,9 @@ package snapshotauth
 
 import (
 	"context"
-	"crypto/ecdsa"
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/erigontech/erigon/common/crypto"
 
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 )
@@ -58,7 +55,8 @@ func ForkTransitionCommand(chainName string) (string, error) {
 // trusts, travelling with the logs needed to check it — so a root kept cold
 // works here exactly as it does for publishing.
 func MintForkTransition(ctx context.Context, rootLog []map[string]any, signer scid.Signer,
-	chainName string, expires time.Time) ([]byte, error) {
+	chainName string, expires time.Time,
+) ([]byte, error) {
 	command, err := ForkTransitionCommand(chainName)
 	if err != nil {
 		return nil, err
@@ -105,21 +103,4 @@ func VerifyForkTransition(raw []byte, chainName string, roots []ResolvedRoot, at
 		return nil
 	}
 	return fmt.Errorf("fork transition: %w", last)
-}
-
-// FrozenRoot returns the log and signer of the identity a bare key amounts
-// to: one that holds that key and can never rotate.
-//
-// Configuring a key as a trust root has always meant exactly this, so an
-// operator who holds the key can issue under it without first minting an
-// identity they would then have to keep.
-func FrozenRoot(key *ecdsa.PrivateKey) ([]map[string]any, scid.Signer, error) {
-	if key == nil {
-		return nil, nil, fmt.Errorf("frozen root: no key")
-	}
-	g, err := scid.FrozenKey(crypto.CompressPubkey(&key.PublicKey))
-	if err != nil {
-		return nil, nil, err
-	}
-	return []map[string]any{g.Doc}, scid.LocalSigner(key), nil
 }

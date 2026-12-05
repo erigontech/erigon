@@ -19,6 +19,7 @@ package storage
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 )
 
@@ -45,10 +47,19 @@ func collectBranches(t *testing.T, dir string, entries [][2][]byte) *etl.Collect
 
 // TestWriteCommitmentBoundaryFileV4_EmitsBranchesThenAnchor verifies
 // the v4 file layout: all branch (k, v) pairs in sorted order first,
-// then (KeyCommitmentState, anchor) at the end. Every branch key is a
-// hex-nibble prefix (bytes 0x00-0x0F) so all sort before "state"
-// (0x73), making the anchor's tail position deterministic.
+// then the commitment state record at the end. Every branch key is a
+// hex-nibble prefix (bytes 0x00-0x0F) so all sort before either codec's
+// state key, making the anchor's tail position deterministic.
 func TestWriteCommitmentBoundaryFileV4_EmitsBranchesThenAnchor(t *testing.T) {
+	for _, v3 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v3=%t", v3), func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(v3)) // a global: these cannot run in parallel
+			testWriteCommitmentBoundaryFileV4EmitsBranchesThenAnchor(t)
+		})
+	}
+}
+
+func testWriteCommitmentBoundaryFileV4EmitsBranchesThenAnchor(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 
@@ -77,7 +88,8 @@ func TestWriteCommitmentBoundaryFileV4_EmitsBranchesThenAnchor(t *testing.T) {
 	require.Equal(t, []byte("branch-B"), got[1][1])
 	require.Equal(t, []byte{0x04, 0x05}, got[2][0])
 	require.Equal(t, []byte("branch-C"), got[2][1])
-	require.Equal(t, commitmentdb.KeyCommitmentState, got[3][0])
+	require.Equal(t, commitmentdb.CommitmentStateKey(commitmentdb.CommitmentTrieVariant()), got[3][0],
+		"the anchor is stored under the key the running codec reads")
 	require.Equal(t, anchor, got[3][1])
 }
 
@@ -103,7 +115,7 @@ func TestWriteCommitmentBoundaryFileV4_EmptyBranches(t *testing.T) {
 
 	got := readKV(t, outPath)
 	require.Len(t, got, 1)
-	require.Equal(t, commitmentdb.KeyCommitmentState, got[0][0])
+	require.Equal(t, commitmentdb.CommitmentStateKey(commitmentdb.CommitmentTrieVariant()), got[0][0])
 	require.Equal(t, anchor, got[0][1])
 }
 

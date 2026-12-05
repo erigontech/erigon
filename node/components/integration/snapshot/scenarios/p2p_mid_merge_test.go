@@ -659,8 +659,10 @@ func TestP2P_Swarm_MidMergeMany(t *testing.T) {
 		node.SetDevP2PENREntry(enr.BT(btPort))
 		node.EnableAutoPublishV2(1 * time.Second)
 
-		mp := &manyPeer{role: role, joinAt: joinAt, node: node,
-			manifestCount: &atomic.Int32{}, promotedCount: &atomic.Int32{}}
+		mp := &manyPeer{
+			role: role, joinAt: joinAt, node: node,
+			manifestCount: &atomic.Int32{}, promotedCount: &atomic.Int32{},
+		}
 		mc := mp.manifestCount
 		pc := mp.promotedCount
 		require.NoError(t, node.Bus.Subscribe(func(flow.PeerManifestReceived) { mc.Add(1) }))

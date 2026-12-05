@@ -42,17 +42,6 @@ func sampleReceipt() *Receipt {
 	}
 }
 
-func TestNewReceipt(t *testing.T) {
-	t.Parallel()
-	ok := NewReceipt(false, 21000)
-	require.Equal(t, ReceiptStatusSuccessful, ok.Status)
-	require.Equal(t, uint64(21000), ok.CumulativeGasUsed)
-	require.Equal(t, uint8(LegacyTxType), ok.Type)
-
-	failed := NewReceipt(true, 1)
-	require.Equal(t, ReceiptStatusFailed, failed.Status)
-}
-
 func TestReceipt_Copy(t *testing.T) {
 	t.Parallel()
 	require.Nil(t, (*Receipt)(nil).Copy())

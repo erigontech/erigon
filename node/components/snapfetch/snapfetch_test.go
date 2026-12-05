@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/node/components/integration/snapshot/harness"
 	"github.com/erigontech/erigon/node/components/snapfetch"
 	"github.com/erigontech/erigon/node/components/snapshotauth"
+	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/nodecfg"
@@ -160,10 +161,15 @@ func TestStartRefusesAPublisherRootedElsewhere(t *testing.T) {
 	publisher, offered := publish(t, "v1.0-accounts.0-2048.kv")
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	otherRoot := hex.EncodeToString(crypto.CompressPubkey(&key.PublicKey))
+	other, _, err := snapshotauth.EnsureNodeIdentity(t.Context(), t.TempDir(), "", key, nil, log.New())
+	require.NoError(t, err)
+	logs := t.TempDir()
+	raw, err := scid.MarshalLog(other.Log)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(logs, other.SCID+".json"), raw, 0o644))
 	dirs := datadir.New(t.TempDir())
 	pin(t, dirs, offered[0].name, offered[0].hash)
-	node := start(t, dirs, publisher, func(c *snapfetch.Config) { c.TrustRoots = otherRoot })
+	node := start(t, dirs, publisher, func(c *snapfetch.Config) { c.TrustRoots, c.IdentityLogDir = other.DID, logs })
 
 	requireRefused(t, node, "no configured trust root")
 }

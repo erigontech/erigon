@@ -21,37 +21,50 @@ import (
 	"crypto/sha256"
 	"fmt"
 
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 )
 
-// varsigHeader is varsig v1: ECDSA on secp256k1 over SHA2-256, DAG-CBOR
-// payload. Under it a signature is r || s in low-S form, with no recovery byte.
-var varsigHeader = []byte{0x34, 0x01, 0xec, 0x01, 0xe7, 0x01, 0x12, 0x71}
-
-const signatureLen = 64
+// signerSuite is the algorithm a signer's key belongs to, which is what
+// decides the varsig header its envelopes declare.
+func signerSuite(signer scid.Signer) (*scid.Suite, error) {
+	suite, err := scid.SuiteForKey(signer.PublicKey())
+	if err != nil {
+		return nil, fmt.Errorf("ucan: %w", err)
+	}
+	return suite, nil
+}
 
 func signBody(ctx context.Context, signer scid.Signer, body []byte) ([]byte, error) {
 	digest := sha256.Sum256(body)
-	sig, err := signer.Sign(ctx, digest[:])
+	sig, err := scid.SignDigest(ctx, signer, digest[:])
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("ucan: %w", err)
 	}
-	if len(sig) < signatureLen {
-		return nil, fmt.Errorf("ucan: signer returned %d bytes", len(sig))
-	}
-	return sig[:signatureLen], nil
+	return sig, nil
 }
 
-func signedByOneOf(body, sig []byte, authorities [][]byte) (bool, error) {
-	if len(sig) != signatureLen {
-		return false, fmt.Errorf("ucan: signature is %d bytes, want %d", len(sig), signatureLen)
+// verifyBody checks a signature against the authorities of the suite the body
+// declares.
+//
+// Only keys of that suite are tried. A header naming one algorithm over a
+// signature made by another is the swap the header exists to prevent, and it
+// has to be refused here rather than left to the chance that the lengths
+// disagree.
+func verifyBody(header, body, sig []byte, authorities [][]byte) (bool, error) {
+	suite, err := scid.SuiteForHeader(header)
+	if err != nil {
+		return false, fmt.Errorf("ucan: %w", err)
 	}
-	digest := sha256.Sum256(body)
+	declared := make([][]byte, 0, len(authorities))
 	for _, k := range authorities {
-		if crypto.VerifySignature(k, digest[:], sig) {
-			return true, nil
+		if s, err := scid.SuiteForKey(k); err == nil && s == suite {
+			declared = append(declared, k)
 		}
 	}
-	return false, nil
+	if len(declared) == 0 {
+		return false, fmt.Errorf("ucan: envelope declares %s but no authority holds a %s key",
+			suite.Name(), suite.Name())
+	}
+	digest := sha256.Sum256(body)
+	return scid.VerifyDigestByOneOf(declared, digest[:], sig), nil
 }

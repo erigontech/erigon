@@ -121,6 +121,10 @@ type Cfg struct {
 	// rollout / recovery); leave default for regular V2 nodes.
 	BootstrapFromPreverified bool
 
+	// SwarmAuth records that this node runs a closed swarm, so parts of the
+	// downloader that must not disclose what it holds can see it.
+	SwarmAuth bool
+
 	LogPrefix string
 }
 
@@ -138,10 +142,10 @@ func defaultTorrentClientConfig() *torrent.ClientConfig {
 	// better don't increase because erigon periodically producing "new seedable files" - and adding them to downloader.
 	// it must not impact chain tip sync - so, limit resources to minimum by default.
 	// but when downloader is started as a separated process - rise it to max
-	//torrentConfig.PieceHashersPerTorrent = dbg.EnvInt("DL_HASHERS", min(16, max(2, runtime.NumCPU()-2)))
+	// torrentConfig.PieceHashersPerTorrent = dbg.EnvInt("DL_HASHERS", min(16, max(2, runtime.NumCPU()-2)))
 
-	torrentConfig.MinDialTimeout = 6 * time.Second    //default: 3s
-	torrentConfig.HandshakesTimeout = 8 * time.Second //default: 4s
+	torrentConfig.MinDialTimeout = 6 * time.Second    // default: 3s
+	torrentConfig.HandshakesTimeout = 8 * time.Second // default: 4s
 
 	// This needs to be at least the chunk size of requests we expect to service for peers. This has
 	// been as high as 8 MiB unintentionally, but the piece size for all previous torrents has been
@@ -149,7 +153,7 @@ func defaultTorrentClientConfig() *torrent.ClientConfig {
 	// 3.2 when there are no 3.0 users.
 	torrentConfig.MaxAllocPeerRequestDataPerConn = max(torrentConfig.MaxAllocPeerRequestDataPerConn, DefaultPieceSize)
 
-	// enable dht. TODO: We want DHT.
+	// Off unless the operator asks: see applyCfgOpts.
 	torrentConfig.NoDHT = true
 
 	torrentConfig.Seed = true
@@ -158,13 +162,76 @@ func defaultTorrentClientConfig() *torrent.ClientConfig {
 	return torrentConfig
 }
 
+// applyCfgOpts puts the operator's choices onto a default config.
+func applyCfgOpts(torrentConfig *torrent.ClientConfig, opts NewCfgOpts) error {
+	if opts.UploadRateLimit.Ok {
+		torrentConfig.UploadRateLimiter = rate.NewLimiter(opts.UploadRateLimit.Value, 0)
+	}
+	for value := range opts.DownloadRateLimit.Iter {
+		switch value {
+		case rate.Inf:
+			torrentConfig.DownloadRateLimiter = nil
+		case 0:
+			torrentConfig.DialForPeerConns = false
+			torrentConfig.AcceptPeerConnections = false
+			fallthrough
+		default:
+			torrentConfig.DownloadRateLimiter = rate.NewLimiter(value, 0)
+		}
+	}
+
+	// Override value set by download rate-limit.
+	for value := range opts.DisableTrackers.Iter {
+		torrentConfig.DisableTrackers = value
+	}
+
+	for value := range opts.DisableTCP.Iter {
+		torrentConfig.DisableTCP = value
+	}
+
+	// A DHT announce tells anyone who asks which info-hashes this node holds,
+	// so for a private chain turning it on is a disclosure rather than a
+	// default.
+	for value := range opts.EnableDHT.Iter {
+		torrentConfig.NoDHT = !value
+	}
+
+	// An authorized swarm is reached over one QUIC socket this node owns, so
+	// the client's own sockets are taken away: a peer that cannot show a
+	// chain to a trust root is left with nothing to connect to, and a node
+	// that never attaches the socket serves nothing rather than falling back
+	// to open TCP.
+	for value := range opts.SwarmAuth.Iter {
+		if !value {
+			continue
+		}
+		if !torrentConfig.NoDHT {
+			return errors.New("an authorized swarm cannot use the DHT: a DHT announce tells " +
+				"anyone who asks which info-hashes this node holds, which is the disclosure " +
+				"authorization exists to prevent")
+		}
+		torrentConfig.DisableTCP = true
+		torrentConfig.DisableUTP = true
+		torrentConfig.HeaderObfuscationPolicy = PlaintextHandshakes
+	}
+	return nil
+}
+
+// PlaintextHandshakes keeps the torrent a connection is for readable, so a
+// node holding private torrents can refuse one before it is served.
+var PlaintextHandshakes = torrent.HeaderObfuscationPolicy{Preferred: false, RequirePreferred: true}
+
 // Typed abstraction to make it easier to get config parameters in. Can't pull flags directly due to
 // import cycles. cmd/util calls us... Move stuff into this struct as the crazy number of arguments
 // annoys you.
 type NewCfgOpts struct {
 	// If set, clobber the default torrent config value.
-	DisableTrackers          g.Option[bool]
-	DisableTCP               g.Option[bool]
+	DisableTrackers g.Option[bool]
+	EnableDHT       g.Option[bool]
+	DisableTCP      g.Option[bool]
+	// SwarmAuth closes the swarm: peers reach this node only over an
+	// authenticated QUIC socket, and only with a grant from a trust root.
+	SwarmAuth                g.Option[bool]
 	Verify                   bool
 	UploadRateLimit          g.Option[rate.Limit]
 	DownloadRateLimit        g.Option[rate.Limit]
@@ -210,29 +277,8 @@ func New(
 	// check if ipv6 is enabled
 	torrentConfig.DisableIPv6 = !getIpv6Enabled()
 
-	if opts.UploadRateLimit.Ok {
-		torrentConfig.UploadRateLimiter = rate.NewLimiter(opts.UploadRateLimit.Value, 0)
-	}
-	for value := range opts.DownloadRateLimit.Iter {
-		switch value {
-		case rate.Inf:
-			torrentConfig.DownloadRateLimiter = nil
-		case 0:
-			torrentConfig.DialForPeerConns = false
-			torrentConfig.AcceptPeerConnections = false
-			fallthrough
-		default:
-			torrentConfig.DownloadRateLimiter = rate.NewLimiter(value, 0)
-		}
-	}
-
-	// Override value set by download rate-limit.
-	for value := range opts.DisableTrackers.Iter {
-		torrentConfig.DisableTrackers = value
-	}
-
-	for value := range opts.DisableTCP.Iter {
-		torrentConfig.DisableTCP = value
+	if cfgErr := applyCfgOpts(torrentConfig, opts); cfgErr != nil {
+		return nil, cfgErr
 	}
 
 	var analogLevel analog.Level
@@ -263,7 +309,8 @@ func New(
 	var torrentLogCloser io.Closer
 	torrentLogFile, err := os.OpenFile(
 		filepath.Join(dirs.DataDir, "logs", "torrent.log"),
-		os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644,
+	)
 	if err == nil {
 		sw := &safeWriter{w: torrentLogFile}
 		torrentLogCloser = sw
@@ -273,7 +320,8 @@ func New(
 				AddSource:   true,
 				Level:       min(erigonToSlogLevel(verbosity), slog.LevelWarn),
 				ReplaceAttr: nil,
-			}))
+			}),
+		)
 	} else {
 		log.Error("error opening torrent log file", "err", err)
 	}
@@ -283,9 +331,9 @@ func New(
 	// Check torrent slogger levels and how they route through to erigon log, and anywhere else.
 	for _, level := range []slog.Level{
 		slog.LevelDebug,
-		//slog.LevelInfo,
-		//slog.LevelWarn,
-		//slog.LevelError,
+		// slog.LevelInfo,
+		// slog.LevelWarn,
+		// slog.LevelError,
 	} {
 		err = torrentConfig.Slogger.Handler().Handle(ctx, slog.NewRecord(time.Now(), level, "test torrent config slogger level", 0))
 		if err != nil {
@@ -299,7 +347,8 @@ func New(
 		// Only for deprecated analog.Logger stuff, if it comes up.
 		"anacrolix", analogLevel.LogString(),
 		// This should be the one applied to more modern logging in anacrolix/torrent.
-		"slog", slogLevel)
+		"slog", slogLevel,
+	)
 
 	cfg := Cfg{
 		Dirs:              dirs,
@@ -309,6 +358,7 @@ func New(
 		MdbxWriteMap:      mdbxWriteMap,
 		VerifyTorrentData: opts.Verify,
 		LogPrefix:         "[Downloader] ",
+		SwarmAuth:         opts.SwarmAuth.UnwrapOr(false),
 	}
 
 	cfg.WebSeedUrls = make([]string, 0, len(webseeds))
@@ -352,13 +402,15 @@ func LoadSnapshotsHashes(ctx context.Context, dirs datadir.Dirs, chainName strin
 		if err != nil {
 			return err
 		}
-		snapcfg.SetToml(chainName, haveToml, true)
+		if err := snapcfg.SetToml(chainName, haveToml, true); err != nil {
+			return fmt.Errorf("%s: %w", preverifiedPath, err)
+		}
 	} else {
 		// Fetch the snapshot hashes from the web
 		err := snapcfg.LoadRemotePreverified(ctx, chainName, forceChainTomlURL)
 		if err != nil {
 			log.Root().Crit("Snapshot hashes for supported networks was not loaded. Please check your network connection and/or GitHub status here https://www.githubstatus.com/", "chain", chainName, "err", err)
-			return fmt.Errorf("failed to fetch remote snapshot hashes for chain %s", chainName)
+			return fmt.Errorf("failed to fetch remote snapshot hashes for chain %s: %w", chainName, err)
 		}
 	}
 	cfg.Local = initialDownloadComplete
@@ -386,7 +438,7 @@ func getIpv6Enabled() bool {
 			return false
 		}
 		fileContent := strings.TrimSpace(string(file))
-		return fileContent != "0"
+		return fileContent == "0"
 	}
 
 	// TODO hotfix: for platforms other than linux disable ipv6

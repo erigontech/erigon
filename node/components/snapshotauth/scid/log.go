@@ -24,8 +24,6 @@ import (
 	"time"
 
 	"github.com/mr-tron/base58"
-
-	"github.com/erigontech/erigon/common/crypto"
 )
 
 // EntryParams are the inputs to a log entry.
@@ -144,6 +142,9 @@ func VerifyLog(entries []map[string]any) (*State, error) {
 	if err != nil {
 		return nil, err
 	}
+	if requireAcceptedKeysErr := requireAcceptedKeys(prevKeys); requireAcceptedKeysErr != nil {
+		return nil, fmt.Errorf("log genesis: %w", requireAcceptedKeysErr)
+	}
 	prevNext, err := nextKeyHashesOf(genesis)
 	if err != nil {
 		return nil, err
@@ -157,12 +158,15 @@ func VerifyLog(entries []map[string]any) (*State, error) {
 
 	for i, entry := range entries[1:] {
 		pos := i + 1
-		if err := verifyEntry(entry, prev, prevNext, pos); err != nil {
-			return nil, err
-		}
 		keys, err := updateKeysOf(entry)
 		if err != nil {
 			return nil, fmt.Errorf("log entry %d: %w", pos, err)
+		}
+		if requireAcceptedKeysErr := requireAcceptedKeys(keys); requireAcceptedKeysErr != nil {
+			return nil, fmt.Errorf("log entry %d: %w", pos, requireAcceptedKeysErr)
+		}
+		if verifyEntryErr := verifyEntry(entry, prev, prevNext, pos); verifyEntryErr != nil {
+			return nil, verifyEntryErr
 		}
 		next, err := nextKeyHashesOf(entry)
 		if err != nil {
@@ -263,15 +267,31 @@ func verifyEntry(entry, prev map[string]any, prevNext [][]byte, pos int) error {
 	// the signer: a signer holding its key elsewhere returns a plain
 	// signature with no recovery id, and recovery would make every such
 	// signature unverifiable.
-	if len(sig) < 64 {
-		return fmt.Errorf("log entry %d: signature is %d bytes", pos, len(sig))
-	}
+	// An entry stores the signature as the signer produced it, so for
+	// secp256k1 that includes the recovery byte the envelope strips.
 	for _, k := range keys {
-		if crypto.VerifySignature(k, digest, sig[:64]) {
+		suite, err := SuiteForKey(k)
+		if err != nil {
+			continue
+		}
+		canonical, ok := suite.SignatureDroppingRecoveryByte(sig)
+		if ok && suite.Verify(k, digest, canonical) {
 			return nil
 		}
 	}
 	return fmt.Errorf("log entry %d: signed by a key it does not name", pos)
+}
+
+// requireAcceptedKeys refuses a log that names any key in a suite the chain
+// has not adopted. The genesis entry is unsigned, so this is the only point
+// where its keys meet the policy.
+func requireAcceptedKeys(keys [][]byte) error {
+	for _, k := range keys {
+		if _, err := SuiteForKey(k); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func entryDigest(entry map[string]any) ([]byte, error) {

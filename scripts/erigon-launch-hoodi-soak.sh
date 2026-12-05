@@ -88,6 +88,12 @@ if [[ -n "${PUBLISHER_ENR:-}" ]]; then
   EXTRA_ARGS+=(--snap.bootstrap-from-preverified=false)
 fi
 
+# Unset, every node in the swarm takes the chain default, which is what ships.
+# Set it to pin both publishers and this consumer to one trie.
+if [[ -n "${SOAK_COMMITMENT_V3:-}" ]]; then
+  EXTRA_ARGS+=(--experimental.commitment-v3="$SOAK_COMMITMENT_V3")
+fi
+
 exec "$BIN" \
   --datadir="$DATADIR" \
   --chain=hoodi --prune.mode=minimal \

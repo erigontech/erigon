@@ -21,8 +21,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/erigontech/erigon/cl/clparams"
 )
 
 // TestOpenCaplinDatabase_CloseReleasesBothEnvs pins that closing releases the
@@ -36,16 +34,14 @@ func TestOpenCaplinDatabase_CloseReleasesBothEnvs(t *testing.T) {
 	dir := t.TempDir()
 	idxPath := filepath.Join(dir, "caplin-indexing")
 	blobPath := filepath.Join(dir, "caplin-blobs")
-	_, cfg, _, err := clparams.GetConfigsByNetworkName("mainnet")
-	require.NoError(t, err)
 
-	_, _, closeFn, err := OpenCaplinDatabase(t.Context(), cfg, idxPath, blobPath, nil, false)
+	_, _, closeFn, err := OpenCaplinDatabase(t.Context(), idxPath, blobPath, false)
 	require.NoError(t, err)
 	require.NotNil(t, closeFn, "caller needs a synchronous close before the next open")
 	closeFn()
 
 	require.NotPanics(t, func() {
-		_, _, closeAgain, err := OpenCaplinDatabase(t.Context(), cfg, idxPath, blobPath, nil, false)
+		_, _, closeAgain, err := OpenCaplinDatabase(t.Context(), idxPath, blobPath, false)
 		require.NoError(t, err)
 		closeAgain()
 	}, "reopening after close must succeed — a leaked env makes Restart fail with MDBX busy")

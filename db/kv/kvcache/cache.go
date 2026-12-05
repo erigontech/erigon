@@ -19,7 +19,6 @@ package kvcache
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -29,8 +28,10 @@ import (
 	btree2 "github.com/tidwall/btree"
 
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/diagnostics/metrics"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 )
@@ -46,7 +47,7 @@ type CacheValidationResult struct {
 }
 
 type Cache interface {
-	// View - returns CacheView consistent with given kv.Tx
+	// View uses tx as its database snapshot. A cache may overlay newer announcements.
 	View(ctx context.Context, tx kv.TemporalTx) (CacheView, error)
 	OnNewBlock(sc *remoteproto.StateChangeBatch)
 	Len() int
@@ -54,48 +55,46 @@ type Cache interface {
 }
 type CacheView interface {
 	Get(k []byte) ([]byte, error)
-	GetCode(k []byte) ([]byte, error)
+	// GetCode reads the bytecode at a 20-byte account address.
+	GetCode(address []byte) ([]byte, error)
 }
 
-// Coherent works on top of Database Transaction and pair Coherent+ReadTransaction must
-// provide "Serializable Isolation Level" semantic: all data form consistent db view at moment
-// when read transaction started, read data are immutable until end of read transaction, reader can't see newer updates
+// Coherent works on top of a database transaction and the pair Coherent+ReadTransaction must
+// provide "Serializable Isolation Level" semantics. All data form a consistent db view at the moment
+// when the read transaction started.
 //
 // Every time a new state change comes, we do the following:
-// - Check that prevBlockHeight and prevBlockHash match what is the top values we have, and if they don't we
-// invalidate the cache, because we missed some messages and cannot consider the cache coherent anymore.
-// - Clone the cache pointer (such that the previous pointer is still accessible, but new one shared the content with it),
-// apply state updates to the cloned cache pointer and save under the new identified made from blockHeight and blockHash.
-// - If there is a conditional variable corresponding to the identifier, remove it from the map and notify conditional
-// variable, waking up the read-only transaction waiting on it.
+// - Check whether the batch is complete. If it is incomplete, invalidate the cached values for this version,
+// because we missed some changes and cannot consider those values coherent anymore.
+// - When advancing to a new version with a complete batch, clone the previous version's trees if its root is canonical
+// (the previous root stays accessible and the two share unchanged data). Apply state updates to the root for this version.
+// - After applying the first batch for this version, close its ready channel, waking up the read-only
+// transactions waiting on it.
 //
-// On the other hand, whenever we have a cache miss (by looking at the top cache), we do the following:
-// - Once read the current block height and block hash (canonical) from underlying db transaction
-// - Construct the identifier from the current block height and block hash
-// - Look for the constructed identifier in the cache. If the identifier is found, use the corresponding
-// cache in conjunction with this read-only transaction (it will be consistent with it). If the identifier is
-// not found, it means that the transaction has been committed in Erigon, but the state update has not
-// arrived yet (as shown in the picture on the right). Insert conditional variable for this identifier and wait on
-// it until either cache with the given identifier appears, or timeout (indicating that the cache update
-// mechanism is broken and cache is likely invalidated).
+// On the other hand, whenever we open a cache view for a read-only transaction, we do the following:
+// - Read the current state version from the underlying db transaction
+// - Look for that version in the cache. If its root is missing, create an empty one.
+// - Use the corresponding cache in conjunction with this read-only transaction (it will be consistent with it).
+// If the write transaction has been committed in Erigon but the state update has not arrived yet, View can wait on
+// the root's ready channel. If the wait times out, use the view and read cache misses from the same transaction.
 //
 
-// Pair.Value == nil - is a marker of absense key in db
+// Element.V == nil - marks a key as absent in the db
 
 // Coherent
-// High-level guaranties:
-// - Keys/Values returned by cache are valid/immutable until end of db transaction
-// - CacheView is always coherent with given db transaction -
+// High-level guarantees:
+// - Values returned by cache are valid/immutable until end of db transaction
+// - CacheView is always coherent with the given db transaction
 //
-// Rules of set view.isCanonical value:
-//   - method View can't parent.Clone() - because parent view is not coherent with current kv.Tx
-//   - only OnNewBlock method may do parent.Clone() and apply StateChanges to create coherent view of kv.Tx
-//   - parent.Clone() can't be called if parent.isCanonical=false
-//   - only OnNewBlock method can set view.isCanonical=true
+// Rules for setting root.isCanonical:
+//   - method View can't copy the parent trees - because the parent may be stale for the current kv.Tx
+//   - only OnNewBlock may copy the parent trees and apply state changes to create a coherent view of kv.Tx
+//   - the parent trees can't be used for a new version if parent.isCanonical=false
+//   - only OnNewBlock can set root.isCanonical=true
 //
 // Rules of filling cache.stateEvict:
-//   - changes in Canonical View SHOULD reflect in stateEvict
-//   - changes in Non-Canonical View SHOULD NOT reflect in stateEvict
+//   - changes in the latest state version SHOULD reflect in stateEvict
+//   - changes in other state versions SHOULD NOT reflect in stateEvict
 type Coherent struct {
 	codeEvictLen         metrics.Gauge
 	codeKeys             metrics.Gauge
@@ -107,12 +106,12 @@ type Coherent struct {
 	hits                 metrics.Counter
 	codeHits             metrics.Counter
 	roots                map[uint64]*CoherentRoot
-	stateEvict           *ThreadSafeEvictionList
-	codeEvict            *ThreadSafeEvictionList
+	stateEvict           List
+	codeEvict            List
 	miss                 metrics.Counter
 	cfg                  CoherentConfig
 	latestStateVersionID uint64
-	lock                 sync.Mutex
+	lock                 sync.Mutex   // protects the cache trees and both eviction lists
 	waitExceededCount    atomic.Int32 // used as a circuit breaker to stop the cache waiting for new blocks
 }
 type CoherentRoot struct {
@@ -124,8 +123,8 @@ type CoherentRoot struct {
 	isCanonical     bool
 }
 
-// CoherentView - dumb object, which proxy all requests to Coherent object.
-// It's thread-safe, because immutable
+// CoherentView binds cache reads to one database transaction. Cache misses use
+// that transaction directly, so callers must serialize access to it.
 type CoherentView struct {
 	tx             kv.TemporalTx
 	cache          *Coherent
@@ -135,15 +134,19 @@ type CoherentView struct {
 func (c *CoherentView) Get(k []byte) ([]byte, error) {
 	return c.cache.Get(k, c.tx, c.stateVersionID)
 }
+
 func (c *CoherentView) GetAsOf(key []byte, ts uint64) (v []byte, ok bool, err error) {
 	return nil, false, nil
 }
-func (c *CoherentView) GetCode(k []byte) ([]byte, error) {
-	return c.cache.GetCode(k, c.tx, c.stateVersionID)
+
+func (c *CoherentView) GetCode(address []byte) ([]byte, error) {
+	return c.cache.GetCode(address, c.tx, c.stateVersionID)
 }
 
-var _ Cache = (*Coherent)(nil)         // compile-time interface check
-var _ CacheView = (*CoherentView)(nil) // compile-time interface check
+var (
+	_ Cache     = (*Coherent)(nil)     // compile-time interface check
+	_ CacheView = (*CoherentView)(nil) // compile-time interface check
+)
 
 const (
 	DEGREE    = 32
@@ -153,10 +156,10 @@ const (
 type CoherentConfig struct {
 	CacheSize       datasize.ByteSize
 	CodeCacheSize   datasize.ByteSize
-	WaitForNewBlock bool // should we wait 10ms for a new block message to arrive when calling View?
+	WaitForNewBlock bool
 	WithStorage     bool
 	MetricsLabel    string
-	NewBlockWait    time.Duration // how long wait
+	NewBlockWait    time.Duration // maximum wait for a matching batch when WaitForNewBlock is enabled
 	KeepViews       uint64        // keep in memory up to this amount of views, evict older
 	LocalCache      Cache
 }
@@ -178,8 +181,6 @@ func New(cfg CoherentConfig) *Coherent {
 
 	return &Coherent{
 		roots:        map[uint64]*CoherentRoot{},
-		stateEvict:   &ThreadSafeEvictionList{l: NewList()},
-		codeEvict:    &ThreadSafeEvictionList{l: NewList()},
 		cfg:          cfg,
 		miss:         metrics.GetOrCreateCounter(fmt.Sprintf(`cache_total{result="miss",name=%q}`, cfg.MetricsLabel)),
 		hits:         metrics.GetOrCreateCounter(fmt.Sprintf(`cache_total{result="hit",name=%q}`, cfg.MetricsLabel)),
@@ -212,11 +213,11 @@ func (c *Coherent) selectOrCreateRoot(versionID uint64) *CoherentRoot {
 }
 
 // advanceRoot - used for advancing root onNewBlock
-func (c *Coherent) advanceRoot(stateVersionID uint64) (r *CoherentRoot) {
+func (c *Coherent) advanceRoot(stateVersionID uint64, incomplete bool) (r *CoherentRoot) {
 	r, rootExists := c.roots[stateVersionID]
 
-	// if nothing has progressed just return the existing root
-	if c.latestStateVersionID == stateVersionID && rootExists {
+	// Missing changes invalidate cached values even when the state version is repeated.
+	if !incomplete && c.latestStateVersionID == stateVersionID && rootExists {
 		return r
 	}
 
@@ -225,14 +226,14 @@ func (c *Coherent) advanceRoot(stateVersionID uint64) (r *CoherentRoot) {
 		c.roots[stateVersionID] = r
 	}
 
-	if prevView, ok := c.roots[stateVersionID-1]; ok && prevView.isCanonical {
+	if prevView, ok := c.roots[stateVersionID-1]; !incomplete && ok && prevView.isCanonical {
 		//log.Info("advance: clone", "from", viewID-1, "to", viewID)
 		r.cache = prevView.cache.Copy()
 		r.codeCache = prevView.codeCache.Copy()
 	} else {
 		c.stateEvict.Init()
 		c.codeEvict.Init()
-		if r.cache == nil {
+		if r.cache == nil || incomplete {
 			//log.Info("advance: new", "to", viewID)
 			r.cache = btree2.NewBTreeG(Less)
 			r.codeCache = btree2.NewBTreeG(Less)
@@ -269,41 +270,41 @@ func (c *Coherent) OnNewBlock(stateChanges *remoteproto.StateChangeBatch) {
 	defer c.lock.Unlock()
 	c.waitExceededCount.Store(0) // reset the circuit breaker
 	id := stateChanges.StateVersionId
-	r := c.advanceRoot(id)
+	r := c.advanceRoot(id, stateChanges.StateChangesIncomplete)
 
 	for _, sc := range stateChanges.ChangeBatch {
-		for i := range sc.Changes {
-			switch sc.Changes[i].Action {
+		for _, change := range sc.Changes {
+			switch change.Action {
 			case remoteproto.Action_UPSERT:
-				addr := gointerfaces.ConvertH160toAddress(sc.Changes[i].Address)
-				v := sc.Changes[i].Data
-				c.add(addr[:], v, r, id)
-			case remoteproto.Action_UPSERT_CODE:
-				addr := gointerfaces.ConvertH160toAddress(sc.Changes[i].Address)
-				v := sc.Changes[i].Data
-				c.add(addr[:], v, r, id)
-				k := crypto.Keccak256Hash(sc.Changes[i].Code)
-				c.addCode(k[:], sc.Changes[i].Code, r, id)
+				addr := gointerfaces.ConvertH160toAddress(change.Address)
+				c.add(addr[:], change.Data, r, id)
+			case remoteproto.Action_UPSERT_CODE, remoteproto.Action_CODE:
+				addr := gointerfaces.ConvertH160toAddress(change.Address)
+				if change.Action == remoteproto.Action_UPSERT_CODE {
+					c.add(addr[:], change.Data, r, id)
+				} else {
+					// A code-only change carries no account record with the new hash.
+					c.evictKey(addr[:], r)
+				}
+				hash := crypto.Keccak256Hash(change.Code)
+				c.addCode(hash[:], change.Code, r, id)
 			case remoteproto.Action_REMOVE:
-				addr := gointerfaces.ConvertH160toAddress(sc.Changes[i].Address)
+				addr := gointerfaces.ConvertH160toAddress(change.Address)
+				// WithStorage controls how the cache handles individual slot notifications.
+				// Reads can cache slots even when it is off, so evict every slot for this address.
+				c.evictStorage(addr[:], r)
 				c.add(addr[:], nil, r, id)
 			case remoteproto.Action_STORAGE:
-				//skip, will check later
-			case remoteproto.Action_CODE:
-				k := crypto.Keccak256Hash(sc.Changes[i].Code)
-				c.addCode(k[:], sc.Changes[i].Code, r, id)
+				// skip, will check later
 			default:
 				panic("not implemented yet")
 			}
-			if c.cfg.WithStorage && len(sc.Changes[i].StorageChanges) > 0 {
-				addr := gointerfaces.ConvertH160toAddress(sc.Changes[i].Address)
-				for _, change := range sc.Changes[i].StorageChanges {
-					loc := gointerfaces.ConvertH256ToHash(change.Location)
-					k := make([]byte, 20+8+32)
-					copy(k, addr[:])
-					binary.BigEndian.PutUint64(k[20:], sc.Changes[i].Incarnation)
-					copy(k[20+8:], loc[:])
-					c.add(k, change.Data, r, id)
+			if c.cfg.WithStorage && len(change.StorageChanges) > 0 {
+				addr := gointerfaces.ConvertH160toAddress(change.Address)
+				for _, slot := range change.StorageChanges {
+					loc := gointerfaces.ConvertH256ToHash(slot.Location)
+					// evict, don't cache: a later selfdestruct in the same block can undo this write
+					c.evictKey(append(addr[:], loc[:]...), r)
 				}
 			}
 		}
@@ -345,8 +346,7 @@ func (c *Coherent) View(ctx context.Context, tx kv.TemporalTx) (CacheView, error
 }
 
 func (c *Coherent) getFromCache(k []byte, id uint64, domain kv.Domain) (*Element, *CoherentRoot, error) {
-	// using the full lock here rather than RLock as RLock causes a lot of calls to runtime.usleep degrading
-	// performance under load
+	// A cache hit in the latest root can change the eviction order.
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
@@ -367,8 +367,9 @@ func (c *Coherent) getFromCache(k []byte, id uint64, domain kv.Domain) (*Element
 	}
 	return it, r, nil
 }
+
 func (c *Coherent) Get(k []byte, tx kv.TemporalTx, id uint64) (v []byte, err error) {
-	//TODO: Get must accept from user Domain parameter
+	// TODO: Get must accept from user Domain parameter
 	it, r, err := c.getFromCache(k, id, kv.AccountsDomain)
 	if err != nil {
 		return nil, err
@@ -382,11 +383,7 @@ func (c *Coherent) Get(k []byte, tx kv.TemporalTx, id uint64) (v []byte, err err
 
 	c.miss.Inc()
 
-	if len(k) == 20 {
-		v, _, err = tx.GetLatest(kv.AccountsDomain, k, kv.GetLatestOptions{})
-	} else {
-		v, _, err = tx.GetLatest(kv.StorageDomain, k, kv.GetLatestOptions{})
-	}
+	v, _, err = tx.GetLatest(stateDomain(k), k, kv.GetLatestOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -402,44 +399,77 @@ func (c *Coherent) Get(k []byte, tx kv.TemporalTx, id uint64) (v []byte, err err
 	return v, nil
 }
 
-func (c *Coherent) GetCode(k []byte, tx kv.TemporalTx, id uint64) (v []byte, err error) {
-	it, r, err := c.getFromCache(k, id, kv.CodeDomain)
+// GetCode uses the account's code hash to look up cached bytecode and its address to read the database.
+func (c *Coherent) GetCode(address []byte, tx kv.TemporalTx, id uint64) (v []byte, err error) {
+	if len(address) != length.Addr {
+		return nil, fmt.Errorf("invalid code lookup address length %d", len(address))
+	}
+	account, err := c.Get(address, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	codeHash := accounts.DeserialiseV3CodeHash(account)
+	if codeHash == nil {
+		return nil, nil
+	}
+	it, r, err := c.getFromCache(codeHash, id, kv.CodeDomain)
 	if err != nil {
 		return nil, err
 	}
 
 	if it != nil {
-		//fmt.Printf("from cache:  %#x,%x\n", k, it.(*Element).V)
 		c.codeHits.Inc()
 		return it.V, nil
 	}
 	c.codeMiss.Inc()
 
-	v, _, err = tx.GetLatest(kv.CodeDomain, k, kv.GetLatestOptions{})
-	if err != nil {
+	v, _, err = tx.GetLatest(kv.CodeDomain, address, kv.GetLatestOptions{})
+	if err != nil || len(v) == 0 {
 		return nil, err
 	}
-	//fmt.Printf("from db: %#x,%x\n", k, v)
+	hash := crypto.Keccak256Hash(v)
+	if !bytes.Equal(hash[:], codeHash) {
+		return nil, fmt.Errorf("code at %x does not match account code hash %x", address, codeHash)
+	}
 
 	c.lock.Lock()
 	defer c.lock.Unlock()
-	v = c.addCode(bytes.Clone(k), bytes.Clone(v), r, id).V
+	v = c.addCode(bytes.Clone(codeHash), bytes.Clone(v), r, id).V
 	return v, nil
 }
+
+func (c *Coherent) evictKey(k []byte, r *CoherentRoot) {
+	if e, ok := r.cache.Delete(&Element{K: k}); ok {
+		c.stateEvict.Remove(e)
+	}
+}
+
+func (c *Coherent) evictStorage(address []byte, r *CoherentRoot) {
+	first := append(bytes.Clone(address), make([]byte, length.Hash)...)
+	last := append(bytes.Clone(address), bytes.Repeat([]byte{0xff}, length.Hash)...)
+	deleted := r.cache.DeleteRange(&Element{K: first}, &Element{K: last}, &btree2.DeleteRangeOptions{MaxInclusive: true})
+	deleted.Scan(func(e *Element) bool {
+		c.stateEvict.Remove(e)
+		return true
+	})
+}
+
 func (c *Coherent) removeOldest(r *CoherentRoot) {
-	e := c.stateEvict.Oldest()
+	e := c.stateEvict.Back()
 	if e != nil {
 		c.stateEvict.Remove(e)
 		r.cache.Delete(e)
 	}
 }
+
 func (c *Coherent) removeOldestCode(r *CoherentRoot) {
-	e := c.codeEvict.Oldest()
+	e := c.codeEvict.Back()
 	if e != nil {
 		c.codeEvict.Remove(e)
 		r.codeCache.Delete(e)
 	}
 }
+
 func (c *Coherent) add(k, v []byte, r *CoherentRoot, id uint64) *Element {
 	it := &Element{K: k, V: v}
 
@@ -460,6 +490,7 @@ func (c *Coherent) add(k, v []byte, r *CoherentRoot, id uint64) *Element {
 
 	return it
 }
+
 func (c *Coherent) addCode(k, v []byte, r *CoherentRoot, id uint64) *Element {
 	it := &Element{K: k, V: v}
 	replaced, _ := r.codeCache.Set(it)
@@ -479,8 +510,9 @@ func (c *Coherent) addCode(k, v []byte, r *CoherentRoot, id uint64) *Element {
 	return it
 }
 
+// ValidateCurrentRoot checks cached entries against the database. For bytecode
+// cached by hash, it checks that the bytes hash to the cache key.
 func (c *Coherent) ValidateCurrentRoot(ctx context.Context, tx kv.TemporalTx) (*CacheValidationResult, error) {
-
 	result := &CacheValidationResult{
 		Enabled:          true,
 		RequestCancelled: false,
@@ -500,8 +532,8 @@ func (c *Coherent) ValidateCurrentRoot(ctx context.Context, tx kv.TemporalTx) (*
 
 	result.LatestStateID = stateID
 
-	// if the latest view id in the cache is not the same as the tx or one below it
-	// then the cache will be a new one for the next call so return early
+	// Comparing an older cache root with a newer database snapshot can report
+	// false mismatches and cause valid cache entries to be cleared.
 	if stateID > c.latestStateVersionID {
 		result.LatestStateBehind = true
 		return result, nil
@@ -525,7 +557,7 @@ func (c *Coherent) ValidateCurrentRoot(ctx context.Context, tx kv.TemporalTx) (*
 
 	clearCache := false
 
-	compare := func(cache *btree2.BTreeG[*Element], domain kv.Domain) (bool, [][]byte, error) {
+	compare := func(cache *btree2.BTreeG[*Element], domainOf func(k []byte) kv.Domain) (bool, [][]byte, error) {
 		keys := make([][]byte, 0)
 
 		for {
@@ -534,13 +566,19 @@ func (c *Coherent) ValidateCurrentRoot(ctx context.Context, tx kv.TemporalTx) (*
 				break
 			}
 
-			// check the db
-			inDb, _, err := tx.GetLatest(domain, val.K, kv.GetLatestOptions{})
-			if err != nil {
-				return false, keys, err
+			domain := domainOf(val.K)
+			var matches bool
+			if domain == kv.CodeDomain {
+				hash := crypto.Keccak256Hash(val.V)
+				matches = bytes.Equal(val.K, hash[:])
+			} else {
+				inDb, _, err := tx.GetLatest(domain, val.K, kv.GetLatestOptions{})
+				if err != nil {
+					return false, keys, err
+				}
+				matches = bytes.Equal(inDb, val.V)
 			}
-
-			if !bytes.Equal(inDb, val.V) {
+			if !matches {
 				keys = append(keys, val.K)
 				clearCache = true
 			}
@@ -557,7 +595,7 @@ func (c *Coherent) ValidateCurrentRoot(ctx context.Context, tx kv.TemporalTx) (*
 
 	cache, codeCache := c.cloneCaches(root)
 
-	cancelled, keys, err := compare(cache, kv.AccountsDomain)
+	cancelled, keys, err := compare(cache, stateDomain)
 	if err != nil {
 		return nil, err
 	}
@@ -567,17 +605,7 @@ func (c *Coherent) ValidateCurrentRoot(ctx context.Context, tx kv.TemporalTx) (*
 		return result, nil
 	}
 
-	cancelled, keys, err = compare(cache, kv.StorageDomain)
-	if err != nil {
-		return nil, err
-	}
-	result.StateKeysOutOfSync = keys
-	if cancelled {
-		result.RequestCancelled = true
-		return result, nil
-	}
-
-	cancelled, keys, err = compare(codeCache, kv.CodeDomain)
+	cancelled, keys, err = compare(codeCache, func([]byte) kv.Domain { return kv.CodeDomain })
 	if err != nil {
 		return nil, err
 	}
@@ -593,6 +621,13 @@ func (c *Coherent) ValidateCurrentRoot(ctx context.Context, tx kv.TemporalTx) (*
 	result.CacheCleared = clearCache
 
 	return result, nil
+}
+
+func stateDomain(k []byte) kv.Domain {
+	if len(k) == 20 {
+		return kv.AccountsDomain
+	}
+	return kv.StorageDomain
 }
 
 func (c *Coherent) cloneCaches(r *CoherentRoot) (cache *btree2.BTreeG[*Element], codeCache *btree2.BTreeG[*Element]) {
@@ -630,13 +665,14 @@ func (c *Coherent) evictRoots() {
 		delete(c.roots, txID)
 	}
 }
+
 func (c *Coherent) Len() int {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	if c.latestStateView == nil {
 		return 0
 	}
-	return c.latestStateView.cache.Len() //todo: is it same with cache.len()?
+	return c.latestStateView.cache.Len() // todo: is it same with cache.len()?
 }
 
 // Element is an element of a linked list.
@@ -658,55 +694,6 @@ type Element struct {
 func (e *Element) Size() int { return len(e.K) + len(e.V) }
 
 func Less(a, b *Element) bool { return bytes.Compare(a.K, b.K) < 0 }
-
-type ThreadSafeEvictionList struct {
-	l    *List
-	lock sync.Mutex
-}
-
-func (l *ThreadSafeEvictionList) Init() {
-	l.lock.Lock()
-	l.l.Init()
-	l.lock.Unlock()
-}
-func (l *ThreadSafeEvictionList) PushFront(e *Element) {
-	l.lock.Lock()
-	l.l.PushFront(e)
-	l.lock.Unlock()
-}
-
-func (l *ThreadSafeEvictionList) MoveToFront(e *Element) {
-	l.lock.Lock()
-	l.l.MoveToFront(e)
-	l.lock.Unlock()
-}
-
-func (l *ThreadSafeEvictionList) Remove(e *Element) {
-	l.lock.Lock()
-	l.l.Remove(e)
-	l.lock.Unlock()
-}
-
-func (l *ThreadSafeEvictionList) Oldest() *Element {
-	l.lock.Lock()
-	e := l.l.Back()
-	l.lock.Unlock()
-	return e
-}
-
-func (l *ThreadSafeEvictionList) Len() int {
-	l.lock.Lock()
-	length := l.l.Len()
-	l.lock.Unlock()
-	return length
-}
-
-func (l *ThreadSafeEvictionList) Size() int {
-	l.lock.Lock()
-	size := l.l.Size()
-	l.lock.Unlock()
-	return size
-}
 
 // ========= copypaste of List implementation from stdlib ========
 
@@ -742,9 +729,6 @@ func (l *List) Init() *List {
 	l.size = 0
 	return l
 }
-
-// New returns an initialized list.
-func NewList() *List { return new(List).Init() }
 
 // Len returns the number of elements of list l.
 // The complexity is O(1).

@@ -23,7 +23,6 @@ import (
 	"testing"
 
 	"github.com/holiman/uint256"
-	"github.com/jinzhu/copier"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/chain"
@@ -31,16 +30,8 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 )
 
-func copyConfig(original *chain.Config) *chain.Config {
-	var copy chain.Config
-	if err := copier.CopyWithOption(&copy, original, copier.Option{DeepCopy: true}); err != nil {
-		panic(err)
-	}
-	return &copy
-}
-
 func config() *chain.Config {
-	config := copyConfig(chain.AllProtocolChanges)
+	config := chain.AllProtocolChanges.Copy()
 	config.LondonBlock = common.NewUint64(5)
 	return config
 }
@@ -101,25 +92,31 @@ func TestBlockGasLimits(t *testing.T) {
 
 // TestCalcBaseFee assumes all blocks are 1559-blocks
 func TestCalcBaseFee(t *testing.T) {
+	initial := uint256.NewInt(params.InitialBaseFee)
+	large := uint256.MustFromHex("0x1000000000000000000000000000000000000000000000000000000000007") // 2^240 + 7
 	tests := []struct {
-		parentBaseFee   uint64
+		parentBaseFee   *uint256.Int
 		parentGasLimit  uint64
 		parentGasUsed   uint64
-		expectedBaseFee uint64
+		expectedBaseFee *uint256.Int
 	}{
-		{params.InitialBaseFee, 20000000, 10000000, params.InitialBaseFee}, // usage == target
-		{params.InitialBaseFee, 20000000, 9000000, 987500000},              // usage below target
-		{params.InitialBaseFee, 20000000, 11000000, 1012500000},            // usage above target
+		{initial, 20000000, 10000000, initial},                    // usage == target
+		{initial, 20000000, 9000000, uint256.NewInt(987500000)},   // usage below target
+		{initial, 20000000, 11000000, uint256.NewInt(1012500000)}, // usage above target
+
+		{large, 30000000, 0, uint256.MustFromHex("0xe00000000000000000000000000000000000000000000000000000000007")},         // usage below target
+		{large, 30000000, 21000, uint256.MustFromHex("0xe00b780346dc5d63886594af4f0d844d013a92a305532617c1bda5119ce7")},     // dividing by the denominator before the scaling gives one wei more
+		{large, 30000000, 30000000, uint256.MustFromHex("0x1200000000000000000000000000000000000000000000000000000000007")}, // usage above target
 	}
 	for i, test := range tests {
 		parent := &types.Header{
 			Number:   *common.Num32,
 			GasLimit: test.parentGasLimit,
 			GasUsed:  test.parentGasUsed,
-			BaseFee:  uint256.NewInt(test.parentBaseFee),
+			BaseFee:  test.parentBaseFee.Clone(),
 		}
-		if have, want := CalcBaseFee(config(), parent), uint256.NewInt(test.expectedBaseFee); have.Cmp(want) != 0 {
-			t.Errorf("test %d: have %d  want %d, ", i, have, want)
+		if have := CalcBaseFee(config(), parent); have.Cmp(test.expectedBaseFee) != 0 {
+			t.Errorf("test %d: have %s want %s", i, have.Hex(), test.expectedBaseFee.Hex())
 		}
 	}
 }

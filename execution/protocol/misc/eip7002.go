@@ -18,6 +18,7 @@ package misc
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
@@ -26,7 +27,7 @@ import (
 )
 
 // See https://github.com/ethereum/EIPs/blob/master/EIPS/eip-7002.md#system-call
-func DequeueWithdrawalRequests7002(syscall rules.SystemCall, state *state.IntraBlockState, withdrawalRequestAddress accounts.Address) (*types.FlatRequest, error) {
+func DequeueWithdrawalRequests7002(syscall rules.SystemCall, state *state.TransactionState, withdrawalRequestAddress accounts.Address) (*types.FlatRequest, error) {
 	codeSize, err := state.GetCodeSize(withdrawalRequestAddress)
 	if err != nil {
 		return nil, err
@@ -41,7 +42,7 @@ func DequeueWithdrawalRequests7002(syscall rules.SystemCall, state *state.IntraB
 	}
 	if res != nil {
 		// Just append the contract output
-		return &types.FlatRequest{Type: types.WithdrawalRequestType, RequestData: res}, nil
+		return &types.FlatRequest{Type: types.WithdrawalRequestType, RequestData: slices.Clone(res)}, nil
 	}
 	return nil, nil
 }

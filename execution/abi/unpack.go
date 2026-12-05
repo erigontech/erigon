@@ -36,32 +36,49 @@ var (
 	MaxInt256 = new(big.Int).Sub(new(big.Int).Lsh(common.Big1, 255), common.Big1)
 )
 
+var errBadInteger = errors.New("abi: improperly encoded integer value")
+
 // ReadInteger reads the integer based on its kind and returns the appropriate value.
-func ReadInteger(typ Type, b []byte) any {
+// It expects b to be exactly one ABI word and returns an error if the bytes above
+// the type's size are not the zero or sign extension of the value, instead of
+// silently truncating the word.
+func ReadInteger(typ Type, b []byte) (any, error) {
+	if len(b) != 32 {
+		return nil, errBadInteger
+	}
+	pad, n := byte(0), 32-typ.Size/8
+	if typ.T == IntTy && b[n]&0x80 != 0 {
+		pad = 0xff
+	}
+	for _, c := range b[:n] {
+		if c != pad {
+			return nil, errBadInteger
+		}
+	}
 	if typ.T == UintTy {
 		switch typ.Size {
 		case 8:
-			return b[len(b)-1]
+			return b[len(b)-1], nil
 		case 16:
-			return binary.BigEndian.Uint16(b[len(b)-2:])
+			return binary.BigEndian.Uint16(b[len(b)-2:]), nil
 		case 32:
-			return binary.BigEndian.Uint32(b[len(b)-4:])
+			return binary.BigEndian.Uint32(b[len(b)-4:]), nil
 		case 64:
-			return binary.BigEndian.Uint64(b[len(b)-8:])
+			return binary.BigEndian.Uint64(b[len(b)-8:]), nil
 		default:
 			// the only case left for unsigned integer is uint256.
-			return new(big.Int).SetBytes(b)
+			return new(big.Int).SetBytes(b), nil
 		}
 	}
 	switch typ.Size {
 	case 8:
-		return int8(b[len(b)-1])
+		return int8(b[len(b)-1]), nil
 	case 16:
-		return int16(binary.BigEndian.Uint16(b[len(b)-2:]))
+		return int16(binary.BigEndian.Uint16(b[len(b)-2:])), nil
 	case 32:
-		return int32(binary.BigEndian.Uint32(b[len(b)-4:]))
+		return int32(binary.BigEndian.Uint32(b[len(b)-4:])), nil
 	case 64:
-		return int64(binary.BigEndian.Uint64(b[len(b)-8:]))
+		return int64(binary.BigEndian.Uint64(b[len(b)-8:])), nil
 	default:
 		// the only case left for integer is int256
 		// big.SetBytes can't tell if a number is negative or positive in itself.
@@ -73,7 +90,7 @@ func ReadInteger(typ Type, b []byte) any {
 			ret.Add(ret, common.Big1)
 			ret.Neg(ret)
 		}
-		return ret
+		return ret, nil
 	}
 }
 
@@ -119,7 +136,6 @@ func ReadFixedBytes(t Type, word []byte) (any, error) {
 
 	reflect.Copy(array, reflect.ValueOf(word[0:t.Size]))
 	return array.Interface(), nil
-
 }
 
 // forEachUnpack iteratively unpack elements.
@@ -240,7 +256,7 @@ func toGoType(index int, t Type, output []byte) (any, error) {
 	case StringTy: // variable arrays are written at the end of the return bytes
 		return string(output[begin : begin+length]), nil
 	case IntTy, UintTy:
-		return ReadInteger(t, returnOutput), nil
+		return ReadInteger(t, returnOutput)
 	case BoolTy:
 		return readBool(returnOutput)
 	case AddressTy:

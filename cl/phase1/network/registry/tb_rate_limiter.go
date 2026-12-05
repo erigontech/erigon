@@ -1,7 +1,7 @@
 package registry
 
 import (
-	"context"
+	"maps"
 	"sync"
 	"time"
 
@@ -11,13 +11,14 @@ import (
 type timeBasedRateLimiter struct {
 	duration    time.Duration
 	start       time.Time
-	maxRequests int
+	maxRequests func() int
+	limit       int
 	counter     int
 
 	mu sync.Mutex
 }
 
-func newTimeBasedRateLimiter(duration time.Duration, maxRequests int) *timeBasedRateLimiter {
+func newTimeBasedRateLimiter(duration time.Duration, maxRequests func() int) *timeBasedRateLimiter {
 	return &timeBasedRateLimiter{
 		duration:    duration,
 		maxRequests: maxRequests,
@@ -31,15 +32,58 @@ func (r *timeBasedRateLimiter) tryAcquire() bool {
 
 	if time.Since(r.start) > r.duration {
 		r.start = time.Now()
+		r.limit = r.maxRequests()
 		r.counter = 0
 	}
 
-	if r.counter < r.maxRequests {
+	if r.counter < r.limit {
 		r.counter++
 		return true
 	}
 
 	return false
+}
+
+// peerLimiterNow is the clock of new per-peer limiters, so that a test can keep a registered limiter in one window.
+var peerLimiterNow = time.Now
+
+// peerTimeBasedRateLimiter gives every key its own counter. All keys share one window and one limit, read once per
+// window.
+type peerTimeBasedRateLimiter struct {
+	mu          sync.Mutex
+	duration    time.Duration
+	maxRequests func() int
+	start       time.Time
+	limit       int
+	counters    map[string]int
+	now         func() time.Time
+}
+
+func newPeerTimeBasedRateLimiter(duration time.Duration, maxRequests func() int) *peerTimeBasedRateLimiter {
+	return &peerTimeBasedRateLimiter{
+		duration:    duration,
+		maxRequests: maxRequests,
+		counters:    make(map[string]int),
+		now:         peerLimiterNow,
+	}
+}
+
+func (r *peerTimeBasedRateLimiter) tryAcquire(key string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := r.now()
+	if now.Sub(r.start) > r.duration {
+		r.start = now
+		r.limit = r.maxRequests()
+		r.counters = make(map[string]int)
+	}
+
+	if r.counters[key] >= r.limit {
+		return false
+	}
+	r.counters[key]++
+	return true
 }
 
 type tokenBucketLimiter struct {
@@ -48,55 +92,41 @@ type tokenBucketLimiter struct {
 }
 
 type tokenBucketRateLimiter struct {
-	limiter map[string]tokenBucketLimiter
-	mu      sync.Mutex
-	rate    rate.Limit
-	burst   int
+	limiter   map[string]*tokenBucketLimiter
+	mu        sync.Mutex
+	rate      rate.Limit
+	burst     int
+	lastSweep time.Time
+	now       func() time.Time
 }
 
-func newTokenBucketRateLimiter(ctx context.Context, ratePerSecond float64, burst int) *tokenBucketRateLimiter {
-	tb := &tokenBucketRateLimiter{
-		limiter: make(map[string]tokenBucketLimiter),
-		mu:      sync.Mutex{},
+func newTokenBucketRateLimiter(ratePerSecond float64, burst int) *tokenBucketRateLimiter {
+	return &tokenBucketRateLimiter{
+		limiter: make(map[string]*tokenBucketLimiter),
 		rate:    rate.Limit(ratePerSecond),
 		burst:   burst,
+		now:     time.Now,
 	}
-	go tb.cleanup(ctx)
-	return tb
 }
 
 func (r *tokenBucketRateLimiter) acquire(key string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	now := r.now()
+	if now.Sub(r.lastSweep) > 10*time.Second {
+		r.lastSweep = now
+		maps.DeleteFunc(r.limiter, func(_ string, l *tokenBucketLimiter) bool {
+			return now.Sub(l.lastAccess) > 3*time.Minute
+		})
+	}
+
 	limiter, ok := r.limiter[key]
 	if !ok {
-		limiter.limiter = rate.NewLimiter(r.rate, r.burst)
+		limiter = &tokenBucketLimiter{limiter: rate.NewLimiter(r.rate, r.burst)}
 		r.limiter[key] = limiter
 	}
 
-	limiter.lastAccess = time.Now()
-	return limiter.limiter.Allow()
-}
-
-func (r *tokenBucketRateLimiter) cleanup(ctx context.Context) {
-	ticker := time.NewTicker(10 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			r.mu.Lock()
-			clear(r.limiter)
-			r.mu.Unlock()
-			return
-		case <-ticker.C:
-		}
-		r.mu.Lock()
-		for key, limiter := range r.limiter {
-			if time.Since(limiter.lastAccess) > 3*time.Minute {
-				delete(r.limiter, key)
-			}
-		}
-		r.mu.Unlock()
-	}
+	limiter.lastAccess = now
+	return limiter.limiter.AllowN(now, 1)
 }

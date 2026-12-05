@@ -39,7 +39,7 @@ func TestAddress_NilZeroValue(t *testing.T) {
 	require.False(t, a.IsNil())
 	require.False(t, a.IsZero())
 	require.Equal(t, common.HexToAddress("0x00000000000000000000000000000000000000ff"), a.Value())
-	require.Equal(t, a.Value(), a.Handle().Value())
+	require.Equal(t, a, InternAddress(a.Value()))
 	require.Equal(t, a.Value().String(), a.String())
 }
 

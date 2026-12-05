@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/db/downloader"
+	"github.com/erigontech/erigon/node/components/cidstore"
 	"github.com/erigontech/erigon/node/components/sentry"
 	"github.com/erigontech/erigon/node/components/snapshotauth"
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
@@ -241,11 +242,19 @@ func makeSignedPeer(t *testing.T, peerKey *ecdsa.PrivateKey, ct enr.Manifest, en
 // returns the path. dir is supplied by the caller so its lifetime is
 // controlled (avoids cleanup-vs-fetch races at test teardown).
 func writeV2Manifest(t *testing.T, dir, name, bundleHashHex, logHashHex string) string {
+	return writeV2ManifestNaming(t, dir, name, bundleHashHex, logHashHex, "", "")
+}
+
+// writeV2ManifestNaming also names the sidecars by content, which is what a
+// current publisher does. Empty CIDs stand for a publisher that predates them.
+func writeV2ManifestNaming(t *testing.T, dir, name, bundleHashHex, logHashHex, bundleCID, logCID string) string {
 	t.Helper()
 	v2 := downloader.ChainTomlV2{
 		Version:           2,
 		AuthorityUCANHash: bundleHashHex,
+		AuthorityUCANCID:  bundleCID,
 		IdentityLogHash:   logHashHex,
+		IdentityLogCID:    logCID,
 		Domains: map[string]*downloader.DomainManifest{
 			"accounts": {
 				Coverage: [2]uint64{0, 2048},
@@ -336,8 +345,10 @@ func newTrustEnv(t *testing.T, cfgMutate func(*TrustConfig, *trustHarness)) *tru
 		_ = sp.UnbindBus()
 		bus.WaitAsync()
 	})
-	return &trustEnv{env: e, ucanFetcher: ucanFetcher, harness: harness, dir: dir,
-		attestations: map[string][20]byte{}}
+	return &trustEnv{
+		env: e, ucanFetcher: ucanFetcher, harness: harness, dir: dir,
+		attestations: map[string][20]byte{},
+	}
 }
 
 // seed registers everything a peer publishes — its proof bundle, its identity
@@ -350,8 +361,9 @@ func (te *trustEnv) seed(t *testing.T, peer *peerIdentity, tag string, bundle []
 	logHash := fakeHash("log-" + tag)
 	te.fetcher.registerSidecar(logHash, peer.logBytes)
 
-	v2Path := writeV2Manifest(t, te.dir, "v2-"+tag+".toml",
-		hex.EncodeToString(bundleHash[:]), hex.EncodeToString(logHash[:]))
+	v2Path := writeV2ManifestNaming(t, te.dir, "v2-"+tag+".toml",
+		hex.EncodeToString(bundleHash[:]), hex.EncodeToString(logHash[:]),
+		contentID(t, bundle), contentID(t, peer.logBytes))
 	v2Hash = fakeHash("v2-" + tag)
 	te.fetcher.register(v2Hash, v2Path)
 	te.attest(t, peer, tag, v2Path)
@@ -908,4 +920,65 @@ func TestTrustGate_AGrantCoveringNeitherIsRejectedWhenSuppliersAreAdmitted(t *te
 
 	te.settled(t, te.connect(t, peer, v2Hash))
 	require.Equal(t, 0, te.receivedCount())
+}
+
+// contentID is what a publisher stamps beside a sidecar's info-hash.
+func contentID(t *testing.T, body []byte) string {
+	t.Helper()
+	if len(body) == 0 {
+		return ""
+	}
+	id, err := cidstore.CIDOf(body)
+	require.NoError(t, err)
+	return id.String()
+}
+
+// A bundle's info-hash is a SHA-1 digest and only a locator, so the gate
+// refuses bytes the manifest's CID does not name — whatever they verify as on
+// their own.
+func TestTrustGate_RefusesABundleTheCIDDoesNotName(t *testing.T) {
+	te := newTrustEnv(t, nil)
+	peer := newPeerIdentity(t)
+	bundle := te.harness.bundleFor(t, peer, snapshotauth.CommandSnapshot)
+
+	bundleHash := fakeHash("bundle-wrongcid")
+	te.ucanFetcher.register(bundleHash, bundle)
+	logHash := fakeHash("log-wrongcid")
+	te.fetcher.registerSidecar(logHash, peer.logBytes)
+
+	v2Path := writeV2ManifestNaming(t, te.dir, "v2-wrongcid.toml",
+		hex.EncodeToString(bundleHash[:]), hex.EncodeToString(logHash[:]),
+		contentID(t, []byte("a bundle this peer never published")), contentID(t, peer.logBytes))
+	v2Hash := fakeHash("v2-wrongcid")
+	te.fetcher.register(v2Hash, v2Path)
+	te.attest(t, peer, "wrongcid", v2Path)
+
+	te.settled(t, te.connect(t, peer, v2Hash))
+	require.Equal(t, 0, te.receivedCount(),
+		"a bundle the manifest's CID does not name must be refused")
+}
+
+// A peer admitted for snapshots is not thereby a tracker: telling it what we
+// hold is a separate grant, so the verdict carries the two answers apart.
+func TestMayTrackIsSeparateFromAdmission(t *testing.T) {
+	s := newTrustState()
+	now := time.Now()
+
+	s.markVerified("admitted-only", now.Add(time.Hour), []byte("did:scid:x"), false)
+	s.markVerified("may-track", now.Add(time.Hour), []byte("did:scid:y"), true)
+
+	_, trusted := s.trusted("admitted-only", now)
+	require.True(t, trusted, "admission is unaffected by the tracker grant")
+	require.False(t, s.mayTrack("admitted-only", now))
+	require.True(t, s.mayTrack("may-track", now))
+
+	require.False(t, s.mayTrack("never-seen", now), "an unknown peer confers nothing")
+}
+
+// A lapsed verdict confers no tracker, or a grant would outlive its chain.
+func TestMayTrackExpiresWithTheVerdict(t *testing.T) {
+	s := newTrustState()
+	now := time.Now()
+	s.markVerified("peer", now.Add(-time.Second), []byte("did:scid:y"), true)
+	require.False(t, s.mayTrack("peer", now))
 }

@@ -62,16 +62,6 @@ func TestLogs_Copy(t *testing.T) {
 	require.NotEqual(t, logs[0].Data[0], cp[0].Data[0])
 }
 
-func TestToRPCTransactionLog(t *testing.T) {
-	t.Parallel()
-	log := sampleLog()
-	header := &Header{Time: 99}
-	rpc := ToRPCTransactionLog(log, header)
-	require.Equal(t, uint64(99), uint64(rpc.BlockTimestamp))
-	require.Equal(t, log.Address, rpc.Address)
-	require.Equal(t, log.Topics, rpc.Topics)
-}
-
 func TestLogs_ContainingTopics(t *testing.T) {
 	t.Parallel()
 	addrA := common.HexToAddress("0x0a")
@@ -154,14 +144,3 @@ func TestLogForStorage_DecodeRLP_Error(t *testing.T) {
 const validLogJSON = `{"address":"0x0000000000000000000000000000000000000001",` +
 	`"topics":[],"data":"0x010203",` +
 	`"transactionHash":"0x0000000000000000000000000000000000000000000000000000000000000002"}`
-
-func TestRPCLog_UnmarshalJSON(t *testing.T) {
-	t.Parallel()
-	var rl RPCLog
-	require.NoError(t, rl.UnmarshalJSON([]byte(validLogJSON)))
-	require.Equal(t, common.HexToAddress("0x01"), rl.Address)
-
-	var bad RPCLog
-	require.ErrorContains(t, bad.UnmarshalJSON([]byte(`{"topics":[],"data":"0x"}`)), "address")
-	require.Error(t, bad.UnmarshalJSON([]byte("not-json")))
-}

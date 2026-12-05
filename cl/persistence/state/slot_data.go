@@ -18,7 +18,6 @@ package state_accessors
 
 import (
 	"encoding/binary"
-	"errors"
 	"io"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -87,7 +86,7 @@ func SlotDataFromBeaconState(s *state.CachingBeaconState) *SlotData {
 }
 
 // Serialize serializes the state into a byte slice with zstd compression.
-func (m *SlotData) WriteTo(w io.Writer) error {
+func (m *SlotData) Serialize(w io.Writer) error {
 	buf, err := ssz2.MarshalSSZ(nil, m.getSchema()...)
 	if err != nil {
 		return err
@@ -108,33 +107,19 @@ func (m *SlotData) WriteTo(w io.Writer) error {
 }
 
 // Deserialize deserializes the state from a byte slice with zstd compression.
-func (m *SlotData) ReadFrom(r io.Reader, cfg *clparams.BeaconChainConfig) error {
+func (m *SlotData) Deserialize(r io.Reader) error {
 	m.Eth1Data = &cltypes.Eth1Data{}
 	m.Fork = &cltypes.Fork{}
-	var err error
 
-	versionByte := make([]byte, 1)
-	if _, err = r.Read(versionByte); err != nil {
+	var header [9]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return err
 	}
-	m.Version = clparams.StateVersion(versionByte[0])
-
-	lenB := make([]byte, 8)
-	if _, err = r.Read(lenB); err != nil {
+	m.Version = clparams.StateVersion(header[0])
+	buf := make([]byte, binary.BigEndian.Uint64(header[1:]))
+	if _, err := io.ReadFull(r, buf); err != nil {
 		return err
 	}
-
-	buf := make([]byte, binary.BigEndian.Uint64(lenB))
-	var n int
-
-	n, err = r.Read(buf)
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return err
-	}
-	if n != len(buf) {
-		return io.ErrUnexpectedEOF
-	}
-
 	return ssz2.UnmarshalSSZ(buf, int(m.Version), m.getSchema()...)
 }
 

@@ -17,6 +17,7 @@
 package commands
 
 import (
+	"fmt"
 	"os"
 	"time"
 
@@ -60,68 +61,59 @@ Give the bundle to the node as --snapshot.delegation, and give the
 printed anchor to consumers as --snapshot.trust-roots. The anchor
 carries the root's identity and how far its log had run, which is what
 stops a peer serving a truncated copy of it.`,
-	Run: func(cmd *cobra.Command, args []string) {
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		logger := debug.SetupCobra(cmd, "integration")
 
 		// Never LoadOrCreate here: a mistyped path would mint a fresh seed
 		// that speaks for nothing and report only that it cannot sign.
 		if _, err := os.Stat(grantAuthoritySeedFile); err != nil {
-			logger.Error("no root seed at this path; mint_snapshot_root writes one",
-				"path", grantAuthoritySeedFile, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("no root seed at this path; mint_snapshot_root writes one path=%v: %w", grantAuthoritySeedFile, err)
 		}
 		seed, err := snapshotauth.AuthoritySeedStore{Path: grantAuthoritySeedFile}.LoadOrCreate()
 		if err != nil {
-			logger.Error("load root seed", "path", grantAuthoritySeedFile, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("load root seed path=%v: %w", grantAuthoritySeedFile, err)
 		}
 		rawLog, err := os.ReadFile(grantAuthorityLogFile)
 		if err != nil {
-			logger.Error("read root log", "path", grantAuthorityLogFile, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("read root log path=%v: %w", grantAuthorityLogFile, err)
 		}
 		rootLog, err := scid.ParseLog(rawLog)
 		if err != nil {
-			logger.Error("parse root log", "path", grantAuthorityLogFile, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("parse root log path=%v: %w", grantAuthorityLogFile, err)
 		}
 
 		state, err := scid.VerifyLog(rootLog)
 		if err != nil {
-			logger.Error("verify root log", "path", grantAuthorityLogFile, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("verify root log path=%v: %w", grantAuthorityLogFile, err)
 		}
 		now := time.Now()
 		signer, err := snapshotauth.AuthoritySignerFor(cmd.Context(),
 			scid.SeedKeyring{Seed: seed}, state, len(rootLog), now)
 		if err != nil || signer == nil {
-			logger.Error("this seed does not derive the key the root's log names as its authority",
-				"seed", grantAuthoritySeedFile, "root", state.SCID, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("this seed does not derive the key the root's log names as its authority seed=%v root=%v: %w", grantAuthoritySeedFile, state.SCID, err)
 		}
 
 		grants, err := snapshotauth.ParseGrantSpecs(grantAuthorityGrants)
 		if err != nil {
-			logger.Error("parse grants", "err", err)
-			os.Exit(1)
+			return fmt.Errorf("parse grants: %w", err)
 		}
 		bundle, err := snapshotauth.IssueBundle(cmd.Context(), rootLog, signer, grantAuthorityAudience, grants, now)
 		if err != nil {
-			logger.Error("issue bundle", "audience", grantAuthorityAudience, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("issue bundle audience=%v: %w", grantAuthorityAudience, err)
 		}
 		if err := os.WriteFile(grantAuthorityOutFile, bundle, 0o600); err != nil {
-			logger.Error("write bundle", "path", grantAuthorityOutFile, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("write bundle path=%v: %w", grantAuthorityOutFile, err)
 		}
 
 		anchor, err := snapshotauth.AnchorSpelling(rootLog)
 		if err != nil {
-			logger.Error("derive anchor", "err", err)
-			os.Exit(1)
+			return fmt.Errorf("derive anchor: %w", err)
 		}
 		logger.Info("[grant_snapshot_authority] wrote bundle", "path", grantAuthorityOutFile,
 			"audience", grantAuthorityAudience, "grants", grantAuthorityGrants)
 		logger.Info("[grant_snapshot_authority] consumers pin", "trust_roots", anchor)
+
+		return nil
 	},
 }

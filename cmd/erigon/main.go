@@ -28,6 +28,7 @@ import (
 
 	"github.com/erigontech/erigon/cmd/erigon/node"
 	erigonapp "github.com/erigontech/erigon/cmd/utils/app"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv/backup"
 	"github.com/erigontech/erigon/db/version"
@@ -61,6 +62,7 @@ func runErigon(ctx context.Context, cliCtx *cli.Command) (err error) {
 	}
 
 	syscheck.CheckKernelAllocationHints(ctx, logger)
+	go crypto.PrefaultKeccakCache()
 
 	debugMux := cmp.Or(metricsMux, pprofMux)
 
@@ -81,9 +83,9 @@ func runErigon(ctx context.Context, cliCtx *cli.Command) (err error) {
 		return err
 	}
 
-	ethCfg := node.NewEthConfigUrfave(ctx, cliCtx, nodeCfg, logger)
+	ethCfg, downloaderCfg := node.NewEthConfigUrfave(ctx, cliCtx, nodeCfg, logger)
 
-	ethNode, err := node.New(ctx, nodeCfg, ethCfg, logger, tracer)
+	ethNode, err := node.New(ctx, nodeCfg, ethCfg, downloaderCfg, logger, tracer)
 	if err != nil {
 		log.Error("Erigon startup", "err", err)
 		return err

@@ -17,14 +17,15 @@
 package txpool
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"math"
 
 	"github.com/holiman/uint256"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/erigontech/erigon/common"
@@ -41,20 +42,21 @@ import (
 var TxPoolAPIVersion = &typesproto.VersionReply{Major: 1, Minor: 0, Patch: 0}
 
 type txPool interface {
-	ValidateSerializedTxn(serializedTxn []byte) error
-
 	PeekBest(ctx context.Context, n int, txns *TxnsRlp, onTopOf uint64) (bool, error)
 	GetRlp(tx kv.Tx, hash []byte) ([]byte, error)
 	AddLocalTxns(ctx context.Context, newTxns TxnSlots) ([]txpoolcfg.DiscardReason, error)
 	deprecatedForEach(f func(rlp []byte, sender common.Address, t SubPoolType), tx kv.Tx)
 	CountContent() (int, int, int)
-	IdHashKnown(tx kv.Tx, hash []byte) (bool, error)
+	KnownTxnReason(hash []byte) txpoolcfg.DiscardReason
+	RejectFramePrefix(hash common.Hash)
 	NonceFromAddress(addr [20]byte) (nonce uint64, inPool bool)
 	GetBlobs(blobhashes []common.Hash) (blobBundles []PoolBlobBundle)
 }
 
-var _ txpoolproto.TxpoolServer = (*GrpcServer)(nil)   // compile-time interface check
-var _ txpoolproto.TxpoolServer = (*GrpcDisabled)(nil) // compile-time interface check
+var (
+	_ txpoolproto.TxpoolServer = (*GrpcServer)(nil)   // compile-time interface check
+	_ txpoolproto.TxpoolServer = (*GrpcDisabled)(nil) // compile-time interface check
+)
 
 var ErrPoolDisabled = errors.New("TxPool Disabled")
 
@@ -65,30 +67,39 @@ type GrpcDisabled struct {
 func (*GrpcDisabled) Version(ctx context.Context, empty *emptypb.Empty) (*typesproto.VersionReply, error) {
 	return nil, ErrPoolDisabled
 }
+
 func (*GrpcDisabled) FindUnknown(ctx context.Context, hashes *txpoolproto.TxHashes) (*txpoolproto.TxHashes, error) {
 	return nil, ErrPoolDisabled
 }
+
 func (*GrpcDisabled) Add(ctx context.Context, request *txpoolproto.AddRequest) (*txpoolproto.AddReply, error) {
 	return nil, ErrPoolDisabled
 }
+
 func (*GrpcDisabled) Transactions(ctx context.Context, request *txpoolproto.TransactionsRequest) (*txpoolproto.TransactionsReply, error) {
 	return nil, ErrPoolDisabled
 }
+
 func (*GrpcDisabled) All(ctx context.Context, request *txpoolproto.AllRequest) (*txpoolproto.AllReply, error) {
 	return nil, ErrPoolDisabled
 }
+
 func (*GrpcDisabled) Pending(ctx context.Context, empty *emptypb.Empty) (*txpoolproto.PendingReply, error) {
 	return nil, ErrPoolDisabled
 }
+
 func (*GrpcDisabled) OnAdd(request *txpoolproto.OnAddRequest, server txpoolproto.Txpool_OnAddServer) error {
 	return ErrPoolDisabled
 }
+
 func (*GrpcDisabled) Status(ctx context.Context, request *txpoolproto.StatusRequest) (*txpoolproto.StatusReply, error) {
 	return nil, ErrPoolDisabled
 }
+
 func (*GrpcDisabled) Nonce(ctx context.Context, request *txpoolproto.NonceRequest) (*txpoolproto.NonceReply, error) {
 	return nil, ErrPoolDisabled
 }
+
 func (*GrpcDisabled) GetBlobs(ctx context.Context, request *txpoolproto.GetBlobsRequest) (*txpoolproto.GetBlobsReply, error) {
 	return nil, ErrPoolDisabled
 }
@@ -111,6 +122,7 @@ func NewGrpcServer(ctx context.Context, txPool txPool, db kv.RoDB, newSlotsStrea
 func (s *GrpcServer) Version(context.Context, *emptypb.Empty) (*typesproto.VersionReply, error) {
 	return TxPoolAPIVersion, nil
 }
+
 func convertSubPoolType(t SubPoolType) txpoolproto.AllReply_TxnType {
 	switch t {
 	case PendingSubPool:
@@ -123,6 +135,7 @@ func convertSubPoolType(t SubPoolType) txpoolproto.AllReply_TxnType {
 		panic("unknown")
 	}
 }
+
 func (s *GrpcServer) All(ctx context.Context, _ *txpoolproto.AllRequest) (*txpoolproto.AllReply, error) {
 	tx, err := s.db.BeginRo(ctx)
 	if err != nil {
@@ -135,7 +148,7 @@ func (s *GrpcServer) All(ctx context.Context, _ *txpoolproto.AllRequest) (*txpoo
 		reply.Txs = append(reply.Txs, &txpoolproto.AllReply_Tx{
 			Sender:  gointerfaces.ConvertAddressToH160(sender),
 			TxnType: convertSubPoolType(t),
-			RlpTx:   bytes.Clone(rlp),
+			RlpTx:   rlp,
 		})
 	}, tx)
 	return reply, nil
@@ -165,15 +178,10 @@ func (s *GrpcServer) FindUnknown(ctx context.Context, in *txpoolproto.TxHashes) 
 }
 
 func (s *GrpcServer) Add(ctx context.Context, in *txpoolproto.AddRequest) (*txpoolproto.AddReply, error) {
-	tx, err := s.db.BeginRo(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-
 	var slots TxnSlots
-	parseCtx := NewTxnParseContext(s.chainID).ChainIDRequired()
-	parseCtx.ValidateRLP(s.txPool.ValidateSerializedTxn)
+	parseCtx := NewTxnParseContext(s.chainID).ChainIDRequired().WithPoolRules()
+	parseCtx.ValidateRLP(ValidateSerializedTxn)
+	parseCtx.RejectPrefix(s.txPool.RejectFramePrefix)
 
 	reply := &txpoolproto.AddReply{Imported: make([]txpoolproto.ImportResult, len(in.RlpTxs)), Errors: make([]string, len(in.RlpTxs))}
 
@@ -182,19 +190,24 @@ func (s *GrpcServer) Add(ctx context.Context, in *txpoolproto.AddRequest) (*txpo
 		slots.Resize(uint(j + 1))
 		slots.Txns[j] = &TxnSlot{}
 		slots.IsLocal[j] = true
+		var knownReason txpoolcfg.DiscardReason
 		if _, err := parseCtx.ParseTransaction(in.RlpTxs[i], 0, slots.Txns[j], slots.Senders.At(j), false /* hasEnvelope */, true /* wrappedWithBlobs */, func(hash []byte) error {
-			if known, _ := s.txPool.IdHashKnown(tx, hash); known {
-				return ErrAlreadyKnown
+			knownReason = s.txPool.KnownTxnReason(hash)
+			if knownReason != txpoolcfg.NotSet {
+				return ErrRejected
 			}
 			return nil
 		}); err != nil {
 			slots.Resize(uint(j)) // remove erroneous transaction
 			switch {
-			case errors.Is(err, ErrAlreadyKnown): // Noop, but need to handle to not count these
-				reply.Errors[i] = txpoolcfg.AlreadyKnown.String()
-				reply.Imported[i] = txpoolproto.ImportResult_ALREADY_EXISTS
-			case errors.Is(err, ErrRlpTooBig): // Noop, but need to handle to not count these
+			case knownReason != txpoolcfg.NotSet:
+				reply.Errors[i] = knownReason.String()
+				reply.Imported[i] = mapDiscardReasonToProto(knownReason)
+			case errors.Is(err, ErrRlpTooBig):
 				reply.Errors[i] = txpoolcfg.RLPTooLong.String()
+				reply.Imported[i] = txpoolproto.ImportResult_INVALID
+			case errors.Is(err, ErrParseTxn):
+				reply.Errors[i] = err.Error()
 				reply.Imported[i] = txpoolproto.ImportResult_INVALID
 			default:
 				reply.Errors[i] = err.Error()
@@ -203,8 +216,14 @@ func (s *GrpcServer) Add(ctx context.Context, in *txpoolproto.AddRequest) (*txpo
 		}
 	}
 
+	if len(slots.Txns) == 0 {
+		return reply, nil
+	}
 	discardReasons, err := s.txPool.AddLocalTxns(ctx, slots)
 	if err != nil {
+		if errors.Is(err, errPoolNotReady) {
+			return nil, status.Error(codes.Unavailable, err.Error())
+		}
 		return nil, err
 	}
 
@@ -214,8 +233,15 @@ func (s *GrpcServer) Add(ctx context.Context, in *txpoolproto.AddRequest) (*txpo
 			continue
 		}
 
-		reply.Imported[i] = mapDiscardReasonToProto(discardReasons[j])
-		reply.Errors[i] = discardReasons[j].String()
+		reason := discardReasons[j]
+		// Another request may admit the transaction while this one validates.
+		// Failed simulations bypass admission's duplicate check, so recheck membership.
+		// A confirmed DuplicateHash remains valid even if the transaction has since left the pool.
+		if reason == txpoolcfg.DuplicateHash || (reason != txpoolcfg.Success && s.txPool.KnownTxnReason(slots.Txns[j].IDHash[:]) == txpoolcfg.AlreadyKnown) {
+			reason = txpoolcfg.AlreadyKnown
+		}
+		reply.Imported[i] = mapDiscardReasonToProto(reason)
+		reply.Errors[i] = reason.String()
 		j++
 	}
 	return reply, nil
@@ -247,13 +273,19 @@ func mapDiscardReasonToProto(reason txpoolcfg.DiscardReason) txpoolproto.ImportR
 		return txpoolproto.ImportResult_SUCCESS
 	case txpoolcfg.AlreadyKnown:
 		return txpoolproto.ImportResult_ALREADY_EXISTS
-	case txpoolcfg.UnderPriced, txpoolcfg.ReplaceUnderpriced, txpoolcfg.FeeTooLow:
+	case txpoolcfg.NonceTooLow:
+		return txpoolproto.ImportResult_STALE
+	case txpoolcfg.UnderPriced, txpoolcfg.ReplaceUnderpriced, txpoolcfg.NotReplaced, txpoolcfg.ReplacedByHigherTip, txpoolcfg.FeeTooLow:
 		return txpoolproto.ImportResult_FEE_TOO_LOW
-	case txpoolcfg.InvalidSender, txpoolcfg.NegativeValue, txpoolcfg.OversizedData, txpoolcfg.InitCodeTooLarge,
+	case txpoolcfg.InvalidSender, txpoolcfg.InitCodeTooLarge,
+		txpoolcfg.IntrinsicGas, txpoolcfg.GasLimitTooHigh, txpoolcfg.NonceTooDistant,
 		txpoolcfg.RLPTooLong, txpoolcfg.InvalidCreateTxn, txpoolcfg.NoBlobs, txpoolcfg.TooManyBlobs,
-		txpoolcfg.TypeNotActivated, txpoolcfg.UnequalBlobTxExt, txpoolcfg.BlobHashCheckFail,
-		txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.NoAuthorizations, txpoolcfg.TipAboveFeeCap:
-		// TODO(EIP-7702) TypeNotActivated may be transient (e.g. a set code transaction is submitted 1 sec prior to the Pectra activation)
+		txpoolcfg.TypeNotActivated, txpoolcfg.UnequalBlobTxExt, txpoolcfg.BlobHashCheckFail, txpoolcfg.BlobNonceGap,
+		txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.BlobReplacementTypeMismatch, txpoolcfg.NoAuthorizations, txpoolcfg.InvalidAuthorizationNonce,
+		txpoolcfg.TipAboveFeeCap, txpoolcfg.DelegatedNonceGap, txpoolcfg.DelegatedTxnLimit, txpoolcfg.InvalidFrame,
+		txpoolcfg.FrameProxyLimit, txpoolcfg.FrameSignerLimit:
+		// INVALID includes rejections under current fork rules or pool policy;
+		// it does not imply that the transaction can never be accepted.
 		return txpoolproto.ImportResult_INVALID
 	default:
 		return txpoolproto.ImportResult_INTERNAL_ERROR
@@ -312,7 +344,8 @@ func (s *GrpcServer) Nonce(ctx context.Context, in *txpoolproto.NonceRequest) (*
 type NewSlotsStreams = grpcutil.StreamBroadcaster[txpoolproto.OnAddReply]
 
 func StartGrpc(ctx context.Context, txPoolServer txpoolproto.TxpoolServer, miningServer txpoolproto.MiningServer, addr string, creds credentials.TransportCredentials, logger log.Logger) (*grpc.Server, error) {
-	grpcServer := grpcutil.NewServerWithOpts(creds,
+	grpcServer := grpcutil.NewServerWithOpts(
+		creds,
 		grpc.ReadBufferSize(0),  // reduce buffers to save mem
 		grpc.WriteBufferSize(0), // reduce buffers to save mem
 	)

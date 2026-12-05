@@ -18,6 +18,7 @@ package misc
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/protocol/rules"
@@ -42,7 +43,7 @@ var BuilderExitRequestCode = common.FromHex(
 )
 
 // https://eips.ethereum.org/EIPS/eip-8282
-func DequeueBuilderDepositRequests(syscall rules.SystemCall, state *state.IntraBlockState, builderDepositAddress accounts.Address) (*types.FlatRequest, error) {
+func DequeueBuilderDepositRequests(syscall rules.SystemCall, state *state.TransactionState, builderDepositAddress accounts.Address) (*types.FlatRequest, error) {
 	codeSize, err := state.GetCodeSize(builderDepositAddress)
 	if err != nil {
 		return nil, err
@@ -57,13 +58,13 @@ func DequeueBuilderDepositRequests(syscall rules.SystemCall, state *state.IntraB
 	}
 	if res != nil {
 		// Just append the contract output as the request data
-		return &types.FlatRequest{Type: types.BuilderDepositRequestType, RequestData: res}, nil
+		return &types.FlatRequest{Type: types.BuilderDepositRequestType, RequestData: slices.Clone(res)}, nil
 	}
 	return nil, nil
 }
 
 // https://eips.ethereum.org/EIPS/eip-8282
-func DequeueBuilderExitRequests(syscall rules.SystemCall, state *state.IntraBlockState, builderExitAddress accounts.Address) (*types.FlatRequest, error) {
+func DequeueBuilderExitRequests(syscall rules.SystemCall, state *state.TransactionState, builderExitAddress accounts.Address) (*types.FlatRequest, error) {
 	codeSize, err := state.GetCodeSize(builderExitAddress)
 	if err != nil {
 		return nil, err
@@ -78,7 +79,7 @@ func DequeueBuilderExitRequests(syscall rules.SystemCall, state *state.IntraBloc
 	}
 	if res != nil {
 		// Just append the contract output as the request data
-		return &types.FlatRequest{Type: types.BuilderExitRequestType, RequestData: res}, nil
+		return &types.FlatRequest{Type: types.BuilderExitRequestType, RequestData: slices.Clone(res)}, nil
 	}
 	return nil, nil
 }

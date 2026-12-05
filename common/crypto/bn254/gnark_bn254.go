@@ -21,6 +21,7 @@ import (
 	"errors"
 
 	"github.com/consensys/gnark-crypto/ecc/bn254"
+	"github.com/consensys/gnark-crypto/ecc/bn254/fp"
 )
 
 // UnmarshalCurvePointG1 unmarshals a given input [32-byte X | 32-byte Y] slice to a G1Affine point
@@ -31,7 +32,7 @@ func UnmarshalCurvePointG1(input []byte, point *bn254.G1Affine) error {
 
 	isAllZeroes := true
 	for i := 0; i < 64; i += 8 {
-		if 0 != binary.BigEndian.Uint64(input[i:i+8]) {
+		if binary.BigEndian.Uint64(input[i:i+8]) != 0 {
 			isAllZeroes = false
 			break
 		}
@@ -55,6 +56,22 @@ func UnmarshalCurvePointG1(input []byte, point *bn254.G1Affine) error {
 	return nil
 }
 
+// AddG1 returns a + b. G1Affine.Add goes through Jacobian coordinates, which costs more
+// multiplications than the affine formula for the same single inversion.
+func AddG1(a, b *bn254.G1Affine) (sum bn254.G1Affine) {
+	if a.X.Equal(&b.X) || a.IsInfinity() || b.IsInfinity() {
+		sum.Add(a, b)
+		return sum
+	}
+	var slope, dx fp.Element
+	dx.Sub(&b.X, &a.X)
+	slope.Sub(&b.Y, &a.Y)
+	slope.Mul(&slope, dx.Inverse(&dx))
+	sum.X.Square(&slope).Sub(&sum.X, &a.X).Sub(&sum.X, &b.X)
+	sum.Y.Sub(&a.X, &sum.X).Mul(&sum.Y, &slope).Sub(&sum.Y, &a.Y)
+	return sum
+}
+
 // MarshalCurvePointG1 marshals a given G1Affine point to byte slice with [32-byte X | 32-byte Y] form
 func MarshalCurvePointG1(point *bn254.G1Affine) []byte {
 	xBytes := point.X.Bytes()
@@ -73,7 +90,7 @@ func UnmarshalCurvePointG2(input []byte, point *bn254.G2Affine) error {
 
 	isAllZeroes := true
 	for i := 0; i < 32*4; i += 8 {
-		if 0 != binary.BigEndian.Uint64(input[i:i+8]) {
+		if binary.BigEndian.Uint64(input[i:i+8]) != 0 {
 			isAllZeroes = false
 			break
 		}

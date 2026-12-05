@@ -109,7 +109,7 @@ type migrationFixture struct {
 func newMigrationFixture(t *testing.T, logger log.Logger) *migrationFixture {
 	t.Helper()
 	m := &migrationFixture{
-		ExecModuleTester: createDumpTestKV(t, chain.AllProtocolChanges, migrationChainSize),
+		ExecModuleTester: createDumpTestKV(t, chain.AllProtocolChanges, migrationChainSize, 1),
 		dirs:             datadir.New(t.TempDir()),
 	}
 	_, err := snaptype.LoadSalt(m.dirs.Snap, true, logger)

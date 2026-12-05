@@ -183,7 +183,7 @@ func (d *Domain) openDomainFileItemAt(snapDir string, fromStep, toStep kv.Step) 
 			return nil, fmt.Errorf("no .kvei accessor for %s steps %d-%d: %w", d.FilenameBase, fromStep, toStep, err)
 		}
 		d.FileVersion.AccessorKVEI.MustSupport(ver, filepath.Base(p))
-		if item.existence, err = existence.OpenFilter(p, false); err != nil {
+		if item.existence, err = existence.OpenFilter(p); err != nil {
 			item.closeFiles()
 			return nil, fmt.Errorf("open .kvei accessor: %w", err)
 		}

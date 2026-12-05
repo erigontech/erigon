@@ -251,3 +251,40 @@ func TestForkTrust_CutMatchingTheEdgeIsAccepted(t *testing.T) {
 	waitFor(t, func() bool { return te.receivedCount() == 1 },
 		2*time.Second, "the identity's edge and the archive's cut agree")
 }
+
+// A fork must name as its parent the chain that granted it. Otherwise a fork
+// vouched for by one chain can claim descent from another, and the edge is
+// what places every file it serves in the tree.
+//
+// The cut matches here, so only the parent claim can refuse it.
+func TestForkTrust_ForkMustNameTheParentThatGrantedIt(t *testing.T) {
+	te := newTrustEnv(t, func(c *TrustConfig, _ *trustHarness) { c.CutBlock = 1500 })
+	parent := te.harness
+	impostorParent := newForkRoot(t)
+
+	g, key := forkChainRoot(t, impostorParent.genesis.SCID, 1500)
+	fork := &forkRoot{genesis: g, key: key}
+	peer := newPeerIdentity(t)
+
+	v2Hash := te.seed(t, peer, "wrongparent", forkBundle(t, parent, fork, peer))
+	te.settled(t, te.connect(t, peer, v2Hash))
+
+	require.Equal(t, 0, te.receivedCount(),
+		"a fork granted by one chain may not claim descent from another")
+}
+
+// The same shape, granted and declared consistently, is accepted — so the
+// check above refuses the lie and not the lineage.
+func TestForkTrust_ForkNamingItsGranterIsAccepted(t *testing.T) {
+	te := newTrustEnv(t, func(c *TrustConfig, _ *trustHarness) { c.CutBlock = 1500 })
+	parent := te.harness
+
+	g, key := forkChainRoot(t, parent.genesis.SCID, 1500)
+	fork := &forkRoot{genesis: g, key: key}
+	peer := newPeerIdentity(t)
+
+	v2Hash := te.seed(t, peer, "rightparent", forkBundle(t, parent, fork, peer))
+	te.connect(t, peer, v2Hash)
+	waitFor(t, func() bool { return te.receivedCount() == 1 },
+		2*time.Second, "a fork naming the parent that granted it is accepted")
+}

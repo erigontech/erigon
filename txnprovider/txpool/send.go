@@ -49,8 +49,8 @@ func NewSend(ctx context.Context, sentryClients []sentryproto.SentryClient, logg
 }
 
 const (
-	// This is the target size for the packs of transactions or announcements. A
-	// pack can get larger than this if a single transactions exceeds this size.
+	// p2pTxPacketLimit is the target size for outbound transaction and announcement
+	// packets. Adding the last transaction can push a batch over the target.
 	p2pTxPacketLimit = 100 * 1024
 )
 
@@ -72,7 +72,7 @@ func (f *Send) BroadcastPooledTxns(rlps [][]byte, maxPeers uint64) (txnSentTo []
 		size += len(rlps[i])
 		// Wait till the combined size of rlps so far is greater than a threshold and
 		// send them all at once. Then wait till end of array or this threshold hits again
-		if i == l-1 || size >= p2pTxPacketLimit {
+		if i == l-1 || size >= p2pTxPacketLimit || i-prev+1 >= maxTransactionsPerPacket {
 			txnsData := EncodeTransactions(rlps[prev:i+1], nil)
 			var txns66 *sentryproto.SendMessageToRandomPeersRequest
 			for _, sentryClient := range f.sentryClients {

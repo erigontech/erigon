@@ -23,7 +23,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 )
 
@@ -102,9 +101,9 @@ func TestDevRoot_ReachesNoOtherRoot(t *testing.T) {
 // it without this binary — which is the point of a test root.
 func TestDevRoot_KeyIsAHashOfThePublishedPhrase(t *testing.T) {
 	secret := sha256.Sum256([]byte(DevSecretPhrase))
-	key, err := crypto.ToECDSA(secret[:])
+	signer, err := scid.AuthoritySignerAt(secret[:], 0, scid.Hybrid)
 	require.NoError(t, err)
-	expected, err := scid.FrozenKey(crypto.CompressPubkey(&key.PublicKey))
+	expected, err := scid.FrozenKey(signer.PublicKey())
 	require.NoError(t, err)
 
 	root, err := DevRoot()
@@ -122,21 +121,21 @@ func TestDevGrantorFor(t *testing.T) {
 	require.Nil(t, DevGrantorFor("development"), "a root is matched whole, never by prefix")
 }
 
-// The spec the fork launchers pass: a node's own trust-root key for
-// authorising transitions, and dev for publishing under. One root cannot do
-// both — a transition is minted under the key, and a node's proof bundle is
-// rooted at its own identity, which nothing grants under a bare key's frozen
-// identity. Both must resolve, and dev must still be the grantor.
-func TestDevRoot_AlongsideABareKeyRoot(t *testing.T) {
-	hexPub, _ := compressedPubkeyHex(t)
-	spec := hexPub + "," + DevRootSpec
+// The spec the fork launchers pass: an operator root for authorising
+// transitions, and dev for publishing under. Both must resolve, and dev must
+// still be the grantor.
+func TestDevRoot_AlongsideAnOperatorRoot(t *testing.T) {
+	g, _, _ := mintLog(t)
+	spec := g.DID + "," + DevRootSpec
 
 	roots, err := ParseTrustRoots(spec)
 	require.NoError(t, err)
 	require.Len(t, roots, 2)
 
-	resolved, err := ResolveTrustRoots(roots, nil)
-	require.NoError(t, err, "both roots resolve with no resolver: each carries its own log")
+	resolved, err := ResolveTrustRoots(roots, func(string) ([]map[string]any, error) {
+		return []map[string]any{g.Doc}, nil
+	})
+	require.NoError(t, err)
 
 	dev, err := DevRoot()
 	require.NoError(t, err)

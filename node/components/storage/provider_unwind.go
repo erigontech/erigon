@@ -103,8 +103,8 @@ func (p *Provider) Unwind(ctx context.Context, toBlock uint64, opts UnwindOpts) 
 	}
 	defer historyCleanup()
 
-	if err := p.ensureTransactionsStraddleForUnwind(ctx, toBlock); err != nil {
-		return fmt.Errorf("storage.Provider.Unwind: ensure transactions: %w", err)
+	if ensureTransactionsStraddleForUnwindErr := p.ensureTransactionsStraddleForUnwind(ctx, toBlock); ensureTransactionsStraddleForUnwindErr != nil {
+		return fmt.Errorf("storage.Provider.Unwind: ensure transactions: %w", ensureTransactionsStraddleForUnwindErr)
 	}
 
 	// 1. Snapshot-trim (staged for post-commit FS deletion).
@@ -125,8 +125,8 @@ func (p *Provider) Unwind(ctx context.Context, toBlock uint64, opts UnwindOpts) 
 	//    the compute's HistoryStateReader→GetAsOf→GetLatest fallback
 	//    reads tip-state from MDBX and produces a wrong root (mode-D
 	//    2026-08-19: 99.4% storage / 95.6% account reads fell through).
-	if err := p.unwindDBPastBlock(ctx, opts.Tx, toBlock); err != nil {
-		return fmt.Errorf("storage.Provider.Unwind: db-reset: %w", err)
+	if unwindDBPastBlockErr := p.unwindDBPastBlock(ctx, opts.Tx, toBlock); unwindDBPastBlockErr != nil {
+		return fmt.Errorf("storage.Provider.Unwind: db-reset: %w", unwindDBPastBlockErr)
 	}
 
 	// 4. Compute the commitment anchor. Reads the wiped+replayed

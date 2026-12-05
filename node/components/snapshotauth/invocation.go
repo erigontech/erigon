@@ -54,7 +54,8 @@ func (e *MissingProofsError) Error() string {
 // chain comes back empty for an invocation on the issuer's own authority;
 // whether that authority is enough is the caller's decision.
 func VerifyInvocation(raw []byte, proof func(cid string) ([]byte, bool), claim InvocationClaim,
-	resolve LogResolver, revoked *RevocationStore) (*ucan.Invocation, []*ucan.Delegation, error) {
+	resolve LogResolver, revoked *RevocationStore,
+) (*ucan.Invocation, []*ucan.Delegation, error) {
 	decoded, err := ucan.DecodeInvocation(raw)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidInvocation, err)

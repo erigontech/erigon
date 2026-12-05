@@ -17,6 +17,7 @@
 package jsonrpc
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 
@@ -37,50 +38,48 @@ import (
 // all addresses in a single eth_getStorageValues request.
 const maxGetStorageSlots = 1024
 
-// stateReaderAt opens a temporal read transaction, resolves the canonical block number,
-// checks prune history and block execution, and creates a state reader.
+// stateReaderAt resolves the selector and builds its state reader on one
+// overlay-aware transaction, so the block a request resolves and the state it
+// reads back cannot come from different overlay generations.
 // The caller must defer tx.Rollback() on the returned tx.
-func (api *APIImpl) stateReaderAt(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (kv.TemporalTx, state.StateReader, error) {
-	tx, err := api.db.BeginTemporalRo(ctx) //nolint:gocritic
+func (api *BaseAPI) stateReaderAt(ctx context.Context, db kv.TemporalRoDB, blockNrOrHash rpc.BlockNumberOrHash) (kv.TemporalTx, state.StateReader, error) {
+	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, db)
+	if err != nil {
+		return nil, nil, err
+	}
+	ok := false
+	defer kv.RollbackUnless(&ok, tx)
+
+	blockNumber, _, latest, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api._blockReader)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	blockNumber, _, latest, err := rpchelper.GetCanonicalBlockNumber(ctx, blockNrOrHash, tx, api._blockReader, api.filters)
+	// The latest executed block is read from the current domains, never from history.
+	if !latest {
+		if err := api.checkPruneState(ctx, tx, blockNumber); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	reader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, tx, blockNumber, latest, -1, api.stateCache, api._txNumReader)
 	if err != nil {
-		tx.Rollback()
 		return nil, nil, err
 	}
-
-	if err = api.BaseAPI.checkPruneHistory(ctx, tx, blockNumber); err != nil {
-		tx.Rollback()
-		return nil, nil, err
-	}
-
-	stateTx := api.filters.WithTemporalOverlay(tx)
-	if err = rpchelper.CheckBlockExecuted(stateTx, blockNumber); err != nil {
-		tx.Rollback()
-		return nil, nil, err
-	}
-
-	reader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, stateTx, blockNumber, latest, -1, api.stateCache, api._txNumReader)
-	if err != nil {
-		tx.Rollback()
-		return nil, nil, err
-	}
+	ok = true
 	return tx, reader, nil
 }
 
 // GetBalance implements eth_getBalance. Returns the balance of an account for a given address.
 func (api *APIImpl) GetBalance(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (*hexutil.U256, error) {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
-	tx, reader, err := api.stateReaderAt(ctx, blockNrOrHash)
+	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 
-	acc, err := reader.ReadAccountData(accounts.InternAddress(address))
+	acc, err := reader.ReadAccountByPlainAddr(address)
 	if err != nil {
 		return nil, fmt.Errorf("cant get a balance for account %x: %w", address.String(), err)
 	}
@@ -95,7 +94,7 @@ func (api *APIImpl) GetBalance(ctx context.Context, address common.Address, bloc
 // GetTransactionCount implements eth_getTransactionCount. Returns the number of transactions sent from an address (the nonce).
 func (api *APIImpl) GetTransactionCount(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (*hexutil.Uint64, error) {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
-	if blockNrOrHash.BlockNumber != nil && *blockNrOrHash.BlockNumber == rpc.PendingBlockNumber {
+	if blockNrOrHash.IsPending() {
 		reply, err := api.txPool.Nonce(ctx, &txpoolproto.NonceRequest{
 			Address: gointerfaces.ConvertAddressToH160(address),
 		}, &grpc.EmptyCallOption{})
@@ -108,14 +107,14 @@ func (api *APIImpl) GetTransactionCount(ctx context.Context, address common.Addr
 		}
 		// txpool doesn't know about this address yet: fall through to DB lookup
 	}
-	tx, reader, err := api.stateReaderAt(ctx, blockNrOrHash)
+	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 
 	nonce := hexutil.Uint64(0)
-	acc, err := reader.ReadAccountData(accounts.InternAddress(address))
+	acc, err := reader.ReadAccountByPlainAddr(address)
 	if acc == nil || err != nil {
 		return &nonce, err
 	}
@@ -125,7 +124,7 @@ func (api *APIImpl) GetTransactionCount(ctx context.Context, address common.Addr
 // GetCode implements eth_getCode. Returns the byte code at a given address (if it's a smart contract).
 func (api *APIImpl) GetCode(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
-	tx, reader, err := api.stateReaderAt(ctx, blockNrOrHash)
+	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {
 		return nil, err
 	}
@@ -133,19 +132,26 @@ func (api *APIImpl) GetCode(ctx context.Context, address common.Address, blockNr
 
 	addr := accounts.InternAddress(address)
 	acc, err := reader.ReadAccountData(addr)
-	if acc == nil || err != nil || acc.IsEmptyCodeHash() {
+	if err != nil {
+		return nil, err
+	}
+	if acc == nil || acc.IsEmptyCodeHash() {
 		return hexutil.Bytes(""), nil
 	}
-	res, _ := reader.ReadAccountCode(addr)
+	res, err := reader.ReadAccountCode(addr)
+	if err != nil {
+		return nil, err
+	}
 	if res == nil {
 		return hexutil.Bytes(""), nil
 	}
-	return res, nil
+	// The code may reference transaction-scoped mmap memory, so detach before rollback.
+	return bytes.Clone(res), nil
 }
 
 // GetStorageValues implements eth_getStorageValues. Returns the values of multiple
 // storage slots for multiple accounts in a single request.
-func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Address][]common.Hash, blockNrOrHashArg *rpc.BlockNumberOrHash) (map[common.Address][]hexutil.Bytes, error) {
+func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Address][]common.Hash, blockNrOrHashArg *rpc.BlockNumberOrHash) (StorageValues, error) {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
 	var totalSlots int
 
@@ -159,33 +165,11 @@ func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Ad
 		return nil, &rpc.InvalidParamsError{Message: "empty request"}
 	}
 
-	tx, err := api.db.BeginTemporalRo(ctx)
+	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-
-	blockNrOrHash.RequireCanonical = true
-	blockNumber, _, latest, err := rpchelper.GetBlockNumber(ctx, blockNrOrHash, tx, api._blockReader, api.filters)
-	if err != nil {
-		return nil, err
-	}
-
-	err = api.BaseAPI.checkPruneHistory(ctx, tx, blockNumber)
-	if err != nil {
-		return nil, err
-	}
-
-	stateTx := api.filters.WithTemporalOverlay(tx)
-	err = rpchelper.CheckBlockExecuted(stateTx, blockNumber)
-	if err != nil {
-		return nil, err
-	}
-
-	reader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, stateTx, blockNumber, latest, -1, api.stateCache, api._txNumReader)
-	if err != nil {
-		return nil, err
-	}
 
 	result := make(map[common.Address][]hexutil.Bytes, len(requests))
 	for addr, keys := range requests {
@@ -218,20 +202,19 @@ func (api *APIImpl) GetStorageAt(ctx context.Context, address common.Address, in
 	if len(indexBytes) > 32 {
 		return common.Hash{}, &rpc.InvalidParamsError{Message: hexutil.ErrTooBigHexString.Error()}
 	}
-	tx, reader, err := api.stateReaderAt(ctx, blockNrOrHash)
+	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {
 		return common.Hash{}, err
 	}
 	defer tx.Rollback()
 
-	addr := accounts.InternAddress(address)
-	acc, err := reader.ReadAccountData(addr)
-	if acc == nil || err != nil {
+	exists, err := reader.HasAccount(address)
+	if !exists || err != nil {
 		return common.Hash{}, err
 	}
 
 	location := accounts.InternKey(common.BytesToHash(indexBytes))
-	res, _, err := reader.ReadAccountStorage(addr, location)
+	res, _, err := reader.ReadAccountStorage(accounts.InternAddress(address), location)
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -240,19 +223,11 @@ func (api *APIImpl) GetStorageAt(ctx context.Context, address common.Address, in
 
 // Exist returns whether an account for a given address exists in the database.
 func (api *APIImpl) Exist(ctx context.Context, address common.Address, blockNrOrHash rpc.BlockNumberOrHash) (bool, error) {
-	tx, reader, err := api.stateReaderAt(ctx, blockNrOrHash)
+	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
 
-	acc, err := reader.ReadAccountData(accounts.InternAddress(address))
-	if err != nil {
-		return false, err
-	}
-	if acc == nil {
-		return false, nil
-	}
-
-	return true, nil
+	return reader.HasAccount(address)
 }

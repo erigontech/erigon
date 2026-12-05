@@ -22,7 +22,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -32,9 +31,8 @@ import (
 
 	"github.com/c2h5oh/datasize"
 
-	"github.com/erigontech/erigon/common/hexutil"
-
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
 )
 
 // NewGatedRoDB wraps an RoDB so every View() call acquires gate.RLock() for
@@ -78,12 +76,15 @@ type RwWrapper struct {
 func (w RwWrapper) Update(ctx context.Context, f func(tx RwTx) error) error {
 	return errors.New("Update not implemented")
 }
+
 func (w RwWrapper) UpdateNosync(ctx context.Context, f func(tx RwTx) error) error {
 	return errors.New("UpdateNosync not implemented")
 }
+
 func (w RwWrapper) BeginRw(ctx context.Context) (RwTx, error) {
 	return nil, errors.New("BeginRw not implemented")
 }
+
 func (w RwWrapper) BeginRwNosync(ctx context.Context) (RwTx, error) {
 	return nil, errors.New("BeginRwNosync not implemented")
 }
@@ -257,8 +258,8 @@ func LastKey(tx Tx, table string) ([]byte, error) {
 func NextSubtree(in []byte) ([]byte, bool) {
 	r := make([]byte, len(in))
 	copy(r, in)
-	for i := len(r) - 1; i >= 0; i-- {
-		if r[i] != 255 {
+	for i, v := range slices.Backward(r) {
+		if v != 255 {
 			r[i]++
 			return r, true
 		}
@@ -282,8 +283,10 @@ func IncrementKey(tx RwTx, table string, k []byte) error {
 }
 
 type DomainEntryDiff struct {
-	Key   string
-	Value []byte // nil means "delete only" (prev value was at a different step), non-nil means "restore this value"
+	Key string
+	// Previous value to restore; a non-nil empty slice means absent.
+	// A nil value is a legacy delete-only entry.
+	Value []byte
 }
 
 // DomainDiff represents a domain of state changes.
@@ -295,10 +298,6 @@ type DomainDiff struct {
 	currentStepBuf, keyBuf []byte
 }
 
-func (d *DomainDiff) Copy() *DomainDiff {
-	return &DomainDiff{prevValues: maps.Clone(d.prevValues)}
-}
-
 func (d *DomainDiff) Len() int {
 	if d == nil {
 		return 0
@@ -306,10 +305,8 @@ func (d *DomainDiff) Len() int {
 	return len(d.prevValues)
 }
 
-// RecordDelta records a state change.
-// prevValue is the previous value at the key. If prevStep != step, the previous value lives
-// at a different step position in the DB and doesn't need restoring on unwind (just delete current).
-// We encode this as nil in prevValues. If prevStep == step, we store the actual prevValue.
+// DomainUpdate keeps the first previous value recorded for each (key, step)
+// pair within this diff.
 func (d *DomainDiff) DomainUpdate(k []byte, step Step, prevValue []byte) {
 	if d.prevValues == nil {
 		d.prevValues = make(map[string][]byte, 16)
@@ -346,4 +343,12 @@ func (d *DomainDiff) GetDiffSet() (keysToValue []DomainEntryDiff) {
 		return cmp.Compare(a.Key, b.Key)
 	})
 	return d.prevValsSlice
+}
+
+// RollbackUnless rolls tx back unless *ok is true. Defer it right after opening
+// a tx that is returned to the caller, so an early return or panic cannot leak it.
+func RollbackUnless(ok *bool, tx Tx) {
+	if !*ok {
+		tx.Rollback()
+	}
 }

@@ -64,18 +64,24 @@ func TestForkRef_CarriesTheConfirmingTransaction(t *testing.T) {
 // Two children confirmed in the same block are different children. Their
 // identities must differ, which they cannot if the edge only names a block.
 func TestForkRef_SameBlockDifferentTransactionIsADifferentIdentity(t *testing.T) {
-	a := forkGenesis(t, &ForkRef{SCID: "p", AtBlock: 900, AtTxNum: 10,
-		TxHash: common.HexToHash("0xaa"), ParentHash: common.HexToHash("0xabcd")})
-	b := forkGenesis(t, &ForkRef{SCID: "p", AtBlock: 900, AtTxNum: 11,
-		TxHash: common.HexToHash("0xbb"), ParentHash: common.HexToHash("0xabcd")})
+	a := forkGenesis(t, &ForkRef{
+		SCID: "p", AtBlock: 900, AtTxNum: 10,
+		TxHash: common.HexToHash("0xaa"), ParentHash: common.HexToHash("0xabcd"),
+	})
+	b := forkGenesis(t, &ForkRef{
+		SCID: "p", AtBlock: 900, AtTxNum: 11,
+		TxHash: common.HexToHash("0xbb"), ParentHash: common.HexToHash("0xabcd"),
+	})
 	require.NotEqual(t, a.SCID, b.SCID)
 }
 
 // A document written before the edge named a transaction still reads back,
 // with the transaction coordinates absent rather than wrong.
 func TestForkRef_BlockOnlyEdgeStillReads(t *testing.T) {
-	g := forkGenesis(t, &ForkRef{SCID: "p", AtBlock: 900,
-		ParentHash: common.HexToHash("0xabcd")})
+	g := forkGenesis(t, &ForkRef{
+		SCID: "p", AtBlock: 900,
+		ParentHash: common.HexToHash("0xabcd"),
+	})
 	got := g.ChainRef().ForkedFrom
 	require.NotNil(t, got)
 	require.Equal(t, uint64(900), got.AtBlock)
@@ -86,8 +92,10 @@ func TestForkRef_BlockOnlyEdgeStillReads(t *testing.T) {
 // The edge round-trips through the bytes the document travels as, because
 // that is how every consumer receives it.
 func TestForkRef_SurvivesTheWire(t *testing.T) {
-	want := &ForkRef{SCID: "p", AtBlock: 900, AtTxNum: 123456,
-		TxHash: common.HexToHash("0xdeadbeef"), ParentHash: common.HexToHash("0xabcd")}
+	want := &ForkRef{
+		SCID: "p", AtBlock: 900, AtTxNum: 123456,
+		TxHash: common.HexToHash("0xdeadbeef"), ParentHash: common.HexToHash("0xabcd"),
+	}
 	g := forkGenesis(t, want)
 
 	raw, err := MarshalLog([]map[string]any{g.Doc})

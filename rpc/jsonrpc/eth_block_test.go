@@ -27,19 +27,22 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
+	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcservices"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcache"
+	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
@@ -81,9 +84,6 @@ func TestGetBlockAccessListRPCSpec(t *testing.T) {
 
 func newBlockAccessListRPCFixture(t *testing.T) (*blockgen.ChainPack, *rpc.Client) {
 	t.Helper()
-	if !dbg.Exec3Parallel {
-		t.Skip("requires parallel exec")
-	}
 	m, chainPack := rpcdaemontest.CreateTestBlockAccessListExecModule(t)
 	base := newBaseApiForTest(m)
 	ethAPI := newEthApiForTest(base, m.DB, nil, nil)
@@ -384,6 +384,98 @@ func TestGetBlockByNumber_WithSafeTag_WithSafeBlockInDb(t *testing.T) {
 	assert.Equal(t, expectedHash, *block.Hash)
 }
 
+func TestBlockTransactionCountsWithoutTransactionData(t *testing.T) {
+	m, chainPack, orphanedChains := rpcdaemontest.CreateTestExecModule(t)
+	block := chainPack.Blocks[0]
+	require.NotEmpty(t, block.Transactions())
+	dropTransactions(t, m.DB, 1, chainPack.Blocks[len(chainPack.Blocks)-1].NumberU64()+1)
+
+	ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
+	client := remoteproto.NewETHBACKENDClient(conn)
+	remoteReader := freezeblocks.NewRemoteBlockReader(client)
+	backend := rpcservices.NewRemoteBackend(client, m.DB, remoteReader)
+
+	want := hexutil.Uint(len(block.Transactions()))
+	zero := hexutil.Uint(0)
+	hashCases := []struct {
+		name string
+		hash common.Hash
+		want *hexutil.Uint
+	}{
+		{"canonical hash", block.Hash(), &want},
+		{"noncanonical hash", orphanedChains[0].Blocks[0].Hash(), &zero},
+		{"genesis", m.Genesis.Hash(), &zero},
+		{"unknown hash", common.Hash{0xff}, nil},
+	}
+	mode := prune.Mode{Initialised: true, History: prune.Distance(2), Blocks: prune.Distance(2)}
+	for _, reader := range []struct {
+		name string
+		base *BaseAPI
+	}{
+		{"local", newBaseApiForTest(m)},
+		{"remote", NewBaseApi(nil, m.StateCache, backend, m.Engine, nil)},
+	} {
+		t.Run(reader.name, func(t *testing.T) {
+			reader.base._pruneMode.Store(&mode)
+			api := newEthApiForTest(reader.base, m.DB, nil, nil)
+			t.Run("by number", func(t *testing.T) {
+				count, err := api.GetBlockTransactionCountByNumber(ctx, rpc.BlockNumber(block.NumberU64()))
+				require.NoError(t, err)
+				require.NotNil(t, count)
+				require.Equal(t, want, *count)
+			})
+			for _, tc := range hashCases {
+				t.Run(tc.name, func(t *testing.T) {
+					count, err := api.GetBlockTransactionCountByHash(ctx, tc.hash)
+					require.NoError(t, err)
+					require.Equal(t, tc.want, count)
+				})
+			}
+		})
+	}
+}
+
+func TestRemoteBlockBodyMetadata(t *testing.T) {
+	m, _ := rpcdaemontest.CreateTestExecModuleNoInsert(t)
+	ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
+	reader := freezeblocks.NewRemoteBlockReader(remoteproto.NewETHBACKENDClient(conn))
+	hash := common.Hash{1}
+	uncle := m.Genesis.Header()
+	uncle.Extra = []byte("uncle metadata")
+	uncle.Hash()
+	for _, tc := range []struct {
+		name string
+		body types.BodyForStorage
+	}{
+		{"uncles", types.BodyForStorage{TxCount: 3, Uncles: []*types.Header{uncle}}},
+		{"empty withdrawals", types.BodyForStorage{TxCount: 2, Withdrawals: []*types.Withdrawal{}}},
+		{"withdrawals", types.BodyForStorage{TxCount: 4, Withdrawals: []*types.Withdrawal{{Index: 1, Validator: 2, Address: common.Address{3}, Amount: 4}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+				return rawdb.WriteBodyForStorage(tx, hash, 1, &tc.body)
+			}))
+			body, count, err := reader.Body(ctx, nil, hash, 1)
+			require.NoError(t, err)
+			require.NotNil(t, body)
+			require.Empty(t, body.Transactions)
+			require.Equal(t, tc.body.TxCount-2, count)
+			wantUncles, err := rlp.EncodeToBytes(tc.body.Uncles)
+			require.NoError(t, err)
+			gotUncles, err := rlp.EncodeToBytes(body.Uncles)
+			require.NoError(t, err)
+			require.Equal(t, wantUncles, gotUncles)
+			require.Equal(t, tc.body.Withdrawals, body.Withdrawals)
+		})
+	}
+	t.Run("missing body", func(t *testing.T) {
+		body, count, err := reader.Body(ctx, nil, hash, 2)
+		require.NoError(t, err)
+		require.Nil(t, body)
+		require.Zero(t, count)
+	})
+}
+
 func TestGetBlockTransactionCountByHash(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	ctx := context.Background()
@@ -512,4 +604,82 @@ func TestGetBlockTransactionCountByNumber_ZeroTx(t *testing.T) {
 	}
 
 	assert.Equal(t, expectedAmount, *txCount)
+}
+
+// eth_getBlockByNumber and eth_getBlockByHash return the hash of every txn, with and without full
+// transactions.
+func TestGetBlockByNumberAndHashTxnHashes(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	ctx := t.Context()
+	tx, err := m.DB.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	head, err := m.BlockReader.CurrentBlock(tx)
+	require.NoError(t, err)
+
+	txnHashes := func(b *ethapi.RPCBlock) []common.Hash {
+		enc, err := json.Marshal(b)
+		require.NoError(t, err)
+		var res struct{ Transactions json.RawMessage }
+		require.NoError(t, json.Unmarshal(enc, &res))
+		var hashes []common.Hash
+		if json.Unmarshal(res.Transactions, &hashes) == nil {
+			return hashes
+		}
+		var full []struct{ Hash common.Hash }
+		require.NoError(t, json.Unmarshal(res.Transactions, &full))
+		hashes = hashes[:0]
+		for _, txn := range full {
+			hashes = append(hashes, txn.Hash)
+		}
+		return hashes
+	}
+	maxTxns := 0
+	for num := uint64(1); num <= head.NumberU64(); num++ {
+		block, err := m.BlockReader.BlockByNumber(ctx, tx, num)
+		require.NoError(t, err)
+		want := []common.Hash{}
+		for _, txn := range block.Transactions() {
+			want = append(want, txn.Hash())
+		}
+		maxTxns = max(maxTxns, len(want))
+		for _, fullTx := range []bool{false, true} {
+			byNumber, err := api.GetBlockByNumber(ctx, rpc.BlockNumber(num), fullTx)
+			require.NoError(t, err)
+			require.Equal(t, want, txnHashes(byNumber), "block %d by number, fullTx %t", num, fullTx)
+			byHash, err := api.GetBlockByHash(ctx, rpc.BlockNumberOrHashWithHash(block.Hash(), false), fullTx)
+			require.NoError(t, err)
+			require.Equal(t, want, txnHashes(byHash), "block %d by hash, fullTx %t", num, fullTx)
+		}
+	}
+	require.GreaterOrEqual(t, maxTxns, 4, "no block has four txns")
+}
+
+// A standalone rpcdaemon reads blocks through RemoteBackend, which must hash the txns from their
+// stored encodings as the embedded block reader does: each txn comes back with its hash cached,
+// so a change to the txn after the read does not change Hash().
+func TestRemoteBackendBlockWithSendersAndTxnHashes(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	backend := rpcservices.NewRemoteBackend(nil, m.DB, m.BlockReader)
+	ctx := t.Context()
+	tx, err := m.DB.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	head, err := m.BlockReader.CurrentBlock(tx)
+	require.NoError(t, err)
+
+	for num := uint64(1); num <= head.NumberU64(); num++ {
+		want, err := m.BlockReader.BlockByNumber(ctx, tx, num)
+		require.NoError(t, err)
+		got, _, err := backend.BlockWithSendersAndTxnHashes(ctx, tx, want.Hash(), num)
+		require.NoError(t, err)
+		require.Len(t, got.Transactions(), len(want.Transactions()), "block %d", num)
+		for i, txn := range got.Transactions() {
+			legacy, ok := txn.(*types.LegacyTx)
+			require.True(t, ok, "block %d txn %d: type %d", num, i, txn.Type())
+			legacy.Nonce++
+			require.Equal(t, want.Transactions()[i].Hash(), txn.Hash(), "block %d txn %d", num, i)
+		}
+	}
 }

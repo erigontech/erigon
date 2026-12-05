@@ -77,16 +77,16 @@ func (p *Provider) recoverOrphanRegenSidecars() {
 				original := strings.TrimSuffix(path, ".old")
 				if _, err := os.Stat(original); err == nil {
 					// Case (a): finalize completed, original is in place.
-					if err := commondir.RemoveFile(path); err != nil && !os.IsNotExist(err) {
-						logger.Warn("[storage] recoverOrphanRegenSidecars: remove .old (case a) failed", "path", path, "err", err)
+					if removeErr := commondir.RemoveFile(path); removeErr != nil && !os.IsNotExist(removeErr) {
+						logger.Warn("[storage] recoverOrphanRegenSidecars: remove .old (case a) failed", "path", path, "err", removeErr)
 						totals.errors++
 						continue
 					}
 					totals.oldRemovedDone++
 				} else if os.IsNotExist(err) {
 					// Case (b): swap incomplete. Restore from .old.
-					if err := os.Rename(path, original); err != nil {
-						logger.Warn("[storage] recoverOrphanRegenSidecars: rename .old → original (case b) failed", "path", path, "original", original, "err", err)
+					if renameErr := os.Rename(path, original); renameErr != nil {
+						logger.Warn("[storage] recoverOrphanRegenSidecars: rename .old → original (case b) failed", "path", path, "original", original, "renameErr", renameErr)
 						totals.errors++
 						continue
 					}

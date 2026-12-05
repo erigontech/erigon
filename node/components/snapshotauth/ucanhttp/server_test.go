@@ -109,7 +109,10 @@ func (w *world) do(t *testing.T, command string, inv []byte, proofs, logs [][]by
 	t.Helper()
 	h := w.srv.Require(command, http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		a, ok := FromContext(r.Context())
-		require.True(t, ok)
+		if !ok {
+			rw.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		w.served = append(w.served, a)
 	}))
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)

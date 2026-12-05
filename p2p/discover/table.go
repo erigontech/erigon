@@ -544,16 +544,21 @@ func (tab *Table) addIP(b *bucket, ip netip.Addr) bool {
 	if netutil.AddrIsLAN(ip) {
 		return true
 	}
-	if !tab.shouldEnforceIPCap(b) {
-		return true
-	}
-	if !tab.ips.AddAddr(ip) {
+	// The sets mirror the table whether or not the cap is enforced for this
+	// bucket, so a bucket that later crosses the threshold does not start
+	// counting from zero against the entries it already holds — and so
+	// removeIP, which is unconditional, stays symmetric with this.
+	enforce := tab.shouldEnforceIPCap(b)
+	inTable := tab.ips.AddAddr(ip)
+	if !inTable && enforce {
 		tab.log.Trace("[p2p] IP exceeds table limit", "ip", ip)
 		return false
 	}
-	if !b.ips.AddAddr(ip) {
+	if !b.ips.AddAddr(ip) && enforce {
 		tab.log.Trace("[p2p] IP exceeds bucket limit", "ip", ip)
-		tab.ips.RemoveAddr(ip)
+		if inTable {
+			tab.ips.RemoveAddr(ip)
+		}
 		return false
 	}
 	return true

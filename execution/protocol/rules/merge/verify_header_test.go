@@ -29,9 +29,9 @@ import (
 )
 
 // posHeader returns a header that passes the difficulty/nonce/time checks at the
-// top of verifyHeader, so a test can mutate one field to exercise a later branch.
-// These branches all run before verifyHeader first dereferences chain.Config(),
-// so the nil-Config readerMock is sufficient.
+// top of VerifyHeaderWithParent, so a test can mutate one field to exercise a
+// later branch. These branches all return before the config is dereferenced, so
+// a nil config is sufficient.
 func posHeader() *types.Header {
 	return &types.Header{
 		Difficulty: *ProofOfStakeDifficulty,
@@ -42,28 +42,27 @@ func posHeader() *types.Header {
 
 func TestVerifyHeader_PreConfigChecks(t *testing.T) {
 	t.Parallel()
-	mergeEngine := New(nil)
 	parent := &types.Header{}
 
 	t.Run("extra-data too long", func(t *testing.T) {
 		t.Parallel()
 		h := posHeader()
 		h.Extra = make([]byte, params.MaximumExtraDataSize+1)
-		require.ErrorContains(t, mergeEngine.verifyHeader(readerMock{}, h, parent), "extra-data longer")
+		require.ErrorContains(t, VerifyHeaderWithParent(nil, h, parent), "extra-data longer")
 	})
 
 	t.Run("older block time", func(t *testing.T) {
 		t.Parallel()
 		h := posHeader()
 		h.Time = 5
-		require.ErrorIs(t, mergeEngine.verifyHeader(readerMock{}, h, &types.Header{Time: 5}), errOlderBlockTime)
+		require.ErrorIs(t, VerifyHeaderWithParent(nil, h, &types.Header{Time: 5}), errOlderBlockTime)
 	})
 
 	t.Run("gas limit above cap", func(t *testing.T) {
 		t.Parallel()
 		h := posHeader()
 		h.GasLimit = params.MaxBlockGasLimit + 1
-		require.ErrorContains(t, mergeEngine.verifyHeader(readerMock{}, h, parent), "invalid gasLimit")
+		require.ErrorContains(t, VerifyHeaderWithParent(nil, h, parent), "invalid gasLimit")
 	})
 
 	t.Run("gas used above gas limit", func(t *testing.T) {
@@ -71,13 +70,13 @@ func TestVerifyHeader_PreConfigChecks(t *testing.T) {
 		h := posHeader()
 		h.GasLimit = 1000
 		h.GasUsed = 2000
-		require.ErrorContains(t, mergeEngine.verifyHeader(readerMock{}, h, parent), "invalid gasUsed")
+		require.ErrorContains(t, VerifyHeaderWithParent(nil, h, parent), "invalid gasUsed")
 	})
 
 	t.Run("non-sequential block number", func(t *testing.T) {
 		t.Parallel()
 		h := posHeader() // Number 0, parent Number 0 -> diff != 1
-		require.ErrorIs(t, mergeEngine.verifyHeader(readerMock{}, h, parent), rules.ErrInvalidNumber)
+		require.ErrorIs(t, VerifyHeaderWithParent(nil, h, parent), rules.ErrInvalidNumber)
 	})
 
 	t.Run("invalid uncle hash", func(t *testing.T) {
@@ -85,7 +84,7 @@ func TestVerifyHeader_PreConfigChecks(t *testing.T) {
 		h := posHeader()
 		h.Number = *uint256.NewInt(1)
 		h.UncleHash = common.Hash{} // not empty.UncleHash
-		require.ErrorIs(t, mergeEngine.verifyHeader(readerMock{}, h, parent), errInvalidUncleHash)
+		require.ErrorIs(t, VerifyHeaderWithParent(nil, h, parent), errInvalidUncleHash)
 	})
 }
 

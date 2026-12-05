@@ -142,7 +142,6 @@ func txnLookupTransform(logPrefix string, tx kv.RwTx, blockFrom, blockTo uint64,
 	}, logger)
 }
 
-// txnLookupTransform - [startKey, endKey)
 func txnLookupIntegrity(logPrefix string, tx kv.RwTx, blockFrom, blockTo uint64, ctx context.Context, cfg TxLookupCfg, logger log.Logger) (err error) {
 	for i := blockFrom; i < blockTo; i++ {
 		var blockHeader *types.Header
@@ -284,7 +283,7 @@ func PruneTxLookup(s *PruneState, tx kv.RwTx, cfg TxLookupCfg, ctx context.Conte
 	// The scan cannot seek to a floor nor stop at a ceiling — it walks every key and
 	// tests it — so a floor above 0 skips rows without skipping any work.
 	pruneStat, err := prune.TableScanningPrune(pruneCtx, logPrefix, "txlookup", 0, txTo, 1,
-		logEvery, logger, nil, valsCursor, false, prevStat, prune.ValueOffset8StorageMode)
+		logEvery, logger, nil, valsCursor, prevStat, prune.ValueOffset8StorageMode)
 	if err != nil {
 		return fmt.Errorf("prune TxLookup: %w", err)
 	}

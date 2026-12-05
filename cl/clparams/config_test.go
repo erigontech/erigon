@@ -17,6 +17,7 @@
 package clparams
 
 import (
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
@@ -49,11 +51,57 @@ func TestChiadoDoesNotConfigureStaticPeers(t *testing.T) {
 	require.Empty(t, network.StaticPeers)
 }
 
+func TestGetConfigsByNetworkNameResolvesBloatnet(t *testing.T) {
+	network, beacon, id, err := GetConfigsByNetworkName(networkname.Bloatnet)
+	require.NoError(t, err)
+
+	require.Equal(t, NetworkType(chainspec.BloatnetNetworkID), id)
+	bloatnetNetwork, bloatnetBeacon := GetConfigsByNetwork(chainspec.BloatnetNetworkID)
+	require.Equal(t, bloatnetNetwork, network)
+	require.Equal(t, bloatnetBeacon, beacon)
+}
+
 func TestGnosisNetworksUseConfiguredBlockRequestWindow(t *testing.T) {
 	gnosis := BeaconConfigs[chainspec.GnosisChainID]
 	chiado := BeaconConfigs[chainspec.ChiadoChainID]
 	require.Equal(t, uint64(33_024), gnosis.MinEpochsForBlockRequests())
 	require.Equal(t, uint64(33_024), chiado.MinEpochsForBlockRequests())
+}
+
+func TestGnosisNetworksUseConfiguredDataColumnRequestWindow(t *testing.T) {
+	for _, id := range []NetworkType{chainspec.GnosisChainID, chainspec.ChiadoChainID} {
+		cfg := BeaconConfigs[id]
+		require.Equal(t, uint64(16_384), cfg.MinEpochsForDataColumnSidecarsRequests, cfg.ConfigName)
+		currentSlot := (cfg.FuluForkEpoch + 20_000) * cfg.SlotsPerEpoch
+		require.Equal(t, (cfg.FuluForkEpoch+20_000-16_384)*cfg.SlotsPerEpoch, cfg.DataColumnSidecarServeRangeStartSlot(currentSlot), cfg.ConfigName)
+	}
+}
+
+func TestAttestationDueMs(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		config    BeaconChainConfig
+		preGloas  uint64
+		postGloas uint64
+	}{
+		{name: "mainnet", config: MainnetBeaconConfig, preGloas: 4000, postGloas: 3000},
+		{name: "6 second slots", config: BeaconChainConfig{SecondsPerSlot: 6, AttestationDueBps: AttestationDueBps, AttestationDueBpsGloas: AttestationDueBpsGloas}, preGloas: 2000, postGloas: 1500},
+		{name: "gnosis", config: BeaconConfigs[chainspec.GnosisChainID], preGloas: 1667, postGloas: 1250},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.preGloas, test.config.AttestationDueMs(false))
+			require.Equal(t, test.postGloas, test.config.AttestationDueMs(true))
+		})
+	}
+}
+
+func TestCustomConfigReadsMaxPayloadSize(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte("MAX_PAYLOAD_SIZE: 20971520\n"), 0o644))
+
+	_, networkCfg, err := CustomConfig(configPath)
+	require.NoError(t, err)
+	require.Equal(t, uint64(20_971_520), networkCfg.GossipMaxSize)
 }
 
 func TestBlockRequestWindowFallsBackToSpecFormula(t *testing.T) {
@@ -68,6 +116,93 @@ func TestCustomConfigUsesConfiguredBlockRequestWindow(t *testing.T) {
 	beaconCfg, _, err := CustomConfig(configPath)
 	require.NoError(t, err)
 	require.Equal(t, uint64(12_345), beaconCfg.MinEpochsForBlockRequests())
+}
+
+func TestCustomConfigBoundsMaxCommitteesPerSlot(t *testing.T) {
+	for _, test := range []struct {
+		committees uint64
+		wantErr    bool
+	}{
+		{committees: 64},
+		{committees: 65, wantErr: true},
+		{committees: 72, wantErr: true},
+	} {
+		t.Run(fmt.Sprint(test.committees), func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			yamlContent := fmt.Sprintf("MAX_COMMITTEES_PER_SLOT: %d\n", test.committees)
+			require.NoError(t, os.WriteFile(configPath, []byte(yamlContent), 0o644))
+
+			beaconCfg, _, err := CustomConfig(configPath)
+			if test.wantErr {
+				require.EqualError(t, err, fmt.Sprintf("MAX_COMMITTEES_PER_SLOT exceeds supported limit: %d > 64", test.committees))
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, test.committees, beaconCfg.MaxCommitteesPerSlot)
+		})
+	}
+}
+
+func TestCustomConfigBoundsMaxValidatorsPerCommittee(t *testing.T) {
+	for _, validators := range []uint64{4096, MaxSupportedValidatorsPerCommittee, MaxSupportedValidatorsPerCommittee + 1, math.MaxUint64} {
+		t.Run(fmt.Sprint(validators), func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(configPath, fmt.Appendf(nil, "MAX_VALIDATORS_PER_COMMITTEE: %d\n", validators), 0o644))
+
+			beaconCfg, _, err := CustomConfig(configPath)
+			if validators > MaxSupportedValidatorsPerCommittee {
+				require.EqualError(t, err, fmt.Sprintf("MAX_VALIDATORS_PER_COMMITTEE exceeds supported limit: %d > %d", validators, uint64(MaxSupportedValidatorsPerCommittee)))
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, validators, beaconCfg.MaxValidatorsPerCommittee)
+		})
+	}
+}
+
+func TestCustomConfigGasLimitSchedule(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte(`GLOAS_FORK_EPOCH: 10
+GAS_LIMIT_SCHEDULE:
+  - EPOCH: 20
+    GAS_LIMIT: 200000000
+  - EPOCH: 12
+    GAS_LIMIT: 100000000
+`), 0o644))
+	config, _, err := CustomConfig(configPath)
+	require.NoError(t, err)
+
+	for _, test := range []struct {
+		epoch    uint64
+		gasLimit uint64
+		active   bool
+	}{
+		{epoch: 9},
+		{epoch: 10},
+		{epoch: 11},
+		{epoch: 12, gasLimit: 100_000_000, active: true},
+		{epoch: 19, gasLimit: 100_000_000, active: true},
+		{epoch: 20, gasLimit: 200_000_000, active: true},
+		{epoch: 21, gasLimit: 200_000_000, active: true},
+	} {
+		gasLimit, active := config.GetScheduledGasLimit(test.epoch)
+		require.Equal(t, test.active, active, "epoch %d", test.epoch)
+		require.Equal(t, test.gasLimit, gasLimit, "epoch %d", test.epoch)
+	}
+}
+
+func TestScheduledGasLimitIsInactiveBeforeGloas(t *testing.T) {
+	config := BeaconChainConfig{
+		GloasForkEpoch: 10,
+		GasLimitSchedule: []GasLimitScheduleEntry{
+			{Epoch: 9, GasLimit: 60_000_000},
+		},
+	}
+
+	gasLimit, active := config.GetScheduledGasLimit(9)
+
+	require.False(t, active)
+	require.Zero(t, gasLimit)
 }
 
 func TestBlobSidecarServeRangeStartSlotUsesEpochBoundary(t *testing.T) {
@@ -314,6 +449,25 @@ func TestMaxBlobsPerBlockUpperBound(t *testing.T) {
 	require.EqualValues(t, 9, noSchedule.MaxBlobsPerBlockUpperBound())
 }
 
+func TestMaxRequestBlobSidecarsByVersion(t *testing.T) {
+	cfg := BeaconChainConfig{MaxRequestBlobSidecars: 768, MaxRequestBlobSidecarsElectra: 1152}
+	for _, tc := range []struct {
+		version StateVersion
+		want    int
+	}{
+		{DenebVersion, 768},
+		{ElectraVersion, 1152},
+		{FuluVersion, 1152},
+		{GloasVersion, 1152},
+		{HezeVersion, 1152},
+	} {
+		t.Run(tc.version.String(), func(t *testing.T) {
+			require.Equal(t, tc.want, cfg.MaxRequestBlobSidecarsByVersion(tc.version))
+		})
+	}
+	require.Panics(t, func() { cfg.MaxRequestBlobSidecarsByVersion(CapellaVersion) })
+}
+
 func TestForkSchemaMatchesSlot(t *testing.T) {
 	cfg := MainnetBeaconConfig
 	cfg.AltairForkEpoch = 0
@@ -356,4 +510,15 @@ func TestForkSchemaMatchesSlotFarFutureGloas(t *testing.T) {
 	require.True(t, cfg.ForkSchemaMatchesSlot(fuluSlot, FuluVersion))
 	require.False(t, cfg.ForkSchemaMatchesSlot(fuluSlot, GloasVersion))
 	require.False(t, cfg.ForkSchemaMatchesSlot(math.MaxUint64/cfg.SlotsPerEpoch, GloasVersion))
+}
+
+func TestSnapshotBlobsFromSlotIgnoresCutoffUnderCustomConfig(t *testing.T) {
+	require.Equal(t, uint64(9_000_000), CaplinConfig{BlobsArchiveFromSlot: 9_000_000}.SnapshotBlobsFromSlot())
+	require.Zero(t, CaplinConfig{BlobsArchiveFromSlot: 9_000_000, CustomConfigPath: "config.yaml"}.SnapshotBlobsFromSlot(),
+		"a custom beacon config may widen the serving window the download filter cannot see")
+	require.Zero(t, CaplinConfig{BlobsArchiveFromSlot: 9_000_000, CustomGenesisStatePath: "genesis.ssz"}.SnapshotBlobsFromSlot())
+}
+
+func TestChiadoUsesTheGnosisPartialWithdrawalsSweep(t *testing.T) {
+	require.EqualValues(t, 6, chiadoConfig().MaxPendingPartialsPerWithdrawalsSweep)
 }

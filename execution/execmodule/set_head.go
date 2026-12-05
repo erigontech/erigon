@@ -116,7 +116,7 @@ func (e *ExecModule) SetHead(ctx context.Context, targetBlock uint64) error {
 		}
 		e.closeModuleContext()
 	}
-
+	e.resetMempoolWarmup()
 	resumeReadAhead, err := e.suspendReadAhead(ctx)
 	if err != nil {
 		return fmt.Errorf("suspend read-ahead: %w", err)
@@ -162,7 +162,10 @@ func (e *ExecModule) SetHead(ctx context.Context, targetBlock uint64) error {
 	}
 
 	if targetBlock == currentHead {
-		return nil // already at the target
+		if !clearFinalityAbove(tx, targetBlock) {
+			return nil
+		}
+		return tx.Commit()
 	}
 
 	// Hard constraint: cannot setHead beyond the consensus
@@ -189,10 +192,12 @@ func (e *ExecModule) SetHead(ctx context.Context, targetBlock uint64) error {
 	// rather than silently wedging post-FCU. See
 	// docs/plans/20260614-deep-mode-b-gap-bridging.md for the full
 	// finding and the Option B medium-term fix that lifts this cap.
-	frozenBlocks := e.blockReader.FrozenBlocks()
-	if e.setHeadMaxModeBGapBlocks > 0 && targetBlock > frozenBlocks && (currentHead-targetBlock) > e.setHeadMaxModeBGapBlocks {
-		return fmt.Errorf("setHead target %d would create a %d-block gap past snapshot tip %d that exceeds Caplin's bridgeable window of %d blocks — shallower targets or fresh-sync required (iter-1 stopgap; see docs/plans/20260614-deep-mode-b-gap-bridging.md)",
-			targetBlock, currentHead-targetBlock, frozenBlocks, e.setHeadMaxModeBGapBlocks)
+	if e.setHeadMaxModeBGapBlocks > 0 {
+		frozenBlocks := e.blockReader.FrozenBlocks()
+		if targetBlock > frozenBlocks && (currentHead-targetBlock) > e.setHeadMaxModeBGapBlocks {
+			return fmt.Errorf("setHead target %d would create a %d-block gap past snapshot tip %d that exceeds Caplin's bridgeable window of %d blocks — shallower targets or fresh-sync required (iter-1 stopgap; see docs/plans/20260614-deep-mode-b-gap-bridging.md)",
+				targetBlock, currentHead-targetBlock, frozenBlocks, e.setHeadMaxModeBGapBlocks)
+		}
 	}
 
 	// Check if we can unwind that far back. minUnwindableBlock is the
@@ -239,14 +244,23 @@ func (e *ExecModule) SetHead(ctx context.Context, targetBlock uint64) error {
 	// (BadBlock). Mirrors ValidateChain/forkchoice.
 	sd.SetStateCache(e.stateCache)
 
+	// Pending notifications must follow the unwind's database commit outcome.
+	var restoreStateChanges func()
+	if e.accum != nil {
+		restoreStateChanges = e.accum.Accumulator.Checkpoint()
+	}
+	defer func() {
+		if restoreStateChanges != nil {
+			restoreStateChanges()
+		}
+	}()
+
 	// Set the unwind point and run the unwind
 	if err := e.pipelineExecutor.UnwindTo(targetBlock, stagedsync.StagedUnwind, tx); err != nil {
 		return fmt.Errorf("failed to set unwind point: %w", err)
 	}
 
-	if err := e.hook.BeforeRun(tx, true); err != nil {
-		return fmt.Errorf("hook BeforeRun failed: %w", err)
-	}
+	e.hook.NotifySyncState(tx)
 
 	if err := e.pipelineExecutor.RunUnwind(sd, tx); err != nil {
 		return fmt.Errorf("failed to run unwind: %w", err)
@@ -268,6 +282,7 @@ func (e *ExecModule) SetHead(ctx context.Context, targetBlock uint64) error {
 		return fmt.Errorf("failed to write head header hash: %w", err)
 	}
 	rawdb.WriteForkchoiceHead(tx, targetHash)
+	clearFinalityAbove(tx, targetBlock)
 
 	// Update stage progress for headers and bodies
 	if err := stages.SaveStageProgress(tx, stages.Headers, targetBlock); err != nil {
@@ -284,6 +299,10 @@ func (e *ExecModule) SetHead(ctx context.Context, targetBlock uint64) error {
 	// after the commit succeeds, so a failed commit can't leave it poisoned.
 	if err := sd.Commit(ctx, tx); err != nil {
 		return fmt.Errorf("failed to commit shared domains: %w", err)
+	}
+	restoreStateChanges = nil
+	if e.accum != nil && e.accum.RecentReceipts != nil {
+		e.accum.RecentReceipts.Clear()
 	}
 
 	e.logger.Info("SetHead: successfully rewound chain", "targetBlock", targetBlock, "previousHead", currentHead)
@@ -329,7 +348,7 @@ func (e *ExecModule) dispatchUnwindNotifications(ctx context.Context, currentHea
 	if err != nil {
 		return err
 	}
-	return dispatcher.Dispatch(ctx, tx, stateVersion, e.accum.Accumulator, e.accum.RecentReceipts, currentHead, targetBlock, &prev)
+	return dispatcher.Dispatch(ctx, tx, tx, stateVersion, e.accum.Accumulator, e.accum.RecentReceipts, currentHead, targetBlock, &prev, tx)
 }
 
 // publishUnwindCompleted broadcasts flow.UnwindCompleted to the storage
@@ -343,4 +362,18 @@ func (e *ExecModule) publishUnwindCompleted(toBlock, tipBlock uint64) {
 		return
 	}
 	e.eventBus.Publish(flow.UnwindCompleted{ToBlock: toBlock, TipBlock: tipBlock})
+}
+
+// clearFinalityAbove clears the safe and finalized markers above head and reports whether it changed one.
+func clearFinalityAbove(tx kv.RwTx, head uint64) bool {
+	changed := false
+	if safeNum := rawdb.ReadHeaderNumber(tx, rawdb.ReadForkchoiceSafe(tx)); safeNum != nil && *safeNum > head {
+		rawdb.WriteForkchoiceSafe(tx, common.Hash{})
+		changed = true
+	}
+	if rawdb.ReadForkchoiceFinalizedNum(tx) > head {
+		rawdb.WriteForkchoiceFinalized(tx, common.Hash{})
+		changed = true
+	}
+	return changed
 }

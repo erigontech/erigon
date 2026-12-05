@@ -60,19 +60,19 @@ func TestSeal_SignsAsRAndSWithoutARecoveryByte(t *testing.T) {
 func TestVerify_RefusesASignatureWithTrailingBytes(t *testing.T) {
 	key, pub := keyPair(t)
 	d := sampleDelegation()
-	body, err := signingBytes(d)
+	body, err := signingBytes(d, scid.Secp256k1)
 	require.NoError(t, err)
 	digest := sha256.Sum256(body)
 	sig, err := crypto.Sign(digest[:], key)
 	require.NoError(t, err)
 	require.Len(t, sig, 65)
 
-	raw, err := Encode(d, sig)
+	raw, err := Encode(d, scid.Secp256k1, sig)
 	require.NoError(t, err)
 	_, err = Verify(raw, [][]byte{pub}, issuedAt)
 	require.Error(t, err)
 
-	raw, err = Encode(d, sig[:64])
+	raw, err = Encode(d, scid.Secp256k1, sig[:64])
 	require.NoError(t, err)
 	_, err = Verify(raw, [][]byte{pub}, issuedAt)
 	require.NoError(t, err)
@@ -81,7 +81,7 @@ func TestVerify_RefusesASignatureWithTrailingBytes(t *testing.T) {
 func TestVerifyRevocation_RefusesASignatureWithTrailingBytes(t *testing.T) {
 	key, pub := keyPair(t)
 	r := &Revocation{Issuer: granterDID, Subject: granterDID, Command: RevokeCommand, Revoke: "bafyreigh2akiscaildc", Nonce: []byte{1}}
-	body, err := revocationBody(r)
+	body, err := revocationBody(r, scid.Secp256k1)
 	require.NoError(t, err)
 	digest := sha256.Sum256(body)
 	sig, err := crypto.Sign(digest[:], key)

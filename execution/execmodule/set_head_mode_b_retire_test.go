@@ -64,6 +64,7 @@ func (f *fakeRetireCanceller) CleanOrphanSegsPastTarget(target uint64) ([]string
 	f.cleanTarget.Store(target)
 	return f.cleanRemoved, f.cleanErr
 }
+
 func (f *fakeRetireCanceller) CancelInFlight(timeout time.Duration) error {
 	f.cancelCalls.Add(1)
 	f.mu.Lock()

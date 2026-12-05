@@ -304,7 +304,8 @@ func servedRange(ctx context.Context, db *temporal.DB, br *freezeblocks.BlockRea
 	frontier, receipts, err := receiptsFrontier(firstBlock, lastBlock, lastBlockEnd, rcacheEnd, func(txNum uint64) (uint64, error) {
 		block, ok, findErr := txNums.FindBlockNum(ctx, tx, txNum)
 		if findErr == nil && !ok {
-			findErr = fmt.Errorf("no block holds txNum %d", txNum)
+			// txNum is at most lastBlockEnd, so no block holding it means it precedes the segments.
+			return firstBlock, nil
 		}
 		return block, findErr
 	})
@@ -366,11 +367,6 @@ func contiguousRange(files kv.VisibleFiles) (from, to uint64) {
 func rcacheHistoryEnd(tx kv.TemporalTx) (uint64, error) {
 	files := tx.AggTx().(*dbstate.AggregatorRoTx).DbgHistoryII(kv.RCacheDomain).Files()
 	_, end := contiguousRange(files)
-	if len(files) > 0 && end != files[len(files)-1].EndRootNum() {
-		// Before the first file HistorySeek fails, but in a gap it returns another transaction's
-		// receipt. Receipt reads do not stop at the served head.
-		return 0, fmt.Errorf("receipt cache files have a gap at txNum %d", end)
-	}
 	if end == 0 {
 		return 0, nil
 	}

@@ -17,7 +17,6 @@
 package snapshotsync
 
 import (
-	"errors"
 	"fmt"
 	"testing"
 
@@ -69,7 +68,7 @@ func TestCheckOwnAdvertisement_GenesisDivergence(t *testing.T) {
 		"error is/wraps AdvertisementSelfCheckError so callers can discriminate")
 
 	var sce *AdvertisementSelfCheckError
-	require.True(t, errors.As(err, &sce))
+	require.ErrorAs(t, err, &sce)
 	require.Equal(t, []AdvertisementMismatch{
 		{Name: "v1.1-000000-001000-headers.seg", OwnHash: "BAD", CanonicalHash: "good"},
 	}, sce.Mismatches)
@@ -127,7 +126,7 @@ func TestCheckOwnAdvertisement_DivergenceBeatsMinority(t *testing.T) {
 	require.Nil(t, verdict, "minority verdict suppressed when a fatal divergence is present")
 	require.True(t, IsAdvertisementSelfCheckError(err))
 	var sce *AdvertisementSelfCheckError
-	require.True(t, errors.As(err, &sce))
+	require.ErrorAs(t, err, &sce)
 	require.Len(t, sce.Mismatches, 1)
 	require.Equal(t, "genesis.seg", sce.Mismatches[0].Name)
 }
@@ -171,7 +170,7 @@ func TestCheckOwnAdvertisement_MultipleMismatchesReported(t *testing.T) {
 
 	_, err := CheckOwnAdvertisement(adv, genesis, []snapcfg.PreverifiedItems{genesis})
 	var sce *AdvertisementSelfCheckError
-	require.True(t, errors.As(err, &sce))
+	require.ErrorAs(t, err, &sce)
 	require.Len(t, sce.Mismatches, 3,
 		"all three divergent entries surfaced, not just the first")
 }
@@ -264,7 +263,7 @@ func TestAdvertisementSelfCheckError_Truncates(t *testing.T) {
 
 	_, err := CheckOwnAdvertisement(adv, genesis, []snapcfg.PreverifiedItems{genesis})
 	var sce *AdvertisementSelfCheckError
-	require.True(t, errors.As(err, &sce))
+	require.ErrorAs(t, err, &sce)
 	require.Len(t, sce.Mismatches, 20, "full mismatch list available programmatically")
 	require.Contains(t, sce.Error(), "20 entries diverge", "summary reports total count")
 	require.Contains(t, sce.Error(), "12 more", "message indicates remaining entries")

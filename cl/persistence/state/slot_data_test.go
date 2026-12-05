@@ -18,22 +18,20 @@ package state_accessors
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/clparams/initial_state"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
-	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
 func TestSlotData(t *testing.T) {
-	s, err := initial_state.GetGenesisState(t.Context(), chainspec.MainnetChainID)
-	require.NoError(t, err)
 	m := &SlotData{
 		Version:                       clparams.ElectraVersion,
 		Eth1Data:                      &cltypes.Eth1Data{},
@@ -49,11 +47,11 @@ func TestSlotData(t *testing.T) {
 		Fork:                          &cltypes.Fork{Epoch: 12},
 	}
 	var b bytes.Buffer
-	if err := m.WriteTo(&b); err != nil {
+	if err := m.Serialize(&b); err != nil {
 		t.Fatal(err)
 	}
 	m2 := &SlotData{}
-	if err := m2.ReadFrom(&b, s.BeaconConfig()); err != nil {
+	if err := m2.Deserialize(&b); err != nil {
 		t.Fatal(err)
 	}
 
@@ -61,8 +59,6 @@ func TestSlotData(t *testing.T) {
 }
 
 func TestSlotDataGloas(t *testing.T) {
-	s, err := initial_state.GetGenesisState(t.Context(), chainspec.MainnetChainID)
-	require.NoError(t, err)
 	m := &SlotData{
 		Version:                       clparams.GloasVersion,
 		Eth1Data:                      &cltypes.Eth1Data{},
@@ -80,17 +76,15 @@ func TestSlotDataGloas(t *testing.T) {
 		Fork:                          &cltypes.Fork{Epoch: 12},
 	}
 	var b bytes.Buffer
-	require.NoError(t, m.WriteTo(&b))
+	require.NoError(t, m.Serialize(&b))
 
 	m2 := &SlotData{}
-	require.NoError(t, m2.ReadFrom(&b, s.BeaconConfig()))
+	require.NoError(t, m2.Deserialize(&b))
 
 	require.Equal(t, m, m2)
 }
 
 func TestSlotDataGloasDefaultHash(t *testing.T) {
-	s, err := initial_state.GetGenesisState(t.Context(), chainspec.MainnetChainID)
-	require.NoError(t, err)
 	// Test with zero-value hash to ensure it round-trips correctly
 	m := &SlotData{
 		Version:                       clparams.GloasVersion,
@@ -109,10 +103,10 @@ func TestSlotDataGloasDefaultHash(t *testing.T) {
 		Fork:                          &cltypes.Fork{},
 	}
 	var b bytes.Buffer
-	require.NoError(t, m.WriteTo(&b))
+	require.NoError(t, m.Serialize(&b))
 
 	m2 := &SlotData{}
-	require.NoError(t, m2.ReadFrom(&b, s.BeaconConfig()))
+	require.NoError(t, m2.Deserialize(&b))
 
 	require.Equal(t, m, m2)
 }
@@ -121,9 +115,6 @@ func TestSlotDataGloasDefaultHash(t *testing.T) {
 // correctly when all fields carry non-trivial values (including Eth1Data with
 // non-zero sub-fields and large uint64 values).
 func TestSlotDataGloasAllFieldsNonZero(t *testing.T) {
-	s, err := initial_state.GetGenesisState(t.Context(), chainspec.MainnetChainID)
-	require.NoError(t, err)
-
 	m := &SlotData{
 		Version: clparams.GloasVersion,
 		Eth1Data: &cltypes.Eth1Data{
@@ -155,10 +146,10 @@ func TestSlotDataGloasAllFieldsNonZero(t *testing.T) {
 		},
 	}
 	var b bytes.Buffer
-	require.NoError(t, m.WriteTo(&b))
+	require.NoError(t, m.Serialize(&b))
 
 	m2 := &SlotData{}
-	require.NoError(t, m2.ReadFrom(&b, s.BeaconConfig()))
+	require.NoError(t, m2.Deserialize(&b))
 
 	require.Equal(t, m, m2)
 }
@@ -168,9 +159,6 @@ func TestSlotDataGloasAllFieldsNonZero(t *testing.T) {
 // populated on the struct, they are NOT included in the serialized form.
 // After deserialization, the GLOAS fields must be zero-valued.
 func TestSlotDataPreGloasDoesNotIncludeGloasFields(t *testing.T) {
-	s, err := initial_state.GetGenesisState(t.Context(), chainspec.MainnetChainID)
-	require.NoError(t, err)
-
 	for _, version := range []clparams.StateVersion{
 		clparams.ElectraVersion,
 		clparams.FuluVersion,
@@ -195,10 +183,10 @@ func TestSlotDataPreGloasDoesNotIncludeGloasFields(t *testing.T) {
 				Fork:                       &cltypes.Fork{Epoch: 12},
 			}
 			var b bytes.Buffer
-			require.NoError(t, m.WriteTo(&b))
+			require.NoError(t, m.Serialize(&b))
 
 			m2 := &SlotData{}
-			require.NoError(t, m2.ReadFrom(&b, s.BeaconConfig()))
+			require.NoError(t, m2.Deserialize(&b))
 
 			// GLOAS fields should be zero after round-trip through a pre-GLOAS version.
 			require.Equal(t, uint64(0), m2.NextWithdrawalBuilderIndex)
@@ -239,8 +227,8 @@ func TestSlotDataGloasEncodesMoreBytesThanElectra(t *testing.T) {
 	}
 
 	var electraBuf, gloasBuf bytes.Buffer
-	require.NoError(t, base(clparams.ElectraVersion).WriteTo(&electraBuf))
-	require.NoError(t, base(clparams.GloasVersion).WriteTo(&gloasBuf))
+	require.NoError(t, base(clparams.ElectraVersion).Serialize(&electraBuf))
+	require.NoError(t, base(clparams.GloasVersion).Serialize(&gloasBuf))
 
 	// GLOAS adds uint64 (8 bytes) + Hash (32 bytes) = 40 bytes more
 	require.Greater(t, gloasBuf.Len(), electraBuf.Len(),
@@ -251,11 +239,8 @@ func TestSlotDataGloasEncodesMoreBytesThanElectra(t *testing.T) {
 
 // TestSlotDataReadSlotDataRoundTrip tests the full ReadSlotData path using a
 // mock GetValFn that simulates reading from the kv.SlotData table. This tests
-// the integration between WriteTo, ReadSlotData, and the SlotData DB encoding.
+// the integration between Serialize, ReadSlotData, and the SlotData DB encoding.
 func TestSlotDataReadSlotDataRoundTrip(t *testing.T) {
-	s, err := initial_state.GetGenesisState(t.Context(), chainspec.MainnetChainID)
-	require.NoError(t, err)
-
 	testCases := []struct {
 		name string
 		sd   *SlotData
@@ -301,7 +286,7 @@ func TestSlotDataReadSlotDataRoundTrip(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			require.NoError(t, tc.sd.WriteTo(&buf))
+			require.NoError(t, tc.sd.Serialize(&buf))
 
 			slot := uint64(1000)
 			key := base_encoding.Encode64ToBytes4(slot)
@@ -315,7 +300,7 @@ func TestSlotDataReadSlotDataRoundTrip(t *testing.T) {
 				return nil, nil
 			}
 
-			sd, err := ReadSlotData(mockGetVal, slot, s.BeaconConfig())
+			sd, err := ReadSlotData(mockGetVal, slot)
 			require.NoError(t, err)
 			require.NotNil(t, sd)
 			require.Equal(t, tc.sd, sd)
@@ -326,9 +311,6 @@ func TestSlotDataReadSlotDataRoundTrip(t *testing.T) {
 // TestSlotDataReadSlotDataPreGloasReturnsZeroGloasFields reads an Electra SlotData
 // via ReadSlotData and confirms the GLOAS fields are zero.
 func TestSlotDataReadSlotDataPreGloasReturnsZeroGloasFields(t *testing.T) {
-	s, err := initial_state.GetGenesisState(t.Context(), chainspec.MainnetChainID)
-	require.NoError(t, err)
-
 	m := &SlotData{
 		Version:                       clparams.ElectraVersion,
 		Eth1Data:                      &cltypes.Eth1Data{},
@@ -344,7 +326,7 @@ func TestSlotDataReadSlotDataPreGloasReturnsZeroGloasFields(t *testing.T) {
 		Fork:                          &cltypes.Fork{Epoch: 12},
 	}
 	var buf bytes.Buffer
-	require.NoError(t, m.WriteTo(&buf))
+	require.NoError(t, m.Serialize(&buf))
 
 	slot := uint64(500)
 	key := base_encoding.Encode64ToBytes4(slot)
@@ -357,7 +339,7 @@ func TestSlotDataReadSlotDataPreGloasReturnsZeroGloasFields(t *testing.T) {
 		return nil, nil
 	}
 
-	sd, err := ReadSlotData(mockGetVal, slot, s.BeaconConfig())
+	sd, err := ReadSlotData(mockGetVal, slot)
 	require.NoError(t, err)
 	require.NotNil(t, sd)
 
@@ -369,4 +351,123 @@ func TestSlotDataReadSlotDataPreGloasReturnsZeroGloasFields(t *testing.T) {
 	require.Equal(t, clparams.ElectraVersion, sd.Version)
 	require.Equal(t, uint64(1), sd.Eth1DepositIndex)
 	require.Equal(t, uint64(9), sd.EarliestConsolidationEpoch)
+}
+
+func TestValidateSlotDataWordRejectsMalformedFrames(t *testing.T) {
+	encode := func(t *testing.T, version clparams.StateVersion) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		require.NoError(t, (&SlotData{
+			Version:        version,
+			Eth1Data:       &cltypes.Eth1Data{},
+			Fork:           &cltypes.Fork{},
+			Eth1DataLength: 1,
+		}).Serialize(&buf))
+		return buf.Bytes()
+	}
+
+	t.Run("unsupported version", func(t *testing.T) {
+		raw := encode(t, clparams.ElectraVersion)
+		raw[0] = byte(clparams.HezeVersion + 1)
+		require.Error(t, ValidateSlotDataWord(raw))
+	})
+	t.Run("declared length", func(t *testing.T) {
+		raw := encode(t, clparams.ElectraVersion)
+		binary.BigEndian.PutUint64(raw[1:9], uint64(len(raw)))
+		require.Error(t, ValidateSlotDataWord(raw))
+	})
+	t.Run("truncated payload", func(t *testing.T) {
+		raw := encode(t, clparams.ElectraVersion)
+		raw = raw[:len(raw)-1]
+		require.Error(t, ValidateSlotDataWord(raw))
+	})
+	t.Run("trailing bytes", func(t *testing.T) {
+		raw := append(encode(t, clparams.ElectraVersion), 0)
+		require.Error(t, ValidateSlotDataWord(raw))
+	})
+	t.Run("version without payload", func(t *testing.T) {
+		raw := encode(t, clparams.ElectraVersion)
+		raw[0] = byte(clparams.GloasVersion)
+		require.Error(t, ValidateSlotDataWord(raw))
+	})
+}
+
+func TestSlotDataDeserializeAcceptsVersionedRows(t *testing.T) {
+	for _, version := range []clparams.StateVersion{
+		clparams.Phase0Version,
+		clparams.CapellaVersion,
+		clparams.ElectraVersion,
+		clparams.FuluVersion,
+		clparams.GloasVersion,
+	} {
+		t.Run(version.String(), func(t *testing.T) {
+			want := &SlotData{
+				Version:          version,
+				Eth1Data:         &cltypes.Eth1Data{},
+				Eth1DepositIndex: 1,
+				Fork:             &cltypes.Fork{Epoch: 2},
+			}
+			var buf bytes.Buffer
+			require.NoError(t, want.Serialize(&buf))
+			require.NoError(t, ValidateSlotDataWord(buf.Bytes()))
+
+			got := &SlotData{}
+			require.NoError(t, got.Deserialize(&buf))
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+func TestSlotDataDeserializeReadsConsecutiveFrames(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		name := "current"
+		if legacy {
+			name = "legacy Electra queues"
+		}
+		t.Run(name, func(t *testing.T) {
+			raw := encodeElectraSlotDataWord(t, legacy)
+			var frames bytes.Buffer
+			frames.Write(raw)
+			frames.Write(raw)
+			for range 2 {
+				var row SlotData
+				require.NoError(t, row.Deserialize(&frames))
+				require.Equal(t, clparams.ElectraVersion, row.Version)
+				require.EqualValues(t, 42, row.ValidatorLength)
+			}
+			require.Zero(t, frames.Len())
+		})
+	}
+}
+
+func encodeElectraSlotDataWord(t *testing.T, legacy bool) []byte {
+	t.Helper()
+	row := SlotData{Version: clparams.ElectraVersion, Eth1Data: &cltypes.Eth1Data{}, Fork: &cltypes.Fork{}, ValidatorLength: 42}
+	var encoded bytes.Buffer
+	require.NoError(t, row.Serialize(&encoded))
+	raw := encoded.Bytes()
+	if legacy {
+		firstOffset := uint32(len(raw) - 9 + 3*4)
+		deposits := make([]byte, (&solid.PendingDeposit{}).EncodingSizeSSZ())
+		raw = binary.LittleEndian.AppendUint32(raw, firstOffset)
+		raw = binary.LittleEndian.AppendUint32(raw, firstOffset+uint32(len(deposits)))
+		raw = binary.LittleEndian.AppendUint32(raw, firstOffset+uint32(len(deposits)))
+		raw = append(raw, deposits...)
+		binary.BigEndian.PutUint64(raw[1:9], uint64(len(raw)-9))
+	}
+	return raw
+}
+
+func TestValidateSlotDataWordChecksLegacyQueueOffsets(t *testing.T) {
+	raw := encodeElectraSlotDataWord(t, true)
+	require.NoError(t, ValidateSlotDataWord(raw))
+
+	invalid := bytes.Clone(raw)
+	offset := len(encodeElectraSlotDataWord(t, false))
+	binary.LittleEndian.PutUint32(invalid[offset:offset+4], 0)
+	require.Error(t, ValidateSlotDataWord(invalid))
+
+	invalid = raw[:len(raw)-1]
+	binary.BigEndian.PutUint64(invalid[1:9], uint64(len(invalid)-9))
+	require.Error(t, ValidateSlotDataWord(invalid))
 }

@@ -51,6 +51,7 @@ const (
 	maxBuilderErrorBodySize    = 256
 	builderPreferencesTimeout  = time.Second
 	builderBeaconBlockTimeout  = time.Second
+	builderHeaderTimeout       = time.Second
 	defaultBuilderCallLimit    = 32
 	defaultPreferenceCallLimit = 24
 )
@@ -74,16 +75,16 @@ type builderClient struct {
 	preferencesAdmissionOnce sync.Once
 }
 
-func NewBlockBuilderClient(baseUrl string, beaconConfig *clparams.BeaconChainConfig) *builderClient {
-	return newBlockBuilderClient(baseUrl, beaconConfig, BuilderTargetPolicy{}, true)
-}
-
 func NewDynamicBuilderClient(beaconConfig *clparams.BeaconChainConfig, policy BuilderTargetPolicy) *builderClient {
 	return newBlockBuilderClient("", beaconConfig, policy, false)
 }
 
 func NewBlockBuilderClientWithPolicy(baseURL string, beaconConfig *clparams.BeaconChainConfig, policy BuilderTargetPolicy) *builderClient {
 	return newBlockBuilderClient(baseURL, beaconConfig, policy, true)
+}
+
+func (b *builderClient) RelayConfigured() bool {
+	return b.url != nil
 }
 
 func newBlockBuilderClient(baseUrl string, beaconConfig *clparams.BeaconChainConfig, policy BuilderTargetPolicy, checkStatus bool) *builderClient {
@@ -157,6 +158,8 @@ func (b *builderClient) GetHeader(ctx context.Context, slot int64, parentHash co
 	requestHeader := map[string]string{
 		"Date-Milliseconds": strconv.FormatInt(time.Now().UnixMilli(), 10),
 	}
+	ctx, cancel := context.WithTimeout(ctx, builderHeaderTimeout)
+	defer cancel()
 	header, err := httpCall[ExecutionHeader](ctx, b.httpClient, http.MethodGet, targetURL, requestHeader, nil, headerIn)
 	if err != nil {
 		log.Warn("[mev builder] httpCall error on GetExecutionPayloadHeader", "err", err, "slot", slot, "parentHash", parentHash.Hex(), "pubKey", pubKey.Hex())
@@ -397,7 +400,7 @@ func (b *builderClient) builderEndpoint(ctx context.Context, policy BuilderTarge
 		return builderTarget{}, errors.New("builder URL must be an HTTP(S) URL without user information")
 	}
 	hostname := target.Hostname()
-	addresses := []net.IPAddr(nil)
+	var addresses []net.IPAddr
 	if ip := net.ParseIP(hostname); ip != nil {
 		addresses = []net.IPAddr{{IP: ip}}
 	} else {

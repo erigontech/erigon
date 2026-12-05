@@ -49,6 +49,8 @@ import (
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 	"github.com/erigontech/erigon/node/components/snapshotauth/ucan"
 	"github.com/erigontech/erigon/node/components/storage/flow"
+	"github.com/erigontech/erigon/node/components/storage/snapshot"
+	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/enr"
 )
 
@@ -84,6 +86,8 @@ type Provider struct {
 	hConnected        func(sentry.PeerConnected)
 	hDisconnected     func(sentry.PeerDisconnected)
 	hForkBootstrapReq func(flow.ForkBootstrapRequired)
+
+	parentFilesPublic func(...[20]byte)
 
 	// inflight tracks peer IDs whose manifest fetch is still in progress
 	// so concurrent PeerConnected events for the same peer don't stack.
@@ -200,6 +204,17 @@ func (p *Provider) SetForkPostCutValidator(fn ForkPostCutValidatorFn) {
 	p.forkPostCutValidator = fn
 }
 
+// SetParentFilesPublic receives the files a fork's pinned parent manifest
+// lists, before any of them is requested.
+func (p *Provider) SetParentFilesPublic(fn func(...[20]byte)) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.parentFilesPublic = fn
+}
+
 // SetCacheDir configures the on-disk cache directory for validated
 // peer manifests. Each peer's chain.toml is persisted as
 // chain.<peer_id>.toml inside this directory. Empty string disables
@@ -245,6 +260,20 @@ func (p *Provider) SetTrust(cfg *TrustConfig) error {
 		p.trustState = nil
 	}
 	return nil
+}
+
+// TrackerPermit answers whether a peer may be used as one of the swarm's
+// trackers, for the downloader to consult before it announces. Without a
+// trust gate nothing is permitted: announcing names every info-hash this node
+// holds, and an ungated node cannot tell who is asking.
+func (p *Provider) TrackerPermit(id enode.ID) bool {
+	p.mu.Lock()
+	state := p.trustState
+	p.mu.Unlock()
+	if state == nil {
+		return false
+	}
+	return state.mayTrack(id.String(), time.Now())
 }
 
 // BindBus wires the component to the framework event bus. After this
@@ -422,6 +451,7 @@ func (p *Provider) onForkBootstrapRequired(e flow.ForkBootstrapRequired) {
 	bus := p.bus
 	ctx := p.ctx
 	logger := p.log
+	parentFilesPublic := p.parentFilesPublic
 	if fetcher == nil || bus == nil || ctx == nil {
 		p.mu.Unlock()
 		return
@@ -451,6 +481,9 @@ func (p *Provider) onForkBootstrapRequired(e flow.ForkBootstrapRequired) {
 			return
 		}
 		out := v2ToPeerManifest(ForkBootstrapParentPeerID, "fork-bootstrap", manifest)
+		if parentFilesPublic != nil {
+			parentFilesPublic(torrentHashes(out)...)
+		}
 		if logger != nil {
 			logger.Info("[manifest_exchange] fork bootstrap: publishing parent manifest as synthetic peer event",
 				"parent", e.Parent,
@@ -618,7 +651,7 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 	// set. Inert for a peer that claims none.
 	logFetcher, _ := fetcher.(identityLogFetcher)
 	peerLog, err := verifyPeerIdentity(ctx, logFetcher, peerID, claimed, manifest.IdentityLogHash,
-		peerIP, peerPort, peerPub, now())
+		manifest.IdentityLogCID, documentStore(cfg), peerIP, peerPort, peerPub, now())
 	if err != nil {
 		logger.Warn("[manifest_exchange] peer manifest dropped — identity claim", "err", err)
 		refuse("identity claim: " + err.Error())
@@ -629,10 +662,10 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 	// bytes rather than against whatever delivered them. It is per-manifest,
 	// so it is never cached with the peer's trust verdict.
 	attestFetcher, _ := fetcher.(attestationFetcher)
-	if err := verifyManifestAttestation(ctx, attestFetcher, peerID, claimed, attestationHash,
-		data, peerLog, peerIP, peerPort, now()); err != nil {
-		logger.Warn("[manifest_exchange] peer manifest dropped — attestation", "err", err)
-		refuse("attestation: " + err.Error())
+	if attestErr := verifyManifestAttestation(ctx, attestFetcher, peerID, claimed, attestationHash,
+		data, peerLog, peerIP, peerPort, now()); attestErr != nil {
+		logger.Warn("[manifest_exchange] peer manifest dropped — attestation", "err", attestErr)
+		refuse("attestation: " + attestErr.Error())
 		return
 	}
 
@@ -644,10 +677,10 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 	forkPostCutValidator := p.forkPostCutValidator
 	p.mu.Unlock()
 	if forkIDFilter != nil {
-		if err := forkIDFilter(manifest); err != nil {
+		if forkIDFilterErr := forkIDFilter(manifest); forkIDFilterErr != nil {
 			logger.Warn("[manifest_exchange] peer manifest dropped — fork-ID incompatible",
-				"peer", peerID, "err", err)
-			refuse("fork ID: " + err.Error())
+				"peer", peerID, "forkIDFilterErr", forkIDFilterErr)
+			refuse("fork ID: " + forkIDFilterErr.Error())
 			return
 		}
 	}
@@ -656,10 +689,10 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 	// files (they belong to parent canonicity). Runs before the trust
 	// gate so a malformed manifest costs no UCAN work.
 	if forkPostCutValidator != nil {
-		if err := forkPostCutValidator(manifest); err != nil {
+		if forkPostCutValidatorErr := forkPostCutValidator(manifest); forkPostCutValidatorErr != nil {
 			logger.Warn("[manifest_exchange] peer manifest dropped — fork post-cut violation",
-				"peer", peerID, "err", err)
-			refuse("fork post-cut: " + err.Error())
+				"peer", peerID, "forkPostCutValidatorErr", forkPostCutValidatorErr)
+			refuse("fork post-cut: " + forkPostCutValidatorErr.Error())
 			return
 		}
 	}
@@ -791,9 +824,11 @@ func (p *Provider) gateOnBundle(
 	}
 	var bundleHash [20]byte
 	copy(bundleHash[:], bundleHashBytes)
-	raw, err := cfg.Fetcher.FetchPeerUCAN(ctx, peerID, bundleHash, peerIP, peerPort)
+	raw, err := sidecar(cfg.Documents, "proof bundle", manifest.AuthorityUCANCID, func() ([]byte, error) {
+		return cfg.Fetcher.FetchPeerUCAN(ctx, peerID, bundleHash, peerIP, peerPort)
+	})
 	if err != nil {
-		return reject("fetch proof bundle", err)
+		return reject("proof bundle", err)
 	}
 	bundle, err := snapshotauth.ParseBundle(raw)
 	if err != nil {
@@ -824,12 +859,25 @@ func (p *Provider) gateOnBundle(
 	if err := snapshotauth.ChainCutAgrees(accepted.Chain, cfg.CutBlock, resolve); err != nil {
 		return reject("fork point", err)
 	}
+	if err := snapshotauth.ChainEdgeAgrees(accepted.Chain, resolve); err != nil {
+		return reject("fork parent", err)
+	}
 
 	var identity []byte
 	if votes {
 		identity = []byte(accepted.Voter)
 	}
-	state.markVerified(peerID, chainExpiry(accepted.Chain), identity)
+	// Admission says the peer is worth downloading from; it does not say the
+	// peer is worth telling what we hold. The tracker command is its own
+	// grant, so it is asked for separately and a refusal is not a rejection.
+	mayTrack := false
+	if cfg.TrackCommand != "" {
+		if _, trackErr := snapshotauth.AcceptBundle(bundle.Delegations, cfg.Verifier.RootDIDs(),
+			audience, cfg.TrackCommand, now, resolve, cfg.Revocations); trackErr == nil {
+			mayTrack = true
+		}
+	}
+	state.markVerified(peerID, chainExpiry(accepted.Chain), identity, mayTrack)
 	logger.Debug("[manifest_exchange] trust gate: peer trusted",
 		"peer", peerID, "root", accepted.Root, "voter", accepted.Voter)
 	return identity, nil
@@ -858,4 +906,21 @@ func (p *Provider) clearInflight(peerID string) {
 		return
 	}
 	delete(p.inflight, peerID)
+}
+
+func torrentHashes(m flow.PeerManifestReceived) [][20]byte {
+	var out [][20]byte
+	add := func(entries []*snapshot.FileEntry) {
+		for _, e := range entries {
+			out = append(out, e.TorrentHash)
+		}
+	}
+	add(m.Blocks)
+	add(m.Caplin)
+	add(m.Meta)
+	add(m.Salt)
+	for _, entries := range m.Domains {
+		add(entries)
+	}
+	return out
 }

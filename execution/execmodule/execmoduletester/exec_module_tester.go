@@ -22,12 +22,14 @@ import (
 	"crypto/ecdsa"
 	"errors"
 	"fmt"
-	"github.com/erigontech/erigon/execution/cache"
 	"math/big"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/erigontech/erigon/execution/cache"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/cenkalti/backoff/v4"
@@ -42,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
+	commonerrors "github.com/erigontech/erigon/common/errors"
 	"github.com/erigontech/erigon/common/generics"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -54,6 +57,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/prune"
+	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/kv/remotedbserver"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
@@ -68,6 +72,7 @@ import (
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester/txpoolwait"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
@@ -109,9 +114,9 @@ type StateChangesClient interface {
 type ExecModuleTester struct {
 	sentryproto.UnimplementedSentryServer
 	Ctx                  context.Context
+	Cancel               context.CancelFunc
 	Log                  log.Logger
 	tb                   testing.TB
-	cancel               context.CancelFunc
 	DB                   kv.TemporalRwDB
 	Dirs                 datadir.Dirs
 	Engine               rules.Engine
@@ -133,6 +138,7 @@ type ExecModuleTester struct {
 	Address              common.Address
 	ForkValidator        *execmodule.ForkValidator
 	ExecModule           *execmodule.ExecModule
+	ReadAheader          *exec.BlockReadAheader
 	BlockBuilder         *builder.Builder
 	StateCache           *execmodule.Cache
 	retirementStart      chan bool
@@ -169,10 +175,8 @@ type ExecModuleTester struct {
 }
 
 func (emt *ExecModuleTester) Close() {
-	emt.cancel()
-	if err := emt.bgComponentsEg.Wait(); err != nil && emt.tb != nil {
-		require.Equal(emt.tb, context.Canceled, err) // upon waiting for clean exit we should get ctx cancelled
-	}
+	emt.Cancel()
+	err := emt.bgComponentsEg.Wait()
 	if emt.blockRetire != nil {
 		emt.blockRetire.Close()
 	}
@@ -190,6 +194,9 @@ func (emt *ExecModuleTester) Close() {
 	}
 	if emt.tb == nil && emt.Dirs.DataDir != "" {
 		_ = dir.RemoveAll(emt.Dirs.DataDir)
+	}
+	if err != nil && emt.tb != nil {
+		require.NoError(emt.tb, commonerrors.NilIfCanceled(err))
 	}
 }
 
@@ -227,30 +234,35 @@ func (emt *ExecModuleTester) SetPeerBlockRange(context.Context, *sentryproto.Set
 func (emt *ExecModuleTester) HandShake(ctx context.Context, in *emptypb.Empty) (*sentryproto.HandShakeReply, error) {
 	return &sentryproto.HandShakeReply{Protocol: sentryproto.Protocol_ETH69}, nil
 }
+
 func (emt *ExecModuleTester) SendMessageByMinBlock(_ context.Context, r *sentryproto.SendMessageByMinBlockRequest) (*sentryproto.SentPeers, error) {
 	emt.sentMessagesMu.Lock()
 	emt.sentMessages = append(emt.sentMessages, r.Data)
 	emt.sentMessagesMu.Unlock()
 	return nil, nil
 }
+
 func (emt *ExecModuleTester) SendMessageById(_ context.Context, r *sentryproto.SendMessageByIdRequest) (*sentryproto.SentPeers, error) {
 	emt.sentMessagesMu.Lock()
 	emt.sentMessages = append(emt.sentMessages, r.Data)
 	emt.sentMessagesMu.Unlock()
 	return nil, nil
 }
+
 func (emt *ExecModuleTester) SendMessageToRandomPeers(_ context.Context, r *sentryproto.SendMessageToRandomPeersRequest) (*sentryproto.SentPeers, error) {
 	emt.sentMessagesMu.Lock()
 	emt.sentMessages = append(emt.sentMessages, r.Data)
 	emt.sentMessagesMu.Unlock()
 	return nil, nil
 }
+
 func (emt *ExecModuleTester) SendMessageToAll(_ context.Context, r *sentryproto.OutboundMessageData) (*sentryproto.SentPeers, error) {
 	emt.sentMessagesMu.Lock()
 	emt.sentMessages = append(emt.sentMessages, r)
 	emt.sentMessagesMu.Unlock()
 	return nil, nil
 }
+
 func (emt *ExecModuleTester) SentMessage(i int) (*sentryproto.OutboundMessageData, error) {
 	emt.sentMessagesMu.Lock()
 	defer emt.sentMessagesMu.Unlock()
@@ -280,12 +292,15 @@ func (emt *ExecModuleTester) Messages(req *sentryproto.MessagesRequest, stream s
 func (emt *ExecModuleTester) Peers(context.Context, *emptypb.Empty) (*sentryproto.PeersReply, error) {
 	return &sentryproto.PeersReply{}, nil
 }
+
 func (emt *ExecModuleTester) PeerCount(context.Context, *sentryproto.PeerCountRequest) (*sentryproto.PeerCountReply, error) {
 	return &sentryproto.PeerCountReply{Count: 0}, nil
 }
+
 func (emt *ExecModuleTester) PeerById(context.Context, *sentryproto.PeerByIdRequest) (*sentryproto.PeerByIdReply, error) {
 	return &sentryproto.PeerByIdReply{}, nil
 }
+
 func (emt *ExecModuleTester) PeerEvents(req *sentryproto.PeerEventsRequest, server sentryproto.Sentry_PeerEventsServer) error {
 	return nil
 }
@@ -320,18 +335,22 @@ func WithExperimentalBAL() Option {
 	}
 }
 
-// WithoutExperimentalBAL disables experimental BAL (and the parallel executor
-// it forces) for tests that exercise patterns the parallel executor doesn't
-// yet handle correctly (e.g. intra-block SELFDESTRUCT + CREATE2 reincarnation).
-func WithoutExperimentalBAL() Option {
-	return func(opts *options) {
-		opts.experimentalBAL = false
-	}
-}
-
 func WithGenesisSpec(gspec *types.Genesis) Option {
 	return func(opts *options) {
 		opts.genesis = gspec
+	}
+}
+
+func WithBlockReaderWrap(wrap func(dbservices.FullBlockReader) dbservices.FullBlockReader) Option {
+	return func(opts *options) {
+		opts.wrapBlockReader = wrap
+	}
+}
+
+// WithExecModuleDBWrap wraps the database that the exec module writes through.
+func WithExecModuleDBWrap(wrap func(kv.TemporalRwDB) kv.TemporalRwDB) Option {
+	return func(opts *options) {
+		opts.wrapExecModuleDB = wrap
 	}
 }
 
@@ -371,9 +390,9 @@ func WithChainConfig(cfg *chain.Config) Option {
 	}
 }
 
-func WithoutAmsterdamBuilderContracts() Option {
+func WithoutSystemContracts() Option {
 	return func(opts *options) {
-		opts.skipAmsterdamBuilderContracts = true
+		opts.skipSystemContracts = true
 	}
 }
 
@@ -396,9 +415,27 @@ func WithMaxReorgDepth(d uint64) Option {
 	}
 }
 
+func WithLoopBlockLimit(n uint) Option {
+	return func(opts *options) {
+		opts.loopBlockLimit = n
+	}
+}
+
+func WithBatchSize(size datasize.ByteSize) Option {
+	return func(opts *options) {
+		opts.batchSize = size
+	}
+}
+
 func WithSlowBlockThreshold(d time.Duration) Option {
 	return func(opts *options) {
 		opts.slowBlockThreshold = &d
+	}
+}
+
+func WithExecWorkerCount(n int) Option {
+	return func(opts *options) {
+		opts.execWorkerCount = n
 	}
 }
 
@@ -437,26 +474,38 @@ func WithStateTransitionObserver(observer execmodule.StateTransitionObserver) Op
 	}
 }
 
+func WithExecutionPathReporter(report func(ethconfig.BlockExecutionPath)) Option {
+	return func(opts *options) {
+		opts.executionPathReporter = report
+	}
+}
+
 type options struct {
-	stepSize                      *uint64
-	e2RetireStep                  *uint64
-	experimentalBAL               bool
-	genesis                       *types.Genesis
-	chainConfig                   *chain.Config
-	key                           *ecdsa.PrivateKey
-	engine                        rules.Engine
-	pruneMode                     *prune.Mode
-	withTxPool                    bool
-	enableDomains                 []kv.Domain
-	fcuBackgroundPrune            bool
-	adminUnwindWired              bool
-	parallelStateFlushing         bool
-	alwaysGenerateChangesets      *bool
-	maxReorgDepth                 *uint64
-	slowBlockThreshold            *time.Duration
-	sentryProtocol                uint
-	stateTransitionObserver       execmodule.StateTransitionObserver
-	skipAmsterdamBuilderContracts bool
+	stepSize                 *uint64
+	e2RetireStep             *uint64
+	experimentalBAL          bool
+	genesis                  *types.Genesis
+	chainConfig              *chain.Config
+	key                      *ecdsa.PrivateKey
+	engine                   rules.Engine
+	pruneMode                *prune.Mode
+	withTxPool               bool
+	enableDomains            []kv.Domain
+	fcuBackgroundPrune       bool
+	adminUnwindWired         bool
+	parallelStateFlushing    bool
+	alwaysGenerateChangesets *bool
+	maxReorgDepth            *uint64
+	slowBlockThreshold       *time.Duration
+	sentryProtocol           uint
+	stateTransitionObserver  execmodule.StateTransitionObserver
+	executionPathReporter    func(ethconfig.BlockExecutionPath)
+	loopBlockLimit           uint
+	batchSize                datasize.ByteSize
+	execWorkerCount          int
+	skipSystemContracts      bool
+	wrapBlockReader          func(dbservices.FullBlockReader) dbservices.FullBlockReader
+	wrapExecModuleDB         func(kv.TemporalRwDB) kv.TemporalRwDB
 }
 
 func applyOptions(opts []Option) options {
@@ -482,7 +531,7 @@ func applyOptions(opts []Option) options {
 			},
 		}
 	}
-	if !opt.skipAmsterdamBuilderContracts {
+	if !opt.skipSystemContracts {
 		addAmsterdamBuilderContracts(opt.genesis)
 	}
 	// engine depends on genesis
@@ -550,7 +599,6 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	// One module per test, many at once: the production budget would let each
 	// claim the whole shared envelope.
 	cfg.StateCacheBudget = 1 * datasize.MB
-	cfg.Sync.BodyDownloadTimeoutSeconds = 10
 	cfg.Sync.ParallelStateFlushing = opt.parallelStateFlushing
 	cfg.TxPool.Disable = !withTxPool
 	cfg.Dirs = dirs
@@ -567,6 +615,16 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	if opt.maxReorgDepth != nil {
 		cfg.Sync.MaxReorgDepth = *opt.maxReorgDepth
 	}
+	if opt.loopBlockLimit > 0 {
+		cfg.Sync.LoopBlockLimit = opt.loopBlockLimit
+	}
+	if opt.batchSize > 0 {
+		cfg.BatchSize = opt.batchSize
+	}
+	if opt.execWorkerCount > 0 {
+		cfg.Sync.ExecWorkerCount = opt.execWorkerCount
+	}
+	cfg.Sync.ExecutionPathReporter = opt.executionPathReporter
 	cfg.PersistReceiptsCacheV2 = true
 	cfg.ChaosMonkey = false
 	cfg.Snapshot.ChainName = gspec.Config.ChainName
@@ -612,9 +670,13 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	erigonGrpcServer := remotedbserver.NewKvServer(ctx, db, nil, nil, logger)
 	allSnapshots := db.(freezeblocks.HasBlockFiles).DebugBlockFiles()
 	br := freezeblocks.NewBlockReader(allSnapshots)
+	var blockReader dbservices.FullBlockReader = br
+	if opt.wrapBlockReader != nil {
+		blockReader = opt.wrapBlockReader(br)
+	}
 
 	mock := &ExecModuleTester{
-		Ctx: ctx, cancel: ctxCancel, DB: db,
+		Ctx: ctx, Cancel: ctxCancel, DB: db,
 		tb:                 tb,
 		Log:                logger,
 		Dirs:               dirs,
@@ -625,7 +687,7 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 		stateChangesClient: direct.NewStateDiffClientDirect(erigonGrpcServer),
 		PeerId:             gointerfaces.ConvertHashToH512([64]byte{0x12, 0x34, 0x50}), // "12345"
 		BlockSnapshots:     allSnapshots,
-		BlockReader:        br,
+		BlockReader:        blockReader,
 		ReceiptsReader:     receipts.NewGenerator(dirs, br, engine, nil, 5*time.Second),
 		HistoryV3:          true,
 		cfg:                cfg,
@@ -653,7 +715,7 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	// Deploy Prague system contracts (EIP-7002, EIP-7251) when Prague is active.
 	// These are required for the Merge engine's FinalizeAndAssemble to process
 	// withdrawal and consolidation requests.
-	if gspec.Config.IsPrague(0) {
+	if gspec.Config.IsPrague(0) && !opt.skipSystemContracts {
 		if err := blockgen.InitPraguePreDeploys(mock.DB, gspec.Config, mock.Log); err != nil {
 			if tb != nil {
 				tb.Fatal(err)
@@ -671,6 +733,12 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	require.NoError(tb, err)
 	sentries := []sentryproto.SentryClient{mock.SentryClient}
 
+	notificationReceipts := execmodule.NewReceiptsLoader(mock.ChainConfig, mock.BlockReader, receipts.NewGenerator(mock.Dirs, mock.BlockReader, mock.Engine, nil, time.Minute))
+	dispatcher := execmodule.NewDispatcher(mock.ChainConfig, mock.BlockReader, mock.Notifications.Events, mock.Notifications.StateChangesConsumer, notificationReceipts, logger)
+	erigonGrpcServer.SetStateChangesSnapshot(func(ctx context.Context) (*remoteproto.StateChangeBatch, error) {
+		return dispatcher.StateChangesSnapshot(ctx, db)
+	})
+
 	if !cfg.TxPool.Disable {
 		poolCfg := txpoolcfg.DefaultConfig
 		stateChangesClient := direct.NewStateDiffClientDirect(erigonGrpcServer)
@@ -684,9 +752,8 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 			func() {}, /* builderNotifyNewTxns */
 			logger,
 			nil,
-			//txpool.WithP2PFetcherWg(&mock.ReceiveWg), // this seems unecessary now status changes are async
+			// txpool.WithP2PFetcherWg(&mock.ReceiveWg), // this seems unecessary now status changes are async
 			txpool.WithP2PSenderWg(nil),
-			txpool.WithFeeCalculator(nil),
 			txpool.WithPoolDBInitializer(func(_ context.Context, _ txpoolcfg.Config, _ log.Logger) (kv.RwDB, error) {
 				dbOpts := mdbx.New(dbcfg.TxPoolDB, logger)
 				if tb == nil {
@@ -741,6 +808,7 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	sealCancel := make(chan struct{})
 
 	readAheader := exec.NewBlockReadAheader()
+	mock.ReadAheader = readAheader
 	blkBuilder := builder.NewBuilder(
 		mock.DB,
 		&cfg.Builder,
@@ -766,7 +834,6 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 		),
 		nil, /*notifier*/
 		&vm.Config{},
-		dirs.Tmp,
 		mock.TxPool,
 		sealCancel,
 		latestBlockBuiltStore,
@@ -781,11 +848,10 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 		cfg.Sync,
 		stagedsync.DefaultStages(
 			mock.Ctx,
-			stagedsync.StageSnapshotsCfg(mock.DB, mock.ChainConfig, cfg.Sync, dirs, blockRetire, snapDownloader, mock.BlockReader, mock.Notifications, false, false, false, pruneMode, nil, nil),
+			stagedsync.StageSnapshotsCfg(mock.DB, mock.ChainConfig, cfg.Sync, dirs, blockRetire, snapDownloader, mock.BlockReader, mock.Notifications, false, false, 0, false, pruneMode, nil, nil),
 			stagedsync.StageHeadersCfg(mock.BlockReader),
-			stagedsync.StageBlockHashesCfg(mock.Dirs.Tmp, blockWriter),
 			stagedsync.StageBodiesCfg(mock.BlockReader, blockWriter),
-			stagedsync.StageSendersCfg(mock.ChainConfig, cfg.Sync, false /* badBlockHalt */, dirs.Tmp, pruneMode, mock.BlockReader, readAheader),
+			stagedsync.StageSendersCfg(mock.ChainConfig, false /* badBlockHalt */, dirs.Tmp, mock.BlockReader, readAheader),
 			stagedsync.StageExecuteBlocksCfg(
 				mock.DB,
 				pruneMode,
@@ -821,14 +887,14 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	}
 
 	cfg.Genesis = gspec
-	pipelineStages := stageloop.NewPipelineStages(mock.Ctx, db, &cfg, mock.sentriesClient, mock.Notifications, snapDownloader, mock.BlockReader, blockRetire, tracer, nil, readAheader)
+	execWorkers := new(atomic.Pointer[[]*exec.WorkerContext])
+	pipelineStages := stageloop.NewPipelineStages(mock.Ctx, db, &cfg, mock.sentriesClient, mock.Notifications, snapDownloader, mock.BlockReader, blockRetire, tracer, nil, readAheader, execWorkers)
 	mock.posStagedSync = stagedsync.New(cfg.Sync, pipelineStages, stagedsync.PipelineUnwindOrder, stagedsync.PipelinePruneOrder, logger, stages.ModeApplyingBlocks)
 
 	// Create validation Sync and PipelineExecutor.
 	validationNotifications := shards.NewNotifications(nil)
 	validationSync := stageloop.NewInMemoryExecution(mock.Ctx, mock.DB, &cfg, mock.sentriesClient,
-		validationNotifications, mock.BlockReader, blockWriter, logger, readAheader)
-	dispatcher := execmodule.NewDispatcher(mock.ChainConfig, mock.Notifications.Events, mock.Notifications.StateChangesConsumer, logger)
+		validationNotifications, mock.BlockReader, blockWriter, logger, readAheader, execWorkers)
 	pipelineExecutor := execmodule.NewPipelineExecutor(mock.posStagedSync, mock.DB, mock.BlockReader, mock.ChainConfig, mock.Engine, validationSync, validationNotifications, dispatcher, logger)
 
 	hook := stageloop.NewHook(mock.Ctx, mock.Notifications, mock.posStagedSync, mock.ChainConfig, logger, dispatcher, nil, nil, nil, mock.BlockReader)
@@ -838,6 +904,10 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	accum := &execmodule.Accumulation{
 		Accumulator:    mock.Notifications.Accumulator,
 		RecentReceipts: mock.Notifications.RecentReceipts,
+	}
+	execModuleDB := mock.DB
+	if opt.wrapExecModuleDB != nil {
+		execModuleDB = opt.wrapExecModuleDB(mock.DB)
 	}
 
 	// Per-instance domain cache, held on the tester so Close releases its
@@ -869,11 +939,12 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	mock.ExecModule = execmodule.NewExecModule(
 		ctx,
 		mock.BlockReader,
-		mock.DB,
+		execModuleDB,
 		pipelineExecutor,
 		1, // currentBlockNumber
 		mock.ChainConfig,
 		blkBuilder.Build,
+		blkBuilder.BuildInclusionList,
 		hook,
 		accum,
 		mock.StateCache,
@@ -881,7 +952,6 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 		logger,
 		engine,
 		cfg.Sync,
-		cfg.ExperimentalBAL,
 		cfg.FcuBackgroundPrune,
 		false, /* onlySnapDownloadOnStart */
 		readAheader,
@@ -909,8 +979,14 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 		return nil
 	})
 	mock.StreamWg.Wait()
+	mock.StreamWg.Add(1)
+	mock.bgComponentsEg.Go(func() error {
+		mock.sentriesClient.RecvUploadBlockAccessListsMessageLoop(mock.Ctx, mock.SentryClient, &mock.ReceiveWg)
+		return nil
+	})
+	mock.StreamWg.Wait()
 
-	//app expecting that genesis will always be in db
+	// app expecting that genesis will always be in db
 	c := &blockgen.ChainPack{
 		Headers:  []*types.Header{mock.Genesis.HeaderNoCopy()},
 		Blocks:   []*types.Block{mock.Genesis},
@@ -919,8 +995,26 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	if err = mock.InsertChain(c); err != nil {
 		tb.Fatal(err)
 	}
+	if withTxPool {
+		mock.waitForTxPoolStartup(5 * time.Second)
+	}
 
 	return mock
+}
+
+func (emt *ExecModuleTester) waitForTxPoolStartup(timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(emt.Ctx, timeout)
+	defer cancel()
+	for !emt.TxPool.Started() {
+		if err := common.Sleep(ctx, time.Millisecond); err != nil {
+			err = fmt.Errorf("transaction pool did not finish startup: %w", err)
+			if emt.tb == nil {
+				emt.Close()
+				panic(err)
+			}
+			emt.tb.Fatal(err)
+		}
+	}
 }
 
 func mockDownloader(ctrl *gomock.Controller, snapRoot string) dbservices.DownloaderClient {
@@ -952,6 +1046,10 @@ func (emt *ExecModuleTester) GenerateChainWithConfig(config *chain.Config, paren
 	return blockgen.GenerateChain(config, parent, emt.Engine, emt.DB, n, gen)
 }
 
+func (emt *ExecModuleTester) GenerateChainWithTimeOffsets(parent *types.Block, timeOffsets []int64, gen func(int, *blockgen.BlockGen)) (*blockgen.ChainPack, error) {
+	return blockgen.GenerateChainWithTimeOffsets(emt.ChainConfig, parent, emt.Engine, emt.DB, timeOffsets, gen)
+}
+
 func (emt *ExecModuleTester) InsertBlocks(ctx context.Context, blocks []*types.Block) (execmodule.ExecutionStatus, error) {
 	return retryBusy(ctx, func() (execmodule.ExecutionStatus, bool, error) {
 		status, err := emt.ExecModule.InsertBlocks(ctx, blocks)
@@ -962,9 +1060,9 @@ func (emt *ExecModuleTester) InsertBlocks(ctx context.Context, blocks []*types.B
 	})
 }
 
-func (emt *ExecModuleTester) ValidateChain(ctx context.Context, header *types.Header) (execmodule.ValidationResult, error) {
+func (emt *ExecModuleTester) ValidateChain(ctx context.Context, block *types.Block) (execmodule.ValidationResult, error) {
 	return retryBusy(ctx, func() (execmodule.ValidationResult, bool, error) {
-		result, err := emt.ExecModule.ValidateChain(ctx, header.Hash(), header.Number.Uint64())
+		result, err := emt.ExecModule.ValidateChain(ctx, block)
 		if err != nil {
 			return execmodule.ValidationResult{}, false, err
 		}
@@ -1054,7 +1152,7 @@ func (emt *ExecModuleTester) InsertValidateAndUfc1By1(ctx context.Context, block
 	}
 	for i, block := range blocks {
 		header := block.Header()
-		validationResult, err := emt.ValidateChain(ctx, header)
+		validationResult, err := emt.ValidateChain(ctx, block)
 		if err != nil {
 			return err
 		}
@@ -1090,6 +1188,9 @@ func (emt *ExecModuleTester) InsertValidateAndUfc1By1(ctx context.Context, block
 }
 
 func (emt *ExecModuleTester) AssembleBlock(ctx context.Context, params *builder.Parameters) (uint64, error) {
+	if err := emt.WaitForTxPool(ctx, params.ParentHash); err != nil {
+		return 0, err
+	}
 	return retryBusy(ctx, func() (uint64, bool, error) {
 		result, err := emt.ExecModule.AssembleBlock(ctx, params)
 		if err != nil {
@@ -1097,6 +1198,10 @@ func (emt *ExecModuleTester) AssembleBlock(ctx context.Context, params *builder.
 		}
 		return result.PayloadID, result.Busy, nil
 	})
+}
+
+func (emt *ExecModuleTester) WaitForTxPool(ctx context.Context, parentHash common.Hash) error {
+	return txpoolwait.WaitForParent(ctx, emt.DB, emt.BlockReader, emt.TxPool, parentHash)
 }
 
 func (emt *ExecModuleTester) GetAssembledBlock(ctx context.Context, payloadID uint64) (*types.Block, error) {
@@ -1200,6 +1305,9 @@ func (emt *ExecModuleTester) insertChain(chain *blockgen.ChainPack) error {
 			}
 		}
 	}
+
+	// Notification delivery can precede FCU cleanup of shared execution state.
+	emt.ExecModule.Drain()
 
 	roTx, err := emt.DB.BeginRo(emt.Ctx)
 	if err != nil {
@@ -1402,4 +1510,54 @@ func (a testProviderUnwinder) SetUnwindInProgress(v bool) { a.p.SetUnwindInProgr
 
 func (a testProviderUnwinder) WaitForBuildAndMergeQuiescence(timeout time.Duration) error {
 	return a.p.WaitForBuildAndMergeQuiescence(timeout)
+}
+
+func NewWithExecLag(tb testing.TB, lag, ahead int, opts ...Option) (*ExecModuleTester, *blockgen.ChainPack) {
+	tb.Helper()
+	ctx := tb.Context()
+	key, err := crypto.GenerateKey()
+	require.NoError(tb, err)
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+	genesis := &types.Genesis{Config: chain.AllProtocolChanges, Alloc: types.GenesisAlloc{addr: {Balance: big.NewInt(1e18)}}}
+	m := New(tb, append([]Option{WithGenesisSpec(genesis), WithKey(key)}, opts...)...)
+	chainPack, err := m.GenerateChain(1+lag+ahead, func(i int, b *blockgen.BlockGen) {
+		txn, err := types.SignTx(types.NewTransaction(uint64(i), addr, uint256.NewInt(1), 50000, uint256.NewInt(m.Genesis.BaseFee().Uint64()), nil), *types.LatestSignerForChainID(nil), key)
+		require.NoError(tb, err)
+		b.AddTx(txn)
+	})
+	require.NoError(tb, err)
+	require.NoError(tb, m.InsertValidateAndUfc1By1(ctx, chainPack.Blocks[:1]))
+
+	InsertUnexecutedCanonical(tb, m, chainPack.Blocks[1:1+lag])
+	return m, chainPack
+}
+
+// InsertUnexecutedCanonical inserts blocks and marks them canonical without executing them.
+func InsertUnexecutedCanonical(tb testing.TB, m *ExecModuleTester, blocks []*types.Block) {
+	tb.Helper()
+	ctx := tb.Context()
+	_, err := m.InsertBlocks(ctx, blocks)
+	require.NoError(tb, err)
+	head := blocks[len(blocks)-1].NumberU64()
+	require.NoError(tb, m.DB.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
+		maxTxNum, err := rawdbv3.TxNums.Max(ctx, tx, blocks[0].NumberU64()-1)
+		if err != nil {
+			return err
+		}
+		for _, b := range blocks {
+			maxTxNum += uint64(len(b.Transactions())) + 2
+			if err := rawdbv3.TxNums.Append(tx, b.NumberU64(), maxTxNum); err != nil {
+				return err
+			}
+			if err := rawdb.WriteCanonicalHash(tx, b.Hash(), b.NumberU64()); err != nil {
+				return err
+			}
+		}
+		for _, stage := range []stages.SyncStage{stages.Headers, stages.Bodies, stages.Senders} {
+			if err := stages.SaveStageProgress(tx, stage, head); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
 }

@@ -60,8 +60,10 @@ func TestManifest_AttestationHashIsOptional(t *testing.T) {
 }
 
 func TestManifest_AttestationHashRoundTrips(t *testing.T) {
-	want := Manifest{AuthoritativeBlocks: 10, KnownBlocks: 10, InfoHash: [20]byte{1},
-		AttestationHash: [20]byte{9, 8, 7}}
+	want := Manifest{
+		AuthoritativeBlocks: 10, KnownBlocks: 10, InfoHash: [20]byte{1},
+		AttestationHash: [20]byte{9, 8, 7},
+	}
 	var r Record
 	r.Set(want)
 	var got Manifest

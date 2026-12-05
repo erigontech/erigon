@@ -19,14 +19,16 @@ package jsonrpc
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/holiman/uint256"
-	"github.com/jinzhu/copier"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -36,17 +38,22 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcache"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
-	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/node/gointerfaces"
+	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
+	"github.com/erigontech/erigon/rpc/jsonrpc/contracts"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpccfg"
 )
@@ -294,7 +301,7 @@ func TestCall_ByBlockHash_WithRequireCanonicalDefault_NonCanonicalBlock(t *testi
 	orphanedBlock := orphanedChain[0].Blocks[0]
 
 	blockNumberOrHash := rpc.BlockNumberOrHashWithHash(orphanedBlock.Hash(), false)
-	var blockNumberOrHashRef = &blockNumberOrHash
+	blockNumberOrHashRef := &blockNumberOrHash
 
 	if _, err := api.Call(context.Background(), ethapi.CallArgs{
 		From: &from,
@@ -319,7 +326,7 @@ func TestCall_ByBlockHash_WithRequireCanonicalTrue_NonCanonicalBlock(t *testing.
 
 	orphanedBlock := orphanedChain[0].Blocks[0]
 	blockNumberOrHash := rpc.BlockNumberOrHashWithHash(orphanedBlock.Hash(), true)
-	var blockNumberOrHashRef = &blockNumberOrHash
+	blockNumberOrHashRef := &blockNumberOrHash
 
 	if _, err := api.Call(context.Background(), ethapi.CallArgs{
 		From: &from,
@@ -556,6 +563,92 @@ func TestStateMethods_OmittedBlockDefaultsToLatest(t *testing.T) {
 	a.Equal(svLatest, svNil)
 }
 
+// newBaseApiReadingCodeFromTx returns a BaseAPI whose state cache has no execution module, so it reads code from
+// the db tx, as on any cache miss.
+func newBaseApiReadingCodeFromTx(m *execmoduletester.ExecModuleTester) *BaseAPI {
+	return NewBaseApi(nil, &execmodule.Cache{}, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
+}
+
+// overwriteFreedCodePages removes the code rows, then writes enough for the freed db pages to be reused.
+func overwriteFreedCodePages(t *testing.T, m *execmoduletester.ExecModuleTester) {
+	t.Helper()
+	require.NoError(t, m.DB.Update(m.Ctx, func(tx kv.RwTx) error {
+		if err := tx.ClearTable(kv.TblCodeVals); err != nil {
+			return err
+		}
+		return tx.ClearTable(kv.TblCodeHistoryVals)
+	}))
+	require.NoError(t, m.DB.Update(m.Ctx, func(tx kv.RwTx) error {
+		filler := bytes.Repeat([]byte{0xff}, 600) // any size works: the writes only have to fill the freed pages
+		for i := range 1000 {
+			if err := tx.Put(kv.TblCodeVals, binary.BigEndian.AppendUint64(nil, uint64(i)), filler); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+}
+
+func TestGetCodeKeepsBytesAfterLaterWrites(t *testing.T) {
+	m, _, contractAddr, _ := chainWithDeployedContract(t)
+	api := newEthApiForTest(newBaseApiReadingCodeFromTx(m), m.DB, nil, nil)
+
+	var want []byte
+	require.NoError(t, m.DB.ViewTemporal(m.Ctx, func(tx kv.TemporalTx) error {
+		code, _, err := tx.GetLatest(kv.CodeDomain, contractAddr[:], kv.GetLatestOptions{})
+		want = bytes.Clone(code)
+		return err
+	}))
+	require.NotEmpty(t, want)
+
+	latest, deployBlock := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), rpc.BlockNumberOrHashWithNumber(1)
+	latestCode, err := api.GetCode(m.Ctx, contractAddr, &latest)
+	require.NoError(t, err)
+	deployBlockCode, err := api.GetCode(m.Ctx, contractAddr, &deployBlock)
+	require.NoError(t, err)
+
+	overwriteFreedCodePages(t, m)
+	require.Equal(t, want, []byte(latestCode), "latest")
+	require.Equal(t, want, []byte(deployBlockCode), "deploy block")
+}
+
+func TestGetCodeAtCommittedTipIgnoresNextBatch(t *testing.T) {
+	addr := common.Address{1}
+	original, adopted := []byte{0x60, 1}, []byte{0x60, 2}
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = common.NewUint64(0)
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
+		Config: config, Alloc: types.GenesisAlloc{addr: {Nonce: 1, Code: original}},
+	}))
+	blocks, err := m.GenerateChain(1, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(blocks))
+	tip := blocks.TopBlock.NumberU64()
+	cache := kvcache.NewSnapshotBatchCache()
+	api := newEthApiForTest(newBaseApiWithFiltersForTest(nil, cache, m), m.DB, nil, nil)
+	selector := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(tip))
+	account := accounts.Account{Nonce: 2, CodeHash: accounts.NewCode(adopted).Hash}
+	change := &remoteproto.AccountChange{
+		Address: gointerfaces.ConvertAddressToH160(addr), Action: remoteproto.Action_UPSERT_CODE,
+		Data: accounts.SerialiseV3(&account), Code: adopted,
+	}
+	require.NoError(t, m.DB.ViewTemporal(m.Ctx, func(tx kv.TemporalTx) error {
+		version, err := rawdb.GetStateVersion(tx)
+		require.NoError(t, err)
+		cache.OnNewBlock(&remoteproto.StateChangeBatch{
+			StateVersionId: version + 1,
+			ChangeBatch:    []*remoteproto.StateChange{{BlockHeight: tip + 1, Changes: []*remoteproto.AccountChange{change}}},
+		})
+		return nil
+	}))
+	got, err := api.GetCode(m.Ctx, addr, &selector)
+	require.NoError(t, err)
+	require.Equal(t, original, []byte(got))
+	nonce, err := api.GetTransactionCount(m.Ctx, addr, &selector)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, *nonce)
+}
+
 func TestChainIdServesCachedConfigWithoutReadTx(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
@@ -592,10 +685,98 @@ func TestGraphQLChainIDServesCachedConfigWithoutReadTx(t *testing.T) {
 	require.Equal(t, want, got)
 }
 
+func TestGraphQLBlockDetailsSkipReceiptsWithoutTxs(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := NewGraphQLAPI(newBaseApiForTest(m), m.DB, nil, nil, &rpccfg.GraphQLApiConfig{})
+
+	yes, no := true, false
+	withTxs, err := api.GetBlockDetails(m.Ctx, 1, &yes)
+	require.NoError(t, err)
+	require.NotEmpty(t, withTxs["receipts"])
+
+	hash := withTxs["block"].(*ethapi.RPCBlock).Hash
+	for _, details := range []func() (map[string]any, error){
+		func() (map[string]any, error) { return api.GetBlockDetails(m.Ctx, 1, &no) },
+		func() (map[string]any, error) { return api.GetBlockDetailsByHash(m.Ctx, *hash, &no) },
+	} {
+		got, err := details()
+		require.NoError(t, err)
+		require.NotNil(t, got["block"])
+		require.NotContains(t, got, "receipts")
+	}
+}
+
+var errDomainRead = errors.New("domain read failed")
+
+// domainReadFailingDB fails every latest and historical read of one domain, as a lost remote KV link does.
+type domainReadFailingDB struct {
+	kv.TemporalRoDB
+	domain kv.Domain
+}
+
+func (d domainReadFailingDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	tx, err := d.TemporalRoDB.BeginTemporalRo(ctx) //nolint:gocritic // The caller owns the returned tx.
+	if err != nil {
+		return nil, err
+	}
+	return domainReadFailingTx{TemporalTx: tx, domain: d.domain}, nil
+}
+
+type domainReadFailingTx struct {
+	kv.TemporalTx
+	domain kv.Domain
+}
+
+func (tx domainReadFailingTx) GetLatest(name kv.Domain, k []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
+	if name == tx.domain {
+		return nil, 0, errDomainRead
+	}
+	return tx.TemporalTx.GetLatest(name, k, opts)
+}
+
+func (tx domainReadFailingTx) GetAsOf(name kv.Domain, k []byte, ts uint64) ([]byte, bool, error) {
+	if name == tx.domain {
+		return nil, false, errDomainRead
+	}
+	return tx.TemporalTx.GetAsOf(name, k, ts)
+}
+
+// TestGetCodeReturnsReadErrors checks that eth_getCode and the GraphQL account code return a failed account or
+// code read as an error, not as "no code".
+func TestGetCodeReturnsReadErrors(t *testing.T) {
+	m, _, contractAddr, _ := chainWithDeployedContract(t)
+	// No execution module, so every read goes to the db tx, as on any cache miss.
+	base := NewBaseApi(nil, &execmodule.Cache{}, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
+	code := func(db kv.TemporalRoDB, block rpc.BlockNumber) (hexutil.Bytes, string, error, error) {
+		blockNrOrHash := rpc.BlockNumberOrHashWithNumber(block)
+		rpcCode, rpcErr := newEthApiForTest(base, db, nil, nil).GetCode(m.Ctx, contractAddr, &blockNrOrHash)
+		_, _, gqlCode, gqlErr := NewGraphQLAPI(base, db, nil, nil, &rpccfg.GraphQLApiConfig{}).GetAccountInfo(m.Ctx, contractAddr, block)
+		return rpcCode, gqlCode, rpcErr, gqlErr
+	}
+	// The contract is deployed in block 1.
+	for _, block := range []rpc.BlockNumber{rpc.LatestBlockNumber, 1} {
+		want, wantGql, err, gqlErr := code(m.DB, block)
+		require.NoError(t, err)
+		require.NoError(t, gqlErr)
+		require.NotEmpty(t, want)
+		require.Equal(t, hexutil.Encode(want), wantGql)
+
+		for _, domain := range []kv.Domain{kv.AccountsDomain, kv.CodeDomain} {
+			t.Run(fmt.Sprintf("%s/%s", block, domain), func(t *testing.T) {
+				got, gotGql, err, gqlErr := code(domainReadFailingDB{TemporalRoDB: m.DB, domain: domain}, block)
+				require.ErrorIs(t, err, errDomainRead)
+				require.Nil(t, got)
+				require.ErrorIs(t, gqlErr, errDomainRead)
+				require.Empty(t, gotGql)
+			})
+		}
+	}
+}
+
 // A pooled transaction is priced at its fee cap, and carries no location.
 func TestNewRPCPendingTransactionGasPriceIsFeeCap(t *testing.T) {
 	feeCap := uint256.NewInt(1_000_000_000)
-	txn := types.NewEIP1559Transaction(*uint256.NewInt(1), 1, common.HexToAddress("deadbeef"), uint256.NewInt(1), 21000, nil, uint256.NewInt(2), feeCap, nil)
+	txn := types.NewEIP1559Transaction(*uint256.NewInt(1), 1, common.HexToAddress("deadbeef"), uint256.NewInt(1), 21000, uint256.NewInt(2), feeCap, nil)
 
 	result := newRPCPendingTransaction(txn)
 	require.NotNil(t, result.GasPrice)
@@ -605,19 +786,21 @@ func TestNewRPCPendingTransactionGasPriceIsFeeCap(t *testing.T) {
 
 func TestGetStorageAtExcludesNextBlockSystemCall(t *testing.T) {
 	statecfg.EnableHistoricalCommitment()
-	chainConfig := new(chain.Config)
-	require.NoError(t, copier.CopyWithOption(chainConfig, chain.TestChainOsakaConfig, copier.Option{DeepCopy: true}))
+	chainConfig := chain.TestChainOsakaConfig.Copy()
 	historyAddr := params.HistoryStorageAddress.Value()
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
 		Config: chainConfig,
 		Alloc: types.GenesisAlloc{
-			historyAddr:                 {Balance: big.NewInt(0), Code: []byte{0x00}, Nonce: 1},
+			historyAddr:                 {Balance: big.NewInt(0), Code: sloadStub, Nonce: 1},
 			common.HexToAddress("0x01"): {Balance: big.NewInt(1)},
 		},
 	}))
 	ch, err := m.GenerateChain(3, func(int, *blockgen.BlockGen) {})
 	require.NoError(t, err)
 	require.NoError(t, m.InsertChain(ch))
+	require.NoError(t, m.DB.Update(context.Background(), func(tx kv.RwTx) error {
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
 	api := NewEthAPI(newBaseApiForTest(m), m.DB, nil, nil, nil, &rpccfg.EthApiConfig{GasCap: 5000000}, log.New())
 
 	const bn = 2
@@ -647,12 +830,11 @@ func TestGetStorageAtExcludesNextBlockSystemCall(t *testing.T) {
 
 // sloadStub returns the storage slot named by the call data, so a call can read the slot the
 // EIP-2935 system call writes.
-var sloadStub = []byte{0x5f, 0x35, 0x54, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3}
+var sloadStub = common.Hex2Bytes(contracts.HistoryStorageStubBinRuntime)
 
 func TestTraceCallExcludesNextBlockSystemCall(t *testing.T) {
 	statecfg.EnableHistoricalCommitment()
-	chainConfig := new(chain.Config)
-	require.NoError(t, copier.CopyWithOption(chainConfig, chain.TestChainOsakaConfig, copier.Option{DeepCopy: true}))
+	chainConfig := chain.TestChainOsakaConfig.Copy()
 	historyAddr := params.HistoryStorageAddress.Value()
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
 		Config: chainConfig,
@@ -673,7 +855,7 @@ func TestTraceCallExcludesNextBlockSystemCall(t *testing.T) {
 	traceAPI := NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{})
 	traceRead := func(slot common.Hash) common.Hash {
 		t.Helper()
-		res, err := traceAPI.Call(context.Background(), TraceCallParam{To: &historyAddr, Data: slot[:]}, []string{"trace"}, at, nil)
+		res, err := traceAPI.Call(context.Background(), TraceCallParam{To: &historyAddr, Data: new(hexutil.Bytes(slot[:]))}, []string{"trace"}, at, nil, nil)
 		require.NoError(t, err)
 		return common.BytesToHash(res.Output)
 	}
@@ -686,7 +868,7 @@ func TestTraceCallExcludesNextBlockSystemCall(t *testing.T) {
 		data := hexutil.Bytes(slot[:])
 		var out bytes.Buffer
 		stream := jsonstream.New(&out)
-		require.NoError(t, debugAPI.TraceCall(context.Background(), ethapi.CallArgs{To: &historyAddr, Data: &data}, at, &tracersConfig.TraceConfig{}, stream))
+		require.NoError(t, debugAPI.TraceCall(context.Background(), ethapi.CallArgs{To: &historyAddr, Data: &data}, at, &DebugTraceCallConfig{}, stream))
 		require.NoError(t, stream.Flush())
 		var traced struct {
 			ReturnValue string `json:"returnValue"`
@@ -696,4 +878,124 @@ func TestTraceCallExcludesNextBlockSystemCall(t *testing.T) {
 	}
 	require.Equal(t, ch.Blocks[bn-2].Hash(), debugRead(slotOfThisBlock))
 	require.Equal(t, common.Hash{}, debugRead(slotOfNextBlock), "slot %d is written by block %d", bn, bn+1)
+}
+
+// storeStub stores the second call data word in the slot named by the first when the second word
+// is not zero, and otherwise returns that slot.
+var storeStub = []byte{0x5f, 0x35, 0x60, 0x20, 0x35, 0x80, 0x15, 0x60, 0x0d, 0x57, 0x90, 0x55, 0x00, 0x5b, 0x50, 0x54, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3}
+
+func TestTraceCallManyExcludesNextBlockSystemCall(t *testing.T) {
+	statecfg.EnableHistoricalCommitment()
+	chainConfig := chain.TestChainOsakaConfig.Copy()
+	historyAddr := params.HistoryStorageAddress.Value()
+	storeAddr := common.HexToAddress("0xc0de")
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
+		Config: chainConfig,
+		Alloc: types.GenesisAlloc{
+			historyAddr:                 {Balance: big.NewInt(0), Code: sloadStub, Nonce: 1},
+			storeAddr:                   {Balance: big.NewInt(0), Code: storeStub, Nonce: 1},
+			common.HexToAddress("0x01"): {Balance: big.NewInt(1)},
+		},
+	}))
+	ch, err := m.GenerateChain(3, func(int, *blockgen.BlockGen) {})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(ch))
+
+	traceAPI := NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{})
+	slot := func(n uint64) hexutil.Bytes {
+		word := common.BigToHash(new(big.Int).SetUint64(n))
+		return word[:]
+	}
+	traceCall := func(t *testing.T, at rpc.BlockNumberOrHash, data hexutil.Bytes) common.Hash {
+		t.Helper()
+		res, err := traceAPI.Call(context.Background(), TraceCallParam{To: &historyAddr, Data: &data}, []string{"trace"}, &at, nil, nil)
+		require.NoError(t, err)
+		return common.BytesToHash(res.Output)
+	}
+	traceCallMany := func(t *testing.T, at rpc.BlockNumberOrHash, calls ...TraceCallParam) []common.Hash {
+		t.Helper()
+		items := make([]string, len(calls))
+		for i, call := range calls {
+			items[i] = fmt.Sprintf(`[{"to":%q,"data":%q},["trace"]]`, call.To.Hex(), call.Data.String())
+		}
+		res, err := traceAPI.CallMany(context.Background(), json.RawMessage("["+strings.Join(items, ",")+"]"), &at, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, res, len(calls))
+		outputs := make([]common.Hash, len(res))
+		for i, r := range res {
+			outputs[i] = common.BytesToHash(r.Output)
+		}
+		return outputs
+	}
+	readHistory := func(t *testing.T, at rpc.BlockNumberOrHash, n uint64) common.Hash {
+		t.Helper()
+		got := traceCallMany(t, at, TraceCallParam{To: &historyAddr, Data: new(slot(n))})[0]
+		require.Equal(t, traceCall(t, at, slot(n)), got, "one-item trace_callMany differs from trace_call for slot %d", n)
+		return got
+	}
+
+	const bn = 2
+	for name, at := range map[string]rpc.BlockNumberOrHash{
+		"number": rpc.BlockNumberOrHashWithNumber(bn),
+		"hash":   rpc.BlockNumberOrHashWithHash(ch.Blocks[bn-1].Hash(), true),
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, ch.Blocks[bn-2].Hash(), readHistory(t, at, bn-1))
+			require.Equal(t, common.Hash{}, readHistory(t, at, bn), "slot %d is written by block %d", bn, bn+1)
+		})
+	}
+
+	t.Run("latest", func(t *testing.T) {
+		latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+		head := uint64(len(ch.Blocks))
+		require.Equal(t, ch.Blocks[head-2].Hash(), readHistory(t, latest, head-1))
+		require.Equal(t, common.Hash{}, readHistory(t, latest, head))
+	})
+
+	t.Run("sequential", func(t *testing.T) {
+		store := append(slot(1), slot(42)...)
+		outputs := traceCallMany(t, rpc.BlockNumberOrHashWithNumber(bn),
+			TraceCallParam{To: &storeAddr, Data: &store},
+			TraceCallParam{To: &storeAddr, Data: new(slot(1))},
+			TraceCallParam{To: &historyAddr, Data: new(slot(bn))},
+		)
+		require.Equal(t, common.BigToHash(big.NewInt(42)), outputs[1], "the second call reads the first call's write")
+		require.Equal(t, common.Hash{}, outputs[2], "slot %d is written by block %d", bn, bn+1)
+	})
+}
+
+func TestHeaderByHashAndNumberServesRepeatedLookupsFromCache(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newBaseApiForTest(m)
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	hash, ok, err := api._blockReader.CanonicalHash(m.Ctx, tx, 1)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	first, err := api.headerByHashAndNumber(m.Ctx, tx, hash, 1)
+	require.NoError(t, err)
+	api._blockReader = failHeaderReadBlockReader{FullBlockReader: api._blockReader, hash: hash, blockNumber: 1, err: errors.New("unexpected header database read")}
+	second, err := api.headerByHashAndNumber(m.Ctx, tx, hash, 1)
+	require.NoError(t, err)
+	require.Same(t, first, second)
+}
+
+// A block read leaves the header cache alone: the block cache already serves that header.
+func TestBlockReadDoesNotFillHeaderCache(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newBaseApiForTest(m)
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	hash, ok, err := api._blockReader.CanonicalHash(m.Ctx, tx, 1)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	block, err := api.blockWithSenders(m.Ctx, tx, hash, 1)
+	require.NoError(t, err)
+	require.NotNil(t, block)
+	_, cached := api.headersLRU.Get(hash)
+	require.False(t, cached)
 }

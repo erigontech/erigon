@@ -17,7 +17,6 @@
 package storage
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -90,5 +89,5 @@ func TestSafeProbeDomainFileAgainstBt_KvTruncated(t *testing.T) {
 
 	err = safeProbeDomainFileAgainstBt(kvPath, btPath)
 	require.Error(t, err)
-	require.True(t, errors.Is(err, integrity.ErrDomainFileSegInvalid), "expected ErrDomainFileSegInvalid, got %v", err)
+	require.ErrorIs(t, err, integrity.ErrDomainFileSegInvalid, "expected ErrDomainFileSegInvalid, got %v", err)
 }

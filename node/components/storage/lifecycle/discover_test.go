@@ -44,7 +44,7 @@ func TestDiscoverNewFiles_AddsPrimariesAndAccessorsAtDownloaded(t *testing.T) {
 		// unknown extension — still skipped
 		"random.txt",
 	} {
-		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte{}, 0644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte{}, 0o644))
 	}
 
 	inv := snapshot.NewInventory()
@@ -71,7 +71,7 @@ func TestDiscoverNewFiles_AddsPrimariesAndAccessorsAtDownloaded(t *testing.T) {
 
 func TestDiscoverNewFiles_PreservesExistingState(t *testing.T) {
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.seg"), []byte{}, 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.seg"), []byte{}, 0o644))
 
 	inv := snapshot.NewInventory()
 	// Pre-populate at Advertisable. Discover must NOT downgrade it
@@ -97,7 +97,7 @@ func TestDiscoverNewFiles_PreservesExistingState(t *testing.T) {
 func TestSweep_RemovesEntryWhenFileGoneFromDisk(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "a.seg")
-	require.NoError(t, os.WriteFile(path, []byte{}, 0644))
+	require.NoError(t, os.WriteFile(path, []byte{}, 0o644))
 
 	inv := snapshot.NewInventory()
 	d := &Driver{Inv: inv, SnapDir: dir}
@@ -185,8 +185,8 @@ func TestDiscoverNewFiles_PicksUpConfigAndSubdirs(t *testing.T) {
 		"caplin/v1.1-000000-000010-beaconblocks.seg",
 	} {
 		path := filepath.Join(dir, rel)
-		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
-		require.NoError(t, os.WriteFile(path, []byte{}, 0644))
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte{}, 0o644))
 	}
 
 	inv := snapshot.NewInventory()

@@ -19,15 +19,18 @@ package jsonrpc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
 	"testing"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/consensuschain"
@@ -35,12 +38,17 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
 	protocolrules "github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/tracing/tracers/config"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/node/shards"
 	"github.com/erigontech/erigon/rpc"
+	"github.com/erigontech/erigon/rpc/ethapi"
+	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 	"github.com/erigontech/erigon/rpc/transactions"
 )
@@ -101,7 +109,7 @@ func TestCallBlockParallelMatchesSequential(t *testing.T) {
 
 	// Set up the state reader at the parent block boundary (= pre-block-6 state).
 	stateReader, err := rpchelper.CreateStateReader(ctx, tx, api._blockReader, parentNrOrHash, 0,
-		api.filters, api.stateCache, api._txNumReader)
+		api.stateCache, api._txNumReader)
 	require.NoError(t, err)
 
 	hsr, ok := stateReader.(state.HistoricalStateReader)
@@ -114,24 +122,46 @@ func TestCallBlockParallelMatchesSequential(t *testing.T) {
 	cachedWriter := state.NewCachedWriter(noop, sc)
 	ibs := state.New(cachedReader)
 	defer ibs.Close()
+	transactions.VersionedBlockState(ibs)
+	ibs.SetTxContext(block.NumberU64(), -1)
 
-	logger := log.New("trace_filtering_test")
+	logger := log.New("component", "trace_filtering_test")
 	consensusHeaderReader := consensuschain.NewReader(cfg, tx, api._blockReader, logger)
 	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader,
-		block.HeaderNoCopy(), cfg, ibs, nil, logger, nil)
+		block.HeaderNoCopy(), cfg, ibs, logger, nil)
 	require.NoError(t, err)
-	err = ibs.CommitBlock(rules, cachedWriter)
+	err = ethapi.FinalizeCallTxTo(ibs, rules, cachedWriter)
 	require.NoError(t, err)
 
 	// Parallel path — creates its own MDBX read transactions per worker; does
 	// not modify stateReader/ibs, so it is safe to call first.
-	parallelResults, err := api.doCallBlockParallel(ctx, tx, baseTxNum, txs, msgs, callParams, header, false, nil)
+	parallelResults, err := api.doCallBlockParallel(ctx, tx, baseTxNum, txs, msgs, callParams, header, nil)
 	require.NoError(t, err)
 	require.Len(t, parallelResults, len(txs))
+	for _, tc := range []struct {
+		name       string
+		startTxNum uint64
+		pruned     bool
+	}{
+		{"worker_history_at_base", baseTxNum, false},
+		{"worker_history_after_base", baseTxNum + 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api.kv = historyFloorDB{TemporalRoDB: m.DB, startTxNum: tc.startTxNum}
+			defer func() { api.kv = m.DB }()
+			_, err := api.doCallBlockParallel(ctx, tx, baseTxNum, txs, msgs, callParams, header, nil)
+			if tc.pruned {
+				require.ErrorIs(t, err, state.ErrPruned)
+				require.Contains(t, err.Error(), fmt.Sprintf("requested block %d", blockNum))
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 
 	// Sequential path — uses the stateReader/ibs prepared above.
 	sequentialResults, _, err := api.doCallBlock(ctx, tx, stateReader, sc, cachedWriter, ibs, txs, msgs,
-		callParams, header, parentNrOrHash.RequireCanonical, false, true /* advanceTxNum */, nil)
+		callParams, header, parentNrOrHash.RequireCanonical, true /* advanceTxNum */, false /* noBaseFee */, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, sequentialResults, len(txs))
 
@@ -173,7 +203,7 @@ func TestCallTransactionNilTxnReturnsError(t *testing.T) {
 	// finds the body but no matching entry in kv.EthTx and returns ok=false.
 	unresolvedTxIndex := len(block.Transactions()) + 1_000_000
 
-	_, err = api.callTransaction(ctx, tx, block.Header(), []string{TraceTypeTrace}, unresolvedTxIndex, false, chainConfig, nil)
+	_, err = api.callTransaction(ctx, tx, block.Header(), []string{TraceTypeTrace}, unresolvedTxIndex, chainConfig, nil)
 	require.Error(t, err)
 }
 
@@ -231,7 +261,7 @@ func TestBlockWithdrawalTraceEntries(t *testing.T) {
 	api := newTraceApiForTest(m)
 	n := rpc.BlockNumber(blk.NumberU64())
 
-	traces, err := api.Block(context.Background(), n, new(bool), traceConfigWithWithdrawals())
+	traces, err := api.Block(context.Background(), n, traceConfigWithWithdrawals())
 	require.NoError(t, err)
 	require.NotNil(t, traces)
 
@@ -253,9 +283,17 @@ func TestBlockWithdrawalTraceEntries(t *testing.T) {
 	require.Equal(t, blk.NumberU64(), *wdTraces[0].BlockNumber)
 	require.Equal(t, rewardTraceType, wdTraces[0].Type)
 
-	// Withdrawal entries must not carry a transaction hash or position.
+	// Withdrawal entries have no transaction: their hash and position are null.
 	require.Nil(t, wdTraces[0].TransactionHash)
 	require.Nil(t, wdTraces[0].TransactionPosition)
+	encoded, err := jsonstream.Marshal(&wdTraces[0])
+	require.NoError(t, err)
+	var record map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(encoded, &record))
+	require.Contains(t, record, "transactionHash")
+	require.Contains(t, record, "transactionPosition")
+	require.JSONEq(t, "null", string(record["transactionHash"]))
+	require.JSONEq(t, "null", string(record["transactionPosition"]))
 }
 
 // TestBlockWithdrawalNoEntriesWithoutFlag verifies that trace_block does not
@@ -268,7 +306,7 @@ func TestBlockWithdrawalNoEntriesWithoutFlag(t *testing.T) {
 	api := newTraceApiForTest(m)
 	n := rpc.BlockNumber(blk.NumberU64())
 
-	traces, err := api.Block(context.Background(), n, new(bool), nil)
+	traces, err := api.Block(context.Background(), n, nil)
 	require.NoError(t, err)
 	assertNoWithdrawalTraces(t, traces)
 }
@@ -282,7 +320,7 @@ func TestBlockWithdrawalNoEntriesPreShanghai(t *testing.T) {
 
 	// Block 1 is pre-Shanghai on the default test chain.
 	n := rpc.BlockNumber(1)
-	traces, err := api.Block(context.Background(), n, new(bool), nil)
+	traces, err := api.Block(context.Background(), n, nil)
 	require.NoError(t, err)
 	assertNoWithdrawalTraces(t, traces)
 }
@@ -299,7 +337,7 @@ func TestReplayBlockTransactionsWithdrawalStateDiff(t *testing.T) {
 
 	n := rpc.BlockNumber(blk.NumberU64())
 	bnOrHash := rpc.BlockNumberOrHash{BlockNumber: &n}
-	results, err := api.ReplayBlockTransactions(context.Background(), bnOrHash, []string{"stateDiff"}, new(bool), traceConfigWithWithdrawals())
+	results, err := api.ReplayBlockTransactions(context.Background(), bnOrHash, []string{"stateDiff"}, traceConfigWithWithdrawals())
 	require.NoError(t, err)
 	require.NotEmpty(t, results)
 
@@ -354,7 +392,7 @@ func TestReplayBlockTransactionsMultiWithdrawalSameAddr(t *testing.T) {
 	api := newTraceApiForTest(m)
 	n := rpc.BlockNumber(blk.NumberU64())
 	bnOrHash := rpc.BlockNumberOrHash{BlockNumber: &n}
-	results, err := api.ReplayBlockTransactions(context.Background(), bnOrHash, []string{"stateDiff"}, new(bool), traceConfigWithWithdrawals())
+	results, err := api.ReplayBlockTransactions(context.Background(), bnOrHash, []string{"stateDiff"}, traceConfigWithWithdrawals())
 	require.NoError(t, err)
 	require.NotEmpty(t, results)
 
@@ -398,7 +436,7 @@ func TestReplayBlockTransactionsWithdrawalNewAddress(t *testing.T) {
 	api := newTraceApiForTest(m)
 	n := rpc.BlockNumber(generated.Blocks[0].NumberU64())
 	bnOrHash := rpc.BlockNumberOrHash{BlockNumber: &n}
-	results, err := api.ReplayBlockTransactions(context.Background(), bnOrHash, []string{"stateDiff"}, new(bool), traceConfigWithWithdrawals())
+	results, err := api.ReplayBlockTransactions(context.Background(), bnOrHash, []string{"stateDiff"}, traceConfigWithWithdrawals())
 	require.NoError(t, err)
 	require.NotEmpty(t, results)
 
@@ -443,7 +481,7 @@ func TestReplayBlockTransactionsMultiWithdrawalNewAddress(t *testing.T) {
 	api := newTraceApiForTest(m)
 	n := rpc.BlockNumber(generated.Blocks[0].NumberU64())
 	bnOrHash := rpc.BlockNumberOrHash{BlockNumber: &n}
-	results, err := api.ReplayBlockTransactions(context.Background(), bnOrHash, []string{"stateDiff"}, new(bool), traceConfigWithWithdrawals())
+	results, err := api.ReplayBlockTransactions(context.Background(), bnOrHash, []string{"stateDiff"}, traceConfigWithWithdrawals())
 	require.NoError(t, err)
 	require.NotEmpty(t, results)
 
@@ -475,7 +513,7 @@ func TestReplayBlockTransactionsWithdrawalNoEntriesWithoutFlag(t *testing.T) {
 	n := rpc.BlockNumber(blk.NumberU64())
 	bnOrHash := rpc.BlockNumberOrHash{BlockNumber: &n}
 
-	results, err := api.ReplayBlockTransactions(context.Background(), bnOrHash, []string{"stateDiff"}, new(bool), nil)
+	results, err := api.ReplayBlockTransactions(context.Background(), bnOrHash, []string{"stateDiff"}, nil)
 	require.NoError(t, err)
 	internedAddr := internedAddress(withdrawalAddr.Hex())
 	for _, r := range results {
@@ -499,7 +537,7 @@ func TestTraceGetResolvesTraceAddressPath(t *testing.T) {
 	for _, path := range [][]int{{}, {0}, {1}, {0, 0}, {1, 0}} {
 		t.Run(fmt.Sprintf("found %v", path), func(t *testing.T) {
 			selector := common.SliceMap(path, func(level int) hexutil.Uint64 { return hexutil.Uint64(level) })
-			trace, err := api.Get(ctx, txHash, selector, nil, nil)
+			trace, err := api.Get(ctx, txHash, selector, nil)
 			require.NoError(t, err)
 			require.NotNil(t, trace)
 			require.Equal(t, path, trace.TraceAddress)
@@ -514,14 +552,14 @@ func TestTraceGetResolvesTraceAddressPath(t *testing.T) {
 		{1, math.MaxUint64},
 	} {
 		t.Run(fmt.Sprintf("null %v", selector), func(t *testing.T) {
-			trace, err := api.Get(ctx, txHash, selector, nil, nil)
+			trace, err := api.Get(ctx, txHash, selector, nil)
 			require.NoError(t, err)
 			require.Nil(t, trace)
 		})
 	}
 
 	t.Run("nil selector returns root", func(t *testing.T) {
-		trace, err := api.Get(ctx, txHash, nil, nil, nil)
+		trace, err := api.Get(ctx, txHash, nil, nil)
 		require.NoError(t, err)
 		require.NotNil(t, trace)
 		require.Empty(t, trace.TraceAddress)
@@ -532,7 +570,515 @@ func TestTraceGetUnknownTxReturnsNull(t *testing.T) {
 	m := rpcdaemontest.CreateTestExecModuleForTraces(t)
 	api := newTraceApiForTest(m)
 
-	trace, err := api.Get(context.Background(), common.HexToHash("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"), []hexutil.Uint64{0}, nil, nil)
+	trace, err := api.Get(context.Background(), common.HexToHash("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"), []hexutil.Uint64{0}, nil)
 	require.NoError(t, err)
 	require.Nil(t, trace)
+}
+
+func TestParityTracesMarshalFastJSONMatchesReflection(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newTraceApiForTest(m)
+	for n := rpc.BlockNumber(1); n <= 10; n++ {
+		traces, err := api.Block(context.Background(), n, &config.TraceConfig{})
+		require.NoError(t, err)
+		requireFastJSONMatchesReflection(t, fmt.Sprintf("block %d", n), traces)
+	}
+
+	hash := common.HexToHash("0xab")
+	num, pos := uint64(7), uint64(2)
+	addr := common.HexToAddress("0xc0de")
+	u := func(v uint64) hexutil.U256 { return hexutil.U256(*uint256.NewInt(v)) }
+	gasUsed := u(21000)
+	for name, ts := range map[string]ParityTraces{
+		"nil":   nil,
+		"empty": {},
+		"state gas": {
+			{
+				Action: &CreateTraceAction{StateGas: new(hexutil.Uint64(100))},
+				Result: &CreateTraceResult{StateGasUsed: new(hexutil.Int64(50))}, Type: "create",
+			},
+			{Action: &CallTraceAction{}, Result: &TraceResult{StateGasUsed: new(hexutil.Int64(-50))}, Type: "call"},
+		},
+		"zero state gas": {
+			{
+				Action: &CreateTraceAction{StateGas: new(hexutil.Uint64)},
+				Result: &CreateTraceResult{StateGasUsed: new(hexutil.Int64)}, Type: "create",
+			},
+			{Action: &CallTraceAction{}, Result: &TraceResult{StateGasUsed: new(hexutil.Int64)}, Type: "call"},
+		},
+		"all kinds": {
+			{
+				Action:    &CallTraceAction{From: addr, CallType: "delegatecall", Gas: u(1), Input: hexutil.Bytes{1}, To: addr, Value: u(2)},
+				BlockHash: &hash, BlockNumber: &num, Result: &TraceResult{GasUsed: &gasUsed, Output: hexutil.Bytes{3}},
+				Subtraces: 2, TraceAddress: []int{}, TransactionHash: &hash, TransactionPosition: &pos, Type: "call",
+			},
+			{
+				Action: &CreateTraceAction{From: addr, CreationMethod: "create2", Gas: u(5)},
+				Result: &CreateTraceResult{Address: &addr, Code: hexutil.Bytes{0x60}, GasUsed: &gasUsed}, TraceAddress: []int{0, 1}, Type: "create",
+			},
+			{Action: &CreateTraceAction{}, Error: "Out of gas", Type: "create"},
+			{Action: &CreateTraceAction{}, Error: "Reverted", Result: &TraceResult{GasUsed: &gasUsed, Output: hexutil.Bytes{0xde}}, Type: "create"},
+			{Action: &SuicideTraceAction{Address: addr, RefundAddress: addr, Balance: u(9)}, TraceAddress: []int{3}, Type: "suicide"},
+			{Action: &RewardTraceAction{Author: addr, RewardType: "block", Value: u(2e18)}, BlockHash: &hash, BlockNumber: &num, Type: "reward"},
+			{Action: (*CallTraceAction)(nil), Result: (*TraceResult)(nil), Error: "Reverted", Type: "call"},
+			{},
+		},
+	} {
+		requireFastJSONMatchesReflection(t, name, ts)
+		for i := range ts {
+			requireFastJSONMatchesReflection(t, fmt.Sprintf("%s trace %d", name, i), &ts[i])
+		}
+	}
+
+	stream := jsonstream.Get(nil)
+	defer jsonstream.Put(stream)
+	err := ParityTraces{{Action: CallTraceAction{}}}.MarshalFastJSONTo(stream)
+	require.ErrorContains(t, err, "has no JSON writer")
+	require.Empty(t, stream.Buffer(), "an unsupported action fails before the first write")
+}
+
+// A localized record always carries transactionHash and transactionPosition, null for a reward,
+// while a frame inside a replay envelope carries no localization members.
+func TestTraceRecordLocalizationMembers(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newTraceApiForTest(m)
+	n := rpc.BlockNumber(1)
+
+	block, err := api.Block(m.Ctx, n, nil)
+	require.NoError(t, err)
+	blockJSON, err := jsonstream.Marshal(block)
+	require.NoError(t, err)
+	filter := jsonstream.New(nil)
+	require.NoError(t, api.Filter(m.Ctx, TraceFilterRequest{FromBlock: &n, ToBlock: &n}, nil, filter))
+
+	for name, encoded := range map[string][]byte{"trace_block": blockJSON, "trace_filter": filter.Buffer()} {
+		var records []map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(encoded, &records), name)
+		var rewards int
+		for _, r := range records {
+			for _, member := range []string{"blockHash", "blockNumber", "transactionHash", "transactionPosition"} {
+				require.Contains(t, r, member, name)
+			}
+			if string(r["type"]) == `"reward"` {
+				rewards++
+				require.JSONEq(t, "null", string(r["transactionHash"]), name)
+				require.JSONEq(t, "null", string(r["transactionPosition"]), name)
+			}
+		}
+		require.Positive(t, rewards, name)
+	}
+
+	replay, err := api.ReplayBlockTransactions(m.Ctx, rpc.BlockNumberOrHashWithNumber(n), []string{TraceTypeTrace}, nil)
+	require.NoError(t, err)
+	replayJSON, err := json.Marshal(replay)
+	require.NoError(t, err)
+	var envelopes []struct {
+		Trace []map[string]json.RawMessage `json:"trace"`
+	}
+	require.NoError(t, json.Unmarshal(replayJSON, &envelopes))
+	require.NotEmpty(t, envelopes)
+	for _, envelope := range envelopes {
+		require.NotEmpty(t, envelope.Trace)
+		for _, frame := range envelope.Trace {
+			for _, member := range []string{"blockHash", "blockNumber", "transactionHash", "transactionPosition"} {
+				require.NotContains(t, frame, member)
+			}
+		}
+	}
+}
+
+type localizedParityTraceFields struct {
+	Action              any          `json:"action"`
+	BlockHash           *common.Hash `json:"blockHash,omitempty"`
+	BlockNumber         *uint64      `json:"blockNumber,omitempty"`
+	Error               string       `json:"error,omitempty"`
+	Result              any          `json:"result"`
+	Subtraces           int          `json:"subtraces"`
+	TraceAddress        []int        `json:"traceAddress"`
+	TransactionHash     *common.Hash `json:"transactionHash"`
+	TransactionPosition *uint64      `json:"transactionPosition"`
+	Type                string       `json:"type"`
+}
+
+func reflectedParityTrace(tr *ParityTrace) any {
+	if tr.BlockHash != nil {
+		return localizedParityTraceFields(*tr)
+	}
+	return tr
+}
+
+func requireFastJSONMatchesReflection(t *testing.T, name string, ts jsonstream.Marshaler) {
+	t.Helper()
+	var reflected any
+	switch v := ts.(type) {
+	case ParityTraces:
+		if v != nil {
+			traces := make([]any, len(v))
+			for i := range v {
+				traces[i] = reflectedParityTrace(&v[i])
+			}
+			reflected = traces
+		}
+	case *ParityTrace:
+		reflected = reflectedParityTrace(v)
+	default:
+		t.Fatalf("%s: unexpected %T", name, ts)
+	}
+	want, err := json.Marshal(reflected)
+	require.NoError(t, err, name)
+	got, err := jsonstream.Marshal(ts)
+	require.NoError(t, err, name)
+	require.Equal(t, string(want), string(got), name)
+}
+
+func TestCallBlockRewardSystemCallHashError(t *testing.T) {
+	contract := common.HexToAddress("0xc0de")
+	code := []byte{byte(vm.PUSH1), 2, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.STOP)}
+	genesis := &types.Genesis{Config: chain.TestChainBerlinConfig, Alloc: types.GenesisAlloc{contract: {Code: code, Balance: big.NewInt(0)}}}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
+	generated, err := m.GenerateChain(3, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+	tx, err := m.DB.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	api := newTraceApiForTest(m)
+	readErr := errors.New("ancestor lookup failed")
+	api._blockReader = failHeaderReadBlockReader{FullBlockReader: m.BlockReader, hash: generated.Blocks[2].ParentHash(), err: readErr}
+	called := false
+	_, _, err = api.callBlock(t.Context(), tx, generated.Blocks[2], nil, m.ChainConfig, nil, func(syscall protocolrules.SystemCall) error {
+		called = true
+		_, _ = syscall(accounts.InternAddress(contract), nil)
+		return nil
+	})
+	require.True(t, called)
+	require.ErrorIs(t, err, readErr)
+}
+
+func TestCallBlockRewardSystemCallParentHash(t *testing.T) {
+	contract := common.HexToAddress("0xc0de")
+	code := []byte{byte(vm.PUSH1), 1, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.PUSH1), 0, byte(vm.MSTORE), byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN)}
+	genesis := &types.Genesis{Config: chain.TestChainBerlinConfig, Alloc: types.GenesisAlloc{contract: {Code: code, Balance: big.NewInt(0)}}}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
+	generated, err := m.GenerateChain(3, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+	tx, err := m.DB.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	api := newTraceApiForTest(m)
+	block := generated.Blocks[2]
+	api._blockReader = hideHeaderBlockReader{FullBlockReader: m.BlockReader, blockNumber: block.NumberU64() - 1}
+	var result []byte
+	_, _, err = api.callBlock(t.Context(), tx, block, nil, m.ChainConfig, nil, func(syscall protocolrules.SystemCall) error {
+		var err error
+		result, err = syscall(accounts.InternAddress(contract), nil)
+		return err
+	})
+	require.NoError(t, err)
+	require.Len(t, result, 32)
+	require.Equal(t, block.ParentHash(), common.BytesToHash(result))
+}
+
+type blockHashRewardEngine struct {
+	protocolrules.Engine
+	contract accounts.Address
+	result   []byte
+	called   bool
+}
+
+func (e *blockHashRewardEngine) CalculateRewards(_ *chain.Config, _ *types.Header, _ []*types.Header, syscall protocolrules.SystemCall) ([]protocolrules.Reward, error) {
+	e.called = true
+	e.result, _ = syscall(e.contract, nil)
+	return nil, nil
+}
+
+func TestTraceBlockRewardMissingAncestor(t *testing.T) {
+	for _, offset := range []byte{2, 3} {
+		t.Run(fmt.Sprintf("offset_%d", offset), func(t *testing.T) {
+			contract := common.HexToAddress("0xc0de")
+			code := []byte{byte(vm.PUSH1), offset, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.PUSH1), 0, byte(vm.MSTORE), byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN)}
+			genesis := &types.Genesis{Config: chain.TestChainBerlinConfig, Alloc: types.GenesisAlloc{contract: {Code: code, Balance: big.NewInt(0)}}}
+			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
+			generated, err := m.GenerateChain(4, nil)
+			require.NoError(t, err)
+			require.NoError(t, m.InsertChain(generated))
+			api := newTraceApiForTest(m)
+			api._blockReader = hideHeaderBlockReader{FullBlockReader: m.BlockReader, blockNumber: 2}
+			engine := &blockHashRewardEngine{Engine: m.Engine, contract: accounts.InternAddress(contract)}
+			api._engine = engine
+			_, err = api.Block(t.Context(), rpc.BlockNumber(4), nil)
+			require.True(t, engine.called)
+			if offset == 2 {
+				require.NoError(t, err)
+				require.Len(t, engine.result, 32)
+				require.Equal(t, generated.Blocks[1].Hash(), common.BytesToHash(engine.result))
+			} else {
+				require.ErrorContains(t, err, "header 2")
+			}
+		})
+	}
+}
+
+// rewardWriteFinalizeEngine SSTOREs through the block-end syscall during insert so
+// history after the reward txNum differs from history at the block-end txNum.
+type rewardWriteFinalizeEngine struct {
+	protocolrules.Engine
+	contract  accounts.Address
+	writeData []byte
+}
+
+func (e *rewardWriteFinalizeEngine) Finalize(config *chain.Config, header *types.Header, ibs *state.TransactionState,
+	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chainReader protocolrules.ChainReader,
+	syscall protocolrules.SystemCall, skipReceiptsEval bool, logger log.Logger,
+) (types.FlatRequests, error) {
+	if _, err := syscall(e.contract, e.writeData); err != nil {
+		return nil, err
+	}
+	return e.Engine.Finalize(config, header, ibs, uncles, receipts, withdrawals, chainReader, syscall, skipReceiptsEval, logger)
+}
+
+func (e *rewardWriteFinalizeEngine) FinalizeAndAssemble(config *chain.Config, header *types.Header, ibs *state.TransactionState,
+	txs types.Transactions, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
+	chainReader protocolrules.ChainReader, syscall protocolrules.SystemCall, call protocolrules.Call, logger log.Logger,
+) (*types.Block, types.FlatRequests, error) {
+	// GenerateChain uses FinalizeAndAssemble; InsertChain uses Finalize. Keep the
+	// 0xff write on both paths so the produced block's state root matches.
+	if _, err := syscall(e.contract, e.writeData); err != nil {
+		return nil, nil, err
+	}
+	return e.Engine.FinalizeAndAssemble(config, header, ibs, txs, uncles, receipts, withdrawals, chainReader, syscall, call, logger)
+}
+
+// TestCallBlockParallelRewardSeesPostTxState pins issue #26963: when
+// trace_block takes the parallel path, the reward system call must still see
+// storage written by user transactions in the block, not the pre-block value
+// and not the value the insert-time reward call wrote afterward.
+func TestCallBlockParallelRewardSeesPostTxState(t *testing.T) {
+	bankKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+	bankAddr := crypto.PubkeyToAddress(bankKey.PublicKey)
+	contract := common.HexToAddress("0x00000000000000000000000000000000000c0de0")
+	// Non-empty calldata → SSTORE(0, CALLDATALOAD(0)). Empty calldata → return SLOAD(0).
+	code := []byte{
+		byte(vm.CALLDATASIZE), byte(vm.ISZERO),
+		byte(vm.PUSH1), 12, byte(vm.JUMPI),
+		byte(vm.PUSH1), 0, byte(vm.CALLDATALOAD),
+		byte(vm.PUSH1), 0, byte(vm.SSTORE),
+		byte(vm.STOP),
+		byte(vm.JUMPDEST), // pc 12
+		byte(vm.PUSH1), 0, byte(vm.SLOAD),
+		byte(vm.PUSH1), 0, byte(vm.MSTORE),
+		byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN),
+	}
+	bankFunds, ok := new(big.Int).SetString("100000000000000000000", 10)
+	require.True(t, ok)
+	genesis := &types.Genesis{
+		Config: chain.TestChainBerlinConfig,
+		Alloc: types.GenesisAlloc{
+			bankAddr: {Balance: bankFunds},
+			contract: {Code: code, Balance: big.NewInt(0)},
+		},
+	}
+	// Insert-time Finalize writes 0xff after the user txs. History opened at
+	// baseTxNum+len(txs)+1 would see that value; the block-end txNum must not.
+	insertEngine := &rewardWriteFinalizeEngine{
+		Engine:    ethash.NewFaker(),
+		contract:  accounts.InternAddress(contract),
+		writeData: common.LeftPadBytes([]byte{0xff}, 32),
+	}
+	m := execmoduletester.New(t,
+		execmoduletester.WithGenesisSpec(genesis),
+		execmoduletester.WithKey(bankKey),
+		execmoduletester.WithEngine(insertEngine),
+	)
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	generated, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		for i := range 2 {
+			txn, signErr := types.SignTx(&types.LegacyTx{
+				CommonTx: types.CommonTx{
+					Nonce:    b.TxNonce(bankAddr),
+					GasLimit: 100000,
+					To:       &contract,
+					Value:    *uint256.NewInt(0),
+					// Distinct values so a wrong block-end txNum (e.g. last-tx
+					// instead of after all txs) fails the assertion below.
+					Data: common.LeftPadBytes([]byte{byte(i + 1)}, 32),
+				},
+				GasPrice: *uint256.NewInt(1),
+			}, *signer, bankKey)
+			require.NoError(t, signErr)
+			b.AddTx(txn)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+
+	block := generated.Blocks[0]
+	require.Greater(t, len(block.Transactions()), 1)
+
+	api := newTraceApiForTest(m)
+	engine := &blockHashRewardEngine{Engine: m.Engine, contract: accounts.InternAddress(contract)}
+	api._engine = engine
+
+	_, err = api.Block(t.Context(), rpc.BlockNumber(block.NumberU64()), nil)
+	require.NoError(t, err)
+	require.True(t, engine.called)
+	require.Len(t, engine.result, 32)
+	require.Equal(t, common.BytesToHash([]byte{0x02}), common.BytesToHash(engine.result),
+		"reward syscall must read the last user-tx value, not the insert-time reward write")
+}
+
+// TestCallBlockRewardSeesBlockOverrideTimestamp pins that reward syscalls that
+// depend on overridden tx writes stay on the sequential path. Parallel history
+// would still hold the canonical TIMESTAMP values.
+func TestCallBlockRewardSeesBlockOverrideTimestamp(t *testing.T) {
+	bankKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+	bankAddr := crypto.PubkeyToAddress(bankKey.PublicKey)
+	contract := common.HexToAddress("0x00000000000000000000000000000000000c0de1")
+	// Non-empty calldata → SSTORE(0, TIMESTAMP). Empty calldata → return SLOAD(0).
+	code := []byte{
+		byte(vm.CALLDATASIZE), byte(vm.ISZERO),
+		byte(vm.PUSH1), 10, byte(vm.JUMPI),
+		byte(vm.TIMESTAMP),
+		byte(vm.PUSH1), 0, byte(vm.SSTORE),
+		byte(vm.STOP),
+		byte(vm.JUMPDEST), // pc 10
+		byte(vm.PUSH1), 0, byte(vm.SLOAD),
+		byte(vm.PUSH1), 0, byte(vm.MSTORE),
+		byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN),
+	}
+	bankFunds, ok := new(big.Int).SetString("100000000000000000000", 10)
+	require.True(t, ok)
+	genesis := &types.Genesis{
+		Config: chain.TestChainBerlinConfig,
+		Alloc: types.GenesisAlloc{
+			bankAddr: {Balance: bankFunds},
+			contract: {Code: code, Balance: big.NewInt(0)},
+		},
+	}
+	m := execmoduletester.New(t,
+		execmoduletester.WithGenesisSpec(genesis),
+		execmoduletester.WithKey(bankKey),
+	)
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	generated, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		for range 2 {
+			txn, signErr := types.SignTx(&types.LegacyTx{
+				CommonTx: types.CommonTx{
+					Nonce:    b.TxNonce(bankAddr),
+					GasLimit: 100000,
+					To:       &contract,
+					Value:    *uint256.NewInt(0),
+					Data:     []byte{0x01},
+				},
+				GasPrice: *uint256.NewInt(1),
+			}, *signer, bankKey)
+			require.NoError(t, signErr)
+			b.AddTx(txn)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+
+	block := generated.Blocks[0]
+	require.Greater(t, len(block.Transactions()), 1)
+	canonicalTime := block.Time()
+	overrideTime := canonicalTime + 12345
+
+	api := newTraceApiForTest(m)
+	engine := &blockHashRewardEngine{Engine: m.Engine, contract: accounts.InternAddress(contract)}
+	api._engine = engine
+
+	_, err = api.Block(t.Context(), rpc.BlockNumber(block.NumberU64()), &config.TraceConfig{
+		BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(overrideTime)},
+	})
+	require.NoError(t, err)
+	require.True(t, engine.called)
+	require.Len(t, engine.result, 32)
+	require.Equal(t, common.BigToHash(new(big.Int).SetUint64(overrideTime)), common.BytesToHash(engine.result),
+		"reward syscall must see TIMESTAMP from BlockOverrides, not the canonical header time %d", canonicalTime)
+}
+
+// TestCallBlockRewardIgnoresCanonicalWritesUnderTimeOverride pins that
+// overridden replay must not advance the history reader. Canonical txs write
+// only when TIMESTAMP matches the mined time; an override skips those writes,
+// so the reward must still see the empty slot rather than a history leak.
+func TestCallBlockRewardIgnoresCanonicalWritesUnderTimeOverride(t *testing.T) {
+	bankKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+	bankAddr := crypto.PubkeyToAddress(bankKey.PublicKey)
+	contract := common.HexToAddress("0x00000000000000000000000000000000000c0de2")
+	// Non-empty calldata: if TIMESTAMP < 1000 then SSTORE(0, 1); else STOP.
+	// Empty calldata: return SLOAD(0). Mined blocks use small timestamps so the
+	// store fires on insert; an override of 12355 skips it.
+	// LT compares the top stack item with the next, so push 1000 first, then
+	// TIMESTAMP, yielding TIMESTAMP < 1000. pc 14 = store path, pc 21 = read path.
+	code := []byte{
+		byte(vm.CALLDATASIZE), byte(vm.ISZERO),
+		byte(vm.PUSH1), 21, byte(vm.JUMPI),
+		byte(vm.PUSH2), 0x03, 0xe8, // 1000
+		byte(vm.TIMESTAMP),
+		byte(vm.LT),
+		byte(vm.PUSH1), 14, byte(vm.JUMPI),
+		byte(vm.STOP),
+		byte(vm.JUMPDEST), // pc 14
+		byte(vm.PUSH1), 1,
+		byte(vm.PUSH1), 0, byte(vm.SSTORE),
+		byte(vm.STOP),
+		byte(vm.JUMPDEST), // pc 21
+		byte(vm.PUSH1), 0, byte(vm.SLOAD),
+		byte(vm.PUSH1), 0, byte(vm.MSTORE),
+		byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN),
+	}
+	bankFunds, ok := new(big.Int).SetString("100000000000000000000", 10)
+	require.True(t, ok)
+	genesis := &types.Genesis{
+		Config: chain.TestChainBerlinConfig,
+		Alloc: types.GenesisAlloc{
+			bankAddr: {Balance: bankFunds},
+			contract: {Code: code, Balance: big.NewInt(0)},
+		},
+	}
+	m := execmoduletester.New(t,
+		execmoduletester.WithGenesisSpec(genesis),
+		execmoduletester.WithKey(bankKey),
+	)
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	generated, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		for range 2 {
+			txn, signErr := types.SignTx(&types.LegacyTx{
+				CommonTx: types.CommonTx{
+					Nonce:    b.TxNonce(bankAddr),
+					GasLimit: 100000,
+					To:       &contract,
+					Value:    *uint256.NewInt(0),
+					Data:     []byte{0x01},
+				},
+				GasPrice: *uint256.NewInt(1),
+			}, *signer, bankKey)
+			require.NoError(t, signErr)
+			b.AddTx(txn)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+
+	block := generated.Blocks[0]
+	require.Greater(t, len(block.Transactions()), 1)
+	require.Less(t, block.Time(), uint64(1000), "mined time must satisfy TIMESTAMP < 1000 so insert writes slot 0")
+
+	api := newTraceApiForTest(m)
+	engine := &blockHashRewardEngine{Engine: m.Engine, contract: accounts.InternAddress(contract)}
+	api._engine = engine
+
+	_, err = api.Block(t.Context(), rpc.BlockNumber(block.NumberU64()), &config.TraceConfig{
+		BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(12355)},
+	})
+	require.NoError(t, err)
+	require.True(t, engine.called)
+	require.Len(t, engine.result, 32)
+	require.Equal(t, common.Hash{}, common.BytesToHash(engine.result),
+		"reward must see empty storage when the override skips the conditional writes")
 }

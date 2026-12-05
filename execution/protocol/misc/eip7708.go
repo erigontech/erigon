@@ -31,10 +31,8 @@ import (
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
 
-var (
-	// keccak256('Transfer(address,address,uint256)')
-	EthTransferLogEvent = common.HexToHash("0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef")
-)
+// keccak256('Transfer(address,address,uint256)')
+var EthTransferLogEvent = common.HexToHash("0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef")
 
 // EthTransferLog creates and ETH transfer log according to EIP-7708.
 // Specification: https://eips.ethereum.org/EIPS/eip-7708
@@ -52,7 +50,7 @@ func EthTransferLog(from, to common.Address, amount uint256.Int) *types.Log {
 }
 
 // Transfer subtracts amount from sender and adds amount to recipient using the given Db
-func Transfer(db evmtypes.IntraBlockState, sender, recipient accounts.Address, amount uint256.Int, bailout bool, rules *chain.Rules) error {
+func Transfer(db evmtypes.TransactionState, sender, recipient accounts.Address, amount uint256.Int, bailout bool, rules *chain.Rules) error {
 	if !bailout {
 		err := db.SubBalance(sender, amount, tracing.BalanceChangeTransfer)
 		if err != nil {

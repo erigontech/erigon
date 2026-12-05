@@ -20,8 +20,9 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
-	"crypto/sha256"
 	"encoding/base64"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -60,15 +61,31 @@ func mintTransition(t *testing.T, key *ecdsa.PrivateKey, targetChain string, exp
 	return base64.StdEncoding.EncodeToString(raw)
 }
 
+// operatorLogs stands in for --snapshot.identity-logs: the logs of the roots
+// operatorRoots names, keyed by SCID.
+var operatorLogs = map[string][]map[string]any{}
+
+func resolveOperatorLog(id string) ([]map[string]any, error) {
+	if entries, ok := operatorLogs[id]; ok {
+		return entries, nil
+	}
+	return nil, fmt.Errorf("no log for %s", id)
+}
+
+// operatorRoots names each key's identity the way an operator configures a
+// root: by its did:scid, with the log supplied out of band.
 func operatorRoots(t *testing.T, keys ...*ecdsa.PrivateKey) []snapshotauth.TrustRoot {
 	t.Helper()
-	out := make([]snapshotauth.TrustRoot, len(keys))
+	dids := make([]string, len(keys))
 	for i, k := range keys {
-		r, err := snapshotauth.TrustRootForKey(compressedPub(k))
+		g, err := scid.FrozenKey(compressedPub(k))
 		require.NoError(t, err)
-		out[i] = r
+		operatorLogs[g.SCID] = []map[string]any{g.Doc}
+		dids[i] = g.DID
 	}
-	return out
+	roots, err := snapshotauth.ParseTrustRoots(strings.Join(dids, ","))
+	require.NoError(t, err)
+	return roots
 }
 
 var transitionNow = time.Unix(1700000500, 0).UTC()
@@ -78,25 +95,25 @@ var transitionNow = time.Unix(1700000500, 0).UTC()
 func TestVerifyForkTransition_RootIssuedAccepted(t *testing.T) {
 	root := mustKey(t)
 	bundle := mintTransition(t, root, "hoodi-fork", transitionNow.Add(time.Hour))
-	require.NoError(t, verifyForkTransition("hoodi-fork", bundle, operatorRoots(t, root), transitionNow))
+	require.NoError(t, verifyForkTransition("hoodi-fork", bundle, operatorRoots(t, root), resolveOperatorLog, transitionNow))
 }
 
 func TestVerifyForkTransition_EmptyUCANRejected(t *testing.T) {
 	root := mustKey(t)
-	require.Error(t, verifyForkTransition("hoodi-fork", "   ", operatorRoots(t, root), transitionNow))
+	require.Error(t, verifyForkTransition("hoodi-fork", "   ", operatorRoots(t, root), resolveOperatorLog, transitionNow))
 }
 
 // Nothing to check it against is a refusal, never a pass.
 func TestVerifyForkTransition_EmptyTrustRootsRejected(t *testing.T) {
 	root := mustKey(t)
 	bundle := mintTransition(t, root, "hoodi-fork", transitionNow.Add(time.Hour))
-	require.Error(t, verifyForkTransition("hoodi-fork", bundle, nil, transitionNow))
+	require.Error(t, verifyForkTransition("hoodi-fork", bundle, nil, resolveOperatorLog, transitionNow))
 }
 
 func TestVerifyForkTransition_AnotherRootRejected(t *testing.T) {
 	stranger, configured := mustKey(t), mustKey(t)
 	bundle := mintTransition(t, stranger, "hoodi-fork", transitionNow.Add(time.Hour))
-	require.Error(t, verifyForkTransition("hoodi-fork", bundle, operatorRoots(t, configured), transitionNow))
+	require.Error(t, verifyForkTransition("hoodi-fork", bundle, operatorRoots(t, configured), resolveOperatorLog, transitionNow))
 }
 
 // The command names the chain, so a grant minted for one fork cannot move a
@@ -104,7 +121,7 @@ func TestVerifyForkTransition_AnotherRootRejected(t *testing.T) {
 func TestVerifyForkTransition_WrongTargetChainRejected(t *testing.T) {
 	root := mustKey(t)
 	bundle := mintTransition(t, root, "hoodi-fork", transitionNow.Add(time.Hour))
-	require.Error(t, verifyForkTransition("other-fork", bundle, operatorRoots(t, root), transitionNow))
+	require.Error(t, verifyForkTransition("other-fork", bundle, operatorRoots(t, root), resolveOperatorLog, transitionNow))
 }
 
 // A transition is addressed to the root itself. One addressed to anybody else
@@ -132,25 +149,25 @@ func TestVerifyForkTransition_GrantToAnotherAudienceRejected(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Error(t, verifyForkTransition("hoodi-fork",
-		base64.StdEncoding.EncodeToString(raw), operatorRoots(t, root), transitionNow))
+		base64.StdEncoding.EncodeToString(raw), operatorRoots(t, root), resolveOperatorLog, transitionNow))
 }
 
 func TestVerifyForkTransition_ExpiredRejected(t *testing.T) {
 	root := mustKey(t)
 	bundle := mintTransition(t, root, "hoodi-fork", transitionNow.Add(time.Hour))
 	require.Error(t, verifyForkTransition("hoodi-fork", bundle, operatorRoots(t, root),
-		transitionNow.Add(2*time.Hour)))
+		resolveOperatorLog, transitionNow.Add(2*time.Hour)))
 }
 
 func TestVerifyForkTransition_MalformedBase64Rejected(t *testing.T) {
 	root := mustKey(t)
-	require.Error(t, verifyForkTransition("hoodi-fork", "not!base64", operatorRoots(t, root), transitionNow))
+	require.Error(t, verifyForkTransition("hoodi-fork", "not!base64", operatorRoots(t, root), resolveOperatorLog, transitionNow))
 }
 
 func TestVerifyForkTransition_EmptyTargetChainRejected(t *testing.T) {
 	root := mustKey(t)
 	bundle := mintTransition(t, root, "hoodi-fork", transitionNow.Add(time.Hour))
-	require.Error(t, verifyForkTransition("  ", bundle, operatorRoots(t, root), transitionNow))
+	require.Error(t, verifyForkTransition("  ", bundle, operatorRoots(t, root), resolveOperatorLog, transitionNow))
 }
 
 // A node roots at both its own trust-root key and dev (what the fork
@@ -165,7 +182,7 @@ func TestVerifyForkTransition_AcceptedAlongsideTheDevRoot(t *testing.T) {
 	require.NoError(t, err)
 	roots := append(operatorRoots(t, key), devRoot)
 
-	require.NoError(t, verifyForkTransition("hoodi-fork", bundle, roots, transitionNow))
+	require.NoError(t, verifyForkTransition("hoodi-fork", bundle, roots, resolveOperatorLog, transitionNow))
 }
 
 // Configuring dev is configuring a root whose key is published, and that cuts
@@ -179,17 +196,14 @@ func TestVerifyForkTransition_DevRootAuthorisesAnyoneHoldingItsKey(t *testing.T)
 	roots := append(operatorRoots(t, key), devRoot)
 
 	// The dev key is sha256 of a published phrase; anyone can derive it.
-	secret := sha256.Sum256([]byte(snapshotauth.DevSecretPhrase))
-	devPriv, err := crypto.ToECDSA(secret[:])
-	require.NoError(t, err)
-	devLog, devSigner, err := snapshotauth.FrozenRoot(devPriv)
-	require.NoError(t, err)
-	raw, err := snapshotauth.MintForkTransition(context.Background(), devLog, devSigner,
+	dev := snapshotauth.DevGrantor()
+	require.NotNil(t, dev)
+	raw, err := snapshotauth.MintForkTransition(context.Background(), dev.Log, dev.Signer,
 		"hoodi-fork", transitionNow.Add(time.Hour))
 	require.NoError(t, err)
 
 	require.NoError(t, verifyForkTransition("hoodi-fork",
-		base64.StdEncoding.EncodeToString(raw), roots, transitionNow),
+		base64.StdEncoding.EncodeToString(raw), roots, resolveOperatorLog, transitionNow),
 		"dev's key is published, so holding it is enough — that is the whole trade")
 }
 
@@ -202,5 +216,5 @@ func TestVerifyForkTransition_UnconfiguredKeyRejectedWithDevPresent(t *testing.T
 
 	rogue := mustKey(t)
 	bundle := mintTransition(t, rogue, "hoodi-fork", transitionNow.Add(time.Hour))
-	require.Error(t, verifyForkTransition("hoodi-fork", bundle, roots, transitionNow))
+	require.Error(t, verifyForkTransition("hoodi-fork", bundle, roots, resolveOperatorLog, transitionNow))
 }

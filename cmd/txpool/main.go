@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/cmd/utils/flags"
@@ -94,7 +96,7 @@ func init() {
 	rootCmd.PersistentFlags().IntVar(&baseFeePoolLimit, "txpool.globalbasefeeslots", txpoolcfg.DefaultConfig.BaseFeeSubPoolLimit, "Maximum number of non-executable transactions where only not enough baseFee")
 	rootCmd.PersistentFlags().IntVar(&queuedPoolLimit, "txpool.globalqueue", txpoolcfg.DefaultConfig.QueuedSubPoolLimit, "Maximum number of non-executable transaction slots for all accounts")
 	rootCmd.PersistentFlags().Uint64Var(&priceLimit, "txpool.pricelimit", txpoolcfg.DefaultConfig.MinFeeCap, "Minimum gas price (fee cap) limit to enforce for acceptance into the pool")
-	rootCmd.PersistentFlags().Uint64Var(&accountSlots, "txpool.accountslots", txpoolcfg.DefaultConfig.AccountSlots, "Minimum number of executable transaction slots guaranteed per account")
+	rootCmd.PersistentFlags().Uint64Var(&accountSlots, utils.TxPoolAccountSlotsFlag.Name, utils.TxPoolAccountSlotsFlag.Value, utils.TxPoolAccountSlotsFlag.Usage)
 	rootCmd.PersistentFlags().Uint64Var(&blobSlots, "txpool.blobslots", txpoolcfg.DefaultConfig.BlobSlots, "Max allowed total number of blobs (within type-3 txs) per account")
 	rootCmd.PersistentFlags().Uint64Var(&totalBlobPoolLimit, "txpool.totalblobpoollimit", txpoolcfg.DefaultConfig.TotalBlobPoolLimit, "Total limit of number of all blobs in txs within the txpool")
 	rootCmd.PersistentFlags().Uint64Var(&priceBump, "txpool.pricebump", txpoolcfg.DefaultConfig.PriceBump, "Price bump percentage to replace an already existing transaction")
@@ -132,10 +134,27 @@ func doTxpool(ctx context.Context, logger log.Logger) error {
 	if err != nil {
 		return fmt.Errorf("could not connect to remoteKv: %w", err)
 	}
+	defer coreConn.Close()
 
 	ethBackendClient := remoteproto.NewETHBACKENDClient(coreConn)
+	backendVersion, err := ethBackendClient.Version(ctx, &emptypb.Empty{}, grpc.WaitForReady(true))
+	if err != nil {
+		return fmt.Errorf("could not get ETHBACKEND version: %w", err)
+	}
+	expectedVersion := gointerfaces.VersionFromProto(privateapi.EthBackendAPIVersion)
+	if !gointerfaces.EnsureVersion(expectedVersion, backendVersion) {
+		return fmt.Errorf("incompatible ETHBACKEND versions: client %s, server %s", expectedVersion, gointerfaces.VersionFromProto(backendVersion))
+	}
 	kvClient := remoteproto.NewKVClient(coreConn)
-	coreDB, err := remotedb.NewRemote(gointerfaces.VersionFromProto(remotedbserver.KvServiceAPIVersion), log.New(), kvClient).Open()
+	kvVersion, err := kvClient.Version(ctx, &emptypb.Empty{}, grpc.WaitForReady(true))
+	if err != nil {
+		return fmt.Errorf("could not get KV version: %w", err)
+	}
+	expectedKVVersion := gointerfaces.VersionFromProto(remotedbserver.KvServiceAPIVersion)
+	if !gointerfaces.EnsureVersion(expectedKVVersion, kvVersion) {
+		return fmt.Errorf("incompatible KV versions: client %s, server %s", expectedKVVersion, gointerfaces.VersionFromProto(kvVersion))
+	}
+	coreDB, err := remotedb.NewRemote(expectedKVVersion, log.New(), kvClient).Open()
 	if err != nil {
 		return fmt.Errorf("could not connect to remoteKv: %w", err)
 	}

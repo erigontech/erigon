@@ -420,8 +420,9 @@ if [[ -z "$DEPTHS" ]]; then
         if "$INTEGRATION_BIN" regime-depths --datadir="$DATADIR" --chain=hoodi >"$RD_OUT" 2>&1; then
             break
         fi
-        # Read reason — regime-depths emits '[EROR] regime N unreachable: ...'
-        REASON=$(grep -E 'EROR.*regime .* unreachable' "$RD_OUT" | head -1 | sed 's/.*EROR[^]]*] //')
+        # Read reason. regime-depths returns the error, so main prints it bare;
+        # older binaries logged it with an [EROR] prefix.
+        REASON=$(grep -E 'regime [0-9]+ unreachable' "$RD_OUT" | head -1 | sed 's/.*\[EROR[^]]*\] //')
         if ! echo "$REASON" | grep -q 'regime 3 unreachable'; then
             echo "FAIL: integration regime-depths returned nonzero (non-regime-3 reason)"
             cat "$RD_OUT"

@@ -45,11 +45,9 @@ func TestBuildMissedIndices_DoesNotBuildWhatIsAlreadyComing(t *testing.T) {
 		return true
 	})
 
-	built, err := s.buildMissedIndices("test", t.Context(), dirs, nil, 1, logger)
-	require.NoError(t, err)
+	require.NoError(t, s.IndexMissed(t.Context(), "test", dirs.Tmp, nil, logger))
 
-	require.False(t, built, "nothing may be built while a canonical copy is on its way")
-	require.NoFileExists(t, idxPath)
+	require.NoFileExists(t, idxPath, "nothing may be built while a canonical copy is on its way")
 	require.Contains(t, asked, filepath.Base(idxPath),
 		"the predicate must be asked about the index, not the segment")
 }
@@ -65,9 +63,7 @@ func TestBuildMissedIndices_BuildsWhenNothingIsComing(t *testing.T) {
 	s, idxPath := openUnindexedSegment(t, dirs, logger)
 	s.SetExpectedByDownload(func(string) bool { return false })
 
-	built, err := s.buildMissedIndices("test", t.Context(), dirs, nil, 1, logger)
-	require.NoError(t, err)
-	require.True(t, built)
+	require.NoError(t, s.IndexMissed(t.Context(), "test", dirs.Tmp, nil, logger))
 	require.FileExists(t, idxPath)
 }
 
@@ -82,9 +78,7 @@ func TestBuildMissedIndices_NoDownloaderStillBuilds(t *testing.T) {
 
 	s, idxPath := openUnindexedSegment(t, dirs, logger)
 
-	built, err := s.buildMissedIndices("test", t.Context(), dirs, nil, 1, logger)
-	require.NoError(t, err)
-	require.True(t, built)
+	require.NoError(t, s.IndexMissed(t.Context(), "test", dirs.Tmp, nil, logger))
 	require.FileExists(t, idxPath)
 }
 
@@ -104,19 +98,15 @@ func TestBuildMissedIndices_NeverBuildsWhatTheDownloaderOwns(t *testing.T) {
 	now := time.Unix(1764600000, 0).UTC()
 	s.SetIndexWaitClock(func() time.Time { return now })
 
-	built, err := s.buildMissedIndices("test", t.Context(), dirs, nil, 1, logger)
-	require.NoError(t, err)
-	require.False(t, built)
+	require.NoError(t, s.IndexMissed(t.Context(), "test", dirs.Tmp, nil, logger))
 	require.NoFileExists(t, idxPath)
 
 	// Past the bound the wait is reported, never ended: a locally built index
 	// is not the file the downloader is fetching, so building one would leave
 	// the node holding bytes it cannot advertise.
 	now = now.Add(IndexWaitBound + time.Second)
-	built, err = s.buildMissedIndices("test", t.Context(), dirs, nil, 1, logger)
-	require.NoError(t, err)
-	require.False(t, built, "a long wait is not a licence to build a different file")
-	require.NoFileExists(t, idxPath)
+	require.NoError(t, s.IndexMissed(t.Context(), "test", dirs.Tmp, nil, logger))
+	require.NoFileExists(t, idxPath, "a long wait is not a licence to build a different file")
 }
 
 // A wait that goes on is worth saying out loud, but once per bound — not once

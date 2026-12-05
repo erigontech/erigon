@@ -34,11 +34,13 @@ func NewRecentReceipts(limit uint64) *RecentReceipts {
 	return notifications.NewRecentReceipts(limit)
 }
 
-type NewSnapshotSubscription func() error
-type HeaderSubscription func(headerRLP []byte) error
-type PendingLogsSubscription func(types.Logs) error
-type PendingBlockSubscription func(*types.Block) error
-type PendingTxsSubscription func([]types.Transaction) error
+type (
+	NewSnapshotSubscription  func() error
+	HeaderSubscription       func(headerRLP []byte) error
+	PendingLogsSubscription  func(types.Logs) error
+	PendingBlockSubscription func(*types.Block) error
+	PendingTxsSubscription   func([]types.Transaction) error
+)
 
 // Events manages event subscriptions and dissemination. Thread-safe.
 type Events struct {
@@ -129,6 +131,11 @@ func (e *Events) EmptyReceiptSubscription(empty bool) {
 	e.lock.Lock()
 	defer e.lock.Unlock()
 	e.hasReceiptSubscriptions = !empty
+}
+
+// HasReceiptOrLogSubscribers reports whether anyone reads RecentReceipts.
+func (e *Events) HasReceiptOrLogSubscribers() bool {
+	return e.HasLogSubscriptions() || e.HasReceiptSubscriptions()
 }
 
 func (e *Events) HasReceiptSubscriptions() bool {
@@ -477,7 +484,7 @@ func NewNotifications(stateChangesConsumer StateChangeConsumer) *Notifications {
 	return &Notifications{
 		Events:               NewEvents(),
 		Accumulator:          NewAccumulator(),
-		RecentReceipts:       NewRecentReceipts(512),
+		RecentReceipts:       NewRecentReceipts(notifications.MaxNotifiedBlocks),
 		StateChangesConsumer: stateChangesConsumer,
 	}
 }

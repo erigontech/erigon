@@ -50,6 +50,9 @@ jobs:
       CHAIN: gnosis
 
     steps:
+      - name: Clean workspace
+        run: find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+
       - name: Check out repository
         uses: actions/checkout@v7
         with:
@@ -84,7 +87,12 @@ jobs:
           fi
           if [[ "$BRANCH" == release/* ]]; then
             VERSION="${BRANCH#release/}"
-            echo "ERIGON_REFERENCE_DATA_DIR=/opt/erigon-versions/gnosis-reference-version-${VERSION}/datadir" >> $GITHUB_ENV
+            REF_DIR="/opt/erigon-versions/gnosis-reference-version-${VERSION}/datadir"
+            if [ ! -d "$REF_DIR" ]; then
+              echo "Warning: $REF_DIR not found; using default reference data dir."
+              REF_DIR="/opt/erigon-versions/gnosis-reference-version/datadir"
+            fi
+            echo "ERIGON_REFERENCE_DATA_DIR=$REF_DIR" >> $GITHUB_ENV
           else
             echo "ERIGON_REFERENCE_DATA_DIR=/opt/erigon-versions/gnosis-reference-version/datadir" >> $GITHUB_ENV
           fi
@@ -94,8 +102,7 @@ jobs:
           make clean
 
       - name: Build Erigon RPCDaemon and integration
-        run: |
-          make rpcdaemon integration
+        run: .github/workflows/scripts/build_rpc_binaries.sh
         working-directory: ${{ github.workspace }}
 
       - name: Pause the Erigon instance dedicated to db maintenance

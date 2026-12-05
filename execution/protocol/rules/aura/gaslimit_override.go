@@ -75,8 +75,8 @@ func (c *AuRa) GetBlockGasLimitFromContract(_ *chain.Config, syscall rules.Syste
 	return gasLimit.Uint64()
 }
 
-func (c *AuRa) verifyGasLimitOverride(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header, state *state.IntraBlockState, syscallCustom rules.SysCallCustom) error {
-	//IsPoSHeader check is necessary as merge.go calls Initialize on AuRa indiscriminately
+func (c *AuRa) verifyGasLimitOverride(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header, state *state.TransactionState, syscallCustom rules.SysCallCustom) error {
+	// IsPoSHeader check is necessary as merge.go calls Initialize on AuRa indiscriminately
 	gasLimitOverride := c.HasGasLimitContract() && !misc.IsPoSHeader(header)
 	if gasLimitOverride {
 		syscallPrevHeader := func(addr accounts.Address, data []byte) ([]byte, error) {
@@ -86,7 +86,7 @@ func (c *AuRa) verifyGasLimitOverride(config *chain.Config, chain rules.ChainHea
 
 		if blockGasLimit > 0 {
 			if header.GasLimit != blockGasLimit {
-				return errors.New("Block gas limit doesn't match BlockGasLimitContract with AuRa")
+				return errors.New("block gas limit doesn't match BlockGasLimitContract with AuRa")
 			}
 		}
 	}

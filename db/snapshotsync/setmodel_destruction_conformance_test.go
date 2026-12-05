@@ -122,7 +122,8 @@ func (d *segDriver) destroy(c setmodel.Coordinate) error {
 	return errNotADestruction
 }
 
-func (d *segDriver) Retire(a setmodel.Actor, c setmodel.Coordinate) error     { return d.destroy(c) }
+func (d *segDriver) Retire(a setmodel.Actor, c setmodel.Coordinate) error { return d.destroy(c) }
+
 func (d *segDriver) Invalidate(a setmodel.Actor, c setmodel.Coordinate) error { return d.destroy(c) }
 
 func (d *segDriver) Remove(a setmodel.Actor, c setmodel.Coordinate, name string) error {

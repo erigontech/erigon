@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
 	"net/http/httptest"
 	"os"
@@ -50,7 +51,6 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
-	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
@@ -110,7 +110,7 @@ func TestSnapshotOnlyServesNodeFiles(t *testing.T) {
 	db := m.DB.(*temporal.DB)
 	agg := db.Agg().(*dbstate.Aggregator)
 	<-agg.WaitForBuildAndMerge(ctx)
-	require.NoError(t, db.BuildFiles2(ctx, 0, kv.Step(lastTxNum/agg.StepSize()), execfinality.NewContext(^uint64(0), ^uint64(0), 0, false, rawdbv3.TxNums), true))
+	require.NoError(t, db.BuildFiles2(ctx, 0, kv.Step(lastTxNum/agg.StepSize()), math.MaxUint64, true))
 	<-agg.WaitForBuildAndMerge(ctx)
 	// A node writes its settings at first start; the tester sets the step size directly.
 	settings := fmt.Sprintf("step_size = %d\nsteps_in_frozen_file = %d\n", agg.StepSize(), agg.StepsInFrozenFile())
@@ -261,9 +261,12 @@ func registerableConfig(t *testing.T, base *chain.Config, name string) *chain.Co
 	return cfg
 }
 
-// defaultHttpCfg is rpcdaemon's defaults. RootCommand registers process-wide flags, so it runs once.
+// rootCommand runs RootCommand once per test binary: it registers process-wide flags.
+var rootCommand = sync.OnceValues(RootCommand)
+
+// defaultHttpCfg is rpcdaemon's defaults.
 var defaultHttpCfg = sync.OnceValue(func() httpcfg.HttpCfg {
-	_, cfg := RootCommand()
+	_, cfg := rootCommand()
 	return *cfg
 })
 

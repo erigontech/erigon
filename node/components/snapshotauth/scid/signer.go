@@ -55,12 +55,21 @@ func (l localSigner) Sign(_ context.Context, digest []byte) ([]byte, error) {
 // SeedKeyring derives the chain from one secret this process holds. It is the
 // backend that needs no attachment to anything, and the one whose seed has to
 // be looked after as carefully as the log.
-type SeedKeyring struct{ Seed []byte }
+type SeedKeyring struct {
+	Seed []byte
+	// Suite is the algorithm this identity's keys belong to. Nil means
+	// Hybrid, the suite snapcfg.DefaultSignaturePolicy mints.
+	Suite *Suite
+}
 
 func (k SeedKeyring) At(_ context.Context, generation uint32) (Signer, error) {
-	key, err := AuthorityKeyAt(k.Seed, generation)
+	suite := k.Suite
+	if suite == nil {
+		suite = Hybrid
+	}
+	signer, err := AuthoritySignerAt(k.Seed, generation, suite)
 	if err != nil {
 		return nil, fmt.Errorf("authority generation %d: %w", generation, err)
 	}
-	return LocalSigner(key), nil
+	return signer, nil
 }

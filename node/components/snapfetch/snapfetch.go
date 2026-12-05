@@ -25,6 +25,8 @@ import (
 	"runtime"
 	"slices"
 
+	g "github.com/anacrolix/generics"
+
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -122,7 +124,8 @@ func Start(ctx context.Context, cfg Config) (_ *Node, err error) {
 		}
 	}
 	trust, err := manifest_exchange.TrustConfigFor(cfg.Chain.Name, cfg.TrustRoots, cfg.IdentityLogDir,
-		filepath.Join(cfg.Dirs.DataDir, "snapshot-logs.ratchet"), n.Downloader.Provider, cfg.Chain.Config.CutBlock)
+		filepath.Join(cfg.Dirs.DataDir, "snapshot-logs.ratchet"), filepath.Join(cfg.Dirs.DataDir, "snapshot-documents"),
+		n.Downloader.Provider, cfg.Chain.Config.CutBlock)
 	if err != nil {
 		return nil, err
 	}
@@ -159,7 +162,7 @@ func Start(ctx context.Context, cfg Config) (_ *Node, err error) {
 		return nil, err
 	}
 	n.closers = append(n.closers, func() { _ = mx.UnbindBus() })
-	n.Downloader.TorrentPeersFrom(sentry)
+	n.Downloader.TorrentPeersFrom(ctx, sentry)
 	err = n.Downloader.Provider.Activate(ctx)
 	if err != nil {
 		return nil, err
@@ -201,6 +204,7 @@ type TorrentConfig struct {
 	// MaxUnverifiedBytes caps the bytes downloaded ahead of piece verification; zero keeps the
 	// client's default.
 	MaxUnverifiedBytes int
+	SwarmAuth          g.Option[bool]
 }
 
 type Downloader struct {
@@ -212,7 +216,7 @@ type Downloader struct {
 // NewDownloader returns a downloader that finds its torrent peers only among the node's devp2p
 // peers: DHT and trackers are off.
 func NewDownloader(ctx context.Context, dirs datadir.Dirs, chainName string, tc TorrentConfig, logger log.Logger) (*Downloader, error) {
-	cfg, err := downloadercfg.New(ctx, dirs, "", log.LvlInfo, tc.ListenPort, 20, nil, chainName, false, downloadercfg.NewCfgOpts{})
+	cfg, err := downloadercfg.New(ctx, dirs, "", log.LvlInfo, tc.ListenPort, 20, nil, chainName, false, downloadercfg.NewCfgOpts{SwarmAuth: tc.SwarmAuth})
 	if err != nil {
 		return nil, err
 	}
@@ -242,8 +246,9 @@ func NewDownloader(ctx context.Context, dirs datadir.Dirs, chainName string, tc 
 }
 
 // TorrentPeersFrom makes every connected devp2p peer that advertises a torrent port in its ENR a
-// torrent peer.
-func (d *Downloader) TorrentPeersFrom(sentry *sentrycomp.Provider) {
+// torrent peer, and keeps offering them to incomplete torrents: a torrent client dials an added
+// peer once and never again.
+func (d *Downloader) TorrentPeersFrom(ctx context.Context, sentry *sentrycomp.Provider) {
 	d.Core.SetNodeSourceFn(func() dl.NodeSource {
 		var sources dl.CompositeNodeSource
 		for _, srv := range sentry.Servers {
@@ -265,6 +270,7 @@ func (d *Downloader) TorrentPeersFrom(sentry *sentrycomp.Provider) {
 		}
 		return &sources
 	})
+	d.Core.StartTorrentPeerManager(ctx)
 }
 
 // Holdings returns an inventory of the files already downloaded into the datadir.

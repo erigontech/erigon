@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
@@ -35,7 +36,7 @@ type headerResponse struct {
 	Header    *cltypes.SignedBeaconBlockHeader `json:"header"`
 }
 
-func (a *ApiHandler) rootFromBlockId(ctx context.Context, tx kv.Tx, blockId *beaconhttp.SegmentID) (root common.Hash, err error) {
+func (a *ApiHandler) rootFromBlockId(tx kv.Tx, blockId *beaconhttp.SegmentID) (root common.Hash, err error) {
 	switch {
 	case blockId.Head():
 		var statusCode int
@@ -56,12 +57,16 @@ func (a *ApiHandler) rootFromBlockId(ctx context.Context, tx kv.Tx, blockId *bea
 			return common.Hash{}, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("genesis block not found"))
 		}
 	case blockId.GetSlot() != nil:
-		root, err = beacon_indicies.ReadCanonicalBlockRoot(tx, *blockId.GetSlot())
+		slot := *blockId.GetSlot()
+		if slot > math.MaxUint32 {
+			return common.Hash{}, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("block not found %d", slot))
+		}
+		root, err = beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
 		if err != nil {
 			return common.Hash{}, err
 		}
 		if root == (common.Hash{}) {
-			return common.Hash{}, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("block not found %d", *blockId.GetSlot()))
+			return common.Hash{}, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("block not found %d", slot))
 		}
 	case blockId.GetRoot() != nil:
 		// first check if it exists
@@ -84,7 +89,7 @@ func (a *ApiHandler) GetEthV1BeaconBlock(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		return nil, err
 	}
-	root, err := a.rootFromBlockId(ctx, tx, blockId)
+	root, err := a.rootFromBlockId(tx, blockId)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +160,7 @@ func (a *ApiHandler) GetEthV1BlindedBlock(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		return nil, err
 	}
-	root, err := a.rootFromBlockId(ctx, tx, blockId)
+	root, err := a.rootFromBlockId(tx, blockId)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +201,7 @@ func (a *ApiHandler) GetEthV1BeaconBlockAttestations(w http.ResponseWriter, r *h
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
-	root, err := a.rootFromBlockId(ctx, tx, blockId)
+	root, err := a.rootFromBlockId(tx, blockId)
 	if err != nil {
 		return nil, err
 	}
@@ -220,29 +225,44 @@ func (a *ApiHandler) GetEthV1BeaconBlockAttestations(w http.ResponseWriter, r *h
 
 func (a *ApiHandler) GetEthV1BeaconBlockRoot(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
 	ctx := r.Context()
+	blockId, err := beaconhttp.BlockIdFromRequest(r)
+	if err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+	}
+	if blockId.Head() {
+		// Validators sign sync committee messages with this root, so it waits for the current slot's block like
+		// attestation data does. The fork choice head computation publishes the selected head read below.
+		if slot := a.ethClock.GetCurrentSlot(); a.importInProgress(slot) {
+			a.waitForImportedHead(ctx, slot, &a.headRootWaitedSlot)
+		} else {
+			a.forkchoiceStore.TryGetHeadNode()
+		}
+	}
 	tx, err := a.indiciesDB.BeginRo(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	blockId, err := beaconhttp.BlockIdFromRequest(r)
-	if err != nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
-	}
-	root, err := a.rootFromBlockId(ctx, tx, blockId)
+	root, err := a.rootFromBlockId(tx, blockId)
 	if err != nil {
 		return nil, err
 	}
-	isOptimistic := a.forkchoiceStore.IsRootOptimistic(root)
-
 	// check if the root exist
 	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
 	if err != nil {
 		return nil, err
 	}
 	if slot == nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("block not found %x", root))
+		// A block that fork choice just imported is above finality and is indexed shortly after. Finalized history
+		// without indices stays not found, since its finalized flag cannot be derived.
+		header, ok := a.forkchoiceStore.GetHeader(root)
+		if !ok || root == a.forkchoiceStore.FinalizedCheckpoint().Root || header.Slot <= a.forkchoiceStore.FinalizedSlot() {
+			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("block not found %x", root))
+		}
+		slot = &header.Slot
 	}
+	// Read after the lookups, so the status belongs to the block found and not to a root fork choice did not know yet.
+	isOptimistic := a.forkchoiceStore.IsRootOptimistic(root)
 	// Check if the block is canonical
 	var canonicalRoot common.Hash
 	canonicalRoot, err = beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)

@@ -48,43 +48,39 @@ var (
 )
 
 var cmdHistoryWalkDump = &cobra.Command{
-	Use:   "history-walk-dump",
-	Short: "Replay the v4-emit walker on a datadir; print yielded keys for a (fromTxN, toTxN] window.",
-	Run: func(cmd *cobra.Command, args []string) {
+	Use:          "history-walk-dump",
+	Short:        "Replay the v4-emit walker on a datadir; print yielded keys for a (fromTxN, toTxN] window.",
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		logger := debug.SetupCobra(cmd, "integration")
 		ctx := cmd.Context()
 
 		domain, ok := parseDomainName(hwdDomainStr)
 		if !ok {
-			logger.Error("invalid --domain", "got", hwdDomainStr)
-			return
+			return fmt.Errorf("invalid --domain got=%v", hwdDomainStr)
 		}
 		if hwdToTxN <= hwdFromTxN {
-			logger.Error("--to-txN must be > --from-txN", "from", hwdFromTxN, "to", hwdToTxN)
-			return
+			return fmt.Errorf("--to-txN must be > --from-txN from=%v to=%v", hwdFromTxN, hwdToTxN)
 		}
 		var focusKey []byte
 		if hwdKeyHex != "" {
 			var err error
 			focusKey, err = hex.DecodeString(strings.TrimPrefix(hwdKeyHex, "0x"))
 			if err != nil {
-				logger.Error("invalid --key hex", "err", err)
-				return
+				return fmt.Errorf("invalid --key hex: %w", err)
 			}
 		}
 
 		dirs := datadir.New(datadirCli)
-		db, err := openDB(cmd.Context(), dbCfg(dbcfg.ChainDB, dirs.Chaindata), true, chain, logger)
+		db, err := openDB(cmd.Context(), dbCfg(dbcfg.ChainDB, dirs.Chaindata), true, logger)
 		if err != nil {
-			logger.Error("open DB", "err", err)
-			return
+			return fmt.Errorf("open DB: %w", err)
 		}
 		defer db.Close()
 
 		tx, err := db.BeginTemporalRo(ctx)
 		if err != nil {
-			logger.Error("begin temporal ro", "err", err)
-			return
+			return fmt.Errorf("begin temporal ro: %w", err)
 		}
 		defer tx.Rollback()
 
@@ -94,8 +90,7 @@ var cmdHistoryWalkDump = &cobra.Command{
 
 		it, err := tx.Debug().HistoryKeyTxNumRange(domain, int(hwdFromTxN), int(hwdToTxN+1), order.Asc, -1)
 		if err != nil {
-			logger.Error("HistoryKeyTxNumRange", "err", err)
-			return
+			return fmt.Errorf("HistoryKeyTxNumRange: %w", err)
 		}
 		defer it.Close()
 
@@ -110,8 +105,7 @@ var cmdHistoryWalkDump = &cobra.Command{
 		for it.HasNext() {
 			k, txN, ierr := it.Next()
 			if ierr != nil {
-				logger.Error("HistoryKeyTxNumRange.Next", "err", ierr)
-				return
+				return fmt.Errorf("HistoryKeyTxNumRange.Next: %w", ierr)
 			}
 			raw++
 			isFocus := focusKey != nil && bytes.Equal(k, focusKey)
@@ -149,6 +143,8 @@ var cmdHistoryWalkDump = &cobra.Command{
 					hwdFromTxN, hwdToTxN)
 			}
 		}
+
+		return nil
 	},
 }
 

@@ -433,7 +433,10 @@ func writeTailBlock(rwTx kv.RwTx, headerWord, bodyWord []byte, txWords [][]byte)
 	}
 	num := h.Number.Uint64()
 	hash := h.Hash()
-	if err := rawdb.WriteHeaderRaw(rwTx, num, hash, headerWord[1:], false); err != nil {
+	if err := rwTx.Put(kv.Headers, dbutils.HeaderKey(num, hash), headerWord[1:]); err != nil {
+		return err
+	}
+	if err := rawdb.WriteHeaderNumber(rwTx, hash, num); err != nil {
 		return err
 	}
 	if err := rawdb.WriteCanonicalHash(rwTx, hash, num); err != nil {

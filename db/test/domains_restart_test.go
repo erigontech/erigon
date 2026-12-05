@@ -43,6 +43,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/stagedsync/rawdbreset"
@@ -169,7 +170,7 @@ func Test_AggregatorV3_RestartOnDatadir_WithoutDB(t *testing.T) {
 	err = tx.Commit()
 	require.NoError(t, err)
 
-	err = agg.BuildFiles(db, txs, unboundedFinalityCtx)
+	err = agg.BuildFiles(db, txs, collateAll)
 	require.NoError(t, err)
 
 	domains.Close()
@@ -351,7 +352,7 @@ func Test_AggregatorV3_RestartOnDatadir_WithoutAnything(t *testing.T) {
 		err = tx.Commit()
 		require.NoError(t, err)
 
-		err = agg.BuildFiles(db, txs, unboundedFinalityCtx)
+		err = agg.BuildFiles(db, txs, collateAll)
 		require.NoError(t, err)
 
 		domains.Close()
@@ -405,8 +406,8 @@ func Test_AggregatorV3_RestartOnDatadir_WithoutAnything(t *testing.T) {
 		s, err := chainspec.ChainSpecByName(networkname.Test)
 		require.NoError(t, err)
 		require.Equal(t, s.GenesisStateRoot, common.BytesToHash(rh))
-		//require.NotEqualValues(t, latestHash, common.BytesToHash(rh))
-		//common.BytesToHash(rh))
+		// require.NotEqualValues(t, latestHash, common.BytesToHash(rh))
+		// common.BytesToHash(rh))
 
 		var i, j int
 		for tt := txToStart; tt <= txs; tt++ {
@@ -430,7 +431,6 @@ func Test_AggregatorV3_RestartOnDatadir_WithoutAnything(t *testing.T) {
 			}
 		}
 	})
-
 }
 
 func randomAccount(t *testing.T) (*accounts.Account, accounts.Address) {
@@ -487,12 +487,12 @@ func TestCommit(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, common.BytesToHash(common.FromHex("0xfe81cd91357cd915cae7c02b5a4771e903c16b29dec582818076954be3741030")), common.BytesToHash(domainsHash))
-
 }
 
 // The commitment context routes both the trie trace and the branch read/write
 // trace through one io.Writer; branch writes surface as [SDC] lines.
 func TestCommitmentContextTraceWriter(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	ctx := t.Context()
 	db, _, _ := testDbAndAggregatorv3(t, t.TempDir(), uint64(100))
 	tx, err := db.BeginTemporalRw(ctx)

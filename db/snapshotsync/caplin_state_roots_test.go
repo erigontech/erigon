@@ -50,7 +50,6 @@ func segFileCount(t *testing.T, dir string) int {
 // nothing (an empty word would permanently shadow the DB), while genuinely
 // sparse tables keep dumping empties.
 func TestDumpCaplinStateRefusesEmptyMandatoryRoots(t *testing.T) {
-
 	ctx := context.Background()
 	logger := log.New()
 	dirs := datadir.New(t.TempDir())
@@ -88,4 +87,24 @@ func TestDumpCaplinStateRejectsCorruptMandatoryRoot(t *testing.T) {
 	require.NotErrorIs(t, err, errIncompleteStateRange)
 	require.Contains(t, err.Error(), "corrupt")
 	require.Equal(t, 0, segFileCount(t, dirs.SnapCaplin))
+}
+
+func TestDumpCaplinStateWritesSparseRandaoWord(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	require.NoError(t, os.MkdirAll(dirs.SnapCaplin, 0o755))
+	require.NoError(t, os.MkdirAll(dirs.Tmp, 0o755))
+	getter := func(slot uint64) ([]byte, []byte, error) {
+		if slot == 5 {
+			return nil, make([]byte, 31), nil
+		}
+		return nil, nil, nil
+	}
+	require.NoError(t, dumpCaplinState(context.Background(), kv.RandaoMixes, getter, 0, 8, 8, 0, dirs, 1, log.LvlDebug, log.New(), true))
+
+	files, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, "*.seg"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	words := readSegmentWords(t, files[0])
+	require.Len(t, words, 8)
+	require.Len(t, words[5], 31)
 }

@@ -19,13 +19,20 @@ package validator_params
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/erigontech/erigon/common"
 )
 
+// attachmentTTL is how long a validator stays attached after its last request. Validator clients repeat
+// their proposer preparation and committee subscriptions every epoch, so only a validator that moved to
+// another beacon node or stopped goes unrefreshed for this long.
+const attachmentTTL = time.Hour
+
 type ValidatorParams struct {
-	feeRecipients sync.Map
-	generation    atomic.Uint64
+	feeRecipients      sync.Map
+	attachedValidators sync.Map // validator index -> time.Time of the last request that attached it
+	generation         atomic.Uint64
 }
 
 func NewValidatorParams() *ValidatorParams {
@@ -38,6 +45,15 @@ func (vp *ValidatorParams) SetFeeRecipient(validatorIndex uint64, feeRecipient c
 	if previous, loaded := vp.feeRecipients.Swap(validatorIndex, feeRecipient); !loaded || previous.(common.Address) != feeRecipient {
 		vp.generation.Add(1)
 	}
+	vp.AddAttachedValidator(validatorIndex)
+}
+
+func (vp *ValidatorParams) AddAttachedValidator(validatorIndex uint64) {
+	vp.attachedValidators.Store(validatorIndex, time.Now())
+}
+
+func isAttached(attachedAt any, now time.Time) bool {
+	return now.Sub(attachedAt.(time.Time)) < attachmentTTL
 }
 
 // Generation changes whenever a registration is added or its fee recipient changes, and is zero
@@ -55,10 +71,22 @@ func (vp *ValidatorParams) GetFeeRecipient(validatorIndex uint64) (common.Addres
 	return val.(common.Address), true
 }
 
+func (vp *ValidatorParams) HasAttachedValidator(validatorIndex uint64) bool {
+	attachedAt, ok := vp.attachedValidators.Load(validatorIndex)
+	return ok && isAttached(attachedAt, time.Now())
+}
+
+// GetValidators returns the attached validators and drops the expired ones.
 func (vp *ValidatorParams) GetValidators() []uint64 {
 	validators := []uint64{}
-	vp.feeRecipients.Range(func(key, value any) bool {
-		validators = append(validators, key.(uint64))
+	now := time.Now()
+	vp.attachedValidators.Range(func(key, attachedAt any) bool {
+		if isAttached(attachedAt, now) {
+			validators = append(validators, key.(uint64))
+		} else {
+			// A request that refreshed the entry meanwhile keeps it.
+			vp.attachedValidators.CompareAndDelete(key, attachedAt)
+		}
 		return true
 	})
 	return validators

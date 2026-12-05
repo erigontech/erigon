@@ -19,6 +19,7 @@ package commands
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -65,37 +66,33 @@ For accounts, values are decoded into nonce/balance/codeHash.
 
 Answers should MATCH if the reconstruction pipeline is consistent. If they
 diverge, the divergence localises the bug.`,
-	Run: func(cmd *cobra.Command, args []string) {
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		logger := debug.SetupCobra(cmd, "integration")
 		ctx := cmd.Context()
 
 		domain, ok := parseDomainName(sluDomainStr)
 		if !ok {
-			logger.Error("invalid --domain; want one of accounts|storage|code|commitment", "got", sluDomainStr)
-			return
+			return fmt.Errorf("invalid --domain; want one of accounts|storage|code|commitment got=%v", sluDomainStr)
 		}
 		key, err := hex.DecodeString(strings.TrimPrefix(sluKeyHex, "0x"))
 		if err != nil {
-			logger.Error("invalid --key hex", "err", err)
-			return
+			return fmt.Errorf("invalid --key hex: %w", err)
 		}
 		if sluTsFlag == 0 {
-			logger.Error("--ts (txNum) is required and must be > 0")
-			return
+			return errors.New("--ts (txNum) is required and must be > 0")
 		}
 
 		dirs := datadir.New(datadirCli)
-		db, err := openDB(cmd.Context(), dbCfg(dbcfg.ChainDB, dirs.Chaindata), true, chain, logger)
+		db, err := openDB(cmd.Context(), dbCfg(dbcfg.ChainDB, dirs.Chaindata), true, logger)
 		if err != nil {
-			logger.Error("open DB", "err", err)
-			return
+			return fmt.Errorf("open DB: %w", err)
 		}
 		defer db.Close()
 
 		tx, err := db.BeginTemporalRo(ctx)
 		if err != nil {
-			logger.Error("begin temporal ro", "err", err)
-			return
+			return fmt.Errorf("begin temporal ro: %w", err)
 		}
 		defer tx.Rollback()
 
@@ -247,6 +244,8 @@ diverge, the divergence localises the bug.`,
 		fmt.Println("  If GetAsOf == Debug.GetLatestFromFiles → GetLatest was served by files.")
 		fmt.Println("  If HistorySeek matches ts's expected value but everything else differs → the")
 		fmt.Println("    fallthrough is what baked the wrong value into unwind's reconstruction.")
+
+		return nil
 	},
 }
 

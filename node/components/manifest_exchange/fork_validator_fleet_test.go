@@ -68,8 +68,10 @@ func newFleet(t *testing.T, size int) *fleet {
 	})
 	require.NoError(t, err)
 
-	return &fleet{genesis: g, current: authority, successor: successor,
-		keys: keys, entries: []map[string]any{g.Doc}}
+	return &fleet{
+		genesis: g, current: authority, successor: successor,
+		keys: keys, entries: []map[string]any{g.Doc},
+	}
 }
 
 // retire drops a validator from the binding. Every log entry rotates the
@@ -166,8 +168,10 @@ func TestValidatorFleet_UnboundHostCannotRideTheGrant(t *testing.T) {
 
 	stranger, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	impostor := &peerIdentity{key: stranger, authority: f.current,
-		genesis: f.genesis, logBytes: f.logBytes(t)}
+	impostor := &peerIdentity{
+		key: stranger, authority: f.current,
+		genesis: f.genesis, logBytes: f.logBytes(t),
+	}
 
 	bundle, err := snapshotauth.MarshalBundle(&snapshotauth.ProofBundle{
 		Delegations: [][]byte{te.harness.grantTo(t, f.genesis.DID, snapshotauth.CommandSnapshot)},

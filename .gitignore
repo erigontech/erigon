@@ -126,12 +126,14 @@ mdbx.lck
 
 .claude/projects/
 */**/*.local.json
-.claude/skills/
+.claude/skills/README.md
+.claude/skills/skill-rules.json
 
 # Prevent accidental commit of locally-built binaries: `go build ./cmd/<name>`
 # from the repo root drops them here, the real build writes to build/bin.
 /erigon
 /mcp
+/jsongen
 
 # place to store task-specific agent .md files that we do not want to commit to main repo
 agentspecs/
@@ -149,3 +151,6 @@ test-fixtures-cache
 # Per-chain genesis keys (docs/plans/20261130-authority-registry.md).
 # Private key material: never committed. Custody for release is unsettled.
 /.keys/
+
+# build artifact from `make integration`
+/integration

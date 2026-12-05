@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/node/direct"
+	"github.com/erigontech/erigon/node/gointerfaces/grpcutil"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 	"github.com/erigontech/erigon/p2p/enode"
 )
@@ -149,8 +150,7 @@ func StartServe(
 		log.Warn("[Sentinel] could not serve service", "reason", err)
 		return
 	}
-	gRPCserver := grpc.NewServer(grpc.Creds(creds))
-	sentinelproto.RegisterSentinelServer(gRPCserver, server)
+	gRPCserver := newGRPCServer(server, creds)
 	go func() {
 		<-ctx.Done()
 		sent.Stop()
@@ -159,4 +159,10 @@ func StartServe(
 	if err := gRPCserver.Serve(lis); err != nil {
 		log.Warn("[Sentinel] could not serve service", "reason", err)
 	}
+}
+
+func newGRPCServer(server sentinelproto.SentinelServer, creds credentials.TransportCredentials) *grpc.Server {
+	gRPCserver := grpcutil.NewServerWithOpts(creds)
+	sentinelproto.RegisterSentinelServer(gRPCserver, server)
+	return gRPCserver
 }

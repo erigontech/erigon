@@ -18,8 +18,9 @@ package state_test
 
 import (
 	"encoding/binary"
-	"github.com/erigontech/erigon/common/length"
 	"testing"
+
+	"github.com/erigontech/erigon/common/length"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -31,6 +32,8 @@ import (
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -63,7 +66,6 @@ import (
 // non-aligned case has the file's record at txnum=stepSize-1 with
 // additional writes in the next (unflushed) step.
 func TestRecomputeAtTxNumWithoutSD_AgainstSDComputeCommit_Aligned(t *testing.T) {
-	t.Parallel()
 	runRecomputeVsSDCheck(t, recomputeCheckCase{
 		Name:           "Aligned",
 		StepSize:       8,
@@ -76,7 +78,6 @@ func TestRecomputeAtTxNumWithoutSD_AgainstSDComputeCommit_Aligned(t *testing.T) 
 }
 
 func TestRecomputeAtTxNumWithoutSD_AgainstSDComputeCommit_NonAligned(t *testing.T) {
-	t.Parallel()
 	runRecomputeVsSDCheck(t, recomputeCheckCase{
 		Name:           "NonAligned",
 		StepSize:       8,
@@ -89,7 +90,6 @@ func TestRecomputeAtTxNumWithoutSD_AgainstSDComputeCommit_NonAligned(t *testing.
 }
 
 func TestRecomputeAtTxNumWithoutSD_AgainstSDComputeCommit_NonAligned_OneTx(t *testing.T) {
-	t.Parallel()
 	runRecomputeVsSDCheck(t, recomputeCheckCase{
 		Name:           "NonAlignedOneTx",
 		StepSize:       8,
@@ -98,6 +98,48 @@ func TestRecomputeAtTxNumWithoutSD_AgainstSDComputeCommit_NonAligned_OneTx(t *te
 		BuildFilesAtTx: 16,
 		ToTxNum:        16,
 		MaxStepForReco: 2, // (16+1)/8 = 2
+	})
+}
+
+// The v3 trie keeps its state under its own key in its own format, and its
+// Updates arrive in a different mode. The same three cuts must reproduce the
+// SD root on it, or a deep unwind writes an anchor the node cannot restore.
+func TestRecomputeAtTxNumWithoutSD_V3_Aligned(t *testing.T) {
+	runRecomputeVsSDCheck(t, recomputeCheckCase{
+		Name:           "V3Aligned",
+		CommitmentV3:   true,
+		StepSize:       8,
+		PhaseOneTxNums: 8,
+		PhaseTwoTxNums: 0,
+		BuildFilesAtTx: 8,
+		ToTxNum:        7,
+		MaxStepForReco: 1,
+	})
+}
+
+func TestRecomputeAtTxNumWithoutSD_V3_NonAligned(t *testing.T) {
+	runRecomputeVsSDCheck(t, recomputeCheckCase{
+		Name:           "V3NonAligned",
+		CommitmentV3:   true,
+		StepSize:       8,
+		PhaseOneTxNums: 16,
+		PhaseTwoTxNums: 4,
+		BuildFilesAtTx: 16,
+		ToTxNum:        19,
+		MaxStepForReco: 2,
+	})
+}
+
+func TestRecomputeAtTxNumWithoutSD_V3_NonAligned_OneTx(t *testing.T) {
+	runRecomputeVsSDCheck(t, recomputeCheckCase{
+		Name:           "V3NonAlignedOneTx",
+		CommitmentV3:   true,
+		StepSize:       8,
+		PhaseOneTxNums: 16,
+		PhaseTwoTxNums: 1,
+		BuildFilesAtTx: 16,
+		ToTxNum:        16,
+		MaxStepForReco: 2,
 	})
 }
 
@@ -129,7 +171,7 @@ func TestRecomputeAtTxNumWithoutSD_AgainstSDComputeCommit_NonAligned_OneTx(t *te
 // whether the SD-LESS RECOMPUTE PRIMITIVE on dbA reproduces
 // R_canonical when fed mid-block cs as baseline.
 func TestRecomputeAtTxNumWithoutSD_MidBlockCS(t *testing.T) {
-	t.Parallel()
+	t.Cleanup(statecfg.SetCommitmentV3(false)) // a global: this test cannot run in parallel
 	const (
 		stepSize uint64 = 8
 		// One "block" spans txN [0, 15] — TWO full steps. Mid-step CCs
@@ -212,7 +254,7 @@ func TestRecomputeAtTxNumWithoutSD_MidBlockCS(t *testing.T) {
 			domains.Close()
 			require.NoError(t, rwTx.Commit())
 		}
-		require.NoError(t, agg.BuildFiles(db, fileEndTxN, unboundedFinalityCtx))
+		require.NoError(t, agg.BuildFiles(db, fileEndTxN, collateAll))
 		return blockEndRoot, &kvAggHandles{db: db, agg: agg}
 	}
 
@@ -251,8 +293,16 @@ func TestRecomputeAtTxNumWithoutSD_MidBlockCS(t *testing.T) {
 		c, err := rwTx.RwCursorDupSort("CommitmentVals")
 		require.NoError(t, err)
 		defer c.Close()
-		_, v, err := c.SeekExact(commitmentdb.KeyCommitmentState)
-		require.NoError(t, err)
+		var v []byte
+		for _, stateKey := range commitment.CommitmentStateKeys {
+			_, found, serr := c.SeekExact(stateKey)
+			require.NoError(t, serr)
+			if found != nil {
+				v = found
+				break
+			}
+		}
+		require.NotNil(t, v, "the writer must have left a commitment state under one of the state keys")
 		for v != nil {
 			// CommitmentVals dup layout: 8B inv-step prefix + raw cs bytes.
 			// Decode inv-step; if step > 1 — we want to KEEP it (the
@@ -317,7 +367,7 @@ type kvAggHandles struct {
 // the simpler MidBlockCS passes, the bug is in one of these specific
 // patterns.
 func TestRecomputeAtTxNumWithoutSD_MidBlockCS_HoodiPatterns(t *testing.T) {
-	t.Parallel()
+	t.Cleanup(statecfg.SetCommitmentV3(false)) // a global: this test cannot run in parallel
 	const (
 		stepSize uint64 = 8
 		// Multi-step pre-existing data:
@@ -480,7 +530,7 @@ func TestRecomputeAtTxNumWithoutSD_MidBlockCS_HoodiPatterns(t *testing.T) {
 			domains.Close()
 			require.NoError(t, rwTx.Commit())
 		}
-		require.NoError(t, agg.BuildFiles(db, fileEndTxN, unboundedFinalityCtx))
+		require.NoError(t, agg.BuildFiles(db, fileEndTxN, collateAll))
 		return blockEndRoot, &kvAggHandles{db: db, agg: agg}
 	}
 
@@ -500,8 +550,16 @@ func TestRecomputeAtTxNumWithoutSD_MidBlockCS_HoodiPatterns(t *testing.T) {
 		c, err := rwTx.RwCursorDupSort("CommitmentVals")
 		require.NoError(t, err)
 		defer c.Close()
-		_, v, err := c.SeekExact(commitmentdb.KeyCommitmentState)
-		require.NoError(t, err)
+		var v []byte
+		for _, stateKey := range commitment.CommitmentStateKeys {
+			_, found, serr := c.SeekExact(stateKey)
+			require.NoError(t, serr)
+			if found != nil {
+				v = found
+				break
+			}
+		}
+		require.NotNil(t, v, "the writer must have left a commitment state under one of the state keys")
 		for v != nil {
 			if len(v) >= 16 {
 				txN, _ := commitmentdb.DecodeTxBlockNums(v[8:])
@@ -560,7 +618,7 @@ func TestRecomputeAtTxNumWithoutSD_MidBlockCS_HoodiPatterns(t *testing.T) {
 // step-only filter would select the txnum=15 record and produce a
 // wrong root.
 func TestRecomputeAtTxNumWithoutSD_AgainstSDComputeCommit_ShadowAheadOfTarget(t *testing.T) {
-	t.Parallel()
+	t.Cleanup(statecfg.SetCommitmentV3(false)) // a global: this test cannot run in parallel
 	const (
 		stepSize  uint64 = 8
 		ph1TxNums uint64 = 16 // writes [0,16) covering 2 full steps, build files
@@ -631,7 +689,7 @@ func TestRecomputeAtTxNumWithoutSD_AgainstSDComputeCommit_ShadowAheadOfTarget(t 
 		domains.Close()
 		require.NoError(t, rwTx.Commit())
 	}
-	require.NoError(t, agg.BuildFiles(db, ph1TxNums, unboundedFinalityCtx))
+	require.NoError(t, agg.BuildFiles(db, ph1TxNums, collateAll))
 
 	// Phase 2: write through toTxNum=12 with a commitment at txnum=12
 	// (block 1). Phase 3: keep writing past target (txnums 13..15) WITH
@@ -730,9 +788,11 @@ type recomputeCheckCase struct {
 	BuildFilesAtTx uint64
 	ToTxNum        uint64
 	MaxStepForReco kv.Step
+	CommitmentV3   bool
 }
 
 func runRecomputeVsSDCheck(t *testing.T, tc recomputeCheckCase) {
+	t.Cleanup(statecfg.SetCommitmentV3(tc.CommitmentV3))
 	t.Helper()
 	const numAccounts = 20
 	const numStorage = 10
@@ -793,7 +853,7 @@ func runRecomputeVsSDCheck(t *testing.T, tc recomputeCheckCase) {
 		domains.Close()
 		require.NoError(t, rwTx.Commit())
 	}
-	require.NoError(t, agg.BuildFiles(db, tc.BuildFilesAtTx, unboundedFinalityCtx))
+	require.NoError(t, agg.BuildFiles(db, tc.BuildFilesAtTx, collateAll))
 
 	// --- Phase 2: writes past the file boundary (if non-aligned). No
 	// commit, no BuildFiles — these stay in shadow. ---

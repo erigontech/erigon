@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/erigontech/erigon/node/components/cidstore"
 	"github.com/erigontech/erigon/node/components/snapshotauth"
 )
 
@@ -62,6 +63,17 @@ type TrustConfig struct {
 	// RequiredCommand: its manifest is used for what it can serve and never
 	// counted as a vote.
 	ServeCommand string
+
+	// TrackCommand, when set, is the authority a peer's chain must confer
+	// for this node to announce to the tracker it advertises. It is checked
+	// separately from admission: a peer worth downloading from is not
+	// thereby worth telling what we hold. Empty permits no tracker.
+	TrackCommand string
+
+	// Documents is where sidecars named by content are kept, so one is
+	// fetched once ever rather than once per peer referring it. Nil keeps
+	// nothing, and every fetch then goes to the swarm.
+	Documents *cidstore.Store
 
 	// Revocations holds the revocations this node has accepted. A chain
 	// whose link has been revoked by its own issuer is refused even though
@@ -132,6 +144,9 @@ type trustState struct {
 type verifiedPeer struct {
 	until    time.Time
 	identity []byte
+	// mayTrack is whether the peer's chain confers TrackCommand, so this
+	// node may announce to the tracker the peer advertises.
+	mayTrack bool
 }
 
 func newTrustState() *trustState {
@@ -157,13 +172,29 @@ func (s *trustState) trusted(peerID string, now time.Time) ([]byte, bool) {
 	return v.identity, true
 }
 
+// mayTrack reports whether peerID's live verdict confers the tracker
+// command. An expired or absent verdict confers nothing.
+func (s *trustState) mayTrack(peerID string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.verified[peerID]
+	if !ok {
+		return false
+	}
+	if !v.until.IsZero() && now.After(v.until) {
+		delete(s.verified, peerID)
+		return false
+	}
+	return v.mayTrack
+}
+
 // markVerified caches peerID as trusted until expiresAt, voting under
 // identity. A zero expiresAt is treated as "indefinite" — never expires
 // (matches the snapshotauth indefinite-expiry sentinel).
-func (s *trustState) markVerified(peerID string, expiresAt time.Time, identity []byte) {
+func (s *trustState) markVerified(peerID string, expiresAt time.Time, identity []byte, mayTrack bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.verified[peerID] = verifiedPeer{until: expiresAt, identity: identity}
+	s.verified[peerID] = verifiedPeer{until: expiresAt, identity: identity, mayTrack: mayTrack}
 	delete(s.blacklistedUntil, peerID) // a fresh accept clears any prior blacklist
 }
 

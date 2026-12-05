@@ -10,6 +10,24 @@ import (
 	"github.com/erigontech/erigon/db/version"
 )
 
+var testTransactions = snaptype.RegisterType(snaptype.MinCoreEnum+3, "transactions", version.V1_0_standart, nil,
+	[]snaptype.Index{
+		{Name: "transactions", Version: version.V1_0_standart},
+		{Name: "transactions-to-block", Version: version.Versions{Current: version.V2_0, MinSupported: version.V2_0}, Offset: 1},
+	}, nil)
+
+func TestTypedPicksTheSecondTransactionIndexWindow(t *testing.T) {
+	const toBlock = "v2.0-000000-000500-transactions-to-block.idx"
+	names := make([]string, 0, 1)
+	for _, item := range (Preverified{Items: PreverifiedItems{
+		{Name: toBlock, Hash: "to-block"},
+		{Name: "v2.0-000000-000500-transactions.idx", Hash: "outside-first-window"},
+	}}).Typed([]snaptype.Type{testTransactions}).Items {
+		names = append(names, item.Name)
+	}
+	require.Equal(t, []string{toBlock}, names)
+}
+
 func typedNames(t *testing.T, items PreverifiedItems) []string {
 	t.Helper()
 	typed := Preverified{Items: items}.Typed(snaptype.CaplinSnapshotTypes)
@@ -74,6 +92,13 @@ func TestTypedCaplinDropsUnparseableVersion(t *testing.T) {
 	require.Equal(t, []string{"caplin/v1.1-000000-000100-BlockRoot.seg"}, names)
 }
 
+func TestTypedReportsUnparsableCaplinVersion(t *testing.T) {
+	const name = "caplin/archive/v1.1-000000-000100-BlockRoot.seg"
+	kept, drops := Preverified{Items: PreverifiedItems{{Name: name, Hash: "nested"}}}.typed(snaptype.CaplinSnapshotTypes)
+	require.Empty(t, kept)
+	require.Equal(t, []string{name}, drops.unparsableNames)
+}
+
 func TestDroppedNamesReportsUnparseableCaplinEntry(t *testing.T) {
 	items := PreverifiedItems{
 		{Name: "caplin/salt-blocks.txt", Hash: "no-version"},
@@ -131,6 +156,16 @@ func TestTypedKeepsCaplinTypedEntries(t *testing.T) {
 	}
 	typed := Preverified{Items: items}.Typed(snaptype.CaplinSnapshotTypes)
 	require.Equal(t, items, typed.Items)
+}
+
+func TestTypedKeepsRegisteredBlobIndexOnly(t *testing.T) {
+	items := PreverifiedItems{
+		{Name: "v1.1-000000-000050-blocksidecars.idx"},
+		{Name: "v1.1-000000-000050-blocksidecars-extra.idx"},
+	}
+
+	typed := Preverified{Items: items}.Typed(snaptype.CaplinSnapshotTypes)
+	require.Equal(t, PreverifiedItems{{Name: "v1.1-000000-000050-blocksidecars.idx"}}, typed.Items)
 }
 
 func TestNameToParts(t *testing.T) {
@@ -224,8 +259,12 @@ func TestMergeLimitCaplinTypesSkipPreverifiedScan(t *testing.T) {
 	for _, typ := range append(snaptype.CaplinSnapshotTypes, snaptype.CaplinStateSnapshotTypes...) {
 		e := typ.Enum()
 		require.True(t, snaptype.IsCaplinType(e), typ.Name())
-		require.Equal(t, uint64(snaptype.CaplinMergeLimit), cfg.MergeLimit(e, false, 0), typ.Name())
-		require.Equal(t, uint64(snaptype.CaplinMergeLimit), cfg.MergeLimit(e, false, 1_000_000), typ.Name())
+		want := uint64(snaptype.CaplinMergeLimit)
+		if e == snaptype.CaplinEnums.BeaconBlocks {
+			want = snaptype.Erigon2MergeLimit
+		}
+		require.Equal(t, want, cfg.MergeLimit(e, false, 0), typ.Name())
+		require.Equal(t, want, cfg.MergeLimit(e, false, 1_000_000), typ.Name())
 	}
 
 	require.Equal(t, uint64(snaptype.Erigon2MergeLimit), cfg.MergeLimit(snaptype.MinCoreEnum, false, 0),
@@ -248,4 +287,130 @@ func TestMaxBlockDecodesEpochNames(t *testing.T) {
 	got, err = epoch.MaxBlock(version.ZeroVersion)
 	require.NoError(t, err)
 	require.Equal(t, uint64(576*1024-1), got)
+}
+
+func TestTypedDropsNameWithoutExtensionAfterLastSeparator(t *testing.T) {
+	for _, name := range []string{
+		"v1.0-000000-000500-headers",
+		"v1.0-a.b-c-d",
+		"v1-000000-000500-beaconblocks",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var typed Preverified
+			require.NotPanics(t, func() {
+				typed = Preverified{Items: PreverifiedItems{{Name: name, Hash: "aa"}}}.Typed(snaptype.CaplinSnapshotTypes)
+			})
+			require.Empty(t, typed.Items)
+		})
+	}
+}
+
+func TestMergeLimitSkipsUnregisteredStateType(t *testing.T) {
+	cfg := newCfg("mainnet", Preverified{Items: PreverifiedItems{
+		{Name: "domain/v1.0-caplin.0-32.seg"},
+	}})
+
+	require.NotPanics(t, func() {
+		require.Equal(t, uint64(snaptype.Erigon2MergeLimit), cfg.MergeLimit(snaptype.MinCoreEnum+1, false, 0))
+	})
+}
+
+func TestSetTomlRejectsMalformedToml(t *testing.T) {
+	require.Error(t, SetToml("mainnet", []byte("<html>not toml</html>"), false))
+}
+
+func TestTypedReportsUnparsableRegisteredTypeNames(t *testing.T) {
+	items := PreverifiedItems{
+		{Name: "v1.1-bad-000050-blobsidecars.seg", Hash: "bad-from"},
+		{Name: "v1.1-00a000-000100-beaconblocks.seg", Hash: "bad-from-digits"},
+		{Name: "v1.1-000000-000100-BEACONBLOCKS.seg", Hash: "upper-case"},
+		{Name: "v1.1-000000-000100-beaconblocks.seg", Hash: "ok"},
+	}
+	kept, drops := Preverified{Items: items}.typed(snaptype.CaplinSnapshotTypes)
+	require.Equal(t, []PreverifiedItem{{Name: "v1.1-000000-000100-beaconblocks.seg", Hash: "ok"}}, kept)
+	require.Equal(t, []string{
+		"v1.1-bad-000050-blobsidecars.seg",
+		"v1.1-00a000-000100-beaconblocks.seg",
+		"v1.1-000000-000100-BEACONBLOCKS.seg",
+	}, drops.unparsableNames)
+}
+
+func TestTypedDropsRootEntryWithInnerExtension(t *testing.T) {
+	names := typedNames(t, PreverifiedItems{
+		{Name: "v1.1-000000-000100-beaconblocks.seg.torrent", Hash: "torrent"},
+		{Name: "v1.1-000000-000100-beaconblocks.seg", Hash: "seg"},
+	})
+	require.Equal(t, []string{"v1.1-000000-000100-beaconblocks.seg"}, names)
+}
+
+func TestTypedCountsUnknownTypeWithRegisteredSuffixAsUnreadable(t *testing.T) {
+	items := PreverifiedItems{
+		{Name: "v1.1-000000-000100-future-beaconblocks.seg", Hash: "unknown"},
+		{Name: "v1.1-000000-000100-BLOCKSIDECARS.idx", Hash: "misspelled"},
+		{Name: "v1.1-000000-000100-TRANSACTIONS-TO-BLOCK.idx", Hash: "misspelled-index"},
+	}
+	kept, drops := Preverified{Items: items}.typed(snaptype.CaplinSnapshotTypes)
+	require.Empty(t, kept)
+	require.Equal(t, 1, drops.unreadable)
+	require.Equal(t, []string{
+		"v1.1-000000-000100-BLOCKSIDECARS.idx",
+		"v1.1-000000-000100-TRANSACTIONS-TO-BLOCK.idx",
+	}, drops.unparsableNames)
+}
+
+func TestTypedReportsMalformedRangeByWholeTypeName(t *testing.T) {
+	items := PreverifiedItems{
+		{Name: "v1.1-bad-000050-TRANSACTIONS-TO-BLOCK.idx", Hash: "registered-index"},
+		{Name: "caplin/v1.1-bad-000050-BlockRoot.seg", Hash: "registered-caplin"},
+		{Name: "v1.1-bad-000050-future-beaconblocks.seg", Hash: "unknown"},
+		{Name: "v1.1-bad-000050-TRANSACTIONS-TO-BLOCK.idx.torrent", Hash: "registered-index-inner-extension"},
+		{Name: "v1.1-bad-000050-BlockRoot.future-kind.seg", Hash: "unknown-hyphenated-inner-extension"},
+		{Name: "caplin/v1.1-000000-000050-BlockRoot.future-kind.seg", Hash: "unknown-caplin-inner-extension"},
+		{Name: "v1.1-bad-000050-future.seg-backup", Hash: "unknown-hyphenated-extension"},
+		{Name: "v1.1-bad-000050-beaconblocks.seg-backup", Hash: "registered-hyphenated-extension"},
+		{Name: "caplin/archive-old/v1.1-bad-000050-BlockRoot.seg", Hash: "registered-caplin-hyphenated-dir"},
+		{Name: "caplin/v1.1-future.0-32.idx-beaconblocks", Hash: "unknown-caplin-state-name"},
+		{Name: "v1.1-future.0-32.idx-beaconblocks", Hash: "unknown-state-name"},
+		{Name: "v1.1-beaconblocks.0-32.idx-backup", Hash: "registered-state-name-hyphenated-extension"},
+		{Name: "caplin/v1.1-future.0-18446744073709551616.idx-beaconblocks", Hash: "unknown-caplin-state-name-overflow"},
+		{Name: "v1.1-future.0-18446744073709551616.idx-beaconblocks", Hash: "unknown-state-name-overflow"},
+		{Name: "caplin/v1.1-future.0-32.idx-beaconblocks.seg", Hash: "unknown-caplin-state-name-with-extension"},
+		{Name: "caplin/v1.1-future.0-18446744073709551616.idx-beaconblocks.seg", Hash: "unknown-caplin-state-name-overflow-with-extension"},
+		{Name: "v1.1-future.0-18446744073709551616.idx-beaconblocks.seg", Hash: "unknown-state-name-overflow-with-extension"},
+		{Name: "v1.1-bad-000050-beaconblocks.seg-backup/", Hash: "unknown-trailing-slash"},
+		{Name: "v1.1-000000-000050-beaconblocks.seg-backup/", Hash: "unknown-trailing-slash-valid-range"},
+	}
+	kept, drops := Preverified{Items: items}.typed(snaptype.CaplinSnapshotTypes)
+	require.Empty(t, kept)
+	require.Equal(t, 13, drops.unreadable)
+	require.Equal(t, 6, drops.unparsable)
+	require.Equal(t, []string{
+		"v1.1-bad-000050-TRANSACTIONS-TO-BLOCK.idx",
+		"caplin/v1.1-bad-000050-BlockRoot.seg",
+		"v1.1-bad-000050-TRANSACTIONS-TO-BLOCK.idx.torrent",
+		"v1.1-bad-000050-beaconblocks.seg-backup",
+		"caplin/archive-old/v1.1-bad-000050-BlockRoot.seg",
+		"v1.1-beaconblocks.0-32.idx-backup",
+	}, drops.unparsableNames)
+}
+
+func TestTypedReportsMalformedStateRanges(t *testing.T) {
+	for _, name := range []string{
+		"caplin/v1.1-BlockRoot.bad-32.seg",
+		"caplin/v1.1-BlockRoot.0--32.seg",
+		"caplin/v1.1-BlockRoot.032.seg",
+		"caplin/v1.1-BlockRoot.0---32.seg",
+		"caplin/v1.1-BlockRoot.0-18446744073709551616.idx",
+		"v1.1-BlockRoot.0-18446744073709551616.idx-backup",
+		"v1.1-beaconblocks.0-18446744073709551616.idx-backup",
+		"v1.1-transactions-to-block.0-18446744073709551616.idx",
+	} {
+		t.Run(name, func(t *testing.T) {
+			kept, drops := Preverified{Items: PreverifiedItems{{Name: name}}}.typed(snaptype.CaplinSnapshotTypes)
+			require.Empty(t, kept)
+			require.Equal(t, []string{name}, drops.unparsableNames)
+			require.Equal(t, 1, drops.unparsable)
+			require.Zero(t, drops.unreadable)
+		})
+	}
 }

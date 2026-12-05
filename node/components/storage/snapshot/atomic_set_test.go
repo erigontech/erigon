@@ -21,10 +21,13 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/erigontech/erigon/db/state/statecfg"
+
 	"github.com/stretchr/testify/require"
 )
 
 func TestAccessorsOf_PairsAcrossIndependentVersionPrefixes(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	got := AccessorsOf("domain/v2.2-commitment.355-356.kv", []string{
 		"domain/v2.1-commitment.355-356.kvi",
 	})

@@ -69,6 +69,7 @@ func (r *tier2Runtime) BackgroundCtx() context.Context   { return r.t.Context() 
 func (r *tier2Runtime) Restartables() map[string]rpchelper.ChainConfigRestartable {
 	return map[string]rpchelper.ChainConfigRestartable{"sentry": r.sentry}
 }
+
 func (r *tier2Runtime) Reconfigurables() map[string]rpchelper.ChainConfigReconfigurable {
 	if r.reconfigs != nil {
 		return r.reconfigs

@@ -22,8 +22,6 @@ package trie
 import (
 	"fmt"
 
-	"github.com/holiman/uint256"
-
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -33,23 +31,21 @@ import (
 // Each function corresponds to an opcode
 // DESCRIBED: docs/programmers_guide/guide.md#separation-of-keys-and-the-structure
 type structInfoReceiver interface {
-	leaf(length int, keyHex []byte, val rlp.RlpSerializable) error
-	leafHash(length int, keyHex []byte, val rlp.RlpSerializable) error
-	accountLeaf(length int, keyHex []byte, balance *uint256.Int, nonce uint64, incarnation uint64, fieldset uint32, codeSize int) error
-	accountLeafHash(length int, keyHex []byte, balance *uint256.Int, nonce uint64, incarnation uint64, fieldset uint32) error
-	extension(key []byte) error
-	extensionHash(key []byte) error
-	branch(set uint16) error
-	branchHash(set uint16) error
+	leaf(key []byte, val rlp.RlpSerializable, retain bool) error
+	extension(key []byte, retain bool) error
+	branch(set uint16, retain bool) error
 	hash(hash []byte) error
 	topHash() []byte
+	rootHash() common.Hash
 	topHashes(prefix []byte, branches, children uint16) []byte
 	printTopHashes(prefix []byte, branches, children uint16)
 }
 
 // HashCollector gets called whenever there might be a need to create intermediate hash record
-type HashCollector func(keyHex []byte, hasState, hasTree, hasHash uint16, hashes, rootHash []byte) error
-type StorageHashCollector func(accWithInc []byte, keyHex []byte, hasState, hasTree, hasHash uint16, hashes, rootHash []byte) error
+type (
+	HashCollector        func(keyHex []byte, hasState, hasTree, hasHash uint16, hashes, rootHash []byte) error
+	StorageHashCollector func(accWithInc []byte, keyHex []byte, hasState, hasTree, hasHash uint16, hashes, rootHash []byte) error
+)
 
 func calcPrecLen(groups []uint16) int {
 	if len(groups) == 0 {
@@ -61,15 +57,6 @@ func calcPrecLen(groups []uint16) int {
 type GenStructStepData interface {
 	GenStructStepData()
 }
-
-type GenStructStepAccountData struct {
-	FieldSet    uint32
-	Balance     uint256.Int
-	Nonce       uint64
-	Incarnation uint64
-}
-
-func (GenStructStepAccountData) GenStructStepData() {}
 
 type GenStructStepLeafData struct {
 	Value rlp.RlpSerializable
@@ -87,13 +74,12 @@ func (GenStructStepHashData) GenStructStepData() {}
 // GenStructStep is one step of the algorithm that generates the structural information based on the sequence of keys.
 // `retain` parameter is the function that, called for a certain prefix, determines whether the trie node for that prefix needs to be
 // compressed into just hash (if `false` is returned), or constructed (if `true` is returned). Usually the `retain` function is
-// implemented in such a way to guarantee that certain keys are always accessible in the resulting trie (see RetainList.Retain function).
+// implemented in such a way to guarantee that certain keys are always accessible in the resulting trie.
 // `buildExtensions` is set to true if the algorithm's step is invoked recursively, i.e. not after a freshly provided leaf or hash
 // `curr`, `succ` are two full keys or prefixes that are currently visible to the algorithm. By comparing these, the algorithm
 // makes decisions about the local structure, i.e. the presence of the prefix groups.
 // `e` parameter is the trie builder, which uses the structure information to assemble trie on the stack and compute its hash.
 // `h` parameter is the hash collector, which is notified whenever branch node is constructed.
-// `data` parameter specified if a hash or a binary string or an account should be emitted.
 // `groups` parameter is the map of the stack. each element of the `groups` slice is a bitmask, one bit per element currently on the stack. Meaning - which children of given prefix have dbutils.HashedAccount records
 // `hasTree` same as `groups`, but meaning - which children of given prefix have dbutils.TrieOfAccountsBucket record
 // `hasHash` same as `groups`, but meaning - which children of given prefix are branch nodes and their hashes can be saved and used on next trie resolution.
@@ -113,7 +99,7 @@ func GenStructStep(
 	trace bool,
 ) ([]uint16, []uint16, []uint16, error) {
 	for precLen, buildExtensions := calcPrecLen(groups), false; precLen >= 0; precLen, buildExtensions = calcPrecLen(groups), true {
-		var precExists = len(groups) > 0
+		precExists := len(groups) > 0
 		// Calculate the prefix of the smallest prefix group containing curr
 		var precLen int
 		if len(groups) > 0 {
@@ -160,26 +146,10 @@ func GenStructStep(
 					return nil, nil, nil, err
 				}
 				buildExtensions = true
-			case *GenStructStepAccountData:
-				if retain(curr[:maxLen]) {
-					if err := e.accountLeaf(remainderLen, curr, &v.Balance, v.Nonce, v.Incarnation, v.FieldSet, codeSizeUncached); err != nil {
-						return nil, nil, nil, err
-					}
-				} else {
-					if err := e.accountLeafHash(remainderLen, curr, &v.Balance, v.Nonce, v.Incarnation, v.FieldSet); err != nil {
-						return nil, nil, nil, err
-					}
-				}
 			case *GenStructStepLeafData:
 				/* building leafs */
-				if retain(curr[:maxLen]) {
-					if err := e.leaf(remainderLen, curr, v.Value); err != nil {
-						return nil, nil, nil, err
-					}
-				} else {
-					if err := e.leafHash(remainderLen, curr, v.Value); err != nil {
-						return nil, nil, nil, err
-					}
+				if err := e.leaf(curr[remainderStart:], v.Value, retain(curr[:maxLen])); err != nil {
+					return nil, nil, nil, err
 				}
 			default:
 				panic(fmt.Errorf("unknown data type: %T", data))
@@ -215,14 +185,8 @@ func GenStructStep(
 					fmt.Printf("Extension: %x, %b, %b, %b\n", curr[remainderStart:remainderStart+remainderLen], hasHash, hasTree, groups)
 				}
 				/* building extensions */
-				if retain(curr[:maxLen]) {
-					if err := e.extension(curr[remainderStart : remainderStart+remainderLen]); err != nil {
-						return nil, nil, nil, err
-					}
-				} else {
-					if err := e.extensionHash(curr[remainderStart : remainderStart+remainderLen]); err != nil {
-						return nil, nil, nil, err
-					}
+				if err := e.extension(curr[remainderStart:], retain(curr[:maxLen])); err != nil {
+					return nil, nil, nil, err
 				}
 			}
 		}
@@ -251,11 +215,19 @@ func GenStructStep(
 
 		// Close the immediately encompassing prefix group, if needed
 		if len(succ) > 0 || precExists {
+			if trace {
+				e.printTopHashes(curr[:maxLen], 0, groups[maxLen])
+			}
+			if err := e.branch(groups[maxLen], retain(curr[:maxLen])); err != nil {
+				return nil, nil, nil, err
+			}
 			if maxLen > 0 {
 				if trace {
 					fmt.Printf("Branch before: %x, %b, %b, %b\n", curr[:maxLen], hasHash, hasTree, groups)
 				}
-				hasHash[maxLen-1] |= 1 << curr[maxLen-1]
+				if len(e.topHash()) == hashStackStride {
+					hasHash[maxLen-1] |= 1 << curr[maxLen-1]
+				}
 				if hasTree[maxLen] != 0 {
 					hasTree[maxLen-1] |= 1 << curr[maxLen-1]
 				}
@@ -263,25 +235,13 @@ func GenStructStep(
 					fmt.Printf("Branch: %x, %b, %b, %b\n", curr[:maxLen], hasHash, hasTree, groups)
 				}
 			}
-
-			if trace {
-				e.printTopHashes(curr[:maxLen], 0, groups[maxLen])
-			}
-			if retain(curr[:maxLen]) {
-				if err := e.branch(groups[maxLen]); err != nil {
-					return nil, nil, nil, err
-				}
-			} else {
-				if err := e.branchHash(groups[maxLen]); err != nil {
-					return nil, nil, nil, err
-				}
-			}
 		}
 		if h != nil {
 			send := maxLen == 0 && (hasTree[maxLen] != 0 || hasHash[maxLen] != 0) // account.root - store only if have useful info
 			send = send || (maxLen == 1 && groups[maxLen] != 0)                   // first level of trie_account - store in any case
 			if send {
-				if err := h(curr[:maxLen], groups[maxLen], hasTree[maxLen], hasHash[maxLen], usefulHashes, e.topHash()[1:]); err != nil {
+				rootHash := e.rootHash()
+				if err := h(curr[:maxLen], groups[maxLen], hasTree[maxLen], hasHash[maxLen], usefulHashes, rootHash[:]); err != nil {
 					return nil, nil, nil, err
 				}
 			}

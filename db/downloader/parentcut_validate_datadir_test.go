@@ -17,10 +17,11 @@
 package downloader
 
 import (
-	"github.com/holiman/uint256"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/holiman/uint256"
 
 	"github.com/stretchr/testify/require"
 

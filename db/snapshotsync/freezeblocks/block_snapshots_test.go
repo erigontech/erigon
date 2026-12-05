@@ -19,15 +19,17 @@ package freezeblocks
 import (
 	"context"
 	"errors"
-	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/datastruct/posidx"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
@@ -45,27 +47,7 @@ import (
 
 const testMergeLimit = snaptype.Erigon2MergeLimit
 
-type blockFinalityContextStub struct {
-	retireTo uint64
-}
-
-func (c blockFinalityContextStub) PruneToBlockNum() uint64 {
-	return 0
-}
-
-func (c blockFinalityContextStub) RetireToBlockNum() uint64 {
-	return c.retireTo
-}
-
-func (c blockFinalityContextStub) MaxReorgDepth() uint64 {
-	return 0
-}
-
-func (c blockFinalityContextStub) ReadyForCollation(_ context.Context, _ kv.TemporalRoDB, _ uint64) (finalisedBlockNum, lastBlockInStep, lastBlockInDB, lastTxInDB uint64, ok bool, err error) {
-	return 0, 0, 0, 0, false, nil
-}
-
-func TestBlockRetireUsesFinalityContext(t *testing.T) {
+func TestBlockRetireUsesRetireToBlock(t *testing.T) {
 	ctx := context.Background()
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	cfg := ethconfig.Defaults
@@ -84,11 +66,11 @@ func TestBlockRetireUsesFinalityContext(t *testing.T) {
 		log.New(),
 	)
 	defer br.Close()
-	blockFrom, blockTo, can := br.canRetire(8_000, blockFinalityContextStub{retireTo: 9_904}, snaptype.Unknown)
-	require.True(t, can)
+	blockFrom, blockTo, can := br.canRetire(8_000, 8_999, snaptype.Unknown)
+	require.True(t, can, "retireToBlock itself is retired")
 	require.Equal(t, uint64(8_000), blockFrom)
 	require.Equal(t, uint64(9_000), blockTo)
-	_, _, can = br.canRetire(8_000, blockFinalityContextStub{retireTo: 1_000}, snaptype.Unknown)
+	_, _, can = br.canRetire(8_000, 8_998, snaptype.Unknown)
 	require.False(t, can)
 }
 
@@ -125,8 +107,12 @@ func TestBlockReaderPrefersTxBlockView(t *testing.T) {
 	// Pin a view, then retire the [0, mergeLimit) tx segment from the live set.
 	tx := blockFilesTxStub{view: snapshots.View()}
 	defer tx.view.Close()
+	pinnedGeneration := tx.view.Generation()
 	_, err := snapshots.RetireFilesBelow(snaptype2.Transactions, testMergeLimit+1, nil)
 	require.NoError(t, err)
+	liveView := snapshots.View()
+	defer liveView.Close()
+	require.NotEqual(t, pinnedGeneration, liveView.Generation())
 
 	const blk = testMergeLimit / 2 // inside the retired [0, mergeLimit) segment
 
@@ -138,6 +124,9 @@ func TestBlockReaderPrefersTxBlockView(t *testing.T) {
 	// ...but a reader using the tx's pinned view still does.
 	_, okTx := blockReader.viewSingleFile(tx, snaptype2.Transactions, blk)
 	require.True(t, okTx, "reader must resolve the retired segment via the tx's pinned view")
+	oldest, err := blockReader.MinimumBlockAvailable(t.Context(), tx)
+	require.NoError(t, err)
+	require.Zero(t, oldest, "the availability floor must come from the same pinned view")
 }
 
 // A tx that pins no view cannot read block files: the reader used to open its
@@ -304,7 +293,7 @@ func TestRemoveBlockTripleArtifacts_RemovesSegAndAccessors(t *testing.T) {
 			files = append(files, filepath.Join(fi.Dir(), idx))
 		}
 		for _, p := range files {
-			require.NoError(t, os.WriteFile(p, []byte("fake"), 0644))
+			require.NoError(t, os.WriteFile(p, []byte("fake"), 0o644))
 		}
 		return files
 	}
@@ -603,4 +592,20 @@ func TestRetireTransactionFilesKeepsUnmergedEpochWindow(t *testing.T) {
 		require.True(t, ok, f)
 		require.Equal(t, uint64(window), fi.To, "%s is in the window holding the cutoff, which has not merged yet", f)
 	}
+}
+
+// A v2 .vi is a positional accessor, not a recsplit index, and must not stop the scan.
+func TestRemoveIncompatibleIndicesSkipsPositionalVi(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	path := filepath.Join(dirs.SnapAccessors, "v2.0-accounts.0-1.vi")
+	w, err := posidx.NewWriter(path, dirs.Tmp, 1, 1, 1, 1)
+	require.NoError(t, err)
+	defer w.Close()
+	w.NoFsync()
+	w.AddRun(1)
+	w.AddPage(0)
+	require.NoError(t, w.Build())
+
+	require.NoError(t, RemoveIncompatibleIndices(dirs))
+	require.FileExists(t, path)
 }

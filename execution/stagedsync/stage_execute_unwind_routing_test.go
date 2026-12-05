@@ -53,20 +53,16 @@ func TestFinalizeExecV3Outcome(t *testing.T) {
 	})
 }
 
-// TestRenderExecOutcome pins the stage boundary that converts typed executor
-// results back to legacy behavior: errors take precedence, verdicts retain
-// invalid-block routing, and exhaustion remains resumable. Only a healthy
-// non-initial-cycle wrong-root verdict enters the binary-search unwind path.
+// TestRenderExecOutcome pins the stage-boundary routing of the parallel executor's
+// typed outcome: operational error outranks a verdict outranks exhaustion, and
+// which unwind action a given (execErr, outcome, cycle) triggers. The wrong-root
+// binary search starts from the implicated block's height.
 func TestRenderExecOutcome(t *testing.T) {
 	t.Parallel()
 	logger := log.New()
 
-	plainInvalidVerdict := func(block uint64, hash common.Hash) *blockVerdict {
-		return &blockVerdict{blockNum: block, blockHash: hash, err: fmt.Errorf("%w: gas mismatch, block=%d", rules.ErrInvalidBlock, block)}
-	}
-	wrongRootVerdict := func(block uint64, hash common.Hash) *blockVerdict {
-		return &blockVerdict{blockNum: block, blockHash: hash, err: fmt.Errorf("%w, block=%d", ErrWrongTrieRoot, block)}
-	}
+	plainInvalid := fmt.Errorf("%w: gas mismatch", rules.ErrInvalidBlock)
+	wrongRoot := fmt.Errorf("%w, block=5", ErrWrongTrieRoot)
 
 	t.Run("clean outcome unwinds nothing", func(t *testing.T) {
 		u := &recordingUnwinder{}
@@ -76,13 +72,12 @@ func TestRenderExecOutcome(t *testing.T) {
 		require.Empty(t, u.calls)
 	})
 
-	t.Run("resumable boundary renders as ErrLoopExhausted and unwinds nothing", func(t *testing.T) {
+	t.Run("typed exhaustion surfaces as ErrLoopExhausted, unwinds nothing", func(t *testing.T) {
 		u := &recordingUnwinder{}
 		s := &StageState{}
 		exhausted := &ErrLoopExhausted{From: 1, To: 2}
-		out := execV3Outcome{exhausted: exhausted}
-		got := renderExecOutcome(nil, out, ExecuteBlockCfg{}, s, u, logger)
-		require.Same(t, exhausted, got)
+		got := renderExecOutcome(nil, execV3Outcome{exhausted: exhausted}, ExecuteBlockCfg{}, s, u, logger)
+		require.ErrorIs(t, got, exhausted)
 		require.Empty(t, u.calls)
 	})
 
@@ -101,7 +96,7 @@ func TestRenderExecOutcome(t *testing.T) {
 		u := &recordingUnwinder{}
 		s := &StageState{}
 		out := execV3Outcome{
-			verdict:   plainInvalidVerdict(12, common.HexToHash("0xbad12")),
+			verdict:   &RejectedBlockError{Number: 12, Hash: common.HexToHash("0xbad12"), Err: plainInvalid},
 			exhausted: &ErrLoopExhausted{From: 1, To: 2},
 		}
 		got := renderExecOutcome(nil, out, ExecuteBlockCfg{}, s, u, logger)
@@ -110,100 +105,87 @@ func TestRenderExecOutcome(t *testing.T) {
 		require.Empty(t, u.calls)
 	})
 
-	t.Run("operational error passes through and is not a bad-block verdict", func(t *testing.T) {
+	t.Run("operational error outranks a recorded verdict", func(t *testing.T) {
+		// The fix: a joined operational+invalid can no longer read as a verdict. An
+		// operational failure present alongside a recorded verdict surfaces the
+		// operational error (retryable, no unwind), not the bad-block verdict.
 		u := &recordingUnwinder{}
 		s := &StageState{}
-		boom := errors.New("worker pool: exec.Worker panic: boom")
-		got := renderExecOutcome(boom, execV3Outcome{}, ExecuteBlockCfg{}, s, u, logger)
-		require.ErrorIs(t, got, boom)
-		require.NotErrorIs(t, got, rules.ErrInvalidBlock)
-		require.Empty(t, u.calls)
-	})
-
-	t.Run("operational error wins over a stale verdict in the outcome", func(t *testing.T) {
-		// execV3 never returns both (the executor withholds the verdict on a
-		// failed run); the renderer still must not turn a failure into a verdict.
-		u := &recordingUnwinder{}
-		s := &StageState{}
-		boom := errors.New("worker failed")
-		out := execV3Outcome{verdict: wrongRootVerdict(5, common.HexToHash("0xdead"))}
+		boom := fmt.Errorf("worker reopen roTx: boom")
+		s.CurrentSyncCycle.IsInitialCycle = true
+		out := execV3Outcome{verdict: &RejectedBlockError{Number: 5, Hash: common.HexToHash("0xbad5"), Err: plainInvalid}}
 		got := renderExecOutcome(boom, out, ExecuteBlockCfg{}, s, u, logger)
 		require.ErrorIs(t, got, boom)
-		require.NotErrorIs(t, got, rules.ErrInvalidBlock,
-			"an operational failure must not be reported as a bad block")
+		require.NotErrorIs(t, got, rules.ErrInvalidBlock, "operational failure must not surface as an invalid block")
 		require.Empty(t, u.calls)
 	})
 
-	t.Run("plain invalid verdict propagates without setting a stage unwind point", func(t *testing.T) {
+	t.Run("invalid verdict without a block hash returns its cause without scheduling an unwind", func(t *testing.T) {
+		// A pending unwind would carry this rejection into the next forkchoice,
+		// which may select a valid block at the same height.
 		u := &recordingUnwinder{}
 		s := &StageState{}
-		// The caller owns the unwind for a plain invalid block: a stage unwind
-		// point here would leave a stale bad-block verdict that blocks a fresh
-		// canonical block at the same height on the next fork-choice.
-		out := execV3Outcome{verdict: plainInvalidVerdict(20, common.HexToHash("0xbad20"))}
+		out := execV3Outcome{verdict: &RejectedBlockError{Number: 5, Err: plainInvalid}}
 		got := renderExecOutcome(nil, out, ExecuteBlockCfg{}, s, u, logger)
 		require.ErrorIs(t, got, rules.ErrInvalidBlock)
+		var rejected *RejectedBlockError
+		require.NotErrorAs(t, got, &rejected)
 		require.Empty(t, u.calls)
 	})
 
-	t.Run("plain invalid verdict on the first block of the batch propagates without unwinding", func(t *testing.T) {
-		u := &recordingUnwinder{}
-		s := &StageState{}
-		out := execV3Outcome{verdict: plainInvalidVerdict(12, common.HexToHash("0xbad12"))}
-		got := renderExecOutcome(nil, out, ExecuteBlockCfg{}, s, u, logger)
-		require.ErrorIs(t, got, rules.ErrInvalidBlock)
-		require.Empty(t, u.calls)
-	})
-
-	t.Run("badBlockHalt suppresses unwind and propagates the verdict", func(t *testing.T) {
+	t.Run("badBlockHalt suppresses the wrong-root unwind and propagates the verdict", func(t *testing.T) {
 		u := &recordingUnwinder{}
 		s := &StageState{}
 		cfg := ExecuteBlockCfg{badBlockHalt: true}
-		out := execV3Outcome{verdict: wrongRootVerdict(20, common.HexToHash("0xbad20"))}
+		hash := common.HexToHash("0xbad20")
+		out := execV3Outcome{verdict: &RejectedBlockError{Number: 20, Hash: hash, Err: wrongRoot}}
 		got := renderExecOutcome(nil, out, cfg, s, u, logger)
-		require.ErrorIs(t, got, rules.ErrInvalidBlock)
-		require.ErrorIs(t, got, ErrWrongTrieRoot)
+		require.ErrorIs(t, got, wrongRoot)
+		var rejected *RejectedBlockError
+		require.ErrorAs(t, got, &rejected)
+		require.Equal(t, hash, rejected.Hash)
 		require.Empty(t, u.calls)
 	})
 
-	t.Run("nil unwinder suppresses unwind and propagates the verdict", func(t *testing.T) {
+	t.Run("nil unwinder suppresses the wrong-root unwind and propagates the verdict", func(t *testing.T) {
 		s := &StageState{}
-		out := execV3Outcome{verdict: wrongRootVerdict(20, common.HexToHash("0xbad20"))}
+		out := execV3Outcome{verdict: &RejectedBlockError{Number: 20, Hash: common.HexToHash("0xbad20"), Err: wrongRoot}}
 		got := renderExecOutcome(nil, out, ExecuteBlockCfg{}, s, nil, logger)
 		require.ErrorIs(t, got, rules.ErrInvalidBlock)
+		require.ErrorIs(t, got, ErrWrongTrieRoot)
 	})
 
 	t.Run("wrong root on non-initial cycle takes the binary-search path from the implicated block", func(t *testing.T) {
 		u := &recordingUnwinder{}
-		// implicated block (5) <= s.BlockNumber (10) makes handleIncorrectRootHashError
-		// return nil at its guard, before touching applyTx. If the routing wrongly
-		// fell through to the plain branch it would propagate the verdict error.
+		// The wrong-root handler checks the block height before reading the
+		// database, so this case needs no apply transaction.
 		s := &StageState{BlockNumber: 10}
 		s.CurrentSyncCycle.IsInitialCycle = false
-		out := execV3Outcome{verdict: wrongRootVerdict(5, common.HexToHash("0xdead"))}
+		out := execV3Outcome{verdict: &RejectedBlockError{Number: 5, Hash: common.HexToHash("0xdead"), Err: wrongRoot}}
 		got := renderExecOutcome(nil, out, ExecuteBlockCfg{}, s, u, logger)
 		require.NoError(t, got)
-		require.Empty(t, u.calls, "must not take any other unwind branch")
+		require.Empty(t, u.calls, "the stage has already reached the block with the wrong root")
 	})
 
-	t.Run("wrong root on initial cycle is fatal (no fork to recover from)", func(t *testing.T) {
+	t.Run("initial cycle reports the rejected block without scheduling an unwind", func(t *testing.T) {
 		u := &recordingUnwinder{}
 		s := &StageState{BlockNumber: 10}
 		s.CurrentSyncCycle.IsInitialCycle = true
-		// Initial sync has no competing fork: the wrong root must propagate as a
-		// fatal error, not route to handleIncorrectRootHashError (which would return
-		// nil here — implicated block (5) <= s.BlockNumber (10) — and swallow it).
-		out := execV3Outcome{verdict: wrongRootVerdict(5, common.HexToHash("0xbad5"))}
+		hash := common.HexToHash("0xdead")
+		out := execV3Outcome{verdict: &RejectedBlockError{Number: 5, Hash: hash, Err: wrongRoot}}
 		got := renderExecOutcome(nil, out, ExecuteBlockCfg{}, s, u, logger)
-		require.ErrorIs(t, got, ErrWrongTrieRoot, "initial-cycle wrong root must stay fatal")
-		require.Empty(t, u.calls, "must not schedule any unwind")
+		require.ErrorIs(t, got, ErrWrongTrieRoot)
+		var bad *RejectedBlockError
+		require.ErrorAs(t, got, &bad)
+		require.Equal(t, uint64(5), bad.Number)
+		require.Equal(t, hash, bad.Hash)
+		require.Empty(t, u.calls, "must not schedule an unwind on the initial cycle")
 	})
 
 	t.Run("wrong root on non-initial cycle schedules the binary-search unwind", func(t *testing.T) {
-		// implicated block (15) > s.BlockNumber (5) takes handleIncorrectRootHashError's
-		// scheduled-unwind branch: jump = (15-5)/2 = 5 -> UnwindTo(10). Needs a real
-		// temporal tx: one 40-byte ChangeSets3 key pins the lowest unwindable block
-		// to 4, so CanUnwindToBlockNum = 3 <= 10 and the target is not clamped.
+		// Implicated block 15 > s.BlockNumber 5 takes the scheduled-unwind branch:
+		// UnwindTo(15 - (15-5)/2). The ChangeSets3 key at block 4 keeps the target
+		// unwindable, so it is not clamped.
 		dirs := datadir.New(t.TempDir())
 		db := temporaltest.NewTestDB(t, dirs, temporaltest.WithStepSize(10_000))
 		tx, err := db.BeginTemporalRw(context.Background())
@@ -214,10 +196,14 @@ func TestRenderExecOutcome(t *testing.T) {
 		u := &recordingUnwinder{}
 		s := &StageState{BlockNumber: 5}
 		s.CurrentSyncCycle.IsInitialCycle = false
-		out := execV3Outcome{verdict: wrongRootVerdict(15, common.HexToHash("0xf00d")), applyTx: tx}
+		out := execV3Outcome{verdict: &RejectedBlockError{Number: 15, Hash: common.HexToHash("0xf00d"), Err: wrongRoot}, applyTx: tx}
 		got := renderExecOutcome(nil, out, ExecuteBlockCfg{}, s, u, logger)
 		require.NoError(t, got)
 		require.Len(t, u.calls, 1)
 		require.Equal(t, uint64(10), u.calls[0].point, "unwind target = implicated - (implicated-s.BlockNumber)/2")
+		var rejected *RejectedBlockError
+		require.ErrorAs(t, u.calls[0].reason.ErrBadBlock, &rejected)
+		require.Equal(t, out.verdict.Number, rejected.Number, "the rejected block is above the unwind target")
+		require.Equal(t, out.verdict.Hash, rejected.Hash)
 	})
 }

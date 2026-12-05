@@ -184,8 +184,8 @@ func WriteStateBoundaryFileV4(
 		return nil, fmt.Errorf("walk history keys(%s): %w", domain, walkErr)
 	}
 
-	if err := comp.Compress(); err != nil {
-		return nil, fmt.Errorf("compress %s: %w", newKVPath, err)
+	if compressErr := comp.Compress(); compressErr != nil {
+		return nil, fmt.Errorf("compress %s: %w", newKVPath, compressErr)
 	}
 	// Compress renames its temp file to newKVPath and releases the fd
 	// internally; the accessor builder can seg.NewDecompressor(newKVPath)

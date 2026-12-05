@@ -279,13 +279,12 @@ func (p *Provider) ensureCommitmentAtBlockApply(ctx context.Context, tx kv.Tempo
 	// Write the new commitment-state record (the full encoded trie
 	// state) at lastTxNum. Future ensureCommitmentAtBlock /
 	// SD.SeekCommitment uses this to restore the trie.
-	cs := commitmentdb.NewCommitmentState(result.lastTxNum, toBlock, result.encodedTrieState)
-	encoded, err := cs.Encode()
+	stateKey, encoded, err := commitmentdb.CommitmentStateRecord(result.encodedTrieState, result.lastTxNum, toBlock)
 	if err != nil {
 		return fmt.Errorf("encode commitment state: %w", err)
 	}
-	if err := mem.DomainPut(kv.CommitmentDomain, string(commitmentdb.KeyCommitmentState), encoded, result.lastTxNum, nil); err != nil {
-		return fmt.Errorf("memctx DomainPut(CommitmentDomain, KeyCommitmentState): %w", err)
+	if err := mem.DomainPut(kv.CommitmentDomain, string(stateKey), encoded, result.lastTxNum, nil); err != nil {
+		return fmt.Errorf("memctx DomainPut(CommitmentDomain, %x): %w", stateKey, err)
 	}
 	if err := mem.Flush(ctx, tx); err != nil {
 		return fmt.Errorf("memctx Flush: %w", err)

@@ -21,6 +21,8 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -270,6 +272,17 @@ func TestRangeDupSort(t *testing.T) {
 	})
 }
 
+func TestRangeDupSortDescFromPrefixWithoutSuccessor(t *testing.T) {
+	_, tx, _ := BaseCase(t)
+	for _, from := range [][]byte{{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, {}} {
+		it, err := tx.RangeDupSort("Table", []byte("key1"), from, nil, order.Desc, -1)
+		require.NoError(t, err)
+		_, vals, err := stream.ToArrayKV(it)
+		require.NoError(t, err)
+		require.Equal(t, [][]byte{[]byte("value1.3"), []byte("value1.1")}, vals, "from=%x", from)
+	}
+}
+
 // TestRangeRwTxInterleavedWrite verifies that Range iterators remain correct
 // when writes are interleaved with Next() calls on a read-write transaction.
 // Without cursor.Current()-based iteration, the stored raw MDBX nextK pointer
@@ -323,6 +336,39 @@ func TestRangeRwTxInterleavedWrite(t *testing.T) {
 	require.Equal(t, []byte{50}, v)
 
 	require.False(t, it.HasNext())
+}
+
+func TestRangeDupSortRwTxInterleavedWrite(t *testing.T) {
+	db := BaseCaseDB(t)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	u64 := func(n uint64) []byte { return binary.BigEndian.AppendUint64(nil, n) }
+	for _, n := range []uint64{10, 3000, 5000} {
+		require.NoError(t, tx.Put("Table", []byte("key"), u64(n)))
+	}
+
+	it, err := tx.RangeDupSort("Table", []byte("key"), nil, u64(10_000), order.Asc, kv.Unlim)
+	require.NoError(t, err)
+	defer it.Close()
+
+	require.True(t, it.HasNext())
+	_, v, err := it.Next()
+	require.NoError(t, err)
+	require.Equal(t, u64(10), v)
+
+	// moves the value the cursor sits on: the duplicates grow from a sub-page into a sub-tree
+	for n := uint64(11); n < 3000; n++ {
+		require.NoError(t, tx.Put("Table", []byte("key"), u64(n)))
+	}
+
+	var got []uint64
+	for it.HasNext() {
+		_, v, err := it.Next()
+		require.NoError(t, err)
+		got = append(got, binary.BigEndian.Uint64(v))
+	}
+	require.Equal(t, []uint64{3000, 5000}, got)
 }
 
 func TestLastDup(t *testing.T) {
@@ -397,8 +443,8 @@ func TestHasDelete(t *testing.T) {
 	defer c.Close()
 	require.NoError(t, c.DeleteExact([]byte("key1"), []byte("value1.1")))
 	require.NoError(t, c.DeleteExact([]byte("key1"), []byte("value1.3")))
-	require.NoError(t, c.DeleteExact([]byte("key1"), []byte("value1.1"))) //valid but already deleted
-	require.NoError(t, c.DeleteExact([]byte("key2"), []byte("value1.1"))) //valid key but wrong value
+	require.NoError(t, c.DeleteExact([]byte("key1"), []byte("value1.1"))) // valid but already deleted
+	require.NoError(t, c.DeleteExact([]byte("key2"), []byte("value1.1"))) // valid key but wrong value
 
 	res, err := tx.Has(table, []byte("key1"))
 	require.NoError(t, err)
@@ -410,7 +456,7 @@ func TestHasDelete(t *testing.T) {
 
 	res, err = tx.Has(table, []byte("key3"))
 	require.NoError(t, err)
-	require.True(t, res) //There is another key3 left
+	require.True(t, res) // There is another key3 left
 
 	res, err = tx.Has(table, []byte("k"))
 	require.NoError(t, err)
@@ -604,8 +650,8 @@ func TestNextDups(t *testing.T) {
 	defer c.Close()
 	require.NoError(t, c.DeleteExact([]byte("key1"), []byte("value1.1")))
 	require.NoError(t, c.DeleteExact([]byte("key1"), []byte("value1.3")))
-	require.NoError(t, c.DeleteExact([]byte("key3"), []byte("value3.1"))) //valid but already deleted
-	require.NoError(t, c.DeleteExact([]byte("key3"), []byte("value3.3"))) //valid key but wrong value
+	require.NoError(t, c.DeleteExact([]byte("key3"), []byte("value3.1"))) // valid but already deleted
+	require.NoError(t, c.DeleteExact([]byte("key3"), []byte("value3.3"))) // valid key but wrong value
 
 	require.NoError(t, tx.Put(table, []byte("key2"), []byte("value1.1")))
 	require.NoError(t, c.Put([]byte("key2"), []byte("value1.2")))
@@ -688,7 +734,7 @@ func TestDupDelete(t *testing.T) {
 	err = c.Delete([]byte("key1"))
 	require.NoError(t, err)
 
-	//TODO: find better way
+	// TODO: find better way
 	count, err := tx.Count("Table")
 	require.NoError(t, err)
 	assert.Zero(t, count)
@@ -884,7 +930,7 @@ func TestDB_Batch_Panic(t *testing.T) {
 	db := _db.(*mdbx.MdbxKV)
 
 	var sentinel int
-	var bork = &sentinel
+	bork := &sentinel
 	var problem any
 	var err error
 
@@ -1067,7 +1113,7 @@ func TestMdbxWithSyncBytes(t *testing.T) {
 		MapSize(8 * datasize.GB).
 		GrowthStep(16 * datasize.MB).
 		Flags(func(f uint) uint { return f&^mdbxgo.Durable | mdbxgo.SafeNoSync }).
-		SyncPeriod(2 * time.Second).
+		PollerSyncPeriod(2 * time.Second).
 		SyncBytes(20_000).
 		DirtySpace(uint64(64 * datasize.MB)).
 		// WithMetrics().
@@ -1206,4 +1252,331 @@ func TestRollbackTwiceParksTxnOnce(t *testing.T) {
 	require.NoError(t, err)
 	defer b.Rollback()
 	require.NotEqual(t, a.CHandle(), b.CHandle(), "two live read txns must never share one handle")
+}
+
+// A deferred sync leaves data unsynced after a commit, and mdbx only tests its deadline
+// while committing - so without the background goroutine, data written and then left alone
+// stays unsynced for good.
+func TestDeferredSyncSyncsAfterWritesStop(t *testing.T) {
+	open := func(o mdbx.MdbxOpts) kv.RwDB {
+		db := o.Path(t.TempDir()).WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).MustOpen()
+		t.Cleanup(db.Close)
+		return db
+	}
+	writeOne := func(db kv.RwDB) {
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return tx.Put(kv.HeaderTD, []byte("k"), make([]byte, 4096))
+		}))
+	}
+	unsynced := func(db kv.RwDB) uint {
+		info, err := db.(*mdbx.MdbxKV).Env().Info(nil)
+		require.NoError(t, err)
+		return info.UnsyncedBytes
+	}
+
+	byDefault := open(mdbx.New(dbcfg.TemporaryDB, log.Root()).PollerSyncPeriod(time.Hour))
+	writeOne(byDefault)
+	require.NotZero(t, unsynced(byDefault), "every database defers its sync unless asked otherwise")
+
+	deferred := open(mdbx.New(dbcfg.TemporaryDB, log.Root()).SafeNoSync().PollerSyncPeriod(50 * time.Millisecond))
+	writeOne(deferred) // far below the byte threshold: only the deadline can sync this
+	require.Eventually(t, func() bool { return unsynced(deferred) == 0 }, time.Second, 10*time.Millisecond,
+		"the background sync never ran")
+
+	durable := open(mdbx.New(dbcfg.TemporaryDB, log.Root()).Durable())
+	writeOne(durable)
+	require.Zero(t, unsynced(durable), "a durable database syncs within the commit")
+}
+
+// Close must join the background sync: it touches the env on every tick, and the env is gone
+// once Close returns.
+func TestDeferredSyncClosesWhileWriting(t *testing.T) {
+	val := make([]byte, 4096)
+	for range 3 {
+		db := mdbx.New(dbcfg.TemporaryDB, log.Root()).Path(t.TempDir()).
+			SafeNoSync().PollerSyncPeriod(time.Millisecond).
+			WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).MustOpen()
+		var wg sync.WaitGroup
+		stop := make(chan struct{})
+		wg.Go(func() {
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := db.Update(t.Context(), func(tx kv.RwTx) error {
+					return tx.Put(kv.HeaderTD, binary.BigEndian.AppendUint64(nil, uint64(i)), val)
+				}); err != nil {
+					return // the db is closing
+				}
+			}
+		})
+		time.Sleep(5 * time.Millisecond)
+		db.Close() // while the writer is still running
+		close(stop)
+		wg.Wait()
+	}
+}
+
+func TestDeferredSyncLeavesATipSizedCommitUnsynced(t *testing.T) {
+	db := mdbx.New(dbcfg.TemporaryDB, log.Root()).Path(t.TempDir()).SafeNoSync().PollerSyncPeriod(time.Hour).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).MustOpen()
+	t.Cleanup(db.Close)
+	val := make([]byte, 4096)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		// These puts dirty 438 MB on 16 KB pages and 657 MB on 4 KB pages, where each value takes a 2-page overflow:
+		// above 256 MB, below the bound.
+		for i := range 80_000 {
+			if err := tx.Put(kv.HeaderTD, binary.BigEndian.AppendUint64(nil, uint64(i)), val); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	info, err := db.(*mdbx.MdbxKV).Env().Info(nil)
+	require.NoError(t, err)
+	require.NotZero(t, info.UnsyncedBytes, "a tip-sized commit synced inside the commit")
+}
+
+func TestDeferredSyncBoundsAWriterThatNeverReleasesTheLock(t *testing.T) {
+	period := time.Second
+	db := mdbx.New(dbcfg.TemporaryDB, log.Root()).Path(t.TempDir()).SafeNoSync().PollerSyncPeriod(time.Hour).SyncInCommitIfUnsyncedFor(period).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).MustOpen()
+	t.Cleanup(db.Close)
+	env := db.(*mdbx.MdbxKV).Env()
+	val := make([]byte, 4096)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.HeaderTD, []byte("first"), val)
+	}))
+	before, err := env.Info(nil)
+	require.NoError(t, err)
+	require.NotZero(t, before.UnsyncedBytes, "the first commit already synced")
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := tx.Put(kv.HeaderTD, []byte("second"), val); err != nil {
+			return err
+		}
+		time.Sleep(2 * period)
+		return nil
+	}))
+	after, err := env.Info(nil)
+	require.NoError(t, err)
+	require.Greater(t, after.PageOps.Fsync, before.PageOps.Fsync,
+		"no sync ran inside the commit of a writer that held the lock past the deadline")
+}
+
+func TestDeferredSyncLeavesTheDeadlineToThePoller(t *testing.T) {
+	db := mdbx.New(dbcfg.TemporaryDB, log.Root()).Path(t.TempDir()).SafeNoSync().PollerSyncPeriod(50 * time.Millisecond).MustOpen()
+	t.Cleanup(db.Close)
+	period, err := db.(*mdbx.MdbxKV).Env().GetSyncPeriod()
+	require.NoError(t, err)
+	require.InDelta(t, float64(mdbx.DefaultSyncInCommitIfUnsyncedFor), float64(period), float64(time.Millisecond),
+		"mdbx syncs inside a commit that lands past its own period, so it must outlast the poller's interval")
+
+	long := mdbx.New(dbcfg.TemporaryDB, log.Root()).Path(t.TempDir()).SafeNoSync().SyncInCommitIfUnsyncedFor(100 * time.Hour).MustOpen()
+	t.Cleanup(long.Close)
+	period, err = long.(*mdbx.MdbxKV).Env().GetSyncPeriod()
+	require.NoError(t, err)
+	require.InDelta(t, float64(18*time.Hour), float64(period), float64(time.Second),
+		"a backstop past mdbx's 16.16 range wraps to a shorter deadline")
+}
+
+// The sync mode is settled once every option is in, so a mode set after SafeNoSync still wins
+// - mdbx rejects the thresholds outright on a read-only database.
+func TestSafeNoSyncYieldsToReadonlyWhateverTheOrder(t *testing.T) {
+	path := t.TempDir()
+	db := mdbx.New(dbcfg.TemporaryDB, log.Root()).Path(path).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).MustOpen()
+	db.Close()
+
+	ro := mdbx.New(dbcfg.TemporaryDB, log.Root()).Path(path).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).
+		SafeNoSync().Readonly(true).Accede(true).MustOpen()
+	t.Cleanup(ro.Close)
+}
+
+// An in-memory database asks for no sync at all, and MDBX_UTTERLY_NOSYNC carries the
+// SafeNoSync bit - stripping that bit would leave a mode that fsyncs on every commit.
+func TestInMemKeepsUtterlyNoSync(t *testing.T) {
+	db := mdbx.New(dbcfg.TemporaryDB, log.Root()).InMem(t.TempDir()).MustOpen()
+	t.Cleanup(db.Close)
+	flags, err := db.(*mdbx.MdbxKV).Env().Flags()
+	require.NoError(t, err)
+	require.Equal(t, uint(mdbxgo.UtterlyNoSync), flags&mdbxgo.UtterlyNoSync,
+		"utterly-nosync lost a bit, and without all of them mdbx syncs on commit")
+}
+
+func TestRangeDupSortSeekValue(t *testing.T) {
+	db := BaseCaseDB(t)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	u64 := func(n uint64) []byte { return binary.BigEndian.AppendUint64(nil, n) }
+	for n := uint64(0); n < 1000; n += 2 { // even values 0..998
+		require.NoError(t, tx.Put("Table", []byte("key2"), u64(n)))
+	}
+	require.NoError(t, tx.Put("Table", []byte("key1"), u64(5)))
+	require.NoError(t, tx.Put("Table", []byte("key3"), u64(5)))
+
+	type seeker interface{ SeekValue(v []byte) error }
+	collect := func(it stream.KV) (out []uint64) {
+		for it.HasNext() {
+			_, v, err := it.Next()
+			require.NoError(t, err)
+			out = append(out, binary.BigEndian.Uint64(v))
+		}
+		return out
+	}
+	tests := []struct {
+		name     string
+		from, to []byte
+		asc      order.By
+		seeks    []uint64
+		want     []uint64
+	}{
+		{"asc", nil, nil, order.Asc, []uint64{500}, []uint64{500, 502}},
+		{"asc odd target", nil, nil, order.Asc, []uint64{501}, []uint64{502, 504}},
+		{"asc backwards is a no-op", u64(600), nil, order.Asc, []uint64{100}, []uint64{600, 602}},
+		{"asc past the end", nil, nil, order.Asc, []uint64{5000}, nil},
+		{"asc past the to bound", nil, u64(700), order.Asc, []uint64{701}, nil},
+		{"desc", nil, nil, order.Desc, []uint64{500}, []uint64{500, 498}},
+		{"desc odd target", nil, nil, order.Desc, []uint64{501}, []uint64{500, 498}},
+		{"desc above every value", u64(998), nil, order.Desc, []uint64{5000}, []uint64{998, 996}},
+		{"desc below every value", nil, nil, order.Desc, []uint64{0}, []uint64{0}},
+		{"two seeks", nil, nil, order.Asc, []uint64{100, 301}, []uint64{302, 304}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			it, err := tx.RangeDupSort("Table", []byte("key2"), tt.from, tt.to, tt.asc, -1)
+			require.NoError(t, err)
+			defer it.Close()
+			for _, v := range tt.seeks {
+				require.NoError(t, it.(seeker).SeekValue(u64(v)))
+			}
+			got := collect(it)
+			if len(got) > 2 {
+				got = got[:2]
+			}
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestRangeDupSortSeekDoesNotAllocate(t *testing.T) {
+	db := BaseCaseDB(t)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	for n := range uint64(10_000) {
+		require.NoError(t, tx.Put("Table", []byte("key"), binary.BigEndian.AppendUint64(nil, n)))
+	}
+	kvIt, err := tx.RangeDupSort("Table", []byte("key"), nil, nil, order.Asc, -1)
+	require.NoError(t, err)
+	it := stream.TransformKV2U64Seekable(kvIt, func(_, v []byte) (uint64, error) {
+		return binary.BigEndian.Uint64(v), nil
+	}, binary.BigEndian.AppendUint64)
+	defer it.Close()
+	target := uint64(0)
+	allocs := testing.AllocsPerRun(100, func() {
+		target += 50
+		require.NoError(t, it.Seek(target))
+	})
+	require.Zero(t, allocs)
+}
+
+func TestRangeDupSortSeekRespectsLimit(t *testing.T) {
+	db := BaseCaseDB(t)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	for n := range uint64(12) {
+		require.NoError(t, tx.Put("Table", []byte("key"), binary.BigEndian.AppendUint64(nil, n)))
+	}
+	kvIt, err := tx.RangeDupSort("Table", []byte("key"), nil, nil, order.Asc, 3) // [0,1,2]
+	require.NoError(t, err)
+	limited := stream.TransformKV2U64Seekable(kvIt, func(_, v []byte) (uint64, error) {
+		return binary.BigEndian.Uint64(v), nil
+	}, binary.BigEndian.AppendUint64)
+	got, err := stream.ToArrayU64(stream.Intersect[uint64](limited, stream.Array([]uint64{10}), order.Asc, kv.Unlim))
+	require.NoError(t, err)
+	require.Empty(t, got)
+}
+
+func TestCursorUnknownTable(t *testing.T) {
+	db := BaseCaseDB(t)
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	_, err = tx.Cursor("NoSuchTable")
+	require.Error(t, err)
+}
+
+func TestClearTableUnknownNameKeepsGC(t *testing.T) {
+	db := BaseCaseDB(t)
+	ctx := t.Context()
+	val := make([]byte, 1024)
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+		for i := range uint64(1000) {
+			if err := tx.Put(kv.Sequence, binary.BigEndian.AppendUint64(nil, i), val); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error { return tx.ClearTable(kv.Sequence) }))
+
+	tx, err := db.BeginRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	gcBefore, err := tx.(*mdbx.MdbxTx).BucketStat("gc")
+	require.NoError(t, err)
+	require.NotZero(t, gcBefore.Entries)
+
+	require.ErrorContains(t, tx.ClearTable("NoSuchTable"), "table NoSuchTable not found")
+
+	gcAfter, err := tx.(*mdbx.MdbxTx).BucketStat("gc")
+	require.NoError(t, err)
+	require.Equal(t, gcBefore.Entries, gcAfter.Entries)
+}
+
+func TestSpaceDirtyWriteTxMatchesReaderScan(t *testing.T) {
+	db := BaseCaseDB(t)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	for i := range 1000 {
+		require.NoError(t, tx.Put("Table", fmt.Appendf(nil, "key%04d", i), fmt.Appendf(nil, "value%04d", i)))
+	}
+
+	dirty, _, err := tx.(*mdbx.MdbxTx).SpaceDirty()
+	require.NoError(t, err)
+	scanned, err := mdbx.ScannedSpaceDirty(tx.(*mdbx.MdbxTx))
+	require.NoError(t, err)
+	require.Positive(t, dirty)
+	require.Equal(t, scanned, dirty)
+}
+
+func TestCommitCollectsMetricsOnlyForWrites(t *testing.T) {
+	db := mdbx.New(dbcfg.TemporaryDB, log.New()).InMem(t.TempDir()).WithMetrics().MustOpen()
+	t.Cleanup(db.Close)
+	label := string(dbcfg.TemporaryDB)
+	size := kv.MDBXGauges.DbSize.WithLabelValues(label)
+	limit := kv.MDBXGauges.TxLimit.WithLabelValues(label)
+	size.SetUint64(0)
+	limit.SetUint64(0)
+
+	ro, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer ro.Rollback()
+	require.NoError(t, ro.(*mdbx.MdbxTx).Commit())
+	require.Zero(t, size.GetValueUint64())
+	require.Zero(t, limit.GetValueUint64())
+
+	rw, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer rw.Rollback()
+	require.NoError(t, rw.Commit())
+	require.Positive(t, size.GetValueUint64())
+	require.Positive(t, limit.GetValueUint64())
 }

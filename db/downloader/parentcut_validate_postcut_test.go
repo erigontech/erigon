@@ -17,7 +17,6 @@
 package downloader
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -233,6 +232,6 @@ func TestValidateForkManifestPostCutOnly_ErrorIsUnwrappable(t *testing.T) {
 		}),
 	}
 	err := ValidateForkManifestPostCutOnly(m, 20_000_000, nil)
-	require.True(t, errors.Is(err, ErrForkManifestContainsForbiddenEntry),
+	require.ErrorIs(t, err, ErrForkManifestContainsForbiddenEntry,
 		"sentinel must be unwrappable from the returned error")
 }

@@ -65,7 +65,7 @@ var websocketTrackers = []string{
 // Trackers - break down by priority tier
 var Trackers = [][]string{
 	udpOrHttpTrackers,
-	//websocketTrackers // TODO: Ws protocol producing too many errors and flooding logs. But it's also very fast and reactive.
+	// websocketTrackers // TODO: Ws protocol producing too many errors and flooding logs. But it's also very fast and reactive.
 }
 
 func seedableSegmentFiles(dir string, chainName string, skipSeedableCheck bool) ([]string, error) {
@@ -84,8 +84,8 @@ func seedableSegmentFiles(dir string, chainName string, skipSeedableCheck bool) 
 	for _, fPath := range files {
 		_, name := filepath.Split(fPath)
 		// A bit hacky but whatever... basically caplin is incompatible with enums.
-		if strings.HasSuffix(filepath.ToSlash(fPath), path.Join("caplin", name)) {
-			res = append(res, path.Join("caplin", name))
+		if strings.HasSuffix(filepath.ToSlash(fPath), path.Join(datadir.SnapCaplinDir, name)) {
+			res = append(res, path.Join(datadir.SnapCaplinDir, name))
 			continue
 		}
 		if strings.HasPrefix(name, "salt") && strings.HasSuffix(name, "txt") {
@@ -262,7 +262,10 @@ Loop:
 	return int(createdAmount.Load()), nil
 }
 
-func CreateMetaInfo(info *metainfo.Info, mi *metainfo.MetaInfo) (*metainfo.MetaInfo, error) {
+// CreateMetaInfo renders a torrent for info. announce is the tracker list to
+// stamp on it, and is outside the info dict, so changing it never renames a
+// torrent.
+func CreateMetaInfo(info *metainfo.Info, mi *metainfo.MetaInfo, announce [][]string) (*metainfo.MetaInfo, error) {
 	if mi == nil {
 		infoBytes, err := bencode.Marshal(info)
 		if err != nil {
@@ -273,10 +276,10 @@ func CreateMetaInfo(info *metainfo.Info, mi *metainfo.MetaInfo) (*metainfo.MetaI
 			// TODO: Differentiate direct web source vs generated locally.
 			CreatedBy:    "erigon",
 			InfoBytes:    infoBytes,
-			AnnounceList: Trackers,
+			AnnounceList: announce,
 		}
 	} else {
-		mi.AnnounceList = Trackers
+		mi.AnnounceList = announce
 	}
 	return mi, nil
 }
@@ -402,6 +405,16 @@ func VerifyFileFailFast(ctx context.Context, t *torrent.Torrent, root string, co
 		return err
 	}
 	defer f.Close()
+
+	stat, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if stat.Size() != info.TotalLength() {
+		err := fmt.Errorf("size mismatch, file: %s, got %d, torrent expects %d", t.Name(), stat.Size(), info.TotalLength())
+		log.Warn("[verify.failfast] ", "err", err)
+		return err
+	}
 
 	hasher := sha1.New()
 	for i := 0; i < info.NumPieces(); i++ {

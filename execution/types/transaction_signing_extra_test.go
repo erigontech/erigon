@@ -93,7 +93,7 @@ func TestSignTx_RecoverSender_DynamicFee(t *testing.T) {
 
 	to := common.HexToAddress("0x0000000000000000000000000000000000000002")
 	tx := NewEIP1559Transaction(*uint256.NewInt(1), 0, to, uint256.NewInt(1), 21_000,
-		uint256.NewInt(1), uint256.NewInt(1), uint256.NewInt(2), nil)
+		uint256.NewInt(1), uint256.NewInt(2), nil)
 	signed, err := SignTx(tx, *signer, key)
 	require.NoError(t, err)
 

@@ -54,7 +54,7 @@ type StorageMode int
 const (
 	DefaultStorageMode StorageMode = iota
 	KeyStorageMode
-	PrefixValStorageMode //TODO: change name
+	PrefixValStorageMode // TODO: change name
 	StepValueStorageMode
 	StepKeyStorageMode
 	ValueOffset8StorageMode // txNum at val[8:16], used by TxLookup
@@ -195,7 +195,6 @@ func TableScanningPrune(
 	logEvery *time.Ticker,
 	logger log.Logger,
 	keysCursor kv.RwCursorDupSort, valDelCursor kv.PseudoDupSortRwCursor,
-	asserts bool,
 	prevStat *Stat,
 	mode StorageMode,
 ) (stat *Stat, err error) {
@@ -222,7 +221,7 @@ func TableScanningPrune(
 		}
 	}
 
-	var keyCursorPosition = &StartPos{}
+	keyCursorPosition := &StartPos{}
 	if keysCursor != nil {
 		if prevStat.KeyProgress == InProgress {
 			keyCursorPosition.StartKey, keyCursorPosition.StartVal, err = keysCursor.Seek(prevStat.LastPrunedKey) //nolint:govet
@@ -265,6 +264,11 @@ func TableScanningPrune(
 	stat.KeyProgress = Done
 	stat.LastPrunedKey = nil
 
+	if valDelCursor == nil { // the caller prunes values and owns their progress
+		stat.ValueProgress, stat.LastPrunedValue = prevStat.ValueProgress, prevStat.LastPrunedValue
+		return stat, nil
+	}
+
 	// Invariant: if some `txNum=N` pruned - it's pruned Fully
 	// Means: can use DeleteCurrentDuplicates all values of given `txNum`
 	txNumGetter := func(key, val []byte) uint64 { // key == valCursor key, val – usually txnum
@@ -286,16 +290,7 @@ func TableScanningPrune(
 		}
 	}
 
-	// A step-keyed entry does not stand for one txNum: it stands for every
-	// write that landed in its step, so the last txNum it covers is the step's
-	// last. Pruning it needs files past that, not past the step's start.
-	var entryEnd uint64
-	switch mode {
-	case StepValueStorageMode, StepKeyStorageMode:
-		entryEnd = stepSize - 1
-	}
-
-	lastVal, err := tableScanningPrune(ctx, stat, filenameBase, txFrom, txTo, txNumGetter, entryEnd, valDelCursor, keysCursor, asserts, throttling, logEvery, logger, prevStat.ValueProgress, prevStat.LastPrunedValue)
+	lastVal, err := tableScanningPrune(ctx, stat, filenameBase, txFrom, txTo, txNumGetter, valDelCursor, keysCursor, throttling, logEvery, logger, prevStat.ValueProgress, prevStat.LastPrunedValue)
 	if err != nil {
 		return nil, err
 	}
@@ -317,10 +312,8 @@ func tableScanningPrune(
 	filenameBase string,
 	txFrom, txTo uint64,
 	txNumGetter func(key, val []byte) uint64,
-	entryEnd uint64, // added to an entry's txNum to reach the last txNum it stands for
 	valDelCursor kv.PseudoDupSortRwCursor,
 	keysCursor kv.RwCursorDupSort,
-	asserts bool,
 	throttling *time.Duration,
 	logEvery *time.Ticker,
 	logger log.Logger,
@@ -340,6 +333,7 @@ func tableScanningPrune(
 		return nil, fmt.Errorf("cursor position %s: %w", filenameBase, err)
 	}
 	var polls int
+	var walkKey []byte
 	for ; val != nil; val, txNumBytes, err = valDelCursor.NextNoDup() {
 		if err != nil {
 			return nil, fmt.Errorf("iterate over %s index keys: %w", filenameBase, err)
@@ -376,7 +370,7 @@ func tableScanningPrune(
 
 		// All dups in prune range [txFrom, txTo): safe bulk delete.
 		// Stats reflect what is actually deleted: the full [minTxNum, maxTxNum] span.
-		if minTxNum >= txFrom && maxTxNum+entryEnd < txTo {
+		if minTxNum >= txFrom && maxTxNum < txTo {
 			if throttling != nil {
 				time.Sleep(*throttling)
 			}
@@ -404,6 +398,7 @@ func tableScanningPrune(
 		//   - firstIsOldest (PrefixVal): once we cross txTo, all remaining are newer.
 		//   - !firstIsOldest (StepValue): once we cross under txFrom, all are older.
 		{
+			walkKey = append(walkKey[:0], val...)
 			_, err = valDelCursor.FirstDup()
 			if err != nil {
 				return nil, fmt.Errorf("FirstDup iterate over %s index keys: %w", filenameBase, err)
@@ -412,16 +407,16 @@ func tableScanningPrune(
 				if err != nil {
 					return nil, fmt.Errorf("iterate over %s index keys: %w", filenameBase, err)
 				}
-				txNumDup := txNumGetter(val, txNumBytes)
+				txNumDup := txNumGetter(walkKey, txNumBytes)
 				if firstIsOldest {
 					if txNumDup < txFrom {
 						continue
 					}
-					if txNumDup+entryEnd >= txTo {
+					if txNumDup >= txTo {
 						break
 					}
 				} else {
-					if txNumDup+entryEnd >= txTo {
+					if txNumDup >= txTo {
 						continue
 					}
 					if txNumDup < txFrom {
@@ -441,9 +436,9 @@ func tableScanningPrune(
 				time.Sleep(*throttling)
 			}
 			if ctx.Err() != nil {
-				stat.LastPrunedValue = bytes.Clone(val)
+				stat.LastPrunedValue = bytes.Clone(walkKey)
 				stat.ValueProgress = InProgress
-				return bytes.Clone(val), nil
+				return bytes.Clone(walkKey), nil
 			}
 		}
 	nextKey:

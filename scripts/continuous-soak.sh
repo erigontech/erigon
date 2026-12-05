@@ -259,7 +259,7 @@ run_leg_p() {
   mkdir -p "$out"
   echo "[continuous-soak] cycle $cycle leg P → $out"
   local rc=0
-  env -u PUBLISHER_ENR -u PUBLISHER_TRUST_ROOT \
+  env -u PUBLISHER_ENR \
     ITER="$ITER" RANDOMIZE_DEPTHS="$RANDOMIZE_DEPTHS" \
     LAUNCH_CMD=scripts/erigon-launch-hoodi-soak.sh \
     DATADIR=/erigon/tmp/erigon-hoodi-soak.continuous \
@@ -306,7 +306,6 @@ run_leg_m() {
 
   eval "$(scripts/publisher-info.sh master)"
   echo "[continuous-soak] master ENR=$ENR" >"$out/publisher-info.txt"
-  echo "[continuous-soak] master TRUST_ROOT=$TRUST_ROOT" >>"$out/publisher-info.txt"
 
   # Archive publisher (optional): serves deep-history .v/.ef so mode-B
   # unwinds past the master's retention can pull the needed files via
@@ -316,15 +315,14 @@ run_leg_m() {
   if archive_info=$(scripts/publisher-info.sh archive 2>/dev/null); then
     eval "$archive_info"
     echo "[continuous-soak] archive ENR=$ARCHIVE_ENR" >>"$out/publisher-info.txt"
-    echo "[continuous-soak] archive TRUST_ROOT=$ARCHIVE_TRUST_ROOT" >>"$out/publisher-info.txt"
-    ARCHIVE_ENV="ARCHIVE_ENR=$ARCHIVE_ENR ARCHIVE_TRUST_ROOT=$ARCHIVE_TRUST_ROOT"
+    ARCHIVE_ENV="ARCHIVE_ENR=$ARCHIVE_ENR"
   else
     echo "[continuous-soak] archive publisher not running; leg-M with master only" >>"$out/publisher-info.txt"
   fi
 
   local rc=0
-  env PUBLISHER_ENR="$ENR" PUBLISHER_TRUST_ROOT="$TRUST_ROOT" \
-    ${ARCHIVE_ENV:+ARCHIVE_ENR="$ARCHIVE_ENR" ARCHIVE_TRUST_ROOT="$ARCHIVE_TRUST_ROOT"} \
+  env PUBLISHER_ENR="$ENR" \
+    ${ARCHIVE_ENV:+ARCHIVE_ENR="$ARCHIVE_ENR"} \
     ITER="$ITER" RANDOMIZE_DEPTHS="$RANDOMIZE_DEPTHS" \
     LAUNCH_CMD=scripts/erigon-launch-hoodi-soak.sh \
     DATADIR=/erigon/tmp/erigon-hoodi-soak.continuous \

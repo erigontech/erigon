@@ -32,15 +32,14 @@ import (
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datastruct/btindex"
-	"github.com/erigontech/erigon/db/datastruct/existence"
+	"github.com/erigontech/erigon/db/datastruct/posidx"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/mvcc"
-	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/recsplit/multiencseq"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
-	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
+	"github.com/erigontech/erigon/execution/commitment"
 )
 
 func (d *Domain) dirtyFilesEndTxNumMinimax() uint64 {
@@ -90,6 +89,7 @@ func (d *Domain) hasV4ItemPast(threshold uint64) bool {
 func (ii *InvertedIndex) dirtyFilesEndTxNumMinimax() uint64 {
 	return ii.dirtyFiles.EndTxNumMax()
 }
+
 func (h *History) dirtyFilesEndTxNumMinimax() uint64 {
 	if h.SnapshotsDisabled {
 		return math.MaxUint64
@@ -127,6 +127,7 @@ func (r DomainRanges) any() bool { return r.values.needMerge || r.history.any() 
 func (ht *HistoryRoTx) FirstStepNotInFiles() kv.Step {
 	return kv.Step(ht.files.EndTxNum() / ht.stepSize)
 }
+
 func (iit *InvertedIndexRoTx) FirstStepNotInFiles() kv.Step {
 	return kv.Step(iit.files.EndTxNum() / iit.stepSize)
 }
@@ -320,6 +321,9 @@ func filesCoverBackwardTo(files visibleFiles, i int, start, stepSize uint64) boo
 // as soon as it is found. Files are sorted by endTxNum ascending, so the first
 // file with endTxNum > start is the only straddler candidate.
 func clipMergeStartToFileBoundary(files visibleFiles, start uint64) uint64 {
+	if len(files) > 0 && start < files[0].startTxNum { // files below were retired
+		return files[0].startTxNum
+	}
 	for _, f := range files {
 		if f.endTxNum <= start {
 			continue
@@ -427,6 +431,7 @@ func (r HistoryRanges) String(aggStep uint64) string {
 	}
 	return str.String()
 }
+
 func (r HistoryRanges) any() bool {
 	return r.history.needMerge || r.index.needMerge
 }
@@ -488,7 +493,7 @@ func (ht *HistoryRoTx) staticFilesInRange(r HistoryRanges) (indexFiles, historyF
 	}
 
 	if r.history.needMerge {
-		prevEnd, haveSelected := uint64(0), false
+		prevEnd := r.history.from
 		for _, item := range ht.files {
 			if item.startTxNum < r.history.from {
 				continue
@@ -496,10 +501,10 @@ func (ht *HistoryRoTx) staticFilesInRange(r HistoryRanges) (indexFiles, historyF
 			if item.endTxNum > r.history.to {
 				break
 			}
-			if haveSelected && item.startTxNum != prevEnd {
+			if item.startTxNum != prevEnd {
 				return nil, nil, fmt.Errorf("History.staticFilesInRange: gap in source files for merge range [%d,%d): file ending at %d is followed by %s starting at %d", r.history.from, r.history.to, prevEnd, ht.h.FilenameBase, item.startTxNum)
 			}
-			prevEnd, haveSelected = item.endTxNum, true
+			prevEnd = item.endTxNum
 
 			historyFiles = append(historyFiles, item.src)
 
@@ -517,6 +522,10 @@ func (ht *HistoryRoTx) staticFilesInRange(r HistoryRanges) (indexFiles, historyF
 
 			walkErr := fmt.Errorf("History.staticFilesInRange: required file not found: %s-%s.%d-%d.efi", ht.h.InvertedIndex.FileVersion.AccessorEFI.String(), ht.h.FilenameBase, item.startTxNum/ht.stepSize, item.endTxNum/ht.stepSize)
 			return nil, nil, walkErr
+		}
+
+		if prevEnd != r.history.to {
+			return nil, nil, fmt.Errorf("History.staticFilesInRange: %s source files end at %d before merge range [%d,%d)", ht.h.FilenameBase, prevEnd, r.history.from, r.history.to)
 		}
 
 		for _, f := range historyFiles {
@@ -548,9 +557,9 @@ type valueTransformer func(val []byte, startTxNum, endTxNum uint64) ([]byte, err
 
 const DomainMinStepsToCompress = 16
 
-func (dt *DomainRoTx) mergeFiles(ctx context.Context, domainFiles, indexFiles, historyFiles []*FilesItem, r DomainRanges, vt valueTransformer, seqReadahead bool, ps *background.ProgressSet) (valuesIn, indexIn, historyIn *FilesItem, err error) {
+func (dt *DomainRoTx) mergeFiles(ctx context.Context, domainFiles, indexFiles, historyFiles []*FilesItem, r DomainRanges, vt valueTransformer, seqReadahead bool, ps *background.ProgressSet) (_, _, _ *FilesItem, err error) {
 	if !r.any() {
-		return
+		return nil, nil, nil, nil
 	}
 	defer func() {
 		// Merge is background operation. It must not crush application.
@@ -561,21 +570,11 @@ func (dt *DomainRoTx) mergeFiles(ctx context.Context, domainFiles, indexFiles, h
 	}()
 
 	closeFiles := true
-	var kvWriter *seg.Writer
+	var valuesIn, indexIn, historyIn *FilesItem
 	defer func() {
 		if closeFiles {
-			if kvWriter != nil {
-				kvWriter.Close()
-			}
-			if indexIn != nil {
-				indexIn.closeFilesAndRemove()
-			}
-			if historyIn != nil {
-				historyIn.closeFilesAndRemove()
-			}
-			if valuesIn != nil {
-				valuesIn.closeFilesAndRemove()
-			}
+			historyIn.closeFilesAndRemove()
+			indexIn.closeFilesAndRemove()
 		}
 	}()
 	if indexIn, historyIn, err = dt.ht.mergeFiles(ctx, indexFiles, historyFiles, r.history, ps); err != nil {
@@ -584,11 +583,21 @@ func (dt *DomainRoTx) mergeFiles(ctx context.Context, domainFiles, indexFiles, h
 
 	if !r.values.needMerge {
 		closeFiles = false
-		return
+		return valuesIn, indexIn, historyIn, nil
 	}
 
 	fromStep, toStep := kv.Step(r.values.from/r.aggStep), kv.Step(r.values.to/r.aggStep)
 	kvFilePath := dt.d.kvNewFilePath(fromStep, toStep)
+	var kvWriter *seg.Writer
+	defer func() {
+		if closeFiles {
+			if kvWriter != nil {
+				kvWriter.Close()
+			}
+			// Completed commitment files may still reference this output.
+			valuesIn.closeFiles()
+		}
+	}()
 
 	kvFile, err := seg.NewCompressor(ctx, "merge domain "+dt.d.FilenameBase, kvFilePath, dt.d.dirs.Tmp, dt.d.CompressCfg, log.LvlTrace, dt.d.logger)
 	if err != nil {
@@ -672,7 +681,7 @@ func (dt *DomainRoTx) mergeFiles(ctx context.Context, domainFiles, indexFiles, h
 		}
 		if keyBuf != nil {
 			if vt != nil {
-				if !bytes.Equal(keyBuf, commitmentdb.KeyCommitmentState) { // no replacement for state key
+				if !commitment.IsCommitmentStateKey(keyBuf) { // no replacement for state key
 					valBufRet, err := vt(valBuf, keyFileStartTxNum, keyFileEndTxNum)
 					if err != nil {
 						return nil, nil, nil, fmt.Errorf("merge: valTransform failed: %w", err)
@@ -694,7 +703,7 @@ func (dt *DomainRoTx) mergeFiles(ctx context.Context, domainFiles, indexFiles, h
 	}
 	if keyBuf != nil {
 		if vt != nil {
-			if !bytes.Equal(keyBuf, commitmentdb.KeyCommitmentState) { // no replacement for state key
+			if !commitment.IsCommitmentStateKey(keyBuf) { // no replacement for state key
 				valBufRet, err := vt(valBuf, keyFileStartTxNum, keyFileEndTxNum)
 				if err != nil {
 					return nil, nil, nil, fmt.Errorf("merge: valTransform failed: %w", err)
@@ -733,7 +742,28 @@ func (dt *DomainRoTx) mergeFiles(ctx context.Context, domainFiles, indexFiles, h
 	}
 
 	if dt.d.Accessors.Has(statecfg.AccessorBTree) {
-		valuesIn.bindex, err = btindex.OpenBtreeIndexWithDecompressor(accessorPaths.bt, dt.dataReader(valuesIn.decompressor))
+		btPath := dt.d.kvBtAccessorNewFilePath(fromStep, toStep)
+		kveiPath := dt.d.kvExistenceIdxNewFilePath(fromStep, toStep)
+		budget := dt.d.btBudget
+		var inputs []*btindex.BtIndex
+		if budget != nil {
+			// The merged index replaces the inputs; their bytes leave the budget when they close.
+			for _, item := range domainFiles {
+				inputs = append(inputs, item.bindex)
+			}
+			budget.setRetiring(inputs, true)
+			defer func() {
+				if err != nil {
+					budget.setRetiring(inputs, false)
+				}
+			}()
+		}
+		valuesIn.bindex, err = dt.d.buildBtIndex(btPath, kveiPath, dt.dataReader(valuesIn.decompressor), *dt.salt, ps)
+		if err == nil && budget != nil {
+			// Closing a merged index that was never integrated (another domain's merge failed) gives its inputs
+			// back; after integration the inputs close first and this does nothing.
+			valuesIn.bindex.OnClose(func() { budget.setRetiring(inputs, false) })
+		}
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("merge %s btindex [%d-%d]: %w", dt.d.FilenameBase, r.values.from, r.values.to, err)
 		}
@@ -751,7 +781,7 @@ func (dt *DomainRoTx) mergeFiles(ctx context.Context, domainFiles, indexFiles, h
 			return nil, nil, nil, fmt.Errorf("merge %s FileExist err [%d-%d]: %w", dt.d.FilenameBase, r.values.from, r.values.to, err)
 		}
 		if exists {
-			valuesIn.existence, err = existence.OpenFilter(bloomIndexPath, false)
+			valuesIn.existence, err = dt.d.openExistenceFilter(bloomIndexPath)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("merge %s existence [%d-%d]: %w", dt.d.FilenameBase, r.values.from, r.values.to, err)
 			}
@@ -759,7 +789,7 @@ func (dt *DomainRoTx) mergeFiles(ctx context.Context, domainFiles, indexFiles, h
 	}
 
 	closeFiles = false
-	return
+	return valuesIn, indexIn, historyIn, nil
 }
 
 func (iit *InvertedIndexRoTx) mergeFiles(ctx context.Context, files []*FilesItem, startTxNum, endTxNum uint64, ps *background.ProgressSet) (*FilesItem, error) {
@@ -771,7 +801,7 @@ func (iit *InvertedIndexRoTx) mergeFiles(ctx context.Context, files []*FilesItem
 	var comp *seg.Compressor
 	var decomp *seg.Decompressor
 	var err error
-	var closeItem = true
+	closeItem := true
 	defer func() {
 		if closeItem {
 			if comp != nil {
@@ -917,15 +947,40 @@ func (iit *InvertedIndexRoTx) mergeFiles(ctx context.Context, files []*FilesItem
 	return outItem, nil
 }
 
-func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles []*FilesItem, r HistoryRanges, ps *background.ProgressSet) (indexIn, historyIn *FilesItem, err error) {
+func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles []*FilesItem, r HistoryRanges, ps *background.ProgressSet) (*FilesItem, *FilesItem, error) {
 	if !r.any() {
 		return nil, nil, nil
 	}
-	var closeIndex = true
+	var indexIn, historyIn *FilesItem
+	var comp *seg.Compressor
+	var datPath, idxPath string
+	if r.history.needMerge {
+		fromStep, toStep := kv.Step(r.history.from/ht.stepSize), kv.Step(r.history.to/ht.stepSize)
+		datPath = ht.h.vNewFilePath(fromStep, toStep)
+		idxPath = ht.h.vAccessorNewFilePath(fromStep, toStep)
+		historyIn = newFilesItem(r.history.from, r.history.to)
+	}
+	var err error
+	closeFiles := true
 	defer func() {
-		if closeIndex {
-			if indexIn != nil {
-				indexIn.closeFilesAndRemove()
+		if !closeFiles || !r.history.needMerge {
+			return
+		}
+		if comp != nil {
+			comp.Close()
+		}
+		historyIn.closeFiles()
+		indexIn.closeFiles()
+		paths := []string{idxPath, datPath}
+		if r.index.needMerge {
+			fromStep, toStep := kv.Step(r.index.from/ht.stepSize), kv.Step(r.index.to/ht.stepSize)
+			paths = append(paths, ht.h.InvertedIndex.efAccessorNewFilePath(fromStep, toStep), ht.h.InvertedIndex.efNewFilePath(fromStep, toStep))
+		}
+		for _, path := range paths {
+			for _, file := range []string{path, path + ".torrent"} {
+				if err := dir.RemoveFile(file); err != nil {
+					ht.h.logger.Trace("remove after failed merge", "err", err, "file", file)
+				}
 			}
 		}
 	}()
@@ -936,33 +991,6 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 		}
 	}
 	if r.history.needMerge {
-		var comp *seg.Compressor
-		var decomp *seg.Decompressor
-		var rs *recsplit.RecSplit
-		var index *recsplit.Index
-		var closeItem = true
-		defer func() {
-			if closeItem {
-				if comp != nil {
-					comp.Close()
-				}
-				if decomp != nil {
-					decomp.Close()
-				}
-				if rs != nil {
-					rs.Close()
-				}
-				if index != nil {
-					index.Close()
-				}
-				if historyIn != nil {
-					historyIn.closeFilesAndRemove()
-				}
-			}
-		}()
-		fromStep, toStep := kv.Step(r.history.from/ht.stepSize), kv.Step(r.history.to/ht.stepSize)
-		datPath := ht.h.vNewFilePath(fromStep, toStep)
-		idxPath := ht.h.vAccessorNewFilePath(fromStep, toStep)
 		if comp, err = seg.NewCompressor(ctx, "merge hist "+ht.h.FilenameBase, datPath, ht.h.dirs.Tmp, ht.h.CompressorCfg, log.LvlTrace, ht.h.logger); err != nil {
 			return nil, nil, fmt.Errorf("merge %s history compressor: %w", ht.h.FilenameBase, err)
 		}
@@ -1078,80 +1106,59 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 		}
 		comp.Close()
 		comp = nil
-		if decomp, err = seg.NewDecompressor(datPath); err != nil {
+		if historyIn.decompressor, err = seg.NewDecompressor(datPath); err != nil {
 			return nil, nil, err
 		}
 		ps.Delete(p)
 
-		if err := ht.h.buildVI(ctx, idxPath, decomp, indexIn.decompressor, indexIn.startTxNum, ps); err != nil {
+		if err := ht.h.buildVI(ctx, idxPath, historyIn.decompressor, indexIn.decompressor, indexIn.startTxNum, ps); err != nil {
 			return nil, nil, err
 		}
 
-		if index, err = ht.h.openHashMapAccessor(idxPath); err != nil {
+		if historyIn.vAccessor, err = posidx.Open(idxPath); err != nil {
 			return nil, nil, fmt.Errorf("open %s idx: %w", ht.h.FilenameBase, err)
 		}
-		historyIn = newFilesItem(r.history.from, r.history.to)
-		historyIn.decompressor = decomp
-		historyIn.index = index
-
-		closeItem = false
 	}
 
-	closeIndex = false
-	return
+	closeFiles = false
+	return indexIn, historyIn, nil
 }
 
-func (d *Domain) integrateMergedDirtyFiles(valuesIn, indexIn, historyIn *FilesItem) {
-	d.History.integrateMergedDirtyFiles(indexIn, historyIn)
-	if valuesIn != nil {
-		d.dirtyFiles.Set(valuesIn)
-	}
+func (d *Domain) integrateMergedDirtyFiles(valuesIn, indexIn, historyIn *FilesItem) retiredFiles {
+	retired := d.History.integrateMergedDirtyFiles(indexIn, historyIn)
+	return append(retired, d.dirtyFiles.replace(valuesIn)...)
 }
 
-func (ii *InvertedIndex) integrateMergedDirtyFiles(in *FilesItem) {
-	if in != nil {
-		ii.dirtyFiles.Set(in)
-	}
+func (ii *InvertedIndex) integrateMergedDirtyFiles(in *FilesItem) retiredFiles {
+	return ii.dirtyFiles.replace(in)
 }
 
-func (h *History) integrateMergedDirtyFiles(indexIn, historyIn *FilesItem) {
-	h.InvertedIndex.integrateMergedDirtyFiles(indexIn)
-	//TODO: handle collision
-	if historyIn != nil {
-		h.dirtyFiles.Set(historyIn)
-	}
+func (h *History) integrateMergedDirtyFiles(indexIn, historyIn *FilesItem) retiredFiles {
+	retired := h.InvertedIndex.integrateMergedDirtyFiles(indexIn)
+	return append(retired, h.dirtyFiles.replace(historyIn)...)
 }
 
-func (dt *DomainRoTx) cleanAfterMerge(mergedDomain, mergedHist, mergedIdx *FilesItem) (deleted []string, retired []*FilesItem) {
-	hNames, hRetired := dt.ht.cleanAfterMerge(mergedHist, mergedIdx)
+func (dt *DomainRoTx) cleanAfterMerge(mergedValues, mergedIndex, mergedHistory *FilesItem) (deleted []string, retired []*FilesItem) {
+	hNames, hRetired := dt.ht.cleanAfterMerge(mergedIndex, mergedHistory)
 	deleted = append(deleted, hNames...)
 	retired = append(retired, hRetired...)
-	outs := dt.garbage(mergedDomain)
+	outs := dt.garbage(mergedValues)
 	for _, out := range outs { // collect file names before files descriptors closed
 		deleted = append(deleted, out.SetMemberPaths(dt.d.dirs.Snap)...)
 	}
-	retire(mvcc.RetireReasonMerged, dt.d.dirtyFiles, outs, dt.d.FilenameBase, dt.d.logger)
-	retired = append(retired, outs...)
+	retired = append(retired, retire(mvcc.RetireReasonMerged, dt.d.dirtyFiles, outs, dt.d.FilenameBase, dt.d.logger)...)
 	return deleted, retired
 }
 
-// cleanAfterMerge - sometime inverted_index may be already merged, but history not yet. and power-off happening.
-// in this case we need keep small files, but when history already merged to `frozen` state - then we can cleanup
-// all earlier small files, by mark tem as `canDelete=true`
-func (ht *HistoryRoTx) cleanAfterMerge(merged, mergedIdx *FilesItem) (deleted []string, retired []*FilesItem) {
-	iNames, iRetired := ht.iit.cleanAfterMerge(mergedIdx)
-	deleted = append(deleted, iNames...)
-	retired = append(retired, iRetired...)
-	if merged != nil && merged.endTxNum == 0 {
-		return deleted, retired
-	}
-	outs := ht.garbage(merged)
+// Retire covered history inputs first so the index check sees which ranges still need their inputs.
+func (ht *HistoryRoTx) cleanAfterMerge(mergedIndex, mergedHistory *FilesItem) (deleted []string, retired []*FilesItem) {
+	outs := ht.garbage(mergedHistory)
 	for _, out := range outs { // collect file names before files descriptors closed
 		deleted = append(deleted, out.SetMemberPaths(ht.h.dirs.Snap)...)
 	}
-	retire(mvcc.RetireReasonMerged, ht.h.dirtyFiles, outs, ht.h.FilenameBase, ht.h.logger)
-	retired = append(retired, outs...)
-	return deleted, retired
+	retired = append(retired, retire(mvcc.RetireReasonMerged, ht.h.dirtyFiles, outs, ht.h.FilenameBase, ht.h.logger)...)
+	iNames, iRetired := ht.iit.cleanAfterMerge(mergedIndex)
+	return append(deleted, iNames...), append(retired, iRetired...)
 }
 
 // cleanAfterMerge - mark all small files before `f` as `canDelete=true`
@@ -1163,8 +1170,7 @@ func (iit *InvertedIndexRoTx) cleanAfterMerge(merged *FilesItem) (deleted []stri
 	for _, out := range outs { // collect file names before files descriptors closed
 		deleted = append(deleted, out.SetMemberPaths(iit.ii.dirs.Snap)...)
 	}
-	retire(mvcc.RetireReasonMerged, iit.ii.dirtyFiles, outs, iit.ii.FilenameBase, iit.ii.logger)
-	retired = append(retired, outs...)
+	retired = append(retired, retire(mvcc.RetireReasonMerged, iit.ii.dirtyFiles, outs, iit.ii.FilenameBase, iit.ii.logger)...)
 	return deleted, retired
 }
 

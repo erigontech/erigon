@@ -180,9 +180,10 @@ func TestLookupDoesNotCrossRegime(t *testing.T) {
 	require.Equal(t, [2]uint64{1_024, 2_048}, [2]uint64{found.From, found.To})
 }
 
-func TestEpochSubTierNameUsesRawBlockForm(t *testing.T) {
+// A range narrower than one tier is spelled literally, as a decimal one narrower than 1000 is.
+func TestEpochSubTierNameIsLiteral(t *testing.T) {
 	small := snaptype2.Headers.FileInfo("", true, 8, 16)
-	require.Equal(t, "v1.1-0000008-0000016-headers-ep.seg", small.Name())
+	require.Equal(t, "v1.1-000000008-000000016-headers-ep.seg", small.Name())
 
 	res, _, ok := snaptype.ParseFileName("", small.Name())
 	require.True(t, ok)

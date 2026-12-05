@@ -17,7 +17,6 @@
 package storage
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -26,7 +25,7 @@ import (
 
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/seg"
-	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
+	"github.com/erigontech/erigon/execution/commitment"
 )
 
 // AsOfLookup resolves the value of (domain, key) valid at lastTxNum.
@@ -123,12 +122,11 @@ func RegenerateBoundaryStepFile(
 		}
 		valBuf, _ = reader.Next(valBuf[:0])
 
-		// Commitment-domain special case: KeyCommitmentState is the
-		// anchor record. Always plant the supplied anchor blob —
-		// regardless of what the old file held — because mode-B's
-		// whole point is to make this record reflect the unwind
-		// target.
-		if domain == kv.CommitmentDomain && bytes.Equal(keyBuf, commitmentdb.KeyCommitmentState) {
+		// Commitment-domain special case: the state record is the anchor.
+		// Always plant the supplied anchor blob — regardless of what the old
+		// file held — because mode-B's whole point is to make this record
+		// reflect the unwind target.
+		if domain == kv.CommitmentDomain && commitment.IsCommitmentStateKey(keyBuf) {
 			if _, err := writer.Write(keyBuf); err != nil {
 				return fmt.Errorf("write KeyCommitmentState key: %w", err)
 			}

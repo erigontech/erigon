@@ -65,6 +65,7 @@ func (mockAggregator) EFFilePathV4(kv.Domain, uint64, uint64) string      { retu
 func (mockAggregator) BuildHistoryAccessors(context.Context, kv.Domain, string, string, string) error {
 	return nil
 }
+
 func (mockAggregator) BuildIndexAccessors(context.Context, kv.Domain, string, string) error {
 	return nil
 }

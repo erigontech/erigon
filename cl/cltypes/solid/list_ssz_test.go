@@ -23,15 +23,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
 	"github.com/erigontech/erigon/common/ssz"
-)
-
-// Mock data
-var (
-	mockRoot  = common.HexToHash("0x01")
-	mockEpoch = uint64(12345)
 )
 
 func TestNewDynamicListSSZ(t *testing.T) {
@@ -140,7 +133,7 @@ func TestProgressiveListSSZDecodeEnforcesLimit(t *testing.T) {
 	}{
 		{
 			name: "static",
-			list: NewStaticProgressiveListSSZ[Validator](1, validatorSize),
+			list: NewStaticProgressiveListSSZ[Validator](1, ValidatorSize),
 		},
 		{
 			name: "dynamic",
@@ -150,7 +143,7 @@ func TestProgressiveListSSZDecodeEnforcesLimit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var source *ListSSZ[Validator]
 			if tc.list.static {
-				source = NewStaticListSSZ[Validator](tc.list.limit+1, validatorSize)
+				source = NewStaticListSSZ[Validator](tc.list.limit+1, ValidatorSize)
 			} else {
 				source = NewDynamicListSSZ[Validator](tc.list.limit + 1)
 			}
@@ -166,7 +159,7 @@ func TestProgressiveListSSZDecodeEnforcesLimit(t *testing.T) {
 			require.NoError(t, err)
 			err = tc.list.DecodeSSZ(encoded, 0)
 			require.Error(t, err)
-			assert.True(t, errors.Is(err, ssz.ErrTooBigList), "expected ErrTooBigList, got %v", err)
+			assert.ErrorIs(t, err, ssz.ErrTooBigList, "expected ErrTooBigList, got %v", err)
 		})
 	}
 }

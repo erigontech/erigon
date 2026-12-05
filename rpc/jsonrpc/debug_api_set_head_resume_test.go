@@ -50,7 +50,7 @@ func TestSetHeadWithAnIdIsResumable(t *testing.T) {
 
 	backend := &blockingSetHeadBackend{release: make(chan struct{})}
 	server := privateapi.NewEthBackendServer(ctx, backend, m.DB, m.Notifications, m.BlockReader,
-		log.New(), builder.NewLatestBlockBuiltStore(), nil)
+		log.New(), builder.NewLatestBlockBuiltStore(), m.ChainConfig)
 	api := NewPrivateDebugAPI(newBaseApiForTest(m), m.DB,
 		rpcservices.NewRemoteBackend(direct.NewEthBackendClientDirect(server), m.DB, m.BlockReader),
 		&rpccfg.DebugApiConfig{})

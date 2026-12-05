@@ -24,7 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
+	"math/bits"
 	"path"
 	"path/filepath"
 	"runtime/debug"
@@ -46,6 +46,7 @@ import (
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/version"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -94,7 +95,29 @@ func getKvGetterForStateTable(db kv.RoDB, tableName string) KeyValueGetter {
 	}
 }
 
-func MakeCaplinStateSnapshotsTypes(db kv.RoDB) SnapshotTypes {
+func requirePtcWindowEpochRows(cfg *clparams.BeaconChainConfig, getter KeyValueGetter) KeyValueGetter {
+	return func(slot uint64) ([]byte, []byte, error) {
+		key, value, err := getter(slot)
+		if err != nil {
+			return nil, nil, err
+		}
+		if cfg != nil && slot%cfg.SlotsPerEpoch == 0 && slot/cfg.SlotsPerEpoch >= cfg.GloasForkEpoch && len(value) == 0 {
+			return nil, nil, fmt.Errorf("%w: %s slot %d", errIncompleteStateRange, kv.PtcWindowEpochTable, slot)
+		}
+		return key, value, nil
+	}
+}
+
+func MakeCaplinStateSnapshotsTypes(db kv.RoDB, cfg *clparams.BeaconChainConfig) SnapshotTypes {
+	ptcWindowEpochGetter := requirePtcWindowEpochRows(cfg, getKvGetterForStateTable(db, kv.PtcWindowEpochTable))
+	var gloasForkSlot uint64
+	if cfg != nil {
+		if hi, lo := bits.Mul64(cfg.GloasForkEpoch, cfg.SlotsPerEpoch); hi != 0 {
+			gloasForkSlot = math.MaxUint64
+		} else {
+			gloasForkSlot = lo
+		}
+	}
 	return SnapshotTypes{
 		KeyValueGetters: map[string]KeyValueGetter{
 			kv.ValidatorEffectiveBalance:     getKvGetterForStateTable(db, kv.ValidatorEffectiveBalance),
@@ -129,22 +152,19 @@ func MakeCaplinStateSnapshotsTypes(db kv.RoDB) SnapshotTypes {
 			kv.PayloadExpectedWithdrawalsDump:    getKvGetterForStateTable(db, kv.PayloadExpectedWithdrawalsDump),
 			kv.ExecutionPayloadAvailabilityTable: getKvGetterForStateTable(db, kv.ExecutionPayloadAvailabilityTable),
 			kv.BuilderPendingPaymentsTable:       getKvGetterForStateTable(db, kv.BuilderPendingPaymentsTable),
-			kv.PtcWindowTable:                    getKvGetterForStateTable(db, kv.PtcWindowTable),
 			kv.LatestExecutionPayloadBidTable:    getKvGetterForStateTable(db, kv.LatestExecutionPayloadBidTable),
+			kv.PtcWindowEpochTable:               ptcWindowEpochGetter,
 		},
-		Compression: map[string]bool{},
+		Compression:   map[string]bool{},
+		GloasForkSlot: gloasForkSlot,
 	}
 }
-
-// caplinDownloaderPrefix: the downloader is rooted at dirs.Snap, these live in dirs.SnapCaplin.
-const caplinDownloaderPrefix = "caplin"
 
 // value: chunked(ssz(SignedBeaconBlocks))
 // slot       -> beacon_slot_segment_offset
 
 type CaplinStateSnapshots struct {
 	*BaseRoSnapshots
-	Salt uint32
 
 	snapshotTypes SnapshotTypes
 	tmpdir        string
@@ -156,6 +176,7 @@ type KeyValueGetter func(numId uint64) ([]byte, []byte, error)
 type SnapshotTypes struct {
 	KeyValueGetters map[string]KeyValueGetter
 	Compression     map[string]bool
+	GloasForkSlot   uint64
 }
 
 // NewCaplinStateSnapshots - opens all snapshots. But to simplify everything:
@@ -163,7 +184,7 @@ type SnapshotTypes struct {
 //   - all snapshots of given blocks range must exist - to make this blocks range available
 //   - gaps are not allowed
 //   - segment have [from:to) semantic
-func NewCaplinStateSnapshots(cfg ethconfig.BlocksFreezing, beaconCfg *clparams.BeaconChainConfig, dirs datadir.Dirs, snapshotTypes SnapshotTypes, logger log.Logger) *CaplinStateSnapshots {
+func NewCaplinStateSnapshots(cfg ethconfig.BlocksFreezing, dirs datadir.Dirs, snapshotTypes SnapshotTypes, logger log.Logger) *CaplinStateSnapshots {
 	if cfg.ChainName == "" {
 		log.Debug("[dbg] NewCaplinSnapshots created with empty ChainName", "stack", dbg.Stack())
 	}
@@ -194,7 +215,14 @@ func NewCaplinStateSnapshots(cfg ethconfig.BlocksFreezing, beaconCfg *clparams.B
 		typeEnums:       typeEnums,
 	}
 	sn.keepUnindexedlyCovered = true
+	for _, typ := range types {
+		sn.SetIndexBuilder(typ, snaptype.IndexBuilderFunc(simpleIdx))
+	}
 	return sn
+}
+
+func (s *CaplinStateSnapshots) GloasForkSlot() uint64 {
+	return s.snapshotTypes.GloasForkSlot
 }
 
 // SegFileNames walks dirty rather than visible segments: its caller announces freshly
@@ -247,7 +275,7 @@ func (s *CaplinStateSnapshots) RemoveOverlaps(onDelete func(l []string) error) e
 func downloaderKeys(names []string) []string {
 	keys := make([]string, len(names))
 	for i, name := range names {
-		keys[i] = path.Join(caplinDownloaderPrefix, filepath.ToSlash(name))
+		keys[i] = path.Join(datadir.SnapCaplinDir, filepath.ToSlash(name))
 	}
 	return keys
 }
@@ -262,15 +290,22 @@ func (s *CaplinStateSnapshots) IndicesMax() uint64 {
 	minTo := uint64(math.MaxUint64)
 	for _, typ := range s.Types() {
 		segs := vis.segments[typ.Enum()]
-		if len(segs) == 0 {
+		var to uint64
+		if len(segs) != 0 {
+			to = segs[len(segs)-1].to
+		}
+		if typ.Enum() == snaptype.PtcWindowEpoch.Enum() {
+			to = max(to, s.snapshotTypes.GloasForkSlot)
+		}
+		if to == 0 {
 			return 0
 		}
-		minTo = min(minTo, segs[len(segs)-1].to)
+		minTo = min(minTo, to)
 	}
 	if minTo == math.MaxUint64 {
 		return 0
 	}
-	return minTo
+	return minTo - 1
 }
 
 func (s *CaplinStateSnapshots) LogStat(str string) {
@@ -324,7 +359,7 @@ func (s *CaplinStateSnapshots) coveredRangesForType(name string) []Range {
 
 	// The temporary segments are not part of a pinned visible generation. Copy only
 	// their ranges before returning so a later reclaim cannot invalidate the result.
-	visible := buildVisibleSegments(dirty)
+	visible := buildVisibleSegments(dirty, nil)
 	ranges := make([]Range, 0, len(visible))
 	for _, segment := range visible {
 		ranges = append(ranges, segment.Range)
@@ -399,6 +434,24 @@ func (v *CaplinStateView) VisibleSegment(slot uint64, tbl string) (*VisibleSegme
 	return nil, false
 }
 
+func CaplinStateWordRule(table string, syncCommitteeSize uint64) (fixedLength int, dense bool) {
+	switch table {
+	case kv.BlockRoot, kv.StateRoot:
+		return length.Hash, true
+	case kv.IntraRandaoMixes, kv.RandaoMixes:
+		return length.Hash, false
+	case kv.Eth1DataVotes:
+		return 8 + 2*length.Hash, false
+	case kv.NextSyncCommittee, kv.CurrentSyncCommittee:
+		if syncCommitteeSize == 0 {
+			return 0, false
+		}
+		return int((syncCommitteeSize + 1) * 48), false
+	default:
+		return 0, false
+	}
+}
+
 // errIncompleteStateRange signals that a mandatory-dense state table (block/state
 // roots) has a missing entry in the range being dumped, so the range must not be
 // frozen yet.
@@ -424,10 +477,7 @@ func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGett
 	}
 	defer sn.Close()
 
-	// block_roots/state_roots are written every slot; an empty entry means the DB
-	// range isn't fully reconstructed. Freezing it writes a blank word that then
-	// permanently shadows the DB (snapshots take read precedence), so refuse.
-	mustBeDense := snapName == kv.BlockRoot || snapName == kv.StateRoot
+	wordLength, dense := CaplinStateWordRule(snapName, 0)
 
 	// Generate .seg file, which is just the list of beacon blocks.
 	for i := fromSlot; i < toSlot; i++ {
@@ -436,7 +486,7 @@ func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGett
 		if err != nil {
 			return err
 		}
-		if mustBeDense && len(dump) != length.Hash {
+		if dense && len(dump) != wordLength {
 			// An empty entry is a not-yet-reconstructed slot (retry later); a
 			// non-empty entry of the wrong length is corruption (surface it).
 			if len(dump) != 0 {
@@ -466,10 +516,10 @@ func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGett
 	// Generate .idx file, which is the slot => offset mapping.
 	p := &background.Progress{}
 
-	return simpleIdx(ctx, f, salt, tmpDir, p, lvl, logger)
+	return simpleIdx(ctx, f, salt, nil, tmpDir, p, lvl, logger)
 }
 
-func simpleIdx(ctx context.Context, sn snaptype.FileInfo, salt uint32, tmpDir string, p *background.Progress, lvl log.Lvl, logger log.Logger) (err error) {
+func simpleIdx(ctx context.Context, sn snaptype.FileInfo, salt uint32, _ *chain.Config, tmpDir string, p *background.Progress, lvl log.Lvl, logger log.Logger) (err error) {
 	num := make([]byte, binary.MaxVarintLen64)
 	cfg := recsplit.RecSplitArgs{
 		Enums:      true,
@@ -557,7 +607,7 @@ func planStateDump(coverage map[string][]Range, toSlot, blocksPerFile uint64) []
 	return jobs
 }
 
-// DumpCaplinState must not run concurrently with RemoveOverlaps, which sweeps every .tmp in
+// DumpCaplinState must not run concurrently with RemoveOverlaps, which sweeps its own .tmp files in
 // the output directory. Both run on loopStates; parallelising the dump breaks that.
 func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
 	coverage := make(map[string][]Range, len(s.snapshotTypes.KeyValueGetters))
@@ -582,51 +632,7 @@ func (s *CaplinStateSnapshots) BuildMissingIndices(ctx context.Context, logger l
 	if s == nil {
 		return nil
 	}
-	// if !s.segmentsReady.Load() {
-	// 	return fmt.Errorf("not all snapshot segments are available")
-	// }
-
-	// wait for Downloader service to download all expected snapshots
-
-	noneDone := true
-
-	for _, typ := range s.Types() {
-		var files []*DirtySegment
-		s.WalkDirtySegments(typ.Enum(), func(df *DirtySegment) bool {
-			files = append(files, df)
-			return true
-		})
-		for _, df := range files {
-			if df.Decompressor == nil {
-				return fmt.Errorf("segment %s is not opened", df.FilePath())
-			}
-			if df.IsIndexed() {
-				continue
-			}
-			sn, _, ok := snaptype.ParseFileName(s.Dir(), df.FileName())
-			if !ok || sn.Type == nil {
-				return fmt.Errorf("invalid caplin state snapshot filename %q", df.FileName())
-			}
-
-			indexFile := filepath.Join(sn.Dir(), snaptype.IdxFileName(sn.Version, false, sn.From, sn.To, sn.CaplinTypeString))
-			if _, err := os.Stat(indexFile); err == nil {
-				logger.Info("index file already exists, yet dirtyFile didn't have it opened", "seg", sn.Name())
-				continue
-			}
-			logger.Info("building index file", "seg", sn.Name())
-			p := &background.Progress{}
-			noneDone = false
-
-			if err := simpleIdx(ctx, sn, s.Salt, s.tmpdir, p, log.LvlDebug, logger); err != nil {
-				return err
-			}
-		}
-	}
-	if noneDone {
-		return nil
-	}
-
-	return s.OpenFolder()
+	return s.IndexMissed(ctx, "caplin state", s.tmpdir, nil, logger)
 }
 
 func (s *CaplinStateSnapshots) Get(tbl string, slot uint64) ([]byte, error) {
