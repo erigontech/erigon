@@ -147,6 +147,7 @@ func ExecuteBlockEphemerally(
 	for i, txn := range block.Transactions() {
 		cur := state.AcquireExec(stateReader, bs, blockNum, i)
 		cur.SetHooks(blockTracer)
+		cur.ResumeLogIndexAt(bs.Receipts().LogIndex())
 		writeTrace := false
 		if vmConfig.Tracer == nil && getTracer != nil {
 			tracer, err := getTracer(i, txn.Hash())
@@ -218,6 +219,7 @@ func ExecuteBlockEphemerally(
 		txs := block.Transactions()
 		endState := state.AcquireExec(stateReader, bs, blockNum, len(txs))
 		endState.SetHooks(blockTracer)
+		endState.ResumeLogIndexAt(bs.Receipts().LogIndex())
 		newBlock, _, err = FinalizeBlockExecutionWithHash(engine, block.Header(), txs, block.Uncles(), chainConfig, endState, receipts, block.Withdrawals(), chainReader, true, logger, blockHashFunc)
 		if err != nil {
 			state.ReleaseExec(endState)
