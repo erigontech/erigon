@@ -414,8 +414,9 @@ func NewPooled(stateReader StateReader) *TransactionState {
 	return ts
 }
 
-// ReleasePooled hands ts to the next NewPooled, or closes it when it grew too
-// large to keep.
+// ReleasePooled hands ts to the next NewPooled or AcquireExec, keeping its read-set
+// maps, or closes it when it grew too large to keep. Use it only when ts.reads never
+// escapes the state.
 func ReleasePooled(ts *TransactionState) {
 	if ts.journal == nil { // closed
 		return
@@ -440,7 +441,7 @@ func AcquireExec(stateReader StateReader, bs *BlockState, blockNum uint64, txInd
 		ts.stateReader = stateReader
 		ts.codeAccess, _ = stateReader.(codeAccessTracker)
 	}
-	ts.blockNum, ts.txIndex = blockNum, txIndex
+	ts.WithTxContext(blockNum, txIndex)
 	if bs != nil {
 		ts.blockState = bs
 	}
@@ -2404,9 +2405,8 @@ func (ts *TransactionState) WriteFlushedTo(writes *WriteSet, stateWriter StateWr
 }
 
 // WithTxContext binds a state to its transaction's (blockNum, txIndex) context and
-// returns it, so a per-tx state is created already positioned. Chain it onto a
-// constructor at the call site; it is the only way to set the context, which a state
-// otherwise carries unchanged from construction.
+// returns it. Chained onto a constructor it creates a per-tx state already positioned;
+// called on a live state it repositions that state to another transaction.
 func (ts *TransactionState) WithTxContext(blockNum uint64, txIndex int) *TransactionState {
 	ts.blockNum, ts.txIndex = blockNum, txIndex
 	// Bump the probe-cache generation so a state reused for another transaction

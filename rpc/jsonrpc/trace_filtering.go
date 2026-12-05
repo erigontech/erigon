@@ -1088,7 +1088,7 @@ func (api *TraceAPIImpl) callTransaction(
 		traceTypes: traceTypes,
 	}
 
-	return api.doCall(ctx, dbtx, stateReader, stateCache, cachedWriter, ts, txn, callParam,
+	return api.doCall(ctx, dbtx, stateReader, stateCache, cachedWriter, cachedReader, txn, callParam,
 		header, true /* requireCanonical */, txIndex, traceConfig)
 }
 

@@ -1756,7 +1756,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 }
 
 func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader state.StateReader,
-	stateCache *shards.StateCache, cachedWriter state.StateWriter, ts *state.TransactionState,
+	stateCache *shards.StateCache, cachedWriter state.StateWriter, cachedReader state.StateReader,
 	txn types.Transaction, callParam TraceCallParam,
 	header *types.Header, requireCanonical bool, txIndex int,
 	traceConfig *config.TraceConfig,
@@ -1848,7 +1848,7 @@ func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader sta
 		sd = &StateDiff{sdMap: sdMap}
 	}
 
-	cur := state.AcquireExec(ts.StateReader(), state.NewBlockState(nil), blockCtx.BlockNumber, txIndex)
+	cur := state.AcquireExec(cachedReader, nil, blockCtx.BlockNumber, txIndex)
 	cur.SetNoConflictDetection()
 	txCtx := protocol.NewEVMTxContext(msg)
 	evm := vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vmConfig)

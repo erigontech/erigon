@@ -637,17 +637,16 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 			// init. Every task of a block that starts at or before the last frozen txNum
 			// reads history, so all of them seed origins from one pinned base.
 			blockCtx := &exec.BlockContext{
-				Header:            header,
-				Uncles:            b.Uncles(),
-				Txs:               txs,
-				EvmBlockContext:   blockContext,
-				Withdrawals:       b.Withdrawals(),
-				HistoryExecution:  lastFrozenTxNum > 0 && inputTxNum <= lastFrozenTxNum,
-				Config:            te.cfg.chainConfig,
-				Engine:            te.cfg.engine,
-				Hooks:             te.hooks,
-				Logger:            te.logger,
-				DeferFinalization: true,
+				Header:           header,
+				Uncles:           b.Uncles(),
+				Txs:              txs,
+				EvmBlockContext:  blockContext,
+				Withdrawals:      b.Withdrawals(),
+				HistoryExecution: lastFrozenTxNum > 0 && inputTxNum <= lastFrozenTxNum,
+				Config:           te.cfg.chainConfig,
+				Engine:           te.cfg.engine,
+				Hooks:            te.hooks,
+				Logger:           te.logger,
 			}
 
 			blockStartTxNum := inputTxNum

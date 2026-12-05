@@ -34,7 +34,7 @@ func TestSpeculativeRunPanicClearsWorkerCancellation(t *testing.T) {
 		panic("task panic after reading a dependency")
 	})
 
-	task := &TxTask{TxIndex: 2, BlockContext: &BlockContext{DeferFinalization: true, BlockState: &state.BlockState{VersionMap: versions}}}
+	task := &TxTask{TxIndex: 2, BlockContext: &BlockContext{BlockState: &state.BlockState{VersionMap: versions}}}
 
 	require.Panics(t, func() {
 		w.runWithDepCancel(task, ts)
