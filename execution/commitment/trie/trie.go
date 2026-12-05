@@ -886,8 +886,8 @@ const maxNodeSize = 3 + 16*(1+length.Hash) + 1
 // storage trie if storage: an account trie's leaf holds an AccountNode, and
 // a child referred to by hash is a HashNode. It refuses a node no state trie
 // holds there: one longer than maxNodeSize, a leaf not ending at its key's
-// 64 nibbles, a node below them, a branch holding a value, or an account
-// trie's leaf holding no account.
+// 64 nibbles, a node below them, a branch holding a value or fewer than two
+// children, or an account trie's leaf holding no account.
 func DecodeNode(enc []byte, depth int, storage bool) (Node, error) {
 	if len(enc) > maxNodeSize {
 		return nil, fmt.Errorf("node of %d bytes, over %d", len(enc), maxNodeSize)
@@ -943,12 +943,20 @@ func stateNode(n Node, depth, end int, storage bool) (Node, error) {
 		if n.Children[16] != nil {
 			return nil, errors.New("branch holding a value")
 		}
+		children := 0
 		for i, c := range n.Children[:16] {
+			if c == nil {
+				continue
+			}
+			children++
 			c, err := stateNode(c, depth+1, end, storage)
 			if err != nil {
 				return nil, err
 			}
 			n.Children[i] = c
+		}
+		if children < 2 {
+			return nil, errors.New("branch with fewer than two children")
 		}
 		return n, nil
 	}
