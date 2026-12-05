@@ -91,12 +91,24 @@ func (cc *ExecutionClientDirect) NewPayload(
 	}
 
 	if payload.Version() >= clparams.DenebVersion {
-		cfg := cc.chainRW.Config()
-		if err := misc.ValidateBlobs(payload.BlobGasUsed, cfg.GetMaxBlobGasPerBlock(payload.Time), cfg.GetMaxBlobsPerBlock(payload.Time), versionedHashes, &txs); err != nil {
-			if errors.Is(err, misc.ErrNilBlobHashes) {
-				return PayloadStatusNone, err
+		if versionedHashes == nil {
+			return PayloadStatusNone, misc.ErrNilBlobHashes
+		}
+		hashErr, blockErr := misc.ValidatePayloadBlobs(cc.chainRW.Config(), payload.Time, payload.BlobGasUsed, versionedHashes, txs)
+		if blockErr != nil {
+			if purgeErr := cc.chainRW.PurgeBadBlock(ctx, payload.BlockHash, payload.BlockNumber); purgeErr != nil {
+				return PayloadStatusNone, purgeErr
 			}
-			return PayloadStatusInvalidated, err
+		}
+		if hashErr != nil {
+			return PayloadStatusInvalidated, hashErr
+		}
+		if blockErr != nil {
+			latestValidHash, lookupErr := cc.chainRW.KnownValidHash(ctx, payload.ParentHash)
+			if lookupErr != nil {
+				return PayloadStatusNone, lookupErr
+			}
+			return PayloadStatusInvalidated, invalidPayloadError(payload.Version(), latestValidHash, blockErr)
 		}
 	}
 
@@ -126,7 +138,7 @@ func (cc *ExecutionClientDirect) NewPayload(
 	}
 
 	startValidateChain := time.Now()
-	status, _, lvh, err := cc.chainRW.ValidateChain(ctx, block)
+	status, _, ancestorHash, err := cc.chainRW.ValidateChain(ctx, block)
 	if err != nil {
 		return PayloadStatusNone, err
 	}
@@ -134,14 +146,14 @@ func (cc *ExecutionClientDirect) NewPayload(
 	// check status
 	switch status {
 	case execmodule.ExecutionStatusBadBlock, execmodule.ExecutionStatusInvalidForkchoice:
-		err := errors.New("bad block")
-		if status == execmodule.ExecutionStatusBadBlock && lvh != (common.Hash{}) {
-			return PayloadStatusInvalidated, &InvalidPayloadError{LatestValidHash: lvh, Err: err}
+		var latestValidHash *common.Hash
+		if status == execmodule.ExecutionStatusBadBlock {
+			latestValidHash, err = cc.chainRW.LatestValidHash(ctx, ancestorHash)
+			if err != nil {
+				return PayloadStatusNone, err
+			}
 		}
-		if payload.Version() >= clparams.GloasVersion {
-			err = errors.Join(ErrInvalidEnvelope, err)
-		}
-		return PayloadStatusInvalidated, err
+		return PayloadStatusInvalidated, invalidPayloadError(payload.Version(), latestValidHash, errors.New("bad block"))
 	case execmodule.ExecutionStatusBusy, execmodule.ExecutionStatusMissingSegment, execmodule.ExecutionStatusTooFarAway:
 		return PayloadStatusNotValidated, nil
 	case execmodule.ExecutionStatusSuccess:

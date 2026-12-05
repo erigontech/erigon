@@ -295,7 +295,7 @@ var errTypedTxnAsRlpString = errors.New("typed txn marshalled as RLP string")
 
 const payloadDecodeChunk = 64
 
-func (e *EngineServer) decodePayloadTransactions(raw []hexutil.Bytes, gasLimit uint64, amsterdam, deriveBlobHashes bool, expectedBlobHashes []common.Hash) ([][]byte, []types.Transaction, []common.Hash, *engine_types.PayloadStatus) {
+func (e *EngineServer) decodePayloadTransactions(raw []hexutil.Bytes, gasLimit uint64, amsterdam bool) ([][]byte, []types.Transaction, *engine_types.PayloadStatus) {
 	txs := make([][]byte, len(raw))
 	for i, transaction := range raw {
 		txs[i] = transaction
@@ -329,9 +329,6 @@ func (e *EngineServer) decodePayloadTransactions(raw []hexutil.Bytes, gasLimit u
 		})
 	}
 	wg.Wait()
-	invalid := func(err error) *engine_types.PayloadStatus {
-		return &engine_types.PayloadStatus{Status: engine_types.InvalidStatus, ValidationError: engine_types.NewStringifiedError(err)}
-	}
 	for i, transaction := range raw {
 		if err := decodeErrs[i]; err != nil {
 			if errors.Is(err, errTypedTxnAsRlpString) {
@@ -339,20 +336,17 @@ func (e *EngineServer) decodePayloadTransactions(raw []hexutil.Bytes, gasLimit u
 			} else {
 				e.logger.Warn("[NewPayload] failed to decode transactions", "err", err)
 			}
-			return txs, transactions, expectedBlobHashes, invalid(err)
-		}
-		if deriveBlobHashes {
-			// ValidateBlobs rejects excess blobs before comparing hashes, so retaining
-			// more than the block limit would only add an unnecessary copy.
-			hashes := transactions[i].GetBlobHashes()
-			remaining := cap(expectedBlobHashes) - len(expectedBlobHashes)
-			expectedBlobHashes = append(expectedBlobHashes, hashes[:min(len(hashes), remaining)]...)
+			return txs, transactions, invalidPayloadStatus(err)
 		}
 		if gasErrs[i] != nil {
-			return txs, transactions, expectedBlobHashes, invalid(gasErrs[i])
+			return txs, transactions, invalidPayloadStatus(gasErrs[i])
 		}
 	}
-	return txs, transactions, expectedBlobHashes, nil
+	return txs, transactions, nil
+}
+
+func invalidPayloadStatus(err error) *engine_types.PayloadStatus {
+	return &engine_types.PayloadStatus{Status: engine_types.InvalidStatus, ValidationError: engine_types.NewStringifiedError(err)}
 }
 
 // newPayload validates and may execute a payload. A non-nil onValid runs for a VALID payload after the engine lock is
@@ -360,7 +354,7 @@ func (e *EngineServer) decodePayloadTransactions(raw []hexutil.Bytes, gasLimit u
 // for a known VALID payload whose witness is not cached.
 func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.ExecutionPayload,
 	expectedBlobHashes []common.Hash, parentBeaconBlockRoot *common.Hash,
-	executionRequests []hexutil.Bytes, version clparams.StateVersion, deriveBlobHashes bool,
+	executionRequests []hexutil.Bytes, version clparams.StateVersion, allowMissingBlobHashes bool,
 	onValid func(blockHash common.Hash, witness *jsonrpc.ExecutionWitnessResult),
 ) (*engine_types.PayloadStatus, error) {
 	defer engineNewPayloadDuration.ObserveDuration(time.Now())
@@ -452,7 +446,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		if req.BlobGasUsed == nil || req.ExcessBlobGas == nil || parentBeaconBlockRoot == nil {
 			return nil, &rpc.InvalidParamsError{Message: "blobGasUsed/excessBlobGas/beaconRoot missing"}
 		}
-		if expectedBlobHashes == nil && !deriveBlobHashes {
+		if expectedBlobHashes == nil && !allowMissingBlobHashes {
 			return nil, &rpc.InvalidParamsError{Message: "nil blob hashes array"}
 		}
 		header.BlobGasUsed = (*uint64)(req.BlobGasUsed)
@@ -534,12 +528,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		}
 	}
 
-	// The SSZ envelope omits blob hashes. Derive them during transaction decoding,
-	// after the transaction-count gas guard, to avoid decoding the payload twice.
-	if deriveBlobHashes {
-		expectedBlobHashes = make([]common.Hash, 0, e.config.GetMaxBlobsPerBlock(header.Time))
-	}
-	txs, transactions, expectedBlobHashes, invalidTransactionStatus := e.decodePayloadTransactions(req.Transactions, uint64(req.GasLimit), e.config.IsAmsterdam(uint64(req.Timestamp)), deriveBlobHashes, expectedBlobHashes)
+	txs, transactions, invalidTransactionStatus := e.decodePayloadTransactions(req.Transactions, uint64(req.GasLimit), e.config.IsAmsterdam(uint64(req.Timestamp)))
 
 	var sendersRecovery *exec.SendersRecovery
 	if headerErr == nil && invalidTransactionStatus == nil && len(transactions) > 0 {
@@ -583,23 +572,23 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	}
 
 	if version >= clparams.DenebVersion {
-		err := misc.ValidateBlobs(req.BlobGasUsed.Uint64(), e.config.GetMaxBlobGasPerBlock(header.Time), e.config.GetMaxBlobsPerBlock(header.Time), expectedBlobHashes, &transactions)
-		if errors.Is(err, misc.ErrMaxBlobGasUsed) {
-			bad, latestValidHash, _ := e.blockDownloader.IsBadHeader(req.ParentHash)
-			if !bad {
-				latestValidHash = req.ParentHash
+		hashErr, blockErr := misc.ValidatePayloadBlobs(e.config, header.Time, req.BlobGasUsed.Uint64(), expectedBlobHashes, transactions)
+		if blockErr != nil {
+			var ancestor engine_block_downloader.ValidAncestor
+			var lookupErr error
+			if hashErr == nil {
+				entry, _ := e.blockDownloader.BadHeader(blockHash)
+				ancestor, lookupErr = e.blockDownloader.ValidAncestorForBadPayload(ctx, entry, req.ParentHash)
 			}
-			return &engine_types.PayloadStatus{
-				Status:          engine_types.InvalidStatus,
-				ValidationError: engine_types.NewStringifiedErrorFromString(err.Error()),
-				LatestValidHash: latestValidOrNull(latestValidHash),
-			}, nil
+			purgeErr := e.chainRW.PurgeBadBlock(ctx, blockHash, header.Number.Uint64())
+			// Forkchoice needs the block error even when newPayload must return the hash error.
+			status, err := e.recordBadBlock(blockHash, req.ParentHash, blockErr.Error(), ancestor, errors.Join(lookupErr, purgeErr))
+			if err != nil || hashErr == nil {
+				return status, err
+			}
 		}
-		if errors.Is(err, misc.ErrMismatchBlobHashes) || errors.Is(err, misc.ErrInvalidVersionedHash) {
-			return &engine_types.PayloadStatus{
-				Status:          engine_types.InvalidStatus,
-				ValidationError: engine_types.NewStringifiedErrorFromString(err.Error()),
-			}, nil
+		if hashErr != nil {
+			return invalidPayloadStatus(hashErr), nil
 		}
 	}
 
@@ -650,8 +639,9 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 				if err != nil {
 					return nil, err
 				}
-				if possibleStatus = e.validatedPayloadStatus(block, status, validationErr, latestValidHash); possibleStatus.Status != engine_types.ValidStatus {
-					return possibleStatus, nil
+				possibleStatus, err = e.validatedPayloadStatus(ctx, block, status, validationErr, latestValidHash)
+				if err != nil || possibleStatus.Status != engine_types.ValidStatus {
+					return possibleStatus, err
 				}
 			}
 			validated = true
@@ -723,6 +713,9 @@ func (e *EngineServer) getQuickPayloadStatusIfPossible(ctx context.Context, bloc
 		header = e.chainRW.GetHeader(ctx, blockHash, blockNumber)
 	} else {
 		header = e.chainRW.GetHeaderByHash(ctx, blockHash)
+		if header != nil {
+			parentHash = header.ParentHash
+		}
 	}
 
 	var td *uint256.Int
@@ -746,44 +739,31 @@ func (e *EngineServer) getQuickPayloadStatusIfPossible(ctx context.Context, bloc
 		}
 	}
 
+	entry, bad := e.blockDownloader.BadHeader(blockHash)
 	if newPayload && parent != nil && blockNumber != parent.Number.Uint64()+1 {
 		e.logger.Warn(fmt.Sprintf("[%s] Invalid block number", prefix), "headerNumber", blockNumber, "parentNumber", parent.Number.Uint64())
-		e.blockDownloader.ReportBadHeader(blockHash, parent.Hash(), "invalid block number")
-		parentHash := parent.Hash()
-		return &engine_types.PayloadStatus{
-			Status:          engine_types.InvalidStatus,
-			LatestValidHash: &parentHash,
-			ValidationError: engine_types.NewStringifiedErrorFromString("invalid block number"),
-		}, nil
+		ancestor, lookupErr := e.blockDownloader.ValidAncestorForBadPayload(ctx, entry, parentHash)
+		return e.recordBadBlock(blockHash, parentHash, "invalid block number", ancestor, lookupErr)
 	}
 	// Check if we already determined if the hash is attributed to a previously received invalid header.
-	bad, lastValidHash, cachedErr := e.blockDownloader.IsBadHeader(blockHash)
+	cachedErr := entry.ValidationErr
 	if bad {
 		e.logger.Warn(fmt.Sprintf("[%s] Previously known bad block", prefix), "hash", blockHash)
 	} else if newPayload {
-		bad, lastValidHash, cachedErr = e.blockDownloader.IsBadHeader(parentHash)
+		entry, bad = e.blockDownloader.BadHeader(parentHash)
 		if bad {
 			e.logger.Warn(fmt.Sprintf("[%s] Previously known bad block", prefix), "hash", blockHash, "parentHash", parentHash)
-			cachedErr = ancestorRejected(parentHash, cachedErr)
+			cachedErr = ancestorRejected(parentHash, entry.ValidationErr)
 		}
 	}
 	if bad {
 		if cachedErr == "" {
-			// An earlier ReportBadHeader stored this block (or an ancestor)
-			// without a validation message — the original rejection
-			// category was lost. Returning the generic "previously known
-			// bad block" string here strips the category that downstream
-			// callers (eest's ErigonExceptionMapper, Lighthouse, etc.)
-			// rely on to bucket the failure, and rewriting the cache with
-			// that fallback permanently degrades the entry. Drop the
-			// useless entry and fall through to re-validation so the
-			// pipeline re-derives the specific error; the proper string
-			// will be re-cached via ReportBadHeader on the BadBlock path
-			// below (issues #21363 + #21364 Mode A).
+			// Callers use the rejection reason to classify the failure.
+			// Continue processing so validation can recover the specific error.
 			e.logger.Debug(fmt.Sprintf("[%s] bad-block cache hit has empty validation error; re-validating to re-derive category", prefix), "hash", blockHash)
 		} else {
-			e.blockDownloader.ReportBadHeader(blockHash, lastValidHash, cachedErr)
-			return &engine_types.PayloadStatus{Status: engine_types.InvalidStatus, LatestValidHash: latestValidOrNull(lastValidHash), ValidationError: engine_types.NewStringifiedErrorFromString(cachedErr)}, nil
+			ancestor, lookupErr := e.blockDownloader.ValidAncestorForBadPayload(ctx, entry, parentHash)
+			return e.recordBadBlock(blockHash, parentHash, cachedErr, ancestor, lookupErr)
 		}
 	}
 
@@ -1084,7 +1064,7 @@ func (e *EngineServer) getPayloadBodiesByHash(ctx context.Context, request []com
 }
 
 func (e *EngineServer) isKnownBadBlock(hash common.Hash) bool {
-	bad, _, _ := e.blockDownloader.IsBadHeader(hash)
+	_, bad := e.blockDownloader.BadHeader(hash)
 	return bad
 }
 
@@ -1203,7 +1183,7 @@ func (e *EngineServer) HandleNewPayload(
 				e.logger.Debug(fmt.Sprintf("[%s] New payload: Client is still syncing", logPrefix))
 				return &engine_types.PayloadStatus{Status: engine_types.SyncingStatus}, nil
 			} else {
-				return e.validatedPayloadStatus(block, status, validationErr, latestValidHash), nil
+				return e.validatedPayloadStatus(ctx, block, status, validationErr, latestValidHash)
 			}
 		} else {
 			return &engine_types.PayloadStatus{Status: engine_types.SyncingStatus}, nil
@@ -1242,7 +1222,7 @@ func (e *EngineServer) HandleNewPayload(
 		return nil, err
 	}
 
-	return e.validatedPayloadStatus(block, status, validationErr, latestValidHash), nil
+	return e.validatedPayloadStatus(ctx, block, status, validationErr, latestValidHash)
 }
 
 // payloadWitnessJob carries the witness of a VALID payload out of the engine lock.
@@ -1279,23 +1259,34 @@ func (e *EngineServer) validateChain(ctx context.Context, block *types.Block, wi
 	return result.ValidationStatus, validationErr, result.LatestValidHash, nil
 }
 
-func (e *EngineServer) validatedPayloadStatus(block *types.Block, status execmodule.ExecutionStatus, validationErr *string, latestValidHash common.Hash) *engine_types.PayloadStatus {
+func (e *EngineServer) validatedPayloadStatus(ctx context.Context, block *types.Block, status execmodule.ExecutionStatus, validationErr *string, reportedHash common.Hash) (*engine_types.PayloadStatus, error) {
 	if status == execmodule.ExecutionStatusBadBlock {
-		e.blockDownloader.ReportBadHeader(block.Hash(), latestValidHash, common.Deref(validationErr))
+		ancestor, lookupErr := e.blockDownloader.ResolveValidAncestor(ctx, reportedHash)
+		return e.recordBadBlock(block.Hash(), block.ParentHash(), common.Deref(validationErr), ancestor, lookupErr)
 	}
 
 	resp := &engine_types.PayloadStatus{Status: convertGrpcStatusToEngineStatus(status)}
-	switch resp.Status {
-	case engine_types.ValidStatus:
-		resp.LatestValidHash = &latestValidHash
-	case engine_types.InvalidStatus:
-		resp.LatestValidHash = latestValidOrNull(latestValidHash)
+	if resp.Status == engine_types.ValidStatus {
+		resp.LatestValidHash = &reportedHash
 	}
 	if validationErr != nil {
 		resp.ValidationError = engine_types.NewStringifiedErrorFromString(*validationErr)
 	}
 
-	return resp
+	return resp, nil
+}
+
+func (e *EngineServer) recordBadBlock(hash, parent common.Hash, reason string, ancestor engine_block_downloader.ValidAncestor, err error) (*engine_types.PayloadStatus, error) {
+	// Cache the rejection before returning an error so body requests still hide the block.
+	latestValidHash := e.blockDownloader.ReportBadHeaderWithParent(hash, parent, ancestor, reason)
+	if err != nil {
+		return nil, err
+	}
+	status := &engine_types.PayloadStatus{Status: engine_types.InvalidStatus, LatestValidHash: latestValidHash}
+	if reason != "" {
+		status.ValidationError = engine_types.NewStringifiedErrorFromString(reason)
+	}
+	return status, nil
 }
 
 // ancestorRejected is the validation error of a block whose ancestor is in the bad-block cache.
@@ -1304,13 +1295,6 @@ func ancestorRejected(ancestor common.Hash, ancestorErr string) string {
 		return ""
 	}
 	return fmt.Sprintf("ancestor %s rejected: %s", ancestor, ancestorErr)
-}
-
-func latestValidOrNull(h common.Hash) *common.Hash {
-	if h == (common.Hash{}) {
-		return nil
-	}
-	return &h
 }
 
 func convertGrpcStatusToEngineStatus(status execmodule.ExecutionStatus) engine_types.EngineStatus {
@@ -1409,14 +1393,9 @@ func (e *EngineServer) HandleForkChoice(
 		return nil, &engine_helpers.ReorgTooDeepErr
 	}
 	if status == execmodule.ExecutionStatusMissingSegment && result.MissingHash != (common.Hash{}) {
-		if bad, lastValidHash, ancestorErr := e.blockDownloader.IsBadHeader(result.MissingHash); bad {
-			validationErr := ancestorRejected(result.MissingHash, ancestorErr)
-			e.blockDownloader.ReportBadHeader(headerHash, lastValidHash, validationErr)
-			invalid := &engine_types.PayloadStatus{Status: engine_types.InvalidStatus, LatestValidHash: latestValidOrNull(lastValidHash)}
-			if validationErr != "" {
-				invalid.ValidationError = engine_types.NewStringifiedErrorFromString(validationErr)
-			}
-			return invalid, nil
+		if entry, bad := e.blockDownloader.BadHeader(result.MissingHash); bad {
+			ancestor, lookupErr := e.blockDownloader.ValidAncestorForBadPayload(ctx, entry, common.Hash{})
+			return e.recordBadBlock(headerHash, header.ParentHash, ancestorRejected(result.MissingHash, entry.ValidationErr), ancestor, lookupErr)
 		}
 		if !e.test && e.blockDownloader.StartDownloading(result.MissingHash, nil, engine_block_downloader.FcuTrigger) {
 			e.logger.Warn(fmt.Sprintf("[%s] Fork choice: need to recover missing segment", logPrefix), "headerHash", headerHash, "missingHash", result.MissingHash)
@@ -1429,19 +1408,9 @@ func (e *EngineServer) HandleForkChoice(
 		return &engine_types.PayloadStatus{Status: engine_types.SyncingStatus}, nil
 	}
 	if status == execmodule.ExecutionStatusBadBlock {
-		// The executor can return a recovery checkpoint. If it differs from the
-		// requested head's parent, latestValidHash is null because the checkpoint
-		// alone cannot tell us where the valid chain ends.
-		var lastValid common.Hash
-		if result.LatestValidHash == header.ParentHash {
-			lastValid = header.ParentHash
-		}
-		e.blockDownloader.ReportBadHeader(headerHash, lastValid, result.ValidationError)
-		invalid := &engine_types.PayloadStatus{Status: engine_types.InvalidStatus, LatestValidHash: latestValidOrNull(lastValid)}
-		if result.ValidationError != "" {
-			invalid.ValidationError = engine_types.NewStringifiedErrorFromString(result.ValidationError)
-		}
-		return invalid, nil
+		ancestorHash := chainreader.ForkChoiceValidAncestor(header.ParentHash, result.LatestValidHash)
+		ancestor, lookupErr := e.blockDownloader.ResolveValidAncestor(ctx, ancestorHash)
+		return e.recordBadBlock(headerHash, header.ParentHash, result.ValidationError, ancestor, lookupErr)
 	}
 	payloadStatus := &engine_types.PayloadStatus{
 		Status:          convertGrpcStatusToEngineStatus(status),

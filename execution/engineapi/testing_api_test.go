@@ -77,11 +77,16 @@ type stubExecutionModule struct {
 	readyFunc              func(ctx context.Context) (bool, error)
 	isCanonicalHashFunc    func(ctx context.Context, hash common.Hash) (bool, error)
 	isValidatedFunc        func(hash common.Hash) bool
+	purgeBadBlockErr       error
 
 	getPayloadBodiesByHashFunc func(ctx context.Context, hashes []common.Hash) ([]*execmodule.PayloadBody, error)
 }
 
 var _ execmodule.ExecutionModule = (*stubExecutionModule)(nil)
+
+func (s *stubExecutionModule) PurgeBadBlock(context.Context, common.Hash, uint64) error {
+	return s.purgeBadBlockErr
+}
 
 func (s *stubExecutionModule) GetHeader(ctx context.Context, blockHash *common.Hash, blockNumber *uint64) (*types.Header, error) {
 	if s.getHeaderFunc != nil {
@@ -1869,7 +1874,7 @@ func TestDecodePayloadTransactionsReportsTheFirstInvalidTx(t *testing.T) {
 		{"Amsterdam state gas over block limit", []hexutil.Bytes{signed(30_000_001)}, true, protocol.ErrGasLimitReached.Error()},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, _, _, status := srv.decodePayloadTransactions(test.raw, 30_000_000, test.amsterdam, false, nil)
+			_, _, status := srv.decodePayloadTransactions(test.raw, 30_000_000, test.amsterdam)
 			require.NotNil(t, status)
 			require.Equal(t, engine_types.InvalidStatus, status.Status)
 			require.ErrorContains(t, status.ValidationError.Error(), test.want)
@@ -1904,7 +1909,7 @@ func TestDecodePayloadTransactionsAcrossChunks(t *testing.T) {
 	srv := NewEngineServer(log.New(), config, &stubExecutionModule{}, nil, false, false, false, true, nil, nil, 0, 0)
 
 	t.Run("every tx decoded in order", func(t *testing.T) {
-		_, transactions, _, status := srv.decodePayloadTransactions(payload(), 30_000_000, false, false, nil)
+		_, transactions, status := srv.decodePayloadTransactions(payload(), 30_000_000, false)
 		require.Nil(t, status)
 		require.Len(t, transactions, n)
 		for i, txn := range transactions {
@@ -1933,7 +1938,7 @@ func TestDecodePayloadTransactionsAcrossChunks(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			raw := payload()
 			test.mark(raw)
-			_, _, _, status := srv.decodePayloadTransactions(raw, 30_000_000, false, false, nil)
+			_, _, status := srv.decodePayloadTransactions(raw, 30_000_000, false)
 			require.NotNil(t, status)
 			require.Equal(t, engine_types.InvalidStatus, status.Status)
 			require.ErrorContains(t, status.ValidationError.Error(), test.want)
