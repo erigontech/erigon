@@ -24,7 +24,9 @@ import (
 	"testing"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -88,6 +90,64 @@ func TestJumpdestCacheRequiresMatchingCodeHash(t *testing.T) {
 	contract.jumpdestAnalysis()
 	if _, ok := jumpDestCache.Get(key[:]); !ok {
 		t.Fatal("missing cached analysis for the matching code hash")
+	}
+}
+
+type codeChangeOnRead struct {
+	state.NoopReader
+	current, next accounts.Code
+	versions      *state.VersionMap
+}
+
+func (r *codeChangeOnRead) ReadAccountData(accounts.Address) (*accounts.Account, error) {
+	return &accounts.Account{CodeHash: r.current.Hash}, nil
+}
+
+func (r *codeChangeOnRead) ReadAccountCode(addr accounts.Address) ([]byte, error) {
+	r.current = r.next
+	r.versions.WriteCode(addr, state.Version{TxIndex: 0}, r.current, true)
+	return r.current.Bytes, nil
+}
+
+func TestJumpdestCacheAfterSpeculativeCodeRead(t *testing.T) {
+	original := accounts.NewCode([]byte{byte(STOP), byte(JUMPDEST)})
+	const nextDest = 64 // First position in the second bitmap word.
+	nextBytes := make([]byte, nextDest+1)
+	nextBytes[nextDest] = byte(JUMPDEST)
+	next := accounts.NewCode(nextBytes)
+	addr := accounts.InternAddress([20]byte{1})
+
+	for _, name := range []string{"cold", "prewarmed"} {
+		t.Run(name, func(t *testing.T) {
+			key := original.Hash.Value()
+			jumpDestCache.Delete(key[:])
+			t.Cleanup(func() { jumpDestCache.Delete(key[:]) })
+			if name == "prewarmed" {
+				jumpDestCache.Put(key[:], codeBitmap(original.Bytes), 0)
+			}
+
+			versions := state.NewVersionMap(nil)
+			reader := &codeChangeOnRead{current: original, next: next, versions: versions}
+			tx := state.NewWithVersionMap(reader, versions)
+			t.Cleanup(tx.Close)
+			tx.SetTxContext(1, 1)
+			code, err := tx.ResolveCode(addr, false)
+			require.NoError(t, err)
+
+			// The speculative frame can use either bitmap. Its lookup must stay in bounds.
+			speculative := Contract{Code: code.Bytes, CodeHash: code.Hash}
+			speculative.validJumpdest(uint256.NewInt(nextDest))
+			validity := versions.ValidateReadSet(1, tx.Reads(), func(read, write state.Version) state.VersionValidity {
+				if read == write {
+					return state.VersionValid
+				}
+				return state.VersionInvalid
+			}, false, "")
+			require.Equal(t, state.VersionInvalid, validity)
+
+			fresh := Contract{Code: original.Bytes, CodeHash: original.Hash}
+			require.True(t, fresh.validJumpdest(uint256.NewInt(1)), "the original jump destination must survive the discarded read")
+		})
 	}
 }
 
