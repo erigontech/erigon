@@ -92,30 +92,46 @@ func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bo
 	if err != nil {
 		return nil, nil, err
 	}
-	dstOpts := mdbx2.New(label, logger).Path(to).
+	if err = checkDst(ctx, from, to, label, tables, logger); err != nil {
+		return nil, nil, err
+	}
+	dst, err := mdbx2.New(label, logger).Path(to).
 		PageSize(targetPageSize).
 		MapSize(min(datasize.ByteSize(info.Geo.Upper), targetPageSize<<31)). // mdbx allows at most 2^31 pages
 		GrowthStep(growthStep).
-		WriteMap(true)
-	dst, err := dstOpts.WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.TableCfg{} }).Open(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	existing, err := tablesOnDisk(ctx, dst)
-	dst.Close()
-	if err != nil {
-		return nil, nil, err
-	}
-	for name, cfg := range existing { // the copy would keep the flags of this table, and all its rows if src has no such table
-		if srcCfg, ok := tables[name]; !ok || cfg.Flags != srcCfg.Flags {
-			return nil, nil, fmt.Errorf("table %s in %s is missing or has other flags in %s: copy to a new directory", name, to, from)
-		}
-	}
-	dst, err = dstOpts.WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return tables }).Open(ctx)
+		WriteMap(true).
+		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return tables }).
+		Open(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
 	return src, dst, nil
+}
+
+// checkDst refuses an existing db at to when the copy would keep the flags of one of its tables, or all rows of a table that src doesn't have.
+func checkDst(ctx context.Context, from, to string, label kv.Label, srcTables kv.TableCfg, logger log.Logger) error {
+	exists, err := dir.FileExist(filepath.Join(to, dataFileName))
+	if err != nil || !exists {
+		return err
+	}
+	dst, err := mdbx2.New(label, logger).Path(to).
+		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.TableCfg{} }).
+		Accede(true). // without it, the open changes the geometry of dst
+		Open(ctx)
+	if err != nil {
+		return err
+	}
+	defer dst.Close()
+	dstTables, err := tablesOnDisk(ctx, dst)
+	if err != nil {
+		return err
+	}
+	for name, cfg := range dstTables {
+		if srcCfg, ok := srcTables[name]; !ok || cfg.Flags != srcCfg.Flags {
+			return fmt.Errorf("table %s in %s is missing or has other flags in %s: copy to a new directory", name, to, from)
+		}
+	}
+	return nil
 }
 
 // CompactInPlace rewrites the mdbx db at dbDir without its free pages: it copies
