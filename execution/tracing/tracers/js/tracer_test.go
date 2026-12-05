@@ -379,6 +379,22 @@ func TestFaultStateGasWithoutStep(t *testing.T) {
 	require.JSONEq(t, `[100,200,10,-300]`, string(result))
 }
 
+func TestSetCodeFromEvmdisTracer(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = new(uint64)
+	tracer, err := tracers.New("evmdisTracer", nil, nil)
+	require.NoError(t, err)
+	out, err := runTrace(tracer, testCtx(), config, []byte{byte(vm.PUSH1), 0x42, byte(vm.SETCODEFROM), byte(vm.STOP)})
+	require.NoError(t, err)
+	var ops []struct {
+		Result []string `json:"result"`
+	}
+	require.NoError(t, json.Unmarshal(out, &ops))
+	require.Len(t, ops, 3)
+	require.Equal(t, []string{"42"}, ops[0].Result)
+	require.Equal(t, []string{"0"}, ops[1].Result)
+}
+
 func TestLegacyCallGasUsage(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -600,13 +616,16 @@ func TestTracerInterfaceErrors(t *testing.T) {
 	}{
 		{"null", `null`, "Cannot convert undefined or null to object"},
 		{"undefined", `undefined`, "Cannot convert undefined or null to object"},
-		{"result getter throws", `{get result() { throw 1 }, fault: function() {}}`, "1 at"},
-		{"fault getter throws", `{result: function() {}, get fault() { throw new Error("boom") }}`, "boom"},
-		{"step getter throws", `{result: function() {}, fault: function() {}, get step() { throw new Error("boom") }}`, "boom"},
-		{"accountRead getter throws", `{result: function() {}, fault: function() {}, get accountRead() { throw new Error("boom") }}`, "boom"},
-		{"exit getter throws", `{result: function() {}, fault: function() {}, enter: function() {}, get exit() { throw new Error("boom") }}`, "boom"},
-		{"setup getter throws", `{result: function() {}, fault: function() {}, get setup() { throw new Error("boom") }}`, "boom"},
-		{"result getter recurses", `{get result() { return this.result }, fault: function() {}}`, "maximum call stack size"},
+		{"result getter throws", `{get result() { throw 1 }, fault: function() {}}`, "trace object property result: 1"},
+		{"fault getter throws", `{result: function() {}, get fault() { throw new Error("boom") }}`, "trace object property fault: Error: boom"},
+		{"step getter throws", `{result: function() {}, fault: function() {}, get step() { throw new Error("boom") }}`, "trace object property step: Error: boom"},
+		{"enter getter throws", `{result: function() {}, fault: function() {}, get enter() { throw new Error("boom") }, exit: function() {}}`, "trace object property enter: Error: boom"},
+		{"exit getter throws", `{result: function() {}, fault: function() {}, enter: function() {}, get exit() { throw new Error("boom") }}`, "trace object property exit: Error: boom"},
+		{"accountRead getter throws", `{result: function() {}, fault: function() {}, get accountRead() { throw new Error("boom") }}`, "trace object property accountRead: Error: boom"},
+		{"setup getter throws", `{result: function() {}, fault: function() {}, get setup() { throw new Error("boom") }}`, "trace object property setup: Error: boom"},
+		{"incomplete enter and exit pair before throwing setup getter", `{result: function() {}, fault: function() {}, enter: function() {}, get setup() { throw new Error("boom") }}`, "trace object must expose either both or none of enter() and exit()"},
+		{"missing result before throwing getter", `{get fault() { throw new Error("boom") }}`, "trace object must expose a function result()"},
+		{"result getter recurses", `{get result() { return this.result }, fault: function() {}}`, "trace object property result: tracer exceeded the maximum call stack size"},
 		{"setup recurses", `{result: function() {}, fault: function() {}, setup: function() { this.setup() }}`, "maximum call stack size"},
 		{"primitive", `1`, "trace object must expose a function result()"},
 	}
