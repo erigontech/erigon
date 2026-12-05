@@ -19,6 +19,8 @@ package jsonrpc
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 
 	"google.golang.org/grpc"
@@ -151,7 +153,7 @@ func (api *APIImpl) GetCode(ctx context.Context, address common.Address, blockNr
 
 // GetStorageValues implements eth_getStorageValues. Returns the values of multiple
 // storage slots for multiple accounts in a single request.
-func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Address][]common.Hash, blockNrOrHashArg *rpc.BlockNumberOrHash) (StorageValues, error) {
+func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Address][]StorageKey, blockNrOrHashArg *rpc.BlockNumberOrHash) (StorageValues, error) {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
 	var totalSlots int
 
@@ -176,8 +178,11 @@ func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Ad
 		vals := make([]hexutil.Bytes, len(keys))
 		address := accounts.InternAddress(addr)
 		for i, key := range keys {
-			location := accounts.InternKey(key)
-			res, _, err := reader.ReadAccountStorage(address, location)
+			slot, err := decodeStorageKey(string(key))
+			if err != nil {
+				return nil, err
+			}
+			res, _, err := reader.ReadAccountStorage(address, accounts.InternKey(slot))
 			if err != nil {
 				return nil, err
 			}
@@ -190,17 +195,42 @@ func (api *APIImpl) GetStorageValues(ctx context.Context, requests map[common.Ad
 	return result, nil
 }
 
+// StorageKey is an eth_getStorageValues key: a JSON string, checked as a hex slot by decodeStorageKey.
+type StorageKey string
+
+// UnmarshalJSON rejects null and every other non-string, which would otherwise read as slot zero.
+func (k *StorageKey) UnmarshalJSON(input []byte) error {
+	if len(input) == 0 || input[0] != '"' {
+		return errors.New("storage key must be a hex string")
+	}
+	var s string
+	if err := json.Unmarshal(input, &s); err != nil {
+		return err
+	}
+	*k = StorageKey(s)
+	return nil
+}
+
+// decodeStorageKey parses a storage slot of at most 32 bytes, left-padded to a full word.
+func decodeStorageKey(key string) (common.Hash, error) {
+	keyBytes, err := hexutil.FromHexWithValidation(key)
+	if err != nil {
+		return common.Hash{}, &rpc.InvalidParamsError{Message: "unable to decode storage key: " + hexutil.ErrHexStringInvalid.Error()}
+	}
+	if len(keyBytes) > 32 {
+		return common.Hash{}, &rpc.InvalidParamsError{Message: hexutil.ErrTooBigHexString.Error()}
+	}
+	return common.BytesToHash(keyBytes), nil
+}
+
 // GetStorageAt implements eth_getStorageAt. Returns the value from a storage position at a given address.
 func (api *APIImpl) GetStorageAt(ctx context.Context, address common.Address, index string, blockNrOrHashArg *rpc.BlockNumberOrHash) (common.Hash, error) {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
 	// Validation for index i.e. storage slot is non-standard: it can be interpreted as QUANTITY (stricter) or as DATA (like Hive tests do).
 	// Waiting for a spec, we choose the latter because it's more general, but we check that the length is not greater than 64 hex-digits.
-	indexBytes, err := hexutil.FromHexWithValidation(index)
+	indexHash, err := decodeStorageKey(index)
 	if err != nil {
-		return common.Hash{}, &rpc.InvalidParamsError{Message: "unable to decode storage key: " + hexutil.ErrHexStringInvalid.Error()}
-	}
-	if len(indexBytes) > 32 {
-		return common.Hash{}, &rpc.InvalidParamsError{Message: hexutil.ErrTooBigHexString.Error()}
+		return common.Hash{}, err
 	}
 	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {
@@ -213,7 +243,7 @@ func (api *APIImpl) GetStorageAt(ctx context.Context, address common.Address, in
 		return common.Hash{}, err
 	}
 
-	location := accounts.InternKey(common.BytesToHash(indexBytes))
+	location := accounts.InternKey(indexHash)
 	res, _, err := reader.ReadAccountStorage(accounts.InternAddress(address), location)
 	if err != nil {
 		return common.Hash{}, err
