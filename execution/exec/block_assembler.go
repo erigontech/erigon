@@ -144,15 +144,15 @@ func (ba *BlockAssembler) WriteSets() []*state.WriteSet {
 }
 
 // recordPhase keeps a finished phase's writes for the builder and, for a block with an access list, its I/O.
-func (ba *BlockAssembler) recordPhase(ibs *state.TransactionState, writes *state.WriteSet) {
+func (ba *BlockAssembler) recordPhase(ts *state.TransactionState, writes *state.WriteSet) {
 	ba.writeSets = append(ba.writeSets, writes)
 	if ba.balIO != nil {
-		ibs.MergeTxIOInto(ba.balIO, writes)
+		ts.MergeTxIOInto(ba.balIO, writes)
 	}
 }
 
-func (ba *BlockAssembler) Initialize(ibs *state.TransactionState, tx kv.TemporalTx, logger log.Logger) error {
-	cur := state.AcquireExec(ibs.StateReader(), ibs.BlockState(), ba.Header.Number.Uint64(), -1)
+func (ba *BlockAssembler) Initialize(ts *state.TransactionState, tx kv.TemporalTx, logger log.Logger) error {
+	cur := state.AcquireExec(ts.StateReader(), ts.BlockState(), ba.Header.Number.Uint64(), -1)
 	defer state.ReleaseExec(cur)
 	if err := protocol.InitializeBlockExecution(ba.cfg.Engine,
 		NewChainReader(ba.cfg.ChainConfig, tx, ba.cfg.BlockReader, logger), ba.Header, ba.cfg.ChainConfig, cur, logger, nil); err != nil {
@@ -174,7 +174,7 @@ func (ba *BlockAssembler) AddTransactions(
 	txns types.Transactions,
 	coinbase accounts.Address,
 	vmConfig *vm.Config,
-	ibs *state.TransactionState,
+	ts *state.TransactionState,
 	interrupt *atomic.Bool,
 	logPrefix string,
 	logger log.Logger,
@@ -328,7 +328,7 @@ LOOP:
 
 		// Execute the transaction on its own per-transaction state over the shared
 		// block store; a rejected tx is dropped simply by releasing it.
-		cur := state.AcquireExec(ibs.StateReader(), ibs.BlockState(), header.Number.Uint64(), txnIdx)
+		cur := state.AcquireExec(ts.StateReader(), ts.BlockState(), header.Number.Uint64(), txnIdx)
 		logs, err := commitTx(txn, coinbase, vmConfig, ba.cfg.ChainConfig, cur, ba.AssembledBlock)
 		if err == nil {
 			if ioErr := recordTxIO(cur); ioErr != nil {
@@ -359,7 +359,7 @@ LOOP:
 	return coalescedLogs, done, nil
 }
 
-func (ba *BlockAssembler) AssembleBlock(ibs *state.TransactionState, tx kv.TemporalTx, logger log.Logger) (block *types.Block, err error) {
+func (ba *BlockAssembler) AssembleBlock(ts *state.TransactionState, tx kv.TemporalTx, logger log.Logger) (block *types.Block, err error) {
 	chainReader := NewChainReader(ba.cfg.ChainConfig, tx, ba.cfg.BlockReader, logger)
 
 	if err := ba.cfg.Engine.Prepare(chainReader, ba.Header); err != nil {
@@ -368,8 +368,8 @@ func (ba *BlockAssembler) AssembleBlock(ibs *state.TransactionState, tx kv.Tempo
 
 	// Set block-end tx context so that system-call I/O (withdrawals, EIP-7002,
 	// EIP-7251, etc.) is recorded at TxIndex = len(userTxns), matching the
-	// validator path (exec3_parallel.go: ibs.WithTxContext(finalVersion.BlockNum, finalVersion.TxIndex)).
-	cur := state.AcquireExec(ibs.StateReader(), ibs.BlockState(), ba.Header.Number.Uint64(), len(ba.Txns))
+	// validator path (exec3_parallel.go: ts.WithTxContext(finalVersion.BlockNum, finalVersion.TxIndex)).
+	cur := state.AcquireExec(ts.StateReader(), ts.BlockState(), ba.Header.Number.Uint64(), len(ba.Txns))
 	defer state.ReleaseExec(cur)
 	block, ba.Requests, err = protocol.FinalizeBlockExecution(ba.cfg.Engine, ba.Header, ba.Txns, ba.Uncles,
 		ba.cfg.ChainConfig, cur, ba.Receipts, ba.Withdrawals, chainReader, true, logger)

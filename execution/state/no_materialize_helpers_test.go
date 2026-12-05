@@ -41,14 +41,14 @@ func (r *staticAccountReader) ReadAccountData(addr accounts.Address) (*accounts.
 
 func newNoMaterializeIBS(reader StateReader) (*TransactionState, *VersionMap) {
 	vm := NewVersionMap(nil)
-	ibs := NewWithVersionMap(reader, vm)
-	return ibs, vm
+	ts := NewWithVersionMap(reader, vm)
+	return ts, vm
 }
 
-func startNoMaterializeTx(ibs *TransactionState, vm *VersionMap, txIndex int) {
-	ibs.Reset()
-	ibs.setVersionMap(vm)
-	ibs.WithTxContext(1, txIndex)
+func startNoMaterializeTx(ts *TransactionState, vm *VersionMap, txIndex int) {
+	ts.Reset()
+	ts.setVersionMap(vm)
+	ts.WithTxContext(1, txIndex)
 }
 
 type countingAccountReader struct {
@@ -66,14 +66,14 @@ func (r *countingAccountReader) ReadAccountData(addr accounts.Address) (*account
 func TestNoMaterializeReadsCommittedAccountOncePerTx(t *testing.T) {
 	absent := accounts.InternAddress([20]byte{0xCD})
 	reader := &countingAccountReader{staticAccountReader: staticAccountReader{addr: accounts.InternAddress([20]byte{0xAB})}}
-	ibs, vm := newNoMaterializeIBS(reader)
-	defer ibs.Close()
-	startNoMaterializeTx(ibs, vm, 0)
+	ts, vm := newNoMaterializeIBS(reader)
+	defer ts.Close()
+	startNoMaterializeTx(ts, vm, 0)
 
-	_, _, _, seeded, err := seedOrigin(ibs, absent)
+	_, _, _, seeded, err := seedOrigin(ts, absent)
 	require.NoError(t, err)
 	require.False(t, seeded)
-	acc, _, _, err := ibs.accountBase(absent, true)
+	acc, _, _, err := ts.accountBase(absent, true)
 	require.NoError(t, err)
 	require.Nil(t, acc)
 	require.Equal(t, 1, reader.reads)

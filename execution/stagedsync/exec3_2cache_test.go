@@ -132,29 +132,29 @@ func TestCrossBlockTimingRace(t *testing.T) {
 
 	// Sanity check: a plain domain reader (no buffering) still sees zero —
 	// the timing hole is real without rs.accounts.
-	ibsRaw := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
-	defer ibsRaw.Close()
-	rawBal, err := ibsRaw.GetBalance(addr)
+	tsRaw := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
+	defer tsRaw.Close()
+	rawBal, err := tsRaw.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(0), rawBal.Uint64(),
 		"plain domain reader must NOT see block N's balance yet (the timing hole)")
 
 	// Simulate ApplyStateWrites completing (domain apply catches up).
-	ibsApply := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
-	ibsApply.WithTxContext(1, 0)
-	err = ibsApply.SetBalance(addr, *uint256.NewInt(500), tracing.BalanceChangeUnspecified)
+	tsApply := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
+	tsApply.WithTxContext(1, 0)
+	err = tsApply.SetBalance(addr, *uint256.NewInt(500), tracing.BalanceChangeUnspecified)
 	require.NoError(t, err)
-	err = ibsApply.SetNonce(addr, 7, tracing.NonceChangeUnspecified)
+	err = tsApply.SetNonce(addr, 7, tracing.NonceChangeUnspecified)
 	require.NoError(t, err)
-	writes, err := ibsApply.FinalizedWrites(&chain.Rules{})
+	writes, err := tsApply.FinalizedWrites(&chain.Rules{})
 	require.NoError(t, err)
 	require.NoError(t, state.ApplyWrites(writes, domains, tx, 0, 1, false))
-	ibsApply.Close()
+	tsApply.Close()
 
 	// After domain apply, plain reader must see the correct value.
-	ibsRawAfter := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
-	defer ibsRawAfter.Close()
-	rawBalAfter, err := ibsRawAfter.GetBalance(addr)
+	tsRawAfter := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
+	defer tsRawAfter.Close()
+	rawBalAfter, err := tsRawAfter.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(500), rawBalAfter.Uint64(),
 		"after domain apply, plain reader must see block N's balance")

@@ -78,21 +78,23 @@ func TestHistoryTaskSeedsTheFirstTaskOrigin(t *testing.T) {
 			if wrapped {
 				sr = state.NewPrevBlockReader(reader, state.NewPrevBlockList())
 			}
-			ibs := state.New(sr)
-			defer ibs.Close()
+			ts := state.New(sr)
+			defer ts.Close()
 			task := &exec.TxTask{
-				Header:     &types.Header{Number: *uint256.NewInt(1)},
-				TxNum:      blockStart + uint64(txIndex) + 1,
-				TxIndex:    -1,
-				Index:      txIndex - c.firstTask,
-				Logger:     log.New(),
-				BlockState: &state.BlockState{VersionMap: versionMap},
+				BlockContext: &exec.BlockContext{
+					Header:     &types.Header{Number: *uint256.NewInt(1)},
+					Logger:     log.New(),
+					BlockState: &state.BlockState{VersionMap: versionMap},
+				},
+				TxNum:   blockStart + uint64(txIndex) + 1,
+				TxIndex: -1,
+				Index:   txIndex - c.firstTask,
 			}
 			reader.SetTxNum(task.TxNum)
-			require.NoError(t, task.Reset(&vm.EVM{}, ibs, nil))
-			nonce, err := ibs.GetNonce(addr)
+			require.NoError(t, task.Reset(&vm.EVM{}, ts, nil))
+			nonce, err := ts.GetNonce(addr)
 			require.NoError(t, err)
-			_, err = ibs.FinalizedWrites(&chain.Rules{})
+			_, err = ts.FinalizedWrites(&chain.Rules{})
 			require.NoError(t, err)
 			return nonce
 		}

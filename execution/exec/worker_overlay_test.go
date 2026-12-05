@@ -176,7 +176,7 @@ func TestRunTxTaskWithoutRoTxIsOperational(t *testing.T) {
 	w := NewWorkerContext(context.Background(), true, NewWorkerMetrics(), nil, nil, chain.AllProtocolChanges, nil, nil, datadir.Dirs{}, log.New())
 	w.stateReader = state.NewNoopReader()
 
-	res := w.RunTxTaskNoLock(&TxTask{})
+	res := w.RunTxTaskNoLock(&TxTask{BlockContext: &BlockContext{}})
 
 	require.Error(t, res.Err)
 	require.True(t, res.Operational)

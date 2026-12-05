@@ -44,27 +44,6 @@ import (
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
 
-// Executable is a task's runnable aspect: the state transition. TxTask is the sole
-// production implementation; executor unit tests supply their own (op-replay
-// scheduler simulation, worker cancellation) by embedding *TxTask for the config and
-// overriding Execute. It is the one extensibility point the executor needs.
-type Executable interface {
-	Execute(evm *vm.EVM,
-		engine rules.Engine,
-		genesis *types.Genesis,
-		ibs *state.TransactionState,
-		chainConfig *chain.Config,
-		chainReader rules.ChainReader,
-		dirs datadir.Dirs) *TxResult
-
-	// Reset configures evm/ibs for this task before Execute; a test wrapper may
-	// override it to inject a reset failure.
-	Reset(evm *vm.EVM, ibs *state.TransactionState, callTracer *calltracer.CallTracer) error
-
-	// Task returns the concrete per-transaction config this runnable executes.
-	Task() *TxTask
-}
-
 // TxResult is the ouput of the task execute process
 type TxResult struct {
 	*TxTask
@@ -181,48 +160,65 @@ type BlockResult struct {
 
 type ApplyMessage func(evm *vm.EVM, msg protocol.Message, gp *protocol.GasPool, refunds bool, gasBailout bool) (*evmtypes.ExecutionResult, error)
 
-// TxTask is one transaction, or the init or end of a block, run by an execution worker.
-type TxTask struct {
-	TxNum            uint64
-	TxIndex          int // -1 for block initialisation
-	Header           *types.Header
-	Txs              types.Transactions
-	Uncles           []*types.Header
-	Withdrawals      types.Withdrawals
-	EvmBlockContext  evmtypes.BlockContext
-	HistoryExecution bool // use history reader for that txn instead of state reader
+// BlockContext is the per-block configuration shared by every task of a block: the
+// immutable block inputs, the execution mode, and the block's shared store. It is
+// built once and embedded (by pointer) into each TxTask, and so into each TxResult,
+// giving a config -> task -> result flow without copying the block fields per tx.
+type BlockContext struct {
+	Header          *types.Header
+	Txs             types.Transactions
+	Uncles          []*types.Header
+	Withdrawals     types.Withdrawals
+	EvmBlockContext evmtypes.BlockContext
+	// HistoryExecution routes reads through the history reader (catch-up before the
+	// committed txNum) instead of the state reader.
+	HistoryExecution bool
 
-	Tracer *calltracer.CallTracer
 	Hooks  *tracing.Hooks
 	Config *chain.Config
 	Engine rules.Engine
 	Logger log.Logger
-	Trace  bool
 
-	// Index, Incarnation, DeferFinalization and BlockState are the parallel
-	// executor's per-dispatch fields; zero/nil on serial, historical and standalone
-	// runs. DeferFinalization, when set, defers fee calculation and PostApplyMessage
-	// to the apply loop and carries the read-dependency verdict.
-	Index             int
-	Incarnation       state.Incarnation
+	// DeferFinalization selects the parallel execution mode: fee calculation and
+	// PostApplyMessage are deferred to the apply loop and the read-dependency verdict
+	// is carried out of Execute.
 	DeferFinalization bool
 	// BlockState is the block's shared store the per-run state is constructed over,
 	// or nil for a standalone run that uses a private store.
 	BlockState *state.BlockState
 
+	rules *chain.Rules
+}
+
+// TxTask is one transaction, or the init or end of a block, run by an execution worker.
+type TxTask struct {
+	*BlockContext
+	TxNum   uint64
+	TxIndex int // -1 for block initialisation
+
+	Tracer *calltracer.CallTracer
+	Trace  bool
+
+	// Index and Incarnation are the parallel executor's per-dispatch fields; zero on
+	// serial, historical and standalone runs.
+	Index       int
+	Incarnation state.Incarnation
+
 	message      *types.Message
 	signer       *types.Signer
 	dependencies []int
-	rules        *chain.Rules
 }
 
-// Task implements Executable: TxTask is its own config.
-func (t *TxTask) Task() *TxTask { return t }
-
-// SetDependencies presets the predecessor task indexes Dependencies returns, instead
-// of deriving them from the engine. Used by executor unit tests to drive the
-// scheduler's dependency handling with a fixed conflict graph.
-func (t *TxTask) SetDependencies(d []int) { t.dependencies = d }
+// NewTask builds the per-transaction task the executor runs: the shared block config
+// plus this tx's position. The executor constructs tasks this way as it initializes a
+// block, so TxTask is never assembled field-by-field outside the exec package.
+func (bc *BlockContext) NewTask(txNum uint64, txIndex int) *TxTask {
+	// Workers share bc, so the rules are cached here, before any task is published.
+	if bc.rules == nil {
+		bc.rules = bc.EvmBlockContext.Rules(bc.Config)
+	}
+	return &TxTask{BlockContext: bc, TxNum: txNum, TxIndex: txIndex}
+}
 
 func (t *TxTask) compare(other *TxTask) int {
 	switch {
@@ -363,11 +359,10 @@ func (t *TxTask) BlockGasLimit() uint64 {
 }
 
 func (t *TxTask) Rules() *chain.Rules {
-	if t.rules == nil {
-		t.rules = t.EvmBlockContext.Rules(t.Config)
+	if t.rules != nil {
+		return t.rules
 	}
-
-	return t.rules
+	return t.EvmBlockContext.Rules(t.Config)
 }
 
 func (t *TxTask) ResetTx(txNum uint64, txIndex int) {
@@ -425,13 +420,13 @@ func (t *TxTask) IsHistoric() bool {
 	return t.HistoryExecution
 }
 
-func (t *TxTask) Reads(ibs *state.TransactionState) state.ReadSet {
-	return ibs.Reads()
+func (t *TxTask) Reads(ts *state.TransactionState) state.ReadSet {
+	return ts.Reads()
 }
 
-// Reset configures evm/ibs for this task. The per-run state is acquired already bound to
+// Reset configures evm/ts for this task. The per-run state is acquired already bound to
 // this task's (blockNum, txIndex) context, so Reset only does the EVM block/tx setup.
-func (t *TxTask) Reset(evm *vm.EVM, ibs *state.TransactionState, callTracer *calltracer.CallTracer) error {
+func (t *TxTask) Reset(evm *vm.EVM, ts *state.TransactionState, callTracer *calltracer.CallTracer) error {
 	if t.TxIndex == -1 {
 		evm.Context.GetHash = t.EvmBlockContext.GetHash
 	}
@@ -449,22 +444,22 @@ func (t *TxTask) Reset(evm *vm.EVM, ibs *state.TransactionState, callTracer *cal
 		if msg != nil {
 			txContext = protocol.NewEVMTxContext(msg)
 		}
-		evm.ResetBetweenBlocks(t.EvmBlockContext, txContext, ibs, vmCfg, t.Rules())
+		evm.ResetBetweenBlocks(t.EvmBlockContext, txContext, ts, vmCfg, t.Rules())
 	}
 
 	if t.BlockState != nil {
 		// Point the per-task reader at this task's block: it reads finished-but-uncommitted
 		// blocks < this one in front of the raw base.
-		if r, ok := ibs.StateReader().(*state.PrevBlockReader); ok {
+		if r, ok := ts.StateReader().(*state.PrevBlockReader); ok {
 			r.SetBlock(t.BlockNumber())
 		}
 		// A history reader at the task's own txNum already holds the writes of the block's earlier
 		// tasks, which the version map supplies; reading where the block's first task starts keeps
 		// the origins it seeds the same for every task.
-		if h, ok := state.HistoryReaderOf(ibs.StateReader()); ok {
+		if h, ok := state.HistoryReaderOf(ts.StateReader()); ok {
 			h.SetTxNum(t.TxNum - uint64(t.Index))
 		}
-		ibs.SetVersion(t.Incarnation)
+		ts.SetVersion(t.Incarnation)
 	}
 
 	return nil
@@ -473,14 +468,22 @@ func (t *TxTask) Reset(evm *vm.EVM, ibs *state.TransactionState, callTracer *cal
 func (t *TxTask) Execute(evm *vm.EVM,
 	engine rules.Engine,
 	genesis *types.Genesis,
-	ibs *state.TransactionState,
+	ts *state.TransactionState,
 	chainConfig *chain.Config,
 	chainReader rules.ChainReader,
 	dirs datadir.Dirs,
 ) *TxResult {
 	var result TxResult
 
-	ibs.SetTrace(t.Trace)
+	if t.DeferFinalization {
+		// Don't run PostApplyMessage during the state transition; the apply loop
+		// handles it in finalize.
+		postApplyMessage := evm.Context.PostApplyMessage
+		evm.Context.PostApplyMessage = nil
+		defer func() { evm.Context.PostApplyMessage = postApplyMessage }()
+	}
+
+	ts.SetTrace(t.Trace)
 
 	rules := t.Rules()
 
@@ -494,15 +497,15 @@ func (t *TxTask) Execute(evm *vm.EVM,
 
 			//fmt.Printf("txNum=%d, blockNum=%d, Genesis\n", t.TxNum, t.BlockNum)
 			if genesis != nil {
-				var genesisIbs *state.TransactionState
-				_, genesisIbs, err = genesiswrite.GenesisToBlock(genesis)
+				var genesisTs *state.TransactionState
+				_, genesisTs, err = genesiswrite.GenesisToBlock(genesis)
 				if err != nil {
 					panic(err)
 				}
 				// Deferred, not closed here: the result's read/write sets are taken
 				// from this state after the switch.
-				defer genesisIbs.Close()
-				ibs = genesisIbs
+				defer genesisTs.Close()
+				ts = genesisTs
 			}
 			// For Genesis, rules should be empty, so that empty accounts can be included
 			rules = &chain.Rules{}
@@ -515,13 +518,13 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		}
 		// Block initialisation
 		// fmt.Printf("txNum=%d, blockNum=%d, initialisation of the block\n", t.TxNum, t.BlockNum)
-		syscall := func(contract accounts.Address, data []byte, ibs *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
+		syscall := func(contract accounts.Address, data []byte, ts *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
 			// Block initialisation runs between transactions, so the worker's EVM is
 			// free: reuse it instead of building one per system call.
-			ret, err := protocol.SysCallContractWithEVM(evm, contract, data, chainConfig, ibs, header, engine, constCall /* constCall */, evm.Config(), getHash)
+			ret, err := protocol.SysCallContractWithEVM(evm, contract, data, chainConfig, ts, header, engine, constCall /* constCall */, evm.Config(), getHash)
 			return ret, err
 		}
-		result.Err = engine.Initialize(chainConfig, chainReader, header, ibs, syscall, t.Logger, nil)
+		result.Err = engine.Initialize(chainConfig, chainReader, header, ts, syscall, t.Logger, nil)
 	case t.IsBlockEnd():
 		if t.BlockNumber() == 0 {
 			break
@@ -548,7 +551,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			var applyErr error
 
 			switch {
-			case t.DeferFinalization && t.ChargesSenderAtValidation(ibs.Incarnation()):
+			case t.DeferFinalization && t.ChargesSenderAtValidation(ts.Incarnation()):
 				applyRes, applyErr = protocol.ApplyMessageChargeSenderAtValidation(evm, message, t.GasPool(), engine)
 			case t.DeferFinalization:
 				applyRes, applyErr = protocol.ApplyMessageNoFeeBurnOrTip(evm, message, t.GasPool(), true, false, engine)
@@ -568,7 +571,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		}()
 
 		if result.Err == nil {
-			result.Logs = ibs.GetLogs(t.TxIndex, t.TxHash(), t.BlockNumber(), t.BlockHash())
+			result.Logs = ts.GetLogs(t.TxIndex, t.TxHash(), t.BlockNumber(), t.BlockHash())
 		}
 
 	}
@@ -578,7 +581,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 	if result.Err != nil && errors.Is(result.Err, protocol.ErrExecPanic) && t.TxIndex >= 0 && !t.IsBlockEnd() {
 		result.Operational = true
 	}
-	if stateErr := ibs.StateReadError(); stateErr != nil && !t.IsBlockEnd() {
+	if stateErr := ts.StateReadError(); stateErr != nil && !t.IsBlockEnd() {
 		result.Operational = true
 		result.Err = stateErr
 	}
@@ -588,14 +591,21 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		// hit a read failure of its own; surface it operationally and drop the
 		// write-set built from it rather than committing a wrong deletion.
 		var stateErr error
-		result.TxOut, stateErr = ibs.FinalizedWrites(rules)
+		result.TxOut, stateErr = ts.FinalizedWrites(rules)
 		if stateErr != nil && !t.IsBlockEnd() {
 			result.Operational = true
 			result.Err = stateErr
 			result.TxOut = nil
 		} else {
-			result.TxIn = ibs.Reads()
+			result.TxIn = ts.Reads()
 		}
+	}
+
+	if t.DeferFinalization {
+		// Carry the read-dependency verdict: >= 0 means the tx read an in-flight or
+		// mid-execution-changed value and must re-execute once that predecessor commits
+		// — a scheduler verdict, not an execution error.
+		result.Dep = ts.DepTxIndex()
 	}
 
 	return &result

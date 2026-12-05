@@ -573,11 +573,11 @@ func TestApplyWritesFoldPrevAfterCreationInUncommittedPriorBlock(t *testing.T) {
 			block1 := NewVersionMap(nil)
 			var block1Folds []func() error
 			runBlock1Tx := func(txIdx int, txNum uint64, body func(*TransactionState) error) {
-				ibs := NewWithVersionMap(reader, block1)
-				t.Cleanup(ibs.Close)
-				ibs.WithTxContext(1, txIdx)
-				require.NoError(t, body(ibs))
-				writes := finalizedWrites(t, ibs, rules)
+				ts := NewWithVersionMap(reader, block1)
+				t.Cleanup(ts.Close)
+				ts.WithTxContext(1, txIdx)
+				require.NoError(t, body(ts))
+				writes := finalizedWrites(t, ts, rules)
 				block1.FlushWrites(writes, true)
 				block1.SealUpTo(txIdx)
 				block1Folds = append(block1Folds, func() error {
@@ -586,17 +586,17 @@ func TestApplyWritesFoldPrevAfterCreationInUncommittedPriorBlock(t *testing.T) {
 			}
 			createdIdx := 0
 			if tc.destructFirst {
-				runBlock1Tx(0, 2, func(ibs *TransactionState) error {
-					_, err := ibs.Selfdestruct(addr, false)
+				runBlock1Tx(0, 2, func(ts *TransactionState) error {
+					_, err := ts.Selfdestruct(addr, false)
 					return err
 				})
 				createdIdx = 1
 			}
-			runBlock1Tx(createdIdx, 3, func(ibs *TransactionState) error {
-				if err := ibs.CreateAccount(addr, true); err != nil {
+			runBlock1Tx(createdIdx, 3, func(ts *TransactionState) error {
+				if err := ts.CreateAccount(addr, true); err != nil {
 					return err
 				}
-				return ibs.SetNonce(addr, 1, tracing.NonceChangeNewContract)
+				return ts.SetNonce(addr, 1, tracing.NonceChangeNewContract)
 			})
 			foldBlock1 := func() {
 				for _, fold := range block1Folds {
@@ -614,11 +614,11 @@ func TestApplyWritesFoldPrevAfterCreationInUncommittedPriorBlock(t *testing.T) {
 			block2Reader.SetBlock(2)
 
 			block2 := NewVersionMap(nil)
-			ibs := NewWithVersionMap(block2Reader, block2)
-			t.Cleanup(ibs.Close)
-			ibs.WithTxContext(2, 0)
-			require.NoError(t, ibs.SetState(addr, key, *uint256.NewInt(7)))
-			writes := finalizedWrites(t, ibs, rules)
+			ts := NewWithVersionMap(block2Reader, block2)
+			t.Cleanup(ts.Close)
+			ts.WithTxContext(2, 0)
+			require.NoError(t, ts.SetState(addr, key, *uint256.NewInt(7)))
+			writes := finalizedWrites(t, ts, rules)
 
 			if tc.inExecWindow {
 				foldBlock1()

@@ -52,9 +52,9 @@ func TestEncodeExistingEmptyRemovals_BailsOnBaseReadError(t *testing.T) {
 	reader := &failingBaseReader{err: readErr}
 	vm := NewVersionMap(nil)
 
-	ibs := NewWithVersionMap(NewVersionedStateReader(0, ReadSet{}, vm, reader), vm)
-	ibs.WithTxContext(1, 0)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(NewVersionedStateReader(0, ReadSet{}, vm, reader), vm)
+	ts.WithTxContext(1, 0)
+	ts.SetVersion(0)
 
 	// A storage write puts the account in the write set without carrying any
 	// balance/nonce/codeHash cell, so emptiness is decided from the base read.
@@ -64,11 +64,11 @@ func TestEncodeExistingEmptyRemovals_BailsOnBaseReadError(t *testing.T) {
 	})
 
 	rules := &chain.Rules{IsSpuriousDragon: true}
-	ibs.encodeExistingEmptyRemovals(rules, writes, nil, nil)
+	ts.encodeExistingEmptyRemovals(rules, writes, nil, nil)
 
 	sd, ok := writes.GetSelfDestruct(addr)
 	require.False(t, ok && sd.Val, "a failed base read must not be rewritten as a self-destruct")
-	require.ErrorIs(t, ibs.StateReadError(), readErr, "the base read error must surface, not be swallowed as an empty account")
+	require.ErrorIs(t, ts.StateReadError(), readErr, "the base read error must surface, not be swallowed as an empty account")
 }
 
 type failingCodeSizeReader struct {
@@ -88,8 +88,8 @@ func TestGetCodeSize_RecordsReadError(t *testing.T) {
 	t.Parallel()
 
 	readErr := errors.New("code size read failed")
-	ibs := New(&failingCodeSizeReader{err: readErr})
-	_, err := ibs.GetCodeSize(getAddress(1))
+	ts := New(&failingCodeSizeReader{err: readErr})
+	_, err := ts.GetCodeSize(getAddress(1))
 	require.ErrorIs(t, err, readErr)
-	require.ErrorIs(t, ibs.StateReadError(), readErr)
+	require.ErrorIs(t, ts.StateReadError(), readErr)
 }
