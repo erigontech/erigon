@@ -2739,12 +2739,21 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 	return nil, nil
 }
 
+var probeFinalizeDouble = dbg.EnvBool("PROBE_FINALIZE_DOUBLE", false)
+
 // advanceCoinbaseAndFinalize runs the in-order tail over the contiguous validated
 // prefix not yet finalized. For each tx it computes the calcFees coinbase credit
 // (flushing the tip and advancing coinbaseFlushedUpTo, which coinbase readers gate
 // on), then runs the finalize tail. Both need the contiguous validated prefix:
 // calcFees needs FeeTipped final, the finalize tail needs the predecessor's receipt.
 func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyTx kv.TemporalTx, stateReader *state.StateReader) (*blockResult, error) {
+	if probeFinalizeDouble {
+		start := time.Now()
+		defer func() {
+			for d := time.Since(start); time.Since(start) < 2*d; {
+			}
+		}()
+	}
 	maxValidated := be.validateTasks.maxComplete()
 	for tx := be.coinbaseFlushedUpTo + 1; tx <= maxValidated; tx++ {
 		// Use the validated snapshot, not be.results[tx]: a concurrent worker may
