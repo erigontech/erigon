@@ -46,12 +46,12 @@ func TestParkDropsTheRunBindings(t *testing.T) {
 	w.chainTx = parkTestTx{}
 	w.rs = state.NewStateV3Buffered(state.NewStateV3(&execctx.SharedDomains{}, false, log.New()))
 
-	ibs := state.New(w.stateReader)
-	defer ibs.Close()
+	ts := state.New(w.stateReader)
+	defer ts.Close()
 	callTracer := calltracer.NewCallTracer(nil)
 	txCtx := evmtypes.TxContext{Origin: accounts.InternAddress(common.HexToAddress("0xbeef"))}
 	blockCtx := evmtypes.BlockContext{GetHash: func(uint64) (common.Hash, error) { return common.Hash{}, nil }}
-	w.evm.ResetBetweenBlocks(blockCtx, txCtx, ibs, vm.Config{Tracer: callTracer.Tracer().Hooks}, blockCtx.Rules(chain.AllProtocolChanges))
+	w.evm.ResetBetweenBlocks(blockCtx, txCtx, ts, vm.Config{Tracer: callTracer.Tracer().Hooks}, blockCtx.Rules(chain.AllProtocolChanges))
 
 	runEVM := w.evm
 	w.Park()

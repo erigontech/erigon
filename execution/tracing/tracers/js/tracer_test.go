@@ -285,12 +285,12 @@ func TestAccountRead(t *testing.T) {
 	}`, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, tracer.OnAccountRead)
-	ibs := state.New(state.NewNoopReader())
-	t.Cleanup(ibs.Close)
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
 	addr := accounts.InternAddress(common.HexToAddress("0x1000"))
 	from := accounts.InternAddress(common.HexToAddress("0x2000"))
-	require.NoError(t, ibs.SetCode(addr, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
-	env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+	require.NoError(t, ts.SetCode(addr, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+	env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
 	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, addr.Value(), nil, 100_000, nil, nil), from)
 	tracer.OnEnterV2(0, byte(vm.CALL), from, addr, false, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, nil)
 	tracer.OnAccountRead(addr)
@@ -406,20 +406,20 @@ func TestLegacyCallGasUsage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tracer, err := newJsTracer("callTracerLegacy", nil, nil)
 			require.NoError(t, err)
-			ibs := state.New(state.NewNoopReader())
-			t.Cleanup(ibs.Close)
+			ts := state.New(state.NewNoopReader())
+			t.Cleanup(ts.Close)
 			parent := accounts.InternAddress(common.HexToAddress("0x2000"))
 			child := accounts.InternAddress(common.HexToAddress("0x1000"))
-			require.NoError(t, ibs.SetCode(parent, []byte{
+			require.NoError(t, ts.SetCode(parent, []byte{
 				byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0),
 				byte(vm.PUSH2), 0x10, 0x00, byte(vm.GAS), byte(vm.CALL), byte(vm.POP), byte(vm.STOP),
 			}, tracing.CodeChangeUnspecified))
 			value := byte(1)
 			if tc.clear {
-				require.NoError(t, ibs.SetState(child, accounts.InternKey(common.Hash{}), *uint256.NewInt(1)))
+				require.NoError(t, ts.SetState(child, accounts.InternKey(common.Hash{}), *uint256.NewInt(1)))
 				value = 0
 			}
-			require.NoError(t, ibs.SetCode(child, []byte{
+			require.NoError(t, ts.SetCode(child, []byte{
 				byte(vm.PUSH1), value, byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.STOP),
 			}, tracing.CodeChangeUnspecified))
 			var childUsage mdgas.MdGasUsage
@@ -431,7 +431,7 @@ func TestLegacyCallGasUsage(t *testing.T) {
 				onExit(depth, output, gasUsed, err, reverted)
 			}
 			blockCtx := evmtypes.BlockContext{Transfer: misc.Transfer}
-			env := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+			env := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
 			tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, parent.Value(), nil, 500_000, nil, nil), accounts.ZeroAddress)
 			_, _, _, err = env.Call(accounts.ZeroAddress, parent, nil,
 				mdgas.MdGas{Execution: 500_000, State: params.StateGasPerStorageSet / 2}, uint256.Int{}, false)
@@ -507,12 +507,12 @@ func TestGetCodeBufferDoesNotAliasState(t *testing.T) {
 	require.NoError(t, err)
 	code := []byte{byte(vm.PUSH1), 0x1, byte(vm.POP), byte(vm.STOP)}
 	want := bytes.Clone(code)
-	ibs := state.New(state.NewNoopReader())
-	t.Cleanup(ibs.Close)
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
 	addr := accounts.InternAddress(common.HexToAddress("0x1000"))
-	require.NoError(t, ibs.SetCode(addr, code, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(addr, code, tracing.CodeChangeUnspecified))
 
-	env := vm.NewEVM(evmtypes.BlockContext{Transfer: misc.Transfer}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+	env := vm.NewEVM(evmtypes.BlockContext{Transfer: misc.Transfer}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
 	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, addr.Value(), nil, 100_000, nil, nil), accounts.ZeroAddress)
 	_, _, _, err = env.Call(accounts.ZeroAddress, addr, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
 	require.NoError(t, err)
@@ -521,7 +521,7 @@ func TestGetCodeBufferDoesNotAliasState(t *testing.T) {
 	require.NoError(t, err)
 	require.JSONEq(t, `true`, string(result))
 
-	got, err := ibs.GetCode(addr)
+	got, err := ts.GetCode(addr)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 }
@@ -616,13 +616,16 @@ func TestTracerInterfaceErrors(t *testing.T) {
 	}{
 		{"null", `null`, "Cannot convert undefined or null to object"},
 		{"undefined", `undefined`, "Cannot convert undefined or null to object"},
-		{"result getter throws", `{get result() { throw 1 }, fault: function() {}}`, "1 at"},
-		{"fault getter throws", `{result: function() {}, get fault() { throw new Error("boom") }}`, "boom"},
-		{"step getter throws", `{result: function() {}, fault: function() {}, get step() { throw new Error("boom") }}`, "boom"},
-		{"accountRead getter throws", `{result: function() {}, fault: function() {}, get accountRead() { throw new Error("boom") }}`, "boom"},
-		{"exit getter throws", `{result: function() {}, fault: function() {}, enter: function() {}, get exit() { throw new Error("boom") }}`, "boom"},
-		{"setup getter throws", `{result: function() {}, fault: function() {}, get setup() { throw new Error("boom") }}`, "boom"},
-		{"result getter recurses", `{get result() { return this.result }, fault: function() {}}`, "maximum call stack size"},
+		{"result getter throws", `{get result() { throw 1 }, fault: function() {}}`, "trace object property result: 1"},
+		{"fault getter throws", `{result: function() {}, get fault() { throw new Error("boom") }}`, "trace object property fault: Error: boom"},
+		{"step getter throws", `{result: function() {}, fault: function() {}, get step() { throw new Error("boom") }}`, "trace object property step: Error: boom"},
+		{"enter getter throws", `{result: function() {}, fault: function() {}, get enter() { throw new Error("boom") }, exit: function() {}}`, "trace object property enter: Error: boom"},
+		{"exit getter throws", `{result: function() {}, fault: function() {}, enter: function() {}, get exit() { throw new Error("boom") }}`, "trace object property exit: Error: boom"},
+		{"accountRead getter throws", `{result: function() {}, fault: function() {}, get accountRead() { throw new Error("boom") }}`, "trace object property accountRead: Error: boom"},
+		{"setup getter throws", `{result: function() {}, fault: function() {}, get setup() { throw new Error("boom") }}`, "trace object property setup: Error: boom"},
+		{"incomplete enter and exit pair before throwing setup getter", `{result: function() {}, fault: function() {}, enter: function() {}, get setup() { throw new Error("boom") }}`, "trace object must expose either both or none of enter() and exit()"},
+		{"missing result before throwing getter", `{get fault() { throw new Error("boom") }}`, "trace object must expose a function result()"},
+		{"result getter recurses", `{get result() { return this.result }, fault: function() {}}`, "trace object property result: tracer exceeded the maximum call stack size"},
 		{"setup recurses", `{result: function() {}, fault: function() {}, setup: function() { this.setup() }}`, "maximum call stack size"},
 		{"primitive", `1`, "trace object must expose a function result()"},
 	}

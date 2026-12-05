@@ -244,35 +244,34 @@ func (it storageStepCountingKV) Next() ([]byte, []byte, error) {
 	return it.KV.Next()
 }
 
-func (tx storageWalkCountingTx) CursorDupSort(table string) (kv.CursorDupSort, error) {
-	c, err := tx.TemporalTx.CursorDupSort(table) //nolint:gocritic // The caller owns the returned cursor.
-	if err != nil {
-		return nil, err
+func (tx storageWalkCountingTx) Cursor(table string) (kv.Cursor, error) {
+	c, err := tx.TemporalTx.Cursor(table) //nolint:gocritic // The caller owns the returned cursor.
+	if err != nil || table != kv.TblStorageVals {
+		return c, err
 	}
-	if table != kv.TblStorageVals {
-		return c, nil
-	}
-	return storageWalkCountingCursor{CursorDupSort: c, walked: tx.walked, stepped: tx.stepped}, nil
+	return storageWalkCountingCursor{Cursor: c, walked: tx.walked, stepped: tx.stepped}, nil
 }
 
 type storageWalkCountingCursor struct {
-	kv.CursorDupSort
+	kv.Cursor
 	walked  func()
 	stepped func()
 }
 
-func (c storageWalkCountingCursor) NextNoDup() ([]byte, []byte, error) {
+func (c storageWalkCountingCursor) Next() ([]byte, []byte, error) {
 	if c.stepped != nil {
 		c.stepped()
 	}
-	return c.CursorDupSort.NextNoDup()
+	return c.Cursor.Next()
 }
 
+// Seek counts a walk of the head: a values key is the 8-byte step followed by the domain key, so a walk seeks the step
+// and an address, once for each step the DB holds. These tests hold one.
 func (c storageWalkCountingCursor) Seek(seek []byte) ([]byte, []byte, error) {
-	if len(seek) == length.Addr {
+	if len(seek) == 8+length.Addr {
 		c.walked()
 	}
-	return c.CursorDupSort.Seek(seek)
+	return c.Cursor.Seek(seek)
 }
 
 // A count over the request's bound stops walking at once: the bound caps the work, not only the answer.
