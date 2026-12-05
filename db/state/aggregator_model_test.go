@@ -326,16 +326,40 @@ func (r *aggModelRun) buildFiles() {
 	r.noErr(r.agg.BuildFiles(r.db, r.committed.model.head, r.final-1))
 }
 
+// prune runs a full prune or one small batch of 1-4 rows per table, and checks that it removes DB rows below the files.
 func (r *aggModelRun) prune(in *opInput) {
 	r.commit()
-	timeout := time.Hour
-	if in.next()%2 == 0 {
-		timeout = time.Nanosecond
-	}
+	c := in.next()
 	r.noErr(r.db.UpdateTemporal(r.ctx, func(tx kv.TemporalRwTx) error {
-		_, err := tx.PruneSmallBatches(r.ctx, timeout)
-		return err
+		before := r.prunable(tx)
+		if c%2 == 0 {
+			prunedNothing, err := state.PruneForTest(r.ctx, tx, uint64(1+c/2%4))
+			if err == nil && prunedNothing && len(before) > 0 {
+				r.fail("small prune batch removed nothing, DB rows below files: %v", before)
+			}
+			return err
+		}
+		if _, err := tx.PruneSmallBatches(r.ctx, time.Hour); err != nil {
+			return err
+		}
+		if left := r.prunable(tx); len(left) > 0 {
+			r.fail("full prune left DB rows below files: %v", left)
+		}
+		return nil
 	}))
+}
+
+// prunable lists the model domains whose DB history has rows below the end of the state files.
+func (r *aggModelRun) prunable(tx kv.TemporalTx) (domains []kv.Domain) {
+	stateFilesEnd := tx.Debug().TxNumsInFiles(kv.StateDomains...)
+	for _, domain := range modelDomains {
+		has, err := tx.Debug().HistoryRecordedInDB(domain, 0, min(stateFilesEnd, tx.Debug().TxNumsInFiles(domain)))
+		r.noErr(err)
+		if has {
+			domains = append(domains, domain)
+		}
+	}
+	return domains
 }
 
 // interruptBuild stops a build at one of its maintenance points, then restarts.
@@ -425,21 +449,27 @@ func (r *aggModelRun) reads(tx kv.TemporalTx) string {
 	return b.String()
 }
 
-// check compares what a reader sees with the model.
+// check compares what the batch and a new reader see with the model: the reader sees only committed data.
 func (r *aggModelRun) check() {
 	r.t.Helper()
-	if r.tx != nil {
-		for d, domain := range modelDomains {
-			for k := range modelKeys {
-				v, _, err := r.sd.GetLatest(domain, r.tx, modelKey(d, k))
-				r.noErr(err)
-				if want := r.model.latest(d, k); !bytes.Equal(v, want) {
-					r.fail("%s key %d in the batch: latest %x, want %x", domain, k, v, want)
-				}
-			}
-		}
+	if r.tx == nil {
+		r.checkReader(&r.model)
 		return
 	}
+	for d, domain := range modelDomains {
+		for k := range modelKeys {
+			v, _, err := r.sd.GetLatest(domain, r.tx, modelKey(d, k))
+			r.noErr(err)
+			if want := r.model.latest(d, k); !bytes.Equal(v, want) {
+				r.fail("%s key %d in the batch: latest %x, want %x", domain, k, v, want)
+			}
+		}
+	}
+	r.checkReader(&r.committed.model)
+}
+
+func (r *aggModelRun) checkReader(m *aggModel) {
+	r.t.Helper()
 	tx, err := r.db.BeginTemporalRo(r.ctx)
 	r.noErr(err)
 	defer tx.Rollback()
@@ -457,7 +487,7 @@ func (r *aggModelRun) check() {
 			r.fail("%s: files end %d, above final %d", domain, filesEnd, r.final)
 		}
 		for k := range modelKeys {
-			for _, w := range r.model.writes[d][k] {
+			for _, w := range m.writes[d][k] {
 				if w.txNum < filesEnd {
 					continue
 				}
@@ -468,30 +498,30 @@ func (r *aggModelRun) check() {
 				}
 			}
 		}
-		above, err := tx.Debug().HistoryRecordedInDB(domain, r.model.head, math.MaxUint64)
+		above, err := tx.Debug().HistoryRecordedInDB(domain, m.head, math.MaxUint64)
 		r.noErr(err)
 		if above {
-			r.fail("%s: data above head %d", domain, r.model.head)
+			r.fail("%s: data above head %d", domain, m.head)
 		}
 		for k := range modelKeys {
 			key := modelKey(d, k)
 			v, _, err := tx.GetLatest(domain, key, kv.GetLatestOptions{})
 			r.noErr(err)
-			if want := r.model.latest(d, k); !bytes.Equal(v, want) {
+			if want := m.latest(d, k); !bytes.Equal(v, want) {
 				r.fail("%s key %d: latest %x, want %x", domain, k, v, want)
 			}
 			// As-of reads change only after a write, so these txNums check them all.
-			points := []uint64{0, filesEnd - 1, filesEnd, r.final, r.model.head}
-			for _, w := range r.model.writes[d][k] {
+			points := []uint64{0, filesEnd - 1, filesEnd, r.final, m.head}
+			for _, w := range m.writes[d][k] {
 				points = append(points, w.txNum, w.txNum+1)
 			}
 			for _, ts := range points {
-				if ts > r.model.head {
+				if ts > m.head {
 					continue
 				}
 				v, _, err := tx.GetAsOf(domain, key, ts)
 				r.noErr(err)
-				if want := r.model.asOf(d, k, ts); !bytes.Equal(v, want) {
+				if want := m.asOf(d, k, ts); !bytes.Equal(v, want) {
 					r.fail("%s key %d: as of %d %x, want %x", domain, k, ts, v, want)
 				}
 			}
@@ -526,6 +556,9 @@ func (in *opInput) next() byte {
 	in.data = in.data[1:]
 	return b
 }
+
+// aggModelOpsBytes bounds an operation stream: each check reads every write, so time grows with its square.
+const aggModelOpsBytes = 300
 
 var aggModelOps = [...]string{"write", "write", "write", "write", "commit", "unwind", "finalize", "finalize", "build", "build", "merge", "prune", "interrupt build", "interrupt merge", "restart", "refill receipts"}
 
@@ -572,7 +605,7 @@ func TestAggregatorModel(t *testing.T) {
 	for seed := range uint64(20) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			rnd := rand.New(rand.NewPCG(seed, seed))
-			data := make([]byte, 300)
+			data := make([]byte, aggModelOpsBytes)
 			for i := range data {
 				data[i] = byte(rnd.Uint32())
 			}
@@ -583,5 +616,7 @@ func TestAggregatorModel(t *testing.T) {
 
 func FuzzAggregatorModel(f *testing.F) {
 	f.Add([]byte{0, 1, 2, 5, 7, 0, 8})
-	f.Fuzz(checkAggregatorModel)
+	f.Fuzz(func(t *testing.T, data []byte) {
+		checkAggregatorModel(t, data[:min(len(data), aggModelOpsBytes)])
+	})
 }
