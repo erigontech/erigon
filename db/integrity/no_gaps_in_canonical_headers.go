@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -64,19 +65,7 @@ func NoGapsInCanonicalHeaders(ctx context.Context, db kv.RoDB, br dbservices.Ful
 		default:
 		}
 
-		hash, ok, err := br.CanonicalHash(ctx, tx, i)
-		if err != nil {
-			return errors.Join(err, probs.verdict(string(HeaderNoGaps)))
-		}
-		if !ok || hash == (common.Hash{}) {
-			if err := probs.report(failFast, fmt.Errorf("canonical marker not found: %d", i)); err != nil {
-				return err
-			}
-			// Without a hash there is nothing to read the header and body with; reading them anyway
-			// reports the same gap again.
-			continue
-		}
-		if err := checkBlock(tx, hash, i); err != nil {
+		if err := checkBlock(ctx, tx, br, i); err != nil {
 			if err := probs.report(failFast, fmt.Errorf("block %d: %w", i, err)); err != nil {
 				return err
 			}
@@ -85,10 +74,24 @@ func NoGapsInCanonicalHeaders(ctx context.Context, db kv.RoDB, br dbservices.Ful
 	return probs.verdict(string(HeaderNoGaps))
 }
 
-func checkBlock(tx kv.Tx, hash common.Hash, blockNum uint64) error {
-	header := rawdb.ReadHeader(tx, hash, blockNum)
-	if header == nil {
+func checkBlock(ctx context.Context, tx kv.Tx, br dbservices.FullBlockReader, blockNum uint64) error {
+	hash, ok, err := br.CanonicalHash(ctx, tx, blockNum)
+	if err != nil {
+		return err
+	}
+	if !ok || hash == (common.Hash{}) {
+		return errors.New("canonical marker not found")
+	}
+	headerRLP, err := tx.GetOne(kv.Headers, dbutils.HeaderKey(blockNum, hash))
+	if err != nil {
+		return err
+	}
+	if len(headerRLP) == 0 {
 		return errors.New("header not found")
+	}
+	var header types.Header
+	if err := rlp.DecodeBytes(headerRLP, &header); err != nil {
+		return err
 	}
 	key := dbutils.BlockBodyKey(blockNum, hash)
 	body, err := rawdb.ReadBodyForStorageByKey(tx, key)

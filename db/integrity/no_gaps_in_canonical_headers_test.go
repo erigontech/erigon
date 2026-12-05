@@ -80,7 +80,7 @@ func TestNoGapsInCanonicalHeadersFailFastStopsAtTheFirstGap(t *testing.T) {
 
 	err := NoGapsInCanonicalHeaders(ctx, db, everyMarkerMissing{}, true)
 
-	require.ErrorContains(t, err, "canonical marker not found: 1")
+	require.ErrorContains(t, err, "block 1: canonical marker not found")
 }
 
 type cancelOnRead struct {
@@ -269,6 +269,9 @@ func TestNoGapsInCanonicalHeadersReportsBlockProblems(t *testing.T) {
 		"missing header": {func(tx kv.RwTx, hashes []common.Hash, _ []types.BaseTxnID) error {
 			return tx.Delete(kv.Headers, dbutils.HeaderKey(2, hashes[2]))
 		}, "block 2: header not found"},
+		"undecodable header": {func(tx kv.RwTx, hashes []common.Hash, _ []types.BaseTxnID) error {
+			return tx.Put(kv.Headers, dbutils.HeaderKey(2, hashes[2]), []byte{0xff})
+		}, "block 2: rlp: "},
 		"missing body": {func(tx kv.RwTx, hashes []common.Hash, _ []types.BaseTxnID) error {
 			return tx.Delete(kv.BlockBody, dbutils.BlockBodyKey(2, hashes[2]))
 		}, "block 2: body not found"},
@@ -305,30 +308,40 @@ func TestNoGapsInCanonicalHeadersReportsTxnIDOverflow(t *testing.T) {
 	}
 }
 
-type failingReadDB struct{ kv.RoDB }
+type failingReadDB struct {
+	kv.RoDB
+	table string
+}
 
 func (d failingReadDB) BeginRo(ctx context.Context) (kv.Tx, error) {
 	tx, err := d.RoDB.BeginRo(ctx)
-	return failingReadTx{tx}, err
+	return failingReadTx{tx, d.table}, err
 }
 
-type failingReadTx struct{ kv.Tx }
+type failingReadTx struct {
+	kv.Tx
+	table string
+}
 
 func (t failingReadTx) GetOne(table string, key []byte) ([]byte, error) {
-	if table == kv.EthTx {
+	if table == t.table {
 		return nil, errNoGapsRead
 	}
 	return t.Tx.GetOne(table, key)
 }
 
-func TestNoGapsInCanonicalHeadersReportsReadError(t *testing.T) {
+func TestNoGapsInCanonicalHeadersReportsReadErrors(t *testing.T) {
 	db, _, _ := storeNoGapsChain(t, 3, 3, legacyTxn, false)
+	for _, table := range []string{kv.HeaderCanonical, kv.Headers, kv.EthTx} {
+		t.Run(table, func(t *testing.T) {
+			ro := failingReadDB{db, table}
+			require.ErrorIs(t, NoGapsInCanonicalHeaders(t.Context(), ro, dbCanonicalBlocks{}, true), errNoGapsRead)
 
-	err := NoGapsInCanonicalHeaders(t.Context(), failingReadDB{db}, dbCanonicalBlocks{}, true)
-	require.ErrorIs(t, err, errNoGapsRead)
-
-	err = NoGapsInCanonicalHeaders(t.Context(), failingReadDB{db}, dbCanonicalBlocks{}, false)
-	require.ErrorIs(t, err, ErrIntegrity)
+			err := NoGapsInCanonicalHeaders(t.Context(), ro, dbCanonicalBlocks{}, false)
+			require.ErrorIs(t, err, ErrIntegrity)
+			require.ErrorContains(t, err, "found 2 problem(s)")
+		})
+	}
 }
 
 func TestNoGapsInCanonicalHeadersReturnsSetupErrors(t *testing.T) {
