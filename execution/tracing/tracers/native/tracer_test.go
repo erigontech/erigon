@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/rpc/jsonstream"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -195,36 +196,22 @@ func TestFlatCallTracerTopLevelPrecompile(t *testing.T) {
 // trace RPC handler uses: a timeout watchdog goroutine calls Stop while the
 // main goroutine is still running the trace and will eventually call
 // GetResult. Under -race, writes to the interruption reason field must not
-// race with reads, for every tracer that implements it.
-//
-// callTracer and flatCallTracer's GetResult short-circuits when the callstack
-// is empty, before loading the reason. For those tracers the test pushes a
-// single top-level call frame via OnEnter so GetResult reaches the reason.Load()
-// path where the race can be observed under -race.
+// race with reads, for every tracer that implements it. The call tracers hold a
+// finished one-call trace, so a Stop also lands while the result is encoded;
+// GetResult then returns the stop reason and no result, or the one-call trace.
 func TestTracerStopRace(t *testing.T) {
-	type setup struct {
-		name       string
-		needsFrame bool // whether GetResult requires a top-level call frame
-	}
-	cases := []setup{
-		{"callTracer", true},
-		{"flatCallTracer", true},
-		{"4byteTracer", false},
-		{"prestateTracer", false},
-	}
-	for _, s := range cases {
-		t.Run(s.name, func(t *testing.T) {
+	for _, name := range []string{"callTracer", "flatCallTracer", "4byteTracer", "prestateTracer"} {
+		t.Run(name, func(t *testing.T) {
 			const iterations = 1000
 			stopErr := errors.New("execution timeout")
 
 			for range iterations {
-				tr, err := tracers.New(s.name, &tracers.Context{}, json.RawMessage("{}"))
+				tr, err := tracers.New(name, &tracers.Context{}, json.RawMessage("{}"))
 				require.NoError(t, err)
-
-				if s.needsFrame && tr.HasEnterHook() {
-					// Push a single top-level call frame so GetResult doesn't
-					// short-circuit before reading the interruption reason.
+				callTracer := name == "callTracer" || name == "flatCallTracer"
+				if callTracer {
 					tr.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+					tr.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
 				}
 
 				start := make(chan struct{})
@@ -239,7 +226,25 @@ func TestTracerStopRace(t *testing.T) {
 				wg.Go(func() {
 					ready.Done()
 					<-start
-					_, _ = tr.GetResult()
+					res, err := tr.GetResult()
+					if !callTracer {
+						return
+					}
+					if err != nil {
+						assert.ErrorIs(t, err, stopErr)
+						assert.Nil(t, res)
+						return
+					}
+					var frames []json.RawMessage
+					if name == "flatCallTracer" {
+						assert.NoError(t, json.Unmarshal(res, &frames))
+					} else {
+						var root struct{ Calls []json.RawMessage }
+						assert.NoError(t, json.Unmarshal(res, &root))
+						assert.Empty(t, root.Calls)
+						frames = []json.RawMessage{res}
+					}
+					assert.Len(t, frames, 1, "the one-call trace")
 				})
 				ready.Wait()
 				close(start)
