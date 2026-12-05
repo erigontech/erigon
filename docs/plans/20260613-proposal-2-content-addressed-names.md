@@ -1,5 +1,7 @@
 # Proposal 2 — Content-addressed snapshot filenames
 
+> **Superseded** by [20261205-snapshot-distribution-and-manifest.md](20261205-snapshot-distribution-and-manifest.md) for the identity scheme. Its BEP 52, MICE and `Repr-Digest` statements are wrong in places; see §10 Errata there.
+
 **Status**: draft, iteration-2 work item. Must be resolved before
 production adoption of the experimental snapshot-flow + mode-B
 unwind implementation.

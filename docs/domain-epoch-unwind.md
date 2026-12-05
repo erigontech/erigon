@@ -217,19 +217,13 @@ Keccak-256, so a canonical `pieces root` is a SHA-256 commitment object; the 16 
 leaf sets the sub-file granularity (align the layout to it); migrate via hybrid v1+v2
 torrents.
 
-**Web-standards alignment (the standardizing opportunity).** The same SHA-256 Merkle
-roll-up can be made verifiable over plain HTTP/CDN, not torrent-only, by aligning with
-web standards: HTTP Range (RFC 9110) for the partial read, `Content-Digest`/
-`Repr-Digest` (RFC 9530) for content digests, and a Merkle-over-blocks content
-encoding — e.g. MICE (`mi-sha256`, the scheme behind Signed HTTP Exchanges / Web
-Packaging) — as the HTTP analogue of v2's roll-up (incremental per-block verification
-as content streams). Choosing SHA-256 plus one documented Merkle construction lets a
-single canonical root be verified via torrent-v2 proofs *and* web-standard HTTP, so any
-CDN or web client can do trustless sub-file fetches — a portable, standards-aligned
-distribution primitive rather than a bespoke one. Caveat: the concrete trees
-(BitTorrent v2 vs MICE vs RFC 6962/9162 CT) differ in leaf size, padding, and node
-domain-separation, so a shared root needs a deliberate construction choice (or
-per-transport proofs over the same SHA-256 leaves).
+**HTTP is served by the same root, not by a second scheme.** A plain HTTP/CDN source can
+serve piece-aligned ranges (RFC 9110 Range) that are checked against the piece layer of the
+BEP 52 root, so HTTP needs no construction of its own. MICE (`mi-sha256`) is not an
+alternative encoding of the same tree: it is a linear hash chain with domain-separation bytes,
+its root cannot be derived from a BEP 52 root, and a record in the middle cannot be verified
+without the records before it. `Repr-Digest` (RFC 9530) is a flat digest, not a Merkle root.
+See [20261205-snapshot-distribution-and-manifest.md](plans/20261205-snapshot-distribution-and-manifest.md).
 
 **Hash choice — decided, not open.** Ethereum's Keccak-256 is itself non-standard
 (original pre-NIST Keccak padding, not finalized SHA3-256), so it was never a web
@@ -382,7 +376,5 @@ domains already keep for their own unwind.
 9. **Anchor the snapshot roll-up in the canonical chain definition** (not out-of-band
    torrent metadata) so sub-file access is trustless. Consensus-surface change — scope
    with the chain/snapshot-definition owners — §7.
-10. Evaluate a **web-standards-aligned** Merkle construction (SHA-256; verifiable via
-    both torrent-v2 proofs and HTTP RFC 9110 Range + RFC 9530 digests + a
-    Merkle-over-blocks encoding à la MICE) so one canonical root serves torrent and
-    CDN/web clients alike — a portable standardizing primitive — §7.
+10. Serve HTTP sources by piece-aligned ranges checked against the BEP 52 piece layer, so one
+    root serves torrent and HTTP — §7.

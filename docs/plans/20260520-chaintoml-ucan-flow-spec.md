@@ -1,5 +1,7 @@
 # chain.toml + UCAN distribution flow — spec
 
+> **Partly superseded:** per-file identity (`hash` as identity) moves to the content root, see [20261205-snapshot-distribution-and-manifest.md](20261205-snapshot-distribution-and-manifest.md). Serialization, `<genID>`, the two UCANs and the validity rule stay normative.
+
 **Status**: agreed 2026-05-20. This is the authoritative spec for the
 snapshot-flow chain.toml distribution and manifest authentication.
 

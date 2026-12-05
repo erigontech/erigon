@@ -1,5 +1,7 @@
 # Proposal 3 — Chain definition / transports split
 
+> **Superseded** for the file entry by [20261205-snapshot-distribution-and-manifest.md](20261205-snapshot-distribution-and-manifest.md). Locators stay advisory; a separate transports artefact is optional.
+
 **Status**: draft, iteration-2 work item. Must be resolved before
 production adoption of the experimental snapshot-flow + mode-B
 unwind implementation.
