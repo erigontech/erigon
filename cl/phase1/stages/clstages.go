@@ -391,8 +391,6 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					if err := saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, cfg.state.Slot(), &cfg.savedFinalizedRoot); err != nil {
 						return err
 					}
-					// We only download historical blocks once
-					cfg.hasDownloaded = true
 					stateRoot, err := cfg.state.HashSSZ()
 					if err != nil {
 						return err
@@ -405,14 +403,25 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 						// Initialize syncedData so Syncing() returns false at genesis.
 						// Without this, the VC gets 503 "beacon node is syncing" forever.
 						if err := cfg.syncedData.OnHeadStateWithBlockRoot(cfg.state, startingRoot); err != nil {
-							return fmt.Errorf("failed to set genesis head state: %w", err)
+							err = fmt.Errorf("failed to set genesis head state: %w", err)
+							if sleepErr := common.Sleep(ctx, genesisRetryDelay); sleepErr != nil {
+								return errors.Join(err, sleepErr)
+							}
+							return err
 						}
 						// Mark forkchoice as synced so OnAttestation processes attestations.
 						cfg.forkChoice.SetSynced(true)
 						// Write genesis beacon block to DB so block production can find the parent block.
 						if err := writeGenesisBeaconBlock(ctx, cfg); err != nil {
-							return fmt.Errorf("failed to write genesis beacon block: %w", err)
+							err = fmt.Errorf("failed to write genesis beacon block: %w", err)
+							if sleepErr := common.Sleep(ctx, genesisRetryDelay); sleepErr != nil {
+								return errors.Join(err, sleepErr)
+							}
+							return err
 						}
+						// A genesis start has no block history to download.
+						cfg.antiquary.NotifyBackfilled()
+						cfg.hasDownloaded = true
 						cfg.state = nil // Release the state
 						return nil
 					}
@@ -436,12 +445,12 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					}
 
 					if err := SpawnStageHistoryDownload(StageHistoryReconstruction(downloader, cfg.antiquary, cfg.sn, cfg.indiciesDB, cfg.executionClient, cfg.beaconCfg, cfg.caplinConfig, false, startingRoot, startingSlot, cfg.dirs.Tmp, 600*time.Millisecond, cfg.blockCollector, cfg.blockReader, cfg.blobStore, logger, cfg.forkChoice, cfg.blobDownloader), ctx, logger); err != nil {
-						cfg.hasDownloaded = false
 						if sleepErr := common.Sleep(ctx, time.Second); sleepErr != nil {
 							return errors.Join(err, sleepErr)
 						}
 						return err
 					}
+					cfg.hasDownloaded = true
 					cfg.state = nil // Release the state
 					return nil
 				},
@@ -574,6 +583,8 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 		},
 	}
 }
+
+const genesisRetryDelay = time.Second
 
 // writeGenesisBeaconBlock writes a synthetic genesis beacon block to the DB.
 func writeGenesisBeaconBlock(ctx context.Context, cfg *Cfg) error {
