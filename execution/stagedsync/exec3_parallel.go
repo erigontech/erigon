@@ -1074,6 +1074,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 						"tasks", len(blockExecutor.tasks), "exec", blockExecutor.cntExec,
 						"spec", blockExecutor.cntSpecExec,
 						"valFail", blockExecutor.cntValidationFail,
+						"credTouched", blockExecutor.probeTouched, "credAbsent", blockExecutor.probeAbsent, "credCode", blockExecutor.probeCode,
 						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec))/1e3))
 					npStart, pe.commits.process = time.Now(), 0
 				}
@@ -1287,6 +1288,17 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 						executor.execTasks.clearPending(i)
 					}
 				default:
+					if checkCredit {
+						executor.probeTouched++
+						if acc, err := blockStart.ReadAccountData(accounts.InternAddress(to)); err == nil {
+							switch {
+							case acc == nil:
+								executor.probeAbsent++
+							case !acc.CodeHash.IsEmpty():
+								executor.probeCode++
+							}
+						}
+					}
 					addresses = append(addresses, to)
 				}
 			}
@@ -2401,6 +2413,7 @@ type blockExecutor struct {
 
 	// Stats for debugging purposes
 	cntExec, cntSpecExec, cntValidationFail int
+	probeTouched, probeAbsent, probeCode    int
 
 	// finalizedResults stores the finalized execResult snapshot per TX, so the
 	// publish loop can't see a different incarnation if be.results[tx] is overwritten
