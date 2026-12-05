@@ -65,9 +65,10 @@ func siblingHashes(block *types.Block, res *Result, prefixes []int) ([]common.Ha
 	// The tries and the bloom take each transaction and its receipt once, in
 	// order: each root rehashes only the paths the prefix adds.
 	txs := block.Transactions()
-	txTrie, receiptTrie := trie.NewTestRLPTrie(common.Hash{}), trie.NewTestRLPTrie(common.Hash{})
+	txTrie, receiptTrie := trie.NewInMemoryTrieRLPEncoded(nil), trie.NewInMemoryTrieRLPEncoded(nil)
 	var bloom types.Bloom
 	var buf bytes.Buffer
+	var key []byte
 	added := 0
 	out := make([]common.Hash, len(prefixes))
 	for i, n := range prefixes {
@@ -75,18 +76,14 @@ func siblingHashes(block *types.Block, res *Result, prefixes []int) ([]common.Ha
 			return nil, fmt.Errorf("block %d: prefix of %d after one of %d", block.NumberU64(), n, added)
 		}
 		for ; added < n; added++ {
-			key, err := rlp.EncodeToBytes(uint64(added))
-			if err != nil {
-				return nil, err
-			}
+			key = rlp.AppendUint64(key[:0], uint64(added))
 			buf.Reset()
 			txs.EncodeIndex(added, &buf)
 			txTrie.Update(key, bytes.Clone(buf.Bytes()))
 			buf.Reset()
 			res.Receipts.EncodeIndex(added, &buf)
 			receiptTrie.Update(key, bytes.Clone(buf.Bytes()))
-			b := types.CreateBloom(res.Receipts[added : added+1])
-			bloom.Or(&b)
+			bloom.Or(&res.Receipts[added].Bloom)
 		}
 		h := types.CopyHeader(block.Header())
 		h.TxHash, h.ReceiptHash, h.Bloom = txTrie.Hash(), receiptTrie.Hash(), bloom
