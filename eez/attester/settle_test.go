@@ -17,6 +17,7 @@
 package attester
 
 import (
+	"bytes"
 	"encoding/json"
 	"math/big"
 	"testing"
@@ -240,4 +241,20 @@ func TestRefusalNamesItsGate(t *testing.T) {
 	truncated.input = &provepb.SettlementInput{AbiCalldata: w.PostBatch[:8]}
 	_, _, err := truncated.settle()
 	require.Equal(t, "post_batch_calldata", refusalOf(err).gate, "%v", err)
+}
+
+// TestUndecodableInputIsNotMalformed: settlement input a composer may encode
+// otherwise is refused without counting towards a ban.
+func TestUndecodableInputIsNotMalformed(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	for name, in := range map[string]*provepb.SettlementInput{
+		"oversized":       {AbiCalldata: make([]byte, maxCalldata+1)},
+		"posting context": {AbiCalldata: w.PostBatch, PostingContext: &provepb.L1PostingContext{ChainId: 1}},
+		"not canonical":   {AbiCalldata: append(bytes.Clone(w.PostBatch), 0)},
+	} {
+		_, err := readInput(in)
+		rf := refusalOf(err)
+		require.Equal(t, codes.InvalidArgument, rf.code, name)
+		require.False(t, rf.malformed, name)
+	}
 }

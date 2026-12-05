@@ -62,24 +62,25 @@ type input struct {
 // readInput checks in's encodings before any range is read: calldata of at
 // most maxCalldata bytes that is exactly the canonical postAndVerifyBatch
 // encoding (§7), a posting context with its fixed fields (control-RPC SPEC
-// §3).
+// §3). A composer encoding otherwise learns so from the refusal, which does
+// not count towards a ban.
 func readInput(in *provepb.SettlementInput) (*input, error) {
 	if n := len(in.GetAbiCalldata()); n > maxCalldata {
-		return nil, malformed("postAndVerifyBatch calldata of %d bytes, over %d", n, maxCalldata)
+		return nil, refuse(codes.InvalidArgument, "postAndVerifyBatch calldata of %d bytes, over %d", n, maxCalldata)
 	}
 	if ctx := in.GetPostingContext(); ctx != nil {
 		switch {
 		case ctx.GetChainId() != 0 || ctx.GetParentNumber() != 0:
-			return nil, malformed("posting context with chain id %d, parent number %d", ctx.GetChainId(), ctx.GetParentNumber())
+			return nil, refuse(codes.InvalidArgument, "posting context with chain id %d, parent number %d", ctx.GetChainId(), ctx.GetParentNumber())
 		case len(ctx.GetParentHash()) != 32 || common.BytesToHash(ctx.GetParentHash()) == (common.Hash{}):
-			return nil, malformed("posting context parent must be a nonzero 32-byte hash")
+			return nil, refuse(codes.InvalidArgument, "posting context parent must be a nonzero 32-byte hash")
 		case ctx.GetTargetTimestamp() == 0:
-			return nil, malformed("posting context timestamp must be nonzero")
+			return nil, refuse(codes.InvalidArgument, "posting context timestamp must be nonzero")
 		}
 	}
 	b, err := protocol.DecodeCanonicalPostAndVerifyBatch(in.GetAbiCalldata())
 	if err != nil {
-		return nil, malformed("%w", err)
+		return nil, refuse(codes.InvalidArgument, "%w", err)
 	}
 	return &input{batch: b, context: in.GetPostingContext(), blobs: len(in.GetBlobs())}, nil
 }
