@@ -55,8 +55,9 @@ func deployVersioned(vmap *state.VersionMap, addr accounts.Address, code account
 	vmap.WriteCodeHash(addr, v, code.Hash, true)
 }
 
-// callWhilePublishing calls addr as the transaction with index 2 and publishes the code written by
-// the transaction with index 1 between the reads of the callee's code and of its code hash.
+// callWhilePublishing calls addr at transaction index 2. The top-level OnEnter
+// hook publishes transaction 1's code after ResolveCode returns and before the
+// frame executes.
 func callWhilePublishing(t *testing.T, cfg *chain.Config, vmap *state.VersionMap, addr accounts.Address, publish func()) {
 	t.Helper()
 	ts := state.NewWithVersionMap(state.NewNoopReader(), vmap)

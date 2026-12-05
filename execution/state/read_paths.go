@@ -1241,9 +1241,11 @@ func (ts *TransactionState) recordedCode(addr accounts.Address, tr VersionedRead
 	if err != nil {
 		return accounts.Code{}, err
 	}
-	tr.Val = code
+	// The base can change after the segment read. Pair the full bytes with
+	// their own hash and keep the original read version for validation.
+	tr.Val = accounts.NewCode(code.Bytes)
 	ts.reads.SetCode(addr, tr)
-	return code, nil
+	return tr.Val, nil
 }
 
 // measureCodeRead runs a committed code read with the code-read tracing and metrics. A read that reports false
