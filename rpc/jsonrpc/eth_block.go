@@ -108,8 +108,8 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 			return nil, err
 		}
 	}
-	ibs := state.NewVersionedCall(stateReader)
-	defer ibs.Close()
+	ts := state.NewVersionedCall(stateReader)
+	defer ts.Close()
 
 	parent, err := api.headerByHashAndNumber(ctx, tx, hash, stateBlockNumber)
 	if err != nil {
@@ -146,7 +146,7 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 
 	txCtx := protocol.NewEVMTxContext(firstMsg)
 	// Get a new instance of the EVM
-	evm := vm.NewEVM(blockCtx, txCtx, ibs, chainConfig, vm.Config{})
+	evm := vm.NewEVM(blockCtx, txCtx, ts, chainConfig, vm.Config{})
 
 	timeoutMilliSeconds := int64(5000)
 	if timeoutMilliSecondsPtr != nil {
@@ -166,28 +166,38 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 	defer crypto.ReturnToPool(bundleHash)
 
 	results := make([]map[string]any, 0, len(txs))
+	// Each call runs in a fresh per-transaction state over the one shared block store,
+	// not a single reused state re-pointed across the bundle; FinalizeCallTx publishes
+	// its writes there so the next call reads them.
+	bs, reader := ts.BlockState(), ts.StateReader()
 	for i, txn := range txs {
-		ibs.SetTxContext(blockCtx.BlockNumber, i)
+		cur := state.AcquireExec(reader, bs, blockCtx.BlockNumber, i)
+		cur.SetNoConflictDetection()
 		msg, err := txn.AsMessage(*signer, header.BaseFee, rules)
 		if err != nil {
+			state.ReleaseExec(cur)
 			return nil, err
 		}
 		msg.SetCheckNonce(false)
 		msg.SetCheckGas(false)
 		// Recreate EVM with the correct txCtx for this transaction
-		evm = vm.NewEVM(blockCtx, protocol.NewEVMTxContext(msg), ibs, chainConfig, vm.Config{})
+		evm = vm.NewEVM(blockCtx, protocol.NewEVMTxContext(msg), cur, chainConfig, vm.Config{})
 		storeEVM(evm)
 		// Execute the transaction message
 		result, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
 		if err != nil {
+			state.ReleaseExec(cur)
 			return nil, err
 		}
 		if evm.Cancelled() {
+			state.ReleaseExec(cur)
 			return nil, fmt.Errorf("execution aborted (timeout = %v)", timeout)
 		}
-		if err := ethapi.FinalizeCallTx(ibs, rules); err != nil {
+		if err := ethapi.FinalizeCallTx(cur, rules); err != nil {
+			state.ReleaseExec(cur)
 			return nil, err
 		}
+		state.ReleaseExec(cur)
 
 		txHash := txn.Hash()
 		jsonResult := map[string]any{

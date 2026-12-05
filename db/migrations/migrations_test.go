@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 )
 
@@ -367,6 +368,12 @@ func TestVerifyVersionRefusesNewerDB(t *testing.T) {
 	}
 }
 
+func TestVerifyVersionRefusesLegacyDomainVals(t *testing.T) {
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).WithTableCfg(mdbxtest.LegacyDomainVals).MustOpen()
+	defer db.Close()
+	require.ErrorContains(t, NewMigrator(dbcfg.ChainDB).VerifyVersion(db, ""), "older DB schema")
+}
+
 func TestVerifyVersionQuotesChaindataInRemoveHint(t *testing.T) {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
@@ -378,4 +385,16 @@ func TestVerifyVersionQuotesChaindataInRemoveHint(t *testing.T) {
 	require.ErrorContains(t, err, `rm -rf '/data/my node/it'\''s $HOME/chaindata'`)
 	err = NewMigrator(dbcfg.ChainDB).VerifyVersion(db, "")
 	require.ErrorContains(t, err, "`rm -rf <chaindata>`")
+}
+
+func TestStampVersionRefusesAnyLegacyDomainTable(t *testing.T) {
+	opts := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir())
+	opts.WithTableCfg(func(c kv.TableCfg) kv.TableCfg {
+		c = mdbxtest.LegacyDomainVals(c)
+		delete(c, kv.TblAccountVals)
+		return c
+	}).MustOpen().Close()
+	db := opts.MustOpen() // creates the missing table with the new flags
+	defer db.Close()
+	require.ErrorContains(t, NewMigrator(dbcfg.ChainDB).StampVersion(db, ""), "older DB schema")
 }

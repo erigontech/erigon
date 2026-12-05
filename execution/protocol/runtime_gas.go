@@ -61,12 +61,12 @@ func (g *runtimeGasAccounting) finishFrame(gas, gasRemaining mdgas.MdGas, vmerr 
 func HandleRuntimeCall(evm *vm.EVM, destination accounts.Address, value uint256.Int, gasRemaining mdgas.MdGas) (mdgas.MdGas, mdgas.MdGasUsage, error) {
 	var gasUsed mdgas.MdGasUsage
 	rules := evm.ChainRules()
-	ibs := evm.TransactionState()
+	ts := evm.TransactionState()
 
 	if rules.IsAmsterdam {
-		ibs.MarkAddressAccess(destination, false)
+		ts.MarkAddressAccess(destination, false)
 		if !value.IsZero() {
-			empty, err := ibs.Empty(destination)
+			empty, err := ts.Empty(destination)
 			if err != nil {
 				return gasRemaining, gasUsed, fmt.Errorf("%w: %w", vm.ErrTransactionStateFailed, err)
 			}
@@ -91,14 +91,14 @@ func HandleRuntimeCall(evm *vm.EVM, destination accounts.Address, value uint256.
 	}
 	if rules.IsAmsterdam {
 		accessCost := params.ColdAccountAccessCostEIP8038
-		if ibs.AddressInAccessList(delegatedTo) {
+		if ts.AddressInAccessList(delegatedTo) {
 			accessCost = params.WarmStorageReadCostEIP2929
 		}
 		if !consumeGas(&gasRemaining, &gasUsed, accessCost, mdgas.ExecutionGas, evm.Config().Tracer, tracing.GasChangeDelegatedDesignation) {
 			return gasRemaining, gasUsed, vm.ErrRuntimeOutOfGas
 		}
 	}
-	ibs.AddAddressToAccessList(delegatedTo)
+	ts.AddAddressToAccessList(delegatedTo)
 	return gasRemaining, gasUsed, nil
 }
 
@@ -107,9 +107,9 @@ func HandleRuntimeCreate(evm *vm.EVM, destination accounts.Address, gasRemaining
 	if !evm.ChainRules().IsAmsterdam {
 		return gasRemaining, gasUsed, nil
 	}
-	ibs := evm.TransactionState()
-	ibs.MarkAddressAccess(destination, false)
-	empty, err := ibs.Empty(destination)
+	ts := evm.TransactionState()
+	ts.MarkAddressAccess(destination, false)
+	empty, err := ts.Empty(destination)
 	if err != nil {
 		return gasRemaining, gasUsed, fmt.Errorf("%w: %w", vm.ErrTransactionStateFailed, err)
 	}

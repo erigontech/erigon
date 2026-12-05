@@ -125,9 +125,9 @@ func introspectionEnv(t *testing.T, code []byte) (*vm.EVM, *types.FrameTransacti
 		{Mode: types.FrameSender, Flags: 1, Value: *uint256.NewInt(9), Limits: mdgas.MdGas{Execution: 55, State: 66}, Data: []byte{0xab, 0xcd}},
 		{Mode: types.FrameSender, Limits: mdgas.MdGas{Execution: 20_000, State: 888}},
 	}
-	ibs := evm.TransactionState()
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
-	evm.FrameContext = ibs.NewFrameContext(tx, *uint256.NewInt(777))
+	ts := evm.TransactionState()
+	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
+	evm.FrameContext = ts.NewFrameContext(tx, *uint256.NewInt(777))
 	evm.FrameContext.RecordClaim(types.FrameClaim{Verifier: common.HexToAddress("0x2000"), Key: common.HexToHash("0x1"), Message: common.HexToHash("0x2")})
 	evm.FrameContext.Index = 1
 	evm.FrameContext.Receipts[0] = types.FrameReceipt{Status: 1, GasUsed: mdgas.MdGas{Execution: 11, State: 12}}
@@ -136,13 +136,13 @@ func introspectionEnv(t *testing.T, code []byte) (*vm.EVM, *types.FrameTransacti
 
 func TestFrameTransactionLegacyNonceSnapshot(t *testing.T) {
 	evm, tx := frameTestEnv(t)
-	ibs := evm.TransactionState()
+	ts := evm.TransactionState()
 	sender := accounts.InternAddress(tx.SenderAddress)
 	target := common.HexToAddress("0x2000")
 	tx.Nonce = 7
-	require.NoError(t, ibs.SetNonce(sender, tx.Nonce, tracing.NonceChangeUnspecified))
-	require.NoError(t, ibs.SetCode(sender, program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(target), program.New().Push(12).Op(vm.TXPARAM).Push0().Op(vm.SSTORE).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetNonce(sender, tx.Nonce, tracing.NonceChangeUnspecified))
+	require.NoError(t, ts.SetCode(sender, program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(target), program.New().Push(12).Op(vm.TXPARAM).Push0().Op(vm.SSTORE).Bytes(), tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 		{Mode: types.FrameSender, Target: &target, Limits: mdgas.MdGas{Execution: 20_000, State: params.StateGasPerStorageSet}},
@@ -150,10 +150,10 @@ func TestFrameTransactionLegacyNonceSnapshot(t *testing.T) {
 	result, err := applyFrameTest(t, evm, tx)
 	require.NoError(t, err)
 	require.NoError(t, result.Err)
-	stored, err := ibs.GetState(accounts.InternAddress(target), accounts.InternKey(common.Hash{}))
+	stored, err := ts.GetState(accounts.InternAddress(target), accounts.InternKey(common.Hash{}))
 	require.NoError(t, err)
 	require.Equal(t, uint256.Int{7}, stored)
-	nonce, err := ibs.GetNonce(sender)
+	nonce, err := ts.GetNonce(sender)
 	require.NoError(t, err)
 	require.EqualValues(t, 8, nonce)
 }
