@@ -61,12 +61,11 @@ type Op struct {
 
 type testExecTask struct {
 	*exec.TxTask
-	ctx          context.Context
-	ops          []Op
-	writeMap     *state.WriteSet
-	sender       accounts.Address
-	nonce        int
-	dependencies []int
+	ctx      context.Context
+	ops      []Op
+	writeMap *state.WriteSet
+	sender   accounts.Address
+	nonce    int
 }
 
 type PathGenerator func(i int, j int, total int) opkey
@@ -88,12 +87,11 @@ func NewTestExecTask(txIdx int, ops []Op, sender accounts.Address, nonce int) *t
 			TxNum:   1 + uint64(txIdx),
 			TxIndex: txIdx,
 		},
-		ctx:          context.Background(),
-		ops:          ops,
-		writeMap:     &state.WriteSet{},
-		sender:       sender,
-		nonce:        nonce,
-		dependencies: []int{},
+		ctx:      context.Background(),
+		ops:      ops,
+		writeMap: &state.WriteSet{},
+		sender:   sender,
+		nonce:    nonce,
 	}
 }
 
@@ -173,10 +171,6 @@ func (t *testExecTask) Sender() accounts.Address {
 
 func (t *testExecTask) Hash() common.Hash {
 	return common.BytesToHash(fmt.Appendf(nil, "%d", t.TxIndex))
-}
-
-func (t *testExecTask) Dependencies() []int {
-	return t.dependencies
 }
 
 func logger(discardLogging bool) log.Logger {
@@ -833,7 +827,7 @@ func applyDeps(tasks []exec.Executable, allDeps map[int]map[int]bool) []exec.Exe
 		for k := range allDeps[temp.Version().TxIndex] {
 			keys = append(keys, k)
 		}
-		temp.dependencies = keys
+		temp.SetDependencies(keys)
 		newTasks = append(newTasks, temp)
 	}
 	return newTasks
@@ -1361,7 +1355,7 @@ func BenchmarkDexScenarioWithMetadata(b *testing.B) {
 			for k := range allDeps[temp.Version().TxIndex] {
 				keys = append(keys, k)
 			}
-			temp.dependencies = keys
+			temp.SetDependencies(keys)
 			newTasks = append(newTasks, temp)
 		}
 		return parallelDuration, runParallel(b, newTasks, checks, logger), serialDuration
