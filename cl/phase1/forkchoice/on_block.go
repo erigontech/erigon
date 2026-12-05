@@ -311,6 +311,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	startEngine := time.Now()
 	isVerifiedExecutionPayload := f.IsPayloadVerified(blockRoot)
 	var overlap *blockImportOverlap
+	var elPayloadStatus execution_client.PayloadStatus
 	overlapResult := ""
 	overlapSettled := false
 	if blockVersion < clparams.GloasVersion {
@@ -432,6 +433,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				return invalidBlockError(err)
 			}
 			payloadStatus = f.markPayloadStatusLocked(blockRoot, executionBlockHash, payloadStatus)
+			elPayloadStatus = payloadStatus
 			f.executionPayloadGasLimit.Add(executionBlockHash, block.Block.Body.ExecutionPayload.GasLimit)
 
 			switch payloadStatus {
@@ -441,10 +443,6 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			case execution_client.PayloadStatusNotValidated:
 				f.trackOptimisticPayloadLocked(blockRoot, block.Block.Body.ExecutionPayload, payloadInBeaconBlock)
 				log.Trace("OnBlock: block is not validated yet", "block", common.Hash(blockRoot))
-				// optimistic block candidate
-				if err := f.optimisticStore.AddOptimisticCandidate(blockRoot, block.Block); err != nil {
-					return fmt.Errorf("failed to add block to optimistic store: %w", err)
-				}
 			case execution_client.PayloadStatusInvalidated:
 				log.Warn("OnBlock: block is invalid", "block", common.Hash(blockRoot), "err", err)
 				if ancestorsErr := f.invalidatePreGloasPayloadLocked(err, block.Block); ancestorsErr != nil {
@@ -458,10 +456,6 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			case execution_client.PayloadStatusValidated:
 				f.validateOptimisticPayloadChainLocked(block.Block.Body.ExecutionPayload)
 				log.Trace("OnBlock: block is validated", "block", common.Hash(blockRoot))
-				// remove from optimistic candidate
-				if err := f.optimisticStore.ValidateBlock(blockRoot, block.Block); err != nil {
-					return fmt.Errorf("failed to validate block in optimistic store: %w", err)
-				}
 			}
 			if err != nil {
 				return fmt.Errorf("newPayload failed: %w", err)
@@ -552,6 +546,26 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	monitor.ObserveFullBlockProcessingTime(startStateProcess)
 	if status != fork_graph.Success {
 		log.Debug("[OnBlock] AddChainSegment non-success", "status", status.String(), "slot", block.Block.Slot)
+	}
+	// The optimistic store is updated only once the block is imported (PreValidated means a block with this
+	// root already passed the state transition). Until the transition checks the payload's parent hash, the
+	// payload may build on another execution block than the payload of ParentRoot, and a block that is not
+	// imported would stay in the store with nothing to remove it.
+	if status == fork_graph.Success || status == fork_graph.PreValidated {
+		switch elPayloadStatus {
+		case execution_client.PayloadStatusNotValidated:
+			// A same-root wait above releases f.mu, and the payload can get its verdict meanwhile.
+			// Skip only on a recorded VALID verdict: without one the block stays optimistic.
+			payloadHash := block.Block.Body.ExecutionPayload.BlockHash
+			if f.payloadValidatedLocked(blockRoot, payloadHash) && !f.payloadInvalidatedLocked(blockRoot, payloadHash) {
+				break
+			}
+			if err := f.optimisticStore.AddOptimisticCandidate(blockRoot, block.Block); err != nil {
+				return fmt.Errorf("failed to add block to optimistic store: %w", err)
+			}
+		case execution_client.PayloadStatusValidated:
+			f.optimisticStore.ValidateChain(blockRoot, f.blockParent)
+		}
 	}
 	// Both newly accepted blocks and blocks the graph validated earlier can advance highestSeen.
 	// A waiter can release f.mu after the arrival-latency check, so compare the slots again

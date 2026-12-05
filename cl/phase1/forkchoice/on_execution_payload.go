@@ -866,7 +866,7 @@ func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, statu
 		}
 		switch status {
 		case execution_client.PayloadStatusValidated:
-			f.optimisticStore.ValidateChain(root)
+			f.optimisticStore.ValidateChain(root, f.blockParent)
 		case execution_client.PayloadStatusInvalidated:
 			f.optimisticStore.InvalidateSubtree(root)
 		}

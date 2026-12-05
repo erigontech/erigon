@@ -2895,7 +2895,7 @@ func TestPreGloasHeadOptimismUsesSyncedHead(t *testing.T) {
 	optimistic, ok := store.SelectedHeadOptimism(root)
 	require.True(t, ok)
 	require.True(t, optimistic)
-	store.optimisticStore.ValidateChain(root)
+	store.optimisticStore.ValidateChain(root, store.blockParent)
 	require.False(t, store.IsHeadOptimistic())
 	optimistic, ok = store.SelectedHeadOptimism(root)
 	require.True(t, ok)
