@@ -253,6 +253,42 @@ length chosen for them and the chain anchors (§7). What stays open for other da
   erasure coding gives little: replication, or packing several objects, which conflicts with
   one torrent per object.
 
+### 8.6 Cocoon components that assume BitTorrent
+
+Read from the cocoon repo (`dark-pools-spec`). Only the content store
+(`pocs/services/internal/content`) is code; torrent-ccip, webf, identity, tokens, auth,
+proof-pipeline and sparse-snapshots are designs that distribute through Erigon's downloader.
+
+What they assume, and what has to change for them to use this layer:
+
+| Assumption today | Under this spec |
+|---|---|
+| The v1 infohash is the **identity**: content-store disk key, on-chain registry value (`bytes20`), `torrent:<ih>` claim URIs, access control keyed by `keccak(infohash)`, UCAN `pol` on the infohash | Identity is `(root, size)`; the infohash is a locator. Registries, URIs and policies name the root (`bytes32`). |
+| v1 torrents only, own bencode code, 16 KiB pieces | v2 (hybrid while v1 lasts); any power-of-two piece length ≥ 16 KiB is fine (§8.5). |
+| A name is re-pointed to new content (registry `publish`, `registry.toml`, `webf-manifest.toml`) | Fine: a name is a mutable pointer in a registry; each version is an immutable object with its own root. DA applies to the objects, not to names. |
+| Fetch by infohash with no check of the bytes (`GetByInfohash`; the inscription validator trusts the signer) | The acceptance rule of §5: bytes are checked against the root after every fetch. |
+| Three unrelated hashes: keccak `dataHash` on chain, SHA-1 infohash, SHA-256 content CID | One distribution root (SHA-256, checkable on chain via the `0x02` precompile). For payloads ≤ 16 KiB the BEP 52 root **equals** the existing content CID's SHA-256 digest; above that they differ, so the CID form must name the tree, not a flat digest. |
+
+**Encrypted objects.** Carriers need no keys: parity, sampling and repair all work on ciphertext,
+and the root covers ciphertext. Two consequences:
+
+- Encryption is not reproducible (random IV, per-recipient wrapped keys), so voters cannot
+  recompute such an object. Its root rests on the publisher's signature, and the encoding proof
+  (§8.4) is the only part of the DA guarantee a third party can verify. For encrypted data the
+  proof matters more than for snapshots.
+- Today adding a recipient re-publishes the envelope and changes its identity. Splitting the
+  object into a ciphertext body (stable root, large, erasure-coded) and a small key-wrap and
+  delegation document (changes with the recipient set) keeps the large object stable. This is a
+  cocoon design decision; noted here because the DA layer favours it.
+
+**Small objects.** Envelopes, UCANs and manifests are mostly below 16 KiB, often below one stripe.
+Erasure coding gives them little; replication does. An empty object has no BEP 52 `pieces root`,
+so it needs a defined root (or is not distributed). Packing small objects conflicts with one
+torrent per document (PQ signature strategy); left open (question 8).
+
+**Anchors.** Cocoon objects have no chain anchor beyond a signer attestation (§7 covers only
+snapshots). Each component has to define what makes its data the *right* data.
+
 ## 9. Verification per role
 
 | Role | Checks | Against | Proof |
@@ -296,7 +332,8 @@ ranges that are checked against the piece layer of the same root.
    size, is unverified. Sampling depends on it.
 7. Whether `preverified.toml` carries the v2 infohash, which would make the pinned genesis
    independent of SHA-1 (G2).
-8. Extension to cocoon auxiliary data (§8.5): its anchor, and objects smaller than a stripe.
+8. Extension to cocoon data (§8.5, §8.6): anchors per component, small and empty objects,
+   and the CID form of a root.
 
 ---
 
@@ -388,6 +425,10 @@ Behaviour changes follow TDD (see `CLAUDE.md`).
   sparse consumers in §9 are the input to it.
 - **History anchors** (§7) come from the qmtree track: twig roots in snapshots, aggregator
   integration, KeyIndex persistence for `.ef` absence proofs.
+- **Cocoon alignment** belongs to the cocoon track: identity moves from the v1 infohash to the
+  root in the content store, registries, claim URIs and UCAN policies; the content store builds
+  v2 torrents; fetches check the root. The §8.6 table is the input. Doing it before cocoon's
+  first release avoids an on-chain migration of `bytes20` registry values.
 
 ## Gated steps — change soaked behaviour
 
