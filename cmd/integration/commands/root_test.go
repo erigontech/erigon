@@ -303,7 +303,7 @@ func leaveChaindataUnclean(t *testing.T, path string) {
 // holdChaindata keeps path open in another process until the test ends.
 func holdChaindata(t *testing.T, path string) {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=^TestOpenRawDBHoldHelperProcess$")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestOpenRawDBHoldHelperProcess$")
 	cmd.Env = append(os.Environ(), holdPathEnv+"="+path)
 	stdin, err := cmd.StdinPipe()
 	require.NoError(t, err)
@@ -311,9 +311,10 @@ func holdChaindata(t *testing.T, path string) {
 	require.NoError(t, err)
 	require.NoError(t, cmd.Start())
 	t.Cleanup(func() { stdin.Close(); _ = cmd.Wait() })
-	line, err := bufio.NewReader(stdout).ReadString('\n')
-	require.NoError(t, err)
-	require.Equal(t, "held\n", line)
+	lines := bufio.NewScanner(stdout)
+	for lines.Scan() && lines.Text() != "held" { // skip the helper's log lines
+	}
+	require.Equal(t, "held", lines.Text(), lines.Err())
 }
 
 func useTestDatadir(t *testing.T) string {
