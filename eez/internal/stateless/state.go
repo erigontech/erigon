@@ -50,7 +50,8 @@ type witnessState struct {
 	// block decodes the paths it touches only.
 	t     *trie.Trie
 	nodes map[common.Hash][]byte
-	// decodable is how many more nodes t may decode.
+	// decodable is how many more trie nodes, embedded ones included, t may
+	// decode.
 	decodable int
 	codes     map[common.Hash][]byte
 	// branches holds the nibble paths of the hash nodes t decoded as an
@@ -109,12 +110,12 @@ func (s *witnessState) decode(path []byte, hash common.Hash, storage bool) (trie
 	if !ok {
 		return nil, nil
 	}
-	if s.decodable--; s.decodable < 0 {
-		return nil, errNodeLimit
-	}
-	n, err := trie.DecodeStateNode(enc, len(path), storage)
+	n, nodes, err := trie.DecodeStateNode(enc, len(path), storage)
 	if err != nil {
 		return nil, fmt.Errorf("witness node %x: %w", hash, err)
+	}
+	if s.decodable -= nodes; s.decodable < 0 {
+		return nil, errNodeLimit
 	}
 	if ext, ok := n.(*trie.ShortNode); ok {
 		if _, ok := ext.Val.(*trie.HashNode); ok {

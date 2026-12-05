@@ -883,78 +883,86 @@ func RLPDecode(encodedNodes [][]byte) (*Trie, error) {
 const maxStateNodeSize = 3 + 16*(1+length.Hash) + 1
 
 // DecodeStateNode decodes enc, the node at depth nibbles of a state trie, in
-// a storage trie if storage: an account trie's leaf holds an AccountNode, and
-// a child referred to by hash is a HashNode. It refuses a node no state trie
-// holds there: one longer than maxStateNodeSize, a leaf not ending at its
-// key's 64 nibbles, a node below them, a branch holding a value or fewer than
-// two children, or an account trie's leaf holding no account.
-func DecodeStateNode(enc []byte, depth int, storage bool) (Node, error) {
+// a storage trie if storage, and counts the branches, extensions and leaves
+// it holds, embedded ones included: an account trie's leaf holds an
+// AccountNode, and a child referred to by hash is a HashNode. It refuses a
+// node no state trie holds there: one longer than maxStateNodeSize, a leaf
+// not ending at its key's 64 nibbles, a node below them, a branch holding a
+// value or fewer than two children, or an account trie's leaf holding no
+// account.
+func DecodeStateNode(enc []byte, depth int, storage bool) (Node, int, error) {
 	if len(enc) > maxStateNodeSize {
-		return nil, fmt.Errorf("node of %d bytes, over %d", len(enc), maxStateNodeSize)
+		return nil, 0, fmt.Errorf("node of %d bytes, over %d", len(enc), maxStateNodeSize)
 	}
 	n, err := decodeTrieNode(enc)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	end := 2 * length.Hash
 	if storage {
 		end *= 2
 	}
-	if err := stateNode(n, depth, end, storage); err != nil {
-		return nil, err
+	nodes, err := stateNode(n, depth, end, storage)
+	if err != nil {
+		return nil, 0, err
 	}
-	return n, nil
+	return n, nodes, nil
 }
 
 // stateNode checks n, embedded nodes included, at depth nibbles of a trie
-// whose keys end at end, and puts the values of an account trie's leaves in
-// AccountNodes.
-func stateNode(n Node, depth, end int, storage bool) error {
+// whose keys end at end, puts the values of an account trie's leaves in
+// AccountNodes, and counts the short and full nodes n holds.
+func stateNode(n Node, depth, end int, storage bool) (int, error) {
 	switch n := n.(type) {
 	case *ShortNode:
 		if !nibbles.HasTerm(n.Key) {
 			if depth+len(n.Key) >= end {
-				return misplaced(n, depth, end)
+				return 0, misplaced(n, depth, end)
 			}
-			return stateNode(n.Val, depth+len(n.Key), end, storage)
+			nodes, err := stateNode(n.Val, depth+len(n.Key), end, storage)
+			return 1 + nodes, err
 		}
 		if depth+len(n.Key)-1 != end {
-			return misplaced(n, depth, end)
+			return 0, misplaced(n, depth, end)
 		}
 		if storage {
-			return nil
+			return 1, nil
 		}
 		val, _ := n.Val.(ValueNode)
 		if err := checkAccount(val); err != nil {
-			return fmt.Errorf("account leaf: %w", err)
+			return 0, fmt.Errorf("account leaf: %w", err)
 		}
 		acc, err := decodeAccountNode(val, nil)
 		if err != nil {
-			return fmt.Errorf("account leaf: %w", err)
+			return 0, fmt.Errorf("account leaf: %w", err)
 		}
 		n.Val = acc
+		return 1, nil
 	case *FullNode:
 		if depth >= end {
-			return misplaced(n, depth, end)
+			return 0, misplaced(n, depth, end)
 		}
 		if n.Children[16] != nil {
-			return errors.New("branch holding a value")
+			return 0, errors.New("branch holding a value")
 		}
-		children := 0
+		nodes, children := 1, 0
 		for _, c := range n.Children[:16] {
 			if c == nil {
 				continue
 			}
 			children++
-			if err := stateNode(c, depth+1, end, storage); err != nil {
-				return err
+			k, err := stateNode(c, depth+1, end, storage)
+			if err != nil {
+				return 0, err
 			}
+			nodes += k
 		}
 		if children < 2 {
-			return errors.New("branch with fewer than two children")
+			return 0, errors.New("branch with fewer than two children")
 		}
+		return nodes, nil
 	}
-	return nil
+	return 0, nil
 }
 
 func misplaced(n Node, depth, end int) error {
