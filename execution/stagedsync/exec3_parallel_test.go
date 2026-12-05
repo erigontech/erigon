@@ -110,7 +110,7 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 func (t *testExecTask) Execute(evm *vm.EVM,
 	engine rules.Engine,
 	genesis *types.Genesis,
-	ibs *state.IntraBlockState,
+	ibs *state.TransactionState,
 	chainConfig *chain.Config,
 	chainReader rules.ChainReader,
 	dirs datadir.Dirs,
@@ -1999,7 +1999,11 @@ func TestStartBlockSeedsRemovalsOnce(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xd7a3"))
 	bal := types.BlockAccessList{{Address: addr.Value(), BalanceChanges: []*types.BalanceChange{{Index: 1, Value: uint256.Int{}}}}}
 	header := &types.Header{Number: *uint256.NewInt(1)}
-	require.NoError(t, pe.processRequest(&execRequest{blockNum: 1, accessList: bal, tasks: []exec.Task{&exec.TxTask{Header: header, Config: config}}}, roTx))
+	tasks := []exec.Task{
+		&exec.TxTask{Header: header, Config: config, TxIndex: -1},
+		&exec.TxTask{Header: header, Config: config, TxNum: 1},
+	}
+	require.NoError(t, pe.processRequest(&execRequest{blockNum: 1, accessList: bal, tasks: tasks}, roTx))
 	be := pe.blockExecutors[1]
 	lc, _, _, _ := be.blockState.AccountLifecycleAt(addr, 1)
 	require.NotEqual(t, state.LifecycleLive, lc, "first start seeds the removal")
@@ -2008,6 +2012,42 @@ func TestStartBlockSeedsRemovalsOnce(t *testing.T) {
 	require.NoError(t, pe.startBlock(be))
 	lc, _, _, _ = be.blockState.AccountLifecycleAt(addr, 1)
 	require.Equal(t, state.LifecycleLive, lc, "a restart must not seed again")
+}
+
+func TestStartBlockSeedsAdoptedCodeForLaterTransactions(t *testing.T) {
+	source, deposit, first, second := common.Address{1}, common.Address{2}, common.Address{3}, common.Address{4}
+	preBlock := accounts.NewCode([]byte{0x60, 1})
+	inBlock := accounts.NewCode([]byte{0x60, 2})
+	account := accounts.NewAccount()
+	account.CodeHash = preBlock.Hash
+	db := newResumeTestDB(t)
+	seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
+		if err := putter.DomainPut(kv.AccountsDomain, source[:], accounts.SerialiseV3(&account), 0, nil); err != nil {
+			return err
+		}
+		return putter.DomainPut(kv.CodeDomain, source[:], preBlock.Bytes, 0, nil)
+	})
+	config := chain.AllProtocolChanges
+	pe, roTx := newResumeTestExec(t, db, config)
+	pe.applyTx = roTx
+	list := types.BlockAccessList{
+		{Address: source},
+		{Address: deposit, CodeChanges: []*types.CodeChange{{Index: 1, Bytecode: inBlock.Bytes}}},
+		{Address: first, CodeChanges: []*types.CodeChange{{Index: 2, CodeHash: preBlock.Hash}}},
+		{Address: second, CodeChanges: []*types.CodeChange{{Index: 2, CodeHash: inBlock.Hash}}},
+	}
+	header := &types.Header{Number: *uint256.NewInt(1)}
+	init := &exec.TxTask{Header: header, Config: config, TxIndex: -1, TxNum: 1}
+	block := newBlockExec(1, common.Hash{}, nil, list, nil, false, nil)
+	block.tasks = []*execTask{{Task: init}}
+	require.NoError(t, pe.startBlock(block))
+
+	// The later transaction can read both adoptions before any worker executes the writes.
+	for addr, want := range map[common.Address]accounts.Code{first: preBlock, second: inBlock} {
+		got, _, ok := block.blockState.ReadCode(accounts.InternAddress(addr), 2)
+		require.True(t, ok)
+		require.Equal(t, want, got)
+	}
 }
 
 func TestStartBlockFailsOnSeedBaseReadError(t *testing.T) {
@@ -2024,35 +2064,109 @@ func TestStartBlockFailsOnSeedBaseReadError(t *testing.T) {
 	pe.workersCtx = t.Context()
 	bal := types.BlockAccessList{{Address: av, BalanceChanges: []*types.BalanceChange{{Index: 1, Value: uint256.Int{}}}}}
 	header := &types.Header{Number: *uint256.NewInt(1)}
-	err := pe.processRequest(&execRequest{blockNum: 1, accessList: bal, tasks: []exec.Task{&exec.TxTask{Header: header, Config: config}}}, roTx)
+	tasks := []exec.Task{
+		&exec.TxTask{Header: header, Config: config, TxIndex: -1},
+		&exec.TxTask{Header: header, Config: config, TxNum: 1},
+	}
+	err := pe.processRequest(&execRequest{blockNum: 1, accessList: bal, tasks: tasks}, roTx)
 	require.ErrorContains(t, err, "seed EIP-161 removals of block 1")
 }
 
-func TestStartBlockSeedsHistoricBlockAgainstHistory(t *testing.T) {
+func TestStartBlockKeepsAdoptedCodeReadErrorOperational(t *testing.T) {
+	source, adopter := common.Address{1}, common.Address{2}
+	adopted := accounts.NewCode([]byte{0x60, 1})
+	account := accounts.NewAccount()
+	account.CodeHash = adopted.Hash
+	malformed := []byte{0, 0, 0}
+	decodeErr := accounts.DeserialiseV3(new(accounts.Account), malformed)
+	require.Error(t, decodeErr)
+	for _, tc := range []struct {
+		name    string
+		record  []byte
+		wantErr string
+	}{
+		{"undecodable account", malformed, decodeErr.Error()},
+		{"mismatched bytecode", accounts.SerialiseV3(&account), "pre-block code does not match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newResumeTestDB(t)
+			seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
+				if err := putter.DomainPut(kv.AccountsDomain, source[:], tc.record, 0, nil); err != nil {
+					return err
+				}
+				return putter.DomainPut(kv.CodeDomain, source[:], []byte{0x60, 2}, 0, nil)
+			})
+			config := chain.AllProtocolChanges
+			pe, roTx := newResumeTestExec(t, db, config)
+			pe.applyTx = roTx
+			list := types.BlockAccessList{
+				{Address: source},
+				{Address: adopter, CodeChanges: []*types.CodeChange{{Index: 1, CodeHash: adopted.Hash}}},
+			}
+			header := &types.Header{Number: *uint256.NewInt(1)}
+			block := newBlockExec(1, common.Hash{}, nil, list, nil, false, nil)
+			block.tasks = []*execTask{{Task: &exec.TxTask{Header: header, Config: config, TxIndex: -1, TxNum: 1}}}
+			err := pe.startBlock(block)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.ErrorContains(t, err, "block 1")
+			require.ErrorContains(t, err, source.Hex())
+			require.NotErrorIs(t, err, rules.ErrInvalidBlock)
+			require.NotErrorIs(t, err, types.ErrInvalidBlockAccessList)
+		})
+	}
+}
+
+func TestStartBlockSeedsRemovalsAgainstBlockStart(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xd7a5"))
 	av := addr.Value()
 	atBlock := accounts.NewAccount()
 	atBlock.Balance = *uint256.NewInt(5)
-	latest := atBlock
-	latest.Nonce = 1
+	revived := accounts.NewAccount()
+	revived.Nonce = 1
 	db := newResumeTestDB(t)
 	seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
 		if err := putter.DomainPut(kv.AccountsDomain, av[:], accounts.SerialiseV3(&atBlock), 0, nil); err != nil {
 			return err
 		}
-		return putter.DomainPut(kv.AccountsDomain, av[:], accounts.SerialiseV3(&latest), 100, nil)
+		if err := putter.DomainDel(kv.AccountsDomain, av[:], 101, nil); err != nil {
+			return err
+		}
+		return putter.DomainPut(kv.AccountsDomain, av[:], accounts.SerialiseV3(&revived), 102, nil)
 	})
 	config := chain.AllProtocolChanges
 	pe, roTx := newResumeTestExec(t, db, config)
 	pe.applyTx = roTx
 	pe.blockExecMetrics = newBlockExecMetrics()
 	pe.workersCtx = t.Context()
-	bal := types.BlockAccessList{{Address: av, BalanceChanges: []*types.BalanceChange{{Index: 1, Value: uint256.Int{}}}}}
+	bal := types.BlockAccessList{{
+		Address:        av,
+		BalanceChanges: []*types.BalanceChange{{Index: 1, Value: uint256.Int{}}},
+		NonceChanges:   []*types.NonceChange{{Index: 2, Value: 1}},
+	}}
 	header := &types.Header{Number: *uint256.NewInt(1)}
-	task := &exec.TxTask{Header: header, Config: config, TxNum: 1, HistoryExecution: true}
-	require.NoError(t, pe.processRequest(&execRequest{blockNum: 1, accessList: bal, tasks: []exec.Task{task}}, roTx))
-	lc, _, _, _ := pe.blockExecutors[1].blockState.AccountLifecycleAt(addr, 1)
-	require.NotEqual(t, state.LifecycleLive, lc)
+	for name, task := range map[string]*exec.TxTask{
+		"historical block": {Header: header, Config: config, TxNum: 100, TxIndex: -1, HistoryExecution: true},
+		"after revival":    {Header: header, Config: config, TxNum: 103, TxIndex: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			block := newBlockExec(1, common.Hash{}, nil, bal, nil, false, nil)
+			block.tasks = []*execTask{{Task: task}}
+			require.NoError(t, pe.startBlock(block))
+			lc, _, _, _ := block.blockState.AccountLifecycleAt(addr, 1)
+			require.NotEqual(t, state.LifecycleLive, lc, "the account was empty before its nonce increased")
+		})
+	}
+}
+
+func TestStartBlockRequiresHistoryBeforeSeedingRemovals(t *testing.T) {
+	config := chain.AllProtocolChanges
+	pe, roTx := newResumeTestExec(t, newResumeTestDB(t), config)
+	pe.applyTx = roTx
+	bal := types.BlockAccessList{{Address: common.Address{1}, BalanceChanges: []*types.BalanceChange{{Index: 1}}}}
+	block := newBlockExec(1, common.Hash{}, nil, bal, nil, false, nil)
+	header := &types.Header{Number: *uint256.NewInt(1)}
+	block.tasks = []*execTask{{Task: &exec.TxTask{Header: header, Config: config, TxNum: 103, TxIndex: 2}}}
+	require.ErrorIs(t, pe.startBlock(block), state.ErrPruned)
 }
 
 // An account created in a finished but uncommitted block, drained in the next block
@@ -2081,8 +2195,9 @@ func TestStartBlockSeedsAgainstUncommittedPrevBlock(t *testing.T) {
 
 	bal := types.BlockAccessList{{Address: addr.Value(), BalanceChanges: []*types.BalanceChange{{Index: 1, Value: uint256.Int{}}}}}
 	header := &types.Header{Number: *uint256.NewInt(2)}
+	init := &exec.TxTask{Header: header, Config: config, TxNum: 3, TxIndex: -1}
 	task := &exec.TxTask{Header: header, Config: config, TxNum: 4}
-	require.NoError(t, pe.processRequest(&execRequest{blockNum: 2, accessList: bal, tasks: []exec.Task{task}}, roTx))
+	require.NoError(t, pe.processRequest(&execRequest{blockNum: 2, accessList: bal, tasks: []exec.Task{init, task}}, roTx))
 	lc, _, _, _ := pe.blockExecutors[2].blockState.AccountLifecycleAt(addr, 1)
 	require.Equal(t, state.LifecycleLive, lc)
 }
@@ -2090,12 +2205,20 @@ func TestStartBlockSeedsAgainstUncommittedPrevBlock(t *testing.T) {
 // processRequest must map a mid-block step edge to the right TxIndex: a view at the edge excludes the later write.
 func TestProcessRequestSetsVersionMapBase(t *testing.T) {
 	config := chain.AllProtocolChanges
-	pe, roTx := newResumeTestExec(t, newResumeTestDB(t), config)
+	db := newResumeTestDB(t)
+	addr := accounts.InternAddress(common.HexToAddress("0xd7a6"))
+	seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
+		account := accounts.NewAccount()
+		account.Balance.SetUint64(1)
+		address := addr.Value()
+		return putter.DomainPut(kv.AccountsDomain, address[:], accounts.SerialiseV3(&account), 10, nil)
+	})
+	pe, roTx := newResumeTestExec(t, db, config)
 	pe.applyTx = roTx
 	pe.blockExecMetrics = newBlockExecMetrics()
 	pe.workersCtx = t.Context()
-	addr := accounts.InternAddress(common.HexToAddress("0xd7a6"))
 	bal := types.BlockAccessList{{Address: addr.Value(), BalanceChanges: []*types.BalanceChange{
+		{Index: 0, Value: *uint256.NewInt(1)},
 		{Index: 1, Value: *uint256.NewInt(100)},
 		{Index: 6, Value: *uint256.NewInt(600)},
 	}}}

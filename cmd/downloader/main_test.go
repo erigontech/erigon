@@ -17,11 +17,13 @@
 package main
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -72,6 +74,45 @@ func TestManifestReturnsSnapshotReadError(t *testing.T) {
 	require.NoError(t, os.WriteFile(dirs.SnapIdx, nil, 0o644))
 	rootCmd.SetArgs([]string{"manifest", "--datadir", dirs.DataDir, "--chain", "mainnet", "--log.dir.disable"})
 	require.ErrorContains(t, rootCmd.ExecuteContext(t.Context()), filepath.Base(dirs.SnapIdx))
+}
+
+func runManifest(t *testing.T, dirs datadir.Dirs) []string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	stdout := os.Stdout
+	os.Stdout = w
+	t.Cleanup(func() { os.Stdout = stdout; r.Close() })
+	rootCmd.SetArgs([]string{"manifest", "--datadir", dirs.DataDir, "--chain", "mainnet", "--log.dir.disable"})
+	runErr := rootCmd.ExecuteContext(t.Context())
+	require.NoError(t, w.Close())
+	out, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.NoError(t, runErr)
+	return strings.Split(strings.TrimSpace(string(out)), "\n")
+}
+
+func TestManifestListsAccessorTorrents(t *testing.T) {
+	clearCommitmentV3Env(t)
+	dirs := datadir.Open(t.TempDir()) // leaves snapshots/caplin absent
+	require.NoError(t, os.MkdirAll(dirs.SnapAccessors, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapAccessors, "v2.0-accounts.0-16.vi.torrent"), nil, 0o644))
+
+	require.Contains(t, runManifest(t, dirs), "accessor/v2.0-accounts.0-16.vi.torrent")
+}
+
+func TestManifestListsCaplinTorrentsOnce(t *testing.T) {
+	clearCommitmentV3Env(t)
+	dirs := datadir.Open(t.TempDir())
+	require.NoError(t, os.MkdirAll(dirs.SnapCaplin, 0o755))
+	for _, name := range []string{"v1.0-000000-000100-beaconblocks.seg.torrent", "salt-blocks.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapCaplin, name), nil, 0o644))
+	}
+
+	files := runManifest(t, dirs)
+	require.Contains(t, files, "caplin/v1.0-000000-000100-beaconblocks.seg.torrent")
+	require.Contains(t, files, "caplin/salt-blocks.txt")
+	require.Len(t, slices.Compact(files), len(files), "manifest lists a file twice")
 }
 
 func TestManifestReturnsErrorOnSnapshotsFile(t *testing.T) {

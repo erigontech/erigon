@@ -144,14 +144,14 @@ func (ba *BlockAssembler) WriteSets() []*state.WriteSet {
 }
 
 // recordPhase keeps a finished phase's writes for the builder and, for a block with an access list, its I/O.
-func (ba *BlockAssembler) recordPhase(ibs *state.IntraBlockState, writes *state.WriteSet) {
+func (ba *BlockAssembler) recordPhase(ibs *state.TransactionState, writes *state.WriteSet) {
 	ba.writeSets = append(ba.writeSets, writes)
 	if ba.balIO != nil {
 		ibs.MergeTxIOInto(ba.balIO, writes)
 	}
 }
 
-func (ba *BlockAssembler) Initialize(ibs *state.IntraBlockState, tx kv.TemporalTx, logger log.Logger) error {
+func (ba *BlockAssembler) Initialize(ibs *state.TransactionState, tx kv.TemporalTx, logger log.Logger) error {
 	if err := protocol.InitializeBlockExecution(ba.cfg.Engine,
 		NewChainReader(ba.cfg.ChainConfig, tx, ba.cfg.BlockReader, logger), ba.Header, ba.cfg.ChainConfig, ibs, logger, nil); err != nil {
 		return err
@@ -174,7 +174,7 @@ func (ba *BlockAssembler) AddTransactions(
 	txns types.Transactions,
 	coinbase accounts.Address,
 	vmConfig *vm.Config,
-	ibs *state.IntraBlockState,
+	ibs *state.TransactionState,
 	interrupt *atomic.Bool,
 	logPrefix string,
 	logger log.Logger,
@@ -227,7 +227,7 @@ func (ba *BlockAssembler) AddTransactions(
 
 	gasUsed := &ba.gasUsed
 
-	commitTx := func(txn types.Transaction, coinbase accounts.Address, vmConfig *vm.Config, chainConfig *chain.Config, ibs *state.IntraBlockState, current *AssembledBlock) ([]*types.Log, error) {
+	commitTx := func(txn types.Transaction, coinbase accounts.Address, vmConfig *vm.Config, chainConfig *chain.Config, ibs *state.TransactionState, current *AssembledBlock) ([]*types.Log, error) {
 		ibs.SetTxContext(current.Header.Number.Uint64(), txnIdx)
 		// EIP-8037: execution and state gas pool dimensions can deplete
 		// independently — execution-time state-gas (e.g. CREATE code deposit)
@@ -370,7 +370,7 @@ LOOP:
 	return coalescedLogs, done, nil
 }
 
-func (ba *BlockAssembler) AssembleBlock(ibs *state.IntraBlockState, tx kv.TemporalTx, logger log.Logger) (block *types.Block, err error) {
+func (ba *BlockAssembler) AssembleBlock(ibs *state.TransactionState, tx kv.TemporalTx, logger log.Logger) (block *types.Block, err error) {
 	chainReader := NewChainReader(ba.cfg.ChainConfig, tx, ba.cfg.BlockReader, logger)
 
 	if err := ba.cfg.Engine.Prepare(chainReader, ba.Header); err != nil {

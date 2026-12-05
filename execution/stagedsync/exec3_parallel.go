@@ -51,10 +51,10 @@ ExecV3 - parallel execution. Has many layers of abstractions - each layer does a
 state changes (updates) and can "atomically commit all changes to underlying layer of abstraction"
 
 Layers from top to bottom:
-- IntraBlockState - used to exec txs. It does store inside all updates of given txn.
+- TransactionState - used to exec txs. It does store inside all updates of given txn.
 Can understand if txn failed or OutOfGas - then revert all changes.
-Each parallel-worker have own IntraBlockState.
-IntraBlockState hands its changes to lower-abstraction-level by method `ibs.FinalizedWrites()`
+Each parallel-worker have own TransactionState.
+TransactionState hands its changes to lower-abstraction-level by method `ibs.FinalizedWrites()`
 
 - versionedWriteCollector - txs which executed by parallel workers can conflict with each-other.
 This writer collects updates as a flat VersionedWrites slice and sends them to conflict-resolution.
@@ -71,7 +71,7 @@ flush changes from TxTask to lower-level-of-abstraction).
 Execution of txs always done on Valid version of state (no partial-updates of state).
 Flush of updates to lower-level-of-abstractions done by method `ParallelExecutionState.Flush`.
 On this level-of-abstraction also exists ReaderV3.
-IntraBlockState does call ReaderV3, and ReaderV3 call ParallelExecutionState(in-mem-cache) or DB (RoTx).
+TransactionState does call ReaderV3, and ReaderV3 call ParallelExecutionState(in-mem-cache) or DB (RoTx).
 WAL - also on this level-of-abstraction - agg.ApplyHistory does write updates from TxTask to WAL.
 WAL it's like ParallelExecutionState just without reading api (can only write there). WAL flush to disk periodically (doesn't need much RAM).
 
@@ -94,7 +94,7 @@ type parallelExecutor struct {
 	// exec() returns an operational error: operational outranks verdict outranks
 	// exhaustion, so the stage boundary classifies on these fields, never by
 	// errors.Is over a joined error.
-	verdict     *blockVerdict
+	verdict     *RejectedBlockError
 	exhausted   *ErrLoopExhausted
 	execWorkers []*exec.WorkerContext
 	stopWorkers func()
@@ -602,7 +602,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						// commit-side infrastructure error (not an ErrInvalidBlock) is
 						// operational and surfaces as the error return, no bad block.
 						if errors.Is(fail.err, rules.ErrInvalidBlock) {
-							pe.verdict = &blockVerdict{blockNum: fail.block, blockHash: fail.blockHash, err: fail.err}
+							pe.verdict = &RejectedBlockError{Number: fail.block, Hash: fail.blockHash, Err: fail.err}
 							return nil
 						}
 						return fail.err
@@ -623,7 +623,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						return context.Cause(executorContext)
 					}
 					if missing := applyLoopMissingBlocks(txResultBlocks, appliedBlocks); len(missing) > 0 {
-						pe.verdict = &blockVerdict{blockNum: lastBlockResult.BlockNum, err: fmt.Errorf("%w: apply loop exited (lastBlockResult=%d maxBlockNum=%d) but %d block(s) had tx-results without a blockResult: %v",
+						pe.verdict = &RejectedBlockError{Number: lastBlockResult.BlockNum, Err: fmt.Errorf("%w: apply loop exited (lastBlockResult=%d maxBlockNum=%d) but %d block(s) had tx-results without a blockResult: %v",
 							rules.ErrInvalidBlock, lastBlockResult.BlockNum, pe.maxBlockNum, len(missing), missing)}
 						return nil
 					}
@@ -871,10 +871,6 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 
 	executorCancel(nil)
 
-	if !hasLoggedExecution {
-		pe.LogExecution()
-	}
-
 	// Wait for all goroutines to complete before reading shared state.
 	if waitErr := pe.wait(); waitErr != nil {
 		if execErr == nil {
@@ -882,6 +878,11 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		} else {
 			execErr = errors.Join(execErr, waitErr)
 		}
+	}
+	if hasLoggedExecution {
+		pe.progress.FlushReruns(&pe.txExecutor)
+	} else {
+		pe.LogExecution()
 	}
 
 	// Commitment is computed per-block by the calculator. Stage progress
@@ -966,6 +967,10 @@ func (pe *parallelExecutor) prevBlockBase(raw state.StateReader, blockNum uint64
 	return state.PrevBlockBase(raw, pe.prevBlocks, blockNum)
 }
 
+// A rejected block can stop scheduling before any worker runs. The apply loop
+// already has its verdict and must be allowed to finish without a scheduler error.
+var errBlockRejectionSent = errors.New("block rejection sent to apply loop")
+
 func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 	pprof.SetGoroutineLabels(pprof.WithLabels(ctx, pprof.Labels("sub", "exec-loop")))
 	// The exec loop owns shutdown sequencing: on exit it closes commitResults then
@@ -990,6 +995,8 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 			if err == nil {
 				err = fmt.Errorf("exec loop panic: %v", rec)
 			}
+		} else if errors.Is(err, errBlockRejectionSent) {
+			err = nil
 		} else if err != nil && !errors.Is(err, context.Canceled) {
 			pe.logger.Warn("["+pe.logPrefix+"] exec loop error", "err", err)
 		}
@@ -1106,8 +1113,6 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 
 			if ok {
 				pe.lastExecutedBlockNum.Store(int64(blockResult.BlockNum))
-				pe.execCount.Add(int64(blockExecutor.cntExec))
-				pe.invalidCount.Add(int64(blockExecutor.cntValidationFail))
 				pe.readCount.Add(blockExecutor.blockIO.ReadCount())
 				pe.writeCount.Add(blockExecutor.blockIO.WriteCount())
 
@@ -1273,8 +1278,7 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 
 		executor.tasks = append(executor.tasks, t)
 		if len(executor.tasks) == 1 {
-			v := t.Version()
-			executor.blockState.SetBaseTxNum(v.TxNum - uint64(v.TxIndex) - 1)
+			executor.blockState.SetBaseTxNum(t.Version().BlockStartTxNum())
 		}
 		executor.results = append(executor.results, nil)
 		executor.execFailed = append(executor.execFailed, 0)
@@ -1374,10 +1378,29 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 func (pe *parallelExecutor) startBlock(be *blockExecutor) error {
 	if be.execStarted.IsZero() && be.blockState.HasBAL {
 		var reader state.StateReader = state.NewReaderV3(pe.domainsRead().AsGetter(pe.applyTx))
-		if first := be.tasks[0]; first.IsHistoric() {
-			reader = state.NewHistoryReaderV3WithSharedDomains(pe.applyTx, pe.domainsRead(), first.Version().TxNum)
+		first := be.tasks[0]
+		v := first.Version()
+		blockStartTxNum := v.BlockStartTxNum()
+		if v.TxIndex >= 0 && be.blockNum != 0 && pe.cfg.chainConfig.IsAmsterdam(first.BlockTime()) {
+			// Missing prefix history can make a pre-block read return the latest value.
+			if err := state.RequireStateHistory(pe.applyTx.Debug(), blockStartTxNum, v.TxNum); err != nil {
+				return fmt.Errorf("block %d resumed mid-block: cannot seed its block access list: %w", be.blockNum, err)
+			}
+		}
+		if first.IsHistoric() || v.TxIndex >= 0 {
+			reader = state.NewHistoryReaderV3WithSharedDomains(pe.applyTx, pe.domainsRead(), blockStartTxNum)
 		}
 		base := pe.prevBlockBase(reader, be.blockNum)
+		if err := be.blockState.SeedAdoptedCode(base); err != nil {
+			if !errors.Is(err, types.ErrInvalidBlockAccessList) {
+				return fmt.Errorf("seed adopted code for block %d: %w", be.blockNum, err)
+			}
+			result := be.invalidBlockResult(fmt.Errorf("%w: block %d: %w", rules.ErrInvalidBlock, be.blockNum, err))
+			if err := be.sendResult(pe.workersCtx, result, false); err != nil {
+				return err
+			}
+			return errBlockRejectionSent
+		}
 		if err := be.blockState.SeedEmptyRemovals(
 			be.blockNum != 0 && pe.cfg.chainConfig.IsEIP161Enabled(be.blockNum),
 			pe.cfg.chainConfig.Aura != nil,
@@ -1411,18 +1434,6 @@ func applyLoopMissingBlocks(txResultBlocks, appliedBlocks map[uint64]struct{}) [
 		}
 	}
 	return missing
-}
-
-// blockVerdict is a definitive invalid-block verdict from the apply loop's
-// fail-candidate decision point: err wraps rules.ErrInvalidBlock (a wrong trie
-// root additionally matches ErrWrongTrieRoot). It travels as data, not as an
-// error, and only out of a run whose executor stayed healthy — an operational
-// failure in the same batch withholds it, because the machinery that produced the
-// verdict was itself failing.
-type blockVerdict struct {
-	blockNum  uint64
-	blockHash common.Hash
-	err       error
 }
 
 // failCandidate is the apply loop's running "worst" block-validity failure across
@@ -1921,7 +1932,7 @@ func (result *execResult) finalize(cumulativeGasUsed uint64, firstLogIndex uint3
 
 // finalizedBlockWrites is the block-end write-set. Deciding EIP-161 removals reads pre-block
 // state, so a read failure there is checked here, after the write-set is built.
-func finalizedBlockWrites(ibs *state.IntraBlockState, rules *chain.Rules, blockNum uint64) (*state.WriteSet, error) {
+func finalizedBlockWrites(ibs *state.TransactionState, rules *chain.Rules, blockNum uint64) (*state.WriteSet, error) {
 	writes, stateErr := ibs.FinalizedWrites(rules)
 	if stateErr != nil {
 		return nil, fmt.Errorf("can't finalize block %d: state read: %w", blockNum, stateErr)
@@ -2269,7 +2280,7 @@ func (result *execResult) finalizeTx(
 }
 
 // runPostApplyMessageOnMinIBS runs the engine's PostApplyMessage callback on a
-// minimal IntraBlockState (the log buffer) and appends the emitted logs to
+// minimal TransactionState (the log buffer) and appends the emitted logs to
 // result.Logs so they reach the receipt.
 func (result *execResult) runPostApplyMessageOnMinIBS(
 	task *taskVersion,
@@ -2400,7 +2411,7 @@ func (ev *taskVersion) Trace() bool {
 func (ev *taskVersion) Execute(evm *vm.EVM,
 	engine rules.Engine,
 	genesis *types.Genesis,
-	ibs *state.IntraBlockState,
+	ibs *state.TransactionState,
 	chainConfig *chain.Config,
 	chainReader rules.ChainReader,
 	dirs datadir.Dirs,
@@ -2421,7 +2432,7 @@ func (ev *taskVersion) Execute(evm *vm.EVM,
 	defer func() {
 		ibs.SetCancel(nil)
 		// The cancel must not reach this worker's next task, which may run without a Reset.
-		evm.Reset(evm.TxContext, evm.IntraBlockState())
+		evm.Reset(evm.TxContext, evm.TransactionState())
 	}()
 	result = ev.execTask.Execute(evm, engine, genesis, ibs,
 		chainConfig, chainReader, dirs, !ev.shouldDelayFeeCalc)
@@ -2455,11 +2466,12 @@ func (ev *taskVersion) Execute(evm *vm.EVM,
 	return result
 }
 
-func (ev *taskVersion) Reset(evm *vm.EVM, ibs *state.IntraBlockState, callTracer *calltracer.CallTracer) error {
+func (ev *taskVersion) BlockState() *state.BlockState { return ev.blockState }
+
+func (ev *taskVersion) Reset(evm *vm.EVM, ibs *state.TransactionState, callTracer *calltracer.CallTracer) error {
 	if err := ev.execTask.Reset(evm, ibs, callTracer); err != nil {
 		return err
 	}
-	ibs.RebindVersionMap(ev.blockState.VersionMap)
 	// Point the per-task reader at this task's block: it reads finished-but-uncommitted
 	// blocks < this one in front of the raw base.
 	if r, ok := ibs.StateReader().(*state.PrevBlockReader); ok {
@@ -3024,6 +3036,7 @@ func (be *blockExecutor) signalSelfLoopReexec(tx, target int) {
 		pt.parked = false
 		target, _ = pt.rerunTarget(target)
 		pt.mu.Unlock()
+		be.pool.pe.reruns[rerunInvalid].Add(1)
 		if !be.requeueAt(tx, target, pt, be.wakeAt) {
 			be.pool.push(pt)
 		}
@@ -3420,6 +3433,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			}
 
 			be.publishTasks.markComplete(tx)
+			pe.keptRuns.Add(1)
 			// Published: the re-check no longer considers tx, so its parked worker can
 			// never be re-signalled — release it. Closing earlier (at finalize) would
 			// let a re-check in the finalize→publish window signal an exited worker.
@@ -3484,8 +3498,9 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 
 		receiptsComplete := !isPartial
 		if isPartial && be.blockNum > 0 && header != nil {
-			startTxIndex := be.tasks[0].Version().TxIndex
-			blockStartTxNum := be.tasks[0].Version().TxNum - uint64(startTxIndex) - 1
+			first := be.tasks[0].Version()
+			startTxIndex := first.TxIndex
+			blockStartTxNum := first.BlockStartTxNum()
 			receiptsComplete = startTxIndex == 0
 			if startTxIndex > 0 && len(txs) > 0 {
 				priorReceipts, err := pe.reconstructPriorReceipts(ctx, applyTx, header, txs, startTxIndex, blockStartTxNum+1)
@@ -3502,7 +3517,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			receipts.DeriveFields(blockReceipts, be.blockHash)
 
 			if pe.cfg.chainConfig.IsAmsterdam(header.Time) {
-				err := state.RequireStateHistory(applyTx.Debug(), blockStartTxNum, be.tasks[0].Version().TxNum)
+				err := state.RequireStateHistory(applyTx.Debug(), blockStartTxNum, first.TxNum)
 				var block *types.Block
 				if err == nil {
 					block, _, err = pe.cfg.blockReader.BlockWithSenders(ctx, applyTx, be.blockHash, be.blockNum)
@@ -3545,7 +3560,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			}
 			pe.RUnlock()
 
-			ibs := state.NewWithVersionMap(reader, be.blockState.VersionMap)
+			ibs := state.NewWithBlockState(reader, be.blockState)
 			defer ibs.Close()
 			ibs.SetVersion(finalVersion.Incarnation)
 			ibs.SetTxContext(finalVersion.BlockNum, finalVersion.TxIndex)
