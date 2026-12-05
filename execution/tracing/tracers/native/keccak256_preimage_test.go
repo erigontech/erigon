@@ -209,6 +209,8 @@ func TestKeccak256PreimageTracerLimit(t *testing.T) {
 			if tc.wantErr != nil {
 				require.NotNil(t, tracer.reason.Load())
 				require.ErrorIs(t, *tracer.reason.Load(), tc.wantErr)
+				// The stop reason is the answer, so no buffer is sized for the preimages kept before the stop.
+				require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = tracer.GetResult() }))
 				return
 			}
 			require.Nil(t, tracer.reason.Load())

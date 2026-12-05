@@ -128,6 +128,9 @@ func (t *keccak256PreimageTracer) record(n int) bool {
 // GetResult writes through MarshalFastJSONTo into a buffer sized for the whole result up front, so a large result is
 // allocated once.
 func (t *keccak256PreimageTracer) GetResult() (json.RawMessage, error) {
+	if p := t.reason.Load(); p != nil {
+		return nil, *p
+	}
 	size := len("{}")
 	for _, preimage := range t.preimages {
 		size += len(`"0x":"0x",`) + 2*len(common.Hash{}) + 2*len(preimage)
