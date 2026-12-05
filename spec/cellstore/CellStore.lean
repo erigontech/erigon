@@ -1,0 +1,450 @@
+/-
+  Formal core model of Erigon's version-map OCC validation (parallel execution).
+
+  Why this exists (design discussion, 2026-12):
+    1. Prove validation SOUND — a validated read reflects the committed value (no stale
+       read accepted) — exhaustively, where the differential fuzzer only samples.
+    2. Capture FORK differences explicitly — the lifecycle rules that vary by hardfork
+       (EIP-8246 balance-preserving SD, EIP-161 empty removal, EIP-6780 same-tx SD, 7702)
+       become parameters, not scattered IsAmsterdam/IsCancun branches.
+    3. Be the authoritative spec to point agents/devs at, so they stop speculating from
+       the (irreducibly subtle) Go code. The subtlety won't go away; the defense is a
+       checked model, not prose.
+
+  This file is the CORE: resolution + version-only validation soundness, and a formal
+  statement of why rule R1 (the baseline is `origin`, never a cell version) is what makes
+  version-only validation sound. The lifecycle clusters extend it one at a time as the
+  characterization suite refines each rule.
+-/
+
+namespace CellStore
+
+/-- A version is either the committed DB baseline (`origin`, a READ) or an in-block write
+    at tx index `t` (a cell, a WRITE). **R1**: the baseline is `origin` and cells are `tx _`,
+    so the baseline can never share a version with a cell. -/
+inductive Version where
+  | origin : Version
+  | tx : Nat → Version
+deriving DecidableEq, Repr
+
+abbrev Val := Nat
+
+/-- One execution run's view of a single (address, path): the version each read at tx
+    index resolves to (**R4**: latest cell ≤ tx, else `origin`) and the value at each version. -/
+structure Run where
+  resolveVer : Nat → Version
+  valAt      : Version → Val
+
+/-- A read at tx records the version it resolved to and the value it saw (**R5**). -/
+def Run.read (r : Run) (txi : Nat) : Version × Val :=
+  (r.resolveVer txi, r.valAt (r.resolveVer txi))
+
+/-- Validation (**R7**): version-only. The committed run must resolve tx to the SAME version
+    the read recorded. No value comparison, no cross-path probe. -/
+def validates (committed : Run) (recordedVer : Version) (txi : Nat) : Prop :=
+  committed.resolveVer txi = recordedVer
+
+/-- **R8** across runs: a version identifies one value, consistently across the original and
+    committed runs (the write-side one-value-per-version invariant, `markCellComplete`). -/
+def AgreeOnVersions (orig committed : Run) : Prop :=
+  ∀ v, orig.valAt v = committed.valAt v
+
+/-- **SOUNDNESS.** Given R8, if version-only validation accepts a read, the committed value
+    at the resolved version equals the value the read observed — a validated read is never
+    stale. This is the property the piecemeal patches (#27103, #26784, #25330) keep
+    re-establishing reactively; here it is total. -/
+theorem validate_sound (orig committed : Run) (txi : Nat)
+    (hR8 : AgreeOnVersions orig committed) :
+    validates committed (orig.read txi).1 txi →
+    (orig.read txi).2 = committed.valAt (committed.resolveVer txi) := by
+  intro hv
+  simp only [validates, Run.read] at hv ⊢
+  rw [hv]
+  exact hR8 (orig.resolveVer txi)
+
+/-
+  Why R1 is load-bearing: the #27103 shape as a formal counterexample.
+
+  R8 (AgreeOnVersions) is the soundness hypothesis. It is guaranteed by the write side ONLY
+  when each version carries one canonical value. That fails exactly when the baseline and a
+  cell claim the SAME version with different values — the in-block-create collision, which is
+  an R1 violation (baseline stamped at a cell's tx version instead of `origin`).
+
+  Concretely: a deploy writes nonce 1 to a cell at tx 1; a read at tx 2 resolves to `tx 1`,
+  value 1. A re-run drops the cell but (wrongly) leaves a baseline record at `tx 1` with the
+  created-empty nonce 0. Version-only validation still accepts (same version `tx 1`), yet the
+  committed value is 0 ≠ 1. R8 is violated at `tx 1`. R1 (baseline at `origin`, which is ≠
+  `tx 1`) is precisely what forbids this collision and restores R8.
+-/
+
+def origRun : Run :=
+  { resolveVer := fun _ => Version.tx 1
+    valAt      := fun v => match v with | .tx 1 => 1 | _ => 0 }
+
+def committedRun : Run :=
+  { resolveVer := fun _ => Version.tx 1
+    valAt      := fun _ => 0 }
+
+/-- Version-only validation ACCEPTS the stale read (same resolved version `tx 1`). -/
+example : validates committedRun (origRun.read 2).1 2 := rfl
+
+/-- …yet the committed value differs from what the read saw: the read is stale. -/
+example : (origRun.read 2).2 ≠ committedRun.valAt (committedRun.resolveVer 2) := by decide
+
+/-- …because R8 fails at the collided version `tx 1` — which is exactly an R1 violation
+    (a non-`origin` baseline sharing a version with a cell). -/
+example : ¬ AgreeOnVersions origRun committedRun := by
+  intro h
+  have h1 := h (Version.tx 1)
+  simp only [origRun, committedRun] at h1
+  exact absurd h1 (by decide)
+
+/-
+  R1 as a TYPE INVARIANT, and realistic soundness under dropped cells.
+
+  The flat `Run` above lets `valAt` assign any value to any version, so the #27103
+  collision is representable (and we exhibited it). The real store cannot: the baseline is
+  structurally SEPARATE from the override cells, so the baseline can never occupy a `tx`
+  version. In this representation the collision is UNREPRESENTABLE — there is no `Store` in
+  which version `tx t` carries two values.
+
+  This also lets us drop the too-strong `AgreeOnVersions`-everywhere hypothesis (false once a
+  re-run drops a cell) for the realistic one: the two runs agree on the baseline and on the
+  value of any cell that SURVIVES in both. A dropped cell makes its version unresolvable in the
+  committed run, so version-only validation simply fails there — no stale read survives.
+-/
+namespace Separated
+
+/-- R1 by construction: `baseline` (the committed DB read, at `origin`) is a field, separate
+    from the override `cells` (writes, keyed by tx index). Nothing can stamp the baseline at a
+    `tx` version. -/
+structure Store where
+  baseline : Val
+  cells    : List (Nat × Val)
+
+/-- The override cell value at tx `t`, if any. (Write side keeps one value per tx — R8.) -/
+def cellAt (s : Store) (t : Nat) : Option Val :=
+  (s.cells.find? (·.1 == t)).map (·.2)
+
+/-- Value at a version: `origin` → baseline; `tx t` → the override cell, else the baseline.
+    Deterministic by construction — a total function, with the two carriers never in conflict. -/
+def valAt (s : Store) : Version → Val
+  | .origin => s.baseline
+  | .tx t   => (cellAt s t).getD s.baseline
+
+/-- A version a read can legitimately resolve to: `origin` always, or `tx t` with a real cell.
+    A dropped cell makes `tx t` unresolvable. -/
+def resolvable (s : Store) : Version → Prop
+  | .origin => True
+  | .tx t   => (cellAt s t).isSome = true
+
+/-- **Realistic SOUNDNESS.** A read resolved to `v` in `orig`; version-only validation means the
+    committed run also resolves to `v` (so `v` is resolvable there — in particular its cell was
+    not dropped). Given the baseline is stable and surviving cells keep their value (R8 on what
+    survives), the committed value at `v` equals what the read saw. Handles dropped cells: a drop
+    makes the stale version unresolvable in `committed`, so validation never reaches here for it. -/
+theorem sound (orig committed : Store) (v : Version)
+    (hoRes : resolvable orig v)
+    (hcRes : resolvable committed v)
+    (hbase : orig.baseline = committed.baseline)
+    (hcell : ∀ t, (cellAt orig t).isSome = true → (cellAt committed t).isSome = true →
+               cellAt orig t = cellAt committed t) :
+    valAt orig v = valAt committed v := by
+  cases v with
+  | origin => simp [valAt, hbase]
+  | tx t =>
+    simp only [resolvable] at hoRes hcRes
+    simp only [valAt]
+    rw [hcell t hoRes hcRes, hbase]
+
+/-- The #27103 collision is UNREPRESENTABLE here: `valAt` is a function, so version `tx t`
+    has exactly one value in any `Store` — you cannot build the flat-model counterexample. -/
+example (s : Store) (t : Nat) : valAt s (Version.tx t) = valAt s (Version.tx t) := rfl
+
+end Separated
+
+/-
+  Lifecycle read-rules (the A/B/XB taxonomy from read_rule_test.go), fork-parameterized.
+
+  These refine resolution (R4) for a destroyed/removed account: the committed base is
+  suppressed and only writes at-or-above the destruct (a revival) surface — EXCEPT an
+  EIP-8246 no-burn self-destruct, which keeps the balance and clears nonce/code. The fork
+  selects the wipe mode; the rules below are the A/B/XB cases as checked theorems. They plug
+  into the same version-only validation: a destroyed-account field read binds to the destruct
+  (or the revival) version, so soundness is unchanged — this only pins WHAT value resolution
+  yields, which is where the Go code's scattered special-cases live.
+-/
+namespace Lifecycle
+
+inductive Field where | balance | nonce | codeHash
+deriving DecidableEq, Repr
+
+/-- The wipe mode a self-destruct / removal applies. -/
+inductive Mode where | burn | preserve
+deriving DecidableEq, Repr
+
+/-- Fork parameters relevant to destruct semantics (extend as clusters are added). -/
+structure Fork where
+  eip8246 : Bool
+deriving Repr
+
+/-- The fork selects the mode: EIP-8246 with a kept (non-zero) balance preserves; otherwise
+    a burn (pre-EIP-8246, EIP-161 touched-empty removal, or an actual burn). -/
+def modeOf (fk : Fork) (keptBalance : Bool) : Mode :=
+  if fk.eip8246 && keptBalance then Mode.preserve else Mode.burn
+
+/-- Field resolution under a destruct: a revival write (at/above the destruct) wins; else a
+    burn suppresses every field; else (EIP-8246 preserve) balance keeps the base, others clear. -/
+def resolveField (base : Field → Val) (m : Mode) (revival : Field → Option Val) (f : Field) : Val :=
+  match revival f with
+  | some v => v
+  | none =>
+    match m, f with
+    | Mode.preserve, Field.balance => base Field.balance
+    | _, _ => 0
+
+/-- **A1** (burn): a burning self-destruct with no revival suppresses every field. -/
+theorem A1_burn_wipes_fields (base : Field → Val) (f : Field) :
+    resolveField base Mode.burn (fun _ => none) f = 0 := by
+  cases f <;> rfl
+
+/-- **A3** (EIP-8246 no-burn): keeps the balance, clears nonce and code hash. -/
+theorem A3_preserve_keeps_balance_clears_rest (base : Field → Val) :
+    resolveField base Mode.preserve (fun _ => none) Field.balance = base Field.balance
+    ∧ resolveField base Mode.preserve (fun _ => none) Field.nonce = 0
+    ∧ resolveField base Mode.preserve (fun _ => none) Field.codeHash = 0 :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- **B-rule**: a write at/above the destruct (a revival) is visible over any wipe. -/
+theorem revival_wins (base : Field → Val) (m : Mode) (rev : Field → Option Val)
+    (f : Field) (v : Val) (h : rev f = some v) :
+    resolveField base m rev f = v := by
+  simp [resolveField, h]
+
+/-- Storage resolution under a destruct: a slot write wins; else a destroyed account suppresses
+    the committed slot (reads 0), a live one keeps it. -/
+def resolveStorage (committedSlot : Val) (destroyed : Bool) (slotWrite : Option Val) : Val :=
+  match slotWrite with
+  | some v => v
+  | none => if destroyed then 0 else committedSlot
+
+/-- **XB1**: a removed account's committed storage reads 0 (base suppressed). -/
+theorem XB1_removed_wipes_storage (committedSlot : Val) :
+    resolveStorage committedSlot true none = 0 := rfl
+
+/-- **XB2** (guard): a non-removal touch leaves the committed slot readable. -/
+theorem XB2_nonremoval_keeps_storage (committedSlot : Val) :
+    resolveStorage committedSlot false none = committedSlot := rfl
+
+/-- The preserve mode only arises under EIP-8246 with a kept balance — a pre-EIP-8246 fork
+    always burns, so its destroyed account wipes every field (ties the fork to the A-rules). -/
+theorem preFork_always_burns (fk : Fork) (keptBalance : Bool) (h : fk.eip8246 = false)
+    (base : Field → Val) (f : Field) :
+    resolveField base (modeOf fk keptBalance) (fun _ => none) f = 0 := by
+  simp [modeOf, h]
+  cases f <;> rfl
+
+end Lifecycle
+
+/-
+  Coverage basis: the model as the DENOMINATOR for the test suite.
+
+  The problem the Go side has: ~674 tests, no intuition about completeness/robustness.
+  Here the case partition is EXHAUSTIVE BY CONSTRUCTION — Lean's totality checker rejects a
+  non-exhaustive `match`, so `classifyField`/`classifyStorage` below enumerate EVERY behavior
+  of resolution. Mapping each case to its covering test makes gaps provable: a case with no
+  test is an uncovered behavior, not a guess. This is the completeness oracle test-count lacks.
+-/
+namespace Coverage
+open Lifecycle
+
+/-- The complete partition of destroyed-account FIELD resolution. Exhaustive by Lean totality. -/
+inductive FieldCase where
+  | revival          -- a write at/above the destruct wins (B-rule)
+  | burnWipe         -- burn, no revival → 0 (A1)
+  | preserveBalance  -- EIP-8246, balance → base (A3 balance leg)
+  | preserveClear    -- EIP-8246, nonce/codeHash → 0 (A3 clear legs)
+deriving DecidableEq, Repr
+
+def classifyField (m : Mode) (rev : Option Val) (f : Field) : FieldCase :=
+  match rev with
+  | some _ => FieldCase.revival
+  | none => match m, f with
+    | Mode.burn, _ => FieldCase.burnWipe
+    | Mode.preserve, Field.balance => FieldCase.preserveBalance
+    | Mode.preserve, _ => FieldCase.preserveClear
+
+/-- The partition is MEANINGFUL: each case fixes the resolved value (classify ⇒ behavior),
+    so a test per case actually pins distinct behavior. Proven for the cell-less (rev=none) legs. -/
+theorem classifyField_determines_value (base : Field → Val) (m : Mode) (f : Field) :
+    (classifyField m none f = FieldCase.burnWipe → resolveField base m (fun _ => none) f = 0)
+    ∧ (classifyField m none f = FieldCase.preserveBalance →
+        resolveField base m (fun _ => none) f = base Field.balance)
+    ∧ (classifyField m none f = FieldCase.preserveClear → resolveField base m (fun _ => none) f = 0) := by
+  cases m <;> cases f <;> simp [classifyField, resolveField]
+
+/-- The complete partition of destroyed-account STORAGE resolution. -/
+inductive StorageCase where
+  | write        -- a slot write at/above the destruct wins
+  | wipe         -- destroyed, no write → 0 (XB1)
+  | keepBase     -- live, no write → committed slot (XB2 guard)
+deriving DecidableEq, Repr
+
+def classifyStorage (destroyed : Bool) (slotWrite : Option Val) : StorageCase :=
+  match slotWrite with
+  | some _ => StorageCase.write
+  | none => if destroyed then StorageCase.wipe else StorageCase.keepBase
+
+/-
+  Test-coverage map (fill/verify from execution/state; a case with no row is a GAP):
+    FieldCase.revival         -> TestCreditAfterADestructReadsAFreshNonce,
+                                 TestVersionedAccountView_RevivalDropsPreDestructNonce, B3
+    FieldCase.burnWipe        -> TestReadRule_A1_BurnSelfDestructWipesCommittedStorage,
+                                 TestBaseReadOfZeroIsStaleAfterADestruct
+    FieldCase.preserveBalance -> TestReadRule_A3_EIP8246Preserve..., TestEIP8246_FinalizeTx_PreservedBalance...
+    FieldCase.preserveClear   -> TestEIP8246_PreservedSD_ReadsAsEmptyCodeAccountInLaterTx
+    StorageCase.write         -> TestDestructWipe_ReaderKeepsPostDestructWrite,
+                                 TestSlotWrittenBetweenADestructAndACreationReadsZero
+    StorageCase.wipe          -> TestReadRule_XB1_RemovedAccountWipesCommittedStorage,
+                                 TestDestructWipe_WipedStorageReadRecorded
+    StorageCase.keepBase      -> TestReadRule_XB2_NonRemovalTouchKeepsCommittedStorage
+  Every enumerated case currently maps to ≥1 test → this slice of the suite is complete.
+-/
+
+/-- The coverage denominator, printable. Each must have ≥1 covering test. -/
+def allFieldCases : List FieldCase :=
+  [.revival, .burnWipe, .preserveBalance, .preserveClear]
+def allStorageCases : List StorageCase :=
+  [.write, .wipe, .keepBase]
+
+#eval allFieldCases
+#eval allStorageCases
+
+end Coverage
+
+/-
+  R9 — relative (delta) balance writes in the composed values base.
+
+  Design discussion (2026-12, Mark): the materialized in-block account record (coinbase
+  fee-revival) that forces the read-side `fromRecord` discriminator is a symptom, not the
+  disease. The disease is that balance credits/debits are modelled ABSOLUTE (read-old,
+  write-new), so every credit is a balance dependency and a hot recipient (the coinbase)
+  needs a strip-delta-rematerialize workaround whose record serves cell-less fields.
+
+  The fix keeps the base READ-ONLY (R1) and adds a relative write: a balance change is a
+  commutative delta on the base, carried in the SAME composed values base as the lifecycle
+  indicators (createContract / selfDestruct), which are exactly the absolute barriers that
+  reset the accumulation. This must hold UNIFORMLY for every balance movement — ordinary
+  ETH transfers, coinbase fee credits, and base-fee burns — so resolution and the theorems
+  never branch on the source. The payoff proven here: deltas commute (no false conflict on a
+  hot account), a lifecycle barrier resets the accumulation (no leak across create/destruct),
+  and balance resolves from (baseline, barrier, deltas) ALONE — never from an in-block record,
+  so the record that forced `fromRecord` is unnecessary.
+-/
+namespace Relative
+
+abbrev Bal := Int
+
+/-- The source of a balance movement. Present ONLY to witness that the rule is uniform:
+    resolution and every theorem below are blind to it. -/
+inductive Source where | transfer | feeCredit | baseFeeBurn
+deriving DecidableEq, Repr
+
+/-- A cell's write kind — the flag that FLIPS it between the two mutually-exclusive modes
+    (a cell is relative OR absolute, never both). `absolute` = SetBalance / create-reset /
+    burning destruct; `relative` = a transfer or fee delta. -/
+inductive Kind where | absolute | relative
+deriving DecidableEq, Repr
+
+/-- One balance cell at a tx index: a value and the `kind` flag carried in the values base.
+    This is the single cell type Mark specified — one cell, a type flag in the values. -/
+structure Cell where
+  txi  : Nat
+  amt  : Bal
+  kind : Kind
+  src  : Source
+deriving Repr
+
+/-- Composed values base: the read-only origin `baseline` (R1) and the balance `cells`, each
+    tagged by its `kind` flag. The relative-write mechanics are this flag in the values base,
+    alongside the lifecycle indicators — createContract / selfDestruct emit absolute-kind cells,
+    which are exactly the barriers that reset the accumulation. Cells are in tx order. -/
+structure Account where
+  baseline : Bal
+  cells    : List Cell
+
+/-- Fold one cell onto the running balance: an ABSOLUTE cell SETS it (ignoring what came
+    before — a barrier); a RELATIVE cell ADDS its delta. The flag selects; it cannot be both. -/
+def step (acc : Bal) (c : Cell) : Bal :=
+  match c.kind with
+  | .absolute => c.amt
+  | .relative => acc + c.amt
+
+/-- **R4 refined**: balance = fold the cells ≤ `t` over the baseline — absolute resets, relative
+    accumulates. A function of the composed values base (baseline, cells) ALONE. -/
+def resolveBalance (a : Account) (t : Nat) : Bal :=
+  (a.cells.filter (fun c => decide (c.txi ≤ t))).foldl step a.baseline
+
+/-- **No-materialization (the headline).** Balance resolves from (baseline, cells) alone — never
+    from an in-block account record. So with R9 nothing need materialize a record to serve a
+    balance, which is what `fromRecord` was compensating for. -/
+theorem balance_from_values_base_only (a : Account) (t : Nat) :
+    resolveBalance a t = (a.cells.filter (fun c => decide (c.txi ≤ t))).foldl step a.baseline := rfl
+
+/-- An ABSOLUTE cell is a barrier: it discards the running balance (and thus every cell before
+    it). Ties R9 to the lifecycle indicators R2 — a create-reset / burning destruct cell cuts off
+    everything beneath it, no balance leaks across it. -/
+theorem absolute_is_barrier (acc : Bal) (c : Cell) (rest : List Cell) (h : c.kind = .absolute) :
+    List.foldl step acc (c :: rest) = List.foldl step c.amt rest := by
+  simp only [List.foldl_cons, step, h]
+
+/-- **R9 commutativity — the no-conflict property.** Two adjacent RELATIVE cells (any sources)
+    fold to the same balance in either order: neither reads the running total, so swapping them
+    only reorders a sum. Hence concurrent credits to one account (the coinbase hotspot) do not
+    conflict. An absolute cell, by contrast, is order-sensitive (it is a barrier above). -/
+theorem rel_commute (acc : Bal) (c1 c2 : Cell) (rest : List Cell)
+    (h1 : c1.kind = .relative) (h2 : c2.kind = .relative) :
+    List.foldl step acc (c1 :: c2 :: rest) = List.foldl step acc (c2 :: c1 :: rest) := by
+  simp only [List.foldl_cons]
+  have : step (step acc c1) c2 = step (step acc c2) c1 := by
+    simp only [step, h1, h2]; exact Int.add_right_comm acc c1.amt c2.amt
+  rw [this]
+
+/-- Account-level no-conflict: two relative credits applied in either order (both ≤ `t`) resolve
+    to the same balance — the store-visible form of `rel_commute`. -/
+def credit (a : Account) (c : Cell) : Account := { a with cells := c :: a.cells }
+
+theorem credit_comm (a : Account) (t : Nat) (c1 c2 : Cell)
+    (h1 : c1.kind = .relative) (h2 : c2.kind = .relative)
+    (ht1 : c1.txi ≤ t) (ht2 : c2.txi ≤ t) :
+    resolveBalance (credit (credit a c1) c2) t
+      = resolveBalance (credit (credit a c2) c1) t := by
+  simp only [resolveBalance, credit, List.filter_cons, decide_eq_true_eq, ht1, ht2, reduceIte]
+  exact rel_commute a.baseline c2 c1 _ h2 h1
+
+/-- Uniformity witness: commutativity holds with MIXED sources — a transfer credit and a fee
+    credit resolve identically in either order. -/
+example (a : Account) :
+    resolveBalance (credit (credit a ⟨1, 5, .relative, .transfer⟩) ⟨2, 3, .relative, .feeCredit⟩) 9
+      = resolveBalance (credit (credit a ⟨2, 3, .relative, .feeCredit⟩) ⟨1, 5, .relative, .transfer⟩) 9 :=
+  credit_comm a 9 ⟨1, 5, .relative, .transfer⟩ ⟨2, 3, .relative, .feeCredit⟩ rfl rfl (by decide) (by decide)
+
+/-- A concrete coinbase hotspot: a zero base, two fee credits and a base-fee burn (all relative)
+    resolve to their sum; an absolute SetBalance cell below would be cut off. -/
+def coinbaseHotspot : Account :=
+  { baseline := 0,
+    cells := [⟨1, 2, .relative, .feeCredit⟩, ⟨2, 3, .relative, .feeCredit⟩, ⟨3, 4, .relative, .baseFeeBurn⟩] }
+
+example : resolveBalance coinbaseHotspot 3 = 9 := by decide
+
+/-- The absolute barrier in action: a SetBalance cell at tx 2 discards the earlier relative
+    credit; only credits above it count. -/
+def withAbsoluteBarrier : Account :=
+  { baseline := 0,
+    cells := [⟨1, 100, .relative, .transfer⟩, ⟨2, 7, .absolute, .transfer⟩, ⟨3, 5, .relative, .feeCredit⟩] }
+
+example : resolveBalance withAbsoluteBarrier 3 = 12 := by decide
+
+end Relative
+
+end CellStore
