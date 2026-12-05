@@ -33,6 +33,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -1395,20 +1396,25 @@ func relayHeaderWithValueForTest(t *testing.T, value string) func(*gomock.Contro
 }
 
 func TestProductionCollectsTheLocalPayloadOnceAWinningBuilderBidArrives(t *testing.T) {
-	r := produceBlockWithBuilderAt(t, 0, 0, 1, relayHeaderWithValueForTest(t, "1000000"))
+	synctest.Test(t, func(t *testing.T) {
+		r := produceBlockWithBuilderAt(t, 0, 0, 1, relayHeaderWithValueForTest(t, "1000000"))
 
-	require.True(t, r.block.IsBlinded())
-	window := computeBlockBuilderWindow(r.fcuReturnedAt, r.slotStart, &clparams.MainnetBeaconConfig, clparams.ElectraVersion, 0)
-	require.GreaterOrEqual(t, r.collectedAt.Sub(r.fcuReturnedAt), minimumPayloadBuildTime, "the unprepared builder must keep its minimum build time")
-	require.True(t, r.collectedAt.Before(window.firstGetAt), "a winning builder bid must not wait for the local collection window")
+		require.True(t, r.block.IsBlinded())
+		window := computeBlockBuilderWindow(r.fcuReturnedAt, r.slotStart, &clparams.MainnetBeaconConfig, clparams.ElectraVersion, 0)
+		require.GreaterOrEqual(t, r.collectedAt.Sub(r.fcuReturnedAt), minimumPayloadBuildTime, "the unprepared builder must keep its minimum build time")
+		require.True(t, r.collectedAt.Before(window.firstGetAt), "a winning builder bid must not wait for the local collection window")
+	})
 }
 
-// The minimum build time counts from the forkchoice update's return, when the builder starts.
+// The minimum build time counts from the forkchoice update's return, when the builder starts. The update returns
+// 600 ms into the slot, before the first poll of the window less the minimum build time.
 func TestProductionKeepsTheMinimumBuildTimeAfterASlowForkchoiceUpdate(t *testing.T) {
-	r := produceBlockWithBuilderAt(t, 0, 600*time.Millisecond, 1, relayHeaderWithValueForTest(t, "1000000"))
+	synctest.Test(t, func(t *testing.T) {
+		r := produceBlockWithBuilderAt(t, 0, 600*time.Millisecond, 1, relayHeaderWithValueForTest(t, "1000000"))
 
-	require.True(t, r.block.IsBlinded())
-	require.GreaterOrEqual(t, r.collectedAt.Sub(r.fcuReturnedAt), minimumPayloadBuildTime)
+		require.True(t, r.block.IsBlinded())
+		require.GreaterOrEqual(t, r.collectedAt.Sub(r.fcuReturnedAt), minimumPayloadBuildTime)
+	})
 }
 
 // A bid that cannot win keeps the local collection window.
@@ -1422,11 +1428,13 @@ func TestProductionKeepsTheLocalWindowForABidThatCannotWin(t *testing.T) {
 		{name: "zero boost factor", value: "1000000", boostFactor: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := produceBlockWithBuilderAt(t, 0, 0, tc.boostFactor, relayHeaderWithValueForTest(t, tc.value))
+			synctest.Test(t, func(t *testing.T) {
+				r := produceBlockWithBuilderAt(t, 0, 0, tc.boostFactor, relayHeaderWithValueForTest(t, tc.value))
 
-			require.False(t, r.block.IsBlinded())
-			window := computeBlockBuilderWindow(r.fcuReturnedAt, r.slotStart, &clparams.MainnetBeaconConfig, clparams.ElectraVersion, 0)
-			require.False(t, r.collectedAt.Before(window.firstGetAt))
+				require.False(t, r.block.IsBlinded())
+				window := computeBlockBuilderWindow(r.fcuReturnedAt, r.slotStart, &clparams.MainnetBeaconConfig, clparams.ElectraVersion, 0)
+				require.False(t, r.collectedAt.Before(window.firstGetAt))
+			})
 		})
 	}
 }
