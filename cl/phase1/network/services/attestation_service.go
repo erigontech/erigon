@@ -68,17 +68,10 @@ func maxValidationEpoch(headState *state.CachingBeaconState, highestSeenSlot, cu
 	return currEpoch
 }
 
-func validationEpochBound(headState *state.CachingBeaconState, headRoot common.Hash, syncedData synced_data.SyncedData, fc forkchoice.ForkChoiceStorage, stallObserved bool, currentSlot, slot uint64) uint64 {
-	stallApplies := stallObserved && stallWideningApplies(syncedData, headRoot)
-	return maxValidationEpoch(headState, fc.HighestSeen(), max(currentSlot, slot), stallApplies)
-}
-
-// stallWideningApplies reports whether the viewed head state is the selected head. The gossip gate checks this before
-// it admits messages during a stall; a submission that skips the gate must not widen the epoch range for a state that
-// the fork choice has not selected.
-func stallWideningApplies(syncedData synced_data.SyncedData, headRoot common.Hash) bool {
+func validationEpochBound(headState *state.CachingBeaconState, headRoot common.Hash, syncedData synced_data.SyncedData, fc forkchoice.ForkChoiceStorage, currentSlot, slot uint64) uint64 {
 	selectedRoot, _, ok := syncedData.SelectedHead()
-	return ok && selectedRoot == headRoot
+	stallApplies := ok && selectedRoot == headRoot && fc.StallObserved(currentSlot)
+	return maxValidationEpoch(headState, fc.HighestSeen(), max(currentSlot, slot), stallApplies)
 }
 
 // inGossipSlotWindow applies the [IGNORE] slot window that beacon_attestation_{subnet_id} and beacon_aggregate_and_proof
@@ -353,7 +346,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		// If our head state is too far from the attestation epoch, committee
 		// computations will use a stale RANDAO mix and produce wrong results.
 		currentSlot := s.ethClock.GetCurrentSlot()
-		if maxEpoch := validationEpochBound(headState, headRoot, s.syncedDataManager, s.forkchoiceStore, s.forkchoiceStore.StallObserved(currentSlot), currentSlot, slot); attEpoch > maxEpoch {
+		if maxEpoch := validationEpochBound(headState, headRoot, s.syncedDataManager, s.forkchoiceStore, currentSlot, slot); attEpoch > maxEpoch {
 			return fmt.Errorf("head epoch %d too far from attestation epoch %d (horizon=%d): %w",
 				state.Epoch(headState), attEpoch, maxEpoch, ErrIgnore)
 		}
