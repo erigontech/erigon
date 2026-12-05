@@ -71,7 +71,7 @@ func TestMdbxDeleteRange(t *testing.T) {
 		var n uint64
 		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 			var err error
-			n, err = tx.DeleteRange(deleteRangeTable, from, to)
+			n, err = tx.DeleteRange(deleteRangeTable, from, to, 0)
 			return err
 		}))
 		return n
@@ -115,6 +115,22 @@ func TestMdbxDeleteRange(t *testing.T) {
 		require.EqualValues(t, 1000, countTable(t, db))
 	})
 
+	t.Run("limit deletes the first keys of the range", func(t *testing.T) {
+		db := newFilledDB(t, 10_000)
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			for _, want := range []uint64{3000, 3000, 1000, 0} {
+				n, err := tx.DeleteRange(deleteRangeTable, u64tob(1000), u64tob(8000), 3000)
+				require.NoError(t, err)
+				require.Equal(t, want, n)
+			}
+			n, err := tx.DeleteRange(deleteRangeTable, u64tob(9000), nil, 3000)
+			require.NoError(t, err)
+			require.EqualValues(t, 1000, n)
+			return nil
+		}))
+		require.EqualValues(t, 2000, countTable(t, db))
+	})
+
 	t.Run("from past the last key deletes nothing", func(t *testing.T) {
 		db := newFilledDB(t, 1000)
 		require.Zero(t, deleteRange(t, db, u64tob(5000), nil))
@@ -142,7 +158,7 @@ func TestChunkedDeleteRangeCoversAllKeys(t *testing.T) {
 
 		var deleted uint64
 		for i := 0; i+1 < len(bounds); i++ {
-			m, err := tx.DeleteRange(deleteRangeTable, bounds[i], bounds[i+1])
+			m, err := tx.DeleteRange(deleteRangeTable, bounds[i], bounds[i+1], 0)
 			require.NoError(t, err)
 			deleted += m
 		}
@@ -180,12 +196,15 @@ func TestMdbxDeleteRangeDupSort(t *testing.T) {
 	db := newFilledDupSortDB(t, keys, dups)
 
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		n, err := tx.DeleteRange(deleteRangeTable, u64tob(200), u64tob(700))
+		n, err := tx.DeleteRange(deleteRangeTable, u64tob(200), u64tob(700), 0)
 		require.NoError(t, err)
 		require.EqualValues(t, 500*dups, n) // every dup of keys 200..699
+		n, err = tx.DeleteRange(deleteRangeTable, u64tob(800), nil, 50)
+		require.NoError(t, err)
+		require.EqualValues(t, 50*dups, n) // the limit counts keys, not dups
 		return nil
 	}))
-	require.EqualValues(t, 500*dups, countTable(t, db))
+	require.EqualValues(t, 450*dups, countTable(t, db))
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 		has := func(i uint64) bool { v, _ := tx.GetOne(deleteRangeTable, u64tob(i)); return v != nil }
 		require.True(t, has(199))  // dups kept
@@ -212,7 +231,7 @@ func TestChunkedDeleteRangeDupSortCoversAllKeys(t *testing.T) {
 		}
 		var deleted uint64
 		for i := 0; i+1 < len(bounds); i++ {
-			m, err := tx.DeleteRange(deleteRangeTable, bounds[i], bounds[i+1])
+			m, err := tx.DeleteRange(deleteRangeTable, bounds[i], bounds[i+1], 0)
 			require.NoError(t, err)
 			deleted += m
 		}

@@ -899,11 +899,22 @@ func TestDeleteCurrentDuplicates(t *testing.T) {
 }
 
 func TestDeleteRange(t *testing.T) {
-	for _, table := range []string{kv.HeaderNumber, kv.TblAccountVals} { // plain and DupSort
-		for _, r := range []struct{ from, to []byte }{
-			{[]byte("b"), []byte("d")}, {nil, []byte("c")}, {[]byte("c"), nil}, {nil, nil}, {[]byte("d"), []byte("b")}, {[]byte("x"), nil},
+	for _, table := range []string{kv.HeaderNumber, kv.TblAccountHistoryVals} { // plain and DupSort
+		for _, r := range []struct {
+			from, to []byte
+			limit    int
+		}{
+			{[]byte("b"), []byte("d"), 0},
+			{nil, []byte("c"), 0},
+			{[]byte("c"), nil, 0},
+			{nil, nil, 0},
+			{[]byte("d"), []byte("b"), 0},
+			{[]byte("x"), nil, 0},
+			{nil, nil, 2},
+			{[]byte("b"), []byte("d"), 1},
+			{[]byte("b"), []byte("d"), 9},
 		} {
-			t.Run(fmt.Sprintf("%s/%s-%s", table, r.from, r.to), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/%s-%s/%d", table, r.from, r.to, r.limit), func(t *testing.T) {
 				_, rwTx := newTestTx(t)
 				put := func(tx kv.RwTx, keys, val string) {
 					for _, k := range keys {
@@ -926,10 +937,10 @@ func TestDeleteRange(t *testing.T) {
 				_, mdbxTx := newTestTx(t)
 				put(mdbxTx, "abde", "value1.1")
 				put(mdbxTx, "bc", "value2.2")
-				want, err := mdbxTx.DeleteRange(table, r.from, r.to)
+				want, err := mdbxTx.DeleteRange(table, r.from, r.to, r.limit)
 				require.NoError(t, err)
 
-				deleted, err := batch.DeleteRange(table, r.from, r.to)
+				deleted, err := batch.DeleteRange(table, r.from, r.to, r.limit)
 				require.NoError(t, err)
 				require.Equal(t, want, deleted)
 				require.Equal(t, rows(mdbxTx), rows(batch))
@@ -966,7 +977,7 @@ func TestDeleteRangeCursorError(t *testing.T) {
 	require.NoError(t, err)
 	defer batch.Close()
 
-	_, err = batch.DeleteRange(kv.HeaderNumber, nil, nil)
+	_, err = batch.DeleteRange(kv.HeaderNumber, nil, nil, 0)
 	require.ErrorIs(t, err, want)
 	v, err := batch.GetOne(kv.HeaderNumber, []byte("AAAA"))
 	require.NoError(t, err)
