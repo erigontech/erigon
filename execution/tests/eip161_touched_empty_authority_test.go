@@ -340,7 +340,7 @@ func TestCreditedEmptyAccountIsKept(t *testing.T) {
 				chainPack := generateEIP161TouchBlock(t, gspec, keys[0], fill)
 				require.Equal(t, types.ReceiptStatusSuccessful, chainPack.Receipts[0][0].Status)
 				requireGeneratedBlock(t, chainPack)
-				importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+				importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 					exist, err := st.Exist(accounts.InternAddress(empty))
 					require.NoError(t, err)
 					require.True(t, exist)
@@ -387,7 +387,7 @@ func TestEmptiedContractIsKept(t *testing.T) {
 			}
 			chainPack := generateEIP161TouchBlock(t, gspec, keys[0], fill)
 			requireGeneratedBlock(t, chainPack)
-			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 				code, err := st.GetCode(accounts.InternAddress(wallet))
 				require.NoError(t, err)
 				require.Equal(t, forward, code)
@@ -429,7 +429,7 @@ func TestTouchedStorageOnlyAccountIsAbsentForLaterTx(t *testing.T) {
 			for _, receipt := range chainPack.Receipts[0] {
 				require.Equal(t, types.ReceiptStatusSuccessful, receipt.Status)
 			}
-			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 				balance, err := st.GetBalance(accounts.InternAddress(storageOnly))
 				require.NoError(t, err)
 				require.Equal(t, *uint256.NewInt(1), balance)

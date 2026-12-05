@@ -33,24 +33,24 @@ import (
 
 type StateOverrides map[accounts.Address]Account
 
-func (so *StateOverrides) override(ibs *state.IntraBlockState, addrs []accounts.Address) error {
+func (so *StateOverrides) override(ts *state.TransactionState, addrs []accounts.Address) error {
 	for _, addr := range addrs {
 		account := (*so)[addr]
 		// Override account nonce.
 		if account.Nonce != nil {
-			if err := ibs.SetNonce(addr, uint64(*account.Nonce), tracing.NonceChangeUnspecified); err != nil {
+			if err := ts.SetNonce(addr, uint64(*account.Nonce), tracing.NonceChangeUnspecified); err != nil {
 				return err
 			}
 		}
 		// Override account (contract) code.
 		if account.Code != nil {
-			if err := ibs.SetCode(addr, *account.Code, tracing.CodeChangeUnspecified); err != nil {
+			if err := ts.SetCode(addr, *account.Code, tracing.CodeChangeUnspecified); err != nil {
 				return err
 			}
 		}
 		// Override account balance.
 		if account.Balance != nil {
-			if err := ibs.SetBalance(addr, uint256.Int(**account.Balance), tracing.BalanceChangeUnspecified); err != nil {
+			if err := ts.SetBalance(addr, uint256.Int(**account.Balance), tracing.BalanceChangeUnspecified); err != nil {
 				return err
 			}
 		}
@@ -64,7 +64,7 @@ func (so *StateOverrides) override(ibs *state.IntraBlockState, addrs []accounts.
 				intValue := *new(uint256.Int).SetBytes32(value[:])
 				intState[accounts.InternKey(key)] = intValue
 			}
-			if err := ibs.SetStorage(addr, intState); err != nil {
+			if err := ts.SetStorage(addr, intState); err != nil {
 				return err
 			}
 		}
@@ -72,19 +72,19 @@ func (so *StateOverrides) override(ibs *state.IntraBlockState, addrs []accounts.
 		if account.StateDiff != nil {
 			// SetState does not create an absent account.
 			if len(*account.StateDiff) > 0 {
-				exists, err := ibs.Exist(addr)
+				exists, err := ts.Exist(addr)
 				if err != nil {
 					return err
 				}
 				if !exists {
-					if err := ibs.CreateAccount(addr, false); err != nil {
+					if err := ts.CreateAccount(addr, false); err != nil {
 						return err
 					}
 				}
 			}
 			for key, value := range *account.StateDiff {
 				intValue := *new(uint256.Int).SetBytes32(value[:])
-				if err := ibs.SetState(addr, accounts.InternKey(key), intValue); err != nil {
+				if err := ts.SetState(addr, accounts.InternKey(key), intValue); err != nil {
 					return err
 				}
 			}
@@ -107,17 +107,17 @@ func (so *StateOverrides) sortedAddrs() []accounts.Address {
 	return addrs
 }
 
-func (so *StateOverrides) Override(ibs *state.IntraBlockState, precompiles vm.PrecompiledContracts, rules *chain.Rules) error {
-	return so.OverrideTo(ibs, precompiles, rules, nil)
+func (so *StateOverrides) Override(ts *state.TransactionState, precompiles vm.PrecompiledContracts, rules *chain.Rules) error {
+	return so.OverrideTo(ts, precompiles, rules, nil)
 }
 
 // OverrideTo is Override that also hands the overridden accounts to stateWriter.
-func (so *StateOverrides) OverrideTo(ibs *state.IntraBlockState, precompiles vm.PrecompiledContracts, rules *chain.Rules, stateWriter state.StateWriter) error {
+func (so *StateOverrides) OverrideTo(ts *state.TransactionState, precompiles vm.PrecompiledContracts, rules *chain.Rules, stateWriter state.StateWriter) error {
 	if precompiles == nil {
 		precompiles = make(vm.PrecompiledContracts)
 	}
 	addrs := so.sortedAddrs()
-	err := so.override(ibs, addrs)
+	err := so.override(ts, addrs)
 	if err != nil {
 		return err
 	}
@@ -131,12 +131,12 @@ func (so *StateOverrides) OverrideTo(ibs *state.IntraBlockState, precompiles vm.
 		if !state.EIP161EmptyRemoval(rules.IsEIP161Enabled(), rules.IsAura, addr) || !account.writesAccount() || account.hasStorage() {
 			continue
 		}
-		empty, err := ibs.Empty(addr)
+		empty, err := ts.Empty(addr)
 		if err != nil {
 			return err
 		}
 		if empty {
-			if _, err := ibs.Selfdestruct(addr, false); err != nil {
+			if _, err := ts.Selfdestruct(addr, false); err != nil {
 				return err
 			}
 		}
@@ -145,7 +145,7 @@ func (so *StateOverrides) OverrideTo(ibs *state.IntraBlockState, precompiles vm.
 	// EIP-161 removal ignores storage, so it would also remove the empty accounts kept above.
 	overrideRules := *rules
 	overrideRules.DisabledEIPs = append(slices.Clone(rules.DisabledEIPs), 161)
-	return EndCallTx(ibs, &overrideRules, stateWriter)
+	return EndCallTx(ts, &overrideRules, stateWriter)
 }
 
 // writesAccount reports whether the override sets a field or a storage slot of the account.
@@ -217,34 +217,34 @@ func (so *StateOverrides) overridePrecompiles(precompiles vm.PrecompiledContract
 
 // FinalizeCallTx ends one transaction of a request that runs several on the same state.
 // The writes go to the version map, where the next transaction index reads them.
-func FinalizeCallTx(ibs *state.IntraBlockState, rules *chain.Rules) error {
-	return FinalizeCallTxTo(ibs, rules, nil)
+func FinalizeCallTx(ts *state.TransactionState, rules *chain.Rules) error {
+	return FinalizeCallTxTo(ts, rules, nil)
 }
 
 // FinalizeCallTxTo is FinalizeCallTx that also hands the tx's state changes to stateWriter;
 // a nil stateWriter takes none.
-func FinalizeCallTxTo(ibs *state.IntraBlockState, rules *chain.Rules, stateWriter state.StateWriter) error {
-	writes, err := ibs.FinalizedWrites(rules)
+func FinalizeCallTxTo(ts *state.TransactionState, rules *chain.Rules, stateWriter state.StateWriter) error {
+	writes, err := ts.FinalizedWrites(rules)
 	if err != nil {
 		return err
 	}
-	ibs.FlushWritesToVersionMap(writes)
+	ts.FlushWritesToVersionMap(writes)
 	if stateWriter != nil {
-		if err := ibs.WriteFlushedTo(writes, stateWriter); err != nil {
+		if err := ts.WriteFlushedTo(writes, stateWriter); err != nil {
 			return err
 		}
 	}
-	ibs.EndTransaction()
-	ibs.ResetIO()
+	ts.EndTransaction()
+	ts.ResetCallIO()
 	return nil
 }
 
 // EndCallTx is FinalizeCallTxTo that also moves the state to the next tx index,
 // where the finished tx's writes read back.
-func EndCallTx(ibs *state.IntraBlockState, rules *chain.Rules, stateWriter state.StateWriter) error {
-	if err := FinalizeCallTxTo(ibs, rules, stateWriter); err != nil {
+func EndCallTx(ts *state.TransactionState, rules *chain.Rules, stateWriter state.StateWriter) error {
+	if err := FinalizeCallTxTo(ts, rules, stateWriter); err != nil {
 		return err
 	}
-	ibs.SetTxContext(ibs.BlockNumber(), ibs.TxnIndex()+1)
+	ts.WithTxContext(ts.BlockNumber(), ts.TxnIndex()+1)
 	return nil
 }

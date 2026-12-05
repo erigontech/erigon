@@ -888,8 +888,8 @@ func BlockFileRetainedUnderCap(to, toBlock uint64) bool {
 }
 
 func filterToBlock(name string, toBlock uint64, toStep kv.Step, headerchain bool) bool {
-	if toBlock == 0 {
-		return false // toBlock filtering is not enabled
+	if toBlock == 0 || name == "erigondb.toml" {
+		return false
 	}
 	fileInfo, stateFile, ok := snaptype.ParseFileName("", name)
 	if ok && strings.HasPrefix(name, "salt") {
