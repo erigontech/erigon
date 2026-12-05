@@ -45,31 +45,31 @@ func testEIP8253BeforeSystemCalls(t *testing.T, parentNumber uint64) {
 		Number: *uint256.NewInt(parentNumber + 1), ParentHash: parent.Hash(), Time: 100,
 		ParentBeaconBlockRoot: new(common.Hash),
 	}
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	target := accounts.InternAddress(common.HexToAddress("0x8253"))
 	key := accounts.InternKey(common.Hash{1})
-	require.NoError(t, ibs.SetBalance(target, uint256.Int{100}, tracing.BalanceChangeUnspecified))
-	require.NoError(t, ibs.SetState(target, key, uint256.Int{42}))
+	require.NoError(t, ts.SetBalance(target, uint256.Int{100}, tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.SetState(target, key, uint256.Int{42}))
 	called := false
-	syscall := func(_ accounts.Address, _ []byte, ibs *state.IntraBlockState, _ *types.Header, _ bool) ([]byte, error) {
+	syscall := func(_ accounts.Address, _ []byte, ts *state.TransactionState, _ *types.Header, _ bool) ([]byte, error) {
 		called = true
-		nonce, err := ibs.GetNonce(target)
+		nonce, err := ts.GetNonce(target)
 		require.NoError(t, err)
 		require.EqualValues(t, 1, nonce, "the nonce bump precedes system calls")
 		return nil, nil
 	}
 	reader := readerMock{config: config, parent: parent}
-	require.NoError(t, New(nil).Initialize(config, reader, header, ibs, syscall, log.New(), nil))
+	require.NoError(t, New(nil).Initialize(config, reader, header, ts, syscall, log.New(), nil))
 	require.True(t, called)
-	balance, err := ibs.GetBalance(target)
+	balance, err := ts.GetBalance(target)
 	require.NoError(t, err)
 	require.Equal(t, uint256.Int{100}, balance)
-	value, err := ibs.GetState(target, key)
+	value, err := ts.GetState(target, key)
 	require.NoError(t, err)
 	require.Equal(t, uint256.Int{42}, value)
-	code, err := ibs.GetCode(target)
+	code, err := ts.GetCode(target)
 	require.NoError(t, err)
 	require.Empty(t, code)
-	require.Empty(t, ibs.Logs())
+	require.Empty(t, ts.Logs())
 }

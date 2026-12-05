@@ -27,7 +27,7 @@ import (
 )
 
 // See https://github.com/ethereum/EIPs/blob/master/EIPS/eip-7251.md#system-call
-func DequeueConsolidationRequests7251(syscall rules.SystemCall, state *state.IntraBlockState, consolidationRequestAddress accounts.Address) (*types.FlatRequest, error) {
+func DequeueConsolidationRequests7251(syscall rules.SystemCall, state *state.TransactionState, consolidationRequestAddress accounts.Address) (*types.FlatRequest, error) {
 	codeSize, err := state.GetCodeSize(consolidationRequestAddress)
 	if err != nil {
 		return nil, err

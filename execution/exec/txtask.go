@@ -44,51 +44,9 @@ import (
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
 
-type Task interface {
-	Execute(evm *vm.EVM,
-		engine rules.Engine,
-		genesis *types.Genesis,
-		ibs *state.IntraBlockState,
-		chainConfig *chain.Config,
-		chainReader rules.ChainReader,
-		dirs datadir.Dirs,
-		calcFees bool) *TxResult
-
-	Version() state.Version
-	Reset(evm *vm.EVM, ibs *state.IntraBlockState, callTracer *calltracer.CallTracer) error
-
-	Tx() types.Transaction
-	TxType() uint8
-	TxHash() common.Hash
-	TxSender() (accounts.Address, error)
-	TxMessage() (*types.Message, error)
-
-	BlockNumber() uint64
-	BlockHash() common.Hash
-	ParentHash() common.Hash
-	BlockTime() uint64
-	BlockGasLimit() uint64
-	BlockRoot() common.Hash
-	BlockHeader() *types.Header
-
-	Rules() *chain.Rules
-
-	GasPool() *protocol.GasPool
-
-	IsBlockEnd() bool
-	IsHistoric() bool
-
-	TracingHooks() *tracing.Hooks
-	// elements in dependencies -> transaction indexes on which transaction i is dependent on
-	Dependencies() []int
-
-	compare(other Task) int
-	isNil() bool
-}
-
 // TxResult is the ouput of the task execute process
 type TxResult struct {
-	Task
+	*TxTask
 	ExecutionResult evmtypes.ExecutionResult
 	Err             error
 	// Operational reports that Err is an execution infrastructure failure, not a block-validity verdict.
@@ -104,17 +62,21 @@ type TxResult struct {
 	TraceTos   map[accounts.Address]struct{}
 
 	// Dep is the highest predecessor TxIndex this tx read as an in-flight or
-	// mid-execution-changed value (state.IntraBlockState.dep). >= 0 means the
+	// mid-execution-changed value (state.TransactionState.dep). >= 0 means the
 	// tx's reads were not against a single settled snapshot — an intra-tx
 	// read-consistency failure the version-set validator can't express — so the
 	// tx must re-execute once that predecessor commits. It is a validation
 	// verdict (a blocker to wait for), not an execution error. UnknownDep (< 0)
 	// means every read was settled.
 	Dep int
+
+	// Duration is the wall-clock time the worker spent in Execute, for the
+	// parallel executor's occupancy accounting and per-tx profiling.
+	Duration time.Duration
 }
 
 func (r *TxResult) compare(other *TxResult) int {
-	return r.Task.compare(other.Task)
+	return r.TxTask.compare(other.TxTask)
 }
 
 func (r *TxResult) isNil() bool {
@@ -122,7 +84,7 @@ func (r *TxResult) isNil() bool {
 }
 
 func (r *TxResult) CreateNextReceipt(prev *types.Receipt) (*types.Receipt, error) {
-	txIndex := r.Task.Version().TxIndex
+	txIndex := r.Version().TxIndex
 
 	if txIndex < 0 || r.IsBlockEnd() {
 		return nil, nil
@@ -145,11 +107,7 @@ func (r *TxResult) CreateNextReceipt(prev *types.Receipt) (*types.Receipt, error
 }
 
 func (r *TxResult) CreateReceipt(txIndex int, cumulativeGasUsed uint64, firstLogIndex uint32) (*types.Receipt, error) {
-	logIndex := firstLogIndex
-	for i := range r.Logs {
-		r.Logs[i].Index = hexutil.Uint(logIndex)
-		logIndex++
-	}
+	types.Logs(r.Logs).Reindex(firstLogIndex)
 
 	blockNum := r.Version().BlockNum
 	receipt := &types.Receipt{
@@ -202,31 +160,67 @@ type BlockResult struct {
 
 type ApplyMessage func(evm *vm.EVM, msg protocol.Message, gp *protocol.GasPool, refunds bool, gasBailout bool) (*evmtypes.ExecutionResult, error)
 
-// TxTask is one transaction, or the init or end of a block, run by an execution worker.
-type TxTask struct {
-	TxNum            uint64
-	TxIndex          int // -1 for block initialisation
-	Header           *types.Header
-	Txs              types.Transactions
-	Uncles           []*types.Header
-	Withdrawals      types.Withdrawals
-	EvmBlockContext  evmtypes.BlockContext
-	HistoryExecution bool // use history reader for that txn instead of state reader
+// BlockContext is the per-block configuration shared by every task of a block: the
+// immutable block inputs, the execution mode, and the block's shared store. It is
+// built once and embedded (by pointer) into each TxTask, and so into each TxResult,
+// giving a config -> task -> result flow without copying the block fields per tx.
+type BlockContext struct {
+	Header          *types.Header
+	Txs             types.Transactions
+	Uncles          []*types.Header
+	Withdrawals     types.Withdrawals
+	EvmBlockContext evmtypes.BlockContext
+	// HistoryExecution routes reads through the history reader (catch-up before the
+	// committed txNum) instead of the state reader.
+	HistoryExecution bool
 
-	Tracer *calltracer.CallTracer
 	Hooks  *tracing.Hooks
 	Config *chain.Config
 	Engine rules.Engine
 	Logger log.Logger
+
+	// DeferFinalization selects the parallel execution mode: fee calculation and
+	// PostApplyMessage are deferred to the apply loop and the read-dependency verdict
+	// is carried out of Execute.
+	DeferFinalization bool
+	// BlockState is the block's shared store the per-run state is constructed over,
+	// or nil for a standalone run that uses a private store.
+	BlockState *state.BlockState
+
+	rules *chain.Rules
+}
+
+// TxTask is one transaction, or the init or end of a block, run by an execution worker.
+type TxTask struct {
+	*BlockContext
+	TxNum   uint64
+	TxIndex int // -1 for block initialisation
+
+	Tracer *calltracer.CallTracer
 	Trace  bool
+
+	// Index and Incarnation are the parallel executor's per-dispatch fields; zero on
+	// serial, historical and standalone runs.
+	Index       int
+	Incarnation state.Incarnation
 
 	message      *types.Message
 	signer       *types.Signer
 	dependencies []int
-	rules        *chain.Rules
 }
 
-func (t *TxTask) compare(other Task) int {
+// NewTask builds the per-transaction task the executor runs: the shared block config
+// plus this tx's position. The executor constructs tasks this way as it initializes a
+// block, so TxTask is never assembled field-by-field outside the exec package.
+func (bc *BlockContext) NewTask(txNum uint64, txIndex int) *TxTask {
+	// Workers share bc, so the rules are cached here, before any task is published.
+	if bc.rules == nil {
+		bc.rules = bc.EvmBlockContext.Rules(bc.Config)
+	}
+	return &TxTask{BlockContext: bc, TxNum: txNum, TxIndex: txIndex}
+}
+
+func (t *TxTask) compare(other *TxTask) int {
 	switch {
 	case t.Version().TxNum > other.Version().TxNum:
 		return 1
@@ -365,11 +359,10 @@ func (t *TxTask) BlockGasLimit() uint64 {
 }
 
 func (t *TxTask) Rules() *chain.Rules {
-	if t.rules == nil {
-		t.rules = t.EvmBlockContext.Rules(t.Config)
+	if t.rules != nil {
+		return t.rules
 	}
-
-	return t.rules
+	return t.EvmBlockContext.Rules(t.Config)
 }
 
 func (t *TxTask) ResetTx(txNum uint64, txIndex int) {
@@ -394,7 +387,13 @@ func (t *TxTask) GasPool() *protocol.GasPool {
 }
 
 func (t *TxTask) Version() state.Version {
-	return state.Version{BlockNum: t.BlockNumber(), TxNum: t.TxNum, TxIndex: t.TxIndex}
+	return state.Version{BlockNum: t.BlockNumber(), TxNum: t.TxNum, TxIndex: t.TxIndex, Incarnation: t.Incarnation}
+}
+
+// BlockStartTxNum reads only the task's stable identity, so the coordinator can
+// call it on an in-flight task without racing the worker's Incarnation bumps.
+func (t *TxTask) BlockStartTxNum() uint64 {
+	return t.TxNum - uint64(t.TxIndex+1)
 }
 
 func (t *TxTask) Dependencies() []int {
@@ -421,10 +420,16 @@ func (t *TxTask) IsHistoric() bool {
 	return t.HistoryExecution
 }
 
-func (t *TxTask) Reset(evm *vm.EVM, ibs *state.IntraBlockState, callTracer *calltracer.CallTracer) error {
-	ibs.Reset()
-	ibs.SetTxContext(t.BlockNumber(), t.TxIndex)
+func (t *TxTask) Reads(ts *state.TransactionState) state.ReadSet {
+	return ts.Reads()
+}
 
+// Reset configures evm/ts for this task. The per-run state is acquired already bound to
+// this task's (blockNum, txIndex) context, so Reset only does the EVM block/tx setup.
+func (t *TxTask) Reset(evm *vm.EVM, ts *state.TransactionState, callTracer *calltracer.CallTracer) error {
+	if t.TxIndex == -1 {
+		evm.Context.GetHash = t.EvmBlockContext.GetHash
+	}
 	if t.TxIndex != -1 && !t.IsBlockEnd() {
 		var vmCfg vm.Config
 		if callTracer != nil {
@@ -439,7 +444,22 @@ func (t *TxTask) Reset(evm *vm.EVM, ibs *state.IntraBlockState, callTracer *call
 		if msg != nil {
 			txContext = protocol.NewEVMTxContext(msg)
 		}
-		evm.ResetBetweenBlocks(t.EvmBlockContext, txContext, ibs, vmCfg, t.Rules())
+		evm.ResetBetweenBlocks(t.EvmBlockContext, txContext, ts, vmCfg, t.Rules())
+	}
+
+	if t.BlockState != nil {
+		// Point the per-task reader at this task's block: it reads finished-but-uncommitted
+		// blocks < this one in front of the raw base.
+		if r, ok := ts.StateReader().(*state.PrevBlockReader); ok {
+			r.SetBlock(t.BlockNumber())
+		}
+		// A history reader at the task's own txNum already holds the writes of the block's earlier
+		// tasks, which the version map supplies; reading where the block's first task starts keeps
+		// the origins it seeds the same for every task.
+		if h, ok := state.HistoryReaderOf(ts.StateReader()); ok {
+			h.SetTxNum(t.TxNum - uint64(t.Index))
+		}
+		ts.SetVersion(t.Incarnation)
 	}
 
 	return nil
@@ -448,15 +468,22 @@ func (t *TxTask) Reset(evm *vm.EVM, ibs *state.IntraBlockState, callTracer *call
 func (t *TxTask) Execute(evm *vm.EVM,
 	engine rules.Engine,
 	genesis *types.Genesis,
-	ibs *state.IntraBlockState,
+	ts *state.TransactionState,
 	chainConfig *chain.Config,
 	chainReader rules.ChainReader,
 	dirs datadir.Dirs,
-	calcFees bool,
 ) *TxResult {
 	var result TxResult
 
-	ibs.SetTrace(t.Trace)
+	if t.DeferFinalization {
+		// Don't run PostApplyMessage during the state transition; the apply loop
+		// handles it in finalize.
+		postApplyMessage := evm.Context.PostApplyMessage
+		evm.Context.PostApplyMessage = nil
+		defer func() { evm.Context.PostApplyMessage = postApplyMessage }()
+	}
+
+	ts.SetTrace(t.Trace)
 
 	rules := t.Rules()
 
@@ -470,30 +497,34 @@ func (t *TxTask) Execute(evm *vm.EVM,
 
 			//fmt.Printf("txNum=%d, blockNum=%d, Genesis\n", t.TxNum, t.BlockNum)
 			if genesis != nil {
-				var genesisIbs *state.IntraBlockState
-				_, genesisIbs, err = genesiswrite.GenesisToBlock(genesis)
+				var genesisTs *state.TransactionState
+				_, genesisTs, err = genesiswrite.GenesisToBlock(genesis)
 				if err != nil {
 					panic(err)
 				}
 				// Deferred, not closed here: the result's read/write sets are taken
 				// from this state after the switch.
-				defer genesisIbs.Close()
-				ibs = genesisIbs
+				defer genesisTs.Close()
+				ts = genesisTs
 			}
 			// For Genesis, rules should be empty, so that empty accounts can be included
 			rules = &chain.Rules{}
 			break
 		}
 
+		getHash := evm.Context.GetHash
+		if getHash == nil {
+			getHash = protocol.GetHashFnFromChain(header, chainReader)
+		}
 		// Block initialisation
 		// fmt.Printf("txNum=%d, blockNum=%d, initialisation of the block\n", t.TxNum, t.BlockNum)
-		syscall := func(contract accounts.Address, data []byte, ibs *state.IntraBlockState, header *types.Header, constCall bool) ([]byte, error) {
+		syscall := func(contract accounts.Address, data []byte, ts *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
 			// Block initialisation runs between transactions, so the worker's EVM is
 			// free: reuse it instead of building one per system call.
-			ret, err := protocol.SysCallContractWithEVM(evm, contract, data, chainConfig, ibs, header, engine, constCall /* constCall */, evm.Config())
+			ret, err := protocol.SysCallContractWithEVM(evm, contract, data, chainConfig, ts, header, engine, constCall /* constCall */, evm.Config(), getHash)
 			return ret, err
 		}
-		result.Err = engine.Initialize(chainConfig, chainReader, header, ibs, syscall, t.Logger, nil)
+		result.Err = engine.Initialize(chainConfig, chainReader, header, ts, syscall, t.Logger, nil)
 	case t.IsBlockEnd():
 		if t.BlockNumber() == 0 {
 			break
@@ -520,9 +551,9 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			var applyErr error
 
 			switch {
-			case !calcFees && t.ChargesSenderAtValidation(ibs.Incarnation()):
+			case t.DeferFinalization && t.ChargesSenderAtValidation(ts.Incarnation()):
 				applyRes, applyErr = protocol.ApplyMessageChargeSenderAtValidation(evm, message, t.GasPool(), engine)
-			case !calcFees:
+			case t.DeferFinalization:
 				applyRes, applyErr = protocol.ApplyMessageNoFeeBurnOrTip(evm, message, t.GasPool(), true, false, engine)
 			default:
 				applyRes, applyErr = protocol.ApplyMessage(evm, message, t.GasPool(), true, false, engine)
@@ -540,7 +571,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		}()
 
 		if result.Err == nil {
-			result.Logs = ibs.GetLogs(t.TxIndex, t.TxHash(), t.BlockNumber(), t.BlockHash())
+			result.Logs = ts.GetLogs(t.TxIndex, t.TxHash(), t.BlockNumber(), t.BlockHash())
 		}
 
 	}
@@ -550,7 +581,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 	if result.Err != nil && errors.Is(result.Err, protocol.ErrExecPanic) && t.TxIndex >= 0 && !t.IsBlockEnd() {
 		result.Operational = true
 	}
-	if stateErr := ibs.StateReadError(); stateErr != nil && !t.IsBlockEnd() {
+	if stateErr := ts.StateReadError(); stateErr != nil && !t.IsBlockEnd() {
 		result.Operational = true
 		result.Err = stateErr
 	}
@@ -560,14 +591,21 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		// hit a read failure of its own; surface it operationally and drop the
 		// write-set built from it rather than committing a wrong deletion.
 		var stateErr error
-		result.TxOut, stateErr = ibs.FinalizedWrites(rules)
+		result.TxOut, stateErr = ts.FinalizedWrites(rules)
 		if stateErr != nil && !t.IsBlockEnd() {
 			result.Operational = true
 			result.Err = stateErr
 			result.TxOut = nil
 		} else {
-			result.TxIn = ibs.Reads()
+			result.TxIn = ts.Reads()
 		}
+	}
+
+	if t.DeferFinalization {
+		// Carry the read-dependency verdict: >= 0 means the tx read an in-flight or
+		// mid-execution-changed value and must re-execute once that predecessor commits
+		// — a scheduler verdict, not an execution error.
+		result.Dep = ts.DepTxIndex()
 	}
 
 	return &result
@@ -613,13 +651,13 @@ func (h *Queue[T]) Pop() any {
 // Method `Add` expecting already-ordered (by priority) tasks - doesn't do any additional sorting of new tasks.
 type QueueWithRetry struct {
 	closed   bool
-	newTasks chan Task
-	retires  Queue[Task]
+	newTasks chan *TxTask
+	retires  Queue[*TxTask]
 	lock     sync.Mutex
 }
 
 func NewQueueWithRetry(capacity int) *QueueWithRetry {
-	return &QueueWithRetry{newTasks: make(chan Task, capacity)}
+	return &QueueWithRetry{newTasks: make(chan *TxTask, capacity)}
 }
 
 func (q *QueueWithRetry) NewTasksLen() int {
@@ -639,7 +677,7 @@ func (q *QueueWithRetry) Len() (l int) { return q.RetriesLen() + q.NewTasksLen()
 
 // Add "new task" (which was never executed yet). May block if internal channel is full.
 // Expecting already-ordered tasks.
-func (q *QueueWithRetry) Add(ctx context.Context, t Task) {
+func (q *QueueWithRetry) Add(ctx context.Context, t *TxTask) {
 	q.lock.Lock()
 	closed := q.closed
 	newTasks := q.newTasks
@@ -657,7 +695,7 @@ func (q *QueueWithRetry) Add(ctx context.Context, t Task) {
 // ReTry returns failed (conflicted) task. It's non-blocking method.
 // All failed tasks have higher priority than new one.
 // No limit on amount of txs added by this method.
-func (q *QueueWithRetry) ReTry(t Task) {
+func (q *QueueWithRetry) ReTry(t *TxTask) {
 	q.lock.Lock()
 	if q.closed {
 		q.lock.Unlock()
@@ -673,7 +711,7 @@ func (q *QueueWithRetry) ReTry(t Task) {
 }
 
 // Next - blocks until new task available
-func (q *QueueWithRetry) Next(ctx context.Context) (Task, bool) {
+func (q *QueueWithRetry) Next(ctx context.Context) (*TxTask, bool) {
 	task, ok := q.popNoWait()
 	if ok {
 		return task, true
@@ -681,7 +719,7 @@ func (q *QueueWithRetry) Next(ctx context.Context) (Task, bool) {
 	return q.popWait(ctx)
 }
 
-func (q *QueueWithRetry) popWait(ctx context.Context) (task Task, ok bool) {
+func (q *QueueWithRetry) popWait(ctx context.Context) (task *TxTask, ok bool) {
 	for {
 		select {
 		case inTask, ok := <-q.newTasks:
@@ -694,7 +732,7 @@ func (q *QueueWithRetry) popWait(ctx context.Context) (task Task, ok bool) {
 				heap.Push(&q.retires, inTask)
 			}
 			if q.retires.Len() > 0 {
-				task = heap.Pop(&q.retires).(Task)
+				task = heap.Pop(&q.retires).(*TxTask)
 			}
 			q.lock.Unlock()
 			if task != nil {
@@ -706,11 +744,11 @@ func (q *QueueWithRetry) popWait(ctx context.Context) (task Task, ok bool) {
 	}
 }
 
-func (q *QueueWithRetry) popNoWait() (task Task, ok bool) {
+func (q *QueueWithRetry) popNoWait() (task *TxTask, ok bool) {
 	q.lock.Lock()
 	has := q.retires.Len() > 0
 	if has { // means have conflicts to re-exec: it has higher priority than new tasks
-		task = heap.Pop(&q.retires).(Task)
+		task = heap.Pop(&q.retires).(*TxTask)
 	}
 	newTasks := q.newTasks
 	q.lock.Unlock()

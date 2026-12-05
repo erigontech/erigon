@@ -25,7 +25,6 @@ import (
 	"math/big"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -343,12 +342,12 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	// from is not needed for.
 	{"trace_call", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
-		return apis.trace.Call(ctx, TraceCallParam{From: &testAddr, To: &common.Address{}}, []string{TraceTypeTrace}, &bnh, nil)
+		return apis.trace.Call(ctx, TraceCallParam{From: &testAddr, To: &common.Address{}}, []string{TraceTypeTrace}, &bnh, nil, nil)
 	}},
 	{"debug_traceCall", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
 		return streamedResult(func(stream *jsonstream.Stream) error {
-			return apis.debug.TraceCall(ctx, ethapi.CallArgs{From: &testAddr, To: &common.Address{}}, &bnh, &tracersConfig.TraceConfig{}, stream)
+			return apis.debug.TraceCall(ctx, ethapi.CallArgs{From: &testAddr, To: &common.Address{}}, &bnh, &DebugTraceCallConfig{}, stream)
 		})
 	}},
 	// A witness re-executes the block, so it reads the body and the state history
@@ -393,7 +392,7 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	}},
 	{"trace_callMany", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
-		return apis.trace.CallMany(ctx, traceCallManyRequest(), &bnh, nil)
+		return apis.trace.CallMany(ctx, traceCallManyRequest(), &bnh, nil, nil)
 	}},
 	{"debug_traceCallMany", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bundles, simulate := pruneGatingBundle(ref.num)
@@ -766,8 +765,7 @@ type prunedHistoryConfig struct {
 // advances, so the chain is PoS and the forkchoice is driven block by block.
 func setupPhysicallyPrunedHistory(t *testing.T, cfg prunedHistoryConfig) (pruneGatingAPIs, pruneGatingChain) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
+	ctx := t.Context()
 	opts := []execmoduletester.Option{
 		execmoduletester.WithChainConfig(chain.AllProtocolChanges),
 		execmoduletester.WithMaxReorgDepth(prunedHistoryMaxReorgDepth),

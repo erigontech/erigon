@@ -132,7 +132,7 @@ func gasSStore(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, mem
 	}
 	value := callContext.Stack.back(1)
 	key := callContext.peekStorageKey(evm)
-	current, _ := evm.IntraBlockState().GetState(callContext.Address(), key)
+	current, _ := evm.TransactionState().GetState(callContext.Address(), key)
 	// The legacy gas metering only takes into consideration the current state
 	// Legacy rules should be applied if we are in Petersburg (removal of EIP-1283)
 	// OR Constantinople is not active
@@ -146,7 +146,7 @@ func gasSStore(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, mem
 		case current.IsZero() && !value.IsZero(): // 0 => non 0
 			return mdgas.MdGasCost{Execution: params.SstoreSetGas}, nil
 		case !current.IsZero() && value.IsZero(): // non 0 => 0
-			evm.IntraBlockState().AddRefund(params.SstoreRefundGas)
+			evm.TransactionState().AddRefund(params.SstoreRefundGas)
 			return mdgas.MdGasCost{Execution: params.SstoreClearGas}, nil
 		default: // non 0 => non 0 (or 0 => 0)
 			return mdgas.MdGasCost{Execution: params.SstoreResetGas}, nil
@@ -169,30 +169,30 @@ func gasSStore(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, mem
 	if current.Eq(value) { // noop (1)
 		return mdgas.MdGasCost{Execution: params.NetSstoreNoopGas}, nil
 	}
-	original, _ := evm.IntraBlockState().GetCommittedState(callContext.Address(), key)
+	original, _ := evm.TransactionState().GetCommittedState(callContext.Address(), key)
 	if original == current {
 		if original.IsZero() { // create slot (2.1.1)
 			return mdgas.MdGasCost{Execution: params.NetSstoreInitGas}, nil
 		}
 		if value.IsZero() { // delete slot (2.1.2b)
-			evm.IntraBlockState().AddRefund(params.NetSstoreClearRefund)
+			evm.TransactionState().AddRefund(params.NetSstoreClearRefund)
 		}
 		return mdgas.MdGasCost{Execution: params.NetSstoreCleanGas}, nil // write existing slot (2.1.2)
 	}
 	if !original.IsZero() {
 		if current.IsZero() { // recreate slot (2.2.1.1)
-			if err := evm.IntraBlockState().SubRefund(params.NetSstoreClearRefund); err != nil {
+			if err := evm.TransactionState().SubRefund(params.NetSstoreClearRefund); err != nil {
 				return mdgas.MdGasCost{}, err
 			}
 		} else if value.IsZero() { // delete slot (2.2.1.2)
-			evm.IntraBlockState().AddRefund(params.NetSstoreClearRefund)
+			evm.TransactionState().AddRefund(params.NetSstoreClearRefund)
 		}
 	}
 	if original.Eq(value) {
 		if original.IsZero() { // reset to original inexistent slot (2.2.2.1)
-			evm.IntraBlockState().AddRefund(params.NetSstoreResetClearRefund)
+			evm.TransactionState().AddRefund(params.NetSstoreResetClearRefund)
 		} else { // reset to original existing slot (2.2.2.2)
-			evm.IntraBlockState().AddRefund(params.NetSstoreResetRefund)
+			evm.TransactionState().AddRefund(params.NetSstoreResetRefund)
 		}
 	}
 
@@ -223,36 +223,36 @@ func gasSStoreEIP2200(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
 	// Gas sentry honoured, do the actual gas calculation based on the stored value
 	value := callContext.Stack.back(1)
 	key := callContext.peekStorageKey(evm)
-	current, _ := evm.IntraBlockState().GetState(callContext.Address(), key)
+	current, _ := evm.TransactionState().GetState(callContext.Address(), key)
 
 	if current.Eq(value) { // noop (1)
 		return mdgas.MdGasCost{Execution: params.SloadGasEIP2200}, nil
 	}
 
-	original, _ := evm.IntraBlockState().GetCommittedState(callContext.Address(), key)
+	original, _ := evm.TransactionState().GetCommittedState(callContext.Address(), key)
 	if original == current {
 		if original.IsZero() { // create slot (2.1.1)
 			return mdgas.MdGasCost{Execution: params.SstoreSetGasEIP2200}, nil
 		}
 		if value.IsZero() { // delete slot (2.1.2b)
-			evm.IntraBlockState().AddRefund(params.SstoreClearsScheduleRefundEIP2200)
+			evm.TransactionState().AddRefund(params.SstoreClearsScheduleRefundEIP2200)
 		}
 		return mdgas.MdGasCost{Execution: params.SstoreResetGasEIP2200}, nil // write existing slot (2.1.2)
 	}
 	if !original.IsZero() {
 		if current.IsZero() { // recreate slot (2.2.1.1)
-			if err := evm.IntraBlockState().SubRefund(params.SstoreClearsScheduleRefundEIP2200); err != nil {
+			if err := evm.TransactionState().SubRefund(params.SstoreClearsScheduleRefundEIP2200); err != nil {
 				return mdgas.MdGasCost{}, err
 			}
 		} else if value.IsZero() { // delete slot (2.2.1.2)
-			evm.IntraBlockState().AddRefund(params.SstoreClearsScheduleRefundEIP2200)
+			evm.TransactionState().AddRefund(params.SstoreClearsScheduleRefundEIP2200)
 		}
 	}
 	if original.Eq(value) {
 		if original.IsZero() { // reset to original inexistent slot (2.2.2.1)
-			evm.IntraBlockState().AddRefund(params.SstoreSetGasEIP2200 - params.SloadGasEIP2200)
+			evm.TransactionState().AddRefund(params.SstoreSetGasEIP2200 - params.SloadGasEIP2200)
 		} else { // reset to original existing slot (2.2.2.2)
-			evm.IntraBlockState().AddRefund(params.SstoreResetGasEIP2200 - params.SloadGasEIP2200)
+			evm.TransactionState().AddRefund(params.SstoreResetGasEIP2200 - params.SloadGasEIP2200)
 		}
 	}
 	return mdgas.MdGasCost{Execution: params.SloadGasEIP2200}, nil // dirty update (2.2)
@@ -462,7 +462,7 @@ func gasCreateAccount(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
 	} else {
 		nonce, err := evm.intraBlockState.GetNonce(caller)
 		if err != nil {
-			prepared.err = fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+			prepared.err = fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 			return gas, nil
 		}
 		prepared.address = accounts.InternAddress(types.CreateAddress(caller.Value(), nonce))
@@ -594,11 +594,11 @@ func statefulGasCall(evm *EVM, callContext *CallContext, gas mdgas.MdGasCost, av
 	callContext.newAccountCharged = false
 	if rules.IsEIP161Enabled() {
 		// The target is a BAL access even when no value moves and its emptiness is not read.
-		evm.IntraBlockState().MarkAddressAccess(address, false)
+		evm.TransactionState().MarkAddressAccess(address, false)
 		empty := false
 		if transfersValue {
 			var err error
-			if empty, err = evm.IntraBlockState().Empty(address); err != nil {
+			if empty, err = evm.TransactionState().Empty(address); err != nil {
 				return mdgas.MdGasCost{}, err
 			}
 		}
@@ -611,12 +611,12 @@ func statefulGasCall(evm *EVM, callContext *CallContext, gas mdgas.MdGasCost, av
 			}
 		}
 	} else {
-		exists, err := evm.IntraBlockState().Exist(address)
+		exists, err := evm.TransactionState().Exist(address)
 		if err != nil {
 			return mdgas.MdGasCost{}, err
 		}
 		// Exist() reads account state for gas calculation — record for BAL.
-		evm.IntraBlockState().MarkAddressAccess(address, false)
+		evm.TransactionState().MarkAddressAccess(address, false)
 		if !exists {
 			// note this doesn't need updating for amsterdam since
 			// this branch is only for paths before spurious dragon
@@ -806,13 +806,13 @@ func gasSelfdestruct(evm *EVM, callContext *CallContext, availableGas mdgas.MdGa
 
 		if evm.ChainRules().IsEIP161Enabled() {
 			// if empty and transfers value
-			empty, err := evm.IntraBlockState().Empty(address)
+			empty, err := evm.TransactionState().Empty(address)
 			if err != nil {
 				return mdgas.MdGasCost{}, err
 			}
 			// Empty() reads account state for gas calculation — record for BAL.
-			evm.IntraBlockState().MarkAddressAccess(address, false)
-			balance, err := evm.IntraBlockState().GetBalance(callContext.Address())
+			evm.TransactionState().MarkAddressAccess(address, false)
+			balance, err := evm.TransactionState().GetBalance(callContext.Address())
 			if err != nil {
 				return mdgas.MdGasCost{}, err
 			}
@@ -820,24 +820,24 @@ func gasSelfdestruct(evm *EVM, callContext *CallContext, availableGas mdgas.MdGa
 				gas.Execution += params.CreateBySelfdestructGas
 			}
 		} else {
-			exist, err := evm.IntraBlockState().Exist(address)
+			exist, err := evm.TransactionState().Exist(address)
 			if err != nil {
 				return mdgas.MdGasCost{}, err
 			}
 			// Exist() reads account state for gas calculation — record for BAL.
-			evm.IntraBlockState().MarkAddressAccess(address, false)
+			evm.TransactionState().MarkAddressAccess(address, false)
 			if !exist {
 				gas.Execution += params.CreateBySelfdestructGas
 			}
 		}
 	}
 
-	hasSelfdestructed, err := evm.IntraBlockState().HasSelfdestructed(callContext.Address())
+	hasSelfdestructed, err := evm.TransactionState().HasSelfdestructed(callContext.Address())
 	if err != nil {
 		return mdgas.MdGasCost{}, err
 	}
 	if !hasSelfdestructed {
-		evm.IntraBlockState().AddRefund(params.SelfdestructRefundGas)
+		evm.TransactionState().AddRefund(params.SelfdestructRefundGas)
 	}
 	return gas, nil
 }

@@ -160,9 +160,6 @@ func MakeCaplinStateSnapshotsTypes(db kv.RoDB, cfg *clparams.BeaconChainConfig) 
 	}
 }
 
-// caplinDownloaderPrefix: the downloader is rooted at dirs.Snap, these live in dirs.SnapCaplin.
-const caplinDownloaderPrefix = "caplin"
-
 // value: chunked(ssz(SignedBeaconBlocks))
 // slot       -> beacon_slot_segment_offset
 
@@ -224,6 +221,10 @@ func NewCaplinStateSnapshots(cfg ethconfig.BlocksFreezing, dirs datadir.Dirs, sn
 	return sn
 }
 
+func (s *CaplinStateSnapshots) GloasForkSlot() uint64 {
+	return s.snapshotTypes.GloasForkSlot
+}
+
 // SegFileNames walks dirty rather than visible segments: its caller announces freshly
 // dumped files to the seeder, and the visible set is truncated at the first gap, which a
 // partially-filled dump legitimately produces. Visible-backed, everything after a hole is
@@ -274,7 +275,7 @@ func (s *CaplinStateSnapshots) RemoveOverlaps(onDelete func(l []string) error) e
 func downloaderKeys(names []string) []string {
 	keys := make([]string, len(names))
 	for i, name := range names {
-		keys[i] = path.Join(caplinDownloaderPrefix, filepath.ToSlash(name))
+		keys[i] = path.Join(datadir.SnapCaplinDir, filepath.ToSlash(name))
 	}
 	return keys
 }
@@ -433,6 +434,24 @@ func (v *CaplinStateView) VisibleSegment(slot uint64, tbl string) (*VisibleSegme
 	return nil, false
 }
 
+func CaplinStateWordRule(table string, syncCommitteeSize uint64) (fixedLength int, dense bool) {
+	switch table {
+	case kv.BlockRoot, kv.StateRoot:
+		return length.Hash, true
+	case kv.IntraRandaoMixes, kv.RandaoMixes:
+		return length.Hash, false
+	case kv.Eth1DataVotes:
+		return 8 + 2*length.Hash, false
+	case kv.NextSyncCommittee, kv.CurrentSyncCommittee:
+		if syncCommitteeSize == 0 {
+			return 0, false
+		}
+		return int((syncCommitteeSize + 1) * 48), false
+	default:
+		return 0, false
+	}
+}
+
 // errIncompleteStateRange signals that a mandatory-dense state table (block/state
 // roots) has a missing entry in the range being dumped, so the range must not be
 // frozen yet.
@@ -458,10 +477,7 @@ func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGett
 	}
 	defer sn.Close()
 
-	// block_roots/state_roots are written every slot; an empty entry means the DB
-	// range isn't fully reconstructed. Freezing it writes a blank word that then
-	// permanently shadows the DB (snapshots take read precedence), so refuse.
-	mustBeDense := snapName == kv.BlockRoot || snapName == kv.StateRoot
+	wordLength, dense := CaplinStateWordRule(snapName, 0)
 
 	// Generate .seg file, which is just the list of beacon blocks.
 	for i := fromSlot; i < toSlot; i++ {
@@ -470,7 +486,7 @@ func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGett
 		if err != nil {
 			return err
 		}
-		if mustBeDense && len(dump) != length.Hash {
+		if dense && len(dump) != wordLength {
 			// An empty entry is a not-yet-reconstructed slot (retry later); a
 			// non-empty entry of the wrong length is corruption (surface it).
 			if len(dump) != 0 {

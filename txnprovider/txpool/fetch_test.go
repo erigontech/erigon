@@ -1060,6 +1060,108 @@ func TestFramePolicyRejectionDeduplicatesGossip(t *testing.T) {
 	require.Empty(t, pool.unprocessedRemoteByHash)
 }
 
+func TestFrameSignerLimitRejectionCache(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	pool.chainID.SetUint64(1)
+	backend := pool.ethBackend.(*frameValidationBackend)
+	backend.balance = 100_000_000
+	backend.signers = []*remoteproto.FrameSignerDependency{{
+		Address: gointerfaces.ConvertAddressToH160(common.Address{9}), CodeAllowed: true,
+	}}
+	var first *TxnSlot
+	for i := range frameSignerOtherLimit {
+		owner := common.Address{2, byte(i)}
+		slot := framePoolSlot(t, owner, 1, 2)
+		var txns TxnSlots
+		txns.Append(slot, owner[:], true)
+		reasons, err := pool.AddLocalTxns(ctx, txns)
+		require.NoError(t, err)
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+		if i == 0 {
+			first = slot
+		}
+	}
+	backend.calls = nil
+	candidate := framePoolSlot(t, sender, 1, 2)
+	sentry := sentryproto.NewMockSentryServer(gomock.NewController(t))
+	sentry.EXPECT().PenalizePeer(gomock.Any(), gomock.Any()).Times(0)
+	requests := 0
+	var requestID uint64
+	sentry.EXPECT().SendMessageById(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, req *sentryproto.SendMessageByIdRequest) (*sentryproto.SentPeers, error) {
+			require.Equal(t, sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66, req.Data.Id)
+			id, hashes, _, err := ParseGetPooledTransactions66(req.Data.Data, 0, nil)
+			require.NoError(t, err)
+			require.Equal(t, candidate.IDHash[:], hashes)
+			requestID = id
+			requests++
+			return &sentryproto.SentPeers{Peers: []*typesproto.H512{req.PeerId}}, nil
+		}).AnyTimes()
+	client, err := direct.NewSentryClientDirect(direct.ETH68, NewMockSentry(ctx, sentry))
+	require.NoError(t, err)
+	fetch := NewFetch(ctx, []sentryproto.SentryClient{client}, pool, nil, pool.poolDB, pool.chainID, pool.logger)
+	now := time.Now()
+	fetch.now = func() time.Time { return now }
+	announce := func() {
+		t.Helper()
+		now = now.Add(txFetchTimeout)
+		require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
+			fetch.requestFromAlternates(ctx, tx)
+			return fetch.handleInboundMessageWithTx(ctx, tx, &sentryproto.InboundMessage{
+				Id: sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_66, Data: EncodeHashes(candidate.IDHash[:], nil), PeerId: peerID,
+			}, client)
+		}))
+	}
+	receive := func() {
+		t.Helper()
+		require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
+			return fetch.handleInboundMessageWithTx(ctx, tx, &sentryproto.InboundMessage{
+				Id: sentryproto.MessageId_POOLED_TRANSACTIONS_66, Data: EncodePooledTransactions66([][]byte{candidate.Rlp}, requestID, nil), PeerId: peerID,
+			}, client)
+		}))
+		require.NoError(t, pool.processRemoteTxns(ctx))
+		require.Len(t, pool.remoteFrames.ready, 1)
+		pool.processRemoteFrame(ctx, <-pool.remoteFrames.ready)
+	}
+	resubmit := func() {
+		t.Helper()
+		var txns TxnSlots
+		txns.Append(candidate, sender[:], true)
+		reasons, err := pool.AddLocalTxns(ctx, txns)
+		require.NoError(t, err)
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.FrameSignerLimit}, reasons)
+	}
+
+	announce()
+	require.Equal(t, 1, requests)
+	receive()
+	require.Equal(t, []common.Hash{candidate.IDHash}, backend.calls)
+	require.NotContains(t, pool.byHash, string(candidate.IDHash[:]))
+	for range 50 {
+		announce()
+		resubmit()
+	}
+	require.Equal(t, 1, requests, "a rejected hash must not be fetched again in the same generation")
+	require.Len(t, backend.calls, 1, "local resubmissions must reuse the rejection too")
+
+	pool.lock.Lock()
+	previous := pool.byHash[string(first.IDHash[:])]
+	pool.removeFromSubPool(previous, "test removal")
+	pool.discardLocked(previous, txpoolcfg.Mined)
+	pool.lock.Unlock()
+	announce()
+	resubmit()
+	require.Equal(t, 1, requests, "a free slot does not expire the rejection before the next state update")
+	require.Len(t, backend.calls, 1)
+
+	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	announce()
+	require.Equal(t, 2, requests, "a new generation must allow fetching the rejected hash again")
+	receive()
+	require.Len(t, backend.calls, 2)
+	require.Contains(t, pool.byHash, string(candidate.IDHash[:]))
+}
+
 func TestPenalizePeerForMalformedMessages(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

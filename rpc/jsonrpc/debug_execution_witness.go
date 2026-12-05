@@ -335,16 +335,21 @@ func (s *RecordingState) codeHash(code []byte) common.Hash {
 	return h
 }
 
-func (s *RecordingState) OnCodeChange(codeHash accounts.CodeHash) func() {
-	if codeHash == accounts.EmptyCodeHash {
+func recordCodeWrite[T any](writes map[common.Hash]T, code accounts.Code, value T) func() {
+	if code.IsEmpty() {
 		return nil
 	}
-	hash := codeHash.Value()
-	if _, exists := s.createdCodeHashes[hash]; exists {
+	hash := code.Hash.Value()
+	// Reverting a duplicate write must keep the code from the first write.
+	if _, exists := writes[hash]; exists {
 		return nil
 	}
-	s.createdCodeHashes[hash] = struct{}{}
-	return func() { delete(s.createdCodeHashes, hash) }
+	writes[hash] = value
+	return func() { delete(writes, hash) }
+}
+
+func (s *RecordingState) OnCodeChange(code accounts.Code) func() {
+	return recordCodeWrite(s.createdCodeHashes, code, struct{}{})
 }
 
 func (s *RecordingState) UpdateAccountCode(address accounts.Address, incarnation uint64, codeHash accounts.CodeHash, code []byte) error {
@@ -645,10 +650,10 @@ func (api *BaseAPI) buildAccessedState(
 		// common.HexToAddress("0x8863786beBE8eB9659DF00b49f8f1eeEc7e2C8c1"),
 	})
 
-	// Create the in-block state with the recording state as reader
-	ibs := state.NewVersionedBlock(recordingState)
-	defer ibs.Close()
-	ibs.SetTxContext(blockNum, -1)
+	// Each phase runs in a fresh per-transaction state over one shared block store;
+	// FinalizeCallTxTo publishes each phase's writes to that store (and the recording
+	// overlay) for the next phase.
+	bs := state.NewBlockState(nil)
 
 	// Get header for block context
 	header := block.HeaderNoCopy()
@@ -671,15 +676,19 @@ func (api *BaseAPI) buildAccessedState(
 		return nil, nil, fmt.Errorf("engine does not support full rules.Engine interface")
 	}
 	chainReader := consensuschain.NewReader(chainConfig, tx, api._blockReader, log.Root())
-	systemCallCustom := func(contract accounts.Address, data []byte, ibState *state.IntraBlockState, hdr *types.Header, constCall bool) ([]byte, error) {
-		return protocol.SysCallContract(contract, data, chainConfig, ibState, hdr, fullEngine, constCall, vm.Config{})
+	systemCallCustom := func(contract accounts.Address, data []byte, ibState *state.TransactionState, hdr *types.Header, constCall bool) ([]byte, error) {
+		return protocol.SysCallContract(contract, data, chainConfig, ibState, hdr, fullEngine, constCall, vm.Config{}, blockCtx.GetHash)
 	}
-	if err = fullEngine.Initialize(chainConfig, chainReader, header, ibs, systemCallCustom, log.Root(), nil); err != nil {
+	initState := state.AcquireExec(recordingState, bs, blockNum, -1)
+	if err = fullEngine.Initialize(chainConfig, chainReader, header, initState, systemCallCustom, log.Root(), nil); err != nil {
+		state.ReleaseExec(initState)
 		return nil, nil, fmt.Errorf("failed to initialize block: %w", err)
 	}
-	if err = ethapi.FinalizeCallTxTo(ibs, blockRules, recordingState); err != nil {
+	if err = ethapi.FinalizeCallTxTo(initState, blockRules, recordingState); err != nil {
+		state.ReleaseExec(initState)
 		return nil, nil, fmt.Errorf("failed to finalize engine.Initialize tx: %w", err)
 	}
+	state.ReleaseExec(initState)
 
 	// Execute all transactions in the block
 	for txIndex, txn := range block.Transactions() {
@@ -691,40 +700,44 @@ func (api *BaseAPI) buildAccessedState(
 			return nil, nil, fmt.Errorf("failed to convert tx %d to message: %w", txIndex, err)
 		}
 
+		cur := state.AcquireExec(recordingState, bs, blockNum, txIndex)
 		txCtx := protocol.NewEVMTxContext(msg)
-		evm := vm.NewEVM(blockCtx, txCtx, ibs, chainConfig, vm.Config{})
+		evm := vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vm.Config{})
 
 		gp := new(protocol.GasPool).AddGas(header.GasLimit).AddBlobGas(chainConfig.GetMaxBlobGasPerBlock(header.Time))
-		ibs.SetTxContext(blockNum, txIndex)
 
 		_, err = protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
 		// A user tx that accesses the system address via an opcode keeps it in the
 		// witness; the per-tx access set captures this even on state-cache hits.
-		if ibs.AccessedAddr(params.SystemAddress) {
+		if cur.AccessedAddr(params.SystemAddress) {
 			recordingState.MarkSystemAddrAccessed()
 		}
 		if err != nil {
+			state.ReleaseExec(cur)
 			return nil, nil, fmt.Errorf("failed to apply tx %d: %w", txIndex, err)
 		}
 
-		if err = ethapi.FinalizeCallTxTo(ibs, blockRules, recordingState); err != nil {
+		if err = ethapi.FinalizeCallTxTo(cur, blockRules, recordingState); err != nil {
+			state.ReleaseExec(cur)
 			return nil, nil, fmt.Errorf("failed to finalize tx %d: %w", txIndex, err)
 		}
+		state.ReleaseExec(cur)
 	}
 
+	finState := state.AcquireExec(recordingState, bs, blockNum, len(block.Transactions()))
+	defer state.ReleaseExec(finState)
 	syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-		return protocol.SysCallContract(contract, data, chainConfig, ibs, header, fullEngine, false /* constCall */, vm.Config{})
+		return protocol.SysCallContract(contract, data, chainConfig, finState, header, fullEngine, false /* constCall */, vm.Config{}, blockCtx.GetHash)
 	}
-	ibs.SetTxContext(blockNum, len(block.Transactions()))
 
 	// Collect logs accumulated during transaction execution into a synthetic receipt
 	// so that Finalize can parse EIP-6110 deposit requests from them.
 	// Finalize only uses receipt.Logs from each receipt — it doesn't read Status, GasUsed, CumulativeGasUsed, or any other field. It just concatenates all logs
 	// into a flat slice and passes them to ParseDepositLogs.
-	allLogs := ibs.Logs()
+	allLogs := finState.Logs()
 	receipts := types.Receipts{&types.Receipt{Logs: allLogs}}
 
-	if _, err = fullEngine.Finalize(chainConfig, types.CopyHeader(header), ibs, block.Uncles(), receipts, block.Withdrawals(), chainReader, syscall, false /* skipReceiptsEval */, log.Root()); err != nil {
+	if _, err = fullEngine.Finalize(chainConfig, types.CopyHeader(header), finState, block.Uncles(), receipts, block.Withdrawals(), chainReader, syscall, false /* skipReceiptsEval */, log.Root()); err != nil {
 		return nil, nil, fmt.Errorf("failed to finalize block: %w", err)
 	}
 	for _, withdrawal := range block.Withdrawals() {
@@ -733,7 +746,7 @@ func (api *BaseAPI) buildAccessedState(
 		}
 	}
 
-	if err = ethapi.FinalizeCallTxTo(ibs, blockRules, recordingState); err != nil {
+	if err = ethapi.FinalizeCallTxTo(finState, blockRules, recordingState); err != nil {
 		return nil, nil, fmt.Errorf("failed to commit block: %w", err)
 	}
 
@@ -2090,6 +2103,10 @@ func (s *witnessStateless) DeleteAccount(address accounts.Address, original *acc
 	return nil
 }
 
+func (s *witnessStateless) OnCodeChange(code accounts.Code) func() {
+	return recordCodeWrite(s.codeUpdates, code, code.Bytes)
+}
+
 func (s *witnessStateless) UpdateAccountCode(address accounts.Address, incarnation uint64, codeHash accounts.CodeHash, code []byte) error {
 	s.codeUpdates[codeHash.Value()] = code
 	// Keep accountUpdates CodeHash in sync so ReadAccountData returns a
@@ -2317,12 +2334,12 @@ func execBlockStatelessly(result *ExecutionWitnessResult, block *types.Block, ch
 		// common.HexToAddress("0x8863786beBE8eB9659DF00b49f8f1eeEc7e2C8c1"),
 	})
 
-	// Create the in-block state with the witness stateless as reader
-	ibs := state.NewVersionedBlock(stateless)
-	defer ibs.Close()
+	// Each phase runs in a fresh per-transaction state over one shared block store;
+	// FinalizeCallTxTo publishes each phase's writes to that store (and the witness
+	// overlay) for the next phase.
+	bs := state.NewBlockState(nil)
 	header := block.HeaderNoCopy()
 	blockNum := block.NumberU64()
-	ibs.SetTxContext(blockNum, -1)
 
 	// Create EVM block context - pass header.Coinbase as the author/beneficiary
 	// This ensures gas fees go to the correct address based on the block header
@@ -2337,15 +2354,19 @@ func execBlockStatelessly(result *ExecutionWitnessResult, block *types.Block, ch
 		config: chainConfig,
 		parent: matchingParent(result.headerByNumber[parentNumber], header.ParentHash, parentNumber),
 	}
-	systemCallCustom := func(contract accounts.Address, data []byte, ibState *state.IntraBlockState, hdr *types.Header, constCall bool) ([]byte, error) {
-		return protocol.SysCallContract(contract, data, chainConfig, ibState, hdr, engine, constCall, vm.Config{})
+	systemCallCustom := func(contract accounts.Address, data []byte, ibState *state.TransactionState, hdr *types.Header, constCall bool) ([]byte, error) {
+		return protocol.SysCallContract(contract, data, chainConfig, ibState, hdr, engine, constCall, vm.Config{}, blockCtx.GetHash)
 	}
-	if err = engine.Initialize(chainConfig, chainReader, header, ibs, systemCallCustom, log.Root(), nil); err != nil {
+	initState := state.AcquireExec(stateless, bs, blockNum, -1)
+	if err = engine.Initialize(chainConfig, chainReader, header, initState, systemCallCustom, log.Root(), nil); err != nil {
+		state.ReleaseExec(initState)
 		return common.Hash{}, stateless, fmt.Errorf("verification: failed to initialize block: %w", err)
 	}
-	if err = ethapi.FinalizeCallTxTo(ibs, blockRules, stateless); err != nil {
+	if err = ethapi.FinalizeCallTxTo(initState, blockRules, stateless); err != nil {
+		state.ReleaseExec(initState)
 		return common.Hash{}, stateless, fmt.Errorf("verification: failed to finalize engine.Initialize tx: %w", err)
 	}
+	state.ReleaseExec(initState)
 
 	// Execute all transactions in the block
 	for txIndex, txn := range block.Transactions() {
@@ -2354,41 +2375,45 @@ func execBlockStatelessly(result *ExecutionWitnessResult, block *types.Block, ch
 			return common.Hash{}, stateless, fmt.Errorf("[statelessExec] failed to convert tx %d to message: %w", txIndex, err)
 		}
 
+		cur := state.AcquireExec(stateless, bs, blockNum, txIndex)
 		txCtx := protocol.NewEVMTxContext(msg)
-		evm := vm.NewEVM(blockCtx, txCtx, ibs, chainConfig, vm.Config{})
+		evm := vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vm.Config{})
 
 		gp := new(protocol.GasPool).AddGas(header.GasLimit).AddBlobGas(chainConfig.GetMaxBlobGasPerBlock(header.Time))
-		ibs.SetTxContext(blockNum, txIndex)
 
 		// Apply the message - gasBailout must be false to properly deduct gas from sender
 		_, err = protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
 		if err != nil {
+			state.ReleaseExec(cur)
 			return common.Hash{}, stateless, fmt.Errorf("[statelessExec] failed to apply tx %d: %w", txIndex, err)
 		}
 
 		// Finalize tx - state changes go to the witness stateless
-		if err = ethapi.FinalizeCallTxTo(ibs, blockRules, stateless); err != nil {
+		if err = ethapi.FinalizeCallTxTo(cur, blockRules, stateless); err != nil {
+			state.ReleaseExec(cur)
 			return common.Hash{}, stateless, fmt.Errorf("[statelessExec] failed to finalize tx %d: %w", txIndex, err)
 		}
+		state.ReleaseExec(cur)
 	}
 
+	finState := state.AcquireExec(stateless, bs, blockNum, len(block.Transactions()))
+	defer state.ReleaseExec(finState)
 	syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-		return protocol.SysCallContract(contract, data, chainConfig, ibs, header, engine, false /* constCall */, vm.Config{})
+		return protocol.SysCallContract(contract, data, chainConfig, finState, header, engine, false /* constCall */, vm.Config{}, blockCtx.GetHash)
 	}
-	ibs.SetTxContext(blockNum, len(block.Transactions()))
 	// Collect logs accumulated during transaction execution into a synthetic receipt
 	// so that Finalize can parse EIP-6110 deposit requests from them.
-	allLogs := ibs.Logs()
+	allLogs := finState.Logs()
 	statelessReceipts := types.Receipts{&types.Receipt{Logs: allLogs}}
 
 	// Only AuRa finalization reads ancestor headers, so its witness may need additional
 	// headers accessed during engine.Finalize(). Ethereum finalization needs no reader.
-	_, err = engine.Finalize(chainConfig, types.CopyHeader(header), ibs, block.Uncles(), statelessReceipts, block.Withdrawals(), nil /* chainReader */, syscall, false /*skipReceiptsEval*/, log.Root())
+	_, err = engine.Finalize(chainConfig, types.CopyHeader(header), finState, block.Uncles(), statelessReceipts, block.Withdrawals(), nil /* chainReader */, syscall, false /*skipReceiptsEval*/, log.Root())
 	if err != nil {
 		return common.Hash{}, stateless, fmt.Errorf("[statelessExec] engine.Finalize failed: %w", err)
 	}
 
-	err = ethapi.FinalizeCallTxTo(ibs, blockRules, stateless)
+	err = ethapi.FinalizeCallTxTo(finState, blockRules, stateless)
 	if err != nil {
 		return common.Hash{}, stateless, fmt.Errorf("[statelessExec] FinalizeCallTxTo failed: %w", err)
 	}
