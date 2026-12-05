@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/common/bitutil"
+	"github.com/erigontech/erigon/common/pool"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/p2p/rlpx"
 )
@@ -69,35 +70,39 @@ func (t *rlpxTransport) ReadMsg() (Msg, error) {
 	code, data, wireSize, err := t.conn.Read()
 	if err == nil {
 		// Protocol messages are dispatched to subprotocol handlers asynchronously,
-		// but package rlpx may reuse the returned 'data' buffer on the next call
-		// to Read. Copy the message data to avoid this being an issue.
-		data = bytes.Clone(data)
+		// but package rlpx may reuse the returned 'data' buffer on the next call to
+		// Read, so the payload must be copied off it. The copy destination comes
+		// from a cycling pool and is returned by the message's final consumer via
+		// Msg.Release, so the steady message rate does not allocate.
+		buf := readMsgPool.Get(len(data))
+		copy(buf, data)
 		msg = Msg{
 			ReceivedAt: time.Now(),
 			Code:       code,
-			Size:       uint32(len(data)),
+			Size:       uint32(len(buf)),
 			meterSize:  uint32(wireSize),
-			Payload:    bytes.NewReader(data),
+			Data:       buf,
+			pooled:     true,
 		}
 	}
 	return msg, err
 }
 
+// readMsgPool recycles ReadMsg payload buffers. Floor sized for the steady
+// per-connection message rate; larger block/body messages live in the
+// GC-reclaimable reservoir rather than pinning memory.
+var readMsgPool = pool.NewCycling(256, 64*1024, 16*1024*1024)
+
 func (t *rlpxTransport) WriteMsg(msg Msg) error {
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 
-	// Copy message data to write buffer.
-	t.wbuf.Reset()
-	if _, err := io.CopyN(&t.wbuf, msg.Payload, int64(msg.Size)); err != nil {
-		return err
-	}
-
-	// Write the message.
+	// Write the message. The payload is held by value on the Msg, so it is written
+	// directly without a staging copy.
 	if err := t.conn.SetWriteDeadline(time.Now().Add(frameWriteTimeout)); err != nil {
 		return err
 	}
-	size, err := t.conn.Write(msg.Code, t.wbuf.Bytes())
+	size, err := t.conn.Write(msg.Code, msg.Data)
 	if err != nil {
 		return err
 	}
@@ -167,7 +172,7 @@ func readProtocolHandshake(rw MsgReader) (*protoHandshake, error) {
 	if msg.Code == discMsg {
 		// Disconnect before protocol handshake is valid according to the
 		// spec and we send it ourself if the post-handshake checks fail.
-		reason, _ := DisconnectMessagePayloadDecode(msg.Payload)
+		reason, _ := DisconnectMessagePayloadDecode(msg.Data)
 		return nil, reason
 	}
 	if msg.Code != handshakeMsg {
@@ -188,10 +193,9 @@ func readProtocolHandshake(rw MsgReader) (*protoHandshake, error) {
 // allocation with an oversized final message.
 const maxDisconnectPayloadSize = 100
 
-func DisconnectMessagePayloadDecode(reader io.Reader) (DiscReason, error) {
-	data, err := io.ReadAll(io.LimitReader(reader, maxDisconnectPayloadSize))
-	if err != nil {
-		return DiscRequested, err
+func DisconnectMessagePayloadDecode(data []byte) (DiscReason, error) {
+	if len(data) > maxDisconnectPayloadSize {
+		data = data[:maxDisconnectPayloadSize]
 	}
 	if len(data) == 0 {
 		return DiscRequested, nil
