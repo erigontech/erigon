@@ -90,8 +90,7 @@ func TestParseValidParentTrustRoots_RejectsMalformedHex(t *testing.T) {
 
 func TestParseValidParentTrustRoots_RejectsWrongLengthPubkey(t *testing.T) {
 	_, err := parseValidParentTrustRoots(hex.EncodeToString(make([]byte, 32)))
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "33 bytes")
+	require.ErrorContains(t, err, "32-byte")
 }
 
 func TestParseValidParentTrustRoots_IgnoresEmptyComponents(t *testing.T) {

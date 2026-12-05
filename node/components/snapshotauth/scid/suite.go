@@ -19,6 +19,10 @@ package scid
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/erigontech/erigon/common/crypto"
 )
@@ -103,7 +107,20 @@ func SuiteForKey(pub []byte) (*Suite, error) {
 	if s, ok := suitesByKeySize[len(pub)]; ok {
 		return s.acceptedOrError()
 	}
-	return nil, fmt.Errorf("scid: no signature suite has %d-byte public keys", len(pub))
+	return nil, fmt.Errorf("scid: no signature suite has %d-byte public keys; suites take keys of %s bytes",
+		len(pub), registeredKeySizes())
+}
+
+func registeredKeySizes() string {
+	sizes := slices.Sorted(maps.Keys(suitesByKeySize))
+	spelled := make([]string, len(sizes))
+	for i, n := range sizes {
+		spelled[i] = strconv.Itoa(n)
+	}
+	if len(spelled) < 2 {
+		return strings.Join(spelled, "")
+	}
+	return strings.Join(spelled[:len(spelled)-1], ", ") + " or " + spelled[len(spelled)-1]
 }
 
 // SuiteForHeader says which algorithm a varsig header declares, if this chain
