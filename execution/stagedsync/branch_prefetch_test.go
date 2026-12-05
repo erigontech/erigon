@@ -271,8 +271,10 @@ func TestBranchPrefetcherKeepsTheFirstRecordOfAKey(t *testing.T) {
 func storageLeafRecord(v byte) []byte {
 	suffix := v3.PackPath(bytes.Repeat([]byte{1}, 62), nil)
 	value := bytes.Repeat([]byte{v}, 32)
-	return commitmenttest.Record(&commitmenttest.RecordSpec{ChildMask: 0x000a, LeafMask: 0x000a,
-		Leaves: [16]commitmenttest.Leaf{1: {Suffix: suffix, Value: value}, 3: {Suffix: suffix, Value: value}}})
+	return commitmenttest.Record(&commitmenttest.RecordSpec{
+		ChildMask: 0x000a, LeafMask: 0x000a,
+		Leaves: [16]commitmenttest.Leaf{1: {Suffix: suffix, Value: value}, 3: {Suffix: suffix, Value: value}},
+	})
 }
 
 func TestBranchPrefetcherSetsLeafRefsAfterThePath(t *testing.T) {
