@@ -228,43 +228,74 @@ func TestFrameTransactionKeyedNonce(t *testing.T) {
 }
 
 func TestFrameTransactionMissingNonceManager(t *testing.T) {
-	for _, mode := range []string{"execution", "call", "pool validation"} {
-		t.Run(mode, func(t *testing.T) {
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
-			cfg := chain.AllProtocolChanges.Copy()
-			cfg.BogotaTime = common.NewUint64(0)
-			evm := newTestEVM(ibs, cfg, 30_000_000)
-			sender := accounts.InternAddress(common.HexToAddress("0x1000"))
-			balance := uint256.Int{10_000_000}
-			require.NoError(t, ibs.SetBalance(sender, balance, tracing.BalanceChangeUnspecified))
-			require.NoError(t, ibs.SetCode(sender, program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
-			tx := &types.FrameTransaction{
-				ChainID: *cfg.ChainID, SenderAddress: sender.Value(), NonceKeys: []uint256.Int{{1}},
-				Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000, State: params.StateGasPerStorageSet}}},
-				Fees:   types.FrameFees{MaxFee: uint256.Int{1}, TipCap: uint256.Int{1}},
-			}
-			if mode == "pool validation" {
-				result, err := ValidateFrameTransaction(evm, tx)
-				require.ErrorContains(t, err, "nonce manager does not exist")
-				require.Nil(t, result)
-			} else {
-				msg, err := tx.AsMessage(types.Signer{}, &evm.Context.BaseFee, evm.ChainRules())
+	// Each manager breaks the activation requirement of EIP-8250 in one way:
+	//
+	//     absent     : no account at the manager address
+	//     codeless   : an account with a balance but no code
+	//     other code : an account whose code is not the canonical code
+	managers := []struct {
+		name    string
+		balance uint64
+		nonce   uint64
+		code    []byte
+	}{
+		{name: "absent"},
+		{name: "codeless", balance: 1},
+		{name: "other code", nonce: 1, code: []byte{byte(vm.STOP)}},
+	}
+	for _, manager := range managers {
+		for _, mode := range []string{"execution", "call", "pool validation"} {
+			t.Run(manager.name+"/"+mode, func(t *testing.T) {
+				ibs := state.New(state.NewNoopReader())
+				defer ibs.Close()
+				cfg := chain.AllProtocolChanges.Copy()
+				cfg.BogotaTime = common.NewUint64(0)
+				evm := newTestEVM(ibs, cfg, 30_000_000)
+
+				// The sender is a smart account whose code approves execution and payment.
+				sender := accounts.InternAddress(common.HexToAddress("0x1000"))
+				balance := uint256.Int{10_000_000}
+				require.NoError(t, ibs.SetBalance(sender, balance, tracing.BalanceChangeUnspecified))
+				require.NoError(t, ibs.SetCode(sender, program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
+
+				// Install the broken manager, if any.
+				managerAddr := accounts.InternAddress(types.FrameNonceManager)
+				if manager.name != "absent" {
+					require.NoError(t, ibs.SetBalance(managerAddr, uint256.Int{manager.balance}, tracing.BalanceChangeUnspecified))
+					require.NoError(t, ibs.SetNonce(managerAddr, manager.nonce, tracing.NonceChangeUnspecified))
+					require.NoError(t, ibs.SetCode(managerAddr, manager.code, tracing.CodeChangeUnspecified))
+				}
+
+				// Key 1 at sequence 0 reads as unused, so only the manager's code can reject it.
+				tx := &types.FrameTransaction{
+					ChainID: *cfg.ChainID, SenderAddress: sender.Value(), NonceKeys: []uint256.Int{{1}},
+					Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000, State: params.StateGasPerStorageSet}}},
+					Fees:   types.FrameFees{MaxFee: uint256.Int{1}, TipCap: uint256.Int{1}},
+				}
+				if mode == "pool validation" {
+					result, err := ValidateFrameTransaction(evm, tx)
+					require.ErrorIs(t, err, ErrNonceManagerMissing)
+					require.Nil(t, result)
+				} else {
+					msg, err := tx.AsMessage(types.Signer{}, &evm.Context.BaseFee, evm.ChainRules())
+					require.NoError(t, err)
+					msg.SetCheckNonce(mode == "execution")
+					gp := NewGasPool(30_000_000, 0)
+					result, err := ApplyMessage(evm, msg, gp, true, false, nil)
+					require.ErrorIs(t, err, ErrNonceManagerMissing)
+					require.Nil(t, result)
+					require.EqualValues(t, 30_000_000, gp.Gas())
+				}
+
+				// A rejected transaction charges nothing and writes no key.
+				gotBalance, err := ibs.GetBalance(sender)
 				require.NoError(t, err)
-				msg.SetCheckNonce(mode == "execution")
-				gp := NewGasPool(30_000_000, 0)
-				result, err := ApplyMessage(evm, msg, gp, true, false, nil)
-				require.ErrorContains(t, err, "nonce manager does not exist")
-				require.Nil(t, result)
-				require.EqualValues(t, 30_000_000, gp.Gas())
-			}
-			gotBalance, err := ibs.GetBalance(sender)
-			require.NoError(t, err)
-			require.Equal(t, balance, gotBalance)
-			exists, err := ibs.Exist(accounts.InternAddress(types.FrameNonceManager))
-			require.NoError(t, err)
-			require.False(t, exists)
-		})
+				require.Equal(t, balance, gotBalance)
+				sequence, err := ibs.GetState(managerAddr, accounts.InternKey(types.FrameNonceSlot(tx.SenderAddress, tx.NonceKeys[0])))
+				require.NoError(t, err)
+				require.True(t, sequence.IsZero())
+			})
+		}
 	}
 }
 
@@ -276,6 +307,7 @@ func TestFrameTransactionSingleUseKeys(t *testing.T) {
 			sender := accounts.InternAddress(tx.SenderAddress)
 			manager := accounts.InternAddress(types.FrameNonceManager)
 			require.NoError(t, ibs.SetNonce(manager, 1, tracing.NonceChangeUnspecified))
+			require.NoError(t, ibs.SetCode(manager, types.FrameNonceManagerCode, tracing.CodeChangeUnspecified))
 			require.NoError(t, ibs.SetNonce(sender, 9, tracing.NonceChangeUnspecified))
 			require.NoError(t, ibs.SetCode(sender, program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
 			tx.NonceKeys, tx.Nonce = []uint256.Int{key}, math.MaxUint64
@@ -330,46 +362,6 @@ func TestFrameTransactionFeeBudget(t *testing.T) {
 	}
 }
 
-func TestFrameTransactionKeyedNonceRefill(t *testing.T) {
-	for _, revert := range []bool{false, true} {
-		t.Run(fmt.Sprintf("revert=%t", revert), func(t *testing.T) {
-			evm, tx := frameTestEnv(t)
-			ibs := evm.TransactionState()
-			tx.NonceKeys = []uint256.Int{{1}}
-			manager := accounts.InternAddress(types.FrameNonceManager)
-			slot := types.FrameNonceSlot(tx.SenderAddress, tx.NonceKeys[0])
-			require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
-			// Non-canonical manager code can clear a slot created by protocol bookkeeping.
-			code := program.New().Sstore(slot, 0)
-			if revert {
-				code.Push0().Push0().Op(vm.REVERT)
-			}
-			require.NoError(t, ibs.SetCode(manager, code.Bytes(), tracing.CodeChangeUnspecified))
-			tx.Frames = []types.Frame{
-				{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000, State: params.StateGasPerStorageSet}},
-				{Mode: types.FrameSender, Target: &types.FrameNonceManager, Limits: mdgas.MdGas{Execution: 20_000}},
-			}
-			result, err := applyFrameTest(t, evm, tx)
-			require.NoError(t, err)
-			var wantStateGas uint64
-			var wantSequence uint256.Int
-			if revert {
-				require.ErrorIs(t, result.Err, vm.ErrExecutionReverted)
-				wantStateGas = params.StateGasPerStorageSet
-				wantSequence.SetUint64(1)
-			} else {
-				require.NoError(t, result.Err)
-			}
-			require.Equal(t, wantStateGas, result.FrameReceipts[0].GasUsed.State)
-			require.Zero(t, result.FrameReceipts[1].GasUsed.State)
-			require.Equal(t, wantStateGas, result.BlockStateGasUsed)
-			sequence, err := ibs.GetState(manager, accounts.InternKey(slot))
-			require.NoError(t, err)
-			require.Equal(t, wantSequence, sequence)
-		})
-	}
-}
-
 func TestFrameTransactionRPCNonceCheck(t *testing.T) {
 	for _, keyed := range []bool{false, true} {
 		for _, checkNonce := range []bool{false, true} {
@@ -382,10 +374,9 @@ func TestFrameTransactionRPCNonceCheck(t *testing.T) {
 				if keyed {
 					tx.NonceKeys = []uint256.Int{{1}}
 					manager := accounts.InternAddress(types.FrameNonceManager)
-					// EIP-8250 requires the manager to be predeployed: on the versioned
-					// path a bare storage write does not make the account exist, so set
-					// its nonce to materialize the predeployed account record.
+					// EIP-8250 requires the manager to be predeployed with its canonical code.
 					require.NoError(t, ibs.SetNonce(manager, 1, tracing.NonceChangeUnspecified))
+					require.NoError(t, ibs.SetCode(manager, types.FrameNonceManagerCode, tracing.CodeChangeUnspecified))
 					slot := accounts.InternKey(types.FrameNonceSlot(tx.SenderAddress, tx.NonceKeys[0]))
 					require.NoError(t, ibs.SetState(manager, slot, uint256.Int{5}))
 				}

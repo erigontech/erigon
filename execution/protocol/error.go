@@ -115,4 +115,8 @@ var (
 	// ErrGasLimitTooHigh is returned when the declared gas limit exceeds the cap
 	// for the active fork (EIP-7825 and EIP-8037).
 	ErrGasLimitTooHigh = errors.New("gas limit too high")
+
+	// ErrNonceManagerMissing is returned when a frame transaction selects nonce keys
+	// while the nonce manager lacks its canonical code (EIP-8250).
+	ErrNonceManagerMissing = errors.New("nonce manager missing")
 )
