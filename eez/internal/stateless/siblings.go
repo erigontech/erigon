@@ -71,6 +71,7 @@ func siblingHashes(block *types.Block, res *Result, prefixes []int) ([]common.Ha
 	var key []byte
 	added := 0
 	out := make([]common.Hash, len(prefixes))
+	h := block.Header()
 	for i, n := range prefixes {
 		if n < added {
 			return nil, fmt.Errorf("block %d: prefix of %d after one of %d", block.NumberU64(), n, added)
@@ -85,14 +86,14 @@ func siblingHashes(block *types.Block, res *Result, prefixes []int) ([]common.Ha
 			receiptTrie.Update(key, bytes.Clone(buf.Bytes()))
 			bloom.Or(&res.Receipts[added].Bloom)
 		}
-		h := types.CopyHeader(block.Header())
 		h.TxHash, h.ReceiptHash, h.Bloom = txTrie.Hash(), receiptTrie.Hash(), bloom
 		h.GasUsed = 0
 		if n > 0 {
 			h.GasUsed = res.Receipts[n-1].CumulativeGasUsed
 		}
 		h.Root = res.PrefixRoots[i]
-		out[i] = h.Hash()
+		// Hash would keep its first result.
+		out[i] = types.RlpHash(h)
 	}
 	return out, nil
 }
