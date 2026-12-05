@@ -408,6 +408,9 @@ func (a *ApiHandler) proposerDutiesForMissedEpoch(ctx context.Context, tx kv.Tx,
 	}
 	priorState, err := a.stateReader.ReadHistoricalState(ctx, tx, *slot)
 	if err != nil {
+		if errors.Is(err, state_accessors.ErrValidatorTableBehind) {
+			return nil, a.missingValidatorTableCoverage(epoch, *slot)
+		}
 		return nil, err
 	}
 	if priorState == nil {

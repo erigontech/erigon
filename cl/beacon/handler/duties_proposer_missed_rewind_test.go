@@ -35,7 +35,13 @@ import (
 
 type slotHookReader struct {
 	*tests.MockBlockReader
-	hook func(slot uint64)
+	hook          func(slot uint64)
+	stateReadHook func(slot uint64)
+}
+
+func (h *slotHookReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+	h.stateReadHook(slot)
+	return h.MockBlockReader.ReadBlockBySlot(ctx, tx, slot)
 }
 
 func (h *slotHookReader) ReadBeaconBlockBodyBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
@@ -64,9 +70,9 @@ func missedEpochSetup(t *testing.T, progress uint64) (*ApiHandler, kv.RwDB, *sta
 		return nil
 	}))
 	table := loadHistoricalDutiesTable(t, db, true, true)
-	hr := &slotHookReader{MockBlockReader: mockBlocks, hook: func(uint64) {}}
+	hr := &slotHookReader{MockBlockReader: mockBlocks, hook: func(uint64) {}, stateReadHook: func(uint64) {}}
 	h.blockReader = hr
-	h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, mockBlocks, table, preState, nil, h.syncedData)
+	h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, hr, table, preState, nil, h.syncedData)
 	return h, db, table, hr
 }
 
@@ -86,5 +92,17 @@ func TestHistoricalProposerDutiesMissedEpochReplayRewind(t *testing.T) {
 		}
 	}
 	status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/v1/validator/duties/proposer/4", "")
+	require.Equal(t, http.StatusServiceUnavailable, status, body)
+}
+
+func TestHistoricalProposerDutiesMissedEpochRewindDuringStateRead(t *testing.T) {
+	h, _, table, hr := missedEpochSetup(t, 160)
+	rewound := false
+	hr.stateReadHook = func(uint64) {
+		rewound = true
+		table.SetSlot(100)
+	}
+	status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/v1/validator/duties/proposer/4", "")
+	require.True(t, rewound, "state read hook never ran")
 	require.Equal(t, http.StatusServiceUnavailable, status, body)
 }
