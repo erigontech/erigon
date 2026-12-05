@@ -856,17 +856,21 @@ func TestParityTraceGasUsageAcrossRPCPaths(t *testing.T) {
 		require.Positive(t, result.GasUsed.ToInt().Uint64())
 		require.NotNil(t, result.StateGasUsed)
 		require.EqualValues(t, expectedStateGas[i], *result.StateGasUsed)
+		action := blockTraces[i].Action
+		require.Equal(t, new(hexutil.Uint64), action.(*CallTraceAction).StateGas)
 
 		hash := generated.Blocks[0].Transactions()[i].Hash()
 		txnTraces, err := api.Transaction(m.Ctx, hash, nil)
 		require.NoError(t, err)
 		require.Len(t, txnTraces, 1)
 		require.Equal(t, result, txnTraces[0].Result, "transaction %d", i)
+		require.Equal(t, action, txnTraces[0].Action, "transaction %d", i)
 
 		replay, err := api.ReplayTransaction(m.Ctx, hash, []string{TraceTypeTrace}, nil)
 		require.NoError(t, err)
 		require.Len(t, replay.Trace, 1)
 		require.Equal(t, result, replay.Trace[0].Result, "replay transaction %d", i)
+		require.Equal(t, action, replay.Trace[0].Action, "replay transaction %d", i)
 
 		var callConfig *TraceCallConfig
 		if i == 1 {
@@ -883,6 +887,7 @@ func TestParityTraceGasUsageAcrossRPCPaths(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, callTrace.Trace, 1)
 		require.Equal(t, result, callTrace.Trace[0].Result, "call %d", i)
+		require.Equal(t, action, callTrace.Trace[0].Action, "call %d", i)
 	}
 
 	for _, traceTypes := range [][]string{{TraceTypeTrace}, {TraceTypeTrace, TraceTypeStateDiff}} {
@@ -903,8 +908,10 @@ func TestParityTraceGasUsageAcrossRPCPaths(t *testing.T) {
 			for i, trace := range blockTraces {
 				require.Len(t, replays[i].Trace, 1)
 				require.Equal(t, trace.Result, replays[i].Trace[0].Result, "block replay %d", i)
+				require.Equal(t, trace.Action, replays[i].Trace[0].Action, "block replay %d", i)
 				require.Len(t, manyTraces[i].Trace, 1)
 				require.Equal(t, trace.Result, manyTraces[i].Trace[0].Result, "call-many %d", i)
+				require.Equal(t, trace.Action, manyTraces[i].Trace[0].Action, "call-many %d", i)
 			}
 		})
 	}
@@ -2934,9 +2941,11 @@ func TestOeTracerStateGasUsagePresence(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		amsterdam bool
+		call      bool
 		frameErr  error
 	}{
 		{name: "pre-Amsterdam"},
+		{name: "pre-Amsterdam call", call: true},
 		{name: "zero usage", amsterdam: true},
 		{name: "reverted creation", amsterdam: true, frameErr: vm.ErrExecutionReverted},
 		{name: "failed creation", amsterdam: true, frameErr: vm.ErrOutOfGas},
@@ -2947,7 +2956,11 @@ func TestOeTracerStateGasUsagePresence(t *testing.T) {
 			hooks := tracer.Tracer().Hooks
 			hooks.OnTxStart(&tracing.VMContext{Rules: &chain.Rules{IsAmsterdam: tc.amsterdam}},
 				types.NewTransaction(0, accounts.ZeroAddress.Value(), nil, 100_000, nil, nil), accounts.ZeroAddress)
-			hooks.EmitEnter(0, byte(vm.CREATE), accounts.ZeroAddress, accounts.ZeroAddress, false, nil,
+			op := vm.CREATE
+			if tc.call {
+				op = vm.CALL
+			}
+			hooks.EmitEnter(0, byte(op), accounts.ZeroAddress, accounts.ZeroAddress, false, nil,
 				mdgas.MdGas{Execution: 1000, State: 200}, uint256.Int{}, nil)
 			hooks.EmitExit(0, nil, mdgas.MdGasUsage{Execution: 100}, tc.frameErr, tc.frameErr != nil)
 			encoded, err := json.Marshal(result.Trace[0])
@@ -3001,6 +3014,10 @@ func TestOeTracerStateGasAfterCall(t *testing.T) {
 		mdgas.MdGas{Execution: 500_000, State: 2 * params.StateGasPerStorageSet}, uint256.Int{}, false)
 	require.NoError(t, err)
 	require.EqualValues(t, params.StateGasPerStorageSet, remaining.State)
+	require.Len(t, result.Trace, 2)
+	for _, frame := range result.Trace {
+		require.Equal(t, new(hexutil.Uint64(2*params.StateGasPerStorageSet)), frame.Action.(*CallTraceAction).StateGas, "a call passes its whole reservoir")
+	}
 	call := result.VmTrace.Ops[len(result.VmTrace.Ops)-3]
 	require.Equal(t, "CALL", call.Op)
 	require.Equal(t, remaining.State, call.Ex.StateGasRemaining)
