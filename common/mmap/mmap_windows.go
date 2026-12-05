@@ -33,9 +33,9 @@ func OpenScratch(f *os.File, size int) (Scratch, error) {
 	if err != nil {
 		return nil, os.NewSyscallError("CreateFileMapping", err)
 	}
-	// The view keeps the section alive after its handle is closed.
-	defer func() { _ = windows.CloseHandle(section) }()
 	addr, err := windows.MapViewOfFile(section, windows.FILE_MAP_WRITE, 0, 0, uintptr(size))
+	// The view keeps the section alive after its handle is closed.
+	_ = windows.CloseHandle(section)
 	if err != nil {
 		return nil, os.NewSyscallError("MapViewOfFile", err)
 	}

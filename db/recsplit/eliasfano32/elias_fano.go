@@ -142,11 +142,6 @@ func NewEliasFanoOffHeap(count uint64, maxOffset uint64, tmpFilePath string) (_ 
 	if err != nil {
 		return nil, fmt.Errorf("mmap ef tmp file: %w", err)
 	}
-	defer func() {
-		if err != nil {
-			_ = m.Unmap() //nolint
-		}
-	}()
 	ef.data = unsafe.Slice((*uint64)(unsafe.Pointer(&m[0])), totalWords)
 	ef.wordsUpperBits = ef.deriveFields()
 	return &OffHeapBuilder{EliasFano: ef, backingMmap: m, backingFile: f}, nil
