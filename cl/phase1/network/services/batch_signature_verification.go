@@ -147,6 +147,20 @@ func (b *BatchSignatureVerifier) ImmediateVerification(data *AggregateVerificati
 	return err
 }
 
+// immediateVerificationAndStore verifies data now and runs store if the signature is valid. It
+// returns ErrIgnore when store reports that nothing was stored, so the caller does not publish it.
+func (b *BatchSignatureVerifier) immediateVerificationAndStore(data *AggregateVerificationData, store func() bool) error {
+	stored := false
+	data.F = func() { stored = store() }
+	if err := b.ImmediateVerification(data); err != nil {
+		return err
+	}
+	if !stored {
+		return ErrIgnore
+	}
+	return nil
+}
+
 func (b *BatchSignatureVerifier) Start() {
 	if b.peerBanQueue != nil {
 		go b.runPeerBans()
