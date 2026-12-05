@@ -2138,7 +2138,7 @@ func (dt *DomainRoTx) pruneValues(ctx context.Context, rwTx kv.RwTx, txFrom, txT
 		if step > 0 {
 			to = valsKey(nil, nil, step-1)
 		}
-		deleted, err := rwTx.(kv.HasDeleteRange).DeleteRange(dt.d.ValuesTable, valsKey(nil, nil, step), to, pruneValuesBatch)
+		deleted, err := rwTx.DeleteRange(dt.d.ValuesTable, valsKey(nil, nil, step), to, pruneValuesBatch)
 		if err != nil {
 			return err
 		}

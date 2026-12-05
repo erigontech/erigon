@@ -19,6 +19,7 @@ package prune_test
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"testing"
 	"time"
 
@@ -96,6 +97,16 @@ func openPseudoCursor(tb testing.TB, tx kv.RwTx) kv.PseudoDupSortRwCursor {
 	c, ok := raw.(*mdbx2.MdbxCursor)
 	require.True(tb, ok)
 	return &mdbx2.MdbxCursorPseudoDupSort{MdbxCursor: c}
+}
+
+func TestTableScanningPrune_KeysError(t *testing.T) {
+	logEvery := time.NewTicker(time.Hour)
+	defer logEvery.Stop()
+	keysErr := errors.New("keys")
+	pruneKeys := func() (uint64, bool, error) { return 0, false, keysErr }
+	_, err := prune.TableScanningPrune(t.Context(), "test", "test", 0, 10, 1, logEvery, log.New(),
+		pruneKeys, nil, &prune.Stat{}, prune.DefaultStorageMode)
+	require.ErrorIs(t, err, keysErr)
 }
 
 // TestTableScanningPrune_Basic: single pass deletes exactly txNums in [txFrom, txTo).
