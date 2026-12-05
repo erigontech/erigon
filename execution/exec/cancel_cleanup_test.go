@@ -20,16 +20,16 @@ func TestSpeculativeRunPanicClearsWorkerCancellation(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xce"))
 	versions := state.NewVersionMap(nil)
 	versions.WriteBalance(addr, state.Version{TxIndex: 1}, *uint256.NewInt(1), false)
-	ibs := state.NewWithVersionMap(state.NewNoopReader(), versions)
-	defer ibs.Close()
-	ibs.WithTxContext(1, 2)
+	ts := state.NewWithVersionMap(state.NewNoopReader(), versions)
+	defer ts.Close()
+	ts.WithTxContext(1, 2)
 
 	w := NewWorkerContext(t.Context(), false, nil, nil, nil, chain.AllProtocolChanges, nil, nil, datadir.Dirs{}, log.New())
 	defer w.Close()
 
 	var cancelledBeforePanic bool
-	w.SetExecuteOverride(func(_ *TxTask, evm *vm.EVM, ibs *state.TransactionState) *TxResult {
-		_, _ = ibs.GetBalance(addr)
+	w.SetExecuteOverride(func(_ *TxTask, evm *vm.EVM, ts *state.TransactionState) *TxResult {
+		_, _ = ts.GetBalance(addr)
 		cancelledBeforePanic = evm.Cancelled()
 		panic("task panic after reading a dependency")
 	})
@@ -37,9 +37,9 @@ func TestSpeculativeRunPanicClearsWorkerCancellation(t *testing.T) {
 	task := &TxTask{TxIndex: 2, BlockContext: &BlockContext{DeferFinalization: true, BlockState: &state.BlockState{VersionMap: versions}}}
 
 	require.Panics(t, func() {
-		w.runWithDepCancel(task, ibs)
+		w.runWithDepCancel(task, ts)
 	})
-	require.Equal(t, 1, ibs.DepTxIndex())
+	require.Equal(t, 1, ts.DepTxIndex())
 	require.True(t, cancelledBeforePanic, "the dependency read must cancel the run")
 	require.False(t, w.evm.Cancelled(), "a recovered task panic must not leave the worker's EVM cancelled")
 }

@@ -43,10 +43,10 @@ func recentRootTestEnv(t *testing.T) (*vm.EVM, *types.FrameTransaction) {
 	key := common.HexToHash("0x5f027aa1cbe2df279bf6518edd4b44ea5409fd800189ec35224e10ab05e574c3")
 	entry := common.HexToHash("0x0a0d1254c851be5a133b4c9a9e300f5602fc0f43dbe65aa6a66930d4ca0a51b8")
 	data := common.FromHex("b9382d35273c75a50631a3e84d3c75ec9266e2b18c35a627e16cdbf26a18ca8500000000000000010000000000000000000000000000000000000000000000000000000000000002")
-	ibs := evm.TransactionState()
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(address), RecentRootCode, tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetState(accounts.InternAddress(address), accounts.InternKey(key), *new(uint256.Int).SetBytes(entry[:])))
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
+	ts := evm.TransactionState()
+	require.NoError(t, ts.SetCode(accounts.InternAddress(address), RecentRootCode, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetState(accounts.InternAddress(address), accounts.InternKey(key), *new(uint256.Int).SetBytes(entry[:])))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{
 		{Mode: types.FrameVerify, Target: &address, Data: data, Limits: mdgas.MdGas{Execution: 20_000}},
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},

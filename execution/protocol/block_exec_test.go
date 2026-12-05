@@ -51,14 +51,14 @@ func TestSysCallContractSeesBlockCoinbase(t *testing.T) {
 		BaseFee:    uint256.NewInt(7),
 		Coinbase:   coinbase,
 	}
-	ibs := state.New(state.NewNoopReader())
-	require.NoError(t, ibs.CreateAccount(contract, false))
-	require.NoError(t, ibs.SetCode(contract, code, tracing.CodeChangeUnspecified))
+	ts := state.New(state.NewNoopReader())
+	require.NoError(t, ts.CreateAccount(contract, false))
+	require.NoError(t, ts.SetCode(contract, code, tracing.CodeChangeUnspecified))
 
-	_, err := SysCallContract(contract, nil, chainspec.Mainnet.Config, ibs, header, ethash.NewFaker(), false, vm.Config{}, nil)
+	_, err := SysCallContract(contract, nil, chainspec.Mainnet.Config, ts, header, ethash.NewFaker(), false, vm.Config{}, nil)
 	require.NoError(t, err)
 
-	got, err := ibs.GetState(contract, accounts.ZeroKey)
+	got, err := ts.GetState(contract, accounts.ZeroKey)
 	require.NoError(t, err)
 	var want uint256.Int
 	want.SetBytes(coinbase[:])
@@ -81,9 +81,9 @@ func TestGetHashFnWithoutHeaderReader(t *testing.T) {
 func TestSysCallContractBlockHash(t *testing.T) {
 	contract := params.WithdrawalRequestAddress
 	code := []byte{byte(vm.PUSH1), 2, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.STOP)}
-	ibs := state.New(state.NewNoopReader())
-	t.Cleanup(ibs.Close)
-	require.NoError(t, ibs.SetCode(contract, code, tracing.CodeChangeUnspecified))
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
+	require.NoError(t, ts.SetCode(contract, code, tracing.CodeChangeUnspecified))
 	want := common.HexToHash("0x1234")
 	parent := &types.Header{Number: *uint256.NewInt(2), ParentHash: want}
 	header := &types.Header{Number: *uint256.NewInt(3), ParentHash: parent.Hash()}
@@ -92,9 +92,9 @@ func TestSysCallContractBlockHash(t *testing.T) {
 		require.Equal(t, uint64(2), number)
 		return parent, nil
 	})
-	_, err := SysCallContract(contract, nil, chain.TestChainBerlinConfig, ibs, header, ethash.NewFaker(), false, vm.Config{}, getHash)
+	_, err := SysCallContract(contract, nil, chain.TestChainBerlinConfig, ts, header, ethash.NewFaker(), false, vm.Config{}, getHash)
 	require.NoError(t, err)
-	got, err := ibs.GetState(contract, accounts.ZeroKey)
+	got, err := ts.GetState(contract, accounts.ZeroKey)
 	require.NoError(t, err)
 	require.Equal(t, want.U256(), got)
 }

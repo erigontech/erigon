@@ -59,14 +59,14 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 			if err != nil {
 				return err
 			}
-			ibs := state.NewVersionedCall(state.NewHistoryReaderV3(workerTx, txNum)).WithTxContext(blockCtx.BlockNumber, txnIndex)
-			defer ibs.Close()
-			api.shareCodeByHash(ibs)
-			ibs.BlockState().ResumeBlockLogIndexAt(firstLogIndex)
+			ts := state.NewVersionedCall(state.NewHistoryReaderV3(workerTx, txNum)).WithTxContext(blockCtx.BlockNumber, txnIndex)
+			defer ts.Close()
+			api.shareCodeByHash(ts)
+			ts.BlockState().ResumeBlockLogIndexAt(firstLogIndex)
 
 			s := jsonstream.Get(&outs[txnIndex])
 			defer jsonstream.Put(s)
-			usages[txnIndex] = api.writeTxnTrace(ctx, s, block, txnIndex, ibs, blockCtx, rules, signer, config, chainConfig, nil)
+			usages[txnIndex] = api.writeTxnTrace(ctx, s, block, txnIndex, ts, blockCtx, rules, signer, config, chainConfig, nil)
 			if err := s.Flush(); err != nil {
 				return err
 			}

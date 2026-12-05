@@ -19,13 +19,13 @@ import (
 func selfDestructBurnWrites(t *testing.T, addr accounts.Address, balance uint256.Int) *state.WriteSet {
 	t.Helper()
 	vm := state.NewVersionMap(nil)
-	ibs := state.NewWithVersionMap(state.NewNoopReader(), vm)
-	ibs.WithTxContext(100, 0)
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	require.NoError(t, ibs.AddBalance(addr, balance, tracing.BalanceChangeTransfer))
-	_, err := ibs.Selfdestruct(addr, false)
+	ts := state.NewWithVersionMap(state.NewNoopReader(), vm)
+	ts.WithTxContext(100, 0)
+	require.NoError(t, ts.CreateAccount(addr, true))
+	require.NoError(t, ts.AddBalance(addr, balance, tracing.BalanceChangeTransfer))
+	_, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
-	return finalizedWrites(t, ibs, &chain.Rules{})
+	return finalizedWrites(t, ts, &chain.Rules{})
 }
 
 // countViewPath counts the writes a read-only WriteSetView yields for the given
@@ -191,9 +191,9 @@ func testWriteSetInt(ws *state.WriteSet, addr accounts.Address, path state.Accou
 	}
 }
 
-func finalizedWrites(t testing.TB, ibs *state.TransactionState, rules *chain.Rules) *state.WriteSet {
+func finalizedWrites(t testing.TB, ts *state.TransactionState, rules *chain.Rules) *state.WriteSet {
 	t.Helper()
-	writes, err := ibs.FinalizedWrites(rules)
+	writes, err := ts.FinalizedWrites(rules)
 	require.NoError(t, err)
 	return writes
 }

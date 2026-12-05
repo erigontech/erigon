@@ -73,7 +73,7 @@ type rulesEngineWithInitError struct {
 }
 
 func (e rulesEngineWithInitError) Initialize(config *chain.Config, chainReader rules.ChainHeaderReader, header *types.Header,
-	ibs *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
+	ts *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
 ) error {
 	return e.initializeErr
 }
@@ -85,11 +85,11 @@ type rulesEngineWithFinalizeBalance struct {
 	beneficiary accounts.Address
 }
 
-func (e rulesEngineWithFinalizeBalance) Finalize(_ *chain.Config, _ *types.Header, ibs *state.TransactionState,
+func (e rulesEngineWithFinalizeBalance) Finalize(_ *chain.Config, _ *types.Header, ts *state.TransactionState,
 	_ []*types.Header, _ types.Receipts, _ []*types.Withdrawal, _ rules.ChainReader, _ rules.SystemCall,
 	_ bool, _ log.Logger,
 ) (types.FlatRequests, error) {
-	return nil, ibs.AddBalance(e.beneficiary, *uint256.NewInt(1), tracing.BalanceIncreaseWithdrawal)
+	return nil, ts.AddBalance(e.beneficiary, *uint256.NewInt(1), tracing.BalanceIncreaseWithdrawal)
 }
 
 // newParallelResultTestBlock builds a single-task blockExecutor directly,
@@ -152,10 +152,10 @@ func TestParallelInitializeRulesEngineErrorUsesVerdictPath(t *testing.T) {
 		},
 		TxIndex: -1,
 	}
-	ibs := state.New(state.NewNoopReader())
-	t.Cleanup(ibs.Close)
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
 
-	result := task.Execute(&vm.EVM{}, engine, nil, ibs, config, nil, datadir.Dirs{})
+	result := task.Execute(&vm.EVM{}, engine, nil, ts, config, nil, datadir.Dirs{})
 
 	require.False(t, result.Operational)
 	require.ErrorIs(t, result.Err, engineErr)
@@ -200,7 +200,7 @@ func TestParallelFinalizeClassifiesRulesEngineError(t *testing.T) {
 	}
 }
 
-// A state-read failure during engine.Finalize (ibs.StateReadError) is an infrastructure
+// A state-read failure during engine.Finalize (ts.StateReadError) is an infrastructure
 // failure: nextResult returns an operational block result that does NOT carry ErrInvalidBlock.
 func TestParallelFinalizeStateReadErrorUsesOperationalBlockResult(t *testing.T) {
 	db := newResumeTestDB(t)
@@ -238,11 +238,11 @@ func TestParallelStateReadErrorUsesOperationalBlockResult(t *testing.T) {
 
 	be, task := newParallelResultTestBlock(t, pe, config, signSelfSendTx(t, 0, 0, 1, 21_000, config, 0))
 
-	ibs := state.New(failingAccountStateReader{NoopReader: state.NewNoopReader(), err: cause})
-	t.Cleanup(ibs.Close)
+	ts := state.New(failingAccountStateReader{NoopReader: state.NewNoopReader(), err: cause})
+	t.Cleanup(ts.Close)
 	evm := &vm.EVM{}
-	require.NoError(t, task.Reset(evm, ibs, nil))
-	result := task.Execute(evm, pe.cfg.engine, nil, ibs, config, nil, datadir.Dirs{})
+	require.NoError(t, task.Reset(evm, ts, nil))
+	result := task.Execute(evm, pe.cfg.engine, nil, ts, config, nil, datadir.Dirs{})
 	result.TxTask = task
 	require.Zero(t, result.TxIn.Len())
 	require.True(t, result.Operational)
@@ -277,11 +277,11 @@ func TestParallelBlockhashHeaderReadErrorUsesOperationalBlockResult(t *testing.T
 		GetHash:     func(uint64) (common.Hash, error) { return common.Hash{}, cause },
 	}
 
-	ibs := state.New(state.NewNoopReader())
-	t.Cleanup(ibs.Close)
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
 	evm := &vm.EVM{}
-	require.NoError(t, task.Reset(evm, ibs, nil))
-	result := task.Execute(evm, pe.cfg.engine, nil, ibs, config, nil, datadir.Dirs{})
+	require.NoError(t, task.Reset(evm, ts, nil))
+	result := task.Execute(evm, pe.cfg.engine, nil, ts, config, nil, datadir.Dirs{})
 	result.TxTask = task
 	require.True(t, result.Operational)
 	require.ErrorIs(t, result.Err, cause)
@@ -305,11 +305,11 @@ func TestParallelTransitionPanicUsesOperationalBlockResult(t *testing.T) {
 
 	be, task := newParallelResultTestBlock(t, pe, config, signSelfSendTx(t, 0, 0, 1, 21_000, config, 0))
 
-	ibs := state.New(panickingAccountStateReader{NoopReader: state.NewNoopReader(), panicValue: panicValue})
-	t.Cleanup(ibs.Close)
+	ts := state.New(panickingAccountStateReader{NoopReader: state.NewNoopReader(), panicValue: panicValue})
+	t.Cleanup(ts.Close)
 	evm := &vm.EVM{}
-	require.NoError(t, task.Reset(evm, ibs, nil))
-	result := task.Execute(evm, pe.cfg.engine, nil, ibs, config, nil, datadir.Dirs{})
+	require.NoError(t, task.Reset(evm, ts, nil))
+	result := task.Execute(evm, pe.cfg.engine, nil, ts, config, nil, datadir.Dirs{})
 	result.TxTask = task
 	require.True(t, result.Operational)
 
@@ -350,7 +350,7 @@ type rulesEngineWithErrors struct {
 	finalizeErr error
 }
 
-func (e rulesEngineWithErrors) Finalize(config *chain.Config, header *types.Header, ibs *state.TransactionState,
+func (e rulesEngineWithErrors) Finalize(config *chain.Config, header *types.Header, ts *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
 	chainReader rules.ChainReader, syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
