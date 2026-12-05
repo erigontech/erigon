@@ -1339,6 +1339,8 @@ type APIImpl struct {
 	gasOracleLogger             log.Logger
 	headLogs                    atomic.Pointer[headBlockLogs]
 	headLogsFill                singleflight.Group
+	headBlockFull               atomic.Pointer[ethapi.RPCBlock]
+	headBlockHashes             atomic.Pointer[ethapi.RPCBlock]
 }
 
 // NewEthAPI returns APIImpl instance
