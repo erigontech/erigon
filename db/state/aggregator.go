@@ -960,13 +960,16 @@ func (a *Aggregator) WaitForBuildAndMerge(ctx context.Context) chan struct{} {
 	go func() {
 		defer close(res)
 
-		chkEvery := time.NewTicker(3 * time.Second)
+		chkEvery := time.NewTicker(50 * time.Millisecond)
 		defer chkEvery.Stop()
+		logEvery := time.NewTicker(3 * time.Second)
+		defer logEvery.Stop()
 		for a.buildingFiles.Load() || a.mergingFiles.Load() {
 			select {
 			case <-ctx.Done():
 				return
 			case <-chkEvery.C:
+			case <-logEvery.C:
 				a.logger.Trace("[agg] waiting for files",
 					"buildingFiles", a.buildingFiles.Load(),
 					"mergingFiles", a.mergingFiles.Load())
