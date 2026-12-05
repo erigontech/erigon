@@ -63,36 +63,36 @@ debug_setFork transition.
 The target node accepts it iff the bundle reaches one of its
 --snapshot.trust-roots. Because the root's log travels with the grant,
 the root can stay cold and the node needs only its anchor.`,
-	Run: func(cmd *cobra.Command, args []string) {
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		logger := debug.SetupCobra(cmd, "integration")
 
 		rootLog, signer, err := transitionIssuer(cmd.Context())
 		if err != nil {
-			logger.Error("resolve issuing root", "err", err)
-			os.Exit(1)
+			return fmt.Errorf("resolve issuing root: %w", err)
 		}
 		now := time.Now()
 		enc, err := snapshotauth.MintForkTransition(cmd.Context(), rootLog, signer,
 			mintTransitionTargetChain, now.Add(mintTransitionValidity))
 		if err != nil {
-			logger.Error("mint fork transition", "chain", mintTransitionTargetChain, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("mint fork transition chain=%v: %w", mintTransitionTargetChain, err)
 		}
 		b64 := base64.StdEncoding.EncodeToString(enc)
 
 		if mintTransitionOutFile == "" {
 			fmt.Println(b64)
-			return
+			return nil
 		}
 		if err := os.WriteFile(mintTransitionOutFile, []byte(b64+"\n"), 0o600); err != nil {
-			logger.Error("write UCAN file", "path", mintTransitionOutFile, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("write UCAN file path=%v: %w", mintTransitionOutFile, err)
 		}
 		logger.Info("[mint_fork_transition] wrote bundle",
 			"chain", mintTransitionTargetChain,
 			"valid_until", now.Add(mintTransitionValidity).Format(time.RFC3339),
 			"path", mintTransitionOutFile,
 		)
+
+		return nil
 	},
 }
 

@@ -55,12 +55,12 @@ and is gitignored. Custody for release is not settled — see
 docs/plans/20261130-authority-registry.md.
 
 Pubkey-only output goes to stdout; logs to stderr.`,
-	Run: func(cmd *cobra.Command, args []string) {
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		logger := debug.SetupCobra(cmd, "integration")
 		key, created, err := snapshotauth.LoadOrCreateChainGenesisKey(chainGenesisPubkeyDir, chainGenesisPubkeyChain)
 		if err != nil {
-			logger.Error("chain genesis key", "err", err)
-			return
+			return fmt.Errorf("chain genesis key: %w", err)
 		}
 		if created {
 			logger.Info("[chain_genesis_pubkey] minted a fresh key",
@@ -69,9 +69,10 @@ Pubkey-only output goes to stdout; logs to stderr.`,
 		}
 		_, signer, err := snapshotauth.FrozenRoot(crypto.FromECDSA(key))
 		if err != nil {
-			logger.Error("chain genesis key", "err", err)
-			return
+			return fmt.Errorf("chain genesis key: %w", err)
 		}
 		fmt.Println(hex.EncodeToString(signer.PublicKey()))
+
+		return nil
 	},
 }

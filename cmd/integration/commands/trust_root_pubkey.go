@@ -56,39 +56,36 @@ Pubkey-only output goes to stdout; logs to stderr.
 
 With --generate-if-missing, an absent --key file triggers a fresh
 key generation at that path (0600) instead of failing.`,
-	Run: func(cmd *cobra.Command, args []string) {
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		logger := debug.SetupCobra(cmd, "integration")
 		if trustRootPubkeyGenerate {
 			if _, err := os.Stat(trustRootPubkeyKeyFile); os.IsNotExist(err) {
 				k, err := crypto.GenerateKey()
 				if err != nil {
-					logger.Error("generate key", "err", err)
-					os.Exit(1)
+					return fmt.Errorf("generate key: %w", err)
 				}
 				if err := crypto.SaveECDSA(trustRootPubkeyKeyFile, k); err != nil {
-					logger.Error("save key", "path", trustRootPubkeyKeyFile, "err", err)
-					os.Exit(1)
+					return fmt.Errorf("save key path=%v: %w", trustRootPubkeyKeyFile, err)
 				}
 				if err := os.Chmod(trustRootPubkeyKeyFile, 0o600); err != nil {
-					logger.Error("chmod key", "path", trustRootPubkeyKeyFile, "err", err)
-					os.Exit(1)
+					return fmt.Errorf("chmod key path=%v: %w", trustRootPubkeyKeyFile, err)
 				}
 				logger.Info("[trust_root_pubkey] generated fresh key", "path", trustRootPubkeyKeyFile)
 			} else if err != nil {
-				logger.Error("stat key", "path", trustRootPubkeyKeyFile, "err", err)
-				os.Exit(1)
+				return fmt.Errorf("stat key path=%v: %w", trustRootPubkeyKeyFile, err)
 			}
 		}
 		key, err := crypto.LoadECDSA(trustRootPubkeyKeyFile)
 		if err != nil {
-			logger.Error("load key", "path", trustRootPubkeyKeyFile, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("load key path=%v: %w", trustRootPubkeyKeyFile, err)
 		}
 		_, signer, err := snapshotauth.FrozenRoot(crypto.FromECDSA(key))
 		if err != nil {
-			logger.Error("derive root", "path", trustRootPubkeyKeyFile, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("derive root path=%v: %w", trustRootPubkeyKeyFile, err)
 		}
 		fmt.Println(hex.EncodeToString(signer.PublicKey()))
+
+		return nil
 	},
 }

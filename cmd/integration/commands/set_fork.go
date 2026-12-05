@@ -64,38 +64,37 @@ across every registered captor (sentry, storage, caplin, txpool,
 downloader, manifest_exchange). If RestartRequired=true in the
 response, restart erigon with --chain=<chain> to complete the
 transition manually.`,
-	Run: func(cmd *cobra.Command, args []string) {
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		logger := debug.SetupCobra(cmd, "integration")
 		ctx, _ := common.RootContext()
 
 		authorityUCAN, err := loadAuthorityUCAN(setForkAuthorityUCAN, setForkAuthorityFile)
 		if err != nil {
-			logger.Error("resolve authority UCAN", "err", err)
-			os.Exit(1)
+			return fmt.Errorf("resolve authority UCAN: %w", err)
 		}
 
 		client, err := dialWithTimeout(setForkRpcURL, time.Duration(setForkTimeoutSec)*time.Second, logger)
 		if err != nil {
-			logger.Error("dial erigon RPC", "url", setForkRpcURL, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("dial erigon RPC url=%v: %w", setForkRpcURL, err)
 		}
 		defer client.Close()
 
 		var result rpchelper.SetForkResult
 		if err := client.CallContext(ctx, &result, "debug_setFork", setForkTarget, authorityUCAN); err != nil {
-			logger.Error("debug_setFork call failed", "target", setForkTarget, "err", err)
-			os.Exit(1)
+			return fmt.Errorf("debug_setFork call failed target=%v: %w", setForkTarget, err)
 		}
 
 		out, merr := json.MarshalIndent(result, "", "  ")
 		if merr != nil {
-			logger.Error("set_fork: marshal result", "err", merr)
-			return
+			return fmt.Errorf("set_fork: marshal result: %w", merr)
 		}
 		fmt.Println(string(out))
 		if result.RestartRequired {
 			logger.Warn("[set_fork] restart_required=true — restart erigon with --chain=" + result.ToChain + " to complete the transition")
 		}
+
+		return nil
 	},
 }
 

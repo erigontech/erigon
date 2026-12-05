@@ -242,12 +242,12 @@ Example:
   integration commitment verify-files \
     --datadir /erigon/tmp/erigon-hoodi-phase4.I503p --chain hoodi
 `,
-	Run: func(cmd *cobra.Command, args []string) {
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		logger := debug.SetupCobra(cmd, "integration")
 		db, err := openDB(cmd.Context(), dbCfg(dbcfg.ChainDB, chaindata), true, logger)
 		if err != nil {
-			logger.Error("Opening DB", "error", err)
-			return
+			return fmt.Errorf("opening DB: %w", err)
 		}
 		defer db.Close()
 
@@ -255,9 +255,11 @@ Example:
 		ctx := cmd.Context()
 		if err := integrity.CheckCommitmentRootFileData(ctx, db, blockReader, verifyFilesFailFast, logger); err != nil {
 			fmt.Printf("FAIL: %v\n", err)
-			return
+			return nil
 		}
 		fmt.Printf("OK: all commitment files verified\n")
+
+		return nil
 	},
 }
 
@@ -599,22 +601,20 @@ Example:
     --to-tx-num 103125037 --max-step 264 \\
     --expected-root 746d9bfd23f521286b89f4c61906fb501fe75092a7e43dc7a78bc5d0740cacb5
 `,
-	Run: func(cmd *cobra.Command, args []string) {
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		logger := debug.SetupCobra(cmd, "integration")
 		db, err := openDB(cmd.Context(), dbCfg(dbcfg.ChainDB, chaindata), true, logger)
 		if err != nil {
-			logger.Error("Opening DB", "error", err)
-			return
+			return fmt.Errorf("opening DB: %w", err)
 		}
 		defer db.Close()
 
 		if recomputeMaxStep == 0 {
-			logger.Error("--max-step is required")
-			return
+			return errors.New("--max-step is required")
 		}
 		if recomputeToTxNum == 0 && recomputeBlock == 0 {
-			logger.Error("--to-tx-num or --block is required")
-			return
+			return errors.New("--to-tx-num or --block is required")
 		}
 
 		agg := db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
@@ -623,8 +623,7 @@ Example:
 
 		roTx, err := db.BeginTemporalRo(ctx)
 		if err != nil {
-			logger.Error("BeginTemporalRo", "err", err)
-			return
+			return fmt.Errorf("BeginTemporalRo: %w", err)
 		}
 		defer roTx.Rollback()
 
@@ -632,19 +631,16 @@ Example:
 		if recomputeBlock != 0 {
 			lastTxNum, terr := rawdbv3.TxNums.Max(ctx, roTx, recomputeBlock)
 			if terr != nil {
-				logger.Error("TxNums.Max", "block", recomputeBlock, "err", terr)
-				return
+				return fmt.Errorf("TxNums.Max block=%v: %w", recomputeBlock, terr)
 			}
 			recomputeToTxNum = lastTxNum
 			blockReader, _ := blocksIO(db, logger)
 			header, herr := blockReader.HeaderByNumber(ctx, roTx, recomputeBlock)
 			if herr != nil {
-				logger.Error("HeaderByNumber", "block", recomputeBlock, "err", herr)
-				return
+				return fmt.Errorf("HeaderByNumber block=%v: %w", recomputeBlock, herr)
 			}
 			if header == nil {
-				logger.Error("HeaderByNumber returned nil", "block", recomputeBlock)
-				return
+				return fmt.Errorf("HeaderByNumber returned nil block=%v", recomputeBlock)
 			}
 			fmt.Printf("CANONICAL: block=%d toTxNum=%d hash=%x stateRoot=%x\n", recomputeBlock, recomputeToTxNum, header.Hash(), header.Root)
 			if recomputeExpectedRoot == "" {
@@ -656,15 +652,13 @@ Example:
 		if recomputeExpectedRoot != "" {
 			expected, err = hex.DecodeString(strings.TrimPrefix(recomputeExpectedRoot, "0x"))
 			if err != nil {
-				logger.Error("decoding expected-root", "err", err)
-				return
+				return fmt.Errorf("decoding expected-root: %w", err)
 			}
 		}
 
 		tmpDir, err := os.MkdirTemp("", "recompute-at-")
 		if err != nil {
-			logger.Error("mktemp", "err", err)
-			return
+			return fmt.Errorf("mktemp: %w", err)
 		}
 		defer func() { _ = dir.RemoveAll(tmpDir) }()
 
@@ -672,7 +666,7 @@ Example:
 		root, encodedTrieState, baselineTxNum, branches, err := commitmentdb.RecomputeAtTxNumWithoutSD(ctx, roTx, tmpDir, recomputeToTxNum, kv.Step(recomputeMaxStep), stepSize)
 		if err != nil {
 			fmt.Printf("ERROR: %v\n", err)
-			return
+			return nil
 		}
 		branchCount := 0
 		if branches != nil {
@@ -696,6 +690,8 @@ Example:
 				fmt.Printf("EXPECTED MISMATCH: expected=%x got=%x\n", expected, root)
 			}
 		}
+
+		return nil
 	},
 }
 
