@@ -2117,7 +2117,7 @@ func (result *execResult) calcFees(
 	// below must materialize the revived-codeless account rather than propagate it.
 	coinbaseNetDestructed := burnCoinbaseTip && !coinbaseCreatedContract
 	if !burnCoinbaseTip {
-		newCoinbaseBalance.Add(&newCoinbaseBalance, &coinbaseFee)
+		newCoinbaseBalance = state.ResolveRelativeBalance(newCoinbaseBalance, coinbaseFee, true)
 	}
 	// Before EIP-8246, a SELFDESTRUCT of a contract burnt recipient burns the fee
 	// credited to it, like a destroyed coinbase tip. Mirrors burnCoinbaseTip.
@@ -2125,7 +2125,7 @@ func (result *execResult) calcFees(
 	burntNetDestructed := burnBurntFee && !burntCreatedContract
 	oldBurntBalance := newBurntBalance
 	if hasBurnt && chainRules.IsLondon && !burnBurntFee {
-		newBurntBalance.Add(&newBurntBalance, &result.ExecutionResult.FeeBurnt)
+		newBurntBalance = state.ResolveRelativeBalance(newBurntBalance, result.ExecutionResult.FeeBurnt, true)
 	}
 
 	// cbOverride: a sender==coinbase tx's worker wrote the coinbase balance directly
