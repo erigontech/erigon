@@ -727,8 +727,8 @@ func TestProvider_FinalizeUnwind_SplitEmitAlignedPlusStub(t *testing.T) {
 
 // TestProvider_FinalizeUnwind_RegistersRegenUnderKindSubdir pins the inventory
 // name a regen output is registered under: the kind-prefixed form every other
-// registration path uses. A bare basename adds a second entry for the same
-// file, which downstream passes then have to reconcile by basename.
+// registration path uses. The bare basename resolves to the same entry, and
+// only the prefix says which subdir holds the bytes.
 func TestProvider_FinalizeUnwind_RegistersRegenUnderKindSubdir(t *testing.T) {
 	t.Parallel()
 	tmpDir := t.TempDir()
@@ -746,10 +746,10 @@ func TestProvider_FinalizeUnwind_RegistersRegenUnderKindSubdir(t *testing.T) {
 
 	require.NoError(t, p.FinalizeUnwind())
 
-	_, bare := inv.LifecycleState(base)
-	require.False(t, bare, "the bare basename must not be registered")
-	_, prefixed := inv.LifecycleState("domain/" + base)
-	require.True(t, prefixed, "the regen output must be registered under its kind subdir")
+	require.Len(t, inv.AllDomainFiles(snapshot.DomainAccounts), 1)
+	e, ok := inv.GetByName(base)
+	require.True(t, ok, "the regen output must be registered")
+	require.Equal(t, "domain/"+base, e.Name, "the regen output must be registered under its kind subdir")
 }
 
 // TestProvider_FinalizeUnwind_SplitStubLeavesNoOrphanSidecar pins the

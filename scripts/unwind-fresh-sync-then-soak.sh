@@ -24,7 +24,11 @@
 
 set -u
 
+# shellcheck source=scripts/lib/sync-liveness.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/sync-liveness.sh"
+
 DATADIR="${DATADIR:-/erigon/tmp/erigon-hoodi-soak.bkzAnZ}"
+REBUILD_STAGNATION_POLL_LIMIT="${REBUILD_STAGNATION_POLL_LIMIT:-24}"
 RPC="${RPC:-http://127.0.0.1:19545}"
 LOG="${LOG:-/tmp/erigon-hoodi.log}"
 LAUNCH_CMD="${LAUNCH_CMD:-scripts/erigon-launch-hoodi-soak.sh}"
@@ -150,23 +154,26 @@ force_perstep_commitment_rebuild() {
         sleep 30
         local now_hex now
         now_hex=$(eth_block_number)
-        [[ "$now_hex" == "null" || -z "$now_hex" ]] && continue
+        if [[ "$now_hex" == "null" || -z "$now_hex" ]]; then
+            if ! liveness_node_alive "$ELPID"; then
+                echo "  rebuild: erigon (pid $ELPID) exited — see $LOG"
+                return 1
+            fi
+            continue
+        fi
         now=$(hex_to_dec "$now_hex")
         # The CL refetches the unwound gap before the EL can execute any
         # of it, so head sits still while real work happens. Credit that
         # or the guard fires on a healthy recovery.
-        dl_now=0
-        if [[ -n "$LOG" && -r "$LOG" ]]; then
-            dl_now=$(grep -oE 'Downloading Execution History +progress=[0-9]+/' "$LOG" 2>/dev/null \
-                | tail -1 | grep -oE '[0-9]+' | head -1 || echo 0)
-            dl_now=${dl_now:-0}
-        fi
-        if [[ $now -gt $last_head || $dl_now -gt $last_dl ]]; then
+        dl_now=$(liveness_work_count "$DATADIR/snapshots")
+        if [[ $now -gt $last_head || $dl_now -ne $last_dl ]]; then
             stagnation=0
         else
             stagnation=$((stagnation + 1))
-            if [[ $stagnation -ge 10 ]]; then
-                echo "  rebuild: no head or download progress for 5m (head=$now dl=$dl_now)"
+            # Same bound as Phase 3: stay above Caplin's 5-minute
+            # stale-progress handover so its own recovery goes first.
+            if [[ $stagnation -ge $REBUILD_STAGNATION_POLL_LIMIT ]]; then
+                echo "  rebuild: no head or download progress for $((REBUILD_STAGNATION_POLL_LIMIT * 30))s (head=$now dl=$dl_now)"
                 return 1
             fi
         fi
@@ -305,35 +312,44 @@ echo "  launched pid=$ELPID"
 # wedged because Caplin's BlockCollector cache started ABOVE the
 # post-unwind head and the gap blocks weren't in snapshots. See
 # memory pin 2026-06-14-gate1-soak-architectural-fixes (bug 6).
-stage "Phase 3: wait for live tip (chain-cadence gate: delta in [1,5] for 2 consecutive polls, past_floor>0; stagnation stall=${SYNC_STAGNATION_POLL_LIMIT:-10} polls)"
-prev_head=0
+# Liveness: head or the snapshot file count must advance between polls.
+# Stagnation = no advancement for SYNC_STAGNATION_POLL_LIMIT consecutive
+# polls. The fail signal is stagnation, NOT a wall-clock timeout —
+# slow-but-progressing sync (e.g. 1k blk/min catching up from snapshot
+# tip to live) should be tolerated, not false-failed.
+# SYNC_HARD_DEADLINE_SEC is the backstop for a wedge the stagnation gate
+# somehow misses. See scripts/lib/sync-liveness.sh.
+#
+# The limit must stay above Caplin's own stale-progress recovery, which
+# abandons ForwardSync for ChainTipSync after 5 minutes of a frozen slot
+# on a pre-Gloas chain (forward_sync.go). At 10 polls the two were equal
+# and the harness won by 14 seconds, reporting a wedge the node was
+# about to clear by design. A stall only counts as a failure once the
+# node's own recovery has had its turn and still not moved.
+SYNC_STAGNATION_POLL_LIMIT="${SYNC_STAGNATION_POLL_LIMIT:-24}"
+SYNC_HARD_DEADLINE_SEC="${SYNC_HARD_DEADLINE_SEC:-14400}"
+stage "Phase 3: wait for live tip (chain-cadence gate: delta in [1,5] for 2 consecutive polls, past_floor>0; stagnation stall=${SYNC_STAGNATION_POLL_LIMIT} polls)"
 bootstrap_floor=0
 stable_count=0
-# Liveness: head must advance between polls. Stagnation = no
-# advancement for SYNC_STAGNATION_POLL_LIMIT consecutive polls (default
-# 10 * 30s = 5 min of zero progress). The fail signal is stagnation,
-# NOT a wall-clock timeout — slow-but-progressing sync (e.g. 1k blk/min
-# catching up from snapshot tip to live) should be tolerated, not
-# false-failed. The SYNC_TIMEOUT_SEC env var is retained as a hard
-# upper bound (default 4h) for a genuinely-wedged process that the
-# stagnation gate somehow misses.
-SYNC_STAGNATION_POLL_LIMIT="${SYNC_STAGNATION_POLL_LIMIT:-10}"
-SYNC_HARD_DEADLINE_SEC="${SYNC_HARD_DEADLINE_SEC:-14400}"
 sync_end=$(( $(date +%s) + SYNC_HARD_DEADLINE_SEC ))
-stagnation_polls=0
-prev_head_for_progress=0
-prev_dl_progress=0
+liveness_reset
 while [[ $(date +%s) -lt $sync_end ]]; do
     h_hex=$(eth_block_number)
     if [[ "$h_hex" == "null" || -z "$h_hex" ]]; then
+        # An unreachable node prints nothing on this path, so a crash
+        # would read as a slow poll until the hard deadline.
+        if ! liveness_node_alive "$ELPID"; then
+            echo "FAIL: erigon (pid $ELPID) exited during sync — see $LOG"
+            exit 1
+        fi
         sleep 5
         continue
     fi
     head=$(hex_to_dec "$h_hex")
-    if [[ $prev_head -eq 0 ]]; then
+    dl_progress_now=$(liveness_work_count "$DATADIR/snapshots")
+    if [[ $LIVENESS_HAVE_BASELINE -eq 0 ]]; then
+        liveness_tick "$head" "$dl_progress_now"
         echo "  $(date -u +%H:%M:%S) initial head=$head"
-        prev_head=$head
-        prev_head_for_progress=$head
         if [[ $head -gt 0 ]]; then
             bootstrap_floor=$head
             echo "  bootstrap_floor=$bootstrap_floor (snapshot tip; not yet live tip)"
@@ -341,31 +357,14 @@ while [[ $(date +%s) -lt $sync_end ]]; do
         sleep 30
         continue
     fi
-    delta=$((head - prev_head))
+    delta=$((head - LIVENESS_PREV_HEAD))
+    liveness_tick "$head" "$dl_progress_now"
     if [[ $bootstrap_floor -eq 0 && $head -gt 0 ]]; then
         bootstrap_floor=$head
         echo "  bootstrap_floor=$bootstrap_floor (snapshot tip; not yet live tip)"
     fi
     past_floor=$((head - bootstrap_floor))
-    # Liveness: head OR Caplin DownloadHistoricalBlocks must show
-    # progress. During fresh sync, Caplin can run for several minutes
-    # filling the block buffer before EL head advances; gating only on
-    # head would false-fail during that window. The DownloadHistory
-    # progress line "progress=N/M" advances monotonically inside that
-    # window and is the right complementary signal.
-    dl_progress_now=0
-    if [[ -n "$LOG" && -r "$LOG" ]]; then
-        dl_progress_now=$(grep -oE 'Downloading Execution History +progress=[0-9]+/' "$LOG" 2>/dev/null \
-            | tail -1 | grep -oE '[0-9]+/' | tr -d '/' || echo 0)
-        dl_progress_now=${dl_progress_now:-0}
-    fi
-    if [[ $head -gt $prev_head_for_progress || $dl_progress_now -gt $prev_dl_progress ]]; then
-        stagnation_polls=0
-    else
-        stagnation_polls=$((stagnation_polls + 1))
-    fi
-    prev_dl_progress=$dl_progress_now
-    echo "  $(date -u +%H:%M:%S) head=$head delta=$delta past_floor=$past_floor stagnation=${stagnation_polls}/${SYNC_STAGNATION_POLL_LIMIT}"
+    echo "  $(date -u +%H:%M:%S) head=$head delta=$delta past_floor=$past_floor stagnation=${LIVENESS_STAGNANT}/${SYNC_STAGNATION_POLL_LIMIT}"
     # Live tip = block advancing at chain cadence (delta in [1,5]) for
     # two consecutive polls. Historic gate was `past_floor >=
     # LIVE_TIP_FORWARD` (default 10k) which is unreachable when the
@@ -381,17 +380,15 @@ while [[ $(date +%s) -lt $sync_end ]]; do
     else
         stable_count=0
     fi
-    if [[ $stagnation_polls -ge $SYNC_STAGNATION_POLL_LIMIT ]]; then
-        echo "FAIL: sync stagnated — head has not advanced for $((SYNC_STAGNATION_POLL_LIMIT * 30))s (last head=$head); process likely wedged"
+    if [[ $LIVENESS_STAGNANT -ge $SYNC_STAGNATION_POLL_LIMIT ]]; then
+        echo "FAIL: sync stagnated — nothing has advanced for $((SYNC_STAGNATION_POLL_LIMIT * 30))s (last head=$head); process likely wedged"
         exit 1
     fi
-    prev_head=$head
-    prev_head_for_progress=$head
     sleep 30
 done
 
 if [[ $(date +%s) -ge $sync_end ]]; then
-    echo "FAIL: sync did not reach live tip within hard deadline ${SYNC_HARD_DEADLINE_SEC}s (system was making progress but extremely slow)"
+    echo "FAIL: sync did not reach live tip within hard deadline ${SYNC_HARD_DEADLINE_SEC}s (last head=$head, stagnation=${LIVENESS_STAGNANT}/${SYNC_STAGNATION_POLL_LIMIT})"
     exit 1
 fi
 

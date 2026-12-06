@@ -1,0 +1,510 @@
+# Snapshot distribution and manifest — content roots and a data-availability layer
+
+**Status:** design. Part A is the spec; Part B is the delivery plan.
+
+**Prerequisite (upstream):** Erigon creates and serves BitTorrent v2 **hybrid** torrents
+(BEP 52 + v1). The v1 half is dropped in a later release. This branch keeps soaking on v1
+until that transition is merged in.
+
+**Release target:** the first release of this model, Erigon 3.11 or 3.12. Nothing of it has
+been released yet, so release 1 defines the format; there is no installed base to migrate.
+
+**Docs and code:** the model was built iteratively and the older docs disagree with the code in
+places. Where they disagree, §2 (read from the code) is the reference, not the older docs.
+
+**Supersedes:**
+- [Proposal 2](20260613-proposal-2-content-addressed-names.md) — the identity scheme and its
+  BEP 52 / MICE / HTTP claims (see §10 Errata).
+- [Proposal 3](20260613-proposal-3-chain-definition-transports-split.md) — the file entry.
+  The idea that locators are advisory stays; a separate transports artefact is not required.
+- [chain.toml + UCAN flow](20260520-chaintoml-ucan-flow-spec.md) — only the per-file identity
+  (`hash` as the identity). Serialization, `<genID>`, the two UCANs and the validity rule stay
+  normative.
+
+**Builds on:** [PQ signature strategy](20261203-post-quantum-signature-strategy.md) (a CID names,
+an infohash locates), [set lifecycle](20261112-snapshot-set-lifecycle-spec.md) (the set is the
+unit), [authority registry](20261130-authority-registry.md),
+[Otto build strategy](20261128-otto-build-strategy.md) (virtual datadir), and the qmtree docs
+(`execution/commitment/qmtree/docs/` on the `qmtree` branch).
+
+---
+
+# Part A — Spec
+
+## 1. What changes
+
+Two things, in this order:
+
+1. **A file is identified by its content root, not by an infohash.** With v2 every file has a
+   SHA-256 Merkle root (`pieces root`) that depends only on its bytes. The manifest names files
+   by `(name, size, root)`. Infohashes become locators: they say where to fetch, never what
+   is correct.
+2. **The swarm becomes a data-availability (DA) layer sourced from Erigon nodes.** Nodes that
+   run the chain produce the data and an erasure-coded encoding of it. Proofs travel with the
+   data, so holders that do not run the chain can carry, serve, sample and repair it, and
+   anyone who receives it can trust what they get.
+
+## 2. Where we are
+
+- File identity is `FileEntry.TorrentHash [20]byte`, the v1 infohash
+  (`node/components/storage/snapshot/inventory.go`). Wire entries (`DomainFileEntry`,
+  `BlockFileEntry`, `CaplinFileEntry` in `db/downloader/chaintoml_v2.go`) carry `Hash` as hex v1
+  infohash. No entry carries a size or a content hash.
+- The manifest is signed as a whole: the content UCAN covers `sha256(manifest .toml)`
+  (`node/components/snapshotauth/attestation.go`). Files are bound only through the infohashes
+  inside it.
+- The quorum keys on `(name, hex v1 infohash)` (`db/snapshotsync/canonical_view.go`), seeded
+  from `preverified.toml` (`snapcfg.EnsurePinnedGenesis`). The download gate asks the same
+  question (`flow/orchestrator.go`, `isCanonicalForDownloadLocked`).
+- All torrents are v1 with 2 MiB pieces (`downloadercfg.DefaultPieceSize`, built in
+  `db/downloader/util.go`). Manifest torrents reject v2 (`chaintoml_consumer.go`).
+  `db/integrity/torrent_verify.go` checks SHA-1 pieces only.
+- anacrolix v1.63.0 validates v2 metadata (`metainfo.ValidatePieceLayers`, `merkle` package)
+  and decodes BEP 52 hash messages, but has **no v2 torrent builder**: `BuildFromFilePath` is
+  v1-only. The upstream prerequisite includes writing one.
+- Sidecar documents already follow "CID names, infohash locates" (`cidstore.Ref`,
+  `manifest_exchange/sidecar_cid.go`). Data files will follow the same pattern.
+- Chain anchors: `ProofRootVerifier` has only a no-op stub (`storage/provider.go`), and
+  `manifest_exchange/convert.go` does not copy `ProofRoot/AtBlock/AtTxNum` into peer entries,
+  so the hook never fires on the peer path. `ApplyV2AnchorsToInventory` is reached only through
+  `ApplyV2Manifest`, which has no production caller.
+
+**Sequencing fact.** Whatever identity release 1 ships becomes the installed base. Shipping it
+keyed on v1 infohashes and moving to roots later is a migration of every manifest and every
+vote; shipping it keyed on roots costs nothing extra. The root itself can be computed and
+recorded on v1 already (Part B, N2), so only the switch of the quorum key waits for v2. (A hybrid info dict also changes every v1
+infohash, so v1-keyed votes would not survive the upstream transition either.)
+
+## 3. Roles
+
+| Role | Runs the chain | Holds | Trusted for |
+|---|---|---|---|
+| Producer | yes | full files | content and encoding — the only point where trust enters |
+| Voter (quorum) | yes | full files | nothing beyond what it can recompute; proposes, does not decide belief |
+| Full consumer | yes | full files | — |
+| Sparse consumer (Otto, virtual node) | partly or not | the ranges it reads | — |
+| Carrier | no | any subset of data or parity pieces | — |
+
+Everything below the producer is verifiable. The quorum is a discovery and ratification
+mechanism; it is not promoted to consensus.
+
+## 4. Content identity
+
+The root of a file is its BEP 52 `pieces root`, exactly:
+
+- SHA-256 over 16 KiB blocks. The last block is hashed at its real length (not zero-filled).
+- The leaf layer is padded to a power of two with **zero hashes** (32 zero bytes), not with
+  duplicated leaves and not with hashes of zero blocks.
+- Interior node = `SHA-256(left ‖ right)`, no domain-separation byte.
+
+`merkle.NewHash` / `merkle.RootWithPadHash` in anacrolix compute this. The root depends only on
+the bytes: no name, no piece length.
+
+**Encoding in the manifest.** Field `root`, 64 hex characters. The manifest format version fixes
+the construction. A second construction, if one is ever added, gets its own field, not a tag
+inside this one. This avoids the confusion with SRI `sha256-` values, which are flat digests.
+
+**Hash split.** State commitment stays Keccak-256. The distribution root is SHA-256. They are
+different objects (see `docs/domain-epoch-unwind.md`).
+
+## 5. Torrent projection and locators
+
+**Pinned conventions**, so that independent producers of the same file produce one swarm, not
+several:
+
+- one single-file torrent per data file (no BEP 47 pad files are needed);
+- `name` = the file name, no extra info keys;
+- `piece length` = **8 MiB** for snapshot files (expected; today's constant is 2 MiB). Other
+  object classes may use other powers of two ≥ 16 KiB (§8.5), so the piece length is recorded in
+  the entry, not assumed;
+- hybrid era: `meta version = 2`, `file tree`, plus the v1 `length` and `pieces`.
+
+**Hybrid era.** The info dict contains the v1 `pieces` (SHA-1 per piece), which cannot be
+computed from the manifest. So the infohash is carried as a **locator** (v1 20 B, and the v2
+32 B infohash where available). Acceptance rule for a consumer:
+
+> fetch the info dict by locator; accept the torrent only if its `file tree` entry for the file
+> has `length == size` and `pieces root == root`.
+
+A wrong or stale locator costs a retry, never a wrong file. The SHA-1 half is inside the info
+dict but outside what is voted on.
+
+**v2-only era.** The info dict is `{name, piece length, meta version, file tree}`, which is fully
+derivable from `(name, size, root)` under the pinned conventions. The v2 infohash can be computed
+by anyone; the locator becomes optional.
+
+**Where locators live.** They may stay in the manifest entry next to the identity. What matters
+is that the quorum key, the download gate and the acceptance rule ignore them. A separate
+transports artefact (Proposal 3) is allowed but not needed.
+
+## 6. Manifest entry format
+
+Every file entry (domain, block, caplin, accessor) carries:
+
+| Field | Meaning | Voted on |
+|---|---|---|
+| `name` | file name (rules: `20261201-snapshot-name-rules.md`) | yes |
+| `size` | length in bytes | yes |
+| `piece_length` | torrent piece length (power of two ≥ 16 KiB) | yes |
+| `root` | §4 content root | yes |
+| `hash`, `hash_v2` | locators (§5) | no |
+| `proof_root`, `at_block`, `at_tx_num`, … | chain anchor (§7) | yes |
+| `da` | DA block (§8), optional | yes |
+
+The quorum key becomes `(name, root)`. A set is accepted only when every member is canonical,
+as the set lifecycle spec already requires. The serialization rules of the UCAN flow spec
+(sorted keys, total order of slices, one encoder) apply unchanged.
+
+## 7. Chain anchors — is it the right data?
+
+A root proves the bytes are the ones named. It does not prove they are the right chain data.
+Anchors do, checked against the verifier's own header chain:
+
+| File | Anchor | Granularity a sparse reader gets |
+|---|---|---|
+| `.seg` (headers, bodies, txs) | header hash and tx / withdrawals roots per block | per block |
+| domain `.kv` at a step boundary | `StateRoot` of the closing block, via commitment | per key, with a commitment proof |
+| history `.v` | qmtree root → leaf at txNum → `stateChangeHash` | per (key, txNum) |
+| inverted index `.ef` | needs absence proofs ("no write in (T′, T)") | open |
+| accessors (`.kvi`, `.bt`, `.idx`, …) | derived; rebuilt locally or covered by the set entry | — |
+
+On mainnet the qmtree root is not in the header. It is still an improvement: every leaf commits
+to the transaction's pre-state, writes and transition, so one honest node can **prove** a bad
+root wrong by re-executing one transaction. A root asserted by the quorum becomes fraud-provable
+instead of believed.
+
+All anchors are checked behind `ProofRootVerifier`.
+
+## 8. Data-availability layer
+
+### 8.1 Encoding
+
+- **Systematic Reed–Solomon over pieces.** A piece (8 MiB) is a shard; a 4 GiB file has 512 of them. The data file is the
+  systematic part and stays byte-identical on disk.
+- **Striped.** Pieces are grouped into stripes of `k` data pieces with `m` parity pieces each.
+  Serving or rebuilding one parity block reads `k` blocks, not the whole file. With
+  `k + m ≤ 256`, GF(2^8) is enough (the default `klauspost/reedsolomon` field). One RS code over
+  all pieces of a 4 GiB file would need GF(2^16), and serving one parity block would read 8 MiB.
+- **Parity is its own file and its own torrent**: `<name>.parity`, single-file, same pinned
+  conventions, its own root. Adding parity does not change the data file's torrent, infohash or
+  swarm, and a consumer that only wants data never touches it.
+- The DA block in the entry: `parity_root`, `parity_size`, `k`, `m`, field, and a reference to
+  the encoding proof (§8.4) as CID + locator.
+
+### 8.2 Holding and serving
+
+Producers hold the data file and either store parity or compute it on request. Carriers hold any
+subset of data and parity pieces. Which subset a carrier holds (deterministic from its identity,
+or random) is open.
+
+### 8.3 Sampling and repair
+
+A stripe is recoverable while any `k` of its `k + m` pieces exist. Sampling therefore runs
+**per stripe**: a uniform sample over the whole file can miss one unrecoverable stripe. With
+`m = k`, an unrecoverable stripe misses at least half its pieces, so `s` samples on that stripe
+detect it with probability `1 − 2^-s`.
+
+**Sampling is at the chunk level.** A sample is one 16 KiB chunk (a v2 leaf block) of a randomly
+chosen piece, verified against the data or parity root, never a whole piece. Its proof is
+the chunk's path inside the piece (9 hashes for an 8 MiB piece = 2^9 chunks) plus the piece's path to the
+root (from the piece layer), about 1 KiB in all for a 4 GiB file. Both come from BEP 52 hash
+requests or the piece layer, so chunk-level sampling needs v2 torrents. The choice of samples
+stays local to the sampler.
+
+Repair: fetch any `k` pieces of a stripe, decode, re-encode the missing pieces, check them
+against the roots, seed them.
+
+Sampling shows presence **now**. A carrier can still withhold later; repeated sampling plus
+redundancy is the answer, not proofs.
+
+### 8.4 The encoding proof
+
+Without it, sampling is only meaningful if the parity root is trusted. The proof removes that:
+
+- **What it proves:** for every stripe, the pieces under `root` and `parity_root` form an RS
+  codeword. So any `k` pieces of a stripe decode to the same data — the data the producing nodes
+  encoded — and pieces rebuilt by a carrier match the roots.
+- **What it does not prove:** that the data is correct. That is §7.
+- **Form:** a STARK (hash-based, post-quantum). Prover cost and proof size for GiB-scale files
+  committed under SHA-256 are unknown; FRI applied directly to the committed codeword avoids
+  proving SHA-256 inside the circuit but opens 16 KiB leaves per query. A feasibility gate comes
+  before any implementation (Part B, N6).
+- **Interim:** until the proof exists, `parity_root` rests on the same trust as the rest of the
+  entry: voters hold the full file, recompute parity and vote on it.
+
+### 8.5 Beyond snapshots
+
+The layer is written for snapshot files but must extend to other data, first cocoon's auxiliary
+data, which will likely use different piece sizes. What makes that cheap:
+
+- **The root does not depend on the piece size.** It is a tree over 16 KiB chunks (§4), so an
+  object keeps its identity whatever piece length it is distributed with.
+- **The chunk is fixed, the piece is not.** Sampling and its proofs work on 16 KiB chunks for any
+  object; only the proof length changes (`log2(piece_length / 16 KiB)` hashes inside the piece).
+- **Coding parameters are per object.** A shard is one piece of that object, and `piece_length`,
+  `k`, `m` and the field are recorded in its entry and `da` block, never assumed from the class.
+  The `.parity` file uses its data's piece length.
+
+So nothing in §4–§8 may assume 8 MiB or snapshot names; snapshot-specific parts are the piece
+length chosen for them and the chain anchors (§7). What stays open for other data:
+
+- the anchor that says it is the *right* data (cocoon defines it; §7 covers only snapshots);
+- objects smaller than one stripe (`k` pieces), and objects smaller than one chunk, where
+  erasure coding gives little: replication, or packing several objects, which conflicts with
+  one torrent per object.
+
+### 8.6 Cocoon components that assume BitTorrent
+
+Read from the cocoon repo (`dark-pools-spec`). Only the content store
+(`pocs/services/internal/content`) is code; torrent-ccip, webf, identity, tokens, auth,
+proof-pipeline and sparse-snapshots are designs that distribute through Erigon's downloader.
+
+What they assume, and what has to change for them to use this layer:
+
+| Assumption today | Under this spec |
+|---|---|
+| The v1 infohash is the **identity**: content-store disk key, on-chain registry value (`bytes20`), `torrent:<ih>` claim URIs, access control keyed by `keccak(infohash)`, UCAN `pol` on the infohash | Identity is `(root, size)`; the infohash is a locator. Registries, URIs and policies name the root (`bytes32`). |
+| v1 torrents only, own bencode code, 16 KiB pieces | v2 (hybrid while v1 lasts); any power-of-two piece length ≥ 16 KiB is fine (§8.5). |
+| A name is re-pointed to new content (registry `publish`, `registry.toml`, `webf-manifest.toml`) | Fine: a name is a mutable pointer in a registry; each version is an immutable object with its own root. DA applies to the objects, not to names. |
+| Fetch by infohash with no check of the bytes (`GetByInfohash`; the inscription validator trusts the signer) | The acceptance rule of §5: bytes are checked against the root after every fetch. |
+| Three unrelated hashes: keccak `dataHash` on chain, SHA-1 infohash, SHA-256 content CID | One distribution root (SHA-256, checkable on chain via the `0x02` precompile). For payloads ≤ 16 KiB the BEP 52 root **equals** the existing content CID's SHA-256 digest; above that they differ, so the CID form must name the tree, not a flat digest. |
+
+**Encrypted objects.** Carriers need no keys: parity, sampling and repair all work on ciphertext,
+and the root covers ciphertext. Two consequences:
+
+- Encryption is not reproducible (random IV, per-recipient wrapped keys), so voters cannot
+  recompute such an object. Its root rests on the publisher's signature, and the encoding proof
+  (§8.4) is the only part of the DA guarantee a third party can verify. For encrypted data the
+  proof matters more than for snapshots.
+- Today adding a recipient re-publishes the envelope and changes its identity. Splitting the
+  object into a ciphertext body (stable root, large, erasure-coded) and a small key-wrap and
+  delegation document (changes with the recipient set) keeps the large object stable. This is a
+  cocoon design decision; noted here because the DA layer favours it.
+
+**Small objects.** Envelopes, UCANs and manifests are mostly below 16 KiB, often below one stripe.
+Erasure coding gives them little; replication does. An empty object has no BEP 52 `pieces root`,
+so it needs a defined root (or is not distributed). Packing small objects conflicts with one
+torrent per document (PQ signature strategy); left open (question 8).
+
+**Anchors.** Cocoon objects have no chain anchor beyond a signer attestation (§7 covers only
+snapshots). Each component has to define what makes its data the *right* data.
+
+## 9. Verification per role
+
+| Role | Checks | Against | Proof |
+|---|---|---|---|
+| Full consumer | each piece; whole file | `root` | piece layers |
+| Full consumer | content | own headers / state roots | §7 anchors |
+| Sparse consumer | each piece it reads | `root` | piece layer, or a BEP 52 hash request |
+| Sparse consumer | content it reads | own headers, qmtree root | §7, per block / key / tx |
+| Sparse consumer | rest is recoverable | `root`, `parity_root` | per-stripe sampling + encoding proof |
+| Carrier | pieces it holds or rebuilds | `root`, `parity_root` | piece layers + encoding proof |
+| Voter | everything above, recomputed | the full file | — |
+
+## 10. Errata for superseded documents
+
+- **BEP 52 padding** pads the leaf layer with zero hashes. It does not duplicate the last leaf
+  (Proposal 2, "Merkle structure").
+- **v2 pieces are not 16 KiB.** 16 KiB is the block (leaf). A piece is a power of two ≥ 16 KiB
+  and is the unit of a piece layer (Proposal 2).
+- **MICE is not the same tree.** `mi-sha256` (draft-thomson-http-mice-03, expired February 2019)
+  is a linear chain: `proof(rᵢ) = SHA-256(rᵢ ‖ proof(rᵢ₊₁) ‖ 0x01)`, last record
+  `SHA-256(r ‖ 0x00)`, record size in the first 8 octets of the body. Its root cannot be derived
+  from a BEP 52 root, and a record in the middle cannot be verified without the records before it
+  (Proposal 2; `docs/domain-epoch-unwind.md`).
+- **`Repr-Digest: sha-256=`** (RFC 9530) is a flat digest of the representation, not a Merkle
+  root (Proposal 2).
+- **A hybrid infohash cannot be derived from the content root**, because it covers the SHA-1
+  `pieces`. Only a v2-only infohash can be (§5).
+
+HTTP transports remain possible but peripheral: a plain HTTP source can serve piece-aligned
+ranges that are checked against the piece layer of the same root.
+
+## 11. Open questions
+
+1. Which subset of pieces a carrier holds (§8.2).
+2. Stripe width `k` and `m`: cost of serving and of a degraded read versus sampling effort.
+3. Whether producers store parity or compute it on request.
+4. Encoding proof: prover cost, proof size, field (§8.4).
+5. Absence proofs for `.ef` (§7); depends on KeyIndex persistence on the qmtree track.
+6. Chunk-level (16 KiB) proofs for sampling and sparse reads: anacrolix decodes BEP 52 hash
+   messages, but whether it can serve and request chunk-level proofs, and verify below piece
+   size, is unverified. Sampling depends on it.
+7. Whether `preverified.toml` carries the v2 infohash, which would make the pinned genesis
+   independent of SHA-1 (G2).
+8. Extension to cocoon data (§8.5, §8.6): anchors per component, small and empty objects,
+   and the CID form of a root.
+
+---
+
+# Part B — Delivery plan
+
+The v1 base has had enough testing to be stable, although it is not released. Most of this plan
+is **additive**: new packages, new optional fields, new torrents that older nodes ignore. Additive
+work starts now and lands on the branch while the soak continues on v1. Only a few steps change
+behaviour the soak already covers; those are listed separately and gated.
+
+Release 1 (3.11 or 3.12) is then a cut of whatever has soaked by that time. The one hard rule for
+the cut: anything that would be a migration later must be in it (the root as identity, and the
+versioning rule below).
+
+Behaviour changes follow TDD (see `CLAUDE.md`).
+
+## Next steps — additive, start now on v1
+
+### N1 — Format room and versioning rule
+
+- Define the optional entry fields now: `root`, `size`, `piece_length`, `hash_v2`, the `da` block (§8.1) and the
+  history anchor fields (§7). `ParseV2` already ignores unknown fields.
+- `meta` and `salt` are `name → infohash` maps today; they become entry lists like the others
+  (the one shape change, so it goes first).
+- Versioning rule: an optional field does not change the format version; only a breaking change
+  does. `ParseV2` rejects any version other than its own, so a bump for an additive field would
+  cut older nodes off.
+- **Test:** a consumer accepts a manifest carrying fields it does not know and treats the file as
+  if they were absent.
+
+### N2 — Record and check the root on v1
+
+- Producers compute `root` (§4) with `merkle.NewHash` while building the torrent and write
+  `root`/`size` into entries. No v2 torrent is needed to compute it.
+- Consumers check the downloaded file against `root` and `size` when present, after the v1 piece
+  check. A mismatch demotes the file like any other verification failure.
+- The quorum still keys on the v1 infohash. This phase only proves, in the soak, that roots are
+  deterministic across producers and that the check holds.
+- **Tests:** two producers record the same root for the same file; a file whose bytes do not match
+  `root` is demoted.
+
+### N3 — Chain anchors that actually run
+
+- Fix the peer path: `convert.go` copies anchors into peer entries; wire
+  `ApplyV2AnchorsToInventory`.
+- Replace `HashProofVerifierStub` for the kinds that need no new commitment: domain `.kv` at a
+  step boundary against the header `StateRoot` (the producer side already reads
+  `CommitmentRootInfo`), `.seg` against header roots.
+- This is corrective rather than additive (a mismatch can now demote a file on the peer path), so
+  it lands as its own change with its own soak window.
+- **Test:** a file with a mismatched anchor is demoted to `TrustNone` on the peer path (today the
+  hook never fires there).
+
+### N4 — Erasure-coded parity
+
+- Codec package (`klauspost/reedsolomon`, striped, §8.1); the `.parity` file and its own torrent;
+  `da` blocks written. Nodes that do not know `da` ignore the block and the parity torrent.
+- On v1, `parity_root` is computed the same way as `root` (N2); the parity torrent is located by
+  its v1 infohash until v2 arrives.
+- Producers compute parity; voters recompute it and vote on `parity_root` (interim trust, §8.4).
+- Decide open questions 2 and 3 by measuring serving cost per parity block and degraded-read
+  latency at candidate `k`.
+- The codec and the sampler take `piece_length`, `k`, `m` and the field from the entry, with no
+  snapshot-specific constants, so cocoon data can use them unchanged (§8.5).
+- **Tests:** parity is deterministic across producers; a wrong `parity_root` is not ratified;
+  decoding any `k` pieces of a stripe restores the data root; the same holds at two different
+  piece lengths.
+
+### N5 — Sampling, repair, carriers
+
+- Per-stripe sampling and repair (§8.3), off by default.
+- Samples are 16 KiB chunks with Merkle proofs (§8.3). v1 piece hashes cannot verify a chunk, so
+  on v1 this step builds and tests the procedure, the per-stripe selection and repair against
+  roots recorded in N2, with proofs computed locally in tests. Sampling over the network starts
+  with G1, through BEP 52 hash requests (open question 6).
+- A carrier mode: hold and serve pieces without running the chain. Decide open question 1.
+- **Exit:** a carrier-only fleet keeps a file recoverable after every full seeder leaves.
+
+### N6 — Encoding proof feasibility
+
+- A standalone prototype, outside the node: prover time and memory, proof size and verification
+  time for a representative 4 GiB file at candidate `k`, `m` and field. A STARK over the codeword
+  and FRI on the committed codeword are both candidates.
+- Its result decides whether E1 below goes ahead.
+
+### Owned by other tracks
+
+- **Sparse-read verification** belongs in the Otto spec, which does not exist yet. The rules for
+  sparse consumers in §9 are the input to it.
+- **History anchors** (§7) come from the qmtree track: twig roots in snapshots, aggregator
+  integration, KeyIndex persistence for `.ef` absence proofs.
+- **Cocoon alignment** belongs to the cocoon track: identity moves from the v1 infohash to the
+  root in the content store, registries, claim URIs and UCAN policies; the content store builds
+  v2 torrents; fetches check the root. The §8.6 table and Appendix A are the input.
+  **Sequencing:** the Erigon DA layer is expected to release before any non-POC cocoon, so cocoon
+  adopts the released format rather than shaping it. Two consequences: Erigon's release must not
+  bake in snapshot-only assumptions (§8.5), and cocoon should move to root identity before its
+  first release, which avoids an on-chain migration of `bytes20` registry values.
+
+## Gated steps — change soaked behaviour
+
+### G1 — Upstream hybrid torrents merged in (prerequisite)
+
+A v2/hybrid torrent builder (anacrolix has none), hybrid torrents for all data files, and the
+downloader accepting them. The soak moves to hybrid torrents here.
+
+### G2 — The quorum keys on the root
+
+- `CanonicalView` keys on `(name, root)`; the download gate and `ValidateAdvertisement` follow.
+  N2 has already shown roots to be deterministic, so this is a switch, not new logic.
+- Pinned genesis: roots are read from the `file tree` of the hybrid torrents listed in
+  `preverified.toml` (open question 7).
+- Acceptance rule (§5); manifest torrents stop rejecting v2; `torrent_verify.go` verifies v2
+  piece layers.
+- **Tests:** a torrent whose `pieces root` differs from the entry is rejected; two entries with
+  the same root and different locators count as one vote; a wrong locator leads to a retry.
+- **Must be in release 1:** shipping with the v1 key would make this a migration later.
+
+### G3 — Drop v1
+
+Follows the upstream v1 drop. Producers seed the hybrid and the v2-only swarm for an overlap
+window (both derivable from the entry); v2 infohashes are computed from entries. Signed entries do
+not change, because identity is already the root.
+
+## After the feasibility study
+
+### E1 — Encoding proof
+
+If N6 passes: producers generate the proof, carriers and sparse consumers verify it, and voters
+stop vouching for `parity_root`.
+**Exit:** a sparse consumer accepts parity with no trust in the quorum.
+
+---
+
+# Appendix A — Cocoon BitTorrent survey (2026-12-05)
+
+Survey of `/erigon/cocoon` on branch `dark-pools-spec`; references are into that repo. Kept as
+input for the cocoon alignment track. Only `internal/content` is code; the rest are designs.
+
+| Component (key files) | Distributes | Identity | Construction | Partial reads / encryption |
+|---|---|---|---|---|
+| content store (`pocs/services/internal/content/{torrent,bencode,cid,store,component}.go`) | UCAN envelopes, a few KB to tens of KB (`torrent.go:8-10`) | v1 infohash: disk key and on-chain inscription value (`store.go:6-8, 66-70`); also CIDv1 0x1e (btv1-ih) + sha1; content CID = CIDv1 raw + sha2-256, bridged in `cidnames.jsonl` | own bencode; v1, single file, fixed 16 KiB pieces, name `envelope.bin` | whole object; `GetByInfohash` does not re-check bytes (`store.go:229`) |
+| torrent-ccip (`pocs/torrent-ccip/{README.md,docs/design.md,docs/encryption.md}`, `docs/site/platform/components/data-storage.md`) | arbitrary data, up to 2 GB `.seg` (`design.md:132`), `registry.toml`, encrypted envelopes | `bytes20` v1 infohash; contract maps `keccak(name)` → infohash (`design.md:403,431`); inscriptions `data:application/x-torrent,…` (`:1334`); ACL by `keccak(infohash)` (`encryption.md:311`) | Erigon downloader; v1 per ENR (`design.md:1072`); piece length unspecified | encrypt-then-torrent: AES-GCM ciphertext in a DAG-CBOR UCAN container (`encryption.md:106-140`) |
+| webf / web-hosting (`pocs/webf/docs/*`, `docs/site/platform/components/web-hosting.md`) | site zips (1 GB cache default), `webf-manifest.toml`, encrypted TLS certs | name → infohash + version in `WebRegistry` (`design.md:89-124`); ENR carries the manifest infohash (`deployment.md:162`) | via torrent-ccip | whole zip; certs encrypted |
+| sparse-snapshots / partial-state (`docs/site/integration/pocs/sparse-snapshots.md`, `pocs/partial-state/docs/*`) | Erigon `.kv`/`.seg` | snapshot torrents via `chain.toml` | anacrolix reader; "256KB pieces" | range reads by piece; BAL-driven prefetch (`geth-mapping.md:104`) |
+| proof-pipeline (`pocs/proof-pipeline/docs/design.md`) | proof segments | snapshot naming + `chain.toml` | existing snapshot torrents (`:182, :294`); gossip for live proofs | — |
+| identity (`pocs/identity/docs/*`, `docs/site/platform/components/identity.md`) | encrypted claim evidence | `uri = torrent:<infohash>` (`design.md:155-161`); `data = keccak(salt‖plaintext)` | via torrent-ccip | encrypted |
+| tokens (`pocs/tokens/docs/{design,distribution}.md`) | fund documents, NAV documents, DVP messages | infohash + `docId`; `dataHash = keccak256(document)` (`design.md:550`) | via torrent-ccip | encrypted |
+| auth (`pocs/auth/docs/design.md`, `docs/site/platform/components/authorization.md`) | UCANs and delegation chains | "CID" resolved via BitTorrent (`authorization.md:134`) | via torrent-ccip | — |
+| claimapp (`pocs/services/internal/claimapp/evidence.go:9`) | evidence references | opaque hash string, folded with keccak | — | — |
+| kms-plan (`pocs/services/docs/kms-plan.md:134,421`) | planned CRDT ciphertext checkpoints | infohash/CID via `internal/content` | as content store | encrypted |
+
+Further findings:
+
+- **Mutable names.** `bulkRegister` overwrites without checking `active` and remove + register
+  re-points a name (torrent-ccip `design.md:593-611`); `registry.toml` and `webf-manifest.toml`
+  are rebuilt under a fixed name with a new infohash (`design.md:1095`, webf `deployment.md:212`).
+- **Recipient changes re-publish.** Adding a recipient yields a new infohash
+  (`encryption.md:901-908, 1204-1205`; identity `workflows.md:643`), which contradicts identity
+  `design.md:93` ("no on-chain tx").
+- **Circular reference.** A delegation inside an envelope would have to name the infohash of the
+  envelope that contains it; the pseudocode uses `name` instead (`encryption.md:468`).
+- **Security claims rest on SHA-1 per piece** (torrent-ccip `design.md:869-871`), and the
+  inscription validator skips the data-to-infohash check (`design.md:1431-1435`).
+- **Empty payload.** `torrent.go:74-78` emits a piece for an empty payload; BEP 52 gives empty
+  files no `pieces root`.
+- **Inconsistent in cocoon's own docs:** sparse-snapshots states 256 KB pieces (`:14, :51`) but a
+  2 MiB read-ahead described as "1 piece ahead" (`:61`); auth's "token CID" is
+  `keccak256(token)` (`auth design.md:587`), not a CID.
+- **ENR keys** `ccip-registry` and `webf` carry v1 infohashes.
+- No multi-file torrents or BEP 47 pad files anywhere; webf zips pack many objects inside one
+  single-file torrent, and inscriptions attach several infohashes per transaction
+  (`design.md:1346-1348`).
+

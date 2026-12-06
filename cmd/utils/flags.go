@@ -901,6 +901,10 @@ var (
 		Name:  "torrent.trackers.disable",
 		Usage: "Disable conventional BitTorrent trackers",
 	}
+	TorrentNoPublicTrackers = cli.BoolFlag{
+		Name:  "torrent.trackers.public.disable",
+		Usage: "Do not announce to the built-in public trackers, while still using the trackers this swarm's own peers serve",
+	}
 	NoDownloaderFlag = cli.BoolFlag{
 		Name:  "no-downloader",
 		Usage: "Disables downloader component",
@@ -2527,6 +2531,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 			ctx.Bool(DbWriteMapFlag.Name),
 			downloadercfg.NewCfgOpts{
 				DisableTrackers:          boolFlagOpt(ctx, &TorrentDisableTrackers),
+				NoPublicTrackers:         boolFlagOpt(ctx, &TorrentNoPublicTrackers),
 				EnableDHT:                boolFlagOpt(ctx, &TorrentEnableDHT),
 				DisableTCP:               boolFlagOpt(ctx, &DisableTCP),
 				SwarmAuth:                g.Some(cfg.Snapshot.SwarmAuth),

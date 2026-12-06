@@ -372,7 +372,9 @@ func (n *P2PNode) registerSeedable(fileName string, size int64, entryTemplate *s
 	n.T.Helper()
 	require.NoError(n.T, n.dCore.AddNewSeedableFile(n.ctx, fileName))
 
-	torrentFS := dl.NewAtomicTorrentFS(n.Dirs.Snap)
+	// The downloader's own, so the metainfo this node renders carries the
+	// tracker list its config asked for and not the built-in public one.
+	torrentFS := n.dCore.TorrentFS()
 	spec, err := torrentFS.LoadByName(fileName + ".torrent")
 	require.NoError(n.T, err)
 
@@ -390,7 +392,7 @@ func (n *P2PNode) registerSeedable(fileName string, size int64, entryTemplate *s
 func (n *P2PNode) ensureV2Publisher() *dl.RollingV2Publisher {
 	n.T.Helper()
 	if n.v2Publisher == nil {
-		pub, err := dl.NewRollingV2Publisher(n.Dirs.Snap, dl.NewAtomicTorrentFS(n.Dirs.Snap), n.dCore)
+		pub, err := dl.NewRollingV2Publisher(n.Dirs.Snap, n.dCore.TorrentFS(), n.dCore)
 		require.NoError(n.T, err)
 		fp := harnessENRFP
 		if n.perNodeENRFP != "" {

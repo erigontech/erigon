@@ -2580,9 +2580,10 @@ func (d *Downloader) TorrentFS() *AtomicTorrentFS { return d.torrentFS }
 // A closed swarm gets none: announcing there tells whoever runs those trackers
 // every info-hash this node holds, and on a private chain those name its
 // state. It is the same disclosure that keeps the DHT off, and the swarm still
-// finds its own trackers from the records its peers publish.
+// finds its own trackers from the records its peers publish. NoPublicTrackers
+// asks for the same on an open swarm.
 func publicTrackersFor(cfg *downloadercfg.Cfg) [][]string {
-	if cfg != nil && cfg.SwarmAuth {
+	if cfg != nil && (cfg.SwarmAuth || cfg.NoPublicTrackers) {
 		return nil
 	}
 	return Trackers

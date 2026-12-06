@@ -57,3 +57,10 @@ func TestPublicTrackers_DoNotChangeTheInfoHash(t *testing.T) {
 	require.Empty(t, private.AnnounceList)
 	assert.Equal(t, open.HashInfoBytes(), private.HashInfoBytes())
 }
+
+// An open swarm keeps the public trackers, but a test fleet wants them off
+// without losing the swarm's own: DisableTrackers is the torrent client's
+// switch and stops every announce, including to a peer's tracker.
+func TestPublicTrackers_WithheldWhenAskedOnAnOpenSwarm(t *testing.T) {
+	assert.Nil(t, publicTrackersFor(&downloadercfg.Cfg{NoPublicTrackers: true}))
+}

@@ -461,6 +461,15 @@ func WithAdminUnwindWired() Option {
 	}
 }
 
+// WithUnwindFinalizeHook runs fn when the mode-B unwind reaches
+// FinalizeUnwind, so a test can assert what the node has already
+// published by the time the post-commit tidying begins.
+func WithUnwindFinalizeHook(fn func()) Option {
+	return func(opts *options) {
+		opts.unwindFinalizeHook = fn
+	}
+}
+
 func WithSentryProtocol(protocol uint) Option {
 	return func(opts *options) {
 		opts.sentryProtocol = protocol
@@ -493,6 +502,7 @@ type options struct {
 	enableDomains            []kv.Domain
 	fcuBackgroundPrune       bool
 	adminUnwindWired         bool
+	unwindFinalizeHook       func()
 	parallelStateFlushing    bool
 	alwaysGenerateChangesets *bool
 	maxReorgDepth            *uint64
@@ -933,7 +943,7 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 			SnapTmpDir:  dirs.Tmp,
 			Logger:      logger,
 		})
-		unwinder = testProviderUnwinder{p: mock.AdminUnwindProvider}
+		unwinder = testProviderUnwinder{p: mock.AdminUnwindProvider, onFinalize: opt.unwindFinalizeHook}
 	}
 
 	mock.ExecModule = execmodule.NewExecModule(
@@ -1493,7 +1503,8 @@ func (emt *ExecModuleTester) TruncateChangeSetsBelow(tb testing.TB, blockNum uin
 // field-for-field; duplicated here to avoid importing node/eth (which
 // would be heavyweight and wrong-direction layering for a test helper).
 type testProviderUnwinder struct {
-	p *storage.Provider
+	p          *storage.Provider
+	onFinalize func()
 }
 
 func (a testProviderUnwinder) BlockAligned() bool { return a.p.BlockAligned() }
@@ -1502,7 +1513,12 @@ func (a testProviderUnwinder) Unwind(ctx context.Context, toBlock uint64, args e
 	return a.p.Unwind(ctx, toBlock, storage.UnwindOpts{Tx: args.Tx, Engine: args.Engine})
 }
 
-func (a testProviderUnwinder) FinalizeUnwind() error { return a.p.FinalizeUnwind() }
+func (a testProviderUnwinder) FinalizeUnwind() error {
+	if a.onFinalize != nil {
+		a.onFinalize()
+	}
+	return a.p.FinalizeUnwind()
+}
 
 func (a testProviderUnwinder) AbortUnwind() { a.p.AbortUnwind() }
 
