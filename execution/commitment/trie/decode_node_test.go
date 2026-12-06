@@ -19,6 +19,7 @@ package trie
 import (
 	"bytes"
 	"errors"
+	"math"
 	"slices"
 	"testing"
 
@@ -82,6 +83,20 @@ func TestDecodeStateNode(t *testing.T) {
 	for _, val := range []string{"f8", "b8", "f901", "c301b901", "c28501", "c2c501", "c0", "c3010203"} {
 		_, _, err := DecodeStateNode(leafOf(t, common.FromHex(val)), 2, false)
 		require.ErrorContains(t, err, "account leaf", val)
+	}
+	field := func(n int) []byte { return bytes.Repeat([]byte{0xff}, n) }
+	codeHash := crypto.Keccak256(nil)
+	n, _, err = DecodeStateNode(leafOf(t, encodeList(t, field(8), field(32), storageRoot[:], codeHash)), 2, false)
+	require.NoError(t, err)
+	require.Equal(t, uint64(math.MaxUint64), n.(*ShortNode).Val.(*AccountNode).Nonce)
+	for name, fields := range map[string][]any{
+		"long nonce":   {field(9), field(32), storageRoot[:], codeHash},
+		"long balance": {field(8), field(33), storageRoot[:], codeHash},
+		"short root":   {field(8), field(32), storageRoot[:31], codeHash},
+		"fifth field":  {field(8), field(32), storageRoot[:], codeHash, []byte{}},
+	} {
+		_, _, err := DecodeStateNode(leafOf(t, encodeList(t, fields...)), 2, false)
+		require.ErrorContains(t, err, "account leaf", name)
 	}
 
 	empty := slices.Repeat([]any{[]byte{}}, 17)
