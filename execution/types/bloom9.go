@@ -146,11 +146,18 @@ func CreateBloom(receipts Receipts) Bloom {
 		buf [6]byte
 	)
 	for _, receipt := range receipts {
+		// Adding a value twice sets no new bit, so a field equal to the previous log's same field is skipped.
+		var prev *Log
 		for _, log := range receipt.Logs {
-			bin.add(log.Address[:], &buf)
-			for i := range log.Topics {
-				bin.add(log.Topics[i][:], &buf)
+			if prev == nil || log.Address != prev.Address {
+				bin.add(log.Address[:], &buf)
 			}
+			for i := range log.Topics {
+				if prev == nil || i >= len(prev.Topics) || log.Topics[i] != prev.Topics[i] {
+					bin.add(log.Topics[i][:], &buf)
+				}
+			}
+			prev = log
 		}
 	}
 	return bin
