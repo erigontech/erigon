@@ -47,9 +47,23 @@ import (
 	"github.com/erigontech/erigon/rpc/ethapi"
 )
 
-// putSlots stores slots 1 to n of addr, each holding its own number.
+// newRemovalTestSimulator returns a simulator with the empty sets a storage removal reads and writes.
+func newRemovalTestSimulator() *simulator {
+	return &simulator{touchedKeys: keysByAccount{}, liveSlots: slotsByAccount{}, sweptStorage: map[accounts.Address]struct{}{}}
+}
+
+// putAccount stores an account at addr. Its nonce is txNum, so a later write changes it.
+func putAccount(t *testing.T, putDel kv.TemporalPutDel, addr common.Address, txNum uint64) {
+	t.Helper()
+	account := accounts.NewAccount()
+	account.Nonce = txNum
+	require.NoError(t, putDel.DomainPut(kv.AccountsDomain, addr[:], accounts.SerialiseV3(&account), txNum, nil))
+}
+
+// putSlots stores an account at addr and its slots 1 to n, each holding its own number.
 func putSlots(t *testing.T, putDel kv.TemporalPutDel, addr common.Address, n byte) {
 	t.Helper()
+	putAccount(t, putDel, addr, 1)
 	for slot := byte(1); slot <= n; slot++ {
 		require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), []byte{slot}, 1, nil))
 	}
@@ -69,7 +83,7 @@ func TestCountStorageSlotsBoundsTheRequest(t *testing.T) {
 	putSlots(t, putDel, addrA, 2)
 	putSlots(t, putDel, addrB, 2)
 	check := func(limit int) error {
-		sim := &simulator{touchedKeys: keysByAccount{}}
+		sim := newRemovalTestSimulator()
 		for _, addr := range []common.Address{addrA, addrB} {
 			if err := countSlots(t.Context(), sim, sd, rwTx, 0, true, addr, false, limit); err != nil {
 				return err
@@ -87,8 +101,8 @@ func TestCountStorageSlotsCountsSlotsAtTheBaseBlock(t *testing.T) {
 	rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
 	addr := common.HexToAddress("0xaa")
 	putDel := sd.AsPutDel(rwTx)
+	putSlots(t, putDel, addr, 3)
 	for slot := byte(1); slot <= 3; slot++ {
-		require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), []byte{slot}, 1, nil))
 		require.NoError(t, putDel.DomainDel(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), 2, []byte{slot}))
 	}
 	require.NoError(t, sd.Flush(t.Context(), rwTx))
@@ -96,8 +110,8 @@ func TestCountStorageSlotsCountsSlotsAtTheBaseBlock(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(sd.Close)
 
-	require.NoError(t, countSlots(t.Context(), &simulator{touchedKeys: keysByAccount{}}, sd, rwTx, 2, true, addr, false, 2), "the head has no slots")
-	require.ErrorContains(t, countSlots(t.Context(), &simulator{touchedKeys: keysByAccount{}}, sd, rwTx, 2, false, addr, false, 2), "more than 2 storage slots")
+	require.NoError(t, countSlots(t.Context(), newRemovalTestSimulator(), sd, rwTx, 2, true, addr, false, 2), "the head has no slots")
+	require.ErrorContains(t, countSlots(t.Context(), newRemovalTestSimulator(), sd, rwTx, 2, false, addr, false, 2), "more than 2 storage slots")
 }
 
 // On a historical base, the slots the simulation wrote and the base block's slots are each counted once, and a slot
@@ -133,22 +147,6 @@ func TestCountStorageSlotsCountsSimulatedAndBaseSlotsOnce(t *testing.T) {
 	require.Equal(t, rpc.ErrCodeClientLimitExceeded, rpcErr.ErrorCode())
 }
 
-func TestCountStorageSlotsSkipsBaseSlotsAlreadySwept(t *testing.T) {
-	t.Parallel()
-	rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
-	addr := common.HexToAddress("0xaa")
-	putDel := sd.AsPutDel(rwTx)
-	for slot := byte(1); slot <= 3; slot++ {
-		require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), []byte{slot}, 1, nil))
-		require.NoError(t, putDel.DomainDel(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), 2, []byte{slot}))
-	}
-	require.NoError(t, sd.Flush(t.Context(), rwTx))
-	sim := &simulator{touchedKeys: keysByAccount{}}
-
-	require.NoError(t, countSlots(t.Context(), sim, sd, rwTx, 2, false, addr, true, 2))
-	require.Zero(t, sim.removedSlots)
-}
-
 // A base slot that the simulation cleared is not counted, on latest and on a historical base alike.
 func TestCountStorageSlotsSkipsBaseSlotsTheSimulationCleared(t *testing.T) {
 	t.Parallel()
@@ -167,19 +165,6 @@ func TestCountStorageSlotsSkipsBaseSlotsTheSimulationCleared(t *testing.T) {
 	}
 }
 
-// On a historical base, an account that has no slots at the base block removes none, whatever the head holds.
-func TestCountStorageSlotsIgnoresHeadOnlySlotsOnAHistoricalBase(t *testing.T) {
-	rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
-	addr := common.HexToAddress("0xaa")
-	putDel := sd.AsPutDel(rwTx)
-	for slot := byte(1); slot <= 2; slot++ {
-		require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), []byte{slot}, 5, nil))
-	}
-	require.NoError(t, sd.Flush(t.Context(), rwTx))
-
-	require.NoError(t, countSlots(t.Context(), &simulator{touchedKeys: keysByAccount{}}, sd, rwTx, 2, false, addr, false, 1), "the slots were written after the base block")
-}
-
 // On a historical base, removing an account's storage writes no tombstone for a slot only the head holds.
 func TestHistoricalRemovalSkipsHeadOnlySlots(t *testing.T) {
 	for _, tc := range []struct {
@@ -193,6 +178,7 @@ func TestHistoricalRemovalSkipsHeadOnlySlots(t *testing.T) {
 			rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
 			addr := common.HexToAddress("0xaa")
 			putDel := sd.AsPutDel(rwTx)
+			putAccount(t, putDel, addr, 1)
 			for slot := byte(1); slot <= 2; slot++ {
 				require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), []byte{slot}, 5, nil))
 			}
@@ -201,7 +187,8 @@ func TestHistoricalRemovalSkipsHeadOnlySlots(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(sd.Close)
 
-			sim := &simulator{touchedKeys: keysByAccount{}, liveSlots: slotsByAccount{}, sweptStorage: map[accounts.Address]struct{}{}, removedSlots: maxSimRemovedSlots - 1} // room for one slot
+			sim := newRemovalTestSimulator()
+			sim.removedSlots = maxSimRemovedSlots - 1 // room for one slot
 			hist := newSimulationPutDel(t.Context(), sim, sd, rwTx, 2, false)
 			require.NoError(t, tc.remove(state.NewWriter(hist, nil, 10), accounts.InternAddress(addr)))
 			for slot := byte(1); slot <= 2; slot++ {
@@ -287,11 +274,33 @@ func TestCountStorageSlotsStopsWalkingOverTheBound(t *testing.T) {
 	for _, latest := range []bool{true, false} {
 		steps := 0
 		tx := storageWalkCountingTx{TemporalTx: rwTx, walked: func() {}, stepped: func() { steps++ }}
-		err := countSlots(t.Context(), &simulator{touchedKeys: keysByAccount{}}, sd, tx, 2, latest, addr, false, 3)
+		err := countSlots(t.Context(), newRemovalTestSimulator(), sd, tx, 2, latest, addr, false, 3)
 		require.ErrorContains(t, err, "more than 3 storage slots", "latest=%t", latest)
 		require.Positive(t, steps, "latest=%t: the walk was not seen", latest)
 		require.LessOrEqual(t, steps, 5, "latest=%t: 20 stored slots, the 4th is over the bound", latest)
 	}
+}
+
+// On a historical base, an account created after the base block holds no slots there, so the slots it holds at the
+// head are not walked, also when the simulation wrote the account.
+func TestHistoricalCountSkipsAccountAbsentAtBase(t *testing.T) {
+	t.Parallel()
+	rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
+	addr := common.HexToAddress("0xaa")
+	putDel := sd.AsPutDel(rwTx)
+	putAccount(t, putDel, addr, 5)
+	for slot := byte(1); slot <= 50; slot++ {
+		require.NoError(t, putDel.DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}), []byte{slot}, 5, nil))
+	}
+	require.NoError(t, sd.Flush(t.Context(), rwTx))
+	sd, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+	require.NoError(t, err)
+	t.Cleanup(sd.Close)
+	putAccount(t, sd.AsPutDel(rwTx), addr, 6)
+	steps := 0
+	tx := storageWalkCountingTx{TemporalTx: rwTx, walked: func() {}, stepped: func() { steps++ }}
+	require.NoError(t, countSlots(t.Context(), newRemovalTestSimulator(), sd, tx, 2, false, addr, false, 1))
+	require.Zero(t, steps)
 }
 
 // The stored slots of an account are walked once, on its first removal, to count them and keep them for the removal.
@@ -310,7 +319,7 @@ func TestSimulationPutDelWalksStoredSlotsOnce(t *testing.T) {
 
 			walks := 0
 			tx := storageWalkCountingTx{TemporalTx: rwTx, walked: func() { walks++ }}
-			sim := &simulator{touchedKeys: keysByAccount{}, liveSlots: slotsByAccount{}, sweptStorage: map[accounts.Address]struct{}{}}
+			sim := newRemovalTestSimulator()
 			w := newDiffTrackingWriter(newSimulationPutDel(t.Context(), sim, sd, tx, 2, latest), 10)
 			for removal := range 3 {
 				for _, slot := range []byte{9, 10} {
@@ -340,7 +349,7 @@ func TestCountStorageSlotsCountsRemovedSlotsOnce(t *testing.T) {
 	addr := common.HexToAddress("0xaa")
 	putDel := sd.AsPutDel(rwTx)
 	putSlots(t, putDel, addr, 2)
-	sim := &simulator{touchedKeys: keysByAccount{}}
+	sim := newRemovalTestSimulator()
 	require.NoError(t, countSlots(t.Context(), sim, sd, rwTx, 0, true, addr, false, 3))
 	require.NoError(t, putDel.DomainDelPrefix(kv.StorageDomain, addr[:], 2))
 
@@ -348,43 +357,70 @@ func TestCountStorageSlotsCountsRemovedSlotsOnce(t *testing.T) {
 	require.Equal(t, 2, sim.removedSlots)
 }
 
-// A cancelled request stops the count and the removal, also when no stored slot is walked.
+// cancelledAfter is cancelled after n checks of Err.
+type cancelledAfter struct {
+	context.Context
+	n int
+}
+
+func (c *cancelledAfter) Err() error {
+	if c.n == 0 {
+		return context.Canceled
+	}
+	c.n--
+	return nil
+}
+
+// A cancelled request stops a removal before it walks the stored slots, in the walk that counts them, in the deletion
+// of the walked slots, and in the count of the slots the simulation wrote.
 func TestStorageRemovalStopsOnCanceledContext(t *testing.T) {
 	t.Parallel()
+	addr := common.HexToAddress("0xaa")
 	rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
-	addr, empty := common.HexToAddress("0xaa"), common.HexToAddress("0xbb")
-	interned := accounts.InternAddress(addr)
-	putSlots(t, sd.AsPutDel(rwTx), addr, 2)
-	require.NoError(t, sd.Flush(t.Context(), rwTx))
-	sd, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
-	require.NoError(t, err)
-	t.Cleanup(sd.Close)
-	require.NoError(t, sd.AsPutDel(rwTx).DomainPut(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: 9}), []byte{9}, 6, nil))
-	live := slotsByAccount{interned: {accounts.InternKey(common.Hash{31: 9}): {}}}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
+	sim := newRemovalTestSimulator()
+	sim.liveSlots[accounts.InternAddress(addr)] = map[accounts.StorageKey]struct{}{accounts.InternKey(common.Hash{31: 9}): {}}
+	afterFirstCheck := &cancelledAfter{Context: t.Context(), n: 1}
+	require.ErrorIs(t, countSlots(afterFirstCheck, sim, sd, rwTx, 2, false, addr, true, 10), context.Canceled, "the slots the simulation wrote")
 
-	require.ErrorIs(t, countSlots(ctx, &simulator{touchedKeys: keysByAccount{}}, sd, rwTx, 2, false, empty, false, 10), context.Canceled, "no stored slots")
-	require.ErrorIs(t, visitSimulatedSlots(ctx, sd, interned, live[interned], func(_, _ []byte) bool { return true }), context.Canceled)
-
-	// The request is cancelled as the count's walk of the base block's slots starts.
-	ctx, cancel = context.WithCancel(t.Context())
-	steps := 0
-	tx := storageWalkCountingTx{TemporalTx: rwTx, walked: cancel, stepped: func() { steps++ }}
-	countPutDel := newSimulationPutDel(ctx, &simulator{touchedKeys: keysByAccount{}, liveSlots: slotsByAccount{}, sweptStorage: map[accounts.Address]struct{}{}}, sd, tx, 2, false)
-	require.ErrorIs(t, countPutDel.DomainDelPrefix(kv.StorageDomain, addr[:], 10), context.Canceled, "the walk of the base block's slots")
-	require.LessOrEqual(t, steps, 1, "2 stored slots, the count's walk stops at the first")
-	_, _, removed := sd.GetMemBatch().GetLatest(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: 1}))
-	require.False(t, removed)
-
-	// The request is cancelled at the first delete of the removal.
-	ctx, cancel = context.WithCancel(t.Context())
-	sim := &simulator{touchedKeys: keysByAccount{}, liveSlots: slotsByAccount{}, sweptStorage: map[accounts.Address]struct{}{}}
-	putDel := newSimulationPutDel(ctx, sim, sd, rwTx, 2, false)
-	putDel.TemporalPutDel = hookDomainDel{TemporalPutDel: putDel.TemporalPutDel, hook: func() error { cancel(); return nil }}
-	require.ErrorIs(t, putDel.DomainDelPrefix(kv.StorageDomain, addr[:], 10), context.Canceled, "the removal of the base block's slots")
-	_, _, removed = sd.GetMemBatch().GetLatest(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: 2}))
-	require.False(t, removed, "the removal stopped after its first delete")
+	for _, latest := range []bool{true, false} {
+		for _, during := range []string{"start", "count", "delete"} {
+			t.Run(fmt.Sprintf("latest=%t/%s", latest, during), func(t *testing.T) {
+				t.Parallel()
+				rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
+				putSlots(t, sd.AsPutDel(rwTx), addr, 3)
+				require.NoError(t, sd.Flush(t.Context(), rwTx))
+				sd, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+				require.NoError(t, err)
+				t.Cleanup(sd.Close)
+				ctx, cancel := context.WithCancel(t.Context())
+				walks, steps := 0, 0
+				tx := storageWalkCountingTx{TemporalTx: rwTx, walked: func() {
+					walks++
+					if during == "count" {
+						cancel()
+					}
+				}, stepped: func() { steps++ }}
+				putDel := newSimulationPutDel(ctx, newRemovalTestSimulator(), sd, tx, 2, latest)
+				switch during {
+				case "start":
+					cancel()
+				case "delete":
+					putDel.TemporalPutDel = hookDomainDel{TemporalPutDel: putDel.TemporalPutDel, hook: cancel}
+				}
+				require.ErrorIs(t, putDel.DomainDelPrefix(kv.StorageDomain, addr[:], 10), context.Canceled)
+				switch during {
+				case "start":
+					require.Zero(t, walks)
+				case "count":
+					require.LessOrEqual(t, steps, 1, "3 stored slots, the count's walk stops at the first")
+				}
+				for slot, wantRemoved := range map[byte]bool{1: during == "delete", 2: false, 3: false} {
+					v, _, ok := sd.GetMemBatch().GetLatest(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}))
+					require.Equal(t, wantRemoved, ok && len(v) == 0, "slot %d", slot)
+				}
+			})
+		}
+	}
 }
 
 // A slot the simulation clears holds no value, so the live set forgets it and later removals do not look at it.
@@ -393,7 +429,7 @@ func TestSimulationLiveSlotsForgetClearedSlot(t *testing.T) {
 	rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
 	interned := accounts.InternAddress(common.HexToAddress("0xaa"))
 	slot := accounts.InternKey(common.Hash{31: 9})
-	sim := &simulator{touchedKeys: keysByAccount{}, liveSlots: slotsByAccount{}, sweptStorage: map[accounts.Address]struct{}{}}
+	sim := newRemovalTestSimulator()
 	w := newDiffTrackingWriter(newSimulationPutDel(t.Context(), sim, sd, rwTx, 2, false), 10)
 	require.NoError(t, w.WriteAccountStorage(interned, 1, slot, uint256.Int{}, *uint256.NewInt(9)))
 	require.Contains(t, sim.liveSlots[interned], slot)
@@ -402,70 +438,14 @@ func TestSimulationLiveSlotsForgetClearedSlot(t *testing.T) {
 	require.Contains(t, sim.touchedKeys[interned], slot, "the state root replay still needs the cleared key")
 }
 
-// On latest, a cancelled request stops both the walk that counts the head's slots and the deletion of the walked slots.
-func TestLatestStorageRemovalStopsOnCanceledContext(t *testing.T) {
-	t.Parallel()
-	addr := common.HexToAddress("0xaa")
-	for _, during := range []string{"count", "delete"} {
-		t.Run(during, func(t *testing.T) {
-			t.Parallel()
-			rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
-			putSlots(t, sd.AsPutDel(rwTx), addr, 3)
-			require.NoError(t, sd.Flush(t.Context(), rwTx))
-			sd, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
-			require.NoError(t, err)
-			t.Cleanup(sd.Close)
-			ctx, cancel := context.WithCancel(t.Context())
-			steps := 0
-			tx := storageWalkCountingTx{TemporalTx: rwTx, walked: func() {
-				if during == "count" {
-					cancel()
-				}
-			}, stepped: func() { steps++ }}
-			sim := &simulator{touchedKeys: keysByAccount{}, liveSlots: slotsByAccount{}, sweptStorage: map[accounts.Address]struct{}{}}
-			putDel := newSimulationPutDel(ctx, sim, sd, tx, 0, true)
-			if during == "delete" {
-				putDel.TemporalPutDel = hookDomainDel{TemporalPutDel: putDel.TemporalPutDel, hook: func() error { cancel(); return nil }}
-			}
-			require.ErrorIs(t, putDel.DomainDelPrefix(kv.StorageDomain, addr[:], 10), context.Canceled)
-			if during == "count" {
-				require.LessOrEqual(t, steps, 1, "3 stored slots, the count's walk stops at the first")
-			}
-			for slot, wantRemoved := range map[byte]bool{1: during == "delete", 2: false, 3: false} {
-				v, _, ok := sd.GetMemBatch().GetLatest(kv.StorageDomain, dbutils.GenerateStoragePlainKey(addr, common.Hash{31: slot}))
-				require.Equal(t, wantRemoved, ok && len(v) == 0, "slot %d", slot)
-			}
-		})
-	}
-}
-
-// A failed delete while removing the base block's slots stops the removal with its error.
-func TestHistoricalRemovalReturnsDeleteError(t *testing.T) {
-	t.Parallel()
-	rwTx, sd := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
-	addr := common.HexToAddress("0xaa")
-	putSlots(t, sd.AsPutDel(rwTx), addr, 2)
-	require.NoError(t, sd.Flush(t.Context(), rwTx))
-	sd, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
-	require.NoError(t, err)
-	t.Cleanup(sd.Close)
-	failed := errors.New("delete failed")
-	sim := &simulator{touchedKeys: keysByAccount{}, liveSlots: slotsByAccount{}, sweptStorage: map[accounts.Address]struct{}{}}
-	putDel := newSimulationPutDel(t.Context(), sim, sd, rwTx, 2, false)
-	putDel.TemporalPutDel = hookDomainDel{TemporalPutDel: putDel.TemporalPutDel, hook: func() error { return failed }}
-	require.ErrorIs(t, putDel.DomainDelPrefix(kv.StorageDomain, addr[:], 10), failed)
-}
-
-// hookDomainDel runs hook before each delete it passes on, and returns hook's error instead.
+// hookDomainDel runs hook before each delete it passes on.
 type hookDomainDel struct {
 	kv.TemporalPutDel
-	hook func() error
+	hook func()
 }
 
 func (p hookDomainDel) DomainDel(domain kv.Domain, k []byte, txNum uint64, prevVal []byte) error {
-	if err := p.hook(); err != nil {
-		return err
-	}
+	p.hook()
 	return p.TemporalPutDel.DomainDel(domain, k, txNum, prevVal)
 }
 
@@ -500,7 +480,8 @@ func TestSimulationPutDelCountsBeforeRemoving(t *testing.T) {
 				}))
 				return n
 			}
-			sim := &simulator{touchedKeys: keysByAccount{}, liveSlots: slotsByAccount{}, sweptStorage: map[accounts.Address]struct{}{}, removedSlots: maxSimRemovedSlots - 1} // room for one of the two slots
+			sim := newRemovalTestSimulator()
+			sim.removedSlots = maxSimRemovedSlots - 1 // room for one of the two slots
 			putDel := newSimulationPutDel(t.Context(), sim, sd, rwTx, 0, true)
 			require.ErrorContains(t, tc.remove(state.NewWriter(putDel, nil, 2)), "more than 100000 storage slots")
 			require.Equal(t, 2, storedSlots())

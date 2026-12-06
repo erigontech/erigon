@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/state/execctx"
@@ -566,6 +567,7 @@ type (
 	storageKeys    []accounts.StorageKey
 	keysByAccount  map[accounts.Address]storageKeys
 	slotsByAccount map[accounts.Address]map[accounts.StorageKey]struct{}
+	storedSlot     struct{ k, v []byte }
 )
 
 var _ state.StateWriter = (*diffTrackingWriter)(nil)
@@ -654,34 +656,46 @@ const maxSimRemovedSlots = 100_000
 // removes, and fails once they exceed limit. On latest these are the head's slots. On a historical base they are the
 // slots the simulation wrote and the base block's slots; it also records the base block's slots for the state root
 // replay. Once a removal swept addr, only the slots the simulation wrote since.
-func (p *simulationPutDel) countStorageSlots(addr []byte, address accounts.Address, swept bool, limit int) ([]struct{ k, v []byte }, error) {
+func (p *simulationPutDel) countStorageSlots(addr []byte, address accounts.Address, swept bool, limit int) ([]storedSlot, error) {
 	ctx, sd, tx := p.ctx, p.view.sd, p.view.roTx
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var slots []struct{ k, v []byte }
+	var slots []storedSlot
 	budget := limit - p.sim.removedSlots
 	add := func(k, v []byte) bool {
-		slots = append(slots, struct{ k, v []byte }{k, v})
+		slots = append(slots, storedSlot{k, v})
 		return len(slots) <= budget
 	}
 	var err error
 	if p.latest && !swept {
 		err = sd.IteratePrefix(kv.StorageDomain, addr, tx, func(k, v []byte) (bool, error) { return add(k, v), ctx.Err() })
 	} else {
-		err = visitSimulatedSlots(ctx, sd, address, p.sim.liveSlots[address], func(k, v []byte) bool { return add(bytes.Clone(k), v) })
-		if err == nil && !p.latest && !swept && len(slots) <= budget {
-			// A historical base reads the mem batch, then the base block: slots only the head holds are never read.
-			err = visitStorageSlotsAsOf(ctx, tx, addr, p.view.firstMinTxNum, func(k, enc []byte) (bool, error) {
-				if len(enc) == 0 { // a slot created after the base is absent there
-					return true, nil
-				}
-				p.sim.touchedKeys[address] = append(p.sim.touchedKeys[address], accounts.InternKey(common.BytesToHash(k[length.Addr:])))
-				if _, _, ok := sd.GetMemBatch().GetLatest(kv.StorageDomain, k); ok {
-					return true, nil // the simulation wrote or cleared it: counted above if it holds a value
-				}
-				return add(bytes.Clone(k), bytes.Clone(enc)), nil
-			})
+		for loc := range p.sim.liveSlots[address] {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			k := dbutils.GenerateStoragePlainKey(address.Value(), loc.Value())
+			if v, _, ok := sd.GetMemBatch().GetLatest(kv.StorageDomain, k); ok && len(v) > 0 && !add(k, v) {
+				break
+			}
+		}
+		if !swept && len(slots) <= budget {
+			// An account absent at the base block holds no slots there, so the slots created later are not walked.
+			var account []byte
+			if account, _, err = tx.GetAsOf(kv.AccountsDomain, addr, p.view.firstMinTxNum); err == nil && len(account) > 0 {
+				// A historical base reads the mem batch, then the base block: slots only the head holds are never read.
+				err = visitStorageSlotsAsOf(ctx, tx, addr, p.view.firstMinTxNum, func(k, enc []byte) (bool, error) {
+					if len(enc) == 0 { // a slot created after the base is absent there
+						return true, nil
+					}
+					p.sim.touchedKeys[address] = append(p.sim.touchedKeys[address], accounts.InternKey(common.BytesToHash(k[length.Addr:])))
+					if _, _, ok := sd.GetMemBatch().GetLatest(kv.StorageDomain, k); ok {
+						return true, nil // the simulation wrote or cleared it: counted above if it holds a value
+					}
+					return add(bytes.Clone(k), bytes.Clone(enc)), nil
+				})
+			}
 		}
 	}
 	if err != nil {
@@ -692,28 +706,6 @@ func (p *simulationPutDel) countStorageSlots(addr []byte, address accounts.Addre
 	}
 	p.sim.removedSlots += len(slots)
 	return slots, nil
-}
-
-// visitSimulatedSlots visits the slots of address that the simulation wrote since its last removal and that still
-// hold a value. Every storage write of a simulation goes through diffTrackingWriter, which records the key of a write
-// of a value in live, and drops the key of a write of zero, on a historical base, and on latest once a removal swept
-// the account.
-// visit must not keep k: it is reused for the next slot.
-func visitSimulatedSlots(ctx context.Context, sd *execctx.SharedDomains, address accounts.Address, live map[accounts.StorageKey]struct{}, visit func(k, v []byte) bool) error {
-	var k [length.Addr + length.Hash]byte
-	addressValue := address.Value()
-	copy(k[:], addressValue[:])
-	for loc := range live {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		locValue := loc.Value()
-		copy(k[length.Addr:], locValue[:])
-		if v, _, ok := sd.GetMemBatch().GetLatest(kv.StorageDomain, k[:]); ok && len(v) > 0 && !visit(k[:], v) {
-			return nil
-		}
-	}
-	return nil
 }
 
 // visitStorageSlotsAsOf visits the storage entries under prefix as of txNum, an empty value for a slot cleared by then,
@@ -841,6 +833,9 @@ func (s *simulator) simulateBlock(
 		}
 		cur.FlushWritesToVersionMap(writes)
 		if err := cur.WriteFlushedTo(writes, stateWriter); err != nil {
+			if _, ok := errors.AsType[*rpc.CustomError](err); ok {
+				return err // the storage bound's error has one text on every removal path
+			}
 			return fmt.Errorf("apply simulated writes: %w", err)
 		}
 		if balMode {

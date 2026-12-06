@@ -223,7 +223,7 @@ func TestSimulateV1BoundsTheStorageItRemoves(t *testing.T) {
 							require.Equal(t, hexutil.Encode(make([]byte, 32)), result[1].Calls[0].ReturnData, "slot 1 after the removal")
 							return
 						}
-						require.ErrorContains(t, err, "the simulation removes more than 100000 storage slots")
+						require.EqualError(t, err, "the simulation removes more than 100000 storage slots")
 						var rpcErr rpc.Error
 						require.ErrorAs(t, err, &rpcErr)
 						require.Equal(t, rpc.ErrCodeClientLimitExceeded, rpcErr.ErrorCode())
