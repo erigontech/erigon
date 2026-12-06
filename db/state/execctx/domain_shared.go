@@ -1404,7 +1404,7 @@ type getLatestOptions struct {
 var ExecCacheHits, ExecCacheMisses atomic.Uint64
 
 // execLookupOnly makes execution reads lookup-only (dbg stub).
-var execLookupOnly = false
+var execLookupOnly = true
 
 // getLatest is the read implementation. wm is the caller's lock-free
 // per-task/per-worker metrics accumulator (nil disables metrics for the call).

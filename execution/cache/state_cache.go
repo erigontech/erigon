@@ -400,6 +400,9 @@ func (c *StateCache) applyPrepared(update preparedStateUpdate) {
 		} else if codeCache, ok := cache.(*CodeCache); ok {
 			codeCache.PutWithCodeHash(update.key, update.value, update.codeHash, update.txNum)
 		}
+	case kv.StorageDomain:
+		// A zeroed slot stays cached as 0: execution reads are lookup-only.
+		cache.Put(update.key, update.value, update.txNum)
 	default:
 		putOrDelete(cache, update.key, update.value, update.txNum)
 	}
