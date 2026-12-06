@@ -301,6 +301,11 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 		}
 		if !revived && path != CodePath {
 			sdVersion := Version{TxIndex: destructTxIndex, Incarnation: sdRes.Incarnation()}
+			// The status of the balance tells a kept balance from a removed account, so the read
+			// waits for a run that is still writing it.
+			if path == BalancePath && pathRead.Status() == MVReadResultDependency {
+				s.recordDep(pathRead.DepIdx())
+			}
 			if path == BalancePath && pathRead.ValStatus() != ValueDeleted {
 				// A balance-preserving SELFDESTRUCT keeps the balance (its write is not
 				// stamped ValueDeleted); code, nonce and incarnation clear as in a normal
@@ -337,6 +342,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 					case StoragePath:
 						s.reads.SetStorage(addr, key, VersionedRead[uint256.Int]{ReadHeader: hdr})
 					case BalancePath:
+						hdr.wiped = true
 						s.reads.SetBalance(addr, VersionedRead[uint256.Int]{ReadHeader: hdr})
 					case NoncePath:
 						s.reads.SetNonce(addr, VersionedRead[uint64]{ReadHeader: hdr})
