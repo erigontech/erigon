@@ -682,10 +682,11 @@ func (s *executionPayloadBidService) isBidCompatibleWithHead(bid *cltypes.Execut
 			return bid.ParentBlockRoot == headRoot && bid.ParentBlockHash == headPayload.BlockHash, nil
 		}
 	}
-	headState, err := s.forkchoiceStore.GetStateAtBlockRoot(headRoot)
+	headState, err := s.forkchoiceStore.GetPooledStateAtBlockRoot(headRoot)
 	if err != nil || headState == nil {
 		return false, fmt.Errorf("%w: head state unavailable", errBidDependencyUnavailable)
 	}
+	defer s.forkchoiceStore.ReleaseOwnedState(headState)
 	if headState.Version() >= clparams.GloasVersion {
 		headBid := headState.GetLatestExecutionPayloadBid()
 		if headBid == nil {

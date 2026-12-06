@@ -963,13 +963,14 @@ func (b *blockService) computeBlockValidationContext(parentRoot common.Hash, slo
 		}
 	}
 
-	parentState, err := b.forkchoiceStore.GetStateAtBlockRoot(parentRoot)
+	parentState, err := b.forkchoiceStore.GetPooledStateAtBlockRoot(parentRoot)
 	if err != nil {
 		return nil, fmt.Errorf("%w: get parent block state: %w", ErrIgnore, err)
 	}
 	if parentState == nil {
 		return nil, fmt.Errorf("%w: parent block state not found", ErrIgnore)
 	}
+	defer b.forkchoiceStore.ReleaseOwnedState(parentState)
 	// The latest bid is read before advancing, as the fork upgrade may rewrite it.
 	bid := parentState.GetLatestExecutionPayloadBid()
 	if err := transition.DefaultMachine.ProcessSlots(parentState, slot); err != nil {
