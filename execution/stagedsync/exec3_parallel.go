@@ -2176,119 +2176,84 @@ func (result *execResult) calcFees(
 		}
 	}
 	if emitCoinbase {
-		{
-			// A fee credit revives an EOA coinbase a worker removed (EIP-161); retract the
-			// removal. A genuine contract self-destruct keeps its wipe.
-			if coinbaseSelfdestructed && !coinbaseWasContract {
-				addWrites.ClearSelfDestruct(result.Coinbase, taskVersion)
-			}
-			addWrites.SetBalance(result.Coinbase, &state.VersionedWrite[uint256.Int]{
+		// A ValuesPath sibling mirrors serial's implicit account creation on first credit,
+		// so a downstream tx reading the coinbase sees a record (else getAccount returns nil,
+		// Empty() is true, and a mid-tx CALL-with-value is charged a stale CallNewAccountGas).
+		// A live coinbase that already has a record can keep it.
+		cbLifecycle, _, _, _ := vm.AccountLifecycleAt(result.Coinbase, txIndex)
+		_, cbDeferred := result.DeferredCredits[result.Coinbase]
+		stableCoinbase := !chainRules.IsAmsterdam && burntAddr.IsNil() && !cbNonceWritten && !coinbaseHasCodeHashWrite && (coinbaseNonce != 0 || !coinbaseEmptyCodeHash)
+		skipAddress := (((vm.HasBAL || stableCoinbase) && !cbOverride) || cbDeferred) && coinbaseAcc != nil && !coinbaseNetDestructed && !coinbaseSelfdestructed && cbLifecycle == state.LifecycleLive
+		addrAcc := emitResolvedBalance(addWrites, vm, result.Coinbase, taskVersion, txIndex,
+			newCoinbaseBalance, coinbaseAcc, coinbaseNonce, coinbaseCodeHash,
+			coinbaseNetDestructed, coinbaseSelfdestructed, coinbaseWasContract, skipAddress, chainRules.IsAmsterdam)
+		// When the fee credit revives a coinbase absent from the committed domain, a
+		// CodeHashPath read resolves from its own cell, not the ValuesPath account — so
+		// without this sibling it reads back NilCodeHash instead of the revived account's
+		// EmptyCodeHash and a later EXTCODEHASH is wrong. Gated to revival cases: an
+		// unconditional emit would add a spurious block-access-list entry for a plain credit.
+		coinbaseRevivedCodeless := !chainRules.IsAmsterdam && !coinbaseHasCodeHashWrite && cbLifecycle == state.LifecycleRevived && addrAcc.CodeHash == accounts.EmptyCodeHash
+		if coinbaseAcc == nil || coinbaseNetDestructed || coinbaseRevivedCodeless {
+			addWrites.SetCodeHash(result.Coinbase, &state.VersionedWrite[accounts.CodeHash]{
 				WriteHeader: state.WriteHeader{
 					Address: result.Coinbase,
-					Path:    state.BalancePath,
+					Path:    state.CodeHashPath,
 					Version: taskVersion,
 				},
-				Val: newCoinbaseBalance,
+				Val: addrAcc.CodeHash,
 			})
-			// Emit a ValuesPath sibling so downstream txs reading this address see
-			// an account record. Serial's AddBalance implicitly creates the account on
-			// first credit; without mirroring that, getAccount returns nil for
-			// a freshly-credited coinbase and Empty() returns true — charging a stale
-			// CallNewAccountGas for a mid-tx CALL-with-value to the coinbase.
-			cbLifecycle, _, _, _ := vm.AccountLifecycleAt(result.Coinbase, txIndex)
-			// A live coinbase can keep its existing account record.
-			_, cbDeferred := result.DeferredCredits[result.Coinbase]
-			stableCoinbase := !chainRules.IsAmsterdam && burntAddr.IsNil() && !cbNonceWritten && !coinbaseHasCodeHashWrite && (coinbaseNonce != 0 || !coinbaseEmptyCodeHash)
-			skipAddress := (((vm.HasBAL || stableCoinbase) && !cbOverride) || cbDeferred) && coinbaseAcc != nil && !coinbaseNetDestructed && !coinbaseSelfdestructed && cbLifecycle == state.LifecycleLive
-			addrAcc := &accounts.Account{Balance: newCoinbaseBalance}
-			if coinbaseAcc != nil && !coinbaseNetDestructed {
-				addrAcc.Nonce = coinbaseAcc.Nonce
-				addrAcc.Incarnation = coinbaseAcc.Incarnation
-				addrAcc.CodeHash = coinbaseAcc.CodeHash
-			} else {
-				addrAcc.CodeHash = accounts.EmptyCodeHash
-				if !coinbaseNetDestructed {
-					addrAcc.Nonce = coinbaseNonce
-					addrAcc.CodeHash = coinbaseCodeHash
-				}
-			}
-			if !skipAddress {
-				addWrites.SetAccountValues(result.Coinbase, state.NewAccountValuesWrite(result.Coinbase, taskVersion, addrAcc))
-			}
-			// When the fee credit revives a coinbase absent from the committed domain,
-			// a CodeHashPath read resolves from its own cell, not the ValuesPath
-			// account — so without this sibling it reads back NilCodeHash instead of
-			// the revived account's EmptyCodeHash, and a later EXTCODEHASH is wrong. The
-			// per-path revival check needs a CodeHashPath write strictly above the
-			// destruct. Gated to revival cases: an unconditional emit would add a
-			// spurious block-access-list entry for an ordinary fee credit.
-			coinbaseRevivedCodeless := !chainRules.IsAmsterdam && !coinbaseHasCodeHashWrite && cbLifecycle == state.LifecycleRevived && addrAcc.CodeHash == accounts.EmptyCodeHash
-			if coinbaseAcc == nil || coinbaseNetDestructed || coinbaseRevivedCodeless {
-				addWrites.SetCodeHash(result.Coinbase, &state.VersionedWrite[accounts.CodeHash]{
-					WriteHeader: state.WriteHeader{
-						Address: result.Coinbase,
-						Path:    state.CodeHashPath,
-						Version: taskVersion,
-					},
-					Val: addrAcc.CodeHash,
-				})
-			}
-			// A fee credit reviving the coinbase leaves a stale pre-destruct nonce in the
-			// version-map floor; shadow it with the revived nonce so per-path commitment
-			// doesn't resurrect it. Skipped on a BAL block, where the nonce reset is not an
-			// access-list entry and emitting one would diverge from the sealed map.
-			if !chainRules.IsAmsterdam {
-				if fn, fres, fok := vm.ReadNonce(result.Coinbase, txIndex); fok && fres.Status() != state.MVReadResultNone && fn != addrAcc.Nonce {
-					addWrites.SetNonce(result.Coinbase, &state.VersionedWrite[uint64]{
-						WriteHeader: state.WriteHeader{
-							Address: result.Coinbase,
-							Path:    state.NoncePath,
-							Version: taskVersion,
-						},
-						Val: addrAcc.Nonce,
-					})
-				}
-			}
 		}
 	}
 	if emitBurnt {
-		// Retract a worker's EIP-161 removal of the burnt recipient that this fee credit
-		// revives (see the coinbase case above).
-		if burntSelfdestructed && !burntWasContract {
-			addWrites.ClearSelfDestruct(burntAddr, taskVersion)
-		}
-		addWrites.SetBalance(burntAddr, &state.VersionedWrite[uint256.Int]{
-			WriteHeader: state.WriteHeader{
-				Address: burntAddr,
-				Path:    state.BalancePath,
-				Version: taskVersion,
-			},
-			Val: newBurntBalance,
-		})
-		// Mirror the ValuesPath emission above for the burnt address.
-		burntAddrAcc := &accounts.Account{Balance: newBurntBalance}
-		if burntAcc != nil && !burntNetDestructed {
-			burntAddrAcc.Nonce = burntAcc.Nonce
-			burntAddrAcc.Incarnation = burntAcc.Incarnation
-			burntAddrAcc.CodeHash = burntAcc.CodeHash
-		} else {
-			burntAddrAcc.CodeHash = accounts.EmptyCodeHash
-			if !burntNetDestructed {
-				burntAddrAcc.Nonce = burntNonce
-			}
-		}
-		addWrites.SetAccountValues(burntAddr, state.NewAccountValuesWrite(burntAddr, taskVersion, burntAddrAcc))
-		if !chainRules.IsAmsterdam {
-			if fn, fres, fok := vm.ReadNonce(burntAddr, txIndex); fok && fres.Status() != state.MVReadResultNone && fn != burntAddrAcc.Nonce {
-				addWrites.SetNonce(burntAddr, &state.VersionedWrite[uint64]{
-					WriteHeader: state.WriteHeader{Address: burntAddr, Path: state.NoncePath, Version: taskVersion},
-					Val:         burntAddrAcc.Nonce,
-				})
-			}
-		}
+		emitResolvedBalance(addWrites, vm, burntAddr, taskVersion, txIndex,
+			newBurntBalance, burntAcc, burntNonce, accounts.EmptyCodeHash,
+			burntNetDestructed, burntSelfdestructed, burntWasContract, false, chainRules.IsAmsterdam)
 	}
 
 	return addWrites, nil
+}
+
+// emitResolvedBalance records the absolute writes for one relative-credit target whose
+// balance has already been resolved at the settled floor: the balance, a ValuesPath
+// account record (unless the live target already has one), the retraction of a worker's
+// EIP-161 removal that this credit revives, and a pre-Amsterdam nonce shadow. It returns
+// the composed account so a caller can emit target-specific siblings (the coinbase
+// revival codehash). This is the one per-target emit shared by the coinbase and burnt
+// fee credits (and, generalized, any deferred credit).
+func emitResolvedBalance(aw *state.WriteSet, vm *state.VersionMap, addr accounts.Address, ver state.Version, txIndex int,
+	newBalance uint256.Int, acc *accounts.Account, nonceFallback uint64, codeHashInElse accounts.CodeHash,
+	netDestructed, selfdestructed, wasContract, skipValuesPath, isAmsterdam bool) *accounts.Account {
+	if selfdestructed && !wasContract {
+		aw.ClearSelfDestruct(addr, ver)
+	}
+	aw.SetBalance(addr, &state.VersionedWrite[uint256.Int]{
+		WriteHeader: state.WriteHeader{Address: addr, Path: state.BalancePath, Version: ver},
+		Val:         newBalance,
+	})
+	addrAcc := &accounts.Account{Balance: newBalance}
+	if acc != nil && !netDestructed {
+		addrAcc.Nonce = acc.Nonce
+		addrAcc.Incarnation = acc.Incarnation
+		addrAcc.CodeHash = acc.CodeHash
+	} else {
+		addrAcc.CodeHash = accounts.EmptyCodeHash
+		if !netDestructed {
+			addrAcc.Nonce = nonceFallback
+			addrAcc.CodeHash = codeHashInElse
+		}
+	}
+	if !skipValuesPath {
+		aw.SetAccountValues(addr, state.NewAccountValuesWrite(addr, ver, addrAcc))
+	}
+	if !isAmsterdam {
+		if fn, fres, fok := vm.ReadNonce(addr, txIndex); fok && fres.Status() != state.MVReadResultNone && fn != addrAcc.Nonce {
+			aw.SetNonce(addr, &state.VersionedWrite[uint64]{
+				WriteHeader: state.WriteHeader{Address: addr, Path: state.NoncePath, Version: ver},
+				Val:         addrAcc.Nonce,
+			})
+		}
+	}
+	return addrAcc
 }
 
 func (result *execResult) finalizeTx(
