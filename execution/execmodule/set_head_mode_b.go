@@ -128,19 +128,11 @@ func (e *ExecModule) setHeadModeB(ctx context.Context, tx kv.TemporalRwTx, targe
 		return fmt.Errorf("SetHead mode B (unwind %d → %d): commit: %w", currentHead, targetBlock, err)
 	}
 
-	// Tx is durable. Execute the deferred FS / inventory / network
-	// ops. Errors here are best-effort (chain head has already moved;
-	// a stale torrent or undeleted .seg leftover is recoverable, not
-	// corrupting). The Unwinder logs internally on partial failure.
-	if err := e.unwinder.FinalizeUnwind(); err != nil {
-		e.logger.Warn("SetHead mode B: FinalizeUnwind returned an error (tx already committed)", "err", err, "targetBlock", targetBlock)
-	}
-	// Signal the txpool via the same StateChangeBatch{UNWIND} path
-	// mode-A uses (see set_head.go). Without this the pool's cacheView
-	// / lastSeenBlock / per-sender balances stay pinned to currentHead
-	// until the next forward FCU, which never sees the target block.
-	// Mode-B is the deeper rewind so the drift is more severe than the
-	// case that motivated the mode-A fix.
+	// Tx is durable, so the pool's view of the chain is now wrong.
+	// Signal it through the same StateChangeBatch{UNWIND} path mode-A
+	// uses (see set_head.go), before the deferred ops below: those take
+	// minutes on a deep unwind, and for all of them the pool would be
+	// serving and gossiping txns the target state cannot validate.
 	switch {
 	case targetHashErr != nil:
 		e.logger.Warn("SetHead mode B: cannot resolve target hash for dispatch (chain state was still committed)", "err", targetHashErr, "targetBlock", targetBlock)
@@ -150,6 +142,14 @@ func (e *ExecModule) setHeadModeB(ctx context.Context, tx kv.TemporalRwTx, targe
 		if err := e.dispatchUnwindNotifications(ctx, currentHead, targetBlock, targetHash); err != nil {
 			e.logger.Warn("SetHead mode B: dispatchUnwindNotifications failed (chain state was still committed)", "err", err, "targetBlock", targetBlock)
 		}
+	}
+
+	// Execute the deferred FS / inventory / network ops. Errors here are
+	// best-effort (chain head has already moved; a stale torrent or
+	// undeleted .seg leftover is recoverable, not corrupting). The
+	// Unwinder logs internally on partial failure.
+	if err := e.unwinder.FinalizeUnwind(); err != nil {
+		e.logger.Warn("SetHead mode B: FinalizeUnwind returned an error (tx already committed)", "err", err, "targetBlock", targetBlock)
 	}
 	// Shallow mode-B (target > frozen tip) doesn't trim any snapshot
 	// files — everything above target is in MDBX only. Signalling

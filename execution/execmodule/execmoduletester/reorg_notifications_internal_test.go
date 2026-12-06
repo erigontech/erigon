@@ -850,20 +850,25 @@ func TestSuccessiveSetHeadAnnouncesDeepUnwindTarget(t *testing.T) {
 		require.Equal(t, target.Hash(), rawdb.ReadHeadBlockHash(tx))
 		return nil
 	}))
-	pending := m.Notifications.Accumulator.Changes()
-	require.NotEmpty(t, pending)
-	require.Equal(t, target.Hash(), pending[len(pending)-1].BlockHash, "an omitted unwind must still record its committed target")
+	// SetHead announces the committed target itself rather than leaving it
+	// pending for the next forkchoice update: a pool that learns of the
+	// rewind later keeps serving and gossiping txns the target state can no
+	// longer validate. So the batch is already out here, and the accumulator
+	// it was recorded in is drained.
+	batch := waitForBatchWithHead(target.Hash())
+	require.True(t, batch.StateChangesIncomplete)
+	last := batch.ChangeBatch[len(batch.ChangeBatch)-1]
+	require.Equal(t, remoteproto.Direction_UNWIND, last.Direction)
+	require.Equal(t, target.Number.Uint64(), last.BlockHeight)
+	require.Equal(t, target.Time, last.BlockTime)
+	require.Equal(t, target.SlotNumber, last.SlotNumber)
 
+	// Settling on the same target changes nothing, so it announces nothing.
 	result, err = m.UpdateForkChoice(t.Context(), target)
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
 	m.ExecModule.WaitIdle(t.Context())
-	batch := waitForBatchWithHead(target.Hash())
-	require.True(t, batch.StateChangesIncomplete)
-	last := batch.ChangeBatch[len(batch.ChangeBatch)-1]
-	require.Equal(t, target.Number.Uint64(), last.BlockHeight)
-	require.Equal(t, target.Time, last.BlockTime)
-	require.Equal(t, target.SlotNumber, last.SlotNumber)
+	require.Empty(t, m.Notifications.Accumulator.Changes())
 }
 
 func TestBelowFinalityForkchoiceKeepsPendingNotifications(t *testing.T) {
