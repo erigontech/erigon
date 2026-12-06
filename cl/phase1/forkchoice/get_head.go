@@ -156,6 +156,18 @@ func (f *ForkChoiceStore) getHeadNode(viewAuxiliaryState auxiliaryStateView, try
 	if !f.rlockStore(try) {
 		return ForkChoiceNode{}, 0, errHeadWouldWait
 	}
+	// The cached head and the proposer boost belong to the last slot whose start has run. A try call leaves the slot
+	// start to the worker, because an epoch-start promotion can wait for checkpointStatesMu.
+	if f.deferredSlotStarts.hasPending() {
+		f.mu.RUnlock()
+		if try {
+			return ForkChoiceNode{}, 0, errHeadWouldWait
+		}
+		f.mu.Lock()
+		f.runDeferredSlotStartsLocked(false)
+		f.mu.Unlock()
+		f.mu.RLock()
+	}
 	if f.headHash != (common.Hash{}) {
 		head := ForkChoiceNode{Root: f.headHash, PayloadStatus: f.headPayloadStatus}
 		headSlot := f.headSlot
@@ -206,7 +218,8 @@ func (f *ForkChoiceStore) GetHeadNode() (ForkChoiceNode, uint64, error) {
 	return f.getHeadNode(nil, false)
 }
 
-// TryGetHeadNode is GetHeadNode that reports false instead of waiting for the store lock or loading a checkpoint state.
+// TryGetHeadNode is GetHeadNode that reports false instead of waiting for the store lock, loading a checkpoint state,
+// or running a deferred slot start.
 func (f *ForkChoiceStore) TryGetHeadNode() (ForkChoiceNode, bool) {
 	head, _, err := f.getHeadNode(nil, true)
 	return head, err == nil
@@ -632,10 +645,11 @@ func (f *ForkChoiceStore) preGloasHeadStandInLocked(justifiedCheckpoint solid.Ch
 }
 
 // headCheckpointToWarmLocked returns the justified checkpoint whose state headBeforeBlockPreGloasLocked would
-// build under f.mu for a pre-Gloas block of slot, so that the import can build it while f.mu is released.
-func (f *ForkChoiceStore) headCheckpointToWarmLocked(slot uint64) (solid.Checkpoint, bool) {
-	// A block already past the attestation deadline is late when it is applied too, so it gets no head.
-	if !f.beforeAttestationDeadline(slot, f.timeMs.Load()) || f.proposerBoostRoot.Load().(common.Hash) != (common.Hash{}) {
+// build under f.mu for a pre-Gloas block of slot called at storeTimeMs, so that the import can build it while
+// f.mu is released. It uses the same conditions as applyBlockImportLocked for taking that head.
+func (f *ForkChoiceStore) headCheckpointToWarmLocked(slot, storeTimeMs uint64) (solid.Checkpoint, bool) {
+	if !f.beforeAttestationDeadline(slot, storeTimeMs) || f.Slot() != slot ||
+		f.proposerBoostRoot.Load().(common.Hash) != (common.Hash{}) {
 		return solid.Checkpoint{}, false
 	}
 	justifiedCheckpoint := f.justifiedCheckpoint.Load().(solid.Checkpoint)
