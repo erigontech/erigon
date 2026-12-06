@@ -17,7 +17,6 @@
 package handler
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -135,7 +134,7 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 	}
 
 	var idxsStr []string
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxValidatorIdsRequestSize)).Decode(&idxsStr); err != nil {
+	if err := decodeValidatorIdsBody(w, r, &idxsStr); err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("could not decode request body: %w. request body is required", err))
 	}
 	if len(idxsStr) == 0 {
