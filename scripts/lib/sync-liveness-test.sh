@@ -61,6 +61,13 @@ check 2 "$(liveness_work_count "$probe_dir")" "work count includes subdirs"
 check 0 "$(liveness_work_count "$probe_dir/nope")" "work count of a missing dir"
 rm -rf "$probe_dir"
 
+
+# A dead node answers nothing, and the sync loop's empty-response path
+# prints nothing, so a crash reads as a slow poll until the hard deadline.
+liveness_node_alive $$ && echo "pass" >/dev/null || check alive dead "live pid reads alive"
+liveness_node_alive 999999 && check dead alive "dead pid reads dead"
+liveness_node_alive "" && echo "pass" >/dev/null || check alive dead "empty pid is not a death"
+
 if [[ $fails -gt 0 ]]; then
     echo "$fails failure(s)"
     exit 1

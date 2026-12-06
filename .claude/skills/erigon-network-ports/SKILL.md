@@ -21,6 +21,7 @@ When running multiple Erigon instances on the same machine, every listening port
 | `--port` | `30303` | TCP+UDP | DevP2P network listening port (all eth versions multiplexed) |
 | `--caplin.discovery.port` | `4000` | UDP | Caplin consensus DISCV5 discovery |
 | `--caplin.discovery.tcpport` | `4001` | TCP | Caplin consensus DISCV5 TCP |
+| `--caplin.discovery.quicport` | `4002` | UDP | Caplin libp2p QUIC transport. Caplin cascades a full node shutdown when this bind fails, so a second instance that leaves it at the default dies once it reaches Caplin startup |
 | `--sentinel.port` | `7777` | TCP | Sentinel (consensus p2p service) |
 | `--beacon.api.port` | `5555` | TCP | Beacon Chain REST API |
 | `--mcp.port` | `8553` | TCP | MCP (Model Context Protocol) RPC server |
@@ -50,6 +51,7 @@ Instance 2 (all ports offset by +100):
   --port=30403 \
   --caplin.discovery.port=4100 \
   --caplin.discovery.tcpport=4101 \
+  --caplin.discovery.quicport=4102 \
   --sentinel.port=7877 \
   --beacon.api.port=5655 \
   --mcp.port=8653

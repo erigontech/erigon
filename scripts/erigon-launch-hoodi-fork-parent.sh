@@ -40,5 +40,6 @@ exec "$BIN" \
   --http.port=19645 --authrpc.port=19651 --private.api.addr=127.0.0.1:11690 \
   --torrent.port=43469 --port=31603 \
   --caplin.discovery.port=4850 --caplin.discovery.tcpport=4851 \
+  --caplin.discovery.quicport=4852 \
   --sentinel.port=8590 --beacon.api.port=6360 --mcp.port=9360 \
   --log.console.verbosity=3 >"$LOG" 2>&1

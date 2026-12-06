@@ -47,3 +47,15 @@ liveness_work_count() {
     fi
     find "$snapdir" -type f 2>/dev/null | wc -l | tr -d ' '
 }
+
+# True while the node may still answer. An empty RPC reply alone is not a
+# death — the server is unreachable for a moment during startup too — so a
+# caller that sees one asks this before giving up. An empty pid means the
+# caller does not know which process to watch, which is not a death either.
+liveness_node_alive() {
+    local pid="$1"
+    if [[ -z "$pid" ]]; then
+        return 0
+    fi
+    kill -0 "$pid" 2>/dev/null
+}

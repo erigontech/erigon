@@ -153,7 +153,13 @@ force_perstep_commitment_rebuild() {
         sleep 30
         local now_hex now
         now_hex=$(eth_block_number)
-        [[ "$now_hex" == "null" || -z "$now_hex" ]] && continue
+        if [[ "$now_hex" == "null" || -z "$now_hex" ]]; then
+            if ! liveness_node_alive "$ELPID"; then
+                echo "  rebuild: erigon (pid $ELPID) exited — see $LOG"
+                return 1
+            fi
+            continue
+        fi
         now=$(hex_to_dec "$now_hex")
         # The CL refetches the unwound gap before the EL can execute any
         # of it, so head sits still while real work happens. Credit that
@@ -321,6 +327,12 @@ liveness_reset
 while [[ $(date +%s) -lt $sync_end ]]; do
     h_hex=$(eth_block_number)
     if [[ "$h_hex" == "null" || -z "$h_hex" ]]; then
+        # An unreachable node prints nothing on this path, so a crash
+        # would read as a slow poll until the hard deadline.
+        if ! liveness_node_alive "$ELPID"; then
+            echo "FAIL: erigon (pid $ELPID) exited during sync — see $LOG"
+            exit 1
+        fi
         sleep 5
         continue
     fi
