@@ -260,11 +260,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 	// writer overwrite the recorded read, so seal-time re-validation would compare the
 	// re-resolved version against itself and miss the divergence. Per-cell, not per-address:
 	// only the tx's own write to this exact cell takes precedence (via writeHit below).
-	// A committed read wants the pre-tx value, which is what the tx's first read of the cell
-	// recorded: a read after the tx's own write is served from the write set and not recorded.
-	// A tx that created or destroyed the account answers otherwise.
-	if !commited && !s.writes.Has(WriteHeader{Address: addr, Path: path, Key: key}) ||
-		commited && path == StoragePath && !s.wroteAccountLifecycle(addr) {
+	if !commited && !s.writes.Has(WriteHeader{Address: addr, Path: path, Key: key}) {
 		if prHeader, ok := s.reads.getHeader(addr, path, key); ok &&
 			(prHeader.Source == MapRead || prHeader.Source == StorageRead) {
 			r.outcome = outcomeReadSetHit
@@ -858,9 +854,9 @@ func seedOrigin(s *TransactionState, addr accounts.Address) (acc *accounts.Accou
 // read that the wrapper-level read-once fast path can return directly.
 func warmSource(src ReadSource) bool { return src == MapRead || src == StorageRead }
 
-// warmReadable reports whether addr has no own write this tx to any cell. It gates answers built
-// from several recorded cells of addr; a single-cell read needs only no own write to that cell,
-// as in readCore.
+// warmReadable reports whether addr has no journalled change (journal dirties). EndTransaction
+// clears the dirties but keeps the writes. It gates answers built from several recorded cells of
+// addr; a single-cell read checks only the own write to that cell, as in readCore.
 func (ts *TransactionState) warmReadable(addr accounts.Address) bool {
 	_, dirty := ts.journal.dirties[addr]
 	return !dirty
@@ -1466,6 +1462,9 @@ func readStateForSet(s *TransactionState, addr accounts.Address, key accounts.St
 
 // readCommittedState reads a storage slot with committed-view semantics.
 func readCommittedState(s *TransactionState, addr accounts.Address, key accounts.StorageKey) (uint256.Int, ReadSource, Version, error) {
+	// The pre-tx value is what the tx's first read of the slot recorded: a read after the tx's
+	// own write is served from the write set and not recorded. A tx that created or destroyed
+	// the account answers otherwise.
 	if !s.wroteAccountLifecycle(addr) {
 		if tr, ok := s.reads.GetStorage(addr, key); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
@@ -1511,8 +1510,6 @@ func readSelfDestruct(s *TransactionState, addr accounts.Address) (bool, ReadSou
 		if cc, ok := s.ownCreateContract(addr); ok && cc {
 			return false, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, nil
 		}
-	}
-	if _, own := s.writes.GetSelfDestruct(addr); !own {
 		if tr, ok := s.reads.GetSelfDestruct(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
