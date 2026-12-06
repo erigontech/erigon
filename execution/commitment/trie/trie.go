@@ -890,10 +890,10 @@ const maxStateNodeSize = 3 + 16*(1+length.Hash) + 1
 // AccountNode, and a child referred to by hash is a HashNode. It refuses a
 // node no state trie holds there: one longer than maxStateNodeSize or not
 // in its canonical encoding, a leaf not ending at its key's 64 nibbles, a
-// node below them, an extension ending at neither a branch nor a hash, a
-// branch holding a value or fewer than two children, a storage value not of
-// 1 to 32 bytes without a leading zero, or an account trie's leaf holding no
-// account.
+// node below them, an extension without nibbles or ending at neither a
+// branch nor a hash, a branch holding a value or fewer than two children, a
+// storage value not of 1 to 32 bytes without a leading zero, or an account
+// trie's leaf holding no account.
 func DecodeStateNode(enc []byte, depth int, storage bool) (Node, int, error) {
 	if len(enc) > maxStateNodeSize {
 		return nil, 0, fmt.Errorf("node of %d bytes, over %d", len(enc), maxStateNodeSize)
@@ -931,7 +931,10 @@ func stateNode(n Node, depth, end int, storage bool) (int, error) {
 	switch n := n.(type) {
 	case *ShortNode:
 		if !nibbles.HasTerm(n.Key) {
-			if depth+len(n.Key) >= end {
+			switch {
+			case len(n.Key) == 0:
+				return 0, errors.New("extension without nibbles")
+			case depth+len(n.Key) >= end:
 				return 0, misplaced(n, depth, end)
 			}
 			switch n.Val.(type) {
@@ -1115,16 +1118,12 @@ func decodeTrieShort(elems []byte) (*ShortNode, error) {
 		}, nil
 	}
 
-	key := kb.ToHex()
-	if len(key) == 0 {
-		return nil, errors.New("extension without nibbles")
-	}
 	val, _, err := decodeTrieRef(rest)
 	if err != nil {
 		return nil, err
 	}
 	return &ShortNode{
-		Key: key,
+		Key: kb.ToHex(),
 		Val: val,
 	}, nil
 }
