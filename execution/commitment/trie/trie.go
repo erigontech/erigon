@@ -888,11 +888,12 @@ const maxStateNodeSize = 3 + 16*(1+length.Hash) + 1
 // a storage trie if storage, and counts the branches, extensions and leaves
 // it holds, embedded ones included: an account trie's leaf holds an
 // AccountNode, and a child referred to by hash is a HashNode. It refuses a
-// node no state trie holds there: one longer than maxStateNodeSize, a leaf
-// not ending at its key's 64 nibbles, a node below them, an extension ending
-// at neither a branch nor a hash, a branch holding a value or fewer than two
-// children, a storage value not of 1 to 32 bytes without a leading zero, or
-// an account trie's leaf holding no account.
+// node no state trie holds there: one longer than maxStateNodeSize or not
+// in its canonical encoding, a leaf not ending at its key's 64 nibbles, a
+// node below them, an extension ending at neither a branch nor a hash, a
+// branch holding a value or fewer than two children, a storage value not of
+// 1 to 32 bytes without a leading zero, or an account trie's leaf holding no
+// account.
 func DecodeStateNode(enc []byte, depth int, storage bool) (Node, int, error) {
 	if len(enc) > maxStateNodeSize {
 		return nil, 0, fmt.Errorf("node of %d bytes, over %d", len(enc), maxStateNodeSize)
@@ -908,6 +909,17 @@ func DecodeStateNode(enc []byte, depth int, storage bool) (Node, int, error) {
 	nodes, err := stateNode(n, depth, end, storage)
 	if err != nil {
 		return nil, 0, err
+	}
+	// The decoder takes some encodings alike, such as a leaf value it keeps
+	// raw or bytes past the list; a state trie holds the canonical one only.
+	h := newHasher(false)
+	defer returnHasherToPool(h)
+	canonical, err := h.hashChildren(n, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !bytes.Equal(canonical, enc) {
+		return nil, 0, errors.New("node not in its canonical encoding")
 	}
 	return n, nodes, nil
 }
@@ -1089,16 +1101,13 @@ func decodeTrieShort(elems []byte) (*ShortNode, error) {
 			return nil, err
 		}
 		// Decode the inner RLP string to get the raw value
-		rawVal, trailing, err := rlp.SplitString(val)
+		rawVal, _, err := rlp.SplitString(val)
 		if err != nil {
 			// If inner decode fails, value might be empty or already raw
 			return &ShortNode{
 				Key: kb.ToHex(),
 				Val: ValueNode(val),
 			}, nil
-		}
-		if len(trailing) > 0 {
-			return nil, errors.New("leaf value with trailing bytes")
 		}
 		return &ShortNode{
 			Key: kb.ToHex(),
