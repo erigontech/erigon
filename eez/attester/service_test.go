@@ -35,6 +35,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/erigontech/erigon/common"
@@ -651,6 +652,27 @@ func TestSessionControlsAreQuiet(t *testing.T) {
 	}
 	require.Positive(t, resumes)
 	require.Equal(t, before, rejections(codes.Unimplemented).GetValueUint64())
+}
+
+// TestUnknownOperationsAreUnsupported: a frame of an operation added after
+// this build, which decodes without a kind, is refused as unsupported, not
+// malformed.
+func TestUnknownOperationsAreUnsupported(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	ss := newSession(t, w)
+	ready, _ := ss.handle(t.Context(), w.begin(t))
+	require.NotNil(t, ready.GetReady())
+	enc, err := proto.Marshal(&provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2})
+	require.NoError(t, err)
+	enc = protowire.AppendBytes(protowire.AppendTag(enc, 10, protowire.BytesType), nil)
+	f := new(provepb.ClientFrame)
+	require.NoError(t, proto.Unmarshal(enc, f))
+	require.Nil(t, f.GetKind())
+	r, done := ss.handle(t.Context(), f)
+	require.False(t, done)
+	require.Equal(t, int32(codes.Unimplemented), r.GetRejected().GetCode())
+	require.Equal(t, ready.SessionId, r.SessionId)
+	require.True(t, full(ss.client.client.malformed, time.Now()))
 }
 
 // TestRefusalWarningsAreBounded: a client's refusals log as warnings at a

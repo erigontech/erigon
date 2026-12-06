@@ -334,6 +334,7 @@ func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb
 	case *provepb.ClientFrame_Finalize:
 		return ss.finalize(ctx, f, k.Finalize)
 	default:
+		// A frame of an operation newer than this build decodes without a kind.
 		return ss.reject(f, true, unsupported("operation not supported")), false
 	}
 }
