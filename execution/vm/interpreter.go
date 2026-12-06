@@ -237,7 +237,7 @@ func (evm *EVM) getCallContext(contract *Contract, input []byte, gas mdgas.MdGas
 	ctx.input = input
 	prevHash, prevAnalysis := ctx.Contract.CodeHash, ctx.Contract.analysis
 	ctx.Contract = *contract
-	if ctx.Contract.analysis == nil && !ctx.Contract.CodeHash.IsZero() && prevHash == ctx.Contract.CodeHash {
+	if !ctx.Contract.CodeHash.IsZero() && prevHash == ctx.Contract.CodeHash {
 		ctx.Contract.analysis = prevAnalysis
 	}
 	return ctx
