@@ -736,3 +736,21 @@ func TestVisibleFilesAligned_HistoryGapLowersEveryListWithoutDependencies(t *tes
 
 	requireVisibleEnd(t, agg, alignStepSize)
 }
+
+// A minimal-prune node keeps only recent index files, so a deep unwind caps the
+// view below the oldest one. Having nothing at or below the cap is not a gap.
+func TestVisibleFilesAligned_IndexPrunedAboveTheCapDoesNotCut(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	generateStateFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}})
+	generateCommitmentFile(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}})
+	generateStandaloneIIFiles(t, agg.Dirs(), []testFileRange{{2, 3}})
+	require.NoError(t, agg.OpenFolder(db))
+
+	at := agg.BeginFilesRo()
+	defer at.Close()
+	for _, d := range kv.StateDomains {
+		require.EqualValues(t, 2*alignStepSize, at.d[d].files.EndTxNum(), "domain %s", d)
+	}
+}

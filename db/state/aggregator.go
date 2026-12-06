@@ -2517,15 +2517,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 	// buildVisible builds every list up to toTxNum and returns the lowest end among the enabled, aligned lists that have files.
 	buildVisible := func(toTxNum uint64) (next *aggregatorVisible, lowestEnd uint64) {
 		next, lowestEnd = &aggregatorVisible{}, toTxNum
-		// lower checks only where a list stops: history and index lists may start past 0, because Retire removes their oldest files.
-		lower := func(dirty *DirtyFiles, visible visibleFiles) {
-			if dirty.Len() > 0 {
-				lowestEnd = min(lowestEnd, contiguousEnd(visible))
-			}
-		}
-		// values files are never retired, so an optional values list (receipt, rcache) must not start
-		// past its first file on disk; it can start past 0 when it is enabled on a synced node
-		lowerToFirstFile := func(dirty *DirtyFiles, visible visibleFiles) {
+		firstStartOnDisk := func(dirty *DirtyFiles) uint64 {
 			firstStart := uint64(math.MaxUint64)
 			dirty.Scan(func(f *FilesItem) bool {
 				if !f.canDelete.Load() {
@@ -2533,6 +2525,19 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 				}
 				return true
 			})
+			return firstStart
+		}
+		// lower checks only where a list stops: history and index lists may start past 0, because Retire removes their oldest files.
+		// A list whose every file starts at or above the cap has nothing below the cap to stop, so it cannot evidence a gap there.
+		lower := func(dirty *DirtyFiles, visible visibleFiles) {
+			if firstStartOnDisk(dirty) < toTxNum {
+				lowestEnd = min(lowestEnd, contiguousEnd(visible))
+			}
+		}
+		// values files are never retired, so an optional values list (receipt, rcache) must not start
+		// past its first file on disk; it can start past 0 when it is enabled on a synced node
+		lowerToFirstFile := func(dirty *DirtyFiles, visible visibleFiles) {
+			firstStart := firstStartOnDisk(dirty)
 			if len(visible) > 0 && visible[0].startTxNum > firstStart {
 				lowestEnd = min(lowestEnd, firstStart)
 			}
