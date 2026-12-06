@@ -362,6 +362,30 @@ func TestFrameTransactionFeeBudget(t *testing.T) {
 	}
 }
 
+func TestFrameTransactionKeyedNonceRefill(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	ibs := evm.TransactionState()
+	tx.NonceKeys = []uint256.Int{{1}}
+	manager := accounts.InternAddress(types.FrameNonceManager)
+	slot := types.FrameNonceSlot(tx.SenderAddress, tx.NonceKeys[0])
+	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
+	// The canonical manager code always reverts, so a sender frame that calls it cannot touch the key.
+	require.NoError(t, ibs.SetCode(manager, types.FrameNonceManagerCode, tracing.CodeChangeUnspecified))
+	tx.Frames = []types.Frame{
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000, State: params.StateGasPerStorageSet}},
+		{Mode: types.FrameSender, Target: &types.FrameNonceManager, Limits: mdgas.MdGas{Execution: 20_000}},
+	}
+	result, err := applyFrameTest(t, evm, tx)
+	require.NoError(t, err)
+	require.ErrorIs(t, result.Err, vm.ErrExecutionReverted)
+	require.EqualValues(t, params.StateGasPerStorageSet, result.FrameReceipts[0].GasUsed.State)
+	require.Zero(t, result.FrameReceipts[1].GasUsed.State)
+	require.EqualValues(t, params.StateGasPerStorageSet, result.BlockStateGasUsed)
+	sequence, err := ibs.GetState(manager, accounts.InternKey(slot))
+	require.NoError(t, err)
+	require.Equal(t, uint256.Int{1}, sequence)
+}
+
 func TestFrameTransactionRPCNonceCheck(t *testing.T) {
 	for _, keyed := range []bool{false, true} {
 		for _, checkNonce := range []bool{false, true} {
