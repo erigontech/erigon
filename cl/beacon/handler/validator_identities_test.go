@@ -287,3 +287,30 @@ func TestHistoricalValidatorIdentitiesRetainedTableWithoutReplay(t *testing.T) {
 	want := preState.ValidatorSet().Get(0).PublicKey()
 	require.Equal(t, want[:], []byte(response.Data[0].Pubkey))
 }
+
+func TestHistoricalValidatorRoutesWithoutArchiveAnswerNotFound(t *testing.T) {
+	db, blocks, _, preState, postState, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	slot := blocks[len(blocks)-1].Block.Slot
+	fcu.HeadSlotVal = postState.Slot()
+	fcu.FinalizedSlotVal = slot + 1
+	lowest := slot + 1
+	fcu.LowestAvailableSlotVal = &lowest
+	var table *state_accessors.StaticValidatorTable
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		var err error
+		table, err = state_accessors.LoadStaticValidatorTable(tx, false, false)
+		return err
+	}))
+	h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, nil, table, preState, nil, h.syncedData)
+	for _, tc := range []struct{ name, method, path string }{
+		{"attestation rewards", http.MethodPost, "/eth/v1/beacon/rewards/attestations/2"},
+		{"lighthouse inclusion global", http.MethodGet, "/lighthouse/validator_inclusion/3/global"},
+		{"lighthouse inclusion validator", http.MethodGet, "/lighthouse/validator_inclusion/3/0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body := dutiesSpecStatusRequest(t, h, tc.method, tc.path, "")
+			require.Equal(t, http.StatusNotFound, status, body)
+			require.Contains(t, body, state_accessors.ErrValidatorTableHistoryDisabled.Error())
+		})
+	}
+}
