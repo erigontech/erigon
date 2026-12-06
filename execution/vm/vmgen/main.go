@@ -114,7 +114,7 @@ func coldOps() []fastOp {
 		return fastOp{name: name, execute: execute, gas: "GasFastestStep", pop: pop, push: 1}
 	}
 	ops := []fastOp{
-		fastOp{name: "SIGNEXTEND", execute: "opSignExtend", gas: "GasFastStep", pop: 2, push: 1},
+		{name: "SIGNEXTEND", execute: "opSignExtend", gas: "GasFastStep", pop: 2, push: 1},
 		alu("SLT", "opSlt", 2),
 		alu("SGT", "opSgt", 2),
 		alu("OR", "opOr", 2),
