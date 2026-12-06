@@ -95,7 +95,7 @@ type Receipt struct {
 	// derivedBloom caches LogsBloom; Bloom is never written because cached receipts are shared.
 	derivedBloom atomic.Pointer[Bloom]
 
-	// encodedLogs is Logs.RLPList() of Logs, built once with the logs; nil means the encoders encode Logs.
+	// encodedLogs is Logs.RLPList() of Logs, set when the receipt is published; nil means the encoders encode Logs.
 	encodedLogs []byte
 }
 
@@ -147,7 +147,6 @@ type storedReceiptRLP struct {
 // The input must keep the existing per-frame log counts and order.
 func (r *Receipt) SetLogs(logs Logs) {
 	r.Logs = logs
-	r.encodedLogs = nil
 	for i := range r.FrameReceipts {
 		if n := len(r.FrameReceipts[i].Logs); n > 0 {
 			r.FrameReceipts[i].Logs = logs[:n:n]
@@ -218,7 +217,8 @@ func (r *Receipt) encodeConsensus(w io.Writer) error {
 	return r.encodeLogs(logsPayload, w, b[:])
 }
 
-// SetEncodedLogs gives the receipt enc = Logs.RLPList() of the logs it holds, so its encoders copy it.
+// SetEncodedLogs gives the receipt enc = Logs.RLPList() of the logs it holds, so its encoders copy it. Logs are final
+// before publish, so the bytes stay valid.
 func (r *Receipt) SetEncodedLogs(enc []byte) { r.encodedLogs = enc }
 
 // logsListLen is the encoded length of the receipt's log list.
