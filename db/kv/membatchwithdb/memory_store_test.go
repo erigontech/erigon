@@ -192,7 +192,7 @@ func TestMemStore_CursorWriteDuringIteration(t *testing.T) {
 
 func TestMemStore_DupSort(t *testing.T) {
 	s := newMemStore()
-	table := kv.TblAccountVals // known dupsort table
+	table := kv.TblAccountHistoryVals // known dupsort table
 
 	// Insert multiple values for same key
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val1")))
@@ -237,7 +237,7 @@ func TestMemStore_DupSort(t *testing.T) {
 
 func TestMemStore_DupSortSeekBothRange(t *testing.T) {
 	s := newMemStore()
-	table := kv.TblAccountVals
+	table := kv.TblAccountHistoryVals
 
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val1")))
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val3")))
@@ -259,7 +259,7 @@ func TestMemStore_DupSortSeekBothRange(t *testing.T) {
 
 func TestMemStore_DupSortFirstLastDup(t *testing.T) {
 	s := newMemStore()
-	table := kv.TblAccountVals
+	table := kv.TblAccountHistoryVals
 
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val1")))
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val2")))
@@ -286,7 +286,7 @@ func TestMemStore_DupSortFirstLastDup(t *testing.T) {
 
 func TestMemStore_DupSortDelete(t *testing.T) {
 	s := newMemStore()
-	table := kv.TblAccountVals
+	table := kv.TblAccountHistoryVals
 
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val1")))
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val2")))
@@ -501,9 +501,9 @@ func TestMemStore_MoveAfterDelete(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newMemStore()
 			for _, pair := range [][2]string{{"A", "1"}, {"A", "2"}, {"A", "3"}, {"B", "1"}} {
-				require.NoError(t, s.Put(kv.TblAccountVals, []byte(pair[0]), []byte(pair[1])))
+				require.NoError(t, s.Put(kv.TblAccountHistoryVals, []byte(pair[0]), []byte(pair[1])))
 			}
-			c := s.newCursor(kv.TblAccountVals)
+			c := s.newCursor(kv.TblAccountHistoryVals)
 			defer c.Close()
 			k, v, err := c.SeekBothExact([]byte(tc.key), []byte(tc.value))
 			require.NoError(t, err)
@@ -539,9 +539,9 @@ func TestMemStore_NextDupPastLastDuplicate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newMemStore()
 			for _, pair := range [][2]string{{"A", "1"}, {"A", "2"}, {"A", "3"}, {"B", "1"}, {"B", "2"}} {
-				require.NoError(t, s.Put(kv.TblAccountVals, []byte(pair[0]), []byte(pair[1])))
+				require.NoError(t, s.Put(kv.TblAccountHistoryVals, []byte(pair[0]), []byte(pair[1])))
 			}
-			c := s.newCursor(kv.TblAccountVals)
+			c := s.newCursor(kv.TblAccountHistoryVals)
 			defer c.Close()
 			_, _, err := c.SeekBothExact([]byte(tc.key), []byte(tc.value))
 			require.NoError(t, err)
@@ -569,9 +569,9 @@ func TestMemStore_CurrentAfterDelete(t *testing.T) {
 		wantKey   []byte
 		wantValue []byte
 	}{
-		{"next entry", kv.TblAccountVals, "A", "2", []byte("A"), []byte("3")},
-		{"next key", kv.TblAccountVals, "A", "3", []byte("B"), []byte("1")},
-		{"last entry", kv.TblAccountVals, "B", "1", nil, nil},
+		{"next entry", kv.TblAccountHistoryVals, "A", "2", []byte("A"), []byte("3")},
+		{"next key", kv.TblAccountHistoryVals, "A", "3", []byte("B"), []byte("1")},
+		{"last entry", kv.TblAccountHistoryVals, "B", "1", nil, nil},
 		{"non-dupsort", kv.HeaderNumber, "A", "3", []byte("B"), []byte("1")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -607,7 +607,7 @@ func TestMemStore_CurrentAfterDelete(t *testing.T) {
 
 func TestMemStore_DeleteExact(t *testing.T) {
 	s := newMemStore()
-	table := kv.TblAccountVals // dupsort
+	table := kv.TblAccountHistoryVals // dupsort
 
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val1")))
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val2")))
@@ -865,7 +865,7 @@ func TestMemStore_ConcurrentRangeAndWrite(t *testing.T) {
 
 func TestMemStore_ConcurrentDupSort(t *testing.T) {
 	s := newMemStore()
-	table := kv.TblAccountVals // dupsort table
+	table := kv.TblAccountHistoryVals // dupsort table
 
 	// Pre-populate
 	for i := range 10 {
@@ -910,7 +910,7 @@ func TestMemStore_ConcurrentDupSort(t *testing.T) {
 }
 
 func TestMemStore_DeleteCurrentAfterDelete(t *testing.T) {
-	for _, table := range []string{kv.TblAccountVals, kv.HeaderNumber} {
+	for _, table := range []string{kv.TblAccountHistoryVals, kv.HeaderNumber} {
 		t.Run(table, func(t *testing.T) {
 			s := newMemStore()
 			for _, k := range []string{"A", "B", "C"} {

@@ -1201,3 +1201,30 @@ func TestPreparationTickBeforeFirstHeadState(t *testing.T) {
 		require.EqualValues(t, 2, outcome.GetValue()-before, "before first head state: GetHead calls %d, stale_head ticks %.0f", observed.getHeadCalls, stale.GetValue()-staleBefore)
 	})
 }
+
+func TestPayloadBuildFinalityHashesAfterCheckpointSync(t *testing.T) {
+	for _, anchorHash := range []common.Hash{{1}, {}} {
+		t.Run(anchorHash.Hex(), func(t *testing.T) {
+			anchor, handler, _, _, _ := setupGloasPreparationTest(t)
+			parentHash := common.Hash{2}
+			anchor.SetLatestBlockHash(anchorHash)
+			anchor.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{ParentBlockHash: anchorHash})
+			synced := synced_data.NewSyncedDataManager(handler.beaconChainCfg, true)
+			graph, err := fork_graph.NewForkGraphDisk(anchor, synced, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+			require.NoError(t, err)
+			clock := eth_clock.NewEthereumClock(anchor.GenesisTime(), anchor.GenesisValidatorsRoot(), handler.beaconChainCfg)
+			store, err := forkchoice.NewForkChoiceStore(clock, anchor, nil, pool.NewOperationsPool(handler.beaconChainCfg), graph, handler.emitters, synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), handler.validatorParams, false, nil)
+			require.NoError(t, err)
+			handler.forkchoiceStore = store
+			require.Empty(t, store.GetFinalizedExecutionHash(anchor.FinalizedCheckpoint().Root))
+
+			finalized, safe := handler.payloadBuildFinalityHashes(anchor, store.AnchorRoot(), parentHash)
+			require.Equal(t, parentHash, finalized, "disabled FCR preserves the existing fallback")
+			require.Equal(t, parentHash, safe)
+			store.EnableFastConfirmation(anchor.CurrentJustifiedCheckpoint())
+			finalized, safe = handler.payloadBuildFinalityHashes(anchor, store.AnchorRoot(), parentHash)
+			require.Equal(t, anchorHash, finalized)
+			require.Equal(t, anchorHash, safe)
+		})
+	}
+}
