@@ -257,57 +257,54 @@ func TestNodeLimit(t *testing.T) {
 // TestNodeLimitCountsEmbeddedNodes: the nodes a witness node embeds count
 // against the decode limit.
 func TestNodeLimitCountsEmbeddedNodes(t *testing.T) {
-	enc := func(items ...any) []byte {
-		b, err := rlp.EncodeToBytes(items)
-		require.NoError(t, err)
-		return b
-	}
 	key := crypto.Keccak256(slot1[:])
-	nibble := func(i int) int { return int(key[i/2]>>(4*(1-i%2))) & 0xf }
+	path := keyPath(key)
 	// An extension of the slot's first 62 nibbles leads to a branch embedding
 	// two branches of two leaves each, one leaf ending at the slot.
-	leaf := rlp.RawValue(enc([]byte{0x20}, []byte{1}))
+	leaf := rlp.RawValue(encodeList(t, []byte{0x20}, []byte{1}))
 	inner := slices.Repeat([]any{[]byte{}}, 17)
-	inner[nibble(63)], inner[nibble(63)^1] = leaf, leaf
+	inner[path[63]], inner[path[63]^1] = leaf, leaf
 	outer := slices.Repeat([]any{[]byte{}}, 17)
-	outer[nibble(62)] = rlp.RawValue(enc(inner...))
-	outer[nibble(62)^1] = outer[nibble(62)]
-	branch := enc(outer...)
-	ext := enc(append([]byte{0}, key[:31]...), crypto.Keccak256(branch))
+	outer[path[62]] = rlp.RawValue(encodeList(t, inner...))
+	outer[path[62]^1] = outer[path[62]]
+	branch := encodeList(t, outer...)
+	ext := encodeList(t, append([]byte{0}, key[:31]...), crypto.Keccak256(branch))
 
-	aliceHash := crypto.Keccak256Hash(alice[:])
-	tr := trie.New(common.Hash{})
-	tr.UpdateAccount(aliceHash[:], withRoot(eoa(), crypto.Keccak256Hash(ext)))
-	nodes, err := tr.RLPEncode()
-	require.NoError(t, err)
-	read := func(maxNodes int) (uint256.Int, error) {
-		ws, err := newWitnessState(append(nodes, ext, branch), nil, tr.Hash(), maxNodes)
-		require.NoError(t, err)
-		v, _, err := ws.ReadAccountStorage(accounts.InternAddress(alice), accounts.InternKey(slot1))
-		return v, err
-	}
 	// The account's leaf, the extension, and the branch's seven nodes.
-	v, err := read(9)
+	v, err := readSlot1(t, 9, ext, branch)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), v.Uint64())
-	_, err = read(8)
+	_, err = readSlot1(t, 8, ext, branch)
 	require.ErrorIs(t, err, errNodeLimit)
 }
 
 // TestWitnessLeavesEndAtTheKey: a storage trie whose root is a leaf ending
 // short of a slot's 64 nibbles is refused at the read, not met by a write.
 func TestWitnessLeavesEndAtTheKey(t *testing.T) {
-	leaf, err := rlp.EncodeToBytes([][]byte{{0x20}, {1}})
-	require.NoError(t, err)
+	_, err := readSlot1(t, 0, encodeList(t, []byte{0x20}, []byte{1}))
+	require.ErrorContains(t, err, "at nibble 64 of keys ending at 128")
+}
+
+// readSlot1 reads alice's slot 1, decoding at most maxNodes, from a witness
+// whose storage trie holds storage, its root first.
+func readSlot1(t *testing.T, maxNodes int, storage ...[]byte) (uint256.Int, error) {
+	t.Helper()
 	aliceHash := crypto.Keccak256Hash(alice[:])
 	tr := trie.New(common.Hash{})
-	tr.UpdateAccount(aliceHash[:], withRoot(eoa(), crypto.Keccak256Hash(leaf)))
+	tr.UpdateAccount(aliceHash[:], withRoot(eoa(), crypto.Keccak256Hash(storage[0])))
 	nodes, err := tr.RLPEncode()
 	require.NoError(t, err)
-	ws, err := newWitnessState(append(nodes, leaf), nil, tr.Hash(), 0)
+	ws, err := newWitnessState(append(nodes, storage...), nil, tr.Hash(), maxNodes)
 	require.NoError(t, err)
-	_, _, err = ws.ReadAccountStorage(accounts.InternAddress(alice), accounts.InternKey(slot1))
-	require.ErrorContains(t, err, "at nibble 64 of keys ending at 128")
+	v, _, err := ws.ReadAccountStorage(accounts.InternAddress(alice), accounts.InternKey(slot1))
+	return v, err
+}
+
+func encodeList(t *testing.T, items ...any) []byte {
+	t.Helper()
+	enc, err := rlp.EncodeToBytes(items)
+	require.NoError(t, err)
+	return enc
 }
 
 // nibbles returns the first two nibbles of slot's key in alice's storage trie.
