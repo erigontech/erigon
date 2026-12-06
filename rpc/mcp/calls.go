@@ -246,6 +246,9 @@ var allowedTracers = map[string]struct{}{
 	"noopTracer":              {},
 }
 
+// allowedTracerNames lists allowedTracers in sorted order, for the tracer parameter and its error.
+var allowedTracerNames = strings.Join(slices.Sorted(maps.Keys(allowedTracers)), ", ")
+
 // tracerConfig returns the debug_trace* config argument. The default is
 // callTracer rather than the RPC default (struct logger) because full opcode
 // logs are far too large for an MCP client's context; pass tracer="" to get
@@ -256,8 +259,7 @@ func tracerConfig(req mcp.CallToolRequest) (map[string]any, bool, error) {
 		return nil, false, nil
 	}
 	if _, ok := allowedTracers[tracer]; !ok {
-		allowed := slices.Sorted(maps.Keys(allowedTracers))
-		return nil, false, fmt.Errorf("unsupported tracer %q; allowed: %s", tracer, strings.Join(allowed, ", "))
+		return nil, false, fmt.Errorf("unsupported tracer %q; allowed: %s", tracer, allowedTracerNames)
 	}
 	return map[string]any{"tracer": tracer}, true, nil
 }
@@ -500,8 +502,7 @@ func rpcToolCalls() []toolCall {
 	optBlockNumberParam := param{name: "blockNumber", desc: "Block number (default: latest)", kind: pBlockNum, def: "latest"}
 	blockHashParam := param{name: "blockHash", desc: "Block hash", kind: pString, required: true}
 	txHashParam := param{name: "txHash", desc: "Transaction hash", kind: pString, required: true}
-	tracerParam := param{name: "tracer", desc: "Built-in tracer: " + strings.Join(slices.Sorted(maps.Keys(allowedTracers)), ", ") +
-		" (default: callTracer; empty string for raw struct logs)", kind: pString, def: "callTracer"}
+	tracerParam := param{name: "tracer", desc: "Built-in tracer: " + allowedTracerNames + " (default: callTracer; empty string for raw struct logs)", kind: pString, def: "callTracer"}
 	addressParam := param{name: "address", desc: "Address", kind: pString, required: true}
 	fullTxParam := param{name: "fullTransactions", desc: "Return full tx objects", kind: pBool}
 
