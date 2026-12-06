@@ -19,6 +19,7 @@ package v3
 import (
 	"context"
 	"fmt"
+	"math/bits"
 	"runtime"
 	"slices"
 	"sync"
@@ -268,7 +269,7 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 		}
 	}
 	slices.Sort(remaining)
-	parallelFor(len(remaining), workers, 1024, func(k int) { encode(remaining[k]) })
+	parallelFor(len(remaining), accountWorkers, 1024, func(k int) { encode(remaining[k]) })
 	var groups [16][]int
 	var rest []int
 	for _, i := range remaining {
@@ -279,15 +280,34 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 		if plan.skip {
 			continue
 		}
-		nib := plan.entry.hashedKey[0]
-		if child := root.child(int(nib)); !plan.delete && len(root.path) == 0 && child != nil && len(child.path) == len(root.path)+1 {
-			groups[nib] = append(groups[nib], i)
+		if plan.delete || len(root.path) != 0 {
+			rest = append(rest, i)
 			continue
 		}
-		rest = append(rest, i)
+		nib := plan.entry.hashedKey[0]
+		groups[nib] = append(groups[nib], i)
 	}
+	children := root.childMask
+	for nib, group := range groups {
+		if len(group) != 0 {
+			children |= 1 << nib
+		}
+	}
+	for nib, group := range groups {
+		if len(group) == 0 {
+			continue
+		}
+		if root.childMask&(1<<nib) == 0 && bits.OnesCount16(children) > 1 && plans[group[0]].entry.hashedKey[1] != plans[group[len(group)-1]].entry.hashedKey[1] {
+			root.setChild(nib, fork([]byte{byte(nib)}))
+		}
+		if child := root.child(nib); child == nil || len(child.path) != 1 {
+			rest = append(rest, group...)
+			groups[nib] = nil
+		}
+	}
+	slices.Sort(rest)
 	var groupErrs [16]error
-	parallelFor(16, min(workers, (len(remaining)+1023)/1024), 1, func(nib int) {
+	parallelFor(16, min(accountWorkers, (len(remaining)+1023)/1024), 1, func(nib int) {
 		for _, i := range groups[nib] {
 			if err := insert(root, plans[i].entry.hashedKey, plans[i].value); err != nil {
 				groupErrs[nib] = err
