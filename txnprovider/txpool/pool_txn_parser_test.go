@@ -652,6 +652,36 @@ func TestParseTransactionRejectsEmptyBlobHashes(t *testing.T) {
 	}
 }
 
+func TestParseTransactionRejectsInvalidFrameNonceKeys(t *testing.T) {
+	chainID := uint256.NewInt(1)
+	for _, tc := range []struct {
+		name    string
+		wrapped bool
+	}{
+		{"unwrapped", false},
+		{"wrapped", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := framePoolSlot(t, common.Address{1}, 1, 2).Txn.(*types.FrameTransaction)
+			frame.NonceKeys = []uint256.Int{*uint256.NewInt(2), *uint256.NewInt(1)}
+			var encoded bytes.Buffer
+			if tc.wrapped {
+				frame.BlobVersionedHashes = []common.Hash{{1}}
+				wrapper := &types.FrameTxWrapper{FrameTransaction: frame, WrapperVersion: 1, Blobs: types.Blobs{{}}, Commitments: types.BlobKzgs{{}}, Proofs: make(types.KZGProofs, 128)}
+				require.NoError(t, wrapper.MarshalBinaryWrapped(&encoded))
+			} else {
+				require.NoError(t, frame.MarshalBinary(&encoded))
+			}
+			ctx := NewTxnParseContext(*chainID)
+			ctx.WithSender(false)
+			var slot TxnSlot
+			_, err := ctx.ParseTransaction(encoded.Bytes(), 0, &slot, nil, false /* hasEnvelope */, tc.wrapped, nil)
+			require.ErrorIs(t, err, ErrParseTxn)
+			require.ErrorContains(t, err, "nonce keys not strictly increasing")
+		})
+	}
+}
+
 func TestParseTransactionsRejectsTrailingBlobWrapperBytes(t *testing.T) {
 	chainID := uint256.NewInt(5)
 	wrapper := types.MakeV1WrappedBlobTxn(chainID)
