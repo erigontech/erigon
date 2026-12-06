@@ -2709,6 +2709,7 @@ func TestTraceCallManyReportsFailingItemIndex(t *testing.T) {
 		"chainId":    {call(`,"chainId":"0x1"`), rpc.ErrCodeInvalidParams},
 		"conversion": {call(`,"blobVersionedHashes":[]`), rpc.ErrCodeInvalidParams},
 		"execution":  {call(`,"gas":"0x1"`), rpc.ErrCodeIntrinsicGas},
+		"init code":  {fmt.Sprintf(`{"input":%q}`, hexutil.Encode(make([]byte, params.MaxInitCodeSize+1))), rpc.ErrCodeMaxInitCodeSizeExceeded},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bundle := json.RawMessage(fmt.Sprintf(`[[%s,["trace"]],[%s,["trace"]],[%s,["trace"]]]`, call(""), tc.failing, call("")))
@@ -3844,22 +3845,4 @@ func TestTraceCallConfigRejectsMalformedAddressKey(t *testing.T) {
 		var c TraceCallConfig
 		require.Error(t, json.Unmarshal([]byte(in), &c), "trace_call accepts %s", in)
 	}
-}
-
-// TestTraceCallMaxInitCodeSize checks that the trace call methods, which share eth_simulateV1's
-// error mapping, answer init code above the limit with -38025.
-func TestTraceCallMaxInitCodeSize(t *testing.T) {
-	m, _, _ := fundedBankGenesis(t, chain.TestChainOsakaConfig)
-	api := newTraceApiForTest(m)
-	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
-	input := hexutil.Bytes(make([]byte, params.MaxInitCodeSize+1))
-	t.Run("trace_call", func(t *testing.T) {
-		_, err := api.Call(context.Background(), TraceCallParam{Input: &input}, []string{TraceTypeTrace}, &latest, nil, nil)
-		requireErrorCode(t, err, rpc.ErrCodeMaxInitCodeSizeExceeded)
-	})
-	t.Run("trace_callMany", func(t *testing.T) {
-		calls := json.RawMessage(fmt.Sprintf(`[[{"input":%q},["trace"]]]`, input.String()))
-		_, err := api.CallMany(context.Background(), calls, &latest, nil, nil)
-		requireErrorCode(t, err, rpc.ErrCodeMaxInitCodeSizeExceeded)
-	})
 }

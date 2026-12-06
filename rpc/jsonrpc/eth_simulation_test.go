@@ -761,7 +761,7 @@ func TestNewSimulatorZeroGasCap(t *testing.T) {
 	cfg := &chain.Config{ChainID: uint256.NewInt(1)}
 
 	sim := newSimulator(req, header, cfg, datadir.Dirs{}, nil, rawdbv3.TxNumsReader{}, nil, nil, 0, 1024, 0, false)
-	assert.Equal(t, uint64(0), sim.gasBudget)
+	assert.Equal(t, uint64(math.MaxUint64/2), sim.gasBudget)
 }
 
 // ─── SimulationRequest validation tests ──────────────────────────────────────
@@ -2108,29 +2108,35 @@ func TestSimulateV1HistoricalBaseMatchesSimulationAtBase(t *testing.T) {
 	}
 }
 
-// TestSimulateV1MaxInitCodeSize pins init code above the EIP-7954 limit to -38025, in both modes.
+// TestSimulateV1MaxInitCodeSize pins init code above the fork's limit to -38025, in both modes.
 func TestSimulateV1MaxInitCodeSize(t *testing.T) {
-	api := newAmsterdamSimulateAPI(t)
-	// Init code at the limit needs about 8.4M intrinsic gas.
-	api.GasCap = 30_000_000
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 	gasLimit := hexutil.Uint64(30_000_000)
 	gas := hexutil.Uint64(10_000_000)
 	maxFee := (*hexutil.U256)(uint256.NewInt(10 * common.GWei))
-	for _, validation := range []bool{false, true} {
-		for _, size := range []int{params.MaxInitCodeSizeAmsterdam, params.MaxInitCodeSizeAmsterdam + 1} {
-			input := hexutil.Bytes(make([]byte, size))
-			call := ethapi.CallArgs{From: &simSender, Input: &input, Gas: &gas}
-			if validation {
-				call.MaxFeePerGas = maxFee
-			}
-			_, err := api.SimulateV1(context.Background(), SimulationRequest{Validation: validation, BlockStateCalls: []SimulatedBlock{{
-				BlockOverrides: &ethapi.BlockOverrides{GasLimit: &gasLimit}, StateOverrides: amsterdamSimulateOverrides(), Calls: []ethapi.CallArgs{call},
-			}}}, latest)
-			if size == params.MaxInitCodeSizeAmsterdam {
-				require.NoError(t, err, "validation %v", validation)
-			} else {
-				requireErrorCode(t, err, rpc.ErrCodeMaxInitCodeSizeExceeded)
+	for _, fork := range []struct {
+		config *chain.Config
+		limit  int
+	}{{chain.TestChainOsakaConfig, params.MaxInitCodeSize}, {chain.AllProtocolChanges, params.MaxInitCodeSizeAmsterdam}} {
+		m, _, bank := fundedBankGenesis(t, fork.config)
+		api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+		// Init code at the Amsterdam limit needs about 8.4M intrinsic gas.
+		api.GasCap = 30_000_000
+		for _, validation := range []bool{false, true} {
+			for _, size := range []int{fork.limit, fork.limit + 1} {
+				input := hexutil.Bytes(make([]byte, size))
+				call := ethapi.CallArgs{From: &bank, Input: &input, Gas: &gas}
+				if validation {
+					call.MaxFeePerGas = maxFee
+				}
+				_, err := api.SimulateV1(context.Background(), SimulationRequest{Validation: validation, BlockStateCalls: []SimulatedBlock{{
+					BlockOverrides: &ethapi.BlockOverrides{GasLimit: &gasLimit}, Calls: []ethapi.CallArgs{call},
+				}}}, latest)
+				if size == fork.limit {
+					require.NoError(t, err, "limit %d, validation %v", fork.limit, validation)
+				} else {
+					requireErrorCode(t, err, rpc.ErrCodeMaxInitCodeSizeExceeded)
+				}
 			}
 		}
 	}
@@ -2143,28 +2149,45 @@ func TestSimulateV1GasCapUsedUp(t *testing.T) {
 	invalid := common.HexToAddress("0xfe")
 	code := hexutil.Bytes{byte(vm.INVALID)}
 	for _, left := range []uint64{0, 1} {
-		t.Run(fmt.Sprintf("left %d", left), func(t *testing.T) {
-			api := newAmsterdamSimulateAPI(t)
-			api.GasCap = 100_000
-			gas := hexutil.Uint64(api.GasCap - left)
-			// Simulation writes into the calls it is given, so each request gets its own.
-			spend := func() SimulatedBlock {
-				overrides := amsterdamSimulateOverrides()
-				(*overrides)[accounts.InternAddress(invalid)] = ethapi.Account{Code: &code}
-				return SimulatedBlock{StateOverrides: overrides, Calls: []ethapi.CallArgs{{From: &simSender, To: &invalid, Gas: &gas}}}
-			}
-			result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: []SimulatedBlock{spend()}}, latest)
-			require.NoError(t, err)
-			require.Equal(t, gas, result[0].Calls[0].GasUsed)
+		for _, validation := range []bool{false, true} {
+			t.Run(fmt.Sprintf("left %d, validation %v", left, validation), func(t *testing.T) {
+				api := newAmsterdamSimulateAPI(t)
+				api.GasCap = 100_000
+				gas := hexutil.Uint64(api.GasCap - left)
+				var maxFee *hexutil.U256
+				if validation {
+					maxFee = (*hexutil.U256)(uint256.NewInt(10 * common.GWei))
+				}
+				// Simulation writes into the calls it is given, so each request gets its own.
+				spend := func() SimulatedBlock {
+					overrides := amsterdamSimulateOverrides()
+					(*overrides)[accounts.InternAddress(invalid)] = ethapi.Account{Code: &code}
+					return SimulatedBlock{StateOverrides: overrides, Calls: []ethapi.CallArgs{{From: &simSender, To: &invalid, Gas: &gas, MaxFeePerGas: maxFee}}}
+				}
+				result, err := api.SimulateV1(context.Background(), SimulationRequest{Validation: validation, BlockStateCalls: []SimulatedBlock{spend()}}, latest)
+				require.NoError(t, err)
+				require.Equal(t, gas, result[0].Calls[0].GasUsed)
 
-			// The next call fails whether it takes the default gas or names its own.
-			for _, next := range []*hexutil.Uint64{nil, &gas} {
-				_, err = api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: []SimulatedBlock{
-					spend(), {Calls: []ethapi.CallArgs{{From: &simSender, To: &simRefunder, Gas: next}}},
-				}}, latest)
-				requireErrorCode(t, err, rpc.ErrCodeIntrinsicGas)
-				require.ErrorContains(t, err, fmt.Sprintf("have %d, want", left))
-			}
-		})
+				// The next call fails in the same block or a later one, whether it takes the default gas or names its own.
+				for nextBlock := range 2 {
+					for _, next := range []*hexutil.Uint64{nil, &gas} {
+						blocks := []SimulatedBlock{spend(), {}}[:nextBlock+1]
+						blocks[nextBlock].Calls = append(blocks[nextBlock].Calls, ethapi.CallArgs{From: &simSender, To: &simRefunder, Gas: next, MaxFeePerGas: maxFee})
+						_, err = api.SimulateV1(context.Background(), SimulationRequest{Validation: validation, BlockStateCalls: blocks}, latest)
+						requireErrorCode(t, err, rpc.ErrCodeIntrinsicGas)
+						require.ErrorContains(t, err, fmt.Sprintf("have %d, want", left))
+					}
+				}
+				if left == 0 {
+					// A used-up budget does not hide that the call does not fit its block.
+					blockGas := hexutil.Uint64(60_000)
+					tooMuch := hexutil.Uint64(60_001)
+					_, err = api.SimulateV1(context.Background(), SimulationRequest{Validation: validation, BlockStateCalls: []SimulatedBlock{
+						spend(), {BlockOverrides: &ethapi.BlockOverrides{GasLimit: &blockGas}, Calls: []ethapi.CallArgs{{From: &simSender, To: &simRefunder, Gas: &tooMuch, MaxFeePerGas: maxFee}}},
+					}}, latest)
+					requireErrorCode(t, err, rpc.ErrCodeBlockGasLimitReached)
+				}
+			})
+		}
 	}
 }
