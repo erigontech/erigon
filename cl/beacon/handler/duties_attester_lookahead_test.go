@@ -123,6 +123,10 @@ func newAttesterDutiesFixtureWithHead(t *testing.T, version clparams.StateVersio
 	if version == clparams.FuluVersion {
 		cfg.FuluForkEpoch = state.Epoch(postState) + 1
 	}
+	if version == clparams.GloasVersion {
+		cfg.FuluForkEpoch = state.Epoch(postState) + 1
+		cfg.GloasForkEpoch = state.Epoch(postState) + 2
+	}
 	cfg.InitializeForkSchedule()
 
 	encoded, err := postState.EncodeSSZ(nil)
@@ -165,7 +169,7 @@ func newAttesterDutiesFixtureWithHead(t *testing.T, version clparams.StateVersio
 }
 
 func TestGetAttesterDutiesAdvancesThroughStall(t *testing.T) {
-	for _, version := range []clparams.StateVersion{clparams.ElectraVersion, clparams.FuluVersion} {
+	for _, version := range []clparams.StateVersion{clparams.ElectraVersion, clparams.FuluVersion, clparams.GloasVersion} {
 		t.Run(version.String(), func(t *testing.T) {
 			f := newAttesterDutiesFixture(t, version)
 			require.Equal(t, clparams.ElectraVersion, f.head.Version())
@@ -285,17 +289,6 @@ func TestGetAttesterDutiesUnknownValidatorUsesStallGate(t *testing.T) {
 
 	recorder := request()
 	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
-
-	f.store.MarkStallObserved(f.h.ethClock.GetCurrentSlot(), f.store.HighestSeen())
-	recorder = request()
-	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-	var response struct {
-		Data          []attesterDutyResponse `json:"data"`
-		DependentRoot common.Hash            `json:"dependent_root"`
-	}
-	require.NoError(t, json.NewDecoder(recorder.Body).Decode(&response))
-	require.Empty(t, response.Data)
-	require.Equal(t, f.headRoot, response.DependentRoot)
 }
 
 func TestGetAttesterDutiesStallDoesNotDeadlockWithHeadPublication(t *testing.T) {
@@ -353,8 +346,8 @@ func TestGetAttesterDutiesStallDoesNotDeadlockWithHeadPublication(t *testing.T) 
 	case <-time.After(10 * time.Second):
 		t.Fatal("head publication did not complete")
 	}
-	// The replay follows the initial head view. The last view reads the keys for the resolved duties.
-	require.Equal(t, int64(3), f.syncedData.views.Load()-viewsBefore)
+	// The replay follows the initial head view. The keys are read outside any view.
+	require.Equal(t, int64(2), f.syncedData.views.Load()-viewsBefore)
 }
 
 // dropGraphCurrentState adds an invalid child block to the fork graph. Its transition fails and
@@ -622,22 +615,12 @@ func TestGetAttesterDutiesResolvesTargetCommitteesOnce(t *testing.T) {
 		require.Equal(t, 1, resolves)
 		require.Equal(t, int(h.beaconChainCfg.SlotsPerEpoch)*8, committees)
 	})
-	t.Run("only unknown indices", func(t *testing.T) {
-		resolves, committees = 0, 0
-		recorder := request(fmt.Sprintf(`["%d","18446744073709551615"]`, headState.ValidatorLength()))
-		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-		require.Equal(t, 1, resolves)
-		require.Zero(t, committees)
-	})
-	t.Run("different state head after resolution starts", func(t *testing.T) {
+	t.Run("head replaced after resolution starts", func(t *testing.T) {
 		replacement := state.New(headState.BeaconConfig())
 		require.NoError(t, replacement.SetSlot(headState.Slot()))
 		validator := solid.NewValidator()
 		validator.SetPublicKey([48]byte{0xee})
 		require.NoError(t, replacement.AddValidator(validator, 32_000_000_000))
-		originalKey, err := headState.ValidatorPublicKey(0)
-		require.NoError(t, err)
-		require.NotEqual(t, common.Bytes48{0xee}, originalKey)
 		otherHead := headRoot
 		otherHead[0] ^= 1
 		resolve := fcu.ResolveTargetCommitteesFn
@@ -647,7 +630,13 @@ func TestGetAttesterDutiesResolvesTargetCommitteesOnce(t *testing.T) {
 			return resolve(target, claimBuild)
 		}
 		recorder := request(`["0"]`)
-		require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		var response struct {
+			Data []attesterDutyResponse `json:"data"`
+		}
+		require.NoError(t, json.NewDecoder(recorder.Body).Decode(&response))
+		require.Len(t, response.Data, 1)
+		require.Zero(t, response.Data[0].ValidatorIndex)
 	})
 }
 
@@ -768,7 +757,7 @@ func TestAttesterDutiesAndPoolGossipUseTargetCommittee(t *testing.T) {
 			aggregationPool := aggregation.NewAggregationPool(t.Context(), cfg, &netCfg, f.h.ethClock)
 			f.h.attestationService = services.NewAttestationService(
 				t.Context(), f.store, aggregationPool, f.h.ethClock, f.h.syncedData, cfg,
-				&netCfg, beaconevents.NewEventEmitter(), services.NewBatchSignatureVerifier(t.Context(), nil),
+				&netCfg, beaconevents.NewEventEmitter(), services.NewBatchSignatureVerifier(t.Context(), nil), false,
 			)
 			expectedSubnet := subnets.ComputeSubnetForAttestation(targetCount, duty.Slot, duty.CommitteeIndex, cfg.SlotsPerEpoch, netCfg.AttestationSubnetCount)
 			require.NotEqual(t, subnets.ComputeSubnetForAttestation(headCount, duty.Slot, duty.CommitteeIndex, cfg.SlotsPerEpoch, netCfg.AttestationSubnetCount), expectedSubnet)

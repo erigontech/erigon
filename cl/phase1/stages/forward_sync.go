@@ -235,15 +235,6 @@ func forwardSyncProgress(chainTipSlot, currentSlot, prevProgress uint64, secsPer
 	return
 }
 
-func (cfg *Cfg) recordStall(stall bool, highestSeen uint64) {
-	switch currentSlot := cfg.ethClock.GetCurrentSlot(); {
-	case !stall:
-		cfg.forkChoice.ClearStallObserved()
-	case !forkchoice.HeadSlotReady(highestSeen, currentSlot):
-		cfg.forkChoice.MarkStallObserved(currentSlot, highestSeen)
-	}
-}
-
 // forwardSync (MAIN ROUTINE FOR ForwardSync) performs the forward synchronization of beacon blocks.
 func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) error {
 	var (
@@ -285,7 +276,6 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 	downloader.SetHighestProcessedSlot(currentSlot.Load())
 	downloader.SetMinSlot(startSlot)
 	downloader.SetCurrentSlotSampler(cfg.ethClock.GetCurrentSlot)
-	downloader.SetEmptyRangeObserver(cfg.forkChoice.HighestSeen, cfg.recordStall)
 
 	// Set the function to process downloaded blocks
 	downloader.SetProcessFunction(func(initialHighestSlotProcessed uint64, blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (newHighestSlotProcessed uint64, err error) {

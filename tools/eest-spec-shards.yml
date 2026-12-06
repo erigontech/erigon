@@ -44,7 +44,7 @@
   max-allowed-failures: 0
 - shard: statetests-devnet-parallel
   workers: 12
-  max-allowed-failures: 175 # Requires EIP-8298: https://github.com/erigontech/erigon/issues/25241
+  max-allowed-failures: 0
 - shard: transactiontests-stable-race
   workers: 12
   max-allowed-failures: 0
@@ -79,7 +79,7 @@
   max-allowed-failures: 0
 - shard: blocktests-devnet-parallel
   workers: 12
-  max-allowed-failures: 224 # Requires EIP-8298: https://github.com/erigontech/erigon/issues/25241
+  max-allowed-failures: 0
 - shard: blocktests-legacy-consensus-parallel
   workers: 12
   max-allowed-failures: 0
@@ -192,7 +192,7 @@
   max-allowed-failures: 0
 - shard: enginextests-devnet-parallel
   workers: 8
-  max-allowed-failures: 224 # Requires EIP-8298: https://github.com/erigontech/erigon/issues/25241
+  max-allowed-failures: 0
   no-ramdisk: true # Grouped EngineX databases exceed the default 2 GiB RAM disk
 - shard: enginextests-benchmark-1m-parallel
   workers: 1
@@ -257,7 +257,7 @@
   run: 'fork_Amsterdam(-|BPO|ToBPO)'
 - shard: blocktests-devnet-race-amsterdam-to-bogota-parallel
   workers: 12
-  max-allowed-failures: 1 # Requires EIP-8298: https://github.com/erigontech/erigon/issues/25241
+  max-allowed-failures: 0
   run: 'fork_AmsterdamToBogota'
 - shard: zkevm-witness-race
   local-only: true

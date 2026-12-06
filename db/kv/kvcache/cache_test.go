@@ -528,8 +528,11 @@ func TestOnNewBlockCodeHashKey(t *testing.T) {
 	code := []byte{0x01, 0x02, 0x03, 0x04}
 	addr := common.Address{0xAA}
 	old := c.advanceRoot(1, false)
-	oldCode := []byte{0x00}
-	c.addCode(addr[:], oldCode, old, 1)
+	oldCode := accounts.NewCode([]byte{0x00})
+	oldHash := oldCode.Hash.Value()
+	oldAccount := accounts.Account{CodeHash: oldCode.Hash}
+	c.add(addr[:], accounts.SerialiseV3(&oldAccount), old, 1)
+	c.addCode(oldHash[:], oldCode.Bytes, old, 1)
 
 	batch := &remoteproto.StateChangeBatch{
 		StateVersionId: 2,
@@ -549,24 +552,193 @@ func TestOnNewBlockCodeHashKey(t *testing.T) {
 
 	c.OnNewBlock(batch)
 
+	previous, err := c.GetCode(addr[:], nil, 1)
+	require.NoError(err)
+	require.Equal(oldCode.Bytes, previous)
+
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
 	require.NotNil(c.latestStateView)
 	require.Equal(uint64(2), c.latestStateVersionID)
-	_, found := c.latestStateView.codeCache.Get(&Element{K: addr[:]})
-	require.False(found, "a code change must evict the previous address lookup")
-	entry, found := old.codeCache.Get(&Element{K: addr[:]})
-	require.True(found)
-	require.Equal(oldCode, entry.V)
+	_, found := c.latestStateView.cache.Get(&Element{K: addr[:]})
+	require.False(found, "a code-only change must invalidate the cached account")
 
 	h := keccak.NewFastKeccak()
 	_, _ = h.Write(code)
-	entry, found = c.latestStateView.codeCache.Get(&Element{K: h.Sum(nil)})
+	entry, found := c.latestStateView.codeCache.Get(&Element{K: h.Sum(nil)})
 	require.True(found)
 	require.Equal(code, entry.V)
-	require.Equal(1, c.latestStateView.codeCache.Len())
-	require.Equal(1, c.codeEvict.Len())
+	require.Equal(2, c.latestStateView.codeCache.Len())
+	require.Equal(2, c.codeEvict.Len())
+}
+
+func TestGetCodeReflectsAccountChanges(t *testing.T) {
+	cfg := DefaultCoherentConfig
+	cfg.NewBlockWait = 0
+	for name, cache := range map[string]Cache{
+		"coherent": New(cfg), "latest batch": NewLatestBatchCache(), "snapshot batch": NewSnapshotBatchCache(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+			addr := common.Address{19: 1}
+			for i, code := range [][]byte{{0xef, 1, 0}, {0x60, 0}, nil} {
+				version := uint64(i + 1)
+				require.NoError(t, db.UpdateTemporal(t.Context(), func(tx kv.TemporalRwTx) error {
+					return tx.Put(kv.Sequence, kv.PlainStateVersion, binary.BigEndian.AppendUint64(nil, version))
+				}))
+				account := accounts.NewAccount()
+				account.CodeHash = accounts.NewCode(code).Hash
+				action := remoteproto.Action_UPSERT_CODE
+				reportedCode := code
+				if code == nil {
+					action = remoteproto.Action_REMOVE
+					reportedCode = []byte{0x60, 0}
+				}
+				cache.OnNewBlock(&remoteproto.StateChangeBatch{StateVersionId: version, ChangeBatch: []*remoteproto.StateChange{{
+					Changes: []*remoteproto.AccountChange{{Address: gointerfaces.ConvertAddressToH160(addr), Action: action, Data: accounts.SerialiseV3(&account), Code: reportedCode}},
+				}}})
+				require.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
+					view, err := cache.View(t.Context(), tx)
+					require.NoError(t, err)
+					got, err := view.GetCode(addr[:])
+					require.NoError(t, err)
+					require.Equal(t, code, got)
+					return nil
+				}))
+			}
+			require.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
+				view, err := cache.View(t.Context(), tx)
+				require.NoError(t, err)
+				var hash common.Hash
+				_, err = view.GetCode(hash[:])
+				require.Error(t, err, "code lookups require an address")
+				return nil
+			}))
+		})
+	}
+}
+
+func TestLatestBatchCodeOnlyAnnouncementBeforeCommit(t *testing.T) {
+	ctx := t.Context()
+	tx, domains := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
+
+	addr := common.Address{19: 1}
+	address := gointerfaces.ConvertAddressToH160(addr)
+	oldCode, newCode := []byte{0x60, 1}, []byte{0x60, 2}
+	record := func(nonce uint64, code []byte) []byte {
+		account := accounts.Account{Nonce: nonce, Balance: *uint256.NewInt(23), Incarnation: 1, CodeHash: accounts.NewCode(code).Hash}
+		return accounts.SerialiseV3(&account)
+	}
+	require.NoError(t, domains.DomainPut(kv.AccountsDomain, tx, addr[:], record(7, oldCode), 0, nil))
+	require.NoError(t, domains.DomainPut(kv.CodeDomain, tx, addr[:], oldCode, 0, nil))
+	require.NoError(t, domains.Flush(ctx, tx))
+
+	replace := &remoteproto.AccountChange{Address: address, Incarnation: 1, Action: remoteproto.Action_CODE, Code: newCode}
+	clearCode := &remoteproto.AccountChange{Address: address, Incarnation: 1, Action: remoteproto.Action_CODE}
+	update := &remoteproto.AccountChange{Address: address, Incarnation: 1, Action: remoteproto.Action_UPSERT, Data: record(8, oldCode)}
+	refreshed := &remoteproto.AccountChange{Address: address, Incarnation: 1, Action: remoteproto.Action_UPSERT, Data: record(8, newCode)}
+	remove := &remoteproto.AccountChange{Address: address, Action: remoteproto.Action_REMOVE}
+	for _, tc := range []struct {
+		name       string
+		changes    []*remoteproto.AccountChange
+		account    []byte
+		code       []byte
+		incomplete bool
+	}{
+		{"replace code", []*remoteproto.AccountChange{replace}, record(7, newCode), newCode, false},
+		{"clear code", []*remoteproto.AccountChange{clearCode}, record(7, nil), nil, false},
+		{"account then code", []*remoteproto.AccountChange{update, replace}, record(8, newCode), newCode, false},
+		{"code then account", []*remoteproto.AccountChange{replace, update}, record(8, oldCode), oldCode, false},
+		{"code then removal", []*remoteproto.AccountChange{replace, remove}, nil, nil, false},
+		{"removed account stays absent", []*remoteproto.AccountChange{remove, replace}, nil, nil, false},
+		{"incomplete batch without final account", []*remoteproto.AccountChange{replace}, record(7, oldCode), oldCode, true},
+		{"refreshed account uses announced code", []*remoteproto.AccountChange{replace, refreshed}, record(8, newCode), newCode, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			batch := &remoteproto.StateChangeBatch{StateVersionId: 1, StateChangesIncomplete: tc.incomplete}
+			for _, change := range tc.changes {
+				batch.ChangeBatch = append(batch.ChangeBatch, &remoteproto.StateChange{Changes: []*remoteproto.AccountChange{change}})
+			}
+			cache := NewLatestBatchCache()
+			cache.OnNewBlock(batch)
+			view, err := cache.View(ctx, tx)
+			require.NoError(t, err)
+			code, err := view.GetCode(addr[:])
+			require.NoError(t, err)
+			require.Equal(t, tc.code, code)
+			account, err := view.Get(addr[:])
+			require.NoError(t, err)
+			require.Equal(t, tc.account, account)
+		})
+	}
+}
+
+// An incomplete batch can hold an earlier code change of an account next to its final record.
+func TestLatestBatchCacheCodeFollowsFinalAccountRecord(t *testing.T) {
+	ctx := t.Context()
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	addr := common.Address{19: 1}
+	recorded, final := []byte{0x60, 1}, []byte{0x60, 2}
+	record := func(code []byte) []byte {
+		account := accounts.NewAccount()
+		account.CodeHash = accounts.NewCode(code).Hash
+		return accounts.SerialiseV3(&account)
+	}
+	require.NoError(t, db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
+		d, err := execctx.NewSharedDomains(ctx, tx, log.New())
+		if err != nil {
+			return err
+		}
+		defer d.Close()
+		if err := d.DomainPut(kv.AccountsDomain, tx, addr[:], record(final), 0, nil); err != nil {
+			return err
+		}
+		if err := d.DomainPut(kv.CodeDomain, tx, addr[:], final, 0, nil); err != nil {
+			return err
+		}
+		return d.Flush(ctx, tx)
+	}))
+	cache := NewLatestBatchCache()
+	address := gointerfaces.ConvertAddressToH160(addr)
+	cache.OnNewBlock(&remoteproto.StateChangeBatch{StateChangesIncomplete: true, ChangeBatch: []*remoteproto.StateChange{
+		{Changes: []*remoteproto.AccountChange{{Address: address, Action: remoteproto.Action_UPSERT_CODE, Data: record(recorded), Code: recorded}}},
+		{Changes: []*remoteproto.AccountChange{{Address: address, Action: remoteproto.Action_UPSERT, Data: record(final)}}},
+	}})
+	require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		view, err := cache.View(ctx, tx)
+		require.NoError(t, err)
+		account, err := view.Get(addr[:])
+		require.NoError(t, err)
+		require.Equal(t, record(final), account)
+		code, err := view.GetCode(addr[:])
+		require.NoError(t, err)
+		require.Equal(t, final, code)
+
+		// A later announcement may arrive while this caller still holds its view.
+		cache.OnNewBlock(&remoteproto.StateChangeBatch{ChangeBatch: []*remoteproto.StateChange{{
+			Changes: []*remoteproto.AccountChange{{Address: address, Action: remoteproto.Action_REMOVE}},
+		}}})
+		code, err = view.GetCode(addr[:])
+		require.NoError(t, err)
+		require.Equal(t, final, code)
+		next, err := cache.View(ctx, tx)
+		require.NoError(t, err)
+		code, err = next.GetCode(addr[:])
+		require.NoError(t, err)
+		require.Empty(t, code)
+
+		// The snapshot has the earlier code and the announcement has only the new account.
+		cache.OnNewBlock(&remoteproto.StateChangeBatch{StateChangesIncomplete: true, ChangeBatch: []*remoteproto.StateChange{{
+			Changes: []*remoteproto.AccountChange{{Address: address, Action: remoteproto.Action_UPSERT, Data: record(recorded)}},
+		}}})
+		next, err = cache.View(ctx, tx)
+		require.NoError(t, err)
+		code, err = next.GetCode(addr[:])
+		require.Error(t, err)
+		require.Empty(t, code)
+		return nil
+	}))
 }
 
 func TestCode(t *testing.T) {
@@ -575,6 +747,18 @@ func TestCode(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	k1 := [20]byte{1}
 	code := []byte{0x60, 0x00, 0x60, 0x00}
+	account := accounts.NewAccount()
+	account.CodeHash = accounts.NewCode(code).Hash
+
+	c.OnNewBlock(&remoteproto.StateChangeBatch{})
+	require.NoError(db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		view, err := c.View(ctx, tx)
+		require.NoError(err)
+		v, err := view.GetCode(k1[:])
+		require.NoError(err)
+		require.Empty(v)
+		return nil
+	}))
 
 	require.NoError(db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
 		d, err := execctx.NewSharedDomains(ctx, tx, log.New())
@@ -582,6 +766,9 @@ func TestCode(t *testing.T) {
 			return err
 		}
 		defer d.Close()
+		if err := d.DomainPut(kv.AccountsDomain, tx, k1[:], accounts.SerialiseV3(&account), 0, nil); err != nil {
+			return err
+		}
 		if err := d.DomainPut(kv.CodeDomain, tx, k1[:], code, 0, nil); err != nil {
 			return err
 		}
@@ -589,6 +776,9 @@ func TestCode(t *testing.T) {
 	}))
 
 	require.NoError(db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		version, err := tx.ReadSequence(string(kv.PlainStateVersion))
+		require.NoError(err)
+		c.OnNewBlock(&remoteproto.StateChangeBatch{StateVersionId: version})
 		cacheView, err := c.View(ctx, tx)
 		require.NoError(err)
 		view := cacheView.(*CoherentView)
@@ -601,6 +791,26 @@ func TestCode(t *testing.T) {
 		v, err = c.GetCode(k1[:], tx, view.stateVersionID)
 		require.NoError(err)
 		require.Equal(code, v)
+		check, err := c.ValidateCurrentRoot(ctx, tx)
+		require.NoError(err)
+		require.Empty(check.CodeKeysOutOfSync)
+
+		addr := gointerfaces.ConvertAddressToH160(k1)
+		c.OnNewBlock(&remoteproto.StateChangeBatch{StateVersionId: version, ChangeBatch: []*remoteproto.StateChange{
+			{Changes: []*remoteproto.AccountChange{{Address: addr, Action: remoteproto.Action_REMOVE}}},
+			{Changes: []*remoteproto.AccountChange{{Address: addr, Action: remoteproto.Action_UPSERT_CODE, Data: accounts.SerialiseV3(&account), Code: code}}},
+		}})
+		check, err = c.ValidateCurrentRoot(ctx, tx)
+		require.NoError(err)
+		require.Empty(check.CodeKeysOutOfSync)
+		require.Empty(check.StateKeysOutOfSync)
+
+		hash := account.CodeHash.Value()
+		c.addCode(hash[:], []byte{0xff}, c.roots[version], version)
+		check, err = c.ValidateCurrentRoot(ctx, tx)
+		require.NoError(err)
+		require.Equal([][]byte{hash[:]}, check.CodeKeysOutOfSync)
+		require.True(check.CacheCleared)
 		return nil
 	}))
 }
@@ -780,12 +990,15 @@ func TestOnNewBlockRemoveInvalidatesStorageAndCode(t *testing.T) {
 	old := c.advanceRoot(1, false)
 	address := common.Address{0xaa}
 	neighbor := common.Address{0xaa, 19: 1}
-	code := []byte{0x60, 0x01}
+	code := accounts.NewCode([]byte{0x60, 0x01})
+	hash := code.Hash.Value()
+	c.addCode(hash[:], code.Bytes, old, 1)
+	account := accounts.Account{CodeHash: code.Hash}
+	record := accounts.SerialiseV3(&account)
 	maxSlot := new(uint256.Int).SetAllOne().Bytes32()
 	var keys [][]byte
 	for _, addr := range []common.Address{address, neighbor} {
-		c.addCode(addr[:], bytes.Clone(code), old, 1)
-		keys = append(keys, bytes.Clone(addr[:]))
+		c.add(addr[:], record, old, 1)
 		for slot := range 100 {
 			location := common.Hash{31: byte(slot)}
 			keys = append(keys, dbutils.GenerateStoragePlainKey(addr, location))
@@ -805,28 +1018,26 @@ func TestOnNewBlockRemoveInvalidatesStorageAndCode(t *testing.T) {
 		value, err := c.Get(key, nil, 1)
 		require.NoError(t, err)
 		require.Equal(t, []byte{1}, value, "older readers retain their storage")
-		if bytes.HasPrefix(key, address[:]) && len(key) > len(address) {
+		if bytes.HasPrefix(key, address[:]) {
 			_, ok := c.latestStateView.cache.Get(&Element{K: key})
 			require.False(t, ok, "deleted storage must fall back to the reader's transaction")
 		} else {
 			value, err = c.Get(key, nil, 2)
 			require.NoError(t, err)
-			if bytes.Equal(key, address[:]) {
-				require.Empty(t, value)
-			} else {
-				require.Equal(t, []byte{1}, value, "neighboring accounts retain their cache entries")
-			}
+			require.Equal(t, []byte{1}, value, "neighboring accounts retain their cache entries")
 		}
 	}
 	require.Equal(t, c.latestStateView.cache.Len(), c.stateEvict.Len())
 
-	oldCode, found := old.codeCache.Get(&Element{K: address[:]})
-	require.True(t, found)
-	require.Equal(t, code, oldCode.V, "older readers retain the contract code")
-	_, found = c.latestStateView.codeCache.Get(&Element{K: address[:]})
-	require.False(t, found, "deleted code must fall back to the reader's transaction")
-	neighborCode, found := c.latestStateView.codeCache.Get(&Element{K: neighbor[:]})
-	require.True(t, found, "neighboring accounts retain their code")
+	oldCode, err := c.GetCode(address[:], nil, 1)
+	require.NoError(t, err)
+	require.Equal(t, code.Bytes, oldCode, "older readers retain the contract code")
+	deletedCode, err := c.GetCode(address[:], nil, 2)
+	require.NoError(t, err)
+	require.Empty(t, deletedCode)
+	neighborCode, err := c.GetCode(neighbor[:], nil, 2)
+	require.NoError(t, err)
+	require.Equal(t, code.Bytes, neighborCode, "neighboring accounts retain their code")
 	require.Equal(t, 1, c.codeEvict.Len())
-	require.Same(t, neighborCode, c.codeEvict.Front())
+	require.Equal(t, code.Bytes, c.codeEvict.Front().V)
 }

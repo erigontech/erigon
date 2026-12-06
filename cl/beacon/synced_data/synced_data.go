@@ -296,27 +296,10 @@ func (s *SyncedDataManager) StateHead() (common.Hash, uint64, bool) {
 	return head.root, head.slot, true
 }
 
-// SelectedHeadMatchesPublished reports whether the selected head is the root of one published
-// state generation: stateHead must be the same non-nil identity before and after reading the
-// selected head. A republication during the read is a new generation, even when it carries the
-// same root, so it does not match.
 func (s *SyncedDataManager) SelectedHeadMatchesPublished() bool {
-	return s.matchPublishedHead(func() (common.Hash, bool) {
-		root, _, ok := s.SelectedHead()
-		return root, ok
-	})
-}
-
-func (s *SyncedDataManager) matchPublishedHead(selectedRoot func() (common.Hash, bool)) bool {
-	if !s.enabled {
-		return false
-	}
-	published := s.stateHead.Load()
-	if published == nil {
-		return false
-	}
-	root, ok := selectedRoot()
-	return ok && s.stateHead.Load() == published && published.root == root
+	selected, _, selectedKnown := s.SelectedHead()
+	published, _, publishedKnown := s.StateHead()
+	return selectedKnown && publishedKnown && selected == published
 }
 
 func (s *SyncedDataManager) CommitteeCount(epoch uint64) uint64 {
