@@ -440,6 +440,37 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_traceCallMany","params":[[{"tra
 With `{"tracer": "callTracer", "tracerConfig": {"withLog": true}}`, each entry in `logs` has an `index` that is the log's index **within the block**, matching `eth_getLogs` and the receipts, for `debug_traceTransaction` and `debug_traceBlockByNumber`/`ByHash`. `debug_traceCall` counts from `0x0`, and `debug_traceCallMany` counts within each bundle. A failed `CREATE` or `CREATE2` frame, including one that reverts, has no `to` field.
 :::
 
+### debug\_intermediateRoots
+
+Returns the state root after each transaction of a canonical block. Every root includes the block's initial system calls (EIP-4788 and EIP-2935); withdrawals and requests processed after the last transaction are not included. The node needs commitment history, so start it with:
+
+```bash
+--prune.include-commitment-history
+```
+
+The call fails with `4444` (`Pruned history unavailable`) on a node that does not keep commitment history, and for a block whose commitment history, state history or body is no longer kept.
+
+#### Parameters
+
+| Parameter | Type           | Description                      |
+| --------- | -------------- | -------------------------------- |
+| blockHash | DATA, 32 Bytes | Hash of a canonical block        |
+| config    | Object         | Trace config (optional, ignored) |
+
+#### Example
+
+```bash
+curl -s --data '{"jsonrpc":"2.0","method":"debug_intermediateRoots","params":["0x...",{}],"id":"1"}' -H "Content-Type: application/json" -X POST http://localhost:8545
+```
+
+
+
+#### Returns
+
+| Type                    | Description                                                              |
+| ----------------------- | ------------------------------------------------------------------------ |
+| Array of DATA, 32 Bytes | One state root per transaction, in block order; empty for an empty block |
+
 ### debug\_setMemoryLimit
 
 Sets the GOMEMLIMIT for the process.

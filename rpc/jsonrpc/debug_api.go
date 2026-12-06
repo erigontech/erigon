@@ -24,24 +24,33 @@ import (
 	"runtime"
 	"runtime/debug"
 
+	"github.com/holiman/uint256"
+
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/consensuschain"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
+	"github.com/erigontech/erigon/execution/protocol"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
 	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpccfg"
 	"github.com/erigontech/erigon/rpc/rpchelper"
+	"github.com/erigontech/erigon/rpc/transactions"
 )
 
 // AccountRangeMaxResults is the maximum number of results to be returned
@@ -77,6 +86,7 @@ type PrivateDebugAPI interface {
 	SetMemoryLimit(limit int64) int64
 	GcStats() *debug.GCStats
 	MemStats() *runtime.MemStats
+	IntermediateRoots(ctx context.Context, hash common.Hash, config *tracersConfig.TraceConfig) ([]common.Hash, error)
 }
 
 // PrivateDebugAPIImpl is implementation of the PrivateDebugAPI interface based on remote Db access
@@ -904,4 +914,209 @@ func (api *DebugAPIImpl) SetGCPercent(v int) int {
 func (api *DebugAPIImpl) SetMemoryLimit(limit int64) int64 {
 	log.Info("Setting memory limit", "size", common.StorageSize(limit))
 	return debug.SetMemoryLimit(limit)
+}
+
+// IntermediateRoots implements debug_intermediateRoots: the state root after each transaction of a
+// canonical block. Every root includes the block's initial system call. The trace config is
+// accepted for compatibility and ignored.
+func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash, _ *tracersConfig.TraceConfig) (_ []common.Hash, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
+	tx, err := api.db.BeginTemporalRo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	blockNum, _, _, err := rpchelper.ResolveExecutedBlock(ctx, true, rpc.BlockNumberOrHashWithHash(hash, true), tx, api._blockReader)
+	if err != nil {
+		return nil, err
+	}
+	if blockNum == 0 {
+		return nil, errors.New("genesis is not traceable")
+	}
+	commitmentHistory, err := api.commitmentHistoryEnabled(tx)
+	if err != nil {
+		return nil, err
+	}
+	if !commitmentHistory {
+		return nil, fmt.Errorf("%w: debug_intermediateRoots requires commitment history, which this node does not keep: sync the node with --prune.include-commitment-history", state.ErrPruned)
+	}
+	if err := api.checkPruneBlocks(ctx, tx, blockNum); err != nil {
+		return nil, err
+	}
+	if err := api.checkPruneHistory(ctx, tx, blockNum); err != nil {
+		return nil, err
+	}
+	minTxNum, err := api._txNumReader.Min(ctx, tx, blockNum)
+	if err != nil {
+		return nil, err
+	}
+	commitmentStart, err := tx.Debug().HistoryStartFrom(kv.CommitmentDomain)
+	if err != nil {
+		return nil, err
+	}
+	if minTxNum < commitmentStart {
+		return nil, fmt.Errorf("%w: commitment history starts at txNum %d, block %d starts at %d", state.ErrPruned, commitmentStart, blockNum, minTxNum)
+	}
+
+	block, err := api.blockWithSenders(ctx, tx, hash, blockNum)
+	if err != nil {
+		return nil, err
+	}
+	if block == nil {
+		return nil, fmt.Errorf("block %d not found", blockNum)
+	}
+	chainConfig, err := api.chainConfig(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	engine := api.engine()
+	fullEngine, ok := engine.(rules.Engine)
+	if !ok {
+		return nil, errors.New("engine does not support full rules.Engine interface")
+	}
+	header := block.HeaderNoCopy()
+	ts, blockCtx, reader, chainRules, signer, err := transactions.ComputeBlockContext(ctx, engine, header, chainConfig, api._blockReader, nil, api._txNumReader, tx, -1)
+	if err != nil {
+		return nil, err
+	}
+	defer ts.Close()
+	// Each phase runs in its own state over the block's shared store, where FinalizeCallTxTo publishes its writes.
+	bs := ts.BlockState()
+
+	domains, err := newSnapshotCommitmentDomains(ctx, tx, log.Root())
+	if err != nil {
+		return nil, err
+	}
+	defer domains.Close()
+	// History keeps the block-start trie until the block's last txNum, so each root folds only
+	// the keys its transaction wrote into the branches the previous folds wrote in memory.
+	sdCtx := domains.GetCommitmentContext()
+	trie := blockTrieReader{commitmentdb.NewHistoryStateReader(tx, minTxNum), domains}
+	sdCtx.SetStateReader(commitmentdb.NewCommitmentSplitStateReader(trie, commitmentdb.NewHistoryStateReader(tx, minTxNum), false))
+	latestTxNum, seekBlockNum, err := domains.SeekCommitment(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	if seekBlockNum != blockNum-1 {
+		return nil, fmt.Errorf("%w: commitment trie for block %d is at block %d", state.ErrPruned, blockNum-1, seekBlockNum)
+	}
+
+	ctx, storeEVM, stopEVMTimeout := setupEVMTimeout(ctx, api.evmCallTimeout)
+	defer stopEVMTimeout()
+	// The block is replayed only to learn which keys each transaction wrote; their values are
+	// read from history. The first root also folds the block's initial system call.
+	written := writtenKeys{keys: map[string]struct{}{}}
+	if err := func() error {
+		start := state.AcquireExec(reader, bs, blockNum, -1)
+		defer state.ReleasePooled(start)
+		if err := protocol.InitializeBlockExecution(fullEngine, consensuschain.NewReader(chainConfig, tx, api._blockReader, log.Root()), header, chainConfig, start, log.Root(), nil); err != nil {
+			return err
+		}
+		return ethapi.FinalizeCallTxTo(start, chainRules, &written)
+	}(); err != nil {
+		return nil, err
+	}
+	roots := make([]common.Hash, 0, len(block.Transactions()))
+	for i, txn := range block.Transactions() {
+		msg, err := txn.AsMessage(*signer, header.BaseFee, chainRules)
+		if err != nil {
+			return nil, err
+		}
+		if err := func() error {
+			cur := state.AcquireExec(reader, bs, blockNum, i)
+			defer state.ReleasePooled(cur)
+			evm := vm.NewEVM(blockCtx, protocol.NewEVMTxContext(msg), cur, chainConfig, vm.Config{})
+			storeEVM(evm)
+			gp := new(protocol.GasPool).AddGas(header.GasLimit).AddBlobGas(chainConfig.GetMaxBlobGasPerBlock(header.Time))
+			if _, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine); err != nil {
+				return err
+			}
+			if evm.Cancelled() {
+				return fmt.Errorf("execution aborted (timeout = %v)", api.evmCallTimeout)
+			}
+			return ethapi.FinalizeCallTxTo(cur, chainRules, &written)
+		}(); err != nil {
+			return nil, err
+		}
+		txNum := minTxNum + 1 + uint64(i)
+		sdCtx.SetStateReader(commitmentdb.NewCommitmentSplitStateReader(trie, commitmentdb.NewHistoryStateReader(tx, txNum+1), false))
+		for _, addr := range written.created {
+			// The executor clears the old storage of a created contract; fold those slots as well.
+			if err := visitStorageSlotsAsOf(ctx, tx, addr[:], txNum, func(k []byte) bool {
+				written.keys[string(k)] = struct{}{}
+				return true
+			}); err != nil {
+				return nil, err
+			}
+		}
+		for k := range written.keys {
+			if err := sdCtx.TouchKeyFromState(tx, []byte(k)); err != nil {
+				return nil, err
+			}
+		}
+		clear(written.keys)
+		written.created = written.created[:0]
+		root, err := domains.ComputeCommitment(ctx, tx, false, blockNum, latestTxNum, "intermediateRoots", nil)
+		if err != nil {
+			return nil, err
+		}
+		roots = append(roots, common.BytesToHash(root))
+	}
+	return roots, nil
+}
+
+// blockTrieReader reads the commitment branches written by this request's earlier folds, then the
+// block-start trie from history.
+type blockTrieReader struct {
+	*commitmentdb.HistoryStateReader
+	sd *execctx.SharedDomains
+}
+
+func (r blockTrieReader) Read(d kv.Domain, key []byte, stepSize uint64) ([]byte, kv.Step, error) {
+	if v, _, ok := r.sd.GetLatestFromMemory(d, key); ok {
+		return v, 0, nil
+	}
+	return r.HistoryStateReader.Read(d, key, stepSize)
+}
+
+func (r blockTrieReader) Clone(tx kv.TemporalTx) commitmentdb.StateReader {
+	return blockTrieReader{commitmentdb.NewHistoryStateReader(tx, r.AsOf()), r.sd}
+}
+
+func (r blockTrieReader) CloneForWorker(_ context.Context, tx kv.TemporalTx) commitmentdb.StateReader {
+	return r.Clone(tx)
+}
+
+// writtenKeys records the account and storage keys a replayed transaction writes, and the contracts it creates, whose
+// old storage the executor clears. Every written account ends in UpdateAccountData or DeleteAccount, so code adds no
+// key, and the trie drops a deleted account's storage with it.
+type writtenKeys struct {
+	keys    map[string]struct{}
+	created []common.Address
+}
+
+func (w *writtenKeys) UpdateAccountData(address accounts.Address, _, _ *accounts.Account) error {
+	addr := address.Value()
+	w.keys[string(addr[:])] = struct{}{}
+	return nil
+}
+
+func (w *writtenKeys) UpdateAccountCode(accounts.Address, uint64, accounts.CodeHash, []byte) error {
+	return nil
+}
+
+func (w *writtenKeys) DeleteAccount(address accounts.Address, _ *accounts.Account) error {
+	return w.UpdateAccountData(address, nil, nil)
+}
+
+func (w *writtenKeys) WriteAccountStorage(address accounts.Address, _ uint64, key accounts.StorageKey, _, _ uint256.Int) error {
+	addr, slot := address.Value(), key.Value()
+	w.keys[string(addr[:])+string(slot[:])] = struct{}{}
+	return nil
+}
+
+func (w *writtenKeys) CreateContract(address accounts.Address) error {
+	w.created = append(w.created, address.Value())
+	return nil
 }
