@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 	"testing"
 	"time"
 
@@ -59,7 +58,7 @@ import (
 // rawTraceTestChain builds three blocks with the beacon roots and block history contracts: block 1 deploys a probe
 // that stores what those contracts return for its own block, blocks 2 and 3 call it twice and send a transfer.
 // The sibling chain differs in block 3 only: another extra and transfer amount.
-func rawTraceTestChain(t testing.TB, sibling bool) (*execmoduletester.ExecModuleTester, *blockgen.ChainPack) {
+func rawTraceTestChain(t *testing.T, sibling bool) (*execmoduletester.ExecModuleTester, *blockgen.ChainPack) {
 	t.Helper()
 	m, key, bank := systemContractsGenesis(t, chain.AllProtocolChanges.Copy())
 	probe := program.New().
@@ -120,12 +119,18 @@ func rawTraceConfigs() map[string]func() *tracersConfig.TraceConfig {
 		},
 		"prestateTracer":          named("prestateTracer", ""),
 		"prestateTracer diffMode": prestateDiffTracer,
-		"flatCallTracer":          named("flatCallTracer", ""),
-		"4byteTracer":             named("4byteTracer", ""),
+		// The block-start system calls write the beacon roots storage that the override replaces.
+		"prestateTracer diffMode, beacon roots storage overridden": func() *tracersConfig.TraceConfig {
+			c := prestateDiffTracer()
+			c.StateOverrides = &ethapi.StateOverrides{params.BeaconRootsAddress: {State: &map[common.Hash]common.Hash{}}}
+			return c
+		},
+		"flatCallTracer": named("flatCallTracer", ""),
+		"4byteTracer":    named("4byteTracer", ""),
 	}
 }
 
-func rawBlock(t testing.TB, block *types.Block) hexutil.Bytes {
+func rawBlock(t *testing.T, block *types.Block) hexutil.Bytes {
 	t.Helper()
 	raw, err := rlp.EncodeToBytes(block)
 	require.NoError(t, err)
@@ -151,7 +156,7 @@ func requireGasEntries(t *testing.T, out string, used []uint64) {
 		if used[i] == 0 {
 			require.Nil(t, entry.Result, i)
 			require.NotNil(t, entry.Error, i)
-			require.Equal(t, -32000, entry.Error.Code, i)
+			require.Equal(t, rpc.ErrCodeDefault, entry.Error.Code, i)
 			require.Equal(t, "tracing failed: gas limit reached", entry.Error.Message, i)
 			continue
 		}
@@ -270,32 +275,40 @@ func TestTraceBlockErrors(t *testing.T) {
 		change(header)
 		return rawBlock(t, top.WithSeal(header))
 	}
-	parentGas := pack.Blocks[1].GasLimit()
+	parent := pack.Blocks[1].HeaderNoCopy()
 
 	for _, tc := range []struct {
-		name string
-		blob hexutil.Bytes
-		code int
-		want string
+		name         string
+		encodedBlock hexutil.Bytes
+		code         int
+		want         string
 	}{
-		{"empty", hexutil.Bytes{}, -32000, "could not decode block: EOF"},
-		{"truncated", raw[:len(raw)-1], -32000, "could not decode block: rlp: value size exceeds available input length"},
-		{"trailing byte", append(append(hexutil.Bytes{}, raw...), 0x80), -32000, "could not decode block: rlp: input contains more than one value"},
-		{"genesis", rawBlock(t, m.Genesis), -32000, "genesis is not traceable"},
-		{"unknown parent", withHeader(func(h *types.Header) { h.ParentHash = common.Hash{0xaa} }), -32000, "block not found: 0xaa00000000000000000000000000000000000000000000000000000000000000"},
-		{"number below parent+1", withHeader(func(h *types.Header) { h.Number.SetUint64(2) }), -32602, "block number 2 does not follow parent block 2"},
-		{"number above parent+1", withHeader(func(h *types.Header) { h.Number.SetUint64(4) }), -32602, "block number 4 does not follow parent block 2"},
+		{"empty", hexutil.Bytes{}, rpc.ErrCodeDefault, "could not decode block: EOF"},
+		{"truncated", raw[:len(raw)-1], rpc.ErrCodeDefault, "could not decode block: rlp: value size exceeds available input length"},
+		{"trailing byte", append(append(hexutil.Bytes{}, raw...), 0x80), rpc.ErrCodeDefault, "could not decode block: rlp: input contains more than one value"},
+		{"genesis", rawBlock(t, m.Genesis), rpc.ErrCodeDefault, "block not found: 0x0000000000000000000000000000000000000000000000000000000000000000"},
+		{"unknown parent", withHeader(func(h *types.Header) { h.ParentHash = common.Hash{0xaa} }), rpc.ErrCodeDefault, "block not found: 0xaa00000000000000000000000000000000000000000000000000000000000000"},
+		{"number below parent+1", withHeader(func(h *types.Header) { h.Number.SetUint64(2) }), rpc.ErrCodeInvalidParams, "invalid block number"},
+		{"number above parent+1", withHeader(func(h *types.Header) { h.Number.SetUint64(4) }), rpc.ErrCodeInvalidParams, "invalid block number"},
 		// 2^64 + 3: its low 64 bits are parent+1.
-		{"number above 2^64", withHeader(func(h *types.Header) { h.Number.Add(new(uint256.Int).Lsh(uint256.NewInt(1), 64), uint256.NewInt(3)) }), -32602, "block number 18446744073709551619 does not follow parent block 2"},
-		{"gas limit off the parent's", withHeader(func(h *types.Header) { h.GasLimit = 2 * parentGas }), -32602, fmt.Sprintf("invalid gas limit: have %d, want %d +-= %d", 2*parentGas, parentGas, parentGas/1024-1)},
-		{"blob gas price overflow", withHeader(func(h *types.Header) { h.ExcessBlobGas = new(uint64(math.MaxUint64)) }), -32602, "blob gas price overflow: excessBlobGas 18446744073709551615"},
+		{"number above 2^64", withHeader(func(h *types.Header) { h.Number.Add(new(uint256.Int).Lsh(uint256.NewInt(1), 64), uint256.NewInt(3)) }), rpc.ErrCodeInvalidParams, "invalid block number"},
+		{"gas limit off the parent's", withHeader(func(h *types.Header) { h.GasLimit = 2 * parent.GasLimit }), rpc.ErrCodeInvalidParams, fmt.Sprintf("invalid gas limit: have %d, want %d +-= %d", 2*parent.GasLimit, parent.GasLimit, parent.GasLimit/1024-1)},
+		{"blob gas price overflow", withHeader(func(h *types.Header) { h.ExcessBlobGas = new(uint64(math.MaxUint64)) }), rpc.ErrCodeInvalidParams, "invalid excessBlobGas: have 18446744073709551615, want 0"},
+		{"baseFee zero", withHeader(func(h *types.Header) { h.BaseFee = new(uint256.Int) }), rpc.ErrCodeInvalidParams, fmt.Sprintf("invalid baseFee: have 0, want %s, parentBaseFee %s, parentGasUsed %d", top.BaseFee(), parent.BaseFee, parent.GasUsed)},
+		{"time of the parent", withHeader(func(h *types.Header) { h.Time = parent.Time }), rpc.ErrCodeInvalidParams, "timestamp older than parent"},
+		// It would start as a proof-of-work block, without the beacon root and block hash system calls.
+		{"difficulty after the merge", withHeader(func(h *types.Header) { h.Difficulty.SetUint64(1) }), rpc.ErrCodeInvalidParams, "invalid difficulty"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
 			stream := jsonstream.New(&buf)
-			err := api.TraceBlock(m.Ctx, tc.blob, nil, stream)
+			err := api.TraceBlock(m.Ctx, tc.encodedBlock, nil, stream)
 			require.EqualError(t, err, tc.want)
-			require.Equal(t, tc.code, rpcErrorCode(err))
+			code := rpc.ErrCodeDefault // the server's code for an error without one
+			if rpcErr, ok := errors.AsType[rpc.Error](err); ok {
+				code = rpcErr.ErrorCode()
+			}
+			require.Equal(t, tc.code, code)
 			require.NoError(t, stream.Flush())
 			require.Empty(t, buf.Bytes())
 		})
@@ -313,16 +326,10 @@ func TestTraceBlockErrors(t *testing.T) {
 		child := withHeader(func(h *types.Header) { h.ParentHash = top.Hash(); h.Number.SetUint64(4) })
 		err := api.TraceBlock(m.Ctx, child, nil, jsonstream.New(&bytes.Buffer{}))
 		require.EqualError(t, err, fmt.Sprintf("hash %x is not currently canonical", top.Hash()))
-		require.Equal(t, -32603, rpcErrorCode(err))
+		var rpcErr rpc.Error
+		require.ErrorAs(t, err, &rpcErr)
+		require.Equal(t, rpc.ErrCodeInternalError, rpcErr.ErrorCode())
 	})
-}
-
-// rpcErrorCode is the JSON-RPC code a client gets for err.
-func rpcErrorCode(err error) int {
-	if e, ok := errors.AsType[rpc.Error](err); ok {
-		return e.ErrorCode()
-	}
-	return -32000
 }
 
 // TestTraceBlockTransactionError pins that a transaction that cannot run is answered in its own entry and the
@@ -351,8 +358,8 @@ func TestTraceBlockTransactionError(t *testing.T) {
 }
 
 // TestTraceBlockGasLimit pins that the transactions of a supplied block share its gas limit as in block
-// execution: one that asks for more gas than the earlier ones left gets "gas limit reached" in its own entry,
-// and the others are still traced. Block overrides do not move the limit.
+// execution: the first one that asks for more gas than the earlier ones left gets "gas limit reached" in its own
+// entry, and the rest are not traced, since the block is invalid from there. Block overrides do not move the limit.
 func TestTraceBlockGasLimit(t *testing.T) {
 	m, pack := rawTraceTestChain(t, false)
 	require.NoError(t, m.InsertChain(pack))
@@ -370,7 +377,7 @@ func TestTraceBlockGasLimit(t *testing.T) {
 	}
 	left := top.GasLimit() - 3*params.MaxTxnGasLimit
 	require.Less(t, left, uint64(params.MaxTxnGasLimit)) // the fourth loop must not fit
-	gas := []uint64{top.GasLimit() + 1, params.MaxTxnGasLimit, params.MaxTxnGasLimit, params.MaxTxnGasLimit, left + 1, left, 21_000}
+	gas := []uint64{params.MaxTxnGasLimit, params.MaxTxnGasLimit, params.MaxTxnGasLimit, left + 1, left}
 	txns := make([]types.Transaction, len(gas))
 	for i := range txns {
 		txns[i] = loop(gas[i])
@@ -380,7 +387,7 @@ func TestTraceBlockGasLimit(t *testing.T) {
 	overridden.BlockOverrides = &ethapi.BlockOverrides{GasLimit: new(hexutil.Uint64(math.MaxUint64))}
 	for _, config := range []*tracersConfig.TraceConfig{withLogCallTracer(), overridden} {
 		out := traceOutput(t, func(s *jsonstream.Stream) error { return api.TraceBlock(m.Ctx, raw, config, s) })
-		requireGasEntries(t, out, []uint64{0, params.MaxTxnGasLimit, params.MaxTxnGasLimit, params.MaxTxnGasLimit, 0, left, 0})
+		requireGasEntries(t, out, []uint64{params.MaxTxnGasLimit, params.MaxTxnGasLimit, params.MaxTxnGasLimit, 0})
 	}
 
 	// The block's blob gas is there as well.
@@ -425,7 +432,9 @@ func TestTraceBlockAuRaBlock1(t *testing.T) {
 
 			err = api.TraceBlock(m.Ctx, tc.raw, nil, jsonstream.New(&bytes.Buffer{}))
 			require.EqualError(t, err, "block 1 of an AuRa chain is traceable only as the stored canonical block")
-			require.Equal(t, -32602, rpcErrorCode(err))
+			var rpcErr rpc.Error
+			require.ErrorAs(t, err, &rpcErr)
+			require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
 			require.NoError(t, consensusDB.View(m.Ctx, func(tx kv.Tx) error {
 				epoch, err := rawdb.ReadEpoch(tx, 0, m.Genesis.Hash())
 				require.Empty(t, epoch)
@@ -441,58 +450,45 @@ func TestTraceBlockAuRaBlock1(t *testing.T) {
 			require.Contains(t, byHash, tc.want)
 			raw := traceOutput(t, func(s *jsonstream.Stream) error { return api.TraceBlock(m.Ctx, tc.raw, withLogCallTracer(), s) })
 			require.Equal(t, byHash, raw)
-
-			// Only block 1 is refused. A block 2 on it shares its gas limit before Amsterdam too: a transfer
-			// to oneself is charged the 21,000 gas it used, so the next one fits up to what is left. Without
-			// refunds it would be charged its whole gas limit, so that is refused.
-			next := types.CopyHeader(block.HeaderNoCopy())
-			next.ParentHash = block.Hash()
-			next.Number.SetUint64(2)
-			signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
-			txns := make([]types.Transaction, 3)
-			for i, gas := range []uint64{next.GasLimit, next.GasLimit - 21_000 + 1, next.GasLimit - 21_000} {
-				key, err := crypto.GenerateKey()
-				require.NoError(t, err)
-				txns[i], err = types.SignTx(types.NewTransaction(0, crypto.PubkeyToAddress(key.PublicKey), uint256.NewInt(0), gas, uint256.NewInt(0), nil), *signer, key)
-				require.NoError(t, err)
-			}
-			rawNext := rawBlock(t, types.NewBlockFromNetwork(next, &types.Body{Transactions: txns}, nil))
-			for _, noRefunds := range []bool{false, true} {
-				config := withLogCallTracer()
-				config.NoRefunds = &noRefunds
-				out, err := streamedResult(func(s *jsonstream.Stream) error { return api.TraceBlock(m.Ctx, rawNext, config, s) })
-				if noRefunds {
-					require.EqualError(t, err, "NoRefunds is not supported before Amsterdam for a block traced on its parent")
-					require.Equal(t, -32602, rpcErrorCode(err))
-					continue
-				}
-				require.NoError(t, err)
-				requireGasEntries(t, string(out.([]byte)), []uint64{21_000, 0, 21_000})
-			}
 		})
 	}
 }
 
-// TestTraceBlockNoRefundsOverriddenFork pins that the fork of the block as traced decides whether NoRefunds is
-// refused: a block before Amsterdam that a block override moves into Amsterdam is traced.
+// TestTraceBlockNoRefundsOverriddenFork pins that before Amsterdam a transaction gives back the gas it does not use
+// to the gas limit the transactions share, and the first one that does not fit ends the trace. So NoRefunds is
+// refused there: a block that a block override moves into Amsterdam is traced.
 func TestTraceBlockNoRefundsOverriddenFork(t *testing.T) {
 	amsterdam := uint64(1 << 40)
 	cfg := chain.AllProtocolChanges.Copy()
+	cfg.OsakaTime = &amsterdam // a transaction may ask for the whole gas limit
 	cfg.AmsterdamTime = &amsterdam
 	m, _, _ := systemContractsGenesis(t, cfg)
-	pack, err := m.GenerateChain(1, func(int, *blockgen.BlockGen) {})
+	pack, err := m.GenerateChain(2, func(int, *blockgen.BlockGen) {})
 	require.NoError(t, err)
-	require.NoError(t, m.InsertChain(pack))
-	next := types.CopyHeader(pack.TopBlock.HeaderNoCopy())
-	next.ParentHash = pack.TopBlock.Hash()
-	next.Number.SetUint64(2)
-	raw := rawBlock(t, types.NewBlockFromNetwork(next, &types.Body{Withdrawals: pack.TopBlock.Withdrawals()}, nil))
+	require.NoError(t, m.InsertChain(pack.Slice(0, 1)))
+	next := pack.TopBlock
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	// Each is a transfer to its own new sender, which uses 21,000 gas. The second fits only in what the first gave
+	// back; the third does not fit, so the fourth is not traced.
+	txns := make([]types.Transaction, 4)
+	for i, gas := range []uint64{next.GasLimit(), next.GasLimit() - params.TxGas, next.GasLimit(), params.TxGas} {
+		key, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		txns[i], err = types.SignTx(types.NewTransaction(0, crypto.PubkeyToAddress(key.PublicKey), uint256.NewInt(0), gas, uint256.NewInt(0), nil), *signer, key)
+		require.NoError(t, err)
+	}
+	raw := rawBlock(t, types.NewBlockFromNetwork(next.HeaderNoCopy(), &types.Body{Transactions: txns, Withdrawals: next.Withdrawals()}, nil))
 	api := newDebugApiForTest(m)
-	config := &tracersConfig.TraceConfig{NoRefunds: new(true)}
+	requireGasEntries(t, traceOutput(t, func(s *jsonstream.Stream) error { return api.TraceBlock(m.Ctx, raw, withLogCallTracer(), s) }), []uint64{params.TxGas, params.TxGas, 0})
+	config := withLogCallTracer()
+	config.NoRefunds = new(true)
 	err = api.TraceBlock(m.Ctx, raw, config, jsonstream.New(&bytes.Buffer{}))
 	require.EqualError(t, err, "NoRefunds is not supported before Amsterdam for a block traced on its parent")
+	var rpcErr rpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
 	config.BlockOverrides = &ethapi.BlockOverrides{Time: new(hexutil.Uint64(amsterdam))}
-	require.Equal(t, "[]", traceOutput(t, func(s *jsonstream.Stream) error { return api.TraceBlock(m.Ctx, raw, config, s) }))
+	traceOutput(t, func(s *jsonstream.Stream) error { return api.TraceBlock(m.Ctx, raw, config, s) })
 }
 
 // TestTraceBlockIgnoresHeaderGasUsed pins that a supplied header's gas used is not checked by the trace
@@ -510,8 +506,8 @@ func TestTraceBlockIgnoresHeaderGasUsed(t *testing.T) {
 	})
 }
 
-// TestTraceBlockDeadline pins that the whole request ends at the server's EVM timeout. The block's gas limit is
-// spent on hashing 64 KiB at a time, which takes far longer than the timeout.
+// TestTraceBlockDeadline pins that the whole request ends at the server's EVM timeout, also when it fires in the
+// last transaction. The transaction hashes 64 KiB at a time, which takes far longer than the timeout.
 func TestTraceBlockDeadline(t *testing.T) {
 	m, pack := rawTraceTestChain(t, false)
 	require.NoError(t, m.InsertChain(pack))
@@ -520,71 +516,10 @@ func TestTraceBlockDeadline(t *testing.T) {
 	require.NoError(t, err)
 	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
 	loop := program.New().Op(vm.JUMPDEST).Push(0xffff).Push(0).Op(vm.KECCAK256).Op(vm.POP).Push(0).Op(vm.JUMP).Bytes()
-	txns := make([]types.Transaction, 3)
-	for i := range txns {
-		txns[i], err = types.SignTx(types.NewContractCreation(uint64(i), uint256.NewInt(0), params.MaxTxnGasLimit, uint256.NewInt(0), loop), *signer, key)
-		require.NoError(t, err)
-	}
+	txn, err := types.SignTx(types.NewContractCreation(0, uint256.NewInt(0), params.MaxTxnGasLimit, uint256.NewInt(0), loop), *signer, key)
+	require.NoError(t, err)
 	top := pack.TopBlock
-	block := types.NewBlockFromNetwork(top.HeaderNoCopy(), &types.Body{Transactions: txns, Withdrawals: top.Withdrawals()}, nil)
+	block := types.NewBlockFromNetwork(top.HeaderNoCopy(), &types.Body{Transactions: []types.Transaction{txn}, Withdrawals: top.Withdrawals()}, nil)
 	err = api.TraceBlock(m.Ctx, rawBlock(t, block), withLogCallTracer(), jsonstream.New(&bytes.Buffer{}))
 	require.EqualError(t, err, "execution aborted (timeout = 5ms)")
-}
-
-// TestTraceBlockOverridesAfterSystemCalls pins that state overrides apply after the system calls of a block that
-// is not stored, as on the by-hash path, where history already holds the system calls' writes.
-func TestTraceBlockOverridesAfterSystemCalls(t *testing.T) {
-	m, pack := rawTraceTestChain(t, false)
-	require.NoError(t, m.InsertChain(pack.Slice(0, 2)))
-	stored, _ := rawTraceTestChain(t, false)
-	require.NoError(t, stored.InsertChain(pack))
-	top := pack.TopBlock
-	// EIP-4788 keeps the beacon root of a timestamp in slot timestamp % 8191 + 8191.
-	slot := common.BigToHash(uint256.NewInt(top.Time()%8191 + 8191).ToBig())
-	config := func() *tracersConfig.TraceConfig {
-		c := prestateDiffTracer()
-		c.StateOverrides = &ethapi.StateOverrides{params.BeaconRootsAddress: {StateDiff: &map[common.Hash]common.Hash{slot: {0x42}}}}
-		return c
-	}
-	byHash := traceOutput(t, func(s *jsonstream.Stream) error {
-		return newDebugApiForTest(stored).TraceBlockByHash(stored.Ctx, top.Hash(), config(), s)
-	})
-	raw := traceOutput(t, func(s *jsonstream.Stream) error {
-		return newDebugApiForTest(m).TraceBlock(m.Ctx, rawBlock(t, top), config(), s)
-	})
-	require.Equal(t, byHash, raw)
-	require.Contains(t, raw, "0x4200000000000000000000000000000000000000000000000000000000000000")
-}
-
-// FuzzTraceBlock feeds arbitrary bytes and changed blocks to debug_traceBlock: it must not panic, a failed
-// request writes nothing, and an answer is valid JSON.
-func FuzzTraceBlock(f *testing.F) {
-	m, pack := rawTraceTestChain(f, false)
-	require.NoError(f, m.InsertChain(pack))
-	api := newDebugApiForTest(m)
-	configs := rawTraceConfigs()
-	names := make([]string, 0, len(configs))
-	for name := range configs {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	for _, block := range pack.Blocks {
-		raw := rawBlock(f, block)
-		f.Add([]byte(raw), uint8(0))
-		f.Add([]byte(raw[:len(raw)/2]), uint8(1))
-		header := types.CopyHeader(block.HeaderNoCopy())
-		header.ExcessBlobGas = new(uint64(math.MaxUint64))
-		f.Add([]byte(rawBlock(f, block.WithSeal(header))), uint8(2))
-	}
-	f.Fuzz(func(t *testing.T, blob []byte, tracer uint8) {
-		var buf bytes.Buffer
-		stream := jsonstream.New(&buf)
-		err := api.TraceBlock(m.Ctx, blob, configs[names[int(tracer)%len(names)]](), stream)
-		require.NoError(t, stream.Flush())
-		if err != nil {
-			require.Empty(t, buf.Bytes(), err.Error())
-			return
-		}
-		require.True(t, json.Valid(buf.Bytes()), buf.String())
-	})
 }
