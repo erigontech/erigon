@@ -17,11 +17,16 @@
 package state
 
 import (
+	"fmt"
+	"io"
+	"os"
 	"testing"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -135,25 +140,60 @@ func TestEmpty_WarmReadsAnswerWithoutFullRead(t *testing.T) {
 		{"truly empty", func(a *accounts.Account) {}, true},
 	}
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			t.Parallel()
-			addr := getAddress(40)
-			account := accounts.NewAccount()
-			c.set(&account)
-			reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
-			ts := emptyCharTS(reader, NewVersionMap(nil), 3)
+		for _, deferCredits := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/defer=%v", c.name, deferCredits), func(t *testing.T) {
+				t.Parallel()
+				addr := getAddress(40)
+				account := accounts.NewAccount()
+				c.set(&account)
+				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
+				ts := emptyCharTS(reader, NewVersionMap(nil), 3)
+				if deferCredits {
+					ts.EnableDeferredCredits(getAddress(41), getAddress(42))
+				}
 
-			_, ok := ts.emptyFromWarmReads(addr)
-			require.False(t, ok, "a first read has nothing recorded to answer from")
+				_, ok := ts.emptyFromWarmReads(addr)
+				require.False(t, ok, "a first read has nothing recorded to answer from")
 
-			first, err := ts.Empty(addr)
-			require.NoError(t, err)
-			require.Equal(t, c.empty, first)
+				first, err := ts.Empty(addr)
+				require.NoError(t, err)
+				require.Equal(t, c.empty, first)
 
-			warm, ok := ts.emptyFromWarmReads(addr)
-			require.True(t, ok)
-			require.Equal(t, c.empty, warm)
-		})
+				warm, ok := ts.emptyFromWarmReads(addr)
+				require.True(t, ok)
+				require.Equal(t, c.empty, warm)
+			})
+		}
+	}
+}
+
+// EXTCODEHASH runs Empty, then GetCodeHash. A stored empty code hash of an existing
+// account must read as keccak256("") whatever its encoding and whether credits are deferred.
+func TestEmpty_FundedAccountCodeHashNormalized(t *testing.T) {
+	t.Parallel()
+	stored := map[string]accounts.CodeHash{"zero": accounts.ZeroCodeHash, "nil": accounts.NilCodeHash, "empty": accounts.EmptyCodeHash}
+	for name, codeHash := range stored {
+		for _, deferCredits := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/defer=%v", name, deferCredits), func(t *testing.T) {
+				t.Parallel()
+				addr := getAddress(40)
+				account := accounts.NewAccount()
+				account.Balance = *uint256.NewInt(100)
+				account.CodeHash = codeHash
+				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
+				ts := emptyCharTS(reader, NewVersionMap(nil), 3)
+				if deferCredits {
+					ts.EnableDeferredCredits(getAddress(41), addr)
+				}
+
+				empty, err := ts.Empty(addr)
+				require.NoError(t, err)
+				require.False(t, empty)
+				got, err := ts.GetCodeHash(addr)
+				require.NoError(t, err)
+				require.Equal(t, accounts.EmptyCodeHash, got)
+			})
+		}
 	}
 }
 
@@ -234,4 +274,167 @@ func TestEmpty_BalanceCellWithoutAccountStaysOnFullPath(t *testing.T) {
 	empty, err = ts.Empty(addr)
 	require.NoError(t, err)
 	require.True(t, empty)
+}
+
+// A value credit to an EOA that is not the coinbase cannot be deferred, so deferral must
+// not add reads of it: a larger read set costs every such credit and widens validation.
+func TestDeferredCredits_EOAReadSetUnchanged(t *testing.T) {
+	t.Parallel()
+	addr := getAddress(40)
+	amount := *uint256.NewInt(7)
+	steps := map[string]func(ts *TransactionState) error{
+		"AddBalance": func(ts *TransactionState) error {
+			return ts.AddBalance(addr, amount, tracing.BalanceChangeTransfer)
+		},
+		"Empty+AddBalance": func(ts *TransactionState) error {
+			if _, err := ts.Empty(addr); err != nil {
+				return err
+			}
+			return ts.AddBalance(addr, amount, tracing.BalanceChangeTransfer)
+		},
+		"Empty+ResolveCode+AddBalance": func(ts *TransactionState) error {
+			if _, err := ts.Empty(addr); err != nil {
+				return err
+			}
+			if _, err := ts.ResolveCode(addr, true); err != nil {
+				return err
+			}
+			return ts.AddBalance(addr, amount, tracing.BalanceChangeTransfer)
+		},
+	}
+	readPaths := func(ts *TransactionState) []AccountPath {
+		var paths []AccountPath
+		reads := ts.Reads()
+		reads.ScanAddr(addr, func(path AccountPath, _ accounts.StorageKey, _ *ReadHeader) {
+			paths = append(paths, path)
+		})
+		return paths
+	}
+	for name, step := range steps {
+		for _, nonce := range []uint64{0, 3} {
+			t.Run(fmt.Sprintf("%s/nonce=%d", name, nonce), func(t *testing.T) {
+				t.Parallel()
+				run := func(deferCredits bool) []AccountPath {
+					account := accounts.NewAccount()
+					account.Balance = *uint256.NewInt(100)
+					account.Nonce = nonce
+					reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
+					ts := emptyCharTS(reader, NewVersionMap(nil), 3)
+					if deferCredits {
+						ts.EnableDeferredCredits(getAddress(41), getAddress(42))
+					}
+					require.NoError(t, step(ts))
+					require.Nil(t, ts.DeferredCredits())
+					balance, err := ts.GetBalance(addr)
+					require.NoError(t, err)
+					require.Equal(t, *uint256.NewInt(107), balance)
+					return readPaths(ts)
+				}
+				off := run(false)
+				on := run(true)
+				require.ElementsMatch(t, off, on, "reads of %x with deferral off vs on", addr)
+			})
+		}
+	}
+}
+
+func TestEmpty_WarmReadsNeedTheDecidingField(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		set   func(a *accounts.Account)
+		reads func(ts *TransactionState, addr accounts.Address)
+	}{
+		{"balance not read", func(a *accounts.Account) { a.Balance = *uint256.NewInt(100) }, func(ts *TransactionState, addr accounts.Address) {
+			_, _ = ts.GetNonce(addr)
+			_, _ = ts.GetCodeHash(addr)
+		}},
+		{"nonce not read", func(a *accounts.Account) { a.Nonce = 5 }, func(ts *TransactionState, addr accounts.Address) {
+			_, _ = ts.GetBalance(addr)
+			_, _ = ts.GetCodeHash(addr)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			addr := getAddress(40)
+			account := accounts.NewAccount()
+			tc.set(&account)
+			reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
+			ts := emptyCharTS(reader, NewVersionMap(nil), 3)
+			tc.reads(ts, addr)
+
+			_, ok := ts.emptyFromWarmReads(addr)
+			require.False(t, ok, "the recorded reads cannot decide")
+			empty, err := ts.Empty(addr)
+			require.NoError(t, err)
+			require.False(t, empty)
+		})
+	}
+}
+
+func TestDeferredCredits_NotToAccountCreatedInTx(t *testing.T) {
+	t.Parallel()
+	coinbase := getAddress(42)
+	delegate := getAddress(43).Value()
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
+	ts := emptyCharTS(reader, NewVersionMap(nil), 3)
+	ts.EnableDeferredCredits(getAddress(41), coinbase)
+	require.NoError(t, ts.SetNonce(coinbase, 1, tracing.NonceChangeAuthorization))
+	require.NoError(t, ts.SetCode(coinbase, append([]byte{0xef, 0x01, 0x00}, delegate[:]...), tracing.CodeChangeAuthorization))
+	require.NoError(t, ts.AddBalance(coinbase, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	require.Nil(t, ts.DeferredCredits(), "the account is absent before the tx, so validation could not apply the credit")
+	balance, err := ts.GetBalance(coinbase)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(7), balance)
+}
+
+func TestDeferredCredits_TraceKeepsThePath(t *testing.T) {
+	t.Parallel()
+	addr := getAddress(40)
+	account := accounts.NewAccount()
+	account.Balance = *uint256.NewInt(100)
+	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
+	ts := emptyCharTS(reader, NewVersionMap(nil), 3)
+	ts.SetTrace(true)
+	ts.EnableDeferredCredits(getAddress(41), getAddress(42))
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	require.Equal(t, *uint256.NewInt(7), ts.DeferredCredits()[addr], "a traced run must defer like an untraced one")
+}
+
+func TestDeferredCredits_TransactionIOTracePrintsTheCredit(t *testing.T) {
+	addr := getAddress(40)
+	account := accounts.NewAccount()
+	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
+	ts := emptyCharTS(reader, NewVersionMap(nil), 3)
+	ts.SetTrace(true)
+	ts.EnableDeferredCredits(getAddress(41), getAddress(42))
+
+	traceIO, stdout := dbg.TraceTransactionIO, os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	dbg.TraceTransactionIO, os.Stdout = true, w
+	addErr := ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer)
+	dbg.TraceTransactionIO, os.Stdout = traceIO, stdout
+	require.NoError(t, w.Close())
+	out, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.NoError(t, addErr)
+
+	require.Equal(t, *uint256.NewInt(7), ts.DeferredCredits()[addr])
+	require.Contains(t, string(out), fmt.Sprintf("AddBalance %x, deferred +7", addr))
+}
+
+func TestDeferredCredits_EmptyCoinbaseStaysNonEmpty(t *testing.T) {
+	t.Parallel()
+	coinbase := getAddress(42)
+	account := accounts.NewAccount()
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{coinbase: &account}}
+	ts := emptyCharTS(reader, NewVersionMap(nil), 3)
+	ts.EnableDeferredCredits(getAddress(41), coinbase)
+	require.NoError(t, ts.AddBalance(coinbase, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	empty, err := ts.Empty(coinbase)
+	require.NoError(t, err)
+	require.False(t, empty, "Empty does not see a deferred credit, so an account whose emptiness depends on its balance must not defer")
 }

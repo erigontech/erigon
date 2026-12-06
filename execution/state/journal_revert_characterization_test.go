@@ -405,12 +405,99 @@ func TestSelfdestructThenNonceKeepsRecord(t *testing.T) {
 	require.Equal(t, uint64(7), nonce, "revert restores the pre-write nonce")
 }
 
+func TestJournalRevert_DeferredCredit(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{0xba, 0x55})
+	ts := revertTS(committedAccountReader(addr, 1, 100, []byte{0x00}))
+	ts.EnableDeferredCredits(accounts.NilAddress, accounts.NilAddress)
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	require.Equal(t, *uint256.NewInt(7), ts.DeferredCredits()[addr])
+	inner := ts.PushSnapshot()
+	got, err := ts.GetBalance(addr)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(107), got)
+	require.Nil(t, ts.DeferredCredits())
+	ts.RevertToSnapshot(inner, nil)
+	require.Equal(t, *uint256.NewInt(7), ts.DeferredCredits()[addr])
+	ts.RevertToSnapshot(snap, nil)
+	require.Nil(t, ts.DeferredCredits())
+	got, err = ts.GetBalance(addr)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(100), got)
+}
+
+func TestDeferredCredit_RepeatedCreditsAddUp(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xba, 0x58})
+	ts := revertTS(committedAccountReader(addr, 1, 100, []byte{0x00}))
+	ts.EnableDeferredCredits(accounts.NilAddress, accounts.NilAddress)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
+	require.Equal(t, *uint256.NewInt(12), ts.DeferredCredits()[addr])
+	ts.RevertToSnapshot(snap, nil)
+	require.Equal(t, *uint256.NewInt(7), ts.DeferredCredits()[addr])
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(3), tracing.BalanceChangeTransfer))
+	got, err := ts.GetBalance(addr)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(110), got)
+}
+
+func TestDeferredCredit_AccountChangeMaterializes(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xba, 0x57})
+	for _, tc := range []struct {
+		name    string
+		change  func(ts *TransactionState) error
+		balance uint64
+	}{
+		{"SetBalance", func(ts *TransactionState) error {
+			return ts.SetBalance(addr, *uint256.NewInt(50), tracing.BalanceChangeUnspecified)
+		}, 50},
+		{"SetNonce", func(ts *TransactionState) error {
+			return ts.SetNonce(addr, 2, tracing.NonceChangeUnspecified)
+		}, 107},
+		{"SetCode", func(ts *TransactionState) error {
+			return ts.SetCode(addr, []byte{0x01}, tracing.CodeChangeUnspecified)
+		}, 107},
+		{"CreateAccount", func(ts *TransactionState) error {
+			return ts.CreateAccount(addr, true)
+		}, 107},
+		{"Selfdestruct", func(ts *TransactionState) error {
+			_, err := ts.Selfdestruct(addr, false)
+			return err
+		}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ts := revertTS(committedAccountReader(addr, 1, 100, []byte{0x00}))
+			ts.EnableDeferredCredits(accounts.NilAddress, accounts.NilAddress)
+			require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+			require.Equal(t, *uint256.NewInt(7), ts.DeferredCredits()[addr])
+			snap := ts.PushSnapshot()
+
+			require.NoError(t, tc.change(ts))
+			require.Nil(t, ts.DeferredCredits(), "the change must turn the credit into a balance write")
+			if tc.name != "Selfdestruct" {
+				got, err := ts.GetBalance(addr)
+				require.NoError(t, err)
+				require.Equal(t, *uint256.NewInt(tc.balance), got)
+			}
+
+			ts.RevertToSnapshot(snap, nil)
+			require.Equal(t, *uint256.NewInt(7), ts.DeferredCredits()[addr], "revert restores the pending credit")
+			require.False(t, ts.hasWrite(addr, BalancePath, accounts.NilKey), "revert leaves no balance write")
+		})
+	}
+}
+
 // journalKindRevertCoverage maps every journal entry kind to the test that pins its
 // revert behaviour (or the reason it needs none). TestJournalRevertCoverageComplete
 // asserts the map covers every kind in [0, kindEnd) so a newly added kind cannot land
 // without a revert test.
 var journalKindRevertCoverage = map[entryKind]string{
 	kindBalance:              "TestJournalRevert_Balance",
+	kindDeferredCredit:       "TestJournalRevert_DeferredCredit",
 	kindNonce:                "TestJournalRevert_Nonce",
 	kindStorage:              "TestJournalRevert_Storage",
 	kindCode:                 "TestJournalRevert_Code",
@@ -436,4 +523,16 @@ func TestJournalRevertCoverageComplete(t *testing.T) {
 		}
 	}
 	require.Len(t, journalKindRevertCoverage, int(kindEnd), "coverage map has an entry for a kind that no longer exists")
+}
+
+func TestJournalDeferredCreditKeepsWarmReads(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{0xba, 0x56})
+	ts := revertTS(committedAccountReader(addr, 1, 100, []byte{0x00}))
+	ts.EnableDeferredCredits(accounts.NilAddress, accounts.NilAddress)
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	require.True(t, ts.warmReadable(addr))
+	ts.RevertToSnapshot(snap, nil)
+	require.True(t, ts.warmReadable(addr))
+	require.Empty(t, ts.DeferredCredits())
 }

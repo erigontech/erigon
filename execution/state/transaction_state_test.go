@@ -1260,6 +1260,61 @@ func TestResetForPoolDropsAnOversizedState(t *testing.T) {
 	require.False(t, absent.resetForPool(true), "absent-account memos count toward the bound")
 }
 
+func TestResetReaderReleasesAnOversizedJournal(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	ts, vm := newNoMaterializeTS(NewNoopReader())
+	startNoMaterializeTx(ts, vm, 0)
+	for i := range maxKeptJournalEntries + 1 {
+		k := TransientKey(*uint256.NewInt(uint64(i)))
+		ts.SetTransientState(addr, &k, uint256.NewInt(1))
+	}
+	ts.Reset()
+	require.Greater(t, cap(ts.journal.entries), maxKeptJournalEntries, "Reset keeps the journal's peak")
+
+	ts.ResetReader(nil)
+
+	require.Zero(t, cap(ts.journal.entries))
+	k := TransientKey(*uint256.NewInt(1))
+	ts.SetTransientState(addr, &k, uint256.NewInt(2))
+	require.Equal(t, 1, ts.journal.length())
+}
+
+func TestResetReaderReleasesAnOversizedTxOutput(t *testing.T) {
+	ts, vm := newNoMaterializeTS(NewNoopReader())
+	startNoMaterializeTx(ts, vm, 0)
+	ts.txOutput = make([]byte, 0, maxKeptTxOutput+1)
+
+	ts.ResetReader(nil)
+
+	require.Zero(t, cap(ts.txOutput))
+}
+
+func TestResetReaderReleasesWhatATransactionGrew(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	ts, vm := newNoMaterializeTS(NewNoopReader())
+	startNoMaterializeTx(ts, vm, 0)
+	for i := range 64 {
+		ts.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(i))))
+	}
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeUnspecified))
+	vm.FlushWrites(ts.Writes(), true)
+	ts.readSelfDestructMemo(addr)
+	_, err := ts.committedAccount(addr)
+	require.NoError(t, err)
+	ts.deferredCredits = map[accounts.Address]uint256.Int{addr: *uint256.NewInt(7)}
+	ts.Reset()
+	require.NotZero(t, ts.accessList.entries(), "Reset keeps the access list's peak")
+
+	ts.ResetReader(nil)
+
+	require.Zero(t, ts.accessList.entries())
+	require.Nil(t, ts.sdProbe)
+	require.Nil(t, ts.committedBase)
+	require.Nil(t, ts.deferredCredits)
+	ts.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(1))))
+	require.True(t, ts.AddressInAccessList(addr))
+}
+
 // sync.Pool may drop any one entry, so the reuse shows over a few round trips.
 // slotPool keeps exactly what it was handed, so the release path can be checked
 // without sync.Pool's freedom to discard.

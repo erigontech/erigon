@@ -1,6 +1,7 @@
 package state
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -72,16 +73,23 @@ func BenchmarkWarmExtCodeHashSeq(b *testing.B) {
 	mvhm.WriteBalance(addr, v0, uint256.Int{}, true)
 	mvhm.WriteCodeHash(addr, v0, ch, true)
 
-	s := NewWithVersionMap(reader, mvhm)
-	s.txIndex = 1
-	// warm the read-set (first EXTCODEHASH)
-	_, _ = s.Empty(addr)
-	_, _ = s.GetCodeHash(addr)
+	for _, deferCredits := range []bool{false, true} {
+		b.Run(fmt.Sprintf("defer=%v", deferCredits), func(b *testing.B) {
+			s := NewWithVersionMap(reader, mvhm)
+			s.txIndex = 1
+			if deferCredits {
+				s.EnableDeferredCredits(accounts.InternAddress([20]byte{0x5e}), accounts.InternAddress([20]byte{0xcb}))
+			}
+			// warm the read-set (first EXTCODEHASH)
+			_, _ = s.Empty(addr)
+			_, _ = s.GetCodeHash(addr)
 
-	b.ReportAllocs()
-	for b.Loop() {
-		_, _ = s.Empty(addr)
-		_, _ = s.GetCodeHash(addr)
+			b.ReportAllocs()
+			for b.Loop() {
+				_, _ = s.Empty(addr)
+				_, _ = s.GetCodeHash(addr)
+			}
+		})
 	}
 }
 

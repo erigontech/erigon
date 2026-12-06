@@ -400,7 +400,7 @@ func (p *historicalResultProcessor) processResults(consumer TraceConsumer, cfg *
 					defer ts.Close()
 					getHash := protocol.GetHashFnFromChain(txTask.Header, chainReader)
 					syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-						return protocol.SysCallContract(contract, data, cfg.ChainConfig, ts, txTask.Header, txTask.Engine, false /* constCall */, vm.Config{}, getHash)
+						return protocol.SysCallContract(contract, data, cfg.ChainConfig, ts, txTask.Header, cfg.Engine, false /* constCall */, vm.Config{}, getHash)
 					}
 
 					_, err := cfg.Engine.Finalize(cfg.ChainConfig, types.CopyHeader(txTask.Header), ts, txTask.Uncles, p.blockResult.Receipts, txTask.Withdrawals, chainReader, syscall, true /* skipReceiptsEval */, logger)

@@ -593,6 +593,24 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 			}
 		}
 
+		// A code / code-size read that finds no cell for an account self-destructed below
+		// the read floor is wiped, even when a revival above the destruct flipped the latest
+		// SelfDestruct cell to false (so the ReadSelfDestruct probe above did not fire).
+		// Decide from the lifecycle verdict and anchor on canonicalVer, mirroring the
+		// stale-Done-cell code branch, so a recreate-by-value-transfer leaves the account
+		// code-less for both the single-pass block assembler and the re-executing parallel
+		// path instead of falling through to the committed (pre-destruct) code.
+		if (path == CodePath || path == CodeSizePath) && r.life.state != LifecycleLive {
+			if !commited {
+				recordWipedSelfDestruct(s, addr, r.life)
+				recordWipedCodeRead(s, addr, path, Version{TxIndex: r.life.destroyedAt, Incarnation: r.life.wipeInc})
+			}
+			r.outcome = outcomeReturnDefault
+			r.source = MapRead
+			r.version = r.life.canonicalVer
+			return
+		}
+
 		// A slot with no cell after an in-block destruct reads post-wipe zero; anchor it as
 		// a MapRead at the wipe version {destroyedAt, wipeInc} so it validates by version
 		// against liveStorageValue. Mirrors the stale-Done-cell storage branch above.
@@ -768,10 +786,8 @@ func readAccountInternal(s *TransactionState, addr accounts.Address) (*accounts.
 	}
 }
 
-// SeedOrigin publishes acc as addr's committed origin (at originIndex) for the one
-// write path that obtains a committed account outside the read path: calcFees credits
-// the fee recipients' Balance via a versionedStateReader with no seeding read, so
-// without this their whole-account base is absent and the apply compose wipes it.
+// SeedOrigin publishes the account base for writes computed outside the
+// execution read path, so account composition preserves the other fields.
 func SeedOrigin(vm *VersionMap, addr accounts.Address, acc *accounts.Account) {
 	if vm == nil || acc == nil {
 		return
@@ -1277,6 +1293,10 @@ func refreshCodeHash(s *TransactionState, addr accounts.Address, currentHash acc
 	case outcomeReturnEmpty:
 		return accounts.EmptyCodeHash, r.source, r.version, nil
 	case outcomeReturnDefault:
+		// currentHash is the stored hash of an existing account: normalize it as readCodeHash does.
+		if currentHash.IsEmpty() {
+			currentHash = accounts.EmptyCodeHash
+		}
 		if r.recordVR {
 			s.reads.SetCodeHash(addr, VersionedRead[accounts.CodeHash]{r.hdr, currentHash})
 		}
