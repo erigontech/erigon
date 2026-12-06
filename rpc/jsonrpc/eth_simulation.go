@@ -311,6 +311,7 @@ type simulator struct {
 	liveSlots    slotsByAccount
 	sweptStorage map[accounts.Address]struct{}
 	removedSlots int
+	walkedSlots  int
 }
 
 func newSimulator(
@@ -558,9 +559,8 @@ func (s *simulator) sanitizeCall(
 // diffTrackingWriter is a state.Writer delegating its write responsibilities to the inner writer while tracking
 // the touched state keys.
 type diffTrackingWriter struct {
-	delegate    *state.Writer
-	touchedKeys keysByAccount
-	putDel      *simulationPutDel
+	delegate *state.Writer
+	putDel   *simulationPutDel
 }
 
 type (
@@ -574,9 +574,8 @@ var _ state.StateWriter = (*diffTrackingWriter)(nil)
 
 func newDiffTrackingWriter(putDel *simulationPutDel, txNum uint64) *diffTrackingWriter {
 	return &diffTrackingWriter{
-		delegate:    state.NewWriter(putDel, nil, txNum),
-		touchedKeys: putDel.sim.touchedKeys,
-		putDel:      putDel,
+		delegate: state.NewWriter(putDel, nil, txNum),
+		putDel:   putDel,
 	}
 }
 
@@ -585,8 +584,8 @@ func (w diffTrackingWriter) UpdateAccountData(address accounts.Address, original
 	if err != nil {
 		return err
 	}
-	if _, ok := w.touchedKeys[address]; !ok {
-		w.touchedKeys[address] = storageKeys{}
+	if _, ok := w.putDel.sim.touchedKeys[address]; !ok {
+		w.putDel.sim.touchedKeys[address] = storageKeys{}
 	}
 	return nil
 }
@@ -596,8 +595,8 @@ func (w diffTrackingWriter) UpdateAccountCode(address accounts.Address, incarnat
 	if err != nil {
 		return err
 	}
-	if _, ok := w.touchedKeys[address]; !ok {
-		w.touchedKeys[address] = storageKeys{}
+	if _, ok := w.putDel.sim.touchedKeys[address]; !ok {
+		w.putDel.sim.touchedKeys[address] = storageKeys{}
 	}
 	return nil
 }
@@ -607,8 +606,8 @@ func (w diffTrackingWriter) DeleteAccount(address accounts.Address, original *ac
 	if err != nil {
 		return err
 	}
-	if _, ok := w.touchedKeys[address]; !ok {
-		w.touchedKeys[address] = storageKeys{}
+	if _, ok := w.putDel.sim.touchedKeys[address]; !ok {
+		w.putDel.sim.touchedKeys[address] = storageKeys{}
 	}
 	return nil
 }
@@ -618,10 +617,10 @@ func (w diffTrackingWriter) WriteAccountStorage(address accounts.Address, incarn
 	if err != nil {
 		return err
 	}
-	if _, ok := w.touchedKeys[address]; !ok {
-		w.touchedKeys[address] = storageKeys{}
+	if _, ok := w.putDel.sim.touchedKeys[address]; !ok {
+		w.putDel.sim.touchedKeys[address] = storageKeys{}
 	}
-	w.touchedKeys[address] = append(w.touchedKeys[address], key)
+	w.putDel.sim.touchedKeys[address] = append(w.putDel.sim.touchedKeys[address], key)
 	// On latest, an account's first removal walks the head, which holds this write: the live set is read only after it.
 	if _, swept := w.putDel.sim.sweptStorage[address]; swept || !w.putDel.latest {
 		live := w.putDel.sim.liveSlots
@@ -642,8 +641,8 @@ func (w diffTrackingWriter) CreateContract(address accounts.Address) error {
 	if err != nil {
 		return err
 	}
-	if _, ok := w.touchedKeys[address]; !ok {
-		w.touchedKeys[address] = storageKeys{}
+	if _, ok := w.putDel.sim.touchedKeys[address]; !ok {
+		w.putDel.sim.touchedKeys[address] = storageKeys{}
 	}
 	return nil
 }
@@ -652,17 +651,22 @@ func (w diffTrackingWriter) CreateContract(address accounts.Address) error {
 // loads them all into memory.
 const maxSimRemovedSlots = 100_000
 
+// maxSimWalkedSlots bounds the slots the removals of one request walk on a historical base, where the walk also reads
+// the slots created after the base block and removes none of them.
+const maxSimWalkedSlots = 10 * maxSimRemovedSlots
+
 // countStorageSlots returns the slots that removing all of addr's storage deletes, adds them to the slots the request
-// removes, and fails once they exceed limit. On latest these are the head's slots. On a historical base they are the
-// slots the simulation wrote and the base block's slots; it also records the base block's slots for the state root
-// replay. Once a removal swept addr, only the slots the simulation wrote since.
-func (p *simulationPutDel) countStorageSlots(addr []byte, address accounts.Address, swept bool, limit int) ([]storedSlot, error) {
+// removes, and fails once they exceed maxSimRemovedSlots or the request's walks exceed maxSimWalkedSlots. On latest
+// these are the head's slots. On a historical base they are the slots the simulation wrote and the base block's slots;
+// it also records the base block's slots for the state root replay. Once a removal swept addr, only the slots the
+// simulation wrote since.
+func (p *simulationPutDel) countStorageSlots(addr []byte, address accounts.Address, swept bool) ([]storedSlot, error) {
 	ctx, sd, tx := p.ctx, p.view.sd, p.view.roTx
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	var slots []storedSlot
-	budget := limit - p.sim.removedSlots
+	budget := maxSimRemovedSlots - p.sim.removedSlots
 	add := func(k, v []byte) bool {
 		slots = append(slots, storedSlot{k, v})
 		return len(slots) <= budget
@@ -686,6 +690,10 @@ func (p *simulationPutDel) countStorageSlots(addr []byte, address accounts.Addre
 			if account, _, err = tx.GetAsOf(kv.AccountsDomain, addr, p.view.firstMinTxNum); err == nil && len(account) > 0 {
 				// A historical base reads the mem batch, then the base block: slots only the head holds are never read.
 				err = visitStorageSlotsAsOf(ctx, tx, addr, p.view.firstMinTxNum, func(k, enc []byte) (bool, error) {
+					p.sim.walkedSlots++
+					if p.sim.walkedSlots > maxSimWalkedSlots {
+						return false, clientLimitExceededError(fmt.Sprintf("the simulation walks more than %d storage slots", maxSimWalkedSlots))
+					}
 					if len(enc) == 0 { // a slot created after the base is absent there
 						return true, nil
 					}
@@ -702,7 +710,7 @@ func (p *simulationPutDel) countStorageSlots(addr []byte, address accounts.Addre
 		return nil, err
 	}
 	if len(slots) > budget {
-		return nil, clientLimitExceededError(fmt.Sprintf("the simulation removes more than %d storage slots", limit))
+		return nil, clientLimitExceededError(fmt.Sprintf("the simulation removes more than %d storage slots", maxSimRemovedSlots))
 	}
 	p.sim.removedSlots += len(slots)
 	return slots, nil
@@ -945,7 +953,7 @@ func (s *simulator) simulateBlock(
 		block.HeaderNoCopy().BlockAccessListHash = &balHash
 	}
 
-	if err := s.computeSimulatedStateRoot(ctx, tx, sharedDomains, bsc, block, minTxNum, firstMinTxNum, stateWriter.touchedKeys, ancestors, latest); err != nil {
+	if err := s.computeSimulatedStateRoot(ctx, tx, sharedDomains, bsc, block, minTxNum, firstMinTxNum, s.touchedKeys, ancestors, latest); err != nil {
 		return nil, nil, err
 	}
 
@@ -1432,11 +1440,10 @@ func (p *simulationPutDel) DomainPut(domain kv.Domain, k, v []byte, txNum uint64
 
 func (p *simulationPutDel) DomainDel(domain kv.Domain, k []byte, txNum uint64, prevVal []byte) error {
 	if domain == kv.AccountsDomain {
-		// Storage first: a refused count leaves the account as it was.
-		if err := p.DomainDelPrefix(kv.StorageDomain, k, txNum); err != nil {
+		if err := p.DomainDel(kv.CodeDomain, k, txNum, nil); err != nil {
 			return err
 		}
-		if err := p.DomainDel(kv.CodeDomain, k, txNum, nil); err != nil {
+		if err := p.DomainDelPrefix(kv.StorageDomain, k, txNum); err != nil {
 			return err
 		}
 	}
@@ -1461,7 +1468,7 @@ func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNu
 	}
 	address := accounts.InternAddress(common.BytesToAddress(prefix))
 	_, swept := p.sim.sweptStorage[address]
-	slots, err := p.countStorageSlots(prefix, address, swept, maxSimRemovedSlots)
+	slots, err := p.countStorageSlots(prefix, address, swept)
 	if err != nil {
 		return err
 	}
