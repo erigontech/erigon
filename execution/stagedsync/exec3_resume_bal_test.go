@@ -143,9 +143,8 @@ func buildResumeFixture(t *testing.T, config *chain.Config, alloc types.GenesisA
 	} {
 		alloc[contract.Value()] = types.GenesisAccount{Balance: new(big.Int), Nonce: 1, Code: []byte{byte(vm.STOP)}}
 	}
-	genesis, genesisState, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: config, GasLimit: 30_000_000, Alloc: alloc})
+	genesis, err := genesiswrite.WriteGenesisState(&types.Genesis{Config: config, GasLimit: 30_000_000, Alloc: alloc})
 	require.NoError(t, err)
-	genesisState.Close()
 
 	engine := merge.New(ethash.NewFaker())
 	t.Cleanup(func() { engine.Close() })

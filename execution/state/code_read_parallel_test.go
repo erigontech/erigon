@@ -242,6 +242,7 @@ func newSegmentRead(t *testing.T, vm *VersionMap) (*TransactionState, *segmentCo
 	acc.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
 	reader := &segmentCodeReader{codeReader: codeReader{addr: addr, account: &acc, code: code}}
 	ts := NewWithVersionMap(reader, vm)
+	t.Cleanup(ts.Close)
 	ts.WithTxContext(100, 5)
 	ts.SetVersion(0)
 	return ts, reader, addr, code
@@ -306,25 +307,20 @@ func TestCodeSegment_LaterReadSeesFullCode(t *testing.T) {
 func TestCodeSegment_LowerTxCodeWriteInvalidatesTheRead(t *testing.T) {
 	vm := NewVersionMap(nil)
 	ts, reader, addr, _ := newSegmentRead(t, vm)
-	t.Cleanup(ts.Close)
 	_, err := segmentOf(ts, addr, 5)
 	require.NoError(t, err)
 
-	ws := &WriteSet{}
 	lowerCode := accounts.NewCode([]byte{0x60, 0x00})
-	ws.SetCode(addr, &VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr, Path: CodePath, Version: Version{TxIndex: 1}, valStatus: ValueChanged}, Val: lowerCode})
-	reader.fullRead = func(addr accounts.Address) ([]byte, error) {
-		vm.FlushWrites(ws, true)
+	reader.fullRead = func(readAddr accounts.Address) ([]byte, error) {
+		vm.WriteCode(addr, Version{TxIndex: 1}, lowerCode, true)
 		reader.account.CodeHash, reader.code = lowerCode.Hash, lowerCode.Bytes
-		return reader.codeReader.ReadAccountCode(addr)
+		return reader.codeReader.ReadAccountCode(readAddr)
 	}
 
 	got, err := ts.ResolveCode(addr, false)
 	require.NoError(t, err)
 	require.Equal(t, lowerCode, got)
-	io := NewVersionedIO(6)
-	io.RecordReads(Version{TxIndex: 5}, ts.Reads())
-	require.Equal(t, VersionInvalid, vm.ValidateVersion(5, io, validateEqualVersion, false, ""))
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(5, ts.Reads(), validateEqualVersion, false, ""))
 
 	retry := NewWithVersionMap(reader, vm).WithTxContext(100, 5)
 	t.Cleanup(retry.Close)
@@ -337,7 +333,6 @@ func TestCodeSegment_LowerTxCodeWriteInvalidatesTheRead(t *testing.T) {
 
 func TestCodeSegment_FullReadKeepsTheHashOfTheFetchedBytes(t *testing.T) {
 	ts, reader, addr, firstBytes := newSegmentRead(t, NewVersionMap(nil))
-	t.Cleanup(ts.Close)
 	_, err := segmentOf(ts, addr, 1)
 	require.NoError(t, err)
 
