@@ -37,13 +37,13 @@ type Bundle struct {
 // Bundles yields the blocks [from, to) with their receipts. It ends after the first error.
 func (r *Reader) Bundles(ctx context.Context, from, to BlockNum) iter.Seq2[Bundle, error] {
 	return func(yield func(Bundle, error) bool) {
-		tx, err := r.DB.BeginTemporalRo(ctx)
+		tx, served, err := r.begin(ctx)
 		if err != nil {
 			yield(Bundle{}, err)
 			return
 		}
 		defer tx.Rollback()
-		head := BlockNum(r.Served.Head.Number.Uint64())
+		head := BlockNum(served.Head.Number.Uint64())
 		for n := from; n < to; n++ {
 			b, err := r.bundle(ctx, tx, n, head)
 			if !yield(b, err) || err != nil {
@@ -51,6 +51,14 @@ func (r *Reader) Bundles(ctx context.Context, from, to BlockNum) iter.Seq2[Bundl
 			}
 		}
 	}
+}
+
+// begin opens a read transaction together with the head its files serve.
+func (r *Reader) begin(ctx context.Context) (kv.TemporalTx, Served, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	tx, err := r.DB.BeginTemporalRo(ctx)
+	return tx, r.served, err
 }
 
 func (r *Reader) bundle(ctx context.Context, tx kv.TemporalTx, n, head BlockNum) (Bundle, error) {
@@ -78,17 +86,20 @@ type TxNumRange struct{ From, To uint64 }
 
 // TxNums returns the txNums of the blocks [from, to), system transactions included.
 func (r *Reader) TxNums(ctx context.Context, from, to BlockNum) (txNums TxNumRange, err error) {
-	if head := BlockNum(r.Served.Head.Number.Uint64()); to > head+1 {
+	tx, served, err := r.begin(ctx)
+	if err != nil {
+		return TxNumRange{}, err
+	}
+	defer tx.Rollback()
+	if head := BlockNum(served.Head.Number.Uint64()); to > head+1 {
 		return TxNumRange{}, fmt.Errorf("block %d is past the served head %d", to-1, head)
 	}
-	err = r.DB.View(ctx, func(tx kv.Tx) (viewErr error) {
-		txNums.From, viewErr = r.txNums.Min(ctx, tx, uint64(from))
-		if viewErr != nil {
-			return viewErr
-		}
-		txNums.To, viewErr = r.txNums.Max(ctx, tx, uint64(to-1))
-		txNums.To++
-		return viewErr
-	})
-	return txNums, err
+	if txNums.From, err = r.txNums.Min(ctx, tx, uint64(from)); err != nil {
+		return TxNumRange{}, err
+	}
+	if txNums.To, err = r.txNums.Max(ctx, tx, uint64(to-1)); err != nil {
+		return TxNumRange{}, err
+	}
+	txNums.To++
+	return txNums, nil
 }

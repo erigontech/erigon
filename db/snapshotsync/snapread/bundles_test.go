@@ -36,7 +36,7 @@ func TestBundles(t *testing.T) {
 	r, err := Open(ctx, Options{Dirs: snapreadtest.EraImport(t, true), DBReadConcurrency: 4}, log.New())
 	require.NoError(t, err)
 	defer r.Close()
-	head := BlockNum(r.Served.Head.Number.Uint64())
+	head := BlockNum(r.Served().Head.Number.Uint64())
 	require.Greater(t, uint64(head), uint64(era.MaxBlocksPerFile), "receipts reach into the second archive file")
 
 	t.Run("each block with its receipts", func(t *testing.T) {
@@ -98,7 +98,7 @@ func TestTxNums(t *testing.T) {
 		require.NoError(t, txErr)
 		require.Equal(t, c.want, got, "blocks [%d, %d)", c.from, c.to)
 	}
-	_, err = r.TxNums(ctx, 1, BlockNum(r.Served.Head.Number.Uint64())+2)
+	_, err = r.TxNums(ctx, 1, BlockNum(r.Served().Head.Number.Uint64())+2)
 	require.ErrorContains(t, err, "past the served head")
 }
 
@@ -129,7 +129,7 @@ func TestOpenWithoutBlockZeroWhenTheChainIsNamed(t *testing.T) {
 	gotTxNums, err := r.TxNums(ctx, firstHeld, firstHeld+2)
 	require.NoError(t, err)
 	require.Equal(t, wantTxNums, gotTxNums, "the first held block's txNums come from its own body")
-	head := BlockNum(r.Served.Head.Number.Uint64())
+	head := BlockNum(r.Served().Head.Number.Uint64())
 	for _, from := range []BlockNum{firstHeld, head - 1} {
 		for b, err := range r.Bundles(ctx, from, from+2) {
 			require.NoError(t, err)
@@ -143,7 +143,7 @@ func TestBundlesRefuseBlocksWithoutReceipts(t *testing.T) {
 	r, err := Open(ctx, Options{Dirs: snapreadtest.EraImport(t, false), DBReadConcurrency: 4}, log.New())
 	require.NoError(t, err)
 	defer r.Close()
-	require.False(t, r.Served.Receipts)
+	require.False(t, r.Served().Receipts)
 
 	for _, err := range r.Bundles(ctx, 1, 2) {
 		require.ErrorContains(t, err, "receipts of block 1", "a block is never yielded with its receipts missing")

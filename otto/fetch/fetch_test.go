@@ -93,7 +93,7 @@ func lastBlocks(t *testing.T, src datadir.Dirs, n uint64) (BlockRange, []bundleD
 	t.Helper()
 	r, err := snapread.Open(t.Context(), snapread.Options{Dirs: src, DBReadConcurrency: 1}, quiet())
 	require.NoError(t, err)
-	head := r.Served.Head.Number.Uint64()
+	head := r.Served().Head.Number.Uint64()
 	r.Close()
 	blocks := BlockRange{From: head + 1 - n, To: head + 1}
 	return blocks, bundlesOf(t, src, blocks)

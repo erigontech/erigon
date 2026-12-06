@@ -99,10 +99,10 @@ func SnapshotOnlyServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.
 		r.Close()
 		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("ss2rpc does not support AuRa chains such as %s", r.Spec.Name)
 	}
-	if !r.Served.Receipts {
+	if !r.Served().Receipts {
 		logger.Warn("[rpc] no rcache files cover the block segments: receipt and log methods will fail")
 	}
-	logger.Info("[rpc] serving snapshots only", "chain", r.Spec.Name, "lastBlock", r.Served.Head.Number.Uint64(), "logIndex", r.Served.LogIndex)
+	logger.Info("[rpc] serving snapshots only", "chain", r.Spec.Name, "lastBlock", r.Served().Head.Number.Uint64(), "logIndex", r.Served().LogIndex)
 
 	engine = ethash.NewFaker()
 	if cc.TerminalTotalDifficulty != nil {

@@ -82,7 +82,7 @@ type DB struct {
 	closeOnce  sync.Once // a concurrent second Close must wait for the first: MDBX Close returns at once for it
 
 	// readable, when set, is all the state a reader may see.
-	readable *readableSet
+	readable atomic.Pointer[readableSet]
 }
 
 type readableSet struct {
@@ -109,18 +109,18 @@ func (db *DB) Restrict(domains []kv.Domain, iis []kv.InvertedIdx) {
 	for _, ii := range iis {
 		r.iis[ii] = true
 	}
-	db.readable = r
+	db.readable.Store(r)
 }
 
 func (db *DB) checkDomain(name kv.Domain) error {
-	if db.readable != nil && !db.readable.domains[name] {
+	if r := db.readable.Load(); r != nil && !r.domains[name] {
 		return fmt.Errorf("%w: %s", ErrDenied, name)
 	}
 	return nil
 }
 
 func (db *DB) checkII(name kv.InvertedIdx) error {
-	if db.readable != nil && !db.readable.iis[name] {
+	if r := db.readable.Load(); r != nil && !r.iis[name] {
 		return fmt.Errorf("%w: %s", ErrDenied, name)
 	}
 	return nil

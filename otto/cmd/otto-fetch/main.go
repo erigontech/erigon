@@ -124,7 +124,7 @@ func run(dataDir, chain, peer string, blocks fetch.BlockRange, timeout time.Dura
 		return err
 	}
 	defer r.Close()
-	fmt.Printf("served head %d, receipts %v, log index %v\n", r.Served.Head.Number.Uint64(), r.Served.Receipts, r.Served.LogIndex)
+	fmt.Printf("served head %d, receipts %v, log index %v\n", r.Served().Head.Number.Uint64(), r.Served().Receipts, r.Served().LogIndex)
 	txNums, err := r.TxNums(ctx, snapread.BlockNum(blocks.From), snapread.BlockNum(blocks.To))
 	if err != nil {
 		return err

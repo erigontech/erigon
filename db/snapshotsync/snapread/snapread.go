@@ -76,11 +76,54 @@ type Reader struct {
 	DB     *temporal.DB
 	Blocks *freezeblocks.BlockReader
 	Spec   chainspec.Spec
-	Served Served
 
+	snapshots *blocksnapshots.RoSnapshots
 	txNums    rawdbv3.TxNumsReader
+	mu        sync.RWMutex
+	served    Served
 	closeOnce sync.Once
 	closers   []func()
+}
+
+// Served is what the files the reader has open cover.
+func (r *Reader) Served() Served {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.served
+}
+
+// Reopen serves the files that arrived in the datadir since it was opened. A read already begun
+// keeps the files and head it began with.
+func (r *Reader) Reopen(ctx context.Context) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.snapshots.OpenFolder(); err != nil {
+		return err
+	}
+	if err := r.DB.OpenStateSnapshots(ctx); err != nil {
+		return err
+	}
+	return r.refresh(ctx)
+}
+
+// refresh serves what the open files cover: RPC reads the head from the database, and every
+// state read beyond them is refused, as it would answer as if the state were empty.
+func (r *Reader) refresh(ctx context.Context) error {
+	served, err := servedRange(ctx, r.DB, r.Blocks)
+	if err != nil {
+		return err
+	}
+	err = r.DB.Update(ctx, func(tx kv.RwTx) error { return writeHead(tx, served.Head) })
+	if err != nil {
+		return err
+	}
+	readableIIs := []kv.InvertedIdx{kv.RCacheHistoryIdx}
+	if served.LogIndex {
+		readableIIs = append(readableIIs, logIndexIIs...)
+	}
+	r.DB.Restrict([]kv.Domain{kv.RCacheDomain}, readableIIs)
+	r.served = served
+	return nil
 }
 
 func (r *Reader) Close() {
@@ -130,6 +173,7 @@ func Open(ctx context.Context, opts Options, logger log.Logger) (_ *Reader, err 
 	if err != nil {
 		return nil, err
 	}
+	r.snapshots = allSnapshots
 	r.Blocks = freezeblocks.NewBlockReader(allSnapshots)
 	r.txNums = newHeldTxNums(r.Blocks)
 	view := allSnapshots.View()
@@ -181,19 +225,10 @@ func Open(ctx context.Context, opts Options, logger log.Logger) (_ *Reader, err 
 		return nil, err
 	}
 
-	if r.Served, err = servedRange(ctx, r.DB, r.Blocks); err != nil {
-		return nil, err
-	}
-	err = r.DB.Update(ctx, func(tx kv.RwTx) error { return writeHead(tx, r.Served.Head) })
+	err = r.refresh(ctx)
 	if err != nil {
 		return nil, err
 	}
-	// Without state files any other read would answer as if the state were empty.
-	var readableIIs []kv.InvertedIdx
-	if r.Served.LogIndex {
-		readableIIs = logIndexIIs
-	}
-	r.DB.Restrict([]kv.Domain{kv.RCacheDomain}, readableIIs)
 	return r, nil
 }
 
