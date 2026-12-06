@@ -255,6 +255,11 @@ func (c *StateCache) fillIfFresh(domain kv.Domain, key []byte, value []byte, rea
 		return
 	}
 	if len(value) == 0 {
+		// Absent accounts are not cached: a block that touches many fresh addresses would
+		// pay an insert for each, for entries that are rarely read again.
+		if domain == kv.AccountsDomain {
+			return
+		}
 		readTxNum = 0
 	}
 	value = bytes.Clone(value)
