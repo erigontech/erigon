@@ -145,6 +145,28 @@ func TestReceiptsMergedBloom(t *testing.T) {
 	}
 }
 
+func TestCreateBloomOfRepeatedLogFields(t *testing.T) {
+	t.Parallel()
+	token, other := common.HexToAddress("0x1111"), common.HexToAddress("0x2222")
+	transfer, from, to1, to2 := common.HexToHash("0x01"), common.HexToHash("0x02"), common.HexToHash("0x03"), common.HexToHash("0x04")
+	logs := Logs{
+		{Address: token, Topics: []common.Hash{transfer, from, to1}},
+		{Address: token, Topics: []common.Hash{transfer, from, to2}},
+		{Address: other, Topics: []common.Hash{transfer}},
+		{Address: token, Topics: []common.Hash{transfer, to1, from}},
+		{Address: other},
+		{Address: other, Topics: []common.Hash{from, to2}},
+	}
+	var want Bloom
+	for _, l := range logs {
+		want.Add(l.Address[:])
+		for _, topic := range l.Topics {
+			want.Add(topic[:])
+		}
+	}
+	require.Equal(t, want, CreateBloom(Receipts{{Logs: logs}}))
+}
+
 func TestIsEmpty(t *testing.T) {
 	t.Parallel()
 	var b Bloom
