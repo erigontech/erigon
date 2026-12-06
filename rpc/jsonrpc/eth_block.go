@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/evmtypes"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/rpchelper"
@@ -109,9 +110,6 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 			return nil, err
 		}
 	}
-	ts := state.NewVersionedCall(stateReader)
-	defer ts.Close()
-
 	parent, err := api.headerByHashAndNumber(ctx, tx, hash, stateBlockNumber)
 	if err != nil {
 		return nil, err
@@ -140,14 +138,6 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 	signer := types.MakeSigner(chainConfig, blockNumber, timestamp)
 	blockCtx := transactions.NewEVMBlockContext(engine, header, stateBlockNumberOrHash.RequireCanonical, tx, api._blockReader, chainConfig)
 	rules := blockCtx.Rules(chainConfig)
-	firstMsg, err := txs[0].AsMessage(*signer, header.BaseFee, rules)
-	if err != nil {
-		return nil, err
-	}
-
-	txCtx := protocol.NewEVMTxContext(firstMsg)
-	// Get a new instance of the EVM
-	evm := vm.NewEVM(blockCtx, txCtx, ts, chainConfig, vm.Config{})
 
 	timeoutMilliSeconds := int64(5000)
 	if timeoutMilliSecondsPtr != nil {
@@ -157,7 +147,6 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 
 	_, storeEVM, cleanup := setupEVMTimeout(ctx, timeout)
 	defer cleanup()
-	storeEVM(evm)
 
 	// Setup the gas pool (also for unmetered requests)
 	// and apply the message.
@@ -170,35 +159,33 @@ func (api *APIImpl) CallBundle(ctx context.Context, txHashes []common.Hash, stat
 	// Each call runs in a fresh per-transaction state over the one shared block store,
 	// not a single reused state re-pointed across the bundle; FinalizeCallTx publishes
 	// its writes there so the next call reads them.
-	bs, reader := ts.BlockState(), ts.StateReader()
-	for i, txn := range txs {
-		cur := state.AcquireExec(reader, bs, blockCtx.BlockNumber, i)
+	bs := state.NewBlockState(nil)
+	runTx := func(i int, txn types.Transaction) (*evmtypes.ExecutionResult, error) {
+		cur := state.AcquireExec(stateReader, bs, blockCtx.BlockNumber, i)
+		defer state.ReleasePooled(cur)
 		cur.SetNoConflictDetection()
 		msg, err := txn.AsMessage(*signer, header.BaseFee, rules)
 		if err != nil {
-			state.ReleaseExec(cur)
 			return nil, err
 		}
 		msg.SetCheckNonce(false)
 		msg.SetCheckGas(false)
-		// Recreate EVM with the correct txCtx for this transaction
-		evm = vm.NewEVM(blockCtx, protocol.NewEVMTxContext(msg), cur, chainConfig, vm.Config{})
+		evm := vm.NewEVM(blockCtx, protocol.NewEVMTxContext(msg), cur, chainConfig, vm.Config{})
 		storeEVM(evm)
-		// Execute the transaction message
 		result, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
 		if err != nil {
-			state.ReleaseExec(cur)
 			return nil, err
 		}
 		if evm.Cancelled() {
-			state.ReleaseExec(cur)
 			return nil, fmt.Errorf("execution aborted (timeout = %v)", timeout)
 		}
-		if err := ethapi.FinalizeCallTx(cur, rules); err != nil {
-			state.ReleaseExec(cur)
+		return result, ethapi.FinalizeCallTx(cur, rules)
+	}
+	for i, txn := range txs {
+		result, err := runTx(i, txn)
+		if err != nil {
 			return nil, err
 		}
-		state.ReleaseExec(cur)
 
 		txHash := txn.Hash()
 		jsonResult := map[string]any{

@@ -2,6 +2,7 @@ package state
 
 import (
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
@@ -14,39 +15,62 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-// TestVersionMapWriteView_ValuesFromMap proves the wrapper sources its account
-// values from the versionMap floor (the validated single source of truth), not
-// from the key-set WriteSet: a stale value in the key-set must be overridden by
-// the versionMap's value, and the yielded VersionedWrite must not be a pointer
-// into the map.
-func TestVersionMapWriteView_ValuesFromMap(t *testing.T) {
+// Balance and nonce come from the finalized key-set, so the view neither waits for
+// the version-map entry lock nor yields a differing cell at txIdx.
+func TestVersionMapWriteView_BalanceNonceSkipEntryLock(t *testing.T) {
 	t.Parallel()
-
 	const txIdx = 4
-	addr := getAddress(1)
+	addr := getAddress(7)
+	v := Version{TxIndex: txIdx}
+	keys := &WriteSet{}
+	keys.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: v}, Val: *uint256.NewInt(250)})
+	keys.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: v}, Val: 9})
+	vm := NewVersionMap(nil)
+	vm.FlushWrites(keys, true)
+	view := NewVersionMapWriteView(keys, vm, txIdx)
 
-	// key-set carries STALE values (what a raw WriteSet copy might hold).
+	e := vm.load(addr)
+	e.mu.Lock()
+	done := make(chan struct{})
+	var bal uint256.Int
+	var nonce uint64
+	go func() {
+		defer close(done)
+		for _, vw := range view.Balances() {
+			bal = vw.Val
+		}
+		for _, vw := range view.Nonces() {
+			nonce = vw.Val
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		e.mu.Unlock()
+		<-done
+		t.Fatal("balance/nonce iteration waited for the entry lock")
+	}
+	e.mu.Unlock()
+	require.Equal(t, *uint256.NewInt(250), bal)
+	require.Equal(t, uint64(9), nonce)
+}
+
+func TestVersionMapWriteView_KeySetWinsOverCell(t *testing.T) {
+	t.Parallel()
+	const txIdx = 4
+	addr := getAddress(8)
 	keys := &WriteSet{}
 	keys.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath}, Val: *uint256.NewInt(1)})
 	keys.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 1})
-
-	// versionMap holds the VALIDATED values at txIdx.
 	vm := NewVersionMap(nil)
 	writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: txIdx}, *uint256.NewInt(250), true)
 	writeFor(vm, addr, NoncePath, accounts.NilKey, Version{TxIndex: txIdx}, uint64(9), true)
-
 	view := NewVersionMapWriteView(keys, vm, txIdx)
-
-	gotBal := false
-	for a, vw := range view.Balances() {
-		require.Equal(t, addr, a)
-		require.Equal(t, *uint256.NewInt(250), vw.Val, "balance must come from the versionMap, not the stale key-set")
-		gotBal = true
+	for _, vw := range view.Balances() {
+		require.Equal(t, *uint256.NewInt(1), vw.Val)
 	}
-	require.True(t, gotBal, "balance key should be iterated")
-
 	for _, vw := range view.Nonces() {
-		require.Equal(t, uint64(9), vw.Val, "nonce from the versionMap")
+		require.Equal(t, uint64(1), vw.Val)
 	}
 }
 

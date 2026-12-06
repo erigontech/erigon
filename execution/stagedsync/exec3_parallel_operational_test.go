@@ -122,7 +122,6 @@ func newParallelResultTestBlock(t *testing.T, pe *parallelExecutor, config *chai
 
 	txTask.Index = 0
 	txTask.BlockState = be.blockState
-	txTask.DeferFinalization = true
 	return be, txTask
 }
 
@@ -144,11 +143,11 @@ func TestParallelInitializeRulesEngineErrorUsesVerdictPath(t *testing.T) {
 	engine := rulesEngineWithInitError{Engine: ethash.NewFaker(), initializeErr: engineErr}
 	task := &exec.TxTask{
 		BlockContext: &exec.BlockContext{
-			Header:            &types.Header{Number: *uint256.NewInt(1)},
-			Config:            config,
-			Logger:            log.New(),
-			EvmBlockContext:   evmtypes.BlockContext{BlockNumber: 1},
-			DeferFinalization: true,
+			Header:          &types.Header{Number: *uint256.NewInt(1)},
+			Config:          config,
+			Logger:          log.New(),
+			EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+			BlockState:      state.NewBlockState(nil),
 		},
 		TxIndex: -1,
 	}
