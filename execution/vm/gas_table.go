@@ -57,6 +57,9 @@ func coldStorageAccessCost(rules *chain.Rules) uint64 {
 
 // memoryGasCost calculates the quadratic gas for memory expansion. It does so
 // only for the memory region that is expanded, not the total memory.
+// maxMemoryGasSize is the largest memory size whose expansion gas fits in a uint64.
+const maxMemoryGasSize = 0x1FFFFFFFE0
+
 func memoryGasCost(callContext *CallContext, newMemSize uint64) (uint64, error) {
 	if newMemSize == 0 {
 		return 0, nil
@@ -66,7 +69,7 @@ func memoryGasCost(callContext *CallContext, newMemSize uint64) (uint64, error) 
 	// a newMemSizeWords larger than 0xFFFFFFFF will cause the square operation to
 	// overflow. The constant 0x1FFFFFFFE0 is the highest number that can be used
 	// without overflowing the gas calculation.
-	if newMemSize > 0x1FFFFFFFE0 {
+	if newMemSize > maxMemoryGasSize {
 		return 0, ErrGasUintOverflow
 	}
 	newMemSizeWords := ToWordSize(newMemSize)
