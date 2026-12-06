@@ -88,28 +88,20 @@ func (inv *Inventory) View() *InventoryView {
 	defer inv.mu.Unlock()
 
 	captured := make(map[string]*FileEntry)
-	for _, entries := range inv.domains {
+	capture := func(entries []*FileEntry) {
 		for _, e := range entries {
-			captured[e.Name] = e.Clone()
-			inv.refcount[e.Name]++
+			key := fileKey(e.Name)
+			captured[key] = e.Clone()
+			inv.refcount[key]++
 		}
 	}
-	for _, e := range inv.blocks {
-		captured[e.Name] = e.Clone()
-		inv.refcount[e.Name]++
+	for _, entries := range inv.domains {
+		capture(entries)
 	}
-	for _, e := range inv.caplin {
-		captured[e.Name] = e.Clone()
-		inv.refcount[e.Name]++
-	}
-	for _, e := range inv.meta {
-		captured[e.Name] = e.Clone()
-		inv.refcount[e.Name]++
-	}
-	for _, e := range inv.salt {
-		captured[e.Name] = e.Clone()
-		inv.refcount[e.Name]++
-	}
+	capture(inv.blocks)
+	capture(inv.caplin)
+	capture(inv.meta)
+	capture(inv.salt)
 	return &InventoryView{inv: inv, captured: captured}
 }
 
@@ -339,7 +331,7 @@ func (v *InventoryView) LocalBlockTipCappedAt(maxBlock uint64) uint64 {
 func (v *InventoryView) Get(name string) (*FileEntry, bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	e, ok := v.captured[name]
+	e, ok := v.captured[fileKey(name)]
 	return e, ok
 }
 
@@ -347,7 +339,7 @@ func (v *InventoryView) Get(name string) (*FileEntry, bool) {
 func (v *InventoryView) RefCount(name string) int {
 	v.inv.mu.RLock()
 	defer v.inv.mu.RUnlock()
-	return v.inv.refcount[name]
+	return v.inv.refcount[fileKey(name)]
 }
 
 // Close implements HeldView. Multi-call safe.
@@ -416,8 +408,8 @@ func (inv *Inventory) PendingDeletes() []string {
 	inv.mu.RLock()
 	defer inv.mu.RUnlock()
 	out := make([]string, 0, len(inv.pendingDeletes))
-	for name := range inv.pendingDeletes {
-		out = append(out, name)
+	for _, e := range inv.pendingDeletes {
+		out = append(out, e.Name)
 	}
 	return out
 }

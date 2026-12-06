@@ -18,6 +18,7 @@ package snapshot
 
 import (
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sync"
 	"time"
@@ -363,7 +364,7 @@ func (inv *Inventory) ClearRetired(name string) {
 	if s, ok := inv.sets[fluxKeyOf(name)]; ok {
 		s.clearInFlux(name)
 		if s.state.dying() {
-			delete(s.present, memberKey(name))
+			delete(s.present, fileKey(name))
 		}
 		if s.state == SetRetiring && len(s.inFlux) == 0 && s.endOfLife() == nil {
 			s.end()
@@ -489,18 +490,23 @@ func setOf(name string) []string {
 	return out
 }
 
-func (inv *Inventory) removeOneLocked(name string) {
-	present := inv.findByNameLocked(name) != nil
-	if inv.refcount[name] > 0 {
-		if e := inv.findByNameLocked(name); e != nil {
-			inv.pendingDeletes[name] = e.Clone()
+// deferOrDropLocked drops the named file's timings, or defers its eviction
+// while a held view still references it. Caller must hold inv.mu.
+func (inv *Inventory) deferOrDropLocked(name string, e *FileEntry) {
+	key := fileKey(name)
+	if inv.refcount[key] > 0 {
+		if e != nil {
+			inv.pendingDeletes[key] = e.Clone()
 		}
-	} else {
-		// No held view referencing this file → clean timings
-		// immediately. Held-view case is handled in view.Close
-		// when refcount drops to zero.
-		delete(inv.timings, name)
+		return
 	}
+	delete(inv.timings, key)
+}
+
+func (inv *Inventory) removeOneLocked(name string) {
+	e := inv.findByNameLocked(name)
+	present := e != nil
+	inv.deferOrDropLocked(name, e)
 	inv.blocks = removeByName(inv.blocks, name)
 	inv.caplin = removeByName(inv.caplin, name)
 	inv.meta = removeByName(inv.meta, name)
@@ -548,13 +554,7 @@ func (inv *Inventory) Drain() []string {
 		collect(entries)
 	}
 	for _, name := range names {
-		if inv.refcount[name] > 0 {
-			if e := inv.findByNameLocked(name); e != nil {
-				inv.pendingDeletes[name] = e.Clone()
-			}
-		} else {
-			delete(inv.timings, name)
-		}
+		inv.deferOrDropLocked(name, inv.findByNameLocked(name))
 	}
 	inv.blocks = nil
 	inv.caplin = nil
@@ -596,13 +596,7 @@ func (inv *Inventory) ReplaceWithMerge(merged *FileEntry, replaced []string) boo
 	// Files with no held view drop their timings immediately; the
 	// held-view case is handled in view.Close when refcount drops.
 	for _, name := range replaced {
-		if inv.refcount[name] > 0 {
-			if e := findByName(entries, name); e != nil {
-				inv.pendingDeletes[name] = e.Clone()
-			}
-		} else {
-			delete(inv.timings, name)
-		}
+		inv.deferOrDropLocked(name, findByName(entries, name))
 	}
 
 	// Remove replaced files.
@@ -927,9 +921,22 @@ func (inv *Inventory) PromoteTrust(name string, newTrust TrustLevel) bool {
 
 // helpers
 
+// fileKey is a file's identity in the inventory. Its producers spell one
+// physical file two ways — the disk scan registers layout paths, the retire
+// wire bare basenames — so a model keyed on the exact string holds it twice
+// and answers half the questions asked about it with "unknown". A basename
+// carries the version, type and range, which is identity enough.
+func fileKey(name string) string { return filepath.Base(name) }
+
 func replaceOrAppend(entries []*FileEntry, entry *FileEntry) []*FileEntry {
+	key := fileKey(entry.Name)
 	for i, e := range entries {
-		if e.Name == entry.Name {
+		if fileKey(e.Name) == key {
+			// Only the prefix tells a caplin .seg from a block .seg,
+			// so never trade a qualified spelling for a bare one.
+			if filepath.Dir(entry.Name) == "." && filepath.Dir(e.Name) != "." {
+				entry.Name = e.Name
+			}
 			entries[i] = entry
 			return entries
 		}
@@ -938,8 +945,9 @@ func replaceOrAppend(entries []*FileEntry, entry *FileEntry) []*FileEntry {
 }
 
 func removeByName(entries []*FileEntry, name string) []*FileEntry {
+	key := fileKey(name)
 	for i, e := range entries {
-		if e.Name == name {
+		if fileKey(e.Name) == key {
 			entries[i] = entries[len(entries)-1]
 			entries[len(entries)-1] = nil
 			return entries[:len(entries)-1]
@@ -949,8 +957,9 @@ func removeByName(entries []*FileEntry, name string) []*FileEntry {
 }
 
 func findByName(entries []*FileEntry, name string) *FileEntry {
+	key := fileKey(name)
 	for _, e := range entries {
-		if e.Name == name {
+		if fileKey(e.Name) == key {
 			return e
 		}
 	}

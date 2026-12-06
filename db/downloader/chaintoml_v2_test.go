@@ -1204,3 +1204,25 @@ func TestParseV2_KeepsTheSidecarHashes(t *testing.T) {
 	require.Equal(t, "aa", back.AuthorityUCANHash)
 	require.Equal(t, "bb", back.IdentityLogHash)
 }
+
+// The two producers that feed the publisher's inventory spell a state file
+// differently — the disk scan registers "domain/x.kv", the retire wire
+// registers "x.kv". A manifest that lists both tells consumers to wait for a
+// file nothing will ever download, and their phase-1 gate never opens.
+func TestGenerateV2_ListsAFileOnceWhateverItsSpelling(t *testing.T) {
+	inv := snapshotinv.NewInventory()
+	const base = "v1.2-accounts.0-256.kvei"
+
+	require.NoError(t, inv.AddFile(&snapshotinv.FileEntry{
+		Name: "domain/" + base, TorrentHash: [20]byte{0x21},
+		Local: true, Trust: snapshotinv.TrustVerified,
+	}))
+	require.NoError(t, inv.AddFile(&snapshotinv.FileEntry{
+		Name: base, TorrentHash: [20]byte{0x21}, Local: true,
+	}))
+
+	acc := GenerateV2(inv).Domains["accounts"]
+	require.NotNil(t, acc)
+	require.Len(t, acc.Files, 1, "one file, one manifest entry")
+	require.Equal(t, "domain/"+base, acc.Files[0].Name)
+}

@@ -1226,13 +1226,7 @@ func populateInventoryTorrentHashes(inv *snapshotinv.Inventory, snapDir string) 
 	if inv == nil || snapDir == "" {
 		return
 	}
-	// stamp tries the basename (matches inventory entries that store the
-	// bare basename, the form discoverNewFiles produces for state
-	// domains) and, when scanning a subdir, also the subdir-prefixed
-	// form (matches entries like caplin's "caplin/foo.seg" that include
-	// the subdir in their Name). SetTorrentHash returns on first match,
-	// so the second call is a no-op when the first matched.
-	stamp := func(d, sub string) {
+	stamp := func(d string) {
 		entries, err := os.ReadDir(d)
 		if err != nil {
 			return
@@ -1248,19 +1242,15 @@ func populateInventoryTorrentHashes(inv *snapshotinv.Inventory, snapDir string) 
 			base := strings.TrimSuffix(e.Name(), ".torrent")
 			hash := [20]byte(mi.HashInfoBytes())
 			snapshotinv.SetTorrentHash(inv, base, hash)
-			if sub != "" {
-				snapshotinv.SetTorrentHash(inv, sub+"/"+base, hash)
-			}
 		}
 	}
-	stamp(snapDir, "")
+	stamp(snapDir)
 	for _, sub := range chainTomlScanSubdirs {
-		stamp(filepath.Join(snapDir, sub), sub)
+		stamp(filepath.Join(snapDir, sub))
 	}
-	// Caplin lives in caplin/ and its inventory entries carry the
-	// "caplin/" prefix in Name — NOT in chainTomlScanSubdirs (that's V1's
-	// state-only scan list); scan it explicitly so caplin hashes land.
-	stamp(filepath.Join(snapDir, "caplin"), "caplin")
+	// caplin/ is not in chainTomlScanSubdirs, which is V1's state-only
+	// scan list; scan it explicitly so caplin hashes land.
+	stamp(filepath.Join(snapDir, "caplin"))
 }
 
 // publishSidecar writes a content-addressed sidecar, builds its torrent

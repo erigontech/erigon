@@ -93,7 +93,7 @@ type StepTimings struct {
 func (inv *Inventory) FileTimings(name string) (FileTimings, bool) {
 	inv.mu.RLock()
 	defer inv.mu.RUnlock()
-	t, ok := inv.timings[name]
+	t, ok := inv.timings[fileKey(name)]
 	if !ok {
 		return FileTimings{}, false
 	}
@@ -129,7 +129,7 @@ func (inv *Inventory) StepTimings(key StepKey) StepTimings {
 				continue
 			}
 			fs := fileSnapshot{name: e.Name, isMinimum: e.IsMinimum()}
-			if t, ok := inv.timings[e.Name]; ok {
+			if t, ok := inv.timings[fileKey(e.Name)]; ok {
 				fs.timings = *t
 				fs.known = true
 			}
@@ -213,10 +213,11 @@ func (inv *Inventory) recordTimingTransitionLocked(name string, target Lifecycle
 	if inv.timings == nil {
 		inv.timings = make(map[string]*FileTimings)
 	}
-	t, ok := inv.timings[name]
+	key := fileKey(name)
+	t, ok := inv.timings[key]
 	if !ok {
 		t = &FileTimings{}
-		inv.timings[name] = t
+		inv.timings[key] = t
 	}
 	switch target {
 	case LifecycleDownloaded:
@@ -242,10 +243,11 @@ func (inv *Inventory) recordEnqueueLocked(name string, now time.Time) {
 	if inv.timings == nil {
 		inv.timings = make(map[string]*FileTimings)
 	}
-	t, ok := inv.timings[name]
+	key := fileKey(name)
+	t, ok := inv.timings[key]
 	if !ok {
 		t = &FileTimings{}
-		inv.timings[name] = t
+		inv.timings[key] = t
 	}
 	if t.EnqueuedAt.IsZero() {
 		t.EnqueuedAt = now
