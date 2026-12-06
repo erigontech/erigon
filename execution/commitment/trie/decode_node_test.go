@@ -39,19 +39,6 @@ func encodeList(t *testing.T, items ...any) []byte {
 	return enc
 }
 
-// accountLeaf returns the leaf of an account with storage root root.
-func accountLeaf(t *testing.T, root common.Hash) []byte {
-	t.Helper()
-	return leafOf(t, accountRLP(root))
-}
-
-func accountRLP(root common.Hash) []byte {
-	acc := testAccount(1, uint256.Int{}, withRoot(root))
-	enc := make([]byte, acc.EncodingLengthForHashing())
-	acc.EncodeForHashing(enc)
-	return enc
-}
-
 // leafOf returns a leaf of a 62-nibble key holding val.
 func leafOf(t *testing.T, val []byte) []byte {
 	t.Helper()
@@ -63,7 +50,8 @@ func leafOf(t *testing.T, val []byte) []byte {
 // state trie holds are refused with an error, not a panic.
 func TestDecodeStateNode(t *testing.T) {
 	storageRoot := common.Hash{1}
-	leaf := accountLeaf(t, storageRoot)
+	accountRLP := testAccount(1, uint256.Int{}, withRoot(storageRoot)).RLP()
+	leaf := leafOf(t, accountRLP)
 	h := crypto.Keccak256Hash(leaf)
 	field := func(n int) []byte { return bytes.Repeat([]byte{0xff}, n) }
 	value := func(v []byte) []byte {
@@ -157,9 +145,9 @@ func TestDecodeStateNode(t *testing.T) {
 		"bytes past a storage value": {leafOf(t, []byte{1, 2}), 66, true, "canonical"},
 		"storage value of a list":    {leafOf(t, []byte{0xc0}), 66, true, "canonical"},
 		"storage value in long form": {leafOf(t, []byte{0x81, 0x05}), 66, true, "canonical"},
-		"account in a string":        {value(accountRLP(storageRoot)), 2, false, "canonical"},
+		"account in a string":        {value(accountRLP), 2, false, "canonical"},
 		"bytes past the node":        {append(slices.Clone(leaf), 0), 2, false, "canonical"},
-		"key flags":                  {encodeList(t, append([]byte{0x25}, bytes.Repeat([]byte{3}, 31)...), accountRLP(storageRoot)), 2, false, "canonical"},
+		"key flags":                  {encodeList(t, append([]byte{0x25}, bytes.Repeat([]byte{3}, 31)...), accountRLP), 2, false, "canonical"},
 		"long nonce":                 {account(field(9), field(32), storageRoot[:], codeHash), 2, false, "account leaf"},
 		"long balance":               {account(field(8), field(33), storageRoot[:], codeHash), 2, false, "account leaf"},
 		"short root":                 {account(field(8), field(32), storageRoot[:31], codeHash), 2, false, "account leaf"},
