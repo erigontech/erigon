@@ -882,6 +882,18 @@ func TestHistoricalProposerShortBalanceDump(t *testing.T) {
 					return err
 				}
 				if tc.name == "forward" {
+					dumpRow, err := state_accessors.ReadSlotData(tx.GetOne, 96)
+					if err != nil {
+						return err
+					}
+					dumpRow.ValidatorLength = uint64(len(short) / 8)
+					var stored bytes.Buffer
+					if err := dumpRow.Serialize(&stored); err != nil {
+						return err
+					}
+					if err := tx.Put(kv.SlotData, base_encoding.Encode64ToBytes4(tc.dumpSlot), stored.Bytes()); err != nil {
+						return err
+					}
 					var diff bytes.Buffer
 					if err := base_encoding.ComputeCompressedSerializedUint64ListDiff(&diff, short, full); err != nil {
 						return err
@@ -1313,20 +1325,15 @@ func TestHistoricalProposerMissingStateAtUnindexedBlock(t *testing.T) {
 }
 
 func TestHistoricalProposerNoActiveValidatorsReturnsServerError(t *testing.T) {
-	db, _, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	db, _, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	fcu.FinalizedSlotVal = 127
-	const slot = 96
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		row, err := state_accessors.ReadSlotData(tx.GetOne, slot)
-		require.NoError(t, err)
-		require.NotNil(t, row)
-		row.ValidatorLength = 0
-		var stored bytes.Buffer
-		if err := row.Serialize(&stored); err != nil {
-			return err
-		}
-		return tx.Put(kv.SlotData, base_encoding.Encode64ToBytes4(slot), stored.Bytes())
-	}))
+	table := loadHistoricalDutiesTable(t, db, true, true)
+	table.SetSlot(0)
+	for i := uint64(0); i < uint64(table.Length()); i++ {
+		require.NoError(t, table.AddActivationEpoch(i, 1, h.beaconChainCfg.FarFutureEpoch))
+	}
+	table.SetSlot(127)
+	h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, nil, table, preState, nil, h.syncedData)
 
 	status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/v1/validator/duties/proposer/3", "")
 	require.Equal(t, http.StatusInternalServerError, status, body)
