@@ -123,8 +123,8 @@ type CallContext struct {
 
 // calleeMemo is the target of the frame's last CALL that is not delegated, set when its gas was charged, with
 // its code once Call read it. A CALL to it again skips the access-list, access-set, delegation and code
-// lookups. It is cleared by a CALL to another target, a failed CALL, or a create, self-destruct or account
-// write of the target in this tx.
+// lookups. It is cleared by a CALL to another target, a failed CALL, or a create, self-destruct, account or
+// code write of the target in this tx.
 type calleeMemo struct {
 	addr accounts.Address
 	code accounts.Code

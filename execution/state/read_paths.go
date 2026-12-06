@@ -248,9 +248,10 @@ func wipedFieldOutcome(s *TransactionState, addr accounts.Address) readPathOutco
 // miss, for callers that resolve the value themselves. Result is written into *r
 // (caller stack, passed pre-zeroed) to avoid a return-value copy per read.
 // ReusesCallee reports whether a frame may reuse the lookups of its earlier CALL to addr: nothing tracks code
-// access, and this tx has no create, self-destruct or account write of addr.
+// access, and this tx has no create, self-destruct, account or code write of addr.
 func (ts *TransactionState) ReusesCallee(addr accounts.Address) bool {
-	return ts.codeAccess == nil && !ts.wroteAccountLifecycle(addr)
+	_, codeWritten := ts.writes.GetCode(addr)
+	return ts.codeAccess == nil && !codeWritten && !ts.wroteAccountLifecycle(addr)
 }
 
 func (ts *TransactionState) wroteAccountLifecycle(addr accounts.Address) bool {
