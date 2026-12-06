@@ -24,7 +24,6 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/eez/protocol"
 )
 
 var (
@@ -92,13 +91,12 @@ func FinalizedCommitment(ctx context.Context, r ChainReader, registry common.Add
 	if len(code) == 0 {
 		return Commitment{Outcome: CommitmentSeedGenesis, Finalized: *f}, nil
 	}
-	out, err := sr.CallAt(ctx, Call{To: registry, Data: protocol.EncodeRollups(rollupID)}, f.Hash)
-	if err != nil {
-		return wait(fmt.Errorf("rollups(%d) at L1 block %d: %w", rollupID, f.Number, err))
-	}
-	record, err := protocol.DecodeRollupsReturn(out)
-	if err != nil {
-		return Commitment{}, fmt.Errorf("%w: %x answered rollups(%d) at L1 block %d: %w", ErrNotRollups, registry, rollupID, f.Number, err)
+	record, err := ReadRecord(ctx, sr, registry, rollupID, f.Hash)
+	switch {
+	case errors.Is(err, ErrNotRollups):
+		return Commitment{}, err
+	case err != nil:
+		return wait(err)
 	}
 	if record.RollupContract == (common.Address{}) {
 		return Commitment{Outcome: CommitmentSeedGenesis, Finalized: *f}, nil
@@ -112,13 +110,9 @@ func FinalizedCommitment(ctx context.Context, r ChainReader, registry common.Add
 // Escrow returns the ether the rollup of rollupID holds in registry at
 // blockHash.
 func Escrow(ctx context.Context, sr StateReader, registry common.Address, rollupID uint64, blockHash common.Hash) (*uint256.Int, error) {
-	out, err := sr.CallAt(ctx, Call{To: registry, Data: protocol.EncodeRollups(rollupID)}, blockHash)
+	record, err := ReadRecord(ctx, sr, registry, rollupID, blockHash)
 	if err != nil {
-		return nil, fmt.Errorf("rollups(%d) at L1 block %x: %w", rollupID, blockHash, err)
-	}
-	record, err := protocol.DecodeRollupsReturn(out)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %x answered rollups(%d) at L1 block %x: %w", ErrNotRollups, registry, rollupID, blockHash, err)
+		return nil, err
 	}
 	balance, overflow := uint256.FromBig(record.EtherBalance)
 	if overflow {

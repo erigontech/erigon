@@ -133,7 +133,7 @@ func TestDARefuses(t *testing.T) {
 			b := w.batch(t)
 			c.batch(t, b)
 			err := newRequest(t, w).withBatch(t, b).daGates()
-			require.Equal(t, c.code, codeOf(err), "%v", err)
+			require.Equal(t, c.code, refusalOf(err).code, "%v", err)
 			require.ErrorContains(t, err, c.message)
 		})
 	}

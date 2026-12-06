@@ -18,6 +18,7 @@ package eez
 
 import (
 	"crypto/ecdsa"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -171,6 +172,18 @@ var (
 		Name:  "eez.attesters",
 		Usage: "Provers attesting the batches: one http(s)://host:port with --eez.attester.address and --eez.proofsystem, or up to 16 comma-separated url=attester=proofsystem",
 	}
+	AttestersCACertFlag = cli.StringFlag{
+		Name:  "eez.attesters.tls.cacert",
+		Usage: "PEM file of the authorities signing the https attesters' certificates; the system's when unset",
+	}
+	AttestersCertFlag = cli.StringFlag{
+		Name:  "eez.attesters.tls.cert",
+		Usage: "PEM certificate the https attesters authenticate the composer by",
+	}
+	AttestersKeyFlag = cli.StringFlag{
+		Name:  "eez.attesters.tls.key",
+		Usage: "PEM private key of --eez.attesters.tls.cert",
+	}
 	AttesterAddressFlag = cli.StringFlag{
 		Name:  "eez.attester.address",
 		Usage: "Address whose signature attests the batches",
@@ -254,7 +267,7 @@ var Flags = []cli.Flag{
 	&P2PListenFlag, &P2PPeersFlag, &SequencerAddressFlag,
 	&ChainFlag, &HTTPPortFlag, &HTTPAPIFlag, &PortFlag, &BootnodesFlag, &StaticPeersFlag, &TrustedPeersFlag,
 	&SequencerFlag, &ProofTimeFlag, &SubmissionSlackFlag, &SequencerMaxDepthFlag, &SequencerFeeRecipientFlag, &SequencerKeyFileFlag,
-	&ComposerFlag, &PosterKeyFileFlag, &AttestersFlag, &AttesterAddressFlag, &ProofSystemFlag, &L1BuilderFlag, &L1PriorityFeeFlag,
+	&ComposerFlag, &PosterKeyFileFlag, &AttestersFlag, &AttestersCACertFlag, &AttestersCertFlag, &AttestersKeyFlag, &AttesterAddressFlag, &ProofSystemFlag, &L1BuilderFlag, &L1PriorityFeeFlag,
 	&BatchMaxBlocksFlag, &BatchMaxTxsFlag, &BatchMaxGasFlag, &ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &ComposerExpectExternalFlag,
 	&L1ChainIDFlag, &RegistryFlag, &RegistryDeployBlockFlag, &RollupIDFlag, &L1BlockTimeFlag, &L2BlockTimeFlag,
 }
@@ -316,6 +329,8 @@ type ComposerConfig struct {
 	PosterKey *ecdsa.PrivateKey
 	// Attesters attest the batches, each for its proof system.
 	Attesters []Attester
+	// AttestersTLS reaches the https attesters.
+	AttestersTLS *tls.Config
 	// Builder takes the bundles; PriorityFee is a posting's tip in wei.
 	Builder     string
 	PriorityFee uint64
@@ -398,6 +413,26 @@ func attesters(cmd *cli.Command) ([]Attester, error) {
 		out = append(out, a)
 	}
 	return out, nil
+}
+
+// attestersTLS reads the --eez.attesters.tls flags, which concern an https
+// attester.
+func attestersTLS(cmd *cli.Command, attesters []Attester) (*tls.Config, error) {
+	files := []*cli.StringFlag{&AttestersCACertFlag, &AttestersCertFlag, &AttestersKeyFlag}
+	secure := slices.ContainsFunc(attesters, func(a Attester) bool {
+		_, secure, _ := prove.Target(a.URL)
+		return secure
+	})
+	for _, f := range files {
+		if cmd.String(f.Name) != "" && !secure {
+			return nil, fmt.Errorf("%w: --%s without an https attester in --%s", ErrConfig, f.Name, AttestersFlag.Name)
+		}
+	}
+	config, err := prove.ClientTLS(cmd.String(AttestersCACertFlag.Name), cmd.String(AttestersCertFlag.Name), cmd.String(AttestersKeyFlag.Name))
+	if err != nil {
+		return nil, fmt.Errorf("%w: --eez.attesters.tls: %w", ErrConfig, err)
+	}
+	return config, nil
 }
 
 // L2Flags are the l2 section fields set on the command line.
@@ -572,7 +607,7 @@ func sequencerConfig(cmd *cli.Command) (*SequencerConfig, error) {
 	return s, nil
 }
 
-var composerFlags = []cli.Flag{&PosterKeyFileFlag, &AttestersFlag, &AttesterAddressFlag, &ProofSystemFlag, &L1BuilderFlag, &L1PriorityFeeFlag, &BatchMaxBlocksFlag, &BatchMaxTxsFlag, &BatchMaxGasFlag, &ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &ComposerExpectExternalFlag}
+var composerFlags = []cli.Flag{&PosterKeyFileFlag, &AttestersFlag, &AttestersCACertFlag, &AttestersCertFlag, &AttestersKeyFlag, &AttesterAddressFlag, &ProofSystemFlag, &L1BuilderFlag, &L1PriorityFeeFlag, &BatchMaxBlocksFlag, &BatchMaxTxsFlag, &BatchMaxGasFlag, &ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &ComposerExpectExternalFlag}
 
 // composerConfig reads the composer flags, nil without --eez.composer.
 func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
@@ -646,6 +681,9 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 	key, err := loadKey(cmd.String(PosterKeyFileFlag.Name))
 	if err != nil {
 		return nil, fmt.Errorf("%w: --%s: %w", ErrConfig, PosterKeyFileFlag.Name, err)
+	}
+	if c.AttestersTLS, err = attestersTLS(cmd, c.Attesters); err != nil {
+		return nil, err
 	}
 	if poster := crypto.PubkeyToAddress(key.PublicKey); slices.ContainsFunc(c.Attesters, func(a Attester) bool { return a.Address == poster }) {
 		return nil, fmt.Errorf("%w: --%s holds the attester's key; posting and attesting are separate authorities", ErrConfig, PosterKeyFileFlag.Name)

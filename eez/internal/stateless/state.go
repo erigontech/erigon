@@ -18,6 +18,7 @@ package stateless
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/holiman/uint256"
 
@@ -36,18 +37,33 @@ var (
 	ErrMissingParentState = errors.New("witness lacks the parent state root")
 	// ErrIncompleteWitness reports a read the witness does not cover.
 	ErrIncompleteWitness = errors.New("incomplete witness")
+
+	errNodeLimit = errors.New("witness nodes over the decode limit")
 )
 
 // witnessState serves reads from the trie a witness proves and buffers
-// writes until flush applies them to it.
+// writes, which root puts on that trie: a read takes the buffered write, if
+// any, else the trie.
 type witnessState struct {
+	// t decodes a witness node where a read or a write first reaches it, so
+	// each path through a node the witness shares holds its own copy, and a
+	// block decodes the paths it touches only.
 	t     *trie.Trie
-	codes map[common.Hash][]byte
+	nodes map[common.Hash][]byte
+	// decodable is how many more trie nodes, embedded ones included, t may
+	// decode.
+	decodable int
+	codes     map[common.Hash][]byte
+	// branches holds the nibble paths of the hash nodes t decoded as an
+	// extension's child: each must decode to a branch.
+	branches map[string]struct{}
 
+	// The writes since the last root.
 	accounts map[common.Address]*accounts.Account // nil for a deleted account
 	storage  map[common.Address]map[common.Hash]uint256.Int
-	created  map[common.Address]struct{}
-	deleted  map[common.Address]struct{}
+	wiped    map[common.Address]struct{} // created or deleted: storage destroyed
+	// failed is the error of a root that left t part way.
+	failed error
 }
 
 var (
@@ -56,41 +72,85 @@ var (
 )
 
 // newWitnessState builds the state whose root is root from witness trie
-// nodes in any order and the bytecodes they reference.
-func newWitnessState(nodes, codes [][]byte, root common.Hash) (*witnessState, error) {
-	s := &witnessState{codes: make(map[common.Hash][]byte, len(codes))}
+// nodes in any order and the bytecodes they reference. maxNodes, if not zero,
+// bounds the nodes its reads and writes decode.
+func newWitnessState(nodes, codes [][]byte, root common.Hash, maxNodes int) (*witnessState, error) {
+	if maxNodes == 0 {
+		maxNodes = math.MaxInt
+	}
+	s := &witnessState{
+		nodes:     make(map[common.Hash][]byte, len(nodes)),
+		decodable: maxNodes,
+		codes:     make(map[common.Hash][]byte, len(codes)),
+		branches:  map[string]struct{}{},
+		accounts:  map[common.Address]*accounts.Account{},
+		storage:   map[common.Address]map[common.Hash]uint256.Int{},
+		wiped:     map[common.Address]struct{}{},
+	}
 	for _, code := range codes {
 		s.codes[crypto.Keccak256Hash(code)] = code
 	}
-	s.reset()
 	if root == empty.RootHash {
 		s.t = trie.New(common.Hash{})
 		return s, nil
 	}
-	ordered := make([][]byte, 0, len(nodes))
 	for _, n := range nodes {
-		if crypto.Keccak256Hash(n) == root {
-			ordered = append(ordered, n)
-			break
-		}
+		s.nodes[crypto.Keccak256Hash(n)] = n
 	}
-	if len(ordered) == 0 {
+	if _, ok := s.nodes[root]; !ok {
 		return nil, fmt.Errorf("%w %x", ErrMissingParentState, root)
 	}
-	ordered = append(ordered, nodes...)
-	t, err := trie.RLPDecode(ordered)
-	if err != nil {
-		return nil, err
-	}
-	s.t = t
+	s.t = trie.NewInMemoryTrie(trie.NewHashNode(root[:]))
 	return s, nil
 }
 
-func (s *witnessState) reset() {
-	s.accounts = map[common.Address]*accounts.Account{}
-	s.storage = map[common.Address]map[common.Hash]uint256.Int{}
-	s.created = map[common.Address]struct{}{}
-	s.deleted = map[common.Address]struct{}{}
+// decode returns the node the witness holds for hash at path, nil if none.
+func (s *witnessState) decode(path []byte, hash common.Hash, storage bool) (trie.Node, error) {
+	enc, ok := s.nodes[hash]
+	if !ok {
+		return nil, nil
+	}
+	n, nodes, err := trie.DecodeStateNode(enc, len(path), storage)
+	if err != nil {
+		return nil, fmt.Errorf("witness node %x: %w", hash, err)
+	}
+	if s.decodable -= nodes; s.decodable < 0 {
+		return nil, errNodeLimit
+	}
+	if _, ok := s.branches[string(path)]; ok {
+		if _, ok := n.(*trie.FullNode); !ok {
+			return nil, fmt.Errorf("witness node %x: extension ending at a %T", hash, n)
+		}
+	}
+	if ext, ok := n.(*trie.ShortNode); ok {
+		if _, ok := ext.Val.(*trie.HashNode); ok {
+			s.branches[string(path)+string(ext.Key)] = struct{}{}
+		}
+	}
+	return n, nil
+}
+
+// lookup reads key in t with get, decoding the witness nodes on its path.
+func lookup[T any](s *witnessState, key []byte, get func([]byte) (T, bool)) (T, error) {
+	v, ok := get(key)
+	if !ok {
+		if err := s.t.Resolve(keyPath(key), s.decode); err != nil {
+			return v, err
+		}
+		if v, ok = get(key); !ok {
+			return v, ErrIncompleteWitness
+		}
+	}
+	return v, nil
+}
+
+// keyPath returns the nibbles of key.
+func keyPath(key []byte) []byte {
+	path := make([]byte, 0, 2*len(key))
+	for _, b := range key {
+		path = append(path, b>>4, b&0x0f)
+	}
+	return path
 }
 
 func (s *witnessState) ReadAccountData(address accounts.Address) (*accounts.Account, error) {
@@ -104,9 +164,9 @@ func (s *witnessState) ReadAccountData(address accounts.Address) (*accounts.Acco
 		return cp, nil
 	}
 	addrHash := crypto.Keccak256Hash(addr[:])
-	acc, ok := s.t.GetAccount(addrHash[:])
-	if !ok {
-		return nil, fmt.Errorf("%w: account %x", ErrIncompleteWitness, addr)
+	acc, err := lookup(s, addrHash[:], s.t.GetAccount)
+	if err != nil {
+		return nil, fmt.Errorf("account %x: %w", addr, err)
 	}
 	return acc, nil
 }
@@ -131,15 +191,12 @@ func (s *witnessState) ReadAccountStorage(address accounts.Address, key accounts
 			return v, !v.IsZero(), nil
 		}
 	}
-	if _, ok := s.created[addr]; ok {
+	if _, ok := s.wiped[addr]; ok {
 		return uint256.Int{}, false, nil
 	}
-	if _, ok := s.deleted[addr]; ok {
-		return uint256.Int{}, false, nil
-	}
-	enc, ok := s.t.Get(dbutils.GenerateCompositeTrieKey(crypto.Keccak256Hash(addr[:]), crypto.Keccak256Hash(k[:])))
-	if !ok {
-		return uint256.Int{}, false, fmt.Errorf("%w: slot %x of %x", ErrIncompleteWitness, k, addr)
+	enc, err := lookup(s, dbutils.GenerateCompositeTrieKey(crypto.Keccak256Hash(addr[:]), crypto.Keccak256Hash(k[:])), s.t.Get)
+	if err != nil {
+		return uint256.Int{}, false, fmt.Errorf("slot %x of %x: %w", k, addr, err)
 	}
 	var v uint256.Int
 	v.SetBytes(enc)
@@ -180,7 +237,7 @@ func (s *witnessState) DeleteAccount(address accounts.Address, _ *accounts.Accou
 	addr := address.Value()
 	s.accounts[addr] = nil
 	delete(s.storage, addr)
-	s.deleted[addr] = struct{}{}
+	s.wiped[addr] = struct{}{}
 	return nil
 }
 
@@ -199,30 +256,47 @@ func (s *witnessState) WriteAccountStorage(address accounts.Address, _ uint64, k
 }
 
 func (s *witnessState) CreateContract(address accounts.Address) error {
+	// Creation destroys the address's storage, earlier transactions' writes
+	// included.
 	addr := address.Value()
-	s.created[addr] = struct{}{}
-	delete(s.deleted, addr)
+	delete(s.storage, addr)
+	s.wiped[addr] = struct{}{}
 	return nil
 }
 
-// flush applies the buffered writes to the trie and returns its root.
-func (s *witnessState) flush() (common.Hash, error) {
-	for addr := range s.created {
-		if acc := s.accounts[addr]; acc != nil {
-			acc.Root = empty.RootHash
-		}
-		addrHash := crypto.Keccak256Hash(addr[:])
-		s.t.DeleteSubtree(addrHash[:])
+// root puts the buffered writes on t and returns its root. Once one fails,
+// every later one does: t is left part way.
+func (s *witnessState) root() (common.Hash, error) {
+	if s.failed != nil {
+		return common.Hash{}, s.failed
 	}
+	root, err := s.apply()
+	s.failed = err
+	clear(s.accounts)
+	clear(s.storage)
+	clear(s.wiped)
+	return root, err
+}
+
+// apply puts the buffered writes on t and returns its root. Deletions come
+// after every insertion: one that collapses a branch needs its remaining
+// child, which an insertion into the same branch may spare.
+func (s *witnessState) apply() (common.Hash, error) {
 	for addr, acc := range s.accounts {
-		addrHash := crypto.Keccak256Hash(addr[:])
+		// A deleted account goes below, with its storage.
 		if acc == nil {
-			if err := s.delete(addrHash[:], false); err != nil {
-				return common.Hash{}, err
-			}
 			continue
 		}
-		s.t.UpdateAccount(addrHash[:], acc)
+		addrHash := crypto.Keccak256Hash(addr[:])
+		if _, err := lookup(s, addrHash[:], s.t.GetAccount); err != nil {
+			return common.Hash{}, fmt.Errorf("account %x: %w", addr, err)
+		}
+		if _, ok := s.wiped[addr]; ok {
+			s.t.DeleteSubtree(addrHash[:])
+		}
+		// The trie derives an account's root from the storage it holds for
+		// it; one new to it has none, whatever root acc carries.
+		s.t.UpdateAccount(addrHash[:], withRoot(acc, empty.RootHash))
 	}
 	for addr, slots := range s.storage {
 		acc := s.accounts[addr]
@@ -231,13 +305,20 @@ func (s *witnessState) flush() (common.Hash, error) {
 		}
 		addrHash := crypto.Keccak256Hash(addr[:])
 		for k, v := range slots {
-			key := dbutils.GenerateCompositeTrieKey(addrHash, crypto.Keccak256Hash(k[:]))
 			if v.IsZero() {
-				if err := s.delete(key, true); err != nil {
+				continue
+			}
+			key := dbutils.GenerateCompositeTrieKey(addrHash, crypto.Keccak256Hash(k[:]))
+			if _, err := lookup(s, key, s.t.Get); err != nil {
+				return common.Hash{}, fmt.Errorf("written slot %x: %w", key, err)
+			}
+			s.t.Update(key, v.Bytes())
+		}
+		for k, v := range slots {
+			if v.IsZero() {
+				if err := s.deleteKey(dbutils.GenerateCompositeTrieKey(addrHash, crypto.Keccak256Hash(k[:])), true); err != nil {
 					return common.Hash{}, err
 				}
-			} else {
-				s.t.Update(key, v.Bytes())
 			}
 		}
 		ok, root, err := s.t.DeepHash(addrHash[:])
@@ -247,36 +328,54 @@ func (s *witnessState) flush() (common.Hash, error) {
 		if !ok {
 			return common.Hash{}, fmt.Errorf("%w: storage of %x", ErrIncompleteWitness, addr)
 		}
-		acc.Root = root
-		s.t.UpdateAccount(addrHash[:], acc)
+		s.t.UpdateAccount(addrHash[:], withRoot(acc, root))
 	}
-	s.reset()
+	for addr, acc := range s.accounts {
+		if acc == nil {
+			addrHash := crypto.Keccak256Hash(addr[:])
+			if err := s.deleteKey(addrHash[:], false); err != nil {
+				return common.Hash{}, err
+			}
+		}
+	}
 	return s.t.Hash(), nil
 }
 
-// delete removes an account, or a storage slot by its composite key, from
-// the trie. Deleting can reduce a branch to its one remaining child, and the
+// withRoot returns a copy of acc with the storage root root.
+func withRoot(acc *accounts.Account, root common.Hash) *accounts.Account {
+	c := new(accounts.Account)
+	c.Copy(acc)
+	c.Root = root
+	return c
+}
+
+// deleteKey removes an account, or a storage slot by its composite key, from
+// t. Deleting can reduce a branch to its one remaining child, and the
 // canonical result depends on that child's node kind: a witness holding the
 // child by hash alone cannot give it.
-func (s *witnessState) delete(key []byte, storage bool) error {
+func (s *witnessState) deleteKey(key []byte, storage bool) error {
 	var present bool
 	if storage {
-		v, ok := s.t.Get(key)
-		if !ok {
-			return fmt.Errorf("%w: deleted slot %x", ErrIncompleteWitness, key)
+		v, err := lookup(s, key, s.t.Get)
+		if err != nil {
+			return fmt.Errorf("deleted slot %x: %w", key, err)
 		}
 		present = len(v) > 0
 	} else {
-		acc, ok := s.t.GetAccount(key)
-		if !ok {
-			return fmt.Errorf("%w: deleted account %x", ErrIncompleteWitness, key)
+		acc, err := lookup(s, key, s.t.GetAccount)
+		if err != nil {
+			return fmt.Errorf("deleted account %x: %w", key, err)
 		}
 		present = acc != nil
 	}
 	if !present {
 		return nil
 	}
-	if collapsesOntoHash(s.t, key, storage) {
+	collapses, err := s.collapsesOntoHash(key, storage)
+	if err != nil {
+		return err
+	}
+	if collapses {
 		return fmt.Errorf("%w: sibling of deleted %x", ErrIncompleteWitness, key)
 	}
 	s.t.Delete(key)
@@ -284,27 +383,20 @@ func (s *witnessState) delete(key []byte, storage bool) error {
 }
 
 // collapsesOntoHash reports whether deleting key, present in t, leaves a
-// branch with a single child known only by hash. Only the deepest branch on
-// key's path loses a child; the storage trie starts below the account's 64
-// nibbles.
-func collapsesOntoHash(t *trie.Trie, key []byte, storage bool) bool {
-	path := make([]byte, 0, 2*len(key))
-	for _, b := range key {
-		path = append(path, b>>4, b&0x0f)
-	}
+// branch with a single child the witness lacks and does not show to be a
+// branch. Only the deepest branch on key's path loses a child; the storage
+// trie starts below the account's 64 nibbles.
+func (s *witnessState) collapsesOntoHash(key []byte, storage bool) (bool, error) {
+	path := keyPath(key)
 	from := 0
 	if storage {
 		from = 2 * length.Hash
 	}
 	for depth := len(path) - 1; depth >= from; depth-- {
-		var n trie.Node
-		if storage && depth == from {
-			// GetNode yields the account, not its storage root, at this depth.
-			if acc, ok := t.GetNode(path[:depth]).(*trie.AccountNode); ok {
-				n = acc.Storage
-			}
-		} else {
-			n = t.GetNode(path[:depth])
+		n := s.t.GetNode(path[:depth])
+		if acc, ok := n.(*trie.AccountNode); ok {
+			// GetNode yields the account, not its storage root, at its path.
+			n = acc.Storage
 		}
 		switch n.(type) {
 		case *trie.FullNode, *trie.DuoNode:
@@ -312,22 +404,31 @@ func collapsesOntoHash(t *trie.Trie, key []byte, storage bool) bool {
 			continue
 		}
 		var sibling trie.Node
+		var siblingAt byte
 		for nibble := range byte(16) {
 			if nibble == path[depth] {
 				continue
 			}
-			if c := t.GetNode(append(path[:depth:depth], nibble)); c != nil {
+			if c := s.t.GetNode(append(path[:depth:depth], nibble)); c != nil {
 				if sibling != nil {
-					return false
+					return false, nil
 				}
-				sibling = c
+				sibling, siblingAt = c, nibble
 			}
 		}
-		switch sibling.(type) {
-		case trie.HashNode, *trie.HashNode:
-			return true
+		if _, ok := sibling.(*trie.HashNode); !ok {
+			return false, nil
 		}
-		return false
+		path = append(path[:depth], siblingAt)
+		if err := s.t.Resolve(path, s.decode); err != nil {
+			return false, err
+		}
+		if _, ok := s.t.GetNode(path).(*trie.HashNode); !ok {
+			return false, nil
+		}
+		// The collapse extends a branch into an extension.
+		_, branch := s.branches[string(path)]
+		return !branch, nil
 	}
-	return false
+	return false, nil
 }

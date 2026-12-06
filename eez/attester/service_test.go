@@ -25,6 +25,8 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +34,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/erigontech/erigon/common"
@@ -40,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/internal/testfixtures"
 	"github.com/erigontech/erigon/eez/l1"
+	"github.com/erigontech/erigon/eez/l1/recording"
 	"github.com/erigontech/erigon/eez/networks"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/prove"
@@ -53,7 +58,12 @@ import (
 // a client of it.
 func serve(t *testing.T, w *window, limits Limits) provepb.ProverClient {
 	t.Helper()
-	conn, err := grpc.NewClient(listen(t, w, limits), grpc.WithTransportCredentials(insecure.NewCredentials()),
+	return dialProver(t, listen(t, w, limits))
+}
+
+func dialProver(t *testing.T, addr string) provepb.ProverClient {
+	t.Helper()
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(1<<30)))
 	require.NoError(t, err)
 	t.Cleanup(func() { conn.Close() })
@@ -63,64 +73,105 @@ func serve(t *testing.T, w *window, limits Limits) provepb.ProverClient {
 // newService returns a Service for window w's deployment.
 func newService(t *testing.T, w *window, limits Limits) *Service {
 	t.Helper()
-	key, err := crypto.HexToECDSA(devnetAttesterKey)
+	cfg := w.config(t)
+	cfg.Limits = limits
+	svc, err := New(t.Context(), cfg)
 	require.NoError(t, err)
-	return newServiceAs(t, w, limits, key, newRequest(t, w).profile.proofSystem, w.vkey())
+	return svc
 }
 
-// newServiceAs is newService for the proof system at proofSystem, keyed
-// vkey, whose signer is key's address.
-func newServiceAs(t *testing.T, w *window, limits Limits, key *ecdsa.PrivateKey, proofSystem common.Address, vkey common.Hash) *Service {
+// newSession is a session of w's service for a client of an endpoint.
+func newSession(t *testing.T, w *window) *session {
 	t.Helper()
-	svc, err := New(Config{
+	_, client, err := newClients(DefaultAdmission, log.Root()).admit(t.Context(), "", "test", time.Now())
+	require.NoError(t, err)
+	return &session{svc: newService(t, w, DefaultLimits), client: client}
+}
+
+// config is the attester of w's deployment, on an L1 that settled w's
+// parent.
+func (w *window) config(t *testing.T) Config {
+	t.Helper()
+	key := devnetKey(t)
+	return w.configAs(t, key, newRequest(t, w).profile.proofSystem, w.vkey())
+}
+
+// configAs is config for the proof system at proofSystem, keyed vkey, whose
+// signer is key's address.
+func (w *window) configAs(t *testing.T, key *ecdsa.PrivateKey, proofSystem common.Address, vkey common.Hash) Config {
+	t.Helper()
+	attester := crypto.PubkeyToAddress(key.PublicKey)
+	return Config{
 		Chain:       w.replayer(t).config,
-		RollupID:    w.oracle.RollupID,
 		ProofSystem: proofSystem,
 		VKey:        vkey,
 		Key:         key,
-		Attester:    crypto.PubkeyToAddress(key.PublicKey),
-		Limits:      limits,
+		Attester:    attester,
+		L1:          w.l1(t, w.blocks[0].ParentHash(), map[common.Address]l1.Key{proofSystem: {VKey: vkey, Signer: attester}}),
+		Limits:      DefaultLimits,
 		Logger:      log.New(),
-	})
-	require.NoError(t, err)
-	return svc
+	}
 }
 
 // listen runs a Service for window w's deployment on a local port and
 // returns its address.
 func listen(t *testing.T, w *window, limits Limits) string {
 	t.Helper()
-	return listenOn(t, newService(t, w, limits))
+	return listenUnder(t, newService(t, w, limits), DefaultAdmission)
 }
 
-// listenOn serves svc on a local port and returns its address.
-func listenOn(t *testing.T, svc *Service) string {
+// listenConfig is listen for cfg.
+func listenConfig(t *testing.T, cfg Config) string {
 	t.Helper()
-	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	svc, err := New(t.Context(), cfg)
 	require.NoError(t, err)
-	server := grpc.NewServer(svc.ServerOptions()...)
-	svc.Register(server)
-	go func() { _ = server.Serve(lis) }()
-	t.Cleanup(server.Stop)
+	return listenUnder(t, svc, DefaultAdmission)
+}
+
+// listenUnder serves svc on a local port, under admission, and returns its
+// address.
+func listenUnder(t *testing.T, svc *Service, admission Admission) string {
+	t.Helper()
+	e, err := NewEndpoint(EndpointConfig{Listen: "127.0.0.1:0", Admission: admission})
+	require.NoError(t, err)
+	lis := localListener(t)
+	// Stopped after the test's clients close: a client still open when the
+	// server stops reconnects, and that connection holds the stop to
+	// stopTimeout.
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- e.serve(ctx, svc, lis) }()
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, <-done)
+	})
 	return lis.Addr().String()
 }
 
-func TestRefusesOtherRuleSets(t *testing.T) {
-	key, err := crypto.HexToECDSA(devnetAttesterKey)
+func localListener(t *testing.T) net.Listener {
+	t.Helper()
+	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
+	return lis
+}
+
+func TestRefusesOtherRuleSets(t *testing.T) {
+	key := devnetKey(t)
 	for _, tc := range []struct {
 		spec    *chainspec.Spec
 		ruleSet uint64
 	}{{&networks.Devnet, config.Rollup0}, {&networks.Chiado699069, config.RollupX}, {&networks.Chiado699169, config.RollupXV01}} {
 		l2 := tc.spec.Config.L2.(*config.L2Config)
+		chain, err := recording.NewMemoryChain(l2.L1ChainID, &recording.Block{})
+		require.NoError(t, err)
 		require.Equal(t, tc.ruleSet, l2.RuleSet())
-		_, err := New(Config{
+		_, err = New(t.Context(), Config{
 			Chain:       tc.spec.Config,
-			RollupID:    l2.RollupID,
 			ProofSystem: common.Address{1},
 			VKey:        common.Hash{1},
 			Key:         key,
 			Attester:    crypto.PubkeyToAddress(key.PublicKey),
+			L1:          chain,
 			Limits:      DefaultLimits,
 		})
 		if tc.ruleSet == config.Rollup0 {
@@ -161,6 +212,16 @@ func (w *window) proved(t *testing.T) *prove.Window {
 		win.L1Parent, win.Time = w.oracle.L1ParentHash, w.terminal().Time
 	}
 	return win
+}
+
+func TestRefusesAnotherL1(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	cfg := w.config(t)
+	other, err := recording.NewMemoryChain(1, &recording.Block{})
+	require.NoError(t, err)
+	cfg.L1 = other
+	_, err = New(t.Context(), cfg)
+	require.ErrorContains(t, err, "is of chain 1, not the L1 7331")
 }
 
 // transcripts are recorded ProveStream exchanges with the reference signer
@@ -256,10 +317,7 @@ func TestOneSessionAtATime(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
 	client := serve(t, w, DefaultLimits)
 	begin := func(s provepb.Prover_ProveStreamClient) *provepb.ServerFrame {
-		pre, root := w.anchor(t)
-		require.NoError(t, s.Send(&provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
-			RollupId: 1, AnchorNumber: w.blocks[0].NumberU64() - 1, AnchorHash: pre[:], AnchorStateRoot: root[:],
-		}}}))
+		require.NoError(t, s.Send(w.begin(t)))
 		f, err := s.Recv()
 		require.NoError(t, err)
 		return f
@@ -288,19 +346,17 @@ func TestUnreadRepliesEndTheStream(t *testing.T) {
 	limits := DefaultLimits
 	limits.Idle = time.Second
 	client := serve(t, w, limits)
-	pre, root := w.anchor(t)
-	begin := &provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
-		RollupId: 1, AnchorNumber: w.blocks[0].NumberU64() - 1, AnchorHash: pre[:], AnchorStateRoot: root[:],
-	}}}
+	begin := w.begin(t)
 	deaf, err := client.ProveStream(t.Context())
 	require.NoError(t, err)
 	require.NoError(t, deaf.Send(begin))
-	_, err = deaf.Recv()
+	ready, err := deaf.Recv()
 	require.NoError(t, err)
-	// Each frame is answered by a rejection, until the replies fill the
-	// stream's flow-control window and the server's write quota.
+	// Each frame, unsupported but not malformed, is answered by a rejection,
+	// until the replies fill the stream's flow-control window and the
+	// server's write quota.
 	go func() {
-		for deaf.Send(&provepb.ClientFrame{RequestId: 2}) == nil {
+		for deaf.Send(&provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2, Kind: &provepb.ClientFrame_Cancel{Cancel: &provepb.Cancel{}}}) == nil {
 		}
 	}()
 	require.Eventually(t, func() bool {
@@ -317,13 +373,10 @@ func TestUnreadRepliesEndTheStream(t *testing.T) {
 // nothing and signs nothing, and the session can retry it.
 func TestOperationDeadline(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
-	ss := &session{svc: newService(t, w, DefaultLimits)}
+	ss := newSession(t, w)
 	late, cancel := context.WithCancel(t.Context())
 	cancel()
-	pre, root := w.anchor(t)
-	ready, _ := ss.handle(t.Context(), &provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
-		RollupId: 1, AnchorNumber: w.blocks[0].NumberU64() - 1, AnchorHash: pre[:], AnchorStateRoot: root[:],
-	}}})
+	ready, _ := ss.handle(t.Context(), w.begin(t))
 	require.NotNil(t, ready.GetReady())
 	for i, b := range w.blocks {
 		f := &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2, Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: w.frame(i)}}}
@@ -334,12 +387,7 @@ func TestOperationDeadline(t *testing.T) {
 		r, _ = ss.handle(t.Context(), f)
 		require.NotNil(t, r.GetValidated())
 	}
-	terminal := w.terminal()
-	hash := terminal.Hash()
-	f := &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 3, Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{
-		FromBlock: w.blocks[0].NumberU64(), ToBlock: terminal.Number.Uint64(), TerminalHash: hash[:],
-		Settlement: &provepb.SettlementInput{AbiCalldata: w.PostBatch, PostingContext: &provepb.L1PostingContext{TargetTimestamp: terminal.Time, ParentHash: w.oracle.L1ParentHash[:]}},
-	}}}
+	f := w.finalize(ready.SessionId, 3, w.terminal().Time)
 	r, done := ss.handle(late, f)
 	require.False(t, done)
 	require.Equal(t, int32(codes.DeadlineExceeded), r.GetRejected().GetCode())
@@ -367,6 +415,70 @@ func TestStreamOutlivesOperationDeadline(t *testing.T) {
 	}
 }
 
+// TestIdleCountsProgressOnly: a session whose frames are all refused ends
+// within Idle and its slowest refusal, however many its client pipelines.
+func TestIdleCountsProgressOnly(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-outbound-630")
+	limits := DefaultLimits
+	limits.Idle = 200 * time.Millisecond
+	s, err := serve(t, w, limits).ProveStream(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, s.Send(w.begin(t)))
+	ready, err := s.Recv()
+	require.NoError(t, err)
+	require.NotNil(t, ready.GetReady())
+	past := w.finalize(ready.SessionId, 2, w.terminal().Time)
+	start := time.Now()
+	go func() {
+		for time.Since(start) < 20*limits.Idle && s.Send(past) == nil {
+		}
+	}()
+	for err == nil {
+		var f *provepb.ServerFrame
+		if f, err = s.Recv(); err == nil {
+			require.Equal(t, int32(codes.FailedPrecondition), f.GetRejected().GetCode(), "%v", f)
+		}
+	}
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err), "%v", err)
+	require.Less(t, time.Since(start), 2*limits.Idle)
+}
+
+// stalled is an L1 whose first call answers only once its caller gives up.
+type stalled struct {
+	*recording.MemoryChain
+	calls atomic.Int32
+}
+
+func (s *stalled) CallAt(ctx context.Context, call l1.Call, at common.Hash) ([]byte, error) {
+	if s.calls.Add(1) == 1 {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return s.MemoryChain.CallAt(ctx, call, at)
+}
+
+// TestIdleCountsTheClientOnly: a Finalize the attester works on for longer
+// than Idle and refuses leaves the stream to its retry.
+func TestIdleCountsTheClientOnly(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	cfg := w.config(t)
+	cfg.Limits.Idle, cfg.Limits.Request = 200*time.Millisecond, 500*time.Millisecond
+	cfg.L1 = &stalled{MemoryChain: cfg.L1.(*recording.MemoryChain)}
+	conn, err := grpc.NewClient(listenConfig(t, cfg), grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(1<<30)))
+	require.NoError(t, err)
+	defer conn.Close()
+	s, err := provepb.NewProverClient(conn).ProveStream(t.Context())
+	require.NoError(t, err)
+	f, err := w.settle(t, s, w.terminal().Time)
+	require.NoError(t, err)
+	require.Equal(t, int32(codes.DeadlineExceeded), f.GetRejected().GetCode(), "%v", f)
+	require.NoError(t, s.Send(w.finalize(f.SessionId, 101, w.terminal().Time)))
+	f, err = s.Recv()
+	require.NoError(t, err)
+	require.NotNil(t, f.GetProof(), "%v", f)
+}
+
 func TestSessionLimits(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
 	limits := DefaultLimits
@@ -374,10 +486,7 @@ func TestSessionLimits(t *testing.T) {
 	client := serve(t, w, limits)
 	s, err := client.ProveStream(t.Context())
 	require.NoError(t, err)
-	pre, root := w.anchor(t)
-	require.NoError(t, s.Send(&provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
-		RollupId: 1, AnchorNumber: w.blocks[0].NumberU64() - 1, AnchorHash: pre[:], AnchorStateRoot: root[:],
-	}}}))
+	require.NoError(t, s.Send(w.begin(t)))
 	ready, err := s.Recv()
 	require.NoError(t, err)
 	for i := range 3 {
@@ -402,7 +511,7 @@ func TestClientRoundTrip(t *testing.T) {
 	for _, name := range []string{"captured-devnet-anchor-402", "captured-devnet-inbound-624", "captured-devnet-outbound-678", "captured-devnet-mixed-774"} {
 		t.Run(name, func(t *testing.T) {
 			w := loadWindow(t, name)
-			client, err := prove.Dial("http://"+listen(t, w, DefaultLimits), common.HexToAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"), w.vkey())
+			client, err := prove.Dial("http://"+listen(t, w, DefaultLimits), common.HexToAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"), w.vkey(), nil)
 			require.NoError(t, err)
 			defer client.Close()
 			sig, err := client.Prove(t.Context(), w.proved(t))
@@ -419,30 +528,10 @@ func TestFinalizeRefusalIsBound(t *testing.T) {
 	client := serve(t, w, DefaultLimits)
 	s, err := client.ProveStream(t.Context())
 	require.NoError(t, err)
-	pre, root := w.anchor(t)
-	require.NoError(t, s.Send(&provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
-		RollupId: 1, AnchorNumber: w.blocks[0].NumberU64() - 1, AnchorHash: pre[:], AnchorStateRoot: root[:],
-	}}}))
-	ready, err := s.Recv()
-	require.NoError(t, err)
-	for i := range w.blocks {
-		require.NoError(t, s.Send(&provepb.ClientFrame{
-			SessionId: ready.SessionId, Epoch: 1, RequestId: uint64(2 + i),
-			Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: w.frame(i)}},
-		}))
-		f, err := s.Recv()
-		require.NoError(t, err)
-		require.NotNil(t, f.GetValidated())
-	}
 	// The posting context binds another timestamp: the batch is refused
 	// before any gate.
 	terminal := w.terminal()
-	hash := terminal.Hash()
-	require.NoError(t, s.Send(&provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 100, Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{
-		FromBlock: w.blocks[0].NumberU64(), ToBlock: terminal.Number.Uint64(), TerminalHash: hash[:],
-		Settlement: &provepb.SettlementInput{AbiCalldata: w.PostBatch, PostingContext: &provepb.L1PostingContext{TargetTimestamp: terminal.Time + 1, ParentHash: w.oracle.L1ParentHash[:]}},
-	}}}))
-	f, err := s.Recv()
+	f, err := w.settle(t, s, terminal.Time+1)
 	require.NoError(t, err)
 	require.Equal(t, int32(codes.InvalidArgument), f.GetRejected().GetCode())
 	require.Equal(t, terminal.Number.Uint64(), f.GetRejected().GetValidatedThrough())
@@ -453,17 +542,12 @@ func TestFinalizeRefusalIsBound(t *testing.T) {
 // before it is decoded.
 func TestFinalizeRefusesOversizedCalldata(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-mixed-774")
-	ss := &session{svc: newService(t, w, DefaultLimits)}
-	pre, root := w.anchor(t)
-	anchor := w.blocks[0].NumberU64() - 1
-	ready, _ := ss.handle(t.Context(), &provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
-		RollupId: 1, AnchorNumber: anchor, AnchorHash: pre[:], AnchorStateRoot: root[:],
-	}}})
+	ss := newSession(t, w)
+	ready, _ := ss.handle(t.Context(), w.begin(t))
 	require.NotNil(t, ready.GetReady())
 	calldata := append(bytes.Clone(w.PostBatch), make([]byte, maxCalldata)...)
-	f := &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2, Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{
-		FromBlock: anchor + 1, ToBlock: anchor + 1, TerminalHash: pre[:], Settlement: &provepb.SettlementInput{AbiCalldata: calldata},
-	}}}
+	f := w.finalize(ready.SessionId, 2, w.terminal().Time)
+	f.GetFinalize().Settlement.AbiCalldata = calldata
 	r, _ := ss.handle(t.Context(), f)
 	require.Equal(t, int32(codes.InvalidArgument), r.GetRejected().GetCode())
 	require.Contains(t, r.GetRejected().GetMessage(), "bytes, over")
@@ -481,22 +565,160 @@ func TestFinalizeRefusesAliasedCalldata(t *testing.T) {
 	calldata, err := testfixtures.AliasLast(enc, 36, 36+9*32, 1024)
 	require.NoError(t, err)
 
-	ss := &session{svc: newService(t, w, DefaultLimits)}
-	pre, root := w.anchor(t)
-	anchor := w.blocks[0].NumberU64() - 1
-	ready, _ := ss.handle(t.Context(), &provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{
-		RollupId: 1, AnchorNumber: anchor, AnchorHash: pre[:], AnchorStateRoot: root[:],
-	}}})
+	ss := newSession(t, w)
+	ready, _ := ss.handle(t.Context(), w.begin(t))
 	require.NotNil(t, ready.GetReady())
-	f := &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2, Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{
-		FromBlock: anchor + 1, ToBlock: anchor + 1, TerminalHash: pre[:], Settlement: &provepb.SettlementInput{AbiCalldata: calldata},
-	}}}
+	f := w.finalize(ready.SessionId, 2, w.terminal().Time)
+	f.GetFinalize().Settlement.AbiCalldata = calldata
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	r, _ := ss.handle(t.Context(), f)
 	runtime.ReadMemStats(&after)
 	require.Equal(t, int32(codes.InvalidArgument), r.GetRejected().GetCode(), r.GetRejected().GetMessage())
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(16<<20), "decoded before refusing")
+}
+
+// TestShadow: without a key, a window every gate passes is answered
+// PERMISSION_DENIED whatever the manager registers, each block executed once
+// though the session was prevalidated, and the stream ends, as the next
+// window is a subrange of its session; one a gate refuses is refused as a
+// signing attester would.
+func TestShadow(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	cfg := w.config(t)
+	cfg.Shadow = true
+	_, err := New(t.Context(), cfg)
+	require.ErrorContains(t, err, "no key")
+	attester := cfg.Attester
+	cfg.Key, cfg.Attester = nil, common.Address{}
+	cfg.L1 = w.l1(t, w.blocks[0].ParentHash(), nil)
+	addr := listenConfig(t, cfg)
+	for range 2 {
+		s, err := dialProver(t, addr).ProveStream(t.Context())
+		require.NoError(t, err)
+		f, err := w.settle(t, s, w.terminal().Time)
+		require.NoError(t, err)
+		require.Equal(t, int32(codes.PermissionDenied), f.GetRejected().GetCode())
+		_, err = s.Recv()
+		require.ErrorIs(t, err, io.EOF)
+	}
+	client, err := prove.Dial("http://"+addr, attester, cfg.VKey, nil)
+	require.NoError(t, err)
+	defer client.Close()
+	win := w.proved(t)
+	before, valid := loadMetrics().validated.GetValueUint64(), loadMetrics().valid.GetValueUint64()
+	block, wit, err := win.Block(t.Context(), win.From)
+	require.NoError(t, err)
+	_, err = client.Prevalidate(t.Context(), win.RollupID, win.Anchor, block, wit)
+	require.NoError(t, err)
+	_, err = client.Prove(t.Context(), win)
+	require.Equal(t, codes.PermissionDenied, status.Code(err), "%v", err)
+	require.ErrorContains(t, err, "the window is valid")
+	require.Equal(t, before+uint64(len(w.blocks)), loadMetrics().validated.GetValueUint64())
+	require.Equal(t, valid+1, loadMetrics().valid.GetValueUint64())
+	win = w.proved(t)
+	b := *win.Batch
+	b.ProofSystems = []common.Address{{0xee}}
+	win.Batch = &b
+	_, err = client.Prove(t.Context(), win)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+}
+
+// TestSessionControlsAreQuiet: the Resume a composer opens its next stream
+// with, unsupported here, is neither a warning nor a counted rejection.
+func TestSessionControlsAreQuiet(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	cfg := w.config(t)
+	cfg.Logger = log.New()
+	records := make(chan *log.Record, 256)
+	cfg.Logger.SetHandler(log.ChannelHandler(records))
+	client, err := prove.Dial("http://"+listenConfig(t, cfg), cfg.Attester, cfg.VKey, nil)
+	require.NoError(t, err)
+	defer client.Close()
+	before := rejections(codes.Unimplemented).GetValueUint64()
+	for range 2 {
+		_, err = client.Prove(t.Context(), w.proved(t))
+		require.NoError(t, err)
+	}
+	var resumes int
+	for len(records) > 0 {
+		r := <-records
+		if i := slices.Index(r.Ctx, any("phase")); i >= 0 {
+			require.Equal(t, log.LvlDebug, r.Lvl, "%v", r.Ctx)
+			if r.Ctx[i+1] == "resume" {
+				resumes++
+			}
+		}
+	}
+	require.Positive(t, resumes)
+	require.Equal(t, before, rejections(codes.Unimplemented).GetValueUint64())
+}
+
+// TestUnknownOperationsAreUnsupported: a frame of an operation added after
+// this build, which decodes without a kind, is refused as unsupported, not
+// malformed.
+func TestUnknownOperationsAreUnsupported(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	ss := newSession(t, w)
+	ready, _ := ss.handle(t.Context(), w.begin(t))
+	require.NotNil(t, ready.GetReady())
+	enc, err := proto.Marshal(&provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2})
+	require.NoError(t, err)
+	enc = protowire.AppendBytes(protowire.AppendTag(enc, 10, protowire.BytesType), nil)
+	f := new(provepb.ClientFrame)
+	require.NoError(t, proto.Unmarshal(enc, f))
+	require.Nil(t, f.GetKind())
+	r, done := ss.handle(t.Context(), f)
+	require.False(t, done)
+	require.Equal(t, int32(codes.Unimplemented), r.GetRejected().GetCode())
+	require.Equal(t, ready.SessionId, r.SessionId)
+	require.True(t, full(ss.client.client.malformed, time.Now()))
+}
+
+// TestRefusalWarningsAreBounded: a client's refusals log as warnings at a
+// bounded rate, the rest at debug.
+func TestRefusalWarningsAreBounded(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	ss := newSession(t, w)
+	records := make(chan *log.Record, 256)
+	ss.svc.logger.SetHandler(log.ChannelHandler(records))
+	ready, _ := ss.handle(t.Context(), w.begin(t))
+	require.NotNil(t, ready.GetReady())
+	f := w.finalize(ready.SessionId, 2, w.terminal().Time)
+	f.GetFinalize().Settlement.AbiCalldata = make([]byte, maxCalldata+1)
+	const refusals = 3 * refusalWarnings
+	for range refusals {
+		r, _ := ss.handle(t.Context(), f)
+		require.Equal(t, int32(codes.InvalidArgument), r.GetRejected().GetCode())
+	}
+	var warned, logged int
+	for len(records) > 0 {
+		if r := <-records; r.Msg == "[eez] request rejected" {
+			logged++
+			if r.Lvl == log.LvlWarn {
+				warned++
+			}
+		}
+	}
+	require.Equal(t, refusals, logged)
+	require.Equal(t, refusalWarnings, warned)
+}
+
+// TestUnsettledParentIsNotSigned: a window every gate passes gets no proof
+// while L1 settled the rollup elsewhere.
+func TestUnsettledParentIsNotSigned(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	cfg := w.config(t)
+	cfg.L1 = w.l1(t, common.Hash{0xee}, map[common.Address]l1.Key{cfg.ProofSystem: {VKey: cfg.VKey, Signer: cfg.Attester}})
+	client, err := prove.Dial("http://"+listenConfig(t, cfg), cfg.Attester, cfg.VKey, nil)
+	require.NoError(t, err)
+	defer client.Close()
+	before, signed := rejections(codes.FailedPrecondition).GetValueUint64(), loadMetrics().signed.GetValueUint64()
+	_, err = client.Prove(t.Context(), w.proved(t))
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	require.ErrorContains(t, err, "is not the settled block")
+	require.Equal(t, before+1, rejections(codes.FailedPrecondition).GetValueUint64())
+	require.Equal(t, signed, loadMetrics().signed.GetValueUint64())
 }
 
 // TestQuorumRoundTrip: two attesters, each for its proof system, attest one
@@ -515,7 +737,7 @@ func TestQuorumRoundTrip(t *testing.T) {
 				require.NoError(t, err)
 				signer := crypto.PubkeyToAddress(key.PublicKey)
 				vkey := common.BytesToHash(signer[:])
-				client, err := prove.Dial("http://"+listenOn(t, newServiceAs(t, w, DefaultLimits, key, ps, vkey)), signer, vkey)
+				client, err := prove.Dial("http://"+listenConfig(t, w.configAs(t, key, ps, vkey)), signer, vkey, nil)
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = client.Close() })
 				q.Members = append(q.Members, &prove.Member{ProofSystem: ps, Attester: signer, Client: client})

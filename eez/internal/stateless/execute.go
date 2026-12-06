@@ -56,22 +56,34 @@ type Witness struct {
 // Result is the outcome of executing a block on its witness.
 type Result struct {
 	StateRoot common.Hash
-	// TxStateRoots holds the state root after each transaction, with
-	// WithTxStateRoots.
-	TxStateRoots []common.Hash
-	Receipts     types.Receipts
+	// PrefixRoots are the state roots after the prefixes of
+	// WithPrefixRoots, in its order.
+	PrefixRoots []common.Hash
+	Receipts    types.Receipts
 }
 
 // Option configures Execute.
 type Option func(*options)
 
 type options struct {
-	txStateRoots bool
+	prefixes []int
+	maxNodes int
 }
 
-// WithTxStateRoots records the state root after each transaction.
-func WithTxStateRoots() Option {
-	return func(o *options) { o.txStateRoots = true }
+// WithPrefixRoots records, for each n of prefixes, the state root after the
+// block's initialization and its first n transactions, before finalization.
+// Each is the root their writes give the witness's state, as a block of
+// those transactions alone would give: it needs the nodes that block's root
+// needs, no other.
+func WithPrefixRoots(prefixes []int) Option {
+	return func(o *options) { o.prefixes = prefixes }
+}
+
+// WithNodeLimit bounds at n the trie nodes the block's execution decodes,
+// embedded ones included, a node being decoded on each path that reaches it:
+// a witness from an untrusted source can repeat one at little cost.
+func WithNodeLimit(n int) Option {
+	return func(o *options) { o.maxNodes = n }
 }
 
 // Verify executes block on its witness and requires the header's state root.
@@ -105,12 +117,34 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 	if err := block.Body().MatchesHeader(header); err != nil {
 		return nil, fmt.Errorf("%w: block %d: %w", ErrBodyMismatch, block.NumberU64(), err)
 	}
-	ws, err := newWitnessState(w.State, w.Codes, headers.parent.Root)
+	ws, err := newWitnessState(w.State, w.Codes, headers.parent.Root, o.maxNodes)
 	if err != nil {
 		return nil, err
 	}
 	ibs := state.New(ws)
 	defer ibs.Close()
+	txs := block.Transactions()
+	at := make(map[int][]int, len(o.prefixes))
+	for i, n := range o.prefixes {
+		if n < 0 || n > len(txs) {
+			return nil, fmt.Errorf("block %d: prefix of %d of %d transactions", block.NumberU64(), n, len(txs))
+		}
+		at[n] = append(at[n], i)
+	}
+	res := &Result{PrefixRoots: make([]common.Hash, len(o.prefixes))}
+	record := func(n int) error {
+		if len(at[n]) == 0 {
+			return nil
+		}
+		root, err := ws.root()
+		if err != nil {
+			return fmt.Errorf("block %d: prefix of %d: %w", block.NumberU64(), n, err)
+		}
+		for _, i := range at[n] {
+			res.PrefixRoots[i] = root
+		}
+		return nil
+	}
 
 	logger := log.Root()
 	evm := protocol.CreateEVM(chainConfig, headers.blockHash, engine, accounts.InternAddress(header.Coinbase), ibs, header, vm.Config{})
@@ -124,11 +158,13 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 	if err := receipts.EndTx(ibs, chainRules, ws); err != nil {
 		return nil, fmt.Errorf("block %d: initialize: %w", block.NumberU64(), err)
 	}
+	if err := record(0); err != nil {
+		return nil, err
+	}
 
-	res := &Result{}
 	gp := new(protocol.GasPool).AddGas(header.GasLimit).AddBlobGas(chainConfig.GetMaxBlobGasPerBlock(header.Time))
 	var gasUsed protocol.GasUsed
-	for i, txn := range block.Transactions() {
+	for i, txn := range txs {
 		ibs.SetTxContext(block.NumberU64(), i)
 		if err := protocol.CheckTxGas(engine, chainRules.IsAmsterdam, txn, gp); err != nil {
 			return nil, fmt.Errorf("block %d: transaction %d: %w", block.NumberU64(), i, err)
@@ -142,12 +178,8 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 			return nil, fmt.Errorf("block %d: transaction %d: %w", block.NumberU64(), i, err)
 		}
 		res.Receipts = append(res.Receipts, receipt)
-		if o.txStateRoots {
-			root, err := ws.flush()
-			if err != nil {
-				return nil, err
-			}
-			res.TxStateRoots = append(res.TxStateRoots, root)
+		if err := record(i + 1); err != nil {
+			return nil, err
 		}
 	}
 	// A BLOCKHASH the witness headers miss, which a caller frame absorbs, is
@@ -176,7 +208,7 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 	if err := receipts.EndTx(ibs, chainRules, ws); err != nil {
 		return nil, fmt.Errorf("block %d: finalize: %w", block.NumberU64(), err)
 	}
-	if res.StateRoot, err = ws.flush(); err != nil {
+	if res.StateRoot, err = ws.root(); err != nil {
 		return nil, err
 	}
 	return res, nil
@@ -190,7 +222,7 @@ func PreState(chainConfig *chain.Config, block *types.Block, w *Witness) (state.
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	ws, err := newWitnessState(w.State, w.Codes, headers.parent.Root)
+	ws, err := newWitnessState(w.State, w.Codes, headers.parent.Root, 0)
 	if err != nil {
 		return nil, nil, nil, err
 	}
