@@ -152,8 +152,10 @@ func TestReceiptEncodersMatchReflection(t *testing.T) {
 		{Type: LegacyTxType, Status: ReceiptStatusSuccessful},
 		{Type: LegacyTxType, PostState: bytes.Repeat([]byte{9}, 32), CumulativeGasUsed: 1 << 40, Logs: logs[:1]},
 		{Type: DynamicFeeTxType, Status: ReceiptStatusFailed, CumulativeGasUsed: 127, GasUsed: 128, TransactionIndex: 300},
-		{Type: BlobTxType, Status: ReceiptStatusSuccessful, CumulativeGasUsed: 30_000_000, Logs: logs, GasUsed: 21_000,
-			ContractAddress: common.HexToAddress("0xdead"), TransactionIndex: 1, FirstLogIndexWithinBlock: 5},
+		{
+			Type: BlobTxType, Status: ReceiptStatusSuccessful, CumulativeGasUsed: 30_000_000, Logs: logs, GasUsed: 21_000,
+			ContractAddress: common.HexToAddress("0xdead"), TransactionIndex: 1, FirstLogIndexWithinBlock: 5,
+		},
 		{Type: AccessListTxType, Status: ReceiptStatusSuccessful, Logs: logs, FirstLogIndexWithinBlock: 0},
 	}
 	for i, r := range receipts {
