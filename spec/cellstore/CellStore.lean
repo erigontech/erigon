@@ -63,6 +63,45 @@ theorem validate_sound (orig committed : Run) (txi : Nat)
   exact hR8 (orig.resolveVer txi)
 
 /-
+  Validation by DEPENDENCY, not by value — the organizing principle.
+
+  Erigon's validator never re-executes a transaction and compares the VALUES it produced; it
+  re-checks the DEPENDENCY each read recorded (for a cell read, the version/source it bound to;
+  for a relative balance, the baseline + the set of deltas it folded) and accepts iff that
+  dependency is unchanged. `dependency_validation_sound` states exactly when that is sound: when
+  the observed value is a FUNCTION of the dependency (`obs = g ∘ dep`, one shared `g` across runs).
+  Then an unchanged dependency forces an unchanged value, so comparing values is unnecessary.
+
+  Every concrete soundness theorem here is an instance:
+    • cell/version model — `dep` is the resolved version, `g` is the per-version value; the
+      factoring is exactly R8 (one value per version). `version_dependency_sound` below, and
+      `validate_sound` / `Separated.sound`.
+    • relative-balance model — `dep` is (baseline, the multiset of relative deltas ≤ tx), `g` is
+      `baseline + Σ deltas`; the factoring is `foldl_step_allRelative`, the reorder-insensitivity is
+      `relSum_perm`. `Relative.relative_read_sound`.
+  The #27103 example below is precisely where the factoring FAILS — the value is not a function of
+  the recorded version, because an R1 violation lets the baseline and a cell share a version — so
+  no-value validation becomes unsound there. R1 restores the factoring; the principle is why.
+-/
+theorem dependency_validation_sound {S D V : Type}
+    (dep : S → D) (obs : S → V) (g : D → V)
+    (factors : ∀ s, obs s = g (dep s))
+    (orig committed : S) (hdep : dep orig = dep committed) :
+    obs orig = obs committed := by
+  rw [factors orig, factors committed, hdep]
+
+/-- The cell/version instance, stated for the principle: the dependency a read records is its
+    resolved VERSION; validation re-resolves and accepts iff the version is unchanged, comparing NO
+    values. Sound given R8 — an unchanged version-dependency forces an unchanged observed value. -/
+theorem version_dependency_sound (orig committed : Run) (txi : Nat)
+    (hR8 : AgreeOnVersions orig committed)
+    (hdep : committed.resolveVer txi = orig.resolveVer txi) :
+    (orig.read txi).2 = (committed.read txi).2 := by
+  simp only [Run.read]
+  rw [hdep]
+  exact hR8 (orig.resolveVer txi)
+
+/-
   Why R1 is load-bearing: the #27103 shape as a formal counterexample.
 
   R8 (AgreeOnVersions) is the soundness hypothesis. It is guaranteed by the write side ONLY
