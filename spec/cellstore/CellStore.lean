@@ -637,4 +637,58 @@ theorem rel_perm_keeps_dep (r r' : RelRead)
 
 end Relative
 
+/-
+  VALUE-FREE VALIDATION — the historical value tiebreakers are provably redundant.
+
+  The Go validator grew value tiebreakers: places that read the recorded (or resolved) VALUE to
+  settle a verdict — a non-zero balance taken as "the account survived the destruct", a non-empty
+  code read taken as "there was something a destruct could wipe", and so on. They were added
+  defensively, one incident at a time, because the code could not establish that the version/
+  dependency alone fixes the verdict. The formal model can: `dependency_validation_sound` proves the
+  committed value is a function of the recorded dependency, so a tiebreaker that reads the value
+  reads something the dependency already determines — it can never change the verdict.
+
+  Two statements make this precise and measurable:
+    • `value_tiebreaker_redundant` — on real states a verdict that reads the value equals one that
+      reads only the dependency. This is the license to delete each tiebreaker: not a behaviour
+      change, a provably-equal simplification.
+    • `value_free_iff_factors` — "the validator has no logic beyond the dependency" means exactly
+      that its verdict factors through dropping the value. This is the property a measurement test
+      asserts against the Go validator (verdict invariant under changing the recorded value).
+-/
+namespace Validation
+
+/-- **The historical tiebreakers are redundant.** Given the committed value factors through the
+    recorded dependency (`factors`, i.e. `dependency_validation_sound`'s hypothesis — discharged per
+    regime: R8 for cells, the delta sum for relative balances), any verdict that reads BOTH the
+    dependency and the value equals, on every real state, a verdict that reads the dependency ALONE.
+    So the value argument carries no information the dependency lacks: removing the tiebreaker is a
+    provably-equal simplification, the thing the code could never justify about itself. -/
+theorem value_tiebreaker_redundant {S D V Verdict : Type}
+    (dep : S → D) (obs : S → V) (g : D → V) (factors : ∀ s, obs s = g (dep s))
+    (verdict : D → V → Verdict) (s : S) :
+    verdict (dep s) (obs s) = (fun d => verdict d (g d)) (dep s) := by
+  rw [factors s]
+
+/-- A validator is value-free when its verdict does not depend on the recorded value: two reads
+    with the same dependency and resolution but different recorded values get the same verdict. -/
+def ValueFree {Dep Res Val Verdict : Type} (validate : Dep → Res → Val → Verdict) : Prop :=
+  ∀ d r v v', validate d r v = validate d r v'
+
+/-- **The measuring stick.** "The validator has no additional logic beyond the dependency" is
+    exactly: its verdict factors through dropping the value (a value-free core `W` with
+    `validate d r v = W d r`). Any use of the recorded value breaks the factoring — which is what a
+    measurement test over the Go validator detects when it varies the recorded value and the verdict
+    moves. -/
+theorem value_free_iff_factors {Dep Res Val Verdict : Type} [Inhabited Val]
+    (validate : Dep → Res → Val → Verdict) :
+    ValueFree validate ↔ ∃ W : Dep → Res → Verdict, ∀ d r v, validate d r v = W d r := by
+  constructor
+  · intro h
+    exact ⟨fun d r => validate d r default, fun d r v => h d r v default⟩
+  · rintro ⟨W, hW⟩ d r v v'
+    rw [hW d r v, hW d r v']
+
+end Validation
+
 end CellStore
