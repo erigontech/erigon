@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/changeset"
+	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/execution/bal"
 	"github.com/erigontech/erigon/execution/chain"
@@ -809,6 +810,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					<-balDone
 					// Join the per-block validator spawned above; its verdict wins over
 					// a bal.Process error.
+					pe.logger.Info("EXECCACHE", "block", applyResult.BlockNum, "hits", execctx.ExecCacheHits.Swap(0), "misses", execctx.ExecCacheMisses.Swap(0))
 					if err := blockValidatorWaiter.Wait(); err != nil {
 						failInfra(fmt.Errorf("%w, block=%d, %w", rules.ErrInvalidBlock, applyResult.BlockNum, err))
 						continue

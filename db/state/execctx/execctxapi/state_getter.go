@@ -19,9 +19,17 @@ package execctxapi
 import "github.com/erigontech/erigon/db/kv"
 
 type StateGetterOptions struct {
-	metrics kv.GetLatestMetrics
-	codeBuf *[]byte
+	metrics  kv.GetLatestMetrics
+	codeBuf  *[]byte
+	execRead bool
 }
+
+func (opts StateGetterOptions) ForExecution() StateGetterOptions {
+	opts.execRead = true
+	return opts
+}
+
+func (opts StateGetterOptions) ExecRead() bool { return opts.execRead }
 
 func (opts StateGetterOptions) WithMetrics(metrics kv.GetLatestMetrics) StateGetterOptions {
 	opts.metrics = metrics

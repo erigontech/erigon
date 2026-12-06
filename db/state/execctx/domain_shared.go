@@ -588,7 +588,7 @@ func (sd *SharedDomains) AsStateGetter(tx kv.TemporalTx, opts execctxapi.StateGe
 	if !dbg.KVReadLevelledMetrics {
 		metrics = nil
 	}
-	g := &stateGetter{sd: sd, tx: tx, m: metrics, view: sd.cacheViewFor(tx), codeBuf: opts.CodeBuf()}
+	g := &stateGetter{sd: sd, tx: tx, m: metrics, view: sd.cacheViewFor(tx), codeBuf: opts.CodeBuf(), execRead: opts.ExecRead()}
 	if g.codeBuf == nil {
 		g.codeBuf = &g.ownCodeBuf
 	}
@@ -1397,7 +1397,14 @@ type getLatestOptions struct {
 	buf         []byte
 	hashFromMem bool
 	noFill      bool // decode the code into buf and leave the cache as it is
+	execRead    bool
 }
+
+// ExecCacheHits and ExecCacheMisses count state-cache lookups of execution reads (dbg stub).
+var ExecCacheHits, ExecCacheMisses atomic.Uint64
+
+// execLookupOnly makes execution reads lookup-only (dbg stub).
+var execLookupOnly = false
 
 // getLatest is the read implementation. wm is the caller's lock-free
 // per-task/per-worker metrics accumulator (nil disables metrics for the call).
@@ -1443,6 +1450,13 @@ func (sd *SharedDomains) getLatest(domain kv.Domain, tx kv.TemporalTx, k []byte,
 				wm.UpdateStateCacheHit(domain, start)
 			} else {
 				wm.UpdateStateCacheMiss(domain)
+			}
+		}
+		if opts.execRead && sd.stateCache.Caches(domain) {
+			if ok {
+				ExecCacheHits.Add(1)
+			} else {
+				ExecCacheMisses.Add(1)
 			}
 		}
 		if ok {
@@ -1497,7 +1511,7 @@ func (sd *SharedDomains) getLatest(domain kv.Domain, tx kv.TemporalTx, k []byte,
 	if useBranchCache && !sd.hasLocalCacheUnwind() {
 		getOpts = getOpts.WithBranchCache()
 	}
-	willFill := !opts.noFill && !sd.hasLocalCacheUnwind() && maxStep == kv.NoStepBound && sd.stateCache != nil && sd.stateCache.Caches(domain)
+	willFill := !opts.noFill && !(execLookupOnly && opts.execRead) && !sd.hasLocalCacheUnwind() && maxStep == kv.NoStepBound && sd.stateCache != nil && sd.stateCache.Caches(domain)
 	fillsCode := willFill && len(opts.codeHash) == len(common.Hash{})
 	if fillsCode || opts.noFill {
 		getOpts = getOpts.WithBuf(opts.buf)
