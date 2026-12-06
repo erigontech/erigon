@@ -48,6 +48,8 @@ type TraceAPI interface {
 	Filter(ctx context.Context, req TraceFilterRequest, traceConfig *config.TraceConfig, stream *jsonstream.Stream) error
 }
 
+var _ TraceAPI = (*TraceAPIImpl)(nil)
+
 // TraceAPIImpl is implementation of the TraceAPI interface based on remote Db access
 type TraceAPIImpl struct {
 	*BaseAPI
