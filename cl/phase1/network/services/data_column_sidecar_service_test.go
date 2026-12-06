@@ -663,17 +663,34 @@ func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenBackgroundWriteLimit
 
 func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenCustodyLookupFails_ReturnsErrIgnore() {
 	t.expectFuluSidecarOutsideCustody(true)
-	peerDas := das_mock.NewMockPeerDas(t.gomockCtrl)
-	stateReader := das_state_mock.NewMockPeerDasStateReader(t.gomockCtrl)
-	t.mockForkChoice.MockPeerDas = peerDas
-	peerDas.EXPECT().StateReader().Return(stateReader)
-	stateReader.EXPECT().GetMyCustodyColumns().Return(nil, errors.New("custody unavailable"))
+	t.failCustodyLookup()
 	sidecar := createMockDataColumnSidecar(testSlot, 0, clparams.FuluVersion)
 
 	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, sidecar)
 
 	t.ErrorIs(err, ErrIgnore)
 	t.False(t.seenFuluSidecar(sidecar))
+}
+
+// The custody lookup runs after validation, so its failure cannot turn the REJECT of an invalid sidecar into an IGNORE.
+func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenCustodyLookupFails_StillRejectsInvalidSidecar() {
+	t.expectFuluSidecarOutsideCustody(false)
+	t.failCustodyLookup()
+	sidecar := createMockDataColumnSidecar(testSlot, 0, clparams.FuluVersion)
+
+	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, sidecar)
+
+	t.ErrorContains(err, "invalid kzg proofs")
+	t.NotErrorIs(err, ErrIgnore)
+}
+
+// failCustodyLookup makes the custody lookup fail if processing reaches it.
+func (t *dataColumnSidecarTestSuite) failCustodyLookup() {
+	peerDas := das_mock.NewMockPeerDas(t.gomockCtrl)
+	stateReader := das_state_mock.NewMockPeerDasStateReader(t.gomockCtrl)
+	t.mockForkChoice.MockPeerDas = peerDas
+	peerDas.EXPECT().StateReader().Return(stateReader).AnyTimes()
+	stateReader.EXPECT().GetMyCustodyColumns().Return(nil, errors.New("custody unavailable")).AnyTimes()
 }
 
 func (t *dataColumnSidecarTestSuite) waitFor(done <-chan struct{}) {

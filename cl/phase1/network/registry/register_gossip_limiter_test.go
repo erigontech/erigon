@@ -223,6 +223,7 @@ func TestAttesterSlashingsFromOnePeerAreLimited(t *testing.T) {
 		processed++
 		return nil
 	}).AnyTimes()
+	freezePeerLimiterClock(t)
 	registerMockServices(t, gm, m)
 
 	const burst = 8
