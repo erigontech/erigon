@@ -43,10 +43,10 @@ func init() {
 	register("keccak256PreimageTracer", newKeccak256PreimageTracer)
 }
 
-// maxResultBytes bounds the size of one transaction's result, where each new preimage is charged the size of its entry.
-// A KECCAK256 that runs out of gas on memory growth is still recorded, with up to 1 MiB of zero padding that gas does
-// not pay for, so that padding is also charged on every call, repeats included.
-const maxResultBytes = int(64 * datasize.MB)
+// maxPreimageTraceBytes bounds the size of one transaction's result, where each new preimage is charged the size of its
+// entry. A KECCAK256 that runs out of gas on memory growth is still recorded, with up to 1 MiB of zero padding that gas
+// does not pay for, so a repeat of such an operation is charged its padding again.
+const maxPreimageTraceBytes = int(64 * datasize.MB)
 
 var errPreimageLimit = errors.New("keccak256PreimageTracer: trace exceeds the size limit")
 
@@ -120,7 +120,7 @@ func (t *keccak256PreimageTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas
 // stopped.
 func (t *keccak256PreimageTracer) record(n int) bool {
 	t.recordedBytes += n
-	if t.recordedBytes > maxResultBytes {
+	if t.recordedBytes > maxPreimageTraceBytes {
 		t.Stop(errPreimageLimit)
 		return true
 	}

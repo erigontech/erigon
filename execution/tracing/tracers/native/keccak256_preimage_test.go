@@ -149,13 +149,13 @@ func TestKeccak256PreimageTracerRecordedBytes(t *testing.T) {
 		tracer.OnOpcodeV2(0, byte(vm.KECCAK256), mdgas.MdGas{}, mdgas.MdGasCost{}, scope, nil, 1, step.err)
 		require.Equal(t, step.want, tracer.recordedBytes, step.name)
 	}
-	// Without the 12 bytes of repeated padding, the count is the result less its braces and the last comma.
+	// The result is the count less the 12 bytes of repeated padding and the last comma, plus its braces.
 	res, err := tracer.GetResult()
 	require.NoError(t, err)
 	require.Len(t, res, 380-12+len("{}")-len(","))
 
 	// A count of exactly the limit is kept, and the next new preimage stops the tracer.
-	tracer.recordedBytes = maxResultBytes - 82
+	tracer.recordedBytes = maxPreimageTraceBytes - 82
 	tracer.OnOpcodeV2(0, byte(vm.KECCAK256), mdgas.MdGas{}, mdgas.MdGasCost{}, &fakeOpContext{stack: []uint256.Int{*uint256.NewInt(4), {}}, memory: []byte{5, 6, 7, 8}}, nil, 1, nil)
 	require.Nil(t, tracer.reason.Load())
 	tracer.OnOpcodeV2(0, byte(vm.KECCAK256), mdgas.MdGas{}, mdgas.MdGasCost{}, &fakeOpContext{stack: []uint256.Int{*uint256.NewInt(1), {}}, memory: []byte{9}}, nil, 1, nil)
@@ -200,7 +200,7 @@ func TestKeccak256PreimageTracerLimit(t *testing.T) {
 		want    [][]byte
 		wantErr error
 	}{
-		// 32 padded preimages of about 1 MiB hold 32 MiB of data, but their result is the limit and 1,376 bytes.
+		// 32 padded preimages of about 1 MiB hold 32 MiB of data, but their entries count the limit and 1,376 bytes.
 		{"distinct padded preimages past the limit", childOOGKeccakLoop, 21_250, nil, errPreimageLimit},
 		// 31 padded preimages of about 1 MiB, each counted once, give a result of about 62 MiB.
 		{"distinct padded preimages under the limit", childOOGKeccakLoop, 20_500, zeroPreimages(31), nil},
