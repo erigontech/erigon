@@ -19,37 +19,17 @@ package calltracer
 import (
 	"testing"
 
-	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/execution/protocol/mdgas"
-	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
-
-func TestEnterV2PreservesCallIndexes(t *testing.T) {
-	from := accounts.ZeroAddress
-	to := accounts.InternAddress(common.HexToAddress("0x1000"))
-	gas := mdgas.MdGas{Execution: 100, State: 50}
-	var calls int
-	ct := NewCallTracer(&tracing.Hooks{OnEnterV2: func(_ int, _ byte, caller, target accounts.Address, _ bool, _ []byte, got mdgas.MdGas, _ uint256.Int, _ []byte) {
-		calls++
-		require.Equal(t, from, caller)
-		require.Equal(t, to, target)
-		require.Equal(t, gas, got)
-	}})
-	ct.Tracer().EmitEnter(0, 0xf1, from, to, false, nil, gas, uint256.Int{}, nil)
-	require.Equal(t, 1, calls)
-	require.Contains(t, ct.Froms(), from)
-	require.Contains(t, ct.Tos(), to)
-}
 
 func TestEnterV2RecordsRepeatedPairAfterReset(t *testing.T) {
 	from := accounts.InternAddress(common.HexToAddress("0x2000"))
 	to := accounts.InternAddress(common.HexToAddress("0x1000"))
 	other := accounts.InternAddress(common.HexToAddress("0x3000"))
-	ct := NewCallTracer(nil)
+	ct := NewCallTracer()
 	ct.OnEnterV2(from, to)
 	ct.OnEnterV2(from, to)
 	ct.OnEnterV2(to, other)
@@ -67,7 +47,7 @@ func TestEnterV2RecordsRepeatedPairAfterReset(t *testing.T) {
 func TestEnterV2RecordsNilPairAfterFirstCall(t *testing.T) {
 	from := accounts.InternAddress(common.HexToAddress("0x2000"))
 	to := accounts.InternAddress(common.HexToAddress("0x1000"))
-	ct := NewCallTracer(nil)
+	ct := NewCallTracer()
 	ct.OnEnterV2(from, to)
 	ct.OnEnterV2(accounts.NilAddress, accounts.NilAddress)
 	require.Contains(t, ct.Froms(), accounts.NilAddress)

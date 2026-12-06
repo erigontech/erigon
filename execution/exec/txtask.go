@@ -194,8 +194,7 @@ type TxTask struct {
 	TxNum   uint64
 	TxIndex int // -1 for block initialisation
 
-	Tracer *calltracer.CallTracer
-	Trace  bool
+	Trace bool
 
 	// Index and Incarnation are the parallel executor's per-dispatch fields; zero on
 	// serial, historical and standalone runs.
@@ -429,10 +428,7 @@ func (t *TxTask) Reset(evm *vm.EVM, ts *state.TransactionState, callTracer *call
 		evm.Context.GetHash = t.EvmBlockContext.GetHash
 	}
 	if t.TxIndex != -1 && !t.IsBlockEnd() {
-		var vmCfg vm.Config
-		if callTracer != nil {
-			vmCfg.Tracer = callTracer.Tracer().Hooks
-		}
+		vmCfg := vm.Config{Tracer: t.TracingHooks(), CallTracer: callTracer}
 		msg, err := t.TxMessage()
 		if err != nil {
 			return err

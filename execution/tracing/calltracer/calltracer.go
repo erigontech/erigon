@@ -17,17 +17,12 @@
 package calltracer
 
 import (
-	"github.com/holiman/uint256"
-
-	"github.com/erigontech/erigon/execution/protocol/mdgas"
-	"github.com/erigontech/erigon/execution/tracing"
-	"github.com/erigontech/erigon/execution/tracing/tracers"
-	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
+// CallTracer collects the callers and callees of a tx's frames for the trace index.
+// The EVM calls it directly: an enter hook would put every call on the traced path.
 type CallTracer struct {
-	hooks *tracing.Hooks
 	froms map[accounts.Address]struct{}
 	tos   map[accounts.Address]struct{}
 	// The last two recorded pairs: a repeated call, also one that alternates with another call
@@ -37,29 +32,7 @@ type CallTracer struct {
 
 type callPair struct{ from, to accounts.Address }
 
-func NewCallTracer(hooks *tracing.Hooks) *CallTracer {
-	return &CallTracer{
-		hooks: hooks,
-	}
-}
-
-func (ct *CallTracer) TracingHooks() *tracing.Hooks        { return ct.hooks }
-func (ct *CallTracer) SetTransaction(tx types.Transaction) {}
-func (ct *CallTracer) Found() bool                         { return true }
-
-func (ct *CallTracer) Tracer() *tracers.Tracer {
-	var hooks tracing.Hooks
-	if ct.hooks != nil {
-		hooks = *ct.hooks
-	}
-	hooks.OnEnterV2 = func(depth int, typ byte, from accounts.Address, to accounts.Address, precompile bool, input []byte, gas mdgas.MdGas, value uint256.Int, code []byte) {
-		ct.OnEnterV2(from, to)
-		ct.hooks.EmitEnter(depth, typ, from, to, precompile, input, gas, value, code)
-	}
-	return &tracers.Tracer{
-		Hooks: &hooks,
-	}
-}
+func NewCallTracer() *CallTracer { return &CallTracer{} }
 
 func (ct *CallTracer) Reset() {
 	ct.froms, ct.tos = nil, nil
@@ -68,6 +41,9 @@ func (ct *CallTracer) Froms() map[accounts.Address]struct{} { return ct.froms }
 func (ct *CallTracer) Tos() map[accounts.Address]struct{}   { return ct.tos }
 
 func (ct *CallTracer) OnEnterV2(from accounts.Address, to accounts.Address) {
+	if ct == nil {
+		return
+	}
 	pair := callPair{from, to}
 	if ct.froms == nil {
 		ct.froms = map[accounts.Address]struct{}{}
