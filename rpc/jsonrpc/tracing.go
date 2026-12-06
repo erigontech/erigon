@@ -33,6 +33,8 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/misc"
+	protocolrules "github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/state"
@@ -169,8 +171,10 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, encodedBlock hexutil.By
 	if parentNum == 0 && chainConfig.Aura != nil {
 		return &rpc.InvalidParamsError{Message: "block 1 of an AuRa chain is traceable only as the stored canonical block"}
 	}
-	// The header must pass the proof-of-stake header rules on its parent, as in newPayload: the engine's own
-	// check also reads the parent's total difficulty, which nodes prune.
+	// From the merge on the header must pass the proof-of-stake header rules on its parent, as in newPayload: the
+	// engine's own check also reads the parent's total difficulty, which nodes prune. Before it only what the trace
+	// relies on is checked: the number places the state reader, the block context reads no blob gas price, and the
+	// gas limit bounds the transactions, which are traced at no fee.
 	parent, err := api._blockReader.Header(ctx, tx, parentHash, parentNum)
 	if err != nil {
 		return err
@@ -178,7 +182,14 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, encodedBlock hexutil.By
 	if parent == nil {
 		return fmt.Errorf("parent header %d not found", parentNum)
 	}
-	if err := merge.VerifyHeaderWithParent(chainConfig, header, parent); err != nil {
+	if chainConfig.IsPostMerge(parentNum+1, header.Time) {
+		err = merge.VerifyHeaderWithParent(chainConfig, header, parent)
+	} else if header.Number.CmpUint64(parentNum+1) != 0 {
+		err = protocolrules.ErrInvalidNumber
+	} else if err = misc.VerifyAbsenceOfCancunHeaderFields(header); err == nil {
+		err = misc.VerifyParentGasLimit(chainConfig, parent, header)
+	}
+	if err != nil {
 		return &rpc.InvalidParamsError{Message: err.Error()}
 	}
 	// The gas limit bounds neither the transactions that cannot run nor what a tracer writes for each step, so
@@ -238,10 +249,15 @@ func (api *DebugAPIImpl) traceBlockTxns(ctx context.Context, tx kv.TemporalTx, b
 	// in block execution.
 	var gp *protocol.GasPool
 	if stateTxIndex < 0 {
+		blockRules := blockCtx.Rules(chainConfig)
 		// Before Amsterdam a transaction traced without refunds is charged its whole gas limit, so those of a
 		// valid block would not fit the gas limit they share.
-		if config.NoRefunds != nil && *config.NoRefunds && !blockCtx.Rules(chainConfig).IsAmsterdam {
+		if config.NoRefunds != nil && *config.NoRefunds && !blockRules.IsAmsterdam {
 			return &rpc.InvalidParamsError{Message: "NoRefunds is not supported before Amsterdam for a block traced on its parent"}
+		}
+		// Each transaction of a valid block uses at least this much of its gas limit, as newPayload checks.
+		if minTxBlockGas := mdgas.MinTxBlockGas(blockRules.IsLondon, blockRules.IsPrague, blockRules.IsAmsterdam); uint64(len(txns)) > block.GasLimit()/minTxBlockGas {
+			return &rpc.InvalidParamsError{Message: fmt.Sprintf("%v: %d transactions use at least %d gas each", protocol.ErrGasLimitReached, len(txns), minTxBlockGas)}
 		}
 		stateCache, err := api.blockStartStateCache(tx, block.HeaderNoCopy(), chainConfig, rules, reader)
 		if err != nil {
@@ -290,8 +306,9 @@ func (api *DebugAPIImpl) traceBlockTxns(ctx context.Context, tx kv.TemporalTx, b
 		if err := stream.Flush(); err != nil { // Client can use result of 1 tx-trace
 			return err
 		}
-		// A transaction that does not fit in the gas left makes the block invalid, so the rest are not traced.
-		if errors.Is(txnErr, protocol.ErrGasLimitReached) {
+		// A transaction that does not fit in the gas or blob gas left makes the block invalid, so the rest are
+		// not traced.
+		if errors.Is(txnErr, protocol.ErrGasLimitReached) || errors.Is(txnErr, protocol.ErrBlobGasLimitReached) {
 			break
 		}
 	}
