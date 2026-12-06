@@ -54,6 +54,49 @@ type StateV3 struct {
 	traceAddr      common.Address
 }
 
+// logIndexKey is a log address (topic false) or a log topic.
+type logIndexKey struct {
+	topic bool
+	key   common.Hash
+}
+
+// firstInTx records k in seen and reports whether it was new.
+func firstInTx(seen map[logIndexKey]struct{}, k logIndexKey) bool {
+	if _, ok := seen[k]; ok {
+		return false
+	}
+	seen[k] = struct{}{}
+	return true
+}
+
+// AddLogIndexes adds each address and topic of one tx's logs to the log indexes once.
+func AddLogIndexes(domains *execctx.SharedDomains, txNum uint64, logs []*types.Log, addrs, topics bool) error {
+	// A tx's logs repeat the same addresses and topics; each repeat would cost an ETL entry and an index put.
+	var seen map[logIndexKey]struct{}
+	if len(logs) > 1 {
+		seen = map[logIndexKey]struct{}{}
+	}
+	for _, lg := range logs {
+		if addrs && (seen == nil || firstInTx(seen, logIndexKey{key: lg.Address.Hash()})) {
+			if err := domains.IndexAdd(kv.LogAddrIdx, lg.Address[:], txNum); err != nil {
+				return err
+			}
+		}
+		if !topics {
+			continue
+		}
+		for i := range lg.Topics {
+			if seen != nil && !firstInTx(seen, logIndexKey{topic: true, key: lg.Topics[i]}) {
+				continue
+			}
+			if err := domains.IndexAdd(kv.LogTopicIdx, lg.Topics[i][:], txNum); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func NewStateV3(domains *execctx.SharedDomains, persistReceiptsCacheV2 bool, logger log.Logger) *StateV3 {
 	return &StateV3{
 		domains:                domains,
@@ -397,15 +440,8 @@ func (rs *StateV3) applyLogsAndTraces4(tx kv.TemporalTx, txNum uint64, receipt *
 		}
 	}
 
-	for _, lg := range logs {
-		if err := domains.IndexAdd(kv.LogAddrIdx, lg.Address[:], txNum); err != nil {
-			return err
-		}
-		for i := range lg.Topics {
-			if err := domains.IndexAdd(kv.LogTopicIdx, lg.Topics[i][:], txNum); err != nil {
-				return err
-			}
-		}
+	if err := AddLogIndexes(domains, txNum, logs, true, true); err != nil {
+		return err
 	}
 
 	var putter kv.TemporalPutDel

@@ -17,6 +17,8 @@
 package state
 
 import (
+	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -25,8 +27,13 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
+	dbstate "github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/db/state/kvmetrics"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -53,4 +60,110 @@ func TestApplyTxIndexesSkipsReceiptCache(t *testing.T) {
 	got, _, err := tx.GetLatest(kv.RCacheDomain, rawtemporaldb.ReceiptCacheKey, kv.GetLatestOptions{})
 	require.NoError(t, err)
 	require.Equal(t, cachedReceipt, got)
+}
+
+type indexCountingMemBatch struct {
+	*dbstate.TemporalMemBatch
+	adds    map[indexAddition]int
+	failKey []byte
+}
+
+type indexAddition struct {
+	table kv.InvertedIdx
+	key   string
+	txNum uint64
+}
+
+func (m *indexCountingMemBatch) IndexAdd(table kv.InvertedIdx, key []byte, txNum uint64) error {
+	if m.failKey != nil && bytes.Equal(key, m.failKey) {
+		m.failKey = nil
+		return errors.New("injected IndexAdd failure")
+	}
+	m.adds[indexAddition{table: table, key: string(key), txNum: txNum}]++
+	return m.TemporalMemBatch.IndexAdd(table, key, txNum)
+}
+
+func newIndexCountingStateV3(t *testing.T) (kv.TemporalRwTx, *execctx.SharedDomains, *StateV3, *indexCountingMemBatch) {
+	t.Helper()
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	tx, err := db.BeginTemporalRw(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(tx.Rollback)
+	indexes := &indexCountingMemBatch{
+		TemporalMemBatch: dbstate.NewTemporalMemBatch(tx, db, kvmetrics.NewDomainMetrics()),
+		adds:             make(map[indexAddition]int),
+	}
+	domains, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithMemBatch(indexes))
+	require.NoError(t, err)
+	t.Cleanup(domains.Close)
+	return tx, domains, NewStateV3(domains, false, log.New()), indexes
+}
+
+func TestApplyTxIndexesAddsEachLogKeyOncePerTx(t *testing.T) {
+	tx, domains, rs, indexes := newIndexCountingStateV3(t)
+
+	addr, other := common.Address{19: 1}, common.Address{19: 2}
+	sig, to1, to2 := common.Hash{31: 1}, common.Hash{31: 2}, common.Hash{31: 3}
+	logs := []*types.Log{
+		{Address: addr, Topics: []common.Hash{sig, to1}},
+		{Address: addr, Topics: []common.Hash{sig, to2}},
+		{Address: other, Topics: []common.Hash{sig}},
+	}
+	want := map[indexAddition]int{}
+	for txNum := uint64(100); txNum < 102; txNum++ {
+		require.NoError(t, rs.ApplyTxIndexes(tx, txNum, nil, 0, logs, nil, nil))
+		for _, key := range [][]byte{addr[:], other[:]} {
+			want[indexAddition{table: kv.LogAddrIdx, key: string(key), txNum: txNum}] = 1
+		}
+		for _, key := range [][]byte{sig[:], to1[:], to2[:]} {
+			want[indexAddition{table: kv.LogTopicIdx, key: string(key), txNum: txNum}] = 1
+		}
+		require.Equal(t, want, indexes.adds)
+	}
+	require.NoError(t, domains.Flush(t.Context(), tx))
+
+	txNums := func(idx kv.InvertedIdx, key []byte) []uint64 {
+		it, err := tx.IndexRange(idx, key, 0, -1, order.Asc, kv.Unlim)
+		require.NoError(t, err)
+		defer it.Close()
+		got, err := stream.ToArrayU64(it)
+		require.NoError(t, err)
+		return got
+	}
+	for _, key := range [][]byte{addr[:], other[:]} {
+		require.Equal(t, []uint64{100, 101}, txNums(kv.LogAddrIdx, key))
+	}
+	for _, key := range [][]byte{sig[:], to1[:], to2[:]} {
+		require.Equal(t, []uint64{100, 101}, txNums(kv.LogTopicIdx, key))
+	}
+}
+
+func TestApplyTxIndexesRetriesFailedLogTopic(t *testing.T) {
+	tx, _, rs, indexes := newIndexCountingStateV3(t)
+
+	sig := common.Hash{31: 1}
+	logs := []*types.Log{
+		{Address: common.Address{19: 1}, Topics: []common.Hash{sig}},
+		{Address: common.Address{19: 1}, Topics: []common.Hash{sig}},
+	}
+	indexes.failKey = sig[:]
+	require.Error(t, rs.ApplyTxIndexes(tx, 100, nil, 0, logs, nil, nil))
+	require.NoError(t, rs.ApplyTxIndexes(tx, 100, nil, 0, logs, nil, nil))
+	require.Equal(t, 1, indexes.adds[indexAddition{table: kv.LogTopicIdx, key: string(sig[:]), txNum: 100}])
+}
+
+func TestAddLogIndexesAddsEachKeyOncePerTxForOneIndex(t *testing.T) {
+	_, domains, _, indexes := newIndexCountingStateV3(t)
+
+	addr, sig := common.Address{19: 1}, common.Hash{31: 1}
+	logs := []*types.Log{
+		{Address: addr, Topics: []common.Hash{sig}},
+		{Address: addr, Topics: []common.Hash{sig}},
+	}
+	require.NoError(t, AddLogIndexes(domains, 100, logs, true, false))
+	require.NoError(t, AddLogIndexes(domains, 101, logs, false, true))
+	require.Equal(t, map[indexAddition]int{
+		{table: kv.LogAddrIdx, key: string(addr[:]), txNum: 100}: 1,
+		{table: kv.LogTopicIdx, key: string(sig[:]), txNum: 101}: 1,
+	}, indexes.adds)
 }
