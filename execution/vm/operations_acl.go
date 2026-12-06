@@ -467,7 +467,7 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
 			availableGas.Execution -= delegationGas
 			evm.intraBlockState.AddAddressToAccessList(dd)
 		}
-		if !ok {
+		if !ok && (repeat || evm.intraBlockState.ReusesCallee(addr)) {
 			callContext.callee.addr = addr
 		}
 

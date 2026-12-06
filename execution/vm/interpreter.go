@@ -115,10 +115,10 @@ type CallContext struct {
 	adoption        accounts.Code
 	writeAdoption   bool
 	slots           frameSlots
+	callee          calleeMemo
 	Stack           Stack
 	addressWords    [addressWordCount]uint256.Int
 	addressWordsSet [addressWordCount]bool
-	callee          calleeMemo
 }
 
 // calleeMemo is the target of the frame's last CALL that is not delegated, set when its gas was charged, with

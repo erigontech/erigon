@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -786,4 +787,47 @@ func TestSystemCallZeroValueSkipsTransferChecks(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, canTransferCalled, "CanTransfer should be skipped for zero-value system calls")
 	require.False(t, transferCalled, "Transfer should be skipped for zero-value system calls")
+}
+
+// A frame CALLs a callee three times while its code goes A → B → A. Restoring A removes the code write, so
+// the memo of the second CALL must not carry B into the third.
+func TestCallAfterCalleeCodeRestoredRunsRestoredCode(t *testing.T) {
+	t.Parallel()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	callee := accounts.InternAddress(common.HexToAddress("0x2000"))
+	call := []byte{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH2), 0x20, 0x00, byte(vm.GAS), byte(vm.CALL), byte(vm.POP)}
+	incrementSlot0 := []byte{byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.PUSH1), 1, byte(vm.ADD), byte(vm.PUSH0), byte(vm.SSTORE)}
+	vmctx := evmtypes.BlockContext{
+		CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
+		Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+			return nil
+		},
+	}
+	s := seedState(t, vmctx.Rules(chain.AllProtocolChanges), func(seed *state.TransactionState) {
+		require.NoError(t, seed.CreateAccount(caller, true))
+		require.NoError(t, seed.SetCode(caller, slices.Concat(call, call, call), tracing.CodeChangeUnspecified))
+		require.NoError(t, seed.CreateAccount(callee, true))
+		require.NoError(t, seed.SetCode(callee, incrementSlot0, tracing.CodeChangeUnspecified))
+	})
+	defer s.Close()
+	gasOps := 0
+	hooks := &tracing.Hooks{OnOpcode: func(_ uint64, op byte, _, _ uint64, _ tracing.OpContext, _ []byte, depth int, _ error) {
+		if depth != 1 || vm.OpCode(op) != vm.GAS {
+			return
+		}
+		gasOps++
+		switch gasOps {
+		case 2:
+			require.NoError(t, s.SetCode(callee, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+		case 3:
+			require.NoError(t, s.SetCode(callee, incrementSlot0, tracing.CodeChangeUnspecified))
+		}
+	}}
+	evm := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, chain.AllProtocolChanges, vm.Config{Tracer: hooks})
+	_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	require.True(t, s.ReusesCallee(callee), "restoring A must remove the code write")
+	slot, err := s.GetState(callee, accounts.InternKey(common.Hash{}))
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), slot.Uint64())
 }
