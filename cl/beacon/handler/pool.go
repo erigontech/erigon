@@ -337,6 +337,15 @@ func (a *ApiHandler) awaitBlock(ctx context.Context, deadline time.Time, blockRo
 	}
 }
 
+// poolSubmissionError reports a node without a usable state as unavailable and any other
+// rejection of a submitted operation as a bad request.
+func poolSubmissionError(err error) *beaconhttp.EndpointError {
+	if errors.Is(err, synced_data.ErrNotSynced) {
+		return beaconhttp.WrapEndpointError(err)
+	}
+	return beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+}
+
 func (a *ApiHandler) PostEthV1BeaconPoolVoluntaryExits(w http.ResponseWriter, r *http.Request) {
 	req := cltypes.SignedVoluntaryExit{}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -355,7 +364,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolVoluntaryExits(w http.ResponseWriter, r 
 		ImmediateVerification: true,
 	})
 	if errors.Is(err, services.ErrIgnore) {
-		// The request itself was not verified, so only an exit already verified into the pool may be gossiped.
+		// The exit is valid but its validator already has a known exit, so gossip only the pooled copy.
 		pooled, ok := a.operationsPool.VoluntaryExitsPool.Get(req.VoluntaryExit.ValidatorIndex)
 		if !ok {
 			w.WriteHeader(http.StatusOK)
@@ -366,7 +375,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolVoluntaryExits(w http.ResponseWriter, r 
 			return
 		}
 	} else if err != nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+		poolSubmissionError(err).WriteTo(w)
 		return
 	}
 	if err := a.gossipManager.Publish(r.Context(), gossip.TopicNameVoluntaryExit, encodedSSZ); err != nil {
@@ -420,7 +429,7 @@ func (a *ApiHandler) readAttesterSlashing(w http.ResponseWriter, r *http.Request
 }
 
 func (a *ApiHandler) submitAttesterSlashing(w http.ResponseWriter, r *http.Request, req *cltypes.AttesterSlashing) {
-	if err := a.forkchoiceStore.OnAttesterSlashing(req, false); errors.Is(err, forkchoice.ErrIgnore) {
+	if err := a.forkchoiceStore.OnAttesterSlashing(req, false, true); errors.Is(err, forkchoice.ErrIgnore) {
 		pooled, ok := a.operationsPool.AttesterSlashingsPool.Get(pool.ComputeKeyForAttesterSlashing(req))
 		if !ok {
 			w.WriteHeader(http.StatusOK)
@@ -428,7 +437,7 @@ func (a *ApiHandler) submitAttesterSlashing(w http.ResponseWriter, r *http.Reque
 		}
 		req = pooled
 	} else if err != nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+		poolSubmissionError(err).WriteTo(w)
 		return
 	}
 	// Broadcast to gossip
@@ -458,7 +467,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolProposerSlashings(w http.ResponseWriter,
 		return
 	}
 	if err != nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+		poolSubmissionError(err).WriteTo(w)
 		return
 	}
 	// Broadcast to gossip
