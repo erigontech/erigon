@@ -303,17 +303,21 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	be.selfLoopFlush(tv.Version(), result, pt.prevWrites)
 	pt.prevWrites = result.TxOut
 
+	committed := be.frontier()
 	valid, target, blocker, scanned := be.selfLoopEvaluate(tv, result)
 	if !valid {
 		p.pe.reruns[rerunPoolInvalid].Add(1)
 		return pt.rerunStale(blocker, scanned)
 	}
-	return pt.settle(p, result, target)
+	return pt.settle(p, result, target, committed)
 }
 
-func (pt *poolTask) settle(p *taskPool, result *exec.TxResult, target int) bool {
+// settle publishes a validated result, or on a non-BAL block first re-validates it once its read target
+// commits. committed is the frontier before the validation: a target already at or below it was final
+// during that scan, and a recheck would repeat its verdict.
+func (pt *poolTask) settle(p *taskPool, result *exec.TxResult, target, committed int) bool {
 	pt.result = result
-	if !pt.be.blockState.HasBAL {
+	if !pt.be.blockState.HasBAL && target > committed {
 		return pt.waitThen(target, psRecheck)
 	}
 	return pt.publish(p)
