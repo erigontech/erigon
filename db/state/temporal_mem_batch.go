@@ -311,6 +311,9 @@ func (sd *TemporalMemBatch) insertOwnedCommitmentBranches(flat []*commitment.Bra
 	slot := 0
 	for i, d := range flat {
 		key := common.ToStringZeroCopy(d.Key)
+		if CommitmentBranchWritten != nil {
+			CommitmentBranchWritten(key)
+		}
 		if i > 0 && i%commitmentWriteChunk == 0 {
 			ready <- i
 		}
@@ -373,6 +376,9 @@ func (sd *TemporalMemBatch) putHistory(domain kv.Domain, k, v []byte, txNum uint
 // It keeps val, so callers pass bytes the batch owns: a value may alias a .kv mmap
 // (the foreground exec tx's file generation) that a background merge can munmap
 // while a concurrent commitment worker reads sd.mem.
+// CommitmentBranchWritten, when set, is called with every commitment branch key put into the batch.
+var CommitmentBranchWritten func(key string)
+
 func (sd *TemporalMemBatch) putLatest(domain kv.Domain, key string, val []byte, txNum uint64) (sameTxNumUpdate bool) {
 	valWithStep := dataWithTxNum{data: val, txNum: txNum}
 	sameTxNumUpdate, putKeySize, putValueSize := sd.putLatestLocked(domain, key, valWithStep)
@@ -382,6 +388,9 @@ func (sd *TemporalMemBatch) putLatest(domain kv.Domain, key string, val []byte, 
 
 func (sd *TemporalMemBatch) putLatestLocked(domain kv.Domain, key string, valWithStep dataWithTxNum) (sameTxNumUpdate bool, putKeySize, putValueSize int) {
 	val := valWithStep.data
+	if domain == kv.CommitmentDomain && CommitmentBranchWritten != nil {
+		CommitmentBranchWritten(key)
+	}
 	i := shardIndex(domain, key)
 	sh := &sd.latest[domain][i]
 	sh.Lock()

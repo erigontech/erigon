@@ -323,6 +323,7 @@ func (cc *commitmentCalculator) Stop() {
 	if p := cc.branchPrefetch; p != nil {
 		p.close()
 		cc.logger.Log(execLogLvl(cc.isForkValidation, log.LvlDebug), "["+cc.logPrefix+"] commitment branch prefetch", "bytes", p.bytes.Load(), "dropped", p.dropped.Load())
+		cc.logger.Info("BRCACHE", "hits", crossBlockBranches.hits.Swap(0), "misses", crossBlockBranches.misses.Swap(0))
 		if commitmentdb.ParentReadsWanted() {
 			if r := cc.parentRecords(); r != nil {
 				commitmentdb.PublishParentRecords(r)
@@ -1148,6 +1149,22 @@ func (r *asOfStateReader) Read(d kv.Domain, plainKey []byte, stepSize uint64) (e
 	if d == kv.CommitmentDomain {
 		if enc, step, ok := r.prefetchedBranch(plainKey); ok {
 			return enc, step, nil
+		}
+		if branchCacheOn {
+			if _, maxStep, inMem := r.sd.GetLatestFromMemory(kv.CommitmentDomain, plainKey); !inMem && maxStep == kv.NoStepBound {
+				if enc, step, ok := crossBlockBranches.get(plainKey); ok {
+					return enc, step, nil
+				}
+				if r.workerCtx != nil {
+					enc, step, err = r.sd.GetLatestContext(r.workerCtx, d, r.roTx, plainKey)
+				} else {
+					enc, step, err = r.sd.GetLatest(d, r.roTx, plainKey)
+				}
+				if err == nil {
+					crossBlockBranches.put(plainKey, enc, step)
+				}
+				return enc, step, err
+			}
 		}
 		// Branches: use GetLatest — written only by this calculator, sequential.
 		if r.workerCtx != nil {
