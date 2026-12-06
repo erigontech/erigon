@@ -42,6 +42,10 @@ func getBeaconStateFilename(blockRoot common.Hash) string {
 	return fmt.Sprintf("%x.snappy_ssz", blockRoot)
 }
 
+func getBeaconStateTempFilename(blockRoot common.Hash) string {
+	return getBeaconStateFilename(blockRoot) + ".tmp"
+}
+
 // getEnvelopeFilename returns the filename for execution payload envelopes.
 // [New in Gloas:EIP7732]
 func getEnvelopeFilename(blockRoot common.Hash) string {
@@ -92,40 +96,21 @@ func (f *forkGraphDisk) decodeBeaconStateFile(blockRoot common.Hash) (bs *state.
 
 	sr := snappypool.Reader(file)
 	defer snappypool.PutReader(sr)
-	// Read the version
-	v := []byte{0}
-	if _, err := sr.Read(v); err != nil {
+	var version [1]byte
+	if _, err := io.ReadFull(sr, version[:]); err != nil {
 		return nil, nil, fmt.Errorf("failed to read hard fork version: %w, root: %x", err, blockRoot)
 	}
-	// Read the length
-	lengthBytes := make([]byte, 8)
-	var n int
-	n, err = io.ReadFull(sr, lengthBytes)
-	if err != nil {
+	var lengthBytes [8]byte
+	if _, err := io.ReadFull(sr, lengthBytes[:]); err != nil {
 		return nil, nil, fmt.Errorf("failed to read length: %w, root: %x", err, blockRoot)
 	}
-	if n != 8 {
-		return nil, nil, fmt.Errorf("failed to read length: %d, want 8, root: %x", n, blockRoot)
-	}
-
-	length := binary.BigEndian.Uint64(lengthBytes)
+	length := binary.BigEndian.Uint64(lengthBytes[:])
 	if length > maxSSZObjectSize {
 		return nil, nil, fmt.Errorf("corrupt beacon state file: length %d exceeds max %d, root: %x", length, maxSSZObjectSize, blockRoot)
 	}
-	if length > uint64(cap(f.sszBuffer)) {
-		f.sszBuffer = make([]byte, length)
-	} else {
-		f.sszBuffer = f.sszBuffer[:length]
-	}
-	n, err = io.ReadFull(sr, f.sszBuffer)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to read snappy buffer: %w, root: %x", err, blockRoot)
-	}
-	f.sszBuffer = f.sszBuffer[:n]
 	bs = state.New(f.beaconCfg)
-
-	if err = bs.BeaconState.DecodeSSZ(f.sszBuffer, int(v[0])); err != nil {
-		return nil, nil, fmt.Errorf("failed to decode beacon state: %w, root: %x, len: %d, decLen: %d, bs: %+v", err, blockRoot, n, len(f.sszBuffer), bs)
+	if err = bs.BeaconState.DecodeCanonicalSSZFrom(sr, int(length), int(version[0])); err != nil {
+		return nil, nil, fmt.Errorf("failed to decode beacon state: %w, root: %x, len: %d", err, blockRoot, length)
 	}
 
 	// Try to read the persisted previousStateRoot (appended after SSZ data).
@@ -134,14 +119,24 @@ func (f *forkGraphDisk) decodeBeaconStateFile(blockRoot common.Hash) (bs *state.
 	// the block's state_root. Older state files won't have this field;
 	// in that case we leave previousStateRoot as zero (HashSSZ fallback).
 	var root common.Hash
-	if _, readErr := io.ReadFull(sr, root[:]); readErr == nil {
-		prevRoot = &root
+	switch _, err = io.ReadFull(sr, root[:]); {
+	case errors.Is(err, io.EOF):
+		return bs, nil, nil
+	case err != nil:
+		return nil, nil, fmt.Errorf("failed to read previous state root: %w, root: %x", err, blockRoot)
 	}
-
-	return
+	var extra [1]byte
+	switch _, err = io.ReadFull(sr, extra[:]); {
+	case err == nil:
+		return nil, nil, fmt.Errorf("corrupt beacon state file: bytes after the previous state root, root: %x", blockRoot)
+	case !errors.Is(err, io.EOF):
+		return nil, nil, fmt.Errorf("failed to read past the previous state root: %w, root: %x", err, blockRoot)
+	}
+	return bs, &root, nil
 }
 
-// dumpBeaconStateOnDisk dumps a beacon state on disk in ssz snappy format
+// DumpBeaconStateOnDisk streams a beacon state to disk in ssz snappy format.
+// The file is written under a temporary name and renamed, so a failed dump keeps the previous file.
 func (f *forkGraphDisk) DumpBeaconStateOnDisk(blockRoot common.Hash, bs *state.CachingBeaconState, forced bool) (err error) {
 	if !forced && bs.Slot()%dumpSlotFrequency != 0 {
 		return
@@ -153,44 +148,66 @@ func (f *forkGraphDisk) DumpBeaconStateOnDisk(blockRoot common.Hash, bs *state.C
 		return nil
 	}
 	f.lastDumpedRoot, f.lastDumpedSlot = common.Hash{}, 0
-	done := false
-	// Truncate and then grow the buffer to the size of the state.
-	f.sszBuffer, err = bs.EncodeSSZ(f.sszBuffer[:0])
-	if err != nil {
-		return
+	if f.isPrunedRoot(blockRoot, bs) {
+		return nil
 	}
-	version := bs.Version()
 
-	dumpedFile, err := f.fs.OpenFile(getBeaconStateFilename(blockRoot), os.O_TRUNC|os.O_CREATE|os.O_RDWR, 0o755)
+	filename := getBeaconStateFilename(blockRoot)
+	tempFilename := getBeaconStateTempFilename(blockRoot)
+	dumpedFile, err := f.fs.OpenFile(tempFilename, os.O_TRUNC|os.O_CREATE|os.O_RDWR, 0o755)
 	if err != nil {
 		return err
 	}
+	closed, renamed := false, false
 	defer func() {
-		err = errors.Join(err, dumpedFile.Close())
-		if done && err == nil {
-			f.lastDumpedRoot = blockRoot
-			f.lastDumpedSlot = slot
+		if !closed {
+			err = errors.Join(err, dumpedFile.Close())
+		}
+		if !renamed {
+			_ = f.fs.Remove(tempFilename)
 		}
 	}()
 
-	sw := snappypool.Writer(dumpedFile)
+	if err := f.writeBeaconState(dumpedFile, blockRoot, bs); err != nil {
+		return err
+	}
+	closed = true
+	if err := dumpedFile.Close(); err != nil {
+		return err
+	}
+	if err := f.fs.Rename(tempFilename, filename); err != nil {
+		return err
+	}
+	renamed = true
+	// Prune raises the boundary before it removes state files, so either that Prune or this check removes the file.
+	if f.isPrunedRoot(blockRoot, bs) {
+		if err := f.fs.Remove(filename); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Debug("failed to remove pruned beacon state file", "root", blockRoot, "err", err)
+		}
+		return nil
+	}
+	f.lastDumpedRoot, f.lastDumpedSlot = blockRoot, slot
+	return nil
+}
+
+func (f *forkGraphDisk) isPrunedRoot(blockRoot common.Hash, bs *state.CachingBeaconState) bool {
+	return blockRoot != f.anchorRoot && isBelowPrunedBoundary(bs.LatestBlockHeader().Slot, f.lowestAvailableBlock.Load())
+}
+
+func (f *forkGraphDisk) writeBeaconState(file io.Writer, blockRoot common.Hash, bs *state.CachingBeaconState) error {
+	sw := snappypool.Writer(file)
 	defer snappypool.PutWriter(sw)
 
-	// First write the hard fork version
-	if _, err := sw.Write([]byte{byte(version)}); err != nil {
-		log.Error("failed to write hard fork version", "err", err)
+	length := bs.EncodingSizeSSZ()
+	var header [9]byte
+	header[0] = byte(bs.Version())
+	binary.BigEndian.PutUint64(header[1:], uint64(length))
+	if _, err := sw.Write(header[:]); err != nil {
+		log.Error("failed to write state header", "err", err)
 		return err
 	}
-	// Second write the length
-	length := make([]byte, 8)
-	binary.BigEndian.PutUint64(length, uint64(len(f.sszBuffer)))
-	if _, err := sw.Write(length); err != nil {
-		log.Error("failed to write length", "err", err)
-		return err
-	}
-	// Lastly dump the state
-	if _, err := sw.Write(f.sszBuffer); err != nil {
-		log.Error("failed to write ssz buffer", "err", err)
+	if err := bs.EncodeSSZTo(sw); err != nil {
+		log.Error("failed to write ssz state", "err", err)
 		return err
 	}
 	// A skipped-slot state root differs from the latest block header's state root.
@@ -207,13 +224,11 @@ func (f *forkGraphDisk) DumpBeaconStateOnDisk(blockRoot common.Hash, bs *state.C
 		log.Error("failed to write previousStateRoot", "err", err)
 		return err
 	}
-	if err = sw.Flush(); err != nil {
+	if err := sw.Flush(); err != nil {
 		log.Error("failed to flush snappy writer", "err", err)
 		return err
 	}
-
-	done = true
-	return
+	return nil
 }
 
 // HasEnvelope reports cached envelope availability for a retained root.

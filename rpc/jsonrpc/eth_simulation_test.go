@@ -220,6 +220,30 @@ func TestSimulateSanitizeBlockOrder(t *testing.T) {
 			blocks:        []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Number: newBig(11), Time: newUint64(60)}}, {BlockOverrides: &ethapi.BlockOverrides{Number: newBig(13), Time: newUint64(72)}}},
 			err:           "block timestamps must be in order: 72 <= 72",
 		},
+		{
+			baseNumber:    10,
+			baseTimestamp: 50,
+			blocks:        []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(math.MaxUint64)}}, {}},
+			err:           "block timestamp overflows after 18446744073709551615",
+		},
+		{
+			baseNumber:    10,
+			baseTimestamp: 50,
+			blocks:        []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(math.MaxUint64)}}, {BlockOverrides: &ethapi.BlockOverrides{Number: newBig(13), Time: newUint64(270)}}},
+			err:           "block timestamp overflows after 18446744073709551615",
+		},
+		{
+			baseNumber:    10,
+			baseTimestamp: 50,
+			blocks:        []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(math.MaxUint64 - 12)}}, {}},
+			expected:      []result{{number: 11, timestamp: math.MaxUint64 - 12}, {number: 12, timestamp: math.MaxUint64}},
+		},
+		{
+			baseNumber:    10,
+			baseTimestamp: 50,
+			blocks:        []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(math.MaxUint64 - 11)}}, {}},
+			err:           "block timestamp overflows after 18446744073709551604",
+		},
 	} {
 		sim := &simulator{base: &types.Header{Number: *uint256.NewInt(tc.baseNumber), Time: tc.baseTimestamp}}
 		res, err := sim.sanitizeSimulatedBlocks(tc.blocks)
@@ -254,6 +278,16 @@ func TestSimulateSanitizeBlockOrder(t *testing.T) {
 				t.Errorf("testcase %d: block number mismatch. Want %d, have %d", i, tc.expected[bi].number, have)
 			}
 		}
+	}
+}
+
+func TestSimulateSanitizeBlockNumberAbove64Bits(t *testing.T) {
+	n := new(uint256.Int).Lsh(uint256.NewInt(1), 64)
+	n.AddUint64(n, 11)
+	sim := &simulator{base: &types.Header{Number: *uint256.NewInt(10), Time: 50}}
+	_, err := sim.sanitizeSimulatedBlocks([]SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Number: (*hexutil.U256)(n)}}})
+	if err == nil {
+		t.Fatal("block number 2^64+11 accepted")
 	}
 }
 
