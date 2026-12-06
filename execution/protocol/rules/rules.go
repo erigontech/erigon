@@ -223,9 +223,7 @@ func DefaultBlockPostValidation(header *types.Header,
 	bloomFromReceipts := checkReceipts && checkBloom && !alwaysSkipReceiptCheck
 	if checkReceipts && !alwaysSkipReceiptCheck {
 		for _, r := range receipts {
-			if r.Bloom.IsEmpty() && len(r.Logs) > 0 {
-				r.Bloom = types.CreateBloom(types.Receipts{r})
-			}
+			r.Bloom = types.CreateBloom(types.Receipts{r})
 			if bloomFromReceipts {
 				bloom.Or(&r.Bloom)
 			}
