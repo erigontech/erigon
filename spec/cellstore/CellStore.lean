@@ -699,9 +699,10 @@ end Validation
   (GetBalance — the sole EVM read point) OBSERVES the absolute and FLIPS the mode to absolute, so any
   write after a read (before the next absolute barrier) is NOT relative-valid — it must be absolute,
   because the EVM may have branched on the value it read. `setAbs` (SetBalance / create-reset /
-  burning destruct) is an absolute barrier that resets the window (credits on the new base are
-  relative again). This is the code invariant "a delta is safe iff there is no read", stated as the
-  `Disciplined` predicate: every credit is issued in relative mode.
+  burning destruct) likewise latches the account absolute. The latch is MONOTONE: once absolute, an
+  account never returns to relative within the tx — no op re-enables relative credits
+  (`absolute_is_terminal`). This is the code invariant "a delta is safe iff there is no read", stated
+  as the `Disciplined` predicate: every credit is issued in relative mode.
 
   The payoff theorems: credits in a read-free window commute (so concurrent/reordered credits never
   change an observation — no false conflict), and a credit reordered ACROSS a read changes what the
@@ -717,15 +718,20 @@ inductive Op where
   | setAbs : Bal → Op   -- SetBalance / create-reset / burning destruct: absolute barrier
 deriving Repr
 
-/-- The mode after one op: a credit keeps it, a read flips to absolute, an absolute barrier
-    resets to relative (credits on the new base are deltas again). -/
+/-- The mode after one op: a credit keeps it; a read and an absolute barrier both latch absolute.
+    There is no edge back to relative — the latch is one-way (`absolute_is_terminal`). -/
 def stepMode (m : Bool) : Op → Bool
   | .credit _ => m
   | .read     => false
-  | .setAbs _ => true
+  | .setAbs _ => false
 
-/-- **Where relative is valid.** Every credit is issued in relative mode — no read has observed the
-    balance since the last absolute barrier. Starting mode is relative (`true`). -/
+/-- **The latch is one-way: absolute is terminal.** Once an account is absolute (`m = false`), no op
+    returns it to relative — the formal statement of "we never go absolute → relative" within a tx. -/
+theorem absolute_is_terminal (op : Op) : stepMode false op = false := by
+  cases op <;> rfl
+
+/-- **Where relative is valid.** Every credit is issued in relative mode — the account has not yet
+    been read or hit an absolute barrier. Starting mode is relative (`true`). -/
 def Disciplined : Bool → List Op → Prop
   | _, [] => True
   | m, .credit _ :: rest => m = true ∧ Disciplined m rest
