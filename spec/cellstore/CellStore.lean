@@ -691,4 +691,78 @@ theorem value_free_iff_factors {Dep Res Val Verdict : Type} [Inhabited Val]
 
 end Validation
 
+/-
+  WHERE A RELATIVE WRITE IS VALID — the formally specified precondition.
+
+  A relative (delta) balance write is sound only in a read-free window. A balance op sequence runs
+  in a MODE: it starts relative; a `credit` in relative mode records a commutative delta; a `read`
+  (GetBalance — the sole EVM read point) OBSERVES the absolute and FLIPS the mode to absolute, so any
+  write after a read (before the next absolute barrier) is NOT relative-valid — it must be absolute,
+  because the EVM may have branched on the value it read. `setAbs` (SetBalance / create-reset /
+  burning destruct) is an absolute barrier that resets the window (credits on the new base are
+  relative again). This is the code invariant "a delta is safe iff there is no read", stated as the
+  `Disciplined` predicate: every credit is issued in relative mode.
+
+  The payoff theorems: credits in a read-free window commute (so concurrent/reordered credits never
+  change an observation — no false conflict), and a credit reordered ACROSS a read changes what the
+  read observes — which is exactly why relative is invalid after a read (the flip is mandatory).
+-/
+namespace RelativeMode
+
+abbrev Bal := Int
+
+inductive Op where
+  | credit : Bal → Op   -- AddBalance/SubBalance by a constant: a relative delta
+  | read   : Op         -- GetBalance: observes the absolute, flips mode to absolute
+  | setAbs : Bal → Op   -- SetBalance / create-reset / burning destruct: absolute barrier
+deriving Repr
+
+/-- The mode after one op: a credit keeps it, a read flips to absolute, an absolute barrier
+    resets to relative (credits on the new base are deltas again). -/
+def stepMode (m : Bool) : Op → Bool
+  | .credit _ => m
+  | .read     => false
+  | .setAbs _ => true
+
+/-- **Where relative is valid.** Every credit is issued in relative mode — no read has observed the
+    balance since the last absolute barrier. Starting mode is relative (`true`). -/
+def Disciplined : Bool → List Op → Prop
+  | _, [] => True
+  | m, .credit _ :: rest => m = true ∧ Disciplined m rest
+  | m, op :: rest => Disciplined (stepMode m op) rest
+
+/-- The absolute balance after the sequence: credits add, a read is a no-op on the value, an
+    absolute barrier sets it. -/
+def resolve (base : Bal) : List Op → Bal
+  | [] => base
+  | .credit d :: rest => resolve (base + d) rest
+  | .read :: rest => resolve base rest
+  | .setAbs v :: rest => resolve v rest
+
+/-- The values observed at each read, in order. -/
+def observations (base : Bal) : List Op → List Bal
+  | [] => []
+  | .credit d :: rest => observations (base + d) rest
+  | .read :: rest => base :: observations base rest
+  | .setAbs v :: rest => observations v rest
+
+/-- Two adjacent credits (a read-free window) commute: neither the final balance nor any later
+    observation changes when they are reordered. This is the no-false-conflict property that makes
+    relative writes safe — concurrent credits in a read-free window are order-insensitive. -/
+theorem credit_swap_resolve (base d1 d2 : Bal) (rest : List Op) :
+    resolve base (.credit d1 :: .credit d2 :: rest) = resolve base (.credit d2 :: .credit d1 :: rest) := by
+  simp only [resolve]; rw [Int.add_assoc, Int.add_assoc, Int.add_comm d1 d2]
+
+theorem credit_swap_observations (base d1 d2 : Bal) (rest : List Op) :
+    observations base (.credit d1 :: .credit d2 :: rest) = observations base (.credit d2 :: .credit d1 :: rest) := by
+  simp only [observations]; rw [Int.add_assoc, Int.add_assoc, Int.add_comm d1 d2]
+
+/-- **Why the flip is mandatory.** A credit reordered ACROSS a read changes what the read observes:
+    before the read it is seen (`5`), after the read it is not (`0`). So a credit after a read cannot
+    be treated as a freely-reorderable relative delta — the read must flip the mode to absolute.
+    This is the formal statement of "the EVM balance read can't be relative." -/
+example : observations 0 [.read, .credit 5] ≠ observations 0 [.credit 5, .read] := by decide
+
+end RelativeMode
+
 end CellStore
