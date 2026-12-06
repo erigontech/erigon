@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"testing"
 
@@ -172,6 +173,69 @@ func TestDecodeStateNode(t *testing.T) {
 			require.ErrorContains(t, err, tc.err)
 		})
 	}
+}
+
+// TestDecodeStateNodeRoundTrip: every node of random account and storage
+// tries decodes at its path, and no node with one bit flipped panics.
+func TestDecodeStateNodeRoundTrip(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 1))
+	random := func(n int) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = byte(rng.Uint32())
+		}
+		return b
+	}
+	source := New(common.Hash{})
+	nonces, values := map[string]uint64{}, map[string][]byte{}
+	for range 32 {
+		k := crypto.Keccak256(random(8))
+		nonces[string(k)] = rng.Uint64() >> rng.IntN(64)
+		source.UpdateAccount(k, testAccount(nonces[string(k)], *uint256.NewInt(rng.Uint64())))
+		for range rng.IntN(32) {
+			slot := concat(k, crypto.Keccak256(random(8))...)
+			v := random(1 + rng.IntN(32))
+			v[0] |= 1
+			source.Update(slot, v)
+			values[string(slot)] = v
+		}
+	}
+	root := source.Hash()
+	nodes, err := source.RLPEncode()
+	require.NoError(t, err)
+	byHash := map[common.Hash][]byte{}
+	for _, n := range nodes {
+		byHash[crypto.Keccak256Hash(n)] = n
+	}
+	decoded := map[common.Hash]bool{}
+	resolve := func(path []byte, h common.Hash, storage bool) (Node, error) {
+		enc, ok := byHash[h]
+		require.True(t, ok)
+		if !decoded[h] {
+			decoded[h] = true
+			for i := range enc {
+				flipped := slices.Clone(enc)
+				flipped[i] ^= 1 << rng.IntN(8)
+				_, _, _ = DecodeStateNode(flipped, len(path), storage)
+			}
+		}
+		n, _, err := DecodeStateNode(enc, len(path), storage)
+		return n, err
+	}
+	tr := NewInMemoryTrie(NewHashNode(root[:]))
+	for k := range nonces {
+		require.NoError(t, tr.Resolve(nibblizeKey([]byte(k), false), resolve))
+		acc, ok := tr.GetAccount([]byte(k))
+		require.True(t, ok)
+		require.Equal(t, nonces[k], acc.Nonce)
+	}
+	for k, v := range values {
+		require.NoError(t, tr.Resolve(nibblizeKey([]byte(k), false), resolve))
+		got, ok := tr.Get([]byte(k))
+		require.True(t, ok)
+		require.Equal(t, v, got)
+	}
+	require.Len(t, decoded, len(byHash))
 }
 
 // TestResolve: a trie known by its root's hash decodes, path by path, the
