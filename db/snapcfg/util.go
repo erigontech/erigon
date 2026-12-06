@@ -984,7 +984,7 @@ const (
 	TrustPostureStrict TrustPosture = "strict"
 )
 
-// ParseTrustPosture reads --snapshot.trust-posture; empty is auto.
+// ParseTrustPosture reads --snapshot.trust; empty is auto.
 func ParseTrustPosture(s string) (TrustPosture, error) {
 	switch p := TrustPosture(strings.ToLower(strings.TrimSpace(s))); p {
 	case "", TrustPostureAuto:

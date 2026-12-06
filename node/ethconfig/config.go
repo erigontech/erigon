@@ -241,7 +241,7 @@ type BlocksFreezing struct {
 	// development identity, whose signing key is published.
 	TrustRoots string
 
-	// TrustPosture is --snapshot.trust-posture: auto runs a shipped chain
+	// TrustPosture is --snapshot.trust: auto runs a shipped chain
 	// with no root yet in transition, strict demands a root everywhere.
 	TrustPosture snapcfg.TrustPosture
 

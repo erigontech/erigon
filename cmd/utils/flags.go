@@ -426,8 +426,8 @@ var (
 		Value: "",
 	}
 
-	SnapshotTrustPosture = cli.StringFlag{
-		Name:  "snapshot.trust-posture",
+	SnapshotTrust = cli.StringFlag{
+		Name:  "snapshot.trust",
 		Usage: "\"auto\" runs a chain whose release ships a preverified set but no trust root in transition: the preverified set is canonical without votes, any peer may supply canonical files, and only publishers proven against --snapshot.trust-roots vote. \"strict\" demands a trust root everywhere. --snapshot.swarm-auth implies strict.",
 		Value: string(snapcfg.TrustPostureAuto),
 	}
@@ -909,7 +909,7 @@ var (
 	}
 	TorrentPublicTrackers = cli.StringFlag{
 		Name:  "torrent.trackers.public",
-		Usage: "Whether to announce to the built-in public trackers, which hold no grant and learn every info-hash this node holds: \"trust\", \"off\", or \"auto\", which trusts them only in the transition trust posture (see --snapshot.trust-posture). The trackers this swarm's own granted peers serve are used either way.",
+		Usage: "Whether to announce to the built-in public trackers, which hold no grant and learn every info-hash this node holds: \"trust\", \"off\", or \"auto\", which trusts them only in the transition trust posture (see --snapshot.trust). The trackers this swarm's own granted peers serve are used either way.",
 		Value: "auto",
 	}
 	NoDownloaderFlag = cli.BoolFlag{
@@ -2359,7 +2359,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	cfg.Snapshot.TrustRoots = ctx.String(SnapshotTrustRoots.Name)
 	cfg.Snapshot.SignatureSuites = ctx.String(SnapshotSignatureSuitesFlag.Name)
 	cfg.Snapshot.SwarmAuth = swarmAuthFor(boolFlagOpt(ctx, &SnapshotSwarmAuthFlag), isFork)
-	posture, err := trustPostureFor(ctx.String(SnapshotTrustPosture.Name), cfg.Snapshot.SwarmAuth)
+	posture, err := trustPostureFor(ctx.String(SnapshotTrust.Name), cfg.Snapshot.SwarmAuth)
 	if err != nil {
 		Fatalf("%v", err)
 	}
@@ -2757,7 +2757,7 @@ func MustGetStringFlagDownloaderRateLimit(value string) (_ g.Option[rate.Limit])
 // Converts flag value to an Option for packages that abstract over flag handling.
 // swarmAuthFor closes a fork's swarm unless the operator opens it: a fork's
 // own data concerns only its members.
-// trustPostureFor reads --snapshot.trust-posture. A closed swarm admits no
+// trustPostureFor reads --snapshot.trust. A closed swarm admits no
 // unproven peer, so swarm auth is strict whatever the flag says.
 func trustPostureFor(flag string, swarmAuth bool) (snapcfg.TrustPosture, error) {
 	posture, err := snapcfg.ParseTrustPosture(flag)
