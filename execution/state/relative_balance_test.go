@@ -27,7 +27,7 @@ import (
 )
 
 // R9: the balance absolute/relative kind flag lives on the writeset balance write
-// (WriteHeader.relative), consumed at apply (fold -> absolute version-map value) and at BAL
+// (WriteHeader.relative), consumed at apply (resolve -> absolute version-map value) and at BAL
 // build. The version-map cell is always absolute. Default (zero value) is absolute, so
 // existing behaviour is unchanged.
 
@@ -67,22 +67,22 @@ func TestBalanceWrite_RelativeSign(t *testing.T) {
 	require.False(t, debit.relIncrease)
 }
 
-// foldRelativeBalance is the production fold: floor ± delta -> absolute cell value.
-func TestFoldRelativeBalance_CreditAndDebit(t *testing.T) {
+// resolveRelativeBalance is the production resolver: floor ± delta -> absolute cell value.
+func TestResolveRelativeBalance_CreditAndDebit(t *testing.T) {
 	t.Parallel()
 	floor := *uint256.NewInt(100)
-	require.Equal(t, *uint256.NewInt(105), foldRelativeBalance(floor, *uint256.NewInt(5), true))
-	require.Equal(t, *uint256.NewInt(97), foldRelativeBalance(floor, *uint256.NewInt(3), false))
+	require.Equal(t, *uint256.NewInt(105), resolveRelativeBalance(floor, *uint256.NewInt(5), true))
+	require.Equal(t, *uint256.NewInt(97), resolveRelativeBalance(floor, *uint256.NewInt(3), false))
 }
 
-// Mirrors Lean rel_commute / relative_read_sound: applying relative deltas in either order folds
+// Mirrors Lean rel_commute / relative_read_sound: applying relative deltas in either order resolves
 // to the same absolute value, so concurrent credits to one account do not conflict.
-func TestFoldRelativeBalance_DeltasCommute(t *testing.T) {
+func TestResolveRelativeBalance_DeltasCommute(t *testing.T) {
 	t.Parallel()
 	base := *uint256.NewInt(100)
 	// (+5, +3, -10) in two orders.
-	a := foldRelativeBalance(foldRelativeBalance(foldRelativeBalance(base, *uint256.NewInt(5), true), *uint256.NewInt(3), true), *uint256.NewInt(10), false)
-	b := foldRelativeBalance(foldRelativeBalance(foldRelativeBalance(base, *uint256.NewInt(10), false), *uint256.NewInt(5), true), *uint256.NewInt(3), true)
-	require.Equal(t, a, b, "folding relative deltas is order-independent")
+	a := resolveRelativeBalance(resolveRelativeBalance(resolveRelativeBalance(base, *uint256.NewInt(5), true), *uint256.NewInt(3), true), *uint256.NewInt(10), false)
+	b := resolveRelativeBalance(resolveRelativeBalance(resolveRelativeBalance(base, *uint256.NewInt(10), false), *uint256.NewInt(5), true), *uint256.NewInt(3), true)
+	require.Equal(t, a, b, "resolving relative deltas is order-independent")
 	require.Equal(t, *uint256.NewInt(98), a)
 }

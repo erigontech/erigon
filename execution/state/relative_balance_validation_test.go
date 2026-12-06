@@ -24,15 +24,15 @@ import (
 )
 
 // R9 validation-soundness contract, mirroring spec/cellstore/CellStore.lean (namespace
-// Relative): the balance apply-fold the next pass implements must satisfy these properties.
+// Relative): the balance apply-resolve the next pass implements must satisfy these properties.
 // They are the Go image of the Lean theorems relative_read_sound (reorder-invariance /
 // no false conflict), absolute_is_barrier, and foldl_step_allRelative (baseline + sum).
 //
-// The fold is modelled here as the apply primitive will compute it: a relative write adds a
+// The resolution is modelled here as the apply primitive will compute it: a relative write adds a
 // signed delta (magnitude + increase sign, the shape StripBalanceWrite already returns); an
 // absolute write sets the value and cuts off everything beneath it. Balance resolves from
 // (baseline, cells) alone — never an in-block materialized record. When the apply path gains
-// the real fold, these assertions retarget onto it unchanged.
+// the real resolver, these assertions retarget onto it unchanged.
 
 type balKind int
 
@@ -50,9 +50,9 @@ type balCell struct {
 	kind     balKind
 }
 
-// foldBalance is the Go image of Lean Relative.resolveBalance: fold the cells ≤ t over the
-// baseline in tx order — an absolute cell sets (barrier), a relative cell adds its signed delta.
-func foldBalance(baseline uint256.Int, cells []balCell, t int) uint256.Int {
+// resolveBalanceCells is the Go image of Lean Relative.resolveBalance: resolve the cells ≤ t over
+// the baseline in tx order — an absolute cell sets (barrier), a relative cell adds its signed delta.
+func resolveBalanceCells(baseline uint256.Int, cells []balCell, t int) uint256.Int {
 	acc := baseline
 	for _, c := range cells {
 		if c.txi > t {
@@ -90,9 +90,9 @@ func TestR9_RelativeDeltasCommute(t *testing.T) {
 	order2 := []balCell{rel(3, 10, false), rel(1, 5, true), rel(2, 3, true)}
 	order3 := []balCell{rel(2, 3, true), rel(3, 10, false), rel(1, 5, true)}
 
-	got1 := foldBalance(base, order1, 9)
-	got2 := foldBalance(base, order2, 9)
-	got3 := foldBalance(base, order3, 9)
+	got1 := resolveBalanceCells(base, order1, 9)
+	got2 := resolveBalanceCells(base, order2, 9)
+	got3 := resolveBalanceCells(base, order3, 9)
 
 	require.Equal(t, got1, got2, "reordering relative deltas must not change the resolved balance")
 	require.Equal(t, got1, got3, "reordering relative deltas must not change the resolved balance")
@@ -105,7 +105,7 @@ func TestR9_BaselinePlusSum(t *testing.T) {
 	t.Parallel()
 	base := *uint256.NewInt(7)
 	cells := []balCell{rel(1, 2, true), rel(2, 3, true), rel(3, 4, true)}
-	require.Equal(t, *uint256.NewInt(16), foldBalance(base, cells, 3), "7 + 2 + 3 + 4 = 16")
+	require.Equal(t, *uint256.NewInt(16), resolveBalanceCells(base, cells, 3), "7 + 2 + 3 + 4 = 16")
 }
 
 // TestR9_AbsoluteIsBarrier mirrors Lean absolute_is_barrier / withAbsoluteBarrier: an absolute
@@ -117,12 +117,12 @@ func TestR9_AbsoluteIsBarrier(t *testing.T) {
 	base := *uint256.NewInt(0)
 	// rel +100 at tx1, absolute =7 at tx2 (barrier), rel +5 at tx3 -> 7 + 5 = 12.
 	cells := []balCell{rel(1, 100, true), abs(2, 7), rel(3, 5, true)}
-	require.Equal(t, *uint256.NewInt(12), foldBalance(base, cells, 3),
+	require.Equal(t, *uint256.NewInt(12), resolveBalanceCells(base, cells, 3),
 		"an absolute barrier discards the earlier +100; only 7 + 5 counts")
 
 	// Inserting a relative delta BELOW the barrier does not change the post-barrier result.
 	withInsert := []balCell{rel(0, 999, true), rel(1, 100, true), abs(2, 7), rel(3, 5, true)}
-	require.Equal(t, *uint256.NewInt(12), foldBalance(base, withInsert, 3),
+	require.Equal(t, *uint256.NewInt(12), resolveBalanceCells(base, withInsert, 3),
 		"a relative delta below an absolute barrier is cut off by the barrier")
 }
 
@@ -132,5 +132,5 @@ func TestR9_AbsoluteIsBarrier(t *testing.T) {
 func TestR9_CoinbaseHotspot(t *testing.T) {
 	t.Parallel()
 	hotspot := []balCell{rel(1, 2, true), rel(2, 3, true), rel(3, 4, true)}
-	require.Equal(t, *uint256.NewInt(9), foldBalance(*uint256.NewInt(0), hotspot, 3), "0 + 2 + 3 + 4 = 9")
+	require.Equal(t, *uint256.NewInt(9), resolveBalanceCells(*uint256.NewInt(0), hotspot, 3), "0 + 2 + 3 + 4 = 9")
 }
