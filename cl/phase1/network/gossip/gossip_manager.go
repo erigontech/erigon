@@ -34,7 +34,6 @@ import (
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 
-	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/monitor"
@@ -315,8 +314,7 @@ func (g *GossipManager) newPubsubValidator(service serviceintf.Service[any], con
 			subnetId = &subnetIdVal
 		}
 		err = service.ProcessMessage(serviceintf.WithGossipPeer(ctx, pid), subnetId, msgObj)
-		if errors.Is(err, synced_data.ErrNotSynced) || (err != nil && strings.Contains(err.Error(), "ignore")) {
-			// services.ErrIgnore is a big package. To avoid circular dependency, we use a simple string check.
+		if serviceintf.IsIgnore(err) {
 			log.Trace("[GossipManager] ignore message", "topic", name, "err", err)
 			g.stats.addIgnore(name)
 			return pubsub.ValidationIgnore
