@@ -31,7 +31,7 @@ const (
 
 var (
 	regionAheadMaxBytes uint64 = 64 << 20
-	regionAdvise               = (*seg.Decompressor).MadvWillNeedWords
+	regionRead                 = (*seg.Decompressor).ReadWords
 )
 
 type regionKey struct {
@@ -73,7 +73,7 @@ func (dt *DomainRoTx) regionAhead(i int, k []byte) {
 	if !ok || to-from > regionAheadMaxBytes {
 		return
 	}
-	regionAdvise(dt.files[i].src.decompressor, from, to)
+	regionRead(dt.files[i].src.decompressor, from, to)
 }
 
 func (dt *DomainRoTx) regionWords(i int, prefix []byte) (from, to uint64, ok bool) {

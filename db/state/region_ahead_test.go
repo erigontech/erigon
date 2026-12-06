@@ -59,9 +59,9 @@ func storageDomainTxWithContracts(t *testing.T, contracts byte, slots int) *Doma
 
 func recordRegionAdvise(t *testing.T) *[][2]uint64 {
 	var advised [][2]uint64
-	orig := regionAdvise
-	regionAdvise = func(_ *seg.Decompressor, from, to uint64) { advised = append(advised, [2]uint64{from, to}) }
-	t.Cleanup(func() { regionAdvise = orig })
+	orig := regionRead
+	regionRead = func(_ *seg.Decompressor, from, to uint64) { advised = append(advised, [2]uint64{from, to}) }
+	t.Cleanup(func() { regionRead = orig })
 	return &advised
 }
 

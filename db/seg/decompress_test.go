@@ -18,6 +18,7 @@ package seg
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"math/rand"
@@ -33,6 +34,7 @@ import (
 
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/common/mmap"
 
 	"github.com/stretchr/testify/require"
 
@@ -1467,43 +1469,75 @@ func TestDecompressorRejectsDepthsOutOfTreeOrder(t *testing.T) {
 	})
 }
 
-func TestMadvWillNeedWordsAdvisesPageAlignedWindowsInsideTheMap(t *testing.T) {
+func TestReadWordsSubmitsOnlyColdPagesInsideTheMap(t *testing.T) {
 	d := prepareBinaryDict(t, 1024, 512, false)
 	defer d.Close()
 
-	var advised [][2]uint64
-	orig := madviseWillNeed
-	madviseWillNeed = func(b []byte) error {
-		off := uint64(uintptr(unsafe.Pointer(unsafe.SliceData(b))) - uintptr(unsafe.Pointer(unsafe.SliceData(d._mmapHandle))))
-		advised = append(advised, [2]uint64{off, off + uint64(len(b))})
+	page := uint64(os.Getpagesize())
+	base := uintptr(unsafe.Pointer(unsafe.SliceData(d._mmapHandle)))
+	size := uint64(len(d._mmapHandle))
+	require.Zero(t, uint64(base)%page)
+
+	prevBatch := mmap.BatchPrefetch
+	prevRead, prevResident := readPages, pageResident
+	defer func() { mmap.BatchPrefetch, readPages, pageResident = prevBatch, prevRead, prevResident }()
+	mmap.BatchPrefetch = true
+
+	var submitted []uintptr
+	readPages = func(_ context.Context, pages []uintptr) error {
+		submitted = append(submitted, pages...)
 		return nil
 	}
-	defer func() { madviseWillNeed = orig }()
+	warm := map[uint64]bool{}
+	pageResident = func(m []byte) (bool, error) {
+		off := uint64(uintptr(unsafe.Pointer(unsafe.SliceData(m))) - base)
+		require.Zero(t, off%page)
+		require.LessOrEqual(t, off+uint64(len(m)), size)
+		return warm[off/page], nil
+	}
 
-	page := uint64(os.Getpagesize())
-	base := d.wordsFileOffset
-	words := uint64(len(d._mmapHandle)) - base
-	require.Greater(t, words, uint64(3*willNeedWindow))
-
-	for _, r := range [][2]uint64{{0, words}, {page + 7, 2*willNeedWindow + 9}, {words - 1, words + 1<<20}, {0, 1}} {
-		advised = advised[:0]
-		d.MadvWillNeedWords(r[0], r[1])
-		from, to := base+r[0], min(base+r[1], uint64(len(d._mmapHandle)))
-		require.NotEmpty(t, advised, r)
-		require.Equal(t, from-from%page, advised[0][0], r)
-		require.Equal(t, to, advised[len(advised)-1][1], r)
-		for i, w := range advised {
-			require.LessOrEqual(t, w[1]-w[0], uint64(willNeedWindow), r)
-			require.Zero(t, w[0]%page, r)
-			if i > 0 {
-				require.Equal(t, advised[i-1][1], w[0], r)
+	wo := d.wordsFileOffset
+	words := size - wo
+	pagesOf := func(from, to uint64, skipWarm bool) (out []uintptr) {
+		from, to = wo+from, min(wo+to, size)
+		for off := from - from%page; off < to; off += page {
+			if !skipWarm || !warm[off/page] {
+				out = append(out, base+uintptr(off))
 			}
+		}
+		return out
+	}
+
+	ranges := [][2]uint64{{0, words}, {page + 7, 3*page + 9}, {words - 1, words + 1<<20}, {0, 1}}
+	for _, r := range ranges {
+		submitted = nil
+		d.ReadWords(r[0], r[1])
+		require.Equal(t, pagesOf(r[0], r[1], false), submitted, r)
+	}
+
+	for p := wo / page; p <= size/page; p += 2 {
+		warm[p] = true
+	}
+	for _, r := range ranges {
+		submitted = nil
+		d.ReadWords(r[0], r[1])
+		want := pagesOf(r[0], r[1], true)
+		require.Equal(t, want, submitted, r)
+		for _, p := range submitted {
+			require.False(t, warm[uint64(p-base)/page], r)
+			require.Zero(t, uint64(p)%page, r)
+			require.Less(t, uint64(p-base), size, r)
 		}
 	}
 
 	for _, r := range [][2]uint64{{5, 5}, {9, 3}, {words, words + 10}, {words + 10, words + 20}} {
-		advised = advised[:0]
-		d.MadvWillNeedWords(r[0], r[1])
-		require.Empty(t, advised, r)
+		submitted = nil
+		d.ReadWords(r[0], r[1])
+		require.Empty(t, submitted, r)
 	}
+
+	mmap.BatchPrefetch = false
+	submitted = nil
+	d.ReadWords(0, words)
+	require.Empty(t, submitted)
 }

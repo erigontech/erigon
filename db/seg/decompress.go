@@ -18,6 +18,7 @@ package seg
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -701,22 +702,29 @@ func (d *Decompressor) MadvNormal() MadvDisabler {
 	return d
 }
 
-const willNeedWindow = 128 << 10
+var (
+	readPages    = mmap.ReadPages
+	pageResident = mmap.Resident
+)
 
-var madviseWillNeed = mmap.MadviseWillNeed
-
-func (d *Decompressor) MadvWillNeedWords(from, to uint64) {
-	if d == nil || d._mmapHandle == nil {
+func (d *Decompressor) ReadWords(from, to uint64) {
+	if d == nil || d._mmapHandle == nil || !mmap.BatchPrefetch {
 		return
 	}
 	from, to = d.wordsFileOffset+from, min(d.wordsFileOffset+to, uint64(len(d._mmapHandle)))
 	if from >= to {
 		return
 	}
-	from -= from % uint64(os.Getpagesize())
-	for ; from < to; from += willNeedWindow {
-		_ = madviseWillNeed(d._mmapHandle[from:min(from+willNeedWindow, to)])
+	page := uint64(os.Getpagesize())
+	base := uintptr(unsafe.Pointer(unsafe.SliceData(d._mmapHandle)))
+	var cold []uintptr
+	for off := from - from%page; off < to; off += page {
+		if ok, err := pageResident(d._mmapHandle[off:min(off+page, uint64(len(d._mmapHandle)))]); err != nil || ok {
+			continue
+		}
+		cold = append(cold, base+uintptr(off))
 	}
+	_ = readPages(context.Background(), cold)
 }
 
 func (d *Decompressor) MadvWillNeed() *Decompressor {
