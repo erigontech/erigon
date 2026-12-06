@@ -99,13 +99,14 @@ type clients struct {
 	// byID holds the clients with a certificate, by its hash.
 	byID  map[string]*client
 	swept time.Time
-	// warned limits the warnings of the clients without a certificate, each
-	// a stream of its own, together.
-	warned *rate.Limiter
+	// warned limits the refusal warnings of the clients without a
+	// certificate, each a stream of its own, together; ended the warnings of
+	// their streams ended for malformed requests.
+	warned, ended *rate.Limiter
 }
 
 func newClients(limits Admission, logger log.Logger) *clients {
-	return &clients{limits: limits, logger: logger, byID: map[string]*client{}, warned: perMinute(refusalWarnings)}
+	return &clients{limits: limits, logger: logger, byID: map[string]*client{}, warned: perMinute(refusalWarnings), ended: perMinute(refusalWarnings)}
 }
 
 // identify returns the certificate hash of the peer of ctx, empty without a
@@ -188,7 +189,7 @@ func (a *admitted) malformed(now time.Time) {
 	}
 	if !cl.certified {
 		logf := c.logger.Debug
-		if cl.warned.AllowN(now, 1) {
+		if c.ended.AllowN(now, 1) {
 			logf = c.logger.Warn
 		}
 		logf("[eez] stream ended for malformed requests", "event", "eez.proof_signer.stream_ended", "client", cl.name)

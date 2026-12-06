@@ -319,11 +319,11 @@ func TestEndpointStops(t *testing.T) {
 }
 
 // TestUncertifiedClientsShareWarnings: streams without a certificate, each a
-// client of its own, take their refusal warnings, and those of their ends,
-// from one budget.
+// client of its own, take their refusal warnings from one budget, and those
+// of their ends for malformed requests from another.
 func TestUncertifiedClientsShareWarnings(t *testing.T) {
 	logger := log.New()
-	records := make(chan *log.Record, 1)
+	records := make(chan *log.Record, 2*refusalWarnings)
 	logger.SetHandler(log.ChannelHandler(records))
 	admission := DefaultAdmission
 	admission.Malformed = 1
@@ -331,15 +331,22 @@ func TestUncertifiedClientsShareWarnings(t *testing.T) {
 	now := time.Now()
 	_, a1, err := c.admit(t.Context(), "", "a1", now)
 	require.NoError(t, err)
-	_, a2, err := c.admit(t.Context(), "", "a2", now)
-	require.NoError(t, err)
 	for range refusalWarnings {
 		require.True(t, a1.warn(now))
 	}
-	require.False(t, a2.warn(now))
-	a2.malformed(now)
-	a2.malformed(now)
-	r := <-records
-	require.Equal(t, "[eez] stream ended for malformed requests", r.Msg)
-	require.Equal(t, log.LvlDebug, r.Lvl)
+	for i := range refusalWarnings + 1 {
+		_, a, err := c.admit(t.Context(), "", "a", now)
+		require.NoError(t, err)
+		require.False(t, a.warn(now))
+		a.malformed(now)
+		a.malformed(now)
+		a.leave()
+		r := <-records
+		require.Equal(t, "[eez] stream ended for malformed requests", r.Msg)
+		if i < refusalWarnings {
+			require.Equal(t, log.LvlWarn, r.Lvl, "end %d", i)
+		} else {
+			require.Equal(t, log.LvlDebug, r.Lvl)
+		}
+	}
 }
