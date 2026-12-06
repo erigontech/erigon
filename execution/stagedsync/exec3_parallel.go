@@ -1022,6 +1022,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 		return err
 	}
 
+	var request *execRequest // waits for the queue owner to hand the queue over
 	for {
 		// Bound the blocks pending in pe.blockExecutors: processRequest is
 		// non-blocking, so without this execRequests drains instantly and the map
@@ -1031,17 +1032,17 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 		pe.RLock()
 		pendingBlocks := len(pe.blockExecutors)
 		pe.RUnlock()
-		pendingBlocks += pe.commits.queuedRequests()
 		var pendingCh chan *execRequest
-		if pendingBlocks < maxPendingBlocks {
+		if request == nil && pendingBlocks < maxPendingBlocks {
 			pendingCh = pe.execRequests
 		}
 
 		var blockResult *blockResult
 		select {
-		case request := <-pendingCh:
-			pe.commit(commitItem{request: request})
-			continue
+		case request = <-pendingCh:
+			if !pe.commits.own() {
+				continue
+			}
 		case <-ctx.Done():
 			return pe.drainCommitsToExit(ctx)
 		case o := <-pe.commits.outcomes:
@@ -1050,6 +1051,12 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 			}
 			blockResult = o.block
 		}
+		if request != nil {
+			if err := pe.startRequest(request); err != nil {
+				return err
+			}
+			request = nil
+		}
 
 		if blockResult != nil {
 			pe.RLock()
@@ -1057,7 +1064,6 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 			pe.RUnlock()
 
 			if ok {
-				pe.lastExecutedBlockNum.Store(int64(blockResult.BlockNum))
 				pe.readCount.Add(blockExecutor.blockIO.ReadCount())
 				pe.writeCount.Add(blockExecutor.blockIO.WriteCount())
 
@@ -1122,20 +1128,13 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 
 				// mustDeliver: a terminal stop may have just cancelled ctx, but
 				// blockResult(M) must still reach the apply loop.
-				if err := blockExecutor.sendResult(ctx, blockResult, terminal); err != nil {
-					return err
-				}
+				next, err := pe.finishBlock(ctx, blockExecutor, blockResult, terminal)
 				pe.clearChangesetAccumulator()
-
 				// Leave failure reporting and cancellation to the apply loop so it can
 				// still select an earlier commitment failure while draining results.
-				if blockResult.Err != nil {
-					return nil
+				if !next || err != nil {
+					return err
 				}
-
-				pe.Lock()
-				delete(pe.blockExecutors, blockResult.BlockNum)
-				pe.Unlock()
 
 				if terminal {
 					// The calculator drains commitResults on its own uncancelled ctx;
@@ -1168,8 +1167,8 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 					return err
 				}
 			}
-			pe.drainCommits()
 		}
+		pe.drainCommits()
 	}
 }
 
@@ -2455,8 +2454,7 @@ type blockExecutor struct {
 	// revalidate[tx]: since tx last passed validation, a write to a cell it read has
 	// published, so it must be re-validated at the finalize boundary. A clean tx is
 	// provably still valid there — every predecessor is final and any write to one of
-	// its read cells went through markReadersDirty. Maintained only by the owner
-	// of the commit queue, like readerByAddr, so no lock.
+	// its read cells went through markReadersDirty. Commit queue owner only.
 	revalidate map[int]bool
 
 	// committedFrontier is the highest contiguous finalized task (== coinbaseFlushedUpTo).
@@ -2478,7 +2476,7 @@ type blockExecutor struct {
 	runInc []atomic.Int64
 	// selfLoopDispatched guards against re-dispatching a task the self-loop worker
 	// already owns: the worker owns all re-execution, so the scheduler dispatches
-	// each task exactly once. Touched only by the owner of the commit queue.
+	// each task exactly once. Commit queue owner only.
 	selfLoopDispatched map[int]bool
 }
 
@@ -2566,9 +2564,8 @@ func readersAbove(l []addrReader, tx int) []addrReader {
 
 // markReadersDirty flags every successor reader (> writerTx) of a cell writerTx
 // just published as needing finalize-boundary re-validation: a value it read may
-// have changed. Only successors can be invalidated by writerTx's write. Runs only
-// on the owner of the commit queue, so the readerByAddr read and revalidate write need no lock. A missed
-// reader is unsafe; the finalize oracle (ERIGON_ASSERT) guards against that.
+// have changed. Only successors can be invalidated by writerTx's write. Commit queue
+// owner only. A missed reader is unsafe; the finalize oracle (ERIGON_ASSERT) guards against that.
 func (be *blockExecutor) markReadersDirty(writerTx int, ws *state.WriteSet) {
 	if ws == nil {
 		return

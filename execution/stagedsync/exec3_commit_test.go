@@ -21,15 +21,31 @@ func TestCommitFailureMovesOwnershipToExecLoop(t *testing.T) {
 	pe.commits = newCommitQueue(t.Context())
 	result := &exec.TxResult{TxTask: newPoolUnitTask(be, 0).tv}
 
-	pe.commit(commitItem{result: result}) // no database: the in-order work panics
+	pe.commit(result) // no database: the in-order work panics
 
 	require.ErrorContains(t, (<-pe.commits.outcomes).err, "in-order commit panic")
-	pe.commit(commitItem{result: result})
+	pe.commit(result)
 	require.Len(t, pe.commits.items, 1, "a worker processed a result although the exec loop owns the queue")
 	require.Empty(t, pe.commits.outcomes)
 }
 
-func TestExecLoopCountsQueuedRequestsAsPendingBlocks(t *testing.T) {
+func TestBusyOwnerHandsQueueToExecLoopWhenEmpty(t *testing.T) {
+	pe, be := newPoolUnit(t, 1)
+	pe.commits = newCommitQueue(t.Context())
+	q := pe.commits
+	q.owned = true // a worker owns the queue
+
+	require.False(t, q.own())
+	pe.drainCommits() // the worker empties the queue
+
+	require.Equal(t, commitOutcome{}, <-q.outcomes)
+	require.True(t, q.owned, "the hand-over must keep the queue owned, now by the exec loop")
+	require.False(t, q.wanted)
+	pe.commit(&exec.TxResult{TxTask: newPoolUnitTask(be, 0).tv})
+	require.Len(t, q.items, 1, "a worker processed a result although the exec loop owns the queue")
+}
+
+func TestExecLoopHoldsOneRequestWhileWorkerOwnsQueue(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(t.Context())
 	pe := &parallelExecutor{cancelWorkers: func() {}, cancelExecLoop: cancel}
 	pe.logger, pe.applyTx = log.New(), nopRollbackTx{}
@@ -42,15 +58,15 @@ func TestExecLoopCountsQueuedRequestsAsPendingBlocks(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- pe.execLoop(ctx) }()
 
-	require.Never(t, func() bool { return len(pe.execRequests) < 32 }, 300*time.Millisecond, time.Millisecond,
-		"the exec loop queued more requests than maxPendingBlocks")
+	require.Never(t, func() bool { return len(pe.execRequests) < cap(pe.execRequests)-1 }, 300*time.Millisecond, time.Millisecond,
+		"the exec loop took more than one request while a worker owns the queue")
 
 	cancel(context.Canceled)
 	q := pe.commits
 	require.Eventually(t, func() bool {
 		q.mu.Lock()
 		defer q.mu.Unlock()
-		return q.items[len(q.items)-1] == (commitItem{})
+		return len(q.items) > 0 && q.items[len(q.items)-1] == nil
 	}, 5*time.Second, time.Millisecond)
 	pe.drainCommits()
 	require.NoError(t, <-done)
@@ -61,7 +77,7 @@ func TestCommitQueueKeepsCapacityWhenEmptied(t *testing.T) {
 	q := pe.commits
 	q.owned = true
 	allocs := testing.AllocsPerRun(100, func() {
-		pe.commit(commitItem{})
+		pe.commit(nil)
 		pe.drainCommits()
 		<-q.outcomes
 	})

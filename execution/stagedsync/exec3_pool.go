@@ -160,7 +160,7 @@ func (pe *parallelExecutor) dispatchPoolTask(be *blockExecutor, tv *exec.TxTask)
 }
 
 func (pt *poolTask) sendOperational(p *taskPool, err error) {
-	p.pe.commit(commitItem{result: &exec.TxResult{TxTask: pt.tv, Err: err, Operational: true}})
+	p.pe.commit(&exec.TxResult{TxTask: pt.tv, Err: err, Operational: true})
 }
 
 func (pt *poolTask) bumpInc(p *taskPool) bool {
@@ -294,7 +294,7 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	}
 	if result.Err != nil {
 		if finalExec {
-			p.pe.commit(commitItem{result: result})
+			p.pe.commit(result)
 			return false
 		}
 		p.pe.reruns[rerunError].Add(1)
@@ -328,7 +328,7 @@ func (pt *poolTask) rerunTarget(t int) (int, bool) {
 }
 
 func (pt *poolTask) publish(p *taskPool) bool {
-	p.pe.commit(commitItem{result: pt.result})
+	p.pe.commit(pt.result)
 	pt.result = nil
 	pt.next = psReexec
 	pt.mu.Lock()
