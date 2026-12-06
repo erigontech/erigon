@@ -279,8 +279,9 @@ func TestProvenanceHead(t *testing.T) {
 		require.ErrorIs(t, p.check(t.Context(), s, nil), errUnsettled)
 		require.Equal(t, 1, n.calls)
 
-		aging := time.Now().Add(time.Second - staleHead)
-		c, err = recording.NewMemoryChain(7331, &recording.Block{Header: l1.Header{Number: l1Number, Hash: common.Hash{0x11}, Time: uint64(aging.Unix())}, Calls: w.settledAt(common.Hash{0xee}, nil)})
+		aging := block(l1Number, common.Hash{0x11}, common.Hash{}, common.Hash{0xee})
+		aging.Header.Time = uint64(time.Now().Add(time.Second - staleHead).Unix())
+		c, err = recording.NewMemoryChain(7331, aging)
 		require.NoError(t, err)
 		p = &provenance{registry: registry, l1: c}
 		err = p.check(t.Context(), s, nil)
