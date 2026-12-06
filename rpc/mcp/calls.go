@@ -237,12 +237,13 @@ func buildTxArgs(withBlock bool) func(req mcp.CallToolRequest) ([]any, error) {
 // snippet to execute (execution/tracing/tracers/js/goja.go), so allowlisting
 // keeps a read-only MCP surface from becoming arbitrary on-node code execution.
 var allowedTracers = map[string]struct{}{
-	"callTracer":     {},
-	"prestateTracer": {},
-	"flatCallTracer": {},
-	"4byteTracer":    {},
-	"muxTracer":      {},
-	"noopTracer":     {},
+	"callTracer":              {},
+	"prestateTracer":          {},
+	"flatCallTracer":          {},
+	"4byteTracer":             {},
+	"keccak256PreimageTracer": {},
+	"muxTracer":               {},
+	"noopTracer":              {},
 }
 
 // tracerConfig returns the debug_trace* config argument. The default is
@@ -744,7 +745,7 @@ func rpcToolCalls() []toolCall {
 			name: "debug_traceTransaction", desc: "Trace a transaction with a tracer (default: callTracer call tree)",
 			params: []param{
 				txHashParam,
-				{name: "tracer", desc: "Built-in tracer: callTracer, prestateTracer, flatCallTracer, 4byteTracer, muxTracer, noopTracer (default: callTracer; empty string for raw struct logs)", kind: pString, def: "callTracer"},
+				{name: "tracer", desc: "Built-in tracer: callTracer, prestateTracer, flatCallTracer, 4byteTracer, keccak256PreimageTracer, muxTracer, noopTracer (default: callTracer; empty string for raw struct logs)", kind: pString, def: "callTracer"},
 			},
 			build: buildTraceArgs(txHashParam),
 			raw:   true,
@@ -753,7 +754,7 @@ func rpcToolCalls() []toolCall {
 			name: "debug_traceBlockByNumber", desc: "Trace all transactions in a block with a tracer (default: callTracer)",
 			params: []param{
 				blockNumberParam,
-				{name: "tracer", desc: "Built-in tracer: callTracer, prestateTracer, flatCallTracer, 4byteTracer, muxTracer, noopTracer (default: callTracer; empty string for raw struct logs)", kind: pString, def: "callTracer"},
+				{name: "tracer", desc: "Built-in tracer: callTracer, prestateTracer, flatCallTracer, 4byteTracer, keccak256PreimageTracer, muxTracer, noopTracer (default: callTracer; empty string for raw struct logs)", kind: pString, def: "callTracer"},
 			},
 			build: buildTraceArgs(blockNumberParam),
 			raw:   true,
@@ -767,7 +768,7 @@ func rpcToolCalls() []toolCall {
 				{name: "value", desc: "Value (hex)", kind: pString},
 				{name: "gas", desc: "Gas limit (hex)", kind: pString},
 				{name: "blockNumber", desc: "Block number (default: latest)", kind: pString},
-				{name: "tracer", desc: "Built-in tracer: callTracer, prestateTracer, flatCallTracer, 4byteTracer, muxTracer, noopTracer (default: callTracer; empty string for raw struct logs)", kind: pString, def: "callTracer"},
+				{name: "tracer", desc: "Built-in tracer: callTracer, prestateTracer, flatCallTracer, 4byteTracer, keccak256PreimageTracer, muxTracer, noopTracer (default: callTracer; empty string for raw struct logs)", kind: pString, def: "callTracer"},
 			},
 			build: buildTraceCall,
 			raw:   true,
