@@ -350,3 +350,44 @@ func TestParallelFinalizeSystemCallReadsOverlayHeader(t *testing.T) {
 	require.NotNil(t, got)
 	require.Equal(t, ancestor.Hash().U256(), *got)
 }
+
+// The block end fills BlockHash, Bloom and FirstLogIndexWithinBlock on the finalized
+// receipts while the apply loop may still read the published one, so the published
+// receipt must not share those fields.
+func TestPublishedReceiptIsolatedFromBlockEndFields(t *testing.T) {
+	db := newResumeTestDB(t)
+	seedLogEmittingContract(t, db, logIndexContract)
+	rwTx, domains := temporaltest.NewTestTxSD(t, db)
+	pe := newParallelLogIndexTestExec(db, domains, 1)
+
+	tasks := newLogIndexTestTasks(pe.cfg.chainConfig)
+	txs := types.Transactions{signSelfSendTx(t, 0, 0, 1, 21_000, pe.cfg.chainConfig, 0)}
+	for i, task := range tasks {
+		task.TxIndex = i
+		task.Txs = txs
+	}
+	be, applyResults := newLogIndexTestBlock(tasks)
+	resultTask := *be.tasks[0]
+	resultTask.Incarnation = 1
+	be.execTasks.setInProgress(0)
+	_, err := be.nextResult(t.Context(), pe, &exec.TxResult{
+		TxTask: &resultTask,
+		ExecutionResult: evmtypes.ExecutionResult{
+			ReceiptGasUsed: 21_000,
+			TxnGasUsage:    mdgas.TxnGasUsage{BlockExecutionGasUsed: 21_000},
+		},
+	}, rwTx)
+	require.NoError(t, err)
+	published := (<-applyResults).(*txResult)
+	finalized := be.finalizedResults[0].Receipt
+	require.NotNil(t, published.receipt)
+	require.NotSame(t, finalized, published.receipt)
+
+	want := published.receipt.Copy()
+	finalized.BlockHash = common.Hash{1}
+	finalized.Bloom = types.Bloom{1}
+	finalized.FirstLogIndexWithinBlock = 7
+	require.Equal(t, want.BlockHash, published.receipt.BlockHash)
+	require.Equal(t, want.Bloom, published.receipt.Bloom)
+	require.Equal(t, want.FirstLogIndexWithinBlock, published.receipt.FirstLogIndexWithinBlock)
+}
