@@ -1110,6 +1110,30 @@ func TestStorageTaskStopsOnCancel(t *testing.T) {
 			require.Less(t, reads.Load(), records/4, "reads after cancellation")
 		})
 	}
+	t.Run("cancelled after fanned load", func(t *testing.T) {
+		mem := runner.NewMemory(runner.ContextSpec{})
+		task := storageTaskFor(fresh, ops)
+		var err error
+		allocs := testing.AllocsPerRun(1, func() {
+			runCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var loaders atomic.Int32
+			factory := func(ctx context.Context) (commitment.PatriciaContext, func()) {
+				c, cleanup := mem.Open(ctx)
+				return c, func() {
+					if cleanup != nil {
+						cleanup()
+					}
+					if loaders.Add(1) == 16 {
+						cancel()
+					}
+				}
+			}
+			_, _, err = runStorageTaskWithPlan(runCtx, mem, task, foldPlan{ctx: t.Context(), factory: factory, workers: 16, fanOutMin: 1})
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Less(t, allocs, float64(len(ops)/4), "allocations after cancellation")
+	})
 }
 
 type cancelAfterSharedReads struct {

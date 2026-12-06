@@ -187,7 +187,7 @@ func runStorageTaskWithPlan(runCtx context.Context, ctx commitment.PatriciaConte
 	}
 	var inserted [16]bool
 	if fanned {
-		if inserted, err = insertByRootChild(root, task.entries, plan.workers); err != nil {
+		if inserted, err = insertByRootChild(runCtx, root, task.entries, plan.workers); err != nil {
 			return [32]byte{}, nil, err
 		}
 	} else {
@@ -230,24 +230,30 @@ func runStorageTaskWithPlan(runCtx context.Context, ctx commitment.PatriciaConte
 // worker per child, and reports the nibbles it inserted. A nibble without a child whose entries diverge
 // right below it gets that branch first, as serial inserts would build it. Nibbles with deletes are left
 // to the caller.
-func insertByRootChild(root *node, entries []storageEntry, workers int) ([16]bool, error) {
-	var groups [16][]int
-	var hasDelete, diverges [16]bool
+func insertByRootChild(runCtx context.Context, root *node, entries []storageEntry, workers int) ([16]bool, error) {
+	var inserted [16]bool
+	if err := runCtx.Err(); err != nil {
+		return inserted, err
+	}
+	var start, end [16]int
+	var hasDelete [16]bool
 	for i, e := range entries {
 		nib := e.path[0]
-		if len(groups[nib]) != 0 && e.path[1] != entries[groups[nib][0]].path[1] {
-			diverges[nib] = true
+		if i > 0 && nib < entries[i-1].path[0] {
+			return inserted, nil
 		}
-		groups[nib] = append(groups[nib], i)
+		if end[nib] == 0 {
+			start[nib] = i
+		}
+		end[nib] = i + 1
 		hasDelete[nib] = hasDelete[nib] || e.deleted
 	}
-	var inserted [16]bool
 	nibs := make([]int, 0, 16)
 	for nib := range 16 {
-		if len(groups[nib]) == 0 || hasDelete[nib] {
+		if end[nib] == 0 || hasDelete[nib] {
 			continue
 		}
-		if root.childMask&(1<<nib) == 0 && diverges[nib] {
+		if root.childMask&(1<<nib) == 0 && entries[start[nib]].path[1] != entries[end[nib]-1].path[1] {
 			root.setChild(nib, fork([]byte{byte(nib)}))
 		}
 		if child := root.child(nib); child != nil && len(child.path) == 1 {
@@ -259,7 +265,12 @@ func insertByRootChild(root *node, entries []storageEntry, workers int) ([16]boo
 	parallelFor(len(nibs), workers, 1, func(k int) {
 		nib := nibs[k]
 		child := root.child(nib)
-		for _, i := range groups[nib] {
+		for i := start[nib]; i < end[nib]; i++ {
+			if (i-start[nib])%storageCancelCheckEvery == 0 {
+				if errs[nib] = runCtx.Err(); errs[nib] != nil {
+					return
+				}
+			}
 			if err := insert(child, entries[i].path, entries[i].value); err != nil {
 				errs[nib] = err
 				return
