@@ -1529,6 +1529,9 @@ func (sd *SharedDomains) getLatest(domain kv.Domain, tx kv.TemporalTx, k []byte,
 			v = bytes.Clone(v)
 		case fillsCode:
 			v = fillView.FillCode(k, v, opts.codeHash, readTxNum)
+		case len(v) == 0 && domain == kv.AccountsDomain:
+			// An absent account read by execution is rarely read again, so its cache insert
+			// would cost more than it saves.
 		default:
 			fillView.Fill(domain, k, v, readTxNum)
 		}

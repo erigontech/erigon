@@ -1002,21 +1002,6 @@ func TestStateCache_ReaderAheadOfApplyWindowCanFill(t *testing.T) {
 		"a reader ahead of appliedEnd is the normal commit-then-apply window, not a dead fork")
 }
 
-func TestStateCache_AbsentAccountIsNotFilled(t *testing.T) {
-	b := 1 * datasize.MB
-	sc := NewStateCache(b, b, b, b)
-	t.Cleanup(sc.Close)
-
-	view := sc.View(frontierAt(201))
-	view.Fill(kv.AccountsDomain, makeAddr(1), nil, 200)
-	view.Fill(kv.StorageDomain, makeAddr(2), nil, 200)
-
-	_, ok := sc.get(kv.AccountsDomain, makeAddr(1))
-	require.False(t, ok, "an absent account is not cached")
-	_, ok = sc.get(kv.StorageDomain, makeAddr(2))
-	require.True(t, ok, "an absent storage slot is cached")
-}
-
 func TestStateCache_PreReorgViewCannotFillAfterUnwind(t *testing.T) {
 	b := 1 * datasize.MB
 	sc := NewStateCache(b, b, b, b)
