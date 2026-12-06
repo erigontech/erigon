@@ -784,12 +784,14 @@ func TestCallBlockRewardSystemCallParentHash(t *testing.T) {
 type blockHashRewardEngine struct {
 	protocolrules.Engine
 	contract accounts.Address
+	header   *types.Header
 	result   []byte
 	called   bool
 }
 
-func (e *blockHashRewardEngine) CalculateRewards(_ *chain.Config, _ *types.Header, _ []*types.Header, syscall protocolrules.SystemCall) ([]protocolrules.Reward, error) {
+func (e *blockHashRewardEngine) CalculateRewards(_ *chain.Config, header *types.Header, _ []*types.Header, syscall protocolrules.SystemCall) ([]protocolrules.Reward, error) {
 	e.called = true
+	e.header = header
 	e.result, _ = syscall(e.contract, nil)
 	return nil, nil
 }
@@ -821,20 +823,6 @@ func TestTraceBlockRewardMissingAncestor(t *testing.T) {
 	}
 }
 
-type rewardContextEngine struct {
-	protocolrules.Engine
-	contract accounts.Address
-	header   *types.Header
-	result   []byte
-}
-
-func (e *rewardContextEngine) CalculateRewards(_ *chain.Config, header *types.Header, _ []*types.Header, syscall protocolrules.SystemCall) ([]protocolrules.Reward, error) {
-	e.header = header
-	var err error
-	e.result, err = syscall(e.contract, nil)
-	return nil, err
-}
-
 func TestTraceBlockRewardFollowsBlockOverrides(t *testing.T) {
 	contract := common.HexToAddress("0xc0de")
 	// Returns TIMESTAMP, NUMBER and COINBASE as three 32-byte words.
@@ -855,7 +843,7 @@ func TestTraceBlockRewardFollowsBlockOverrides(t *testing.T) {
 	overrideNumber := block.NumberU64() + 100
 	overrideCoinbase := common.HexToAddress("0xfee")
 	api := newTraceApiForTest(m)
-	engine := &rewardContextEngine{Engine: m.Engine, contract: accounts.InternAddress(contract)}
+	engine := &blockHashRewardEngine{Engine: m.Engine, contract: accounts.InternAddress(contract)}
 	api._engine = engine
 
 	_, err = api.Block(t.Context(), rpc.BlockNumber(block.NumberU64()), &config.TraceConfig{
@@ -873,9 +861,7 @@ func TestTraceBlockRewardFollowsBlockOverrides(t *testing.T) {
 	require.Equal(t, overrideCoinbase, common.BytesToAddress(engine.result[64:]), "reward call COINBASE")
 
 	require.NotNil(t, engine.header)
-	require.Equal(t, block.Time(), engine.header.Time, "CalculateRewards header time")
-	require.Equal(t, block.NumberU64(), engine.header.Number.Uint64(), "CalculateRewards header number")
-	require.Equal(t, overrideCoinbase, engine.header.Coinbase, "CalculateRewards header coinbase")
+	require.Equal(t, block.Hash(), engine.header.Hash(), "CalculateRewards gets the canonical header")
 }
 
 func TestTraceBlockRewardBlockHashUnderNumberOverride(t *testing.T) {
@@ -896,7 +882,7 @@ func TestTraceBlockRewardBlockHashUnderNumberOverride(t *testing.T) {
 	require.Equal(t, uint64(canonicalParent+1), block.NumberU64())
 
 	api := newTraceApiForTest(m)
-	engine := &rewardContextEngine{Engine: m.Engine, contract: accounts.InternAddress(contract)}
+	engine := &blockHashRewardEngine{Engine: m.Engine, contract: accounts.InternAddress(contract)}
 	api._engine = engine
 	_, err = api.Block(t.Context(), rpc.BlockNumber(block.NumberU64()), &config.TraceConfig{
 		BlockOverrides: &ethapi.BlockOverrides{Number: newBig(overrideNumber)},
@@ -938,20 +924,68 @@ func TestTraceBlockRewardsKeepCanonicalBlock(t *testing.T) {
 	want := rewards(nil)
 	require.Len(t, want, 2, "block and uncle rewards")
 	feeRecipient := common.HexToAddress("0xfee")
-	for i := range want {
-		if want[i].RewardType == "block" {
-			want[i].Author = feeRecipient
-		}
-	}
 
 	for name, overrides := range map[string]*ethapi.BlockOverrides{
-		"number ahead":    {Number: newBig(block.NumberU64() + 100), FeeRecipient: &feeRecipient},
-		"zero difficulty": {Difficulty: newBig(0), FeeRecipient: &feeRecipient},
+		"number ahead":    {Number: newBig(block.NumberU64() + 100)},
+		"zero difficulty": {Difficulty: newBig(0)},
+		"fee recipient":   {FeeRecipient: &feeRecipient},
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Equal(t, want, rewards(overrides))
 		})
 	}
+}
+
+func TestTraceFilterRewardsMatchTraceBlockUnderFeeRecipient(t *testing.T) {
+	m := execmoduletester.New(t)
+	generated, err := m.GenerateChain(3, func(i int, b *blockgen.BlockGen) {
+		if i == 2 {
+			b.SetCoinbase(common.HexToAddress("0xc01"))
+			uncle := b.PrevBlock(1).Header()
+			uncle.Extra = []byte("uncle")
+			b.AddUncle(uncle)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+	api := newTraceApiForTest(m)
+	block := generated.Blocks[2]
+	n := rpc.BlockNumber(block.NumberU64())
+	feeRecipient := common.HexToAddress("0xfee")
+	traceConfig := &config.TraceConfig{BlockOverrides: &ethapi.BlockOverrides{FeeRecipient: &feeRecipient}}
+
+	traces, err := api.Block(t.Context(), n, traceConfig)
+	require.NoError(t, err)
+	var want []RewardTraceAction
+	for _, trace := range traces {
+		if action, ok := trace.Action.(*RewardTraceAction); ok {
+			want = append(want, *action)
+		}
+	}
+	require.Len(t, want, 2, "block and uncle rewards")
+
+	filterRewards := func(req TraceFilterRequest) []RewardTraceAction {
+		stream := jsonstream.New(nil)
+		require.NoError(t, api.Filter(t.Context(), req, traceConfig, stream))
+		var records []struct {
+			Type   string          `json:"type"`
+			Action json.RawMessage `json:"action"`
+		}
+		require.NoError(t, json.Unmarshal(stream.Buffer(), &records))
+		var actions []RewardTraceAction
+		for _, r := range records {
+			if r.Type == "reward" {
+				var action RewardTraceAction
+				require.NoError(t, json.Unmarshal(r.Action, &action))
+				actions = append(actions, action)
+			}
+		}
+		return actions
+	}
+	require.Equal(t, want, filterRewards(TraceFilterRequest{FromBlock: &n, ToBlock: &n}))
+	coinbase := block.Coinbase()
+	require.Equal(t, coinbase, want[0].Author)
+	require.Equal(t, want[:1], filterRewards(TraceFilterRequest{FromBlock: &n, ToBlock: &n, ToAddress: []*common.Address{&coinbase}}))
 }
 
 // rewardWriteFinalizeEngine SSTOREs through the block-end syscall during insert so
