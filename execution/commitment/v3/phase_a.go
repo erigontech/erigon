@@ -185,7 +185,12 @@ func runStorageTaskWithPlan(runCtx context.Context, ctx commitment.PatriciaConte
 			return [32]byte{}, nil, err
 		}
 	}
-	if !fanned {
+	var inserted [16]bool
+	if fanned {
+		if inserted, err = insertByRootChild(root, task.entries, plan.workers); err != nil {
+			return [32]byte{}, nil, err
+		}
+	} else {
 		plan = foldPlan{}
 	}
 
@@ -194,6 +199,9 @@ func runStorageTaskWithPlan(runCtx context.Context, ctx commitment.PatriciaConte
 			if err := runCtx.Err(); err != nil {
 				return [32]byte{}, nil, err
 			}
+		}
+		if inserted[entry.path[0]] {
+			continue
 		}
 		if !fanned && bytes.HasPrefix(entry.path, root.path) {
 			if err := g.ensurePath(ctx, root, entry.path); err != nil {
@@ -216,6 +224,49 @@ func runStorageTaskWithPlan(runCtx context.Context, ctx commitment.PatriciaConte
 
 	parts, hash, err := g.persistGraph(runCtx, ctx, root, plan)
 	return hash, parts, err
+}
+
+// insertByRootChild inserts the entries under each root child that is a branch one nibble deep, one
+// worker per child, and reports the nibbles it inserted. A nibble without a child whose entries diverge
+// right below it gets that branch first, as serial inserts would build it. Nibbles with deletes are left
+// to the caller.
+func insertByRootChild(root *node, entries []storageEntry, workers int) ([16]bool, error) {
+	var groups [16][]int
+	var hasDelete, diverges [16]bool
+	for i, e := range entries {
+		nib := e.path[0]
+		if len(groups[nib]) != 0 && e.path[1] != entries[groups[nib][0]].path[1] {
+			diverges[nib] = true
+		}
+		groups[nib] = append(groups[nib], i)
+		hasDelete[nib] = hasDelete[nib] || e.deleted
+	}
+	var inserted [16]bool
+	nibs := make([]int, 0, 16)
+	for nib := range 16 {
+		if len(groups[nib]) == 0 || hasDelete[nib] {
+			continue
+		}
+		if root.childMask&(1<<nib) == 0 && diverges[nib] {
+			root.setChild(nib, fork([]byte{byte(nib)}))
+		}
+		if child := root.child(nib); child != nil && len(child.path) == 1 {
+			inserted[nib] = true
+			nibs = append(nibs, nib)
+		}
+	}
+	var errs [16]error
+	parallelFor(len(nibs), workers, 1, func(k int) {
+		nib := nibs[k]
+		child := root.child(nib)
+		for _, i := range groups[nib] {
+			if err := insert(child, entries[i].path, entries[i].value); err != nil {
+				errs[nib] = err
+				return
+			}
+		}
+	})
+	return inserted, errors.Join(errs[:]...)
 }
 
 func (g graph) rebuildStorage(ctx commitment.PatriciaContext, entries []storageEntry, wiped []recordDelta) ([32]byte, deltaParts, error) {
