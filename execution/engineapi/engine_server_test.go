@@ -968,6 +968,44 @@ func TestGetBlobsV4WithTxPool(t *testing.T) {
 	}
 }
 
+func TestGetBlobsV2AndV3ReturnNullWhileSyncing(t *testing.T) {
+	hash, bundle, _ := getBlobsV4Fixture(t, 1)
+	// The download waits in the current header lookup until cleanup, so the
+	// downloader stays in the Syncing state during the test.
+	release := make(chan struct{})
+	stub := &stubExecutionModule{currentHeaderFunc: func(context.Context) (*types.Header, error) {
+		<-release
+		return &types.Header{}, nil
+	}}
+	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, allForksChainConfig(), ethconfig.Sync{}, nil)
+	srv := &EngineServer{logger: log.New(), blobGetter: blobGetterMap{hash: bundle}, blockDownloader: downloader}
+
+	resp, err := srv.GetBlobsV2(t.Context(), []common.Hash{hash})
+	require.NoError(t, err)
+	require.Len(t, resp, 1)
+
+	// The chain tip is far from the current head, so after the release the
+	// gap check ends the download and the downloader returns to Idle.
+	chainTip := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(10)}, nil)
+	require.True(t, downloader.StartDownloading(common.Hash{0x1}, chainTip, engine_block_downloader.NewPayloadTrigger))
+	t.Cleanup(func() {
+		close(release)
+		require.Eventually(t, func() bool { return downloader.Status() == engine_block_downloader.Idle }, 10*time.Second, time.Millisecond)
+	})
+	require.Equal(t, engine_block_downloader.Syncing, downloader.Status())
+	for _, blobGetter := range []txpool.BlobGetter{blobGetterMap{hash: bundle}, nil} {
+		srv.blobGetter = blobGetter
+		for _, hashes := range [][]common.Hash{{hash}, {}} {
+			resp, err = srv.GetBlobsV2(t.Context(), hashes)
+			require.NoError(t, err)
+			require.Nil(t, resp)
+			resp, err = srv.GetBlobsV3(t.Context(), hashes)
+			require.NoError(t, err)
+			require.Nil(t, resp)
+		}
+	}
+}
+
 type blobGetterFunc func([]common.Hash) []txpool.PoolBlobBundle
 
 func (f blobGetterFunc) GetBlobs(hashes []common.Hash) []txpool.PoolBlobBundle {
