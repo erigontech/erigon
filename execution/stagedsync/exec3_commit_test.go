@@ -29,6 +29,18 @@ func TestCommitFailureMovesOwnershipToExecLoop(t *testing.T) {
 	require.Empty(t, pe.commits.outcomes)
 }
 
+func TestCommitPanicMovesOwnershipToExecLoop(t *testing.T) {
+	pe, be := newPoolUnit(t, 1)
+	pe.commits = newCommitQueue(t.Context())
+
+	pe.commit(&exec.TxResult{}) // no TxTask: the in-order work panics
+
+	require.ErrorContains(t, (<-pe.commits.outcomes).err, "in-order commit panic")
+	pe.commit(&exec.TxResult{TxTask: newPoolUnitTask(be, 0).tv})
+	require.Len(t, pe.commits.items[pe.commits.head:], 1, "a worker processed a result although the exec loop owns the queue")
+	require.Empty(t, pe.commits.outcomes)
+}
+
 func TestBusyOwnerHandsQueueToExecLoopWhenEmpty(t *testing.T) {
 	pe, be := newPoolUnit(t, 1)
 	pe.commits = newCommitQueue(t.Context())
