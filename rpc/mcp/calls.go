@@ -500,6 +500,8 @@ func rpcToolCalls() []toolCall {
 	optBlockNumberParam := param{name: "blockNumber", desc: "Block number (default: latest)", kind: pBlockNum, def: "latest"}
 	blockHashParam := param{name: "blockHash", desc: "Block hash", kind: pString, required: true}
 	txHashParam := param{name: "txHash", desc: "Transaction hash", kind: pString, required: true}
+	tracerParam := param{name: "tracer", desc: "Built-in tracer: " + strings.Join(slices.Sorted(maps.Keys(allowedTracers)), ", ") +
+		" (default: callTracer; empty string for raw struct logs)", kind: pString, def: "callTracer"}
 	addressParam := param{name: "address", desc: "Address", kind: pString, required: true}
 	fullTxParam := param{name: "fullTransactions", desc: "Return full tx objects", kind: pBool}
 
@@ -745,7 +747,7 @@ func rpcToolCalls() []toolCall {
 			name: "debug_traceTransaction", desc: "Trace a transaction with a tracer (default: callTracer call tree)",
 			params: []param{
 				txHashParam,
-				{name: "tracer", desc: "Built-in tracer: callTracer, prestateTracer, flatCallTracer, 4byteTracer, keccak256PreimageTracer, muxTracer, noopTracer (default: callTracer; empty string for raw struct logs)", kind: pString, def: "callTracer"},
+				tracerParam,
 			},
 			build: buildTraceArgs(txHashParam),
 			raw:   true,
@@ -754,7 +756,7 @@ func rpcToolCalls() []toolCall {
 			name: "debug_traceBlockByNumber", desc: "Trace all transactions in a block with a tracer (default: callTracer)",
 			params: []param{
 				blockNumberParam,
-				{name: "tracer", desc: "Built-in tracer: callTracer, prestateTracer, flatCallTracer, 4byteTracer, keccak256PreimageTracer, muxTracer, noopTracer (default: callTracer; empty string for raw struct logs)", kind: pString, def: "callTracer"},
+				tracerParam,
 			},
 			build: buildTraceArgs(blockNumberParam),
 			raw:   true,
@@ -768,7 +770,7 @@ func rpcToolCalls() []toolCall {
 				{name: "value", desc: "Value (hex)", kind: pString},
 				{name: "gas", desc: "Gas limit (hex)", kind: pString},
 				{name: "blockNumber", desc: "Block number (default: latest)", kind: pString},
-				{name: "tracer", desc: "Built-in tracer: callTracer, prestateTracer, flatCallTracer, 4byteTracer, keccak256PreimageTracer, muxTracer, noopTracer (default: callTracer; empty string for raw struct logs)", kind: pString, def: "callTracer"},
+				tracerParam,
 			},
 			build: buildTraceCall,
 			raw:   true,
