@@ -735,6 +735,10 @@ type WriteHeader struct {
 	Version   Version
 	Path      AccountPath
 	valStatus valueStatus
+	// relative is the R9 balance kind flag (balance writes only): a relative write is a
+	// commutative delta on the read-only base, folded to the absolute version-map value at
+	// apply; absolute (the default) sets the value. The version-map cell is always absolute.
+	relative bool
 }
 
 func (h WriteHeader) String() string {

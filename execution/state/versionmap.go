@@ -143,16 +143,10 @@ func (k AccountKey) String() string {
 // lifecycle facts that are not account fields. selfDestruct and createContract let the
 // single ValuesPath cell carry the whole-account lifecycle; a reader derives them from
 // the account cell rather than from separate per-path cells.
-//
-// relativeBalance records how to read the account's balance: absolute (the default) means
-// account.Balance is the value; relative means it is a signed delta on the base, applied at
-// apply time to produce the absolute version-map value. A relative balance credit carries no
-// dependency on the pre-value, so concurrent credits to one account do not conflict.
 type accountValues struct {
-	account         *accounts.Account
-	selfDestruct    bool
-	createContract  bool
-	relativeBalance bool
+	account        *accounts.Account
+	selfDestruct   bool
+	createContract bool
 }
 
 // AccountEntry holds the multi-version cells for one address, organised per AccountPath.
@@ -2694,7 +2688,6 @@ func eqAccount(a, b *accounts.Account) bool {
 // are equal, as the old bool SelfDestruct cell compared two equal destructs.
 func eqAccountValues(a, b accountValues) bool {
 	return a.selfDestruct == b.selfDestruct && a.createContract == b.createContract &&
-		a.relativeBalance == b.relativeBalance &&
 		(a.account == nil && b.account == nil || eqAccount(a.account, b.account))
 }
 

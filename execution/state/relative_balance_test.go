@@ -26,39 +26,34 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-// R9: the balance absolute/relative indicator lives in accountValues, next to the lifecycle
-// facts. Default (zero value) is absolute, so existing behaviour is unchanged.
+// R9: the balance absolute/relative kind flag lives on the writeset balance write
+// (WriteHeader.relative), consumed at apply (fold -> absolute version-map value) and at BAL
+// build. The version-map cell is always absolute. Default (zero value) is absolute, so
+// existing behaviour is unchanged.
 
-// eqAccountValues treats a change of the relative indicator as a real change, so the write-side
-// no-bump dedup does not collapse an absolute and a relative record at one version.
-func TestAccountValues_RelativeBalanceInEquality(t *testing.T) {
+// The writeset balance write carries the kind flag; absolute is the zero-value default.
+func TestBalanceWrite_RelativeKindFlag(t *testing.T) {
+	t.Parallel()
+	x := accounts.InternAddress(common.HexToAddress("0xf01d05"))
+	absolute := VersionedWrite[uint256.Int]{
+		WriteHeader: WriteHeader{Address: x, Path: BalancePath, Version: Version{TxIndex: 0}},
+		Val:         *uint256.NewInt(5),
+	}
+	relative := VersionedWrite[uint256.Int]{
+		WriteHeader: WriteHeader{Address: x, Path: BalancePath, Version: Version{TxIndex: 0}, relative: true},
+		Val:         *uint256.NewInt(5),
+	}
+
+	require.False(t, absolute.relative, "absolute is the zero-value default")
+	require.True(t, relative.relative, "the writeset balance write carries the relative kind flag")
+}
+
+// The kind flag is not on the version-map cell: accountValues stays absolute-only.
+func TestAccountValues_HasNoRelativeKind(t *testing.T) {
 	t.Parallel()
 	acc := accounts.NewAccount()
 	acc.Balance = *uint256.NewInt(5)
-	absolute := accountValues{account: &acc}
-	relative := accountValues{account: &acc, relativeBalance: true}
-
-	require.False(t, eqAccountValues(absolute, relative), "absolute and relative records differ")
-	require.True(t, eqAccountValues(relative, relative), "a record equals itself") //nolint:gocritic
-	require.False(t, absolute.relativeBalance, "absolute is the zero-value default")
-}
-
-// A ValuesPath cell carries the indicator through a version-map write and read.
-func TestAccountValues_RelativeBalanceRoundTrips(t *testing.T) {
-	t.Parallel()
-	x := accounts.InternAddress(common.HexToAddress("0xf01d05"))
-	acc := accounts.NewAccount()
-	acc.Balance = *uint256.NewInt(9)
-	vm := NewVersionMap(nil)
-
-	ws := newWriteSet(&VersionedWrite[accountValues]{
-		WriteHeader: WriteHeader{Address: x, Path: ValuesPath, Version: Version{TxIndex: 0}},
-		Val:         accountValues{account: &acc, relativeBalance: true},
-	})
-	vm.FlushWrites(ws, false)
-	vm.MarkWritesValidated(ws, nil)
-
-	got, _, ok := readFloorRecord(vm, x, 1)
-	require.True(t, ok)
-	require.True(t, got.relativeBalance, "the ValuesPath cell carries the relative indicator")
+	a := accountValues{account: &acc}
+	b := accountValues{account: &acc}
+	require.True(t, eqAccountValues(a, b), "equal records compare equal") //nolint:gocritic
 }
