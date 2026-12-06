@@ -174,7 +174,7 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, encodedBlock hexutil.By
 	// From the merge on the header must pass the proof-of-stake header rules on its parent, as in newPayload: the
 	// engine's own check also reads the parent's total difficulty, which nodes prune. Before it only what the trace
 	// relies on is checked: the number places the state reader, the block context reads no blob gas price, and the
-	// gas limit bounds the transactions, which are traced at no fee.
+	// gas limit bounds the work of the transactions.
 	parent, err := api._blockReader.Header(ctx, tx, parentHash, parentNum)
 	if err != nil {
 		return err
@@ -255,7 +255,7 @@ func (api *DebugAPIImpl) traceBlockTxns(ctx context.Context, tx kv.TemporalTx, b
 		if config.NoRefunds != nil && *config.NoRefunds && !blockRules.IsAmsterdam {
 			return &rpc.InvalidParamsError{Message: "NoRefunds is not supported before Amsterdam for a block traced on its parent"}
 		}
-		// Each transaction of a valid block uses at least this much of its gas limit, as newPayload checks.
+		// Each transaction of a valid block uses at least this much of the block gas limit, as newPayload checks.
 		if minTxBlockGas := mdgas.MinTxBlockGas(blockRules.IsLondon, blockRules.IsPrague, blockRules.IsAmsterdam); uint64(len(txns)) > block.GasLimit()/minTxBlockGas {
 			return &rpc.InvalidParamsError{Message: fmt.Sprintf("%v: %d transactions use at least %d gas each", protocol.ErrGasLimitReached, len(txns), minTxBlockGas)}
 		}
