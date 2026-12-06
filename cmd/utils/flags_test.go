@@ -70,7 +70,7 @@ func datadirWithState(t *testing.T, key []byte) datadir.Dirs {
 	db := mdbx.New(dbcfg.ChainDB, log.Root()).Path(dirs.Chaindata).MustOpen()
 	defer db.Close()
 	require.NoError(t, db.Update(context.Background(), func(tx kv.RwTx) error {
-		return tx.Put(kv.TblCommitmentVals, key, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 1})
+		return tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, key...), []byte{1})
 	}))
 	return dirs
 }

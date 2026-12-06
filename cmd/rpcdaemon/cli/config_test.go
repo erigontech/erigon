@@ -75,7 +75,7 @@ func TestRpcdaemonRefusesChaindataOfTheOtherTrie(t *testing.T) {
 			defer cancel()
 			require.NoError(t, checkDbCompatibility(ctx, db, dirs))
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-				return tx.Put(kv.TblCommitmentVals, tc.key, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 1})
+				return tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, tc.key...), []byte{1})
 			}))
 			require.ErrorContains(t, checkDbCompatibility(ctx, db, dirs), "chaindata "+dirs.Chaindata+" "+tc.wantErr)
 		})
