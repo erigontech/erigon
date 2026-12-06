@@ -26,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/db/downloader"
 	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync"
+	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/erigontech/erigon/node/components/snapshotauth"
 )
 
@@ -93,18 +94,40 @@ func TestCanonicalValidatorRejectsAManifestWithNothingCanonical(t *testing.T) {
 func TestTrustConfigForRefusesNoRoot(t *testing.T) {
 	ratchet := filepath.Join(t.TempDir(), "snapshot-logs.ratchet")
 	for _, spec := range []string{"", "any"} {
-		_, err := TrustConfigFor("test", spec, "", ratchet, "", nil, 0)
+		_, err := TrustConfigFor("test", spec, snapcfg.TrustPostureAuto, "", ratchet, "", nil, 0)
 		require.Error(t, err, "spec %q", spec)
 	}
 }
 
 func TestTrustConfigForTheDevRoot(t *testing.T) {
 	ratchet := filepath.Join(t.TempDir(), "snapshot-logs.ratchet")
-	cfg, err := TrustConfigFor("test", snapshotauth.DevRootSpec, "", ratchet, "", nil, 7)
+	cfg, err := TrustConfigFor("test", snapshotauth.DevRootSpec, snapcfg.TrustPostureAuto, "", ratchet, "", nil, 7)
 	require.NoError(t, err)
 	require.NotNil(t, cfg.Verifier)
 	require.NotNil(t, cfg.Ratchet)
 	require.Equal(t, snapshotauth.CommandAdvertise, cfg.RequiredCommand)
 	require.Equal(t, snapshotauth.CommandActivateSnapshot, cfg.ServeCommand)
 	require.EqualValues(t, 7, cfg.CutBlock)
+}
+
+func TestTrustConfigForAShippedChainInTransitionNeedsNoRoot(t *testing.T) {
+	ratchet := filepath.Join(t.TempDir(), "snapshot-logs.ratchet")
+	cfg, err := TrustConfigFor(networkname.Mainnet, "", snapcfg.TrustPostureAuto, "", ratchet, "", nil, 0)
+	require.NoError(t, err)
+	require.Nil(t, cfg, "no root: every peer supplies, none votes")
+
+	_, err = TrustConfigFor(networkname.Mainnet, "", snapcfg.TrustPostureStrict, "", ratchet, "", nil, 0)
+	require.Error(t, err)
+}
+
+func TestTrustConfigForARootInTransitionStillVerifies(t *testing.T) {
+	ratchet := filepath.Join(t.TempDir(), "snapshot-logs.ratchet")
+	cfg, err := TrustConfigFor(networkname.Mainnet, snapshotauth.DevRootSpec, snapcfg.TrustPostureAuto, "", ratchet, "", nil, 0)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.Verifier)
+	require.True(t, cfg.Transition)
+
+	cfg, err = TrustConfigFor(networkname.Mainnet, snapshotauth.DevRootSpec, snapcfg.TrustPostureStrict, "", ratchet, "", nil, 0)
+	require.NoError(t, err)
+	require.False(t, cfg.Transition)
 }

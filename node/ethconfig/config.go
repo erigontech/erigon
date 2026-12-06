@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv/prune"
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/execution/builder/buildercfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/p2p/p2pcfg"
@@ -239,6 +240,10 @@ type BlocksFreezing struct {
 	// per-chain default (snapcfg.GetEmbeddedTrustRoots). "dev" → the shared
 	// development identity, whose signing key is published.
 	TrustRoots string
+
+	// TrustPosture is --snapshot.trust-posture: auto runs a shipped chain
+	// with no root yet in transition, strict demands a root everywhere.
+	TrustPosture snapcfg.TrustPosture
 
 	// SignatureSuites overrides the chain's signature policy
 	// (--snapshot.signature-suites): the suite new identities are minted in

@@ -54,3 +54,26 @@ func TestResolveTrustRoots_AnyIsGone(t *testing.T) {
 		require.Contains(t, err.Error(), "no longer")
 	}
 }
+
+func TestTransitionIsAShippedChainWithNoRootYet(t *testing.T) {
+	require.True(t, InTransition(networkname.Mainnet, TrustPostureAuto))
+	require.False(t, InTransition(networkname.Mainnet, TrustPostureStrict), "the safety valve turns it off")
+	require.False(t, InTransition("some-fork", TrustPostureAuto), "a chain no release ships a set for stays strict")
+
+	EmbeddedTrustRoots["unit-test-rooted-chain"] = "did:scid:vh:1:Root"
+	t.Cleanup(func() { delete(EmbeddedTrustRoots, "unit-test-rooted-chain") })
+	require.False(t, InTransition("unit-test-rooted-chain", TrustPostureAuto), "a chain leaves it when its root ships")
+}
+
+func TestParseTrustPosture(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		want TrustPosture
+	}{{"", TrustPostureAuto}, {"auto", TrustPostureAuto}, {" Strict ", TrustPostureStrict}} {
+		got, err := ParseTrustPosture(c.in)
+		require.NoError(t, err, c.in)
+		require.Equal(t, c.want, got, c.in)
+	}
+	_, err := ParseTrustPosture("loose")
+	require.Error(t, err)
+}

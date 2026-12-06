@@ -69,7 +69,7 @@ fi
 
 # Set SOAK_NO_PUBLIC_TRACKERS to run the swarm on its own trackers alone.
 if [[ -n "${SOAK_NO_PUBLIC_TRACKERS:-}" ]]; then
-  PIN_ARGS+=(--torrent.trackers.public.disable)
+  PIN_ARGS+=(--torrent.trackers.public=off)
 fi
 
 # The swarm roots at the shared development identity, whose signing key is

@@ -111,3 +111,32 @@ func TestP2P_TrustGate_AnonymousPublisherIsRefused(t *testing.T) {
 	require.Zero(t, accepted.Load(),
 		"an anonymous publisher has nothing the gate can hold it to")
 }
+
+// In transition the same anonymous publisher is a supplier: it cannot vote,
+// but what it serves is checked against the canonical info-hash, so the gate
+// has no reason to turn it away.
+func TestP2P_TrustGate_InTransitionAnAnonymousPublisherSupplies(t *testing.T) {
+	logger := log.New()
+	logger.SetHandler(log.StreamHandler(os.Stderr, log.TerminalFormat()))
+
+	gate := devGate(t)
+	gate.Transition = true
+	seeder := harness.NewP2PNode(t, logger)
+	leecher := harness.NewP2PNodeWithTrust(t, logger, gate)
+
+	fixture := multiPieceFixtureBytes("trustgate-C", 2<<20)
+	seeder.SeedFile("v1.0-accounts.0-2048.kv", fixture, snapshot.DomainAccounts, 0, 2048)
+	seeder.PublishAndAdvertise()
+
+	leecher.AddSeederPeer(seeder)
+
+	var accepted atomic.Int32
+	require.NoError(t, leecher.Bus.Subscribe(func(flow.PeerManifestReceived) {
+		accepted.Add(1)
+	}))
+
+	leecher.AddDevP2PPeer(seeder.DevP2PSelf())
+
+	require.Eventually(t, func() bool { return accepted.Load() > 0 }, 90*time.Second, time.Second,
+		"an anonymous publisher's manifest is used in transition")
+}

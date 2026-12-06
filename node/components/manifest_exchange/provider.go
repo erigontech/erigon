@@ -704,7 +704,11 @@ func (p *Provider) fetchAndPublish(ctx context.Context, peerID string, infoHash,
 	var issuer []byte
 	if cfg != nil {
 		issuer, err = p.gateOnBundle(ctx, peerID, claimed, manifest, peerIP, peerPort, peerPub, cfg, state, now, logger)
-		if err != nil {
+		switch {
+		case err != nil && cfg.Transition:
+			logger.Debug("[manifest_exchange] unproven peer supplies without a vote (transition)", "peer", peerID, "err", err)
+			issuer = nil
+		case err != nil:
 			refuse("trust gate: " + err.Error())
 			return
 		}

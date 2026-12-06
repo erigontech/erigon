@@ -18,6 +18,7 @@ package manifest_exchange
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -30,10 +31,15 @@ import (
 
 // TrustConfigFor builds the consumer trust gate from a trust-root spec (the compiled-in default
 // of chain when spec is empty). A gate without a root verifies no credential, so no advertisement
-// would ever count as a vote; that is refused here rather than left to stall.
-func TrustConfigFor(chain, spec, identityLogDir, ratchetPath, documentDir string, fetcher SidecarFetcher, cutBlock uint64) (*TrustConfig, error) {
+// would ever count as a vote; that is refused here rather than left to stall, except in transition,
+// where the shipped preverified set is canonical without votes and the gate is nil.
+func TrustConfigFor(chain, spec string, posture snapcfg.TrustPosture, identityLogDir, ratchetPath, documentDir string, fetcher SidecarFetcher, cutBlock uint64) (*TrustConfig, error) {
+	transition := snapcfg.InTransition(chain, posture)
 	trustSpec, err := snapcfg.ResolveTrustRoots(chain, spec)
 	if err != nil {
+		if transition && strings.TrimSpace(spec) == "" {
+			return nil, nil
+		}
 		return nil, err
 	}
 	roots, err := snapshotauth.ParseTrustRoots(trustSpec)
@@ -81,6 +87,7 @@ func TrustConfigFor(chain, spec, identityLogDir, ratchetPath, documentDir string
 		TrackCommand:    snapshotauth.CommandActivateTrack,
 		CutBlock:        cutBlock,
 		Ratchet:         ratchet,
+		Transition:      transition,
 	}, nil
 }
 
