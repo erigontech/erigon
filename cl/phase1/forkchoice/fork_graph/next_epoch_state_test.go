@@ -19,9 +19,11 @@ package fork_graph
 import (
 	"bytes"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/spf13/afero"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
@@ -344,4 +346,52 @@ func TestViewNextEpochState(t *testing.T) {
 	require.Equal(t, Success, result)
 	_, found = view(parentRoot, advanced.Slot())
 	require.False(t, found, "taken by the block import")
+}
+
+func TestViewNextEpochStateConcurrentWithAddChainSegment(t *testing.T) {
+	graph, parent, block := newEpochBoundaryGraph(t, tests.GetBellatrixRandom)
+	advanced := precomputedEpochState(t, parent, block)
+	parentRoot := block.Block.ParentRoot
+	wantSlot := advanced.Slot()
+	graph.SetNextEpochState(parentRoot, advanced)
+
+	view := func() bool {
+		found, err := graph.ViewNextEpochState(parentRoot, wantSlot, func(s *state.CachingBeaconState) error {
+			assert.Equal(t, wantSlot, s.Slot())
+			_, err := s.HashSSZ()
+			return err
+		})
+		assert.NoError(t, err)
+		return found
+	}
+
+	const viewers = 4
+	var (
+		wg      sync.WaitGroup
+		started sync.WaitGroup
+		done    = make(chan struct{})
+	)
+	started.Add(viewers)
+	for range viewers {
+		wg.Go(func() {
+			assert.True(t, view(), "the state is set before the import starts")
+			started.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					view()
+				}
+			}
+		})
+	}
+	started.Wait()
+
+	_, result, err := graph.AddChainSegment(block, true)
+	close(done)
+	wg.Wait()
+	require.NoError(t, err)
+	require.Equal(t, Success, result)
+	require.False(t, view(), "taken by the block import")
 }

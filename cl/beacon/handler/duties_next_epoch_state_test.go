@@ -121,7 +121,9 @@ func TestGetDutiesProposerNextEpochUsesPrecomputedState(t *testing.T) {
 
 			t.Run("equivalent", func(t *testing.T) {
 				fixture.setPrecomputed(fixture.headRoot, fixture.advancedTo(t, fixture.headEpoch+1))
-				require.Equal(t, want, fixture.get(t, version, requested))
+				got := fixture.get(t, version, requested)
+				require.Equal(t, want, got)
+				require.Equal(t, fixture.headRoot.String(), got.DependentRoot)
 			})
 			t.Run("used", func(t *testing.T) {
 				precomputed := fixture.advancedTo(t, fixture.headEpoch+1)
@@ -131,6 +133,7 @@ func TestGetDutiesProposerNextEpochUsesPrecomputedState(t *testing.T) {
 				got := fixture.get(t, version, requested)
 				require.Equal(t, sentinel, got.Data[0].ValidatorIndex)
 				require.Equal(t, want.DependentRoot, got.DependentRoot)
+				require.Equal(t, fixture.headRoot.String(), got.DependentRoot)
 			})
 			t.Run("other_parent_root_ignored", func(t *testing.T) {
 				precomputed := fixture.advancedTo(t, fixture.headEpoch+1)
@@ -179,14 +182,18 @@ func TestGetDutiesProposerUsesPrecomputedStateAcrossGloasFork(t *testing.T) {
 			precomputed := fixture.advancedTo(t, forkEpoch)
 			require.Equal(t, clparams.GloasVersion, precomputed.Version())
 			fixture.setPrecomputed(fixture.headRoot, precomputed)
-			require.Equal(t, want, fixture.get(t, "v1", requested))
+			got := fixture.get(t, "v1", requested)
+			require.Equal(t, want, got)
+			require.Equal(t, fixture.headRoot.String(), got.DependentRoot)
 
 			entry := int((requested - forkEpoch) * cfg.SlotsPerEpoch)
 			sentinelState := fixture.advancedTo(t, forkEpoch)
 			sentinel := replaceLookaheadEntry(t, sentinelState, entry)
 			require.NotEqual(t, want.Data[0].ValidatorIndex, sentinel)
 			fixture.setPrecomputed(fixture.headRoot, sentinelState)
-			require.Equal(t, sentinel, fixture.get(t, "v1", requested).Data[0].ValidatorIndex)
+			gotSentinel := fixture.get(t, "v1", requested)
+			require.Equal(t, sentinel, gotSentinel.Data[0].ValidatorIndex)
+			require.Equal(t, fixture.headRoot.String(), gotSentinel.DependentRoot)
 		})
 	}
 }
@@ -245,7 +252,19 @@ func requirePtcSentinelUsed(t *testing.T, result ptcPostResult, want ptcPostResu
 	require.Equal(t, []uint64{sentinel}, atSlot)
 }
 
-func TestPostPtcDutiesNextEpochUsesPrecomputedState(t *testing.T) {
+type ptcNextEpochFixture struct {
+	handler    *ApiHandler
+	fcu        *mock_services2.ForkChoiceStorageMock
+	syncedData synced_data.SyncedData
+	head       *state.CachingBeaconState
+	headRoot   common.Hash
+	headEpoch  uint64
+	requested  uint64
+	validators int
+}
+
+func newPtcNextEpochFixture(t *testing.T) ptcNextEpochFixture {
+	t.Helper()
 	_, _, _, _, headState, handler, _, syncedData, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	previousStateForkEpoch := headState.BeaconConfig().GloasForkEpoch
 	t.Cleanup(func() { headState.BeaconConfig().GloasForkEpoch = previousStateForkEpoch })
@@ -264,17 +283,51 @@ func TestPostPtcDutiesNextEpochUsesPrecomputedState(t *testing.T) {
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 	clock.EXPECT().GetCurrentEpoch().Return(headEpoch + 1).AnyTimes()
 	handler.ethClock = clock
-
-	requested := headEpoch + 2
-	validators := headState.ValidatorLength()
-	advance := func(toEpoch uint64) *state.CachingBeaconState {
-		advanced, err := headState.Copy()
-		require.NoError(t, err)
-		require.NoError(t, transition.DefaultMachine.ProcessSlots(advanced, toEpoch*slotsPerEpoch))
-		_, err = advanced.HashSSZ()
-		require.NoError(t, err)
-		return advanced
+	return ptcNextEpochFixture{
+		handler:    handler,
+		fcu:        fcu,
+		syncedData: syncedData,
+		head:       headState,
+		headRoot:   headRoot,
+		headEpoch:  headEpoch,
+		requested:  headEpoch + 2,
+		validators: headState.ValidatorLength(),
 	}
+}
+
+func (f ptcNextEpochFixture) advance(t *testing.T, toEpoch uint64) *state.CachingBeaconState {
+	t.Helper()
+	advanced, err := f.head.Copy()
+	require.NoError(t, err)
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(advanced, toEpoch*f.handler.beaconChainCfg.SlotsPerEpoch))
+	_, err = advanced.HashSSZ()
+	require.NoError(t, err)
+	return advanced
+}
+
+func (f ptcNextEpochFixture) post(t *testing.T) ptcPostResult {
+	t.Helper()
+	return postPtcDuties(t, f.handler, f.requested, f.validators)
+}
+
+// otherHead returns a head in the same slot with a different PTC for the requested epoch.
+func (f ptcNextEpochFixture) otherHead(t *testing.T) *state.CachingBeaconState {
+	t.Helper()
+	other, err := f.head.Copy()
+	require.NoError(t, err)
+	for i := 0; i < f.validators-1; i += 2 {
+		balance, err := f.head.ValidatorBalance(i + 1)
+		require.NoError(t, err)
+		require.NoError(t, other.SetValidatorBalance(i, balance))
+		require.NoError(t, other.SetValidatorBalance(i+1, 0))
+	}
+	return other
+}
+
+func TestPostPtcDutiesNextEpochUsesPrecomputedState(t *testing.T) {
+	fixture := newPtcNextEpochFixture(t)
+	handler, fcu, headRoot, headEpoch, requested, validators := fixture.handler, fixture.fcu, fixture.headRoot, fixture.headEpoch, fixture.requested, fixture.validators
+	advance := func(toEpoch uint64) *state.CachingBeaconState { return fixture.advance(t, toEpoch) }
 	want := postPtcDuties(t, handler, requested, validators)
 	require.NotEmpty(t, want.Data)
 	requestedSlot := want.Data[0].Slot
@@ -286,6 +339,7 @@ func TestPostPtcDutiesNextEpochUsesPrecomputedState(t *testing.T) {
 		fcu.NextEpochStateParentRoot, fcu.NextEpochState = headRoot, advance(headEpoch+1)
 		got := postPtcDuties(t, handler, requested, validators)
 		require.Equal(t, want.DependentRoot, got.DependentRoot)
+		require.Equal(t, headRoot, got.DependentRoot)
 		require.Equal(t, ptcDutySet(want.Data), ptcDutySet(got.Data))
 	})
 	t.Run("used", func(t *testing.T) {
@@ -293,7 +347,9 @@ func TestPostPtcDutiesNextEpochUsesPrecomputedState(t *testing.T) {
 		sentinel := sentinelValidator(want)
 		setPtcWindowSlot(t, precomputed, requestedSlot, sentinel)
 		fcu.NextEpochStateParentRoot, fcu.NextEpochState = headRoot, precomputed
-		requirePtcSentinelUsed(t, postPtcDuties(t, handler, requested, validators), want, requestedSlot, sentinel)
+		got := postPtcDuties(t, handler, requested, validators)
+		requirePtcSentinelUsed(t, got, want, requestedSlot, sentinel)
+		require.Equal(t, headRoot, got.DependentRoot)
 	})
 	t.Run("other_parent_root_ignored", func(t *testing.T) {
 		precomputed := advance(headEpoch + 1)
@@ -327,6 +383,11 @@ func TestPostPtcDutiesUsePrecomputedStateAcrossGloasFork(t *testing.T) {
 			_, err := precomputed.HashSSZ()
 			require.NoError(t, err)
 			validators := precomputed.ValidatorLength()
+			wantDependentRoot := fixture.headRoot
+			if headDistance == 2 {
+				require.NotEqual(t, fixture.headRoot, fixture.lastPreForkRoot)
+				wantDependentRoot = fixture.lastPreForkRoot
+			}
 
 			for _, requested := range []uint64{fixture.forkEpoch, fixture.forkEpoch + 1} {
 				t.Run(strconv.FormatUint(requested, 10), func(t *testing.T) {
@@ -337,6 +398,7 @@ func TestPostPtcDutiesUsePrecomputedStateAcrossGloasFork(t *testing.T) {
 					fcu.NextEpochStateParentRoot, fcu.NextEpochState = fixture.headRoot, precomputed
 					got := postPtcDuties(t, fixture.handler, requested, validators)
 					require.Equal(t, want.DependentRoot, got.DependentRoot)
+					require.Equal(t, wantDependentRoot, got.DependentRoot)
 					require.Equal(t, ptcDutySet(want.Data), ptcDutySet(got.Data))
 					if requested == fixture.forkEpoch {
 						require.Equal(t, fixture.wantDuties, ptcDutySet(got.Data))
@@ -348,9 +410,118 @@ func TestPostPtcDutiesUsePrecomputedStateAcrossGloasFork(t *testing.T) {
 					sentinel := (want.Data[0].ValidatorIndex + 1) % uint64(validators)
 					setPtcWindowSlot(t, sentinelState, slot, sentinel)
 					fcu.NextEpochState = sentinelState
-					requirePtcSentinelUsed(t, postPtcDuties(t, fixture.handler, requested, validators), want, slot, sentinel)
+					gotSentinel := postPtcDuties(t, fixture.handler, requested, validators)
+					requirePtcSentinelUsed(t, gotSentinel, want, slot, sentinel)
+					require.Equal(t, wantDependentRoot, gotSentinel.DependentRoot)
 				})
 			}
 		})
 	}
+}
+
+// moveHeadInNextEpochStateView makes ViewNextEpochState publish another head, as a head update between the two
+// phases of a handler would, and then serve precomputed (a miss if nil). It restores the first head on cleanup.
+func moveHeadInNextEpochStateView(
+	t *testing.T,
+	fcu *mock_services2.ForkChoiceStorageMock,
+	syncedData synced_data.SyncedData,
+	first *state.CachingBeaconState,
+	firstRoot common.Hash,
+	moved *state.CachingBeaconState,
+	movedRoot common.Hash,
+	precomputed *state.CachingBeaconState,
+) *int {
+	t.Helper()
+	calls := new(int)
+	fcu.ViewNextEpochStateFn = func(parentRoot common.Hash, _ uint64, fn func(*state.CachingBeaconState) error) (bool, error) {
+		*calls++
+		require.Equal(t, firstRoot, parentRoot)
+		require.NoError(t, syncedData.OnHeadStateWithBlockRoot(moved, movedRoot))
+		if precomputed == nil {
+			return false, nil
+		}
+		return true, fn(precomputed)
+	}
+	t.Cleanup(func() {
+		fcu.ViewNextEpochStateFn = nil
+		require.NoError(t, syncedData.OnHeadStateWithBlockRoot(first, firstRoot))
+	})
+	return calls
+}
+
+func TestGetDutiesProposerHeadMovesBeforeNextEpochState(t *testing.T) {
+	fixture := newProposerNextEpochFixture(t, 0)
+	cfg := fixture.handler.beaconChainCfg
+	setDutiesClockEpoch(fixture.handler, fixture.headEpoch+1)
+	requested := fixture.headEpoch + 2
+	syncedData := fixture.handler.syncedData
+
+	moved, err := fixture.head.Copy()
+	require.NoError(t, err)
+	for i := range int(cfg.EpochsPerHistoricalVector) {
+		require.NoError(t, moved.SetRandaoMixAt(i, common.Hash{0xaa, byte(i)}))
+	}
+	movedRoot := common.Hash{0x77}
+
+	for _, version := range []string{"v1", "v2"} {
+		t.Run(version, func(t *testing.T) {
+			fixture.setPrecomputed(common.Hash{}, nil)
+			wantFirst := fixture.get(t, version, requested)
+			require.NoError(t, syncedData.OnHeadStateWithBlockRoot(moved, movedRoot))
+			wantMoved := fixture.get(t, version, requested)
+			require.NoError(t, syncedData.OnHeadStateWithBlockRoot(fixture.head, fixture.headRoot))
+			require.NotEqual(t, wantFirst.Data, wantMoved.Data)
+			require.Equal(t, movedRoot.String(), wantMoved.DependentRoot)
+
+			t.Run("miss_serves_new_head", func(t *testing.T) {
+				calls := moveHeadInNextEpochStateView(t, fixture.fcu, syncedData, fixture.head, fixture.headRoot, moved, movedRoot, nil)
+				require.Equal(t, wantMoved, fixture.get(t, version, requested))
+				require.Equal(t, 1, *calls)
+			})
+			t.Run("hit_serves_first_head", func(t *testing.T) {
+				precomputed := fixture.advancedTo(t, fixture.headEpoch+1)
+				sentinel := replaceLookaheadEntry(t, precomputed, int(cfg.SlotsPerEpoch))
+				fixture.setPrecomputed(fixture.headRoot, precomputed)
+				wantHit := fixture.get(t, version, requested)
+				require.Equal(t, sentinel, wantHit.Data[0].ValidatorIndex)
+				require.Equal(t, fixture.headRoot.String(), wantHit.DependentRoot)
+
+				calls := moveHeadInNextEpochStateView(t, fixture.fcu, syncedData, fixture.head, fixture.headRoot, moved, movedRoot, precomputed)
+				require.Equal(t, wantHit, fixture.get(t, version, requested))
+				require.Equal(t, 1, *calls)
+			})
+		})
+	}
+}
+
+func TestPostPtcDutiesHeadMovesBeforeNextEpochState(t *testing.T) {
+	fixture := newPtcNextEpochFixture(t)
+	moved := fixture.otherHead(t)
+	movedRoot := common.Hash{0x52}
+
+	fixture.fcu.NextEpochState = nil
+	wantFirst := fixture.post(t)
+	require.NoError(t, fixture.syncedData.OnHeadStateWithBlockRoot(moved, movedRoot))
+	wantMoved := fixture.post(t)
+	require.NoError(t, fixture.syncedData.OnHeadStateWithBlockRoot(fixture.head, fixture.headRoot))
+	require.NotEqual(t, ptcDutySet(wantFirst.Data), ptcDutySet(wantMoved.Data))
+	require.Equal(t, movedRoot, wantMoved.DependentRoot)
+
+	t.Run("miss_serves_new_head", func(t *testing.T) {
+		calls := moveHeadInNextEpochStateView(t, fixture.fcu, fixture.syncedData, fixture.head, fixture.headRoot, moved, movedRoot, nil)
+		got := fixture.post(t)
+		require.Equal(t, movedRoot, got.DependentRoot)
+		require.Equal(t, ptcDutySet(wantMoved.Data), ptcDutySet(got.Data))
+		require.Equal(t, 1, *calls)
+	})
+	t.Run("hit_serves_first_head", func(t *testing.T) {
+		precomputed := fixture.advance(t, fixture.headEpoch+1)
+		sentinel := (wantFirst.Data[0].ValidatorIndex + 1) % uint64(fixture.validators)
+		setPtcWindowSlot(t, precomputed, wantFirst.Data[0].Slot, sentinel)
+		calls := moveHeadInNextEpochStateView(t, fixture.fcu, fixture.syncedData, fixture.head, fixture.headRoot, moved, movedRoot, precomputed)
+		got := fixture.post(t)
+		requirePtcSentinelUsed(t, got, wantFirst, wantFirst.Data[0].Slot, sentinel)
+		require.Equal(t, fixture.headRoot, got.DependentRoot)
+		require.Equal(t, 1, *calls)
+	})
 }
