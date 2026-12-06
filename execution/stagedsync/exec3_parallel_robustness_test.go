@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	commonerrors "github.com/erigontech/erigon/common/errors"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -776,6 +777,25 @@ func TestExecLoopShouldExitPriority(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExecLoopStopEndsBatchOnCatchupBlockUnderLimit(t *testing.T) {
+	defer func(prev bool) { dbg.BALDrivenCommitment = prev }(dbg.BALDrivenCommitment)
+	dbg.BALDrivenCommitment = true
+
+	pe := &parallelExecutor{maxBlockNum: 99}
+	pe.rs = state.NewStateV3Buffered(state.NewStateV3(nil, false, log.New()))
+	pe.cfg.batchSize = 1000
+
+	pe.unfoldedSize.Store(10 * unfoldedWriteSizeEstimate)
+	terminal, startCatchup := pe.execLoopStop(&blockResult{BlockNum: 5}, false)
+	require.False(t, terminal)
+	require.True(t, startCatchup, "the estimate crosses the limit")
+
+	pe.unfoldedSize.Store(0)
+	terminal, startCatchup = pe.execLoopStop(&blockResult{BlockNum: 6}, true)
+	require.True(t, terminal, "the catch-up block must end the batch with the estimate under the limit")
+	require.False(t, startCatchup)
 }
 
 // TestApplyLoopCloseIsClean pins the no-stop-cause apply-loop close

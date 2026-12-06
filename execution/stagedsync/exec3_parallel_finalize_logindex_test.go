@@ -24,6 +24,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
@@ -300,6 +301,59 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 	_, kept := recorded.GetNonce(created)
 	require.True(t, kept, "the worker's writes must be recorded")
 	require.Equal(t, 1, workerWrites.Count(), "the worker's write-set must stay as the worker left it")
+}
+
+// Code has no fixed size, so the batch-size estimate must count a published code
+// write by its length: otherwise the cut depends on when the apply loop folds it.
+func TestBatchSizeEstimateCountsUnfoldedCode(t *testing.T) {
+	defer func(p bool) { dbg.BatchCommitments = p }(dbg.BatchCommitments)
+	dbg.BatchCommitments = false
+	db := newResumeTestDB(t)
+	sender := senderIsCoinbaseKey.rawAddress
+	seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
+		acc := accounts.NewAccount()
+		acc.Balance = *uint256.NewInt(1_000_000_000)
+		return putter.DomainPut(kv.AccountsDomain, sender[:], accounts.SerialiseV3(&acc), 0, nil)
+	})
+	rwTx, domains := temporaltest.NewTestTxSD(t, db)
+	pe := newParallelLogIndexTestExec(db, domains, 0)
+
+	recipient := common.HexToAddress("0xc0de")
+	tasks := newLogIndexTestTasks(pe.cfg.chainConfig)
+	signed, err := types.SignTx(&types.LegacyTx{
+		CommonTx: types.CommonTx{To: &recipient, GasLimit: 21_000},
+		GasPrice: *uint256.NewInt(1),
+	}, *types.MakeSigner(pe.cfg.chainConfig, 1, 0), senderIsCoinbaseKey.key)
+	require.NoError(t, err)
+	for i, task := range tasks {
+		task.TxIndex = i
+		task.Txs = types.Transactions{signed}
+	}
+	be, applyResults := newLogIndexTestBlock(tasks)
+	regular := be.tasks[0]
+
+	contract := accounts.InternAddress(recipient)
+	workerWrites := &state.WriteSet{}
+	workerWrites.SetCode(contract, &state.VersionedWrite[accounts.Code]{
+		WriteHeader: state.WriteHeader{Address: contract, Path: state.CodePath, Version: regular.Version()},
+		Val:         accounts.NewCode(make([]byte, 8*1024)),
+	})
+	be.blockState.FlushWrites(workerWrites, false)
+
+	be.execTasks.setInProgress(0)
+	_, err = be.nextResult(t.Context(), pe, &exec.TxResult{
+		TxTask: regular,
+		TxOut:  workerWrites,
+		ExecutionResult: evmtypes.ExecutionResult{
+			ReceiptGasUsed: 21_000,
+			TxnGasUsage:    mdgas.TxnGasUsage{BlockExecutionGasUsed: 21_000},
+		},
+	}, rwTx)
+	require.NoError(t, err)
+
+	beforeFold := pe.batchSizeEstimate()
+	foldLogIndexTestResults(t, pe, rwTx, applyResults)
+	require.GreaterOrEqual(t, beforeFold, domains.Size(), "the estimate must cover what folding adds to sd.mem")
 }
 
 func TestParallelFinalizeSystemCallReadsOverlayHeader(t *testing.T) {

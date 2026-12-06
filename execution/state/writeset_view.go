@@ -35,6 +35,18 @@ type WriteSetView interface {
 
 var _ WriteSetView = (*WriteSet)(nil)
 
+// CodeBytes is the total length of the code writes in ws.
+func CodeBytes(ws WriteSetView) int {
+	if !ws.hasPath(CodePath) {
+		return 0
+	}
+	n := 0
+	for _, vw := range ws.Codes() {
+		n += vw.Val.Len()
+	}
+	return n
+}
+
 func accountChangeAddrs(ws WriteSetView) iter.Seq[accounts.Address] {
 	return func(yield func(accounts.Address) bool) {
 		for a := range ws.Balances() {
