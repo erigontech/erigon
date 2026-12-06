@@ -1511,10 +1511,10 @@ func (sd *SharedDomains) getLatest(domain kv.Domain, tx kv.TemporalTx, k []byte,
 		v = bytes.Clone(v)
 	}
 
-	// A bounded read observes a staged unwind, not stable committed state. An absent
-	// account read by execution is rarely read again, so its cache insert would cost
-	// more than it saves.
-	if willFill && (domain != kv.AccountsDomain || len(v) != 0) {
+	// Execution rarely reads an absent account again: caching it costs more than it saves.
+	accountIsAbsent := domain == kv.AccountsDomain && len(v) == 0
+	// A bounded read observes a staged unwind, not stable committed state.
+	if willFill && !accountIsAbsent {
 		readTxNum := step.LastTxNum(sd.StepSize())
 		if !kv.UnderlyingTxIsWritable(tx) {
 			readTxNum = cache.ClampFillTxNum(tx.Debug(), domain, readTxNum)
