@@ -279,3 +279,11 @@ func TestCustomConfigOmittingAddedKeysUsesMainnetDefaults(t *testing.T) {
 		require.JSONEq(t, string(mainnetSpec[key]), string(spec[key]), key)
 	}
 }
+
+func TestGetSpecOmitsRemovedHezeEntries(t *testing.T) {
+	network, config, _, err := clparams.GetConfigsByNetworkName("mainnet")
+	require.NoError(t, err)
+	spec := specData(t, config, network)
+	require.NotContains(t, spec, "INCLUSION_LIST_COMMITTEE_SIZE")
+	require.NotContains(t, spec, "MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_HEZE")
+}

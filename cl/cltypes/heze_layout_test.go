@@ -17,7 +17,9 @@
 package cltypes
 
 import (
+	"encoding/binary"
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -251,4 +253,29 @@ func TestSignedBeaconBlockEncodingSizeMatchesEncoding(t *testing.T) {
 			require.Equal(t, len(encoded)-100, blk.Block.EncodingSizeSSZ())
 		})
 	}
+}
+
+func TestHezeBidRejectsInclusionListBitsLayout(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	heze := NewBeaconBody(cfg, clparams.HezeVersion).SignedExecutionPayloadBid
+	heze.Message.BlobKzgCommitments.Append(&KZGCommitment{1})
+
+	encoded, err := json.Marshal(heze.Message)
+	require.NoError(t, err)
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(encoded, &fields))
+	require.NotContains(t, fields, "inclusion_list_bits")
+
+	const (
+		messageStart     = 100 // 4-byte message offset + 96-byte signature
+		blobOffsetField  = messageStart + 188
+		fixedSectionSize = messageStart + 224
+	)
+	gloas, err := heze.EncodeSSZ(nil)
+	require.NoError(t, err)
+	old := slices.Concat(gloas[:fixedSectionSize], []byte{0, 0}, gloas[fixedSectionSize:])
+	binary.LittleEndian.PutUint32(old[blobOffsetField:], binary.LittleEndian.Uint32(old[blobOffsetField:])+2)
+
+	require.NoError(t, (&SignedExecutionPayloadBid{}).DecodeSSZStrict(gloas, int(clparams.HezeVersion)))
+	require.Error(t, (&SignedExecutionPayloadBid{}).DecodeSSZStrict(old, int(clparams.HezeVersion)))
 }
