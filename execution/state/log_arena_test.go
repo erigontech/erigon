@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -133,30 +134,9 @@ func TestAddLogKeepsCallerTxAndBlockHash(t *testing.T) {
 	require.Equal(t, common.HexToHash("0xad"), logs[0].BlockHash)
 }
 
-// A reverted entry goes back to the pool, and Data past the per-entry cap does
-// not go with it.
-func TestRevertDropsOversizedLogData(t *testing.T) {
-	t.Parallel()
-
-	ts := New(nil)
-	ts.WithTxContext(1, 0)
-
-	snap := ts.PushSnapshot()
-	ts.AddLog(&types.Log{
-		Address: common.HexToAddress("0x1"),
-		Data:    make([]byte, maxPooledLogDataCap+1),
-	})
-	ts.RevertToSnapshot(snap, nil)
-
-	ts.Reset()
-	ts.WithTxContext(2, 0)
-	lp := ts.AllocLog(common.HexToAddress("0x2"), 0, 1)
-	require.LessOrEqual(t, cap(lp.Data), maxPooledLogDataCap)
-}
-
 // Entries survive Reset for reuse, so retention belongs to the TransactionState
 // and not to one block: a burst of logs at a fresh tx index every block would
-// otherwise add a high-water mark per block. The pool is the whole of it.
+// otherwise add a high-water mark per block.
 func TestResetBoundsRetainedLogMemory(t *testing.T) {
 	t.Parallel()
 
@@ -170,17 +150,11 @@ func TestResetBoundsRetainedLogMemory(t *testing.T) {
 		ts.Reset()
 	}
 
-	require.LessOrEqual(t, len(ts.logs.pool), maxPooledLogEntries)
-	require.LessOrEqual(t, ts.logs.poolBytes, maxPooledLogBytes)
-
-	// The run keeps its array, but every entry is in the pool.
-	entries, _, dataBytes := retainedLogs(ts)
-	require.Zero(t, entries, "entries live outside the pool")
-	require.Zero(t, dataBytes)
+	require.Empty(t, ts.logs.entries)
+	require.Len(t, releasedLogs(ts), burst, "one block's burst, not one per block")
 }
 
-// A transaction that fits the pool costs no entry the next time round. The pool
-// hands them back in its own order, so what is pinned is the set, not the place.
+// A transaction that fits the arena costs no entry the next time round.
 func TestResetKeepsLogsWithinBudget(t *testing.T) {
 	t.Parallel()
 
@@ -202,9 +176,9 @@ func TestResetKeepsLogsWithinBudget(t *testing.T) {
 	}
 }
 
-// poolBytes is what the pool admits itself against, so it has to match the Data
-// the pooled entries actually hold, through emit, revert and reset.
-func TestLogPoolBytesMatchPooledData(t *testing.T) {
+// bufferBytes is what reset weighs against maxKeptLogBytes, so it has to match
+// the Topics and Data the entries actually hold, through emit, revert and reset.
+func TestLogBufferBytesMatchEntries(t *testing.T) {
 	t.Parallel()
 
 	ts := New(nil)
@@ -215,6 +189,7 @@ func TestLogPoolBytesMatchPooledData(t *testing.T) {
 			for i := range txIndex%3 + 1 {
 				ts.AddLog(&types.Log{
 					Address: common.HexToAddress("0x1"),
+					Topics:  make([]common.Hash, (txIndex+i)%5),
 					Data:    make([]byte, 32*(i+1)),
 				})
 			}
@@ -224,22 +199,20 @@ func TestLogPoolBytesMatchPooledData(t *testing.T) {
 			ts.Reset()
 
 			held := 0
-			for _, lp := range ts.logs.pool {
-				held += cap(lp.Data)
+			for _, lp := range releasedLogs(ts) {
+				held += cap(lp.Topics)*length.Hash + cap(lp.Data)
 			}
-			require.Equal(t, held, ts.logs.poolBytes, "block %d tx %d", blockNum, txIndex)
-			require.LessOrEqual(t, ts.logs.poolBytes, maxPooledLogBytes)
-			require.LessOrEqual(t, len(ts.logs.pool), maxPooledLogEntries)
+			require.Equal(t, held, ts.logs.bufferBytes, "block %d tx %d", blockNum, txIndex)
 		}
 	}
 }
 
-// A block of large logs is what the pool is for: the transactions run one after
+// A block of large logs is what reuse is for: the transactions run one after
 // another, so one buffer serves them all instead of one per transaction.
 func TestLogPoolReusesLargeDataAcrossTxs(t *testing.T) {
 	t.Parallel()
 
-	const dataSize = maxPooledLogDataCap / 2
+	const dataSize = maxLogBytesPerTxn / 4
 	ts := New(nil)
 	ts.WithTxContext(1, 0)
 	first := ts.AllocLog(common.HexToAddress("0x1"), 0, dataSize)
@@ -253,7 +226,7 @@ func TestLogPoolReusesLargeDataAcrossTxs(t *testing.T) {
 		require.Equal(t, firstData, &lp.Data[0], "tx %d reallocated the buffer", txIndex)
 		ts.Reset()
 	}
-	require.Len(t, ts.logs.pool, 1)
+	require.Len(t, releasedLogs(ts), 1)
 }
 
 // A transaction that spends its whole gas on log data leaves buffers the next
@@ -275,47 +248,39 @@ func TestLogPoolReusesTxMaxLogDataAcrossTxs(t *testing.T) {
 	}
 }
 
-// Data past the per-entry cap is not pooled: one buffer that size would take the
-// whole budget and leave nothing for the small entries.
-func TestLogPoolRejectsOversizedData(t *testing.T) {
+// A run holding more than maxKeptLogBytes, in entries or in buffers, is dropped
+// whole at reset, so one outlier does not pin its memory for every later
+// transaction.
+func TestResetDropsARunPastTheCap(t *testing.T) {
 	t.Parallel()
 
-	ts := New(nil)
-	ts.WithTxContext(1, 0)
-	ts.AllocLog(common.HexToAddress("0x1"), 0, maxPooledLogDataCap+1)
-	ts.Reset()
-
-	require.Len(t, ts.logs.pool, 1, "the entry is small enough to keep")
-	require.Zero(t, ts.logs.poolBytes, "its Data is not")
-	require.Nil(t, ts.logs.pool[0].Data)
-}
-
-// An outlier must not leave the array that held it behind.
-func TestResetDropsOutsizedLogSlots(t *testing.T) {
-	t.Parallel()
-
-	ts := New(nil)
-	ts.WithTxContext(1, 0)
-	for range maxRetainedLogSlots + 1 {
-		ts.AllocLog(common.HexToAddress("0x1"), 0, 8)
+	for name, emit := range map[string]func(*TransactionState){
+		"entries": func(ts *TransactionState) {
+			for range maxKeptLogBytes/logEntryBytes + 1 {
+				ts.AllocLog(common.HexToAddress("0x1"), 0, 0)
+			}
+		},
+		"data": func(ts *TransactionState) { ts.AllocLog(common.HexToAddress("0x1"), 0, maxKeptLogBytes) },
+	} {
+		ts := New(nil)
+		ts.WithTxContext(1, 0)
+		emit(ts)
+		ts.Reset()
+		require.Zero(t, cap(ts.logs.entries), name)
+		require.Zero(t, ts.logs.bufferBytes, name)
 	}
-	require.Greater(t, cap(ts.logs.entries), maxRetainedLogSlots)
-
-	ts.Reset()
-	require.Zero(t, cap(ts.logs.entries))
 }
 
-func retainedLogs(ts *TransactionState) (entries, slotCap, dataBytes int) {
+// releasedLogs is what the arena keeps for reuse: the entries past the run.
+func releasedLogs(ts *TransactionState) types.Logs {
+	var released types.Logs
 	run := ts.logs.entries
-	slotCap = cap(run)
-	for _, lp := range run[:cap(run)] {
-		if lp == nil {
-			continue
+	for _, lp := range run[len(run):cap(run)] {
+		if lp != nil {
+			released = append(released, lp)
 		}
-		entries++
-		dataBytes += cap(lp.Data)
 	}
-	return entries, slotCap, dataBytes
+	return released
 }
 
 func TestRevertKeepsNormalLogBufferForReuse(t *testing.T) {
@@ -510,6 +475,16 @@ func TestLogIndexIsBlockWide(t *testing.T) {
 	require.Empty(t, rs.Logs())
 }
 
+// A traced transaction resumes the block's log numbering on a new ReceiptState.
+func TestResumedLogIndexSurvivesTheFirstLog(t *testing.T) {
+	t.Parallel()
+
+	var rs ReceiptState
+	rs.ResumeLogIndexAt(7)
+	rs.CommitLogs(types.Logs{{Address: common.Address{0x01}}})
+	require.Equal(t, hexutil.Uint(7), rs.Logs()[0].Index)
+}
+
 // Reading a transaction the run has moved past would answer empty, which a
 // receipt records as "emitted no logs" - so it panics instead. A transaction that
 // simply emitted nothing is newer than the tail, not older, so it stays legal.
@@ -541,19 +516,17 @@ func TestGetLogsOfPastTxPanicsWithoutAsserts(t *testing.T) {
 	require.Panics(t, func() { ts.GetRawLogs(2) }, "tx 2 is older than the tail")
 }
 
-// Whatever the traffic looks like, one arena holds a bounded amount: the pool,
-// and the one array the run left behind. This is the invariant a shape-specific
-// leak breaks — logs parked per tx index, an array kept because one block was
-// wide, Data kept because one log was large.
+// Whatever the traffic looks like, one arena keeps at most maxKeptLogBytes
+// between resets.
 func TestArenaRetentionStaysBounded(t *testing.T) {
 	t.Parallel()
 
 	shapes := []struct{ txs, logsPerTx, dataSize int }{
-		{200, 3, 96},                        // ordinary
-		{1500, 1, 32},                       // wide: many tx indexes
-		{2, maxRetainedLogSlots + 1000, 8},  // deep: one transaction outgrows the run's array
-		{20, 2, maxPooledLogDataCap + 1000}, // Data past what the pool admits
-		{8, 40, maxPooledLogBytes / 32},     // Data that fits alone but not together
+		{200, 3, 96},                    // ordinary
+		{1500, 1, 32},                   // wide: many tx indexes
+		{2, maxLogsPerTxn + 1000, 8},    // deep: one transaction past its gas
+		{20, 2, maxLogBytesPerTxn},      // large Data
+		{8, 40, maxLogBytesPerTxn / 32}, // Data that adds up
 		{800, 2, 256},
 	}
 	ts := New(nil)
@@ -565,30 +538,104 @@ func TestArenaRetentionStaysBounded(t *testing.T) {
 				ts.AllocLog(common.HexToAddress("0x1"), 2, s.dataSize)
 			}
 			ts.Reset()
+			require.LessOrEqual(t, ts.logs.keptBytes(), maxKeptLogBytes)
 		}
 	}
-
-	slotBytes := cap(ts.logs.entries) * 8
-	require.LessOrEqual(t, slotBytes, maxRetainedLogSlots*8, "the run's array")
-	require.LessOrEqual(t, len(ts.logs.pool), maxPooledLogEntries, "pooled entries")
-	require.LessOrEqual(t, ts.logs.poolBytes, maxPooledLogBytes, "pooled Data")
-
-	held := slotBytes + len(ts.logs.pool)*304 + ts.logs.poolBytes
-	require.Less(t, held, 4<<20, "an arena holds %dKB after mixed traffic", held/1024)
 }
 
-func TestOnLogIndexAcrossReusedTransactionState(t *testing.T) {
+func emitMaxLogs(ts *TransactionState, txIndex int) {
+	ts.WithTxContext(1, txIndex)
+	for range maxLogsPerTxn {
+		ts.AllocLog(common.Address{0x01}, 0, 0)
+	}
+}
+
+// A transaction that fills its log budget and then reverts is how a log-heavy
+// transaction runs out of gas, so the next one must reuse the entries rather than
+// allocate them again. Not parallel: it counts the process's allocations.
+func TestRevertedMaxLogTxReusesItsEntries(t *testing.T) {
+	ts := New(nil)
+	txIndex := 0
+	emitAndRevert := func() {
+		ts.ResetLogs()
+		snap := ts.PushSnapshot()
+		emitMaxLogs(ts, txIndex)
+		ts.RevertToSnapshot(snap, nil)
+		txIndex++
+	}
+	emitAndRevert()
+	require.LessOrEqual(t, ts.logs.keptBytes(), maxKeptLogBytes, "a full transaction fits the cap")
+	require.Zero(t, testing.AllocsPerRun(10, emitAndRevert))
+}
+
+// Released entries are reused in place with their old contents, so neither a
+// later transaction nor the next TransactionState may see a reverted log.
+func TestRevertedLogsDoNotReachALaterTx(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(NewNoopReader())
-	var indices []uint
-	ibs.SetHooks(&tracing.Hooks{OnLog: func(l *types.Log) { indices = append(indices, uint(l.Index)) }})
+	ts := New(nil)
+	ts.WithTxContext(1, 0)
+	snap := ts.PushSnapshot()
+	for i := range 100 {
+		ts.AddLog(&types.Log{Address: common.Address{0x01}, Topics: []common.Hash{{byte(i)}}, Data: []byte{byte(i), 1, 2}})
+	}
+	ts.RevertToSnapshot(snap, nil)
+	require.Empty(t, ts.GetRawLogs(0))
+	require.Nil(t, ts.Logs())
 
-	ibs.WithTxContext(1, 0)
-	ibs.AddLog(&types.Log{Address: common.Address{0x11}})
-	ibs.EndTransaction()
-	ibs.WithTxContext(1, 1)
-	ibs.AddLog(&types.Log{Address: common.Address{0x22}})
+	ts.WithTxContext(1, 1)
+	ts.AddLog(&types.Log{Address: common.Address{0x02}})
+	only := func(logs types.Logs, addr common.Address, txIndex uint) {
+		t.Helper()
+		require.Len(t, logs, 1)
+		require.Equal(t, addr, logs[0].Address)
+		require.Empty(t, logs[0].Topics)
+		require.Empty(t, logs[0].Data)
+		require.Equal(t, hexutil.Uint(txIndex), logs[0].TxIndex)
+		require.Zero(t, logs[0].Index)
+	}
+	only(ts.Logs(), common.Address{0x02}, 1)
 
-	require.Equal(t, []uint{0, 1}, indices)
+	snap = ts.PushSnapshot()
+	ts.AddLog(&types.Log{Address: common.Address{0x03}, Topics: []common.Hash{{0xff}}, Data: []byte{0xff}})
+	ts.RevertToSnapshot(snap, nil)
+	ts.Close()
+
+	next := New(nil)
+	require.Nil(t, next.Logs())
+	next.WithTxContext(2, 0)
+	next.AddLog(&types.Log{Address: common.Address{0x04}})
+	only(next.Logs(), common.Address{0x04}, 0)
+}
+
+// Logs handed to a caller stay as they were while the entry behind them is
+// reused by a later transaction and by the next TransactionState.
+func TestReceiptLogsOutliveEntryReuse(t *testing.T) {
+	t.Parallel()
+
+	ts := New(nil)
+	ts.WithTxContext(1, 0)
+	ts.AddLog(&types.Log{Address: common.Address{0x01}, Topics: []common.Hash{{0xaa}}, Data: []byte{1, 2, 3}})
+	receipt := ts.GetLogs(0, common.Hash{0xde}, 1, common.Hash{0xad})
+	held := map[string]types.Logs{"GetLogs": receipt, "GetRawLogs": ts.GetRawLogs(0), "LogsSince": ts.LogsSince(0)}
+	entry := ts.logs.entries[0]
+
+	overwrite := func(ts *TransactionState) *types.Log {
+		ts.WithTxContext(2, 0)
+		lp := ts.AllocLog(common.Address{0x02}, 1, 3)
+		lp.Topics[0] = common.Hash{0xbb}
+		copy(lp.Data, []byte{9, 9, 9})
+		return lp
+	}
+	ts.Reset()
+	require.Same(t, entry, overwrite(ts))
+	ts.Close()
+	overwrite(New(nil))
+
+	for name, logs := range held {
+		require.Equal(t, common.Address{0x01}, logs[0].Address, name)
+		require.Equal(t, []common.Hash{{0xaa}}, logs[0].Topics, name)
+		require.Equal(t, hexutil.Bytes{1, 2, 3}, logs[0].Data, name)
+	}
+	require.Equal(t, common.Hash{0xde}, receipt[0].TxHash)
 }

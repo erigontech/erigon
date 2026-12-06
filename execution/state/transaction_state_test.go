@@ -1398,6 +1398,18 @@ func TestReleasePooledKeepsAnOversizedStateOutOfThePool(t *testing.T) {
 	require.NotSame(t, ts, NewPooled(NewNoopReader()))
 }
 
+func TestReleasePooledDropsALargeLogArena(t *testing.T) {
+	p := withSlotPool(t)
+	ts := NewPooled(NewNoopReader())
+	ts.WithTxContext(1, 0)
+	for range 64 {
+		ts.AddLog(&types.Log{Address: common.HexToAddress("0x1"), Data: make([]byte, 64<<10)})
+	}
+	ReleasePooled(ts)
+	require.Same(t, ts, p.held)
+	require.LessOrEqual(t, ts.logs.keptBytes(), maxPooledLogBytes)
+}
+
 func TestPooledStateRoundTripIsLikeNew(t *testing.T) {
 	ts := NewPooled(NewNoopReader())
 	ts.WithTxContext(5, 2)
