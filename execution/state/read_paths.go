@@ -54,9 +54,10 @@ func (ts *TransactionState) originStorageDirect(addr accounts.Address, key accou
 	return res, nil
 }
 
-// originCodeDirect reads an account's pre-block origin code bytes straight from the
-// state reader, no stateObject. A contract this tx created has no code until SetCode
-// runs, so it reads empty rather than a prior incarnation's bytes.
+// originCodeDirect reads code from the backing state without loading a stateObject.
+// During parallel execution, that state can include writes from earlier transactions
+// in the same block. A contract created by this transaction has empty origin code
+// even if a previous contract at the same address had code.
 func (ts *TransactionState) originCodeDirect(addr accounts.Address) (accounts.Code, error) {
 	if cc, ok := ts.ownCreateContract(addr); ok && cc {
 		return accounts.EmptyCode, nil
