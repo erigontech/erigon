@@ -389,6 +389,10 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 				},
 				ActionFunc: func(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) error {
 					if err := saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, cfg.state.Slot(), &cfg.savedFinalizedRoot); err != nil {
+						// The stage graph re-runs this stage right away, so wait before a failed save is retried.
+						if sleepErr := common.Sleep(ctx, time.Second); sleepErr != nil {
+							return errors.Join(err, sleepErr)
+						}
 						return err
 					}
 					stateRoot, err := cfg.state.HashSSZ()
