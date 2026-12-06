@@ -433,7 +433,7 @@ func applyWithdrawals(s abstract.BeaconState, withdrawals *solid.ListSSZ[*cltype
 		// [Modified in Gloas:EIP7732]
 		if s.Version() >= clparams.GloasVersion && state.IsBuilderIndex(w.Validator) {
 			builderIndex := state.ConvertValidatorIndexToBuilderIndex(w.Validator)
-			if builders == nil || int(builderIndex) >= builders.Len() {
+			if builders == nil || builderIndex >= uint64(builders.Len()) {
 				buildersLen := 0
 				if builders != nil {
 					buildersLen = builders.Len()

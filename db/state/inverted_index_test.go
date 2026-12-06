@@ -621,6 +621,28 @@ func TestInvIndexCollationBuild(t *testing.T) {
 	}
 }
 
+func TestInvIndexWriterAddAfterDetachReachesDB(t *testing.T) {
+	t.Parallel()
+	db, ii := testDbAndInvertedIndex(t, 16)
+	ctx := t.Context()
+	tx, err := db.BeginRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	ic := ii.beginForTests()
+	defer ic.Close()
+	writer := ic.NewWriter(db)
+	defer writer.close()
+
+	require.NoError(t, writer.Add([]byte("key1"), 5))
+	writer.detach().close()
+	require.NoError(t, writer.Add([]byte("key1"), 5))
+	require.NoError(t, writer.Flush(ctx, tx))
+
+	v, err := tx.GetOne(ii.ValuesTable, []byte("key1"))
+	require.NoError(t, err)
+	require.NotNil(t, v)
+}
+
 func TestInvIndexAfterPrune(t *testing.T) {
 	t.Parallel()
 	logEvery := time.NewTicker(30 * time.Second)
