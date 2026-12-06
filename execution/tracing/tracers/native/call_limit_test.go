@@ -178,7 +178,7 @@ func TestFlatCallTracerOmittedPrecompileCalls(t *testing.T) {
 }
 
 // A flat frame keeps its trace address, an index for each level of its depth, so the flat tracer counts 8 bytes a level
-// besides the frame, and its result stays within what it counts at any depth.
+// besides the frame. At depth 200, where the trace address is most of a frame, its result stays within that count.
 func TestFlatCallTracerCountsTraceAddress(t *testing.T) {
 	const depth, leaves = 200, 2000
 	calls := slices.Repeat([]tracedCall{{typ: vm.CALL, to: accounts.ZeroAddress}}, leaves)
