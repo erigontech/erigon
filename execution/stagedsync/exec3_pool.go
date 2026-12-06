@@ -82,7 +82,7 @@ type taskPool struct {
 // Test hooks; nil in production.
 var (
 	poolOnRoTxOpen func()
-	poolOnRun      func(runs int)
+	poolOnRun      func(txIndex, runs int)
 )
 
 func newTaskPool(pe *parallelExecutor, base []*exec.WorkerContext) *taskPool {
@@ -159,15 +159,8 @@ func (pe *parallelExecutor) dispatchPoolTask(be *blockExecutor, tv *exec.TxTask)
 	pe.pool.push(pt)
 }
 
-func (pt *poolTask) send(p *taskPool, r *exec.TxResult) {
-	select {
-	case p.pe.results <- r:
-	case <-p.pe.workersCtx.Done():
-	}
-}
-
 func (pt *poolTask) sendOperational(p *taskPool, err error) {
-	pt.send(p, &exec.TxResult{TxTask: pt.tv, Err: err, Operational: true})
+	p.pe.commit(&exec.TxResult{TxTask: pt.tv, Err: err, Operational: true})
 }
 
 func (pt *poolTask) bumpInc(p *taskPool) bool {
@@ -265,7 +258,7 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 		}
 	}
 	if poolOnRun != nil {
-		poolOnRun(int(tv.Incarnation) + 1)
+		poolOnRun(tv.Index, int(tv.Incarnation)+1)
 	}
 	result := wk.w.RunTxTask(pt.tv)
 	// Occupancy accounting sums every incarnation's exec CPU (including aborts);
@@ -301,7 +294,7 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	}
 	if result.Err != nil {
 		if finalExec {
-			pt.send(p, result)
+			p.pe.commit(result)
 			return false
 		}
 		p.pe.reruns[rerunError].Add(1)
@@ -335,7 +328,7 @@ func (pt *poolTask) rerunTarget(t int) (int, bool) {
 }
 
 func (pt *poolTask) publish(p *taskPool) bool {
-	pt.send(p, pt.result)
+	p.pe.commit(pt.result)
 	pt.result = nil
 	pt.next = psReexec
 	pt.mu.Lock()
