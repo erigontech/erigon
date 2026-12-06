@@ -439,6 +439,10 @@ func (t *StateTest) RunNoVerify(sd *execctx.SharedDomains, tx kv.TemporalRwTx, s
 	if err := statedb.WriteFlushedTo(writes, w); err != nil {
 		return nil, root, gasUsed, err
 	}
+	// Cross the production per-transaction boundary so the tx's logs fold into the
+	// block aggregate that LogsRlpHash/Logs read; without it a runner-built state
+	// reports an empty logs hash despite emitted logs.
+	statedb.EndTransaction()
 
 	return statedb, root, gasUsed, nil
 }
