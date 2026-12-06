@@ -429,18 +429,6 @@ func (r *Receipt) Copy() *Receipt {
 	if r.Type != FrameTxType {
 		logs = r.Logs.Copy()
 	}
-	return r.withLogs(frames, logs)
-}
-
-// CopySharingLogs is Copy without copying the logs: the copy and r share them, so neither may change them.
-func (r *Receipt) CopySharingLogs() *Receipt {
-	if r == nil {
-		return nil
-	}
-	return r.withLogs(r.FrameReceipts, r.Logs)
-}
-
-func (r *Receipt) withLogs(frames []FrameReceipt, logs Logs) *Receipt {
 	var payer *common.Address
 	if r.Payer != nil {
 		payer = new(common.Address)
@@ -485,8 +473,9 @@ func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
 	if !storableReceiptType(r.Type) {
 		return fmt.Errorf("invalid receipt type %d", r.Type)
 	}
-	if r.FirstLogIndexWithinBlock == 0 && len(r.Logs) > 0 {
-		r.FirstLogIndexWithinBlock = uint32(r.Logs[0].Index)
+	firstLogIndex := r.FirstLogIndexWithinBlock
+	if firstLogIndex == 0 && len(r.Logs) > 0 {
+		firstLogIndex = uint32(r.Logs[0].Index)
 	}
 
 	s := storedReceiptScratchPool.Get().(*storedReceiptScratch)
@@ -500,7 +489,7 @@ func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
 		Type:              r.Type,
 		PostStateOrStatus: (*Receipt)(r).statusEncoding(),
 		CumulativeGasUsed: r.CumulativeGasUsed,
-		FirstLogIndex:     r.FirstLogIndexWithinBlock,
+		FirstLogIndex:     firstLogIndex,
 
 		Logs:             s.logs,
 		GasUsed:          r.GasUsed,
