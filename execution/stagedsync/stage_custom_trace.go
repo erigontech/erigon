@@ -234,7 +234,13 @@ Loop:
 		}
 	}
 
-	return nil
+	return cfg.db.Update(ctx, func(tx kv.RwTx) error {
+		domains, err := tx.GetOne(kv.DatabaseInfo, customTraceBackfill)
+		if err != nil || string(domains) != cfg.Produce.domains() {
+			return err
+		}
+		return tx.Delete(kv.DatabaseInfo, customTraceBackfill)
+	})
 }
 
 // stage_custom_trace input range is block based, and not txNum based.
@@ -526,6 +532,9 @@ func StageCustomTraceReset(ctx context.Context, db kv.TemporalRwDB, produce Prod
 			return err
 		}
 	}
+	if err := tx.Put(kv.DatabaseInfo, customTraceBackfill, []byte(produce.domains())); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -536,4 +545,31 @@ func newCustomTraceSharedDomains(ctx context.Context, db kv.TemporalRwDB, tx kv.
 	}
 	doms.EnableParaTrieDB(db)
 	return doms, nil
+}
+
+// customTraceBackfill is the kv.DatabaseInfo key that holds the domains of a `stage_custom_trace --reset`
+// until `stage_custom_trace` reaches the end for them. Until then their DB rows start below a gap in their
+// files, which build and prune do not handle.
+var customTraceBackfill = []byte("custom_trace.backfill")
+
+// CheckCustomTraceFinished refuses to start while a backfill after `stage_custom_trace --reset` has not reached the end.
+func CheckCustomTraceFinished(tx kv.Getter) error {
+	domains, err := tx.GetOne(kv.DatabaseInfo, customTraceBackfill)
+	if err != nil || len(domains) == 0 {
+		return err
+	}
+	return fmt.Errorf("%s backfill not finished: run integration stage_custom_trace --domain=%s", domains, domains)
+}
+
+func (p Produce) domains() string {
+	var names []string
+	for _, d := range []struct {
+		on   bool
+		name fmt.Stringer
+	}{{p.ReceiptDomain, kv.ReceiptDomain}, {p.RCacheDomain, kv.RCacheDomain}, {p.LogAddr, kv.LogAddrIdx}, {p.LogTopic, kv.LogTopicIdx}, {p.TraceFrom, kv.TracesFromIdx}, {p.TraceTo, kv.TracesToIdx}} {
+		if d.on {
+			names = append(names, d.name.String())
+		}
+	}
+	return strings.Join(names, ",")
 }

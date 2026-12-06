@@ -174,3 +174,20 @@ func TestCustomTraceIndexesBlockRewardRecipients(t *testing.T) {
 
 	require.Equal(byExec, coinbaseIndexed())
 }
+
+func TestCustomTraceStoppedBackfillRefusesStart(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow test")
+	}
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	stageCfg := stagedsync.StageCustomTraceCfg([]string{"receipt"}, m.DB, m.Dirs, m.BlockReader, m.ChainConfig, m.Engine, m.Cfg().Genesis, m.Cfg().Sync)
+	checkStart := func() error {
+		return m.DB.View(m.Ctx, func(tx kv.Tx) error { return stagedsync.CheckCustomTraceFinished(tx) })
+	}
+
+	require.NoError(t, stagedsync.StageCustomTraceReset(m.Ctx, m.DB, stageCfg.Produce))
+	require.EqualError(t, checkStart(), "receipt backfill not finished: run integration stage_custom_trace --domain=receipt")
+
+	require.NoError(t, stagedsync.SpawnCustomTrace(stageCfg, m.Ctx, m.Log))
+	require.NoError(t, checkStart())
+}
