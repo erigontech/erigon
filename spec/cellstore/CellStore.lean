@@ -445,6 +445,64 @@ def withAbsoluteBarrier : Account :=
 
 example : resolveBalance withAbsoluteBarrier 3 = 12 := by decide
 
+/-
+  R9 VALIDATION SOUNDNESS (R7 refined) — the consensus-critical half, previously unproven.
+
+  The core `validate_sound` is version-only: a read binds to one version and any new cell below
+  invalidates it. That is the ABSOLUTE story. A relative-balance read does not bind to a single
+  version: it folds the baseline over the relative deltas ≤ tx. Two facts make validation sound
+  for it, and together they are the contract the apply/validation path must implement:
+    (1) folding all-relative cells is a pure SUM (the running total is never read), so the result
+        is invariant under REORDERING — a re-run that commutes or interleaves concurrent credits
+        yields the same balance, hence does not invalidate (no false conflict on the hot coinbase);
+    (2) an ABSOLUTE cell is a barrier (`absolute_is_barrier`): it changes the value, so a read
+        below it is correctly invalidated, and accumulation never leaks across create/destruct.
+-/
+
+/-- Sum of the deltas of a cell list — the relative contribution, with no running total read. -/
+def relSum : List Cell → Bal
+  | [] => 0
+  | c :: cs => c.amt + relSum cs
+
+/-- Folding all-relative cells collapses to `baseline + Σ deltas`: the fold never reads the
+    running total, so it is an order-free sum. -/
+theorem foldl_step_allRelative (acc : Bal) (cs : List Cell)
+    (h : ∀ c ∈ cs, c.kind = Kind.relative) :
+    List.foldl step acc cs = acc + relSum cs := by
+  induction cs generalizing acc with
+  | nil => simp [relSum]
+  | cons c cs ih =>
+    have hc : c.kind = Kind.relative := h c (by simp)
+    have hrest : ∀ x ∈ cs, x.kind = Kind.relative := fun x hx => h x (by simp [hx])
+    rw [List.foldl_cons, ih (step acc c) hrest]
+    simp only [step, hc, relSum]
+    rw [Int.add_assoc]
+
+/-- The delta sum is invariant under reordering — the fact a re-run cannot change. -/
+theorem relSum_perm {cs cs' : List Cell} (h : cs.Perm cs') : relSum cs = relSum cs' := by
+  induction h with
+  | nil => rfl
+  | cons c _ ih => simp only [relSum, ih]
+  | swap c1 c2 l => simp only [relSum]; rw [Int.add_left_comm]
+  | trans _ _ ih1 ih2 => rw [ih1, ih2]
+
+/-- **Relative-balance validation soundness.** A balance read at tx `t` over an all-relative
+    window observes `resolveBalance a t`. If the committed run has the same baseline and the same
+    relative cells ≤ t in ANY order (a re-run may reorder or interleave concurrent credits), the
+    observed value equals the committed value — reordering relative deltas never invalidates the
+    read, and no stale value is accepted. An absolute cell ≤ t is excluded here; it is a barrier
+    (`absolute_is_barrier`) that does change the value and so correctly invalidates a read below. -/
+theorem relative_read_sound (a a' : Account) (t : Nat)
+    (hbase : a.baseline = a'.baseline)
+    (hrel  : ∀ c ∈ a.cells.filter (fun c => decide (c.txi ≤ t)), c.kind = Kind.relative)
+    (hrel' : ∀ c ∈ a'.cells.filter (fun c => decide (c.txi ≤ t)), c.kind = Kind.relative)
+    (hperm : (a.cells.filter (fun c => decide (c.txi ≤ t))).Perm
+             (a'.cells.filter (fun c => decide (c.txi ≤ t)))) :
+    resolveBalance a t = resolveBalance a' t := by
+  simp only [resolveBalance]
+  rw [foldl_step_allRelative a.baseline _ hrel, foldl_step_allRelative a'.baseline _ hrel',
+      hbase, relSum_perm hperm]
+
 end Relative
 
 end CellStore
