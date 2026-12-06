@@ -391,20 +391,6 @@ func TestReadFill_MemoizesWritableVisibleEndUntilFlush(t *testing.T) {
 	baseTx, err := db.BeginTemporalRw(ctx)
 	require.NoError(t, err)
 	defer baseTx.Rollback()
-	key := func(b byte) []byte {
-		k := make([]byte, 52)
-		k[0] = b
-		return k
-	}
-	seeded, err := execctx.NewSharedDomains(ctx, baseTx, log.New())
-	require.NoError(t, err)
-	seeded.SetTxNum(10)
-	for _, b := range []byte{2, 3, 5} {
-		require.NoError(t, seeded.DomainPut(kv.StorageDomain, baseTx, key(b), []byte{b}, 10, nil))
-	}
-	require.NoError(t, seeded.Flush(ctx, baseTx))
-	seeded.Close()
-
 	debug := &visibleEndCountingDebugTx{TemporalDebugTx: baseTx.Debug()}
 	rwTx := &visibleEndCountingRwTx{TemporalRwTx: baseTx, debug: debug}
 	domains, err := execctx.NewSharedDomains(ctx, rwTx, log.New())
@@ -414,21 +400,27 @@ func TestReadFill_MemoizesWritableVisibleEndUntilFlush(t *testing.T) {
 	t.Cleanup(stateCache.Close)
 	domains.BindStateCache(stateCache)
 
-	for _, b := range []byte{2, 3} {
-		value, _, err := domains.GetLatest(kv.StorageDomain, rwTx, key(b))
+	for i := byte(2); i <= 3; i++ {
+		missing := make([]byte, 20)
+		missing[0] = i
+		value, _, err := domains.GetLatest(kv.AccountsDomain, rwTx, missing)
 		require.NoError(t, err)
-		require.Equal(t, []byte{b}, value)
+		require.Empty(t, value)
 	}
 	require.Equal(t, uint64(1), debug.calls)
 	initialEnd := debug.last
 
+	written := make([]byte, 20)
+	written[0] = 4
 	domains.SetTxNum(20)
-	require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, key(4), []byte{4}, 20, nil))
+	require.NoError(t, domains.DomainPut(kv.AccountsDomain, rwTx, written, encAccount(2), 20, nil))
 	require.NoError(t, domains.Flush(ctx, rwTx))
 
-	value, _, err := domains.GetLatest(kv.StorageDomain, rwTx, key(5))
+	missing := make([]byte, 20)
+	missing[0] = 5
+	value, _, err := domains.GetLatest(kv.AccountsDomain, rwTx, missing)
 	require.NoError(t, err)
-	require.Equal(t, []byte{5}, value)
+	require.Empty(t, value)
 	require.Equal(t, uint64(2), debug.calls)
 	require.Greater(t, debug.last, initialEnd)
 }
@@ -798,62 +790,58 @@ func TestGetCode_RespectsStagedUnwindBound(t *testing.T) {
 		"the code-hash fast path must ignore cache entries above the staged unwind bound")
 }
 
-func TestReadFill_AbsentValueIsNotCached(t *testing.T) {
+// A negative reflects transactions below the read view's exclusive frontier,
+// so its unwind stamp is the last included txNum.
+func TestReadFill_NegativeUsesLastVisibleTxNum(t *testing.T) {
 	t.Parallel()
 
+	const stepSize = uint64(16)
 	ctx := t.Context()
-	db := newTestDb(t, 16)
+	db := newTestDb(t, stepSize)
 	sc := newSmallStateCache()
 	t.Cleanup(sc.Close)
 
-	roTx, err := db.BeginTemporalRo(ctx)
+	rwTx, err := db.BeginTemporalRw(ctx)
 	require.NoError(t, err)
-	defer roTx.Rollback()
-	sd, err := execctx.NewSharedDomains(ctx, roTx, log.New())
+	defer rwTx.Rollback()
+
+	sd, err := execctx.NewSharedDomains(ctx, rwTx, log.New())
 	require.NoError(t, err)
 	defer sd.Close()
 	sd.BindStateCache(sc)
 
-	for domain, keyLen := range map[kv.Domain]int{kv.AccountsDomain: 20, kv.StorageDomain: 52} {
-		missing := make([]byte, keyLen)
-		missing[0] = 0x02
-		v, _, err := sd.GetLatest(domain, roTx, missing)
-		require.NoError(t, err)
-		require.Empty(t, v)
-		_, ok := sc.View(nil).Get(domain, missing)
-		require.False(t, ok, "an absent %s value read through SharedDomains is not cached", domain)
-	}
-}
+	written := make([]byte, 20)
+	written[0] = 0x01
+	sd.SetTxNum(100)
+	require.NoError(t, sd.DomainPut(kv.AccountsDomain, rwTx, written, encAccount(7), 100, nil))
+	require.NoError(t, sd.Commit(ctx, rwTx))
 
-func TestReadFill_ReusesAbsentAccountSeededByReadAhead(t *testing.T) {
-	t.Parallel()
-
-	ctx := t.Context()
-	db, sc := committedCacheState(t)
 	roTx, err := db.BeginTemporalRo(ctx)
 	require.NoError(t, err)
 	defer roTx.Rollback()
+	visibleEnd, ok := roTx.Debug().DomainVisibleEnd(kv.AccountsDomain)
+	require.True(t, ok)
+	require.NotZero(t, visibleEnd)
+	sd2, err := execctx.NewSharedDomains(ctx, roTx, log.New())
+	require.NoError(t, err)
+	defer sd2.Close()
+	sd2.BindStateCache(sc)
 
 	missing := make([]byte, 20)
 	missing[0] = 0x02
-	v, step, err := roTx.GetLatest(kv.AccountsDomain, missing, kv.GetLatestOptions{})
+	v, _, err := sd2.GetLatest(kv.AccountsDomain, roTx, missing)
 	require.NoError(t, err)
 	require.Empty(t, v)
-	readAheadView := sc.View(frontierAtStateVersion(t, roTx, roTx.Debug()))
-	readAheadView.Fill(kv.AccountsDomain, missing, v, cache.ClampFillTxNum(roTx.Debug(), kv.AccountsDomain, step.LastTxNum(roTx.Debug().StepSize())))
+	_, ok = sc.View(nil).Get(kv.AccountsDomain, missing)
+	require.True(t, ok, "the negative result must be cached")
 
-	sd, err := execctx.NewSharedDomains(ctx, roTx, log.New())
-	require.NoError(t, err)
-	defer sd.Close()
-	sd.BindStateCache(sc)
+	sc.Applier().Unwind(visibleEnd)
+	_, ok = sc.View(nil).Get(kv.AccountsDomain, missing)
+	require.True(t, ok, "an unwind starting after the read view must preserve the negative")
 
-	tx := &countingLatestTx{TemporalTx: roTx}
-	for range 3 {
-		v, _, err = sd.GetLatest(kv.AccountsDomain, tx, missing)
-		require.NoError(t, err)
-		require.Empty(t, v)
-	}
-	require.Zero(t, tx.reads, "an absent account seeded by read-ahead must be served from the cache")
+	sc.Applier().Unwind(visibleEnd - 1)
+	_, ok = sc.View(nil).Get(kv.AccountsDomain, missing)
+	require.False(t, ok, "an unwind of the view's last included txNum must invalidate the negative")
 }
 
 type fakeForbidder struct{ called bool }
@@ -1221,4 +1209,70 @@ func TestValidationCommitAppliesDeferredBranchUnwind(t *testing.T) {
 	require.NoError(t, sd.Commit(t.Context(), tx))
 	_, _, ok = branches.Get(key)
 	require.False(t, ok, "commit must apply the deferred unwind to the shared branch cache")
+}
+
+func TestReadFill_ExecutionGetterDoesNotCacheAbsentValue(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	db := newTestDb(t, 16)
+	sc := newSmallStateCache()
+	t.Cleanup(sc.Close)
+
+	roTx, err := db.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer roTx.Rollback()
+	sd, err := execctx.NewSharedDomains(ctx, roTx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+	sd.BindStateCache(sc)
+	execGetter := sd.AsStateGetter(roTx, execctxapi.StateGetterOptions{}.WithoutAbsentFill())
+
+	for domain, keyLen := range map[kv.Domain]int{kv.AccountsDomain: 20, kv.StorageDomain: 52} {
+		missing := make([]byte, keyLen)
+		missing[0] = 0x02
+		v, _, err := execGetter.GetLatest(domain, missing, kv.GetLatestOptions{})
+		require.NoError(t, err)
+		require.Empty(t, v)
+		_, ok := sc.View(nil).Get(domain, missing)
+		require.False(t, ok, "an absent %s value read by execution is not cached", domain)
+
+		v, _, err = sd.GetLatest(domain, roTx, missing)
+		require.NoError(t, err)
+		require.Empty(t, v)
+		_, ok = sc.View(nil).Get(domain, missing)
+		require.True(t, ok, "an absent %s value read by any other reader is cached", domain)
+	}
+}
+
+func TestReadFill_ExecutionGetterReusesAbsentAccountSeededByReadAhead(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	db, sc := committedCacheState(t)
+	roTx, err := db.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer roTx.Rollback()
+
+	missing := make([]byte, 20)
+	missing[0] = 0x02
+	v, step, err := roTx.GetLatest(kv.AccountsDomain, missing, kv.GetLatestOptions{})
+	require.NoError(t, err)
+	require.Empty(t, v)
+	readAheadView := sc.View(frontierAtStateVersion(t, roTx, roTx.Debug()))
+	readAheadView.Fill(kv.AccountsDomain, missing, v, cache.ClampFillTxNum(roTx.Debug(), kv.AccountsDomain, step.LastTxNum(roTx.Debug().StepSize())))
+
+	sd, err := execctx.NewSharedDomains(ctx, roTx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+	sd.BindStateCache(sc)
+
+	tx := &countingLatestTx{TemporalTx: roTx}
+	execGetter := sd.AsStateGetter(tx, execctxapi.StateGetterOptions{}.WithoutAbsentFill())
+	for range 3 {
+		v, _, err = execGetter.GetLatest(kv.AccountsDomain, missing, kv.GetLatestOptions{})
+		require.NoError(t, err)
+		require.Empty(t, v)
+	}
+	require.Zero(t, tx.reads, "an absent account seeded by read-ahead must be served from the cache")
 }

@@ -19,8 +19,20 @@ package execctxapi
 import "github.com/erigontech/erigon/db/kv"
 
 type StateGetterOptions struct {
-	metrics kv.GetLatestMetrics
-	codeBuf *[]byte
+	metrics      kv.GetLatestMetrics
+	codeBuf      *[]byte
+	noAbsentFill bool
+}
+
+// WithoutAbsentFill keeps absent values out of the state cache: execution rarely reads
+// an absent value again, so caching it costs more than it saves.
+func (opts StateGetterOptions) WithoutAbsentFill() StateGetterOptions {
+	opts.noAbsentFill = true
+	return opts
+}
+
+func (opts StateGetterOptions) NoAbsentFill() bool {
+	return opts.noAbsentFill
 }
 
 func (opts StateGetterOptions) WithMetrics(metrics kv.GetLatestMetrics) StateGetterOptions {

@@ -588,7 +588,7 @@ func (sd *SharedDomains) AsStateGetter(tx kv.TemporalTx, opts execctxapi.StateGe
 	if !dbg.KVReadLevelledMetrics {
 		metrics = nil
 	}
-	g := &stateGetter{sd: sd, tx: tx, m: metrics, view: sd.cacheViewFor(tx), codeBuf: opts.CodeBuf()}
+	g := &stateGetter{sd: sd, tx: tx, m: metrics, view: sd.cacheViewFor(tx), codeBuf: opts.CodeBuf(), noAbsentFill: opts.NoAbsentFill()}
 	if g.codeBuf == nil {
 		g.codeBuf = &g.ownCodeBuf
 	}
@@ -1397,6 +1397,8 @@ type getLatestOptions struct {
 	buf         []byte
 	hashFromMem bool
 	noFill      bool // decode the code into buf and leave the cache as it is
+	// noAbsentFill is execctxapi.StateGetterOptions.WithoutAbsentFill.
+	noAbsentFill bool
 }
 
 // getLatest is the read implementation. wm is the caller's lock-free
@@ -1511,10 +1513,8 @@ func (sd *SharedDomains) getLatest(domain kv.Domain, tx kv.TemporalTx, k []byte,
 		v = bytes.Clone(v)
 	}
 
-	// An absent value read through SharedDomains is rarely read again: caching it costs more than it saves.
-	valueIsAbsent := len(v) == 0
 	// A bounded read observes a staged unwind, not stable committed state.
-	if willFill && !valueIsAbsent {
+	if willFill && !(opts.noAbsentFill && len(v) == 0) {
 		readTxNum := step.LastTxNum(sd.StepSize())
 		if !kv.UnderlyingTxIsWritable(tx) {
 			readTxNum = cache.ClampFillTxNum(tx.Debug(), domain, readTxNum)
