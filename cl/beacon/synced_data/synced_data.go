@@ -47,8 +47,9 @@ type SyncedDataManager struct {
 	enabled bool
 	cfg     *clparams.BeaconChainConfig
 
-	selectedHead atomic.Pointer[headIdentity]
-	stateHead    atomic.Pointer[headIdentity]
+	selectedHead     atomic.Pointer[headIdentity]
+	lastSelectedHead atomic.Pointer[headIdentity] // kept across ClearSelectedHead for the API head
+	stateHead        atomic.Pointer[headIdentity]
 
 	headState         *state.CachingBeaconState
 	previousHeadState *state.CachingBeaconState
@@ -75,7 +76,9 @@ func (s *SyncedDataManager) OnSelectedHead(blockRoot common.Hash, blockSlot uint
 	if !s.enabled {
 		return
 	}
-	s.selectedHead.Store(&headIdentity{root: blockRoot, slot: blockSlot})
+	head := &headIdentity{root: blockRoot, slot: blockSlot}
+	s.selectedHead.Store(head)
+	s.lastSelectedHead.Store(head)
 }
 
 func (s *SyncedDataManager) ClearSelectedHead() {
@@ -87,6 +90,17 @@ func (s *SyncedDataManager) SelectedHead() (common.Hash, uint64, bool) {
 		return common.Hash{}, 0, false
 	}
 	head := s.selectedHead.Load()
+	if head == nil {
+		return common.Hash{}, 0, false
+	}
+	return head.root, head.slot, true
+}
+
+func (s *SyncedDataManager) LastSelectedHead() (common.Hash, uint64, bool) {
+	if !s.enabled {
+		return common.Hash{}, 0, false
+	}
+	head := s.lastSelectedHead.Load()
 	if head == nil {
 		return common.Hash{}, 0, false
 	}
@@ -305,7 +319,8 @@ func (s *SyncedDataManager) SelectedHeadMatchesPublished() bool {
 		testHookAfterSelectedHeadLoad()
 	}
 	published := s.stateHead.Load()
-	return selected != nil && published != nil && selected.root == published.root && s.selectedHead.Load() == selected
+	current := s.selectedHead.Load()
+	return selected != nil && published != nil && current != nil && selected.root == published.root && current.root == selected.root
 }
 
 var testHookAfterSelectedHeadLoad func()
@@ -329,6 +344,7 @@ func (s *SyncedDataManager) UnsetHeadState() {
 	defer s.accessLock.Unlock()
 	s.stateHead.Store(nil)
 	s.selectedHead.Store(nil)
+	s.lastSelectedHead.Store(nil)
 	s.headState = nil
 	s.previousHeadState = nil
 	s.spareHeadState = nil

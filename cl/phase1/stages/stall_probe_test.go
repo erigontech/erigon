@@ -142,11 +142,26 @@ func TestStallProbeRequestsTheUnseenRangeUpToTheLimit(t *testing.T) {
 				f.through(t, slot)
 				requests := f.peer.requests[before:]
 				require.Len(t, requests, 1, "requests for head %d at slot %d", head, slot)
-				require.Equal(t, head+1, requests[0].start, "request %+v at slot %d", requests[0], slot)
+				require.Equal(t, slot-tc.count+1, requests[0].start, "request %+v at slot %d", requests[0], slot)
 				require.Equal(t, tc.count, requests[0].count, "request %+v at slot %d", requests[0], slot)
 			})
 		})
 	}
+}
+
+func TestStallProbeDoesNotMarkWhilePeersServeABlockAfterASkip(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const head = uint64(64)
+		newerSlot := head + maxChainTipRequestCount + 3
+		clock := newerSlot + 4
+		f := newStallProbeFixture(t, head, clock-2, 6)
+		newer, _ := newChildOnEmptyParent(t, f.cfg.beaconCfg, f.tip, newerSlot)
+		f.peer.serve = servingChain(0, newer)
+		f.start(t)
+		f.through(t, clock)
+		require.Len(t, f.peer.requests, 2)
+		require.False(t, f.cfg.forkChoice.StallObserved(clock), "stall marked although peers serve block %d past head %d", newerSlot, head)
+	})
 }
 
 func TestStallProbeRecordsRangeOutcomesForTheSampledHead(t *testing.T) {
@@ -206,7 +221,7 @@ func TestStallProbeSkipsTheSlotWhereHighestSeenMoved(t *testing.T) {
 		f.start(t)
 		f.through(t, 103)
 		require.NotEmpty(t, f.peer.requests, "stalled head at slot 103 sent no request")
-		for i, head := range []uint64{65, 72, 74} {
+		for i, head := range []uint64{75, 80, 84} {
 			slot := uint64(104 + 2*i)
 			before := len(f.peer.requests)
 			f.importAt(t, head)
@@ -435,9 +450,9 @@ var stallProbeRangeReplies = []struct {
 	{"below_head", 71, 88, []uint64{74, 80}, []uint64{69, 80}},
 	{"above_last", 75, 89, []uint64{89}, []uint64{90}},
 	{
-		"above_capped_last", 80, 80 + maxChainTipRequestCount + 8,
-		[]uint64{83, 80 + maxChainTipRequestCount},
-		[]uint64{83, 81 + maxChainTipRequestCount},
+		"below_capped_start", 80, 80 + maxChainTipRequestCount + 8,
+		[]uint64{89, 80 + maxChainTipRequestCount + 8},
+		[]uint64{88, 80 + maxChainTipRequestCount + 8},
 	},
 	{"descending_interior", 69, 84, []uint64{70, 74, 80, 83}, []uint64{70, 80, 74, 83}},
 	{"duplicate_interior", 77, 97, []uint64{78, 85, 86, 97}, []uint64{78, 85, 85, 97}},
@@ -506,7 +521,8 @@ func TestStallProbeSendsRequestsOnlyWhileHeadStateIsPublished(t *testing.T) {
 				f.through(t, lastSyncingSlot+1)
 				after := len(f.peer.requests)
 				require.Len(t, f.peer.requests[before:], 1, "next stalled slot after head publication")
-				require.Equal(t, tc.head+1, f.peer.requests[before].start)
+				request := f.peer.requests[before]
+				require.Equal(t, lastSyncingSlot+1, request.start+request.count-1, "request %+v", request)
 
 				synced.UnsetHeadState()
 				require.True(t, synced.Syncing())

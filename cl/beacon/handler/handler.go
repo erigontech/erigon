@@ -747,7 +747,7 @@ func (a *ApiHandler) getSelectedHead() (common.Hash, uint64, int, error) {
 	if !stateReady {
 		return common.Hash{}, 0, http.StatusServiceUnavailable, errors.New("beacon node is syncing")
 	}
-	if blockRoot, blockSlot, ok := a.syncedData.SelectedHead(); ok {
+	if blockRoot, blockSlot, ok := a.syncedData.LastSelectedHead(); ok {
 		return blockRoot, blockSlot, 0, nil
 	}
 	return stateRoot, stateSlot, 0, nil
