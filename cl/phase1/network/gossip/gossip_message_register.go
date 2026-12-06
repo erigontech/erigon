@@ -10,14 +10,12 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
-func RegisterGossipService[T any](gm *GossipManager, service serviceintf.Service[T], conditions ...ConditionFunc) (subscribed, expired int) {
-	wrappedService := wrapService(service)
-	gossipSrv := GossipService{
-		Service:    wrappedService,
-		conditions: conditions,
+func RegisterGossipService[T any](gm *GossipManager, service serviceintf.Service[T], opts ...ServiceOption) (subscribed, expired int) {
+	gossipSrv := GossipService{Service: wrapService(service)}
+	for _, opt := range opts {
+		opt.apply(&gossipSrv)
 	}
-	gm.registeredServices = append(gm.registeredServices, gossipSrv)
-	subscribed, expired, err := gm.registerGossipService(wrappedService, conditions...)
+	subscribed, expired, err := gm.register(gossipSrv)
 	if err != nil {
 		panic(err)
 	}
@@ -26,9 +24,56 @@ func RegisterGossipService[T any](gm *GossipManager, service serviceintf.Service
 
 type ConditionFunc func(peer.ID, *pubsub.Message, clparams.StateVersion) bool
 
+// ServiceOption configures a registered GossipService.
+type ServiceOption interface {
+	apply(*GossipService)
+}
+
+func (c ConditionFunc) apply(s *GossipService) {
+	s.conditions = append(s.conditions, c)
+}
+
+type versionBound struct {
+	begin, end clparams.StateVersion
+}
+
+func (b versionBound) apply(s *GossipService) {
+	if b.begin != 0 {
+		s.beginVersion = b.begin
+		s.conditions = append(s.conditions, func(_ peer.ID, _ *pubsub.Message, curVersion clparams.StateVersion) bool {
+			return curVersion >= b.begin
+		})
+	}
+	if b.end != 0 {
+		s.endVersion = b.end
+		s.conditions = append(s.conditions, func(_ peer.ID, _ *pubsub.Message, curVersion clparams.StateVersion) bool {
+			return curVersion < b.end
+		})
+	}
+}
+
+// WithBeginVersion limits the service to forks from begin on: both its messages and its subscriptions.
+func WithBeginVersion(begin clparams.StateVersion) ServiceOption {
+	return versionBound{begin: begin}
+}
+
+// WithEndVersion limits the service to forks before end: both its messages and its subscriptions.
+func WithEndVersion(end clparams.StateVersion) ServiceOption {
+	return versionBound{end: end}
+}
+
 type GossipService struct {
-	Service    serviceintf.Service[any]
-	conditions []ConditionFunc
+	Service      serviceintf.Service[any]
+	conditions   []ConditionFunc
+	names        []string
+	validator    pubsub.ValidatorEx
+	beginVersion clparams.StateVersion
+	// endVersion is zero when the service has no end.
+	endVersion clparams.StateVersion
+}
+
+func (s *GossipService) inVersionRange(version clparams.StateVersion) bool {
+	return version >= s.beginVersion && (s.endVersion == 0 || version < s.endVersion)
 }
 
 func (s *GossipService) SatisfiesConditions(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
