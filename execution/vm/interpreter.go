@@ -192,7 +192,7 @@ func (ctx *CallContext) peekStorageKey(evm *EVM) accounts.StorageKey {
 // peekAddress, to keep the two peek functions inside the inlining budget.
 // Folding either back into its caller costs about 10% on the call benchmarks.
 func (ctx *CallContext) memoStorageKey(evm *EVM) accounts.StorageKey {
-	ctx.cachedKey = evm.intraBlockState.InternStorageKey(ctx.Stack.peek())
+	ctx.cachedKey = accounts.InternKey(ctx.Stack.peek().Bytes32())
 	ctx.cachedKeyGen = ctx.cacheGen
 	return ctx.cachedKey
 }
@@ -207,7 +207,7 @@ func (ctx *CallContext) peekAddress(evm *EVM) accounts.Address {
 }
 
 func (ctx *CallContext) memoAddress(evm *EVM) accounts.Address {
-	ctx.cachedAddr = evm.intraBlockState.InternAddress(ctx.Stack.peek())
+	ctx.cachedAddr = accounts.InternAddress(ctx.Stack.peek().Bytes20())
 	ctx.cachedAddrGen = ctx.cacheGen
 	return ctx.cachedAddr
 }
