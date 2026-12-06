@@ -136,11 +136,24 @@ func keptOutput(output []byte, err error) []byte {
 	return output
 }
 
-// maxCallTraceBytes bounds the call input and output bytes the trace of one transaction keeps: every call frame clones
-// both, and many cheap calls can pass the same large memory area.
+// outputSize is what a call's output adds to the size of the trace: two bytes of hex for every byte kept, and for a
+// revert six more for the reason decoded from it, which the result holds escaped.
+func outputSize(output []byte, err error) int {
+	if err == nil {
+		return 2 * len(output)
+	}
+	return 8 * len(keptOutput(output, err))
+}
+
+// maxCallTraceBytes bounds the size of the trace of one transaction, counted as its result encodes it: frameOverhead
+// for every call frame and two bytes for every input or output byte a frame keeps. Every call frame clones both, and
+// many cheap calls can pass the same large memory area, or none at all.
 const maxCallTraceBytes = int(64 * datasize.MB)
 
-var errCallTraceLimit = errors.New("callTracer: recorded call data exceeds the size limit")
+// frameOverhead is the size of a call frame without its data: about 300 bytes in memory and 180 in the result.
+const frameOverhead = 320
+
+var errCallTraceLimit = errors.New("callTracer: trace exceeds the size limit")
 
 type callTracer struct {
 	callstack   []callFrame
@@ -150,7 +163,7 @@ type callTracer struct {
 	frameTx     *types.FrameTransaction
 	topDepth    int
 	depth       int
-	tracedBytes int                   // Call input and output bytes kept so far
+	tracedBytes int                   // Size of the trace so far, as maxCallTraceBytes counts it
 	interrupt   atomic.Bool           // Atomic flag to signal execution interruption
 	reason      atomic.Pointer[error] // Reason for the interruption, populated by Stop
 	precompiles []bool                // keep track of whether scopes are for pre-compiles or not
@@ -204,7 +217,7 @@ func (t *callTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to ac
 		return
 	}
 	// Skip if tracing was interrupted
-	if t.interrupt.Load() || !t.reserve(len(input)) {
+	if t.interrupt.Load() || !t.reserve(frameOverhead+2*len(input)) {
 		return
 	}
 
@@ -264,7 +277,7 @@ func (t *callTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage
 	t.callstack = t.callstack[:size-1]
 	size -= 1
 	// Skip if tracing was interrupted
-	if t.interrupt.Load() || !t.reserve(len(keptOutput(output, err))) {
+	if t.interrupt.Load() || !t.reserve(outputSize(output, err)) {
 		return
 	}
 
@@ -273,8 +286,8 @@ func (t *callTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage
 	t.callstack[size-1].Calls = append(t.callstack[size-1].Calls, call)
 }
 
-// reserve adds n bytes of call data the trace is about to keep to the running total. When they would pass the limit it
-// stops the tracer instead and returns false, so the trace never keeps more than maxCallTraceBytes.
+// reserve adds n bytes the trace is about to grow by to the running total. When they would pass the limit it stops the
+// tracer instead and returns false, so the trace never grows past maxCallTraceBytes.
 func (t *callTracer) reserve(n int) bool {
 	if t.tracedBytes+n > maxCallTraceBytes {
 		t.Stop(errCallTraceLimit)
@@ -285,7 +298,7 @@ func (t *callTracer) reserve(n int) bool {
 }
 
 func (t *callTracer) captureEnd(output []byte, err error) {
-	if len(t.callstack) != 1 || t.interrupt.Load() || !t.reserve(len(keptOutput(output, err))) {
+	if len(t.callstack) != 1 || t.interrupt.Load() || !t.reserve(outputSize(output, err)) {
 		return
 	}
 	t.callstack[0].processOutput(output, err)

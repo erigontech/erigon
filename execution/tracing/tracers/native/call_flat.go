@@ -155,10 +155,7 @@ func newFlatCallTracer(ctx *tracers.Context, cfg json.RawMessage) (*tracers.Trac
 
 // OnEnterV2 is called when EVM enters a new scope (via call, create or selfdestruct).
 func (t *flatCallTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to accounts.Address, precompile bool, input []byte, gas mdgas.MdGas, value uint256.Int, code []byte) {
-	if t.interrupt.Load() {
-		return
-	}
-	if t.omittedDepth > 0 {
+	if t.interrupt.Load() || t.omittedDepth > 0 {
 		return
 	}
 	// Parity traces don't include CALL/STATICCALLs to precompiles. By default they are not recorded, so their data

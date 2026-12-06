@@ -208,8 +208,8 @@ func TestTracerStopRace(t *testing.T) {
 			for range iterations {
 				tr, err := tracers.New(name, &tracers.Context{}, json.RawMessage("{}"))
 				require.NoError(t, err)
-				callTracer := name == "callTracer" || name == "flatCallTracer"
-				if callTracer {
+				isCallTracer := name == "callTracer" || name == "flatCallTracer"
+				if isCallTracer {
 					tr.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
 					tr.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
 				}
@@ -227,7 +227,7 @@ func TestTracerStopRace(t *testing.T) {
 					ready.Done()
 					<-start
 					res, err := tr.GetResult()
-					if !callTracer {
+					if !isCallTracer {
 						return
 					}
 					if err != nil {
