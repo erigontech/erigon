@@ -414,7 +414,7 @@ func (c *DebugTraceCallConfig) UnmarshalJSON(input []byte) error {
 type checkedBlockOverrides ethapi.BlockOverrides
 
 func (o *checkedBlockOverrides) UnmarshalJSON(input []byte) error {
-	if err := checkOverrideKeys(input, reflect.TypeFor[ethapi.BlockOverrides](), "block override"); err != nil {
+	if err := ethapi.CheckOverrideKeys(input, reflect.TypeFor[ethapi.BlockOverrides](), "block override"); err != nil {
 		return err
 	}
 	return json.Unmarshal(input, (*ethapi.BlockOverrides)(o))
