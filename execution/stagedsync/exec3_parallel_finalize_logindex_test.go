@@ -17,10 +17,12 @@
 package stagedsync
 
 import (
+	"io"
 	"testing"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
@@ -37,7 +39,9 @@ import (
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -348,4 +352,50 @@ func TestParallelFinalizeSystemCallReadsOverlayHeader(t *testing.T) {
 	}
 	require.NotNil(t, got)
 	require.Equal(t, ancestor.Hash().U256(), *got)
+}
+
+// The apply loop reads the published receipt while the block end validates the
+// finalized receipts; both must only read it.
+func TestPublishedReceiptIsNotWritten(t *testing.T) {
+	db := newResumeTestDB(t)
+	seedLogEmittingContract(t, db, logIndexContract)
+	rwTx, domains := temporaltest.NewTestTxSD(t, db)
+	pe := newParallelLogIndexTestExec(db, domains, 1)
+
+	tasks := newLogIndexTestTasks(pe.cfg.chainConfig)
+	txs := types.Transactions{signSelfSendTx(t, 0, 0, 1, 21_000, pe.cfg.chainConfig, 0)}
+	for i, task := range tasks {
+		task.TxIndex = i
+		task.Txs = txs
+	}
+	be, applyResults := newLogIndexTestBlock(tasks)
+	resultTask := *be.tasks[0]
+	resultTask.Incarnation = 1
+	be.execTasks.setInProgress(0)
+	logs := types.Logs{{Address: common.HexToAddress("0x11"), Topics: []common.Hash{{1}}, Data: []byte{2}}}
+	_, err := be.nextResult(t.Context(), pe, &exec.TxResult{
+		TxTask: &resultTask,
+		ExecutionResult: evmtypes.ExecutionResult{
+			ReceiptGasUsed: 21_000,
+			TxnGasUsage:    mdgas.TxnGasUsage{BlockExecutionGasUsed: 21_000},
+		},
+		Logs:  logs,
+		Bloom: logs.Bloom(),
+	}, rwTx)
+	require.NoError(t, err)
+	published := (<-applyResults).(*txResult)
+	finalized := be.finalizedResults[0].Receipt
+	require.Same(t, finalized, published.receipt)
+	want := published.receipt.Copy()
+
+	header := types.CopyHeader(tasks[0].Header)
+	header.GasUsed = 21_000
+	header.Bloom = finalized.Bloom
+	header.ReceiptHash = types.DeriveSha(types.Receipts{finalized})
+	var readers errgroup.Group
+	readers.Go(func() error { return rlp.Encode(io.Discard, (*types.ReceiptForStorage)(published.receipt)) })
+	readers.Go(func() error { published.receipt.Copy(); return nil })
+	require.NoError(t, rules.DefaultBlockPostValidation(header, header.GasUsed, 0, true, true, types.Receipts{finalized}, txs, log.New()))
+	require.NoError(t, readers.Wait())
+	require.Equal(t, want, published.receipt.Copy())
 }

@@ -2247,7 +2247,10 @@ func (result *execResult) runPostApplyMessageOnMinIBS(
 	ts := state.NewVersionedCall(state.NewVersionedStateReader(txIndex, result.TxIn, vm, stateReader)).WithTxContext(blockNum, txIndex)
 	defer ts.Close()
 	postApplyMessageFunc(ts, message.From(), result.Coinbase, &execResult, chainRules)
-	result.Logs = append(result.Logs, ts.GetLogs(txTask.TxIndex, txTask.TxHash(), blockNum, txTask.BlockHash())...)
+	logs := ts.GetLogs(txTask.TxIndex, txTask.TxHash(), blockNum, txTask.BlockHash())
+	result.Logs = append(result.Logs, logs...)
+	bloom := logs.Bloom()
+	result.Bloom.Or(&bloom)
 	return nil
 }
 
@@ -3261,7 +3264,8 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 				// Per-tx contribution for progress / uncommittedGas tracking.
 				applyResult.blockGasUsed = int64(result.Receipt.GasUsed)
 
-				applyResult.receipt = result.Receipt.Copy()
+				// A published receipt and its logs are read-only: every field is set before publish.
+				applyResult.receipt = result.Receipt
 				applyResult.logs = applyResult.receipt.Logs
 				pe.executedGas.Add(int64(applyResult.blockGasUsed))
 			}
@@ -3338,13 +3342,11 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 					pe.logger.Warn("["+pe.logPrefix+"] failed to reconstruct prior receipts for partial block",
 						"block", be.blockNum, "startTxIndex", startTxIndex, "err", err)
 				} else {
+					receipts.DeriveFields(priorReceipts, be.blockHash)
 					blockReceipts = append(priorReceipts, blockReceipts...)
 					receiptsComplete = true
 				}
 			}
-			// The post-exec validator fills receipt blooms for full blocks but skips
-			// partial ones — do it here (the suffix receipts still need blooms).
-			receipts.DeriveFields(blockReceipts, be.blockHash)
 
 			if pe.cfg.chainConfig.IsAmsterdam(header.Time) {
 				err := state.RequireStateHistory(applyTx.Debug(), blockStartTxNum, first.TxNum)

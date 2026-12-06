@@ -473,8 +473,9 @@ func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
 	if !storableReceiptType(r.Type) {
 		return fmt.Errorf("invalid receipt type %d", r.Type)
 	}
-	if r.FirstLogIndexWithinBlock == 0 && len(r.Logs) > 0 {
-		r.FirstLogIndexWithinBlock = uint32(r.Logs[0].Index)
+	firstLogIndex := r.FirstLogIndexWithinBlock
+	if firstLogIndex == 0 && len(r.Logs) > 0 {
+		firstLogIndex = uint32(r.Logs[0].Index)
 	}
 
 	s := storedReceiptScratchPool.Get().(*storedReceiptScratch)
@@ -488,7 +489,7 @@ func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
 		Type:              r.Type,
 		PostStateOrStatus: (*Receipt)(r).statusEncoding(),
 		CumulativeGasUsed: r.CumulativeGasUsed,
-		FirstLogIndex:     r.FirstLogIndexWithinBlock,
+		FirstLogIndex:     firstLogIndex,
 
 		Logs:             s.logs,
 		GasUsed:          r.GasUsed,
