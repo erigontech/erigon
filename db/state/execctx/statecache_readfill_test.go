@@ -1210,3 +1210,69 @@ func TestValidationCommitAppliesDeferredBranchUnwind(t *testing.T) {
 	_, _, ok = branches.Get(key)
 	require.False(t, ok, "commit must apply the deferred unwind to the shared branch cache")
 }
+
+func TestReadFill_ExecutionGetterDoesNotCacheAbsentValue(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	db := newTestDb(t, 16)
+	sc := newSmallStateCache()
+	t.Cleanup(sc.Close)
+
+	roTx, err := db.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer roTx.Rollback()
+	sd, err := execctx.NewSharedDomains(ctx, roTx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+	sd.BindStateCache(sc)
+	execGetter := sd.AsStateGetter(roTx, execctxapi.StateGetterOptions{}.WithoutAbsentFill())
+
+	for domain, keyLen := range map[kv.Domain]int{kv.AccountsDomain: 20, kv.StorageDomain: 52} {
+		missing := make([]byte, keyLen)
+		missing[0] = 0x02
+		v, _, err := execGetter.GetLatest(domain, missing, kv.GetLatestOptions{})
+		require.NoError(t, err)
+		require.Empty(t, v)
+		_, ok := sc.View(nil).Get(domain, missing)
+		require.False(t, ok, "an absent %s value read by execution is not cached", domain)
+
+		v, _, err = sd.GetLatest(domain, roTx, missing)
+		require.NoError(t, err)
+		require.Empty(t, v)
+		_, ok = sc.View(nil).Get(domain, missing)
+		require.True(t, ok, "an absent %s value read by any other reader is cached", domain)
+	}
+}
+
+func TestReadFill_ExecutionGetterReusesAbsentAccountSeededByReadAhead(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	db, sc := committedCacheState(t)
+	roTx, err := db.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer roTx.Rollback()
+
+	missing := make([]byte, 20)
+	missing[0] = 0x02
+	v, step, err := roTx.GetLatest(kv.AccountsDomain, missing, kv.GetLatestOptions{})
+	require.NoError(t, err)
+	require.Empty(t, v)
+	readAheadView := sc.View(frontierAtStateVersion(t, roTx, roTx.Debug()))
+	readAheadView.Fill(kv.AccountsDomain, missing, v, cache.ClampFillTxNum(roTx.Debug(), kv.AccountsDomain, step.LastTxNum(roTx.Debug().StepSize())))
+
+	sd, err := execctx.NewSharedDomains(ctx, roTx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+	sd.BindStateCache(sc)
+
+	tx := &countingLatestTx{TemporalTx: roTx}
+	execGetter := sd.AsStateGetter(tx, execctxapi.StateGetterOptions{}.WithoutAbsentFill())
+	for range 3 {
+		v, _, err = execGetter.GetLatest(kv.AccountsDomain, missing, kv.GetLatestOptions{})
+		require.NoError(t, err)
+		require.Empty(t, v)
+	}
+	require.Zero(t, tx.reads, "an absent account seeded by read-ahead must be served from the cache")
+}
