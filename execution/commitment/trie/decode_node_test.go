@@ -94,6 +94,7 @@ func TestDecodeStateNode(t *testing.T) {
 		"long balance": {field(8), field(33), storageRoot[:], codeHash},
 		"short root":   {field(8), field(32), storageRoot[:31], codeHash},
 		"fifth field":  {field(8), field(32), storageRoot[:], codeHash, []byte{}},
+		"padded nonce": {[]byte{0, 1}, field(32), storageRoot[:], codeHash},
 	} {
 		_, _, err := DecodeStateNode(leafOf(t, encodeList(t, fields...)), 2, false)
 		require.ErrorContains(t, err, "account leaf", name)

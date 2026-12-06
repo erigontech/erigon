@@ -25,6 +25,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/holiman/uint256"
+
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/empty"
@@ -932,10 +934,7 @@ func stateNode(n Node, depth, end int, storage bool) (int, error) {
 			}
 			return 1, nil
 		}
-		if err := checkAccount(val); err != nil {
-			return 0, fmt.Errorf("account leaf: %w", err)
-		}
-		acc, err := decodeAccountNode(val, nil)
+		acc, err := decodeStateAccount(val)
 		if err != nil {
 			return 0, fmt.Errorf("account leaf: %w", err)
 		}
@@ -972,27 +971,19 @@ func misplaced(n Node, depth, end int) error {
 	return fmt.Errorf("%T at nibble %d of keys ending at %d", n, depth, end)
 }
 
-// checkAccount refuses val unless it is the RLP list of an account's nonce,
-// balance, storage root and code hash: Account.DecodeForHashing indexes past
-// the end of a truncated one.
-func checkAccount(val []byte) error {
-	fields, rest, err := rlp.SplitList(val)
-	if err != nil {
-		return err
+// decodeStateAccount decodes val, an account trie leaf's value, refusing all
+// but the canonical RLP list of an account's four fields:
+// Account.DecodeForHashing indexes past the end of a truncated one.
+func decodeStateAccount(val []byte) (*AccountNode, error) {
+	var acc struct {
+		Nonce          uint64
+		Balance        uint256.Int
+		Root, CodeHash common.Hash
 	}
-	for i, size := range [...]int{8, 32, length.Hash, length.Hash} {
-		var f []byte
-		if f, fields, err = rlp.SplitString(fields); err != nil {
-			return err
-		}
-		if len(f) > size || i >= 2 && len(f) != size {
-			return fmt.Errorf("account field %d of %d bytes", i, len(f))
-		}
+	if err := rlp.DecodeBytes(val, &acc); err != nil {
+		return nil, err
 	}
-	if len(fields) > 0 || len(rest) > 0 {
-		return errors.New("bytes past the account")
-	}
-	return nil
+	return decodeAccountNode(val, nil)
 }
 
 // Resolve replaces in place each HashNode on the nibble path path, the node
