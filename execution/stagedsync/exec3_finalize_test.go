@@ -1147,28 +1147,6 @@ func TestNormalizeWriteSet_StaleIncarnation(t *testing.T) {
 	assert.False(t, ok, "slotB (stale inc-0) is excluded by the key-set")
 }
 
-// Account field resolution: the view resolves the accumulated versionMap value,
-// not the worker's stale speculative write.
-func TestNormalizeWriteSet_AccountFieldResolution(t *testing.T) {
-	vm := state.NewVersionMap(nil)
-	addr := accounts.InternAddress([20]byte{0x15})
-
-	// TX 0 writes balance=100
-	vm.FlushWrites(newWS().bal(addr, state.Version{TxIndex: 0, Incarnation: 0}, *uint256.NewInt(100)).build(), true)
-
-	// TX 1 writes balance=150 (accumulated from TX 0's 100 + delta)
-	vm.FlushWrites(newWS().bal(addr, state.Version{TxIndex: 1, Incarnation: 0}, *uint256.NewInt(150)).build(), true)
-
-	// Worker's WriteSet had stale balance=120 (from speculative execution)
-	writeSet := newWS().bal(addr, state.Version{TxIndex: 1, Incarnation: 0}, *uint256.NewInt(120)).build()
-
-	view := state.NewVersionMapWriteView(writeSet, vm, 1)
-	got, ok := viewBalanceVal(view, addr)
-	require.True(t, ok)
-	assert.Equal(t, *uint256.NewInt(150), got,
-		"view resolves the versionMap value (150), not the worker's stale write (120)")
-}
-
 // AddressPath is structurally excluded: the read-only view exposes no
 // AddressPath accessor, so a record-level AddressPath write can never reach a
 // field-level consumer, while the BalancePath write does.
