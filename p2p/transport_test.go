@@ -156,7 +156,7 @@ func TestDisconnectMessagePayloadDecode(t *testing.T) {
 	if err != nil {
 		t.Error(err)
 	}
-	reason, err := DisconnectMessagePayloadDecode(&buffer)
+	reason, err := DisconnectMessagePayloadDecode(buffer.Bytes())
 	if err != nil {
 		t.Error(err)
 	}
@@ -165,7 +165,7 @@ func TestDisconnectMessagePayloadDecode(t *testing.T) {
 	}
 
 	// plain integer
-	reason, err = DisconnectMessagePayloadDecode(bytes.NewBuffer([]byte{uint8(DiscTooManyPeers)}))
+	reason, err = DisconnectMessagePayloadDecode([]byte{uint8(DiscTooManyPeers)})
 	if err != nil {
 		t.Error(err)
 	}
@@ -174,7 +174,7 @@ func TestDisconnectMessagePayloadDecode(t *testing.T) {
 	}
 
 	// single-element RLP list
-	reason, err = DisconnectMessagePayloadDecode(bytes.NewBuffer([]byte{0xC1, uint8(DiscTooManyPeers)}))
+	reason, err = DisconnectMessagePayloadDecode([]byte{0xC1, uint8(DiscTooManyPeers)})
 	if err != nil {
 		t.Error(err)
 	}
@@ -183,7 +183,7 @@ func TestDisconnectMessagePayloadDecode(t *testing.T) {
 	}
 
 	// empty RLP list
-	reason, err = DisconnectMessagePayloadDecode(bytes.NewBuffer([]byte{0xC0}))
+	reason, err = DisconnectMessagePayloadDecode([]byte{0xC0})
 	if err != nil {
 		t.Error(err)
 	}
@@ -192,7 +192,7 @@ func TestDisconnectMessagePayloadDecode(t *testing.T) {
 	}
 
 	// empty payload
-	reason, err = DisconnectMessagePayloadDecode(bytes.NewBuffer([]byte{}))
+	reason, err = DisconnectMessagePayloadDecode([]byte{})
 	if err != nil {
 		t.Error(err)
 	}
@@ -202,7 +202,7 @@ func TestDisconnectMessagePayloadDecode(t *testing.T) {
 
 	// non-canonical integer (leading zero bytes): a peer encodes reason 0 as the
 	// bare byte 0x00 instead of the canonical empty string. Strict RLP rejects it.
-	reason, err = DisconnectMessagePayloadDecode(bytes.NewBuffer([]byte{0x00}))
+	reason, err = DisconnectMessagePayloadDecode([]byte{0x00})
 	if err != nil {
 		t.Error(err)
 	}
@@ -211,7 +211,7 @@ func TestDisconnectMessagePayloadDecode(t *testing.T) {
 	}
 
 	// non-canonical size: reason wrapped in a length-prefixed single byte.
-	reason, err = DisconnectMessagePayloadDecode(bytes.NewBuffer([]byte{0x81, 0x00}))
+	reason, err = DisconnectMessagePayloadDecode([]byte{0x81, 0x00})
 	if err != nil {
 		t.Error(err)
 	}
@@ -220,7 +220,7 @@ func TestDisconnectMessagePayloadDecode(t *testing.T) {
 	}
 
 	// oversized/garbage payload must not error or allocate unbounded memory.
-	reason, err = DisconnectMessagePayloadDecode(bytes.NewBuffer(make([]byte, 1<<20)))
+	reason, err = DisconnectMessagePayloadDecode(make([]byte, 1<<20))
 	if err != nil {
 		t.Error(err)
 	}
