@@ -308,6 +308,22 @@ theorem revival_wins (base : Field → Val) (m : Mode) (rev : Field → Option V
     resolveField base m rev f = v := by
   simp [resolveField, h]
 
+/-- **Partial-revival wipe**: a revival that rewrites only one field (here balance — a
+    code-less recreate by value transfer) does not un-wipe the fields it left untouched; a
+    burn still suppresses every field the revival did not write. The wipe is decided
+    field-by-field from the revival's own writes, NOT from a global "is this account revived"
+    flag. This is the invariant the scattered read-side code broke: a balance revival flips
+    the latest SelfDestruct cell to false, so a read that consults that cell (instead of the
+    per-field lifecycle verdict) wrongly surfaces the destroyed contract's pre-destruct code.
+    With codeHash wiped the account is code-less (its code/code-size follow). -/
+theorem partial_revival_wipes_untouched_fields (base : Field → Val) (g : Val)
+    (f : Field) (hf : f ≠ Field.balance) :
+    resolveField base Mode.burn (fun x => if x = Field.balance then some g else none) f = 0 := by
+  cases f with
+  | balance => exact absurd rfl hf
+  | nonce => rfl
+  | codeHash => rfl
+
 /-- Storage resolution under a destruct: a slot write wins; else a destroyed account suppresses
     the committed slot (reads 0), a live one keeps it. -/
 def resolveStorage (committedSlot : Val) (destroyed : Bool) (slotWrite : Option Val) : Val :=
@@ -387,7 +403,12 @@ def classifyStorage (destroyed : Bool) (slotWrite : Option Val) : StorageCase :=
     FieldCase.revival         -> TestCreditAfterADestructReadsAFreshNonce,
                                  TestVersionedAccountView_RevivalDropsPreDestructNonce, B3
     FieldCase.burnWipe        -> TestReadRule_A1_BurnSelfDestructWipesCommittedStorage,
-                                 TestBaseReadOfZeroIsStaleAfterADestruct
+                                 TestBaseReadOfZeroIsStaleAfterADestruct,
+                                 TestCodeWipedAfterCodelessRevive  -- per-field leg
+                                 (partial_revival_wipes_untouched_fields): a balance-only
+                                 revival leaves code/code-size/code-hash wiped — the field a
+                                 revival did not rewrite still burns, decided per-field from
+                                 the lifecycle verdict, not the (revival-flipped) SD cell.
     FieldCase.preserveBalance -> TestReadRule_A3_EIP8246Preserve..., TestEIP8246_FinalizeTx_PreservedBalance...
     FieldCase.preserveClear   -> TestEIP8246_PreservedSD_ReadsAsEmptyCodeAccountInLaterTx
     StorageCase.write         -> TestDestructWipe_ReaderKeepsPostDestructWrite,

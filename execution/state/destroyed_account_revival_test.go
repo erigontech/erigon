@@ -268,6 +268,70 @@ func (r *flushOnReadReader) ReadAccountData(addr accounts.Address) (*accounts.Ac
 	return r.accountStateReader.ReadAccountData(addr)
 }
 
+// TestCodeWipedAfterCodelessRevive pins the lifecycle wipe rule for code: a contract
+// self-destructed in one tx and recreated code-less (a plain value transfer, no CREATE)
+// in a later tx reads as code-less for the rest of the block. The read must decide the
+// wipe from the lifecycle verdict (a destruct sits below with no code write above it),
+// not the latest SelfDestruct cell — the revival flips that cell to false, so a read
+// that consults it falls through to the committed pre-destruct code (the leak this pins).
+func TestCodeWipedAfterCodelessRevive(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress(common.HexToAddress("0xc0de10"))
+	code := []byte{0x60, 0x01, 0x60, 0x02}
+	codeHash := accounts.InternCodeHash(crypto.Keccak256Hash(code))
+	account := accounts.NewAccount()
+	account.Nonce = 1
+	account.Balance = *uint256.NewInt(100)
+	account.CodeHash = codeHash
+	reader := &codeReader{addr: addr, account: &account, code: code}
+
+	vm := NewVersionMap(nil)
+	at := func(txIdx int) *TransactionState {
+		ts := NewWithVersionMap(reader, vm)
+		ts.WithTxContext(1, txIdx)
+		ts.SetVersion(0)
+		return ts
+	}
+
+	// tx 0: a full (pre-Cancun) self-destruct burns the balance and removes the contract.
+	destroyer := at(0)
+	t.Cleanup(destroyer.Close)
+	destroyed, err := destroyer.Selfdestruct(addr, false)
+	require.NoError(t, err)
+	require.True(t, destroyed)
+	destroyer.EndTransaction()
+	vm.FlushWrites(finalizedWrites(t, destroyer, amsterdamRules), true)
+
+	// tx 1: a plain value transfer recreates the address code-less (no SetCode).
+	recreator := at(1)
+	t.Cleanup(recreator.Close)
+	require.NoError(t, recreator.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
+	recreator.EndTransaction()
+	vm.FlushWrites(finalizedWrites(t, recreator, amsterdamRules), true)
+
+	// tx 2: the recreated account is code-less; none of the code reads may surface the
+	// destroyed contract's bytecode.
+	ts := at(2)
+	t.Cleanup(ts.Close)
+	gotCode, err := ts.GetCode(addr)
+	require.NoError(t, err)
+	require.Empty(t, gotCode, "a code-less recreate must not read the destroyed contract's code")
+	size, err := ts.GetCodeSize(addr)
+	require.NoError(t, err)
+	require.Zero(t, size, "code size must match the wiped code")
+	hash, err := ts.GetCodeHash(addr)
+	require.NoError(t, err)
+	require.True(t, hash.IsEmpty(), "a code-less recreate carries the empty code hash")
+	// The per-field wipe holds for every field the balance-only revival did not rewrite:
+	// nonce burns to zero while the revived balance is live (the account is present, fresh).
+	nonce, err := ts.GetNonce(addr)
+	require.NoError(t, err)
+	require.Zero(t, nonce, "nonce the revival did not rewrite stays wiped")
+	balance, err := ts.GetBalance(addr)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(5), balance, "the revived balance is live")
+}
+
 func TestWipedFieldOutcomeDependsOnInFlightDestruct(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress(common.HexToAddress("0x8246AE"))
