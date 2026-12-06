@@ -101,6 +101,47 @@ theorem version_dependency_sound (orig committed : Run) (txi : Nat)
   rw [hdep]
   exact hR8 (orig.resolveVer txi)
 
+/-- **The reduction, as a biconditional.** For a fixed (dep, obs), no-value validation is sound —
+    it accepts only reads whose value is unchanged whenever the recorded dependency is unchanged —
+    IFF the observed value factors through the dependency (`∃ g, obs = g ∘ dep`). Forward is
+    `dependency_validation_sound`. Reverse: a sound validator is constant on each dependency-fibre,
+    so it factors. This is what reduces "validation sound in ALL cases" to the single lemma "value
+    is a function of the dependency in all cases" — the regime factorings below discharge it. -/
+theorem dependency_validation_sound_iff {S D V : Type} [Inhabited V]
+    (dep : S → D) (obs : S → V) :
+    (∃ g : D → V, ∀ s, obs s = g (dep s))
+      ↔ (∀ orig committed, dep orig = dep committed → obs orig = obs committed) := by
+  constructor
+  · rintro ⟨g, hg⟩ orig committed hd
+    rw [hg orig, hg committed, hd]
+  · intro hresp
+    classical
+    refine ⟨fun d => if h : ∃ t, dep t = d then obs h.choose else default, fun s => ?_⟩
+    show obs s = if h : ∃ t, dep t = dep s then obs h.choose else default
+    have hex : ∃ t, dep t = dep s := ⟨s, rfl⟩
+    simp only [hex, ↓reduceDIte]
+    exact hresp s hex.choose hex.choose_spec.symm
+
+/-- Cell regime, factoring form: WITHIN a run the observed value is a function of the resolved
+    version (`g = valAt`), unconditionally — `Run.read` is `valAt ∘ resolveVer` by definition. The
+    cross-run factoring (one shared `g` across the original and committed runs) is what rests on R8;
+    contrast the relative regime (`Relative.rel_value_factors`), which needs no write-side agreement. -/
+theorem cell_value_factors (r : Run) :
+    ∃ g : Version → Val, ∀ txi, (r.read txi).2 = g (r.read txi).1 :=
+  ⟨r.valAt, fun _ => rfl⟩
+
+/-- **A bug IS a broken dependency axiom.** The diagnostic direction: exhibit two runs that share
+    the recorded dependency yet observe different values, and you have *proven* no `g` factors `obs`
+    through `dep` — the axiom is broken exactly there. Every consensus bug the reactive patches
+    chased (#27103, #26784, #25330, the materialized-coinbase/`fromRecord` record) is an instance:
+    code that let the observed value depend on something the recorded dependency does not capture.
+    Locating the bug = finding the dep-equal/value-differ witness; the fix = restoring the factoring. -/
+theorem factoring_break_is_unsound {S D V : Type} (dep : S → D) (obs : S → V)
+    (orig committed : S) (hdep : dep orig = dep committed) (hval : obs orig ≠ obs committed) :
+    ¬ ∃ g : D → V, ∀ s, obs s = g (dep s) := by
+  rintro ⟨g, hg⟩
+  exact hval (by rw [hg orig, hg committed, hdep])
+
 /-
   Why R1 is load-bearing: the #27103 shape as a formal counterexample.
 
@@ -137,6 +178,13 @@ example : ¬ AgreeOnVersions origRun committedRun := by
   have h1 := h (Version.tx 1)
   simp only [origRun, committedRun] at h1
   exact absurd h1 (by decide)
+
+/-- The same pair, fed to `factoring_break_is_unsound`: at tx 2 both runs record version `tx 1`
+    (equal dependency) but observe 1 vs 0 — a machine-checked witness that no `g` factors the
+    observed value through the recorded version here. The bug, stated as the axiom breaking. -/
+example : ¬ ∃ g : Version → Val, ∀ r : Run, (r.read 2).2 = g (r.read 2).1 :=
+  factoring_break_is_unsound (fun r => (r.read 2).1) (fun r => (r.read 2).2)
+    origRun committedRun rfl (by decide)
 
 /-
   R1 as a TYPE INVARIANT, and realistic soundness under dropped cells.
@@ -541,6 +589,51 @@ theorem relative_read_sound (a a' : Account) (t : Nat)
   simp only [resolveBalance]
   rw [foldl_step_allRelative a.baseline _ hrel, foldl_step_allRelative a'.baseline _ hrel',
       hbase, relSum_perm hperm]
+
+/-
+  "Value is a function of the dependency" — the relative regime, discharged UNCONDITIONALLY.
+
+  For the cell regime the factoring rests on R8 (`cell_value_factors` is only within-run; the shared
+  cross-run `g` needs one-value-per-version). The relative regime is stronger: the observed balance
+  is a function of a SMALL dependency — (baseline, Σ deltas) — that excludes the running total and
+  the order of the deltas. No write-side agreement is needed; a re-run that reorders concurrent
+  credits keeps the dependency fixed (`relSum_perm`) and hence the value. Feeding this factoring
+  through `dependency_validation_sound_iff` gives relative no-value soundness with no side hypothesis.
+-/
+
+/-- A relative balance read: a baseline and an all-relative window of cells (those ≤ the read's tx). -/
+structure RelRead where
+  baseline : Bal
+  window   : List Cell
+  allRel   : ∀ c ∈ window, c.kind = Kind.relative
+
+/-- Observed value: fold the window over the baseline. -/
+def RelRead.obs (r : RelRead) : Bal := r.window.foldl step r.baseline
+
+/-- Recorded dependency: the baseline and the ORDER-FREE delta sum — never the running total. -/
+def RelRead.dep (r : RelRead) : Bal × Bal := (r.baseline, relSum r.window)
+
+/-- The relative balance factors through its dependency (`g = (· + ·)`) with NO hypothesis beyond
+    all-relative, which `RelRead` carries by construction — the unconditional factoring. -/
+theorem rel_value_factors :
+    ∃ g : Bal × Bal → Bal, ∀ r : RelRead, r.obs = g r.dep := by
+  refine ⟨fun p => p.1 + p.2, fun r => ?_⟩
+  simp only [RelRead.obs, RelRead.dep]
+  exact foldl_step_allRelative r.baseline r.window r.allRel
+
+/-- Relative no-value validation soundness, a direct corollary of the factoring via the
+    biconditional: equal dependency (same baseline, same delta multiset) ⇒ equal value. -/
+theorem rel_novalue_sound :
+    ∀ r r' : RelRead, r.dep = r'.dep → r.obs = r'.obs :=
+  (dependency_validation_sound_iff RelRead.dep RelRead.obs).mp rel_value_factors
+
+/-- Reordering concurrent credits keeps the dependency fixed: a permutation of the window leaves
+    (baseline, Σ deltas) unchanged, so `rel_novalue_sound` applies — the formal no-false-conflict. -/
+theorem rel_perm_keeps_dep (r r' : RelRead)
+    (hbase : r.baseline = r'.baseline) (hperm : r.window.Perm r'.window) :
+    r.dep = r'.dep := by
+  unfold RelRead.dep
+  rw [hbase, relSum_perm hperm]
 
 end Relative
 
