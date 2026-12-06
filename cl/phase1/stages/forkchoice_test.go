@@ -193,6 +193,12 @@ func newLockOrderFixture(t *testing.T, slot uint64) lockOrderFixture {
 }
 
 func newLockOrderFixtureWithConfig(t *testing.T, slot uint64, engine execution_client.ExecutionEngine, executionHash common.Hash, gloas bool, wrapGraph func(fork_graph.ForkGraph) fork_graph.ForkGraph) lockOrderFixture {
+	return newLockOrderFixtureBehind(t, slot, 0, engine, executionHash, gloas, wrapGraph)
+}
+
+// newLockOrderFixtureBehind anchors the store at slot while the wall clock reads
+// slot+slotsBehind, which is where a restart leaves a store the chain has moved on from.
+func newLockOrderFixtureBehind(t *testing.T, slot, slotsBehind uint64, engine execution_client.ExecutionEngine, executionHash common.Hash, gloas bool, wrapGraph func(fork_graph.ForkGraph) fork_graph.ForkGraph) lockOrderFixture {
 	t.Helper()
 	beaconCfg := clparams.MainnetBeaconConfig
 	beaconCfg.GloasForkEpoch = math.MaxUint64
@@ -206,7 +212,7 @@ func newLockOrderFixtureWithConfig(t *testing.T, slot uint64, engine execution_c
 		beaconCfg.GloasForkEpoch = 0
 		beaconCfg.InitializeForkSchedule()
 	}
-	genesisTime := uint64(time.Now().Unix()) - slot*beaconCfg.SecondsPerSlot
+	genesisTime := uint64(time.Now().Unix()) - (slot+slotsBehind)*beaconCfg.SecondsPerSlot
 	clock := eth_clock.NewEthereumClock(genesisTime, common.Hash{}, &beaconCfg)
 	headState := state.New(&beaconCfg)
 	headState.SetGenesisTime(genesisTime)

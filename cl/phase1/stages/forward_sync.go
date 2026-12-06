@@ -236,6 +236,26 @@ func forwardSyncProgress(chainTipSlot, currentSlot, prevProgress uint64, secsPer
 }
 
 // forwardSync (MAIN ROUTINE FOR ForwardSync) performs the forward synchronization of beacon blocks.
+// tickForkChoiceToWallClock carries the store's clock to the current slot. The downloader
+// samples the wall clock for what to request, while block admission compares a block's slot
+// against the store's clock, so a stage that runs for longer than a slot has to keep the two
+// together or every newly-produced block it fetches reads as too early.
+func tickForkChoiceToWallClock(cfg *Cfg) {
+	cfg.forkChoice.OnTick(utils.SecondsToMilliseconds(cfg.ethClock.GenesisTime() + cfg.ethClock.GetCurrentSlot()*cfg.beaconCfg.SecondsPerSlot))
+}
+
+// storeForwardSyncProgress records how far a batch got, and reports whether that advanced.
+// A batch that ends in an error still imported the blocks below the failure, and the
+// stale-progress detector reads this, so dropping that progress makes a partial batch
+// indistinguishable from no progress at all.
+func storeForwardSyncProgress(currentSlot *atomic.Uint64, initial, processed uint64) bool {
+	if processed <= initial {
+		return false
+	}
+	currentSlot.Store(processed)
+	return true
+}
+
 func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) error {
 	var (
 		shouldInsert  = cfg.executionClient != nil && cfg.executionClient.SupportInsertion() // Check if the execution client supports insertion
@@ -282,6 +302,7 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 		highestSlotProcessed, err := processDownloadedBlockBatches(ctx, logger, cfg, initialHighestSlotProcessed, shouldInsert, blocks, envelopes)
 		if err != nil {
 			logger.Warn("[Caplin] Failed to process block batch", "err", err)
+			storeForwardSyncProgress(&currentSlot, initialHighestSlotProcessed, highestSlotProcessed)
 			return highestSlotProcessed, err
 		}
 		currentSlot.Store(highestSlotProcessed)
@@ -349,6 +370,7 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 
 	// Run the log loop until the highest processed slot reaches the chain tip slot
 	for downloader.GetHighestProcessedSlot() < chainTipSlot {
+		tickForkChoiceToWallClock(cfg)
 		if downloader.RequestMore(ctx) && downloader.ImportHeldGloasTip(ctx, gloasPayloadRetryBudget, importTip) {
 			endedAtTip = true
 			logger.Info("[Caplin] Forward sync ended at a Gloas tip without a successor", "slot", downloader.GetHighestProcessedSlot())
