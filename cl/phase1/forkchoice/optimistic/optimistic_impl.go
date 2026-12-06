@@ -33,9 +33,9 @@ func NewOptimisticStore() OptimisticStore {
 }
 
 type opNode struct {
-	execBlockNum uint64
-	parent       common.Hash
-	children     []common.Hash
+	slot     uint64
+	parent   common.Hash
+	children []common.Hash
 }
 
 func (impl *optimisticStoreImpl) AddOptimisticCandidate(blockRoot common.Hash, block *cltypes.BeaconBlock) error {
@@ -53,9 +53,9 @@ func (impl *optimisticStoreImpl) AddOptimisticCandidate(blockRoot common.Hash, b
 		return nil
 	}
 	blockNode := &opNode{
-		execBlockNum: block.Body.ExecutionPayload.BlockNumber,
-		parent:       parentRoot,
-		children:     []common.Hash{},
+		slot:     block.Slot,
+		parent:   parentRoot,
+		children: []common.Hash{},
 	}
 	impl.optimisticRoots.Store(root, blockNode)
 
@@ -70,52 +70,45 @@ func (impl *optimisticStoreImpl) AddOptimisticCandidate(blockRoot common.Hash, b
 	return nil
 }
 
-func (impl *optimisticStoreImpl) ValidateBlock(blockRoot common.Hash, block *cltypes.BeaconBlock) error {
-	// When a block transitions from NOT_VALIDATED -> VALID, all ancestors of the block MUST also transition
-	// from NOT_VALIDATED -> VALID. Such a block and any previously NOT_VALIDATED ancestors are no longer considered "optimistically imported".
-	if block.Body.ExecutionPayload == nil || *block.Body.ExecutionPayload == (cltypes.Eth1Block{}) {
-		return nil
-	}
-	blockNum := block.Body.ExecutionPayload.BlockNumber
+func (impl *optimisticStoreImpl) ValidateChain(blockRoot common.Hash, parentOf ParentLookup) {
 	impl.opMutex.Lock()
 	defer impl.opMutex.Unlock()
-	impl.validateChainLocked(blockRoot)
-	// and try to clean up all nodes with block number less than blockNum
-	toRemoves := []common.Hash{}
-	// for root, node := range impl.optimisticRoots {
-	// 	if node.execBlockNum < blockNum {
-	// 		toRemoves = append(toRemoves, root)
-	// 	}
-	// }
-	// for _, root := range toRemoves {
-	// 	delete(impl.optimisticRoots, root)
-	// }
-	impl.optimisticRoots.Range(func(root, node any) bool {
-		if node.(*opNode).execBlockNum < blockNum {
-			toRemoves = append(toRemoves, root.(common.Hash))
+	impl.validateChainLocked(blockRoot, parentOf)
+}
+
+// validateChainLocked removes root and each of its ancestors that is in the store. A block that is not in the
+// store (it was VALID when imported, or was imported without newPayload) is passed through with parentOf. The
+// walk ends when it is at or below the lowest slot of the store, where no ancestor can be in the store anymore,
+// or when parentOf does not know the block; the roots below it then stay optimistic.
+func (impl *optimisticStoreImpl) validateChainLocked(root common.Hash, parentOf ParentLookup) {
+	var minSlot uint64
+	hasMinSlot := false
+	for {
+		if node, ok := impl.optimisticRoots.LoadAndDelete(root); ok {
+			root = node.(*opNode).parent
+			continue
+		}
+		if !hasMinSlot {
+			if minSlot, hasMinSlot = impl.minSlotLocked(); !hasMinSlot {
+				return
+			}
+		}
+		parent, slot, ok := parentOf(root)
+		if !ok || slot <= minSlot {
+			return
+		}
+		root = parent
+	}
+}
+
+func (impl *optimisticStoreImpl) minSlotLocked() (minSlot uint64, ok bool) {
+	impl.optimisticRoots.Range(func(_, node any) bool {
+		if slot := node.(*opNode).slot; !ok || slot < minSlot {
+			minSlot, ok = slot, true
 		}
 		return true
 	})
-	for _, root := range toRemoves {
-		impl.optimisticRoots.Delete(root)
-	}
-	return nil
-}
-
-func (impl *optimisticStoreImpl) ValidateChain(blockRoot common.Hash) {
-	impl.opMutex.Lock()
-	defer impl.opMutex.Unlock()
-	impl.validateChainLocked(blockRoot)
-}
-
-func (impl *optimisticStoreImpl) validateChainLocked(blockRoot common.Hash) {
-	for root := blockRoot; ; {
-		node, ok := impl.optimisticRoots.LoadAndDelete(root)
-		if !ok {
-			return
-		}
-		root = node.(*opNode).parent
-	}
+	return minSlot, ok
 }
 
 func (impl *optimisticStoreImpl) InvalidateBlock(blockRoot common.Hash, block *cltypes.BeaconBlock) error {
