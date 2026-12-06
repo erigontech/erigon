@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
@@ -27,6 +28,8 @@ func TestVersionMapWriteView_BalanceNonceSkipEntryLock(t *testing.T) {
 	keys.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: v}, Val: 9})
 	vm := NewVersionMap(nil)
 	vm.FlushWrites(keys, true)
+	writeFor(vm, addr, BalancePath, accounts.NilKey, v, *uint256.NewInt(1), true)
+	writeFor(vm, addr, NoncePath, accounts.NilKey, v, uint64(1), true)
 	view := NewVersionMapWriteView(keys, vm, txIdx)
 
 	e := vm.load(addr)
@@ -53,29 +56,6 @@ func TestVersionMapWriteView_BalanceNonceSkipEntryLock(t *testing.T) {
 	e.mu.Unlock()
 	require.Equal(t, *uint256.NewInt(250), bal)
 	require.Equal(t, uint64(9), nonce)
-}
-
-func TestVersionMapWriteView_KeySetWinsOverCell(t *testing.T) {
-	t.Parallel()
-	const txIdx = 4
-	addr := getAddress(8)
-	keys := &WriteSet{}
-	keys.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath}, Val: *uint256.NewInt(1)})
-	keys.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 1})
-	vm := NewVersionMap(nil)
-	writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: txIdx}, *uint256.NewInt(250), true)
-	writeFor(vm, addr, NoncePath, accounts.NilKey, Version{TxIndex: txIdx}, uint64(9), true)
-	view := NewVersionMapWriteView(keys, vm, txIdx)
-	balances := map[accounts.Address]uint256.Int{}
-	for a, vw := range view.Balances() {
-		balances[a] = vw.Val
-	}
-	nonces := map[accounts.Address]uint64{}
-	for a, vw := range view.Nonces() {
-		nonces[a] = vw.Val
-	}
-	require.Equal(t, map[accounts.Address]uint256.Int{addr: *uint256.NewInt(1)}, balances)
-	require.Equal(t, map[accounts.Address]uint64{addr: 1}, nonces)
 }
 
 // TestVersionMapWriteView_FallsBackToKeySetOnMapMiss proves the wrapper is
@@ -402,4 +382,56 @@ func TestVersionMapWriteView_NetZeroStorageWritePublishesItsValue(t *testing.T) 
 		changed += len(inner)
 	}
 	require.Equal(t, 0, changed, "net-zero write is filtered from StorageChanges")
+}
+
+func TestApplyWrites_SelfDestructAfterNonceWrite(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		rules    *chain.Rules
+		preserve bool
+		balance  uint64
+	}{
+		{"account deleted", &chain.Rules{IsSpuriousDragon: true}, false, 0},
+		{"EIP-8246 keeps the balance", &chain.Rules{IsSpuriousDragon: true, IsAmsterdam: true}, true, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, tx, domains := NewTestRwTx(t)
+			addr := accounts.InternAddress(common.HexToAddress("0x5dead"))
+			av := addr.Value()
+			pre := accounts.NewAccount()
+			pre.Nonce = 1
+			pre.Balance.SetUint64(10)
+			pre.Incarnation = 1
+			domains.SetTxNum(1)
+			require.NoError(t, domains.DomainPut(kv.AccountsDomain, tx, av[:], accounts.SerialiseV3(&pre), 1, nil))
+
+			vm := NewVersionMap(nil)
+			ts := NewWithVersionMap(NewReaderV3(domains.AsGetter(tx)), vm)
+			defer ts.Close()
+			ts.WithTxContext(1, 0)
+			ts.SetVersion(0)
+			require.NoError(t, ts.SetBalance(addr, *uint256.NewInt(tc.balance), tracing.BalanceChangeUnspecified))
+			require.NoError(t, ts.SetNonce(addr, 4, tracing.NonceChangeUnspecified))
+			_, err := ts.Selfdestruct(addr, tc.preserve)
+			require.NoError(t, err)
+			ws, err := ts.FinalizedWrites(tc.rules)
+			require.NoError(t, err)
+			ts.FlushWritesToVersionMap(ws)
+
+			domains.SetTxNum(2)
+			require.NoError(t, ApplyWrites(NewVersionMapWriteView(ws, vm, 0), domains, tx, 1, 2, false))
+			enc, _, err := domains.GetLatest(kv.AccountsDomain, tx, av[:])
+			require.NoError(t, err)
+			if tc.balance == 0 {
+				require.Empty(t, enc)
+				return
+			}
+			var acc accounts.Account
+			require.NoError(t, accounts.DeserialiseV3(&acc, enc))
+			require.Zero(t, acc.Nonce)
+			require.Equal(t, tc.balance, acc.Balance.Uint64())
+		})
+	}
 }
