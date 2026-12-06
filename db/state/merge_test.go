@@ -1263,6 +1263,56 @@ func TestAlignFilesToStepSizeRetiresHistoryIndexOnError(t *testing.T) {
 	}
 }
 
+func TestHistoryOnlyMergePairsWithIndex(t *testing.T) {
+	t.Parallel()
+	const stepSize = uint64(10)
+	const domain = kv.AccountsDomain
+	ctx := t.Context()
+	db, agg := testDbAndAggregatorv3(t, stepSize)
+	key := make([]byte, 20)
+	before, after := []byte("before"), []byte("after")
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+		source := agg.BeginFilesRo()
+		defer source.Close()
+		writer := source.d[domain].NewWriter(db)
+		defer writer.Close()
+		require.NoError(t, writer.PutWithPrev(key, before, 1, nil))
+		require.NoError(t, writer.PutWithPrev(key, after, stepSize+1, before))
+		return writer.Flush(ctx, tx)
+	}))
+	for step := range kv.Step(2) {
+		require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil))
+	}
+	progressed, err := agg.mergeLoopStep(ctx, 2*stepSize)
+	require.NoError(t, err)
+	require.True(t, progressed, "expected a values merge first")
+
+	source := agg.BeginFilesRo()
+	defer source.Close()
+	ranges := &Ranges{}
+	rangeToMerge := source.d[domain].findMergeRange(2*stepSize, stepSize, agg.StepsInFrozenFile())
+	require.True(t, rangeToMerge.history.history.needMerge)
+	rangeToMerge.history.index = MergeRange{}
+	ranges.domain[domain] = rangeToMerge
+	inputs, err := source.filesInRange(ranges)
+	require.NoError(t, err)
+	merged, err := source.mergeFiles(ctx, inputs, ranges)
+	require.NoError(t, err)
+	require.NotNil(t, merged.dHist[domain])
+	index := merged.dIdx[domain]
+	require.NotNil(t, index)
+	source.Close()
+	agg.integrateMergedDirtyFiles(merged)
+
+	read := agg.BeginFilesRo()
+	defer read.Close()
+	require.Same(t, index, read.d[domain].ht.iit.files[0].src)
+	value, ok, err := read.d[domain].ht.historySeekInFiles(key, stepSize)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, before, value)
+}
+
 func TestMergeReplacementClosesAfterReaders(t *testing.T) {
 	t.Parallel()
 	const domain = kv.CodeDomain
