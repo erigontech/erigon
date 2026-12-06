@@ -303,6 +303,32 @@ func TestFeeHistoryValues(t *testing.T) {
 	}
 }
 
+// The reward percentiles are of the gas that the receipts record, not of the header's gas used,
+// which counts gas before refunds since EIP-7778.
+func TestFeeHistoryRewardsOfReceiptGas(t *testing.T) {
+	gwei := func(n uint64) *uint256.Int { return uint256.NewInt(n * common.GWei) }
+	header := func(number, gasUsed uint64) *types.Header {
+		return &types.Header{Number: *uint256.NewInt(number), GasLimit: 30_000_000, GasUsed: gasUsed, BaseFee: gwei(8)}
+	}
+	tip := func(nonce, tipGwei uint64) types.Transaction {
+		return &types.DynamicFeeTransaction{CommonTx: types.CommonTx{Nonce: nonce}, TipCap: *gwei(tipGwei), FeeCap: *gwei(100)}
+	}
+	backend := &feeChain{
+		blocks: []*types.Block{
+			types.NewBlock(header(0, 0), nil, nil, nil, nil, nil),
+			// The header counts 30000 more gas than the receipts, as refunds do under EIP-7778.
+			types.NewBlock(header(1, 130_000), []types.Transaction{tip(0, 1), tip(1, 2)}, nil, nil, nil, nil),
+		},
+		receipts: map[uint64]types.Receipts{1: {{GasUsed: 50_000}, {GasUsed: 50_000}}},
+	}
+	oracle := gasprice.NewOracle(backend, gaspricecfg.Config{}, nil, gasprice.NewFeeHistoryCache(), log.New())
+
+	// 45% of the receipt gas is 45000, reached by the first transaction, whose tip is 1 gwei.
+	_, reward, _, _, _, _, err := oracle.FeeHistory(t.Context(), 1, rpc.BlockNumber(1), []float64{45})
+	require.NoError(t, err)
+	require.Equal(t, [][]hexutil.U256{{hexutil.U256(*gwei(1))}}, reward)
+}
+
 // pendingFeeChain has head 1 and a pending block 2 with one transaction; the mining feed sends no receipts.
 func pendingFeeChain() *feeChain {
 	header := func(number, gasUsed uint64) *types.Header {
