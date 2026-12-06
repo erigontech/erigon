@@ -1011,7 +1011,8 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 	sizeCutPending := false
 
 	// np-phase attribution: wall since the previous block, without the in-order
-	// processing, is the wait for the next in-order result.
+	// processing, is the wait for the next in-order result plus the exec loop's own
+	// block-end, scheduling and tx refresh work.
 	npStart := time.Now()
 
 	if pe.enableChaosMonkey && pe.chaosFaults.ExecLoopPanic != nil {
@@ -1052,7 +1053,11 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 			blockResult = o.block
 		}
 		if request != nil {
-			if err := pe.startRequest(request); err != nil {
+			q := pe.commits
+			if q.tx, err = pe.refreshApplyTx(q.ctx, q.tx); err != nil {
+				return err
+			}
+			if err := pe.processRequest(request, q.tx); err != nil {
 				return err
 			}
 			request = nil
@@ -1128,11 +1133,11 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 
 				// mustDeliver: a terminal stop may have just cancelled ctx, but
 				// blockResult(M) must still reach the apply loop.
-				next, err := pe.finishBlock(ctx, blockExecutor, blockResult, terminal)
+				err := pe.finishBlock(ctx, blockExecutor, blockResult, terminal)
 				pe.clearChangesetAccumulator()
 				// Leave failure reporting and cancellation to the apply loop so it can
 				// still select an earlier commitment failure while draining results.
-				if !next || err != nil {
+				if err != nil || blockResult.Err != nil {
 					return err
 				}
 
