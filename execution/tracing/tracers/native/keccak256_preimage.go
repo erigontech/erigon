@@ -27,6 +27,8 @@ import (
 	"slices"
 	"sync/atomic"
 
+	"github.com/c2h5oh/datasize"
+
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -41,12 +43,12 @@ func init() {
 	register("keccak256PreimageTracer", newKeccak256PreimageTracer)
 }
 
-// maxPreimageBytes bounds the preimage bytes one transaction records. A KECCAK256 that runs out of gas on memory growth
-// is still recorded, with up to 1 MiB of zero padding that gas does not pay for, so the padding of a failed operation is
-// charged on every call, repeats included, and the other bytes of a new preimage once.
-const maxPreimageBytes = 64 << 20
+// maxResultBytes bounds the size of one transaction's result, where each new preimage is charged the size of its entry.
+// A KECCAK256 that runs out of gas on memory growth is still recorded, with up to 1 MiB of zero padding that gas does
+// not pay for, so that padding is also charged on every call, repeats included.
+const maxResultBytes = int(64 * datasize.MB)
 
-var errPreimageLimit = errors.New("keccak256PreimageTracer: recorded preimages exceed the size limit")
+var errPreimageLimit = errors.New("keccak256PreimageTracer: trace exceeds the size limit")
 
 var keccak256Opcodes = tracing.NewOpcodeMask(byte(vm.KECCAK256))
 
@@ -105,7 +107,7 @@ func (t *keccak256PreimageTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas
 	if _, ok := t.preimages[hash]; ok {
 		return
 	}
-	if t.record(len(preimage) - unpaid) {
+	if t.record(preimageEntrySize(preimage) - unpaid) {
 		return
 	}
 	if inMemory {
@@ -118,11 +120,16 @@ func (t *keccak256PreimageTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas
 // stopped.
 func (t *keccak256PreimageTracer) record(n int) bool {
 	t.recordedBytes += n
-	if t.recordedBytes > maxPreimageBytes {
+	if t.recordedBytes > maxResultBytes {
 		t.Stop(errPreimageLimit)
 		return true
 	}
 	return false
+}
+
+// preimageEntrySize is the size of a preimage's entry in the result: "0x<hash>":"0x<preimage>" and a comma.
+func preimageEntrySize(preimage []byte) int {
+	return len(`"0x":"0x",`) + 2*len(common.Hash{}) + 2*len(preimage)
 }
 
 // GetResult writes through MarshalFastJSONTo into a buffer sized for the whole result up front, so a large result is
@@ -133,7 +140,7 @@ func (t *keccak256PreimageTracer) GetResult() (json.RawMessage, error) {
 	}
 	size := len("{}")
 	for _, preimage := range t.preimages {
-		size += len(`"0x":"0x",`) + 2*len(common.Hash{}) + 2*len(preimage)
+		size += preimageEntrySize(preimage)
 	}
 	var buf bytes.Buffer
 	buf.Grow(size)

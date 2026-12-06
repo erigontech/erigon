@@ -123,7 +123,8 @@ func TestKeccak256PreimageTracerStop(t *testing.T) {
 	require.Empty(t, stoppedTracer.preimages)
 }
 
-// A new preimage counts once in full, and the zero padding of a failed operation on every call.
+// A new preimage counts once as its entry in the result, "0x<hash>":"0x<preimage>" and a comma: 74 bytes and two per
+// preimage byte. The zero padding of a failed operation counts on every call.
 func TestKeccak256PreimageTracerRecordedBytes(t *testing.T) {
 	t.Parallel()
 	tracer := &keccak256PreimageTracer{preimages: make(map[common.Hash]hexutil.Bytes)}
@@ -135,19 +136,30 @@ func TestKeccak256PreimageTracerRecordedBytes(t *testing.T) {
 		err    error
 		want   int
 	}{
-		{"new preimage in memory", 4, []byte{1, 2, 3, 4}, nil, 4},
-		{"same preimage in memory", 4, []byte{1, 2, 3, 4}, nil, 4},
-		{"new padded preimage of a failed operation", 8, nil, failed, 12},
-		{"same padded preimage of a failed operation", 8, nil, failed, 20},
-		{"new padded preimage of a successful operation", 16, nil, nil, 36},
-		{"same padded preimage of a successful operation", 16, nil, nil, 36},
-		{"new preimage of a failed operation partly past memory", 8, []byte{1, 2, 3, 4}, failed, 44},
-		{"same preimage of a failed operation partly past memory", 8, []byte{1, 2, 3, 4}, failed, 48},
+		{"new preimage in memory", 4, []byte{1, 2, 3, 4}, nil, 82},
+		{"same preimage in memory", 4, []byte{1, 2, 3, 4}, nil, 82},
+		{"new padded preimage of a failed operation", 8, nil, failed, 172},
+		{"same padded preimage of a failed operation", 8, nil, failed, 180},
+		{"new padded preimage of a successful operation", 16, nil, nil, 286},
+		{"same padded preimage of a successful operation", 16, nil, nil, 286},
+		{"new preimage of a failed operation partly past memory", 8, []byte{1, 2, 3, 4}, failed, 376},
+		{"same preimage of a failed operation partly past memory", 8, []byte{1, 2, 3, 4}, failed, 380},
 	} {
 		scope := &fakeOpContext{stack: []uint256.Int{*uint256.NewInt(step.size), {}}, memory: step.memory}
 		tracer.OnOpcodeV2(0, byte(vm.KECCAK256), mdgas.MdGas{}, mdgas.MdGasCost{}, scope, nil, 1, step.err)
 		require.Equal(t, step.want, tracer.recordedBytes, step.name)
 	}
+	// Without the 12 bytes of repeated padding, the count is the result less its braces and the last comma.
+	res, err := tracer.GetResult()
+	require.NoError(t, err)
+	require.Len(t, res, 380-12+len("{}")-len(","))
+
+	// A count of exactly the limit is kept, and the next new preimage stops the tracer.
+	tracer.recordedBytes = maxResultBytes - 82
+	tracer.OnOpcodeV2(0, byte(vm.KECCAK256), mdgas.MdGas{}, mdgas.MdGasCost{}, &fakeOpContext{stack: []uint256.Int{*uint256.NewInt(4), {}}, memory: []byte{5, 6, 7, 8}}, nil, 1, nil)
+	require.Nil(t, tracer.reason.Load())
+	tracer.OnOpcodeV2(0, byte(vm.KECCAK256), mdgas.MdGas{}, mdgas.MdGasCost{}, &fakeOpContext{stack: []uint256.Int{*uint256.NewInt(1), {}}, memory: []byte{9}}, nil, 1, nil)
+	require.EqualError(t, *tracer.reason.Load(), "keccak256PreimageTracer: trace exceeds the size limit")
 }
 
 // A child that runs out of gas on KECCAK256(0, size) costs about 700 gas but is recorded with size bytes of zero padding.
@@ -188,9 +200,10 @@ func TestKeccak256PreimageTracerLimit(t *testing.T) {
 		want    [][]byte
 		wantErr error
 	}{
-		{"distinct padded preimages past the limit", childOOGKeccakLoop, 60_000, nil, errPreimageLimit},
-		// About 53 MiB of padded preimages, each counted once, stay under the limit.
-		{"distinct padded preimages under the limit", childOOGKeccakLoop, 35_000, zeroPreimages(53), nil},
+		// 32 padded preimages of about 1 MiB hold 32 MiB of data, but their result is the limit and 1,376 bytes.
+		{"distinct padded preimages past the limit", childOOGKeccakLoop, 21_250, nil, errPreimageLimit},
+		// 31 padded preimages of about 1 MiB, each counted once, give a result of about 62 MiB.
+		{"distinct padded preimages under the limit", childOOGKeccakLoop, 20_500, zeroPreimages(31), nil},
 		// The padding of a failed operation counts on every call, so the loop reaches the limit too.
 		{"same padded preimage repeated", childOOGKeccakSameSize, 60_000, nil, errPreimageLimit},
 		// Only the zero bytes of the copy count, not the distance to the offset: about 70 calls stay under the limit.
