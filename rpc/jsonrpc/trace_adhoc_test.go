@@ -3763,7 +3763,7 @@ func TestTraceCallManyZeroesBlobBaseFeePerCall(t *testing.T) {
 func TestTraceCallOverrideForms(t *testing.T) {
 	m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
 	server := rpc.NewServer(50, false, false, true, log.New(), 100)
-	require.NoError(t, server.RegisterName("trace", newTraceApiForTest(m)))
+	require.NoError(t, server.RegisterName("trace", traceRPC{newTraceApiForTest(m)}))
 	client := rpc.DialInProc(server, log.New())
 	t.Cleanup(func() { client.Close(); server.Stop() })
 
@@ -3776,6 +3776,7 @@ func TestTraceCallOverrideForms(t *testing.T) {
 	returningNumber := runtimeReturningOpcode(byte(vm.NUMBER))
 	numberStateMap := map[string]any{numberTarget: map[string]any{"code": hexutil.Bytes(returningNumber)}}
 	blockOverrides := map[string]any{"number": "0x3e7"}
+	unknownBlockOverrides := map[string]any{"number": "0x3e7", "foo": 1}
 	const wantNumber = "0x00000000000000000000000000000000000000000000000000000000000003e7"
 	numberCall := map[string]any{"from": bankAddr.Hex(), "to": numberTarget, "gas": "0x10000"}
 	// Without state overrides, the init code of a creation returns NUMBER as the call output.
@@ -3796,6 +3797,7 @@ func TestTraceCallOverrideForms(t *testing.T) {
 		{name: "positional block overrides with configuration wrapper", call: numberCall, overrides: map[string]any{"stateOverrides": numberStateMap}, blockOverrides: blockOverrides, want: wantNumber},
 		{name: "positional block overrides without state overrides", call: numberCreate, blockOverrides: blockOverrides, want: wantNumber},
 		{name: "block overrides in the configuration wrapper", call: numberCall, overrides: map[string]any{"stateOverrides": numberStateMap, "blockOverrides": blockOverrides}, want: wantNumber},
+		{name: "configuration wrapper key in another case", call: call, overrides: map[string]any{"StateOverrides": stateMap}, want: want42},
 	} {
 		t.Run("trace_call "+tc.name, func(t *testing.T) {
 			var result TraceCallResult
@@ -3819,6 +3821,10 @@ func TestTraceCallOverrideForms(t *testing.T) {
 	}{
 		{name: "addresses mixed with configuration fields", overrides: map[string]any{target: stateMap[target], "stateOverrides": stateMap}, wantErr: "mixes account addresses"},
 		{name: "block overrides in both the wrapper and the positional parameter", overrides: map[string]any{"stateOverrides": stateMap, "blockOverrides": blockOverrides}, blockOverrides: blockOverrides, wantErr: "block overrides given both"},
+		{name: "unknown configuration field", overrides: map[string]any{"foo": 1}, wantErr: `unknown field "foo"`},
+		{name: "misspelled state overrides", overrides: map[string]any{"stateOverride": stateMap}, wantErr: `unknown field "stateOverride"`},
+		{name: "unknown block override field in the configuration wrapper", overrides: map[string]any{"blockOverrides": unknownBlockOverrides}, wantErr: `unknown field "foo" in block override`},
+		{name: "unknown positional block override field", blockOverrides: unknownBlockOverrides, wantErr: `unknown field "foo" in block override`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, err := range []error{
@@ -3844,4 +3850,48 @@ func TestTraceCallConfigRejectsMalformedAddressKey(t *testing.T) {
 		var c TraceCallConfig
 		require.Error(t, json.Unmarshal([]byte(in), &c), "trace_call accepts %s", in)
 	}
+}
+
+func TestTraceCallConfigKeepsUnknownAccountFieldInBothForms(t *testing.T) {
+	const target = "0x00000000000000000000000000000000cafe0001"
+	const account = `{"` + target + `":{"balance":"0x1","foo":1}}`
+	for _, in := range []string{account, `{"stateOverrides":` + account + `}`} {
+		var c TraceCallConfig
+		require.NoError(t, json.Unmarshal([]byte(in), &c), in)
+		require.NotNil(t, c.StateOverrides, in)
+		got := (*c.StateOverrides)[accounts.InternAddress(common.HexToAddress(target))]
+		require.NotNil(t, got.Balance, in)
+		require.Equal(t, uint64(1), (*uint256.Int)(*got.Balance).Uint64(), in)
+	}
+}
+
+func TestTraceCallConfigKeepsBlockOverridesOnReuse(t *testing.T) {
+	var c TraceCallConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"blockOverrides":{"number":"0x1"}}`), &c))
+	require.NoError(t, json.Unmarshal([]byte(`{"disableStorage":true}`), &c))
+	require.NotNil(t, c.BlockOverrides)
+	require.True(t, c.DisableStorage)
+}
+
+func TestTraceCallConfigRejectsCaseVariantDuplicateKeys(t *testing.T) {
+	const in = `{"stateOverrides":{"0x00000000000000000000000000000000cafe0001":{"balance":"0x1"}},` +
+		`"StateOverrides":{"0x00000000000000000000000000000000cafe0001":{"balance":"0x2"}}}`
+	var c TraceCallConfig
+	require.Error(t, json.Unmarshal([]byte(in), &c), "two keys name the same member; one is silently dropped")
+}
+
+func TestTraceCallConfigAcceptsEmbeddedLogConfigMembers(t *testing.T) {
+	var c TraceCallConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"disableStorage":true,"enableMemory":true}`), &c))
+	require.NotNil(t, c.LogConfig)
+	require.True(t, c.DisableStorage)
+	require.True(t, c.EnableMemory)
+}
+
+func TestTraceCallConfigUnknownMemberErrorIsBounded(t *testing.T) {
+	in := `{"` + strings.Repeat("a", 1<<20) + `":1}`
+	var c TraceCallConfig
+	err := json.Unmarshal([]byte(in), &c)
+	require.Error(t, err)
+	require.Less(t, len(err.Error()), 256)
 }

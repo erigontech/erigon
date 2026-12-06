@@ -39,7 +39,6 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
-	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/tracing/calltracer"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -155,12 +154,6 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 	rules := txTask.Rules()
 	header := txTask.Header
 
-	var hooks *tracing.Hooks
-	if tracer := txTask.Tracer; tracer != nil {
-		hooks = tracer.Tracer().Hooks
-		ts.SetHooks(hooks)
-	}
-
 	var err error
 
 	switch {
@@ -188,7 +181,7 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 			ret, err := protocol.SysCallContract(contract, data, cc, ts, header, rw.execArgs.Engine, constCall /* constCall */, *rw.vmCfg, getHash)
 			return ret, err
 		}
-		result.Err = rw.execArgs.Engine.Initialize(cc, rw.chain, header, ts, syscall, rw.logger, hooks)
+		result.Err = rw.execArgs.Engine.Initialize(cc, rw.chain, header, ts, syscall, rw.logger, nil)
 		if result.Err == nil {
 			result.Err = ts.StateReadError()
 		}
@@ -205,11 +198,10 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 			result.TraceTos[accounts.InternAddress(uncle.Coinbase)] = struct{}{}
 		}
 	default:
-		tracer := calltracer.NewCallTracer(nil)
+		tracer := calltracer.NewCallTracer()
 		result.Err = func() error {
 			rw.taskGasPool.Reset(txTask.Tx().GetGasLimit(), txTask.Tx().GetBlobGas())
-			rw.vmCfg.Tracer = tracer.Tracer().Hooks
-			txn := txTask.Tx()
+			rw.vmCfg.CallTracer = tracer
 
 			msg, err := txTask.TxMessage()
 			if err != nil {
@@ -217,9 +209,6 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 			}
 			txContext := protocol.NewEVMTxContext(msg)
 			rw.evm.ResetBetweenBlocks(txTask.EvmBlockContext, txContext, ts, *rw.vmCfg, rules)
-			if hooks != nil && hooks.OnTxStart != nil {
-				hooks.OnTxStart(rw.evm.GetVMContext(), txn, msg.From())
-			}
 
 			// MA applytx
 			applyRes, err := protocol.ApplyMessage(rw.evm, msg, rw.taskGasPool, true /* refunds */, false /* gasBailout */, rw.execArgs.Engine)
@@ -237,7 +226,7 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 			return nil
 		}()
 	}
-	rw.vmCfg.Tracer = nil
+	rw.vmCfg.CallTracer = nil
 	return &result
 }
 

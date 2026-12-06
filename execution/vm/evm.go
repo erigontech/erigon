@@ -309,6 +309,7 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 	}
 
 	// Invoke tracer hooks that signal entering/exiting a call frame
+	evm.config.CallTracer.OnEnterV2(caller, addr)
 	if gasTracing {
 		evm.captureBegin(depth, CALL, caller, addr, isPrecompile, input, gas, value, code.Bytes)
 	}
@@ -427,6 +428,7 @@ func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input [
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 	}
+	evm.config.CallTracer.OnEnterV2(caller, addr)
 	if gasTracing {
 		evm.captureBegin(depth, CALLCODE, caller, addr, isPrecompile, input, gas, value, code.Bytes)
 	}
@@ -495,6 +497,7 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 	}
+	evm.config.CallTracer.OnEnterV2(caller, addr)
 	if gasTracing {
 		evm.captureBegin(depth, DELEGATECALL, caller, addr, isPrecompile, input, gas, value, code.Bytes)
 	}
@@ -553,6 +556,7 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 	}
+	evm.config.CallTracer.OnEnterV2(caller, addr)
 	if gasTracing {
 		evm.captureBegin(depth, STATICCALL, caller, addr, isPrecompile, input, gas, uint256.Int{}, code.Bytes)
 	}
@@ -719,6 +723,7 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 		}
 	}()
 
+	evm.config.CallTracer.OnEnterV2(caller, address)
 	if gasTracing {
 		evm.captureBegin(depth, typ, caller, address, false, codeAndHash.code, gas, value, nil)
 	}

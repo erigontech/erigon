@@ -480,7 +480,7 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask *TxTask) *TxResult {
 	var callTracer *calltracer.CallTracer
 
 	if txIndex != -1 && !task.IsBlockEnd() {
-		callTracer = calltracer.NewCallTracer(task.TracingHooks())
+		callTracer = calltracer.NewCallTracer()
 	}
 
 	rw.resetTxNum(task.Version().TxNum)
