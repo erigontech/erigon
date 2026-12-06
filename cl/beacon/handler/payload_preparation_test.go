@@ -3781,3 +3781,67 @@ func TestBlockBuilderWindowLateStartKeepsMinimumBuildTime(t *testing.T) {
 		})
 	}
 }
+
+type failingPreparationHeadStore struct {
+	*mock_services.ForkChoiceStorageMock
+	err error
+}
+
+func (s *failingPreparationHeadStore) GetHead(*state.CachingBeaconState) (common.Hash, uint64, error) {
+	return common.Hash{}, 0, s.err
+}
+
+func TestPreparationTickReportsHeadReadFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := payloadPreparationLoopConfig(12, 1, 1)
+		slot := config.SlotsPerEpoch + 1
+		handler, _, store, synced := newPayloadPreparationLoopHarness(t, gomock.NewController(t), &config, slot, slot, 6*time.Second)
+		synced.EXPECT().SelectedHead().Return(common.Hash{}, uint64(0), false).AnyTimes()
+		synced.EXPECT().Syncing().Return(false).AnyTimes()
+		lookupErr := errors.New("checkpoint replay failed")
+		handler.forkchoiceStore = &failingPreparationHeadStore{ForkChoiceStorageMock: store, err: lookupErr}
+		var output bytes.Buffer
+		handler.logger = log.New()
+		handler.logger.SetHandler(log.StreamHandler(&output, log.LogfmtFormat()))
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		outcome := payloadPreparationOutcomes.WithLabelValues("error")
+		before := outcome.GetValue()
+
+		handler.preparePayloadLoop(ctx)
+
+		require.Equal(t, before+1, outcome.GetValue())
+		require.Contains(t, output.String(), lookupErr.Error(), "head read failure must reach the operator log")
+	})
+}
+
+func TestPreparationCancellationWithPublishedStateDoesNotCountNotSynced(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := payloadPreparationLoopConfig(12, 1, 1)
+		slot := config.SlotsPerEpoch + 1
+		ctrl := gomock.NewController(t)
+		handler, root, _, _ := newPayloadPreparationLoopHarness(t, ctrl, &config, slot, slot, 6*time.Second)
+		synced := synced_data.NewSyncedDataManager(&config, true)
+		head := state.New(&config)
+		require.NoError(t, head.SetSlot(slot))
+		require.NoError(t, synced.OnOwnedHeadStateWithBlockRoot(head, root))
+		handler.syncedData = synced
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		clock := eth_clock.NewMockEthereumClock(ctrl)
+		clock.EXPECT().GetCurrentSlot().DoAndReturn(func() uint64 {
+			cancel()
+			return slot
+		})
+		clock.EXPECT().GetSlotTime(slot + 1).Return(time.Now().Add(6 * time.Second))
+		handler.ethClock = clock
+		notSynced := payloadPreparationOutcomes.WithLabelValues("not_synced")
+		before := notSynced.GetValue()
+
+		handler.preparePayloadLoop(ctx)
+
+		require.False(t, synced.Syncing())
+		require.Zero(t, notSynced.GetValue()-before, "canceled tick with published state incremented not_synced")
+	})
+}

@@ -19,6 +19,7 @@ import (
 func RegisterGossipServices(
 	gm *gossip.GossipManager,
 	forkChoiceReader forkchoice.ForkChoiceStorageReader,
+	publishedHeadMatches func() bool,
 	ethClock eth_clock.EthereumClock,
 	beaconCfg *clparams.BeaconChainConfig,
 	activeValidatorCount func() uint64,
@@ -40,6 +41,7 @@ func RegisterGossipServices(
 	executionPayloadBidService services.ExecutionPayloadBidService,
 ) {
 	waitReady := withHeadSlotReady(forkChoiceReader, ethClock)
+	stallWaitReady := withHeadSlotReadyOrStall(forkChoiceReader, ethClock, publishedHeadMatches)
 
 	var subscribed, expired int
 	add := func(s, e int) {
@@ -51,14 +53,14 @@ func RegisterGossipServices(
 	// For the topics registered without a per-peer limiter, see withRateLimiterByPeer.
 	add(gossip.RegisterGossipService(gm, blockService))
 	add(gossip.RegisterGossipService(gm, syncContributionService, waitReady))
-	add(gossip.RegisterGossipService(gm, aggregateAndProofService, waitReady, withAggregateAndProofRateLimiter(beaconCfg)))
+	add(gossip.RegisterGossipService(gm, aggregateAndProofService, stallWaitReady, withAggregateAndProofRateLimiter(beaconCfg)))
 	add(gossip.RegisterGossipService(gm, syncCommitteeMessagesService, waitReady, withSyncCommitteeMessageRateLimiter(beaconCfg)))
 	add(gossip.RegisterGossipService(gm, attesterSlashingService, waitReady))
 	add(gossip.RegisterGossipService(gm, voluntaryExitService, waitReady))
 	add(gossip.RegisterGossipService(gm, blsToExecutionChangeService, waitReady))
 	add(gossip.RegisterGossipService(gm, proposerSlashingService, waitReady))
 	attestationWindow := 6 * time.Second
-	add(gossip.RegisterGossipService(gm, attestationService, waitReady, withPeerTimeBasedRateLimiter(attestationWindow, func() int {
+	add(gossip.RegisterGossipService(gm, attestationService, stallWaitReady, withPeerTimeBasedRateLimiter(attestationWindow, func() int {
 		return max(250, int(gm.ExpectedAttestations(attestationWindow, activeValidatorCount())*3/2))
 	})))
 	add(gossip.RegisterGossipService(gm, blobService, withEndVersion(clparams.FuluVersion), withGlobalTimeBasedRateLimiter(6*time.Second, func() int { return 32 })))
@@ -76,7 +78,15 @@ func RegisterGossipServices(
 
 func withHeadSlotReady(forkChoiceReader forkchoice.ForkChoiceStorageReader, ethClock eth_clock.EthereumClock) gossip.ConditionFunc {
 	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
-		return forkChoiceReader.HighestSeen()+8 >= ethClock.GetCurrentSlot()
+		return forkchoice.HeadSlotReady(forkChoiceReader.HighestSeen(), ethClock.GetCurrentSlot())
+	}
+}
+
+func withHeadSlotReadyOrStall(forkChoiceReader forkchoice.ForkChoiceStorageReader, ethClock eth_clock.EthereumClock, publishedHeadMatches func() bool) gossip.ConditionFunc {
+	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
+		currentSlot := ethClock.GetCurrentSlot()
+		return forkchoice.HeadSlotReady(forkChoiceReader.HighestSeen(), currentSlot) ||
+			(forkChoiceReader.StallObserved(currentSlot) && publishedHeadMatches())
 	}
 }
 
