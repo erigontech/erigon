@@ -3,7 +3,6 @@ package stagedsync
 import (
 	"context"
 	"fmt"
-	"slices"
 	"sync"
 	"time"
 
@@ -31,6 +30,7 @@ type commitOutcome struct {
 type commitQueue struct {
 	mu       sync.Mutex
 	items    []commitItem
+	requests int // requests in items
 	owned    bool
 	outcomes chan commitOutcome
 
@@ -48,6 +48,9 @@ func (pe *parallelExecutor) commit(it commitItem) {
 	q := pe.commits
 	q.mu.Lock()
 	q.items = append(q.items, it)
+	if it.request != nil {
+		q.requests++
+	}
 	owned := q.owned
 	q.owned = true
 	q.mu.Unlock()
@@ -72,7 +75,11 @@ func (pe *parallelExecutor) drainCommits() {
 			return
 		}
 		it := q.items[0]
-		q.items = slices.Delete(q.items, 0, 1)
+		q.items[0] = commitItem{}
+		q.items = q.items[1:]
+		if it.request != nil {
+			q.requests--
+		}
 		q.mu.Unlock()
 		if o := pe.commitOne(it); o != (commitOutcome{}) {
 			q.outcomes <- o
@@ -90,7 +97,9 @@ func (pe *parallelExecutor) commitOne(it commitItem) (o commitOutcome) {
 		return o
 	}
 	if it.request != nil {
-		o.err = pe.processRequest(it.request, q.tx)
+		if q.ctx.Err() == nil { // the exec loop stops: start no more blocks
+			o.err = pe.processRequest(it.request, q.tx)
+		}
 		return o
 	}
 	if logNpPhases {
@@ -131,4 +140,10 @@ func (pe *parallelExecutor) drainCommitsToExit(ctx context.Context) error {
 		pe.drainCommits()
 	}
 	return pe.execLoopExitCheck(ctx, "ctx-done-drain: no more results")
+}
+
+func (q *commitQueue) queuedRequests() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.requests
 }

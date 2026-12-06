@@ -1031,6 +1031,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 		pe.RLock()
 		pendingBlocks := len(pe.blockExecutors)
 		pe.RUnlock()
+		pendingBlocks += pe.commits.queuedRequests()
 		var pendingCh chan *execRequest
 		if pendingBlocks < maxPendingBlocks {
 			pendingCh = pe.execRequests
