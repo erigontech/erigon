@@ -52,6 +52,7 @@ type fastOp struct {
 	memorySize string // set for memory ops, which take the fast path only when memory need not grow
 	dynamicGas string // the jump-table gas func of a memory op
 	allocated  string // a memory op's condition that memory need not grow
+	grow       string // a memory op's call that grows memory when the gas covers it, run when allocated fails
 	copyLen    string // the stack item a copy charges params.CopyGas per word of
 	jump       bool   // a taken jump also charges the JUMPDEST it lands on and steps over it
 	fork       bool   // the op is not in every fork, so the case checks that jt has it
@@ -80,8 +81,8 @@ func fastOps() []fastOp {
 		op("AND", "opAnd", "GasFastestStep", 2, 1),
 		op("ISZERO", "opIszero", "GasFastestStep", 1, 1),
 		op("CALLVALUE", "opCallValue", "GasQuickStep", 0, 1),
-		{name: "MLOAD", execute: "opMload", gas: "GasFastestStep", pop: 1, push: 1, memorySize: "memoryMLoad", dynamicGas: "pureMemoryGascost", allocated: allocated32},
-		{name: "MSTORE", execute: "opMstore", gas: "GasFastestStep", pop: 2, memorySize: "memoryMStore", dynamicGas: "pureMemoryGascost", allocated: allocated32},
+		{name: "MLOAD", execute: "opMload", gas: "GasFastestStep", pop: 1, push: 1, memorySize: "memoryMLoad", dynamicGas: "pureMemoryGascost", allocated: allocated32, grow: expand32},
+		{name: "MSTORE", execute: "opMstore", gas: "GasFastestStep", pop: 2, memorySize: "memoryMStore", dynamicGas: "pureMemoryGascost", allocated: allocated32, grow: expand32},
 		// PUSH0 (from Shanghai on) is one of the most frequent ops in compiled contracts.
 		{name: "PUSH0", execute: "opPush0", gas: "GasQuickStep", push: 1, fork: true},
 		// MCOPY is in the jump table only from Cancun on.
@@ -158,7 +159,10 @@ func coldOps() []fastOp {
 	return ops
 }
 
-const allocated32 = "callContext.Memory.allocated32(stack.peek())"
+const (
+	allocated32 = "callContext.Memory.allocated32(stack.peek())"
+	expand32    = "callContext.Memory.expand32(stack.peek(), &callContext.gas, GasFastestStep)"
+)
 
 // copyOp is a copy into memory from outside it, which writes length bytes at the stack top.
 func copyOp(name, execute, memorySize, dynamicGas string) fastOp {
@@ -422,6 +426,7 @@ func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
 		default:
 			log.Fatalf("%s: stack growth %d needs its own bound", o.name, o.push-o.pop)
 		}
+		stackCond := slices.Clone(cond)
 		if o.allocated != "" {
 			cond = append(cond, o.allocated)
 		}
@@ -430,7 +435,13 @@ func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
 			gas += " + params.CopyGas*ToWordSize(" + o.copyLen + ".Uint64())"
 		}
 		cond = append(cond, "gasLeft >= "+gas)
-		code := fmt.Sprintf("if %s {\ngasLeft -= %s\n%s\n}\n", strings.Join(cond, " && "), gas, inlineBody(srcs, *o))
+		body := inlineBody(srcs, *o)
+		code := fmt.Sprintf("if %s {\ngasLeft -= %s\n%s\n}\n", strings.Join(cond, " && "), gas, body)
+		if o.grow != "" {
+			// The grow call is out of line: gasLeft and pc go through callContext around it, as saveAroundCalls does.
+			stackCond = append(stackCond, "gasLeft >= "+gas)
+			code += fmt.Sprintf("if %s {\ncallContext.gas, callContext.savedPC = gasLeft, pc\ngrown := %s\ngasLeft, pc = callContext.gas, callContext.savedPC\nif grown {\ngasLeft -= %s\n%s\n}\n}\n", strings.Join(stackCond, " && "), o.grow, gas, body)
+		}
 		// Ops with the same code share a case: each case deepens run's compare tree.
 		if n := len(codes); n > 0 && codes[n-1] == code {
 			names[n-1] += ", " + o.name
