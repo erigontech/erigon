@@ -281,7 +281,7 @@ func (evm *EVM) Call(caller accounts.Address, addr accounts.Address, input []byt
 			evm.intraBlockState.PopSnapshot(snapshot)
 		}
 		gasUsed.Execution = deriveFrameExecutionGasUsed(inputTotal, gasRemaining.Total(), gasUsed.State)
-		if gasTracing {
+		if gasTracing && evm.exitTraced() {
 			evm.captureEnd(depth, CALL, caller, addr, gasRemaining, gasUsed, ret, err)
 		}
 	}()
@@ -399,7 +399,7 @@ func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input [
 	gasTracing := tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO
 	defer func() {
 		gasUsed.Execution = deriveFrameExecutionGasUsed(inputTotal, gasRemaining.Total(), gasUsed.State)
-		if gasTracing {
+		if gasTracing && evm.exitTraced() {
 			evm.captureEnd(depth, CALLCODE, caller, addr, gasRemaining, gasUsed, ret, err)
 		}
 	}()
@@ -467,7 +467,7 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 	gasTracing := tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO
 	defer func() {
 		gasUsed.Execution = deriveFrameExecutionGasUsed(inputTotal, gasRemaining.Total(), gasUsed.State)
-		if gasTracing {
+		if gasTracing && evm.exitTraced() {
 			evm.captureEnd(depth, DELEGATECALL, caller, addr, gasRemaining, gasUsed, ret, err)
 		}
 	}()
@@ -525,7 +525,7 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 	gasTracing := tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO
 	defer func() {
 		gasUsed.Execution = deriveFrameExecutionGasUsed(inputTotal, gasRemaining.Total(), gasUsed.State)
-		if gasTracing {
+		if gasTracing && evm.exitTraced() {
 			evm.captureEnd(depth, STATICCALL, caller, addr, gasRemaining, gasUsed, ret, err)
 		}
 	}()
@@ -700,7 +700,7 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 			evm.intraBlockState.PopSnapshot(snapshot)
 		}
 		gasUsed.Execution = deriveFrameExecutionGasUsed(inputTotal, gasRemaining.Total(), gasUsed.State)
-		if gasTracing {
+		if gasTracing && evm.exitTraced() {
 			evm.captureEnd(depth, typ, caller, address, gasRemaining, gasUsed, ret, err)
 		}
 	}()
@@ -952,6 +952,13 @@ func (evm *EVM) captureBegin(depth int, typ OpCode, from accounts.Address, to ac
 	}
 	tracer.EmitEnter(evm.callTraceDepth(depth), byte(typ), from, to, precompile, input, startGas, value, code)
 	tracer.EmitGasChange(mdgas.MdGas{}, startGas, tracing.GasChangeCallInitialBalance)
+}
+
+// exitTraced reports whether captureEnd has an effect: an exit or gas-change hook, or IO tracing.
+// A tracer with only an enter hook (the exec call tracer) skips it on every frame.
+func (evm *EVM) exitTraced() bool {
+	tracer := evm.Config().Tracer
+	return tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO
 }
 
 func (evm *EVM) captureEnd(depth int, typ OpCode, from accounts.Address, to accounts.Address, leftOverGas mdgas.MdGas, gasUsed mdgas.MdGasUsage, ret []byte, err error) {
