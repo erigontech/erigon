@@ -2411,11 +2411,11 @@ type blockEndLogEngine struct {
 	calls    int
 }
 
-func (e *blockEndLogEngine) Finalize(config *libchain.Config, header *types.Header, ibs *state.TransactionState,
+func (e *blockEndLogEngine) Finalize(config *libchain.Config, header *types.Header, ts *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chainReader rules.ChainReader,
 	syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
-	if _, err := e.FakeEthash.Finalize(config, header, ibs, uncles, receipts, withdrawals, chainReader, syscall, skipReceiptsEval, logger); err != nil {
+	if _, err := e.FakeEthash.Finalize(config, header, ts, uncles, receipts, withdrawals, chainReader, syscall, skipReceiptsEval, logger); err != nil {
 		return nil, err
 	}
 	for range e.calls {
@@ -2426,11 +2426,11 @@ func (e *blockEndLogEngine) Finalize(config *libchain.Config, header *types.Head
 	return nil, nil
 }
 
-func (e *blockEndLogEngine) FinalizeAndAssemble(chainConfig *libchain.Config, header *types.Header, ibs *state.TransactionState,
+func (e *blockEndLogEngine) FinalizeAndAssemble(chainConfig *libchain.Config, header *types.Header, ts *state.TransactionState,
 	txs types.Transactions, uncles []*types.Header, r types.Receipts, withdrawals []*types.Withdrawal,
 	chainReader rules.ChainReader, syscall rules.SystemCall, call rules.Call, logger log.Logger,
 ) (*types.Block, types.FlatRequests, error) {
-	if _, err := e.Finalize(chainConfig, header, ibs, uncles, r, withdrawals, chainReader, syscall, false, logger); err != nil {
+	if _, err := e.Finalize(chainConfig, header, ts, uncles, r, withdrawals, chainReader, syscall, false, logger); err != nil {
 		return nil, nil, err
 	}
 	return types.NewBlock(header, txs, uncles, r, withdrawals, nil), nil, nil

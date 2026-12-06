@@ -1452,20 +1452,25 @@ func relayHeaderWithValueForTest(t *testing.T, value string) func(*gomock.Contro
 }
 
 func TestProductionCollectsTheLocalPayloadOnceAWinningBuilderBidArrives(t *testing.T) {
-	r := produceBlockWithBuilderAt(t, 0, 0, 1, relayHeaderWithValueForTest(t, "1000000"))
+	synctest.Test(t, func(t *testing.T) {
+		r := produceBlockWithBuilderAt(t, 0, 0, 1, relayHeaderWithValueForTest(t, "1000000"))
 
-	require.True(t, r.block.IsBlinded())
-	window := computeBlockBuilderWindow(r.fcuReturnedAt, r.slotStart, &clparams.MainnetBeaconConfig, clparams.ElectraVersion, 0)
-	require.GreaterOrEqual(t, r.collectedAt.Sub(r.fcuReturnedAt), minimumPayloadBuildTime, "the unprepared builder must keep its minimum build time")
-	require.True(t, r.collectedAt.Before(window.firstGetAt), "a winning builder bid must not wait for the local collection window")
+		require.True(t, r.block.IsBlinded())
+		window := computeBlockBuilderWindow(r.fcuReturnedAt, r.slotStart, &clparams.MainnetBeaconConfig, clparams.ElectraVersion, 0)
+		require.GreaterOrEqual(t, r.collectedAt.Sub(r.fcuReturnedAt), minimumPayloadBuildTime, "the unprepared builder must keep its minimum build time")
+		require.True(t, r.collectedAt.Before(window.firstGetAt), "a winning builder bid must not wait for the local collection window")
+	})
 }
 
-// The minimum build time counts from the forkchoice update's return, when the builder starts.
+// The minimum build time counts from the forkchoice update's return, when the builder starts. The update returns
+// 600 ms into the slot, before the first poll of the window less the minimum build time.
 func TestProductionKeepsTheMinimumBuildTimeAfterASlowForkchoiceUpdate(t *testing.T) {
-	r := produceBlockWithBuilderAt(t, 0, 600*time.Millisecond, 1, relayHeaderWithValueForTest(t, "1000000"))
+	synctest.Test(t, func(t *testing.T) {
+		r := produceBlockWithBuilderAt(t, 0, 600*time.Millisecond, 1, relayHeaderWithValueForTest(t, "1000000"))
 
-	require.True(t, r.block.IsBlinded())
-	require.GreaterOrEqual(t, r.collectedAt.Sub(r.fcuReturnedAt), minimumPayloadBuildTime)
+		require.True(t, r.block.IsBlinded())
+		require.GreaterOrEqual(t, r.collectedAt.Sub(r.fcuReturnedAt), minimumPayloadBuildTime)
+	})
 }
 
 // A bid that cannot win keeps the local collection window.
@@ -1479,11 +1484,13 @@ func TestProductionKeepsTheLocalWindowForABidThatCannotWin(t *testing.T) {
 		{name: "zero boost factor", value: "1000000", boostFactor: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := produceBlockWithBuilderAt(t, 0, 0, tc.boostFactor, relayHeaderWithValueForTest(t, tc.value))
+			synctest.Test(t, func(t *testing.T) {
+				r := produceBlockWithBuilderAt(t, 0, 0, tc.boostFactor, relayHeaderWithValueForTest(t, tc.value))
 
-			require.False(t, r.block.IsBlinded())
-			window := computeBlockBuilderWindow(r.fcuReturnedAt, r.slotStart, &clparams.MainnetBeaconConfig, clparams.ElectraVersion, 0)
-			require.False(t, r.collectedAt.Before(window.firstGetAt))
+				require.False(t, r.block.IsBlinded())
+				window := computeBlockBuilderWindow(r.fcuReturnedAt, r.slotStart, &clparams.MainnetBeaconConfig, clparams.ElectraVersion, 0)
+				require.False(t, r.collectedAt.Before(window.firstGetAt))
+			})
 		})
 	}
 }
@@ -2905,7 +2912,7 @@ func TestStoreBlockAndBlobsDoesNotRepeatForkchoiceAfterDatabaseFailure(t *testin
 	require.Equal(t, 1, installing.onBlockCalls)
 }
 
-func TestStoreBlockAndBlobsToleratesBusyForkchoice(t *testing.T) {
+func TestStoreBlockAndBlobsToleratesDeferredForkchoice(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
 	block := blocks[1]
@@ -2918,20 +2925,19 @@ func TestStoreBlockAndBlobsToleratesBusyForkchoice(t *testing.T) {
 	fcu.HeadSlotVal = block.Block.Slot
 	fcu.OnTickFn = func(uint64) {}
 	engine := execution_client.NewMockExecutionEngine(ctrl)
-	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), nil, gomock.Any()).
-		Return(nil, execution_client.ErrForkChoiceUpdateBusy)
 	handler.engine = engine
 	handler.attestationProducer = attestation_producer.New(handler.beaconChainCfg)
 	handler.emitters = beaconevents.NewEventEmitter()
-	indicesChanged := handler.emitters.BlockIndicesChanged()
-
-	err = handler.storeBlockAndBlobs(t.Context(), block, nil, nil, BlockPublishingValidationConsensus, func() {})
-
-	require.NoError(t, err)
-	select {
-	case <-indicesChanged:
-	default:
-		t.Fatal("the committed block indices must notify readers even if fork choice is busy")
+	for _, responseErr := range []error{execution_client.ErrForkChoiceUpdateBusy, execution_client.ErrForkChoiceUpdateSyncing, execution_client.ErrForkChoiceUpdateTimeout} {
+		engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), nil, gomock.Any()).Return(nil, responseErr)
+		indicesChanged := handler.emitters.BlockIndicesChanged()
+		err = handler.storeBlockAndBlobs(t.Context(), block, nil, nil, BlockPublishingValidationConsensus, func() {})
+		require.NoError(t, err)
+		select {
+		case <-indicesChanged:
+		default:
+			t.Fatal("the committed block indices must notify readers even if fork choice is deferred")
+		}
 	}
 }
 
