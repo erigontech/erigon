@@ -248,7 +248,6 @@ func insertByRootChild(runCtx context.Context, root *node, entries []storageEntr
 		end[nib] = i + 1
 		hasDelete[nib] = hasDelete[nib] || e.deleted
 	}
-	nibs := make([]int, 0, 16)
 	for nib := range 16 {
 		if end[nib] == 0 || hasDelete[nib] {
 			continue
@@ -258,12 +257,13 @@ func insertByRootChild(runCtx context.Context, root *node, entries []storageEntr
 		}
 		if child := root.child(nib); child != nil && len(child.path) == 1 {
 			inserted[nib] = true
-			nibs = append(nibs, nib)
 		}
 	}
 	var errs [16]error
-	parallelFor(len(nibs), workers, 1, func(k int) {
-		nib := nibs[k]
+	parallelFor(16, min(workers, (len(entries)+1023)/1024), 1, func(nib int) {
+		if !inserted[nib] {
+			return
+		}
 		child := root.child(nib)
 		for i := start[nib]; i < end[nib]; i++ {
 			if (i-start[nib])%storageCancelCheckEvery == 0 {
@@ -277,7 +277,12 @@ func insertByRootChild(runCtx context.Context, root *node, entries []storageEntr
 			}
 		}
 	})
-	return inserted, errors.Join(errs[:]...)
+	for _, err := range errs {
+		if err != nil {
+			return inserted, err
+		}
+	}
+	return inserted, nil
 }
 
 func (g graph) rebuildStorage(ctx commitment.PatriciaContext, entries []storageEntry, wiped []recordDelta) ([32]byte, deltaParts, error) {

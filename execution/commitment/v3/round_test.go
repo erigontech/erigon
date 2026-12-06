@@ -1134,6 +1134,26 @@ func TestStorageTaskStopsOnCancel(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 		require.Less(t, allocs, float64(len(ops)/4), "allocations after cancellation")
 	})
+	t.Run("cancelled while inserting by root child", func(t *testing.T) {
+		runCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		_, err := insertByRootChild(&cancelAfterErrChecks{Context: runCtx, cancel: cancel, after: 1}, fork(nil), storageTaskFor(fresh, ops).entries, 16)
+		require.ErrorIs(t, err, context.Canceled)
+	})
+}
+
+type cancelAfterErrChecks struct {
+	context.Context
+	cancel context.CancelFunc
+	checks atomic.Int32
+	after  int32
+}
+
+func (c *cancelAfterErrChecks) Err() error {
+	if c.checks.Add(1) > c.after {
+		c.cancel()
+	}
+	return c.Context.Err()
 }
 
 type cancelAfterSharedReads struct {
