@@ -83,10 +83,10 @@ func TestPrestateTracerLegacySetCodeFrom(t *testing.T) {
 
 	trace := func(t *testing.T, code []byte, gasLimit uint64) (prestateTrace, *evmtypes.ExecutionResult) {
 		t.Helper()
-		ibs := state.New(state.NewNoopReader())
-		defer ibs.Close()
-		require.NoError(t, ibs.SetBalance(sender, *initialBalance, tracing.BalanceChangeUnspecified))
-		require.NoError(t, ibs.SetCode(contract, code, tracing.CodeChangeUnspecified))
+		ts := state.New(state.NewNoopReader())
+		defer ts.Close()
+		require.NoError(t, ts.SetBalance(sender, *initialBalance, tracing.BalanceChangeUnspecified))
+		require.NoError(t, ts.SetCode(contract, code, tracing.CodeChangeUnspecified))
 
 		block := evmtypes.BlockContext{
 			CanTransfer: protocol.CanTransfer,
@@ -101,8 +101,8 @@ func TestPrestateTracerLegacySetCodeFrom(t *testing.T) {
 		require.NoError(t, err)
 		tracer, err := tracers.New("prestateTracerLegacy", nil, nil)
 		require.NoError(t, err)
-		ibs.SetHooks(tracer.Hooks)
-		evm := vm.NewEVM(block, protocol.NewEVMTxContext(msg), ibs, config, vm.Config{Tracer: tracer.Hooks})
+		ts.SetHooks(tracer.Hooks)
+		evm := vm.NewEVM(block, protocol.NewEVMTxContext(msg), ts, config, vm.Config{Tracer: tracer.Hooks})
 		tracer.OnTxStart(evm.GetVMContext(), tx, sender)
 		result, err := protocol.NewTxnExecutor(evm, msg, protocol.NewGasPool(gasLimit, 0)).Execute(true, false)
 		require.NoError(t, err)
