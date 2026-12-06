@@ -411,7 +411,7 @@ func TestStreamOutlivesOperationDeadline(t *testing.T) {
 		require.NoError(t, s.Send(&provepb.ClientFrame{RequestId: 1}))
 		f, err := s.Recv()
 		require.NoError(t, err)
-		require.Equal(t, int32(codes.InvalidArgument), f.GetRejected().GetCode())
+		require.Equal(t, int32(codes.Unimplemented), f.GetRejected().GetCode())
 	}
 }
 
@@ -656,28 +656,36 @@ func TestSessionControlsAreQuiet(t *testing.T) {
 
 // TestFramesWithoutAnOperation: a frame of an operation added after this
 // build, which decodes without a kind but with unknown fields, is refused as
-// unsupported; a frame of no operation at all is answered alike but counted
-// as malformed.
+// unsupported wherever it comes, within the session it names; a frame of no
+// operation at all is answered alike but counted as malformed.
 func TestFramesWithoutAnOperation(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-mixed-774")
 	ss := newSession(t, w)
+	newer := func(f *provepb.ClientFrame) *provepb.ClientFrame {
+		enc, err := proto.Marshal(f)
+		require.NoError(t, err)
+		enc = protowire.AppendBytes(protowire.AppendTag(enc, 10, protowire.BytesType), nil)
+		f = new(provepb.ClientFrame)
+		require.NoError(t, proto.Unmarshal(enc, f))
+		require.Nil(t, f.GetKind())
+		return f
+	}
+	refused := rejections(codes.Unimplemented).GetValueUint64()
+	r, _ := ss.handle(t.Context(), newer(&provepb.ClientFrame{RequestId: 1}))
+	require.Equal(t, int32(codes.Unimplemented), r.GetRejected().GetCode())
 	ready, _ := ss.handle(t.Context(), w.begin(t))
 	require.NotNil(t, ready.GetReady())
-	refused := rejections(codes.Unimplemented).GetValueUint64()
-	enc, err := proto.Marshal(&provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2})
-	require.NoError(t, err)
-	enc = protowire.AppendBytes(protowire.AppendTag(enc, 10, protowire.BytesType), nil)
-	f := new(provepb.ClientFrame)
-	require.NoError(t, proto.Unmarshal(enc, f))
-	require.Nil(t, f.GetKind())
-	r, done := ss.handle(t.Context(), f)
+	r, done := ss.handle(t.Context(), newer(&provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2}))
 	require.False(t, done)
 	require.Equal(t, int32(codes.Unimplemented), r.GetRejected().GetCode())
 	require.Equal(t, ready.SessionId, r.SessionId)
+	r, _ = ss.handle(t.Context(), newer(&provepb.ClientFrame{SessionId: make([]byte, 32), Epoch: 1, RequestId: 3}))
+	require.Equal(t, int32(codes.Unimplemented), r.GetRejected().GetCode())
+	require.Empty(t, r.SessionId)
 	require.True(t, full(ss.client.client.malformed, time.Now()))
 	require.Equal(t, refused, rejections(codes.Unimplemented).GetValueUint64())
 
-	r, _ = ss.handle(t.Context(), &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 3})
+	r, _ = ss.handle(t.Context(), &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 4})
 	require.Equal(t, int32(codes.Unimplemented), r.GetRejected().GetCode())
 	require.Equal(t, ready.SessionId, r.SessionId)
 	require.False(t, full(ss.client.client.malformed, time.Now()))

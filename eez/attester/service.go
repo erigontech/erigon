@@ -313,6 +313,9 @@ func (ss *session) tip() (uint64, common.Hash, common.Hash) {
 
 // handle answers f, ctx being the operation's; done ends the stream.
 func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb.ServerFrame, bool) {
+	if f.GetKind() == nil {
+		return ss.reject(f, ss.owns(f), operationless(f)), false
+	}
 	if !ss.bound {
 		if b := f.GetBegin(); b != nil {
 			return ss.begin(f, b), false
@@ -325,7 +328,7 @@ func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb
 	if f.GetBegin() != nil || f.GetResume() != nil {
 		return ss.reject(f, false, malformed("the stream already has a session")), false
 	}
-	if !bytes.Equal(f.GetSessionId(), ss.id) || f.GetEpoch() != epoch {
+	if !ss.owns(f) {
 		return ss.reject(f, false, malformed("not this stream's session")), false
 	}
 	switch k := f.GetKind().(type) {
@@ -333,11 +336,14 @@ func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb
 		return ss.block(ctx, f, k.Block), false
 	case *provepb.ClientFrame_Finalize:
 		return ss.finalize(ctx, f, k.Finalize)
-	case nil:
-		return ss.reject(f, true, operationless(f)), false
 	default:
 		return ss.reject(f, true, unsupported("operation not supported")), false
 	}
+}
+
+// owns reports whether f names the stream's session.
+func (ss *session) owns(f *provepb.ClientFrame) bool {
+	return bytes.Equal(f.GetSessionId(), ss.id) && f.GetEpoch() == epoch
 }
 
 // operationless refuses f, a frame without a kind, as unsupported: an
