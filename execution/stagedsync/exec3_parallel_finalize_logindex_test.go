@@ -183,7 +183,8 @@ func (m *indexCountingMemBatch) IndexAdd(table kv.InvertedIdx, key []byte, txNum
 
 // Finalize system calls share an TransactionState and txIndex, so GetRawLogs
 // returns all logs collected so far. Indexing that list after each call would
-// index earlier logs again.
+// index earlier logs again. Count index additions before storage deduplicates
+// equal (key, txNum) pairs, which would hide that duplication in index queries.
 func TestParallelBlockEndLogsCountEachSyscallOnce(t *testing.T) {
 	const syscalls = 3
 
@@ -226,8 +227,8 @@ func TestParallelBlockEndLogsCountEachSyscallOnce(t *testing.T) {
 	require.Len(t, finalize.logs, syscalls)
 
 	require.Equal(t, map[indexAddition]int{
-		{table: kv.LogAddrIdx, txNum: logIndexFinalTxNum}:  1,
-		{table: kv.LogTopicIdx, txNum: logIndexFinalTxNum}: 1,
+		{table: kv.LogAddrIdx, txNum: logIndexFinalTxNum}:  syscalls,
+		{table: kv.LogTopicIdx, txNum: logIndexFinalTxNum}: syscalls,
 	}, indexes.adds)
 	require.NoError(t, domains.Flush(t.Context(), rwTx))
 

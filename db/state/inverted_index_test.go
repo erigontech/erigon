@@ -44,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
@@ -619,6 +620,29 @@ func TestInvIndexCollationBuild(t *testing.T) {
 		w, _ := g.Next(nil)
 		require.Equal(t, words[i], string(w))
 	}
+}
+
+func TestInvIndexWriterAddsKeyOncePerTxNum(t *testing.T) {
+	t.Parallel()
+	db, ii := testDbAndInvertedIndex(t, 16)
+	ic := ii.beginForTests()
+	defer ic.Close()
+	writer := ic.NewWriter(db)
+	defer writer.close()
+
+	for _, a := range []struct {
+		key   string
+		txNum uint64
+	}{{"key1", 5}, {"key2", 5}, {"key1", 5}, {"key1", 6}, {"key1", 6}} {
+		require.NoError(t, writer.Add([]byte(a.key), a.txNum))
+	}
+
+	var got []string
+	require.NoError(t, writer.index.Load(nil, "", func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error {
+		got = append(got, fmt.Sprintf("%s@%d", k, binary.BigEndian.Uint64(v)))
+		return nil
+	}, etl.TransformArgs{}))
+	require.Equal(t, []string{"key1@5", "key1@6", "key2@5"}, got)
 }
 
 func TestInvIndexWriterAddAfterDetachReachesDB(t *testing.T) {

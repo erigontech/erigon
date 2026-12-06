@@ -42,7 +42,6 @@ import (
 	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
-	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
@@ -388,8 +387,21 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 				}
 			}
 
-			if err := state.AddLogIndexes(doms, txTask.TxNum, result.Logs, produce.LogAddr, produce.LogTopic); err != nil {
-				return err
+			if produce.LogAddr {
+				for _, lg := range result.Logs {
+					if err := doms.IndexAdd(kv.LogAddrIdx, lg.Address[:], txTask.TxNum); err != nil {
+						return err
+					}
+				}
+			}
+			if produce.LogTopic {
+				for _, lg := range result.Logs {
+					for i := range lg.Topics {
+						if err := doms.IndexAdd(kv.LogTopicIdx, lg.Topics[i][:], txTask.TxNum); err != nil {
+							return err
+						}
+					}
+				}
 			}
 			if produce.TraceFrom {
 				for addr := range result.TraceFroms {
