@@ -1907,3 +1907,10 @@ func EmbeddedSupported(networkId uint64) bool {
 func SupportBackfilling(networkId uint64) bool {
 	return EmbeddedSupported(networkId)
 }
+
+func GossipSlotWindowEndSlot(beaconCfg *BeaconChainConfig, netCfg *NetworkConfig, slot, currentSlot uint64) uint64 {
+	if beaconCfg.GetCurrentStateVersion(currentSlot / beaconCfg.SlotsPerEpoch).AfterOrEqual(DenebVersion) {
+		return (slot/beaconCfg.SlotsPerEpoch + 2) * beaconCfg.SlotsPerEpoch
+	}
+	return slot + netCfg.AttestationPropagationSlotRange + 1
+}

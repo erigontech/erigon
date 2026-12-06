@@ -77,6 +77,10 @@ const (
 	maxPendingELPayloads               = 1024
 )
 
+func StallHorizonEpoch(blockEpoch uint64) uint64 {
+	return blockEpoch + maxTargetCheckpointBlockAge
+}
+
 type randaoDelta struct {
 	epoch uint64
 	delta common.Hash
