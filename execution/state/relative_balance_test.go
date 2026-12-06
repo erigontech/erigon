@@ -67,12 +67,12 @@ func TestBalanceWrite_RelativeSign(t *testing.T) {
 	require.False(t, debit.relIncrease)
 }
 
-// resolveRelativeBalance is the production resolver: floor ± delta -> absolute cell value.
+// ResolveRelativeBalance is the production resolver: floor ± delta -> absolute cell value.
 func TestResolveRelativeBalance_CreditAndDebit(t *testing.T) {
 	t.Parallel()
 	floor := *uint256.NewInt(100)
-	require.Equal(t, *uint256.NewInt(105), resolveRelativeBalance(floor, *uint256.NewInt(5), true))
-	require.Equal(t, *uint256.NewInt(97), resolveRelativeBalance(floor, *uint256.NewInt(3), false))
+	require.Equal(t, *uint256.NewInt(105), ResolveRelativeBalance(floor, *uint256.NewInt(5), true))
+	require.Equal(t, *uint256.NewInt(97), ResolveRelativeBalance(floor, *uint256.NewInt(3), false))
 }
 
 // Mirrors Lean rel_commute / relative_read_sound: applying relative deltas in either order resolves
@@ -81,8 +81,8 @@ func TestResolveRelativeBalance_DeltasCommute(t *testing.T) {
 	t.Parallel()
 	base := *uint256.NewInt(100)
 	// (+5, +3, -10) in two orders.
-	a := resolveRelativeBalance(resolveRelativeBalance(resolveRelativeBalance(base, *uint256.NewInt(5), true), *uint256.NewInt(3), true), *uint256.NewInt(10), false)
-	b := resolveRelativeBalance(resolveRelativeBalance(resolveRelativeBalance(base, *uint256.NewInt(10), false), *uint256.NewInt(5), true), *uint256.NewInt(3), true)
+	a := ResolveRelativeBalance(ResolveRelativeBalance(ResolveRelativeBalance(base, *uint256.NewInt(5), true), *uint256.NewInt(3), true), *uint256.NewInt(10), false)
+	b := ResolveRelativeBalance(ResolveRelativeBalance(ResolveRelativeBalance(base, *uint256.NewInt(10), false), *uint256.NewInt(5), true), *uint256.NewInt(3), true)
 	require.Equal(t, a, b, "resolving relative deltas is order-independent")
 	require.Equal(t, *uint256.NewInt(98), a)
 }

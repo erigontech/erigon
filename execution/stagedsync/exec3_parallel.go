@@ -2382,8 +2382,7 @@ func applyDeferredCredits(credits map[accounts.Address]uint256.Int, version stat
 			return nil, nil
 		}
 		reads.SetBalance(addr, state.VersionedRead[uint256.Int]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: acc.Balance})
-		balance := acc.Balance
-		balance.Add(&balance, &amount)
+		balance := state.ResolveRelativeBalance(acc.Balance, amount, true)
 		writes.SetBalance(addr, &state.VersionedWrite[uint256.Int]{WriteHeader: state.WriteHeader{Address: addr, Path: state.BalancePath, Version: version}, Val: balance})
 	}
 	return writes, nil
