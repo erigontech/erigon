@@ -35,6 +35,7 @@ OUT="${OUT:-$OUT_DEFAULT}"
 RECOVERY_WINDOW_BLOCKS=1000
 RECOVERY_TIMEOUT_SEC="${RECOVERY_TIMEOUT_SEC:-1800}"   # default 30 min; scenario 3 (mode_b/c/d) scales by depth via recovery_timeout_for_depth
 DL_CREDIT_MAX_SEC="${DL_CREDIT_MAX_SEC:-3600}"         # ceiling on CL-backfill credit, so the hard ceiling always eventually fires
+SOFT_WEDGE_POLL_LIMIT="${SOFT_WEDGE_POLL_LIMIT:-3}"    # consecutive polls of forbidden lines AND no gap-refetch progress before declaring a spin
 SETHEAD_BUSY_TIMEOUT_SEC="${SETHEAD_BUSY_TIMEOUT_SEC:-1800}" # 30 min upper bound on retries-while-busy
 SETHEAD_CALL_TIMEOUT_SEC="${SETHEAD_CALL_TIMEOUT_SEC:-1800}" # 30 min per curl call (synchronous setHead)
 
@@ -544,7 +545,7 @@ scenario_test() {
     # what the depth-scaled budget sizes, so every poll that sees the
     # download advance credits its own duration back. A download that
     # stops advancing stops earning credit and the budget applies again.
-    local dl_last=-1 dl_credit=0 dl_advancing=0
+    local dl_last=-1 dl_credit=0 dl_advancing=0 soft_wedge_polls=0
     local last_rpc_gap_report=0
     while true; do
         sleep 5
@@ -610,16 +611,22 @@ scenario_test() {
             if [[ -r "$LOG" ]]; then
                 log_progress_now=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
             fi
-            # Caplin's own sync progress, which is what refetches the
-            # unwound gap. "Downloading Execution History" was read here
-            # before, but that comes from stage_history_download, which a
-            # --prune.mode=minimal node never runs, so the counter was
-            # always empty: dl_credit stayed 0 and dl_advancing stayed 0,
-            # which is the condition the hard timeout fires on.
+            # The gap refetch counter. It is empty during initial sync,
+            # where there is no gap to refetch, and only fills once an
+            # unwind has made one — which is the only place this loop
+            # runs.
+            # Read this iteration's whole slice, not a fixed tail: error
+            # spam pushed the last refetch line 1MB back on the mode_c
+            # iteration of 2026-12-06, so a 200KB window went blind at
+            # 89% refetched and the gate below called a near-complete
+            # recovery stuck.
             local dl_now
-            dl_now=$(tail -c 200000 "$LOG" 2>/dev/null \
-                | grep -oE "\[Caplin\] Forward Sync.*progress=[0-9]+" \
-                | tail -1 | grep -oE "progress=[0-9]+" | grep -oE "[0-9]+" || true)
+            dl_now=$(tail -c +"$((log_offset + 1))" "$LOG" 2>/dev/null \
+                | grep -oE "Downloading Execution History +progress=[0-9]+" \
+                | tail -1 | grep -oE "[0-9]+$" || true)
+            if [[ -z "${dl_now:-}" ]]; then
+                dl_advancing=0
+            fi
             if [[ -n "${dl_now:-}" ]]; then
                 if [[ $dl_last -ge 0 && $dl_now -gt $dl_last ]]; then
                     # Capped, because the credit is spent against elapsed
@@ -656,11 +663,26 @@ scenario_test() {
             # immediately on the FIRST forbidden line so the soak
             # surfaces the wedge in <30s instead of waiting hours
             # for the hard timeout.
+            # A deep unwind leaves the EL tens of thousands of blocks
+            # behind, so the CL keeps offering the live tip and the EL
+            # keeps answering that it has no total difficulty for a
+            # parent it has never executed. That spam accompanies a
+            # healthy recovery, so it only means a spin when the gap
+            # refetch has also stopped advancing.
             soft_wedge_errors=$(tail -c +"$((log_offset + 1))" "$LOG" 2>/dev/null \
                 | grep -cE "$FORBIDDEN_PATTERNS")
-            if [[ ${soft_wedge_errors:-0} -gt 0 ]]; then
-                echo "  SOFT-WEDGE: ${soft_wedge_errors} forbidden error line(s) detected — declaring stuck"
-                break
+            if [[ ${soft_wedge_errors:-0} -gt 0 && $dl_advancing -eq 0 ]]; then
+                soft_wedge_polls=$((soft_wedge_polls + 1))
+                if [[ $soft_wedge_polls -ge $SOFT_WEDGE_POLL_LIMIT ]]; then
+                    echo "  SOFT-WEDGE: ${soft_wedge_errors} forbidden error line(s) and no gap-refetch progress for $((SOFT_WEDGE_POLL_LIMIT * 30))s (cl_dl=${dl_last}) — declaring stuck"
+                    break
+                fi
+                echo "  soft-wedge watch ${soft_wedge_polls}/${SOFT_WEDGE_POLL_LIMIT}: ${soft_wedge_errors} forbidden line(s), cl_dl=${dl_last}"
+            elif [[ ${soft_wedge_errors:-0} -gt 0 ]]; then
+                soft_wedge_polls=0
+                echo "  tolerating ${soft_wedge_errors} forbidden error line(s): gap refetch advancing (cl_dl=${dl_last})"
+            else
+                soft_wedge_polls=0
             fi
         fi
         # Hard safety net: only fires if the system is making forward
