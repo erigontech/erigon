@@ -890,8 +890,8 @@ const maxStateNodeSize = 3 + 16*(1+length.Hash) + 1
 // AccountNode, and a child referred to by hash is a HashNode. It refuses a
 // node no state trie holds there: one longer than maxStateNodeSize, a leaf
 // not ending at its key's 64 nibbles, a node below them, a branch holding a
-// value or fewer than two children, a storage value over 32 bytes, or an
-// account trie's leaf holding no account.
+// value or fewer than two children, a storage value not of 1 to 32 bytes
+// without a leading zero, or an account trie's leaf holding no account.
 func DecodeStateNode(enc []byte, depth int, storage bool) (Node, int, error) {
 	if len(enc) > maxStateNodeSize {
 		return nil, 0, fmt.Errorf("node of %d bytes, over %d", len(enc), maxStateNodeSize)
@@ -929,8 +929,11 @@ func stateNode(n Node, depth, end int, storage bool) (int, error) {
 		}
 		val, _ := n.Val.(ValueNode)
 		if storage {
-			if len(val) > length.Hash {
+			switch {
+			case len(val) == 0 || len(val) > length.Hash:
 				return 0, fmt.Errorf("storage value of %d bytes", len(val))
+			case val[0] == 0:
+				return 0, errors.New("storage value with a leading zero")
 			}
 			return 1, nil
 		}
@@ -1080,13 +1083,16 @@ func decodeTrieShort(elems []byte) (*ShortNode, error) {
 			return nil, err
 		}
 		// Decode the inner RLP string to get the raw value
-		rawVal, _, err := rlp.SplitString(val)
+		rawVal, trailing, err := rlp.SplitString(val)
 		if err != nil {
 			// If inner decode fails, value might be empty or already raw
 			return &ShortNode{
 				Key: kb.ToHex(),
 				Val: ValueNode(val),
 			}, nil
+		}
+		if len(trailing) > 0 {
+			return nil, errors.New("leaf value with trailing bytes")
 		}
 		return &ShortNode{
 			Key: kb.ToHex(),

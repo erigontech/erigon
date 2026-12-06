@@ -69,22 +69,32 @@ func TestDecodeStateNode(t *testing.T) {
 	require.Equal(t, storageRoot, acc.Root)
 	require.Equal(t, NewHashNode(storageRoot[:]), acc.Storage)
 
-	value := func(n int) []byte {
-		enc, err := rlp.EncodeToBytes(bytes.Repeat([]byte{0xff}, n))
+	field := func(n int) []byte { return bytes.Repeat([]byte{0xff}, n) }
+	value := func(v []byte) []byte {
+		enc, err := rlp.EncodeToBytes(v)
 		require.NoError(t, err)
 		return leafOf(t, enc)
 	}
-	n, _, err = DecodeStateNode(value(32), 66, true)
+	n, _, err = DecodeStateNode(value(field(32)), 66, true)
 	require.NoError(t, err)
-	require.Equal(t, ValueNode(bytes.Repeat([]byte{0xff}, 32)), n.(*ShortNode).Val)
-	_, _, err = DecodeStateNode(value(33), 66, true)
-	require.ErrorContains(t, err, "storage value of 33 bytes")
+	require.Equal(t, ValueNode(field(32)), n.(*ShortNode).Val)
+	for _, tc := range []struct {
+		leaf []byte
+		err  string
+	}{
+		{value(field(33)), "storage value of 33 bytes"},
+		{value([]byte{0, 1}), "leading zero"},
+		{leafOf(t, nil), "storage value of 0 bytes"},
+		{leafOf(t, []byte{1, 2}), "trailing bytes"},
+	} {
+		_, _, err := DecodeStateNode(tc.leaf, 66, true)
+		require.ErrorContains(t, err, tc.err)
+	}
 
 	for _, val := range []string{"f8", "b8", "f901", "c301b901", "c28501", "c2c501", "c0", "c3010203"} {
 		_, _, err := DecodeStateNode(leafOf(t, common.FromHex(val)), 2, false)
 		require.ErrorContains(t, err, "account leaf", val)
 	}
-	field := func(n int) []byte { return bytes.Repeat([]byte{0xff}, n) }
 	codeHash := crypto.Keccak256(nil)
 	n, _, err = DecodeStateNode(leafOf(t, encodeList(t, field(8), field(32), storageRoot[:], codeHash)), 2, false)
 	require.NoError(t, err)
