@@ -146,11 +146,12 @@ func outputSize(output []byte, err error) int {
 }
 
 // maxCallTraceBytes bounds the size of the trace of one transaction, counted as its result encodes it: frameOverhead
-// for every call frame and two bytes for every input or output byte a frame keeps. Every call frame clones both, and
+// for every call frame, two bytes for every input byte and outputSize for its output. Every call frame clones both, and
 // many cheap calls can pass the same large memory area, or none at all.
 const maxCallTraceBytes = int(64 * datasize.MB)
 
-// frameOverhead is the size of a call frame without its data: about 300 bytes in memory and 180 in the result.
+// frameOverhead is the size of a call frame without its data: about 300 bytes in memory and 180 in the callTracer
+// result. flatCallTracer writes 340 to 500 bytes for a frame, so its result at the limit can reach about 100 MB.
 const frameOverhead = 320
 
 var errCallTraceLimit = errors.New("callTracer: trace exceeds the size limit")

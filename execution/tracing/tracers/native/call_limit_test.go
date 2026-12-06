@@ -17,6 +17,7 @@
 package native
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -35,8 +36,8 @@ import (
 	"github.com/erigontech/erigon/execution/vm"
 )
 
-// Call input or output whose hex passes the limit stops the tracer, and both the nested and the flat tracer return only
-// the error.
+// Call input or output whose hex passes the limit stops the tracer, and the tracer returns only the error. The
+// callTracer input side is checked exactly in TestCallTracerBoundsTraceSize.
 func TestCallTracerStopsAtSizeLimit(t *testing.T) {
 	big := make([]byte, 1<<20)
 	for _, tc := range []struct{ name, driver string }{{"callTracer", "output"}, {"flatCallTracer", "input"}, {"flatCallTracer", "output"}} {
@@ -56,8 +57,8 @@ func TestCallTracerStopsAtSizeLimit(t *testing.T) {
 // the limit exactly is kept, one byte more is not.
 func TestCallTracerCountsRootOutput(t *testing.T) {
 	fits := (maxCallTraceBytes - frameOverhead) / 2
-	// The flat tracer counts through the call tracer it wraps. The kept result is not encoded: it would take hundreds
-	// of MB of JSON.
+	// The flat tracer counts through the call tracer it wraps. The kept result is not encoded: it would take more than
+	// 64 MiB of JSON.
 	for _, cfg := range []string{"{}", `{"onlyTopCall":true}`} {
 		ct, err := newCallTracerObject(json.RawMessage(cfg))
 		require.NoError(t, err)
@@ -223,4 +224,37 @@ func TestCallTracerStoppedFramesKeepNoOutput(t *testing.T) {
 	}
 	require.Equal(t, kept, ct.tracedBytes)
 	require.Nil(t, ct.callstack[0].Output)
+}
+
+// A frame the trace leaves out counts nothing, a reverted root output counts as hex and as its decoded reason, and the
+// count is never below the size of the encoded result.
+func TestCallTracerCountsKeptFrames(t *testing.T) {
+	data := make([]byte, 1<<10)
+	for _, cfg := range []string{`{"onlyTopCall":true}`, `{"includePrecompiles":false}`} {
+		ct, err := newCallTracerObject(json.RawMessage(cfg))
+		require.NoError(t, err)
+		ct.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+		ct.OnEnterV2(1, byte(vm.STATICCALL), accounts.ZeroAddress, accounts.ZeroAddress, true, data, mdgas.MdGas{}, uint256.Int{}, nil)
+		ct.OnExitV2(1, data, mdgas.MdGasUsage{}, nil, false)
+		require.Equal(t, frameOverhead, ct.tracedBytes, cfg)
+	}
+
+	ct, err := newCallTracerObject(json.RawMessage("{}"))
+	require.NoError(t, err)
+	ct.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	for range 1000 {
+		ct.OnEnterV2(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+		ct.OnExitV2(1, nil, mdgas.MdGasUsage{}, nil, false)
+	}
+	// Error(string) with a reason of zero bytes, which the result writes escaped, six bytes for each.
+	revert := make([]byte, 4+64+len(data))
+	copy(revert, []byte{0x08, 0xc3, 0x79, 0xa0})
+	revert[4+31] = 0x20
+	binary.BigEndian.PutUint64(revert[4+56:], uint64(len(data)))
+	ct.OnExitV2(0, revert, mdgas.MdGasUsage{}, vm.ErrExecutionReverted, true)
+	require.Nil(t, ct.reason.Load())
+	require.Equal(t, 1001*frameOverhead+8*len(revert), ct.tracedBytes)
+	res, err := ct.GetResult()
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(res), ct.tracedBytes)
 }
