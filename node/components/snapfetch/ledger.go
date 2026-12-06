@@ -29,8 +29,8 @@ import (
 
 // openLedger opens the canonical view over the genesis pinned in dirs, carrying on from what an
 // earlier run persisted there.
-func openLedger(dirs datadir.Dirs, chain string, quorumFloor int) (*snapshotsync.CanonicalView, error) {
-	genesis, err := snapcfg.EnsurePinnedGenesis(dirs.Snap, chain)
+func openLedger(dirs datadir.Dirs, chain string, posture snapcfg.TrustPosture, quorumFloor int) (*snapshotsync.CanonicalView, error) {
+	genesis, err := snapcfg.PinnedGenesisFor(dirs.Snap, chain, posture)
 	if err != nil {
 		return nil, fmt.Errorf("canonical genesis v0: %w", err)
 	}

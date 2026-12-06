@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	dl "github.com/erigontech/erigon/db/downloader"
 	"github.com/erigontech/erigon/db/downloader/downloadercfg"
+	"github.com/erigontech/erigon/db/snapcfg"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/node/app/event"
 	"github.com/erigontech/erigon/node/app/workerpool"
@@ -56,8 +57,12 @@ type Config struct {
 	// Wanted, when set, limits the files fetched to those it reports true for.
 	Wanted func(*snapshot.FileEntry) bool
 	// TrustRoots names the roots a publisher's grant must chain to, as --snapshot.trust-roots
-	// does. Required: a node that verifies nothing takes any offer at face value.
+	// does. Required unless Trust is auto on a chain in transition: a node that verifies nothing
+	// otherwise takes any offer at face value.
 	TrustRoots string
+	// Trust is the posture, as --snapshot.trust: auto lets a chain whose release ships a preverified
+	// set run without TrustRoots. Empty is strict.
+	Trust snapcfg.TrustPosture
 	// QuorumFloor overrides the chain's quorum floor when positive.
 	QuorumFloor int
 	// IdentityLogDir holds the logs of did:scid trust roots.
@@ -123,13 +128,13 @@ func Start(ctx context.Context, cfg Config) (_ *Node, err error) {
 			return nil, err
 		}
 	}
-	trust, err := manifest_exchange.TrustConfigFor(cfg.Chain.Name, cfg.TrustRoots, cfg.IdentityLogDir,
+	trust, err := manifest_exchange.TrustConfigFor(cfg.Chain.Name, cfg.TrustRoots, cfg.Trust, cfg.IdentityLogDir,
 		filepath.Join(cfg.Dirs.DataDir, "snapshot-logs.ratchet"), filepath.Join(cfg.Dirs.DataDir, "snapshot-documents"),
 		n.Downloader.Provider, cfg.Chain.Config.CutBlock)
 	if err != nil {
 		return nil, err
 	}
-	ledger, err := openLedger(cfg.Dirs, cfg.Chain.Name, cfg.QuorumFloor)
+	ledger, err := openLedger(cfg.Dirs, cfg.Chain.Name, cfg.Trust, cfg.QuorumFloor)
 	if err != nil {
 		return nil, err
 	}
