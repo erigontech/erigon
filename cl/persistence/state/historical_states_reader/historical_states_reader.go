@@ -72,6 +72,10 @@ func NewHistoricalStatesReader(
 	}
 }
 
+func (r *HistoricalStatesReader) StateHistoryEnabled() bool {
+	return r.validatorTable.ReplayEnabled()
+}
+
 func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.Tx, slot uint64) (*state.CachingBeaconState, error) {
 	var snapshotView *snapshotsync.CaplinStateView
 	if r.stateSn != nil {
@@ -753,6 +757,10 @@ func (r *HistoricalStatesReader) ReconstructUint64ListDump(kvGetter state_access
 	}
 
 	return out.DecodeSSZ(currentList, 0)
+}
+
+func (r *HistoricalStatesReader) ValidatorTableCovers(slot uint64) bool {
+	return slot <= r.validatorTable.Slot()
 }
 
 func (r *HistoricalStatesReader) ReadValidatorsForHistoricalState(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64) (*solid.ValidatorSet, error) {
