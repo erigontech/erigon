@@ -84,14 +84,14 @@ func TestDecodeStateNode(t *testing.T) {
 		require.ErrorContains(t, err, "account leaf", val)
 	}
 
-	empty := slices.Repeat([]any{[]byte{}}, 16)
-	branchValue := encodeList(t, append(slices.Clone(empty), []byte{1})...)
+	empty := slices.Repeat([]any{[]byte{}}, 17)
 	branch := slices.Clone(empty)
 	branch[0], branch[1] = h[:], h[:]
+	branchEnc := encodeList(t, branch...)
 	// Hash children of a branch at a key's last nibble end at the key.
-	_, _, err = DecodeStateNode(encodeList(t, append(branch, []byte{})...), 63, false)
+	_, _, err = DecodeStateNode(branchEnc, 63, false)
 	require.NoError(t, err)
-	_, nodes, err = DecodeStateNode(encodeList(t, append(branch, []byte{})...), 127, true)
+	_, nodes, err = DecodeStateNode(branchEnc, 127, true)
 	require.NoError(t, err)
 	require.Equal(t, 1, nodes)
 
@@ -100,27 +100,33 @@ func TestDecodeStateNode(t *testing.T) {
 	inner := slices.Clone(empty)
 	inner[0], inner[1] = tiny, tiny
 	outer := slices.Clone(empty)
-	outer[0] = rlp.RawValue(encodeList(t, append(inner, []byte{})...))
+	outer[0] = rlp.RawValue(encodeList(t, inner...))
 	outer[1] = outer[0]
-	_, nodes, err = DecodeStateNode(encodeList(t, append(outer, []byte{})...), 126, true)
+	_, nodes, err = DecodeStateNode(encodeList(t, outer...), 126, true)
 	require.NoError(t, err)
 	require.Equal(t, 7, nodes)
 
 	// A branch of 16 hashes is the longest node.
-	full := slices.Repeat([]any{h[:]}, 16)
-	longest := encodeList(t, append(slices.Clone(full), []byte{})...)
+	full := slices.Repeat([]any{h[:]}, 17)
+	full[16] = []byte{}
+	longest := encodeList(t, full...)
 	require.Len(t, longest, maxStateNodeSize)
 	_, _, err = DecodeStateNode(longest, 0, false)
 	require.NoError(t, err)
-	oversized := encodeList(t, append(slices.Clone(full), []byte{0xff})...)
+	full[16] = []byte{0xff}
+	oversized := encodeList(t, full...)
 	require.Len(t, oversized, maxStateNodeSize+1)
 
+	withValue := slices.Clone(branch)
+	withValue[16] = []byte{1}
+	onlyValue := slices.Clone(empty)
+	onlyValue[16] = []byte{1}
 	withLeaf := slices.Clone(branch)
 	withLeaf[0] = rlp.RawValue(encodeList(t, []byte{0x31}, []byte{1}))
 	oneChild := slices.Clone(empty)
 	oneChild[0] = h[:]
 	withEmpty := slices.Clone(branch)
-	withEmpty[0] = rlp.RawValue(encodeList(t, append(slices.Clone(empty), []byte{})...))
+	withEmpty[0] = rlp.RawValue(encodeList(t, empty...))
 	for name, tc := range map[string]struct {
 		enc     []byte
 		depth   int
@@ -129,12 +135,12 @@ func TestDecodeStateNode(t *testing.T) {
 	}{
 		"short leaf":                {leaf, 0, false, "*trie.ShortNode at nibble 0 of keys ending at 64"},
 		"long leaf":                 {leaf, 10, false, "*trie.ShortNode at nibble 10"},
-		"branch past the key":       {encodeList(t, append(branch, []byte{})...), 64, false, "*trie.FullNode at nibble 64"},
-		"embedded leaf off the key": {encodeList(t, append(withLeaf, []byte{})...), 64, true, "*trie.ShortNode at nibble 65 of keys ending at 128"},
-		"branch value":              {encodeList(t, append(branch, []byte{1})...), 0, false, "branch holding a value"},
-		"embedded branch value":     {encodeList(t, []byte{0x11}, rlp.RawValue(branchValue)), 0, false, "branch holding a value"},
-		"branch of one child":       {encodeList(t, append(oneChild, []byte{})...), 0, false, "fewer than two children"},
-		"embedded empty branch":     {encodeList(t, append(withEmpty, []byte{})...), 0, false, "fewer than two children"},
+		"branch past the key":       {branchEnc, 64, false, "*trie.FullNode at nibble 64"},
+		"embedded leaf off the key": {encodeList(t, withLeaf...), 64, true, "*trie.ShortNode at nibble 65 of keys ending at 128"},
+		"branch value":              {encodeList(t, withValue...), 0, false, "branch holding a value"},
+		"embedded branch value":     {encodeList(t, []byte{0x11}, rlp.RawValue(encodeList(t, onlyValue...))), 0, false, "branch holding a value"},
+		"branch of one child":       {encodeList(t, oneChild...), 0, false, "fewer than two children"},
+		"embedded empty branch":     {encodeList(t, withEmpty...), 0, false, "fewer than two children"},
 		"extension without nibbles": {encodeList(t, []byte{0}, h[:]), 0, false, "extension without nibbles"},
 		"keyless":                   {encodeList(t, []byte{}, h[:]), 0, false, "without a key"},
 		"oversized":                 {oversized, 0, false, "over 532"},
