@@ -429,6 +429,18 @@ func (r *Receipt) Copy() *Receipt {
 	if r.Type != FrameTxType {
 		logs = r.Logs.Copy()
 	}
+	return r.withLogs(frames, logs)
+}
+
+// CopySharingLogs is Copy without copying the logs: the copy and r share them, so neither may change them.
+func (r *Receipt) CopySharingLogs() *Receipt {
+	if r == nil {
+		return nil
+	}
+	return r.withLogs(r.FrameReceipts, r.Logs)
+}
+
+func (r *Receipt) withLogs(frames []FrameReceipt, logs Logs) *Receipt {
 	var payer *common.Address
 	if r.Payer != nil {
 		payer = new(common.Address)
