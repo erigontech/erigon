@@ -23,6 +23,26 @@ is never lost.
 
 | `RelativeMode` single read op | One read operation ⇒ one field-read core. | Collapse the read outcome-switch duplicated across the balance + nonce readers into one generic `readFieldCore[T]` (warm fast-path → `readCore` → outcome resolution); per-field typed value via non-capturing accessor funcs (devirtualized → zero overhead), record via `readSetPut` on the map pointer (no method value → zero alloc). benchstat: converted paths neutral (balance p=0.368, nonce p=0.391), 0 alloc delta. Codesize (uses `warmField`), codehash (needs a distinct empty value), selfdestruct (special pre-checks) left as-is. | `9a0f988554`+ |
 
+## Definitional check — awskii deferred-credits verified against `RelativeMode` (PR2)
+
+The imported deferred-credit feature (`origin/awskii/parallel-eth-balance-delta`) is a concrete
+**instance** of the `RelativeMode` ruleset, verified mechanism-by-mechanism; each leg is pinned by a test:
+
+| `RelativeMode` element | awskii mechanism | Pinning test |
+|---|---|---|
+| `Disciplined` (a credit is issued only in relative mode: not read, not written) | `tryDeferCredit` eligibility = unobserved (`!reads.GetBalance`, `!hasWrite BalancePath`) + `creditMayDefer` (contract or coinbase) | `TestParallelHubCredit…/observed` (an observed account does not defer) |
+| `stepMode .read ⇒ false` (a read is a barrier, latches absolute) | `getBalance`/`SetNonce`/`SetCode`/`Selfdestruct` call `materializeDeferredCredit` → the credit resolves to an absolute write; the account is then written, so `tryDeferCredit` no longer defers it | `TestTxTaskDeferredCreditsWithTracingHooks` (hooks force immediate, not deferred) |
+| `resolve base ops = base + Σ credits`; obs = g(dep) | `applyDeferredCredits` reads `vm.ApplyView` floor, writes `base + credit` **absolute**, and records the balance read (the dependency) | `TestApplyDeferredCreditKeepsPreCreationAbsence`, `TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry` |
+| "no unresolved delta reaches the vm" (the invariant my from-scratch flip broke) | the delta lives only in the per-tx `deferredCredits` map until resolved; `result.TxOut` carries **no** balance write for a deferred recipient | `TestParallelBalanceDeltaTopLevelCredit` (asserts `TxOut` has no recipient balance) |
+| soundness under revive/absence | `applyDeferredCredits` bails (`acc == nil → nil`) and re-runs without deferral | `TestParallelBalanceDeltaAbsentCreditReruns` |
+
+**Emptiness edge case (the sidecar hides it, but it is sound):** a deferred credit is invisible to the
+EIP-161 `Empty` verdict (`emptyFromFields`/`refreshBalance` do not materialize it). It is nonetheless
+sound: `creditMayDefer` restricts deferral to contracts (non-empty codehash ⇒ `emptyFromFields`
+short-circuits non-empty, never removed) or the coinbase, and the coinbase/absent case is caught by
+`applyDeferredCredits`'s `acc == nil` re-run. The write-set refactor (below) removes the need for that
+compensating re-run by making the credit a normal, emptiness-visible balance change.
+
 ## Pending (spec written; code change next)
 
 | Spec element | Spec-validated change (planned) |
