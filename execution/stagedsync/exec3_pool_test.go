@@ -445,7 +445,7 @@ func TestPoolSettleWaitsForReadTargetUnlessBAL(t *testing.T) {
 		be.blockState.HasBAL = hasBAL
 		pt := newPoolUnitTask(be, 2)
 
-		require.False(t, pt.settle(pe.pool, &exec.TxResult{}, 0))
+		require.False(t, pt.settle(pe.pool, &exec.TxResult{}, 0, -1))
 
 		if hasBAL {
 			require.Len(t, pe.commits.items, 1, "a BAL block must send the validated result at once, without a second validation")
@@ -457,6 +457,17 @@ func TestPoolSettleWaitsForReadTargetUnlessBAL(t *testing.T) {
 			require.Equal(t, []*poolTask{pt}, be.wakeAt[0], "a non-BAL block must wait for the read target to commit")
 		}
 	}
+}
+
+func TestPoolSettleReusesVerdictWhenTargetCommittedBeforeScan(t *testing.T) {
+	pe, be := newPoolUnit(t, 3)
+	pt := newPoolUnitTask(be, 2)
+
+	require.False(t, pt.settle(pe.pool, &exec.TxResult{}, 0, 0))
+
+	require.Len(t, pe.commits.items, 1, "the scan already saw the target final, so a recheck would repeat it")
+	require.True(t, pt.parked)
+	require.Empty(t, be.wakeAt)
 }
 
 // A run that recorded a read dependency is void whatever it returned: a cancelled frame tx returns an error, and its
