@@ -252,14 +252,10 @@ func TestHistoricalValidatorEndpointsWithoutArchiveRetainedProgress(t *testing.T
 			for _, stateSlot := range []uint64{slot, 0} {
 				t.Run("state at "+strconv.FormatUint(stateSlot, 10), func(t *testing.T) {
 					status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/v1/beacon/states/"+strconv.FormatUint(stateSlot, 10)+"/validator_identities", "")
-					// A table that does not cover the slot never has the validator
-					// identities; padding it with empty validators would serve garbage.
-					if stateSlot > tableSlot {
-						require.Equal(t, http.StatusInternalServerError, status, body)
-						require.Contains(t, body, state_accessors.ErrValidatorTableHistoryDisabled.Error())
-						return
-					}
-					require.Equal(t, http.StatusOK, status, body)
+					// A table without archive states never has the validator
+					// identities; the node does not keep that historical state.
+					require.Equal(t, http.StatusNotFound, status, body)
+					require.Contains(t, body, state_accessors.ErrValidatorTableHistoryDisabled.Error())
 				})
 			}
 		})
