@@ -388,12 +388,10 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					return ChainTipSync
 				},
 				ActionFunc: func(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) error {
+					// The finalized state file is only a restart aid, so a failed save must not hold the node in this
+					// stage. savedFinalizedRoot stays unchanged, so the next save on the cadence retries it.
 					if err := saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, cfg.state.Slot(), &cfg.savedFinalizedRoot); err != nil {
-						// The stage graph re-runs this stage right away, so wait before a failed save is retried.
-						if sleepErr := common.Sleep(ctx, time.Second); sleepErr != nil {
-							return errors.Join(err, sleepErr)
-						}
-						return err
+						logger.Warn("[Caplin] failed to save finalized state on disk, continuing", "err", err)
 					}
 					stateRoot, err := cfg.state.HashSSZ()
 					if err != nil {
