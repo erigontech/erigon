@@ -55,3 +55,15 @@ func TestExecLoopCountsQueuedRequestsAsPendingBlocks(t *testing.T) {
 	pe.drainCommits()
 	require.NoError(t, <-done)
 }
+
+func TestCommitQueueKeepsCapacityWhenEmptied(t *testing.T) {
+	pe := &parallelExecutor{commits: newCommitQueue(t.Context())}
+	q := pe.commits
+	q.owned = true
+	allocs := testing.AllocsPerRun(100, func() {
+		pe.commit(commitItem{})
+		pe.drainCommits()
+		<-q.outcomes
+	})
+	require.Zero(t, allocs)
+}

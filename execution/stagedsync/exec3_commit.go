@@ -76,7 +76,11 @@ func (pe *parallelExecutor) drainCommits() {
 		}
 		it := q.items[0]
 		q.items[0] = commitItem{}
-		q.items = q.items[1:]
+		if len(q.items) == 1 {
+			q.items = q.items[:0]
+		} else {
+			q.items = q.items[1:]
+		}
 		if it.request != nil {
 			q.requests--
 		}
