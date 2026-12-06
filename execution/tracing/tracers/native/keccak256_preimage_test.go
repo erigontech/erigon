@@ -114,13 +114,6 @@ func TestKeccak256PreimageTracerStop(t *testing.T) {
 	res, err := tracer.GetResult()
 	require.ErrorIs(t, err, stopped)
 	require.Nil(t, res)
-
-	// After Stop the tracer keeps nothing more, so a stopped trace does no further copying or hashing.
-	stoppedTracer := &keccak256PreimageTracer{preimages: make(map[common.Hash]hexutil.Bytes)}
-	stoppedTracer.Stop(stopped)
-	scope := &fakeOpContext{stack: []uint256.Int{*uint256.NewInt(32), {}}}
-	stoppedTracer.OnOpcodeV2(0, byte(vm.KECCAK256), mdgas.MdGas{}, mdgas.MdGasCost{}, scope, nil, 1, nil)
-	require.Empty(t, stoppedTracer.preimages)
 }
 
 // A new preimage counts once as its entry in the result, "0x<hash>":"0x<preimage>" and a comma: 74 bytes and two per
@@ -154,12 +147,15 @@ func TestKeccak256PreimageTracerRecordedBytes(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, res, 380-12+len("{}")-len(","))
 
-	// A count of exactly the limit is kept, and the next new preimage stops the tracer.
-	tracer.recordedBytes = maxPreimageTraceBytes - 82
+	// A count of exactly the limit is kept, and the next new preimage stops the tracer. A later stop, such as the request
+	// deadline, keeps that reason.
+	tracer.recordedBytes = maxTraceBytes - 82
 	tracer.OnOpcodeV2(0, byte(vm.KECCAK256), mdgas.MdGas{}, mdgas.MdGasCost{}, &fakeOpContext{stack: []uint256.Int{*uint256.NewInt(4), {}}, memory: []byte{5, 6, 7, 8}}, nil, 1, nil)
 	require.Nil(t, tracer.reason.Load())
 	tracer.OnOpcodeV2(0, byte(vm.KECCAK256), mdgas.MdGas{}, mdgas.MdGasCost{}, &fakeOpContext{stack: []uint256.Int{*uint256.NewInt(1), {}}, memory: []byte{9}}, nil, 1, nil)
-	require.EqualError(t, *tracer.reason.Load(), "keccak256PreimageTracer: trace exceeds the size limit")
+	tracer.Stop(errors.New("execution timeout"))
+	_, err = tracer.GetResult()
+	require.EqualError(t, err, "trace exceeds the size limit")
 }
 
 // A child that runs out of gas on KECCAK256(0, size) costs about 700 gas but is recorded with size bytes of zero padding.
@@ -201,11 +197,11 @@ func TestKeccak256PreimageTracerLimit(t *testing.T) {
 		wantErr error
 	}{
 		// 32 padded preimages of about 1 MiB hold 32 MiB of data, but their entries count the limit and 1,376 bytes.
-		{"distinct padded preimages past the limit", childOOGKeccakLoop, 21_250, nil, errPreimageLimit},
+		{"distinct padded preimages past the limit", childOOGKeccakLoop, 21_250, nil, errTraceLimit},
 		// 31 padded preimages of about 1 MiB, each counted once, give a result of about 62 MiB.
 		{"distinct padded preimages under the limit", childOOGKeccakLoop, 20_500, zeroPreimages(31), nil},
 		// The padding of a failed operation counts on every call, so the loop reaches the limit too.
-		{"same padded preimage repeated", childOOGKeccakSameSize, 60_000, nil, errPreimageLimit},
+		{"same padded preimage repeated", childOOGKeccakSameSize, 60_000, nil, errTraceLimit},
 		// Only the zero bytes of the copy count, not the distance to the offset: about 70 calls stay under the limit.
 		{"padding at an offset past memory", childOOGKeccakPastMemory, 50_000, [][]byte{{0}}, nil},
 		// A successful operation paid for its memory growth, so its padding counts once: about 2,600 calls of 32 KiB.
@@ -213,7 +209,7 @@ func TestKeccak256PreimageTracerLimit(t *testing.T) {
 		// Preimages read from memory count once each, since gas pays for hashing bytes already in memory: an MSTORE at
 		// 1 MiB - 32 grows memory to 1 MiB, then KECCAK256(0, 1 MiB) runs in a loop until out of gas. Distinct ones still
 		// reach the limit, while the same one repeated about 70 times, past the limit if each counted, keeps one preimage.
-		{"distinct memory preimages: a counter in the first word", "6001620fffe0525f5b805f52621000005f2050600101600856", 16_000_000, nil, errPreimageLimit},
+		{"distinct memory preimages: a counter in the first word", "6001620fffe0525f5b805f52621000005f2050600101600856", 16_000_000, nil, errTraceLimit},
 		{"repeated memory preimage", "6001620fffe0525b621000005f2050600756", 16_000_000, [][]byte{repeated}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

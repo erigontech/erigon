@@ -22,16 +22,14 @@ package native
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"maps"
 	"slices"
 	"sync/atomic"
 
-	"github.com/c2h5oh/datasize"
-
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
@@ -43,19 +41,15 @@ func init() {
 	register("keccak256PreimageTracer", newKeccak256PreimageTracer)
 }
 
-// maxPreimageTraceBytes bounds the size of one transaction's result, where each new preimage is charged the size of its
-// entry. A KECCAK256 that runs out of gas on memory growth is still recorded, with up to 1 MiB of zero padding that gas
-// does not pay for, so a repeat of such an operation is charged its padding again.
-const maxPreimageTraceBytes = int(64 * datasize.MB)
-
-var errPreimageLimit = errors.New("keccak256PreimageTracer: trace exceeds the size limit")
-
 var keccak256Opcodes = tracing.NewOpcodeMask(byte(vm.KECCAK256))
 
 // keccak256PreimageTracer maps the hash of each KECCAK256 operation of a transaction to its preimage. It sees an
 // operation before it runs, so it also records one that then fails or is reverted.
 type keccak256PreimageTracer struct {
-	preimages     map[common.Hash]hexutil.Bytes
+	preimages map[common.Hash]hexutil.Bytes
+	// recordedBytes is the size of the result so far, as maxTraceBytes counts it: each new preimage at the size of its
+	// entry. A KECCAK256 that runs out of gas on memory growth is still recorded, with up to 1 MiB of zero padding that
+	// gas does not pay for, so a repeat of such an operation counts its padding again.
 	recordedBytes int
 	reason        atomic.Pointer[error]
 }
@@ -97,17 +91,17 @@ func (t *keccak256PreimageTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas
 			return
 		}
 		if err != nil { // a failed operation never paid for the memory growth behind its zero padding
-			unpaid = max(int(end)-max(int(offset), len(memory)), 0)
+			unpaid = int(end) - max(int(offset), len(memory))
 		}
 	}
-	if t.record(unpaid) {
+	if !reserveTraceBytes(&t.recordedBytes, unpaid, t.Stop) {
 		return
 	}
 	hash := crypto.Keccak256Hash(preimage)
 	if _, ok := t.preimages[hash]; ok {
 		return
 	}
-	if t.record(preimageEntrySize(preimage) - unpaid) {
+	if !reserveTraceBytes(&t.recordedBytes, preimageEntrySize(preimage)-unpaid, t.Stop) {
 		return
 	}
 	if inMemory {
@@ -116,20 +110,9 @@ func (t *keccak256PreimageTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas
 	t.preimages[hash] = preimage
 }
 
-// record adds n bytes to the recorded total and reports whether that passed the limit, in which case the tracer is
-// stopped.
-func (t *keccak256PreimageTracer) record(n int) bool {
-	t.recordedBytes += n
-	if t.recordedBytes > maxPreimageTraceBytes {
-		t.Stop(errPreimageLimit)
-		return true
-	}
-	return false
-}
-
 // preimageEntrySize is the size of a preimage's entry in the result: "0x<hash>":"0x<preimage>" and a comma.
 func preimageEntrySize(preimage []byte) int {
-	return len(`"0x":"0x",`) + 2*len(common.Hash{}) + 2*len(preimage)
+	return hexutil.QuotedLen(length.Hash) + len(":") + hexutil.QuotedLen(len(preimage)) + len(",")
 }
 
 // GetResult writes through MarshalFastJSONTo into a buffer sized for the whole result up front, so a large result is
@@ -163,6 +146,8 @@ func (t *keccak256PreimageTracer) MarshalFastJSONTo(s *jsonstream.Stream) error 
 	return nil
 }
 
+// Stop keeps the first reason: the EVM runs on after the tracer stops itself, so a later stop, such as the request
+// deadline, does not replace it.
 func (t *keccak256PreimageTracer) Stop(err error) {
-	t.reason.Store(&err)
+	t.reason.CompareAndSwap(nil, &err)
 }
