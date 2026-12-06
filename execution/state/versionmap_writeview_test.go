@@ -66,12 +66,16 @@ func TestVersionMapWriteView_KeySetWinsOverCell(t *testing.T) {
 	writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: txIdx}, *uint256.NewInt(250), true)
 	writeFor(vm, addr, NoncePath, accounts.NilKey, Version{TxIndex: txIdx}, uint64(9), true)
 	view := NewVersionMapWriteView(keys, vm, txIdx)
-	for _, vw := range view.Balances() {
-		require.Equal(t, *uint256.NewInt(1), vw.Val)
+	balances := map[accounts.Address]uint256.Int{}
+	for a, vw := range view.Balances() {
+		balances[a] = vw.Val
 	}
-	for _, vw := range view.Nonces() {
-		require.Equal(t, uint64(1), vw.Val)
+	nonces := map[accounts.Address]uint64{}
+	for a, vw := range view.Nonces() {
+		nonces[a] = vw.Val
 	}
+	require.Equal(t, map[accounts.Address]uint256.Int{addr: *uint256.NewInt(1)}, balances)
+	require.Equal(t, map[accounts.Address]uint64{addr: 1}, nonces)
 }
 
 // TestVersionMapWriteView_FallsBackToKeySetOnMapMiss proves the wrapper is
