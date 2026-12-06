@@ -58,6 +58,9 @@ type WorkerMetrics struct {
 	WriteDuration       activeDuration
 }
 
+// stubNoCallTracer is a bound stub: block execution runs without the CallTracer, so the trace index stays empty.
+var stubNoCallTracer = dbg.EnvBool("STUB_NO_CALLTRACER", false)
+
 func NewWorkerMetrics() *WorkerMetrics {
 	return &WorkerMetrics{
 		Active:              activeCount{Ema: metrics.NewEmaWithBeta[int64](0, 1, 0.2)},
@@ -479,7 +482,7 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask *TxTask) *TxResult {
 
 	var callTracer *calltracer.CallTracer
 
-	if txIndex != -1 && !task.IsBlockEnd() {
+	if txIndex != -1 && !task.IsBlockEnd() && !stubNoCallTracer {
 		callTracer = calltracer.NewCallTracer(task.TracingHooks())
 	}
 
