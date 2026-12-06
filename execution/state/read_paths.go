@@ -865,19 +865,25 @@ func warmField[T any](s *TransactionState, addr accounts.Address, writes map[acc
 	return zero, UnknownSource, UnknownVersion, false
 }
 
-// readBalance returns the address's balance using the version-aware
-// read pipeline.  Inlines the storage-read fallback.
-func readBalance(s *TransactionState, addr accounts.Address) (uint256.Int, ReadSource, Version, error) {
+// readBalanceCore is the single balance-read chokepoint: every balance read — GetBalance,
+// Empty's refresh, and (once relative balances land) the point that flips a relative account to
+// absolute — resolves through here. skipStorage selects the in-memory-only variant (no storage
+// fallback); miss is the value returned when the account is absent/default (zero for the full
+// read, the caller's current balance for the refresh). A destruct/absence (ReturnZero/ReturnEmpty)
+// always reads zero, never miss.
+func readBalanceCore(s *TransactionState, addr accounts.Address, skipStorage bool, miss uint256.Int) (uint256.Int, ReadSource, Version, error) {
 	if s.warmReadable(addr) {
 		if tr, ok := s.reads.GetBalance(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
 	}
 	var r readPathResult
-	readCore(s, addr, BalancePath, accounts.NilKey, false, false, &r)
+	readCore(s, addr, BalancePath, accounts.NilKey, false, skipStorage, &r)
 	if r.err != nil {
-		s.RecordStateReadError(r.err)
-		return uint256.Int{}, r.source, r.version, r.err
+		if !skipStorage {
+			s.RecordStateReadError(r.err)
+		}
+		return miss, r.source, r.version, r.err
 	}
 	switch r.outcome {
 	case outcomeWriteSetHit:
@@ -886,11 +892,10 @@ func readBalance(s *TransactionState, addr accounts.Address) (uint256.Int, ReadS
 		tr, _ := s.reads.GetBalance(addr)
 		return tr.Val, r.source, r.version, nil
 	case outcomeMapDone:
-		v := r.mapBalanceVal
 		if r.recordVR {
-			s.reads.SetBalance(addr, VersionedRead[uint256.Int]{r.hdr, v})
+			s.reads.SetBalance(addr, VersionedRead[uint256.Int]{r.hdr, r.mapBalanceVal})
 		}
-		return v, r.source, r.version, nil
+		return r.mapBalanceVal, r.source, r.version, nil
 	case outcomeStorageRead:
 		var v uint256.Int
 		if r.account != nil {
@@ -900,51 +905,31 @@ func readBalance(s *TransactionState, addr accounts.Address) (uint256.Int, ReadS
 			s.reads.SetBalance(addr, VersionedRead[uint256.Int]{r.hdr, v})
 		}
 		return v, r.source, r.version, nil
-	case outcomeReturnZero, outcomeReturnEmpty, outcomeReturnDefault:
+	case outcomeReturnZero, outcomeReturnEmpty:
+		// Self-destructed or absent: zero, not the caller's stale pre-destruct balance.
 		return uint256.Int{}, r.source, r.version, nil
+	case outcomeReturnDefault:
+		// versionMap miss. The refresh variant keeps (and records) the caller's current balance;
+		// the full read has miss=zero and does not record (it will seed the origin on its own).
+		if skipStorage && r.recordVR {
+			s.reads.SetBalance(addr, VersionedRead[uint256.Int]{r.hdr, miss})
+		}
+		return miss, r.source, r.version, nil
 	default:
-		panic(fmt.Sprintf("readBalance: unexpected outcome %d for %x", r.outcome, addr))
+		panic(fmt.Sprintf("readBalanceCore: unexpected outcome %d for %x", r.outcome, addr))
 	}
 }
 
-// refreshBalance is the in-memory-only variant: returns currentBalance on
-// miss and does not perform a storage fallback.  When the core signals
-// recordVR, records the read with currentBalance as the typed default.
+// readBalance returns the address's balance using the version-aware read pipeline, with the
+// storage-read fallback.
+func readBalance(s *TransactionState, addr accounts.Address) (uint256.Int, ReadSource, Version, error) {
+	return readBalanceCore(s, addr, false, uint256.Int{})
+}
+
+// refreshBalance is the in-memory-only variant: returns currentBalance on miss and does not
+// perform a storage fallback.
 func refreshBalance(s *TransactionState, addr accounts.Address, currentBalance uint256.Int) (uint256.Int, ReadSource, Version, error) {
-	if s.warmReadable(addr) {
-		if tr, ok := s.reads.GetBalance(addr); ok && warmSource(tr.Source) {
-			return tr.Val, tr.Source, tr.Version, nil
-		}
-	}
-	var r readPathResult
-	readCore(s, addr, BalancePath, accounts.NilKey, false, true, &r)
-	if r.err != nil {
-		return currentBalance, r.source, r.version, r.err
-	}
-	switch r.outcome {
-	case outcomeWriteSetHit:
-		return r.vwBalance.Val, r.source, r.version, nil
-	case outcomeReadSetHit:
-		tr, _ := s.reads.GetBalance(addr)
-		return tr.Val, r.source, r.version, nil
-	case outcomeMapDone:
-		// Record so a repeat (e.g. the next Empty()) hits the read-once fast path.
-		if r.recordVR {
-			s.reads.SetBalance(addr, VersionedRead[uint256.Int]{r.hdr, r.mapBalanceVal})
-		}
-		return r.mapBalanceVal, r.source, r.version, nil
-	case outcomeReturnZero, outcomeReturnEmpty:
-		// Self-destructed or absent: zero, not the caller's stale pre-destruct balance
-		// (outcomeReturnDefault keeps the current value; only this branch must zero it).
-		return uint256.Int{}, r.source, r.version, nil
-	case outcomeReturnDefault:
-		if r.recordVR {
-			s.reads.SetBalance(addr, VersionedRead[uint256.Int]{r.hdr, currentBalance})
-		}
-		return currentBalance, r.source, r.version, nil
-	default:
-		panic(fmt.Sprintf("refreshBalance: unexpected outcome %d for %x", r.outcome, addr))
-	}
+	return readBalanceCore(s, addr, true, currentBalance)
 }
 
 // readNonce returns the nonce using the version-aware read pipeline.
