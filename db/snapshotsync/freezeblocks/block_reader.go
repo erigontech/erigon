@@ -277,7 +277,7 @@ func NewRemoteBlockReader(client remoteproto.ETHBACKENDClient) *RemoteBlockReade
 	return br
 }
 
-func (r *RemoteBlockReader) TxnLookup(ctx context.Context, tx kv.Getter, txnHash common.Hash) (uint64, uint64, bool, error) {
+func (r *RemoteBlockReader) TxnLookup(ctx context.Context, tx kv.Tx, txnHash common.Hash) (uint64, uint64, bool, error) {
 	reply, err := r.client.TxnLookup(ctx, &remoteproto.TxnLookupRequest{TxnHash: gointerfaces.ConvertHashToH256(txnHash)})
 	if err != nil {
 		return 0, 0, false, err
@@ -1538,7 +1538,7 @@ func (r *BlockReader) txnRlpByIdxInBlock(ctx context.Context, tx kv.Getter, bloc
 }
 
 // TxnLookup - find blockNumber and txnID by txnHash
-func (r *BlockReader) TxnLookup(_ context.Context, tx kv.Getter, txnHash common.Hash) (blockNum uint64, txNum uint64, ok bool, err error) {
+func (r *BlockReader) TxnLookup(_ context.Context, tx kv.Tx, txnHash common.Hash) (blockNum uint64, txNum uint64, ok bool, err error) {
 	blockNumPointer, txNumPointer, err := rawdb.ReadTxLookupEntry(tx, txnHash)
 	if err != nil {
 		return 0, 0, false, err

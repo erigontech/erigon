@@ -351,12 +351,15 @@ func TestRestartRepairsStaticValidatorTableGap(t *testing.T) {
 	require.Equal(t, postState.ValidatorLength(), table.Length())
 	wantRoot, err := postState.HashSSZ()
 	require.NoError(t, err)
-	progress := table.Slot()
-	require.Greater(t, progress, uint64(0))
+	require.Zero(t, lastBlockSlot%cfg.SlotsPerEpoch)
+	progress := lastBlockSlot + 10*clparams.SlotsPerDump
 
-	// Persist the damage: a middle row is gone while the checkpoint stays.
+	// Persist the damage: a middle row is gone.
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return tx.Delete(kv.StaticValidators, base_encoding.Encode64ToBytes4(1))
+		if err := tx.Delete(kv.StaticValidators, base_encoding.Encode64ToBytes4(1)); err != nil {
+			return err
+		}
+		return state_accessors.SetStateProcessingProgress(tx, progress)
 	}))
 	restored := state_accessors.NewStaticValidatorTable()
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
@@ -364,6 +367,14 @@ func TestRestartRepairsStaticValidatorTableGap(t *testing.T) {
 	}))
 	require.Equal(t, 1, restored.Length())
 	require.Equal(t, progress, restored.Slot())
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		candidate, err := computeSlotToBeRequested(tx, &cfg, preState.Slot(), progress, 10)
+		require.NoError(t, err)
+		require.Equal(t, lastBlockSlot, candidate)
+		_, err = historical_states_reader.NewHistoricalStatesReader(&cfg, reader, restored, preState, nil, synced).ReadHistoricalState(t.Context(), tx, candidate)
+		require.ErrorIs(t, err, state_accessors.ErrValidatorTableTruncated)
+		return nil
+	}))
 
 	// Restarting on the persisted gap backs off to genesis, replays, and refills
 	// the table instead of answering from the truncated rows.

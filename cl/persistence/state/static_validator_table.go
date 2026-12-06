@@ -291,10 +291,6 @@ func (s *StaticValidatorTable) SetReplayEnabled(enabled bool) {
 	s.replayDisabled = !enabled
 }
 
-func (s *StaticValidatorTable) ReplayEnabled() bool {
-	return !s.replayDisabled
-}
-
 func (s *StaticValidatorTable) AddValidator(v solid.ValidatorView, validatorIndex, slot uint64) error {
 	s.sync.Lock()
 	defer s.sync.Unlock()
@@ -403,18 +399,18 @@ var (
 func (s *StaticValidatorTable) CopyValidatorsAtSlot(slot, length uint64, limit int, progressive bool) (*solid.ValidatorSet, error) {
 	s.sync.RLock()
 	defer s.sync.RUnlock()
+	if s.archiveStatesDisabled || slot > s.slot && s.replayDisabled {
+		return nil, fmt.Errorf("%w at slot %d", ErrValidatorTableHistoryDisabled, slot)
+	}
 	if slot > s.slot {
-		if s.replayDisabled {
-			return nil, fmt.Errorf("%w at slot %d", ErrValidatorTableHistoryDisabled, slot)
-		}
 		return nil, fmt.Errorf("static validator table does not yet cover slot %d: %w", slot, ErrValidatorTableBehind)
 	}
-	if !s.archiveStatesDisabled && uint64(len(s.validatorTable)) < length {
+	if uint64(len(s.validatorTable)) < length {
 		return nil, fmt.Errorf("%w at slot %d: have %d validators, want %d", ErrValidatorTableTruncated, slot, len(s.validatorTable), length)
 	}
 	out := solid.NewValidatorSetWithLength(limit, int(length), progressive)
 	scratch := solid.NewValidator()
-	for i, validator := range s.validatorTable[:min(uint64(len(s.validatorTable)), length)] {
+	for i, validator := range s.validatorTable[:length] {
 		validator.ToValidator(scratch, slot)
 		out.Set(i, scratch)
 	}

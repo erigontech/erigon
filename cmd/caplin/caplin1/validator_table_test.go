@@ -48,11 +48,12 @@ func TestLoadStaticValidatorTableWithoutReplay(t *testing.T) {
 		config := clparams.CaplinConfig{ArchiveStates: true}
 		table, err := state_accessors.LoadStaticValidatorTable(tx, config.ArchiveStates, antiquary.StateHistoryEnabled(config.ArchiveStates, config.ArchiveBlocks, &clparams.MainnetBeaconConfig))
 		require.NoError(t, err)
-		require.False(t, table.ReplayEnabled())
 		require.Equal(t, uint64(96), table.Slot())
 		validators, err := table.CopyValidatorsAtSlot(96, 1, 10, false)
 		require.NoError(t, err)
 		require.Equal(t, key, validators.Get(0).PublicKey())
+		_, err = table.CopyValidatorsAtSlot(97, 1, 10, false)
+		require.ErrorIs(t, err, state_accessors.ErrValidatorTableHistoryDisabled)
 		return nil
 	}))
 }
