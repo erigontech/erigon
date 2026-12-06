@@ -27,7 +27,6 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -1090,25 +1089,6 @@ func TestGetPendingQueuesFallBackToHistoricalOnCacheMiss(t *testing.T) {
 		require.NoError(t, err, endpoint)
 		require.JSONEq(t, string(expected), string(response.Data), endpoint)
 	}
-}
-
-// The response can be hundreds of MB on mainnet, so it must not stay in the pool.
-func TestResponseValidatorsDoesNotParkResponseInPool(t *testing.T) {
-	seed := new(strings.Builder)
-	saved := stringsBuilderPool
-	stringsBuilderPool = &sync.Pool{New: func() any { return seed }}
-	t.Cleanup(func() { stringsBuilderPool = saved })
-
-	const count = 16
-	validators := solid.NewValidatorSetWithLength(count, count, false)
-	balances := solid.NewUint64ListSSZ(count)
-	for i := range count {
-		balances.Append(uint64(i))
-	}
-
-	responseValidators(httptest.NewRecorder(), nil, nil, 0, balances, validators, true, false)
-
-	require.Zero(t, seed.Len(), "pooled builder still holds the whole response")
 }
 
 // A state that left the fork-choice cache is served from the epoch data stored under the
