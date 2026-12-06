@@ -879,18 +879,24 @@ func warmRead[T any](warm bool, reads map[accounts.Address]VersionedRead[T], add
 	return
 }
 
-// readBalanceCore is the single balance-read chokepoint: every balance read — GetBalance,
-// Empty's refresh, and (once relative balances land) the point that flips a relative account to
-// absolute — resolves through here. skipStorage selects the in-memory-only variant (no storage
-// fallback); miss is the value returned when the account is absent/default (zero for the full
-// read, the caller's current balance for the refresh). A destruct/absence (ReturnZero/ReturnEmpty)
-// always reads zero, never miss.
-func readBalanceCore(s *TransactionState, addr accounts.Address, skipStorage bool, miss uint256.Int) (uint256.Int, ReadSource, Version, error) {
-	if val, src, ver, ok := warmRead(s.warmReadable(addr), s.reads.balance, addr); ok {
+// readFieldCore is the single read chokepoint for a scalar account field: warm fast path →
+// version-map readCore → outcome resolution. The per-field typed value is supplied by
+// non-capturing accessor funcs (static, zero-alloc) over the readPathResult and the base account;
+// records go through readSetPut via the reads-map pointer (lazy-init-safe, no method value).
+// skipStorage selects the in-memory-only variant; zero is the destruct/absent value, miss the
+// versionMap-miss/err value.
+func readFieldCore[T any](
+	s *TransactionState, addr accounts.Address, path AccountPath,
+	readsPtr *map[accounts.Address]VersionedRead[T],
+	committed, skipStorage, warm bool,
+	wsVal, mapVal func(*readPathResult) T, accVal func(*accounts.Account) T,
+	zero, miss T,
+) (T, ReadSource, Version, error) {
+	if val, src, ver, ok := warmRead(warm, *readsPtr, addr); ok {
 		return val, src, ver, nil
 	}
 	var r readPathResult
-	readCore(s, addr, BalancePath, accounts.NilKey, false, skipStorage, &r)
+	readCore(s, addr, path, accounts.NilKey, committed, skipStorage, &r)
 	if r.err != nil {
 		if !skipStorage {
 			s.RecordStateReadError(r.err)
@@ -899,120 +905,68 @@ func readBalanceCore(s *TransactionState, addr accounts.Address, skipStorage boo
 	}
 	switch r.outcome {
 	case outcomeWriteSetHit:
-		return r.vwBalance.Val, r.source, r.version, nil
+		return wsVal(&r), r.source, r.version, nil
 	case outcomeReadSetHit:
-		tr, _ := s.reads.GetBalance(addr)
-		return tr.Val, r.source, r.version, nil
+		return (*readsPtr)[addr].Val, r.source, r.version, nil
 	case outcomeMapDone:
+		v := mapVal(&r)
 		if r.recordVR {
-			s.reads.SetBalance(addr, VersionedRead[uint256.Int]{r.hdr, r.mapBalanceVal})
+			readSetPut(readsPtr, addr, VersionedRead[T]{r.hdr, v})
 		}
-		return r.mapBalanceVal, r.source, r.version, nil
+		return v, r.source, r.version, nil
 	case outcomeStorageRead:
-		var v uint256.Int
+		var v T
 		if r.account != nil {
-			v = r.account.Balance
+			v = accVal(r.account)
 		}
 		if r.recordVR {
-			s.reads.SetBalance(addr, VersionedRead[uint256.Int]{r.hdr, v})
+			readSetPut(readsPtr, addr, VersionedRead[T]{r.hdr, v})
 		}
 		return v, r.source, r.version, nil
 	case outcomeReturnZero, outcomeReturnEmpty:
-		// Self-destructed or absent: zero, not the caller's stale pre-destruct balance.
-		return uint256.Int{}, r.source, r.version, nil
+		return zero, r.source, r.version, nil
 	case outcomeReturnDefault:
-		// versionMap miss. The refresh variant keeps (and records) the caller's current balance;
-		// the full read has miss=zero and does not record (it will seed the origin on its own).
 		if skipStorage && r.recordVR {
-			s.reads.SetBalance(addr, VersionedRead[uint256.Int]{r.hdr, miss})
+			readSetPut(readsPtr, addr, VersionedRead[T]{r.hdr, miss})
 		}
 		return miss, r.source, r.version, nil
 	default:
-		panic(fmt.Sprintf("readBalanceCore: unexpected outcome %d for %x", r.outcome, addr))
+		panic(fmt.Sprintf("readFieldCore(%v): unexpected outcome %d for %x", path, r.outcome, addr))
 	}
 }
+
+func wsBalance(r *readPathResult) uint256.Int   { return r.vwBalance.Val }
+func rmBalance(r *readPathResult) uint256.Int   { return r.mapBalanceVal }
+func acBalance(a *accounts.Account) uint256.Int { return a.Balance }
 
 // readBalance returns the address's balance using the version-aware read pipeline, with the
 // storage-read fallback.
 func readBalance(s *TransactionState, addr accounts.Address) (uint256.Int, ReadSource, Version, error) {
-	return readBalanceCore(s, addr, false, uint256.Int{})
+	return readFieldCore(s, addr, BalancePath, &s.reads.balance, false, false, s.warmReadable(addr),
+		wsBalance, rmBalance, acBalance, uint256.Int{}, uint256.Int{})
 }
 
 // refreshBalance is the in-memory-only variant: returns currentBalance on miss and does not
 // perform a storage fallback.
 func refreshBalance(s *TransactionState, addr accounts.Address, currentBalance uint256.Int) (uint256.Int, ReadSource, Version, error) {
-	return readBalanceCore(s, addr, true, currentBalance)
+	return readFieldCore(s, addr, BalancePath, &s.reads.balance, false, true, s.warmReadable(addr),
+		wsBalance, rmBalance, acBalance, uint256.Int{}, currentBalance)
 }
+
+func wsNonce(r *readPathResult) uint64   { return r.vwNonce.Val }
+func rmNonce(r *readPathResult) uint64   { return r.mapNonceVal }
+func acNonce(a *accounts.Account) uint64 { return a.Nonce }
 
 // readNonce returns the nonce using the version-aware read pipeline.
 func readNonce(s *TransactionState, addr accounts.Address, committed bool) (uint64, ReadSource, Version, error) {
-	if val, src, ver, ok := warmRead(committed || s.warmReadable(addr), s.reads.nonce, addr); ok {
-		return val, src, ver, nil
-	}
-	var r readPathResult
-	readCore(s, addr, NoncePath, accounts.NilKey, committed, false, &r)
-	if r.err != nil {
-		s.RecordStateReadError(r.err)
-		return 0, r.source, r.version, r.err
-	}
-	switch r.outcome {
-	case outcomeWriteSetHit:
-		return r.vwNonce.Val, r.source, r.version, nil
-	case outcomeReadSetHit:
-		tr, _ := s.reads.GetNonce(addr)
-		return tr.Val, r.source, r.version, nil
-	case outcomeMapDone:
-		v := r.mapNonceVal
-		if r.recordVR {
-			s.reads.SetNonce(addr, VersionedRead[uint64]{r.hdr, v})
-		}
-		return v, r.source, r.version, nil
-	case outcomeStorageRead:
-		var v uint64
-		if r.account != nil {
-			v = r.account.Nonce
-		}
-		if r.recordVR {
-			s.reads.SetNonce(addr, VersionedRead[uint64]{r.hdr, v})
-		}
-		return v, r.source, r.version, nil
-	case outcomeReturnZero, outcomeReturnEmpty, outcomeReturnDefault:
-		return 0, r.source, r.version, nil
-	default:
-		panic(fmt.Sprintf("readNonce: unexpected outcome %d for %x", r.outcome, addr))
-	}
+	return readFieldCore(s, addr, NoncePath, &s.reads.nonce, committed, false, committed || s.warmReadable(addr),
+		wsNonce, rmNonce, acNonce, 0, 0)
 }
 
+// refreshNonce is the in-memory-only variant: returns currentNonce on miss.
 func refreshNonce(s *TransactionState, addr accounts.Address, currentNonce uint64) (uint64, ReadSource, Version, error) {
-	if val, src, ver, ok := warmRead(s.warmReadable(addr), s.reads.nonce, addr); ok {
-		return val, src, ver, nil
-	}
-	var r readPathResult
-	readCore(s, addr, NoncePath, accounts.NilKey, false, true, &r)
-	if r.err != nil {
-		return currentNonce, r.source, r.version, r.err
-	}
-	switch r.outcome {
-	case outcomeWriteSetHit:
-		return r.vwNonce.Val, r.source, r.version, nil
-	case outcomeReadSetHit:
-		tr, _ := s.reads.GetNonce(addr)
-		return tr.Val, r.source, r.version, nil
-	case outcomeMapDone:
-		if r.recordVR {
-			s.reads.SetNonce(addr, VersionedRead[uint64]{r.hdr, r.mapNonceVal})
-		}
-		return r.mapNonceVal, r.source, r.version, nil
-	case outcomeReturnZero, outcomeReturnEmpty:
-		return 0, r.source, r.version, nil
-	case outcomeReturnDefault:
-		if r.recordVR {
-			s.reads.SetNonce(addr, VersionedRead[uint64]{r.hdr, currentNonce})
-		}
-		return currentNonce, r.source, r.version, nil
-	default:
-		panic(fmt.Sprintf("refreshNonce: unexpected outcome %d for %x", r.outcome, addr))
-	}
+	return readFieldCore(s, addr, NoncePath, &s.reads.nonce, false, true, s.warmReadable(addr),
+		wsNonce, rmNonce, acNonce, 0, currentNonce)
 }
 
 // readIncarnation returns the incarnation counter. Incarnation rides the account
