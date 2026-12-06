@@ -207,7 +207,7 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, blob hexutil.Bytes, con
 
 // traceBlockTxns streams the traces of the block's transactions. stateTxIndex 0 reads the state after the
 // stored block's initial system transaction from history; -1 starts at the end of the parent and runs the
-// block's system calls here, for a block that is not stored.
+// block's system calls here, for a block traced on its parent.
 func (api *DebugAPIImpl) traceBlockTxns(ctx context.Context, tx kv.TemporalTx, block *types.Block, stateTxIndex int, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
 	if config == nil {
 		config = &tracersConfig.TraceConfig{}
@@ -243,7 +243,7 @@ func (api *DebugAPIImpl) traceBlockTxns(ctx context.Context, tx kv.TemporalTx, b
 	txns := block.Transactions()
 	firstTxIndex := ts.TxnIndex()
 	bs, reader := ts.BlockState(), ts.StateReader()
-	// A block that is not stored runs its block-start system calls into a cache under the state overrides, as
+	// A block traced on its parent runs its block-start system calls into a cache under the state overrides, as
 	// history holds them under the overrides for a stored block, and its transactions share its gas limit, as
 	// in block execution.
 	var gp *protocol.GasPool
@@ -258,7 +258,7 @@ func (api *DebugAPIImpl) traceBlockTxns(ctx context.Context, tx kv.TemporalTx, b
 			return err
 		}
 		reader = state.NewCachedReader(reader, stateCache)
-		gp = protocol.NewGasPool(block.GasLimit(), chainConfig.GetMaxBlobGasPerBlock(block.Time()))
+		gp = protocol.NewGasPool(block.GasLimit(), chainConfig.GetMaxBlobGasPerBlock(blockCtx.Time))
 	}
 
 	// State overrides are a property of the base view: they apply through a reader every

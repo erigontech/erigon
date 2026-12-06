@@ -1067,11 +1067,14 @@ func (api *TraceAPIImpl) callTransaction(
 // runs them, and returns the cache that holds their writes. The cache lives for one RPC call.
 func (api *BaseAPI) blockStartStateCache(dbtx kv.TemporalTx, header *types.Header, cfg *chain.Config, rules *chain.Rules, reader state.StateReader) (*shards.StateCache, error) {
 	stateCache := shards.NewStateCache(32, 0 /* no limit */)
+	engine, ok := api.engine().(protocolrules.Engine)
+	if !ok {
+		return nil, errors.New("engine is not rules.Engine")
+	}
 	logger := log.New("component", "trace_filtering")
 	startState := state.AcquireExec(state.NewCachedReader(reader, stateCache), nil, header.Number.Uint64(), -1)
 	defer state.ReleasePooled(startState)
-	err := protocol.InitializeBlockExecution(api.engine().(protocolrules.Engine), consensuschain.NewReader(cfg, dbtx, api._blockReader, logger), header, cfg, startState, logger, nil)
-	if err != nil {
+	if err := protocol.InitializeBlockExecution(engine, consensuschain.NewReader(cfg, dbtx, api._blockReader, logger), header, cfg, startState, logger, nil); err != nil {
 		return nil, err
 	}
 	if err := ethapi.FinalizeCallTxTo(startState, rules, state.NewCachedWriter(state.NewNoopWriter(), stateCache)); err != nil {

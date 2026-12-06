@@ -150,6 +150,7 @@ func requireGasEntries(t *testing.T, out string, used []uint64) {
 	for i, entry := range entries {
 		if used[i] == 0 {
 			require.Nil(t, entry.Result, i)
+			require.NotNil(t, entry.Error, i)
 			require.Equal(t, -32000, entry.Error.Code, i)
 			require.Equal(t, "tracing failed: gas limit reached", entry.Error.Message, i)
 			continue
