@@ -3666,6 +3666,11 @@ func doRetireCommand(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs
 		}
 	}
 
+	logger.Info("Prune changesets")
+	if err := pruneChangeSets(ctx, db, ethconfig.Defaults.MaxReorgDepth, logger); err != nil {
+		return err
+	}
+
 	logger.Info("waiting for background build/merge to drain")
 	agg.WaitForFiles()
 
@@ -3677,6 +3682,16 @@ func doRetireCommand(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs
 	}
 
 	return nil
+}
+
+func pruneChangeSets(ctx context.Context, db kv.RwDB, maxReorgDepth uint64, logger log.Logger) error {
+	return db.Update(ctx, func(tx kv.RwTx) error {
+		retireToBlock, err := execfinality.Resolve(tx, maxReorgDepth, false)
+		if err != nil || retireToBlock == 0 {
+			return err
+		}
+		return rawdb.PruneTable(tx, kv.ChangeSets3, retireToBlock+1, ctx, math.MaxInt, 12*time.Hour, logger, "retire")
+	})
 }
 
 func doCompareIdx(ctx context.Context, cliCtx *cli.Command) error {
