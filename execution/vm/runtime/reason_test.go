@@ -78,12 +78,12 @@ func newTestIBS(t *testing.T, tracer *tracing.Hooks) *Config {
 	require.NoError(t, err)
 	t.Cleanup(sd.Close)
 
-	ibs := state.New(state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
-	ibs.SetHooks(tracer)
+	ts := state.New(state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
+	ts.SetHooks(tracer)
 
 	cfg := new(Config)
 	setDefaults(cfg)
-	cfg.State = ibs
+	cfg.State = ts
 	cfg.EVMConfig.Tracer = tracer
 	return cfg
 }

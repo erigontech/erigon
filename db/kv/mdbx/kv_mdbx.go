@@ -1386,10 +1386,26 @@ func (tx *MdbxTx) ClearTable(bucket string) error {
 	return tx.tx.Drop(mdbx.DBI(dbi), false)
 }
 
+// RecreateTable removes all rows and flags of the table. After a rollback the DB must be re-opened.
+func (tx *MdbxTx) RecreateTable(name string) error {
+	if err := tx.ClearTable(name); err != nil {
+		return err
+	}
+	dbi, err := tx.tx.OpenDBISimple(name, mdbx.Create) // mdbx changes the flags of an empty table
+	if err != nil {
+		return fmt.Errorf("recreate table: %s, %w", name, err)
+	}
+	cfg := tx.db.buckets[name]
+	cfg.DBI, cfg.Flags = kv.DBI(dbi), 0
+	tx.db.buckets[name] = cfg
+	return nil
+}
+
 // DeleteRange removes keys in [from, to) using mdbx's native bulk range-delete,
 // which cuts whole pages and branches out of the B-tree at once. to==nil deletes
-// through the last key. Returns the number of keys removed.
-func (tx *MdbxTx) DeleteRange(table string, from, to []byte) (uint64, error) {
+// through the last key. A non-zero limit deletes at most that many keys, the first
+// ones of the range, with all their values. Returns the number of key-value pairs removed.
+func (tx *MdbxTx) DeleteRange(table string, from, to []byte, limit int) (uint64, error) {
 	beginC, err := tx.RwCursor(table)
 	if err != nil {
 		return 0, err
@@ -1401,6 +1417,16 @@ func (tx *MdbxTx) DeleteRange(table string, from, to []byte) (uint64, error) {
 	}
 	if bk == nil {
 		return 0, nil
+	}
+
+	if limit > 0 {
+		k, err := tx.keyAfter(table, bk, limit)
+		if err != nil {
+			return 0, err
+		}
+		if k != nil && (to == nil || bytes.Compare(k, to) < 0) {
+			to = k
+		}
 	}
 
 	begin := rawCursor(beginC)
@@ -1424,6 +1450,30 @@ func (tx *MdbxTx) DeleteRange(table string, from, to []byte) (uint64, error) {
 		}
 	}
 	return begin.DeleteRange(end, endIncluding)
+}
+
+// keyAfter returns the key n keys after k, nil if the table ends before it.
+func (tx *MdbxTx) keyAfter(table string, k []byte, n int) ([]byte, error) {
+	st, err := tx.BucketStat(table)
+	if err != nil {
+		return nil, err
+	}
+	c, err := tx.Cursor(table)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	if _, _, err := c.Seek(k); err != nil {
+		return nil, err
+	}
+	if err := rawCursor(c).Scroll(n, st.Depth-1); err != nil {
+		if mdbx.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	k, _, err = c.Current()
+	return k, err
 }
 
 func (tx *MdbxTx) DropTable(bucket string) error {
