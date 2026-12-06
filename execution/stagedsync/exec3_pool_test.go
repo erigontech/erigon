@@ -277,7 +277,7 @@ func newPoolUnitTask(be *blockExecutor, i int) *poolTask {
 func requireOperational(t *testing.T, pe *parallelExecutor, msg string) *exec.TxResult {
 	t.Helper()
 	require.NotEmpty(t, pe.commits.items, "no operational result was sent, want an error containing %q", msg)
-	r := pe.commits.items[0].result
+	r := pe.commits.items[0]
 	pe.commits.items = pe.commits.items[1:]
 	require.True(t, r.Operational, "result is not operational: %v", r.Err)
 	require.ErrorContains(t, r.Err, msg)
