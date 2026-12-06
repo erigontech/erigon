@@ -57,6 +57,10 @@ type mockService struct {
 	namesFunc   func() []string
 }
 
+func (g *GossipManager) registerGossipService(service serviceintf.Service[any], conditions ...ConditionFunc) (subscribed, expired int, err error) {
+	return g.register(GossipService{Service: service, conditions: conditions})
+}
+
 type topicForkDigestMessage struct {
 	digest common.Bytes4
 }
@@ -888,6 +892,83 @@ func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopicsSubscribes
 	remaining := s.gm.subscriptions.Get(composeTopic(newDigest, remainingName))
 	s.Require().NotNil(remaining)
 	s.NotNil(remaining.sub)
+}
+
+func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeWithExpiryReturnsTheCurrentDigestError() {
+	name := "current_topic"
+	_, _, err := s.gm.registerGossipService(&mockService{namesFunc: func() []string { return []string{name} }})
+	s.Require().NoError(err)
+	s.ErrorIs(s.gm.SubscribeWithExpiry(name, time.Now().Add(-time.Second)), ErrExpiryInThePast)
+}
+
+func TestSubscribeUpcomingTopicsKeepsExpiryRequestedWhileJoining(t *testing.T) {
+	tests := []struct {
+		name    string
+		opts    []ServiceOption
+		expired int
+	}{
+		{name: "topic on the old digest", expired: 1},
+		{name: "topic new in the fork", opts: []ServiceOption{WithBeginVersion(clparams.FuluVersion)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			networkConfig, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+			oldDigest := common.Bytes4{0x11, 0x22, 0x33, 0x44}
+			newDigest := common.Bytes4{0xaa, 0xbb, 0xcc, 0xdd}
+			clock := eth_clock.NewMockEthereumClock(ctrl)
+			clock.EXPECT().CurrentForkDigest().Return(oldDigest, nil).AnyTimes()
+			clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(oldDigest, nil).AnyTimes()
+			clock.EXPECT().StateVersionByForkDigest(oldDigest).Return(clparams.ElectraVersion, nil).AnyTimes()
+			clock.EXPECT().StateVersionByForkDigest(newDigest).Return(clparams.FuluVersion, nil).AnyTimes()
+			clock.EXPECT().GetCurrentSlot().Return(uint64(320)).AnyTimes()
+			clock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(uint64(10)).AnyTimes()
+
+			h, err := libp2p.New(libp2p.NoListenAddrs)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, h.Close()) })
+			ps, err := pubsub.NewGossipSub(t.Context(), h, pubsub.WithPeerScore(
+				&pubsub.PeerScoreParams{
+					Topics:            make(map[string]*pubsub.TopicScoreParams),
+					AppSpecificScore:  func(peer.ID) float64 { return 0 },
+					AppSpecificWeight: 1,
+					DecayInterval:     time.Second,
+					DecayToZero:       0.01,
+					RetainScore:       time.Minute,
+				},
+				&pubsub.PeerScoreThresholds{},
+			))
+			require.NoError(t, err)
+			// beforeJoin runs once, inside the next topic join, before the joined topic is visible.
+			var beforeJoin atomic.Pointer[func()]
+			p2pManager := mock_services.NewMockP2PManager(ctrl)
+			p2pManager.EXPECT().Pubsub().DoAndReturn(func() *pubsub.PubSub {
+				if hook := beforeJoin.Swap(nil); hook != nil {
+					(*hook)()
+				}
+				return ps
+			}).AnyTimes()
+			p2pManager.EXPECT().Host().Return(h).AnyTimes()
+			p2pManager.EXPECT().BandwidthCounter().Return(metrics.NewBandwidthCounter()).AnyTimes()
+			gm := NewGossipManager(t.Context(), p2pManager, beaconConfig, networkConfig, clock, false, 0, datasize.MB, datasize.MB, false)
+			t.Cleanup(func() { require.NoError(t, gm.Close()) })
+
+			name := gossipnames.TopicNameBeaconAttestation(5)
+			_, expired := RegisterGossipService[any](gm, &mockService{namesFunc: func() []string { return []string{name} }}, tt.opts...)
+			require.Equal(t, tt.expired, expired)
+
+			expiry := time.Now().Add(time.Hour)
+			request := func() { require.NoError(t, gm.SubscribeWithExpiry(name, expiry)) }
+			beforeJoin.Store(&request)
+			require.NoError(t, gm.subscribeUpcomingTopics(newDigest))
+			require.Nil(t, beforeJoin.Load())
+
+			subscription := gm.subscriptions.Get(composeTopic(newDigest, name))
+			require.NotNil(t, subscription)
+			require.NotNil(t, subscription.sub)
+			require.Equal(t, expiry, subscription.expiry)
+		})
+	}
 }
 
 func NewScoredGossipManagerForTest(

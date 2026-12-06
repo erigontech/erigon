@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -142,6 +143,9 @@ type GossipManager struct {
 	networkConfig *clparams.NetworkConfig
 	ethClock      eth_clock.EthereumClock
 
+	servicesMu         sync.RWMutex
+	wantedExpiryMu     sync.Mutex
+	wantedExpiries     map[string]time.Time
 	registeredServices []GossipService
 	stats              *gossipMessageStats
 	p2p                p2p.P2PManager
@@ -195,6 +199,7 @@ func NewGossipManager(
 		networkConfig:      networkConfig,
 		ethClock:           ethClock,
 		registeredServices: []GossipService{},
+		wantedExpiries:     make(map[string]time.Time),
 		stats:              newGossipMessageStats(),
 		subscriptions:      NewTopicSubscriptions(cctx, p2p),
 		subscribeAll:       subscribeAll,
@@ -368,48 +373,76 @@ func (g *GossipManager) runPeerBan(ban peerBan) {
 	ban.banner.BanPeer(ban.pid)
 }
 
-func (g *GossipManager) registerGossipService(service serviceintf.Service[any], conditions ...ConditionFunc) (subscribed, expired int, err error) {
-	validator := g.newPubsubValidator(service, conditions...)
+func (g *GossipManager) register(gossipSrv GossipService) (subscribed, expired int, err error) {
+	gossipSrv.names = gossipSrv.Service.Names()
+	gossipSrv.validator = g.newPubsubValidator(gossipSrv.Service, gossipSrv.conditions...)
 	forkDigest, err := g.ethClock.CurrentForkDigest()
 	if err != nil {
 		return
 	}
-	// register all topics and subscribe
-	for _, name := range service.Names() {
-		topic := composeTopic(forkDigest, name)
-		if err = g.p2p.Pubsub().RegisterTopicValidator(topic, validator); err != nil {
-			return
-		}
-		topicHandle, joinErr := g.p2p.Pubsub().Join(topic)
-		if joinErr != nil {
-			err = joinErr
-			return
-		}
-		if params := g.topicScoreParams(name); params != nil {
-			if err = topicHandle.SetScoreParams(params); err != nil {
-				topicHandle.Close()
+	g.servicesMu.Lock()
+	g.registeredServices = append(g.registeredServices, gossipSrv)
+	g.servicesMu.Unlock()
+	inRange, err := g.serviceInRange(&gossipSrv, forkDigest)
+	if err != nil {
+		return
+	}
+	if inRange {
+		for _, name := range gossipSrv.names {
+			var topic string
+			if topic, err = g.joinTopic(forkDigest, name, gossipSrv.validator); err != nil {
 				return
 			}
+			err = g.subscriptions.SubscribeWithExpiry(topic, g.wantedExpiry(name))
+			switch {
+			case err == nil:
+				subscribed++
+			case errors.Is(err, ErrExpiryInThePast):
+				expired++
+			default:
+				return
+			}
+			log.Debug("[GossipManager] registered topic", "topic", topic)
 		}
-		if err = g.subscriptions.Add(topic, topicHandle, validator); err != nil {
-			topicHandle.Close()
-			return
-		}
-		err = g.subscriptions.SubscribeWithExpiry(topic, g.defaultExpiryForTopic(name))
-		switch {
-		case err == nil:
-			subscribed++
-		case errors.Is(err, ErrExpiryInThePast):
-			expired++
-		default:
-			return
-		}
-		log.Debug("[GossipManager] registered topic", "topic", topic)
 	}
 	g.subscribeUpcomingProposerPreferences()
 	g.subscribePersistentAttestationSubnets()
 	err = nil
 	return
+}
+
+func (g *GossipManager) serviceInRange(service *GossipService, digest common.Bytes4) (bool, error) {
+	if service.beginVersion == 0 && service.endVersion == 0 {
+		return true, nil
+	}
+	version, err := g.ethClock.StateVersionByForkDigest(digest)
+	if err != nil {
+		return false, err
+	}
+	return service.inVersionRange(version), nil
+}
+
+// joinTopic joins the topic of name on the fork digest and adds it to the subscriptions, not yet subscribed.
+func (g *GossipManager) joinTopic(digest common.Bytes4, name string, validator pubsub.ValidatorEx) (string, error) {
+	topic := composeTopic(digest, name)
+	if err := g.p2p.Pubsub().RegisterTopicValidator(topic, validator); err != nil {
+		return "", err
+	}
+	topicHandle, err := g.p2p.Pubsub().Join(topic)
+	if err != nil {
+		return "", err
+	}
+	if params := g.topicScoreParams(name); params != nil {
+		if err := topicHandle.SetScoreParams(params); err != nil {
+			topicHandle.Close()
+			return "", err
+		}
+	}
+	if err := g.subscriptions.Add(topic, topicHandle, validator); err != nil {
+		topicHandle.Close()
+		return "", err
+	}
+	return topic, nil
 }
 
 func (g *GossipManager) subscribePersistentAttestationSubnets() {
@@ -464,20 +497,26 @@ func (g *GossipManager) SubscribeWithExpiry(name string, expiry time.Time) error
 	if err != nil {
 		return err
 	}
-	topic := composeTopic(forkDigest, name)
-	if err := g.subscriptions.SubscribeWithExpiry(topic, expiry); err != nil {
-		return err
+	g.wantedExpiryMu.Lock()
+	if expiry.After(g.wantedExpiries[name]) {
+		g.wantedExpiries[name] = expiry
 	}
+	g.wantedExpiryMu.Unlock()
+
+	currentTopic := composeTopic(forkDigest, name)
+	var currentErr error
 	for _, registeredTopic := range g.subscriptions.AllTopics() {
-		if registeredTopic == topic || gossip.ExtractTopicName(registeredTopic) != name {
+		if gossip.ExtractTopicName(registeredTopic) != name {
 			continue
 		}
-		if err := g.subscriptions.SubscribeWithExpiry(registeredTopic, expiry); err != nil {
+		err := g.subscriptions.SubscribeWithExpiry(registeredTopic, expiry)
+		if registeredTopic == currentTopic {
+			currentErr = err
+		} else if err != nil {
 			log.Warn("[GossipManager] failed to subscribe topic on another fork digest", "topic", registeredTopic, "err", err)
 		}
 	}
-
-	return nil
+	return currentErr
 }
 
 func (g *GossipManager) ExpectedAttestations(window time.Duration, activeValidators uint64) uint64 {
@@ -712,11 +751,31 @@ func (g *GossipManager) subscribeUpcomingProposerPreferences() {
 }
 
 func (g *GossipManager) subscribeUpcomingTopics(digest common.Bytes4, names ...string) error {
+	g.servicesMu.RLock()
+	services := slices.Clone(g.registeredServices)
+	g.servicesMu.RUnlock()
+	inRange := make([]bool, len(services))
+	outOfRangeNames := make(map[string]struct{})
+	for i := range services {
+		var err error
+		if inRange[i], err = g.serviceInRange(&services[i], digest); err != nil {
+			return err
+		}
+		if !inRange[i] {
+			for _, name := range services[i].names {
+				outOfRangeNames[name] = struct{}{}
+			}
+		}
+	}
+
 	allTopics := g.subscriptions.AllTopics()
 	for _, oldTopic := range allTopics {
 		// replace fork digest with new one
 		name := gossip.ExtractTopicName(oldTopic)
 		if name == "" || len(names) > 0 && !slices.Contains(names, name) {
+			continue
+		}
+		if _, skip := outOfRangeNames[name]; skip {
 			continue
 		}
 		newTopic := composeTopic(digest, name)
@@ -727,35 +786,51 @@ func (g *GossipManager) subscribeUpcomingTopics(digest common.Bytes4, names ...s
 		if prevTopicHandle == nil {
 			continue
 		}
-		if g.subscriptions.Get(newTopic) != nil {
-			if err := g.subscriptions.SubscribeWithExpiry(newTopic, prevTopicHandle.expiry); err != nil && !errors.Is(err, ErrExpiryInThePast) {
-				return err
-			}
-			continue
-		}
-		topicHandle, err := g.p2p.Pubsub().Join(newTopic)
-		if err != nil {
-			return err
-		}
-		if params := g.topicScoreParams(name); params != nil {
-			if err := topicHandle.SetScoreParams(params); err != nil {
-				topicHandle.Close()
+		if g.subscriptions.Get(newTopic) == nil {
+			if _, err := g.joinTopic(digest, name, prevTopicHandle.validator); err != nil {
 				return err
 			}
 		}
-		if err := g.p2p.Pubsub().RegisterTopicValidator(newTopic, prevTopicHandle.validator); err != nil {
-			topicHandle.Close()
-			return err
+		expiry := g.wantedExpiry(name)
+		if prevTopicHandle.expiry.After(expiry) {
+			expiry = prevTopicHandle.expiry
 		}
-		if err := g.subscriptions.Add(newTopic, topicHandle, prevTopicHandle.validator); err != nil {
-			topicHandle.Close()
-			return err
-		}
-		if err := g.subscriptions.SubscribeWithExpiry(newTopic, prevTopicHandle.expiry); err != nil && !errors.Is(err, ErrExpiryInThePast) {
+		if err := g.subscriptions.SubscribeWithExpiry(newTopic, expiry); err != nil && !errors.Is(err, ErrExpiryInThePast) {
 			return err
 		}
 	}
+
+	// Topics that are new in the fork have no old topic to copy.
+	for i := range services {
+		if !inRange[i] {
+			continue
+		}
+		for _, name := range services[i].names {
+			newTopic := composeTopic(digest, name)
+			if len(names) > 0 && !slices.Contains(names, name) || g.subscriptions.Get(newTopic) != nil {
+				continue
+			}
+			if _, err := g.joinTopic(digest, name, services[i].validator); err != nil {
+				return err
+			}
+			if err := g.subscriptions.SubscribeWithExpiry(newTopic, g.wantedExpiry(name)); err != nil && !errors.Is(err, ErrExpiryInThePast) {
+				return err
+			}
+		}
+	}
 	return nil
+}
+
+// wantedExpiry is the latest of the default expiry of the topic name and the expiries requested through SubscribeWithExpiry.
+// Read it after the topic is joined: a concurrent SubscribeWithExpiry then either finds the topic or has already recorded its expiry.
+func (g *GossipManager) wantedExpiry(name string) time.Time {
+	expiry := g.defaultExpiryForTopic(name)
+	g.wantedExpiryMu.Lock()
+	defer g.wantedExpiryMu.Unlock()
+	if wanted := g.wantedExpiries[name]; wanted.After(expiry) {
+		return wanted
+	}
+	return expiry
 }
 
 func extractSubnetIndexByGossipTopic(name string) int {
