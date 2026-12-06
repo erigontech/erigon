@@ -96,34 +96,15 @@ func TestPublishingSelectedRootChangesMismatchToMatch(t *testing.T) {
 	require.False(t, manager.SelectedHeadMatchesPublished())
 }
 
-func TestSelectedHeadMatchNeverPairsHeadsFromDifferentMoments(t *testing.T) {
+func TestSelectedHeadMatchIgnoresSelectionReplacedDuringPublishedRead(t *testing.T) {
 	manager := NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
-	roots := []common.Hash{{1}, {2}, {3}}
-	publish := func(i int) { manager.stateHead.Store(&headIdentity{root: roots[i]}) }
-	manager.OnSelectedHead(roots[0], 0)
-	publish(1)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for range 200_000 {
-			manager.OnSelectedHead(roots[2], 0)
-			publish(0)
-			manager.OnSelectedHead(roots[1], 0)
-			publish(2)
-			manager.OnSelectedHead(roots[0], 0)
-			publish(1)
-		}
-	}()
-	matches := 0
-	for {
-		select {
-		case <-done:
-			require.Zero(t, matches, "selected and published heads never matched, yet %d reads reported a match", matches)
-			return
-		default:
-			if manager.SelectedHeadMatchesPublished() {
-				matches++
-			}
-		}
+	selected, published, replacement := common.Hash{1}, common.Hash{2}, common.Hash{3}
+	manager.OnSelectedHead(selected, 7)
+	manager.stateHead.Store(&headIdentity{root: published, slot: 7})
+	testHookAfterSelectedHeadLoad = func() {
+		manager.OnSelectedHead(replacement, 8)
+		manager.stateHead.Store(&headIdentity{root: selected, slot: 7})
 	}
+	t.Cleanup(func() { testHookAfterSelectedHeadLoad = nil })
+	require.False(t, manager.SelectedHeadMatchesPublished(), "selection moved to %x before %x was published", replacement[:1], selected[:1])
 }

@@ -301,9 +301,14 @@ func (s *SyncedDataManager) SelectedHeadMatchesPublished() bool {
 		return false
 	}
 	selected := s.selectedHead.Load()
+	if testHookAfterSelectedHeadLoad != nil {
+		testHookAfterSelectedHeadLoad()
+	}
 	published := s.stateHead.Load()
 	return selected != nil && published != nil && selected.root == published.root && s.selectedHead.Load() == selected
 }
+
+var testHookAfterSelectedHeadLoad func()
 
 func (s *SyncedDataManager) CommitteeCount(epoch uint64) uint64 {
 	s.accessLock.RLock()
