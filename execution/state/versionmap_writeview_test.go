@@ -430,3 +430,30 @@ func TestVersionMapWriteView_NetZeroStorageWritePublishesItsValue(t *testing.T) 
 	}
 	require.Equal(t, 0, changed, "net-zero write is filtered from StorageChanges")
 }
+
+func TestVersionMapWriteView_FilterKeepsVersionMapValues(t *testing.T) {
+	t.Parallel()
+	const txIdx = 4
+	addr := getAddress(8)
+	keys := &WriteSet{}
+	keys.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 1})
+	vm := NewVersionMap(nil)
+	writeFor(vm, addr, NoncePath, accounts.NilKey, Version{TxIndex: txIdx}, uint64(9), true)
+
+	filtered := NewVersionMapWriteView(keys, vm, txIdx).Filter(func(WriteHeader) bool { return true })
+	for _, vw := range filtered.Nonces() {
+		require.Equal(t, uint64(9), vw.Val)
+	}
+}
+
+func TestVersionMapWriteView_ReleasePanics(t *testing.T) {
+	t.Parallel()
+	addr := getAddress(9)
+	keys := &WriteSet{}
+	keys.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 1})
+	view := NewVersionMapWriteView(keys, NewVersionMap(nil), 4)
+	require.Panics(t, view.ReleaseMaps, "a view would return the source's maps to the pool")
+	require.Panics(t, view.ReleaseAndReset)
+	_, ok := keys.GetNonce(addr)
+	require.True(t, ok)
+}

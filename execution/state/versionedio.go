@@ -1048,6 +1048,13 @@ func (ws *WriteSet) ArenaBacked() bool { return ws != nil && ws.cells != nil }
 // assertNotArena trips when a set that recycles its cells would hand one out.
 // Unreachable while every consumer takes a Snapshot clone; it is here so a
 // future caller that passes the live set fails loudly instead of silently.
+// assertNotView guards the source set: a view shares its maps.
+func (ws *WriteSet) assertNotView(op string) {
+	if ws.vm != nil {
+		panic("WriteSet: " + op + " of a version-map view")
+	}
+}
+
 func (ws *WriteSet) assertNotArena(op string) {
 	if dbg.AssertEnabled && ws.ArenaBacked() {
 		panic("writeset: " + op + " of an arena-backed set")
@@ -1214,7 +1221,7 @@ func (ws *WriteSet) Filter(keep func(WriteHeader) bool) *WriteSet {
 		return nil
 	}
 	ws.assertNotArena("filter")
-	out := &WriteSet{}
+	out := &WriteSet{vm: ws.vm, txIdx: ws.txIdx}
 	for a, vw := range ws.address {
 		if keep(vw.WriteHeader) {
 			out.SetAddress(a, vw)
@@ -1739,6 +1746,7 @@ func (ws *WriteSet) accountHeaders() iter.Seq[WriteHeader] {
 
 // ReleaseAndReset returns every *VersionedWrite[T] to its typed pool, or rewinds the set's arena, then the per-path maps to their map-pools (see vwMapPool). Called at tx-finalize.
 func (ws *WriteSet) ReleaseAndReset() {
+	ws.assertNotView("release")
 	if ws.cells != nil {
 		ws.ReleaseMaps()
 		ws.cells.reset()
@@ -1783,6 +1791,7 @@ func (ws *WriteSet) ReleaseAndReset() {
 // VersionedWrite values. Use ReleaseAndReset only for sets whose VWs came from
 // the vwPools and are exclusively owned.
 func (ws *WriteSet) ReleaseMaps() {
+	ws.assertNotView("release")
 	wsMapPoolAddress.put(ws.address)
 	wsMapPoolBalance.put(ws.balance)
 	wsMapPoolNonce.put(ws.nonce)
