@@ -285,7 +285,7 @@ func (st *TxnExecutor) preCheck(gasBailout bool, intrinsic mdgas.IntrinsicGasCal
 		}
 	}
 
-	if st.msg.CheckTransaction() {
+	if st.msg.CheckTransaction() && !stubNoCodeReads {
 		// Make sure the sender is an EOA (EIP-3607)
 		codeHash, err := st.state.GetCodeHash(from)
 		if err != nil {

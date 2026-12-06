@@ -19,6 +19,7 @@ package protocol
 import (
 	"errors"
 	"fmt"
+	"github.com/erigontech/erigon/common/dbg"
 	"slices"
 
 	"github.com/holiman/uint256"
@@ -58,6 +59,8 @@ func (g *runtimeGasAccounting) finishFrame(gas, gasRemaining mdgas.MdGas, vmerr 
 
 // HandleRuntimeCall applies destination setup that precedes a transaction's
 // first call frame.
+var stubNoCodeReads = dbg.EnvBool("STUB_NO_CODEREADS", false)
+
 func HandleRuntimeCall(evm *vm.EVM, destination accounts.Address, value uint256.Int, gasRemaining mdgas.MdGas) (mdgas.MdGas, mdgas.MdGasUsage, error) {
 	var gasUsed mdgas.MdGasUsage
 	rules := evm.ChainRules()
@@ -82,6 +85,9 @@ func HandleRuntimeCall(evm *vm.EVM, destination accounts.Address, value uint256.
 		return gasRemaining, gasUsed, nil
 	}
 
+	if stubNoCodeReads {
+		return gasRemaining, gasUsed, nil
+	}
 	delegatedTo, delegated, err := ts.GetDelegatedDesignation(destination)
 	if err != nil {
 		return gasRemaining, gasUsed, fmt.Errorf("%w: %w", vm.ErrTransactionStateFailed, err)
