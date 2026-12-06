@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
@@ -347,7 +348,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	if !ok {
 		if !att.ImmediateProcess {
 			s.awaitingBlock.add(root, func(ctx context.Context) {
-				if err := s.ProcessMessage(ctx, subnet, att); errors.Is(err, ErrInvalidBlsSignature) {
+				if err := s.ProcessMessage(ctx, subnet, att); err != nil && !serviceinterface.IsIgnore(err) {
 					s.batchSignatureVerifier.banPeer(att.Receiver)
 				}
 			})
