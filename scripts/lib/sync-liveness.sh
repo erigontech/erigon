@@ -2,9 +2,11 @@
 # sync-liveness.sh — liveness bookkeeping for a sync wait loop.
 #
 # Source this and call liveness_tick once per poll. It answers one
-# question: has anything advanced since the last poll? head and Caplin's
-# execution-history progress are both accepted as advancement, because
-# Caplin fills its block buffer for minutes before the EL head moves.
+# question: has anything changed since the last poll? The EL head stays
+# at 0 for the whole initial snapshot download, so a second input is
+# needed, and it must not be a log line: a wording change there would
+# disarm the gate silently. liveness_work_count reads the snapshot dir
+# instead, which is the work itself.
 #
 # A node wedged at head 0 is stagnant from its second poll. Head 0 is a
 # value the node can report for hours, so it must not double as the
@@ -26,11 +28,22 @@ liveness_tick() {
         LIVENESS_STAGNANT=0
         return 0
     fi
-    if [[ $head -gt $LIVENESS_PREV_HEAD || $dl -gt $LIVENESS_PREV_DL ]]; then
+    if [[ $head -gt $LIVENESS_PREV_HEAD || $dl -ne $LIVENESS_PREV_DL ]]; then
         LIVENESS_STAGNANT=0
     else
         LIVENESS_STAGNANT=$((LIVENESS_STAGNANT + 1))
     fi
     LIVENESS_PREV_HEAD=$head
     LIVENESS_PREV_DL=$dl
+}
+
+# Counts the files a sync has landed. A merge deletes files, so this is
+# not monotone, which is why liveness_tick takes any change as progress.
+liveness_work_count() {
+    local snapdir="$1"
+    if [[ ! -d "$snapdir" ]]; then
+        echo 0
+        return 0
+    fi
+    find "$snapdir" -type f 2>/dev/null | wc -l | tr -d ' '
 }

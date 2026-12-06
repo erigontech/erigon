@@ -158,13 +158,8 @@ force_perstep_commitment_rebuild() {
         # The CL refetches the unwound gap before the EL can execute any
         # of it, so head sits still while real work happens. Credit that
         # or the guard fires on a healthy recovery.
-        dl_now=0
-        if [[ -n "$LOG" && -r "$LOG" ]]; then
-            dl_now=$(grep -oE 'Downloading Execution History +progress=[0-9]+/' "$LOG" 2>/dev/null \
-                | tail -1 | grep -oE '[0-9]+' | head -1 || echo 0)
-            dl_now=${dl_now:-0}
-        fi
-        if [[ $now -gt $last_head || $dl_now -gt $last_dl ]]; then
+        dl_now=$(liveness_work_count "$DATADIR/snapshots")
+        if [[ $now -gt $last_head || $dl_now -ne $last_dl ]]; then
             stagnation=0
         else
             stagnation=$((stagnation + 1))
@@ -330,12 +325,7 @@ while [[ $(date +%s) -lt $sync_end ]]; do
         continue
     fi
     head=$(hex_to_dec "$h_hex")
-    dl_progress_now=0
-    if [[ -n "$LOG" && -r "$LOG" ]]; then
-        dl_progress_now=$(grep -oE 'Downloading Execution History +progress=[0-9]+/' "$LOG" 2>/dev/null \
-            | tail -1 | grep -oE '[0-9]+/' | tr -d '/' || echo 0)
-        dl_progress_now=${dl_progress_now:-0}
-    fi
+    dl_progress_now=$(liveness_work_count "$DATADIR/snapshots")
     if [[ $LIVENESS_HAVE_BASELINE -eq 0 ]]; then
         liveness_tick "$head" "$dl_progress_now"
         echo "  $(date -u +%H:%M:%S) initial head=$head"

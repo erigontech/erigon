@@ -43,6 +43,24 @@ liveness_reset
 liveness_tick 0 0
 check 0 "$LIVENESS_STAGNANT" "first poll"
 
+
+# A merge deletes files, so a working node's file count can fall. Any
+# change means the node is doing something; only a static one is wedged.
+liveness_reset
+liveness_tick 0 244
+liveness_tick 0 240
+check 0 "$LIVENESS_STAGNANT" "work counter fell (merge)"
+
+# The work probe reads the disk, not a log line, so no log-format change
+# can silently disarm the gate.
+liveness_reset
+probe_dir=$(mktemp -d)
+mkdir -p "$probe_dir/domain"
+touch "$probe_dir/a.kv" "$probe_dir/domain/b.kv"
+check 2 "$(liveness_work_count "$probe_dir")" "work count includes subdirs"
+check 0 "$(liveness_work_count "$probe_dir/nope")" "work count of a missing dir"
+rm -rf "$probe_dir"
+
 if [[ $fails -gt 0 ]]; then
     echo "$fails failure(s)"
     exit 1
