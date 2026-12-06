@@ -88,9 +88,9 @@ func TestGenesisBlockRoots(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)
 
-	block, ibs, err := genesiswrite.GenesisToBlock(chainspec.MainnetGenesisBlock())
+	block, ts, err := genesiswrite.GenesisToBlock(chainspec.MainnetGenesisBlock())
 	require.NoError(err)
-	ibs.Close()
+	ts.Close()
 
 	if block.Hash() != chainspec.Mainnet.GenesisHash {
 		t.Errorf("wrong mainnet genesis hash, got %v, want %v", block.Hash(), chainspec.Mainnet.GenesisHash)
@@ -104,9 +104,9 @@ func TestGenesisBlockRoots(t *testing.T) {
 		require.NoError(err)
 		require.False(spec.IsEmpty())
 
-		block, ibs, err = genesiswrite.GenesisToBlock(spec.Genesis)
+		block, ts, err = genesiswrite.GenesisToBlock(spec.Genesis)
 		require.NoError(err)
-		ibs.Close()
+		ts.Close()
 
 		if block.Root() != spec.GenesisStateRoot {
 			t.Errorf("wrong %s Chain genesis state root, got %v, want %v", netw, block.Root(), spec.GenesisStateRoot)
@@ -917,11 +917,11 @@ func TestGenesisAllocWithoutBalanceUsesZero(t *testing.T) {
 		},
 	}
 
-	_, ibs, err := genesiswrite.GenesisToBlock(genSpec)
+	_, ts, err := genesiswrite.GenesisToBlock(genSpec)
 	require.NoError(t, err)
-	defer ibs.Close()
+	defer ts.Close()
 
-	balance, err := ibs.GetBalance(address)
+	balance, err := ts.GetBalance(address)
 	require.NoError(t, err)
 	require.True(t, balance.IsZero())
 }
@@ -1199,9 +1199,9 @@ func TestGenesisRootMatchesAppliedCommitment(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
 			genSpec := &types.Genesis{Config: chain.AllProtocolChanges, Alloc: alloc}
-			want, ibs, err := genesiswrite.GenesisToBlock(genSpec)
+			want, ts, err := genesiswrite.GenesisToBlock(genSpec)
 			require.NoError(t, err)
-			ibs.Close()
+			ts.Close()
 
 			db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 			tx, err := db.BeginTemporalRw(ctx)
@@ -1212,9 +1212,9 @@ func TestGenesisRootMatchesAppliedCommitment(t *testing.T) {
 			defer sd.Close()
 
 			head, _ := genesiswrite.GenesisWithoutStateToBlock(genSpec)
-			ibs, writes, err := genesiswrite.GenesisState(genSpec, head)
+			ts, writes, err := genesiswrite.GenesisState(genSpec, head)
 			require.NoError(t, err)
-			ibs.Close()
+			ts.Close()
 			require.NoError(t, state.ApplyWrites(writes, sd, tx, 0, 1, false))
 			root, err := sd.ComputeCommitment(ctx, tx, true, 0, 1, "genesis", nil)
 			require.NoError(t, err)
@@ -1241,9 +1241,9 @@ func TestGenesisConstructorReadsButDropsAllocStorage(t *testing.T) {
 			alloc := types.GenesisAlloc{common.HexToAddress("0x00000000000000000000000000000000c0ffee01"): {
 				Balance: big.NewInt(5), Storage: allocSlot1, Constructor: tc.constructor,
 			}}
-			block, ibs, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: chain.AllProtocolChanges, Alloc: alloc})
+			block, ts, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: chain.AllProtocolChanges, Alloc: alloc})
 			require.NoError(t, err)
-			ibs.Close()
+			ts.Close()
 			require.Equal(t, common.HexToHash(tc.root), block.Root())
 		})
 	}
@@ -1265,12 +1265,12 @@ func TestGenesisAllocConstructorReplacesEarlierStorage(t *testing.T) {
 			allocA: {Balance: big.NewInt(5), Constructor: createChild(initcode)},
 			child:  {Constructor: constructor},
 		}
-		block, ibs, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: chain.AllProtocolChanges, Alloc: alloc})
+		block, ts, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: chain.AllProtocolChanges, Alloc: alloc})
 		require.NoError(t, err)
-		defer ibs.Close()
+		defer ts.Close()
 		var slots [2]uint64
 		for i := range slots {
-			v, err := ibs.GetState(accounts.InternAddress(child), accounts.InternKey(common.BigToHash(big.NewInt(int64(i)))))
+			v, err := ts.GetState(accounts.InternAddress(child), accounts.InternKey(common.BigToHash(big.NewInt(int64(i)))))
 			require.NoError(t, err)
 			slots[i] = v.Uint64()
 		}
@@ -1319,9 +1319,9 @@ func TestGenesisSelfDestructsFinalizeWithoutEIP8246(t *testing.T) {
 		"sends value to absent": {types.GenesisAlloc{allocA: {Balance: big.NewInt(5), Constructor: sendToAbsent}}, "0xf5c7f7c466479e7ec8f4dcb1d92b84670ae9ff5da75368f75a50afce06af718c"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			block, ibs, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: chain.AllProtocolChanges, Alloc: tc.alloc})
+			block, ts, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: chain.AllProtocolChanges, Alloc: tc.alloc})
 			require.NoError(t, err)
-			ibs.Close()
+			ts.Close()
 			require.Equal(t, common.HexToHash(tc.root), block.Root())
 		})
 	}
