@@ -698,7 +698,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 // readAccountInternal performs an AddressPath readCore + typed extraction
 // of *accounts.Account, for sibling-account reads that take no typed callback.
 func readAccountInternal(s *TransactionState, addr accounts.Address) (*accounts.Account, ReadSource, Version, error) {
-	if s.warmReadable(addr) {
+	if s.warmReadable(addr) || !s.writes.Has(WriteHeader{Address: addr, Path: AddressPath, Key: accounts.NilKey}) {
 		if tr, ok := s.reads.GetAddress(addr); ok && warmSource(tr.Source) {
 			if tr.Val != nil {
 				return tr.Val.Account(), tr.Source, tr.Version, nil
@@ -1167,7 +1167,7 @@ type codeSegment struct {
 // into seg.dst and records the read without the code bytes. A repeated read of the same address reads
 // the whole code once and keeps it in the record, so later copies do not decode it again.
 func readCodeSegment(s *TransactionState, addr accounts.Address, seg *codeSegment) (accounts.Code, ReadSource, Version, error) {
-	if s.warmReadable(addr) {
+	if s.warmReadable(addr) || !s.writes.Has(WriteHeader{Address: addr, Path: CodePath, Key: accounts.NilKey}) {
 		if tr, ok := s.reads.GetCode(addr); ok && warmSource(tr.Source) {
 			code, err := s.recordedCode(addr, tr)
 			return code, tr.Source, tr.Version, err
@@ -1470,6 +1470,11 @@ func readStateForSet(s *TransactionState, addr accounts.Address, key accounts.St
 
 // readCommittedState reads a storage slot with committed-view semantics.
 func readCommittedState(s *TransactionState, addr accounts.Address, key accounts.StorageKey) (uint256.Int, ReadSource, Version, error) {
+	if !s.wroteAccountLifecycle(addr) {
+		if tr, ok := s.reads.GetStorage(addr, key); ok && warmSource(tr.Source) {
+			return tr.Val, tr.Source, tr.Version, nil
+		}
+	}
 	var r readPathResult
 	readCore(s, addr, StoragePath, key, true, false, &r)
 	if r.err != nil {
