@@ -171,6 +171,11 @@ func (t *flatCallTracer) OnEnterV2(depth int, typ byte, from accounts.Address, t
 	if depth == 0 || t.tracer.interrupt.Load() {
 		return
 	}
+	// A flat frame also keeps its trace address, an index for each level of its depth: 8 bytes as an int and at most 7
+	// in JSON.
+	if !t.tracer.reserve(8 * depth) {
+		return
+	}
 	// Child calls must have a value, even if it's zero.
 	// Practically speaking, only STATICCALL has nil value. Set it to zero.
 	if t.tracer.callstack[len(t.tracer.callstack)-1].Value == nil && value.IsZero() {
@@ -216,7 +221,7 @@ func (t *flatCallTracer) GetResult() (json.RawMessage, error) {
 		return nil, errors.New("invalid number of calls")
 	}
 
-	flat, err := flatFromNested(&t.tracer.callstack[0], []int{}, t.config.ConvertParityErrors, t.ctx)
+	flat, err := flatFromNested(&t.tracer.callstack[0], []int{}, t.config.ConvertParityErrors, t.ctx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -241,7 +246,8 @@ func (t *flatCallTracer) Stop(err error) {
 	t.interrupt.Store(true)
 }
 
-func flatFromNested(input *callFrame, traceAddress []int, convertErrs bool, ctx *tracers.Context) (output []flatCallFrame, err error) {
+// flatFromNested appends the flat frame of input, then those of the calls under it, to output.
+func flatFromNested(input *callFrame, traceAddress []int, convertErrs bool, ctx *tracers.Context, output []flatCallFrame) ([]flatCallFrame, error) {
 	var frame *flatCallFrame
 	switch input.Type {
 	case vm.CREATE, vm.CREATE2:
@@ -271,11 +277,11 @@ func flatFromNested(input *callFrame, traceAddress []int, convertErrs bool, ctx 
 	output = append(output, *frame)
 	for i := range input.Calls {
 		childAddr := childTraceAddress(traceAddress, i)
-		flat, err := flatFromNested(&input.Calls[i], childAddr, convertErrs, ctx)
+		flat, err := flatFromNested(&input.Calls[i], childAddr, convertErrs, ctx, output)
 		if err != nil {
 			return nil, err
 		}
-		output = append(output, flat...)
+		output = flat
 	}
 
 	return output, nil

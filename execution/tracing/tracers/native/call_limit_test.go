@@ -36,18 +36,29 @@ import (
 	"github.com/erigontech/erigon/execution/vm"
 )
 
-// Call input or output whose hex passes the limit stops the tracer, and the tracer returns only the error. The
-// callTracer input side is checked exactly in TestCallTracerBoundsTraceSize.
+// Call input or output whose hex passes the limit stops the tracer, and the tracer returns only the error, also when
+// the request deadline stops it later. The callTracer input side is checked exactly in TestCallTracerBoundsTraceSize.
 func TestCallTracerStopsAtSizeLimit(t *testing.T) {
-	big := make([]byte, 1<<20)
-	for _, tc := range []struct{ name, driver string }{{"callTracer", "output"}, {"flatCallTracer", "input"}, {"flatCallTracer", "output"}} {
+	data := make([]byte, 1<<10)
+	// Two frames fit, their data does not.
+	size := maxTraceBytes - 2*len(data)
+	for _, tc := range []struct {
+		name, driver string
+		tracer       callTraceHooks
+	}{
+		{"callTracer", "output", newTestCallTracer(t, "{}", size)},
+		{"flatCallTracer", "input", newTestFlatCallTracer(t, "{}", size)},
+		{"flatCallTracer", "output", newTestFlatCallTracer(t, "{}", size)},
+	} {
 		t.Run(tc.name+"/"+tc.driver, func(t *testing.T) {
-			input, output := big, []byte(nil)
+			input, output := data, []byte(nil)
 			if tc.driver == "output" {
-				input, output = nil, big
+				input, output = nil, data
 			}
-			res, err := traceCalls(t, tc.name, "{}", nil, slices.Repeat([]tracedCall{{typ: vm.CALL, to: accounts.ZeroAddress, input: input, output: output}}, maxCallTraceBytes/(2*len(big))+1))
-			require.ErrorIs(t, err, errCallTraceLimit)
+			traceCalls(tc.tracer, nil, []tracedCall{{typ: vm.CALL, to: accounts.ZeroAddress, input: input, output: output}})
+			tc.tracer.Stop(errors.New("execution timeout"))
+			res, err := tc.tracer.GetResult()
+			require.EqualError(t, err, "trace exceeds the size limit")
 			require.Nil(t, res)
 		})
 	}
@@ -56,20 +67,28 @@ func TestCallTracerStopsAtSizeLimit(t *testing.T) {
 // The root output is kept too, so it counts toward the limit with every tracer config: a root output whose hex fills
 // the limit exactly is kept, one byte more is not.
 func TestCallTracerCountsRootOutput(t *testing.T) {
-	fits := (maxCallTraceBytes - frameOverhead) / 2
-	// The flat tracer counts through the call tracer it wraps. The kept result is not encoded: it would take more than
-	// 64 MiB of JSON.
+	output := make([]byte, 1<<10)
+	size := maxTraceBytes - frameOverhead - 2*len(output)
 	for _, cfg := range []string{"{}", `{"onlyTopCall":true}`} {
-		ct, err := newCallTracerObject(json.RawMessage(cfg))
-		require.NoError(t, err)
+		ct := newTestCallTracer(t, cfg, size)
 		ct.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
-		ct.OnExitV2(0, make([]byte, fits), mdgas.MdGasUsage{}, nil, false)
+		ct.OnExitV2(0, output, mdgas.MdGasUsage{}, nil, false)
 		require.Nil(t, ct.reason.Load(), cfg)
-		require.Equal(t, maxCallTraceBytes, ct.tracedBytes, cfg)
+		require.Equal(t, maxTraceBytes, ct.tracedBytes, cfg)
+		require.Len(t, ct.callstack[0].Output, len(output), cfg)
 	}
-	for _, tc := range []struct{ name, cfg string }{{"callTracer", "{}"}, {"callTracer", `{"onlyTopCall":true}`}, {"flatCallTracer", "{}"}} {
-		_, err := traceCalls(t, tc.name, tc.cfg, make([]byte, fits+1), nil)
-		require.ErrorIs(t, err, errCallTraceLimit, tc.name+tc.cfg)
+	// The flat tracer counts through the call tracer it wraps.
+	for _, tc := range []struct {
+		name   string
+		tracer callTraceHooks
+	}{
+		{"callTracer", newTestCallTracer(t, "{}", size)},
+		{"callTracer onlyTopCall", newTestCallTracer(t, `{"onlyTopCall":true}`, size)},
+		{"flatCallTracer", newTestFlatCallTracer(t, "{}", size)},
+	} {
+		traceCalls(tc.tracer, make([]byte, len(output)+1), nil)
+		_, err := tc.tracer.GetResult()
+		require.ErrorIs(t, err, errTraceLimit, tc.name)
 	}
 }
 
@@ -77,16 +96,21 @@ func TestCallTracerCountsRootOutput(t *testing.T) {
 // every byte. It drops the output of a call that failed otherwise, such as a CREATE whose code is too large, and that
 // counts nothing.
 func TestCallTracerCountsOnlyKeptOutput(t *testing.T) {
-	big := make([]byte, maxCallTraceBytes/8)
-	_, err := traceCalls(t, "callTracer", "{}", nil, []tracedCall{{typ: vm.CALL, output: big, err: vm.ErrExecutionReverted}})
-	require.ErrorIs(t, err, errCallTraceLimit)
+	output := make([]byte, 1<<10)
+	ct := newTestCallTracer(t, "{}", maxTraceBytes-2*frameOverhead-8*len(output))
+	ct.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	ct.OnEnterV2(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	ct.OnExitV2(1, output, mdgas.MdGasUsage{}, vm.ErrExecutionReverted, true)
+	require.Nil(t, ct.reason.Load())
+	require.Equal(t, maxTraceBytes, ct.tracedBytes, "a reverted output fills the limit exactly")
+	ct.OnExitV2(0, []byte{1}, mdgas.MdGasUsage{}, vm.ErrExecutionReverted, true)
+	require.ErrorIs(t, *ct.reason.Load(), errTraceLimit)
 
-	ct, err := newCallTracerObject(json.RawMessage("{}"))
-	require.NoError(t, err)
+	ct = newTestCallTracer(t, "{}", 0)
 	ct.OnEnterV2(0, byte(vm.CREATE), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
 	ct.OnEnterV2(1, byte(vm.CREATE), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
-	ct.OnExitV2(1, big, mdgas.MdGasUsage{}, vm.ErrMaxCodeSizeExceeded, false)
-	ct.OnExitV2(0, big, mdgas.MdGasUsage{}, vm.ErrMaxCodeSizeExceeded, false)
+	ct.OnExitV2(1, output, mdgas.MdGasUsage{}, vm.ErrMaxCodeSizeExceeded, false)
+	ct.OnExitV2(0, output, mdgas.MdGasUsage{}, vm.ErrMaxCodeSizeExceeded, false)
 	require.Nil(t, ct.reason.Load())
 	require.Equal(t, 2*frameOverhead, ct.tracedBytes, "the two frames only")
 	require.Nil(t, ct.callstack[0].Output, "root")
@@ -113,19 +137,28 @@ func TestCallTracerReturnsStopReasonWithoutRoot(t *testing.T) {
 // includePrecompiles the data is kept and counted, and other call types to precompiles are always kept.
 func TestFlatCallTracerOmittedPrecompileCalls(t *testing.T) {
 	identity := accounts.InternAddress(common.BytesToAddress([]byte{4}))
-	data := make([]byte, 1<<20)
+	data := make([]byte, 1<<10)
+	// The root and the call after the omitted one fill the limit exactly.
+	size := maxTraceBytes - 2*frameOverhead - 8
 	for _, typ := range []vm.OpCode{vm.CALL, vm.STATICCALL} {
-		calls := append(slices.Repeat([]tracedCall{{typ: typ, to: identity, input: data, output: data}}, maxCallTraceBytes/len(data)+2),
-			tracedCall{typ: vm.CALL, to: accounts.ZeroAddress, output: []byte{1}})
-		res, err := traceCalls(t, "flatCallTracer", "{}", nil, calls)
+		calls := []tracedCall{{typ: typ, to: identity, input: data, output: data}, {typ: vm.CALL, to: accounts.ZeroAddress}}
+		ft := newTestFlatCallTracer(t, "{}", size)
+		traceCalls(ft, nil, calls)
+		require.Equal(t, maxTraceBytes, ft.tracer.tracedBytes)
+		res, err := ft.GetResult()
 		require.NoError(t, err)
 		var frames []flatCallFrame
 		require.NoError(t, json.Unmarshal(res, &frames))
-		require.Len(t, frames, 2) // the root and the call after the omitted ones
-		_, err = traceCalls(t, "flatCallTracer", `{"includePrecompiles":true}`, nil, calls)
-		require.ErrorIs(t, err, errCallTraceLimit)
+		require.Len(t, frames, 2)
+
+		ft = newTestFlatCallTracer(t, `{"includePrecompiles":true}`, size)
+		traceCalls(ft, nil, calls)
+		_, err = ft.GetResult()
+		require.ErrorIs(t, err, errTraceLimit)
 	}
-	res, err := traceCalls(t, "flatCallTracer", "{}", nil, []tracedCall{{typ: vm.DELEGATECALL, to: identity}})
+	ft := newTestFlatCallTracer(t, "{}", 0)
+	traceCalls(ft, nil, []tracedCall{{typ: vm.DELEGATECALL, to: identity}})
+	res, err := ft.GetResult()
 	require.NoError(t, err)
 	var frames []flatCallFrame
 	require.NoError(t, json.Unmarshal(res, &frames))
@@ -134,12 +167,53 @@ func TestFlatCallTracerOmittedPrecompileCalls(t *testing.T) {
 	// Under a state override a precompile address can run code; its calls are omitted with it.
 	omitted := tracedCall{typ: vm.CALL, to: identity, calls: []tracedCall{{typ: vm.CALL, to: accounts.ZeroAddress}}}
 	parent := tracedCall{typ: vm.CALL, to: accounts.ZeroAddress, calls: []tracedCall{omitted, {typ: vm.CALL, to: accounts.ZeroAddress}}}
-	res, err = traceCalls(t, "flatCallTracer", "{}", nil, []tracedCall{parent})
+	ft = newTestFlatCallTracer(t, "{}", 0)
+	traceCalls(ft, nil, []tracedCall{parent})
+	res, err = ft.GetResult()
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(res, &frames))
 	require.Len(t, frames, 3)
 	require.Equal(t, 1, frames[0].Subtraces)
 	require.Equal(t, 1, frames[1].Subtraces)
+}
+
+// A flat frame keeps its trace address, an index for each level of its depth, so the flat tracer counts 8 bytes a level
+// besides the frame, and its result stays within what it counts at any depth.
+func TestFlatCallTracerCountsTraceAddress(t *testing.T) {
+	const depth, leaves = 200, 2000
+	calls := slices.Repeat([]tracedCall{{typ: vm.CALL, to: accounts.ZeroAddress}}, leaves)
+	want := frameOverhead + leaves*(frameOverhead+8*depth)
+	for d := depth - 1; d >= 1; d-- {
+		calls = []tracedCall{{typ: vm.CALL, to: accounts.ZeroAddress, calls: calls}}
+		want += frameOverhead + 8*d
+	}
+	ft := newTestFlatCallTracer(t, "{}", 0)
+	traceCalls(ft, nil, calls)
+	require.Equal(t, want, ft.tracer.tracedBytes)
+	res, err := ft.GetResult()
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(res), ft.tracer.tracedBytes)
+}
+
+// With withLog every kept log counts too: logOverhead, two bytes for every data byte and a quoted hash and a comma, 69
+// bytes, for every topic. A log that does not fit is not kept and stops the tracer.
+func TestCallTracerCountsLogs(t *testing.T) {
+	ct := newTestCallTracer(t, `{"withLog":true}`, 0)
+	ct.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	ct.OnLog(&types.Log{})
+	ct.OnLog(&types.Log{Topics: make([]common.Hash, 4), Data: make([]byte, 1<<10)})
+	require.Equal(t, frameOverhead+2*logOverhead+4*69+2*(1<<10), ct.tracedBytes)
+	ct.OnExitV2(0, nil, mdgas.MdGasUsage{}, nil, false)
+	ct.OnTxEndV2(&types.Receipt{}, mdgas.TxnGasUsage{}, nil)
+	res, err := ct.GetResult()
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(res), ct.tracedBytes)
+
+	ct = newTestCallTracer(t, `{"withLog":true}`, maxTraceBytes-frameOverhead-logOverhead+1)
+	ct.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	ct.OnLog(&types.Log{})
+	require.Empty(t, ct.callstack[0].Logs)
+	require.ErrorIs(t, *ct.reason.Load(), errTraceLimit)
 }
 
 // tracedCall is one call in a traced transaction, with the calls it makes.
@@ -151,78 +225,99 @@ type tracedCall struct {
 	calls         []tracedCall
 }
 
-// traceCalls traces a transaction whose root makes calls and returns rootOutput.
-func traceCalls(t *testing.T, name, cfg string, rootOutput []byte, calls []tracedCall) (json.RawMessage, error) {
-	tracer, err := tracers.New(name, &tracers.Context{}, json.RawMessage(cfg))
+// callTraceHooks is a callTracer or a flatCallTracer, as traceCalls drives it.
+type callTraceHooks interface {
+	OnTxStart(env *tracing.VMContext, tx types.Transaction, from accounts.Address)
+	OnEnterV2(depth int, typ byte, from accounts.Address, to accounts.Address, precompile bool, input []byte, gas mdgas.MdGas, value uint256.Int, code []byte)
+	OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool)
+	OnTxEndV2(receipt *types.Receipt, txnGasUsage mdgas.TxnGasUsage, err error)
+	GetResult() (json.RawMessage, error)
+	Stop(err error)
+}
+
+// newTestCallTracer returns a callTracer with cfg whose trace size starts at size, so a test reaches the limit with
+// small data.
+func newTestCallTracer(t *testing.T, cfg string, size int) *callTracer {
+	ct, err := newCallTracerObject(json.RawMessage(cfg))
 	require.NoError(t, err)
+	ct.tracedBytes = size
+	return ct
+}
+
+// newTestFlatCallTracer returns a flatCallTracer with cfg, built as newFlatCallTracer builds it, whose trace size
+// starts at size.
+func newTestFlatCallTracer(t *testing.T, cfg string, size int) *flatCallTracer {
+	ft := &flatCallTracer{tracer: newTestCallTracer(t, "{}", size), ctx: &tracers.Context{}}
+	require.NoError(t, json.Unmarshal([]byte(cfg), &ft.config))
+	return ft
+}
+
+// traceCalls traces a transaction whose root makes calls and returns rootOutput.
+func traceCalls(tracer callTraceHooks, rootOutput []byte, calls []tracedCall) {
 	tracer.OnTxStart(&tracing.VMContext{Rules: &chain.Rules{}},
 		types.NewTransaction(0, accounts.ZeroAddress.Value(), nil, 100_000, nil, nil), accounts.ZeroAddress)
 	var emit func(depth int, calls []tracedCall)
 	emit = func(depth int, calls []tracedCall) {
 		for _, c := range calls {
-			tracer.EmitEnter(depth, byte(c.typ), accounts.ZeroAddress, c.to, false, c.input, mdgas.MdGas{}, uint256.Int{}, nil)
+			tracer.OnEnterV2(depth, byte(c.typ), accounts.ZeroAddress, c.to, false, c.input, mdgas.MdGas{}, uint256.Int{}, nil)
 			emit(depth+1, c.calls)
-			tracer.EmitExit(depth, c.output, mdgas.MdGasUsage{}, c.err, false)
+			tracer.OnExitV2(depth, c.output, mdgas.MdGasUsage{}, c.err, false)
 		}
 	}
-	tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	tracer.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
 	emit(1, calls)
-	tracer.EmitExit(0, rootOutput, mdgas.MdGasUsage{}, nil, false)
-	tracer.EmitTxEnd(&types.Receipt{}, mdgas.TxnGasUsage{}, nil)
-	return tracer.GetResult()
+	tracer.OnExitV2(0, rootOutput, mdgas.MdGasUsage{}, nil, false)
+	tracer.OnTxEndV2(&types.Receipt{}, mdgas.TxnGasUsage{}, nil)
 }
 
 // The budget is checked before a frame is kept, so the trace never passes the limit: a call whose input fills it
 // exactly is kept, and the next call keeps no frame although it has no data.
 func TestCallTracerBoundsTraceSize(t *testing.T) {
-	ct, err := newCallTracerObject(json.RawMessage("{}"))
-	require.NoError(t, err)
+	input := make([]byte, 1<<10)
+	ct := newTestCallTracer(t, "{}", maxTraceBytes-2*frameOverhead-2*len(input))
 	ct.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
-	ct.OnEnterV2(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, make([]byte, maxCallTraceBytes/2-frameOverhead), mdgas.MdGas{}, uint256.Int{}, nil)
+	ct.OnEnterV2(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, input, mdgas.MdGas{}, uint256.Int{}, nil)
 	ct.OnExitV2(1, nil, mdgas.MdGasUsage{}, nil, false)
 	require.Nil(t, ct.reason.Load(), "the limit is not passed yet")
-	require.Equal(t, maxCallTraceBytes, ct.tracedBytes, "two frames and the hex of the input fill the limit exactly")
+	require.Equal(t, maxTraceBytes, ct.tracedBytes, "two frames and the hex of the input fill the limit exactly")
 	ct.OnEnterV2(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
 	require.Len(t, ct.callstack, 1, "the call that passes the limit keeps no frame")
 	ct.OnExitV2(1, nil, mdgas.MdGasUsage{}, nil, false)
 	require.NotNil(t, ct.reason.Load())
-	require.Equal(t, maxCallTraceBytes, ct.tracedBytes)
+	require.Equal(t, maxTraceBytes, ct.tracedBytes)
 	require.Len(t, ct.callstack[0].Calls, 1)
 }
 
 // A top-level input over the limit stops the tracer before a frame is kept, and the flat tracer, which reads the call
 // stack after each enter, does not read the empty stack.
 func TestFlatCallTracerSurvivesRootOverLimit(t *testing.T) {
-	tracer, err := tracers.New("flatCallTracer", &tracers.Context{}, json.RawMessage("{}"))
-	require.NoError(t, err)
-	tracer.OnTxStart(&tracing.VMContext{Rules: &chain.Rules{}},
+	input := make([]byte, 1<<10)
+	ft := newTestFlatCallTracer(t, "{}", maxTraceBytes-frameOverhead-2*len(input)+1)
+	ft.OnTxStart(&tracing.VMContext{Rules: &chain.Rules{}},
 		types.NewTransaction(0, accounts.ZeroAddress.Value(), nil, 100_000, nil, nil), accounts.ZeroAddress)
-	tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, make([]byte, maxCallTraceBytes+1), mdgas.MdGas{}, uint256.Int{}, nil)
-	tracer.EmitEnter(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
-	tracer.EmitExit(1, nil, mdgas.MdGasUsage{}, nil, false)
-	tracer.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
-	tracer.EmitTxEnd(&types.Receipt{}, mdgas.TxnGasUsage{}, nil)
-	res, err := tracer.GetResult()
-	require.ErrorIs(t, err, errCallTraceLimit)
+	ft.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, input, mdgas.MdGas{}, uint256.Int{}, nil)
+	ft.OnEnterV2(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	ft.OnExitV2(1, nil, mdgas.MdGasUsage{}, nil, false)
+	ft.OnExitV2(0, nil, mdgas.MdGasUsage{}, nil, false)
+	ft.OnTxEndV2(&types.Receipt{}, mdgas.TxnGasUsage{}, nil)
+	res, err := ft.GetResult()
+	require.ErrorIs(t, err, errTraceLimit)
 	require.Nil(t, res)
 }
 
 // Frames still open when the tracer stops keep no output, the root included.
 func TestCallTracerStoppedFramesKeepNoOutput(t *testing.T) {
-	ct, err := newCallTracerObject(json.RawMessage("{}"))
-	require.NoError(t, err)
 	const depth = 8
-	for d := range depth {
+	ct := newTestCallTracer(t, "{}", maxTraceBytes-depth*frameOverhead)
+	for d := range depth + 1 {
 		ct.OnEnterV2(d, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
 	}
-	ct.OnEnterV2(depth, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, make([]byte, maxCallTraceBytes+1), mdgas.MdGas{}, uint256.Int{}, nil)
 	require.NotNil(t, ct.reason.Load())
-	kept := ct.tracedBytes
-	output := make([]byte, 1<<20)
+	output := make([]byte, 1<<10)
 	for d := depth; d >= 0; d-- {
 		ct.OnExitV2(d, output, mdgas.MdGasUsage{}, nil, false)
 	}
-	require.Equal(t, kept, ct.tracedBytes)
+	require.Equal(t, maxTraceBytes, ct.tracedBytes)
 	require.Nil(t, ct.callstack[0].Output)
 }
 
@@ -231,16 +326,14 @@ func TestCallTracerStoppedFramesKeepNoOutput(t *testing.T) {
 func TestCallTracerCountsKeptFrames(t *testing.T) {
 	data := make([]byte, 1<<10)
 	for _, cfg := range []string{`{"onlyTopCall":true}`, `{"includePrecompiles":false}`} {
-		ct, err := newCallTracerObject(json.RawMessage(cfg))
-		require.NoError(t, err)
+		ct := newTestCallTracer(t, cfg, 0)
 		ct.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
 		ct.OnEnterV2(1, byte(vm.STATICCALL), accounts.ZeroAddress, accounts.ZeroAddress, true, data, mdgas.MdGas{}, uint256.Int{}, nil)
 		ct.OnExitV2(1, data, mdgas.MdGasUsage{}, nil, false)
 		require.Equal(t, frameOverhead, ct.tracedBytes, cfg)
 	}
 
-	ct, err := newCallTracerObject(json.RawMessage("{}"))
-	require.NoError(t, err)
+	ct := newTestCallTracer(t, "{}", 0)
 	ct.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
 	for range 1000 {
 		ct.OnEnterV2(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)

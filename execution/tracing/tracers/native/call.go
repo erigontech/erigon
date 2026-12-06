@@ -25,11 +25,11 @@ import (
 	"errors"
 	"sync/atomic"
 
-	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/abi"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -107,19 +107,18 @@ func (f *callFrame) failed() bool {
 }
 
 func (f *callFrame) processOutput(output []byte, err error) {
-	output = bytes.Clone(keptOutput(output, err))
 	if err == nil {
-		f.Output = output
+		f.Output = bytes.Clone(output)
 		return
 	}
 	f.Error = err.Error()
 	if f.Type == vm.CREATE || f.Type == vm.CREATE2 {
 		f.To = nil
 	}
-	if len(output) == 0 {
+	if !errors.Is(err, vm.ErrExecutionReverted) || len(output) == 0 {
 		return
 	}
-	f.Output = output
+	f.Output = bytes.Clone(output)
 	if len(output) < 4 {
 		return
 	}
@@ -128,33 +127,28 @@ func (f *callFrame) processOutput(output []byte, err error) {
 	}
 }
 
-// keptOutput is the part of a call's output its frame keeps: all of it on success or revert, nothing otherwise.
-func keptOutput(output []byte, err error) []byte {
-	if err != nil && !errors.Is(err, vm.ErrExecutionReverted) {
-		return nil
-	}
-	return output
-}
-
-// outputSize is what a call's output adds to the size of the trace: two bytes of hex for every byte kept, and for a
-// revert six more for the reason decoded from it, which the result holds escaped.
+// outputSize is what a call's output adds to the size of the trace: two bytes of hex for every byte on success, eight
+// on a revert, whose frame also keeps the reason decoded from it, which the result holds escaped, and nothing on any
+// other failure, whose frame keeps no output.
 func outputSize(output []byte, err error) int {
-	if err == nil {
+	switch {
+	case err == nil:
 		return 2 * len(output)
+	case errors.Is(err, vm.ErrExecutionReverted):
+		return 8 * len(output)
 	}
-	return 8 * len(keptOutput(output, err))
+	return 0
 }
 
-// maxCallTraceBytes bounds the size of the trace of one transaction, counted as its result encodes it: frameOverhead
-// for every call frame, two bytes for every input byte and outputSize for its output. Every call frame clones both, and
-// many cheap calls can pass the same large memory area, or none at all.
-const maxCallTraceBytes = int(64 * datasize.MB)
-
-// frameOverhead is the size of a call frame without its data: about 300 bytes in memory and 180 in the callTracer
-// result. flatCallTracer writes 340 to 500 bytes for a frame, so its result at the limit can reach about 100 MB.
+// frameOverhead is what a call frame adds to the size of the trace besides its input, two bytes for every byte, and its
+// output: about 300 bytes in memory and 180 in the callTracer result. flatCallTracer writes 340 to 500 bytes for a frame
+// besides its trace address, which it counts as well, so its result at the limit can reach about 100 MB. Every frame
+// clones its data, and many cheap calls can pass the same large memory area, or none at all.
 const frameOverhead = 320
 
-var errCallTraceLimit = errors.New("callTracer: trace exceeds the size limit")
+// logOverhead is what a log adds to the size of the trace besides its data, two bytes for every byte, and its topics:
+// about 90 bytes in memory and 110 to 120 in the result.
+const logOverhead = 128
 
 type callTracer struct {
 	callstack   []callFrame
@@ -164,7 +158,7 @@ type callTracer struct {
 	frameTx     *types.FrameTransaction
 	topDepth    int
 	depth       int
-	tracedBytes int                   // Size of the trace so far, as maxCallTraceBytes counts it
+	tracedBytes int                   // Size of the trace so far, as maxTraceBytes counts it
 	interrupt   atomic.Bool           // Atomic flag to signal execution interruption
 	reason      atomic.Pointer[error] // Reason for the interruption, populated by Stop
 	precompiles []bool                // keep track of whether scopes are for pre-compiles or not
@@ -287,15 +281,10 @@ func (t *callTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage
 	t.callstack[size-1].Calls = append(t.callstack[size-1].Calls, call)
 }
 
-// reserve adds n bytes the trace is about to grow by to the running total. When they would pass the limit it stops the
-// tracer instead and returns false, so the trace never grows past maxCallTraceBytes.
+// reserve adds n bytes the trace is about to grow by to its size, or stops the tracer and returns false when they do
+// not fit, so the trace never grows past maxTraceBytes.
 func (t *callTracer) reserve(n int) bool {
-	if t.tracedBytes+n > maxCallTraceBytes {
-		t.Stop(errCallTraceLimit)
-		return false
-	}
-	t.tracedBytes += n
-	return true
+	return reserveTraceBytes(&t.tracedBytes, n, t.Stop)
 }
 
 func (t *callTracer) captureEnd(output []byte, err error) {
@@ -368,7 +357,7 @@ func (t *callTracer) OnLog(log *types.Log) {
 		return
 	}
 	// Skip if tracing was interrupted
-	if t.interrupt.Load() {
+	if t.interrupt.Load() || !t.reserve(logOverhead+2*len(log.Data)+len(log.Topics)*(hexutil.QuotedLen(length.Hash)+1)) {
 		return
 	}
 	frame := &t.callstack[len(t.callstack)-1]
@@ -425,9 +414,10 @@ func (t *callTracer) root() (*callFrame, error) {
 	return &t.callstack[0], nil
 }
 
-// Stop terminates execution of the tracer at the first opportune moment.
+// Stop terminates execution of the tracer at the first opportune moment. The EVM runs on after the tracer stops
+// itself, so a later stop, such as the request deadline, keeps the first reason.
 func (t *callTracer) Stop(err error) {
-	t.reason.Store(&err)
+	t.reason.CompareAndSwap(nil, &err)
 	t.interrupt.Store(true)
 }
 
