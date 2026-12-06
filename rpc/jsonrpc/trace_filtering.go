@@ -769,14 +769,14 @@ func (api *TraceAPIImpl) callBlock(
 	startState := state.AcquireExec(cachedReader, nil, block.NumberU64(), -1)
 	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader, block.HeaderNoCopy(), cfg, startState, logger, nil)
 	if err != nil {
-		state.ReleaseExec(startState)
+		state.ReleasePooled(startState)
 		return nil, nil, err
 	}
 	if err := ethapi.FinalizeCallTxTo(startState, rules, cachedWriter); err != nil {
-		state.ReleaseExec(startState)
+		state.ReleasePooled(startState)
 		return nil, nil, err
 	}
-	state.ReleaseExec(startState)
+	state.ReleasePooled(startState)
 
 	msgs := make([]*types.Message, len(txs))
 	for i, txn := range txs {
@@ -850,7 +850,7 @@ func (api *TraceAPIImpl) callBlock(
 	}
 	// Withdrawals and the block-end system calls see every tx.
 	endState := state.AcquireExec(cachedReader, bs, block.NumberU64(), len(txs))
-	defer state.ReleaseExec(endState)
+	defer state.ReleasePooled(endState)
 
 	// Collect balance diffs for beacon chain withdrawals; prev is read only when stateDiff is requested.
 	wdiffs := make([]withdrawalBalanceDiff, 0, len(block.Withdrawals()))
@@ -1088,7 +1088,7 @@ func (api *TraceAPIImpl) callTransaction(
 		traceTypes: traceTypes,
 	}
 
-	return api.doCall(ctx, dbtx, stateReader, stateCache, cachedWriter, ts, txn, callParam,
+	return api.doCall(ctx, dbtx, stateReader, stateCache, cachedWriter, txn, callParam,
 		header, true /* requireCanonical */, txIndex, traceConfig)
 }
 

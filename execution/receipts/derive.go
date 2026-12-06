@@ -93,7 +93,7 @@ func DeriveForRange(
 		if err == nil {
 			err = EndTx(cur, evm.ChainRules(), nil)
 		}
-		state.ReleaseExec(cur)
+		state.ReleasePooled(cur)
 		if err != nil {
 			return nil, fmt.Errorf("receipts.DeriveForRange: replay tx %d (warmup): %w", i, err)
 		}
@@ -107,24 +107,26 @@ func DeriveForRange(
 			return nil, ctx.Err()
 		default:
 		}
-		cur := state.AcquireExec(reader, bs, blockNum, i)
-		evm := protocol.CreateEVM(cfg, hashFn, engine, accounts.NilAddress, cur, header, vmCfg)
-
-		receipt, err := applyCancellable(ctx, evm, func() (*types.Receipt, error) {
-			return protocol.ApplyTransactionWithEVM(cfg, engine, gp, cur, header, txns[i], gasUsed, vmCfg, evm)
-		})
+		receipt, err := func() (*types.Receipt, error) {
+			cur := state.AcquireExec(reader, bs, blockNum, i)
+			defer state.ReleasePooled(cur)
+			evm := protocol.CreateEVM(cfg, hashFn, engine, accounts.NilAddress, cur, header, vmCfg)
+			receipt, err := applyCancellable(ctx, evm, func() (*types.Receipt, error) {
+				return protocol.ApplyTransactionWithEVM(cfg, engine, gp, cur, header, txns[i], gasUsed, vmCfg, evm)
+			})
+			if err != nil {
+				return nil, fmt.Errorf("receipts.DeriveForRange: replay tx %d: %w", i, err)
+			}
+			if evm.Cancelled() {
+				return nil, fmt.Errorf("receipts.DeriveForRange: execution aborted (context cancelled)")
+			}
+			if err := EndTx(cur, evm.ChainRules(), nil); err != nil {
+				return nil, fmt.Errorf("receipts.DeriveForRange: replay tx %d: %w", i, err)
+			}
+			return receipt, nil
+		}()
 		if err != nil {
-			state.ReleaseExec(cur)
-			return nil, fmt.Errorf("receipts.DeriveForRange: replay tx %d: %w", i, err)
-		}
-		if evm.Cancelled() {
-			state.ReleaseExec(cur)
-			return nil, fmt.Errorf("receipts.DeriveForRange: execution aborted (context cancelled)")
-		}
-		err = EndTx(cur, evm.ChainRules(), nil)
-		state.ReleaseExec(cur)
-		if err != nil {
-			return nil, fmt.Errorf("receipts.DeriveForRange: replay tx %d: %w", i, err)
+			return nil, err
 		}
 		receipts = append(receipts, receipt)
 	}
@@ -146,7 +148,7 @@ func EndTx(ts *state.TransactionState, rules *chain.Rules, stateWriter state.Sta
 			return err
 		}
 	}
-	ts.ResetIO()
+	ts.ResetCallIO()
 	return nil
 }
 

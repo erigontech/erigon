@@ -475,7 +475,7 @@ func TestExecuteReportsFailedWriteSetAsOperational(t *testing.T) {
 
 			txn := &types.LegacyTx{CommonTx: types.CommonTx{To: &to, GasLimit: 21000}, GasPrice: *uint256.NewInt(1)}
 			txn.SetSender(sender)
-			task := &TxTask{BlockContext: &BlockContext{Header: header, Config: config, Txs: types.Transactions{txn}, EvmBlockContext: blockContext, DeferFinalization: true}, TxNum: 1, TxIndex: txIndex}
+			task := &TxTask{BlockContext: &BlockContext{Header: header, Config: config, Txs: types.Transactions{txn}, EvmBlockContext: blockContext, BlockState: state.NewBlockState(nil)}, TxNum: 1, TxIndex: txIndex}
 			result := task.Execute(evm, engine, nil, ts, config, nil, datadir.Dirs{})
 
 			require.ErrorIs(t, result.Err, want)
@@ -678,9 +678,13 @@ func TestHistoricalSystemCallUsesLocalReader(t *testing.T) {
 func TestTasksOfOneBlockReadRulesConcurrently(t *testing.T) {
 	bc := &BlockContext{Header: &types.Header{}, Config: chain.TestChainBerlinConfig}
 	tasks := []*TxTask{bc.NewTask(1, 0), bc.NewTask(2, 1)}
+	rules := make([]*chain.Rules, len(tasks))
 	var wg sync.WaitGroup
-	for _, task := range tasks {
-		wg.Go(func() { require.True(t, task.Rules().IsBerlin) })
+	for i, task := range tasks {
+		wg.Go(func() { rules[i] = task.Rules() })
 	}
 	wg.Wait()
+	for _, r := range rules {
+		require.True(t, r.IsBerlin)
+	}
 }

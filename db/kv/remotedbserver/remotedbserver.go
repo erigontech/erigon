@@ -70,7 +70,8 @@ const MaxTxTTL = 60 * time.Second
 // 7.3.1 - Include pinned history-file generations in transaction replies
 // 7.3.2 - Add IndexJoin
 // 7.4.0 - Include block slots and completeness in state-change notifications
-var KvServiceAPIVersion = &typesproto.VersionReply{Major: 7, Minor: 4, Patch: 0}
+// 7.5.0 - kv.TxLookup is keyed by ^(blockNum/1000) + txnHash
+var KvServiceAPIVersion = &typesproto.VersionReply{Major: 7, Minor: 5, Patch: 0}
 
 type KvServer struct {
 	remoteproto.UnimplementedKVServer // must be embedded to have forward compatible implementations.
