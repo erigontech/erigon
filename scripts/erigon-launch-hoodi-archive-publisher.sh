@@ -24,6 +24,13 @@
 
 set -u
 
+# debug_setHead on a deep unwind runs for tens of minutes and the server
+# write deadline covers the whole handler, so the 30m default expired
+# mid-unwind and the reply never reached the caller. Keep this above the
+# harness's own allowance, max(SETHEAD_CALL_TIMEOUT_SEC, depth/15) in
+# scripts/unwind-soak.sh.
+HTTP_WRITE_TIMEOUT="${HTTP_WRITE_TIMEOUT:-4h}"
+
 DATADIR="${DATADIR:-/erigon/tmp/erigon-hoodi-archive-publisher}"
 LOG="${LOG:-/tmp/erigon-hoodi-archive-publisher.log}"
 BIN="${BIN:-./build/bin/erigon}"
@@ -61,6 +68,7 @@ exec "$BIN" \
   "${PIN_ARGS[@]}" \
   --nat="extip:$PUB_ADVERTISE_IP" \
   --http.api=eth,erigon,engine,debug,net,web3,trace,txpool,admin \
+  --http.timeouts.write="$HTTP_WRITE_TIMEOUT" \
   --http.port=19945 --authrpc.port=19951 --private.api.addr=127.0.0.1:11990 \
   --torrent.port=43769 --port=31903 \
   --caplin.discovery.port=5150 --caplin.discovery.tcpport=5151 \
