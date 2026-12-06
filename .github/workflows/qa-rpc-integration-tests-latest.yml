@@ -199,13 +199,6 @@ jobs:
              exit 1
           fi
 
-      - name: Upload pre-test logs on failure
-        if: failure() && steps.pre_test_step.outcome == 'failure'
-        uses: actions/upload-artifact@v7
-        with:
-          name: pre-test-logs
-          path: ${{ env.ERIGON_TESTBED_DATA_DIR }}/logs/
-
       - name: Wait for the reference system to be reserved
         env:
           GH_TOKEN: ${{ github.token }}
@@ -218,13 +211,32 @@ jobs:
                 echo "Reference system reserved"
                 exit 0 ;;
               completed)
-                echo "::error::Job '$RESERVE_JOB' completed before the tests, the reference system is not reserved"
+                echo "::error::Job '$RESERVE_JOB' completed before the tests, the reference system is not reserved. To retry, use 'Re-run failed jobs' or 'Re-run all jobs': re-running this job alone does not re-run the reservation"
                 exit 1 ;;
             esac
             sleep 30
           done
           echo "::error::Reference system not reserved in time, another job is running on it"
           exit 1
+
+      - name: Check that the testbed Erigon is running
+        id: erigon_check_step
+        run: |
+          ERIGON_PID=$(cat ./erigon.pid 2>/dev/null || true)
+          if [ -n "$ERIGON_PID" ] && kill -0 "$ERIGON_PID" 2>/dev/null; then
+            echo "Testbed Erigon is running, PID: $ERIGON_PID"
+            exit 0
+          fi
+          echo "::error::Testbed Erigon (PID '$ERIGON_PID') terminated after reaching the tip, see erigon-console.log in the pre-test logs"
+          tail -n 100 "$ERIGON_TESTBED_DATA_DIR/logs/erigon-console.log" 2>/dev/null || true
+          exit 1
+
+      - name: Upload pre-test logs on failure
+        if: failure() && (steps.pre_test_step.outcome == 'failure' || steps.erigon_check_step.outcome == 'failure')
+        uses: actions/upload-artifact@v7
+        with:
+          name: pre-test-logs
+          path: ${{ env.ERIGON_TESTBED_DATA_DIR }}/logs/
 
       - name: Run RPC Integration Tests
         id: test_step
