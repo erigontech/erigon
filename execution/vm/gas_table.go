@@ -594,7 +594,9 @@ func statefulGasCall(evm *EVM, callContext *CallContext, gas mdgas.MdGasCost, av
 	callContext.newAccountCharged = false
 	if rules.IsEIP161Enabled() {
 		// The target is a BAL access even when no value moves and its emptiness is not read.
-		evm.TransactionState().MarkAddressAccess(address, false)
+		if callContext.callee.addr != address {
+			evm.TransactionState().MarkAddressAccess(address, false)
+		}
 		empty := false
 		if transfersValue {
 			var err error
