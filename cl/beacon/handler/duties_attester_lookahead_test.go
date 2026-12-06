@@ -17,9 +17,11 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -32,23 +34,32 @@ import (
 
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/aggregation"
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/fork"
+	clgossip "github.com/erigontech/erigon/cl/gossip"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
+	gossip_mock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
+	"github.com/erigontech/erigon/cl/phase1/network/services"
+	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
 type attesterDutiesFixture struct {
@@ -93,6 +104,11 @@ func (g *gatedSyncedData) ViewHeadStateWithIdentity(fn synced_data.ViewHeadState
 // fork-choice store that share one fork schedule, so head and target committees are computed from
 // the same config.
 func newAttesterDutiesFixture(t *testing.T, version clparams.StateVersion) *attesterDutiesFixture {
+	return newAttesterDutiesFixtureWithHead(t, version, nil)
+}
+
+// newAttesterDutiesFixtureWithHead publishes the fixture head state after mutate adjusted it.
+func newAttesterDutiesFixtureWithHead(t *testing.T, version clparams.StateVersion, mutate func(*state.CachingBeaconState)) *attesterDutiesFixture {
 	t.Helper()
 	_, _, _, _, postState, handler, _, syncedValue, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
 	cfg := clparams.MainnetBeaconConfig
@@ -117,6 +133,9 @@ func newAttesterDutiesFixture(t *testing.T, version clparams.StateVersion) *atte
 	require.NoError(t, err)
 	head := state.New(&cfg)
 	require.NoError(t, head.DecodeSSZ(encoded, int(clparams.ElectraVersion)))
+	if mutate != nil {
+		mutate(head)
+	}
 	headRoot, err := head.BlockRoot()
 	require.NoError(t, err)
 
@@ -619,4 +638,147 @@ func TestGetAttesterDutiesResolvesTargetCommitteesOnce(t *testing.T) {
 		require.Len(t, response.Data, 1)
 		require.Zero(t, response.Data[0].ValidatorIndex)
 	})
+}
+
+func attesterKey(t *testing.T, validatorIndex uint64) *bls.PrivateKey {
+	t.Helper()
+	keyBytes := new(big.Int).SetUint64(validatorIndex + 1).FillBytes(make([]byte, 32))
+	key, err := bls.NewPrivateKeyFromBytes(keyBytes)
+	require.NoError(t, err)
+	return key
+}
+
+// pendingActivationHead signs every validator with a known key and queues validators the epoch processing
+// leading to the target epoch can activate, so the target epoch's committee count differs from the head's.
+func pendingActivationHead(t *testing.T, head *state.CachingBeaconState) {
+	cfg := head.BeaconConfig()
+	cfg.MaxSeedLookahead = 1
+	for index := range head.ValidatorLength() {
+		validator := head.ValidatorSet().Get(index).Clone()
+		validator.SetPublicKey([48]byte(bls.CompressPublicKey(attesterKey(t, uint64(index)).PublicKey())))
+		head.SetValidatorAtIndex(index, validator)
+	}
+	for range 12 {
+		key := attesterKey(t, uint64(head.ValidatorLength()))
+		validator := solid.NewValidatorFromParameters(
+			[48]byte(bls.CompressPublicKey(key.PublicKey())),
+			common.Hash{}, cfg.MaxEffectiveBalance, false, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch, cfg.FarFutureEpoch,
+		)
+		require.NoError(t, head.AddValidator(validator, cfg.MaxEffectiveBalance))
+	}
+}
+
+// The duties endpoint and the pool endpoint both derive the committee count of the target epoch, so an
+// attestation the pool publishes joins the subnet the duties report for its slot.
+func TestAttesterDutiesAndPoolGossipUseTargetCommittee(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		electra bool
+	}{{"v1", false}, {"v2", true}} {
+		electra := tc.electra
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAttesterDutiesFixtureWithHead(t, clparams.ElectraVersion, func(head *state.CachingBeaconState) {
+				pendingActivationHead(t, head)
+				if !electra {
+					head.BeaconConfig().ElectraForkEpoch = head.BeaconConfig().FarFutureEpoch
+					head.BeaconConfig().InitializeForkSchedule()
+				}
+			})
+			cfg := f.h.beaconChainCfg
+			headEpoch := state.Epoch(f.head)
+			targetEpoch := headEpoch + 3
+			targetSlot := targetEpoch * cfg.SlotsPerEpoch
+			expectedState, err := f.head.Copy()
+			require.NoError(t, err)
+			require.NoError(t, transition.DefaultMachine.ProcessSlots(expectedState, targetSlot))
+			targetCount := expectedState.CommitteeCount(targetEpoch)
+			headCount := f.head.CommitteeCount(targetEpoch)
+			require.NotEqual(t, headCount, targetCount)
+
+			attestationSlot := targetSlot + 1
+			committee, err := expectedState.GetBeaconCommitee(attestationSlot, 0)
+			require.NoError(t, err)
+			require.NotEmpty(t, committee)
+			validatorIndex := uint64(committee[0])
+
+			genesisTime, genesisRoot := testGenesisClock()
+			f.h.ethClock = eth_clock.NewEthereumClockWithNow(genesisTime, genesisRoot, cfg, func() time.Time {
+				return time.Unix(int64(genesisTime+attestationSlot*cfg.SecondsPerSlot), 0)
+			})
+			f.store.MarkStallObserved(f.h.ethClock.GetCurrentSlot(), f.store.HighestSeen())
+
+			path := "/eth/v1/validator/duties/attester/" + strconv.FormatUint(targetEpoch, 10)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["`+strconv.FormatUint(validatorIndex, 10)+`"]`))
+			req.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			f.h.mux.ServeHTTP(recorder, req)
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			var duties struct {
+				Data []attesterDutyResponse `json:"data"`
+			}
+			require.NoError(t, json.NewDecoder(recorder.Body).Decode(&duties))
+			require.Len(t, duties.Data, 1, recorder.Body.String())
+			duty := duties.Data[0]
+			require.Equal(t, targetCount, duty.CommitteesAtSlot)
+
+			data := &solid.AttestationData{
+				Slot:            duty.Slot,
+				BeaconBlockRoot: f.headRoot,
+				Source:          f.store.FinalizedCheckpoint(),
+				Target:          solid.Checkpoint{Epoch: targetEpoch, Root: f.headRoot},
+			}
+			domain, err := fork.ComputeDomainAtEpoch(cfg, cfg.DomainBeaconAttester, targetEpoch, f.head.GenesisValidatorsRoot())
+			require.NoError(t, err)
+			signingRoot, err := fork.ComputeSigningRoot(data, domain)
+			require.NoError(t, err)
+			signature := attesterKey(t, validatorIndex).Sign(signingRoot[:]).Bytes()
+			var (
+				requestBody []byte
+				requestPath = "/eth/v2/beacon/pool/attestations"
+			)
+			if electra {
+				attestation := &solid.SingleAttestation{CommitteeIndex: duty.CommitteeIndex, AttesterIndex: validatorIndex, Data: data}
+				copy(attestation.Signature[:], signature)
+				requestBody, err = json.Marshal([]*solid.SingleAttestation{attestation})
+			} else {
+				data.CommitteeIndex = duty.CommitteeIndex
+				attestation := &solid.Attestation{
+					AggregationBits: solid.BitlistFromBytes(committeeBitlist(int(duty.CommitteeLength), int(duty.ValidatorCommitteeIndex)), int(cfg.MaxValidatorsPerCommittee)),
+					Data:            data,
+				}
+				copy(attestation.Signature[:], signature)
+				requestBody, err = json.Marshal([]*solid.Attestation{attestation})
+				requestPath = "/eth/v1/beacon/pool/attestations"
+			}
+			require.NoError(t, err)
+
+			netCfg := clparams.NetworkConfigs[chainspec.MainnetChainID]
+			f.h.netConfig = &netCfg
+			aggregationPool := aggregation.NewAggregationPool(t.Context(), cfg, &netCfg, f.h.ethClock)
+			f.h.attestationService = services.NewAttestationService(
+				t.Context(), f.store, aggregationPool, f.h.ethClock, f.h.syncedData, cfg,
+				&netCfg, beaconevents.NewEventEmitter(), services.NewBatchSignatureVerifier(t.Context(), nil), false,
+			)
+			expectedSubnet := subnets.ComputeSubnetForAttestation(targetCount, duty.Slot, duty.CommitteeIndex, cfg.SlotsPerEpoch, netCfg.AttestationSubnetCount)
+			require.NotEqual(t, subnets.ComputeSubnetForAttestation(headCount, duty.Slot, duty.CommitteeIndex, cfg.SlotsPerEpoch, netCfg.AttestationSubnetCount), expectedSubnet)
+			gossipManager := gossip_mock.NewMockGossip(gomock.NewController(t))
+			gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), clgossip.TopicNameBeaconAttestation(expectedSubnet), gomock.Any()).Return(nil).Times(1)
+			f.h.gossipManager = gossipManager
+
+			req = httptest.NewRequestWithContext(t.Context(), http.MethodPost, requestPath, bytes.NewReader(requestBody))
+			req.Header.Set("Eth-Consensus-Version", clparams.ElectraVersion.String())
+			recorder = httptest.NewRecorder()
+			f.h.ServeHTTP(recorder, req)
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			require.Empty(t, recorder.Body.String())
+		})
+	}
+}
+
+// committeeBitlist sets a single participant at position member of a committee of size members.
+func committeeBitlist(members, member int) []byte {
+	bits := make([]byte, members/8+1)
+	bits[member/8] |= 1 << (member % 8)
+	bits[members/8] |= 1 << (members % 8)
+	return bits
 }
