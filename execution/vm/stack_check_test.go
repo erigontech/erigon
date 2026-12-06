@@ -275,7 +275,7 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		if traced {
 			f = evm.runTraced
 		}
-		ret, left, used, err := f(*c, mdgas.MdGas{Execution: gas}, input, false, false, false)
+		ret, left, used, err := f(c, mdgas.MdGas{Execution: gas}, input, false, false, false)
 		return fmt.Sprintf("ret=%x left=%d used=%+v err=%v", ret, left.Execution, used, err), ret, gas - left.Execution
 	}
 	t.Run("calldataload", func(t *testing.T) {
@@ -492,7 +492,7 @@ func TestRunTakesCopyFastPath(t *testing.T) {
 				if traced {
 					f = evm.runTraced
 				}
-				_, _, _, err := f(*c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+				_, _, _, err := f(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 				if traced {
 					require.ErrorIs(t, err, errJumpTable)
 				} else {
@@ -516,9 +516,9 @@ func TestRunTakesMstore8FastPath(t *testing.T) {
 	evm.jt = &jt
 	c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	c.Code = []byte{byte(PUSH1), 32, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), 0xab, byte(PUSH1), 31, byte(MSTORE8)}
-	_, _, _, err := evm.run(*c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+	_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 	require.NoError(t, err)
-	_, _, _, err = evm.runTraced(*c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+	_, _, _, err = evm.runTraced(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 	require.ErrorIs(t, err, errJumpTable)
 }
 
@@ -530,7 +530,7 @@ func TestRunRejectsMcopyBeforeCancun(t *testing.T) {
 	evm.jt = &shanghaiInstructionSet
 	c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	c.Code = []byte{byte(PUSH1), 32, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 0, byte(MCOPY)}
-	_, _, _, err := evm.run(*c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+	_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 	var invalid *ErrInvalidOpCode
 	require.ErrorAs(t, err, &invalid)
 }
@@ -547,7 +547,7 @@ func TestRunRejectsFastOpsBeforeTheirFork(t *testing.T) {
 			evm.jt = jt
 			c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 			c.Code = append(bytes.Repeat([]byte{byte(PUSH1), 1}, 16), byte(op))
-			_, _, _, err := evm.run(*c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+			_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 			ibs.Close()
 			var invalid *ErrInvalidOpCode
 			require.ErrorAs(t, err, &invalid, "%s", op)

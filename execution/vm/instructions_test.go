@@ -457,7 +457,7 @@ func TestCreate2InitCodeAllocations(t *testing.T) {
 	defer ibs.Close()
 	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
 	evm.depth = int(params.CallCreateDepth) + 1 // exclude child execution from the allocation count.
-	scope := evm.getCallContext(*NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{}), nil, mdgas.MdGas{Execution: 500_000})
+	scope := evm.getCallContext(NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{}), nil, mdgas.MdGas{Execution: 500_000})
 	defer evm.putCallContext(scope)
 	scope.Memory.Resize(64)
 	clear(scope.Memory.Data())
@@ -1307,7 +1307,7 @@ func TestContextAddressWordsReusedFrame(t *testing.T) {
 		coinbase := addresses[(frame+3)%len(addresses)]
 		evm.TxContext = evmtypes.TxContext{Origin: origin}
 		evm.Context = evmtypes.BlockContext{Coinbase: coinbase}
-		scope := evm.getCallContext(*NewContract(caller, address, uint256.Int{}), nil, mdgas.MdGas{})
+		scope := evm.getCallContext(NewContract(caller, address, uint256.Int{}), nil, mdgas.MdGas{})
 		for _, tc := range []struct {
 			name    string
 			op      executionFunc
@@ -1338,7 +1338,7 @@ func TestContextAddressWordsReusedFrame(t *testing.T) {
 // map entry alive.
 func TestPutReleasesFrameSlotKeys(t *testing.T) {
 	var evm EVM
-	ctx := evm.getCallContext(Contract{}, nil, mdgas.MdGas{})
+	ctx := evm.getCallContext(&Contract{}, nil, mdgas.MdGas{})
 	ctx.slots.key[0] = accounts.InternKey(common.Hash{1})
 	ctx.slots.key[1] = accounts.InternKey(common.Hash{2})
 	evm.putCallContext(ctx)
@@ -1359,7 +1359,7 @@ func TestBlockhashRecordsAHeaderReadError(t *testing.T) {
 	c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	c.Code = []byte{byte(PUSH1), 9, byte(BLOCKHASH)}
 
-	_, _, _, err := evm.run(*c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+	_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 	require.ErrorIs(t, err, readErr)
 	require.ErrorIs(t, ibs.StateReadError(), readErr)
 }
