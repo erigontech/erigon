@@ -43,6 +43,51 @@ short-circuits non-empty, never removed) or the coinbase, and the coinbase/absen
 `applyDeferredCredits`'s `acc == nil` re-run. The write-set refactor (below) removes the need for that
 compensating re-run by making the credit a normal, emptiness-visible balance change.
 
+## Audit — deferred-settlement sites in the parallel executor (2026-12-06)
+
+"Delayed payment calculation is intrinsic to parallel execution" (Mark): a settlement that
+serial exec does inline cannot be applied against a live base during speculative parallel exec,
+so it is deferred to the in-order apply loop / block-end and resolved against the settled floor.
+Audited the whole execution tree for the pattern. **Deferred ≠ relative** — three distinct
+reasons to defer, only one of which is a relative-write candidate:
+
+**(A) Relative — commutative blind credit to a hot shared account, per-tx, during parallel exec.**
+No base read ⇒ no dependency ⇒ no false conflict; resolves `base + Σδ` at the settled floor
+(`ResolveRelativeBalance`). These are the unification target.
+- Coinbase tip — `calcFees` (exec3_parallel.go ~2120). **Bespoke** (the coinbase lifecycle thicket).
+- Burnt base fee (London) — `calcFees` (~2128). **Bespoke** (mirrors the coinbase set).
+- Transfer-recipient credit (pre-Amsterdam) — `applyDeferredCredits` (~2385). Already a **shared**
+  delta-resolve (the one awskii generalized). Amsterdam handles recipients via BAL pre-seeding.
+
+**(B) Deferred but ABSOLUTE — an in-order barrier that reads the exact value, so it is not a
+relative delta.** Deferred for ordering/validation, not for commutativity.
+- Sender gas+value charge + nonce bump — `chargeSenderAtValidation` (~2393). **Bespoke.** Reads the
+  sender's exact nonce/balance and rejects on mismatch (CanTransfer barrier → latched absolute).
+  Gas refund is netted in (charge = `ReceiptGasUsed*GasPrice + value`, not gasLimit) — no separate
+  refund credit. The recipient credit bolted inside it (frame-skipped transfer, ~2429) IS the
+  relative sliver and overlaps (A)'s recipient path — the `cbDeferred` cross-check (~2200) exists to
+  stop that overlap double-counting; unifying (A) removes the cross-check.
+
+**(C) Block-end serial phase — deferred by phase, no parallel concurrency to conflict with, so a
+plain absolute `AddBalance` is correct and relative buys nothing.**
+- Block/uncle rewards (pre-merge) — `engine.Finalize` → ethash `accumulateRewards`.
+- Validator withdrawals (post-Shanghai) — `engine.Finalize` → merge.go (~190) `AddBalance`; AuRa via
+  `ExecuteSystemWithdrawals`. Run on one syscall state at block-end (exec3_parallel.go:3566), after
+  all txs sealed.
+
+**(D) NOT deferred — applied inline in the speculative worker (become TxOut), resolved by the normal
+version-map conflict machinery.**
+- SELFDESTRUCT beneficiary credit — vm/instructions.go (~1474/1518) `AddBalance`.
+- Gas refund to sender — txn_executor.go (~884) `AddBalance` (normal, non-deferred, path).
+
+**(E) One-time pre-block** — DAO fork drain (protocol/misc/dao.go), before the parallel tx loop.
+
+Scope consequence: the relative-write unification is (A) + the recipient sliver of (B). The bespoke
+code to collapse is `calcFees`'s thicket and the `applyDeferredCredits`/`cbDeferred` duplication. The
+sender charge (B) stays absolute (barrier). Rewards/withdrawals (C) stay block-end absolute. Nothing
+in (D)/(E) is in scope. Every settled-floor balance resolve in (A) now routes through the single
+`ResolveRelativeBalance` fold (commits eb853cf637 + 2ebdb0ffb3).
+
 ## Pending (spec written; code change next)
 
 | Spec element | Spec-validated change (planned) |
