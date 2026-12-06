@@ -292,6 +292,26 @@ func TestStallProbeMarksOnlyAfterTwoEmptyRepliesInARow(t *testing.T) {
 	}
 }
 
+func TestStallProbeDropsEvidenceAcrossAMissedSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const head, clock = uint64(64), uint64(80)
+		f := newStallProbeFixture(t, head, clock-1, 6)
+		f.peer.pids = []string{"peer-a", "peer-b", "peer-c"}
+		slot := time.Duration(f.cfg.beaconCfg.SecondsPerSlot) * time.Second
+		f.peer.onRequest = func(context.Context) {
+			f.peer.onRequest = nil
+			time.Sleep(2*slot + slot/2)
+		}
+		store := f.cfg.forkChoice
+		f.start(t)
+		f.through(t, clock+2)
+		require.Len(t, f.peer.requests, 2)
+		require.False(t, store.StallObserved(clock+2), "empty replies from slots %d and %d marked the stall", clock, clock+2)
+		f.through(t, clock+3)
+		require.True(t, store.StallObserved(clock+3), "empty replies from slots %d and %d did not mark the stall", clock+2, clock+3)
+	})
+}
+
 func TestStallProbeReturnsOnCancellation(t *testing.T) {
 	for _, inFlight := range []bool{false, true} {
 		t.Run(fmt.Sprintf("in_flight_%t", inFlight), func(t *testing.T) {

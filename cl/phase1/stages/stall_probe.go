@@ -37,7 +37,10 @@ func RunStallProbe(ctx context.Context, cfg *Cfg) {
 
 		currentSlot := cfg.ethClock.GetCurrentSlot()
 		highestSeen := cfg.forkChoice.HighestSeen()
-		previousEmptyPeer := emptyPeer
+		var previousEmptyPeer string
+		if currentSlot == previousSlot+1 {
+			previousEmptyPeer = emptyPeer
+		}
 		emptyPeer = ""
 		if highestSeen == previousHighestSeen && !forkchoice.HeadSlotReady(highestSeen, currentSlot) && !cfg.syncedData.Syncing() {
 			count := min(currentSlot-highestSeen, maxChainTipRequestCount)
