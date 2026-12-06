@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# sync-liveness.sh — liveness bookkeeping for a sync wait loop.
+#
+# Source this and call liveness_tick once per poll. It answers one
+# question: has anything advanced since the last poll? head and Caplin's
+# execution-history progress are both accepted as advancement, because
+# Caplin fills its block buffer for minutes before the EL head moves.
+#
+# A node wedged at head 0 is stagnant from its second poll. Head 0 is a
+# value the node can report for hours, so it must not double as the
+# "no baseline yet" sentinel.
+
+liveness_reset() {
+    LIVENESS_PREV_HEAD=0
+    LIVENESS_PREV_DL=0
+    LIVENESS_HAVE_BASELINE=0
+    LIVENESS_STAGNANT=0
+}
+
+liveness_tick() {
+    local head="$1" dl="${2:-0}"
+    if [[ $LIVENESS_HAVE_BASELINE -eq 0 ]]; then
+        LIVENESS_HAVE_BASELINE=1
+        LIVENESS_PREV_HEAD=$head
+        LIVENESS_PREV_DL=$dl
+        LIVENESS_STAGNANT=0
+        return 0
+    fi
+    if [[ $head -gt $LIVENESS_PREV_HEAD || $dl -gt $LIVENESS_PREV_DL ]]; then
+        LIVENESS_STAGNANT=0
+    else
+        LIVENESS_STAGNANT=$((LIVENESS_STAGNANT + 1))
+    fi
+    LIVENESS_PREV_HEAD=$head
+    LIVENESS_PREV_DL=$dl
+}
