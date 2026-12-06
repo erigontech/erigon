@@ -108,3 +108,13 @@ func TestSelectedHeadMatchIgnoresSelectionReplacedDuringPublishedRead(t *testing
 	t.Cleanup(func() { testHookAfterSelectedHeadLoad = nil })
 	require.False(t, manager.SelectedHeadMatchesPublished(), "selection moved to %x before %x was published", replacement[:1], selected[:1])
 }
+
+func TestSelectedHeadMatchSurvivesRepublishOfTheSameRoot(t *testing.T) {
+	manager := NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
+	root := common.Hash{1}
+	manager.OnSelectedHead(root, 7)
+	manager.stateHead.Store(&headIdentity{root: root, slot: 7})
+	testHookAfterSelectedHeadLoad = func() { manager.OnSelectedHead(root, 7) }
+	t.Cleanup(func() { testHookAfterSelectedHeadLoad = nil })
+	require.True(t, manager.SelectedHeadMatchesPublished(), "fork choice selected %x again during the read", root[:1])
+}
