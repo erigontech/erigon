@@ -319,9 +319,15 @@ func TestEndpointStops(t *testing.T) {
 }
 
 // TestUncertifiedClientsShareWarnings: streams without a certificate, each a
-// client of its own, take their refusal warnings from one budget.
+// client of its own, take their refusal warnings, and those of their ends,
+// from one budget.
 func TestUncertifiedClientsShareWarnings(t *testing.T) {
-	c := newClients(DefaultAdmission, log.New())
+	logger := log.New()
+	records := make(chan *log.Record, 1)
+	logger.SetHandler(log.ChannelHandler(records))
+	admission := DefaultAdmission
+	admission.Malformed = 1
+	c := newClients(admission, logger)
 	now := time.Now()
 	_, a1, err := c.admit(t.Context(), "", "a1", now)
 	require.NoError(t, err)
@@ -331,4 +337,9 @@ func TestUncertifiedClientsShareWarnings(t *testing.T) {
 		require.True(t, a1.warn(now))
 	}
 	require.False(t, a2.warn(now))
+	a2.malformed(now)
+	a2.malformed(now)
+	r := <-records
+	require.Equal(t, "[eez] stream ended for malformed requests", r.Msg)
+	require.Equal(t, log.LvlDebug, r.Lvl)
 }

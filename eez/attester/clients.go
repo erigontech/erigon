@@ -187,7 +187,11 @@ func (a *admitted) malformed(now time.Time) {
 		end(errMalformed)
 	}
 	if !cl.certified {
-		c.logger.Warn("[eez] stream ended for malformed requests", "event", "eez.proof_signer.stream_ended", "client", cl.name)
+		logf := c.logger.Debug
+		if cl.warned.AllowN(now, 1) {
+			logf = c.logger.Warn
+		}
+		logf("[eez] stream ended for malformed requests", "event", "eez.proof_signer.stream_ended", "client", cl.name)
 		return
 	}
 	cl.banned = now.Add(c.limits.Ban)
