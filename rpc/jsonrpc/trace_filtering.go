@@ -756,27 +756,12 @@ func (api *TraceAPIImpl) callBlock(
 	if err != nil {
 		return nil, nil, err
 	}
-	stateCache := shards.NewStateCache(
-		32, 0, /* no limit */
-	) // this cache living only during current RPC call, but required to store state writes
-	cachedReader := state.NewCachedReader(stateReader, stateCache)
-	noop := state.NewNoopWriter()
-	cachedWriter := state.NewCachedWriter(noop, stateCache)
-
-	logger := log.New("component", "trace_filtering")
-	consensusHeaderReader := consensuschain.NewReader(cfg, dbtx, api._blockReader, logger)
-	// The block-start system calls come before tx 0, as block execution runs them.
-	startState := state.AcquireExec(cachedReader, nil, block.NumberU64(), -1)
-	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader, block.HeaderNoCopy(), cfg, startState, logger, nil)
+	stateCache, err := api.blockStartStateCache(dbtx, block.HeaderNoCopy(), cfg, rules, stateReader)
 	if err != nil {
-		state.ReleasePooled(startState)
 		return nil, nil, err
 	}
-	if err := ethapi.FinalizeCallTxTo(startState, rules, cachedWriter); err != nil {
-		state.ReleasePooled(startState)
-		return nil, nil, err
-	}
-	state.ReleasePooled(startState)
+	cachedReader := state.NewCachedReader(stateReader, stateCache)
+	cachedWriter := state.NewCachedWriter(state.NewNoopWriter(), stateCache)
 
 	msgs := make([]*types.Message, len(txs))
 	for i, txn := range txs {
@@ -1063,22 +1048,8 @@ func (api *TraceAPIImpl) callTransaction(
 	if err != nil {
 		return nil, err
 	}
-	stateCache := shards.NewStateCache(
-		32, 0, /* no limit */
-	) // this cache living only during current RPC call, but required to store state writes
-	cachedReader := state.NewCachedReader(stateReader, stateCache)
-	noop := state.NewNoopWriter()
-	cachedWriter := state.NewCachedWriter(noop, stateCache)
-	ts := state.NewVersionedCall(cachedReader)
-	defer ts.Close()
-
-	logger := log.New("component", "trace_filtering")
-	consensusHeaderReader := consensuschain.NewReader(cfg, dbtx, api._blockReader, logger)
-	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader, header, cfg, ts, logger, nil)
+	stateCache, err := api.blockStartStateCache(dbtx, header, cfg, rules, stateReader)
 	if err != nil {
-		return nil, err
-	}
-	if err := ethapi.FinalizeCallTxTo(ts, rules, cachedWriter); err != nil {
 		return nil, err
 	}
 
@@ -1088,8 +1059,28 @@ func (api *TraceAPIImpl) callTransaction(
 		traceTypes: traceTypes,
 	}
 
-	return api.doCall(ctx, dbtx, stateReader, stateCache, cachedWriter, txn, callParam,
+	return api.doCall(ctx, dbtx, stateReader, stateCache, state.NewCachedWriter(state.NewNoopWriter(), stateCache), txn, callParam,
 		header, true /* requireCanonical */, txIndex, traceConfig)
+}
+
+// blockStartStateCache runs the block-start system calls of header on reader, before tx 0 as block execution
+// runs them, and returns the cache that holds their writes. The cache lives for one RPC call.
+func (api *BaseAPI) blockStartStateCache(dbtx kv.TemporalTx, header *types.Header, cfg *chain.Config, rules *chain.Rules, reader state.StateReader) (*shards.StateCache, error) {
+	stateCache := shards.NewStateCache(32, 0 /* no limit */)
+	engine, ok := api.engine().(protocolrules.Engine)
+	if !ok {
+		return nil, errors.New("engine is not rules.Engine")
+	}
+	logger := log.New("component", "trace_filtering")
+	startState := state.AcquireExec(state.NewCachedReader(reader, stateCache), nil, header.Number.Uint64(), -1)
+	defer state.ReleasePooled(startState)
+	if err := protocol.InitializeBlockExecution(engine, consensuschain.NewReader(cfg, dbtx, api._blockReader, logger), header, cfg, startState, logger, nil); err != nil {
+		return nil, err
+	}
+	if err := ethapi.FinalizeCallTxTo(startState, rules, state.NewCachedWriter(state.NewNoopWriter(), stateCache)); err != nil {
+		return nil, err
+	}
+	return stateCache, nil
 }
 
 // TraceFilterRequest represents the arguments for trace_filter. As in
