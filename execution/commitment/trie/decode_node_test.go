@@ -41,6 +41,18 @@ func encodeList(t *testing.T, items ...any) []byte {
 	return enc
 }
 
+// nodesByHash returns the nodes tr refers to by hash.
+func nodesByHash(t *testing.T, tr *Trie) map[common.Hash][]byte {
+	t.Helper()
+	nodes, err := tr.RLPEncode()
+	require.NoError(t, err)
+	byHash := make(map[common.Hash][]byte, len(nodes))
+	for _, n := range nodes {
+		byHash[crypto.Keccak256Hash(n)] = n
+	}
+	return byHash
+}
+
 // leafOf returns a leaf of a 62-nibble key holding val.
 func leafOf(t *testing.T, val []byte) []byte {
 	t.Helper()
@@ -186,7 +198,7 @@ func TestDecodeStateNodeRoundTrip(t *testing.T) {
 		_, _ = src.Read(b)
 		return b
 	}
-	source := New(common.Hash{})
+	source := newEmpty()
 	nonces, values := map[string]uint64{}, map[string][]byte{}
 	for range 32 {
 		k := random(32)
@@ -201,12 +213,7 @@ func TestDecodeStateNodeRoundTrip(t *testing.T) {
 		}
 	}
 	root := source.Hash()
-	nodes, err := source.RLPEncode()
-	require.NoError(t, err)
-	byHash := map[common.Hash][]byte{}
-	for _, n := range nodes {
-		byHash[crypto.Keccak256Hash(n)] = n
-	}
+	byHash := nodesByHash(t, source)
 	decoded := map[common.Hash]bool{}
 	resolve := func(path []byte, h common.Hash, storage bool) (Node, error) {
 		enc, ok := byHash[h]
@@ -255,7 +262,7 @@ func TestResolve(t *testing.T) {
 	}
 	slot := crypto.Keccak256([]byte("slot"))
 	source := func() *Trie {
-		tr := New(common.Hash{})
+		tr := newEmpty()
 		for _, k := range keys[:2] {
 			tr.UpdateAccount(k, testAccount(1, uint256.Int{}))
 			tr.Update(concat(k, slot...), []byte{1})
@@ -264,12 +271,7 @@ func TestResolve(t *testing.T) {
 		return tr
 	}
 	root := source().Hash()
-	nodes, err := source().RLPEncode()
-	require.NoError(t, err)
-	byHash := map[common.Hash][]byte{}
-	for _, n := range nodes {
-		byHash[crypto.Keccak256Hash(n)] = n
-	}
+	byHash := nodesByHash(t, source())
 	decoded := 0
 	resolve := func(path []byte, h common.Hash, storage bool) (Node, error) {
 		enc, ok := byHash[h]
