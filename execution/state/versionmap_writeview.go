@@ -9,8 +9,8 @@ import (
 )
 
 // versionMapWriteView is a read-only WriteSetView over a tx's versionMap slice.
-// The key-set (which cells the tx wrote) comes from keys; the values are read
-// from the versionMap floor at the tx's txIndex rather than from a copied
+// The key-set (which cells the tx wrote) comes from keys; the incarnation, code hash,
+// code and self-destruct values are read from the versionMap floor at the tx's txIndex rather than from a copied
 // WriteSet. Balance, nonce and storage values come from keys: the cell at txIndex
 // was flushed from the same finalized key-set, and reading it back would take the
 // cell's lock on every publish. A net-zero storage write on a BAL block has no cell. Yielded VersionedWrite values are reused per element, never pointers
@@ -22,7 +22,8 @@ type versionMapWriteView struct {
 }
 
 // NewVersionMapWriteView wraps the tx's key-set + versionMap as a read-only
-// WriteSetView whose values come from the map. Reads use floor at txIdx+1 so they
+// WriteSetView whose incarnation, code hash, code and self-destruct values come
+// from the map. Reads use floor at txIdx+1 so they
 // include the tx's OWN write at txIdx (the reader convention at txIdx would yield
 // the pre-tx state; this publication view wants the tx's produced values).
 func NewVersionMapWriteView(keys *WriteSet, vm *VersionMap, txIdx int) WriteSetView {
