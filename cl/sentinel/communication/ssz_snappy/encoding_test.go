@@ -60,6 +60,32 @@ func (r *terminalErrorReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// finalFrameErrorReader delivers the varint prefix cleanly, then returns the
+// remaining compressed frame bytes together with err on the final Read before
+// returning bare io.EOF on subsequent reads.
+type finalFrameErrorReader struct {
+	prefix  []byte
+	payload []byte
+	err     error
+}
+
+func (r *finalFrameErrorReader) Read(p []byte) (int, error) {
+	if len(r.prefix) > 0 {
+		n := copy(p, r.prefix)
+		r.prefix = r.prefix[n:]
+		return n, nil
+	}
+	if len(r.payload) > 0 {
+		n := copy(p, r.payload)
+		r.payload = r.payload[n:]
+		if len(r.payload) == 0 {
+			return n, r.err
+		}
+		return n, nil
+	}
+	return 0, io.EOF
+}
+
 func (r *countingReader) Read(p []byte) (int, error) {
 	n, err := r.r.Read(p)
 	r.bytes += n
@@ -403,6 +429,22 @@ func TestDecodeErrorClassification(t *testing.T) {
 			require.NotErrorIs(t, err, ErrDecode)
 		})
 	}
+
+	t.Run("transport/error_with_final_frame_bytes_valid_ssz", func(t *testing.T) {
+		wire := validRange.Bytes()
+		r := &finalFrameErrorReader{prefix: wire[:1], payload: wire[1:], err: transportErr}
+		err := DecodeAndReadFixedSizeNoForkDigest(r, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{}, clparams.Phase0Version)
+		require.ErrorIs(t, err, transportErr)
+		require.NotErrorIs(t, err, ErrDecode)
+	})
+
+	t.Run("transport/error_with_final_frame_bytes_malformed_ssz", func(t *testing.T) {
+		wire := badSSZ.Bytes()
+		r := &finalFrameErrorReader{prefix: wire[:1], payload: wire[1:], err: transportErr}
+		err := DecodeAndReadNoForkDigestMax(r, solid.NewHashList(16), clparams.Phase0Version, 16*length.Hash)
+		require.ErrorIs(t, err, transportErr)
+		require.NotErrorIs(t, err, ErrDecode)
+	})
 }
 
 type rawBytes []byte

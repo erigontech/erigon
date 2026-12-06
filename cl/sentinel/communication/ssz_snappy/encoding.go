@@ -165,14 +165,14 @@ func decodeAndReadNoForkDigest(r io.Reader, val ssz.EncodableSSZ, version clpara
 	sr := snappypool.Reader(compressedReader)
 	defer snappypool.PutReader(sr)
 	raw, err := io.ReadAll(io.LimitReader(sr, int64(encodedLn)))
+	if compressedReader.readErr != nil {
+		return fmt.Errorf("unable to readPacket: %w", compressedReader.readErr)
+	}
 	if err == nil && uint64(len(raw)) != encodedLn {
 		err = io.ErrUnexpectedEOF
 	}
 	if err != nil {
-		if compressedReader.readErr == nil {
-			return fmt.Errorf("%w: unable to readPacket: %w", ErrDecode, err)
-		}
-		return fmt.Errorf("unable to readPacket: %w", err)
+		return fmt.Errorf("%w: unable to readPacket: %w", ErrDecode, err)
 	}
 	if trailing == rejectTrailingInFrames {
 		// With no compressed bytes left, the snappy reader can only return output it has already decoded.
