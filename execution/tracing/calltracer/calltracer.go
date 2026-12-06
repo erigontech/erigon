@@ -30,6 +30,8 @@ type CallTracer struct {
 	hooks *tracing.Hooks
 	froms map[accounts.Address]struct{}
 	tos   map[accounts.Address]struct{}
+	// The last recorded pair: a contract that calls the same callee again skips the two map writes.
+	lastFrom, lastTo accounts.Address
 }
 
 func NewCallTracer(hooks *tracing.Hooks) *CallTracer {
@@ -66,6 +68,9 @@ func (ct *CallTracer) OnEnterV2(from accounts.Address, to accounts.Address) {
 	if ct.froms == nil {
 		ct.froms = map[accounts.Address]struct{}{}
 		ct.tos = map[accounts.Address]struct{}{}
+	} else if from == ct.lastFrom && to == ct.lastTo {
+		return
 	}
 	ct.froms[from], ct.tos[to] = struct{}{}, struct{}{}
+	ct.lastFrom, ct.lastTo = from, to
 }
