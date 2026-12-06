@@ -395,8 +395,9 @@ func (r *aggModelRun) interruptMerge(in *opInput) {
 	r.restart()
 }
 
-// refillReceipts removes the receipt files and writes all receipts again into the DB from txNum 0, as
-// `snapshots rm-state-snapshots --domain=receipt` and `stage_custom_trace --reset` stopped before its first file.
+// refillReceipts removes the receipt files and writes all receipts again from txNum 0, then builds their
+// files to the end, as `snapshots rm-state-snapshots --domain=receipt`, `stage_custom_trace --reset` and
+// `stage_custom_trace` run to the end. A backfill stopped before the end is refused at start.
 func (r *aggModelRun) refillReceipts() {
 	r.commit()
 	tables := r.db.Debug().DomainTables(kv.ReceiptDomain)
@@ -430,6 +431,13 @@ func (r *aggModelRun) refillReceipts() {
 		r.noErr(r.sd.DomainPut(kv.ReceiptDomain, r.tx, modelKey(2, k), r.model.asOf(2, k, txNum+1), txNum, r.model.asOf(2, k, txNum)))
 	}
 	r.commit()
+	if r.final == 0 {
+		return
+	}
+	realign := r.agg.Unalign(kv.ReceiptDomain)
+	r.noErr(r.agg.BuildFiles2(r.ctx, r.db, 0, kv.Step(r.committed.model.head/r.agg.StepSize()), r.final-1, false))
+	<-r.agg.WaitForBuildAndMerge(r.ctx)
+	realign()
 }
 
 // reads returns every latest read and every as-of read up to head.
