@@ -126,9 +126,8 @@ func GetHashFn(ref *types.Header, getHeader func(hash common.Hash, number uint64
 	lastKnownNumber := refNumber
 	lastKnownHash := refHash
 
-	// lru.New only returns err on -ve size
-	hashLookupCache, _ := lru.New[uint64, common.Hash](8192)
-	hashLookupCache.Add(refNumber, refHash)
+	// Most txs never call BLOCKHASH below the parent, so the cache is built on the first lookup that needs it.
+	var hashLookupCache *lru.Cache[uint64, common.Hash]
 
 	return func(n uint64) (common.Hash, error) {
 		if n >= blockNumber {
@@ -145,6 +144,11 @@ func GetHashFn(ref *types.Header, getHeader func(hash common.Hash, number uint64
 			return refHash, nil
 		}
 
+		if hashLookupCache == nil {
+			// lru.New only returns err on -ve size
+			hashLookupCache, _ = lru.New[uint64, common.Hash](8192)
+			hashLookupCache.Add(refNumber, refHash)
+		}
 		if hash, ok := hashLookupCache.Get(n); ok {
 			//fmt.Println("GH-CA", n, hash)
 			return hash, nil
