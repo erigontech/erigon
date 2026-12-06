@@ -27,6 +27,7 @@ import (
 func RunStallProbe(ctx context.Context, cfg *Cfg) {
 	previousSlot := cfg.ethClock.GetCurrentSlot()
 	previousHighestSeen := cfg.forkChoice.HighestSeen()
+	var emptyPeer string
 
 	for {
 		nextSlot := cfg.ethClock.GetSlotTime(previousSlot + 1)
@@ -36,21 +37,23 @@ func RunStallProbe(ctx context.Context, cfg *Cfg) {
 
 		currentSlot := cfg.ethClock.GetCurrentSlot()
 		highestSeen := cfg.forkChoice.HighestSeen()
-		if highestSeen == previousHighestSeen && !forkchoice.HeadSlotReady(highestSeen, currentSlot) && !cfg.syncedData.Syncing() {
+		if highestSeen != previousHighestSeen {
+			emptyPeer = ""
+		} else if !forkchoice.HeadSlotReady(highestSeen, currentSlot) && !cfg.syncedData.Syncing() {
 			count := min(currentSlot-highestSeen, maxChainTipRequestCount)
 			requestCtx, cancel := context.WithDeadline(ctx, cfg.ethClock.GetSlotTime(currentSlot+1))
-			blocks, _, err := cfg.rpc.SendBeaconBlocksByRangeReq(requestCtx, highestSeen+1, count)
+			blocks, pid, err := cfg.rpc.SendBeaconBlocksByRangeReq(requestCtx, highestSeen+1, count)
 			cancel()
-			if err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-			} else {
-				if len(blocks) == 0 {
+			switch {
+			case err != nil:
+			case len(blocks) == 0:
+				if emptyPeer != "" && emptyPeer != pid {
 					cfg.forkChoice.MarkStallObserved(currentSlot, highestSeen)
-				} else if slotsIncreasingWithin(blocks, highestSeen+1, highestSeen+1+count) {
-					cfg.forkChoice.ClearStallObserved()
 				}
+				emptyPeer = pid
+			case slotsIncreasingWithin(blocks, highestSeen+1, highestSeen+1+count):
+				emptyPeer = ""
+				cfg.forkChoice.ClearStallObserved()
 			}
 		}
 

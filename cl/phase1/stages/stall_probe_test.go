@@ -39,10 +39,16 @@ type stallProbeFixture struct {
 
 type stallRangePeer struct {
 	chainTipAncestorSentinel
+	pids []string
 }
 
 func (s *stallRangePeer) SendRequest(ctx context.Context, req *sentinelproto.RequestData, _ ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
-	return s.SendPeerRequest(ctx, &sentinelproto.RequestDataWithPeer{Pid: ancestorPeer, Topic: req.Topic, Data: req.Data})
+	resp, err := s.SendPeerRequest(ctx, &sentinelproto.RequestDataWithPeer{Pid: ancestorPeer, Topic: req.Topic, Data: req.Data})
+	if err != nil {
+		return nil, err
+	}
+	resp.Peer.Pid = s.pids[(len(s.requests)-1)%len(s.pids)]
+	return resp, nil
 }
 
 func newStallProbeFixture(t *testing.T, head, clockSlot, secondsPerSlot uint64) *stallProbeFixture {
@@ -61,7 +67,7 @@ func newSyncingStallProbeFixture(t *testing.T, head, clockSlot, secondsPerSlot u
 	cfg.beaconCfg = &probeCfg
 	genesis := uint64(time.Now().Unix()) - clockSlot*secondsPerSlot
 	cfg.ethClock = eth_clock.NewEthereumClock(genesis, base.clock.GenesisValidatorsRoot(), cfg.beaconCfg)
-	peer := &stallRangePeer{chainTipAncestorSentinel{t: t, cfg: cfg.beaconCfg, clock: cfg.ethClock}}
+	peer := &stallRangePeer{chainTipAncestorSentinel{t: t, cfg: cfg.beaconCfg, clock: cfg.ethClock}, []string{"peer-a", "peer-b"}}
 	cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), peer, cfg.beaconCfg, cfg.ethClock)
 	f := &stallProbeFixture{base, peer}
 	if head > f.tip.Block.Slot {
@@ -156,9 +162,11 @@ func TestStallProbeRecordsRangeOutcomesForTheSampledHead(t *testing.T) {
 			want  bool
 		}{
 			{"error", false},
+			{"empty", false},
 			{"empty", true},
 			{"error", true},
 			{"block", false},
+			{"empty", false},
 			{"empty", true},
 		} {
 			slot := head + 9 + uint64(i)
@@ -180,14 +188,15 @@ func TestStallProbeRecordsRangeOutcomesForTheSampledHead(t *testing.T) {
 		}
 
 		f.importAt(t, head+1)
-		require.False(t, store.StallObserved(head+13), "the mark survived an advance past sampled head %d", head)
-		f.through(t, head+14)
+		require.False(t, store.StallObserved(head+15), "the mark survived an advance past sampled head %d", head)
+		f.through(t, head+17)
+		require.False(t, store.StallObserved(head+17), "an empty reply for head %d combined with one for head %d", head, head+1)
 		f.peer.onRequest = func(context.Context) { f.importAt(t, head+2) }
 		before := len(f.peer.requests)
-		f.through(t, head+15)
+		f.through(t, head+18)
 		require.Greater(t, len(f.peer.requests), before, "no request held across the import")
 		require.Equal(t, head+2, store.HighestSeen())
-		require.False(t, store.StallObserved(head+15), "an empty reply for head %d marked head %d", head+1, head+2)
+		require.False(t, store.StallObserved(head+18), "an empty reply for head %d marked head %d", head+1, head+2)
 	})
 }
 
@@ -196,7 +205,7 @@ func TestStallProbeSkipsTheSlotWhereHighestSeenMoved(t *testing.T) {
 		f := newStallProbeFixture(t, 64, 101, 6)
 		f.start(t)
 		f.through(t, 103)
-		require.NotEmpty(t, f.peer.requests, "stationary head at slot 103 sent no request")
+		require.NotEmpty(t, f.peer.requests, "stalled head at slot 103 sent no request")
 		for i, head := range []uint64{65, 72, 74} {
 			slot := uint64(104 + 2*i)
 			before := len(f.peer.requests)
@@ -220,6 +229,32 @@ func TestStallProbeMarksBeforeForwardSyncRuns(t *testing.T) {
 		require.NotEmpty(t, f.peer.requests, "peer at tip %d received no range request", head)
 		require.True(t, f.cfg.forkChoice.StallObserved(clock), "StallObserved(%d) = false with highest seen %d", clock, head)
 	})
+}
+
+func TestStallProbeMarksOnlyAfterEmptyRepliesFromTwoPeers(t *testing.T) {
+	for _, tc := range []struct {
+		pids []string
+		want bool
+	}{
+		{[]string{"peer-a"}, false},
+		{[]string{"peer-a", "peer-b"}, true},
+	} {
+		t.Run(fmt.Sprint(len(tc.pids)), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const head, clock = uint64(64), uint64(80)
+				f := newStallProbeFixture(t, head, clock-1, 6)
+				f.peer.pids = tc.pids
+				f.start(t)
+				f.through(t, clock)
+				require.Len(t, f.peer.requests, 1)
+				require.False(t, f.cfg.forkChoice.StallObserved(clock), "one empty reply from %s marked the stall", tc.pids[0])
+				for slot := clock + 1; slot <= clock+3; slot++ {
+					f.through(t, slot)
+					require.Equal(t, tc.want, f.cfg.forkChoice.StallObserved(slot), "empty replies from %v through slot %d", tc.pids, slot)
+				}
+			})
+		})
+	}
 }
 
 func TestStallProbeReturnsOnCancellation(t *testing.T) {
@@ -320,7 +355,7 @@ func TestStallProbeDelayedEmptyDoesNotExtendObservation(t *testing.T) {
 	})
 }
 
-func TestStallProbeResamplesWhilePeerIsSlow(t *testing.T) {
+func TestStallProbeRetriesWhilePeerIsSlow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newStallProbeFixture(t, 64, 73, 3)
 		f.peer.onRequest = func(ctx context.Context) {
@@ -415,7 +450,7 @@ func TestStallProbeSendsRequestsOnlyWhileHeadStateIsPublished(t *testing.T) {
 				require.False(t, synced.Syncing())
 				f.through(t, lastSyncingSlot+1)
 				after := len(f.peer.requests)
-				require.Len(t, f.peer.requests[before:], 1, "next stationary slot after head publication")
+				require.Len(t, f.peer.requests[before:], 1, "next stalled slot after head publication")
 				require.Equal(t, tc.head+1, f.peer.requests[before].start)
 
 				synced.UnsetHeadState()
