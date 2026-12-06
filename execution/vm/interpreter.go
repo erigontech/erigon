@@ -115,9 +115,19 @@ type CallContext struct {
 	adoption        accounts.Code
 	writeAdoption   bool
 	slots           frameSlots
+	callee          calleeMemo
 	Stack           Stack
 	addressWords    [addressWordCount]uint256.Int
 	addressWordsSet [addressWordCount]bool
+}
+
+// calleeMemo is the target of the frame's last CALL that is not delegated, set when its gas was charged, with
+// its code once Call read it. A CALL to it again skips the access-list, access-set, delegation and code
+// lookups. It is cleared by a CALL to another target, a failed CALL, or a create, self-destruct, account or
+// code write of the target in this tx.
+type calleeMemo struct {
+	addr accounts.Address
+	code accounts.Code
 }
 
 // maxFrameSlotMisses is how many fills a frame makes without a hit before it stops caching.
@@ -254,6 +264,7 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.stateGasSpill = 0
 	ctx.newAccountCharged = false
 	ctx.create = createGasPreparation{}
+	ctx.callee = calleeMemo{}
 	ctx.adoption = accounts.Code{}
 	ctx.slots.ok = [2]bool{}                 // the next frame may have another storage address
 	ctx.slots.key = [2]accounts.StorageKey{} // like cachedKey below: release the canon table entries
