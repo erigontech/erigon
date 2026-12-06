@@ -257,6 +257,41 @@ func TestStallProbeMarksOnlyAfterEmptyRepliesFromTwoPeers(t *testing.T) {
 	}
 }
 
+func TestStallProbeMarksOnlyAfterTwoEmptyRepliesInARow(t *testing.T) {
+	for _, between := range []string{"error", "invalid", "syncing"} {
+		t.Run(between, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const head, clock = uint64(64), uint64(80)
+				f := newStallProbeFixture(t, head, clock-1, 6)
+				f.peer.pids = []string{"peer-a", "peer-b", "peer-c"}
+				empty := f.peer.serve
+				store := f.cfg.forkChoice
+				f.start(t)
+				f.through(t, clock)
+				switch between {
+				case "error":
+					f.peer.onRequest = func(context.Context) { f.peer.serve = nil }
+				case "invalid":
+					block := cltypes.NewSignedBeaconBlock(f.cfg.beaconCfg, f.tip.Version())
+					block.Block.Slot = head
+					f.peer.serve = func(int, uint64, uint64) []*cltypes.SignedBeaconBlock { return []*cltypes.SignedBeaconBlock{block} }
+				case "syncing":
+					f.cfg.syncedData.UnsetHeadState()
+				}
+				f.through(t, clock+1)
+				f.peer.serve, f.peer.onRequest = empty, nil
+				if between == "syncing" {
+					require.NoError(t, f.cfg.syncedData.OnHeadState(f.graph.parentState))
+				}
+				f.through(t, clock+2)
+				require.False(t, store.StallObserved(clock+2), "empty replies with %s between them marked the stall", between)
+				f.through(t, clock+3)
+				require.True(t, store.StallObserved(clock+3), "two empty replies in a row after %s did not mark the stall", between)
+			})
+		})
+	}
+}
+
 func TestStallProbeReturnsOnCancellation(t *testing.T) {
 	for _, inFlight := range []bool{false, true} {
 		t.Run(fmt.Sprintf("in_flight_%t", inFlight), func(t *testing.T) {
