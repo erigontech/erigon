@@ -401,24 +401,24 @@ func TestReadFill_MemoizesWritableVisibleEndUntilFlush(t *testing.T) {
 	domains.BindStateCache(stateCache)
 
 	for i := byte(2); i <= 3; i++ {
-		missing := make([]byte, 20)
+		missing := make([]byte, 52)
 		missing[0] = i
-		value, _, err := domains.GetLatest(kv.AccountsDomain, rwTx, missing)
+		value, _, err := domains.GetLatest(kv.StorageDomain, rwTx, missing)
 		require.NoError(t, err)
 		require.Empty(t, value)
 	}
 	require.Equal(t, uint64(1), debug.calls)
 	initialEnd := debug.last
 
-	written := make([]byte, 20)
+	written := make([]byte, 52)
 	written[0] = 4
 	domains.SetTxNum(20)
-	require.NoError(t, domains.DomainPut(kv.AccountsDomain, rwTx, written, encAccount(2), 20, nil))
+	require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, written, []byte{2}, 20, nil))
 	require.NoError(t, domains.Flush(ctx, rwTx))
 
-	missing := make([]byte, 20)
+	missing := make([]byte, 52)
 	missing[0] = 5
-	value, _, err := domains.GetLatest(kv.AccountsDomain, rwTx, missing)
+	value, _, err := domains.GetLatest(kv.StorageDomain, rwTx, missing)
 	require.NoError(t, err)
 	require.Empty(t, value)
 	require.Equal(t, uint64(2), debug.calls)
@@ -810,16 +810,16 @@ func TestReadFill_NegativeUsesLastVisibleTxNum(t *testing.T) {
 	defer sd.Close()
 	sd.BindStateCache(sc)
 
-	written := make([]byte, 20)
+	written := make([]byte, 52)
 	written[0] = 0x01
 	sd.SetTxNum(100)
-	require.NoError(t, sd.DomainPut(kv.AccountsDomain, rwTx, written, encAccount(7), 100, nil))
+	require.NoError(t, sd.DomainPut(kv.StorageDomain, rwTx, written, []byte{7}, 100, nil))
 	require.NoError(t, sd.Commit(ctx, rwTx))
 
 	roTx, err := db.BeginTemporalRo(ctx)
 	require.NoError(t, err)
 	defer roTx.Rollback()
-	visibleEnd, ok := roTx.Debug().DomainVisibleEnd(kv.AccountsDomain)
+	visibleEnd, ok := roTx.Debug().DomainVisibleEnd(kv.StorageDomain)
 	require.True(t, ok)
 	require.NotZero(t, visibleEnd)
 	sd2, err := execctx.NewSharedDomains(ctx, roTx, log.New())
@@ -827,21 +827,46 @@ func TestReadFill_NegativeUsesLastVisibleTxNum(t *testing.T) {
 	defer sd2.Close()
 	sd2.BindStateCache(sc)
 
-	missing := make([]byte, 20)
+	missing := make([]byte, 52)
 	missing[0] = 0x02
-	v, _, err := sd2.GetLatest(kv.AccountsDomain, roTx, missing)
+	v, _, err := sd2.GetLatest(kv.StorageDomain, roTx, missing)
 	require.NoError(t, err)
 	require.Empty(t, v)
-	_, ok = sc.View(nil).Get(kv.AccountsDomain, missing)
+	_, ok = sc.View(nil).Get(kv.StorageDomain, missing)
 	require.True(t, ok, "the negative result must be cached")
 
 	sc.Applier().Unwind(visibleEnd)
-	_, ok = sc.View(nil).Get(kv.AccountsDomain, missing)
+	_, ok = sc.View(nil).Get(kv.StorageDomain, missing)
 	require.True(t, ok, "an unwind starting after the read view must preserve the negative")
 
 	sc.Applier().Unwind(visibleEnd - 1)
-	_, ok = sc.View(nil).Get(kv.AccountsDomain, missing)
+	_, ok = sc.View(nil).Get(kv.StorageDomain, missing)
 	require.False(t, ok, "an unwind of the view's last included txNum must invalidate the negative")
+}
+
+func TestReadFill_AbsentAccountIsNotCached(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	db := newTestDb(t, 16)
+	sc := newSmallStateCache()
+	t.Cleanup(sc.Close)
+
+	roTx, err := db.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer roTx.Rollback()
+	sd, err := execctx.NewSharedDomains(ctx, roTx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+	sd.BindStateCache(sc)
+
+	missing := make([]byte, 20)
+	missing[0] = 0x02
+	v, _, err := sd.GetLatest(kv.AccountsDomain, roTx, missing)
+	require.NoError(t, err)
+	require.Empty(t, v)
+	_, ok := sc.View(nil).Get(kv.AccountsDomain, missing)
+	require.False(t, ok, "an absent account read by execution is not cached")
 }
 
 type fakeForbidder struct{ called bool }
