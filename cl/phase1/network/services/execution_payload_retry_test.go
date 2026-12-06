@@ -27,13 +27,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/gossip"
-	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	gossipmock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
@@ -42,11 +40,8 @@ import (
 
 func newPendingEnvelopeTestService(t *testing.T) (*executionPayloadService, *mock_services.ForkChoiceStorageMock) {
 	t.Helper()
-	cache, err := lru.New[seenEnvelopeKey, struct{}]("seen_envelopes", seenEnvelopeCacheSize)
-	require.NoError(t, err)
 	fcu := mock_services.NewForkChoiceStorageMock(t)
-	service := &executionPayloadService{ctx: t.Context(), forkchoiceStore: fcu, beaconCfg: &clparams.MainnetBeaconConfig, emitters: beaconevents.NewEventEmitter(), seenEnvelopesCache: cache, backgroundImportBytes: semaphore.NewWeighted(int64(maxBackgroundImportBytes))}
-	service.pending = service.newPendingQueue(t.Context())
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), fcu, newTestEnvelopeClock(1_000_000), &clparams.MainnetBeaconConfig, beaconevents.NewEventEmitter(), nil).(*executionPayloadService)
 	service.pending.stopAndWait()
 	return service, fcu
 }
