@@ -865,6 +865,20 @@ func warmField[T any](s *TransactionState, addr accounts.Address, writes map[acc
 	return zero, UnknownSource, UnknownVersion, false
 }
 
+// warmRead returns a single-key field read already recorded this attempt (the read-once fast
+// path), or ok=false. The caller computes warm — the per-path guard (warmReadable, committed ||
+// warmReadable, !committed && warmReadable, …) — and passes the per-path reads map directly, so the
+// helper stays inlinable on the hot read path. One warm-read implementation, matching the single
+// read operation the RelativeMode spec defines.
+func warmRead[T any](warm bool, reads map[accounts.Address]VersionedRead[T], addr accounts.Address) (val T, source ReadSource, version Version, ok bool) {
+	if warm {
+		if tr, hit := reads[addr]; hit && warmSource(tr.Source) {
+			return tr.Val, tr.Source, tr.Version, true
+		}
+	}
+	return
+}
+
 // readBalanceCore is the single balance-read chokepoint: every balance read — GetBalance,
 // Empty's refresh, and (once relative balances land) the point that flips a relative account to
 // absolute — resolves through here. skipStorage selects the in-memory-only variant (no storage
@@ -872,10 +886,8 @@ func warmField[T any](s *TransactionState, addr accounts.Address, writes map[acc
 // read, the caller's current balance for the refresh). A destruct/absence (ReturnZero/ReturnEmpty)
 // always reads zero, never miss.
 func readBalanceCore(s *TransactionState, addr accounts.Address, skipStorage bool, miss uint256.Int) (uint256.Int, ReadSource, Version, error) {
-	if s.warmReadable(addr) {
-		if tr, ok := s.reads.GetBalance(addr); ok && warmSource(tr.Source) {
-			return tr.Val, tr.Source, tr.Version, nil
-		}
+	if val, src, ver, ok := warmRead(s.warmReadable(addr), s.reads.balance, addr); ok {
+		return val, src, ver, nil
 	}
 	var r readPathResult
 	readCore(s, addr, BalancePath, accounts.NilKey, false, skipStorage, &r)
@@ -934,10 +946,8 @@ func refreshBalance(s *TransactionState, addr accounts.Address, currentBalance u
 
 // readNonce returns the nonce using the version-aware read pipeline.
 func readNonce(s *TransactionState, addr accounts.Address, committed bool) (uint64, ReadSource, Version, error) {
-	if committed || s.warmReadable(addr) {
-		if tr, ok := s.reads.GetNonce(addr); ok && warmSource(tr.Source) {
-			return tr.Val, tr.Source, tr.Version, nil
-		}
+	if val, src, ver, ok := warmRead(committed || s.warmReadable(addr), s.reads.nonce, addr); ok {
+		return val, src, ver, nil
 	}
 	var r readPathResult
 	readCore(s, addr, NoncePath, accounts.NilKey, committed, false, &r)
@@ -974,10 +984,8 @@ func readNonce(s *TransactionState, addr accounts.Address, committed bool) (uint
 }
 
 func refreshNonce(s *TransactionState, addr accounts.Address, currentNonce uint64) (uint64, ReadSource, Version, error) {
-	if s.warmReadable(addr) {
-		if tr, ok := s.reads.GetNonce(addr); ok && warmSource(tr.Source) {
-			return tr.Val, tr.Source, tr.Version, nil
-		}
+	if val, src, ver, ok := warmRead(s.warmReadable(addr), s.reads.nonce, addr); ok {
+		return val, src, ver, nil
 	}
 	var r readPathResult
 	readCore(s, addr, NoncePath, accounts.NilKey, false, true, &r)
@@ -1246,10 +1254,8 @@ func readCodeSize(s *TransactionState, addr accounts.Address) (int, ReadSource, 
 
 // readCodeHash returns the contract code hash.
 func readCodeHash(s *TransactionState, addr accounts.Address, commited bool) (accounts.CodeHash, ReadSource, Version, error) {
-	if !commited && s.warmReadable(addr) {
-		if tr, ok := s.reads.GetCodeHash(addr); ok && warmSource(tr.Source) {
-			return tr.Val, tr.Source, tr.Version, nil
-		}
+	if val, src, ver, ok := warmRead(!commited && s.warmReadable(addr), s.reads.codeHash, addr); ok {
+		return val, src, ver, nil
 	}
 	var r readPathResult
 	readCore(s, addr, CodeHashPath, accounts.NilKey, commited, false, &r)
@@ -1293,10 +1299,8 @@ func readCodeHash(s *TransactionState, addr accounts.Address, commited bool) (ac
 
 // refreshCodeHash is the in-memory-only variant for CodeHashPath.
 func refreshCodeHash(s *TransactionState, addr accounts.Address, currentHash accounts.CodeHash) (accounts.CodeHash, ReadSource, Version, error) {
-	if s.warmReadable(addr) {
-		if tr, ok := s.reads.GetCodeHash(addr); ok && warmSource(tr.Source) {
-			return tr.Val, tr.Source, tr.Version, nil
-		}
+	if val, src, ver, ok := warmRead(s.warmReadable(addr), s.reads.codeHash, addr); ok {
+		return val, src, ver, nil
 	}
 	var r readPathResult
 	readCore(s, addr, CodeHashPath, accounts.NilKey, false, true, &r)
@@ -1424,10 +1428,8 @@ func readSelfDestruct(s *TransactionState, addr accounts.Address) (bool, ReadSou
 			return false, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, nil
 		}
 	}
-	if s.warmReadable(addr) {
-		if tr, ok := s.reads.GetSelfDestruct(addr); ok && warmSource(tr.Source) {
-			return tr.Val, tr.Source, tr.Version, nil
-		}
+	if val, src, ver, ok := warmRead(s.warmReadable(addr), s.reads.selfDestruct, addr); ok {
+		return val, src, ver, nil
 	}
 	var r readPathResult
 	readCore(s, addr, SelfDestructPath, accounts.NilKey, false, false, &r)
