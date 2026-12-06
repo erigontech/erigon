@@ -107,6 +107,8 @@ fi
 # answer.
 if [[ -n "${SOAK_NO_PUBLIC_TRACKERS:-}" ]]; then
   EXTRA_ARGS+=(--torrent.trackers.public=off)
+else
+  EXTRA_ARGS+=(--torrent.trackers.public=trust)
 fi
 
 exec "$BIN" \

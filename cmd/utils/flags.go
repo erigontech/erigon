@@ -429,7 +429,7 @@ var (
 	SnapshotTrust = cli.StringFlag{
 		Name:  "snapshot.trust",
 		Usage: "\"auto\" runs a chain whose release ships a preverified set but no trust root in transition: the preverified set is canonical without votes, any peer may supply canonical files, and only publishers proven against --snapshot.trust-roots vote. \"strict\" demands a trust root everywhere. --snapshot.swarm-auth implies strict.",
-		Value: string(snapcfg.TrustPostureAuto),
+		Value: string(snapcfg.TrustPostureStrict),
 	}
 
 	SnapshotSignatureSuitesFlag = cli.StringFlag{

@@ -984,12 +984,12 @@ const (
 	TrustPostureStrict TrustPosture = "strict"
 )
 
-// ParseTrustPosture reads --snapshot.trust; empty is auto.
+// ParseTrustPosture reads --snapshot.trust; empty is strict.
 func ParseTrustPosture(s string) (TrustPosture, error) {
 	switch p := TrustPosture(strings.ToLower(strings.TrimSpace(s))); p {
-	case "", TrustPostureAuto:
-		return TrustPostureAuto, nil
-	case TrustPostureStrict:
+	case "", TrustPostureStrict:
+		return TrustPostureStrict, nil
+	case TrustPostureAuto:
 		return p, nil
 	default:
 		return "", fmt.Errorf("unknown snapshot trust posture %q: want %q or %q", s, TrustPostureAuto, TrustPostureStrict)

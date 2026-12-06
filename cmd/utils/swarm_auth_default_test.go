@@ -36,6 +36,12 @@ func TestSwarmAuthFor_ARootChainIsPublicUnlessTheOperatorClosesIt(t *testing.T) 
 	require.True(t, swarmAuthFor(g.Some(true), false))
 }
 
+func TestTheTrustPostureIsStrictUnlessAskedForAuto(t *testing.T) {
+	p, err := trustPostureFor(SnapshotTrust.Value, false)
+	require.NoError(t, err)
+	require.Equal(t, snapcfg.TrustPostureStrict, p)
+}
+
 func TestSwarmAuthForcesTheStrictTrustPosture(t *testing.T) {
 	p, err := trustPostureFor("auto", false)
 	require.NoError(t, err)

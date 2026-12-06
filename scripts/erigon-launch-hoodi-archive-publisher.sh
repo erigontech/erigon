@@ -55,6 +55,8 @@ fi
 # Set SOAK_NO_PUBLIC_TRACKERS to run the swarm on its own trackers alone.
 if [[ -n "${SOAK_NO_PUBLIC_TRACKERS:-}" ]]; then
   PIN_ARGS+=(--torrent.trackers.public=off)
+else
+  PIN_ARGS+=(--torrent.trackers.public=trust)
 fi
 
 exec "$BIN" \

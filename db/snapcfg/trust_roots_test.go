@@ -69,7 +69,7 @@ func TestParseTrustPosture(t *testing.T) {
 	for _, c := range []struct {
 		in   string
 		want TrustPosture
-	}{{"", TrustPostureAuto}, {"auto", TrustPostureAuto}, {" Strict ", TrustPostureStrict}} {
+	}{{"", TrustPostureStrict}, {"auto", TrustPostureAuto}, {" Strict ", TrustPostureStrict}} {
 		got, err := ParseTrustPosture(c.in)
 		require.NoError(t, err, c.in)
 		require.Equal(t, c.want, got, c.in)
