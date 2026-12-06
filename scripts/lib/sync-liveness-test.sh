@@ -68,6 +68,15 @@ liveness_node_alive $$ && echo "pass" >/dev/null || check alive dead "live pid r
 liveness_node_alive 999999 && check dead alive "dead pid reads dead"
 liveness_node_alive "" && echo "pass" >/dev/null || check alive dead "empty pid is not a death"
 
+# A post-unwind recovery has two phases: the CL refetches the gap, then the EL
+# re-executes it. The refetch counter stops at its total when it completes, so a
+# gate that only watches it calls the whole execution phase stalled.
+liveness_recovery_advancing 100 140 5000 5000 && echo ok >/dev/null || check advancing stalled "refetch advancing counts"
+liveness_recovery_advancing 140 140 5000 5200 && echo ok >/dev/null || check advancing stalled "head advancing counts once the refetch is done"
+liveness_recovery_advancing 140 140 5200 5200 && check stalled advancing "neither advancing is stalled"
+liveness_recovery_advancing "" "" 5000 5200 && echo ok >/dev/null || check advancing stalled "a head that advances counts with no refetch counter yet"
+liveness_recovery_advancing 140 100 5000 5000 && check stalled advancing "a refetch counter that falls back is not progress"
+
 if [[ $fails -gt 0 ]]; then
     echo "$fails failure(s)"
     exit 1

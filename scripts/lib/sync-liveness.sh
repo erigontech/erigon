@@ -59,3 +59,17 @@ liveness_node_alive() {
     fi
     kill -0 "$pid" 2>/dev/null
 }
+
+# True while a post-unwind recovery is still doing work. The recovery runs in two
+# phases — the CL refetches the gap, then the EL re-executes it — and the refetch
+# counter necessarily stops at its total when the first phase ends, so watching it
+# alone reports the whole execution phase as stalled. The head is the only progress
+# that phase makes. An empty refetch counter means the CL has not reported one yet,
+# which is not a stall either. Args: prev_refetch cur_refetch prev_head cur_head.
+liveness_recovery_advancing() {
+    local prev_refetch="$1" cur_refetch="$2" prev_head="$3" cur_head="$4"
+    if [[ -n "$prev_refetch" && -n "$cur_refetch" && "$prev_refetch" -ge 0 && "$cur_refetch" -gt "$prev_refetch" ]]; then
+        return 0
+    fi
+    [[ "$cur_head" -gt "$prev_head" ]]
+}
