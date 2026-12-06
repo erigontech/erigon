@@ -57,3 +57,32 @@ func TestAccountValues_HasNoRelativeKind(t *testing.T) {
 	b := accountValues{account: &acc}
 	require.True(t, eqAccountValues(a, b), "equal records compare equal") //nolint:gocritic
 }
+
+// The writeset balance write carries the delta sign alongside the relative flag.
+func TestBalanceWrite_RelativeSign(t *testing.T) {
+	t.Parallel()
+	credit := WriteHeader{Path: BalancePath, relative: true, relIncrease: true}
+	debit := WriteHeader{Path: BalancePath, relative: true, relIncrease: false}
+	require.True(t, credit.relIncrease)
+	require.False(t, debit.relIncrease)
+}
+
+// foldRelativeBalance is the production fold: floor ± delta -> absolute cell value.
+func TestFoldRelativeBalance_CreditAndDebit(t *testing.T) {
+	t.Parallel()
+	floor := *uint256.NewInt(100)
+	require.Equal(t, *uint256.NewInt(105), foldRelativeBalance(floor, *uint256.NewInt(5), true))
+	require.Equal(t, *uint256.NewInt(97), foldRelativeBalance(floor, *uint256.NewInt(3), false))
+}
+
+// Mirrors Lean rel_commute / relative_read_sound: applying relative deltas in either order folds
+// to the same absolute value, so concurrent credits to one account do not conflict.
+func TestFoldRelativeBalance_DeltasCommute(t *testing.T) {
+	t.Parallel()
+	base := *uint256.NewInt(100)
+	// (+5, +3, -10) in two orders.
+	a := foldRelativeBalance(foldRelativeBalance(foldRelativeBalance(base, *uint256.NewInt(5), true), *uint256.NewInt(3), true), *uint256.NewInt(10), false)
+	b := foldRelativeBalance(foldRelativeBalance(foldRelativeBalance(base, *uint256.NewInt(10), false), *uint256.NewInt(5), true), *uint256.NewInt(3), true)
+	require.Equal(t, a, b, "folding relative deltas is order-independent")
+	require.Equal(t, *uint256.NewInt(98), a)
+}

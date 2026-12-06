@@ -738,6 +738,9 @@ type WriteHeader struct {
 	// commutative delta on the read-only base, folded to the absolute version-map value at
 	// apply; absolute (the default) sets the value. The version-map cell is always absolute.
 	relative bool
+	// relIncrease is the sign of a relative balance delta: Val is the magnitude, relIncrease
+	// its direction (a credit when true, a debit when false). Meaningful only when relative.
+	relIncrease bool
 }
 
 func (h WriteHeader) String() string {

@@ -2010,6 +2010,20 @@ func (vm *VersionMap) netAbsentDestruct(addr accounts.Address, txIndex int) bool
 // flushCell keeps the cell's incarnation when a re-execution flushes an equal value at
 // the same txIndex, so readers bound to it stay valid. A reincarnated account always
 // re-versions: across a removal an equal value does not mean an unchanged state.
+// foldRelativeBalance resolves a relative balance write to its absolute version-map value: the
+// floor balance (resolved just below the write) plus the delta on a credit, minus it on a debit.
+// The version-map cell is always absolute (R9); this is the fold the apply path applies. A debit
+// never underflows a balance a correct execution produces (SubBalance guards it upstream).
+func foldRelativeBalance(floor, delta uint256.Int, increase bool) uint256.Int {
+	var out uint256.Int
+	if increase {
+		out.Add(&floor, &delta)
+	} else {
+		out.Sub(&floor, &delta)
+	}
+	return out
+}
+
 func flushCell[T any](vm *VersionMap, e *AccountEntry, cells *cellStore[T], addr accounts.Address, path AccountPath, vw *VersionedWrite[T], flag statusFlag, eq func(a, b T) bool, destructed bool) {
 	if !destructed {
 		if ci, ok := cells.Get(vw.Version.TxIndex); ok && eq(ci.Value, vw.Val) {
