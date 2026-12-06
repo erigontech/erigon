@@ -61,11 +61,8 @@ type logIndexKey struct {
 	key   common.Hash
 }
 
-// firstInTx records k in seen and reports whether it was new; a nil seen does no dedup.
+// firstInTx records k in seen and reports whether it was new.
 func firstInTx(seen map[logIndexKey]struct{}, k logIndexKey) bool {
-	if seen == nil {
-		return true
-	}
 	if _, ok := seen[k]; ok {
 		return false
 	}
@@ -419,25 +416,26 @@ func (rs *StateV3) applyLogsAndTraces4(tx kv.TemporalTx, txNum uint64, receipt *
 	// A tx's logs repeat the same addresses and topics; each repeat would cost an ETL entry and an index put.
 	var seen map[logIndexKey]struct{}
 	if len(logs) > 1 {
-		if len(rs.logKeys) > 256 {
-			rs.logKeys = nil // clear costs the map's capacity, which a large tx leaves behind
-		}
 		if rs.logKeys == nil {
 			rs.logKeys = map[logIndexKey]struct{}{}
 		}
-		clear(rs.logKeys)
 		seen = rs.logKeys
+		defer func() {
+			if len(seen) > 256 {
+				rs.logKeys = nil // clear costs the map's capacity, which a large tx leaves behind
+			} else {
+				clear(seen)
+			}
+		}()
 	}
 	for _, lg := range logs {
-		addrKey := logIndexKey{}
-		copy(addrKey.key[:], lg.Address[:])
-		if firstInTx(seen, addrKey) {
+		if seen == nil || firstInTx(seen, logIndexKey{key: lg.Address.Hash()}) {
 			if err := domains.IndexAdd(kv.LogAddrIdx, lg.Address[:], txNum); err != nil {
 				return err
 			}
 		}
 		for i := range lg.Topics {
-			if !firstInTx(seen, logIndexKey{topic: true, key: lg.Topics[i]}) {
+			if seen != nil && !firstInTx(seen, logIndexKey{topic: true, key: lg.Topics[i]}) {
 				continue
 			}
 			if err := domains.IndexAdd(kv.LogTopicIdx, lg.Topics[i][:], txNum); err != nil {
