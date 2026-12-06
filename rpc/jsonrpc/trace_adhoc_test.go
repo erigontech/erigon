@@ -3895,3 +3895,26 @@ func TestTraceCallConfigUnknownMemberErrorIsBounded(t *testing.T) {
 	require.Error(t, err)
 	require.Less(t, len(err.Error()), 256)
 }
+
+func TestTraceCallConfigRejectsUnknownTracerConfigMember(t *testing.T) {
+	var c TraceCallConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"tracerConfig":{"includePrecompile":true}}`), &c))
+	_, err := parseOeTracerConfig((*config.TraceConfig)(&c))
+	require.Error(t, err, "a misspelled tracerConfig member is silently ignored")
+	var rpcErr rpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+}
+
+func TestTraceCallConfigAcceptsKnownTracerConfigMember(t *testing.T) {
+	for _, in := range []string{
+		`{"tracerConfig":{"includePrecompiles":true}}`,
+		`{"tracerConfig":{"IncludePrecompiles":true}}`,
+	} {
+		var c TraceCallConfig
+		require.NoError(t, json.Unmarshal([]byte(in), &c), in)
+		cfg, err := parseOeTracerConfig((*config.TraceConfig)(&c))
+		require.NoError(t, err, in)
+		require.True(t, cfg.IncludePrecompiles, in)
+	}
+}
