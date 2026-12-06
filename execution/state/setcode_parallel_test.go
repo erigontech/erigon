@@ -349,8 +349,8 @@ func TestGetDelegatedDesignation_TracksSplitCodePublish(t *testing.T) {
 	require.Equal(t, VersionInvalid, validity)
 }
 
-// The stored hash is deliberately not keccak(code): a call must take the hash
-// from the same read as the code, not hash the bytes again.
+// The stored hash deliberately differs from keccak(code) to verify that an
+// initial full-code read returns the hash from the account record.
 func TestResolveCodeTakesTheHashFromTheRead(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xC0, 0xDE})

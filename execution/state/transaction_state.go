@@ -945,9 +945,10 @@ func (ts *TransactionState) GetCommittedCodeHash(addr accounts.Address) (account
 	return hash, nil
 }
 
-// ResolveCode returns the code a call to addr executes. With followDelegation set, it follows an
-// EIP-7702 delegation; otherwise a delegation designator is ordinary code. The code hash comes
-// from the same read as the code.
+// ResolveCode returns the code a call to addr executes. It follows one EIP-7702
+// delegation when followDelegation is set and treats the designator as ordinary
+// code otherwise. The hash comes from the code read, which can span two state
+// versions during speculative execution.
 func (ts *TransactionState) ResolveCode(addr accounts.Address, followDelegation bool) (accounts.Code, error) {
 	// committed=false so the tx's own writes (e.g. EIP-7702 authorization) are
 	// visible rather than stale delegation code from the version map.
