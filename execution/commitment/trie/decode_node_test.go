@@ -72,9 +72,16 @@ func TestDecodeStateNode(t *testing.T) {
 	n, _, err = DecodeStateNode(account(field(8), field(32), storageRoot[:], codeHash), 2, false)
 	require.NoError(t, err)
 	require.Equal(t, uint64(math.MaxUint64), n.(*ShortNode).Val.(*AccountNode).Nonce)
-	n, _, err = DecodeStateNode(value(field(32)), 66, true)
+	n, _, err = DecodeStateNode(leafOf(t, testAccount(1, uint256.Int{}).RLP()), 2, false)
 	require.NoError(t, err)
-	require.Equal(t, ValueNode(field(32)), n.(*ShortNode).Val)
+	acc = n.(*ShortNode).Val.(*AccountNode)
+	require.Equal(t, empty.RootHash, acc.Root)
+	require.Nil(t, acc.Storage)
+	for _, v := range [][]byte{{0x05}, {0x85}, field(32)} {
+		n, _, err = DecodeStateNode(value(v), 66, true)
+		require.NoError(t, err)
+		require.Equal(t, ValueNode(v), n.(*ShortNode).Val)
+	}
 
 	blank := slices.Repeat([]any{[]byte{}}, 17)
 	branch := slices.Clone(blank)
@@ -137,6 +144,7 @@ func TestDecodeStateNode(t *testing.T) {
 		"extension to nothing":       {encodeList(t, []byte{0x11}, []byte{}), 0, false, "extension ending at a <nil>"},
 		"extension to a leaf":        {encodeList(t, []byte{0x11}, rlp.RawValue(encodeList(t, []byte{0x31}, []byte{1}))), 126, true, "extension ending at a *trie.ShortNode"},
 		"extension without nibbles":  {encodeList(t, []byte{0}, h[:]), 0, false, "extension without nibbles"},
+		"extension key padding":      {encodeList(t, []byte{0x05, 0x11}, h[:]), 0, false, "canonical"},
 		"keyless":                    {encodeList(t, []byte{}, h[:]), 0, false, "without a key"},
 		"oversized":                  {oversized, 0, false, "over 532"},
 		"long storage value":         {value(field(33)), 66, true, "storage value of 33 bytes"},
@@ -153,6 +161,7 @@ func TestDecodeStateNode(t *testing.T) {
 		"short root":                 {account(field(8), field(32), storageRoot[:31], codeHash), 2, false, "account leaf"},
 		"fifth field":                {account(field(8), field(32), storageRoot[:], codeHash, []byte{}), 2, false, "account leaf"},
 		"padded nonce":               {account([]byte{0, 1}, field(32), storageRoot[:], codeHash), 2, false, "account leaf"},
+		"zero storage root":          {leafOf(t, testAccount(1, uint256.Int{}, withRoot(common.Hash{})).RLP()), 2, false, "canonical"},
 	}
 	for _, val := range []string{"f8", "b8", "f901", "c301b901", "c28501", "c2c501", "c0", "c3010203"} {
 		cases["account "+val] = refused{leafOf(t, common.FromHex(val)), 2, false, "account leaf"}
