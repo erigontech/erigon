@@ -2740,6 +2740,9 @@ func testIntermediateRoots(t *testing.T, v3 bool, cfg *chain.Config) {
 				send(block, &to, 1, 21000, nil)
 			}
 		}
+		if i == 2 {
+			block.AddWithdrawal(&types.Withdrawal{Address: common.Address{0x77}, Amount: 1})
+		}
 	})
 	require.NoError(t, err)
 	require.NoError(t, m.InsertChain(chain))
@@ -2752,16 +2755,31 @@ func testIntermediateRoots(t *testing.T, v3 bool, cfg *chain.Config) {
 		return newDebugApiForTest(m)
 	}
 
-	var block1 common.Hash
+	// The roots are read through the RPC server, with the block hash only.
+	serve := func(api *DebugAPIImpl) *rpc.Client {
+		server := rpc.NewServer(50, false, false, true, log.New(), 100)
+		require.NoError(t, server.RegisterName("debug", PrivateDebugAPI(api)))
+		client := rpc.DialInProc(server, log.New())
+		t.Cleanup(func() {
+			client.Close()
+			server.Stop()
+		})
+		return client
+	}
+
+	var emptyBlock common.Hash // refused like any other block
 	require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) (err error) {
-		block1, err = rawdb.ReadCanonicalHash(tx, 1)
+		emptyBlock, err = rawdb.ReadCanonicalHash(tx, 2)
 		return err
 	}))
-	_, err = setCommitmentHistory(false).IntermediateRoots(ctx, block1, nil)
-	requirePrunedProofError(t, err)
+	var refused rpc.Error
+	err = serve(setCommitmentHistory(false)).CallContext(ctx, new([]common.Hash), "debug_intermediateRoots", emptyBlock)
+	require.ErrorAs(t, err, &refused)
+	require.Equal(t, 4444, refused.ErrorCode())
 	require.ErrorContains(t, err, "requires commitment history")
 
 	api := setCommitmentHistory(true)
+	client := serve(api)
 	tx, err := m.DB.BeginTemporalRo(ctx)
 	require.NoError(t, err)
 	defer tx.Rollback()
@@ -2770,33 +2788,30 @@ func testIntermediateRoots(t *testing.T, v3 bool, cfg *chain.Config) {
 	require.NoError(t, err)
 	_, err = api.IntermediateRoots(ctx, genesis.Hash(), nil)
 	require.EqualError(t, err, "genesis is not traceable")
-	_, err = api.IntermediateRoots(ctx, common.Hash{1}, nil)
-	require.ErrorAs(t, err, new(rpc.BlockNotFoundErr))
 
-	var txs int
+	var txs, withdrawals int
 	for n := uint64(1); ; n++ {
 		block, err := m.BlockReader.BlockByNumber(ctx, tx, n)
 		require.NoError(t, err)
 		if block == nil {
 			break
 		}
-		roots, err := api.IntermediateRoots(ctx, block.Hash(), nil)
-		require.NoError(t, err)
+		var roots []common.Hash
+		require.NoError(t, client.CallContext(ctx, &roots, "debug_intermediateRoots", block.Hash()))
 		require.NotNil(t, roots, "block %d", n) // an empty block has an empty list, not null
-		require.Len(t, roots, len(block.Transactions()), "block %d", n)
+		require.Equal(t, stateRootsAfterEachTx(t, api, tx, block), roots, "block %d", n)
 		txs += len(roots)
-		require.Empty(t, block.Withdrawals())
-		if len(roots) > 0 {
+		if len(roots) > 0 && len(block.Withdrawals()) == 0 {
 			require.Equal(t, block.Root(), roots[len(roots)-1], "block %d", n)
-		}
-		minTxNum, err := api._txNumReader.Min(ctx, tx, n)
-		require.NoError(t, err)
-		for i, root := range roots {
-			// Transaction i runs at minTxNum+1+i, so the state after it is the state as of the next txNum.
-			require.Equal(t, stateRootAsOf(t, tx, minTxNum+2+uint64(i)), root, "block %d tx %d", n, i)
+		} else if len(roots) > 0 {
+			// The withdrawals run after the last transaction: the header root has them, and the last root, the
+			// state as of the block's last txNum, does not.
+			require.NotEqual(t, block.Root(), roots[len(roots)-1], "block %d", n)
+			withdrawals++
 		}
 	}
 	require.Equal(t, 23, txs)
+	require.Equal(t, 1, withdrawals)
 
 	// The creation in block 6 ran and cleared the storage that the contract's address had in the genesis.
 	key := dbutils.GenerateStoragePlainKey(contract, common.Hash{5})
@@ -2851,15 +2866,96 @@ func stateRootAsOf(t *testing.T, tx kv.TemporalTx, txNum uint64) common.Hash {
 	return accountTrie.Hash()
 }
 
-// TestIntermediateRootsTimeout pins that a replay past the EVM timeout ends with the abort error. The block's only
-// transaction runs about 80 ms of pairing checks, far past the 1 ms timeout and a timer tick on Windows,
-// whose clock moves only on the tick, so the result does not depend on the clock's resolution.
+// stateRootsAfterEachTx rebuilds the state root after each transaction of the block: transaction i runs at
+// minTxNum+1+i, so the state after it is the state as of the next txNum.
+func stateRootsAfterEachTx(t *testing.T, api *DebugAPIImpl, tx kv.TemporalTx, block *types.Block) []common.Hash {
+	t.Helper()
+	minTxNum, err := api._txNumReader.Min(t.Context(), tx, block.NumberU64())
+	require.NoError(t, err)
+	roots := make([]common.Hash, len(block.Transactions()))
+	for i := range roots {
+		roots[i] = stateRootAsOf(t, tx, minTxNum+2+uint64(i))
+	}
+	return roots
+}
+
+// Before EIP-158 a call keeps the empty account it creates, and before Byzantium every receipt has the state root after
+// its transaction, which the receipts path computes on its own.
+func TestIntermediateRootsPreByzantium(t *testing.T) {
+	runCommitmentV3Tests(t, testIntermediateRootsPreByzantium)
+}
+
+func testIntermediateRootsPreByzantium(t *testing.T, v3 bool) {
+	previousSchema := statecfg.Schema
+	statecfg.EnableHistoricalCommitment()
+	t.Cleanup(func() { statecfg.Schema = previousSchema })
+	// A call stores 3 in slot 2, a call with data self-destructs the contract. Slots 0 and 1 are in the genesis.
+	contract := common.Address{0xcc}
+	gspec := &types.Genesis{Config: delayedSpuriousDragonConfig(), Alloc: types.GenesisAlloc{
+		testAddr: {Balance: new(big.Int).Mul(big.NewInt(100), big.NewInt(common.Ether))},
+		contract: {Code: common.FromHex("0x36600a576003600255005b33ff"), Storage: map[common.Hash]common.Hash{{}: {31: 1}, {31: 1}: {31: 2}}},
+	}}
+	m := execmoduletester.New(t, execmoduletester.WithKey(testKey), execmoduletester.WithoutSystemContracts(),
+		execmoduletester.WithGenesisSpec(gspec))
+	send := func(block *blockgen.BlockGen, to common.Address, value uint64, data []byte) {
+		txn := types.NewTransaction(block.TxNonce(testAddr), to, uint256.NewInt(value), 100_000, uint256.NewInt(1_000_000_000), data)
+		signed, err := types.SignTx(txn, *types.LatestSignerForChainID(nil), testKey)
+		require.NoError(t, err)
+		block.AddTx(signed)
+	}
+	emptyAccount := common.Address{0xe1}
+	chain, err := m.GenerateChain(3, func(i int, block *blockgen.BlockGen) {
+		switch i {
+		case 0:
+			send(block, contract, 0, nil) // slot 2, a block before the self-destruct
+			send(block, emptyAccount, 0, nil)
+		case 1:
+			send(block, contract, 0, []byte{1})
+			send(block, contract, 1, nil) // funds the destroyed address again
+			send(block, common.Address{0xe2}, 0, nil)
+		case 2: // Spurious Dragon: the touched empty account goes, and a call to a missing one creates none
+			send(block, emptyAccount, 0, nil)
+			send(block, common.Address{0xe3}, 0, nil)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chain))
+	requireCommitmentVariant(t, m, v3)
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
+	api := newDebugApiForTest(m)
+	tx, err := m.DB.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	for _, block := range chain.Blocks {
+		roots, err := api.IntermediateRoots(t.Context(), block.Hash(), nil)
+		require.NoError(t, err)
+		require.Equal(t, stateRootsAfterEachTx(t, api, tx, block), roots, "block %d", block.NumberU64())
+		receipts, err := api.getReceipts(t.Context(), tx, block)
+		require.NoError(t, err)
+		for i, receipt := range receipts {
+			require.Equal(t, roots[i][:], receipt.PostState, "block %d tx %d", block.NumberU64(), i)
+		}
+	}
+}
+
+// TestIntermediateRootsTimeout pins that the EVM timeout ends a replay or a fold with the abort error. The first
+// block's only transaction runs about 80 ms of pairing checks, far past the 1 ms timeout and a timer tick on Windows,
+// whose clock moves only on the tick, so the result does not depend on the clock's resolution. The second block's only
+// transaction creates a contract over 10,000 stored slots, which its fold reads and clears for far longer than the
+// replay takes.
 func TestIntermediateRootsTimeout(t *testing.T) {
 	previousSchema := statecfg.Schema
 	statecfg.EnableHistoricalCommitment()
 	t.Cleanup(func() { statecfg.Schema = previousSchema })
+	slots := map[common.Hash]common.Hash{}
+	for i := range 10_000 {
+		slots[common.BigToHash(big.NewInt(int64(i)))] = common.Hash{31: 1}
+	}
 	gspec := &types.Genesis{Config: chain.TestChainOsakaConfig.Copy(), GasLimit: 30_000_000, Alloc: types.GenesisAlloc{
-		testAddr: {Balance: new(big.Int).Mul(big.NewInt(100), big.NewInt(common.Ether))},
+		testAddr:                         {Balance: new(big.Int).Mul(big.NewInt(100), big.NewInt(common.Ether))},
+		types.CreateAddress(testAddr, 1): {Balance: big.NewInt(1), Storage: slots},
 	}}
 	m := execmoduletester.New(t, execmoduletester.WithKey(testKey), execmoduletester.WithGenesisSpec(gspec))
 	// The generators of G1 and G2 (EIP-197 encoding); every pair is checked and multiplied into the product.
@@ -2869,10 +2965,15 @@ func TestIntermediateRootsTimeout(t *testing.T) {
 		"090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b" +
 		"12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa")
 	pairing := common.BytesToAddress([]byte{8})
-	txn, err := types.SignTx(types.NewTransaction(0, pairing, uint256.NewInt(0), 16_000_000, uint256.NewInt(1_000_000_000_000), bytes.Repeat(pair, 400)),
-		*types.LatestSignerForChainID(nil), testKey)
-	require.NoError(t, err)
-	chain, err := m.GenerateChain(1, func(_ int, block *blockgen.BlockGen) { block.AddTx(txn) })
+	txns := []types.Transaction{
+		types.NewTransaction(0, pairing, uint256.NewInt(0), 16_000_000, uint256.NewInt(1_000_000_000_000), bytes.Repeat(pair, 400)),
+		types.NewContractCreation(1, uint256.NewInt(0), 100_000, uint256.NewInt(1_000_000_000_000), nil),
+	}
+	chain, err := m.GenerateChain(2, func(i int, block *blockgen.BlockGen) {
+		txn, err := types.SignTx(txns[i], *types.LatestSignerForChainID(nil), testKey)
+		require.NoError(t, err)
+		block.AddTx(txn)
+	})
 	require.NoError(t, err)
 	require.NoError(t, m.InsertChain(chain))
 	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
@@ -2880,8 +2981,10 @@ func TestIntermediateRootsTimeout(t *testing.T) {
 	}))
 	api := newDebugApiForTest(m)
 	api.evmCallTimeout = time.Millisecond
-	_, err = api.IntermediateRoots(t.Context(), chain.TopBlock.Hash(), nil)
-	require.EqualError(t, err, "execution aborted (timeout = 1ms)")
+	for _, block := range chain.Blocks {
+		_, err = api.IntermediateRoots(t.Context(), block.Hash(), nil)
+		require.EqualError(t, err, "execution aborted (timeout = 1ms)", "block %d", block.NumberU64())
+	}
 }
 
 func TestIntermediateRootsPrunedCommitmentHistory(t *testing.T) {

@@ -34,8 +34,6 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/rawdb"
-	"github.com/erigontech/erigon/db/state/execctx"
-	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -966,6 +964,9 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 	if block == nil {
 		return nil, fmt.Errorf("block %d not found", blockNum)
 	}
+	if len(block.Transactions()) == 0 {
+		return []common.Hash{}, nil
+	}
 	chainConfig, err := api.chainConfig(ctx, tx)
 	if err != nil {
 		return nil, err
@@ -992,8 +993,7 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 	// History keeps the block-start trie until the block's last txNum, so each root folds only
 	// the keys its transaction wrote into the branches the previous folds wrote in memory.
 	sdCtx := domains.GetCommitmentContext()
-	trie := blockTrieReader{commitmentdb.NewHistoryStateReader(tx, minTxNum), domains}
-	sdCtx.SetStateReader(commitmentdb.NewCommitmentSplitStateReader(trie, commitmentdb.NewHistoryStateReader(tx, minTxNum), false))
+	sdCtx.SetStateReader(newHistoryCommitmentOnlyReader(tx, domains, minTxNum, minTxNum))
 	latestTxNum, seekBlockNum, err := domains.SeekCommitment(ctx, tx)
 	if err != nil {
 		return nil, err
@@ -1004,6 +1004,12 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 
 	ctx, storeEVM, stopEVMTimeout := setupEVMTimeout(ctx, api.evmCallTimeout)
 	defer stopEVMTimeout()
+	// The timeout also stops a fold, which then fails with the context's error: report it as a timed-out replay.
+	defer func() {
+		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = fmt.Errorf("execution aborted (timeout = %v)", api.evmCallTimeout)
+		}
+	}()
 	// The block is replayed only to learn which keys each transaction wrote; their values are
 	// read from history. The first root also folds the block's initial system call.
 	written := writtenKeys{keys: map[string]struct{}{}}
@@ -1040,13 +1046,18 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 			return nil, err
 		}
 		txNum := minTxNum + 1 + uint64(i)
-		sdCtx.SetStateReader(commitmentdb.NewCommitmentSplitStateReader(trie, commitmentdb.NewHistoryStateReader(tx, txNum+1), false))
+		sdCtx.SetStateReader(newHistoryCommitmentOnlyReader(tx, domains, minTxNum, txNum+1))
 		for _, addr := range written.created {
-			// The executor clears the old storage of a created contract; fold those slots as well.
-			if err := visitStorageSlotsAsOf(ctx, tx, addr[:], txNum, func(k []byte) bool {
-				written.keys[string(k)] = struct{}{}
-				return true
-			}); err != nil {
+			// The executor clears the old storage of a created contract; fold those slots as well. Deleting an
+			// account deletes its storage, so an address without an account before the transaction has none.
+			acc, _, err := tx.GetAsOf(kv.AccountsDomain, addr[:], txNum)
+			if err == nil && len(acc) > 0 {
+				err = visitStorageSlotsAsOf(ctx, tx, addr[:], txNum, func(k []byte) bool {
+					written.keys[string(k)] = struct{}{}
+					return true
+				})
+			}
+			if err != nil {
 				return nil, err
 			}
 		}
@@ -1066,32 +1077,11 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 	return roots, nil
 }
 
-// blockTrieReader reads the commitment branches written by this request's earlier folds, then the
-// block-start trie from history.
-type blockTrieReader struct {
-	*commitmentdb.HistoryStateReader
-	sd *execctx.SharedDomains
-}
-
-func (r blockTrieReader) Read(d kv.Domain, key []byte, stepSize uint64) ([]byte, kv.Step, error) {
-	if v, _, ok := r.sd.GetLatestFromMemory(d, key); ok {
-		return v, 0, nil
-	}
-	return r.HistoryStateReader.Read(d, key, stepSize)
-}
-
-func (r blockTrieReader) Clone(tx kv.TemporalTx) commitmentdb.StateReader {
-	return blockTrieReader{commitmentdb.NewHistoryStateReader(tx, r.AsOf()), r.sd}
-}
-
-func (r blockTrieReader) CloneForWorker(_ context.Context, tx kv.TemporalTx) commitmentdb.StateReader {
-	return r.Clone(tx)
-}
-
 // writtenKeys records the account and storage keys a replayed transaction writes, and the contracts it creates, whose
 // old storage the executor clears. Every written account ends in UpdateAccountData or DeleteAccount, so code adds no
 // key, and the trie drops a deleted account's storage with it.
 type writtenKeys struct {
+	state.NoopWriter
 	keys    map[string]struct{}
 	created []common.Address
 }
@@ -1099,10 +1089,6 @@ type writtenKeys struct {
 func (w *writtenKeys) UpdateAccountData(address accounts.Address, _, _ *accounts.Account) error {
 	addr := address.Value()
 	w.keys[string(addr[:])] = struct{}{}
-	return nil
-}
-
-func (w *writtenKeys) UpdateAccountCode(accounts.Address, uint64, accounts.CodeHash, []byte) error {
 	return nil
 }
 
