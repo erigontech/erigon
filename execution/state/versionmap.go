@@ -2639,6 +2639,14 @@ func wipedByDestruct(path AccountPath) bool {
 	return path == ValuesPath || path == BalancePath || path == NoncePath || path == CodeSizePath || path == StoragePath
 }
 
+// recordOverride reports whether a field read can be served by the account record
+// (ValuesPath) when the field has no cell of its own — the balance/nonce/code-hash fields the
+// read path composes from the record (read_paths.go). Storage and code read straight from the
+// state reader, so they are never record-served.
+func recordOverride(path AccountPath) bool {
+	return path == BalancePath || path == NoncePath || path == CodeHashPath
+}
+
 // liveStorageValue is the validator's storage reader. Storage is the one path that needs a
 // dedicated live reader: a slot's wipe after a destruct or a creation is a lifecycle verdict
 // ReadStorage alone does not carry. wipe reports whether a destruct or a creation below the
@@ -2694,7 +2702,7 @@ func eqAccountValues(a, b accountValues) bool {
 // validateReadImpl is the recursive validation core. Cross-validate probes pass
 // recursive=true: a synthetic probe carries no recorded value of its own and must not
 // invalidate on a bare Done entry.
-func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path AccountPath, key accounts.StorageKey, source ReadSource, version Version, fromRecord bool,
+func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path AccountPath, key accounts.StorageKey, source ReadSource, version Version,
 	rr ReadResult,
 	checkVersion func(readVersion, writeVersion Version) VersionValidity,
 	traceInvalid bool, tracePrefix string, recursive bool,
@@ -2746,7 +2754,7 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 			// destruct cross-checks so a concurrent lower-tx create or SELFDESTRUCT invalidates it.
 			if valid == VersionValid && path == ValuesPath && rr.Version().TxIndex == originIndex {
 				valid = vm.validateReadImpl(txIndex, addr, SelfDestructPath, accounts.StorageKey{}, StorageRead,
-					version, false, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+					version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
 			}
 			// A lower tx that re-creates the account (createContract) over a seeded
 			// empty-removal keeps it present: the floor record advances past the origin
@@ -2813,12 +2821,16 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 		}
 	case MVReadResultNone:
 		switch {
-		case source == MapRead && fromRecord:
-			// The field has no cell of its own, so the record (ValuesPath) served the read;
-			// validate it against the record. A read a since-dropped field cell served is
-			// not fromRecord and falls through to invalid.
+		case source == MapRead && recordOverride(path):
+			// A balance/nonce/code-hash field with no cell of its own: validate it against the
+			// account record (ValuesPath) at the read's recorded version. One value per version
+			// (R8) makes the field value a function of that version regardless of which carrier
+			// served the read, so no "served by the record" flag is needed; the field-path guard
+			// is the one-level recursion terminator (ValuesPath is not a record-servable field).
+			// If ValuesPath does not resolve to the recorded version — a since-dropped field cell
+			// — the recursive call returns invalid.
 			valid = vm.validateReadImpl(txIndex, addr, ValuesPath, accounts.StorageKey{}, source,
-				version, false, vm.ReadStatus(addr, ValuesPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+				version, vm.ReadStatus(addr, ValuesPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
 		case source != StorageRead:
 			valid = VersionInvalid
 		default:
@@ -2830,16 +2842,16 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 				// at base and after, so the base read is not stale — invalidating it livelocked).
 				if path != ValuesPath {
 					if valid = vm.validateReadImpl(txIndex, addr, ValuesPath, accounts.StorageKey{}, source,
-						version, false, vm.ReadStatus(addr, ValuesPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true); valid == VersionValid {
+						version, vm.ReadStatus(addr, ValuesPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true); valid == VersionValid {
 						valid = vm.validateReadImpl(txIndex, addr, SelfDestructPath, accounts.StorageKey{}, source,
-							version, false, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+							version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
 					} else {
 						vm.validateReadImpl(txIndex, addr, SelfDestructPath, accounts.StorageKey{}, source,
-							version, false, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+							version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
 					}
 				} else {
 					valid = vm.validateReadImpl(txIndex, addr, SelfDestructPath, accounts.StorageKey{}, source,
-						version, false, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
+						version, vm.ReadStatus(addr, SelfDestructPath, accounts.StorageKey{}, txIndex), checkVersion, traceInvalid, tracePrefix, true)
 				}
 			}
 		}
@@ -2952,7 +2964,7 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 		if (hdr.Version.TxIndex == originIndex || hdr.Source == StorageRead && hdr.Version == UnknownVersion) && vm.hasNoCells(addr, path) {
 			return VersionValid
 		}
-		return vm.validateReadImpl(txIdx, addr, path, accounts.NilKey, hdr.Source, hdr.Version, hdr.fromRecord,
+		return vm.validateReadImpl(txIdx, addr, path, accounts.NilKey, hdr.Source, hdr.Version,
 			vm.ReadStatus(addr, path, accounts.NilKey, txIdx), checkVersion, traceInvalid, tracePrefix, false)
 	}
 
@@ -2994,7 +3006,7 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 			if wipe == wipeCreate && rr.resolved() && tr.Version.TxIndex == originIndex && tr.Val.IsZero() {
 				continue
 			}
-			if !ok(vm.validateReadImpl(txIdx, a, StoragePath, k, tr.Source, tr.Version, false, rr, checkVersion, traceInvalid, tracePrefix, false)) {
+			if !ok(vm.validateReadImpl(txIdx, a, StoragePath, k, tr.Source, tr.Version, rr, checkVersion, traceInvalid, tracePrefix, false)) {
 				return
 			}
 		}

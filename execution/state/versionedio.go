@@ -70,11 +70,10 @@ const (
 // that produced the value and the tier it came from.  Shared by every
 // per-path read via embedding in VersionedRead.
 type ReadHeader struct {
-	Source     ReadSource
-	Version    Version
-	internal   bool // conflict-detection only; excluded from the block access list
-	fromRecord bool // a field read the account record served, as the field had no cell
-	accSource  AccountSource
+	Source    ReadSource
+	Version   Version
+	internal  bool // conflict-detection only; excluded from the block access list
+	accSource AccountSource
 }
 
 // VersionedRead is a single versioned read.  The per-path map it lives in fixes

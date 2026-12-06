@@ -640,7 +640,6 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 			if readAccount != nil {
 				hdr.Source = accSource
 				hdr.Version = accVersion
-				hdr.fromRecord = true
 				// readAccountInternal returns non-nil only for a live account, so the
 				// wrapper reads the field directly with no stateObject alloc or deleted check.
 				r.account = readAccount
