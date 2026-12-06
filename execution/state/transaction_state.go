@@ -414,8 +414,9 @@ func NewPooled(stateReader StateReader) *TransactionState {
 	return ts
 }
 
-// ReleasePooled hands ts to the next NewPooled, or closes it when it grew too
-// large to keep.
+// ReleasePooled hands ts to the next NewPooled or AcquireExec, keeping its read-set
+// maps, or closes it when it grew too large to keep. Use it only when ts.reads never
+// escapes the state.
 func ReleasePooled(ts *TransactionState) {
 	if ts.journal == nil { // closed
 		return
@@ -431,7 +432,7 @@ func ReleasePooled(ts *TransactionState) {
 // parallel path (conflict detection on, unlike NewPooled), bound to the block's shared
 // store bs (a private empty store when bs is nil) and to the transaction's (blockNum,
 // txIndex) context. Release it with ReleaseExec once the result's reads/writes are
-// extracted.
+// extracted, or with ReleasePooled when its reads never escape.
 func AcquireExec(stateReader StateReader, bs *BlockState, blockNum uint64, txIndex int) *TransactionState {
 	ts, ok := tsPool.Get().(*TransactionState)
 	if !ok {
@@ -440,7 +441,7 @@ func AcquireExec(stateReader StateReader, bs *BlockState, blockNum uint64, txInd
 		ts.stateReader = stateReader
 		ts.codeAccess, _ = stateReader.(codeAccessTracker)
 	}
-	ts.blockNum, ts.txIndex = blockNum, txIndex
+	ts.WithTxContext(blockNum, txIndex)
 	if bs != nil {
 		ts.blockState = bs
 	}
@@ -478,7 +479,11 @@ func (ts *TransactionState) resetForPool(reuseReads bool) bool {
 	// instead of the empty set Reset installs. An executor run's reads escape into
 	// result.TxIn, so Reset's fresh empty set hands them over and this is skipped.
 	if reuseReads {
-		reads.clearForReuse()
+		// Skipped after ResetCallIO, which already cleared and pruned the maps.
+		if reads.entries() > 0 {
+			reads.clearForReuse()
+		}
+		reads.access = nil
 		ts.reads = reads
 	}
 	// Reset only bumps the probe epoch; a pooled ts would collect every
@@ -2404,9 +2409,8 @@ func (ts *TransactionState) WriteFlushedTo(writes *WriteSet, stateWriter StateWr
 }
 
 // WithTxContext binds a state to its transaction's (blockNum, txIndex) context and
-// returns it, so a per-tx state is created already positioned. Chain it onto a
-// constructor at the call site; it is the only way to set the context, which a state
-// otherwise carries unchanged from construction.
+// returns it. Chained onto a constructor it creates a per-tx state already positioned;
+// called on a live state it re-points that state to another transaction.
 func (ts *TransactionState) WithTxContext(blockNum uint64, txIndex int) *TransactionState {
 	ts.blockNum, ts.txIndex = blockNum, txIndex
 	// Bump the probe-cache generation so a state reused for another transaction
@@ -2952,6 +2956,17 @@ func (ts *TransactionState) ResetIO() {
 	ts.dep = UnknownDep
 	ts.recordAccess = false
 	ts.stateReadErr = nil
+}
+
+// ResetCallIO is ResetIO for a state whose reads never escape, such as an RPC
+// replay: the read set keeps its maps for the next tx or for ReleasePooled.
+func (ts *TransactionState) ResetCallIO() {
+	reads := ts.reads
+	ts.ResetIO()
+	if reads.entries() <= maxPooledEntries {
+		reads.clearForReuse()
+		ts.reads = reads
+	}
 }
 
 // ResetReads clears tracked reads without affecting writes.

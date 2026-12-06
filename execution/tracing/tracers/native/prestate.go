@@ -153,6 +153,7 @@ func newPrestateTracer(ctx *tracers.Context, cfg json.RawMessage) (*tracers.Trac
 			OnSystemCallStartV2: t.OnSystemCallStartV2,
 			OnTxEndV2:           t.OnTxEndV2,
 			OnOpcodeV2:          t.OnOpcodeV2,
+			OnOpcodeMask:        tracers.StateAccessOpcodes,
 			OnExitV2:            t.OnExitV2,
 			OnAccountRead:       t.OnAccountRead,
 		},

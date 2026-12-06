@@ -1386,6 +1386,21 @@ func (tx *MdbxTx) ClearTable(bucket string) error {
 	return tx.tx.Drop(mdbx.DBI(dbi), false)
 }
 
+// RecreateTable removes all rows and flags of the table. After a rollback the DB must be re-opened.
+func (tx *MdbxTx) RecreateTable(name string) error {
+	if err := tx.ClearTable(name); err != nil {
+		return err
+	}
+	dbi, err := tx.tx.OpenDBISimple(name, mdbx.Create) // mdbx changes the flags of an empty table
+	if err != nil {
+		return fmt.Errorf("recreate table: %s, %w", name, err)
+	}
+	cfg := tx.db.buckets[name]
+	cfg.DBI, cfg.Flags = kv.DBI(dbi), 0
+	tx.db.buckets[name] = cfg
+	return nil
+}
+
 // DeleteRange removes keys in [from, to) using mdbx's native bulk range-delete,
 // which cuts whole pages and branches out of the B-tree at once. to==nil deletes
 // through the last key. A non-zero limit deletes at most that many keys, the first

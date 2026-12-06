@@ -345,8 +345,10 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 			GrowthStep(16 * datasize.MB).
 			DBVerbosity(config.DatabaseVerbosity).RoTxsLimiter(roTxsLimiter).
 			WriteMap(config.MdbxWriteMap).
-			Readonly(readonly).
-			Exclusive(exclusive)
+			Readonly(readonly)
+		if exclusive {
+			opts = migrations.ExclusiveOpts(opts)
+		}
 
 		switch label {
 		case dbcfg.ChainDB:
@@ -408,13 +410,13 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 			db.Close()
 			db, err = openFunc(true)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("upgrade needs exclusive access, stop rpcdaemon and other users of %s: %w", dbPath, err)
 			}
 			err = migrator.Apply(db, migrationsDB, config.Dirs.DataDir, dbPath, logger)
+			db.Close()
 			if err != nil {
 				return nil, err
 			}
-			db.Close()
 			db, err = openFunc(false)
 			if err != nil {
 				return nil, err
