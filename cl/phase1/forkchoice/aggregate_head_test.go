@@ -204,7 +204,7 @@ func TestSlotVotesFromGossipAggregatesKeepHeadOnNodeWithoutValidators(t *testing
 			AttestationPropagationSlotRange: 32,
 			MaximumGossipClockDisparity:     clparams.ConfigDurationMSec(500 * time.Millisecond),
 		}
-		service := services.NewAggregateAndProofService(ctx, scenario.syncedData, forkChoice, clock, cfg, netCfg, opPool, false, verifier)
+		service := services.NewAggregateAndProofService(ctx, scenario.syncedData, forkChoice, clock, cfg, netCfg, opPool, false, verifier, false)
 
 		require.NoError(t, service.ProcessMessage(ctx, nil, aggregate))
 		select {

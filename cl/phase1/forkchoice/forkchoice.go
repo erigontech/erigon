@@ -112,6 +112,7 @@ type pendingEnvelopeRetryBooking struct {
 }
 
 type ForkChoiceStore struct {
+	fastConfirmation       *fastConfirmationTracker
 	timeMs                 atomic.Uint64
 	highestSeen            atomic.Uint64
 	highestSeenRoot        atomic.Value // common.Hash
@@ -859,6 +860,10 @@ func (f *ForkChoiceStore) GetEth1Hash(eth2Root common.Hash) common.Hash {
 func (f *ForkChoiceStore) GetFinalizedExecutionHash(eth2Root common.Hash) common.Hash {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
+	return f.finalizedExecutionHashLocked(eth2Root)
+}
+
+func (f *ForkChoiceStore) finalizedExecutionHashLocked(eth2Root common.Hash) common.Hash {
 	if bid := f.executionPayloadBid(eth2Root); bid != nil {
 		return bid.ParentBlockHash
 	}
@@ -1245,6 +1250,10 @@ func (f *ForkChoiceStore) IsPayloadVerified(blockRoot common.Hash) bool {
 	return f.forkGraph.HasEnvelope(blockRoot) && !f.payloadExecutionHashInvalidated(blockRoot)
 }
 
+func (f *ForkChoiceStore) fullPayloadInvalid(root common.Hash) bool {
+	return f.IsEnvelopeRejected(root) || f.forkGraph.IsBlockInvalid(root) || f.payloadExecutionHashInvalidated(root)
+}
+
 func (f *ForkChoiceStore) payloadExecutionHashInvalidated(blockRoot common.Hash) bool {
 	var executionBlockHash common.Hash
 	var ok bool
@@ -1522,8 +1531,11 @@ func (f *ForkChoiceStore) markPayloadStatus(
 	}
 	if !known || current != effective {
 		f.invalidateCachedHead()
-		// The decision can rule out the published variant; get_head publishes again.
-		f.clearSelectedHead()
+		if location == payloadInBeaconBlock && effective == execution_client.PayloadStatusValidated {
+			f.selectedHead.Store(nil)
+		} else {
+			f.clearSelectedHead()
+		}
 	}
 	return effective
 }

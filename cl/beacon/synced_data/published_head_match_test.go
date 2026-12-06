@@ -26,64 +26,72 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
-func publishHeadState(t *testing.T, manager *SyncedDataManager, root common.Hash) {
-	t.Helper()
-	require.NoError(t, manager.OnHeadStateWithBlockRoot(state.New(&clparams.MainnetBeaconConfig), root))
-}
-
-func TestSelectedHeadMatchesPublished(t *testing.T) {
-	rootA, rootB := common.Hash{0xaa}, common.Hash{0xbb}
+func TestSelectedHeadMatchesOnlyAKnownPublishedRoot(t *testing.T) {
+	root := common.Hash{0: 0xbd, 17: 0x35, 31: 0x4c}
+	sibling := root
+	sibling[31] ^= 1
+	zero := common.Hash{}
 	for _, tc := range []struct {
-		name                string
-		published           common.Hash
-		selected            common.Hash
-		selectedOK          bool
-		publishedDuringRead []common.Hash
-		want                bool
+		name      string
+		selected  *common.Hash
+		published *common.Hash
+		disabled  bool
+		want      bool
 	}{
-		{name: "published selected head", published: rootA, selected: rootA, selectedOK: true, want: true},
-		{name: "different selected head", published: rootA, selected: rootB, selectedOK: true},
-		{name: "unknown selected head", published: rootA, selected: rootA},
-		{name: "late publication", published: rootA, selected: rootB, selectedOK: true, publishedDuringRead: []common.Hash{rootB}},
-		{name: "same root republished", published: rootA, selected: rootA, selectedOK: true, publishedDuringRead: []common.Hash{rootB, rootA}},
+		{name: "equal", selected: &root, published: &root, want: true},
+		{name: "different", selected: &sibling, published: &root},
+		{name: "no_selection", published: &root},
+		{name: "no_publication", selected: &root},
+		{name: "disabled", selected: &root, published: &root, disabled: true},
+		{name: "zero_published_and_selected", selected: &zero, published: &zero, want: true},
+		{name: "zero_published_without_selection", published: &zero},
+		{name: "zero_selected_without_publication", selected: &zero},
+		{name: "neither_known"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			manager := NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
-			publishHeadState(t, manager, tc.published)
-			got := manager.matchPublishedHead(func() (common.Hash, bool) {
-				for _, root := range tc.publishedDuringRead {
-					publishHeadState(t, manager, root)
-				}
-				return tc.selected, tc.selectedOK
-			})
-			require.Equal(t, tc.want, got)
+			cfg := &clparams.MainnetBeaconConfig
+			manager := NewSyncedDataManager(cfg, !tc.disabled)
+			if tc.published != nil {
+				require.NoError(t, manager.OnHeadStateWithBlockRoot(state.New(cfg), *tc.published))
+			}
+			if tc.selected != nil {
+				manager.OnSelectedHead(*tc.selected, 73)
+			}
+			require.Equal(t, tc.want, manager.SelectedHeadMatchesPublished())
 		})
 	}
 }
 
-func TestSelectedHeadMatchesPublishedHead(t *testing.T) {
-	manager := NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
-	root := common.Hash{0xaa}
-	manager.OnSelectedHead(root, 100)
-	require.False(t, manager.SelectedHeadMatchesPublished(), "no published state yet")
-
-	publishHeadState(t, manager, root)
+func TestClearingSelectedHeadEndsPublishedMatch(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	manager := NewSyncedDataManager(cfg, true)
+	head := state.New(cfg)
+	require.NoError(t, manager.OnHeadState(head))
+	root, err := head.BlockRoot()
+	require.NoError(t, err)
+	manager.OnSelectedHead(root, head.Slot())
 	require.True(t, manager.SelectedHeadMatchesPublished())
 
-	publishHeadState(t, manager, common.Hash{0xbb})
+	manager.ClearSelectedHead()
 	require.False(t, manager.SelectedHeadMatchesPublished())
+	manager.OnSelectedHead(root, head.Slot())
+	require.True(t, manager.SelectedHeadMatchesPublished())
 }
 
-func TestSelectedHeadMatchesPublishedWithoutPublishedState(t *testing.T) {
-	manager := NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
-	probed := false
-	got := manager.matchPublishedHead(func() (common.Hash, bool) {
-		probed = true
-		return common.Hash{0xaa}, true
-	})
-	require.False(t, got)
-	require.False(t, probed)
+func TestPublishingSelectedRootChangesMismatchToMatch(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	manager := NewSyncedDataManager(cfg, true)
+	previous := common.Hash{0: 0x42, 31: 0x91}
+	selected := previous
+	selected[15] ^= 1
+	manager.OnSelectedHead(selected, 108)
+	head := state.New(cfg)
+	require.NoError(t, head.SetSlot(108))
+	require.NoError(t, manager.OnHeadStateWithBlockRoot(head, previous))
+	require.False(t, manager.SelectedHeadMatchesPublished())
 
-	disabled := NewSyncedDataManager(&clparams.MainnetBeaconConfig, false)
-	require.False(t, disabled.SelectedHeadMatchesPublished())
+	require.NoError(t, manager.OnOwnedHeadStateWithBlockRoot(head, selected))
+	require.True(t, manager.SelectedHeadMatchesPublished())
+	require.NoError(t, manager.OnHeadStateWithBlockRoot(state.New(cfg), previous))
+	require.False(t, manager.SelectedHeadMatchesPublished())
 }

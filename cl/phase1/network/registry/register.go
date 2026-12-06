@@ -85,10 +85,8 @@ func withHeadSlotReady(forkChoiceReader forkchoice.ForkChoiceStorageReader, ethC
 func withHeadSlotReadyOrStall(forkChoiceReader forkchoice.ForkChoiceStorageReader, ethClock eth_clock.EthereumClock, publishedHeadMatches func() bool) gossip.ConditionFunc {
 	return func(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
 		currentSlot := ethClock.GetCurrentSlot()
-		if forkchoice.HeadSlotReady(forkChoiceReader.HighestSeen(), currentSlot) {
-			return true
-		}
-		return forkChoiceReader.StallObserved(currentSlot) && publishedHeadMatches()
+		return forkchoice.HeadSlotReady(forkChoiceReader.HighestSeen(), currentSlot) ||
+			(forkChoiceReader.StallObserved(currentSlot) && publishedHeadMatches())
 	}
 }
 

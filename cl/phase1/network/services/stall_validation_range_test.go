@@ -217,6 +217,7 @@ func testStallValidationAcceptsAttestationFromWire(t *testing.T, version clparam
 		networkConfig,
 		beaconevents.NewEventEmitter(),
 		NewBatchSignatureVerifier(t.Context(), nil),
+		false,
 	)
 	encoded, err := fixture.attestation.EncodeSSZ(nil)
 	require.NoError(t, err)
@@ -255,6 +256,7 @@ func testStallValidationAcceptsAggregateFromWire(t *testing.T, version clparams.
 		pool.NewOperationsPool(&fixture.config),
 		true,
 		NewBatchSignatureVerifier(t.Context(), nil),
+		false,
 	)
 	decoded, err := decodedService.DecodeGossipMessage("peer", encoded, version)
 	require.NoError(t, err)
@@ -356,7 +358,7 @@ func TestStallHorizonCacheAgreement(t *testing.T) {
 	attPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	process := func() error {
 		service := NewAttestationService(t.Context(), f.store, attPool, f.clock, f.synced, &f.config,
-			s.netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil))
+			s.netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil), false)
 		msg, err := service.DecodeGossipMessage("peer", wire, clparams.ElectraVersion)
 		require.NoError(t, err)
 		msg.ImmediateProcess = true
@@ -384,7 +386,7 @@ func TestStallValidationPreservesAttestationSlotWindow(t *testing.T) {
 	attPool := mock_services.NewMockAggregationPool(gomock.NewController(t))
 	attPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 	service := NewAttestationService(t.Context(), f.store, attPool, f.clock, f.synced, &f.config,
-		s.netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil))
+		s.netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil), false)
 	s.att.Signature = common.Bytes96{1}
 	msg := &AttestationForGossip{SingleAttestation: s.att, ImmediateProcess: true}
 	require.NoError(t, service.ProcessMessage(t.Context(), &s.subnet, msg))
@@ -407,7 +409,7 @@ func TestStallAttestationAllowsClockDisparityAcrossEpochs(t *testing.T) {
 	process := func(offset time.Duration) error {
 		clock := clockAtSlot(&f.config, slot, offset)
 		service := NewAttestationService(t.Context(), f.store, attPool, clock, f.synced, &f.config,
-			s.netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil))
+			s.netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil), false)
 		return service.ProcessMessage(t.Context(), &s.subnet, &AttestationForGossip{SingleAttestation: s.att, ImmediateProcess: true})
 	}
 	require.ErrorContains(t, process(-501*time.Millisecond), "not in propagation range")
@@ -462,6 +464,7 @@ func TestStallValidationRejectsStaleAggregate(t *testing.T) {
 			service := NewAggregateAndProofService(
 				t.Context(), f.synced, f.store, clock, &f.config, aggregateTestNetworkConfig,
 				pool.NewOperationsPool(&f.config), true, NewBatchSignatureVerifier(t.Context(), nil),
+				false,
 			)
 			decoded, err := service.DecodeGossipMessage("peer", wire, clparams.ElectraVersion)
 			require.NoError(t, err)
@@ -541,6 +544,7 @@ func TestStallGossipWindowAggregateSlots(t *testing.T) {
 			service := NewAggregateAndProofService(
 				t.Context(), f.synced, f.store, clockAtSlot(&f.config, nowSlot, test.clockOffset),
 				&f.config, aggregateTestNetworkConfig, pool.NewOperationsPool(&f.config), true, NewBatchSignatureVerifier(t.Context(), nil),
+				false,
 			)
 			decoded, err := service.DecodeGossipMessage("peer", wire, clparams.ElectraVersion)
 			require.NoError(t, err)
@@ -579,7 +583,7 @@ func TestStallHorizonSkipsSignatureVerification(t *testing.T) {
 	attPool := mock_services.NewMockAggregationPool(gomock.NewController(t))
 	f.clock = clockAtSlot(&f.config, slot, 0)
 	service := NewAttestationService(t.Context(), f.store, attPool, f.clock, f.synced, &f.config,
-		s.netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil))
+		s.netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil), false)
 	msg, err := service.DecodeGossipMessage("peer", wire, clparams.ElectraVersion)
 	require.NoError(t, err)
 	msg.ImmediateProcess = true
@@ -617,6 +621,7 @@ func TestStallValidationRequiresTheSelectedHead(t *testing.T) {
 			service := NewAggregateAndProofService(
 				t.Context(), f.synced, f.store, f.clock, &f.config, aggregateTestNetworkConfig,
 				pool.NewOperationsPool(&f.config), true, NewBatchSignatureVerifier(t.Context(), nil),
+				false,
 			)
 			decoded, err := service.DecodeGossipMessage("peer", wire, clparams.ElectraVersion)
 			require.NoError(t, err)
@@ -674,7 +679,7 @@ func testGossipWindowLowerEdgeAttestation(t *testing.T, version clparams.StateVe
 	attPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Return(nil).Times(2)
 	process := func(offset time.Duration) error {
 		service := NewAttestationService(t.Context(), f.store, attPool, clockAtSlot(&f.config, headSlot, offset),
-			f.synced, &f.config, s.netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil))
+			f.synced, &f.config, s.netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil), false)
 		return service.ProcessMessage(t.Context(), &s.subnet, &AttestationForGossip{
 			SingleAttestation: s.att, ImmediateProcess: true,
 		})
@@ -706,7 +711,7 @@ func testGossipWindowLowerEdgeAggregate(t *testing.T, version clparams.StateVers
 	process := func(offset time.Duration) error {
 		service := NewAggregateAndProofService(t.Context(), f.synced, f.store, clockAtSlot(&f.config, headSlot, offset),
 			&f.config, aggregateTestNetworkConfig, pool.NewOperationsPool(&f.config), true,
-			NewBatchSignatureVerifier(t.Context(), nil))
+			NewBatchSignatureVerifier(t.Context(), nil), false)
 		decoded, err := service.DecodeGossipMessage("peer", wire, version)
 		if err != nil {
 			return err
@@ -775,7 +780,7 @@ func testAdmittedSlotBoundaryAttestation(t *testing.T, version clparams.StateVer
 	attPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 	process := func(offset time.Duration) error {
 		service := NewAttestationService(t.Context(), f.store, attPool, clockAtSlot(&f.config, slot, offset),
-			f.synced, &f.config, s.netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil))
+			f.synced, &f.config, s.netCfg, beaconevents.NewEventEmitter(), NewBatchSignatureVerifier(t.Context(), nil), false)
 		return service.ProcessMessage(t.Context(), &s.subnet, &AttestationForGossip{SingleAttestation: s.att, ImmediateProcess: true})
 	}
 	require.ErrorContains(t, process(-501*time.Millisecond), "not in propagation range")
@@ -787,7 +792,7 @@ func testAdmittedSlotBoundaryAggregate(t *testing.T, version clparams.StateVersi
 	wire := encodeStallAggregate(t, f, s, slot, version)
 	process := func(offset time.Duration) error {
 		service := NewAggregateAndProofService(t.Context(), f.synced, f.store, clockAtSlot(&f.config, slot, offset),
-			&f.config, s.netCfg, pool.NewOperationsPool(&f.config), true, NewBatchSignatureVerifier(t.Context(), nil))
+			&f.config, s.netCfg, pool.NewOperationsPool(&f.config), true, NewBatchSignatureVerifier(t.Context(), nil), false)
 		decoded, err := service.DecodeGossipMessage("peer", wire, version)
 		if err != nil {
 			return err
