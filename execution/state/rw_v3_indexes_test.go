@@ -151,3 +151,19 @@ func TestApplyTxIndexesRetriesFailedLogTopic(t *testing.T) {
 	require.NoError(t, rs.ApplyTxIndexes(tx, 100, nil, 0, logs, nil, nil))
 	require.Equal(t, 1, indexes.adds[indexAddition{table: kv.LogTopicIdx, key: string(sig[:]), txNum: 100}])
 }
+
+func TestAddLogIndexesAddsEachKeyOncePerTxForOneIndex(t *testing.T) {
+	_, domains, _, indexes := newIndexCountingStateV3(t)
+
+	addr, sig := common.Address{19: 1}, common.Hash{31: 1}
+	logs := []*types.Log{
+		{Address: addr, Topics: []common.Hash{sig}},
+		{Address: addr, Topics: []common.Hash{sig}},
+	}
+	require.NoError(t, AddLogIndexes(domains, 100, logs, true, false))
+	require.NoError(t, AddLogIndexes(domains, 101, logs, false, true))
+	require.Equal(t, map[indexAddition]int{
+		{table: kv.LogAddrIdx, key: string(addr[:]), txNum: 100}: 1,
+		{table: kv.LogTopicIdx, key: string(sig[:]), txNum: 101}: 1,
+	}, indexes.adds)
+}
