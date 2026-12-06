@@ -111,8 +111,8 @@ type parallelExecutor struct {
 	pool          *taskPool
 	runWG         sync.WaitGroup
 	workersCtx    context.Context
-	// results carries finished tasks from dispatchRunSelfLoop to the exec loop.
-	results        chan *exec.TxResult
+	// commits takes finished txs from the workers, which also process them in order.
+	commits        *commitQueue
 	workerCount    int
 	blockExecutors map[uint64]*blockExecutor
 	// consumers is the fan-out registry (apply loop + commitment calculator), set
@@ -217,7 +217,7 @@ func (pe *parallelExecutor) cancelOperational(blockNum uint64, err error) {
 // block-specific StateChangeSet, to be saved by hash and bound transiently by
 // the apply fold and the committer. Idempotent; a no-op outside the changeset
 // window. A zero blockHash defers the save to the first caller that knows it.
-// Exec-loop only.
+// Commit queue owner only.
 func (pe *parallelExecutor) ensureChangesetAccumulator(blockNum uint64, blockHash common.Hash) {
 	if blockNum < pe.changesetWindowStart || blockNum == 0 || blockNum > pe.maxBlockNum {
 		return
@@ -240,7 +240,7 @@ func (pe *parallelExecutor) ensureChangesetAccumulator(blockNum uint64, blockHas
 }
 
 // clearChangesetAccumulator detaches the current changeset accumulator after
-// its block's changeset has been saved. Exec-loop only.
+// its block's changeset has been saved. Commit queue owner only.
 func (pe *parallelExecutor) clearChangesetAccumulator() {
 	pe.currentChangeSet = nil
 	pe.currentChangeSetBlock = 0
@@ -1005,29 +1005,25 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 		}
 	}()
 
-	pe.RLock()
-	applyTx := pe.applyTx
-	pe.RUnlock()
-
 	// sizeCutPending: on a size-limit cut, execute one more block so state catches
 	// up to any block the fold computed ahead, then stop where state and commitment
 	// agree.
 	sizeCutPending := false
 
-	// np-phase exec-loop attribution: wall spent waiting for the next in-order
-	// result vs serial per-tx processing. Reset per completed block.
-	var npWait, npProc time.Duration
-	var npWaitStart, npProcStart time.Time
+	// np-phase attribution: wall since the previous block, without the in-order
+	// processing, is the wait for the next in-order result.
+	npStart := time.Now()
 
 	if pe.enableChaosMonkey && pe.chaosFaults.ExecLoopPanic != nil {
 		panic(pe.chaosFaults.ExecLoopPanic)
 	}
 
-	for {
-		if applyTx, err = pe.refreshApplyTx(ctx, applyTx); err != nil {
-			return err
-		}
+	if pe.commits.tx, err = pe.refreshApplyTx(ctx, pe.commits.tx); err != nil {
+		return err
+	}
 
+	var request *execRequest // waits for the queue owner to hand the queue over
+	for {
 		// Bound the blocks pending in pe.blockExecutors: processRequest is
 		// non-blocking, so without this execRequests drains instantly and the map
 		// grows unbounded, holding all decoded TxTask objects in RAM. A nil pendingCh
@@ -1037,71 +1033,29 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 		pendingBlocks := len(pe.blockExecutors)
 		pe.RUnlock()
 		var pendingCh chan *execRequest
-		if pendingBlocks < maxPendingBlocks {
+		if request == nil && pendingBlocks < maxPendingBlocks {
 			pendingCh = pe.execRequests
 		}
 
-		if logNpPhases {
-			npWaitStart = time.Now()
-		}
 		var blockResult *blockResult
 		select {
-		case exec := <-pendingCh:
-			if err := pe.processRequest(exec, applyTx); err != nil {
+		case request = <-pendingCh:
+			if !pe.commits.own() {
+				continue
+			}
+		case <-ctx.Done():
+			return pe.drainCommitsToExit(ctx)
+		case o := <-pe.commits.outcomes:
+			if o.err != nil {
+				return o.err
+			}
+			blockResult = o.block
+		}
+		if request != nil {
+			if err := pe.startRequest(request); err != nil {
 				return err
 			}
-			continue
-		case <-ctx.Done():
-			for {
-				select {
-				case txResult, ok := <-pe.results:
-					if !ok {
-						return pe.execLoopExitCheck(ctx, "ctx-done-drain: results closed")
-					}
-					br, e := pe.processSingleResult(ctx, applyTx, txResult)
-					if e != nil {
-						return e
-					}
-					if br != nil {
-						pe.RLock()
-						blockExecutor, exists := pe.blockExecutors[br.BlockNum]
-						pe.RUnlock()
-						if exists {
-							pe.lastExecutedBlockNum.Store(int64(br.BlockNum))
-							if err := blockExecutor.sendResult(ctx, br, false); err != nil {
-								return err
-							}
-							if br.Err != nil {
-								return nil
-							}
-							pe.Lock()
-							delete(pe.blockExecutors, br.BlockNum)
-							pe.Unlock()
-							if err := pe.scheduleNextPending(); err != nil {
-								return err
-							}
-						}
-					}
-				default:
-					return pe.execLoopExitCheck(ctx, "ctx-done-drain: no more results")
-				}
-			}
-		case txResult, ok := <-pe.results:
-			if !ok {
-				return pe.execLoopExitCheck(ctx, "main-select: results closed")
-			}
-			if logNpPhases {
-				npWait += time.Since(npWaitStart)
-				npProcStart = time.Now()
-			}
-			blockResult, err = pe.processSingleResult(ctx, applyTx, txResult)
-		}
-		if logNpPhases {
-			npProc += time.Since(npProcStart)
-		}
-
-		if err != nil {
-			return err
+			request = nil
 		}
 
 		if blockResult != nil {
@@ -1110,26 +1064,25 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 			pe.RUnlock()
 
 			if ok {
-				pe.lastExecutedBlockNum.Store(int64(blockResult.BlockNum))
 				pe.readCount.Add(blockExecutor.blockIO.ReadCount())
 				pe.writeCount.Add(blockExecutor.blockIO.WriteCount())
 
 				pe.recordBlockExecMetrics(blockExecutor)
 				if logNpPhases {
 					busy := time.Duration(blockExecutor.execCpuNanos.Load())
-					wall := npWait + npProc
+					wall, npProc := time.Since(npStart), pe.commits.process
 					var occ float64
 					if wall > 0 && pe.workerCount > 0 {
 						occ = float64(busy) / (float64(pe.workerCount) * float64(wall))
 					}
 					pe.logger.Info("[np-phase] execloop", "blk", blockResult.BlockNum,
-						"wait", npWait, "process", npProc,
+						"wait", wall-npProc, "process", npProc,
 						"busy", busy, "workers", pe.workerCount, "occ", fmt.Sprintf("%.2f", occ),
 						"tasks", len(blockExecutor.tasks), "exec", blockExecutor.cntExec,
 						"spec", blockExecutor.cntSpecExec,
 						"valFail", blockExecutor.cntValidationFail,
 						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec))/1e3))
-					npWait, npProc = 0, 0
+					npStart, pe.commits.process = time.Now(), 0
 				}
 				// Covers an empty block that created no accumulator via a tx-result; the
 				// save must land before the blockResult, else the calculator races ahead,
@@ -1175,20 +1128,13 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 
 				// mustDeliver: a terminal stop may have just cancelled ctx, but
 				// blockResult(M) must still reach the apply loop.
-				if err := blockExecutor.sendResult(ctx, blockResult, terminal); err != nil {
-					return err
-				}
+				next, err := pe.finishBlock(ctx, blockExecutor, blockResult, terminal)
 				pe.clearChangesetAccumulator()
-
 				// Leave failure reporting and cancellation to the apply loop so it can
 				// still select an earlier commitment failure while draining results.
-				if blockResult.Err != nil {
-					return nil
+				if !next || err != nil {
+					return err
 				}
-
-				pe.Lock()
-				delete(pe.blockExecutors, blockResult.BlockNum)
-				pe.Unlock()
 
 				if terminal {
 					// The calculator drains commitResults on its own uncancelled ctx;
@@ -1222,6 +1168,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 				}
 			}
 		}
+		pe.drainCommits()
 	}
 }
 
@@ -1676,7 +1623,7 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 	pe.pool = newTaskPool(pe, pe.execWorkers)
 	pe.execLoopGroup.Go(func() error {
 		pe.resetWorkers(pe.rs)
-		pe.results = make(chan *exec.TxResult, len(pe.execWorkers)*8)
+		pe.commits = newCommitQueue(execLoopCtx)
 		return pe.execLoop(execLoopCtx)
 	})
 
@@ -1760,9 +1707,9 @@ type txResult struct {
 // Block-STM model: workers own execution AND validation. Each worker flushes its
 // writes to the versionMap speculatively (as estimate), validates its own read-set,
 // and loops — parking on the commit-frontier signal until every read-dependency has
-// committed — returning only a stable-valid result. The exec loop is a pure in-order
-// commit loop: flush the result's writes as complete, run the coinbase/finalize
-// sweep, broadcast the advanced frontier.
+// committed — returning only a stable-valid result. The in-order commit of the results
+// runs on the workers too (commitQueue): flush the result's writes as complete, run the
+// coinbase/finalize sweep, broadcast the advanced frontier.
 //
 // A read that observes an in-flight estimate aborts the run (result.Dep); the task
 // is re-queued once that writer validates, and after the named re-run limit once the
@@ -2507,8 +2454,7 @@ type blockExecutor struct {
 	// revalidate[tx]: since tx last passed validation, a write to a cell it read has
 	// published, so it must be re-validated at the finalize boundary. A clean tx is
 	// provably still valid there — every predecessor is final and any write to one of
-	// its read cells went through markReadersDirty. Maintained only on the execLoop
-	// (the single result-processing/finalize goroutine), like readerByAddr, so no lock.
+	// its read cells went through markReadersDirty. Commit queue owner only.
 	revalidate map[int]bool
 
 	// committedFrontier is the highest contiguous finalized task (== coinbaseFlushedUpTo).
@@ -2530,7 +2476,7 @@ type blockExecutor struct {
 	runInc []atomic.Int64
 	// selfLoopDispatched guards against re-dispatching a task the self-loop worker
 	// already owns: the worker owns all re-execution, so the scheduler dispatches
-	// each task exactly once. Touched only on the exec-loop goroutine.
+	// each task exactly once. Commit queue owner only.
 	selfLoopDispatched map[int]bool
 }
 
@@ -2618,9 +2564,8 @@ func readersAbove(l []addrReader, tx int) []addrReader {
 
 // markReadersDirty flags every successor reader (> writerTx) of a cell writerTx
 // just published as needing finalize-boundary re-validation: a value it read may
-// have changed. Only successors can be invalidated by writerTx's write. Runs only
-// on the execLoop, so the readerByAddr read and revalidate write need no lock. A missed
-// reader is unsafe; the finalize oracle (ERIGON_ASSERT) guards against that.
+// have changed. Only successors can be invalidated by writerTx's write. Commit queue
+// owner only. A missed reader is unsafe; the finalize oracle (ERIGON_ASSERT) guards against that.
 func (be *blockExecutor) markReadersDirty(writerTx int, ws *state.WriteSet) {
 	if ws == nil {
 		return

@@ -252,7 +252,7 @@ func newPoolUnit(t *testing.T, tasks int) (*parallelExecutor, *blockExecutor) {
 	t.Helper()
 	pe := &parallelExecutor{}
 	pe.workersCtx = t.Context()
-	pe.results = make(chan *exec.TxResult, 8)
+	pe.commits = &commitQueue{owned: true} // results stay queued
 	pe.pool = newTaskPool(pe, nil)
 	be := newBlockExec(1, common.Hash{}, new(protocol.GasPool).AddGas(1), nil, discardConsumers(1), false, nil)
 	be.pool = pe.pool
@@ -276,15 +276,12 @@ func newPoolUnitTask(be *blockExecutor, i int) *poolTask {
 
 func requireOperational(t *testing.T, pe *parallelExecutor, msg string) *exec.TxResult {
 	t.Helper()
-	select {
-	case r := <-pe.results:
-		require.True(t, r.Operational, "result is not operational: %v", r.Err)
-		require.ErrorContains(t, r.Err, msg)
-		return r
-	default:
-		require.FailNow(t, "no operational result was sent", "want an error containing %q", msg)
-		return nil
-	}
+	require.NotEmpty(t, pe.commits.items, "no operational result was sent, want an error containing %q", msg)
+	r := pe.commits.items[0]
+	pe.commits.items = pe.commits.items[1:]
+	require.True(t, r.Operational, "result is not operational: %v", r.Err)
+	require.ErrorContains(t, r.Err, msg)
+	return r
 }
 
 func TestPoolStepConsumesSignalLatchedBeforePark(t *testing.T) {
@@ -299,7 +296,7 @@ func TestPoolStepConsumesSignalLatchedBeforePark(t *testing.T) {
 
 		pt.step(pe.pool, nil)
 
-		require.Len(t, pe.results, 1, "the validated result was not sent")
+		require.Len(t, pe.commits.items, 1, "the validated result was not sent")
 		if pending {
 			require.False(t, pt.parked, "a task parked although a re-exec signal arrived before it parked")
 			require.False(t, pt.pending, "the latched signal was not consumed")
@@ -340,7 +337,7 @@ func TestPoolIncarnationLimitIsOperational(t *testing.T) {
 	pt.tv.Incarnation = state.Incarnation(limit - 1)
 
 	require.True(t, pt.bumpInc(pe.pool), "incarnation %d is within the limit %d", limit, limit)
-	require.Empty(t, pe.results)
+	require.Empty(t, pe.commits.items)
 
 	require.False(t, pt.bumpInc(pe.pool), "incarnation %d is past the limit %d", limit+1, limit)
 	requireOperational(t, pe, "exceeded the self-loop incarnation limit")
@@ -451,12 +448,12 @@ func TestPoolSettleWaitsForReadTargetUnlessBAL(t *testing.T) {
 		require.False(t, pt.settle(pe.pool, &exec.TxResult{}, 0))
 
 		if hasBAL {
-			require.Len(t, pe.results, 1, "a BAL block must send the validated result at once, without a second validation")
+			require.Len(t, pe.commits.items, 1, "a BAL block must send the validated result at once, without a second validation")
 			require.True(t, pt.parked)
 			require.Empty(t, be.wakeAt)
 		} else {
 			require.Equal(t, psRecheck, pt.next)
-			require.Empty(t, pe.results)
+			require.Empty(t, pe.commits.items)
 			require.Equal(t, []*poolTask{pt}, be.wakeAt[0], "a non-BAL block must wait for the read target to commit")
 		}
 	}
