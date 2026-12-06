@@ -163,3 +163,31 @@ func TestRunnersReportRejections(t *testing.T) {
 		})
 	}
 }
+
+// enginetest fails a payload whose JSON-RPC error has another code than the
+// fixture's errorCode.
+func TestEngineTestChecksErrorCode(t *testing.T) {
+	if testing.Short() {
+		t.Skip("too slow for testing.Short")
+	}
+	const engineFixture = "../../execution/tests/testdata/engine/bal_cross_block_ripemd160_state_leak.json"
+	// newPayloadV4 refuses an Amsterdam payload with -32602, not -38005.
+	fixture := writeEditedFixture(t, engineFixture, func(fixture map[string]any) {
+		expectPayload1Invalid("")(fixture)
+		payload := fixture["engineNewPayloads"].([]any)[1].(map[string]any)
+		delete(payload, "validationError")
+		payload["errorCode"] = "-38005"
+		payload["newPayloadVersion"] = "4"
+	})
+	tt := cmdtest.NewTestCmd(t, nil)
+	tt.Run("evm-test", "enginetest", "--jsonout", fixture)
+	stdout := tt.Output()
+	tt.WaitExit()
+	require.Equal(t, exitFailedRun, tt.ExitStatus())
+
+	var results []map[string]any
+	require.NoError(t, json.Unmarshal(stdout, &results))
+	require.Len(t, results, 1)
+	require.Equal(t, false, results[0]["pass"])
+	require.Contains(t, results[0]["error"], "expected code -38005")
+}
