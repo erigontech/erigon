@@ -95,3 +95,16 @@ func TestPublishingSelectedRootChangesMismatchToMatch(t *testing.T) {
 	require.NoError(t, manager.OnHeadStateWithBlockRoot(state.New(cfg), previous))
 	require.False(t, manager.SelectedHeadMatchesPublished())
 }
+
+func TestSelectedHeadMatchIgnoresSelectionReplacedDuringPublishedRead(t *testing.T) {
+	manager := NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
+	selected, published, replacement := common.Hash{1}, common.Hash{2}, common.Hash{3}
+	manager.OnSelectedHead(selected, 7)
+	manager.stateHead.Store(&headIdentity{root: published, slot: 7})
+	testHookAfterSelectedHeadLoad = func() {
+		manager.OnSelectedHead(replacement, 8)
+		manager.stateHead.Store(&headIdentity{root: selected, slot: 7})
+	}
+	t.Cleanup(func() { testHookAfterSelectedHeadLoad = nil })
+	require.False(t, manager.SelectedHeadMatchesPublished(), "selection moved to %x before %x was published", replacement[:1], selected[:1])
+}
