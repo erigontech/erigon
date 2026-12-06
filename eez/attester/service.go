@@ -333,10 +333,21 @@ func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb
 		return ss.block(ctx, f, k.Block), false
 	case *provepb.ClientFrame_Finalize:
 		return ss.finalize(ctx, f, k.Finalize)
+	case nil:
+		return ss.reject(f, true, operationless(f)), false
 	default:
-		// A frame of an operation newer than this build decodes without a kind.
 		return ss.reject(f, true, unsupported("operation not supported")), false
 	}
+}
+
+// operationless refuses f, a frame without a kind, as unsupported: an
+// operation newer than this build decodes into unknown fields. A frame of no
+// operation at all is answered alike but counts as malformed.
+func operationless(f *provepb.ClientFrame) error {
+	if len(f.ProtoReflect().GetUnknown()) > 0 {
+		return unsupported("operation not supported")
+	}
+	return &refusal{code: codes.Unimplemented, err: errors.New("frame without an operation"), malformed: true}
 }
 
 func (ss *session) begin(f *provepb.ClientFrame, b *provepb.Begin) *provepb.ServerFrame {
