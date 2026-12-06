@@ -72,10 +72,6 @@ func NewHistoricalStatesReader(
 	}
 }
 
-func (r *HistoricalStatesReader) StateHistoryEnabled() bool {
-	return r.validatorTable.ReplayEnabled()
-}
-
 func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.Tx, slot uint64) (*state.CachingBeaconState, error) {
 	var snapshotView *snapshotsync.CaplinStateView
 	if r.stateSn != nil {
@@ -582,23 +578,46 @@ func (r *HistoricalStatesReader) readUint64ListDump(tx kv.Tx, kvGetter state_acc
 	if len(compressed) == 0 {
 		return nil, false, 0, fmt.Errorf("dump not found for slot %d", freshDumpSlot)
 	}
+	dumpLength, err := r.validatorLengthAtDump(kvGetter, dumpSlot)
+	if err != nil {
+		return nil, false, 0, err
+	}
+	if forward && dumpLength > validatorSetLength || !forward && dumpLength < validatorSetLength {
+		return nil, false, 0, fmt.Errorf("%w: %s at slot %d has %d validators, slot %d has %d", state_accessors.ErrHistoryRebuildRequired, dumpBucket, dumpSlot, dumpLength, slot, validatorSetLength)
+	}
 	zstdReader, err := base_encoding.GetZstdReader(bytes.NewReader(compressed))
 	if err != nil {
 		return nil, false, 0, err
 	}
-	currentList = make([]byte, validatorSetLength*8)
-	readBytes, err := io.ReadFull(zstdReader, currentList)
-	base_encoding.PutZstdReader(zstdReader)
-	// An older dump may hold fewer values than the canonical set; the diffs read
-	// on top of it append the growth. A dump at or after the slot, or one cut
-	// outside a value boundary, is torn instead.
-	if err != nil && (!errors.Is(err, io.ErrUnexpectedEOF) || dumpSlot >= slot || readBytes%8 != 0) {
+	defer base_encoding.PutZstdReader(zstdReader)
+	currentList = make([]byte, max(dumpLength, validatorSetLength)*8)
+	if _, err := io.ReadFull(zstdReader, currentList[:dumpLength*8]); err != nil {
 		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
-			return nil, false, 0, fmt.Errorf("%w: %w", state_accessors.ErrHistoryRebuildRequired, err)
+			return nil, false, 0, fmt.Errorf("%w: %s at slot %d: %w", state_accessors.ErrHistoryRebuildRequired, dumpBucket, dumpSlot, err)
 		}
 		return nil, false, 0, err
 	}
-	return currentList, forward, freshDumpSlot, nil
+	var extra [1]byte
+	if _, err := io.ReadFull(zstdReader, extra[:]); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return nil, false, 0, err
+		}
+		return nil, false, 0, fmt.Errorf("%w: %s at slot %d is longer than %d validators", state_accessors.ErrHistoryRebuildRequired, dumpBucket, dumpSlot, dumpLength)
+	}
+	return currentList[:validatorSetLength*8], forward, freshDumpSlot, nil
+}
+
+func (r *HistoricalStatesReader) validatorLengthAtDump(kvGetter state_accessors.GetValFn, dumpSlot uint64) (uint64, error) {
+	for slot := dumpSlot + 1; slot > r.genesisState.Slot(); slot-- {
+		sd, err := state_accessors.ReadSlotData(kvGetter, slot-1)
+		if err != nil {
+			return 0, err
+		}
+		if sd != nil {
+			return sd.ValidatorLength, nil
+		}
+	}
+	return uint64(r.genesisState.ValidatorLength()), nil
 }
 
 func (r *HistoricalStatesReader) reconstructDiffedUint64List(tx kv.Tx, kvGetter state_accessors.GetValFn, validatorSetLength, slot uint64, diffBucket string, dumpBucket string) ([]byte, error) {
@@ -734,10 +753,6 @@ func (r *HistoricalStatesReader) ReconstructUint64ListDump(kvGetter state_access
 	}
 
 	return out.DecodeSSZ(currentList, 0)
-}
-
-func (r *HistoricalStatesReader) ValidatorTableCovers(slot uint64) bool {
-	return slot <= r.validatorTable.Slot()
 }
 
 func (r *HistoricalStatesReader) ReadValidatorsForHistoricalState(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64) (*solid.ValidatorSet, error) {

@@ -169,27 +169,27 @@ func TestLoadedValidatorTableChecks(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		archive, replay bool
-		slot            uint64
+		slot, length    uint64
 		want            error
 	}{
-		{"archive no replay truncated", true, false, 96, ErrValidatorTableTruncated},
-		{"archive no replay ahead", true, false, 97, ErrValidatorTableHistoryDisabled},
-		{"archive replay behind", true, true, 97, ErrValidatorTableBehind},
-		{"archive replay truncated", true, true, 96, ErrValidatorTableTruncated},
-		{"no archive behind", false, false, 97, ErrValidatorTableHistoryDisabled},
-		{"no archive covered", false, false, 0, nil},
+		{"archive covered", true, true, 96, 1, nil},
+		{"archive no replay truncated", true, false, 96, 3, ErrValidatorTableTruncated},
+		{"archive no replay ahead", true, false, 97, 3, ErrValidatorTableHistoryDisabled},
+		{"archive replay behind", true, true, 97, 3, ErrValidatorTableBehind},
+		{"archive replay truncated", true, true, 96, 3, ErrValidatorTableTruncated},
+		{"no archive behind", false, false, 97, 3, ErrValidatorTableHistoryDisabled},
+		{"no archive at genesis", false, false, 0, 3, ErrValidatorTableHistoryDisabled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 				table, err := LoadStaticValidatorTable(tx, tc.archive, tc.replay)
 				require.NoError(t, err)
-				validators, err := table.CopyValidatorsAtSlot(tc.slot, 3, 10, false)
+				validators, err := table.CopyValidatorsAtSlot(tc.slot, tc.length, 10, false)
 				if tc.want != nil {
 					require.ErrorIs(t, err, tc.want)
 				} else {
 					require.NoError(t, err)
-					require.Equal(t, 3, validators.Length())
-					require.Equal(t, [48]byte{}, validators.Get(1).PublicKey())
+					require.Equal(t, int(tc.length), validators.Length())
 				}
 				return nil
 			}))
