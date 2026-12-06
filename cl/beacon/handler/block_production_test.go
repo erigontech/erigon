@@ -1572,12 +1572,16 @@ func TestProductionFailsWhenTheLocalPayloadIsMissingAndNoRelayBidCanBeUsed(t *te
 		// A builder boost factor of 0 asks for the local payload only.
 		{"boost factor 0", 0, false, 0, busy, nil, chainreader.ErrExecutionBusy.Error()},
 		{"invalid bid signature", 100, true, 0, busy, nil, chainreader.ErrExecutionBusy.Error()},
-		// A node must not propose on an optimistic head, or on one that fork choice has invalidated.
+		// The relay bid needs a head whose payload the EL validated: not an optimistic head, not an invalidated one,
+		// and not one imported without NewPayload.
 		{"optimistic head", 100, false, 0, busy, func(f *forkchoice_mock.ForkChoiceStorageMock) {
-			f.IsRootOptimisticVal = true
+			f.PayloadStatusByRootMap[productionTestBaseBlockRoot] = execution_client.PayloadStatusNotValidated
 		}, chainreader.ErrExecutionBusy.Error()},
 		{"invalidated head", 100, false, 0, busy, func(f *forkchoice_mock.ForkChoiceStorageMock) {
-			f.InvalidBlocks = map[common.Hash]struct{}{productionTestBaseBlockRoot: {}}
+			f.PayloadStatusByRootMap[productionTestBaseBlockRoot] = execution_client.PayloadStatusInvalidated
+		}, chainreader.ErrExecutionBusy.Error()},
+		{"head imported without NewPayload", 100, false, 0, busy, func(f *forkchoice_mock.ForkChoiceStorageMock) {
+			delete(f.PayloadStatusByRootMap, productionTestBaseBlockRoot)
 		}, chainreader.ErrExecutionBusy.Error()},
 		{"cutoff reached", 100, false, relayFallbackCutoffForTest, busy, nil, chainreader.ErrExecutionBusy.Error()},
 		{"busy forkchoice update, request at the slot start", 100, false, 0, forkchoiceUpdateBusyForTest, nil, chainreader.ErrExecutionBusy.Error()},
@@ -1720,6 +1724,8 @@ func produceBlockWithBuilderAndLocalResult(
 	require.NoError(t, err)
 	validatorParams.SetFeeRecipient(proposerIndex, common.Address{0x42})
 	require.True(t, handler.routerCfg.Builder)
+	// The EL validated the base block's payload.
+	handler.forkchoiceStore.(*forkchoice_mock.ForkChoiceStorageMock).PayloadStatusByRootMap[productionTestBaseBlockRoot] = execution_client.PayloadStatusValidated
 	configureBuilder(ctrl, handler, postState, targetSlot, postState.LatestExecutionPayloadHeader().BlockHash)
 
 	payloadID := []byte{1, 2, 3, 4, 5, 6, 7, 8}

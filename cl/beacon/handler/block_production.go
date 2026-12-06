@@ -1165,13 +1165,14 @@ func (a *ApiHandler) setBuilderRouteHeader(w http.ResponseWriter, root common.Ha
 
 // relayCanReplaceLocalPayload reports whether a relay bid may make the block after the local payload failed. Only a
 // busy execution module qualifies: a syncing EL did not validate the head, and a payload that the EL returned but that
-// failed a check is a local fault that must surface as an error. A busy error says nothing about the head, so the head
-// must also be neither optimistic nor invalidated, and the relay must still have time to reveal the payload.
+// failed a check is a local fault that must surface as an error. A busy error says nothing about the head, so the EL
+// must have validated the head's payload, which also rules out an optimistic or invalidated head, and the relay must
+// still have time to reveal the payload.
 func (a *ApiHandler) relayCanReplaceLocalPayload(ctx context.Context, localErr error, baseBlockRoot common.Hash, targetSlot uint64, stateVersion clparams.StateVersion) bool {
 	if ctx.Err() != nil || classifyProductionError(localErr) != productionErrorBusy {
 		return false
 	}
-	if a.forkchoiceStore.IsRootOptimistic(baseBlockRoot) || a.forkchoiceStore.IsBlockInvalid(baseBlockRoot) {
+	if status, _ := a.forkchoiceStore.GetRecentExecutionPayloadStatusByRoot(baseBlockRoot); status != execution_client.PayloadStatusValidated {
 		return false
 	}
 	cutoff := a.ethClock.GetSlotTime(targetSlot).Add(relayFallbackCutoff(attestationDue(a.beaconChainCfg, stateVersion)))
@@ -1179,9 +1180,9 @@ func (a *ApiHandler) relayCanReplaceLocalPayload(ctx context.Context, localErr e
 }
 
 // relayFallbackCutoff is the latest offset from the slot start at which a relay bid may replace a failed local payload.
-// It keeps half of the publication margin for signing the blinded block and for the relay to reveal and publish it
-// before the attestation deadline. The other half lets a collection that stayed busy until the prepared collection
-// point still qualify.
+// It keeps half of the publication margin for the work after it: the state transition and state root of the block,
+// signing the blinded block, and the relay revealing and publishing it before the attestation deadline. The other half
+// lets a collection that stayed busy until the prepared collection point still qualify.
 func relayFallbackCutoff(due time.Duration) time.Duration {
 	return due - payloadPublicationMargin(due)/2
 }
