@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
@@ -466,15 +467,29 @@ func TxnRlpByIdxInBlock(db kv.Getter, blockHash common.Hash, blockNum uint64, tx
 }
 
 func CanonicalTransactions(db kv.Getter, txnID uint64, amount uint32) ([]types.Transaction, error) {
+	return canonicalTransactions(db, txnID, amount, false)
+}
+
+func canonicalTransactions(db kv.Getter, txnID uint64, amount uint32, txnHashes bool) ([]types.Transaction, error) {
 	if amount == 0 {
 		return []types.Transaction{}, nil
 	}
 	txs := make([]types.Transaction, amount)
+	var encodings *types.TxnEncodings
+	if txnHashes {
+		encodings = types.NewTxnEncodings(int(amount))
+		defer encodings.Release()
+	}
 	i := uint32(0)
 	if err := db.ForAmount(kv.EthTx, hexutil.EncodeTs(txnID), amount, func(k, v []byte) error {
 		var err error
 		if txs[i], err = types.UnmarshalTransactionFromBinary(v, false /* blobTxnsAreWrappedWithBlobs */); err != nil {
 			return err
+		}
+		if txnHashes {
+			if err := encodings.Add(v); err != nil {
+				return err
+			}
 		}
 		i++
 		return nil
@@ -482,6 +497,9 @@ func CanonicalTransactions(db kv.Getter, txnID uint64, amount uint32) ([]types.T
 		return nil, err
 	}
 	txs = txs[:i] // user may request big "amount", but db can return small "amount". Return as much as we found.
+	if txnHashes {
+		encodings.CacheHashes(txs)
+	}
 	return txs, nil
 }
 
@@ -520,12 +538,16 @@ func WriteBodyForStorage(db kv.Putter, hash common.Hash, number uint64, body *ty
 }
 
 func ReadBodyWithTransactions(db kv.Getter, hash common.Hash, number uint64) (*types.Body, error) {
+	return readBodyWithTransactions(db, hash, number, false)
+}
+
+func readBodyWithTransactions(db kv.Getter, hash common.Hash, number uint64, txnHashes bool) (*types.Body, error) {
 	body, firstTxId, txCount := ReadBody(db, hash, number)
 	if body == nil {
 		return nil, nil
 	}
 	var err error
-	body.Transactions, err = CanonicalTransactions(db, firstTxId, txCount)
+	body.Transactions, err = canonicalTransactions(db, firstTxId, txCount, txnHashes)
 	if err != nil {
 		return nil, err
 	}
@@ -873,12 +895,12 @@ func TruncateTd(tx kv.RwTx, blockFrom uint64) error {
 	return nil
 }
 
-func readBlock(tx kv.Getter, hash common.Hash, number uint64) *types.Block {
+func readBlock(tx kv.Getter, hash common.Hash, number uint64, txnHashes bool) *types.Block {
 	header := ReadHeader(tx, hash, number)
 	if header == nil {
 		return nil
 	}
-	body, _ := ReadBodyWithTransactions(tx, hash, number)
+	body, _ := readBodyWithTransactions(tx, hash, number, txnHashes)
 	if body == nil {
 		return nil
 	}
@@ -888,7 +910,7 @@ func readBlock(tx kv.Getter, hash common.Hash, number uint64) *types.Block {
 // ReadBlock retrieves an entire block corresponding to the hash, assembling it
 // back from the stored header and body. If either part is unavailable, it returns nil.
 func ReadBlock(tx kv.Getter, hash common.Hash, number uint64) *types.Block {
-	return readBlock(tx, hash, number)
+	return readBlock(tx, hash, number, false)
 }
 
 // HasBlock - is more efficient than ReadBlock because doesn't read transactions.
@@ -898,8 +920,11 @@ func HasBlock(db kv.Getter, hash common.Hash, number uint64) bool {
 	return len(body) > 0
 }
 
-func ReadBlockWithSenders(db kv.Getter, hash common.Hash, number uint64) (*types.Block, []common.Address, error) {
-	block := readBlock(db, hash, number)
+// ReadBlockWithSenders reads a block and its senders. With txnHashes set, every txn gets the hash
+// of its stored encoding, cached so Hash() does not re-encode it (see types.TxnEncodings): for
+// callers that read every txn hash.
+func ReadBlockWithSenders(db kv.Getter, hash common.Hash, number uint64, txnHashes bool) (*types.Block, []common.Address, error) {
+	block := readBlock(db, hash, number, txnHashes)
 	if block == nil {
 		return nil, nil, nil
 	}
@@ -1189,35 +1214,6 @@ func PruneTable(tx kv.RwTx, table string, pruneTo uint64, ctx context.Context, l
 	return nil
 }
 
-func PruneTableDupSort(tx kv.RwTx, table string, logPrefix string, pruneTo uint64, logEvery *time.Ticker, ctx context.Context) error {
-	c, err := tx.RwCursorDupSort(table)
-	if err != nil {
-		return fmt.Errorf("failed to create cursor for pruning %w", err)
-	}
-	defer c.Close()
-
-	for k, _, err := c.First(); k != nil; k, _, err = c.NextNoDup() {
-		if err != nil {
-			return fmt.Errorf("failed to move %s cleanup cursor: %w", table, err)
-		}
-		blockNum := binary.BigEndian.Uint64(k)
-		if blockNum >= pruneTo {
-			break
-		}
-		select {
-		case <-logEvery.C:
-			log.Info(fmt.Sprintf("[%s]", logPrefix), "table", table, "block", blockNum)
-		case <-ctx.Done():
-			return common.ErrStopped
-		default:
-		}
-		if err = tx.Delete(table, k); err != nil {
-			return fmt.Errorf("failed to remove for block %d: %w", blockNum, err)
-		}
-	}
-	return nil
-}
-
 func WriteDBSchemaVersion(tx kv.RwTx) error {
 	var version [12]byte
 	binary.BigEndian.PutUint32(version[:], kv.DBSchemaVersion.Major)
@@ -1341,7 +1337,7 @@ func ReceiptCacheV2Stream(tx kv.TemporalTx, fromTxNum, toTxNum uint64) (stream.D
 	}), nil
 }
 
-func ReadReceiptCacheV2(tx kv.TemporalTx, query RCacheV2Query) (*types.Receipt, bool, error) {
+func ReadReceiptCacheV2(tx kv.TemporalTx, query RCacheV2Query, txIndex int) (*types.Receipt, bool, error) {
 	v, ok, err := tx.HistorySeek(kv.RCacheDomain, rawtemporaldb.ReceiptCacheKey, query.TxNum+1 /*history storing value BEFORE-change*/)
 	if err != nil {
 		return nil, false, err
@@ -1359,8 +1355,31 @@ func ReadReceiptCacheV2(tx kv.TemporalTx, query RCacheV2Query) (*types.Receipt, 
 		return nil, false, fmt.Errorf("%w, of block %d, len(v)=%d", err, query.BlockNum, len(v))
 	}
 	res := (*types.Receipt)(receipt)
+	if int(res.TransactionIndex) != txIndex {
+		// Some receipt cache files store the txNum instead of the position as the index of a step's first receipt,
+		// and the other fields of such an entry are right. Any other index is not this transaction's receipt.
+		if uint64(res.TransactionIndex) != query.TxNum {
+			return nil, false, nil
+		}
+		warnTxNumAsReceiptIndex(query)
+		res.TransactionIndex = uint(txIndex)
+	}
 	res.DeriveFieldsV4ForCachedReceipt(query.BlockHash, query.BlockNum, query.TxnHash, !query.DontCalcBloom)
 	return res, true, nil
+}
+
+// txNumAsReceiptIndexSteps holds the steps already reported by warnTxNumAsReceiptIndex, so a range scan warns once
+// per step.
+var txNumAsReceiptIndexSteps sync.Map
+
+// warnTxNumAsReceiptIndex reports, once per step, a cached receipt that stores its txNum as its index, so that the
+// operator can regenerate the receipt cache files that cover it.
+func warnTxNumAsReceiptIndex(query RCacheV2Query) {
+	if _, reported := txNumAsReceiptIndexSteps.LoadOrStore(query.TxNum/config3.DefaultStepSize, struct{}{}); reported {
+		return
+	}
+	log.Warn("[rcache] cached receipt stores its txNum as its index, regenerate the rcache files that cover it",
+		"block", query.BlockNum, "txNum", query.TxNum)
 }
 
 func ReadReceiptsCacheV2(tx kv.TemporalTx, block *types.Block, txNumReader rawdbv3.TxNumsReader) (types.Receipts, error) {

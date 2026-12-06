@@ -65,7 +65,7 @@ func TestBurntContractDestroyedByItsTx(t *testing.T) {
 			}
 			chainPack := buildBlockSerially(t, gspec, keys, common.Address{1}, 10_000_000_000, []revivalCall{{to: to}})
 
-			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 				exist, err := st.Exist(accounts.InternAddress(tc.burnt))
 				require.NoError(t, err)
 				require.False(t, exist)

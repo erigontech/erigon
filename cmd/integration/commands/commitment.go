@@ -23,7 +23,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"math/rand"
 	"os"
@@ -207,7 +206,6 @@ Examples:
 	SilenceUsage: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		logger, ctx := debug.SetupCobra(cmd, "integration"), cmd.Context()
-		defer debug.Exit()
 
 		prefix, err := commitment.PrefixStringToNibbles(branchPrefixFlag)
 		if err != nil {
@@ -281,22 +279,23 @@ func readBranch(stateReader commitmentdb.StateReader, prefix []byte, stepSize ui
 }
 
 var cmdCommitmentVerify = &cobra.Command{
-	Use:   "verify",
-	Short: "Fold the v3 commitment records to the stored state root, at the latest state and at --asof txNums; fails on orphan records",
-	Run: func(cmd *cobra.Command, args []string) {
+	Use:          "verify",
+	Short:        "Fold the v3 commitment records to the stored state root, at the latest state and at --asof txNums; fails on orphan records",
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		logger, ctx := debug.SetupCobra(cmd, "integration"), cmd.Context()
-		if err := commitmentVerify(ctx, logger); err != nil {
-			logger.Error("[commitment verify]", "err", err)
-			os.Exit(1)
-		}
+		return commitmentVerify(ctx, logger)
 	},
 }
 
 func commitmentVerify(ctx context.Context, logger log.Logger) error {
+	dirs := datadir.Open(datadirCli)
+	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
+		return err
+	}
 	if !statecfg.ExperimentalCommitmentV3 {
 		return errors.New("verify reads v3 commitment records; run with ERIGON_COMMITMENT_V3=true")
 	}
-	dirs := datadir.Open(datadirCli)
 	if salt, err := dbstate.GetStateIndicesSalt(dirs, false, logger); err != nil {
 		return err
 	} else if salt == nil {
@@ -328,10 +327,10 @@ var cmdCommitmentRebuild = &cobra.Command{
 	SilenceUsage: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		logger, ctx := debug.SetupCobra(cmd, "integration"), cmd.Context()
-		defer debug.Exit()
-		skipFilesDBGapCheck = statecfg.ExperimentalCommitmentV3
 		// The rebuild writes a file per shard and per merge; in-memory existence filters and hash indexes of those files grow the heap until the run ends.
 		statecfg.Schema.CommitmentDomain.ExistenceFilter = statecfg.ExistenceFilterRandom
+		commitmentRebuildOpen, clearsCommitmentState = true, !resume && !reset
+		defer func() { commitmentRebuildOpen, clearsCommitmentState = false, false }()
 		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, chaindata), true, logger)
 		if err != nil {
 			return fmt.Errorf("opening DB: %w", err)
@@ -340,6 +339,8 @@ var cmdCommitmentRebuild = &cobra.Command{
 		return commitmentRebuild(db, cmd.Context(), logger)
 	},
 }
+
+var commitmentRebuildOpen, clearsCommitmentState bool
 
 func commitmentRebuild(db kv.TemporalRwDB, ctx context.Context, logger log.Logger) error {
 	if clearCommitment && resume {
@@ -485,23 +486,18 @@ func commitmentRebuild(db kv.TemporalRwDB, ctx context.Context, logger log.Logge
 
 // integration commitment print
 var cmdCommitmentPrint = &cobra.Command{
-	Use:   "print",
-	Short: "",
-	Run: func(cmd *cobra.Command, args []string) {
+	Use:          "print",
+	Short:        "",
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		logger, ctx := debug.SetupCobra(cmd, "integration"), cmd.Context()
 		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, chaindata), true, logger)
 		if err != nil {
-			logger.Error("Opening DB", "error", err)
-			return
+			return fmt.Errorf("opening DB: %w", err)
 		}
 		defer db.Close()
 
-		if err := printCommitment(db, cmd.Context()); err != nil {
-			if !errors.Is(err, context.Canceled) {
-				logger.Error(err.Error())
-			}
-			return
-		}
+		return printCommitment(db, cmd.Context())
 	},
 }
 
@@ -621,11 +617,21 @@ Examples:
 		if convertRestore && convertContinue {
 			return errors.New("--continue is mutually exclusive with --restore")
 		}
-		if statecfg.ExperimentalCommitmentV3 && !convertV3 && !convertRestore { // --v3 opens the files at their on-disk version; --restore opens none
-			return errors.New("commitment convert opens legacy commitment files; run it without ERIGON_COMMITMENT_V3=true")
-		}
 		if convertRestore {
 			return commitmentRestore(ctx, logger)
+		}
+		dirs := datadir.Open(datadirCli)
+		_, filesFound, envName, err := utils.SetCommitmentV3FromFiles(dirs)
+		if err != nil {
+			return err
+		}
+		if statecfg.ExperimentalCommitmentV3 && !convertV3 {
+			if envName != "" {
+				return fmt.Errorf("commitment convert opens legacy commitment files; %s=true is set", envName)
+			}
+			if filesFound {
+				return errors.New("commitment convert opens legacy commitment files; the datadir already holds v3 commitment files")
+			}
 		}
 		opts := dbstate.ConvertOpts{
 			TargetSqueeze:   convertSqueeze,
@@ -742,7 +748,6 @@ Examples:
 	SilenceUsage: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		_ = debug.SetupCobra(cmd, "integration")
-		defer debug.Exit()
 		return visualizeCommitmentFiles(args)
 	},
 }
@@ -758,16 +763,12 @@ Examples:
   integration commitment bench-lookup --chain=mainnet --datadir ~/data/eth-mainnet
   integration commitment bench-lookup --datadir /path/to/datadir --sample-size 100000
   integration commitment bench-lookup --datadir /path/to/datadir --seed 12345`,
-	Run: func(cmd *cobra.Command, args []string) {
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		logger := debug.SetupCobra(cmd, "integration")
 		ctx := cmd.Context()
 
-		if err := benchLookup(ctx, logger); err != nil {
-			if !errors.Is(err, context.Canceled) {
-				logger.Error(err.Error())
-			}
-			return
-		}
+		return benchLookup(ctx, logger)
 	},
 }
 
@@ -782,16 +783,12 @@ Examples:
   integration commitment bench-history-lookup --chain=mainnet --datadir ~/data/eth-mainnet --prefix aa
   integration commitment bench-history-lookup --datadir /path/to/datadir --prefix 0a1b2c --sample-percentage 5
   integration commitment bench-history-lookup --datadir /path/to/datadir --prefix aa --seed 12345`,
-	Run: func(cmd *cobra.Command, args []string) {
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		logger := debug.SetupCobra(cmd, "integration")
 		ctx := cmd.Context()
 
-		if err := benchHistoryLookup(ctx, logger); err != nil {
-			if !errors.Is(err, context.Canceled) {
-				logger.Error(err.Error())
-			}
-			return
-		}
+		return benchHistoryLookup(ctx, logger)
 	},
 }
 
@@ -1492,32 +1489,22 @@ func visualizeCommitmentFiles(files []string) error {
 		return errors.Join(failed...)
 	}
 
-	dir := filepath.Dir(files[0])
+	outDir := filepath.Dir(files[0])
 	if visualizeOutputDir != "" {
-		dir = visualizeOutputDir
+		outDir = visualizeOutputDir
 	}
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		err := os.MkdirAll(dir, os.ModePerm)
-		if err != nil {
-			panic(err)
-		}
+	if err := os.MkdirAll(outDir, os.ModePerm); err != nil {
+		return fmt.Errorf("create output dir: %w", err)
 	}
-	outPath := path.Join(dir, "analysis.html")
+	outPath := path.Join(outDir, "analysis.html")
 	fmt.Printf("rendering total graph to %s\n", outPath)
 
-	f, err := os.Create(outPath)
-	if err != nil {
-		panic(err)
+	var out bytes.Buffer
+	if err := page.Render(&out); err != nil {
+		return fmt.Errorf("render output file: %w", err)
 	}
-	defer f.Close()
-	defer func() {
-		if err := f.Sync(); err != nil {
-			panic(err)
-		}
-	}()
-
-	if err := page.Render(io.MultiWriter(f)); err != nil {
-		panic(err)
+	if err := dir.WriteFileWithFsync(outPath, out.Bytes(), 0o644); err != nil {
+		return fmt.Errorf("write output file: %w", err)
 	}
 	return errors.Join(failed...)
 }

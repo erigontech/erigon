@@ -67,7 +67,7 @@ func TestSnapshotRandom(t *testing.T) {
 	}
 }
 
-// A snapshotTest checks that reverting IntraBlockState snapshots properly undoes all changes
+// A snapshotTest checks that reverting TransactionState snapshots properly undoes all changes
 // captured by the snapshot. Instances of this test with pseudorandom content are created
 // by Generate.
 //
@@ -87,7 +87,7 @@ type snapshotTest struct {
 
 type testAction struct {
 	name   string
-	fn     func(testAction, *IntraBlockState) error
+	fn     func(testAction, *TransactionState) error
 	args   []int64
 	noAddr bool
 }
@@ -97,28 +97,28 @@ func newTestAction(addr accounts.Address, r *rand.Rand) testAction {
 	actions := []testAction{
 		{
 			name: "SetBalance",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				return s.SetBalance(addr, u256.U64(uint64(a.args[0])), tracing.BalanceChangeUnspecified)
 			},
 			args: make([]int64, 1),
 		},
 		{
 			name: "AddBalance",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				return s.AddBalance(addr, u256.U64(uint64(a.args[0])), tracing.BalanceChangeUnspecified)
 			},
 			args: make([]int64, 1),
 		},
 		{
 			name: "SetNonce",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				return s.SetNonce(addr, uint64(a.args[0]), tracing.NonceChangeUnspecified)
 			},
 			args: make([]int64, 1),
 		},
 		{
 			name: "SetState",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				var key common.Hash
 				binary.BigEndian.PutUint16(key[:], uint16(a.args[0]))
 				val := uint256.NewInt(uint64(a.args[1]))
@@ -128,7 +128,7 @@ func newTestAction(addr accounts.Address, r *rand.Rand) testAction {
 		},
 		{
 			name: "SetCode",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				code := make([]byte, 16)
 				binary.BigEndian.PutUint64(code, uint64(a.args[0]))
 				binary.BigEndian.PutUint64(code[8:], uint64(a.args[1]))
@@ -138,20 +138,20 @@ func newTestAction(addr accounts.Address, r *rand.Rand) testAction {
 		},
 		{
 			name: "CreateAccount",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				return s.CreateAccount(addr, true)
 			},
 		},
 		{
 			name: "Selfdestruct",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				_, err := s.Selfdestruct(addr, false)
 				return err
 			},
 		},
 		{
 			name: "AddRefund",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				s.AddRefund(uint64(a.args[0]))
 				return nil
 			},
@@ -160,7 +160,7 @@ func newTestAction(addr accounts.Address, r *rand.Rand) testAction {
 		},
 		{
 			name: "AddLog",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				data := make([]byte, 2)
 				binary.BigEndian.PutUint16(data, uint16(a.args[0]))
 				s.AddLog(&types.Log{Address: addr.Value(), Data: data})
@@ -170,14 +170,14 @@ func newTestAction(addr accounts.Address, r *rand.Rand) testAction {
 		},
 		{
 			name: "AddAddressToAccessList",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				s.AddAddressToAccessList(addr)
 				return nil
 			},
 		},
 		{
 			name: "AddSlotToAccessList",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				s.AddSlotToAccessList(addr,
 					accounts.InternKey(common.Hash{byte(a.args[0])}))
 				return nil
@@ -186,7 +186,7 @@ func newTestAction(addr accounts.Address, r *rand.Rand) testAction {
 		},
 		{
 			name: "SetTransientState",
-			fn: func(a testAction, s *IntraBlockState) error {
+			fn: func(a testAction, s *TransactionState) error {
 				key := TransientKey(*uint256.NewInt(uint64(a.args[0])))
 				s.SetTransientState(addr, &key, uint256.NewInt(uint64(a.args[1])))
 				return nil
@@ -295,7 +295,7 @@ func (test *snapshotTest) run(t *testing.T) bool {
 }
 
 // checkEqual checks that methods of state and checkstate return the same values.
-func (test *snapshotTest) checkEqual(state, checkstate *IntraBlockState) error {
+func (test *snapshotTest) checkEqual(state, checkstate *TransactionState) error {
 	for _, addr := range test.addrs {
 		var err error
 		checkeq := func(op string, a, b any) bool {
@@ -512,7 +512,7 @@ func TestCloseReleasesWrites(t *testing.T) {
 	t.Parallel()
 	state := NewWithVersionMap(&minimalStateReader{}, NewVersionMap(nil))
 	t.Cleanup(state.Close)
-	state.SetTxContext(1, 0)
+	state.WithTxContext(1, 0)
 
 	require.NoError(t, state.TouchAccount(accounts.InternAddress([20]byte{0xe1})))
 	require.NotZero(t, state.writes.Count())
@@ -639,7 +639,7 @@ func TestVersionMapReadWriteDelete(t *testing.T) {
 	s := NewWithVersionMap(reader, mvhm)
 	defer s.Close()
 
-	states := []*IntraBlockState{s}
+	states := []*TransactionState{s}
 
 	// Create copies of the original state for each transition
 	for i := 1; i <= 4; i++ {
@@ -662,7 +662,7 @@ func TestVersionMapReadWriteDelete(t *testing.T) {
 	// Tx1 write
 	require.NoError(t, states[1].SetState(addr, key, val))
 	require.NoError(t, states[1].SetBalance(addr, balance, tracing.BalanceChangeUnspecified))
-	states[1].versionMap.FlushWrites(states[1].Writes(), true)
+	states[1].blockState.FlushWrites(states[1].Writes(), true)
 
 	// Tx1 read
 	v, err = states[1].GetState(addr, key)
@@ -694,7 +694,7 @@ func TestVersionMapReadWriteDelete(t *testing.T) {
 
 	// Publishing the finalized write-set to the versionMap carries the wipe, so
 	// later txs read the destroyed account as empty.
-	states[3].versionMap.FlushWrites(finalizedWrites(t, states[3], &chain.Rules{}), true)
+	states[3].blockState.FlushWrites(finalizedWrites(t, states[3], &chain.Rules{}), true)
 
 	// Tx4 read
 	v, err = states[4].GetState(addr, key)
@@ -715,7 +715,7 @@ func TestVersionMapRevert(t *testing.T) {
 	s := NewWithVersionMap(reader, mvhm)
 	defer s.Close()
 
-	states := []*IntraBlockState{s}
+	states := []*TransactionState{s}
 
 	// Create copies of the original state for each transition
 	for i := 1; i <= 4; i++ {
@@ -733,7 +733,7 @@ func TestVersionMapRevert(t *testing.T) {
 	// Tx0 write
 	require.NoError(t, states[0].SetState(addr, key, val))
 	require.NoError(t, states[0].SetBalance(addr, balance, tracing.BalanceChangeUnspecified))
-	states[0].versionMap.FlushWrites(states[0].Writes(), true)
+	states[0].blockState.FlushWrites(states[0].Writes(), true)
 
 	// Tx1 perform some ops and then revert
 	snapshot := states[1].PushSnapshot()
@@ -759,7 +759,7 @@ func TestVersionMapRevert(t *testing.T) {
 	assert.Equal(t, val, v)
 	assert.Equal(t, balance, b)
 	states[1].EndTransaction()
-	states[1].versionMap.FlushWrites(states[1].Writes(), true)
+	states[1].blockState.FlushWrites(states[1].Writes(), true)
 
 	// Tx2 check the state and balance
 	v, err = states[2].GetState(addr, key)
@@ -778,7 +778,7 @@ func TestEstimateDependencyCaughtAtCommit(t *testing.T) {
 	reader := NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 	s := NewWithVersionMap(reader, mvhm)
 	defer s.Close()
-	states := []*IntraBlockState{s}
+	states := []*TransactionState{s}
 
 	// Create copies of the original state for each transition
 	for i := 1; i <= 4; i++ {
@@ -803,13 +803,13 @@ func TestEstimateDependencyCaughtAtCommit(t *testing.T) {
 	v, err = states[0].GetState(addr, key)
 	assert.NoError(t, err)
 	assert.Equal(t, val, v)
-	states[0].versionMap.FlushWrites(states[0].Writes(), true)
+	states[0].blockState.FlushWrites(states[0].Writes(), true)
 
 	// Tx1 speculative write: flushed incomplete, so its cells are born ESTIMATE
 	// (the branch never downgrades a completed Done cell back to Estimate).
 	require.NoError(t, states[1].SetState(addr, key, val))
 	require.NoError(t, states[1].SetBalance(addr, balance, tracing.BalanceChangeUnspecified))
-	states[1].versionMap.FlushWrites(states[1].Writes(), false)
+	states[1].blockState.FlushWrites(states[1].Writes(), false)
 
 	// Tx2 read: an estimate cell still carries its value, so the read returns it
 	// and records the dependency.
@@ -856,7 +856,7 @@ func TestVersionMapOverwrite(t *testing.T) {
 	s := NewWithVersionMap(reader, mvhm)
 	defer s.Close()
 
-	states := []*IntraBlockState{s}
+	states := []*TransactionState{s}
 
 	// Create copies of the original state for each transition
 	for i := 1; i <= 4; i++ {
@@ -876,7 +876,7 @@ func TestVersionMapOverwrite(t *testing.T) {
 	// Tx0 write
 	require.NoError(t, states[0].SetState(addr, key, val1))
 	require.NoError(t, states[0].SetBalance(addr, balance1, tracing.BalanceChangeUnspecified))
-	states[0].versionMap.FlushWrites(states[0].Writes(), true)
+	states[0].blockState.FlushWrites(states[0].Writes(), true)
 
 	// Tx1 write
 	require.NoError(t, states[1].SetState(addr, key, val2))
@@ -885,7 +885,7 @@ func TestVersionMapOverwrite(t *testing.T) {
 	assert.NoError(t, err)
 	b, err := states[1].GetBalance(addr)
 	assert.NoError(t, err)
-	states[1].versionMap.FlushWrites(states[1].Writes(), true)
+	states[1].blockState.FlushWrites(states[1].Writes(), true)
 
 	assert.Equal(t, val2, v)
 	assert.Equal(t, balance2, b)
@@ -946,7 +946,7 @@ func TestVersionMapWriteNoConflict(t *testing.T) {
 	s := NewWithVersionMap(reader, mvhm)
 	defer s.Close()
 
-	states := []*IntraBlockState{s}
+	states := []*TransactionState{s}
 
 	// Create copies of the original state for each transition
 	for i := 1; i <= 4; i++ {
@@ -965,17 +965,17 @@ func TestVersionMapWriteNoConflict(t *testing.T) {
 
 	// Tx0 write
 	require.NoError(t, states[0].CreateAccount(addr, false))
-	states[0].versionMap.FlushWrites(states[0].Writes(), true)
+	states[0].blockState.FlushWrites(states[0].Writes(), true)
 
 	// Tx2 write
 	require.NoError(t, states[2].SetState(addr, key2, val2))
-	states[2].versionMap.FlushWrites(states[2].Writes(), true)
+	states[2].blockState.FlushWrites(states[2].Writes(), true)
 
 	// Tx1 write
 	tx1Snapshot := states[1].PushSnapshot()
 	require.NoError(t, states[1].SetState(addr, key1, val1))
 	require.NoError(t, states[1].SetBalance(addr, balance1, tracing.BalanceChangeUnspecified))
-	states[1].versionMap.FlushWrites(states[1].Writes(), true)
+	states[1].blockState.FlushWrites(states[1].Writes(), true)
 
 	// Tx1 read
 	v, err := states[1].GetState(addr, key1)
@@ -1039,11 +1039,11 @@ func TestVersionMapWriteNoConflict(t *testing.T) {
 	// Tx1 revert
 	states[1].RevertToSnapshot(tx1Snapshot, nil)
 	states[1].PopSnapshot(tx1Snapshot)
-	states[1].versionMap.FlushWrites(states[1].Writes(), true)
-	// map deletes necessary here as they happen in scheduler not ibs
-	states[1].versionMap.Delete(addr, StoragePath, key1, 1, true)
-	states[1].versionMap.Delete(addr, StoragePath, key2, 1, true)
-	states[1].versionMap.Delete(addr, BalancePath, accounts.NilKey, 1, true)
+	states[1].blockState.FlushWrites(states[1].Writes(), true)
+	// map deletes necessary here as they happen in scheduler not ts
+	states[1].blockState.Delete(addr, StoragePath, key1, 1, true)
+	states[1].blockState.Delete(addr, StoragePath, key2, 1, true)
+	states[1].blockState.Delete(addr, BalancePath, accounts.NilKey, 1, true)
 
 	// Tx3 read
 	// we need to flush the cached reads as we're not
@@ -1079,13 +1079,13 @@ func TestVersionMapWriteNoConflict(t *testing.T) {
 }
 
 func TestNewAndResetBuildAVersionedState(t *testing.T) {
-	ibs := New(NewNoopReader())
-	defer ibs.Close()
-	require.NotNil(t, ibs.VersionMap())
-	before := ibs.VersionMap()
-	ibs.Reset()
-	require.NotNil(t, ibs.VersionMap())
-	require.NotSame(t, before, ibs.VersionMap(), "Reset drops the previous tx's writes with its map")
+	ts := New(NewNoopReader())
+	defer ts.Close()
+	require.NotNil(t, ts.VersionMap())
+	before := ts.VersionMap()
+	ts.Reset()
+	require.NotNil(t, ts.VersionMap())
+	require.NotSame(t, before, ts.VersionMap(), "Reset drops the previous tx's writes with its map")
 }
 
 // TestFinalizedWritesClearsCodeDomainOnEmptyOverride pins that clearing an
@@ -1134,18 +1134,18 @@ func TestFinalizedWritesClearsCodeDomainOnEmptyOverride(t *testing.T) {
 func TestRevertSetCodeOnCodelessAccount(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(NewNoopReader())
+	ts := New(NewNoopReader())
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
 
-	snapshot := ibs.PushSnapshot()
-	require.NoError(t, ibs.SetCode(addr, []byte{0x60, 0x00}, tracing.CodeChangeUnspecified))
-	ibs.RevertToSnapshot(snapshot, nil)
+	snapshot := ts.PushSnapshot()
+	require.NoError(t, ts.SetCode(addr, []byte{0x60, 0x00}, tracing.CodeChangeUnspecified))
+	ts.RevertToSnapshot(snapshot, nil)
 
-	code, err := ibs.GetCode(addr)
+	code, err := ts.GetCode(addr)
 	require.NoError(t, err)
 	require.Empty(t, code)
-	codeHash, err := ibs.GetCodeHash(addr)
+	codeHash, err := ts.GetCodeHash(addr)
 	require.NoError(t, err)
 	require.Equal(t, accounts.EmptyCodeHash, codeHash)
 }
@@ -1156,18 +1156,18 @@ func TestRevertSetCodeOnCodelessAccount(t *testing.T) {
 func TestSetCodeReusesTheLastEqualCode(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(NewNoopReader())
+	ts := New(NewNoopReader())
 	codeA := []byte{0x60, 0x01, 0x60, 0x00, 0xf3}
 	codeB := []byte{0x60, 0x02, 0x60, 0x00, 0xf3}
 	var stored [][]byte
 	for i, code := range [][]byte{codeA, bytes.Clone(codeA), codeB, bytes.Clone(codeA)} {
 		addr := accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i + 1))))
-		require.NoError(t, ibs.SetCode(addr, code, tracing.CodeChangeContractCreation))
+		require.NoError(t, ts.SetCode(addr, code, tracing.CodeChangeContractCreation))
 
-		got, err := ibs.GetCode(addr)
+		got, err := ts.GetCode(addr)
 		require.NoError(t, err)
 		require.Equal(t, code, got)
-		codeHash, err := ibs.GetCodeHash(addr)
+		codeHash, err := ts.GetCodeHash(addr)
 		require.NoError(t, err)
 		require.Equal(t, accounts.InternCodeHash(crypto.Keccak256Hash(code)), codeHash)
 		stored = append(stored, got)
@@ -1176,139 +1176,176 @@ func TestSetCodeReusesTheLastEqualCode(t *testing.T) {
 	require.NotSame(t, &stored[0][0], &stored[3][0], "a different code in between replaces the memo")
 }
 
-// A pooled IntraBlockState serves call after call: nothing of one call may be
+// A pooled TransactionState serves call after call: nothing of one call may be
 // visible to the next, while the read set keeps its maps.
 func TestResetForPoolCarriesNothingToTheNextCall(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
 	key := accounts.InternKey(common.HexToHash("0x01"))
-	ibs, vm := newNoMaterializeIBS(NewNoopReader())
-	startNoMaterializeTx(ibs, vm, 0)
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeUnspecified))
-	require.NoError(t, ibs.SetState(addr, key, *uint256.NewInt(9)))
-	ibs.AddLog(&types.Log{Address: addr.Value()})
-	ibs.AddAddressToAccessList(addr)
-	vm.FlushWrites(ibs.Writes(), true) // an address with no cell is not memoized
-	ibs.readSelfDestructMemo(addr)
-	require.NotEmpty(t, ibs.sdProbe)
-	require.NotNil(t, ibs.reads.address)
-	ibs.SetTxContext(5, 2)
-	ibs.SetVersion(3)
+	ts, vm := newNoMaterializeIBS(NewNoopReader())
+	startNoMaterializeTx(ts, vm, 0)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.SetState(addr, key, *uint256.NewInt(9)))
+	ts.AddLog(&types.Log{Address: addr.Value()})
+	ts.AddAddressToAccessList(addr)
+	vm.FlushWrites(ts.Writes(), true) // an address with no cell is not memoized
+	ts.readSelfDestructMemo(addr)
+	require.NotEmpty(t, ts.sdProbe)
+	require.NotNil(t, ts.reads.address)
+	ts.WithTxContext(5, 2)
+	ts.SetVersion(3)
 
-	require.True(t, ibs.resetForPool())
-	require.Nil(t, ibs.stateReader)
-	require.Zero(t, ibs.blockNum)
-	require.Zero(t, ibs.version)
-	require.Empty(t, ibs.sdProbe)
-	require.NotNil(t, ibs.reads.address, "the read set keeps its maps")
-	require.Empty(t, ibs.reads.address)
+	require.True(t, ts.resetForPool(true))
+	require.Nil(t, ts.stateReader)
+	require.Zero(t, ts.blockNum)
+	require.Zero(t, ts.version)
+	require.Empty(t, ts.sdProbe)
+	require.NotNil(t, ts.reads.address, "the read set keeps its maps")
+	require.Empty(t, ts.reads.address)
 
-	ibs.stateReader = NewNoopReader()
-	balance, err := ibs.GetBalance(addr)
+	ts.stateReader = NewNoopReader()
+	balance, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	require.True(t, balance.IsZero())
-	value, err := ibs.GetState(addr, key)
+	value, err := ts.GetState(addr, key)
 	require.NoError(t, err)
 	require.True(t, value.IsZero())
-	require.Empty(t, ibs.GetRawLogs(0))
-	require.False(t, ibs.AddressInAccessList(addr))
+	require.Empty(t, ts.GetRawLogs(0))
+	require.False(t, ts.AddressInAccessList(addr))
 }
 
-// The caller reads a call's output after its ibs goes back to the pool, so the
+// A finished call tx keeps its read-set maps, so a later tx on the state or a
+// pooled release reuses them.
+func TestResetCallIOKeepsTheReadMaps(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	key := accounts.InternKey(common.HexToHash("0x01"))
+	ts, vm := newNoMaterializeIBS(NewNoopReader())
+	startNoMaterializeTx(ts, vm, 0)
+	_, err := ts.GetBalance(addr)
+	require.NoError(t, err)
+	_, err = ts.GetState(addr, key)
+	require.NoError(t, err)
+	require.NotEmpty(t, ts.reads.address)
+	slots := ts.reads.storage[addr]
+	require.NotEmpty(t, slots)
+
+	ts.ResetCallIO()
+	require.NotNil(t, ts.reads.address, "the read set keeps its maps")
+	require.Empty(t, ts.reads.address)
+	require.True(t, ts.resetForPool(true))
+	require.NotNil(t, ts.reads.address)
+	require.Contains(t, ts.reads.storage, addr, "the pooled release keeps the slot map of the finished tx")
+	require.Empty(t, ts.reads.storage[addr])
+	require.False(t, ts.reads.hasAddr(addr), "a kept empty slot map is not a read")
+	require.False(t, ts.reads.hasAnyReadAt(addr), "a kept empty slot map is not a read")
+}
+
+func TestResetForPoolClearsAccessOnlyMarks(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	ts := New(NewNoopReader())
+	ts.StartAccessRecording()
+	ts.MarkAddressAccess(addr, false)
+	require.True(t, ts.AccessedAddr(addr))
+
+	require.True(t, ts.resetForPool(true))
+	require.False(t, ts.AccessedAddr(addr))
+}
+
+// The caller reads a call's output after its ts goes back to the pool, so the
 // next call must not write into that buffer.
 func TestResetForPoolDropsTheOutputBuffer(t *testing.T) {
-	ibs := New(NewNoopReader())
-	ibs.txOutputFree = true
-	out := ibs.TxOutputBuffer()
+	ts := New(NewNoopReader())
+	ts.txOutputFree = true
+	out := ts.TxOutputBuffer()
 	*out = append((*out)[:0], 1, 2, 3)
 	kept := *out
 
-	require.True(t, ibs.resetForPool())
-	ibs.txOutputFree = true
-	next := ibs.TxOutputBuffer()
+	require.True(t, ts.resetForPool(true))
+	ts.txOutputFree = true
+	next := ts.TxOutputBuffer()
 	*next = append((*next)[:0], 9, 9, 9)
 	require.Equal(t, []byte{1, 2, 3}, kept)
 }
 
 // Maps never shrink, so a call that grew the state past the bound is not pooled.
 func TestResetForPoolDropsAnOversizedState(t *testing.T) {
-	ibs := New(NewNoopReader())
+	ts := New(NewNoopReader())
 	for i := range maxPooledEntries + 1 {
-		require.NoError(t, ibs.AddBalance(accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i+1)))), *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
+		require.NoError(t, ts.AddBalance(accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i+1)))), *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
 	}
-	require.False(t, ibs.resetForPool())
+	require.False(t, ts.resetForPool(true))
 
 	reads := New(NewNoopReader())
 	for i := range maxPooledEntries + 1 {
 		reads.reads.SetCodeSize(accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i+1)))), VersionedRead[int]{})
 	}
-	require.False(t, reads.resetForPool(), "any read-set map counts toward the bound")
+	require.False(t, reads.resetForPool(true), "any read-set map counts toward the bound")
 
 	warm := New(NewNoopReader())
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
 	for i := range maxPooledEntries + 1 {
 		warm.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big.NewInt(int64(i)))))
 	}
-	require.False(t, warm.resetForPool(), "access-list slots count toward the bound")
+	require.False(t, warm.resetForPool(true), "access-list slots count toward the bound")
 
 	absent := New(NewNoopReader())
 	for i := range maxPooledEntries + 1 {
 		_, err := absent.GetBalance(accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i + 1)))))
 		require.NoError(t, err)
 	}
-	require.False(t, absent.resetForPool(), "absent-account memos count toward the bound")
+	require.False(t, absent.resetForPool(true), "absent-account memos count toward the bound")
 }
 
 func TestResetReaderReleasesAnOversizedJournal(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
-	ibs, vm := newNoMaterializeIBS(NewNoopReader())
-	startNoMaterializeTx(ibs, vm, 0)
+	ts, vm := newNoMaterializeIBS(NewNoopReader())
+	startNoMaterializeTx(ts, vm, 0)
 	for i := range maxKeptJournalEntries + 1 {
 		k := TransientKey(*uint256.NewInt(uint64(i)))
-		ibs.SetTransientState(addr, &k, uint256.NewInt(1))
+		ts.SetTransientState(addr, &k, uint256.NewInt(1))
 	}
-	ibs.Reset()
-	require.Greater(t, cap(ibs.journal.entries), maxKeptJournalEntries, "Reset keeps the journal's peak")
+	ts.Reset()
+	require.Greater(t, cap(ts.journal.entries), maxKeptJournalEntries, "Reset keeps the journal's peak")
 
-	ibs.ResetReader(nil)
+	ts.ResetReader(nil)
 
-	require.Zero(t, cap(ibs.journal.entries))
+	require.Zero(t, cap(ts.journal.entries))
 	k := TransientKey(*uint256.NewInt(1))
-	ibs.SetTransientState(addr, &k, uint256.NewInt(2))
-	require.Equal(t, 1, ibs.journal.length())
+	ts.SetTransientState(addr, &k, uint256.NewInt(2))
+	require.Equal(t, 1, ts.journal.length())
 }
 
 func TestResetReaderReleasesAnOversizedTxOutput(t *testing.T) {
-	ibs, vm := newNoMaterializeIBS(NewNoopReader())
-	startNoMaterializeTx(ibs, vm, 0)
-	ibs.txOutput = make([]byte, 0, maxKeptTxOutput+1)
+	ts, vm := newNoMaterializeIBS(NewNoopReader())
+	startNoMaterializeTx(ts, vm, 0)
+	ts.txOutput = make([]byte, 0, maxKeptTxOutput+1)
 
-	ibs.ResetReader(nil)
+	ts.ResetReader(nil)
 
-	require.Zero(t, cap(ibs.txOutput))
+	require.Zero(t, cap(ts.txOutput))
 }
 
 func TestResetReaderReleasesWhatATransactionGrew(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
-	ibs, vm := newNoMaterializeIBS(NewNoopReader())
-	startNoMaterializeTx(ibs, vm, 0)
+	ts, vm := newNoMaterializeIBS(NewNoopReader())
+	startNoMaterializeTx(ts, vm, 0)
 	for i := range 64 {
-		ibs.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(i))))
+		ts.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(i))))
 	}
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeUnspecified))
-	vm.FlushWrites(ibs.Writes(), true)
-	ibs.readSelfDestructMemo(addr)
-	_, err := ibs.committedAccount(addr)
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeUnspecified))
+	vm.FlushWrites(ts.Writes(), true)
+	ts.readSelfDestructMemo(addr)
+	_, err := ts.committedAccount(addr)
 	require.NoError(t, err)
-	ibs.Reset()
-	require.NotZero(t, ibs.accessList.entries(), "Reset keeps the access list's peak")
+	ts.Reset()
+	require.NotZero(t, ts.accessList.entries(), "Reset keeps the access list's peak")
 
-	ibs.ResetReader(nil)
+	ts.ResetReader(nil)
 
-	require.Zero(t, ibs.accessList.entries())
-	require.Nil(t, ibs.sdProbe)
-	require.Nil(t, ibs.committedBase)
-	ibs.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(1))))
-	require.True(t, ibs.AddressInAccessList(addr))
+	require.Zero(t, ts.accessList.entries())
+	require.Nil(t, ts.sdProbe)
+	require.Nil(t, ts.committedBase)
+	ts.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(1))))
+	require.True(t, ts.AddressInAccessList(addr))
 }
 
 // sync.Pool may drop any one entry, so the reuse shows over a few round trips.
@@ -1325,44 +1362,54 @@ func (p *slotPool) Put(v any) { p.held = v }
 
 func withSlotPool(t *testing.T) *slotPool {
 	t.Helper()
-	prev := ibsPool
+	prev := tsPool
 	p := &slotPool{}
-	ibsPool = p
-	t.Cleanup(func() { ibsPool = prev })
+	tsPool = p
+	t.Cleanup(func() { tsPool = prev })
 	return p
 }
 
 func TestReleasePooledHandsTheStateToNewPooled(t *testing.T) {
 	withSlotPool(t)
-	ibs := NewPooled(NewNoopReader())
-	ReleasePooled(ibs)
-	require.Same(t, ibs, NewPooled(NewNoopReader()), "the released state must come back")
+	ts := NewPooled(NewNoopReader())
+	ReleasePooled(ts)
+	require.Same(t, ts, NewPooled(NewNoopReader()), "the released state must come back")
+}
+
+func TestNewPooledHitStartsLikeMiss(t *testing.T) {
+	withSlotPool(t)
+	miss := NewPooled(NewNoopReader())
+	missNoConflictDetection := miss.noConflictDetection
+	ReleasePooled(miss)
+	hit := NewPooled(NewNoopReader())
+	require.Same(t, miss, hit)
+	require.Equal(t, missNoConflictDetection, hit.noConflictDetection)
 }
 
 func TestReleasePooledKeepsAnOversizedStateOutOfThePool(t *testing.T) {
 	p := withSlotPool(t)
-	ibs := NewPooled(NewNoopReader())
+	ts := NewPooled(NewNoopReader())
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
 	for i := range maxPooledEntries + 1 {
-		ibs.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(i))))
+		ts.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(i))))
 	}
-	ReleasePooled(ibs)
+	ReleasePooled(ts)
 	require.Nil(t, p.held, "an oversized state must not be pooled")
-	require.NotSame(t, ibs, NewPooled(NewNoopReader()))
+	require.NotSame(t, ts, NewPooled(NewNoopReader()))
 }
 
 func TestPooledStateRoundTripIsLikeNew(t *testing.T) {
-	ibs := NewPooled(NewNoopReader())
-	ibs.SetTxContext(5, 2)
-	ReleasePooled(ibs)
+	ts := NewPooled(NewNoopReader())
+	ts.WithTxContext(5, 2)
+	ReleasePooled(ts)
 
 	// sync.Pool may drop the entry at any GC, so assert the release handed the
 	// state on rather than that the next Get returns this one: Close would have
 	// dropped the maps.
-	require.NotNil(t, ibs.journal, "a poolable state must be handed on, not closed")
-	require.Nil(t, ibs.stateReader, "and must not keep the last call's reader")
-	require.Zero(t, ibs.blockNum)
-	require.Zero(t, ibs.txIndex)
+	require.NotNil(t, ts.journal, "a poolable state must be handed on, not closed")
+	require.Nil(t, ts.stateReader, "and must not keep the last call's reader")
+	require.Zero(t, ts.blockNum)
+	require.Zero(t, ts.txIndex)
 
 	reader := NewNoopReader()
 	got := NewPooled(reader)
@@ -1400,32 +1447,32 @@ func TestReleasePooledDropsAClosedState(t *testing.T) {
 // A call that warms slots and then reverts keeps the grown slot maps, so it is
 // not poolable even though nothing is live.
 func TestResetForPoolDropsARevertedWarmUp(t *testing.T) {
-	ibs := New(NewNoopReader())
+	ts := New(NewNoopReader())
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
-	snap := ibs.PushSnapshot()
+	snap := ts.PushSnapshot()
 	for i := range maxPooledEntries + 1 {
-		ibs.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(i))))
+		ts.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(i))))
 	}
-	ibs.RevertToSnapshot(snap, nil)
-	live := len(ibs.accessList.addresses)
-	for _, s := range ibs.accessList.slots {
+	ts.RevertToSnapshot(snap, nil)
+	live := len(ts.accessList.addresses)
+	for _, s := range ts.accessList.slots {
 		live += len(s)
 	}
 	require.Zero(t, live, "the revert leaves nothing live")
-	require.False(t, ibs.resetForPool(), "the grown slot maps are still retained")
+	require.False(t, ts.resetForPool(true), "the grown slot maps are still retained")
 }
 
 // The address map is the same case: a reverted warm-up deletes its keys and the
 // buckets stay.
 func TestResetForPoolDropsARevertedAddressWarmUp(t *testing.T) {
-	ibs := New(NewNoopReader())
-	snap := ibs.PushSnapshot()
+	ts := New(NewNoopReader())
+	snap := ts.PushSnapshot()
 	for i := range maxPooledEntries + 1 {
-		ibs.AddAddressToAccessList(accounts.InternAddress(common.BigToAddress(big2(i))))
+		ts.AddAddressToAccessList(accounts.InternAddress(common.BigToAddress(big2(i))))
 	}
-	ibs.RevertToSnapshot(snap, nil)
-	require.Empty(t, ibs.accessList.addresses, "the revert leaves nothing live")
-	require.False(t, ibs.resetForPool(), "the grown address map is still retained")
+	ts.RevertToSnapshot(snap, nil)
+	require.Empty(t, ts.accessList.addresses, "the revert leaves nothing live")
+	require.False(t, ts.resetForPool(true), "the grown address map is still retained")
 }
 
 func big2(i int) *big.Int { return big.NewInt(int64(i)) }
@@ -1433,12 +1480,12 @@ func big2(i int) *big.Int { return big.NewInt(int64(i)) }
 // Slots, not just addresses, decide poolability: one contract's slot map is
 // what a reused read set keeps, and Go maps never shrink.
 func TestResetForPoolDropsAStateWithTooManySlots(t *testing.T) {
-	ibs := New(NewNoopReader())
+	ts := New(NewNoopReader())
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
 	for i := range maxPooledEntries + 1 {
-		ibs.reads.SetStorage(addr, accounts.InternKey(common.BigToHash(big.NewInt(int64(i)))), VersionedRead[uint256.Int]{})
+		ts.reads.SetStorage(addr, accounts.InternKey(common.BigToHash(big.NewInt(int64(i)))), VersionedRead[uint256.Int]{})
 	}
-	require.False(t, ibs.resetForPool(), "one address with that many slots must not be pooled")
+	require.False(t, ts.resetForPool(true), "one address with that many slots must not be pooled")
 }
 
 // On a versioned IBS that caches state objects, an account touched and then
@@ -1448,18 +1495,18 @@ func TestFinalizeTxKeepsTouchedThenCreditedAccount(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0x161A"))
 	rules := &chain.Rules{IsSpuriousDragon: true}
 	vm := NewVersionMap(nil)
-	ibs := NewWithVersionMap(newAccountStateReader(), vm)
-	defer ibs.Close()
+	ts := NewWithVersionMap(newAccountStateReader(), vm)
+	defer ts.Close()
 
-	ibs.SetTxContext(1, 0)
-	require.NoError(t, ibs.TouchAccount(addr))
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
-	ibs.EndTransaction()
-	vm.FlushWrites(finalizedWrites(t, ibs, rules), true)
-	ibs.ResetIO()
+	ts.WithTxContext(1, 0)
+	require.NoError(t, ts.TouchAccount(addr))
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
+	ts.EndTransaction()
+	vm.FlushWrites(finalizedWrites(t, ts, rules), true)
+	ts.ResetIO()
 
-	ibs.SetTxContext(1, 1)
-	bal, err := ibs.GetBalance(addr)
+	ts.WithTxContext(1, 1)
+	bal, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, *uint256.NewInt(5), bal)
 }
@@ -1468,7 +1515,7 @@ func TestFinalizeTxKeepsTouchedThenCreditedAccount(t *testing.T) {
 // the next index for addSlotSlow to reuse. The retained maps have to add up, or
 // a sequence of such calls pins them all in the pool.
 func TestResetForPoolCountsSlotMapsRetainedAcrossCalls(t *testing.T) {
-	ibs := New(NewNoopReader())
+	ts := New(NewNoopReader())
 	const perCall = maxPooledEntries / 4
 
 	// Call k warms one slot on every earlier address, then many on its own, so
@@ -1476,13 +1523,13 @@ func TestResetForPoolCountsSlotMapsRetainedAcrossCalls(t *testing.T) {
 	for call := range 4 {
 		for earlier := range call {
 			a := accounts.InternAddress(common.BigToAddress(big2(earlier)))
-			ibs.AddSlotToAccessList(a, accounts.InternKey(common.BigToHash(big2(0))))
+			ts.AddSlotToAccessList(a, accounts.InternKey(common.BigToHash(big2(0))))
 		}
 		own := accounts.InternAddress(common.BigToAddress(big2(call)))
 		for i := range perCall {
-			ibs.AddSlotToAccessList(own, accounts.InternKey(common.BigToHash(big2(i))))
+			ts.AddSlotToAccessList(own, accounts.InternKey(common.BigToHash(big2(i))))
 		}
-		poolable := ibs.resetForPool()
+		poolable := ts.resetForPool(true)
 		if call < 3 {
 			require.True(t, poolable, "call %d is under the bound on its own", call)
 			continue
@@ -1495,41 +1542,41 @@ func TestResetForPoolCountsSlotMapsRetainedAcrossCalls(t *testing.T) {
 // A large intermediate execution leaves its grown map behind, so the bound has
 // to survive those resets, not just the final release.
 func TestResetForPoolCountsMapsLostToAnIntermediateReset(t *testing.T) {
-	ibs := New(NewNoopReader())
+	ts := New(NewNoopReader())
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
 
 	// A big intermediate execution, discarded the way a gas probe discards one.
 	for i := range maxPooledEntries + 1 {
-		ibs.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(i))))
+		ts.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(i))))
 	}
-	ibs.Reset()
+	ts.Reset()
 
 	// The final execution is tiny, but the grown map is still there to reuse.
-	ibs.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(0))))
-	require.False(t, ibs.resetForPool(), "a map lost to an intermediate reset must still count")
+	ts.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(0))))
+	require.False(t, ts.resetForPool(true), "a map lost to an intermediate reset must still count")
 }
 
 // SetStorage applies a full state override on the noMaterialize (versioned) path
 // too — the RPC eth_call / eth_estimateGas / debug_traceCall override flow relies on
 // it. It must record the override to the versionMap, not panic.
 func TestSetStorageOnNoMaterialize_AppliesOverride(t *testing.T) {
-	ibs := NewWithVersionMap(NewNoopReader(), NewVersionMap(nil))
-	ibs.SetTxContext(0, 0)
-	ibs.SetVersion(0)
-	defer ibs.Close()
+	ts := NewWithVersionMap(NewNoopReader(), NewVersionMap(nil))
+	ts.WithTxContext(0, 0)
+	ts.SetVersion(0)
+	defer ts.Close()
 
 	addr := accounts.InternAddress([20]byte{0xaa})
 	key := accounts.InternKey([32]byte{0x01})
-	require.NoError(t, ibs.SetStorage(addr, Storage{key: *uint256.NewInt(7)}))
+	require.NoError(t, ts.SetStorage(addr, Storage{key: *uint256.NewInt(7)}))
 
-	got, err := ibs.GetState(addr, key)
+	got, err := ts.GetState(addr, key)
 	require.NoError(t, err)
 	require.Equal(t, uint64(7), got.Uint64(), "the override must be recorded on the versioned path")
 }
 
-func finalizedWrites(t testing.TB, ibs *IntraBlockState, rules *chain.Rules) *WriteSet {
+func finalizedWrites(t testing.TB, ts *TransactionState, rules *chain.Rules) *WriteSet {
 	t.Helper()
-	writes, err := ibs.FinalizedWrites(rules)
+	writes, err := ts.FinalizedWrites(rules)
 	require.NoError(t, err)
 	return writes
 }
@@ -1585,17 +1632,24 @@ func (w *finalStateWriter) WriteAccountStorage(address accounts.Address, _ uint6
 func (w *finalStateWriter) CreateContract(accounts.Address) error { return nil }
 
 func TestSetVersionMapRejectsNil(t *testing.T) {
-	ibs := New(NewNoopReader())
-	require.Panics(t, func() { ibs.SetVersionMap(nil) }, "a nil version map is an invariant violation")
+	ts := New(NewNoopReader())
+	require.Panics(t, func() { ts.setVersionMap(nil) }, "a nil version map is an invariant violation")
+}
+
+func TestAcquireExecHoldsTheBlocksBlockState(t *testing.T) {
+	bs := NewBlockState(nil)
+	ts := AcquireExec(NewNoopReader(), bs, 1, 0)
+	defer ReleaseExec(ts)
+	require.Same(t, bs, ts.blockState)
 }
 
 // Close hands back everything a call collected, origin cells included, so the
 // next state takes them from the pools instead of the heap.
 func TestCloseReleasesOriginCells(t *testing.T) {
-	ibs := NewWithVersionMap(NewNoopReader(), NewVersionMap(nil))
-	ibs.recordStorageOrigin(accounts.InternAddress([20]byte{0xc0, 0xde}), accounts.InternKey([32]byte{1}), uint256.Int{})
-	ibs.Close()
-	if !ibs.origins.IsEmpty() {
+	ts := NewWithVersionMap(NewNoopReader(), NewVersionMap(nil))
+	ts.recordStorageOrigin(accounts.InternAddress([20]byte{0xc0, 0xde}), accounts.InternKey([32]byte{1}), uint256.Int{})
+	ts.Close()
+	if !ts.origins.IsEmpty() {
 		t.Fatal("Close kept the origin cells")
 	}
 }
@@ -1616,7 +1670,7 @@ func TestWriteFlushedToRemovesTouchedEmptyAccount(t *testing.T) {
 
 	versioned := NewWithVersionMap(reader, NewVersionMap(nil))
 	defer versioned.Close()
-	versioned.SetTxContext(1, 0)
+	versioned.WithTxContext(1, 0)
 	require.NoError(t, versioned.SubBalance(a, *uint256.NewInt(10), tracing.BalanceChangeTransfer))
 	require.NoError(t, versioned.AddBalance(b, *uint256.NewInt(10), tracing.BalanceChangeTransfer))
 	require.NoError(t, versioned.SetState(c, slot1, *uint256.NewInt(9)))
@@ -1662,11 +1716,11 @@ func TestWriteFlushedToAcrossTxs(t *testing.T) {
 		versioned.EndTransaction()
 		versioned.ResetIO()
 	}
-	versioned.SetTxContext(1, 0)
+	versioned.WithTxContext(1, 0)
 	require.NoError(t, versioned.SubBalance(a, *uint256.NewInt(10), tracing.BalanceChangeTransfer))
 	require.NoError(t, versioned.SetState(c, slot, *uint256.NewInt(9)))
 	finalize(newFinalStateWriter())
-	versioned.SetTxContext(1, 1)
+	versioned.WithTxContext(1, 1)
 	require.NoError(t, versioned.SubBalance(a, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
 	_, err := versioned.Selfdestruct(c, false)
 	require.NoError(t, err)
@@ -1693,7 +1747,7 @@ func TestWriteFlushedToPreservedBalance(t *testing.T) {
 
 	versioned := NewWithVersionMap(reader, NewVersionMap(nil))
 	defer versioned.Close()
-	versioned.SetTxContext(1, 0)
+	versioned.WithTxContext(1, 0)
 	_, err := versioned.Selfdestruct(c, true)
 	require.NoError(t, err)
 	writes, err := versioned.FinalizedWrites(rules)
@@ -1730,7 +1784,7 @@ func TestWriteFlushedToIncarnationDecrease(t *testing.T) {
 
 	versioned := NewWithVersionMap(reader, NewVersionMap(nil))
 	defer versioned.Close()
-	versioned.SetTxContext(1, 0)
+	versioned.WithTxContext(1, 0)
 	require.NoError(t, versioned.CreateAccount(c, true))
 	require.NoError(t, versioned.SetNonce(c, 1, tracing.NonceChangeContractCreator))
 	require.NoError(t, versioned.SetCode(c, []byte{0x60, 0x00}, tracing.CodeChangeContractCreation))
@@ -1747,13 +1801,13 @@ func TestWriteFlushedToIncarnationDecrease(t *testing.T) {
 }
 
 func TestResetReaderReplacesTransientStorageMap(t *testing.T) {
-	ibs := New(NewNoopReader())
-	defer ibs.Close()
+	ts := New(NewNoopReader())
+	defer ts.Close()
 	addr := accounts.InternAddress(common.HexToAddress("0xa1"))
 	key := TransientKey(*uint256.NewInt(1))
-	ibs.SetTransientState(addr, &key, uint256.NewInt(2))
-	previousMap := ibs.transientStorage
-	ibs.ResetReader(nil)
-	ibs.SetTransientState(addr, &key, uint256.NewInt(3))
+	ts.SetTransientState(addr, &key, uint256.NewInt(2))
+	previousMap := ts.transientStorage
+	ts.ResetReader(nil)
+	ts.SetTransientState(addr, &key, uint256.NewInt(3))
 	require.Empty(t, previousMap, "ResetReader keeps the largest tx's transient storage map")
 }

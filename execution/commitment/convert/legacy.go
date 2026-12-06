@@ -22,8 +22,7 @@ import (
 	"errors"
 	"fmt"
 
-	keccak "github.com/erigontech/fastkeccak"
-
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/kv"
@@ -105,7 +104,7 @@ func (c *LegacyConverter) Convert(legacyKey, value, prev []byte, emit LegacyEmit
 			if len(cell.AccountAddr) == 0 || len(cell.StorageAddr) == 0 && len(cell.Extension) == 0 && len(cell.Hash) == 0 {
 				return nil
 			}
-			c.rootKey = v3.StorageNodeKey(keccak.Sum256(cell.AccountAddr), nil, c.rootKey[:0])
+			c.rootKey = v3.StorageNodeKey(crypto.Keccak256Hash(cell.AccountAddr), nil, c.rootKey[:0])
 			return emit(c.rootKey, nil, LegacyTombstone)
 		}); err != nil {
 			return fmt.Errorf("previous value of %x: %w", c.key, err)
@@ -124,7 +123,7 @@ func (c *LegacyConverter) Convert(legacyKey, value, prev []byte, emit LegacyEmit
 			if plane != v3.PlaneAccount || len(cell.AccountAddr) != length.Addr {
 				return fmt.Errorf("%w: account cell %d of %d bytes on plane %02x", errLegacyBranch, nib, len(cell.AccountAddr), plane)
 			}
-			hashed := keccak.Sum256(cell.AccountAddr)
+			hashed := [32]byte(crypto.Keccak256Hash(cell.AccountAddr))
 			suffix, err := c.suffix(&hashed, path, nib)
 			if err != nil {
 				return err
@@ -141,7 +140,7 @@ func (c *LegacyConverter) Convert(legacyKey, value, prev []byte, emit LegacyEmit
 			if owner := c.ownerOf(cell.StorageAddr[:length.Addr]); owner != addrHash {
 				return fmt.Errorf("%w: storage cell %d belongs to %x, branch to %x", errLegacyBranch, nib, owner, addrHash)
 			}
-			slotHash := keccak.Sum256(cell.StorageAddr[length.Addr:])
+			slotHash := [32]byte(crypto.Keccak256Hash(cell.StorageAddr[length.Addr:]))
 			suffix, err := c.suffix(&slotHash, path, nib)
 			if err != nil {
 				return err
@@ -221,7 +220,7 @@ func (c *LegacyConverter) accountLeaf(cell branch.BranchCell, addrHash *[32]byte
 		if err != nil {
 			return nil, err
 		}
-		slotHash := keccak.Sum256(cell.StorageAddr[length.Addr:])
+		slotHash := [32]byte(crypto.Keccak256Hash(cell.StorageAddr[length.Addr:]))
 		c.root.Reset(nil, v3.PlaneStorage)
 		c.root.SetLeaf(int(slotHash[0]>>4), v3.AppendHashSuffix(&c.scratch, &slotHash, 1), slot)
 		if rootHash, err = c.emitRoot(addrHash, emit); err != nil {
@@ -296,7 +295,7 @@ func (c *LegacyConverter) storageValue(plainKey []byte) ([]byte, error) {
 func (c *LegacyConverter) ownerOf(addr []byte) [32]byte {
 	if !bytes.Equal(addr, c.owner) {
 		c.owner = append(c.owner[:0], addr...)
-		c.ownerHash = keccak.Sum256(addr)
+		c.ownerHash = crypto.Keccak256Hash(addr)
 	}
 	return c.ownerHash
 }

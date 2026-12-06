@@ -30,11 +30,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	keccak "github.com/erigontech/fastkeccak"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datastruct/btindex"
@@ -709,7 +709,7 @@ func (r *legacyReach) childDepth(branch, path []byte, depth int) (next int, ok b
 			if len(path) < 64 || len(cell.StorageAddr) != 0 || len(cell.Hash) != length.Hash {
 				return nil
 			}
-			h := keccak.Sum256(cell.AccountAddr)
+			h := crypto.Keccak256Hash(cell.AccountAddr)
 			nibbles.Expand(h[:], r.hashed[:])
 			if !bytes.Equal(r.hashed[:], path[:64]) {
 				return nil

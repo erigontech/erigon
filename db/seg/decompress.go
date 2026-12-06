@@ -227,13 +227,27 @@ func NewDecompressor(compressedFilePath string) (*Decompressor, error) {
 	return NewDecompressorWithMetadata(compressedFilePath, false)
 }
 
-func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (_ *Decompressor, err error) {
+func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (*Decompressor, error) {
+	f, err := os.Open(compressedFilePath)
+	if err != nil {
+		return nil, err
+	}
+	return newDecompressor(f, hasMetadata)
+}
+
+func NewDecompressorFromFile(f *os.File) (*Decompressor, error) {
+	return newDecompressor(f, false)
+}
+
+func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) {
+	compressedFilePath := f.Name()
 	_, fName := filepath.Split(compressedFilePath)
 	validationPassed := false
 	d := &Decompressor{
 		filePath:    compressedFilePath,
 		fileName:    fName,
 		hasMetadata: hasMetadata,
+		f:           f,
 	}
 
 	defer func() {
@@ -244,11 +258,6 @@ func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (_
 			d.Close()
 		}
 	}()
-
-	d.f, err = os.Open(compressedFilePath)
-	if err != nil {
-		return nil, err
-	}
 
 	var stat os.FileInfo
 	if stat, err = d.f.Stat(); err != nil {
