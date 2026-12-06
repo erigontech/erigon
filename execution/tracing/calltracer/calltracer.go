@@ -68,12 +68,14 @@ func (ct *CallTracer) Froms() map[accounts.Address]struct{} { return ct.froms }
 func (ct *CallTracer) Tos() map[accounts.Address]struct{}   { return ct.tos }
 
 func (ct *CallTracer) OnEnterV2(from accounts.Address, to accounts.Address) {
+	pair := callPair{from, to}
 	if ct.froms == nil {
 		ct.froms = map[accounts.Address]struct{}{}
 		ct.tos = map[accounts.Address]struct{}{}
-	} else if pair := (callPair{from, to}); pair == ct.recent[0] || pair == ct.recent[1] {
+		ct.recent[0] = pair // drops the pairs of the previous Reset
+	} else if pair == ct.recent[0] || pair == ct.recent[1] {
 		return
 	}
 	ct.froms[from], ct.tos[to] = struct{}{}, struct{}{}
-	ct.recent[1], ct.recent[0] = ct.recent[0], callPair{from, to}
+	ct.recent[1], ct.recent[0] = ct.recent[0], pair
 }
