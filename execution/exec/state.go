@@ -444,6 +444,19 @@ func (rw *WorkerContext) EnablePrevBlockReads(reg *state.PrevBlockList) {
 	rw.prevBlockReg = reg
 }
 
+func resetRegionHits(tx kv.TemporalTx, blockNum uint64) {
+	type resettable interface {
+		ResetRegionHits(blockNum uint64)
+	}
+
+	if tx == nil {
+		return
+	}
+	if r, ok := tx.AggTx().(resettable); ok {
+		r.ResetRegionHits(blockNum)
+	}
+}
+
 // newRunState builds the committed-base reader for this worker and acquires a pooled
 // per-run state over it, bound to the task's block store; release with state.ReleaseExec.
 func (rw *WorkerContext) newRunState(txTask *TxTask) *state.TransactionState {
@@ -484,6 +497,7 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask *TxTask) *TxResult {
 	}
 
 	rw.resetTxNum(task.Version().TxNum)
+	resetRegionHits(rw.chainTx, task.Version().BlockNum)
 
 	// The per-run state is pooled and released after the run. result.TxIn escapes its
 	// read set, so the release hands those maps over (Reset rebinds fresh) rather than

@@ -18,6 +18,7 @@ package seg
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"math/rand"
@@ -33,6 +34,7 @@ import (
 
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/common/mmap"
 
 	"github.com/stretchr/testify/require"
 
@@ -1465,4 +1467,110 @@ func TestDecompressorRejectsDepthsOutOfTreeOrder(t *testing.T) {
 		require.ErrorIs(t, err, &ErrCompressedFileCorrupted{})
 		require.Nil(t, d)
 	})
+}
+
+func TestReadWordsSubmitsOnlyNonResidentWindowsInsideTheMap(t *testing.T) {
+	d := prepareBinaryDict(t, 1024, 512, false)
+	defer d.Close()
+
+	page := uint64(os.Getpagesize())
+	base := uintptr(unsafe.Pointer(unsafe.SliceData(d._mmapHandle)))
+	size := uint64(len(d._mmapHandle))
+	require.Zero(t, uint64(base)%page)
+
+	prevBatch := mmap.BatchPrefetch
+	prevRead, prevResident := readPages, pageResident
+	defer func() { mmap.BatchPrefetch, readPages, pageResident = prevBatch, prevRead, prevResident }()
+	mmap.BatchPrefetch = true
+
+	var submitted []uintptr
+	readPages = func(_ context.Context, pages []uintptr) error {
+		submitted = append(submitted, pages...)
+		return nil
+	}
+	win := max(readWindow/page, 1) * page
+	warm := map[uint64]bool{}
+	calls := 0
+	pageResident = func(m []byte) (bool, error) {
+		calls++
+		off := uint64(uintptr(unsafe.Pointer(unsafe.SliceData(m))) - base)
+		require.Zero(t, off%page)
+		require.LessOrEqual(t, off+uint64(len(m)), size)
+		for p := off / page; p*page < off+uint64(len(m)); p++ {
+			if !warm[p] {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+
+	wo := d.wordsFileOffset
+	words := size - wo
+	require.Greater(t, words, 2*win)
+	pagesOf := func(from, to uint64, skipWarmWindows bool) (out []uintptr) {
+		from, to = wo+from, min(wo+to, size)
+		for w := from - from%page; w < to; w += win {
+			end := min(w+win, to)
+			if skipWarmWindows {
+				allWarm := true
+				for off := w; off < end; off += page {
+					allWarm = allWarm && warm[off/page]
+				}
+				if allWarm {
+					continue
+				}
+			}
+			for off := w; off < end; off += page {
+				out = append(out, base+uintptr(off))
+			}
+		}
+		return out
+	}
+	windows := func(from, to uint64) int {
+		from, to = wo+from, min(wo+to, size)
+		return int((to - (from - from%page) + win - 1) / win)
+	}
+
+	ranges := [][2]uint64{{0, words}, {page + 7, 2*win + 9}, {words - 1, words + 1<<20}, {0, 1}}
+	for _, r := range ranges {
+		submitted, calls = nil, 0
+		d.ReadWords(r[0], r[1])
+		require.Equal(t, pagesOf(r[0], r[1], false), submitted, r)
+		require.Equal(t, windows(r[0], r[1]), calls, r)
+	}
+
+	r := [2]uint64{0, words}
+	for p := wo / page; p <= size/page; p++ {
+		warm[p] = true
+	}
+	submitted, calls = nil, 0
+	d.ReadWords(r[0], r[1])
+	require.Empty(t, submitted)
+	require.Equal(t, windows(r[0], r[1]), calls)
+
+	coldPage := (wo/page/(win/page) + 1) * (win / page)
+	warm[coldPage] = false
+	submitted = nil
+	d.ReadWords(r[0], r[1])
+	want := pagesOf(r[0], r[1], true)
+	require.NotEmpty(t, want)
+	require.Equal(t, want, submitted)
+	require.LessOrEqual(t, uint64(len(submitted)), win/page)
+	require.Contains(t, submitted, base+uintptr(coldPage*page))
+	for _, p := range submitted {
+		require.Zero(t, uint64(p)%page)
+		require.Less(t, uint64(p-base), size)
+		require.Equal(t, coldPage/(win/page), uint64(p-base)/win)
+	}
+
+	for _, r := range [][2]uint64{{5, 5}, {9, 3}, {words, words + 10}, {words + 10, words + 20}} {
+		submitted = nil
+		d.ReadWords(r[0], r[1])
+		require.Empty(t, submitted, r)
+	}
+
+	mmap.BatchPrefetch = false
+	submitted = nil
+	d.ReadWords(0, words)
+	require.Empty(t, submitted)
 }

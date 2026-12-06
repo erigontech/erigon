@@ -18,6 +18,7 @@ package seg
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -699,6 +700,38 @@ func (d *Decompressor) MadvNormal() MadvDisabler {
 	d.readAheadRefcnt.Add(1)
 	_ = mmap.MadviseNormal(d._mmapHandle)
 	return d
+}
+
+const readWindow = 256 << 10
+
+var (
+	readPages    = mmap.ReadPages
+	pageResident = mmap.Resident
+)
+
+func (d *Decompressor) ReadWords(from, to uint64) {
+	if d == nil || d._mmapHandle == nil || !mmap.BatchPrefetch {
+		return
+	}
+	from, to = d.wordsFileOffset+from, min(d.wordsFileOffset+to, uint64(len(d._mmapHandle)))
+	if from >= to {
+		return
+	}
+	page := uint64(os.Getpagesize())
+	window := max(readWindow/page, 1) * page
+	size := uint64(len(d._mmapHandle))
+	base := uintptr(unsafe.Pointer(unsafe.SliceData(d._mmapHandle)))
+	var cold []uintptr
+	for w := from - from%page; w < to; w += window {
+		end := min(w+window, to, size)
+		if ok, err := pageResident(d._mmapHandle[w:min(end+(page-end%page)%page, size)]); err != nil || ok {
+			continue
+		}
+		for off := w; off < end; off += page {
+			cold = append(cold, base+uintptr(off))
+		}
+	}
+	_ = readPages(context.Background(), cold)
 }
 
 func (d *Decompressor) MadvWillNeed() *Decompressor {

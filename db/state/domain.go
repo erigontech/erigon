@@ -732,7 +732,7 @@ func seekVals(c kv.Cursor, buf, key []byte, minStep, maxStep kv.Step) (v []byte,
 	}
 }
 
-// DomainRoTx allows accesing the same domain from multiple go-routines
+// DomainRoTx is not safe for concurrent use; each goroutine opens its own
 type DomainRoTx struct {
 	probe    *mmap.Probe // set only while PrefetchLatest plans its page batches
 	files    visibleFiles
@@ -746,6 +746,8 @@ type DomainRoTx struct {
 
 	dataReaders []*seg.Reader
 	btReaders   []*btindex.BtIndex
+	regionHits  map[regionKey]uint32
+	regionBlock uint64
 	mapReaders  []*recsplit.IndexReader
 
 	lookupFullKey []byte // scratch buffer for lookupByShortenedKey
@@ -1613,6 +1615,9 @@ func (dt *DomainRoTx) lookupLatestFromFiles(k, buf []byte, maxTxNum uint64, boun
 		}
 		if traceGetLatest == dt.name {
 			fmt.Printf("GetLatest(%s, %x) -> found in file %s\n", dt.name.String(), k, f.src.decompressor.FileName())
+		}
+		if dt.name == kv.StorageDomain {
+			dt.regionAhead(i, k)
 		}
 		return v, true, f.startTxNum, f.endTxNum, nil
 	}
