@@ -2248,7 +2248,9 @@ func (result *execResult) runPostApplyMessageOnMinIBS(
 	defer ts.Close()
 	postApplyMessageFunc(ts, message.From(), result.Coinbase, &execResult, chainRules)
 	logs := ts.GetLogs(txTask.TxIndex, txTask.TxHash(), blockNum, txTask.BlockHash())
-	result.Logs = append(result.Logs, logs...)
+	if len(logs) > 0 {
+		result.Logs, result.LogsRLP = append(result.Logs, logs...), nil
+	}
 	bloom := logs.Bloom()
 	result.Bloom.Or(&bloom)
 	return nil

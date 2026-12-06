@@ -186,5 +186,13 @@ func TestReceiptEncodersMatchReflection(t *testing.T) {
 		gotStorage, err := rlp.EncodeToBytes((*ReceiptForStorage)(r))
 		require.NoError(t, err)
 		require.Equal(t, want, gotStorage, "storage encoding of receipt %d", i)
+
+		r.SetEncodedLogs(r.Logs.RLPList())
+		var fromEncoded bytes.Buffer
+		Receipts{r}.EncodeIndex(0, &fromEncoded)
+		require.Equal(t, got.Bytes(), fromEncoded.Bytes(), "consensus encoding of receipt %d from encoded logs", i)
+		storageFromEncoded, err := rlp.EncodeToBytes((*ReceiptForStorage)(r))
+		require.NoError(t, err)
+		require.Equal(t, gotStorage, storageFromEncoded, "storage encoding of receipt %d from encoded logs", i)
 	}
 }

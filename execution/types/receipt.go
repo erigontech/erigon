@@ -94,6 +94,9 @@ type Receipt struct {
 
 	// derivedBloom caches LogsBloom; Bloom is never written because cached receipts are shared.
 	derivedBloom atomic.Pointer[Bloom]
+
+	// encodedLogs is Logs.RLPList() of Logs, built once with the logs; nil means the encoders encode Logs.
+	encodedLogs []byte
 }
 
 type receiptMarshaling struct {
@@ -144,6 +147,7 @@ type storedReceiptRLP struct {
 // The input must keep the existing per-frame log counts and order.
 func (r *Receipt) SetLogs(logs Logs) {
 	r.Logs = logs
+	r.encodedLogs = nil
 	for i := range r.FrameReceipts {
 		if n := len(r.FrameReceipts[i].Logs); n > 0 {
 			r.FrameReceipts[i].Logs = logs[:n:n]
@@ -197,8 +201,8 @@ func (r *Receipt) encodeConsensus(w io.Writer) error {
 	b := rlp.NewEncodingBuf()
 	defer b.Release()
 	status := r.statusEncoding()
-	logsSize := logsRLPSize(r.Logs)
-	size := rlp.StringLen(status) + rlp.U64Len(r.CumulativeGasUsed) + rlp.StringLen(r.Bloom[:]) + rlp.ListLen(logsSize)
+	logsLen, logsPayload := r.logsListLen()
+	size := rlp.StringLen(status) + rlp.U64Len(r.CumulativeGasUsed) + rlp.StringLen(r.Bloom[:]) + logsLen
 	if err := rlp.EncodeListPrefix(size, w, b[:]); err != nil {
 		return err
 	}
@@ -211,7 +215,37 @@ func (r *Receipt) encodeConsensus(w io.Writer) error {
 	if err := rlp.EncodeString(r.Bloom[:], w, b[:]); err != nil {
 		return err
 	}
-	return encodeLogsRLP(r.Logs, logsSize, w, b[:])
+	return r.encodeLogs(logsPayload, w, b[:])
+}
+
+// SetEncodedLogs gives the receipt enc = Logs.RLPList() of the logs it holds, so its encoders copy it.
+func (r *Receipt) SetEncodedLogs(enc []byte) { r.encodedLogs = enc }
+
+// logsListLen is the encoded length of the receipt's log list.
+func (r *Receipt) logsListLen() (listLen, payload int) {
+	if r.encodedLogs != nil {
+		return len(r.encodedLogs), 0
+	}
+	payload = logsRLPSize(r.Logs)
+	return rlp.ListLen(payload), payload
+}
+
+func (r *Receipt) encodeLogs(payload int, w io.Writer, b []byte) error {
+	if r.encodedLogs != nil {
+		_, err := w.Write(r.encodedLogs)
+		return err
+	}
+	return encodeLogsRLP(r.Logs, payload, w, b)
+}
+
+// RLPList returns the RLP encoding of the log list, the same in consensus and storage receipts.
+func (logs Logs) RLPList() []byte {
+	size := logsRLPSize(logs)
+	w := bytes.NewBuffer(make([]byte, 0, rlp.ListLen(size)))
+	b := rlp.NewEncodingBuf()
+	defer b.Release()
+	_ = encodeLogsRLP(logs, size, w, b[:]) // a bytes.Buffer write does not fail
+	return w.Bytes()
 }
 
 // logsRLPSize is the payload size of a log list; consensus and storage encode a log the same way.
@@ -481,6 +515,7 @@ func (r *Receipt) Copy() *Receipt {
 		CumulativeGasUsed: r.CumulativeGasUsed,
 		Bloom:             r.Bloom,
 		Logs:              logs,
+		encodedLogs:       r.encodedLogs,
 		Payer:             payer,
 		FrameReceipts:     frames,
 		TxHash:            r.TxHash,
@@ -521,9 +556,9 @@ func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
 	b := rlp.NewEncodingBuf()
 	defer b.Release()
 	status := (*Receipt)(r).statusEncoding()
-	logsSize := logsRLPSize(r.Logs)
+	logsLen, logsPayload := (*Receipt)(r).logsListLen()
 	size := rlp.U64Len(uint64(r.Type)) + rlp.StringLen(status) + rlp.U64Len(r.CumulativeGasUsed) +
-		rlp.U64Len(uint64(firstLogIndex)) + rlp.ListLen(logsSize) +
+		rlp.U64Len(uint64(firstLogIndex)) + logsLen +
 		rlp.U64Len(uint64(r.TransactionIndex)) + rlp.StringLen(r.ContractAddress[:]) + rlp.U64Len(r.GasUsed)
 	if err := rlp.EncodeListPrefix(size, w, b[:]); err != nil {
 		return err
@@ -540,7 +575,7 @@ func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
 	if err := rlp.EncodeU64(uint64(firstLogIndex), w, b[:]); err != nil {
 		return err
 	}
-	if err := encodeLogsRLP(r.Logs, logsSize, w, b[:]); err != nil {
+	if err := (*Receipt)(r).encodeLogs(logsPayload, w, b[:]); err != nil {
 		return err
 	}
 	if err := rlp.EncodeU64(uint64(r.TransactionIndex), w, b[:]); err != nil {
