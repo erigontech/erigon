@@ -1367,10 +1367,11 @@ func opStaticCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, erro
 
 	scope.forwardStateGas(evm.config.Tracer)
 
-	ret, returnGas, childGasUsage, err := evm.StaticCall(scope.Contract.Address(), toAddr, args, gas)
+	ret, returnGas, childGasUsage, err := evm.staticCall(scope.Contract.Address(), toAddr, args, gas, &scope.callee)
 	res := stack.pushRef()
 	if err != nil {
 		res.Clear()
+		scope.callee = calleeMemo{}
 	} else {
 		res.SetOne()
 	}

@@ -528,6 +528,11 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 // Opcodes that attempt to perform such modifications will result in exceptions
 // instead of performing the modifications.
 func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+	return evm.staticCall(caller, addr, input, gas, nil)
+}
+
+// staticCall is StaticCall for opStaticCall, which passes its frame's memo of the last callee.
+func (evm *EVM) staticCall(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas, memo *calleeMemo) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -544,19 +549,28 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 		}
 	}()
 
-	p, isPrecompile := evm.precompile(addr)
+	repeat := memo != nil && memo.addr == addr && memo.code.Hash != (accounts.CodeHash{})
+	var p PrecompiledContract
+	var isPrecompile bool
 	var code accounts.Code
-	if !isPrecompile {
+	if repeat {
+		code = memo.code
+	} else if p, isPrecompile = evm.precompile(addr); !isPrecompile {
 		code, err = evm.intraBlockState.ResolveCode(addr, evm.chainRules.IsPrague)
 		if err != nil {
 			gasTracing = false
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
+		if memo != nil && memo.addr == addr {
+			memo.code = code
+		}
 	}
 	if gasTracing {
 		evm.captureBegin(depth, STATICCALL, caller, addr, isPrecompile, input, gas, uint256.Int{}, code.Bytes)
 	}
-	evm.intraBlockState.MarkAddressAccess(addr, false)
+	if !repeat {
+		evm.intraBlockState.MarkAddressAccess(addr, false)
+	}
 
 	if evm.config.NoRecursion && depth > 0 {
 		return nil, gasRemaining, mdgas.MdGasUsage{}, nil
