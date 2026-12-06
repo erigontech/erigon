@@ -101,7 +101,8 @@ type EVM struct {
 	// evm.
 	config Config
 	// abort is used to abort the EVM calling operations
-	abort atomic.Bool
+	abort    atomic.Bool
+	readOnly bool // Whether to throw on stateful modifications
 	// callGasTemp holds the gas available for the current call. This is needed because the
 	// available gas is calculated in gasCall* according to the 63/64 rule and later
 	// applied in opCall*.
@@ -110,7 +111,6 @@ type EVM struct {
 	// replaced wholesale by SetPrecompiles for state-override RPC calls.
 	precompiles PrecompiledContracts
 
-	readOnly   bool   // Whether to throw on stateful modifications
 	returnData []byte // Last CALL's return data for subsequent reuse
 
 	spareFrame *CallContext // a finished nested frame's context, see putCallContext
