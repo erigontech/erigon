@@ -473,6 +473,34 @@ func TestPoolSettleReusesVerdictWhenTargetCommittedBeforeScan(t *testing.T) {
 	require.Empty(t, be.wakeAt)
 }
 
+func TestPoolAfterRunReusesVerdictOnlyWhenTargetCommitted(t *testing.T) {
+	for _, frontier := range []int64{0, -1} {
+		pe, be := newPoolUnit(t, 3)
+		be.committedFrontier.Store(frontier)
+		addr := accounts.InternAddress(common.HexToAddress("0xaa"))
+		key := accounts.InternKey(common.HexToHash("0x01"))
+		writer := state.Version{TxIndex: 0}
+		writes := newWS().stor(addr, key, writer, *uint256.NewInt(7)).build()
+		be.blockState.FlushWrites(writes, false)
+		be.blockState.MarkWritesValidated(writes, nil)
+		pt := newPoolUnitTask(be, 2)
+		pt.tv.Incarnation = 1
+		res := &exec.TxResult{Dep: -1, TxOut: &state.WriteSet{}}
+		res.TxIn.SetHeader(addr, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: writer})
+
+		require.False(t, pt.afterRun(pe.pool, res, false), "the worker must not take another step")
+
+		if frontier == 0 {
+			require.Len(t, pe.results, 1, "a read target committed before the scan must not be rechecked")
+			require.Empty(t, be.wakeAt)
+		} else {
+			require.Empty(t, pe.results)
+			require.Equal(t, psRecheck, pt.next)
+			require.Equal(t, []*poolTask{pt}, be.wakeAt[0], "an uncommitted read target must be rechecked after its commit")
+		}
+	}
+}
+
 // A run that recorded a read dependency is void whatever it returned: a cancelled frame tx returns an error, and its
 // re-run must still wait for the named writer, not for the whole lower prefix.
 func TestPoolDependencyVerdictWinsOverTheRunError(t *testing.T) {

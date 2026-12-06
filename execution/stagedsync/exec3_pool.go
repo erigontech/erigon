@@ -310,7 +310,7 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	be.selfLoopFlush(tv.Version(), result, pt.prevWrites)
 	pt.prevWrites = result.TxOut
 
-	committed := int(be.committedFrontier.Load())
+	committed := be.frontier()
 	valid, target, blocker, scanned := be.selfLoopEvaluate(tv, result)
 	if !valid {
 		p.pe.reruns[rerunPoolInvalid].Add(1)
