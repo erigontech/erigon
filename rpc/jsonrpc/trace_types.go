@@ -144,12 +144,13 @@ func (t *ParityTrace) marshalFastJSONTo(s *jsonstream.Stream) {
 func writeIntElem(s *jsonstream.Stream, v *int) { s.Int(int64(*v)) }
 
 type CallTraceAction struct {
-	From     common.Address `json:"from"`
-	CallType string         `json:"callType"`
-	Gas      hexutil.U256   `json:"gas"`
-	Input    hexutil.Bytes  `json:"input"`
-	To       common.Address `json:"to"`
-	Value    hexutil.U256   `json:"value"`
+	From     common.Address  `json:"from"`
+	CallType string          `json:"callType"`
+	Gas      hexutil.U256    `json:"gas"`
+	StateGas *hexutil.Uint64 `json:"stateGasReservoir,omitempty"`
+	Input    hexutil.Bytes   `json:"input"`
+	To       common.Address  `json:"to"`
+	Value    hexutil.U256    `json:"value"`
 }
 
 func (a *CallTraceAction) marshalFastJSONTo(s *jsonstream.Stream) {
@@ -161,6 +162,9 @@ func (a *CallTraceAction) marshalFastJSONTo(s *jsonstream.Stream) {
 	ethjson.Data(s, "from", a.From[:])
 	s.Field("callType").WriteString(a.CallType)
 	ethjson.Quantity256(s, "gas", (*uint256.Int)(&a.Gas))
+	if a.StateGas != nil {
+		jsonstream.Text(s, "stateGasReservoir", a.StateGas)
+	}
 	ethjson.Data(s, "input", a.Input)
 	ethjson.Data(s, "to", a.To[:])
 	ethjson.Quantity256(s, "value", (*uint256.Int)(&a.Value))

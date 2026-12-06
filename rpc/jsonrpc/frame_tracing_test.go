@@ -671,8 +671,12 @@ func TestFrameParityTracerStateGas(t *testing.T) {
 	result, receipt := traceParityFrame(t, evm, tx, true)
 	require.Equal(t, hexutil.U256(*uint256.NewInt(tx.GetGasLimit())), result.Trace[0].Action.(*CallTraceAction).Gas)
 	require.Equal(t, (*hexutil.U256)(uint256.NewInt(receipt.GasUsed)), result.Trace[0].Result.(*TraceResult).GasUsed)
+	_, _, limits, err := tx.GasLimits()
+	require.NoError(t, err)
+	require.Equal(t, new(hexutil.Uint64(limits.State)), result.Trace[0].Action.(*CallTraceAction).StateGas)
 	child := result.Trace[2]
 	require.Equal(t, hexutil.U256(*uint256.NewInt(tx.Frames[1].Limits.Execution)), child.Action.(*CallTraceAction).Gas)
+	require.Equal(t, new(hexutil.Uint64(tx.Frames[1].Limits.State)), child.Action.(*CallTraceAction).StateGas)
 	require.Equal(t, (*hexutil.U256)(uint256.NewInt(receipt.FrameReceipts[1].GasUsed.Execution)), child.Result.(*TraceResult).GasUsed)
 	require.NotNil(t, child.Result.(*TraceResult).StateGasUsed)
 	require.EqualValues(t, params.StateGasPerStorageSet, *child.Result.(*TraceResult).StateGasUsed)
