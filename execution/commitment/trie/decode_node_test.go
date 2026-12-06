@@ -28,6 +28,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/execution/rlp"
 )
 
@@ -60,6 +61,14 @@ func TestDecodeStateNode(t *testing.T) {
 	storageRoot := common.Hash{1}
 	leaf := accountLeaf(t, storageRoot)
 	h := crypto.Keccak256Hash(leaf)
+	field := func(n int) []byte { return bytes.Repeat([]byte{0xff}, n) }
+	value := func(v []byte) []byte {
+		enc, err := rlp.EncodeToBytes(v)
+		require.NoError(t, err)
+		return leafOf(t, enc)
+	}
+	account := func(fields ...any) []byte { return leafOf(t, encodeList(t, fields...)) }
+	codeHash := empty.CodeHash[:]
 
 	// The leaf's key holds 62 nibbles.
 	n, nodes, err := DecodeStateNode(leaf, 2, false)
@@ -68,50 +77,15 @@ func TestDecodeStateNode(t *testing.T) {
 	acc := n.(*ShortNode).Val.(*AccountNode)
 	require.Equal(t, storageRoot, acc.Root)
 	require.Equal(t, NewHashNode(storageRoot[:]), acc.Storage)
-
-	field := func(n int) []byte { return bytes.Repeat([]byte{0xff}, n) }
-	value := func(v []byte) []byte {
-		enc, err := rlp.EncodeToBytes(v)
-		require.NoError(t, err)
-		return leafOf(t, enc)
-	}
+	n, _, err = DecodeStateNode(account(field(8), field(32), storageRoot[:], codeHash), 2, false)
+	require.NoError(t, err)
+	require.Equal(t, uint64(math.MaxUint64), n.(*ShortNode).Val.(*AccountNode).Nonce)
 	n, _, err = DecodeStateNode(value(field(32)), 66, true)
 	require.NoError(t, err)
 	require.Equal(t, ValueNode(field(32)), n.(*ShortNode).Val)
-	for _, tc := range []struct {
-		leaf []byte
-		err  string
-	}{
-		{value(field(33)), "storage value of 33 bytes"},
-		{value([]byte{0, 1}), "leading zero"},
-		{leafOf(t, nil), "storage value of 0 bytes"},
-		{leafOf(t, []byte{1, 2}), "trailing bytes"},
-	} {
-		_, _, err := DecodeStateNode(tc.leaf, 66, true)
-		require.ErrorContains(t, err, tc.err)
-	}
 
-	for _, val := range []string{"f8", "b8", "f901", "c301b901", "c28501", "c2c501", "c0", "c3010203"} {
-		_, _, err := DecodeStateNode(leafOf(t, common.FromHex(val)), 2, false)
-		require.ErrorContains(t, err, "account leaf", val)
-	}
-	codeHash := crypto.Keccak256(nil)
-	n, _, err = DecodeStateNode(leafOf(t, encodeList(t, field(8), field(32), storageRoot[:], codeHash)), 2, false)
-	require.NoError(t, err)
-	require.Equal(t, uint64(math.MaxUint64), n.(*ShortNode).Val.(*AccountNode).Nonce)
-	for name, fields := range map[string][]any{
-		"long nonce":   {field(9), field(32), storageRoot[:], codeHash},
-		"long balance": {field(8), field(33), storageRoot[:], codeHash},
-		"short root":   {field(8), field(32), storageRoot[:31], codeHash},
-		"fifth field":  {field(8), field(32), storageRoot[:], codeHash, []byte{}},
-		"padded nonce": {[]byte{0, 1}, field(32), storageRoot[:], codeHash},
-	} {
-		_, _, err := DecodeStateNode(leafOf(t, encodeList(t, fields...)), 2, false)
-		require.ErrorContains(t, err, "account leaf", name)
-	}
-
-	empty := slices.Repeat([]any{[]byte{}}, 17)
-	branch := slices.Clone(empty)
+	blank := slices.Repeat([]any{[]byte{}}, 17)
+	branch := slices.Clone(blank)
 	branch[0], branch[1] = h[:], h[:]
 	branchEnc := encodeList(t, branch...)
 	// Hash children of a branch at a key's last nibble end at the key.
@@ -123,9 +97,9 @@ func TestDecodeStateNode(t *testing.T) {
 
 	// Embedded nodes count: two branches of two leaves each in a branch.
 	tiny := rlp.RawValue(encodeList(t, []byte{0x20}, []byte{1}))
-	inner := slices.Clone(empty)
+	inner := slices.Clone(blank)
 	inner[0], inner[1] = tiny, tiny
-	outer := slices.Clone(empty)
+	outer := slices.Clone(blank)
 	outer[0] = rlp.RawValue(encodeList(t, inner...))
 	outer[1] = outer[0]
 	_, nodes, err = DecodeStateNode(encodeList(t, outer...), 126, true)
@@ -145,34 +119,48 @@ func TestDecodeStateNode(t *testing.T) {
 
 	withValue := slices.Clone(branch)
 	withValue[16] = []byte{1}
-	onlyValue := slices.Clone(empty)
+	onlyValue := slices.Clone(blank)
 	onlyValue[16] = []byte{1}
 	withLeaf := slices.Clone(branch)
 	withLeaf[0] = rlp.RawValue(encodeList(t, []byte{0x31}, []byte{1}))
-	oneChild := slices.Clone(empty)
+	oneChild := slices.Clone(blank)
 	oneChild[0] = h[:]
 	withEmpty := slices.Clone(branch)
-	withEmpty[0] = rlp.RawValue(encodeList(t, empty...))
-	for name, tc := range map[string]struct {
+	withEmpty[0] = rlp.RawValue(encodeList(t, blank...))
+	type refused struct {
 		enc     []byte
 		depth   int
 		storage bool
 		err     string
-	}{
-		"short leaf":                {leaf, 0, false, "*trie.ShortNode at nibble 0 of keys ending at 64"},
-		"long leaf":                 {leaf, 10, false, "*trie.ShortNode at nibble 10"},
-		"branch past the key":       {branchEnc, 64, false, "*trie.FullNode at nibble 64"},
-		"embedded leaf off the key": {encodeList(t, withLeaf...), 64, true, "*trie.ShortNode at nibble 65 of keys ending at 128"},
-		"branch value":              {encodeList(t, withValue...), 0, false, "branch holding a value"},
-		"embedded branch value":     {encodeList(t, []byte{0x11}, rlp.RawValue(encodeList(t, onlyValue...))), 0, false, "branch holding a value"},
-		"branch of one child":       {encodeList(t, oneChild...), 0, false, "fewer than two children"},
-		"embedded empty branch":     {encodeList(t, withEmpty...), 0, false, "fewer than two children"},
-		"extension to nothing":      {encodeList(t, []byte{0x11}, []byte{}), 0, false, "extension ending at a <nil>"},
-		"extension to a leaf":       {encodeList(t, []byte{0x11}, rlp.RawValue(encodeList(t, []byte{0x31}, []byte{1}))), 126, true, "extension ending at a *trie.ShortNode"},
-		"extension without nibbles": {encodeList(t, []byte{0}, h[:]), 0, false, "extension without nibbles"},
-		"keyless":                   {encodeList(t, []byte{}, h[:]), 0, false, "without a key"},
-		"oversized":                 {oversized, 0, false, "over 532"},
-	} {
+	}
+	cases := map[string]refused{
+		"short leaf":                 {leaf, 0, false, "*trie.ShortNode at nibble 0 of keys ending at 64"},
+		"long leaf":                  {leaf, 10, false, "*trie.ShortNode at nibble 10"},
+		"branch past the key":        {branchEnc, 64, false, "*trie.FullNode at nibble 64"},
+		"embedded leaf off the key":  {encodeList(t, withLeaf...), 64, true, "*trie.ShortNode at nibble 65 of keys ending at 128"},
+		"branch value":               {encodeList(t, withValue...), 0, false, "branch holding a value"},
+		"embedded branch value":      {encodeList(t, []byte{0x11}, rlp.RawValue(encodeList(t, onlyValue...))), 0, false, "branch holding a value"},
+		"branch of one child":        {encodeList(t, oneChild...), 0, false, "fewer than two children"},
+		"embedded empty branch":      {encodeList(t, withEmpty...), 0, false, "fewer than two children"},
+		"extension to nothing":       {encodeList(t, []byte{0x11}, []byte{}), 0, false, "extension ending at a <nil>"},
+		"extension to a leaf":        {encodeList(t, []byte{0x11}, rlp.RawValue(encodeList(t, []byte{0x31}, []byte{1}))), 126, true, "extension ending at a *trie.ShortNode"},
+		"extension without nibbles":  {encodeList(t, []byte{0}, h[:]), 0, false, "extension without nibbles"},
+		"keyless":                    {encodeList(t, []byte{}, h[:]), 0, false, "without a key"},
+		"oversized":                  {oversized, 0, false, "over 532"},
+		"long storage value":         {value(field(33)), 66, true, "storage value of 33 bytes"},
+		"padded storage value":       {value([]byte{0, 1}), 66, true, "leading zero"},
+		"empty storage value":        {leafOf(t, nil), 66, true, "storage value of 0 bytes"},
+		"bytes past a storage value": {leafOf(t, []byte{1, 2}), 66, true, "trailing bytes"},
+		"long nonce":                 {account(field(9), field(32), storageRoot[:], codeHash), 2, false, "account leaf"},
+		"long balance":               {account(field(8), field(33), storageRoot[:], codeHash), 2, false, "account leaf"},
+		"short root":                 {account(field(8), field(32), storageRoot[:31], codeHash), 2, false, "account leaf"},
+		"fifth field":                {account(field(8), field(32), storageRoot[:], codeHash, []byte{}), 2, false, "account leaf"},
+		"padded nonce":               {account([]byte{0, 1}, field(32), storageRoot[:], codeHash), 2, false, "account leaf"},
+	}
+	for _, val := range []string{"f8", "b8", "f901", "c301b901", "c28501", "c2c501", "c0", "c3010203"} {
+		cases["account "+val] = refused{leafOf(t, common.FromHex(val)), 2, false, "account leaf"}
+	}
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			_, _, err := DecodeStateNode(tc.enc, tc.depth, tc.storage)
 			require.ErrorContains(t, err, tc.err)
