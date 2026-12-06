@@ -2766,8 +2766,12 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 	}
 	if !addWrites.IsEmpty() {
 		// Merge finalization writes with existing execution writes.
-		existingWrites := be.blockIO.WriteSet(txVersion.TxIndex)
-		merged := existingWrites.Merge(addWrites)
+		merged := be.blockIO.WriteSet(txVersion.TxIndex)
+		if merged.IsEmpty() {
+			merged = addWrites
+		} else if merged != addWrites {
+			merged.MergeFrom(addWrites)
+		}
 		be.blockIO.RecordWrites(txVersion, merged)
 
 		// Flush the merged writes (including fee changes) so subsequent per-tx
@@ -2836,7 +2840,8 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 					*stateReader = pe.prevBlockBase(state.NewReaderV3(pe.domainsRead().AsGetter(applyTx)), be.blockNum)
 				}
 			}
-			var ownedWrites *state.WriteSet // a copy this loop made, so it can be extended in place, unlike the worker's TxOut
+			// The worker's TxOut stays unchanged until the sender charge succeeds: a failed charge re-runs the tx,
+			// and the re-run compares its writes with that TxOut. Past that point the loop extends the set in place.
 			if txTask.ChargesSenderAtValidation(int(txVersion.Incarnation)) {
 				senderWrites, charged, err := chargeSenderAtValidation(txTask, txResult, txVersion, be.blockState.VersionMap, *stateReader)
 				if err != nil {
@@ -2856,7 +2861,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				}
 				be.blockIO.RecordReads(txVersion, reads)
 				be.blockState.FlushWrites(senderWrites, false)
-				ownedWrites = be.blockIO.WriteSet(txVersion.TxIndex).Merge(senderWrites)
+				ownedWrites := be.blockIO.WriteSet(txVersion.TxIndex).Merge(senderWrites)
 				be.blockIO.RecordWrites(txVersion, ownedWrites)
 				be.markReadersDirty(tx, senderWrites)
 				// A charge-at-validation sender's gas debit is not in the worker's TxOut, so
@@ -2872,10 +2877,10 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				// Flush the tip as an Estimate; the whole tx is promoted to Done at the
 				// seal point below.
 				be.blockState.FlushWrites(tipWrites, false)
-				if ownedWrites != nil {
-					ownedWrites.MergeFrom(tipWrites)
+				if ws := be.blockIO.WriteSet(txVersion.TxIndex); ws.IsEmpty() {
+					be.blockIO.RecordWrites(txVersion, tipWrites)
 				} else {
-					be.blockIO.RecordWrites(txVersion, be.blockIO.WriteSet(txVersion.TxIndex).Merge(tipWrites))
+					ws.MergeFrom(tipWrites)
 				}
 				be.markReadersDirty(tx, tipWrites)
 			}
