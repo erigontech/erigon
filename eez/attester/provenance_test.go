@@ -255,7 +255,7 @@ func TestProvenanceFailsClosed(t *testing.T) {
 
 // TestProvenanceHead: a timeless batch is checked after the head that
 // replaced the one first seen, and a head known not to hold its parent is
-// not read again.
+// not read again, nor waited on once stale.
 func TestProvenanceHead(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-anchor-402")
 	r := newRequest(t, w)
@@ -278,5 +278,13 @@ func TestProvenanceHead(t *testing.T) {
 		p = &provenance{registry: registry, l1: n}
 		require.ErrorIs(t, p.check(t.Context(), s, nil), errUnsettled)
 		require.Equal(t, 1, n.calls)
+
+		aging := time.Now().Add(time.Second - staleHead)
+		c, err = recording.NewMemoryChain(7331, &recording.Block{Header: l1.Header{Number: l1Number, Hash: common.Hash{0x11}, Time: uint64(aging.Unix())}, Calls: w.settledAt(common.Hash{0xee}, nil)})
+		require.NoError(t, err)
+		p = &provenance{registry: registry, l1: c}
+		err = p.check(t.Context(), s, nil)
+		require.Equal(t, codes.Unavailable, refusalOf(err).code, "%v", err)
+		require.ErrorContains(t, err, "old")
 	})
 }

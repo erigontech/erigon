@@ -87,12 +87,13 @@ func (p *provenance) check(ctx context.Context, s *settlement, sg *signer) error
 			case !behind:
 				return cut(ctx, last, err)
 			case errors.Is(err, errUnsettled):
-				if old {
-					return refuse(codes.Unavailable, "L1 head is over %v old: %w", staleHead, err)
-				}
 				unsettled = at
 			}
 			last = err
+		}
+		// A head not read again may still go stale.
+		if old && at == unsettled {
+			return refuse(codes.Unavailable, "L1 head is over %v old: %w", staleHead, last)
 		}
 		if common.Sleep(ctx, provenancePoll) != nil {
 			return last
