@@ -354,6 +354,10 @@ type InvertedIndexBufferedWriter struct {
 	stepSize   uint64
 	txNumBytes [8]byte
 	name       kv.InvertedIdx
+
+	// added holds the keys Add took at txNum addedTxNum: an index row is (key, txNum), so a repeat adds nothing.
+	added      map[string]struct{}
+	addedTxNum uint64
 }
 
 // loadFunc - is analog of etl.Identity, but it signaling to etl - use .Put instead of .AppendDup - to allow duplicates
@@ -364,6 +368,22 @@ func loadFunc(k, v []byte, table etl.CurrentTableReader, next etl.LoadNextFunc) 
 
 // Add - !NotThreadSafe. Must use WalRLock/BatchHistoryWriteEnd
 func (w *InvertedIndexBufferedWriter) Add(key []byte, txNum uint64) error {
+	if w.discard {
+		return nil
+	}
+	if txNum != w.addedTxNum || w.added == nil {
+		// clear costs the map's capacity, so a map grown by one large tx is not kept for the next ones
+		if len(w.added) > 1024 || w.added == nil {
+			w.added = make(map[string]struct{})
+		} else {
+			clear(w.added)
+		}
+		w.addedTxNum = txNum
+	}
+	if _, ok := w.added[string(key)]; ok {
+		return nil
+	}
+	w.added[string(key)] = struct{}{}
 	return w.add(key, key, txNum)
 }
 
@@ -475,11 +495,12 @@ func (w *InvertedIndexBufferedWriter) close() {
 	if w.indexKeys != nil {
 		w.indexKeys.Close()
 	}
+	w.added = nil
 }
 
 func (w *InvertedIndexBufferedWriter) detach() *InvertedIndexBufferedWriter {
 	detached := *w
-	w.index, w.indexKeys = nil, nil
+	w.index, w.indexKeys, w.added = nil, nil, nil
 	return &detached
 }
 
