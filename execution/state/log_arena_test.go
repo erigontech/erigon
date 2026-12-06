@@ -34,27 +34,27 @@ func TestLogsRlpHash(t *testing.T) {
 	t.Parallel()
 
 	t.Run("no logs", func(t *testing.T) {
-		ibs := New(nil)
-		require.Equal(t, types.RlpHash(ibs.Logs()), ibs.LogsRlpHash())
+		ts := New(nil)
+		require.Equal(t, types.RlpHash(ts.Logs()), ts.LogsRlpHash())
 	})
 
 	t.Run("logs across transactions", func(t *testing.T) {
-		ibs := New(nil)
-		ibs.SetTxContext(1, 0)
-		ibs.AddLog(&types.Log{Address: common.HexToAddress("0x1")})
-		ibs.AddLog(&types.Log{
+		ts := New(nil)
+		ts.WithTxContext(1, 0)
+		ts.AddLog(&types.Log{Address: common.HexToAddress("0x1")})
+		ts.AddLog(&types.Log{
 			Address: common.HexToAddress("0x2"),
 			Topics:  []common.Hash{common.HexToHash("0xaa"), common.HexToHash("0xbb")},
 			Data:    bytes.Repeat([]byte{0x11}, 100),
 		})
-		ibs.SetTxContext(1, 2)
-		ibs.AddLog(&types.Log{
+		ts.WithTxContext(1, 2)
+		ts.AddLog(&types.Log{
 			Address: common.HexToAddress("0x3"),
 			Topics:  []common.Hash{common.HexToHash("0xcc")},
 			Data:    []byte{0x01},
 		})
 
-		require.Equal(t, types.RlpHash(ibs.Logs()), ibs.LogsRlpHash())
+		require.Equal(t, types.RlpHash(ts.Logs()), ts.LogsRlpHash())
 	})
 }
 
@@ -64,18 +64,18 @@ func TestLogsRlpHash(t *testing.T) {
 func TestAllocLogClearsReusedEntry(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
-	lp := ibs.AllocLog(common.HexToAddress("0xaa"), 2, 4)
+	ts := New(nil)
+	ts.WithTxContext(1, 0)
+	lp := ts.AllocLog(common.HexToAddress("0xaa"), 2, 4)
 	lp.Topics[0], lp.Topics[1] = common.HexToHash("0x11"), common.HexToHash("0x22")
 	copy(lp.Data, []byte{1, 2, 3, 4})
 	lp.TxHash, lp.BlockHash = common.HexToHash("0xde"), common.HexToHash("0xad")
 	lp.BlockNumber, lp.Removed = 7, true
-	ibs.NotifyLog(lp)
+	ts.NotifyLog(lp)
 
-	ibs.Reset()
-	ibs.SetTxContext(2, 0)
-	reused := ibs.AllocLog(common.HexToAddress("0xbb"), 1, 1)
+	ts.Reset()
+	ts.WithTxContext(2, 0)
+	reused := ts.AllocLog(common.HexToAddress("0xbb"), 1, 1)
 	require.Same(t, lp, reused, "entry is reused")
 	require.Equal(t, common.HexToAddress("0xbb"), reused.Address)
 	require.Equal(t, common.Hash{}, reused.TxHash)
@@ -108,27 +108,27 @@ func TestAllocLogKeepsEarlierTxsAcrossGrowth(t *testing.T) {
 func TestLogsIsNilWhenEmpty(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(nil)
-	require.Nil(t, ibs.Logs())
+	ts := New(nil)
+	require.Nil(t, ts.Logs())
 
-	ibs.SetTxContext(1, 0)
-	ibs.AddLog(&types.Log{Address: common.HexToAddress("0x1")})
-	ibs.Reset()
-	require.Nil(t, ibs.Logs(), "the reused buffer must not surface as an empty slice")
+	ts.WithTxContext(1, 0)
+	ts.AddLog(&types.Log{Address: common.HexToAddress("0x1")})
+	ts.Reset()
+	require.Nil(t, ts.Logs(), "the reused buffer must not surface as an empty slice")
 }
 
 func TestAddLogKeepsCallerTxAndBlockHash(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
-	ibs.AddLog(&types.Log{
+	ts := New(nil)
+	ts.WithTxContext(1, 0)
+	ts.AddLog(&types.Log{
 		Address:   common.HexToAddress("0x1"),
 		TxHash:    common.HexToHash("0xde"),
 		BlockHash: common.HexToHash("0xad"),
 	})
 
-	logs := ibs.GetRawLogs(0)
+	logs := ts.GetRawLogs(0)
 	require.Len(t, logs, 1)
 	require.Equal(t, common.HexToHash("0xde"), logs[0].TxHash)
 	require.Equal(t, common.HexToHash("0xad"), logs[0].BlockHash)
@@ -141,17 +141,17 @@ func TestResetBoundsRetainedLogMemory(t *testing.T) {
 	t.Parallel()
 
 	const blocks, burst = 32, 1024
-	ibs := New(nil)
+	ts := New(nil)
 	for blockNum := range blocks {
-		ibs.SetTxContext(uint64(blockNum+1), blockNum)
+		ts.WithTxContext(uint64(blockNum+1), blockNum)
 		for range burst {
-			ibs.AddLog(&types.Log{Address: common.HexToAddress("0x1"), Data: make([]byte, 256)})
+			ts.AddLog(&types.Log{Address: common.HexToAddress("0x1"), Data: make([]byte, 256)})
 		}
-		ibs.Reset()
+		ts.Reset()
 	}
 
-	require.Empty(t, ibs.logs.entries)
-	require.Len(t, releasedLogs(ibs), burst, "one block's burst, not one per block")
+	require.Empty(t, ts.logs.entries)
+	require.Len(t, releasedLogs(ts), burst, "one block's burst, not one per block")
 }
 
 // A transaction that fits the arena costs no entry the next time round.
@@ -159,20 +159,20 @@ func TestResetKeepsLogsWithinBudget(t *testing.T) {
 	t.Parallel()
 
 	const burst = 512
-	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
+	ts := New(nil)
+	ts.WithTxContext(1, 0)
 	for range burst {
-		ibs.AddLog(&types.Log{Address: common.HexToAddress("0x1"), Data: make([]byte, 64)})
+		ts.AddLog(&types.Log{Address: common.HexToAddress("0x1"), Data: make([]byte, 64)})
 	}
 	before := make(map[*types.Log]struct{}, burst)
-	for _, lp := range ibs.logs.entries {
+	for _, lp := range ts.logs.entries {
 		before[lp] = struct{}{}
 	}
 
-	ibs.Reset()
-	ibs.SetTxContext(2, 0)
+	ts.Reset()
+	ts.WithTxContext(2, 0)
 	for i := range burst {
-		require.Contains(t, before, ibs.AllocLog(common.HexToAddress("0x2"), 0, 64), "entry %d", i)
+		require.Contains(t, before, ts.AllocLog(common.HexToAddress("0x2"), 0, 64), "entry %d", i)
 	}
 }
 
@@ -181,28 +181,28 @@ func TestResetKeepsLogsWithinBudget(t *testing.T) {
 func TestLogBufferBytesMatchEntries(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(nil)
+	ts := New(nil)
 	for blockNum := range 4 {
 		for txIndex := range 8 {
-			ibs.SetTxContext(uint64(blockNum+1), txIndex)
-			snap := ibs.PushSnapshot()
+			ts.WithTxContext(uint64(blockNum+1), txIndex)
+			snap := ts.PushSnapshot()
 			for i := range txIndex%3 + 1 {
-				ibs.AddLog(&types.Log{
+				ts.AddLog(&types.Log{
 					Address: common.HexToAddress("0x1"),
 					Topics:  make([]common.Hash, (txIndex+i)%5),
 					Data:    make([]byte, 32*(i+1)),
 				})
 			}
 			if txIndex%2 == 1 {
-				ibs.RevertToSnapshot(snap, nil)
+				ts.RevertToSnapshot(snap, nil)
 			}
-			ibs.Reset()
+			ts.Reset()
 
 			held := 0
-			for _, lp := range releasedLogs(ibs) {
+			for _, lp := range releasedLogs(ts) {
 				held += cap(lp.Topics)*length.Hash + cap(lp.Data)
 			}
-			require.Equal(t, held, ibs.logs.bufferBytes, "block %d tx %d", blockNum, txIndex)
+			require.Equal(t, held, ts.logs.bufferBytes, "block %d tx %d", blockNum, txIndex)
 		}
 	}
 }
@@ -213,20 +213,20 @@ func TestLogPoolReusesLargeDataAcrossTxs(t *testing.T) {
 	t.Parallel()
 
 	const dataSize = maxLogBytesPerTxn / 4
-	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
-	first := ibs.AllocLog(common.HexToAddress("0x1"), 0, dataSize)
+	ts := New(nil)
+	ts.WithTxContext(1, 0)
+	first := ts.AllocLog(common.HexToAddress("0x1"), 0, dataSize)
 	firstData := &first.Data[0]
-	ibs.Reset()
+	ts.Reset()
 
 	for txIndex := 1; txIndex < 64; txIndex++ {
-		ibs.SetTxContext(1, txIndex)
-		lp := ibs.AllocLog(common.HexToAddress("0x2"), 0, dataSize)
+		ts.WithTxContext(1, txIndex)
+		lp := ts.AllocLog(common.HexToAddress("0x2"), 0, dataSize)
 		require.Same(t, first, lp, "tx %d", txIndex)
 		require.Equal(t, firstData, &lp.Data[0], "tx %d reallocated the buffer", txIndex)
-		ibs.Reset()
+		ts.Reset()
 	}
-	require.Len(t, releasedLogs(ibs), 1)
+	require.Len(t, releasedLogs(ts), 1)
 }
 
 // A transaction that spends its whole gas on log data leaves buffers the next
@@ -235,14 +235,14 @@ func TestLogPoolReusesTxMaxLogDataAcrossTxs(t *testing.T) {
 	t.Parallel()
 
 	const dataSize = maxLogBytesPerTxn / 2
-	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
-	first := [2]*byte{&ibs.AllocLog(common.HexToAddress("0x1"), 0, dataSize).Data[0], &ibs.AllocLog(common.HexToAddress("0x1"), 0, dataSize).Data[0]}
-	ibs.Reset()
+	ts := New(nil)
+	ts.WithTxContext(1, 0)
+	first := [2]*byte{&ts.AllocLog(common.HexToAddress("0x1"), 0, dataSize).Data[0], &ts.AllocLog(common.HexToAddress("0x1"), 0, dataSize).Data[0]}
+	ts.Reset()
 
-	ibs.SetTxContext(1, 1)
+	ts.WithTxContext(1, 1)
 	for i := range 2 {
-		lp := ibs.AllocLog(common.HexToAddress("0x2"), 0, dataSize)
+		lp := ts.AllocLog(common.HexToAddress("0x2"), 0, dataSize)
 		p := &lp.Data[0]
 		require.True(t, p == first[0] || p == first[1], "log %d reallocated its buffer", i)
 	}
@@ -255,26 +255,26 @@ func TestResetDropsARunPastTheCap(t *testing.T) {
 	t.Parallel()
 
 	for name, emit := range map[string]func(*TransactionState){
-		"entries": func(ibs *TransactionState) {
+		"entries": func(ts *TransactionState) {
 			for range maxKeptLogBytes/logEntryBytes + 1 {
-				ibs.AllocLog(common.HexToAddress("0x1"), 0, 0)
+				ts.AllocLog(common.HexToAddress("0x1"), 0, 0)
 			}
 		},
-		"data": func(ibs *TransactionState) { ibs.AllocLog(common.HexToAddress("0x1"), 0, maxKeptLogBytes) },
+		"data": func(ts *TransactionState) { ts.AllocLog(common.HexToAddress("0x1"), 0, maxKeptLogBytes) },
 	} {
-		ibs := New(nil)
-		ibs.SetTxContext(1, 0)
-		emit(ibs)
-		ibs.Reset()
-		require.Zero(t, cap(ibs.logs.entries), name)
-		require.Zero(t, ibs.logs.bufferBytes, name)
+		ts := New(nil)
+		ts.WithTxContext(1, 0)
+		emit(ts)
+		ts.Reset()
+		require.Zero(t, cap(ts.logs.entries), name)
+		require.Zero(t, ts.logs.bufferBytes, name)
 	}
 }
 
 // releasedLogs is what the arena keeps for reuse: the entries past the run.
-func releasedLogs(ibs *TransactionState) types.Logs {
+func releasedLogs(ts *TransactionState) types.Logs {
 	var released types.Logs
-	run := ibs.logs.entries
+	run := ts.logs.entries
 	for _, lp := range run[len(run):cap(run)] {
 		if lp != nil {
 			released = append(released, lp)
@@ -286,18 +286,18 @@ func releasedLogs(ibs *TransactionState) types.Logs {
 func TestRevertKeepsNormalLogBufferForReuse(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
+	ts := New(nil)
+	ts.WithTxContext(1, 0)
 
-	snap := ibs.PushSnapshot()
-	ibs.AddLog(&types.Log{
+	snap := ts.PushSnapshot()
+	ts.AddLog(&types.Log{
 		Address: common.HexToAddress("0x1"),
 		Data:    []byte{1, 2, 3},
 	})
-	first := ibs.logs.entries[0]
-	ibs.RevertToSnapshot(snap, nil)
+	first := ts.logs.entries[0]
+	ts.RevertToSnapshot(snap, nil)
 
-	lp := ibs.AllocLog(common.HexToAddress("0x2"), 0, 2)
+	lp := ts.AllocLog(common.HexToAddress("0x2"), 0, 2)
 	require.Same(t, first, lp)
 }
 
@@ -308,8 +308,8 @@ func TestOnLogValueSurvivesBufferReuse(t *testing.T) {
 	t.Parallel()
 
 	var retained *types.Log
-	ibs := New(nil)
-	ibs.SetHooks(&tracing.Hooks{OnLog: func(l *types.Log) {
+	ts := New(nil)
+	ts.SetHooks(&tracing.Hooks{OnLog: func(l *types.Log) {
 		if retained == nil {
 			retained = l
 		}
@@ -317,13 +317,13 @@ func TestOnLogValueSurvivesBufferReuse(t *testing.T) {
 
 	first := common.HexToAddress("0x1")
 	firstTopic := common.HexToHash("0xaa")
-	ibs.SetTxContext(1, 0)
-	ibs.AddLog(&types.Log{Address: first, Topics: []common.Hash{firstTopic}, Data: []byte{1, 2, 3}})
+	ts.WithTxContext(1, 0)
+	ts.AddLog(&types.Log{Address: first, Topics: []common.Hash{firstTopic}, Data: []byte{1, 2, 3}})
 	require.NotNil(t, retained)
 
-	ibs.Reset()
-	ibs.SetTxContext(2, 0)
-	ibs.AddLog(&types.Log{
+	ts.Reset()
+	ts.WithTxContext(2, 0)
+	ts.AddLog(&types.Log{
 		Address: common.HexToAddress("0x2"),
 		Topics:  []common.Hash{common.HexToHash("0xbb")},
 		Data:    []byte{9, 9, 9},
@@ -340,22 +340,22 @@ func TestOnLogValueSurvivesBufferReuse(t *testing.T) {
 func TestAddLogOnLogHookCopyContract(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(NewNoopReader())
+	ts := New(NewNoopReader())
 	var copied []*types.Log
-	ibs.SetHooks(&tracing.Hooks{
+	ts.SetHooks(&tracing.Hooks{
 		OnLog: func(l *types.Log) { copied = append(copied, l.Copy()) },
 	})
 
-	ibs.SetTxContext(1, 0)
-	ibs.AddLog(&types.Log{Address: common.Address{0x11}, Topics: []common.Hash{{0x01}}, Data: []byte{0x01}})
+	ts.WithTxContext(1, 0)
+	ts.AddLog(&types.Log{Address: common.Address{0x11}, Topics: []common.Hash{{0x01}}, Data: []byte{0x01}})
 	require.Len(t, copied, 1)
 
 	for i := range 1000 {
-		ibs.AddLog(&types.Log{Address: common.Address{0x22}, Data: []byte{byte(i)}})
+		ts.AddLog(&types.Log{Address: common.Address{0x22}, Data: []byte{byte(i)}})
 	}
-	ibs.Reset()
-	ibs.SetTxContext(2, 0)
-	ibs.AddLog(&types.Log{Address: common.Address{0x33}, Data: []byte{0x99}})
+	ts.Reset()
+	ts.WithTxContext(2, 0)
+	ts.AddLog(&types.Log{Address: common.Address{0x33}, Data: []byte{0x99}})
 
 	require.Equal(t, common.Address{0x11}, copied[0].Address)
 	require.Equal(t, []common.Hash{{0x01}}, copied[0].Topics)
@@ -368,26 +368,26 @@ func TestAddLogOnLogHookCopyContract(t *testing.T) {
 func TestNotifyLogHookGetsStableCopy(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(NewNoopReader())
+	ts := New(NewNoopReader())
 	var handed []*types.Log
-	ibs.SetHooks(&tracing.Hooks{
+	ts.SetHooks(&tracing.Hooks{
 		OnLog: func(l *types.Log) { handed = append(handed, l) },
 	})
 
 	emit := func(addr common.Address, topic common.Hash, data []byte) *types.Log {
-		lp := ibs.AllocLog(addr, 1, len(data))
+		lp := ts.AllocLog(addr, 1, len(data))
 		lp.Topics[0] = topic
 		copy(lp.Data, data)
-		ibs.NotifyLog(lp)
+		ts.NotifyLog(lp)
 		return lp
 	}
 
-	ibs.SetTxContext(1, 0)
+	ts.WithTxContext(1, 0)
 	lp := emit(common.Address{0xaa}, common.Hash{0x01}, []byte{0x11, 0x22})
 	require.NotSame(t, lp, handed[0])
 
-	ibs.Reset()
-	ibs.SetTxContext(2, 0)
+	ts.Reset()
+	ts.WithTxContext(2, 0)
 	require.Same(t, lp, emit(common.Address{0xbb}, common.Hash{0x99}, []byte{0xde, 0xad}))
 
 	require.Equal(t, common.Hash{0x01}, handed[0].Topics[0])
@@ -402,12 +402,12 @@ func TestNotifyLogHookGetsStableCopy(t *testing.T) {
 func TestAddLogKeepsCallerBlockNumber(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(NewNoopReader())
-	ibs.SetTxContext(7, 0)
-	ibs.AddLog(&types.Log{Address: common.Address{0x01}, BlockNumber: 42})
-	ibs.AddLog(&types.Log{Address: common.Address{0x02}})
+	ts := New(NewNoopReader())
+	ts.WithTxContext(7, 0)
+	ts.AddLog(&types.Log{Address: common.Address{0x01}, BlockNumber: 42})
+	ts.AddLog(&types.Log{Address: common.Address{0x02}})
 
-	logs := ibs.GetRawLogs(0)
+	logs := ts.GetRawLogs(0)
 	require.Len(t, logs, 2)
 	require.Equal(t, hexutil.Uint64(42), logs[0].BlockNumber)
 	require.Zero(t, logs[1].BlockNumber, "an unset BlockNumber must not inherit the previous log's")
@@ -420,30 +420,30 @@ func TestAddLogKeepsCallerBlockNumber(t *testing.T) {
 func TestAllocLogPreservesCapacityAcrossRevert(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(NewNoopReader())
-	ibs.SetTxContext(1, 0)
-	snap := ibs.PushSnapshot()
+	ts := New(NewNoopReader())
+	ts.WithTxContext(1, 0)
+	snap := ts.PushSnapshot()
 	for i := range 8 {
-		ibs.AddLog(&types.Log{Address: common.Address{byte(i)}})
+		ts.AddLog(&types.Log{Address: common.Address{byte(i)}})
 	}
-	capBefore := cap(ibs.logs.entries)
+	capBefore := cap(ts.logs.entries)
 	require.GreaterOrEqual(t, capBefore, 8)
 
-	ibs.RevertToSnapshot(snap, nil)
-	require.Empty(t, ibs.logs.entries, "the reverted logs are gone")
+	ts.RevertToSnapshot(snap, nil)
+	require.Empty(t, ts.logs.entries, "the reverted logs are gone")
 
-	ibs.AddLog(&types.Log{Address: common.Address{0xff}})
-	require.Len(t, ibs.logs.entries, 1)
-	require.Equal(t, capBefore, cap(ibs.logs.entries), "the array survives revert+relog")
+	ts.AddLog(&types.Log{Address: common.Address{0xff}})
+	require.Len(t, ts.logs.entries, 1)
+	require.Equal(t, capBefore, cap(ts.logs.entries), "the array survives revert+relog")
 }
 
 func TestLogTakesNoJournalEntry(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(NewNoopReader())
-	ibs.SetTxContext(1, 0)
-	ibs.AddLog(&types.Log{Address: common.Address{0x01}})
-	require.Zero(t, ibs.journal.length())
+	ts := New(NewNoopReader())
+	ts.WithTxContext(1, 0)
+	ts.AddLog(&types.Log{Address: common.Address{0x01}})
+	require.Zero(t, ts.journal.length())
 }
 
 // TestLogIndexIsBlockWide pins that AddLog stamps a block-wide log index:
@@ -475,15 +475,14 @@ func TestLogIndexIsBlockWide(t *testing.T) {
 	require.Empty(t, rs.Logs())
 }
 
-// A traced transaction resumes the block's log numbering on a new TransactionState.
+// A traced transaction resumes the block's log numbering on a new ReceiptState.
 func TestResumedLogIndexSurvivesTheFirstLog(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(nil)
-	ibs.ResumeLogIndexAt(7)
-	ibs.SetTxContext(1, 3)
-	ibs.AddLog(&types.Log{Address: common.Address{0x01}})
-	require.Equal(t, hexutil.Uint(7), ibs.Logs()[0].Index)
+	var rs ReceiptState
+	rs.ResumeLogIndexAt(7)
+	rs.CommitLogs(types.Logs{{Address: common.Address{0x01}}})
+	require.Equal(t, hexutil.Uint(7), rs.Logs()[0].Index)
 }
 
 // Reading a transaction the run has moved past would answer empty, which a
@@ -492,15 +491,15 @@ func TestResumedLogIndexSurvivesTheFirstLog(t *testing.T) {
 func TestGetLogsOfPastTxPanics(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
-	ibs.AddLog(&types.Log{Address: common.HexToAddress("0x1")})
-	ibs.SetTxContext(1, 5)
-	ibs.AddLog(&types.Log{Address: common.HexToAddress("0x2")})
+	ts := New(nil)
+	ts.WithTxContext(1, 0)
+	ts.AddLog(&types.Log{Address: common.HexToAddress("0x1")})
+	ts.WithTxContext(1, 5)
+	ts.AddLog(&types.Log{Address: common.HexToAddress("0x2")})
 
-	require.Len(t, ibs.GetRawLogs(5), 1, "the tail")
-	require.Empty(t, ibs.GetRawLogs(9), "a later transaction emitted nothing")
-	require.Panics(t, func() { ibs.GetRawLogs(0) }, "the run has moved past tx 0")
+	require.Len(t, ts.GetRawLogs(5), 1, "the tail")
+	require.Empty(t, ts.GetRawLogs(9), "a later transaction emitted nothing")
+	require.Panics(t, func() { ts.GetRawLogs(0) }, "the run has moved past tx 0")
 }
 
 // The past-transaction check guards production, not just assert builds: a caller
@@ -510,11 +509,11 @@ func TestGetLogsOfPastTxPanicsWithoutAsserts(t *testing.T) {
 	defer func(prev bool) { dbg.AssertEnabled = prev }(dbg.AssertEnabled)
 	dbg.AssertEnabled = false
 
-	ibs := New(nil)
-	ibs.SetTxContext(1, 3)
-	ibs.AddLog(&types.Log{Address: common.HexToAddress("0x1")})
+	ts := New(nil)
+	ts.WithTxContext(1, 3)
+	ts.AddLog(&types.Log{Address: common.HexToAddress("0x1")})
 
-	require.Panics(t, func() { ibs.GetRawLogs(2) }, "tx 2 is older than the tail")
+	require.Panics(t, func() { ts.GetRawLogs(2) }, "tx 2 is older than the tail")
 }
 
 // Whatever the traffic looks like, one arena keeps at most maxKeptLogBytes
@@ -530,24 +529,24 @@ func TestArenaRetentionStaysBounded(t *testing.T) {
 		{8, 40, maxLogBytesPerTxn / 32}, // Data that adds up
 		{800, 2, 256},
 	}
-	ibs := New(nil)
+	ts := New(nil)
 	for blockNum := range 200 {
 		s := shapes[blockNum%len(shapes)]
 		for txIndex := range s.txs {
-			ibs.SetTxContext(uint64(blockNum+1), txIndex)
+			ts.WithTxContext(uint64(blockNum+1), txIndex)
 			for range s.logsPerTx {
-				ibs.AllocLog(common.HexToAddress("0x1"), 2, s.dataSize)
+				ts.AllocLog(common.HexToAddress("0x1"), 2, s.dataSize)
 			}
-			ibs.Reset()
-			require.LessOrEqual(t, ibs.logs.keptBytes(), maxKeptLogBytes)
+			ts.Reset()
+			require.LessOrEqual(t, ts.logs.keptBytes(), maxKeptLogBytes)
 		}
 	}
 }
 
-func emitMaxLogs(ibs *TransactionState, txIndex int) {
-	ibs.SetTxContext(1, txIndex)
+func emitMaxLogs(ts *TransactionState, txIndex int) {
+	ts.WithTxContext(1, txIndex)
 	for range maxLogsPerTxn {
-		ibs.AllocLog(common.Address{0x01}, 0, 0)
+		ts.AllocLog(common.Address{0x01}, 0, 0)
 	}
 }
 
@@ -555,17 +554,17 @@ func emitMaxLogs(ibs *TransactionState, txIndex int) {
 // transaction runs out of gas, so the next one must reuse the entries rather than
 // allocate them again. Not parallel: it counts the process's allocations.
 func TestRevertedMaxLogTxReusesItsEntries(t *testing.T) {
-	ibs := New(nil)
+	ts := New(nil)
 	txIndex := 0
 	emitAndRevert := func() {
-		ibs.ResetLogs()
-		snap := ibs.PushSnapshot()
-		emitMaxLogs(ibs, txIndex)
-		ibs.RevertToSnapshot(snap, nil)
+		ts.ResetLogs()
+		snap := ts.PushSnapshot()
+		emitMaxLogs(ts, txIndex)
+		ts.RevertToSnapshot(snap, nil)
 		txIndex++
 	}
 	emitAndRevert()
-	require.LessOrEqual(t, ibs.logs.keptBytes(), maxKeptLogBytes, "a full transaction fits the cap")
+	require.LessOrEqual(t, ts.logs.keptBytes(), maxKeptLogBytes, "a full transaction fits the cap")
 	require.Zero(t, testing.AllocsPerRun(10, emitAndRevert))
 }
 
@@ -574,18 +573,18 @@ func TestRevertedMaxLogTxReusesItsEntries(t *testing.T) {
 func TestRevertedLogsDoNotReachALaterTx(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
-	snap := ibs.PushSnapshot()
+	ts := New(nil)
+	ts.WithTxContext(1, 0)
+	snap := ts.PushSnapshot()
 	for i := range 100 {
-		ibs.AddLog(&types.Log{Address: common.Address{0x01}, Topics: []common.Hash{{byte(i)}}, Data: []byte{byte(i), 1, 2}})
+		ts.AddLog(&types.Log{Address: common.Address{0x01}, Topics: []common.Hash{{byte(i)}}, Data: []byte{byte(i), 1, 2}})
 	}
-	ibs.RevertToSnapshot(snap, nil)
-	require.Empty(t, ibs.GetRawLogs(0))
-	require.Nil(t, ibs.Logs())
+	ts.RevertToSnapshot(snap, nil)
+	require.Empty(t, ts.GetRawLogs(0))
+	require.Nil(t, ts.Logs())
 
-	ibs.SetTxContext(1, 1)
-	ibs.AddLog(&types.Log{Address: common.Address{0x02}})
+	ts.WithTxContext(1, 1)
+	ts.AddLog(&types.Log{Address: common.Address{0x02}})
 	only := func(logs types.Logs, addr common.Address, txIndex uint) {
 		t.Helper()
 		require.Len(t, logs, 1)
@@ -595,16 +594,16 @@ func TestRevertedLogsDoNotReachALaterTx(t *testing.T) {
 		require.Equal(t, hexutil.Uint(txIndex), logs[0].TxIndex)
 		require.Zero(t, logs[0].Index)
 	}
-	only(ibs.Logs(), common.Address{0x02}, 1)
+	only(ts.Logs(), common.Address{0x02}, 1)
 
-	snap = ibs.PushSnapshot()
-	ibs.AddLog(&types.Log{Address: common.Address{0x03}, Topics: []common.Hash{{0xff}}, Data: []byte{0xff}})
-	ibs.RevertToSnapshot(snap, nil)
-	ibs.Close()
+	snap = ts.PushSnapshot()
+	ts.AddLog(&types.Log{Address: common.Address{0x03}, Topics: []common.Hash{{0xff}}, Data: []byte{0xff}})
+	ts.RevertToSnapshot(snap, nil)
+	ts.Close()
 
 	next := New(nil)
 	require.Nil(t, next.Logs())
-	next.SetTxContext(2, 0)
+	next.WithTxContext(2, 0)
 	next.AddLog(&types.Log{Address: common.Address{0x04}})
 	only(next.Logs(), common.Address{0x04}, 0)
 }
@@ -614,23 +613,23 @@ func TestRevertedLogsDoNotReachALaterTx(t *testing.T) {
 func TestReceiptLogsOutliveEntryReuse(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(nil)
-	ibs.SetTxContext(1, 0)
-	ibs.AddLog(&types.Log{Address: common.Address{0x01}, Topics: []common.Hash{{0xaa}}, Data: []byte{1, 2, 3}})
-	receipt := ibs.GetLogs(0, common.Hash{0xde}, 1, common.Hash{0xad})
-	held := map[string]types.Logs{"GetLogs": receipt, "GetRawLogs": ibs.GetRawLogs(0), "LogsSince": ibs.LogsSince(0)}
-	entry := ibs.logs.entries[0]
+	ts := New(nil)
+	ts.WithTxContext(1, 0)
+	ts.AddLog(&types.Log{Address: common.Address{0x01}, Topics: []common.Hash{{0xaa}}, Data: []byte{1, 2, 3}})
+	receipt := ts.GetLogs(0, common.Hash{0xde}, 1, common.Hash{0xad})
+	held := map[string]types.Logs{"GetLogs": receipt, "GetRawLogs": ts.GetRawLogs(0), "LogsSince": ts.LogsSince(0)}
+	entry := ts.logs.entries[0]
 
-	overwrite := func(ibs *TransactionState) *types.Log {
-		ibs.SetTxContext(2, 0)
-		lp := ibs.AllocLog(common.Address{0x02}, 1, 3)
+	overwrite := func(ts *TransactionState) *types.Log {
+		ts.WithTxContext(2, 0)
+		lp := ts.AllocLog(common.Address{0x02}, 1, 3)
 		lp.Topics[0] = common.Hash{0xbb}
 		copy(lp.Data, []byte{9, 9, 9})
 		return lp
 	}
-	ibs.Reset()
-	require.Same(t, entry, overwrite(ibs))
-	ibs.Close()
+	ts.Reset()
+	require.Same(t, entry, overwrite(ts))
+	ts.Close()
 	overwrite(New(nil))
 
 	for name, logs := range held {

@@ -137,11 +137,11 @@ func ZeroUnpricedBaseFee(blockCtx evmtypes.BlockContext, txCtx evmtypes.TxContex
 
 // NewEVM returns an EVM that can be reused with its reset methods.
 // Execution and resets require exclusive access. Cancel and Cancelled may run concurrently.
-func NewEVM(blockCtx evmtypes.BlockContext, txCtx evmtypes.TxContext, ibs *state.TransactionState, chainConfig *chain.Config, vmConfig Config) *EVM {
+func NewEVM(blockCtx evmtypes.BlockContext, txCtx evmtypes.TxContext, ts *state.TransactionState, chainConfig *chain.Config, vmConfig Config) *EVM {
 	evm := &EVM{
 		Context:         blockCtx,
 		TxContext:       txCtx,
-		intraBlockState: ibs,
+		intraBlockState: ts,
 		config:          vmConfig,
 		chainConfig:     chainConfig,
 		chainRules:      blockCtx.Rules(chainConfig),
@@ -153,25 +153,25 @@ func NewEVM(blockCtx evmtypes.BlockContext, txCtx evmtypes.TxContext, ibs *state
 }
 
 // Reset prepares the EVM for a new transaction and clears cancellation.
-func (evm *EVM) Reset(txCtx evmtypes.TxContext, ibs *state.TransactionState) {
+func (evm *EVM) Reset(txCtx evmtypes.TxContext, ts *state.TransactionState) {
 	evm.TxContext = txCtx
-	evm.intraBlockState = ibs
+	evm.intraBlockState = ts
 
 	evm.abort.Store(false)
 }
 
 // ResetBetweenBlocks prepares the EVM for new work and clears cancellation.
-func (evm *EVM) ResetBetweenBlocks(blockCtx evmtypes.BlockContext, txCtx evmtypes.TxContext, ibs *state.TransactionState, vmConfig Config, chainRules *chain.Rules) {
-	evm.ResetForSystemCall(blockCtx, txCtx, ibs, vmConfig, chainRules)
+func (evm *EVM) ResetBetweenBlocks(blockCtx evmtypes.BlockContext, txCtx evmtypes.TxContext, ts *state.TransactionState, vmConfig Config, chainRules *chain.Rules) {
+	evm.ResetForSystemCall(blockCtx, txCtx, ts, vmConfig, chainRules)
 	evm.abort.Store(false)
 }
 
 // ResetForSystemCall prepares the EVM for another system call while preserving
 // cancellation. System calls within a task share that task's cancellation state.
-func (evm *EVM) ResetForSystemCall(blockCtx evmtypes.BlockContext, txCtx evmtypes.TxContext, ibs *state.TransactionState, vmConfig Config, chainRules *chain.Rules) {
+func (evm *EVM) ResetForSystemCall(blockCtx evmtypes.BlockContext, txCtx evmtypes.TxContext, ts *state.TransactionState, vmConfig Config, chainRules *chain.Rules) {
 	evm.Context = blockCtx
 	evm.TxContext = txCtx
-	evm.intraBlockState = ibs
+	evm.intraBlockState = ts
 	evm.config = vmConfig
 	evm.chainRules = chainRules
 
@@ -773,6 +773,22 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	}
 
 	ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, nil, false)
+
+	// If initcode leaves adopted code installed, report it as the deployed code.
+	// The discarded initcode output needs neither validation nor a code-deposit charge.
+	if err == nil && evm.chainRules.IsBogota {
+		hash, readErr := evm.intraBlockState.GetCodeHash(address)
+		if readErr == nil && !hash.IsEmpty() {
+			var deployed []byte
+			deployed, readErr = evm.intraBlockState.GetCode(address)
+			if readErr == nil {
+				return slices.Clone(deployed), address, gasRemaining, gasUsed, nil
+			}
+		}
+		if readErr != nil {
+			err = fmt.Errorf("%w: %w", ErrTransactionStateFailed, readErr)
+		}
+	}
 
 	// EIP-170: Contract code size limit
 	if err == nil {

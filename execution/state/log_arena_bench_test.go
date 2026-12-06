@@ -44,26 +44,26 @@ func BenchmarkLogsAcrossTxs(b *testing.B) {
 				name = "revert"
 			}
 			b.Run(fmt.Sprintf("K=%d/%s", k, name), func(b *testing.B) {
-				ibs := New(nil)
-				defer ibs.Close()
+				ts := New(nil)
+				defer ts.Close()
 				var ms runtime.MemStats
 				runtime.ReadMemStats(&ms)
 				gcBefore := ms.NumGC
 				b.ReportAllocs()
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
-					ibs.Reset()
-					ibs.SetTxContext(1, i)
-					snap := ibs.PushSnapshot()
+					ts.Reset()
+					ts.WithTxContext(1, i)
+					snap := ts.PushSnapshot()
 					for j := range k {
-						ibs.AddLog(&logs[j%len(logs)])
+						ts.AddLog(&logs[j%len(logs)])
 					}
 					if revert {
-						ibs.RevertToSnapshot(snap, nil)
+						ts.RevertToSnapshot(snap, nil)
 					} else {
-						ibs.PopSnapshot(snap)
+						ts.PopSnapshot(snap)
 					}
-					_ = ibs.GetLogs(i, common.Hash{}, 1, common.Hash{})
+					_ = ts.GetLogs(i, common.Hash{}, 1, common.Hash{})
 				}
 				b.StopTimer()
 				runtime.ReadMemStats(&ms)

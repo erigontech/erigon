@@ -38,7 +38,7 @@ func BenchmarkTransactionStateReset(b *testing.B) {
 			for i := range addrs {
 				addrs[i] = accounts.InternAddress(common.BytesToAddress([]byte{byte(i), byte(i >> 8), 0x5a}))
 			}
-			ibs := New(NewNoopReader())
+			ts := New(NewNoopReader())
 			var one uint256.Int
 			one.SetUint64(1)
 
@@ -46,10 +46,10 @@ func BenchmarkTransactionStateReset(b *testing.B) {
 			b.ResetTimer()
 			for b.Loop() {
 				for _, a := range addrs {
-					_ = ibs.AddBalance(a, one, tracing.BalanceChangeUnspecified)
-					ibs.transientStorage.Set(ibs.journal, a, &TransientKey{}, &one)
+					_ = ts.AddBalance(a, one, tracing.BalanceChangeUnspecified)
+					ts.transientStorage.Set(ts.journal, a, &TransientKey{}, &one)
 				}
-				ibs.Reset()
+				ts.Reset()
 			}
 		})
 	}

@@ -279,7 +279,7 @@ func (a *ApiHandler) getHistoricalProposerDuties(ctx context.Context, tx kv.Tx, 
 	duties := make([]proposerDuties, a.beaconChainCfg.SlotsPerEpoch)
 
 	activeIndices := make([]uint64, 0, validatorSet.Length())
-	validatorSet.Range(func(validatorIndex int, validator solid.Validator, _ int) bool {
+	validatorSet.Range(func(validatorIndex int, validator solid.ValidatorView, _ int) bool {
 		if validator.Active(epoch) {
 			activeIndices = append(activeIndices, uint64(validatorIndex))
 		}

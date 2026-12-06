@@ -76,7 +76,10 @@ var bigIntProgram *goja.Program
 // such a tracer run for seconds.
 const maxCallStackSize = 4096
 
-var errStackOverflow = fmt.Errorf("tracer exceeded the maximum call stack size of %d", maxCallStackSize)
+var (
+	errStackOverflow = fmt.Errorf("tracer exceeded the maximum call stack size of %d", maxCallStackSize)
+	errInvalidThrow  = errors.New("the tracer threw a value that cannot be printed")
+)
 
 type (
 	toBigFn   = func(vm *goja.Runtime, val string) (goja.Value, error)
@@ -165,15 +168,15 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 	}
 	vm := goja.New()
 	vm.SetMaxCallStackSize(maxCallStackSize)
+	if ctx != nil && ctx.Ctx != nil {
+		defer context.AfterFunc(ctx.Ctx, func() { vm.Interrupt("execution timeout") })()
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			tracer, err = nil, uncatchableError(r)
 		}
-		err = describeStackOverflow(err)
+		err = plainError(vm, err)
 	}()
-	if ctx != nil && ctx.Ctx != nil {
-		defer context.AfterFunc(ctx.Ctx, func() { vm.Interrupt("execution timeout") })()
-	}
 	// By default field names are exported to JS as is, i.e. capitalized.
 	vm.SetFieldNameMapper(goja.UncapFieldNameMapper())
 	t := &jsTracer{
@@ -203,45 +206,56 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 	// ToObject on null/undefined and a getter that throws both panic;
 	// vm.Try returns either as an error.
 	var obj *goja.Object
-	var resultV, faultV, stepV, enterV, exitV, accountReadV, setupV goja.Value
-	if ex := vm.Try(func() {
-		obj = ret.ToObject(vm)
-		resultV = obj.Get("result")
-		faultV = obj.Get("fault")
-		stepV = obj.Get("step")
-		enterV = obj.Get("enter")
-		exitV = obj.Get("exit")
-		accountReadV = obj.Get("accountRead")
-		setupV = obj.Get("setup")
-	}); ex != nil {
+	if ex := vm.Try(func() { obj = ret.ToObject(vm) }); ex != nil {
 		return nil, ex
 	}
-	result, ok := goja.AssertFunction(resultV)
-	if !ok {
+	method := func(name string) (fn goja.Callable, ok bool, err error) {
+		// vm.Try does not catch stack overflow or interrupt; they panic through it.
+		defer func() {
+			if r := recover(); r != nil {
+				fn, ok, err = nil, false, fmt.Errorf("trace object property %s: %w", name, plainError(vm, uncatchableError(r)))
+			}
+		}()
+		if ex := vm.Try(func() { fn, ok = goja.AssertFunction(obj.Get(name)) }); ex != nil {
+			return nil, false, fmt.Errorf("trace object property %s: %w", name, plainError(vm, ex))
+		}
+		return fn, ok, nil
+	}
+	t.obj = obj
+	var ok bool
+	if t.result, ok, err = method("result"); err != nil {
+		return nil, err
+	} else if !ok {
 		return nil, errors.New("trace object must expose a function result()")
 	}
-	fault, ok := goja.AssertFunction(faultV)
-	if !ok {
+	if t.fault, ok, err = method("fault"); err != nil {
+		return nil, err
+	} else if !ok {
 		return nil, errors.New("trace object must expose a function fault()")
 	}
-	step, ok := goja.AssertFunction(stepV)
-	t.traceStep = ok
-	enter, hasEnter := goja.AssertFunction(enterV)
-	exit, hasExit := goja.AssertFunction(exitV)
-	if hasEnter != hasExit {
+	if t.step, t.traceStep, err = method("step"); err != nil {
+		return nil, err
+	}
+	if t.enter, t.traceFrame, err = method("enter"); err != nil {
+		return nil, err
+	}
+	var hasExit bool
+	if t.exit, hasExit, err = method("exit"); err != nil {
+		return nil, err
+	}
+	if t.traceFrame != hasExit {
 		return nil, errors.New("trace object must expose either both or none of enter() and exit()")
 	}
-	t.traceFrame = hasEnter
-	t.obj = obj
-	t.step = step
-	t.enter = enter
-	t.exit = exit
-	t.result = result
-	t.fault = fault
-	t.accountRead, _ = goja.AssertFunction(accountReadV)
+	if t.accountRead, _, err = method("accountRead"); err != nil {
+		return nil, err
+	}
 
 	// Pass in config
-	if setup, ok := goja.AssertFunction(setupV); ok {
+	setup, hasSetup, err := method("setup")
+	if err != nil {
+		return nil, err
+	}
+	if hasSetup {
 		cfgStr := "{}"
 		if cfg != nil {
 			cfgStr = string(cfg)
@@ -295,7 +309,7 @@ func (t *jsTracer) OnSystemCallStartV2(env *tracing.VMContext) {
 func (t *jsTracer) onExecutionStart(env *tracing.VMContext, gasLimit uint64) {
 	t.env = env
 
-	db := &dbObj{ibs: env.TransactionState, vm: t.vm, toBig: t.toBig, toBuf: t.toBuf, fromBuf: t.fromBuf}
+	db := &dbObj{ts: env.TransactionState, vm: t.vm, toBig: t.toBig, toBuf: t.toBuf, fromBuf: t.fromBuf}
 	t.dbValue = db.setupObject()
 	t.activePrecompiles = vm.ActivePrecompiles(env.Rules)
 	t.ctx["block"] = t.vm.ToValue(t.env.BlockNumber)
@@ -485,19 +499,23 @@ func (t *jsTracer) GetResult() (json.RawMessage, error) {
 	ctx := t.vm.ToValue(t.ctx)
 	res, err := t.result(t.obj, ctx, t.dbValue)
 	if err != nil {
-		return nil, wrapError("result", err)
+		return nil, wrapError(t.vm, "result", err)
 	}
-	encoded, err := marshalResult(t.vm, res)
+	var encoded []byte
+	// json.Marshal may call errors.Is on a toJSON error, which runs JavaScript.
+	if ex := t.vm.Try(func() { encoded, err = marshalResult(t.vm, res) }); ex != nil {
+		err = ex
+	}
 	if err != nil {
-		return nil, err
+		return nil, plainError(t.vm, err)
 	}
-	return json.RawMessage(encoded), t.err
+	return json.RawMessage(encoded), plainError(t.vm, t.err)
 }
 
 func marshalResult(vm *goja.Runtime, res goja.Value) (encoded []byte, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			encoded, err = nil, wrapError("result", uncatchableError(r))
+			encoded, err = nil, wrapError(vm, "result", uncatchableError(r))
 		}
 	}()
 	if !goja.IsString(res) && !goja.IsBigInt(res) {
@@ -529,11 +547,32 @@ func (t *jsTracer) Stop(err error) {
 // and returns an error. It in turn pings the EVM to cancel its
 // execution.
 func (t *jsTracer) onError(context string, err error) {
-	t.err = wrapError(context, err)
+	t.err = wrapError(t.vm, context, err)
 }
 
-func wrapError(context string, err error) error {
-	return fmt.Errorf("%w    in server-side tracer function '%v'", describeStackOverflow(err), context)
+func wrapError(vm *goja.Runtime, context string, err error) error {
+	return fmt.Errorf("%w    in server-side tracer function '%v'", plainError(vm, err), context)
+}
+
+func plainError(vm *goja.Runtime, err error) (plain error) {
+	exception, ok := errors.AsType[*goja.Exception](err)
+	if !ok {
+		return describeStackOverflow(err)
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			plain = uncatchableError(r)
+			if _, ok := errors.AsType[*goja.Exception](plain); ok {
+				plain = errInvalidThrow
+			}
+			plain = describeStackOverflow(plain)
+		}
+	}()
+	var msg string
+	if ex := vm.Try(func() { msg = exception.Error() }); ex != nil {
+		return errInvalidThrow
+	}
+	return errors.New(msg)
 }
 
 // uncatchableError returns the goja error that vm.Try does not catch and that reaches Go as a panic,
@@ -834,7 +873,7 @@ func (s *stackObj) setupObject() *goja.Object {
 }
 
 type dbObj struct {
-	ibs     tracing.TransactionState
+	ts      tracing.TransactionState
 	vm      *goja.Runtime
 	toBig   toBigFn
 	toBuf   toBufFn
@@ -848,7 +887,7 @@ func (do *dbObj) GetBalance(addrSlice goja.Value) goja.Value {
 		return nil
 	}
 	addr := accounts.InternAddress(common.BytesToAddress(a))
-	value, err := do.ibs.GetBalance(addr)
+	value, err := do.ts.GetBalance(addr)
 	if err != nil {
 		do.vm.Interrupt(err)
 		return nil
@@ -868,7 +907,7 @@ func (do *dbObj) GetNonce(addrSlice goja.Value) uint64 {
 		return 0
 	}
 	addr := accounts.InternAddress(common.BytesToAddress(a))
-	nonce, err := do.ibs.GetNonce(addr)
+	nonce, err := do.ts.GetNonce(addr)
 	if err != nil {
 		do.vm.Interrupt(err)
 		return 0
@@ -883,7 +922,7 @@ func (do *dbObj) GetCode(addrSlice goja.Value) goja.Value {
 		return nil
 	}
 	addr := accounts.InternAddress(common.BytesToAddress(a))
-	code, err := do.ibs.GetCode(addr)
+	code, err := do.ts.GetCode(addr)
 	if err != nil {
 		do.vm.Interrupt(err)
 		return nil
@@ -910,7 +949,7 @@ func (do *dbObj) GetState(addrSlice goja.Value, hashSlice goja.Value) goja.Value
 		return nil
 	}
 	hash := accounts.InternKey(common.BytesToHash(h))
-	outValue, _ := do.ibs.GetState(addr, hash)
+	outValue, _ := do.ts.GetState(addr, hash)
 	res, err := do.toBuf(do.vm, outValue.PaddedBytes(32))
 	if err != nil {
 		do.vm.Interrupt(err)
@@ -926,7 +965,7 @@ func (do *dbObj) Exists(addrSlice goja.Value) bool {
 		return false
 	}
 	addr := accounts.InternAddress(common.BytesToAddress(a))
-	exists, err := do.ibs.Exist(addr)
+	exists, err := do.ts.Exist(addr)
 	if err != nil {
 		do.vm.Interrupt(err)
 		return false
