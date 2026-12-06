@@ -1379,14 +1379,6 @@ func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTyp
 		return nil, err
 	}
 
-	// State overrides are the request's base state, read through a reader rather than
-	// written onto the execution state.
-	reader := state.StateReader(stateReader)
-	if traceConfig != nil && traceConfig.StateOverrides != nil {
-		if reader, err = ethapi.NewOverrideReader(stateReader, traceConfig.StateOverrides); err != nil {
-			return nil, err
-		}
-	}
 	_, storeEVM, cleanup := setupEVMTimeout(ctx, api.evmCallTimeout)
 	defer cleanup()
 
@@ -1430,10 +1422,16 @@ func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTyp
 	}
 	txCtx := protocol.NewEVMTxContext(msg)
 
+	// State overrides are the request's base state, read through a reader rather than
+	// written onto the execution state.
+	reader := state.StateReader(stateReader)
 	var precompiles vm.PrecompiledContracts
 	if traceConfig != nil && traceConfig.StateOverrides != nil {
-		precompiles, err = traceConfig.StateOverrides.ActivePrecompiles(blockCtx.Rules(chainConfig))
-		if err != nil {
+		rules := blockCtx.Rules(chainConfig)
+		if reader, err = ethapi.NewOverrideReader(stateReader, traceConfig.StateOverrides, rules); err != nil {
+			return nil, err
+		}
+		if precompiles, err = traceConfig.StateOverrides.ActivePrecompiles(rules); err != nil {
 			return nil, err
 		}
 	}
@@ -1604,10 +1602,6 @@ func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, pa
 	var overrides *ethapi.StateOverrides
 	if traceConfig != nil && traceConfig.StateOverrides != nil {
 		overrides = traceConfig.StateOverrides
-		// Overrides are the request's base state, read through a reader every call sees.
-		if stateReader, err = ethapi.NewOverrideReader(stateReader, overrides); err != nil {
-			return nil, err
-		}
 	}
 	stateCache := shards.NewStateCache(
 		32, 0, /* no limit */
@@ -1666,7 +1660,13 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 	}
 	var precompiles vm.PrecompiledContracts
 	if overrides != nil {
-		if precompiles, err = overrides.ActivePrecompiles(blockCtx.Rules(chainConfig)); err != nil {
+		rules := blockCtx.Rules(chainConfig)
+		// Overrides are the request's base state, read through a reader every call sees.
+		if stateReader, err = ethapi.NewOverrideReader(stateReader, overrides, rules); err != nil {
+			return nil, nil, err
+		}
+		cachedReader = state.NewCachedReader(stateReader, stateCache)
+		if precompiles, err = overrides.ActivePrecompiles(rules); err != nil {
 			return nil, nil, err
 		}
 	}

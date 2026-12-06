@@ -1066,7 +1066,7 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 	reader := stateReader
 	var activePrecompiles vm.PrecompiledContracts
 	if stateOverrides != nil {
-		reader, err = ethapi2.NewOverrideReader(stateReader, stateOverrides)
+		reader, err = ethapi2.NewOverrideReader(stateReader, stateOverrides, rules)
 		if err != nil {
 			return nil, err
 		}
