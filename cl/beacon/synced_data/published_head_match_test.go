@@ -95,3 +95,35 @@ func TestPublishingSelectedRootChangesMismatchToMatch(t *testing.T) {
 	require.NoError(t, manager.OnHeadStateWithBlockRoot(state.New(cfg), previous))
 	require.False(t, manager.SelectedHeadMatchesPublished())
 }
+
+func TestSelectedHeadMatchNeverPairsHeadsFromDifferentMoments(t *testing.T) {
+	manager := NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
+	roots := []common.Hash{{1}, {2}, {3}}
+	publish := func(i int) { manager.stateHead.Store(&headIdentity{root: roots[i]}) }
+	manager.OnSelectedHead(roots[0], 0)
+	publish(1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 200_000 {
+			manager.OnSelectedHead(roots[2], 0)
+			publish(0)
+			manager.OnSelectedHead(roots[1], 0)
+			publish(2)
+			manager.OnSelectedHead(roots[0], 0)
+			publish(1)
+		}
+	}()
+	matches := 0
+	for {
+		select {
+		case <-done:
+			require.Zero(t, matches, "selected and published heads never matched, yet %d reads reported a match", matches)
+			return
+		default:
+			if manager.SelectedHeadMatchesPublished() {
+				matches++
+			}
+		}
+	}
+}
