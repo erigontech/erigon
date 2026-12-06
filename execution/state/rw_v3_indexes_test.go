@@ -25,6 +25,8 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	"github.com/erigontech/erigon/db/state/statecfg"
@@ -53,4 +55,36 @@ func TestApplyTxIndexesSkipsReceiptCache(t *testing.T) {
 	got, _, err := tx.GetLatest(kv.RCacheDomain, rawtemporaldb.ReceiptCacheKey, kv.GetLatestOptions{})
 	require.NoError(t, err)
 	require.Equal(t, cachedReceipt, got)
+}
+
+func TestApplyTxIndexesIndexesRepeatedLogKeysOfEveryTx(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	tx, domains := temporaltest.NewTestTxSD(t, db)
+	rs := NewStateV3(domains, false, log.New())
+
+	addr, other := common.Address{19: 1}, common.Address{19: 2}
+	sig, to1, to2 := common.Hash{31: 1}, common.Hash{31: 2}, common.Hash{31: 3}
+	logs := []*types.Log{
+		{Address: addr, Topics: []common.Hash{sig, to1}},
+		{Address: addr, Topics: []common.Hash{sig, to2}},
+		{Address: other, Topics: []common.Hash{sig}},
+	}
+	for txNum := uint64(100); txNum < 102; txNum++ {
+		require.NoError(t, rs.ApplyTxIndexes(tx, txNum, nil, 0, logs, nil, nil))
+	}
+	require.NoError(t, domains.Flush(t.Context(), tx))
+
+	txNums := func(idx kv.InvertedIdx, key []byte) []uint64 {
+		it, err := tx.IndexRange(idx, key, 0, -1, order.Asc, kv.Unlim)
+		require.NoError(t, err)
+		got, err := stream.ToArrayU64(it)
+		require.NoError(t, err)
+		return got
+	}
+	for _, key := range [][]byte{addr[:], other[:]} {
+		require.Equal(t, []uint64{100, 101}, txNums(kv.LogAddrIdx, key))
+	}
+	for _, key := range [][]byte{sig[:], to1[:], to2[:]} {
+		require.Equal(t, []uint64{100, 101}, txNums(kv.LogTopicIdx, key))
+	}
 }
