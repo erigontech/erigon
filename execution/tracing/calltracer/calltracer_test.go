@@ -59,6 +59,7 @@ func TestEnterV2RecordsRepeatedPairAfterReset(t *testing.T) {
 	require.Len(t, ct.Tos(), 3)
 	ct.Reset()
 	ct.OnEnterV2(to, other)
-	require.Contains(t, ct.Froms(), to)
-	require.Contains(t, ct.Tos(), other)
+	ct.OnEnterV2(other, from) // the last pair before Reset
+	require.Equal(t, map[accounts.Address]struct{}{to: {}, other: {}}, ct.Froms())
+	require.Equal(t, map[accounts.Address]struct{}{other: {}, from: {}}, ct.Tos())
 }
