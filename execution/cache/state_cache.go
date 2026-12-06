@@ -255,6 +255,9 @@ func (c *StateCache) fillIfFresh(domain kv.Domain, key []byte, value []byte, rea
 		return
 	}
 	if len(value) == 0 {
+		if domain == kv.AccountsDomain {
+			return
+		}
 		readTxNum = 0
 	}
 	value = bytes.Clone(value)
