@@ -2868,8 +2868,15 @@ func TestPostPtcDutiesDoesNotCapValidatorCount(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func scheduleForksThroughGloas(cfg *clparams.BeaconChainConfig) {
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch = 0, 0, 0
+	cfg.InitializeForkSchedule()
+}
+
 func TestPostExecutionPayloadBidAcceptsSSZ(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	scheduleForksThroughGloas(handler.beaconChainCfg)
 	bid := &cltypes.SignedExecutionPayloadBid{
 		Message: newTestExecutionPayloadBid(12, 3, 1000),
 	}
@@ -2888,6 +2895,7 @@ func TestPostExecutionPayloadBidAcceptsSSZ(t *testing.T) {
 
 func TestPostExecutionPayloadBidCanonicalPluralRequiresVersionButSingularAliasDoesNot(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	scheduleForksThroughGloas(handler.beaconChainCfg)
 	bid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(12, 3, 1000)}
 	body, err := json.Marshal(bid)
 	require.NoError(t, err)
@@ -2957,6 +2965,7 @@ func TestPostExecutionPayloadBidsRejectsTrailingJSON(t *testing.T) {
 
 func TestPostExecutionPayloadBidRejectsIgnoredBid(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	scheduleForksThroughGloas(handler.beaconChainCfg)
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -2982,6 +2991,7 @@ func TestPostExecutionPayloadBidRejectsIgnoredBid(t *testing.T) {
 
 func TestPostExecutionPayloadBidRejectsHardIgnore(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	scheduleForksThroughGloas(handler.beaconChainCfg)
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -3102,12 +3112,23 @@ func TestPostExecutionPayloadBidRejectsMalformedContentType(t *testing.T) {
 
 func setupExecutionPayloadBidTest(t *testing.T, ctrl *gomock.Controller) (*ApiHandler, *forkchoice_mock.ForkChoiceStorageMock, *cltypes.Eth1Block) {
 	t.Helper()
+	return setupExecutionPayloadBidTestAt(t, ctrl, clparams.GloasVersion)
+}
+
+func setupExecutionPayloadBidTestAt(t *testing.T, ctrl *gomock.Controller, version clparams.StateVersion) (*ApiHandler, *forkchoice_mock.ForkChoiceStorageMock, *cltypes.Eth1Block) {
+	t.Helper()
 	_, _, _, _, postState, handler, _, _, forkchoiceStore, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
 	handler.beaconChainCfg.FuluForkEpoch = 0
 	handler.beaconChainCfg.GloasForkEpoch = 0
+	if version >= clparams.HezeVersion {
+		handler.beaconChainCfg.HezeForkEpoch = 0
+	}
 	handler.beaconChainCfg.InitializeForkSchedule()
 	require.NoError(t, postState.UpgradeToFulu())
 	require.NoError(t, postState.UpgradeToGloas())
+	if version >= clparams.HezeVersion {
+		require.NoError(t, postState.UpgradeToHeze())
+	}
 	postState.SetFinalizedCheckpoint(solid.Checkpoint{Epoch: 1})
 	for range 4 {
 		postState.GetBuilders().Append(&cltypes.Builder{
@@ -3145,7 +3166,7 @@ func setupExecutionPayloadBidTest(t *testing.T, ctrl *gomock.Controller) (*ApiHa
 	require.NoError(t, err)
 	forkchoiceStore.HeadVal = baseRoot
 	forkchoiceStore.HeadPayloadStatusVal = cltypes.PayloadStatusEmpty
-	payload := cltypes.NewEth1Block(clparams.GloasVersion, handler.beaconChainCfg)
+	payload := cltypes.NewEth1Block(version, handler.beaconChainCfg)
 	payload.ParentHash = parentBid.ParentBlockHash
 	payload.BlockHash = common.HexToHash("0x1234")
 	payload.SlotNumber = slot
@@ -3155,6 +3176,29 @@ func setupExecutionPayloadBidTest(t *testing.T, ctrl *gomock.Controller) (*ApiHa
 	payload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
 	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(handler.beaconChainCfg.MaxWithdrawalsPerPayload), 44)
 	return handler, forkchoiceStore, payload
+}
+
+func TestGetValidatorExecutionPayloadBidLabelsTheSlotFork(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	handler, _, payload := setupExecutionPayloadBidTestAt(t, ctrl, clparams.HezeVersion)
+	engine := execution_client.NewMockExecutionEngine(ctrl)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return([]byte{1}, nil).AnyTimes()
+	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, gomock.Any()).
+		DoAndReturn(func(context.Context, []byte, clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
+			built := *payload
+			return &built, &engine_types.BlobsBundle{}, nil, big.NewInt(2_000_000_000), nil
+		}).AnyTimes()
+	handler.engine = engine
+
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		fmt.Sprintf("/eth/v1/validator/execution_payload_bids/%d/3", payload.SlotNumber), http.NoBody)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.Equal(t, "heze", recorder.Header().Get("Eth-Consensus-Version"))
+	require.Contains(t, recorder.Body.String(), `"version":"heze"`)
 }
 
 func TestGetValidatorExecutionPayloadBidBuildsUnsignedBidWithoutGossip(t *testing.T) {
@@ -4819,4 +4863,98 @@ func validTestExecutionPayloadEnvelopeBody(t *testing.T, cfg *clparams.BeaconCha
 	body, err := json.Marshal(validTestSignedExecutionPayloadEnvelope(cfg))
 	require.NoError(t, err)
 	return body
+}
+
+func TestPostExecutionPayloadBidPublishesOnTheBidSlotFork(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch = 0, 0, 0, 1
+	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, &cfg)
+	handler := &ApiHandler{beaconChainCfg: &cfg, ethClock: clock, logger: log.Root()}
+	currentDigest, err := clock.CurrentForkDigest()
+	require.NoError(t, err)
+	hezeDigest, err := clock.ComputeForkDigest(1)
+	require.NoError(t, err)
+	require.NotEqual(t, currentDigest, hezeDigest)
+
+	ctrl := gomock.NewController(t)
+	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), hezeDigest, gossip.TopicNameExecutionPayloadBid, gomock.Any()).Return(nil)
+	handler.gossipManager = gossipManager
+	handler.sentinel = &nonNilSentinelClient{}
+
+	bid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(cfg.SlotsPerEpoch, 3, 1000)}
+	body, err := json.Marshal(bid)
+	require.NoError(t, err)
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_bid", bytes.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+
+	handler.postEthV1BeaconExecutionPayloadBidLegacy(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+}
+
+func TestPostExecutionPayloadBidTakesTheForkFromTheHeader(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch = 0, 0, 1, 2
+	handler := &ApiHandler{beaconChainCfg: &cfg}
+	fuluBid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(1, 3, 1000)}
+	gloasBid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(cfg.SlotsPerEpoch, 3, 1000)}
+	hezeBid := &cltypes.SignedExecutionPayloadBid{Message: newTestExecutionPayloadBid(2*cfg.SlotsPerEpoch, 3, 1000)}
+	hezeBid.Message.BlobKzgCommitments.Append(&cltypes.KZGCommitment{})
+
+	for name, tc := range map[string]struct {
+		bid      *cltypes.SignedExecutionPayloadBid
+		ssz      bool
+		legacy   bool
+		header   string
+		wantCode int
+		wantErr  string
+	}{
+		"LegacyFuluSlotSSZ":           {bid: fuluBid, ssz: true, legacy: true, wantCode: http.StatusBadRequest, wantErr: "not available before Gloas"},
+		"LegacyHezeSSZWithoutHeader":  {bid: hezeBid, ssz: true, legacy: true, wantCode: http.StatusOK},
+		"LegacyGloasSSZWithoutHeader": {bid: gloasBid, ssz: true, legacy: true, wantCode: http.StatusOK},
+		"LegacyHezeJSONWithoutHeader": {bid: hezeBid, legacy: true, wantCode: http.StatusOK},
+		"FuluSlotWithGloasHeader":     {bid: fuluBid, header: "gloas", wantCode: http.StatusBadRequest},
+		"LegacyFuluSlotWithoutHeader": {bid: fuluBid, legacy: true, wantCode: http.StatusBadRequest},
+		"HezeSSZWithHezeHeader":       {bid: hezeBid, ssz: true, header: "heze", wantCode: http.StatusOK},
+		"HezeJSONWithHezeHeader":      {bid: hezeBid, header: "heze", wantCode: http.StatusOK},
+		"HezeSSZWithGloasHeader":      {bid: hezeBid, ssz: true, header: "gloas", wantCode: http.StatusBadRequest},
+		"HezeJSONWithGloasHeader":     {bid: hezeBid, header: "gloas", wantCode: http.StatusBadRequest},
+		"GloasJSONWithGloasHeader":    {bid: gloasBid, header: "gloas", wantCode: http.StatusOK},
+		"GloasSSZWithHezeHeader":      {bid: gloasBid, ssz: true, header: "heze", wantCode: http.StatusBadRequest},
+		"FuluHeader":                  {bid: gloasBid, header: "fulu", wantCode: http.StatusBadRequest},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var body []byte
+			var err error
+			contentType := "application/json"
+			if tc.ssz {
+				body, err = tc.bid.EncodeSSZ(nil)
+				contentType = "application/octet-stream"
+			} else {
+				body, err = json.Marshal(tc.bid)
+			}
+			require.NoError(t, err)
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_bids", bytes.NewReader(body))
+			request.Header.Set("Content-Type", contentType)
+			if tc.header != "" {
+				request.Header.Set("Eth-Consensus-Version", tc.header)
+			}
+			recorder := httptest.NewRecorder()
+
+			if tc.legacy {
+				handler.postEthV1BeaconExecutionPayloadBidLegacy(recorder, request)
+			} else {
+				handler.PostEthV1BeaconExecutionPayloadBid(recorder, request)
+			}
+
+			require.Equal(t, tc.wantCode, recorder.Code, recorder.Body.String())
+			if tc.wantErr != "" {
+				require.Contains(t, recorder.Body.String(), tc.wantErr)
+			}
+		})
+	}
 }
