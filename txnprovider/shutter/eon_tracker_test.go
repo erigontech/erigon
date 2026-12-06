@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/execution/abi"
 	"github.com/erigontech/erigon/execution/abi/bind"
 	"github.com/erigontech/erigon/execution/chain/networkname"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/rpc/contracts"
@@ -98,9 +99,7 @@ func TestEonTrackerRecoversBeforeFirstKeyperSetActivation(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, initial.Eon(), eon)
 
-		manager := common.HexToAddress(handle.config.KeyperSetManagerContractAddress)
-		handle.SimulateCallResult(manager, uint256.NewInt(1).PaddedBytes(32))
-		handle.SimulateCallResult(manager, uint256.NewInt(activationBlock).PaddedBytes(32))
+		simulateFirstKeyperSet(t, handle, 1, activationBlock)
 		notify(&remoteproto.StateChange{BlockHeight: activationBlock - 1, Direction: remoteproto.Direction_UNWIND})
 		_, ok = tracker.CurrentEon()
 		require.False(t, ok, "the first keyper set is no longer active")
@@ -129,14 +128,9 @@ func TestEonTrackerRecoversFromNoActiveKeyperSetRevert(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				managerABI, err := abi.JSON(strings.NewReader(shuttercontracts.KeyperSetManagerABI))
-				require.NoError(t, err)
-				noActiveSet, ok := managerABI.Errors["NoActiveKeyperSet"]
-				require.True(t, ok)
 				head := tc.changes[len(tc.changes)-1].BlockHeight
 				tracker, handle, notify := startEonTracker(t, context.Canceled, func(handle *PoolTestHandle) {
-					expectTrackerCall(t, handle, common.HexToAddress(handle.config.KeyperSetManagerContractAddress),
-						managerABI, "getKeyperSetIndexByBlock", head, head).Return(nil, newKeyperSetRevert(noActiveSet.ID[:4]))
+					expectIndexCall(t, handle, head).Return(nil, newKeyperSetRevert(noActiveKeyperSetSelector(t)))
 				})
 				initial, err := testhelpers.MockEonKeyGeneration(0, 1, 2, tc.activationBlock)
 				require.NoError(t, err)
@@ -165,10 +159,6 @@ func TestEonTrackerRecoversFromNoActiveKeyperSetRevert(t *testing.T) {
 }
 
 func TestEonTrackerKeyperSetIndexRevertRemainsFatal(t *testing.T) {
-	managerABI, err := abi.JSON(strings.NewReader(shuttercontracts.KeyperSetManagerABI))
-	require.NoError(t, err)
-	noActiveSet, ok := managerABI.Errors["NoActiveKeyperSet"]
-	require.True(t, ok)
 	stringType, err := abi.NewType("string", "", nil)
 	require.NoError(t, err)
 	errorMessage, err := (abi.Arguments{{Type: stringType}}).Pack("unexpected keyper set error")
@@ -178,15 +168,14 @@ func TestEonTrackerKeyperSetIndexRevertRemainsFatal(t *testing.T) {
 		name string
 		data []byte
 	}{
-		{"trailing data", append(noActiveSet.ID[:4:4], 0)},
+		{"trailing data", append(noActiveKeyperSetSelector(t), 0)},
 		{"Error(string)", append(common.FromHex("0x08c379a0"), errorMessage...)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				revertErr := newKeyperSetRevert(tc.data)
 				tracker, handle, notify := startEonTracker(t, revertErr, func(handle *PoolTestHandle) {
-					expectTrackerCall(t, handle, common.HexToAddress(handle.config.KeyperSetManagerContractAddress),
-						managerABI, "getKeyperSetIndexByBlock", 9, uint64(9)).Return(nil, revertErr)
+					expectIndexCall(t, handle, 9).Return(nil, revertErr)
 				})
 				initial, err := testhelpers.MockEonKeyGeneration(0, 1, 2, 5)
 				require.NoError(t, err)
@@ -201,7 +190,7 @@ func TestEonTrackerKeyperSetIndexRevertRemainsFatal(t *testing.T) {
 	}
 }
 
-func TestEonTrackerReloadsKeyAfterReorgAcrossActivation(t *testing.T) {
+func TestEonTrackerReloadsKeysAfterReorgAcrossActivations(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tracker, handle, notify := startEonTracker(t, context.Canceled, nil)
 		older, err := testhelpers.MockEonKeyGeneration(0, 1, 2, 5)
@@ -223,9 +212,7 @@ func TestEonTrackerReloadsKeyAfterReorgAcrossActivation(t *testing.T) {
 		_, ok = tracker.RecentEon(older.EonIndex)
 		require.True(t, ok)
 
-		manager := common.HexToAddress(handle.config.KeyperSetManagerContractAddress)
-		handle.SimulateCallResult(manager, uint256.NewInt(2).PaddedBytes(32))
-		handle.SimulateCallResult(manager, uint256.NewInt(5).PaddedBytes(32))
+		simulateFirstKeyperSet(t, handle, 2, older.ActivationBlock)
 		handle.SimulateCachedEonRead(t, earlier)
 		notify(&remoteproto.StateChange{BlockHeight: 19, Direction: remoteproto.Direction_UNWIND})
 
@@ -245,6 +232,42 @@ func TestEonTrackerReloadsKeyAfterReorgAcrossActivation(t *testing.T) {
 		eon, ok = tracker.CurrentEon()
 		require.True(t, ok)
 		require.Equal(t, replacement.Eon(), eon)
+
+		future := replacement.Eon()
+		future.Index, future.ActivationBlock = 3, 30
+		added := keyperSetManagerABI(t).Events["KeyperSetAdded"]
+		data, err := added.Inputs.NonIndexed().Pack(future.ActivationBlock, common.Address{}, future.Members, future.Threshold, uint64(future.Index))
+		require.NoError(t, err)
+		broadcastABI, err := abi.JSON(strings.NewReader(shuttercontracts.KeyBroadcastContractABI))
+		require.NoError(t, err)
+		keyResult, err := broadcastABI.Methods["getEonKey"].Outputs.PackValues([]any{future.Key})
+		require.NoError(t, err)
+		handle.SimulateCallResult(common.HexToAddress(handle.config.KeyBroadcastContractAddress), keyResult)
+		require.NoError(t, handle.SimulateLogEvents(t.Context(), []types.Log{{
+			Address:     common.HexToAddress(handle.config.KeyperSetManagerContractAddress),
+			BlockNumber: 8,
+			Topics:      []common.Hash{added.ID},
+			Data:        data,
+		}}))
+		synctest.Wait()
+
+		simulateFirstKeyperSet(t, handle, 4, older.ActivationBlock)
+		handle.SimulateCachedEonRead(t, older)
+		notify(&remoteproto.StateChange{BlockHeight: 9, Direction: remoteproto.Direction_UNWIND})
+		eon, ok = tracker.CurrentEon()
+		require.True(t, ok)
+		require.Equal(t, older.Eon(), eon)
+		preserved, ok = tracker.RecentEon(future.Index)
+		require.True(t, ok)
+		require.Equal(t, future, preserved)
+
+		replacementEarlier, err := testhelpers.MockEonKeyGeneration(1, 1, 2, 10)
+		require.NoError(t, err)
+		handle.SimulateNewEonRead(t, replacementEarlier)
+		notify(&remoteproto.StateChange{BlockHeight: 10})
+		eon, ok = tracker.CurrentEon()
+		require.True(t, ok)
+		require.Equal(t, replacementEarlier.Eon(), eon)
 	})
 }
 
@@ -281,11 +304,39 @@ func newKeyperSetRevert(data []byte) error {
 	return ethapi.NewRevertError(&evmtypes.ExecutionResult{Reverted: true, ReturnData: data})
 }
 
-func expectTrackerCall(t *testing.T, handle *PoolTestHandle, address common.Address, contractABI abi.ABI, method string, block uint64, args ...any) *contracts.MockBackendCallContractCall {
+func keyperSetManagerABI(t *testing.T) abi.ABI {
 	t.Helper()
-	input, err := contractABI.Pack(method, args...)
+	managerABI, err := abi.JSON(strings.NewReader(shuttercontracts.KeyperSetManagerABI))
+	require.NoError(t, err)
+	return managerABI
+}
+
+func noActiveKeyperSetSelector(t *testing.T) []byte {
+	t.Helper()
+	noActiveSet, ok := keyperSetManagerABI(t).Errors["NoActiveKeyperSet"]
+	require.True(t, ok)
+	return noActiveSet.ID[:4:4]
+}
+
+func simulateFirstKeyperSet(t *testing.T, handle *PoolTestHandle, count, activationBlock uint64) {
+	t.Helper()
+	manager := common.HexToAddress(handle.config.KeyperSetManagerContractAddress)
+	managerABI := keyperSetManagerABI(t)
+	countResult, err := managerABI.Methods["getNumKeyperSets"].Outputs.PackValues([]any{count})
+	require.NoError(t, err)
+	activationResult, err := managerABI.Methods["getKeyperSetActivationBlock"].Outputs.PackValues([]any{activationBlock})
+	require.NoError(t, err)
+	handle.SimulateCallResult(manager, countResult)
+	handle.SimulateCallResult(manager, activationResult)
+}
+
+func expectIndexCall(t *testing.T, handle *PoolTestHandle, block uint64) *contracts.MockBackendCallContractCall {
+	t.Helper()
+	manager := common.HexToAddress(handle.config.KeyperSetManagerContractAddress)
+	managerABI := keyperSetManagerABI(t)
+	input, err := managerABI.Pack("getKeyperSetIndexByBlock", block)
 	require.NoError(t, err)
 	return handle.contractBackend.EXPECT().CallContract(gomock.Any(), gomock.Cond(func(msg bind.CallMsg) bool {
-		return msg.To != nil && *msg.To == address && bytes.Equal(msg.Data, input)
+		return msg.To != nil && *msg.To == manager && bytes.Equal(msg.Data, input)
 	}), uint256.NewInt(block))
 }
