@@ -71,6 +71,9 @@ func firstInTx(seen map[logIndexKey]struct{}, k logIndexKey) bool {
 
 // AddLogIndexes adds each address and topic of one tx's logs to the log indexes once.
 func AddLogIndexes(domains *execctx.SharedDomains, txNum uint64, logs []*types.Log, addrs, topics bool) error {
+	if !addrs && !topics {
+		return nil
+	}
 	// A tx's logs repeat the same addresses and topics; each repeat would cost an ETL entry and an index put.
 	var seen map[logIndexKey]struct{}
 	if len(logs) > 1 {
