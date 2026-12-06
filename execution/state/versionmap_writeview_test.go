@@ -2,6 +2,7 @@ package state
 
 import (
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
@@ -14,39 +15,62 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-// TestVersionMapWriteView_ValuesFromMap proves the wrapper sources its account
-// values from the versionMap floor (the validated single source of truth), not
-// from the key-set WriteSet: a stale value in the key-set must be overridden by
-// the versionMap's value, and the yielded VersionedWrite must not be a pointer
-// into the map.
-func TestVersionMapWriteView_ValuesFromMap(t *testing.T) {
+// Balance and nonce come from the finalized key-set, so the view neither waits for
+// the version-map entry lock nor yields a differing cell at txIdx.
+func TestVersionMapWriteView_BalanceNonceSkipEntryLock(t *testing.T) {
 	t.Parallel()
-
 	const txIdx = 4
-	addr := getAddress(1)
+	addr := getAddress(7)
+	v := Version{TxIndex: txIdx}
+	keys := &WriteSet{}
+	keys.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: v}, Val: *uint256.NewInt(250)})
+	keys.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: v}, Val: 9})
+	vm := NewVersionMap(nil)
+	vm.FlushWrites(keys, true)
+	view := NewVersionMapWriteView(keys, vm, txIdx)
 
-	// key-set carries STALE values (what a raw WriteSet copy might hold).
+	e := vm.load(addr)
+	e.mu.Lock()
+	done := make(chan struct{})
+	var bal uint256.Int
+	var nonce uint64
+	go func() {
+		defer close(done)
+		for _, vw := range view.Balances() {
+			bal = vw.Val
+		}
+		for _, vw := range view.Nonces() {
+			nonce = vw.Val
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		e.mu.Unlock()
+		<-done
+		t.Fatal("balance/nonce iteration waited for the entry lock")
+	}
+	e.mu.Unlock()
+	require.Equal(t, *uint256.NewInt(250), bal)
+	require.Equal(t, uint64(9), nonce)
+}
+
+func TestVersionMapWriteView_KeySetWinsOverCell(t *testing.T) {
+	t.Parallel()
+	const txIdx = 4
+	addr := getAddress(8)
 	keys := &WriteSet{}
 	keys.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath}, Val: *uint256.NewInt(1)})
 	keys.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 1})
-
-	// versionMap holds the VALIDATED values at txIdx.
 	vm := NewVersionMap(nil)
 	writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: txIdx}, *uint256.NewInt(250), true)
 	writeFor(vm, addr, NoncePath, accounts.NilKey, Version{TxIndex: txIdx}, uint64(9), true)
-
 	view := NewVersionMapWriteView(keys, vm, txIdx)
-
-	gotBal := false
-	for a, vw := range view.Balances() {
-		require.Equal(t, addr, a)
-		require.Equal(t, *uint256.NewInt(250), vw.Val, "balance must come from the versionMap, not the stale key-set")
-		gotBal = true
+	for _, vw := range view.Balances() {
+		require.Equal(t, *uint256.NewInt(1), vw.Val)
 	}
-	require.True(t, gotBal, "balance key should be iterated")
-
 	for _, vw := range view.Nonces() {
-		require.Equal(t, uint64(9), vw.Val, "nonce from the versionMap")
+		require.Equal(t, uint64(1), vw.Val)
 	}
 }
 
@@ -225,15 +249,15 @@ func TestWithoutVanished_CreatedAndDestroyedInTx(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xC4EA7ED"))
 	run := func(t *testing.T, reader StateReader, vm *VersionMap) *WriteSet {
 		t.Helper()
-		ibs := NewWithVersionMap(reader, vm)
-		t.Cleanup(ibs.Close)
-		ibs.SetTxContext(1, 1)
-		require.NoError(t, ibs.CreateAccount(addr, true))
-		require.NoError(t, ibs.SetNonce(addr, 1, tracing.NonceChangeNewContract))
-		require.NoError(t, ibs.SetCode(addr, []byte{0x33, 0xff}, tracing.CodeChangeContractCreation))
-		_, err := ibs.Selfdestruct(addr, false)
+		ts := NewWithVersionMap(reader, vm)
+		t.Cleanup(ts.Close)
+		ts.WithTxContext(1, 1)
+		require.NoError(t, ts.CreateAccount(addr, true))
+		require.NoError(t, ts.SetNonce(addr, 1, tracing.NonceChangeNewContract))
+		require.NoError(t, ts.SetCode(addr, []byte{0x33, 0xff}, tracing.CodeChangeContractCreation))
+		_, err := ts.Selfdestruct(addr, false)
 		require.NoError(t, err)
-		ws := finalizedWrites(t, ibs, &chain.Rules{IsSpuriousDragon: true, IsCancun: true})
+		ws := finalizedWrites(t, ts, &chain.Rules{IsSpuriousDragon: true, IsCancun: true})
 		vm.FlushWrites(ws, true)
 		out, err := WithoutVanished(ws, vm, 1, false, reader)
 		require.NoError(t, err)
@@ -271,11 +295,11 @@ func TestWithoutVanished_CreatedEmptyTouch(t *testing.T) {
 	run := func(t *testing.T, reader StateReader) *WriteSet {
 		t.Helper()
 		vm := NewVersionMap(nil)
-		ibs := NewWithVersionMap(reader, vm)
-		t.Cleanup(ibs.Close)
-		ibs.SetTxContext(1, 1)
-		require.NoError(t, ibs.TouchAccount(addr))
-		ws := finalizedWrites(t, ibs, &chain.Rules{IsSpuriousDragon: true})
+		ts := NewWithVersionMap(reader, vm)
+		t.Cleanup(ts.Close)
+		ts.WithTxContext(1, 1)
+		require.NoError(t, ts.TouchAccount(addr))
+		ws := finalizedWrites(t, ts, &chain.Rules{IsSpuriousDragon: true})
 		vm.FlushWrites(ws, true)
 		out, err := WithoutVanished(ws, vm, 1, false, reader)
 		require.NoError(t, err)

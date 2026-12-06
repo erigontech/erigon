@@ -2492,7 +2492,7 @@ Options for configuring the [transaction pool](https://docs.erigon.tech/fundamen
 - `--txpool.blobpricebump value`: Sets the price bump percentage for replacing a type-3 blob transaction.
   - Default: `100`
 
-- `--txpool.accountslots value`: Sets the number of executable transaction slots per account.
+- `--txpool.accountslots value` sets the minimum number of executable slots guaranteed per account and the maximum number of pooled frame transactions per validation proxy (at least one).
   - Default: `16`
 
 - `--txpool.blobslots value`: Sets the maximum number of blobs per account.
@@ -4996,7 +4996,11 @@ On each of the other hosts, point the same flag at Erigon rather than at themsel
 
 ## Delegated (EIP-7702) senders
 
-An account with code — in practice one with an active EIP-7702 delegation — may have only one transaction in the pool, and it must use the account's current nonce. A further transaction, or one with a nonce gap, is rejected with `in-flight transaction limit reached for delegated account` or `gapped-nonce transaction from delegated account`. Replacing the pooled transaction at the same nonce is still allowed, subject to the usual price bump (`--txpool.pricebump`, and `--txpool.blobpricebump` for blob transactions). When an account becomes delegated, its pooled transactions are cut back to at most one on the next block. No flag changes the one-transaction limit.
+An account with an active EIP-7702 delegation may have only one ordinary transaction in the pool, and it must use the account's current nonce. A further transaction, or one with a nonce gap, is rejected with `in-flight transaction limit reached for delegated account` or `gapped-nonce transaction from delegated account`. Replacing the pooled transaction at the same nonce is still allowed, subject to the usual price bump (`--txpool.pricebump`, and `--txpool.blobpricebump` for blob transactions). When an account becomes delegated, its pooled ordinary transactions are cut back to at most one on the next block. No flag changes the one-transaction limit.
+
+An EIP-7702 delegation stores a marker pointing to code at another address. From Bogotá, a sender with contract bytecode installed at its own address can submit frame transactions. The pool rejects ordinary ECDSA transactions from that sender and removes any it already holds when it sees the code change.
+
+Frame validation can depend on a proxy whose code contains `DELEGATECALL` or `CALLCODE`. Erigon limits how many pooled frame transactions can depend on the same proxy across all senders. The limit is `--txpool.accountslots` (default 16), with a minimum of one. This is a pool admission rule.
 
 ## Flags explanation
 
@@ -5052,7 +5056,7 @@ Flags:
       --tls.cert string                    certificate for client side TLS handshake
       --tls.key string                     key file for client side TLS handshake
       --trace string                       Write execution trace to the given file
-      --txpool.accountslots uint           Minimum number of executable transaction slots guaranteed per account (default 16)
+      --txpool.accountslots uint           Minimum executable slots guaranteed per account. Also caps frame transactions per validation proxy (at least one) (default 16)
       --txpool.api.addr string             txpool service <host>:<port> (default "localhost:9094")
       --txpool.blobpricebump uint          Price bump percentage to replace an existing blob (type-3) transaction (default 100)
       --txpool.blobslots uint              Max allowed total number of blobs (within type-3 txs) per account (default 48)
@@ -5630,6 +5634,16 @@ An object mapping each requested address to an array of 32-byte values, in the s
 - A single call may request at most 1024 slots in total, counting all addresses together. Larger requests are rejected.
 - An empty `requests` object returns error code `-32602` with the message `empty request`.
 - When `blockNumber` is a block hash, the block must be canonical.
+
+### eth_getBlockAccessList
+
+`eth_getBlockAccessList` returns the accounts a block accessed and their state changes. From Bogotá, an entry in an account's `codeChanges` can refer to bytecode already present elsewhere. Check both fields to interpret the change.
+
+| Change | `code` | `codeHash` |
+| --- | --- | --- |
+| Install inline bytecode | The new bytecode | Omitted |
+| Adopt existing bytecode | `"0x"` | Hash of the adopted bytecode |
+| Clear code | `"0x"` | Omitted |
 
 ### eth_getWitness and eth_getTxWitness
 
@@ -6784,7 +6798,7 @@ Besides the parameters described for each method, Erigon accepts optional traili
 | `trace_get` | 3. trace settings |
 | `trace_filter` | 2. trace settings |
 
-The trace settings object accepts the following members. Member names are matched case-insensitively, and unknown members are ignored.
+The trace settings object accepts the following members. Member names are matched case-insensitively. In `trace_call` and `trace_callMany`, a member the trace settings do not define, two spellings of the same member that differ only in case, or an unknown `blockOverrides` member returns `-32602`; a member repeated with the same spelling is decoded again over the earlier value, so a repeated object is merged with it. The other methods ignore unknown members.
 
 | Member | Type | Accepted by | Description |
 | --- | --- | --- | --- |
@@ -6842,7 +6856,7 @@ A failure inside the EVM, such as a revert or an out-of-gas halt, is reported in
 
 | Code | Cause |
 | --- | --- |
-| `-32602` | Invalid parameters: a malformed value, a missing required parameter or too many parameters; an unknown trace type; the `pending` block tag; `data` and `input` both set and different; a `chainId` that does not match the chain; `maxPriorityFeePerGas` above `maxFeePerGas`; an empty `blobVersionedHashes` list, or `maxFeePerBlobGas` without `blobVersionedHashes`, in `trace_call` and `trace_callMany`; an integer element in a `trace_get` path; a malformed raw transaction; the `trace_filter` errors listed under [trace_filter](https://docs.erigon.tech/interacting-with-erigon/trace#trace_filter). |
+| `-32602` | Invalid parameters: a malformed value, a missing required parameter or too many parameters; an unknown trace type; the `pending` block tag; `data` and `input` both set and different; a `chainId` that does not match the chain; `maxPriorityFeePerGas` above `maxFeePerGas`; an empty `blobVersionedHashes` list, or `maxFeePerBlobGas` without `blobVersionedHashes`, in `trace_call` and `trace_callMany`; an integer element in a `trace_get` path; a malformed raw transaction; an unsupported or unknown `blockOverrides` member; the `trace_filter` errors listed under [trace_filter](https://docs.erigon.tech/interacting-with-erigon/trace#trace_filter). |
 | `-32001` | The selected block is unknown: a block number above the head, a hash the node does not know, or a `safe` or `finalized` tag that cannot be resolved. Also a known hash that is not canonical, in `trace_replayBlockTransactions` and with `requireCanonical: true` in `trace_call` and `trace_callMany`. |
 | `4444` | History outside the retention window, with the message `Pruned history unavailable: old data not available due to pruning: … available from block N`. Also, in `trace_call` and `trace_callMany`, a known hash that is not canonical, without `requireCanonical`: the node keeps state only for canonical blocks. |
 | `-38012` | `trace_call`, `trace_callMany`: the fee cap or gas price is below the block base fee. |
@@ -6850,7 +6864,7 @@ A failure inside the EVM, such as a revert or an out-of-gas halt, is reported in
 | `-38014` | `trace_call`, `trace_callMany`: the sender cannot pay for the gas and the value. |
 | `-38025` | `trace_call`, `trace_callMany`: the init code is larger than the limit. |
 | `-38026` | `trace_rawTransaction`: the gas limit, or the size of the authorization list, exceeds `--rpc.gascap`. |
-| `-32000` | Any other error, with a descriptive message. This includes: the validation errors of `trace_rawTransaction` (`nonce too low`, `nonce too high`, `insufficient funds …`, fee errors, a transaction signed for another chain); validation errors of a call object without a dedicated code (for example `gasPrice` together with `maxFeePerGas`, an empty `authorizationList`, a feature not active at the selected block); a malformed `trace_callMany` item; an unsupported `blockOverrides` member; the `tracer` member; a timeout. |
+| `-32000` | Any other error, with a descriptive message. This includes: the validation errors of `trace_rawTransaction` (`nonce too low`, `nonce too high`, `insufficient funds …`, fee errors, a transaction signed for another chain); validation errors of a call object without a dedicated code (for example `gasPrice` together with `maxFeePerGas`, an empty `authorizationList`, a feature not active at the selected block); a malformed `trace_callMany` item; the `tracer` member; a timeout. |
 
 ## Configuration flags
 
@@ -7126,7 +7140,7 @@ Performs multiple call traces on top of the same block. i.e. transaction `n` wil
 
 All calls share the block environment of the selected block, so `NUMBER` and `TIMESTAMP` do not advance between them. Each call follows the rules of [trace_call](https://docs.erigon.tech/interacting-with-erigon/trace#trace_call). The state overrides of the trace settings are applied once, before the first call. An empty array returns `[]`.
 
-If a call fails validation, the whole request returns one error and no results. The message gives the zero-based index of the failing call (`first run for txIndex N error: …` or `call N: …`); errors found while decoding or converting a call object do not include it.
+If a call fails validation, the whole request returns one error and no results. The error gives the zero-based index of the failing call in `error.data.index`, for example `"data": {"index": 1}`; errors found while decoding a call object do not include it.
 
 #### Parameters
 
