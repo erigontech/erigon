@@ -19,9 +19,10 @@ type commitOutcome struct {
 }
 
 // commitQueue runs the in-order work of a batch. Whoever holds owned runs the commits, so state
-// marked "commit queue owner only" needs no lock. A worker that adds a finished tx to an unowned
-// queue takes it and commits on its own goroutine. A block end or an error hands ownership to the
-// exec loop through outcomes; the loop finishes the block, drains the queue and releases it.
+// marked "commit queue owner only" needs no lock. A worker that adds a finished tx to a queue
+// that is not owned takes it and commits on its own goroutine. A block end or an error hands
+// ownership to the exec loop through outcomes; the loop finishes the block, drains the queue
+// and releases it.
 // The exec loop also takes ownership to start a block; if a worker holds it, the loop sets
 // wanted and the worker hands ownership over once the queue is empty.
 type commitQueue struct {
@@ -54,13 +55,13 @@ func (pe *parallelExecutor) commit(result *exec.TxResult) {
 	}
 }
 
-// own makes the exec loop the owner of an unowned queue. Otherwise it asks the owner to hand
-// the queue over through outcomes and returns false.
+// own makes the exec loop the owner of a queue that is not owned. Otherwise it returns false and,
+// unless an outcome already waits for the exec loop, asks the owner to hand the queue over.
 func (q *commitQueue) own() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.owned {
-		q.wanted = true
+		q.wanted = len(q.outcomes) == 0
 		return false
 	}
 	q.owned = true
@@ -85,7 +86,6 @@ func (pe *parallelExecutor) drainCommits() {
 	for {
 		q.mu.Lock()
 		if q.head == len(q.items) {
-			q.items, q.head = q.items[:0], 0
 			wanted := q.wanted
 			q.owned, q.wanted = wanted, false
 			q.mu.Unlock()
@@ -97,6 +97,11 @@ func (pe *parallelExecutor) drainCommits() {
 		r := q.items[q.head]
 		q.items[q.head] = nil
 		q.head++
+		if q.head > len(q.items)/2 { // the queue may never empty, so reuse the taken prefix
+			n := copy(q.items, q.items[q.head:])
+			clear(q.items[n:])
+			q.items, q.head = q.items[:n], 0
+		}
 		q.mu.Unlock()
 		if o := pe.commitOne(r); o != (commitOutcome{}) {
 			q.handOver(o)
@@ -110,9 +115,6 @@ func (pe *parallelExecutor) commitOne(r *exec.TxResult) (o commitOutcome) {
 		return commitOutcome{done: true}
 	}
 	q := pe.commits
-	if q.tx, o.err = pe.refreshApplyTx(q.ctx, q.tx); o.err != nil {
-		return o
-	}
 	if logNpPhases {
 		defer func(start time.Time) { q.process += time.Since(start) }(time.Now())
 	}

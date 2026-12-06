@@ -176,7 +176,7 @@ func sumExecMetric(cv *metrics.CounterVec, labels ...string) float64 {
 
 func TestPoolRepeatMetricsCountInPoolReruns(t *testing.T) {
 	const workers = 16
-	var runs, reruns, laterFirstRuns atomic.Int64
+	var runs, reruns, laterCalls atomic.Int64
 	laterRan := make(chan struct{})
 	poolOnRun = func(txIndex, run int) {
 		runs.Add(1)
@@ -186,15 +186,18 @@ func TestPoolRepeatMetricsCountInPoolReruns(t *testing.T) {
 		if run != 1 {
 			return
 		}
-		// tx 0 holds its first run until more later first runs have started than the other
-		// workers can hold, so at least one of them finished without tx 0's write and must re-run.
+		// Task 0 is the block init and task 1 the first counter call. Task 1 holds its first run
+		// until one of the workers+1 pool workers has started three later calls: the second
+		// read a lower write, so its own write cannot validate before task 1 commits, and the
+		// third reads such an in-flight write and aborts.
 		switch {
-		case txIndex == 0:
+		case txIndex == 1:
 			select {
 			case <-laterRan:
-			case <-time.After(5 * time.Second):
+			case <-time.After(time.Minute):
+				t.Error("too few later calls started")
 			}
-		case txIndex > 0 && laterFirstRuns.Add(1) == workers:
+		case txIndex > 1 && txIndex <= poolTestTxs && laterCalls.Add(1) == 2*(workers+1)+1:
 			close(laterRan)
 		}
 	}

@@ -1053,11 +1053,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 			blockResult = o.block
 		}
 		if request != nil {
-			q := pe.commits
-			if q.tx, err = pe.refreshApplyTx(q.ctx, q.tx); err != nil {
-				return err
-			}
-			if err := pe.processRequest(request, q.tx); err != nil {
+			if err := pe.processRequest(request, pe.commits.tx); err != nil {
 				return err
 			}
 			request = nil
