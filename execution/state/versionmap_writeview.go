@@ -1,6 +1,7 @@
 package state
 
 import (
+	"github.com/erigontech/erigon/common/dbg"
 	"iter"
 
 	"github.com/holiman/uint256"
@@ -15,6 +16,8 @@ import (
 // key-set's value for every write the flush materializes, and a net-zero write on
 // a BAL block has no cell. Yielded VersionedWrite values are reused per element, never pointers
 // into the map, so a consumer cannot mutate the map through the view.
+var stubWVKeyVal = dbg.EnvBool("STUB_WV_KEYVAL", false)
+
 type versionMapWriteView struct {
 	keys  *WriteSet
 	vm    *VersionMap
@@ -37,7 +40,8 @@ func (v *versionMapWriteView) Balances() iter.Seq2[accounts.Address, *VersionedW
 		var vw VersionedWrite[uint256.Int]
 		for addr, kw := range v.keys.balance {
 			vw = VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, valStatus: kw.valStatus}, Val: kw.Val}
-			if val, res, ok := v.vm.ReadBalance(addr, v.txIdx+1); ok && res.Status() != MVReadResultNone {
+			if stubWVKeyVal {
+			} else if val, res, ok := v.vm.ReadBalance(addr, v.txIdx+1); ok && res.Status() != MVReadResultNone {
 				vw.Val, vw.valStatus = val, res.ValStatus()
 			}
 			if !yield(addr, &vw) {
@@ -51,7 +55,10 @@ func (v *versionMapWriteView) Nonces() iter.Seq2[accounts.Address, *VersionedWri
 	return func(yield func(accounts.Address, *VersionedWrite[uint64]) bool) {
 		var vw VersionedWrite[uint64]
 		for addr, kw := range v.keys.nonce {
-			val, ok := versionedUpdateNonce(v.vm, addr, v.txIdx+1)
+			val, ok := kw.Val, true
+			if !stubWVKeyVal {
+				val, ok = versionedUpdateNonce(v.vm, addr, v.txIdx+1)
+			}
 			if !ok {
 				val = kw.Val
 			}
