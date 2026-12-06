@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/db/version"
 )
 
 // generateStandaloneIIFile writes files with a hardcoded step size of 10.
@@ -753,4 +754,37 @@ func TestVisibleFilesAligned_IndexPrunedAboveTheCapDoesNotCut(t *testing.T) {
 	for _, d := range kv.StateDomains {
 		require.EqualValues(t, 2*alignStepSize, at.d[d].files.EndTxNum(), "domain %s", d)
 	}
+}
+
+// rcache carries an AccessorHashMap values list (.kv + .kvi), unlike the btree domains.
+func generateRCacheFiles(t *testing.T, dirs datadir.Dirs, ranges []testFileRange) {
+	t.Helper()
+	ver := version.V1_0_standart
+	schema := NewE3SnapSchemaBuilder(statecfg.AccessorHashMap, alignStepSize).
+		Data(dirs.SnapDomain, "rcache", DataExtensionKv, ver).
+		Accessor(dirs.SnapDomain, ver).
+		Build()
+	populateFiles2(t, dirs, schema, alignStepSize, ranges)
+}
+
+// A deep unwind caps the view mid-step, and nothing gives rcache a file at the cap.
+// Holding state to rcache's coverage hides the state the unwind just rebuilt.
+func TestVisibleFilesAligned_RCacheWithoutAFileAtTheCapDoesNotCut(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	generateStateFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}})
+	generateCommitmentFile(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}})
+	generateStandaloneIIFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}})
+	generateRCacheFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 3}})
+	agg.EnableDomain(kv.RCacheDomain)
+	require.NoError(t, agg.OpenFolder(db))
+
+	at := agg.BeginFilesRo()
+	defer at.Close()
+	for _, d := range kv.StateDomains {
+		require.EqualValues(t, 2*alignStepSize, at.d[d].files.EndTxNum(), "domain %s", d)
+	}
+	// rcache lags the others and never leads them
+	require.EqualValues(t, alignStepSize, at.d[kv.RCacheDomain].files.EndTxNum())
 }

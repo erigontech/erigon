@@ -624,6 +624,18 @@ func (a *Aggregator) DisableAllDependencies() {
 	a.recalcVisibleFiles(nil)
 }
 
+// mayLagAlignedEnd reports a domain that never clamps the shared visible-file ceiling.
+// rcache is a cache, and nothing rebuilds its coverage at an unwind target: the target is
+// mid-step and only the domains the unwind walks get a file there, so holding the others to
+// rcache's coverage would hide the state the unwind just rebuilt. It stays capped by the
+// ceiling, so it may lag the others and never lead them.
+func mayLagAlignedEnd(d kv.Domain) bool { return d == kv.RCacheDomain }
+
+// clampsAlignedEnd reports whether this domain's coverage bounds every other list's.
+func (a *Aggregator) clampsAlignedEnd(id int, d *Domain) bool {
+	return d != nil && d.Enabled && !a.unalignedDomain[id] && !mayLagAlignedEnd(kv.Domain(id))
+}
+
 // Unalign leaves a domain out of the shared visible-file ceiling while tooling regenerates
 // it: it stops clamping the others and stays clamped by them, so it can lag them and never
 // lead. Not persisted - an interrupted rebuild reopens aligned.
@@ -2462,7 +2474,7 @@ func (a *Aggregator) dirtyFilesEndTxNumMinimax() uint64 {
 
 	ceiling := uint64(math.MaxUint64)
 	for id, d := range a.d {
-		if d == nil || !d.Enabled || a.unalignedDomain[id] {
+		if !a.clampsAlignedEnd(id, d) {
 			continue
 		}
 		ceiling = _min(ceiling, d.dirtyFilesEndTxNumMinimax())
@@ -2547,7 +2559,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 				continue
 			}
 			next.d[id], next.dh[id], next.dhii[id] = d.calcVisibleFiles(toTxNum)
-			if !d.Enabled || a.unalignedDomain[id] {
+			if !a.clampsAlignedEnd(id, d) {
 				continue
 			}
 			lower(d.dirtyFiles, next.d[id].files)
