@@ -70,11 +70,6 @@ func (s *forwardSyncTipSentinel) SendRequest(_ context.Context, request *sentine
 	return &sentinelproto.ResponseData{Data: s.envelopeResponse, Peer: &sentinelproto.Peer{Pid: "envelope-peer"}}, nil
 }
 
-// SendPeerRequest answers a directed blocks_by_range request with no blocks, as a peer at the tip does.
-func (*forwardSyncTipSentinel) SendPeerRequest(_ context.Context, request *sentinelproto.RequestDataWithPeer, _ ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
-	return &sentinelproto.ResponseData{Peer: &sentinelproto.Peer{Pid: request.Pid}}, nil
-}
-
 func (*forwardSyncTipSentinel) PeersInfo(context.Context, *sentinelproto.PeersInfoRequest, ...grpc.CallOption) (*sentinelproto.PeersInfoResponse, error) {
 	return &sentinelproto.PeersInfoResponse{}, nil
 }

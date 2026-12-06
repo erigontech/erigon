@@ -189,7 +189,7 @@ func checkCaplinBlockWord(result *caplinBlockSegmentResult, decoder *zstd.Decode
 		return fmt.Errorf("beacon snapshot segment %s slot %d: reset block decoder: %w", fileName, slot, err)
 	}
 	expectedVersion := beaconCfg.GetCurrentStateVersion(slot / beaconCfg.SlotsPerEpoch)
-	header, decodedBodyRoot, err := snapshot_format.ReadBlockHeaderFromSnapshotForIntegrity(decoder, beaconCfg, slot, expectedVersion)
+	header, decodedBodyRoot, err := snapshot_format.ReadBlockHeaderFromSnapshotForIntegrity(decoder, word, beaconCfg, slot, expectedVersion)
 	if err != nil {
 		return fmt.Errorf("beacon snapshot segment %s slot %d: read block header: %w", fileName, slot, err)
 	}
