@@ -151,19 +151,3 @@ func TestApplyTxIndexesRetriesFailedLogTopic(t *testing.T) {
 	require.NoError(t, rs.ApplyTxIndexes(tx, 100, nil, 0, logs, nil, nil))
 	require.Equal(t, 1, indexes.adds[indexAddition{table: kv.LogTopicIdx, key: string(sig[:]), txNum: 100}])
 }
-
-func TestApplyTxIndexesDropsOversizedLogKeys(t *testing.T) {
-	tx, _, rs, indexes := newIndexCountingStateV3(t)
-
-	logs := make([]*types.Log, 300)
-	for i := range logs {
-		logs[i] = &types.Log{Address: common.Address{18: byte(i >> 8), 19: byte(i)}, Topics: []common.Hash{{31: 1}}}
-	}
-	require.NoError(t, rs.ApplyTxIndexes(tx, 100, nil, 0, logs, nil, nil))
-	require.Nil(t, rs.logKeys)
-
-	lastAddr := logs[len(logs)-1].Address
-	indexes.failKey = lastAddr[:]
-	require.Error(t, rs.ApplyTxIndexes(tx, 101, nil, 0, logs, nil, nil))
-	require.Nil(t, rs.logKeys)
-}

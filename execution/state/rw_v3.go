@@ -52,7 +52,6 @@ type StateV3 struct {
 	// touches them.
 	receiptsWriter rawtemporaldb.ReceiptWriter
 	traceAddr      common.Address
-	logKeys        map[logIndexKey]struct{}
 }
 
 // logIndexKey is a log address (topic false) or a log topic.
@@ -416,17 +415,7 @@ func (rs *StateV3) applyLogsAndTraces4(tx kv.TemporalTx, txNum uint64, receipt *
 	// A tx's logs repeat the same addresses and topics; each repeat would cost an ETL entry and an index put.
 	var seen map[logIndexKey]struct{}
 	if len(logs) > 1 {
-		if rs.logKeys == nil {
-			rs.logKeys = map[logIndexKey]struct{}{}
-		}
-		seen = rs.logKeys
-		defer func() {
-			if len(seen) > 256 {
-				rs.logKeys = nil // clear costs the map's capacity, which a large tx leaves behind
-			} else {
-				clear(seen)
-			}
-		}()
+		seen = map[logIndexKey]struct{}{}
 	}
 	for _, lg := range logs {
 		if seen == nil || firstInTx(seen, logIndexKey{key: lg.Address.Hash()}) {
