@@ -485,7 +485,7 @@ func TestPoolSettleReusesVerdictWhenTargetCommittedBeforeScan(t *testing.T) {
 
 	require.False(t, pt.settle(pe.pool, &exec.TxResult{}, 0, 0))
 
-	require.Len(t, pe.results, 1, "the scan already saw the target final, so a recheck would repeat it")
+	require.Len(t, pe.commits.items, 1, "the scan already saw the target final, so a recheck would repeat it")
 	require.True(t, pt.parked)
 	require.Empty(t, be.wakeAt)
 }
@@ -508,10 +508,10 @@ func TestPoolAfterRunReusesVerdictOnlyWhenTargetCommitted(t *testing.T) {
 		require.False(t, pt.afterRun(pe.pool, res, false), "the worker must not take another step")
 
 		if frontier == 0 {
-			require.Len(t, pe.results, 1, "a read target committed before the scan must not be rechecked")
+			require.Len(t, pe.commits.items, 1, "a read target committed before the scan must not be rechecked")
 			require.Empty(t, be.wakeAt)
 		} else {
-			require.Empty(t, pe.results)
+			require.Empty(t, pe.commits.items)
 			require.Equal(t, psRecheck, pt.next)
 			require.Equal(t, []*poolTask{pt}, be.wakeAt[0], "an uncommitted read target must be rechecked after its commit")
 		}
