@@ -1,7 +1,9 @@
 package state
 
 import (
+	"fmt"
 	"iter"
+	"os"
 
 	"github.com/holiman/uint256"
 
@@ -40,6 +42,9 @@ func (v *versionMapWriteView) Balances() iter.Seq2[accounts.Address, *VersionedW
 			if val, res, ok := v.vm.ReadBalance(addr, v.txIdx+1); ok && res.Status() != MVReadResultNone {
 				vw.Val, vw.valStatus = val, res.ValStatus()
 			}
+			if vw.Val != kw.Val || vw.valStatus != kw.valStatus {
+				fmt.Fprintf(os.Stderr, "WVK_MISMATCH balance tx=%d addr=%x vm=%s/%d keys=%s/%d\n", v.txIdx, addr, vw.Val.String(), vw.valStatus, kw.Val.String(), kw.valStatus)
+			}
 			if !yield(addr, &vw) {
 				return
 			}
@@ -54,6 +59,9 @@ func (v *versionMapWriteView) Nonces() iter.Seq2[accounts.Address, *VersionedWri
 			val, ok := versionedUpdateNonce(v.vm, addr, v.txIdx+1)
 			if !ok {
 				val = kw.Val
+			}
+			if val != kw.Val {
+				fmt.Fprintf(os.Stderr, "WVK_MISMATCH nonce tx=%d addr=%x vm=%d keys=%d\n", v.txIdx, addr, val, kw.Val)
 			}
 			vw = VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: val}
 			if !yield(addr, &vw) {
