@@ -157,11 +157,18 @@ func (logs Logs) Bloom() Bloom {
 
 func (b *Bloom) addLogs(logs Logs) {
 	var buf [6]byte
+	// Adding a value twice sets no new bit, so a field equal to the previous log's same field is skipped.
+	var prev *Log
 	for _, log := range logs {
-		b.add(log.Address[:], &buf)
-		for i := range log.Topics {
-			b.add(log.Topics[i][:], &buf)
+		if prev == nil || log.Address != prev.Address {
+			b.add(log.Address[:], &buf)
 		}
+		for i := range log.Topics {
+			if prev == nil || i >= len(prev.Topics) || log.Topics[i] != prev.Topics[i] {
+				b.add(log.Topics[i][:], &buf)
+			}
+		}
+		prev = log
 	}
 }
 
