@@ -14,40 +14,39 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-// TestVersionMapWriteView_ValuesFromMap proves the wrapper sources its account
-// values from the versionMap floor (the validated single source of truth), not
-// from the key-set WriteSet: a stale value in the key-set must be overridden by
-// the versionMap's value, and the yielded VersionedWrite must not be a pointer
-// into the map.
-func TestVersionMapWriteView_ValuesFromMap(t *testing.T) {
+// TestVersionMapWriteView_BalanceNonceFromKeySet: balance and nonce come from the
+// finalized key-set (the cell at txIdx was flushed from it), and the yielded
+// VersionedWrite is a copy, so a consumer cannot change the key-set through it.
+func TestVersionMapWriteView_BalanceNonceFromKeySet(t *testing.T) {
 	t.Parallel()
 
 	const txIdx = 4
 	addr := getAddress(1)
 
-	// key-set carries STALE values (what a raw WriteSet copy might hold).
 	keys := &WriteSet{}
-	keys.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath}, Val: *uint256.NewInt(1)})
-	keys.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 1})
+	keys.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath}, Val: *uint256.NewInt(250)})
+	keys.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 9})
 
-	// versionMap holds the VALIDATED values at txIdx.
 	vm := NewVersionMap(nil)
-	writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: txIdx}, *uint256.NewInt(250), true)
-	writeFor(vm, addr, NoncePath, accounts.NilKey, Version{TxIndex: txIdx}, uint64(9), true)
-
 	view := NewVersionMapWriteView(keys, vm, txIdx)
 
 	gotBal := false
 	for a, vw := range view.Balances() {
 		require.Equal(t, addr, a)
-		require.Equal(t, *uint256.NewInt(250), vw.Val, "balance must come from the versionMap, not the stale key-set")
+		require.Equal(t, *uint256.NewInt(250), vw.Val)
+		vw.Val = *uint256.NewInt(1)
 		gotBal = true
 	}
 	require.True(t, gotBal, "balance key should be iterated")
+	kw, _ := keys.GetBalance(addr)
+	require.Equal(t, *uint256.NewInt(250), kw.Val, "the view must not hand out pointers into the key-set")
 
+	gotNonce := false
 	for _, vw := range view.Nonces() {
-		require.Equal(t, uint64(9), vw.Val, "nonce from the versionMap")
+		require.Equal(t, uint64(9), vw.Val)
+		gotNonce = true
 	}
+	require.True(t, gotNonce, "nonce key should be iterated")
 }
 
 // TestVersionMapWriteView_FallsBackToKeySetOnMapMiss proves the wrapper is

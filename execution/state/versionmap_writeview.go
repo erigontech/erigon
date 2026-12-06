@@ -11,9 +11,9 @@ import (
 // versionMapWriteView is a read-only WriteSetView over a tx's versionMap slice.
 // The key-set (which cells the tx wrote) comes from keys; the values are read
 // from the versionMap floor at the tx's txIndex rather than from a copied
-// WriteSet. Storage values come from keys: a storage cell at txIndex holds the
-// key-set's value for every write the flush materializes, and a net-zero write on
-// a BAL block has no cell. Yielded VersionedWrite values are reused per element, never pointers
+// WriteSet. Balance, nonce and storage values come from keys: the cell at txIndex
+// was flushed from the same finalized key-set, and reading it back would take the
+// cell's lock on every publish. A net-zero storage write on a BAL block has no cell. Yielded VersionedWrite values are reused per element, never pointers
 // into the map, so a consumer cannot mutate the map through the view.
 type versionMapWriteView struct {
 	keys  *WriteSet
@@ -37,9 +37,6 @@ func (v *versionMapWriteView) Balances() iter.Seq2[accounts.Address, *VersionedW
 		var vw VersionedWrite[uint256.Int]
 		for addr, kw := range v.keys.balance {
 			vw = VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, valStatus: kw.valStatus}, Val: kw.Val}
-			if val, res, ok := v.vm.ReadBalance(addr, v.txIdx+1); ok && res.Status() != MVReadResultNone {
-				vw.Val, vw.valStatus = val, res.ValStatus()
-			}
 			if !yield(addr, &vw) {
 				return
 			}
@@ -51,11 +48,7 @@ func (v *versionMapWriteView) Nonces() iter.Seq2[accounts.Address, *VersionedWri
 	return func(yield func(accounts.Address, *VersionedWrite[uint64]) bool) {
 		var vw VersionedWrite[uint64]
 		for addr, kw := range v.keys.nonce {
-			val, ok := versionedUpdateNonce(v.vm, addr, v.txIdx+1)
-			if !ok {
-				val = kw.Val
-			}
-			vw = VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: val}
+			vw = VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: kw.Val}
 			if !yield(addr, &vw) {
 				return
 			}
