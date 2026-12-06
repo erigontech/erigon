@@ -889,9 +889,10 @@ const maxStateNodeSize = 3 + 16*(1+length.Hash) + 1
 // it holds, embedded ones included: an account trie's leaf holds an
 // AccountNode, and a child referred to by hash is a HashNode. It refuses a
 // node no state trie holds there: one longer than maxStateNodeSize, a leaf
-// not ending at its key's 64 nibbles, a node below them, a branch holding a
-// value or fewer than two children, a storage value not of 1 to 32 bytes
-// without a leading zero, or an account trie's leaf holding no account.
+// not ending at its key's 64 nibbles, a node below them, an extension ending
+// at neither a branch nor a hash, a branch holding a value or fewer than two
+// children, a storage value not of 1 to 32 bytes without a leading zero, or
+// an account trie's leaf holding no account.
 func DecodeStateNode(enc []byte, depth int, storage bool) (Node, int, error) {
 	if len(enc) > maxStateNodeSize {
 		return nil, 0, fmt.Errorf("node of %d bytes, over %d", len(enc), maxStateNodeSize)
@@ -920,6 +921,11 @@ func stateNode(n Node, depth, end int, storage bool) (int, error) {
 		if !nibbles.HasTerm(n.Key) {
 			if depth+len(n.Key) >= end {
 				return 0, misplaced(n, depth, end)
+			}
+			switch n.Val.(type) {
+			case *FullNode, *HashNode:
+			default:
+				return 0, fmt.Errorf("extension ending at a %T", n.Val)
 			}
 			nodes, err := stateNode(n.Val, depth+len(n.Key), end, storage)
 			return 1 + nodes, err

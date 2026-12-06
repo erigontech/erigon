@@ -285,6 +285,16 @@ func TestWitnessLeavesEndAtTheKey(t *testing.T) {
 	require.ErrorContains(t, err, "at nibble 64 of keys ending at 128")
 }
 
+// TestWitnessExtensionsEndAtABranch: an extension whose child, referred to
+// by hash, is a leaf is refused at the read.
+func TestWitnessExtensionsEndAtABranch(t *testing.T) {
+	key := crypto.Keccak256(slot1[:])
+	leaf := encodeList(t, []byte{0x20, key[31]}, []byte{1})
+	ext := encodeList(t, append([]byte{0}, key[:31]...), crypto.Keccak256(leaf))
+	_, err := readSlot1(t, 0, ext, leaf)
+	require.ErrorContains(t, err, "extension ending at a *trie.ShortNode")
+}
+
 // readSlot1 reads alice's slot 1, decoding at most maxNodes, from a witness
 // whose storage trie holds storage, its root first.
 func readSlot1(t *testing.T, maxNodes int, storage ...[]byte) (uint256.Int, error) {

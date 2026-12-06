@@ -167,6 +167,8 @@ func TestDecodeStateNode(t *testing.T) {
 		"embedded branch value":     {encodeList(t, []byte{0x11}, rlp.RawValue(encodeList(t, onlyValue...))), 0, false, "branch holding a value"},
 		"branch of one child":       {encodeList(t, oneChild...), 0, false, "fewer than two children"},
 		"embedded empty branch":     {encodeList(t, withEmpty...), 0, false, "fewer than two children"},
+		"extension to nothing":      {encodeList(t, []byte{0x11}, []byte{}), 0, false, "extension ending at a <nil>"},
+		"extension to a leaf":       {encodeList(t, []byte{0x11}, rlp.RawValue(encodeList(t, []byte{0x31}, []byte{1}))), 126, true, "extension ending at a *trie.ShortNode"},
 		"extension without nibbles": {encodeList(t, []byte{0}, h[:]), 0, false, "extension without nibbles"},
 		"keyless":                   {encodeList(t, []byte{}, h[:]), 0, false, "without a key"},
 		"oversized":                 {oversized, 0, false, "over 532"},

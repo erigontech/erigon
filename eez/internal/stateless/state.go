@@ -55,7 +55,7 @@ type witnessState struct {
 	decodable int
 	codes     map[common.Hash][]byte
 	// branches holds the nibble paths of the hash nodes t decoded as an
-	// extension's child: each is a branch.
+	// extension's child: each must decode to a branch.
 	branches map[string]struct{}
 
 	// The writes since the last root.
@@ -116,6 +116,11 @@ func (s *witnessState) decode(path []byte, hash common.Hash, storage bool) (trie
 	}
 	if s.decodable -= nodes; s.decodable < 0 {
 		return nil, errNodeLimit
+	}
+	if _, ok := s.branches[string(path)]; ok {
+		if _, ok := n.(*trie.FullNode); !ok {
+			return nil, fmt.Errorf("witness node %x: extension ending at a %T", hash, n)
+		}
 	}
 	if ext, ok := n.(*trie.ShortNode); ok {
 		if _, ok := ext.Val.(*trie.HashNode); ok {
