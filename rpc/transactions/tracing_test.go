@@ -133,12 +133,13 @@ func TestTraceTxnGasUsage(t *testing.T) {
 					require.Len(t, calls, 1)
 					require.JSONEq(t, `"0x1f4"`, string(calls[0]["gasUsed"]))
 					require.NotContains(t, calls[0], "regularGasUsed")
-					if fork.amsterdam {
-						require.JSONEq(t, `"0x3e8"`, string(calls[0]["stateGasUsed"]))
-					} else {
-						require.NotContains(t, calls[0], "stateGasUsed")
-					}
+					require.NotContains(t, calls[0], "stateGasUsed")
 					require.NotContains(t, calls[0], "gasRefund")
+					if fork.amsterdam {
+						require.JSONEq(t, `"0x2710"`, string(calls[0]["stateGasReservoir"]))
+					} else {
+						require.NotContains(t, calls[0], "stateGasReservoir")
+					}
 				}
 			})
 		}
@@ -263,12 +264,10 @@ func TestFinalizeCallTxPublishesWritesToNextTx(t *testing.T) {
 	require.NoError(t, ethapi.FinalizeCallTx(ts, &chain.Rules{}))
 
 	ts.WithTxContext(0, 1)
-	ts.ResetTxLogs()
 	got, err := ts.GetState(addr, key)
 	require.NoError(t, err)
 	require.Equal(t, *uint256.NewInt(7), got)
 	ts.AddLog(&types.Log{Address: addr.Value()})
-	require.NoError(t, ethapi.FinalizeCallTx(ts, &chain.Rules{}))
 	require.Equal(t, hexutil.Uint(1), ts.Logs()[1].Index)
 }
 

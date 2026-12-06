@@ -162,7 +162,7 @@ func (logs Logs) Copy() Logs {
 		// Capped so a later append to one copied log cannot bleed into the next.
 		dst.Topics, dst.Data = topics[:nt:nt], data[:nd:nd]
 		topics, data = topics[nt:], data[nd:]
-		l.copyTo(dst)
+		l.CopyTo(dst)
 		out[i] = dst
 	}
 	return out
@@ -209,7 +209,7 @@ func (logs Logs) CopyPooled() (Logs, *LogsBuf) {
 		nt, nd := len(l.Topics), len(l.Data)
 		dst.Topics, dst.Data = topics[:nt:nt], data[:nd:nd]
 		topics, data = topics[nt:], data[nd:]
-		l.copyTo(dst)
+		l.CopyTo(dst)
 		b.out[i] = dst
 	}
 	return b.out, b
@@ -508,13 +508,13 @@ func (l *Log) Copy() *Log {
 		Topics: make([]common.Hash, len(l.Topics)),
 		Data:   make(hexutil.Bytes, len(l.Data)),
 	}
-	l.copyTo(dst)
+	l.CopyTo(dst)
 	return dst
 }
 
-// copyTo overwrites dst, reusing its Topics/Data buffers. They must already be
+// CopyTo overwrites dst, reusing its Topics/Data buffers. They must already be
 // long enough — anything beyond their length is dropped.
-func (l *Log) copyTo(dst *Log) {
+func (l *Log) CopyTo(dst *Log) {
 	t, d := dst.Topics, dst.Data
 	*dst = *l
 	dst.Topics = t[:copy(t, l.Topics)]

@@ -49,7 +49,7 @@ func TestMakePreStateWritesAlloc(t *testing.T) {
 		contract: {Balance: big.NewInt(1), Code: []byte{0x60, 0x00}, Storage: map[common.Hash]common.Hash{slot: slotVal}},
 	}
 	reader, _ := MakePreState(&chain.Rules{IsSpuriousDragon: true}, tx, sd, alloc, 0)
-	// A fresh TransactionState proves the alloc reached the domains, not only the TransactionState that wrote it.
+	// A fresh IBS proves the alloc reached the domains, not only the IBS that wrote it.
 	ts := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
 
 	eoaAddr := accounts.InternAddress(eoa)

@@ -18,6 +18,7 @@ package protocol
 
 import (
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -131,6 +132,57 @@ func TestAssertBalanceTrace(t *testing.T) {
 	require.NoError(t, result.Err)
 	for _, receipt := range result.FrameReceipts {
 		require.EqualValues(t, types.ReceiptStatusSuccessful, receipt.Status)
+	}
+}
+
+func TestTxTraceKeyedNonceChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		nonce, before, after uint64
+	}{
+		{"sequential", 7, 7, 8},
+		{"single-use", math.MaxUint64, 0, math.MaxUint64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			ibs := evm.TransactionState()
+			tx.Nonce, tx.NonceKeys = tc.nonce, []uint256.Int{{0}, {1}}
+			manager := accounts.InternAddress(types.FrameNonceManager)
+			require.NoError(t, ibs.SetNonce(manager, 1, tracing.NonceChangeUnspecified))
+			var slots common.Hashes
+			for _, key := range tx.NonceKeys {
+				slot := types.FrameNonceSlot(tx.SenderAddress, key)
+				require.NoError(t, ibs.SetState(manager, accounts.InternKey(slot), uint256.Int{tc.before}))
+				slots = append(slots, slot)
+			}
+			require.Positive(t, slots[0].Cmp(slots[1]), "the test must write the larger slot first to distinguish TXTRACE order from write order")
+			slots.Sort()
+
+			assertion := common.HexToAddress("0x3000")
+			code := program.New()
+			trace := func(selector byte, index int) *program.Program {
+				return code.Push(index).Push(selector).Op(vm.TXTRACE)
+			}
+			trace(0x03, 0).AssertEq(0) // no account nonce changed
+			trace(0x01, 0).AssertEq(uint64(len(slots)))
+			for i, slot := range slots {
+				trace(0x07, i).Push(types.FrameNonceManager).Op(vm.EQ).AssertEq(1)
+				trace(0x0a, i).Push(slot).Op(vm.EQ).AssertEq(1)
+				trace(0x08, i).AssertEq(tc.before)
+				trace(0x09, i).AssertEq(tc.after)
+			}
+			require.NoError(t, ibs.SetCode(accounts.InternAddress(assertion), code.Bytes(), tracing.CodeChangeUnspecified))
+			approve := program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE)
+			require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), approve.Bytes(), tracing.CodeChangeUnspecified))
+			tx.Frames = []types.Frame{
+				{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000, State: 2 * params.StateGasPerStorageSet}},
+				{Mode: types.FrameAssert, Target: &assertion, Limits: mdgas.MdGas{Execution: 10_000}},
+			}
+			result, err := applyFrameTest(t, evm, tx)
+			require.NoError(t, err)
+			require.NoError(t, result.Err)
+			require.EqualValues(t, types.ReceiptStatusSuccessful, result.FrameReceipts[1].Status)
+		})
 	}
 }
 

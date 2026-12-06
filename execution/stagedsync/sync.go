@@ -252,21 +252,26 @@ func (s *Sync) RunSnapshots(sd *execctx.SharedDomains, tx kv.TemporalRwTx) error
 }
 
 func (s *Sync) RunUnwind(sd *execctx.SharedDomains, tx kv.TemporalRwTx) error {
+	return s.runUnwind(false, sd, tx)
+}
+
+func (s *Sync) runUnwind(initialCycle bool, sd *execctx.SharedDomains, tx kv.TemporalRwTx) error {
 	if s.unwindPoint == nil {
 		return nil
 	}
-	// The request is consumed even on failure: the caller's tx is rolled back,
-	// and a reused Sync must not replay this unwind or resume at the failed stage.
+	// On failure the caller rolls back the whole transaction, including any earlier
+	// unwind. A reused Sync must start at the first stage without replaying this request.
+	s.prevUnwindPoint = nil
 	defer func() {
 		s.unwindPoint = nil
 		s.unwindReason = UnwindReason{}
 		s.currentStage = 0
 	}()
-	for j := 0; j < len(s.unwindOrder); j++ {
-		if s.unwindOrder[j] == nil || s.unwindOrder[j].Disabled || s.unwindOrder[j].Unwind == nil {
+	for _, stage := range s.unwindOrder {
+		if stage == nil || stage.Disabled || stage.Unwind == nil {
 			continue
 		}
-		if err := s.unwindStage(false, s.unwindOrder[j], sd, tx); err != nil {
+		if err := s.unwindStage(initialCycle, stage, sd, tx); err != nil {
 			return err
 		}
 	}
@@ -376,36 +381,18 @@ func (s *Sync) Run(sd *execctx.SharedDomains, tx kv.TemporalRwTx, initialCycle, 
 		s.currentStage = 0
 	}()
 
-	var errBadBlock error
 	for !s.IsDone() {
-		var badBlockUnwind bool
 		if s.unwindPoint != nil {
-			for j := 0; j < len(s.unwindOrder); j++ {
-				if s.unwindOrder[j] == nil || s.unwindOrder[j].Disabled || s.unwindOrder[j].Unwind == nil {
-					continue
-				}
-				if err := s.unwindStage(initialCycle, s.unwindOrder[j], sd, tx); err != nil {
-					return false, err
-				}
-			}
-			s.prevUnwindPoint = s.unwindPoint
-			s.unwindPoint = nil
-			if s.unwindReason.IsBadBlock() {
-				badBlockUnwind = true
-				errBadBlock = s.unwindReason.ErrBadBlock
-			}
-			s.unwindReason = UnwindReason{}
-			if err := s.SetCurrentStage(s.stages[0].ID); err != nil {
+			reason := s.unwindReason
+			if err := s.runUnwind(initialCycle, sd, tx); err != nil {
 				return false, err
+			}
+			if reason.IsBadBlock() {
+				return more, reason.ErrBadBlock
 			}
 			// If there were unwinds at the start, a heavier but invalid chain may be present, so
 			// we relax the rules for Stage1
 			initialCycle = false
-		}
-		if badBlockUnwind {
-			// If there was a bad block, the current step needs to complete, to send the corresponding reply to the Consensus Layer
-			// Otherwise, the staged sync will get stuck in the Headers stage with "Waiting for Consensus Layer..."
-			break
 		}
 
 		stage := s.stages[s.currentStage]
@@ -417,7 +404,7 @@ func (s *Sync) Run(sd *execctx.SharedDomains, tx kv.TemporalRwTx, initialCycle, 
 			s.NextStage()
 			continue
 		}
-		stageHasMore, err := s.runStage(stage, sd, tx, initialCycle, firstCycle, badBlockUnwind)
+		stageHasMore, err := s.runStage(stage, sd, tx, initialCycle, firstCycle, false)
 		if err != nil {
 			return false, err
 		}
@@ -436,7 +423,7 @@ func (s *Sync) Run(sd *execctx.SharedDomains, tx kv.TemporalRwTx, initialCycle, 
 		s.NextStage()
 	}
 
-	return more, errBadBlock
+	return more, nil
 }
 
 // RunPrune pruning for stages as per the defined pruning order, if enabled for that stage

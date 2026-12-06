@@ -43,7 +43,7 @@ func BenchmarkJsonStreamLogger_OnOpcode(b *testing.B) {
 
 	stream := jsonstream.New(io.Discard)
 	l := NewJsonStreamLogger(&LogConfig{EnableMemory: true}, context.Background(), stream)
-	l.env = &tracing.VMContext{TransactionState: &mockTS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
 
 	b.ReportAllocs()
 	i := 0
@@ -64,7 +64,7 @@ func BenchmarkOnOpcodeStackDepth(b *testing.B) {
 			}
 			scope := &mockOpContext{memory: bytes.Repeat([]byte{0xab}, 256), stack: stack}
 			l := NewJsonStreamLogger(&LogConfig{}, context.Background(), jsonstream.New(io.Discard))
-			l.env = &tracing.VMContext{TransactionState: &mockTS{}}
+			l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
 
 			b.ReportAllocs()
 			i := 0
@@ -113,7 +113,7 @@ func BenchmarkOnOpcodeStorage(b *testing.B) {
 	for _, slots := range []int{1, 8, 32} {
 		b.Run(fmt.Sprintf("slots=%d", slots), func(b *testing.B) {
 			l := NewJsonStreamLogger(&LogConfig{}, context.Background(), jsonstream.New(io.Discard))
-			l.env = &tracing.VMContext{TransactionState: &mockTS{}}
+			l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
 			scope := &mockOpContext{}
 			for i := range slots {
 				key := common.BigToHash(big.NewInt(int64(i + 1)))

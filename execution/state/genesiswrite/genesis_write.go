@@ -182,7 +182,7 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	number := rawdb.ReadHeaderNumber(tx, storedHash)
 	if number != nil {
 		var err error
-		storedGenesis, _, err = rawdb.ReadBlockWithSenders(tx, storedHash, *number)
+		storedGenesis, _, err = rawdb.ReadBlockWithSenders(tx, storedHash, *number, false)
 		if err != nil {
 			return genesis.Config, nil, err
 		}

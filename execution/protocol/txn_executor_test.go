@@ -1883,11 +1883,11 @@ func TestSenderWithDelegationDesignatorIsNotEOABeforePrague(t *testing.T) {
 		{"prague", chain.TestChainOsakaConfig, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
-			require.NoError(t, ibs.SetCode(sender, types.AddressToDelegation(delegatedTo), tracing.CodeChangeUnspecified))
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			require.NoError(t, ts.SetCode(sender, types.AddressToDelegation(delegatedTo), tracing.CodeChangeUnspecified))
 
-			evm := newTestEVM(ibs, tc.config, blockGasLimit)
+			evm := newTestEVM(ts, tc.config, blockGasLimit)
 			msg := types.NewMessage(
 				sender, recipient, 0, uint256.NewInt(0), gasLimit,
 				uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0),

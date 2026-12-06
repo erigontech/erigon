@@ -88,6 +88,25 @@ func (mr *MockGossipMockRecorder) PublishBackground(name, data, expiry any, logC
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PublishBackground", reflect.TypeOf((*MockGossip)(nil).PublishBackground), varargs...)
 }
 
+// PublishBackgroundToForkDigest mocks base method.
+func (m *MockGossip) PublishBackgroundToForkDigest(forkDigest common.Bytes4, name string, data []byte, expiry time.Time, logCtx ...any) error {
+	m.ctrl.T.Helper()
+	varargs := []any{forkDigest, name, data, expiry}
+	for _, a := range logCtx {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "PublishBackgroundToForkDigest", varargs...)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// PublishBackgroundToForkDigest indicates an expected call of PublishBackgroundToForkDigest.
+func (mr *MockGossipMockRecorder) PublishBackgroundToForkDigest(forkDigest, name, data, expiry any, logCtx ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{forkDigest, name, data, expiry}, logCtx...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PublishBackgroundToForkDigest", reflect.TypeOf((*MockGossip)(nil).PublishBackgroundToForkDigest), varargs...)
+}
+
 // PublishToForkDigest mocks base method.
 func (m *MockGossip) PublishToForkDigest(ctx context.Context, forkDigest common.Bytes4, name string, data []byte) error {
 	m.ctrl.T.Helper()

@@ -159,6 +159,7 @@ type TransactionState struct {
 	trace        bool
 	tracingHooks *tracing.Hooks
 	recordAccess bool // gates MarkAddressAccess — enabled in Prepare
+	noOrigins    bool // a run whose writes are never finalized skips origin collection
 
 	// Versioned storage used for parallel tx processing, versions
 	// are maintaned across transactions until they are reset
@@ -360,6 +361,7 @@ func (ts *TransactionState) resetFields() {
 	ts.writes.recycle()
 	ts.origins.ReleaseAndReset()
 	ts.recordAccess = false
+	ts.noOrigins = false
 	ts.accountReadDuration = 0
 	ts.accountReadCount = 0
 	ts.storageReadDuration = 0
@@ -504,6 +506,11 @@ func (ts *TransactionState) resetForPool(reuseReads bool) bool {
 	ts.blockNum, ts.version = 0, 0
 	return true
 }
+
+// SetNoOrigins marks a run whose writes are never finalized, such as the message of
+// eth_call: only FinalizedWrites publishes the origins cold reads collect, so they are
+// not collected. Reset clears it.
+func (ts *TransactionState) SetNoOrigins() { ts.noOrigins = true }
 
 func (ts *TransactionState) SetCodeByHash(c CodeByHash) { ts.codeByHash = c }
 
@@ -1477,6 +1484,26 @@ func (ts *TransactionState) SetCode(addr accounts.Address, code []byte, reason t
 		return ts.setCreatedCode(addr, canonical, reason)
 	}
 	return ts.writeCode(addr, canonical, reason)
+}
+
+// AdoptCode sets addr's code to an adopted hash and bytecode (EIP-8298 SETCODEFROM).
+// It keeps the source's hash and owns one copy of the bytes per hash, shared across
+// accounts and undo entries, because a write can outlive the reader that supplied them.
+func (ts *TransactionState) AdoptCode(addr accounts.Address, code accounts.Code) error {
+	j := ts.journal
+	if j.adoptedCode == nil {
+		j.adoptedCode = make(map[accounts.CodeHash][]byte)
+	}
+	owned, ok := j.adoptedCode[code.Hash]
+	if !ok {
+		owned = bytes.Clone(code.Bytes)
+		j.adoptedCode[code.Hash] = owned
+	}
+	code.Bytes = owned
+	if !ts.warmReadable(addr) && ts.hasWrite(addr, ValuesPath, accounts.NilKey) && !ts.accountLifecycle(addr) {
+		return ts.setCreatedCode(addr, code, tracing.CodeChangeAdoption)
+	}
+	return ts.writeCode(addr, code, tracing.CodeChangeAdoption)
 }
 
 // writeCodeCells records code as this tx's Code, CodeHash and CodeSize writes, or
@@ -2887,6 +2914,17 @@ func (ts *TransactionState) ResetIO() {
 	ts.stateReadErr = nil
 }
 
+// ResetCallIO resets the IO for a reused call-path state, reusing the read-set's
+// maps when it is small enough rather than acquiring a fresh one.
+func (ts *TransactionState) ResetCallIO() {
+	reads := ts.reads
+	ts.ResetIO()
+	if reads.entries() <= maxPooledEntries {
+		reads.clearForReuse()
+		ts.reads = reads
+	}
+}
+
 // ResetReads clears tracked reads without affecting writes.
 func (ts *TransactionState) ResetReads() {
 	ts.reads = AcquireReadSet()
@@ -2902,6 +2940,9 @@ func (ts *TransactionState) Writes() *WriteSet {
 // recordStorageOrigin / recordAddressOrigin collect a cold committed base cell into the
 // tx-local origin set (at originIndex) instead of writing the shared versionMap mid-read.
 func (ts *TransactionState) recordStorageOrigin(addr accounts.Address, key accounts.StorageKey, val uint256.Int) {
+	if ts.noOrigins {
+		return
+	}
 	vw := getVWStorage()
 	vw.WriteHeader = WriteHeader{Address: addr, Key: key, Path: StoragePath, Version: Version{TxIndex: originIndex}}
 	vw.Val = val
@@ -2909,6 +2950,9 @@ func (ts *TransactionState) recordStorageOrigin(addr accounts.Address, key accou
 }
 
 func (ts *TransactionState) recordAddressOrigin(addr accounts.Address, acc *accounts.Account) {
+	if ts.noOrigins {
+		return
+	}
 	vw := getVWAccountValues()
 	vw.WriteHeader = WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: originIndex}}
 	vw.Val = accountValues{account: acc}

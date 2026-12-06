@@ -676,19 +676,22 @@ func (api *BaseAPI) buildAccessedState(
 		return nil, nil, fmt.Errorf("engine does not support full rules.Engine interface")
 	}
 	chainReader := consensuschain.NewReader(chainConfig, tx, api._blockReader, log.Root())
-	systemCallCustom := func(contract accounts.Address, data []byte, callTs *state.TransactionState, hdr *types.Header, constCall bool) ([]byte, error) {
-		return protocol.SysCallContract(contract, data, chainConfig, callTs, hdr, fullEngine, constCall, vm.Config{}, blockCtx.GetHash)
+	systemCallCustom := func(contract accounts.Address, data []byte, ibState *state.TransactionState, hdr *types.Header, constCall bool) ([]byte, error) {
+		return protocol.SysCallContract(contract, data, chainConfig, ibState, hdr, fullEngine, constCall, vm.Config{}, blockCtx.GetHash)
 	}
-	initState := state.AcquireExec(recordingState, bs, blockNum, -1)
-	if err = fullEngine.Initialize(chainConfig, chainReader, header, initState, systemCallCustom, log.Root(), nil); err != nil {
-		state.ReleaseExec(initState)
-		return nil, nil, fmt.Errorf("failed to initialize block: %w", err)
+	if err := func() error {
+		initState := state.AcquireExec(recordingState, bs, blockNum, -1)
+		defer state.ReleasePooled(initState)
+		if err := fullEngine.Initialize(chainConfig, chainReader, header, initState, systemCallCustom, log.Root(), nil); err != nil {
+			return fmt.Errorf("failed to initialize block: %w", err)
+		}
+		if err := ethapi.FinalizeCallTxTo(initState, blockRules, recordingState); err != nil {
+			return fmt.Errorf("failed to finalize engine.Initialize tx: %w", err)
+		}
+		return nil
+	}(); err != nil {
+		return nil, nil, err
 	}
-	if err = ethapi.FinalizeCallTxTo(initState, blockRules, recordingState); err != nil {
-		state.ReleaseExec(initState)
-		return nil, nil, fmt.Errorf("failed to finalize engine.Initialize tx: %w", err)
-	}
-	state.ReleaseExec(initState)
 
 	// Execute all transactions in the block
 	for txIndex, txn := range block.Transactions() {
@@ -700,32 +703,31 @@ func (api *BaseAPI) buildAccessedState(
 			return nil, nil, fmt.Errorf("failed to convert tx %d to message: %w", txIndex, err)
 		}
 
-		cur := state.AcquireExec(recordingState, bs, blockNum, txIndex)
-		txCtx := protocol.NewEVMTxContext(msg)
-		evm := vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vm.Config{})
-
-		gp := new(protocol.GasPool).AddGas(header.GasLimit).AddBlobGas(chainConfig.GetMaxBlobGasPerBlock(header.Time))
-
-		_, err = protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
-		// A user tx that accesses the system address via an opcode keeps it in the
-		// witness; the per-tx access set captures this even on state-cache hits.
-		if cur.AccessedAddr(params.SystemAddress) {
-			recordingState.MarkSystemAddrAccessed()
+		if err := func() error {
+			cur := state.AcquireExec(recordingState, bs, blockNum, txIndex)
+			defer state.ReleasePooled(cur)
+			evm := vm.NewEVM(blockCtx, protocol.NewEVMTxContext(msg), cur, chainConfig, vm.Config{})
+			gp := new(protocol.GasPool).AddGas(header.GasLimit).AddBlobGas(chainConfig.GetMaxBlobGasPerBlock(header.Time))
+			_, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
+			// A user tx that accesses the system address via an opcode keeps it in the
+			// witness; the per-tx access set captures this even on state-cache hits.
+			if cur.AccessedAddr(params.SystemAddress) {
+				recordingState.MarkSystemAddrAccessed()
+			}
+			if err != nil {
+				return fmt.Errorf("failed to apply tx %d: %w", txIndex, err)
+			}
+			if err := ethapi.FinalizeCallTxTo(cur, blockRules, recordingState); err != nil {
+				return fmt.Errorf("failed to finalize tx %d: %w", txIndex, err)
+			}
+			return nil
+		}(); err != nil {
+			return nil, nil, err
 		}
-		if err != nil {
-			state.ReleaseExec(cur)
-			return nil, nil, fmt.Errorf("failed to apply tx %d: %w", txIndex, err)
-		}
-
-		if err = ethapi.FinalizeCallTxTo(cur, blockRules, recordingState); err != nil {
-			state.ReleaseExec(cur)
-			return nil, nil, fmt.Errorf("failed to finalize tx %d: %w", txIndex, err)
-		}
-		state.ReleaseExec(cur)
 	}
 
 	finState := state.AcquireExec(recordingState, bs, blockNum, len(block.Transactions()))
-	defer state.ReleaseExec(finState)
+	defer state.ReleasePooled(finState)
 	syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
 		return protocol.SysCallContract(contract, data, chainConfig, finState, header, fullEngine, false /* constCall */, vm.Config{}, blockCtx.GetHash)
 	}
@@ -2354,19 +2356,22 @@ func execBlockStatelessly(result *ExecutionWitnessResult, block *types.Block, ch
 		config: chainConfig,
 		parent: matchingParent(result.headerByNumber[parentNumber], header.ParentHash, parentNumber),
 	}
-	systemCallCustom := func(contract accounts.Address, data []byte, callTs *state.TransactionState, hdr *types.Header, constCall bool) ([]byte, error) {
-		return protocol.SysCallContract(contract, data, chainConfig, callTs, hdr, engine, constCall, vm.Config{}, blockCtx.GetHash)
+	systemCallCustom := func(contract accounts.Address, data []byte, ibState *state.TransactionState, hdr *types.Header, constCall bool) ([]byte, error) {
+		return protocol.SysCallContract(contract, data, chainConfig, ibState, hdr, engine, constCall, vm.Config{}, blockCtx.GetHash)
 	}
-	initState := state.AcquireExec(stateless, bs, blockNum, -1)
-	if err = engine.Initialize(chainConfig, chainReader, header, initState, systemCallCustom, log.Root(), nil); err != nil {
-		state.ReleaseExec(initState)
-		return common.Hash{}, stateless, fmt.Errorf("verification: failed to initialize block: %w", err)
+	if err := func() error {
+		initState := state.AcquireExec(stateless, bs, blockNum, -1)
+		defer state.ReleasePooled(initState)
+		if err := engine.Initialize(chainConfig, chainReader, header, initState, systemCallCustom, log.Root(), nil); err != nil {
+			return fmt.Errorf("verification: failed to initialize block: %w", err)
+		}
+		if err := ethapi.FinalizeCallTxTo(initState, blockRules, stateless); err != nil {
+			return fmt.Errorf("verification: failed to finalize engine.Initialize tx: %w", err)
+		}
+		return nil
+	}(); err != nil {
+		return common.Hash{}, stateless, err
 	}
-	if err = ethapi.FinalizeCallTxTo(initState, blockRules, stateless); err != nil {
-		state.ReleaseExec(initState)
-		return common.Hash{}, stateless, fmt.Errorf("verification: failed to finalize engine.Initialize tx: %w", err)
-	}
-	state.ReleaseExec(initState)
 
 	// Execute all transactions in the block
 	for txIndex, txn := range block.Transactions() {
@@ -2375,29 +2380,27 @@ func execBlockStatelessly(result *ExecutionWitnessResult, block *types.Block, ch
 			return common.Hash{}, stateless, fmt.Errorf("[statelessExec] failed to convert tx %d to message: %w", txIndex, err)
 		}
 
-		cur := state.AcquireExec(stateless, bs, blockNum, txIndex)
-		txCtx := protocol.NewEVMTxContext(msg)
-		evm := vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vm.Config{})
-
-		gp := new(protocol.GasPool).AddGas(header.GasLimit).AddBlobGas(chainConfig.GetMaxBlobGasPerBlock(header.Time))
-
-		// Apply the message - gasBailout must be false to properly deduct gas from sender
-		_, err = protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
-		if err != nil {
-			state.ReleaseExec(cur)
-			return common.Hash{}, stateless, fmt.Errorf("[statelessExec] failed to apply tx %d: %w", txIndex, err)
+		if err := func() error {
+			cur := state.AcquireExec(stateless, bs, blockNum, txIndex)
+			defer state.ReleasePooled(cur)
+			evm := vm.NewEVM(blockCtx, protocol.NewEVMTxContext(msg), cur, chainConfig, vm.Config{})
+			gp := new(protocol.GasPool).AddGas(header.GasLimit).AddBlobGas(chainConfig.GetMaxBlobGasPerBlock(header.Time))
+			// Apply the message - gasBailout must be false to properly deduct gas from sender
+			if _, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine); err != nil {
+				return fmt.Errorf("[statelessExec] failed to apply tx %d: %w", txIndex, err)
+			}
+			// Finalize tx - state changes go to the witness stateless
+			if err := ethapi.FinalizeCallTxTo(cur, blockRules, stateless); err != nil {
+				return fmt.Errorf("[statelessExec] failed to finalize tx %d: %w", txIndex, err)
+			}
+			return nil
+		}(); err != nil {
+			return common.Hash{}, stateless, err
 		}
-
-		// Finalize tx - state changes go to the witness stateless
-		if err = ethapi.FinalizeCallTxTo(cur, blockRules, stateless); err != nil {
-			state.ReleaseExec(cur)
-			return common.Hash{}, stateless, fmt.Errorf("[statelessExec] failed to finalize tx %d: %w", txIndex, err)
-		}
-		state.ReleaseExec(cur)
 	}
 
 	finState := state.AcquireExec(stateless, bs, blockNum, len(block.Transactions()))
-	defer state.ReleaseExec(finState)
+	defer state.ReleasePooled(finState)
 	syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
 		return protocol.SysCallContract(contract, data, chainConfig, finState, header, engine, false /* constCall */, vm.Config{}, blockCtx.GetHash)
 	}

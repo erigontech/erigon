@@ -774,6 +774,22 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 
 	ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, nil, false)
 
+	// If initcode leaves adopted code installed, report it as the deployed code.
+	// The discarded initcode output needs neither validation nor a code-deposit charge.
+	if err == nil && evm.chainRules.IsBogota {
+		hash, readErr := evm.intraBlockState.GetCodeHash(address)
+		if readErr == nil && !hash.IsEmpty() {
+			var deployed []byte
+			deployed, readErr = evm.intraBlockState.GetCode(address)
+			if readErr == nil {
+				return slices.Clone(deployed), address, gasRemaining, gasUsed, nil
+			}
+		}
+		if readErr != nil {
+			err = fmt.Errorf("%w: %w", ErrTransactionStateFailed, readErr)
+		}
+	}
+
 	// EIP-170: Contract code size limit
 	if err == nil {
 		err = CheckMaxCodeSize(len(ret), evm.chainRules)

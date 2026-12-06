@@ -156,7 +156,7 @@ func TestEmptySystemAccountCreation(t *testing.T) {
 	db := temporaltest.NewTestDB(t, dirs)
 	tx, domains := temporaltest.NewTestTxSD(t, db)
 
-	// Apply genesis the way exec3 does: the write set of the genesis TransactionState goes into the shared domains.
+	// Apply genesis the way exec3 does: the write set of the genesis IBS goes into the shared domains.
 	genesisBlock, genesisTs, err := genesiswrite.GenesisToBlock(genesis)
 	require.NoError(err)
 	defer genesisTs.Close()

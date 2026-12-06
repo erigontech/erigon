@@ -1072,7 +1072,7 @@ func stCreate(_ uint64, scope *CallContext) string {
 		input  = scope.Memory.GetPtr(offset.Uint64(), size.Uint64())
 	)
 
-	return fmt.Sprintf("%s %d %x %d", CREATE.String(), &value, input, &scope.gas)
+	return fmt.Sprintf("%s %d %x %d", CREATE.String(), &value, input, scope.gas)
 }
 
 func opCreate2(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
@@ -1203,7 +1203,7 @@ func stCreate2(_ uint64, scope *CallContext) string {
 		input        = scope.Memory.GetPtr(offset.Uint64(), size.Uint64())
 	)
 
-	return fmt.Sprintf("%s %d %d %x %d", CREATE2.String(), &endowment, &salt, input, &scope.gas)
+	return fmt.Sprintf("%s %d %d %x %d", CREATE2.String(), &endowment, &salt, input, scope.gas)
 }
 
 func opCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
@@ -1444,6 +1444,18 @@ func opUndefined(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error
 
 func opStop(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	return pc, nil, errStopToken
+}
+
+func opSetCodeFrom(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
+	if scope.adoption.IsEmpty() {
+		scope.Stack.peek().Clear()
+		return pc, nil, nil
+	}
+	scope.Stack.peek().SetOne()
+	if scope.writeAdoption {
+		return pc, nil, evm.TransactionState().AdoptCode(scope.Address(), scope.adoption)
+	}
+	return pc, nil, nil
 }
 
 func opSelfdestruct(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {

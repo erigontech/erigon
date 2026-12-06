@@ -640,6 +640,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 			if readAccount != nil {
 				hdr.Source = accSource
 				hdr.Version = accVersion
+				hdr.fromRecord = true
 				// readAccountInternal returns non-nil only for a live account, so the
 				// wrapper reads the field directly with no stateObject alloc or deleted check.
 				r.account = readAccount
@@ -790,7 +791,9 @@ func seedStorageOrigin(s *TransactionState, addr accounts.Address, key accounts.
 	if r.source != StorageRead || r.version != UnknownVersion {
 		return
 	}
-	s.recordStorageOrigin(addr, key, val) // origin write-set, published at flush (not a mid-read versionMap write)
+	if cc, ok := s.ownCreateContract(addr); !(ok && cc) {
+		s.recordStorageOrigin(addr, key, val) // origin write-set, published at flush (not a mid-read versionMap write)
+	}
 	r.hdr.Version = Version{TxIndex: originIndex}
 	r.version = Version{TxIndex: originIndex}
 }

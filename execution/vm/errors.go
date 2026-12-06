@@ -52,7 +52,7 @@ var (
 	// never returned to outside callers.
 	errStopToken = errors.New("stop token")
 	//
-	// ErrTransactionStateFailed indicates a fatal error when processing TransactionState
+	// ErrTransactionStateFailed indicates a fatal error when processing IBS
 	// requests
 	ErrTransactionStateFailed = errors.New("ts fatal error")
 )

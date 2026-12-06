@@ -37,31 +37,31 @@ import (
 	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
-var _ tracing.TransactionState = (*postTxTS)(nil)
+var _ tracing.TransactionState = (*postTxIBS)(nil)
 
-// postTxTS simulates the TransactionState *after* a transaction where deletedAddr
+// postTxIBS simulates the TransactionState *after* a transaction where deletedAddr
 // no longer exists (GetCodeHash returns NilCodeHash) and all other accounts are
 // codeless-but-existent (EmptyCodeHash).
-type postTxTS struct {
+type postTxIBS struct {
 	deletedAddr accounts.Address
 }
 
-func (m *postTxTS) GetBalance(accounts.Address) (uint256.Int, error) { return uint256.Int{}, nil }
-func (m *postTxTS) GetNonce(accounts.Address) (uint64, error)        { return 0, nil }
-func (m *postTxTS) GetCode(accounts.Address) ([]byte, error)         { return nil, nil }
-func (m *postTxTS) GetCodeHash(addr accounts.Address) (accounts.CodeHash, error) {
+func (m *postTxIBS) GetBalance(accounts.Address) (uint256.Int, error) { return uint256.Int{}, nil }
+func (m *postTxIBS) GetNonce(accounts.Address) (uint64, error)        { return 0, nil }
+func (m *postTxIBS) GetCode(accounts.Address) ([]byte, error)         { return nil, nil }
+func (m *postTxIBS) GetCodeHash(addr accounts.Address) (accounts.CodeHash, error) {
 	if addr == m.deletedAddr {
 		return accounts.NilCodeHash, nil
 	}
 	return accounts.EmptyCodeHash, nil
 }
 
-func (m *postTxTS) GetState(accounts.Address, accounts.StorageKey) (uint256.Int, error) {
+func (m *postTxIBS) GetState(accounts.Address, accounts.StorageKey) (uint256.Int, error) {
 	return uint256.Int{}, nil
 }
-func (m *postTxTS) Exist(accounts.Address) (bool, error)             { return false, nil }
-func (m *postTxTS) HasSelfdestructed(accounts.Address) (bool, error) { return false, nil }
-func (m *postTxTS) GetRefund() uint64                                { return 0 }
+func (m *postTxIBS) Exist(accounts.Address) (bool, error)             { return false, nil }
+func (m *postTxIBS) HasSelfdestructed(accounts.Address) (bool, error) { return false, nil }
+func (m *postTxIBS) GetRefund() uint64                                { return 0 }
 
 func newTestPrestateTracer(cfg prestateTracerConfig) *prestateTracer {
 	return &prestateTracer{
@@ -98,7 +98,7 @@ func TestPrestateTracerOnOpcodeFaultedSkipsLookup(t *testing.T) {
 
 	tr := newTestPrestateTracer(prestateTracerConfig{})
 	tr.env = &tracing.VMContext{
-		TransactionState: &postTxTS{},
+		TransactionState: &postTxIBS{},
 	}
 	tr.lookupAccount(caller)
 
@@ -124,16 +124,16 @@ func TestPrestateTracerOnOpcodeFaultedSkipsLookup(t *testing.T) {
 		"storage slot referenced by a faulted SLOAD must not be recorded in the prestate")
 }
 
-// codeTS serves one contract whose code hash is stored apart from its code, as the
+// codeIBS serves one contract whose code hash is stored apart from its code, as the
 // state stores it.
-type codeTS struct {
-	postTxTS
+type codeIBS struct {
+	postTxIBS
 	code     []byte
 	codeHash accounts.CodeHash
 }
 
-func (m *codeTS) GetCode(accounts.Address) ([]byte, error) { return m.code, nil }
-func (m *codeTS) GetCodeHash(accounts.Address) (accounts.CodeHash, error) {
+func (m *codeIBS) GetCode(accounts.Address) ([]byte, error) { return m.code, nil }
+func (m *codeIBS) GetCodeHash(accounts.Address) (accounts.CodeHash, error) {
 	return m.codeHash, nil
 }
 
@@ -146,7 +146,7 @@ func TestPrestateTracerTakesCodeHashFromState(t *testing.T) {
 
 	tr := newTestPrestateTracer(prestateTracerConfig{})
 	tr.env = &tracing.VMContext{
-		TransactionState: &codeTS{code: []byte{0x60, 0x00, 0x60, 0x00, 0xf3}, codeHash: accounts.InternCodeHash(stateHash)},
+		TransactionState: &codeIBS{code: []byte{0x60, 0x00, 0x60, 0x00, 0xf3}, codeHash: accounts.InternCodeHash(stateHash)},
 	}
 	tr.lookupAccount(addr)
 
@@ -166,7 +166,7 @@ func TestPrestateTracerDiffModeDeletedAccount(t *testing.T) {
 	tr.pre[deletedAddr] = &account{Balance: new(hexutil.U256)}
 
 	tr.env = &tracing.VMContext{
-		TransactionState: &postTxTS{deletedAddr: deletedAddr},
+		TransactionState: &postTxIBS{deletedAddr: deletedAddr},
 	}
 
 	tr.processDiffState()
@@ -265,7 +265,7 @@ func TestPrestateTracerOnTxEndExcludesAccountEmptyBeforeStorageTouched(t *testin
 
 	tr := newTestPrestateTracer(prestateTracerConfig{})
 	tr.env = &tracing.VMContext{
-		TransactionState: &postTxTS{deletedAddr: otherAddr},
+		TransactionState: &postTxIBS{deletedAddr: otherAddr},
 	}
 
 	tr.lookupAccount(addr)
@@ -289,7 +289,7 @@ func TestPrestateTracerDiffModeCodelessUnchanged(t *testing.T) {
 	tr.pre[addr] = &account{Balance: new(hexutil.U256)}
 
 	tr.env = &tracing.VMContext{
-		TransactionState: &postTxTS{deletedAddr: otherAddr},
+		TransactionState: &postTxIBS{deletedAddr: otherAddr},
 	}
 
 	tr.processDiffState()
@@ -315,7 +315,7 @@ func TestPrestateTracerDiffModeZeroStorageUnmodified(t *testing.T) {
 	}
 
 	tr.env = &tracing.VMContext{
-		TransactionState: &postTxTS{deletedAddr: otherAddr},
+		TransactionState: &postTxIBS{deletedAddr: otherAddr},
 	}
 
 	tr.processDiffState()

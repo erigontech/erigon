@@ -106,6 +106,9 @@ type StructLogger struct {
 	output  []byte
 	err     error
 	env     *tracing.VMContext
+	// lastLogged is set while the last entry is the step the interpreter runs, so that a halt
+	// found while its opcode runs (OnFaultV2) can still mark it.
+	lastLogged bool
 }
 
 // NewStructLogger returns a new logger
@@ -126,6 +129,7 @@ func (l *StructLogger) Hooks() *tracing.Hooks {
 		OnTxEndV2:           l.OnTxEndV2,
 		OnExitV2:            l.OnExitV2,
 		OnOpcodeV2:          l.OnOpcodeV2,
+		OnFaultV2:           l.OnFaultV2,
 		Flush:               l.Flush,
 	}
 }
@@ -161,6 +165,7 @@ func (l *StructLogger) OnOpcodeV2(pc uint64, opcode byte, gas mdgas.MdGas, cost 
 
 	// check if already accumulated the specified number of logs
 	if l.cfg.Limit != 0 && l.cfg.Limit <= len(l.logs) {
+		l.lastLogged = false
 		return
 	}
 
@@ -210,13 +215,29 @@ func (l *StructLogger) OnOpcodeV2(pc uint64, opcode byte, gas mdgas.MdGas, cost 
 		rdata = make([]byte, len(rData))
 		copy(rdata, rData)
 	}
+	if err != nil {
+		cost = mdgas.MdGasCost{}
+	}
 	// create a new snapshot of the EVM.
 	log := StructLog{pc, op, gas, cost, mem, len(memory), stck, rdata, storage, depth, l.env.TransactionState.GetRefund(), err}
 	l.logs = append(l.logs, log)
+	l.lastLogged = true
+}
+
+// OnFaultV2 marks the last step with the exceptional halt of its opcode. A REVERT that
+// completes also ends with an error here, but it is not a halt.
+func (l *StructLogger) OnFaultV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, depth int, err error) {
+	if !l.lastLogged || errors.Is(err, vm.ErrExecutionReverted) {
+		return
+	}
+	if last := &l.logs[len(l.logs)-1]; last.Pc == pc && last.Op == vm.OpCode(op) && last.Depth == depth {
+		last.Err, last.GasCost = err, mdgas.MdGasCost{}
+	}
 }
 
 // OnExitV2 is called after the call finishes to finalize the tracing.
 func (l *StructLogger) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {
+	l.lastLogged = false
 	if depth != 0 {
 		return
 	}

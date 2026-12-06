@@ -220,6 +220,30 @@ func TestSimulateSanitizeBlockOrder(t *testing.T) {
 			blocks:        []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Number: newBig(11), Time: newUint64(60)}}, {BlockOverrides: &ethapi.BlockOverrides{Number: newBig(13), Time: newUint64(72)}}},
 			err:           "block timestamps must be in order: 72 <= 72",
 		},
+		{
+			baseNumber:    10,
+			baseTimestamp: 50,
+			blocks:        []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(math.MaxUint64)}}, {}},
+			err:           "block timestamp overflows after 18446744073709551615",
+		},
+		{
+			baseNumber:    10,
+			baseTimestamp: 50,
+			blocks:        []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(math.MaxUint64)}}, {BlockOverrides: &ethapi.BlockOverrides{Number: newBig(13), Time: newUint64(270)}}},
+			err:           "block timestamp overflows after 18446744073709551615",
+		},
+		{
+			baseNumber:    10,
+			baseTimestamp: 50,
+			blocks:        []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(math.MaxUint64 - 12)}}, {}},
+			expected:      []result{{number: 11, timestamp: math.MaxUint64 - 12}, {number: 12, timestamp: math.MaxUint64}},
+		},
+		{
+			baseNumber:    10,
+			baseTimestamp: 50,
+			blocks:        []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(math.MaxUint64 - 11)}}, {}},
+			err:           "block timestamp overflows after 18446744073709551604",
+		},
 	} {
 		sim := &simulator{base: &types.Header{Number: *uint256.NewInt(tc.baseNumber), Time: tc.baseTimestamp}}
 		res, err := sim.sanitizeSimulatedBlocks(tc.blocks)
@@ -254,6 +278,16 @@ func TestSimulateSanitizeBlockOrder(t *testing.T) {
 				t.Errorf("testcase %d: block number mismatch. Want %d, have %d", i, tc.expected[bi].number, have)
 			}
 		}
+	}
+}
+
+func TestSimulateSanitizeBlockNumberAbove64Bits(t *testing.T) {
+	n := new(uint256.Int).Lsh(uint256.NewInt(1), 64)
+	n.AddUint64(n, 11)
+	sim := &simulator{base: &types.Header{Number: *uint256.NewInt(10), Time: 50}}
+	_, err := sim.sanitizeSimulatedBlocks([]SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Number: (*hexutil.U256)(n)}}})
+	if err == nil {
+		t.Fatal("block number 2^64+11 accepted")
 	}
 }
 
@@ -945,6 +979,48 @@ func TestSimulateV1TraceTransfersWithEIP7708(t *testing.T) {
 	require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(calls[0].Status))
 	require.Len(t, calls[0].Logs, 1)
 	assert.Equal(t, common.HexToAddress("0xfffffffffffffffffffffffffffffffffffffffe"), calls[0].Logs[0].Address)
+}
+
+// A log emitted by a system call belongs to no call: it must not be returned
+// and must not take a log index, with or without traceTransfers.
+func TestSimulateV1SystemCallLogs(t *testing.T) {
+	logCode := hexutil.Bytes{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.LOG0), byte(vm.STOP)}
+	logger := common.HexToAddress("0x000000000000000000000000000000000000e000")
+	gas := hexutil.Uint64(100_000)
+
+	for _, systemContract := range []accounts.Address{
+		params.BeaconRootsAddress,
+		params.HistoryStorageAddress,
+		params.WithdrawalRequestAddress,
+		params.ConsolidationRequestAddress,
+	} {
+		for _, traceTransfers := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%x traceTransfers %v", systemContract.Value(), traceTransfers), func(t *testing.T) {
+				m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
+				api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+				result, err := api.SimulateV1(context.Background(), SimulationRequest{
+					BlockStateCalls: []SimulatedBlock{
+						{StateOverrides: &ethapi.StateOverrides{
+							systemContract:                 {Code: &logCode},
+							accounts.InternAddress(logger): {Code: &logCode},
+						}},
+						{Calls: []ethapi.CallArgs{{From: &bankAddr, To: &logger, Gas: &gas}}},
+					},
+					TraceTransfers: traceTransfers,
+				}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+				require.NoError(t, err)
+				require.Len(t, result, 2)
+
+				calls := result[1].Calls
+				require.Len(t, calls, 1)
+				require.Equal(t, uint64(types.ReceiptStatusSuccessful), uint64(calls[0].Status))
+				require.Len(t, calls[0].Logs, 1)
+				assert.Equal(t, logger, calls[0].Logs[0].Address)
+				assert.Equal(t, hexutil.Uint(0), calls[0].Logs[0].Index)
+			})
+		}
+	}
 }
 
 func TestSimulateV1WithdrawalsOverrideCreditsBalance(t *testing.T) {
@@ -1643,7 +1719,7 @@ func TestSimulateV1HistoricalBaseDeleteOfAccountGoneAtHead(t *testing.T) {
 
 // A state override on a historical base replaces the account's whole storage, including the
 // base block's slots of an account the canonical chain deleted after the base.
-func TestSimulateV1HistoricalAccountValuesOverrideClearsBaseStorage(t *testing.T) {
+func TestSimulateV1HistoricalBaseStateOverrideClearsBaseStorage(t *testing.T) {
 	bankKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	require.NoError(t, err)
 	bank := crypto.PubkeyToAddress(bankKey.PublicKey)

@@ -21,6 +21,7 @@ package logger
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 
 	"github.com/erigontech/erigon/common"
@@ -58,6 +59,14 @@ type JSONLogger struct {
 	encoder *json.Encoder
 	cfg     *LogConfig
 	env     *tracing.VMContext
+
+	// The last captured step is written at the next event, so that a halt found while its
+	// opcode runs (OnFaultV2) can still mark it. Memory and return data are copied at the
+	// capture, since the opcode may change them.
+	pending    jsonStructLog
+	hasPending bool
+	memory     []byte
+	returnData []byte
 }
 
 // NewJSONLogger creates a new EVM tracer that prints execution steps as JSON objects
@@ -92,11 +101,12 @@ func (l *JSONLogger) OnSystemCallStartV2(env *tracing.VMContext) {
 
 // OnOpcodeV2 outputs state information on the logger.
 func (l *JSONLogger) OnOpcodeV2(pc uint64, typ byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, rData []byte, depth int, err error) {
+	l.writePending()
 	memory := scope.MemoryData()
 	stack := scope.StackData()
 	op := vm.OpCode(typ)
 
-	log := jsonStructLog{
+	l.pending = jsonStructLog{
 		Pc:            pc,
 		Op:            op,
 		Gas:           math.HexOrDecimal64(gas.Execution),
@@ -108,29 +118,50 @@ func (l *JSONLogger) OnOpcodeV2(pc uint64, typ byte, gas mdgas.MdGas, cost mdgas
 		RefundCounter: l.env.TransactionState.GetRefund(),
 		OpName:        op.String(),
 	}
+	l.hasPending = true
 	if err != nil {
-		log.ErrorString = err.Error()
+		l.pending.ErrorString = err.Error()
 	}
 	if l.cfg.EnableMemory {
-		log.Memory = memory
+		l.memory = append(l.memory[:0], memory...)
+		l.pending.Memory = l.memory
 	}
 	if !l.cfg.DisableStack {
 		logstack := make([]hexutil.U256, len(stack))
 		for i := range stack {
 			logstack[i] = hexutil.U256(stack[i])
 		}
-		log.Stack = logstack
+		l.pending.Stack = logstack
 	}
 	if l.cfg.EnableReturnData {
-		log.ReturnData = rData
+		l.returnData = append(l.returnData[:0], rData...)
+		l.pending.ReturnData = l.returnData
 	}
-	_ = l.encoder.Encode(log) //nolint:errchkjson
 }
 
+// OnFaultV2 marks the pending step with the exceptional halt of its opcode. A REVERT that
+// completes also ends with an error here, but it is not a halt.
 func (l *JSONLogger) OnFaultV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, depth int, err error) {
+	if l.pending.Pc == pc && l.pending.Op == vm.OpCode(op) && l.pending.Depth == depth &&
+		!errors.Is(err, vm.ErrExecutionReverted) {
+		l.pending.ErrorString = err.Error()
+	}
+}
+
+// writePending writes the entry of the pending step, if any.
+func (l *JSONLogger) writePending() {
+	if !l.hasPending {
+		return
+	}
+	l.hasPending = false
+	if l.pending.ErrorString != "" {
+		l.pending.GasCost, l.pending.StateGasCost = 0, 0
+	}
+	_ = l.encoder.Encode(&l.pending) //nolint:errchkjson
 }
 
 func (l *JSONLogger) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {
+	l.writePending()
 	if depth > 0 {
 		return
 	}

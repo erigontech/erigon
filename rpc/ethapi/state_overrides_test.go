@@ -148,6 +148,27 @@ func newVersionedCallState(reader state.StateReader) *state.TransactionState {
 	return ts
 }
 
+// The overrides are finalized, so origins must be turned off only after them: then the origins of their reads reach the
+// version map; turned off before, applying the overrides fails.
+func TestStateOverridesPublishOriginsBeforeNoOrigins(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress(common.HexToAddress("0x1000000000000000000000000000000000000006"))
+	balance := hexutil.U256(*uint256.NewInt(7))
+	balancePtr := &balance
+	overrides := StateOverrides{addr: Account{Balance: &balancePtr}}
+	ts := newVersionedCallState(storageReader{})
+	defer ts.Close()
+	require.NoError(t, overrides.Override(ts, vm.PrecompiledContracts{}, &chain.Rules{IsSpuriousDragon: true}))
+	ts.SetNoOrigins()
+	_, published := ts.VersionMap().LoadOriginAccount(addr)
+	require.True(t, published)
+
+	flagFirst := newVersionedCallState(storageReader{})
+	defer flagFirst.Close()
+	flagFirst.SetNoOrigins()
+	require.ErrorContains(t, overrides.Override(flagFirst, vm.PrecompiledContracts{}, &chain.Rules{IsSpuriousDragon: true}), "SetNoOrigins")
+}
+
 func TestStateOverridesOnTheVersionedPath(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress(common.HexToAddress("0x1000000000000000000000000000000000000002"))
@@ -257,12 +278,10 @@ func TestFinalizeCallTxPublishesWritesToNextTx(t *testing.T) {
 	require.NoError(t, FinalizeCallTx(ts, &chain.Rules{}))
 
 	ts.WithTxContext(0, 1)
-	ts.ResetTxLogs()
 	got, err := ts.GetState(addr, key)
 	require.NoError(t, err)
 	require.Equal(t, *uint256.NewInt(7), got)
 	ts.AddLog(&types.Log{Address: addr.Value()})
-	require.NoError(t, FinalizeCallTx(ts, &chain.Rules{}))
 	require.Equal(t, hexutil.Uint(1), ts.Logs()[1].Index)
 }
 
@@ -330,5 +349,20 @@ func TestFinalizeCallTxKeepsARecreatedEmptyAccountDeleted(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, exists)
 		})
+	}
+}
+
+func TestFinalizeCallTxAggregatesEachLogOnce(t *testing.T) {
+	ts := newVersionedCallState(state.NewNoopReader())
+	defer ts.Close()
+	for txIndex := range 3 {
+		ts.WithTxContext(0, txIndex)
+		ts.AddLog(&types.Log{Address: common.Address{byte(txIndex + 1)}})
+		require.NoError(t, FinalizeCallTx(ts, &chain.Rules{}))
+	}
+	logs := ts.Logs()
+	require.Len(t, logs, 3)
+	for i, l := range logs {
+		require.Equal(t, common.Address{byte(i + 1)}, l.Address, "log %d", i)
 	}
 }
