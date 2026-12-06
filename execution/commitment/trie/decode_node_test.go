@@ -19,6 +19,7 @@ package trie
 import (
 	"bytes"
 	"errors"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -178,22 +179,21 @@ func TestDecodeStateNode(t *testing.T) {
 // TestDecodeStateNodeRoundTrip: every node of random account and storage
 // tries decodes at its path, and no node with one bit flipped panics.
 func TestDecodeStateNodeRoundTrip(t *testing.T) {
-	rng := rand.New(rand.NewPCG(1, 1))
+	src := rand.NewChaCha8([32]byte{1})
+	rng := rand.New(src)
 	random := func(n int) []byte {
 		b := make([]byte, n)
-		for i := range b {
-			b[i] = byte(rng.Uint32())
-		}
+		_, _ = src.Read(b)
 		return b
 	}
 	source := New(common.Hash{})
 	nonces, values := map[string]uint64{}, map[string][]byte{}
 	for range 32 {
-		k := crypto.Keccak256(random(8))
+		k := random(32)
 		nonces[string(k)] = rng.Uint64() >> rng.IntN(64)
 		source.UpdateAccount(k, testAccount(nonces[string(k)], *uint256.NewInt(rng.Uint64())))
 		for range rng.IntN(32) {
-			slot := concat(k, crypto.Keccak256(random(8))...)
+			slot := concat(k, random(32)...)
 			v := random(1 + rng.IntN(32))
 			v[0] |= 1
 			source.Update(slot, v)
@@ -223,17 +223,18 @@ func TestDecodeStateNodeRoundTrip(t *testing.T) {
 		return n, err
 	}
 	tr := NewInMemoryTrie(NewHashNode(root[:]))
-	for k := range nonces {
+	// In key order, so that the flips replay from the seed.
+	for _, k := range slices.Sorted(maps.Keys(nonces)) {
 		require.NoError(t, tr.Resolve(nibblizeKey([]byte(k), false), resolve))
 		acc, ok := tr.GetAccount([]byte(k))
 		require.True(t, ok)
 		require.Equal(t, nonces[k], acc.Nonce)
 	}
-	for k, v := range values {
+	for _, k := range slices.Sorted(maps.Keys(values)) {
 		require.NoError(t, tr.Resolve(nibblizeKey([]byte(k), false), resolve))
 		got, ok := tr.Get([]byte(k))
 		require.True(t, ok)
-		require.Equal(t, v, got)
+		require.Equal(t, values[k], got)
 	}
 	require.Len(t, decoded, len(byHash))
 }
