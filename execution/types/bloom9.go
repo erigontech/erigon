@@ -141,19 +141,28 @@ func (rs Receipts) MergedBloom() Bloom {
 }
 
 func CreateBloom(receipts Receipts) Bloom {
-	var (
-		bin Bloom
-		buf [6]byte
-	)
+	var bin Bloom
 	for _, receipt := range receipts {
-		for _, log := range receipt.Logs {
-			bin.add(log.Address[:], &buf)
-			for i := range log.Topics {
-				bin.add(log.Topics[i][:], &buf)
-			}
-		}
+		bin.addLogs(receipt.Logs)
 	}
 	return bin
+}
+
+// Bloom returns the bloom filter of the logs' addresses and topics.
+func (logs Logs) Bloom() Bloom {
+	var bin Bloom
+	bin.addLogs(logs)
+	return bin
+}
+
+func (b *Bloom) addLogs(logs Logs) {
+	var buf [6]byte
+	for _, log := range logs {
+		b.add(log.Address[:], &buf)
+		for i := range log.Topics {
+			b.add(log.Topics[i][:], &buf)
+		}
+	}
 }
 
 // Bloom9 returns the bloom filter for the given data

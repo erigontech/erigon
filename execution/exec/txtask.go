@@ -57,6 +57,7 @@ type TxResult struct {
 
 	Receipt *types.Receipt
 	Logs    []*types.Log
+	Bloom   types.Bloom // of Logs, built with them
 
 	TraceFroms map[accounts.Address]struct{}
 	TraceTos   map[accounts.Address]struct{}
@@ -124,6 +125,7 @@ func (r *TxResult) CreateReceipt(txIndex int, cumulativeGasUsed uint64, firstLog
 		FirstLogIndexWithinBlock: firstLogIndex,
 	}
 	receipt.SetLogs(r.Logs)
+	receipt.Bloom = r.Bloom
 
 	for _, l := range receipt.Logs {
 		l.TxHash = receipt.TxHash
@@ -569,7 +571,8 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		}()
 
 		if result.Err == nil {
-			result.Logs = ts.GetLogs(t.TxIndex, t.TxHash(), t.BlockNumber(), t.BlockHash())
+			logs := ts.GetLogs(t.TxIndex, t.TxHash(), t.BlockNumber(), t.BlockHash())
+			result.Logs, result.Bloom = logs, logs.Bloom()
 		}
 
 	}
