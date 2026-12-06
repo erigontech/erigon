@@ -595,9 +595,6 @@ func (p *aggregationPoolImpl) slotIsStale(targetSlot uint64) bool {
 	if targetSlot >= currentSlot {
 		return false
 	}
-	endSlot := targetSlot + p.netConfig.AttestationPropagationSlotRange + 1
-	if p.beaconConfig.GetCurrentStateVersion(currentSlot / p.beaconConfig.SlotsPerEpoch).AfterOrEqual(clparams.DenebVersion) {
-		endSlot = (targetSlot/p.beaconConfig.SlotsPerEpoch + 2) * p.beaconConfig.SlotsPerEpoch
-	}
+	endSlot := clparams.GossipSlotWindowEndSlot(p.beaconConfig, p.netConfig, targetSlot, currentSlot)
 	return now.Add(-time.Duration(p.netConfig.MaximumGossipClockDisparity)).After(p.ethClock.GetSlotTime(endSlot))
 }

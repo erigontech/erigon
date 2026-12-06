@@ -50,7 +50,7 @@ var (
 
 // maxValidationEpoch is the newest epoch whose shuffling the head state's own RANDAO mix serves. The older edge is
 // the shared gossip slot window, which already ran, and a target checkpoint state serves the epochs it admits.
-func maxValidationEpoch(headState *state.CachingBeaconState, highestSeenSlot, currentSlot uint64, stallObserved bool) uint64 {
+func maxValidationEpoch(headState *state.CachingBeaconState, highestSeenSlot, currentSlot uint64, stallApplies bool) uint64 {
 	headEpoch := state.Epoch(headState)
 	currEpoch := headEpoch
 	clockEpoch := max(currentSlot, highestSeenSlot) / headState.BeaconConfig().SlotsPerEpoch
@@ -59,21 +59,19 @@ func maxValidationEpoch(headState *state.CachingBeaconState, highestSeenSlot, cu
 	}
 	// Shuffling for headEpoch+2 uses the head epoch's final RANDAO mix, provided no later block has been selected; a
 	// block that lost fork choice can still hold HighestSeen above the head for the whole stall.
-	if clockEpoch > headEpoch+1 && (stallObserved || highestSeenSlot <= headState.Slot()) {
+	if clockEpoch > headEpoch+1 && (stallApplies || highestSeenSlot <= headState.Slot()) {
 		currEpoch = headEpoch + 2
-		if stallObserved {
-			currEpoch = min(clockEpoch, forkchoice.StallHorizonEpoch(headEpoch))
+		if stallApplies {
+			currEpoch = forkchoice.StallHorizonEpoch(headEpoch)
 		}
 	}
 	return currEpoch
 }
 
-// stallWideningApplies reports whether the viewed head state is the selected head. The gossip gate checks this before
-// it admits messages during a stall; a submission that skips the gate must not widen the epoch range for a state that
-// the fork choice has not selected.
-func stallWideningApplies(syncedData synced_data.SyncedData, headRoot common.Hash) bool {
+func validationEpochBound(headState *state.CachingBeaconState, headRoot common.Hash, syncedData synced_data.SyncedData, fc forkchoice.ForkChoiceStorage, currentSlot, slot uint64) uint64 {
 	selectedRoot, _, ok := syncedData.SelectedHead()
-	return ok && selectedRoot == headRoot
+	stallApplies := ok && selectedRoot == headRoot && fc.StallObserved(currentSlot)
+	return maxValidationEpoch(headState, fc.HighestSeen(), max(currentSlot, slot), stallApplies)
 }
 
 // inGossipSlotWindow applies the [IGNORE] slot window that beacon_attestation_{subnet_id} and beacon_aggregate_and_proof
@@ -93,11 +91,7 @@ func inGossipSlotWindow(beaconCfg *clparams.BeaconChainConfig, netCfg *clparams.
 	if now.After(genesis) {
 		currentSlot = clock.GetSlotByTime(now)
 	}
-	endSlot := slot + netCfg.AttestationPropagationSlotRange + 1
-	if beaconCfg.GetCurrentStateVersion(currentSlot / beaconCfg.SlotsPerEpoch).AfterOrEqual(clparams.DenebVersion) {
-		endSlot = (slot/beaconCfg.SlotsPerEpoch + 2) * beaconCfg.SlotsPerEpoch
-	}
-	return !now.Add(-disparity).After(clock.GetSlotTime(endSlot))
+	return !now.Add(-disparity).After(clock.GetSlotTime(clparams.GossipSlotWindowEndSlot(beaconCfg, netCfg, slot, currentSlot)))
 }
 
 func beaconCommittee(
@@ -209,6 +203,7 @@ func attestationSignatureData(
 }
 
 type attestationService struct {
+	enableFastConfirmation bool
 	ctx                    context.Context
 	forkchoiceStore        forkchoice.ForkChoiceStorage
 	aggregationPool        aggregation.AggregationPool
@@ -247,8 +242,10 @@ func NewAttestationService(
 	netCfg *clparams.NetworkConfig,
 	emitters *beaconevents.EventEmitter,
 	batchSignatureVerifier *BatchSignatureVerifier,
+	enableFastConfirmation bool,
 ) AttestationService {
 	a := &attestationService{
+		enableFastConfirmation: enableFastConfirmation,
 		ctx:                    ctx,
 		forkchoiceStore:        forkchoiceStore,
 		aggregationPool:        aggregationPool,
@@ -352,10 +349,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		// If our head state is too far from the attestation epoch, committee
 		// computations will use a stale RANDAO mix and produce wrong results.
 		currentSlot := s.ethClock.GetCurrentSlot()
-		stallApplies := s.forkchoiceStore.StallObserved(currentSlot) && stallWideningApplies(s.syncedDataManager, headRoot)
-		// The message passed the shared gossip slot window, so an admitted slot up to the clock-disparity ahead
-		// counts toward the bound even without a stall signal.
-		if maxEpoch := maxValidationEpoch(headState, s.forkchoiceStore.HighestSeen(), max(currentSlot, slot), stallApplies); attEpoch > maxEpoch {
+		if maxEpoch := validationEpochBound(headState, headRoot, s.syncedDataManager, s.forkchoiceStore, currentSlot, slot); attEpoch > maxEpoch {
 			return fmt.Errorf("head epoch %d too far from attestation epoch %d (horizon=%d): %w",
 				state.Epoch(headState), attEpoch, maxEpoch, ErrIgnore)
 		}
@@ -529,7 +523,11 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		Pks:         [][]byte{pubKey[:]},
 		SendingPeer: att.Receiver,
 	}
+	applyVote := s.enableFastConfirmation && blockHeader.Slot <= slot
 	aggregateVerificationData.F = func() {
+		if applyVote {
+			s.forkchoiceStore.ProcessAttestingIndicies(attestation, []uint64{vIndex})
+		}
 		s.onVerifiedAttestation(vIndex, targetEpoch, attestation, att, aggregateVerificationData.VerifiedSignature(0))
 	}
 
@@ -564,10 +562,18 @@ func (s *attestationService) onVerifiedAttestation(vIndex, targetEpoch uint64, a
 	} else if err != nil && !errors.Is(err, aggregation.ErrIsSuperset) {
 		log.Warn("could not add attestation to the aggregation pool", "slot", attestation.Data.Slot, "err", err)
 	}
-	// send to subscribers
+	// FCR waits for the verification callbacks, so event delivery must not block them.
 	if att.Attestation != nil {
-		s.emitters.Operation().SendAttestation(att.Attestation)
+		if s.enableFastConfirmation {
+			s.emitters.Operation().TrySendAttestation(att.Attestation)
+		} else {
+			s.emitters.Operation().SendAttestation(att.Attestation)
+		}
 	} else if att.SingleAttestation != nil {
-		s.emitters.Operation().SendSingleAttestation(att.SingleAttestation)
+		if s.enableFastConfirmation {
+			s.emitters.Operation().TrySendSingleAttestation(att.SingleAttestation)
+		} else {
+			s.emitters.Operation().SendSingleAttestation(att.SingleAttestation)
+		}
 	}
 }

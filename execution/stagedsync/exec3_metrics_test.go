@@ -90,3 +90,36 @@ func TestCacheStatsLogIsTraceDuringForkValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestProgressCountsEachRunOnceAcrossTicks(t *testing.T) {
+	_, tx := temporaltest.NewTestTx(t)
+	quiet := log.New()
+	quiet.SetHandler(log.DiscardHandler())
+	doms, err := execctx.NewSharedDomains(t.Context(), tx, quiet)
+	require.NoError(t, err)
+	defer doms.Close()
+	pe := &parallelExecutor{txExecutor: txExecutor{
+		rs: state.NewStateV3Buffered(state.NewStateV3(doms, false, quiet)), doms: doms, logger: quiet,
+		progress:        NewProgress(0, 0, 0, "test", quiet),
+		taskExecMetrics: exec.NewWorkerMetrics(), blockExecMetrics: newBlockExecMetrics(),
+	}}
+	flush := func() { pe.progress.FlushReruns(&pe.txExecutor) }
+
+	for _, tick := range []struct {
+		publish       func()
+		kept, aborted int64
+	}{
+		{pe.LogExecution, 3, 1},
+		{pe.LogExecution, 1, 2},
+		{flush, 2, 5},
+		{flush, 0, 0},
+	} {
+		execs, repeats, aborts := sumExecMetric(mxExecsTotal), sumExecMetric(mxRepeatsTotal), sumExecMetric(mxDiscardsTotal, "abort")
+		pe.keptRuns.Add(tick.kept)
+		pe.reruns[rerunAbort].Add(tick.aborted)
+		tick.publish()
+		require.Equal(t, float64(tick.kept+tick.aborted), sumExecMetric(mxExecsTotal)-execs)
+		require.Equal(t, float64(tick.aborted), sumExecMetric(mxRepeatsTotal)-repeats)
+		require.Equal(t, float64(tick.aborted), sumExecMetric(mxDiscardsTotal, "abort")-aborts)
+	}
+}

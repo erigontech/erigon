@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -35,6 +36,13 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snapshotsync"
 )
+
+const stallProposerDutiesCacheSize = 32
+
+type stallDutiesKey struct {
+	headRoot common.Hash
+	epoch    uint64
+}
 
 type proposerDuties struct {
 	Pubkey         common.Bytes48 `json:"pubkey"`
@@ -73,6 +81,7 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 		dependentRoot  common.Hash
 		recentRoot     common.Hash
 		duties         []proposerDuties
+		cacheKey       *stallDutiesKey
 		optimistic     bool
 		useHistory     bool
 		stateToAdvance *state.CachingBeaconState
@@ -93,6 +102,14 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 			return err
 		}
 		optimistic = !isFinalized && a.forkchoiceStore.IsRootOptimistic(headRoot)
+		if beyondSeed && a.stallProposerDuties != nil {
+			key := stallDutiesKey{headRoot: headRoot, epoch: epoch}
+			if cached, ok := a.stallProposerDuties.Get(key); ok {
+				duties = slices.Clone(cached)
+				return nil
+			}
+			cacheKey = &key
+		}
 		duties = make([]proposerDuties, a.beaconChainCfg.SlotsPerEpoch)
 		if epoch < stateEpoch {
 			recentRoot, err = s.GetBlockRootAtSlot(expectedSlot + a.beaconChainCfg.SlotsPerEpoch - 1)
@@ -153,11 +170,11 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 			}
 			return nil, err
 		}
-		if len(stateToAdvance.GetActiveValidatorsIndices(epoch)) == 0 {
-			return nil, proposerDutiesUnavailable(epoch, stateEpoch)
-		}
 		if err := fillProposerDutiesFromState(duties, stateToAdvance, epoch, expectedSlot); err != nil {
 			return nil, err
+		}
+		if cacheKey != nil {
+			a.stallProposerDuties.Add(*cacheKey, slices.Clone(duties))
 		}
 	}
 
@@ -215,16 +232,12 @@ func (a *ApiHandler) copyHeadStateForDuties(s *state.CachingBeaconState) (*state
 }
 
 func fillProposerDutiesFromState(duties []proposerDuties, s *state.CachingBeaconState, epoch, expectedSlot uint64) error {
+	if len(s.GetActiveValidatorsIndices(epoch)) == 0 {
+		return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, fmt.Errorf("no active validators in epoch %d", epoch))
+	}
 	if s.Version() >= clparams.FuluVersion {
-		proposer, ok := s.ProposerIndexFromLookahead(expectedSlot)
-		if !ok {
+		if _, ok := s.ProposerIndexFromLookahead(expectedSlot); !ok {
 			return fmt.Errorf("proposer lookahead does not cover epoch %d", epoch)
-		}
-		// An empty active set can leave validator zero in Fulu's lookahead.
-		if s.Version() == clparams.FuluVersion &&
-			(proposer >= uint64(s.ValidatorLength()) || !s.ValidatorSet().Get(int(proposer)).Active(epoch)) &&
-			len(s.GetActiveValidatorsIndices(epoch)) == 0 {
-			return proposerDutiesUnavailable(epoch, state.Epoch(s))
 		}
 		return fillProposerDuties(duties, s.BeaconState, expectedSlot, func(i int) uint64 {
 			proposerIndex, _ := s.ProposerIndexFromLookahead(expectedSlot + uint64(i))
