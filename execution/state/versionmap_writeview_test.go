@@ -451,9 +451,28 @@ func TestVersionMapWriteView_ReleasePanics(t *testing.T) {
 	addr := getAddress(9)
 	keys := &WriteSet{}
 	keys.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 1})
-	view := NewVersionMapWriteView(keys, NewVersionMap(nil), 4)
-	require.Panics(t, view.ReleaseMaps, "a view would return the source's maps to the pool")
-	require.Panics(t, view.ReleaseAndReset)
+	for _, vm := range []*VersionMap{NewVersionMap(nil), nil} {
+		for _, view := range []*WriteSet{NewVersionMapWriteView(keys, vm, 4), NewVersionMapWriteView(keys, vm, 4).Filter(func(WriteHeader) bool { return true })} {
+			require.Panics(t, view.ReleaseMaps, "a view would return the source's maps to the pool")
+			require.Panics(t, view.ReleaseAndReset)
+		}
+	}
 	_, ok := keys.GetNonce(addr)
 	require.True(t, ok)
+}
+
+func TestVersionMapWriteView_MutatorsPanic(t *testing.T) {
+	t.Parallel()
+	addr := getAddress(10)
+	keys := &WriteSet{}
+	keys.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 1})
+	view := NewVersionMapWriteView(keys, NewVersionMap(nil), 4)
+	require.Panics(t, func() { view.DelNonce(addr) }, "a view would return the source's cell to the pool")
+	require.Panics(t, func() { view.SetNonce(addr, &VersionedWrite[uint64]{Val: 2}) })
+	require.Panics(t, func() { view.SetStorage(addr, accounts.NilKey, &VersionedWrite[uint256.Int]{}) })
+	require.Panics(t, func() { view.SetEmptyRemoval(addr, Version{}) })
+	require.Panics(t, func() { view.Finalize() })
+	vw, ok := keys.GetNonce(addr)
+	require.True(t, ok)
+	require.Equal(t, uint64(1), vw.Val)
 }

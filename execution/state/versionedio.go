@@ -1013,6 +1013,7 @@ type WriteSet struct {
 
 	vm    *VersionMap // see NewVersionMapWriteView
 	txIdx int
+	view  bool // the maps and values belong to another set
 }
 
 type vwArenas struct {
@@ -1050,8 +1051,8 @@ func (ws *WriteSet) ArenaBacked() bool { return ws != nil && ws.cells != nil }
 // future caller that passes the live set fails loudly instead of silently.
 // assertNotView guards the source set: a view shares its maps.
 func (ws *WriteSet) assertNotView(op string) {
-	if ws.vm != nil {
-		panic("WriteSet: " + op + " of a version-map view")
+	if ws.view {
+		panic("WriteSet: " + op + " of a view")
 	}
 }
 
@@ -1145,7 +1146,8 @@ func wsPutStorageOuter(m map[accounts.Address]map[accounts.StorageKey]*Versioned
 // writeSetPut lazily checks out a pooled map and inserts vw at addr.
 // First write per tx pays vwMapPool.Get (cheap); subsequent writes are
 // direct map insert.  ReleaseAndReset puts the map back on tx-finalize.
-func writeSetPut[T any](m *map[accounts.Address]*VersionedWrite[T], addr accounts.Address, vw *VersionedWrite[T], pool *vwMapPool[T]) {
+func writeSetPut[T any](ws *WriteSet, m *map[accounts.Address]*VersionedWrite[T], addr accounts.Address, vw *VersionedWrite[T], pool *vwMapPool[T]) {
+	ws.assertNotView("write")
 	if *m == nil {
 		*m = pool.get()
 	}
@@ -1153,42 +1155,43 @@ func writeSetPut[T any](m *map[accounts.Address]*VersionedWrite[T], addr account
 }
 
 func (ws *WriteSet) SetAddress(addr accounts.Address, vw *VersionedWrite[*accounts.Account]) {
-	writeSetPut(&ws.address, addr, vw, wsMapPoolAddress)
+	writeSetPut(ws, &ws.address, addr, vw, wsMapPoolAddress)
 }
 
 func (ws *WriteSet) SetBalance(addr accounts.Address, vw *VersionedWrite[uint256.Int]) {
-	writeSetPut(&ws.balance, addr, vw, wsMapPoolBalance)
+	writeSetPut(ws, &ws.balance, addr, vw, wsMapPoolBalance)
 }
 
 func (ws *WriteSet) SetNonce(addr accounts.Address, vw *VersionedWrite[uint64]) {
-	writeSetPut(&ws.nonce, addr, vw, wsMapPoolNonce)
+	writeSetPut(ws, &ws.nonce, addr, vw, wsMapPoolNonce)
 }
 
 func (ws *WriteSet) SetIncarnation(addr accounts.Address, vw *VersionedWrite[uint64]) {
-	writeSetPut(&ws.incarnation, addr, vw, wsMapPoolIncarnation)
+	writeSetPut(ws, &ws.incarnation, addr, vw, wsMapPoolIncarnation)
 }
 
 func (ws *WriteSet) SetSelfDestruct(addr accounts.Address, vw *VersionedWrite[bool]) {
-	writeSetPut(&ws.selfDestruct, addr, vw, wsMapPoolSelfDestruct)
+	writeSetPut(ws, &ws.selfDestruct, addr, vw, wsMapPoolSelfDestruct)
 }
 
 func (ws *WriteSet) SetCreateContract(addr accounts.Address, vw *VersionedWrite[bool]) {
-	writeSetPut(&ws.createContract, addr, vw, wsMapPoolCreateContract)
+	writeSetPut(ws, &ws.createContract, addr, vw, wsMapPoolCreateContract)
 }
 
 func (ws *WriteSet) SetCode(addr accounts.Address, vw *VersionedWrite[accounts.Code]) {
-	writeSetPut(&ws.code, addr, vw, wsMapPoolCode)
+	writeSetPut(ws, &ws.code, addr, vw, wsMapPoolCode)
 }
 
 func (ws *WriteSet) SetCodeHash(addr accounts.Address, vw *VersionedWrite[accounts.CodeHash]) {
-	writeSetPut(&ws.codeHash, addr, vw, wsMapPoolCodeHash)
+	writeSetPut(ws, &ws.codeHash, addr, vw, wsMapPoolCodeHash)
 }
 
 func (ws *WriteSet) SetCodeSize(addr accounts.Address, vw *VersionedWrite[int]) {
-	writeSetPut(&ws.codeSize, addr, vw, wsMapPoolCodeSize)
+	writeSetPut(ws, &ws.codeSize, addr, vw, wsMapPoolCodeSize)
 }
 
 func (ws *WriteSet) SetStorage(addr accounts.Address, key accounts.StorageKey, vw *VersionedWrite[uint256.Int]) {
+	ws.assertNotView("write")
 	if ws.storage == nil {
 		ws.storage = wsGetStorageOuter()
 	}
@@ -1274,6 +1277,7 @@ func (ws *WriteSet) Filter(keep func(WriteHeader) bool) *WriteSet {
 			}
 		}
 	}
+	out.view = ws.view
 	return out
 }
 
@@ -1282,6 +1286,7 @@ func (ws *WriteSet) Filter(keep func(WriteHeader) bool) *WriteSet {
 // filtered Snapshot. It operates on the write-set alone — no TransactionState —
 // so the parallel finalize can be driven straight from the recorded IO.
 func (ws *WriteSet) Finalize() *WriteSet {
+	ws.assertNotView("finalize")
 	ws.zeroSameTxCreateDestructStorage()
 	return ws.Snapshot()
 }
@@ -1392,6 +1397,7 @@ func (ws *WriteSet) SetContractRemoval(addr accounts.Address, version Version) {
 }
 
 func (ws *WriteSet) deleteAddr(addr accounts.Address) {
+	ws.assertNotView("delete")
 	delete(ws.address, addr)
 	delete(ws.balance, addr)
 	delete(ws.nonce, addr)
@@ -1813,6 +1819,7 @@ func (ws *WriteSet) ReleaseMaps() {
 // delCell drops addr's cell, returning it to its pool unless the set recycles
 // its own cells.
 func delCell[K comparable, T any](ws *WriteSet, m map[K]*VersionedWrite[T], k K, release func(*VersionedWrite[T])) {
+	ws.assertNotView("delete")
 	vw, ok := m[k]
 	if !ok {
 		return

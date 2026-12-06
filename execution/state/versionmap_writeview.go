@@ -21,7 +21,7 @@ func NewVersionMapWriteView(keys *WriteSet, vm *VersionMap, txIdx int) *WriteSet
 	if keys != nil {
 		view = *keys
 	}
-	view.vm, view.txIdx, view.cells = vm, txIdx, nil
+	view.vm, view.txIdx, view.cells, view.view = vm, txIdx, nil, true
 	return &view
 }
 
