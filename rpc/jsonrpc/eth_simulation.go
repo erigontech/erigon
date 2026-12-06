@@ -1041,9 +1041,9 @@ func (s *simulator) simulateCall(
 	_, storeEVM, cleanup := setupEVMTimeout(ctx, s.evmCallTimeout)
 	defer cleanup()
 
-	// A zero budget would read as no cap below.
+	// A zero budget would read as no cap below, so a used-up budget leaves the call no gas.
 	if s.gasBudget == 0 {
-		return nil, nil, nil, txValidationError(protocol.ErrGasLimitReached)
+		call.Gas = new(hexutil.Uint64)
 	}
 	globalGasCap := s.gasBudget
 	// sanitizeCall fills zero dynamic fees when the block has a base fee, even one overridden
@@ -1231,7 +1231,7 @@ func txValidationError(err error) error {
 		return &rpc.CustomError{Message: err.Error(), Code: rpc.ErrCodeInsufficientFunds}
 	case errors.Is(err, protocol.ErrIntrinsicGas):
 		return &rpc.CustomError{Message: err.Error(), Code: rpc.ErrCodeIntrinsicGas}
-	case errors.Is(err, protocol.ErrMaxInitCodeSizeExceeded):
+	case errors.Is(err, vm.ErrMaxInitCodeSizeExceeded):
 		return &rpc.CustomError{Message: err.Error(), Code: rpc.ErrCodeMaxInitCodeSizeExceeded}
 	}
 	return &rpc.CustomError{

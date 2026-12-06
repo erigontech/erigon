@@ -2107,3 +2107,64 @@ func TestSimulateV1HistoricalBaseMatchesSimulationAtBase(t *testing.T) {
 		}
 	}
 }
+
+// TestSimulateV1MaxInitCodeSize pins init code above the EIP-7954 limit to -38025, in both modes.
+func TestSimulateV1MaxInitCodeSize(t *testing.T) {
+	api := newAmsterdamSimulateAPI(t)
+	// Init code at the limit needs about 8.4M intrinsic gas.
+	api.GasCap = 30_000_000
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	gasLimit := hexutil.Uint64(30_000_000)
+	gas := hexutil.Uint64(10_000_000)
+	maxFee := (*hexutil.U256)(uint256.NewInt(10 * common.GWei))
+	for _, validation := range []bool{false, true} {
+		for _, size := range []int{params.MaxInitCodeSizeAmsterdam, params.MaxInitCodeSizeAmsterdam + 1} {
+			input := hexutil.Bytes(make([]byte, size))
+			call := ethapi.CallArgs{From: &simSender, Input: &input, Gas: &gas}
+			if validation {
+				call.MaxFeePerGas = maxFee
+			}
+			_, err := api.SimulateV1(context.Background(), SimulationRequest{Validation: validation, BlockStateCalls: []SimulatedBlock{{
+				BlockOverrides: &ethapi.BlockOverrides{GasLimit: &gasLimit}, StateOverrides: amsterdamSimulateOverrides(), Calls: []ethapi.CallArgs{call},
+			}}}, latest)
+			if size == params.MaxInitCodeSizeAmsterdam {
+				require.NoError(t, err, "validation %v", validation)
+			} else {
+				requireErrorCode(t, err, rpc.ErrCodeMaxInitCodeSizeExceeded)
+			}
+		}
+	}
+}
+
+// TestSimulateV1GasCapUsedUp checks that a call made after the request's gas budget is used up
+// fails its intrinsic gas check, as it does with 1 gas of the budget left.
+func TestSimulateV1GasCapUsedUp(t *testing.T) {
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	invalid := common.HexToAddress("0xfe")
+	code := hexutil.Bytes{byte(vm.INVALID)}
+	for _, left := range []uint64{0, 1} {
+		t.Run(fmt.Sprintf("left %d", left), func(t *testing.T) {
+			api := newAmsterdamSimulateAPI(t)
+			api.GasCap = 100_000
+			gas := hexutil.Uint64(api.GasCap - left)
+			// Simulation writes into the calls it is given, so each request gets its own.
+			spend := func() SimulatedBlock {
+				overrides := amsterdamSimulateOverrides()
+				(*overrides)[accounts.InternAddress(invalid)] = ethapi.Account{Code: &code}
+				return SimulatedBlock{StateOverrides: overrides, Calls: []ethapi.CallArgs{{From: &simSender, To: &invalid, Gas: &gas}}}
+			}
+			result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: []SimulatedBlock{spend()}}, latest)
+			require.NoError(t, err)
+			require.Equal(t, gas, result[0].Calls[0].GasUsed)
+
+			// The next call fails whether it takes the default gas or names its own.
+			for _, next := range []*hexutil.Uint64{nil, &gas} {
+				_, err = api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: []SimulatedBlock{
+					spend(), {Calls: []ethapi.CallArgs{{From: &simSender, To: &simRefunder, Gas: next}}},
+				}}, latest)
+				requireErrorCode(t, err, rpc.ErrCodeIntrinsicGas)
+				require.ErrorContains(t, err, fmt.Sprintf("have %d, want", left))
+			}
+		})
+	}
+}
