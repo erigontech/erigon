@@ -21,11 +21,23 @@ func TestCommitFailureMovesOwnershipToExecLoop(t *testing.T) {
 	pe.commits = newCommitQueue(t.Context())
 	result := &exec.TxResult{TxTask: newPoolUnitTask(be, 0).tv}
 
-	pe.commit(result) // no database: the in-order work panics
+	pe.commit(result) // the block is not registered: the in-order work fails
+
+	require.ErrorContains(t, (<-pe.commits.outcomes).err, "unknown block")
+	pe.commit(result)
+	require.Len(t, pe.commits.items[pe.commits.head:], 1, "a worker processed a result although the exec loop owns the queue")
+	require.Empty(t, pe.commits.outcomes)
+}
+
+func TestCommitPanicMovesOwnershipToExecLoop(t *testing.T) {
+	pe, be := newPoolUnit(t, 1)
+	pe.commits = newCommitQueue(t.Context())
+
+	pe.commit(&exec.TxResult{}) // no TxTask: the in-order work panics
 
 	require.ErrorContains(t, (<-pe.commits.outcomes).err, "in-order commit panic")
-	pe.commit(result)
-	require.Len(t, pe.commits.items, 1, "a worker processed a result although the exec loop owns the queue")
+	pe.commit(&exec.TxResult{TxTask: newPoolUnitTask(be, 0).tv})
+	require.Len(t, pe.commits.items[pe.commits.head:], 1, "a worker processed a result although the exec loop owns the queue")
 	require.Empty(t, pe.commits.outcomes)
 }
 
@@ -42,7 +54,21 @@ func TestBusyOwnerHandsQueueToExecLoopWhenEmpty(t *testing.T) {
 	require.True(t, q.owned, "the hand-over must keep the queue owned, now by the exec loop")
 	require.False(t, q.wanted)
 	pe.commit(&exec.TxResult{TxTask: newPoolUnitTask(be, 0).tv})
-	require.Len(t, q.items, 1, "a worker processed a result although the exec loop owns the queue")
+	require.Len(t, q.items[q.head:], 1, "a worker processed a result although the exec loop owns the queue")
+}
+
+func TestOwnCountsWaitingOutcomeAsOwned(t *testing.T) {
+	pe := &parallelExecutor{commits: newCommitQueue(t.Context())}
+	q := pe.commits
+	q.owned = true
+	q.outcomes <- commitOutcome{block: &blockResult{}} // the exec loop's own hand-over
+
+	require.False(t, q.own())
+	<-q.outcomes
+	pe.drainCommits()
+
+	require.Empty(t, q.outcomes, "the exec loop asked itself for a hand-over")
+	require.False(t, q.owned)
 }
 
 func TestExecLoopHoldsOneRequestWhileWorkerOwnsQueue(t *testing.T) {
@@ -76,10 +102,29 @@ func TestCommitQueueKeepsCapacityWhenEmptied(t *testing.T) {
 	pe := &parallelExecutor{commits: newCommitQueue(t.Context())}
 	q := pe.commits
 	q.owned = true
-	allocs := testing.AllocsPerRun(100, func() {
+	for _, backlog := range []int{1, 2, 3} {
+		allocs := testing.AllocsPerRun(100, func() {
+			for range backlog {
+				pe.commit(nil)
+			}
+			for range backlog {
+				pe.drainCommits()
+				<-q.outcomes
+			}
+		})
+		require.Zero(t, allocs, "backlog %d", backlog)
+	}
+}
+
+func TestCommitQueueCapacityBoundedWhenNeverEmpty(t *testing.T) {
+	pe := &parallelExecutor{commits: newCommitQueue(t.Context())}
+	q := pe.commits
+	q.owned = true
+	pe.commit(nil)
+	for range 1000 {
 		pe.commit(nil)
 		pe.drainCommits()
 		<-q.outcomes
-	})
-	require.Zero(t, allocs)
+	}
+	require.LessOrEqual(t, cap(q.items), 8)
 }

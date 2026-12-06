@@ -82,7 +82,7 @@ type taskPool struct {
 // Test hooks; nil in production.
 var (
 	poolOnRoTxOpen func()
-	poolOnRun      func(runs int)
+	poolOnRun      func(txIndex, runs int)
 )
 
 func newTaskPool(pe *parallelExecutor, base []*exec.WorkerContext) *taskPool {
@@ -258,7 +258,7 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 		}
 	}
 	if poolOnRun != nil {
-		poolOnRun(int(tv.Incarnation) + 1)
+		poolOnRun(tv.Index, int(tv.Incarnation)+1)
 	}
 	result := wk.w.RunTxTask(pt.tv)
 	// Occupancy accounting sums every incarnation's exec CPU (including aborts);
