@@ -106,7 +106,9 @@ fi
 # Every node in the swarm must agree, or the ones that kept them hide the
 # answer.
 if [[ -n "${SOAK_NO_PUBLIC_TRACKERS:-}" ]]; then
-  EXTRA_ARGS+=(--torrent.trackers.public.disable)
+  EXTRA_ARGS+=(--torrent.trackers.public=off)
+else
+  EXTRA_ARGS+=(--torrent.trackers.public=trust)
 fi
 
 exec "$BIN" \

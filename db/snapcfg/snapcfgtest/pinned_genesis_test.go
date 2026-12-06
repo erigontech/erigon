@@ -73,3 +73,47 @@ func TestEnsurePinnedGenesis_RefusesWithoutPreverified(t *testing.T) {
 	require.NoError(t, lerr)
 	require.False(t, present)
 }
+
+// In transition the release's preverified set stands in for the root, so the
+// pin follows the set a newer release ships.
+func TestPinnedGenesisInTransitionFollowsTheShippedSet(t *testing.T) {
+	chain := networkname.Hoodi
+	t.Cleanup(func() { _ = snapcfg.SetToml(chain, nil, false) })
+	dir := t.TempDir()
+
+	require.NoError(t, snapcfg.SetToml(chain, []byte(`"v1.0-000000-000500-headers.seg" = "aa"`), false))
+	_, err := snapcfg.PinnedGenesisFor(dir, chain, snapcfg.TrustPostureAuto)
+	require.NoError(t, err)
+
+	require.NoError(t, snapcfg.SetToml(chain, []byte(`
+"v1.0-000000-000500-headers.seg" = "aa"
+"v1.0-000500-001000-headers.seg" = "bb"
+`), false))
+	shipped := snapcfg.PreverifiedItems{
+		{Name: "v1.0-000000-000500-headers.seg", Hash: "aa"},
+		{Name: "v1.0-000500-001000-headers.seg", Hash: "bb"},
+	}
+	got, err := snapcfg.PinnedGenesisFor(dir, chain, snapcfg.TrustPostureAuto)
+	require.NoError(t, err)
+	require.Equal(t, shipped, got)
+	onDisk, _, err := snapcfg.LoadPinnedGenesis(dir)
+	require.NoError(t, err)
+	require.Equal(t, shipped, onDisk, "a restart under an older binary must not see the older pin")
+}
+
+func TestPinnedGenesisStrictKeepsTheFirstPin(t *testing.T) {
+	chain := networkname.Hoodi
+	t.Cleanup(func() { _ = snapcfg.SetToml(chain, nil, false) })
+	dir := t.TempDir()
+
+	require.NoError(t, snapcfg.SetToml(chain, []byte(`"v1.0-000000-000500-headers.seg" = "aa"`), false))
+	first, err := snapcfg.PinnedGenesisFor(dir, chain, snapcfg.TrustPostureStrict)
+	require.NoError(t, err)
+	require.NoError(t, snapcfg.SetToml(chain, []byte(`
+"v1.0-000000-000500-headers.seg" = "aa"
+"v1.0-000500-001000-headers.seg" = "bb"
+`), false))
+	got, err := snapcfg.PinnedGenesisFor(dir, chain, snapcfg.TrustPostureStrict)
+	require.NoError(t, err)
+	require.Equal(t, first, got)
+}

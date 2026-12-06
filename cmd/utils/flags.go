@@ -426,6 +426,12 @@ var (
 		Value: "",
 	}
 
+	SnapshotTrust = cli.StringFlag{
+		Name:  "snapshot.trust",
+		Usage: "\"auto\" runs a chain whose release ships a preverified set but no trust root in transition: the preverified set is canonical without votes, any peer may supply canonical files, and only publishers proven against --snapshot.trust-roots vote. \"strict\" demands a trust root everywhere. --snapshot.swarm-auth implies strict.",
+		Value: string(snapcfg.TrustPostureStrict),
+	}
+
 	SnapshotSignatureSuitesFlag = cli.StringFlag{
 		Name:  "snapshot.signature-suites",
 		Usage: "Override the chain's snapshot signature policy: the suite new identities are minted in first, then any further suites to accept — e.g. \"secp256k1+ml-dsa-44,secp256k1\" to mint post-quantum hybrid keys while still verifying classical ones. Empty uses the chain's own policy, which a fork inherits from its parent. Minting a suite without accepting it is refused, and accepting a weaker suite alongside a stronger one is what a migration looks like until the weaker one is dropped.",
@@ -901,9 +907,10 @@ var (
 		Name:  "torrent.trackers.disable",
 		Usage: "Disable conventional BitTorrent trackers",
 	}
-	TorrentNoPublicTrackers = cli.BoolFlag{
-		Name:  "torrent.trackers.public.disable",
-		Usage: "Do not announce to the built-in public trackers, while still using the trackers this swarm's own peers serve",
+	TorrentPublicTrackers = cli.StringFlag{
+		Name:  "torrent.trackers.public",
+		Usage: "Whether to announce to the built-in public trackers, which hold no grant and learn every info-hash this node holds: \"trust\", \"off\", or \"auto\", which trusts them only in the transition trust posture (see --snapshot.trust). The trackers this swarm's own granted peers serve are used either way.",
+		Value: "auto",
 	}
 	NoDownloaderFlag = cli.BoolFlag{
 		Name:  "no-downloader",
@@ -2352,6 +2359,11 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	cfg.Snapshot.TrustRoots = ctx.String(SnapshotTrustRoots.Name)
 	cfg.Snapshot.SignatureSuites = ctx.String(SnapshotSignatureSuitesFlag.Name)
 	cfg.Snapshot.SwarmAuth = swarmAuthFor(boolFlagOpt(ctx, &SnapshotSwarmAuthFlag), isFork)
+	posture, err := trustPostureFor(ctx.String(SnapshotTrust.Name), cfg.Snapshot.SwarmAuth)
+	if err != nil {
+		Fatalf("%v", err)
+	}
+	cfg.Snapshot.TrustPosture = posture
 	cfg.Snapshot.QuorumFloor = ctx.Int(SnapshotQuorumFlag.Name)
 	cfg.Snapshot.AdoptionPolicy = ctx.String(SnapshotAdoptionPolicyFlag.Name)
 	cfg.Snapshot.RevalidationPolicy = ctx.String(SnapshotRevalidationPolicyFlag.Name)
@@ -2519,6 +2531,10 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 			}
 		}
 		cfg.TorrentTrackerPort = ctx.Int(TorrentTrackerPortFlag.Name)
+		withholdPublic, err := withholdPublicTrackers(ctx.String(TorrentPublicTrackers.Name), chain, cfg.Snapshot.TrustPosture, cfg.Snapshot.SwarmAuth)
+		if err != nil {
+			Fatalf("%v", err)
+		}
 		downloaderCfg, err = downloadercfg.New(
 			nodeCtx,
 			cfg.Dirs,
@@ -2531,7 +2547,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 			ctx.Bool(DbWriteMapFlag.Name),
 			downloadercfg.NewCfgOpts{
 				DisableTrackers:          boolFlagOpt(ctx, &TorrentDisableTrackers),
-				NoPublicTrackers:         boolFlagOpt(ctx, &TorrentNoPublicTrackers),
+				NoPublicTrackers:         g.Some(withholdPublic),
 				EnableDHT:                boolFlagOpt(ctx, &TorrentEnableDHT),
 				DisableTCP:               boolFlagOpt(ctx, &DisableTCP),
 				SwarmAuth:                g.Some(cfg.Snapshot.SwarmAuth),
@@ -2741,6 +2757,35 @@ func MustGetStringFlagDownloaderRateLimit(value string) (_ g.Option[rate.Limit])
 // Converts flag value to an Option for packages that abstract over flag handling.
 // swarmAuthFor closes a fork's swarm unless the operator opens it: a fork's
 // own data concerns only its members.
+// trustPostureFor reads --snapshot.trust. A closed swarm admits no
+// unproven peer, so swarm auth is strict whatever the flag says.
+func trustPostureFor(flag string, swarmAuth bool) (snapcfg.TrustPosture, error) {
+	posture, err := snapcfg.ParseTrustPosture(flag)
+	if err != nil || swarmAuth {
+		return snapcfg.TrustPostureStrict, err
+	}
+	return posture, nil
+}
+
+// withholdPublicTrackers reads --torrent.trackers.public. A public tracker
+// holds no grant and learns every info-hash we hold, so auto trusts one only
+// in transition, where the swarm is the public one.
+func withholdPublicTrackers(mode, chain string, posture snapcfg.TrustPosture, swarmAuth bool) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "auto":
+		return swarmAuth || !snapcfg.InTransition(chain, posture), nil
+	case "trust":
+		if swarmAuth {
+			return true, fmt.Errorf("--torrent.trackers.public=trust contradicts --snapshot.swarm-auth: a closed swarm tells no outside tracker what it holds")
+		}
+		return false, nil
+	case "off":
+		return true, nil
+	default:
+		return true, fmt.Errorf("unknown --torrent.trackers.public %q: want auto, trust or off", mode)
+	}
+}
+
 func swarmAuthFor(flag g.Option[bool], isFork bool) bool {
 	return flag.UnwrapOr(isFork)
 }

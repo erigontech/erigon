@@ -650,7 +650,7 @@ func New(
 	var canonicalView *snapshotsync.CanonicalView
 	var canonicalGenesis snapcfg.PreverifiedItems
 	if config.Snapshot.P2PManifest || config.Snapshot.LifecycleDrivenByStorage {
-		canonicalGenesis, err = snapcfg.EnsurePinnedGenesis(dirs.Snap, chainConfig.ChainName)
+		canonicalGenesis, err = snapcfg.PinnedGenesisFor(dirs.Snap, chainConfig.ChainName, config.Snapshot.TrustPosture)
 		if err != nil {
 			return nil, fmt.Errorf("canonical genesis v0: %w", err)
 		}
@@ -1136,12 +1136,10 @@ func New(
 
 			// Consumer-side trust gate. Trust roots come from the
 			// compiled-in per-chain default (snapcfg.GetEmbeddedTrustRoots),
-			// overridden by --snapshot.trust-roots.
-			// A node with no trust root verifies no publisher credential, so
-			// no advertisement counts as a vote and the canonical view never
-			// grows past its pinned genesis. That is a stall with no error in
-			// it, so the missing root is refused here instead.
-			trust, terr := manifestexchange.TrustConfigFor(mxChainName, config.Snapshot.TrustRoots, config.Snapshot.IdentityLogDir,
+			// overridden by --snapshot.trust-roots. A missing root is refused
+			// except in transition (see snapcfg.InTransition).
+			posture := config.Snapshot.TrustPosture
+			trust, terr := manifestexchange.TrustConfigFor(mxChainName, config.Snapshot.TrustRoots, posture, config.Snapshot.IdentityLogDir,
 				filepath.Join(dirs.DataDir, "snapshot-logs.ratchet"),
 				filepath.Join(dirs.DataDir, "snapshot-documents"),
 				backend.components.Downloader, chainConfig.CutBlock)
@@ -1151,15 +1149,18 @@ func New(
 			if serr := mx.SetTrust(trust); serr != nil {
 				return nil, fmt.Errorf("configuring manifest_exchange trust gate: %w", serr)
 			}
-			logger.Info("manifest_exchange: trust gate enabled", "trust_roots", config.Snapshot.TrustRoots)
-			// The same roots and the same ratchet: two of either would
-			// advance apart over one set of logs.
-			swarmGate = &swarmauth.Gate{
-				Roots:       trust.Verifier.RootDIDs(),
-				RootLogs:    trust.Verifier.RootLogs(),
-				Command:     snapshotauth.CommandSwarmJoin,
-				Revocations: trust.Revocations,
-				Ratchet:     trust.Ratchet,
+			logger.Info("manifest_exchange: trust gate", "trust_roots", config.Snapshot.TrustRoots,
+				"transition", snapcfg.InTransition(mxChainName, posture), "verifying", trust != nil)
+			if trust != nil {
+				// The same roots and the same ratchet: two of either would
+				// advance apart over one set of logs.
+				swarmGate = &swarmauth.Gate{
+					Roots:       trust.Verifier.RootDIDs(),
+					RootLogs:    trust.Verifier.RootLogs(),
+					Command:     snapshotauth.CommandSwarmJoin,
+					Revocations: trust.Revocations,
+					Ratchet:     trust.Ratchet,
+				}
 			}
 
 			if err := mx.BindBus(ctx, bus, backend.components.Downloader, logger); err != nil {

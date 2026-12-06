@@ -91,6 +91,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.SnapshotIdentityBackup,
 	&utils.SnapshotIdentityLogs,
 	&utils.SnapshotTrustRoots,
+	&utils.SnapshotTrust,
 	&utils.SnapshotSignatureSuitesFlag,
 	&utils.SnapshotSwarmAuthFlag,
 	&utils.SnapshotQuorumFlag,
@@ -172,7 +173,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.TorrentDownloadSlotsFlag, // Deprecated (v3.0) - kept for backward compatibility, no effect
 	&utils.TorrentStaticPeersFlag,
 	&utils.TorrentDisableTrackers,
-	&utils.TorrentNoPublicTrackers,
+	&utils.TorrentPublicTrackers,
 	&utils.TorrentUploadRateFlag,
 	&utils.TorrentDownloadRateFlag,
 	&utils.TorrentWebseedDownloadRateFlag,
