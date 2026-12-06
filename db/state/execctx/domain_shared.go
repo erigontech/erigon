@@ -1511,7 +1511,7 @@ func (sd *SharedDomains) getLatest(domain kv.Domain, tx kv.TemporalTx, k []byte,
 		v = bytes.Clone(v)
 	}
 
-	// Execution rarely reads an absent account again: caching it costs more than it saves.
+	// An absent account read through SharedDomains is rarely read again: caching it costs more than it saves.
 	accountIsAbsent := domain == kv.AccountsDomain && len(v) == 0
 	// A bounded read observes a staged unwind, not stable committed state.
 	if willFill && !accountIsAbsent {
