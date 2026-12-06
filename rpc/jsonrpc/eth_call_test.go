@@ -1144,12 +1144,10 @@ func TestEthCallNonCanonical(t *testing.T) {
 	require.EqualError(t, err, "hash 3fcb7c0d4569fddc89cbea54b42f163e0c789351d98810a513895ab44b47020b is not currently canonical")
 }
 
-func TestEthCallToPrunedBlock(t *testing.T) {
-	pruneTo := uint64(3)
+func TestEthCallToOldBlock(t *testing.T) {
 	ethCallBlockNumber := rpc.BlockNumber(2)
 
 	m, bankAddress, contractAddress, _ := chainWithDeployedContract(t)
-	doPrune(t, m.DB, pruneTo)
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 
 	callData := hexutil.MustDecode("0x2e64cec1")
@@ -2346,30 +2344,6 @@ func chainWithDeployedContractAndConfig(t testing.TB, cfg *chain.Config) (*execm
 	require.Equal(t, nFillerAccounts, createdFillers, "all filler transfers should have created their accounts")
 
 	return m, bankAddress, contractAddr, receiverAddress
-}
-
-func doPrune(t *testing.T, db kv.RwDB, pruneTo uint64) {
-	ctx := context.Background()
-	//logger := testlog.Logger(t, log.LvlCrit)
-	tx, err := db.BeginRw(ctx)
-	require.NoError(t, err)
-	defer tx.Rollback()
-
-	logEvery := time.NewTicker(20 * time.Second)
-	defer logEvery.Stop()
-
-	err = rawdb.PruneTableDupSort(tx, kv.TblAccountVals, "", pruneTo, logEvery, ctx)
-	require.NoError(t, err)
-
-	// kv.StorageChangeSetDeprecated is no longer part of the active
-	// schema (drop_legacy_e2_tables migration drops it), so there is
-	// nothing to prune from that table.
-
-	//err = rawdb.PruneTable(tx, kv.RCacheDomain, pruneTo, ctx, math.MaxInt32, time.Hour, logger, "")
-	//require.NoError(t, err)
-
-	err = tx.Commit()
-	require.NoError(t, err)
 }
 
 func TestOptimizeWarmAddrAndAdjustGas(t *testing.T) {

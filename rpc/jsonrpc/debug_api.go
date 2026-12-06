@@ -976,11 +976,13 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 		return nil, errors.New("engine does not support full rules.Engine interface")
 	}
 	header := block.HeaderNoCopy()
-	ibs, blockCtx, _, chainRules, signer, err := transactions.ComputeBlockContext(ctx, engine, header, chainConfig, api._blockReader, nil, api._txNumReader, tx, -1)
+	ts, blockCtx, reader, chainRules, signer, err := transactions.ComputeBlockContext(ctx, engine, header, chainConfig, api._blockReader, nil, api._txNumReader, tx, -1)
 	if err != nil {
 		return nil, err
 	}
-	defer ibs.Close()
+	defer ts.Close()
+	// Each phase runs in its own state over the block's shared store, where FinalizeCallTxTo publishes its writes.
+	bs := ts.BlockState()
 
 	domains, err := newSnapshotCommitmentDomains(ctx, tx, log.Root())
 	if err != nil {
@@ -1005,11 +1007,14 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 	// The block is replayed only to learn which keys each transaction wrote; their values are
 	// read from history. The first root also folds the block's initial system call.
 	written := writtenKeys{keys: map[string]struct{}{}}
-	ibs.SetTxContext(blockNum, -1)
-	if err := protocol.InitializeBlockExecution(fullEngine, consensuschain.NewReader(chainConfig, tx, api._blockReader, log.Root()), header, chainConfig, ibs, log.Root(), nil); err != nil {
-		return nil, err
-	}
-	if err := ethapi.FinalizeCallTxTo(ibs, chainRules, &written); err != nil {
+	if err := func() error {
+		start := state.AcquireExec(reader, bs, blockNum, -1)
+		defer state.ReleasePooled(start)
+		if err := protocol.InitializeBlockExecution(fullEngine, consensuschain.NewReader(chainConfig, tx, api._blockReader, log.Root()), header, chainConfig, start, log.Root(), nil); err != nil {
+			return err
+		}
+		return ethapi.FinalizeCallTxTo(start, chainRules, &written)
+	}(); err != nil {
 		return nil, err
 	}
 	roots := make([]common.Hash, 0, len(block.Transactions()))
@@ -1018,17 +1023,20 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 		if err != nil {
 			return nil, err
 		}
-		ibs.SetTxContext(blockNum, i)
-		evm := vm.NewEVM(blockCtx, protocol.NewEVMTxContext(msg), ibs, chainConfig, vm.Config{})
-		storeEVM(evm)
-		gp := new(protocol.GasPool).AddGas(header.GasLimit).AddBlobGas(chainConfig.GetMaxBlobGasPerBlock(header.Time))
-		if _, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine); err != nil {
-			return nil, err
-		}
-		if evm.Cancelled() {
-			return nil, fmt.Errorf("execution aborted (timeout = %v)", api.evmCallTimeout)
-		}
-		if err := ethapi.FinalizeCallTxTo(ibs, chainRules, &written); err != nil {
+		if err := func() error {
+			cur := state.AcquireExec(reader, bs, blockNum, i)
+			defer state.ReleasePooled(cur)
+			evm := vm.NewEVM(blockCtx, protocol.NewEVMTxContext(msg), cur, chainConfig, vm.Config{})
+			storeEVM(evm)
+			gp := new(protocol.GasPool).AddGas(header.GasLimit).AddBlobGas(chainConfig.GetMaxBlobGasPerBlock(header.Time))
+			if _, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine); err != nil {
+				return err
+			}
+			if evm.Cancelled() {
+				return fmt.Errorf("execution aborted (timeout = %v)", api.evmCallTimeout)
+			}
+			return ethapi.FinalizeCallTxTo(cur, chainRules, &written)
+		}(); err != nil {
 			return nil, err
 		}
 		txNum := minTxNum + 1 + uint64(i)

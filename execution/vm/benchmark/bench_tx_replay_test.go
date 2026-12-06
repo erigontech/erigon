@@ -110,10 +110,10 @@ func newTxReplay(tb testing.TB, path string) *txReplay {
 
 // run executes the tx once on a pooled versioned state, as DoCall sets one up.
 func (r *txReplay) run(tb testing.TB) *evmtypes.ExecutionResult {
-	ibs := state.NewPooled(r.reader)
-	defer state.ReleasePooled(ibs)
-	ibs.SetTxContext(0, 0)
-	ibs.SetNoConflictDetection()
+	ts := state.NewPooled(r.reader)
+	defer state.ReleasePooled(ts)
+	ts.WithTxContext(0, 0)
+	ts.SetNoConflictDetection()
 	msg, err := r.txn.AsMessage(r.signer, &r.blockCtx.BaseFee, r.rules)
 	require.NoError(tb, err)
 	msg.SetCheckNonce(false)
@@ -121,7 +121,7 @@ func (r *txReplay) run(tb testing.TB) *evmtypes.ExecutionResult {
 	msg.SetCheckGas(false)
 	txCtx := protocol.NewEVMTxContext(msg)
 	vmConfig := vm.Config{NoBaseFee: true, NoReceipts: true, NoBAL: true}
-	evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(r.blockCtx, txCtx, vmConfig), txCtx, ibs, r.cfg, vmConfig)
+	evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(r.blockCtx, txCtx, vmConfig), txCtx, ts, r.cfg, vmConfig)
 	gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
 	res, err := protocol.ApplyMessage(evm, msg, gp, true, false, nil)
 	require.NoError(tb, err)

@@ -385,6 +385,20 @@ func TestTraceBlockSeesStateOverrides(t *testing.T) {
 	}
 }
 
+func TestTraceBlockRejectsInvalidOverridesBeforeWriting(t *testing.T) {
+	m, _, _ := gasTracingTestChain(t)
+	api := newDebugApiForTest(m)
+	storage := map[common.Hash]common.Hash{}
+	config := &tracersConfig.TraceConfig{StateOverrides: &ethapi.StateOverrides{
+		accounts.InternAddress(common.HexToAddress("0x2000")): {State: &storage, StateDiff: &storage},
+	}}
+	var buf bytes.Buffer
+	stream := jsonstream.New(&buf)
+	require.ErrorContains(t, api.TraceBlockByNumber(m.Ctx, 1, config, stream), "has both 'state' and 'stateDiff'")
+	require.NoError(t, stream.Flush())
+	require.Empty(t, buf.String())
+}
+
 func TestTraceTransactionSeesStateOverrides(t *testing.T) {
 	m, generated, _ := gasTracingTestChain(t)
 	api := newDebugApiForTest(m)
@@ -479,6 +493,40 @@ func TestTraceCallManySeesStateOverrides(t *testing.T) {
 	for i, trace := range traces[0] {
 		require.Equal(t, "execution reverted", trace.Error, "call %d", i)
 	}
+}
+
+func TestTraceCallManyRejectsInvalidPrecompileMoveBeforeWriting(t *testing.T) {
+	m, _, calls := gasTracingTestChain(t)
+	api := newDebugApiForTest(m)
+	moveTo := common.HexToAddress("0x3000")
+	config := &tracersConfig.TraceConfig{StateOverrides: &ethapi.StateOverrides{
+		accounts.InternAddress(common.HexToAddress("0x2000")): {MovePrecompileTo: &moveTo},
+	}}
+	var buf bytes.Buffer
+	stream := jsonstream.New(&buf)
+	err := api.TraceCallMany(m.Ctx, []Bundle{{Transactions: calls}}, StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(1), TransactionIndex: new(0)}, config, stream)
+	require.ErrorContains(t, err, "is not a precompile")
+	require.NoError(t, stream.Flush())
+	require.Empty(t, buf.String())
+}
+
+func TestTraceCallManyRejectsFirstBundlePrecompileMoveBeforeWriting(t *testing.T) {
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.PragueTime, cfg.OsakaTime, cfg.AmsterdamTime = common.NewUint64(100), common.NewUint64(100), common.NewUint64(100)
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: cfg, GasLimit: 60_000_000, Timestamp: 100}))
+	api := newDebugApiForTest(m)
+	moveTo := common.HexToAddress("0x3000")
+	config := &tracersConfig.TraceConfig{StateOverrides: &ethapi.StateOverrides{
+		accounts.InternAddress(common.BytesToAddress([]byte{0x0b})): {MovePrecompileTo: &moveTo},
+	}}
+	prePrague := hexutil.Uint64(99)
+	bundles := []Bundle{{Transactions: []ethapi.CallArgs{{To: &moveTo}}, BlockOverride: ethapi.BlockOverrides{Time: &prePrague}}}
+	var buf bytes.Buffer
+	stream := jsonstream.New(&buf)
+	err := api.TraceCallMany(m.Ctx, bundles, StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(0), TransactionIndex: new(0)}, config, stream)
+	require.ErrorContains(t, err, "is not a precompile")
+	require.NoError(t, stream.Flush())
+	require.Empty(t, buf.String())
 }
 
 func TestTraceBlockGasExcludesSystemChanges(t *testing.T) {

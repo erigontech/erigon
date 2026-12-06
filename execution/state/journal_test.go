@@ -77,8 +77,8 @@ func TestJournalDirtySymmetry(t *testing.T) {
 			ctx.RecordStorageCharge(addr, key)
 		}},
 		{"frameTransient", kindFrameTransient, func(j *journal) {
-			ibs := &TransactionState{journal: j, transientStorage: transientStorage{addr: &transientSlots{}}}
-			ibs.ResetFrameTransientStorage()
+			ts := &TransactionState{journal: j, transientStorage: transientStorage{addr: &transientSlots{}}}
+			ts.ResetFrameTransientStorage()
 		}},
 	}
 
@@ -173,15 +173,15 @@ func TestJournalResetDropsEntriesItReslicesPast(t *testing.T) {
 // TestJournalRevertDropsTheEntriesItTruncates pins the same for revert: the entries a
 // revert truncates must not keep their journalExtra pinned after a following Reset.
 func TestJournalRevertDropsTheEntriesItTruncates(t *testing.T) {
-	ibs := New(NewVersionedStateReader(0, ReadSet{}, nil, nil))
+	ts := New(NewVersionedStateReader(0, ReadSet{}, nil, nil))
 	addr := accounts.InternAddress(common.Address{1})
 
-	j := ibs.journal
+	j := ts.journal
 	for range 4 {
 		j.codeChange(addr, accounts.NewCode(make([]byte, 4096)), false)
 	}
 
-	j.revert(ibs, 2)
+	j.revert(ts, 2)
 	j.Reset()
 
 	for i, e := range j.entries[:cap(j.entries)] {
