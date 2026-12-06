@@ -28,6 +28,7 @@ set -u
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/sync-liveness.sh"
 
 DATADIR="${DATADIR:-/erigon/tmp/erigon-hoodi-soak.bkzAnZ}"
+REBUILD_STAGNATION_POLL_LIMIT="${REBUILD_STAGNATION_POLL_LIMIT:-24}"
 RPC="${RPC:-http://127.0.0.1:19545}"
 LOG="${LOG:-/tmp/erigon-hoodi.log}"
 LAUNCH_CMD="${LAUNCH_CMD:-scripts/erigon-launch-hoodi-soak.sh}"
@@ -169,8 +170,10 @@ force_perstep_commitment_rebuild() {
             stagnation=0
         else
             stagnation=$((stagnation + 1))
-            if [[ $stagnation -ge 10 ]]; then
-                echo "  rebuild: no head or download progress for 5m (head=$now dl=$dl_now)"
+            # Same bound as Phase 3: stay above Caplin's 5-minute
+            # stale-progress handover so its own recovery goes first.
+            if [[ $stagnation -ge $REBUILD_STAGNATION_POLL_LIMIT ]]; then
+                echo "  rebuild: no head or download progress for $((REBUILD_STAGNATION_POLL_LIMIT * 30))s (head=$now dl=$dl_now)"
                 return 1
             fi
         fi
@@ -309,19 +312,25 @@ echo "  launched pid=$ELPID"
 # wedged because Caplin's BlockCollector cache started ABOVE the
 # post-unwind head and the gap blocks weren't in snapshots. See
 # memory pin 2026-06-14-gate1-soak-architectural-fixes (bug 6).
-stage "Phase 3: wait for live tip (chain-cadence gate: delta in [1,5] for 2 consecutive polls, past_floor>0; stagnation stall=${SYNC_STAGNATION_POLL_LIMIT:-10} polls)"
+# Liveness: head or the snapshot file count must advance between polls.
+# Stagnation = no advancement for SYNC_STAGNATION_POLL_LIMIT consecutive
+# polls. The fail signal is stagnation, NOT a wall-clock timeout —
+# slow-but-progressing sync (e.g. 1k blk/min catching up from snapshot
+# tip to live) should be tolerated, not false-failed.
+# SYNC_HARD_DEADLINE_SEC is the backstop for a wedge the stagnation gate
+# somehow misses. See scripts/lib/sync-liveness.sh.
+#
+# The limit must stay above Caplin's own stale-progress recovery, which
+# abandons ForwardSync for ChainTipSync after 5 minutes of a frozen slot
+# on a pre-Gloas chain (forward_sync.go). At 10 polls the two were equal
+# and the harness won by 14 seconds, reporting a wedge the node was
+# about to clear by design. A stall only counts as a failure once the
+# node's own recovery has had its turn and still not moved.
+SYNC_STAGNATION_POLL_LIMIT="${SYNC_STAGNATION_POLL_LIMIT:-24}"
+SYNC_HARD_DEADLINE_SEC="${SYNC_HARD_DEADLINE_SEC:-14400}"
+stage "Phase 3: wait for live tip (chain-cadence gate: delta in [1,5] for 2 consecutive polls, past_floor>0; stagnation stall=${SYNC_STAGNATION_POLL_LIMIT} polls)"
 bootstrap_floor=0
 stable_count=0
-# Liveness: head or Caplin's execution-history download must advance
-# between polls. Stagnation = no advancement for
-# SYNC_STAGNATION_POLL_LIMIT consecutive polls (default 10 * 30s = 5
-# min of zero progress). The fail signal is stagnation, NOT a
-# wall-clock timeout — slow-but-progressing sync (e.g. 1k blk/min
-# catching up from snapshot tip to live) should be tolerated, not
-# false-failed. SYNC_HARD_DEADLINE_SEC is the backstop for a wedge the
-# stagnation gate somehow misses. See scripts/lib/sync-liveness.sh.
-SYNC_STAGNATION_POLL_LIMIT="${SYNC_STAGNATION_POLL_LIMIT:-10}"
-SYNC_HARD_DEADLINE_SEC="${SYNC_HARD_DEADLINE_SEC:-14400}"
 sync_end=$(( $(date +%s) + SYNC_HARD_DEADLINE_SEC ))
 liveness_reset
 while [[ $(date +%s) -lt $sync_end ]]; do
