@@ -108,6 +108,7 @@ type flatCallTracer struct {
 	ctx               *tracers.Context   // Holds tracer context data
 	interrupt         atomic.Bool        // Atomic flag to signal execution interruption
 	activePrecompiles []accounts.Address // Updated on tx start based on given rules
+	omittedDepth      int                // Depth of the call the trace omits with all calls under it; 0 if none
 }
 
 type flatCallTracerConfig struct {
@@ -154,12 +155,20 @@ func newFlatCallTracer(ctx *tracers.Context, cfg json.RawMessage) (*tracers.Trac
 
 // OnEnterV2 is called when EVM enters a new scope (via call, create or selfdestruct).
 func (t *flatCallTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to accounts.Address, precompile bool, input []byte, gas mdgas.MdGas, value uint256.Int, code []byte) {
-	if t.interrupt.Load() {
+	if t.interrupt.Load() || t.omittedDepth > 0 {
+		return
+	}
+	// Parity traces don't include CALL/STATICCALLs to precompiles. By default they are not recorded, so their data
+	// is neither kept nor counted. Under a state override the address can run code; its calls are omitted with it.
+	if depth > 0 && !t.config.IncludePrecompiles && !(t.tracer.frameTx != nil && depth == 1) &&
+		(vm.OpCode(typ) == vm.CALL || vm.OpCode(typ) == vm.STATICCALL) && slices.Contains(t.activePrecompiles, to) {
+		t.omittedDepth = depth
 		return
 	}
 	t.tracer.OnEnterV2(depth, typ, from, to, precompile, input, gas, value, code)
 
-	if depth == 0 {
+	// The call tracer keeps no frame once it stops, also when this call's input stops it.
+	if depth == 0 || t.tracer.interrupt.Load() {
 		return
 	}
 	// Child calls must have a value, even if it's zero.
@@ -174,31 +183,13 @@ func (t *flatCallTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasU
 	if t.interrupt.Load() {
 		return
 	}
-	t.tracer.OnExitV2(depth, output, gasUsed, err, reverted)
-
-	if depth == 0 {
-		return
-	}
-	// Parity traces don't include CALL/STATICCALLs to precompiles.
-	// By default we remove them from the callstack.
-	if t.config.IncludePrecompiles || (t.tracer.frameTx != nil && depth == 1) {
-		return
-	}
-	parent := t.tracer.callstack[len(t.tracer.callstack)-1]
-	if len(parent.Calls) == 0 {
-		return
-	}
-	var (
-		// call has been nested in parent
-		call = parent.Calls[len(parent.Calls)-1]
-		typ  = call.Type
-		to   = call.To
-	)
-	if typ == vm.CALL || typ == vm.STATICCALL {
-		if to != nil && t.isPrecompiled(*to) {
-			t.tracer.callstack[len(t.tracer.callstack)-1].Calls = parent.Calls[:len(parent.Calls)-1]
+	if t.omittedDepth > 0 {
+		if depth == t.omittedDepth {
+			t.omittedDepth = 0
 		}
+		return
 	}
+	t.tracer.OnExitV2(depth, output, gasUsed, err, reverted)
 }
 
 func (t *flatCallTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction, from accounts.Address) {
@@ -218,6 +209,9 @@ func (t *flatCallTracer) OnTxEndV2(receipt *types.Receipt, txnGasUsage mdgas.Txn
 
 // GetResult returns an empty json object.
 func (t *flatCallTracer) GetResult() (json.RawMessage, error) {
+	if p := t.tracer.reason.Load(); p != nil {
+		return nil, *p
+	}
 	if len(t.tracer.callstack) < 1 {
 		return nil, errors.New("invalid number of calls")
 	}
@@ -234,8 +228,9 @@ func (t *flatCallTracer) GetResult() (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The request can time out while the result is encoded.
 	if p := t.tracer.reason.Load(); p != nil {
-		return res, *p
+		return nil, *p
 	}
 	return res, nil
 }
@@ -244,12 +239,6 @@ func (t *flatCallTracer) GetResult() (json.RawMessage, error) {
 func (t *flatCallTracer) Stop(err error) {
 	t.tracer.Stop(err)
 	t.interrupt.Store(true)
-}
-
-// isPrecompiled returns whether the addr is a precompile.
-func (t *flatCallTracer) isPrecompiled(addr common.Address) bool {
-	addr1 := accounts.InternAddress(addr)
-	return slices.Contains(t.activePrecompiles, addr1)
 }
 
 func flatFromNested(input *callFrame, traceAddress []int, convertErrs bool, ctx *tracers.Context) (output []flatCallFrame, err error) {
