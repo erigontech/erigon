@@ -30,10 +30,18 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/abi/bind"
+	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/txnprovider/shutter/internal/contracts"
 	"github.com/erigontech/erigon/txnprovider/shutter/shuttercfg"
+)
+
+var (
+	errNoActiveKeyperSet        = errors.New("no active keyper set")
+	noActiveKeyperSetRevertData = hexutil.Encode(crypto.Keccak256([]byte("NoActiveKeyperSet()"))[:4])
 )
 
 type EonTracker interface {
@@ -173,8 +181,12 @@ func (et *KsmEonTracker) handleBlockEvent(blockEvent BlockEvent) error {
 	defer et.mu.Unlock()
 
 	blockNum := blockEvent.LatestBlockNum
+	if et.currentEon != nil && blockNum < et.currentEon.ActivationBlock {
+		et.recentEons.Delete(*et.currentEon)
+		et.currentEon = nil
+	}
 	eon, ok, err := et.readEonAtNewBlockEvent(blockNum)
-	if errors.Is(err, bind.ErrNoCode) {
+	if errors.Is(err, bind.ErrNoCode) || errors.Is(err, errNoActiveKeyperSet) {
 		// A reset or unwind can precede deployment, invalidating all cached eons.
 		et.currentEon = nil
 		et.recentEons.Clear(false)
@@ -237,6 +249,9 @@ func (et *KsmEonTracker) readEonAtNewBlockEvent(blockNum uint64) (_ Eon, _ bool,
 
 	eonIndex, err := et.ksmContract.GetKeyperSetIndexByBlock(callOpts, blockNum)
 	if err != nil {
+		if dataErr, ok := errors.AsType[rpc.DataError](err); ok && dataErr.ErrorData() == noActiveKeyperSetRevertData {
+			return Eon{}, false, errNoActiveKeyperSet
+		}
 		return Eon{}, false, fmt.Errorf("get keyper set index by block: %w", err)
 	}
 
