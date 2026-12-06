@@ -28,14 +28,12 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/consensuschain"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/misc"
-	protocolrules "github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/state"
 	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
@@ -43,7 +41,6 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
-	"github.com/erigontech/erigon/node/shards"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/jsonstream"
@@ -110,7 +107,12 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 	if err != nil {
 		return err
 	}
+	return api.traceStoredBlock(ctx, tx, hash, blockNumber, config, stream)
+}
 
+// traceStoredBlock traces the executed canonical block hash, read with its senders, on the history of its own
+// transactions, which must be kept.
+func (api *DebugAPIImpl) traceStoredBlock(ctx context.Context, tx kv.TemporalTx, hash common.Hash, blockNumber uint64, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
 	block, err := api.blockWithSenders(ctx, tx, hash, blockNumber)
 	if err != nil {
 		return err
@@ -122,7 +124,8 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 }
 
 // TraceBlock implements debug_traceBlock. It traces an RLP-encoded block on the state at the end of its parent,
-// which must be a canonical, executed block whose state history is kept. The block itself need not be known.
+// which must be a canonical, executed block whose state history is kept. The block itself need not be known; one
+// that is stored and canonical is traced as debug_traceBlockByHash traces it.
 func (api *DebugAPIImpl) TraceBlock(ctx context.Context, blob hexutil.Bytes, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
 	block := new(types.Block)
 	if err := rlp.DecodeBytes(blob, block); err != nil {
@@ -138,13 +141,29 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, blob hexutil.Bytes, con
 	}
 	defer tx.Rollback()
 
-	parentNum, parentHash, _, err := rpchelper.ResolveExecutedBlock(ctx, true, rpc.BlockNumberOrHashWithHash(block.ParentHash(), true), tx, api._blockReader)
+	parentNum, parentHash, parentIsLatest, err := rpchelper.ResolveExecutedBlock(ctx, true, rpc.BlockNumberOrHashWithHash(block.ParentHash(), true), tx, api._blockReader)
 	if err != nil {
 		return err
 	}
 	// The state reader is placed by the block number, so it must follow the parent.
 	if !header.Number.IsUint64() || header.Number.Uint64() != parentNum+1 {
 		return &rpc.InvalidParamsError{Message: fmt.Sprintf("block number %s does not follow parent block %d", header.Number.Dec(), parentNum)}
+	}
+	// The header of the canonical block passed the chain's own checks, so once the block is executed, and while
+	// its history is kept, it is traced as debug_traceBlockByHash traces it. The hash covers the header only, so
+	// the transactions must be the header's as well.
+	canonicalHash, _, err := api._blockReader.CanonicalHash(ctx, tx, parentNum+1)
+	if err != nil {
+		return err
+	}
+	if canonicalHash == block.Hash() && !parentIsLatest && types.DeriveSha(block.Transactions()) == header.TxHash {
+		err := api.checkBlockHistoryAvailable(ctx, tx, parentNum+1)
+		if err == nil {
+			return api.traceStoredBlock(ctx, tx, canonicalHash, parentNum+1, config, stream)
+		}
+		if !errors.Is(err, state.ErrPruned) {
+			return err
+		}
 	}
 	if err := api.checkPruneState(ctx, tx, parentNum); err != nil {
 		return err
@@ -153,14 +172,18 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, blob hexutil.Bytes, con
 	if err != nil {
 		return err
 	}
+	// AuRa stores the genesis epoch when block 1 starts, and here the header is the caller's.
+	if parentNum == 0 && chainConfig.Aura != nil {
+		return &rpc.InvalidParamsError{Message: "block 1 of an AuRa chain is traceable only as the stored canonical block"}
+	}
 	// The block context panics on a blob gas price that overflows.
 	if header.ExcessBlobGas != nil {
 		if _, err := misc.GetBlobGasPrice(chainConfig, *header.ExcessBlobGas, header.Time); err != nil {
 			return &rpc.InvalidParamsError{Message: err.Error()}
 		}
 	}
-	// Each transaction is traced with its own gas pool and no fee, so its gas is bounded here as in a valid
-	// block: by a gas limit that follows the parent's.
+	// The transactions are traced at no fee within the block's gas limit, so the limit is bounded here as in a
+	// valid block: it must follow the parent's.
 	parent, err := api._blockReader.Header(ctx, tx, parentHash, parentNum)
 	if err != nil {
 		return err
@@ -171,13 +194,8 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, blob hexutil.Bytes, con
 	if err := misc.VerifyParentGasLimit(chainConfig, parent, header); err != nil {
 		return &rpc.InvalidParamsError{Message: err.Error()}
 	}
-	for _, txn := range block.Transactions() {
-		if txn.GetGasLimit() > header.GasLimit {
-			return &rpc.InvalidParamsError{Message: fmt.Sprintf("transaction %x gas %d above block gas limit %d", txn.Hash(), txn.GetGasLimit(), header.GasLimit)}
-		}
-	}
-	// The transactions together are not bounded by the block's gas limit, so the timeout bounds the work and the
-	// size of the answer.
+	// The gas limit bounds neither the transactions that cannot run nor what a tracer writes for each step, so
+	// the timeout bounds the request and the size of the answer.
 	ctx, cancel := context.WithTimeout(ctx, api.evmCallTimeout)
 	defer cancel()
 	err = api.traceBlockTxns(ctx, tx, block, -1, config, stream)
@@ -226,23 +244,21 @@ func (api *DebugAPIImpl) traceBlockTxns(ctx context.Context, tx kv.TemporalTx, b
 	firstTxIndex := ts.TxnIndex()
 	bs, reader := ts.BlockState(), ts.StateReader()
 	// A block that is not stored runs its block-start system calls into a cache under the state overrides, as
-	// history holds them under the overrides for a stored block.
+	// history holds them under the overrides for a stored block, and its transactions share its gas limit, as
+	// in block execution.
+	var gp *protocol.GasPool
 	if stateTxIndex < 0 {
-		fullEngine, ok := engine.(protocolrules.Engine)
-		if !ok {
-			return errors.New("engine is not rules.Engine")
+		// Before Amsterdam a transaction traced without refunds is charged its whole gas limit, so those of a
+		// valid block would not fit the gas limit they share.
+		if config.NoRefunds != nil && *config.NoRefunds && !blockCtx.Rules(chainConfig).IsAmsterdam {
+			return &rpc.InvalidParamsError{Message: "NoRefunds is not supported before Amsterdam for a block traced on its parent"}
 		}
-		stateCache := shards.NewStateCache(32, 0 /* no limit */)
-		reader = state.NewCachedReader(reader, stateCache)
-		start := state.AcquireExec(reader, nil, blockCtx.BlockNumber, stateTxIndex)
-		err := protocol.InitializeBlockExecution(fullEngine, consensuschain.NewReader(chainConfig, tx, api._blockReader, log.Root()), block.HeaderNoCopy(), chainConfig, start, log.Root(), nil)
-		if err == nil {
-			err = ethapi.FinalizeCallTxTo(start, rules, state.NewCachedWriter(state.NewNoopWriter(), stateCache))
-		}
-		state.ReleasePooled(start)
+		stateCache, err := api.blockStartStateCache(tx, block.HeaderNoCopy(), chainConfig, rules, reader)
 		if err != nil {
 			return err
 		}
+		reader = state.NewCachedReader(reader, stateCache)
+		gp = protocol.NewGasPool(block.GasLimit(), chainConfig.GetMaxBlobGasPerBlock(block.Time()))
 	}
 
 	// State overrides are a property of the base view: they apply through a reader every
@@ -269,7 +285,7 @@ func (api *DebugAPIImpl) traceBlockTxns(ctx context.Context, tx kv.TemporalTx, b
 			defer state.ReleasePooled(cur)
 			cur.SetNoConflictDetection()
 			api.shareCodeByHash(cur)
-			usage := api.writeTxnTrace(ctx, stream, block, txnIndex, cur, blockCtx, rules, signer, config, chainConfig, precompiles)
+			usage := api.writeTxnTrace(ctx, stream, block, txnIndex, cur, blockCtx, rules, signer, config, chainConfig, precompiles, gp)
 			gasUsed.BlockExecution += usage.BlockExecutionGasUsed
 			gasUsed.BlockState += usage.BlockStateGasUsed
 			// Trace output can fail after execution. Finalize even then so the next
@@ -295,7 +311,7 @@ func (api *DebugAPIImpl) traceBlockTxns(ctx context.Context, tx kv.TemporalTx, b
 // A transaction's error is answered inside its own object; the block trace goes on.
 func (api *DebugAPIImpl) writeTxnTrace(ctx context.Context, s *jsonstream.Stream, block *types.Block, txnIndex int, ts *state.TransactionState,
 	blockCtx evmtypes.BlockContext, rules *chain.Rules, signer *types.Signer, config *tracersConfig.TraceConfig, chainConfig *chain.Config,
-	precompiles vm.PrecompiledContracts,
+	precompiles vm.PrecompiledContracts, gp *protocol.GasPool,
 ) (usage mdgas.TxnGasUsage) {
 	txn := block.Transactions()[txnIndex]
 	txnHash := txn.Hash()
@@ -312,7 +328,7 @@ func (api *DebugAPIImpl) writeTxnTrace(ctx context.Context, s *jsonstream.Stream
 			GasPrice:   *msg.GasPrice(),
 			BlobHashes: msg.BlobHashes(),
 		}
-		usage, err = transactions.TraceTx(ctx, api.engine(), txn, msg, blockCtx, txCtx, &block.HeaderNoCopy().Number, block.Hash(), txnIndex, ts, config, chainConfig, s, api.evmCallTimeout, precompiles)
+		usage, err = transactions.TraceTx(ctx, api.engine(), txn, msg, blockCtx, txCtx, &block.HeaderNoCopy().Number, block.Hash(), txnIndex, ts, config, chainConfig, s, api.evmCallTimeout, precompiles, gp)
 		return err
 	})
 	s.WriteObjectEnd()
@@ -435,7 +451,7 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 	// The message is never finalized.
 	cur.SetNoOrigins()
 	// Trace the transaction and return
-	_, err = transactions.TraceTx(ctx, engine, block.Transactions()[txnIndex], msg, blockCtx, txCtx, &block.HeaderNoCopy().Number, block.Hash(), txnIndex, cur, config, chainConfig, stream, api.evmCallTimeout, precompiles)
+	_, err = transactions.TraceTx(ctx, engine, block.Transactions()[txnIndex], msg, blockCtx, txCtx, &block.HeaderNoCopy().Number, block.Hash(), txnIndex, cur, config, chainConfig, stream, api.evmCallTimeout, precompiles, nil)
 	return err
 }
 
@@ -599,7 +615,7 @@ func (api *DebugAPIImpl) TraceCall(ctx context.Context, args ethapi.CallArgs, re
 	// The message is never finalized.
 	ts.SetNoOrigins()
 	// Trace the transaction and return
-	_, err = transactions.TraceTx(ctx, engine, transaction, msg, blockCtx, txCtx, nil, common.Hash{}, 0, ts, config, chainConfig, stream, api.evmCallTimeout, precompiles)
+	_, err = transactions.TraceTx(ctx, engine, transaction, msg, blockCtx, txCtx, nil, common.Hash{}, 0, ts, config, chainConfig, stream, api.evmCallTimeout, precompiles, nil)
 	return err
 }
 
@@ -700,7 +716,7 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 			txIndex++
 			txBlockCtx := blockCtx
 			txn.ZeroUnpricedBlobBaseFee(&txBlockCtx)
-			_, err = transactions.TraceTx(ctx, api.engine(), transaction, msg, txBlockCtx, txCtx, nil, common.Hash{}, txnIndex, cur, config, chainConfig, stream, api.evmCallTimeout, precompiles)
+			_, err = transactions.TraceTx(ctx, api.engine(), transaction, msg, txBlockCtx, txCtx, nil, common.Hash{}, txnIndex, cur, config, chainConfig, stream, api.evmCallTimeout, precompiles, nil)
 			if err != nil {
 				state.ReleasePooled(cur)
 				return err

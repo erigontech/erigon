@@ -66,7 +66,7 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 
 			s := jsonstream.Get(&outs[txnIndex])
 			defer jsonstream.Put(s)
-			usages[txnIndex] = api.writeTxnTrace(ctx, s, block, txnIndex, ts, blockCtx, rules, signer, config, chainConfig, nil)
+			usages[txnIndex] = api.writeTxnTrace(ctx, s, block, txnIndex, ts, blockCtx, rules, signer, config, chainConfig, nil, nil)
 			if err := s.Flush(); err != nil {
 				return err
 			}
