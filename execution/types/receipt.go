@@ -26,7 +26,6 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -156,16 +155,15 @@ func (r *Receipt) SetLogs(logs Logs) {
 // EncodeRLP implements rlp.Encoder, and flattens the consensus fields of a receipt
 // into an RLP stream. If no post state is present, byzantium fork is assumed.
 func (r *Receipt) EncodeRLP(w io.Writer) error {
-	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, r.Bloom, r.Logs}
 	if r.Type == LegacyTxType {
-		return rlp.Encode(w, data)
+		return r.encodeConsensus(w)
 	}
 	if r.Type != FrameTxType && !hasStandardReceiptPayload(r.Type) {
 		return ErrTxTypeNotSupported
 	}
 	buf := pool.GetBuffer()
 	defer pool.PutBuffer(buf)
-	if err := r.encodeTyped(data, buf); err != nil {
+	if err := r.encodeTyped(buf); err != nil {
 		return err
 	}
 	return rlp.Encode(w, buf.Bytes())
@@ -186,12 +184,55 @@ func (r *Receipt) EncodeRLP69(w io.Writer) error {
 }
 
 // encodeTyped writes the canonical encoding of a typed receipt to w.
-func (r *Receipt) encodeTyped(data *receiptRLP, w *bytes.Buffer) error {
+func (r *Receipt) encodeTyped(w *bytes.Buffer) error {
 	w.WriteByte(r.Type)
 	if r.Type == FrameTxType {
 		return rlp.Encode(w, &frameReceiptRLP{r.CumulativeGasUsed, r.Payer, r.FrameReceipts})
 	}
-	return rlp.Encode(w, data)
+	return r.encodeConsensus(w)
+}
+
+// encodeConsensus writes receiptRLP without reflection.
+func (r *Receipt) encodeConsensus(w io.Writer) error {
+	b := rlp.NewEncodingBuf()
+	defer b.Release()
+	status := r.statusEncoding()
+	logsSize := logsRLPSize(r.Logs)
+	size := rlp.StringLen(status) + rlp.U64Len(r.CumulativeGasUsed) + rlp.StringLen(r.Bloom[:]) + rlp.ListLen(logsSize)
+	if err := rlp.EncodeListPrefix(size, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeString(status, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeU64(r.CumulativeGasUsed, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeString(r.Bloom[:], w, b[:]); err != nil {
+		return err
+	}
+	return encodeLogsRLP(r.Logs, logsSize, w, b[:])
+}
+
+// logsRLPSize is the payload size of a log list; consensus and storage encode a log the same way.
+func logsRLPSize(logs []*Log) int {
+	size := 0
+	for _, l := range logs {
+		size += l.encodingSize()
+	}
+	return size
+}
+
+func encodeLogsRLP(logs []*Log, size int, w io.Writer, b []byte) error {
+	if err := rlp.EncodeListPrefix(size, w, b); err != nil {
+		return err
+	}
+	for _, l := range logs {
+		if err := l.encodeRLP(w, b); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // MarshalBinary returns the consensus encoding of the receipt.
@@ -202,9 +243,8 @@ func (r *Receipt) MarshalBinary() ([]byte, error) {
 	if r.Type != FrameTxType && !hasStandardReceiptPayload(r.Type) {
 		return nil, ErrTxTypeNotSupported
 	}
-	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, r.Bloom, r.Logs}
 	var buf bytes.Buffer
-	err := r.encodeTyped(data, &buf)
+	err := r.encodeTyped(&buf)
 	return buf.Bytes(), err
 }
 
@@ -477,51 +517,38 @@ func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
 		r.FirstLogIndexWithinBlock = uint32(r.Logs[0].Index)
 	}
 
-	s := storedReceiptScratchPool.Get().(*storedReceiptScratch)
-	defer s.release()
-
-	s.logs = slices.Grow(s.logs[:0], len(r.Logs))
-	for _, l := range r.Logs {
-		s.logs = append(s.logs, rlpStorageLog{Address: l.Address, Topics: l.Topics, Data: l.Data})
+	b := rlp.NewEncodingBuf()
+	defer b.Release()
+	status := (*Receipt)(r).statusEncoding()
+	logsSize := logsRLPSize(r.Logs)
+	size := rlp.U64Len(uint64(r.Type)) + rlp.StringLen(status) + rlp.U64Len(r.CumulativeGasUsed) +
+		rlp.U64Len(uint64(r.FirstLogIndexWithinBlock)) + rlp.ListLen(logsSize) +
+		rlp.U64Len(uint64(r.TransactionIndex)) + rlp.StringLen(r.ContractAddress[:]) + rlp.U64Len(r.GasUsed)
+	if err := rlp.EncodeListPrefix(size, w, b[:]); err != nil {
+		return err
 	}
-	s.rec = storedReceiptRLP{
-		Type:              r.Type,
-		PostStateOrStatus: (*Receipt)(r).statusEncoding(),
-		CumulativeGasUsed: r.CumulativeGasUsed,
-		FirstLogIndex:     r.FirstLogIndexWithinBlock,
-
-		Logs:             s.logs,
-		GasUsed:          r.GasUsed,
-		ContractAddress:  r.ContractAddress,
-		TransactionIndex: r.TransactionIndex,
+	if err := rlp.EncodeU64(uint64(r.Type), w, b[:]); err != nil {
+		return err
 	}
-	return rlp.Encode(w, &s.rec)
-}
-
-// storedReceiptScratch keeps the reflection encoder's input off the heap: the
-// encoder needs an addressable struct and a log slice, and a receipt is encoded
-// once per transaction executed.
-type storedReceiptScratch struct {
-	rec  storedReceiptRLP
-	logs []rlpStorageLog
-}
-
-var storedReceiptScratchPool = sync.Pool{New: func() any { return new(storedReceiptScratch) }}
-
-// maxPooledLogs bounds what one pooled scratch keeps alive; a receipt with an
-// outlier log count is not worth pinning its backing array in the pool.
-const maxPooledLogs = 1024
-
-// release drops the borrowed topic and data slices so a pooled scratch never
-// keeps a receipt's logs alive.
-func (s *storedReceiptScratch) release() {
-	if cap(s.logs) > maxPooledLogs {
-		s.logs = nil
-	} else {
-		clear(s.logs)
+	if err := rlp.EncodeString(status, w, b[:]); err != nil {
+		return err
 	}
-	s.rec = storedReceiptRLP{}
-	storedReceiptScratchPool.Put(s)
+	if err := rlp.EncodeU64(r.CumulativeGasUsed, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeU64(uint64(r.FirstLogIndexWithinBlock), w, b[:]); err != nil {
+		return err
+	}
+	if err := encodeLogsRLP(r.Logs, logsSize, w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeU64(uint64(r.TransactionIndex), w, b[:]); err != nil {
+		return err
+	}
+	if err := rlp.EncodeString(r.ContractAddress[:], w, b[:]); err != nil {
+		return err
+	}
+	return rlp.EncodeU64(r.GasUsed, w, b[:])
 }
 
 func decodeLogsForStorage(s *rlp.Stream) (Logs, error) {
@@ -640,9 +667,8 @@ func (rs Receipts) Copy() Receipts {
 // EncodeIndex encodes the i'th receipt to w.
 func (rs Receipts) EncodeIndex(i int, w *bytes.Buffer) {
 	r := rs[i]
-	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, r.Bloom, r.Logs}
 	if r.Type == LegacyTxType {
-		if err := rlp.Encode(w, data); err != nil {
+		if err := r.encodeConsensus(w); err != nil {
 			panic(err)
 		}
 		return
@@ -654,7 +680,7 @@ func (rs Receipts) EncodeIndex(i int, w *bytes.Buffer) {
 		// reach by sending one.
 		return
 	}
-	if err := r.encodeTyped(data, w); err != nil {
+	if err := r.encodeTyped(w); err != nil {
 		panic(err)
 	}
 }

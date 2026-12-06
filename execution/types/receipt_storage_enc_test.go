@@ -138,3 +138,51 @@ func TestDecodeLogsForStorageArenaBounded(t *testing.T) {
 	require.Less(t, grew, uint64(32*len(logList)),
 		"decoding %d bytes allocated %d", len(logList), grew)
 }
+
+// The receipt encoders must write the same bytes as the reflection encoding of the RLP structs.
+func TestReceiptEncodersMatchReflection(t *testing.T) {
+	t.Parallel()
+	long := bytes.Repeat([]byte{0xab}, 300)
+	logs := Logs{
+		{Address: common.HexToAddress("0x01"), Index: 5},
+		{Address: common.HexToAddress("0x02"), Topics: []common.Hash{{1}, {2}, {3}, {4}}, Data: long, Index: 6},
+		{Address: common.HexToAddress("0x03"), Topics: []common.Hash{{5}}, Data: []byte{0x7f}, Index: 7},
+	}
+	receipts := []*Receipt{
+		{Type: LegacyTxType, Status: ReceiptStatusSuccessful},
+		{Type: LegacyTxType, PostState: bytes.Repeat([]byte{9}, 32), CumulativeGasUsed: 1 << 40, Logs: logs[:1]},
+		{Type: DynamicFeeTxType, Status: ReceiptStatusFailed, CumulativeGasUsed: 127, GasUsed: 128, TransactionIndex: 300},
+		{Type: BlobTxType, Status: ReceiptStatusSuccessful, CumulativeGasUsed: 30_000_000, Logs: logs, GasUsed: 21_000,
+			ContractAddress: common.HexToAddress("0xdead"), TransactionIndex: 1, FirstLogIndexWithinBlock: 5},
+		{Type: AccessListTxType, Status: ReceiptStatusSuccessful, Logs: logs, FirstLogIndexWithinBlock: 0},
+	}
+	for i, r := range receipts {
+		r.Bloom = CreateBloom(Receipts{r})
+
+		want, err := rlp.EncodeToBytes(&receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, r.Bloom, r.Logs})
+		require.NoError(t, err)
+		var got bytes.Buffer
+		Receipts{r}.EncodeIndex(0, &got)
+		if r.Type != LegacyTxType {
+			want = append([]byte{r.Type}, want...)
+		}
+		require.Equal(t, want, got.Bytes(), "consensus encoding of receipt %d", i)
+
+		storageLogs := make([]rlpStorageLog, len(r.Logs))
+		for j, l := range r.Logs {
+			storageLogs[j] = rlpStorageLog{Address: l.Address, Topics: l.Topics, Data: l.Data}
+		}
+		firstLogIndex := r.FirstLogIndexWithinBlock
+		if firstLogIndex == 0 && len(r.Logs) > 0 {
+			firstLogIndex = uint32(r.Logs[0].Index)
+		}
+		want, err = rlp.EncodeToBytes(&storedReceiptRLP{
+			Type: r.Type, PostStateOrStatus: r.statusEncoding(), CumulativeGasUsed: r.CumulativeGasUsed, FirstLogIndex: firstLogIndex,
+			Logs: storageLogs, TransactionIndex: r.TransactionIndex, ContractAddress: r.ContractAddress, GasUsed: r.GasUsed,
+		})
+		require.NoError(t, err)
+		gotStorage, err := rlp.EncodeToBytes((*ReceiptForStorage)(r))
+		require.NoError(t, err)
+		require.Equal(t, want, gotStorage, "storage encoding of receipt %d", i)
+	}
+}
