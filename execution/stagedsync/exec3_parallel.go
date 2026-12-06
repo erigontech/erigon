@@ -117,16 +117,13 @@ type parallelExecutor struct {
 	blockExecutors map[uint64]*blockExecutor
 	// consumers is the fan-out registry (apply loop + commitment calculator), set
 	// before execLoop starts. The exec loop closes it on exit to drain the consumers.
-	consumers *resultStream
-	// unfoldedSize estimates the sd.mem growth, in bytes, of the state writes
-	// published to the apply loop and not yet folded. The batch-size cut adds it
-	// to the sd.mem size, so the cut does not depend on how far the apply loop got.
-	unfoldedSize atomic.Int64
-	maxBlockNum  uint64 // set before execLoop; exec loop exits when reached
-	accumulator  *shards.Accumulator
+	consumers   *resultStream
+	maxBlockNum uint64 // set before execLoop; exec loop exits when reached
+	accumulator *shards.Accumulator
 	// changesetWindowStart is the first block of the batch that must capture a
 	// changeset; blocks below it run without one.
 	changesetWindowStart uint64
+	unfoldedSize         atomic.Int64 // bytes published to the apply loop and not yet folded
 	// currentChangeSet is the block's changeset while it is being built: the exec
 	// loop creates it and saves it by hash, then the apply fold binds it transiently
 	// by hash under changesetMu and the committer's flush writes into its commitment
@@ -1479,10 +1476,8 @@ const (
 	execLoopExitStopAfter
 )
 
-// execLoopStop decides whether blockResult ends the batch or starts the
-// size-cut catch-up. The catch-up block always ends the batch: once unfolded
-// writes fold, the estimate can fall back under the limit.
 func (pe *parallelExecutor) execLoopStop(blockResult *blockResult, sizeCutPending bool) (terminal, startCatchup bool) {
+	// The estimate can fall back under the limit once unfolded writes fold.
 	if sizeCutPending {
 		return true, false
 	}
@@ -1498,9 +1493,7 @@ func (pe *parallelExecutor) execLoopStop(blockResult *blockResult, sizeCutPendin
 	return false, false
 }
 
-// unfoldedWriteSizeEstimate is the rough sd.mem growth, in bytes, of folding one
-// fixed-size state write: its key and value plus its share of the tx's receipt
-// and indexes. Code has no fixed size, so foldSizeEstimate adds its length.
+// unfoldedWriteSizeEstimate is the rough sd.mem growth, in bytes, of folding one fixed-size write.
 const unfoldedWriteSizeEstimate = 128
 
 func foldSizeEstimate(ws state.WriteSetView) int64 {
@@ -1515,7 +1508,7 @@ func (pe *parallelExecutor) batchSizeEstimate() uint64 {
 	// between is counted twice rather than missed.
 	unfolded := uint64(pe.unfoldedSize.Load())
 	if dbg.BatchCommitments {
-		return pe.rs.SizeEstimateBeforeCommitment() + 2*unfolded // BeforeCommitment doubles for commitment
+		return pe.rs.SizeEstimateBeforeCommitment() + 2*unfolded
 	}
 	return pe.rs.SizeEstimateAfterCommitment() + unfolded
 }
@@ -1781,8 +1774,7 @@ type txResult struct {
 	// isFinalize marks block-end writes and logs, which have no receipt.
 	// The apply loop indexes these logs without changing the receipt cache.
 	isFinalize bool
-	// foldSize is this result's share of parallelExecutor.unfoldedSize.
-	foldSize int64
+	foldSize   int64
 }
 
 // Block-STM model: workers own execution AND validation. Each worker flushes its

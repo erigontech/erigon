@@ -35,7 +35,6 @@ type WriteSetView interface {
 
 var _ WriteSetView = (*WriteSet)(nil)
 
-// CodeBytes is the total length of the code writes in ws.
 func CodeBytes(ws WriteSetView) int {
 	if !ws.hasPath(CodePath) {
 		return 0

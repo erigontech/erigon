@@ -303,8 +303,6 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 	require.Equal(t, 1, workerWrites.Count(), "the worker's write-set must stay as the worker left it")
 }
 
-// Code has no fixed size, so the batch-size estimate must count a published code
-// write by its length: otherwise the cut depends on when the apply loop folds it.
 func TestBatchSizeEstimateCountsUnfoldedCode(t *testing.T) {
 	defer func(p bool) { dbg.BatchCommitments = p }(dbg.BatchCommitments)
 	dbg.BatchCommitments = false
