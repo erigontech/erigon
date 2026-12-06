@@ -26,7 +26,7 @@ import (
 const benchRegistrySize = 200_000
 
 func benchRegistry() (*solid.ValidatorSet, solid.Uint64ListSSZ) {
-	validators := solid.NewValidatorSetWithLength(benchRegistrySize, benchRegistrySize)
+	validators := solid.NewValidatorSetWithLength(benchRegistrySize, benchRegistrySize, false)
 	balances := solid.NewUint64ListSSZ(benchRegistrySize)
 	for range benchRegistrySize {
 		balances.Append(32_000_000_000)

@@ -103,6 +103,7 @@ type pendingEnvelopeRetryBooking struct {
 }
 
 type ForkChoiceStore struct {
+	fastConfirmation       *fastConfirmationTracker
 	timeMs                 atomic.Uint64
 	highestSeen            atomic.Uint64
 	highestSeenRoot        atomic.Value // common.Hash
@@ -117,6 +118,8 @@ type ForkChoiceStore struct {
 	checkpointPromotionEpoch      uint64 // latest epoch whose start-of-epoch promotion was handled, guarded by mu
 
 	proposerBoostRoot              atomic.Value
+	proposerBoostResetSlot         uint64 // latest slot whose start reset proposerBoostRoot, guarded by mu
+	deferredSlotStarts             deferredSlotStarts
 	headHash                       common.Hash
 	headSlot                       uint64
 	headPayloadStatus              cltypes.PayloadStatus
@@ -829,6 +832,10 @@ func (f *ForkChoiceStore) GetEth1Hash(eth2Root common.Hash) common.Hash {
 func (f *ForkChoiceStore) GetFinalizedExecutionHash(eth2Root common.Hash) common.Hash {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
+	return f.finalizedExecutionHashLocked(eth2Root)
+}
+
+func (f *ForkChoiceStore) finalizedExecutionHashLocked(eth2Root common.Hash) common.Hash {
 	if bid := f.executionPayloadBid(eth2Root); bid != nil {
 		return bid.ParentBlockHash
 	}
@@ -1213,6 +1220,10 @@ func (f *ForkChoiceStore) IsPayloadVerified(blockRoot common.Hash) bool {
 		return false
 	}
 	return f.forkGraph.HasEnvelope(blockRoot) && !f.payloadExecutionHashInvalidated(blockRoot)
+}
+
+func (f *ForkChoiceStore) fullPayloadInvalid(root common.Hash) bool {
+	return f.IsEnvelopeRejected(root) || f.forkGraph.IsBlockInvalid(root) || f.payloadExecutionHashInvalidated(root)
 }
 
 func (f *ForkChoiceStore) payloadExecutionHashInvalidated(blockRoot common.Hash) bool {

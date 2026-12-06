@@ -92,6 +92,19 @@ func TestOverride_RejectsWithdrawals(t *testing.T) {
 	require.ErrorAs(t, err, &rpcErr)
 }
 
+func TestOverride_RejectsNumberAbove64Bits(t *testing.T) {
+	number := new(uint256.Int).Lsh(uint256.NewInt(1), 64)
+	number.AddUint64(number, 5)
+	o := BlockOverrides{Number: (*hexutil.U256)(number)}
+	ctx := evmtypes.BlockContext{BlockNumber: 99}
+	err := o.Override(&ctx)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "number")
+	var rpcErr *rpc.InvalidParamsError
+	require.ErrorAs(t, err, &rpcErr)
+	assert.Equal(t, uint64(99), ctx.BlockNumber)
+}
+
 func TestOverride_RejectsBlockHash(t *testing.T) {
 	hashes := map[uint64]common.Hash{1: {0x01}}
 	o := BlockOverrides{BlockHash: &hashes}

@@ -669,6 +669,8 @@ func resetWithoutChaindata(cmd *cobra.Command) *cobra.Command {
 				return dbstate.CompleteExecReset(datadir.Open(datadirCli), logger)
 			}
 		}
+		clearsCommitmentState = reset
+		defer func() { clearsCommitmentState = false }()
 		return runE(cmd, args)
 	}
 	return cmd
@@ -1057,7 +1059,7 @@ func stageExecReplay(db kv.TemporalRwDB, ctx context.Context, logger log.Logger)
 			if result.Err != nil {
 				return result.Err
 			}
-			txTask := result.Task.(*exec.TxTask)
+			txTask := result.TxTask
 			lastBlockNum = txTask.BlockNumber()
 			return nil
 		},

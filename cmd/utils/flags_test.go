@@ -70,7 +70,7 @@ func datadirWithState(t *testing.T, key []byte) datadir.Dirs {
 	db := mdbx.New(dbcfg.ChainDB, log.Root()).Path(dirs.Chaindata).MustOpen()
 	defer db.Close()
 	require.NoError(t, db.Update(context.Background(), func(tx kv.RwTx) error {
-		return tx.Put(kv.TblCommitmentVals, key, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 1})
+		return tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, key...), []byte{1})
 	}))
 	return dirs
 }
@@ -589,7 +589,7 @@ func runSetCommitmentV3(t *testing.T, dirs datadir.Dirs, chain string, logger lo
 		Flags: []cli.Flag{&flag, &chainTomlURL, &p2pManifest},
 		Action: func(_ context.Context, cmd *cli.Command) error {
 			snCfg := ethconfig.BlocksFreezing{ChainTomlURL: cmd.String(SnapChainTomlURLFlag.Name), P2PManifest: cmd.Bool(SnapP2PManifestFlag.Name)}
-			setCommitmentV3(context.Background(), cmd, dirs, chain, logger, snCfg)
+			setCommitmentV3(cmd, dirs, chain, logger, snCfg)
 			return nil
 		},
 	}
@@ -670,11 +670,6 @@ func TestSetCommitmentV3WarnsOnLegacyDatadir(t *testing.T) {
 	require.Contains(t, logs, "--"+ExperimentalCommitmentV3Flag.Name+"=false")
 	require.NotContains(t, logs, "seg reset", "a chain without published snapshots has no seg reset path")
 
-	chaindataOnly := datadirWithState(t, commitment.KeyCommitmentState)
-	v3, logs = run(chaindataOnly, "dev")
-	require.False(t, v3, "a datadir with legacy commitment in chaindata only is not fresh")
-	require.Contains(t, logs, warning)
-
 	_, logs = run(legacyDirs, "sepolia", "--"+ExperimentalCommitmentV3Flag.Name+"=false")
 	require.NotContains(t, logs, warning, "an explicit legacy choice must not warn")
 
@@ -697,23 +692,11 @@ func TestSetCommitmentV3WarnsOnLegacyDatadir(t *testing.T) {
 		})
 	}
 
-	for _, dirs := range []datadir.Dirs{datadirWith(t), datadirWith(t, "v3.0-commitment.0-1.kv")} {
+	for _, dirs := range []datadir.Dirs{datadirWith(t), datadirWith(t, "v3.0-commitment.0-1.kv"), datadirWithState(t, commitment.KeyCommitmentState)} {
 		v3, logs = run(dirs, "sepolia")
-		require.True(t, v3, "a fresh or v3 datadir must use commitment v3")
+		require.True(t, v3, "a datadir without legacy commitment files must use commitment v3")
 		require.NotContains(t, logs, warning, dirs.DataDir)
 	}
-}
-
-func TestSetCommitmentV3FollowsChaindata(t *testing.T) {
-	t.Setenv("ERIGON_COMMITMENT_V3", "")
-	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
-	run := func(dirs datadir.Dirs) bool {
-		statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3)
-		return runSetCommitmentV3(t, dirs, "mainnet", log.Root())
-	}
-
-	require.False(t, run(datadirWithState(t, commitment.KeyCommitmentState)), "a datadir with legacy commitment in chaindata only must use the legacy trie")
-	require.True(t, run(datadirWithState(t, commitment.KeyCommitmentV3State)), "a datadir with v3 commitment in chaindata only must use the v3 trie")
 }
 
 func TestSetCommitmentV3RejectsInvalidEnv(t *testing.T) {
