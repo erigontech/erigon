@@ -2222,7 +2222,8 @@ func (result *execResult) calcFees(
 // fee credits (and, generalized, any deferred credit).
 func emitResolvedBalance(aw *state.WriteSet, vm *state.VersionMap, addr accounts.Address, ver state.Version, txIndex int,
 	newBalance uint256.Int, acc *accounts.Account, nonceFallback uint64, codeHashInElse accounts.CodeHash,
-	netDestructed, selfdestructed, wasContract, skipValuesPath, isAmsterdam bool) *accounts.Account {
+	netDestructed, selfdestructed, wasContract, skipValuesPath, isAmsterdam bool,
+) *accounts.Account {
 	if selfdestructed && !wasContract {
 		aw.ClearSelfDestruct(addr, ver)
 	}
@@ -2348,7 +2349,11 @@ func applyDeferredCredits(credits map[accounts.Address]uint256.Int, version stat
 		}
 		reads.SetBalance(addr, state.VersionedRead[uint256.Int]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: acc.Balance})
 		balance := state.ResolveRelativeBalance(acc.Balance, amount, true)
-		writes.SetBalance(addr, &state.VersionedWrite[uint256.Int]{WriteHeader: state.WriteHeader{Address: addr, Path: state.BalancePath, Version: version}, Val: balance})
+		// A deferred credit targets a live account (creditMayDefer requires code or the
+		// coinbase), so it keeps its existing record — emit the balance only, through the
+		// same per-target resolver the fee credits use. The nonce shadow stays dormant: a
+		// live target's composed nonce already matches the floor, so none is emitted.
+		emitResolvedBalance(writes, vm, addr, version, version.TxIndex, balance, acc, acc.Nonce, acc.CodeHash, false, false, !acc.CodeHash.IsEmpty(), true, false)
 	}
 	return writes, nil
 }
