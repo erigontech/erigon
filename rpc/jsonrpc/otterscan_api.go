@@ -133,10 +133,8 @@ func (api *OtterscanAPIImpl) getTransactionByHash(ctx context.Context, tx kv.Tx,
 	}
 	blockHash := block.Hash()
 	transactions := block.Transactions()
-	if txnIndex, err := api.txnIndexInBlock(ctx, tx, blockNum, txNum); err == nil && txnIndex >= 0 && txnIndex < len(transactions) {
-		if txn := transactions[txnIndex]; txn != nil && txn.Hash() == hash {
-			return txn, block, blockHash, blockNum, uint64(txnIndex), nil
-		}
+	if txnIndex, err := api.txnIndexInBlock(ctx, tx, blockNum, txNum); err == nil && txnIndex < len(transactions) && transactions[txnIndex].Hash() == hash {
+		return transactions[txnIndex], block, blockHash, blockNum, uint64(txnIndex), nil
 	}
 	for i, transaction := range transactions {
 		if transaction.Hash() == hash {
