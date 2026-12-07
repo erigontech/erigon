@@ -158,9 +158,9 @@ func (e *EngineBlockDownloader) BadHeader(hash common.Hash) (BadHeaderEntry, boo
 
 // ValidAncestorForBadPayload looks for an encoded hash in the bad-block cache
 // before asking execution to encode a confirmed hash or check a parent.
-func (e *EngineBlockDownloader) ValidAncestorForBadPayload(ctx context.Context, entry BadHeaderEntry, parent common.Hash) (ValidAncestor, error) {
-	entry.parentHash = cmp.Or(entry.parentHash, parent)
-	pending := []BadHeaderEntry{entry}
+func (e *EngineBlockDownloader) ValidAncestorForBadPayload(ctx context.Context, start BadHeaderEntry, parent common.Hash) (ValidAncestor, error) {
+	start.parentHash = cmp.Or(start.parentHash, parent)
+	pending := []BadHeaderEntry{start}
 	seen := make(map[common.Hash]bool)
 	var confirmed common.Hash
 	parentsToCheck := make([]common.Hash, 0, 1)
@@ -168,7 +168,7 @@ func (e *EngineBlockDownloader) ValidAncestorForBadPayload(ctx context.Context, 
 	// requests replace entries while it runs.
 	for checked := 0; len(pending) > 0 && checked <= badHeaderCacheSize; checked++ {
 		last := len(pending) - 1
-		entry = pending[last]
+		entry := pending[last]
 		pending = pending[:last]
 		if entry.ancestor.encoded {
 			return entry.ancestor, nil

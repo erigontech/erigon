@@ -751,25 +751,24 @@ func (e *EngineServer) getQuickPayloadStatusIfPossible(ctx context.Context, bloc
 		return e.recordBadBlock(blockHash, parentHash, "invalid block number", ancestor, lookupErr)
 	}
 	// Check if we already determined if the hash is attributed to a previously received invalid header.
-	cachedErr := entry.ValidationErr
+	cachedReason := entry.ValidationErr
 	if bad {
 		e.logger.Warn(fmt.Sprintf("[%s] Previously known bad block", prefix), "hash", blockHash)
 	} else if newPayload {
 		entry, bad = e.blockDownloader.BadHeader(parentHash)
 		if bad {
 			e.logger.Warn(fmt.Sprintf("[%s] Previously known bad block", prefix), "hash", blockHash, "parentHash", parentHash)
-			cachedErr = ancestorRejected(parentHash, entry.ValidationErr)
+			cachedReason = ancestorRejected(parentHash, entry.ValidationErr)
 		}
 	}
 	if bad {
-		if cachedErr == "" {
-			// Callers use the rejection reason to classify the failure.
-			// Continue processing so validation can recover the specific error.
-			e.logger.Debug(fmt.Sprintf("[%s] bad-block cache hit has empty validation error; re-validating to re-derive category", prefix), "hash", blockHash)
-		} else {
+		if cachedReason != "" {
 			ancestor, lookupErr := e.blockDownloader.ValidAncestorForBadPayload(ctx, entry, parentHash)
-			return e.recordBadBlock(blockHash, parentHash, cachedErr, ancestor, lookupErr)
+			return e.recordBadBlock(blockHash, parentHash, cachedReason, ancestor, lookupErr)
 		}
+		// Callers use the rejection reason to classify the failure.
+		// Continue processing so validation can recover the specific error.
+		e.logger.Debug(fmt.Sprintf("[%s] bad-block cache hit has empty validation error; re-validating to re-derive category", prefix), "hash", blockHash)
 	}
 
 	// Only newPayload can return VALID here. A pending commit can still change the stored
@@ -1274,12 +1273,12 @@ func (e *EngineServer) validatedPayloadStatus(ctx context.Context, block *types.
 	return resp, nil
 }
 
-func (e *EngineServer) recordBadBlock(hash, parent common.Hash, reason string, ancestor engine_block_downloader.ValidAncestor, err error) (*engine_types.PayloadStatus, error) {
+func (e *EngineServer) recordBadBlock(hash, parent common.Hash, reason string, ancestor engine_block_downloader.ValidAncestor, lookupErr error) (*engine_types.PayloadStatus, error) {
 	// Cache the rejection even if the ancestor lookup fails. Body lookups by hash
 	// use the cache to report rejected bodies as missing.
 	latestValidHash := e.blockDownloader.ReportBadHeaderWithParent(hash, parent, ancestor, reason)
-	if err != nil {
-		return nil, err
+	if lookupErr != nil {
+		return nil, lookupErr
 	}
 	status := &engine_types.PayloadStatus{Status: engine_types.InvalidStatus, LatestValidHash: latestValidHash}
 	if reason != "" {

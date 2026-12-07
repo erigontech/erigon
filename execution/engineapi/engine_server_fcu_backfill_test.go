@@ -206,20 +206,20 @@ func TestForkchoiceBadBlockReturnsLatestValidHash(t *testing.T) {
 	powParent.Difficulty.SetUint64(1)
 	for name, tc := range map[string]struct {
 		parent              *types.Header
-		executorHead        common.Hash
+		checkpointHash      common.Hash
 		parentValidated     bool
 		wantLatestValidHash *common.Hash
 	}{
-		"parent":                           {parent: posParent, executorHead: posHash, wantLatestValidHash: &posHash},
-		"proof_of_work_parent":             {parent: powParent, executorHead: powParent.Hash(), wantLatestValidHash: new(common.Hash)},
-		"older_head":                       {parent: posParent, executorHead: common.Hash{0x42}},
-		"older_head_with_validated_parent": {parent: posParent, executorHead: common.Hash{0x42}, parentValidated: true, wantLatestValidHash: &posHash},
-		"unknown_head":                     {parent: posParent},
+		"checkpoint_matches_proof_of_stake_parent":   {parent: posParent, checkpointHash: posHash, wantLatestValidHash: &posHash},
+		"checkpoint_matches_proof_of_work_parent":    {parent: powParent, checkpointHash: powParent.Hash(), wantLatestValidHash: new(common.Hash)},
+		"different_checkpoint":                       {parent: posParent, checkpointHash: common.Hash{0x42}},
+		"different_checkpoint_with_validated_parent": {parent: posParent, checkpointHash: common.Hash{0x42}, parentValidated: true, wantLatestValidHash: &posHash},
+		"unknown_checkpoint":                         {parent: posParent},
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv, downloader, _, head := newForkchoiceResultServer(t, tc.parent, execmodule.ForkChoiceResult{
 				Status:          execmodule.ExecutionStatusBadBlock,
-				LatestValidHash: tc.executorHead,
+				LatestValidHash: tc.checkpointHash,
 				ValidationError: "invalid state root",
 			})
 
