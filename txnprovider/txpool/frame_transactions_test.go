@@ -1157,7 +1157,7 @@ func TestFramePoolFailedBlockUpdateWakesWaiters(t *testing.T) {
 		readErr := errors.New("state read failed")
 		change := newBlockChangeForAccounts(common.Hash{1}, 0, sender)
 		change.ChangeBatch[0].BlockHeight = height + 1
-		_, err := pool.applyBlockUpdate(change, TxnSlots{}, TxnSlots{}, TxnSlots{}, failingFrameCacheView{err: readErr}, nil)
+		_, err := pool.applyBlockUpdate(change, TxnSlots{}, TxnSlots{}, TxnSlots{}, failingFrameCacheView{err: readErr}, nil, 0)
 		require.ErrorIs(t, err, readErr)
 		require.Equal(t, height, pool.lastSeenBlock.Load())
 		synctest.Wait()

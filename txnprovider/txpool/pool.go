@@ -147,6 +147,8 @@ type TxPool struct {
 	pending                 *PendingPool
 	baseFee                 *SubPool
 	queued                  *SubPool
+	queuedSendersToRefresh  map[uint64]uint64
+	lastAnnouncedVersion    uint64
 	minedBlobTxnsByBlock    map[uint64][]*metaTxn            // (blockNum => slice): cache of recently mined blobs
 	minedBlobTxnsByHash     map[string]*metaTxn              // (hash => mt): map of recently mined blobs
 	isLocalLRU              *simplelru.LRU[string, struct{}] // txn_hash => is_local : to restore isLocal flag of unwinded transactions
@@ -263,6 +265,7 @@ func New(
 		pending:                 NewPendingSubPool(PendingSubPool, cfg.PendingSubPoolLimit),
 		baseFee:                 NewSubPool(BaseFeeSubPool, cfg.BaseFeeSubPoolLimit),
 		queued:                  NewSubPool(QueuedSubPool, cfg.QueuedSubPoolLimit),
+		queuedSendersToRefresh:  make(map[uint64]uint64),
 		newPendingTxns:          newTxns,
 		_stateCache:             cache,
 		senders:                 newSendersBatch(tracedSenders),
@@ -408,6 +411,10 @@ func (p *TxPool) OnNewBlock(ctx context.Context, stateChanges *remoteproto.State
 	}
 	defer coreTx.Rollback()
 	cache.OnNewBlock(stateChanges)
+	stateVersion, err := rawdb.GetStateVersion(coreTx)
+	if err != nil {
+		return err
+	}
 
 	var poolTx kv.Tx
 	if p.poolDB != nil {
@@ -426,8 +433,7 @@ func (p *TxPool) OnNewBlock(ctx context.Context, stateChanges *remoteproto.State
 	if err != nil {
 		return err
 	}
-
-	frames, err := p.applyBlockUpdate(stateChanges, unwindTxns, unwindBlobTxns, minedTxns, cacheView, poolTx)
+	frames, err := p.applyBlockUpdate(stateChanges, unwindTxns, unwindBlobTxns, minedTxns, cacheView, poolTx, stateVersion)
 	if err != nil {
 		return err
 	}
@@ -446,7 +452,7 @@ func (p *TxPool) OnNewBlock(ctx context.Context, stateChanges *remoteproto.State
 // applyBlockUpdate applies the announced state under the pool lock and returns
 // revalidation work that needs frame simulation after releasing it.
 func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, unwindTxns, unwindBlobTxns, minedTxns TxnSlots,
-	cacheView kvcache.CacheView, poolTx kv.Tx,
+	cacheView kvcache.CacheView, poolTx kv.Tx, stateVersion uint64,
 ) (frames frameRevalidationBatch, err error) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
@@ -579,7 +585,7 @@ func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, un
 	p.restoreFramesLocked(block, unwindFrames)
 
 	var announcements Announcements
-	announcements, err = p.addTxnsOnNewBlock(block, cacheView, stateChanges, unwindTxns, unwindCells)
+	announcements, err = p.addTxnsOnNewBlock(block, cacheView, stateChanges, unwindTxns, unwindCells, stateVersion)
 	if err != nil {
 		return frames, err
 	}
@@ -671,6 +677,7 @@ func (p *TxPool) forgetUnusedSenders(ids []uint64) {
 		if p.all.hasTxns(id) {
 			continue
 		}
+		delete(p.queuedSendersToRefresh, id)
 		delete(p.senderLastActivity, id)
 		if addr, ok := p.senders.senderID2Addr[id]; ok {
 			delete(p.senders.senderID2Addr, id)
@@ -2378,7 +2385,7 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, txns []txnAdmission, cells
 // activity. The pool publishes that height in lastSeenBlock only after the locked
 // part of the block update succeeds.
 func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView, stateChanges *remoteproto.StateChangeBatch,
-	newTxns TxnSlots, cells blobCells,
+	newTxns TxnSlots, cells blobCells, stateVersion uint64,
 ) (Announcements, error) {
 	if dbg.AssertEnabled {
 		for _, txn := range newTxns.Txns {
@@ -2404,9 +2411,6 @@ func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView,
 		for _, change := range changesList.Changes {
 			switch change.Action {
 			case remoteproto.Action_UPSERT, remoteproto.Action_UPSERT_CODE, remoteproto.Action_CODE, remoteproto.Action_REMOVE:
-				if change.Incarnation > 0 {
-					continue
-				}
 				addr := gointerfaces.ConvertH160toAddress(change.Address)
 				id, ok := p.senders.getID(addr)
 				if !ok {
@@ -2417,19 +2421,16 @@ func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView,
 		}
 	}
 
-	sendersToRefresh := map[uint64]struct{}{}
+	sendersToRefresh := map[uint64]uint64{}
 	if stateChanges.StateChangesIncomplete {
 		// Omitted account changes can leave mined transactions in the pool,
 		// so stale pooled costs can block frame payer reservations.
 		for senderID := range p.all.senderIDTxnCount {
-			sendersToRefresh[senderID] = struct{}{}
+			sendersToRefresh[senderID] = 0
 		}
 	} else {
-		// Recheck queued senders even without announced changes: stale state at
-		// admission can otherwise leave their transactions queued indefinitely.
-		for _, mt := range p.queued.best.ms {
-			sendersToRefresh[mt.TxnSlot.SenderID] = struct{}{}
-		}
+		// Refresh senders admitted into queued since the previous block.
+		maps.Copy(sendersToRefresh, p.queuedSendersToRefresh)
 	}
 
 	for senderID := range sendersWithActivity {
@@ -2447,7 +2448,17 @@ func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView,
 			return announcements, err
 		}
 	}
-
+	maps.DeleteFunc(p.queuedSendersToRefresh, func(_ uint64, requiredVersion uint64) bool {
+		return requiredVersion <= stateVersion
+	})
+	if stateVersion < stateChanges.StateVersionId {
+		for senderID := range sendersWithActivity {
+			if p.all.hasTxns(senderID) {
+				p.queuedSendersToRefresh[senderID] = max(p.queuedSendersToRefresh[senderID], stateChanges.StateVersionId)
+			}
+		}
+	}
+	p.lastAnnouncedVersion = stateChanges.StateVersionId
 	return announcements, nil
 }
 
@@ -2582,7 +2593,7 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 	// Restored frames wait outside the sub-pools until simulation establishes
 	// their payer reservation. New submissions must already have a validation result.
 	if mt.TxnSlot.TxType() != FrameTxnType || mt.TxnSlot.frameValidation != nil {
-		p.queued.Add(mt, "addLocked", p.logger)
+		p.addQueued(mt, "addLocked")
 	}
 	if blobHashes := mt.TxnSlot.GetBlobHashes(); len(blobHashes) > 0 {
 		t := p.totalBlobsInPool.Load()
@@ -2599,6 +2610,12 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 	return txpoolcfg.NotSet
 }
 
+func (p *TxPool) addQueued(mt *metaTxn, reason string) {
+	p.queued.Add(mt, reason, p.logger)
+	id := mt.TxnSlot.SenderID
+	p.queuedSendersToRefresh[id] = max(p.queuedSendersToRefresh[id], p.lastAnnouncedVersion)
+}
+
 // discardLocked removes the entry from the pool indexes and queues its database
 // row for deletion on flush. Finish iterating p.all before calling it.
 func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
@@ -2611,6 +2628,9 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 	delete(p.byHash, hashStr)
 	p.deletedTxns = append(p.deletedTxns, mt)
 	p.all.delete(mt, reason, p.logger)
+	if !p.all.hasTxns(mt.TxnSlot.SenderID) {
+		delete(p.queuedSendersToRefresh, mt.TxnSlot.SenderID)
+	}
 	p.discardReasonsLRU.Add(hashStr, reason)
 	if mt.TxnSlot.HasBlobs() {
 		blobHashes := mt.TxnSlot.GetBlobHashes()
@@ -3514,6 +3534,7 @@ func (p *TxPool) flushLocked(tx kv.RwTx) (err error) {
 		id := mt.TxnSlot.SenderID
 		idHash := mt.TxnSlot.IDHash[:]
 		if !p.all.hasTxns(id) {
+			delete(p.queuedSendersToRefresh, id)
 			delete(p.senderLastActivity, id)
 			addr, ok := p.senders.senderID2Addr[id]
 			if ok {

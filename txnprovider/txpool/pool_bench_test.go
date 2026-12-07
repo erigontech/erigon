@@ -174,6 +174,55 @@ func BenchmarkProcessRemoteTxns(b *testing.B) {
 	b.Logf("Final pool stats - pending: %d, baseFee: %d, queued: %d", pending, baseFee, queued)
 }
 
+func BenchmarkOnNewBlockQueuedSenders(b *testing.B) {
+	b.Run("committed", func(b *testing.B) {
+		benchmarkOnNewBlockQueuedSenders(b, false)
+	})
+	b.Run("precommit", func(b *testing.B) {
+		benchmarkOnNewBlockQueuedSenders(b, true)
+	})
+}
+
+func benchmarkOnNewBlockQueuedSenders(b *testing.B, precommit bool) {
+	const senderCount = 10_000
+
+	ctx := b.Context()
+	_, pool, _, coreDB := newTestPool(b, chain.TestChainOsakaConfig)
+	senders, txns := queuedSenderFixture(senderCount)
+	initial := newBlockChangeForAccounts(common.Hash{1}, 0, senders...)
+	initial.PendingBlockBaseFee = 100
+	initial.BlockGasLimit = 60_000_000
+	require.NoError(b, pool.OnNewBlock(ctx, initial, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(b, err)
+	require.Len(b, reasons, senderCount)
+	for _, reason := range reasons {
+		require.Equal(b, txpoolcfg.Success, reason)
+	}
+	require.Equal(b, senderCount, pool.queued.Len())
+	block := newBlockChangeForAccounts(common.Hash{2}, 0)
+	block.PendingBlockBaseFee = initial.PendingBlockBaseFee
+	block.BlockGasLimit = initial.BlockGasLimit
+	block.ChangeBatch[0].BlockHeight = 1
+	committedVersion := committedPoolTestVersion(b, ctx, coreDB)
+	if !precommit {
+		require.NoError(b, pool.OnNewBlock(ctx, block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if precommit {
+			block.StateVersionId = committedVersion + 1
+			block.ChangeBatch[0].BlockHeight++
+		}
+		require.NoError(b, pool.OnNewBlock(ctx, block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+		if precommit {
+			b.StopTimer()
+			committedVersion = commitPoolTestStateVersion(b, ctx, coreDB)
+			b.StartTimer()
+		}
+	}
+}
+
 func BenchmarkNonceRetryPrepare(b *testing.B) {
 	for _, tc := range []struct {
 		name, fork      string
