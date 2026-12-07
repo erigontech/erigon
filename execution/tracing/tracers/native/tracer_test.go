@@ -298,101 +298,49 @@ func TestCallTracerFastJSONWritesNullForExcludedPrecompileRoot(t *testing.T) {
 	require.Equal(t, "null", string(got))
 }
 
-func TestFlatCallTracerFastJSONMatchesGetResult(t *testing.T) {
-	to := accounts.InternAddress(common.HexToAddress("0xc0de"))
-	ecrecover := accounts.InternAddress(common.HexToAddress("0x01"))
+func TestFlatCallTracerBlockContext(t *testing.T) {
 	block := &tracers.Context{BlockHash: common.HexToHash("0xb1"), TxHash: common.HexToHash("0x71"), TxIndex: 7, BlockNumber: uint256.NewInt(99)}
-	for _, ctx := range []*tracers.Context{{}, block} {
-		for _, cfg := range []string{`{}`, `{"convertParityErrors":true,"includePrecompiles":true}`} {
-			tracer, err := tracers.New("flatCallTracer", ctx, json.RawMessage(cfg))
-			require.NoError(t, err)
-			tracer.OnTxStart(&tracing.VMContext{Rules: &chain.Rules{}},
-				types.NewTransaction(0, to.Value(), nil, 100_000, nil, []byte{1}), accounts.ZeroAddress)
-			tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, to, false, []byte{1}, mdgas.MdGas{Execution: 1000}, uint256.Int{}, nil)
-			// Each level has one call that goes a level deeper, then a fan of every frame type and failure kind: 300
-			// calls at the first and the deepest level, 9 in between.
-			n := 0
-			var call func(depth int)
-			call = func(depth int) {
-				if depth < 40 {
-					tracer.EmitEnter(depth, byte(vm.CALL), to, to, false, []byte{byte(depth)}, mdgas.MdGas{Execution: 900}, *uint256.NewInt(1), nil)
-					call(depth + 1)
-					tracer.EmitExit(depth, []byte{byte(depth)}, mdgas.MdGasUsage{Execution: 30}, nil, false)
-				}
-				fan := 9
-				if depth == 1 || depth == 40 {
-					fan = 300
-				}
-				for range fan {
-					n++
-					input, output := []byte{byte(n), 0xaa}, []byte{byte(n), 0xbb}
-					gas, used := mdgas.MdGas{Execution: 500}, mdgas.MdGasUsage{Execution: 20}
-					var failure error
-					switch n % 9 {
-					case 0:
-						tracer.EmitEnter(depth, byte(vm.CALL), to, to, false, input, gas, *uint256.NewInt(uint64(n)), nil)
-					case 1:
-						tracer.EmitEnter(depth, byte(vm.STATICCALL), to, to, false, input, gas, uint256.Int{}, nil)
-						failure = vm.ErrExecutionReverted
-					case 2:
-						tracer.EmitEnter(depth, byte(vm.DELEGATECALL), to, to, false, input, gas, uint256.Int{}, nil)
-						failure = vm.ErrOutOfGas
-					case 3:
-						tracer.EmitEnter(depth, byte(vm.CALLCODE), to, to, false, input, gas, uint256.Int{}, nil)
-						failure = vm.ErrInvalidJump
-					case 4:
-						tracer.EmitEnter(depth, byte(vm.CREATE), to, to, false, input, gas, uint256.Int{}, nil)
-					case 5:
-						tracer.EmitEnter(depth, byte(vm.CREATE2), to, to, false, input, gas, *uint256.NewInt(2), nil)
-						failure = vm.ErrMaxCodeSizeExceeded
-					case 6:
-						tracer.EmitEnter(depth, byte(vm.SELFDESTRUCT), to, accounts.ZeroAddress, false, []byte{}, mdgas.MdGas{}, *uint256.NewInt(3), nil)
-						output, used = []byte{}, mdgas.MdGasUsage{}
-					case 7:
-						tracer.EmitEnter(depth, byte(vm.STATICCALL), to, ecrecover, true, input, gas, uint256.Int{}, nil)
-					case 8:
-						tracer.EmitEnter(depth, byte(vm.CALL), to, to, false, input, gas, uint256.Int{}, nil)
-						failure = errors.New("invalid opcode: opcode 0xfe <a&b> \xff")
-					}
-					tracer.EmitExit(depth, output, used, failure, failure != nil)
-				}
-			}
-			call(1)
-			tracer.EmitExit(0, []byte{9}, mdgas.MdGasUsage{Execution: 100}, nil, false)
-			tracer.EmitTxEnd(&types.Receipt{GasUsed: 21_000}, mdgas.TxnGasUsage{}, nil)
-
-			want, err := tracer.GetResult()
-			require.NoError(t, err)
-			got, err := jsonstream.Marshal(fastJSON(tracer.MarshalFastJSONTo))
-			require.NoError(t, err)
-			require.Equal(t, string(want), string(got))
-			var frames []struct {
-				TraceAddress []int `json:"traceAddress"`
-			}
-			require.NoError(t, json.Unmarshal(got, &frames))
-			deepest := 0
-			for _, frame := range frames {
-				deepest = max(deepest, len(frame.TraceAddress))
-			}
-			require.Greater(t, len(frames), 850)
-			require.Equal(t, 40, deepest)
-
-			tracer.Stop(errors.New("stopped"))
-			var buf bytes.Buffer
-			s := jsonstream.New(&buf)
-			require.EqualError(t, tracer.MarshalFastJSONTo(s), "stopped")
-			require.Empty(t, s.Buffer(), "a stopped tracer writes nothing")
-		}
+	tracer, err := tracers.New("flatCallTracer", block, json.RawMessage(`{}`))
+	require.NoError(t, err)
+	tracer.OnTxStart(&tracing.VMContext{Rules: &chain.Rules{}},
+		types.NewTransaction(0, accounts.ZeroAddress.Value(), nil, 100_000, nil, nil), accounts.ZeroAddress)
+	tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{Execution: 1000}, uint256.Int{}, nil)
+	tracer.EmitEnter(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{Execution: 900}, uint256.Int{}, nil)
+	tracer.EmitExit(1, nil, mdgas.MdGasUsage{Execution: 30}, nil, false)
+	tracer.EmitExit(0, nil, mdgas.MdGasUsage{Execution: 100}, nil, false)
+	tracer.EmitTxEnd(&types.Receipt{GasUsed: 21_000}, mdgas.TxnGasUsage{}, nil)
+	res, err := tracer.GetResult()
+	require.NoError(t, err)
+	type blockFields struct {
+		BlockHash           common.Hash `json:"blockHash"`
+		BlockNumber         uint64      `json:"blockNumber"`
+		TransactionHash     common.Hash `json:"transactionHash"`
+		TransactionPosition uint64      `json:"transactionPosition"`
 	}
+	var frames []blockFields
+	require.NoError(t, json.Unmarshal(res, &frames))
+	want := blockFields{block.BlockHash, 99, block.TxHash, 7}
+	require.Equal(t, []blockFields{want, want}, frames)
+}
 
-	// A stopped tracer without calls returns the same error as GetResult.
+func TestFlatCallTracerFastJSONStopped(t *testing.T) {
+	stopped := errors.New("stopped")
 	tracer, err := tracers.New("flatCallTracer", &tracers.Context{}, json.RawMessage(`{}`))
 	require.NoError(t, err)
-	tracer.Stop(errors.New("stopped"))
+	tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	tracer.Stop(stopped)
+	_, err = tracer.GetResult()
+	require.ErrorIs(t, err, stopped)
+	s := jsonstream.New(nil)
+	require.ErrorIs(t, tracer.MarshalFastJSONTo(s), stopped)
+	require.Empty(t, s.Buffer(), "a stopped tracer writes nothing")
+
+	// Without calls, the stream returns the same error as GetResult.
+	tracer, err = tracers.New("flatCallTracer", &tracers.Context{}, json.RawMessage(`{}`))
+	require.NoError(t, err)
+	tracer.Stop(stopped)
 	_, want := tracer.GetResult()
 	require.Error(t, want)
-	var buf bytes.Buffer
-	s := jsonstream.New(&buf)
 	require.EqualError(t, tracer.MarshalFastJSONTo(s), want.Error())
 	require.Empty(t, s.Buffer(), "a trace without calls writes nothing")
 }

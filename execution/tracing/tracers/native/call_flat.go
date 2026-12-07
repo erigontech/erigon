@@ -223,19 +223,11 @@ func (t *flatCallTracer) GetResult() (json.RawMessage, error) {
 	if len(t.tracer.callstack) < 1 {
 		return nil, errors.New("invalid number of calls")
 	}
-
-	flat, err := flatFromNested(&t.tracer.callstack[0], []int{}, t.config.ConvertParityErrors, t.ctx)
-	if err != nil {
+	s := jsonstream.New(nil)
+	if err := t.writeFlatTrace(s); err != nil {
 		return nil, err
 	}
-	if t.tracer.frameTx != nil && flat[0].Result == nil {
-		flat[0].Result = newFlatCall(&t.tracer.callstack[0]).Result
-	}
-
-	res, err := json.Marshal(flat)
-	if err != nil {
-		return nil, err
-	}
+	res := s.Buffer()
 	if p := t.tracer.reason.Load(); p != nil {
 		return res, *p
 	}
@@ -250,6 +242,11 @@ func (t *flatCallTracer) MarshalFastJSONTo(s *jsonstream.Stream) error {
 	if p := t.tracer.reason.Load(); p != nil {
 		return *p
 	}
+	return t.writeFlatTrace(s)
+}
+
+// writeFlatTrace writes the flat trace as one JSON array.
+func (t *flatCallTracer) writeFlatTrace(s *jsonstream.Stream) error {
 	s.WriteArrayStart()
 	if err := t.writeFlatFrames(s, &t.tracer.callstack[0], []int{}); err != nil {
 		return err
@@ -258,16 +255,50 @@ func (t *flatCallTracer) MarshalFastJSONTo(s *jsonstream.Stream) error {
 	return nil
 }
 
-// writeFlatFrames writes the flat frame of input and then those of the calls under it, in flatFromNested's order. The
-// calls share one trace address slice, since each frame is encoded before the next call overwrites its last index.
+// Stop terminates execution of the tracer at the first opportune moment.
+func (t *flatCallTracer) Stop(err error) {
+	t.tracer.Stop(err)
+	t.interrupt.Store(true)
+}
+
+// isPrecompiled returns whether the addr is a precompile.
+func (t *flatCallTracer) isPrecompiled(addr common.Address) bool {
+	addr1 := accounts.InternAddress(addr)
+	return slices.Contains(t.activePrecompiles, addr1)
+}
+
+// writeFlatFrames writes the flat frame of input and then those of the calls under it. The calls share one trace
+// address slice, since each frame is encoded before the next call overwrites its last index.
 func (t *flatCallTracer) writeFlatFrames(s *jsonstream.Stream, input *callFrame, traceAddress []int) error {
-	frame, err := newFlatFrame(input, traceAddress, t.config.ConvertParityErrors, t.ctx)
-	if err != nil {
-		return err
+	var frame *flatCallFrame
+	switch input.Type {
+	case vm.CREATE, vm.CREATE2:
+		frame = newFlatCreate(input)
+	case vm.SELFDESTRUCT:
+		frame = newFlatSelfdestruct(input)
+	case vm.CALL, vm.STATICCALL, vm.CALLCODE, vm.DELEGATECALL:
+		frame = newFlatCall(input)
+	default:
+		return fmt.Errorf("unrecognized call frame type: %s", input.Type)
+	}
+
+	frame.TraceAddress = traceAddress
+	frame.Error = input.Error
+	frame.Subtraces = len(input.Calls)
+	fillCallFrameFromContext(frame, t.ctx)
+	if t.config.ConvertParityErrors {
+		convertErrorToParity(frame)
+	}
+
+	// Revert output contains useful information (revert reason).
+	// Otherwise discard result.
+	if input.Error != "" && input.Error != vm.ErrExecutionReverted.Error() {
+		frame.Result = nil
 	}
 	if len(traceAddress) == 0 && t.tracer.frameTx != nil && frame.Result == nil {
 		frame.Result = newFlatCall(input).Result
 	}
+
 	b, err := json.Marshal(frame)
 	if err != nil {
 		return err
@@ -284,66 +315,6 @@ func (t *flatCallTracer) writeFlatFrames(s *jsonstream.Stream, input *callFrame,
 		}
 	}
 	return nil
-}
-
-// Stop terminates execution of the tracer at the first opportune moment.
-func (t *flatCallTracer) Stop(err error) {
-	t.tracer.Stop(err)
-	t.interrupt.Store(true)
-}
-
-// isPrecompiled returns whether the addr is a precompile.
-func (t *flatCallTracer) isPrecompiled(addr common.Address) bool {
-	addr1 := accounts.InternAddress(addr)
-	return slices.Contains(t.activePrecompiles, addr1)
-}
-
-func flatFromNested(input *callFrame, traceAddress []int, convertErrs bool, ctx *tracers.Context) (output []flatCallFrame, err error) {
-	frame, err := newFlatFrame(input, traceAddress, convertErrs, ctx)
-	if err != nil {
-		return nil, err
-	}
-	output = append(output, *frame)
-	for i := range input.Calls {
-		childAddr := childTraceAddress(traceAddress, i)
-		flat, err := flatFromNested(&input.Calls[i], childAddr, convertErrs, ctx)
-		if err != nil {
-			return nil, err
-		}
-		output = append(output, flat...)
-	}
-
-	return output, nil
-}
-
-// newFlatFrame returns the flat frame of input alone, without the calls under it.
-func newFlatFrame(input *callFrame, traceAddress []int, convertErrs bool, ctx *tracers.Context) (*flatCallFrame, error) {
-	var frame *flatCallFrame
-	switch input.Type {
-	case vm.CREATE, vm.CREATE2:
-		frame = newFlatCreate(input)
-	case vm.SELFDESTRUCT:
-		frame = newFlatSelfdestruct(input)
-	case vm.CALL, vm.STATICCALL, vm.CALLCODE, vm.DELEGATECALL:
-		frame = newFlatCall(input)
-	default:
-		return nil, fmt.Errorf("unrecognized call frame type: %s", input.Type)
-	}
-
-	frame.TraceAddress = traceAddress
-	frame.Error = input.Error
-	frame.Subtraces = len(input.Calls)
-	fillCallFrameFromContext(frame, ctx)
-	if convertErrs {
-		convertErrorToParity(frame)
-	}
-
-	// Revert output contains useful information (revert reason).
-	// Otherwise discard result.
-	if input.Error != "" && input.Error != vm.ErrExecutionReverted.Error() {
-		frame.Result = nil
-	}
-	return frame, nil
 }
 
 func toHexUint64Ptr(v uint64) *hexutil.Uint64 {

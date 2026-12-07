@@ -28,7 +28,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
-	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
 type flatCallTrace struct {
@@ -80,10 +79,7 @@ func TestFlatCallTracerGethFixtures(t *testing.T) {
 			if cfg == nil {
 				cfg = json.RawMessage("{}")
 			}
-			tracer, res, _ := traceFixtureTx(t, "flatCallTracer", test.Genesis, test.Context, test.Input, cfg)
-			fast, err := jsonstream.Marshal(fastJSON(tracer.MarshalFastJSONTo))
-			require.NoError(t, err)
-			require.Equal(t, string(res), string(fast))
+			_, res, _ := traceFixtureTx(t, "flatCallTracer", test.Genesis, test.Context, test.Input, cfg)
 			var have, want []flatCallTrace
 			require.NoError(t, json.Unmarshal(res, &have))
 			wantBlob, err := json.Marshal(test.Result)
