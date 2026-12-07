@@ -63,6 +63,11 @@ type Config struct {
 	// Trust is the posture, as --snapshot.trust: auto lets a chain whose release ships a preverified
 	// set run without TrustRoots. Empty is strict.
 	Trust snapcfg.TrustPosture
+	// Webseeds are the webseed URLs, as --webseed takes them. Nil is the chain's known webseeds;
+	// empty is none.
+	Webseeds []string
+	// PublicTrackers is --torrent.trackers.public: auto, trust or off. Empty is auto.
+	PublicTrackers string
 	// QuorumFloor overrides the chain's quorum floor when positive.
 	QuorumFloor int
 	// IdentityLogDir holds the logs of did:scid trust roots.
@@ -103,7 +108,11 @@ func Start(ctx context.Context, cfg Config) (_ *Node, err error) {
 		return nil, err
 	}
 	n.closers = append(n.closers, chain.Close)
-	if n.Downloader, err = NewDownloader(ctx, cfg.Dirs, cfg.Chain.Name, TorrentConfig{}, logger); err != nil {
+	withholdPublic, err := snapcfg.WithholdPublicTrackers(cfg.PublicTrackers, cfg.Chain.Name, cfg.Trust, false)
+	if err != nil {
+		return nil, err
+	}
+	if n.Downloader, err = NewDownloader(ctx, cfg.Dirs, cfg.Chain.Name, TorrentConfig{Trackers: !withholdPublic, Webseeds: webseedsFor(ctx, cfg)}, logger); err != nil {
 		return nil, err
 	}
 	n.closers = append(n.closers, n.Downloader.Close)
@@ -217,6 +226,17 @@ type TorrentConfig struct {
 	// client's default.
 	MaxUnverifiedBytes int
 	SwarmAuth          g.Option[bool]
+	// Trackers announces to the public trackers, except under swarm auth.
+	Trackers bool
+	Webseeds []string
+}
+
+func webseedsFor(ctx context.Context, cfg Config) []string {
+	if cfg.Webseeds != nil {
+		return cfg.Webseeds
+	}
+	known, _ := snapcfg.Webseeds(ctx, cfg.Chain.Name)
+	return known
 }
 
 type Downloader struct {
@@ -225,15 +245,15 @@ type Downloader struct {
 	Provider *downloader.Provider
 }
 
-// NewDownloader returns a downloader that finds its torrent peers only among the node's devp2p
-// peers: DHT and trackers are off.
+// NewDownloader returns a downloader that finds its torrent peers among the node's devp2p peers,
+// and through trackers when tc asks for them. The DHT is off.
 func NewDownloader(ctx context.Context, dirs datadir.Dirs, chainName string, tc TorrentConfig, logger log.Logger) (*Downloader, error) {
-	cfg, err := downloadercfg.New(ctx, dirs, "", log.LvlInfo, tc.ListenPort, 20, nil, chainName, false, downloadercfg.NewCfgOpts{SwarmAuth: tc.SwarmAuth})
+	cfg, err := downloadercfg.New(ctx, dirs, "", log.LvlInfo, tc.ListenPort, 20, tc.Webseeds, chainName, false, downloadercfg.NewCfgOpts{SwarmAuth: tc.SwarmAuth})
 	if err != nil {
 		return nil, err
 	}
 	cfg.ClientConfig.NoDHT = true
-	cfg.ClientConfig.DisableTrackers = true
+	cfg.ClientConfig.DisableTrackers = !tc.Trackers
 	cfg.ClientConfig.Seed = true
 	if tc.MaxUnverifiedBytes > 0 {
 		cfg.ClientConfig.MaxUnverifiedBytes = int64(tc.MaxUnverifiedBytes)

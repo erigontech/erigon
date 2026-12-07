@@ -22,12 +22,17 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/anacrolix/torrent/tracker/shared"
+	"github.com/anacrolix/torrent/tracker/udp"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/crypto"
@@ -42,6 +47,7 @@ import (
 	"github.com/erigontech/erigon/node/components/snapshotauth"
 	"github.com/erigontech/erigon/node/components/snapshotauth/scid"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
+	"github.com/erigontech/erigon/node/components/tracker"
 	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/nodecfg"
 	"github.com/erigontech/erigon/p2p"
@@ -205,6 +211,52 @@ func TestStartInTransitionFetchesACanonicalFileNobodyOffers(t *testing.T) {
 	require.Equal(t, name, got[0].Name)
 }
 
+func TestStartInTransitionFindsASeederThroughATracker(t *testing.T) {
+	snapcfg.EmbeddedTrustRoots[networkname.Test] = ""
+	t.Cleanup(func() { delete(snapcfg.EmbeddedTrustRoots, networkname.Test) })
+	trk, err := tracker.Start(t.Context(), "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = trk.Close() })
+	public := dl.Trackers
+	dl.Trackers = [][]string{{trk.AnnounceURL()}}
+	t.Cleanup(func() { dl.Trackers = public })
+
+	seeder := harness.NewP2PNode(t, quiet())
+	const name = "v1.0-accounts.0-2048.kv"
+	hash := seeder.SeedFile(name, bytes.Repeat([]byte(name), 100_000), snapshot.DomainAccounts, 0, 2048)
+	_, btPort := seeder.LocalTorrentAddr()
+	announced := udp.AnnounceRequest{InfoHash: hash, Port: btPort, Event: shared.Started}
+	require.NoError(t, trk.Registry().TrackAnnounce(t.Context(), announced, netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), btPort)))
+	dirs := datadir.New(t.TempDir())
+	pin(t, dirs, name, hash)
+	node := start(t, dirs, nil, func(c *snapfetch.Config) { c.Trust, c.PublicTrackers = snapcfg.TrustPostureAuto, "auto" })
+
+	awaitReady(t, node)
+	got := node.Inventory.LocalFiles(snapshot.DomainAccounts)
+	require.Len(t, got, 1)
+	require.Equal(t, name, got[0].Name)
+}
+
+func TestStartFetchesACanonicalFileFromAWebseed(t *testing.T) {
+	snapcfg.EmbeddedTrustRoots[networkname.Test] = ""
+	t.Cleanup(func() { delete(snapcfg.EmbeddedTrustRoots, networkname.Test) })
+	seeder := harness.NewP2PNode(t, quiet())
+	const name = "v1.0-accounts.0-2048.kv"
+	hash := seeder.SeedFile(name, bytes.Repeat([]byte(name), 100_000), snapshot.DomainAccounts, 0, 2048)
+	webseed := httptest.NewServer(http.FileServer(http.Dir(seeder.Dirs.Snap)))
+	t.Cleanup(webseed.Close)
+	dirs := datadir.New(t.TempDir())
+	pin(t, dirs, name, hash)
+	node := start(t, dirs, nil, func(c *snapfetch.Config) {
+		c.Trust, c.Webseeds = snapcfg.TrustPostureAuto, []string{"v1:" + webseed.URL}
+	})
+
+	awaitReady(t, node)
+	got := node.Inventory.LocalFiles(snapshot.DomainAccounts)
+	require.Len(t, got, 1)
+	require.Equal(t, name, got[0].Name)
+}
+
 // pin makes a file canonical from genesis, so that only the trust gate stands between it and a
 // node fetching it.
 func pin(t *testing.T, dirs datadir.Dirs, name string, hash [20]byte) {
@@ -277,9 +329,11 @@ func config(t *testing.T, dirs datadir.Dirs, publisher *harness.P2PNode, opts ..
 			StaticNodes:     staticNodes(publisher),
 			ProtocolVersion: protocols(publisher),
 		},
-		TrustRoots:  snapshotauth.DevRootSpec,
-		QuorumFloor: 1,
-		Logger:      quiet(),
+		TrustRoots:     snapshotauth.DevRootSpec,
+		QuorumFloor:    1,
+		PublicTrackers: "off",
+		Webseeds:       []string{},
+		Logger:         quiet(),
 	}
 	for _, o := range opts {
 		o(&cfg)
