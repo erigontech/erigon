@@ -45,16 +45,18 @@ const (
 	accountPlaneFanout   = 16
 )
 
-func runStoragePhase(ctx context.Context, rawCtx commitment.PatriciaContext, factory commitment.TrieContextFactory, storage []storageTask, roots [][32]byte, parts []deltaParts, workers, fanOutMin int, done func(i int)) error {
+func runStoragePhase(ctx context.Context, rawCtx commitment.PatriciaContext, factory commitment.TrieContextFactory, storage []storageTask, roots [][32]byte, parts []deltaParts, workers, fanOutMin int, arenas *foldArenas, done func(i int)) error {
 	if len(storage) == 0 {
 		return nil
 	}
 	if factory == nil || workers <= 1 {
+		arena := arenas.storageArenas(1)[0]
 		for i, task := range storage {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			root, taskParts, err := runStorageTaskWithPlan(ctx, rawCtx, task, foldPlan{})
+			root, taskParts, err := runStorageTaskWithPlan(ctx, rawCtx, task, foldPlan{}, arena)
+			arena.reset()
 			if err != nil {
 				return err
 			}
@@ -71,7 +73,7 @@ func runStoragePhase(ctx context.Context, rawCtx commitment.PatriciaContext, fac
 		fanOutMin = defaultStorageFanOutMin
 	}
 	taskPlan := foldPlan{ctx: gCtx, factory: factory, workers: accountPlaneFanout, fanOutMin: fanOutMin, tryAcquire: true}
-	for range workers {
+	for _, arena := range arenas.storageArenas(workers) {
 		g.Go(func() error {
 			workerCtx, cleanup := factory(gCtx)
 			if cleanup != nil {
@@ -85,7 +87,8 @@ func runStoragePhase(ctx context.Context, rawCtx commitment.PatriciaContext, fac
 				if i >= len(storage) {
 					return nil
 				}
-				root, taskParts, err := runStorageTaskWithPlan(gCtx, workerCtx, storage[i], taskPlan)
+				root, taskParts, err := runStorageTaskWithPlan(gCtx, workerCtx, storage[i], taskPlan, arena)
+				arena.reset()
 				if err != nil {
 					return err
 				}
@@ -109,7 +112,7 @@ func storageWorkerCount(workers, procs, maxWorkers int) int {
 	return n
 }
 
-func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, factory commitment.TrieContextFactory, storage []storageTask, accounts []accountEntry, workers, storageWorkersMax, fanOutMin int) ([32]byte, deltaParts, error) {
+func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, factory commitment.TrieContextFactory, storage []storageTask, accounts []accountEntry, workers, storageWorkersMax, fanOutMin int, arenas *foldArenas) ([32]byte, deltaParts, error) {
 	accountWorkers := workers
 	if workers <= 0 {
 		accountWorkers = min(runtime.GOMAXPROCS(0), accountPlaneFanout)
@@ -119,7 +122,8 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 	storageParts := make([]deltaParts, len(storage))
 	accountFold := foldPlan{ctx: ctx, factory: factory, workers: accountWorkers}
 	storageAsync := factory != nil && storageWorkers > 1
-	g := graph{plane: PlaneAccount}
+	g := graph{plane: PlaneAccount, arena: arenas.accountArena()}
+	defer g.arena.reset()
 	var hasAccounts [16]bool
 	for i := range accounts {
 		hasAccounts[accounts[i].hashedKey[0]] = true
@@ -147,7 +151,7 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 	var storageErr error
 	collectStorage := func() {
 		defer close(storageReady)
-		storageErr = runStoragePhase(storageCtx, rawCtx, factory, storage, storageRoots, storageParts, storageWorkers, fanOutMin, taskDone)
+		storageErr = runStoragePhase(storageCtx, rawCtx, factory, storage, storageRoots, storageParts, storageWorkers, fanOutMin, arenas, taskDone)
 	}
 	nextReady := func() int {
 		select {

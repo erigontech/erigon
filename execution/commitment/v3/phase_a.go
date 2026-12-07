@@ -147,11 +147,14 @@ const defaultStorageFanOutMin = 1024
 
 const storageCancelCheckEvery = 256
 
-func runStorageTaskWithPlan(runCtx context.Context, ctx commitment.PatriciaContext, task storageTask, plan foldPlan) ([32]byte, deltaParts, error) {
+func runStorageTaskWithPlan(runCtx context.Context, ctx commitment.PatriciaContext, task storageTask, plan foldPlan, arena *graphArena) ([32]byte, deltaParts, error) {
 	if ctx == nil {
 		return [32]byte{}, nil, errors.New("commitment v3: nil phase A context")
 	}
-	g := graph{plane: PlaneStorage, addrHash: task.addrHash[:]}
+	g := graph{plane: PlaneStorage, addrHash: task.addrHash[:], arena: arena}
+	if arena != nil {
+		arena.split = plan.parallel() && len(task.entries) >= plan.fanOutMin
+	}
 	if task.wipe {
 		records, err := enumerateStorageRecords(runCtx, ctx, task.addrHash)
 		if err != nil {
@@ -219,7 +222,7 @@ func runStorageTaskWithPlan(runCtx context.Context, ctx commitment.PatriciaConte
 }
 
 func (g graph) rebuildStorage(ctx commitment.PatriciaContext, entries []storageEntry, wiped []recordDelta) ([32]byte, deltaParts, error) {
-	root := fork(nil)
+	root := g.arena.fork(nil)
 	root.loaded, root.plane = true, g.plane
 	for _, entry := range entries {
 		if entry.deleted {

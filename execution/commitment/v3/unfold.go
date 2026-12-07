@@ -22,11 +22,15 @@ import (
 )
 
 func unfold(ctx brancher, path []byte, plane byte, addrHash []byte) (*node, error) {
+	return (*graphArena)(nil).unfold(ctx, path, plane, addrHash)
+}
+
+func (a *graphArena) unfold(ctx brancher, path []byte, plane byte, addrHash []byte) (*node, error) {
 	if len(path) > 63 {
 		return nil, fmt.Errorf("commitment v3: path depth %d", len(path))
 	}
 
-	key := NodeKey(plane, addrHash, path, nil)
+	key := a.nodeKey(plane, addrHash, path)
 	data, _, err := branchOwned(ctx, key)
 	if err != nil {
 		return nil, err
@@ -35,13 +39,13 @@ func unfold(ctx brancher, path []byte, plane byte, addrHash []byte) (*node, erro
 		return nil, nil
 	}
 	if len(data) == 0 {
-		return fork(path), nil
+		return a.fork(path), nil
 	}
 	if err := Validate(data, len(path)); err != nil {
 		return nil, fmt.Errorf("commitment v3: record %x: %w", key, err)
 	}
 
-	n := fork(path)
+	n := a.fork(path)
 	n.raw = data
 	record := Record{data: n.raw, depth: len(path)}
 	n.loaded = true
@@ -62,7 +66,7 @@ func unfold(ctx brancher, path []byte, plane byte, addrHash []byte) (*node, erro
 		n.refs = leafRefsOf(ctx, key, data)
 		return n, nil
 	}
-	n.slots = make([]childSlot, 0, bits.OnesCount16(l.child))
+	n.slots = a.slots(path, bits.OnesCount16(l.child))
 	for m := l.child; m != 0; m &= m - 1 {
 		nib := bits.TrailingZeros16(m)
 		bit := uint16(1) << nib

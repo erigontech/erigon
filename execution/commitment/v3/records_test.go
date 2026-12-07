@@ -98,7 +98,7 @@ func TestDeltas(t *testing.T) {
 		storageRound(t, ctx, addr, seed)
 		previous, start := ctx.Records(), len(ctx.Deltas())
 		next := []commitmenttest.Op{{Key: seed[0].Key, Delete: true}, {Key: slotPath(1, 4), Storage: []byte{5}}, seed[2]}
-		root, parts, err := runStorageTaskWithPlan(t.Context(), ctx, storageTaskFor(addr, next), foldPlan{ctx: t.Context(), factory: ctx.Open, workers: 2, fanOutMin: 1})
+		root, parts, err := runStorageTaskWithPlan(t.Context(), ctx, storageTaskFor(addr, next), foldPlan{ctx: t.Context(), factory: ctx.Open, workers: 2, fanOutMin: 1}, &graphArena{})
 		require.NoError(t, err)
 		require.NoError(t, applyDeltas(parts, ctx.PutBranch, nil))
 		for _, delta := range ctx.Deltas()[start:] {

@@ -163,8 +163,8 @@ func insert(n *node, path, value []byte) error {
 	return ErrInsertPath
 }
 
-func newBranch(path []byte, common int, value []byte) *node {
-	branch := fork(path[:common])
+func newBranch(a *graphArena, path []byte, common int, value []byte) *node {
+	branch := a.fork(path[:common])
 	var packScratch [32]byte
 	branch.setLeaf(int(path[common]), PackPath(path[common+1:], packScratch[:0]), value)
 	return branch
@@ -185,7 +185,7 @@ func splitLeaf(parent *node, nib int, path, suffix, value []byte) error {
 		return nil
 	}
 
-	branch := newBranch(path, common, value)
+	branch := newBranch(parent.arena, path, common, value)
 	var packScratch [32]byte
 	branch.setLeaf(int(oldPath[common]), PackPath(oldPath[common+1:], packScratch[:0]), oldValue)
 	parent.setChild(nib, branch)
@@ -201,7 +201,7 @@ func splitChild(parent *node, nib int, child *node, path, value []byte) error {
 		return ErrInsertPath
 	}
 
-	branch := newBranch(path, common, value)
+	branch := newBranch(parent.arena, path, common, value)
 	branch.setChild(int(child.path[common]), child)
 	parent.setChild(nib, branch)
 	return nil
@@ -215,7 +215,7 @@ func splitStoredChild(parent *node, nib int, path, value []byte) error {
 		return ErrInsertStoredChild
 	}
 
-	branch := newBranch(path, common, value)
+	branch := newBranch(parent.arena, path, common, value)
 	branch.setStoredChild(int(childPath[common]), parent.childHashAt(nib), childPath[common+1:])
 	parent.setChild(nib, branch)
 	return nil

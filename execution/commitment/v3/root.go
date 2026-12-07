@@ -62,7 +62,7 @@ func splitRootExtension(n *node, path, value []byte, common int) error {
 		return ErrRootShape
 	}
 	oldPath := n.path
-	branch := newBranch(path, common, value)
+	branch := newBranch(n.arena, path, common, value)
 	branch.plane = n.plane
 	if oldChild != nil {
 		branch.setChild(int(oldPath[common]), oldChild)
@@ -76,7 +76,7 @@ func splitRootExtension(n *node, path, value []byte, common int) error {
 		*n = *branch
 		return nil
 	}
-	root := fork(oldPath[:common])
+	root := n.arena.fork(oldPath[:common])
 	root.plane = n.plane
 	root.dead = n.dead
 	root.setChild(int(oldPath[0]), branch)

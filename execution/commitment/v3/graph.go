@@ -39,15 +39,16 @@ var (
 type graph struct {
 	plane    byte
 	addrHash []byte
+	arena    *graphArena
 }
 
 func (g graph) loadRoot(ctx commitment.PatriciaContext) (*node, error) {
-	root, err := unfold(ctx, nil, g.plane, g.addrHash)
+	root, err := g.arena.unfold(ctx, nil, g.plane, g.addrHash)
 	if err != nil {
 		return nil, err
 	}
 	if root == nil {
-		root = fork(nil)
+		root = g.arena.fork(nil)
 		root.loaded = true
 	}
 	root.plane = g.plane
@@ -64,7 +65,7 @@ func (g graph) loadRoot(ctx commitment.PatriciaContext) (*node, error) {
 }
 
 func (g graph) unfoldChild(ctx commitment.PatriciaContext, path []byte) (*node, error) {
-	child, err := unfold(ctx, path, g.plane, g.addrHash)
+	child, err := g.arena.unfold(ctx, path, g.plane, g.addrHash)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +125,8 @@ func (g graph) ensurePath(ctx commitment.PatriciaContext, n *node, path []byte) 
 	if !n.hasChildHash(nib) {
 		return errNodeRecord
 	}
-	childPath := n.childPath(nib, nil)
+	var pathScratch [64]byte
+	childPath := n.childPath(nib, pathScratch[:0])
 	if !bytes.HasPrefix(path, childPath) {
 		return nil
 	}

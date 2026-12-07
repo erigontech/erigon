@@ -40,6 +40,7 @@ type node struct {
 	layout layout
 	refs   *commitment.LeafRefs
 	dead   []*node
+	arena  *graphArena
 	plane  byte
 	loaded bool
 
@@ -146,8 +147,8 @@ func (n *node) ensureSlot(nib int) *childSlot {
 	bit := uint16(1) << nib
 	index := n.slotIndex(nib)
 	if n.slotMask&bit == 0 {
-		if n.slots == nil {
-			n.slots = make([]childSlot, 0, slotsInitialCap)
+		if len(n.slots) == cap(n.slots) {
+			n.slots = append(n.arena.slots(n.path, max(slotsInitialCap, 2*len(n.slots))), n.slots...)
 		}
 		n.slots = slices.Insert(n.slots, index, childSlot{})
 		n.slotMask |= bit
@@ -157,7 +158,7 @@ func (n *node) ensureSlot(nib int) *childSlot {
 }
 
 func (n *node) setLeaf(nib int, suffix, value []byte) {
-	buf := make([]byte, len(suffix)+len(value))
+	buf := n.arena.bytes(n.path, len(suffix)+len(value))
 	copy(buf, suffix)
 	copy(buf[len(suffix):], value)
 	n.setLeafShared(nib, buf[:len(suffix)], buf[len(suffix):])
