@@ -2364,6 +2364,7 @@ func (g *getFinalizedExecutionHashForkGraph) IsBlockInvalid(common.Hash) bool {
 	return false
 }
 
+func (g *getFinalizedExecutionHashForkGraph) IsPayloadProcessed(common.Hash) bool { return false }
 func (g *getFinalizedExecutionHashForkGraph) IsEnvelopeRejected(common.Hash) bool { return false }
 func (g *getFinalizedExecutionHashForkGraph) RejectEnvelope(common.Hash) bool     { return false }
 
@@ -2989,4 +2990,77 @@ func TestHasImportedDescendantAfterIsFalseForTheSelectedHead(t *testing.T) {
 			require.False(t, store.HasImportedDescendantAfter(head.Root, 0))
 		})
 	}
+}
+
+func newPreGloasStore(t *testing.T) *ForkChoiceStore {
+	t.Helper()
+	cfg := clparams.MainnetBeaconConfig
+	clparams.ApplyMinimalPreset(&cfg)
+	anchor := state.New(&cfg)
+	anchor.SetVersion(clparams.DenebVersion)
+	require.NoError(t, anchor.SetSlot(64))
+	anchor.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: 64})
+	graph, err := fork_graph.NewForkGraphDisk(anchor, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+	require.NoError(t, err)
+	store, err := NewForkChoiceStore(nil, anchor, nil, pool.NewOperationsPool(&cfg), graph, nil, nil, nil,
+		public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+	return store
+}
+
+func TestIsPayloadProcessedHashAndForkGraphVerdicts(t *testing.T) {
+	const (
+		validated   = execution_client.PayloadStatusValidated
+		invalidated = execution_client.PayloadStatusInvalidated
+		notValid    = execution_client.PayloadStatusNotValidated
+	)
+	root, sibling, hash := common.Hash{0xa1}, common.Hash{0xa2}, common.Hash{0xa3}
+	for _, test := range []struct {
+		name    string
+		own     execution_client.PayloadStatus
+		sibling execution_client.PayloadStatus
+		evicted bool
+		want    bool
+	}{
+		{"own validated", validated, 0, false, true},
+		{"own invalidated", invalidated, 0, false, true},
+		{"own not validated", notValid, 0, false, false},
+		{"not validated, sibling validated", notValid, validated, false, true},
+		{"not validated, sibling invalidated", notValid, invalidated, false, true},
+		{"own validated, evicted", validated, 0, true, true},
+		{"own invalidated, evicted", invalidated, 0, true, true},
+		{"own not validated, evicted", notValid, 0, true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := newPreGloasStore(t)
+			store.MarkPayloadStatus(root, hash, test.own)
+			if test.sibling != 0 {
+				store.MarkPayloadStatus(sibling, hash, test.sibling)
+			}
+			if test.evicted {
+				store.executionPayloadStatus.Purge()
+				store.payloadStatusByRoot.Purge()
+			}
+			require.Equal(t, test.want, store.IsPayloadProcessed(root))
+		})
+	}
+}
+
+func TestIsPayloadProcessedByRootInvalidatedHash(t *testing.T) {
+	store := newPreGloasStore(t)
+	block := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.DenebVersion)
+	block.Block.Slot = 10
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	_, status, err := store.forkGraph.AddChainSegment(block, true)
+	require.NoError(t, err)
+	require.Equal(t, fork_graph.BelowAnchor, status)
+
+	hash := common.Hash{0xb3}
+	store.MarkPayloadStatus(root, hash, execution_client.PayloadStatusNotValidated)
+	store.MarkPayloadStatus(common.Hash{0xb2}, hash, execution_client.PayloadStatusInvalidated)
+	store.executionPayloadStatus.Purge()
+	store.payloadStatusByRoot.Purge()
+
+	require.True(t, store.IsPayloadProcessed(root))
 }

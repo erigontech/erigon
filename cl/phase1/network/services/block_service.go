@@ -880,7 +880,7 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 					return fmt.Errorf("parent %v failed validation and execution is not enabled", msg.Block.ParentRoot)
 				}
 			}
-			if b.isPayloadProcessed(msg.Block.ParentRoot) {
+			if b.forkchoiceStore.IsPayloadProcessed(msg.Block.ParentRoot) {
 				return fmt.Errorf("%w: parent %v failed validation", ErrIgnore, msg.Block.ParentRoot)
 			}
 			return fmt.Errorf("parent %v failed validation and its payload was not processed", msg.Block.ParentRoot)
@@ -1000,15 +1000,6 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 		return ErrInvalidCommitmentsCount
 	}
 	return nil
-}
-
-func (b *blockService) isPayloadProcessed(blockRoot common.Hash) bool {
-	status, seen := b.forkchoiceStore.GetRecentExecutionPayloadStatus(b.forkchoiceStore.GetEth1Hash(blockRoot))
-	if seen && (status == execution_client.PayloadStatusValidated || status == execution_client.PayloadStatusInvalidated) {
-		return true
-	}
-	status, seen = b.forkchoiceStore.GetRecentExecutionPayloadStatusByRoot(blockRoot)
-	return seen && status == execution_client.PayloadStatusInvalidated
 }
 
 // isParentPayloadInvalidated walks up to the first VALID ancestor or finality, so it also reports a payload invalid only because an ancestor's payload is.

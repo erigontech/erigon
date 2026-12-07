@@ -90,20 +90,12 @@ func TestBlockServiceGossipAncestorWalkStopsOnlyAtValidPayload(t *testing.T) {
 }
 
 func TestBlockServiceGossipParentThatFailedValidation(t *testing.T) {
-	validated := ptr[execution_client.PayloadStatus](execution_client.PayloadStatusValidated)
-	invalidated := ptr[execution_client.PayloadStatus](execution_client.PayloadStatusInvalidated)
-	notValidated := ptr[execution_client.PayloadStatus](execution_client.PayloadStatusNotValidated)
 	for name, tc := range map[string]struct {
-		byRoot     *execution_client.PayloadStatus
-		byHash     *execution_client.PayloadStatus
+		processed  bool
 		wantIgnore bool
 	}{
-		"payload not processed":            {},
-		"payload not validated by root":    {byRoot: notValidated},
-		"payload not validated by hash":    {byHash: notValidated},
-		"payload invalidated by root":      {byRoot: invalidated, wantIgnore: true},
-		"payload validated by hash only":   {byHash: validated, wantIgnore: true},
-		"payload invalidated by hash only": {byHash: invalidated, wantIgnore: true},
+		"payload not processed":                   {},
+		"payload processed, status cache evicted": {processed: true, wantIgnore: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			service, block, processing, _ := newFuluColumnGossipFixture(t)
@@ -111,13 +103,8 @@ func TestBlockServiceGossipParentThatFailedValidation(t *testing.T) {
 			parentRoot := block.Block.ParentRoot
 			delete(store.Headers, parentRoot)
 			store.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
-			if tc.byRoot != nil {
-				store.PayloadStatusByRootMap[parentRoot] = *tc.byRoot
-			}
-			if tc.byHash != nil {
-				parentHash := common.Hash{0x71}
-				store.Eth1Hashes = map[common.Hash]common.Hash{parentRoot: parentHash}
-				store.ExecutionPayloadStatusMap[parentHash] = *tc.byHash
+			if tc.processed {
+				store.ProcessedPayloads = map[common.Hash]struct{}{parentRoot: {}}
 			}
 
 			err := service.ProcessMessage(t.Context(), nil, block)
@@ -289,9 +276,7 @@ func TestBlockServiceGossipBellatrixParentThatFailedValidation(t *testing.T) {
 			store.StateAtBlockRootVal[justifiedRoot] = store.StateAtBlockRootVal[parentRoot]
 			delete(store.Headers, parentRoot)
 			store.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
-			parentHash := common.Hash{0x71}
-			store.Eth1Hashes = map[common.Hash]common.Hash{parentRoot: parentHash}
-			store.ExecutionPayloadStatusMap = map[common.Hash]execution_client.PayloadStatus{parentHash: execution_client.PayloadStatusValidated}
+			store.ProcessedPayloads = map[common.Hash]struct{}{parentRoot: {}}
 
 			err := service.validateGossip(t.Context(), block, nil)
 			require.Error(t, err)
