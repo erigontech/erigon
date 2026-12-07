@@ -2,7 +2,6 @@ package stagedsync
 
 import (
 	"container/heap"
-	"context"
 	"fmt"
 	"sync"
 
@@ -92,24 +91,22 @@ func newTaskPool(workers []*exec.WorkerContext) *taskPool {
 	return p
 }
 
-// start runs the pool's workers for pe's run. One registration on the run's context
-// closes the queue and stops the running EVMs of all workers. A worker exits only
-// after it sees the queue closed, so once the workers have exited the registration
-// has finished and cannot reach a later run.
 func (p *taskPool) start(pe *parallelExecutor) {
 	p.pe, p.closed = pe, false
-	context.AfterFunc(pe.workersCtx, func() {
-		p.mu.Lock()
-		p.closed = true
-		for _, w := range p.workers {
-			w.Cancel()
-		}
-		p.mu.Unlock()
-		p.cond.Broadcast()
-	})
 	for _, w := range p.workers {
 		pe.runWG.Go(func() { p.workerLoop(&poolWorker{w: w}) })
 	}
+}
+
+// close ends the run: idle workers exit and running EVMs stop.
+func (p *taskPool) close() {
+	p.mu.Lock()
+	p.closed = true
+	for _, w := range p.workers {
+		w.Cancel()
+	}
+	p.mu.Unlock()
+	p.cond.Broadcast()
 }
 
 // park drops what the run bound to the pool and its workers. Call it after the workers have exited.

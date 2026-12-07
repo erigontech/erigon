@@ -1671,6 +1671,11 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 		pe.pool = newTaskPool(workers)
 	}
 	pool := pe.pool
+	// The exec loop's exit and the run's cancel func both stop the pool here, before it is parked.
+	pe.cancelWorkers = func() {
+		cancelWorkers()
+		pool.close()
+	}
 	pe.stopWorkers = sync.OnceFunc(func() { pe.cfg.workers.put(pool) })
 	pool.start(pe)
 	pe.execLoopGroup.Go(func() error {
@@ -1681,7 +1686,7 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 
 	return execLoopCtx, func(cause error) {
 		execLoopCtxCancel(cause)
-		cancelWorkers()
+		pe.cancelWorkers()
 
 		// Join the scheduler before draining workers: it may still add to runWG.
 		_ = pe.wait()

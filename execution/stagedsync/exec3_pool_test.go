@@ -554,14 +554,21 @@ func TestPoolCancelStopsRunningEVMsAndTheNextRunReusesThePool(t *testing.T) {
 	_, finish, err := pe.run(ctx)
 	require.NoError(t, err)
 	pool := pe.pool
-	spinning := make(chan struct{})
-	var once sync.Once
+	spinning, stopped, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	defer close(release)
+	var started, cancelled sync.Once
 	spin := func(txTask *exec.TxTask, evm *vm.EVM, ts *state.TransactionState) *exec.TxResult {
 		if txTask.TxIndex == 0 {
-			once.Do(func() { close(spinning) })
+			started.Do(func() { close(spinning) })
 			for !evm.Cancelled() {
-				runtime.Gosched()
+				select {
+				case <-release:
+					return &exec.TxResult{Dep: ts.DepTxIndex()}
+				default:
+					runtime.Gosched()
+				}
 			}
+			cancelled.Do(func() { close(stopped) })
 		}
 		return &exec.TxResult{Dep: ts.DepTxIndex()}
 	}
@@ -574,18 +581,20 @@ func TestPoolCancelStopsRunningEVMsAndTheNextRunReusesThePool(t *testing.T) {
 		Config: chainSpec.Config, Engine: pe.cfg.engine, Logger: pe.logger,
 	}
 	pe.execRequests <- &execRequest{blockNum: 1, blockContext: bc, consumers: discardConsumers(1)}
-	<-spinning
+	select {
+	case <-spinning:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the EVM did not start")
+	}
+	// The parent context alone must stop the running EVM, before the run's cancel func.
 	cancel()
-	stopped := make(chan struct{})
-	go func() {
-		finish(nil)
-		close(stopped)
-	}()
 	select {
 	case <-stopped:
 	case <-time.After(30 * time.Second):
-		t.Fatal("the cancelled run did not stop its running EVM")
+		finish(nil)
+		t.Fatal("a cancelled parent context did not stop the running EVM")
 	}
+	finish(nil)
 
 	execCtx, finish, err := pe.run(t.Context())
 	require.NoError(t, err)
@@ -594,4 +603,20 @@ func TestPoolCancelStopsRunningEVMsAndTheNextRunReusesThePool(t *testing.T) {
 	res, err := executeParallelWithCheck(t, pe, []*testExecTask{{txIndex: 0, ctx: execCtx}}, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, res.Err)
+}
+
+func TestPoolParkDropsQueuedTasks(t *testing.T) {
+	pe := &parallelExecutor{}
+	pe.workersCtx = t.Context()
+	p := newTaskPool(nil) // no worker takes a task, as when every worker is busy
+	p.start(pe)
+	for i := range 3 {
+		p.push(&poolTask{be: &blockExecutor{blockNum: 1}, tv: &exec.TxTask{Index: i}})
+	}
+	p.close()
+	p.park()
+	require.Empty(t, p.queue)
+	for i, pt := range p.queue[:cap(p.queue)] {
+		require.Nil(t, pt, "the parked pool keeps queued task %d", i)
+	}
 }
