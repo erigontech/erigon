@@ -46,6 +46,7 @@ import (
 	"github.com/erigontech/erigon/node/nodecfg"
 	"github.com/erigontech/erigon/p2p"
 	"github.com/erigontech/erigon/p2p/enode"
+	"github.com/erigontech/erigon/p2p/enr"
 )
 
 func TestStartFetchesWhatAStaticPeerOffers(t *testing.T) {
@@ -184,6 +185,24 @@ func TestStartFetchesOnlyThePinnedFilesBelowQuorum(t *testing.T) {
 	got := node.Inventory.LocalFiles(snapshot.DomainAccounts)
 	require.Len(t, got, 1, "one trusted publisher is below a quorum of two")
 	require.Equal(t, offered[0].name, got[0].Name)
+}
+
+func TestStartInTransitionFetchesACanonicalFileNobodyOffers(t *testing.T) {
+	snapcfg.EmbeddedTrustRoots[networkname.Test] = ""
+	t.Cleanup(func() { delete(snapcfg.EmbeddedTrustRoots, networkname.Test) })
+	seeder := harness.NewP2PNode(t, quiet())
+	const name = "v1.0-accounts.0-2048.kv"
+	hash := seeder.SeedFile(name, bytes.Repeat([]byte(name), 100_000), snapshot.DomainAccounts, 0, 2048)
+	_, btPort := seeder.LocalTorrentAddr()
+	seeder.SetDevP2PENREntry(enr.BT(btPort))
+	dirs := datadir.New(t.TempDir())
+	pin(t, dirs, name, hash)
+	node := start(t, dirs, seeder, func(c *snapfetch.Config) { c.Trust = snapcfg.TrustPostureAuto })
+
+	awaitReady(t, node)
+	got := node.Inventory.LocalFiles(snapshot.DomainAccounts)
+	require.Len(t, got, 1)
+	require.Equal(t, name, got[0].Name)
 }
 
 // pin makes a file canonical from genesis, so that only the trust gate stands between it and a

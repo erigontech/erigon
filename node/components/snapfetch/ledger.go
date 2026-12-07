@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync"
+	"github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
 // openLedger opens the canonical view over the genesis pinned in dirs, carrying on from what an
@@ -63,4 +64,15 @@ func saveLedger(dirs datadir.Dirs, view *snapshotsync.CanonicalView) error {
 
 func ledgerStatePath(dirs datadir.Dirs) string {
 	return filepath.Join(dirs.Snap, snapshotsync.CanonicalViewStateFile)
+}
+
+func canonicalEntries(view *snapshotsync.CanonicalView) []*snapshot.FileEntry {
+	items := view.Canonical()
+	entries := make([]*snapshot.FileEntry, 0, len(items))
+	for _, item := range items {
+		if e := snapshot.EntryFromPreverified(item); e != nil {
+			entries = append(entries, e)
+		}
+	}
+	return entries
 }

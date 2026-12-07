@@ -83,7 +83,8 @@ type Node struct {
 }
 
 // Start runs a node that fetches into cfg.Dirs every file a publisher trusted under cfg.TrustRoots
-// offers and the ledger holds canonical. Close stops it.
+// offers and the ledger holds canonical; in transition, every canonical file, whoever seeds it.
+// Close stops it.
 func Start(ctx context.Context, cfg Config) (_ *Node, err error) {
 	logger := cfg.Logger
 	if logger == nil {
@@ -144,6 +145,12 @@ func Start(ctx context.Context, cfg Config) (_ *Node, err error) {
 		}
 	})
 	orch.SetCanonicalOracle(ledger.IsCanonical)
+	if snapcfg.InTransition(cfg.Chain.Name, cfg.Trust) {
+		err = orch.SetCanonicalSource(func() []*snapshot.FileEntry { return canonicalEntries(ledger) })
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	sentry, unregister, err := StartSentry(ctx, SentryConfig{P2P: cfg.P2P, Chain: chain, Spec: cfg.Chain, NodesDir: cfg.Dirs.Nodes, Bus: n.Bus, Logger: logger})
 	if err != nil {
