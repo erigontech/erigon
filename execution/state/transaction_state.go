@@ -154,6 +154,9 @@ type TransactionState struct {
 	// Transient storage
 	transientStorage transientStorage
 
+	// Code hashes recorded by SETCODEFROM (EIP-8298) and not yet written.
+	pendingCode map[accounts.Address]accounts.Code
+
 	// Journal of state modifications. This is the backbone of
 	// Snapshot and RevertToSnapshot.
 	journal      *journal
@@ -1493,6 +1496,61 @@ func (ts *TransactionState) AdoptCode(addr accounts.Address, code accounts.Code)
 	return ts.setCode(addr, code, tracing.CodeChangeAdoption)
 }
 
+// PendingCode returns the code that SETCODEFROM (EIP-8298) recorded for addr and has not yet written.
+func (ts *TransactionState) PendingCode(addr accounts.Address) (accounts.Code, bool) {
+	code, ok := ts.pendingCode[addr]
+	return code, ok
+}
+
+// SetPendingCode records code as the pending code of addr, replacing any earlier one.
+// A revert of the enclosing frame restores the earlier pending code.
+func (ts *TransactionState) SetPendingCode(addr accounts.Address, code accounts.Code) {
+	if ts.pendingCode == nil {
+		ts.pendingCode = make(map[accounts.Address]accounts.Code)
+	}
+	prev, had := ts.pendingCode[addr]
+	ts.journal.pendingCodeChange(addr, prev, had)
+	ts.pendingCode[addr] = code
+}
+
+// CommitPendingCode writes the pending code of addr, if any, and clears it.
+// It writes nothing when the account already holds that code hash.
+func (ts *TransactionState) CommitPendingCode(addr accounts.Address) error {
+	code, ok := ts.pendingCode[addr]
+	if !ok {
+		return nil
+	}
+	ts.journal.pendingCodeChange(addr, code, true)
+	delete(ts.pendingCode, addr)
+	current, err := ts.GetCodeHash(addr)
+	if err != nil {
+		return err
+	}
+	if current == code.Hash {
+		return nil
+	}
+	return ts.AdoptCode(addr, code)
+}
+
+// CommitAllPendingCode writes every pending code, as the end of a successful top-level frame does.
+// Accounts are written in address order, so the journal and the tracer see a deterministic order.
+func (ts *TransactionState) CommitAllPendingCode() error {
+	if len(ts.pendingCode) == 0 {
+		return nil
+	}
+	addrs := make([]accounts.Address, 0, len(ts.pendingCode))
+	for addr := range ts.pendingCode {
+		addrs = append(addrs, addr)
+	}
+	slices.SortFunc(addrs, func(a, b accounts.Address) int { return a.Cmp(b) })
+	for _, addr := range addrs {
+		if err := ts.CommitPendingCode(addr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (ts *TransactionState) setCode(addr accounts.Address, canonical accounts.Code, reason tracing.CodeChangeReason) error {
 	// A live account this tx created: no own self-destruct, and createObject wrote its AddressPath.
 	if !ts.warmReadable(addr) && ts.hasWrite(addr, AddressPath, accounts.NilKey) && !ts.accountLifecycle(addr) {
@@ -2446,6 +2504,7 @@ func (ts *TransactionState) StampReceipt(receipt *types.Receipt) {
 
 func (ts *TransactionState) clearJournalAndRefund() {
 	ts.journal.Reset()
+	clear(ts.pendingCode)
 	ts.revisions.reset()
 	ts.refund = uint64(0)
 }

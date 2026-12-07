@@ -37,6 +37,10 @@ type Contract struct {
 	Code     []byte
 	CodeHash accounts.CodeHash
 
+	// creation marks the frame that runs the initcode of addr, the only frame
+	// in which an account with no code runs its own code (EIP-8298).
+	creation bool
+
 	value uint256.Int
 
 	// selfBalance memoizes SELFBALANCE until nested execution may change the

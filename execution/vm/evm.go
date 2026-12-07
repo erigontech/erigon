@@ -415,6 +415,10 @@ func (evm *EVM) Call(caller accounts.Address, addr accounts.Address, input []byt
 		contract := Contract{caller: caller, addr: addr, value: value, Code: code.Bytes, CodeHash: code.Hash}
 		ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, input, false)
 	}
+	// EIP-8298: a successful top-level frame writes the pending code hashes.
+	if err == nil && depth == 0 {
+		err = evm.commitPendingCode()
+	}
 	// When an error was returned by the EVM or when setting the creation code
 	// above we revert to the snapshot and consume any gas remaining. Additionally
 	// when we're in Homestead this also counts for code storage gas errors.
@@ -822,6 +826,7 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 		value:    value,
 		Code:     codeAndHash.code,
 		CodeHash: codeAndHash.hash,
+		creation: true,
 	}
 
 	if evm.config.NoRecursion && depth > 0 {
@@ -830,19 +835,21 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 
 	ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, nil, false)
 
-	// If initcode leaves adopted code installed, report it as the deployed code.
-	// The discarded initcode output needs neither validation nor a code-deposit charge.
+	// EIP-8298: a creation whose initcode recorded a pending code hash installs that hash.
+	// The return data must then be empty; it is neither validated nor charged code-deposit gas.
 	if err == nil && evm.chainRules.IsBogota {
-		hash, readErr := evm.intraBlockState.GetCodeHash(address)
-		if readErr == nil && !hash.IsEmpty() {
-			var deployed []byte
-			deployed, readErr = evm.intraBlockState.GetCode(address)
-			if readErr == nil {
-				return slices.Clone(deployed), address, gasRemaining, gasUsed, nil
+		if pending, ok := evm.intraBlockState.PendingCode(address); ok {
+			if len(ret) > 0 {
+				err = ErrCodeAdoptionWithReturnData
+			} else if err = evm.intraBlockState.CommitPendingCode(address); err != nil {
+				return nil, accounts.NilAddress, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			} else {
+				ret = slices.Clone(pending.Bytes)
+				if depth == 0 {
+					err = evm.commitPendingCode()
+				}
+				return ret, address, gasRemaining, gasUsed, err
 			}
-		}
-		if readErr != nil {
-			err = fmt.Errorf("%w: %w", ErrTransactionStateFailed, readErr)
 		}
 	}
 
@@ -909,9 +916,24 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	// when we're in Homestead, this also counts for code storage gas errors.
 	if err != nil && (evm.chainRules.IsHomestead || err != ErrCodeStoreOutOfGas) { //nolint:errorlint // intentional bare sentinel check
 		evm.handleFrameRevert(&gasRemaining, &gasUsed, err, snapshot, gas.State)
+	} else if depth == 0 {
+		err = evm.commitPendingCode()
 	}
 
 	return ret, address, gasRemaining, gasUsed, err
+}
+
+// commitPendingCode writes the code hashes that SETCODEFROM recorded, at the successful end of a
+// top-level frame (EIP-8298): the frame of a transaction, each frame of a frame transaction, or a
+// system call.
+func (evm *EVM) commitPendingCode() error {
+	if !evm.chainRules.IsBogota {
+		return nil
+	}
+	if err := evm.intraBlockState.CommitAllPendingCode(); err != nil {
+		return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+	}
+	return nil
 }
 
 // Create creates a new contract using code as deployment code.

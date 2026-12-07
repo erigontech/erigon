@@ -1452,9 +1452,8 @@ func opSetCodeFrom(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, err
 		return pc, nil, nil
 	}
 	scope.Stack.peek().SetOne()
-	if scope.writeAdoption {
-		return pc, nil, evm.TransactionState().AdoptCode(scope.Address(), scope.adoption)
-	}
+	// EIP-8298: the code hash is pending until the top-level frame or the creation ends.
+	evm.TransactionState().SetPendingCode(scope.Address(), scope.adoption)
 	return pc, nil, nil
 }
 

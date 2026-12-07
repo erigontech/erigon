@@ -58,6 +58,7 @@ const (
 	kindFrameStateGas
 	kindFrameStorageOwner
 	kindFrameTransient
+	kindPendingCode
 	kindEnd // not a kind; bounds the range TestJournalDirtySymmetry must cover
 )
 
@@ -249,6 +250,15 @@ func (j *journal) codeChange(account accounts.Address, prevCode accounts.Code, w
 	return &j.entries[len(j.entries)-1]
 }
 
+// pendingCodeChange records the pending code that account had, if any, before a change.
+func (j *journal) pendingCodeChange(account accounts.Address, prev accounts.Code, had bool) {
+	e := journalEntry{kind: kindPendingCode, account: account}
+	if had {
+		e.extra = &journalExtra{prevCode: prev}
+	}
+	j.push(e)
+}
+
 func (j *journal) refundChange(prev uint64) {
 	j.push(journalEntry{kind: kindRefund, aux: prev})
 }
@@ -278,7 +288,7 @@ func (je *journalEntry) dirtied() (accounts.Address, bool) {
 	switch je.kind {
 	case kindTransientStorage, kindRefund, kindAccessListAddAccount, kindAccessListAddSlot:
 		return accounts.NilAddress, false
-	case kindFrameApproval, kindFrameStateGas, kindFrameStorageOwner, kindFrameTransient:
+	case kindFrameApproval, kindFrameStateGas, kindFrameStorageOwner, kindFrameTransient, kindPendingCode:
 		return accounts.NilAddress, false
 	case kindCreateObject, kindResetObject, kindSelfdestruct, kindBalance, kindNonce, kindStorage, kindCode, kindTouch:
 		return je.account, true
@@ -293,6 +303,13 @@ func (je *journalEntry) revert(s *TransactionState) error {
 	switch je.kind {
 	case kindFrameTransient:
 		s.transientStorage = je.extra.prevTransient
+		return nil
+	case kindPendingCode:
+		if je.extra == nil {
+			delete(s.pendingCode, je.account)
+		} else {
+			s.pendingCode[je.account] = je.extra.prevCode
+		}
 		return nil
 	case kindFrameApproval:
 		je.extra.frame.Payer = je.account

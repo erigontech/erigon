@@ -48,6 +48,13 @@ var (
 	ErrInvalidCode              = errors.New("invalid code")
 	ErrNonceUintOverflow        = errors.New("nonce uint64 overflow")
 
+	// ErrCodeChangeInDelegatedContext is the halt of SETCODEFROM in a frame that runs other code
+	// than the own code of its account (EIP-8298).
+	ErrCodeChangeInDelegatedContext = errors.New("code change in delegated context")
+	// ErrCodeAdoptionWithReturnData fails a creation whose initcode both adopts code and returns data
+	// (EIP-8298).
+	ErrCodeAdoptionWithReturnData = errors.New("code adoption with return data")
+
 	// errStopToken is an internal token indicating interpreter loop termination,
 	// never returned to outside callers.
 	errStopToken = errors.New("stop token")

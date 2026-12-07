@@ -343,9 +343,10 @@ func TestSetCodeFromNewAuthority(t *testing.T) {
 	require.NoError(t, ts.SetCode(authority, types.AddressToDelegation(current), tracing.CodeChangeAuthorization))
 	adopted := accounts.NewCode([]byte{byte(STOP)})
 	require.NoError(t, ts.AdoptCode(authority, adopted))
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, config, Config{})
 	code := []byte{byte(PUSH1), 0x20, byte(SETCODEFROM), byte(STOP)}
-	_, _, _, err := evm.Run(Contract{addr: current, Code: code}, mdgas.MdGas{Execution: 15_000}, nil, false)
+	require.NoError(t, ts.SetCode(current, code, tracing.CodeChangeUnspecified))
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, config, Config{})
+	_, _, _, err := evm.Call(accounts.ZeroAddress, current, nil, mdgas.MdGas{Execution: 15_000}, uint256.Int{}, false)
 	require.NoError(t, err)
 	got, err := ts.GetCodeHash(current)
 	require.NoError(t, err)
@@ -367,23 +368,30 @@ func TestCreateWithoutAdoptionDoesNotReadCode(t *testing.T) {
 	require.False(t, recorded, "depositing runtime code must not depend on a prior bytecode read")
 }
 
-func TestCreateReportsAdoptedCode(t *testing.T) {
+// setCodeFromEVM returns a Bogota EVM over a fresh state that holds source with code at 0x20.
+func setCodeFromEVM(t *testing.T) (*EVM, *state.TransactionState, accounts.Address, []byte) {
+	t.Helper()
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = common.NewUint64(0)
 	ts := state.New(state.NewNoopReader())
-	defer ts.Close()
+	t.Cleanup(ts.Close)
 	source := accounts.InternAddress(common.Address{19: 0x20})
-	creator := accounts.InternAddress(common.Address{19: 0x21})
 	adopted := []byte{byte(PUSH1), 0x2a, byte(POP), byte(STOP)}
 	require.NoError(t, ts.SetCode(source, slices.Clone(adopted), tracing.CodeChangeUnspecified))
 	require.NoError(t, ts.SetNonce(source, 1, tracing.NonceChangeUnspecified))
-	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, config, Config{})
-	// The initcode adopts the source code, then returns one different byte.
-	initcode := []byte{
-		byte(PUSH1), source.Value()[19], byte(SETCODEFROM), byte(POP),
-		byte(PUSH1), 0xfe, byte(PUSH0), byte(MSTORE8),
-		byte(PUSH1), 1, byte(PUSH0), byte(RETURN),
-	}
+	return NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, config, Config{}), ts, source, adopted
+}
+
+// adopt returns code that runs SETCODEFROM on the account at the one-byte address source.
+func adopt(source byte) []byte {
+	return []byte{byte(PUSH1), source, byte(SETCODEFROM)}
+}
+
+func TestCreateInstallsAdoptedCode(t *testing.T) {
+	evm, ts, source, adopted := setCodeFromEVM(t)
+	creator := accounts.InternAddress(common.Address{19: 0x21})
+	// The initcode adopts the source code and returns no data.
+	initcode := append(adopt(source.Value()[19]), byte(STOP))
 	ret, created, _, _, err := evm.Create(creator, initcode, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, nil, false)
 	require.NoError(t, err)
 	require.Equal(t, adopted, ret)
@@ -394,4 +402,106 @@ func TestCreateReportsAdoptedCode(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, adopted, code, "stored code at %s", addr)
 	}
+}
+
+func TestCreateAdoptingCodeAndReturningDataFails(t *testing.T) {
+	evm, ts, source, _ := setCodeFromEVM(t)
+	creator := accounts.InternAddress(common.Address{19: 0x21})
+	// The initcode adopts the source code, then returns one byte.
+	initcode := append(adopt(source.Value()[19]),
+		byte(POP), byte(PUSH1), 0xfe, byte(PUSH0), byte(MSTORE8),
+		byte(PUSH1), 1, byte(PUSH0), byte(RETURN),
+	)
+	gas := mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}
+	_, created, left, _, err := evm.Create(creator, initcode, gas, uint256.Int{}, nil, false)
+	require.ErrorIs(t, err, ErrCodeAdoptionWithReturnData)
+	require.Zero(t, left.Execution, "the failed creation consumes its gas")
+	hash, err := ts.GetCodeHash(created)
+	require.NoError(t, err)
+	require.True(t, hash.IsEmpty())
+}
+
+func TestSetCodeFromDefersTheWrite(t *testing.T) {
+	evm, ts, source, adopted := setCodeFromEVM(t)
+	contract := accounts.InternAddress(common.Address{19: 0x30})
+	// Adopt the source code, then store the account's own EXTCODEHASH in slot 0.
+	code := append(adopt(source.Value()[19]),
+		byte(POP), byte(ADDRESS), byte(EXTCODEHASH), byte(PUSH0), byte(SSTORE), byte(STOP),
+	)
+	require.NoError(t, ts.SetCode(contract, code, tracing.CodeChangeUnspecified))
+	before := accounts.NewCode(code).Hash
+	_, _, _, err := evm.Call(accounts.ZeroAddress, contract, nil, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	// The frame still saw its own code; the top-level frame end wrote the adopted code.
+	seen, err := ts.GetState(contract, accounts.InternKey(common.Hash{}))
+	require.NoError(t, err)
+	require.Equal(t, before.Value(), common.Hash(seen.Bytes32()))
+	got, err := ts.GetCode(contract)
+	require.NoError(t, err)
+	require.Equal(t, adopted, got)
+}
+
+func TestSetCodeFromRevertDiscardsThePendingCode(t *testing.T) {
+	evm, ts, source, _ := setCodeFromEVM(t)
+	outer := accounts.InternAddress(common.Address{19: 0x30})
+	inner := accounts.InternAddress(common.Address{19: 0x31})
+	innerCode := append(adopt(source.Value()[19]), byte(PUSH0), byte(PUSH0), byte(REVERT))
+	// CALL(gas, inner, 0, 0, 0, 0, 0), then stop.
+	outerCode := []byte{
+		byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0),
+		byte(PUSH1), inner.Value()[19], byte(GAS), byte(CALL), byte(STOP),
+	}
+	require.NoError(t, ts.SetCode(inner, innerCode, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(outer, outerCode, tracing.CodeChangeUnspecified))
+	_, _, _, err := evm.Call(accounts.ZeroAddress, outer, nil, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	got, err := ts.GetCode(inner)
+	require.NoError(t, err)
+	require.Equal(t, innerCode, got)
+}
+
+func TestSetCodeFromHaltsInDelegatedCode(t *testing.T) {
+	evm, ts, source, _ := setCodeFromEVM(t)
+	contract := accounts.InternAddress(common.Address{19: 0x30})
+	library := accounts.InternAddress(common.Address{19: 0x31})
+	libraryCode := append(adopt(source.Value()[19]), byte(STOP))
+	// Store the result of DELEGATECALL(gas, library, 0, 0, 0, 0) in slot 0.
+	code := []byte{
+		byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0),
+		byte(PUSH1), library.Value()[19], byte(GAS), byte(DELEGATECALL),
+		byte(PUSH0), byte(SSTORE), byte(STOP),
+	}
+	require.NoError(t, ts.SetCode(library, libraryCode, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(contract, code, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetState(contract, accounts.InternKey(common.Hash{}), *uint256.NewInt(7)))
+	_, _, _, err := evm.Call(accounts.ZeroAddress, contract, nil, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	result, err := ts.GetState(contract, accounts.InternKey(common.Hash{}))
+	require.NoError(t, err)
+	require.True(t, result.IsZero(), "the library frame halts")
+	got, err := ts.GetCode(contract)
+	require.NoError(t, err)
+	require.Equal(t, code, got)
+}
+
+func TestSetCodeFromWriteGasAgainstPendingCode(t *testing.T) {
+	evm, ts, source, _ := setCodeFromEVM(t)
+	contract := accounts.InternAddress(common.Address{19: 0x30})
+	// Adopt the source code, then the account's own code back.
+	code := append(adopt(source.Value()[19]), byte(POP))
+	code = append(code, adopt(contract.Value()[19])...)
+	code = append(code, byte(POP), byte(STOP))
+	require.NoError(t, ts.SetCode(contract, code, tracing.CodeChangeUnspecified))
+	ts.AddAddressToAccessList(source)
+	ts.AddAddressToAccessList(contract)
+	_, _, used, err := evm.Call(accounts.ZeroAddress, contract, nil, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	// Each adoption replaces a different pending or current code hash, so each pays the write:
+	// two warm accesses, a warm current access and ACCOUNT_WRITE, plus a PUSH1 and a POP.
+	adoption := 3*params.WarmStorageReadCostEIP2929 + params.AccountWriteCostEIP8038
+	require.Equal(t, 2*(adoption+3+2), used.Execution)
+	// The pending code hash equals the account's own, so nothing is written.
+	got, err := ts.GetCode(contract)
+	require.NoError(t, err)
+	require.Equal(t, code, got)
 }

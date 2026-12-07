@@ -80,6 +80,7 @@ func TestJournalDirtySymmetry(t *testing.T) {
 			ts := &TransactionState{journal: j, transientStorage: transientStorage{addr: &transientSlots{}}}
 			ts.ResetFrameTransientStorage()
 		}},
+		{"pendingCodeChange", kindPendingCode, func(j *journal) { j.pendingCodeChange(addr, accounts.Code{}, false) }},
 	}
 
 	covered := map[entryKind]bool{}
