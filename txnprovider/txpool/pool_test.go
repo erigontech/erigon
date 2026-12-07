@@ -4053,6 +4053,24 @@ func TestRemoteAdmissionAboveAccountSlots(t *testing.T) {
 	require.Len(t, pool.byHash, 2, "the submitting transaction keeps its rejection after its penalty frees a slot")
 }
 
+func TestRemoteCopyRechecksAccountSlotsAfterEviction(t *testing.T) {
+	_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	var pooled [4]*TxnSlot
+	for i := range pooled {
+		pooled[i] = newTestSenderTxnSlot(t, sender, uint64(i))
+	}
+	reasons := submitRemoteTxns(t, pool, sender, pooled[:]...)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	pool.cfg.AccountSlots = 1
+
+	// One penalty removes half the entries. The sender is still over the limit when the copy is checked.
+	resubmitted := *pooled[3]
+	reasons = submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 4), &resubmitted)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Spammer}, reasons)
+	require.Len(t, pool.byHash, 1)
+	require.Contains(t, pool.byHash, string(pooled[0].IDHash[:]))
+}
+
 func TestSenderPenaltyKeepsEarlierLocalReplacementAndItsPredecessors(t *testing.T) {
 	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 	pool.cfg.AccountSlots = 3

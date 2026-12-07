@@ -2319,15 +2319,14 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, txns []txnAdmission, cells
 	// checks account for all accepted transactions in the batch.
 	sendersWithChangedState := map[uint64]struct{}{}
 	announcements := Announcements{}
-	var evictions []*metaTxn
 	for i := range txns {
 		a := &txns[i]
 		txn := a.txn
 		if a.reason != txpoolcfg.NotSet {
 			if a.plannedEviction {
-				// Resolve copies before or after the penalty in input order. An earlier
-				// local replacement may now protect its nonce predecessors from eviction.
-				evictions = evictions[:0]
+				// Earlier insertions and replacements can change which entries the penalty removes.
+				// Collect those entries before modifying the sender index.
+				var evictions []*metaTxn
 				p.forEachPenaltyEntry(txn.SenderID, senderPenalty{}, func(mt *metaTxn) {
 					evictions = append(evictions, mt)
 				})

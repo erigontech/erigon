@@ -543,6 +543,33 @@ func TestRemoteSenderPenaltyAfterStateRecovery(t *testing.T) {
 	require.Empty(t, pool.unprocessedRemoteTxns.Txns)
 }
 
+func TestSetCodeChecksReservationBeforeLaterSenderPenalty(t *testing.T) {
+	ctx, pool, _, _ := newTestPool(t)
+	holderSender, candidateSender := common.Address{1}, common.Address{3}
+	change := newBlockChangeForAccounts(common.Hash{1}, 0, holderSender, candidateSender)
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	pool.cfg.AccountSlots = 1
+
+	holder, auth := newTestSetCodeWithAuthorization(t, pool.chainID, 1)
+	reasons := submitRemoteTxns(t, pool, holderSender, newTestSenderTxnSlot(t, holderSender, 0), holder)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	require.Contains(t, pool.auths, auth)
+
+	candidate := newTestSetCodeTxnSlot(0, 0, 1, 2, 100_000)
+	candidate.Txn.(*types.SetCodeTransaction).Authorizations = holder.Txn.GetAuthorizations()
+	candidate.IDHash = candidate.Txn.Hash()
+	var batch TxnSlots
+	batch.Append(candidate, candidateSender[:], false)
+	batch.Append(newTestSenderTxnSlot(t, holderSender, 2), holderSender[:], false)
+	pool.AddRemoteTxns(ctx, batch, nil, nil)
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.ErrAuthorityReserved, txpoolcfg.Spammer}, reasons)
+	require.NotContains(t, pool.byHash, string(candidate.IDHash[:]))
+	require.NotContains(t, pool.byHash, string(holder.IDHash[:]))
+	require.NotContains(t, pool.auths, auth)
+}
+
 func TestAuthorizationRecoveryIsCached(t *testing.T) {
 	pool := &TxPool{chainID: *uint256.NewInt(1)}
 	key, err := crypto.GenerateKey()
