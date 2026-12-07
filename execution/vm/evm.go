@@ -45,6 +45,9 @@ func (evm *EVM) precompile(addr accounts.Address) (PrecompiledContract, bool) {
 
 // runPrecompile puts the identity output into the buffer a RETURN of the callee frame would use.
 func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
+	if limit := evm.precompileGasCap; limit != 0 && p.RequiredGas(input) > uint64(limit) {
+		return nil, gas, ErrOutOfGas
+	}
 	if _, identity := p.(*dataCopy); !identity || len(input) == 0 {
 		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
 	}
@@ -101,7 +104,8 @@ type EVM struct {
 	// evm.
 	config Config
 	// abort is used to abort the EVM calling operations
-	abort atomic.Bool
+	abort            atomic.Bool
+	precompileGasCap uint32
 	// callGasTemp holds the gas available for the current call. This is needed because the
 	// available gas is calculated in gasCall* according to the 63/64 rule and later
 	// applied in opCall*.
@@ -241,6 +245,10 @@ func (evm *EVM) SetCallGasTemp(gas uint64) {
 
 func isSystemCall(caller accounts.Address) bool {
 	return caller == params.SystemAddress
+}
+
+func (evm *EVM) SetPrecompileGasCap(gas uint32) {
+	evm.precompileGasCap = gas
 }
 
 // SetPrecompiles replaces the active set for state-override RPC calls. The

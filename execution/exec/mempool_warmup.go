@@ -53,10 +53,9 @@ const (
 	mempoolWarmupWorkers  = 4
 	mempoolWarmupInterval = 250 * time.Millisecond
 	mempoolWarmupMaxTxs   = 20_000
-)
 
-// mempoolWarmupTxGas bounds each transaction: evm.Cancel cannot stop a running precompile, and its gas bounds its time.
-var mempoolWarmupTxGas uint64 = 500_000
+	mempoolWarmupPrecompileGas = 500_000
+)
 
 // mempoolWarmupMaxBranchPaths bounds the account and storage paths a pass walks in the v3 trie, since pending transactions choose them.
 // Each worker may queue only its share of the budget that is left.
@@ -218,6 +217,7 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 			}
 			blockCtx := protocol.NewEVMBlockContext(child, blockHash, engine, accounts.InternAddress(child.Coinbase), config)
 			evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, config, vm.Config{NoBAL: true})
+			evm.SetPrecompileGasCap(mempoolWarmupPrecompileGas)
 			gp := protocol.NewGasPool(0, 0)
 
 			for i := int(next.Add(1) - 1); i < len(txns); i = int(next.Add(1) - 1) {
@@ -236,13 +236,6 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 					continue
 				}
 				msg.SetCheckNonce(false)
-				// A frame runs on its own frame limits, which ChangeGas does not cap.
-				if msg.FrameTransaction() != nil && txn.GetGasLimit() > mempoolWarmupTxGas {
-					continue
-				}
-				if msg.Gas() > mempoolWarmupTxGas {
-					msg.ChangeGas(0, mempoolWarmupTxGas)
-				}
 				ts.Reset()
 				ts.SetNoConflictDetection()
 				if txn.IsContractDeploy() {
