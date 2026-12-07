@@ -32,6 +32,11 @@ import (
 
 var maximumClockDisparity = 500 * time.Millisecond
 
+// MaximumClockDisparity is MAXIMUM_GOSSIP_CLOCK_DISPARITY as the clock applies it.
+func MaximumClockDisparity() time.Duration {
+	return maximumClockDisparity
+}
+
 //go:generate mockgen -typed=true -source=./ethereum_clock.go -destination=./ethereum_clock_mock.go -package=eth_clock . EthereumClock
 type EthereumClock interface {
 	Now() time.Time

@@ -54,7 +54,7 @@ type blsToExecutionChangeService struct {
 	beaconCfg              *clparams.BeaconChainConfig
 	ethClock               eth_clock.EthereumClock
 	batchSignatureVerifier *BatchSignatureVerifier
-	seen                   *lru.Cache[uint64, struct{}]
+	seen                   *lru.Cache[uint64, *cltypes.SignedBLSToExecutionChange]
 }
 
 func NewBLSToExecutionChangeService(
@@ -65,7 +65,7 @@ func NewBLSToExecutionChangeService(
 	ethClock eth_clock.EthereumClock,
 	batchSignatureVerifier *BatchSignatureVerifier,
 ) BLSToExecutionChangeService {
-	seen, err := lru.New[uint64, struct{}]("bls_to_execution_change_seen", operationSeenCacheSize)
+	seen, err := lru.New[uint64, *cltypes.SignedBLSToExecutionChange]("bls_to_execution_change_seen", operationSeenCacheSize)
 	if err != nil {
 		panic(err)
 	}
@@ -116,13 +116,15 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 		if _, seen := s.seen.Get(change.ValidatorIndex); seen || s.operationsPool.BLSToExecutionChangesPool.Has(msg.SignedBLSToExecutionChange.Signature) {
 			return ErrIgnore
 		}
+		// [IGNORE] current_epoch >= CAPELLA_FORK_EPOCH, where current_epoch follows the wall clock.
+		// The head state stays pre-Capella while the first Capella slots are missed.
+		if s.gossipEpoch() < s.beaconCfg.CapellaForkEpoch {
+			return ErrIgnore
+		}
 	}
 
 	var wc, genesisValidatorRoot common.Hash
 	if err := s.syncedDataManager.ViewHeadState(func(stateReader *state.CachingBeaconState) error {
-		if !msg.ImmediateVerification && stateReader.Version() < clparams.CapellaVersion {
-			return ErrIgnore
-		}
 		// ref: https://github.com/ethereum/consensus-specs/blob/dev/specs/capella/beacon-chain.md#new-process_bls_to_execution_change
 		// assert address_change.validator_index < len(state.validators)
 		validator, err := stateReader.ValidatorForValidatorIndex(int(change.ValidatorIndex))
@@ -174,9 +176,19 @@ func (s *blsToExecutionChangeService) ProcessMessage(ctx context.Context, subnet
 	return s.batchSignatureVerifier.VerifyBlsToExecutionChange(ctx, aggregateVerificationData)
 }
 
+// gossipEpoch is the wall-clock epoch widened by MAXIMUM_GOSSIP_CLOCK_DISPARITY, as gossip rules
+// measure it.
+func (s *blsToExecutionChangeService) gossipEpoch() uint64 {
+	now := s.ethClock.Now().Add(eth_clock.MaximumClockDisparity())
+	return s.ethClock.GetEpochAtSlot(s.ethClock.GetSlotByTime(now))
+}
+
 func (s *blsToExecutionChangeService) storeVerifiedChange(change *cltypes.SignedBLSToExecutionChange) bool {
-	if seen, _ := s.seen.ContainsOrAdd(change.Message.ValidatorIndex, struct{}{}); seen {
-		return false
+	if seen, _ := s.seen.ContainsOrAdd(change.Message.ValidatorIndex, change); seen {
+		accepted, ok := s.seen.Get(change.Message.ValidatorIndex)
+		// The signature covers the message, so an accepted change with this signature is the same
+		// change. It is published again: the pool is smaller than this cache and can have dropped it.
+		return ok && accepted.Signature == change.Signature
 	}
 	if !s.operationsPool.BLSToExecutionChangesPool.Insert(change.Signature, change) {
 		return false
