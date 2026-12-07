@@ -17,6 +17,7 @@
 package jsonrpc
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 
@@ -123,6 +124,17 @@ func (api *APIImpl) GetTransactionCount(ctx context.Context, address common.Addr
 
 // GetCode implements eth_getCode. Returns the byte code at a given address (if it's a smart contract).
 func (api *APIImpl) GetCode(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash, stream *jsonstream.Stream) error {
+	return api.code(ctx, address, blockNrOrHashArg, stream.WriteHex)
+}
+
+// CodeBytes is eth_getCode for Go callers: it returns a copy of the code.
+func CodeBytes(api *APIImpl, ctx context.Context, address common.Address, blockNrOrHash *rpc.BlockNumberOrHash) (code []byte, err error) {
+	err = api.code(ctx, address, blockNrOrHash, func(b []byte) { code = bytes.Clone(b) })
+	return code, err
+}
+
+// code passes the code to use before the read tx ends: it may reference tx-scoped mmap memory.
+func (api *APIImpl) code(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash, use func([]byte)) error {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
 	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {
@@ -136,15 +148,14 @@ func (api *APIImpl) GetCode(ctx context.Context, address common.Address, blockNr
 		return err
 	}
 	if acc == nil || acc.IsEmptyCodeHash() {
-		stream.WriteHex(nil)
+		use(nil)
 		return nil
 	}
 	res, err := reader.ReadAccountCode(addr)
 	if err != nil {
 		return err
 	}
-	// The code may reference transaction-scoped mmap memory: write it before the rollback.
-	stream.WriteHex(res)
+	use(res)
 	return nil
 }
 

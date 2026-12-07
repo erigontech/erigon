@@ -102,6 +102,17 @@ const (
 
 // Call implements eth_call. Executes a new message call immediately without creating a transaction on the block chain.
 func (api *APIImpl) Call(ctx context.Context, args ethapi2.CallArgs, requestedBlock *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, blockOverrides *ethapi2.BlockOverrides, stream *jsonstream.Stream) error {
+	return api.call(ctx, args, requestedBlock, stateOverrides, blockOverrides, stream.WriteHex)
+}
+
+// CallBytes is eth_call for Go callers: it returns a copy of the return data.
+func CallBytes(api *APIImpl, ctx context.Context, args ethapi2.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash) (ret []byte, err error) {
+	err = api.call(ctx, args, blockNrOrHash, nil, nil, func(b []byte) { ret = bytes.Clone(b) })
+	return ret, err
+}
+
+// call passes the return data to use before the pooled call state is released.
+func (api *APIImpl) call(ctx context.Context, args ethapi2.CallArgs, requestedBlock *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, blockOverrides *ethapi2.BlockOverrides, use func([]byte)) error {
 	blockNrOrHash := blockOrLatest(requestedBlock)
 	if err := rejectPendingState(blockNrOrHash); err != nil {
 		return err
@@ -157,7 +168,7 @@ func (api *APIImpl) Call(ctx context.Context, args ethapi2.CallArgs, requestedBl
 	if result.Err != nil {
 		return result.Err
 	}
-	stream.WriteHex(result.ReturnData)
+	use(result.ReturnData)
 	return nil
 }
 

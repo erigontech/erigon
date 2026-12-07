@@ -33,16 +33,15 @@ import (
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/filters"
 	"github.com/erigontech/erigon/rpc/jsonrpc"
-	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
 var _ bind.ContractBackend = DirectBackend{}
 
 type DirectBackend struct {
-	api jsonrpc.EthAPI
+	api *jsonrpc.APIImpl
 }
 
-func NewDirectBackend(api jsonrpc.EthAPI) DirectBackend {
+func NewDirectBackend(api *jsonrpc.APIImpl) DirectBackend {
 	return DirectBackend{
 		api: api,
 	}
@@ -50,36 +49,19 @@ func NewDirectBackend(api jsonrpc.EthAPI) DirectBackend {
 
 func (b DirectBackend) CodeAt(ctx context.Context, account common.Address, blockNum *uint256.Int) ([]byte, error) {
 	blockNrOrHash := BlockNumArg(blockNum)
-	return streamedBytes(func(s *jsonstream.Stream) error { return b.api.GetCode(ctx, account, &blockNrOrHash, s) })
+	return jsonrpc.CodeBytes(b.api, ctx, account, &blockNrOrHash)
 }
 
 func (b DirectBackend) CallContract(ctx context.Context, callMsg bind.CallMsg, blockNum *uint256.Int) ([]byte, error) {
 	blockNumberOrHash := BlockNumArg(blockNum)
 	blockNumberOrHashRef := &blockNumberOrHash
 
-	return streamedBytes(func(s *jsonstream.Stream) error {
-		return b.api.Call(ctx, CallArgsFromCallMsg(callMsg), blockNumberOrHashRef, nil, nil, s)
-	})
+	return jsonrpc.CallBytes(b.api, ctx, CallArgsFromCallMsg(callMsg), blockNumberOrHashRef)
 }
 
 func (b DirectBackend) PendingCodeAt(ctx context.Context, account common.Address) ([]byte, error) {
 	blockNrOrHash := PendingBlockNumArg()
-	return streamedBytes(func(s *jsonstream.Stream) error { return b.api.GetCode(ctx, account, &blockNrOrHash, s) })
-}
-
-// streamedBytes decodes the hex value a streamed eth method writes.
-func streamedBytes(write func(*jsonstream.Stream) error) ([]byte, error) {
-	var buf bytes.Buffer
-	s := jsonstream.New(&buf)
-	if err := write(s); err != nil {
-		return nil, err
-	}
-	if err := s.Flush(); err != nil {
-		return nil, err
-	}
-	var b hexutil.Bytes
-	err := b.UnmarshalJSON(buf.Bytes())
-	return b, err
+	return jsonrpc.CodeBytes(b.api, ctx, account, &blockNrOrHash)
 }
 
 func (b DirectBackend) PendingNonceAt(ctx context.Context, account common.Address) (uint64, error) {
