@@ -94,6 +94,7 @@ type Pool interface {
 	IdHashKnown(tx kv.Tx, hash []byte) (bool, error)
 	FilterKnownIdHashes(tx kv.Tx, hashes Hashes) (unknownHashes Hashes, err error)
 	HeldOrQueuedIdHashes(tx kv.Tx, hashes Hashes) (held, queued Hashes, err error)
+	PooledSenders(hashes Hashes) []accounts.Address
 	RejectFramePrefix(hash common.Hash)
 	Started() bool
 	GetRlp(tx kv.Tx, hash []byte) ([]byte, error)
@@ -921,6 +922,22 @@ func (p *TxPool) HeldOrQueuedIdHashes(tx kv.Tx, hashes Hashes) (held, queued Has
 		}
 	}
 	return held, queued, nil
+}
+
+func (p *TxPool) PooledSenders(hashes Hashes) []accounts.Address {
+	senders := make([]accounts.Address, hashes.Len())
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	for i := range senders {
+		mt, ok := p.byHash[string(hashes.At(i))]
+		if !ok {
+			continue
+		}
+		if addr, ok := p.senders.senderID2Addr[mt.TxnSlot.SenderID]; ok {
+			senders[i] = accounts.InternAddress(addr)
+		}
+	}
+	return senders
 }
 
 func (p *TxPool) getCachedBlobTxnLocked(tx kv.Tx, hash []byte) (*metaTxn, error) {

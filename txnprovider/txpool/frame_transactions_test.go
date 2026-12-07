@@ -291,8 +291,9 @@ func TestFramePoolBudgetDoesNotRestrictMinedTransactions(t *testing.T) {
 	fetch := NewFetch(ctx, nil, pool, nil, nil, frame.ChainID, log.New())
 	var slot TxnSlot
 	var parsedSender common.Address
-	_, err = fetch.stateChangesParseCtx.ParseTransaction(encoded.Bytes(), 0, &slot, parsedSender[:], false, false, nil)
+	_, err = fetch.stateChangesParseCtx.ParseTransaction(encoded.Bytes(), 0, &slot, nil, false, false, nil)
 	require.NoError(t, err)
+	require.NoError(t, fetch.stateChangesParseCtx.recoverSender(slot.Txn, parsedSender[:]))
 	require.Equal(t, sender, parsedSender)
 
 	var txns TxnSlots

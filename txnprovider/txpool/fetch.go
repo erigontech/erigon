@@ -192,6 +192,7 @@ func NewFetch(
 	if pool != nil {
 		f.pooledTxnsParseCtx.RejectPrefix(pool.RejectFramePrefix)
 	}
+	f.stateChangesParseCtx.WithSender(false)
 	f.stateChangesParseCtx.ValidateRLP(ValidateSerializedTxn)
 
 	return f
@@ -1471,12 +1472,9 @@ func (f *Fetch) handleStateChangesRequest(ctx context.Context, req *remoteproto.
 
 func (f *Fetch) collectStateChangeTxns(req *remoteproto.StateChangeBatch) {
 	changes := f.pendingTxnChanges
-	// A transaction can be mined and unwound within one batch. Pool membership
-	// follows its last direction, while state deltas must retain their full order.
-	lastChange := make(map[[32]byte]int, len(changes))
-	for i, change := range changes {
-		lastChange[change.txn.IDHash] = i
-	}
+	var newChanges []txnChange
+	var newIndexes []int
+	var hashes Hashes
 	for _, change := range req.ChangeBatch {
 		if change.Direction != remoteproto.Direction_FORWARD && change.Direction != remoteproto.Direction_UNWIND {
 			continue
@@ -1484,7 +1482,7 @@ func (f *Fetch) collectStateChangeTxns(req *remoteproto.StateChangeBatch) {
 		for i, rlp := range change.Txs {
 			parsed := txnChange{txn: &TxnSlot{}, direction: change.Direction}
 			if err := f.threadSafeParseStateChangeTxn(func(parseContext *TxnParseContext) error {
-				_, err := parseContext.ParseTransaction(rlp, 0, parsed.txn, parsed.sender[:], false /* hasEnvelope */, false /* wrappedWithBlobs */, nil)
+				_, err := parseContext.ParseTransaction(rlp, 0, parsed.txn, nil, false /* hasEnvelope */, false /* wrappedWithBlobs */, nil)
 				return err
 			}); err != nil {
 				if !errors.Is(err, context.Canceled) {
@@ -1493,9 +1491,34 @@ func (f *Fetch) collectStateChangeTxns(req *remoteproto.StateChangeBatch) {
 				}
 				continue // 1 txn handling error must not stop batch processing
 			}
-			lastChange[parsed.txn.IDHash] = len(changes)
-			changes = append(changes, parsed)
+			newChanges = append(newChanges, parsed)
+			hashes = append(hashes, parsed.txn.IDHash[:]...)
+			newIndexes = append(newIndexes, i)
 		}
+	}
+
+	if len(newChanges) > 0 {
+		for i, addr := range f.pool.PooledSenders(hashes) {
+			change := &newChanges[i]
+			if !addr.IsNil() {
+				change.sender = addr.Value()
+				change.txn.Txn.SetSender(addr)
+			} else if err := f.stateChangesParseCtx.recoverSender(change.txn.Txn, change.sender[:]); err != nil {
+				if !errors.Is(err, context.Canceled) {
+					txnType := change.txn.Txn.Type()
+					f.logger.Debug("[txpool.fetch] stream.Recv", "dir", change.direction, "txnType", txnType, "index", newIndexes[i], "err", err)
+				}
+				continue
+			}
+			changes = append(changes, *change)
+		}
+	}
+
+	// A transaction can be mined and unwound within one batch. Pool membership
+	// follows its last direction, while state deltas must retain their full order.
+	lastChange := make(map[[32]byte]int, len(changes))
+	for i, change := range changes {
+		lastChange[change.txn.IDHash] = i
 	}
 
 	pending := changes[:0]

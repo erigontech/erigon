@@ -15,6 +15,7 @@ import (
 
 	common "github.com/erigontech/erigon/common"
 	kv "github.com/erigontech/erigon/db/kv"
+	accounts "github.com/erigontech/erigon/execution/types/accounts"
 	remoteproto "github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	sentryproto "github.com/erigontech/erigon/node/gointerfaces/sentryproto"
 	txpoolcfg "github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
@@ -421,6 +422,44 @@ func (c *MockPoolOnNewBlockCall) Do(f func(context.Context, *remoteproto.StateCh
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockPoolOnNewBlockCall) DoAndReturn(f func(context.Context, *remoteproto.StateChangeBatch, TxnSlots, TxnSlots, TxnSlots) error) *MockPoolOnNewBlockCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// PooledSenders mocks base method.
+func (m *MockPool) PooledSenders(hashes Hashes) []accounts.Address {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PooledSenders", hashes)
+	ret0, _ := ret[0].([]accounts.Address)
+	return ret0
+}
+
+// PooledSenders indicates an expected call of PooledSenders.
+func (mr *MockPoolMockRecorder) PooledSenders(hashes any) *MockPoolPooledSendersCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PooledSenders", reflect.TypeOf((*MockPool)(nil).PooledSenders), hashes)
+	return &MockPoolPooledSendersCall{Call: call}
+}
+
+// MockPoolPooledSendersCall wrap *gomock.Call
+type MockPoolPooledSendersCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockPoolPooledSendersCall) Return(arg0 []accounts.Address) *MockPoolPooledSendersCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockPoolPooledSendersCall) Do(f func(Hashes) []accounts.Address) *MockPoolPooledSendersCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockPoolPooledSendersCall) DoAndReturn(f func(Hashes) []accounts.Address) *MockPoolPooledSendersCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
