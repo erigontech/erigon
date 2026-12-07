@@ -339,7 +339,8 @@ func TestCodeSegment_FullReadKeepsTheHashOfTheFetchedBytes(t *testing.T) {
 	firstHash := reader.account.CodeHash
 	second := accounts.NewCode([]byte{4, 5, 6})
 	reader.code, reader.account.CodeHash = second.Bytes, second.Hash
-	// The next account lookup sees the original version again.
+	// Restore the original account before returning the newer bytes. ResolveCode
+	// must return the hash of those bytes.
 	reader.fullRead = func(addr accounts.Address) ([]byte, error) {
 		code, err := reader.codeReader.ReadAccountCode(addr)
 		reader.code, reader.account.CodeHash = firstBytes, firstHash

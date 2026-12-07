@@ -133,7 +133,9 @@ func TestJumpdestCacheAfterSpeculativeCodeRead(t *testing.T) {
 			code, err := tx.ResolveCode(addr, false)
 			require.NoError(t, err)
 
-			// The speculative frame can use either bitmap. Its lookup must stay in bounds.
+			// A cold cache builds the bitmap from the new bytes. A warm cache uses
+			// the bitmap for the old hash. Validation discards this attempt, so either
+			// jump result is acceptable as long as the lookup stays in bounds.
 			speculative := Contract{Code: code.Bytes, CodeHash: code.Hash}
 			speculative.validJumpdest(uint256.NewInt(nextDest))
 			validity := versions.ValidateReadSet(1, tx.Reads(), func(read, write state.Version) state.VersionValidity {
