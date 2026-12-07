@@ -323,10 +323,14 @@ func (cc *commitmentCalculator) Stop() {
 	if p := cc.branchPrefetch; p != nil {
 		p.close()
 		cc.logger.Log(execLogLvl(cc.isForkValidation, log.LvlDebug), "["+cc.logPrefix+"] commitment branch prefetch", "bytes", p.bytes.Load(), "dropped", p.dropped.Load())
+		var r *commitmentdb.ParentRecords
 		if commitmentdb.ParentReadsWanted() {
-			if r := cc.parentRecords(); r != nil {
-				commitmentdb.PublishParentRecords(r)
-			}
+			r = cc.parentRecords()
+		}
+		if r != nil {
+			commitmentdb.PublishParentRecords(r)
+		} else {
+			p.recycle()
 		}
 	}
 	if cc.prefetch != nil {

@@ -570,29 +570,6 @@ func TestPrefixArenaAllocExt_OversizeAndReuse(t *testing.T) {
 	})
 }
 
-func TestPlainKeyArenaGrowsGeometrically(t *testing.T) {
-	var a plainKeyArena
-	a.intern([]byte("addr"))
-	require.Equal(t, plainKeyArenaChunkMin, cap(a.buf), "a fresh key arena must not pay for a full chunk")
-
-	block := make([]byte, plainKeyArenaChunkMin)
-	a.intern(block)
-	require.Equal(t, 2*plainKeyArenaChunkMin, cap(a.buf), "each chunk must double the previous one")
-
-	for cap(a.buf) < plainKeyArenaChunkMax {
-		a.intern(block)
-	}
-	require.Equal(t, plainKeyArenaChunkMax, cap(a.buf))
-	for range 128 {
-		a.intern(block)
-	}
-	require.Equal(t, plainKeyArenaChunkMax, cap(a.buf), "chunk size must stay capped")
-
-	a.reset()
-	require.Empty(t, a.buf)
-	require.Positive(t, cap(a.buf), "reset must keep the grown capacity")
-}
-
 func TestPrefixArenaKeepsMaxSlabAcrossReset(t *testing.T) {
 	a := newPrefixArena()
 	for range prefixSlabMax + 1 {

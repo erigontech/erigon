@@ -54,7 +54,7 @@ reaches every fork row through the engine's own `unfold`, which does exactly tha
 Field lists are normative: the named fields and their stated invariants define the
 contract. Files are given for reference.
 
-### 3.1 `PrefixNode`, `prefixTrie`, `plainKeyArena` (`execution/commitment/prefix_trie.go`, `execution/commitment/parallel_update.go`)
+### 3.1 `PrefixNode`, `prefixTrie`, `common.Arena` (`execution/commitment/prefix_trie.go`, `execution/commitment/parallel_update.go`)
 
 A path-compressed nibble trie of the touched hashed keys, bump-allocated from a
 slab arena. It is the sole carrier of the touched-key set and their plain keys;
@@ -71,7 +71,7 @@ the mount fold DFS-walks it directly.
 | `PlainKey` | `[]byte` | the un-hashed key terminating here; non-nil **iff** a key terminates at this node and was supplied with a plain key; nil otherwise |
 | `Update` | `*Update` | the carried per-key value; nil ⟹ the fold re-reads from `ctx` |
 
-- `PlainKey` bytes are owned by a per-batch `plainKeyArena` (chunked; a full chunk
+- `PlainKey` bytes are owned by a per-batch `common.Arena` (chunked; a full chunk
   is replaced, not grown, so issued sub-slices remain stable for the trie's life).
 - **`Insert(hashedKey, plainKey)`** MUST place `plainKey` on the node where
   `hashedKey` terminates, including across the two path-compression *split* cases:
@@ -82,7 +82,7 @@ the mount fold DFS-walks it directly.
 
 ### 3.2 `ParallelUpdate` (`execution/commitment/parallel_update.go`)
 
-Per-batch state: the `prefixTrie`, the `plainKeyArena`, and a mutex-guarded
+Per-batch state: the `prefixTrie`, the `common.Arena`, and a mutex-guarded
 `DeferredCombined` slice. `Insert` calls MUST be serialized by the caller;
 `DeferredCombined` is guarded by `DeferredMu` (`AppendDeferred`). A fork's per-nibble
 cell, touch and presence slots are written by its children at distinct indices and read
@@ -338,7 +338,7 @@ figures are for inspection, not a CI gate.
 | `execution/commitment/v2/fork_walk.go` | `forkWalk` — the walk, the fork predicate, the grain, the `ctxLeasePool` and the sibling claim loop |
 | `execution/commitment/v2/split_point.go` | depth-agnostic split-point primitives: `unfoldToRow`, `openEmptyRow`/`closeIfEmpty`, `stitchSplitCells`, `foldSplitRow` |
 | `execution/commitment/v2/hex_patricia_hashed.go` | sequential engine; `foldMounted` and the `mountWall` stop at which a clone returns its fork-row cell |
-| `execution/commitment/parallel_update.go` | `ParallelUpdate`, `plainKeyArena`, `Insert`/deferred accumulation |
+| `execution/commitment/parallel_update.go` | `ParallelUpdate`, `common.Arena`, `Insert`/deferred accumulation |
 | `execution/commitment/prefix_trie.go` | path-compressed prefix trie + slab arena; `Insert` `PlainKey` placement |
 | `execution/commitment/commitment.go` | `Updates` (ModeParallel carries keys in the prefix trie) |
 | `execution/commitment/commitmentdb/commitment_context.go` | `InitializeTrieAndUpdates`; wires ModeParallel and caller-deferred updates into `ComputeCommitment` |

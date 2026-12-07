@@ -17,13 +17,14 @@
 package stagedsync
 
 import (
-	"bytes"
 	"context"
 	"hash/maphash"
 	"math/bits"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
 	v3 "github.com/erigontech/erigon/execution/commitment/v3"
@@ -52,13 +53,18 @@ func (r prefetchedRecord) size(key string) int64 {
 	return int64(len(key) + len(r.data))
 }
 
+// The keys and data of records live in arena.
 type prefetchedShard struct {
 	mu      sync.RWMutex
 	records map[string]prefetchedRecord
+	arena   common.Arena
 }
 
 // spareQueue hands a closed prefetcher's queue to the next one: allocating 4 MB per block is visible on the newPayload path.
 var spareQueue = make(chan chan prefetchItem, 1)
+
+// spareRecords hands a closed prefetcher's cleared shard maps to the next one, so they are not grown again every block.
+var spareRecords = make(chan *[branchPrefetchShards]map[string]prefetchedRecord, 1)
 
 type branchPrefetcher struct {
 	work   chan prefetchItem
@@ -87,10 +93,36 @@ func newBranchPrefetcher(ctx context.Context, db kv.TemporalRoDB) *branchPrefetc
 
 func newPrefetchRecords() *branchPrefetcher {
 	p := &branchPrefetcher{seed: maphash.MakeSeed(), stop: make(chan struct{})}
+	var spare *[branchPrefetchShards]map[string]prefetchedRecord
+	select {
+	case spare = <-spareRecords:
+	default:
+	}
 	for i := range p.shards {
-		p.shards[i].records = make(map[string]prefetchedRecord)
+		if spare != nil {
+			p.shards[i].records = spare[i]
+		} else {
+			p.shards[i].records = make(map[string]prefetchedRecord)
+		}
 	}
 	return p
+}
+
+// recycle hands the shard maps to the next prefetcher after close. They are cleared first: their keys point into this
+// prefetcher's arenas, and the next block must not see this block's records. Lookups on p miss from now on.
+func (p *branchPrefetcher) recycle() {
+	var maps [branchPrefetchShards]map[string]prefetchedRecord
+	for i := range p.shards {
+		s := &p.shards[i]
+		s.mu.Lock()
+		clear(s.records)
+		maps[i], s.records = s.records, nil
+		s.mu.Unlock()
+	}
+	select {
+	case spareRecords <- &maps:
+	default:
+	}
 }
 
 func (p *branchPrefetcher) add(it prefetchItem) {
@@ -149,15 +181,20 @@ func (p *branchPrefetcher) put(key, data []byte, step kv.Step, refs *pathLeafRef
 	if p.bytes.Load() >= branchPrefetchMaxBytes {
 		return data
 	}
-	data = bytes.Clone(data)
 	s := p.shard(key)
 	s.mu.Lock()
 	if old, ok := s.records[string(key)]; ok {
 		s.mu.Unlock()
 		return old.data
 	}
+	key = s.arena.Intern(key)
+	if len(data) > 0 {
+		data = s.arena.Intern(data)
+	} else {
+		data = data[:0:0]
+	}
 	r := prefetchedRecord{data: data, step: step}
-	s.records[string(key)] = r
+	s.records[unsafe.String(unsafe.SliceData(key), len(key))] = r
 	p.bytes.Add(r.size(string(key)))
 	s.mu.Unlock()
 	if n := refs.add(key, data); n > 0 {

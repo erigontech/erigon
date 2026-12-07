@@ -19,33 +19,9 @@ package commitment
 import (
 	"slices"
 	"sync"
+
+	"github.com/erigontech/erigon/common"
 )
-
-type plainKeyArena struct {
-	buf []byte
-}
-
-// Grows geometrically for the same reason the prefix arena does: a fresh buffer is
-// built per block, so a block touching two keys must not pay the full chunk.
-const (
-	plainKeyArenaChunkMin = 1024
-	plainKeyArenaChunkMax = 64 * 1024
-)
-
-func (a *plainKeyArena) intern(b []byte) []byte {
-	if len(b) > plainKeyArenaChunkMax {
-		return append([]byte(nil), b...)
-	}
-	if cap(a.buf)-len(a.buf) < len(b) {
-		next := max(cap(a.buf)*2, plainKeyArenaChunkMin)
-		a.buf = make([]byte, 0, min(max(next, len(b)), plainKeyArenaChunkMax))
-	}
-	off := len(a.buf)
-	a.buf = append(a.buf, b...)
-	return a.buf[off : off+len(b) : off+len(b)]
-}
-
-func (a *plainKeyArena) reset() { a.buf = a.buf[:0] }
 
 const touchChunkKeys = 16384
 
@@ -65,7 +41,7 @@ type ParallelUpdate struct {
 	DeferredMu       sync.Mutex
 	DeferredCombined []*DeferredBranchUpdate
 
-	keyArena plainKeyArena
+	keyArena common.Arena
 }
 
 func newParallelUpdate() *ParallelUpdate {
@@ -108,7 +84,7 @@ func (pu *ParallelUpdate) Build() {
 }
 
 func (pu *ParallelUpdate) internKey(plainKey []byte) []byte {
-	return pu.keyArena.intern(plainKey)
+	return pu.keyArena.Intern(plainKey)
 }
 
 func (pu *ParallelUpdate) DrainDeferred() {
@@ -127,7 +103,7 @@ func (pu *ParallelUpdate) Reset() {
 		pu.Trie.Reset()
 	}
 	pu.DrainDeferred()
-	pu.keyArena.reset()
+	pu.keyArena.Reset()
 }
 
 func (pu *ParallelUpdate) Close() {
@@ -135,7 +111,7 @@ func (pu *ParallelUpdate) Close() {
 	pu.pending, pu.spare = nil, nil
 	pu.Trie = nil
 	pu.DrainDeferred()
-	pu.keyArena.reset()
+	pu.keyArena.Reset()
 }
 
 // FoldTombstones keeps, for a prefix a self-destruct tombstoned and the same Process

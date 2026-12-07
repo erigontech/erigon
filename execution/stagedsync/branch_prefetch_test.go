@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/binary"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -395,4 +396,96 @@ func TestBranchPrefetcherHandsOffItsQueueOnlyAfterItsWorkersStop(t *testing.T) {
 	<-closed
 	queue := <-spareQueue
 	require.Zero(t, len(queue), "the handed-off queue must be drained")
+}
+
+func TestBranchPrefetcherNeverServesRecordsAfterTheHandOver(t *testing.T) {
+	select {
+	case <-spareRecords:
+	default:
+	}
+	// Every prefetcher has its own shard seed, so many keys make each handed-over map hold some of them.
+	keys := make([][]byte, 1024)
+	old := newPrefetchRecords()
+	for i := range keys {
+		keys[i] = binary.BigEndian.AppendUint16(nil, uint16(i))
+		old.put(keys[i], []byte("old-block"), 4, &pathLeafRefs{})
+	}
+	old.close()
+	old.recycle()
+	next := newPrefetchRecords()
+	for _, k := range keys {
+		_, _, ok := old.get(k)
+		require.False(t, ok, "a reader still holding the closed prefetcher must miss")
+		_, _, ok = next.get(k)
+		require.False(t, ok, "the next block must not see the previous block's record")
+	}
+
+	key := keys[0]
+	next.put(key, []byte("next-block"), 5, &pathLeafRefs{})
+	data, step, ok := next.get(key)
+	require.True(t, ok)
+	require.Equal(t, []byte("next-block"), data)
+	require.Equal(t, kv.Step(5), step)
+	_, _, ok = old.get(key)
+	require.False(t, ok)
+}
+
+func TestBranchPrefetcherHandOverWhileReading(t *testing.T) {
+	keys := make([][]byte, 256)
+	old := newPrefetchRecords()
+	for i := range keys {
+		keys[i] = []byte{byte(i), 0x01}
+		old.put(keys[i], []byte{byte(i)}, 0, &pathLeafRefs{})
+	}
+	old.close()
+	stop := make(chan struct{})
+	var readers sync.WaitGroup
+	for range 4 {
+		readers.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				for _, k := range keys {
+					if data, _, ok := old.get(k); ok && !bytes.Equal(data, k[:1]) {
+						t.Errorf("key %x served %x", k, data)
+					}
+				}
+			}
+		})
+	}
+	old.recycle()
+	next := newPrefetchRecords()
+	for i, k := range keys {
+		next.put(k, []byte{byte(i), 0xff}, 0, &pathLeafRefs{})
+	}
+	close(stop)
+	readers.Wait()
+}
+
+func TestStopKeepsPublishedParentRecords(t *testing.T) {
+	t.Cleanup(func() { commitmentdb.PublishParentRecords(nil) })
+	previous := commitmentdb.ParentReadsWanted()
+	commitmentdb.WantParentReads(true)
+	t.Cleanup(func() { commitmentdb.WantParentReads(previous) })
+	p := newPrefetchRecords()
+	p.put([]byte{0x12}, []byte("parent-record"), 4, &pathLeafRefs{})
+	cc := &commitmentCalculator{
+		branchPrefetch: p,
+		done:           make(chan struct{}),
+		readAtNum:      9,
+		readAtHash:     common.Hash{9},
+		logger:         log.New(),
+		handoff:        &commitTarget{blockNum: 10, blockHash: common.Hash{10}, parentHash: common.Hash{9}},
+	}
+
+	cc.Stop()
+	newPrefetchRecords().put([]byte{0x12}, []byte("next-block"), 5, &pathLeafRefs{})
+	r := commitmentdb.ParentRecordsFor(10, common.Hash{10}, common.Hash{9})
+	require.NotNil(t, r)
+	data, _, ok := r.Get([]byte{0x12})
+	require.True(t, ok)
+	require.Equal(t, []byte("parent-record"), data)
 }
