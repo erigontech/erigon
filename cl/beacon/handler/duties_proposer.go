@@ -209,8 +209,7 @@ func (a *ApiHandler) prepareProposerDutiesForTarget(duties []proposerDuties, s *
 	return nil, fillProposerDutiesFromState(duties, s, epoch, expectedSlot)
 }
 
-// proposerAdvanceNeeded reports whether the duties of epoch are served from a copy of a state of sVersion at stateEpoch
-// advanced toward epoch.
+// proposerAdvanceNeeded reports whether a state of sVersion at stateEpoch must be advanced before the duties of epoch can be read.
 func (a *ApiHandler) proposerAdvanceNeeded(sVersion, targetVersion clparams.StateVersion, stateEpoch, epoch uint64, recent bool) bool {
 	if targetVersion.After(sVersion) {
 		return true

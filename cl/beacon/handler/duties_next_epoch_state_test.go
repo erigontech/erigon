@@ -117,7 +117,8 @@ func TestGetDutiesProposerNextEpochUsesPrecomputedState(t *testing.T) {
 		t.Run(version, func(t *testing.T) {
 			fixture.setPrecomputed(common.Hash{}, nil)
 			want := fixture.get(t, version, requested)
-			requireProposerDuties(t, want.Data, advancedCopy(t, fixture.head, requested), requestedSlot, firstEpochProposers(advancedCopy(t, fixture.head, requested)))
+			expected := advancedCopy(t, fixture.head, requested)
+			requireProposerDuties(t, want.Data, expected, requestedSlot, firstEpochProposers(expected))
 
 			t.Run("equivalent", func(t *testing.T) {
 				fixture.setPrecomputed(fixture.headRoot, advancedCopy(t, fixture.head, fixture.headEpoch+1))
