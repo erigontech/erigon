@@ -123,8 +123,8 @@ type CallContext struct {
 }
 
 // calleeMemo is the non-delegated target of the frame's last CALL, CALLCODE, DELEGATECALL or STATICCALL, set
-// when its gas was charged; opCall adds the target's code. A repeated call to it skips the access-list,
-// access-set, delegation and code lookups. The next gas charge drops it when the target differs or
+// when its gas was charged; opCall adds the target's code. A repeated call to a warm target skips the
+// access-set, delegation and code lookups. The next gas charge drops it when the target differs, is cold or
 // ReusesCallee rejects the target.
 type calleeMemo struct {
 	addr accounts.Address

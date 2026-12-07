@@ -382,7 +382,7 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
 			return mdgas.MdGasCost{}, ErrWriteProtection
 		}
 		addr := evm.intraBlockState.InternAddress(callContext.Stack.back(1))
-		repeat := callContext.callee.addr == addr && evm.intraBlockState.ReusesCallee(addr)
+		repeat := callContext.callee.addr == addr && evm.intraBlockState.ReusesCallee(addr) && evm.intraBlockState.AddressInAccessList(addr)
 		if !repeat {
 			callContext.callee = calleeMemo{}
 		}

@@ -923,7 +923,7 @@ func TestRepeatedCallRunsCodeRestoredByAHook(t *testing.T) {
 	require.Equal(t, uint64(1), slot.Uint64(), "the second CALL must run the code restored by the hook")
 }
 
-// A hook that takes a snapshot before the first CALL and restores it before the second makes the callee cold
+// A hook that restores a snapshot taken before the first CALL, before the second CALL, makes the callee cold
 // again, so the second CALL must pay the cold access again and add the callee to the access list.
 func TestRepeatedCallChargesColdAccessRestoredByAHook(t *testing.T) {
 	t.Parallel()
@@ -936,7 +936,27 @@ func TestRepeatedCallChargesColdAccessRestoredByAHook(t *testing.T) {
 			return nil
 		},
 	}
-	run := func(restore bool) (uint64, bool) {
+	opcodeHook := func(s *state.TransactionState, snapshot int) *tracing.Hooks {
+		pops := 0
+		return &tracing.Hooks{OnOpcode: func(_ uint64, op byte, _, _ uint64, _ tracing.OpContext, _ []byte, depth int, _ error) {
+			if depth == 1 && vm.OpCode(op) == vm.POP {
+				if pops++; pops == 1 {
+					s.RevertToSnapshot(snapshot, nil)
+				}
+			}
+		}}
+	}
+	exitHook := func(s *state.TransactionState, snapshot int) *tracing.Hooks {
+		exits := 0
+		return &tracing.Hooks{OnExit: func(depth int, _ []byte, _ uint64, _ error, _ bool) {
+			if depth == 1 {
+				if exits++; exits == 1 {
+					s.RevertToSnapshot(snapshot, nil)
+				}
+			}
+		}}
+	}
+	run := func(hook func(*state.TransactionState, int) *tracing.Hooks) (uint64, bool) {
 		s := seedState(t, vmctx.Rules(chain.AllProtocolChanges), func(seed *state.TransactionState) {
 			require.NoError(t, seed.CreateAccount(caller, true))
 			require.NoError(t, seed.SetCode(caller, slices.Concat(call, call), tracing.CodeChangeUnspecified))
@@ -944,29 +964,21 @@ func TestRepeatedCallChargesColdAccessRestoredByAHook(t *testing.T) {
 			require.NoError(t, seed.SetCode(callee, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 		})
 		defer s.Close()
-		snapshot, pops := -1, 0
-		hooks := &tracing.Hooks{OnOpcode: func(_ uint64, op byte, _, _ uint64, _ tracing.OpContext, _ []byte, depth int, _ error) {
-			if !restore || depth != 1 {
-				return
-			}
-			if snapshot < 0 {
-				snapshot = s.PushSnapshot()
-			}
-			if vm.OpCode(op) == vm.POP {
-				if pops++; pops == 1 {
-					s.RevertToSnapshot(snapshot, nil)
-				}
-			}
-		}}
+		var hooks *tracing.Hooks
+		if hook != nil {
+			hooks = hook(s, s.PushSnapshot())
+		}
 		evm := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, chain.AllProtocolChanges, vm.Config{Tracer: hooks})
 		_, gas, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
 		require.NoError(t, err)
 		return gas.Execution, s.AddressInAccessList(callee)
 	}
-	gas, _ := run(false)
-	restoredGas, warm := run(true)
-	require.Equal(t, gas-(params.ColdAccountAccessCostEIP8038-params.WarmStorageReadCostEIP2929), restoredGas)
-	require.True(t, warm, "the second CALL must add the callee to the access list")
+	gas, _ := run(nil)
+	for name, hook := range map[string]func(*state.TransactionState, int) *tracing.Hooks{"opcode": opcodeHook, "exit": exitHook} {
+		restoredGas, warm := run(hook)
+		require.Equal(t, gas-(params.ColdAccountAccessCostEIP8038-params.WarmStorageReadCostEIP2929), restoredGas, name)
+		require.True(t, warm, "%s: the second CALL must add the callee to the access list", name)
+	}
 }
 
 type codeAccessCounter struct {
