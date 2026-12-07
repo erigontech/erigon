@@ -33,6 +33,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/prove/provepb"
@@ -333,13 +334,13 @@ func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb
 		if f.GetResume() != nil {
 			return ss.reject(f, false, unsupported("Resume is not supported")), false
 		}
-		return ss.reject(f, false, malformed("the first frame must be Begin")), false
+		return ss.reject(f, false, foreign(f, "the first frame must be Begin")), false
 	}
 	if f.GetBegin() != nil || f.GetResume() != nil {
 		return ss.reject(f, false, malformed("the stream already has a session")), false
 	}
 	if !ss.owns(f) {
-		return ss.reject(f, false, malformed("not this stream's session")), false
+		return ss.reject(f, false, foreign(f, "not this stream's session")), false
 	}
 	switch k := f.GetKind().(type) {
 	case *provepb.ClientFrame_Block:
@@ -354,6 +355,15 @@ func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb
 // owns reports whether f names the stream's session.
 func (ss *session) owns(f *provepb.ClientFrame) bool {
 	return bytes.Equal(f.GetSessionId(), ss.id) && f.GetEpoch() == epoch
+}
+
+// foreign refuses f, an operation outside the stream's session:
+// PERMISSION_DENIED, but INVALID_ARGUMENT for a session id not of 32 bytes.
+func foreign(f *provepb.ClientFrame, what string) error {
+	if len(f.GetSessionId()) != length.Hash {
+		return malformed("%s", what)
+	}
+	return &refusal{code: codes.PermissionDenied, err: errors.New(what), malformed: true}
 }
 
 func (ss *session) begin(f *provepb.ClientFrame, b *provepb.Begin) *provepb.ServerFrame {

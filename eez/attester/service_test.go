@@ -238,11 +238,12 @@ type transcripts struct {
 	} `json:"cases"`
 }
 
-// TestConformanceBaseline replays the baseline transcripts, and the one of
-// pipelined blocks, against the service: every reply must be the recorded one, but for the server-issued
-// session ids and the diagnostic messages. The recorded signer supports
-// blobs: request 32 of finalize-boundaries, a blob over the validated
-// window, is UNIMPLEMENTED here where it was FAILED_PRECONDITION there.
+// TestConformanceBaseline replays the baseline transcripts, and those of
+// pipelined blocks and of session envelopes, against the service: every
+// reply must be the recorded one, but for the server-issued session ids and
+// the diagnostic messages. The recorded signer supports blobs: request 32 of
+// finalize-boundaries, a blob over the validated window, is UNIMPLEMENTED
+// here where it was FAILED_PRECONDITION there.
 func TestConformanceBaseline(t *testing.T) {
 	data, err := testfixtures.ReadGzip("conformance", "rollup0-transcripts.json.gz")
 	require.NoError(t, err)
@@ -251,7 +252,7 @@ func TestConformanceBaseline(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-window-84")
 	var replayed int
 	for _, c := range tr.Cases {
-		if c.Profile != "baseline" && c.Name != "pipelined-gap-and-half-close" {
+		if c.Profile != "baseline" && c.Name != "pipelined-gap-and-half-close" && c.Name != "envelope-boundaries" {
 			continue
 		}
 		replayed++
@@ -308,7 +309,7 @@ func TestConformanceBaseline(t *testing.T) {
 			}
 		})
 	}
-	require.Equal(t, 7, replayed)
+	require.Equal(t, 8, replayed)
 }
 
 // TestOneSessionAtATime: a second Begin while a session is active is
