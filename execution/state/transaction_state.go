@@ -740,14 +740,6 @@ func (ts *TransactionState) Empty(addr accounts.Address) (empty bool, err error)
 		return false, nil
 	}
 
-	// A pending relative credit this tx makes the balance strictly positive (a credit only ever
-	// adds to a non-negative base), so the account is non-empty even though the delta is not yet
-	// resolved to an absolute balance cell. This reads only the local write, not the origin.
-	if vw, ok := ts.writes.GetAccountValues(addr); ok && vw.Val.account != nil &&
-		vw.Val.balanceType == BalanceCredit && !vw.Val.account.Balance.IsZero() {
-		return false, nil
-	}
-
 	return ts.emptyFromFields(addr, account)
 }
 
@@ -805,6 +797,13 @@ func (ts *TransactionState) warmCodeHash(addr accounts.Address) (VersionedRead[a
 // field) instead of reconstructing the whole account. The per-field refresh
 // reads apply the same self-destruct gate as the whole-account path.
 func (ts *TransactionState) emptyFromFields(addr accounts.Address, account *accounts.Account) (bool, error) {
+	// A pending relative credit this tx makes the balance strictly positive (a credit only ever
+	// adds to a non-negative base), so the account is non-empty even though the delta is not yet
+	// resolved to an absolute balance cell. This reads only the local write, not the origin, and
+	// covers the worker's own EIP-161 sweep (FinalizedWrites) as well as Empty.
+	if hasRelativeCredit(&ts.writes, addr) {
+		return false, nil
+	}
 	if ts.creditMayDefer(addr, account) {
 		codeHash, _, _, err := refreshCodeHash(ts, addr, account.CodeHash)
 		if err != nil {
@@ -2270,6 +2269,14 @@ func (ts *TransactionState) GetRefund() uint64 {
 // EIP161EmptyRemoval reports whether an empty account at addr is removed under
 // EIP-161 (SpuriousDragon). AuRa retains its SystemAddress even when empty, to
 // match the reference implementation.
+// hasRelativeCredit reports whether writes hold a pending relative credit for addr — a positive
+// credit that makes the balance strictly positive (so the account is not EIP-161 empty) even
+// though the delta is not yet resolved to an absolute balance cell.
+func hasRelativeCredit(writes *WriteSet, addr accounts.Address) bool {
+	vw, ok := writes.GetAccountValues(addr)
+	return ok && vw.Val.account != nil && vw.Val.balanceType == BalanceCredit && !vw.Val.account.Balance.IsZero()
+}
+
 func EIP161EmptyRemoval(eip161Enabled, isAura bool, addr accounts.Address) bool {
 	return eip161Enabled && (!isAura || addr != params.SystemAddress)
 }
@@ -2396,6 +2403,9 @@ func (ts *TransactionState) encodeExistingEmptyRemovals(chainRules *chain.Rules,
 			}
 			continue
 		}
+		if hasRelativeCredit(writes, addr) {
+			continue // a pending relative credit makes the balance strictly positive
+		}
 		view := NewVersionedAccountView(addr, ts.txIndex, ts.blockState.VersionMap, ts.stateReader)
 		if err := view.Err(); err != nil {
 			// A failed base read zeroes the composed fields, which would read as
@@ -2447,6 +2457,9 @@ func (ts *TransactionState) withholdCreatedEmptyAccounts(chainRules *chain.Rules
 		read, _ := ts.reads.GetAccountValues(addr)
 		if (read.Val != nil && !read.Val.IsNil()) || !writes.createdEmpty(addr) {
 			continue
+		}
+		if hasRelativeCredit(writes, addr) {
+			continue // a pending relative credit makes the balance strictly positive
 		}
 		// With no version-map cell the account is absent before and after the tx, so dropping the
 		// writes is exact; a removal stamp would make every later toucher depend on this tx.

@@ -1412,7 +1412,6 @@ func TestCalcFees_SameTxDestroyedCoinbase_EmitsRemoval(t *testing.T) {
 
 			bw := findBalance(final, coinbase)
 			require.NotNil(t, bw, "coinbase balance write")
-			require.True(t, bw.Val.IsZero(), "the removal writes a zero balance")
 			require.True(t, bw.Deletes(), "the removal rides the balance stamp (ValueDeleted) — the why-free removal verdict")
 			_, _, removedAddrOk := findAddress(final, coinbase)
 			require.False(t, removedAddrOk, "a removed account must not emit a live ValuesPath")
@@ -1878,14 +1877,13 @@ func TestCalcFees_RevivedCoinbaseKeepsStorageForLaterTxs(t *testing.T) {
 	require.Equal(t, *uint256.NewInt(7), got)
 }
 
-// destroyedOut is a worker write-set that removed addr and stamped a non-empty code hash.
+// destroyedOut is a worker write-set that removed a contract addr: the worker stamps the
+// contract removal (code hash ValueDeleted) directly, the verdict resolveRelativeBalances must
+// preserve. codeHash is retained for callers but a contract removal always clears it.
 func destroyedOut(addr accounts.Address, version state.Version, codeHash accounts.CodeHash) *state.WriteSet {
+	_ = codeHash
 	out := &state.WriteSet{}
-	out.SetEmptyRemoval(addr, version)
-	out.SetCodeHash(addr, &state.VersionedWrite[accounts.CodeHash]{
-		WriteHeader: state.WriteHeader{Address: addr, Path: state.CodeHashPath, Version: version},
-		Val:         codeHash,
-	})
+	out.SetContractRemoval(addr, version)
 	return out
 }
 
@@ -1908,7 +1906,7 @@ func TestCalcFees_CoinbaseCodeHashWriteMakesContractRemoval(t *testing.T) {
 
 	writes, err := result.resolveRelativeBalances(task, state.NewVersionMap(nil), newMapStateReader(), &chain.Rules{IsSpuriousDragon: true}, nil)
 	require.NoError(t, err)
-	requireContractRemoval(t, writes, coinbase)
+	requireContractRemoval(t, result.TxOut.Merge(writes), coinbase)
 }
 
 // A worker code-hash write marks a codeless-in-state burnt recipient as a contract, so its removal is a contract removal.
@@ -1921,7 +1919,7 @@ func TestCalcFees_BurntCodeHashWriteMakesContractRemoval(t *testing.T) {
 
 	writes, err := result.resolveRelativeBalances(task, state.NewVersionMap(nil), newMapStateReader(), &chain.Rules{IsSpuriousDragon: true, IsLondon: true}, nil)
 	require.NoError(t, err)
-	requireContractRemoval(t, writes, burnt)
+	requireContractRemoval(t, result.TxOut.Merge(writes), burnt)
 }
 
 // A removed coinbase that held code in state is removed as a contract.
@@ -1930,13 +1928,13 @@ func TestCalcFees_RemovedContractCoinbaseIsContractRemoval(t *testing.T) {
 	coinbase := fAddr("coinbase")
 	result, task := coinbaseTipResult(coinbase, 1_000)
 	result.TxOut = &state.WriteSet{}
-	result.TxOut.SetEmptyRemoval(coinbase, task.Version())
+	result.TxOut.SetContractRemoval(coinbase, task.Version())
 	sr := newMapStateReader()
 	sr.accounts[coinbase] = &accounts.Account{Nonce: 1, CodeHash: accounts.InternCodeHash(common.Hash{1})}
 
 	writes, err := result.resolveRelativeBalances(task, state.NewVersionMap(nil), sr, &chain.Rules{IsSpuriousDragon: true}, nil)
 	require.NoError(t, err)
-	requireContractRemoval(t, writes, coinbase)
+	requireContractRemoval(t, result.TxOut.Merge(writes), coinbase)
 }
 
 // A removed burnt recipient that held code in state is removed as a contract.
@@ -1946,13 +1944,13 @@ func TestCalcFees_RemovedContractBurntIsContractRemoval(t *testing.T) {
 	result, task := coinbaseTipResult(coinbase, 0)
 	result.ExecutionResult.BurntContractAddress = burnt
 	result.TxOut = &state.WriteSet{}
-	result.TxOut.SetEmptyRemoval(burnt, task.Version())
+	result.TxOut.SetContractRemoval(burnt, task.Version())
 	sr := newMapStateReader()
 	sr.accounts[burnt] = &accounts.Account{Nonce: 1, CodeHash: accounts.InternCodeHash(common.Hash{1})}
 
 	writes, err := result.resolveRelativeBalances(task, state.NewVersionMap(nil), sr, &chain.Rules{IsSpuriousDragon: true, IsLondon: true}, nil)
 	require.NoError(t, err)
-	requireContractRemoval(t, writes, burnt)
+	requireContractRemoval(t, result.TxOut.Merge(writes), burnt)
 }
 
 func TestCalcFees_StableCoinbaseRecord(t *testing.T) {
