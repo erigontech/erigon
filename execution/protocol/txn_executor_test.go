@@ -1756,9 +1756,9 @@ func (r accountsReader) ReadAccountData(addr accounts.Address) (*accounts.Accoun
 	return r.accounts[addr], nil
 }
 
-// A transfer to a code-less recipient that validation credits skips the frame, but a call tracer
-// still sees its top-level CALL.
-func TestRecipientCreditedAtValidationReportsCallToTracer(t *testing.T) {
+// A charge-sender-at-validation transfer to a code-less recipient runs the top-level CALL inline:
+// the run credits the recipient and a call tracer sees the frame.
+func TestChargeSenderAtValidationCreditsRecipientInline(t *testing.T) {
 	const blockGasLimit = 1_000_000
 	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
 	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
@@ -1795,7 +1795,7 @@ func TestRecipientCreditedAtValidationReportsCallToTracer(t *testing.T) {
 	require.NoError(t, result.Err)
 	balance, err := ts.GetBalance(recipient)
 	require.NoError(t, err)
-	require.True(t, balance.IsZero(), "the run credited the recipient; validation must do it")
+	require.Equal(t, *uint256.NewInt(5), balance, "the run credits the recipient inline")
 	require.Equal(t, []frame{{depth: 0, typ: byte(vm.CALL), to: recipient, value: *uint256.NewInt(5), exitSeen: true}}, frames)
 }
 

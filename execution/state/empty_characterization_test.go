@@ -276,65 +276,43 @@ func TestEmpty_BalanceCellWithoutAccountStaysOnFullPath(t *testing.T) {
 	require.True(t, empty)
 }
 
-// A value credit to an EOA that is not the coinbase cannot be deferred, so deferral must
-// not add reads of it: a larger read set costs every such credit and widens validation.
-func TestDeferredCredits_EOAReadSetUnchanged(t *testing.T) {
+// A value transfer credit to an existing EOA is relative, like a contract or coinbase credit: it
+// adds to the balance without reading it, so concurrent crediters do not serialise. Reading the
+// balance first latches the account absolute, after which the credit adds to the resolved balance.
+// Either way the resolved balance is identical.
+func TestRelativeCredits_EOAValueTransferIsRelative(t *testing.T) {
 	t.Parallel()
 	addr := getAddress(40)
 	amount := *uint256.NewInt(7)
-	steps := map[string]func(ts *TransactionState) error{
-		"AddBalance": func(ts *TransactionState) error {
-			return ts.AddBalance(addr, amount, tracing.BalanceChangeTransfer)
-		},
-		"Empty+AddBalance": func(ts *TransactionState) error {
-			if _, err := ts.Empty(addr); err != nil {
-				return err
+	for _, nonce := range []uint64{0, 3} {
+		t.Run(fmt.Sprintf("nonce=%d", nonce), func(t *testing.T) {
+			t.Parallel()
+			newTS := func() *TransactionState {
+				account := accounts.NewAccount()
+				account.Balance = *uint256.NewInt(100)
+				account.Nonce = nonce
+				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
+				ts := emptyCharTS(reader, NewVersionMap(nil), 3)
+				ts.EnableRelativeCredits(getAddress(41), getAddress(42), accounts.NilAddress)
+				return ts
 			}
-			return ts.AddBalance(addr, amount, tracing.BalanceChangeTransfer)
-		},
-		"Empty+ResolveCode+AddBalance": func(ts *TransactionState) error {
-			if _, err := ts.Empty(addr); err != nil {
-				return err
-			}
-			if _, err := ts.ResolveCode(addr, true); err != nil {
-				return err
-			}
-			return ts.AddBalance(addr, amount, tracing.BalanceChangeTransfer)
-		},
-	}
-	readPaths := func(ts *TransactionState) []AccountPath {
-		var paths []AccountPath
-		reads := ts.Reads()
-		reads.ScanAddr(addr, func(path AccountPath, _ accounts.StorageKey, _ *ReadHeader) {
-			paths = append(paths, path)
+
+			ts := newTS()
+			require.NoError(t, ts.AddBalance(addr, amount, tracing.BalanceChangeTransfer))
+			require.Equal(t, amount, ts.writes.RelativeBalanceCredits()[addr], "an unobserved EOA credit is relative")
+			balance, err := ts.GetBalance(addr)
+			require.NoError(t, err)
+			require.Equal(t, *uint256.NewInt(107), balance)
+
+			ts = newTS()
+			_, err = ts.GetBalance(addr)
+			require.NoError(t, err)
+			require.NoError(t, ts.AddBalance(addr, amount, tracing.BalanceChangeTransfer))
+			require.Nil(t, ts.writes.RelativeBalanceCredits(), "a credit after a balance read is absolute")
+			balance, err = ts.GetBalance(addr)
+			require.NoError(t, err)
+			require.Equal(t, *uint256.NewInt(107), balance)
 		})
-		return paths
-	}
-	for name, step := range steps {
-		for _, nonce := range []uint64{0, 3} {
-			t.Run(fmt.Sprintf("%s/nonce=%d", name, nonce), func(t *testing.T) {
-				t.Parallel()
-				run := func(relativeCreditsOn bool) []AccountPath {
-					account := accounts.NewAccount()
-					account.Balance = *uint256.NewInt(100)
-					account.Nonce = nonce
-					reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
-					ts := emptyCharTS(reader, NewVersionMap(nil), 3)
-					if relativeCreditsOn {
-						ts.EnableRelativeCredits(getAddress(41), getAddress(42), accounts.NilAddress)
-					}
-					require.NoError(t, step(ts))
-					require.Nil(t, ts.writes.RelativeBalanceCredits())
-					balance, err := ts.GetBalance(addr)
-					require.NoError(t, err)
-					require.Equal(t, *uint256.NewInt(107), balance)
-					return readPaths(ts)
-				}
-				off := run(false)
-				on := run(true)
-				require.ElementsMatch(t, off, on, "reads of %x with deferral off vs on", addr)
-			})
-		}
 	}
 }
 

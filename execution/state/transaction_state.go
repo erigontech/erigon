@@ -804,7 +804,7 @@ func (ts *TransactionState) emptyFromFields(addr accounts.Address, account *acco
 	if hasRelativeCredit(&ts.writes, addr) {
 		return false, nil
 	}
-	if ts.creditMayBeRelative(addr, account) {
+	if ts.relativeCreditsOn {
 		codeHash, _, _, err := refreshCodeHash(ts, addr, account.CodeHash)
 		if err != nil {
 			return false, err
@@ -1188,49 +1188,32 @@ func (ts *TransactionState) tryRelativeCredit(addr accounts.Address, amount uint
 	if !ts.relativeCreditsOn || addr == ts.relativeSender {
 		return false, nil
 	}
-	// A fee credit to the coinbase or burnt recipient is blind by construction (the fee is
-	// never read mid-tx) and resolved at the apply floor, so it is a relative credit regardless
-	// of its reason and need not satisfy the transfer-credit emptiness guards below: an absent
-	// recipient is revived by the deferral-free re-exec, and a zero fee is a touch, not a credit.
-	feeRecipient := addr == ts.relativeCoinbase || addr == ts.relativeBurnt
-	if reason != tracing.BalanceChangeTransfer && !feeRecipient {
+	// A blind credit adds to the balance without reading the origin: a value transfer, a SELFDESTRUCT
+	// beneficiary credit (the amount read from the self, not the beneficiary), and the fee to the
+	// coinbase or burnt recipient. Other credit reasons read the balance and stay absolute.
+	if reason != tracing.BalanceChangeTransfer && reason != tracing.BalanceIncreaseSelfdestruct &&
+		addr != ts.relativeCoinbase && addr != ts.relativeBurnt {
 		return false, nil
 	}
+	// Once this tx has read or written the balance, the account is latched absolute; the credit then
+	// adds to the resolved balance rather than recording a blind delta.
 	if _, read := ts.reads.GetBalance(addr); read || ts.hasWrite(addr, BalancePath, accounts.NilKey) {
 		return false, nil
 	}
+	// An absent account cannot be credited blind (it must be created, which reads), so it stays on the
+	// absolute path; emptiness of an existing account is handled by hasRelativeCredit at the sweep.
 	base, _, _, err := ts.accountBase(addr, true)
 	if err != nil || base == nil {
 		return false, err
-	}
-	if !feeRecipient {
-		if !ts.creditMayBeRelative(addr, base) {
-			return false, nil
-		}
-		hash, _, _, err := refreshCodeHash(ts, addr, base.CodeHash)
-		if err != nil {
-			return false, err
-		}
-		if hash.IsEmpty() {
-			nonce, _, _, err := refreshNonce(ts, addr, base.Nonce)
-			if err != nil || nonce == 0 {
-				return false, err
-			}
-		}
 	}
 	ts.recordWriteBalanceDelta(addr, amount, true)
 	return true, nil
 }
 
-func (ts *TransactionState) creditMayBeRelative(addr accounts.Address, base *accounts.Account) bool {
-	return ts.relativeCreditsOn && (!base.CodeHash.IsEmpty() || addr == ts.relativeCoinbase)
-}
-
-// EnableRelativeCredits arms the relative-credit producer for this tx: an eligible blind credit
-// (transfer, unobserved, to a contract or the coinbase) records a relative balance delta on the
-// account record instead of reading the balance, so concurrent crediters of a hot account do not
-// serialise. The sender is excluded; the coinbase and burnt fee recipient are the hot addresses
-// whose fee credits are relative regardless of reason.
+// EnableRelativeCredits arms the relative-credit producer for this tx: a blind credit (a value
+// transfer to any existing account, or the fee to the coinbase or burnt recipient) records a
+// relative balance delta instead of reading the balance, so concurrent crediters of a hot account
+// do not serialise. The sender is excluded (its charge reads the balance).
 func (ts *TransactionState) EnableRelativeCredits(sender, coinbase, burnt accounts.Address) {
 	ts.relativeCreditsOn = true
 	ts.relativeSender = sender

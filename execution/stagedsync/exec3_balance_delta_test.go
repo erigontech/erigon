@@ -345,6 +345,48 @@ func TestParallelBalanceDeltaTopLevelCredit(t *testing.T) {
 	require.Equal(t, 1, c.runs(), "maximum runs per transaction")
 }
 
+// A top-level value transfer to a code-less recipient (an EOA) is a relative credit, like a transfer
+// to a contract: concurrent crediters of the same recipient resolve without serialising.
+func TestParallelBalanceDeltaTopLevelCreditToEOA(t *testing.T) {
+	const txs = 20
+	fx := balanceCreditFixture(t, txs)
+	block, err := fx.Block()
+	require.NoError(t, err)
+	account := fx.Accounts[counterAddr]
+	account.CodeHash = crypto.Keccak256Hash(nil)
+	fx.Accounts[counterAddr] = account
+	delete(fx.Code, counterAddr)
+	transactions := make([]types.Transaction, txs)
+	for i, original := range block.Transactions() {
+		prev := original.(*types.LegacyTx)
+		tx := &types.LegacyTx{CommonTx: types.CommonTx{To: &counterAddr, Value: *uint256.NewInt(1), GasLimit: prev.GasLimit, V: prev.V, R: prev.R, S: prev.S}, GasPrice: prev.GasPrice}
+		tx.SetSender(accounts.InternAddress(fx.Senders[i]))
+		transactions[i] = tx
+	}
+	header := rewriteFixtureBlock(t, fx, block, transactions, nil, func(i int) uint64 { return uint64(i+1) * 21000 })
+
+	config := chainspec.Mainnet.Config
+	blockContext := protocol.NewEVMBlockContext(header, nil, nil, accounts.InternAddress(header.Coinbase), config)
+	ibs := state.AcquireExec(blockreplay.NewInMemReader(fx), nil, header.Number.Uint64(), 0)
+	defer state.ReleaseExec(ibs)
+	evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ibs, config, vm.Config{})
+	task := &exec.TxTask{BlockContext: &exec.BlockContext{Header: header, Config: config, Txs: transactions, EvmBlockContext: blockContext}}
+	require.NoError(t, task.Reset(evm, ibs, calltracer.NewCallTracer(nil)))
+	result := task.Execute(evm, nil, nil, ibs, config, nil, datadir.Dirs{})
+	require.NoError(t, result.Err)
+	require.False(t, result.ExecutionResult.Failed())
+	recipient := accounts.InternAddress(counterAddr)
+	credits := result.TxOut.RelativeBalanceCredits()
+	require.Equal(t, *uint256.NewInt(1), credits[recipient], "the transfer to the EOA recipient is a relative credit")
+	_, wroteBalance := result.TxOut.GetBalance(recipient)
+	require.False(t, wroteBalance)
+
+	c := countPool(t)
+	err = runPoolReplay(t, context.Background(), fx, "16", counterBalanceIs(t, *uint256.NewInt(100 + txs)))
+	require.NoError(t, err)
+	require.Equal(t, 1, c.runs(), "maximum runs per transaction")
+}
+
 func TestApplyDeferredCreditKeepsPreCreationAbsence(t *testing.T) {
 	addr := accounts.InternAddress(common.Address{0xc4})
 	vm := state.NewVersionMap(nil)
@@ -354,7 +396,7 @@ func TestApplyDeferredCreditKeepsPreCreationAbsence(t *testing.T) {
 	vm.WriteAccountValues(addr, state.Version{TxIndex: 0}, &created, true)
 
 	writes := &state.WriteSet{}
-	ok, err := resolveRelativeCredit(writes, vm, addr, *uint256.NewInt(1), state.Version{TxIndex: 1}, newMapStateReader(), &state.ReadSet{}, nil, uint256.Int{}, recordPolicy{})
+	ok, err := resolveRelativeCredit(writes, vm, addr, *uint256.NewInt(1), state.Version{TxIndex: 1}, newMapStateReader(), &state.ReadSet{}, nil, recordPolicy{})
 	require.NoError(t, err)
 	require.True(t, ok)
 	balance, ok := writes.GetBalance(addr)

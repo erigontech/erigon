@@ -561,10 +561,6 @@ func (st *TxnExecutor) Execute(refunds bool, gasBailout bool) (result *evmtypes.
 			ret, _, st.gasRemaining, gasUsed.frame, vmerr = st.evm.CreateWithNonce(sender, st.data, st.gasRemaining, st.value, st.msg.Nonce(), bailout)
 		case contractCreation:
 			ret, _, st.gasRemaining, gasUsed.frame, vmerr = st.evm.Create(sender, st.data, st.gasRemaining, st.value, nil, bailout)
-		case st.chargeSenderAtValidation && RecipientCreditedAtValidation(sender, st.to(), coinbase, st.value, vmConfig.Tracer, rules, st.state.StateReader()):
-			tracer := vmConfig.Tracer
-			tracer.EmitEnter(0, byte(vm.CALL), sender, st.to(), false, st.data, st.gasRemaining, st.value, nil)
-			tracer.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
 		default:
 			ret, st.gasRemaining, gasUsed.frame, vmerr = st.evm.Call(sender, st.to(), st.data, st.gasRemaining, st.value, bailout)
 		}
@@ -694,11 +690,12 @@ func (st *TxnExecutor) handleRuntimeCreate(destination accounts.Address, gasRema
 	return gasRemaining, gasUsed, err
 }
 
-// RecipientCreditedAtValidation reports whether a value transfer runs no frame: at block start the
-// recipient exists and has no code, so validation credits it after every lower tx. A recorded read
-// of the recipient would conflict with each lower credit, so the run peeks at block-start state and
-// validation re-checks the code. A tracer that follows balances or gas needs the frame.
-func RecipientCreditedAtValidation(from, to, coinbase accounts.Address, value uint256.Int, tracer *tracing.Hooks, rules *chain.Rules, blockStart state.StateReader) bool {
+// TransferCreditsRecipientWithoutRead reports whether a value transfer credits a code-less recipient
+// blindly: the recipient exists at block start and has no code, so the worker's relative credit adds
+// to its balance without reading it. The scheduler uses this to avoid making the crediting tx depend
+// on the recipient's prior writer. A tracer that follows balances or gas disables relative credits,
+// and a coinbase/self/precompile target or a zero value is not a blind transfer credit.
+func TransferCreditsRecipientWithoutRead(from, to, coinbase accounts.Address, value uint256.Int, tracer *tracing.Hooks, rules *chain.Rules, blockStart state.StateReader) bool {
 	if value.IsZero() || to == coinbase || to == from || tracer.HasGasChangeHook() || tracer != nil && tracer.OnBalanceChange != nil ||
 		slices.Contains(vm.ActivePrecompiles(rules), to) {
 		return false
