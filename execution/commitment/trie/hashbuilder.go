@@ -119,20 +119,28 @@ func (hb *HashBuilder) leaf(key []byte, val rlp.RlpSerializable, retain bool) er
 	}
 
 	hb.hashStack = append(hb.hashStack, hb.hashBuf[:]...)
-	var node Node
+	hb.nodeStack = append(hb.nodeStack, nil)
+	if !retain && len(hb.topHash()) >= length2.Hash {
+		return nil
+	}
+
 	// Embedded RLP cannot distinguish a raw value from its already-encoded form.
-	var encoded bool
-	switch val.(type) {
-	case rlp.RlpEncodedBytes, *rlp.RlpEncodedBytes:
-		encoded = true
+	mode, hasMode := val.(interface{ IsRLPEncoded() bool })
+	encoded := hasMode && mode.IsRLPEncoded()
+	if !retain && encoded {
+		return nil
 	}
-	if retain || (!encoded && len(hb.topHash()) < length2.Hash) {
-		value := retainedValueNode{ValueNode: bytes.Clone(val.RawBytes()), encoded: encoded}
-		s := NewShortNode(bytes.Clone(key), value)
-		hb.setTopReference(&s.ref)
-		node = s
+
+	valueBytes := ValueNode(bytes.Clone(val.RawBytes()))
+	var value Node
+	if hasMode {
+		value = retainedValueNode{ValueNode: valueBytes, encoded: encoded}
+	} else {
+		value = valueBytes
 	}
-	hb.nodeStack = append(hb.nodeStack, node)
+	s := NewShortNode(bytes.Clone(key), value)
+	hb.setTopReference(&s.ref)
+	hb.nodeStack[len(hb.nodeStack)-1] = s
 	return nil
 }
 

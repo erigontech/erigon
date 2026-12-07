@@ -153,6 +153,8 @@ func generateByteArrayLenDouble(buffer []byte, pos int, l int) int {
 }
 
 // RlpSerializable is a value that can be double-RLP coded.
+// Implementations may provide IsRLPEncoded() bool to report whether RawBytes
+// already contains an RLP encoding.
 type RlpSerializable interface {
 	ToDoubleRLP(io.Writer, []byte) error
 	DoubleRLPLen() int
@@ -160,6 +162,8 @@ type RlpSerializable interface {
 }
 
 type RlpSerializableBytes []byte
+
+func (RlpSerializableBytes) IsRLPEncoded() bool { return false }
 
 func (b RlpSerializableBytes) ToDoubleRLP(w io.Writer, prefixBuf []byte) error {
 	return encodeBytesAsRlpToWriter(b, w, prefixBuf)
@@ -177,6 +181,8 @@ func (b RlpSerializableBytes) DoubleRLPLen() int {
 }
 
 type RlpEncodedBytes []byte
+
+func (RlpEncodedBytes) IsRLPEncoded() bool { return true }
 
 func (b RlpEncodedBytes) ToDoubleRLP(w io.Writer, prefixBuf []byte) error {
 	return EncodeString(b, w, prefixBuf)

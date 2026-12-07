@@ -273,22 +273,32 @@ func TestRetainedEmbeddedLeafValues(t *testing.T) {
 }
 
 func TestRetainedMixedLeafEncoding(t *testing.T) {
-	raw := bytes.Repeat([]byte{0x99}, 40)
+	type wrappedRaw struct{ rlp.RlpSerializableBytes }
+	type wrappedEncoded struct{ rlp.RlpEncodedBytes }
+	type withoutEncodingMode struct{ rlp.RlpSerializable }
+
+	raw := rlp.RlpSerializableBytes(bytes.Repeat([]byte{0x99}, 40))
 	encoded, err := rlp.EncodeToBytes(raw)
 	require.NoError(t, err)
+	encodedValue := rlp.RlpEncodedBytes(encoded)
 	keys := [][]byte{{0x10}, {0x20}}
 	hexKeys := common.SliceMap(keys, nibbles.KeybytesToHex)
-	values := []rlp.RlpSerializable{rlp.RlpSerializableBytes(raw), rlp.RlpEncodedBytes(encoded)}
 	// go-ethereum's StackTrie stores the same encoded value at both keys.
 	wantRoot := common.HexToHash("c813394cafd121f39e179070b9f11e8656ac44596f9512e9ce5db7184adeadcc")
 	for _, tc := range []struct {
-		name    string
-		newTrie func(Node) *Trie
+		name         string
+		newTrie      func(Node) *Trie
+		raw, encoded rlp.RlpSerializable
 	}{
-		{"raw default", NewInMemoryTrie},
-		{"encoded default", NewInMemoryTrieRLPEncoded},
+		{"raw default", NewInMemoryTrie, raw, encodedValue},
+		{"encoded default", NewInMemoryTrieRLPEncoded, raw, encodedValue},
+		{"wrapped with raw default", NewInMemoryTrie, wrappedRaw{raw}, wrappedEncoded{encodedValue}},
+		{"wrapped with encoded default", NewInMemoryTrieRLPEncoded, wrappedRaw{raw}, wrappedEncoded{encodedValue}},
+		{"unreported raw", NewInMemoryTrie, withoutEncodingMode{raw}, encodedValue},
+		{"unreported encoded", NewInMemoryTrieRLPEncoded, raw, withoutEncodingMode{encodedValue}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			values := [...]rlp.RlpSerializable{tc.raw, tc.encoded}
 			hb := NewHashBuilder(false)
 			genStructStepsOver(t, hb, retainAll, nil, hexKeys, func(i int) GenStructStepData {
 				return &GenStructStepLeafData{Value: values[i]}
