@@ -372,12 +372,7 @@ func (w *InvertedIndexBufferedWriter) Add(key []byte, txNum uint64) error {
 		return nil
 	}
 	if txNum != w.addedTxNum || w.added == nil {
-		// clear costs the map's capacity, so a map grown by one large tx is not kept for the next ones
-		if len(w.added) > 1024 || w.added == nil {
-			w.added = make(map[string]struct{})
-		} else {
-			clear(w.added)
-		}
+		w.added = make(map[string]struct{})
 		w.addedTxNum = txNum
 	}
 	if _, ok := w.added[string(key)]; ok {
@@ -391,9 +386,6 @@ func (w *InvertedIndexBufferedWriter) Add(key []byte, txNum uint64) error {
 }
 
 func (w *InvertedIndexBufferedWriter) add(key, indexKey []byte, txNum uint64) error {
-	if w.discard {
-		return nil
-	}
 	binary.BigEndian.PutUint64(w.txNumBytes[:], txNum)
 
 	if err := w.keysCollector().Collect(w.txNumBytes[:], key); err != nil {
