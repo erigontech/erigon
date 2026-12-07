@@ -147,7 +147,11 @@ func TestReplayStateSharingConcurrentWithHeadUse(t *testing.T) {
 	require.NoError(t, err)
 
 	const rounds = 60
-	headBase := aheadOf(t, anchor)
+	heads := make([]*state.CachingBeaconState, 4)
+	for i := range heads {
+		heads[i] = aheadOf(t, anchor)
+		require.NoError(t, heads[i].SetEffectiveBalanceForValidatorAtIndex(i, 5))
+	}
 	var wg sync.WaitGroup
 	fail := func(err error) { t.Error(err) }
 	wg.Go(func() {
@@ -180,15 +184,7 @@ func TestReplayStateSharingConcurrentWithHeadUse(t *testing.T) {
 	})
 	wg.Go(func() {
 		for round := range rounds {
-			head, err := headBase.Copy()
-			if err != nil {
-				fail(err)
-				return
-			}
-			if err := head.SetEffectiveBalanceForValidatorAtIndex(round, 5); err != nil {
-				fail(err)
-				return
-			}
+			head := heads[round%len(heads)]
 			if err := manager.OnHeadStateWithBlockRoot(head, common.Hash{0x22, byte(round)}); err != nil {
 				fail(err)
 				return
