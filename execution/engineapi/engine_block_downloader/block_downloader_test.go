@@ -151,6 +151,7 @@ type domainAheadExecStub struct {
 	fcuStatus  execmodule.ExecutionStatus
 	checkpoint *types.Header
 	validated  *types.Header
+	rejected   *execmodule.RejectedHeaders
 	headerErr  error
 	fcuCalls   int
 }
@@ -161,7 +162,7 @@ func (*domainAheadExecStub) ValidateChain(context.Context, *types.Block) (execmo
 
 func (s *domainAheadExecStub) UpdateForkChoice(context.Context, common.Hash, common.Hash, common.Hash) (execmodule.ForkChoiceResult, error) {
 	s.fcuCalls++
-	result := execmodule.ForkChoiceResult{Status: s.fcuStatus, ValidationError: "domain ahead of blocks"}
+	result := execmodule.ForkChoiceResult{Status: s.fcuStatus, ValidationError: "domain ahead of blocks", RejectedHeaders: s.rejected}
 	if s.checkpoint != nil {
 		result.LatestValidHash = s.checkpoint.Hash()
 	}
@@ -224,6 +225,7 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 		parentHash common.Hash
 		checkpoint *types.Header
 		validated  *types.Header
+		rejected   *types.Header
 		lookupErr  error
 		wantLatest *common.Hash
 	}{
@@ -231,6 +233,8 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 		{name: "proof of work parent", parentHash: powParent.Hash(), checkpoint: powParent, wantLatest: new(common.Hash)},
 		{name: "older checkpoint", parentHash: posHash, checkpoint: older},
 		{name: "validated parent with older checkpoint", parentHash: posHash, checkpoint: older, validated: posParent, wantLatest: &posHash},
+		{name: "confirmed parent of rejected header", parentHash: posHash, checkpoint: older, rejected: posParent, wantLatest: new(older.Hash())},
+		{name: "validated parent of rejected header", parentHash: posHash, validated: older, rejected: posParent, wantLatest: new(older.Hash())},
 		{name: "parent lookup failed", parentHash: posHash, checkpoint: posParent, lookupErr: context.Canceled, wantLatest: &posHash},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -240,6 +244,11 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 			e.chainRW = chainreader.NewChainReaderEth1(nil, exec, 0)
 			block := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(5000), ParentHash: tc.parentHash}, nil)
 			requested := common.Hash{0x02}
+			badHashes := []common.Hash{block.Hash(), requested}
+			if tc.rejected != nil {
+				exec.rejected = &execmodule.RejectedHeaders{Hashes: []common.Hash{block.Hash(), tc.rejected.Hash()}, ParentHash: tc.rejected.ParentHash}
+				badHashes = append(badHashes, tc.rejected.Hash())
+			}
 
 			err := e.execDownloadedBatch(t.Context(), block, requested)
 			if tc.lookupErr != nil {
@@ -248,7 +257,7 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 				require.ErrorContains(t, err, "bad block when updating fork choice")
 			}
 			exec.headerErr = nil
-			for _, hash := range []common.Hash{block.Hash(), requested} {
+			for _, hash := range badHashes {
 				entry, bad := e.BadHeader(hash)
 				require.True(t, bad, hash)
 				require.Equal(t, "domain ahead of blocks", entry.ValidationErr)

@@ -439,7 +439,7 @@ func (e *ExecModule) unwindIfNeeded(
 	}
 	// Mark all new canonicals as canonicals
 	chainReader := consensuschain.NewReader(e.config, tx, e.blockReader, e.logger)
-	for _, canonicalSegment := range newCanonicals {
+	for i, canonicalSegment := range newCanonicals {
 		b, _, _ := rawdb.ReadBody(tx, canonicalSegment.hash, canonicalSegment.number)
 		h := rawdb.ReadHeader(tx, canonicalSegment.hash, canonicalSegment.number)
 		if b == nil || h == nil {
@@ -447,7 +447,24 @@ func (e *ExecModule) unwindIfNeeded(
 		}
 		if canonicalSegment.number > 0 {
 			if err := e.engine.VerifyHeader(chainReader, h, true); err != nil {
-				return nil, nil, err
+				if !errors.Is(err, rules.ErrInvalidBlock) {
+					return nil, nil, err
+				}
+				rejected := &RejectedHeaders{Hashes: make([]common.Hash, i+1), ParentHash: h.ParentHash}
+				for j, block := range newCanonicals[:i+1] {
+					rejected.Hashes[j] = block.hash
+				}
+				result := &ForkChoiceResult{Status: ExecutionStatusBadBlock, ValidationError: err.Error(), RejectedHeaders: rejected}
+				executedTo, readErr := stages.GetStageProgress(tx, stages.Execution)
+				if readErr != nil {
+					return nil, nil, readErr
+				}
+				// Parents above the fork point are on the proposed branch. The
+				// canonical parent at the fork point may also be ahead of execution.
+				if e.IsValidated(h.ParentHash) || (canonicalSegment.number-1 == unwindTarget && unwindTarget <= executedTo) {
+					result.LatestValidHash = h.ParentHash
+				}
+				return result, nil, nil
 			}
 			if err := e.engine.VerifyUncles(chainReader, h, b.Uncles); err != nil {
 				return nil, nil, err
@@ -692,6 +709,13 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
 	}
 	if result != nil {
+		// The parent walk stops at the first canonical block. Only the requested
+		// head can already be canonical while it awaits execution.
+		if rejected := result.RejectedHeaders; rejected != nil && canonicalHash != blockHash {
+			if err := e.purgeNoncanonicalBlocks(ctx, roTx, fcuHeader.Number.Uint64(), rejected.Hashes); err != nil {
+				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
+			}
+		}
 		sendForkchoiceResultWithoutWaiting(outcomeCh, *result, false)
 		return nil
 	}

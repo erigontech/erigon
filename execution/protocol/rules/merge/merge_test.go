@@ -162,6 +162,46 @@ func TestVerifyHeaderRequiresSlotNumberAfterAmsterdam(t *testing.T) {
 	require.ErrorIs(t, err, rules.ErrMissingSlotNumber)
 }
 
+func TestVerifyHeaderBlobGasUsed(t *testing.T) {
+	config := &chain.Config{
+		LondonBlock:  new(uint64),
+		ShanghaiTime: new(uint64),
+		CancunTime:   new(uint64),
+		PragueTime:   common.NewUint64(1),
+	}
+	parent := &types.Header{
+		BaseFee:       uint256.NewInt(1),
+		GasLimit:      30_000_000,
+		GasUsed:       15_000_000,
+		BlobGasUsed:   new(uint64),
+		ExcessBlobGas: new(uint64),
+	}
+	header := &types.Header{
+		Number:                *uint256.NewInt(1),
+		Time:                  *config.PragueTime,
+		GasLimit:              parent.GasLimit,
+		BaseFee:               parent.BaseFee,
+		UncleHash:             empty.UncleHash,
+		WithdrawalsHash:       new(common.Hash),
+		ParentBeaconBlockRoot: new(common.Hash),
+		ExcessBlobGas:         new(uint64),
+		RequestsHash:          new(common.Hash),
+	}
+	limit := config.GetMaxBlobGasPerBlock(header.Time)
+	header.BlobGasUsed = &limit
+	require.NoError(t, VerifyHeaderWithParent(config, header, parent))
+
+	header.BlobGasUsed = common.NewUint64(limit + params.GasPerBlob)
+	err := VerifyHeaderWithParent(config, header, parent)
+	require.ErrorContains(t, err, "blobGasUsed")
+	assert.ErrorIs(t, err, rules.ErrInvalidBlock)
+
+	header.BlobGasUsed = common.NewUint64(limit - 1)
+	err = VerifyHeaderWithParent(config, header, parent)
+	require.ErrorContains(t, err, "multiple")
+	assert.ErrorIs(t, err, rules.ErrInvalidBlock)
+}
+
 func TestNullParentBeaconBlockRootDoesNotPanic(t *testing.T) {
 	chainConfig := chainspec.Mainnet.Config
 	header := &types.Header{ // fake PoS header *after* Cancun fork
