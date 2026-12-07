@@ -70,10 +70,6 @@ func (s *GossipService) inVersionRange(version clparams.StateVersion) bool {
 	return version >= s.beginVersion && (s.endVersion == 0 || version < s.endVersion)
 }
 
-func (s *GossipService) inVersionRangeCondition(_ peer.ID, _ *pubsub.Message, curVersion clparams.StateVersion) bool {
-	return s.inVersionRange(curVersion)
-}
-
 func (s *GossipService) SatisfiesConditions(pid peer.ID, msg *pubsub.Message, curVersion clparams.StateVersion) bool {
 	if !s.inVersionRange(curVersion) {
 		return false

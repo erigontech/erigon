@@ -988,15 +988,14 @@ func TestRegisterIsSerializedWithUpcomingTopicJoins(t *testing.T) {
 	clock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(uint64(10)).AnyTimes()
 	gm, beforeJoin := newGossipManagerWithPubsubHook(t, ctrl, clock)
 
-	// The fork worker joins the digest while register is about to join it.
 	workerDone := make(chan error, 1)
 	runWorker := func() {
-		go func() { workerDone <- gm.subscribeUpcomingTopics(digest) }()
-		select {
-		case err := <-workerDone:
-			workerDone <- err
-		case <-time.After(time.Second):
+		if gm.servicesMu.TryLock() {
+			gm.servicesMu.Unlock()
+			workerDone <- gm.subscribeUpcomingTopics(digest)
+			return
 		}
+		go func() { workerDone <- gm.subscribeUpcomingTopics(digest) }()
 	}
 	beforeJoin.Store(&runWorker)
 	name := gossipnames.TopicNameBeaconAttestation(5)

@@ -376,15 +376,12 @@ func (g *GossipManager) runPeerBan(ban peerBan) {
 
 func (g *GossipManager) register(gossipSrv GossipService) (subscribed, expired int, err error) {
 	gossipSrv.names = gossipSrv.Service.Names()
-	gossipSrv.validator = g.newPubsubValidator(gossipSrv.Service, append([]ConditionFunc{gossipSrv.inVersionRangeCondition}, gossipSrv.conditions...)...)
+	gossipSrv.validator = g.newPubsubValidator(gossipSrv.Service, gossipSrv.SatisfiesConditions)
 	forkDigest, err := g.ethClock.CurrentForkDigest()
 	if err != nil {
 		return
 	}
-	g.servicesMu.Lock()
-	subscribed, expired, err = g.addService(gossipSrv, forkDigest)
-	g.servicesMu.Unlock()
-	if err != nil {
+	if subscribed, expired, err = g.addService(gossipSrv, forkDigest); err != nil {
 		return
 	}
 	g.subscribeUpcomingProposerPreferences()
@@ -393,6 +390,8 @@ func (g *GossipManager) register(gossipSrv GossipService) (subscribed, expired i
 }
 
 func (g *GossipManager) addService(gossipSrv GossipService, forkDigest common.Bytes4) (subscribed, expired int, err error) {
+	g.servicesMu.Lock()
+	defer g.servicesMu.Unlock()
 	g.registeredServices = append(g.registeredServices, gossipSrv)
 	inRange, err := g.serviceInRange(&gossipSrv, forkDigest)
 	if err != nil {
