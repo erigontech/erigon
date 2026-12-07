@@ -87,7 +87,12 @@ jobs:
           fi
           if [[ "$BRANCH" == release/* ]]; then
             VERSION="${BRANCH#release/}"
-            echo "ERIGON_REFERENCE_DATA_DIR=/opt/erigon-versions/reference-version-${VERSION}/datadir" >> $GITHUB_ENV
+            REF_DIR="/opt/erigon-versions/reference-version-${VERSION}/datadir"
+            if [ ! -d "$REF_DIR" ]; then
+              echo "Warning: $REF_DIR not found; using default reference data dir."
+              REF_DIR="/opt/erigon-versions/reference-version/datadir"
+            fi
+            echo "ERIGON_REFERENCE_DATA_DIR=$REF_DIR" >> $GITHUB_ENV
           else
             echo "ERIGON_REFERENCE_DATA_DIR=/opt/erigon-versions/reference-version/datadir" >> $GITHUB_ENV
           fi
@@ -115,9 +120,10 @@ jobs:
             "$ERIGON_REFERENCE_DATA_DIR" "$QA_RPC_FALLBACK" >> "$GITHUB_ENV"
 
       - name: Stage the compatible mainnet reference
-        if: env.QA_STAGE_RPC_REFERENCE == 'true'
         run: |
           make db-tools
+          # A cancelled run can stop before its cleanup step; the runner runs one job at a time.
+          rm -rf -- "$ERIGON_TESTBED_AREA"/rpc-reference-test.*
           test_dir="$(mktemp -d "$ERIGON_TESTBED_AREA/rpc-reference-test.XXXXXX")"
           echo "QA_STAGED_DATADIR=$test_dir" >> "$GITHUB_ENV"
           GOEXPERIMENT=jsonv2 go run ./tools/qa-rpc-reference \
@@ -138,19 +144,13 @@ jobs:
           TEST_RESULT_DIR="$RPC_PAST_TEST_DIR/mainnet_$(date +%Y%m%d_%H%M%S)_integration_${commit}_http"
           echo "TEST_RESULT_DIR=$TEST_RESULT_DIR" >> $GITHUB_ENV
 
-          rpc_data_dir="$ERIGON_REFERENCE_DATA_DIR"
-          backup_args=(--backup-dir "$ERIGON_TESTBED_AREA/chaindata-prev")
-          if [ -n "$QA_STAGED_DATADIR" ]; then
-            rpc_data_dir="$QA_STAGED_DATADIR"
-            backup_args=(--skip-backup)
-          fi
           set +e # Disable exit on error for test run
           "$RUNNER_WS/erigon/.github/workflows/scripts/run_rpc_tests_local.sh" \
-            --datadir "$rpc_data_dir" \
+            --datadir "$QA_STAGED_DATADIR" \
             --chain "$CHAIN" \
             --workspace "$RUNNER_WS" \
             --result-dir "$TEST_RESULT_DIR" \
-            "${backup_args[@]}" \
+            --skip-backup \
             --commitment-history
           test_exit_status=$? # Capture test runner script exit status
           set -e # Re-enable exit on error after test run
@@ -233,7 +233,7 @@ jobs:
         run: echo "::notice::Tests completed successfully"
 
       - name: Clean up disposable reference copy
-        if: always() && env.QA_STAGE_RPC_REFERENCE == 'true'
+        if: always()
         run: |
           case "$QA_STAGED_DATADIR" in
             "$ERIGON_TESTBED_AREA/rpc-reference-test."*)
