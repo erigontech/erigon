@@ -29,7 +29,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/kvcache"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/execution/tests/testforks"
@@ -172,7 +171,7 @@ func newGetBlobsTestPool(tb testing.TB, numAccounts int) (*TxPool, context.Conte
 	cfg.TotalBlobPoolLimit = 1000
 	ctx, cancel := context.WithCancel(context.Background())
 	tb.Cleanup(cancel)
-	sendersCache := kvcache.NewLatestBatchCache()
+	sendersCache := newAnnouncedStateCache()
 	pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, testforks.Forks["Cancun"], nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(tb, err)
 	pool.started.Store(true)
