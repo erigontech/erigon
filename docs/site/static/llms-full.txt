@@ -8175,6 +8175,8 @@ PayloadPreparation: primed execution layer
 
 Preparation starts at Capella. It supports the first Gloas slot and steady-state Gloas EMPTY paths whose execution parent is already canonical. Gloas FULL and FULL-to-EMPTY paths wait for normal production's fork-choice update. Missing or mismatched preparation keeps the normal collection window.
 
+Before Gloas, with an MEV relay configured (`--caplin.mev-relay-url`), Caplin asks the relay for a bid at the same time and waits at most 1 s for it. When a bid arrives that can be selected (a positive value and a non-zero builder boost factor), Caplin collects the local payload right away instead of waiting for the collection window, but not before the execution layer has had 500 ms to build it or the first poll of the window is due, whichever comes first. The bid is then compared with this earlier, usually lower, local value, so a bid that would lose against a payload collected in the window can win, and a local payload that still wins has a lower value.
+
 The metrics endpoint exposes `caplin_payload_preparation_outcomes_total{outcome="..."}` for scheduler results. Outcomes use fixed reasons such as `success`, `unregistered`, `stale_head`, `busy`, `too_early`, `late`, `needs_forkchoice`, and `unchanged`. `caplin_payload_preparation_collections_total{outcome="reused|absent|mismatch"}` records whether production reused a prepared payload ID, found no prepared payload, or found a different ID. `absent` also covers nodes where preparation is disabled or unsupported. Head hashes, slots, proposer indices, and error messages are never metric labels.
 
 ### 3.2. Fork-Choice Head Published Before the Head-State Copy

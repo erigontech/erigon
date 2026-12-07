@@ -51,6 +51,7 @@ const (
 	maxBuilderErrorBodySize    = 256
 	builderPreferencesTimeout  = time.Second
 	builderBeaconBlockTimeout  = time.Second
+	builderHeaderTimeout       = time.Second
 	defaultBuilderCallLimit    = 32
 	defaultPreferenceCallLimit = 24
 )
@@ -157,6 +158,8 @@ func (b *builderClient) GetHeader(ctx context.Context, slot int64, parentHash co
 	requestHeader := map[string]string{
 		"Date-Milliseconds": strconv.FormatInt(time.Now().UnixMilli(), 10),
 	}
+	ctx, cancel := context.WithTimeout(ctx, builderHeaderTimeout)
+	defer cancel()
 	header, err := httpCall[ExecutionHeader](ctx, b.httpClient, http.MethodGet, targetURL, requestHeader, nil, headerIn)
 	if err != nil {
 		log.Warn("[mev builder] httpCall error on GetExecutionPayloadHeader", "err", err, "slot", slot, "parentHash", parentHash.Hex(), "pubKey", pubKey.Hex())
