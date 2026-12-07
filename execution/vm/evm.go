@@ -164,7 +164,7 @@ func (evm *EVM) Reset(txCtx evmtypes.TxContext, ts *state.TransactionState) {
 }
 
 // RecordTraceAddresses records the callers and callees of the transaction's frames
-// until TakeTraceAddresses.
+// until TakeTraceAddresses, ResetForSystemCall or ResetBetweenBlocks.
 func (evm *EVM) RecordTraceAddresses() {
 	evm.traceFroms, evm.traceTos = map[accounts.Address]struct{}{}, map[accounts.Address]struct{}{}
 }
