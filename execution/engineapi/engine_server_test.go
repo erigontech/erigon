@@ -431,7 +431,8 @@ func TestNewPayloadRejectsMoreTransactionsThanGasLimitAllows(t *testing.T) {
 // A payload with more transactions than its gas limit allows is INVALID. When its parent is
 // validated or canonical and the payload is well formed, the parent is the latest valid ancestor and
 // latestValidHash must name it, also when the block access list is too large for the gas limit. A
-// known bad parent reports its latest valid ancestor and a pre-TTD parent the zero hash. When the
+// known bad parent reports its latest valid ancestor, and a pre-TTD or terminal PoW parent the zero
+// hash, also when the payload number makes the TD lookup miss. When the
 // parent is not validated, a transaction is zero-length or malformed, the block hash is wrong, the
 // blob hashes do not match or the block access list is malformed, latestValidHash stays null.
 func TestNewPayloadGasLimitRejectionReportsValidatedParent(t *testing.T) {
@@ -460,6 +461,8 @@ func TestNewPayloadGasLimitRejectionReportsValidatedParent(t *testing.T) {
 		parentCanonical bool
 		badParent       *common.Hash // reports the parent bad with this latest valid ancestor
 		preTTDParent    bool
+		powParent       bool // a stored parent with a non-zero difficulty
+		terminalTD      bool // the parent's total difficulty reaches the TTD
 		wantParent      bool
 		wantLatestValid *common.Hash // overrides wantParent
 	}{
@@ -477,6 +480,9 @@ func TestNewPayloadGasLimitRejectionReportsValidatedParent(t *testing.T) {
 		{name: "canonical parent", parentCanonical: true, wantParent: true},
 		{name: "known bad parent", badParent: &common.Hash{0x09}, wantLatestValid: &common.Hash{0x09}},
 		{name: "pre-TTD parent", parentValidated: true, preTTDParent: true, wantLatestValid: &common.Hash{}},
+		{name: "terminal PoW parent", parentValidated: true, powParent: true, terminalTD: true, wantLatestValid: &common.Hash{}},
+		{name: "PoW parent missed by the TD lookup", parentValidated: true, powParent: true, wantLatestValid: &common.Hash{}},
+		{name: "canonical PoS parent at the TTD", parentCanonical: true, terminalTD: true, wantParent: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -534,6 +540,27 @@ func TestNewPayloadGasLimitRejectionReportsValidatedParent(t *testing.T) {
 						return uint256.NewInt(1)
 					}
 					return nil
+				}
+			}
+			if test.powParent || test.terminalTD {
+				cfg.TerminalTotalDifficulty = uint256.NewInt(2)
+			}
+			if test.terminalTD {
+				stub.getTDFunc = func(hash common.Hash) *uint256.Int {
+					if hash == parentHash {
+						return uint256.NewInt(2)
+					}
+					return nil
+				}
+			}
+			if test.powParent {
+				stub.getHeaderFunc = func(_ context.Context, hash *common.Hash, _ *uint64) (*types.Header, error) {
+					if hash == nil || *hash != parentHash {
+						return nil, nil
+					}
+					parent := makeParentHeader(1000)
+					parent.Difficulty = *uint256.NewInt(1)
+					return parent, nil
 				}
 			}
 			downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
