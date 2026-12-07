@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -945,7 +946,46 @@ func readBody[B any](ctx context.Context, r *BlockReader, tx kv.Getter, hash com
 }
 
 func (r *BlockReader) BodyRlp(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (bodyRlp rlp.RawValue, err error) {
-	body, err := r.BodyWithTransactions(ctx, tx, hash, blockHeight)
+	buf := txnRlpBufPool.Get().(*[]byte)
+	items := (*buf)[:0]
+	var txns [][]byte
+	defer func() {
+		*buf = items
+		if cap(*buf) <= maxPooledTxnRlp {
+			txnRlpBufPool.Put(buf)
+		}
+	}()
+	add := func(stored []byte) error {
+		start := len(items)
+		var err error
+		items, err = types.AppendRlpFromStoredTxn(items, stored)
+		if err != nil {
+			return err
+		}
+		txns = append(txns, items[start:])
+		return nil
+	}
+	body, err := readBody(ctx, r, tx, hash, blockHeight,
+		func(tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.Body, error) {
+			dbBody, firstTxId, txCount := rawdb.ReadBody(tx, hash, blockHeight)
+			if dbBody == nil {
+				return nil, nil
+			}
+			txns = make([][]byte, 0, txCount)
+			return dbBody, tx.ForAmount(kv.EthTx, hexutil.EncodeTs(firstTxId), txCount, func(_, stored []byte) error {
+				return add(stored)
+			})
+		},
+		func(snapshotBody *types.Body, baseTxnID uint64, txCount uint32, txnSeg *snapshotsync.VisibleSegment, buf []byte) (*types.Body, error) {
+			txns = make([][]byte, 0, txCount)
+			ok, err := frozenTxns(baseTxnID, txCount, txnSeg, buf, func(_ uint32, _, stored []byte) error {
+				return add(stored)
+			})
+			if err != nil || !ok {
+				return nil, err
+			}
+			return snapshotBody, nil
+		})
 	if err != nil {
 		return nil, err
 	}
@@ -954,11 +994,8 @@ func (r *BlockReader) BodyRlp(ctx context.Context, tx kv.Getter, hash common.Has
 		// apart from a block that genuinely holds no transactions.
 		return nil, nil
 	}
-	bodyRlp, err = rlp.EncodeToBytes(body)
-	if err != nil {
-		return nil, err
-	}
-	return bodyRlp, nil
+	wireBody := &types.RawBody{Transactions: txns, Uncles: body.Uncles, Withdrawals: body.Withdrawals}
+	return rlp.EncodeToBytes(wireBody)
 }
 
 func (r *BlockReader) Body(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (body *types.Body, txCount uint32, err error) {
