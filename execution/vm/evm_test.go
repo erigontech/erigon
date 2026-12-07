@@ -505,3 +505,34 @@ func TestSetCodeFromWriteGasAgainstPendingCode(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, code, got)
 }
+
+// An account under an EIP-7702 delegation adopts through the code it is delegated to.
+// Its indicator stays in place until the top-level frame ends.
+// https://github.com/ethereum/EIPs/blob/06f4e92ed06a8a123e39df4e437119583b621e86/EIPS/eip-8298.md#specification
+func TestSetCodeFromInDelegationTarget(t *testing.T) {
+	evm, ts, source, adopted := setCodeFromEVM(t)
+	authority := accounts.InternAddress(common.Address{19: 0x40})
+	target := accounts.InternAddress(common.Address{19: 0x41})
+	// Store the SETCODEFROM result in slot 1 and the account's own EXTCODEHASH in slot 0.
+	code := append(adopt(source.Value()[19]),
+		byte(PUSH1), 1, byte(SSTORE),
+		byte(ADDRESS), byte(EXTCODEHASH), byte(PUSH0), byte(SSTORE), byte(STOP),
+	)
+	require.NoError(t, ts.SetCode(target, code, tracing.CodeChangeUnspecified))
+	indicator := types.AddressToDelegation(target)
+	require.NoError(t, ts.SetCode(authority, indicator, tracing.CodeChangeAuthorization))
+	ts.AddAddressToAccessList(target)
+	_, _, _, err := evm.Call(accounts.ZeroAddress, authority, nil, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	// The delegated frame adopted, and it still saw the indicator.
+	adoptedFlag, err := ts.GetState(authority, accounts.InternKey(common.Hash{31: 1}))
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), adoptedFlag.Uint64())
+	seen, err := ts.GetState(authority, accounts.InternKey(common.Hash{}))
+	require.NoError(t, err)
+	require.Equal(t, accounts.NewCode(indicator).Hash.Value(), common.Hash(seen.Bytes32()))
+	// The top-level frame end replaced the indicator with the adopted code.
+	got, err := ts.GetCode(authority)
+	require.NoError(t, err)
+	require.Equal(t, adopted, got)
+}
