@@ -164,18 +164,30 @@ func (p *deltaParts) add(d recordDelta) {
 	*last = append(*last, d)
 }
 
-// deltaAcc collects the deltas of one worker. Their keys and data are copied into arena at exact length;
-// scratch is reused to encode them.
-type deltaAcc struct {
-	parts   deltaParts
+// recordBuf holds the keys and data of one worker's deltas at exact length; scratch is reused to encode them.
+type recordBuf struct {
 	arena   common.Arena
 	scratch []byte
 }
 
+// deltaAcc collects deltas. Its buf is created on first use unless a worker shares one across its tasks.
+type deltaAcc struct {
+	parts deltaParts
+	buf   *recordBuf
+}
+
+func (a *deltaAcc) records() *recordBuf {
+	if a.buf == nil {
+		a.buf = new(recordBuf)
+	}
+	return a.buf
+}
+
 // nodeKey returns the node's key in the arena.
 func (a *deltaAcc) nodeKey(g graph, path []byte) []byte {
-	a.scratch = NodeKey(g.plane, g.addrHash, path, a.scratch[:0])
-	return a.arena.Intern(a.scratch)
+	b := a.records()
+	b.scratch = NodeKey(g.plane, g.addrHash, path, b.scratch[:0])
+	return b.arena.Intern(b.scratch)
 }
 
 func (a *deltaAcc) add(key, data, prev []byte) {
@@ -183,7 +195,7 @@ func (a *deltaAcc) add(key, data, prev []byte) {
 		return
 	}
 	if len(data) != 0 {
-		data = a.arena.Intern(data)
+		data = a.records().arena.Intern(data)
 	}
 	a.parts.add(recordDelta{Key: key, Data: data, Prev: prev})
 }
@@ -240,11 +252,12 @@ func (g graph) materialize(runCtx context.Context, ctx commitment.PatriciaContex
 			return [32]byte{}, err
 		}
 	}
-	acc.scratch = encodeRecord(n, depth, acc.scratch[:0])
+	b := acc.records()
+	b.scratch = encodeRecord(n, depth, b.scratch[:0])
 	if prev == nil {
 		prev = []byte{}
 	}
-	acc.add(key, acc.scratch, prev)
+	acc.add(key, b.scratch, prev)
 	return hash, nil
 }
 
@@ -282,6 +295,7 @@ type foldPlan struct {
 	workers    int
 	fanOutMin  int
 	tryAcquire bool
+	records    *recordBuf // shared by the tasks of one worker; nil gives each persistGraph its own
 }
 
 func (p foldPlan) parallel() bool {
@@ -370,7 +384,7 @@ func (g graph) persistGraph(runCtx context.Context, ctx commitment.PatriciaConte
 	if err := promoteRootExtension(root); err != nil {
 		return nil, [32]byte{}, err
 	}
-	var acc deltaAcc
+	acc := deltaAcc{buf: plan.records}
 	g.dropDead(root, root.dead, &acc)
 	root.dead = nil
 	var accs []deltaParts

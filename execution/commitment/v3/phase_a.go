@@ -186,7 +186,7 @@ func runStorageTaskWithPlan(runCtx context.Context, ctx commitment.PatriciaConte
 		}
 	}
 	if !fanned {
-		plan = foldPlan{}
+		plan = foldPlan{records: plan.records}
 	}
 
 	for i, entry := range task.entries {

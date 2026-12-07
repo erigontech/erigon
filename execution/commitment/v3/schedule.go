@@ -50,11 +50,12 @@ func runStoragePhase(ctx context.Context, rawCtx commitment.PatriciaContext, fac
 		return nil
 	}
 	if factory == nil || workers <= 1 {
+		plan := foldPlan{records: new(recordBuf)}
 		for i, task := range storage {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			root, taskParts, err := runStorageTaskWithPlan(ctx, rawCtx, task, foldPlan{})
+			root, taskParts, err := runStorageTaskWithPlan(ctx, rawCtx, task, plan)
 			if err != nil {
 				return err
 			}
@@ -77,6 +78,8 @@ func runStoragePhase(ctx context.Context, rawCtx commitment.PatriciaContext, fac
 			if cleanup != nil {
 				defer cleanup()
 			}
+			plan := taskPlan
+			plan.records = new(recordBuf)
 			for {
 				if err := gCtx.Err(); err != nil {
 					return err
@@ -85,7 +88,7 @@ func runStoragePhase(ctx context.Context, rawCtx commitment.PatriciaContext, fac
 				if i >= len(storage) {
 					return nil
 				}
-				root, taskParts, err := runStorageTaskWithPlan(gCtx, workerCtx, storage[i], taskPlan)
+				root, taskParts, err := runStorageTaskWithPlan(gCtx, workerCtx, storage[i], plan)
 				if err != nil {
 					return err
 				}
