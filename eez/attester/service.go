@@ -105,8 +105,7 @@ type Config struct {
 
 // Service runs the sessions an Endpoint admits, each bound to a stream at a
 // time, its blocks executed in order, and retained between streams for
-// Resume (control-RPC SPEC §1, §4). Rewind, Cancel and subrange
-// finalization are unsupported.
+// Resume (control-RPC SPEC §1, §4). Subrange finalization is unsupported.
 type Service struct {
 	profile  profile
 	replayer replayer
@@ -347,6 +346,10 @@ func (a *attachment) handle(ctx context.Context, f *provepb.ClientFrame) (*prove
 		return a.block(ctx, f, k.Block), false
 	case *provepb.ClientFrame_Finalize:
 		return a.finalize(ctx, f, k.Finalize)
+	case *provepb.ClientFrame_Rewind:
+		return a.rewind(f, k.Rewind), false
+	case *provepb.ClientFrame_Cancel:
+		return a.cancel(f)
 	default:
 		return a.reject(f, true, unsupported(notSupported)), false
 	}
@@ -495,6 +498,45 @@ func (a *attachment) block(ctx context.Context, f *provepb.ClientFrame, b *prove
 	return a.validated(f, c)
 }
 
+// rewind truncates the session after an ancestor, the anchor or a validated
+// block, at a fresh epoch (control-RPC SPEC §4).
+func (a *attachment) rewind(f *provepb.ClientFrame, r *provepb.Rewind) *provepb.ServerFrame {
+	if len(r.GetAncestorHash()) != length.Hash {
+		return a.reject(f, true, malformed("ancestor hash must be 32 bytes"))
+	}
+	ancestor := common.BytesToHash(r.GetAncestorHash())
+	s, sess := a.svc, a.sess
+	s.mu.Lock()
+	n, ok := sess.find(ancestor)
+	switch {
+	case sess.live != a:
+		s.mu.Unlock()
+		return a.reject(f, false, fenced())
+	case !ok:
+		s.mu.Unlock()
+		return a.reject(f, true, expect(codes.FailedPrecondition, "%x is neither the anchor nor a validated block", ancestor))
+	}
+	sess.truncate(n)
+	sess.epoch++
+	a.epoch = sess.epoch
+	s.mu.Unlock()
+	s.logger.Debug("[eez] session rewound", "event", "eez.proof_signer.session_rewound", "client", a.client.name(), "session", sess.id, "epoch", a.epoch, "to", n)
+	return a.reply(f, &provepb.ServerFrame_Ready{Ready: &provepb.Ready{ValidatedThrough: n, ValidatedHash: ancestor[:]}})
+}
+
+// cancel retires the session and ends the stream (control-RPC SPEC §4).
+func (a *attachment) cancel(f *provepb.ClientFrame) (*provepb.ServerFrame, bool) {
+	s := a.svc
+	s.mu.Lock()
+	if a.sess.live != a {
+		s.mu.Unlock()
+		return a.reject(f, false, fenced()), false
+	}
+	s.retire(a.sess, "eez.proof_signer.session_cancelled")
+	s.mu.Unlock()
+	return a.reply(f, &provepb.ServerFrame_Cancelled{Cancelled: &provepb.Cancelled{}}), true
+}
+
 func (a *attachment) validated(f *provepb.ClientFrame, c *checked) *provepb.ServerFrame {
 	hash, root := c.block.Hash(), c.block.Root()
 	return a.reply(f, &provepb.ServerFrame_Validated{Validated: &provepb.Validated{Number: c.block.NumberU64(), Hash: hash[:], PostStateRoot: root[:]}})
@@ -598,6 +640,8 @@ func (a *attachment) reply(f *provepb.ClientFrame, kind any) *provepb.ServerFram
 	case *provepb.ServerFrame_Validated:
 		out.Kind = k
 	case *provepb.ServerFrame_Proof:
+		out.Kind = k
+	case *provepb.ServerFrame_Cancelled:
 		out.Kind = k
 	}
 	return out

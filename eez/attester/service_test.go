@@ -256,11 +256,8 @@ func TestConformance(t *testing.T) {
 	var tr transcripts
 	require.NoError(t, json.Unmarshal(data, &tr))
 	w := loadWindow(t, "captured-devnet-window-84")
-	// Rewind, Cancel and subrange finalization are not supported.
-	unsupported := map[string]bool{
-		"rewind-boundaries": true, "cancel-isolation": true, "executed-fork-resume-rewind-cancel": true,
-		"finalize-subrange": true, "finalize-last-block": true,
-	}
+	// Subrange finalization is not supported.
+	unsupported := map[string]bool{"finalize-subrange": true, "finalize-last-block": true}
 	var replayed int
 	for _, c := range tr.Cases {
 		if unsupported[c.Name] {

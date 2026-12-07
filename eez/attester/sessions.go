@@ -84,6 +84,28 @@ func (s *session) usage(from, to uint64) usage {
 // unproved is the first block of the unproved suffix.
 func (s *session) unproved() uint64 { return max(s.proved, s.anchorNumber) + 1 }
 
+// find is the number of the anchor or validated block of hash.
+func (s *session) find(hash common.Hash) (uint64, bool) {
+	if hash == s.anchorHash {
+		return s.anchorNumber, true
+	}
+	for i := range s.blocks {
+		if s.blocks[i].block.Hash() == hash {
+			return s.anchorNumber + uint64(i) + 1, true
+		}
+	}
+	return 0, false
+}
+
+// truncate drops the blocks after n, the anchor or a validated block; their
+// replacements are unproved (control-RPC SPEC §5).
+func (s *session) truncate(n uint64) {
+	k := n - s.anchorNumber
+	clear(s.blocks[k:])
+	s.blocks = s.blocks[:k]
+	s.proved = min(s.proved, n)
+}
+
 // promote makes from-1, the predecessor of the finalized range from..to,
 // the anchor, releasing the blocks before it, and the range proved
 // (control-RPC SPEC §2).

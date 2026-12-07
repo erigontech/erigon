@@ -25,6 +25,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 
@@ -34,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/eez/l1/recording"
 	"github.com/erigontech/erigon/eez/prove"
 	"github.com/erigontech/erigon/eez/prove/provepb"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 func resume(id []byte, request uint64) *provepb.ClientFrame {
@@ -241,4 +243,37 @@ func TestFencedBlockIsDropped(t *testing.T) {
 		defer svc.mu.Unlock()
 		require.Empty(t, svc.sessions[common.BytesToHash(ready.SessionId)].blocks)
 	})
+}
+
+// anchored is a session anchored at block 10 with n blocks above it, each of a
+// byte and a witness item.
+func anchored(n int) *session {
+	parent := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(10)}, nil)
+	s := &session{anchorNumber: 10, anchorHash: parent.Hash(), anchorRoot: parent.Root()}
+	for i := 1; i <= n; i++ {
+		b := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(uint64(10 + i)), ParentHash: parent.Hash(), Root: common.Hash{byte(i)}}, nil)
+		s.blocks = append(s.blocks, held{checked: &checked{block: b}, size: 1, items: 1})
+		parent = b
+	}
+	return s
+}
+
+// TestRewindChargesReplacements: blocks a rewind replaces are unproved, even
+// where they replace proved ones.
+func TestRewindChargesReplacements(t *testing.T) {
+	s := anchored(6)
+	s.promote(11, 16)
+	require.Equal(t, uint64(17), s.unproved())
+	h, ok := s.find(s.at(13).block.Hash())
+	require.True(t, ok)
+	require.Equal(t, uint64(13), h)
+	s.truncate(13)
+	require.Equal(t, uint64(14), s.unproved())
+	_, _, root := s.tip()
+	require.Equal(t, common.Hash{3}, root)
+	s.truncate(10)
+	require.Empty(t, s.blocks)
+	require.Equal(t, uint64(11), s.unproved())
+	_, ok = s.find(common.Hash{0xff})
+	require.False(t, ok)
 }
