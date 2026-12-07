@@ -17,6 +17,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 )
 
@@ -67,6 +69,58 @@ func WriteCommitmentBoundaryFileV4(
 	accessors AccessorBuilder,
 	logger log.Logger,
 ) (state.StagedAccessors, error) {
+	return writeCommitmentFileV4(ctx, branches, nil, anchor, newKVPath, tmpDir, compression, accessors, logger)
+}
+
+// CommitmentShadow names the file a stub emit is layered directly on top of,
+// and how to read the value its compute measured against.
+type CommitmentShadow struct {
+	KVPath      string
+	Compression seg.FileCompression
+	Baseline    func(key []byte) ([]byte, error)
+}
+
+// WriteCommitmentStubFileV4 emits the head-step stub of a split straddler.
+//
+// The stub and its aligned peer both hold only what their compute found to
+// differ from the same baseline, and the stub is read first. A key the stub
+// leaves out therefore resolves to the peer's value, which is a different
+// point in time — so every key the peer carries and the stub does not has to be
+// restated here at its baseline value, or tombstoned when the baseline has none.
+func WriteCommitmentStubFileV4(
+	ctx context.Context,
+	branches *etl.Collector,
+	shadow *CommitmentShadow,
+	anchor []byte,
+	newKVPath string,
+	tmpDir string,
+	compression seg.FileCompression,
+	accessors AccessorBuilder,
+	logger log.Logger,
+) (state.StagedAccessors, error) {
+	if shadow == nil {
+		return nil, fmt.Errorf("WriteCommitmentStubFileV4: shadow is required")
+	}
+	if shadow.KVPath == "" {
+		return nil, fmt.Errorf("WriteCommitmentStubFileV4: shadow.KVPath is required")
+	}
+	if shadow.Baseline == nil {
+		return nil, fmt.Errorf("WriteCommitmentStubFileV4: shadow.Baseline is required")
+	}
+	return writeCommitmentFileV4(ctx, branches, shadow, anchor, newKVPath, tmpDir, compression, accessors, logger)
+}
+
+func writeCommitmentFileV4(
+	ctx context.Context,
+	branches *etl.Collector,
+	shadow *CommitmentShadow,
+	anchor []byte,
+	newKVPath string,
+	tmpDir string,
+	compression seg.FileCompression,
+	accessors AccessorBuilder,
+	logger log.Logger,
+) (state.StagedAccessors, error) {
 	if branches == nil {
 		return nil, fmt.Errorf("WriteCommitmentBoundaryFileV4: branches collector is required")
 	}
@@ -87,8 +141,8 @@ func WriteCommitmentBoundaryFileV4(
 	defer comp.Close()
 	writer := seg.NewWriter(comp, compression)
 
-	var branchCount uint64
-	loadErr := branches.Load(nil, "", func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error {
+	var branchCount, restatedCount uint64
+	emit := func(k, v []byte) error {
 		if _, writeErr := writer.Write(k); writeErr != nil {
 			return fmt.Errorf("write branch key: %w", writeErr)
 		}
@@ -97,9 +151,36 @@ func WriteCommitmentBoundaryFileV4(
 		}
 		branchCount++
 		return nil
+	}
+
+	var peer *shadowCursor
+	if shadow != nil {
+		peer, err = openShadowCursor(shadow)
+		if err != nil {
+			return nil, err
+		}
+		defer peer.Close()
+	}
+
+	loadErr := branches.Load(nil, "", func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error {
+		if peer != nil {
+			if restateErr := peer.restateBefore(k, emit); restateErr != nil {
+				return restateErr
+			}
+			if skipErr := peer.skip(k); skipErr != nil {
+				return skipErr
+			}
+		}
+		return emit(k, v)
 	}, etl.TransformArgs{})
 	if loadErr != nil {
 		return nil, fmt.Errorf("drain branches into v4 file: %w", loadErr)
+	}
+	if peer != nil {
+		if restateErr := peer.restateRest(emit); restateErr != nil {
+			return nil, restateErr
+		}
+		restatedCount = peer.restated
 	}
 
 	stateKey := commitmentdb.CommitmentStateKey(commitmentdb.CommitmentTrieVariant())
@@ -122,7 +203,101 @@ func WriteCommitmentBoundaryFileV4(
 
 	if logger != nil {
 		logger.Info("[storage] mode-C commitment v4 emit",
-			"path", newKVPath, "branches", branchCount)
+			"path", newKVPath, "branches", branchCount, "restatedFromPeer", restatedCount)
 	}
 	return staged, nil
+}
+
+// shadowCursor streams the keys of the layer a stub sits on, in the sorted
+// order both it and the stub's collector produce, so the two can be merged in
+// one pass.
+type shadowCursor struct {
+	decomp   *seg.Decompressor
+	reader   *seg.Reader
+	baseline func(key []byte) ([]byte, error)
+	key      []byte
+	value    []byte
+	live     bool
+	restated uint64
+}
+
+func openShadowCursor(shadow *CommitmentShadow) (*shadowCursor, error) {
+	decomp, err := seg.NewDecompressor(shadow.KVPath)
+	if err != nil {
+		return nil, fmt.Errorf("open shadowed %s: %w", shadow.KVPath, err)
+	}
+	c := &shadowCursor{
+		decomp:   decomp,
+		reader:   seg.NewReader(decomp.MakeGetter(), shadow.Compression),
+		baseline: shadow.Baseline,
+	}
+	if err := c.advance(); err != nil {
+		decomp.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *shadowCursor) Close() { c.decomp.Close() }
+
+// advance moves to the next branch key, skipping the shadowed file's own
+// anchor: restating it would plant that file's trie state over the emit's.
+func (c *shadowCursor) advance() error {
+	for c.reader.HasNext() {
+		c.key, _ = c.reader.Next(c.key[:0])
+		if !c.reader.HasNext() {
+			return fmt.Errorf("shadowed %s: trailing key with no value", c.decomp.FileName())
+		}
+		c.value, _ = c.reader.Next(c.value[:0])
+		if commitment.IsCommitmentStateKey(c.key) {
+			continue
+		}
+		c.live = true
+		return nil
+	}
+	c.live = false
+	return nil
+}
+
+func (c *shadowCursor) restate(emit func(k, v []byte) error) error {
+	v, err := c.baseline(c.key)
+	if err != nil {
+		return fmt.Errorf("baseline value for shadowed key %x: %w", c.key, err)
+	}
+	c.restated++
+	return emit(c.key, v)
+}
+
+// restateBefore restates every shadowed key that sorts below limit — the keys
+// the emit itself will never reach.
+func (c *shadowCursor) restateBefore(limit []byte, emit func(k, v []byte) error) error {
+	for c.live && bytes.Compare(c.key, limit) < 0 {
+		if err := c.restate(emit); err != nil {
+			return err
+		}
+		if err := c.advance(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *shadowCursor) restateRest(emit func(k, v []byte) error) error {
+	for c.live {
+		if err := c.restate(emit); err != nil {
+			return err
+		}
+		if err := c.advance(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// skip drops a shadowed key the emit states itself.
+func (c *shadowCursor) skip(key []byte) error {
+	if !c.live || !bytes.Equal(c.key, key) {
+		return nil
+	}
+	return c.advance()
 }

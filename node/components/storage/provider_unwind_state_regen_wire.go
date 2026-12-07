@@ -552,8 +552,21 @@ func (p *Provider) emitSplitStraddler(
 		if recompute.regenBranches == nil {
 			return regenPair{}, regenPair{}, fmt.Errorf("emitSplitStraddler: stub commitment emit needs recompute.regenBranches (Apply must run first)")
 		}
-		stubStaged, err = WriteCommitmentBoundaryFileV4(
-			ctx, recompute.regenBranches, targetAnchor, stubRegen,
+		// Both computes measured against the same baseline — files ending at or
+		// below maxStep — so the stub has to restate what its aligned peer holds
+		// and it does not, or the peer's older value wins the read.
+		maxStep := kv.Step((lastTxNum + 1) / stepSize)
+		stubStaged, err = WriteCommitmentStubFileV4(
+			ctx, recompute.regenBranches,
+			&CommitmentShadow{
+				KVPath:      alignedRegen,
+				Compression: compression,
+				Baseline: func(key []byte) ([]byte, error) {
+					enc, _, _, bErr := tx.Debug().GetLatestFromFilesUpToStep(kv.CommitmentDomain, key, maxStep)
+					return enc, bErr
+				},
+			},
+			targetAnchor, stubRegen,
 			p.snapTmpDir, compression, p.Aggregator, p.logger,
 		)
 		if err != nil {
