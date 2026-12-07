@@ -207,12 +207,14 @@ func TestForkchoiceBadBlockReturnsLatestValidHash(t *testing.T) {
 	for name, tc := range map[string]struct {
 		parent              *types.Header
 		executorHead        common.Hash
+		parentValidated     bool
 		wantLatestValidHash *common.Hash
 	}{
-		"parent":               {parent: posParent, executorHead: posHash, wantLatestValidHash: &posHash},
-		"proof_of_work_parent": {parent: powParent, executorHead: powParent.Hash(), wantLatestValidHash: new(common.Hash)},
-		"older_head":           {parent: posParent, executorHead: common.Hash{0x42}},
-		"unknown_head":         {parent: posParent},
+		"parent":                           {parent: posParent, executorHead: posHash, wantLatestValidHash: &posHash},
+		"proof_of_work_parent":             {parent: powParent, executorHead: powParent.Hash(), wantLatestValidHash: new(common.Hash)},
+		"older_head":                       {parent: posParent, executorHead: common.Hash{0x42}},
+		"older_head_with_validated_parent": {parent: posParent, executorHead: common.Hash{0x42}, parentValidated: true, wantLatestValidHash: &posHash},
+		"unknown_head":                     {parent: posParent},
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv, downloader, _, head := newForkchoiceResultServer(t, tc.parent, execmodule.ForkChoiceResult{
@@ -221,11 +223,18 @@ func TestForkchoiceBadBlockReturnsLatestValidHash(t *testing.T) {
 				ValidationError: "invalid state root",
 			})
 
-			status, err := srv.HandleForkChoice(t.Context(), "test", &engine_types.ForkChoiceState{HeadHash: head.Hash()})
-			require.NoError(t, err)
-			require.Equal(t, engine_types.InvalidStatus, status.Status)
-			require.Equal(t, tc.wantLatestValidHash, status.LatestValidHash)
-			require.EqualError(t, status.ValidationError.Error(), "invalid state root")
+			if tc.parentValidated {
+				stub := srv.executionService.(*stubExecutionModule)
+				stub.isValidatedFunc = func(hash common.Hash) bool { return hash == head.ParentHash }
+			}
+			for range 2 {
+				resp, err := srv.ForkchoiceUpdatedV2(t.Context(), &engine_types.ForkChoiceState{HeadHash: head.Hash()}, nil)
+				require.NoError(t, err)
+				status := resp.PayloadStatus
+				require.Equal(t, engine_types.InvalidStatus, status.Status)
+				require.Equal(t, tc.wantLatestValidHash, status.LatestValidHash)
+				require.EqualError(t, status.ValidationError.Error(), "invalid state root")
+			}
 
 			bad, lastValid, validationErr := downloader.IsBadHeader(head.Hash())
 			require.True(t, bad)

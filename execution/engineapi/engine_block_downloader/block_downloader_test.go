@@ -150,6 +150,7 @@ type domainAheadExecStub struct {
 	execmodule.ExecutionModule
 	fcuStatus  execmodule.ExecutionStatus
 	checkpoint *types.Header
+	validated  *types.Header
 	headerErr  error
 	fcuCalls   int
 }
@@ -167,12 +168,22 @@ func (s *domainAheadExecStub) UpdateForkChoice(context.Context, common.Hash, com
 	return result, nil
 }
 
+func (s *domainAheadExecStub) IsCanonicalHash(_ context.Context, hash common.Hash) (bool, error) {
+	return s.checkpoint != nil && hash == s.checkpoint.Hash(), nil
+}
+
+func (s *domainAheadExecStub) IsValidated(hash common.Hash) bool {
+	return s.validated != nil && hash == s.validated.Hash()
+}
+
 func (s *domainAheadExecStub) GetHeader(_ context.Context, hash *common.Hash, _ *uint64) (*types.Header, error) {
 	if s.headerErr != nil {
 		return nil, s.headerErr
 	}
-	if hash != nil && s.checkpoint != nil && *hash == s.checkpoint.Hash() {
-		return s.checkpoint, nil
+	for _, header := range []*types.Header{s.checkpoint, s.validated} {
+		if hash != nil && header != nil && *hash == header.Hash() {
+			return header, nil
+		}
 	}
 	return nil, nil
 }
@@ -212,18 +223,20 @@ func TestExecDownloadedBatch_BadBlockForkChoiceMarksBatchBad(t *testing.T) {
 		name       string
 		parentHash common.Hash
 		checkpoint *types.Header
+		validated  *types.Header
 		lookupErr  error
 		wantLatest *common.Hash
 	}{
 		{name: "proof of stake parent", parentHash: posHash, checkpoint: posParent, wantLatest: &posHash},
 		{name: "proof of work parent", parentHash: powParent.Hash(), checkpoint: powParent, wantLatest: new(common.Hash)},
 		{name: "older checkpoint", parentHash: posHash, checkpoint: older},
+		{name: "validated parent with older checkpoint", parentHash: posHash, checkpoint: older, validated: posParent, wantLatest: &posHash},
 		{name: "parent lookup failed", parentHash: posHash, checkpoint: posParent, lookupErr: context.Canceled, wantLatest: &posHash},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newTestBadHeadersDownloader(t)
 			e.logger = testlog.Logger(t, log.LvlCrit)
-			exec := &domainAheadExecStub{fcuStatus: execmodule.ExecutionStatusBadBlock, checkpoint: tc.checkpoint, headerErr: tc.lookupErr}
+			exec := &domainAheadExecStub{fcuStatus: execmodule.ExecutionStatusBadBlock, checkpoint: tc.checkpoint, validated: tc.validated, headerErr: tc.lookupErr}
 			e.chainRW = chainreader.NewChainReaderEth1(nil, exec, 0)
 			block := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(5000), ParentHash: tc.parentHash}, nil)
 			requested := common.Hash{0x02}

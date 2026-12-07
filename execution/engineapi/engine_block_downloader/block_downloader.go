@@ -226,6 +226,24 @@ func (e *EngineBlockDownloader) reportRejectedDownload(ctx context.Context, conf
 	return err
 }
 
+// ReportForkChoiceRejection uses the recovery checkpoint when it confirms the parent.
+// A different checkpoint leaves the parent and its cached ancestry to be checked independently.
+func (e *EngineBlockDownloader) ReportForkChoiceRejection(ctx context.Context, result execmodule.ForkChoiceResult, head, parent common.Hash, descendants ...common.Hash) (*common.Hash, error) {
+	var ancestor ValidAncestor
+	var err error
+	if parent != (common.Hash{}) && result.LatestValidHash == parent {
+		ancestor, err = e.ResolveValidAncestor(ctx, parent)
+	} else {
+		entry, _ := e.BadHeader(head)
+		ancestor, err = e.ValidAncestorForBadPayload(ctx, entry, parent)
+	}
+	latest := e.ReportBadHeaderWithParent(head, parent, ancestor, result.ValidationError)
+	for _, hash := range descendants {
+		e.ReportBadHeaderWithParent(hash, common.Hash{}, ancestor, result.ValidationError)
+	}
+	return latest, err
+}
+
 func (e *EngineBlockDownloader) Status() Status {
 	return e.status.Load().(Status)
 }
@@ -436,33 +454,31 @@ func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *
 			lastValidHash,
 		)
 	}
-	fcuStatus, validationErr, lastValidHash, err := e.chainRW.UpdateForkChoice(ctx, block.Hash(), common.Hash{}, common.Hash{}, 0)
+	result, err := e.chainRW.UpdateForkChoiceResult(ctx, block.Hash(), common.Hash{}, common.Hash{}, 0)
 	if err != nil {
 		return err
 	}
-	if fcuStatus == execmodule.ExecutionStatusTooFarAway {
+	if result.Status == execmodule.ExecutionStatusTooFarAway {
 		e.logger.Debug(
 			"[EngineBlockDownloader] continuing block batch download after fork choice answered too far away",
 			"tip", block.Hash(),
-			"latestValidHash", lastValidHash,
-			"err", common.Deref(validationErr),
+			"latestValidHash", result.LatestValidHash,
+			"err", result.ValidationError,
 		)
 		return nil
 	}
-	if fcuStatus == execmodule.ExecutionStatusBadBlock {
-		ve := common.Deref(validationErr)
-		ancestor := chainreader.ForkChoiceValidAncestor(block.ParentHash(), lastValidHash)
-		if err := e.reportRejectedDownload(ctx, ancestor, ve, block.Hash(), requested); err != nil {
+	if result.Status == execmodule.ExecutionStatusBadBlock {
+		if _, err := e.ReportForkChoiceRejection(ctx, result, block.Hash(), block.ParentHash(), requested); err != nil {
 			return err
 		}
-		return fmt.Errorf("bad block when updating fork choice for batch download: tip=%s, err=%s", block.Hash(), ve)
+		return fmt.Errorf("bad block when updating fork choice for batch download: tip=%s, err=%s", block.Hash(), result.ValidationError)
 	}
-	if fcuStatus != execmodule.ExecutionStatusSuccess {
+	if result.Status != execmodule.ExecutionStatusSuccess {
 		return fmt.Errorf(
 			"unsuccessful status when updating fork choice for batch download: status=%s, tip=%s, latestValidHash=%s",
-			fcuStatus,
+			result.Status,
 			block.Hash(),
-			lastValidHash,
+			result.LatestValidHash,
 		)
 	}
 	return nil
