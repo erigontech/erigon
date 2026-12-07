@@ -82,3 +82,23 @@ func TestFoldArenasOutliveTheTrie(t *testing.T) {
 	f.release()
 	require.Same(t, f, takeArenas())
 }
+
+func TestSlabResetKeepsBoundedClearedChunks(t *testing.T) {
+	var s slab[*int]
+	v := new(int)
+	for len(s.chunks) <= slabKeptChunks {
+		s.take(1)[0] = v
+	}
+	s.reset()
+	require.Len(t, s.chunks, slabKeptChunks)
+	for _, dropped := range s.chunks[slabKeptChunks:cap(s.chunks)] {
+		require.Nil(t, dropped)
+	}
+	for _, chunk := range s.chunks {
+		for _, p := range chunk {
+			require.Nil(t, p)
+		}
+	}
+	got := s.take(1)
+	require.Same(t, &s.chunks[0][0], &got[0])
+}
