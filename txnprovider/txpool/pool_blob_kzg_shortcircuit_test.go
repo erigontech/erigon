@@ -409,18 +409,23 @@ func TestPreparationResumesAfterSkippedSenderPenalty(t *testing.T) {
 	ctx := t.Context()
 	pool, penalized, highest := blobPoolWithSenderOverAccountSlots(t)
 	sender := common.Address{1}
-	first, deferred := makeBlobSlot(1, false), makeBlobSlot(2, false)
+	first, independent := makeBlobSlot(1, false), makeBlobSlot(2, false)
+	dependent := makeBlobSlot(3, false)
+	dependent.Nonce = highest.Nonce
+	dependent.Txn.(*types.BlobTx).Nonce = dependent.Nonce
 	penalty := newTestSenderTxnSlot(t, penalized, 2)
 	limit := max(first.GetGas(), penalty.GetGas())
 	ordinary := encodeRemoteTxn(t, newTestTxnSlot(1, 0, 1, 2, limit+1))
 	var slots TxnSlots
 	slots.Append(&first, sender[:], false)
 	slots.Append(penalty, penalized[:], false)
-	slots.Append(&deferred, sender[:], false)
+	slots.Append(&independent, sender[:], false)
 	slots.Append(ordinary, sender[:], false)
+	slots.Append(&dependent, penalized[:], false)
 	peer := remoteSource{peerID: gointerfaces.ConvertHashToH512([64]byte{1})}
 	otherPeer := remoteSource{peerID: gointerfaces.ConvertHashToH512([64]byte{2})}
-	batch := newAdmissionBatch(slots, []remoteSource{peer, peer, otherPeer, otherPeer})
+	batch := newAdmissionBatch(slots, []remoteSource{peer, peer, otherPeer, otherPeer, otherPeer})
+	skippedPenalty, dependentBlob := &batch.txns[1], &batch.txns[4]
 	admit := func() error {
 		return pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
 			if err := pool.validateTxns(&batch, view); err != nil {
@@ -433,29 +438,32 @@ func TestPreparationResumesAfterSkippedSenderPenalty(t *testing.T) {
 
 	pool.blockGasLimit.Store(limit)
 	require.ErrorIs(t, admit(), errPreparationRequired)
-	require.True(t, batch.txns[1].plannedEviction)
+	require.True(t, skippedPenalty.plannedEviction)
+	require.Equal(t, txpoolcfg.NotSet, dependentBlob.reason, "the planned eviction frees a slot for this blob")
 	require.Equal(t, txpoolcfg.GasLimitTooHigh, batch.txns[3].reason)
 
-	// Start preparation with a recorded sidecar rejection. Skipping that peer's
-	// penalty cancels its eviction, so the remaining inputs need a fresh plan.
+	// The recorded sidecar failure cancels this peer's sender penalty. Only the
+	// last blob needs the slot that the penalty would have freed.
 	batch.txns[0].fixedReason = txpoolcfg.UnmatchedBlobTxExt
 	batch.txns[0].needsPreparation = false
 	pool.blockGasLimit.Store(ordinary.GetGas())
-	var err error
-	for range 2 {
+	require.NoError(t, pool.prepareCandidates(ctx, &batch))
+	require.True(t, dependentBlob.needsPreparation, "recheck the sender slot before verifying this blob")
+	require.Contains(t, pool.byHash, string(highest.IDHash[:]))
+
+	err := admit()
+	require.False(t, skippedPenalty.plannedEviction, "the skipped input must release its planned eviction")
+	require.NotEqual(t, txpoolcfg.GasLimitTooHigh, batch.txns[3].reason, "the ordinary input now fits the block gas limit")
+	if err != nil {
+		require.ErrorIs(t, err, errPreparationRequired)
 		require.NoError(t, pool.prepareCandidates(ctx, &batch))
 		err = admit()
-		require.NotEqual(t, txpoolcfg.GasLimitTooHigh, batch.txns[3].reason, "the ordinary input now fits the block gas limit")
-		if err == nil {
-			break
-		}
-		require.ErrorIs(t, err, errPreparationRequired)
 	}
 	require.NoError(t, err, "one retry must suffice to prepare the independent blob after the eviction is canceled")
 	require.Equal(t, []txpoolcfg.DiscardReason{
-		txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.Success, txpoolcfg.Success,
+		txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Spammer,
 	}, batch.reasons())
-	require.Contains(t, pool.byHash, string(highest.IDHash[:]))
+	require.NotContains(t, pool.byHash, string(highest.IDHash[:]), "the last blob triggers its own sender penalty")
 }
 
 func TestSkippedSenderPenaltyDoesNotMakeLaterBlobEligible(t *testing.T) {

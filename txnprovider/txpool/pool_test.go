@@ -4430,14 +4430,15 @@ func TestPartialAdmissionRetriesWhenBlobNoLongerNeedsPreparation(t *testing.T) {
 		publish := func() { cache.OnNewBlock(newBlockChangeForAccounts(common.Hash{2}, 1, sender, other)) }
 		return pool.validateTxns(&batch, publishOnAccountRead{view, other, publish})
 	})
-	require.Equal(t, txpoolcfg.NonceTooDistant, batch.txns[0].reason)
-	require.ErrorIs(t, err, errPreparationRequired, "the last input still needs a full validation pass")
+	want := []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant, txpoolcfg.NonceTooLow, txpoolcfg.NonceTooLow}
+	require.Equal(t, want, batch.reasons())
+	require.ErrorIs(t, err, errPreparationRequired, "a partial pass must retry even when the final nonce check leaves nothing to prepare")
 
 	require.NoError(t, pool.prepareCandidates(ctx, &batch))
 	require.NoError(t, pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
 		return pool.validateTxns(&batch, view)
 	}))
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant, txpoolcfg.NonceTooLow, txpoolcfg.NonceTooLow}, batch.reasons())
+	require.Equal(t, want, batch.reasons())
 }
 
 func TestBlobNonceRetryEligibilityChanges(t *testing.T) {
