@@ -700,8 +700,8 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch, view kv
 		if !changed {
 			return false, false, nil
 		}
-		if allowed, ok := codeAllowed[address]; ok {
-			return allowed, true, nil
+		if cached, ok := codeAllowed[address]; ok {
+			return cached, true, nil
 		}
 		allowed = removed
 		if !removed {
