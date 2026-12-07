@@ -406,7 +406,7 @@ func TestTimeComplexity(t *testing.T) {
 	}
 	t.Parallel()
 
-	// reads and writes with no dependency at different memory locations
+	// reads and writes that cycle through 10-19 addresses, so each address builds a version history
 	mvh1 := NewVersionMap(nil)
 
 	for i := range complexityTestEntries {
