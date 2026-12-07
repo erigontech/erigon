@@ -301,6 +301,11 @@ func readCore(s *IntraBlockState, addr accounts.Address, path AccountPath, key a
 		}
 		if !revived && path != CodePath {
 			sdVersion := Version{TxIndex: destructTxIndex, Incarnation: sdRes.Incarnation()}
+			// The status of the balance tells a kept balance from a removed account, so the read
+			// waits for a run that is still writing it.
+			if path == BalancePath && pathRead.Status() == MVReadResultDependency {
+				s.recordDep(pathRead.DepIdx())
+			}
 			if path == BalancePath && pathRead.ValStatus() != ValueDeleted {
 				// A balance-preserving SELFDESTRUCT keeps the balance (its write is not
 				// stamped ValueDeleted); code, nonce and incarnation clear as in a normal
@@ -337,6 +342,7 @@ func readCore(s *IntraBlockState, addr accounts.Address, path AccountPath, key a
 					case StoragePath:
 						s.reads.SetStorage(addr, key, VersionedRead[uint256.Int]{ReadHeader: hdr})
 					case BalancePath:
+						hdr.wiped = true
 						s.reads.SetBalance(addr, VersionedRead[uint256.Int]{ReadHeader: hdr})
 					case NoncePath:
 						s.reads.SetNonce(addr, VersionedRead[uint64]{ReadHeader: hdr})
@@ -798,12 +804,17 @@ func SeedOrigin(vm *VersionMap, addr accounts.Address, acc *accounts.Account) {
 // this one shared cell instead of each re-resolving it from the execution store, which
 // left bases inconsistent across readers and unvalidatable (a bare UnknownVersion
 // StorageRead is version-only-validated). Only a genuine cold committed read seeds; a
-// versionMap or write-set hit is untouched. Mutates r so the seeded cell and read agree.
+// versionMap or write-set hit is untouched, and so is the fresh storage of a contract
+// this tx created, which is not the committed value. Mutates r to record the read at the
+// origin version, also for fresh storage, so an origin another tx publishes does not
+// invalidate it.
 func seedStorageOrigin(s *IntraBlockState, addr accounts.Address, key accounts.StorageKey, val uint256.Int, r *readPathResult) {
 	if r.source != StorageRead || r.version != UnknownVersion {
 		return
 	}
-	s.recordStorageOrigin(addr, key, val) // origin write-set, published at flush (not a mid-read versionMap write)
+	if cc, ok := s.ownCreateContract(addr); !(ok && cc) {
+		s.recordStorageOrigin(addr, key, val) // origin write-set, published at flush (not a mid-read versionMap write)
+	}
 	r.hdr.Version = Version{TxIndex: originIndex}
 	r.version = Version{TxIndex: originIndex}
 }
