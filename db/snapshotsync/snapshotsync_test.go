@@ -1233,3 +1233,15 @@ func TestTypedDropsAnIndexTheTypeDoesNotHave(t *testing.T) {
 		require.Empty(t, items.Typed([]snaptype.Type{snaptype2.Domains}).Items)
 	})
 }
+
+func TestDownloadCappedKeepsRootErigonDBSettings(t *testing.T) {
+	manifest := snapcfg.Preverified{Items: snapcfg.PreverifiedItems{{Name: "backup/erigondb.toml"}, {Name: "erigondb.toml"}}}
+	for _, headerchain := range []bool{false, true} {
+		t.Run(fmt.Sprintf("headerchain=%t", headerchain), func(t *testing.T) {
+			got, err := SnapshotsToDownload(t.Context(), "test", headerchain, false, false, BlobRetention{}, prune.ArchiveMode, NoCaplin,
+				nil, &requestListBlockReader{}, nil, ethconfig.Defaults.Sync, 1, manifest, 42, 0)
+			require.NoError(t, err)
+			require.Equal(t, []snapcfg.PreverifiedItem{{Name: "erigondb.toml"}}, got)
+		})
+	}
+}
