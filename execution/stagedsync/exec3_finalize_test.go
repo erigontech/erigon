@@ -555,7 +555,10 @@ func (s *testFinalizeScenario) runFinalizeTx(t *testing.T, priorCoinbaseBalance 
 
 	writes, err := result.resolveRelativeBalances(task, vm, reader, s.rules, nil)
 	require.NoError(t, err)
-	return writes
+	// The committed state is the worker's write-set (which carries the removal/record verdict and,
+	// for sender==coinbase, the worker's own coinbase write) merged with the resolved relative
+	// credits — the same composition the apply loop publishes.
+	return result.TxOut.Merge(writes)
 }
 
 // TestFinalizeTxSimple_BasicFeeCredit verifies that the apply-loop tip
@@ -1300,13 +1303,9 @@ func TestFinalizeTxSimple_SenderIsCoinbase_ZeroTipForcesEmit(t *testing.T) {
 
 	coinbaseWrite := findBalance(writes, s.coinbase)
 	require.NotNil(t, coinbaseWrite,
-		"calcFees must force-emit a coinbase BalancePath write at zero tip when the worker wrote the coinbase directly, keeping the whole-account record current")
+		"the worker's sender==coinbase gas-debit write is the coinbase balance at zero tip")
 	assert.Equal(t, *uint256.NewInt(postDebitBal), coinbaseWrite.Val,
-		"force-emitted coinbase balance must be the worker's post-debit value")
-
-	_, _, addrWriteOk := findAddress(writes, s.coinbase)
-	require.True(t, addrWriteOk,
-		"the ValuesPath sibling must be emitted alongside so a whole-account read sees the current balance")
+		"the coinbase balance is the worker's post-debit value")
 }
 
 // Under EIP-8246 a contract created and self-destructed in an earlier tx keeps
@@ -1341,6 +1340,13 @@ func TestCalcFees_EIP8246PreservedCoinbase(t *testing.T) {
 
 			writes, err := result.resolveRelativeBalances(task, vm, newMapStateReader(), tc.rules, nil)
 			require.NoError(t, err)
+			if !tc.rules.IsAmsterdam && tc.tip > 0 {
+				// Pre-EIP-8246 the self-destruct burned the coinbase, so the settled floor reads it
+				// absent: the tip re-executes and the worker revives it (covered end-to-end by
+				// execution/tests), rather than reviving inline at the resolve.
+				require.Nil(t, writes, "a tip onto a burned coinbase re-executes rather than reviving inline")
+				return
+			}
 			_, deleted := writes.GetSelfDestruct(coinbase)
 			require.False(t, deleted, "the coinbase must not be deleted")
 			if tc.want == 0 {
@@ -1622,24 +1628,17 @@ func TestValidatedFeeRecipientsStayEstimates(t *testing.T) {
 		t.Parallel()
 		s := londonTransferScenario()
 		s.accts[s.burntAddr] = fMakeAccount(0, 0)
-		s.txOut.SetEmptyRemoval(s.burntAddr, state.Version{TxIndex: 0})
-		r := s.buildExecResult()
-		r.TxOut = copyWrites(s.txOut)
-
-		vm := state.NewVersionMap(nil)
-		vm.FlushWrites(r.TxOut, false)
-		be := &blockExecutor{coinbase: s.coinbase}
-		vm.MarkWritesValidated(r.TxOut, be.isFeeRecipient(r))
-		_, res, ok := vm.ReadSelfDestruct(s.burntAddr, 1)
-		require.True(t, ok)
-		require.Equal(t, state.MVReadResultDependency, res.Status())
-
-		writes, err := r.resolveRelativeBalances(r.TxTask, vm, s.makeReader(), s.rules, nil)
-		require.NoError(t, err)
-		sd, _, ver, ok := writes.AccountValuesLifecycle(s.burntAddr)
-		require.True(t, ok)
-		require.False(t, sd, "the base fee retracts the removal of the recipient it revives")
-		require.Equal(t, 0, ver.TxIndex)
+		// The worker applies the burn fee as a relative credit, which makes the empty burnt
+		// recipient non-empty; the EIP-161 sweep then keeps it, so there is no removal — the fee
+		// recipient is never emptied out from under its own credit.
+		worker := state.NewWithVersionMap(s.makeReader(), state.NewVersionMap(nil))
+		defer worker.Close()
+		worker.WithTxContext(1, 0)
+		worker.EnableRelativeCredits(accounts.NilAddress, s.coinbase, s.burntAddr)
+		require.NoError(t, worker.AddBalance(s.burntAddr, s.feeBurnt, tracing.BalanceChangeUnspecified))
+		txOut := finalizedWrites(t, worker, s.rules)
+		_, removed := txOut.GetSelfDestruct(s.burntAddr)
+		require.False(t, removed, "a fee-credited empty burnt recipient is not EIP-161 removed")
 	})
 }
 
@@ -1874,9 +1873,10 @@ func TestCalcFees_RevivedCoinbaseKeepsStorageForLaterTxs(t *testing.T) {
 	base.accounts[coinbase] = &empty
 	base.storage[coinbase] = map[accounts.StorageKey]uint256.Int{slot: *uint256.NewInt(7)}
 
+	// The tip makes the empty coinbase non-empty, so the worker's EIP-161 sweep keeps it (it is
+	// never removed); the tip resolves onto the empty base and the coinbase stays live with its
+	// storage visible to later txs.
 	result, task := coinbaseTipResult(coinbase, 1_000)
-	result.TxOut = &state.WriteSet{}
-	result.TxOut.SetEmptyRemoval(coinbase, task.Version())
 	vm := state.NewVersionMap(nil)
 	writes, err := result.resolveRelativeBalances(task, vm, base, &chain.Rules{IsSpuriousDragon: true}, nil)
 	require.NoError(t, err)
