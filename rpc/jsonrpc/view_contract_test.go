@@ -117,7 +117,7 @@ func TestPendingTagOnStateEndpoints(t *testing.T) {
 			require.NoError(t, err, "eth_getBalance must not fail on the pending tag")
 			require.Equal(t, wantBalance, gotBalance, "pending must resolve to the latest executed block")
 
-			_, err = api.GetCode(ctx, addr, &pending)
+			_, err = ethGetCode(api, ctx, addr, &pending)
 			require.NoError(t, err)
 
 			_, err = api.GetStorageAt(ctx, addr, "0x0", &pending)
@@ -197,7 +197,7 @@ func TestPendingTagStillRejectedByReplayEndpoints(t *testing.T) {
 	pending := rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
 	args := ethapi2.CallArgs{From: &addr, To: &addr}
 
-	_, err := api.Call(m.Ctx, args, &pending, nil, nil)
+	_, err := ethCall(api, m.Ctx, args, &pending, nil, nil)
 	require.ErrorIs(t, err, errPendingStateNotSupported)
 
 	_, err = api.CreateAccessList(m.Ctx, args, &pending, nil, nil)

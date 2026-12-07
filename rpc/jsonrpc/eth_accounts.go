@@ -17,7 +17,6 @@
 package jsonrpc
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 
@@ -31,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
+	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
 
@@ -122,31 +122,30 @@ func (api *APIImpl) GetTransactionCount(ctx context.Context, address common.Addr
 }
 
 // GetCode implements eth_getCode. Returns the byte code at a given address (if it's a smart contract).
-func (api *APIImpl) GetCode(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
+func (api *APIImpl) GetCode(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash, stream *jsonstream.Stream) error {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
 	tx, reader, err := api.stateReaderAt(ctx, api.db, blockNrOrHash)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer tx.Rollback()
 
 	addr := accounts.InternAddress(address)
 	acc, err := reader.ReadAccountData(addr)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if acc == nil || acc.IsEmptyCodeHash() {
-		return hexutil.Bytes(""), nil
+		stream.WriteHex(nil)
+		return nil
 	}
 	res, err := reader.ReadAccountCode(addr)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if res == nil {
-		return hexutil.Bytes(""), nil
-	}
-	// The code may reference transaction-scoped mmap memory, so detach before rollback.
-	return bytes.Clone(res), nil
+	// The code may reference transaction-scoped mmap memory: write it before the rollback.
+	stream.WriteHex(res)
+	return nil
 }
 
 // GetStorageValues implements eth_getStorageValues. Returns the values of multiple
