@@ -1442,6 +1442,18 @@ func TestHistoricalMissingRowsWithoutStateHistory(t *testing.T) {
 			},
 		},
 		{
+			name: "proposer effective balances dump", method: http.MethodGet, path: "/eth/v1/validator/duties/proposer/3", body: "", progress: 128,
+			missing: func(tx kv.RwTx) error {
+				return tx.Delete(kv.EffectiveBalancesDump, base_encoding.Encode64ToBytes4(0))
+			},
+		},
+		{
+			name: "proposer v2 effective balances dump", method: http.MethodGet, path: "/eth/v2/validator/duties/proposer/4", body: "", progress: 129,
+			missing: func(tx kv.RwTx) error {
+				return tx.Delete(kv.EffectiveBalancesDump, base_encoding.Encode64ToBytes4(0))
+			},
+		},
+		{
 			name: "attester randao mix", method: http.MethodPost, path: "/eth/v1/validator/duties/attester/4", body: `["0"]`, progress: 129,
 			missing: func(tx kv.RwTx) error {
 				return tx.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4(64))

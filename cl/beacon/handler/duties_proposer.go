@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
+	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	shuffling2 "github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
@@ -280,6 +281,9 @@ func (a *ApiHandler) readProposerValidatorSet(ctx context.Context, tx kv.Tx, sta
 		if err != nil {
 			if errors.Is(err, state_accessors.ErrValidatorTableBehind) || errors.Is(err, state_accessors.ErrValidatorTableHistoryDisabled) {
 				return nil, false, a.missingValidatorTableCoverage(epoch, slot)
+			}
+			if errors.Is(err, historical_states_reader.ErrDumpNotFound) {
+				return nil, false, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), err)
 			}
 			return nil, false, err
 		}

@@ -580,7 +580,7 @@ func (r *HistoricalStatesReader) readUint64ListDump(tx kv.Tx, kvGetter state_acc
 		return nil, false, 0, err
 	}
 	if len(compressed) == 0 {
-		return nil, false, 0, fmt.Errorf("dump not found for slot %d", freshDumpSlot)
+		return nil, false, 0, fmt.Errorf("%w for slot %d", ErrDumpNotFound, freshDumpSlot)
 	}
 	dumpLength, err := r.validatorLengthAtDump(kvGetter, dumpSlot)
 	if err != nil {
@@ -1028,6 +1028,8 @@ func (r *HistoricalStatesReader) ReadRandaoMixBySlotAndIndex(kvGetter state_acce
 }
 
 var ErrRandaoMixUnavailable = errors.New("randao mix unavailable")
+
+var ErrDumpNotFound = errors.New("dump not found")
 
 func ReadQueueSSZ[T solid.EncodableHashableSSZ](kvGetter state_accessors.GetValFn, slot uint64, dumpTable, diffsTable string, out *solid.ListSSZ[T]) error {
 	remainder := slot % clparams.SlotsPerDump
