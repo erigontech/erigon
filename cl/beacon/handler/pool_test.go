@@ -457,6 +457,13 @@ func newAttesterSlashingTestHandler(t *testing.T, cfg *clparams.BeaconChainConfi
 	return &ApiHandler{beaconChainCfg: cfg, ethClock: clock, forkchoiceStore: store}, store
 }
 
+func poolBodyLimit(t *testing.T, maxElements, elementBytes uint64) int64 {
+	t.Helper()
+	limit, err := maxPoolJSONSize(maxElements, elementBytes)
+	require.NoError(t, err)
+	return limit
+}
+
 func TestPostPoolBodyLimits(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxCommitteesPerSlot = 1
@@ -490,35 +497,35 @@ func TestPostPoolBodyLimits(t *testing.T) {
 	}{
 		{
 			name: "v1 attestations", post: handler.PostEthV1BeaconPoolAttestations, body: emptyList,
-			limit: maxPoolJSONSize(maxAttestationsPerSlot(&cfg), attestationJSONBytes+hexBitlistJSONBytes(cfg.MaxValidatorsPerCommittee)),
+			limit: poolBodyLimit(t, maxAttestationsPerSlot(&cfg), attestationJSONBytes+hexBitlistJSONBytes(cfg.MaxValidatorsPerCommittee)),
 		},
 		{
 			name: "v2 attestations", post: handler.PostEthV2BeaconPoolAttestations, version: "electra", body: emptyList,
-			limit: maxPoolJSONSize(maxAttestationsPerSlot(&cfg), singleAttestationJSONBytes),
+			limit: poolBodyLimit(t, maxAttestationsPerSlot(&cfg), singleAttestationJSONBytes),
 		},
 		{
 			name: "voluntary exit", post: handler.PostEthV1BeaconPoolVoluntaryExits, body: exit,
-			limit: maxPoolJSONSize(1, voluntaryExitJSONBytes),
+			limit: poolBodyLimit(t, 1, voluntaryExitJSONBytes),
 		},
 		{
 			name: "proposer slashing", post: handler.PostEthV1BeaconPoolProposerSlashings, body: slashing,
-			limit: maxPoolJSONSize(1, proposerSlashingJSONBytes),
+			limit: poolBodyLimit(t, 1, proposerSlashingJSONBytes),
 		},
 		{
 			name: "bls to execution changes", post: handler.PostEthV1BeaconPoolBlsToExecutionChanges, body: emptyList,
-			limit: maxPoolJSONSize(maxBLSToExecutionChangesPerRequest, blsToExecutionChangeJSONBytes),
+			limit: int64(poolJSONOverhead + maxBLSToExecutionChangesJSONBytes),
 		},
 		{
 			name: "aggregates and proofs", post: handler.PostEthV1ValidatorAggregatesAndProof, body: emptyList,
-			limit: maxPoolJSONSize(cfg.MaxCommitteesPerSlot*cfg.TargetAggregatorsPerCommittee, aggregateAndProofJSONBytes+hexBitlistJSONBytes(maxAttestationsPerSlot(&cfg))),
+			limit: poolBodyLimit(t, cfg.MaxCommitteesPerSlot*cfg.TargetAggregatorsPerCommittee, aggregateAndProofJSONBytes+hexBitlistJSONBytes(maxAttestationsPerSlot(&cfg))),
 		},
 		{
 			name: "sync committee messages", post: handler.PostEthV1BeaconPoolSyncCommittees, body: emptyList,
-			limit: maxPoolJSONSize(cfg.SyncCommitteeSize, syncCommitteeMessageJSONBytes),
+			limit: poolBodyLimit(t, cfg.SyncCommitteeSize, syncCommitteeMessageJSONBytes),
 		},
 		{
 			name: "contributions and proofs", post: handler.PostEthV1ValidatorContributionsAndProofs, body: emptyList,
-			limit: maxPoolJSONSize(cfg.SyncCommitteeSize, contributionAndProofJSONBytes+2*uint64(cfg.SyncCommitteeAggregationBitsSize())),
+			limit: poolBodyLimit(t, cfg.SyncCommitteeSize, contributionAndProofJSONBytes+2*uint64(cfg.SyncCommitteeAggregationBitsSize())),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -547,6 +554,22 @@ func TestPostPoolBodyLimits(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A config that overflows the attestation byte limit past int64 must answer 500: http.MaxBytesReader reads a
+// non-positive limit as zero, which would reject even an empty list.
+func TestPostPoolAttestationsRejectsUnsupportedLimit(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MaxCommitteesPerSlot = 32
+	cfg.MaxValidatorsPerCommittee = 1 << 30
+	handler := &ApiHandler{beaconChainCfg: &cfg}
+
+	resp := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/attestations", strings.NewReader("[]"))
+	handler.PostEthV1BeaconPoolAttestations(resp, req)
+
+	require.Equal(t, http.StatusInternalServerError, resp.Code)
+	require.Contains(t, resp.Body.String(), "request body limit exceeds supported range")
 }
 
 func TestPoolJSONElementBudgets(t *testing.T) {
@@ -613,6 +636,50 @@ func TestPoolJSONElementBudgets(t *testing.T) {
 			require.LessOrEqual(t, uint64(len(encoded)), tc.budget)
 		})
 	}
+}
+
+// TestPoolBodyLimitElementCounts pins the element counts behind the pool body limits on the mainnet
+// configuration: TestPostPoolBodyLimits uses a single-validator config and derives its expectations from the
+// same helpers as production, so a wrong count factor would not fail it.
+func TestPoolBodyLimitElementCounts(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	perSlot := cfg.MaxCommitteesPerSlot * cfg.MaxValidatorsPerCommittee
+	data := &solid.AttestationData{Slot: math.MaxUint64, CommitteeIndex: math.MaxUint64, Source: solid.Checkpoint{Epoch: math.MaxUint64}, Target: solid.Checkpoint{Epoch: math.MaxUint64}}
+	single, err := json.Marshal(&solid.SingleAttestation{CommitteeIndex: math.MaxUint64, AttesterIndex: math.MaxUint64, Data: data})
+	require.NoError(t, err)
+	attestation, err := json.Marshal(&solid.Attestation{
+		AggregationBits: solid.NewBitList(int(cfg.MaxValidatorsPerCommittee/8+1), int(cfg.MaxValidatorsPerCommittee)),
+		Data:            data,
+		CommitteeBits:   solid.NewBitVector(int(cfg.MaxCommitteesPerSlot)),
+	})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name    string
+		limit   int64
+		element []byte
+	}{
+		{
+			name:    "v1 attestations",
+			limit:   poolBodyLimit(t, maxAttestationsPerSlot(&cfg), attestationJSONBytes+hexBitlistJSONBytes(cfg.MaxValidatorsPerCommittee)),
+			element: attestation,
+		},
+		{
+			name:    "v2 attestations",
+			limit:   poolBodyLimit(t, maxAttestationsPerSlot(&cfg), singleAttestationJSONBytes),
+			element: single,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.GreaterOrEqual(t, tc.limit, int64(perSlot)*int64(len(tc.element)),
+				"the limit must hold one attestation per committee seat of a slot at its compact JSON size")
+		})
+	}
+
+	change, err := json.Marshal(&cltypes.SignedBLSToExecutionChange{Message: &cltypes.BLSToExecutionChange{ValidatorIndex: math.MaxUint64}})
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, int64(maxBLSToExecutionChangesJSONBytes), int64(16384)*int64(len(change)),
+		"the BLS-to-execution-change limit is chosen, not derived from a protocol maximum: 16384 changes must fit")
 }
 
 func TestPoolProposerSlashings(t *testing.T) {
