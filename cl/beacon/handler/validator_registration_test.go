@@ -32,8 +32,7 @@ import (
 )
 
 func TestPostEthV1ValidatorPreparation(t *testing.T) {
-	_, _, _, _, headState, handler, _, syncedData, _, vp := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
-	expectHeadState(syncedData, headState)
+	_, _, _, _, _, handler, _, _, _, vp := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	server := httptest.NewServer(handler.mux)
 	defer server.Close()
 	req := []ValidatorPreparationPayload{
@@ -66,8 +65,7 @@ func TestPostEthV1ValidatorPreparation(t *testing.T) {
 }
 
 func TestPostEthV1ValidatorPreparationAcceptsFieldNamesInAnyCase(t *testing.T) {
-	_, _, _, _, headState, handler, _, syncedData, _, vp := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
-	expectHeadState(syncedData, headState)
+	_, _, _, _, _, handler, _, _, _, vp := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/prepare_beacon_proposer",
 		strings.NewReader(`[{"Validator_Index":"1","Fee_Recipient":"0x0100000000000000000000000000000000000000"}]`))

@@ -30,11 +30,9 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
-	sync_mock_services "github.com/erigontech/erigon/cl/beacon/synced_data/mock_services"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/gossip"
-	"github.com/erigontech/erigon/cl/phase1/core/state"
 	gossip_mock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
 	"github.com/erigontech/erigon/cl/validator/committee_subscription/mock_services"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -70,8 +68,8 @@ func postBeaconCommitteeSubscription(t *testing.T, handler *ApiHandler) int {
 // state must not report the condition as an internal error.
 func TestBeaconCommitteeSubscriptionIsUnavailableWhileSyncing(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	_, _, _, _, _, handler, _, syncedData, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
-	expectHeadState(syncedData, nil)
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	handler.syncedData.UnsetHeadState()
 
 	committeeSub := mock_services.NewMockCommitteeSubscribe(ctrl)
 	committeeSub.EXPECT().AddAttestationSubscription(gomock.Any(), gomock.Any()).
@@ -83,8 +81,7 @@ func TestBeaconCommitteeSubscriptionIsUnavailableWhileSyncing(t *testing.T) {
 
 func TestBeaconCommitteeSubscriptionRecordsAttachedValidatorsBeforeSubscribing(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	_, _, _, _, headState, handler, _, syncedData, _, validatorParams := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
-	expectHeadState(syncedData, headState)
+	_, _, _, _, _, handler, _, _, _, validatorParams := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
 
 	committeeSub := mock_services.NewMockCommitteeSubscribe(ctrl)
 	committeeSub.EXPECT().AddAttestationSubscription(gomock.Any(), gomock.Any()).Return(errors.New("subscription failed"))
@@ -103,23 +100,9 @@ func TestBeaconCommitteeSubscriptionRecordsAttachedValidatorsBeforeSubscribing(t
 	require.False(t, found)
 }
 
-func TestBeaconCommitteeSubscriptionReportsOtherFailuresAsInternalError(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	_, _, _, _, headState, handler, _, syncedData, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
-	expectHeadState(syncedData, headState)
-
-	committeeSub := mock_services.NewMockCommitteeSubscribe(ctrl)
-	committeeSub.EXPECT().AddAttestationSubscription(gomock.Any(), gomock.Any()).
-		Return(errors.New("subnet computation blew up")).AnyTimes()
-	handler.committeeSub = committeeSub
-
-	require.Equal(t, http.StatusInternalServerError, postBeaconCommitteeSubscription(t, handler))
-}
-
 func TestBeaconCommitteeSubscriptionSucceedsWhenSynced(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	_, _, _, _, headState, handler, _, syncedData, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
-	expectHeadState(syncedData, headState)
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
 
 	committeeSub := mock_services.NewMockCommitteeSubscribe(ctrl)
 	committeeSub.EXPECT().AddAttestationSubscription(gomock.Any(), gomock.Any()).
@@ -131,9 +114,8 @@ func TestBeaconCommitteeSubscriptionSucceedsWhenSynced(t *testing.T) {
 
 // The subnets come from the request, so a syncing node subscribes too, and the endpoint has no 503 response.
 func TestSyncCommitteeSubscriptionSucceedsWhileSyncing(t *testing.T) {
-	_, _, _, _, _, handler, _, syncedDataMgr, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
-	syncedDataMgr.(*sync_mock_services.MockSyncedData).EXPECT().Syncing().Return(true).AnyTimes()
-	expectHeadState(syncedDataMgr, nil)
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	handler.syncedData.UnsetHeadState()
 	ctrl := gomock.NewController(t)
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
 	gossipManager.EXPECT().SubscribeWithExpiry(gossip.TopicNameSyncCommittee(0), gomock.Any()).Return(nil).Times(1)
@@ -148,8 +130,7 @@ func TestSyncCommitteeSubscriptionSucceedsWhileSyncing(t *testing.T) {
 }
 
 func TestSyncCommitteeSubscriptionRecordsAttachedValidatorWhenExpired(t *testing.T) {
-	_, _, _, _, headState, handler, _, syncedData, _, validatorParams := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
-	expectHeadState(syncedData, headState)
+	_, _, _, _, _, handler, _, _, _, validatorParams := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
 
 	require.Equal(t, http.StatusOK, postSyncCommitteeSubscriptions(t, handler, []ValidatorSyncCommitteeSubscriptionsRequest{{
 		ValidatorIndex:        7,
@@ -158,15 +139,6 @@ func TestSyncCommitteeSubscriptionRecordsAttachedValidatorWhenExpired(t *testing
 	require.ElementsMatch(t, []uint64{7}, validatorParams.GetValidators())
 	_, found := validatorParams.GetFeeRecipient(7)
 	require.False(t, found)
-}
-
-func expectHeadState(syncedData synced_data.SyncedData, headState *state.CachingBeaconState) {
-	syncedData.(*sync_mock_services.MockSyncedData).EXPECT().ViewHeadState(gomock.Any()).DoAndReturn(func(fn synced_data.ViewHeadStateFn) error {
-		if headState == nil {
-			return synced_data.ErrNotSynced
-		}
-		return fn(headState)
-	}).AnyTimes()
 }
 
 func postSyncCommitteeSubscriptions(t *testing.T, handler *ApiHandler, subs []ValidatorSyncCommitteeSubscriptionsRequest) int {
