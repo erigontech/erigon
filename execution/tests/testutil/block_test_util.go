@@ -29,6 +29,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
 	jsoniter "github.com/json-iterator/go"
 
@@ -39,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule"
@@ -49,6 +51,7 @@ import (
 	"github.com/erigontech/erigon/execution/tests/testforks"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/node/cli"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/rulesconfig"
 	"github.com/erigontech/erigon/p2p/protocols/eth"
@@ -299,6 +302,13 @@ func (bt *BlockTest) newTester(tb testing.TB) (*execmoduletester.ExecModuleTeste
 		execmoduletester.WithGenesisSpec(bt.genesis(config)),
 		execmoduletester.WithEngine(engine),
 		execmoduletester.WithoutSystemContracts(),
+	}
+	if tb == nil {
+		mOpts = append(mOpts,
+			execmoduletester.WithBatchSize(datasize.MustParseString(cli.BatchSizeFlag.Value)),
+			execmoduletester.WithPruneMode(prune.DefaultMode),
+			execmoduletester.WithDefaultStateCacheBudget(),
+		)
 	}
 	if bt.ExperimentalBAL {
 		mOpts = append(mOpts, execmoduletester.WithExperimentalBAL())
