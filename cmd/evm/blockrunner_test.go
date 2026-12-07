@@ -17,13 +17,19 @@
 package main
 
 import (
+	"bufio"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
+
+	"github.com/erigontech/erigon/internal/reexec"
 )
 
 // A file without fixtures has an empty result list, not none: batch mode reports
@@ -43,4 +49,42 @@ func TestRunBlockTestNamesAFixtureWithASyntaxError(t *testing.T) {
 	_, err := runBlockTest(&cli.Command{}, fname, testFilter{run: regexp.MustCompile("")}, nil)
 	require.ErrorContains(t, err, "fixture a: ")
 	require.ErrorContains(t, err, "invalid character")
+}
+
+func TestBlockTestReportsStdinReadError(t *testing.T) {
+	dir := t.TempDir()
+	fixture := filepath.Join(dir, "empty.json")
+	require.NoError(t, os.WriteFile(fixture, []byte("{}"), 0o600))
+	writeOnly, err := os.OpenFile(filepath.Join(dir, "stdin"), os.O_CREATE|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	defer writeOnly.Close()
+
+	longLine := strings.Repeat("x", bufio.MaxScanTokenSize)
+	for _, tc := range []struct {
+		name       string
+		stdin      io.Reader
+		wantStdout string
+		wantStderr string
+	}{
+		{"EOF", strings.NewReader(fixture), "[]\n", ""},
+		{"blank line", strings.NewReader(fixture + "\n\n" + longLine), "[]\n", ""},
+		{"filename too long", strings.NewReader(fixture + "\n" + longLine), "[]\n", "read test filenames: bufio.Scanner: token too long"},
+		{"stdin read failure", writeOnly, "", "read test filenames: "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), reexec.Self(), "blocktest", "--jsonout")
+			cmd.Args[0] = "evm-test"
+			cmd.Stdin = tc.stdin
+			stdout, err := cmd.Output()
+			if tc.wantStderr == "" {
+				require.NoError(t, err)
+			} else {
+				var exitErr *exec.ExitError
+				require.ErrorAs(t, err, &exitErr)
+				require.Equal(t, exitIncompleteRun, exitErr.ExitCode())
+				require.Contains(t, string(exitErr.Stderr), tc.wantStderr)
+			}
+			require.Equal(t, tc.wantStdout, string(stdout))
+		})
+	}
 }

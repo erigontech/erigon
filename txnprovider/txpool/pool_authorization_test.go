@@ -166,10 +166,12 @@ func TestAuthorizationRecoveryRevalidatesBalance(t *testing.T) {
 
 type stateViewProbe struct {
 	kvcache.Cache
+	views  int
 	onView func()
 }
 
 func (c *stateViewProbe) View(ctx context.Context, tx kv.TemporalTx) (kvcache.CacheView, error) {
+	c.views++
 	view, err := c.Cache.View(ctx, tx)
 	if err == nil && c.onView != nil {
 		callback := c.onView

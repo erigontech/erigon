@@ -191,15 +191,16 @@ type TxPool struct {
 	frameValidationGate     chan struct{}
 	remoteFrames            remoteFrameQueue
 	frameReservations       map[common.Address]frameReservation
+	frameSignerReservations map[frameSignerShare]int
+	frameProxyUsers         map[common.Address]uint64
 	frameAccountsToRefresh  map[common.Address]struct{}
 	frameRejections         *simplelru.LRU[string, frameRejection]
 
-	// Dormancy eviction: tracks the block number of the last on-chain state change (nonce or
-	// balance) for each sender that has transactions in the queued sub-pool. Senders absent
-	// from on-chain activity for longer than cfg.QueuedDormancyDuration are evicted. The timer
-	// resets only on real on-chain state changes — not on new transaction submissions — so
-	// senders cannot game it by re-submitting transactions.
-	senderLastActivity   map[uint64]uint64 // senderID → block of last on-chain state change
+	// A sender's first accepted submission starts the dormancy timer. The pool
+	// resets it when it restores one of the sender's transactions or processes
+	// an account change for that sender with incarnation zero. Further submissions
+	// cannot extend the grace period for queued transactions.
+	senderLastActivity   map[uint64]uint64 // sender ID → block that starts the dormancy timer for its queued transactions
 	avgBlockTimeMs       atomic.Int64      // EWMA of block-to-block wall-clock interval (ms); default 12 000
 	lastBlockTimestampMs atomic.Int64      // unix-ms timestamp of the last processed block
 
@@ -283,6 +284,7 @@ func New(
 		frameValidationGate:     make(chan struct{}, 1),
 		remoteFrames:            remoteFrames,
 		frameAccountsToRefresh:  make(map[common.Address]struct{}),
+		frameProxyUsers:         make(map[common.Address]uint64),
 		frameRejections:         frameRejections,
 		senderLastActivity:      make(map[uint64]uint64),
 	}
@@ -545,9 +547,10 @@ func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, un
 	}
 	ordinary, unwindFrames := p.splitRestoredTxns(unwindTxns)
 	unwindTxns = TxnSlots{}
+	view := admissionView{state: cacheView}
 	for i, txn := range ordinary.Txns {
 		a := txnAdmission{txn: txn, local: ordinary.IsLocal[i]}
-		if err := p.validateCandidate(&a, cacheView, true); err != nil {
+		if err := p.validateCandidate(&a, &view, nil, true); err != nil {
 			return frames, err
 		}
 		if a.reason == txpoolcfg.NotSet {
@@ -877,12 +880,13 @@ func (p *TxPool) FilterKnownIdHashes(tx kv.Tx, hashes Hashes) (unknownHashes Has
 	return unknownHashes, err
 }
 
-// refetchableDiscard reports a discard another body can undo: a retryable failure (a nonce gap, frame validation) can
-// clear before the discarded pool row is removed, and a blob txn's hash does not cover its sidecar, so one peer's bad
-// sidecar says nothing about the txn.
+// refetchableDiscard allows another fetch of the same hash even before its pool row
+// is removed. Chain or pool state can change after a discard. A peer can also
+// supply a corrected blob sidecar because the transaction hash does not cover it.
 func refetchableDiscard(reason txpoolcfg.DiscardReason) bool {
 	switch reason {
-	case txpoolcfg.NonceTooDistant, txpoolcfg.BlobNonceGap, txpoolcfg.FrameValidationUnavailable, txpoolcfg.FrameStateChanged,
+	case txpoolcfg.InvalidSender, txpoolcfg.NonceTooDistant, txpoolcfg.BlobNonceGap,
+		txpoolcfg.FrameValidationUnavailable, txpoolcfg.FrameStateChanged,
 		txpoolcfg.UnequalBlobTxExt, txpoolcfg.BlobHashCheckFail, txpoolcfg.UnmatchedBlobTxExt:
 		return true
 	}
@@ -1003,14 +1007,14 @@ func (p *TxPool) best(ctx context.Context, n int, txns *TxnsRlp, onTopOf uint64,
 	if p.stateViewStale {
 		return false, 0, nil
 	}
-	return true, p.selectBestLocked(n, txns, onTopOf, availableGas, yielded, availableRlpSpace), nil
+	return true, p.selectBestLocked(n, txns, onTopOf, availableGas, yielded, availableRlpSpace, nil), nil
 }
 
 // selectBestLocked selects from memory while the caller holds the pool lock.
 // A snapshot opened before locking can miss rows written by a concurrent flush.
 // Waiting for a reader slot under the lock can deadlock with readers waiting for that same lock.
 func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
-	availableGas mdgas.FullMdGas, yielded mapset.Set[[32]byte], availableRlpSpace int,
+	availableGas mdgas.FullMdGas, yielded mapset.Set[[32]byte], availableRlpSpace int, warmupCtx context.Context,
 ) int {
 	best := p.pending.best
 
@@ -1019,13 +1023,18 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 	isAmsterdam := p.isAmsterdam()
 	minTxGas := mdgas.MinTxGas(isAmsterdam)
 
-	txns.Resize(uint(min(n, len(best.ms))))
+	if warmupCtx == nil {
+		txns.Resize(uint(min(n, len(best.ms))))
+	}
 	var toDiscard, toDemote []*metaTxn
 	pendingBaseFee, pendingBlobFee := p.pendingBaseFee.Load(), p.pendingBlobFee.Load()
 	count := 0
 	i := 0
 
 	for ; count < n && i < len(best.ms); i++ {
+		if warmupCtx != nil && warmupCtx.Err() != nil {
+			break
+		}
 		// if we wouldn't have enough gas for a standard transaction then quit out early
 		if availableGas.Execution < minTxGas {
 			break
@@ -1055,7 +1064,9 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 		// A pending blob transaction can become underpriced before it reaches the
 		// bottom of the pool, where promotion would normally demote it.
 		if !coversPendingFees(mt, limits.Total(), pendingBaseFee, pendingBlobFee) {
-			toDemote = append(toDemote, mt)
+			if warmupCtx == nil {
+				toDemote = append(toDemote, mt)
+			}
 			continue
 		}
 		if !isFrame && slot.GetGas() > p.blockGasLimit.Load() {
@@ -1086,7 +1097,9 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 			if len(slot.Rlp) == 0 {
 				continue
 			}
-			parsed = nil
+			if warmupCtx == nil {
+				parsed = nil
+			}
 		}
 
 		// Skip transactions that require more blob gas than is available
@@ -1095,7 +1108,9 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 			if p.isOsaka() {
 				proofs := slot.Proofs()
 				if len(proofs) != int(blobCount)*int(params.CellsPerExtBlob) { // cell_proofs contains exactly CELLS_PER_EXT_BLOB * len(blobs) cell proofs
-					toDiscard = append(toDiscard, mt)
+					if warmupCtx == nil {
+						toDiscard = append(toDiscard, mt)
+					}
 					continue
 				}
 			}
@@ -1108,6 +1123,7 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 		// The gas limits determine whether a transaction fits. Until it executes,
 		// estimate the execution gas left for later candidates by deducting its
 		// intrinsic cost. From Prague onward, use the gas floor if it is higher.
+		// Warmup deducts at least the declared gas limit.
 		if !isFrame {
 			to := slot.Txn.GetTo()
 			isSelfTransfer := to != nil && *to == sender
@@ -1117,18 +1133,29 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 		if isEIP7623 {
 			intrinsicGas = intrinsicGasResult.RequiredGas()
 		}
-		if intrinsicGas > availableGas.Execution {
+		chargedGas := intrinsicGas
+		if warmupCtx != nil {
+			if isFrame {
+				chargedGas = max(chargedGas, limits.Total())
+			} else {
+				chargedGas = max(chargedGas, slot.GetGas())
+			}
+		}
+		if chargedGas > availableGas.Execution {
 			// we might find another txn with a low enough intrinsic gas to include so carry on
 			continue
 		}
-		availableGas.Execution -= intrinsicGas
+		availableGas.Execution -= chargedGas
 		availableGas.Blob -= blobCount * params.GasPerBlob
 		availableRlpSpace -= wireSize
+		if warmupCtx != nil {
+			txns.Resize(uint(count + 1))
+		}
 		txns.Txns[count] = slot.Rlp
 		txns.ParsedTxn[count] = parsed
 		copy(txns.Senders.At(count), sender[:])
 		txns.IsLocal[count] = mt.subPool&IsLocal != 0
-		if yielded != nil {
+		if yielded != nil && warmupCtx == nil {
 			yielded.Add(slot.IDHash)
 		}
 		count++
@@ -1147,7 +1174,9 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 		p.pending.EnforceBestInvariants() // Remove swaps the last txn into the removed one's place
 	}
 
-	p.logger.Debug("[txpool] Processing best request", "last", onTopOf, "txRequested", n, "txAvailable", len(best.ms), "txProcessed", i, "txReturned", count)
+	if warmupCtx == nil {
+		p.logger.Debug("[txpool] Processing best request", "last", onTopOf, "txRequested", n, "txAvailable", len(best.ms), "txProcessed", i, "txReturned", count)
+	}
 	return count
 }
 
@@ -1211,6 +1240,45 @@ func (p *TxPool) PeekBest(ctx context.Context, n int, txns *TxnsRlp, onTopOf uin
 		}
 	}
 	return true, nil
+}
+
+func (p *TxPool) WarmupTxns(ctx context.Context, head common.Hash, height, gasBudget uint64, limit int, seen mapset.Set[[32]byte]) (types.Transactions, error) {
+	n := min(limit, int(min(gasBudget/mdgas.MinTxGas(true), math.MaxInt)))
+	if n <= 0 || !p.Started() || ctx.Err() != nil || !p.lock.TryLock() {
+		return nil, ctx.Err()
+	}
+	if p.stateViewStale || p.lastSeenBlock.Load() != height || p.stateBlockHash != head {
+		p.lock.Unlock()
+		return nil, nil
+	}
+	var selected TxnsRlp
+	p.selectBestLocked(n, &selected, height, mdgas.NewFullMdGas(gasBudget, gasBudget, math.MaxUint64), seen, math.MaxInt, ctx)
+	p.lock.Unlock()
+
+	var buf bytes.Buffer
+	for i, txn := range selected.ParsedTxn {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		privateTxn, err := warmupCopy(txn, selected.Txns[i], &buf)
+		if err != nil {
+			return nil, err
+		}
+		privateTxn.SetSender(accounts.InternAddress(selected.Senders.AddressAt(i)))
+		selected.ParsedTxn[i] = privateTxn
+	}
+	return selected.ParsedTxn, nil
+}
+
+func warmupCopy(txn types.Transaction, raw []byte, buf *bytes.Buffer) (types.Transaction, error) {
+	if len(raw) == 0 || len(txn.GetBlobHashes()) != 0 {
+		buf.Reset()
+		if err := txn.MarshalBinary(buf); err != nil {
+			return nil, err
+		}
+		raw = buf.Bytes()
+	}
+	return types.DecodeTransaction(raw)
 }
 
 func (p *TxPool) CountContent() (int, int, int) {
@@ -1311,7 +1379,7 @@ func poolIntrinsicGas(txn types.Transaction, isSelfTransfer, isShanghai, isPragu
 	})
 }
 
-func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, stateCache kvcache.CacheView, unwinding bool) (txpoolcfg.DiscardReason, error) {
+func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, view *admissionView, unwinding bool) (txpoolcfg.DiscardReason, error) {
 	isEIP3860 := p.isShanghai()
 	isPrague := p.isPrague()
 	isAmsterdam := p.isAmsterdam()
@@ -1388,15 +1456,18 @@ func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, stateCache kvca
 	// An unwind can return a transaction when the sender is already above its
 	// per-account slot limit. Rejecting it as spam can evict some higher-nonce
 	// transactions and leave others queued behind the missing nonce.
-	if !unwinding && !isLocal && p.exceedsAccountSlots(txn) {
-		if txn.Traced {
-			p.logger.Info(fmt.Sprintf("TX TRACING: validateTx marked as spamming idHash=%x slots=%d, limit=%d", txn.IDHash, p.all.count(txn.SenderID), p.cfg.AccountSlots))
+	if !unwinding && !isLocal {
+		evicted := view.bySender[txn.SenderID]
+		if slots := p.all.count(txn.SenderID) - evicted.count; uint64(slots) > p.cfg.AccountSlots && !p.stillPooled(txn, evicted) {
+			if txn.Traced {
+				p.logger.Info(fmt.Sprintf("TX TRACING: validateTx marked as spamming idHash=%x slots=%d, limit=%d", txn.IDHash, slots, p.cfg.AccountSlots))
+			}
+			return txpoolcfg.Spammer, nil
 		}
-		return txpoolcfg.Spammer, nil
 	}
 
 	// Check nonce and balance
-	senderNonce, senderBalance, senderCodeHash, err := p.senders.info(stateCache, txn.SenderID)
+	senderNonce, senderBalance, senderCodeHash, err := p.senders.info(view.state, txn.SenderID)
 	if err != nil {
 		return txpoolcfg.ErrGetSenderInfo, fmt.Errorf("validateTx: sender info for idHash=%x senderID=%d: %w", txn.IDHash, txn.SenderID, err)
 	}
@@ -1416,8 +1487,16 @@ func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, stateCache kvca
 		return txpoolcfg.InsufficientFunds, nil
 	}
 	if !senderCodeHash.IsEmpty() {
-		if existing := p.all.get(txn.SenderID, txn.Nonce); existing == nil {
-			if p.all.hasTxns(txn.SenderID) {
+		blocksECDSATxns, err := p.senderCodeBlocksECDSATxns(view.state, txn.SenderID, senderCodeHash)
+		if err != nil {
+			return txpoolcfg.ErrGetSenderInfo, err
+		}
+		if blocksECDSATxns {
+			return txpoolcfg.InvalidSender, nil
+		}
+		evicted := view.bySender[txn.SenderID]
+		if existing := p.all.get(txn.SenderID, txn.Nonce); existing == nil || evicted.contains(existing) {
+			if p.all.count(txn.SenderID) > evicted.count {
 				return txpoolcfg.DelegatedTxnLimit, nil
 			}
 			if txn.Nonce != senderNonce {
@@ -1426,26 +1505,13 @@ func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, stateCache kvca
 		}
 	}
 	if txn.HasBlobs() {
-		return p.validateBlobTxn(txn, isLocal), nil
+		return p.validateBlobTxn(txn, isLocal, view), nil
 	}
 	return txpoolcfg.Success, nil
 }
 
-// A pooled hash uses no extra account slot. An earlier input may still replace
-// or evict it, so insertion decides whether the copy is a duplicate.
-func (p *TxPool) exceedsAccountSlots(txn *TxnSlot) bool {
-	return uint64(p.all.count(txn.SenderID)) > p.cfg.AccountSlots && p.byHash[string(txn.IDHash[:])] == nil
-}
-
-// validateBlobTxnAndSidecar runs both blob checks, for callers that already hold p.lock.
-func (p *TxPool) validateBlobTxnAndSidecar(txn *TxnSlot, isLocal bool, cells blobCells) txpoolcfg.DiscardReason {
-	if reason := p.validateBlobTxn(txn, isLocal); reason != txpoolcfg.Success {
-		return reason
-	}
-	return p.validateBlobSidecar(txn, cells)
-}
-
-func (p *TxPool) validateBlobTxn(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardReason {
+// validateBlobTxn reads pooled transactions to check blob limits, so the caller must hold p.lock.
+func (p *TxPool) validateBlobTxn(txn *TxnSlot, isLocal bool, view *admissionView) txpoolcfg.DiscardReason {
 	if !p.isCancun() {
 		return txpoolcfg.TypeNotActivated
 	}
@@ -1461,25 +1527,43 @@ func (p *TxPool) validateBlobTxn(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardRe
 		return txpoolcfg.TooManyBlobs
 	}
 
-	// A pooled hash already counts toward both limits. Sidecar verification is
-	// separate because different sidecars can accompany the same transaction.
-	if p.byHash[string(txn.IDHash[:])] != nil {
-		return txpoolcfg.Success
-	}
-	if !isLocal && (p.all.blobCount(txn.SenderID)+uint64(blobCount)) > p.cfg.BlobSlots {
+	return p.blobLimitReason(txn, isLocal, view)
+}
+
+// A copy uses no additional slots while its hash is pooled. An eviction
+// planned by an earlier input makes the copy a new candidate for those slots.
+func (p *TxPool) stillPooled(txn *TxnSlot, evicted senderPenalty) bool {
+	pooled := p.byHash[string(txn.IDHash[:])]
+	return pooled != nil && !evicted.contains(pooled)
+}
+
+func (p *TxPool) blobLimitReason(txn *TxnSlot, isLocal bool, view *admissionView) txpoolcfg.DiscardReason {
+	evicted := view.bySender[txn.SenderID]
+	added := p.addedBlobs(txn, evicted)
+	if blobs := p.all.blobCount(txn.SenderID) - evicted.blobs + added; !isLocal && blobs > p.cfg.BlobSlots && !p.stillPooled(txn, evicted) {
 		if txn.Traced {
-			p.logger.Info(fmt.Sprintf("TX TRACING: validateTx sender blob limit exceeded idHash=%x blobs=%d, limit=%d", txn.IDHash, p.all.blobCount(txn.SenderID)+uint64(blobCount), p.cfg.BlobSlots))
+			p.logger.Info(fmt.Sprintf("TX TRACING: sender blob limit exceeded idHash=%x blobs=%d, limit=%d", txn.IDHash, blobs, p.cfg.BlobSlots))
 		}
 		return txpoolcfg.BlobSlotsOverflow
 	}
-	if p.totalBlobsInPool.Load() >= p.cfg.TotalBlobPoolLimit {
+	if total := p.totalBlobsInPool.Load() - view.evictedBlobs; added > 0 && total >= p.cfg.TotalBlobPoolLimit {
 		if txn.Traced {
-			p.logger.Info(fmt.Sprintf("TX TRACING: validateTx total blobs limit reached in pool limit=%d current blobs=%d", p.cfg.TotalBlobPoolLimit, p.totalBlobsInPool.Load()))
+			p.logger.Info(fmt.Sprintf("TX TRACING: total blobs limit reached in pool limit=%d current blobs=%d", p.cfg.TotalBlobPoolLimit, total))
 		}
 		return txpoolcfg.BlobPoolOverflow
 	}
 
 	return txpoolcfg.Success
+}
+
+// addedBlobs counts only the extra blobs in a replacement. If a sender penalty
+// will remove the matching transaction first, all of the incoming blobs are new.
+func (p *TxPool) addedBlobs(txn *TxnSlot, evicted senderPenalty) uint64 {
+	blobs := uint64(len(txn.GetBlobHashes()))
+	if found, _ := p.all.tree.Get(newMetaTxn(txn, false, 0)); found != nil && !evicted.contains(found) {
+		return blobs - min(blobs, uint64(len(found.TxnSlot.GetBlobHashes())))
+	}
+	return blobs
 }
 
 // validateBlobSidecar verifies the sidecar against the transaction using the active fork's
@@ -1741,33 +1825,28 @@ func (p *TxPool) withLockedState(ctx context.Context, txns *TxnSlots, f func(kv.
 	}
 }
 
-// Each request owns its admission records. They stay at their original input
-// indices through preparation, insertion and promotion. Keeping the installed
-// entry ties an eviction to the input that added it, even when inputs share a hash.
+// Each request owns one admission record per input, in submission order through
+// promotion. The installed entry keeps that input's discard reason even if
+// another input shares its hash or the bounded discard cache evicts the hash.
 type txnAdmission struct {
-	txn       *TxnSlot
-	sender    common.Address
-	source    remoteSource
-	frame     frameValidationResult
-	installed *metaTxn
-	reason    txpoolcfg.DiscardReason
-	// The sidecar is independent of policy and frame simulation, which checks only
-	// the inner transaction. Its verification result survives admission retries.
-	sidecarReason      txpoolcfg.DiscardReason
-	conditionalSidecar bool // use this proof result only if an earlier input makes the transaction eligible
-	skipAfterBadProof  bool // an earlier proof failure from this peer takes precedence over the policy result
-	local              bool
-	needsPreparation   bool // authorization recovery or sidecar verification still pending
-}
-
-func (a *txnAdmission) sidecarRejected() bool {
-	return a.sidecarReason != txpoolcfg.NotSet && a.sidecarReason != txpoolcfg.Success
+	txn                  *TxnSlot
+	installed            *metaTxn
+	source               remoteSource
+	frame                frameValidationResult
+	sender               common.Address
+	reason               txpoolcfg.DiscardReason
+	fixedReason          txpoolcfg.DiscardReason // sidecar failure or SkippedAfterKZGFailure, preserved across retries
+	local                bool
+	needsPreparation     bool // SetCode signer recovery or type-3 sidecar verification is still pending
+	canReuseSidecarCheck bool
+	plannedEviction      bool // this input's penalty would remove a pooled entry in the current admission pass
 }
 
 type admissionBatch struct {
-	txns          []txnAdmission
-	hasFrames     bool
-	preparedCells blobCells
+	txns                 []txnAdmission
+	hasFrames            bool
+	needsInitialPrecheck bool // stays fixed as individual inputs clear needsPreparation
+	cellsByHash          blobCells
 }
 
 // Any supplied sources must follow input order so a bad sidecar is attributed to the correct peer.
@@ -1779,12 +1858,13 @@ func newAdmissionBatch(txns TxnSlots, sources []remoteSource) admissionBatch {
 		if i < len(sources) {
 			a.source = sources[i]
 		}
-		if batch.preparedCells == nil && len(txn.BlobBundles) != 0 {
-			batch.preparedCells = make(blobCells)
+		if batch.cellsByHash == nil && len(txn.BlobBundles) != 0 {
+			batch.cellsByHash = make(blobCells)
 		}
 		switch txn.TxType() {
 		case SetCodeTxnType, BlobTxnType:
 			a.needsPreparation = true
+			batch.needsInitialPrecheck = true
 		case FrameTxnType:
 			batch.hasFrames = true
 		}
@@ -1792,7 +1872,9 @@ func newAdmissionBatch(txns TxnSlots, sources []remoteSource) admissionBatch {
 	return batch
 }
 
-// Read the results under the pool lock, after all replacements and evictions.
+// Before insertion, reasons reads only the batch's own records. Once entries
+// are installed, read the final results after promotion while still holding the
+// pool lock so they include any replacements and evictions from this batch.
 func (batch *admissionBatch) reasons() []txpoolcfg.DiscardReason {
 	reasons := make([]txpoolcfg.DiscardReason, len(batch.txns))
 	for i := range batch.txns {
@@ -1805,34 +1887,33 @@ func (batch *admissionBatch) reasons() []txpoolcfg.DiscardReason {
 	return reasons
 }
 
-// Precheck SetCode and blob transactions under the pool lock, then recover
-// authorization signers and verify blob sidecars without it. The caller must
-// validate the surviving transactions again with a fresh state view before inserting them.
+// prepareTxns prechecks SetCode and type-3 blob inputs under the pool lock and
+// prepares the eligible inputs outside it. Admission keeps sidecar rejections
+// and skips caused by a peer's bad proof. It rechecks state-dependent decisions
+// against a fresh view before applying sender penalties and inserting transactions.
 func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remoteSource) (admissionBatch, error) {
 	if err := txns.Valid(); err != nil {
 		return admissionBatch{}, err
 	}
 	batch := newAdmissionBatch(txns, sources)
-	candidates := batch.txns
-	for len(candidates) != 0 && !candidates[0].needsPreparation {
-		candidates = candidates[1:]
-	}
-	if len(candidates) == 0 {
+	if !batch.needsInitialPrecheck {
 		return batch, nil
 	}
-	err := p.withLockedState(ctx, nil, func(_ kv.TemporalTx, view kvcache.CacheView) error {
-		// Admission registers the full batch later. Registering every sender here
-		// would allocate temporary IDs even for inputs that skip this precheck.
+	err := p.withLockedState(ctx, nil, func(_ kv.TemporalTx, state kvcache.CacheView) error {
+		view := admissionView{state: state, partial: true}
+		// Register only the senders this precheck uses to avoid allocating IDs for
+		// other inputs. Release unused IDs before unlocking because cancellation
+		// can stop the request before admission registers the full batch.
 		var senderIDs []uint64
 		defer func() { p.forgetUnusedSenders(senderIDs) }()
-		for i := range candidates {
-			a := &candidates[i]
+		for i := range batch.txns {
+			a := &batch.txns[i]
 			if !a.needsPreparation {
 				continue
 			}
 			a.txn.SenderID, a.txn.Traced = p.senders.getOrCreateID(a.sender, p.logger)
 			senderIDs = append(senderIDs, a.txn.SenderID)
-			if err := p.precheckCandidate(a, &batch, view); err != nil {
+			if err := p.precheckCandidate(a, &batch, &view); err != nil {
 				return err
 			}
 		}
@@ -1841,73 +1922,93 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 	if err != nil {
 		return admissionBatch{}, err
 	}
-	p.prepareCandidates(candidates, batch.preparedCells)
+	if err := p.prepareCandidates(ctx, &batch); err != nil {
+		return admissionBatch{}, err
+	}
 	return batch, nil
 }
 
-// The caller holds the pool lock. Nonce, balance and pool limits can defer
-// expensive preparation. Insertion charges sender penalties in input order,
-// because their evictions can make later inputs eligible.
-func (p *TxPool) precheckCandidate(a *txnAdmission, batch *admissionBatch, view kvcache.CacheView) error {
-	if a.txn.TxType() == FrameTxnType {
-		if a.reason != txpoolcfg.NotSet {
-			return nil // keep the result from frame simulation or its locked recheck
-		}
-	} else {
-		a.reason = txpoolcfg.NotSet
-	}
-	if err := p.validateCandidate(a, view, false); err != nil {
+// Check whether the nonce, balance and pool limits allow expensive preparation.
+// The caller holds the pool lock. The view includes earlier planned sender penalties.
+func (p *TxPool) precheckCandidate(a *txnAdmission, batch *admissionBatch, view *admissionView) error {
+	a.reason = txpoolcfg.NotSet
+	if err := p.validateCandidate(a, view, nil, false); err != nil {
 		return err
 	}
-	if a.reason == txpoolcfg.NotSet && a.txn.TxType() == BlobTxnType && !batch.hasFrames && p.cfg.MaxNonceGap != 0 {
-		reason, err := p.precheckBlobNonceGap(a.txn, view, len(batch.txns))
-		a.reason = reason
+	return p.precheckBlobNonceGap(a, batch, view)
+}
+
+func (p *TxPool) precheckBlobNonceGap(a *txnAdmission, batch *admissionBatch, view *admissionView) error {
+	txn := a.txn
+	if a.reason != txpoolcfg.NotSet || txn.TxType() != BlobTxnType || batch.hasFrames || p.cfg.MaxNonceGap == 0 {
+		return nil
+	}
+	if reason, _ := p.discardReasonsLRU.Peek(string(txn.IDHash[:])); reason != txpoolcfg.NonceTooDistant {
+		return nil
+	}
+	evicted := view.bySender[txn.SenderID]
+	if p.hasParkedLegacyFrame(txn.SenderID) && !evicted.contains(p.all.senderIDFrameTxn[txn.SenderID]) {
+		return nil
+	}
+	nonce, _, _, err := p.senders.info(view.state, txn.SenderID)
+	if err != nil || txn.Nonce <= nonce {
 		return err
+	}
+	senderSlots := uint64(p.all.count(txn.SenderID) - evicted.count)
+	if view.partial && len(batch.txns) > 1 && senderSlots > p.cfg.AccountSlots {
+		// Until the penalties are final, another input can still evict these
+		// predecessors. Prepare the blob only if it qualifies without them.
+		senderSlots = 0
+	}
+	// Each remaining pooled entry can fill at most one position in the sender's
+	// nonce chain. Count every other batch input as a possible predecessor too.
+	predecessors := senderSlots + uint64(len(batch.txns)) - 1
+	gap := txn.Nonce - nonce
+	if gap > p.cfg.MaxNonceGap && gap-p.cfg.MaxNonceGap > predecessors {
+		a.reason = txpoolcfg.NonceTooDistant
 	}
 	return nil
 }
 
-func (p *TxPool) precheckBlobNonceGap(txn *TxnSlot, view kvcache.CacheView, batchLen int) (txpoolcfg.DiscardReason, error) {
-	reason, found := p.discardReasonsLRU.Peek(string(txn.IDHash[:]))
-	if !found || reason != txpoolcfg.NonceTooDistant || p.hasParkedLegacyFrame(txn.SenderID) {
-		return txpoolcfg.NotSet, nil
-	}
-	nonce, _, _, err := p.senders.info(view, txn.SenderID)
-	if err != nil || txn.Nonce <= nonce {
-		return txpoolcfg.NotSet, err
-	}
-	// Pool and batch counts overestimate how far predecessors can advance the nonce.
-	predecessors := uint64(p.all.count(txn.SenderID)) + uint64(batchLen) - 1
-	gap := txn.Nonce - nonce
-	if gap > p.cfg.MaxNonceGap && gap-p.cfg.MaxNonceGap > predecessors {
-		return txpoolcfg.NonceTooDistant, nil
-	}
-	return txpoolcfg.NotSet, nil
-}
-
-// Each candidate's static preparation runs at most once, outside the pool lock.
-func (p *TxPool) prepareCandidates(txns []txnAdmission, cells blobCells) {
+// SetCode signer recovery and type-3 sidecar verification run outside the pool
+// lock at most once per input. With a stable state view, each preparation retry
+// finishes or skips that work for at least one more input.
+func (p *TxPool) prepareCandidates(ctx context.Context, batch *admissionBatch) error {
 	var offenders kzgOffenders
-	for i := range txns {
-		a := &txns[i]
-		if a.needsPreparation && a.reason == txpoolcfg.NotSet {
+	var needsNewPlan bool
+	for i := range batch.txns {
+		a := &batch.txns[i]
+		if a.plannedEviction && offenders.skip(a.source) {
+			// Skipping this input cancels its penalty. Later inputs may need the
+			// slots it would have freed, so recheck them before preparing them.
+			needsNewPlan = true
+		}
+		if !a.needsPreparation {
+			// Restore fixed rejections even after a skipped penalty stops preparation.
+			// Admission recomputes state-dependent reasons against a fresh view.
+			a.reason = a.fixedReason
+		} else if !needsNewPlan && a.reason == txpoolcfg.NotSet {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			a.needsPreparation = false
 			switch {
+			case !a.local && offenders.skip(a.source):
+				a.reason = txpoolcfg.SkippedAfterKZGFailure
 			case a.txn.TxType() == SetCodeTxnType:
 				p.recoverAuthorizations(a.txn)
-			case !a.local && offenders.skip(a.source):
-				a.sidecarReason = txpoolcfg.SkippedAfterKZGFailure
 			default:
-				a.sidecarReason = p.validateBlobSidecar(a.txn, cells)
+				if reason := p.validateBlobSidecar(a.txn, batch.cellsByHash); reason != txpoolcfg.Success {
+					a.reason = reason
+				}
 			}
-			if a.sidecarRejected() {
-				a.reason = a.sidecarReason
-			}
+			a.fixedReason = a.reason
 		}
-		if a.sidecarReason == txpoolcfg.UnmatchedBlobTxExt && !a.local && !a.conditionalSidecar {
+		if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
 			offenders.add(a.source)
 		}
 	}
+	return ctx.Err()
 }
 
 // After a remote proof failure, skip later inputs from the same peer that still need validation.
@@ -1928,117 +2029,94 @@ func (o *kzgOffenders) add(source remoteSource) {
 	}
 }
 
-type earlierInputs struct {
-	senders  map[uint64]bool // true if an earlier input could charge this sender a penalty
-	mayEvict bool
-}
-
-func (e *earlierInputs) record(p *TxPool, a *txnAdmission) {
-	sender := a.txn.SenderID
-	mayPenalize, seenSender := e.senders[sender]
-	policyUndecided := a.reason == txpoolcfg.NotSet || a.reason == txpoolcfg.Spammer || a.conditionalSidecar
-	if !mayPenalize && !a.local && a.txn.TxType() != FrameTxnType && policyUndecided {
-		// A penalty exposes earlier insertions to the next policy check. They
-		// can raise this sender's count or displace a previously pooled hash.
-		mayPenalize = p.exceedsAccountSlots(a.txn) || (e.mayEvict && seenSender)
-	}
-	e.senders[sender] = mayPenalize
-	e.mayEvict = e.mayEvict || mayPenalize
-}
-
-// Only a sender penalty can reduce its transaction count. Replacements before
-// a penalty can also free blob slots or change which nonces a delegated sender holds.
-func (e *earlierInputs) mayFreeSlot(a *txnAdmission) bool {
-	if !e.mayEvict {
-		return false
-	}
-	mayPenalize, seenSender := e.senders[a.txn.SenderID]
-	switch a.reason {
-	case txpoolcfg.Spammer:
-		return mayPenalize
-	case txpoolcfg.BlobSlotsOverflow, txpoolcfg.DelegatedTxnLimit, txpoolcfg.DelegatedNonceGap:
-		return seenSender
-	case txpoolcfg.BlobPoolOverflow:
-		return true
-	}
-	return false
-}
-
-// An earlier sender penalty can free a slot for a deferred candidate.
-// Recover its signers or verify its sidecar outside the lock before
-// admitting any input, so a retry cannot expose or promote part of the batch.
-func (p *TxPool) planPreparation(batch *admissionBatch, view kvcache.CacheView) error {
-	txns := batch.txns
-	first := 0
-	for first < len(txns) && !txns[first].pendingPreparation() {
-		first++
-	}
-	if first == len(txns) {
-		return nil
-	}
+func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) error {
+	view := admissionView{state: state}
 	var offenders kzgOffenders
-	var earlier earlierInputs
-	if len(txns) > 1 {
-		earlier.senders = make(map[uint64]bool)
-	}
-	needPreparation := false
-	for i := range txns {
-		a := &txns[i]
-		skipPeer := !a.local && offenders.skip(a.source)
-		if a.pendingPreparation() {
-			if err := p.precheckCandidate(a, batch, view); err != nil {
+	for i := range batch.txns {
+		a := &batch.txns[i]
+		a.plannedEviction = false
+		if a.needsPreparation {
+			if err := p.precheckCandidate(a, batch, &view); err != nil {
 				return err
 			}
-			if !skipPeer {
-				if a.reason == txpoolcfg.NotSet || earlier.mayFreeSlot(a) {
-					a.conditionalSidecar = a.txn.HasBlobs() && a.reason != txpoolcfg.NotSet
-					a.reason, a.needsPreparation = txpoolcfg.NotSet, true
-					needPreparation = true
+		}
+		if batch.hasFrames && view.partial {
+			// Frame batches have no later remote penalties to plan. Collect the
+			// remaining eligible inputs and validate the batch after preparation.
+			continue
+		}
+		// A deferred input's Spammer result is provisional. If the peer's earlier
+		// proof failed, skip this input without planning a sender penalty.
+		pendingPenalty := a.needsPreparation && a.reason == txpoolcfg.Spammer
+		if (a.reason == txpoolcfg.NotSet || pendingPenalty) && !a.local && offenders.skip(a.source) {
+			a.reason = txpoolcfg.SkippedAfterKZGFailure
+			continue
+		}
+		if a.reason == txpoolcfg.NotSet {
+			if a.needsPreparation {
+				// Plan later sender penalties assuming pending remote proofs pass.
+				// Admission will recheck the plan before applying any eviction.
+				if batch.hasFrames || (!a.local && a.txn.TxType() == BlobTxnType) {
+					view.partial = true
 				}
+				continue
+			}
+			if err := p.validateCandidate(a, &view, batch.cellsByHash, false); err != nil {
+				return err
 			}
 		}
-		if !skipPeer && i+1 < len(txns) {
-			earlier.record(p, a)
-		}
-		if !a.local && !a.conditionalSidecar && a.sidecarReason == txpoolcfg.UnmatchedBlobTxExt {
+		if a.reason == txpoolcfg.Spammer {
+			a.plannedEviction = view.planSenderPenalty(p, a.txn.SenderID)
+		} else if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
 			offenders.add(a.source)
 		}
 	}
-	if needPreparation {
-		return errPreparationRequired
-	}
-	return nil
-}
-
-func (a *txnAdmission) pendingPreparation() bool {
-	return a.needsPreparation || (a.txn.TxType() == FrameTxnType && a.txn.HasBlobs() && a.sidecarReason == txpoolcfg.NotSet)
-}
-
-// Keep cheap precheck rejections for unprepared inputs. Inputs that reach full
-// validation can still be skipped after an earlier proof failure from their peer.
-func (p *TxPool) validateAdmissionPolicy(a *txnAdmission, view kvcache.CacheView) error {
-	if a.txn.TxType() != FrameTxnType && !a.needsPreparation {
-		a.reason = txpoolcfg.NotSet
-	}
-	fullCheck := !a.needsPreparation && a.reason == txpoolcfg.NotSet
-	a.skipAfterBadProof = fullCheck && !a.conditionalSidecar
-	if fullCheck && (!a.sidecarRejected() || a.conditionalSidecar) {
-		if err := p.validateCandidate(a, view, false); err != nil {
-			return err
+	if batch.needsInitialPrecheck {
+		if (view.partial || len(view.bySender) != 0) && !batch.hasFrames && p.cfg.MaxNonceGap != 0 {
+			// Even a later penalty can remove a predecessor needed by an earlier blob.
+			// Check the nonce gap again with all the evictions planned in this pass.
+			for i := range batch.txns {
+				if err := p.precheckBlobNonceGap(&batch.txns[i], batch, &view); err != nil {
+					return err
+				}
+			}
+		}
+		// A nonce update can leave nothing to prepare. A pass that skipped validation
+		// or assumed remote proofs would pass must still retry before insertion.
+		if view.partial {
+			return errPreparationRequired
+		}
+		for i := range batch.txns {
+			a := &batch.txns[i]
+			if a.needsPreparation && a.reason == txpoolcfg.NotSet {
+				return errPreparationRequired
+			}
 		}
 	}
-	a.skipAfterBadProof = a.skipAfterBadProof || a.reason == txpoolcfg.NotSet || a.reason == txpoolcfg.Spammer
 	return nil
 }
 
 // A candidate that passes validation keeps NotSet until insertion decides its result.
-func (p *TxPool) validateCandidate(a *txnAdmission, view kvcache.CacheView, unwinding bool) error {
+func (p *TxPool) validateCandidate(a *txnAdmission, view *admissionView, cells blobCells, unwinding bool) error {
 	if a.txn.TxType() == FrameTxnType {
 		if a.frame.validation == nil {
 			a.reason = txpoolcfg.InvalidFrame
 		} else if a.txn.HasBlobs() {
-			if reason := p.validateBlobTxn(a.txn, a.local); reason != txpoolcfg.Success {
+			// Frame simulation receives only the body, so admission checks the sidecar
+			// under the lock. Recheck blob limits on every pass because pool usage can change.
+			if reason := p.validateBlobTxn(a.txn, a.local, view); reason != txpoolcfg.Success {
 				a.reason = reason
+			} else if !a.canReuseSidecarCheck {
+				// Osaka changes the proof format and Amsterdam starts collecting cells.
+				// If both are active when verification starts, this input keeps its
+				// verified sidecar and cells even when a new head requires a new simulation.
+				canReuse := p.isOsaka() && p.isAmsterdam()
+				if reason := p.validateBlobSidecar(a.txn, cells); reason != txpoolcfg.Success {
+					a.reason = reason
+					a.fixedReason = reason
+					return nil
+				}
+				a.canReuseSidecarCheck = canReuse
 			}
 		}
 		return nil
@@ -2048,7 +2126,7 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view kvcache.CacheView, unwi
 		if reason != txpoolcfg.ErrGetSenderInfo {
 			return err
 		}
-		p.logger.Warn("[txpool] could not read sender info during validation", "err", err)
+		p.logger.Warn("[txpool] validateTxns: sender info", "err", err)
 	}
 	if reason != txpoolcfg.Success {
 		a.reason = reason
@@ -2056,32 +2134,68 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view kvcache.CacheView, unwi
 	return nil
 }
 
-// punishSpammer drops high-nonce transactions without breaking local nonce chains.
-func (p *TxPool) punishSpammer(spammer uint64) {
-	count := p.all.count(spammer) / 2
-	if count > 0 {
-		txnsToDelete := make([]*metaTxn, 0, count)
-		p.all.descend(spammer, func(mt *metaTxn) bool {
-			if mt.subPool&IsLocal != 0 {
-				return false
-			}
-			txnsToDelete = append(txnsToDelete, mt)
-			count--
-			return count > 0
-		})
+// A locked admission pass counts the slots earlier sender penalties would free.
+// Each retry plans the penalties again. Only the pass ready for insertion removes
+// entries, since interrupted preparation can leave the same remote inputs queued.
+type admissionView struct {
+	state        kvcache.CacheView
+	bySender     map[uint64]senderPenalty
+	evictedBlobs uint64
+	partial      bool
+}
 
-		for _, mt := range txnsToDelete {
-			p.removeFromSubPool(mt, "punishSpammer")
-			p.discardLocked(mt, txpoolcfg.Spammer) // can't call it while iterating by all
-		}
+// A penalty removes a suffix in the sender index, stopping at the first local
+// transaction to preserve its nonce chain. All entries from this sender at or
+// above lowest are part of the penalty.
+type senderPenalty struct {
+	lowest *metaTxn
+	count  int
+	blobs  uint64
+}
+
+func (s senderPenalty) contains(mt *metaTxn) bool {
+	return s.lowest != nil && !SortByNonceLess(mt, s.lowest)
+}
+
+func (p *TxPool) forEachPenaltyEntry(senderID uint64, removed senderPenalty, visit func(*metaTxn)) {
+	count := (p.all.count(senderID) - removed.count) / 2
+	if count == 0 {
+		return
 	}
+	p.all.descendBelow(senderID, removed.lowest, func(mt *metaTxn) bool {
+		if mt.subPool&IsLocal != 0 {
+			return false
+		}
+		visit(mt)
+		count--
+		return count > 0
+	})
+}
+
+func (v *admissionView) planSenderPenalty(p *TxPool, senderID uint64) bool {
+	previous := v.bySender[senderID]
+	removed := previous
+	p.forEachPenaltyEntry(senderID, previous, func(mt *metaTxn) {
+		removed.lowest = mt
+		removed.count++
+		removed.blobs += uint64(len(mt.TxnSlot.GetBlobHashes()))
+	})
+	if removed.count == previous.count {
+		return false
+	}
+	if v.bySender == nil {
+		v.bySender = make(map[uint64]senderPenalty)
+	}
+	v.bySender[senderID] = removed
+	v.evictedBlobs += removed.blobs - previous.blobs
+	return true
 }
 
 const localAdmissionTimeout = 30 * time.Second
 
 // AddLocalTxns returns one result per input in order when the error is nil.
 // Success means the entry added by that input was still pooled after promotion.
-// DuplicateHash means the hash was already pooled when admission reached that input.
+// DuplicateHash means the input passed validation and its hash was already pooled at insertion.
 func (p *TxPool) AddLocalTxns(ctx context.Context, newTxns TxnSlots) ([]txpoolcfg.DiscardReason, error) {
 	ctx, cancel := context.WithTimeout(ctx, localAdmissionTimeout)
 	defer cancel()
@@ -2125,10 +2239,6 @@ func (p *TxPool) waitForCondition(ctx context.Context, stop <-chan struct{}, rea
 	}
 }
 
-// Local batches can mix ordinary transactions and frames. Gossip admits ordinary
-// transactions first, drops frames from peers whose proofs failed in that batch,
-// and submits each remaining frame separately.
-//
 // Preparing a deferred input preserves earlier frame simulations. Admission rechecks
 // their generation before using them. Any new simulation shares the original deadline.
 // Returning errStateViewStale lets the caller wait for recovery outside that budget.
@@ -2163,13 +2273,13 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 					return err
 				}
 			}
-			if err := p.planPreparation(&batch, cacheView); err != nil {
+			if err := p.validateTxns(&batch, cacheView); err != nil {
 				return err
 			}
-			announcements, processed, err := p.addTxns(&batch, cacheView)
 			if len(sources) != 0 {
-				p.kickKZGOffenders(ctx, batch.txns[:processed])
+				p.kickKZGOffenders(ctx, batch.txns)
 			}
+			announcements, err := p.addTxns(cacheView, batch.txns, batch.cellsByHash, false)
 			if err != nil {
 				return err
 			}
@@ -2179,7 +2289,9 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 		})
 		switch {
 		case errors.Is(err, errPreparationRequired):
-			p.prepareCandidates(batch.txns, batch.preparedCells)
+			if err := p.prepareCandidates(ctx, &batch); err != nil {
+				return nil, err
+			}
 		case errors.Is(err, errFrameStateChanged):
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -2197,61 +2309,36 @@ func (p *TxPool) chainDB() (kv.TemporalRoDB, kvcache.Cache) {
 	return p._chainDB, p._stateCache
 }
 
-// Check pool policy against the same contents until a sender penalty changes
-// them. Insert earlier inputs before charging the penalty, so a duplicate
-// cannot reinstall the evicted entry. Promotion sees the whole batch.
-func (p *TxPool) addTxns(batch *admissionBatch, view kvcache.CacheView) (Announcements, int, error) {
-	var announcements Announcements
-	var offenders kzgOffenders
-	first := 0
-	for i := range batch.txns {
-		a := &batch.txns[i]
-		if err := p.validateAdmissionPolicy(a, view); err != nil {
-			// Reconcile any completed inputs before releasing the pool lock.
-			// Only those inputs have final sidecar results for peer penalties.
-			if first != 0 {
-				err = errors.Join(err, p.promoteAddedTxns(view, batch.txns[:first], &announcements))
-			}
-			return announcements, first, err
-		}
-		if a.reason == txpoolcfg.Spammer {
-			p.insertTxns(batch.txns[first:i+1], batch.preparedCells, &announcements, &offenders, false)
-			first = i + 1
-		}
-	}
-	p.insertTxns(batch.txns[first:], batch.preparedCells, &announcements, &offenders, false)
-	err := p.promoteAddedTxns(view, batch.txns, &announcements)
-	return announcements, len(batch.txns), err
-}
-
-// On reload, queue rows rejected at insertion for deletion. Entries evicted
-// later are queued by discardLocked.
-func (p *TxPool) insertTxns(txns []txnAdmission, cells blobCells, announcements *Announcements, offenders *kzgOffenders, fromDB bool) {
+// addTxns records insertion results in input order. The caller holds the pool lock,
+// so the block number and pending fees stay stable for the batch. On reload, addTxns
+// queues rows rejected at insertion for deletion. discardLocked queues rows for
+// transactions evicted later.
+func (p *TxPool) addTxns(cacheView kvcache.CacheView, txns []txnAdmission, cells blobCells, fromDB bool) (Announcements, error) {
 	blockNum := p.lastSeenBlock.Load()
+	// Refresh senders after inserting the batch so their nonce-chain and balance
+	// checks account for all accepted transactions in the batch.
+	sendersWithChangedState := map[uint64]struct{}{}
+	announcements := Announcements{}
+	var evictions []*metaTxn
 	for i := range txns {
 		a := &txns[i]
 		txn := a.txn
-		found := p.byHash[string(txn.IDHash[:])]
-		// A pooled hash cannot establish that a peer's sidecar is valid. Preserve
-		// both sidecar rejections and skips caused by an earlier remote proof failure.
-		rejectSidecar := a.sidecarRejected() && (!a.conditionalSidecar || a.reason == txpoolcfg.NotSet)
-		if !a.local && offenders.skip(a.source) && (a.skipAfterBadProof || rejectSidecar) {
-			a.reason = txpoolcfg.SkippedAfterKZGFailure
-			continue
-		}
-		if rejectSidecar {
-			a.reason = a.sidecarReason
-			if !a.local {
-				if a.reason == txpoolcfg.UnmatchedBlobTxExt {
-					offenders.add(a.source)
+		if a.reason != txpoolcfg.NotSet {
+			if a.plannedEviction {
+				// Resolve copies before or after the penalty in input order. An earlier
+				// local replacement may now protect its nonce predecessors from eviction.
+				evictions = evictions[:0]
+				p.forEachPenaltyEntry(txn.SenderID, senderPenalty{}, func(mt *metaTxn) {
+					evictions = append(evictions, mt)
+				})
+				for _, mt := range evictions {
+					p.removeFromSubPool(mt, "punishSpammer")
+					p.discardLocked(mt, txpoolcfg.Spammer)
 				}
-				continue
 			}
-		}
-		if a.local && a.reason != txpoolcfg.NotSet {
 			continue
 		}
-		if found != nil && (a.local || !txn.HasBlobs() || a.sidecarReason == txpoolcfg.Success) {
+		if found := p.byHash[string(txn.IDHash[:])]; found != nil {
 			a.reason = txpoolcfg.DuplicateHash
 			// A local resubmission can help the pooled transaction propagate again.
 			if !fromDB && a.local && (found.currentSubPool == PendingSubPool || found.currentSubPool == BaseFeeSubPool) {
@@ -2259,14 +2346,15 @@ func (p *TxPool) insertTxns(txns []txnAdmission, cells blobCells, announcements 
 			}
 			continue
 		}
-		if a.reason != txpoolcfg.NotSet {
-			if a.reason == txpoolcfg.Spammer {
-				p.punishSpammer(txn.SenderID)
-			}
-			continue
-		}
 		if dbg.AssertEnabled && txn.SenderID == 0 {
 			panic("senderID can't be zero")
+		}
+		// Checked again here: the pool now holds the earlier txns of the batch.
+		if !fromDB && txn.HasBlobs() {
+			if reason := p.blobLimitReason(txn, a.local, &admissionView{}); reason != txpoolcfg.Success {
+				a.reason = reason
+				continue
+			}
 		}
 		if a.frame.validation != nil {
 			// Inputs can share a slot. Attach this result after the duplicate check so
@@ -2274,7 +2362,7 @@ func (p *TxPool) insertTxns(txns []txnAdmission, cells blobCells, announcements 
 			txn.frameValidation = a.frame.validation
 		}
 		mt := newMetaTxn(txn, a.local, blockNum)
-		if reason := p.addLocked(mt, announcements, cells); reason != txpoolcfg.NotSet {
+		if reason := p.addLocked(mt, &announcements, cells); reason != txpoolcfg.NotSet {
 			if fromDB {
 				mt.TxnSlot = &TxnSlot{IDHash: txn.IDHash, SenderID: txn.SenderID}
 				p.deletedTxns = append(p.deletedTxns, mt)
@@ -2286,32 +2374,29 @@ func (p *TxPool) insertTxns(txns []txnAdmission, cells blobCells, announcements 
 		if txn.Traced {
 			p.logger.Info(fmt.Sprintf("TX TRACING: schedule sendersWithChangedState idHash=%x senderId=%d", txn.IDHash, mt.TxnSlot.SenderID))
 		}
+		sendersWithChangedState[mt.TxnSlot.SenderID] = struct{}{}
 	}
-}
 
-// Refresh each sender once so nonce-chain and balance checks include all its new entries.
-func (p *TxPool) promoteAddedTxns(cacheView kvcache.CacheView, txns []txnAdmission, announcements *Announcements) error {
-	senders := make(map[uint64]struct{})
-	for i := range txns {
-		if mt := txns[i].installed; mt != nil {
-			senders[mt.TxnSlot.SenderID] = struct{}{}
-		}
-	}
-	for senderID := range senders {
-		// Start a new sender's dormancy timer at the current tip so it gets the full
-		// grace period from the first submission.
+	for senderID := range sendersWithChangedState {
+		// For freshly submitted transactions, initialize the dormancy timer if this sender
+		// has no existing entry. We use blockNum (the current chain tip) as the baseline so
+		// the sender gets the full dormancy grace period from the moment of first submission.
 		if _, ok := p.senderLastActivity[senderID]; !ok {
-			p.senderLastActivity[senderID] = p.lastSeenBlock.Load()
+			p.senderLastActivity[senderID] = blockNum
 		}
 		if err := p.refreshSender(cacheView, senderID); err != nil {
-			return err
+			return announcements, err
 		}
 	}
 
-	return p.promote(cacheView, p.pendingBaseFee.Load(), p.pendingBlobFee.Load(), announcements)
+	err := p.promote(cacheView, p.pendingBaseFee.Load(), p.pendingBlobFee.Load(), &announcements)
+	return announcements, err
 }
 
-// TODO: Looks like a copy of the above
+// addTxnsOnNewBlock returns transactions from unwound blocks to the pool so they
+// can be mined again. It uses the announced height for restored entries and sender
+// activity. The pool publishes that height in lastSeenBlock only after the locked
+// part of the block update succeeds.
 func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView, stateChanges *remoteproto.StateChangeBatch,
 	newTxns TxnSlots, cells blobCells,
 ) (Announcements, error) {
@@ -2322,10 +2407,6 @@ func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView,
 			}
 		}
 	}
-	// This can be thought of a reverse operation from the one described before.
-	// When a block that was deemed "the best" of its height, is no longer deemed "the best", the
-	// transactions contained in it, are now viable for inclusion in other blocks, and therefore should
-	// be returned into the transaction pool.
 	sendersWithActivity := map[uint64]struct{}{}
 	announcements := Announcements{}
 	for i, txn := range newTxns.Txns {
@@ -2342,7 +2423,7 @@ func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView,
 	for _, changesList := range stateChanges.ChangeBatch {
 		for _, change := range changesList.Changes {
 			switch change.Action {
-			case remoteproto.Action_UPSERT, remoteproto.Action_UPSERT_CODE, remoteproto.Action_REMOVE:
+			case remoteproto.Action_UPSERT, remoteproto.Action_UPSERT_CODE, remoteproto.Action_CODE, remoteproto.Action_REMOVE:
 				if change.Incarnation > 0 {
 					continue
 				}
@@ -2564,9 +2645,8 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 	}
 }
 
-// sweepDormantQueued evicts all queued transactions from senders that have had no on-chain
-// state change for longer than cfg.QueuedDormancyDuration. It also prunes stale entries from
-// the senderLastActivity map (senders that are no longer in the queued sub-pool).
+// sweepDormantQueued evicts a sender's queued transactions once its dormancy timer expires.
+// It also removes timers for senders that have left the queued sub-pool.
 //
 // The dormancy threshold is expressed in blocks, not wall-clock time. It is computed as:
 //
@@ -2868,12 +2948,35 @@ func (p *TxPool) updateGasLimitMarker(mt *metaTxn, blockGasLimit uint64) uint64 
 	return limits.Total()
 }
 
+// When EIP-8298 is active, the pool enforces EIP-3607 for ECDSA senders. Their
+// code must be empty or a valid EIP-7702 delegation marker. For a nonempty code
+// hash, the pool reads the sender's bytecode to check for the marker.
+func (p *TxPool) senderCodeBlocksECDSATxns(view kvcache.CacheView, senderID uint64, hash accounts.CodeHash) (bool, error) {
+	if hash.IsEmpty() || !p.isBogota() {
+		return false, nil
+	}
+	addr := p.senders.senderID2Addr[senderID]
+	code, err := view.GetCode(addr[:])
+	if err != nil {
+		return false, err
+	}
+	if len(code) == 0 {
+		return false, fmt.Errorf("missing sender code %s at %x", hash, addr)
+	}
+	_, delegated := types.ParseDelegation(code)
+	return !delegated, nil
+}
+
 func (p *TxPool) refreshSender(cacheView kvcache.CacheView, senderID uint64) error {
 	nonce, balance, codeHash, err := p.senders.info(cacheView, senderID)
 	if err != nil {
 		return err
 	}
-	p.onSenderStateChange(senderID, nonce, balance, codeHash, p.blockGasLimit.Load())
+	blocksECDSATxns, err := p.senderCodeBlocksECDSATxns(cacheView, senderID, codeHash)
+	if err != nil {
+		return err
+	}
+	p.onSenderStateChange(senderID, nonce, balance, codeHash, blocksECDSATxns, p.blockGasLimit.Load())
 	return nil
 }
 
@@ -2881,7 +2984,7 @@ func (p *TxPool) refreshSender(cacheView kvcache.CacheView, senderID uint64) err
 // Transactions using account nonces depend on earlier nonces and cumulative sender costs.
 // Keyed frames bypass that chain: simulation checks their nonces, and payer
 // reservations cover their fees.
-func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, senderBalance uint256.Int, senderCodeHash accounts.CodeHash, blockGasLimit uint64) {
+func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, senderBalance uint256.Int, senderCodeHash accounts.CodeHash, blocksECDSATxns bool, blockGasLimit uint64) {
 	sender := p.senders.senderID2Addr[senderID]
 	delete(p.frameAccountsToRefresh, sender)
 	// A legacy frame awaiting restoration or revalidation cannot advance the account
@@ -2908,6 +3011,9 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 		deleteAndContinueReasonLog := ""
 		discardReason := txpoolcfg.NotSet
 		switch {
+		case blocksECDSATxns && mt.TxnSlot.TxType() != FrameTxnType:
+			deleteAndContinueReasonLog = "ECDSA transactions require empty sender code or an EIP-7702 delegation"
+			discardReason = txpoolcfg.InvalidSender
 		case !nonceChainBlocked && senderHasCode && senderTxnKept:
 			deleteAndContinueReasonLog = "delegated sender transaction limit"
 			discardReason = txpoolcfg.DelegatedTxnLimit
@@ -3602,19 +3708,20 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, coreTx kv.TemporalTx, cacheView kvcache.
 	}
 	txns := make([]txnAdmission, 0, len(immediate.Txns))
 	cells := make(blobCells)
+	view := admissionView{state: cacheView}
 	for i, txn := range immediate.Txns {
 		addr := immediate.Senders.AddressAt(i)
 		isLocalTx := immediate.IsLocal[i]
 		txn.SenderID, txn.Traced = p.senders.getOrCreateID(addr, p.logger)
 
-		reason, err := p.validateOrdinaryTxn(txn, isLocalTx, cacheView, false)
+		reason, err := p.validateOrdinaryTxn(txn, isLocalTx, &view, false)
 		if err != nil {
 			return err
 		}
 		if reason == txpoolcfg.Success && txn.TxType() == BlobTxnType {
 			reason = p.validateBlobSidecar(txn, cells)
 		}
-		if reason != txpoolcfg.NotSet && reason != txpoolcfg.Success {
+		if reason != txpoolcfg.Success {
 			// The flush-time delete needs only the hash and the sender; dropping the body frees blobs now.
 			p.deletedTxns = append(p.deletedTxns, newMetaTxn(&TxnSlot{IDHash: txn.IDHash, SenderID: txn.SenderID}, false, 0))
 			continue
@@ -3623,9 +3730,7 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, coreTx kv.TemporalTx, cacheView kvcache.
 		txns = append(txns, txnAdmission{txn: txn, local: isLocalTx})
 	}
 
-	var announcements Announcements
-	p.insertTxns(txns, cells, &announcements, &kzgOffenders{}, true)
-	if err := p.promoteAddedTxns(cacheView, txns, &announcements); err != nil {
+	if _, err := p.addTxns(cacheView, txns, cells, true); err != nil {
 		return err
 	}
 

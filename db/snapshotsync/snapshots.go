@@ -284,11 +284,27 @@ func (s *DirtySegment) isSubSetOf(j *DirtySegment) bool {
 	return (j.from <= s.from && s.to <= j.to) && (j.from != s.from || s.to != j.to)
 }
 
-func (s *DirtySegment) Open(dir string) (err error) {
+func (s *DirtySegment) Open(dir string) error {
 	if s.Decompressor != nil {
 		return nil
 	}
-	s.Decompressor, err = seg.NewDecompressor(filepath.Join(dir, s.FileName()))
+	f, err := s.openFile(dir)
+	if err != nil {
+		return err
+	}
+	return s.decompress(f)
+}
+
+func (s *DirtySegment) openFile(dir string) (*os.File, error) {
+	f, err := openSegmentFile(filepath.Join(dir, s.FileName()))
+	if err != nil {
+		return nil, fmt.Errorf("%w, fileName: %s", err, s.FileName())
+	}
+	return f, nil
+}
+
+func (s *DirtySegment) decompress(f *os.File) (err error) {
+	s.Decompressor, err = seg.NewDecompressorFromFile(f)
 	if err != nil {
 		return fmt.Errorf("%w, fileName: %s", err, s.FileName())
 	}
@@ -490,6 +506,12 @@ var ErrRangeBuildInProgress = errors.New("range build is already in progress")
 // TryAcquireRange atomically claims (enum, from, to) for building. Returns false
 // if another builder already holds it, in which case the caller must skip it.
 func (s *BaseRoSnapshots) TryAcquireRange(enum snaptype.Enum, from, to uint64) bool {
+	s.dirtyLock.RLock()
+	defer s.dirtyLock.RUnlock()
+	return s.tryAcquireRange(enum, from, to)
+}
+
+func (s *BaseRoSnapshots) tryAcquireRange(enum snaptype.Enum, from, to uint64) bool {
 	_, loaded := s.rangesInProgress.LoadOrStore(rangeKey{enum, from, to}, struct{}{})
 	return !loaded
 }
@@ -1198,20 +1220,18 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 		}
 	}
 
-	// A repeated name resolves to the same DirtySegment twice and would schedule two
-	// concurrent OpenIdxIfNeed on it, which race on its index slice.
 	seen := make(map[string]struct{}, len(fileNames))
+	indexJobs := make(map[*DirtySegment]struct{}, len(fileNames))
 	pendingUnlink := s.pendingUnlinkNames()
-
+	files := make([]snaptype.FileInfo, 0, len(fileNames))
 	for _, fName := range fileNames {
-		if _, dup := seen[fName]; dup {
+		if _, ok := seen[fName]; ok {
 			continue
 		}
 		seen[fName] = struct{}{}
 		if _, dead := pendingUnlink[fName]; dead {
 			continue
 		}
-
 		f, isState, ok := snaptype.ParseFileName(s.dir, fName)
 		if !ok || isState || f.Type == nil || snaptype.IsTorrentPartial(f.Ext) {
 			continue
@@ -1222,23 +1242,63 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 		if s.isInProgress(f.Type.Enum(), f.From, f.To) {
 			continue
 		}
+		files = append(files, f)
+		if !snaptype.IsCaplinType(f.Type.Enum()) || f.Type.Versions().Supports(f.Version) {
+			continue
+		}
+		var candidates []string
+		if f.Ext == ".seg" {
+			candidates = append(candidates, filepath.Base(fName))
+		}
+		if !f.Version.IsZero() && f.To >= f.From {
+			candidates = append(candidates, f.Type.FileName(f.Version, f.From, f.To))
+		}
+		for _, segmentName := range candidates {
+			if exists, err := dir.FileExist(filepath.Join(s.dir, segmentName)); err == nil && exists {
+				f.Type.Versions().MustSupport(f.Version, segmentName)
+			}
+		}
+	}
 
+	var openErr error
+
+	for i := range files {
+		f := &files[i]
 		segtype := s.dirty[f.Type.Enum()]
 		if segtype == nil {
 			log.Debug("[snapshot] rebuildSegments: unknown type", "t", f.Type.Enum().String())
 			continue
 		}
 
-		sn, exists := FindOpenSegment(segtype, fName)
-		if !exists {
-			sn = &DirtySegment{segType: f.Type, version: f.Version, Range: Range{f.From, f.To}, frozen: s.snCfg.IsFrozen(f)}
+		segmentVersion := f.Version
+		if f.Ext == ".idx" && segmentVersion.IsZero() {
+			segmentVersion = f.Type.Versions().Current
+		}
+		sn := &DirtySegment{segType: f.Type, version: segmentVersion, Range: Range{f.From, f.To}, frozen: s.snCfg.IsFrozen(*f)}
+		existing, exists := segtype.Get(sn)
+		if exists {
+			sn = existing
 		}
 
 		if open {
-			if err := sn.Open(s.dir); err != nil {
+			var err error
+			if sn.Decompressor == nil {
+				file, openErr := sn.openFile(s.dir)
+				err = openErr
+				if err == nil && snaptype.IsCaplinType(f.Type.Enum()) && !sn.Version().IsZero() && !f.Type.Versions().Supports(sn.Version()) {
+					file.Close()
+					_ = wg.Wait()
+					f.Type.Versions().MustSupport(sn.Version(), sn.FileName())
+				}
+				if err == nil {
+					err = sn.decompress(file)
+				}
+			}
+			if err != nil {
 				stop, failErr := ClassifyOpenErr(err, optimistic)
 				if failErr != nil {
-					return failErr
+					openErr = failErr
+					break
 				}
 				if stop {
 					break
@@ -1254,21 +1314,21 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 		}
 
 		if open {
+			if _, scheduled := indexJobs[sn]; scheduled {
+				continue
+			}
+			indexJobs[sn] = struct{}{}
 			wg.Go(func() error {
-				if err := sn.OpenIdxIfNeed(s.dir, optimistic, dirEntries); err != nil {
-					return err
-				}
-				return nil
+				return sn.OpenIdxIfNeed(s.dir, optimistic, dirEntries)
 			})
 		}
 
 	}
 
-	if err := wg.Wait(); err != nil {
-		return err
+	if err := wg.Wait(); openErr == nil {
+		openErr = err
 	}
-
-	return nil
+	return openErr
 }
 
 func (s *BaseRoSnapshots) Ranges(align bool) []Range {
@@ -1316,9 +1376,13 @@ func (s *BaseRoSnapshots) OpenFolder() error {
 	return nil
 }
 
-// OpenList opens exactly the named files, retiring whatever else the collection
-// still holds. Same shape as OpenFolder, but the caller supplies the list instead
-// of a directory scan. optimistic=true keeps going past a broken file.
+// OpenList retires segments whose filenames are absent from fileNames, then opens
+// segments selected by the list. A recognized index name selects the segment of
+// the same type, range and version. A v0.0 index selects the current version.
+// Strict mode stops at the first missing segment without an error and fails on
+// any other open error; optimistic mode skips each segment it cannot open. Both
+// modes skip ranges held by builders and panic if the version check finds an
+// unsupported Caplin segment on disk.
 func (s *BaseRoSnapshots) OpenList(fileNames []string, optimistic bool) error {
 	var retired retiredSegments
 	err := func() error {
@@ -1846,9 +1910,10 @@ func (s *BaseRoSnapshots) RetireFilesBelow(typ snaptype.Type, blockTo uint64, on
 	return true, nil
 }
 
-// RetireFilesAbove retires VISIBLE segments whose range ends beyond blockNum — the extra
-// files downloaded past a SnapshotDownloadToBlock target — handing their files (.seg + indexes)
-// to onDelete for the seeder. Reads visible only; unlink is deferred to the reader watermark.
+// RetireFilesAbove keeps all files when blockNum is zero. Otherwise it retires
+// visible segments and merged segments hidden for alignment if their exclusive
+// end exceeds blockNum. If supplied, onDelete receives their segment and index
+// paths before retirement. Pinned readers delay file removal.
 func (s *BaseRoSnapshots) RetireFilesAbove(blockNum uint64, onDelete func(l []string) error) error {
 	if s == nil {
 		return nil
@@ -1905,7 +1970,7 @@ func (s *BaseRoSnapshots) claimIndexJobs() []indexJob {
 			// Skip if a merge/dump/another recovery is already building this
 			// (type, range); otherwise claim it so we don't double-build.
 			from, to := segment.From(), segment.To()
-			if !s.TryAcquireRange(t, from, to) {
+			if !s.tryAcquireRange(t, from, to) {
 				return true
 			}
 			info, _, ok := snaptype.ParseFileName(s.dir, segment.FileName())

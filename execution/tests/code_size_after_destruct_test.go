@@ -66,7 +66,7 @@ func TestCodeSizeAfterDestructOfExistingContract(t *testing.T) {
 				{to: destroyer},
 				{to: reader},
 			})
-			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.IntraBlockState) {
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
 				size, err := st.GetState(accounts.InternAddress(reader), accounts.InternKey(common.BytesToHash([]byte{1})))
 				require.NoError(t, err)
 				require.True(t, size.IsZero(), "EXTCODESIZE of the destroyed contract: %d", size.Uint64())

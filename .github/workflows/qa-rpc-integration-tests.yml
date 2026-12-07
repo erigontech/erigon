@@ -87,23 +87,47 @@ jobs:
           fi
           if [[ "$BRANCH" == release/* ]]; then
             VERSION="${BRANCH#release/}"
-            echo "ERIGON_REFERENCE_DATA_DIR=/opt/erigon-versions/reference-version-${VERSION}/datadir" >> $GITHUB_ENV
+            REF_DIR="/opt/erigon-versions/reference-version-${VERSION}/datadir"
+            if [ ! -d "$REF_DIR" ]; then
+              echo "Warning: $REF_DIR not found; using default reference data dir."
+              REF_DIR="/opt/erigon-versions/reference-version/datadir"
+            fi
+            echo "ERIGON_REFERENCE_DATA_DIR=$REF_DIR" >> $GITHUB_ENV
           else
             echo "ERIGON_REFERENCE_DATA_DIR=/opt/erigon-versions/reference-version/datadir" >> $GITHUB_ENV
           fi
+          fallback=""
+          if [[ "$BRANCH" != release/* || "$BRANCH" == release/3.9 ]]; then
+            fallback="/opt/erigon-versions/reference-version-3.8/datadir"
+          fi
+          echo "QA_RPC_FALLBACK=$fallback" >> "$GITHUB_ENV"
 
       - name: Clean Erigon Build Directory
         run: |
           make clean
 
       - name: Build Erigon RPCDaemon and integration
-        run: |
-          make rpcdaemon integration
+        run: .github/workflows/scripts/build_rpc_binaries.sh
         working-directory: ${{ github.workspace }}
 
       - name: Pause the Erigon instance dedicated to db maintenance
         run: |
           python3 $ERIGON_QA_PATH/test_system/db-producer/pause_production.py || true
+
+      - name: Select a compatible mainnet reference
+        run: |
+          GOEXPERIMENT=jsonv2 go run ./tools/qa-rpc-reference \
+            "$ERIGON_REFERENCE_DATA_DIR" "$QA_RPC_FALLBACK" >> "$GITHUB_ENV"
+
+      - name: Stage the compatible mainnet reference
+        run: |
+          make db-tools
+          # A cancelled run can stop before its cleanup step; the runner runs one job at a time.
+          rm -rf -- "$ERIGON_TESTBED_AREA"/rpc-reference-test.*
+          test_dir="$(mktemp -d "$ERIGON_TESTBED_AREA/rpc-reference-test.XXXXXX")"
+          echo "QA_STAGED_DATADIR=$test_dir" >> "$GITHUB_ENV"
+          GOEXPERIMENT=jsonv2 go run ./tools/qa-rpc-reference \
+            -stage "$test_dir" -mdbx-copy ./build/bin/mdbx_copy "$ERIGON_REFERENCE_DATA_DIR"
 
       - name: Restore rpc-tests cache
         uses: actions/cache@v6
@@ -122,11 +146,11 @@ jobs:
 
           set +e # Disable exit on error for test run
           "$RUNNER_WS/erigon/.github/workflows/scripts/run_rpc_tests_local.sh" \
-            --datadir "$ERIGON_REFERENCE_DATA_DIR" \
+            --datadir "$QA_STAGED_DATADIR" \
             --chain "$CHAIN" \
             --workspace "$RUNNER_WS" \
             --result-dir "$TEST_RESULT_DIR" \
-            --backup-dir "$ERIGON_TESTBED_AREA/chaindata-prev" \
+            --skip-backup \
             --commitment-history
           test_exit_status=$? # Capture test runner script exit status
           set -e # Re-enable exit on error after test run
@@ -207,6 +231,15 @@ jobs:
       - name: Action for Success
         if: steps.test_step.outputs.TEST_RESULT == 'success'
         run: echo "::notice::Tests completed successfully"
+
+      - name: Clean up disposable reference copy
+        if: always()
+        run: |
+          case "$QA_STAGED_DATADIR" in
+            "$ERIGON_TESTBED_AREA/rpc-reference-test."*)
+              rm -rf -- "$QA_STAGED_DATADIR"
+              ;;
+          esac
 
       - name: Clean up job-scoped build temp dir
         if: always()

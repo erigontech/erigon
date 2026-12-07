@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/aggregation"
@@ -47,6 +48,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/event"
 	erigonlog "github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/ssz"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
@@ -105,7 +107,7 @@ func (t *attestationTestSuite) SetupTest() {
 	go batchSignatureVerifier.Start()
 	ctx, cn := context.WithCancel(context.Background())
 	cn()
-	t.attService = NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, t.ethClock, t.syncedData, t.beaconConfig, netConfig, emitters, batchSignatureVerifier)
+	t.attService = NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, t.ethClock, t.syncedData, t.beaconConfig, netConfig, emitters, batchSignatureVerifier, false)
 }
 
 func (t *attestationTestSuite) TearDownTest() {
@@ -437,7 +439,7 @@ func (t *attestationTestSuite) setupTargetShufflingAttestation(version clparams.
 	ctx, cancel := context.WithCancel(context.Background())
 	t.T().Cleanup(cancel)
 	verifier := NewBatchSignatureVerifier(ctx, nil)
-	t.attService = NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, t.ethClock, t.syncedData, &cfg, &clparams.NetworkConfig{}, t.emitters, verifier)
+	t.attService = NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, t.ethClock, t.syncedData, &cfg, &clparams.NetworkConfig{}, t.emitters, verifier, false)
 	return headState, slot, epoch
 }
 
@@ -458,9 +460,9 @@ func (t *attestationTestSuite) addTargetShufflingAncestors(data *solid.Attestati
 	t.mockForkChoice.FinalizedCheckpointVal = finalized
 }
 
-func validatorOutsideCommittee(t *testing.T, validatorCount int, committee []uint64) uint64 {
+func validatorOutsideCommittee(t *testing.T, validatorCount int, committee []uint32) uint64 {
 	for index := range validatorCount {
-		if !slices.Contains(committee, uint64(index)) {
+		if !slices.Contains(committee, uint32(index)) {
 			return uint64(index)
 		}
 	}
@@ -469,34 +471,54 @@ func validatorOutsideCommittee(t *testing.T, validatorCount int, committee []uin
 }
 
 func (t *attestationTestSuite) TestElectraAttestationUsesTargetShuffling() {
-	headState, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
-	var callOrder []string
-	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
-		callOrder = append(callOrder, "bls")
-		return true, nil
-	})
-	data := t.targetShufflingAttestationData(slot, epoch)
-	headCommittee, err := headState.GetBeaconCommitee(slot, 0)
-	t.Require().NoError(err)
-	attester := validatorOutsideCommittee(t.T(), headState.ValidatorLength(), headCommittee)
-	singleAttestation := &solid.SingleAttestation{CommitteeIndex: 0, AttesterIndex: attester, Data: data}
-	t.mockForkChoice.TargetBeaconCommitteeFn = func(target solid.Checkpoint, gotSlot, committeeIndex uint64, _ func() bool) ([]uint64, uint64, error) {
-		t.Require().Equal([]string{"bls"}, callOrder)
-		callOrder = append(callOrder, "target")
-		t.Require().Equal(data.Target, target)
-		t.Require().Equal(slot, gotSlot)
-		t.Require().Equal(singleAttestation.CommitteeIndex, committeeIndex)
-		return []uint64{attester}, headState.CommitteeCount(epoch), nil
-	}
-	t.addTargetShufflingAncestors(data)
-	t.aggregationPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+	for _, tc := range []struct {
+		name        string
+		fcr         bool
+		blockOffset uint64
+	}{
+		{"observer", false, 0}, {"fast confirmation", true, 0}, {"block after vote", true, 1},
+	} {
+		t.Run(tc.name, func() {
+			headState, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+			capture := &captureAttestingIndicesForkChoice{ForkChoiceStorageMock: t.mockForkChoice}
+			service := t.attService.(*attestationService)
+			service.enableFastConfirmation = tc.fcr
+			service.forkchoiceStore = capture
+			var callOrder []string
+			blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
+				callOrder = append(callOrder, "bls")
+				return true, nil
+			})
+			data := t.targetShufflingAttestationData(slot, epoch)
+			headCommittee, err := headState.GetBeaconCommitee(slot, 0)
+			t.Require().NoError(err)
+			attester := validatorOutsideCommittee(t.T(), headState.ValidatorLength(), headCommittee)
+			singleAttestation := &solid.SingleAttestation{CommitteeIndex: 0, AttesterIndex: attester, Data: data}
+			t.mockForkChoice.TargetBeaconCommitteeFn = func(target solid.Checkpoint, gotSlot, committeeIndex uint64, _ func() bool) ([]uint32, uint64, error) {
+				t.Require().Equal([]string{"bls"}, callOrder)
+				callOrder = append(callOrder, "target")
+				t.Require().Equal(data.Target, target)
+				t.Require().Equal(slot, gotSlot)
+				t.Require().Equal(singleAttestation.CommitteeIndex, committeeIndex)
+				return []uint32{uint32(attester)}, headState.CommitteeCount(epoch), nil
+			}
+			t.addTargetShufflingAncestors(data)
+			t.mockForkChoice.Headers[data.BeaconBlockRoot].Slot += tc.blockOffset
+			t.aggregationPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 
-	err = t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
-		SingleAttestation: singleAttestation,
-		ImmediateProcess:  true,
-	})
-	t.Require().NoError(err)
-	t.Require().Equal([]string{"bls", "target", "bls"}, callOrder)
+			err = t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+				SingleAttestation: singleAttestation,
+				ImmediateProcess:  true,
+			})
+			t.Require().NoError(err)
+			t.Require().Equal([]string{"bls", "target", "bls"}, callOrder)
+			if tc.fcr && tc.blockOffset == 0 {
+				t.Require().Equal([]uint64{attester}, capture.attestingIndices)
+			} else {
+				t.Require().Empty(capture.attestingIndices)
+			}
+		})
+	}
 }
 
 func (t *attestationTestSuite) TestElectraAttestationRejectsInvalidSignatureBeforeTargetShuffling() {
@@ -506,9 +528,9 @@ func (t *attestationTestSuite) TestElectraAttestationRejectsInvalidSignatureBefo
 	t.Require().NoError(err)
 	attester := validatorOutsideCommittee(t.T(), headState.ValidatorLength(), headCommittee)
 	targetCalls := 0
-	t.mockForkChoice.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint64, uint64, error) {
+	t.mockForkChoice.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
 		targetCalls++
-		return []uint64{attester}, headState.CommitteeCount(epoch), nil
+		return []uint32{uint32(attester)}, headState.CommitteeCount(epoch), nil
 	}
 	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) { return false, nil })
 	t.addTargetShufflingAncestors(data)
@@ -529,9 +551,9 @@ func (t *attestationTestSuite) TestElectraAttestationAlreadySeenBeforeTargetShuf
 	t.Require().NoError(err)
 	attester := validatorOutsideCommittee(t.T(), headState.ValidatorLength(), headCommittee)
 	targetCalls := 0
-	t.mockForkChoice.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint64, uint64, error) {
+	t.mockForkChoice.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
 		targetCalls++
-		return []uint64{attester}, headState.CommitteeCount(epoch), nil
+		return []uint32{uint32(attester)}, headState.CommitteeCount(epoch), nil
 	}
 	t.addTargetShufflingAncestors(data)
 	t.attService.(*attestationService).validatorVotes.claim(attester, epoch)
@@ -551,10 +573,10 @@ func (t *attestationTestSuite) TestElectraAttestationRejectsNonMemberOfTargetCom
 	headCommittee, err := headState.GetBeaconCommitee(slot, 0)
 	t.Require().NoError(err)
 	t.Require().NotEmpty(headCommittee)
-	attester := headCommittee[0]
-	targetCommittee := []uint64{validatorOutsideCommittee(t.T(), headState.ValidatorLength(), headCommittee)}
+	attester := uint64(headCommittee[0])
+	targetCommittee := []uint32{uint32(validatorOutsideCommittee(t.T(), headState.ValidatorLength(), headCommittee))}
 	singleAttestation := &solid.SingleAttestation{CommitteeIndex: 0, AttesterIndex: attester, Data: data}
-	t.mockForkChoice.TargetBeaconCommitteeFn = func(target solid.Checkpoint, gotSlot, committeeIndex uint64, _ func() bool) ([]uint64, uint64, error) {
+	t.mockForkChoice.TargetBeaconCommitteeFn = func(target solid.Checkpoint, gotSlot, committeeIndex uint64, _ func() bool) ([]uint32, uint64, error) {
 		t.Require().Equal(data.Target, target)
 		t.Require().Equal(slot, gotSlot)
 		t.Require().Equal(singleAttestation.CommitteeIndex, committeeIndex)
@@ -570,9 +592,26 @@ func (t *attestationTestSuite) TestElectraAttestationRejectsNonMemberOfTargetCom
 	t.Require().NotErrorIs(err, ErrIgnore)
 }
 
-func cachingTargetBeaconCommittee(committee []uint64, committeesPerSlot uint64, builds *int) func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint64, uint64, error) {
+func (t *attestationTestSuite) TestElectraAttestationRejectsAttesterIndexAliasingCommitteeMember() {
+	headState, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	data := t.targetShufflingAttestationData(slot, epoch)
+	headCommittee, err := headState.GetBeaconCommitee(slot, 0)
+	t.Require().NoError(err)
+	t.Require().NotEmpty(headCommittee)
+	t.mockForkChoice.HeadLacksTargetShuffling = false
+	t.addTargetShufflingAncestors(data)
+
+	err = t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		SingleAttestation: &solid.SingleAttestation{CommitteeIndex: 0, AttesterIndex: 1<<32 + uint64(headCommittee[0]), Data: data},
+		ImmediateProcess:  true,
+	})
+	t.Require().ErrorContains(err, "attester is not a member of the committee")
+	t.Require().NotErrorIs(err, ErrIgnore)
+}
+
+func cachingTargetBeaconCommittee(committee []uint32, committeesPerSlot uint64, builds *int) func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
 	cached := make(map[solid.Checkpoint]bool)
-	return func(target solid.Checkpoint, _, _ uint64, claimBuild func() bool) ([]uint64, uint64, error) {
+	return func(target solid.Checkpoint, _, _ uint64, claimBuild func() bool) ([]uint32, uint64, error) {
 		if !cached[target] {
 			if claimBuild != nil && !claimBuild() {
 				return nil, 0, errors.New("target state build already claimed")
@@ -591,8 +630,8 @@ func (t *attestationTestSuite) TestElectraAttestationBuildsUncachedTargetOncePer
 	headCommittee, err := headState.GetBeaconCommitee(slot, 0)
 	t.Require().NoError(err)
 	t.Require().NotEmpty(headCommittee)
-	attester := headCommittee[0]
-	targetCommittee := []uint64{validatorOutsideCommittee(t.T(), headState.ValidatorLength(), headCommittee)}
+	attester := uint64(headCommittee[0])
+	targetCommittee := []uint32{uint32(validatorOutsideCommittee(t.T(), headState.ValidatorLength(), headCommittee))}
 	builds := 0
 	t.mockForkChoice.TargetBeaconCommitteeFn = cachingTargetBeaconCommittee(targetCommittee, headState.CommitteeCount(epoch), &builds)
 	first := t.targetShufflingAttestationData(slot, epoch)
@@ -631,11 +670,11 @@ func (t *attestationTestSuite) TestElectraAttestationBuildsVotedBlockTargetBefor
 	attester := validatorOutsideCommittee(t.T(), headState.ValidatorLength(), headCommittee)
 	derivedRoot := common.Hash{0x82}
 	var gotTarget solid.Checkpoint
-	t.mockForkChoice.TargetBeaconCommitteeFn = func(target solid.Checkpoint, gotSlot, committeeIndex uint64, _ func() bool) ([]uint64, uint64, error) {
+	t.mockForkChoice.TargetBeaconCommitteeFn = func(target solid.Checkpoint, gotSlot, committeeIndex uint64, _ func() bool) ([]uint32, uint64, error) {
 		gotTarget = target
 		t.Require().Equal(slot, gotSlot)
 		t.Require().Zero(committeeIndex)
-		return []uint64{attester}, headState.CommitteeCount(epoch), nil
+		return []uint32{uint32(attester)}, headState.CommitteeCount(epoch), nil
 	}
 	t.addTargetShufflingAncestors(data)
 	t.mockForkChoice.AncestorFn = func(root common.Hash, gotSlot uint64) forkchoice.ForkChoiceNode {
@@ -661,7 +700,7 @@ func (t *attestationTestSuite) TestElectraAttestationRejectsNonMemberBeforeFinal
 	t.Require().NoError(err)
 	attester := validatorOutsideCommittee(t.T(), headState.ValidatorLength(), committee)
 	singleAttestation := &solid.SingleAttestation{CommitteeIndex: 0, AttesterIndex: attester, Data: data}
-	t.mockForkChoice.TargetBeaconCommitteeFn = func(target solid.Checkpoint, gotSlot, committeeIndex uint64, _ func() bool) ([]uint64, uint64, error) {
+	t.mockForkChoice.TargetBeaconCommitteeFn = func(target solid.Checkpoint, gotSlot, committeeIndex uint64, _ func() bool) ([]uint32, uint64, error) {
 		t.Require().Equal(data.Target, target)
 		t.Require().Equal(slot, gotSlot)
 		t.Require().Equal(singleAttestation.CommitteeIndex, committeeIndex)
@@ -723,7 +762,7 @@ func (t *attestationTestSuite) TestAttestationIgnoresUnknownVotedBlockTargetAnce
 	attester := validatorOutsideCommittee(t.T(), headState.ValidatorLength(), headCommittee)
 	singleAttestation := &solid.SingleAttestation{CommitteeIndex: 0, AttesterIndex: attester, Data: data}
 	targetCalls := 0
-	t.mockForkChoice.TargetBeaconCommitteeFn = func(target solid.Checkpoint, gotSlot, committeeIndex uint64, _ func() bool) ([]uint64, uint64, error) {
+	t.mockForkChoice.TargetBeaconCommitteeFn = func(target solid.Checkpoint, gotSlot, committeeIndex uint64, _ func() bool) ([]uint32, uint64, error) {
 		targetCalls++
 		t.Require().Equal(data.Target, target)
 		t.Require().Equal(slot, gotSlot)
@@ -754,7 +793,7 @@ func (t *attestationTestSuite) TestAttestationIgnoresUnavailableTargetCheckpoint
 	attester := validatorOutsideCommittee(t.T(), headState.ValidatorLength(), headCommittee)
 	singleAttestation := &solid.SingleAttestation{CommitteeIndex: 0, AttesterIndex: attester, Data: data}
 	targetCalls := 0
-	t.mockForkChoice.TargetBeaconCommitteeFn = func(target solid.Checkpoint, gotSlot, committeeIndex uint64, _ func() bool) ([]uint64, uint64, error) {
+	t.mockForkChoice.TargetBeaconCommitteeFn = func(target solid.Checkpoint, gotSlot, committeeIndex uint64, _ func() bool) ([]uint32, uint64, error) {
 		targetCalls++
 		t.Require().Equal(data.Target, target)
 		t.Require().Equal(slot, gotSlot)
@@ -782,7 +821,7 @@ func (t *attestationTestSuite) TestAttestationKeepsHeadShufflingFastPath() {
 	headCommittee, err := headState.GetBeaconCommitee(slot, 0)
 	t.Require().NoError(err)
 	t.mockForkChoice.HeadLacksTargetShuffling = false
-	t.mockForkChoice.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint64, uint64, error) {
+	t.mockForkChoice.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
 		t.T().Fatal("target committee lookup used on the head fast path")
 		return nil, 0, nil
 	}
@@ -790,7 +829,7 @@ func (t *attestationTestSuite) TestAttestationKeepsHeadShufflingFastPath() {
 	t.aggregationPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 
 	err = t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
-		SingleAttestation: &solid.SingleAttestation{CommitteeIndex: 0, AttesterIndex: headCommittee[0], Data: data},
+		SingleAttestation: &solid.SingleAttestation{CommitteeIndex: 0, AttesterIndex: uint64(headCommittee[0]), Data: data},
 		ImmediateProcess:  true,
 	})
 	t.Require().NoError(err)
@@ -809,7 +848,7 @@ func (t *attestationTestSuite) TestElectraAttestationAlreadySeenBeforeTargetAnce
 	t.mockForkChoice.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot}
 	t.mockForkChoice.Ancestors[finalized.Epoch*t.beaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: finalized.Root}
 	t.mockForkChoice.FinalizedCheckpointVal = finalized
-	attester := committee[0]
+	attester := uint64(committee[0])
 	t.attService.(*attestationService).validatorVotes.claim(attester, epoch)
 
 	err = t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
@@ -826,11 +865,11 @@ func (t *attestationTestSuite) TestPreElectraAttestationUsesTargetCommitteeMembe
 	headCommittee, err := headState.GetBeaconCommitee(slot, 0)
 	t.Require().NoError(err)
 	attester := validatorOutsideCommittee(t.T(), headState.ValidatorLength(), headCommittee)
-	t.mockForkChoice.TargetBeaconCommitteeFn = func(target solid.Checkpoint, gotSlot, committeeIndex uint64, _ func() bool) ([]uint64, uint64, error) {
+	t.mockForkChoice.TargetBeaconCommitteeFn = func(target solid.Checkpoint, gotSlot, committeeIndex uint64, _ func() bool) ([]uint32, uint64, error) {
 		t.Require().Equal(data.Target, target)
 		t.Require().Equal(slot, gotSlot)
 		t.Require().Equal(data.CommitteeIndex, committeeIndex)
-		return []uint64{attester}, headState.CommitteeCount(epoch), nil
+		return []uint32{uint32(attester)}, headState.CommitteeCount(epoch), nil
 	}
 	t.addTargetShufflingAncestors(data)
 	wantPubkey, err := headState.ValidatorPublicKey(int(attester))
@@ -1224,7 +1263,7 @@ func (t *attestationTestSuite) TestAttestationGossipPreForkAttestationOnPostFork
 	finalizedCheckpoint := solid.Checkpoint{Epoch: 1, Root: common.Hash{4, 5, 6}}
 	singleAttestation := &solid.SingleAttestation{
 		CommitteeIndex: 0,
-		AttesterIndex:  committee[0],
+		AttesterIndex:  uint64(committee[0]),
 		Data: &solid.AttestationData{
 			Slot:            slot,
 			BeaconBlockRoot: blockRoot,
@@ -1251,6 +1290,7 @@ func (t *attestationTestSuite) TestAttestationGossipPreForkAttestationOnPostFork
 		&clparams.NetworkConfig{},
 		beaconevents.NewEventEmitter(),
 		batchSignatureVerifier,
+		false,
 	)
 
 	computeCommitteeCountPerSlot = func(_ abstract.BeaconStateReader, _, _ uint64) uint64 {
@@ -1372,7 +1412,7 @@ func (t *attestationTestSuite) TestElectraAttestationChecksEpochRangeBeforeStruc
 	ctx, cancel := context.WithCancel(context.Background())
 	t.T().Cleanup(cancel)
 	verifier := NewBatchSignatureVerifier(ctx, nil)
-	t.attService = NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, t.ethClock, t.syncedData, &cfg, &clparams.NetworkConfig{}, t.emitters, verifier)
+	t.attService = NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, t.ethClock, t.syncedData, &cfg, &clparams.NetworkConfig{}, t.emitters, verifier, false)
 
 	slot := mockSlot + 2*mockSlotsPerEpoch
 	epoch := slot / mockSlotsPerEpoch
@@ -1528,7 +1568,7 @@ func (t *attestationTestSuite) TestGloasAttestationIndexValidation() {
 		go batchSignatureVerifier.Start()
 		ctx, cn := context.WithCancel(context.Background())
 		cn()
-		t.attService = NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, t.ethClock, t.syncedData, gloasConfig, netConfig, emitters, batchSignatureVerifier)
+		t.attService = NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, t.ethClock, t.syncedData, gloasConfig, netConfig, emitters, batchSignatureVerifier, false)
 
 		tt.mock()
 		err := t.attService.ProcessMessage(tt.args.ctx, tt.args.subnet, &AttestationForGossip{
@@ -1559,24 +1599,17 @@ func TestAttestation(t *testing.T) {
 	suite.Run(t, &attestationTestSuite{})
 }
 
-func TestAttestationForLateBlockIsProcessedOnceBlockArrives(t *testing.T) {
+func newLateBlockAttestationService(t *testing.T, aggregationPool aggregation.AggregationPool, sentinel sentinelproto.SentinelClient) (AttestationService, *lateBlockForkChoice) {
+	t.Helper()
 	saveSignatureGlobals(t)
 	saveCommitteeGlobals(t)
 	computeCommitteeCountPerSlot = func(_ abstract.BeaconStateReader, _, _ uint64) uint64 { return 8 }
 	computeSubnetForAttestation = func(_, _, _, _, _ uint64) uint64 { return 1 }
 	computeSigningRoot = func(ssz.HashableSSZ, []byte) ([32]byte, error) { return [32]byte{}, nil }
-	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
 
-	ctrl := gomock.NewController(t)
-	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 	clock.EXPECT().GetEpochAtSlot(mockSlot).Return(mockEpoch).AnyTimes()
 	clock.EXPECT().GetCurrentSlot().Return(mockSlot).AnyTimes()
-	processed := make(chan struct{})
-	aggregationPool := mockAggregation.NewMockAggregationPool(ctrl)
-	aggregationPool.EXPECT().AddVerifiedAttestation(att, gomock.Any()).DoAndReturn(func(*solid.Attestation, *bls.Signature) error {
-		close(processed)
-		return nil
-	}).Times(1)
 
 	_, st, _ := tests.GetBellatrixRandom()
 	syncedData := synced_data.NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
@@ -1595,14 +1628,24 @@ func TestAttestationForLateBlockIsProcessedOnceBlockArrives(t *testing.T) {
 		root: attData.BeaconBlockRoot,
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	verifier := NewBatchSignatureVerifier(ctx, nil)
+	verifier := NewBatchSignatureVerifier(t.Context(), sentinel)
 	verifier.Start()
 	beaconCfg := &clparams.BeaconChainConfig{SlotsPerEpoch: mockSlotsPerEpoch, SecondsPerSlot: 12, ElectraForkEpoch: 100000}
-	service := NewAttestationService(ctx, forkChoice, aggregationPool, clock, syncedData, beaconCfg, &clparams.NetworkConfig{}, beaconevents.NewEventEmitter(), verifier)
+	service := NewAttestationService(t.Context(), forkChoice, aggregationPool, clock, syncedData, beaconCfg, &clparams.NetworkConfig{}, beaconevents.NewEventEmitter(), verifier, false)
+	return service, forkChoice
+}
 
-	err := service.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{Attestation: att})
+func TestAttestationForLateBlockIsProcessedOnceBlockArrives(t *testing.T) {
+	processed := make(chan struct{})
+	aggregationPool := mockAggregation.NewMockAggregationPool(gomock.NewController(t))
+	aggregationPool.EXPECT().AddVerifiedAttestation(att, gomock.Any()).DoAndReturn(func(*solid.Attestation, *bls.Signature) error {
+		close(processed)
+		return nil
+	}).Times(1)
+	service, forkChoice := newLateBlockAttestationService(t, aggregationPool, nil)
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+
+	err := service.ProcessMessage(t.Context(), common.NewUint64(1), &AttestationForGossip{Attestation: att})
 	require.ErrorIs(t, err, ErrIgnore)
 
 	forkChoice.arrived.Store(true)
@@ -1610,6 +1653,38 @@ func TestAttestationForLateBlockIsProcessedOnceBlockArrives(t *testing.T) {
 	case <-processed:
 	case <-time.After(5 * time.Second):
 		t.Fatal("attestation was not processed after its block arrived")
+	}
+}
+
+type recordingBanSentinel struct {
+	sentinelproto.SentinelClient
+	banned chan string
+}
+
+func (s *recordingBanSentinel) BanPeer(_ context.Context, p *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	s.banned <- p.Pid
+	return &sentinelproto.EmptyMessage{}, nil
+}
+
+func TestAttestationForLateBlockWithInvalidSignatureBansSender(t *testing.T) {
+	aggregationPool := mockAggregation.NewMockAggregationPool(gomock.NewController(t))
+	aggregationPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Times(0)
+	sentinel := &recordingBanSentinel{banned: make(chan string, 1)}
+	service, forkChoice := newLateBlockAttestationService(t, aggregationPool, sentinel)
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return false, nil })
+
+	err := service.ProcessMessage(t.Context(), common.NewUint64(1), &AttestationForGossip{
+		Attestation: att,
+		Receiver:    &sentinelproto.Peer{Pid: "sender"},
+	})
+	require.ErrorIs(t, err, ErrIgnore)
+
+	forkChoice.arrived.Store(true)
+	select {
+	case pid := <-sentinel.banned:
+		require.Equal(t, "sender", pid)
+	case <-time.After(5 * time.Second):
+		t.Fatal("sender of the replayed attestation was not banned")
 	}
 }
 
@@ -1666,7 +1741,7 @@ func TestAttestationHandsThePoolTheSignatureTheBatchVerifierDecompressed(t *test
 	verifier := NewBatchSignatureVerifier(ctx, nil)
 	verifier.Start()
 	beaconCfg := &clparams.BeaconChainConfig{SlotsPerEpoch: mockSlotsPerEpoch, SecondsPerSlot: 12, ElectraForkEpoch: 100000}
-	service := NewAttestationService(ctx, forkChoice, aggregationPool, clock, syncedData, beaconCfg, &clparams.NetworkConfig{}, beaconevents.NewEventEmitter(), verifier)
+	service := NewAttestationService(ctx, forkChoice, aggregationPool, clock, syncedData, beaconCfg, &clparams.NetworkConfig{}, beaconevents.NewEventEmitter(), verifier, false)
 
 	require.NoError(t, service.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{Attestation: att}))
 	select {
@@ -1675,5 +1750,41 @@ func TestAttestationHandsThePoolTheSignatureTheBatchVerifierDecompressed(t *test
 		require.True(t, bytes.Equal(decompressed.Bytes(), sig.Bytes()))
 	case <-time.After(5 * time.Second):
 		t.Fatal("attestation was not added to the pool")
+	}
+}
+
+func TestFastConfirmationAttestationFlushWithLaggingSubscriber(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+	verifier := NewBatchSignatureVerifier(t.Context(), nil)
+	aggregationPool := mockAggregation.NewMockAggregationPool(gomock.NewController(t))
+	aggregationPool.EXPECT().AddVerifiedAttestation(att, gomock.Any()).Return(nil)
+	service := &attestationService{
+		enableFastConfirmation: true,
+		aggregationPool:        aggregationPool,
+		emitters:               beaconevents.NewEventEmitter(),
+		validatorVotes:         newValidatorVotes(2),
+	}
+	lagging := service.emitters.Operation().Subscribe(make(chan *beaconevents.EventStream))
+	defer lagging.Unsubscribe()
+	events := make(chan *beaconevents.EventStream, 1)
+	subscriber := service.emitters.Operation().Subscribe(events)
+	defer subscriber.Unsubscribe()
+	entry := newRepeatedSignatureEntry(1, 1)
+	entry.F = func() {
+		service.onVerifiedAttestation(7, mockEpoch, att, &AttestationForGossip{Attestation: att}, nil)
+	}
+	verifier.attVerifyAndExecute <- entry
+	verifier.Start()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	require.NoError(t, verifier.FlushAttestations(ctx))
+	require.Len(t, events, 1)
+	select {
+	case err := <-lagging.Err():
+		require.ErrorIs(t, err, event.ErrSubscriberLagged)
+	default:
+		t.Fatal("the lagging subscriber was not notified")
 	}
 }

@@ -30,6 +30,7 @@ import (
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/consensuschain"
@@ -37,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
 	protocolrules "github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/tracing/tracers/config"
@@ -118,21 +120,21 @@ func TestCallBlockParallelMatchesSequential(t *testing.T) {
 	cachedReader := state.NewCachedReader(stateReader, sc)
 	noop := state.NewNoopWriter()
 	cachedWriter := state.NewCachedWriter(noop, sc)
-	ibs := state.New(cachedReader)
-	defer ibs.Close()
-	transactions.VersionedBlockState(ibs)
-	ibs.SetTxContext(block.NumberU64(), -1)
+	ts := state.New(cachedReader)
+	defer ts.Close()
+	transactions.VersionedBlockState(ts)
+	ts.WithTxContext(block.NumberU64(), -1)
 
 	logger := log.New("component", "trace_filtering_test")
 	consensusHeaderReader := consensuschain.NewReader(cfg, tx, api._blockReader, logger)
 	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader,
-		block.HeaderNoCopy(), cfg, ibs, logger, nil)
+		block.HeaderNoCopy(), cfg, ts, logger, nil)
 	require.NoError(t, err)
-	err = ethapi.FinalizeCallTxTo(ibs, rules, cachedWriter)
+	err = ethapi.FinalizeCallTxTo(ts, rules, cachedWriter)
 	require.NoError(t, err)
 
 	// Parallel path — creates its own MDBX read transactions per worker; does
-	// not modify stateReader/ibs, so it is safe to call first.
+	// not modify stateReader/ts, so it is safe to call first.
 	parallelResults, err := api.doCallBlockParallel(ctx, tx, baseTxNum, txs, msgs, callParams, header, nil)
 	require.NoError(t, err)
 	require.Len(t, parallelResults, len(txs))
@@ -157,8 +159,8 @@ func TestCallBlockParallelMatchesSequential(t *testing.T) {
 		})
 	}
 
-	// Sequential path — uses the stateReader/ibs prepared above.
-	sequentialResults, _, err := api.doCallBlock(ctx, tx, stateReader, sc, cachedWriter, ibs, txs, msgs,
+	// Sequential path — uses the stateReader/cache prepared above.
+	sequentialResults, _, err := api.doCallBlock(ctx, tx, stateReader, sc, cachedWriter, cachedReader, state.NewBlockState(nil), txs, msgs,
 		callParams, header, parentNrOrHash.RequireCanonical, true /* advanceTxNum */, false /* noBaseFee */, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, sequentialResults, len(txs))
@@ -816,4 +818,267 @@ func TestTraceBlockRewardMissingAncestor(t *testing.T) {
 			}
 		})
 	}
+}
+
+// rewardWriteFinalizeEngine SSTOREs through the block-end syscall during insert so
+// history after the reward txNum differs from history at the block-end txNum.
+type rewardWriteFinalizeEngine struct {
+	protocolrules.Engine
+	contract  accounts.Address
+	writeData []byte
+}
+
+func (e *rewardWriteFinalizeEngine) Finalize(config *chain.Config, header *types.Header, ts *state.TransactionState,
+	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chainReader protocolrules.ChainReader,
+	syscall protocolrules.SystemCall, skipReceiptsEval bool, logger log.Logger,
+) (types.FlatRequests, error) {
+	if _, err := syscall(e.contract, e.writeData); err != nil {
+		return nil, err
+	}
+	return e.Engine.Finalize(config, header, ts, uncles, receipts, withdrawals, chainReader, syscall, skipReceiptsEval, logger)
+}
+
+func (e *rewardWriteFinalizeEngine) FinalizeAndAssemble(config *chain.Config, header *types.Header, ts *state.TransactionState,
+	txs types.Transactions, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
+	chainReader protocolrules.ChainReader, syscall protocolrules.SystemCall, call protocolrules.Call, logger log.Logger,
+) (*types.Block, types.FlatRequests, error) {
+	// GenerateChain uses FinalizeAndAssemble; InsertChain uses Finalize. Keep the
+	// 0xff write on both paths so the produced block's state root matches.
+	if _, err := syscall(e.contract, e.writeData); err != nil {
+		return nil, nil, err
+	}
+	return e.Engine.FinalizeAndAssemble(config, header, ts, txs, uncles, receipts, withdrawals, chainReader, syscall, call, logger)
+}
+
+// TestCallBlockParallelRewardSeesPostTxState pins issue #26963: when
+// trace_block takes the parallel path, the reward system call must still see
+// storage written by user transactions in the block, not the pre-block value
+// and not the value the insert-time reward call wrote afterward.
+func TestCallBlockParallelRewardSeesPostTxState(t *testing.T) {
+	bankKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+	bankAddr := crypto.PubkeyToAddress(bankKey.PublicKey)
+	contract := common.HexToAddress("0x00000000000000000000000000000000000c0de0")
+	// Non-empty calldata → SSTORE(0, CALLDATALOAD(0)). Empty calldata → return SLOAD(0).
+	code := []byte{
+		byte(vm.CALLDATASIZE), byte(vm.ISZERO),
+		byte(vm.PUSH1), 12, byte(vm.JUMPI),
+		byte(vm.PUSH1), 0, byte(vm.CALLDATALOAD),
+		byte(vm.PUSH1), 0, byte(vm.SSTORE),
+		byte(vm.STOP),
+		byte(vm.JUMPDEST), // pc 12
+		byte(vm.PUSH1), 0, byte(vm.SLOAD),
+		byte(vm.PUSH1), 0, byte(vm.MSTORE),
+		byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN),
+	}
+	bankFunds, ok := new(big.Int).SetString("100000000000000000000", 10)
+	require.True(t, ok)
+	genesis := &types.Genesis{
+		Config: chain.TestChainBerlinConfig,
+		Alloc: types.GenesisAlloc{
+			bankAddr: {Balance: bankFunds},
+			contract: {Code: code, Balance: big.NewInt(0)},
+		},
+	}
+	// Insert-time Finalize writes 0xff after the user txs. History opened at
+	// baseTxNum+len(txs)+1 would see that value; the block-end txNum must not.
+	insertEngine := &rewardWriteFinalizeEngine{
+		Engine:    ethash.NewFaker(),
+		contract:  accounts.InternAddress(contract),
+		writeData: common.LeftPadBytes([]byte{0xff}, 32),
+	}
+	m := execmoduletester.New(t,
+		execmoduletester.WithGenesisSpec(genesis),
+		execmoduletester.WithKey(bankKey),
+		execmoduletester.WithEngine(insertEngine),
+	)
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	generated, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		for i := range 2 {
+			txn, signErr := types.SignTx(&types.LegacyTx{
+				CommonTx: types.CommonTx{
+					Nonce:    b.TxNonce(bankAddr),
+					GasLimit: 100000,
+					To:       &contract,
+					Value:    *uint256.NewInt(0),
+					// Distinct values so a wrong block-end txNum (e.g. last-tx
+					// instead of after all txs) fails the assertion below.
+					Data: common.LeftPadBytes([]byte{byte(i + 1)}, 32),
+				},
+				GasPrice: *uint256.NewInt(1),
+			}, *signer, bankKey)
+			require.NoError(t, signErr)
+			b.AddTx(txn)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+
+	block := generated.Blocks[0]
+	require.Greater(t, len(block.Transactions()), 1)
+
+	api := newTraceApiForTest(m)
+	engine := &blockHashRewardEngine{Engine: m.Engine, contract: accounts.InternAddress(contract)}
+	api._engine = engine
+
+	_, err = api.Block(t.Context(), rpc.BlockNumber(block.NumberU64()), nil)
+	require.NoError(t, err)
+	require.True(t, engine.called)
+	require.Len(t, engine.result, 32)
+	require.Equal(t, common.BytesToHash([]byte{0x02}), common.BytesToHash(engine.result),
+		"reward syscall must read the last user-tx value, not the insert-time reward write")
+}
+
+// TestCallBlockRewardSeesBlockOverrideTimestamp pins that reward syscalls that
+// depend on overridden tx writes stay on the sequential path. Parallel history
+// would still hold the canonical TIMESTAMP values.
+func TestCallBlockRewardSeesBlockOverrideTimestamp(t *testing.T) {
+	bankKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+	bankAddr := crypto.PubkeyToAddress(bankKey.PublicKey)
+	contract := common.HexToAddress("0x00000000000000000000000000000000000c0de1")
+	// Non-empty calldata → SSTORE(0, TIMESTAMP). Empty calldata → return SLOAD(0).
+	code := []byte{
+		byte(vm.CALLDATASIZE), byte(vm.ISZERO),
+		byte(vm.PUSH1), 10, byte(vm.JUMPI),
+		byte(vm.TIMESTAMP),
+		byte(vm.PUSH1), 0, byte(vm.SSTORE),
+		byte(vm.STOP),
+		byte(vm.JUMPDEST), // pc 10
+		byte(vm.PUSH1), 0, byte(vm.SLOAD),
+		byte(vm.PUSH1), 0, byte(vm.MSTORE),
+		byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN),
+	}
+	bankFunds, ok := new(big.Int).SetString("100000000000000000000", 10)
+	require.True(t, ok)
+	genesis := &types.Genesis{
+		Config: chain.TestChainBerlinConfig,
+		Alloc: types.GenesisAlloc{
+			bankAddr: {Balance: bankFunds},
+			contract: {Code: code, Balance: big.NewInt(0)},
+		},
+	}
+	m := execmoduletester.New(t,
+		execmoduletester.WithGenesisSpec(genesis),
+		execmoduletester.WithKey(bankKey),
+	)
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	generated, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		for range 2 {
+			txn, signErr := types.SignTx(&types.LegacyTx{
+				CommonTx: types.CommonTx{
+					Nonce:    b.TxNonce(bankAddr),
+					GasLimit: 100000,
+					To:       &contract,
+					Value:    *uint256.NewInt(0),
+					Data:     []byte{0x01},
+				},
+				GasPrice: *uint256.NewInt(1),
+			}, *signer, bankKey)
+			require.NoError(t, signErr)
+			b.AddTx(txn)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+
+	block := generated.Blocks[0]
+	require.Greater(t, len(block.Transactions()), 1)
+	canonicalTime := block.Time()
+	overrideTime := canonicalTime + 12345
+
+	api := newTraceApiForTest(m)
+	engine := &blockHashRewardEngine{Engine: m.Engine, contract: accounts.InternAddress(contract)}
+	api._engine = engine
+
+	_, err = api.Block(t.Context(), rpc.BlockNumber(block.NumberU64()), &config.TraceConfig{
+		BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(overrideTime)},
+	})
+	require.NoError(t, err)
+	require.True(t, engine.called)
+	require.Len(t, engine.result, 32)
+	require.Equal(t, common.BigToHash(new(big.Int).SetUint64(overrideTime)), common.BytesToHash(engine.result),
+		"reward syscall must see TIMESTAMP from BlockOverrides, not the canonical header time %d", canonicalTime)
+}
+
+// TestCallBlockRewardIgnoresCanonicalWritesUnderTimeOverride pins that
+// overridden replay must not advance the history reader. Canonical txs write
+// only when TIMESTAMP matches the mined time; an override skips those writes,
+// so the reward must still see the empty slot rather than a history leak.
+func TestCallBlockRewardIgnoresCanonicalWritesUnderTimeOverride(t *testing.T) {
+	bankKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+	bankAddr := crypto.PubkeyToAddress(bankKey.PublicKey)
+	contract := common.HexToAddress("0x00000000000000000000000000000000000c0de2")
+	// Non-empty calldata: if TIMESTAMP < 1000 then SSTORE(0, 1); else STOP.
+	// Empty calldata: return SLOAD(0). Mined blocks use small timestamps so the
+	// store fires on insert; an override of 12355 skips it.
+	// LT compares the top stack item with the next, so push 1000 first, then
+	// TIMESTAMP, yielding TIMESTAMP < 1000. pc 14 = store path, pc 21 = read path.
+	code := []byte{
+		byte(vm.CALLDATASIZE), byte(vm.ISZERO),
+		byte(vm.PUSH1), 21, byte(vm.JUMPI),
+		byte(vm.PUSH2), 0x03, 0xe8, // 1000
+		byte(vm.TIMESTAMP),
+		byte(vm.LT),
+		byte(vm.PUSH1), 14, byte(vm.JUMPI),
+		byte(vm.STOP),
+		byte(vm.JUMPDEST), // pc 14
+		byte(vm.PUSH1), 1,
+		byte(vm.PUSH1), 0, byte(vm.SSTORE),
+		byte(vm.STOP),
+		byte(vm.JUMPDEST), // pc 21
+		byte(vm.PUSH1), 0, byte(vm.SLOAD),
+		byte(vm.PUSH1), 0, byte(vm.MSTORE),
+		byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN),
+	}
+	bankFunds, ok := new(big.Int).SetString("100000000000000000000", 10)
+	require.True(t, ok)
+	genesis := &types.Genesis{
+		Config: chain.TestChainBerlinConfig,
+		Alloc: types.GenesisAlloc{
+			bankAddr: {Balance: bankFunds},
+			contract: {Code: code, Balance: big.NewInt(0)},
+		},
+	}
+	m := execmoduletester.New(t,
+		execmoduletester.WithGenesisSpec(genesis),
+		execmoduletester.WithKey(bankKey),
+	)
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	generated, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		for range 2 {
+			txn, signErr := types.SignTx(&types.LegacyTx{
+				CommonTx: types.CommonTx{
+					Nonce:    b.TxNonce(bankAddr),
+					GasLimit: 100000,
+					To:       &contract,
+					Value:    *uint256.NewInt(0),
+					Data:     []byte{0x01},
+				},
+				GasPrice: *uint256.NewInt(1),
+			}, *signer, bankKey)
+			require.NoError(t, signErr)
+			b.AddTx(txn)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+
+	block := generated.Blocks[0]
+	require.Greater(t, len(block.Transactions()), 1)
+	require.Less(t, block.Time(), uint64(1000), "mined time must satisfy TIMESTAMP < 1000 so insert writes slot 0")
+
+	api := newTraceApiForTest(m)
+	engine := &blockHashRewardEngine{Engine: m.Engine, contract: accounts.InternAddress(contract)}
+	api._engine = engine
+
+	_, err = api.Block(t.Context(), rpc.BlockNumber(block.NumberU64()), &config.TraceConfig{
+		BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(12355)},
+	})
+	require.NoError(t, err)
+	require.True(t, engine.called)
+	require.Len(t, engine.result, 32)
+	require.Equal(t, common.Hash{}, common.BytesToHash(engine.result),
+		"reward must see empty storage when the override skips the conditional writes")
 }
