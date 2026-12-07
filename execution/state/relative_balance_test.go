@@ -115,6 +115,46 @@ func flushRelDelta(vm *VersionMap, addr accounts.Address, ver Version, amount ui
 	vm.FlushWrites(ws, true)
 }
 
+// flushAbsAccount flushes an absolute account record (the resolved tx-origin barrier a flip or
+// in-order apply writes) carrying balance as the resolved value.
+func flushAbsAccount(vm *VersionMap, addr accounts.Address, ver Version, balance uint256.Int) {
+	ws := &WriteSet{}
+	vw := ws.newVWAccountValues()
+	vw.WriteHeader = WriteHeader{Address: addr, Path: ValuesPath, Version: ver}
+	acc := accounts.NewAccount()
+	acc.Balance = balance
+	vw.Val = accountValues{account: &acc, balanceType: BalanceAbsolute}
+	ws.SetAccountValues(addr, vw)
+	vm.FlushWrites(ws, true)
+}
+
+// An absolute account record is the resolved tx-origin barrier: it already incorporates every
+// delta below it, so RelativeBalanceDelta must stop the descent there and sum only the raw deltas
+// above it. Summing past the barrier would double-count the deltas it already folded in (and would
+// be wrong after an absolute SetBalance/read barrier). The matching e.Balance cell the flip/apply
+// writes at the same tx is the resolve base (see TestReadBalance_* for that coherence).
+func TestRelativeBalanceDelta_StopsAtAbsoluteBarrier(t *testing.T) {
+	t.Parallel()
+	addr := getAddress(22)
+	vm := NewVersionMap(nil)
+	flushRelDelta(vm, addr, Version{TxIndex: 1}, *uint256.NewInt(50), BalanceCredit)
+	flushAbsAccount(vm, addr, Version{TxIndex: 3}, *uint256.NewInt(200))
+	flushRelDelta(vm, addr, Version{TxIndex: 5}, *uint256.NewInt(30), BalanceCredit)
+	flushRelDelta(vm, addr, Version{TxIndex: 6}, *uint256.NewInt(20), BalanceDebit)
+
+	credit, debit, dep, inFlight, ok := vm.RelativeBalanceDelta(addr, 7)
+	require.True(t, ok)
+	require.Equal(t, *uint256.NewInt(30), credit, "only the tx5 credit is above the tx3 barrier")
+	require.Equal(t, *uint256.NewInt(20), debit, "only the tx6 debit is above the tx3 barrier")
+	require.Equal(t, 6, dep, "the dependency is the highest contributing record (tx6)")
+	require.False(t, inFlight)
+
+	// Below the barrier the tx1 credit is still summed (no absolute cuts it off).
+	cBelow, _, _, _, okBelow := vm.RelativeBalanceDelta(addr, 2)
+	require.True(t, okBelow)
+	require.Equal(t, *uint256.NewInt(50), cBelow, "the tx1 credit is below tx2, no barrier under it")
+}
+
 // A relative balance change is an account-record write (delta in account.Balance, kind in
 // balanceType). The version map sums the deltas strictly below the read point; the read path adds
 // the original balance. Credits and debits are kept apart so the caller applies the underflow check.

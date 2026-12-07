@@ -1522,7 +1522,10 @@ func (vm *VersionMap) RelativeBalanceDelta(addr accounts.Address, txIdx int) (cr
 		case BalanceDebit:
 			debit.Add(&debit, &c.Value.account.Balance)
 		default:
-			return true
+			// An absolute account record is the resolved tx-origin barrier: it already folded in
+			// every delta below it, so the matching e.Balance cell at this tx is the resolve base.
+			// Stop — summing past it would double-count.
+			return false
 		}
 		if !ok {
 			dep = k
