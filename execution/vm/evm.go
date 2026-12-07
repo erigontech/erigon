@@ -292,6 +292,10 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 	}()
 
 	repeat := memo != nil && memo.addr == addr && !memo.code.Hash.IsNil()
+	// Hooks run between the gas charge that validated the memo and this call, and may change the callee.
+	if repeat && tracer != nil && !evm.intraBlockState.ReusesCallee(addr) {
+		*memo, repeat = calleeMemo{}, false
+	}
 	var p PrecompiledContract
 	var isPrecompile bool
 	var code accounts.Code
