@@ -964,3 +964,22 @@ func TestFrameTransactionOpcodeStateFailureIsFatal(t *testing.T) {
 	_, err := applyFrameTest(t, evm, tx)
 	require.ErrorIs(t, err, readErr)
 }
+
+// Without a tracer, the trace index still records a frame that fails before its EVM call and a skipped frame.
+func TestFrameTransactionRecordsTraceAddresses(t *testing.T) {
+	t.Parallel()
+	evm, tx := frameTestEnv(t)
+	failed, skipped := common.HexToAddress("0x2000"), common.HexToAddress("0x3000")
+	tx.Frames = []types.Frame{
+		{Mode: types.FrameSender, Target: &failed, Limits: mdgas.MdGas{Execution: 1}},
+		{Mode: types.FrameSender, Target: &skipped, Limits: mdgas.MdGas{Execution: 1}},
+	}
+	evm.FrameContext = evm.TransactionState().NewFrameContext(tx, uint256.Int{})
+	evm.RecordTraceAddresses()
+	_, _, err := evm.ExecuteTransactionFrame()
+	require.ErrorIs(t, err, vm.ErrOutOfGas)
+	evm.TraceSkippedFrame(1)
+	froms, tos := evm.TakeTraceAddresses()
+	require.Equal(t, map[accounts.Address]struct{}{accounts.InternAddress(tx.SenderAddress): {}}, froms)
+	require.Equal(t, map[accounts.Address]struct{}{accounts.InternAddress(failed): {}, accounts.InternAddress(skipped): {}}, tos)
+}

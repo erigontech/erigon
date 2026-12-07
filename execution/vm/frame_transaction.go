@@ -171,8 +171,9 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 	if frame.Mode == types.FrameSender {
 		caller = accounts.InternAddress(tx.SenderAddress)
 	}
+	evm.TraceFrame(caller, target)
 	entered := false
-	if tracer := evm.Config().Tracer; tracer.HasEnterHook() || tracer.HasExitHook() || evm.traceFroms != nil {
+	if tracer := evm.Config().Tracer; tracer.HasEnterHook() || tracer.HasExitHook() {
 		// Default verification and failures before the EVM call still need a frame entry.
 		defer func() {
 			if entered {
@@ -182,7 +183,6 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			if frame.IsStatic() {
 				typ = STATICCALL
 			}
-			evm.TraceFrame(caller, target)
 			evm.captureBegin(0, typ, caller, target, false, frame.Data, frame.Limits, frame.Value, nil)
 			evm.captureEnd(0, typ, caller, target, mdgas.MdGas{Execution: executionLeft, State: ctx.StateGasLeft()}, mdgas.MdGasUsage{}, ret, err)
 		}()
@@ -271,7 +271,8 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 
 func (evm *EVM) TraceSkippedFrame(index int) {
 	tracer := evm.Config().Tracer
-	if !tracer.HasEnterHook() && !tracer.HasExitHook() && evm.traceFroms == nil {
+	traced := tracer.HasEnterHook() || tracer.HasExitHook()
+	if !traced && evm.traceFroms == nil {
 		return
 	}
 	tx := evm.FrameContext.Transaction
@@ -284,6 +285,9 @@ func (evm *EVM) TraceSkippedFrame(index int) {
 	}
 	target := accounts.InternAddress(frame.ResolvedTarget(tx.SenderAddress))
 	evm.TraceFrame(caller, target)
+	if !traced {
+		return
+	}
 	tracer.EmitEnter(1, byte(typ), caller, target, false, frame.Data, frame.Limits, frame.Value, nil)
 	tracer.EmitExit(1, nil, mdgas.MdGasUsage{}, ErrFrameSkipped, true)
 }
