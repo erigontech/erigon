@@ -2918,10 +2918,10 @@ func (be *blockExecutor) signalCommitted(tx int) {
 	}
 }
 
-var probeLoopYield = dbg.EnvString("PROBE_LOOP_YIELD", "")
-
+// loopYield gives the exec loop's P to the worker it just woke when that worker runs the lowest uncommitted tx:
+// the wake puts the worker into this P's runnext slot, where it would wait until the loop blocks.
 func loopYield(crit bool) {
-	if probeLoopYield == "all" || probeLoopYield == "crit" && crit {
+	if crit {
 		runtime.Gosched()
 	}
 }
