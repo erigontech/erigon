@@ -26,6 +26,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -33,6 +34,7 @@ import (
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync/snapread"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/node/ethconfig"
@@ -48,7 +50,7 @@ func main() {
 	var (
 		dataDir = flag.String("datadir", "", "directory the files are fetched into")
 		chain   = flag.String("chain", "hoodi", "network of the peer")
-		peer    = flag.String("peer", "", "enode of the peer to fetch from")
+		peer    = flag.String("peer", "", "enode of a peer to fetch from; optional in transition, where trackers and webseeds find seeders")
 		from    = flag.Uint64("from", 0, "first block")
 		to      = flag.Uint64("to", 0, "block after the last")
 		timeout = flag.Duration("timeout", 30*time.Minute, "give up after")
@@ -56,7 +58,10 @@ func main() {
 		mapBin  = flag.String("map", "", "map binary to run over the range")
 		outDir  = flag.String("out", "", "directory for the map's partial")
 		pqFile  = flag.String("parquet", "", "write the range's blocks, transactions and logs to this Parquet file")
-		roots   = flag.String("trust-roots", "", "roots a publisher's grant must chain to, as --snapshot.trust-roots (required)")
+		roots   = flag.String("trust-roots", "", "roots a publisher's grant must chain to, as --snapshot.trust-roots; required unless --trust=auto on a chain in transition")
+		posture = flag.String("trust", "strict", "trust posture, as --snapshot.trust: auto or strict")
+		public  = flag.String("public-trackers", "auto", "public trackers, as --torrent.trackers.public: auto, trust or off")
+		seeds   = flag.String("webseeds", "", "comma-separated webseeds as --webseed takes them; empty is the chain's, none is no webseed")
 		quorum  = flag.Int("quorum", 0, "quorum floor; 0 keeps the chain's")
 		logDir  = flag.String("identity-logs", "", "directory holding the logs of did:scid trust roots")
 		genesis = flag.String("genesis", "", "canonical genesis v0 (canonical.v0.toml) to pin into a fresh datadir")
@@ -68,7 +73,13 @@ func main() {
 		os.Exit(1)
 	}
 	log.Root().SetHandler(log.LvlFilterHandler(lvl, log.StreamHandler(os.Stderr, log.TerminalFormat())))
-	trust := trustOptions{roots: *roots, quorum: *quorum, logDir: *logDir, genesis: *genesis}
+	trustPosture, err := snapcfg.ParseTrustPosture(*posture)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	trust := trustOptions{roots: *roots, quorum: *quorum, logDir: *logDir, genesis: *genesis,
+		posture: trustPosture, publicTrackers: *public, webseeds: webseedList(*seeds)}
 	if err = run(*dataDir, *chain, *peer, fetch.BlockRange{From: *from, To: *to}, *timeout, *mapBin, *outDir, *pqFile, trust); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -76,23 +87,40 @@ func main() {
 }
 
 type trustOptions struct {
-	roots   string
-	quorum  int
-	logDir  string
-	genesis string
+	roots          string
+	quorum         int
+	logDir         string
+	genesis        string
+	posture        snapcfg.TrustPosture
+	publicTrackers string
+	webseeds       []string
+}
+
+func webseedList(flagValue string) []string {
+	switch flagValue {
+	case "":
+		return nil
+	case "none":
+		return []string{}
+	}
+	return strings.Split(flagValue, ",")
 }
 
 func run(dataDir, chain, peer string, blocks fetch.BlockRange, timeout time.Duration, mapBin, outDir, pqFile string, trust trustOptions) error {
-	if dataDir == "" || peer == "" || blocks.To <= blocks.From {
-		return fmt.Errorf("need --datadir, --peer and --from < --to")
+	if dataDir == "" || blocks.To <= blocks.From {
+		return fmt.Errorf("need --datadir and --from < --to")
 	}
 	spec, err := chainspec.ChainSpecByName(chain)
 	if err != nil {
 		return err
 	}
-	node, err := enode.Parse(enode.ValidSchemes, peer)
-	if err != nil {
-		return err
+	var static []*enode.Node
+	if peer != "" {
+		node, err := enode.Parse(enode.ValidSchemes, peer)
+		if err != nil {
+			return err
+		}
+		static = append(static, node)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -106,11 +134,14 @@ func run(dataDir, chain, peer string, blocks fetch.BlockRange, timeout time.Dura
 			MaxPendingPeers: 4,
 			NoDiscovery:     true,
 			ListenAddr:      "127.0.0.1:0",
-			StaticNodes:     []*enode.Node{node},
+			StaticNodes:     static,
 		},
 		TrustRoots:     trust.roots,
 		QuorumFloor:    trust.quorum,
 		IdentityLogDir: trust.logDir,
+		Trust:          trust.posture,
+		PublicTrackers: trust.publicTrackers,
+		Webseeds:       trust.webseeds,
 		Genesis:        trust.genesis,
 		Logger:         log.Root(),
 	}, blocks)

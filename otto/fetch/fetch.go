@@ -48,6 +48,10 @@ type Options struct {
 	TrustRoots     string
 	QuorumFloor    int
 	IdentityLogDir string
+	// Trust, PublicTrackers and Webseeds decide where files come from; see snapfetch.Config.
+	Trust          snapcfg.TrustPosture
+	PublicTrackers string
+	Webseeds       []string
 	// Genesis is a canonical genesis v0 file to pin into a datadir that has none.
 	Genesis string
 	Logger  log.Logger
@@ -87,6 +91,9 @@ func fetch(ctx context.Context, opts Options, want Want) error {
 		TrustRoots:     opts.TrustRoots,
 		QuorumFloor:    opts.QuorumFloor,
 		IdentityLogDir: opts.IdentityLogDir,
+		Trust:          opts.Trust,
+		PublicTrackers: opts.PublicTrackers,
+		Webseeds:       opts.Webseeds,
 		Logger:         opts.Logger,
 	})
 	if err != nil {
