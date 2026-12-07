@@ -19,6 +19,7 @@ package txpool
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -718,6 +719,63 @@ func TestRemoteBlobReadmissionAfterSenderPenalty(t *testing.T) {
 	reasons = submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 2), &resubmitted)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Success}, reasons)
 	require.Contains(t, pool.byHash, string(blob.IDHash[:]))
+}
+
+func TestRemoteBlobProofAfterSenderPenalty(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		highestLocal       bool
+		wantBlob, wantNext txpoolcfg.DiscardReason
+		wantKicks          int
+	}{
+		{"remote entry can be evicted", false, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, 1},
+		{"local entry blocks eviction", true, txpoolcfg.Spammer, txpoolcfg.Success, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				pool := seedBlobKZGTestPool(t, ctx)
+				require.NoError(t, pool.start(ctx))
+				pool.cfg.AccountSlots = 1
+				sender := common.Address{2}
+				highest := newTestSenderTxnSlot(t, sender, 1)
+				var seed TxnSlots
+				seed.Append(newTestSenderTxnSlot(t, sender, 0), sender[:], false)
+				seed.Append(highest, sender[:], tc.highestLocal)
+				reasons, err := pool.AddLocalTxns(ctx, seed)
+				require.NoError(t, err)
+				require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+
+				peer := gointerfaces.ConvertHashToH512([64]byte{1})
+				sentry := sentryproto.NewMockSentryClient(gomock.NewController(t))
+				sentry.EXPECT().PenalizePeer(gomock.Any(), &sentryproto.PenalizePeerRequest{
+					PeerId: peer, Penalty: sentryproto.PenaltyKind_Kick,
+				}).Return(&emptypb.Empty{}, nil).Times(tc.wantKicks)
+
+				blob := makeBlobSlot(3, true)
+				blob.Nonce = highest.Nonce
+				blob.Txn.(*types.BlobTx).Nonce = blob.Nonce
+				require.NotContains(t, pool.byHash, string(blob.IDHash[:]))
+				// The next input shares the peer but has its own sender with a free slot.
+				nextSender := common.Address{3}
+				next := encodeRemoteTxn(t, newTestTxnSlot(0, 0, 300_000, 300_000, 100_000))
+				var batch TxnSlots
+				batch.Append(newTestSenderTxnSlot(t, sender, 2), sender[:], false)
+				batch.Append(&blob, sender[:], false)
+				batch.Append(next, nextSender[:], false)
+				pool.AddRemoteTxns(ctx, batch, peer, sentry)
+				reasons, err = pool.processRemoteBatch(ctx)
+				require.NoError(t, err)
+				synctest.Wait() // Peer kicks are dispatched outside the pool lock.
+
+				require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, tc.wantBlob, tc.wantNext}, reasons)
+				_, keptHighest := pool.byHash[string(highest.IDHash[:])]
+				require.Equal(t, tc.highestLocal, keptHighest, "only the local entry should survive the sender penalty")
+				_, admittedNext := pool.byHash[string(next.IDHash[:])]
+				require.Equal(t, tc.wantNext == txpoolcfg.Success, admittedNext, "next input from the same peer")
+			})
+		})
+	}
 }
 
 func TestBlobSlotsOverflowDoesNotPunishSender(t *testing.T) {
