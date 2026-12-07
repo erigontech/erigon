@@ -2223,6 +2223,7 @@ func (dt *DomainRoTx) prune(ctx context.Context, rwTx kv.RwTx, step kv.Step, txF
 	if prg.ValueProgress == prune.Done {
 		prg.ValueProgress = prune.First
 		prg.LastPrunedValue = nil
+		prg.LastPrunedKey = nil
 	}
 	prg.TxFrom = txFrom
 	prg.TxTo = txTo

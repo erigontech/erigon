@@ -860,7 +860,7 @@ func (is *InvertedIndexPruneStat) String() string {
 		vstr = fmt.Sprintf("values: %s, dups: %s,", common.PrettyCounter(is.PruneCountValues),
 			common.PrettyCounter(is.DupsDeleted))
 	}
-	return fmt.Sprintf("%s keys: %d from %s-%s",
+	return fmt.Sprintf("%s txns: %d from %s-%s",
 		vstr, is.PruneCountTx, common.PrettyCounter(is.MinTxNum), common.PrettyCounter(is.MaxTxNum))
 }
 
@@ -953,6 +953,11 @@ func (iit *InvertedIndexRoTx) tableScanningPrune(ctx context.Context, rwTx kv.Rw
 	mxPruneInProgress.Inc()
 	defer mxPruneInProgress.Dec()
 	defer func(t time.Time) { mxPruneTookIndex.ObserveDuration(t) }(time.Now())
+	keysCursor, err := rwTx.RwCursorDupSort(iit.ii.KeysTable)
+	if err != nil {
+		return stat, fmt.Errorf("create %s keys cursor: %w", iit.ii.FilenameBase, err)
+	}
+	defer keysCursor.Close()
 	var chunksCursor kv.RwCursorDupSort // values of a standalone index: pruned here, not by the prune package
 	if valDelCursor == nil {
 		if chunksCursor, err = rwTx.RwCursorDupSort(iit.ii.ValuesTable); err != nil {
@@ -992,13 +997,13 @@ func (iit *InvertedIndexRoTx) tableScanningPrune(ctx context.Context, rwTx kv.Rw
 		prs.ValueProgress = prune.First
 		prs.LastPrunedValue = nil
 		prs.KeyProgress = prune.First
+		prs.LastPrunedKey = nil
 	}
 	prs.TxFrom = txFrom
 	prs.TxTo = txTo
 
-	pruneKeys := func() (uint64, bool, error) { return iit.pruneKeys(ctx, rwTx, txFrom, txTo) }
 	pruneStat, err := prune.TableScanningPrune(ctx, name, iit.ii.FilenameBase, txFrom, txTo, iit.stepSize,
-		logEvery, iit.ii.logger, pruneKeys, valDelCursor, prs, mode)
+		logEvery, iit.ii.logger, keysCursor, valDelCursor, prs, mode)
 	if err == nil && chunksCursor != nil && pruneStat.KeyProgress == prune.Done {
 		err = iit.pruneChunks(ctx, chunksCursor, txFrom, txTo, logEvery, pruneStat)
 	}
@@ -1026,41 +1031,6 @@ func (iit *InvertedIndexRoTx) tableScanningPrune(ctx context.Context, rwTx kv.Rw
 		DupsDeleted:      pruneStat.DupsDeleted,
 		Progress:         min(pruneStat.ValueProgress, pruneStat.KeyProgress),
 	}, nil
-}
-
-// pruneKeysChunk is the number of txNums deleted between two ctx checks.
-const pruneKeysChunk = 4096
-
-// pruneKeys deletes the keys table rows of txNums [txFrom, txTo). done is false when ctx stopped it.
-func (iit *InvertedIndexRoTx) pruneKeys(ctx context.Context, rwTx kv.RwTx, txFrom, txTo uint64) (rows uint64, done bool, err error) {
-	keysCursor, err := rwTx.CursorDupSort(iit.ii.KeysTable)
-	if err != nil {
-		return 0, false, err
-	}
-	defer keysCursor.Close()
-
-	var from, to [8]byte
-	for {
-		binary.BigEndian.PutUint64(from[:], txFrom)
-		k, _, err := keysCursor.Seek(from[:])
-		if err != nil {
-			return rows, false, err
-		}
-		if k == nil || binary.BigEndian.Uint64(k) >= txTo {
-			return rows, true, nil
-		}
-		if ctx.Err() != nil {
-			return rows, false, nil
-		}
-		txFrom = binary.BigEndian.Uint64(k)
-		txFrom += min(txTo-txFrom, pruneKeysChunk)
-		binary.BigEndian.PutUint64(to[:], txFrom)
-		n, err := rwTx.DeleteRange(iit.ii.KeysTable, from[:], to[:])
-		if err != nil {
-			return rows, false, err
-		}
-		rows += n
-	}
 }
 
 // collate [stepFrom, stepTo)
