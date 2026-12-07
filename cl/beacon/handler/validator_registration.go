@@ -50,12 +50,16 @@ func (p *ValidatorPreparationPayload) UnmarshalJSON(data []byte) error {
 }
 
 func (a *ApiHandler) PostEthV1ValidatorPrepareBeaconProposal(w http.ResponseWriter, r *http.Request) {
-	req, err := decodeJSONList[ValidatorPreparationPayload](http.MaxBytesReader(w, r.Body, maxValidatorObjectListRequestSize))
+	req, err := decodeValidatorObjectList[ValidatorPreparationPayload](w, r)
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
-	registryLength := a.validatorRegistryLength()
+	registryLength, err := a.validatorRegistryLength()
+	if err != nil && len(req) > 0 {
+		beaconhttp.WrapEndpointError(err).WriteTo(w)
+		return
+	}
 	for _, v := range req {
 		if v.ValidatorIndex >= registryLength {
 			continue
@@ -66,13 +70,11 @@ func (a *ApiHandler) PostEthV1ValidatorPrepareBeaconProposal(w http.ResponseWrit
 	w.WriteHeader(http.StatusOK)
 }
 
-func (a *ApiHandler) validatorRegistryLength() uint64 {
+func (a *ApiHandler) validatorRegistryLength() (uint64, error) {
 	var length uint64
-	if err := a.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
+	err := a.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		length = uint64(headState.ValidatorLength())
 		return nil
-	}); err != nil {
-		return 0
-	}
-	return length
+	})
+	return length, err
 }

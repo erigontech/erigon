@@ -17,13 +17,23 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"slices"
 )
 
 const maxValidatorObjectListRequestSize = 8 << 20
+
+func decodeValidatorObjectList[T any](w http.ResponseWriter, r *http.Request) ([]*T, error) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxValidatorObjectListRequestSize))
+	if err != nil {
+		return nil, err
+	}
+	return decodeJSONList[T](bytes.NewReader(body))
+}
 
 // decodeJSONList decodes a JSON array of objects and rejects null elements.
 func decodeJSONList[T any](body io.Reader) ([]*T, error) {
