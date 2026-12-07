@@ -386,7 +386,8 @@ func ReadDiffSet(tx kv.Tx, blockNumber uint64, blockHash common.Hash) ([kv.Domai
 
 // RewriteDiffSet drops stored entries from each selected domain's first step through last.
 // It then merges all of the writer's before-images for that domain. The writer's value wins
-// when the key and step match. Other domains keep their on-disk encoding. A pruned block stays pruned.
+// when the key and step match. A domain keeps its on-disk encoding unless this
+// rewrite removes or merges entries for it. A pruned block stays pruned.
 func RewriteDiffSet(tx kv.RwTx, blockNumber uint64, hash common.Hash, first map[kv.Domain]kv.Step, last kv.Step, writes *StateChangeSet) error {
 	var previous [][]byte
 	data, found, err := readDiffSetBytes(tx, blockNumber, hash, &previous)
@@ -404,13 +405,16 @@ func RewriteDiffSet(tx kv.RwTx, blockNumber uint64, hash common.Hash, first map[
 			updated = append(updated, field...)
 			continue
 		}
-		entries := DeserializeDiffSet(field[4:])
-		entries = slices.DeleteFunc(entries, func(entry kv.DomainEntryDiff) bool {
+		stored := DeserializeDiffSet(field[4:])
+		entries := slices.DeleteFunc(stored, func(entry kv.DomainEntryDiff) bool {
 			step := kv.Step(^binary.BigEndian.Uint64([]byte(entry.Key[len(entry.Key)-8:])))
 			return from <= step && step <= last
 		})
-		if writes != nil {
+		if writes != nil && writes.Diffs[domain].Len() > 0 {
 			entries = MergeDiffSets(entries, writes.Diffs[domain].GetDiffSet())
+		} else if len(entries) == len(stored) {
+			updated = append(updated, field...)
+			continue
 		}
 		updated = appendDomainDiff(updated, entries)
 	}

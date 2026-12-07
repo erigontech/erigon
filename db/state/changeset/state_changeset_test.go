@@ -17,6 +17,7 @@
 package changeset_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -359,31 +360,60 @@ func TestClearDomainDiffsWithLegacyChunkSize(t *testing.T) {
 	// An older writer could fit this entire changeset in one 4,064-byte chunk.
 	var chunk []byte
 	for i := range original.Diffs {
-		field := changeset.SerializeDiffSet(original.Diffs[i].GetDiffSet(), nil)
+		field := legacyStepZeroDiff(original.Diffs[i].GetDiffSet())
 		chunk = binary.BigEndian.AppendUint32(chunk, uint32(len(field)))
 		chunk = append(chunk, field...)
 	}
 	require.Greater(t, len(chunk), changeset.DiffChunkLen)
 	require.LessOrEqual(t, len(chunk), 4*1024-32)
 	key := dbutils.BlockBodyKey(block, hash)
+	chunkKey := binary.BigEndian.AppendUint64(key, 0)
 	require.NoError(t, tx.Put(kv.ChangeSets3, key, dbutils.EncodeBlockNumber(1)))
-	require.NoError(t, tx.Put(kv.ChangeSets3, binary.BigEndian.AppendUint64(key, 0), chunk))
+	require.NoError(t, tx.Put(kv.ChangeSets3, chunkKey, chunk))
 
 	before, found, err := changeset.ReadDiffSet(tx, block, hash)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, original.Diffs[kv.ReceiptDomain].GetDiffSet(), before[kv.ReceiptDomain])
-	require.NoError(t, changeset.ClearDomainDiffs(t.Context(), tx, map[kv.Domain]kv.Step{kv.ReceiptDomain: 1}))
+	first := map[kv.Domain]kv.Step{kv.ReceiptDomain: 1}
+	require.NoError(t, changeset.ClearDomainDiffs(t.Context(), tx, first))
+	var codeWrites changeset.StateChangeSet
+	codeWrites.Diffs[kv.CodeDomain].DomainUpdate([]byte{2}, 1, []byte{2})
+	require.NoError(t, changeset.RewriteDiffSet(tx, block, hash, first, 1, &codeWrites))
 	count, err := tx.GetOne(kv.ChangeSets3, key)
 	require.NoError(t, err)
 	require.Equal(t, dbutils.EncodeBlockNumber(1), count, "an unchanged changeset keeps its stored chunks")
+	stored, err := tx.GetOne(kv.ChangeSets3, chunkKey)
+	require.NoError(t, err)
+	require.Equal(t, chunk, stored)
 
-	require.NoError(t, changeset.ClearDomainDiffs(t.Context(), tx, map[kv.Domain]kv.Step{kv.ReceiptDomain: 0}))
+	require.NoError(t, changeset.ClearDomainDiffs(t.Context(), tx, map[kv.Domain]kv.Step{kv.CodeDomain: 1, kv.ReceiptDomain: 0}))
+	stored, err = tx.GetOne(kv.ChangeSets3, chunkKey)
+	require.NoError(t, err)
+	require.True(t, bytes.HasPrefix(stored, chunk[:changeset.DiffChunkLen]), "clearing receipts preserves the code bytes in the first chunk")
 	after, found, err := changeset.ReadDiffSet(tx, block, hash)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Empty(t, after[kv.ReceiptDomain])
 	require.Equal(t, original.Diffs[kv.CodeDomain].GetDiffSet(), after[kv.CodeDomain])
+}
+
+func legacyStepZeroDiff(entries []kv.DomainEntryDiff) []byte {
+	if len(entries) == 0 {
+		return []byte{0, 0, 0, 0, 0}
+	}
+	// Each entry uses dictionary index zero for its previous step (step zero).
+	field := binary.BigEndian.AppendUint64([]byte{1}, ^uint64(0))
+	field = append(field, 0)
+	field = binary.BigEndian.AppendUint32(field, uint32(len(entries)))
+	for _, entry := range entries {
+		field = binary.BigEndian.AppendUint32(field, uint32(len(entry.Key)))
+		field = append(field, entry.Key...)
+		field = binary.BigEndian.AppendUint32(field, uint32(len(entry.Value)))
+		field = append(field, entry.Value...)
+		field = append(field, 0)
+	}
+	return field
 }
 
 func TestReadDiffSetHashesSkipsChunksWithoutCountKey(t *testing.T) {
