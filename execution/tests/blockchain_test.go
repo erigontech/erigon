@@ -2526,9 +2526,11 @@ func TestParallelStepEdgeFoldsMatchSerial(t *testing.T) {
 				config = libchain.AllProtocolChanges
 			}
 			ethconfig.Defaults.Sync.ExecWorkerCount = 4
-			opts := []execmoduletester.Option{execmoduletester.WithKey(keys[0]),
+			opts := []execmoduletester.Option{
+				execmoduletester.WithKey(keys[0]),
 				execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc, GasLimit: 60_000_000}),
-				execmoduletester.WithStepSize(8)}
+				execmoduletester.WithStepSize(8),
+			}
 			if bal {
 				opts = append(opts, execmoduletester.WithExperimentalBAL())
 			}
@@ -2610,8 +2612,10 @@ func TestParallelCounterChainMatchesSerial(t *testing.T) {
 				config = libchain.AllProtocolChanges
 			}
 			ethconfig.Defaults.Sync.ExecWorkerCount = 4
-			opts := []execmoduletester.Option{execmoduletester.WithKey(keys[0]),
-				execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc, GasLimit: 60_000_000})}
+			opts := []execmoduletester.Option{
+				execmoduletester.WithKey(keys[0]),
+				execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc, GasLimit: 60_000_000}),
+			}
 			if bal {
 				opts = append(opts, execmoduletester.WithExperimentalBAL())
 			}
