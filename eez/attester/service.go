@@ -313,11 +313,12 @@ func (ss *session) tip() (uint64, common.Hash, common.Hash) {
 
 // handle answers f, ctx being the operation's; done ends the stream.
 func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb.ServerFrame, bool) {
+	const notSupported = "operation not supported"
 	if f.GetKind() == nil {
 		// Refused ahead of the session checks: an operation newer than this
 		// build decodes into unknown fields, and its session rules are unknown.
 		// A frame of no operation at all is answered alike but is malformed.
-		err := unsupported("operation not supported")
+		err := unsupported(notSupported)
 		if len(f.ProtoReflect().GetUnknown()) == 0 {
 			err = &refusal{code: codes.Unimplemented, err: errors.New("frame without an operation"), malformed: true}
 		}
@@ -344,7 +345,7 @@ func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb
 	case *provepb.ClientFrame_Finalize:
 		return ss.finalize(ctx, f, k.Finalize)
 	default:
-		return ss.reject(f, true, unsupported("operation not supported")), false
+		return ss.reject(f, true, unsupported(notSupported)), false
 	}
 }
 
