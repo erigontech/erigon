@@ -76,3 +76,9 @@ func TestGraphBuildReusesArena(t *testing.T) {
 	t.Logf("unfolds %.0f, allocs per build %.0f", unfolds, allocs)
 	require.Less(t, allocs, unfolds/10)
 }
+
+func TestFoldArenasOutliveTheTrie(t *testing.T) {
+	f := takeArenas()
+	f.release()
+	require.Same(t, f, takeArenas())
+}

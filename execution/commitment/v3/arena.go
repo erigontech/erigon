@@ -125,10 +125,30 @@ func (a *graphArena) reset() {
 	}
 }
 
-// foldArenas keeps graph storage of one Trie across rounds: one arena for the account graph and one per storage worker.
+// foldArenas keeps graph storage across folds: one arena for the account graph and one per storage worker.
 type foldArenas struct {
 	account graphArena
 	storage []*graphArena
+}
+
+// spareArenas hands graph storage from one fold to the next. It is not kept on the Trie: a Trie lives for one block.
+var spareArenas = make(chan *foldArenas, 1)
+
+func takeArenas() *foldArenas {
+	select {
+	case f := <-spareArenas:
+		return f
+	default:
+		return new(foldArenas)
+	}
+}
+
+// release hands f to the next fold; f must be reset and unused.
+func (f *foldArenas) release() {
+	select {
+	case spareArenas <- f:
+	default:
+	}
 }
 
 func (f *foldArenas) accountArena() *graphArena {
