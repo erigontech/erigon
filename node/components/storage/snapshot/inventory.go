@@ -293,6 +293,18 @@ func (inv *Inventory) IsProducing(name string) bool {
 	return ok && (s.producers > 0 || len(s.inFlux) > 0)
 }
 
+// IsWriting reports whether a local producer is part-way through writing a
+// member of this file's set. Unlike IsProducing it says nothing about a member
+// removed with intent to rebuild: that hole stays until something fills it, and
+// a rebuild that never runs would otherwise defer the set's complete members
+// forever. Ask this before hashing bytes, IsProducing before fetching a name.
+func (inv *Inventory) IsWriting(name string) bool {
+	inv.mu.RLock()
+	defer inv.mu.RUnlock()
+	s, ok := inv.sets[fluxKeyOf(name)]
+	return ok && s.producers > 0
+}
+
 // MarkProducing records that a local producer has started writing a member.
 // Nothing may mint a torrent over the set or advertise it until the matching
 // ClearProducing: a hash taken while the bytes are still moving describes a

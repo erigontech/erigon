@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
 // writeSeeded puts a data file and its metainfo sidecar under snapDir.
@@ -84,4 +85,56 @@ func TestAlreadySeededSkipsAFileThatIsGone(t *testing.T) {
 
 	require.True(t, alreadySeeded(snapDir, relPath, map[string]struct{}{}),
 		"a file the trim already deleted must not be handed to the downloader")
+}
+
+// stalledHoleInventory is a set whose rebuild never ran: a member was removed
+// with intent to rebuild, so the set is in flux, but no producer is writing.
+type stalledHoleInventory struct{}
+
+func (stalledHoleInventory) IsWriting(string) bool { return false }
+
+// writingInventory is a set a producer is part-way through.
+type writingInventory struct{}
+
+func (writingInventory) IsWriting(string) bool { return true }
+
+// A set member whose bytes are complete must still get its sidecar when a
+// sibling is missing and nothing is rebuilding it. The sidecar is what puts a
+// file in a manifest, so a member left without one is unadvertisable for as
+// long as the hole stays open — which is forever once the rebuild has stalled.
+func TestSeedDecision_AStalledSiblingDoesNotDeferACompleteMember(t *testing.T) {
+	t.Parallel()
+	const relPath = "v1.1-004140-004150-transactions.seg"
+	snapDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(snapDir, relPath), []byte("data"), 0o644))
+
+	entry := &snapshot.FileEntry{Name: relPath, Local: true}
+	action, got := seedDecision(stalledHoleInventory{}, snapDir, entry, map[string]struct{}{})
+	require.Equal(t, seedQueue, action, "a complete member of a set with a stalled hole must be seeded")
+	require.Equal(t, relPath, got)
+}
+
+// Bytes a producer is still writing must not be hashed: the torrent would
+// describe a file that does not exist once the remaining writes land.
+func TestSeedDecision_DefersWhileAProducerIsWriting(t *testing.T) {
+	t.Parallel()
+	const relPath = "v1.1-004140-004150-transactions.seg"
+	snapDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(snapDir, relPath), []byte("data"), 0o644))
+
+	entry := &snapshot.FileEntry{Name: relPath, Local: true}
+	action, _ := seedDecision(writingInventory{}, snapDir, entry, map[string]struct{}{})
+	require.Equal(t, seedSkip, action, "a member whose bytes are still moving must not be hashed")
+}
+
+// Disk is authoritative: an entry nothing backs must be dropped rather than
+// handed to the downloader, whose batch lstat would reject every file with it.
+func TestSeedDecision_ForgetsAnEntryDiskNoLongerBacks(t *testing.T) {
+	t.Parallel()
+	const relPath = "v1.1-004140-004150-transactions.seg"
+	snapDir := t.TempDir()
+
+	entry := &snapshot.FileEntry{Name: relPath, Local: true}
+	action, _ := seedDecision(stalledHoleInventory{}, snapDir, entry, map[string]struct{}{})
+	require.Equal(t, seedSkip, action, "alreadySeeded already treats a missing file as nothing to seed")
 }

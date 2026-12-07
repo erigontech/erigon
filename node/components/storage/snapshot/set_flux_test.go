@@ -125,3 +125,34 @@ func TestInventory_FluxSurvivesARespellingOfTheName(t *testing.T) {
 		t.Errorf("IsProducing(%q) = true after the member came back; the set is stuck in flux and can never be advertised", prefixed)
 	}
 }
+
+// Minting a torrent is unsafe only while a producer's writes are still
+// landing: a hash taken over moving bytes describes a file that will not
+// exist. A member removed with intent to rebuild is a hole in the set, not a
+// write in progress, and nothing closes that hole if the rebuild never runs.
+// Deferring on it silences the seed of every sibling whose bytes are already
+// complete, so the two questions are asked separately.
+func TestInventory_AStalledRebuildIsNotAWriteInProgress(t *testing.T) {
+	inv := NewInventory()
+	members := memberNames(t, acctKV, RolePrimary, RoleAccessor)
+	addLocal(t, inv, members...)
+
+	accessor := members[len(members)-1]
+	inv.RemoveFile(accessor)
+
+	if !inv.IsProducing(acctKV) {
+		t.Fatalf("IsProducing(%q) = false; the set still has a hole to fill", acctKV)
+	}
+	if inv.IsWriting(acctKV) {
+		t.Errorf("IsWriting(%q) = true; no producer is writing this set", acctKV)
+	}
+
+	inv.MarkProducing(acctKV)
+	if !inv.IsWriting(acctKV) {
+		t.Errorf("IsWriting(%q) = false while a producer is writing its set", acctKV)
+	}
+	inv.ClearProducing(acctKV)
+	if inv.IsWriting(acctKV) {
+		t.Errorf("IsWriting(%q) = true after the producer finished", acctKV)
+	}
+}

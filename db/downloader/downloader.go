@@ -2867,8 +2867,19 @@ func (d *Downloader) ComingByName(name string) bool {
 	// Keyed by the path relative to the snapshots root, which is what a
 	// torrent's own metadata name holds: bare for a top-level file,
 	// subdir-prefixed for one that lives in a subdirectory.
-	_, ok := d.torrentsByName[snapshotNameKey(name)]
-	return ok
+	t, ok := d.torrentsByName[snapshotNameKey(name)]
+	if !ok {
+		return false
+	}
+	// A closed torrent delivers nothing. Callers defer to the download
+	// instead of producing the file themselves, so a registration that
+	// outlives its fetch leaves the name to be filled by nobody.
+	select {
+	case <-t.Closed():
+		return false
+	default:
+		return true
+	}
 }
 
 func (d *Downloader) DropTorrentByName(name string) {

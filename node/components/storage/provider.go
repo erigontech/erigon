@@ -645,36 +645,18 @@ func (p *Provider) Initialize(deps Deps) error {
 				var toSeed []string
 				queued := make(map[string]struct{})
 				visit := func(e *snapshot.FileEntry) {
-					if e == nil || !e.Local {
-						return
-					}
-					// A local producer is still writing this one. Seeding
-					// mints a torrent over whatever is on disk now, and the
-					// producer's remaining writes would leave the node
-					// serving a file that fails its own hash. The scan runs
-					// again every 10s, so this is a deferral.
-					if inv.IsProducing(e.Name) {
-						return
-					}
-					relPath := snapshot.RelPathForName(e.Name)
-					if alreadySeeded(snapDir, relPath, queued) {
-						return
-					}
-					// An entry marked Local whose file is gone — a merge
-					// superseded it, or something removed it out of band —
-					// must not reach the downloader: Seed's lstat would
-					// fail and take the whole batch with it. Disk is
-					// authoritative, so drop the entry.
-					if _, err := os.Lstat(filepath.Join(snapDir, relPath)); os.IsNotExist(err) {
+					action, relPath := seedDecision(inv, snapDir, e, queued)
+					switch action {
+					case seedForget:
 						p.logger.Debug("[snapshots] inventory entry missing on disk; removing", "name", e.Name)
 						inv.RemoveFile(e.Name)
-						return
+					case seedQueue:
+						if e.State == snapshot.LifecycleAdvertisable {
+							p.logger.Warn("[snapshots] advertised file has no metainfo; re-seeding", "name", relPath)
+						}
+						queued[relPath] = struct{}{}
+						toSeed = append(toSeed, relPath)
 					}
-					if e.State == snapshot.LifecycleAdvertisable {
-						p.logger.Warn("[snapshots] advertised file has no metainfo; re-seeding", "name", relPath)
-					}
-					queued[relPath] = struct{}{}
-					toSeed = append(toSeed, relPath)
 				}
 				for _, domain := range snapshot.AllDomains {
 					for _, e := range inv.AllDomainFiles(domain) {
