@@ -193,9 +193,9 @@ func (p *branchPrefetcher) put(key, data []byte, step kv.Step, refs *pathLeafRef
 	} else {
 		data = data[:0:0]
 	}
-	r := prefetchedRecord{data: data, step: step}
-	s.records[unsafe.String(unsafe.SliceData(key), len(key))] = r
-	p.bytes.Add(r.size(string(key)))
+	r, k := prefetchedRecord{data: data, step: step}, unsafe.String(unsafe.SliceData(key), len(key))
+	s.records[k] = r
+	p.bytes.Add(r.size(k))
 	s.mu.Unlock()
 	if n := refs.add(key, data); n > 0 {
 		p.bytes.Add(int64(32 * n)) // charged now, so the cap counts hashes that set publishes later

@@ -489,3 +489,21 @@ func TestStopKeepsPublishedParentRecords(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, []byte("parent-record"), data)
 }
+
+func TestBranchPrefetcherAllocatesPerChunkNotPerRecord(t *testing.T) {
+	keys := make([][]byte, 4096)
+	for i := range keys {
+		keys[i] = binary.BigEndian.AppendUint32(make([]byte, 36, 40), uint32(i)) // storage branch keys are longer than 32 bytes
+	}
+	data := []byte("branch-record")
+	block := func() {
+		p := newPrefetchRecords()
+		for _, k := range keys {
+			p.put(k, data, 0, &pathLeafRefs{})
+		}
+		p.close()
+		p.recycle()
+	}
+	block()
+	require.Less(t, testing.AllocsPerRun(5, block), float64(len(keys)/8))
+}
