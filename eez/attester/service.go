@@ -317,8 +317,7 @@ func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb
 	if f.GetKind() == nil {
 		// Refused ahead of the session checks: an operation newer than this
 		// build decodes into unknown fields, and its session rules are unknown.
-		// A frame without unknown fields, of no operation at all, is refused
-		// with the same code but counts as malformed.
+		// Without unknown fields the frame carries no operation: malformed.
 		err := unsupported(notSupported)
 		if len(f.ProtoReflect().GetUnknown()) == 0 {
 			err = &refusal{code: codes.Unimplemented, err: errors.New("frame without an operation"), malformed: true}
