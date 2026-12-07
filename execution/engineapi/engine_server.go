@@ -1335,6 +1335,11 @@ func (e *EngineServer) parentLatestValidHash(ctx context.Context, parentHash com
 		if td := e.chainRW.GetTd(ctx, parentHash, blockNumber-1); td != nil && td.Cmp(e.config.TerminalTotalDifficulty) < 0 {
 			return &common.Hash{}, nil
 		}
+		// The terminal PoW block reaches the TTD, and a wrong payload number makes the TD lookup miss, so
+		// the stored parent's difficulty tells whether the latest valid ancestor is a PoW block.
+		if parent := e.chainRW.GetHeaderByHash(ctx, parentHash); parent != nil && !parent.Difficulty.IsZero() {
+			return &common.Hash{}, nil
+		}
 	}
 	if bad, lastValidHash, _ := e.blockDownloader.IsBadHeader(parentHash); bad {
 		return latestValidOrNull(lastValidHash), nil
