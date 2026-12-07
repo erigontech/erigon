@@ -593,7 +593,8 @@ func statefulGasCall(evm *EVM, callContext *CallContext, gas mdgas.MdGasCost, av
 	rules := evm.ChainRules()
 	callContext.newAccountCharged = false
 	if rules.IsEIP161Enabled() {
-		// The target is a BAL access even when no value moves and its emptiness is not read.
+		// The target is a BAL access even when no value moves and its emptiness is not read. A kept callee
+		// memo means an earlier call of this frame marked it, and a non-revertable mark is never undone.
 		if callContext.callee.addr != address {
 			evm.TransactionState().MarkAddressAccess(address, false)
 		}

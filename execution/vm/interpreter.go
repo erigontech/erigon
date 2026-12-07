@@ -116,6 +116,7 @@ type CallContext struct {
 	writeAdoption   bool
 	slots           frameSlots
 	callee          calleeMemo
+	calleeOff       bool // an opcode or gas-change hook may change the callee after its gas charge
 	Stack           Stack
 	addressWords    [addressWordCount]uint256.Int
 	addressWordsSet [addressWordCount]bool
@@ -261,6 +262,7 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.newAccountCharged = false
 	ctx.create = createGasPreparation{}
 	ctx.callee = calleeMemo{}
+	ctx.calleeOff = false
 	ctx.adoption = accounts.Code{}
 	ctx.slots.ok = [2]bool{}                 // the next frame may have another storage address
 	ctx.slots.key = [2]accounts.StorageKey{} // like cachedKey below: release the canon table entries
@@ -590,6 +592,9 @@ func (evm *EVM) runTraced(contract Contract, gas mdgas.MdGas, input []byte, read
 	)
 	_, callContext.slots.on = evm.intraBlockState.ReadStamp()
 	callContext.slots.misses = 0
+	if anyTrace && debug {
+		callContext.calleeOff = tracer.HasOpcodeHook() || tracer.HasGasChangeHook()
+	}
 
 	// Make sure the readOnly is only set if we aren't in readOnly yet.
 	// This makes also sure that the readOnly flag isn't removed for child calls.

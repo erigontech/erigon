@@ -242,11 +242,14 @@ func wipedFieldOutcome(s *TransactionState, addr accounts.Address) readPathOutco
 	return outcomeReturnZero
 }
 
-// ReusesCallee reports whether a frame may reuse the lookups of its earlier CALL to addr: nothing tracks code
-// access, and this tx has no create, self-destruct, account or code write of addr.
+// ReusesCallee reports whether a frame may reuse the lookups of its earlier CALL to addr: nothing tracks or
+// traces code access, and this tx has no create, self-destruct, account or code write of addr.
 func (ts *TransactionState) ReusesCallee(addr accounts.Address) bool {
+	if ts.codeAccess != nil || dbg.TraceTransactionIO {
+		return false
+	}
 	_, codeWritten := ts.writes.GetCode(addr)
-	return ts.codeAccess == nil && !codeWritten && !ts.wroteAccountLifecycle(addr)
+	return !codeWritten && !ts.wroteAccountLifecycle(addr)
 }
 
 // readCore drives the type-independent part of a versionMap-aware read

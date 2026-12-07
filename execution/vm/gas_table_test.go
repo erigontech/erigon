@@ -20,6 +20,7 @@
 package vm_test
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -101,6 +102,12 @@ var eip2200Tests = []struct {
 // them back as committed at tx 1. No SharedDomains / temporal DB is involved.
 func seedState(t testing.TB, rules *chain.Rules, seedFn func(seed *state.TransactionState)) *state.TransactionState {
 	t.Helper()
+	return seedStateWithReader(t, rules, seedFn, func(r state.StateReader) state.StateReader { return r })
+}
+
+// seedStateWithReader is seedState whose returned state reads through wrap.
+func seedStateWithReader(t testing.TB, rules *chain.Rules, seedFn func(seed *state.TransactionState), wrap func(state.StateReader) state.StateReader) *state.TransactionState {
+	t.Helper()
 	versionMap := state.NewVersionMap(nil)
 	seed := state.NewWithVersionMap(state.NewVersionedStateReader(0, state.ReadSet{}, versionMap, state.NewNoopReader()), versionMap)
 	seed.WithTxContext(0, 0)
@@ -110,7 +117,7 @@ func seedState(t testing.TB, rules *chain.Rules, seedFn func(seed *state.Transac
 	seed.FlushWritesToVersionMap(writes)
 	seed.Close()
 
-	s := state.NewWithVersionMap(state.NewVersionedStateReader(1, state.ReadSet{}, versionMap, state.NewNoopReader()), versionMap)
+	s := state.NewWithVersionMap(wrap(state.NewVersionedStateReader(1, state.ReadSet{}, versionMap, state.NewNoopReader())), versionMap)
 	s.WithTxContext(0, 1)
 	return s
 }
@@ -916,6 +923,94 @@ func TestRepeatedCallRunsCodeRestoredByAHook(t *testing.T) {
 	require.Equal(t, uint64(1), slot.Uint64(), "the second CALL must run the code restored by the hook")
 }
 
+// A hook that takes a snapshot before the first CALL and restores it before the second makes the callee cold
+// again, so the second CALL must pay the cold access again and add the callee to the access list.
+func TestRepeatedCallChargesColdAccessRestoredByAHook(t *testing.T) {
+	t.Parallel()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	callee := accounts.InternAddress(common.HexToAddress("0x2000"))
+	call := []byte{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH2), 0x20, 0x00, byte(vm.GAS), byte(vm.CALL), byte(vm.POP)}
+	vmctx := evmtypes.BlockContext{
+		CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
+		Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+			return nil
+		},
+	}
+	run := func(restore bool) (uint64, bool) {
+		s := seedState(t, vmctx.Rules(chain.AllProtocolChanges), func(seed *state.TransactionState) {
+			require.NoError(t, seed.CreateAccount(caller, true))
+			require.NoError(t, seed.SetCode(caller, slices.Concat(call, call), tracing.CodeChangeUnspecified))
+			require.NoError(t, seed.CreateAccount(callee, true))
+			require.NoError(t, seed.SetCode(callee, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+		})
+		defer s.Close()
+		snapshot, pops := -1, 0
+		hooks := &tracing.Hooks{OnOpcode: func(_ uint64, op byte, _, _ uint64, _ tracing.OpContext, _ []byte, depth int, _ error) {
+			if !restore || depth != 1 {
+				return
+			}
+			if snapshot < 0 {
+				snapshot = s.PushSnapshot()
+			}
+			if vm.OpCode(op) == vm.POP {
+				if pops++; pops == 1 {
+					s.RevertToSnapshot(snapshot, nil)
+				}
+			}
+		}}
+		evm := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, chain.AllProtocolChanges, vm.Config{Tracer: hooks})
+		_, gas, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+		return gas.Execution, s.AddressInAccessList(callee)
+	}
+	gas, _ := run(false)
+	restoredGas, warm := run(true)
+	require.Equal(t, gas-(params.ColdAccountAccessCostEIP8038-params.WarmStorageReadCostEIP2929), restoredGas)
+	require.True(t, warm, "the second CALL must add the callee to the access list")
+}
+
+type codeAccessCounter struct {
+	state.StateReader
+	accesses map[accounts.Address]int
+}
+
+func (r *codeAccessCounter) OnCodeAccess(addr accounts.Address, _ []byte) { r.accesses[addr]++ }
+
+// A reader that tracks code access must see the callee's code on every CALL, so a repeated CALL does not
+// reuse the callee memo.
+func TestRepeatedCallReportsCodeAccessEveryTime(t *testing.T) {
+	t.Parallel()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	callee := accounts.InternAddress(common.HexToAddress("0x2000"))
+	call := []byte{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH2), 0x20, 0x00, byte(vm.GAS), byte(vm.CALL), byte(vm.POP)}
+	vmctx := evmtypes.BlockContext{
+		CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
+		Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+			return nil
+		},
+	}
+	run := func(calls int) int {
+		counter := &codeAccessCounter{accesses: map[accounts.Address]int{}}
+		s := seedStateWithReader(t, vmctx.Rules(chain.AllProtocolChanges), func(seed *state.TransactionState) {
+			require.NoError(t, seed.CreateAccount(caller, true))
+			require.NoError(t, seed.SetCode(caller, bytes.Repeat(call, calls), tracing.CodeChangeUnspecified))
+			require.NoError(t, seed.CreateAccount(callee, true))
+			require.NoError(t, seed.SetCode(callee, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+		}, func(r state.StateReader) state.StateReader {
+			counter.StateReader = r
+			return counter
+		})
+		defer s.Close()
+		evm := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, chain.AllProtocolChanges, vm.Config{})
+		_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+		return counter.accesses[callee]
+	}
+	once := run(1)
+	require.Positive(t, once)
+	require.Equal(t, 2*once, run(2))
+}
+
 // A call to the frame's previous callee reuses its lookups. It must charge the same gas and record the same
 // accesses as when a call to a precompile in between drops the memo.
 func TestRepeatedCallMatchesCallWithoutCalleeMemo(t *testing.T) {
@@ -959,7 +1054,7 @@ func TestRepeatedCallMatchesCallWithoutCalleeMemo(t *testing.T) {
 		require.NoError(t, err)
 		reads := s.Reads()
 		var accesses []string
-		for _, addr := range []accounts.Address{target, reverting, delegated} {
+		for _, addr := range []accounts.Address{caller, target, reverting, delegated} {
 			accesses = append(accesses, fmt.Sprintf("%x accessed=%t warm=%t", addr.Value(), s.AccessedAddr(addr), s.AddressInAccessList(addr)))
 			reads.ScanAddr(addr, func(path state.AccountPath, key accounts.StorageKey, _ *state.ReadHeader) {
 				accesses = append(accesses, fmt.Sprintf("%x %v %x", addr.Value(), path, key.Value()))
@@ -979,4 +1074,57 @@ func TestRepeatedCallMatchesCallWithoutCalleeMemo(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The callee adopts other code in the first CALL and its original code in the second, which removes
+// the code write. No tracer is set, so only the gas function decides whether the memo is reused.
+func TestRepeatedCallRunsAdoptedAndRestoredCode(t *testing.T) {
+	t.Parallel()
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.BogotaTime = common.NewUint64(0)
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	callee := accounts.InternAddress(common.HexToAddress("0x2000"))
+	sourceA := accounts.InternAddress(common.HexToAddress("0x3000"))
+	sourceB := accounts.InternAddress(common.HexToAddress("0x3001"))
+	// adopter takes the code of 0x3000 + calldata[0], then increments its slot.
+	adopter := func(slot byte) []byte {
+		return []byte{
+			byte(vm.PUSH0), byte(vm.CALLDATALOAD), byte(vm.PUSH1), 248, byte(vm.SHR), byte(vm.PUSH2), 0x30, 0x00, byte(vm.ADD), byte(vm.SETCODEFROM), byte(vm.POP),
+			byte(vm.PUSH1), slot, byte(vm.SLOAD), byte(vm.PUSH1), 1, byte(vm.ADD), byte(vm.PUSH1), slot, byte(vm.SSTORE),
+		}
+	}
+	call := func(source byte) []byte {
+		return []byte{
+			byte(vm.PUSH1), source, byte(vm.PUSH0), byte(vm.MSTORE8),
+			byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH1), 1, byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH2), 0x20, 0x00, byte(vm.GAS), byte(vm.CALL), byte(vm.POP),
+		}
+	}
+	vmctx := evmtypes.BlockContext{
+		CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
+		Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+			return nil
+		},
+	}
+	s := seedState(t, vmctx.Rules(cfg), func(seed *state.TransactionState) {
+		for addr, code := range map[accounts.Address][]byte{
+			caller: slices.Concat(call(1), call(0), call(0)),
+			callee: adopter(1), sourceA: adopter(1), sourceB: adopter(2),
+		} {
+			require.NoError(t, seed.CreateAccount(addr, true))
+			require.NoError(t, seed.SetCode(addr, code, tracing.CodeChangeUnspecified))
+			require.NoError(t, seed.SetNonce(addr, 1, tracing.NonceChangeUnspecified))
+		}
+	})
+	defer s.Close()
+	evm := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, cfg, vm.Config{})
+	_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	require.True(t, s.ReusesCallee(callee), "restoring the original code must remove the code write")
+	slot := func(n byte) uint64 {
+		v, err := s.GetState(callee, accounts.InternKey(common.Hash{31: n}))
+		require.NoError(t, err)
+		return v.Uint64()
+	}
+	require.Equal(t, uint64(2), slot(1), "the first and the third CALL run the original code")
+	require.Equal(t, uint64(1), slot(2), "the second CALL runs the adopted code")
 }
