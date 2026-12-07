@@ -314,7 +314,14 @@ func (ss *session) tip() (uint64, common.Hash, common.Hash) {
 // handle answers f, ctx being the operation's; done ends the stream.
 func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb.ServerFrame, bool) {
 	if f.GetKind() == nil {
-		return ss.reject(f, ss.owns(f), operationless(f)), false
+		// Refused ahead of the session checks: an operation newer than this
+		// build decodes into unknown fields, and its session rules are unknown.
+		// A frame of no operation at all is answered alike but is malformed.
+		err := unsupported("operation not supported")
+		if len(f.ProtoReflect().GetUnknown()) == 0 {
+			err = &refusal{code: codes.Unimplemented, err: errors.New("frame without an operation"), malformed: true}
+		}
+		return ss.reject(f, ss.owns(f), err), false
 	}
 	if !ss.bound {
 		if b := f.GetBegin(); b != nil {
@@ -344,16 +351,6 @@ func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb
 // owns reports whether f names the stream's session.
 func (ss *session) owns(f *provepb.ClientFrame) bool {
 	return bytes.Equal(f.GetSessionId(), ss.id) && f.GetEpoch() == epoch
-}
-
-// operationless refuses f, a frame without a kind, as unsupported: an
-// operation newer than this build decodes into unknown fields. A frame of no
-// operation at all is answered alike but counts as malformed.
-func operationless(f *provepb.ClientFrame) error {
-	if len(f.ProtoReflect().GetUnknown()) > 0 {
-		return unsupported("operation not supported")
-	}
-	return &refusal{code: codes.Unimplemented, err: errors.New("frame without an operation"), malformed: true}
 }
 
 func (ss *session) begin(f *provepb.ClientFrame, b *provepb.Begin) *provepb.ServerFrame {
