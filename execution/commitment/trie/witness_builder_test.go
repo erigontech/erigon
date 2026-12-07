@@ -6,6 +6,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment/witness/opstream"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -49,6 +51,9 @@ func TestBlockWitnessBlindedBranch(t *testing.T) {
 	state.Update([]byte{0x10}, bytes.Repeat([]byte{0x01}, 40))
 	state.Update([]byte{0x11}, []byte{0x02})
 	state.Update([]byte{0x20}, []byte{0x99})
+	// The extra shared nibbles put an extension above this blinded branch.
+	state.Update([]byte{0x30, 0x00}, bytes.Repeat([]byte{0x03}, 40))
+	state.Update([]byte{0x30, 0x01}, []byte{0x04})
 	wantRoot := state.Hash()
 
 	retain := NewRetainList(0)
@@ -60,11 +65,30 @@ func TestBlockWitnessBlindedBranch(t *testing.T) {
 
 	_, found := rebuilt.Get([]byte{0x10})
 	require.False(t, found)
+	_, found = rebuilt.Get([]byte{0x30, 0x00})
+	require.False(t, found)
 	value, found := rebuilt.Get([]byte{0x20})
 	require.True(t, found)
 	require.Equal(t, []byte{0x99}, value)
 	require.Equal(t, wantRoot, rebuilt.Hash())
 	rebuilt.Reset()
+	require.Equal(t, wantRoot, rebuilt.Hash())
+}
+
+func TestBlockWitnessEmbeddedRoot(t *testing.T) {
+	state := newEmpty()
+	state.Update([]byte{0x10}, []byte{0x01})
+	state.Update([]byte{0x20}, []byte{0x02})
+	wantRoot := state.Hash()
+
+	witness, err := state.ExtractWitness(false, nil)
+	require.NoError(t, err)
+	rebuilt, err := BuildTrieFromWitness(witness, false)
+	require.NoError(t, err)
+
+	ref := rebuilt.RootNode.reference()
+	require.NotEmpty(t, ref)
+	require.Less(t, len(ref), length.Hash)
 	require.Equal(t, wantRoot, rebuilt.Hash())
 }
 
@@ -106,12 +130,22 @@ func TestBlockWitnessAccount(t *testing.T) {
 
 func TestBlockWitnessEmbeddedStorageRoot(t *testing.T) {
 	const accountKey = 0xab
-	for name, slots := range map[string][]byte{"leaf root": {0x10}, "branch root": {0x10, 0x20}} {
+	for name, tc := range map[string]struct {
+		slots []byte
+		code  []byte
+	}{
+		"leaf root":   {slots: []byte{0x10}},
+		"branch root": {slots: []byte{0x10, 0xf0}, code: []byte{0x60, 0x00}},
+	} {
 		t.Run(name, func(t *testing.T) {
 			state := newEmpty()
 			account := accounts.NewAccount()
+			account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(tc.code))
 			state.UpdateAccount([]byte{accountKey}, &account)
-			for i, slot := range slots {
+			if tc.code != nil {
+				require.NoError(t, state.UpdateAccountCode([]byte{accountKey}, tc.code))
+			}
+			for i, slot := range tc.slots {
 				state.Update([]byte{accountKey, slot}, []byte{byte(i + 1)})
 			}
 			wantStateRoot := state.Hash()
@@ -136,6 +170,14 @@ func TestBlockWitnessEmbeddedStorageRoot(t *testing.T) {
 			if got := rebuilt.Hash(); got != wantStateRoot {
 				t.Errorf("state root = %x, want %x", got, wantStateRoot)
 			}
+			for i, slot := range tc.slots {
+				value, found := rebuilt.Get([]byte{accountKey, slot})
+				require.True(t, found, "slot %x", slot)
+				require.Equal(t, []byte{byte(i + 1)}, value, "slot %x", slot)
+			}
+			code, found := rebuilt.GetAccountCode([]byte{accountKey})
+			require.True(t, found)
+			require.Equal(t, tc.code, code)
 		})
 	}
 }

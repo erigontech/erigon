@@ -164,8 +164,8 @@ Let's say that we would like to split the ordered sequence of 32 key-value pairs
 would then like to compute the hashes (there might be more than one hash per chunk) of each chunk separately. After
 that, we would like to combine the hashes of the chunks into the root hash.
 
-Our approach would be to generate some additional information, which we will call "structural information", for each
-chunk, as well as for the composition of chunks. This structural information can be a sequence of these "opcodes":
+The following opcodes describe each chunk and how to combine chunks in the retired trie builder's design.
+Its `LEAFHASH`, `EXTENSIONHASH`, and `BRANCHHASH` operations computed a node's hash without retaining the node.
 
 1. `LEAF length-of-key`
 2. `LEAFHASH length-of-key`
@@ -273,8 +273,10 @@ HASH 1
 BRANCH 0123
 ```
 
-Erigon rebuilds a trie from witness opcodes in
-[execution/commitment/trie/trie_from_witness.go](../../execution/commitment/trie/trie_from_witness.go).
+The current witness format uses `OpHash` for a subtree supplied by hash. The decoder returns an error for a branch
+with an empty child mask or an operator with missing stack operands. See the
+[witness operators](../../execution/commitment/witness/opstream/witness_operators.go) and the
+[witness decoder](../../execution/commitment/trie/trie_from_witness.go).
 
 ### Multiproofs
 
@@ -418,24 +420,16 @@ model, computing Merkle Patricia tree from part of data is a very commonly used 
 Resolution" because it normally arises from a need to look up (resolve) some keys and corresponding values, and later
 update them, thus requiring recomputation of the Merkle Patricia tree root.
 
-We can use the concept of Multiproofs to define the resolution operation. If we have a set of key-value pairs, and we
-need to "resolve" them, we effectively need to produce a multiproof for the given set of key-value pairs. To produce
-such multiproof, we can use the algorithm for generating the structural information from the sequence of keys. However,
-within the algorithm, choices need to be made between emitting `BRANCHHASH` and `BRANCH` opcodes (or, similarly,
-between `LEAF` and `LEAFHASH`, and between `EXTENSION` and `EXTENSIONHASH`). Such choices are conceptually simple to
-make - if max common prefix is also a prefix of any of the keys we are trying to resolve,
-`BRANCH` should be emitted, otherwise, `BRANCHHASH` should be emitted. However, in order to make these choices
-efficiently, the set of keys being resolved will be converted into a sorted list. Then, at each point when the algorithm
-processes a key, it maintains references to two consecutive keys from that sorted list - one "LTE" (Less Than or Equal
-to the currently processed key), and another "GT" (Greater Than the currently processed key). If max common prefix is
-also prefix of either LTE or GT, then `BRANCH` opcode is emitted, otherwise, `BRANCHHASH` opcode is emitted. This is
-implemented by the test type `RetainList` in [execution/commitment/trie/retain_list_test.go](../../execution/commitment/trie/retain_list_test.go); production code takes any `RetainDecider` from [execution/commitment/trie/retain_list.go](../../execution/commitment/trie/retain_list.go)
+To resolve a set of keys, the retired builder produced a multiproof. As it scanned the trie in key order, it tracked
+the last requested key at or below the current key (LTE) and the next requested key above it (GT). If either key
+started with the current branch prefix, the builder emitted `BRANCH` to retain the node. Otherwise it emitted
+`BRANCHHASH`. It used the same rule for leaves and extensions. The trie tests use this prefix lookup to select
+witness paths with [RetainList](../../execution/commitment/trie/retain_list_test.go).
 
 ### Extension of the structure to support contracts with contract storage
 
-When it is required to construct tries containing accounts as well as contract storage, and contract code, the set of
-opcodes making up the structural information need to be extended by four more. Apart from that, a new input sequence (
-tape) is added, containing the bytecodes of contracts.
+For accounts, contract storage, and contract code, the historical design added the following opcodes and a tape
+containing contract bytecode.
 
 8. `CODE`
 9. `CODEHASH`
@@ -450,9 +444,8 @@ also pushes the hash of the byte code onto the hash stack.
 the node stack.
 
 `ACCOUNTLEAF` opcode is similar to `LEAF`. It consumes the next item from the key tape. The rest of the semantics
-depends on the value of the `field-set`. Field set can be represented by a bitmask. In that case, bit 0 would
-correspond to field 0, bit 1 (number 2) - to field 1, bit 2 (number 4) - to field 2. Currently, field 0 means account
-nonce, field 1 means account balance, field 2 means contract storage, field 3 means contract code.
+depends on the value of the `field-set`. In this design, bits 0 through 3 represented the account nonce, account
+balance, contract storage, and contract code, respectively.
 
 * If field 0 is present in the `field-set`, the opcode consumes one item from the nonce tape (tape 0), otherwise it
   assumes default nonce (zero). This becomes the nonce of the newly created account/contract node.
