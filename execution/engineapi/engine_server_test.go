@@ -547,6 +547,33 @@ func TestBadDescendantsRefreshLatestValidHash(t *testing.T) {
 	}
 }
 
+func TestForkchoiceRefreshesLatestValidHashAcrossUncachedParent(t *testing.T) {
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: preCancunChainConfig()}))
+	chain, err := m.GenerateChain(4, nil)
+	require.NoError(t, err)
+	ancestor, rejected, intermediate, head := chain.Blocks[0], chain.Blocks[1], chain.Blocks[2], chain.Blocks[3]
+	srv := newEngineServerWithReorgDepth(t, m, m.ExecModule, 2)
+	srv.blockDownloader.ReportBadHeaderWithParent(rejected.Hash(), ancestor.Hash(), engine_block_downloader.ValidAncestor{}, "invalid block")
+
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteBlock(tx, intermediate); err != nil {
+			return err
+		}
+		return rawdb.WriteBlock(tx, head)
+	}))
+	// The first call walks the stored headers to the rejected block. The second uses the cached head.
+	for range 2 {
+		status := forkchoiceV2AndWait(t, srv, head.Hash())
+		require.Equal(t, engine_types.InvalidStatus, status.Status)
+		require.Nil(t, status.LatestValidHash)
+	}
+
+	require.Equal(t, engine_types.ValidStatus, newPayloadV2(t, srv, ancestor).Status)
+	status := forkchoiceV2AndWait(t, srv, head.Hash())
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Equal(t, new(ancestor.Hash()), status.LatestValidHash)
+}
+
 func TestForkchoiceRetriesDownloadedAncestorLookup(t *testing.T) {
 	m := execmoduletester.New(t,
 		execmoduletester.WithGenesisSpec(&types.Genesis{Config: preCancunChainConfig(), Difficulty: uint256.NewInt(1)}),

@@ -1400,6 +1400,7 @@ func (e *EngineServer) HandleForkChoice(
 	if status == execmodule.ExecutionStatusMissingSegment && result.MissingHash != (common.Hash{}) {
 		if entry, bad := e.blockDownloader.BadHeader(result.MissingHash); bad {
 			ancestor, lookupErr := e.blockDownloader.ValidAncestorForBadPayload(ctx, entry, common.Hash{})
+			ancestor.BadAncestorHash = result.MissingHash
 			return e.recordBadBlock(headerHash, header.ParentHash, ancestorRejected(result.MissingHash, entry.ValidationErr), ancestor, lookupErr)
 		}
 		if !e.test && e.blockDownloader.StartDownloading(result.MissingHash, nil, engine_block_downloader.FcuTrigger) {

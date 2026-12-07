@@ -145,6 +145,16 @@ func TestForkchoiceMissingSegmentOfBadBlockWithUnknownAncestor(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, engine_types.InvalidStatus, status.Status)
 	require.Nil(t, status.LatestValidHash)
+
+	// Execution confirmed the missing block's ancestor, but its header is unavailable.
+	// The immediate parent's cache entry already has the Engine API value.
+	confirmed, err := downloader.ResolveValidAncestor(t.Context(), parentHash)
+	require.NoError(t, err)
+	downloader.ReportBadHeaderWithParent(missingHash, parentHash, confirmed, "invalid block")
+	downloader.ReportBadHeader(head.ParentHash, &parentHash, "invalid block")
+	status = forkchoiceV2AndWait(t, srv, state.HeadHash)
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Equal(t, &parentHash, status.LatestValidHash)
 }
 
 func TestForkchoiceKnownBadHeadRefreshesLatestValidHash(t *testing.T) {

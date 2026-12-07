@@ -56,12 +56,16 @@ type BadHeaderEntry struct {
 	parentHash    common.Hash
 }
 
-// ValidAncestor retains the executor's hash until its header can be read. Once
-// encoded for the Engine API, the hash is zero for proof of work and the
-// ancestor's own hash for proof of stake. The zero value means unknown.
+// ValidAncestor keeps the evidence for a rejected block's latest valid ancestor.
+// The header determines the Engine API encoding of a confirmed hash. Proof of work
+// uses zero and proof of stake uses the ancestor's own hash. The zero value means unknown.
 type ValidAncestor struct {
 	hash    common.Hash
 	encoded bool
+
+	// BadAncestorHash is the cache key of a rejected block on the same branch.
+	// Forkchoice can establish this link across stored blocks that have no cache entry.
+	BadAncestorHash common.Hash
 }
 
 func encodedAncestor(hash *common.Hash) ValidAncestor {
@@ -135,8 +139,12 @@ func (e *EngineBlockDownloader) ReportBadHeaderWithParent(badHeader, parent comm
 	if parent != (common.Hash{}) {
 		entry.parentHash = parent
 	}
+	if ancestor.BadAncestorHash != (common.Hash{}) {
+		entry.ancestor.BadAncestorHash = ancestor.BadAncestorHash
+	}
 	if ancestor.encoded || (!entry.ancestor.encoded && ancestor.hash != (common.Hash{})) {
-		entry.ancestor = ancestor
+		entry.ancestor.hash = ancestor.hash
+		entry.ancestor.encoded = ancestor.encoded
 	}
 	e.badHeaders.Add(badHeader, entry)
 	return entry.ancestor.latestValidHash()
@@ -151,29 +159,52 @@ func (e *EngineBlockDownloader) BadHeader(hash common.Hash) (BadHeaderEntry, boo
 	return e.badHeaders.Get(hash)
 }
 
-// ValidAncestorForBadPayload follows cached bad parents until it finds a confirmed
-// ancestor or a parent whose validity can be checked.
+// ValidAncestorForBadPayload looks for an encoded hash in the bad-block cache
+// before asking execution to encode a confirmed hash or check a parent.
 func (e *EngineBlockDownloader) ValidAncestorForBadPayload(ctx context.Context, entry BadHeaderEntry, parent common.Hash) (ValidAncestor, error) {
-	if entry.parentHash != (common.Hash{}) {
-		parent = entry.parentHash
+	if entry.parentHash == (common.Hash{}) {
+		entry.parentHash = parent
 	}
-	// A full cache of bad parents can still lead to one uncached, valid parent.
-	for hops := 0; entry.ancestor == (ValidAncestor{}); hops++ {
-		if parent == (common.Hash{}) || hops > badHeaderCacheSize {
-			return ValidAncestor{}, nil
+	pending := []BadHeaderEntry{entry}
+	seen := make(map[common.Hash]bool)
+	var confirmed common.Hash
+	parentsToCheck := make([]common.Hash, 0, 1)
+	// The initial entry can be outside the cache. Bound the walk even if other
+	// requests replace entries while it runs.
+	for checked := 0; len(pending) > 0 && checked <= badHeaderCacheSize; checked++ {
+		last := len(pending) - 1
+		entry = pending[last]
+		pending = pending[:last]
+		if entry.ancestor.encoded {
+			return entry.ancestor, nil
 		}
-		var bad bool
-		entry, bad = e.BadHeader(parent)
-		if !bad {
-			latest, err := e.chainRW.KnownValidHash(ctx, parent)
+		if entry.ancestor.hash != (common.Hash{}) {
+			confirmed = entry.ancestor.hash
+		}
+		// A known bad ancestor proves the direct parent is also invalid. Either cache
+		// entry can learn the answer. Only a parent without that proof needs a validity check.
+		for _, hash := range [...]common.Hash{entry.parentHash, entry.ancestor.BadAncestorHash} {
+			if hash == (common.Hash{}) || seen[hash] {
+				continue
+			}
+			seen[hash] = true
+			if next, bad := e.BadHeader(hash); bad {
+				pending = append(pending, next)
+			} else if entry.ancestor.BadAncestorHash == (common.Hash{}) {
+				parentsToCheck = append(parentsToCheck, hash)
+			}
+		}
+	}
+	if confirmed != (common.Hash{}) {
+		return e.ResolveValidAncestor(ctx, confirmed)
+	}
+	for _, hash := range parentsToCheck {
+		latest, err := e.chainRW.KnownValidHash(ctx, hash)
+		if latest != nil || err != nil {
 			return encodedAncestor(latest), err
 		}
-		parent = entry.parentHash
 	}
-	if entry.ancestor.encoded {
-		return entry.ancestor, nil
-	}
-	return e.ResolveValidAncestor(ctx, entry.ancestor.hash)
+	return ValidAncestor{}, nil
 }
 
 func (e *EngineBlockDownloader) ResolveValidAncestor(ctx context.Context, hash common.Hash) (ValidAncestor, error) {
