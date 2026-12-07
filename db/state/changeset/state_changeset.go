@@ -388,7 +388,7 @@ func WriteDiffSet(tx kv.RwTx, blockNumber uint64, blockHash common.Hash, diffSet
 }
 
 func ReadDiffSet(tx kv.Tx, blockNumber uint64, blockHash common.Hash) ([kv.DomainLen][]kv.DomainEntryDiff, bool, error) {
-	data, found, err := readDiffSetBytes(tx, blockNumber, blockHash, nil)
+	data, _, found, err := readDiffSetBytes(tx, blockNumber, blockHash, false)
 	if err != nil || !found {
 		return [kv.DomainLen][]kv.DomainEntryDiff{}, found, err
 	}
@@ -402,8 +402,7 @@ func ReadDiffSet(tx kv.Tx, blockNumber uint64, blockHash common.Hash) ([kv.Domai
 // A domain keeps its on-disk encoding unless the rewrite removes or merges entries for it.
 // Pruned changesets stay pruned.
 func RewriteDiffSet(tx kv.RwTx, blockNumber uint64, hash common.Hash, first map[kv.Domain]kv.Step, last kv.Step, writes *StateChangeSet) error {
-	var storedChunks [][]byte
-	data, found, err := readDiffSetBytes(tx, blockNumber, hash, &storedChunks)
+	data, storedChunks, found, err := readDiffSetBytes(tx, blockNumber, hash, true)
 	if err != nil || !found {
 		return err
 	}
@@ -460,44 +459,45 @@ func ClearDomainDiffs(ctx context.Context, tx kv.RwTx, first map[kv.Domain]kv.St
 
 // A rewrite needs the original row boundaries because older writers used larger chunks.
 // The chunk slices share the copy in Go memory and stay valid across MDBX writes.
-func readDiffSetBytes(tx kv.Tx, blockNumber uint64, blockHash common.Hash, chunks *[][]byte) ([]byte, bool, error) {
+func readDiffSetBytes(tx kv.Tx, blockNumber uint64, blockHash common.Hash, collectChunks bool) ([]byte, [][]byte, bool, error) {
 	key := newDiffChunkKey(blockNumber, blockHash)
 	chunkCountBytes, err := tx.GetOne(kv.ChangeSets3, key[:diffSetKeyLen])
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	if len(chunkCountBytes) == 0 {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 	chunkCount, err := dbutils.DecodeBlockNumber(chunkCountBytes)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 
 	var data []byte
-	if chunks != nil {
-		*chunks = make([][]byte, chunkCount)
+	var chunks [][]byte
+	if collectChunks {
+		chunks = make([][]byte, chunkCount)
 	}
 	for i := range chunkCount {
 		binary.BigEndian.PutUint64(key[diffSetKeyLen:], i)
 		chunk, err := tx.GetOne(kv.ChangeSets3, key)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 		if len(chunk) == 0 {
-			return nil, false, nil
+			return nil, nil, false, nil
 		}
 		if i == 0 {
 			data = make([]byte, 0, len(chunk)*int(chunkCount))
 		}
 		start := len(data)
 		data = append(data, chunk...)
-		if chunks != nil {
-			(*chunks)[i] = data[start:]
+		if collectChunks {
+			chunks[i] = data[start:]
 		}
 	}
 
-	return data, true, nil
+	return data, chunks, true, nil
 }
 
 // ReadDiffSetHashes returns the hashes of the blocks at blockNumber that have a diffset.
