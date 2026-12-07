@@ -36,29 +36,24 @@ func newInvertedIndexPrefetcher(db kv.RoDB, table string, workers uint64) *inver
 	return &invertedIndexPrefetcher{db: db, table: table, workers: workers}
 }
 
-func (p *invertedIndexPrefetcher) open(ctx context.Context) error {
-	p.txs = make([]kv.Tx, 0, p.workers)
-	for range p.workers {
-		tx, err := p.db.BeginRo(kv.WithNonBlockingAcquire(ctx)) //nolint:gocritic // owned until the flush closes the prefetcher.
-		if err != nil {
-			p.close()
-			return err
-		}
-		p.txs = append(p.txs, tx)
-	}
-	return nil
-}
-
 func (p *invertedIndexPrefetcher) close() {
 	for _, tx := range p.txs {
 		tx.Rollback()
 	}
-	p.txs = nil
+	clear(p.txs)
+	p.txs = p.txs[:0]
 }
 
 func (p *invertedIndexPrefetcher) prefetch(ctx context.Context, pairs [][2][]byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	for len(p.txs) < min(int(p.workers), len(pairs)) {
+		tx, err := p.db.BeginRo(kv.WithNonBlockingAcquire(ctx)) //nolint:gocritic // owned until the flush closes the prefetcher.
+		if err != nil {
+			return err
+		}
+		p.txs = append(p.txs, tx)
 	}
 	parts := min(len(p.txs), len(pairs))
 	var g errgroup.Group

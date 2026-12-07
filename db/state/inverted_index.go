@@ -413,17 +413,21 @@ func (w *InvertedIndexBufferedWriter) flushIndex(ctx context.Context, tx kv.RwTx
 	return chunks.flush()
 }
 
+var iiPrefetchPairsPool = sync.Pool{New: func() any { return new([][2][]byte) }}
+
 func (w *InvertedIndexBufferedWriter) loadIndex(ctx context.Context, chunks *iiChunkWriter) error {
 	add := func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error { return chunks.add(k, v) }
 	if w.prefetcher == nil {
 		return w.index.Load(nil, "", add, etl.TransformArgs{Quit: ctx.Done()})
 	}
-	if err := w.prefetcher.open(ctx); err != nil {
-		w.logger.Warn("inverted index flush prefetch failed", "table", w.indexTable, "err", err)
-		return w.index.Load(nil, "", add, etl.TransformArgs{Quit: ctx.Done()})
-	}
 	defer w.prefetcher.close()
-	var pairs [][2][]byte
+	pooled := iiPrefetchPairsPool.Get().(*[][2][]byte)
+	pairs := (*pooled)[:0]
+	defer func() {
+		clear(pairs[:cap(pairs)]) // drop references into ETL buffers before pooling
+		*pooled = pairs[:0]
+		iiPrefetchPairsPool.Put(pooled)
+	}()
 	flush := func() error {
 		if err := w.prefetcher.prefetch(ctx, pairs); err != nil {
 			w.logger.Warn("inverted index flush prefetch failed", "table", w.indexTable, "err", err)

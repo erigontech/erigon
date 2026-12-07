@@ -54,7 +54,6 @@ func TestInvertedIndexPrefetchCursor(t *testing.T) {
 		{[]byte("uncommitted"), []byte("value")},
 	}
 	p := newInvertedIndexPrefetcher(db, kv.TblTracesToIdx, 3)
-	require.NoError(t, p.open(t.Context()))
 	defer p.close()
 	require.NoError(t, p.prefetch(t.Context(), pairs))
 	k, v, err = c.Current()
@@ -140,7 +139,6 @@ func TestInvertedIndexPrefetcherBatches(t *testing.T) {
 			}
 		}}
 		p := newInvertedIndexPrefetcher(db, "index", workers)
-		require.NoError(t, p.open(t.Context()))
 		defer p.close()
 		var pairs [][2][]byte
 		for key := range 7 {
@@ -204,7 +202,6 @@ func TestInvertedIndexPrefetcherErrorWaitsForReaders(t *testing.T) {
 					}
 				}}
 				p := newInvertedIndexPrefetcher(db, "index", 2)
-				require.NoError(t, p.open(ctx))
 				defer p.close()
 				done := make(chan error, 1)
 				go func() { done <- p.prefetch(ctx, [][2][]byte{{{0}, nil}, {{1}, nil}}) }()
@@ -234,7 +231,6 @@ func TestInvertedIndexPrefetcherCancellation(t *testing.T) {
 			}}
 		}}
 		p := newInvertedIndexPrefetcher(db, "index", 1)
-		require.NoError(t, p.open(ctx))
 		defer p.close()
 		done := make(chan error, 1)
 		go func() { done <- p.prefetch(ctx, [][2][]byte{{{0}, nil}}) }()

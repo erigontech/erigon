@@ -1686,8 +1686,8 @@ func TestInvertedIndexPrefetchReuse(t *testing.T) {
 				cancel()
 				require.NoError(t, err)
 				require.Same(t, p, w.prefetcher)
-				require.EqualValues(t, txNum*tc.workers, cursor.prefetchCalls.Load())
-				require.EqualValues(t, txNum*tc.workers, cursor.rollbacks.Load())
+				require.EqualValues(t, txNum, cursor.prefetchCalls.Load(), "one key needs one reader")
+				require.EqualValues(t, txNum, cursor.rollbacks.Load())
 			}
 			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 				n, err := tx.Count(ii.KeysTable)
@@ -1756,6 +1756,7 @@ func TestInvertedIndexPrefetchReadLimit(t *testing.T) {
 			}
 			defer w.close()
 			require.NoError(t, w.Add(pairs[0][0], 0))
+			require.NoError(t, w.Add([]byte("key2"), 0)) // a second key needs a second reader
 			require.NoError(t, w.Flush(ctx, tx))
 			value, err := tx.GetOne(kv.TblTracesToIdx, pairs[0][0])
 			require.NoError(t, err)
