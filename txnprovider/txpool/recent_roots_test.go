@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"maps"
 	"math"
 	"testing"
 	"testing/synctest"
@@ -877,4 +878,49 @@ func TestFramePoolRecentRootIncompleteNotifications(t *testing.T) {
 			}
 		})
 	}
+}
+
+type countingView struct {
+	kvcache.CacheView
+	gets int
+}
+
+func (v *countingView) Get(k []byte) ([]byte, error) {
+	v.gets++
+	return v.CacheView.Get(k)
+}
+
+// A standalone pool reads each slot through a remote call under the pool lock.
+func TestFrameInvalidationReadsEachRecentRootOnce(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	slot := recentRootPoolSlot(t, sender, 10, 1)
+	var txns TxnSlots
+	txns.Append(slot, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+	ref := slot.frameValidation.RecentRoots[0]
+	writeCoreStorage(t, pool, types.FrameRecentRootVerifier, ref.StorageKey, ref.EntryHash[:])
+	for id, mt := range maps.Clone(pool.all.senderIDFrameTxn) {
+		pool.all.senderIDFrameTxn[id+1] = mt // a second pooled frame that uses the same root
+	}
+
+	change := newBlockChangeForAccounts(common.Hash{3}, 0)
+	change.ChangeBatch[0].SlotNumber = common.NewUint64(30)
+	change.ChangeBatch[0].Changes = []*remoteproto.AccountChange{{
+		Address: gointerfaces.ConvertAddressToH160(types.FrameRecentRootVerifier), Action: remoteproto.Action_STORAGE,
+	}}
+	coreDB, cache := pool.chainDB()
+	tx, err := coreDB.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	view, err := cache.View(ctx, tx)
+	require.NoError(t, err)
+	counting := &countingView{CacheView: view}
+	pool.lock.Lock()
+	parked, err := pool.invalidateFrames(change, counting)
+	pool.lock.Unlock()
+	require.NoError(t, err)
+	require.Empty(t, parked)
+	require.Equal(t, 1, counting.gets)
 }

@@ -77,6 +77,7 @@ func TestTxpoolAPIVersions(t *testing.T) {
 		{name: "version RPC failure", err: status.Error(codes.Unavailable, "backend unavailable"), wantErr: "could not get ETHBACKEND version"},
 		{name: "cancelled startup", version: current, cancelled: true, wantErr: "context canceled"},
 		{name: "legacy KV", version: current, kvVersion: &typesproto.VersionReply{Major: 7, Minor: 3, Patch: 3}, wantErr: "incompatible KV versions"},
+		{name: "KV with code in state changes", version: current, kvVersion: &typesproto.VersionReply{Major: 7, Minor: 5}, wantErr: "incompatible KV versions"},
 		{name: "KV patch difference", version: current, kvVersion: &typesproto.VersionReply{Major: currentKV.Major, Minor: currentKV.Minor, Patch: currentKV.Patch + 1}, wantErr: "label: txpool"},
 		{name: "KV version RPC failure", version: current, kvErr: status.Error(codes.Unavailable, "KV unavailable"), wantErr: "could not get KV version"},
 	} {

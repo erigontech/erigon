@@ -732,10 +732,6 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 		if err != nil {
 			tb.Fatal(err)
 		}
-
-		mock.StreamWg.Add(1)
-		mock.bgComponentsEg.Go(func() error { return mock.TxPool.Run(ctx) })
-		mock.StreamWg.Wait()
 	}
 
 	latestBlockBuiltStore := builder.NewLatestBlockBuiltStore()
@@ -897,6 +893,13 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 		execmodule.WithStateTransitionObserver(opt.stateTransitionObserver),
 	)
 	mock.ForkValidator = mock.ExecModule.ForkValidator()
+
+	// The pool reads state through mock.StateCache, which NewExecModule wires up.
+	if !cfg.TxPool.Disable {
+		mock.StreamWg.Add(1)
+		mock.bgComponentsEg.Go(func() error { return mock.TxPool.Run(ctx) })
+		mock.StreamWg.Wait()
+	}
 
 	mock.StreamWg.Add(1)
 	mock.bgComponentsEg.Go(func() error {

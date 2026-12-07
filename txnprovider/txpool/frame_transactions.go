@@ -714,8 +714,23 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch, view kv
 		codeAllowed[address] = allowed
 		return allowed, true, nil
 	}
+	type storageKey struct {
+		address common.Address
+		slot    common.Hash
+	}
+	// Frames share roots and nonce slots, and a standalone pool reads each slot remotely.
+	storageValues := make(map[storageKey][]byte)
 	storage := func(address common.Address, slot common.Hash) ([]byte, error) {
-		return view.Get(append(address[:], slot[:]...))
+		key := storageKey{address, slot}
+		if v, ok := storageValues[key]; ok {
+			return v, nil
+		}
+		v, err := view.Get(append(address[:], slot[:]...))
+		if err != nil {
+			return nil, err
+		}
+		storageValues[key] = v
+		return v, nil
 	}
 	var parked []*metaTxn
 	for _, mt := range p.all.senderIDFrameTxn {

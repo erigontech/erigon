@@ -236,15 +236,72 @@ func (db *commitOnSecondOpenDB) BeginTemporalRo(ctx context.Context) (kv.Tempora
 	return db.TemporalRoDB.BeginTemporalRo(ctx) //nolint:gocritic // the returned transaction is owned by the caller
 }
 
-// A standalone pool that falls behind reads the newer committed state; the next notification brings its accounts.
-func TestBlockStateAcceptsNewerCommitForCompleteBatch(t *testing.T) {
+// A cache that serves only the announced accounts reads code and storage from the
+// committed snapshot, so a newer commit would pair the announced account with newer code.
+func TestBatchOnlyBlockStateRejectsNewerCommit(t *testing.T) {
 	ctx, _, _, coreDB, _ := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 	require.NoError(t, coreDB.Update(ctx, func(tx kv.RwTx) error {
 		return tx.Put(kv.Sequence, kv.PlainStateVersion, binary.BigEndian.AppendUint64(nil, 2))
 	}))
-	tx, err := beginBlockState(ctx, coreDB, &remoteproto.StateChangeBatch{StateVersionId: 1}, true)
+	for _, incomplete := range []bool{false, true} {
+		tx, err := beginBlockState(ctx, coreDB, &remoteproto.StateChangeBatch{StateVersionId: 1, StateChangesIncomplete: incomplete}, true)
+		if err == nil {
+			tx.Rollback()
+		}
+		require.ErrorIs(t, err, errStateViewSuperseded, "incomplete=%v", incomplete)
+	}
+}
+
+// overlayCache serves the sender's account from a newer block than the database
+// snapshot, as an in-process cache does while execution is ahead of the pool.
+type overlayCache struct {
+	kvcache.Cache
+	address common.Address
+	account []byte
+}
+
+type overlayView struct {
+	kvcache.CacheView
+	address common.Address
+	account []byte
+}
+
+func (c *overlayCache) View(ctx context.Context, tx kv.TemporalTx) (kvcache.CacheView, error) {
+	view, err := c.Cache.View(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	return &overlayView{CacheView: view, address: c.address, account: c.account}, nil
+}
+
+func (v *overlayView) Get(k []byte) ([]byte, error) {
+	if bytes.Equal(k, v.address[:]) {
+		return v.account, nil
+	}
+	return v.CacheView.Get(k)
+}
+
+func TestIncompleteBatchReadsOnlyCommittedState(t *testing.T) {
+	ctx, pool, _, coreDB, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	committed := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(common.Ether), CodeHash: accounts.EmptyCodeHash}
+	writeTestSenderState(t, ctx, coreDB, pool.logger, sender, accounts.SerialiseV3(&committed), 1)
+	require.NoError(t, coreDB.Update(ctx, func(tx kv.RwTx) error {
+		return tx.Put(kv.Sequence, kv.PlainStateVersion, binary.BigEndian.AppendUint64(nil, 1))
+	}))
+	txn := newTestTxnSlot(1, 0, 1, 2, 100_000)
+	txn.IDHash = txn.Txn.Hash()
+	var txns TxnSlots
+	txns.Append(txn, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
 	require.NoError(t, err)
-	tx.Rollback()
-	_, err = beginBlockState(ctx, coreDB, &remoteproto.StateChangeBatch{StateVersionId: 1, StateChangesIncomplete: true}, true)
-	require.ErrorIs(t, err, errStateViewSuperseded)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	newer := committed
+	newer.Nonce = 5
+	pool._stateCache = &overlayCache{Cache: kvcache.NewLatestBatchCache(), address: sender, account: accounts.SerialiseV3(&newer)}
+	change := newBlockChangeForAccounts(common.Hash{1}, 0)
+	change.StateVersionId = 1
+	change.StateChangesIncomplete = true
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	require.Contains(t, pool.byHash, string(txn.IDHash[:]), "the committed state at the announced version has nonce 1")
 }
