@@ -212,7 +212,6 @@ func BenchmarkUint64ListRetainedPerCopy(b *testing.B) {
 	}
 	var copied, written uint64
 	for range b.N {
-		b.StopTimer()
 		before := heap()
 		dst := NewUint64ListSSZ(1 << 40)
 		src.CopyTo(dst)
@@ -224,7 +223,6 @@ func BenchmarkUint64ListRetainedPerCopy(b *testing.B) {
 		hashOrFatal(b, dst)
 		written = heap() - before
 		runtime.KeepAlive(dst)
-		b.StartTimer()
 	}
 	runtime.KeepAlive(src)
 	b.ReportMetric(float64(copied), "bytes-per-copy")
