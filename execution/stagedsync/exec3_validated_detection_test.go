@@ -2,6 +2,7 @@ package stagedsync
 
 import (
 	"fmt"
+	"sync/atomic"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -40,6 +41,7 @@ func newDetExecutor(t *testing.T, n int) *blockExecutor {
 		finalizedResults:    map[int]*execResult{},
 		coinbaseFlushedUpTo: -1,
 		execFailed:          make([]int, n),
+		noDeferredCredits:   make([]atomic.Bool, n),
 		poolTasks:           poolTasks,
 		writeChangedPrev:    map[int]*state.WriteSet{},
 		revalidate:          map[int]bool{},

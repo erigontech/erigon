@@ -2551,7 +2551,8 @@ type blockExecutor struct {
 	pool      *taskPool
 	// runInc[i] is the highest incarnation ever RUN for task i, enforcing that each
 	// execution uses a strictly ascending incarnation. Init -1.
-	runInc []atomic.Int64
+	runInc            []atomic.Int64
+	noDeferredCredits []atomic.Bool
 	// selfLoopDispatched guards against re-dispatching a task the self-loop worker
 	// already owns: the worker owns all re-execution, so the scheduler dispatches
 	// each task exactly once. Touched only on the exec-loop goroutine.
@@ -2881,7 +2882,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				}
 				credits = applied
 				if credits == nil {
-					txTask.NoDeferredCredits.Store(true)
+					be.noDeferredCredits[tx].Store(true)
 					be.validateTasks.clearComplete(tx)
 					be.signalSelfLoopReexec(tx, tx-1)
 					break
@@ -3623,6 +3624,7 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 		be.poolTasks = make([]*poolTask, len(be.tasks))
 		be.pool = pe.pool
 		be.runInc = make([]atomic.Int64, len(be.tasks))
+		be.noDeferredCredits = make([]atomic.Bool, len(be.tasks))
 		for i := range be.runInc {
 			be.runInc[i].Store(-1)
 		}

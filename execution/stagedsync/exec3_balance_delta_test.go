@@ -244,7 +244,17 @@ func TestParallelBalanceDeltaAbsentCreditReruns(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, blockResult)
 	require.NotContains(t, be.validateTasks.completeList(), 0, "the tx runs again")
-	require.True(t, be.tasks[0].NoDeferredCredits.Load(), "the next run does not defer credits")
+	require.True(t, be.noDeferredCredits[0].Load(), "the next run does not defer credits")
+}
+
+func TestParallelBalanceDeltaRerunReadsNoDeferredCredits(t *testing.T) {
+	pe, be := newPoolUnit(t, 3)
+	pt := newPoolUnitTask(be, 1)
+	require.True(t, pt.bumpInc(pe.pool))
+	require.False(t, pt.tv.NoDeferredCredits)
+	be.noDeferredCredits[1].Store(true)
+	require.True(t, pt.bumpInc(pe.pool))
+	require.True(t, pt.tv.NoDeferredCredits, "a re-run after a rejected credit does not defer credits")
 }
 
 func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
@@ -301,7 +311,7 @@ func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 	t.Run("sender rejected", func(t *testing.T) {
 		be, _ := run(t, false)
 		require.NotContains(t, be.validateTasks.completeList(), 0, "the tx runs again")
-		require.False(t, be.tasks[0].NoDeferredCredits.Load())
+		require.False(t, be.noDeferredCredits[0].Load())
 		reads := be.blockIO.ReadSet(0)
 		require.Equal(t, 1, reads.Len(), "the rejected attempt keeps exactly its recorded reads")
 		_, read := reads.GetBalance(recipient)

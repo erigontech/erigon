@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -199,7 +198,7 @@ type TxTask struct {
 	Tracer *calltracer.CallTracer
 	Trace  bool
 
-	NoDeferredCredits atomic.Bool
+	NoDeferredCredits bool
 
 	// Index and Incarnation are the parallel executor's per-dispatch fields; zero on
 	// serial, historical and standalone runs.
@@ -547,7 +546,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			if err != nil {
 				return evmtypes.ExecutionResult{}, err
 			}
-			if t.BlockState != nil && !rules.IsAmsterdam && t.Hooks == nil && !t.NoDeferredCredits.Load() {
+			if t.BlockState != nil && !rules.IsAmsterdam && t.Hooks == nil && !t.NoDeferredCredits {
 				ts.EnableDeferredCredits(message.From(), result.Coinbase)
 			}
 
