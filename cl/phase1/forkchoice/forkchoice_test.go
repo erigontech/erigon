@@ -18,6 +18,7 @@ package forkchoice
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime"
@@ -226,6 +227,8 @@ func TestGloasBlockEventUsesParentPayloadOptimism(t *testing.T) {
 			require.True(t, ok)
 			parent.Block.Body.SignedExecutionPayloadBid.Message.BlockHash = parentHash
 			child.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = parentHash
+			child.Block.Body.SignedExecutionPayloadBid.Message.BuilderIndex = 7
+			child.Block.Body.SignedExecutionPayloadBid.Message.BlockHash = common.Hash{0xb1}
 			status, recorded := store.RecordGloasPayloadResult(parentRoot, &cltypes.Eth1Block{BlockHash: parentHash}, tc.status, nil)
 			require.True(t, recorded)
 			require.Equal(t, tc.status, status)
@@ -238,9 +241,10 @@ func TestGloasBlockEventUsesParentPayloadOptimism(t *testing.T) {
 			require.NoError(t, err)
 			for len(events) > 0 {
 				if event := <-events; event.Event == beaconevents.StateBlock {
-					require.Equal(t, &beaconevents.BlockData{
-						Slot: child.Block.Slot, Block: childRoot, ExecutionOptimistic: tc.optimistic,
-					}, event.Data)
+					encoded, err := json.Marshal(event.Data)
+					require.NoError(t, err)
+					require.JSONEq(t, fmt.Sprintf(`{"slot":"%d","block":"%s","execution_optimistic":%t,"builder_index":"7","block_hash":"%s"}`,
+						child.Block.Slot, common.Hash(childRoot), tc.optimistic, common.Hash{0xb1}), string(encoded))
 					return
 				}
 			}
