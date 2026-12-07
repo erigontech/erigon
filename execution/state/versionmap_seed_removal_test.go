@@ -18,6 +18,7 @@ package state
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -318,16 +319,16 @@ func TestBALMarkedAccountReadsCommittedBaseOncePerBlock(t *testing.T) {
 	bal := types.BlockAccessList{{Address: a.Value(), BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(50)}}}}
 	vm := NewVersionMap(bal)
 	vm.SeedAddresses()
-	ibs := NewWithVersionMap(reader, vm)
-	defer ibs.Close()
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
 	for txIndex := 1; txIndex <= 5; txIndex++ {
-		startNoMaterializeTx(ibs, vm, txIndex)
-		_, err := ibs.GetCodeHash(a)
+		startNoMaterializeTx(ts, vm, txIndex)
+		_, err := ts.GetCodeHash(a)
 		require.NoError(t, err)
-		exists, err := ibs.Exist(a)
+		exists, err := ts.Exist(a)
 		require.NoError(t, err)
 		require.True(t, exists)
-		ibs.PublishOrigins()
+		ts.PublishOrigins()
 	}
 	require.Equal(t, 1, reader.reads)
 }
@@ -590,10 +591,10 @@ func TestSeededRemovalAtMarkerIndexStaysAbsent(t *testing.T) {
 
 	lc, _, _, _ := vm.AccountLifecycleAt(x, 1)
 	require.Equal(t, LifecycleAbsent, lc)
-	ibs := NewWithVersionMap(reader, vm)
-	defer ibs.Close()
-	ibs.SetTxContext(1, 1)
-	exists, err := ibs.Exist(x)
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 1)
+	exists, err := ts.Exist(x)
 	require.NoError(t, err)
 	require.False(t, exists)
 }
@@ -655,17 +656,17 @@ func TestInFlightFlushOfTheSeededRemovalKeepsItDone(t *testing.T) {
 			_, res, _ = vm.ReadBalance(x, 1)
 			require.Equal(t, MVReadResultDone, res.Status())
 
-			ibs := NewWithVersionMap(reader, vm)
-			defer ibs.Close()
-			ibs.SetTxContext(1, 1)
-			exists, err := ibs.Exist(x)
+			ts := NewWithVersionMap(reader, vm)
+			defer ts.Close()
+			ts.WithTxContext(1, 1)
+			exists, err := ts.Exist(x)
 			require.NoError(t, err)
-			require.False(t, ibs.HadInvalidRead(), "tx 1 waits for tx %d", ibs.DepTxIndex())
+			require.False(t, ts.HadInvalidRead(), "tx 1 waits for tx %d", ts.DepTxIndex())
 			require.False(t, exists)
 
 			vm.MarkWritesValidated(removal, nil)
 			vm.MarkWritesComplete(removal)
-			require.Equal(t, VersionValid, validateReads(vm, ibs, 1))
+			require.Equal(t, VersionValid, validateReads(vm, ts, 1))
 		})
 	}
 }
@@ -697,24 +698,24 @@ func TestReflushedDestructOfAnEarlierRunTakesTheNewVersion(t *testing.T) {
 func TestDestructObservedBeforeItsInFlightFlushKeepsTheAccountAbsent(t *testing.T) {
 	t.Parallel()
 	x, reader, vm := seededRemovalOfPrefundedAccount(t)
-	ibs := NewWithVersionMap(reader, vm)
-	defer ibs.Close()
-	ibs.SetTxContext(1, 1)
-	balance, err := ibs.GetBalance(x)
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 1)
+	balance, err := ts.GetBalance(x)
 	require.NoError(t, err)
 	require.True(t, balance.IsZero())
 
 	removal := redestruct(vm, x, 0)
 
-	empty, err := ibs.Empty(x)
+	empty, err := ts.Empty(x)
 	require.NoError(t, err)
 	require.True(t, empty)
-	exists, err := ibs.Exist(x)
+	exists, err := ts.Exist(x)
 	require.NoError(t, err)
 	require.False(t, exists)
 
 	vm.MarkWritesValidated(removal, nil)
-	require.Equal(t, VersionInvalid, validateReads(vm, ibs, 1))
+	require.Equal(t, VersionInvalid, validateReads(vm, ts, 1))
 }
 
 // Tx 1 reads x as absent while the seeded destruct of tx 0 holds. The read is anchored on that
@@ -815,7 +816,7 @@ func TestPresentAccountReadFromTheMarkerNeedsASealedRevival(t *testing.T) {
 	require.Equal(t, VersionInvalid, vm.ValidateReadSet(2, presentRead, validateEqualVersion, false, ""))
 	rerun := NewWithVersionMap(reader, vm)
 	defer rerun.Close()
-	rerun.SetTxContext(1, 2)
+	rerun.WithTxContext(1, 2)
 	existsOnRerun, err := rerun.Exist(x)
 	require.NoError(t, err)
 	require.True(t, existsOnRerun)
@@ -828,12 +829,12 @@ func TestPresentAccountReadFromTheMarkerNeedsASealedRevival(t *testing.T) {
 // existenceRead runs Exist(x) in tx txIdx and returns its result with the read it recorded.
 func existenceRead(t *testing.T, reader StateReader, vm *VersionMap, x accounts.Address, txIdx int) (bool, ReadSet) {
 	t.Helper()
-	ibs := NewWithVersionMap(reader, vm)
-	defer ibs.Close()
-	ibs.SetTxContext(1, txIdx)
-	exists, err := ibs.Exist(x)
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, txIdx)
+	exists, err := ts.Exist(x)
 	require.NoError(t, err)
-	reads := ibs.Reads()
+	reads := ts.Reads()
 	read, ok := reads.GetAddress(x)
 	require.True(t, ok)
 	return exists, ReadSet{address: map[accounts.Address]VersionedRead[AccountView]{x: read}}
@@ -842,17 +843,17 @@ func existenceRead(t *testing.T, reader StateReader, vm *VersionMap, x accounts.
 // createAndDestroyInTx0 is a later run of tx 0 that deploys a contract at x and self-destructs it.
 func createAndDestroyInTx0(t *testing.T, reader StateReader, vm *VersionMap, x accounts.Address, keepBalance bool) {
 	t.Helper()
-	ibs := NewWithVersionMap(reader, vm)
-	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
-	ibs.SetVersion(2)
-	require.NoError(t, ibs.CreateAccount(x, true))
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 0)
+	ts.SetVersion(2)
+	require.NoError(t, ts.CreateAccount(x, true))
 	if !keepBalance {
-		require.NoError(t, ibs.SetBalance(x, uint256.Int{}, tracing.BalanceChangeUnspecified))
+		require.NoError(t, ts.SetBalance(x, uint256.Int{}, tracing.BalanceChangeUnspecified))
 	}
-	_, err := ibs.Selfdestruct(x, true)
+	_, err := ts.Selfdestruct(x, true)
 	require.NoError(t, err)
-	writes, err := ibs.FinalizedWrites(&chain.Rules{IsAmsterdam: true})
+	writes, err := ts.FinalizedWrites(&chain.Rules{IsAmsterdam: true})
 	require.NoError(t, err)
 	vm.FlushWrites(writes, false)
 	vm.MarkWritesValidated(writes, nil)
@@ -863,16 +864,16 @@ func createAndDestroyInTx0(t *testing.T, reader StateReader, vm *VersionMap, x a
 func TestCreditAfterObservedDestructCreatesAFreshAccount(t *testing.T) {
 	t.Parallel()
 	x, reader, vm := seededRemovalOfPrefundedAccount(t)
-	ibs := NewWithVersionMap(reader, vm)
-	defer ibs.Close()
-	ibs.SetTxContext(1, 1)
-	_, err := ibs.GetBalance(x)
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 1)
+	_, err := ts.GetBalance(x)
 	require.NoError(t, err)
 
 	redestruct(vm, x, 0)
 
-	require.NoError(t, ibs.AddBalance(x, *uint256.NewInt(1), tracing.BalanceChangeTransfer))
-	balance, err := ibs.GetBalance(x)
+	require.NoError(t, ts.AddBalance(x, *uint256.NewInt(1), tracing.BalanceChangeTransfer))
+	balance, err := ts.GetBalance(x)
 	require.NoError(t, err)
 	require.Equal(t, *uint256.NewInt(1), balance)
 }
@@ -902,19 +903,19 @@ func TestRepeatedDestructObservedBeforeItsInFlightFlushKeepsTheAccountAbsent(t *
 	funded.Balance = *uint256.NewInt(1)
 	vm.WriteAddress(x, Version{TxIndex: 1}, &funded, true)
 
-	ibs := NewWithVersionMap(reader, vm)
-	defer ibs.Close()
-	ibs.SetTxContext(1, 3)
-	balance, err := ibs.GetBalance(x)
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 3)
+	balance, err := ts.GetBalance(x)
 	require.NoError(t, err)
 	require.True(t, balance.IsZero())
 
 	redestruct(vm, x, 2)
 
-	empty, err := ibs.Empty(x)
+	empty, err := ts.Empty(x)
 	require.NoError(t, err)
 	require.True(t, empty)
-	exists, err := ibs.Exist(x)
+	exists, err := ts.Exist(x)
 	require.NoError(t, err)
 	require.False(t, exists)
 }
@@ -1036,15 +1037,15 @@ func TestDropWriteAtARevivalKeepsTheRevivedAccount(t *testing.T) {
 		return run
 	}
 	revivalWithValue := func(t *testing.T, reader StateReader, vm *VersionMap, x accounts.Address, v Version) *WriteSet {
-		ibs := NewWithVersionMap(reader, vm)
-		t.Cleanup(ibs.Close)
-		ibs.SetTxContext(1, v.TxIndex)
-		ibs.SetVersion(v.Incarnation)
-		require.NoError(t, ibs.CreateAccount(x, true))
-		require.NoError(t, ibs.SetNonce(x, 1, tracing.NonceChangeUnspecified))
-		require.NoError(t, ibs.SetCode(x, []byte{0x00}, tracing.CodeChangeUnspecified))
-		require.NoError(t, ibs.AddBalance(x, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
-		writes, err := ibs.FinalizedWrites(&chain.Rules{IsAmsterdam: true})
+		ts := NewWithVersionMap(reader, vm)
+		t.Cleanup(ts.Close)
+		ts.WithTxContext(1, v.TxIndex)
+		ts.SetVersion(v.Incarnation)
+		require.NoError(t, ts.CreateAccount(x, true))
+		require.NoError(t, ts.SetNonce(x, 1, tracing.NonceChangeUnspecified))
+		require.NoError(t, ts.SetCode(x, []byte{0x00}, tracing.CodeChangeUnspecified))
+		require.NoError(t, ts.AddBalance(x, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
+		writes, err := ts.FinalizedWrites(&chain.Rules{IsAmsterdam: true})
 		require.NoError(t, err)
 		return writes
 	}
@@ -1059,22 +1060,22 @@ func TestDropWriteAtARevivalKeepsTheRevivedAccount(t *testing.T) {
 			t.Parallel()
 			x, reader, vm := seededRemovalOfPrefundedAccount(t)
 			readInTx2 := func(inc Incarnation) (*TransactionState, accounts.Account) {
-				ibs := NewWithVersionMap(reader, vm)
-				t.Cleanup(ibs.Close)
-				ibs.SetTxContext(1, 2)
-				ibs.SetVersion(inc)
-				exists, err := ibs.Exist(x)
+				ts := NewWithVersionMap(reader, vm)
+				t.Cleanup(ts.Close)
+				ts.WithTxContext(1, 2)
+				ts.SetVersion(inc)
+				exists, err := ts.Exist(x)
 				require.NoError(t, err)
 				require.True(t, exists)
 				acc := accounts.NewAccount()
-				acc.Balance, err = ibs.GetBalance(x)
+				acc.Balance, err = ts.GetBalance(x)
 				require.NoError(t, err)
-				acc.Nonce, err = ibs.GetNonce(x)
+				acc.Nonce, err = ts.GetNonce(x)
 				require.NoError(t, err)
-				acc.CodeHash, err = ibs.GetCodeHash(x)
+				acc.CodeHash, err = ts.GetCodeHash(x)
 				require.NoError(t, err)
-				require.False(t, ibs.HadInvalidRead())
-				return ibs, acc
+				require.False(t, ts.HadInvalidRead())
+				return ts, acc
 			}
 			composedInTx2 := func() accounts.Account {
 				acc, ok, _ := vm.ViewAtTxIndex(2, reader).GetAccount(x)
@@ -1093,9 +1094,7 @@ func TestDropWriteAtARevivalKeepsTheRevivedAccount(t *testing.T) {
 			require.Equal(t, *uint256.NewInt(5), acc.Balance)
 			require.Equal(t, VersionValid, validateReads(vm, stale, 2))
 
-			for h := range run.AllHeaders() {
-				vm.DropWrite(h.Address, h.Path, h.Key, Version{TxIndex: 1, Incarnation: 2})
-			}
+			reflush(vm, run, &WriteSet{}, Version{TxIndex: 1, Incarnation: 2})
 			_, res, ok := vm.ReadBalance(x, 2)
 			require.True(t, ok)
 			require.Equal(t, 0, res.DepIdx())
@@ -1177,13 +1176,13 @@ func TestExistenceReadIsStaleOnceADropPutsTheRemovalBack(t *testing.T) {
 	vm.SeedAddresses()
 	require.NoError(t, vm.SeedEmptyRemovals(true, false, base))
 	exists := func() (bool, ReadSet) {
-		ibs := NewWithVersionMap(base, vm)
-		t.Cleanup(ibs.Close)
-		ibs.SetTxContext(1, 4)
-		ok, err := ibs.Exist(x)
+		ts := NewWithVersionMap(base, vm)
+		t.Cleanup(ts.Close)
+		ts.WithTxContext(1, 4)
+		ok, err := ts.Exist(x)
 		require.NoError(t, err)
-		require.False(t, ibs.HadInvalidRead())
-		return ok, ibs.Reads()
+		require.False(t, ts.HadInvalidRead())
+		return ok, ts.Reads()
 	}
 
 	run0 := &WriteSet{}
@@ -1193,7 +1192,7 @@ func TestExistenceReadIsStaleOnceADropPutsTheRemovalBack(t *testing.T) {
 
 	creator := NewWithVersionMap(base, vm)
 	defer creator.Close()
-	creator.SetTxContext(1, 3)
+	creator.WithTxContext(1, 3)
 	creator.SetVersion(1)
 	require.NoError(t, creator.CreateAccount(x, true))
 	require.NoError(t, creator.SetNonce(x, 1, tracing.NonceChangeUnspecified))
@@ -1238,12 +1237,7 @@ func TestExistenceReadAtACreateByTheRemovingTx(t *testing.T) {
 			if removed {
 				final = &WriteSet{}
 				final.SetEmptyRemoval(x, Version{TxIndex: 3, Incarnation: 1})
-				for h := range create.AllHeaders() {
-					if !final.Has(h) {
-						vm.DropWrite(h.Address, h.Path, h.Key, Version{TxIndex: 3, Incarnation: 1})
-					}
-				}
-				vm.FlushWrites(final, false)
+				reflush(vm, create, final, Version{TxIndex: 3, Incarnation: 1})
 				vm.MarkWritesValidated(final, nil)
 			}
 			vm.MarkWritesComplete(final)
@@ -1279,12 +1273,7 @@ func TestCommittedAccountReadAfterADroppedCreateValidates(t *testing.T) {
 	v1 := Version{TxIndex: 3, Incarnation: 1}
 	credit := &WriteSet{}
 	credit.SetBalance(x, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: x, Path: BalancePath, Version: v1}, Val: *uint256.NewInt(7)})
-	for h := range create.AllHeaders() {
-		if !credit.Has(h) {
-			vm.DropWrite(h.Address, h.Path, h.Key, v1)
-		}
-	}
-	vm.FlushWrites(credit, false)
+	reflush(vm, create, credit, v1)
 	vm.MarkWritesValidated(credit, nil)
 
 	exists, reads := existsInTx4(t, base, vm, x)
@@ -1297,15 +1286,15 @@ func TestCommittedAccountReadAfterADroppedCreateValidates(t *testing.T) {
 func TestExistenceReadAtAnInFlightCreateByTheRemovingTxWaits(t *testing.T) {
 	t.Parallel()
 	x, base, vm := prefundedRemovalAtTx3(t, &types.BalanceChange{Index: 2, Value: *uint256.NewInt(7)})
-	flushCreateInTx3(t, base, vm, x)
-	ibs := NewWithVersionMap(base, vm)
-	defer ibs.Close()
-	ibs.SetTxContext(1, 4)
-	exists, err := ibs.Exist(x)
+	vm.FlushWrites(createWrites(t, base, vm, x, Version{TxIndex: 3}), false)
+	ts := NewWithVersionMap(base, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 4)
+	exists, err := ts.Exist(x)
 	require.NoError(t, err)
 	require.True(t, exists)
-	require.True(t, ibs.HadInvalidRead())
-	require.Equal(t, 3, ibs.DepTxIndex())
+	require.True(t, ts.HadInvalidRead())
+	require.Equal(t, 3, ts.DepTxIndex())
 }
 
 // Later loads of x in tx 4 return what a first load returns, and their reads validate.
@@ -1316,16 +1305,16 @@ func TestRepeatLoadsOfAnAccountCreatedByTheRemovingTx(t *testing.T) {
 		name string
 		load func(*TransactionState) (any, error)
 	}{
-		{"Exist", func(ibs *TransactionState) (any, error) { return ibs.Exist(x) }},
-		{"Empty", func(ibs *TransactionState) (any, error) { return ibs.Empty(x) }},
-		{"GetBalance", func(ibs *TransactionState) (any, error) { return ibs.GetBalance(x) }},
-		{"GetNonce", func(ibs *TransactionState) (any, error) { return ibs.GetNonce(x) }},
+		{"Exist", func(ts *TransactionState) (any, error) { return ts.Exist(x) }},
+		{"Empty", func(ts *TransactionState) (any, error) { return ts.Empty(x) }},
+		{"GetBalance", func(ts *TransactionState) (any, error) { return ts.GetBalance(x) }},
+		{"GetNonce", func(ts *TransactionState) (any, error) { return ts.GetNonce(x) }},
 	}
 	tx4 := func() *TransactionState {
-		ibs := NewWithVersionMap(base, vm)
-		t.Cleanup(ibs.Close)
-		ibs.SetTxContext(1, 4)
-		return ibs
+		ts := NewWithVersionMap(base, vm)
+		t.Cleanup(ts.Close)
+		ts.WithTxContext(1, 4)
+		return ts
 	}
 	repeated := tx4()
 	_, err := repeated.Exist(x)
@@ -1344,13 +1333,13 @@ func TestRepeatLoadsOfAnAccountCreatedByTheRemovingTx(t *testing.T) {
 // existsInTx4 runs Exist(x) in tx 4 and returns its result with every read the tx recorded.
 func existsInTx4(t *testing.T, reader StateReader, vm *VersionMap, x accounts.Address) (bool, ReadSet) {
 	t.Helper()
-	ibs := NewWithVersionMap(reader, vm)
-	defer ibs.Close()
-	ibs.SetTxContext(1, 4)
-	exists, err := ibs.Exist(x)
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 4)
+	exists, err := ts.Exist(x)
 	require.NoError(t, err)
-	require.False(t, ibs.HadInvalidRead())
-	return exists, ibs.Reads()
+	require.False(t, ts.HadInvalidRead())
+	return exists, ts.Reads()
 }
 
 // createAtTheSeededRemoval seeds a removal of the prefunded x at tx 3 and flushes and validates
@@ -1358,7 +1347,8 @@ func existsInTx4(t *testing.T, reader StateReader, vm *VersionMap, x accounts.Ad
 func createAtTheSeededRemoval(t *testing.T) (accounts.Address, *accountStateReader, *VersionMap, *WriteSet) {
 	t.Helper()
 	x, base, vm := prefundedRemovalAtTx3(t)
-	create := flushCreateInTx3(t, base, vm, x)
+	create := createWrites(t, base, vm, x, Version{TxIndex: 3})
+	vm.FlushWrites(create, false)
 	vm.MarkWritesValidated(create, nil)
 	return x, base, vm, create
 }
@@ -1378,18 +1368,18 @@ func prefundedRemovalAtTx3(t *testing.T, changes ...*types.BalanceChange) (accou
 	return x, base, vm
 }
 
-// flushCreateInTx3 flushes a first run of tx 3 that creates x, and leaves it in flight.
-func flushCreateInTx3(t *testing.T, base StateReader, vm *VersionMap, x accounts.Address) *WriteSet {
+// createWrites returns the writes of run v of a tx that creates x with a zero balance.
+func createWrites(t *testing.T, base StateReader, vm *VersionMap, x accounts.Address, v Version) *WriteSet {
 	t.Helper()
 	creator := NewWithVersionMap(base, vm)
 	t.Cleanup(creator.Close)
-	creator.SetTxContext(1, 3)
+	creator.WithTxContext(1, v.TxIndex)
+	creator.SetVersion(v.Incarnation)
 	require.NoError(t, creator.CreateAccount(x, true))
 	require.NoError(t, creator.SetNonce(x, 1, tracing.NonceChangeUnspecified))
 	require.NoError(t, creator.SetBalance(x, uint256.Int{}, tracing.BalanceChangeUnspecified))
 	create, err := creator.FinalizedWrites(&chain.Rules{IsAmsterdam: true})
 	require.NoError(t, err)
-	vm.FlushWrites(create, false)
 	return create
 }
 
@@ -1410,40 +1400,359 @@ func requireZeroBalanceSeed(t *testing.T, cells *btree.Map[int, *WriteCell[uint2
 	require.True(t, cell.Value.IsZero())
 }
 
-// The access list seeds a removal of x at tx 3. The first run of tx 3 writes a balance of 8 at the
-// seed's version, and tx 4 reads it. The re-run removes x, which keeps the seeded destruct and moves
-// the balance to a deleted zero at the re-run's incarnation, so the read of 8 is stale. A read of the
-// deleted zero is recorded at the destruct's version, so it stays valid.
+// The access list seeds a removal of x at tx 3. The first run of tx 3 writes a balance of 8, or a
+// live zero, at the seed's version, and tx 4 reads it. The re-run removes x, which keeps the seeded
+// destruct and moves the balance to a deleted zero at the re-run's incarnation, so the read of the
+// first run's balance is stale. A read of the deleted zero, or of the removed account's emptiness,
+// is recorded at the destruct's version, so it stays valid.
 func TestABalanceReadAtTheSeededDestructsVersionIsStaleOnceTheBalanceMoves(t *testing.T) {
 	t.Parallel()
-	x := accounts.InternAddress(common.HexToAddress("0xd6"))
-	acc := accounts.NewAccount()
-	acc.Balance = *uint256.NewInt(5)
-	base := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{x: &acc}}
-	vm := NewVersionMap(types.BlockAccessList{{Address: x.Value(), BalanceChanges: []*types.BalanceChange{{Index: 4, Value: uint256.Int{}}}}})
+	for _, firstBalance := range []uint64{8, 0} {
+		t.Run(fmt.Sprintf("the first run writes %d", firstBalance), func(t *testing.T) {
+			t.Parallel()
+			x := accounts.InternAddress(common.HexToAddress("0xd6"))
+			acc := accounts.NewAccount()
+			acc.Balance = *uint256.NewInt(5)
+			base := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{x: &acc}}
+			vm := NewVersionMap(types.BlockAccessList{{Address: x.Value(), BalanceChanges: []*types.BalanceChange{{Index: 4, Value: uint256.Int{}}}}})
+			vm.SeedAddresses()
+			require.NoError(t, vm.SeedEmptyRemovals(true, false, base))
+			readBalance := func(want uint64) ReadSet {
+				ts := NewWithVersionMap(base, vm)
+				defer ts.Close()
+				ts.WithTxContext(1, 4)
+				balance, err := ts.GetBalance(x)
+				require.NoError(t, err)
+				require.False(t, ts.HadInvalidRead())
+				require.Equal(t, *uint256.NewInt(want), balance)
+				return ts.Reads()
+			}
+
+			first := &WriteSet{}
+			first.SetBalance(x, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: x, Path: BalancePath, Version: Version{TxIndex: 3}}, Val: *uint256.NewInt(firstBalance)})
+			vm.FlushWrites(first, false)
+			vm.MarkWritesValidated(first, nil)
+			reads := readBalance(firstBalance)
+
+			final := &WriteSet{}
+			final.SetEmptyRemoval(x, Version{TxIndex: 3, Incarnation: 1})
+			vm.FlushWrites(final, false)
+			accept := func(Version, Version) VersionValidity { return VersionValid }
+			require.Equal(t, VersionInvalid, vm.ValidateReadSet(4, reads, accept, false, ""), "the removal is in flight")
+			vm.MarkWritesValidated(final, nil)
+			c, ok := vm.load(x).Balance.Get(3)
+			require.True(t, ok)
+			require.Equal(t, Incarnation(1), c.loadInc())
+			require.Equal(t, VersionInvalid, vm.ValidateReadSet(4, reads, validateEqualVersion, false, ""))
+			var writer Version
+			collect := func(rv, wv Version) VersionValidity {
+				if rv == wv {
+					return VersionValid
+				}
+				writer = wv
+				return VersionStale
+			}
+			require.Equal(t, VersionStale, vm.ValidateReadSet(4, reads, collect, false, ""))
+			require.Equal(t, Version{TxIndex: 3, Incarnation: 1}, writer, "the stale read names its writer")
+			require.Equal(t, VersionValid, vm.ValidateReadSet(4, readBalance(0), validateEqualVersion, false, ""))
+
+			ts := NewWithVersionMap(base, vm)
+			defer ts.Close()
+			ts.WithTxContext(1, 4)
+			empty, err := ts.Empty(x)
+			require.NoError(t, err)
+			require.True(t, empty)
+			require.Equal(t, VersionValid, vm.ValidateReadSet(4, ts.Reads(), validateEqualVersion, false, ""))
+		})
+	}
+}
+
+// Seeding derives a removal of x at tx 1 from code changes: a deleted zero balance. A run of tx 1
+// that writes the zero balance with the other status is a change: a live zero over the removal, or
+// the removal over a live zero an earlier run left. The seeded destruct stays Done, but the balance
+// takes the run's flag, and a reader of the balance, or of whether x is empty, waits for the run: a
+// deleted balance reads as a removed account.
+func TestEqualBalanceFlushWithAnotherStatusIsAChange(t *testing.T) {
+	t.Parallel()
+	x := accounts.InternAddress(common.HexToAddress("0xc4"))
+	for _, removes := range []bool{false, true} {
+		for _, read := range []string{"GetBalance", "Empty"} {
+			t.Run(fmt.Sprintf("the run removes x=%v/%s", removes, read), func(t *testing.T) {
+				t.Parallel()
+				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
+				vm := NewVersionMap(types.BlockAccessList{{Address: x.Value(), CodeChanges: []*types.CodeChange{{Index: 1, Bytecode: []byte{0x60}}, {Index: 2}}}})
+				vm.SeedAddresses()
+				require.NoError(t, vm.SeedEmptyRemovals(true, false, reader))
+				require.Equal(t, ValueDeleted, requireDoneCell(t, vm.load(x).Balance, 1, 0).valStatus)
+
+				run := &WriteSet{}
+				run.SetBalance(x, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: x, Path: BalancePath, Version: Version{TxIndex: 1, Incarnation: 1}}})
+				vm.FlushWrites(run, false)
+				if removes {
+					vm.MarkWritesValidated(run, nil)
+					removal := &WriteSet{}
+					removal.SetEmptyRemoval(x, Version{TxIndex: 1, Incarnation: 2})
+					reflush(vm, run, removal, Version{TxIndex: 1, Incarnation: 2})
+					requireDoneCell(t, vm.load(x).SelfDestruct, 1, 0)
+				}
+				c, ok := vm.load(x).Balance.Get(1)
+				require.True(t, ok)
+				require.Equal(t, FlagEstimate, c.loadFlag())
+
+				ts := NewWithVersionMap(reader, vm)
+				defer ts.Close()
+				ts.WithTxContext(1, 2)
+				var err error
+				if read == "GetBalance" {
+					_, err = ts.GetBalance(x)
+				} else {
+					_, err = ts.Empty(x)
+				}
+				require.NoError(t, err)
+				require.Equal(t, 1, ts.DepTxIndex(), "the reader waits for the run")
+			})
+		}
+	}
+}
+
+// Seeding derives a removal of x at tx 1 from code changes. A run of tx 1 creates x, which puts a
+// live zero balance over the removal: the first run, at the removal's incarnation, or a run after a
+// drop put the removal back. Tx 2 reads the balance and the code hash of x, and may ask whether x is
+// empty before, after, or once the next run is flushed. While the creating run is in flight tx 2
+// waits for it; once it is validated tx 2 reads the created x, and its reads are invalid once the
+// next run removes x again or writes nothing, which puts the removal back.
+func TestBalanceReadOfACreateOverARemoval(t *testing.T) {
+	t.Parallel()
+	x := accounts.InternAddress(common.HexToAddress("0xc3"))
+	code := []*types.CodeChange{{Index: 1, Bytecode: []byte{0x60}}, {Index: 2}}
+	for _, bal := range []struct {
+		name    string
+		changes types.AccountChanges
+	}{
+		{"the access list has no balance", types.AccountChanges{Address: x.Value(), CodeChanges: code}},
+		{"the access list has the zero balance", types.AccountChanges{
+			Address: x.Value(), CodeChanges: code,
+			BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(5)}, {Index: 2, Value: uint256.Int{}}},
+		}},
+	} {
+		for _, creatingRun := range []Incarnation{0, 2} {
+			run := fmt.Sprintf("%s/creating run %d", bal.name, creatingRun)
+			for _, emptyCall := range []string{"none", "first", "last"} {
+				t.Run(fmt.Sprintf("%s/in flight/Empty %s", run, emptyCall), func(t *testing.T) {
+					t.Parallel()
+					balanceReadOfACreateOverARemoval(t, x, bal.changes, creatingRun, false, false, emptyCall)
+				})
+			}
+			for _, nextRemoves := range []bool{true, false} {
+				for _, emptyCall := range []string{"none", "first", "last", "after the next run"} {
+					t.Run(fmt.Sprintf("%s/validated/next run removes x=%v/Empty %s", run, nextRemoves, emptyCall), func(t *testing.T) {
+						t.Parallel()
+						balanceReadOfACreateOverARemoval(t, x, bal.changes, creatingRun, true, nextRemoves, emptyCall)
+					})
+				}
+			}
+		}
+	}
+}
+
+func balanceReadOfACreateOverARemoval(t *testing.T, x accounts.Address, changes types.AccountChanges, creatingRun Incarnation, validated, nextRemoves bool, emptyCall string) {
+	base := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
+	vm := NewVersionMap(types.BlockAccessList{changes})
 	vm.SeedAddresses()
 	require.NoError(t, vm.SeedEmptyRemovals(true, false, base))
-	readBalance := func(want uint64) ReadSet {
-		ibs := NewWithVersionMap(base, vm)
-		defer ibs.Close()
-		ibs.SetTxContext(1, 4)
-		balance, err := ibs.GetBalance(x)
-		require.NoError(t, err)
-		require.False(t, ibs.HadInvalidRead())
-		require.Equal(t, *uint256.NewInt(want), balance)
-		return ibs.Reads()
+
+	prev := &WriteSet{}
+	if creatingRun > 0 {
+		run0 := &WriteSet{}
+		run0.SetBalance(x, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: x, Path: BalancePath, Version: Version{TxIndex: 1}}})
+		vm.FlushWrites(run0, false)
+		vm.MarkWritesValidated(run0, nil)
+		reflush(vm, run0, prev, Version{TxIndex: 1, Incarnation: 1})
+	}
+	created := createWrites(t, base, vm, x, Version{TxIndex: 1, Incarnation: creatingRun})
+	reflush(vm, prev, created, Version{TxIndex: 1, Incarnation: creatingRun})
+	if validated {
+		vm.MarkWritesValidated(created, nil)
 	}
 
-	first := &WriteSet{}
-	first.SetBalance(x, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: x, Path: BalancePath, Version: Version{TxIndex: 3}}, Val: *uint256.NewInt(8)})
-	vm.FlushWrites(first, false)
-	vm.MarkWritesValidated(first, nil)
-	reads := readBalance(8)
+	reader := NewWithVersionMap(base, vm)
+	defer reader.Close()
+	reader.WithTxContext(1, 2)
+	askEmpty := func() {
+		_, err := reader.Empty(x)
+		require.NoError(t, err)
+	}
+	if emptyCall == "first" {
+		askEmpty()
+	}
+	_, err := reader.GetBalance(x)
+	require.NoError(t, err)
+	codeHash, err := reader.GetCodeHash(x)
+	require.NoError(t, err)
+	if emptyCall == "last" {
+		askEmpty()
+	}
+	require.Equal(t, !validated, reader.HadInvalidRead(), "tx 2 waits for the run only while it is in flight")
+	if !validated {
+		return
+	}
+	require.Equal(t, accounts.EmptyCodeHash, codeHash, "tx 2 reads the created x")
 
-	final := &WriteSet{}
-	final.SetEmptyRemoval(x, Version{TxIndex: 3, Incarnation: 1})
-	vm.FlushWrites(final, false)
-	vm.MarkWritesValidated(final, nil)
-	require.Equal(t, VersionInvalid, vm.ValidateReadSet(4, reads, validateEqualVersion, false, ""))
-	require.Equal(t, VersionValid, vm.ValidateReadSet(4, readBalance(0), validateEqualVersion, false, ""))
+	next := &WriteSet{}
+	nextVersion := Version{TxIndex: 1, Incarnation: creatingRun + 1}
+	if nextRemoves {
+		next.SetEmptyRemoval(x, nextVersion)
+	}
+	reflush(vm, created, next, nextVersion)
+	if emptyCall == "after the next run" {
+		askEmpty()
+	}
+	reads := reader.Reads()
+	vm.MarkWritesValidated(next, nil)
+	vm.MarkWritesComplete(next)
+	vm.SealUpTo(1)
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(2, reads, validateEqualVersion, false, ""), "tx 2 read the created x")
+
+	for _, read := range []func(*TransactionState) error{
+		func(ts *TransactionState) error {
+			if _, err := ts.GetBalance(x); err != nil {
+				return err
+			}
+			_, err := ts.GetCodeHash(x)
+			return err
+		},
+		func(ts *TransactionState) error { _, err := ts.Empty(x); return err },
+	} {
+		fresh := NewWithVersionMap(base, vm)
+		t.Cleanup(fresh.Close)
+		fresh.WithTxContext(1, 2)
+		require.NoError(t, read(fresh))
+		require.False(t, fresh.HadInvalidRead())
+		require.Equal(t, VersionValid, vm.ValidateReadSet(2, fresh.Reads(), validateEqualVersion, false, ""), "a fresh read of the removed x")
+	}
+}
+
+func TestResolveBALAdoptedCode(t *testing.T) {
+	source := accounts.InternAddress(common.Address{19: 2})
+	target := common.Address{19: 1}
+	laterTarget := common.Address{19: 3}
+	code := accounts.NewCode([]byte{0x60, 1})
+	account := accounts.NewAccount()
+	account.CodeHash = code.Hash
+	prestate := &codeReader{addr: source, account: &account, code: code.Bytes}
+	emptyAccount := accounts.NewAccount()
+	for _, tc := range []struct {
+		name    string
+		base    StateReader
+		deposit uint32
+		hash    accounts.CodeHash
+		valid   bool
+	}{
+		{"prestate", prestate, 0, code.Hash, true},
+		{"earlier deposit", NewNoopReader(), 1, code.Hash, true},
+		{"same index", NewNoopReader(), 2, code.Hash, false},
+		{"later deposit", NewNoopReader(), 3, code.Hash, false},
+		{"unknown hash", NewNoopReader(), 0, code.Hash, false},
+		{"empty code hash", &codeReader{addr: source, account: &emptyAccount}, 0, accounts.EmptyCodeHash, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bal := types.BlockAccessList{
+				{Address: target, CodeChanges: []*types.CodeChange{{Index: 2, CodeHash: tc.hash}}},
+				{Address: source.Value()},
+				{Address: laterTarget, CodeChanges: []*types.CodeChange{{Index: 4, CodeHash: tc.hash}}},
+			}
+			if tc.deposit != 0 {
+				bal[1].CodeChanges = []*types.CodeChange{
+					{Index: tc.deposit, Bytecode: code.Bytes},
+					{Index: tc.deposit + 1},
+				}
+			}
+			vm := NewVersionMap(bal)
+			err := vm.SeedAdoptedCode(tc.base)
+			if !tc.valid {
+				require.ErrorIs(t, err, types.ErrInvalidBlockAccessList)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, vm.SeedAdoptedCode(tc.base))
+			addr := accounts.InternAddress(target)
+			_, _, ok := vm.ReadCode(addr, 1)
+			require.False(t, ok)
+			got, _, ok := vm.ReadCode(addr, 2)
+			require.True(t, ok)
+			require.Equal(t, code, got)
+			size, _, ok := vm.ReadCodeSize(addr, 2)
+			require.True(t, ok)
+			require.Equal(t, code.Len(), size)
+			got, _, ok = vm.ReadCode(accounts.InternAddress(laterTarget), 4)
+			require.True(t, ok)
+			require.Equal(t, code, got)
+
+			speculative := accounts.NewCode([]byte{0})
+			version := Version{TxIndex: 1}
+			vm.WriteCode(addr, version, speculative, false)
+			vm.WriteCodeHash(addr, version, speculative.Hash, false)
+			vm.WriteCodeSize(addr, version, speculative.Len(), false)
+			for _, path := range []AccountPath{CodePath, CodeHashPath, CodeSizePath} {
+				vm.DropWrite(addr, path, accounts.NilKey, Version{TxIndex: 1, Incarnation: 1})
+			}
+			restored, res, ok := vm.ReadCode(addr, 2)
+			require.True(t, ok)
+			require.Equal(t, MVReadResultDone, res.Status())
+			require.Equal(t, code, restored)
+			hash, res, ok := vm.ReadCodeHash(addr, 2)
+			require.True(t, ok)
+			require.Equal(t, MVReadResultDone, res.Status())
+			require.Equal(t, code.Hash, hash)
+			size, res, ok = vm.ReadCodeSize(addr, 2)
+			require.True(t, ok)
+			require.Equal(t, MVReadResultDone, res.Status())
+			require.Equal(t, code.Len(), size)
+		})
+	}
+}
+
+func TestSeedAdoptedCodeResolvesEveryHash(t *testing.T) {
+	first, second := accounts.NewCode([]byte{0x60, 1}), accounts.NewCode([]byte{0x60, 2})
+	firstAdopter, secondAdopter := common.Address{19: 3}, common.Address{19: 4}
+	vm := NewVersionMap(types.BlockAccessList{
+		{Address: common.Address{19: 1}, CodeChanges: []*types.CodeChange{{Index: 1, Bytecode: first.Bytes}}},
+		{Address: common.Address{19: 2}, CodeChanges: []*types.CodeChange{{Index: 3, Bytecode: second.Bytes}}},
+		{Address: firstAdopter, CodeChanges: []*types.CodeChange{{Index: 2, CodeHash: first.Hash}}},
+		{Address: secondAdopter, CodeChanges: []*types.CodeChange{{Index: 4, CodeHash: second.Hash}}},
+	})
+	require.NoError(t, vm.SeedAdoptedCode(NewNoopReader()))
+	for addr, want := range map[common.Address]accounts.Code{firstAdopter: first, secondAdopter: second} {
+		got, _, ok := vm.ReadCode(accounts.InternAddress(addr), 4)
+		require.True(t, ok)
+		require.Equal(t, want, got)
+	}
+}
+
+func TestSeedAdoptedCodeOwnsPreBlockBytes(t *testing.T) {
+	source, adopter := common.Address{1}, common.Address{2}
+	raw := []byte{0x60, 1}
+	account := accounts.NewAccount()
+	account.CodeHash = accounts.NewCode(raw).Hash
+	reader := &codeReader{addr: accounts.InternAddress(source), account: &account, code: raw}
+	vm := NewVersionMap(types.BlockAccessList{
+		{Address: source},
+		{Address: adopter, CodeChanges: []*types.CodeChange{{Index: 1, CodeHash: account.CodeHash}}},
+	})
+	require.NoError(t, vm.SeedAdoptedCode(reader))
+
+	clear(raw) // The reader can reuse its buffer once the read transaction closes.
+	got, _, ok := vm.ReadCode(accounts.InternAddress(adopter), 1)
+	require.True(t, ok)
+	require.Equal(t, []byte{0x60, 1}, got.Bytes)
+}
+
+func TestSeedAdoptedCodeUsesEarliestAdoption(t *testing.T) {
+	code := accounts.NewCode([]byte{0x60, 1})
+	vm := NewVersionMap(types.BlockAccessList{
+		{Address: common.Address{19: 1}, CodeChanges: []*types.CodeChange{{Index: 3, CodeHash: code.Hash}}},
+		{Address: common.Address{19: 2}, CodeChanges: []*types.CodeChange{{Index: 2, Bytecode: code.Bytes}}},
+		{Address: common.Address{19: 3}, CodeChanges: []*types.CodeChange{{Index: 1, CodeHash: code.Hash}}},
+	})
+	require.ErrorIs(t, vm.SeedAdoptedCode(NewNoopReader()), types.ErrInvalidBlockAccessList)
 }

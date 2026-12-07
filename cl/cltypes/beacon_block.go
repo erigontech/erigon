@@ -593,6 +593,15 @@ func (b *BeaconBody) Blinded() (*BlindedBeaconBody, error) {
 	if err != nil {
 		return nil, err
 	}
+	return b.BlindedWithHeader(header)
+}
+
+// BlindedWithHeader returns the blinded body with header in place of the execution payload, so the body's own
+// payload is not read.
+func (b *BeaconBody) BlindedWithHeader(header *Eth1Header) (*BlindedBeaconBody, error) {
+	if b.Version >= clparams.GloasVersion {
+		return nil, ErrGloasCannotBlind
+	}
 	return &BlindedBeaconBody{
 		RandaoReveal:       b.RandaoReveal,
 		Eth1Data:           b.Eth1Data,

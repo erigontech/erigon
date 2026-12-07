@@ -61,6 +61,7 @@ func TestGetAttesterDutiesHeadSeedBounds(t *testing.T) {
 		{"clock_1_request_3", 1, 3, validators, http.StatusBadRequest},
 		{"clock_2_request_2", 2, 2, validators, http.StatusOK},
 		{"clock_2_request_3", 2, 3, validators, http.StatusServiceUnavailable},
+		{"clock_2_request_3_empty", 2, 3, `[]`, http.StatusBadRequest},
 		{"clock_2_request_4", 2, 4, validators, http.StatusBadRequest},
 		{"beyond_old_head_cap", 32, 33, `["0"]`, http.StatusServiceUnavailable},
 	} {

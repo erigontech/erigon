@@ -8,14 +8,16 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-// NewVersionMapWriteView returns a copy of keys whose iterators take values from vm
-// instead of keys. Storage values come from keys: a storage cell at txIndex holds the
-// key-set's value for every write the flush materializes, and a net-zero write on a
+// NewVersionMapWriteView returns a copy of keys that reads incarnation, code hash, code
+// and self-destruct values from the versionMap floor at txIdx, and falls back to keys
+// when the map has no resolved value. Balance, nonce and storage values come from keys:
+// the cell at txIdx was flushed from the same finalized key-set, and reading it back
+// would take the address entry's mutex on every publish. A net-zero storage write on a
 // BAL block has no cell. Reads use floor at txIdx+1 so they include the tx's OWN write
 // at txIdx (the reader convention at txIdx would yield the pre-tx state; this
-// publication view wants the tx's produced values). Yielded VersionedWrite values are
-// reused per element, never pointers into the map, so a consumer cannot mutate the map
-// through the view.
+// publication view wants the tx's produced values). Values read from the map are
+// yielded in a reused VersionedWrite, never as pointers into the map, so a consumer
+// cannot mutate the map through the view.
 func NewVersionMapWriteView(keys *WriteSet, vm *VersionMap, txIdx int) *WriteSet {
 	view := WriteSet{}
 	if keys != nil {
@@ -35,24 +37,12 @@ func (ws *WriteSet) Balances() iter.Seq2[accounts.Address, *VersionedWrite[uint2
 		if ws == nil {
 			return
 		}
-		var vw VersionedWrite[uint256.Int]
 		for addr, kw := range ws.balance {
-			if !yield(addr, ws.balanceAt(addr, kw, &vw)) {
+			if !yield(addr, kw) {
 				return
 			}
 		}
 	}
-}
-
-func (ws *WriteSet) balanceAt(addr accounts.Address, kw, vw *VersionedWrite[uint256.Int]) *VersionedWrite[uint256.Int] {
-	if ws.vm == nil {
-		return kw
-	}
-	*vw = VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, valStatus: kw.valStatus}, Val: kw.Val}
-	if val, res, ok := ws.vm.ReadBalance(addr, ws.txIdx+1); ok && res.Status() != MVReadResultNone {
-		vw.Val, vw.valStatus = val, res.ValStatus()
-	}
-	return vw
 }
 
 func (ws *WriteSet) Nonces() iter.Seq2[accounts.Address, *VersionedWrite[uint64]] {
@@ -60,9 +50,8 @@ func (ws *WriteSet) Nonces() iter.Seq2[accounts.Address, *VersionedWrite[uint64]
 		if ws == nil {
 			return
 		}
-		var vw VersionedWrite[uint64]
 		for addr, kw := range ws.nonce {
-			if !yield(addr, ws.uint64At(addr, kw, &vw, NoncePath, versionedUpdateNonce)) {
+			if !yield(addr, kw) {
 				return
 			}
 		}
