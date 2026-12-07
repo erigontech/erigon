@@ -1198,6 +1198,29 @@ func floorCell[T any](cells *cellStore[T], txIdx int) (int, *WriteCell[T]) {
 	return fk, fv
 }
 
+// floorRecordCell is floorCell over the account-values cells, skipping relative balance records (a
+// blind-credit delta carrier is not an account record): the base the commitment/view composes
+// nonce/incarnation/code-hash from must be the real floor (marker, absolute record or committed
+// origin), never a relative record's synthetic account. The balance is read from the balance cell.
+func floorRecordCell(cells *cellStore[accountValues], txIdx int) (int, *WriteCell[accountValues]) {
+	if cells == nil {
+		return UnknownDep, nil
+	}
+	fk := UnknownDep
+	var fv *WriteCell[accountValues]
+	cells.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
+		if v.deleted() {
+			return true
+		}
+		if v.Value.account != nil && v.Value.balanceType != BalanceAbsolute {
+			return true
+		}
+		fk, fv = k, v
+		return false
+	})
+	return fk, fv
+}
+
 // accountFloors is addr's raw field and address floor cells at txIdx.
 type accountFloors struct {
 	balance                                                       uint256.Int
@@ -1263,7 +1286,7 @@ func (vm *VersionMap) accountFloorsAt(addr accounts.Address, txIdx int) (f accou
 	} else if absent {
 		f.codeHash, f.hasCodeHash = accounts.EmptyCodeHash, true
 	}
-	if k, c := floorCell(&e.AccountValues, txIdx); c != nil {
+	if k, c := floorRecordCell(&e.AccountValues, txIdx); c != nil {
 		f.address, f.hasAddress, f.addressFromBAL = c.Value.account, true, c.accSource == AccountFromBAL
 		// Incarnation is carried on the account record, not a separate cell. A real record
 		// (not a BAL existence marker, whose fields are meaningless) at or above the destruct

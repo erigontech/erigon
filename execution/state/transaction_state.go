@@ -886,15 +886,20 @@ func (ts *TransactionState) materializeRelativeRecord(addr accounts.Address) err
 
 // collapseRelativeRecord flips an own pending relative balance record to an absolute barrier
 // carrying resolved, so an absolute balance write supersedes the delta — no double-count on a
-// later read or at the in-order apply. Journaled so a revert restores the relative delta.
-func (ts *TransactionState) collapseRelativeRecord(addr accounts.Address, resolved uint256.Int) {
+// later read or at the in-order apply. The record's account was a balance-only delta carrier
+// (synthetic nonce/incarnation/code-hash); populate the real fields from base so the now-absolute
+// record reads as a true account at commitment. Journaled so a revert restores the relative delta.
+func (ts *TransactionState) collapseRelativeRecord(addr accounts.Address, resolved uint256.Int, base *accounts.Account) {
 	vw, ok := ts.writes.GetAccountValues(addr)
 	if !ok || vw.Val.account == nil || vw.Val.balanceType == BalanceAbsolute {
 		return
 	}
 	ts.journal.balanceDelta(addr, vw.Val.account.Balance, vw.Val.balanceType, true)
-	vw.Val.balanceType = BalanceAbsolute
+	if base != nil {
+		*vw.Val.account = *base
+	}
 	vw.Val.account.Balance = resolved
+	vw.Val.balanceType = BalanceAbsolute
 }
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
@@ -1129,7 +1134,7 @@ func (ts *TransactionState) writeBalance(addr accounts.Address, prev *uint256.In
 		ts.tracingHooks.OnBalanceChange(addr, *prev, update, reason)
 	}
 	ts.recordWriteBalance(addr, update)
-	ts.collapseRelativeRecord(addr, update)
+	ts.collapseRelativeRecord(addr, update, base)
 	return nil
 }
 
