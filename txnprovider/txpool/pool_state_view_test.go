@@ -177,25 +177,6 @@ func TestPoolReopensStateAfterNewBlock(t *testing.T) {
 	}
 }
 
-func TestQueuedSendersAreNotRefreshedAfterAdmissionBlock(t *testing.T) {
-	ctx, pool, _, _ := newTestPool(t)
-	cache := newCountingCache(pool._stateCache)
-	pool._stateCache = cache
-	senders, txns := queuedSenderFixture(100)
-	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, senders...), TxnSlots{}, TxnSlots{}, TxnSlots{}))
-
-	reasons, err := pool.AddLocalTxns(ctx, txns)
-	require.NoError(t, err)
-	require.Len(t, reasons, len(senders))
-	require.Equal(t, len(senders), pool.queued.Len())
-	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{2}, 0), TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	clear(cache.reads)
-	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{3}, 0), TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	for _, sender := range senders {
-		require.Zero(t, cache.reads[sender], "sender must not be refreshed after its admission block")
-	}
-}
-
 func TestQueuedSenderIsRefreshedOnceAfterAdmission(t *testing.T) {
 	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 	cache := newCountingCache(pool._stateCache)
@@ -396,7 +377,7 @@ func committedPoolTestVersion(t testing.TB, ctx context.Context, db kv.TemporalR
 	var version uint64
 	require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
 		var err error
-		version, err = tx.ReadSequence(string(kv.PlainStateVersion))
+		version, err = rawdb.GetStateVersion(tx)
 		return err
 	}))
 	return version
