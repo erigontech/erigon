@@ -194,3 +194,26 @@ func TestCopyValidatorEntriesByIdAllocatesOneBuffer(t *testing.T) {
 	})
 	require.Less(t, allocs, float64(10), "mallocs for %d ids", len(ids))
 }
+
+func TestValidatorListEndpointsLimitBody(t *testing.T) {
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	padding := strings.Repeat(" ", maxValidatorIdsRequestSize)
+	for path, value := range map[string]string{
+		"/eth/v1/beacon/rewards/attestations/1":          "[]",
+		"/eth/v1/beacon/rewards/sync_committee/head":     "[]",
+		"/eth/v1/beacon/states/head/validators":          "{}",
+		"/eth/v1/beacon/states/head/validator_balances":  "[]",
+		"/eth/v1/validator/liveness/0":                   "[]",
+		"/eth/v1/validator/duties/attester/0":            `["0"]`,
+		"/eth/v1/validator/duties/sync/0":                `["0"]`,
+		"/eth/v1/validator/sync_committee_subscriptions": "[]",
+	} {
+		t.Run(path, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(value+padding))
+			handler.mux.ServeHTTP(recorder, request)
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			require.Contains(t, recorder.Body.String(), "request body too large")
+		})
+	}
+}
