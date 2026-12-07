@@ -2678,6 +2678,9 @@ func (be *blockExecutor) operationalBlockResult(err error) *blockResult {
 // rejected; (nil, nil) on success.
 func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.TemporalTx, tx int, txTask *exec.TxTask, txResult *execResult, txVersion state.Version, stateReader *state.StateReader) (*blockResult, error) {
 	be.finalizedResults[tx] = txResult
+	if dagProbe != nil {
+		be.logDag(txTask, txResult, txVersion)
+	}
 
 	// Chaos injection fires here, at the in-order finalize of the last valid
 	// incarnation — never on a speculative execution that Block-STM may discard — so
