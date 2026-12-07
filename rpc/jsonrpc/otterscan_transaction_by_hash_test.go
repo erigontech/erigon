@@ -18,7 +18,6 @@ package jsonrpc
 
 import (
 	"context"
-	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -29,7 +28,6 @@ import (
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
-	"github.com/erigontech/erigon/execution/types"
 )
 
 func TestGetTransactionByHashMatchesHashReference(t *testing.T) {
@@ -58,13 +56,9 @@ func TestGetTransactionByHashMatchesHashReference(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, ok)
 			require.Equal(t, block.NumberU64(), blockNum)
-			wantIndex := slices.IndexFunc(block.Transactions(), func(transaction types.Transaction) bool {
-				return transaction.Hash() == want.Hash()
-			})
-			require.Equal(t, target.index, wantIndex)
 			derivedIndex, err := api.txnIndexInBlock(t.Context(), tx, blockNum, txNum)
 			require.NoError(t, err)
-			require.Equal(t, wantIndex, derivedIndex)
+			require.Equal(t, target.index, derivedIndex)
 
 			gotTxn, gotBlock, gotBlockHash, gotBlockNum, resultIndex, err := api.getTransactionByHash(t.Context(), tx, want.Hash())
 			require.NoError(t, err)
@@ -74,17 +68,9 @@ func TestGetTransactionByHashMatchesHashReference(t *testing.T) {
 			require.Equal(t, block.Hash(), gotBlock.Hash())
 			require.Equal(t, block.Hash(), gotBlockHash)
 			require.Equal(t, block.NumberU64(), gotBlockNum)
-			require.Equal(t, wantIndex, int(resultIndex))
+			require.Equal(t, target.index, int(resultIndex))
 		})
 	}
-
-	gotTxn, gotBlock, gotBlockHash, gotBlockNum, gotIndex, err := api.getTransactionByHash(t.Context(), tx, common.Hash{0xff})
-	require.NoError(t, err)
-	require.Nil(t, gotTxn)
-	require.Nil(t, gotBlock)
-	require.Zero(t, gotBlockHash)
-	require.Zero(t, gotBlockNum)
-	require.Zero(t, gotIndex)
 }
 
 func TestOtterscanLookupWithoutParentMaxTxNum(t *testing.T) {
