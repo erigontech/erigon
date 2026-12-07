@@ -361,9 +361,10 @@ type InvertedIndexBufferedWriter struct {
 	addedTxNum uint64
 }
 
-// addedKeysKept bounds the map Add clears for the next tx: clear costs the map's capacity, so a map grown by a
-// tx with many log keys is dropped instead.
-const addedKeysKept = 256
+// addedKeysMax bounds the set of a tx's keys; past it Add adds without the check, and the full set is not kept for
+// the next tx. The load collapses a repeated (key, txNum), so the check only saves work. 64 covers the p99 of
+// distinct log addresses and topics per mainnet tx.
+const addedKeysMax = 64
 
 // addedKey fits the keys of the indexes that repeat keys in one tx: addresses and log topics.
 type addedKey struct {
@@ -385,7 +386,7 @@ func (w *InvertedIndexBufferedWriter) Add(key []byte, txNum uint64) error {
 	if len(key) > length.Hash {
 		return w.add(key, key, txNum)
 	}
-	if w.added == nil || txNum != w.addedTxNum && len(w.added) > addedKeysKept {
+	if w.added == nil || txNum != w.addedTxNum && len(w.added) == addedKeysMax {
 		w.added = make(map[addedKey]struct{})
 	} else if txNum != w.addedTxNum {
 		clear(w.added)
@@ -399,7 +400,9 @@ func (w *InvertedIndexBufferedWriter) Add(key []byte, txNum uint64) error {
 	if err := w.add(key, key, txNum); err != nil {
 		return err
 	}
-	w.added[k] = struct{}{}
+	if len(w.added) < addedKeysMax {
+		w.added[k] = struct{}{}
+	}
 	return nil
 }
 

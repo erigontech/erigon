@@ -666,6 +666,26 @@ func TestInvIndexWriterTxOfRepeatedKeysDoesNotAllocate(t *testing.T) {
 	require.Zero(t, testing.AllocsPerRun(100, addTx))
 }
 
+func TestInvIndexWriterBoundsTheKeySetOfATx(t *testing.T) {
+	t.Parallel()
+	db, ii := testDbAndInvertedIndex(t, 16)
+	ic := ii.beginForTests()
+	defer ic.Close()
+	writer := ic.NewWriter(db)
+	defer writer.close()
+
+	var key [length.Hash]byte
+	for i := range 10_000 {
+		binary.BigEndian.PutUint64(key[:], uint64(i))
+		require.NoError(t, writer.Add(key[:], 5))
+	}
+	require.Len(t, writer.added, addedKeysMax)
+	full := writer.added
+	require.NoError(t, writer.Add(key[:], 6))
+	require.Len(t, writer.added, 1)
+	require.Len(t, full, addedKeysMax, "the full set of the earlier tx is dropped, not cleared for reuse")
+}
+
 func TestInvIndexWriterRetriesFailedAdd(t *testing.T) {
 	t.Parallel()
 	db, ii := testDbAndInvertedIndex(t, 16)
