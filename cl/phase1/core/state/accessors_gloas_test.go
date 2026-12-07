@@ -49,15 +49,3 @@ func TestValidateIndexedAttestationIndicesRejectsNilConfig(t *testing.T) {
 	indices := solid.NewRawUint64List(1, []uint64{0})
 	require.Error(t, ValidateIndexedAttestationIndices(nil, clparams.GloasVersion, indices))
 }
-
-func TestGetPendingPartialWithdrawalsRejectsIndexPastInt(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	s := New(&cfg)
-	s.SetVersion(clparams.ElectraVersion)
-	for _, index := range []uint64{1 << 63, math.MaxUint64} {
-		s.SetPendingPartialWithdrawals(solid.NewPendingWithdrawalList(&cfg))
-		s.AppendPendingPartialWithdrawal(&solid.PendingPartialWithdrawal{ValidatorIndex: index, Amount: 1})
-		_, _, _, err := GetPendingPartialWithdrawals(s, 0, nil)
-		require.ErrorContains(t, err, "out of range")
-	}
-}

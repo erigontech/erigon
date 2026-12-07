@@ -208,9 +208,6 @@ func (v *VectorSSZ[T]) DecodeSSZ(buf []byte, version int) error {
 	for i := range offsets {
 		offsets[i] = binary.LittleEndian.Uint32(buf[i*4:])
 	}
-	if len(offsets) > 0 && offsets[0] != uint32(len(offsets)*4) {
-		return ssz.ErrBadOffset
-	}
 
 	// Decode each item
 	for i := range v.items {

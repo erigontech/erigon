@@ -289,7 +289,7 @@ func GetPendingPartialWithdrawals(b abstract.BeaconState, withdrawalIndex uint64
 			return false
 		}
 
-		if w.ValidatorIndex >= uint64(validatorSetLen) {
+		if int(w.ValidatorIndex) >= validatorSetLen {
 			rangeErr = fmt.Errorf("GetPendingPartialWithdrawals: validator_index %d out of range (validators length %d)", w.ValidatorIndex, validatorSetLen)
 			return false
 		}

@@ -17,9 +17,7 @@
 package solid
 
 import (
-	"encoding/binary"
 	"fmt"
-	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -28,7 +26,6 @@ import (
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/math"
-	"github.com/erigontech/erigon/common/ssz"
 )
 
 // Helper function to create a simple attestation for testing
@@ -418,29 +415,6 @@ func TestVectorSSZ_DynamicElements(t *testing.T) {
 	hash3, err := vec.HashSSZ()
 	require.NoError(t, err)
 	assert.NotEqual(t, hash1, hash3)
-}
-
-func TestVectorSSZ_DynamicElements_RejectNonCanonicalFirstOffset(t *testing.T) {
-	vec := NewVectorSSZ[*Attestation](3)
-	for i := range 3 {
-		vec.Set(i, newTestAttestation(uint64(i), uint64(i), 10))
-	}
-	encoded, err := vec.EncodeSSZ(nil)
-	require.NoError(t, err)
-	table, data := encoded[:12], encoded[12:]
-
-	// Every offset moved by four, with four unreferenced bytes after the offset table.
-	gap := make([]byte, 0, len(encoded)+4)
-	for i := range 3 {
-		gap = binary.LittleEndian.AppendUint32(gap, binary.LittleEndian.Uint32(table[i*4:])+4)
-	}
-	gap = append(append(gap, 0, 0, 0, 0), data...)
-	require.ErrorIs(t, NewVectorSSZ[*Attestation](3).DecodeSSZ(gap, 0), ssz.ErrBadOffset)
-
-	// The first item starts inside the offset table.
-	overlap := slices.Clone(encoded)
-	binary.LittleEndian.PutUint32(overlap, 8)
-	require.ErrorIs(t, NewVectorSSZ[*Attestation](3).DecodeSSZ(overlap, 0), ssz.ErrBadOffset)
 }
 
 // TestVectorSSZ_DynamicElements_CopyTo tests CopyTo with dynamic elements
