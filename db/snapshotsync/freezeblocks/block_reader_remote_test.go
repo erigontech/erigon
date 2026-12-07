@@ -111,7 +111,6 @@ func TestRemoteBlockReaderIsFrozenCancellationKeepsObservation(t *testing.T) {
 		cancel()
 		synctest.Wait()
 		close(client.release)
-		synctest.Wait()
 		err := <-result
 		for range 2 {
 			count, observed := reader.FrozenBlocksObserved()
