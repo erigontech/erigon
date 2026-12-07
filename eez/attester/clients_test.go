@@ -323,7 +323,7 @@ func TestEndpointStops(t *testing.T) {
 // of their ends for malformed requests from another.
 func TestUncertifiedClientsShareWarnings(t *testing.T) {
 	logger := log.New()
-	records := make(chan *log.Record, 2*refusalWarnings)
+	records := make(chan *log.Record, 256)
 	logger.SetHandler(log.ChannelHandler(records))
 	admission := DefaultAdmission
 	admission.Malformed = 1
@@ -341,8 +341,8 @@ func TestUncertifiedClientsShareWarnings(t *testing.T) {
 		a.malformed(now)
 		a.malformed(now)
 		a.leave()
+		require.Len(t, records, 1, "end %d", i)
 		r := <-records
-		require.Empty(t, records, "records beyond the stream's end")
 		require.Equal(t, "[eez] stream ended for malformed requests", r.Msg)
 		if i < refusalWarnings {
 			require.Equal(t, log.LvlWarn, r.Lvl, "end %d", i)
