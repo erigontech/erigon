@@ -295,13 +295,23 @@ func TestRecoveryBacksOffShortEffectiveBalanceDump(t *testing.T) {
 		for _, row := range []struct {
 			table string
 			from  uint64
-		}{{kv.SlotData, source}, {kv.EpochData, cfg.RoundSlotToEpoch(source)}, {kv.BalancesDump, 0}} {
+		}{{kv.SlotData, source}, {kv.EpochData, cfg.RoundSlotToEpoch(source)}, {kv.BalancesDump, 0}, {kv.IntraRandaoMixes, source}} {
 			data, err := tx.GetOne(row.table, base_encoding.Encode64ToBytes4(row.from))
 			if err != nil {
 				return err
 			}
 			require.NotEmpty(t, data, row.table)
 			if err := tx.Put(row.table, base_encoding.Encode64ToBytes4(candidate), data); err != nil {
+				return err
+			}
+		}
+		activeIndicies, err := tx.GetOne(kv.ActiveValidatorIndicies, base_encoding.Encode64ToBytes4(cfg.RoundSlotToEpoch(source)))
+		if err != nil {
+			return err
+		}
+		require.NotEmpty(t, activeIndicies, kv.ActiveValidatorIndicies)
+		for _, slot := range []uint64{candidate - cfg.SlotsPerEpoch, candidate} {
+			if err := tx.Put(kv.ActiveValidatorIndicies, base_encoding.Encode64ToBytes4(slot), activeIndicies); err != nil {
 				return err
 			}
 		}
@@ -329,6 +339,13 @@ func TestRecoveryBacksOffShortEffectiveBalanceDump(t *testing.T) {
 	require.NoError(t, genesis.SetSlot(candidate-1))
 	recoveryTable := state_accessors.NewStaticValidatorTable()
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error { return state_accessors.ReadValidatorsTable(tx, recoveryTable) }))
+	historical := historical_states_reader.NewHistoricalStatesReader(&cfg, reader, recoveryTable, genesis, nil, synced)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		_, err := historical.ReadHistoricalState(t.Context(), tx, candidate)
+		require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
+		require.ErrorContains(t, err, kv.EffectiveBalancesDump)
+		return nil
+	}))
 	recovery := NewAntiquary(t.Context(), nil, genesis, recoveryTable, &cfg, datadir.New(t.TempDir()), nil, db, nil, nil, reader, synced, log.New(), true, true, false, false, nil)
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error { return recovery.initializeStateAntiquaryIfNeeded(t.Context(), tx) }))
 	require.Equal(t, candidate-1, recovery.currentState.Slot())
