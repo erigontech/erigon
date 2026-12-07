@@ -273,8 +273,7 @@ HASH 1
 BRANCH 0123
 ```
 
-The current witness format uses `OpHash` for a subtree supplied by hash. The decoder returns an error for a branch
-with an empty child mask or an operator with missing stack operands. See the
+The current witness format uses `OpHash` for a subtree supplied by hash. See the
 [witness operators](../../execution/commitment/witness/opstream/witness_operators.go) and the
 [witness decoder](../../execution/commitment/trie/trie_from_witness.go).
 
