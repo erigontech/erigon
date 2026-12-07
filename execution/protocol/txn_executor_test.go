@@ -1800,6 +1800,30 @@ func TestRecipientCreditedAtValidationReportsCallToTracer(t *testing.T) {
 	require.Equal(t, []frame{{depth: 0, typ: byte(vm.CALL), to: recipient, value: *uint256.NewInt(5), exitSeen: true}}, frames)
 }
 
+// Without hooks, the trace index still records the top-level CALL of a recipient credited at validation.
+func TestRecipientCreditedAtValidationRecordsTraceAddresses(t *testing.T) {
+	const blockGasLimit = 1_000_000
+	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
+	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
+	existing := accounts.NewAccount()
+	ts := state.New(accountsReader{accounts: map[accounts.Address]*accounts.Account{recipient: &existing}})
+	defer ts.Close()
+	evm := vm.NewEVM(evmtypes.BlockContext{CanTransfer: CanTransfer, Transfer: misc.Transfer, GasLimit: blockGasLimit},
+		evmtypes.TxContext{}, ts, chain.TestChainOsakaConfig, vm.Config{NoBaseFee: true})
+	msg := types.NewMessage(sender, recipient, 0, uint256.NewInt(5), blockGasLimit,
+		uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0), nil, nil, false, false, true, false, nil)
+	evm.RecordTraceAddresses()
+	result, err := ApplyMessageChargeSenderAtValidation(evm, msg, NewGasPool(blockGasLimit, 0), nil)
+	require.NoError(t, err)
+	require.NoError(t, result.Err)
+	balance, err := ts.GetBalance(recipient)
+	require.NoError(t, err)
+	require.True(t, balance.IsZero(), "the run credited the recipient; validation must do it")
+	froms, tos := evm.TakeTraceAddresses()
+	require.Equal(t, map[accounts.Address]struct{}{sender: {}}, froms)
+	require.Equal(t, map[accounts.Address]struct{}{recipient: {}}, tos)
+}
+
 // TestApplyTransactionTxEndSeesTxWrites pins that a tracer reading state at tx end sees the tx's own writes.
 func TestApplyTransactionTxEndSeesTxWrites(t *testing.T) {
 	key, err := crypto.GenerateKey()

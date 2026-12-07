@@ -63,8 +63,6 @@ type HistoricalTraceWorker struct {
 	execArgs *ExecArgs
 
 	taskGasPool *protocol.GasPool
-
-	vmCfg *vm.Config
 }
 
 type TraceConsumer interface {
@@ -100,9 +98,8 @@ func NewHistoricalTraceWorker(
 		stateReader: state.NewHistoryReaderV3(nil, 0),
 
 		taskGasPool: new(protocol.GasPool),
-		vmCfg:       &vm.Config{},
 	}
-	ie.evm = vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, execArgs.ChainConfig, *ie.vmCfg)
+	ie.evm = vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, execArgs.ChainConfig, vm.Config{})
 	return ie
 }
 
@@ -141,7 +138,6 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 	result.Err = nil
 	rw.stateReader.SetTxNum(txTask.TxNum)
 	rw.stateWriter = state.NewNoopWriter()
-	rw.vmCfg.Tracer = nil
 
 	ts, cc := state.NewPooled(rw.stateReader).WithTxContext(txTask.BlockNumber(), txTask.TxIndex), rw.execArgs.ChainConfig
 	defer state.ReleasePooled(ts)
@@ -177,7 +173,7 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 		// Block initialisation
 		// fmt.Printf("txNum=%d, blockNum=%d, initialisation of the block\n", txTask.TxNum, txTask.BlockNum)
 		syscall := func(contract accounts.Address, data []byte, ts *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
-			ret, err := protocol.SysCallContract(contract, data, cc, ts, header, rw.execArgs.Engine, constCall /* constCall */, *rw.vmCfg, getHash)
+			ret, err := protocol.SysCallContract(contract, data, cc, ts, header, rw.execArgs.Engine, constCall /* constCall */, vm.Config{}, getHash)
 			return ret, err
 		}
 		result.Err = rw.execArgs.Engine.Initialize(cc, rw.chain, header, ts, syscall, rw.logger, nil)
@@ -205,7 +201,7 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 				return err
 			}
 			txContext := protocol.NewEVMTxContext(msg)
-			rw.evm.ResetBetweenBlocks(txTask.EvmBlockContext, txContext, ts, *rw.vmCfg, rules)
+			rw.evm.ResetBetweenBlocks(txTask.EvmBlockContext, txContext, ts, vm.Config{}, rules)
 			rw.evm.RecordTraceAddresses()
 
 			// MA applytx

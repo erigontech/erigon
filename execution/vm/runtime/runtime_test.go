@@ -1432,7 +1432,7 @@ func TestTraceAddressesRecordEveryEnteredFrame(t *testing.T) {
 	addr := func(a uint64) accounts.Address {
 		return accounts.InternAddress(common.BytesToAddress(uint256.NewInt(a).Bytes()))
 	}
-	top, inner, lib, reverter, destructor, creator := addr(0xaa), addr(0xbb), addr(0xcc), addr(0xdd), addr(0xee), addr(0xf0)
+	top, inner, lib, codeLib, reverter, destructor, creator := addr(0xaa), addr(0xbb), addr(0xcc), addr(0xcd), addr(0xdd), addr(0xee), addr(0xf0)
 	revertingInit := []byte{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT)}
 	created := accounts.InternAddress(types.CreateAddress(creator.Value(), 0))
 	created2 := accounts.InternAddress(types.CreateAddress2(creator.Value(), uint256.NewInt(1).Bytes32(), accounts.InternCodeHash(crypto.Keccak256Hash(revertingInit))))
@@ -1447,9 +1447,10 @@ func TestTraceAddressesRecordEveryEnteredFrame(t *testing.T) {
 		inner: program.New().
 			StaticCall(nil, 0x4, 0, 0, 0, 0).Op(vm.POP).
 			DelegateCall(nil, 0xcc, 0, 0, 0, 0).Op(vm.POP).
-			CallCode(nil, 0xcc, 0, 0, 0, 0, 0).Op(vm.POP).
+			CallCode(nil, 0xcd, 0, 0, 0, 0, 0).Op(vm.POP).
 			Bytes(),
 		lib:        program.New().Op(vm.STOP).Bytes(),
+		codeLib:    program.New().Op(vm.STOP).Bytes(),
 		reverter:   program.New().Push0().Push0().Op(vm.REVERT).Bytes(),
 		destructor: program.New().Selfdestruct(0xff).Bytes(),
 		creator: program.New().
@@ -1484,13 +1485,13 @@ func TestTraceAddressesRecordEveryEnteredFrame(t *testing.T) {
 		withHooksFroms, withHooksTos := run(&tracing.Hooks{OnEnterV2: func(_ int, _ byte, from, to accounts.Address, _ bool, _ []byte, _ mdgas.MdGas, _ uint256.Int, _ []byte) {
 			froms[from], tos[to] = struct{}{}, struct{}{}
 		}})
-		for _, a := range []accounts.Address{inner, lib, reverter, destructor, addr(0x4), addr(0xff), creator, created, created2} {
+		for _, a := range []accounts.Address{inner, lib, codeLib, reverter, destructor, addr(0x4), addr(0xff), creator, created, created2} {
 			require.Contains(t, tos, a)
 		}
 		if forks == 0 {
-			require.Len(t, tos, 10)
+			require.Len(t, tos, 11)
 		} else {
-			require.Len(t, tos, 11, "the forwarded CREATE that fails on balance is entered too")
+			require.Len(t, tos, 12, "the forwarded CREATE that fails on balance is entered too")
 		}
 		require.Equal(t, froms, withHooksFroms)
 		require.Equal(t, tos, withHooksTos)
