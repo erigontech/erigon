@@ -345,7 +345,7 @@ func (a *ApiHandler) getHistoricalProposerDuties(ctx context.Context, tx kv.Tx, 
 		return nil, err
 	}
 	if validatorSet == nil {
-		if !recordedBlock && a.stateReader.StateHistoryEnabled() {
+		if !recordedBlock {
 			return a.proposerDutiesForMissedEpoch(ctx, tx, stateGetter, epoch, expectedSlot)
 		}
 		return nil, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), fmt.Errorf("validators not found for slot %d", expectedSlot))

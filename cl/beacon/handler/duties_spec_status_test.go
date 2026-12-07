@@ -1521,12 +1521,20 @@ func TestHistoricalRandaoMixMissingRetainsServerError(t *testing.T) {
 }
 
 func TestHistoricalProposerDutiesForWholeMissedEpoch(t *testing.T) {
+	for _, replay := range []bool{true, false} {
+		t.Run(fmt.Sprintf("replay %t", replay), func(t *testing.T) {
+			testHistoricalProposerDutiesForWholeMissedEpoch(t, replay)
+		})
+	}
+}
+
+func testHistoricalProposerDutiesForWholeMissedEpoch(t *testing.T, replay bool) {
 	db, _, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	fcu.FinalizedSlotVal = 159
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		return state_accessors.SetStateProcessingProgress(tx, 160)
 	}))
-	table := loadHistoricalDutiesTable(t, db, true, true)
+	table := loadHistoricalDutiesTable(t, db, true, replay)
 	require.Equal(t, uint64(160), table.Slot())
 	h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, h.blockReader, table, preState, nil, h.syncedData)
 
@@ -1558,4 +1566,16 @@ func TestHistoricalProposerDutiesForWholeMissedEpoch(t *testing.T) {
 	status, body = dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/v2/validator/duties/proposer/4", "")
 	require.Equal(t, http.StatusOK, status, body)
 	require.JSONEq(t, wantV2, body)
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(127))
+	}))
+	wantStatus := http.StatusInternalServerError
+	if !replay {
+		wantStatus = http.StatusBadRequest
+	}
+	for _, version := range []string{"v1", "v2"} {
+		status, body = dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/"+version+"/validator/duties/proposer/4", "")
+		require.Equal(t, wantStatus, status, body)
+	}
 }
