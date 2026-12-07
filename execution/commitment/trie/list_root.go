@@ -42,8 +42,8 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 	zeroPos := min(size-1, 127)
 	var indexBuf [maxListIndexBytes]byte
 	var keys [2][2*len(indexBuf) + 1]byte
-	var key []byte
-	var value bytes.Buffer
+	var pendingKey []byte
+	var pendingValue bytes.Buffer
 	var h listHasher
 	// A missing neighbor has depth -1. Keys with no shared prefix branch at depth 0.
 	prevDepth := -1
@@ -56,21 +56,21 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 			index = 0
 		}
 		n := rlp.EncodeU64ToBuf(uint64(index), indexBuf[:])
-		next := keys[pos%2][:2*n+1]
-		nibbles.Expand(indexBuf[:n], next)
-		next[len(next)-1] = nibbles.Terminator
-		if key != nil {
+		nextKey := keys[pos%2][:2*n+1]
+		nibbles.Expand(indexBuf[:n], nextKey)
+		nextKey[len(nextKey)-1] = nibbles.Terminator
+		if pendingKey != nil {
 			// The pending leaf's parent branch is at the longest prefix its key
 			// shares with either neighbor, so hashing waits until the next key is known.
-			nextDepth := nibbles.CommonPrefixLen(key, next)
-			h.addLeaf(key, value.Bytes(), prevDepth, nextDepth)
+			nextDepth := nibbles.CommonPrefixLen(pendingKey, nextKey)
+			h.addLeaf(pendingKey, pendingValue.Bytes(), prevDepth, nextDepth)
 			prevDepth = nextDepth
 		}
-		key = next
-		value.Reset()
-		encodeIndex(index, &value)
+		pendingKey = nextKey
+		pendingValue.Reset()
+		encodeIndex(index, &pendingValue)
 	}
-	h.addLeaf(key, value.Bytes(), prevDepth, -1)
+	h.addLeaf(pendingKey, pendingValue.Bytes(), prevDepth, -1)
 	return h.stack[0].hash()
 }
 

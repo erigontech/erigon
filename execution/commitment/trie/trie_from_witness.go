@@ -138,16 +138,17 @@ func (b *witnessTrieBuilder) addAccount(op *opstream.OperatorLeafAccount) error 
 	account.Nonce = op.Nonce
 	account.Balance.SetBytes(op.Balance.Bytes())
 	if op.HasCode && op.HasStorage {
-		first := len(b.nodes) - 2
-		if first < 0 {
+		codeIndex := len(b.nodes) - 2
+		if codeIndex < 0 {
 			return fmt.Errorf("missing code or storage for witness account")
 		}
-		account.Root = b.stack[first+1].hash()
+		storageIndex := codeIndex + 1
+		account.Root = b.stack[storageIndex].hash()
 		if account.Root != empty.RootHash {
-			account.Storage = b.child(first + 1)
+			account.Storage = b.child(storageIndex)
 		}
-		account.CodeHash = accounts.InternCodeHash(b.stack[first].hash())
-		if node := b.nodes[first]; node != nil && account.CodeHash != accounts.EmptyCodeHash {
+		account.CodeHash = accounts.InternCodeHash(b.stack[codeIndex].hash())
+		if node := b.nodes[codeIndex]; node != nil && account.CodeHash != accounts.EmptyCodeHash {
 			code, ok := node.(CodeNode)
 			if !ok {
 				return fmt.Errorf("expected witness code, got %T", node)
@@ -155,8 +156,8 @@ func (b *witnessTrieBuilder) addAccount(op *opstream.OperatorLeafAccount) error 
 			account.Code = code
 			account.CodeSize = len(code)
 		}
-		b.nodes = b.nodes[:first]
-		b.stack = b.stack[:first]
+		b.nodes = b.nodes[:codeIndex]
+		b.stack = b.stack[:codeIndex]
 	}
 	value := b.accountBuf[:account.EncodingLengthForHashing()]
 	account.EncodeForHashing(value)

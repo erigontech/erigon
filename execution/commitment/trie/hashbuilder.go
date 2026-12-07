@@ -110,14 +110,16 @@ func (hb *hashBuilder) branch(mask uint16) {
 	w := hb.nodeWriter(size)
 	_ = rlp.EncodeListPrefix(payloadLen, w, hb.prefix[:])
 	hb.prefix[0] = rlp.EmptyStringCode
-	for digit := range 17 {
+	emptyString := hb.prefix[:1]
+	for digit := range 16 {
 		if mask&(1<<digit) == 0 {
-			_, _ = w.Write(hb.prefix[:1])
+			_, _ = w.Write(emptyString)
 		} else {
 			_, _ = w.Write(children[0].bytes())
 			children = children[1:]
 		}
 	}
+	_, _ = w.Write(emptyString) // Branch value.
 	hb.stack = hb.stack[:first+1]
 	hb.finishNode(size, &hb.stack[first])
 }
