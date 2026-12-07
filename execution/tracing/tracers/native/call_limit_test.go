@@ -118,7 +118,8 @@ func TestCallTracerCountsOnlyKeptOutput(t *testing.T) {
 }
 
 // A stopped tracer returns its stop reason even when it kept no top-level frame: here the top-level call goes to a
-// precompile the trace omits, and the request times out.
+// precompile the trace omits, and the request times out. The flat tracer stopped before the top-level call keeps and
+// counts nothing after the stop.
 func TestCallTracerReturnsStopReasonWithoutRoot(t *testing.T) {
 	stopped := errors.New("execution timeout")
 	tracer, err := tracers.New("callTracer", &tracers.Context{}, json.RawMessage(`{"includePrecompiles":false}`))
@@ -129,6 +130,14 @@ func TestCallTracerReturnsStopReasonWithoutRoot(t *testing.T) {
 	tracer.Stop(stopped)
 	tracer.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
 	res, err := tracer.GetResult()
+	require.ErrorIs(t, err, stopped)
+	require.Nil(t, res)
+
+	ft := newTestFlatCallTracer(t, "{}", 0)
+	ft.Stop(stopped)
+	traceCalls(ft, nil, []tracedCall{{typ: vm.CALL, to: accounts.ZeroAddress, input: make([]byte, 1<<10)}})
+	require.Zero(t, ft.tracer.tracedBytes)
+	res, err = ft.GetResult()
 	require.ErrorIs(t, err, stopped)
 	require.Nil(t, res)
 }
@@ -178,7 +187,8 @@ func TestFlatCallTracerOmittedPrecompileCalls(t *testing.T) {
 }
 
 // A flat frame keeps its trace address, an index for each level of its depth, so the flat tracer counts 8 bytes a level
-// besides the frame. At depth 200, where the trace address is most of a frame, its result stays within that count.
+// besides the frame. At depth 200, where the trace address is most of a frame, its result stays within that count. A
+// call whose trace address does not fit keeps no frame, although its frame and input would fit.
 func TestFlatCallTracerCountsTraceAddress(t *testing.T) {
 	const depth, leaves = 200, 2000
 	calls := slices.Repeat([]tracedCall{{typ: vm.CALL, to: accounts.ZeroAddress}}, leaves)
@@ -193,6 +203,12 @@ func TestFlatCallTracerCountsTraceAddress(t *testing.T) {
 	res, err := ft.GetResult()
 	require.NoError(t, err)
 	require.LessOrEqual(t, len(res), ft.tracer.tracedBytes)
+
+	ft = newTestFlatCallTracer(t, "{}", maxTraceBytes-2*frameOverhead-2-7)
+	ft.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	ft.OnEnterV2(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, []byte{1}, mdgas.MdGas{}, uint256.Int{}, nil)
+	require.ErrorIs(t, *ft.tracer.reason.Load(), errTraceLimit)
+	require.Len(t, ft.tracer.callstack, 1, "the call whose trace address does not fit keeps no frame")
 }
 
 // With withLog every kept log counts too: logOverhead, two bytes for every data byte and a quoted hash and a comma, 69

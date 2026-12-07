@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync/atomic"
 
 	"github.com/holiman/uint256"
 
@@ -106,7 +105,6 @@ type flatCallTracer struct {
 	tracer            *callTracer
 	config            flatCallTracerConfig
 	ctx               *tracers.Context   // Holds tracer context data
-	interrupt         atomic.Bool        // Atomic flag to signal execution interruption
 	activePrecompiles []accounts.Address // Updated on tx start based on given rules
 	omittedDepth      int                // Depth of the call the trace omits with all calls under it; 0 if none
 }
@@ -155,7 +153,7 @@ func newFlatCallTracer(ctx *tracers.Context, cfg json.RawMessage) (*tracers.Trac
 
 // OnEnterV2 is called when EVM enters a new scope (via call, create or selfdestruct).
 func (t *flatCallTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to accounts.Address, precompile bool, input []byte, gas mdgas.MdGas, value uint256.Int, code []byte) {
-	if t.interrupt.Load() || t.omittedDepth > 0 {
+	if t.tracer.interrupt.Load() || t.omittedDepth > 0 {
 		return
 	}
 	// Parity traces don't include CALL/STATICCALLs to precompiles. By default they are not recorded, so their data
@@ -165,15 +163,14 @@ func (t *flatCallTracer) OnEnterV2(depth int, typ byte, from accounts.Address, t
 		t.omittedDepth = depth
 		return
 	}
-	t.tracer.OnEnterV2(depth, typ, from, to, precompile, input, gas, value, code)
-
-	// The call tracer keeps no frame once it stops, also when this call's input stops it.
-	if depth == 0 || t.tracer.interrupt.Load() {
+	// A flat frame also keeps its trace address, an index for each level of its depth: 8 bytes as an int and at most 7
+	// in JSON. It is counted before the call tracer keeps the frame, so a call that does not fit keeps nothing.
+	if !t.tracer.reserve(8 * depth) {
 		return
 	}
-	// A flat frame also keeps its trace address, an index for each level of its depth: 8 bytes as an int and at most 7
-	// in JSON.
-	if !t.tracer.reserve(8 * depth) {
+	t.tracer.OnEnterV2(depth, typ, from, to, precompile, input, gas, value, code)
+
+	if depth == 0 {
 		return
 	}
 	// Child calls must have a value, even if it's zero.
@@ -185,7 +182,7 @@ func (t *flatCallTracer) OnEnterV2(depth int, typ byte, from accounts.Address, t
 
 // OnExitV2 is called when EVM exits a scope, even if the scope didn't execute any code.
 func (t *flatCallTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {
-	if t.interrupt.Load() {
+	if t.tracer.interrupt.Load() {
 		return
 	}
 	if t.omittedDepth > 0 {
@@ -198,7 +195,7 @@ func (t *flatCallTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasU
 }
 
 func (t *flatCallTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction, from accounts.Address) {
-	if t.interrupt.Load() {
+	if t.tracer.interrupt.Load() {
 		return
 	}
 	t.tracer.OnTxStart(env, tx, from)
@@ -206,7 +203,7 @@ func (t *flatCallTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction,
 }
 
 func (t *flatCallTracer) OnTxEndV2(receipt *types.Receipt, txnGasUsage mdgas.TxnGasUsage, err error) {
-	if t.interrupt.Load() {
+	if t.tracer.interrupt.Load() {
 		return
 	}
 	t.tracer.OnTxEndV2(receipt, txnGasUsage, err)
@@ -243,7 +240,6 @@ func (t *flatCallTracer) GetResult() (json.RawMessage, error) {
 // Stop terminates execution of the tracer at the first opportune moment.
 func (t *flatCallTracer) Stop(err error) {
 	t.tracer.Stop(err)
-	t.interrupt.Store(true)
 }
 
 // flatFromNested appends the flat frame of input, then those of the calls under it, to output.
