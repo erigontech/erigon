@@ -427,6 +427,16 @@ run:
 			}
 			if isColdOp[op] {
 				switch op {
+				case SIGNEXTEND:
+					if sLen >= 2 && gasLeft >= GasFastStep {
+						gasLeft -= GasFastStep
+						back, num := callContext.Stack.pop1Peek1()
+						callContext.gas, callContext.savedPC = gasLeft, pc
+						num.ExtendSign(num, back)
+						gasLeft, pc = callContext.gas, callContext.savedPC
+						pc++
+						continue run
+					}
 				case SLT:
 					if sLen >= 2 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
@@ -972,6 +982,7 @@ run:
 
 // isColdOp marks the ops of run's second fast-path switch.
 var isColdOp = [256]bool{
+	SIGNEXTEND:     true,
 	SLT:            true,
 	SGT:            true,
 	OR:             true,
