@@ -21,16 +21,20 @@ package blobfetch
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	bls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
@@ -63,6 +67,9 @@ var (
 
 // ErrNoSidecars reports an endpoint that answers without the sidecars of a block that has blobs.
 var ErrNoSidecars = errors.New("the endpoint has no sidecars for the block")
+
+// ErrStoredBlock reports a failure to read the block as stored, which is a local fault, not an answer of the endpoint.
+var ErrStoredBlock = errors.New("read the stored block")
 
 type StatusError int
 
@@ -146,26 +153,56 @@ func RetrieveBlobSidecars(ctx context.Context, endpoint string, root common.Hash
 	return sidecars, nil
 }
 
-// Retrieve fetches the sidecars of the block at root: blob_sidecars before Gloas, and from Gloas on the blobs, built
-// into sidecars with an empty proof that Store recomputes.
-func Retrieve(ctx context.Context, endpoint string, root common.Hash, block *cltypes.SignedBeaconBlock) ([]*cltypes.BlobSidecar, error) {
-	if block.Version() < clparams.GloasVersion {
-		return RetrieveBlobSidecars(ctx, endpoint, root, BlobCount(block))
+// Retrieve fetches the sidecars of the block at root: blob_sidecars before Gloas, and the blobs from Gloas on, built
+// into sidecars with an empty proof that Store recomputes. Before Gloas an endpoint that does not serve blob_sidecars
+// is asked for the blobs instead, and blinded loads the block as stored, whose body root is the real one, to build the
+// header and inclusion proof of each sidecar. blinded is called only then.
+func Retrieve(ctx context.Context, endpoint string, root common.Hash, block *cltypes.SignedBeaconBlock, blinded func(context.Context) (*cltypes.SignedBlindedBeaconBlock, error)) ([]*cltypes.BlobSidecar, error) {
+	preGloas := block.Version() < clparams.GloasVersion
+	if preGloas {
+		sidecars, err := RetrieveBlobSidecars(ctx, endpoint, root, BlobCount(block))
+		// A client that removed the deprecated blob_sidecars API answers 410 Gone for every block.
+		removed := errors.Is(err, StatusError(http.StatusGone))
+		if len(sidecars) > 0 || err != nil && !NotServed(err) && !removed {
+			return sidecars, err
+		}
 	}
 	commitments := block.Block.Body.GetBlobKzgCommitments()
 	data, err := getBeaconData(ctx, endpoint, fmt.Sprintf("eth/v1/beacon/blobs/0x%x", root), BlobCount(block))
-	if err != nil {
+	if err != nil || len(data) == 0 {
 		return nil, err
 	}
-	header := block.SignedBeaconBlockHeader()
+	var header *cltypes.SignedBeaconBlockHeader
+	var blindedBody *cltypes.BlindedBeaconBody
+	if preGloas {
+		blindedBlock, err := blinded(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrStoredBlock, err)
+		}
+		if blindedBlock == nil {
+			return nil, fmt.Errorf("%w: it is missing", ErrStoredBlock)
+		}
+		header, blindedBody = blindedBlock.SignedBeaconBlockHeader(), blindedBlock.Block.Body
+	} else {
+		header = block.SignedBeaconBlockHeader()
+	}
 	sidecars := make([]*cltypes.BlobSidecar, len(data))
 	for i, raw := range data {
 		var blob cltypes.Blob
 		if err := blob.UnmarshalJSON(raw); err != nil {
 			return nil, fmt.Errorf("blob retrieval decode failed %w", err)
 		}
-		sidecars[i] = cltypes.NewBlobSidecar(uint64(i), &blob, common.Bytes48(*commitments.Get(i)), common.Bytes48(goethkzg.PointAtInfinity), header,
-			solid.NewHashVector(cltypes.CommitmentBranchSize))
+		inclusionProof := solid.NewHashVector(cltypes.CommitmentBranchSize)
+		if blindedBody != nil {
+			branch, err := blindedBody.KzgCommitmentMerkleProof(i)
+			if err != nil {
+				return nil, err
+			}
+			for j, h := range branch {
+				inclusionProof.Set(j, h)
+			}
+		}
+		sidecars[i] = cltypes.NewBlobSidecar(uint64(i), &blob, common.Bytes48(*commitments.Get(i)), common.Bytes48(goethkzg.PointAtInfinity), header, inclusionProof)
 	}
 	return sidecars, nil
 }
@@ -190,7 +227,7 @@ func getBeaconData(ctx context.Context, endpoint, path string, maxEntries int) (
 
 	req, err := retryablehttp.NewRequestWithContext(ctx, http.MethodGet, base.JoinPath(path).String(), nil)
 	if err != nil {
-		return nil, err
+		return nil, RedactURLError(err)
 	}
 	req.Header.Set("Accept", "application/json")
 
@@ -206,7 +243,9 @@ func getBeaconData(ctx context.Context, endpoint, path string, maxEntries int) (
 	var raw []byte
 	req.SetResponseHandler(func(r *http.Response) (err error) {
 		if r.StatusCode == http.StatusOK {
-			raw, err = io.ReadAll(io.LimitReader(r.Body, int64(maxEntries+1)*MaxSidecarJSONSize))
+			if raw, err = io.ReadAll(io.LimitReader(RedactBody(r.Body), int64(maxEntries+1)*MaxSidecarJSONSize)); err != nil {
+				err = fmt.Errorf("read response body: %w", err)
+			}
 		}
 		return err
 	})
@@ -241,9 +280,9 @@ func getBeaconData(ctx context.Context, endpoint, path string, maxEntries int) (
 // FetchAndStore fetches the sidecars of the block at the canonical root from endpoint, verifies them and stores them.
 // With a non-nil cpu, the missing proofs of the block are computed in parallel, one budget slot each; with nil they
 // are computed one after another on the caller's goroutine.
-func FetchAndStore(ctx context.Context, store blob_storage.BlobStorage, endpoint string, root common.Hash, block *cltypes.SignedBeaconBlock, cpu *semaphore.Weighted) error {
+func FetchAndStore(ctx context.Context, store blob_storage.BlobStorage, endpoint string, root common.Hash, block *cltypes.SignedBeaconBlock, blinded func(context.Context) (*cltypes.SignedBlindedBeaconBlock, error), cpu *semaphore.Weighted) error {
 	commitments := block.Block.Body.GetBlobKzgCommitments()
-	sidecars, err := Retrieve(ctx, endpoint, root, block)
+	sidecars, err := Retrieve(ctx, endpoint, root, block, blinded)
 	if err != nil {
 		return err
 	}
@@ -385,7 +424,7 @@ func RedactURL(u *url.URL) string {
 	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
 }
 
-// RedactURLError redacts the request URL that a *url.Error from net/http carries.
+// RedactURLError replaces a *url.Error from net/http with its cause in fixed text.
 func RedactURLError(err error) error {
 	ue, ok := errors.AsType[*url.Error](err)
 	if !ok {
@@ -395,12 +434,79 @@ func RedactURLError(err error) error {
 		// The parse error quotes the malformed part of the URL, which can be the key.
 		return errors.New("malformed endpoint URL")
 	}
-	ue.URL = RedactEndpoint(ue.URL)
-	if strings.HasPrefix(ue.Err.Error(), "failed to parse Location header") {
-		// net/http quotes the header, and a server can repeat the request's path and query in it.
-		ue.Err = errors.New("malformed redirect Location header")
+	return redactCause(ue.Err)
+}
+
+func redactCause(err error) error {
+	for _, target := range []error{context.Canceled, context.DeadlineExceeded, http.ErrSchemeMismatch, io.ErrUnexpectedEOF} {
+		if errors.Is(err, target) {
+			return target
+		}
 	}
-	return err
+	if certErr, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return certificateFailure(certErr.Err)
+	}
+	if dnsErr, ok := errors.AsType[*net.DNSError](err); ok {
+		if dnsErr.IsNotFound {
+			return errors.New("DNS lookup failed: no such host")
+		}
+		return errors.New("DNS lookup failed")
+	}
+	failed := errors.New("HTTP request failed")
+	if opErr, ok := errors.AsType[*net.OpError](err); ok {
+		redacted := &net.OpError{Op: opErr.Op, Net: opErr.Net, Err: failed}
+		if addr, ok := opErr.Addr.(*net.TCPAddr); ok && addr != nil {
+			redacted.Addr = &net.TCPAddr{IP: addr.IP, Port: addr.Port}
+		}
+		if errno, ok := errors.AsType[syscall.Errno](opErr.Err); ok {
+			redacted.Err = errno
+		} else if alert, ok := tlsAlert(opErr.Err); ok {
+			redacted.Err = alert
+		}
+		return redacted
+	}
+	return failed
+}
+
+func certificateFailure(err error) error {
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+		return errors.New("TLS certificate signed by unknown authority")
+	}
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+		return errors.New("TLS certificate not valid for the host")
+	}
+	if invalid, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
+		if invalid.Reason == x509.Expired {
+			return errors.New("TLS certificate expired or not yet valid")
+		}
+		return errors.New("TLS certificate invalid")
+	}
+	return errors.New("TLS certificate verification failed")
+}
+
+func tlsAlert(err error) (tls.AlertError, bool) {
+	if err == nil {
+		return 0, false
+	}
+	text := err.Error()
+	for a := range 256 {
+		if alert := tls.AlertError(a); alert.Error() == text {
+			return alert, true
+		}
+	}
+	return 0, false
+}
+
+func RedactBody(r io.Reader) io.Reader { return redactedReader{r} }
+
+type redactedReader struct{ io.Reader }
+
+func (r redactedReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err != nil && err != io.EOF { //nolint:errorlint
+		err = redactCause(err)
+	}
+	return n, err
 }
 
 // ValidEndpoint reports whether endpoint is an http or https URL with a host. Callers do not echo a rejected value:

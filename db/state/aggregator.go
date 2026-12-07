@@ -26,7 +26,6 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,6 +34,8 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/db/kv/prune"
+	"github.com/erigontech/erigon/execution/commitment/v2/branch"
+	"github.com/erigontech/erigon/execution/commitment/v2/branchcache"
 
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
@@ -51,13 +52,11 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
-	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state/kvmetrics"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
-	"github.com/erigontech/erigon/execution/commitment"
 )
 
 type Aggregator struct {
@@ -104,6 +103,8 @@ type Aggregator struct {
 
 	// To keep DB small - need move data to small files ASAP.
 	// It means goroutine which creating small files - can't be locked by merge or indexing.
+	// A build that starts a merge sets mergingFiles before it clears buildingFiles, so
+	// WaitForBuildAndMerge never sees both flags clear while a merge is still to start.
 	buildingFiles atomic.Bool
 	mergingFiles  atomic.Bool
 
@@ -430,10 +431,10 @@ func (a *Aggregator) ConfigureDomains() error {
 	// opt out (e.g. one-shot genesis processing has no cross-block reuse).
 	if dbg.UseStateCache && !a.branchCacheDisabled {
 		if cd := a.d[kv.CommitmentDomain]; cd != nil && cd.branchCache == nil {
-			cd.branchCache = commitment.NewBranchCache(commitment.DefaultBranchCacheTailCapacity)
+			cd.branchCache = branchcache.NewBranchCache(branchcache.DefaultBranchCacheTailCapacity)
 			if !dbg.DisableAdaptivePin {
-				cd.adaptivePinController = commitment.NewAdaptivePinController(
-					cd.branchCache, commitment.DefaultAdaptivePinControllerConfig(), a.logger,
+				cd.adaptivePinController = branchcache.NewAdaptivePinController(
+					cd.branchCache, branchcache.DefaultAdaptivePinControllerConfig(), a.logger,
 				)
 			}
 		}
@@ -961,13 +962,16 @@ func (a *Aggregator) WaitForBuildAndMerge(ctx context.Context) chan struct{} {
 	go func() {
 		defer close(res)
 
-		chkEvery := time.NewTicker(3 * time.Second)
+		chkEvery := time.NewTicker(50 * time.Millisecond)
 		defer chkEvery.Stop()
+		logEvery := time.NewTicker(3 * time.Second)
+		defer logEvery.Stop()
 		for a.buildingFiles.Load() || a.mergingFiles.Load() {
 			select {
 			case <-ctx.Done():
 				return
 			case <-chkEvery.C:
+			case <-logEvery.C:
 				a.logger.Trace("[agg] waiting for files",
 					"buildingFiles", a.buildingFiles.Load(),
 					"mergingFiles", a.mergingFiles.Load())
@@ -1002,9 +1006,8 @@ func (a *Aggregator) BuildMissedAccessors(ctx context.Context, db kv.RoDB, worke
 			case <-ctx.Done():
 				return
 			case <-logEvery.C:
-				var m runtime.MemStats
-				dbg.ReadMemStats(&m)
-				a.logger.Info("[snapshots] Indexing", "progress", ps.String(), "total-indexing-time", time.Since(startIndexingTime).Round(time.Second).String(), "alloc", common.ByteCount(m.Alloc), "sys", common.ByteCount(m.Sys))
+				alloc, sys := dbg.MemUsage()
+				a.logger.Info("[snapshots] Indexing", "progress", ps.String(), "total-indexing-time", time.Since(startIndexingTime).Round(time.Second).String(), "alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
 			}
 		}
 	}()
@@ -1050,31 +1053,15 @@ func (sf AggV3StaticFiles) CleanupOnError() {
 
 var errStepNotReady = errors.New("step not ready")
 
-func (a *Aggregator) buildFiles(ctx context.Context, db kv.TemporalRoDB, step kv.Step, finalityCtx kv.FinalityContext, filesDone <-chan struct{}) error {
+func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, collateToTxNum uint64, filesDone <-chan struct{}) error {
 	// Pin worker counts while collation and building read compressor settings.
 	a.LockWorkersEditing()
 	defer a.UnlockWorkersEditing()
 
-	finalisedBlockNum, lastBlockInStep, lastBlockInDB, lastTxInDB, ok, err := a.readyForCollation(ctx, db, step, finalityCtx)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		lastStepInDB := lastIdInDB(db, a.d[kv.AccountsDomain])
-		var lastCollatableStepInDB kv.Step
-		if lastStepInDB > 0 {
-			lastCollatableStepInDB = lastStepInDB - 1
-		}
-		a.logger.Debug(
-			"[snapshots] holding state collation at reorg depth",
-			"step", step,
-			"finalisedBlockNum", finalisedBlockNum,
-			"lastBlockInStep", lastBlockInStep,
-			"lastBlockInDB", lastBlockInDB,
-			"lastTxInDB", lastTxInDB,
-			"reorgBlockDepth", finalityCtx.MaxReorgDepth(),
-			"lastCollatableStepInDB", lastCollatableStepInDB,
-		)
+	if stepLastTxNum := step.LastTxNum(a.stepSize.Load()); stepLastTxNum > collateToTxNum {
+		a.logger.Debug("[snapshots] holding state collation until no unwind can reach the step",
+			"step", step, "stepLastTxNum", stepLastTxNum, "collateToTxNum", collateToTxNum,
+			"lastStepInDB", lastIdInDB(db, a.d[kv.AccountsDomain]))
 		return errStepNotReady
 	}
 	a.observeMaintenance(ctx, MaintenanceEvent{Point: MaintenanceBuildStarted, FilesDone: filesDone})
@@ -1170,39 +1157,8 @@ func (a *Aggregator) buildFiles(ctx context.Context, db kv.TemporalRoDB, step kv
 	return nil
 }
 
-func (a *Aggregator) readyForCollation(ctx context.Context, db kv.TemporalRoDB, step kv.Step, finalityCtx kv.FinalityContext) (finalisedBlockNum, lastBlockInStep, lastBlockInDB, lastTxInDB uint64, ok bool, err error) {
-	return finalityCtx.ReadyForCollation(ctx, db, step.LastTxNum(a.stepSize.Load()))
-}
-
-func (a *Aggregator) reorgSafeBlockAndStep(ctx context.Context, db kv.RoDB, maxReorgDepth uint64) (reorgSafeBlock uint64, reorgSafeStep float64, ok bool) {
-	if maxReorgDepth == 0 {
-		return 0, 0, false
-	}
-	if err := db.View(ctx, func(tx kv.Tx) error {
-		lastBlockInDB, _, err := rawdbv3.TxNums.Last(tx)
-		if err != nil {
-			return err
-		}
-		if lastBlockInDB <= maxReorgDepth {
-			return nil
-		}
-		reorgSafeBlock = lastBlockInDB - maxReorgDepth
-		maxTxNum, err := rawdbv3.TxNums.Max(ctx, tx, reorgSafeBlock)
-		if err != nil {
-			return err
-		}
-		reorgSafeStep = float64(maxTxNum) / float64(a.stepSize.Load())
-		ok = true
-		return nil
-	}); err != nil {
-		a.logger.Warn("[snapshots] reorgSafeBlockAndStep", "err", err)
-		return 0, 0, false
-	}
-	return reorgSafeBlock, reorgSafeStep, ok
-}
-
-func (a *Aggregator) BuildFiles(db kv.TemporalRoDB, toTxNum uint64, finalityCtx kv.FinalityContext) error {
-	finished, _ := a.buildFilesInBackground(db, toTxNum, true, finalityCtx)
+func (a *Aggregator) BuildFiles(db kv.RoDB, toTxNum, collateToTxNum uint64) error {
+	finished, _ := a.buildFilesInBackground(db, toTxNum, true, collateToTxNum)
 	if !(a.buildingFiles.Load() || a.mergingFiles.Load()) {
 		return nil
 	}
@@ -1230,7 +1186,7 @@ Loop:
 }
 
 // [from, to)
-func (a *Aggregator) BuildFiles2(ctx context.Context, db kv.TemporalRoDB, fromStep, toStep kv.Step, finalityCtx kv.FinalityContext, doMerge bool) error {
+func (a *Aggregator) BuildFiles2(ctx context.Context, db kv.RoDB, fromStep, toStep kv.Step, collateToTxNum uint64, doMerge bool) error {
 	if ok := a.buildingFiles.CompareAndSwap(false, true); !ok {
 		return nil
 	}
@@ -1240,7 +1196,7 @@ func (a *Aggregator) BuildFiles2(ctx context.Context, db kv.TemporalRoDB, fromSt
 			log.Info("[agg] build", "fromStep", fromStep, "toStep", toStep)
 		}
 		for step := fromStep; step < toStep; step++ { //`step` must be fully-written - means `step+1` records must be visible
-			if err := a.buildFiles(ctx, db, step, finalityCtx, nil); err != nil {
+			if err := a.buildFiles(ctx, db, step, collateToTxNum, nil); err != nil {
 				if errors.Is(err, errStepNotReady) {
 					break
 				}
@@ -1253,12 +1209,14 @@ func (a *Aggregator) BuildFiles2(ctx context.Context, db kv.TemporalRoDB, fromSt
 			a.onFilesChange(nil)
 		}
 
-		if doMerge {
-			a.background.TryGo(func() {
-				if err := a.mergeLoop(ctx); err != nil {
+		if doMerge && a.tryStartMerge() {
+			if !a.background.TryGo(func() {
+				if err := a.runMergeLoop(ctx); err != nil {
 					panic(err)
 				}
-			})
+			}) {
+				a.mergingFiles.Store(false)
+			}
 		}
 	})
 	if !started {
@@ -1306,14 +1264,19 @@ func (a *Aggregator) MergeLoop(ctx context.Context) error {
 		return nil
 	}
 	defer a.background.Done()
-	return a.mergeLoop(ctx)
+	if !a.tryStartMerge() {
+		return nil
+	}
+	return a.runMergeLoop(ctx)
 }
 
-func (a *Aggregator) mergeLoop(ctx context.Context) (err error) {
-	if dbg.NoMerge() || !a.mergingFiles.CompareAndSwap(false, true) {
-		return nil // currently merging or merge is prohibited
-	}
+// tryStartMerge sets mergingFiles, false when a merge is running or merging is off.
+func (a *Aggregator) tryStartMerge() bool {
+	return !dbg.NoMerge() && a.mergingFiles.CompareAndSwap(false, true)
+}
 
+// runMergeLoop must be called after a successful tryStartMerge and clears mergingFiles on return.
+func (a *Aggregator) runMergeLoop(ctx context.Context) (err error) {
 	// Pin worker counts for the duration of the merge; mergeFiles reads
 	// per-domain CompressorCfg.Workers that ExecV3's Preset* calls would race.
 	a.LockWorkersEditing()
@@ -1361,14 +1324,15 @@ func (a *Aggregator) IntegrateDirtyFiles(sf *AggV3StaticFiles, txNumFrom, txNumT
 	a.dirtyFilesLock.Lock()
 	defer a.dirtyFilesLock.Unlock()
 
+	var retired retiredFiles //nolint:prealloc // Most builds replace no files.
 	for id, d := range a.d {
-		d.integrateDirtyFiles(sf.d[id], txNumFrom, txNumTo)
+		retired = append(retired, d.integrateDirtyFiles(sf.d[id], txNumFrom, txNumTo)...)
 	}
 	for id, ii := range a.standaloneIIs() {
-		ii.integrateDirtyFiles(sf.ivfs[id], txNumFrom, txNumTo)
+		retired = append(retired, ii.integrateDirtyFiles(sf.ivfs[id], txNumFrom, txNumTo)...)
 	}
 
-	a.recalcVisibleFiles(nil)
+	a.recalcVisibleFiles(retired)
 }
 
 func (a *Aggregator) DomainTables(names ...kv.Domain) (tables []string) {
@@ -1774,11 +1738,11 @@ func (a *Aggregator) MaxPrunableStepsBacklog() uint64 {
 }
 
 // CollateAndPrune commits a prune pass before starting bounded file building.
-func (a *Aggregator) CollateAndPrune(ctx context.Context, db kv.TemporalRwDB, pruneFn func(tx kv.TemporalRwTx) (kv.FinalityContext, error)) (bool, <-chan struct{}, error) {
-	var finalityCtx kv.FinalityContext
+func (a *Aggregator) CollateAndPrune(ctx context.Context, db kv.TemporalRwDB, pruneFn func(tx kv.TemporalRwTx) (uint64, error)) (bool, <-chan struct{}, error) {
+	var collateToTxNum uint64
 	err := db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
 		var err error
-		finalityCtx, err = pruneFn(tx)
+		collateToTxNum, err = pruneFn(tx)
 		if err == nil {
 			a.observeMaintenance(ctx, MaintenanceEvent{Point: MaintenancePruneReady, PruneTx: tx})
 		}
@@ -1788,7 +1752,7 @@ func (a *Aggregator) CollateAndPrune(ctx context.Context, db kv.TemporalRwDB, pr
 		return false, nil, err
 	}
 	a.observeMaintenance(ctx, MaintenanceEvent{Point: MaintenancePruneCommitted})
-	finished, started := a.buildFilesInBackground(db, a.EndTxNumMinimax()+a.StepSize(), true, finalityCtx)
+	finished, started := a.buildFilesInBackground(db, a.EndTxNumMinimax()+a.StepSize(), true, collateToTxNum)
 	return started, finished, nil
 }
 
@@ -1854,13 +1818,11 @@ func (at *AggregatorRoTx) AssertFilesGap() error {
 	return nil
 }
 
-// aggregatorVisible immutable visible-for-application files (no gaps, no overlaps, indexed)
-// See also
+// aggregatorVisible holds the immutable lists of indexed snapshot files for one generation.
+// Readers pin the generation they open. Its retired files can be reclaimed once
+// this generation and all earlier generations have no readers.
 //
-// new reader: refcnt++
-// new end: refcnt++
-// FilesDelete flow: Merge/Prune can mark old files as "ready for delete". Then last reader traversing linked-list of aggregatorVisible objects and perform real FileDelete
-// See: docs/plans/20260525-lockfree-file-reclamation-spec.md
+// See docs/plans/20260525-lockfree-file-reclamation-spec.md for the reclamation design.
 type aggregatorVisible struct {
 	generation   uint64
 	d            [kv.DomainLen]*domainVisible
@@ -1872,7 +1834,7 @@ type aggregatorVisible struct {
 	filesEnd     uint64                          // dirtyFilesEndTxNumMinimax when this generation was built
 
 	refcnt  atomic.Int32       // live readers
-	retired retiredFiles       // last reader of  `aggregatorVisible` object will close/remove this files
+	retired retiredFiles       // mappings detached when the next generation was published
 	next    *aggregatorVisible // oldest→newest linked-list link (set under dirtyFilesLock)
 }
 
@@ -1883,15 +1845,17 @@ type aggregatorVisible struct {
 // Per-entity visibility is not mutated; readers atomically observe one
 // cross-entity-consistent generation.
 func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
-	// buildVisible builds every list up to toTxNum and returns the lowest end among the lists that have files.
+	// buildVisible builds every list up to toTxNum and returns the lowest end among the enabled, aligned lists that have files.
 	buildVisible := func(toTxNum uint64) (next *aggregatorVisible, lowestEnd uint64) {
 		next, lowestEnd = &aggregatorVisible{}, toTxNum
+		// lower checks only where a list stops: history and index lists may start past 0, because Retire removes their oldest files.
 		lower := func(dirty *DirtyFiles, visible visibleFiles) {
 			if dirty.Len() > 0 {
 				lowestEnd = min(lowestEnd, contiguousEnd(visible))
 			}
 		}
-		// values files are never retired, so a values list must start at its first file on disk
+		// values files are never retired, so an optional values list (receipt, rcache) must not start
+		// past its first file on disk; it can start past 0 when it is enabled on a synced node
 		lowerToFirstFile := func(dirty *DirtyFiles, visible visibleFiles) {
 			firstStart := uint64(math.MaxUint64)
 			dirty.Scan(func(f *FilesItem) bool {
@@ -1913,7 +1877,15 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 				continue
 			}
 			lower(d.dirtyFiles, next.d[id].files)
-			lowerToFirstFile(d.dirtyFiles, next.d[id].files)
+			if slices.Contains(kv.StateDomains, kv.Domain(id)) {
+				// state values always start at 0, and a state domain with history has values files:
+				// a missing first or only values file is not on disk for lowerToFirstFile to see
+				if files := next.d[id].files; (len(files) > 0 && files[0].startTxNum > 0) || (d.dirtyFiles.Len() == 0 && d.History.dirtyFiles.Len() > 0) {
+					lowestEnd = 0
+				}
+			} else {
+				lowerToFirstFile(d.dirtyFiles, next.d[id].files)
+			}
 			if !d.HistCfg.SnapshotsDisabled && !d.HistCfg.HistoryDisabled {
 				lower(d.History.dirtyFiles, next.dh[id])
 				lower(d.InvertedIndex.dirtyFiles, next.dhii[id].files)
@@ -1973,8 +1945,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 	old.next = next
 	a.visible.Store(next)
 
-	// `recalcVisibleFiles` is rare background operation under `dirtyFilesLock`
-	// it's good idea to delete files here, then hot reader-Close path will more likely be lock-free
+	// Reclaim eligible files at publication so readers have less work when they close.
 	reclaimFiles(a.reclaimRetiredLocked())
 }
 
@@ -2192,21 +2163,22 @@ func (a *Aggregator) integrateMergedDirtyFiles(in *MergeResult) {
 	a.dirtyFilesLock.Lock()
 	defer a.dirtyFilesLock.Unlock()
 
+	var retired retiredFiles
 	for id, d := range a.d {
 		if !d.Enabled {
 			continue
 		}
-		d.integrateMergedDirtyFiles(in.d[id], in.dIdx[id], in.dHist[id])
+		retired = append(retired, d.integrateMergedDirtyFiles(in.d[id], in.dIdx[id], in.dHist[id])...)
 	}
 
 	for id, ii := range a.standaloneIIs() {
 		if !ii.Enabled {
 			continue
 		}
-		ii.integrateMergedDirtyFiles(in.iis[id])
+		retired = append(retired, ii.integrateMergedDirtyFiles(in.iis[id])...)
 	}
 
-	a.cleanAfterMergeLocked(at, in)
+	a.cleanAfterMergeLocked(at, in, retired)
 }
 
 func (a *Aggregator) cleanAfterMerge(in *MergeResult) {
@@ -2216,15 +2188,14 @@ func (a *Aggregator) cleanAfterMerge(in *MergeResult) {
 	a.dirtyFilesLock.Lock()
 	defer a.dirtyFilesLock.Unlock()
 
-	a.cleanAfterMergeLocked(at, in)
+	a.cleanAfterMergeLocked(at, in, nil)
 }
 
-func (a *Aggregator) cleanAfterMergeLocked(at *AggregatorRoTx, in *MergeResult) {
+func (a *Aggregator) cleanAfterMergeLocked(at *AggregatorRoTx, in *MergeResult, retired retiredFiles) {
 	// Collect garbage names and remove it from dirtyFiles in one pass. onFilesDelete
 	// blocks downstream (e.g. Downloader) before recalc/reclaim physically unlinks
 	// anything (deferred to reclaimRetired), so it won't re-create a file we delete.
 	var deleted []string
-	var retired []*FilesItem
 	// Commitment goes first: a domain input is kept while a commitment file of its range is still dirty.
 	order := []kv.Domain{kv.CommitmentDomain}
 	for id := range at.d {
@@ -2242,7 +2213,7 @@ func (a *Aggregator) cleanAfterMergeLocked(at *AggregatorRoTx, in *MergeResult) 
 		if in == nil {
 			names, r = d.cleanAfterMerge(nil, nil, nil)
 		} else {
-			names, r = d.cleanAfterMerge(in.d[id], in.dHist[id], in.dIdx[id])
+			names, r = d.cleanAfterMerge(in.d[id], in.dIdx[id], in.dHist[id])
 		}
 		deleted = append(deleted, names...)
 		retired = append(retired, r...)
@@ -2287,13 +2258,14 @@ func (a *Aggregator) SetProduceMod(produce bool) {
 	a.produce = produce
 }
 
-func (a *Aggregator) BuildFilesInBackground(db kv.TemporalRoDB, txNum uint64, finalityCtx kv.FinalityContext) chan struct{} {
-	finished, _ := a.buildFilesInBackground(db, txNum, true, finalityCtx)
+func (a *Aggregator) BuildFilesInBackground(db kv.RoDB, toTxNum, collateToTxNum uint64) chan struct{} {
+	finished, _ := a.buildFilesInBackground(db, toTxNum, true, collateToTxNum)
 	return finished
 }
 
 // Returns a channel which is closed when aggregation is done and whether it started.
-func (a *Aggregator) buildFilesInBackground(db kv.TemporalRoDB, txNum uint64, doMerge bool, finalityCtx kv.FinalityContext) (chan struct{}, bool) {
+// toTxNum only gates the "enough new data" early exit; collateToTxNum caps each built step.
+func (a *Aggregator) buildFilesInBackground(db kv.RoDB, toTxNum uint64, doMerge bool, collateToTxNum uint64) (chan struct{}, bool) {
 	fin := make(chan struct{})
 
 	if dbg.NoBackgroundMaintenance() {
@@ -2308,8 +2280,8 @@ func (a *Aggregator) buildFilesInBackground(db kv.TemporalRoDB, txNum uint64, do
 	}
 
 	visMin := a.visible.Load().minimaxTxNum
-	if (txNum + 1) <= visMin+a.stepSize.Load() {
-		a.logger.Debug("[snapshots] buildFiles: not enough data", "txNum", txNum, "visibleMin", visMin, "stepSize", a.stepSize.Load())
+	if (toTxNum + 1) <= visMin+a.stepSize.Load() {
+		a.logger.Debug("[snapshots] buildFiles: not enough data", "toTxNum", toTxNum, "visibleMin", visMin, "stepSize", a.stepSize.Load())
 		close(fin)
 		return fin, false
 	}
@@ -2343,9 +2315,8 @@ func (a *Aggregator) buildFilesInBackground(db kv.TemporalRoDB, txNum uint64, do
 			lastIdInDB(db, a.d[kv.StorageDomain]),
 			lastIdInDB(db, a.d[kv.CommitmentDomain]),
 		)
-		reorgSafeBlock, reorgSafeStep, reorgSafeOK := a.reorgSafeBlockAndStep(a.ctx, db, finalityCtx.MaxReorgDepth())
-		a.logger.Info("BuildFilesInBackground", "step", step, "lastInDB", lastInDB, "targetStep", kv.Step(txNum/a.StepSize()),
-			"reorgSafeBlock", reorgSafeBlock, "reorgSafeStep", fmt.Sprintf("%.2f", reorgSafeStep), "reorgSafeOK", reorgSafeOK)
+		a.logger.Info("BuildFilesInBackground", "step", step, "lastInDB", lastInDB, "targetStep", kv.Step(toTxNum/a.StepSize()),
+			"collateToStep", fmt.Sprintf("%.2f", float64(collateToTxNum)/float64(a.StepSize())))
 
 		// Stagger aggregation across fleet nodes to prevent synchronized I/O stalls.
 		// Set different values per node via AGGREGATION_DELAY_MS env var.
@@ -2419,7 +2390,7 @@ func (a *Aggregator) buildFilesInBackground(db kv.TemporalRoDB, txNum uint64, do
 		// - to remove old data from db as early as possible
 		// - during files build, may happen commit of new data. on each loop step getting latest id in db
 		for ; step < lastInDB; step++ { //`step` must be fully-written - means `step+1` records must be visible
-			if err := a.buildFiles(a.ctx, db, step, finalityCtx, fin); err != nil {
+			if err := a.buildFiles(a.ctx, db, step, collateToTxNum, fin); err != nil {
 				if errors.Is(err, errStepNotReady) {
 					break
 				}
@@ -2432,13 +2403,13 @@ func (a *Aggregator) buildFilesInBackground(db kv.TemporalRoDB, txNum uint64, do
 			}
 			a.onFilesChange(nil)
 		}
-		if !doMerge {
+		if !doMerge || !a.tryStartMerge() {
 			close(fin)
 			return
 		}
 		merged := a.background.TryGo(func() {
 			defer close(fin)
-			if err := a.mergeLoop(a.ctx); err != nil {
+			if err := a.runMergeLoop(a.ctx); err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, common.ErrStopped) {
 					return
 				}
@@ -2446,6 +2417,7 @@ func (a *Aggregator) buildFilesInBackground(db kv.TemporalRoDB, txNum uint64, do
 			}
 		})
 		if !merged {
+			a.mergingFiles.Store(false)
 			close(fin)
 			return
 		}
@@ -2623,15 +2595,15 @@ func (a *Aggregator) acquireVisibleFiles() (v *aggregatorVisible) {
 	return v
 }
 
-// releaseVisibleFiles drops a pin taken by acquireVisibleFiles. Last reader: delete files
+// releaseVisibleFiles drops a pin taken by acquireVisibleFiles.
 func (a *Aggregator) releaseVisibleFiles(v *aggregatorVisible) {
 	if v.refcnt.Add(-1) == 0 {
 		a.reclaimRetired()
 	}
 }
 
-// reclaimRetiredLocked oldest-first traverse linked-list of visibleFiles objects while `refcnt == 0`
-// collecting retired files for physical reclaim. Physical reclaim happens out of `dirtyFilesLock`
+// reclaimRetiredLocked collects files ready to reclaim, oldest generation first.
+// The caller holds dirtyFilesLock during collection and closes the returned files.
 func (a *Aggregator) reclaimRetiredLocked() (toReclaim retiredFiles) {
 	cur := a.visible.Load()
 	for h := a.oldestVisible; h != cur && h.refcnt.Load() == 0; h = h.next {
@@ -2738,8 +2710,8 @@ func (a *Aggregator) beginFilesRoOn(v *aggregatorVisible) *AggregatorRoTx {
 	return ac
 }
 
-// BranchCache attached to the commitment domain (implements commitment.BranchCacheProvider).
-func (at *AggregatorRoTx) BranchCache() *commitment.BranchCache {
+// BranchCache attached to the commitment domain (implements branchcache.BranchCacheProvider).
+func (at *AggregatorRoTx) BranchCache() *branchcache.BranchCache {
 	if at.d[kv.CommitmentDomain] == nil {
 		return nil
 	}
@@ -2747,8 +2719,8 @@ func (at *AggregatorRoTx) BranchCache() *commitment.BranchCache {
 }
 
 // AdaptivePinController attached to the commitment domain (implements
-// commitment.AdaptivePinControllerProvider).
-func (at *AggregatorRoTx) AdaptivePinController() *commitment.AdaptivePinController {
+// branchcache.AdaptivePinControllerProvider).
+func (at *AggregatorRoTx) AdaptivePinController() *branchcache.AdaptivePinController {
 	if at.d[kv.CommitmentDomain] == nil {
 		return nil
 	}
@@ -2953,7 +2925,7 @@ func (at *AggregatorRoTx) GetLatest(domain kv.Domain, k []byte, tx kv.Tx, opts k
 	if metrics != nil && dbg.KVReadLevelledMetrics {
 		metrics.UpdateFileReadsUnique(domain, k, start)
 	}
-	v, err = at.replaceShortenedKeysInBranch(k, commitment.BranchData(v), fileStartTxNum, fileEndTxNum)
+	v, err = at.replaceShortenedKeysInBranch(k, branch.BranchData(v), fileStartTxNum, fileEndTxNum)
 	step = kv.Step(fileEndTxNum / at.StepSize())
 	if err == nil {
 		at.cacheLatestBranch(cacheBranch, k, v, step, tx)
@@ -2978,7 +2950,7 @@ func (at *AggregatorRoTx) DebugGetLatestFromDB(domain kv.Domain, key []byte, tx 
 func (at *AggregatorRoTx) DebugGetLatestFromFiles(domain kv.Domain, k []byte, maxTxNum uint64) (v []byte, found bool, fileStartTxNum uint64, fileEndTxNum uint64, err error) {
 	v, found, fileStartTxNum, fileEndTxNum, err = at.d[domain].debugGetLatestFromFiles(k, maxTxNum)
 	if domain == kv.CommitmentDomain && found {
-		v, err = at.replaceShortenedKeysInBranch(k, commitment.BranchData(v), fileStartTxNum, fileEndTxNum)
+		v, err = at.replaceShortenedKeysInBranch(k, branch.BranchData(v), fileStartTxNum, fileEndTxNum)
 	}
 	return
 }
@@ -2995,7 +2967,7 @@ func (at *AggregatorRoTx) Unwind(ctx context.Context, tx kv.RwTx, txNumUnwindTo 
 	defer logEvery.Stop()
 
 	for idx, d := range at.d {
-		var expandBranch func([]byte, commitment.BranchData, uint64, uint64) (commitment.BranchData, error)
+		var expandBranch func([]byte, branch.BranchData, uint64, uint64) (branch.BranchData, error)
 		if kv.Domain(idx) == kv.CommitmentDomain {
 			expandBranch = at.replaceShortenedKeysInBranch
 		}

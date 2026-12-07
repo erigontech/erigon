@@ -53,7 +53,7 @@ func TestTransactionFeeDistribution(t *testing.T) {
 		{name: "AuRa after Prague", aura: true, feeCap: 11, gasPrice: 5, wantTip: 3, wantBurn: 2, wantBlobBurn: 7 * params.GasPerBlob},
 	} {
 		kinds := []string{"ordinary"}
-		if !test.berlin && !test.cancun {
+		if !test.berlin && !test.cancun && !test.free {
 			kinds = append(kinds, "frame")
 		}
 		for _, kind := range kinds {
@@ -74,11 +74,11 @@ func TestTransactionFeeDistribution(t *testing.T) {
 					coinbase := accounts.InternAddress(common.HexToAddress("0x3000"))
 					burn := common.HexToAddress("0x4000")
 					cfg.BurntContract = map[string]common.Address{"0": burn}
-					ibs := state.New(state.NewNoopReader())
-					defer ibs.Close()
-					require.NoError(t, ibs.SetBalance(sender, uint256.Int{10_000_000}, tracing.BalanceChangeUnspecified))
+					ts := state.New(state.NewNoopReader())
+					defer ts.Close()
+					require.NoError(t, ts.SetBalance(sender, uint256.Int{10_000_000}, tracing.BalanceChangeUnspecified))
 					const blockGas = 30_000_000
-					evm := newTestEVM(ibs, cfg, blockGas)
+					evm := newTestEVM(ts, cfg, blockGas)
 					evm.Context.Coinbase = coinbase
 					evm.Context.BaseFee.SetUint64(2)
 					evm.Context.BlobBaseFee.SetUint64(7)
@@ -96,20 +96,17 @@ func TestTransactionFeeDistribution(t *testing.T) {
 						nil, nil, true, true, true, test.free, uint256.NewInt(13))
 					msg.SetBlobVersionedHashes(blobs)
 					if kind == "frame" {
-						require.NoError(t, ibs.SetCode(sender, program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
+						require.NoError(t, ts.SetCode(sender, program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
 						tx := &types.FrameTransaction{
 							ChainID: *cfg.ChainID, NonceKeys: nil, SenderAddress: sender.Value(),
 							Frames:              []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}},
 							Fees:                types.FrameFees{TipCap: uint256.Int{test.wantTip}},
 							BlobVersionedHashes: blobs,
 						}
-						if !test.free {
-							tx.Fees.MaxFee.SetUint64(tx.GetGasLimit()*(2+test.wantTip) + 7*tx.GetBlobGas())
-						}
+						tx.Fees.MaxFee.SetUint64(tx.GetGasLimit()*(2+test.wantTip) + 7*tx.GetBlobGas())
 						var err error
 						msg, err = tx.AsMessage(types.Signer{}, &evm.Context.BaseFee, evm.ChainRules())
 						require.NoError(t, err)
-						msg.SetIsFree(test.free)
 					}
 					executor := NewTxnExecutor(evm, msg, NewGasPool(blockGas, params.GasPerBlob))
 					executor.noFeeBurnAndTip = deferred
@@ -134,10 +131,10 @@ func TestTransactionFeeDistribution(t *testing.T) {
 					if deferred {
 						wantTip, wantBurn = 0, 0
 					}
-					balance, err := ibs.GetBalance(coinbase)
+					balance, err := ts.GetBalance(coinbase)
 					require.NoError(t, err)
 					require.Equal(t, uint256.Int{wantTip}, balance)
-					balance, err = ibs.GetBalance(accounts.InternAddress(burn))
+					balance, err = ts.GetBalance(accounts.InternAddress(burn))
 					require.NoError(t, err)
 					require.Equal(t, uint256.Int{wantBurn}, balance)
 				})

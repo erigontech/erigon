@@ -896,6 +896,22 @@ func TestSubmitSignedBeaconBlockPublicDoesNotReuseTrustedPrivateKeepalive(t *tes
 	}
 }
 
+func TestGetHeaderHasProposalDelayTolerance(t *testing.T) {
+	client := &builderClient{
+		httpClient: &http.Client{Transport: mockRoundTripper(func(r *http.Request) (*http.Response, error) {
+			deadline, ok := r.Context().Deadline()
+			require.True(t, ok)
+			require.LessOrEqual(t, time.Until(deadline), builderHeaderTimeout)
+			return nil, errors.New("relay unavailable")
+		})},
+		url:          mockUrl,
+		beaconConfig: mockBeaconConfig,
+	}
+
+	_, err := client.GetHeader(context.Background(), 123, common.Hash{}, common.Bytes48{})
+	require.Error(t, err)
+}
+
 func TestSubmitSignedBeaconBlockHasHotPathDeadline(t *testing.T) {
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
 	client := publicBuilderTestClient(mockRoundTripper(func(r *http.Request) (*http.Response, error) {
@@ -996,4 +1012,57 @@ func newBytes96FromString(s string) common.Bytes96 {
 	var b common.Bytes96
 	copy(b[:], bytes)
 	return b
+}
+
+// spaceBody is a response body of n JSON whitespace bytes that counts how many bytes were read.
+type spaceBody struct{ left, read int }
+
+func (b *spaceBody) Read(p []byte) (int, error) {
+	if b.left == 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), b.left)
+	for i := range n {
+		p[i] = ' '
+	}
+	b.left -= n
+	b.read += n
+	return n, nil
+}
+
+func (b *spaceBody) Close() error { return nil }
+
+func relayClientForTest(status int, body io.ReadCloser) *builderClient {
+	return &builderClient{
+		httpClient: &http.Client{Transport: mockRoundTripper(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Body: body, Request: req}, nil
+		})},
+		url:          mockUrl,
+		beaconConfig: mockBeaconConfig,
+	}
+}
+
+func TestRelayResponsesAreReadWithALimit(t *testing.T) {
+	t.Run("success body", func(t *testing.T) {
+		body := &spaceBody{left: maxBuilderResponseBodySize + 1<<20}
+		err := relayClientForTest(http.StatusOK, body).GetStatus(t.Context())
+		require.ErrorContains(t, err, "exceeds")
+		require.LessOrEqual(t, body.read, maxBuilderResponseBodySize+1)
+	})
+	t.Run("error body", func(t *testing.T) {
+		body := &spaceBody{left: 1 << 20}
+		err := relayClientForTest(http.StatusInternalServerError, body).GetStatus(t.Context())
+		require.ErrorContains(t, err, "status code: 500")
+		require.LessOrEqual(t, body.read, maxBuilderErrorBodySize)
+	})
+}
+
+// A builder bid can carry thousands of execution requests, so a header response may exceed the limit of the small
+// relay calls.
+func TestGetHeaderAcceptsAResponseAboveTheSmallCallLimit(t *testing.T) {
+	body := io.NopCloser(io.MultiReader(bytes.NewReader(mockHeaderBytes), &spaceBody{left: 2 * maxBuilderResponseBodySize}))
+	header, err := relayClientForTest(http.StatusOK, body).GetHeader(t.Context(), 123, common.HexToHash("0x1234567"),
+		newBytes48FromString("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"))
+	require.NoError(t, err)
+	require.NotNil(t, header)
 }

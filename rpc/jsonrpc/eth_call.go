@@ -38,6 +38,8 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment/trie"
+	witnesstypes "github.com/erigontech/erigon/execution/commitment/witness"
+	"github.com/erigontech/erigon/execution/commitment/witness/opstream"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
@@ -62,7 +64,7 @@ var (
 )
 
 func rejectPendingState(blockNrOrHash rpc.BlockNumberOrHash) error {
-	if number, ok := blockNrOrHash.Number(); ok && number == rpc.PendingBlockNumber {
+	if blockNrOrHash.IsPending() {
 		return errPendingStateNotSupported
 	}
 	return nil
@@ -119,10 +121,6 @@ func (api *APIImpl) Call(ctx context.Context, args ethapi2.CallArgs, requestedBl
 	}
 	engine := api.engine()
 
-	if args.Gas == nil || uint64(*args.Gas) == 0 {
-		args.Gas = (*hexutil.Uint64)(&api.GasCap)
-	}
-
 	header, isLatest, err := api.canonicalHeaderByNumberOrHash(ctx, tx, blockNrOrHash)
 	if err != nil {
 		return nil, err
@@ -132,11 +130,6 @@ func (api *APIImpl) Call(ctx context.Context, args ethapi2.CallArgs, requestedBl
 	}
 
 	err = api.BaseAPI.checkPruneStateAfterSystemTx(ctx, tx, header.Number.Uint64())
-	if err != nil {
-		return nil, err
-	}
-
-	err = rpchelper.CheckBlockExecuted(tx, header.Number.Uint64())
 	if err != nil {
 		return nil, err
 	}
@@ -182,7 +175,7 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 	}
 	// The pending block is a proposal with no executed state behind it, so
 	// estimate at the latest executed block instead.
-	if number, ok := blockNrOrHash.Number(); ok && number == rpc.PendingBlockNumber {
+	if blockNrOrHash.IsPending() {
 		blockNrOrHash = &latestExecutedNumOrHash
 	}
 
@@ -210,11 +203,6 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 	blockNum := header.Number
 
 	err = api.BaseAPI.checkPruneStateAfterSystemTx(ctx, dbtx, blockNum.Uint64())
-	if err != nil {
-		return 0, err
-	}
-
-	err = rpchelper.CheckBlockExecuted(dbtx, header.Number.Uint64())
 	if err != nil {
 		return 0, err
 	}
@@ -268,7 +256,7 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 	msg := caller.Message()
 	plainTransfer := len(msg.Data()) == 0 && !msg.To().IsNil() && len(msg.Authorizations()) == 0
 
-	var initialState *state.IntraBlockState
+	var initialState *state.TransactionState
 	if feeCap.Sign() != 0 || plainTransfer {
 		initialState, _, err = caller.InitialState()
 		if err != nil {
@@ -492,21 +480,14 @@ func (api *APIImpl) GetProof(ctx context.Context, address common.Address, storag
 	}
 	defer roTx.Rollback()
 
-	blockNumber, _, isLatest, err := rpchelper.GetCanonicalBlockNumber(ctx, blockNrOrHash, roTx, api._blockReader)
+	blockNumber, _, isLatest, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, roTx, api._blockReader)
 	if err != nil {
-		return nil, err
-	}
-
-	// A canonical hash exists for blocks the header stage has downloaded but
-	// execution has not reached; the commitment history getProof needs is only
-	// written by execution.
-	if err := rpchelper.CheckBlockExecuted(roTx, blockNumber); err != nil {
 		return nil, err
 	}
 
 	err = api.BaseAPI.checkPruneState(ctx, roTx, blockNumber)
 	if err != nil {
-		return nil, wrapPrunedProof(err)
+		return nil, wrapPrunedHistory(err)
 	}
 
 	storageKeysConverted := make([]StorageKeysInfo, len(storageKeys))
@@ -516,22 +497,9 @@ func (api *APIImpl) GetProof(ctx context.Context, address common.Address, storag
 	}
 	proof, err := api.getProof(ctx, roTx, address, storageKeysConverted, blockNumber, isLatest, api.logger)
 	if err != nil {
-		return nil, wrapPrunedProof(err)
+		return nil, wrapPrunedHistory(err)
 	}
 	return proof, nil
-}
-
-type proofPrunedError struct{ err error }
-
-func (e *proofPrunedError) Error() string  { return "Pruned history unavailable: " + e.err.Error() }
-func (e *proofPrunedError) ErrorCode() int { return 4444 }
-func (e *proofPrunedError) Unwrap() error  { return e.err }
-
-func wrapPrunedProof(err error) error {
-	if errors.Is(err, state.ErrPruned) {
-		return &proofPrunedError{err: err}
-	}
-	return err
 }
 
 func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address common.Address, storageKeys []StorageKeysInfo, blockNumber uint64, isLatest bool, logger log.Logger) (*accounts.AccProofResult, error) {
@@ -604,7 +572,7 @@ func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address co
 		StorageProof: make([]accounts.StorProofResult, len(storageKeys)),
 	}
 
-	accountProof, accountRLP, err := trie.ProofFromNodes(nodes, root, crypto.Keccak256(address[:]))
+	accountProof, accountRLP, err := witnesstypes.ProofFromNodes(nodes, root, crypto.Keccak256(address[:]))
 	if err != nil {
 		return nil, err
 	}
@@ -637,7 +605,7 @@ func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address co
 			return nil, err
 		}
 		proof.StorageProof[i].Key = storageKey.EncodeKey()
-		storageProof, leaf, err := trie.ProofFromNodes(nodes, acc.Root[:], crypto.Keccak256(storageKey.Hash[:]))
+		storageProof, leaf, err := witnesstypes.ProofFromNodes(nodes, acc.Root[:], crypto.Keccak256(storageKey.Hash[:]))
 		if err != nil {
 			return nil, err
 		}
@@ -804,36 +772,8 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 	// debug_executionWitness format that does not apply to this op-stream witness.
 	accessed.Addresses[common.Address(params.SystemAddress.Value())] = struct{}{}
 
-	// A self-destruct / empty-account delete never traverses the account's storage
-	// trie, so the recording reader saw none of its slots. The stateless verifier's
-	// DeleteSubtree clears that subtree structurally and needs it in the witness, so
-	// range the deleted account's parent-state storage and add its slots to the access
-	// set — they become proved keys, so the fold materializes the subtree and the lean
-	// prune keeps it.
-	for delAddr := range accessed.Deleted {
-		to, ok := kv.NextSubtree(delAddr[:])
-		if !ok {
-			to = nil
-		}
-		it, err := tx.RangeAsOf(kv.StorageDomain, delAddr[:], to, firstTxNumInBlock, order.Asc, kv.Unlim)
-		if err != nil {
-			return nil, err
-		}
-		for it.HasNext() {
-			k, v, err := it.Next()
-			if err != nil {
-				it.Close()
-				return nil, err
-			}
-			if len(v) == 0 {
-				continue
-			}
-			if accessed.Storage[delAddr] == nil {
-				accessed.Storage[delAddr] = make(map[common.Hash]struct{})
-			}
-			accessed.Storage[delAddr][common.BytesToHash(k[len(delAddr):])] = struct{}{}
-		}
-		it.Close()
+	if err := addDeletedAccountStorage(tx, firstTxNumInBlock, accessed); err != nil {
+		return nil, err
 	}
 
 	domains, err := newSnapshotCommitmentDomains(ctx, tx, logger)
@@ -864,7 +804,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 	// fold superset, so the op-stream carries the same data and the stateless verifier isn't
 	// fed redundant memoizationOff nodes. leanNodes is the same set, root first, without code
 	// attached — the form the node-set self-verifier consumes.
-	witnessTrie, leanNodes, witnessRoot, err := sdCtx.WitnessLean(ctx, accessed.CodeReads, true /* produceExclusionProofs */)
+	leanNodes, witnessRoot, err := sdCtx.WitnessNodes(ctx, true /* produceExclusionProofs */)
 	if err != nil {
 		return nil, err
 	}
@@ -872,7 +812,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 		return nil, fmt.Errorf("witness root hash mismatch actual(%x)!=expected(%x)", witnessRoot, expectedParentRoot[:])
 	}
 
-	witness, err := witnessTrie.ExtractWitness(false, nil)
+	witness, err := opstream.Encode(leanNodes, accessed.CodeReads)
 	if err != nil {
 		return nil, err
 	}
@@ -884,10 +824,9 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 
 	if dbg.AssertEnabled {
 		// Gate on the serialized op-stream we actually return: decode it back and confirm it
-		// reconstructs the parent state root. Any lossy/malformed serialization yields a
-		// different (hence wrong) root, so this catches an ExtractWitness/WriteInto defect the
-		// pre-serialization witness-root check above cannot.
-		decodedWitness, err := trie.NewWitnessFromReader(bytes.NewReader(witnessBuffer.Bytes()), false)
+		// rebuilds the parent state root, so an Encode/WriteInto defect that drops or changes a
+		// trie node fails here; the pre-serialization witness-root check above cannot see it.
+		decodedWitness, err := opstream.NewWitnessFromReader(bytes.NewReader(witnessBuffer.Bytes()), false)
 		if err != nil {
 			return nil, fmt.Errorf("decode produced witness: %w", err)
 		}
@@ -926,10 +865,36 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 	return bytes.Clone(witnessBuffer.Bytes()), nil
 }
 
+func addDeletedAccountStorage(tx kv.TemporalTx, firstTxNum uint64, accessed *accessedState) error {
+	for delAddr := range accessed.Deleted {
+		to, _ := kv.NextSubtree(delAddr[:])
+		it, err := tx.RangeAsOf(kv.StorageDomain, delAddr[:], to, firstTxNum, order.Asc, kv.Unlim)
+		if err != nil {
+			return err
+		}
+		for it.HasNext() {
+			k, v, err := it.Next()
+			if err != nil {
+				it.Close()
+				return err
+			}
+			if len(v) == 0 {
+				continue
+			}
+			if accessed.Storage[delAddr] == nil {
+				accessed.Storage[delAddr] = make(map[common.Hash]struct{})
+			}
+			accessed.Storage[delAddr][common.BytesToHash(k[len(delAddr):])] = struct{}{}
+		}
+		it.Close()
+	}
+	return nil
+}
+
 // emptyWitnessBytes serializes an empty op-stream witness, used for genesis and
 // empty-touch blocks.
 func emptyWitnessBytes() (hexutil.Bytes, error) {
-	w := trie.NewWitness(make([]trie.WitnessOperator, 0))
+	w := opstream.NewWitness(make([]opstream.WitnessOperator, 0))
 	var buf bytes.Buffer
 	if _, err := w.WriteInto(&buf); err != nil {
 		return nil, err
@@ -1051,11 +1016,6 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 			return nil, err
 		}
 
-		err = rpchelper.CheckBlockExecuted(tx, header.Number.Uint64())
-		if err != nil {
-			return nil, err
-		}
-
 		stateReader, err = rpchelper.CreateHistoryStateReader(ctx, tx, blockNumber+1, 0, api._txNumReader)
 		if err != nil {
 			return nil, err
@@ -1101,26 +1061,30 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 		prevTracer = logger.NewAccessListTracer(*args.AccessList, excl, nil)
 	}
 
+	// State, code and balance overrides are read through the base view; only a
+	// MovePrecompileTo override changes the EVM's precompile set.
+	reader := stateReader
+	var activePrecompiles vm.PrecompiledContracts
+	if stateOverrides != nil {
+		reader, err = ethapi2.NewOverrideReader(stateReader, stateOverrides)
+		if err != nil {
+			return nil, err
+		}
+		if activePrecompiles, err = stateOverrides.ActivePrecompiles(rules); err != nil {
+			return nil, err
+		}
+	}
+
 	// Convergence re-runs the whole message, so the state is reset per iteration
 	// rather than rebuilt: Reset keeps the reader and the pooled maps behind it.
-	ibs := state.NewPooled(stateReader)
-	defer state.ReleasePooled(ibs)
+	ts := state.NewPooled(reader)
+	defer state.ReleasePooled(ts)
 
 	// One convergence iteration: a non-nil result means the access list converged,
 	// otherwise the returned tracer seeds the next iteration.
 	step := func(prevTracer *logger.AccessListTracer) (*accessListResult, *logger.AccessListTracer, error) {
-		ibs.Reset()
-		transactions.VersionedCallState(ibs)
-
-		// Override the fields of specified contracts before execution. Override
-		// edits the precompile set it is given, so each iteration starts fresh.
-		var activePrecompiles vm.PrecompiledContracts
-		if stateOverrides != nil {
-			activePrecompiles = vm.ActivePrecompiledContracts(rules)
-			if err := stateOverrides.Override(ibs, activePrecompiles, rules); err != nil {
-				return nil, nil, err
-			}
-		}
+		ts.Reset()
+		transactions.VersionedCallState(ts)
 
 		// The message needs the list; the next tracer is seeded from the maps.
 		accessList := prevTracer.AccessList()
@@ -1141,15 +1105,14 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 		}
 
 		// Apply the transaction with the access list tracer
-		tracer := prevTracer.SeedNew(ibs)
+		tracer := prevTracer.SeedNew(ts)
 		config := vm.Config{Tracer: tracer.Hooks(), NoBaseFee: true}
 		txCtx := protocol.NewEVMTxContext(msg)
 
-		evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, config), txCtx, ibs, chainConfig, config)
+		evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, config), txCtx, ts, chainConfig, config)
 		evm.SetPrecompiles(activePrecompiles)
 		storeEVM(evm)
-		gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
-		res, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
+		res, err := transactions.ApplyCallMessage(evm, msg, engine)
 		if err != nil {
 			return nil, nil, err
 		}

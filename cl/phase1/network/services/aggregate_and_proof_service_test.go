@@ -19,6 +19,7 @@ package services
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -38,7 +39,6 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
-	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -121,7 +121,7 @@ func setupAggregateAndProofTest(t *testing.T) (AggregateAndProofService, *synced
 	batchSignatureVerifier := NewBatchSignatureVerifier(verifierCtx, nil)
 	go batchSignatureVerifier.Start()
 	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
-	blockService := NewAggregateAndProofService(ctx, syncedDataManager, forkchoiceMock, clock, cfg, p, true, batchSignatureVerifier, validator_params.NewValidatorParams())
+	blockService := NewAggregateAndProofService(ctx, syncedDataManager, forkchoiceMock, clock, cfg, p, true, batchSignatureVerifier, false)
 	return blockService, syncedDataManager, forkchoiceMock
 }
 
@@ -255,7 +255,7 @@ func TestAggregateAndProofAllowsNextEpochWhenForkchoiceHasSeenIt(t *testing.T) {
 	committee, err := s.GetBeaconCommitee(nextEpochSlot, agg.SignedAggregateAndProof.Message.Aggregate.Data.CommitteeIndex)
 	require.NoError(t, err)
 	require.NotEmpty(t, committee)
-	agg.SignedAggregateAndProof.Message.AggregatorIndex = committee[0]
+	agg.SignedAggregateAndProof.Message.AggregatorIndex = uint64(committee[0])
 
 	err = aggService.ProcessMessage(context.Background(), nil, agg)
 	require.NoError(t, err)
@@ -292,7 +292,7 @@ func TestAggregateAndProofAllowsEpochReachedByClockBeforeItsFirstBlock(t *testin
 			committee, err := s.GetBeaconCommitee(slot, agg.SignedAggregateAndProof.Message.Aggregate.Data.CommitteeIndex)
 			require.NoError(t, err)
 			require.NotEmpty(t, committee)
-			agg.SignedAggregateAndProof.Message.AggregatorIndex = committee[0]
+			agg.SignedAggregateAndProof.Message.AggregatorIndex = uint64(committee[0])
 
 			clock := eth_clock.NewMockEthereumClock(ctrl)
 			clock.EXPECT().GetCurrentSlot().Return(slot).AnyTimes()
@@ -368,7 +368,7 @@ func TestAggregateAndProofAlreadySeenBeforeTargetAncestor(t *testing.T) {
 	fcu.Ancestors[s.FinalizedCheckpoint().Epoch*clparams.MainnetBeaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
 	fcu.Headers[agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
 	message := agg.SignedAggregateAndProof.Message
-	aggService.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.Add(seenAggregateIndex{
+	aggService.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
 		epoch: message.Aggregate.Data.Target.Epoch,
 		index: message.AggregatorIndex,
 	}, common.Hash{0x81})
@@ -389,8 +389,9 @@ func TestAggregateAndProofSuccess(t *testing.T) {
 	fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
 	fcu.Ancestors[s.FinalizedCheckpoint().Epoch*32] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
 	fcu.Ancestors[agg.SignedAggregateAndProof.Message.Aggregate.Data.Slot] = forkchoice.ForkChoiceNode{Root: agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Root}
-	fcu.Headers[agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
-	require.NoError(t, aggService.ProcessMessage(context.Background(), nil, agg))
+	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
+	fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot}
+	require.NoError(t, aggService.ProcessMessage(t.Context(), nil, agg))
 }
 
 type captureAttestingIndicesForkChoice struct {
@@ -402,12 +403,12 @@ func (f *captureAttestingIndicesForkChoice) ProcessAttestingIndicies(_ *solid.At
 	f.attestingIndices = append([]uint64(nil), indices...)
 }
 
-func targetCommitteeOutsideHead(t *testing.T, s *state.CachingBeaconState, committee []uint64, count int) []uint64 {
+func targetCommitteeOutsideHead(t *testing.T, s *state.CachingBeaconState, committee []uint32, count int) []uint32 {
 	t.Helper()
-	target := make([]uint64, 0, count)
+	target := make([]uint32, 0, count)
 	for index := range s.ValidatorLength() {
-		if !slices.Contains(committee, uint64(index)) {
-			target = append(target, uint64(index))
+		if !slices.Contains(committee, uint32(index)) {
+			target = append(target, uint32(index))
 			if len(target) == count {
 				return target
 			}
@@ -422,7 +423,7 @@ func prepareTargetShufflingAggregate(
 	s *state.CachingBeaconState,
 	fc *mock_services.ForkChoiceStorageMock,
 	aggregate *SignedAggregateAndProofForGossip,
-	targetCommittee []uint64,
+	targetCommittee []uint32,
 	includeHeader bool,
 ) {
 	t.Helper()
@@ -437,7 +438,7 @@ func prepareTargetShufflingAggregate(
 		expectedCommitteeIndex = uint64(indices[0])
 	}
 	fc.HeadLacksTargetShuffling = true
-	fc.TargetBeaconCommitteeFn = func(target solid.Checkpoint, slot, committeeIndex uint64, _ func() bool) ([]uint64, uint64, error) {
+	fc.TargetBeaconCommitteeFn = func(target solid.Checkpoint, slot, committeeIndex uint64, _ func() bool) ([]uint32, uint64, error) {
 		require.Equal(t, data.Target, target)
 		require.Equal(t, data.Slot, slot)
 		require.Equal(t, expectedCommitteeIndex, committeeIndex)
@@ -467,12 +468,12 @@ func TestAggregateAndProofUsesTargetShuffling(t *testing.T) {
 		return true, nil
 	})
 	targetCommitteeFn := fc.TargetBeaconCommitteeFn
-	fc.TargetBeaconCommitteeFn = func(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint64, uint64, error) {
+	fc.TargetBeaconCommitteeFn = func(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error) {
 		require.Equal(t, []string{"bls"}, callOrder)
 		callOrder = append(callOrder, "target")
 		return targetCommitteeFn(target, slot, committeeIndex, claimBuild)
 	}
-	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = targetCommittee[0]
+	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = uint64(targetCommittee[0])
 	aggregate.SignedAggregateAndProof.Message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b111}, 2048)
 	aggregate.ImmediateProcess = true
 	for i := range 256 {
@@ -485,8 +486,43 @@ func TestAggregateAndProofUsesTargetShuffling(t *testing.T) {
 	service.(*aggregateAndProofServiceImpl).forkchoiceStore = capture
 
 	require.NoError(t, service.ProcessMessage(context.Background(), nil, aggregate))
-	require.Equal(t, targetCommittee, capture.attestingIndices)
+	wantAttesters := make([]uint64, len(targetCommittee))
+	for i, member := range targetCommittee {
+		wantAttesters[i] = uint64(member)
+	}
+	require.Equal(t, wantAttesters, capture.attestingIndices)
 	require.Equal(t, []string{"bls", "target", "bls"}, callOrder)
+}
+
+func TestAggregateAndProofFutureBlockVoteOptIn(t *testing.T) {
+	for _, mode := range []string{"observer", "fcr"} {
+		for _, offset := range []int{-1, 0, 1} {
+			t.Run(fmt.Sprintf("%s/offset=%d", mode, offset), func(t *testing.T) {
+				aggregate, s := getAggregateAndProofAndState()
+				service, sd, fc := setupAggregateAndProofTest(t)
+				impl := service.(*aggregateAndProofServiceImpl)
+				impl.test = false
+				impl.enableFastConfirmation = mode == "fcr"
+
+				require.NoError(t, sd.OnHeadState(s))
+				data := aggregate.SignedAggregateAndProof.Message.Aggregate.Data
+				committee, err := s.GetBeaconCommitee(data.Slot, data.CommitteeIndex)
+				require.NoError(t, err)
+				prepareTargetShufflingAggregate(t, s, fc, aggregate, committee, true)
+				fc.Headers[data.BeaconBlockRoot].Slot = uint64(int(data.Slot) + offset)
+				capture := &captureAttestingIndicesForkChoice{ForkChoiceStorageMock: fc}
+				impl.forkchoiceStore = capture
+				require.NoError(t, service.ProcessMessage(t.Context(), nil, aggregate))
+				require.NoError(t, impl.batchSignatureVerifier.FlushAttestations(t.Context()))
+				require.Equal(t, 1, impl.opPool.AttestationsPool.Len())
+				if mode == "fcr" && offset > 0 {
+					require.Empty(t, capture.attestingIndices)
+				} else {
+					require.NotEmpty(t, capture.attestingIndices)
+				}
+			})
+		}
+	}
 }
 
 func TestAggregateAndProofRejectsInvalidSignatureBeforeTargetShuffling(t *testing.T) {
@@ -500,12 +536,12 @@ func TestAggregateAndProofRejectsInvalidSignatureBeforeTargetShuffling(t *testin
 	prepareTargetShufflingAggregate(t, s, fc, aggregate, targetCommittee, true)
 	targetCalls := 0
 	targetCommitteeFn := fc.TargetBeaconCommitteeFn
-	fc.TargetBeaconCommitteeFn = func(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint64, uint64, error) {
+	fc.TargetBeaconCommitteeFn = func(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error) {
 		targetCalls++
 		return targetCommitteeFn(target, slot, committeeIndex, claimBuild)
 	}
 	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) { return false, nil })
-	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = targetCommittee[0]
+	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = uint64(targetCommittee[0])
 	aggregate.SignedAggregateAndProof.Message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b111}, 2048)
 
 	err = service.ProcessMessage(context.Background(), nil, aggregate)
@@ -525,17 +561,17 @@ func TestAggregateAndProofAlreadySeenBeforeTargetShuffling(t *testing.T) {
 	prepareTargetShufflingAggregate(t, s, fc, aggregate, targetCommittee, true)
 	targetCalls := 0
 	targetCommitteeFn := fc.TargetBeaconCommitteeFn
-	fc.TargetBeaconCommitteeFn = func(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint64, uint64, error) {
+	fc.TargetBeaconCommitteeFn = func(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error) {
 		targetCalls++
 		return targetCommitteeFn(target, slot, committeeIndex, claimBuild)
 	}
-	aggregatorIndex := targetCommittee[0]
+	aggregatorIndex := uint64(targetCommittee[0])
 	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = aggregatorIndex
 	aggregate.SignedAggregateAndProof.Message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b111}, 2048)
 	aggregate.ImmediateProcess = true
 	aggregateRoot, err := aggregate.SignedAggregateAndProof.HashSSZ()
 	require.NoError(t, err)
-	service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.Add(seenAggregateIndex{
+	service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
 		epoch: data.Target.Epoch,
 		index: aggregatorIndex,
 	}, aggregateRoot)
@@ -566,7 +602,7 @@ func TestAggregateAndProofBuildsUncachedTargetOncePerAggregatorAndEpoch(t *testi
 		}
 		return fc.Ancestors[slot]
 	}
-	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = targetCommittee[0]
+	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = uint64(targetCommittee[0])
 	aggregate.SignedAggregateAndProof.Message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b1111}, 2048)
 
 	err = service.ProcessMessage(context.Background(), nil, aggregate)
@@ -589,8 +625,26 @@ func TestAggregateAndProofRejectsAggregatorOutsideTargetCommittee(t *testing.T) 
 	require.NotEmpty(t, headCommittee)
 	targetCommittee := targetCommitteeOutsideHead(t, s, headCommittee, 2)
 	prepareTargetShufflingAggregate(t, s, fc, aggregate, targetCommittee, true)
-	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = headCommittee[0]
+	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = uint64(headCommittee[0])
 	aggregate.SignedAggregateAndProof.Message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b111}, 2048)
+
+	err = service.ProcessMessage(context.Background(), nil, aggregate)
+	require.ErrorContains(t, err, "committee index not in committee")
+	require.NotErrorIs(t, err, ErrIgnore)
+}
+
+func TestAggregateAndProofRejectsAggregatorIndexAliasingCommitteeMember(t *testing.T) {
+	aggregate, s := getAggregateAndProofAndState()
+	service, syncedDataManager, fc := setupAggregateAndProofTest(t)
+	require.NoError(t, syncedDataManager.OnHeadState(s))
+	data := aggregate.SignedAggregateAndProof.Message.Aggregate.Data
+	committee, err := s.GetBeaconCommitee(data.Slot, data.CommitteeIndex)
+	require.NoError(t, err)
+	require.NotEmpty(t, committee)
+	fc.FinalizedCheckpointVal = s.FinalizedCheckpoint()
+	fc.Ancestors[s.FinalizedCheckpoint().Epoch*clparams.MainnetBeaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
+	fc.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
+	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = 1<<32 + uint64(committee[0])
 
 	err = service.ProcessMessage(context.Background(), nil, aggregate)
 	require.ErrorContains(t, err, "committee index not in committee")
@@ -625,7 +679,7 @@ func TestAggregateAndProofElectraUsesCommitteeBitsIndexForTargetShuffling(t *tes
 	require.NoError(t, err)
 	targetCommittee := targetCommitteeOutsideHead(t, s, headCommittee, 2)
 	prepareTargetShufflingAggregate(t, s, fc, aggregate, targetCommittee, true)
-	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = targetCommittee[0]
+	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = uint64(targetCommittee[0])
 	aggregate.SignedAggregateAndProof.Message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b111}, 2048)
 
 	require.NoError(t, service.ProcessMessage(context.Background(), nil, aggregate))
@@ -657,13 +711,13 @@ func TestAggregateAndProofBuildsVotedBlockTargetBeforeRejectingMessageTarget(t *
 		return fc.Ancestors[slot]
 	}
 	var gotTarget solid.Checkpoint
-	fc.TargetBeaconCommitteeFn = func(target solid.Checkpoint, slot, gotCommitteeIndex uint64, _ func() bool) ([]uint64, uint64, error) {
+	fc.TargetBeaconCommitteeFn = func(target solid.Checkpoint, slot, gotCommitteeIndex uint64, _ func() bool) ([]uint32, uint64, error) {
 		gotTarget = target
 		require.Equal(t, data.Slot, slot)
 		require.Equal(t, committeeIndex, gotCommitteeIndex)
 		return targetCommittee, s.CommitteeCount(data.Target.Epoch), nil
 	}
-	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = targetCommittee[0]
+	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = uint64(targetCommittee[0])
 	aggregate.SignedAggregateAndProof.Message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b111}, 2048)
 
 	err = service.ProcessMessage(context.Background(), nil, aggregate)
@@ -699,7 +753,7 @@ func TestAggregateAndProofIgnoresUnknownVotedBlockTargetAncestor(t *testing.T) {
 		return true, nil
 	})
 	targetCalls := 0
-	fc.TargetBeaconCommitteeFn = func(target solid.Checkpoint, slot, committeeIndex uint64, _ func() bool) ([]uint64, uint64, error) {
+	fc.TargetBeaconCommitteeFn = func(target solid.Checkpoint, slot, committeeIndex uint64, _ func() bool) ([]uint32, uint64, error) {
 		targetCalls++
 		require.Equal(t, data.Target, target)
 		require.Equal(t, data.Slot, slot)
@@ -707,7 +761,7 @@ func TestAggregateAndProofIgnoresUnknownVotedBlockTargetAncestor(t *testing.T) {
 		return nil, 0, errors.New("target state unavailable")
 	}
 	delete(fc.Ancestors, data.Target.Epoch*clparams.MainnetBeaconConfig.SlotsPerEpoch)
-	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = targetCommittee[0]
+	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = uint64(targetCommittee[0])
 	aggregate.SignedAggregateAndProof.Message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b111}, 2048)
 
 	err = service.ProcessMessage(context.Background(), nil, aggregate)
@@ -730,14 +784,14 @@ func TestAggregateAndProofIgnoresUnavailableTargetCheckpointState(t *testing.T) 
 		return true, nil
 	})
 	targetCalls := 0
-	fc.TargetBeaconCommitteeFn = func(target solid.Checkpoint, slot, committeeIndex uint64, _ func() bool) ([]uint64, uint64, error) {
+	fc.TargetBeaconCommitteeFn = func(target solid.Checkpoint, slot, committeeIndex uint64, _ func() bool) ([]uint32, uint64, error) {
 		targetCalls++
 		require.Equal(t, data.Target, target)
 		require.Equal(t, data.Slot, slot)
 		require.Equal(t, data.CommitteeIndex, committeeIndex)
 		return nil, 0, errors.New("target state unavailable")
 	}
-	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = targetCommittee[0]
+	aggregate.SignedAggregateAndProof.Message.AggregatorIndex = uint64(targetCommittee[0])
 	aggregate.SignedAggregateAndProof.Message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b111}, 2048)
 
 	err = service.ProcessMessage(context.Background(), nil, aggregate)
@@ -794,6 +848,56 @@ func TestAggregateAndProofImmediateRetryReturnsAlreadySeenOnlyForSameAggregate(t
 	require.ErrorIs(t, err, ErrIgnore)
 	require.ErrorIs(t, err, ErrAggregatorAlreadyKnown)
 	require.NotErrorIs(t, err, ErrAggregatorAlreadySeen)
+}
+
+// Mainnet can have MAX_COMMITTEES_PER_SLOT * TARGET_AGGREGATORS_PER_COMMITTEE aggregators per slot. An aggregator seen
+// early in the epoch must stay seen after every other aggregator of the epoch has been recorded.
+func TestAggregateAndProofAggregatorStaysSeenForTheWholeEpoch(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
+		return true, nil
+	})
+
+	cfg := clparams.MainnetBeaconConfig
+	agg, s := getAggregateAndProofAndState()
+	epoch := agg.SignedAggregateAndProof.Message.Aggregate.Data.Slot / cfg.SlotsPerEpoch
+	service, _ := setupValidAggregateGossipMessage(t, &cfg, agg, s, cfg.GetCurrentStateVersion(epoch))
+	agg.ImmediateProcess = true
+	require.NoError(t, service.ProcessMessage(context.Background(), nil, agg))
+
+	seen := service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes
+	aggregators := (cfg.SlotsPerEpoch - 1) * cfg.MaxCommitteesPerSlot * cfg.TargetAggregatorsPerCommittee
+	for index := range aggregators {
+		seen.add(seenAggregateIndex{epoch: epoch, index: 1_000_000 + index}, common.Hash{})
+	}
+
+	differentSignedAggregate := *agg.SignedAggregateAndProof
+	differentSignedAggregate.Signature[0] ^= 1
+	differentAggregate := *agg
+	differentAggregate.SignedAggregateAndProof = &differentSignedAggregate
+	require.ErrorIs(t, service.ProcessMessage(context.Background(), nil, &differentAggregate), ErrAggregatorAlreadyKnown)
+}
+
+// With the head in epoch 10, validationEpochRange admits epochs 9 through 12.
+func TestSeenAggregatorsKeepEveryEpochTheValidationRangeAdmits(t *testing.T) {
+	seen := newSeenAggregators()
+	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{1})
+	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{2})
+	seen.add(seenAggregateIndex{epoch: 12, index: 1}, common.Hash{3})
+
+	root, ok := seen.peek(seenAggregateIndex{epoch: 9, index: 7})
+	require.True(t, ok)
+	require.Equal(t, common.Hash{1}, root)
+	_, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 8})
+	require.False(t, ok)
+
+	seen.add(seenAggregateIndex{epoch: 13, index: 1}, common.Hash{4})
+	require.Len(t, seen.byEpoch, 2)
+	root, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 8})
+	require.True(t, ok)
+	require.Zero(t, root)
+	seen.add(seenAggregateIndex{epoch: 9, index: 8}, common.Hash{5})
+	require.Len(t, seen.byEpoch, 2)
 }
 
 func setValidAggregateSelectionProof(t *testing.T, cfg *clparams.BeaconChainConfig, agg *SignedAggregateAndProofForGossip, s *state.CachingBeaconState) {
@@ -872,7 +976,7 @@ func setupAggregateAndProofTestWithConfig(t *testing.T, cfg *clparams.BeaconChai
 	batchSignatureVerifier := NewBatchSignatureVerifier(verifierCtx, nil)
 	go batchSignatureVerifier.Start()
 	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
-	blockService := NewAggregateAndProofService(ctx, syncedDataManager, forkchoiceMock, clock, cfg, p, true, batchSignatureVerifier, validator_params.NewValidatorParams())
+	blockService := NewAggregateAndProofService(ctx, syncedDataManager, forkchoiceMock, clock, cfg, p, true, batchSignatureVerifier, false)
 	return blockService, syncedDataManager, forkchoiceMock
 }
 
@@ -880,7 +984,6 @@ func setupAggregateAndProofGossipTestWithConfig(t *testing.T, cfg *clparams.Beac
 	service, syncedDataManager, forkchoiceMock := setupAggregateAndProofTestWithConfig(t, cfg)
 	serviceImpl := service.(*aggregateAndProofServiceImpl)
 	serviceImpl.test = false
-	serviceImpl.validatorParams.SetFeeRecipient(0, common.Address{})
 	return service, syncedDataManager, forkchoiceMock
 }
 
@@ -1480,7 +1583,7 @@ func TestAggregateAndProofRejectsAggregationBitsLengthMismatch(t *testing.T) {
 					aggregate := &SignedAggregateAndProofForGossip{
 						SignedAggregateAndProof: &cltypes.SignedAggregateAndProof{
 							Message: &cltypes.AggregateAndProof{
-								AggregatorIndex: committee[0],
+								AggregatorIndex: uint64(committee[0]),
 								Aggregate: &solid.Attestation{
 									AggregationBits: aggregationBitsWithLength(
 										len(committee)+testCase.lengthDelta,
@@ -1586,10 +1689,8 @@ func TestAggregateAndProofForLateBlockIsProcessedOnceBlockArrives(t *testing.T) 
 	verifier := NewBatchSignatureVerifier(ctx, nil)
 	verifier.Start()
 	opPool := pool.OperationsPool{AttestationsPool: pool.NewOperationPool[common.Bytes96, *solid.Attestation](100, "test")}
-	validatorParams := validator_params.NewValidatorParams()
-	validatorParams.SetFeeRecipient(0, common.Address{})
 	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
-	service := NewAggregateAndProofService(ctx, syncedDataManager, forkChoice, clock, cfg, opPool, false, verifier, validatorParams)
+	service := NewAggregateAndProofService(ctx, syncedDataManager, forkChoice, clock, cfg, opPool, false, verifier, false)
 
 	require.ErrorIs(t, service.ProcessMessage(context.Background(), nil, agg), ErrIgnore)
 
@@ -1598,65 +1699,68 @@ func TestAggregateAndProofForLateBlockIsProcessedOnceBlockArrives(t *testing.T) 
 		"aggregate was not processed by fork choice after its block arrived")
 }
 
-func TestAggregateAndProofIsVerifiedWhenTheNodeHasValidators(t *testing.T) {
-	for _, validatorSource := range []string{"none", "fee recipient", "attached"} {
-		t.Run(validatorSource, func(t *testing.T) {
-			saveSignatureGlobals(t)
-			blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+type attestingIndicesRecorder struct {
+	*mock_services.ForkChoiceStorageMock
+	mu   sync.Mutex
+	seen [][]uint64
+}
 
-			cfg := &clparams.MainnetBeaconConfig
-			agg, s := getAggregateAndProofAndState()
-			setValidAggregateSelectionProof(t, cfg, agg, s)
-			data := agg.SignedAggregateAndProof.Message.Aggregate.Data
-			s.SetVersion(clparams.FuluVersion)
+func (f *attestingIndicesRecorder) ProcessAttestingIndicies(_ *solid.Attestation, indices []uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.seen = append(f.seen, slices.Clone(indices))
+}
 
-			// The local validator proposes neither in this epoch nor in the next one.
-			proposers, err := s.GetBeaconProposerIndices(state.Epoch(s))
-			require.NoError(t, err)
-			lookahead := s.GetProposerLookahead()
-			for i := range lookahead.Length() {
-				proposers = append(proposers, lookahead.Get(i))
-			}
-			localValidator := uint64(0)
-			for slices.Contains(proposers, localValidator) {
-				localValidator++
-			}
+func (f *attestingIndicesRecorder) calls() [][]uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.seen)
+}
 
-			syncedDataManager := synced_data.NewSyncedDataManager(cfg, true)
-			require.NoError(t, syncedDataManager.OnHeadState(s))
-			forkChoiceMock := mock_services.NewForkChoiceStorageMock(t)
-			forkChoiceMock.FinalizedCheckpointVal = s.FinalizedCheckpoint()
-			forkChoiceMock.Ancestors[s.FinalizedCheckpoint().Epoch*cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
-			forkChoiceMock.Ancestors[data.Slot] = forkchoice.ForkChoiceNode{Root: data.Target.Root}
-			forkChoiceMock.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
+func TestAggregateAndProofIsVerifiedWithoutValidators(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
 
-			ctx, cancel := context.WithCancel(context.Background())
-			t.Cleanup(cancel)
-			verifier := NewBatchSignatureVerifier(ctx, nil)
-			verifier.Start()
-			opPool := pool.OperationsPool{AttestationsPool: pool.NewOperationPool[common.Bytes96, *solid.Attestation](100, "test")}
-			validatorParams := validator_params.NewValidatorParams()
-			switch validatorSource {
-			case "fee recipient":
-				validatorParams.SetFeeRecipient(localValidator, common.Address{})
-			case "attached":
-				validatorParams.AddAttachedValidator(localValidator)
-			}
-			clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
-			service := NewAggregateAndProofService(ctx, syncedDataManager, forkChoiceMock, clock, cfg, opPool, false, verifier, validatorParams)
+	cfg := &clparams.MainnetBeaconConfig
+	agg, s := getAggregateAndProofAndState()
+	setValidAggregateSelectionProof(t, cfg, agg, s)
+	aggregate := agg.SignedAggregateAndProof.Message.Aggregate
+	data := aggregate.Data
+	s.SetVersion(clparams.FuluVersion)
 
-			err = service.ProcessMessage(context.Background(), nil, agg)
-			stored := func() bool {
-				_, ok := opPool.AttestationsPool.Get(agg.SignedAggregateAndProof.Message.Aggregate.Signature)
-				return ok
-			}
-			if validatorSource == "none" {
-				require.ErrorIs(t, err, ErrIgnore)
-				require.False(t, stored())
-				return
-			}
-			require.NoError(t, err)
-			require.Eventually(t, stored, 5*time.Second, 10*time.Millisecond, "a verified aggregate must reach the block attestation pool")
-		})
+	committee, err := s.GetBeaconCommitee(data.Slot, data.CommitteeIndex)
+	require.NoError(t, err)
+	var expectedIndices []uint64
+	for i, validatorIndex := range committee {
+		if aggregate.AggregationBits.GetBitAt(i) {
+			expectedIndices = append(expectedIndices, uint64(validatorIndex))
+		}
 	}
+	require.NotEmpty(t, expectedIndices)
+
+	syncedDataManager := synced_data.NewSyncedDataManager(cfg, true)
+	require.NoError(t, syncedDataManager.OnHeadState(s))
+	forkChoiceMock := mock_services.NewForkChoiceStorageMock(t)
+	forkChoiceMock.FinalizedCheckpointVal = s.FinalizedCheckpoint()
+	forkChoiceMock.Ancestors[s.FinalizedCheckpoint().Epoch*cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
+	forkChoiceMock.Ancestors[data.Slot] = forkchoice.ForkChoiceNode{Root: data.Target.Root}
+	forkChoiceMock.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
+	forkChoice := &attestingIndicesRecorder{ForkChoiceStorageMock: forkChoiceMock}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	verifier := NewBatchSignatureVerifier(ctx, nil)
+	verifier.Start()
+	opPool := pool.OperationsPool{AttestationsPool: pool.NewOperationPool[common.Bytes96, *solid.Attestation](100, "test")}
+	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
+	service := NewAggregateAndProofService(ctx, syncedDataManager, forkChoice, clock, cfg, opPool, false, verifier, false)
+
+	require.NoError(t, service.ProcessMessage(context.Background(), nil, agg))
+	require.Eventually(t, func() bool {
+		_, ok := opPool.AttestationsPool.Get(aggregate.Signature)
+		return ok
+	}, 5*time.Second, 10*time.Millisecond, "a verified aggregate must reach the block attestation pool")
+	require.Eventually(t, func() bool { return len(forkChoice.calls()) > 0 }, 5*time.Second, 10*time.Millisecond,
+		"a verified aggregate must reach fork choice")
+	require.Equal(t, [][]uint64{expectedIndices}, forkChoice.calls())
 }

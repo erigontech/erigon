@@ -239,7 +239,7 @@ type unpublishOverlayTxnReader struct {
 	events *shards.Events
 }
 
-func (r unpublishOverlayTxnReader) TxnLookup(ctx context.Context, tx kv.Getter, txnHash common.Hash) (uint64, uint64, bool, error) {
+func (r unpublishOverlayTxnReader) TxnLookup(ctx context.Context, tx kv.Tx, txnHash common.Hash) (uint64, uint64, bool, error) {
 	blockNum, txNum, ok, err := r.TxnReader.TxnLookup(ctx, tx, txnHash)
 	if err == nil && ok {
 		r.events.PublishOverlay(nil)
@@ -247,7 +247,7 @@ func (r unpublishOverlayTxnReader) TxnLookup(ctx context.Context, tx kv.Getter, 
 	return blockNum, txNum, ok, err
 }
 
-func (r rejectOverlayTxnReader) TxnLookup(ctx context.Context, tx kv.Getter, txnHash common.Hash) (uint64, uint64, bool, error) {
+func (r rejectOverlayTxnReader) TxnLookup(ctx context.Context, tx kv.Tx, txnHash common.Hash) (uint64, uint64, bool, error) {
 	if carriesOverlayView(tx) {
 		return 0, 0, false, errors.New("unexpected overlay transaction lookup")
 	}
@@ -260,7 +260,7 @@ type staticTxnReader struct {
 	txNum       uint64
 }
 
-func (r staticTxnReader) TxnLookup(context.Context, kv.Getter, common.Hash) (uint64, uint64, bool, error) {
+func (r staticTxnReader) TxnLookup(context.Context, kv.Tx, common.Hash) (uint64, uint64, bool, error) {
 	return r.blockNumber, r.txNum, true, nil
 }
 
@@ -1285,6 +1285,28 @@ func TestSimulateV1RejectsBlockAheadOfExecution(t *testing.T) {
 
 	_, err := api.SimulateV1(m.Ctx, request, rpc.BlockNumberOrHashWithHash(aheadHash, false))
 	require.ErrorContains(t, err, "not executed")
+}
+
+func TestCallMethodsRejectBlockAheadOfExecution(t *testing.T) {
+	m, aheadHash := newBlockAheadOfExecutionTester(t)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	args := ethapi.CallArgs{From: &m.Address, To: &m.Address}
+
+	for name, selector := range map[string]rpc.BlockNumberOrHash{
+		"hash":   rpc.BlockNumberOrHashWithHash(aheadHash, false),
+		"latest": rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := api.Call(m.Ctx, args, &selector, nil, nil)
+			require.ErrorContains(t, err, "not executed")
+
+			_, err = api.EstimateGas(m.Ctx, &args, &selector, nil, nil)
+			require.ErrorContains(t, err, "not executed")
+
+			_, err = api.CreateAccessList(m.Ctx, args, &selector, nil, nil)
+			require.ErrorContains(t, err, "not executed")
+		})
+	}
 }
 
 func TestEthWitnessMethodsRejectBlockAheadOfExecution(t *testing.T) {
@@ -2889,4 +2911,23 @@ func TestGetModifiedAccountsByHash_NonCanonicalErrors(t *testing.T) {
 	forkEnd := writeForkHeader(t, m.Ctx, m, 2)
 	_, err = api.GetModifiedAccountsByHash(m.Ctx, c.Blocks[0].Hash(), &forkEnd)
 	require.ErrorContains(t, err, "not currently canonical")
+}
+
+func TestAccountAtRejectsNonCanonicalHash(t *testing.T) {
+	m := execmoduletester.New(t)
+	c := insertOverlayRaceChain(t, m)
+	header := &types.Header{
+		ParentHash: c.TopBlock.Hash(),
+		Number:     *uint256.NewInt(uint64(overlayRaceChainSize) + 1),
+		Difficulty: *uint256.NewInt(0),
+		Time:       c.TopBlock.Time() + 10,
+		GasLimit:   30_000_000,
+	}
+	require.NoError(t, m.DB.Update(m.Ctx, func(tx kv.RwTx) error { return rawdb.WriteHeader(tx, header) }))
+	api := NewPrivateDebugAPI(newBaseApiForTest(m), m.DB, nil, &rpccfg.DebugApiConfig{})
+
+	_, err := api.AccountAt(m.Ctx, header.Hash(), 0, m.Address)
+	require.EqualError(t, err, "block hash is not canonical")
+	var coded rpc.Error
+	require.NotErrorAs(t, err, &coded, "the error must keep the default JSON-RPC code")
 }

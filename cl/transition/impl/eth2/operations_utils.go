@@ -29,7 +29,7 @@ func verifyExecutionPayloadEnvelopeSignature(s abstract.BeaconState, signedEnvel
 	} else {
 		// Builder: use the builder's pubkey
 		builders := s.GetBuilders()
-		if builders == nil || int(builderIndex) >= builders.Len() {
+		if builders == nil || builderIndex >= uint64(builders.Len()) {
 			return false, fmt.Errorf("verifyExecutionPayloadEnvelopeSignature: invalid builder index %d", builderIndex)
 		}
 		pk = builders.Get(int(builderIndex)).Pubkey

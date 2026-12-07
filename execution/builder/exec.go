@@ -137,9 +137,8 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 	filterWriter := state.NewWriter(filterSd.AsPutDel(filterMb), nil, txNum)
 	filterReader := state.NewReaderV3(filterSd.AsStateGetter(filterMb, execctxapi.StateGetterOptions{}))
 
-	ibs := state.NewWithVersionMap(stateReader, state.NewVersionMap(nil))
-	defer ibs.Close()
-	ibs.SetTxContext(current.Header.Number.Uint64(), -1)
+	ts := state.New(stateReader).WithTxContext(current.Header.Number.Uint64(), -1)
+	defer ts.Close()
 
 	current.PayloadId = cfg.payloadId
 	ba := exec.NewBlockAssembler(exec.AssemblerCfg{
@@ -159,7 +158,7 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 		return execCfg.BlockReader().Header(ctx, tx, hash, number)
 	}
 
-	if err := ba.Initialize(ibs, tx, logger); err != nil {
+	if err := ba.Initialize(ts, tx, logger); err != nil {
 		return err
 	}
 
@@ -169,7 +168,7 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 	nonceTooHigh := map[accounts.Address][]nonceTooHighTxn{}
 	readNonce := func(sender accounts.Address) (uint64, error) {
 		// Filtering must observe executed writes without adding reads to the BAL.
-		view := state.NewVersionedAccountView(sender, len(ba.Txns), ibs.VersionMap(), stateReader)
+		view := state.NewVersionedAccountView(sender, len(ba.Txns), ts.VersionMap(), stateReader)
 		nonce := view.GetNonce()
 		return nonce, view.Err()
 	}
@@ -184,7 +183,7 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 		}
 
 		if len(txns) > 0 {
-			logs, stop, err := ba.AddTransactions(ctx, getHeader, txns, coinbase, cfg.vmConfig, ibs, interrupt, logPrefix, logger)
+			logs, stop, err := ba.AddTransactions(ctx, getHeader, txns, coinbase, cfg.vmConfig, ts, interrupt, logPrefix, logger)
 			if err != nil {
 				return err
 			}
@@ -235,7 +234,7 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 		ba.Receipts = types.Receipts{}
 	}
 
-	block, err := ba.AssembleBlock(ibs, tx, logger)
+	block, err := ba.AssembleBlock(ts, tx, logger)
 	if err != nil {
 		return err
 	}

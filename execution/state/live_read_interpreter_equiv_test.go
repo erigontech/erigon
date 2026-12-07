@@ -26,7 +26,7 @@ import (
 )
 
 // TestLiveReadMatchesInterpreter proves the completeness premise for retiring the
-// live-path self-destruct reconstruction: the live IBS read (getVersionedAccount,
+// live-path self-destruct reconstruction: the live IBS read (getAccount,
 // which today routes through eip8246PreservedAccount + the manual SD gate) resolves
 // account existence and fields identically to the one finalized interpreter
 // (ApplyView.ReadAccountData) across the self-destruct / preserve / revival shapes.
@@ -58,7 +58,7 @@ func TestLiveReadMatchesInterpreter(t *testing.T) {
 		{"burn (balance ValueDeleted)", func() *accountStateReader { return newAccountStateReader() }, func(vm *VersionMap, addr accounts.Address) {
 			ws := &WriteSet{}
 			ws.SetContractRemoval(addr, Version{TxIndex: 0})
-			vm.FlushVersionedWrites(ws, true)
+			vm.FlushWrites(ws, true)
 		}},
 		{"destruct then recreate", func() *accountStateReader { return newAccountStateReader() }, func(vm *VersionMap, addr accounts.Address) {
 			vm.WriteSelfDestruct(addr, Version{TxIndex: 0}, true, true)
@@ -92,19 +92,18 @@ func TestLiveReadMatchesInterpreter(t *testing.T) {
 			tc.setup(vmLive, addr)
 			tc.setup(vmView, addr)
 
-			ibs := New(tc.base())
-			defer ibs.Close()
-			ibs.SetTxContext(0, txIdx)
-			ibs.SetVersion(0)
-			ibs.SetVersionMap(vmLive)
+			ts := NewWithVersionMap(tc.base(), vmLive)
+			defer ts.Close()
+			ts.WithTxContext(0, txIdx)
+			ts.SetVersion(0)
 
-			liveExists, err := ibs.Exist(addr)
+			liveExists, err := ts.Exist(addr)
 			require.NoError(t, err)
-			liveBal, err := ibs.GetBalance(addr)
+			liveBal, err := ts.GetBalance(addr)
 			require.NoError(t, err)
-			liveNonce, err := ibs.GetNonce(addr)
+			liveNonce, err := ts.GetNonce(addr)
 			require.NoError(t, err)
-			liveEmptyCode, err := ibs.GetCodeHash(addr)
+			liveEmptyCode, err := ts.GetCodeHash(addr)
 			require.NoError(t, err)
 
 			got, err := vmView.ApplyView(txIdx, tc.base()).ReadAccountData(addr)

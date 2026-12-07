@@ -87,13 +87,14 @@ func (bt *BlockTest) UnmarshalJSON(in []byte) error {
 }
 
 type btJSON struct {
-	Blocks     []btBlock             `json:"blocks"`
-	Genesis    btHeader              `json:"genesisBlockHeader"`
-	Pre        types.GenesisAlloc    `json:"pre"`
-	Post       types.GenesisAlloc    `json:"postState"`
-	BestBlock  common.UnprefixedHash `json:"lastblockhash"`
-	Network    string                `json:"network"`
-	SealEngine string                `json:"sealEngine"`
+	Config     testforks.FixtureConfig `json:"config"`
+	Blocks     []btBlock               `json:"blocks"`
+	Genesis    btHeader                `json:"genesisBlockHeader"`
+	Pre        types.GenesisAlloc      `json:"pre"`
+	Post       types.GenesisAlloc      `json:"postState"`
+	BestBlock  common.UnprefixedHash   `json:"lastblockhash"`
+	Network    string                  `json:"network"`
+	SealEngine string                  `json:"sealEngine"`
 }
 
 type btBlock struct {
@@ -178,6 +179,7 @@ type btNonceChange struct {
 type btCodeChange struct {
 	BlockAccessIndex hexutil.Uint32 `json:"blockAccessIndex"`
 	NewCode          hexutil.Bytes  `json:"newCode"`
+	NewCodeHash      *common.Hash   `json:"newCodeHash"`
 }
 
 func (bal btBlockAccessList) toBAL() types.BlockAccessList {
@@ -224,10 +226,14 @@ func (bal btBlockAccessList) toBAL() types.BlockAccessList {
 			})
 		}
 		for _, cc := range ac.CodeChanges {
-			entry.CodeChanges = append(entry.CodeChanges, &types.CodeChange{
+			change := &types.CodeChange{
 				Index:    uint32(cc.BlockAccessIndex),
 				Bytecode: cc.NewCode,
-			})
+			}
+			if cc.NewCodeHash != nil {
+				change.CodeHash = accounts.InternCodeHash(*cc.NewCodeHash)
+			}
+			entry.CodeChanges = append(entry.CodeChanges, change)
 		}
 		result[i] = *entry
 	}
@@ -284,9 +290,9 @@ func (bt *BlockTest) Run(t *testing.T) error {
 // newTester builds the ExecModuleTester for this block test. tb may be nil for
 // CLI usage, in which case the caller owns the tester's lifecycle and MUST Close it.
 func (bt *BlockTest) newTester(tb testing.TB) (*execmoduletester.ExecModuleTester, error) {
-	config, ok := testforks.Forks[bt.json.Network]
-	if !ok {
-		return nil, testforks.UnsupportedForkError{Name: bt.json.Network}
+	config, err := bt.json.Config.ChainConfig(bt.json.Network)
+	if err != nil {
+		return nil, err
 	}
 	engine := rulesconfig.CreateRulesEngineBareBones(context.Background(), config, log.New())
 	mOpts := []execmoduletester.Option{
@@ -359,7 +365,7 @@ func (bt *BlockTest) validateHeadAndPostState(m *execmoduletester.ExecModuleTest
 	if common.Hash(bt.json.BestBlock) != cmlast {
 		return fmt.Errorf("last block hash validation mismatch: want: %x, have: %x", bt.json.BestBlock, cmlast)
 	}
-	newDB := state.NewWithVersionMap(m.NewStateReader(tx), state.NewVersionMap(nil))
+	newDB := state.New(m.NewStateReader(tx))
 	if err := bt.validatePostState(newDB); err != nil {
 		return fmt.Errorf("post state validation failed: %w", err)
 	}
@@ -657,7 +663,7 @@ func validateHeader(h *btHeader, h2 *types.Header) error {
 	return nil
 }
 
-func (bt *BlockTest) validatePostState(statedb *state.IntraBlockState) error {
+func (bt *BlockTest) validatePostState(statedb *state.TransactionState) error {
 	// validate post state accounts in test file against what we have in state db
 	for addr, acct := range bt.json.Post {
 		// address is indirectly verified by the other fields, as it's the db key

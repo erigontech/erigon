@@ -68,12 +68,11 @@ type Generator struct {
 }
 
 type ReceiptEnv struct {
-	ibs        *state.IntraBlockState
-	gasUsed    *protocol.GasUsed
-	gp         *protocol.GasPool
-	noopWriter *state.NoopWriter
-	getHeader  func(hash common.Hash, number uint64) (*types.Header, error)
-	header     *types.Header
+	ts        *state.TransactionState
+	gasUsed   *protocol.GasUsed
+	gp        *protocol.GasPool
+	getHeader func(hash common.Hash, number uint64) (*types.Header, error)
+	header    *types.Header
 }
 
 var (
@@ -175,7 +174,7 @@ func (g *Generator) PersistedReceipt(ctx context.Context, tx kv.TemporalTx, head
 		return nil, false, err
 	}
 	view := g.filters.WithTemporalOverlay(tx)
-	receipt, ok, err := readPersistedReceipt(view, header.Number.Uint64(), header.Hash(), txnHash, txNum)
+	receipt, ok, err := readPersistedReceipt(view, header.Number.Uint64(), header.Hash(), txnHash, txNum, txIndex)
 	if err != nil || !ok {
 		return nil, false, err
 	}
@@ -183,29 +182,26 @@ func (g *Generator) PersistedReceipt(ctx context.Context, tx kv.TemporalTx, head
 	return receipt, true, nil
 }
 
-func readPersistedReceipt(tx kv.TemporalTx, blockNum uint64, blockHash, txnHash common.Hash, txNum uint64) (*types.Receipt, bool, error) {
-	receipt, ok, err := rawdb.ReadReceiptCacheV2(tx, rawdb.RCacheV2Query{
+func readPersistedReceipt(tx kv.TemporalTx, blockNum uint64, blockHash, txnHash common.Hash, txNum uint64, txIndex int) (*types.Receipt, bool, error) {
+	return rawdb.ReadReceiptCacheV2(tx, rawdb.RCacheV2Query{
 		TxNum:     txNum,
 		BlockNum:  blockNum,
 		BlockHash: blockHash,
 		TxnHash:   txnHash,
 		// Receipts served from this cache carry no Bloom; the consumers that return one derive it lazily.
 		DontCalcBloom: true,
-	})
-	return receipt, ok && receipt != nil, err
+	}, txIndex)
 }
 
 func (g *Generator) PrepareEnv(ctx context.Context, header *types.Header, cfg *chain.Config, tx kv.TemporalTx, txIndex int) (*ReceiptEnv, error) {
 	txNumsReader := g.blockReader.TxnumReader()
-	ibs, _, _, _, _, err := transactions.ComputeBlockContext(ctx, g.engine, header, cfg, g.blockReader, g.stateCache, txNumsReader, tx, txIndex)
+	ts, _, _, _, _, err := transactions.ComputeBlockContext(ctx, g.engine, header, cfg, g.blockReader, g.stateCache, txNumsReader, tx, txIndex)
 	if err != nil {
 		return nil, fmt.Errorf("ReceiptsGen: PrepareEnv: bn=%d, %w", header.Number.Uint64(), err)
 	}
 
 	gasUsed := new(protocol.GasUsed)
 	gp := new(protocol.GasPool).AddGas(header.GasLimit).AddBlobGas(cfg.GetMaxBlobGasPerBlock(header.Time))
-
-	noopWriter := state.NewNoopWriter()
 
 	getHeader := func(hash common.Hash, number uint64) (*types.Header, error) {
 		h, e := g.blockReader.Header(ctx, tx, hash, number)
@@ -215,12 +211,11 @@ func (g *Generator) PrepareEnv(ctx context.Context, header *types.Header, cfg *c
 		return h, e
 	}
 	return &ReceiptEnv{
-		ibs:        ibs,
-		gasUsed:    gasUsed,
-		gp:         gp,
-		noopWriter: noopWriter,
-		getHeader:  getHeader,
-		header:     header,
+		ts:        ts,
+		gasUsed:   gasUsed,
+		gp:        gp,
+		getHeader: getHeader,
+		header:    header,
 	}, nil
 }
 
@@ -323,7 +318,7 @@ func (g *Generator) GetReceipt(ctx context.Context, cfg *chain.Config, tx kv.Tem
 	if !rpcDisableRCache && !calculatePostState {
 		var ok bool
 		var err error
-		receiptFromDB, ok, err = readPersistedReceipt(tx, blockNum, blockHash, txnHash, txNum)
+		receiptFromDB, ok, err = readPersistedReceipt(tx, blockNum, blockHash, txnHash, txNum, index)
 		if err != nil {
 			return nil, err
 		}
@@ -337,7 +332,7 @@ func (g *Generator) GetReceipt(ctx context.Context, cfg *chain.Config, tx kv.Tem
 	var genEnv *ReceiptEnv
 	defer func() {
 		if genEnv != nil {
-			genEnv.ibs.Close()
+			genEnv.ts.Close()
 		}
 	}()
 
@@ -391,51 +386,63 @@ func (g *Generator) GetReceipt(ctx context.Context, cfg *chain.Config, tx kv.Tem
 		written = &blockWrites{TemporalPutDel: sharedDomains.AsPutDel(tx), sd: sharedDomains, tx: tx, blockStart: minTxNum}
 		stateWriter = state.NewWriter(written, nil, latestTxNum)
 
-		evm = protocol.CreateEVM(cfg, protocol.GetHashFn(genEnv.header, genEnv.getHeader), g.engine, accounts.NilAddress, genEnv.ibs, genEnv.header, vm.Config{})
+		reader := genEnv.ts.StateReader()
+		bs := genEnv.ts.BlockState()
+		evm = protocol.CreateEVM(cfg, protocol.GetHashFn(genEnv.header, genEnv.getHeader), g.engine, accounts.NilAddress, genEnv.ts, genEnv.header, vm.Config{})
 		ctx, cancel := context.WithTimeout(ctx, g.evmTimeout)
 		defer cancel()
 		defer context.AfterFunc(ctx, evm.Cancel)()
 
-		// re-run previous txs of the blocks
+		// re-run previous txs of the block, each on its own state over the shared store
 		for txnIndex := range index {
 			currTxn := postState.Txns[txnIndex]
 
-			genEnv.ibs.SetTxContext(blockNum, txnIndex)
-			_, err := protocol.ApplyTransactionWithEVM(cfg, g.engine, genEnv.gp, genEnv.ibs, stateWriter, genEnv.header, currTxn, genEnv.gasUsed, vm.Config{}, evm)
+			cur := state.AcquireExec(reader, bs, blockNum, txnIndex)
+			_, err := protocol.ApplyTransactionWithEVM(cfg, g.engine, genEnv.gp, cur, genEnv.header, currTxn, genEnv.gasUsed, vm.Config{}, evm)
 			if err != nil {
+				state.ReleasePooled(cur)
 				return nil, fmt.Errorf("ReceiptGen.GetReceipts: bn=%d, txnIdx=%d, %w", blockNum, txnIndex, err)
 			}
 			if evm.Cancelled() {
+				state.ReleasePooled(cur)
 				return nil, fmt.Errorf("execution aborted (timeout = %v)", g.evmTimeout)
 			}
 
-			if err := sharedreceipts.EndTx(genEnv.ibs, evm.ChainRules(), stateWriter); err != nil {
+			if err := sharedreceipts.EndTx(cur, evm.ChainRules(), stateWriter); err != nil {
+				state.ReleasePooled(cur)
 				return nil, fmt.Errorf("ReceiptGen.GetReceipt: bn=%d, txnIdx=%d, %w", blockNum, txnIndex, err)
 			}
+			state.ReleasePooled(cur)
 		}
-
-		genEnv.ibs.SetTxContext(blockNum, index)
 	} else {
 		genEnv, err = g.PrepareEnv(ctx, header, cfg, tx, index)
 		if err != nil {
 			return nil, err
 		}
-		genEnv.ibs.SetNoConflictDetection()
-		stateWriter = genEnv.noopWriter
+		genEnv.ts.SetNoConflictDetection()
 	}
 
-	evm = protocol.CreateEVM(cfg, protocol.GetHashFn(genEnv.header, genEnv.getHeader), g.engine, accounts.NilAddress, genEnv.ibs, genEnv.header, vm.Config{})
+	// In the commitment branch the earlier transactions ran on their own states, so
+	// the target tx reads their writes through the shared version map at its own index;
+	// otherwise it runs on the env's state as prepared.
+	targetState := genEnv.ts
+	if calculatePostState && postState.CommitmentHistory {
+		targetState = state.AcquireExec(genEnv.ts.StateReader(), genEnv.ts.BlockState(), blockNum, index)
+		defer state.ReleasePooled(targetState)
+	}
+
+	evm = protocol.CreateEVM(cfg, protocol.GetHashFn(genEnv.header, genEnv.getHeader), g.engine, accounts.NilAddress, targetState, genEnv.header, vm.Config{})
 	ctx, cancel := context.WithTimeout(ctx, g.evmTimeout)
 	defer cancel()
 	defer context.AfterFunc(ctx, evm.Cancel)()
 
-	receipt, err = protocol.ApplyTransactionWithEVM(cfg, g.engine, genEnv.gp, genEnv.ibs, stateWriter, genEnv.header, txn, genEnv.gasUsed, vm.Config{}, evm)
+	receipt, err = protocol.ApplyTransactionWithEVM(cfg, g.engine, genEnv.gp, targetState, genEnv.header, txn, genEnv.gasUsed, vm.Config{}, evm)
 	if err != nil {
 		return nil, fmt.Errorf("ReceiptGen.GetReceipt: bn=%d, txnIdx=%d, %w", blockNum, index, err)
 	}
 
 	if calculatePostState {
-		if err := sharedreceipts.EndTx(genEnv.ibs, evm.ChainRules(), stateWriter); err != nil {
+		if err := sharedreceipts.EndTx(targetState, evm.ChainRules(), stateWriter); err != nil {
 			return nil, fmt.Errorf("ReceiptGen.GetReceipt: bn=%d, txnIdx=%d, %w", blockNum, index, err)
 		}
 
@@ -572,7 +579,7 @@ func (g *Generator) GetReceiptsPrefetched(ctx context.Context, cfg *chain.Config
 	if err != nil {
 		return nil, err
 	}
-	defer genEnv.ibs.Close()
+	defer genEnv.ts.Close()
 
 	ctx, cancel := context.WithTimeout(ctx, g.evmTimeout)
 	defer cancel()
@@ -580,7 +587,7 @@ func (g *Generator) GetReceiptsPrefetched(ctx context.Context, cfg *chain.Config
 	if !calculatePostState {
 		// Fast path (post-Byzantium): use the shared derivation package.
 		// DeriveBlockReceipts sets BlockHash and FirstLogIndexWithinBlock.
-		receipts, err = sharedreceipts.DeriveBlockReceipts(ctx, cfg, g.engine, block.HeaderNoCopy(), block.Transactions(), genEnv.ibs, genEnv.gp, genEnv.getHeader)
+		receipts, err = sharedreceipts.DeriveBlockReceipts(ctx, cfg, g.engine, block.HeaderNoCopy(), block.Transactions(), genEnv.ts, genEnv.gp, genEnv.getHeader)
 		if err != nil {
 			return nil, err
 		}
@@ -623,10 +630,10 @@ func (g *Generator) GetReceiptsPrefetched(ctx context.Context, cfg *chain.Config
 			}
 			written = &blockWrites{TemporalPutDel: sharedDomains.AsPutDel(tx), sd: sharedDomains, tx: tx, blockStart: minTxNum}
 			stateWriter = state.NewWriter(written, nil, latestTxNum)
-		} else {
-			stateWriter = genEnv.noopWriter
 		}
 
+		reader := genEnv.ts.StateReader()
+		bs := genEnv.ts.BlockState()
 		for i, txn := range block.Transactions() {
 			select {
 			case <-ctx.Done():
@@ -634,23 +641,27 @@ func (g *Generator) GetReceiptsPrefetched(ctx context.Context, cfg *chain.Config
 			default:
 			}
 
-			evm := protocol.CreateEVM(cfg, hashFn, g.engine, accounts.NilAddress, genEnv.ibs, genEnv.header, vmCfg)
-			genEnv.ibs.SetTxContext(blockNum, i)
+			cur := state.AcquireExec(reader, bs, blockNum, i)
+			evm := protocol.CreateEVM(cfg, hashFn, g.engine, accounts.NilAddress, cur, genEnv.header, vmCfg)
 			receipt, err := applyCancellable(ctx, evm, func() (*types.Receipt, error) {
-				return protocol.ApplyTransactionWithEVM(cfg, g.engine, genEnv.gp, genEnv.ibs, stateWriter, genEnv.header, txn, genEnv.gasUsed, vmCfg, evm)
+				return protocol.ApplyTransactionWithEVM(cfg, g.engine, genEnv.gp, cur, genEnv.header, txn, genEnv.gasUsed, vmCfg, evm)
 			})
 			if err != nil {
+				state.ReleasePooled(cur)
 				return nil, fmt.Errorf("ReceiptGen.GetReceipts: bn=%d, txnIdx=%d, %w", block.NumberU64(), i, err)
 			}
 			if evm.Cancelled() {
+				state.ReleasePooled(cur)
 				return nil, fmt.Errorf("execution aborted (timeout = %v)", g.evmTimeout)
 			}
 
 			txNum := minTxNum + 1 + uint64(i)
 
-			if err := sharedreceipts.EndTx(genEnv.ibs, evm.ChainRules(), stateWriter); err != nil {
+			if err := sharedreceipts.EndTx(cur, evm.ChainRules(), stateWriter); err != nil {
+				state.ReleasePooled(cur)
 				return nil, fmt.Errorf("ReceiptGen.GetReceipts: bn=%d, txnIdx=%d, %w", blockNum, i, err)
 			}
+			state.ReleasePooled(cur)
 
 			var stateRoot []byte
 			if opts.CommitmentHistoryEnabled {
@@ -711,9 +722,6 @@ func (g *Generator) assertEqualReceipts(fromExecution, fromDB *types.Receipt, tx
 	generated := fromExecution.Copy()
 	// Blob gas is derived from the transaction and is not stored in the receipt cache.
 	fromDB.BlobGasUsed = txn.GetBlobGas()
-	if generated.TransactionIndex != fromDB.TransactionIndex {
-		panic(fmt.Sprintf("assert: txn index mismatch: %d, %d", generated.TransactionIndex, fromDB.TransactionIndex))
-	}
 	if generated.FirstLogIndexWithinBlock != fromDB.FirstLogIndexWithinBlock {
 		panic(fmt.Sprintf("assert: first log index mismatch: %d, %d", generated.FirstLogIndexWithinBlock, fromDB.FirstLogIndexWithinBlock))
 	}
@@ -738,48 +746,39 @@ func (g *Generator) assertEqualReceipts(fromExecution, fromDB *types.Receipt, tx
 	}
 }
 
-// GetReceiptGasUsed returns zero when execution or retained receipts cannot
-// supply the gas used by this canonical transaction.
+// GetReceiptGasUsed requires the canonical header and its transaction at index.
+// It returns the gas used by that transaction, or zero if the block is ahead
+// of execution or the gas usage is no longer retained.
 func (g *Generator) GetReceiptGasUsed(ctx context.Context, tx kv.TemporalTx, header *types.Header, txn types.Transaction, index int) (uint64, error) {
-	tx = g.filters.WithTemporalOverlay(tx)
-	executed, err := rpchelper.GetLatestExecutedBlockNumber(tx)
-	if err != nil || header.Number.Uint64() > executed {
+	receipts, err := g.receiptGasUsedForRange(ctx, tx, header, index, types.Transactions{txn})
+	if err != nil || len(receipts) == 0 || receipts[0] == nil {
 		return 0, err
 	}
-	if receipts, ok := g.receiptsCache.Get(header.Hash()); ok {
-		return receipts[index].GasUsed, nil
-	}
-	startTxNum, err := g.txNumReader.Min(ctx, tx, header.Number.Uint64())
-	if err != nil {
-		return 0, err
-	}
-	historyStart, err := receiptGasHistoryStart(tx, startTxNum)
-	if err != nil {
-		return 0, err
-	}
-	reader := receiptGasReader{historyStart: historyStart}
-	receipt, err := reader.read(g, tx, header, txn, startTxNum+1+uint64(index), index)
-	if err != nil || receipt == nil {
-		return 0, err
-	}
-	return receipt.GasUsed, nil
+	return receipts[0].GasUsed, nil
 }
 
-// GetReceiptsGasUsed returns nil for an unexecuted block. An executed block has
-// one entry per transaction, with nil entries where gas usage is no longer retained.
+// GetReceiptsGasUsed requires a canonical block. It returns nil if the block is
+// ahead of execution. Otherwise it returns one entry per transaction, with nil
+// entries where gas usage is unavailable. Only GasUsed is guaranteed in each
+// non-nil receipt.
 func (g *Generator) GetReceiptsGasUsed(ctx context.Context, tx kv.TemporalTx, block *types.Block) (types.Receipts, error) {
+	return g.receiptGasUsedForRange(ctx, tx, block.HeaderNoCopy(), 0, block.Transactions())
+}
+
+func (g *Generator) receiptGasUsedForRange(ctx context.Context, tx kv.TemporalTx, header *types.Header, firstIndex int, txns types.Transactions) (types.Receipts, error) {
 	tx = g.filters.WithTemporalOverlay(tx)
+	blockNum := header.Number.Uint64()
 	executed, err := rpchelper.GetLatestExecutedBlockNumber(tx)
-	if err != nil || block.NumberU64() > executed {
+	if err != nil || blockNum > executed {
 		return nil, err
 	}
-	if len(block.Transactions()) == 0 {
+	if len(txns) == 0 {
 		return types.Receipts{}, nil
 	}
-	if receipts, ok := g.receiptsCache.Get(block.Hash()); ok {
-		return receipts, nil
+	if receipts, ok := g.receiptsCache.Get(header.Hash()); ok {
+		return receipts[firstIndex : firstIndex+len(txns)], nil
 	}
-	startTxNum, err := g.txNumReader.Min(ctx, tx, block.NumberU64())
+	startTxNum, err := g.txNumReader.Min(ctx, tx, blockNum)
 	if err != nil {
 		return nil, err
 	}
@@ -788,12 +787,13 @@ func (g *Generator) GetReceiptsGasUsed(ctx context.Context, tx kv.TemporalTx, bl
 		return nil, err
 	}
 	reader := receiptGasReader{historyStart: historyStart}
-	receipts := make(types.Receipts, len(block.Transactions()))
-	for i, txn := range block.Transactions() {
-		txNum := startTxNum + 1 + uint64(i)
-		receipts[i], err = reader.read(g, tx, block.HeaderNoCopy(), txn, txNum, i)
+	receipts := make(types.Receipts, len(txns))
+	for i, txn := range txns {
+		index := firstIndex + i
+		txNum := startTxNum + 1 + uint64(index)
+		receipts[i], err = reader.read(g, tx, header, txn, txNum, index)
 		if err != nil {
-			return nil, fmt.Errorf("read gas used for block %d transaction %d: %w", block.NumberU64(), i, err)
+			return nil, fmt.Errorf("read gas used for block %d transaction %d: %w", blockNum, index, err)
 		}
 	}
 	return receipts, nil
@@ -892,11 +892,8 @@ func (g *Generator) readRetainedReceipt(tx kv.TemporalTx, header *types.Header, 
 	if err != nil || next != afterTx {
 		return nil, err
 	}
-	receipt, ok, err := readPersistedReceipt(tx, header.Number.Uint64(), hash, txn.Hash(), txNum)
-	if err != nil || !ok || receipt.TransactionIndex != uint(index) {
-		return nil, err
-	}
-	return receipt, nil
+	receipt, _, err := readPersistedReceipt(tx, header.Number.Uint64(), hash, txn.Hash(), txNum, index)
+	return receipt, err
 }
 
 type loaderMutex[K comparable] struct {

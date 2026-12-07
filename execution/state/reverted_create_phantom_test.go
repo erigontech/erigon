@@ -13,8 +13,7 @@ import (
 
 // A tx that CREATEs a contract (nonce=1 + code) and then reverts must leave no
 // versioned write behind — FinalizedWrites (the parallel write-set the commitment
-// consumes) must not emit a phantom account. Serial MakeWriteSet drops it via the
-// dirties reconciliation; the noMaterialize path relies on journal reverts.
+// consumes) must not emit a phantom account; the journal revert drops it.
 func finalizedWritesRules() *chain.Rules {
 	return &chain.Rules{ChainID: uint256.NewInt(1)}
 }
@@ -23,17 +22,17 @@ func TestRevertedFreshCreate_NoPhantom(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xda, 0x11})
 	code := []byte("deployed-bytecode")
-	ibs := NewWithVersionMap(&emptyReader{}, NewVersionMap(nil))
-	ibs.SetTxContext(0, 0)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(&emptyReader{}, NewVersionMap(nil))
+	ts.WithTxContext(0, 0)
+	ts.SetVersion(0)
 
-	snap := ibs.PushSnapshot()
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	require.NoError(t, ibs.SetNonce(addr, 1, 0))
-	require.NoError(t, ibs.SetCode(addr, code, 0))
-	ibs.RevertToSnapshot(snap, nil)
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.CreateAccount(addr, true))
+	require.NoError(t, ts.SetNonce(addr, 1, 0))
+	require.NoError(t, ts.SetCode(addr, code, 0))
+	ts.RevertToSnapshot(snap, nil)
 
-	writes := finalizedWrites(t, ibs, finalizedWritesRules())
+	writes := finalizedWrites(t, ts, finalizedWritesRules())
 	_, hasNonce := writes.GetNonce(addr)
 	_, hasCode := writes.GetCode(addr)
 	_, hasCodeHash := writes.GetCodeHash(addr)
@@ -52,20 +51,20 @@ func TestRevertedRecreate_NoPhantom(t *testing.T) {
 	pre := accounts.NewAccount()
 	pre.Balance = *uint256.NewInt(0)
 	reader := &fieldReader{addr: addr, account: &pre}
-	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(0, 0)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	ts.WithTxContext(0, 0)
+	ts.SetVersion(0)
 
-	snap := ibs.PushSnapshot()
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	require.NoError(t, ibs.SetNonce(addr, 1, 0))
-	require.NoError(t, ibs.SetCode(addr, code, 0))
-	ch, err := ibs.GetCodeHash(addr)
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.CreateAccount(addr, true))
+	require.NoError(t, ts.SetNonce(addr, 1, 0))
+	require.NoError(t, ts.SetCode(addr, code, 0))
+	ch, err := ts.GetCodeHash(addr)
 	require.NoError(t, err)
 	require.Equal(t, accounts.InternCodeHash(crypto.Keccak256Hash(code)), ch)
-	ibs.RevertToSnapshot(snap, nil)
+	ts.RevertToSnapshot(snap, nil)
 
-	writes := finalizedWrites(t, ibs, finalizedWritesRules())
+	writes := finalizedWrites(t, ts, finalizedWritesRules())
 	_, hasNonce := writes.GetNonce(addr)
 	_, hasCode := writes.GetCode(addr)
 	nonceVal := uint64(0)

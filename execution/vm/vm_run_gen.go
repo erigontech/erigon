@@ -12,7 +12,7 @@ import (
 )
 
 // run is runTraced without the tracing code and with the fast path.
-func (evm *EVM) run(contract Contract, gas mdgas.MdGas, input []byte, readOnly, debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+func (evm *EVM) run(contract *Contract, gas mdgas.MdGas, input []byte, readOnly, debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
 	// Reset the previous call's return data. It's unimportant to preserve the old buffer
 	// as every returning call will return new data anyway.
 	evm.returnData = nil
@@ -417,37 +417,26 @@ run:
 					pc++
 					continue run
 				}
-			case SWAP1:
-				if sLen >= 2 && gasLeft >= GasFastestStep {
+			case SWAP1, SWAP2, SWAP3, SWAP4, SWAP5, SWAP6, SWAP7, SWAP8, SWAP9, SWAP10, SWAP11, SWAP12, SWAP13, SWAP14, SWAP15, SWAP16:
+				if sLen >= int(op-SWAP1)+2 && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
-					callContext.Stack.swap(1)
-					pc++
-					continue run
-				}
-			case SWAP2:
-				if sLen >= 3 && gasLeft >= GasFastestStep {
-					gasLeft -= GasFastestStep
-					callContext.Stack.swap(2)
-					pc++
-					continue run
-				}
-			case SWAP3:
-				if sLen >= 4 && gasLeft >= GasFastestStep {
-					gasLeft -= GasFastestStep
-					callContext.Stack.swap(3)
-					pc++
-					continue run
-				}
-			case SWAP4:
-				if sLen >= 5 && gasLeft >= GasFastestStep {
-					gasLeft -= GasFastestStep
-					callContext.Stack.swap(4)
+					callContext.Stack.swap(int(op-SWAP1) + 1)
 					pc++
 					continue run
 				}
 			}
 			if isColdOp[op] {
 				switch op {
+				case SIGNEXTEND:
+					if sLen >= 2 && gasLeft >= GasFastStep {
+						gasLeft -= GasFastStep
+						back, num := callContext.Stack.pop1Peek1()
+						callContext.gas, callContext.savedPC = gasLeft, pc
+						num.ExtendSign(num, back)
+						gasLeft, pc = callContext.gas, callContext.savedPC
+						pc++
+						continue run
+					}
 				case SLT:
 					if sLen >= 2 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
@@ -726,6 +715,14 @@ run:
 						pc++
 						continue run
 					}
+				case MSTORE8:
+					if sLen >= 2 && stack.peek().LtUint64(uint64(len(callContext.Memory.store))) && gasLeft >= GasFastestStep {
+						gasLeft -= GasFastestStep
+						off, val := callContext.Stack.pop2Uint64()
+						callContext.Memory.store[off] = byte(val)
+						pc++
+						continue run
+					}
 				case GAS:
 					if sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
@@ -901,13 +898,6 @@ run:
 						pc++
 						continue run
 					}
-				case SWAP5, SWAP6, SWAP7, SWAP8, SWAP9, SWAP10, SWAP11, SWAP12, SWAP13, SWAP14, SWAP15, SWAP16:
-					if sLen >= int(op-SWAP1)+2 && gasLeft >= GasFastestStep {
-						gasLeft -= GasFastestStep
-						callContext.Stack.swap(int(op-SWAP1) + 1)
-						pc++
-						continue run
-					}
 				}
 			}
 			callContext.gas = gasLeft
@@ -992,6 +982,7 @@ run:
 
 // isColdOp marks the ops of run's second fast-path switch.
 var isColdOp = [256]bool{
+	SIGNEXTEND:     true,
 	SLT:            true,
 	SGT:            true,
 	OR:             true,
@@ -1019,6 +1010,7 @@ var isColdOp = [256]bool{
 	BLOBBASEFEE:    true,
 	PC:             true,
 	MSIZE:          true,
+	MSTORE8:        true,
 	GAS:            true,
 	CALLDATACOPY:   true,
 	CODECOPY:       true,
@@ -1036,16 +1028,4 @@ var isColdOp = [256]bool{
 	DUP14:          true,
 	DUP15:          true,
 	DUP16:          true,
-	SWAP5:          true,
-	SWAP6:          true,
-	SWAP7:          true,
-	SWAP8:          true,
-	SWAP9:          true,
-	SWAP10:         true,
-	SWAP11:         true,
-	SWAP12:         true,
-	SWAP13:         true,
-	SWAP14:         true,
-	SWAP15:         true,
-	SWAP16:         true,
 }

@@ -327,9 +327,10 @@ func (g *GossipManager) newPubsubValidator(service serviceintf.Service[any], con
 			return pubsub.ValidationReject
 		}
 
-		// accept
+		// accept: pubsub validates only the first copy of a message, so pid delivered it first
 		monitor.ObserveGossipTopicSeen(name, len(msgData))
 		g.stats.addAccept(name)
+		g.p2p.MarkPeerUseful(pid)
 		return pubsub.ValidationAccept
 	}
 }
@@ -531,6 +532,16 @@ func (g *GossipManager) PublishToForkDigest(ctx context.Context, forkDigest comm
 // 200. expiry, if non-zero, is the latest time this message is still worth
 // publishing - checked here and again just before the actual publish.
 func (g *GossipManager) PublishBackground(name string, data []byte, expiry time.Time, logCtx ...any) error {
+	return g.publishBackground(g.ethClock.CurrentForkDigest, name, data, expiry, logCtx)
+}
+
+// PublishBackgroundToForkDigest is PublishBackground for the topic of an
+// explicit fork digest instead of the current one.
+func (g *GossipManager) PublishBackgroundToForkDigest(forkDigest common.Bytes4, name string, data []byte, expiry time.Time, logCtx ...any) error {
+	return g.publishBackground(func() (common.Bytes4, error) { return forkDigest, nil }, name, data, expiry, logCtx)
+}
+
+func (g *GossipManager) publishBackground(resolveForkDigest func() (common.Bytes4, error), name string, data []byte, expiry time.Time, logCtx []any) error {
 	if g.lifetimeCtx.Err() != nil {
 		publishQueueDroppedCounter.WithLabelValues(name, "shutdown").Inc()
 		fields := append([]any{"topic", name}, logCtx...)
@@ -543,7 +554,7 @@ func (g *GossipManager) PublishBackground(name string, data []byte, expiry time.
 		log.Debug("[GossipManager] message already expired, dropping", fields...)
 		return ErrPublishJobExpired
 	}
-	forkDigest, err := g.ethClock.CurrentForkDigest()
+	forkDigest, err := resolveForkDigest()
 	if err != nil {
 		publishQueueDroppedCounter.WithLabelValues(name, "fork_digest_error").Inc()
 		fields := append([]any{"topic", name, "err", err}, logCtx...)

@@ -93,15 +93,15 @@ func fastOps() []fastOp {
 	for n := 1; n <= 8; n++ {
 		ops = append(ops, op(fmt.Sprintf("DUP%d", n), "", "GasFastestStep", n, n+1))
 	}
-	for n := 1; n <= 4; n++ {
-		ops = append(ops, op(fmt.Sprintf("SWAP%d", n), fmt.Sprintf("opSwap%d", n), "GasFastestStep", n+1, n+1))
+	for n := 1; n <= 16; n++ {
+		ops = append(ops, fastOp{name: fmt.Sprintf("SWAP%d", n), execute: fmt.Sprintf("opSwap%d", n), gas: "GasFastestStep", pop: n + 1, push: n + 1, index: "int(op-SWAP1)", minStack: "int(op-SWAP1)+2"})
 	}
 	return ops
 }
 
 // coldOps are cheap constant-gas ops that run inline in a second switch after
 // the fastOps one. A separate switch keeps the hot ops' compare tree as shallow
-// as it was; the DUPs and SWAPs share a case each, or Go compiles it to a jump table.
+// as it was; DUP9-16 share one case, or Go compiles it to a jump table.
 func coldOps() []fastOp {
 	op := func(name, execute string) fastOp {
 		return fastOp{name: name, execute: execute, gas: "GasQuickStep", push: 1}
@@ -114,6 +114,7 @@ func coldOps() []fastOp {
 		return fastOp{name: name, execute: execute, gas: "GasFastestStep", pop: pop, push: 1}
 	}
 	ops := []fastOp{
+		{name: "SIGNEXTEND", execute: "opSignExtend", gas: "GasFastStep", pop: 2, push: 1},
 		alu("SLT", "opSlt", 2),
 		alu("SGT", "opSgt", 2),
 		alu("OR", "opOr", 2),
@@ -141,6 +142,7 @@ func coldOps() []fastOp {
 		forked(op("BLOBBASEFEE", "opBlobBaseFee")),
 		op("PC", "opPc"),
 		op("MSIZE", "opMsize"),
+		{name: "MSTORE8", execute: "opMstore8", gas: "GasFastestStep", pop: 2, memorySize: "memoryMStore8", dynamicGas: "gasMStore8", allocated: "stack.peek().LtUint64(uint64(len(callContext.Memory.store)))"},
 		op("GAS", "opGas"),
 		copyOp("CALLDATACOPY", "opCallDataCopy", "memoryCallDataCopy", "gasCallDataCopy"),
 		copyOp("CODECOPY", "opCodeCopy", "memoryCodeCopy", "gasCodeCopy"),
@@ -153,9 +155,6 @@ func coldOps() []fastOp {
 	}
 	for n := 9; n <= 16; n++ {
 		ops = append(ops, fastOp{name: fmt.Sprintf("DUP%d", n), gas: "GasFastestStep", pop: n, push: n + 1, index: "int(op-DUP1)", minStack: "int(op-DUP1)+1"})
-	}
-	for n := 5; n <= 16; n++ {
-		ops = append(ops, fastOp{name: fmt.Sprintf("SWAP%d", n), execute: fmt.Sprintf("opSwap%d", n), gas: "GasFastestStep", pop: n + 1, push: n + 1, index: "int(op-SWAP1)", minStack: "int(op-SWAP1)+2"})
 	}
 	return ops
 }
@@ -260,7 +259,7 @@ func inlineBody(srcs map[string][]byte, o fastOp) string {
 }
 
 // outOfLine are the funcs run's inlined bodies call that Go does not inline.
-var outOfLine = []string{"Mul", "Div", "SetBytes", "ILsh", "validJumpdest", "Copy", "addressWord", "Slt", "Sgt", "Byte", "Lsh", "Rsh", "SRsh", "SetFromData"}
+var outOfLine = []string{"Mul", "Div", "SetBytes", "ILsh", "validJumpdest", "Copy", "addressWord", "Slt", "Sgt", "Byte", "Lsh", "Rsh", "SRsh", "SetFromData", "ExtendSign"}
 
 // saveAroundCalls stores gasLeft and pc in callContext before each statement of body
 // that calls an outOfLine func, and loads them back after it. Neither is then live

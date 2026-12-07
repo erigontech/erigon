@@ -111,7 +111,10 @@ const (
 	SLOTNUM     OpCode = 0x4b
 )
 
-const APPROVE OpCode = 0xaa
+const (
+	SETCODEFROM OpCode = 0xa7
+	APPROVE     OpCode = 0xaa
+)
 
 const (
 	TXPARAM OpCode = 0xb0 + iota
@@ -240,6 +243,9 @@ const (
 	REVERT       OpCode = 0xfd
 	INVALID      OpCode = 0xfe
 	SELFDESTRUCT OpCode = 0xff
+	// SENDALL is Bogota's name for SELFDESTRUCT. The assembler accepts both
+	// names, and OpCode.String returns "SELFDESTRUCT" for trace compatibility.
+	SENDALL OpCode = SELFDESTRUCT
 )
 
 // Since the opcodes aren't all in order we can't use a regular slice.
@@ -309,6 +315,7 @@ var opCodeToString = map[OpCode]string{
 	BLOBHASH:      "BLOBHASH",
 	BLOBBASEFEE:   "BLOBBASEFEE",
 	SLOTNUM:       "SLOTNUM",
+	SETCODEFROM:   "SETCODEFROM",
 	APPROVE:       "APPROVE",
 	TXPARAM:       "TXPARAM",
 	FRAMEDATALOAD: "FRAMEDATALOAD",
@@ -481,6 +488,7 @@ var stringToOp = map[string]OpCode{
 	"BLOBHASH":       BLOBHASH,
 	"BLOBBASEFEE":    BLOBBASEFEE,
 	"SLOTNUM":        SLOTNUM,
+	"SETCODEFROM":    SETCODEFROM,
 	"APPROVE":        APPROVE,
 	"TXPARAM":        TXPARAM,
 	"FRAMEDATALOAD":  FRAMEDATALOAD,
@@ -603,6 +611,7 @@ var stringToOp = map[string]OpCode{
 	"REVERT":         REVERT,
 	"INVALID":        INVALID,
 	"SELFDESTRUCT":   SELFDESTRUCT,
+	"SENDALL":        SENDALL,
 }
 
 // StringToOp finds the opcode whose name is stored in `str`.

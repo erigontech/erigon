@@ -13,6 +13,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
+	"github.com/erigontech/erigon/rpc"
 )
 
 // helpers
@@ -77,6 +78,8 @@ func TestOverride_RejectsBeaconRoot(t *testing.T) {
 	err := o.Override(&evmtypes.BlockContext{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "beaconRoot")
+	var rpcErr *rpc.InvalidParamsError
+	require.ErrorAs(t, err, &rpcErr)
 }
 
 func TestOverride_RejectsWithdrawals(t *testing.T) {
@@ -85,6 +88,31 @@ func TestOverride_RejectsWithdrawals(t *testing.T) {
 	err := o.Override(&evmtypes.BlockContext{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "withdrawals")
+	var rpcErr *rpc.InvalidParamsError
+	require.ErrorAs(t, err, &rpcErr)
+}
+
+func TestOverride_RejectsNumberAbove64Bits(t *testing.T) {
+	number := new(uint256.Int).Lsh(uint256.NewInt(1), 64)
+	number.AddUint64(number, 5)
+	o := BlockOverrides{Number: (*hexutil.U256)(number)}
+	ctx := evmtypes.BlockContext{BlockNumber: 99}
+	err := o.Override(&ctx)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "number")
+	var rpcErr *rpc.InvalidParamsError
+	require.ErrorAs(t, err, &rpcErr)
+	assert.Equal(t, uint64(99), ctx.BlockNumber)
+}
+
+func TestOverride_RejectsBlockHash(t *testing.T) {
+	hashes := map[uint64]common.Hash{1: {0x01}}
+	o := BlockOverrides{BlockHash: &hashes}
+	err := o.Override(&evmtypes.BlockContext{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "blockHash")
+	var rpcErr *rpc.InvalidParamsError
+	require.ErrorAs(t, err, &rpcErr)
 }
 
 func TestOverride_PartialOverrideDoesNotTouchOtherFields(t *testing.T) {

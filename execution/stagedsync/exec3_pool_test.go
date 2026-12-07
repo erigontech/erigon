@@ -16,6 +16,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/execution/blockreplay"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
@@ -164,27 +165,59 @@ func TestPoolDependencyChainRunsBoundedByNamedReruns(t *testing.T) {
 	}
 }
 
+func sumExecMetric(cv *metrics.CounterVec, labels ...string) float64 {
+	var total float64
+	for _, mode := range []string{"newpayload", "applyingblocks", "other"} {
+		total += cv.WithLabelValues(append([]string{mode}, labels...)...).GetValue()
+	}
+	return total
+}
+
+func TestPoolRepeatMetricsCountInPoolReruns(t *testing.T) {
+	var runs, reruns atomic.Int64
+	poolOnRun = func(run int) {
+		runs.Add(1)
+		if run > 1 {
+			reruns.Add(1)
+		}
+	}
+	t.Cleanup(func() { poolOnRun = nil })
+	execsBefore, repeatsBefore := sumExecMetric(mxExecsTotal), sumExecMetric(mxRepeatsTotal)
+	abortsBefore := sumExecMetric(mxDiscardsTotal, "abort")
+
+	require.NoError(t, runPoolReplay(t, context.Background(), counterChainFixture(t, poolTestTxs), "16", nil))
+
+	require.Equal(t, float64(runs.Load()), sumExecMetric(mxExecsTotal)-execsBefore, "exec_execs_total must count every run")
+	require.Equal(t, float64(reruns.Load()), sumExecMetric(mxRepeatsTotal)-repeatsBefore, "exec_repeats_total must count every in-pool re-run")
+
+	aborts := sumExecMetric(mxDiscardsTotal, "abort") - abortsBefore
+	t.Logf("runs=%d reruns=%d aborts=%v", runs.Load(), reruns.Load(), aborts)
+	require.Positive(t, reruns.Load(), "the counter chain must re-run")
+	require.Positive(t, aborts, "the counter chain must abort on an unfinished write")
+}
+
 func TestPoolReexecSignalRequeuesParkedTask(t *testing.T) {
 	pe := &parallelExecutor{}
 	pe.workersCtx = t.Context()
 	pe.pool = newTaskPool(pe, nil)
 	be := newBlockExec(1, common.Hash{}, new(protocol.GasPool).AddGas(1), nil, discardConsumers(1), false, nil)
 	be.pool = pe.pool
-	pt := &poolTask{be: be, tv: &taskVersion{execTask: &execTask{index: 0}}, next: psReexec, parked: true}
+	pt := &poolTask{be: be, tv: &exec.TxTask{BlockContext: &exec.BlockContext{}, Index: 0}, next: psReexec, parked: true}
 	be.poolTasks = []*poolTask{pt}
 
-	be.signalSelfLoopReexec(0)
+	be.signalSelfLoopReexec(0, -1)
 	require.False(t, pt.parked, "the re-exec signal left the task parked")
 	require.Equal(t, 1, pe.pool.queue.Len(), "the re-exec signal did not queue the task on the pool")
 	require.Same(t, pt, pe.pool.pop())
+	require.Equal(t, int64(1), pe.reruns[rerunInvalid].Load(), "a requeued parked task counts one apply-loop rejection")
 
-	be.signalSelfLoopReexec(0)
+	be.signalSelfLoopReexec(0, -1)
 	require.True(t, pt.pending, "a signal for a running task must latch")
 	require.Equal(t, 0, pe.pool.queue.Len(), "a signal for a running task queued it a second time")
 
 	pt.fin = true
 	pt.pending = false
-	be.signalSelfLoopReexec(0)
+	be.signalSelfLoopReexec(0, -1)
 	require.False(t, pt.pending, "a finalized task must ignore the signal")
 	require.Equal(t, 0, pe.pool.queue.Len())
 }
@@ -223,18 +256,20 @@ func newPoolUnit(t *testing.T, tasks int) (*parallelExecutor, *blockExecutor) {
 	pe.pool = newTaskPool(pe, nil)
 	be := newBlockExec(1, common.Hash{}, new(protocol.GasPool).AddGas(1), nil, discardConsumers(1), false, nil)
 	be.pool = pe.pool
-	be.wakeAt = map[int][]*poolTask{}
 	be.committedFrontier.Store(-1)
 	be.poolTasks = make([]*poolTask, tasks)
 	be.runInc = make([]atomic.Int64, tasks)
 	for i := range tasks {
-		be.tasks = append(be.tasks, &execTask{Task: &exec.TxTask{TxIndex: i}, index: i})
+		be.tasks = append(be.tasks, &exec.TxTask{BlockContext: &exec.BlockContext{}, TxIndex: i, Index: i})
 	}
 	return pe, be
 }
 
 func newPoolUnitTask(be *blockExecutor, i int) *poolTask {
-	pt := &poolTask{be: be, tv: &taskVersion{execTask: be.tasks[i], version: state.Version{BlockNum: 1, TxIndex: i}}}
+	tv := *be.tasks[i]
+	tv.BlockContext = &exec.BlockContext{Header: &types.Header{Number: *uint256.NewInt(1)}}
+	tv.TxIndex = i
+	pt := &poolTask{be: be, tv: &tv}
 	be.poolTasks[i] = pt
 	return pt
 }
@@ -258,7 +293,9 @@ func TestPoolStepConsumesSignalLatchedBeforePark(t *testing.T) {
 		pt := newPoolUnitTask(be, 2)
 		pt.next = psRecheck
 		pt.result = &exec.TxResult{}
-		pt.pending = pending
+		if pending {
+			be.signalSelfLoopReexec(2, 1)
+		}
 
 		pt.step(pe.pool, nil)
 
@@ -266,11 +303,18 @@ func TestPoolStepConsumesSignalLatchedBeforePark(t *testing.T) {
 		if pending {
 			require.False(t, pt.parked, "a task parked although a re-exec signal arrived before it parked")
 			require.False(t, pt.pending, "the latched signal was not consumed")
-			require.Equal(t, []*poolTask{pt}, be.wakeAt[1], "the task was not queued to re-run after its predecessor commits")
+			require.Equal(t, []*poolTask{pt}, be.wakeAt[1], "a re-exec signal re-runs the task after its predecessor commits")
+			require.Empty(t, be.wakeValidated, "a predecessor wait is not a named-writer wait")
 		} else {
 			require.True(t, pt.parked, "a task with no signal must park")
 			require.Empty(t, be.wakeAt)
+			require.Empty(t, be.wakeValidated)
 		}
+		wantInvalid := int64(0)
+		if pending {
+			wantInvalid = 1
+		}
+		require.Equal(t, wantInvalid, pe.reruns[rerunInvalid].Load(), "a re-exec signal counts one apply-loop rejection")
 	}
 }
 
@@ -280,7 +324,7 @@ func TestPoolSignalWaitsForPredecessorCommit(t *testing.T) {
 	pt.next = psReexec
 	pt.parked = true
 
-	be.signalSelfLoopReexec(2)
+	be.signalSelfLoopReexec(2, 1)
 	require.Equal(t, 0, pe.pool.queue.Len(), "a re-exec signal queued the task before its predecessor committed")
 	require.Equal(t, []*poolTask{pt}, be.wakeAt[1])
 
@@ -293,7 +337,7 @@ func TestPoolIncarnationLimitIsOperational(t *testing.T) {
 	pe, be := newPoolUnit(t, 3)
 	pt := newPoolUnitTask(be, 1)
 	limit := len(be.tasks) + 8
-	pt.tv.version.Incarnation = state.Incarnation(limit - 1)
+	pt.tv.Incarnation = state.Incarnation(limit - 1)
 
 	require.True(t, pt.bumpInc(pe.pool), "incarnation %d is within the limit %d", limit, limit)
 	require.Empty(t, pe.results)
@@ -303,15 +347,43 @@ func TestPoolIncarnationLimitIsOperational(t *testing.T) {
 }
 
 func TestPoolRerunAfterWaitsForPredecessorAfterNamedReruns(t *testing.T) {
-	for _, tc := range []struct{ reruns, target int }{{0, 0}, {poolNamedReruns - 1, 0}, {poolNamedReruns, 1}} {
+	for _, tc := range []struct {
+		reruns, target int
+		named          bool
+	}{{0, 0, true}, {poolNamedReruns - 1, 0, true}, {poolNamedReruns, 1, false}} {
 		_, be := newPoolUnit(t, 3)
 		pt := newPoolUnitTask(be, 2)
 		pt.reruns = tc.reruns
 
 		require.False(t, pt.rerunAfter(0), "the task must wait, not re-run in place")
-		require.Equal(t, []*poolTask{pt}, be.wakeAt[tc.target], "after %d named re-runs", tc.reruns)
+		waiters := be.wakeAt
+		if tc.named {
+			waiters = be.wakeValidated
+		}
+		require.Equal(t, []*poolTask{pt}, waiters[tc.target], "after %d named re-runs", tc.reruns)
 		require.Equal(t, psReexec, pt.next)
 	}
+}
+
+// A named re-run waits for its writer to validate, not for every lower task to commit: waiting on
+// the in-order commit frontier runs the readers of independent writers one after another.
+func TestPoolNamedRerunWakesWhenWriterValidates(t *testing.T) {
+	pe, be := newPoolUnit(t, 4)
+	pt := newPoolUnitTask(be, 3)
+
+	require.False(t, pt.rerunAfter(1), "the task must wait for its writer")
+	require.Equal(t, 0, pe.pool.queue.Len())
+
+	be.signalValidated(1)
+	require.Equal(t, 1, pe.pool.queue.Len(), "the writer validated but the frontier-behind reader stayed parked")
+	require.Same(t, pt, pe.pool.pop())
+
+	pt2 := newPoolUnitTask(be, 2)
+	require.False(t, pt2.rerunAfter(1), "a dependency that survives the writer's validation waits for its commit")
+
+	be.signalSelfLoopReexec(1, 0)
+	pt3 := newPoolUnitTask(be, 3)
+	require.False(t, pt3.rerunAfter(1), "a writer queued to re-execute is no longer validated")
 }
 
 type failingRoDB struct {
@@ -373,7 +445,7 @@ func TestPoolBALSeededBlockMatchesUnseeded(t *testing.T) {
 func TestPoolSettleWaitsForReadTargetUnlessBAL(t *testing.T) {
 	for _, hasBAL := range []bool{false, true} {
 		pe, be := newPoolUnit(t, 3)
-		be.versionMap.HasBAL = hasBAL
+		be.blockState.HasBAL = hasBAL
 		pt := newPoolUnitTask(be, 2)
 
 		require.False(t, pt.settle(pe.pool, &exec.TxResult{}, 0))
@@ -386,6 +458,69 @@ func TestPoolSettleWaitsForReadTargetUnlessBAL(t *testing.T) {
 			require.Equal(t, psRecheck, pt.next)
 			require.Empty(t, pe.results)
 			require.Equal(t, []*poolTask{pt}, be.wakeAt[0], "a non-BAL block must wait for the read target to commit")
+		}
+	}
+}
+
+// A run that recorded a read dependency is void whatever it returned: a cancelled frame tx returns an error, and its
+// re-run must still wait for the named writer, not for the whole lower prefix.
+func TestPoolDependencyVerdictWinsOverTheRunError(t *testing.T) {
+	pe, be := newPoolUnit(t, 4)
+	pt := newPoolUnitTask(be, 3)
+	pt.tv.Incarnation = 1
+	res := &exec.TxResult{Err: errors.New("frame execution cancelled"), Dep: 1}
+
+	require.False(t, pt.afterRun(pe.pool, res, false), "the task must wait for its writer")
+	require.Equal(t, []*poolTask{pt}, be.wakeValidated[be.taskIndexOf(1)])
+	require.Empty(t, be.wakeAt, "a dependency verdict is not a predecessor wait")
+}
+
+// A fee recipient's cells stay provisional after its writer validates, so a re-run named on that
+// writer waits for the writer's commit instead of re-reading the same provisional cell.
+func TestNamedRerunWaitsForAFeeRecipientCellToSettle(t *testing.T) {
+	_, be := newPoolUnit(t, 4)
+	pt := newPoolUnitTask(be, 3)
+	feeRecipient := accounts.ZeroAddress
+	writer := state.Version{TxIndex: 1}
+	balance := *uint256.NewInt(7)
+
+	be.blockState.WriteBalance(feeRecipient, writer, balance, false)
+	writes := &state.WriteSet{}
+	writes.SetBalance(feeRecipient, &state.VersionedWrite[uint256.Int]{
+		WriteHeader: state.WriteHeader{Address: feeRecipient, Path: state.BalancePath, Version: writer},
+		Val:         balance,
+	})
+	be.blockState.MarkWritesValidated(writes, func(addr accounts.Address) bool { return addr == feeRecipient })
+	be.signalValidated(1)
+	_, read, _ := be.blockState.ReadBalance(feeRecipient, 3)
+	require.Equal(t, state.MVReadResultDependency, read.Status())
+	require.Equal(t, 1, read.DepIdx())
+	require.False(t, pt.rerunAfter(read.DepIdx()), "validation did not settle the fee recipient cell, so the reader must wait")
+	be.signalCommitted(0)
+	require.Zero(t, be.pool.queue.Len(), "the reader waits for its writer, not for an earlier commit")
+	be.signalCommitted(1)
+	require.Same(t, pt, be.pool.pop())
+}
+
+func TestPoolLatchedSignalKeepsHighestNamedTarget(t *testing.T) {
+	for _, capped := range []bool{false, true} {
+		pe, be := newPoolUnit(t, 4)
+		pt := newPoolUnitTask(be, 3)
+		pt.next = psRecheck
+		pt.result = &exec.TxResult{}
+		if capped {
+			pt.reruns = poolNamedReruns
+		}
+		be.signalSelfLoopReexec(3, 1)
+		be.signalSelfLoopReexec(3, 0)
+
+		pt.step(pe.pool, nil)
+
+		require.False(t, pt.pending, "the latched signal was not consumed")
+		if capped {
+			require.Equal(t, []*poolTask{pt}, be.wakeAt[2], "past the named-rerun limit the re-run waits for tx-1")
+		} else {
+			require.Equal(t, []*poolTask{pt}, be.wakeAt[1], "a latched re-run waits for the highest named writer")
 		}
 	}
 }
