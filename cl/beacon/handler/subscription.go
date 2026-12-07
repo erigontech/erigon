@@ -73,8 +73,11 @@ func (a *ApiHandler) PostEthV1ValidatorSyncCommitteeSubscriptions(w http.Respons
 		}
 		syncnets[i] = sn
 	}
+	registryLength := a.validatorRegistryLength()
 	for _, subRequest := range req {
-		a.validatorParams.AddAttachedValidator(subRequest.ValidatorIndex)
+		if subRequest.ValidatorIndex < registryLength {
+			a.validatorParams.AddAttachedValidator(subRequest.ValidatorIndex)
+		}
 	}
 
 	for i, subRequest := range req {
@@ -112,7 +115,7 @@ func (a *ApiHandler) syncCommitteeSubnets(indices []string) ([]uint64, error) {
 }
 
 func (a *ApiHandler) PostEthV1ValidatorBeaconCommitteeSubscription(w http.ResponseWriter, r *http.Request) {
-	req, err := decodeJSONList[cltypes.BeaconCommitteeSubscription](r.Body)
+	req, err := decodeJSONList[cltypes.BeaconCommitteeSubscription](http.MaxBytesReader(w, r.Body, maxValidatorObjectListRequestSize))
 	if err != nil {
 		log.Error("failed to decode request", "err", err)
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
@@ -122,8 +125,11 @@ func (a *ApiHandler) PostEthV1ValidatorBeaconCommitteeSubscription(w http.Respon
 		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("empty request")).WriteTo(w)
 		return
 	}
+	registryLength := a.validatorRegistryLength()
 	for _, sub := range req {
-		a.validatorParams.AddAttachedValidator(sub.ValidatorIndex)
+		if sub.ValidatorIndex < registryLength {
+			a.validatorParams.AddAttachedValidator(sub.ValidatorIndex)
+		}
 	}
 	for _, sub := range req {
 		if err := a.committeeSub.AddAttestationSubscription(context.Background(), sub); err != nil {

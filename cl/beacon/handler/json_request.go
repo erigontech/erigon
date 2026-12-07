@@ -23,6 +23,8 @@ import (
 	"slices"
 )
 
+const maxValidatorObjectListRequestSize = 8 << 20
+
 // decodeJSONList decodes a JSON array of objects and rejects null elements.
 func decodeJSONList[T any](body io.Reader) ([]*T, error) {
 	var list []*T
