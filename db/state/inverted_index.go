@@ -383,8 +383,11 @@ func (w *InvertedIndexBufferedWriter) Add(key []byte, txNum uint64) error {
 	if _, ok := w.added[string(key)]; ok {
 		return nil
 	}
+	if err := w.add(key, key, txNum); err != nil {
+		return err
+	}
 	w.added[string(key)] = struct{}{}
-	return w.add(key, key, txNum)
+	return nil
 }
 
 func (w *InvertedIndexBufferedWriter) add(key, indexKey []byte, txNum uint64) error {

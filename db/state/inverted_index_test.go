@@ -645,6 +645,19 @@ func TestInvIndexWriterAddsKeyOncePerTxNum(t *testing.T) {
 	require.Equal(t, []string{"key1@5", "key1@6", "key2@5"}, got)
 }
 
+func TestInvIndexWriterRetriesFailedAdd(t *testing.T) {
+	t.Parallel()
+	db, ii := testDbAndInvertedIndex(t, 16)
+	ic := ii.beginForTests()
+	defer ic.Close()
+	writer := ic.NewWriter(db)
+	defer writer.close()
+
+	key := bytes.Repeat([]byte{1}, etl.MaxKeyLen+1)
+	require.Error(t, writer.Add(key, 5))
+	require.Error(t, writer.Add(key, 5), "a failed add must not count as added")
+}
+
 func TestInvIndexWriterAddAfterDetachReachesDB(t *testing.T) {
 	t.Parallel()
 	db, ii := testDbAndInvertedIndex(t, 16)
