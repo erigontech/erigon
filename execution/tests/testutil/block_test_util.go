@@ -456,6 +456,10 @@ func (bt *BlockTest) validateInView(m *execmoduletester.ExecModuleTester, i int,
 		bt.Reject(i, &hash, err.Error())
 		return fmt.Errorf("block #%v insertion into chain failed: %w", cb.Number(), err)
 	}
+	// InsertChain runs this check for the other blocks.
+	if err := cb.HashCheck(false); err != nil {
+		return reject(err)
+	}
 	status, err := m.InsertBlocks(m.Ctx, []*types.Block{cb})
 	if err != nil {
 		return reject(err)
@@ -622,8 +626,7 @@ func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester, blocks [
 	return validBlocks, nil
 }
 
-// prepareBlock decodes block i with its access list and runs the body checks
-// that precede insertion. A block the client rejects is recorded with Reject.
+// prepareBlock decodes block i with its access list and checks its hash against the fixture.
 func (bt *BlockTest) prepareBlock(i int, b btBlock) (*types.Block, error) {
 	cb, err := b.decode()
 	if err != nil {
@@ -634,11 +637,6 @@ func (bt *BlockTest) prepareBlock(i int, b btBlock) (*types.Block, error) {
 	cb = types.NewBlockFromNetwork(cb.HeaderNoCopy(), cb.Body(), accessList)
 	if accessList != nil || dropped {
 		bt.deliveredAccessLists.Store(cb.Hash(), dropped)
-	}
-	if err := cb.HashCheck(false); err != nil {
-		hash := cb.Hash()
-		bt.Reject(i, &hash, err.Error())
-		return nil, fmt.Errorf("block #%v insertion into chain failed: %w", cb.Number(), err)
 	}
 	if b.BlockHeader != nil && b.BlockHeader.Hash != cb.Hash() {
 		return nil, fmt.Errorf("block hash: want: %x have: %x", b.BlockHeader.Hash, cb.Hash())
