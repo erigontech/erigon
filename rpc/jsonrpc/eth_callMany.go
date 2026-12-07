@@ -54,6 +54,9 @@ type StateContext struct {
 func validateBundles(bundles []Bundle, chainID *uint256.Int) error {
 	empty := true
 	for b, bundle := range bundles {
+		if err := bundle.BlockOverride.CheckNumber(); err != nil {
+			return fmt.Errorf("bundle %d: %w", b, err)
+		}
 		for i := range bundle.Transactions {
 			if err := ethapi.CheckChainID(bundle.Transactions[i].ChainID, chainID); err != nil {
 				return fmt.Errorf("bundle %d, transaction %d: %w", b, i, err)

@@ -674,4 +674,10 @@ func TestCallManyRejectsBlockNumberOverrideAbove64Bits(t *testing.T) {
 
 	err = debugApi.TraceCallMany(ctx, []Bundle{{Transactions: calls}}, stateCtx, &tracersConfig.TraceConfig{BlockOverrides: &override}, jsonstream.New(io.Discard))
 	require.ErrorAs(t, err, &invalid, "debug_traceCallMany global override")
+
+	callTracer := "callTracer"
+	w := &countingWriter{}
+	err = debugApi.TraceCallMany(ctx, []Bundle{{Transactions: calls}, withOverride[0]}, stateCtx, &tracersConfig.TraceConfig{Tracer: &callTracer}, jsonstream.New(w))
+	require.ErrorAs(t, err, &invalid, "debug_traceCallMany later bundle override")
+	require.Zero(t, w.writes, "debug_traceCallMany later bundle override")
 }

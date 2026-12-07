@@ -67,7 +67,7 @@ func (overrides *BlockOverrides) Override(context *evmtypes.BlockContext) error 
 	if overrides.BlockHash != nil {
 		return &rpc.InvalidParamsError{Message: `block override "blockHash" is not supported for this RPC method`}
 	}
-	if err := overrides.checkNumber(); err != nil {
+	if err := overrides.CheckNumber(); err != nil {
 		return err
 	}
 	if overrides.Number != nil {
@@ -151,7 +151,7 @@ func (overrides *BlockOverrides) OverrideBlockContext(blockCtx *evmtypes.BlockCo
 	if overrides == nil {
 		return nil
 	}
-	if err := overrides.checkNumber(); err != nil {
+	if err := overrides.CheckNumber(); err != nil {
 		return err
 	}
 	if overrides.Number != nil {
@@ -184,7 +184,7 @@ func (overrides *BlockOverrides) OverrideBlockContext(blockCtx *evmtypes.BlockCo
 	return nil
 }
 
-func (overrides *BlockOverrides) checkNumber() error {
+func (overrides *BlockOverrides) CheckNumber() error {
 	if overrides.Number != nil && !(*uint256.Int)(overrides.Number).IsUint64() {
 		return &rpc.InvalidParamsError{Message: fmt.Sprintf(`block override "number" does not fit in 64 bits: %s`, (*uint256.Int)(overrides.Number).Dec())}
 	}
