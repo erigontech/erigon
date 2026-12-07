@@ -580,7 +580,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	}
 	// An access list over the gas limit budget is not decoded past the budget. Only its decoding without the
 	// budget tells whether it is well formed.
-	if blockAccessListErr != nil && (gasLimitErr == nil || !errors.Is(blockAccessListErr, types.ErrBlockAccessListTooLarge) || !blockAccessListIsWellFormed(*req.BlockAccessList)) {
+	if blockAccessListErr != nil && (gasLimitErr == nil || !blockAccessListIsWellFormed(*req.BlockAccessList, len(req.Transactions))) {
 		return &engine_types.PayloadStatus{
 			Status:          engine_types.InvalidStatus,
 			ValidationError: engine_types.NewStringifiedError(blockAccessListErr),
@@ -1349,11 +1349,11 @@ func (e *EngineServer) parentLatestValidHash(ctx context.Context, parentHash com
 	return nil, nil
 }
 
-// blockAccessListIsWellFormed reports whether a block access list decodes and keeps its EIP-7928 ordering,
-// whatever its size.
-func blockAccessListIsWellFormed(raw []byte) bool {
-	blockAccessList, err := types.DecodeBlockAccessListSidecar(raw)
-	return err == nil && blockAccessList.BlockAccessList().Validate() == nil
+// blockAccessListIsWellFormed reports whether a block access list passes the block checks, block access
+// indices included, whatever its size. It takes ownership of raw.
+func blockAccessListIsWellFormed(raw []byte, txCount int) bool {
+	blockAccessList, err := types.DecodeBlockAccessListSidecarForBlock(raw, math.MaxUint64, txCount)
+	return err == nil && blockAccessList.ValidateForBlock(math.MaxUint64, txCount) == nil
 }
 
 func latestValidOrNull(h common.Hash) *common.Hash {
