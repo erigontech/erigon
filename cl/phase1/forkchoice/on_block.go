@@ -539,24 +539,28 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	if status != fork_graph.Success {
 		log.Debug("[OnBlock] AddChainSegment non-success", "status", status.String(), "slot", block.Block.Slot)
 	}
-	// The optimistic store is updated only once the block is imported (PreValidated means a block with this
-	// root already passed the state transition). Until the transition checks the payload's parent hash, the
-	// payload may build on another execution block than the payload of ParentRoot, and a block that is not
-	// imported would stay in the store with nothing to remove it.
-	if status == fork_graph.Success || status == fork_graph.PreValidated {
-		switch elPayloadStatus {
-		case execution_client.PayloadStatusNotValidated:
-			// A same-root wait above releases f.mu, and the payload can get its verdict meanwhile.
-			// Skip only on a recorded VALID verdict: without one the block stays optimistic.
+	// Update the optimistic store only for an imported block.
+	if blockVersion < clparams.GloasVersion && (status == fork_graph.Success || status == fork_graph.PreValidated) {
+		verdict := elPayloadStatus
+		if verdict == execution_client.PayloadStatusNotValidated {
+			// A same-root wait above releases f.mu, so the payload can have a verdict by now.
 			payloadHash := block.Block.Body.ExecutionPayload.BlockHash
-			if f.payloadValidatedLocked(blockRoot, payloadHash) && !f.payloadInvalidatedLocked(blockRoot, payloadHash) {
-				break
+			if f.payloadInvalidatedLocked(blockRoot, payloadHash) {
+				verdict = execution_client.PayloadStatusInvalidated
+			} else if f.payloadValidatedLocked(blockRoot, payloadHash) {
+				verdict = execution_client.PayloadStatusValidated
 			}
+		}
+		switch verdict {
+		case execution_client.PayloadStatusNotValidated:
 			if err := f.optimisticStore.AddOptimisticCandidate(blockRoot, block.Block); err != nil {
 				return fmt.Errorf("failed to add block to optimistic store: %w", err)
 			}
 		case execution_client.PayloadStatusValidated:
-			f.optimisticStore.ValidateChain(blockRoot, f.blockParent)
+			f.optimisticStore.AddImportedBlock(blockRoot, block.Block.ParentRoot)
+			f.optimisticStore.ValidateChain(blockRoot)
+		case execution_client.PayloadStatusNone:
+			f.optimisticStore.AddImportedBlock(blockRoot, block.Block.ParentRoot)
 		}
 	}
 	// Both newly accepted blocks and blocks the graph validated earlier can advance highestSeen.

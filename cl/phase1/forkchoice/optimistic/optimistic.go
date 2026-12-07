@@ -21,15 +21,14 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
-// ParentLookup returns the parent root and the slot of a block that the fork graph holds.
-type ParentLookup func(blockRoot common.Hash) (parentRoot common.Hash, slot uint64, ok bool)
-
 type OptimisticStore interface {
 	AddOptimisticCandidate(blockRoot common.Hash, block *cltypes.BeaconBlock) error
-	// ValidateChain removes a VALID block and its optimistic ancestors, and keeps the blocks of other forks.
-	// parentOf lets the walk pass blocks that are not in the store: blocks that were VALID when imported, and
-	// blocks imported without newPayload.
-	ValidateChain(blockRoot common.Hash, parentOf ParentLookup)
+	// AddImportedBlock records an imported block that is not optimistic while its parent is in the store, so
+	// that ValidateChain from a VALID descendant reaches the optimistic ancestors. It does nothing otherwise.
+	AddImportedBlock(blockRoot, parentRoot common.Hash)
+	// ValidateChain removes a VALID block and its ancestors from the store, and keeps the blocks of other forks.
+	// The walk stops at the first block that is not in the store.
+	ValidateChain(blockRoot common.Hash)
 	InvalidateBlock(blockRoot common.Hash, block *cltypes.BeaconBlock) error
 	InvalidateSubtree(blockRoot common.Hash)
 	IsOptimistic(root common.Hash) bool

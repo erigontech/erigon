@@ -194,18 +194,6 @@ func optimisticAncestorsTestBlock(store *ForkChoiceStore, slot uint64, parent co
 	return block
 }
 
-func TestValidPayloadValidatesOptimisticAncestorsPastBlocksNotInStore(t *testing.T) {
-	store, graph := invalidAncestorsFixture(t)
-	// 3 (optimistic) <- 4 (in the fork graph, not in the optimistic store) <- 5 (VALID on its first newPayload)
-	addInvalidAncestorsBlock(graph, common.Hash{4}, optimisticAncestorsTestBlock(store, 4, common.Hash{3}))
-	addInvalidAncestorsBlock(graph, common.Hash{5}, optimisticAncestorsTestBlock(store, 5, common.Hash{4}))
-
-	store.optimisticStore.ValidateChain(common.Hash{5}, store.blockParent)
-
-	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{2}))
-	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{3}))
-}
-
 func TestOnNewFinalizedKeepsOptimisticRoots(t *testing.T) {
 	store, graph := invalidAncestorsFixture(t)
 	// 1 <- 2 (optimistic) <- 3 (optimistic) <- 4 (pruned from the fork graph) <- 5 (optimistic, finalized)
@@ -401,4 +389,34 @@ func TestPreGloasHeadIgnoresVotesForInvalidatedBlocks(t *testing.T) {
 	require.Equal(t, a1, head.Root)
 	require.Equal(t, uint64(64), f.weights[a])
 	require.Equal(t, uint64(32), f.weights[b])
+}
+
+// A side root that never gets a verdict must not make the resolution of a payload chain quadratic.
+func TestValidPayloadChainResolutionIsLinearWithStaleSideRoot(t *testing.T) {
+	store, graph := invalidAncestorsFixture(t)
+	// side 9 (optimistic, slot 1, no verdict) and 1 <- 2 <- 3 <- 16 <- ... <- 16+n-1, all optimistic and tracked
+	side := optimisticAncestorsTestBlock(store, 1, common.Hash{})
+	addInvalidAncestorsBlock(graph, common.Hash{9}, side)
+	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(common.Hash{9}, side.Block))
+	const n = 64
+	parent := common.Hash{3}
+	var payload *cltypes.Eth1Block
+	for i := range n {
+		root := common.Hash{byte(16 + i)}
+		block := optimisticAncestorsTestBlock(store, uint64(4+i), parent)
+		block.Block.Body.ExecutionPayload.BlockHash = common.Hash{0xf, byte(i)}
+		block.Block.Body.ExecutionPayload.ParentHash = common.Hash{0xf, byte(i - 1)}
+		addInvalidAncestorsBlock(graph, root, block)
+		require.NoError(t, store.optimisticStore.AddOptimisticCandidate(root, block.Block))
+		store.trackOptimisticPayloadLocked(root, block.Block.Body.ExecutionPayload, payloadInBeaconBlock)
+		parent, payload = root, block.Block.Body.ExecutionPayload
+	}
+
+	graph.getHeaderCalls = 0
+	store.validateOptimisticPayloadChainLocked(payload)
+
+	require.LessOrEqual(t, graph.getHeaderCalls, n)
+	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{2}))
+	require.False(t, store.optimisticStore.IsOptimistic(parent))
+	require.True(t, store.optimisticStore.IsOptimistic(common.Hash{9}))
 }

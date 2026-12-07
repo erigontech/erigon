@@ -1091,7 +1091,7 @@ func TestOnBlockUpdatesOptimisticStoreOnlyAfterImport(t *testing.T) {
 }
 
 // A caller that waits for a same-root import releases f.mu after its NOT_VALIDATED verdict.
-// If the payload is resolved VALID in that window, the caller must not put the root back
+// If the payload is resolved VALID or INVALID in that window, the caller must not put the root back
 // into the optimistic store when it resumes: nothing would remove it again. Without a
 // recorded verdict the root has to stay optimistic, even if its tracking entry is gone.
 func TestOnBlockSkipsStaleOptimisticVerdictAfterSameRootWait(t *testing.T) {
@@ -1099,12 +1099,20 @@ func TestOnBlockSkipsStaleOptimisticVerdictAfterSameRootWait(t *testing.T) {
 		name       string
 		duringWait func(store *ForkChoiceStore, payload *cltypes.Eth1Block)
 		optimistic bool
+		invalid    bool
 	}{
 		{
 			name: "payload resolved VALID",
 			duringWait: func(store *ForkChoiceStore, payload *cltypes.Eth1Block) {
 				store.validateOptimisticPayloadChainLocked(payload)
 			},
+		},
+		{
+			name: "payload resolved INVALID",
+			duringWait: func(store *ForkChoiceStore, payload *cltypes.Eth1Block) {
+				store.invalidateOptimisticPayloadsLocked([]common.Hash{payload.BlockHash})
+			},
+			invalid: true,
 		},
 		{
 			// Pruning can drop the entry without a verdict, so its absence alone must not
@@ -1156,10 +1164,59 @@ func TestOnBlockSkipsStaleOptimisticVerdictAfterSameRootWait(t *testing.T) {
 			close(settled)
 			store.mu.Unlock()
 
-			require.NoError(t, awaitOnBlock(t, done))
-			_, ok := store.forkGraph.GetHeader(blockRoot)
-			require.True(t, ok)
+			err = awaitOnBlock(t, done)
+			// For an INVALID payload this test checks only that the root is not optimistic,
+			// whether or not the block is imported.
+			if !tc.invalid {
+				require.NoError(t, err)
+				_, ok := store.forkGraph.GetHeader(blockRoot)
+				require.True(t, ok)
+			}
 			require.Equal(t, tc.optimistic, store.IsRootOptimistic(blockRoot))
 		})
 	}
+}
+
+// prunedHeaderGraph stands in for a fork graph that pruned the header of one block.
+type prunedHeaderGraph struct {
+	fork_graph.ForkGraph
+	pruned common.Hash
+}
+
+func (g prunedHeaderGraph) GetHeader(root common.Hash) (*cltypes.BeaconBlockHeader, bool) {
+	if root == g.pruned {
+		return nil, false
+	}
+	return g.ForkGraph.GetHeader(root)
+}
+
+// A VALID block validates its optimistic ancestors also behind a block that forward sync
+// imported, after the fork graph pruned that block.
+func TestValidPayloadValidatesOptimisticAncestorsBehindPrunedForwardSyncBlock(t *testing.T) {
+	engine, _, releaseEL := blockingEngine(t, 1, execution_client.PayloadStatusNotValidated, nil)
+	close(releaseEL)
+	store, b3a, _, bd4 := buildExAnteStoreBeforeBlocks(t, engine, nil)
+	store.OnTick(0)
+	store.OnTick(12 * 1000)
+	// R (NOT_VALIDATED) <- b3a (forward sync, pruned later) <- bd4 (NOT_VALIDATED, VALID later)
+	rootR := b3a.Block.ParentRoot
+	blockR := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.BellatrixVersion)
+	blockR.Block.Body.ExecutionPayload.BlockHash = common.HexToHash("0xfeed")
+	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(rootR, blockR.Block))
+	require.NoError(t, store.OnBlock(context.Background(), b3a, false, true, false))
+	store.OnTick(36 * 1000)
+	require.NoError(t, store.OnBlock(context.Background(), bd4, true, true, false))
+	bd4Root, err := bd4.Block.HashSSZ()
+	require.NoError(t, err)
+	require.True(t, store.optimisticStore.IsOptimistic(bd4Root))
+
+	b3aRoot, err := b3a.Block.HashSSZ()
+	require.NoError(t, err)
+	store.forkGraph = prunedHeaderGraph{ForkGraph: store.forkGraph, pruned: b3aRoot}
+	store.mu.Lock()
+	store.validateOptimisticPayloadChainLocked(bd4.Block.Body.ExecutionPayload)
+	store.mu.Unlock()
+
+	require.False(t, store.optimisticStore.IsOptimistic(bd4Root))
+	require.False(t, store.optimisticStore.IsOptimistic(rootR))
 }
