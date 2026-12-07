@@ -4869,15 +4869,12 @@ func TestPostExecutionPayloadBidPublishesOnTheBidSlotFork(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
 	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch = 0, 0, 0, 1
-	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, &cfg)
-	handler := &ApiHandler{beaconChainCfg: &cfg, ethClock: clock, logger: log.Root()}
-	currentDigest, err := clock.CurrentForkDigest()
-	require.NoError(t, err)
-	hezeDigest, err := clock.ComputeForkDigest(1)
-	require.NoError(t, err)
-	require.NotEqual(t, currentDigest, hezeDigest)
-
 	ctrl := gomock.NewController(t)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	hezeDigest := common.Bytes4{0x48}
+	clock.EXPECT().ComputeForkDigest(uint64(1)).Return(hezeDigest, nil)
+	handler := &ApiHandler{beaconChainCfg: &cfg, ethClock: clock, logger: log.Root()}
+
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
 	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), hezeDigest, gossip.TopicNameExecutionPayloadBid, gomock.Any()).Return(nil)
 	handler.gossipManager = gossipManager

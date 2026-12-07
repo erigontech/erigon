@@ -42,15 +42,15 @@ func signedPendingDeposit(t *testing.T, cfg *clparams.BeaconChainConfig, private
 func TestProcessPendingDepositsBlsCredentialsForNewValidatorsFromHeze(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	for _, test := range []struct {
-		name               string
-		version            clparams.StateVersion
-		prefix             byte
-		wantValidatorAdded bool
+		name           string
+		version        clparams.StateVersion
+		prefix         byte
+		wantValidators int
 	}{
-		{"heze 0x00", clparams.HezeVersion, byte(cfg.BLSWithdrawalPrefixByte), false},
-		{"heze 0x01", clparams.HezeVersion, byte(cfg.ETH1AddressWithdrawalPrefixByte), true},
-		{"heze 0x02", clparams.HezeVersion, byte(cfg.CompoundingWithdrawalPrefix), true},
-		{"gloas 0x00", clparams.GloasVersion, byte(cfg.BLSWithdrawalPrefixByte), true},
+		{"heze 0x00", clparams.HezeVersion, byte(cfg.BLSWithdrawalPrefixByte), 0},
+		{"heze 0x01", clparams.HezeVersion, byte(cfg.ETH1AddressWithdrawalPrefixByte), 1},
+		{"heze 0x02", clparams.HezeVersion, byte(cfg.CompoundingWithdrawalPrefix), 1},
+		{"gloas 0x00", clparams.GloasVersion, byte(cfg.BLSWithdrawalPrefixByte), 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			s := newRewardsTestState(t, 64)
@@ -62,11 +62,7 @@ func TestProcessPendingDepositsBlsCredentialsForNewValidatorsFromHeze(t *testing
 
 			require.NoError(t, ProcessPendingDeposits(s))
 			require.Zero(t, s.GetPendingDeposits().Len())
-			if test.wantValidatorAdded {
-				require.Equal(t, before+1, s.ValidatorLength())
-			} else {
-				require.Equal(t, before, s.ValidatorLength())
-			}
+			require.Equal(t, before+test.wantValidators, s.ValidatorLength())
 		})
 	}
 }

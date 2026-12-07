@@ -60,6 +60,6 @@ func TestProcessOperationsDepositsFieldOnlyBeforeHeze(t *testing.T) {
 	}
 
 	body := cltypes.NewBeaconBody(&cfg, clparams.HezeVersion)
-	body.Deposits = nil
+	body.Deposits.Append(&cltypes.Deposit{})
 	require.NoError(t, run(clparams.HezeVersion, body))
 }
