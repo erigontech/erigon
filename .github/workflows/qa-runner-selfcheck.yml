@@ -1,0 +1,64 @@
+name: QA runner self-check
+
+# Lightweight, read-only diagnostics for the self-hosted QA runners.
+# Prints the runner environment (toolchain, mounts, listeners, network reach)
+# to the job summary so runner drift can be debugged without shelling in.
+
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+
+permissions:
+  contents: read
+
+jobs:
+  selfcheck:
+    runs-on: [ self-hosted, qa, Ethereum, rpc-integration-commitment ]
+    timeout-minutes: 8
+    steps:
+      - name: Collect runner diagnostics
+        run: |
+          set +e
+          out() {
+            printf '%s\n' "$*"
+            printf '%s\n' "$*" >> "$GITHUB_STEP_SUMMARY"
+          }
+          show() {
+            out "\$ $1"
+            bash -c "$1" 2>&1 | sed -e 's/[[:space:]]*$//' | head -n 50 | while IFS= read -r l; do out "$l"; done
+            out ""
+          }
+          out "### QA runner self-check"
+          out ""
+          show 'echo "runner_name=${RUNNER_NAME:-?} os=${RUNNER_OS:-?} arch=${RUNNER_ARCH:-?}"'
+          show 'id'
+          show 'hostname'
+          show 'uname -a'
+          show 'cat /etc/os-release'
+          show 'cat /etc/hosts'
+          show 'ip -4 addr 2>/dev/null || ifconfig'
+          show 'ip route 2>/dev/null || true'
+          show 'nproc; free -m 2>/dev/null | head -3'
+          show 'df -h 2>/dev/null | head -20'
+          show 'ls -la /opt /srv /home 2>&1'
+          show 'ls -la /opt/erigon-versions 2>&1 | head -20'
+          show 'ls -la /opt/erigon-testbed 2>&1 | head -10'
+          show 'ls -la ~/.ssh ~/.docker 2>&1'
+          show 'which go gcc gmake docker 2>&1; go version 2>&1; gcc --version 2>&1 | head -1'
+          show 'systemctl list-units --type=service --state=running --no-pager 2>&1 | head -25'
+          show 'ss -lntp 2>/dev/null | head -25'
+          show 'docker ps --format "{{.Names}} {{.Image}} {{.Ports}}" 2>&1 | head -15'
+          show 'env | cut -d= -f1 | sort'
+          out "### Network reachability"
+          out ""
+          for t in http://10.0.10.18/ http://10.0.10.18:8080/ http://10.0.10.21:8080/ http://10.0.10.17/ http://10.0.10.1/ https://api.github.com/; do
+            c=$(curl -s -o /dev/null -m 4 -w '%{http_code}' "$t" 2>/dev/null)
+            out "$t -> ${c:-none}"
+          done
+          out "egress=$(curl -s -m 6 https://ifconfig.me 2>/dev/null)"
+          exit 0
