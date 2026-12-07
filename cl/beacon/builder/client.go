@@ -212,7 +212,7 @@ func (b *builderClient) SubmitBlindedBlocks(ctx context.Context, block *cltypes.
 	case "bellatrix", "capella":
 		eth1Block = &cltypes.Eth1Block{}
 		if err := json.Unmarshal(resp.Data, block); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, boundedDecodeError(err)
 		}
 	case "deneb":
 		denebResp := &struct {
@@ -223,7 +223,7 @@ func (b *builderClient) SubmitBlindedBlocks(ctx context.Context, block *cltypes.
 			BlobsBundle:      &engine_types.BlobsBundle{},
 		}
 		if err := json.Unmarshal(resp.Data, denebResp); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, boundedDecodeError(err)
 		}
 		eth1Block = denebResp.ExecutionPayload
 		blobsBundle = denebResp.BlobsBundle
@@ -239,7 +239,7 @@ func (b *builderClient) SubmitBlindedBlocks(ctx context.Context, block *cltypes.
 			ExecutionRequests: cltypes.NewExecutionRequestsWithVersion(b.beaconConfig, version),
 		}
 		if err := json.Unmarshal(resp.Data, denebResp); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, boundedDecodeError(err)
 		}
 		eth1Block = denebResp.ExecutionPayload
 		blobsBundle = denebResp.BlobsBundle
@@ -339,7 +339,7 @@ func (b *builderClient) RequestExecutionPayloadBid(ctx context.Context, builderU
 		Data    *cltypes.SignedExecutionPayloadBid `json:"data"`
 	}
 	if err := json.Unmarshal(response.body, &responseBody); err != nil {
-		return nil, fmt.Errorf("decode execution payload bid: %w", err)
+		return nil, fmt.Errorf("decode execution payload bid: %w", boundedDecodeError(err))
 	}
 	if responseBody.Version != clparams.GloasVersion.String() || responseBody.Data == nil || responseBody.Data.Message == nil {
 		return nil, errors.New("execution payload bid response is missing Gloas data")
@@ -669,8 +669,14 @@ func httpCall[T any](ctx context.Context, client *http.Client, method, rawURL st
 		return &body, nil
 	}
 	if err := json.Unmarshal(bodyBytes, &body); err != nil {
+		err = boundedDecodeError(err)
 		log.Warn("[mev builder] json.Unmarshal error", "err", err, "content", string(bodyBytes[:min(len(bodyBytes), maxBuilderErrorBodySize)]))
 		return nil, err
 	}
 	return &body, nil
+}
+
+func boundedDecodeError(err error) error {
+	msg := err.Error()
+	return errors.New(strings.Clone(msg[:min(len(msg), maxBuilderErrorBodySize)]))
 }
