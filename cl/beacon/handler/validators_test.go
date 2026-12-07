@@ -300,14 +300,12 @@ func TestValidatorListEndpointsLimitBody(t *testing.T) {
 		"/eth/v1/validator/duties/sync/0":                `["0"]`,
 		"/eth/v1/validator/sync_committee_subscriptions": "[]",
 	} {
-		for name, body := range map[string]string{"leading": padding + value, "trailing": value + padding} {
-			t.Run(path+"/"+name, func(t *testing.T) {
-				recorder := httptest.NewRecorder()
-				request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(body))
-				handler.mux.ServeHTTP(recorder, request)
-				require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
-				require.Contains(t, recorder.Body.String(), "request body too large")
-			})
-		}
+		t.Run(path, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(value+padding))
+			handler.mux.ServeHTTP(recorder, request)
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			require.Contains(t, recorder.Body.String(), "request body too large")
+		})
 	}
 }

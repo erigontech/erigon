@@ -873,7 +873,6 @@ func (a *ApiHandler) GetEthV1ValidatorIdentities(w http.ResponseWriter, r *http.
 // 80k public keys or 800k indices.
 const maxValidatorIdsRequestSize = 8 << 20
 
-// decodeValidatorIdsBody reads the whole request body, up to maxValidatorIdsRequestSize, and decodes it into v.
 func decodeValidatorIdsBody(w http.ResponseWriter, r *http.Request, v any) error {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxValidatorIdsRequestSize))
 	if err != nil {
