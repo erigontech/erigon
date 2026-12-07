@@ -1275,7 +1275,8 @@ func (e *EngineServer) validatedPayloadStatus(ctx context.Context, block *types.
 }
 
 func (e *EngineServer) recordBadBlock(hash, parent common.Hash, reason string, ancestor engine_block_downloader.ValidAncestor, err error) (*engine_types.PayloadStatus, error) {
-	// Cache the rejection before returning an error so body requests still hide the block.
+	// Cache the rejection even if the ancestor lookup fails. Body lookups by hash
+	// use the cache to report rejected bodies as missing.
 	latestValidHash := e.blockDownloader.ReportBadHeaderWithParent(hash, parent, ancestor, reason)
 	if err != nil {
 		return nil, err

@@ -64,8 +64,8 @@ type ValidAncestor struct {
 	hash    common.Hash
 	encoded bool
 
-	// BadAncestorHash is the cache key of a rejected block on the same branch.
-	// Forkchoice can establish this link across stored blocks that have no cache entry.
+	// BadAncestorHash links this block to a known rejected ancestor. The link
+	// can span several blocks that have no entry in the bad-block cache.
 	BadAncestorHash common.Hash
 }
 
@@ -205,6 +205,9 @@ func (e *EngineBlockDownloader) ValidAncestorForBadPayload(ctx context.Context, 
 	return ValidAncestor{}, nil
 }
 
+// ResolveValidAncestor encodes a confirmed ancestor hash for the Engine API.
+// If the header is unavailable, the result keeps the unencoded hash for a retry.
+// Callers can cache that result even when the header read returns an error.
 func (e *EngineBlockDownloader) ResolveValidAncestor(ctx context.Context, hash common.Hash) (ValidAncestor, error) {
 	latest, err := e.chainRW.LatestValidHash(ctx, hash)
 	if latest == nil {
@@ -221,8 +224,10 @@ func (e *EngineBlockDownloader) reportRejectedDownload(ctx context.Context, conf
 	return err
 }
 
-// ReportForkChoiceRejection uses the recovery checkpoint when it confirms the parent.
-// A different checkpoint leaves the parent and its cached ancestry to be checked independently.
+// ReportForkChoiceRejection uses the recovery checkpoint as the latest valid
+// ancestor only when it matches the rejected head's parent. A different checkpoint
+// leaves open which block on the proposed branch was last valid, so forkchoice
+// checks the cached ancestry or asks execution whether the parent is valid.
 func (e *EngineBlockDownloader) ReportForkChoiceRejection(ctx context.Context, result execmodule.ForkChoiceResult, head, parent common.Hash, descendants ...common.Hash) (*common.Hash, error) {
 	var ancestor ValidAncestor
 	var err error
