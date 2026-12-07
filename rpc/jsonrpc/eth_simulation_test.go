@@ -1141,28 +1141,39 @@ func TestSimulateV1BlobBaseFeeInSystemCall(t *testing.T) {
 	m, _, bankAddr := fundedBankGenesis(t, chain.AllProtocolChanges)
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 
-	beaconRoots := common.HexToAddress("0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02")
-	systemAddr := common.HexToAddress("0xfffffffffffffffffffffffffffffffffffffffe")
-	// CALLER == system ? SSTORE(0, BLOBBASEFEE) : return SLOAD(0)
-	code := append([]byte{0x33, 0x73}, systemAddr[:]...)
-	code = append(code, 0x14, 0x60, 0x00, 0x57)                                           // EQ, PUSH1 dest, JUMPI
-	code = append(code, 0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3) // return SLOAD(0)
-	code[len(systemAddr)+4] = byte(len(code))
-	code = append(code, 0x5b, 0x4a, 0x60, 0x00, 0x55, 0x00) // JUMPDEST, SSTORE(0, BLOBBASEFEE), STOP
-	codeBytes := hexutil.Bytes(code)
+	// The system address stores BLOBBASEFEE at slot 0; any other caller reads slot 0.
+	code := hexutil.Bytes{byte(vm.CALLER), byte(vm.PUSH20)}
+	systemAddress := params.SystemAddress.Value()
+	code = append(code, systemAddress[:]...)
+	code = append(code, byte(vm.EQ), byte(vm.PUSH1), 0x24, byte(vm.JUMPI), byte(vm.PUSH0))
+	code = append(code, runtimeReturningOpcode(byte(vm.SLOAD))...)
+	code = append(code, byte(vm.JUMPDEST), byte(vm.BLOBBASEFEE), byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.STOP))
+	beaconRoots := params.BeaconRootsAddress.Value()
 	gas := hexutil.Uint64(100_000)
 
-	result, err := api.SimulateV1(context.Background(), SimulationRequest{
-		BlockStateCalls: []SimulatedBlock{{
-			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(beaconRoots): {Code: &codeBytes}},
-			Calls:          []ethapi.CallArgs{{From: &bankAddr, To: &beaconRoots, Gas: &gas}},
-		}},
-	}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
-	require.NoError(t, err)
-	require.Len(t, result, 1)
-	require.Len(t, result[0].Calls, 1)
-	require.Nil(t, result[0].Calls[0].Error)
-	assert.Equal(t, fmt.Sprintf("0x%064x", 0), result[0].Calls[0].ReturnData)
+	for _, tc := range []struct {
+		name        string
+		blobBaseFee *hexutil.U256
+		want        uint64
+	}{
+		{name: "no validation", want: 0},
+		{name: "no validation with override", blobBaseFee: (*hexutil.U256)(uint256.NewInt(2)), want: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := api.SimulateV1(context.Background(), SimulationRequest{
+				BlockStateCalls: []SimulatedBlock{{
+					BlockOverrides: &ethapi.BlockOverrides{BlobBaseFee: tc.blobBaseFee},
+					StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(beaconRoots): {Code: &code}},
+					Calls:          []ethapi.CallArgs{{From: &bankAddr, To: &beaconRoots, Gas: &gas}},
+				}},
+			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			require.NoError(t, err)
+			require.Len(t, result, 1)
+			require.Len(t, result[0].Calls, 1)
+			require.Nil(t, result[0].Calls[0].Error)
+			assert.Equal(t, fmt.Sprintf("0x%064x", tc.want), result[0].Calls[0].ReturnData)
+		})
+	}
 }
 
 // Without validation a blob call pays no blob fee: the sender's balance is unchanged.
@@ -1173,10 +1184,7 @@ func TestSimulateV1BlobFeeNotChargedWithoutValidation(t *testing.T) {
 	sender := common.HexToAddress("0x000000000000000000000000000000000000aaaa")
 	to := common.HexToAddress("0x000000000000000000000000000000000000cccc")
 	probe := common.HexToAddress("0x000000000000000000000000000000000000bbbb")
-	// return BALANCE(sender)
-	probeCode := append([]byte{0x73}, sender[:]...)
-	probeCode = append(probeCode, 0x31, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3)
-	probeBytes := hexutil.Bytes(probeCode)
+	probeBytes := hexutil.Bytes(append(append([]byte{byte(vm.PUSH20)}, sender[:]...), runtimeReturningOpcode(byte(vm.BALANCE))...))
 	balance := (*hexutil.U256)(uint256.NewInt(1_000_000_000_000_000_000))
 	gas := hexutil.Uint64(100_000)
 
