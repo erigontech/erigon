@@ -2091,7 +2091,7 @@ func TestInvertedIndexPrefetchEveryTenthPair(t *testing.T) {
 		return true
 	})
 	require.ElementsMatch(t, []string{"hot", "k00", "k10", "k20"}, warmed, "warm the keys of pairs 0, 10, 20, ...")
-	require.EqualValues(t, 13, cursor.prefetchSeeks.Load(), "a hot key is warmed once per 10 of its pairs")
+	require.EqualValues(t, 4, cursor.prefetchSeeks.Load(), "a hot key is warmed once")
 	require.Len(t, iiValuePairs(t, tx, ii.ValuesTable), 125)
 }
 

@@ -456,7 +456,7 @@ func (w *InvertedIndexBufferedWriter) loadIndex(ctx context.Context, chunks *iiC
 		return nil
 	}
 	if err := w.index.Load(nil, "", func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error {
-		if len(b.pairs)%prefetchPairStride == 0 {
+		if len(b.pairs)%prefetchPairStride == 0 && (len(b.keys) == 0 || !bytes.Equal(k, b.keys[len(b.keys)-1])) {
 			b.keys = append(b.keys, k)
 		}
 		b.pairs = append(b.pairs, [2][]byte{k, v})
