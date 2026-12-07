@@ -2709,6 +2709,7 @@ func TestTraceCallManyReportsFailingItemIndex(t *testing.T) {
 		"chainId":    {call(`,"chainId":"0x1"`), rpc.ErrCodeInvalidParams},
 		"conversion": {call(`,"blobVersionedHashes":[]`), rpc.ErrCodeInvalidParams},
 		"execution":  {call(`,"gas":"0x1"`), rpc.ErrCodeIntrinsicGas},
+		"init code":  {fmt.Sprintf(`{"input":%q}`, hexutil.Encode(make([]byte, params.MaxInitCodeSize+1))), rpc.ErrCodeMaxInitCodeSizeExceeded},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bundle := json.RawMessage(fmt.Sprintf(`[[%s,["trace"]],[%s,["trace"]],[%s,["trace"]]]`, call(""), tc.failing, call("")))
