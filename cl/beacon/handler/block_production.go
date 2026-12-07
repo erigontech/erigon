@@ -363,8 +363,8 @@ func graffitiFromString(s string) common.Hash {
 
 type blockBuilderWindow struct {
 	firstGetAt time.Time
-	// earliestGetAt is the earliest collection that still gives the builder its minimum build time.
-	// Polling moves the first collection up to it once collectEarly is closed.
+	// earliestGetAt is the first collection once collectEarly is closed: after the builder's minimum build time, but
+	// never after firstGetAt, so a late start can give the builder less.
 	earliestGetAt time.Time
 	pollUntil     time.Time
 	collectEarly  <-chan struct{}
@@ -1163,6 +1163,30 @@ func (a *ApiHandler) setBuilderRouteHeader(w http.ResponseWriter, root common.Ha
 	return nil
 }
 
+// relayCanReplaceLocalPayload reports whether a relay bid may make the block after the local payload failed. Only a
+// busy execution module qualifies: a syncing EL did not validate the head, and a payload that the EL returned but that
+// failed a check is a local fault that must surface as an error. A busy error says nothing about the head, so the EL
+// must have validated the head's payload, which also rules out an optimistic or invalidated head, and the relay must
+// still have time to reveal the payload.
+func (a *ApiHandler) relayCanReplaceLocalPayload(ctx context.Context, localErr error, baseBlockRoot common.Hash, targetSlot uint64, stateVersion clparams.StateVersion) bool {
+	if ctx.Err() != nil || classifyProductionError(localErr) != productionErrorBusy {
+		return false
+	}
+	if status, _ := a.forkchoiceStore.GetRecentExecutionPayloadStatusByRoot(baseBlockRoot); status != execution_client.PayloadStatusValidated {
+		return false
+	}
+	cutoff := a.ethClock.GetSlotTime(targetSlot).Add(relayFallbackCutoff(attestationDue(a.beaconChainCfg, stateVersion)))
+	return time.Now().Before(cutoff)
+}
+
+// relayFallbackCutoff is the latest offset from the slot start at which a relay bid may replace a failed local payload.
+// It keeps half of the publication margin for the work after it: the state transition and state root of the block,
+// signing the blinded block, and the relay revealing and publishing it before the attestation deadline. The other half
+// lets a collection that stayed busy until the prepared collection point still qualify.
+func relayFallbackCutoff(due time.Duration) time.Duration {
+	return due - payloadPublicationMargin(due)/2
+}
+
 func (a *ApiHandler) produceBlock(
 	ctx context.Context,
 	boostFactor uint64,
@@ -1257,7 +1281,9 @@ func (a *ApiHandler) produceBlock(
 	// wait for both tasks to finish
 	wg.Wait()
 
-	if localErr != nil && (stateVersion.Before(clparams.GloasVersion) || beaconBody == nil) {
+	relayBid := builderHeader != nil && builderErr == nil && a.builderRelayEnabled() && stateVersion.Before(clparams.GloasVersion)
+	relayReplacesLocalPayload := relayBid && boostFactor > 0 && a.relayCanReplaceLocalPayload(ctx, localErr, baseBlockRoot, targetSlot, stateVersion)
+	if localErr != nil && (beaconBody == nil || (stateVersion.Before(clparams.GloasVersion) && !relayReplacesLocalPayload)) {
 		return nil, localErr
 	}
 	if localErr != nil {
@@ -1279,7 +1305,7 @@ func (a *ApiHandler) produceBlock(
 		ParentRoot:    baseBlockRoot,
 		Cfg:           a.beaconChainCfg,
 	}
-	if builderHeader == nil || !a.builderRelayEnabled() || builderErr != nil || stateVersion.AfterOrEqual(clparams.GloasVersion) {
+	if !relayBid {
 		// Gloas compares P2P and configured builder bids against the local value.
 		if stateVersion.AfterOrEqual(clparams.GloasVersion) {
 			selfBid := beaconBody.SignedExecutionPayloadBid.Message
@@ -1346,7 +1372,10 @@ func (a *ApiHandler) produceBlock(
 	// determine whether to use local execution node or builder
 	// if exec_node_payload_value >= builder_boost_factor * (builder_payload_value // 100), then return a full (unblinded) block containing the execution node payload.
 	// otherwise, return a blinded block containing the builder payload header.
-	useLocalExec := preferLocalExecutionValue(localExecValue, builderValue, boostFactor)
+	useLocalExec := localErr == nil && preferLocalExecutionValue(localExecValue, builderValue, boostFactor)
+	if localErr != nil {
+		log.Warn("BlockProduction: no local payload, using the relay bid", "slot", targetSlot, "err", localErr)
+	}
 	log.Info("Check mev bid", "useLocalExec", useLocalExec, "execValue", localExecValue, "builderValue", builderValue, "boostFactor", boostFactor, "targetSlot", targetSlot)
 
 	if useLocalExec {
@@ -1356,7 +1385,7 @@ func (a *ApiHandler) produceBlock(
 		block.ExecutionValue = localExecValue
 	} else {
 		// prepare blinded block
-		blindedBody, err := beaconBody.Blinded()
+		blindedBody, err := beaconBody.BlindedWithHeader(builderHeader.Data.Message.Header)
 		if err != nil {
 			return nil, err
 		}
@@ -1370,7 +1399,6 @@ func (a *ApiHandler) produceBlock(
 		}
 		// setup blinded block
 		block.BlindedBeaconBody = blindedBody.
-			SetHeader(builderHeader.Data.Message.Header).
 			SetBlobKzgCommitments(cpyCommitments).
 			SetExecutionRequests(builderHeader.Data.Message.ExecutionRequests)
 		block.ExecutionValue = builderValue
@@ -1920,7 +1948,7 @@ func (a *ApiHandler) produceBeaconBody(
 	if payloadSource.parentExecutionRequests != nil {
 		beaconBody.ParentExecutionRequests = payloadSource.parentExecutionRequests
 	}
-	finalizedHash, safeHash := a.payloadBuildFinalityHashes(baseState, head)
+	finalizedHash, safeHash := a.payloadBuildFinalityHashes(baseState, baseBlockRoot, head)
 	proposerIndex, err := baseState.GetBeaconProposerIndexForSlot(targetSlot)
 	if err != nil {
 		return nil, nil, err
@@ -2233,10 +2261,12 @@ func (a *ApiHandler) produceBeaconBody(
 		log.Debug("BlockProduction: aggregatePayloadAttestations took", "duration", time.Since(start), "selectedPAs", beaconBody.PayloadAttestations.Len())
 	}
 	if executionErr != nil {
-		if stateVersion.AfterOrEqual(clparams.GloasVersion) {
-			return beaconBody, nil, executionErr
-		}
-		return nil, nil, executionErr
+		// The consensus part of the body is still valid, so before Gloas a relay payload can complete it: drop the
+		// commitments and requests of the rejected payload.
+		empty := cltypes.NewBeaconBody(a.beaconChainCfg, stateVersion)
+		beaconBody.BlobKzgCommitments = empty.BlobKzgCommitments
+		beaconBody.ExecutionRequests = empty.ExecutionRequests
+		return beaconBody, nil, executionErr
 	}
 	if executionPayload == nil {
 		return nil, nil, errors.New("failed to produce execution payload")
@@ -2284,7 +2314,7 @@ func (a *ApiHandler) produceBeaconBody(
 	return beaconBody, executionValue, nil
 }
 
-func (a *ApiHandler) payloadBuildFinalityHashes(baseState *state.CachingBeaconState, parentHash common.Hash) (common.Hash, common.Hash) {
+func (a *ApiHandler) payloadBuildFinalityHashes(baseState *state.CachingBeaconState, headRoot, parentHash common.Hash) (common.Hash, common.Hash) {
 	finalizedHash := a.forkchoiceStore.GetFinalizedExecutionHash(baseState.FinalizedCheckpoint().Root)
 	if finalizedHash == (common.Hash{}) {
 		finalizedHash = parentHash
@@ -2293,7 +2323,7 @@ func (a *ApiHandler) payloadBuildFinalityHashes(baseState *state.CachingBeaconSt
 	if safeHash == (common.Hash{}) {
 		safeHash = parentHash
 	}
-	return finalizedHash, safeHash
+	return a.forkchoiceStore.GetExecutionFinalityHashes(headRoot, finalizedHash, safeHash)
 }
 
 func (a *ApiHandler) getBlockOperations(s *state.CachingBeaconState, targetSlot uint64) (
@@ -3486,10 +3516,11 @@ func (a *ApiHandler) storeBlockAndBlobs(
 	finalizedHash := a.forkchoiceStore.GetFinalizedExecutionHash(a.forkchoiceStore.FinalizedCheckpoint().Root)
 	safeHash := a.forkchoiceStore.GetFinalizedExecutionHash(a.forkchoiceStore.JustifiedCheckpoint().Root)
 	headVersion := a.beaconChainCfg.GetCurrentStateVersion(headSlot / a.beaconChainCfg.SlotsPerEpoch)
+	finalizedHash, safeHash = a.forkchoiceStore.GetExecutionFinalityHashes(headRoot, finalizedHash, safeHash)
 	if _, err := a.engine.ForkChoiceUpdate(ctx, finalizedHash, safeHash, a.forkchoiceStore.GetEth1Hash(headRoot), nil, headVersion); err != nil {
 		// Storing the block does not depend on the execution layer acknowledging the head in time,
 		// and the next head sends another update.
-		if !errors.Is(err, execution_client.ErrForkChoiceUpdateTimeout) && !errors.Is(err, execution_client.ErrForkChoiceUpdateBusy) {
+		if !errors.Is(err, execution_client.ErrForkChoiceUpdateTimeout) && !errors.Is(err, execution_client.ErrForkChoiceUpdateBusy) && !errors.Is(err, execution_client.ErrForkChoiceUpdateSyncing) {
 			return err
 		}
 		log.Debug("BlockProduction: forkchoice update deferred while storing block", "root", headRoot, "err", err)

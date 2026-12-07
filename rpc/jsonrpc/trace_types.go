@@ -294,7 +294,9 @@ func (t ParityTrace) String() string {
 	//ret.WriteString(fmt.Sprintf("Action.To: %s\n", t.Action.To))
 	//ret.WriteString(fmt.Sprintf("Action.Value: %s\n", t.Action.Value))
 	ret.WriteString(fmt.Sprintf("BlockHash: %v\n", t.BlockHash))
-	ret.WriteString(fmt.Sprintf("BlockNumber: %d\n", t.BlockNumber))
+	if t.BlockNumber != nil {
+		ret.WriteString(fmt.Sprintf("BlockNumber: %d\n", *t.BlockNumber))
+	}
 	//ret.WriteString(fmt.Sprintf("Result.Address: %s\n", t.Result.Address))
 	//ret.WriteString(fmt.Sprintf("Result.Code: %s\n", t.Result.Code))
 	//ret.WriteString(fmt.Sprintf("Result.GasUsed: %s\n", t.Result.GasUsed))
@@ -302,7 +304,9 @@ func (t ParityTrace) String() string {
 	ret.WriteString(fmt.Sprintf("Subtraces: %d\n", t.Subtraces))
 	ret.WriteString(fmt.Sprintf("TraceAddress: %v\n", t.TraceAddress))
 	ret.WriteString(fmt.Sprintf("TransactionHash: %v\n", t.TransactionHash))
-	ret.WriteString(fmt.Sprintf("TransactionPosition: %d\n", t.TransactionPosition))
+	if t.TransactionPosition != nil {
+		ret.WriteString(fmt.Sprintf("TransactionPosition: %d\n", *t.TransactionPosition))
+	}
 	ret.WriteString(fmt.Sprintf("Type: %s\n", t.Type))
 	return ret.String()
 }
