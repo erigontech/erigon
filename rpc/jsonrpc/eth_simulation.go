@@ -727,7 +727,7 @@ func commitSimOverrides(stateOverrides *ethapi.StateOverrides, base state.StateR
 	if err := stateOverrides.OverrideTo(writeSide, precompiles, rules, stateWriter); err != nil {
 		return nil, err
 	}
-	return ethapi.NewOverrideReader(base, stateOverrides)
+	return ethapi.NewOverrideReader(base, stateOverrides, rules)
 }
 
 func (s *simulator) simulateBlock(
