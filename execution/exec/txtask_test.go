@@ -470,7 +470,7 @@ func TestTxTaskDeferredCreditsWithTracingHooks(t *testing.T) {
 		{"hooks=true", chain.TestChainBerlinConfig, true, false, false},
 		{"noDeferredCredits", chain.TestChainBerlinConfig, false, true, false},
 		{"osaka", chain.TestChainOsakaConfig, false, false, true},
-		{"amsterdam", chain.AllProtocolChanges, false, false, false},
+		{"amsterdam", chain.AllProtocolChanges, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config := tc.config

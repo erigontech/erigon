@@ -408,7 +408,7 @@ func TestSelfdestructThenNonceKeepsRecord(t *testing.T) {
 func TestJournalRevert_DeferredCredit(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xba, 0x55})
 	ts := revertTS(committedAccountReader(addr, 1, 100, []byte{0x00}))
-	ts.EnableRelativeCredits(accounts.NilAddress, accounts.NilAddress)
+	ts.EnableRelativeCredits(accounts.NilAddress, accounts.NilAddress, accounts.NilAddress)
 	snap := ts.PushSnapshot()
 	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
 	require.Equal(t, *uint256.NewInt(7), ts.writes.RelativeBalanceCredits()[addr])
@@ -430,7 +430,7 @@ func TestDeferredCredit_RepeatedCreditsAddUp(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xba, 0x58})
 	ts := revertTS(committedAccountReader(addr, 1, 100, []byte{0x00}))
-	ts.EnableRelativeCredits(accounts.NilAddress, accounts.NilAddress)
+	ts.EnableRelativeCredits(accounts.NilAddress, accounts.NilAddress, accounts.NilAddress)
 	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
 	snap := ts.PushSnapshot()
 	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(5), tracing.BalanceChangeTransfer))
@@ -471,7 +471,7 @@ func TestDeferredCredit_AccountChangeMaterializes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ts := revertTS(committedAccountReader(addr, 1, 100, []byte{0x00}))
-			ts.EnableRelativeCredits(accounts.NilAddress, accounts.NilAddress)
+			ts.EnableRelativeCredits(accounts.NilAddress, accounts.NilAddress, accounts.NilAddress)
 			require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
 			require.Equal(t, *uint256.NewInt(7), ts.writes.RelativeBalanceCredits()[addr])
 			snap := ts.PushSnapshot()
@@ -528,7 +528,7 @@ func TestJournalRevertCoverageComplete(t *testing.T) {
 func TestJournalRelativeCreditDirtyThenRevert(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xba, 0x56})
 	ts := revertTS(committedAccountReader(addr, 1, 100, []byte{0x00}))
-	ts.EnableRelativeCredits(accounts.NilAddress, accounts.NilAddress)
+	ts.EnableRelativeCredits(accounts.NilAddress, accounts.NilAddress, accounts.NilAddress)
 	require.True(t, ts.warmReadable(addr))
 	snap := ts.PushSnapshot()
 	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))

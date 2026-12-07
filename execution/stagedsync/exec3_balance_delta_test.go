@@ -334,7 +334,8 @@ func TestParallelBalanceDeltaTopLevelCredit(t *testing.T) {
 	require.NoError(t, result.Err)
 	require.False(t, result.ExecutionResult.Failed())
 	recipient := accounts.InternAddress(counterAddr)
-	require.Equal(t, map[accounts.Address]uint256.Int{recipient: *uint256.NewInt(1)}, result.TxOut.RelativeBalanceCredits())
+	credits := result.TxOut.RelativeBalanceCredits()
+	require.Equal(t, *uint256.NewInt(1), credits[recipient], "the transfer to the recipient is a relative credit")
 	_, wroteBalance := result.TxOut.GetBalance(recipient)
 	require.False(t, wroteBalance)
 
@@ -353,7 +354,7 @@ func TestApplyDeferredCreditKeepsPreCreationAbsence(t *testing.T) {
 	vm.WriteAccountValues(addr, state.Version{TxIndex: 0}, &created, true)
 
 	writes := &state.WriteSet{}
-	ok, err := resolveRelativeCredit(writes, vm, addr, *uint256.NewInt(1), state.Version{TxIndex: 1}, newMapStateReader(), &state.ReadSet{})
+	ok, err := resolveRelativeCredit(writes, vm, addr, *uint256.NewInt(1), state.Version{TxIndex: 1}, newMapStateReader(), &state.ReadSet{}, nil, false)
 	require.NoError(t, err)
 	require.True(t, ok)
 	balance, ok := writes.GetBalance(addr)

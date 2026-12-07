@@ -149,7 +149,7 @@ func TestEmpty_WarmReadsAnswerWithoutFullRead(t *testing.T) {
 				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
 				ts := emptyCharTS(reader, NewVersionMap(nil), 3)
 				if deferCredits {
-					ts.EnableRelativeCredits(getAddress(41), getAddress(42))
+					ts.EnableRelativeCredits(getAddress(41), getAddress(42), accounts.NilAddress)
 				}
 
 				_, ok := ts.emptyFromWarmReads(addr)
@@ -183,7 +183,7 @@ func TestEmpty_FundedAccountCodeHashNormalized(t *testing.T) {
 				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
 				ts := emptyCharTS(reader, NewVersionMap(nil), 3)
 				if deferCredits {
-					ts.EnableRelativeCredits(getAddress(41), addr)
+					ts.EnableRelativeCredits(getAddress(41), addr, accounts.NilAddress)
 				}
 
 				empty, err := ts.Empty(addr)
@@ -321,7 +321,7 @@ func TestDeferredCredits_EOAReadSetUnchanged(t *testing.T) {
 					reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
 					ts := emptyCharTS(reader, NewVersionMap(nil), 3)
 					if deferCredits {
-						ts.EnableRelativeCredits(getAddress(41), getAddress(42))
+						ts.EnableRelativeCredits(getAddress(41), getAddress(42), accounts.NilAddress)
 					}
 					require.NoError(t, step(ts))
 					require.Nil(t, ts.writes.RelativeBalanceCredits())
@@ -378,7 +378,7 @@ func TestDeferredCredits_NotToAccountCreatedInTx(t *testing.T) {
 	delegate := getAddress(43).Value()
 	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
 	ts := emptyCharTS(reader, NewVersionMap(nil), 3)
-	ts.EnableRelativeCredits(getAddress(41), coinbase)
+	ts.EnableRelativeCredits(getAddress(41), coinbase, accounts.NilAddress)
 	require.NoError(t, ts.SetNonce(coinbase, 1, tracing.NonceChangeAuthorization))
 	require.NoError(t, ts.SetCode(coinbase, append([]byte{0xef, 0x01, 0x00}, delegate[:]...), tracing.CodeChangeAuthorization))
 	require.NoError(t, ts.AddBalance(coinbase, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
@@ -397,7 +397,7 @@ func TestDeferredCredits_TraceKeepsThePath(t *testing.T) {
 	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
 	ts := emptyCharTS(reader, NewVersionMap(nil), 3)
 	ts.SetTrace(true)
-	ts.EnableRelativeCredits(getAddress(41), getAddress(42))
+	ts.EnableRelativeCredits(getAddress(41), getAddress(42), accounts.NilAddress)
 	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
 	require.Equal(t, *uint256.NewInt(7), ts.writes.RelativeBalanceCredits()[addr], "a traced run must defer like an untraced one")
 }
@@ -409,7 +409,7 @@ func TestDeferredCredits_TransactionIOTracePrintsTheCredit(t *testing.T) {
 	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
 	ts := emptyCharTS(reader, NewVersionMap(nil), 3)
 	ts.SetTrace(true)
-	ts.EnableRelativeCredits(getAddress(41), getAddress(42))
+	ts.EnableRelativeCredits(getAddress(41), getAddress(42), accounts.NilAddress)
 
 	traceIO, stdout := dbg.TraceTransactionIO, os.Stdout
 	r, w, err := os.Pipe()
@@ -432,9 +432,9 @@ func TestDeferredCredits_EmptyCoinbaseStaysNonEmpty(t *testing.T) {
 	account := accounts.NewAccount()
 	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{coinbase: &account}}
 	ts := emptyCharTS(reader, NewVersionMap(nil), 3)
-	ts.EnableRelativeCredits(getAddress(41), coinbase)
+	ts.EnableRelativeCredits(getAddress(41), coinbase, accounts.NilAddress)
 	require.NoError(t, ts.AddBalance(coinbase, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
 	empty, err := ts.Empty(coinbase)
 	require.NoError(t, err)
-	require.False(t, empty, "Empty does not see a deferred credit, so an account whose emptiness depends on its balance must not defer")
+	require.False(t, empty, "a pending relative credit makes the balance strictly positive, so Empty must report the account non-empty")
 }

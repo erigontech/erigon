@@ -549,7 +549,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 				return evmtypes.ExecutionResult{}, err
 			}
 			if t.Hooks == nil && !t.NoDeferredCredits {
-				ts.EnableRelativeCredits(message.From(), result.Coinbase)
+				ts.EnableRelativeCredits(message.From(), result.Coinbase, chainConfig.GetBurntContract(t.BlockNumber()))
 			}
 
 			// Apply the transaction to the current state (included in the env).

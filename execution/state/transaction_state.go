@@ -171,6 +171,7 @@ type TransactionState struct {
 	deferCredits     bool
 	deferredSender   accounts.Address
 	deferredCoinbase accounts.Address
+	deferredBurnt    accounts.Address
 	// origins collects committed pre-block base cells (at originIndex) that a cold
 	// read resolves this tx. Reads record here (tx-local, lock-free) instead of writing the
 	// shared versionMap mid-execution; the executor publishes them batched at flush, so the
@@ -739,6 +740,14 @@ func (ts *TransactionState) Empty(addr accounts.Address) (empty bool, err error)
 		return false, nil
 	}
 
+	// A pending relative credit this tx makes the balance strictly positive (a credit only ever
+	// adds to a non-negative base), so the account is non-empty even though the delta is not yet
+	// resolved to an absolute balance cell. This reads only the local write, not the origin.
+	if vw, ok := ts.writes.GetAccountValues(addr); ok && vw.Val.account != nil &&
+		vw.Val.balanceType == BalanceCredit && !vw.Val.account.Balance.IsZero() {
+		return false, nil
+	}
+
 	return ts.emptyFromFields(addr, account)
 }
 
@@ -1177,7 +1186,15 @@ func (ts *TransactionState) AddBalance(addr accounts.Address, amount uint256.Int
 }
 
 func (ts *TransactionState) tryDeferCredit(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) (bool, error) {
-	if !ts.deferCredits || reason != tracing.BalanceChangeTransfer || addr == ts.deferredSender {
+	if !ts.deferCredits || addr == ts.deferredSender {
+		return false, nil
+	}
+	// A fee credit to the coinbase or burnt recipient is blind by construction (the fee is
+	// never read mid-tx) and resolved at the apply floor, so it is a relative credit regardless
+	// of its reason and need not satisfy the transfer-credit emptiness guards below: an absent
+	// recipient is revived by the deferral-free re-exec, and a zero fee is a touch, not a credit.
+	feeRecipient := addr == ts.deferredCoinbase || addr == ts.deferredBurnt
+	if reason != tracing.BalanceChangeTransfer && !feeRecipient {
 		return false, nil
 	}
 	if _, read := ts.reads.GetBalance(addr); read || ts.hasWrite(addr, BalancePath, accounts.NilKey) {
@@ -1187,17 +1204,19 @@ func (ts *TransactionState) tryDeferCredit(addr accounts.Address, amount uint256
 	if err != nil || base == nil {
 		return false, err
 	}
-	if !ts.creditMayDefer(addr, base) {
-		return false, nil
-	}
-	hash, _, _, err := refreshCodeHash(ts, addr, base.CodeHash)
-	if err != nil {
-		return false, err
-	}
-	if hash.IsEmpty() {
-		nonce, _, _, err := refreshNonce(ts, addr, base.Nonce)
-		if err != nil || nonce == 0 {
+	if !feeRecipient {
+		if !ts.creditMayDefer(addr, base) {
+			return false, nil
+		}
+		hash, _, _, err := refreshCodeHash(ts, addr, base.CodeHash)
+		if err != nil {
 			return false, err
+		}
+		if hash.IsEmpty() {
+			nonce, _, _, err := refreshNonce(ts, addr, base.Nonce)
+			if err != nil || nonce == 0 {
+				return false, err
+			}
 		}
 	}
 	ts.recordWriteBalanceDelta(addr, amount, true)
@@ -1211,11 +1230,13 @@ func (ts *TransactionState) creditMayDefer(addr accounts.Address, base *accounts
 // EnableRelativeCredits arms the relative-credit producer for this tx: an eligible blind credit
 // (transfer, unobserved, to a contract or the coinbase) records a relative balance delta on the
 // account record instead of reading the balance, so concurrent crediters of a hot account do not
-// serialise. The sender and coinbase are the addresses excluded from / special-cased by eligibility.
-func (ts *TransactionState) EnableRelativeCredits(sender, coinbase accounts.Address) {
+// serialise. The sender is excluded; the coinbase and burnt fee recipient are the hot addresses
+// whose fee credits are relative regardless of reason.
+func (ts *TransactionState) EnableRelativeCredits(sender, coinbase, burnt accounts.Address) {
 	ts.deferCredits = true
 	ts.deferredSender = sender
 	ts.deferredCoinbase = coinbase
+	ts.deferredBurnt = burnt
 }
 
 // TouchAccount materializes an empty account and records the zero-balance touch

@@ -78,7 +78,7 @@ func BenchmarkWarmExtCodeHashSeq(b *testing.B) {
 			s := NewWithVersionMap(reader, mvhm)
 			s.txIndex = 1
 			if deferCredits {
-				s.EnableRelativeCredits(accounts.InternAddress([20]byte{0x5e}), accounts.InternAddress([20]byte{0xcb}))
+				s.EnableRelativeCredits(accounts.InternAddress([20]byte{0x5e}), accounts.InternAddress([20]byte{0xcb}), accounts.NilAddress)
 			}
 			// warm the read-set (first EXTCODEHASH)
 			_, _ = s.Empty(addr)

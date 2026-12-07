@@ -1994,7 +1994,7 @@ func finalizedBlockWrites(ts *state.TransactionState, rules *chain.Rules, blockN
 // resolveRelativeCredit resolves one blind credit onto the settled floor at version, emitting
 // the per-target absolute writes into aw and recording the balance read. Returns false if the
 // target is absent from committed state, so the caller must re-run the tx without deferral.
-func resolveRelativeCredit(aw *state.WriteSet, vm *state.VersionMap, addr accounts.Address, amount uint256.Int, version state.Version, stateReader state.StateReader, reads *state.ReadSet) (bool, error) {
+func resolveRelativeCredit(aw *state.WriteSet, vm *state.VersionMap, addr accounts.Address, amount uint256.Int, version state.Version, stateReader state.StateReader, reads *state.ReadSet, ownBase *uint256.Int, isAmsterdam bool) (bool, error) {
 	acc, err := vm.ApplyView(version.TxIndex, stateReader).ReadAccountData(addr)
 	if err != nil {
 		return false, err
@@ -2002,11 +2002,25 @@ func resolveRelativeCredit(aw *state.WriteSet, vm *state.VersionMap, addr accoun
 	if acc == nil {
 		return false, nil
 	}
-	if reads != nil {
+	// When the tx also wrote this account's balance absolutely (e.g. a value transfer to the
+	// same account that receives the fee), that write already folds the settled floor and the
+	// tx's own credits, and its read was recorded by the worker; resolve the relative delta onto
+	// it. Otherwise the relative credit sits on the settled floor and records the dependency here.
+	base := acc.Balance
+	if ownBase != nil {
+		base = *ownBase
+	} else if reads != nil {
 		reads.SetBalance(addr, state.VersionedRead[uint256.Int]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: acc.Balance})
 	}
-	balance, _ := state.ResolveRelativeBalance(acc.Balance, amount, true)
-	emitResolvedBalance(aw, vm, addr, version, version.TxIndex, balance, acc, acc.Nonce, acc.CodeHash, false, false, !acc.CodeHash.IsEmpty(), true, false)
+	balance, _ := state.ResolveRelativeBalance(base, amount, true)
+	// Author a ValuesPath record unless the target is a live account that already has one (a
+	// committed account, a BAL seed, or a record an earlier credit wrote this block). A first
+	// credit to a bare fee recipient — e.g. a coinbase absent from committed state — must write
+	// the record so the commitment composes the account and downstream existence reads see it.
+	_, _, hasRecord := vm.ReadAccountValues(addr, version.TxIndex)
+	lifecycle, _, _, _ := vm.AccountLifecycleAt(addr, version.TxIndex)
+	skipValuesPath := hasRecord && lifecycle == state.LifecycleLive
+	emitResolvedBalance(aw, vm, addr, version, version.TxIndex, balance, acc, acc.Nonce, acc.CodeHash, false, false, !acc.CodeHash.IsEmpty(), skipValuesPath, isAmsterdam)
 	return true, nil
 }
 
@@ -2020,11 +2034,14 @@ func (result *execResult) resolveRelativeBalances(
 	// The worker applied the fee and every blind transfer inline as relative credits (deltas
 	// in TxOut); resolve them all onto the settled floor to absolute writes. A credit onto an
 	// absent committed account means the tx must re-run without deferral (nil result).
-	_ = chainRules
 	addWrites := &state.WriteSet{}
 	taskVersion := task.Version()
 	for addr, amount := range result.TxOut.RelativeBalanceCredits() {
-		ok, err := resolveRelativeCredit(addWrites, vm, addr, amount, taskVersion, stateReader, reads)
+		var ownBase *uint256.Int
+		if bw, ok := result.TxOut.GetBalance(addr); ok {
+			ownBase = &bw.Val
+		}
+		ok, err := resolveRelativeCredit(addWrites, vm, addr, amount, taskVersion, stateReader, reads, ownBase, chainRules.IsAmsterdam)
 		if err != nil {
 			return nil, err
 		}
@@ -2190,26 +2207,36 @@ func chargeSenderAtValidation(txTask *exec.TxTask, result *execResult, version s
 		WriteHeader: state.WriteHeader{Address: sender, Path: state.NoncePath, Version: version},
 		Val:         acc.Nonce + 1,
 	})
-	// A run that skipped the transfer frame left the recipient credit to validation.
-	if to := msg.To(); !to.IsNil() && to != sender && result.ExecutionResult.Err == nil && !msg.Value().IsZero() {
+	// The worker charges the sender at validation and, for a plain EOA recipient
+	// (RecipientCreditedAtValidation), skips the transfer frame too, leaving that credit to here.
+	// A contract or coinbase recipient ran its transfer in the worker and must not be re-credited.
+	// The credit is a blind local write: if the recipient's balance is already relative this block
+	// — it is also the fee recipient, so the fee recorded a relative credit — the transfer sums
+	// with it as another relative credit resolved onto the floor at apply; otherwise it is absolute.
+	if to := msg.To(); !to.IsNil() && to != sender && to != result.Coinbase && result.ExecutionResult.Err == nil && !msg.Value().IsZero() {
 		_, _, deferred := result.TxOut.RelativeBalanceRecord(to)
-		if _, credited := result.TxOut.GetBalance(to); !credited && !deferred {
+		if _, credited := result.TxOut.GetBalance(to); !credited {
 			recipient, err := reader.ReadAccountData(to)
 			if err != nil {
 				return nil, nil, err
 			}
 			if recipient == nil || !recipient.CodeHash.IsEmpty() {
-				return nil, nil, nil
+				if !deferred {
+					return nil, nil, nil
+				}
+			} else if deferred {
+				result.TxOut.AddRelativeBalanceCredit(to, *msg.Value(), version)
+			} else {
+				credit, overflow := u256.AddOverflow(recipient.Balance, *msg.Value())
+				if overflow {
+					return nil, nil, nil
+				}
+				state.SeedOrigin(vm, to, recipient)
+				ws.SetBalance(to, &state.VersionedWrite[uint256.Int]{
+					WriteHeader: state.WriteHeader{Address: to, Path: state.BalancePath, Version: version},
+					Val:         credit,
+				})
 			}
-			credit, overflow := u256.AddOverflow(recipient.Balance, *msg.Value())
-			if overflow {
-				return nil, nil, nil
-			}
-			state.SeedOrigin(vm, to, recipient)
-			ws.SetBalance(to, &state.VersionedWrite[uint256.Int]{
-				WriteHeader: state.WriteHeader{Address: to, Path: state.BalancePath, Version: version},
-				Val:         credit,
-			})
 		}
 	}
 	return ws, acc, nil

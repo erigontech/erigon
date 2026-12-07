@@ -242,15 +242,21 @@ func TestParallelBlockEndLogsCountEachSyscallOnce(t *testing.T) {
 func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 	db := newResumeTestDB(t)
 	sender := senderIsCoinbaseKey.rawAddress
+	coinbase := common.HexToAddress("0xc01b")
 	seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
 		acc := accounts.NewAccount()
 		acc.Balance = *uint256.NewInt(1_000_000_000)
-		return putter.DomainPut(kv.AccountsDomain, sender[:], accounts.SerialiseV3(&acc), 0, nil)
+		if err := putter.DomainPut(kv.AccountsDomain, sender[:], accounts.SerialiseV3(&acc), 0, nil); err != nil {
+			return err
+		}
+		// The fee tip resolves onto the coinbase's settled floor, so it must be present.
+		cb := accounts.NewAccount()
+		cb.Balance = *uint256.NewInt(1)
+		return putter.DomainPut(kv.AccountsDomain, coinbase[:], accounts.SerialiseV3(&cb), 0, nil)
 	})
 	rwTx, domains := temporaltest.NewTestTxSD(t, db)
 	pe := newParallelLogIndexTestExec(db, domains, 0)
 
-	coinbase := common.HexToAddress("0xc01b")
 	recipient := common.HexToAddress("0xa11ce")
 	tasks := newLogIndexTestTasks(pe.cfg.chainConfig)
 	signed, err := types.SignTx(&types.LegacyTx{
@@ -273,6 +279,7 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 		WriteHeader: state.WriteHeader{Address: created, Path: state.NoncePath, Version: regular.Version()},
 		Val:         1,
 	})
+	workerWrites.AddRelativeBalanceCredit(accounts.InternAddress(coinbase), *uint256.NewInt(21_000), regular.Version())
 	be.blockState.FlushWrites(workerWrites, false)
 
 	be.execTasks.setInProgress(0)
@@ -283,7 +290,6 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 		Coinbase: accounts.InternAddress(coinbase),
 		ExecutionResult: evmtypes.ExecutionResult{
 			ReceiptGasUsed: 21_000,
-			FeeTipped:      *uint256.NewInt(21_000),
 			TxnGasUsage:    mdgas.TxnGasUsage{BlockExecutionGasUsed: 21_000},
 		},
 	}, rwTx)
