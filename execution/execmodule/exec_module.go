@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 	commonerrors "github.com/erigontech/erigon/common/errors"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -189,8 +190,11 @@ func (c *CacheView) Get(k []byte) ([]byte, error) {
 	return v, err
 }
 
-func (c *CacheView) GetCode(k []byte) ([]byte, error) {
-	v, _, err := c.getter.GetLatest(kv.CodeDomain, k, kv.GetLatestOptions{})
+func (c *CacheView) GetCode(address []byte) ([]byte, error) {
+	if len(address) != length.Addr {
+		return nil, fmt.Errorf("invalid code lookup address length %d", len(address))
+	}
+	v, _, err := c.getter.GetLatest(kv.CodeDomain, address, kv.GetLatestOptions{})
 	return v, err
 }
 
@@ -256,8 +260,6 @@ type ExecModule struct {
 	readAheader   *exec.BlockReadAheader
 	mempoolWarmup *mempoolWarmup
 
-	stateTransitionObserver StateTransitionObserver
-
 	stopNode func() error
 }
 
@@ -270,7 +272,7 @@ type ExecModuleOption func(*ExecModule)
 // for integration tests.
 func WithStateTransitionObserver(observer StateTransitionObserver) ExecModuleOption {
 	return func(module *ExecModule) {
-		module.stateTransitionObserver = observer
+		module.pipelineExecutor.stateTransitionObserver = observer
 	}
 }
 

@@ -104,26 +104,26 @@ func (evm *EVM) approveFrame(address accounts.Address, scope uint64) error {
 func (evm *EVM) consumeFrameNonce() error {
 	ctx := evm.FrameContext
 	tx := ctx.Transaction
-	ibs := evm.intraBlockState
+	ts := evm.intraBlockState
 	if tx.UsesLegacyNonce() {
 		sender := accounts.InternAddress(tx.SenderAddress)
 		// Earlier frames may have changed the account nonce. Increment its current
 		// value rather than assigning the transaction's sequence plus one.
-		nonce, err := ibs.GetNonce(sender)
+		nonce, err := ts.GetNonce(sender)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 		if nonce == math.MaxUint64 {
 			return ErrNonceUintOverflow
 		}
-		empty, err := ibs.Empty(sender)
+		empty, err := ts.Empty(sender)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 		if empty && !ctx.ChargeStateGas(params.StateGasNewAccount) {
 			return ErrOutOfGas
 		}
-		if err := ibs.SetNonce(sender, nonce+1, tracing.NonceChangeEoACall); err != nil {
+		if err := ts.SetNonce(sender, nonce+1, tracing.NonceChangeEoACall); err != nil {
 			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 		return nil
@@ -135,7 +135,7 @@ func (evm *EVM) consumeFrameNonce() error {
 	var stateGas uint64
 	for i, key := range tx.NonceKeys {
 		slots[i] = accounts.InternKey(types.FrameNonceSlot(tx.SenderAddress, key))
-		sequence, err := ibs.GetState(manager, slots[i])
+		sequence, err := ts.GetState(manager, slots[i])
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
@@ -152,7 +152,7 @@ func (evm *EVM) consumeFrameNonce() error {
 		sequence.AddUint64(&sequence, 1)
 	}
 	for _, slot := range slots[:len(tx.NonceKeys)] {
-		if err := ibs.SetState(manager, slot, sequence); err != nil {
+		if err := ts.SetState(manager, slot, sequence); err != nil {
 			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 	}
