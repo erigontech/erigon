@@ -98,11 +98,6 @@ type TxnExecutor struct {
 	state                 *state.TransactionState
 	evm                   *vm.EVM
 
-	// If true, fee burning and tipping won't happen during transition. Instead, their values will be included in the
-	// ExecutionResult, which caller can use the values to update the balance of burner and coinbase account.
-	// This is useful during parallel txn execution, where the common account read/write should be minimized.
-	noFeeBurnAndTip bool
-
 	chargeSenderAtValidation bool
 }
 
@@ -161,10 +156,10 @@ func NewTxnExecutor(evm *vm.EVM, msg Message, gp *GasPool) *TxnExecutor {
 // Frame transactions ignore gasBailout and require normal payment approval
 // and value transfers.
 func ApplyMessage(evm *vm.EVM, msg Message, gp *GasPool, refunds bool, gasBailout bool, engine rules.EngineReader) (*evmtypes.ExecutionResult, error) {
-	return applyMessage(evm, msg, gp, refunds, gasBailout, false, false, engine)
+	return applyMessage(evm, msg, gp, refunds, gasBailout, false, engine)
 }
 
-func applyMessage(evm *vm.EVM, msg Message, gp *GasPool, refunds bool, gasBailout bool, noFeeBurnAndTip bool, chargeSenderAtValidation bool, engine rules.EngineReader) (
+func applyMessage(evm *vm.EVM, msg Message, gp *GasPool, refunds bool, gasBailout bool, chargeSenderAtValidation bool, engine rules.EngineReader) (
 	*evmtypes.ExecutionResult, error,
 ) {
 	st := NewTxnExecutor(evm, msg, gp)
@@ -178,18 +173,13 @@ func applyMessage(evm *vm.EVM, msg Message, gp *GasPool, refunds bool, gasBailou
 		}
 		st.isFree = engine.IsServiceTransaction(msg.From(), syscall)
 	}
-	st.noFeeBurnAndTip = noFeeBurnAndTip
 	st.chargeSenderAtValidation = chargeSenderAtValidation
 	return st.Execute(refunds, gasBailout)
 }
 
-func ApplyMessageNoFeeBurnOrTip(evm *vm.EVM, msg Message, gp *GasPool, refunds bool, gasBailout bool, engine rules.EngineReader) (*evmtypes.ExecutionResult, error) {
-	return applyMessage(evm, msg, gp, refunds, gasBailout, true, false, engine)
-}
-
-// ApplyMessageChargeSenderAtValidation is ApplyMessageNoFeeBurnOrTip without the sender charge (nonce, gas, value).
+// ApplyMessageChargeSenderAtValidation defers the sender charge (nonce, gas, value) to validation.
 func ApplyMessageChargeSenderAtValidation(evm *vm.EVM, msg Message, gp *GasPool, engine rules.EngineReader) (*evmtypes.ExecutionResult, error) {
-	return applyMessage(evm, msg, gp, true, false, true, true, engine)
+	return applyMessage(evm, msg, gp, true, false, true, engine)
 }
 
 // to returns the recipient of the message.
@@ -673,8 +663,6 @@ func (st *TxnExecutor) Execute(refunds bool, gasBailout bool) (result *evmtypes.
 		Err:            vmerr,
 		Reverted:       errors.Is(vmerr, vm.ErrExecutionReverted),
 		ReturnData:     ret,
-		FeeTipped:      tipAmount,
-		FeeBurnt:       burnAmount,
 	}
 
 	result.BurntContractAddress = burntContractAddress
@@ -849,9 +837,6 @@ func (st *TxnExecutor) payCoinbase(gasUsed uint64) (uint256.Int, error) {
 }
 
 func (st *TxnExecutor) payCoinbaseAmount(tipAmount uint256.Int) (uint256.Int, error) {
-	if st.noFeeBurnAndTip {
-		return tipAmount, nil
-	}
 	return tipAmount, st.state.AddBalance(st.evm.Context.Coinbase, tipAmount, tracing.BalanceIncreaseRewardTransactionFee)
 }
 
@@ -868,9 +853,6 @@ func (st *TxnExecutor) burnFees(gasUsed uint64, blobCost uint256.Int) (uint256.I
 	if rules.IsAura && rules.IsPrague {
 		// https://github.com/gnosischain/specs/blob/master/network-upgrades/pectra.md#eip-4844-pectra
 		amount = u256.Add(amount, blobCost)
-	}
-	if st.noFeeBurnAndTip {
-		return amount, address, nil
 	}
 	return amount, address, st.state.AddBalance(address, amount, tracing.BalanceChangeUnspecified)
 }

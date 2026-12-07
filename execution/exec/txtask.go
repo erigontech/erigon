@@ -548,7 +548,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			if err != nil {
 				return evmtypes.ExecutionResult{}, err
 			}
-			if !rules.IsAmsterdam && t.Hooks == nil && !t.NoDeferredCredits {
+			if t.Hooks == nil && !t.NoDeferredCredits {
 				ts.EnableRelativeCredits(message.From(), result.Coinbase)
 			}
 
@@ -559,8 +559,6 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			switch {
 			case t.DeferFinalization && t.ChargesSenderAtValidation(ts.Incarnation()):
 				applyRes, applyErr = protocol.ApplyMessageChargeSenderAtValidation(evm, message, t.GasPool(), engine)
-			case t.DeferFinalization:
-				applyRes, applyErr = protocol.ApplyMessageNoFeeBurnOrTip(evm, message, t.GasPool(), true, false, engine)
 			default:
 				applyRes, applyErr = protocol.ApplyMessage(evm, message, t.GasPool(), true, false, engine)
 			}
