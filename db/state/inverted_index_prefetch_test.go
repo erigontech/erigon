@@ -47,15 +47,10 @@ func TestInvertedIndexPrefetchCursor(t *testing.T) {
 	k, v, err := c.SeekBothExact([]byte("key"), []byte("three"))
 	require.NoError(t, err)
 	wantKey, wantValue := string(k), string(v)
-	pairs := [][2][]byte{
-		{[]byte("key"), []byte("one")},
-		{[]byte("key"), []byte("two")},
-		{[]byte("missing"), []byte("value")},
-		{[]byte("uncommitted"), []byte("value")},
-	}
+	keys := [][]byte{[]byte("key"), []byte("missing"), []byte("uncommitted")}
 	p := newInvertedIndexPrefetcher(db, kv.TblTracesToIdx, 3)
 	defer p.close()
-	require.NoError(t, p.prefetch(t.Context(), pairs))
+	require.NoError(t, p.prefetch(t.Context(), keys))
 	k, v, err = c.Current()
 	require.NoError(t, err)
 	require.Equal(t, wantKey, string(k))
@@ -66,7 +61,7 @@ func TestInvertedIndexPrefetchCursor(t *testing.T) {
 	require.NoError(t, p.prefetch(t.Context(), nil))
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	require.ErrorIs(t, p.prefetch(ctx, pairs), context.Canceled)
+	require.ErrorIs(t, p.prefetch(ctx, keys), context.Canceled)
 }
 
 type prefetchTestDB struct {
@@ -98,7 +93,6 @@ func (tx *prefetchTestTx) Rollback() {
 type prefetchTestCursor struct {
 	kv.CursorDupSort
 	seekExact func([]byte) error
-	seek      func([]byte, []byte) error
 	close     func()
 }
 
@@ -107,10 +101,6 @@ func (c *prefetchTestCursor) SeekExact(key []byte) ([]byte, []byte, error) {
 		return nil, nil, c.seekExact(key)
 	}
 	return nil, nil, nil
-}
-
-func (c *prefetchTestCursor) SeekBothRange(key, value []byte) ([]byte, error) {
-	return nil, c.seek(key, value)
 }
 
 func (c *prefetchTestCursor) Close() {
@@ -122,14 +112,14 @@ func (c *prefetchTestCursor) Close() {
 func TestInvertedIndexPrefetcherBatches(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const workers = 3
-		started := make(chan [][2][]byte, workers)
+		started := make(chan [][]byte, workers)
 		release, releaseReads := context.WithCancel(t.Context())
 		defer releaseReads()
 		db := &prefetchTestDB{newCursor: func(context.Context) kv.CursorDupSort {
-			var batch [][2][]byte
+			var batch [][]byte
 			return &prefetchTestCursor{
-				seek: func(key, value []byte) error {
-					batch = append(batch, [2][]byte{key, value})
+				seekExact: func(key []byte) error {
+					batch = append(batch, key)
 					return nil
 				},
 				close: func() {
@@ -140,31 +130,31 @@ func TestInvertedIndexPrefetcherBatches(t *testing.T) {
 		}}
 		p := newInvertedIndexPrefetcher(db, "index", workers)
 		defer p.close()
-		var pairs [][2][]byte
+		var keys [][]byte
 		for key := range 7 {
-			pairs = append(pairs, [2][]byte{{byte(key)}, nil})
+			keys = append(keys, []byte{byte(key)})
 		}
 		done := make(chan error, 1)
-		go func() { done <- p.prefetch(t.Context(), pairs) }()
+		go func() { done <- p.prefetch(t.Context(), keys) }()
 		synctest.Wait()
 		require.Len(t, started, workers)
 		require.Empty(t, done, "Prefetch must wait for its readers")
-		var got [][2][]byte
+		var got [][]byte
 		for range workers {
 			batch := <-started
 			for i := 1; i < len(batch); i++ {
-				require.Equal(t, batch[i-1][0][0]+1, batch[i][0][0])
+				require.Equal(t, batch[i-1][0]+1, batch[i][0])
 			}
 			got = append(got, batch...)
 		}
-		require.ElementsMatch(t, pairs, got)
+		require.ElementsMatch(t, keys, got)
 		releaseReads()
 		synctest.Wait()
 		require.Len(t, done, 1)
 		require.NoError(t, <-done)
 
-		require.NoError(t, p.prefetch(t.Context(), pairs[:2]))
-		require.Len(t, started, 2, "worker count must not exceed pair count")
+		require.NoError(t, p.prefetch(t.Context(), keys[:2]))
+		require.Len(t, started, 2, "worker count must not exceed key count")
 		require.Len(t, <-started, 1)
 		require.Len(t, <-started, 1)
 		require.NoError(t, p.prefetch(t.Context(), nil))
@@ -173,48 +163,34 @@ func TestInvertedIndexPrefetcherBatches(t *testing.T) {
 }
 
 func TestInvertedIndexPrefetcherErrorWaitsForReaders(t *testing.T) {
-	for _, lookup := range []string{"first", "range"} {
-		t.Run(lookup, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				ctx := t.Context()
-				wantErr := errors.New("read failed")
-				release, releaseReads := context.WithCancel(ctx)
-				defer releaseReads()
-				db := &prefetchTestDB{newCursor: func(context.Context) kv.CursorDupSort {
-					return &prefetchTestCursor{
-						seekExact: func(key []byte) error {
-							if lookup == "first" && key[0] == 0 {
-								return wantErr
-							}
-							return nil
-						},
-						seek: func(key, value []byte) error {
-							switch key[0] {
-							case 0:
-								if lookup == "range" {
-									return wantErr
-								}
-							case 1:
-								<-release.Done()
-							}
-							return nil
-						},
-					}
-				}}
-				p := newInvertedIndexPrefetcher(db, "index", 2)
-				defer p.close()
-				done := make(chan error, 1)
-				go func() { done <- p.prefetch(ctx, [][2][]byte{{{0}, nil}, {{1}, nil}}) }()
-				synctest.Wait()
-				require.Empty(t, done, "an error must not release buffers still used by another reader")
-				releaseReads()
-				synctest.Wait()
-				require.Len(t, done, 1)
-				require.ErrorIs(t, <-done, wantErr)
-				require.NoError(t, p.prefetch(ctx, [][2][]byte{{{2}, nil}}))
-			})
-		})
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		wantErr := errors.New("read failed")
+		release, releaseReads := context.WithCancel(ctx)
+		defer releaseReads()
+		db := &prefetchTestDB{newCursor: func(context.Context) kv.CursorDupSort {
+			return &prefetchTestCursor{seekExact: func(key []byte) error {
+				switch key[0] {
+				case 0:
+					return wantErr
+				case 1:
+					<-release.Done()
+				}
+				return nil
+			}}
+		}}
+		p := newInvertedIndexPrefetcher(db, "index", 2)
+		defer p.close()
+		done := make(chan error, 1)
+		go func() { done <- p.prefetch(ctx, [][]byte{{0}, {1}}) }()
+		synctest.Wait()
+		require.Empty(t, done, "an error must not release buffers still used by another reader")
+		releaseReads()
+		synctest.Wait()
+		require.Len(t, done, 1)
+		require.ErrorIs(t, <-done, wantErr)
+		require.NoError(t, p.prefetch(ctx, [][]byte{{2}}))
+	})
 }
 
 func TestInvertedIndexPrefetcherCancellation(t *testing.T) {
@@ -222,7 +198,7 @@ func TestInvertedIndexPrefetcherCancellation(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		db := &prefetchTestDB{newCursor: func(ctx context.Context) kv.CursorDupSort {
-			return &prefetchTestCursor{seek: func(key, value []byte) error {
+			return &prefetchTestCursor{seekExact: func(key []byte) error {
 				if key[0] == 0 {
 					<-ctx.Done()
 					return ctx.Err()
@@ -233,7 +209,7 @@ func TestInvertedIndexPrefetcherCancellation(t *testing.T) {
 		p := newInvertedIndexPrefetcher(db, "index", 1)
 		defer p.close()
 		done := make(chan error, 1)
-		go func() { done <- p.prefetch(ctx, [][2][]byte{{{0}, nil}}) }()
+		go func() { done <- p.prefetch(ctx, [][]byte{{0}}) }()
 		synctest.Wait()
 		require.Empty(t, done)
 		cancel()
@@ -241,6 +217,6 @@ func TestInvertedIndexPrefetcherCancellation(t *testing.T) {
 		require.Len(t, done, 1)
 		require.ErrorIs(t, <-done, context.Canceled)
 		require.ErrorIs(t, p.prefetch(ctx, nil), context.Canceled)
-		require.NoError(t, p.prefetch(t.Context(), [][2][]byte{{{1}, nil}}))
+		require.NoError(t, p.prefetch(t.Context(), [][]byte{{1}}))
 	})
 }

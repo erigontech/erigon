@@ -413,9 +413,12 @@ func (w *InvertedIndexBufferedWriter) flushIndex(ctx context.Context, tx kv.RwTx
 	return chunks.flush()
 }
 
-const prefetchKeyStride = 10 // warm every 10th distinct key
+const prefetchKeyStride = 10
 
-type iiPrefetchBatch struct{ pairs, keys [][2][]byte }
+type iiPrefetchBatch struct {
+	pairs [][2][]byte
+	keys  [][]byte
+}
 
 var iiPrefetchBatchPool = sync.Pool{New: func() any { return new(iiPrefetchBatch) }}
 
@@ -453,7 +456,7 @@ func (w *InvertedIndexBufferedWriter) loadIndex(ctx context.Context, chunks *iiC
 	if err := w.index.Load(nil, "", func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error {
 		if keys == 0 || !bytes.Equal(k, lastKey) {
 			if keys%prefetchKeyStride == 0 {
-				b.keys = append(b.keys, [2][]byte{k, v})
+				b.keys = append(b.keys, k)
 			}
 			keys++
 			lastKey = k

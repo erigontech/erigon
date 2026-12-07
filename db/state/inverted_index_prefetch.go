@@ -17,7 +17,6 @@
 package state
 
 import (
-	"bytes"
 	"context"
 
 	"golang.org/x/sync/errgroup"
@@ -44,49 +43,43 @@ func (p *invertedIndexPrefetcher) close() {
 	p.txs = p.txs[:0]
 }
 
-func (p *invertedIndexPrefetcher) prefetch(ctx context.Context, pairs [][2][]byte) error {
+func (p *invertedIndexPrefetcher) prefetch(ctx context.Context, keys [][]byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	for len(p.txs) < min(int(p.workers), len(pairs)) {
+	for len(p.txs) < min(int(p.workers), len(keys)) {
 		tx, err := p.db.BeginRo(kv.WithNonBlockingAcquire(ctx)) //nolint:gocritic // owned until the flush closes the prefetcher.
 		if err != nil {
 			return err
 		}
 		p.txs = append(p.txs, tx)
 	}
-	parts := min(len(p.txs), len(pairs))
+	parts := min(len(p.txs), len(keys))
 	var g errgroup.Group
 	for part := range parts {
 		g.Go(func() error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			return p.fetch(ctx, p.txs[part], pairs[len(pairs)*part/parts:len(pairs)*(part+1)/parts])
+			return p.fetch(ctx, p.txs[part], keys[len(keys)*part/parts:len(keys)*(part+1)/parts])
 		})
 	}
 	return g.Wait()
 }
 
-func (p *invertedIndexPrefetcher) fetch(ctx context.Context, tx kv.Tx, pairs [][2][]byte) error {
+// fetch warms only the key's leaf: a flush appends recent txNums, so the writer reads the
+// first dup there, and the last chunk of a key with many chunks was itself written recently.
+func (p *invertedIndexPrefetcher) fetch(ctx context.Context, tx kv.Tx, keys [][]byte) error {
 	c, err := tx.CursorDupSort(p.table)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
-	for i, pair := range pairs {
+	for _, key := range keys {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if i > 0 && bytes.Equal(pair[0], pairs[i-1][0]) { // pairs come grouped by key, and the writer reads each key once
-			continue
-		}
-		// we do SeekExact here on purpose to warm the first duplicate's leaf page,
-		// which mdbx put reads even when the insertion position is on another page.
-		if _, _, err := c.SeekExact(pair[0]); err != nil {
-			return err
-		}
-		if _, err := c.SeekBothRange(pair[0], pair[1]); err != nil {
+		if _, _, err := c.SeekExact(key); err != nil {
 			return err
 		}
 	}

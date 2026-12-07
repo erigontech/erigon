@@ -1505,13 +1505,13 @@ type prefetchIndexReadCursor struct {
 	cursor *prefetchIndexCursor
 }
 
-func (c *prefetchIndexReadCursor) SeekBothRange(k, v []byte) ([]byte, error) {
-	value, err := c.CursorDupSort.SeekBothRange(k, v)
+func (c *prefetchIndexReadCursor) SeekExact(k []byte) ([]byte, []byte, error) {
+	key, value, err := c.CursorDupSort.SeekExact(k)
 	if err == nil {
 		c.cursor.prefetched.Store(string(k), struct{}{})
 		c.cursor.prefetchSeeks.Add(1)
 	}
-	return value, err
+	return key, value, err
 }
 
 func TestInvertedIndexPrefetch(t *testing.T) {
@@ -1695,7 +1695,7 @@ func TestInvertedIndexPrefetchCancellation(t *testing.T) {
 			defer cancel()
 			var rollbacks int
 			prefetchDB := &prefetchTestDB{newCursor: func(context.Context) kv.CursorDupSort {
-				return &prefetchTestCursor{seek: func(_, _ []byte) error {
+				return &prefetchTestCursor{seekExact: func([]byte) error {
 					cancel()
 					return ctx.Err()
 				}}
