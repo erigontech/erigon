@@ -5563,12 +5563,35 @@ Methods that execute a call object — among them `eth_call`, `eth_estimateGas`,
 | `blobVersionedHashes` and no `to` | from Cancun on | `txn: field 'To' can not be 'nil'` |
 | an empty `blobVersionedHashes` list | from Cancun on | `blob txn must contain at least one blob versioned hash` |
 | a blob versioned hash with the wrong version byte | from Cancun on | `blob txn versioned hash has invalid version byte` |
+| `maxFeePerGas` or `maxPriorityFeePerGas` | the block is before London | `eip-1559 transactions require London` |
+| `authorizationList` | the block is before Prague | `SetCode transaction not allowed before Prague fork` |
+| `authorizationList` and no `to` | from Prague on | `contract creation not allowed with type4 txs` |
+| an empty `authorizationList` | from Prague on | `SetCode transaction must have at least one authorization` |
 
-The `trace_call` family rejects an empty `blobVersionedHashes` list, or `maxFeePerBlobGas` without `blobVersionedHashes`, at every fork with `-32602`, before the checks above.
+`eth_call`, `eth_estimateGas` and `eth_createAccessList` reject `maxFeePerBlobGas` without `blobVersionedHashes` at every fork (`maxFeePerBlobGas requires blobVersionedHashes`). The `trace_call` family rejects an empty `blobVersionedHashes` list, or `maxFeePerBlobGas` without `blobVersionedHashes`, at every fork with `-32602`, before the checks above.
 
 `eth_createAccessList` therefore rejects every request on a block before Berlin, including a plain transfer.
 
 A call object whose `chainId` is not the node's is rejected with `-32602` (`chainId does not match node's`) by `eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_callMany`, `debug_traceCall`, `debug_traceCallMany`, `trace_call` and `trace_callMany`. `eth_simulateV1` and `eth_fillTransaction` reject it with `-32000`.
+
+### Call overrides and eth_callMany
+
+Besides the call object and the block, `eth_call` and `eth_estimateGas` take state overrides as the third parameter and block overrides as the fourth, and `eth_createAccessList` takes state overrides as the third. They use the `eth_simulateV1` formats. The block overrides `beaconRoot`, `withdrawals` and `blockHash` are rejected with `-32602`.
+
+`eth_callMany` is not in the standard set. It runs bundles of calls one after the other, each on the state left by the previous ones. Its parameters are:
+
+1. bundles: `[{"transactions": [call objects], "blockOverride": block overrides}]`;
+2. simulation context: `{"blockNumber": block selector, "transactionIndex": index}`, where `transactionIndex` (optional) runs the bundles on the state before that transaction of the block, and `-1` or no value means the state at the end of the block;
+3. state overrides (optional), applied before the first bundle;
+4. timeout in milliseconds (optional).
+
+It returns one array per bundle, with one object per call. The format differs from `eth_call`: `value` holds the return data as hex without the `0x` prefix, and `error` is an object with `message` and `data` for a revert, or a string for any other failure.
+
+### eth_simulateV1 limits
+
+A request can simulate at most 256 blocks, including the blocks that fill gaps between block numbers, with at most 5000 calls in a block and 10000 calls in total. Larger requests are rejected with `-38026`. The gas of all the calls of a request together cannot exceed `--rpc.gascap`.
+
+When the base block is not the latest, the `stateRoot` of the simulated blocks is computed only with commitment history (`--prune.include-commitment-history`). Without it, on a node with frozen blocks, `stateRoot` is not computed and stays `0x0000000000000000000000000000000000000000000000000000000000000000`.
 
 ### eth_syncing and eth_subscribe("syncing")
 
@@ -5580,7 +5603,7 @@ A call object whose `chainId` is not the node's is rejected with `-32602` (`chai
 
 `eth_getProof` returns Merkle proofs for account state and storage slots, as defined in [EIP-1186](https://eips.ethereum.org/EIPS/eip-1186). It is stable and production-ready as of Erigon v3.4.
 
-To enable historical proof support, activate commitment history storage at startup:
+Without commitment history, `eth_getProof` serves only the latest executed block. To serve proofs for older blocks, activate commitment history storage at startup:
 
 ```text
 --prune.include-commitment-history=true
@@ -5590,7 +5613,7 @@ To enable historical proof support, activate commitment history storage at start
 **RAM requirement:** Historical `eth_getProof` requires at least **+32 GB RAM** to operate efficiently. Running without sufficient memory will severely degrade node performance.
 :::
 
-This enables faster retrieval of Merkle proofs for any executed block.
+Proofs are then available for the blocks whose commitment history the node keeps, which `--prune.commitment-history.distance` can limit. For any other block, `eth_getProof` returns an error with code `4444`.
 
 ### eth_getStorageValues
 
@@ -5631,9 +5654,9 @@ An object mapping each requested address to an array of 32-byte values, in the s
 
 **Limits**
 
-- A single call may request at most 1024 slots in total, counting all addresses together. Larger requests are rejected.
-- An empty `requests` object returns error code `-32602` with the message `empty request`.
-- When `blockNumber` is a block hash, the block must be canonical.
+- A single call may request at most 1024 slots in total, counting all addresses together. Larger requests are rejected with `-38026`.
+- A request without any slot, such as an empty `requests` object or one whose addresses all have empty lists, returns error code `-32602` with the message `empty request`.
+- When `blockNumber` is a block hash, the block must be canonical. This holds for every method that reads state, including `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, `eth_getTransactionCount` and `eth_getProof`.
 
 ### eth_getBlockAccessList
 
@@ -5677,7 +5700,7 @@ The genesis block is the one exception: the empty witness is returned before the
 
 ### eth_fillTransaction
 
-`eth_fillTransaction` takes a partially specified transaction, fills in what is missing, and returns it unsigned — it neither signs nor submits anything. The method was added to the execution-apis specification in July 2026; Erigon (matching geth) deviates from it in the return shape, which keeps the `raw` field the spec dropped.
+`eth_fillTransaction` takes a partially specified transaction, fills in what is missing, and returns it unsigned — it neither signs nor submits anything. The method was added to the execution-apis specification in July 2026; Erigon (matching geth) also returns the `raw` field, which the specification does not define.
 
 **Parameters**
 
@@ -5714,7 +5737,7 @@ Besides the fee-field rules above, a fill fails outright when:
 
 **Returns**
 
-An object with `raw`, the unsigned transaction in its canonical binary encoding, and `tx`, the same transaction in JSON form. `raw` comes from `MarshalBinary`, so it is bare Recursive Length Prefix (RLP) only for a legacy transaction; a typed one is the EIP-2718 type byte followed by the encoded payload, and feeding that straight to an RLP decoder will fail. The standardized result carries only `tx`; the extra `raw` field is the geth-compatible shape.
+An object with `raw`, the unsigned transaction in its canonical binary encoding, and `tx`, the same transaction in JSON form. `raw` comes from `MarshalBinary`, so it is bare Recursive Length Prefix (RLP) only for a legacy transaction; a typed one is the EIP-2718 type byte followed by the encoded payload, and feeding that straight to an RLP decoder will fail. The standardized result defines only `tx`; the extra `raw` field is the geth-compatible shape.
 
 `tx` also carries four fields the standardized unsigned schemas do not define. `v`, `r` and `s` are placeholders — `SignTransactionResult.MarshalJSON` writes `"0x0"` for each — and a typed result adds `yParity`, likewise `0x0`. Nothing is signed here, so none of them is a signature.
 
@@ -5743,17 +5766,14 @@ Other methods that take the same transaction object, such as `eth_call` and `eth
 
 Erigon accepts more block-number forms than the standard schema, which allows only a `0x`-prefixed hex quantity string or a named tag.
 
-The rules below govern parameters decoded as `BlockNumber` or `BlockNumberOrHash` — the selector of `eth_getBlockByNumber`, `eth_getBalance`, `eth_call`, `trace_block` and the rest of that family. They do not apply to methods that select a block through a fixed `common.Hash` parameter: `eth_getBlockTransactionCountByHash`, `eth_getTransactionByBlockHashAndIndex`, `eth_getRawTransactionByBlockHashAndIndex`, `eth_getUncleByBlockHashAndIndex` and `eth_getUncleCountByBlockHash` take a 32-byte hash and nothing else. `eth_getBlockByHash` is not one of them — despite the name its parameter is a `BlockNumberOrHash`, so it follows the rules here.
+The rules below govern parameters decoded as `BlockNumber` or `BlockNumberOrHash` — the selector of `eth_getBlockByNumber`, `eth_getBalance`, `eth_call`, `trace_block` and the rest of that family. They do not apply to methods that select a block through a fixed `common.Hash` parameter: `eth_getBlockTransactionCountByHash`, `eth_getHeaderByHash`, `eth_getTransactionByBlockHashAndIndex`, `eth_getRawTransactionByBlockHashAndIndex`, `eth_getUncleByBlockHashAndIndex` and `eth_getUncleCountByBlockHash` take a 32-byte hash and nothing else. `eth_getBlockByHash` is not one of them — despite the name its parameter is a `BlockNumberOrHash`, so it follows the rules here.
 
 Accepted:
 
 - a `0x`-prefixed hex string without leading zeros — `"0x3"`, `"0x2ed119"`
 - a bare, unquoted JSON integer — `3`
 - the named tags `"earliest"`, `"latest"`, `"safe"`, `"finalized"`, `"pending"`
-- `null`, whose handling depends on the parameter's type, not on the method:
-  - a plain **block-number** parameter accepts it — `BlockNumber.UnmarshalJSON` maps top-level `null` to `latest`, so `eth_getBlockByNumber`, `trace_block` and the rest of that family take it even though the parameter is required;
-  - an **optional** block-or-hash parameter accepts it too: the selector is left unset and the method's own default applies, `latest` for most;
-  - a **required** block-or-hash parameter rejects it — `BlockNumberOrHash.UnmarshalJSON` decodes `null` into an empty struct and then fails with `at least one of BlockNumber or BlockHash is needed if a dictionary is provided` (`rpc/types.go`). This holds for every such method, including `eth_getBlockReceipts`, `eth_getBlockAccessList`, `eth_simulateV1`, `eth_getWitness`, `eth_getTxWitness`, `eth_getBlockByHash` and `trace_replayBlockTransactions`
+- `null`, only for an **optional** parameter: the selector is left unset and the method's own default applies, `latest` for most. A **required** parameter, of either type, rejects `null` with `-32602` (`missing value for required argument N`). This holds for every such method, including `eth_getBlockByNumber`, `trace_block`, `eth_getBlockReceipts`, `eth_getBlockAccessList`, `eth_simulateV1`, `eth_getWitness`, `eth_getTxWitness`, `eth_getBlockByHash` and `trace_replayBlockTransactions`
 
 Rejected by both parameter types:
 
@@ -5766,7 +5786,7 @@ Rejected by both parameter types:
 **Breaking change in v3.6.** Quoted decimal strings such as `"3"` used to be accepted and are now rejected with `hex string without 0x prefix`, returned as an `invalid params` error. Callers relying on that form must switch to `"0x3"`, the bare integer `3`, or a named tag.
 :::
 
-Two further forms exist: the Erigon-specific tag `"latestExecuted"`, and the string `"null"`, which means `latest`. Both are parsed by `BlockNumber.UnmarshalJSON`, so they are accepted unconditionally by methods whose parameter is a plain block number — such as `eth_getBlockByNumber`, `eth_getBlockTransactionCountByNumber` and `trace_block`.
+Two further forms exist: the Erigon-specific tag `"latestExecuted"`, and the quoted string `"null"`, which means `latest`. The JSON `null` is not this form. Both are parsed by `BlockNumber.UnmarshalJSON`, so they are accepted unconditionally by methods whose parameter is a plain block number — such as `eth_getBlockByNumber`, `eth_getBlockTransactionCountByNumber` and `trace_block`.
 
 On methods taking a block-number-or-hash selector — `eth_call`, `eth_getBalance`, `eth_getProof` and the rest — the two behave differently. `BlockNumberOrHash.UnmarshalJSON` lists `latestExecuted` in its own top-level string switch, so the bare string works there as well. `"null"` is not in that switch: it falls through to the hex parser and fails. The object form accepts both, because that path decodes the `blockNumber` field through `BlockNumber`:
 
@@ -5779,7 +5799,7 @@ So `{"blockNumber": "null"}` is the only way to reach `latest` by that spelling 
 
 ### Filter lifetime
 
-The standard spec does not say how long a filter lives. In Erigon, a filter created by `eth_newFilter`, `eth_newBlockFilter`, or `eth_newPendingTransactionFilter` is evicted once it has gone **5 minutes** without being polled. Only `eth_getFilterChanges` counts as a poll: it calls `TouchSubscription`, which resets the clock, so a filter stays alive on a quiet chain as long as the client keeps calling it. `eth_getFilterLogs` does **not** — it reads the stored criteria and serves them through the same path as `eth_getLogs`, without touching the deadline — so a client that only ever calls `eth_getFilterLogs` loses its filter after five idle minutes. A call against an evicted filter returns `filter not found`.
+The standard spec does not say how long a filter lives. In Erigon, a filter created by `eth_newFilter`, `eth_newBlockFilter`, or `eth_newPendingTransactionFilter` is evicted once it has gone **5 minutes** without being polled. Only `eth_getFilterChanges` counts as a poll: it calls `TouchSubscription`, which resets the clock, so a filter stays alive on a quiet chain as long as the client keeps calling it. `eth_getFilterLogs` does **not** — it reads the stored criteria and serves them through the same path as `eth_getLogs`, without touching the deadline — so a client that only ever calls `eth_getFilterLogs` loses its filter after five idle minutes. `eth_getFilterChanges` and `eth_getFilterLogs` called on an evicted filter return `filter not found`, and `eth_uninstallFilter` returns `false`.
 
 Logs returned by `eth_getFilterChanges` for a log filter, and logs pushed by `eth_subscribe("logs")`, carry the block time as `blockTimestamp`, as `eth_getLogs` does.
 
@@ -5791,6 +5811,26 @@ Change the window, or turn eviction off entirely, with:
 ```
 
 Eviction applies only to these polling filters. WebSocket subscriptions live as long as their connection does.
+
+### eth_getLogs limits
+
+`eth_getLogs` rejects a request whose `toBlock - fromBlock` is above `--rpc.blockrange.limit` (default `1000`), whose result would exceed `--rpc.logs.maxresults` (default `20000` logs), or with more than `--rpc.logs.querylimit` (default `1000`) addresses or topic alternatives. See [Configuring Erigon](https://docs.erigon.tech/fundamentals/configuring-erigon#rpc--api).
+
+### Subscriptions
+
+Besides the standard kinds, `eth_subscribe` accepts `"syncing"` (see above), `"newPendingTransactionsWithBody"`, which pushes full pending transactions, as `"newPendingTransactions"` does with `true` as its second parameter, and `"transactionReceipts"`, which pushes the receipts of new blocks, optionally only those listed in `{"transactionHashes": [...]}`.
+
+Each subscription buffers its notifications. Except for `syncing`, a client that does not read them fast enough loses the notifications that arrive while its buffer is full; for example, `newPendingTransactions` buffers 256.
+
+### eth_capabilities
+
+`eth_capabilities` reports which data the node can serve. `head` is the latest block. For each category (`state`, `tx`, `logs`, `receipts`, `blocks` and `stateproofs`):
+
+- `disabled` is `true` when the node does not keep that data at all. `stateproofs` is disabled unless the node runs with `--prune.include-commitment-history`;
+- `oldestBlock` is the lowest block for which the data is available now;
+- `deleteStrategy`, when the node keeps a sliding window, is `{"type": "window", "retentionBlocks": N}`, where `N` is the configured window.
+
+`tx` follows `blocks`, since transactions are read from the block bodies.
 
 ---
 
@@ -6153,20 +6193,20 @@ For API usage refer to the official resource below:
 ### Implementation Details
 
 - The net namespace is implemented in `NetAPIImpl` which uses the `ethBackend` to access network information.
-- `net_listening` determines connectivity by attempting to retrieve peer information from the backend.
+- `net_listening` always returns `true`, as in geth and Nethermind.
 - `net_version` and `net_peerCount` require access to the backend and will return errors in `--datadir` mode when the backend is unavailable.
 
 ### Backend Dependency
 
 - The methods `net_version` and `net_peerCount` require the `ethBackend` to be available.
 - When running in `--datadir` mode or when the backend cannot be accessed, these methods will return a "not available" error.
-- The `net_listening` method gracefully handles backend unavailability by returning `false` .
+- `net_listening` does not need the backend.
 
 ### Network Information Usage
 
 - `net_version` is commonly used by applications to verify they're connected to the correct Ethereum network.
 - `net_peerCount` helps monitor node connectivity and network health.
-- `net_listening` provides a basic connectivity check for the node's network interface.
+- `net_listening` only shows that the RPC endpoint answers; use `net_peerCount` to check the network connectivity.
 
 ### Availability and Configuration
 
@@ -6176,8 +6216,7 @@ For API usage refer to the official resource below:
 
 ### Documentation References
 
-- The current implementation shows some limitations noted in the documentation, such as hardcoded return values in certain scenarios.
-- `net_peerCount` specifically counts only internal sentries, which may not reflect the total peer count in distributed setups.
+- `net_peerCount` is the sum of the peers of all the sentries the node uses.
 
 ---
 
