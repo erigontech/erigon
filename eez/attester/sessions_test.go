@@ -1,0 +1,244 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package attester
+
+import (
+	"context"
+	"io"
+	"slices"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/l1"
+	"github.com/erigontech/erigon/eez/l1/recording"
+	"github.com/erigontech/erigon/eez/prove"
+	"github.com/erigontech/erigon/eez/prove/provepb"
+)
+
+func resume(id []byte, request uint64) *provepb.ClientFrame {
+	return &provepb.ClientFrame{SessionId: id, RequestId: request, Kind: &provepb.ClientFrame_Resume{Resume: &provepb.Resume{}}}
+}
+
+// validate sends w's blocks on a, bound to session id at epoch.
+func (w *window) validate(t *testing.T, a *attachment, id []byte, epoch uint64) {
+	t.Helper()
+	for i := range w.blocks {
+		r, _ := a.handle(t.Context(), &provepb.ClientFrame{SessionId: id, Epoch: epoch, RequestId: uint64(2 + i), Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: w.frame(i)}}})
+		require.NotNil(t, r.GetValidated(), "%v", r)
+	}
+}
+
+// TestSessionsAtCapacity: at Limits.Sessions a Begin is refused, unbound,
+// while every session is bound to a stream, and evicts the one retained
+// longest once one is.
+func TestSessionsAtCapacity(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-outbound-630")
+	limits := DefaultLimits
+	limits.Sessions = 2
+	client := serve(t, w, limits)
+	open := func() provepb.Prover_ProveStreamClient {
+		s, err := client.ProveStream(t.Context())
+		require.NoError(t, err)
+		return s
+	}
+	first := func(s provepb.Prover_ProveStreamClient, f *provepb.ClientFrame) *provepb.ServerFrame {
+		require.NoError(t, s.Send(f))
+		r, err := s.Recv()
+		require.NoError(t, err)
+		return r
+	}
+	end := func(s provepb.Prover_ProveStreamClient) {
+		require.NoError(t, s.CloseSend())
+		_, err := s.Recv()
+		require.ErrorIs(t, err, io.EOF)
+	}
+	older, newer, bound := open(), open(), open()
+	ids := [][]byte{first(older, w.begin(t)).SessionId, first(newer, w.begin(t)).SessionId}
+	r := first(bound, w.begin(t)).GetRejected()
+	require.Equal(t, int32(codes.ResourceExhausted), r.GetCode())
+	require.Zero(t, r.ValidatedThrough)
+	end(older)
+	end(newer)
+	require.NotNil(t, first(bound, w.begin(t)).GetReady())
+	require.Equal(t, int32(codes.NotFound), first(open(), resume(ids[0], 1)).GetRejected().GetCode(), "the session retained longest is evicted")
+	require.NotNil(t, first(open(), resume(ids[1], 1)).GetReady())
+}
+
+// TestRetainedSessionsExpire: a session whose stream ended resumes, at the
+// tip it reached and a fresh epoch, for Limits.Retain, then is evicted.
+func TestRetainedSessionsExpire(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-outbound-630")
+	limits := DefaultLimits
+	limits.Retain = 200 * time.Millisecond
+	svc := newService(t, w, limits)
+	a := streamOf(t, svc, "")
+	ready, _ := a.handle(t.Context(), w.begin(t))
+	w.validate(t, a, ready.SessionId, 1)
+	a.detach()
+	b := streamOf(t, svc, "")
+	r, _ := b.handle(t.Context(), resume(ready.SessionId, 9))
+	require.Equal(t, w.terminal().Number.Uint64(), r.GetReady().GetValidatedThrough())
+	tip := w.terminal().Hash()
+	require.Equal(t, tip[:], r.GetReady().GetValidatedHash())
+	require.Equal(t, ready.SessionId, r.SessionId)
+	require.Equal(t, uint64(2), r.Epoch)
+	b.detach()
+	detached := time.Now()
+	require.Eventually(t, func() bool {
+		svc.mu.Lock()
+		defer svc.mu.Unlock()
+		return len(svc.sessions) == 0
+	}, 5*time.Second, 10*time.Millisecond)
+	require.GreaterOrEqual(t, time.Since(detached), limits.Retain)
+	r, _ = streamOf(t, svc, "").handle(t.Context(), resume(ready.SessionId, 10))
+	require.Equal(t, int32(codes.NotFound), r.GetRejected().GetCode())
+}
+
+// TestOnlyTheOwnerResumes: a session resumes for the client that began it;
+// for any other it does not exist.
+func TestOnlyTheOwnerResumes(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-outbound-630")
+	svc := newService(t, w, DefaultLimits)
+	a := streamOf(t, svc, "a")
+	ready, _ := a.handle(t.Context(), w.begin(t))
+	a.detach()
+	for _, other := range []string{"b", ""} {
+		r, _ := streamOf(t, svc, other).handle(t.Context(), resume(ready.SessionId, 2))
+		require.Equal(t, int32(codes.NotFound), r.GetRejected().GetCode(), "client %q", other)
+		require.Empty(t, r.SessionId)
+	}
+	r, _ := streamOf(t, svc, "a").handle(t.Context(), resume(ready.SessionId, 2))
+	require.NotNil(t, r.GetReady())
+}
+
+// gated is an L1 whose first call waits for release.
+type gated struct {
+	*recording.MemoryChain
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func (g *gated) CallAt(ctx context.Context, call l1.Call, at common.Hash) ([]byte, error) {
+	first := false
+	g.once.Do(func() { first = true })
+	if first {
+		close(g.entered)
+		select {
+		case <-g.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return g.MemoryChain.CallAt(ctx, call, at)
+}
+
+// TestFencedFinalizeSignsNothing: a finalization that a Resume on another
+// stream supersedes while it runs signs nothing and leaves the session as
+// it was, to finalize on the new stream.
+func TestFencedFinalizeSignsNothing(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	cfg := w.config(t)
+	l1 := &gated{MemoryChain: cfg.L1.(*recording.MemoryChain), entered: make(chan struct{}), release: make(chan struct{})}
+	cfg.L1 = l1
+	svc, err := New(t.Context(), cfg)
+	require.NoError(t, err)
+	a := streamOf(t, svc, "")
+	ready, _ := a.handle(t.Context(), w.begin(t))
+	w.validate(t, a, ready.SessionId, 1)
+	signed := svc.metrics.signed.GetValueUint64()
+	superseded := make(chan *provepb.ServerFrame)
+	go func() {
+		r, _ := a.handle(t.Context(), w.finalize(ready.SessionId, 50, w.terminal().Time))
+		superseded <- r
+	}()
+	<-l1.entered
+	b := streamOf(t, svc, "")
+	r, _ := b.handle(t.Context(), resume(ready.SessionId, 51))
+	require.NotNil(t, r.GetReady())
+	close(l1.release)
+	r = <-superseded
+	require.Equal(t, int32(codes.Aborted), r.GetRejected().GetCode(), "%v", r)
+	require.Empty(t, r.SessionId)
+	require.Equal(t, signed, svc.metrics.signed.GetValueUint64())
+	f := w.finalize(ready.SessionId, 52, w.terminal().Time)
+	f.Epoch = 2
+	r, done := b.handle(t.Context(), f)
+	require.True(t, done)
+	require.Equal(t, w.minedProof, r.GetProof().GetProof())
+}
+
+// TestComposerResumes: Erigon's composer proves its next window on the
+// session it began, resumed on a new stream, without a refusal.
+func TestComposerResumes(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	cfg := w.config(t)
+	cfg.Logger = log.New()
+	records := make(chan *log.Record, 256)
+	cfg.Logger.SetHandler(log.ChannelHandler(records))
+	client, err := prove.Dial("http://"+listenConfig(t, cfg), cfg.Attester, cfg.VKey, nil)
+	require.NoError(t, err)
+	defer client.Close()
+	for range 2 {
+		_, err = client.Prove(t.Context(), w.proved(t))
+		require.NoError(t, err)
+	}
+	events := map[any]int{}
+	for len(records) > 0 {
+		r := <-records
+		if i := slices.Index(r.Ctx, any("event")); i >= 0 {
+			events[r.Ctx[i+1]]++
+		}
+	}
+	require.Equal(t, 1, events["eez.proof_signer.session_begun"], "%v", events)
+	require.Equal(t, 1, events["eez.proof_signer.session_resumed"], "%v", events)
+	require.Zero(t, events["eez.proof_signer.request_rejected"], "%v", events)
+}
+
+// TestFencedBlockIsDropped: a block that a Resume on another stream
+// supersedes while it waits for execution is not added to the session.
+func TestFencedBlockIsDropped(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-outbound-630")
+	synctest.Test(t, func(t *testing.T) {
+		limits := DefaultLimits
+		limits.Workers = 1
+		svc := newService(t, w, limits)
+		a := streamOf(t, svc, "")
+		ready, _ := a.handle(t.Context(), w.begin(t))
+		svc.workers <- struct{}{}
+		superseded := make(chan *provepb.ServerFrame)
+		go func() {
+			r, _ := a.handle(t.Context(), &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2, Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: w.frame(0)}}})
+			superseded <- r
+		}()
+		synctest.Wait()
+		r, _ := streamOf(t, svc, "").handle(t.Context(), resume(ready.SessionId, 3))
+		require.Equal(t, w.blocks[0].NumberU64()-1, r.GetReady().GetValidatedThrough())
+		<-svc.workers
+		r = <-superseded
+		require.Equal(t, int32(codes.Aborted), r.GetRejected().GetCode(), "%v", r)
+		svc.mu.Lock()
+		defer svc.mu.Unlock()
+		require.Empty(t, svc.sessions[common.BytesToHash(ready.SessionId)].blocks)
+	})
+}

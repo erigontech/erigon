@@ -1,0 +1,160 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package attester
+
+import (
+	"time"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/eez/prove/provepb"
+)
+
+// session is a prover session: an anchor and the blocks validated on it.
+// It answers one stream at a time and is retained between them for Resume
+// (control-RPC SPEC §4). Service.mu guards it, but for id and owner.
+type session struct {
+	id common.Hash
+	// owner is the certificate hash of the client that began it, empty for
+	// clients without one: only its owner resumes it.
+	owner string
+	// epoch is the current binding's; live is the stream bound at it, nil
+	// while the session is retained.
+	epoch uint64
+	live  *attachment
+	// anchorNumber, anchorHash and anchorRoot are the execution parent of
+	// blocks, validated on it in order. Those through proved are a proof's
+	// range, bounded apart from the unproved suffix (control-RPC SPEC §5).
+	anchorNumber           uint64
+	anchorHash, anchorRoot common.Hash
+	blocks                 []held
+	proved                 uint64
+	// detached is when the session was last retained; lease names that
+	// retention, which evict ends Retain after.
+	detached time.Time
+	lease    uint64
+	evict    *time.Timer
+}
+
+// held is a validated block with the frame it came in.
+type held struct {
+	*checked
+	frame       *provepb.BlockWitness
+	size, items uint64
+}
+
+// usage is what blocks take of a session's limits.
+type usage struct{ blocks, bytes, items uint64 }
+
+// tip is the last validated block's number, hash and state root.
+func (s *session) tip() (uint64, common.Hash, common.Hash) {
+	if len(s.blocks) == 0 {
+		return s.anchorNumber, s.anchorHash, s.anchorRoot
+	}
+	b := s.blocks[len(s.blocks)-1].block
+	return b.NumberU64(), b.Hash(), b.Root()
+}
+
+// at is validated block n, above the anchor.
+func (s *session) at(n uint64) *held { return &s.blocks[n-s.anchorNumber-1] }
+
+// usage is what the validated blocks from..to take.
+func (s *session) usage(from, to uint64) usage {
+	var u usage
+	for n := from; n <= to; n++ {
+		h := s.at(n)
+		u.blocks, u.bytes, u.items = u.blocks+1, u.bytes+h.size, u.items+h.items
+	}
+	return u
+}
+
+// unproved is the first block of the unproved suffix.
+func (s *session) unproved() uint64 { return max(s.proved, s.anchorNumber) + 1 }
+
+// promote makes from-1, the predecessor of the finalized range from..to,
+// the anchor, releasing the blocks before it, and the range proved
+// (control-RPC SPEC §2).
+func (s *session) promote(from, to uint64) {
+	if p := from - 1; p > s.anchorNumber {
+		h := s.at(p)
+		k := p - s.anchorNumber
+		s.anchorNumber, s.anchorHash, s.anchorRoot = p, h.block.Hash(), h.block.Root()
+		clear(s.blocks[:k])
+		s.blocks = s.blocks[k:]
+	}
+	s.proved = max(s.proved, to)
+}
+
+// attach binds the session to a, at a fresh epoch, fencing the stream bound
+// before.
+func (s *session) attach(a *attachment) uint64 {
+	s.epoch++
+	s.live = a
+	s.lease++
+	if s.evict != nil {
+		s.evict.Stop()
+		s.evict = nil
+	}
+	return s.epoch
+}
+
+// hold registers sess, evicting the session retained longest when the
+// limit is reached; it reports false when every session is bound. Called
+// with s.mu held.
+func (s *Service) hold(sess *session) bool {
+	if len(s.sessions) >= s.limits.Sessions {
+		var oldest *session
+		for _, o := range s.sessions {
+			if o.live == nil && (oldest == nil || o.detached.Before(oldest.detached)) {
+				oldest = o
+			}
+		}
+		if oldest == nil {
+			return false
+		}
+		s.retire(oldest, "eez.proof_signer.session_evicted")
+	}
+	s.sessions[sess.id] = sess
+	return true
+}
+
+// retain keeps sess, whose stream ended, for Retain. Called with s.mu held.
+func (s *Service) retain(sess *session) {
+	sess.live = nil
+	sess.detached = time.Now()
+	sess.lease++
+	lease := sess.lease
+	sess.evict = time.AfterFunc(s.limits.Retain, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if sess.lease == lease && s.sessions[sess.id] == sess {
+			s.retire(sess, "eez.proof_signer.session_evicted")
+		}
+	})
+}
+
+// retire forgets sess, fencing any stream bound to it. Called with s.mu
+// held.
+func (s *Service) retire(sess *session, event string) {
+	delete(s.sessions, sess.id)
+	sess.live = nil
+	clear(sess.blocks)
+	sess.blocks = nil
+	if sess.evict != nil {
+		sess.evict.Stop()
+	}
+	s.logger.Debug("[eez] session retired", "event", event, "session", sess.id)
+}

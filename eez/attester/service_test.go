@@ -25,7 +25,6 @@ import (
 	"io"
 	"net"
 	"runtime"
-	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -80,12 +79,19 @@ func newService(t *testing.T, w *window, limits Limits) *Service {
 	return svc
 }
 
-// newSession is a session of w's service for a client of an endpoint.
-func newSession(t *testing.T, w *window) *session {
+// newStream is a stream of a client of w's service, before its first frame.
+func newStream(t *testing.T, w *window) *attachment {
 	t.Helper()
-	_, client, err := newClients(DefaultAdmission, log.Root()).admit(t.Context(), "", "test", time.Now())
+	return streamOf(t, newService(t, w, DefaultLimits), "")
+}
+
+// streamOf is a stream of svc's client of certificate hash id, empty for
+// none, before its first frame.
+func streamOf(t *testing.T, svc *Service, id string) *attachment {
+	t.Helper()
+	_, client, err := newClients(DefaultAdmission, log.Root()).admit(t.Context(), id, "test", time.Now())
 	require.NoError(t, err)
-	return &session{svc: newService(t, w, DefaultLimits), client: client}
+	return &attachment{svc: svc, client: client}
 }
 
 // config is the attester of w's deployment, on an L1 that settled w's
@@ -238,21 +244,26 @@ type transcripts struct {
 	} `json:"cases"`
 }
 
-// TestConformanceBaseline replays the baseline transcripts, and those of
-// pipelined blocks and of session envelopes, against the service: every
-// reply must be the recorded one, but for the server-issued session ids and
-// the diagnostic messages. The recorded signer supports blobs: request 32 of
-// finalize-boundaries, a blob over the validated window, is UNIMPLEMENTED
-// here where it was FAILED_PRECONDITION there.
-func TestConformanceBaseline(t *testing.T) {
+// TestConformance replays the recorded transcripts of what the service
+// supports against it: every reply must be the recorded one, but for the
+// server-issued session ids, the diagnostic messages and cache reuse. The
+// recorded signer supports blobs: request 32 of finalize-boundaries, a blob
+// over the validated window, is UNIMPLEMENTED here where it was
+// FAILED_PRECONDITION there.
+func TestConformance(t *testing.T) {
 	data, err := testfixtures.ReadGzip("conformance", "rollup0-transcripts.json.gz")
 	require.NoError(t, err)
 	var tr transcripts
 	require.NoError(t, json.Unmarshal(data, &tr))
 	w := loadWindow(t, "captured-devnet-window-84")
+	// Rewind, Cancel and subrange finalization are not supported.
+	unsupported := map[string]bool{
+		"rewind-boundaries": true, "cancel-isolation": true, "executed-fork-resume-rewind-cancel": true,
+		"finalize-subrange": true, "finalize-last-block": true,
+	}
 	var replayed int
 	for _, c := range tr.Cases {
-		if c.Profile != "baseline" && c.Name != "pipelined-gap-and-half-close" && c.Name != "envelope-boundaries" {
+		if unsupported[c.Name] {
 			continue
 		}
 		replayed++
@@ -284,6 +295,9 @@ func TestConformanceBaseline(t *testing.T) {
 					if r := want.GetReady(); r != nil {
 						ids[string(want.SessionId)] = got.SessionId
 					}
+					if v := want.GetValidated(); v != nil {
+						v.Reused = false
+					}
 					if id, ok := ids[string(want.SessionId)]; ok {
 						want.SessionId = id
 					}
@@ -309,43 +323,16 @@ func TestConformanceBaseline(t *testing.T) {
 			}
 		})
 	}
-	require.Equal(t, 8, replayed)
-}
-
-// TestOneSessionAtATime: a second Begin while a session is active is
-// refused, unbound, and does not disturb the first.
-func TestOneSessionAtATime(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-outbound-630")
-	client := serve(t, w, DefaultLimits)
-	begin := func(s provepb.Prover_ProveStreamClient) *provepb.ServerFrame {
-		require.NoError(t, s.Send(w.begin(t)))
-		f, err := s.Recv()
-		require.NoError(t, err)
-		return f
-	}
-	first, err := client.ProveStream(t.Context())
-	require.NoError(t, err)
-	require.NotNil(t, begin(first).GetReady())
-	second, err := client.ProveStream(t.Context())
-	require.NoError(t, err)
-	r := begin(second).GetRejected()
-	require.NotNil(t, r)
-	require.Equal(t, int32(codes.ResourceExhausted), r.Code)
-	require.Zero(t, r.ValidatedThrough)
-	require.NoError(t, first.CloseSend())
-	_, err = first.Recv()
-	require.ErrorIs(t, err, io.EOF)
-	third, err := client.ProveStream(context.Background())
-	require.NoError(t, err)
-	require.Eventually(t, func() bool { return begin(third).GetReady() != nil }, 5e9, 1e7, "the slot frees once the first stream ends")
+	require.Equal(t, len(tr.Cases)-len(unsupported), replayed)
 }
 
 // TestUnreadRepliesEndTheStream: a client that keeps sending and reads no
-// reply loses its stream, and with it the session.
+// reply loses its stream, and the session it binds, at capacity, to the
+// next Begin.
 func TestUnreadRepliesEndTheStream(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
 	limits := DefaultLimits
-	limits.Idle = time.Second
+	limits.Idle, limits.Sessions = time.Second, 1
 	client := serve(t, w, limits)
 	begin := w.begin(t)
 	deaf, err := client.ProveStream(t.Context())
@@ -356,8 +343,9 @@ func TestUnreadRepliesEndTheStream(t *testing.T) {
 	// Each frame, unsupported but not malformed, is answered by a rejection,
 	// until the replies fill the stream's flow-control window and the
 	// server's write quota.
+	f := newer(t, &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2})
 	go func() {
-		for deaf.Send(&provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2, Kind: &provepb.ClientFrame_Cancel{Cancel: &provepb.Cancel{}}}) == nil {
+		for deaf.Send(f) == nil {
 		}
 	}()
 	require.Eventually(t, func() bool {
@@ -367,14 +355,14 @@ func TestUnreadRepliesEndTheStream(t *testing.T) {
 		}
 		f, err := s.Recv()
 		return err == nil && f.GetReady() != nil
-	}, 10*time.Second, 50*time.Millisecond, "the session is never released")
+	}, 10*time.Second, 50*time.Millisecond, "the stream never ends")
 }
 
 // TestOperationDeadline: a block validated or a window settled late changes
 // nothing and signs nothing, and the session can retry it.
 func TestOperationDeadline(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
-	ss := newSession(t, w)
+	ss := newStream(t, w)
 	late, cancel := context.WithCancel(t.Context())
 	cancel()
 	ready, _ := ss.handle(t.Context(), w.begin(t))
@@ -543,7 +531,7 @@ func TestFinalizeRefusalIsBound(t *testing.T) {
 // before it is decoded.
 func TestFinalizeRefusesOversizedCalldata(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-mixed-774")
-	ss := newSession(t, w)
+	ss := newStream(t, w)
 	ready, _ := ss.handle(t.Context(), w.begin(t))
 	require.NotNil(t, ready.GetReady())
 	calldata := append(bytes.Clone(w.PostBatch), make([]byte, maxCalldata)...)
@@ -566,7 +554,7 @@ func TestFinalizeRefusesAliasedCalldata(t *testing.T) {
 	calldata, err := testfixtures.AliasLast(enc, 36, 36+9*32, 1024)
 	require.NoError(t, err)
 
-	ss := newSession(t, w)
+	ss := newStream(t, w)
 	ready, _ := ss.handle(t.Context(), w.begin(t))
 	require.NotNil(t, ready.GetReady())
 	f := w.finalize(ready.SessionId, 2, w.terminal().Time)
@@ -625,34 +613,17 @@ func TestShadow(t *testing.T) {
 	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
 }
 
-// TestSessionControlsAreQuiet: the Resume a composer opens its next stream
-// with, unsupported here, is neither a warning nor a counted rejection.
-func TestSessionControlsAreQuiet(t *testing.T) {
-	w := loadWindow(t, "captured-devnet-mixed-774")
-	cfg := w.config(t)
-	cfg.Logger = log.New()
-	records := make(chan *log.Record, 256)
-	cfg.Logger.SetHandler(log.ChannelHandler(records))
-	client, err := prove.Dial("http://"+listenConfig(t, cfg), cfg.Attester, cfg.VKey, nil)
+// newer is f with an operation added after this build: decoded, it has no
+// kind but unknown fields.
+func newer(t *testing.T, f *provepb.ClientFrame) *provepb.ClientFrame {
+	t.Helper()
+	enc, err := proto.Marshal(f)
 	require.NoError(t, err)
-	defer client.Close()
-	before := rejections(codes.Unimplemented).GetValueUint64()
-	for range 2 {
-		_, err = client.Prove(t.Context(), w.proved(t))
-		require.NoError(t, err)
-	}
-	var resumes int
-	for len(records) > 0 {
-		r := <-records
-		if i := slices.Index(r.Ctx, any("phase")); i >= 0 {
-			require.Equal(t, log.LvlDebug, r.Lvl, "%v", r.Ctx)
-			if r.Ctx[i+1] == "resume" {
-				resumes++
-			}
-		}
-	}
-	require.Positive(t, resumes)
-	require.Equal(t, before, rejections(codes.Unimplemented).GetValueUint64())
+	enc = protowire.AppendBytes(protowire.AppendTag(enc, 10, protowire.BytesType), nil)
+	f = new(provepb.ClientFrame)
+	require.NoError(t, proto.Unmarshal(enc, f))
+	require.Nil(t, f.GetKind())
+	return f
 }
 
 // TestFramesWithoutAnOperation: a frame of an operation added after this
@@ -661,24 +632,15 @@ func TestSessionControlsAreQuiet(t *testing.T) {
 // operation at all is refused with the same code but counted as malformed.
 func TestFramesWithoutAnOperation(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-mixed-774")
-	ss := newSession(t, w)
-	newer := func(f *provepb.ClientFrame) *provepb.ClientFrame {
-		enc, err := proto.Marshal(f)
-		require.NoError(t, err)
-		enc = protowire.AppendBytes(protowire.AppendTag(enc, 10, protowire.BytesType), nil)
-		f = new(provepb.ClientFrame)
-		require.NoError(t, proto.Unmarshal(enc, f))
-		require.Nil(t, f.GetKind())
-		return f
-	}
+	ss := newStream(t, w)
 	refused := rejections(codes.Unimplemented).GetValueUint64()
 	// Taken before the refusals, so reading the limiter at it adds no refill.
 	now := time.Now()
-	r, _ := ss.handle(t.Context(), newer(&provepb.ClientFrame{RequestId: 1}))
+	r, _ := ss.handle(t.Context(), newer(t, &provepb.ClientFrame{RequestId: 1}))
 	require.Equal(t, int32(codes.Unimplemented), r.GetRejected().GetCode())
 	ready, _ := ss.handle(t.Context(), w.begin(t))
 	require.NotNil(t, ready.GetReady())
-	r, done := ss.handle(t.Context(), newer(&provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2}))
+	r, done := ss.handle(t.Context(), newer(t, &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2}))
 	require.False(t, done)
 	require.Equal(t, int32(codes.Unimplemented), r.GetRejected().GetCode())
 	require.Equal(t, ready.SessionId, r.SessionId)
@@ -686,7 +648,7 @@ func TestFramesWithoutAnOperation(t *testing.T) {
 		{SessionId: make([]byte, 32), Epoch: 1, RequestId: 3},
 		{SessionId: ready.SessionId, Epoch: 2, RequestId: 4},
 	} {
-		r, _ = ss.handle(t.Context(), newer(f))
+		r, _ = ss.handle(t.Context(), newer(t, f))
 		require.Equal(t, int32(codes.Unimplemented), r.GetRejected().GetCode())
 		require.Empty(t, r.SessionId)
 	}
@@ -699,7 +661,7 @@ func TestFramesWithoutAnOperation(t *testing.T) {
 	require.False(t, full(ss.client.client.malformed, now))
 	require.Equal(t, refused+1, rejections(codes.Unimplemented).GetValueUint64())
 
-	unbound := newSession(t, w)
+	unbound := newStream(t, w)
 	r, _ = unbound.handle(t.Context(), &provepb.ClientFrame{RequestId: 1})
 	require.Equal(t, int32(codes.Unimplemented), r.GetRejected().GetCode())
 	require.Empty(t, r.SessionId)
@@ -713,7 +675,7 @@ func TestFramesWithoutAnOperation(t *testing.T) {
 // INVALID_ARGUMENT.
 func TestOperationsOutsideTheSession(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-mixed-774")
-	ss := newSession(t, w)
+	ss := newStream(t, w)
 	ready, _ := ss.handle(t.Context(), w.begin(t))
 	require.NotNil(t, ready.GetReady())
 	other := bytes.Clone(ready.SessionId)
@@ -752,7 +714,7 @@ func TestOperationsOutsideTheSession(t *testing.T) {
 // bounded rate, the rest at debug.
 func TestRefusalWarningsAreBounded(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-mixed-774")
-	ss := newSession(t, w)
+	ss := newStream(t, w)
 	records := make(chan *log.Record, 256)
 	ss.svc.logger.SetHandler(log.ChannelHandler(records))
 	ready, _ := ss.handle(t.Context(), w.begin(t))
