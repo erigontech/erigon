@@ -316,7 +316,6 @@ func TestClearDomainDiffsCanceled(t *testing.T) {
 }
 
 func TestClearDomainDiffsWithLegacyChunkSize(t *testing.T) {
-	_, tx := mdbxtest.NewTestTx(t)
 	const block = 9
 	hash := common.Hash{9}
 	var original changeset.StateChangeSet
@@ -334,34 +333,46 @@ func TestClearDomainDiffsWithLegacyChunkSize(t *testing.T) {
 	require.LessOrEqual(t, len(chunk), 4*1024-32)
 	key := dbutils.BlockBodyKey(block, hash)
 	chunkKey := binary.BigEndian.AppendUint64(key, 0)
-	require.NoError(t, tx.Put(kv.ChangeSets3, key, dbutils.EncodeBlockNumber(1)))
-	require.NoError(t, tx.Put(kv.ChangeSets3, chunkKey, chunk))
+	seedLegacyChunk := func(t *testing.T) kv.RwTx {
+		t.Helper()
+		_, tx := mdbxtest.NewTestTx(t)
+		require.NoError(t, tx.Put(kv.ChangeSets3, key, dbutils.EncodeBlockNumber(1)))
+		require.NoError(t, tx.Put(kv.ChangeSets3, chunkKey, chunk))
 
-	before, found, err := changeset.ReadDiffSet(tx, block, hash)
-	require.NoError(t, err)
-	require.True(t, found)
-	require.Equal(t, original.Diffs[kv.ReceiptDomain].GetDiffSet(), before[kv.ReceiptDomain])
-	first := map[kv.Domain]kv.Step{kv.ReceiptDomain: 1}
-	require.NoError(t, changeset.ClearDomainDiffs(t.Context(), tx, first))
-	var codeWrites changeset.StateChangeSet
-	codeWrites.Diffs[kv.CodeDomain].DomainUpdate([]byte{2}, 1, []byte{2})
-	require.NoError(t, changeset.RewriteDiffSet(tx, block, hash, first, 1, &codeWrites))
-	count, err := tx.GetOne(kv.ChangeSets3, key)
-	require.NoError(t, err)
-	require.Equal(t, dbutils.EncodeBlockNumber(1), count, "an unchanged changeset keeps its stored chunks")
-	stored, err := tx.GetOne(kv.ChangeSets3, chunkKey)
-	require.NoError(t, err)
-	require.Equal(t, chunk, stored)
+		before, found, err := changeset.ReadDiffSet(tx, block, hash)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, original.Diffs[kv.ReceiptDomain].GetDiffSet(), before[kv.ReceiptDomain])
+		return tx
+	}
 
-	require.NoError(t, changeset.ClearDomainDiffs(t.Context(), tx, map[kv.Domain]kv.Step{kv.CodeDomain: 1, kv.ReceiptDomain: 0}))
-	stored, err = tx.GetOne(kv.ChangeSets3, chunkKey)
-	require.NoError(t, err)
-	require.True(t, bytes.HasPrefix(stored, chunk[:changeset.DiffChunkLen]), "clearing receipts preserves the code bytes in the first chunk")
-	after, found, err := changeset.ReadDiffSet(tx, block, hash)
-	require.NoError(t, err)
-	require.True(t, found)
-	require.Empty(t, after[kv.ReceiptDomain])
-	require.Equal(t, original.Diffs[kv.CodeDomain].GetDiffSet(), after[kv.CodeDomain])
+	t.Run("no_edit_keeps_original_chunk", func(t *testing.T) {
+		tx := seedLegacyChunk(t)
+		first := map[kv.Domain]kv.Step{kv.ReceiptDomain: 1}
+		require.NoError(t, changeset.ClearDomainDiffs(t.Context(), tx, first))
+		var codeWrites changeset.StateChangeSet
+		codeWrites.Diffs[kv.CodeDomain].DomainUpdate([]byte{2}, 1, []byte{2})
+		require.NoError(t, changeset.RewriteDiffSet(tx, block, hash, first, 1, &codeWrites))
+		count, err := tx.GetOne(kv.ChangeSets3, key)
+		require.NoError(t, err)
+		require.Equal(t, dbutils.EncodeBlockNumber(1), count, "an unchanged changeset keeps its stored chunks")
+		stored, err := tx.GetOne(kv.ChangeSets3, chunkKey)
+		require.NoError(t, err)
+		require.Equal(t, chunk, stored)
+	})
+
+	t.Run("clearing_receipts_keeps_code_encoding", func(t *testing.T) {
+		tx := seedLegacyChunk(t)
+		require.NoError(t, changeset.ClearDomainDiffs(t.Context(), tx, map[kv.Domain]kv.Step{kv.CodeDomain: 1, kv.ReceiptDomain: 0}))
+		stored, err := tx.GetOne(kv.ChangeSets3, chunkKey)
+		require.NoError(t, err)
+		require.True(t, bytes.HasPrefix(stored, chunk[:changeset.DiffChunkLen]), "clearing receipts preserves the code bytes in the first chunk")
+		after, found, err := changeset.ReadDiffSet(tx, block, hash)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Empty(t, after[kv.ReceiptDomain])
+		require.Equal(t, original.Diffs[kv.CodeDomain].GetDiffSet(), after[kv.CodeDomain])
+	})
 }
 
 func legacyDiffSet(entries []kv.DomainEntryDiff, encodedPreviousStep uint64) []byte {
