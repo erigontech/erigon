@@ -200,7 +200,7 @@ func benchmarkOnNewBlockQueuedSenders(b *testing.B, precommit bool) {
 		require.Equal(b, txpoolcfg.Success, reason)
 	}
 	require.Equal(b, senderCount, pool.queued.Len())
-	block := newBlockChangeForAccounts(common.Hash{2}, 0)
+	block := newBlockChangeForAccounts(common.Hash{2}, 0, senders[:min(len(senders), 256)]...)
 	block.PendingBlockBaseFee = initial.PendingBlockBaseFee
 	block.BlockGasLimit = initial.BlockGasLimit
 	block.ChangeBatch[0].BlockHeight = 1

@@ -147,7 +147,7 @@ type TxPool struct {
 	pending                 *PendingPool
 	baseFee                 *SubPool
 	queued                  *SubPool
-	queuedSendersToRefresh  map[uint64]uint64
+	sendersToRecheck        map[uint64]uint64
 	lastAnnouncedVersion    uint64
 	minedBlobTxnsByBlock    map[uint64][]*metaTxn            // (blockNum => slice): cache of recently mined blobs
 	minedBlobTxnsByHash     map[string]*metaTxn              // (hash => mt): map of recently mined blobs
@@ -200,7 +200,7 @@ type TxPool struct {
 
 	// A sender's first accepted submission starts the dormancy timer. The pool
 	// resets it when it restores one of the sender's transactions or processes
-	// an account change for that sender with incarnation zero. Further submissions
+	// an account change for that sender. Further submissions
 	// cannot extend the grace period for queued transactions.
 	senderLastActivity   map[uint64]uint64 // sender ID → block that starts the dormancy timer for its queued transactions
 	avgBlockTimeMs       atomic.Int64      // EWMA of block-to-block wall-clock interval (ms); default 12 000
@@ -265,7 +265,7 @@ func New(
 		pending:                 NewPendingSubPool(PendingSubPool, cfg.PendingSubPoolLimit),
 		baseFee:                 NewSubPool(BaseFeeSubPool, cfg.BaseFeeSubPoolLimit),
 		queued:                  NewSubPool(QueuedSubPool, cfg.QueuedSubPoolLimit),
-		queuedSendersToRefresh:  make(map[uint64]uint64),
+		sendersToRecheck:        make(map[uint64]uint64),
 		newPendingTxns:          newTxns,
 		_stateCache:             cache,
 		senders:                 newSendersBatch(tracedSenders),
@@ -677,7 +677,6 @@ func (p *TxPool) forgetUnusedSenders(ids []uint64) {
 		if p.all.hasTxns(id) {
 			continue
 		}
-		delete(p.queuedSendersToRefresh, id)
 		delete(p.senderLastActivity, id)
 		if addr, ok := p.senders.senderID2Addr[id]; ok {
 			delete(p.senders.senderID2Addr, id)
@@ -2429,8 +2428,7 @@ func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView,
 			sendersToRefresh[senderID] = 0
 		}
 	} else {
-		// Refresh senders admitted into queued since the previous block.
-		maps.Copy(sendersToRefresh, p.queuedSendersToRefresh)
+		maps.Copy(sendersToRefresh, p.sendersToRecheck)
 	}
 
 	for senderID := range sendersWithActivity {
@@ -2448,13 +2446,13 @@ func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView,
 			return announcements, err
 		}
 	}
-	maps.DeleteFunc(p.queuedSendersToRefresh, func(_ uint64, requiredVersion uint64) bool {
+	maps.DeleteFunc(p.sendersToRecheck, func(_ uint64, requiredVersion uint64) bool {
 		return requiredVersion <= stateVersion
 	})
 	if stateVersion < stateChanges.StateVersionId {
 		for senderID := range sendersWithActivity {
 			if p.all.hasTxns(senderID) {
-				p.queuedSendersToRefresh[senderID] = max(p.queuedSendersToRefresh[senderID], stateChanges.StateVersionId)
+				p.sendersToRecheck[senderID] = max(p.sendersToRecheck[senderID], stateChanges.StateVersionId)
 			}
 		}
 	}
@@ -2613,7 +2611,7 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 func (p *TxPool) addQueued(mt *metaTxn, reason string) {
 	p.queued.Add(mt, reason, p.logger)
 	id := mt.TxnSlot.SenderID
-	p.queuedSendersToRefresh[id] = max(p.queuedSendersToRefresh[id], p.lastAnnouncedVersion)
+	p.sendersToRecheck[id] = max(p.sendersToRecheck[id], p.lastAnnouncedVersion)
 }
 
 // discardLocked removes the entry from the pool indexes and queues its database
@@ -2629,7 +2627,7 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 	p.deletedTxns = append(p.deletedTxns, mt)
 	p.all.delete(mt, reason, p.logger)
 	if !p.all.hasTxns(mt.TxnSlot.SenderID) {
-		delete(p.queuedSendersToRefresh, mt.TxnSlot.SenderID)
+		delete(p.sendersToRecheck, mt.TxnSlot.SenderID)
 	}
 	p.discardReasonsLRU.Add(hashStr, reason)
 	if mt.TxnSlot.HasBlobs() {
@@ -3534,7 +3532,6 @@ func (p *TxPool) flushLocked(tx kv.RwTx) (err error) {
 		id := mt.TxnSlot.SenderID
 		idHash := mt.TxnSlot.IDHash[:]
 		if !p.all.hasTxns(id) {
-			delete(p.queuedSendersToRefresh, id)
 			delete(p.senderLastActivity, id)
 			addr, ok := p.senders.senderID2Addr[id]
 			if ok {

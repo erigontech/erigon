@@ -229,7 +229,7 @@ func TestDiscardedQueuedSenderIsNotMarkedForRefresh(t *testing.T) {
 	reasons, err := pool.AddLocalTxns(ctx, txns)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.QueuedPoolOverflow}, reasons)
-	require.NotContains(t, pool.queuedSendersToRefresh, txn.SenderID)
+	require.NotContains(t, pool.sendersToRecheck, txn.SenderID)
 	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{2}, 0), TxnSlots{}, TxnSlots{}, TxnSlots{}))
 }
 
@@ -267,10 +267,10 @@ func TestQueuedSenderMarksFollowCommittedTip(t *testing.T) {
 	}
 
 	require.Empty(t, cache.reads)
-	require.Empty(t, pool.queuedSendersToRefresh)
+	require.Empty(t, pool.sendersToRecheck)
 }
 
-func TestDiscardedSenderMarkDoesNotSurviveFlush(t *testing.T) {
+func TestPrecommitBlockDoesNotMarkDiscardedSender(t *testing.T) {
 	ctx, pool, _, db := newTestPool(t)
 	sender := common.Address{1}
 	initial := newBlockChangeForAccounts(common.Hash{1}, 0, sender)
@@ -296,11 +296,9 @@ func TestDiscardedSenderMarkDoesNotSurviveFlush(t *testing.T) {
 	discard.StateVersionId = committedPoolTestVersion(t, ctx, db) + 1
 	require.NoError(t, pool.OnNewBlock(ctx, discard, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 	require.Zero(t, pool.queued.Len())
-	require.NotContains(t, pool.queuedSendersToRefresh, txn.SenderID)
-	pool.queuedSendersToRefresh[txn.SenderID] = discard.StateVersionId
+	require.NotContains(t, pool.sendersToRecheck, txn.SenderID)
 	_, err = pool.flushNoFsync(ctx)
 	require.NoError(t, err)
-	require.NotContains(t, pool.queuedSendersToRefresh, txn.SenderID)
 	require.NotContains(t, pool.senders.senderID2Addr, txn.SenderID)
 
 	next := newBlockChangeForAccounts(common.Hash{3}, 0)
