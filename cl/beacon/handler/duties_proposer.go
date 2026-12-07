@@ -107,7 +107,7 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 				return nil
 			}
 			advanceEpoch := a.proposerAdvanceEpoch(stateEpoch, epoch)
-			if !copyState && a.proposerAdvanceNeeded(s.Version(), targetVersion, stateEpoch, epoch, false) &&
+			if !copyState && advanceEpoch == stateEpoch+1 && a.proposerAdvanceNeeded(s.Version(), targetVersion, stateEpoch, epoch, false) &&
 				a.beaconChainCfg.GetCurrentStateVersion(advanceEpoch) >= clparams.FuluVersion {
 				headAdvance, advanceRoot, advanceSlot = true, headRoot, advanceEpoch*a.beaconChainCfg.SlotsPerEpoch
 				return nil
@@ -209,15 +209,13 @@ func (a *ApiHandler) prepareProposerDutiesForTarget(duties []proposerDuties, s *
 	return nil, fillProposerDutiesFromState(duties, s, epoch, expectedSlot)
 }
 
-// proposerAdvanceNeeded reports whether the duties of epoch cannot be read from a state of sVersion at stateEpoch.
+// proposerAdvanceNeeded reports whether the duties of epoch are served from a copy of a state of sVersion at stateEpoch
+// advanced toward epoch.
 func (a *ApiHandler) proposerAdvanceNeeded(sVersion, targetVersion clparams.StateVersion, stateEpoch, epoch uint64, recent bool) bool {
 	if targetVersion.After(sVersion) {
 		return true
 	}
-	if targetVersion.Before(sVersion) {
-		sVersion = targetVersion
-	}
-	if sVersion >= clparams.FuluVersion {
+	if targetVersion >= clparams.FuluVersion {
 		return epoch > stateEpoch+a.beaconChainCfg.MinSeedLookahead
 	}
 	return stateEpoch < epoch && (recent || epoch <= stateEpoch+a.beaconChainCfg.MinSeedLookahead+1)

@@ -209,8 +209,7 @@ func (a *ApiHandler) PostEthV1ValidatorDutiesPtc(w http.ResponseWriter, r *http.
 			if epoch < stateEpoch+2 && !advanceIntoFork {
 				return fillDuties(s, headRoot, headSlot)
 			}
-			// The epoch transition computes the PTC of the requested epoch. It is read after the head-state view is released,
-			// from the precomputed next-epoch state or from an advanced copy.
+			// The epoch transition computes the PTC of the requested epoch.
 			needAdvance = true
 			advancedHeadRoot, advancedHeadSlot = headRoot, headSlot
 			advancedToSlot = (stateEpoch + 1) * a.beaconChainCfg.SlotsPerEpoch
