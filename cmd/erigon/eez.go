@@ -370,7 +370,7 @@ func newComposer(ctx context.Context, chainConfig *chain.Config, cfg *eez.Sequen
 		if err != nil {
 			return nil, nil, nil, nil, fmt.Errorf("%w: %w", eez.ErrConfig, err)
 		}
-		client.Logger = logger
+		client.Logger = logger.New("proofSystem", a.ProofSystem, "attester", a.Address)
 		prover.Members = append(prover.Members, &prove.Member{ProofSystem: a.ProofSystem, Attester: a.Address, Client: client})
 		proofSystems = append(proofSystems, a.ProofSystem)
 	}
