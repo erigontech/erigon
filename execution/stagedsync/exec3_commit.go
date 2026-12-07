@@ -139,12 +139,13 @@ func (pe *parallelExecutor) finishBlock(ctx context.Context, be *blockExecutor, 
 // drainCommitsToExit processes the results that arrived before the stop, then returns the exec loop's error.
 func (pe *parallelExecutor) drainCommitsToExit(ctx context.Context) error {
 	pe.commit(nil)
-	for o := range pe.commits.outcomes {
+	for {
+		o := <-pe.commits.outcomes
 		if o.err != nil {
 			return o.err
 		}
 		if o.done {
-			break
+			return nil
 		}
 		if o.block != nil {
 			pe.RLock()
@@ -161,5 +162,4 @@ func (pe *parallelExecutor) drainCommitsToExit(ctx context.Context) error {
 		}
 		pe.drainCommits()
 	}
-	return pe.execLoopExitCheck(ctx, "ctx-done-drain: no more results")
 }

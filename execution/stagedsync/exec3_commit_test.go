@@ -2,14 +2,20 @@ package stagedsync
 
 import (
 	"context"
+	"errors"
+	"runtime"
 	"testing"
 	"time"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/exec"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 type nopRollbackTx struct{ kv.TemporalTx }
@@ -98,6 +104,34 @@ func TestExecLoopHoldsOneRequestWhileWorkerOwnsQueue(t *testing.T) {
 	require.NoError(t, <-done)
 }
 
+func TestExecLoopDeliversFinishedBlockBeforeFailingRequest(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	pe := &parallelExecutor{cancelWorkers: func() {}, cancelExecLoop: cancel}
+	pe.logger, pe.applyTx = log.New(), nopRollbackTx{}
+	pe.execRequests = make(chan *execRequest, 1)
+	pe.commits = newCommitQueue(ctx)
+	pe.commits.owned = true // a worker owns the queue and is busy
+	applyResults := make(chan applyResult, 1)
+	consumers := newResultStream()
+	consumers.register("applyResults", applyResults)
+	pe.blockExecutors = map[uint64]*blockExecutor{1: newBlockExec(1, common.Hash{}, nil, nil, consumers, false, nil)}
+	unsigned := &types.LegacyTx{CommonTx: types.CommonTx{GasLimit: 21000}} // its sender recovery fails
+	pe.execRequests <- &execRequest{blockNum: 2, blockContext: &exec.BlockContext{
+		Header: &types.Header{Number: *uint256.NewInt(2)}, Config: chain.AllProtocolChanges, Txs: types.Transactions{unsigned},
+	}}
+	done := make(chan error, 1)
+	go func() { done <- pe.execLoop(ctx) }()
+	require.Eventually(t, func() bool { return len(pe.execRequests) == 0 }, 5*time.Second, time.Millisecond)
+
+	storageErr := errors.New("storage error")
+	pe.commits.handOver(commitOutcome{block: &blockResult{BlockNum: 1, Err: storageErr}})
+	<-done
+
+	require.Len(t, applyResults, 1, "block 1's result did not reach the apply loop")
+	require.ErrorIs(t, (<-applyResults).(*blockResult).Err, storageErr)
+}
+
 func TestCommitQueueKeepsCapacityWhenEmptied(t *testing.T) {
 	pe := &parallelExecutor{commits: newCommitQueue(t.Context())}
 	q := pe.commits
@@ -147,6 +181,7 @@ func TestOwnDuringHandOverAsksForNoExtraHandOver(t *testing.T) {
 				case <-q.outcomes:
 					received = true
 				default:
+					runtime.Gosched()
 				}
 			}
 			pe.drainCommits()

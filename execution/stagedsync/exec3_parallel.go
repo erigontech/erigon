@@ -1052,12 +1052,6 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 			}
 			blockResult = o.block
 		}
-		if request != nil {
-			if err := pe.processRequest(request, pe.commits.tx); err != nil {
-				return err
-			}
-			request = nil
-		}
 
 		if blockResult != nil {
 			pe.RLock()
@@ -1168,6 +1162,12 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 					return err
 				}
 			}
+		}
+		if request != nil {
+			if err := pe.processRequest(request, pe.commits.tx); err != nil {
+				return err
+			}
+			request = nil
 		}
 		pe.drainCommits()
 	}
