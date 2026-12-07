@@ -1432,12 +1432,16 @@ func TestTraceAddressesRecordEveryEnteredFrame(t *testing.T) {
 	addr := func(a uint64) accounts.Address {
 		return accounts.InternAddress(common.BytesToAddress(uint256.NewInt(a).Bytes()))
 	}
-	top, inner, lib, reverter, destructor := addr(0xaa), addr(0xbb), addr(0xcc), addr(0xdd), addr(0xee)
+	top, inner, lib, reverter, destructor, creator := addr(0xaa), addr(0xbb), addr(0xcc), addr(0xdd), addr(0xee), addr(0xf0)
+	revertingInit := []byte{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT)}
+	created := accounts.InternAddress(types.CreateAddress(creator.Value(), 0))
+	created2 := accounts.InternAddress(types.CreateAddress2(creator.Value(), uint256.NewInt(1).Bytes32(), accounts.InternCodeHash(crypto.Keccak256Hash(revertingInit))))
 	codes := map[accounts.Address][]byte{
 		top: program.New().
 			Call(nil, 0xbb, 0, 0, 0, 0, 0).Op(vm.POP).
 			Call(nil, 0xdd, 0, 0, 0, 0, 0).Op(vm.POP).
 			Call(nil, 0xee, 0, 0, 0, 0, 0).Op(vm.POP).
+			Call(nil, 0xf0, 0, 0, 0, 0, 0).Op(vm.POP).
 			Push(0).Push(0).Push(1).Op(vm.CREATE).Op(vm.POP). // no balance for the value
 			Bytes(),
 		inner: program.New().
@@ -1448,6 +1452,11 @@ func TestTraceAddressesRecordEveryEnteredFrame(t *testing.T) {
 		lib:        program.New().Op(vm.STOP).Bytes(),
 		reverter:   program.New().Push0().Push0().Op(vm.REVERT).Bytes(),
 		destructor: program.New().Selfdestruct(0xff).Bytes(),
+		creator: program.New().
+			Push(0).Push(0).Push(0).Op(vm.CREATE).Op(vm.POP).
+			Mstore(revertingInit, 0).
+			Push(1).Push(len(revertingInit)).Push(0).Push(0).Op(vm.CREATE2).Op(vm.POP).
+			Bytes(),
 	}
 	// Amsterdam, Osaka, Shanghai: the last two forward a CREATE that fails on balance, Shanghai has the pre-EIP-6780 SELFDESTRUCT.
 	for _, forks := range []int{0, 1, 4} {
@@ -1475,13 +1484,13 @@ func TestTraceAddressesRecordEveryEnteredFrame(t *testing.T) {
 		withHooksFroms, withHooksTos := run(&tracing.Hooks{OnEnterV2: func(_ int, _ byte, from, to accounts.Address, _ bool, _ []byte, _ mdgas.MdGas, _ uint256.Int, _ []byte) {
 			froms[from], tos[to] = struct{}{}, struct{}{}
 		}})
-		for _, a := range []accounts.Address{inner, lib, reverter, destructor, addr(0x4), addr(0xff)} {
+		for _, a := range []accounts.Address{inner, lib, reverter, destructor, addr(0x4), addr(0xff), creator, created, created2} {
 			require.Contains(t, tos, a)
 		}
 		if forks == 0 {
-			require.Len(t, tos, 7)
+			require.Len(t, tos, 10)
 		} else {
-			require.Len(t, tos, 8, "the forwarded CREATE that fails on balance is entered too")
+			require.Len(t, tos, 11, "the forwarded CREATE that fails on balance is entered too")
 		}
 		require.Equal(t, froms, withHooksFroms)
 		require.Equal(t, tos, withHooksTos)

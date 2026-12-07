@@ -965,21 +965,52 @@ func TestFrameTransactionOpcodeStateFailureIsFatal(t *testing.T) {
 	require.ErrorIs(t, err, readErr)
 }
 
-// Without a tracer, the trace index still records a frame that fails before its EVM call and a skipped frame.
+// The trace index records the frame entries an enter hook sees: the transaction root, default EOA verification,
+// a skipped frame and a frame that fails before its EVM call.
 func TestFrameTransactionRecordsTraceAddresses(t *testing.T) {
 	t.Parallel()
-	evm, tx := frameTestEnv(t)
-	failed, skipped := common.HexToAddress("0x2000"), common.HexToAddress("0x3000")
-	tx.Frames = []types.Frame{
-		{Mode: types.FrameSender, Target: &failed, Limits: mdgas.MdGas{Execution: 1}},
-		{Mode: types.FrameSender, Target: &skipped, Limits: mdgas.MdGas{Execution: 1}},
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	failure, skipped, starved := common.HexToAddress("0x3000"), common.HexToAddress("0x4000"), common.HexToAddress("0x5000")
+	run := func(hooks *tracing.Hooks) (froms, tos map[accounts.Address]struct{}) {
+		evm, tx := frameTestEnv(t)
+		ts := evm.TransactionState()
+		tx.SenderAddress = sender
+		require.NoError(t, ts.SetBalance(accounts.InternAddress(sender), *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
+		require.NoError(t, ts.SetCode(accounts.InternAddress(failure), []byte{0x5f, 0x5f, 0xfd}, tracing.CodeChangeUnspecified))
+		tx.Frames = []types.Frame{
+			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 100}},
+			{Mode: types.FrameSender, Flags: types.FrameAtomicBatch, Target: &failure, Limits: mdgas.MdGas{Execution: 10_000}},
+			{Mode: types.FrameSender, Target: &skipped, Limits: mdgas.MdGas{Execution: 10_000}},
+			{Mode: types.FrameSender, Target: &starved, Limits: mdgas.MdGas{Execution: 1}},
+		}
+		tx.Signatures = []types.FrameSignature{{Scheme: types.FrameSignatureSecp256k1, Signature: make([]byte, 65)}}
+		hash := tx.SigningHash(nil)
+		sig, err := crypto.Sign(hash[:], key)
+		require.NoError(t, err)
+		tx.Signatures[0].Signature = append([]byte{sig[64]}, sig[:64]...)
+		config := evm.Config()
+		config.Tracer = hooks
+		evm.ResetBetweenBlocks(evm.Context, evm.TxContext, ts, config, evm.ChainRules())
+		evm.RecordTraceAddresses()
+		result, err := applyFrameTest(t, evm, tx)
+		require.NoError(t, err)
+		require.Equal(t, []uint64{1, 0, 2, 0}, []uint64{
+			result.FrameReceipts[0].Status, result.FrameReceipts[1].Status, result.FrameReceipts[2].Status, result.FrameReceipts[3].Status,
+		})
+		return evm.TakeTraceAddresses()
 	}
-	evm.FrameContext = evm.TransactionState().NewFrameContext(tx, uint256.Int{})
-	evm.RecordTraceAddresses()
-	_, _, err := evm.ExecuteTransactionFrame()
-	require.ErrorIs(t, err, vm.ErrOutOfGas)
-	evm.TraceSkippedFrame(1)
-	froms, tos := evm.TakeTraceAddresses()
-	require.Equal(t, map[accounts.Address]struct{}{accounts.InternAddress(tx.SenderAddress): {}}, froms)
-	require.Equal(t, map[accounts.Address]struct{}{accounts.InternAddress(failed): {}, accounts.InternAddress(skipped): {}}, tos)
+	froms, tos := map[accounts.Address]struct{}{}, map[accounts.Address]struct{}{}
+	withHooksFroms, withHooksTos := run(&tracing.Hooks{OnEnterV2: func(_ int, _ byte, from, to accounts.Address, _ bool, _ []byte, _ mdgas.MdGas, _ uint256.Int, _ []byte) {
+		froms[from], tos[to] = struct{}{}, struct{}{}
+	}})
+	for _, a := range []accounts.Address{vm.FrameEntryPoint, accounts.InternAddress(sender), accounts.InternAddress(failure), accounts.InternAddress(skipped), accounts.InternAddress(starved)} {
+		require.Contains(t, tos, a)
+	}
+	require.Equal(t, froms, withHooksFroms)
+	require.Equal(t, tos, withHooksTos)
+	withoutHooksFroms, withoutHooksTos := run(nil)
+	require.Equal(t, froms, withoutHooksFroms)
+	require.Equal(t, tos, withoutHooksTos)
 }
