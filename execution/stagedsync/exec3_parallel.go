@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"runtime"
 	"runtime/pprof"
 	"slices"
 	"sort"
@@ -2907,8 +2908,21 @@ func (be *blockExecutor) signalCommitted(tx int) {
 	delete(be.wakeAt, tx)
 	delete(be.wakeValidated, tx)
 	be.wakeMu.Unlock()
+	crit := false
 	for _, pt := range waiters {
 		be.pool.push(pt)
+		crit = crit || pt.tv.Index == tx+1
+	}
+	if len(waiters) > 0 {
+		loopYield(crit)
+	}
+}
+
+var probeLoopYield = dbg.EnvString("PROBE_LOOP_YIELD", "")
+
+func loopYield(crit bool) {
+	if probeLoopYield == "all" || probeLoopYield == "crit" && crit {
+		runtime.Gosched()
 	}
 }
 
@@ -2931,6 +2945,7 @@ func (be *blockExecutor) signalSelfLoopReexec(tx, target int) {
 		be.pool.pe.reruns[rerunInvalid].Add(1)
 		if !be.requeueAt(tx, target, pt, be.wakeAt) {
 			be.pool.push(pt)
+			loopYield(tx == be.frontier()+1)
 		}
 		return
 	}
@@ -2957,8 +2972,13 @@ func (be *blockExecutor) signalValidated(tx int) {
 	waiters := be.wakeValidated[tx]
 	delete(be.wakeValidated, tx)
 	be.wakeMu.Unlock()
+	crit := false
 	for _, pt := range waiters {
 		be.pool.push(pt)
+		crit = crit || pt.tv.Index == be.frontier()+1
+	}
+	if len(waiters) > 0 {
+		loopYield(crit)
 	}
 }
 
