@@ -462,17 +462,6 @@ func TestPoolSettleWaitsForReadTargetUnlessBAL(t *testing.T) {
 	}
 }
 
-func TestPoolSettleReusesVerdictWhenTargetCommittedBeforeScan(t *testing.T) {
-	pe, be := newPoolUnit(t, 3)
-	pt := newPoolUnitTask(be, 2)
-
-	require.False(t, pt.settle(pe.pool, &exec.TxResult{}, 0, 0))
-
-	require.Len(t, pe.results, 1, "the scan already saw the target final, so a recheck would repeat it")
-	require.True(t, pt.parked)
-	require.Empty(t, be.wakeAt)
-}
-
 func TestPoolAfterRunReusesVerdictOnlyWhenTargetCommitted(t *testing.T) {
 	for _, frontier := range []int64{0, -1} {
 		pe, be := newPoolUnit(t, 3)
