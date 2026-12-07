@@ -26,6 +26,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"os"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -2193,4 +2194,23 @@ func (ii *InvertedIndex) beginForTests() *InvertedIndexRoTx {
 	iit := &InvertedIndexRoTx{}
 	ii.initFilesRo(iit, iv)
 	return iit
+}
+
+func TestInvertedIndexFlushAllocatesForItsEntriesNotTheBatch(t *testing.T) {
+	db, ii := testDbAndInvertedIndex(t, 16)
+	tx := mdbxtest.BeginRw(t, db)
+	iit := ii.beginForTests()
+	defer iit.Close()
+	w := iit.NewWriter(db)
+	defer w.close()
+	w.prefetcher = newInvertedIndexPrefetcher(db, ii.ValuesTable, 1)
+	w.prefetchBatchSize = 65536
+	for i := range 8 {
+		require.NoError(t, w.Add([]byte{byte(i)}, uint64(i)))
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	require.NoError(t, w.Flush(t.Context(), tx))
+	runtime.ReadMemStats(&after)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(512<<10), "a flush of a few entries must not allocate a whole prefetch batch")
 }

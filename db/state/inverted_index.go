@@ -423,7 +423,7 @@ func (w *InvertedIndexBufferedWriter) loadIndex(ctx context.Context, chunks *iiC
 		return w.index.Load(nil, "", add, etl.TransformArgs{Quit: ctx.Done()})
 	}
 	defer w.prefetcher.close()
-	pairs := make([][2][]byte, 0, w.prefetchBatchSize)
+	var pairs [][2][]byte // grows with the entries: most flushes hold far fewer than a batch
 	flush := func() error {
 		if err := w.prefetcher.prefetch(ctx, pairs); err != nil {
 			w.logger.Warn("inverted index flush prefetch failed", "table", w.indexTable, "err", err)
