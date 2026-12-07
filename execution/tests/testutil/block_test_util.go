@@ -345,7 +345,10 @@ func (bt *BlockTest) runChecks(m *execmoduletester.ExecModuleTester) error {
 	if err != nil {
 		return err
 	}
+	return bt.validateCommitted(m, validBlocks)
+}
 
+func (bt *BlockTest) validateCommitted(m *execmoduletester.ExecModuleTester, validBlocks []btBlock) error {
 	tx, err := m.DB.BeginTemporalRo(m.Ctx)
 	if err != nil {
 		return err
@@ -355,7 +358,11 @@ func (bt *BlockTest) runChecks(m *execmoduletester.ExecModuleTester) error {
 	if err := bt.validateHeadAndPostState(m, tx); err != nil {
 		return err
 	}
-	return bt.validateImportedHeaders(tx, validBlocks, m)
+	head, err := m.BlockReader.CurrentBlock(tx)
+	if err != nil {
+		return err
+	}
+	return bt.validateImportedHeaders(tx, head, validBlocks, m)
 }
 
 func (bt *BlockTest) validateGenesis(m *execmoduletester.ExecModuleTester) error {
@@ -437,15 +444,9 @@ func (bt *BlockTest) headIsPoSBlock(i int) bool {
 // validateInView validates block i and checks the post-state in the view of its executed state.
 func (bt *BlockTest) validateInView(m *execmoduletester.ExecModuleTester, i int, validBlocks []btBlock) error {
 	b := bt.json.Blocks[i]
-	cb, err := b.decode()
+	cb, err := bt.prepareBlock(i, b)
 	if err != nil {
-		bt.Reject(i, nil, err.Error())
-		return fmt.Errorf("block RLP decoding failed when expected to succeed: %w", err)
-	}
-	accessList, dropped := b.accessList(cb.HeaderNoCopy())
-	cb = types.NewBlockFromNetwork(cb.HeaderNoCopy(), cb.Body(), accessList)
-	if accessList != nil || dropped {
-		bt.deliveredAccessLists.Store(cb.Hash(), dropped)
+		return err
 	}
 	if err := validateHeader(b.BlockHeader, cb.HeaderNoCopy()); err != nil {
 		return fmt.Errorf("deserialised block header validation failed: %w", err)
@@ -473,10 +474,16 @@ func (bt *BlockTest) validateInView(m *execmoduletester.ExecModuleTester, i int,
 		if err := bt.validatePostState(state.New(state.NewHistoryReaderV3(blockTx, lastTxNum+1))); err != nil {
 			return fmt.Errorf("post state validation failed: %w", err)
 		}
-		return bt.validateImportedHeaders(blockTx, append(validBlocks, b), m)
+		return bt.validateImportedHeaders(blockTx, cb, append(validBlocks, b), m)
 	})
 	if err != nil {
 		return err
+	}
+	if result.ValidationStatus == execmodule.ExecutionStatusTooFarAway {
+		if err := m.InsertChain(&blockgen.ChainPack{Blocks: []*types.Block{cb}, Headers: []*types.Header{cb.Header()}, TopBlock: cb}); err != nil {
+			return reject(err)
+		}
+		return bt.validateCommitted(m, append(validBlocks, b))
 	}
 	if result.ValidationStatus != execmodule.ExecutionStatusSuccess {
 		return reject(fmt.Errorf("validation status %s: %s", result.ValidationStatus, result.ValidationError))
@@ -554,20 +561,12 @@ func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester, blocks [
 	validBlocks := make([]btBlock, 0)
 	// insert the test blocks, which will execute all transaction
 	for bi, b := range blocks {
-		cb, err := b.decode()
+		cb, err := bt.prepareBlock(bi, b)
 		if err != nil {
-			bt.Reject(bi, nil, err.Error())
 			if b.BlockHeader == nil {
 				continue // OK - block is supposed to be invalid, continue with next block
-			} else {
-				return nil, fmt.Errorf("block RLP decoding failed when expected to succeed: %w", err)
 			}
-		}
-		// RLP decoding worked, try to insert into chain:
-		accessList, dropped := b.accessList(cb.HeaderNoCopy())
-		cb = types.NewBlockFromNetwork(cb.HeaderNoCopy(), cb.Body(), accessList)
-		if accessList != nil || dropped {
-			bt.deliveredAccessLists.Store(cb.Hash(), dropped)
+			return nil, err
 		}
 		chain := &blockgen.ChainPack{Blocks: []*types.Block{cb}, Headers: []*types.Header{cb.Header()}, TopBlock: cb}
 		var previousHead *types.Header
@@ -621,6 +620,30 @@ func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester, blocks [
 		validBlocks = append(validBlocks, b)
 	}
 	return validBlocks, nil
+}
+
+// prepareBlock decodes block i with its access list and runs the body checks
+// that precede insertion. A block the client rejects is recorded with Reject.
+func (bt *BlockTest) prepareBlock(i int, b btBlock) (*types.Block, error) {
+	cb, err := b.decode()
+	if err != nil {
+		bt.Reject(i, nil, err.Error())
+		return nil, fmt.Errorf("block RLP decoding failed when expected to succeed: %w", err)
+	}
+	accessList, dropped := b.accessList(cb.HeaderNoCopy())
+	cb = types.NewBlockFromNetwork(cb.HeaderNoCopy(), cb.Body(), accessList)
+	if accessList != nil || dropped {
+		bt.deliveredAccessLists.Store(cb.Hash(), dropped)
+	}
+	if err := cb.HashCheck(false); err != nil {
+		hash := cb.Hash()
+		bt.Reject(i, &hash, err.Error())
+		return nil, fmt.Errorf("block #%v insertion into chain failed: %w", cb.Number(), err)
+	}
+	if b.BlockHeader != nil && b.BlockHeader.Hash != cb.Hash() {
+		return nil, fmt.Errorf("block hash: want: %x have: %x", b.BlockHeader.Hash, cb.Hash())
+	}
+	return cb, nil
 }
 
 func (bt *BlockTest) preByzantiumReceiptHash(m *execmoduletester.ExecModuleTester, block *types.Block) (common.Hash, error) {
@@ -787,7 +810,7 @@ func (bt *BlockTest) validatePostState(statedb *state.TransactionState) error {
 	return nil
 }
 
-func (bt *BlockTest) validateImportedHeaders(tx kv.Tx, validBlocks []btBlock, m *execmoduletester.ExecModuleTester) error {
+func (bt *BlockTest) validateImportedHeaders(tx kv.Tx, head *types.Block, validBlocks []btBlock, m *execmoduletester.ExecModuleTester) error {
 	// to get constant lookup when verifying block headers by hash (some tests have many blocks)
 	bmap := make(map[common.Hash]btBlock, len(bt.json.Blocks))
 	for _, b := range validBlocks {
@@ -798,7 +821,7 @@ func (bt *BlockTest) validateImportedHeaders(tx kv.Tx, validBlocks []btBlock, m 
 	// block-by-block, so we can only validate imported headers after
 	// all blocks have been processed by BlockChain, as they may not
 	// be part of the longest chain until last block is imported.
-	for b, _ := m.BlockReader.CurrentBlock(tx); b != nil && b.NumberU64() != 0; {
+	for b := head; b != nil && b.NumberU64() != 0; {
 		if err := validateHeader(bmap[b.Hash()].BlockHeader, b.HeaderNoCopy()); err != nil {
 			return fmt.Errorf("imported block header validation failed: %w", err)
 		}
