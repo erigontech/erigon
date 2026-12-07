@@ -44,15 +44,19 @@ func saveReceiptBackfillProgress(tx kv.Putter, domain kv.Domain, next, target ui
 	return tx.Put(kv.TblPruningValsProg, receiptBackfillKey[domain], encodeRange(next, target))
 }
 
-// ResetReceiptBackfill discards the cleared tables' mutable undo records.
-// Snapshot data and its undo records below the files' end survive a reset.
+// ResetReceiptBackfill releases the selected domains' reservations so replay can
+// start at the end of the remaining files. Only undo records above those files are cleared.
 func ResetReceiptBackfill(ctx context.Context, tx kv.TemporalRwTx, domains []kv.Domain) error {
 	first := make(map[kv.Domain]kv.Step, len(domains))
 	for _, domain := range domains {
 		if !isReceiptDomain(domain) {
 			return fmt.Errorf("cannot reset receipt backfill in %s", domain)
 		}
-		first[domain] = kv.Step(tx.Debug().TxNumsInFiles(domain) / tx.Debug().StepSize())
+		dt := AggTx(tx).d[domain]
+		first[domain] = dt.FirstStepNotInFiles()
+		if err := tx.Delete(kv.TblPruningValsProg, snapshotStartKey(dt.d.ValuesTable)); err != nil {
+			return err
+		}
 		if err := saveReceiptBackfillProgress(tx, domain, 0, math.MaxUint64); err != nil {
 			return err
 		}

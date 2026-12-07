@@ -24,10 +24,9 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 )
 
-// Reads and pruning treat everything below the file end as frozen. firstTxNum
-// marks the first snapshot step. Receipt builders choose it from MDBX when reserving
-// the first file. Other domains track their earliest write until that reservation.
-// frozenEnd is the exclusive end protected from writes, even before publication.
+// With no receipt files, firstTxNum selects the first step to publish. Reads and
+// pruning treat everything below the file end as frozen, so writers must respect
+// frozenEnd (exclusive) as soon as the builder reserves the range.
 type snapshotStart struct {
 	firstTxNum, frozenEnd uint64
 }
@@ -48,20 +47,12 @@ func readSnapshotStart(tx kv.Tx, table string) (s snapshotStart, found bool, err
 	return s, found, err
 }
 
-// ResetSnapshotProgress clears the snapshot start and pruning bookmarks when a table is emptied.
-func ResetSnapshotProgress(tx kv.Putter, table string) error {
-	if err := InvalidatePruneProgress(tx, table); err != nil {
-		return err
-	}
-	return tx.Delete(kv.TblPruningValsProg, snapshotStartKey(table))
-}
-
 func (s snapshotStart) save(tx kv.RwTx, table string) error {
 	return tx.Put(kv.TblPruningValsProg, snapshotStartKey(table), encodeRange(s.firstTxNum, s.frozenEnd))
 }
 
 func (w *DomainBufferedWriter) checkSnapshotWrite(tx kv.RwTx) error {
-	s, found, err := readSnapshotStart(tx, w.valsTable)
+	s, _, err := readSnapshotStart(tx, w.valsTable)
 	if err != nil {
 		return err
 	}
@@ -69,20 +60,7 @@ func (w *DomainBufferedWriter) checkSnapshotWrite(tx kv.RwTx) error {
 	if end := max(s.frozenEnd, w.visibleEnd); first < end {
 		return fmt.Errorf("cannot write %s step %d: snapshot already covers txNums below %d", w.name, w.minWriteStep, end)
 	}
-	if isReceiptDomain(w.name) || (found && first >= s.firstTxNum) {
-		return nil
-	}
-	if !found {
-		// A non-receipt domain with existing rows and no recorded start keeps its genesis start.
-		key, err := kv.FirstKey(tx, w.valsTable)
-		if err != nil {
-			return err
-		}
-		if key != nil {
-			first = 0
-		}
-	}
-	return (snapshotStart{firstTxNum: first}).save(tx, w.valsTable)
+	return nil
 }
 
 // An unwind can remove a step's last value row while earlier receipts in its history
@@ -103,56 +81,46 @@ func (d *Domain) firstReceiptStepInDB(tx kv.Tx) (kv.Step, error) {
 	return min(first, kv.Step(binary.BigEndian.Uint64(historyKey)/d.stepSize)), nil
 }
 
-// A ready domain returns a reservation if the builder still needs to record it in MDBX.
-func (d *Domain) checkSnapshotStep(tx kv.Tx, next, step, buildEnd kv.Step) (bool, *snapshotStart, error) {
-	receipt := isReceiptDomain(d.Name)
-	if next != 0 && (step != next || !receipt) {
-		return step == next, nil, nil
+// A ready receipt step returns a reservation if the builder still needs to record it in MDBX.
+func (d *Domain) checkReceiptSnapshotStep(tx kv.Tx, next, step, buildEnd kv.Step) (bool, *snapshotStart, error) {
+	if next != 0 && step != next {
+		return false, nil, nil
 	}
-	s, found, err := readSnapshotStart(tx, d.ValuesTable)
+	s, _, err := readSnapshotStart(tx, d.ValuesTable)
 	if err != nil {
 		return false, nil, err
 	}
-	end := (step + 1).ToTxNum(d.stepSize)
-	var ready, reserved bool
-	switch {
-	case next != 0:
-		ready, reserved = true, s.frozenEnd >= end
-	case step == 0:
-		// An explicit backfill can start at zero until a late start is reserved.
-		ready = s.frozenEnd == 0 || s.firstTxNum < d.stepSize
-		reserved = found && s.firstTxNum == 0 && (!receipt || s.frozenEnd >= end)
-		s.firstTxNum = 0
-	case receipt && s.frozenEnd == 0:
-		first, err := d.firstReceiptStepInDB(tx)
-		if err != nil || step != first {
-			return false, nil, err
-		}
-		ready = true
-		s.firstTxNum = step.ToTxNum(d.stepSize)
-	default:
-		ready = found && kv.Step(s.firstTxNum/d.stepSize) == step
-		reserved = s.frozenEnd >= end
-	}
-	if !ready || (reserved && (!receipt || s.frozenEnd >= buildEnd.ToTxNum(d.stepSize))) {
-		return ready, nil, nil
-	}
-	if receipt {
-		through, err := d.receiptBuildEnd(tx, buildEnd)
-		if err != nil {
-			return false, nil, err
-		}
-		end = through.ToTxNum(d.stepSize)
-		if reserved && s.frozenEnd >= end {
-			return true, nil, nil
-		}
-		if through <= step {
-			return false, nil, nil
+	if next == 0 {
+		switch {
+		case s.frozenEnd != 0:
+			if step != kv.Step(s.firstTxNum/d.stepSize) {
+				return false, nil, nil
+			}
+		case step != 0:
+			// A backfill may start at zero. A late first file must include the oldest receipt.
+			first, readErr := d.firstReceiptStepInDB(tx)
+			if readErr != nil || step != first {
+				return false, nil, readErr
+			}
+			s.firstTxNum = step.ToTxNum(d.stepSize)
 		}
 	}
-	if step != 0 || receipt {
-		s.frozenEnd = end
+	reserved := s.frozenEnd >= (step + 1).ToTxNum(d.stepSize)
+	if reserved && s.frozenEnd >= buildEnd.ToTxNum(d.stepSize) {
+		return true, nil, nil
 	}
+	through, err := d.receiptBuildEnd(tx, buildEnd)
+	if err != nil {
+		return false, nil, err
+	}
+	end := through.ToTxNum(d.stepSize)
+	if reserved && s.frozenEnd >= end {
+		return true, nil, nil
+	}
+	if through <= step {
+		return false, nil, nil
+	}
+	s.frozenEnd = end
 	return true, &s, nil
 }
 
@@ -182,25 +150,32 @@ func (at *AggregatorRoTx) prepareBuildStep(ctx context.Context, db kv.RoDB, step
 			if step < next {
 				continue
 			}
-			ready, reservation, err := d.checkSnapshotStep(tx, next, step, end)
+			if !isReceiptDomain(d.Name) {
+				// Aligned state files must cover step zero before they can be published.
+				if step == next || (next == 0 && at.visible.unalignedDomain[id]) {
+					domains = append(domains, d)
+				}
+				continue
+			}
+			ready, reservation, err := d.checkReceiptSnapshotStep(tx, next, step, end)
 			if err != nil {
 				return fmt.Errorf("checking %s snapshot start: %w", d.Name, err)
 			}
 			if reservation != nil && !writable {
-				ready = step == 0 && !isReceiptDomain(d.Name)
+				ready = false
 			}
 			if !ready {
 				at.a.deferredDomainWarnings[id].Do(func() {
 					at.a.logger.Warn("[snapshots] domain snapshot deferred", "domain", d.Name,
 						"filesEndStep", next, "buildStep", step, "action", "finish backfilling the domain through this step")
 				})
-				if next != 0 && isReceiptDomain(d.Name) && !at.visible.unalignedDomain[id] {
+				if next != 0 && !at.visible.unalignedDomain[id] {
 					return errStepNotReady
 				}
 				continue
 			}
 			domains = append(domains, d)
-			if reservation != nil && writable {
+			if reservation != nil {
 				if rw == nil {
 					needsWrite = true
 				} else if err := reservation.save(rw, d.ValuesTable); err != nil {

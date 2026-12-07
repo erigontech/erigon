@@ -619,14 +619,8 @@ func (dt *DomainRoTx) newWriter(db kv.RoDB, tmpdir string, discard bool) *Domain
 	}
 	// Receipt backfill can run behind execution. Even a writer that saw files
 	// must check for a newer reservation in its write transaction.
-	switch {
-	case isReceiptDomain(w.name):
-		w.checkWritesBefore = kv.NoStepBound
+	if isReceiptDomain(w.name) {
 		w.visibleEnd = dt.files.EndTxNum()
-	case len(dt.files) == 0:
-		w.checkWritesBefore = kv.NoStepBound
-	case dt.files[0].startTxNum != 0:
-		w.checkWritesBefore = kv.Step(dt.files[0].startTxNum/dt.stepSize) + 1
 	}
 	return w
 }
@@ -635,10 +629,9 @@ type DomainBufferedWriter struct {
 	values *etl.Collector
 	name   kv.Domain
 
-	discard           bool
-	checkWritesBefore kv.Step
-	minWriteStep      kv.Step
-	visibleEnd        uint64
+	discard      bool
+	minWriteStep kv.Step
+	visibleEnd   uint64
 
 	valsTable string
 
@@ -682,10 +675,7 @@ func (w *DomainBufferedWriter) flushValues(ctx context.Context, tx kv.RwTx) erro
 		return nil
 	}
 
-	if w.minWriteStep < w.checkWritesBefore {
-		if w.checkWritesBefore != kv.NoStepBound {
-			return fmt.Errorf("cannot write %s step %d: first snapshot starts at step %d", w.name, w.minWriteStep, w.checkWritesBefore-1)
-		}
+	if isReceiptDomain(w.name) {
 		if err := w.checkSnapshotWrite(tx); err != nil {
 			return err
 		}
@@ -718,7 +708,7 @@ func (w *DomainBufferedWriter) addValue(k, value []byte, step kv.Step) error {
 	if w.discard {
 		return nil
 	}
-	if w.checkWritesBefore != 0 && (w.values == nil || step < w.minWriteStep) {
+	if isReceiptDomain(w.name) && (w.values == nil || step < w.minWriteStep) {
 		w.minWriteStep = step
 	}
 	w.aux = append(binary.BigEndian.AppendUint64(w.aux[:0], ^uint64(step)), value...)

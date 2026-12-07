@@ -562,9 +562,9 @@ func StageCustomTraceReset(ctx context.Context, db kv.TemporalRwDB, produce Prod
 	if err := backup.ClearTables(ctx, db, tx, tables...); err != nil {
 		return err
 	}
-	// The rebuilt tables need a fresh snapshot start and fresh pruning bookmarks.
+	// A rebuilt table may contain rows below its old pruning bookmark.
 	for _, table := range tables {
-		if err := dbstate.ResetSnapshotProgress(tx, table); err != nil {
+		if err := dbstate.InvalidatePruneProgress(tx, table); err != nil {
 			return err
 		}
 	}

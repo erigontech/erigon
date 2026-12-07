@@ -118,6 +118,7 @@ func TestCustomTraceResetRespectsRemainingReceiptFiles(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
 			db := temporaltest.NewTestDB(t, dirs, temporaltest.WithStepSize(size))
 			agg := db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
+			agg.EnableDomain(kv.RCacheDomain)
 			tx, doms := temporaltest.NewTestTxSD(t, db)
 			require.NoError(t, rawtemporaldb.AppendReceiptMetadata(doms.AsPutDel(tx), 1, 21_000, 0, 1))
 			hash := common.Hash{1}
@@ -132,10 +133,11 @@ func TestCustomTraceResetRespectsRemainingReceiptFiles(t *testing.T) {
 			agg.WaitForFiles()
 			files := agg.BeginFilesRo()
 			require.EqualValues(t, size, files.TxNumsInFiles(kv.ReceiptDomain))
+			require.EqualValues(t, size, files.TxNumsInFiles(kv.RCacheDomain))
 			files.Close()
 			if tc.filesEnd == 0 {
 				agg.CloseFilesNoReopen()
-				require.NoError(t, app.DeleteStateSnapshots(app.DeleteStateSnapshotsArgs{Dirs: dirs, DomainNames: []string{"receipt"}, StepRange: "0+"}))
+				require.NoError(t, app.DeleteStateSnapshots(app.DeleteStateSnapshotsArgs{Dirs: dirs, DomainNames: []string{"receipt", "rcache"}, StepRange: "0+"}))
 				require.NoError(t, agg.ReloadFiles())
 			}
 			require.NoError(t, stagedsync.StageCustomTraceReset(ctx, db, stagedsync.Produce{ReceiptDomain: true}))
@@ -148,6 +150,10 @@ func TestCustomTraceResetRespectsRemainingReceiptFiles(t *testing.T) {
 				require.True(t, found)
 				if tc.filesEnd == 0 {
 					require.Empty(t, diff[kv.ReceiptDomain])
+					require.Zero(t, tx.Debug().TxNumsInFiles(kv.RCacheDomain))
+					cache, beginErr := dbstate.BeginReceiptBackfill(tx, []kv.Domain{kv.RCacheDomain}, 2*size)
+					require.NoError(t, beginErr)
+					require.EqualValues(t, size, cache.FirstTxNum(), "resetting receipts must keep the receipt cache reservation")
 				} else {
 					require.Equal(t, frozen, diff[kv.ReceiptDomain])
 				}
