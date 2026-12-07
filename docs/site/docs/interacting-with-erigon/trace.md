@@ -316,18 +316,18 @@ A reverted `create` frame deploys no contract, so its `result` has the `call` sh
 
 ### Amsterdam fields
 
-From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep reporting execution gas only, except at the frame transaction root (see [Frame transactions](#frame-transactions)), and some objects carry state-gas members:
+From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep reporting execution gas only, and some objects carry state-gas members:
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `action.stateGasReservoir` | QUANTITY | (`call` and `create` actions) State gas available to the frame at entry, also when it is `0x0`. |
+| `action.stateGasReservoir` | QUANTITY | (`call` and `create` actions) State gas available to the frame at entry, also when it is `0x0`. At a frame transaction root, the sum of the frame state gas limits, which the root `gas` also includes. |
 | `result.stateGasUsed` | Signed QUANTITY | (`call` and `create` results) Net state gas used by the frame; it can be negative (for example `"-0x5"`). |
 | `vmTrace` `ops[].stateGasCost` | Integer | State gas charged by the operation, when not zero. |
 | `vmTrace` `ops[].ex.stateUsed` | Integer | State gas remaining after the operation, when not zero. |
 
 ### Frame transactions
 
-For an EIP-8141 frame transaction, the trace has a synthetic root `call` frame with one child per frame. The root `gas` is the transaction gas limit and the root `gasUsed` is the `gasUsed` of the receipt; each child reports the gas of its frame receipt. The root `stateGasReservoir` is the sum of the frame state gas limits, which the root `gas` also includes. A frame that was skipped has the error `"frame skipped"` and `result: null`. In `vmTrace`, the root has one operation per frame with code: its `pc` is the frame index and it has no `op`.
+For an EIP-8141 frame transaction, the trace has a synthetic root `call` frame with one child per frame. The root `gas` is the transaction gas limit and the root `gasUsed` is the `gasUsed` of the receipt; each child reports the gas of its frame receipt. A frame that was skipped has the error `"frame skipped"` and `result: null`. In `vmTrace`, the root has one operation per frame with code: its `pc` is the frame index and it has no `op`.
 
 ### State diff
 

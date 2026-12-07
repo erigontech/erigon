@@ -2936,10 +2936,13 @@ func TestOeTracerStateGasAfterCall(t *testing.T) {
 	child := accounts.InternAddress(common.HexToAddress("0x1000"))
 	require.NoError(t, ibs.SetCode(parent, []byte{
 		byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0),
+		byte(vm.PUSH2), 0x10, 0x00, byte(vm.GAS), byte(vm.CALL), byte(vm.POP),
+		byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH1), 1, byte(vm.PUSH0), byte(vm.PUSH0),
 		byte(vm.PUSH2), 0x10, 0x00, byte(vm.GAS), byte(vm.CALL), byte(vm.POP), byte(vm.STOP),
 	}, tracing.CodeChangeUnspecified))
+	// The slot is the calldata size, so each call creates a new slot.
 	require.NoError(t, ibs.SetCode(child, []byte{
-		byte(vm.PUSH1), 1, byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.STOP),
+		byte(vm.PUSH1), 1, byte(vm.CALLDATASIZE), byte(vm.SSTORE), byte(vm.STOP),
 	}, tracing.CodeChangeUnspecified))
 	result := &TraceCallResult{VmTrace: &VmTrace{}}
 	tracer := &OeTracer{r: result}
@@ -2948,12 +2951,12 @@ func TestOeTracerStateGasAfterCall(t *testing.T) {
 		chain.AllProtocolChanges, vm.Config{Tracer: hooks})
 	hooks.OnTxStart(env.GetVMContext(), nil, accounts.ZeroAddress)
 	_, remaining, _, err := env.Call(accounts.ZeroAddress, parent, nil,
-		mdgas.MdGas{Execution: 500_000, State: 2 * params.StateGasPerStorageSet}, uint256.Int{}, false)
+		mdgas.MdGas{Execution: 500_000, State: 3 * params.StateGasPerStorageSet}, uint256.Int{}, false)
 	require.NoError(t, err)
 	require.EqualValues(t, params.StateGasPerStorageSet, remaining.State)
-	require.Len(t, result.Trace, 2)
-	for _, frame := range result.Trace {
-		require.Equal(t, new(hexutil.Uint64(2*params.StateGasPerStorageSet)), frame.Action.(*CallTraceAction).StateGas, "a call passes its whole reservoir")
+	require.Len(t, result.Trace, 3)
+	for i, reservoir := range []uint64{3, 3, 2} {
+		require.EqualValues(t, reservoir*params.StateGasPerStorageSet, *result.Trace[i].Action.(*CallTraceAction).StateGas, "frame %d gets the remaining reservoir", i)
 	}
 	call := result.VmTrace.Ops[len(result.VmTrace.Ops)-3]
 	require.Equal(t, "CALL", call.Op)

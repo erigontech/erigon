@@ -163,7 +163,7 @@ func (a *CallTraceAction) marshalFastJSONTo(s *jsonstream.Stream) {
 	s.Field("callType").WriteString(a.CallType)
 	ethjson.Quantity256(s, "gas", (*uint256.Int)(&a.Gas))
 	if a.StateGas != nil {
-		jsonstream.Text(s, "stateGasReservoir", a.StateGas)
+		ethjson.Quantity(s, "stateGasReservoir", *a.StateGas)
 	}
 	ethjson.Data(s, "input", a.Input)
 	ethjson.Data(s, "to", a.To[:])
@@ -190,7 +190,7 @@ func (a *CreateTraceAction) marshalFastJSONTo(s *jsonstream.Stream) {
 	s.Field("creationMethod").WriteString(a.CreationMethod)
 	ethjson.Quantity256(s, "gas", (*uint256.Int)(&a.Gas))
 	if a.StateGas != nil {
-		jsonstream.Text(s, "stateGasReservoir", a.StateGas)
+		ethjson.Quantity(s, "stateGasReservoir", *a.StateGas)
 	}
 	ethjson.Data(s, "init", a.Init)
 	ethjson.Quantity256(s, "value", (*uint256.Int)(&a.Value))

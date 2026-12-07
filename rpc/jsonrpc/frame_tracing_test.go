@@ -667,13 +667,13 @@ func TestFrameParityTracerStateGas(t *testing.T) {
 	evm, tx := frameTraceTestEnv(t)
 	target := accounts.InternAddress(*tx.Frames[1].Target)
 	require.NoError(t, evm.TransactionState().SetCode(target, program.New().Sstore(0, 1).Op(vm.STOP).Bytes(), tracing.CodeChangeUnspecified))
-	tx.Frames[1].Limits = mdgas.MdGas{Execution: 100_000, State: params.StateGasPerStorageSet}
+	const verifyStateLimit, senderStateLimit = 1_000, params.StateGasPerStorageSet
+	tx.Frames[0].Limits.State = verifyStateLimit
+	tx.Frames[1].Limits = mdgas.MdGas{Execution: 100_000, State: senderStateLimit}
 	result, receipt := traceParityFrame(t, evm, tx, true)
 	require.Equal(t, hexutil.U256(*uint256.NewInt(tx.GetGasLimit())), result.Trace[0].Action.(*CallTraceAction).Gas)
 	require.Equal(t, (*hexutil.U256)(uint256.NewInt(receipt.GasUsed)), result.Trace[0].Result.(*TraceResult).GasUsed)
-	_, _, limits, err := tx.GasLimits()
-	require.NoError(t, err)
-	require.Equal(t, new(hexutil.Uint64(limits.State)), result.Trace[0].Action.(*CallTraceAction).StateGas)
+	require.Equal(t, new(hexutil.Uint64(verifyStateLimit+senderStateLimit)), result.Trace[0].Action.(*CallTraceAction).StateGas)
 	child := result.Trace[2]
 	require.Equal(t, hexutil.U256(*uint256.NewInt(tx.Frames[1].Limits.Execution)), child.Action.(*CallTraceAction).Gas)
 	require.Equal(t, new(hexutil.Uint64(tx.Frames[1].Limits.State)), child.Action.(*CallTraceAction).StateGas)
