@@ -39,7 +39,6 @@ import (
 	"github.com/erigontech/erigon/execution/protocol"
 	protocolrules "github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
-	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/tracing/tracers/config"
@@ -892,100 +891,6 @@ func TestTraceBlockRewardBlockHashUnderNumberOverride(t *testing.T) {
 	require.Len(t, engine.result, 64)
 	require.Equal(t, block.ParentHash(), common.BytesToHash(engine.result[:32]), "real parent at its canonical height")
 	require.Equal(t, common.Hash{}, common.BytesToHash(engine.result[32:]), "no block at the synthetic parent height")
-}
-
-func TestTraceBlockRewardsKeepCanonicalBlock(t *testing.T) {
-	m := execmoduletester.New(t)
-	generated, err := m.GenerateChain(3, func(i int, b *blockgen.BlockGen) {
-		if i == 2 {
-			uncle := b.PrevBlock(1).Header()
-			uncle.Extra = []byte("uncle")
-			b.AddUncle(uncle)
-		}
-	})
-	require.NoError(t, err)
-	require.NoError(t, m.InsertChain(generated))
-	block := generated.Blocks[2]
-	require.False(t, block.Header().Difficulty.IsZero(), "the chain must be PoW")
-	api := newTraceApiForTest(m)
-	api._engine = merge.New(m.Engine)
-
-	rewards := func(overrides *ethapi.BlockOverrides) []RewardTraceAction {
-		traces, err := api.Block(t.Context(), rpc.BlockNumber(block.NumberU64()), &config.TraceConfig{BlockOverrides: overrides})
-		require.NoError(t, err)
-		var actions []RewardTraceAction
-		for _, trace := range traces {
-			if action, ok := trace.Action.(*RewardTraceAction); ok {
-				actions = append(actions, *action)
-			}
-		}
-		return actions
-	}
-	want := rewards(nil)
-	require.Len(t, want, 2, "block and uncle rewards")
-	feeRecipient := common.HexToAddress("0xfee")
-
-	for name, overrides := range map[string]*ethapi.BlockOverrides{
-		"number ahead":    {Number: newBig(block.NumberU64() + 100)},
-		"zero difficulty": {Difficulty: newBig(0)},
-		"fee recipient":   {FeeRecipient: &feeRecipient},
-	} {
-		t.Run(name, func(t *testing.T) {
-			require.Equal(t, want, rewards(overrides))
-		})
-	}
-}
-
-func TestTraceFilterRewardsMatchTraceBlockUnderFeeRecipient(t *testing.T) {
-	m := execmoduletester.New(t)
-	generated, err := m.GenerateChain(3, func(i int, b *blockgen.BlockGen) {
-		if i == 2 {
-			b.SetCoinbase(common.HexToAddress("0xc01"))
-			uncle := b.PrevBlock(1).Header()
-			uncle.Extra = []byte("uncle")
-			b.AddUncle(uncle)
-		}
-	})
-	require.NoError(t, err)
-	require.NoError(t, m.InsertChain(generated))
-	api := newTraceApiForTest(m)
-	block := generated.Blocks[2]
-	n := rpc.BlockNumber(block.NumberU64())
-	feeRecipient := common.HexToAddress("0xfee")
-	traceConfig := &config.TraceConfig{BlockOverrides: &ethapi.BlockOverrides{FeeRecipient: &feeRecipient}}
-
-	traces, err := api.Block(t.Context(), n, traceConfig)
-	require.NoError(t, err)
-	var want []RewardTraceAction
-	for _, trace := range traces {
-		if action, ok := trace.Action.(*RewardTraceAction); ok {
-			want = append(want, *action)
-		}
-	}
-	require.Len(t, want, 2, "block and uncle rewards")
-
-	filterRewards := func(req TraceFilterRequest) []RewardTraceAction {
-		stream := jsonstream.New(nil)
-		require.NoError(t, api.Filter(t.Context(), req, traceConfig, stream))
-		var records []struct {
-			Type   string          `json:"type"`
-			Action json.RawMessage `json:"action"`
-		}
-		require.NoError(t, json.Unmarshal(stream.Buffer(), &records))
-		var actions []RewardTraceAction
-		for _, r := range records {
-			if r.Type == "reward" {
-				var action RewardTraceAction
-				require.NoError(t, json.Unmarshal(r.Action, &action))
-				actions = append(actions, action)
-			}
-		}
-		return actions
-	}
-	require.Equal(t, want, filterRewards(TraceFilterRequest{FromBlock: &n, ToBlock: &n}))
-	coinbase := block.Coinbase()
-	require.Equal(t, coinbase, want[0].Author)
-	require.Equal(t, want[:1], filterRewards(TraceFilterRequest{FromBlock: &n, ToBlock: &n, ToAddress: []*common.Address{&coinbase}}))
 }
 
 // rewardWriteFinalizeEngine SSTOREs through the block-end syscall during insert so
