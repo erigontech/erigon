@@ -1066,3 +1066,12 @@ func TestGetHeaderAcceptsAResponseAboveTheSmallCallLimit(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, header)
 }
+
+func TestRelayDecodeErrorIsBounded(t *testing.T) {
+	field := strings.Repeat("x", 1<<20)
+	body := io.NopCloser(strings.NewReader(`{"version":"deneb","data":{"message":{"header":{"gas_limit":"` + field + `"}}}}`))
+	_, err := relayClientForTest(http.StatusOK, body).GetHeader(t.Context(), 123, common.HexToHash("0x1234567"),
+		newBytes48FromString("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"))
+	require.Error(t, err)
+	require.LessOrEqual(t, len(err.Error()), 2*maxBuilderErrorBodySize)
+}

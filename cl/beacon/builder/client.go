@@ -669,8 +669,10 @@ func httpCall[T any](ctx context.Context, client *http.Client, method, rawURL st
 		return &body, nil
 	}
 	if err := json.Unmarshal(bodyBytes, &body); err != nil {
-		log.Warn("[mev builder] json.Unmarshal error", "err", err, "content", string(bodyBytes[:min(len(bodyBytes), maxBuilderErrorBodySize)]))
-		return nil, err
+		msg := err.Error()
+		msg = msg[:min(len(msg), maxBuilderErrorBodySize)]
+		log.Warn("[mev builder] json.Unmarshal error", "err", msg, "content", string(bodyBytes[:min(len(bodyBytes), maxBuilderErrorBodySize)]))
+		return nil, errors.New(msg)
 	}
 	return &body, nil
 }
