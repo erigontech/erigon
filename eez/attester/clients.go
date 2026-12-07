@@ -102,7 +102,8 @@ type clients struct {
 	// warned limits the refusal warnings of the clients without a
 	// certificate, each a stream of its own, together.
 	warned *rate.Limiter
-	// ended limits the warnings of their streams ended for malformed requests.
+	// ended limits, together, the warnings of the streams without a
+	// certificate ended for malformed requests.
 	ended *rate.Limiter
 }
 
