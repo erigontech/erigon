@@ -148,13 +148,11 @@ func ApplyCallMessage(evm *vm.EVM, msg protocol.Message, engine rules.EngineRead
 
 func NewEVMBlockContextWithOverrides(ctx context.Context, engine rules.EngineReader, header *types.Header, tx kv.Getter,
 	reader dbservices.CanonicalReader, config *chain.Config, blockOverrides *ethapi2.BlockOverrides, blockHashOverrides ethapi2.BlockHashOverrides,
-) evmtypes.BlockContext {
+) (evmtypes.BlockContext, error) {
 	blockHashFunc := MakeBlockHashProvider(ctx, tx, reader, blockHashOverrides)
 	blockContext := protocol.NewEVMBlockContext(header, blockHashFunc, engine, accounts.NilAddress /* author */, config)
-	if blockOverrides != nil {
-		blockOverrides.OverrideBlockContext(&blockContext, blockHashOverrides)
-	}
-	return blockContext
+	err := blockOverrides.OverrideBlockContext(&blockContext, blockHashOverrides)
+	return blockContext, err
 }
 
 func NewEVMBlockContext(engine rules.EngineReader, header *types.Header, requireCanonical bool, tx kv.Getter,

@@ -301,9 +301,8 @@ func EmbeddedServices(ctx context.Context,
 	stateCache = localCache
 	if stateCache == nil {
 		stateCache = kvcache.NewSnapshotBatchCache()
+		subscribeToStateChangesLoop(ctx, stateDiffClient, stateCache)
 	}
-
-	subscribeToStateChangesLoop(ctx, stateDiffClient, stateCache)
 
 	directClient := direct.NewEthBackendClientDirect(ethBackendServer)
 
