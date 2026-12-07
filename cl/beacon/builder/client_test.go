@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 )
 
@@ -1068,10 +1069,39 @@ func TestGetHeaderAcceptsAResponseAboveTheSmallCallLimit(t *testing.T) {
 }
 
 func TestRelayDecodeErrorIsBounded(t *testing.T) {
+	var logs bytes.Buffer
+	previous := log.Root().GetHandler()
+	log.Root().SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
+	t.Cleanup(func() { log.Root().SetHandler(previous) })
+
 	field := strings.Repeat("x", 1<<20)
 	body := io.NopCloser(strings.NewReader(`{"version":"deneb","data":{"message":{"header":{"gas_limit":"` + field + `"}}}}`))
 	_, err := relayClientForTest(http.StatusOK, body).GetHeader(t.Context(), 123, common.HexToHash("0x1234567"),
 		newBytes48FromString("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"))
 	require.Error(t, err)
-	require.LessOrEqual(t, len(err.Error()), 2*maxBuilderErrorBodySize)
+	require.LessOrEqual(t, len(err.Error()), maxBuilderErrorBodySize)
+	require.NotContains(t, logs.String(), strings.Repeat("x", maxBuilderErrorBodySize))
+}
+
+func TestSubmitBlindedBlocksPayloadDecodeErrorIsBounded(t *testing.T) {
+	block := cltypes.NewSignedBlindedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
+	require.NoError(t, json.Unmarshal(mockBlindedBlockBytes, block))
+	field := strings.Repeat("x", 1<<20)
+	for _, version := range []string{"deneb", "electra", "fulu"} {
+		t.Run(version, func(t *testing.T) {
+			body := io.NopCloser(strings.NewReader(`{"version":"` + version + `","data":{"execution_payload":{"gas_limit":"` + field + `"}}}`))
+			_, _, _, err := relayClientForTest(http.StatusOK, body).SubmitBlindedBlocks(t.Context(), block)
+			require.Error(t, err)
+			require.LessOrEqual(t, len(err.Error()), maxBuilderErrorBodySize)
+		})
+	}
+}
+
+func TestRequestExecutionPayloadBidDecodeErrorIsBounded(t *testing.T) {
+	client := publicBuilderTestClient(mockRoundTripper(func(r *http.Request) (*http.Response, error) {
+		return builderTestResponse(r, http.StatusOK, `{"version":"gloas","data":{"message":{"blob_kzg_commitments":[],"gas_limit":"`+strings.Repeat("x", 64<<10)+`"}}}`, http.Header{"Eth-Consensus-Version": {"gloas"}}), nil
+	}))
+	_, err := client.RequestExecutionPayloadBid(t.Context(), "https://builder.example", 12, common.Hash{2}, common.Hash{3}, common.Bytes48{1}, validBuilderRequestAuth(), 750*time.Millisecond)
+	require.Error(t, err)
+	require.LessOrEqual(t, len(err.Error()), maxBuilderErrorBodySize+len("decode execution payload bid: "))
 }
