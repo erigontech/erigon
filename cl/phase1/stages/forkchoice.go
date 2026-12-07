@@ -66,20 +66,22 @@ type forkChoiceUpdate struct {
 	beaconHead, head, safe, finalized common.Hash
 }
 
-func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head forkchoice.ForkChoiceNode, headSlot uint64) error {
+// notifyServicesOfHead sends the head's FCU and returns the head node it was sent for, which from Gloas is re-read
+// under the execution head lock and may carry a newer payload status than the selected one.
+func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head forkchoice.ForkChoiceNode, headSlot uint64) (forkchoice.ForkChoiceNode, error) {
 	headRoot := head.Root
 	headVersion := cfg.beaconCfg.GetCurrentStateVersion(headSlot / cfg.beaconCfg.SlotsPerEpoch)
 	engine := cfg.forkChoice.Engine()
 	if engine != nil && cfg.safeUpdatePending && headForkChoiceUpdate(cfg, head) == cfg.lastFailedForkChoice {
 		if delay := time.Until(cfg.forkChoiceRetryAt); delay > 0 {
 			if err := common.Sleep(ctx, delay); err != nil {
-				return err
+				return head, err
 			}
 		}
 	}
-	_, update, fcuErr, err := sendHeadForkChoiceUpdate(ctx, logger, cfg, head, headVersion)
+	head, update, fcuErr, err := sendHeadForkChoiceUpdate(ctx, logger, cfg, head, headVersion)
 	if err != nil {
-		return err
+		return head, err
 	}
 	switch {
 	case engine == nil:
@@ -102,7 +104,7 @@ func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head
 		case errors.Is(fcuErr, execution_client.ErrForkChoiceUpdateSyncing):
 			logger.Debug("[Caplin] forkchoice update deferred", "head", headRoot, "err", fcuErr)
 		default:
-			return fmt.Errorf("failed to run forkchoice: %w", fcuErr)
+			return head, fmt.Errorf("failed to run forkchoice: %w", fcuErr)
 		}
 	}
 	// The stage's payload decision may differ from the poll that woke it.
@@ -117,7 +119,7 @@ func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head
 	); err2 != nil {
 		logger.Warn("Could not set status", "err", err2)
 	}
-	return nil
+	return head, nil
 }
 
 func headForkChoiceUpdate(cfg *Cfg, head forkchoice.ForkChoiceNode) forkChoiceUpdate {
@@ -159,7 +161,7 @@ func sendHeadForkChoiceUpdate(ctx context.Context, logger log.Logger, cfg *Cfg, 
 
 // updateCanonicalChainInTheDatabase marks the chain from headRoot back to a canonical
 // block or the trusted anchor as canonical, once the required block indices are available.
-func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, head forkchoice.ForkChoiceNode, cfg *Cfg) (forkSlot uint64, reorged bool, reorgEvent *beaconevents.ChainReorgData, err error) {
+func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, head forkchoice.ForkChoiceNode, cfg *Cfg) (forkSlot uint64, reorged bool, err error) {
 	headRoot := head.Root
 	type canonicalEntry struct {
 		slot uint64
@@ -174,22 +176,22 @@ func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, head forkcho
 	// leave any canonical ancestors from the old fork unchanged.
 	storedSlot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, headRoot)
 	if err != nil {
-		return 0, false, nil, fmt.Errorf("failed to read block slot by block root: %w", err)
+		return 0, false, fmt.Errorf("failed to read block slot by block root: %w", err)
 	}
 	if storedSlot == nil && headRoot != anchorRoot {
-		return 0, false, nil, fmt.Errorf("%w for %s", errBlockIndicesPending, headRoot)
+		return 0, false, fmt.Errorf("%w for %s", errBlockIndicesPending, headRoot)
 	}
 
 	// Read the current canonical block root for the given slot
 	currentCanonical, err := beacon_indicies.ReadCanonicalBlockRoot(tx, currentSlot)
 	if err != nil {
-		return 0, false, nil, fmt.Errorf("failed to read canonical block root: %w", err)
+		return 0, false, fmt.Errorf("failed to read canonical block root: %w", err)
 	}
 
 	// Capture the actual old canonical tip before any mutations.
 	oldHeadSlot, oldHeadRoot, err := beacon_indicies.ReadCanonicalHead(tx)
 	if err != nil {
-		return 0, false, nil, fmt.Errorf("failed to read canonical head: %w", err)
+		return 0, false, fmt.Errorf("failed to read canonical head: %w", err)
 	}
 
 	// List of new canonical chain entries
@@ -201,20 +203,20 @@ func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, head forkcho
 
 		// Read the parent block root
 		if currentRoot, err = beacon_indicies.ReadParentBlockRoot(tx, currentRoot); err != nil {
-			return 0, false, nil, fmt.Errorf("failed to read parent block root: %w", err)
+			return 0, false, fmt.Errorf("failed to read parent block root: %w", err)
 		}
 
 		// Read the slot for the current block root
 		if newFoundSlot, err = beacon_indicies.ReadBlockSlotByBlockRoot(tx, currentRoot); err != nil {
-			return 0, false, nil, fmt.Errorf("failed to read block slot by block root: %w", err)
+			return 0, false, fmt.Errorf("failed to read block slot by block root: %w", err)
 		}
 		if newFoundSlot == nil {
 			if currentRoot != anchorRoot {
-				return 0, false, nil, fmt.Errorf("%w for %s", errBlockIndicesPending, currentRoot)
+				return 0, false, fmt.Errorf("%w for %s", errBlockIndicesPending, currentRoot)
 			}
 			header, ok := cfg.forkChoice.GetHeader(anchorRoot)
 			if !ok {
-				return 0, false, nil, fmt.Errorf("anchor header is not available for %s", anchorRoot)
+				return 0, false, fmt.Errorf("anchor header is not available for %s", anchorRoot)
 			}
 			newFoundSlot = &header.Slot
 		}
@@ -224,7 +226,7 @@ func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, head forkcho
 		// Read the canonical block root for the new slot
 		currentCanonical, err = beacon_indicies.ReadCanonicalBlockRoot(tx, currentSlot)
 		if err != nil {
-			return 0, false, nil, fmt.Errorf("failed to read canonical block root: %w", err)
+			return 0, false, fmt.Errorf("failed to read canonical block root: %w", err)
 		}
 
 		// Append the current slot and root to the list of reconnection roots
@@ -233,19 +235,19 @@ func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, head forkcho
 
 	// Truncate the canonical chain at the current slot
 	if err := beacon_indicies.TruncateCanonicalChain(tx, currentSlot); err != nil {
-		return 0, false, nil, fmt.Errorf("failed to truncate canonical chain: %w", err)
+		return 0, false, fmt.Errorf("failed to truncate canonical chain: %w", err)
 	}
 
 	// Mark the new canonical chain segments in reverse order
 	for _, reconnectionRoot := range slices.Backward(reconnectionRoots) {
 		if err := beacon_indicies.MarkRootCanonical(tx, reconnectionRoot.slot, reconnectionRoot.root); err != nil {
-			return 0, false, nil, fmt.Errorf("failed to mark root canonical: %w", err)
+			return 0, false, fmt.Errorf("failed to mark root canonical: %w", err)
 		}
 	}
 
 	// Mark the head slot and root as canonical
 	if err := beacon_indicies.MarkRootCanonical(tx, headSlot, headRoot); err != nil {
-		return 0, false, nil, fmt.Errorf("failed to mark root canonical: %w", err)
+		return 0, false, fmt.Errorf("failed to mark root canonical: %w", err)
 	}
 
 	// A reorg occurred if the fork point (currentSlot) is strictly below the
@@ -256,12 +258,12 @@ func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, head forkcho
 		oldStateRoot, err := beacon_indicies.ReadStateRootByBlockRoot(tx, oldHeadRoot)
 		if err != nil {
 			log.Warn("failed to read state root by block root", "err", err, "block_root", oldHeadRoot)
-			return currentSlot, true, nil, nil
+			return currentSlot, true, nil
 		}
 		newStateRoot, err := beacon_indicies.ReadStateRootByBlockRoot(tx, headRoot)
 		if err != nil {
 			log.Warn("failed to read state root by block root", "err", err, "block_root", headRoot)
-			return currentSlot, true, nil, nil
+			return currentSlot, true, nil
 		}
 		reorgDepth := uint64(0)
 		if oldHeadSlot > currentSlot {
@@ -271,7 +273,7 @@ func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, head forkcho
 		if cfg.forkChoice != nil {
 			executionOptimistic = cfg.forkChoice.IsNodeOptimistic(head)
 		}
-		reorgEvent = &beaconevents.ChainReorgData{
+		reorgEvent := &beaconevents.ChainReorgData{
 			Slot:                headSlot,
 			Depth:               reorgDepth,
 			OldHeadBlock:        oldHeadRoot,
@@ -281,9 +283,10 @@ func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, head forkcho
 			Epoch:               headSlot / cfg.beaconCfg.SlotsPerEpoch,
 			ExecutionOptimistic: executionOptimistic,
 		}
+		cfg.emitter.State().SendChainReorg(reorgEvent)
 	}
 
-	return currentSlot, reorged, reorgEvent, nil
+	return currentSlot, reorged, nil
 }
 
 func currentHeadSnapshot(store forkchoice.ForkChoiceStorageReader, isGloas bool) func() (common.Hash, uint64, string, bool, error) {
@@ -539,7 +542,7 @@ func saveFinalizedStateOnDiskIfNeeded(fc forkchoice.ForkChoiceStorageReader, bea
 
 // postForkchoiceOperations performs the post fork choice operations such as updating the head state, producing and caching attestation data,
 // these sets of operations can take as long as they need to run, as by-now we are already synced.
-func postForkchoiceOperations(ctx context.Context, tx kv.RwTx, logger log.Logger, cfg *Cfg, headSlot uint64, headRoot common.Hash) error {
+func postForkchoiceOperations(tx kv.RwTx, logger log.Logger, cfg *Cfg, headSlot uint64, headRoot common.Hash) error {
 	headEventEmitted := emitHeadEventBeforeStateCopy(cfg.beaconCfg, cfg.forkChoice, cfg.emitter, headSlot, headRoot)
 	cfg.blobDownloader.SetHeadSlot(headSlot)
 	if err := beacon_indicies.WriteHighestFinalized(tx, cfg.forkChoice.FinalizedSlot()); err != nil {
@@ -668,10 +671,13 @@ func doForkchoiceRoutine(ctx context.Context, logger log.Logger, cfg *Cfg, args 
 	waitNotified := func() error { return nil }
 	if publishHeadBeforeExecution(cfg.beaconCfg, cfg.forkChoice, headRoot, headSlot) {
 		done := make(chan error, 1)
-		go func() { done <- notifyServicesOfHead(ctx, logger, cfg, head, headSlot) }()
+		go func() {
+			_, err := notifyServicesOfHead(ctx, logger, cfg, head, headSlot)
+			done <- err
+		}()
 		waitNotified = sync.OnceValue(func() error { return <-done })
 		defer func() { _ = waitNotified() }()
-	} else if err := notifyServicesOfHead(ctx, logger, cfg, head, headSlot); err != nil {
+	} else if head, err = notifyServicesOfHead(ctx, logger, cfg, head, headSlot); err != nil {
 		if errors.Is(err, errHeadSuperseded) {
 			cfg.forkChoiceSuperseded = true
 			return nil
@@ -685,7 +691,7 @@ func doForkchoiceRoutine(ctx context.Context, logger log.Logger, cfg *Cfg, args 
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer tx.Rollback()
-	forkSlot, reorged, reorgEvent, err := updateCanonicalChainInTheDatabase(tx, headSlot, head, cfg)
+	forkSlot, reorged, err := updateCanonicalChainInTheDatabase(tx, headSlot, head, cfg)
 	if err != nil {
 		if errors.Is(err, errBlockIndicesPending) {
 			cfg.forkChoiceWaitingForIndices = true
@@ -697,12 +703,9 @@ func doForkchoiceRoutine(ctx context.Context, logger log.Logger, cfg *Cfg, args 
 		}
 		return fmt.Errorf("failed to update canonical chain in the database: %w", err)
 	}
-	if reorgEvent != nil {
-		cfg.emitter.State().SendChainReorg(reorgEvent)
-	}
 
 	// Any reorg event, and possibly the head event, are already out, so a superseded pass still commits and the next pass moves past it.
-	if err := postForkchoiceOperations(ctx, tx, logger, cfg, headSlot, headRoot); err != nil {
+	if err := postForkchoiceOperations(tx, logger, cfg, headSlot, headRoot); err != nil {
 		if !errors.Is(err, errHeadSuperseded) {
 			return fmt.Errorf("failed to post forkchoice operations: %w", err)
 		}

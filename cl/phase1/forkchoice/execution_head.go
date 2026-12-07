@@ -54,7 +54,7 @@ func (f *ForkChoiceStore) GetHeadExecutionHash(head ForkChoiceNode) common.Hash 
 	return f.GetEth1Hash(head.Root)
 }
 
-// LockExecutionHead orders the head's execution hash resolution and FCU, head-state installs, and attestation data caching.
+// LockExecutionHead orders the head's execution hash resolution and FCU, head-state installs, and publication's attestation data caching.
 func (f *ForkChoiceStore) LockExecutionHead(ctx context.Context) (unlock func(), err error) {
 	if err := f.executionHeadLock.Acquire(ctx, 1); err != nil {
 		return nil, err

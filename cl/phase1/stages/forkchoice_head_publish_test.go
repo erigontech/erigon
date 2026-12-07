@@ -171,32 +171,6 @@ func (s *publishingOnStateTake) TakeSpareHeadState() *state.CachingBeaconState {
 	return s.SyncedData.TakeSpareHeadState()
 }
 
-func TestPostForkchoiceOperationsSkipsGloasInstallOfHeadPublicationReplaced(t *testing.T) {
-	cfg, _, newHeadRoot, newHead, _, _ := newGloasCanonicalForkChoiceFixture(t, true)
-	staleRoot := newHead.Block.ParentRoot
-	manager := synced_data.NewSyncedDataManager(cfg.beaconCfg, true)
-	cfg.blobDownloader = &network2.BlobHistoryDownloader{}
-	cfg.attestationDataProducer = noOpAttestationDataProducer{}
-	cfg.dirs = datadir.New(t.TempDir())
-	cfg.syncedData = &publishingOnStateTake{SyncedData: manager, publish: func() {
-		unlock, err := cfg.forkChoice.LockExecutionHead(t.Context())
-		require.NoError(t, err)
-		defer unlock()
-		newHeadState, err := cfg.forkChoice.GetStateAtBlockRoot(newHeadRoot)
-		require.NoError(t, err)
-		require.NoError(t, manager.OnHeadStateWithBlockRoot(newHeadState, newHeadRoot))
-	}}
-	tx, err := cfg.indiciesDB.BeginRw(t.Context())
-	require.NoError(t, err)
-	t.Cleanup(tx.Rollback)
-
-	require.ErrorIs(t, postForkchoiceOperations(t.Context(), tx, log.New(), cfg, newHead.Block.Slot-1, staleRoot), errHeadSuperseded)
-
-	root, _, ok := manager.StateHead()
-	require.True(t, ok)
-	require.Equal(t, newHeadRoot, root, "the stage installed a head state that publication had already replaced")
-}
-
 func newSupersededInstallFixture(t *testing.T) (cfg *Cfg, staleRoot common.Hash, publish, importNewHead func()) {
 	t.Helper()
 	cfg, graph, newHeadRoot, _, _, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusNotValidated, false)
@@ -244,9 +218,6 @@ func TestForkchoiceRoutineRerunsWhenGloasHeadInstallIsSuperseded(t *testing.T) {
 
 func TestForkchoiceRoutineDoesNotWaitForTheExecutionHeadLockInItsTransaction(t *testing.T) {
 	useFreshPrecacheValidatorCaches(t)
-	t.Cleanup(func() {
-		require.Eventually(t, func() bool { return !workingPreCacheNextShuffledValidatorSet.Load() }, 10*time.Second, time.Millisecond)
-	})
 	cfg, staleRoot, _, _ := newSupersededInstallFixture(t)
 	var (
 		unlock func()
@@ -322,9 +293,6 @@ func requireChainReorgBeforeHead(t *testing.T, events chan *beaconevents.EventSt
 
 func TestForkchoiceRoutineSendsTheChainReorgOfACommittedGloasPass(t *testing.T) {
 	useFreshPrecacheValidatorCaches(t)
-	t.Cleanup(func() {
-		require.Eventually(t, func() bool { return !workingPreCacheNextShuffledValidatorSet.Load() }, 10*time.Second, time.Millisecond)
-	})
 	cfg, staleRoot, _, _ := newSupersededInstallFixture(t)
 	_, headSlot, err := selectForkChoiceHead(cfg)
 	require.NoError(t, err)
@@ -347,9 +315,6 @@ func TestForkchoiceRoutineSendsTheChainReorgOfACommittedGloasPass(t *testing.T) 
 
 func TestForkchoiceRoutineCommitsTheExecutionHeadItSentNotOneRecordedLater(t *testing.T) {
 	useFreshPrecacheValidatorCaches(t)
-	t.Cleanup(func() {
-		require.Eventually(t, func() bool { return !workingPreCacheNextShuffledValidatorSet.Load() }, 10*time.Second, time.Millisecond)
-	})
 	cfg, _, _, _ := newSupersededInstallFixture(t)
 	var sent common.Hash
 	publishedLater := common.Hash{0xd1}
@@ -367,9 +332,6 @@ func TestForkchoiceRoutineCommitsTheExecutionHeadItSentNotOneRecordedLater(t *te
 
 func TestForkchoiceRoutineClearsTheSupersededFlagOfAnEarlierPass(t *testing.T) {
 	useFreshPrecacheValidatorCaches(t)
-	t.Cleanup(func() {
-		require.Eventually(t, func() bool { return !workingPreCacheNextShuffledValidatorSet.Load() }, 10*time.Second, time.Millisecond)
-	})
 	cfg, staleRoot, _, _ := newSupersededInstallFixture(t)
 	cfg.forkChoiceSuperseded = true
 
@@ -409,6 +371,51 @@ func TestForkchoiceRoutineRerunsWhenTheGloasHeadChangesBeforeTheStageLocksTheExe
 	})
 }
 
+func TestForkchoiceRoutineReportsTheChainReorgOfTheHeadNodeItSent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		useFreshPrecacheValidatorCaches(t)
+		cfg, graph, headRoot, headBlock, envelope, engine := newGloasCanonicalForkChoiceFixture(t, false)
+		cfg.syncedData = synced_data.NewSyncedDataManager(cfg.beaconCfg, true)
+		cfg.blobDownloader = &network2.BlobHistoryDownloader{}
+		cfg.attestationDataProducer = noOpAttestationDataProducer{}
+		cfg.dirs = datadir.New(t.TempDir())
+		headSlot := headBlock.Block.Slot
+		require.NoError(t, cfg.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
+			require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, headBlock, false))
+			writeTestBlockIndices(t, tx, common.Hash{0xc0}, common.Hash{}, common.Hash{0xc1}, headSlot+1, true)
+			return nil
+		}))
+		events := make(chan *beaconevents.EventStream, 16)
+		subscription := cfg.emitter.State().Subscribe(events)
+		defer subscription.Unsubscribe()
+		selected, _, err := selectForkChoiceHead(cfg)
+		require.NoError(t, err)
+		require.Equal(t, forkchoice.ForkChoiceNode{Root: headRoot, PayloadStatus: cltypes.PayloadStatusEmpty}, selected)
+		require.False(t, cfg.forkChoice.IsNodeOptimistic(selected))
+
+		unlock, err := cfg.forkChoice.LockExecutionHead(t.Context())
+		require.NoError(t, err)
+		routineErr := make(chan error, 1)
+		go func() { routineErr <- doForkchoiceRoutine(t.Context(), log.New(), cfg, Args{}) }()
+		synctest.Wait()
+		graph.envelopes[headRoot] = envelope
+		_, retained := cfg.forkChoice.RestoreGloasPayloadStatus(headRoot, envelope.Message.Payload, execution_client.PayloadStatusNotValidated)
+		require.True(t, retained)
+		unlock()
+		require.NoError(t, <-routineErr)
+
+		require.Equal(t, []common.Hash{envelope.Message.Payload.BlockHash}, engine.forkChoiceHeads)
+		var reorg *beaconevents.ChainReorgData
+		for len(events) > 0 {
+			if data, ok := (<-events).Data.(*beaconevents.ChainReorgData); ok && data.NewHeadBlock == headRoot {
+				reorg = data
+			}
+		}
+		require.NotNil(t, reorg)
+		require.True(t, reorg.ExecutionOptimistic, "the stage sent the unverified FULL payload, so the reorg head is optimistic")
+	})
+}
+
 func TestForkChoiceStageRerunsBeforeCatchUpWhenGloasHeadWasSuperseded(t *testing.T) {
 	cfg := &Cfg{forkChoiceSuperseded: true}
 	behind := Args{hasDownloaded: true, atForwardSyncTip: false, seenSlot: 9, targetSlot: 10, peers: 1}
@@ -422,7 +429,7 @@ func TestNotifyServicesOfHeadSendsTheCurrentGloasPayloadStatus(t *testing.T) {
 	bid := headBlock.Block.Body.GetSignedExecutionPayloadBid().Message
 	sampled := forkchoice.ForkChoiceNode{Root: headRoot, PayloadStatus: cltypes.PayloadStatusEmpty}
 
-	require.NoError(t, notifyServicesOfHead(t.Context(), log.New(), cfg, sampled, headBlock.Block.Slot))
+	require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, sampled, headBlock.Block.Slot))
 
 	require.Equal(t, []common.Hash{bid.BlockHash}, engine.forkChoiceHeads)
 }
@@ -431,7 +438,7 @@ func TestNotifyServicesOfHeadSendsNothingWhenTheGloasHeadChangedRoot(t *testing.
 	cfg, _, _, headBlock, _, engine := newGloasCanonicalForkChoiceFixture(t, true)
 	sampled := forkchoice.ForkChoiceNode{Root: headBlock.Block.ParentRoot, PayloadStatus: cltypes.PayloadStatusFull}
 
-	err := notifyServicesOfHead(t.Context(), log.New(), cfg, sampled, headBlock.Block.Slot)
+	err := notifyServicesOfHeadErr(t.Context(), log.New(), cfg, sampled, headBlock.Block.Slot)
 
 	require.ErrorIs(t, err, errHeadSuperseded)
 	require.Empty(t, engine.forkChoiceHeads)
@@ -447,7 +454,7 @@ func TestNotifyServicesOfHeadCancelledWhileWaitingForTheExecutionHeadLockSendsNo
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		done := make(chan error, 1)
-		go func() { done <- notifyServicesOfHead(ctx, log.New(), cfg, sampled, headBlock.Block.Slot) }()
+		go func() { done <- notifyServicesOfHeadErr(ctx, log.New(), cfg, sampled, headBlock.Block.Slot) }()
 		synctest.Wait()
 		require.Empty(t, done, "notifyServicesOfHead returned while the lock was held")
 

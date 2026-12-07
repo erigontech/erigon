@@ -3556,12 +3556,7 @@ func (a *ApiHandler) storeBlockAndBlobs(
 	if _, err := a.attestationProducer.ProduceAndCacheAttestationData(headState, headRoot, block.Block.Slot); err != nil {
 		return err
 	}
-	if isGloas {
-		err = a.syncedData.OnOwnedHeadStateWithBlockRoot(headState, headRoot)
-	} else {
-		err = a.syncedData.OnHeadStateWithBlockRoot(headState, headRoot)
-	}
-	if err != nil {
+	if err := a.syncedData.OnOwnedHeadStateWithBlockRoot(headState, headRoot); err != nil {
 		return fmt.Errorf("failed to update synced data: %w", err)
 	}
 

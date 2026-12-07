@@ -73,6 +73,7 @@ type preparationExecutionClient struct {
 	forkChoiceFinalized   []common.Hash
 	forkChoiceSafe        []common.Hash
 	forkChoiceErr         error
+	afterForkChoice       func()
 	productionID          []byte
 	collectedID           []byte
 	startPayloadBuildHook func()
@@ -94,6 +95,9 @@ func (c *preparationExecutionClient) ForkChoiceUpdate(ctx context.Context, final
 		return nil, c.forkChoiceErr
 	}
 	id, err := c.ExecutionClientDirect.ForkChoiceUpdate(ctx, finalized, safe, head, attrs, version)
+	if c.afterForkChoice != nil {
+		c.afterForkChoice()
+	}
 	if attrs != nil {
 		c.productionID = bytes.Clone(id)
 	}
@@ -1447,9 +1451,13 @@ func TestStoreBlockAndBlobsDoesNotRollBackSameRootFullHead(t *testing.T) {
 			},
 		}
 
+		fixture.engine.afterForkChoice = func() { fixture.module.ExecModule.WaitIdle(t.Context()) }
+		callsBefore := len(fixture.engine.forkChoiceHeads)
+
 		require.NoError(t, publishGloasIntegrationBlock(t, fixture, block, slot))
 		require.NoError(t, <-stageDone)
 
+		require.Equal(t, []common.Hash{bid.ParentBlockHash, bid.BlockHash}, fixture.engine.forkChoiceHeads[callsBefore:])
 		requireCommittedExecutionHead(t, fixture, bid.BlockHash)
 	})
 }

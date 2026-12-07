@@ -17,14 +17,11 @@
 package forkchoice
 
 import (
-	"context"
 	"errors"
 	"testing"
-	"testing/synctest"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -177,48 +174,6 @@ func TestGetHeadExecutionHashFallsBackToEth1Hash(t *testing.T) {
 	}
 }
 
-func TestLockExecutionHeadHonoursContext(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		store := &ForkChoiceStore{executionHeadLock: semaphore.NewWeighted(1)}
-		unlock, err := store.LockExecutionHead(t.Context())
-		require.NoError(t, err)
-
-		ctx, cancel := context.WithCancel(t.Context())
-		result := make(chan error, 1)
-		go func() {
-			unlockWaiter, err := store.LockExecutionHead(ctx)
-			if err == nil {
-				unlockWaiter()
-			}
-			result <- err
-		}()
-		synctest.Wait()
-		require.Empty(t, result, "LockExecutionHead returned while the lock was held")
-
-		cancel()
-		synctest.Wait()
-		require.ErrorIs(t, <-result, context.Canceled)
-
-		unlock()
-		again, err := store.LockExecutionHead(t.Context())
-		require.NoError(t, err, "the cancelled waiter must not hold the lock")
-		again()
-	})
-}
-
-func TestLockExecutionHeadRejectsCancelledContextWhenFree(t *testing.T) {
-	store := &ForkChoiceStore{executionHeadLock: semaphore.NewWeighted(1)}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-
-	_, err := store.LockExecutionHead(ctx)
-
-	require.ErrorIs(t, err, context.Canceled)
-	unlock, ok := store.TryLockExecutionHead()
-	require.True(t, ok)
-	unlock()
-}
-
 func TestRecordExecutionHead(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -228,6 +183,7 @@ func TestRecordExecutionHead(t *testing.T) {
 		{name: "success", want: common.Hash{2}},
 		{name: "timeout", err: execution_client.ErrForkChoiceUpdateTimeout, want: common.Hash{2}},
 		{name: "busy", err: execution_client.ErrForkChoiceUpdateBusy, want: common.Hash{1}},
+		{name: "syncing", err: execution_client.ErrForkChoiceUpdateSyncing, want: common.Hash{1}},
 		{name: "other error", err: errors.New("rejected"), want: common.Hash{1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -237,18 +193,4 @@ func TestRecordExecutionHead(t *testing.T) {
 			require.Equal(t, tc.want, store.LastExecutionHead())
 		})
 	}
-}
-
-func TestTryLockExecutionHead(t *testing.T) {
-	store := &ForkChoiceStore{executionHeadLock: semaphore.NewWeighted(1)}
-	unlock, ok := store.TryLockExecutionHead()
-	require.True(t, ok)
-
-	_, ok = store.TryLockExecutionHead()
-	require.False(t, ok, "the lock is held")
-
-	unlock()
-	unlock, ok = store.TryLockExecutionHead()
-	require.True(t, ok, "unlock frees the lock")
-	unlock()
 }

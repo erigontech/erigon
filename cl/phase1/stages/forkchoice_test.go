@@ -312,7 +312,7 @@ func startPostForkchoiceWithBlockedCopy(t *testing.T, blocker *blockingStateCopy
 	blocker.armed.Store(true)
 	done := make(chan error, 1)
 	go func() {
-		done <- postForkchoiceOperations(t.Context(), tx, log.New(), fixture.cfg, fixture.headState.Slot(), fixture.headRoot)
+		done <- postForkchoiceOperations(tx, log.New(), fixture.cfg, fixture.headState.Slot(), fixture.headRoot)
 		close(done)
 	}()
 	t.Cleanup(func() {
@@ -650,7 +650,7 @@ func TestNotifyServicesOfHeadPreGloasDoesNotLockExecutionHead(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	require.NoError(t, notifyServicesOfHead(ctx, log.New(), fixture.cfg, head, headSlot))
+	require.NoError(t, notifyServicesOfHeadErr(ctx, log.New(), fixture.cfg, head, headSlot))
 	require.Equal(t, executionHash, fixture.cfg.forkChoice.LastExecutionHead())
 }
 
@@ -951,7 +951,7 @@ func TestPostForkchoiceOperationsDoesNotInvertSyncedDataLockOrder(t *testing.T) 
 	t.Cleanup(tx.Rollback)
 	done := make(chan error, 1)
 	go func() {
-		done <- postForkchoiceOperations(t.Context(), tx, log.New(), fixture.cfg, fixture.headState.Slot(), fixture.headRoot)
+		done <- postForkchoiceOperations(tx, log.New(), fixture.cfg, fixture.headState.Slot(), fixture.headRoot)
 	}()
 
 	requireLockOrderOperationCompletes(t, fixture, done)
@@ -971,7 +971,7 @@ func TestPostForkchoiceOperationsPublishesOwnedHeadState(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(tx.Rollback)
 
-	require.NoError(t, postForkchoiceOperations(t.Context(), tx, log.New(), fixture.cfg, fixture.headState.Slot(), fixture.headRoot))
+	require.NoError(t, postForkchoiceOperations(tx, log.New(), fixture.cfg, fixture.headState.Slot(), fixture.headRoot))
 
 	require.Equal(t, 1, recorder.ownedCalls)
 	require.Zero(t, recorder.copyCalls)
@@ -1014,7 +1014,7 @@ func TestPostForkchoiceOperationsCopiesTheHeadIntoTheSpareState(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(tx.Rollback)
 
-	require.NoError(t, postForkchoiceOperations(t.Context(), tx, log.New(), fixture.cfg, fixture.headState.Slot(), fixture.headRoot))
+	require.NoError(t, postForkchoiceOperations(tx, log.New(), fixture.cfg, fixture.headState.Slot(), fixture.headRoot))
 
 	require.Same(t, spare, recorder.ownedState)
 	require.Equal(t, fixture.headState.Slot(), spare.Slot())
@@ -1314,7 +1314,7 @@ func TestUpdateCanonicalChainReportsAReorgWhenTheEventCannotBeBuilt(t *testing.T
 
 			require.NoError(t, f.cfg.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
 				faultyTx := failingStateRootReadTx{RwTx: tx, root: failingRoot, err: errors.New("state root read failed")}
-				forkSlot, reorged, _, err := updateCanonicalChainInTheDatabase(faultyTx, f.block.Block.Slot, forkchoice.ForkChoiceNode{Root: f.branchRoot}, f.cfg)
+				forkSlot, reorged, err := updateCanonicalChainInTheDatabase(faultyTx, f.block.Block.Slot, forkchoice.ForkChoiceNode{Root: f.branchRoot}, f.cfg)
 				require.NoError(t, err)
 				require.True(t, reorged)
 				require.Equal(t, f.forkSlot, forkSlot)
@@ -1391,7 +1391,7 @@ func TestUpdateCanonicalChainReorgEvent(t *testing.T) {
 	writeTestBlockIndices(t, tx, root101b, root100, state101b, 101, false)
 	writeTestBlockIndices(t, tx, root102b, root101b, state102b, 102, false)
 
-	reorg := reorgEventFor(t, tx, 102, root102b)
+	reorg := drainReorgEvent(t, tx, 102, root102b)
 	require.NotNil(t, reorg, "expected a chain_reorg event to be emitted")
 	require.Equal(t, uint64(102), reorg.Slot, "reorg Slot")
 	require.Equal(t, uint64(2), reorg.Depth, "reorg Depth should be oldHeadSlot - forkPointSlot")
@@ -1424,7 +1424,7 @@ func TestUpdateCanonicalChainReorgShorterFork(t *testing.T) {
 	writeTestBlockIndices(t, tx, root101b, root100, common.Hash{0xb1}, 101, false)
 	writeTestBlockIndices(t, tx, root102b, root101b, state102b, 102, false)
 
-	reorg := reorgEventFor(t, tx, 102, root102b)
+	reorg := drainReorgEvent(t, tx, 102, root102b)
 	require.NotNil(t, reorg, "expected a chain_reorg event to be emitted")
 	require.Equal(t, uint64(102), reorg.Slot, "reorg Slot")
 	require.Equal(t, uint64(3), reorg.Depth, "reorg Depth: old tip 103 - fork point 100 = 3")
@@ -1456,7 +1456,7 @@ func TestUpdateCanonicalChainReorgLongerFork(t *testing.T) {
 	writeTestBlockIndices(t, tx, root102b, root101b, common.Hash{0xb2}, 102, false)
 	writeTestBlockIndices(t, tx, root103b, root102b, state103b, 103, false)
 
-	reorg := reorgEventFor(t, tx, 103, root103b)
+	reorg := drainReorgEvent(t, tx, 103, root103b)
 	require.NotNil(t, reorg, "expected a chain_reorg event to be emitted")
 	require.Equal(t, uint64(103), reorg.Slot, "reorg Slot")
 	require.Equal(t, uint64(2), reorg.Depth, "reorg Depth: old tip 102 - fork point 100 = 2")
@@ -1479,7 +1479,7 @@ func TestUpdateCanonicalChainNoReorg(t *testing.T) {
 
 	writeTestBlockIndices(t, tx, root102, root101, common.Hash{0xa2}, 102, false)
 
-	reorg := reorgEventFor(t, tx, 102, root102)
+	reorg := drainReorgEvent(t, tx, 102, root102)
 	require.Nil(t, reorg, "chain extension should NOT emit a chain_reorg event")
 }
 
@@ -1498,7 +1498,7 @@ func TestUpdateCanonicalChainReorgOneSlot(t *testing.T) {
 	writeTestBlockIndices(t, tx, root101a, root100, state101a, 101, true)
 	writeTestBlockIndices(t, tx, root101b, root100, state101b, 101, false)
 
-	reorg := reorgEventFor(t, tx, 101, root101b)
+	reorg := drainReorgEvent(t, tx, 101, root101b)
 	require.NotNil(t, reorg, "expected a chain_reorg event to be emitted")
 	require.Equal(t, uint64(101), reorg.Slot, "reorg Slot")
 	require.Equal(t, uint64(1), reorg.Depth, "reorg Depth: old tip 101 - fork point 100 = 1")
@@ -1549,7 +1549,7 @@ func TestUpdateCanonicalChainWaitsForBlockIndices(t *testing.T) {
 			}))
 
 			err := db.Update(t.Context(), func(tx kv.RwTx) error {
-				_, _, _, err := updateCanonicalChainInTheDatabase(tx, 102, forkchoice.ForkChoiceNode{Root: root102b}, cfg)
+				_, _, err := updateCanonicalChainInTheDatabase(tx, 102, forkchoice.ForkChoiceNode{Root: root102b}, cfg)
 				return err
 			})
 			require.ErrorIs(t, err, errBlockIndicesPending, "canonical publication must wait for the pending block write")
@@ -1564,7 +1564,7 @@ func TestUpdateCanonicalChainWaitsForBlockIndices(t *testing.T) {
 				return nil
 			}))
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-				_, _, _, err := updateCanonicalChainInTheDatabase(tx, 102, forkchoice.ForkChoiceNode{Root: root102b}, cfg)
+				_, _, err := updateCanonicalChainInTheDatabase(tx, 102, forkchoice.ForkChoiceNode{Root: root102b}, cfg)
 				return err
 			}))
 			requireCanonical(root101b, root102b)
@@ -1583,7 +1583,7 @@ func TestUpdateCanonicalChainFromAnchorWithoutIndices(t *testing.T) {
 			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 			tx := mdbxtest.BeginRw(t, db)
 
-			_, _, _, err := updateCanonicalChainInTheDatabase(tx, anchorSlot, forkchoice.ForkChoiceNode{Root: fixture.headRoot}, fixture.cfg)
+			_, _, err := updateCanonicalChainInTheDatabase(tx, anchorSlot, forkchoice.ForkChoiceNode{Root: fixture.headRoot}, fixture.cfg)
 			require.NoError(t, err)
 			root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, anchorSlot)
 			require.NoError(t, err)
@@ -1593,7 +1593,7 @@ func TestUpdateCanonicalChainFromAnchorWithoutIndices(t *testing.T) {
 			require.NoError(t, beacon_indicies.MarkRootCanonical(tx, anchorSlot+1, oldRoot))
 			require.NoError(t, beacon_indicies.WriteHeaderSlot(tx, newRoot, anchorSlot+2))
 			require.NoError(t, beacon_indicies.WriteParentBlockRoot(tx, newRoot, fixture.headRoot))
-			_, _, _, err = updateCanonicalChainInTheDatabase(tx, anchorSlot+2, forkchoice.ForkChoiceNode{Root: newRoot}, fixture.cfg)
+			_, _, err = updateCanonicalChainInTheDatabase(tx, anchorSlot+2, forkchoice.ForkChoiceNode{Root: newRoot}, fixture.cfg)
 			require.NoError(t, err)
 			root, err = beacon_indicies.ReadCanonicalBlockRoot(tx, anchorSlot+1)
 			require.NoError(t, err)
@@ -1636,7 +1636,7 @@ func TestCanonicalRootsLeaveSkippedSlotsEmpty(t *testing.T) {
 					}
 					require.NoError(t, persistAcceptedBlock(ctx, cfg, block))
 					require.NoError(t, cfg.indiciesDB.Update(ctx, func(tx kv.RwTx) error {
-						_, _, _, err := updateCanonicalChainInTheDatabase(tx, block.Block.Slot, forkchoice.ForkChoiceNode{Root: root}, cfg)
+						_, _, err := updateCanonicalChainInTheDatabase(tx, block.Block.Slot, forkchoice.ForkChoiceNode{Root: root}, cfg)
 						return err
 					}))
 				}
@@ -1672,12 +1672,26 @@ func writeTestBlockIndices(t *testing.T, tx kv.RwTx, root, parentRoot, stateRoot
 	}
 }
 
-func reorgEventFor(t *testing.T, tx kv.RwTx, headSlot uint64, headRoot common.Hash) *beaconevents.ChainReorgData {
+func drainReorgEvent(t *testing.T, tx kv.RwTx, headSlot uint64, headRoot common.Hash) *beaconevents.ChainReorgData {
 	t.Helper()
 	cfg := newLockOrderFixture(t, 0).cfg
-	_, _, reorg, err := updateCanonicalChainInTheDatabase(tx, headSlot, forkchoice.ForkChoiceNode{Root: headRoot}, cfg)
+	ch := make(chan *beaconevents.EventStream, 16)
+	sub := cfg.emitter.State().Subscribe(ch)
+	defer sub.Unsubscribe()
+
+	_, _, err := updateCanonicalChainInTheDatabase(tx, headSlot, forkchoice.ForkChoiceNode{Root: headRoot}, cfg)
 	require.NoError(t, err)
-	return reorg
+
+	for {
+		select {
+		case evt := <-ch:
+			if evt.Event == beaconevents.StateChainReorg {
+				return evt.Data.(*beaconevents.ChainReorgData)
+			}
+		default:
+			return nil
+		}
+	}
 }
 
 type invalidatingEventHeadStore struct {
@@ -2109,7 +2123,7 @@ func newSameRootFixture(t *testing.T, gloasForkEpoch, headSlot uint64) *sameRoot
 }
 
 func (f *sameRootFixture) runPass() error {
-	return postForkchoiceOperations(context.Background(), f.tx, log.New(), f.cfg, f.headSlot, f.headRoot)
+	return postForkchoiceOperations(f.tx, log.New(), f.cfg, f.headSlot, f.headRoot)
 }
 
 // setHeadStatus makes fork choice select the anchor with the given payload status. The unrelated payload
@@ -2520,12 +2534,12 @@ func TestPendingSafeUpdateRefreshesFinalityAfterWait(t *testing.T) {
 		Return(true, nil)
 
 	synctest.Test(t, func(t *testing.T) {
-		require.NoError(t, notifyServicesOfHead(t.Context(), log.New(), cfg, head, 1))
+		require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, 1))
 		require.True(t, cfg.safeUpdatePending)
 		time.AfterFunc(sleepForSlotRewakeInterval/2, func() {
 			cfg.forkChoice.MarkPayloadVerified(finalized.Root, finalizedHash)
 		})
-		require.NoError(t, notifyServicesOfHead(t.Context(), log.New(), cfg, head, 1))
+		require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, 1))
 		require.False(t, cfg.safeUpdatePending)
 	})
 }
@@ -2539,30 +2553,49 @@ func TestPendingSafeUpdateDoesNotDelayNewHead(t *testing.T) {
 			head := forkchoice.ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull}
 			synctest.Test(t, func(t *testing.T) {
 				started := time.Now()
-				require.NoError(t, notifyServicesOfHead(t.Context(), log.New(), cfg, head, block.Block.Slot))
+				require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, block.Block.Slot))
 				require.Zero(t, time.Since(started))
 				require.True(t, cfg.safeUpdatePending)
 				time.Sleep(sleepForSlotRewakeInterval / 4)
-				require.NoError(t, notifyServicesOfHead(t.Context(), log.New(), cfg, head, block.Block.Slot))
+				require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, block.Block.Slot))
 				require.Equal(t, sleepForSlotRewakeInterval, time.Since(started), "wait only the remaining interval")
 
 				newHead := forkchoice.ForkChoiceNode{Root: common.Hash{0x77}, PayloadStatus: head.PayloadStatus}
 				graph.parents[newHead.Root] = block
 				started = time.Now()
-				require.ErrorIs(t, notifyServicesOfHead(t.Context(), log.New(), cfg, newHead, block.Block.Slot), errHeadSuperseded)
+				require.ErrorIs(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, newHead, block.Block.Slot), errHeadSuperseded)
 				require.Zero(t, time.Since(started), "a new beacon head must not wait, even with the same execution head")
 
 				engine.forkChoiceErr = nil
-				require.NoError(t, notifyServicesOfHead(t.Context(), log.New(), cfg, head, block.Block.Slot))
+				require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, block.Block.Slot))
 				require.False(t, cfg.safeUpdatePending)
 				cfg.safeUpdatePending = true
 				engine.forkChoiceErr = failure
 				started = time.Now()
-				require.NoError(t, notifyServicesOfHead(t.Context(), log.New(), cfg, head, block.Block.Slot))
+				require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, block.Block.Slot))
 				require.Zero(t, time.Since(started), "success must clear the retry delay")
 			})
 		})
 	}
+}
+
+func TestPendingSafeUpdateRetryWaitDoesNotHoldTheExecutionHeadLock(t *testing.T) {
+	cfg, _, root, block, _, engine := newGloasCanonicalForkChoiceFixture(t, true)
+	cfg.safeUpdatePending = true
+	engine.forkChoiceErr = execution_client.ErrForkChoiceUpdateBusy
+	head := forkchoice.ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull}
+	synctest.Test(t, func(t *testing.T) {
+		require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, block.Block.Slot))
+		done := make(chan error, 1)
+		go func() { done <- notifyServicesOfHeadErr(t.Context(), log.New(), cfg, head, block.Block.Slot) }()
+		synctest.Wait()
+		require.Empty(t, done, "the retry must wait")
+
+		unlock, ok := cfg.forkChoice.TryLockExecutionHead()
+		require.True(t, ok, "the retry wait must not hold the execution head lock")
+		unlock()
+		require.NoError(t, <-done)
+	})
 }
 
 func TestDirectForkChoiceFlagOffExecutionHead(t *testing.T) {
@@ -2597,7 +2630,7 @@ func computeAndNotifyServicesOfNewForkChoice(ctx context.Context, logger log.Log
 	if err != nil {
 		return 0, common.Hash{}, err
 	}
-	return headSlot, head.Root, notifyServicesOfHead(ctx, logger, cfg, head, headSlot)
+	return headSlot, head.Root, notifyServicesOfHeadErr(ctx, logger, cfg, head, headSlot)
 }
 
 // A VALID answer to the forkchoice update for an optimistic head means the EL validated it, so the head is no
@@ -2635,9 +2668,14 @@ func TestForkChoiceUpdateValidForHeadClearsOptimisticHead(t *testing.T) {
 				rpc:        rpc.NewBeaconRpcP2P(t.Context(), &statusSentinel{}, beaconCfg, clock),
 			}
 
-			require.NoError(t, notifyServicesOfHead(t.Context(), log.New(), cfg, forkchoice.ForkChoiceNode{Root: headRoot}, head.Block.Slot))
+			require.NoError(t, notifyServicesOfHeadErr(t.Context(), log.New(), cfg, forkchoice.ForkChoiceNode{Root: headRoot}, head.Block.Slot))
 
 			require.Equal(t, !headValid, store.IsRootOptimistic(headRoot))
 		})
 	}
+}
+
+func notifyServicesOfHeadErr(ctx context.Context, logger log.Logger, cfg *Cfg, head forkchoice.ForkChoiceNode, headSlot uint64) error {
+	_, err := notifyServicesOfHead(ctx, logger, cfg, head, headSlot)
+	return err
 }

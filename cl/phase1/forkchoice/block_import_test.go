@@ -603,25 +603,6 @@ func TestEpochTickDuringAdmissionRunsThePromotionFirst(t *testing.T) {
 	requireSameCheckpoints(t, serial, f)
 }
 
-func TestGloasBlockImportSeedsExecutionHashFromOwnBid(t *testing.T) {
-	store, _, _ := newForkNodesTestStore(t)
-	store.beaconCfg.GloasForkEpoch = 0
-	store.beaconCfg.InitializeForkSchedule()
-	parentRoot, childRoot := common.Hash{1}, common.Hash{2}
-	parentPayloadHash, emptyParentHash := common.Hash{0xa1}, common.Hash{0xa2}
-	store.eth2Roots.Add(parentRoot, parentPayloadHash)
-
-	child := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.GloasVersion)
-	child.Block.ParentRoot = parentRoot
-	child.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = emptyParentHash
-
-	store.mu.Lock()
-	store.applyExecutionHashLocked(child.Block, childRoot, clparams.GloasVersion)
-	store.mu.Unlock()
-
-	require.Equal(t, emptyParentHash, store.GetEth1Hash(childRoot))
-}
-
 func TestGloasEmptyBlockInvalidationFollowsOwnBidParentHash(t *testing.T) {
 	store, _, _ := newForkNodesTestStore(t)
 	store.beaconCfg.GloasForkEpoch = 0

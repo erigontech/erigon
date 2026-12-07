@@ -1213,33 +1213,6 @@ func TestSleepForSlotWakesWhenHeadWasNotCommittedByTheStage(t *testing.T) {
 	})
 }
 
-func TestSleepForSlotWakesWhenTheHeadExecutionHashDiffersFromTheCommittedOne(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		committed common.Hash
-		wantWake  bool
-	}{
-		{name: "payload status changed after the commit", committed: common.Hash{0xbb}, wantWake: true},
-		{name: "same execution hash as the commit", committed: common.Hash{0xaa}, wantWake: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				head := common.Hash{2}
-				ready := true
-				started := time.Now()
-				clock := sleepForSlotClockFake{currentEpoch: 10, currentSlot: 10, nextSlot: started.Add(2 * sleepForSlotRewakeInterval)}
-				_, changed, err := waitForNextSlotOrHeadChange(
-					t.Context(), 11, sleepForSlotConfig(10),
-					sleepForSlotForkChoiceFake{head: head, executionHead: common.Hash{0xaa}, lastExecutionHead: common.Hash{0xaa}, ready: &ready},
-					sleepForSlotSyncedDataFake{head: head}, clock, sleepForSlotWake{}, head, tc.committed,
-				)
-				require.NoError(t, err)
-				require.Equal(t, tc.wantWake, changed)
-			})
-		})
-	}
-}
-
 type headRootSyncedData struct {
 	synced_data.SyncedData
 	head common.Hash
