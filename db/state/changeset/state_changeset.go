@@ -218,8 +218,11 @@ func MergeDiffSets(newer, older []kv.DomainEntryDiff) []kv.DomainEntryDiff {
 }
 
 func appendDomainDiff(out []byte, entries []kv.DomainEntryDiff) []byte {
-	out = binary.BigEndian.AppendUint32(out, uint32(serializeDiffSetBufLen(entries)))
-	return SerializeDiffSet(entries, out)
+	lengthOffset := len(out)
+	out = binary.BigEndian.AppendUint32(out, 0)
+	out = SerializeDiffSet(entries, out)
+	binary.BigEndian.PutUint32(out[lengthOffset:], uint32(len(out)-lengthOffset-4))
+	return out
 }
 
 func (s *StateChangeSet) serializeKeys(out []byte, blockNumber uint64) []byte {
@@ -291,7 +294,11 @@ func deserializeKeys(in []byte) [kv.DomainLen][]kv.DomainEntryDiff {
 	return ret
 }
 
-const DiffChunkKeyLen = 48
+// The chunk count is stored under the block key. Each chunk uses the same key with its index appended.
+const (
+	diffSetKeyLen   = dbutils.NumberLength + length.Hash
+	DiffChunkKeyLen = diffSetKeyLen + dbutils.NumberLength
+)
 
 // DiffChunkLen keeps 2 chunks inline in one mdbx leaf page - values bigger than half a page go to
 // overflow pages, which cost extra FreeList maintenance. See TestNoOverflowPages.
@@ -306,6 +313,12 @@ var writeDiffsetBuf = &threadSafeBuf{}
 
 func diffChunkCount(size int) int { return (size + DiffChunkLen - 1) / DiffChunkLen }
 
+func newDiffChunkKey(blockNumber uint64, blockHash common.Hash) []byte {
+	key := make([]byte, DiffChunkKeyLen)
+	copy(key, dbutils.BlockBodyKey(blockNumber, blockHash))
+	return key
+}
+
 func writeDiffSetBytes(tx kv.RwTx, blockNumber uint64, blockHash common.Hash, previous [][]byte, keys []byte) error {
 	c, err := tx.RwCursor(kv.ChangeSets3)
 	if err != nil {
@@ -313,19 +326,13 @@ func writeDiffSetBytes(tx kv.RwTx, blockNumber uint64, blockHash common.Hash, pr
 	}
 	defer c.Close()
 
+	key := newDiffChunkKey(blockNumber, blockHash)
 	chunkCount := diffChunkCount(len(keys))
-	// Data Format
-	// dbutils.BlockBodyKey(blockNumber, blockHash) -> chunkCount
-	// dbutils.BlockBodyKey(blockNumber, blockHash) + index -> chunk
 	if chunkCount != len(previous) {
-		if err := tx.Put(kv.ChangeSets3, dbutils.BlockBodyKey(blockNumber, blockHash), dbutils.EncodeBlockNumber(uint64(chunkCount))); err != nil {
+		if err := tx.Put(kv.ChangeSets3, key[:diffSetKeyLen], dbutils.EncodeBlockNumber(uint64(chunkCount))); err != nil {
 			return err
 		}
 	}
-
-	key := make([]byte, DiffChunkKeyLen)
-	binary.BigEndian.PutUint64(key, blockNumber)
-	copy(key[8:], blockHash[:])
 
 	for i := range chunkCount {
 		start := i * DiffChunkLen
@@ -334,14 +341,14 @@ func writeDiffSetBytes(tx kv.RwTx, blockNumber uint64, blockHash common.Hash, pr
 		if i < len(previous) && bytes.Equal(chunk, previous[i]) {
 			continue
 		}
-		binary.BigEndian.PutUint64(key[40:], uint64(i))
+		binary.BigEndian.PutUint64(key[diffSetKeyLen:], uint64(i))
 		if err := c.Put(key, chunk); err != nil {
 			return err
 		}
 	}
 
 	for i := chunkCount; i < len(previous); i++ {
-		binary.BigEndian.PutUint64(key[40:], uint64(i))
+		binary.BigEndian.PutUint64(key[diffSetKeyLen:], uint64(i))
 		if err := tx.Delete(kv.ChangeSets3, key); err != nil {
 			return err
 		}
@@ -447,7 +454,8 @@ func ClearDomainDiffs(ctx context.Context, tx kv.RwTx, first map[kv.Domain]kv.St
 // A rewrite needs the original row boundaries because older writers used larger chunks.
 // The chunk slices share the copy in Go memory and stay valid across MDBX writes.
 func readDiffSetBytes(tx kv.Tx, blockNumber uint64, blockHash common.Hash, chunks *[][]byte) ([]byte, bool, error) {
-	chunkCountBytes, err := tx.GetOne(kv.ChangeSets3, dbutils.BlockBodyKey(blockNumber, blockHash))
+	key := newDiffChunkKey(blockNumber, blockHash)
+	chunkCountBytes, err := tx.GetOne(kv.ChangeSets3, key[:diffSetKeyLen])
 	if err != nil {
 		return nil, false, err
 	}
@@ -459,15 +467,12 @@ func readDiffSetBytes(tx kv.Tx, blockNumber uint64, blockHash common.Hash, chunk
 		return nil, false, err
 	}
 
-	key := make([]byte, DiffChunkKeyLen)
-	binary.BigEndian.PutUint64(key, blockNumber)
-	copy(key[8:], blockHash[:])
 	var val []byte
 	if chunks != nil {
 		*chunks = make([][]byte, chunkCount)
 	}
 	for i := range chunkCount {
-		binary.BigEndian.PutUint64(key[40:], i)
+		binary.BigEndian.PutUint64(key[diffSetKeyLen:], i)
 		chunk, err := tx.GetOne(kv.ChangeSets3, key)
 		if err != nil {
 			return nil, false, err
@@ -506,9 +511,9 @@ func walkDiffSets(tx kv.Tx, prefix []byte, visit func(uint64, common.Hash) error
 	defer c.Close()
 	k, _, err := c.Seek(prefix)
 	for err == nil && k != nil && bytes.HasPrefix(k, prefix) {
-		next, more := kv.NextSubtree(k[:40]) // Skip the chunks, including any rewritten by visit.
-		if len(k) == 40 {                    // Orphan chunks have no count key.
-			if visitErr := visit(binary.BigEndian.Uint64(k), common.BytesToHash(k[8:])); visitErr != nil {
+		next, more := kv.NextSubtree(k[:diffSetKeyLen]) // Skip the chunks, including any rewritten by visit.
+		if len(k) == diffSetKeyLen {                    // Orphan chunks have no count key.
+			if visitErr := visit(binary.BigEndian.Uint64(k), common.BytesToHash(k[dbutils.NumberLength:])); visitErr != nil {
 				return visitErr
 			}
 		}
@@ -542,7 +547,7 @@ func ReadLowestUnwindableBlock(tx kv.Tx) (uint64, error) {
 		if err != nil {
 			return 0, err
 		}
-		if len(first) == 40 {
+		if len(first) == diffSetKeyLen {
 			break
 		}
 	}
