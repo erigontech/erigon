@@ -113,3 +113,21 @@ is a normal balance dependency (delta/abs irrelevant).
 Load-bearing assumption (not enforced by types): tx_k's output is tx_{k+1}'s input only under ordered
 resolution. In serial order automatic; in the parallel executor it is the dependency mechanism
 (resolution ordered as soon as a read is required). Checked empirically by varied-block invariant tests.
+
+## Implemented: inline-fee relative credits + fee-recipient reconciliation (2026-12-07)
+
+Stage B landed the fee as a relative credit on **all** forks (the worker applies it inline; the
+apply loop `resolveRelativeBalances` resolves every relative credit onto the settled floor). The
+`calcFees` coinbase/burnt thicket and the `noFeeBurnAndTip`/`FeeTipped`/`FeeBurnt` deferral are
+deleted. The rules below are the reconciliation that makes it correct; each is pinned by the
+`execution/tests` integration suite (all forks incl amsterdam) and the reworked `exec3_finalize_test`.
+
+| Rule | Asserts | Code / test |
+|---|---|---|
+| **Local writes sum; blind = don't read the ORIGIN, not the local balance** | Within one tx (no interleave) read-modify-write of the local balance is safe; a *relative* write only avoids an origin/other-tx dependency. A transfer to a fee recipient and the fee are two local relative writes that **sum** into one delta. | `recordWriteBalanceDelta`/`combineBalanceDelta`; `chargeSenderAtValidation` sums the worker-skipped EOA recipient's transfer into its relative record (`TestBurntFeeIsVisibleToLaterBalanceReads`, `TestParallelHubCreditMatchesSerial`). |
+| **Recipient-credited-at-validation** | The worker skips the transfer frame only for a plain EOA recipient (`RecipientCreditedAtValidation`: value≠0, to≠coinbase/sender, EOA, not precompile/traced); that credit is re-applied at validation — summed if the recipient is already relative (it is also the fee recipient), absolute otherwise. A contract/coinbase recipient ran its transfer in the worker and is not re-credited. | `chargeSenderAtValidation` (exec3_parallel.go). |
+| **A relative credit is non-empty** | A pending relative CREDIT makes the balance strictly >0 (credit onto a ≥0 base) regardless of origin — a local read. `Empty` and the worker's EIP-161 sweep (`encodeExistingEmptyRemovals`/`withholdCreatedEmptyAccounts`) report the fee-credited account non-empty, so a fee recipient is never emptied out from under its own credit. | `hasRelativeCredit`; `TestDeferredCredits_EmptyCoinbaseStaysNonEmpty`, `TestCalcFees_TipUndoesEIP161RemovalOfCoinbase`. |
+| **Amsterdam differs only at the flush (check, not author)** | Local operation mechanics are identical on all forks; on amsterdam the version-map entries are absolute and BAL-pre-populated (origin too), so a resolved relative credit totals to the already-written value — a check. | `EnableRelativeCredits` ungated by fork (`txtask.go`); `TestTxTaskDeferredCreditsWithTracingHooks/amsterdam` defers; EEST devnet BAL gate. |
+| **Own-write base (cbOverride generalized)** | When the tx also wrote the target's balance absolutely (sender==coinbase, or a read-coupled transfer), that write already folds the floor + the tx's own credits; the relative delta resolves onto it, not the floor. | `resolveRelativeCredit` `ownBase` (exec3_parallel.go). |
+| **Target-specific ValuesPath record emission** | The burnt recipient always authors its account record; the coinbase authors one only when the commitment cannot otherwise compose it — no BAL seed AND not a stable committed identity the tx left un-rekeyed (no own nonce/code-hash/balance write) — and it is live; any other relative-credit target is a live contract that already has a record. | `resolveRelativeCredit` `recordPolicy`; `TestCalcFees_StableCoinbaseRecord`, `TestCalcFees_BALCoinbaseAddressPath`. |
+| **Absent target re-executes (revival via the worker)** | A fee onto a target absent from the settled floor (destroyed in an earlier tx) resolves to nil → the tx re-executes; the worker completes the revival (balance, nonce shadow, storage) on re-exec. | `resolveRelativeBalances` nil result; `TestCoinbaseRecreatedWithCodeAfterFeeRevival`, `TestCreate2AfterCoinbaseDestructAndFeeRevival`, `TestCalcFees_Revived*`. |

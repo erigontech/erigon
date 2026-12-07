@@ -2004,13 +2004,19 @@ type recordPolicy struct {
 	isAmsterdam      bool
 }
 
-func resolveRelativeCredit(aw *state.WriteSet, vm *state.VersionMap, addr accounts.Address, amount uint256.Int, version state.Version, stateReader state.StateReader, reads *state.ReadSet, ownBase *uint256.Int, policy recordPolicy) (bool, error) {
+func resolveRelativeCredit(aw *state.WriteSet, vm *state.VersionMap, addr accounts.Address, amount uint256.Int, version state.Version, stateReader state.StateReader, reads *state.ReadSet, ownBase *uint256.Int, transferFold uint256.Int, policy recordPolicy) (bool, error) {
 	acc, err := vm.ApplyView(version.TxIndex, stateReader).ReadAccountData(addr)
 	if err != nil {
 		return false, err
 	}
 	if acc == nil {
 		return false, nil
+	}
+	// A charge-sender-at-validation tx skips the transfer frame for a plain EOA recipient; when that
+	// recipient is also the fee recipient, the skipped transfer is another local credit that sums
+	// with the fee at the floor. A contract recipient ran its transfer in the worker, so skip it.
+	if !transferFold.IsZero() && acc.CodeHash.IsEmpty() {
+		amount = u256.Add(amount, transferFold)
 	}
 	// When the tx also wrote this account's balance absolutely (e.g. a value transfer to the
 	// same account that receives the fee), that write already folds the settled floor and the
@@ -2057,10 +2063,28 @@ func (result *execResult) resolveRelativeBalances(
 	taskVersion := task.Version()
 	burntAddr := result.ExecutionResult.BurntContractAddress
 	burntNil := burntAddr.IsNil()
+	// A charge-sender-at-validation tx skips the transfer frame for a plain EOA recipient; if that
+	// recipient is also the fee recipient, fold the skipped transfer into its fee resolution here
+	// (resolveRelativeCredit applies it only for an EOA, so a contract recipient is not double-paid).
+	var foldAddr accounts.Address
+	var foldAmount uint256.Int
+	if task.ChargesSenderAtValidation(int(taskVersion.Incarnation)) {
+		if msg, err := task.TxMessage(); err == nil {
+			if to := msg.To(); !to.IsNil() && to != result.Coinbase && !msg.Value().IsZero() {
+				if sender, serr := task.TxSender(); serr == nil && to != sender {
+					foldAddr, foldAmount = to, *msg.Value()
+				}
+			}
+		}
+	}
 	for addr, amount := range result.TxOut.RelativeBalanceCredits() {
 		var ownBase *uint256.Int
 		if bw, ok := result.TxOut.GetBalance(addr); ok {
 			ownBase = &bw.Val
+		}
+		var transferFold uint256.Int
+		if addr == foldAddr {
+			transferFold = foldAmount
 		}
 		_, ownNonce := result.TxOut.GetNonce(addr)
 		_, ownCodeHash := result.TxOut.GetCodeHash(addr)
@@ -2072,7 +2096,7 @@ func (result *execResult) resolveRelativeBalances(
 			burntNil:         burntNil,
 			isAmsterdam:      chainRules.IsAmsterdam,
 		}
-		ok, err := resolveRelativeCredit(addWrites, vm, addr, amount, taskVersion, stateReader, reads, ownBase, policy)
+		ok, err := resolveRelativeCredit(addWrites, vm, addr, amount, taskVersion, stateReader, reads, ownBase, transferFold, policy)
 		if err != nil {
 			return nil, err
 		}
@@ -2241,33 +2265,28 @@ func chargeSenderAtValidation(txTask *exec.TxTask, result *execResult, version s
 	// The worker charges the sender at validation and, for a plain EOA recipient
 	// (RecipientCreditedAtValidation), skips the transfer frame too, leaving that credit to here.
 	// A contract or coinbase recipient ran its transfer in the worker and must not be re-credited.
-	// The credit is a blind local write: if the recipient's balance is already relative this block
-	// — it is also the fee recipient, so the fee recorded a relative credit — the transfer sums
-	// with it as another relative credit resolved onto the floor at apply; otherwise it is absolute.
+	// A plain EOA recipient that is NOT a fee recipient is credited absolutely here; one that IS a
+	// fee recipient has its transfer summed with the fee by resolveRelativeBalances at the floor —
+	// not mutated into the shared, already-flushed worker write-set here (that would race readers).
 	if to := msg.To(); !to.IsNil() && to != sender && to != result.Coinbase && result.ExecutionResult.Err == nil && !msg.Value().IsZero() {
 		_, _, deferred := result.TxOut.RelativeBalanceRecord(to)
-		if _, credited := result.TxOut.GetBalance(to); !credited {
+		if _, credited := result.TxOut.GetBalance(to); !credited && !deferred {
 			recipient, err := reader.ReadAccountData(to)
 			if err != nil {
 				return nil, nil, err
 			}
 			if recipient == nil || !recipient.CodeHash.IsEmpty() {
-				if !deferred {
-					return nil, nil, nil
-				}
-			} else if deferred {
-				result.TxOut.AddRelativeBalanceCredit(to, *msg.Value(), version)
-			} else {
-				credit, overflow := u256.AddOverflow(recipient.Balance, *msg.Value())
-				if overflow {
-					return nil, nil, nil
-				}
-				state.SeedOrigin(vm, to, recipient)
-				ws.SetBalance(to, &state.VersionedWrite[uint256.Int]{
-					WriteHeader: state.WriteHeader{Address: to, Path: state.BalancePath, Version: version},
-					Val:         credit,
-				})
+				return nil, nil, nil
 			}
+			credit, overflow := u256.AddOverflow(recipient.Balance, *msg.Value())
+			if overflow {
+				return nil, nil, nil
+			}
+			state.SeedOrigin(vm, to, recipient)
+			ws.SetBalance(to, &state.VersionedWrite[uint256.Int]{
+				WriteHeader: state.WriteHeader{Address: to, Path: state.BalancePath, Version: version},
+				Val:         credit,
+			})
 		}
 	}
 	return ws, acc, nil
