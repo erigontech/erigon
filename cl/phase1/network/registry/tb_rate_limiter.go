@@ -105,7 +105,7 @@ func newTokenBucketRateLimiter(ratePerSecond float64, burst int) *tokenBucketRat
 		limiter: make(map[string]*tokenBucketLimiter),
 		rate:    rate.Limit(ratePerSecond),
 		burst:   burst,
-		now:     time.Now,
+		now:     peerLimiterNow,
 	}
 }
 
