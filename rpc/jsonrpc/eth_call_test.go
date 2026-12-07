@@ -680,7 +680,7 @@ func TestEthCallReadsItsOwnWrite(t *testing.T) {
 func newTestEthAPIWithFilters(t *testing.T, m *execmoduletester.ExecModuleTester) *APIImpl {
 	t.Helper()
 
-	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	stateCache := kvcache.NewSnapshotBatchCache()
 	ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, execmoduletester.New(t))
 	mining := txpoolproto.NewMiningClient(conn)
 	filters := rpchelper.New(ctx, rpchelper.DefaultFiltersConfig, nil, nil, mining, func() {}, m.Log, nil)
@@ -1130,7 +1130,7 @@ func TestCreateAccessListConvergesOnCleanState(t *testing.T) {
 
 func TestEthCallNonCanonical(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
-	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	stateCache := kvcache.NewSnapshotBatchCache()
 	api := newEthApiForTest(newBaseApiWithFiltersForTest(nil, stateCache, m), m.DB, nil, nil)
 	from := common.HexToAddress("0x71562b71999873db5b286df957af199ec94617f7")
 	to := common.HexToAddress("0x0d3ab14bbad3d99f4203bd7a11acb94882050e7e")

@@ -137,7 +137,7 @@ func newTestPool(t *testing.T, configs ...*chain.Config) (context.Context, *TxPo
 		poolDB,
 		coreDB,
 		txpoolcfg.DefaultConfig,
-		kvcache.New(kvcache.DefaultCoherentConfig),
+		kvcache.NewLatestBatchCache(),
 		chainConfig,
 		nil,
 		nil,
@@ -515,7 +515,7 @@ func TestBogotaSenderCodeUnavailable(t *testing.T) {
 func TestBogotaRefreshesSenderCodeFromCommittedState(t *testing.T) {
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = common.NewUint64(0)
-	for name, cache := range map[string]kvcache.Cache{"coherent": kvcache.New(kvcache.DefaultCoherentConfig), "latest batch": kvcache.NewLatestBatchCache()} {
+	for name, cache := range map[string]kvcache.Cache{"latest batch": kvcache.NewLatestBatchCache()} {
 		t.Run(name, func(t *testing.T) {
 			ctx, pool, _, db := newTestPool(t, config)
 			pool._stateCache = cache
@@ -902,7 +902,7 @@ func newAmsterdamPoolWithPendingSelfTransfer(t *testing.T, ctx context.Context, 
 		db,
 		coreDB,
 		txpoolcfg.DefaultConfig,
-		kvcache.New(kvcache.DefaultCoherentConfig),
+		kvcache.NewLatestBatchCache(),
 		chain.AllProtocolChanges,
 		nil,
 		nil,
@@ -1163,7 +1163,7 @@ func TestNonceFromAddress(t *testing.T) {
 	coreDB := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	db := mdbxtest.NewTestPoolDB(t)
 	cfg := txpoolcfg.DefaultConfig
-	sendersCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	sendersCache := kvcache.NewLatestBatchCache()
 	pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(err)
 	pool.started.Store(true)
@@ -1481,7 +1481,7 @@ func TestMultipleAuthorizations(t *testing.T) {
 	t.Cleanup(cancel)
 
 	cfg := txpoolcfg.DefaultConfig
-	sendersCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	sendersCache := kvcache.NewLatestBatchCache()
 	pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, testforks.Forks["Prague"], nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(t, err)
 	pool.started.Store(true)
@@ -1561,7 +1561,7 @@ func TestReplaceWithHigherFee(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	cfg := txpoolcfg.DefaultConfig
-	sendersCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	sendersCache := kvcache.NewLatestBatchCache()
 	pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(err)
 	pool.started.Store(true)
@@ -1665,7 +1665,7 @@ func TestReverseNonces(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	cfg := txpoolcfg.DefaultConfig
-	sendersCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	sendersCache := kvcache.NewLatestBatchCache()
 	pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(err)
 	pool.started.Store(true)
@@ -1769,7 +1769,7 @@ func TestTxnPoke(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	cfg := txpoolcfg.DefaultConfig
-	sendersCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	sendersCache := kvcache.NewLatestBatchCache()
 	pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(err)
 	pool.started.Store(true)
@@ -2070,7 +2070,7 @@ func TestTooHighGasLimitTxnValidation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	cfg := txpoolcfg.DefaultConfig
-	sendersCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	sendersCache := kvcache.NewLatestBatchCache()
 	pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(err)
 	pool.started.Store(true)
@@ -2174,7 +2174,7 @@ func TestValidateTxReturnsSenderInfoError(t *testing.T) {
 
 	ch := make(chan Announcements, 1)
 	coreDB := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
-	cache := kvcache.New(kvcache.DefaultCoherentConfig)
+	cache := kvcache.NewLatestBatchCache()
 	logger := log.New()
 
 	pool, err := New(ctx, ch, nil, coreDB, txpoolcfg.DefaultConfig, cache, chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, logger)
@@ -2214,7 +2214,7 @@ func TestAddLocalTxnsKeepsBatchOnSenderInfoError(t *testing.T) {
 	ch := make(chan Announcements, 1)
 	coreDB := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	db := mdbxtest.NewTestPoolDB(t)
-	cache := kvcache.New(kvcache.DefaultCoherentConfig)
+	cache := kvcache.NewLatestBatchCache()
 	logger := log.New()
 
 	pool, err := New(ctx, ch, db, coreDB, txpoolcfg.DefaultConfig, cache, chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, logger)
@@ -2263,7 +2263,7 @@ func TestBlobTxnReplacement(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	cfg := txpoolcfg.DefaultConfig
-	sendersCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	sendersCache := kvcache.NewLatestBatchCache()
 	pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, testforks.Forks["Cancun"], nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(err)
 	pool.started.Store(true)
@@ -2520,7 +2520,7 @@ func TestDropRemoteAtNoGossip(t *testing.T) {
 	cfg.NoGossip = true
 
 	logger := log.New()
-	sendersCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	sendersCache := kvcache.NewLatestBatchCache()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -2627,7 +2627,7 @@ func TestBlobSlots(t *testing.T) {
 	// Setting limits for blobs in the pool
 	cfg.TotalBlobPoolLimit = 20
 
-	sendersCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	sendersCache := kvcache.NewLatestBatchCache()
 	pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, testforks.Forks["Cancun"], nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(err)
 	pool.started.Store(true)
@@ -2718,7 +2718,7 @@ func TestOsakaProofShapeMismatchDiscardsCompletely(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	sendersCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	sendersCache := kvcache.NewLatestBatchCache()
 	pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, testforks.Forks["Cancun"], nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(err)
 	pool.started.Store(true)
@@ -2834,7 +2834,7 @@ func TestGetBlobs(t *testing.T) {
 	// Setting limits for blobs in the pool
 	cfg.TotalBlobPoolLimit = 20
 
-	sendersCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	sendersCache := kvcache.NewLatestBatchCache()
 	pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, testforks.Forks["Cancun"], nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(err)
 	pool.started.Store(true)
@@ -2919,7 +2919,7 @@ func TestGasLimitChanged(t *testing.T) {
 	coreDB := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	db := mdbxtest.NewTestPoolDB(t)
 	cfg := txpoolcfg.DefaultConfig
-	sendersCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	sendersCache := kvcache.NewLatestBatchCache()
 	pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(err)
 	pool.started.Store(true)
@@ -3005,7 +3005,7 @@ func TestZombieQueuedEviction(t *testing.T) {
 
 	cfg := txpoolcfg.DefaultConfig
 	cfg.MaxNonceGap = 64 // explicit, same as default
-	sendersCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	sendersCache := kvcache.NewLatestBatchCache()
 	pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(err)
 	pool.started.Store(true)
@@ -3091,7 +3091,7 @@ func TestZombieQueuedEviction(t *testing.T) {
 		db2 := mdbxtest.NewTestPoolDB(t)
 		cfg2 := txpoolcfg.DefaultConfig
 		cfg2.MaxNonceGap = 10 // small gap for this test
-		pool2, err := New(ctx, ch2, db2, coreDB2, cfg2, kvcache.New(kvcache.DefaultCoherentConfig),
+		pool2, err := New(ctx, ch2, db2, coreDB2, cfg2, kvcache.NewLatestBatchCache(),
 			chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, log.New())
 		require.NoError(err)
 		pool2.started.Store(true)
@@ -3551,7 +3551,7 @@ func TestBaseFeeRoundTripAnnouncesOnce(t *testing.T) {
 	t.Cleanup(cancel)
 	coreDB := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	db := mdbxtest.NewTestPoolDB(t)
-	sendersCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	sendersCache := kvcache.NewLatestBatchCache()
 	pool, err := New(ctx, ch, db, coreDB, txpoolcfg.DefaultConfig, sendersCache, chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(t, err)
 	pool.started.Store(true)
@@ -3611,7 +3611,7 @@ func TestFromDBBlobsOutliveReadTx(t *testing.T) {
 	coreDB := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	poolDB := mdbxtest.NewTestPoolDB(t)
 	pool, err := New(ctx, make(chan Announcements, 5), poolDB, coreDB, txpoolcfg.DefaultConfig,
-		kvcache.New(kvcache.DefaultCoherentConfig), chainConfig, nil, nil, func() {}, nil, nil, log.New())
+		kvcache.NewLatestBatchCache(), chainConfig, nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(err)
 
 	sender := common.Address{1}

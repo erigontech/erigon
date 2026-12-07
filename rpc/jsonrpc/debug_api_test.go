@@ -126,7 +126,7 @@ func TestTraceBlockByNumber(t *testing.T) {
 		t.Skip("slow test")
 	}
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
-	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	stateCache := kvcache.NewSnapshotBatchCache()
 	baseApi := NewBaseApi(nil, stateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
 	ethApi := newEthApiForTest(baseApi, m.DB, nil, nil)
 	api := NewPrivateDebugAPI(baseApi, m.DB, nil, &rpccfg.DebugApiConfig{})
@@ -2639,7 +2639,7 @@ func (c codeSharingCache) CodeByHash() state.CodeByHash { return c.store }
 
 func TestTraceBlockLooksUpSharedCodeByHash(t *testing.T) {
 	m, chain, _ := rpcdaemontest.CreateTestExecModule(t)
-	cache := codeSharingCache{Cache: kvcache.New(kvcache.DefaultCoherentConfig), store: recordingCodeStore{}}
+	cache := codeSharingCache{Cache: kvcache.NewSnapshotBatchCache(), store: recordingCodeStore{}}
 	baseApi := NewBaseApi(nil, cache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
 	api := NewPrivateDebugAPI(baseApi, m.DB, nil, &rpccfg.DebugApiConfig{})
 

@@ -268,7 +268,7 @@ func TestGetBlockByNumberWithLatestTag_WithHeadHashInDb(t *testing.T) {
 
 func TestGetBlockByNumberWithPendingTag(t *testing.T) {
 	m := execmoduletester.New(t, execmoduletester.WithTxPool())
-	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	stateCache := kvcache.NewSnapshotBatchCache()
 
 	ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
 	txPool := txpoolproto.NewTxpoolClient(conn)

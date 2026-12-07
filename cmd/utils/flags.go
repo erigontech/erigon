@@ -602,11 +602,6 @@ var (
 		Name:  "rpc.allow-unprotected-txs",
 		Usage: "Allow for unprotected (non-EIP155 signed) transactions to be submitted via RPC",
 	}
-	StateCacheFlag = cli.StringFlag{
-		Name:  "state.cache",
-		Value: "0MB",
-		Usage: "Amount of data to store in StateCache (enabled if no --datadir set). Set 0 to disable StateCache. Defaults to 0MB",
-	}
 
 	// Network Settings
 	MaxPeersFlag = cli.IntFlag{

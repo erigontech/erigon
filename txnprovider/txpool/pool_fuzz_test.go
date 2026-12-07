@@ -333,7 +333,7 @@ func FuzzOnNewBlocks(f *testing.F) {
 		db := mdbxtest.NewTestPoolDB(t)
 
 		cfg := txpoolcfg.DefaultConfig
-		sendersCache := kvcache.New(kvcache.DefaultCoherentConfig)
+		sendersCache := kvcache.NewLatestBatchCache()
 		pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, log.New())
 		require.NoError(err)
 

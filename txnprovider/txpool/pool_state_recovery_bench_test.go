@@ -108,39 +108,32 @@ func newStateRecoveryBenchmarkPool(b *testing.B, cache kvcache.Cache) (*TxPool, 
 }
 
 func BenchmarkStateRecoveryLock(b *testing.B) {
-	for _, coherent := range []bool{false, true} {
-		b.Run(fmt.Sprintf("coherent=%t", coherent), func(b *testing.B) {
-			var cache kvcache.Cache = kvcache.NewLatestBatchCache()
-			if coherent {
-				cache = kvcache.New(kvcache.DefaultCoherentConfig)
+	cache := kvcache.NewLatestBatchCache()
+	pool, db, batch := newStateRecoveryBenchmarkPool(b, cache)
+	batch.StateChangesIncomplete = true
+	var longest time.Duration
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		pool.MarkStateStale()
+		cache.OnNewBlock(batch)
+		require.Zero(b, cache.Len())
+		require.NoError(b, db.ViewTemporal(b.Context(), func(tx kv.TemporalTx) error {
+			view, err := cache.View(b.Context(), tx)
+			if err != nil {
+				return err
 			}
-			pool, db, batch := newStateRecoveryBenchmarkPool(b, cache)
-			batch.StateChangesIncomplete = true
-			var longest time.Duration
-			b.ReportAllocs()
-			for b.Loop() {
-				b.StopTimer()
-				pool.MarkStateStale()
-				cache.OnNewBlock(batch)
-				require.Zero(b, cache.Len())
-				require.NoError(b, db.ViewTemporal(b.Context(), func(tx kv.TemporalTx) error {
-					view, err := cache.View(b.Context(), tx)
-					if err != nil {
-						return err
-					}
-					b.StartTimer()
-					start := time.Now()
-					_, err = pool.applyBlockUpdate(batch, TxnSlots{}, TxnSlots{}, TxnSlots{}, view, nil)
-					elapsed := time.Since(start)
-					b.StopTimer()
-					longest = max(longest, elapsed)
-					return err
-				}))
-				b.StartTimer()
-			}
-			b.ReportMetric(float64(longest)/float64(time.Millisecond), "max-lock-ms")
-		})
+			b.StartTimer()
+			start := time.Now()
+			_, err = pool.applyBlockUpdate(batch, TxnSlots{}, TxnSlots{}, TxnSlots{}, view, nil)
+			elapsed := time.Since(start)
+			b.StopTimer()
+			longest = max(longest, elapsed)
+			return err
+		}))
+		b.StartTimer()
 	}
+	b.ReportMetric(float64(longest)/float64(time.Millisecond), "max-lock-ms")
 }
 
 func BenchmarkStateChangeCatchup(b *testing.B) {
