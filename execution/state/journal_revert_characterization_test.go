@@ -497,7 +497,7 @@ func TestDeferredCredit_AccountChangeMaterializes(t *testing.T) {
 // without a revert test.
 var journalKindRevertCoverage = map[entryKind]string{
 	kindBalance:              "TestJournalRevert_Balance",
-	kindBalanceDelta:        "TestJournalRevert_DeferredCredit",
+	kindBalanceDelta:         "TestJournalRevert_DeferredCredit",
 	kindNonce:                "TestJournalRevert_Nonce",
 	kindStorage:              "TestJournalRevert_Storage",
 	kindCode:                 "TestJournalRevert_Code",

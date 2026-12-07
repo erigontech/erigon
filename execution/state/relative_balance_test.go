@@ -233,7 +233,7 @@ func TestReadBalance_ResolvesRelativeDeltasOntoCommittedBase(t *testing.T) {
 func TestRelativeResolve_VariedBlocks(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewSource(42))
-	for blk := 0; blk < 80; blk++ {
+	for blk := range 80 {
 		addr := getAddress(100 + blk)
 		base := uint64(rng.Intn(5000))
 		acc := accounts.NewAccount()
