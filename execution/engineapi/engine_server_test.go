@@ -1014,16 +1014,18 @@ func TestGetBlobsReturnNullWhileSyncing(t *testing.T) {
 	}
 }
 
-// A forkchoice update answered SYNCING by the execution module, while the block downloader is idle,
-// makes engine_getBlobsV2 return null until an update is answered VALID.
+// A forkchoice update answered SYNCING, quickly or by the execution module, while the block
+// downloader is idle, makes engine_getBlobsV2 return null until an update is answered VALID.
 func TestGetBlobsV2NullAfterForkchoiceSyncing(t *testing.T) {
 	hash, bundle, _ := getBlobsV4Fixture(t, 1)
 	head := makeParentHeader(1000)
 	headHash := head.Hash()
-	fcuStatus := execmodule.ExecutionStatusTooFarAway
+	ready := false
+	fcuStatus := execmodule.ExecutionStatusSuccess
 	module := &stubExecutionModule{
 		getHeaderFunc:    getHeaderReturning(headHash, head),
 		headerNumberFunc: func(context.Context, common.Hash) (*uint64, error) { return common.NewUint64(1), nil },
+		readyFunc:        func(context.Context) (bool, error) { return ready, nil },
 		updateForkChoiceFunc: func(context.Context, common.Hash, common.Hash, common.Hash) (execmodule.ForkChoiceResult, error) {
 			return execmodule.ForkChoiceResult{Status: fcuStatus, LatestValidHash: headHash}, nil
 		},
@@ -1032,21 +1034,30 @@ func TestGetBlobsV2NullAfterForkchoiceSyncing(t *testing.T) {
 	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), module, nil, nil, cfg, ethconfig.Sync{}, nil)
 	srv := NewEngineServer(log.New(), cfg, module, downloader, false, false, false, true, nil, blobGetterMap{hash: bundle}, 0, 0)
 
-	status, err := srv.HandleForkChoice(t.Context(), "test", &engine_types.ForkChoiceState{HeadHash: headHash})
-	require.NoError(t, err)
-	require.Equal(t, engine_types.SyncingStatus, status.Status)
-	require.NotEqual(t, engine_block_downloader.Syncing, downloader.Status())
-	resp, err := srv.GetBlobsV2(t.Context(), []common.Hash{hash})
-	require.NoError(t, err)
-	require.Nil(t, resp)
+	forkchoiceUpdated := func(t *testing.T, want engine_types.EngineStatus, blobs int) {
+		t.Helper()
+		resp, err := srv.ForkchoiceUpdatedV1(t.Context(), &engine_types.ForkChoiceState{HeadHash: headHash}, nil)
+		require.NoError(t, err)
+		require.Equal(t, want, resp.PayloadStatus.Status)
+		require.NotEqual(t, engine_block_downloader.Syncing, downloader.Status())
+		got, err := srv.GetBlobsV2(t.Context(), []common.Hash{hash})
+		require.NoError(t, err)
+		if blobs == 0 {
+			require.Nil(t, got)
+		} else {
+			require.Len(t, got, blobs)
+		}
+	}
 
+	// Quick SYNCING answer: the execution module is not ready.
+	forkchoiceUpdated(t, engine_types.SyncingStatus, 0)
+	ready = true
+	forkchoiceUpdated(t, engine_types.ValidStatus, 1)
+	// SYNCING answer of the execution module.
+	fcuStatus = execmodule.ExecutionStatusTooFarAway
+	forkchoiceUpdated(t, engine_types.SyncingStatus, 0)
 	fcuStatus = execmodule.ExecutionStatusSuccess
-	status, err = srv.HandleForkChoice(t.Context(), "test", &engine_types.ForkChoiceState{HeadHash: headHash})
-	require.NoError(t, err)
-	require.Equal(t, engine_types.ValidStatus, status.Status)
-	resp, err = srv.GetBlobsV2(t.Context(), []common.Hash{hash})
-	require.NoError(t, err)
-	require.Len(t, resp, 1)
+	forkchoiceUpdated(t, engine_types.ValidStatus, 1)
 }
 
 type blobGetterFunc func([]common.Hash) []txpool.PoolBlobBundle

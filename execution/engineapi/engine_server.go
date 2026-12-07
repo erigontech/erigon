@@ -366,8 +366,9 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	expectedBlobHashes []common.Hash, parentBeaconBlockRoot *common.Hash,
 	executionRequests []hexutil.Bytes, version clparams.StateVersion, deriveBlobHashes bool,
 	onValid func(blockHash common.Hash, witness *jsonrpc.ExecutionWitnessResult),
-) (*engine_types.PayloadStatus, error) {
+) (answer *engine_types.PayloadStatus, _ error) {
 	defer engineNewPayloadDuration.ObserveDuration(time.Now())
+	defer func() { e.recordAnswer(answer) }()
 	if req == nil {
 		return nil, &rpc.InvalidParamsError{Message: "missing payload"}
 	}
@@ -918,8 +919,13 @@ func (e *EngineServer) getPayload(ctx context.Context, payloadId uint64, version
 
 // engineForkChoiceUpdated either states new block head or request the assembling of a new block
 func (e *EngineServer) forkchoiceUpdated(ctx context.Context, forkchoiceState *engine_types.ForkChoiceState, payloadAttributes *engine_types.PayloadAttributes, version clparams.StateVersion,
-) (*engine_types.ForkChoiceUpdatedResponse, error) {
+) (response *engine_types.ForkChoiceUpdatedResponse, _ error) {
 	defer engineForkchoiceUpdatedDuration.ObserveDuration(time.Now())
+	defer func() {
+		if response != nil {
+			e.recordAnswer(response.PayloadStatus)
+		}
+	}()
 	if forkchoiceState == nil {
 		return nil, &rpc.InvalidParamsError{Message: "missing forkchoiceState"}
 	}
@@ -1141,8 +1147,7 @@ func (e *EngineServer) HandleNewPayload(
 	logPrefix string,
 	block *types.Block,
 	witness *payloadWitnessJob,
-) (answer *engine_types.PayloadStatus, _ error) {
-	defer func() { e.recordAnswer(answer) }()
+) (*engine_types.PayloadStatus, error) {
 	e.engineLogSpamer.RecordRequest()
 
 	header := block.Header()
@@ -1370,8 +1375,7 @@ func (e *EngineServer) HandleForkChoice(
 	ctx context.Context,
 	logPrefix string,
 	forkChoice *engine_types.ForkChoiceState,
-) (answer *engine_types.PayloadStatus, _ error) {
-	defer func() { e.recordAnswer(answer) }()
+) (*engine_types.PayloadStatus, error) {
 	e.engineLogSpamer.RecordRequest()
 
 	headerHash := forkChoice.HeadHash
