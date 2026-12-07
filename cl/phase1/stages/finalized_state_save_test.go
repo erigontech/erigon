@@ -376,7 +376,6 @@ func TestDownloadHistoricalBlocksContinuesAfterSaveError(t *testing.T) {
 	require.True(t, cfg.hasDownloaded, "a failed finalized-state save must not keep the node in this stage")
 	require.Equal(t, common.Hash{}, cfg.savedFinalizedRoot, "a failed save must leave the root unsaved so the next save retries it")
 
-	// Once the disk is writable again, the next save on the cadence writes the file.
 	require.NoError(t, dir.RemoveFile(cfg.dirs.CaplinLatest))
 	require.NoError(t, saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, 0, &cfg.savedFinalizedRoot))
 	require.NotEqual(t, common.Hash{}, cfg.savedFinalizedRoot)
