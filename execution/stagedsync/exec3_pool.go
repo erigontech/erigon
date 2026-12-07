@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/kv"
@@ -31,6 +32,7 @@ const (
 var rerunReasons = [rerunCauses]string{"abort", "invalid", "pool_invalid", "error", "sender"}
 
 type poolTask struct {
+	st atomic.Int32 // probe: wait state
 	be *blockExecutor
 	tv *exec.TxTask
 
@@ -78,6 +80,7 @@ type taskPool struct {
 	cond   *sync.Cond
 	queue  taskHeap
 	closed bool
+	idle   atomic.Int32 // probe
 }
 
 // Test hooks; nil in production.
@@ -105,6 +108,11 @@ func (p *taskPool) push(pt *poolTask) {
 	if p == nil {
 		return
 	}
+	if pt.next == psRecheck {
+		pt.st.Store(wsSettle)
+	} else {
+		pt.st.Store(wsQueued)
+	}
 	p.mu.Lock()
 	heap.Push(&p.queue, pt)
 	p.mu.Unlock()
@@ -115,7 +123,9 @@ func (p *taskPool) pop() *poolTask {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for !p.closed && p.queue.Len() == 0 {
+		p.idle.Add(1)
 		p.cond.Wait()
+		p.idle.Add(-1)
 	}
 	if p.closed {
 		return nil
@@ -161,6 +171,7 @@ func (pe *parallelExecutor) dispatchPoolTask(be *blockExecutor, tv *exec.TxTask)
 }
 
 func (pt *poolTask) send(p *taskPool, r *exec.TxResult) {
+	pt.st.Store(wsPublished)
 	select {
 	case p.pe.results <- r:
 		// The send readies the exec loop into this P's runnext slot, where it waits until this worker blocks; yield so the loop runs now.
@@ -270,7 +281,13 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	if poolOnRun != nil {
 		poolOnRun(int(tv.Incarnation) + 1)
 	}
+	if tv.Incarnation == 0 {
+		pt.st.Store(wsFirstRun)
+	} else {
+		pt.st.Store(wsReRun)
+	}
 	result := wk.w.RunTxTask(pt.tv)
+	pt.st.Store(wsSettle)
 	// Occupancy accounting sums every incarnation's exec CPU (including aborts);
 	// per-tx stats keep the last successful run.
 	if logNpPhases {
