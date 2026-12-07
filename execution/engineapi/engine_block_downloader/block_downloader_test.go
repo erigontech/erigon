@@ -102,6 +102,9 @@ func TestBadHeader_LaterReportOverridesValidationErr(t *testing.T) {
 	_, gotLastValid, gotErr := e.IsBadHeader(badHash)
 	require.Equal(t, &lastValid, gotLastValid)
 	require.Equal(t, "second reason", gotErr)
+
+	unencoded := ValidAncestor{hash: common.HexToHash("0xcafe")}
+	require.Equal(t, &lastValid, e.ReportBadHeaderWithParent(badHash, common.Hash{}, unencoded, "second reason"))
 }
 
 func TestValidAncestorBeyondFullBadHeaderCache(t *testing.T) {

@@ -470,6 +470,21 @@ func TestNewPayloadOverBlobLimit(t *testing.T) {
 		require.EqualError(t, status.ValidationError.Error(), misc.ErrMaxBlobGasUsed.Error())
 		require.True(t, srv.isKnownBadBlock(payload.BlockHash))
 	})
+	t.Run("stored parent awaiting validation", func(t *testing.T) {
+		stub := &stubExecutionModule{getHeaderFunc: getHeaderReturning(header.ParentHash, parent)}
+		downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
+		srv := NewEngineServer(log.New(), cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
+		status, err := srv.NewPayloadV3(t.Context(), payload, blobHashes, header.ParentBeaconBlockRoot)
+		require.NoError(t, err)
+		require.Equal(t, engine_types.InvalidStatus, status.Status)
+		require.Nil(t, status.LatestValidHash)
+
+		stub.isValidatedFunc = func(hash common.Hash) bool { return hash == header.ParentHash }
+		fcu, err := srv.ForkchoiceUpdatedV3(t.Context(), &engine_types.ForkChoiceState{HeadHash: payload.BlockHash}, nil)
+		require.NoError(t, err)
+		require.Equal(t, engine_types.InvalidStatus, fcu.PayloadStatus.Status)
+		require.Equal(t, &header.ParentHash, fcu.PayloadStatus.LatestValidHash)
+	})
 
 	stub := &stubExecutionModule{}
 	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, cfg, ethconfig.Sync{}, nil)
@@ -664,7 +679,12 @@ func TestNewPayloadInvalidBlockNumberWithStoredParent(t *testing.T) {
 	require.EqualError(t, status.ValidationError.Error(), "invalid block number")
 	require.Nil(t, status.LatestValidHash)
 
-	require.Equal(t, engine_types.ValidStatus, newPayloadV2(t, srv, parent).Status)
+	status = newPayloadV2(t, srv, parent)
+	require.Equal(t, engine_types.ValidStatus, status.Status)
+	require.Equal(t, new(parent.Hash()), status.LatestValidHash)
+	status = forkchoiceV2AndWait(t, srv, child.Hash())
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Equal(t, new(parent.Hash()), status.LatestValidHash)
 	status = newPayloadV2(t, srv, child)
 	require.Equal(t, engine_types.InvalidStatus, status.Status)
 	require.Equal(t, new(parent.Hash()), status.LatestValidHash)

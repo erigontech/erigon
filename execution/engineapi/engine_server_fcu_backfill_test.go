@@ -157,6 +157,38 @@ func TestForkchoiceMissingSegmentOfBadBlockWithUnknownAncestor(t *testing.T) {
 	require.Equal(t, &parentHash, status.LatestValidHash)
 }
 
+func TestForkchoiceBadBlockRetriesAncestorLookup(t *testing.T) {
+	t.Parallel()
+
+	parent := makeParentHeader(999)
+	parentHash := parent.Hash()
+	srv, _, _, head := newForkchoiceResultServer(t, parent, execmodule.ForkChoiceResult{
+		Status:          execmodule.ExecutionStatusBadBlock,
+		LatestValidHash: parentHash,
+		ValidationError: "invalid state root",
+	})
+	stub := srv.executionService.(*stubExecutionModule)
+	getHeader := stub.getHeaderFunc
+	readErr := errors.New("parent header read failed")
+	stub.getHeaderFunc = func(ctx context.Context, hash *common.Hash, number *uint64) (*types.Header, error) {
+		if common.Deref(hash) == parentHash {
+			return nil, readErr
+		}
+		return getHeader(ctx, hash, number)
+	}
+	state := &engine_types.ForkChoiceState{HeadHash: head.Hash()}
+
+	_, err := srv.ForkchoiceUpdatedV2(t.Context(), state, nil)
+	require.ErrorIs(t, err, readErr)
+	require.True(t, srv.isKnownBadBlock(state.HeadHash))
+
+	stub.getHeaderFunc = getHeader
+	resp, err := srv.ForkchoiceUpdatedV2(t.Context(), state, nil)
+	require.NoError(t, err)
+	require.Equal(t, engine_types.InvalidStatus, resp.PayloadStatus.Status)
+	require.Equal(t, &parentHash, resp.PayloadStatus.LatestValidHash)
+}
+
 func TestForkchoiceKnownBadHeadRefreshesLatestValidHash(t *testing.T) {
 	t.Parallel()
 
