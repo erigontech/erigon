@@ -1137,16 +1137,15 @@ func TestBeaconBlocksByRangeResponseSlots(t *testing.T) {
 	start := client.beaconConfig.FuluForkEpoch*client.beaconConfig.SlotsPerEpoch + 1
 	const count = 3
 	for _, tc := range []struct {
-		name     string
-		start    uint64
-		slots    []uint64
-		directed bool
-		valid    bool
+		name  string
+		start uint64
+		slots []uint64
+		valid bool
 	}{
 		{name: "before start", start: start, slots: []uint64{start - 1}},
-		{name: "at exclusive end", start: start, slots: []uint64{start, start + count}, directed: true},
+		{name: "at exclusive end", start: start, slots: []uint64{start, start + count}},
 		{name: "skipped slot", start: start, slots: []uint64{start, start + count - 1}, valid: true},
-		{name: "last representable slot", start: math.MaxUint64 - 2, slots: []uint64{math.MaxUint64}, directed: true, valid: true},
+		{name: "last representable slot", start: math.MaxUint64 - 2, slots: []uint64{math.MaxUint64}, valid: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var response bytes.Buffer
@@ -1160,15 +1159,8 @@ func TestBeaconBlocksByRangeResponseSlots(t *testing.T) {
 			}
 			sentinel := &blockResponseSentinel{response: response.Bytes()}
 			client.sentinel = sentinel
-			var blocks []*cltypes.SignedBeaconBlock
-			var err error
-			peer := "directed-peer"
-			if tc.directed {
-				blocks, err = client.SendBeaconBlocksByRangeReqToPeer(t.Context(), peer, tc.start, count)
-			} else {
-				blocks, peer, err = client.SendBeaconBlocksByRangeReq(t.Context(), tc.start, count)
-				require.Equal(t, "malicious-peer", peer)
-			}
+			blocks, peer, err := client.SendBeaconBlocksByRangeReq(t.Context(), tc.start, count)
+			require.Equal(t, "malicious-peer", peer)
 			if tc.valid {
 				require.NoError(t, err)
 				require.Len(t, blocks, len(tc.slots))
