@@ -616,7 +616,7 @@ func installReplay(pe *parallelExecutor, tasks []*testExecTask) {
 		}
 		return &exec.TxResult{Dep: ts.DepTxIndex()}
 	}
-	for _, w := range pe.execWorkers {
+	for _, w := range pe.pool.workers {
 		w.SetExecuteOverride(replay)
 	}
 }
@@ -706,7 +706,7 @@ func TestParallelExecutorWorkerPoolSize(t *testing.T) {
 			require.NoError(t, err)
 			defer executorCancel(nil)
 
-			require.Len(t, pe.execWorkers, tc.poolSize)
+			require.Len(t, pe.pool.workers, tc.poolSize)
 		})
 	}
 }

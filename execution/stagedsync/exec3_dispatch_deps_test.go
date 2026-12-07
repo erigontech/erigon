@@ -94,7 +94,8 @@ func newTracedDepsTest(t *testing.T, txs types.Transactions, hooks *tracing.Hook
 	workersCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	pe.workersCtx = workersCtx
-	pe.pool = newTaskPool(pe, nil)
+	pe.pool = newTaskPool(nil)
+	pe.pool.start(pe)
 	t.Cleanup(pe.runWG.Wait)
 	bc := &exec.BlockContext{
 		Header:          header,

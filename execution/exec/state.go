@@ -115,11 +115,10 @@ type WorkerContext struct {
 	prevBlockReg *state.PrevBlockList
 	chainConfig  *chain.Config
 
-	ctx        context.Context
-	stopCancel func() bool
-	engine     rules.Engine
-	genesis    *types.Genesis
-	chain      rules.ChainReader
+	ctx     context.Context
+	engine  rules.Engine
+	genesis *types.Genesis
+	chain   rules.ChainReader
 
 	evm *vm.EVM
 	// tsRead holds the last run's per-tx read metrics, captured before the pooled
@@ -208,6 +207,7 @@ func (rw *WorkerContext) installWorkerGetHash(txTask *TxTask) {
 func NewWorkerContext(ctx context.Context, background bool, metrics *WorkerMetrics, chainDb kv.TemporalRoDB, blockReader dbservices.FullBlockReader, chainConfig *chain.Config, genesis *types.Genesis, engine rules.Engine, dirs datadir.Dirs, logger log.Logger) *WorkerContext {
 	w := &WorkerContext{
 		lock:    &sync.RWMutex{},
+		ctx:     ctx,
 		chainDb: chainDb,
 
 		logger: logger,
@@ -227,32 +227,23 @@ func NewWorkerContext(ctx context.Context, background bool, metrics *WorkerMetri
 		collectorAcc: kvmetrics.NewDomainMetrics(),
 	}
 	w.execute = w.runTransition
-	w.watchCtx(ctx)
 	return w
 }
 
-func (rw *WorkerContext) watchCtx(ctx context.Context) {
-	rw.ctx = ctx
-	// Bound to this run's EVM: Park replaces it, so a late cancel cannot reach the next run.
-	rw.stopCancel = context.AfterFunc(ctx, rw.evm.Cancel)
-}
+// Cancel stops the worker's running EVM. It must not overlap Park, which replaces the EVM.
+func (rw *WorkerContext) Cancel() { rw.evm.Cancel() }
 
 // Rebind prepares a parked worker for an executor run under ctx.
 func (rw *WorkerContext) Rebind(ctx context.Context, metrics *WorkerMetrics) {
 	rw.lock.Lock()
 	defer rw.lock.Unlock()
-	rw.metrics = metrics
-	rw.watchCtx(ctx)
+	rw.ctx, rw.metrics = ctx, metrics
 }
 
 // Park drops what an executor run bound to the worker.
 func (rw *WorkerContext) Park() {
 	rw.lock.Lock()
 	defer rw.lock.Unlock()
-	if rw.stopCancel != nil {
-		rw.stopCancel()
-		rw.stopCancel = nil
-	}
 	_ = rw.bindTx(nil)
 	rw.flushCollector()
 	// A new worker's EVM: no tracer, contexts or call-output buffers of the run.
@@ -283,10 +274,6 @@ func (rw *WorkerContext) ResetState(rs *state.StateV3Buffered, chainTx kv.Tempor
 func (rw *WorkerContext) Close() {
 	rw.lock.Lock()
 	defer rw.lock.Unlock()
-	if rw.stopCancel != nil {
-		rw.stopCancel()
-		rw.stopCancel = nil
-	}
 	_ = rw.bindTx(nil)
 	rw.flushCollector()
 }

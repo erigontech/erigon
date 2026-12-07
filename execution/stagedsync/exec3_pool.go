@@ -71,7 +71,8 @@ func (h *taskHeap) Pop() any {
 }
 
 type taskPool struct {
-	pe *parallelExecutor
+	pe      *parallelExecutor
+	workers []*exec.WorkerContext
 
 	mu     sync.Mutex
 	cond   *sync.Cond
@@ -85,19 +86,40 @@ var (
 	poolOnRun      func(runs int)
 )
 
-func newTaskPool(pe *parallelExecutor, base []*exec.WorkerContext) *taskPool {
-	p := &taskPool{pe: pe}
+func newTaskPool(workers []*exec.WorkerContext) *taskPool {
+	p := &taskPool{workers: workers}
 	p.cond = sync.NewCond(&p.mu)
+	return p
+}
+
+// start runs the pool's workers for pe's run. One registration on the run's context
+// closes the queue and stops the running EVMs of all workers. A worker exits only
+// after it sees the queue closed, so once the workers have exited the registration
+// has finished and cannot reach a later run.
+func (p *taskPool) start(pe *parallelExecutor) {
+	p.pe, p.closed = pe, false
 	context.AfterFunc(pe.workersCtx, func() {
 		p.mu.Lock()
 		p.closed = true
+		for _, w := range p.workers {
+			w.Cancel()
+		}
 		p.mu.Unlock()
 		p.cond.Broadcast()
 	})
-	for _, w := range base {
+	for _, w := range p.workers {
 		pe.runWG.Go(func() { p.workerLoop(&poolWorker{w: w}) })
 	}
-	return p
+}
+
+// park drops what the run bound to the pool and its workers. Call it after the workers have exited.
+func (p *taskPool) park() {
+	for _, w := range p.workers {
+		w.Park()
+	}
+	clear(p.queue)
+	p.queue = p.queue[:0]
+	p.pe = nil
 }
 
 func (p *taskPool) push(pt *poolTask) {

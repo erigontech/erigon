@@ -46,8 +46,8 @@ func runOnParent(t *testing.T, r *ephemeralReplay, fx *blockreplay.Fixture) erro
 }
 
 func idleWorkers(r *ephemeralReplay) []*exec.WorkerContext {
-	if ws := r.cfg.workers.Load(); ws != nil {
-		return slices.Clone(*ws)
+	if p := r.cfg.workers.pool.Load(); p != nil {
+		return slices.Clone(p.workers)
 	}
 	return nil
 }
@@ -152,10 +152,10 @@ func TestExecV3ReusedWorkersAfterACancelledCall(t *testing.T) {
 func TestWorkerStartupErrorKeepsIdleWorkers(t *testing.T) {
 	pe, _ := newResumeTestExec(t, newResumeTestDB(t), chain.AllProtocolChanges)
 	pe.workerCount = 1
-	pe.cfg.workers = new(atomic.Pointer[[]*exec.WorkerContext])
+	pe.cfg.workers = new(IdleWorkers)
 	worker := exec.NewWorkerContext(t.Context(), true, nil, pe.cfg.db, pe.cfg.blockReader, pe.cfg.chainConfig, pe.cfg.genesis, pe.cfg.engine, pe.cfg.dirs, pe.logger)
-	putWorkers(pe.cfg.workers, []*exec.WorkerContext{worker})
-	t.Cleanup(func() { closeWorkers(takeWorkers(pe.cfg.workers, 1)) })
+	pe.cfg.workers.put(newTaskPool([]*exec.WorkerContext{worker}))
+	t.Cleanup(func() { closeWorkers(pe.cfg.workers.take(1).workers) })
 
 	pe.enableChaosMonkey = true
 	failure := errors.New("worker startup failed")
@@ -164,17 +164,17 @@ func TestWorkerStartupErrorKeepsIdleWorkers(t *testing.T) {
 	require.ErrorIs(t, err, failure)
 	finish(nil)
 
-	idle := pe.cfg.workers.Load()
+	idle := pe.cfg.workers.pool.Load()
 	require.NotNil(t, idle, "a startup failure took the worker out of the cache")
-	require.Len(t, *idle, 1)
-	require.Same(t, worker, (*idle)[0])
+	require.Len(t, idle.workers, 1)
+	require.Same(t, worker, idle.workers[0])
 }
 
 func TestExecV3ConfigsSharingACacheReuseOneWorkerSet(t *testing.T) {
 	r, fx := newReuseReplay(t)
-	shared := new(atomic.Pointer[[]*exec.WorkerContext])
+	shared := new(IdleWorkers)
 	other := r.cfg
-	other.workers = new(atomic.Pointer[[]*exec.WorkerContext])
+	other.workers = new(IdleWorkers)
 	r.cfg = r.cfg.ShareWorkers(shared)
 	other = other.ShareWorkers(shared)
 
@@ -191,31 +191,33 @@ func TestExecV3ConfigsSharingACacheReuseOneWorkerSet(t *testing.T) {
 
 func TestWorkerCacheNeverGivesOneWorkerToTwoCalls(t *testing.T) {
 	const n = 2
-	cache := new(atomic.Pointer[[]*exec.WorkerContext])
+	cache := new(IdleWorkers)
 	var inUse sync.Map
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
 			for range 200 {
-				workers := takeWorkers(cache, n)
-				if workers == nil {
+				pool := cache.take(n)
+				if pool == nil {
+					var workers []*exec.WorkerContext
 					for range n {
 						workers = append(workers, exec.NewWorkerContext(t.Context(), false, nil, nil, nil, chain.AllProtocolChanges, nil, nil, datadir.Dirs{}, log.New()))
 					}
+					pool = newTaskPool(workers)
 				}
-				for _, w := range workers {
+				for _, w := range pool.workers {
 					_, busy := inUse.LoadOrStore(w, struct{}{})
 					assert.False(t, busy, "one worker went to two calls at the same time")
 				}
-				for _, w := range workers {
+				for _, w := range pool.workers {
 					inUse.Delete(w)
 				}
-				putWorkers(cache, workers)
+				cache.put(pool)
 			}
 		})
 	}
 	wg.Wait()
-	closeWorkers(takeWorkers(cache, n))
+	closeWorkers(cache.take(n).workers)
 }
 
 func TestExecV3ReusesWorkersAcrossExecutionModes(t *testing.T) {

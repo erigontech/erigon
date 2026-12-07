@@ -94,7 +94,6 @@ type parallelExecutor struct {
 	// errors.Is over a joined error.
 	verdict     *RejectedBlockError
 	exhausted   *ErrLoopExhausted
-	execWorkers []*exec.WorkerContext
 	stopWorkers func()
 	// prevBlocks lists the finished-but-not-yet-committed blocks' versionMaps. A
 	// worker executing block M reads blocks < M from this list in front of its raw
@@ -949,7 +948,7 @@ func (pe *parallelExecutor) resetWorkers(rs *state.StateV3Buffered) {
 	pe.Lock()
 	defer pe.Unlock()
 
-	for _, worker := range pe.execWorkers {
+	for _, worker := range pe.pool.workers {
 		// parallel workers hold thier own tx don't pass in an externals tx
 		_ = worker.ResetState(rs, nil, nil)
 		worker.EnablePrevBlockReads(pe.prevBlocks)
@@ -1660,23 +1659,23 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 		return execLoopCtx, execLoopCtxCancel, chaosErr
 	}
 
-	if pe.execWorkers = takeWorkers(pe.cfg.workers, poolSize); pe.execWorkers != nil {
-		for _, w := range pe.execWorkers {
+	if pe.pool = pe.cfg.workers.take(poolSize); pe.pool != nil {
+		for _, w := range pe.pool.workers {
 			w.Rebind(workersCtx, pe.taskExecMetrics)
 		}
 	} else {
-		pe.execWorkers = make([]*exec.WorkerContext, poolSize)
-		for i := range pe.execWorkers {
-			pe.execWorkers[i] = exec.NewWorkerContext(workersCtx, true, pe.taskExecMetrics, pe.cfg.db, pe.cfg.blockReader, pe.cfg.chainConfig, pe.cfg.genesis, pe.cfg.engine, pe.cfg.dirs, pe.logger)
+		workers := make([]*exec.WorkerContext, poolSize)
+		for i := range workers {
+			workers[i] = exec.NewWorkerContext(workersCtx, true, pe.taskExecMetrics, pe.cfg.db, pe.cfg.blockReader, pe.cfg.chainConfig, pe.cfg.genesis, pe.cfg.engine, pe.cfg.dirs, pe.logger)
 		}
+		pe.pool = newTaskPool(workers)
 	}
-	workers := pe.execWorkers
-	pe.stopWorkers = sync.OnceFunc(func() { putWorkers(pe.cfg.workers, workers) })
-
-	pe.pool = newTaskPool(pe, pe.execWorkers)
+	pool := pe.pool
+	pe.stopWorkers = sync.OnceFunc(func() { pe.cfg.workers.put(pool) })
+	pool.start(pe)
 	pe.execLoopGroup.Go(func() error {
 		pe.resetWorkers(pe.rs)
-		pe.results = make(chan *exec.TxResult, len(pe.execWorkers)*8)
+		pe.results = make(chan *exec.TxResult, len(pe.pool.workers)*8)
 		return pe.execLoop(execLoopCtx)
 	})
 
@@ -3624,35 +3623,36 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 // traceAddr keeps NilAddress (no burn contract) apart from the zero address, which TRACE_ACCOUNTS may name.
 func traceAddr(a accounts.Address) bool { return !a.IsNil() && dbg.TraceAccount(a.Value()) }
 
-// takeWorkers hands out the idle workers in p when there are n of them, or nil: the
-// caller then builds its own. A nil p keeps no workers.
-func takeWorkers(p *atomic.Pointer[[]*exec.WorkerContext], n int) []*exec.WorkerContext {
-	if p == nil {
+// IdleWorkers keeps an idle exec worker set, with its task pool, between executor runs.
+type IdleWorkers struct{ pool atomic.Pointer[taskPool] }
+
+// take hands out the idle pool when it has n workers, or nil: the caller then builds
+// its own. A nil c keeps no pool.
+func (c *IdleWorkers) take(n int) *taskPool {
+	if c == nil {
 		return nil
 	}
-	ws := p.Swap(nil)
-	if ws != nil && len(*ws) == n {
-		return *ws
+	p := c.pool.Swap(nil)
+	if p != nil && len(p.workers) == n {
+		return p
 	}
-	if ws != nil {
-		closeWorkers(*ws)
+	if p != nil {
+		closeWorkers(p.workers)
 	}
 	return nil
 }
 
-// putWorkers parks workers that no task runs on and keeps them in p for the next
-// take, or closes them when p is nil or already holds a set. A set is parked before
-// it is published, so a taker never gets a worker that is still bound to a run.
-func putWorkers(p *atomic.Pointer[[]*exec.WorkerContext], workers []*exec.WorkerContext) {
-	if p == nil || p.Load() != nil {
-		closeWorkers(workers)
+// put parks a pool that no task runs on and keeps it in c for the next take, or closes
+// its workers when c is nil or already holds a pool. A pool is parked before it is
+// published, so a taker never gets a worker that is still bound to a run.
+func (c *IdleWorkers) put(p *taskPool) {
+	if c == nil || c.pool.Load() != nil {
+		closeWorkers(p.workers)
 		return
 	}
-	for _, w := range workers {
-		w.Park()
-	}
-	if !p.CompareAndSwap(nil, &workers) {
-		closeWorkers(workers)
+	p.park()
+	if !c.pool.CompareAndSwap(nil, p) {
+		closeWorkers(p.workers)
 	}
 }
 

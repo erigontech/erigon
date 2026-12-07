@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,14 +16,21 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/execution/blockreplay"
+	"github.com/erigontech/erigon/execution/chain/networkname"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm"
 )
 
 const poolTestTxs = 64
@@ -199,7 +207,8 @@ func TestPoolRepeatMetricsCountInPoolReruns(t *testing.T) {
 func TestPoolReexecSignalRequeuesParkedTask(t *testing.T) {
 	pe := &parallelExecutor{}
 	pe.workersCtx = t.Context()
-	pe.pool = newTaskPool(pe, nil)
+	pe.pool = newTaskPool(nil)
+	pe.pool.start(pe)
 	be := newBlockExec(1, common.Hash{}, new(protocol.GasPool).AddGas(1), nil, discardConsumers(1), false, nil)
 	be.pool = pe.pool
 	pt := &poolTask{be: be, tv: &exec.TxTask{BlockContext: &exec.BlockContext{}, Index: 0}, next: psReexec, parked: true}
@@ -253,7 +262,8 @@ func newPoolUnit(t *testing.T, tasks int) (*parallelExecutor, *blockExecutor) {
 	pe := &parallelExecutor{}
 	pe.workersCtx = t.Context()
 	pe.results = make(chan *exec.TxResult, 8)
-	pe.pool = newTaskPool(pe, nil)
+	pe.pool = newTaskPool(nil)
+	pe.pool.start(pe)
 	be := newBlockExec(1, common.Hash{}, new(protocol.GasPool).AddGas(1), nil, discardConsumers(1), false, nil)
 	be.pool = pe.pool
 	be.committedFrontier.Store(-1)
@@ -523,4 +533,65 @@ func TestPoolLatchedSignalKeepsHighestNamedTarget(t *testing.T) {
 			require.Equal(t, []*poolTask{pt}, be.wakeAt[1], "a latched re-run waits for the highest named writer")
 		}
 	}
+}
+
+func TestPoolCancelStopsRunningEVMsAndTheNextRunReusesThePool(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	tx, err := db.BeginTemporalRo(t.Context()) //nolint:gocritic
+	require.NoError(t, err)
+	defer tx.Rollback()
+	domains, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+	require.NoError(t, err)
+	defer domains.Close()
+	chainSpec, _ := chainspec.ChainSpecByName(networkname.Mainnet)
+	pe := newSimExecutor(chainSpec.Config, db, domains, log.New())
+	pe.workerCount = 2
+	pe.prevBlocks = state.NewPrevBlockList()
+	pe.cfg.workers = new(IdleWorkers)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, finish, err := pe.run(ctx)
+	require.NoError(t, err)
+	pool := pe.pool
+	spinning := make(chan struct{})
+	var once sync.Once
+	spin := func(txTask *exec.TxTask, evm *vm.EVM, ts *state.TransactionState) *exec.TxResult {
+		if txTask.TxIndex == 0 {
+			once.Do(func() { close(spinning) })
+			for !evm.Cancelled() {
+				runtime.Gosched()
+			}
+		}
+		return &exec.TxResult{Dep: ts.DepTxIndex()}
+	}
+	for _, w := range pe.pool.workers {
+		w.SetExecuteOverride(spin)
+	}
+	bc := &exec.BlockContext{
+		Header: &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000},
+		Txs:    types.Transactions{simSelfSendTx(t, chainSpec.Config, 0)},
+		Config: chainSpec.Config, Engine: pe.cfg.engine, Logger: pe.logger,
+	}
+	pe.execRequests <- &execRequest{blockNum: 1, blockContext: bc, consumers: discardConsumers(1)}
+	<-spinning
+	cancel()
+	stopped := make(chan struct{})
+	go func() {
+		finish(nil)
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the cancelled run did not stop its running EVM")
+	}
+
+	execCtx, finish, err := pe.run(t.Context())
+	require.NoError(t, err)
+	defer finish(nil)
+	require.Same(t, pool, pe.pool, "the next run did not reuse the parked pool")
+	res, err := executeParallelWithCheck(t, pe, []*testExecTask{{txIndex: 0, ctx: execCtx}}, false, nil)
+	require.NoError(t, err)
+	require.NoError(t, res.Err)
 }

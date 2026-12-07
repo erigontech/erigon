@@ -81,6 +81,7 @@ func TestWorkerCancellationStopsRunningEVM(t *testing.T) {
 				}
 				w := NewWorkerContext(ctx, false, nil, nil, nil, chain.AllProtocolChanges, nil, engine, datadir.Dirs{}, log.New())
 				defer w.Close()
+				defer context.AfterFunc(ctx, w.Cancel)()
 				w.SetReader(state.NewNoopReader())
 				engine.evm = w.evm
 				var vmConfig vm.Config
@@ -148,6 +149,7 @@ func TestWorkerCancellationStopsSystemCalls(t *testing.T) {
 				}
 				w := NewWorkerContext(ctx, false, nil, nil, nil, chain.AllProtocolChanges, nil, engine, datadir.Dirs{}, log.New())
 				defer w.Close()
+				defer context.AfterFunc(ctx, w.Cancel)()
 				w.SetReader(state.NewNoopReader())
 				result := w.RunTxTask(&TxTask{BlockContext: &BlockContext{Config: chain.AllProtocolChanges, Header: &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000}}, TxIndex: -1})
 				require.ErrorIs(t, result.Err, context.Canceled)

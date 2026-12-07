@@ -19,7 +19,6 @@ package exec
 import (
 	"context"
 	"testing"
-	"testing/synctest"
 
 	"github.com/stretchr/testify/require"
 
@@ -76,27 +75,4 @@ func TestParkReleasesContextValues(t *testing.T) {
 	if w.ctx != nil {
 		require.Nil(t, w.ctx.Value(contextKey{}), "a parked worker keeps context values of the previous run")
 	}
-}
-
-func TestACancelReachesOnlyItsOwnRun(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		first, cancelFirst := context.WithCancel(t.Context())
-		defer cancelFirst()
-		w := NewWorkerContext(first, false, nil, nil, nil, chain.AllProtocolChanges, nil, nil, datadir.Dirs{}, log.New())
-		defer w.Close()
-		cancelFirst()
-		w.Park()
-
-		second, cancelSecond := context.WithCancel(t.Context())
-		defer cancelSecond()
-		metrics := NewWorkerMetrics()
-		w.Rebind(second, metrics)
-		require.Same(t, metrics, w.metrics)
-		synctest.Wait()
-		require.False(t, w.evm.Cancelled(), "the finished run's cancel reached the next run")
-
-		cancelSecond()
-		synctest.Wait()
-		require.True(t, w.evm.Cancelled(), "the run's own cancel did not reach its EVM")
-	})
 }
