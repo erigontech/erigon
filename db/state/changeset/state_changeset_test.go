@@ -99,52 +99,11 @@ func TestDeserializeOldFormatEmpty(t *testing.T) {
 func TestDeserializeOldFormatNonEmpty(t *testing.T) {
 	t.Parallel()
 
-	// Construct old dictionary-based format bytes:
-	// dictLen(1) = 1
-	// dict entry: 8 bytes step + 1 byte (unused) = 9 bytes
-	// diffSetLen(4) = 2
-	// entry 1: keyLen(4) + key + valLen(4) + val + dictIdx(1)
-	// entry 2: keyLen(4) + key + valLen(4=0) + dictIdx(1) (valueLen=0 → nil)
-
-	var buf []byte
-	// dictLen = 1
-	buf = append(buf, 1)
-	// dict entry: step=42 (8 bytes big-endian) + 1 byte unused
-	step := make([]byte, 8)
-	binary.BigEndian.PutUint64(step, 42)
-	buf = append(buf, step...)
-	buf = append(buf, 0) // unused byte
-
-	// diffSetLen = 2
-	diffSetLen := make([]byte, 4)
-	binary.BigEndian.PutUint32(diffSetLen, 2)
-	buf = append(buf, diffSetLen...)
-
-	// entry 1: key="abc", value="xyz", dictIdx=0
-	keyLen := make([]byte, 4)
-	binary.BigEndian.PutUint32(keyLen, 3)
-	buf = append(buf, keyLen...)
-	buf = append(buf, "abc"...)
-	valLen := make([]byte, 4)
-	binary.BigEndian.PutUint32(valLen, 3)
-	buf = append(buf, valLen...)
-	buf = append(buf, "xyz"...)
-	buf = append(buf, 0) // dictIdx
-
-	// entry 2: key="def", valueLen=0 (→ nil), dictIdx=0
-	binary.BigEndian.PutUint32(keyLen, 3)
-	buf = append(buf, keyLen...)
-	buf = append(buf, "def"...)
-	binary.BigEndian.PutUint32(valLen, 0)
-	buf = append(buf, valLen...)
-	buf = append(buf, 0) // dictIdx
-
-	deserialized := changeset.DeserializeDiffSet(buf)
-	require.Len(t, deserialized, 2)
-	require.Equal(t, "abc", deserialized[0].Key)
-	require.Equal(t, []byte("xyz"), deserialized[0].Value)
-	require.Equal(t, "def", deserialized[1].Key)
-	require.Nil(t, deserialized[1].Value)
+	entries := []kv.DomainEntryDiff{
+		{Key: "abc", Value: []byte("xyz")},
+		{Key: "def"},
+	}
+	require.Equal(t, entries, changeset.DeserializeDiffSet(legacyDiffSet(entries, 42)))
 }
 
 func TestDeserializeNilValue(t *testing.T) {
@@ -360,7 +319,7 @@ func TestClearDomainDiffsWithLegacyChunkSize(t *testing.T) {
 	// An older writer could fit this entire changeset in one 4,064-byte chunk.
 	var chunk []byte
 	for i := range original.Diffs {
-		field := legacyStepZeroDiff(original.Diffs[i].GetDiffSet())
+		field := legacyDiffSet(original.Diffs[i].GetDiffSet(), ^uint64(0))
 		chunk = binary.BigEndian.AppendUint32(chunk, uint32(len(field)))
 		chunk = append(chunk, field...)
 	}
@@ -398,12 +357,12 @@ func TestClearDomainDiffsWithLegacyChunkSize(t *testing.T) {
 	require.Equal(t, original.Diffs[kv.CodeDomain].GetDiffSet(), after[kv.CodeDomain])
 }
 
-func legacyStepZeroDiff(entries []kv.DomainEntryDiff) []byte {
+func legacyDiffSet(entries []kv.DomainEntryDiff, encodedPreviousStep uint64) []byte {
 	if len(entries) == 0 {
 		return []byte{0, 0, 0, 0, 0}
 	}
-	// Each entry uses dictionary index zero for its previous step (step zero).
-	field := binary.BigEndian.AppendUint64([]byte{1}, ^uint64(0))
+	// All entries use index zero in the old previous-step dictionary.
+	field := binary.BigEndian.AppendUint64([]byte{1}, encodedPreviousStep)
 	field = append(field, 0)
 	field = binary.BigEndian.AppendUint32(field, uint32(len(entries)))
 	for _, entry := range entries {
