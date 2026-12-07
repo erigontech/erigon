@@ -560,8 +560,8 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 	// Apply global block overrides as the baseline for all bundles.
 	// Use OverrideBlockContext (not Override) so that BlockHash overrides are also merged
 	// into overrideBlockHash and honoured by the getHash closure above.
-	if config.BlockOverrides != nil {
-		config.BlockOverrides.OverrideBlockContext(&blockCtx, overrideBlockHash)
+	if err := config.BlockOverrides.OverrideBlockContext(&blockCtx, overrideBlockHash); err != nil {
+		return err
 	}
 	rules := blockCtx.Rules(chainConfig)
 	if _, err := config.StateOverrides.ActivePrecompiles(rules); err != nil {
@@ -572,7 +572,9 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 	txIndex := 0
 	for i, bundle := range bundles {
 		// first change block context
-		bundle.BlockOverride.OverrideBlockContext(&blockCtx, overrideBlockHash)
+		if err := bundle.BlockOverride.OverrideBlockContext(&blockCtx, overrideBlockHash); err != nil {
+			return err
+		}
 		precompiles, err := config.StateOverrides.ActivePrecompiles(blockCtx.Rules(chainConfig))
 		if err != nil {
 			return err
