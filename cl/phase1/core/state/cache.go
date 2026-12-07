@@ -98,7 +98,7 @@ func (b *CachingBeaconState) SetPreviousStateRoot(root common.Hash) {
 	b.previousStateRoot = root
 }
 
-func (b *CachingBeaconState) _updateProposerIndex() (err error) {
+func (b *CachingBeaconState) _updateProposerIndex() error {
 	epoch := Epoch(b)
 
 	hash := sha256.New()
@@ -124,9 +124,13 @@ func (b *CachingBeaconState) _updateProposerIndex() (err error) {
 	// Write the seed to an array.
 	seedArray := [32]byte{}
 	copy(seedArray[:], seed)
-	b.proposerIndex = new(uint64)
-	*b.proposerIndex, err = shuffling.ComputeProposerIndex(b.BeaconState, indices, seedArray)
-	return
+	proposerIndex, err := shuffling.ComputeProposerIndex(b.BeaconState, indices, seedArray)
+	if err != nil {
+		b.proposerIndex = nil
+		return err
+	}
+	b.proposerIndex = &proposerIndex
+	return nil
 }
 
 // _initializeValidatorsPhase0 initializes the validators matching flags based on previous/current attestations
