@@ -202,14 +202,14 @@ func (oracle *Oracle) processBlock(bf *blockFees, chainconfig *chain.Config) {
 	bf.results.tips = sorter
 }
 
-// rewards returns the tip at each percentile of the block's gas used.
+// rewards returns the tip at each percentile of the gas that the receipts record.
+// This total can differ from the header's gas used: since EIP-7778 the header counts gas before refunds,
+// and since EIP-8037 it is the larger of the execution and state gas sums.
 func (p *processedFees) rewards(percentiles []float64) []hexutil.U256 {
 	out := make([]hexutil.U256, len(percentiles))
 	if len(p.tips) == 0 {
 		return out
 	}
-	// The percentiles are of the gas that the receipts record, the gas that weights each tip.
-	// The header's gas used counts gas before refunds since EIP-7778.
 	totalGasUsed := p.tips[len(p.tips)-1].gasUsed
 	for i, pct := range percentiles {
 		threshold := uint64(float64(totalGasUsed) * pct / 100)
