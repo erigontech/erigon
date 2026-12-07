@@ -3315,8 +3315,11 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 				// Per-tx contribution for progress / uncommittedGas tracking.
 				applyResult.blockGasUsed = int64(result.Receipt.GasUsed)
 
-				applyResult.receipt = result.Receipt.Copy()
-				applyResult.logs = applyResult.receipt.Logs
+				// The logs are handed over: the worker copied them out of its TransactionState and
+				// nothing writes them after finalize. The struct copy keeps block-end receipt writes off it.
+				receipt := *result.Receipt
+				applyResult.receipt = &receipt
+				applyResult.logs = receipt.Logs
 				pe.executedGas.Add(int64(applyResult.blockGasUsed))
 			}
 

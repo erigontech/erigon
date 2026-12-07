@@ -350,3 +350,46 @@ func TestParallelFinalizeSystemCallReadsOverlayHeader(t *testing.T) {
 	require.NotNil(t, got)
 	require.Equal(t, ancestor.Hash().U256(), *got)
 }
+
+// The published receipt takes the tx's logs over: the worker copied them out of the
+// TransactionState, and nothing writes them after finalize.
+func TestPublishedReceiptOwnsTheTxLogs(t *testing.T) {
+	db := newResumeTestDB(t)
+	seedLogEmittingContract(t, db, logIndexContract)
+	rwTx, domains := temporaltest.NewTestTxSD(t, db)
+	pe := newParallelLogIndexTestExec(db, domains, 1)
+	tasks := newLogIndexTestTasks(pe.cfg.chainConfig)
+	txs := types.Transactions{signSelfSendTx(t, 0, 0, 1, 21_000, pe.cfg.chainConfig, 0)}
+	for i, task := range tasks {
+		task.TxIndex = i
+		task.Txs = txs
+	}
+	be, applyResults := newLogIndexTestBlock(tasks)
+
+	txLogs := types.Logs{{Address: logIndexContract, Topics: []common.Hash{logIndexTopic}, Data: []byte{1, 2, 3}}}
+	regular := *be.tasks[0]
+	regular.Incarnation = 1
+	be.execTasks.setInProgress(0)
+	_, err := be.nextResult(t.Context(), pe, &exec.TxResult{
+		TxTask:          &regular,
+		Logs:            txLogs,
+		ExecutionResult: evmtypes.ExecutionResult{ReceiptGasUsed: 21_000, TxnGasUsage: mdgas.TxnGasUsage{BlockExecutionGasUsed: 21_000}},
+	}, rwTx)
+	require.NoError(t, err)
+	published := (<-applyResults).(*txResult)
+	require.NoError(t, pe.foldTx(t.Context(), rwTx, published))
+	require.Len(t, published.receipt.Logs, 1)
+	require.Same(t, &txLogs[0], &published.receipt.Logs[0], "the receipt keeps the tx's log slice")
+	require.Same(t, txLogs[0], published.logs[0])
+	want := *txLogs[0]
+
+	final := *be.tasks[1]
+	final.Incarnation = 1
+	be.execTasks.setInProgress(1)
+	res, err := be.nextResult(t.Context(), pe, &exec.TxResult{TxTask: &final}, rwTx)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.NoError(t, res.Err)
+	require.NotNil(t, foldLogIndexTestResults(t, pe, rwTx, applyResults))
+	require.Equal(t, want, *published.receipt.Logs[0], "the next task must not change a published log")
+}
