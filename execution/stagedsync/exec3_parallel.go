@@ -2838,7 +2838,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				return nil, err
 			}
 			if resolved == nil {
-				txTask.NoDeferredCredits = true
+				txTask.NoRelativeCredits = true
 				be.validateTasks.clearComplete(tx)
 				be.signalSelfLoopReexec(tx)
 				break

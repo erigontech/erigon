@@ -207,7 +207,7 @@ type TxTask struct {
 	Index       int
 	Incarnation state.Incarnation
 
-	NoDeferredCredits bool
+	NoRelativeCredits bool
 
 	message      *types.Message
 	signer       *types.Signer
@@ -548,7 +548,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			if err != nil {
 				return evmtypes.ExecutionResult{}, err
 			}
-			if t.Hooks == nil && !t.NoDeferredCredits {
+			if t.Hooks == nil && !t.NoRelativeCredits {
 				ts.EnableRelativeCredits(message.From(), result.Coinbase, chainConfig.GetBurntContract(t.BlockNumber()))
 			}
 

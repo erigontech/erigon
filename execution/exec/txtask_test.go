@@ -486,7 +486,7 @@ func TestTxTaskDeferredCreditsWithTracingHooks(t *testing.T) {
 			defer ts.Close()
 			evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ts, config, vm.Config{})
 			task := &TxTask{BlockContext: &BlockContext{Header: header, Config: config, Txs: types.Transactions{tx}, EvmBlockContext: blockContext}}
-			task.NoDeferredCredits = tc.noDeferral
+			task.NoRelativeCredits = tc.noDeferral
 			var traced bool
 			if tc.withHooks {
 				task.Hooks = &tracing.Hooks{

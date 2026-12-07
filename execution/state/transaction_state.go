@@ -168,10 +168,10 @@ type TransactionState struct {
 	writes     WriteSet
 	reads      *ReadSet
 
-	deferCredits     bool
-	deferredSender   accounts.Address
-	deferredCoinbase accounts.Address
-	deferredBurnt    accounts.Address
+	relativeCreditsOn     bool
+	relativeSender   accounts.Address
+	relativeCoinbase accounts.Address
+	relativeBurnt    accounts.Address
 	// origins collects committed pre-block base cells (at originIndex) that a cold
 	// read resolves this tx. Reads record here (tx-local, lock-free) instead of writing the
 	// shared versionMap mid-execution; the executor publishes them batched at flush, so the
@@ -345,7 +345,7 @@ func (ts *TransactionState) Reset() {
 // the caller sets: Reset binds a fresh map, resetForPool nils it for the next
 // acquire to overwrite.
 func (ts *TransactionState) resetFields() {
-	ts.deferCredits = false
+	ts.relativeCreditsOn = false
 	ts.lastCode = accounts.Code{}
 	ts.logs.reset()
 	ts.clearJournalAndRefund()
@@ -758,7 +758,7 @@ func (ts *TransactionState) emptyFromWarmReads(addr accounts.Address) (empty, ok
 	}
 	var codeHash VersionedRead[accounts.CodeHash]
 	var hasCodeHash bool
-	if ts.deferCredits {
+	if ts.relativeCreditsOn {
 		codeHash, hasCodeHash = ts.warmCodeHash(addr)
 		if hasCodeHash && !codeHash.Val.IsEmpty() {
 			return false, true
@@ -774,7 +774,7 @@ func (ts *TransactionState) emptyFromWarmReads(addr accounts.Address) (empty, ok
 	if hasNonce && nonce.Val != 0 {
 		return false, true
 	}
-	if !ts.deferCredits {
+	if !ts.relativeCreditsOn {
 		codeHash, hasCodeHash = ts.warmCodeHash(addr)
 		if hasCodeHash && !codeHash.Val.IsEmpty() {
 			return false, true
@@ -804,7 +804,7 @@ func (ts *TransactionState) emptyFromFields(addr accounts.Address, account *acco
 	if hasRelativeCredit(&ts.writes, addr) {
 		return false, nil
 	}
-	if ts.creditMayDefer(addr, account) {
+	if ts.creditMayBeRelative(addr, account) {
 		codeHash, _, _, err := refreshCodeHash(ts, addr, account.CodeHash)
 		if err != nil {
 			return false, err
@@ -1154,7 +1154,7 @@ func (ts *TransactionState) AddBalance(addr accounts.Address, amount uint256.Int
 	if amount.IsZero() {
 		return ts.TouchAccount(addr)
 	}
-	if deferred, err := ts.tryDeferCredit(addr, amount, reason); err != nil || deferred {
+	if deferred, err := ts.tryRelativeCredit(addr, amount, reason); err != nil || deferred {
 		if deferred && dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 			fmt.Printf("%d (%d.%d) AddBalance %x, deferred +%s\n", ts.blockNum, ts.txIndex, ts.version, addr, amount.String())
 		}
@@ -1184,15 +1184,15 @@ func (ts *TransactionState) AddBalance(addr accounts.Address, amount uint256.Int
 	return ts.writeBalance(addr, &prev, update, wasCommited, reason)
 }
 
-func (ts *TransactionState) tryDeferCredit(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) (bool, error) {
-	if !ts.deferCredits || addr == ts.deferredSender {
+func (ts *TransactionState) tryRelativeCredit(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) (bool, error) {
+	if !ts.relativeCreditsOn || addr == ts.relativeSender {
 		return false, nil
 	}
 	// A fee credit to the coinbase or burnt recipient is blind by construction (the fee is
 	// never read mid-tx) and resolved at the apply floor, so it is a relative credit regardless
 	// of its reason and need not satisfy the transfer-credit emptiness guards below: an absent
 	// recipient is revived by the deferral-free re-exec, and a zero fee is a touch, not a credit.
-	feeRecipient := addr == ts.deferredCoinbase || addr == ts.deferredBurnt
+	feeRecipient := addr == ts.relativeCoinbase || addr == ts.relativeBurnt
 	if reason != tracing.BalanceChangeTransfer && !feeRecipient {
 		return false, nil
 	}
@@ -1204,7 +1204,7 @@ func (ts *TransactionState) tryDeferCredit(addr accounts.Address, amount uint256
 		return false, err
 	}
 	if !feeRecipient {
-		if !ts.creditMayDefer(addr, base) {
+		if !ts.creditMayBeRelative(addr, base) {
 			return false, nil
 		}
 		hash, _, _, err := refreshCodeHash(ts, addr, base.CodeHash)
@@ -1222,8 +1222,8 @@ func (ts *TransactionState) tryDeferCredit(addr accounts.Address, amount uint256
 	return true, nil
 }
 
-func (ts *TransactionState) creditMayDefer(addr accounts.Address, base *accounts.Account) bool {
-	return ts.deferCredits && (!base.CodeHash.IsEmpty() || addr == ts.deferredCoinbase)
+func (ts *TransactionState) creditMayBeRelative(addr accounts.Address, base *accounts.Account) bool {
+	return ts.relativeCreditsOn && (!base.CodeHash.IsEmpty() || addr == ts.relativeCoinbase)
 }
 
 // EnableRelativeCredits arms the relative-credit producer for this tx: an eligible blind credit
@@ -1232,10 +1232,10 @@ func (ts *TransactionState) creditMayDefer(addr accounts.Address, base *accounts
 // serialise. The sender is excluded; the coinbase and burnt fee recipient are the hot addresses
 // whose fee credits are relative regardless of reason.
 func (ts *TransactionState) EnableRelativeCredits(sender, coinbase, burnt accounts.Address) {
-	ts.deferCredits = true
-	ts.deferredSender = sender
-	ts.deferredCoinbase = coinbase
-	ts.deferredBurnt = burnt
+	ts.relativeCreditsOn = true
+	ts.relativeSender = sender
+	ts.relativeCoinbase = coinbase
+	ts.relativeBurnt = burnt
 }
 
 // TouchAccount materializes an empty account and records the zero-balance touch
@@ -3143,7 +3143,7 @@ func (ts *TransactionState) ensureReads() {
 // read-set may already have been shared out (MergeTxIOInto folds it into a BAL VersionedIO
 // that keeps those maps), so clearing in place would wipe the handed-over set.
 func (ts *TransactionState) ResetIO() {
-	ts.deferCredits = false
+	ts.relativeCreditsOn = false
 	ts.reads = AcquireReadSet()
 	ts.writes.recycle()
 	ts.dep = UnknownDep

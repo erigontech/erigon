@@ -140,15 +140,15 @@ func TestEmpty_WarmReadsAnswerWithoutFullRead(t *testing.T) {
 		{"truly empty", func(a *accounts.Account) {}, true},
 	}
 	for _, c := range cases {
-		for _, deferCredits := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/defer=%v", c.name, deferCredits), func(t *testing.T) {
+		for _, relativeCreditsOn := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/defer=%v", c.name, relativeCreditsOn), func(t *testing.T) {
 				t.Parallel()
 				addr := getAddress(40)
 				account := accounts.NewAccount()
 				c.set(&account)
 				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
 				ts := emptyCharTS(reader, NewVersionMap(nil), 3)
-				if deferCredits {
+				if relativeCreditsOn {
 					ts.EnableRelativeCredits(getAddress(41), getAddress(42), accounts.NilAddress)
 				}
 
@@ -173,8 +173,8 @@ func TestEmpty_FundedAccountCodeHashNormalized(t *testing.T) {
 	t.Parallel()
 	stored := map[string]accounts.CodeHash{"zero": accounts.ZeroCodeHash, "nil": accounts.NilCodeHash, "empty": accounts.EmptyCodeHash}
 	for name, codeHash := range stored {
-		for _, deferCredits := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/defer=%v", name, deferCredits), func(t *testing.T) {
+		for _, relativeCreditsOn := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/defer=%v", name, relativeCreditsOn), func(t *testing.T) {
 				t.Parallel()
 				addr := getAddress(40)
 				account := accounts.NewAccount()
@@ -182,7 +182,7 @@ func TestEmpty_FundedAccountCodeHashNormalized(t *testing.T) {
 				account.CodeHash = codeHash
 				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
 				ts := emptyCharTS(reader, NewVersionMap(nil), 3)
-				if deferCredits {
+				if relativeCreditsOn {
 					ts.EnableRelativeCredits(getAddress(41), addr, accounts.NilAddress)
 				}
 
@@ -314,13 +314,13 @@ func TestDeferredCredits_EOAReadSetUnchanged(t *testing.T) {
 		for _, nonce := range []uint64{0, 3} {
 			t.Run(fmt.Sprintf("%s/nonce=%d", name, nonce), func(t *testing.T) {
 				t.Parallel()
-				run := func(deferCredits bool) []AccountPath {
+				run := func(relativeCreditsOn bool) []AccountPath {
 					account := accounts.NewAccount()
 					account.Balance = *uint256.NewInt(100)
 					account.Nonce = nonce
 					reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
 					ts := emptyCharTS(reader, NewVersionMap(nil), 3)
-					if deferCredits {
+					if relativeCreditsOn {
 						ts.EnableRelativeCredits(getAddress(41), getAddress(42), accounts.NilAddress)
 					}
 					require.NoError(t, step(ts))
