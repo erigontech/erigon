@@ -11,6 +11,9 @@ const (
 	wsSettle    // finished, waiting for its read targets to commit before its recheck
 	wsPublished // sent to the loop
 	wsNone      // no block or no uncommitted tx
+	wsPopped    // taken by a worker, before bumpInc
+	wsBump      // in bumpInc
+	wsTxOpen    // after bumpInc, before RunTxTask (ensureTx and the run bookkeeping)
 	wsCount
 )
 
