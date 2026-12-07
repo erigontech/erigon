@@ -73,6 +73,23 @@ func (p Produce) receiptDomains() []kv.Domain {
 	return domains
 }
 
+func (p Produce) indexes() []kv.InvertedIdx {
+	var indexes []kv.InvertedIdx
+	if p.LogAddr {
+		indexes = append(indexes, kv.LogAddrIdx)
+	}
+	if p.LogTopic {
+		indexes = append(indexes, kv.LogTopicIdx)
+	}
+	if p.TraceFrom {
+		indexes = append(indexes, kv.TracesFromIdx)
+	}
+	if p.TraceTo {
+		indexes = append(indexes, kv.TracesToIdx)
+	}
+	return indexes
+}
+
 func NewProduce(produceList []string) Produce {
 	var produce Produce
 	for _, p := range produceList {
@@ -119,24 +136,13 @@ func StageCustomTraceCfg(produce []string, db kv.TemporalRwDB, dirs datadir.Dirs
 }
 
 func unalignProduced(agg *dbstate.Aggregator, produce Produce) (realign func()) {
-	var undo []func()
-	if produce.ReceiptDomain {
-		undo = append(undo, agg.Unalign(kv.ReceiptDomain))
+	domains, indexes := produce.receiptDomains(), produce.indexes()
+	undo := make([]func(), 0, len(domains)+len(indexes))
+	for _, domain := range domains {
+		undo = append(undo, agg.Unalign(domain))
 	}
-	if produce.RCacheDomain {
-		undo = append(undo, agg.Unalign(kv.RCacheDomain))
-	}
-	if produce.LogAddr {
-		undo = append(undo, agg.UnalignIdx(kv.LogAddrIdx))
-	}
-	if produce.LogTopic {
-		undo = append(undo, agg.UnalignIdx(kv.LogTopicIdx))
-	}
-	if produce.TraceFrom {
-		undo = append(undo, agg.UnalignIdx(kv.TracesFromIdx))
-	}
-	if produce.TraceTo {
-		undo = append(undo, agg.UnalignIdx(kv.TracesToIdx))
+	for _, idx := range indexes {
+		undo = append(undo, agg.UnalignIdx(idx))
 	}
 	return func() {
 		for _, f := range undo {
@@ -183,13 +189,8 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 		"rcache", tx.Debug().DomainProgress(kv.RCacheDomain))
 
 	txNumsReader := cfg.ExecArgs.BlockReader.TxnumReader()
-	if cfg.Produce.ReceiptDomain {
-		if err := integrity.ValidateDomainProgress(ctx, cfg.db, kv.ReceiptDomain, txNumsReader); err != nil {
-			return err
-		}
-	}
-	if cfg.Produce.RCacheDomain {
-		if err := integrity.ValidateDomainProgress(ctx, cfg.db, kv.RCacheDomain, txNumsReader); err != nil {
+	for _, domain := range cfg.Produce.receiptDomains() {
+		if err := integrity.ValidateDomainProgress(ctx, cfg.db, domain, txNumsReader); err != nil {
 			return err
 		}
 	}
@@ -493,17 +494,8 @@ func progressOfIndexes(tx kv.TemporalTx, produce Produce) uint64 {
 	// TODO: need better way to detect start point. What if domain/index is sparse (has rare events).
 	dbg := tx.Debug()
 	txNum := uint64(math.MaxUint64)
-	if produce.LogAddr {
-		txNum = min(txNum, dbg.IIProgress(kv.LogAddrIdx))
-	}
-	if produce.LogTopic {
-		txNum = min(txNum, dbg.IIProgress(kv.LogTopicIdx))
-	}
-	if produce.TraceFrom {
-		txNum = min(txNum, dbg.IIProgress(kv.TracesFromIdx))
-	}
-	if produce.TraceTo {
-		txNum = min(txNum, dbg.IIProgress(kv.TracesToIdx))
+	for _, idx := range produce.indexes() {
+		txNum = min(txNum, dbg.IIProgress(idx))
 	}
 	return txNum
 }
@@ -512,23 +504,11 @@ func firstStepNotInFiles(tx kv.TemporalTx, produce Produce) kv.Step {
 	// TODO: need better way to detect start point. What if domain/index is sparse (has rare events).
 	ac := dbstate.AggTx(tx)
 	fromStep := kv.Step(math.MaxUint64)
-	if produce.ReceiptDomain {
-		fromStep = min(fromStep, kv.Step(ac.DbgDomain(kv.ReceiptDomain).FirstStepNotInFiles()))
+	for _, domain := range produce.receiptDomains() {
+		fromStep = min(fromStep, ac.DbgDomain(domain).FirstStepNotInFiles())
 	}
-	if produce.RCacheDomain {
-		fromStep = min(fromStep, kv.Step(ac.DbgDomain(kv.RCacheDomain).FirstStepNotInFiles()))
-	}
-	if produce.LogAddr {
-		fromStep = min(fromStep, ac.DbgII(kv.LogAddrIdx).FirstStepNotInFiles())
-	}
-	if produce.LogTopic {
-		fromStep = min(fromStep, ac.DbgII(kv.LogTopicIdx).FirstStepNotInFiles())
-	}
-	if produce.TraceFrom {
-		fromStep = min(fromStep, ac.DbgII(kv.TracesFromIdx).FirstStepNotInFiles())
-	}
-	if produce.TraceTo {
-		fromStep = min(fromStep, ac.DbgII(kv.TracesToIdx).FirstStepNotInFiles())
+	for _, idx := range produce.indexes() {
+		fromStep = min(fromStep, ac.DbgII(idx).FirstStepNotInFiles())
 	}
 	return fromStep
 }
@@ -540,25 +520,9 @@ func StageCustomTraceReset(ctx context.Context, db kv.TemporalRwDB, produce Prod
 	}
 	defer tx.Rollback()
 
-	var tables []string
-	if produce.ReceiptDomain {
-		tables = append(tables, db.Debug().DomainTables(kv.ReceiptDomain)...)
-	}
-	if produce.RCacheDomain {
-		tables = append(tables, db.Debug().DomainTables(kv.RCacheDomain)...)
-	}
-	if produce.LogAddr {
-		tables = append(tables, db.Debug().InvertedIdxTables(kv.LogAddrIdx)...)
-	}
-	if produce.LogTopic {
-		tables = append(tables, db.Debug().InvertedIdxTables(kv.LogTopicIdx)...)
-	}
-	if produce.TraceFrom {
-		tables = append(tables, db.Debug().InvertedIdxTables(kv.TracesFromIdx)...)
-	}
-	if produce.TraceTo {
-		tables = append(tables, db.Debug().InvertedIdxTables(kv.TracesToIdx)...)
-	}
+	domains := produce.receiptDomains()
+	tables := db.Debug().DomainTables(domains...)
+	tables = append(tables, db.Debug().InvertedIdxTables(produce.indexes()...)...)
 	if err := backup.ClearTables(ctx, db, tx, tables...); err != nil {
 		return err
 	}
@@ -568,7 +532,7 @@ func StageCustomTraceReset(ctx context.Context, db kv.TemporalRwDB, produce Prod
 			return err
 		}
 	}
-	if err := dbstate.ResetReceiptBackfill(ctx, tx, produce.receiptDomains()); err != nil {
+	if err := dbstate.ResetReceiptBackfill(ctx, tx, domains); err != nil {
 		return err
 	}
 	return tx.Commit()
