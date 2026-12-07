@@ -73,7 +73,7 @@ func readFromBitset(bitset []byte, i int) bool {
 }
 
 func newCheckpointState(beaconConfig *clparams.BeaconChainConfig, publicKeysRegistry public_keys_registry.PublicKeyRegistry, validators *solid.ValidatorSet, randaoMixes solid.HashVectorSSZ,
-	genesisValidatorsRoot common.Hash, fork *cltypes.Fork, unslashedActiveBalance, epoch uint64, checkpoint solid.Checkpoint,
+	genesisValidatorsRoot common.Hash, fork *cltypes.Fork, unslashedActiveBalance, epoch uint64, checkpoint solid.Checkpoint, shuffledSet []uint32,
 ) *checkpointState {
 	balances := make([]uint64, validators.Length())
 
@@ -104,12 +104,14 @@ func newCheckpointState(beaconConfig *clparams.BeaconChainConfig, publicKeysRegi
 		epoch:                  epoch,
 		publicKeysRegistry:     publicKeysRegistry,
 	}
-	activeIndicies := c.getActiveIndicies()
-	monitor.ObserveActiveValidatorsCount(len(activeIndicies))
-	c.shuffledSet = make([]uint32, len(activeIndicies))
-	start := time.Now()
-	c.shuffledSet = shuffling.ComputeShuffledIndicies(c.beaconConfig, mix, c.shuffledSet, activeIndicies, epoch*beaconConfig.SlotsPerEpoch)
-	shuffling_metrics.ObserveComputeShuffledIndiciesTime(start)
+	if shuffledSet == nil {
+		activeIndicies := c.getActiveIndicies()
+		start := time.Now()
+		shuffledSet = shuffling.ComputeShuffledIndicies(c.beaconConfig, mix, activeIndicies, activeIndicies, epoch*beaconConfig.SlotsPerEpoch)
+		shuffling_metrics.ObserveComputeShuffledIndiciesTime(start)
+	}
+	c.shuffledSet = shuffledSet
+	monitor.ObserveActiveValidatorsCount(len(shuffledSet))
 	return c
 }
 
@@ -163,11 +165,12 @@ func (c *checkpointState) beaconCommittee(slot, committeeIndex uint64) ([]uint32
 	index := (slot%c.beaconConfig.SlotsPerEpoch)*committeesPerSlot + committeeIndex
 	start := (validatorCount * index) / committeeCount
 	end := (validatorCount * (index + 1)) / committeeCount
-	return c.shuffledSet[start:end], committeesPerSlot
+	return c.shuffledSet[start:end:end], committeesPerSlot
 }
 
 func (c *checkpointState) getActiveIndicies() (activeIndicies []uint32) {
 	corestate.CheckValidatorCountFitsUint32(c.validatorSetSize)
+	activeIndicies = make([]uint32, 0, utils.BitsOnCount(c.actives))
 	for i := 0; i < c.validatorSetSize; i++ {
 		if !readFromBitset(c.actives, i) {
 			continue
