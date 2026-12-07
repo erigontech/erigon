@@ -259,6 +259,13 @@ func TestRewriteDiffSetReplacesSelectedSteps(t *testing.T) {
 	for _, domain := range unselected {
 		require.Equal(t, stored.Diffs[domain].GetDiffSet(), diffs[domain], domain)
 	}
+
+	var replacement changeset.StateChangeSet
+	replacement.Diffs[kv.ReceiptDomain].DomainUpdate([]byte("a"), 0, []byte{30})
+	require.NoError(t, changeset.RewriteDiffSet(tx, block, hash, map[kv.Domain]kv.Step{kv.ReceiptDomain: 0}, 0, &replacement))
+	diffs, _, err = changeset.ReadDiffSet(tx, block, hash)
+	require.NoError(t, err)
+	require.Contains(t, diffs[kv.ReceiptDomain], replacement.Diffs[kv.ReceiptDomain].GetDiffSet()[0], "a replacement of the same length must be stored")
 }
 
 func TestRewriteDiffSetSkipsPrunedBlock(t *testing.T) {
