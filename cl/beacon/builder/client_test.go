@@ -29,6 +29,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -1065,4 +1066,14 @@ func TestGetHeaderAcceptsAResponseAboveTheSmallCallLimit(t *testing.T) {
 		newBytes48FromString("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"))
 	require.NoError(t, err)
 	require.NotNil(t, header)
+}
+
+func TestRelayDecodeErrorIsBounded(t *testing.T) {
+	invalid := regexp.MustCompile(`"gas_limit":\s*"[^"]*"`).ReplaceAll(mockHeaderBytes,
+		[]byte(`"gas_limit":"`+strings.Repeat("9", 2*maxBuilderResponseBodySize)+`"`))
+	require.NotEqual(t, mockHeaderBytes, invalid)
+	_, err := relayClientForTest(http.StatusOK, io.NopCloser(bytes.NewReader(invalid))).GetHeader(t.Context(), 123,
+		common.HexToHash("0x1234567"), newBytes48FromString("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"))
+	require.Error(t, err)
+	require.LessOrEqual(t, len(err.Error()), 2*maxBuilderErrorBodySize)
 }

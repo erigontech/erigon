@@ -669,6 +669,8 @@ func httpCall[T any](ctx context.Context, client *http.Client, method, rawURL st
 		return &body, nil
 	}
 	if err := json.Unmarshal(bodyBytes, &body); err != nil {
+		// A decode error can quote a whole invalid value from the relay.
+		err = fmt.Errorf("decode relay response: %.*s", maxBuilderErrorBodySize, err)
 		log.Warn("[mev builder] json.Unmarshal error", "err", err, "content", string(bodyBytes[:min(len(bodyBytes), maxBuilderErrorBodySize)]))
 		return nil, err
 	}
