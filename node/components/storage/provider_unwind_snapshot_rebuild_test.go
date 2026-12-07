@@ -311,3 +311,36 @@ func TestStraddleBlockFileForType_FiltersByType(t *testing.T) {
 		"only the headers file should be returned for a Headers query")
 	require.Equal(t, "v1.1-002910-002920-headers.seg", got.Name())
 }
+
+// A straddle sliced at a non-aligned target must be named for the range it
+// actually holds. The step-divided name rounds the end down to the thousand,
+// so the file would claim fewer blocks than it carries and every consumer that
+// sizes it from its name — the transactions index builder asserts the count —
+// disagrees with the bytes.
+func TestSliceStraddleSeg_NonAlignedRangeNameRoundTrips(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	snapDir := t.TempDir()
+	tmpDir := t.TempDir()
+
+	oldFI := snaptype.FileInfo{
+		Version: snaptype2.Headers.Versions().Current,
+		From:    4_000_000,
+		To:      4_025_000,
+		Type:    snaptype2.Headers,
+		Ext:     ".seg",
+	}
+	oldFI = oldFI.As(snaptype2.Headers)
+	oldFI.Path = filepath.Join(snapDir, oldFI.Name())
+	makeFakeSegFile(t, ctx, oldFI.Path, tmpDir, 25_000)
+
+	const newTo = uint64(4_020_320)
+	newFI, written, err := sliceStraddleSeg(ctx, oldFI, newTo, snapDir, tmpDir, log.New())
+	require.NoError(t, err)
+	require.Equal(t, newTo-oldFI.From, written)
+
+	parsed, _, ok := snaptype.ParseFileName(snapDir, newFI.Name())
+	require.True(t, ok, "the rebuilt name must parse: %s", newFI.Name())
+	require.Equal(t, newTo, parsed.To, "name %s must spell the range it holds", newFI.Name())
+	require.Equal(t, written, parsed.Len(), "name %s must size the entries it holds", newFI.Name())
+}

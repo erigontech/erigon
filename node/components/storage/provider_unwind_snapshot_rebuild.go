@@ -222,9 +222,7 @@ func sliceStraddleSeg(ctx context.Context, oldFI snaptype.FileInfo, newToBlock u
 		return snaptype.FileInfo{}, 0, fmt.Errorf("sliceStraddleSeg: newToBlock=%d outside straddle (%d, %d)", newToBlock, oldFI.From, oldFI.To)
 	}
 
-	newFI := oldFI
-	newFI.To = newToBlock
-	newFI = newFI.As(oldFI.Type)
+	newFI := oldFI.WithRange(oldFI.From, newToBlock)
 
 	oldPath := filepath.Join(snapDir, oldFI.Name())
 	dec, err := seg.NewDecompressor(oldPath)
@@ -292,8 +290,8 @@ func buildStraddleAccessor(ctx context.Context, newFI snaptype.FileInfo, chainCf
 //
 // newToBlock does NOT need to be Erigon2MinSegmentSize-aligned — a
 // non-aligned newToBlock is exactly the v4 #1 case (mode-C/D unwind
-// at a mid-chunk target). FileInfo.As auto-selects the raw-block
-// v4 naming so the rebuilt file is discoverable and mergeable.
+// at a mid-chunk target). FileInfo.WithRange selects the raw-block
+// v4 naming for it so the rebuilt file is discoverable and mergeable.
 //
 // Returns the new file's snaptype.FileInfo. The new file is written
 // at its FINAL path (not a .tmp suffix) — atomicity with the mode-B
@@ -377,9 +375,7 @@ func rebuildTransactionsStraddleFile(ctx context.Context, oldFI snaptype.FileInf
 
 	// Locate the rebuilt bodies file at the matching new range. The
 	// caller MUST have already produced it.
-	newFI := oldFI
-	newFI.To = newToBlock
-	newFI = newFI.As(oldFI.Type)
+	newFI := oldFI.WithRange(oldFI.From, newToBlock)
 
 	bodiesAtNewRange := newFI.As(snaptype2.Bodies)
 	bodiesPathPattern, err := version.ReplaceVersionWithMask(bodiesAtNewRange.Path)

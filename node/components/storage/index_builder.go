@@ -82,8 +82,10 @@ type productionIndexBuilder struct {
 // storage-lifecycle-driven invocations from stage/retire-driven ones
 // (those use different prefixes).
 //
-// Returns the first error from either build. Caller (lifecycle.Driver)
-// leaves the file at LifecycleDownloaded for retry on next sweep.
+// Both builds always run: they scan independently, and a block index that
+// cannot be built would otherwise block every state accessor for as long as it
+// stays broken. Returns their errors joined. Caller (lifecycle.Driver) leaves
+// the file at LifecycleDownloaded for retry on next sweep.
 func (b *productionIndexBuilder) BuildMissedIndices(ctx context.Context, primary *snapshot.FileEntry) error {
 	b.inFlight.Lock()
 	defer b.inFlight.Unlock()
@@ -103,19 +105,21 @@ func (b *productionIndexBuilder) BuildMissedIndices(ctx context.Context, primary
 		"e3", b.agg != nil)
 	start := time.Now()
 
+	var e2Err, e3Err error
 	if b.blockRetire != nil {
-		if err := b.blockRetire.BuildMissedIndicesIfNeed(ctx, "storage-lifecycle", b.notifier); err != nil {
+		if e2Err = b.blockRetire.BuildMissedIndicesIfNeed(ctx, "storage-lifecycle", b.notifier); e2Err != nil {
 			logger.Warn("[storage-lifecycle] E2 BuildMissedIndicesIfNeed failed",
-				"trigger", primaryName, "elapsed", time.Since(start), "err", err)
-			return asPause(err)
+				"trigger", primaryName, "elapsed", time.Since(start), "err", e2Err)
 		}
 	}
 	if b.agg != nil {
-		if err := b.agg.BuildMissedAccessors(ctx, b.chainDB, b.indexWorkers); err != nil {
+		if e3Err = b.agg.BuildMissedAccessors(ctx, b.chainDB, b.indexWorkers); e3Err != nil {
 			logger.Warn("[storage-lifecycle] E3 BuildMissedAccessors failed",
-				"trigger", primaryName, "elapsed", time.Since(start), "err", err)
-			return asPause(err)
+				"trigger", primaryName, "elapsed", time.Since(start), "err", e3Err)
 		}
+	}
+	if err := errors.Join(asPause(e2Err), asPause(e3Err)); err != nil {
+		return err
 	}
 
 	logger.Info("[storage-lifecycle] BuildMissedIndices done",

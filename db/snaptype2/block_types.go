@@ -457,7 +457,7 @@ func TxsAmountBasedOnBodiesSnapshots(bodiesSegment *seg.Decompressor, len uint64
 				return
 			}
 			if gg.HasNext() {
-				panic(1)
+				return 0, 0, fmt.Errorf("%s holds more bodies than the %d blocks its name spells", bodiesSegment.FileName(), len)
 			}
 		} else {
 			gg.Skip()

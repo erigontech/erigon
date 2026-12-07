@@ -103,3 +103,30 @@ func TestProductionIndexBuilder_RealFailureIsNotAPause(t *testing.T) {
 	require.ErrorIs(t, err, wantErr)
 	require.NotErrorIs(t, err, validation.ErrPause)
 }
+
+// recordingAggregator notes whether the E3 accessor build was reached.
+type recordingAggregator struct {
+	stubAggregator
+	called *bool
+}
+
+func (r recordingAggregator) BuildMissedAccessors(_ context.Context, _ kv.RoDB, _ int, _ ...kv.BuildAccessorsOption) error {
+	*r.called = true
+	return nil
+}
+
+// The two builders scan independently, so a broken block index must not keep
+// state accessors from being built. A domain or index file whose accessor is
+// missing is invisible, which truncates the visible frontier for every entity
+// and stops execution — a cost unrelated to whichever E2 segment is at fault.
+func TestProductionIndexBuilder_E2FailureStillBuildsE3(t *testing.T) {
+	e2Err := errors.New("index panic: at=v1.1-004000-004020-transactions.seg")
+	e3Called := false
+	b := &productionIndexBuilder{
+		blockRetire: stubBlockRetire{err: e2Err},
+		agg:         recordingAggregator{called: &e3Called},
+	}
+	err := b.BuildMissedIndices(context.Background(), nil)
+	require.True(t, e3Called, "E3 accessors must be built even when E2 fails")
+	require.ErrorIs(t, err, e2Err, "the E2 failure must still be reported")
+}

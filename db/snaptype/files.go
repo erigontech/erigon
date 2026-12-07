@@ -438,6 +438,17 @@ func rangeDigits(name string) int {
 	return len(parts[1])
 }
 
+// WithRange names this file's type and version over a different block range.
+// As keeps the spelling it was handed, which is what a sibling of the same
+// range needs and the opposite of what a re-ranged file needs: the endpoints
+// decide the spelling, and an end the step-divided name would round off has to
+// take the raw-block name or the name stops saying what the file holds.
+func (f FileInfo) WithRange(from, to uint64) FileInfo {
+	f.From, f.To = from, to
+	f.name = ""
+	return f.As(f.Type)
+}
+
 // As names the same range and version under another type. The sibling has
 // to be spelled the way this file is, or the openers do not find it.
 func (f FileInfo) As(t Type) FileInfo {
