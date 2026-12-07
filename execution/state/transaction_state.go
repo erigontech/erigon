@@ -135,6 +135,11 @@ func (aa AccessSet) Merge(other AccessSet) AccessSet {
 // that occur during block's execution.
 // NOT THREAD SAFE!
 type TransactionState struct {
+	// Probe only: read time and count by outcome while ProbeOn.
+	ProbeOn    bool
+	ProbeReadNs [8]int64
+	ProbeReadN  [8]int64
+
 	stateReader StateReader
 	codeAccess  codeAccessTracker // stateReader, if it tracks code access
 

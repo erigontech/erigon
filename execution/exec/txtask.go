@@ -47,6 +47,9 @@ import (
 // TxResult is the ouput of the task execute process
 type TxResult struct {
 	*TxTask
+	// Probe only.
+	ProbeSetup, ProbeApply, ProbeFinal time.Duration
+	ProbeReadNs, ProbeReadN            [8]int64
 	ExecutionResult evmtypes.ExecutionResult
 	Err             error
 	// Operational reports that Err is an execution infrastructure failure, not a block-validity verdict.
@@ -191,6 +194,7 @@ type BlockContext struct {
 // TxTask is one transaction, or the init or end of a block, run by an execution worker.
 type TxTask struct {
 	*BlockContext
+	ProbeCrit bool // probe only
 	TxNum   uint64
 	TxIndex int // -1 for block initialisation
 
@@ -538,6 +542,8 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		result.Coinbase = evm.Context.Coinbase
 
 		// MA applytx
+		applyStart := time.Now()
+		defer func() { result.ProbeApply = time.Since(applyStart) - result.ProbeFinal }()
 		result.ExecutionResult, result.Err = func() (evmtypes.ExecutionResult, error) {
 			message, err := t.TxMessage()
 			if err != nil {
@@ -584,6 +590,8 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		result.Err = stateErr
 	}
 	// Prepare the read and write sets.
+	finalStart := time.Now()
+	defer func() { result.ProbeFinal = time.Since(finalStart) }()
 	if result.Err == nil {
 		// FinalizedWrites composes pre-tx state to decide EIP-161 removals and can
 		// hit a read failure of its own; surface it operationally and drop the

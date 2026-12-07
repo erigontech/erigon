@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"time"
 	"sync/atomic"
 
 	"github.com/erigontech/erigon/common/dbg"
@@ -33,6 +34,8 @@ var rerunReasons = [rerunCauses]string{"abort", "invalid", "pool_invalid", "erro
 
 type poolTask struct {
 	st atomic.Int32 // probe: wait state
+
+	pFlush, pEval time.Duration // probe
 	be *blockExecutor
 	tv *exec.TxTask
 
@@ -268,6 +271,7 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 
 func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	be, tv := pt.be, pt.tv
+	runStart := time.Now()
 	pt.st.Store(wsTxOpen)
 	finalExec := be.frontier() >= tv.Index-1
 	if err := wk.ensureTx(p); err != nil {
@@ -292,8 +296,22 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	} else {
 		pt.st.Store(wsReRun)
 	}
+	probe := tv.Incarnation > 0
+	crit := probe && be.frontier() >= tv.Index-1
+	tv.ProbeCrit = probe
+	wallStart := time.Now()
 	result := wk.w.RunTxTask(pt.tv)
+	wall := time.Since(wallStart)
+	tv.ProbeCrit = false
 	pt.st.Store(wsSettle)
+	if probe {
+		pt.pFlush, pt.pEval = 0, 0
+		afterStart := time.Now()
+		defer func() {
+			after := time.Since(afterStart)
+			be.crAdd(crit, result, time.Since(runStart), wall, pt.pFlush, pt.pEval, after-pt.pFlush-pt.pEval)
+		}()
+	}
 	// Occupancy accounting sums every incarnation's exec CPU (including aborts);
 	// per-tx stats keep the last successful run.
 	if logNpPhases {
@@ -333,10 +351,12 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 		p.pe.reruns[rerunError].Add(1)
 		return pt.rerunAfterPredecessor()
 	}
+	t0 := time.Now()
 	be.selfLoopFlush(tv.Version(), result, pt.prevWrites)
 	pt.prevWrites = result.TxOut
-
+	t1 := time.Now()
 	valid, target, blocker, scanned := be.selfLoopEvaluate(tv, result)
+	pt.pFlush, pt.pEval = t1.Sub(t0), time.Since(t1)
 	if !valid {
 		p.pe.reruns[rerunPoolInvalid].Add(1)
 		return pt.rerunStale(blocker, scanned)

@@ -1,5 +1,77 @@
 package stagedsync
 
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/erigontech/erigon/execution/exec"
+)
+
+// Probe only: split of a re-run, summed per block, ns.
+const (
+	crN = iota
+	crTotal
+	crWall // RunTxTask
+	crSetup
+	crApply
+	crFinal
+	crFlush
+	crEval
+	crAfter // afterRun minus flush and eval
+	crMapNs
+	crMapN
+	crMissNs
+	crMissN
+	crOtherNs
+	crOtherN
+	crCount
+)
+
+var crNames = [crCount]string{"n", "tot", "wall", "setup", "apply", "final", "flush", "eval", "after", "mapNs", "mapN", "missNs", "missN", "othNs", "othN"}
+
+func (be *blockExecutor) crAdd(crit bool, r *exec.TxResult, total, wall, flush, eval, after time.Duration) {
+	for b := 0; b < 2; b++ {
+		if b == 1 && !crit {
+			break
+		}
+		c := &be.pcr[b]
+		c[crN].Add(1)
+		c[crTotal].Add(int64(total))
+		c[crWall].Add(int64(wall))
+		c[crSetup].Add(int64(r.ProbeSetup))
+		c[crApply].Add(int64(r.ProbeApply))
+		c[crFinal].Add(int64(r.ProbeFinal))
+		c[crFlush].Add(int64(flush))
+		c[crEval].Add(int64(eval))
+		c[crAfter].Add(int64(after))
+		for o := range 8 {
+			switch o {
+			case 2: // outcomeMapDone
+				c[crMapNs].Add(r.ProbeReadNs[o])
+				c[crMapN].Add(r.ProbeReadN[o])
+			case 4: // outcomeStorageRead
+				c[crMissNs].Add(r.ProbeReadNs[o])
+				c[crMissN].Add(r.ProbeReadN[o])
+			default:
+				c[crOtherNs].Add(r.ProbeReadNs[o])
+				c[crOtherN].Add(r.ProbeReadN[o])
+			}
+		}
+	}
+}
+
+func (be *blockExecutor) crString(b int) string {
+	var sb strings.Builder
+	for i := range crCount {
+		if i > 0 {
+			sb.WriteByte('/')
+		}
+		fmt.Fprintf(&sb, "%s:%d", crNames[i], be.pcr[b][i].Load())
+	}
+	return sb.String()
+}
+
 // Probe only: the state of the lowest uncommitted tx while the exec loop waits.
 const (
 	wsUndispatched = iota

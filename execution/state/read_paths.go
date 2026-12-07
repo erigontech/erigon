@@ -255,6 +255,18 @@ func (ts *TransactionState) wroteAccountLifecycle(addr accounts.Address) bool {
 }
 
 func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key accounts.StorageKey, commited bool, skipStorage bool, r *readPathResult) {
+	if !s.ProbeOn {
+		readCore0(s, addr, path, key, commited, skipStorage, r)
+		return
+	}
+	t := time.Now()
+	readCore0(s, addr, path, key, commited, skipStorage, r)
+	o := int(r.outcome) & 7
+	s.ProbeReadNs[o] += int64(time.Since(t))
+	s.ProbeReadN[o]++
+}
+
+func readCore0(s *TransactionState, addr accounts.Address, path AccountPath, key accounts.StorageKey, commited bool, skipStorage bool, r *readPathResult) {
 	// Block-STM read-once: a value already recorded for (addr, path, key) this attempt
 	// must be returned unchanged. Re-resolving and re-recording would let a later-diverged
 	// writer overwrite the recorded read, so seal-time re-validation would compare the

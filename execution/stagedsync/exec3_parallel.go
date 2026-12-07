@@ -1144,7 +1144,8 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 						"wUndisp", blockExecutor.wst[wsUndispatched], "wQFree", blockExecutor.wst[wsQueued], "wQBusy", blockExecutor.wst[wsQueuedBusy],
 						"wRun0", blockExecutor.wst[wsFirstRun], "wReRun", blockExecutor.wst[wsReRun], "wParked", blockExecutor.wst[wsParked],
 						"wSettle", blockExecutor.wst[wsSettle], "wPub", blockExecutor.wst[wsPublished], "wNone", blockExecutor.wst[wsNone], "wHigher", blockExecutor.wHigher,
-						"wPopped", blockExecutor.wst[wsPopped], "wBump", blockExecutor.wst[wsBump], "wTxOpen", blockExecutor.wst[wsTxOpen])
+						"wPopped", blockExecutor.wst[wsPopped], "wBump", blockExecutor.wst[wsBump], "wTxOpen", blockExecutor.wst[wsTxOpen],
+						"crAll", blockExecutor.crString(0), "crCrit", blockExecutor.crString(1))
 					npWait, npProc = 0, 0
 				}
 				// Covers an empty block that created no accumulator via a tx-result; the
@@ -2442,6 +2443,7 @@ type blockExecutor struct {
 	sync.Mutex
 	wst     [wsCount]time.Duration // probe: loop wait by the state of the lowest uncommitted tx
 	wHigher time.Duration          // probe: wait while that tx sat queued and a higher tx ran
+	pcr     [2][crCount]atomic.Int64 // probe: re-run split, [0] all re-runs, [1] lowest uncommitted at start
 	blockNum   uint64
 	blockHash  common.Hash
 	balSidecar *types.BlockAccessListSidecar
