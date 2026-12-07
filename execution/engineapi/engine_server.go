@@ -986,7 +986,7 @@ func (e *EngineServer) forkchoiceUpdated(ctx context.Context, forkchoiceState *e
 	}
 
 	// No need for payload building
-	if payloadAttributes == nil || status.Status != engine_types.ValidStatus {
+	if payloadAttributes == nil || status.Status != engine_types.ValidStatus || status.HeadBelowFinalized {
 		return &engine_types.ForkChoiceUpdatedResponse{PayloadStatus: status}, nil
 	}
 
@@ -1444,8 +1444,9 @@ func (e *EngineServer) HandleForkChoice(
 		return invalid, nil
 	}
 	payloadStatus := &engine_types.PayloadStatus{
-		Status:          convertGrpcStatusToEngineStatus(status),
-		LatestValidHash: &result.LatestValidHash,
+		Status:             convertGrpcStatusToEngineStatus(status),
+		LatestValidHash:    &result.LatestValidHash,
+		HeadBelowFinalized: result.HeadBelowFinalized,
 	}
 
 	if result.ValidationError != "" {
