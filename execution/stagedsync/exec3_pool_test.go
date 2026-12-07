@@ -18,8 +18,10 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/execution/blockreplay"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -331,6 +333,66 @@ func TestPoolSignalWaitsForPredecessorCommit(t *testing.T) {
 	be.committedFrontier.Store(1)
 	be.signalCommitted(1)
 	require.Equal(t, 1, pe.pool.queue.Len(), "the predecessor's commit did not queue the task")
+}
+
+func TestPoolRejectsUnwrittenBALNonceInCommittedPrefix(t *testing.T) {
+	pe, be := newPoolUnit(t, 2)
+	pt := newPoolUnitTask(be, 1)
+	pt.tv.Config = &chain.Config{AmsterdamTime: new(uint64)}
+	addr := accounts.InternAddress(common.Address{1})
+	list := types.BlockAccessList{{Address: addr.Value(), NonceChanges: []*types.NonceChange{{Index: 1, Value: 1}}}}
+	be.blockState = state.NewBlockState(list)
+	be.blockState.SeedAddresses()
+	be.balSidecar = types.NewBlockAccessListSidecar(list)
+	hash := list.Hash()
+	pt.tv.Header.BlockAccessListHash = &hash
+
+	r := &exec.TxResult{TxTask: pt.tv, Dep: state.UnknownDep}
+	r.TxIn.SetAddress(addr, state.VersionedRead[state.AccountView]{
+		ReadHeader: state.ReadHeader{Source: state.StorageRead, Version: state.UnknownVersion},
+	})
+	require.False(t, pt.afterRun(pe.pool, r, false))
+	be.signalCommitted(0)
+	require.Same(t, pt, pe.pool.pop())
+	require.True(t, pt.bumpInc(pe.pool), "a speculative read must get a run against the committed prefix")
+	require.True(t, pt.afterRun(pe.pool, r, true))
+	require.False(t, pt.bumpInc(pe.pool), "a finalized transaction cannot produce another nonce write")
+	require.Len(t, pe.results, 1)
+	be.results = make([]*execResult, len(be.tasks))
+	rejection, err := be.nextResult(t.Context(), pe, <-pe.results, nil)
+	require.NoError(t, err)
+	require.NotNil(t, rejection)
+	require.ErrorIs(t, rejection.Err, types.ErrInvalidBlockAccessList)
+	require.ErrorIs(t, rejection.Err, rules.ErrInvalidBlock)
+}
+
+func TestCommittedBALNoncesOnResumedBlock(t *testing.T) {
+	_, be := newPoolUnit(t, 2)
+	be.tasks[0].TxIndex = 2
+	reader := newPoolUnitTask(be, 1).tv
+	reader.TxIndex = 3
+	reader.Config = &chain.Config{AmsterdamTime: new(uint64)}
+	addr := accounts.InternAddress(common.Address{1})
+	list := types.BlockAccessList{{Address: addr.Value(), NonceChanges: []*types.NonceChange{
+		{Index: 2, Value: 1}, {Index: 3, Value: 2}, {Index: 4, Value: 3},
+	}}}
+	be.balSidecar = types.NewBlockAccessListSidecar(list)
+	hash := list.Hash()
+	reader.Header.BlockAccessListHash = &hash
+	v := state.Version{TxIndex: 2}
+	writes := &state.WriteSet{}
+	write := &state.VersionedWrite[uint64]{WriteHeader: state.WriteHeader{Address: addr, Path: state.NoncePath, Version: v}, Val: 2}
+	writes.SetNonce(addr, write)
+	be.blockIO.RecordWrites(v, writes)
+
+	require.NoError(t, be.checkCommittedBALNonces(reader), "only the resumed and finalized transaction has writes")
+	write.Val = 1
+	require.ErrorIs(t, be.checkCommittedBALNonces(reader), types.ErrInvalidBlockAccessList)
+	reader.Header.BlockAccessListHash = &common.Hash{}
+	require.NoError(t, be.checkCommittedBALNonces(reader), "a sidecar that differs from the header cannot establish block invalidity")
+	reader.Header.BlockAccessListHash = &hash
+	reader.Config.AmsterdamTime = nil
+	require.NoError(t, be.checkCommittedBALNonces(reader), "the access list is experimental before Amsterdam")
 }
 
 func TestPoolIncarnationLimitIsOperational(t *testing.T) {

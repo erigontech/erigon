@@ -11,6 +11,8 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 const (
@@ -38,6 +40,7 @@ type poolTask struct {
 	prevWrites *state.WriteSet
 	result     *exec.TxResult
 	reruns     int
+	finalRuns  int
 
 	mu            sync.Mutex
 	parked        bool
@@ -175,6 +178,13 @@ func (pt *poolTask) sendOperational(p *taskPool, err error) {
 
 func (pt *poolTask) bumpInc(p *taskPool) bool {
 	be, tv := pt.be, pt.tv
+	// The prefix is immutable after the first run against it, so check it once before retrying.
+	if pt.finalRuns == 1 {
+		if err := be.checkCommittedBALNonces(tv); err != nil {
+			pt.send(p, &exec.TxResult{TxTask: tv, Err: err})
+			return false
+		}
+	}
 	tv.Incarnation++
 	if int(tv.Incarnation) > len(be.tasks)+8 {
 		pt.sendOperational(p, fmt.Errorf("block %d tx %d exceeded the self-loop incarnation limit (%d) without a settled verdict",
@@ -291,6 +301,9 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 // afterRun decides what follows a run: re-run, publish, or wait for the read target.
 func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool) bool {
 	be, tv := pt.be, pt.tv
+	if finalExec && be.blockState.HasBAL {
+		pt.finalRuns++
+	}
 	// A run that recorded a read dependency is void whatever it returned (a cancelled frame tx returns an error).
 	// A recorded dependency always names a lower tx.
 	if result.Dep >= 0 && result.Dep < tv.TxIndex && !result.Operational {
@@ -319,6 +332,39 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 		return pt.rerunStale(blocker, scanned)
 	}
 	return pt.settle(p, result, target)
+}
+
+// Only the prefix executed by this block executor has finalized write sets. Every
+// nonce change in that range must come from the named transaction's nonce write.
+func (be *blockExecutor) checkCommittedBALNonces(reader *exec.TxTask) error {
+	h := reader.Header
+	if be.balSidecar == nil || h == nil || h.BlockAccessListHash == nil || !reader.Config.IsAmsterdam(h.Time) {
+		return nil
+	}
+	hash, err := be.balSidecar.Hash()
+	if err != nil || hash != *h.BlockAccessListHash {
+		return nil
+	}
+	first := be.tasks[0].TxIndex
+	list := be.balSidecar.BlockAccessList()
+	for i := range list {
+		ac := &list[i]
+		for _, change := range ac.NonceChanges {
+			txIndex := int(change.Index) - 1
+			if txIndex >= reader.TxIndex {
+				break
+			}
+			if txIndex < first {
+				continue
+			}
+			w, ok := be.blockIO.WriteSet(txIndex).GetNonce(accounts.InternAddress(ac.Address))
+			if !ok || w.Val != change.Value {
+				return fmt.Errorf("%w: block access list mismatch: nonce %d for %s at index %d has no matching write",
+					types.ErrInvalidBlockAccessList, change.Value, ac.Address, change.Index)
+			}
+		}
+	}
+	return nil
 }
 
 func (pt *poolTask) settle(p *taskPool, result *exec.TxResult, target int) bool {
