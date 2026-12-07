@@ -501,8 +501,11 @@ func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, un
 	oldGasLimit := p.blockGasLimit.Swap(stateChanges.BlockGasLimit)
 	if oldGasLimit != stateChanges.BlockGasLimit {
 		p.all.ascendAll(func(mt *metaTxn) bool {
+			subPool := mt.subPool
 			p.updateGasLimitMarker(mt, stateChanges.BlockGasLimit)
-			p.updateInSubPool(mt)
+			if mt.subPool != subPool {
+				p.updateInSubPool(mt)
+			}
 			return true
 		})
 	}
