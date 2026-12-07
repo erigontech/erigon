@@ -635,37 +635,30 @@ func TestRemoteBatchOfBlobFeeBumpsCountsOnlyAddedBlobs(t *testing.T) {
 	}
 }
 
-func TestBlobPoolLimitsApplyToNewHashesBeforeKZG(t *testing.T) {
+func TestBlobPoolLimitsCheckedBeforeKZG(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		limit  func(cfg *txpoolcfg.Config, blobs uint64)
+		limit  func(cfg *txpoolcfg.Config)
 		reason txpoolcfg.DiscardReason
 	}{
-		{"total", func(cfg *txpoolcfg.Config, blobs uint64) { cfg.TotalBlobPoolLimit = blobs }, txpoolcfg.BlobPoolOverflow},
-		{"per-sender", func(cfg *txpoolcfg.Config, _ uint64) { cfg.BlobSlots = 0 }, txpoolcfg.BlobSlotsOverflow},
+		{"total", func(cfg *txpoolcfg.Config) { cfg.TotalBlobPoolLimit = 0 }, txpoolcfg.BlobPoolOverflow},
+		{"per-sender", func(cfg *txpoolcfg.Config) { cfg.BlobSlots = 0 }, txpoolcfg.BlobSlotsOverflow},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
 			pool := seedBlobKZGTestPool(t, ctx)
 			require.NoError(t, pool.start(ctx))
-			sender := common.Address{1}
-			blob := makeBlobSlot(0x7f, false)
-			tc.limit(&pool.cfg, uint64(len(blob.GetBlobHashes())))
-			// A local blob can put its sender above the limit for remote submissions.
-			var local TxnSlots
-			local.Append(&blob, sender[:], true)
-			reasons, err := pool.AddLocalTxns(ctx, local)
-			require.NoError(t, err)
-			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
-
-			resubmitted := blob
-			reasons = submitRemoteTxns(t, pool, sender, &resubmitted)
-			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.DuplicateHash}, reasons)
+			tc.limit(&pool.cfg)
 
 			bad := makeBlobSlot(0x80, true)
-			bad.Nonce = blob.Nonce + 1
-			bad.Txn.(*types.BlobTx).Nonce = bad.Nonce
-			reasons = submitRemoteTxns(t, pool, sender, &bad)
+			a0 := [20]byte{1}
+			var slots TxnSlots
+			slots.Append(&bad, a0[:], false)
+			pool.AddRemoteTxns(ctx, slots, nil, nil)
+
+			reasons, err := pool.processRemoteBatch(ctx)
+			require.NoError(t, err)
 			require.Equal(t, []txpoolcfg.DiscardReason{tc.reason}, reasons)
 		})
 	}
@@ -824,14 +817,18 @@ func TestBlobSlotsOverflowDoesNotPunishSender(t *testing.T) {
 	overflow.Nonce = 2
 	overflow.Txn.(*types.BlobTx).Nonce = 2
 	overflow.Txn.(*types.BlobTx).GasLimit = 100_000
-	var remote TxnSlots
-	remote.Append(&overflow, sender[:], false)
-	pool.AddRemoteTxns(ctx, remote, nil, nil)
-	reasons, err = pool.processRemoteBatch(ctx)
-	require.NoError(t, err)
+	reasons = submitRemoteTxns(t, pool, sender, &overflow)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.BlobSlotsOverflow}, reasons)
 	require.Len(t, pool.byHash, 2)
-	require.Equal(t, txpoolcfg.BlobSlotsOverflow, reasons[0])
 	for _, slot := range local.Txns {
 		require.Contains(t, pool.byHash, string(slot.IDHash[:]))
 	}
+
+	// A copy of a local blob uses no new slots, even when its sender is over
+	// the remote limit and the pool is full.
+	pool.cfg.BlobSlots = 0
+	pool.cfg.TotalBlobPoolLimit = pool.totalBlobsInPool.Load()
+	resubmitted := *local.Txns[0]
+	reasons = submitRemoteTxns(t, pool, sender, &resubmitted)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.DuplicateHash}, reasons)
 }

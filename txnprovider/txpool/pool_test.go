@@ -4281,7 +4281,10 @@ func TestRemoteSenderPenaltyWaitsForFinalAdmission(t *testing.T) {
 			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success},
 				submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 0), newTestSenderTxnSlot(t, sender, 1), highest))
 
-			ordinary, setCode := newTestSenderTxnSlot(t, sender, 3), remoteSetCodeTxn(t, 4, 1)
+			// The first input's penalty would free a slot for SetCode. The state
+			// view can change while its signers are recovered outside the lock.
+			ordinary := newTestSenderTxnSlot(t, sender, 3)
+			setCode, auth := newTestSetCodeWithAuthorization(t, pool.chainID, 4)
 			raiseGasLimitAtAdmission(pool, setCode.GetGas())
 			readErr := errors.New("state read interrupted")
 			setCode.Txn = &authorizationReadProbe{Transaction: setCode.Txn, pool: pool, onUnlocked: func() {
@@ -4298,7 +4301,8 @@ func TestRemoteSenderPenaltyWaitsForFinalAdmission(t *testing.T) {
 
 			reasons, err := pool.processRemoteBatch(ctx)
 			require.Empty(t, reasons)
-			require.Len(t, pool.unprocessedRemoteTxns.Txns, 2)
+			require.Equal(t, slots.Txns, pool.unprocessedRemoteTxns.Txns)
+			require.Equal(t, []AuthAndNonce{auth}, setCode.AuthAndNonces)
 			assert.Contains(t, pool.byHash, string(highest.IDHash[:]), "queued inputs must not have evicted a transaction")
 			if interruption == "state recovery" {
 				require.NoError(t, err)
@@ -4312,6 +4316,8 @@ func TestRemoteSenderPenaltyWaitsForFinalAdmission(t *testing.T) {
 			require.NotContains(t, pool.byHash, string(highest.IDHash[:]))
 			require.NotContains(t, pool.byHash, string(ordinary.IDHash[:]))
 			require.Contains(t, pool.byHash, string(setCode.IDHash[:]))
+			require.Len(t, pool.byHash, 3, "one penalty leaves two original transactions and the new SetCode")
+			require.Empty(t, pool.unprocessedRemoteTxns.Txns)
 		})
 	}
 }
