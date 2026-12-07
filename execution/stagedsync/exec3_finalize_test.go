@@ -1543,7 +1543,7 @@ func TestValidatedFeeRecipientsStayEstimates(t *testing.T) {
 		vm := state.NewVersionMap(nil)
 		vm.FlushWrites(r.TxOut, false)
 		be := &blockExecutor{coinbase: s.coinbase}
-		vm.MarkWritesValidated(r.TxOut, be.isFeeRecipient(r))
+		vm.MarkWritesValidated(r.TxOut, be.isFeeRecipient(r.TxResult))
 
 		for addr, want := range map[accounts.Address]int{
 			s.coinbase:  state.MVReadResultDependency,
@@ -1570,7 +1570,7 @@ func TestValidatedFeeRecipientsStayEstimates(t *testing.T) {
 		vm := state.NewVersionMap(nil)
 		vm.FlushWrites(r.TxOut, false)
 		be := &blockExecutor{coinbase: s.coinbase}
-		vm.MarkWritesValidated(r.TxOut, be.isFeeRecipient(r))
+		vm.MarkWritesValidated(r.TxOut, be.isFeeRecipient(r.TxResult))
 		_, res, ok := vm.ReadSelfDestruct(s.burntAddr, 1)
 		require.True(t, ok)
 		require.Equal(t, state.MVReadResultDependency, res.Status())

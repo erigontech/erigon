@@ -170,8 +170,12 @@ func (pt *poolTask) sendOperational(p *taskPool, err error) {
 	pt.send(p, &exec.TxResult{TxTask: pt.tv, Err: err, Operational: true})
 }
 
+// bumpInc starts the task's next run. Without a BAL the previous run's writes go back to Estimate until it flushes.
 func (pt *poolTask) bumpInc(p *taskPool) bool {
 	be, tv := pt.be, pt.tv
+	if pt.prevWrites != nil && !be.blockState.HasBAL {
+		be.blockState.MarkWritesEstimate(pt.prevWrites)
+	}
 	tv.Incarnation++
 	if int(tv.Incarnation) > len(be.tasks)+8 {
 		pt.sendOperational(p, fmt.Errorf("block %d tx %d exceeded the self-loop incarnation limit (%d) without a settled verdict",
@@ -307,7 +311,7 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 		p.pe.reruns[rerunError].Add(1)
 		return pt.rerunAfterPredecessor()
 	}
-	be.selfLoopFlush(tv.Version(), result, pt.prevWrites)
+	be.selfLoopFlush(tv.Index, tv.Version(), result, pt.prevWrites)
 	pt.prevWrites = result.TxOut
 
 	valid, target, blocker, scanned := be.selfLoopEvaluate(tv, result)

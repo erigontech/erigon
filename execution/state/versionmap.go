@@ -1811,6 +1811,12 @@ func (vm *VersionMap) MarkWritesValidated(writes *WriteSet, isFeeRecipient func(
 	vm.markWrites(writes, FlagValidated, isFeeRecipient)
 }
 
+// MarkWritesEstimate flips the cells named by writes back to Estimate while their tx runs again,
+// so a reader waits for the new run instead of continuing on a write the run may not repeat.
+func (vm *VersionMap) MarkWritesEstimate(writes *WriteSet) {
+	vm.markWrites(writes, FlagEstimate, nil)
+}
+
 type cellMarks struct {
 	vm     *VersionMap
 	flag   statusFlag
@@ -2682,9 +2688,9 @@ func (c *WriteCell[T]) mark(want Incarnation, flag statusFlag) (Incarnation, mar
 		if want >= 0 && inc > want {
 			return inc, markStale
 		}
-		// Done covers Validated, as it covers an Estimate flush (setFlagUnlessDone): a BAL-seeded
-		// cell that the tx's flush matched stays Done.
-		if f == FlagDone && flag == FlagValidated {
+		// Done covers Validated and Estimate, as it covers an Estimate flush (setFlagUnlessDone): a
+		// BAL-seeded cell that the tx's flush matched stays Done.
+		if f == FlagDone && flag != FlagDone {
 			return inc, marked
 		}
 		if c.state.CompareAndSwap(old, markedState(old, inc, flag)) {

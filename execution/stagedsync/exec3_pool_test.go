@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -522,5 +523,38 @@ func TestPoolLatchedSignalKeepsHighestNamedTarget(t *testing.T) {
 		} else {
 			require.Equal(t, []*poolTask{pt}, be.wakeAt[1], "a latched re-run waits for the highest named writer")
 		}
+	}
+}
+
+func TestPoolWriterRunReadableAtFlushWithoutBAL(t *testing.T) {
+	for _, bal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bal=%t", bal), func(t *testing.T) {
+			pe, be := newPoolUnit(t, 3)
+			if bal {
+				be.blockState = state.NewBlockState(types.BlockAccessList{{Address: common.HexToAddress("0xb0")}})
+			}
+			addr := accounts.InternAddress(common.HexToAddress("0xa1"))
+			writer, reader := newPoolUnitTask(be, 0), newPoolUnitTask(be, 1)
+			run := &exec.TxResult{TxTask: writer.tv, TxOut: &state.WriteSet{}}
+			testWriteSetInt(run.TxOut, addr, state.BalancePath, accounts.NilKey, writer.tv.Version(), 7)
+			require.True(t, be.requeueAt(1, 0, reader, be.wakeValidated))
+
+			be.selfLoopFlush(0, writer.tv.Version(), run, nil)
+			writer.prevWrites = run.TxOut
+			status := func() int {
+				rr := be.blockState.ReadStatus(addr, state.BalancePath, accounts.NilKey, 1)
+				return rr.Status()
+			}
+			if bal {
+				require.Equal(t, state.MVReadResultDependency, status(), "a BAL block's flush is readable before validation")
+				require.Empty(t, pe.pool.queue, "a BAL block's flush woke a named re-run")
+				return
+			}
+			require.Equal(t, state.MVReadResultValidated, status(), "a finished run's write is not readable")
+			require.Equal(t, []*poolTask{reader}, []*poolTask(pe.pool.queue), "the named re-run did not wake at its writer's flush")
+
+			require.True(t, writer.bumpInc(pe.pool))
+			require.Equal(t, state.MVReadResultDependency, status(), "a re-running writer's old write is still readable")
+		})
 	}
 }

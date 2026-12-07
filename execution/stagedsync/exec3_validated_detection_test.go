@@ -380,8 +380,8 @@ func TestSelfLoopFlushKeepsTheSeedOfADroppedWrite(t *testing.T) {
 				seed.Address = addr.Value()
 				be.blockState.VersionMap = state.NewVersionMap(types.BlockAccessList{seed})
 				run := &exec.TxResult{TxTask: be.tasks[1], TxOut: c.earlier}
-				be.selfLoopFlush(earlier, run, nil)
-				be.selfLoopFlush(dropping, &exec.TxResult{TxTask: be.tasks[1], TxOut: &state.WriteSet{}}, run.TxOut)
+				be.selfLoopFlush(1, earlier, run, nil)
+				be.selfLoopFlush(1, dropping, &exec.TxResult{TxTask: be.tasks[1], TxOut: &state.WriteSet{}}, run.TxOut)
 
 				key := accounts.NilKey
 				if c.paths[0] == state.StoragePath {

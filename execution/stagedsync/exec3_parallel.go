@@ -1765,18 +1765,23 @@ type txResult struct {
 // sweep, broadcast the advanced frontier.
 //
 // A read that observes an in-flight estimate aborts the run (result.Dep); the task
-// is re-queued once that writer validates, and after the named re-run limit once the
-// commit frontier reaches its predecessor.
+// is re-queued once that writer's writes are readable, and after the named re-run limit
+// once the commit frontier reaches its predecessor.
 
-// selfLoopFlush publishes the writes of the run at version to the versionMap, after dropping the
-// writes of the previous run that this run no longer makes.
-func (be *blockExecutor) selfLoopFlush(version state.Version, result *exec.TxResult, prevWrites *state.WriteSet) {
+// selfLoopFlush publishes the writes of task tx's run at version to the versionMap, after dropping
+// the writes of the previous run that this run no longer makes. With a BAL they stay Estimate until
+// tx validates. Without one a finished run's writes are readable at once and wake the named re-runs
+// waiting for tx: a reader of a run that later fails is caught by its own validation, which waits
+// for the commit of every writer it read (settle).
+func (be *blockExecutor) selfLoopFlush(tx int, version state.Version, result *exec.TxResult, prevWrites *state.WriteSet) {
 	if prevWrites != nil {
 		be.dropUnwritten(version, prevWrites, result.TxOut)
 	}
-	// Flush as ESTIMATE (complete=false) so a downstream read observes the in-flight
-	// dependency and re-runs once this tx validates.
 	be.blockState.FlushWrites(result.TxOut, false)
+	if !be.blockState.HasBAL {
+		be.blockState.MarkWritesValidated(result.TxOut, be.isFeeRecipient(result))
+		be.signalValidated(tx)
+	}
 }
 
 // dropUnwritten drops the writes that an earlier run made and the run at version does not (see
@@ -1882,7 +1887,7 @@ type execResult struct {
 
 // isFeeRecipient returns a predicate that reports whether calcFees credits an address after the
 // tx of result is validated: the coinbase, or the burnt-fee recipient.
-func (be *blockExecutor) isFeeRecipient(result *execResult) func(accounts.Address) bool {
+func (be *blockExecutor) isFeeRecipient(result *exec.TxResult) func(accounts.Address) bool {
 	burnt := result.ExecutionResult.BurntContractAddress
 	return func(addr accounts.Address) bool { return addr == be.coinbase || addr == burnt }
 }
@@ -3156,7 +3161,7 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 				if txVersion.TxIndex < 0 || be.tasks[tx].IsBlockEnd() {
 					be.blockState.MarkWritesComplete(be.blockIO.WriteSet(txVersion.TxIndex))
 				} else {
-					be.blockState.MarkWritesValidated(be.blockIO.WriteSet(txVersion.TxIndex), be.isFeeRecipient(txResult))
+					be.blockState.MarkWritesValidated(be.blockIO.WriteSet(txVersion.TxIndex), be.isFeeRecipient(txResult.TxResult))
 				}
 				be.validateTasks.markComplete(tx)
 				be.signalValidated(tx)
