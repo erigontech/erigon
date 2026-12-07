@@ -205,7 +205,7 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 
 	var pipelined [16]bool
 	var groupHashes [16][32]byte
-	var groupParts [16]deltaParts
+	var groupParts [16]deltaAcc
 	var pending [16]*pendingRemoval
 	pipeline := func(workerCtx commitment.PatriciaContext, nib int, group []int) error {
 		child := root.child(nib)
@@ -316,7 +316,11 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 	if err != nil {
 		return [32]byte{}, nil, err
 	}
-	return hash, slices.Concat(slices.Concat(storageParts...), slices.Concat(groupParts[:]...), accountParts), nil
+	parts := slices.Concat(storageParts...)
+	for i := range groupParts {
+		parts = append(parts, groupParts[i].parts...)
+	}
+	return hash, append(parts, accountParts...), nil
 }
 
 type pendingRemoval struct {

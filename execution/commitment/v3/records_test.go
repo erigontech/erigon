@@ -52,13 +52,13 @@ func TestDeltas(t *testing.T) {
 		n := newNode(PlaneStorage)
 		n.addLeaf(3, 4, 9)
 
-		var acc deltaParts
+		var acc deltaAcc
 		hash, err := graph{plane: PlaneStorage, addrHash: make([]byte, 32)}.materialize(context.Background(), ctx, n, n, &acc)
 		require.NoError(t, err)
 		require.Len(t, hash, 32)
-		require.Len(t, acc, 1)
-		require.Len(t, acc[0], 1)
-		delta := acc[0][0]
+		require.Len(t, acc.parts, 1)
+		require.Len(t, acc.parts[0], 1)
+		delta := acc.parts[0][0]
 		require.Equal(t, StorageNodeKey([32]byte{}, nil, nil), delta.Key)
 		require.NotEmpty(t, delta.Data)
 		require.NoError(t, Validate(delta.Data, 0))
@@ -437,4 +437,33 @@ func TestRecordGraph(t *testing.T) {
 			require.ErrorIs(t, Validate(make([]byte, 5), depth), ErrRecordMasks)
 		}
 	})
+}
+
+func TestMaterializeAllocatesPerChunkNotPerRecord(t *testing.T) {
+	_, paths := distinctKeysAndPaths(1000, 7)
+	ctx := wipedContext{newMockContext()}
+	build := func() *node {
+		n := newNode(PlaneStorage)
+		for i, path := range paths {
+			require.NoError(t, insert(n, path, foldValue(PlaneStorage, i+1)))
+		}
+		return n
+	}
+	var records int
+	materialize := func() {
+		n := build()
+		var acc deltaAcc
+		_, err := graph{plane: PlaneStorage, addrHash: make([]byte, 32)}.materialize(context.Background(), ctx, n, n, &acc)
+		require.NoError(t, err)
+		records = 0
+		for _, part := range acc.parts {
+			for _, d := range part {
+				require.Equal(t, len(d.Data), cap(d.Data), "record data is stored at exact length")
+				records++
+			}
+		}
+	}
+	perRecord := testing.AllocsPerRun(5, materialize) - testing.AllocsPerRun(5, func() { build() })
+	require.Greater(t, records, 100)
+	require.Less(t, perRecord, float64(records)/2)
 }

@@ -27,6 +27,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
 )
@@ -136,10 +137,7 @@ func (g graph) ensurePath(ctx commitment.PatriciaContext, n *node, path []byte) 
 	return g.ensurePath(ctx, child, path)
 }
 
-const (
-	deltaChunk  = 1024
-	encodeSlack = 96
-)
+const deltaChunk = 1024
 
 type recordDelta = commitment.BranchDelta
 
@@ -166,6 +164,30 @@ func (p *deltaParts) add(d recordDelta) {
 	*last = append(*last, d)
 }
 
+// deltaAcc collects the deltas of one worker. Their keys and data are copied into arena at exact length;
+// scratch is reused to encode them.
+type deltaAcc struct {
+	parts   deltaParts
+	arena   common.Arena
+	scratch []byte
+}
+
+// nodeKey returns the node's key in the arena.
+func (a *deltaAcc) nodeKey(g graph, path []byte) []byte {
+	a.scratch = NodeKey(g.plane, g.addrHash, path, a.scratch[:0])
+	return a.arena.Intern(a.scratch)
+}
+
+func (a *deltaAcc) add(key, data, prev []byte) {
+	if bytes.Equal(prev, data) {
+		return
+	}
+	if len(data) != 0 {
+		data = a.arena.Intern(data)
+	}
+	a.parts.add(recordDelta{Key: key, Data: data, Prev: prev})
+}
+
 func applyDeltas(parts deltaParts, putBranch func(key, data, prev []byte) error, applied func(recordDelta)) error {
 	for _, part := range parts {
 		for _, delta := range part {
@@ -180,7 +202,7 @@ func applyDeltas(parts deltaParts, putBranch func(key, data, prev []byte) error,
 	return nil
 }
 
-func (g graph) materialize(runCtx context.Context, ctx commitment.PatriciaContext, n, root *node, acc *deltaParts) ([32]byte, error) {
+func (g graph) materialize(runCtx context.Context, ctx commitment.PatriciaContext, n, root *node, acc *deltaAcc) ([32]byte, error) {
 	g.dropDead(n, n.dead, acc)
 	n.dead = nil
 	for m := n.childMask &^ n.leafMask; m != 0; m &= m - 1 {
@@ -208,7 +230,7 @@ func (g graph) materialize(runCtx context.Context, ctx commitment.PatriciaContex
 	if err != nil {
 		return [32]byte{}, err
 	}
-	key := NodeKey(g.plane, g.addrHash, path, nil)
+	key := acc.nodeKey(g, path)
 	prev := n.raw
 	if !n.loaded {
 		if err := runCtx.Err(); err != nil {
@@ -218,18 +240,18 @@ func (g graph) materialize(runCtx context.Context, ctx commitment.PatriciaContex
 			return [32]byte{}, err
 		}
 	}
-	data := encodeRecord(n, depth, make([]byte, 0, len(prev)+encodeSlack))
+	acc.scratch = encodeRecord(n, depth, acc.scratch[:0])
 	if prev == nil {
 		prev = []byte{}
 	}
-	acc.add(recordDelta{Key: key, Data: data, Prev: prev})
+	acc.add(key, acc.scratch, prev)
 	return hash, nil
 }
 
-func (g graph) dropDead(holder *node, dead []*node, acc *deltaParts) {
+func (g graph) dropDead(holder *node, dead []*node, acc *deltaAcc) {
 	for _, d := range dead {
 		if len(d.raw) != 0 && !hasNodeAt(holder, d.path) {
-			acc.add(recordDelta{Key: NodeKey(g.plane, g.addrHash, d.path, nil), Data: []byte{}, Prev: d.raw})
+			acc.add(acc.nodeKey(g, d.path), []byte{}, d.raw)
 		}
 		g.dropDead(holder, d.dead, acc)
 	}
@@ -324,7 +346,7 @@ func (g graph) materializeRootChildren(runCtx context.Context, ctx commitment.Pa
 		return nil, nil
 	}
 
-	accs := make([]deltaParts, len(nibs))
+	accs := make([]deltaAcc, len(nibs))
 	hashes := make([][32]byte, len(nibs))
 	err := plan.run(ctx, nibs, func(workerCtx commitment.PatriciaContext, k, nib int) error {
 		hash, err := g.materialize(runCtx, workerCtx, root.child(nib), root, &accs[k])
@@ -337,14 +359,18 @@ func (g graph) materializeRootChildren(runCtx context.Context, ctx commitment.Pa
 	for k, nib := range nibs {
 		root.setStoredChild(nib, hashes[k][:], g.childExt(root, root.child(nib), root))
 	}
-	return accs, nil
+	parts := make([]deltaParts, len(accs))
+	for k := range accs {
+		parts[k] = accs[k].parts
+	}
+	return parts, nil
 }
 
 func (g graph) persistGraph(runCtx context.Context, ctx commitment.PatriciaContext, root *node, plan foldPlan) (deltaParts, [32]byte, error) {
 	if err := promoteRootExtension(root); err != nil {
 		return nil, [32]byte{}, err
 	}
-	var acc deltaParts
+	var acc deltaAcc
 	g.dropDead(root, root.dead, &acc)
 	root.dead = nil
 	var accs []deltaParts
@@ -358,5 +384,5 @@ func (g graph) persistGraph(runCtx context.Context, ctx commitment.PatriciaConte
 	if err != nil {
 		return nil, [32]byte{}, err
 	}
-	return append(slices.Concat(accs...), acc...), hash, nil
+	return append(slices.Concat(accs...), acc.parts...), hash, nil
 }
