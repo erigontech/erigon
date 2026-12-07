@@ -60,6 +60,8 @@ const (
 	maxConcurrentParentEnvelopeFetches   = 4
 )
 
+const unknownFinalizedSlot = -1
+
 // AcceptedBlockWriteError carries the exact signed copy accepted by fork choice
 // so a failed database write can be retried even after its header is pruned.
 type AcceptedBlockWriteError struct {
@@ -256,6 +258,8 @@ type blockService struct {
 	fetchCtx            context.Context
 	envelopeFetchMu     sync.Mutex
 	envelopeFetches     map[common.Hash]struct{}
+
+	lastFinalizedSlotWritten atomic.Int64
 }
 
 // NewBlockService creates a new block service
@@ -325,6 +329,7 @@ func newBlockService(
 		publishedBlockScheduled: make(chan common.Hash, publishedBlockWakeBuffer),
 		timelines:               newBlockTimelines(ethClock, log.Root()),
 	}
+	b.lastFinalizedSlotWritten.Store(unknownFinalizedSlot)
 	b.startELColumnsImport = func(ctx context.Context, block *cltypes.SignedBeaconBlock) {
 		go b.importColumnsFromELBlobs(context.WithoutCancel(ctx), block)
 	}
@@ -1323,11 +1328,17 @@ func (b *blockService) processAndStoreBlock(ctx context.Context, block *cltypes.
 		b.emitter.NotifyBlockIndicesChanged()
 	}
 
-	if err := b.db.Update(ctx, func(tx kv.RwTx) error {
-		return beacon_indicies.WriteHighestFinalized(tx, b.forkchoiceStore.FinalizedSlot())
-	}); err != nil && !isCallerCancellation(ctx, err) {
-		// Import has succeeded; failure to update this local index is not a peer fault.
-		log.Warn("Failed to update highest finalized after block import", "slot", block.Block.Slot, "err", err)
+	finalizedSlot := b.forkchoiceStore.FinalizedSlot()
+	if b.lastFinalizedSlotWritten.Load() != int64(finalizedSlot) {
+		err := b.db.Update(ctx, func(tx kv.RwTx) error {
+			return beacon_indicies.WriteHighestFinalized(tx, finalizedSlot)
+		})
+		if err != nil && !isCallerCancellation(ctx, err) {
+			// Import has succeeded; failure to update this local index is not a peer fault.
+			log.Warn("Failed to update highest finalized after block import", "slot", block.Block.Slot, "err", err)
+		} else if err == nil {
+			b.lastFinalizedSlotWritten.Store(int64(finalizedSlot))
+		}
 	}
 	return true, nil
 }

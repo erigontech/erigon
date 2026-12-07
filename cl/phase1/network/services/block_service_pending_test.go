@@ -226,6 +226,43 @@ func TestPendingGossipFinalizedIndexFailureDoesNotReject(t *testing.T) {
 	require.False(t, queued)
 }
 
+const blockServiceFinalizedWriteTestSlot = 32
+
+func TestProcessAndStoreBlockSkipsUnchangedFinalizedSlotWrite(t *testing.T) {
+	store := mock_services.NewForkChoiceStorageMock(t)
+	store.FinalizedSlotVal = blockServiceFinalizedWriteTestSlot
+	service := &blockService{db: mdbxtest.NewTestDB(t, dbcfg.ChainDB), forkchoiceStore: store}
+
+	makeBlock := func(slot uint64) *cltypes.SignedBeaconBlock {
+		block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
+		block.Block.Slot = slot
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		require.NoError(t, service.db.Update(t.Context(), func(tx kv.RwTx) error {
+			return beacon_indicies.WriteHeaderSlot(tx, common.Hash(root), slot)
+		}))
+		return block
+	}
+	first := makeBlock(1)
+	second := makeBlock(2)
+
+	db := &blockDBError{RwDB: service.db}
+	service.db = db
+
+	_, err := service.processAndStoreBlock(t.Context(), first, true)
+	require.NoError(t, err)
+	require.Equal(t, 1, db.updates)
+
+	_, err = service.processAndStoreBlock(t.Context(), second, true)
+	require.NoError(t, err)
+	require.Equal(t, 1, db.updates)
+
+	store.FinalizedSlotVal = blockServiceFinalizedWriteTestSlot + 1
+	_, err = service.processAndStoreBlock(t.Context(), first, true)
+	require.NoError(t, err)
+	require.Equal(t, 2, db.updates)
+}
+
 func TestPendingGossipRetriesAcceptedScheduledBlockAfterExpiry(t *testing.T) {
 	api, block, fcu, _, _ := newGloasGossipValidationFixture(t, func(head, _ common.Hash) common.Hash { return head })
 	service := api.(*blockService)
