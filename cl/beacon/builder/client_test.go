@@ -35,6 +35,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
@@ -1104,4 +1105,11 @@ func TestRequestExecutionPayloadBidDecodeErrorIsBounded(t *testing.T) {
 	_, err := client.RequestExecutionPayloadBid(t.Context(), "https://builder.example", 12, common.Hash{2}, common.Hash{3}, common.Bytes48{1}, validBuilderRequestAuth(), 750*time.Millisecond)
 	require.Error(t, err)
 	require.LessOrEqual(t, len(err.Error()), maxBuilderErrorBodySize+len("decode execution payload bid: "))
+}
+
+func TestBoundedDecodeErrorDoesNotKeepTheFullMessage(t *testing.T) {
+	err := errors.New(strings.Repeat("x", 1<<20))
+	msg := boundedDecodeError(err).Error()
+	require.Len(t, msg, maxBuilderErrorBodySize)
+	require.NotSame(t, unsafe.StringData(err.Error()), unsafe.StringData(msg))
 }

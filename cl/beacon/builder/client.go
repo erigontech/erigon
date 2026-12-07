@@ -678,5 +678,5 @@ func httpCall[T any](ctx context.Context, client *http.Client, method, rawURL st
 
 func boundedDecodeError(err error) error {
 	msg := err.Error()
-	return errors.New(msg[:min(len(msg), maxBuilderErrorBodySize)])
+	return errors.New(strings.Clone(msg[:min(len(msg), maxBuilderErrorBodySize)]))
 }
