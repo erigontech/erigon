@@ -292,6 +292,12 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		targetEpoch = att.SingleAttestation.Data.Target.Epoch
 		signature = att.SingleAttestation.Signature
 		data = att.SingleAttestation.Data
+		// [IGNORE] There has been no other valid attestation seen on an attestation subnet that has an identical
+		// attestation.data.target.epoch and participating validator index.
+		// Since Electra the attester index is in the message, and the spec runs this check before the REJECT checks.
+		if s.validatorVotes.seen(att.SingleAttestation.AttesterIndex, targetEpoch) {
+			return fmt.Errorf("%w: %w", ErrIgnore, ErrAttestationAlreadySeen)
+		}
 	} else {
 		// deneb and before case
 		if att.Attestation == nil {
