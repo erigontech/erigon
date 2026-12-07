@@ -67,5 +67,8 @@ type bitvec []uint64
 // can see bytecode longer than the cached bitmap covers.
 func (bits bitvec) isJumpdest(pos uint64) bool {
 	word := pos / 64
-	return word < uint64(len(bits)) && ((bits[word]>>(pos%64))&1) != 0
+	if word >= uint64(len(bits)) {
+		return false
+	}
+	return (bits[word]>>(pos%64))&1 != 0
 }

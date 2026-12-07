@@ -117,12 +117,18 @@ func TestJumpdestCacheAfterSpeculativeCodeRead(t *testing.T) {
 	next := accounts.NewCode(nextBytes)
 	addr := accounts.InternAddress([20]byte{1})
 
-	for _, name := range []string{"cold", "prewarmed"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		prewarm bool
+	}{
+		{name: "cold", prewarm: false},
+		{name: "prewarmed", prewarm: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			key := original.Hash.Value()
 			jumpDestCache.Delete(key[:])
 			t.Cleanup(func() { jumpDestCache.Delete(key[:]) })
-			if name == "prewarmed" {
+			if tc.prewarm {
 				jumpDestCache.Put(key[:], codeBitmap(original.Bytes), 0)
 			}
 

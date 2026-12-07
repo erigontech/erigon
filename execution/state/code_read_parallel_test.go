@@ -320,15 +320,15 @@ func TestCodeSegment_LowerTxCodeWriteInvalidatesTheRead(t *testing.T) {
 	got, err := ts.ResolveCode(addr, false)
 	require.NoError(t, err)
 	require.Equal(t, lowerCode, got)
-	require.Equal(t, VersionInvalid, vm.ValidateReadSet(5, ts.Reads(), validateEqualVersion, false, ""))
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(ts.TxIndex(), ts.Reads(), validateEqualVersion, false, ""))
 
-	retry := NewWithVersionMap(reader, vm).WithTxContext(100, 5)
+	retry := NewWithVersionMap(reader, vm).WithTxContext(ts.BlockNumber(), ts.TxIndex())
 	t.Cleanup(retry.Close)
 	retry.SetVersion(1)
 	got, err = retry.ResolveCode(addr, false)
 	require.NoError(t, err)
 	require.Equal(t, lowerCode, got)
-	require.Equal(t, VersionValid, vm.ValidateReadSet(5, retry.Reads(), validateEqualVersion, false, ""))
+	require.Equal(t, VersionValid, vm.ValidateReadSet(retry.TxIndex(), retry.Reads(), validateEqualVersion, false, ""))
 }
 
 func TestCodeSegment_FullReadKeepsTheHashOfTheFetchedBytes(t *testing.T) {
