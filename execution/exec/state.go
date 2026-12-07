@@ -37,7 +37,6 @@ import (
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
-	"github.com/erigontech/erigon/execution/tracing/calltracer"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
@@ -477,12 +476,6 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask *TxTask) *TxResult {
 
 	txIndex := task.Version().TxIndex
 
-	var callTracer *calltracer.CallTracer
-
-	if txIndex != -1 && !task.IsBlockEnd() {
-		callTracer = calltracer.NewCallTracer()
-	}
-
 	rw.resetTxNum(task.Version().TxNum)
 
 	// The per-run state is pooled and released after the run. result.TxIn escapes its
@@ -494,7 +487,7 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask *TxTask) *TxResult {
 		state.ReleaseExec(ts)
 	}()
 
-	if err := txTask.Reset(rw.evm, ts, callTracer); err != nil {
+	if err := txTask.Reset(rw.evm, ts); err != nil {
 		return &TxResult{
 			TxTask: task,
 			Err:    err,
@@ -523,9 +516,8 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask *TxTask) *TxResult {
 	}
 	result.Duration = execDuration
 
-	if callTracer != nil {
-		result.TraceFroms = callTracer.Froms()
-		result.TraceTos = callTracer.Tos()
+	if txIndex != -1 && !task.IsBlockEnd() {
+		result.TraceFroms, result.TraceTos = rw.evm.TakeTraceAddresses()
 	}
 
 	return result

@@ -1159,7 +1159,7 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 	if suberr == nil {
 		res, addr, returnGas, childGasUsed, suberr = evm.createPrepared(scope.Contract.Address(), codeAndHash, gas, value, address, typ, preparation)
 	} else if forwarded {
-		evm.config.CallTracer.OnEnterV2(scope.Contract.Address(), address)
+		evm.TraceFrame(scope.Contract.Address(), address)
 		if tracer := evm.Config().Tracer; tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO {
 			evm.captureBegin(evm.depth, typ, scope.Contract.Address(), address, false, codeAndHash.code, gas, value, nil)
 			evm.captureEnd(evm.depth, typ, scope.Contract.Address(), address, returnGas, childGasUsed, nil, suberr)
@@ -1480,7 +1480,7 @@ func opSelfdestruct(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, er
 	if _, err := ts.Selfdestruct(self, false); err != nil {
 		return pc, nil, err
 	}
-	evm.config.CallTracer.OnEnterV2(scope.Contract.Address(), beneficiaryAddr)
+	evm.TraceFrame(scope.Contract.Address(), beneficiaryAddr)
 	tracer := evm.Config().Tracer
 	depth := evm.callTraceDepth(evm.depth)
 	tracer.EmitEnter(depth, byte(SELFDESTRUCT), scope.Contract.Address(), beneficiaryAddr, false, []byte{}, mdgas.MdGas{}, balance, nil)
@@ -1533,7 +1533,7 @@ func opSelfdestruct6780(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte
 	if rules.IsEIPEnabled(7708) && !balance.IsZero() && toOtherAccount { // EIP-7708
 		ts.AddLog(misc.EthTransferLog(self.Value(), beneficiaryAddr.Value(), balance))
 	}
-	evm.config.CallTracer.OnEnterV2(scope.Contract.Address(), beneficiaryAddr)
+	evm.TraceFrame(scope.Contract.Address(), beneficiaryAddr)
 	tracer := evm.Config().Tracer
 	depth := evm.callTraceDepth(evm.depth)
 	tracer.EmitEnter(depth, byte(SELFDESTRUCT), scope.Contract.Address(), beneficiaryAddr, false, []byte{}, mdgas.MdGas{}, balance, nil)

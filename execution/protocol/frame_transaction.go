@@ -125,7 +125,7 @@ func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refun
 	st.evm.GasPrice = budget.GasPrice
 	// Tracers need one transaction root with frames as ordered children. This
 	// synthetic call emits hooks only; it does not execute code or add EVM depth.
-	st.evm.Config().CallTracer.OnEnterV2(sender, vm.FrameEntryPoint)
+	st.evm.TraceFrame(sender, vm.FrameEntryPoint)
 	if tracer := st.evm.Config().Tracer; tracer.HasEnterHook() || tracer.HasExitHook() {
 		tracer.EmitEnter(0, byte(vm.CALL), sender, vm.FrameEntryPoint, false, nil, limits, uint256.Int{}, nil)
 		defer func() {

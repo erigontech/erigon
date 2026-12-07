@@ -37,7 +37,6 @@ import (
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
 	"github.com/erigontech/erigon/execution/tracing"
-	"github.com/erigontech/erigon/execution/tracing/calltracer"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -423,12 +422,12 @@ func (t *TxTask) Reads(ts *state.TransactionState) state.ReadSet {
 
 // Reset configures evm/ts for this task. The per-run state is acquired already bound to
 // this task's (blockNum, txIndex) context, so Reset only does the EVM block/tx setup.
-func (t *TxTask) Reset(evm *vm.EVM, ts *state.TransactionState, callTracer *calltracer.CallTracer) error {
+func (t *TxTask) Reset(evm *vm.EVM, ts *state.TransactionState) error {
 	if t.TxIndex == -1 {
 		evm.Context.GetHash = t.EvmBlockContext.GetHash
 	}
 	if t.TxIndex != -1 && !t.IsBlockEnd() {
-		vmCfg := vm.Config{Tracer: t.TracingHooks(), CallTracer: callTracer}
+		vmCfg := vm.Config{Tracer: t.TracingHooks()}
 		msg, err := t.TxMessage()
 		if err != nil {
 			return err
@@ -439,6 +438,7 @@ func (t *TxTask) Reset(evm *vm.EVM, ts *state.TransactionState, callTracer *call
 			txContext = protocol.NewEVMTxContext(msg)
 		}
 		evm.ResetBetweenBlocks(t.EvmBlockContext, txContext, ts, vmCfg, t.Rules())
+		evm.RecordTraceAddresses()
 	}
 
 	if t.BlockState != nil {

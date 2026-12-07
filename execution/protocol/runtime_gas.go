@@ -158,7 +158,7 @@ func refillGas(remaining *mdgas.MdGas, used *mdgas.MdGasUsage, amount uint64, ty
 func HandleRuntimeFailure(evm *vm.EVM, typ vm.OpCode, sender, recipient accounts.Address, input []byte, startGas mdgas.MdGas, gasRemaining *mdgas.MdGas, value uint256.Int, err error) mdgas.MdGasUsage {
 	tracer := evm.Config().Tracer
 	gasTracing := tracer.HasGasChangeHook()
-	evm.Config().CallTracer.OnEnterV2(sender, recipient)
+	evm.TraceFrame(sender, recipient)
 	if tracer.HasEnterHook() {
 		precompile := typ == vm.CALL && slices.Contains(vm.ActivePrecompiles(evm.ChainRules()), recipient)
 		tracer.EmitEnter(0, byte(typ), sender, recipient, precompile, input, startGas, value, nil)

@@ -39,7 +39,6 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
-	"github.com/erigontech/erigon/execution/tracing/calltracer"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -198,10 +197,8 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 			result.TraceTos[accounts.InternAddress(uncle.Coinbase)] = struct{}{}
 		}
 	default:
-		tracer := calltracer.NewCallTracer()
 		result.Err = func() error {
 			rw.taskGasPool.Reset(txTask.Tx().GetGasLimit(), txTask.Tx().GetBlobGas())
-			rw.vmCfg.CallTracer = tracer
 
 			msg, err := txTask.TxMessage()
 			if err != nil {
@@ -209,6 +206,7 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 			}
 			txContext := protocol.NewEVMTxContext(msg)
 			rw.evm.ResetBetweenBlocks(txTask.EvmBlockContext, txContext, ts, *rw.vmCfg, rules)
+			rw.evm.RecordTraceAddresses()
 
 			// MA applytx
 			applyRes, err := protocol.ApplyMessage(rw.evm, msg, rw.taskGasPool, true /* refunds */, false /* gasBailout */, rw.execArgs.Engine)
@@ -220,13 +218,11 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 				ts.EndTransaction()
 
 				result.Logs = ts.GetRawLogs(txTask.TxIndex)
-				result.TraceFroms = tracer.Froms()
-				result.TraceTos = tracer.Tos()
+				result.TraceFroms, result.TraceTos = rw.evm.TakeTraceAddresses()
 			}
 			return nil
 		}()
 	}
-	rw.vmCfg.CallTracer = nil
 	return &result
 }
 

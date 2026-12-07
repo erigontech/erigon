@@ -44,7 +44,6 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
-	"github.com/erigontech/erigon/execution/tracing/calltracer"
 	"github.com/erigontech/erigon/execution/tracing/tracers/logger"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -1428,8 +1427,8 @@ func TestExecuteKeepsCallerTxIndexOnFirstRun(t *testing.T) {
 	require.Len(t, ts.GetRawLogs(7), 1)
 }
 
-// The CallTracer records every frame an enter hook sees, with or without a user tracer.
-func TestCallTracerRecordsEveryEnteredFrame(t *testing.T) {
+// The trace index records every frame an enter hook sees, with or without a user tracer.
+func TestTraceAddressesRecordEveryEnteredFrame(t *testing.T) {
 	addr := func(a uint64) accounts.Address {
 		return accounts.InternAddress(common.BytesToAddress(uint256.NewInt(a).Bytes()))
 	}
@@ -1452,7 +1451,7 @@ func TestCallTracerRecordsEveryEnteredFrame(t *testing.T) {
 	}
 	// Amsterdam, Osaka, Shanghai: the last two forward a CREATE that fails on balance, Shanghai has the pre-EIP-6780 SELFDESTRUCT.
 	for _, forks := range []int{0, 1, 4} {
-		run := func(hooks *tracing.Hooks) *calltracer.CallTracer {
+		run := func(hooks *tracing.Hooks) (froms, tos map[accounts.Address]struct{}) {
 			statedb := state.New(state.NewNoopReader())
 			defer statedb.Close()
 			for a, code := range codes {
@@ -1463,13 +1462,17 @@ func TestCallTracerRecordsEveryEnteredFrame(t *testing.T) {
 			for _, fork := range []**uint64{&cfg.ChainConfig.AmsterdamTime, &cfg.ChainConfig.OsakaTime, &cfg.ChainConfig.PragueTime, &cfg.ChainConfig.CancunTime}[:forks] {
 				*fork = nil
 			}
-			cfg.EVMConfig = vm.Config{Tracer: hooks, CallTracer: calltracer.NewCallTracer()}
-			_, _, err := Call(top, nil, cfg)
+			cfg.EVMConfig = vm.Config{Tracer: hooks}
+			vmenv := NewEnv(cfg)
+			rules := vmenv.ChainRules()
+			statedb.Prepare(rules, cfg.Origin, cfg.Coinbase, top, vm.ActivePrecompiles(rules), nil)
+			vmenv.RecordTraceAddresses()
+			_, _, _, err := vmenv.Call(cfg.Origin, top, nil, mdgas.SplitTxnGasLimit(cfg.GasLimit, 0, rules, false), cfg.Value, false)
 			require.NoError(t, err)
-			return cfg.EVMConfig.CallTracer
+			return vmenv.TakeTraceAddresses()
 		}
 		froms, tos := map[accounts.Address]struct{}{}, map[accounts.Address]struct{}{}
-		withHooks := run(&tracing.Hooks{OnEnterV2: func(_ int, _ byte, from, to accounts.Address, _ bool, _ []byte, _ mdgas.MdGas, _ uint256.Int, _ []byte) {
+		withHooksFroms, withHooksTos := run(&tracing.Hooks{OnEnterV2: func(_ int, _ byte, from, to accounts.Address, _ bool, _ []byte, _ mdgas.MdGas, _ uint256.Int, _ []byte) {
 			froms[from], tos[to] = struct{}{}, struct{}{}
 		}})
 		for _, a := range []accounts.Address{inner, lib, reverter, destructor, addr(0x4), addr(0xff)} {
@@ -1480,10 +1483,10 @@ func TestCallTracerRecordsEveryEnteredFrame(t *testing.T) {
 		} else {
 			require.Len(t, tos, 8, "the forwarded CREATE that fails on balance is entered too")
 		}
-		require.Equal(t, froms, withHooks.Froms())
-		require.Equal(t, tos, withHooks.Tos())
-		withoutHooks := run(nil)
-		require.Equal(t, froms, withoutHooks.Froms())
-		require.Equal(t, tos, withoutHooks.Tos())
+		require.Equal(t, froms, withHooksFroms)
+		require.Equal(t, tos, withHooksTos)
+		withoutHooksFroms, withoutHooksTos := run(nil)
+		require.Equal(t, froms, withoutHooksFroms)
+		require.Equal(t, tos, withoutHooksTos)
 	}
 }

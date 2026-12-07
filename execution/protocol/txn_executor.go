@@ -572,7 +572,7 @@ func (st *TxnExecutor) Execute(refunds bool, gasBailout bool) (result *evmtypes.
 		case contractCreation:
 			ret, _, st.gasRemaining, gasUsed.frame, vmerr = st.evm.Create(sender, st.data, st.gasRemaining, st.value, nil, bailout)
 		case st.chargeSenderAtValidation && RecipientCreditedAtValidation(sender, st.to(), coinbase, st.value, vmConfig.Tracer, rules, st.state.StateReader()):
-			vmConfig.CallTracer.OnEnterV2(sender, st.to())
+			st.evm.TraceFrame(sender, st.to())
 			tracer := vmConfig.Tracer
 			tracer.EmitEnter(0, byte(vm.CALL), sender, st.to(), false, st.data, st.gasRemaining, st.value, nil)
 			tracer.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)

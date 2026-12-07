@@ -30,7 +30,6 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/state"
-	"github.com/erigontech/erigon/execution/tracing/calltracer"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
@@ -48,10 +47,9 @@ func TestParkDropsTheRunBindings(t *testing.T) {
 
 	ts := state.New(w.stateReader)
 	defer ts.Close()
-	callTracer := calltracer.NewCallTracer()
 	txCtx := evmtypes.TxContext{Origin: accounts.InternAddress(common.HexToAddress("0xbeef"))}
 	blockCtx := evmtypes.BlockContext{GetHash: func(uint64) (common.Hash, error) { return common.Hash{}, nil }}
-	w.evm.ResetBetweenBlocks(blockCtx, txCtx, ts, vm.Config{CallTracer: callTracer}, blockCtx.Rules(chain.AllProtocolChanges))
+	w.evm.ResetBetweenBlocks(blockCtx, txCtx, ts, vm.Config{}, blockCtx.Rules(chain.AllProtocolChanges))
 
 	runEVM := w.evm
 	w.Park()
@@ -62,7 +60,6 @@ func TestParkDropsTheRunBindings(t *testing.T) {
 	require.Nil(t, w.stateReader)
 	require.Nil(t, w.prevBlockReg)
 	require.Nil(t, w.evm.TransactionState(), "a parked worker keeps the last tx's state")
-	require.Nil(t, w.evm.Config().CallTracer, "a parked worker keeps the last tx's tracer")
 	require.Nil(t, w.evm.Context.GetHash, "a parked worker keeps the run's block hash lookup")
 	require.Equal(t, evmtypes.TxContext{}, w.evm.TxContext)
 }
