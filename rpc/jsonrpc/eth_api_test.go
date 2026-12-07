@@ -45,9 +45,11 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
-	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/node/gointerfaces"
+	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
@@ -610,6 +612,43 @@ func TestGetCodeKeepsBytesAfterLaterWrites(t *testing.T) {
 	require.Equal(t, want, []byte(deployBlockCode), "deploy block")
 }
 
+func TestGetCodeAtCommittedTipIgnoresNextBatch(t *testing.T) {
+	addr := common.Address{1}
+	original, adopted := []byte{0x60, 1}, []byte{0x60, 2}
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = common.NewUint64(0)
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
+		Config: config, Alloc: types.GenesisAlloc{addr: {Nonce: 1, Code: original}},
+	}))
+	blocks, err := m.GenerateChain(1, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(blocks))
+	tip := blocks.TopBlock.NumberU64()
+	cache := kvcache.NewSnapshotBatchCache()
+	api := newEthApiForTest(newBaseApiWithFiltersForTest(nil, cache, m), m.DB, nil, nil)
+	selector := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(tip))
+	account := accounts.Account{Nonce: 2, CodeHash: accounts.NewCode(adopted).Hash}
+	change := &remoteproto.AccountChange{
+		Address: gointerfaces.ConvertAddressToH160(addr), Action: remoteproto.Action_UPSERT_CODE,
+		Data: accounts.SerialiseV3(&account), Code: adopted,
+	}
+	require.NoError(t, m.DB.ViewTemporal(m.Ctx, func(tx kv.TemporalTx) error {
+		version, err := rawdb.GetStateVersion(tx)
+		require.NoError(t, err)
+		cache.OnNewBlock(&remoteproto.StateChangeBatch{
+			StateVersionId: version + 1,
+			ChangeBatch:    []*remoteproto.StateChange{{BlockHeight: tip + 1, Changes: []*remoteproto.AccountChange{change}}},
+		})
+		return nil
+	}))
+	got, err := api.GetCode(m.Ctx, addr, &selector)
+	require.NoError(t, err)
+	require.Equal(t, original, []byte(got))
+	nonce, err := api.GetTransactionCount(m.Ctx, addr, &selector)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, *nonce)
+}
+
 func TestChainIdServesCachedConfigWithoutReadTx(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
@@ -829,7 +868,7 @@ func TestTraceCallExcludesNextBlockSystemCall(t *testing.T) {
 		data := hexutil.Bytes(slot[:])
 		var out bytes.Buffer
 		stream := jsonstream.New(&out)
-		require.NoError(t, debugAPI.TraceCall(context.Background(), ethapi.CallArgs{To: &historyAddr, Data: &data}, at, &tracersConfig.TraceConfig{}, stream))
+		require.NoError(t, debugAPI.TraceCall(context.Background(), ethapi.CallArgs{To: &historyAddr, Data: &data}, at, &DebugTraceCallConfig{}, stream))
 		require.NoError(t, stream.Flush())
 		var traced struct {
 			ReturnValue string `json:"returnValue"`

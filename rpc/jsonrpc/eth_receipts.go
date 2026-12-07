@@ -631,7 +631,7 @@ func (api *APIImpl) GetBlockReceipts(ctx context.Context, numberOrHash rpc.Block
 		defer prefetch.Close()
 	}
 
-	block, err := api.blockWithSenders(ctx, tx, blockHash, blockNum)
+	block, err := api.readBlock(ctx, tx, blockHash, blockNum, true)
 	if err != nil {
 		return nil, err
 	}

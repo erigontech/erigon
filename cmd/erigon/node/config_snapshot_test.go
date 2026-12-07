@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
+	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/kvcfg"
@@ -36,12 +37,13 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
-// buildEthConfig creates an ethconfig.Config by running the full flag parsing
-// pipeline (BuildEthConfig) with the given CLI args.
-func buildEthConfig(t *testing.T, args []string) *ethconfig.Config {
+// buildEthConfig runs the full flag parsing pipeline (BuildEthConfig) with the
+// given CLI args.
+func buildEthConfig(t *testing.T, args []string) (*ethconfig.Config, *downloadercfg.Cfg) {
 	t.Helper()
 
 	var result *ethconfig.Config
+	var downloaderCfg *downloadercfg.Cfg
 	app := &cli.Command{}
 	app.Flags = erigoncli.DefaultFlags
 	app.Action = func(nodeCtx context.Context, ctx *cli.Command) error {
@@ -49,17 +51,17 @@ func buildEthConfig(t *testing.T, args []string) *ethconfig.Config {
 		nodeCfg := &nodecfg.Config{}
 		nodeCfg.Dirs.DataDir = t.TempDir()
 		ethCfg := ethconfig.Defaults
-		erigoncli.BuildEthConfig(nodeCtx, ctx, nodeCfg, &ethCfg, logger)
+		downloaderCfg = erigoncli.BuildEthConfig(nodeCtx, ctx, nodeCfg, &ethCfg, logger)
 		result = &ethCfg
 		return nil
 	}
 	require.NoError(t, app.Run(context.Background(), append([]string{"erigon"}, args...)))
 	require.NotNil(t, result)
-	return result
+	return result, downloaderCfg
 }
 
 // configJSON returns a deterministic JSON snapshot of the config, excluding
-// fields that vary between runs (Dirs, Genesis, Downloader).
+// fields that vary between runs (Dirs, Genesis).
 type configSnapshot struct {
 	NetworkID   uint64  `json:"network_id"`
 	StateStream bool    `json:"state_stream"`
@@ -111,7 +113,7 @@ func snapshotConfig(cfg *ethconfig.Config) configSnapshot {
 // TestConfigDefaults verifies that the default config (no flags) produces
 // expected values. This catches regressions during flag consolidation.
 func TestConfigDefaults(t *testing.T) {
-	cfg := buildEthConfig(t, nil)
+	cfg, _ := buildEthConfig(t, nil)
 	snap := snapshotConfig(cfg)
 
 	// Core defaults
@@ -131,7 +133,7 @@ func TestConfigDefaults(t *testing.T) {
 
 func TestConfigCommitmentV3StartsOnFreshDatadir(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(true))
-	cfg := buildEthConfig(t, nil)
+	cfg, _ := buildEthConfig(t, nil)
 	require.False(t, cfg.Snapshot.NoDownloader)
 }
 
@@ -183,7 +185,7 @@ func TestConfigWithFlags(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := buildEthConfig(t, tt.args)
+			cfg, _ := buildEthConfig(t, tt.args)
 			snap := snapshotConfig(cfg)
 			tt.check(t, snap)
 		})
@@ -211,7 +213,7 @@ func TestPersistReceiptsDefaultByMode(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := buildEthConfig(t, tt.args)
+			cfg, _ := buildEthConfig(t, tt.args)
 			require.Equal(t, tt.want, cfg.Sync.PersistReceiptsCacheV2)
 		})
 	}
@@ -262,7 +264,7 @@ func TestPersistReceiptsStoredValueOverridesDefault(t *testing.T) {
 // during the consolidation refactor — if this test fails, the diff shows
 // exactly which fields changed.
 func TestConfigSnapshotStability(t *testing.T) {
-	cfg := buildEthConfig(t, nil)
+	cfg, _ := buildEthConfig(t, nil)
 	snap := snapshotConfig(cfg)
 
 	// Marshal to JSON for readable diffs
@@ -281,4 +283,19 @@ func TestConfigSnapshotStability(t *testing.T) {
 	require.True(t, snap.SnapProduceE3)
 	require.False(t, snap.ExperimentalBAL)
 	require.False(t, snap.NoDownloader)
+}
+
+func TestConfigExternalDownloaderWithIPVersionDisabled(t *testing.T) {
+	cfg, downloaderCfg := buildEthConfig(t, []string{"--downloader.api.addr=127.0.0.1:9093", "--downloader.disable.ipv6", "--downloader.disable.ipv4"})
+	require.Equal(t, "127.0.0.1:9093", cfg.Snapshot.DownloaderAddr)
+	require.Nil(t, downloaderCfg)
+}
+
+func TestConfigLocalDownloaderIPVersionFlags(t *testing.T) {
+	_, downloaderCfg := buildEthConfig(t, []string{"--downloader.disable.ipv4"})
+	require.True(t, downloaderCfg.ClientConfig.DisableIPv4)
+
+	_, downloaderCfg = buildEthConfig(t, []string{"--downloader.disable.ipv6"})
+	require.True(t, downloaderCfg.ClientConfig.DisableIPv6)
+	require.False(t, downloaderCfg.ClientConfig.DisableIPv4)
 }

@@ -330,6 +330,19 @@ func WithBlockReaderWrap(wrap func(dbservices.FullBlockReader) dbservices.FullBl
 	}
 }
 
+func WithStateChangeConsumerWrap(wrap func(shards.StateChangeConsumer) shards.StateChangeConsumer) Option {
+	return func(opts *options) {
+		opts.wrapStateChangeConsumer = wrap
+	}
+}
+
+// WithExecModuleDBWrap wraps the database that the exec module writes through.
+func WithExecModuleDBWrap(wrap func(kv.TemporalRwDB) kv.TemporalRwDB) Option {
+	return func(opts *options) {
+		opts.wrapExecModuleDB = wrap
+	}
+}
+
 func WithKey(key *ecdsa.PrivateKey) Option {
 	return func(opts *options) {
 		opts.key = key
@@ -464,6 +477,8 @@ type options struct {
 	stateTransitionObserver  execmodule.StateTransitionObserver
 	skipSystemContracts      bool
 	wrapBlockReader          func(dbservices.FullBlockReader) dbservices.FullBlockReader
+	wrapExecModuleDB         func(kv.TemporalRwDB) kv.TemporalRwDB
+	wrapStateChangeConsumer  func(shards.StateChangeConsumer) shards.StateChangeConsumer
 }
 
 func applyOptions(opts []Option) options {
@@ -626,6 +641,10 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	}
 
 	erigonGrpcServer := remotedbserver.NewKvServer(ctx, db, nil, nil, logger)
+	var stateChanges shards.StateChangeConsumer = erigonGrpcServer
+	if opt.wrapStateChangeConsumer != nil {
+		stateChanges = opt.wrapStateChangeConsumer(erigonGrpcServer)
+	}
 	allSnapshots := db.(freezeblocks.HasBlockFiles).DebugBlockFiles()
 	br := freezeblocks.NewBlockReader(allSnapshots)
 	var blockReader dbservices.FullBlockReader = br
@@ -641,7 +660,7 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 		Engine:             engine,
 		ChainConfig:        gspec.Config,
 		Key:                key,
-		Notifications:      shards.NewNotifications(erigonGrpcServer),
+		Notifications:      shards.NewNotifications(stateChanges),
 		stateChangesClient: direct.NewStateDiffClientDirect(erigonGrpcServer),
 		PeerId:             gointerfaces.ConvertHashToH512([64]byte{0x12, 0x34, 0x50}), // "12345"
 		BlockSnapshots:     allSnapshots,
@@ -850,7 +869,7 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	mock.posStagedSync = stagedsync.New(cfg.Sync, pipelineStages, stagedsync.PipelineUnwindOrder, stagedsync.PipelinePruneOrder, logger, stages.ModeApplyingBlocks)
 
 	// Create validation Sync and PipelineExecutor.
-	validationNotifications := shards.NewNotifications(nil)
+	validationNotifications := mock.Notifications.ForForkValidation()
 	validationSync := stageloop.NewInMemoryExecution(mock.Ctx, mock.DB, &cfg, mock.sentriesClient,
 		validationNotifications, mock.BlockReader, blockWriter, logger, readAheader, execWorkers)
 	pipelineExecutor := execmodule.NewPipelineExecutor(mock.posStagedSync, mock.DB, mock.BlockReader, mock.ChainConfig, mock.Engine, validationSync, validationNotifications, dispatcher, logger)
@@ -863,10 +882,14 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 		Accumulator:    mock.Notifications.Accumulator,
 		RecentReceipts: mock.Notifications.RecentReceipts,
 	}
+	execModuleDB := mock.DB
+	if opt.wrapExecModuleDB != nil {
+		execModuleDB = opt.wrapExecModuleDB(mock.DB)
+	}
 	mock.ExecModule = execmodule.NewExecModule(
 		ctx,
 		mock.BlockReader,
-		mock.DB,
+		execModuleDB,
 		pipelineExecutor,
 		1, // currentBlockNumber
 		mock.ChainConfig,

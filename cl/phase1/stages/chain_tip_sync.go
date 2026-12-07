@@ -21,7 +21,6 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/execution/protocol/misc"
 )
 
 const (
@@ -36,6 +35,7 @@ const (
 	chainTipNoPeersRetryInterval = 2 * time.Second
 	chainTipPollInterval         = time.Second
 	chainTipPresenceInterval     = 20 * time.Millisecond
+	chainTipTimeout              = 25 * time.Second
 )
 
 func validPendingGloasPayload(p forkchoice.PendingELPayload) bool {
@@ -143,10 +143,9 @@ func fetchBlocksFromReqResp(ctx context.Context, cfg *Cfg, from uint64, count ui
 
 // startFetchingBlocksMissedByGossipAfterSomeTime starts fetching blocks that might have been missed by gossip after a delay.
 // It periodically fetches blocks from the highest seen block up to the current slot and sends the results or errors to the provided channels.
-func startFetchingBlocksMissedByGossipAfterSomeTime(ctx context.Context, cfg *Cfg, args Args, respCh chan<- *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], errCh chan error) {
-	// Wait for half the duration of SecondsPerSlot or until the context is done
+func startFetchingBlocksMissedByGossipAfterSomeTime(ctx context.Context, cfg *Cfg, targetSlot *uint64, delay time.Duration, respCh chan<- *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], errCh chan error) {
 	select {
-	case <-time.After((time.Duration(cfg.beaconCfg.SecondsPerSlot) * time.Second) / 2):
+	case <-time.After(delay):
 	case <-ctx.Done():
 		return
 	}
@@ -173,7 +172,7 @@ func startFetchingBlocksMissedByGossipAfterSomeTime(ctx context.Context, cfg *Cf
 		}
 
 		// Stop fetching if the highest seen block is greater than or equal to the target slot
-		if cfg.forkChoice.HighestSeen() >= args.targetSlot {
+		if targetSlot != nil && cfg.forkChoice.HighestSeen() >= *targetSlot {
 			return
 		}
 
@@ -186,11 +185,10 @@ func startFetchingBlocksMissedByGossipAfterSomeTime(ctx context.Context, cfg *Cf
 			}
 			return
 		}
-		cfg.chainTipResumeSlot.Store(next)
-
 		// Send fetched blocks to the response channel or handle context cancellation
 		select {
 		case respCh <- blocks:
+			cfg.chainTipResumeSlot.Store(next)
 		case <-ctx.Done():
 			return
 		}
@@ -202,9 +200,39 @@ func startFetchingBlocksMissedByGossipAfterSomeTime(ctx context.Context, cfg *Cf
 	}
 }
 
+type chainTipFetch struct {
+	blocks chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock]
+	errors chan error
+	cancel context.CancelFunc
+}
+
+func startChainTipFetch(ctx context.Context, cfg *Cfg, args Args) *chainTipFetch {
+	delay := time.Duration(cfg.beaconCfg.SecondsPerSlot) * time.Second / 2
+	targetSlot := &args.targetSlot
+	buffer := 1024
+	if cfg.safeUpdatePending {
+		// A retained fetch serves later passes. The stage checks each pass's target.
+		targetSlot = nil
+		delay = 0
+		buffer = 0 // Keep at most one batch while the stage retries publication.
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, chainTipTimeout)
+	fetch := &chainTipFetch{
+		blocks: make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], buffer),
+		errors: make(chan error),
+		cancel: cancel,
+	}
+	go func() {
+		defer close(fetch.blocks)
+		defer cancel()
+		startFetchingBlocksMissedByGossipAfterSomeTime(requestCtx, cfg, targetSlot, delay, fetch.blocks, fetch.errors)
+	}()
+	return fetch
+}
+
 // listenToIncomingBlocksUntilANewBlockIsReceived listens for incoming blocks until a new block with a slot greater than or equal to the target slot is received.
 // It processes blocks, checks their validity, and publishes them. It also handles context cancellation and logs progress periodically.
-func listenToIncomingBlocksUntilANewBlockIsReceived(ctx context.Context, logger log.Logger, cfg *Cfg, args Args, respCh <-chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], errCh chan error) error {
+func listenToIncomingBlocksUntilANewBlockIsReceived(importCtx, fetchCtx context.Context, logger log.Logger, cfg *Cfg, args Args, respCh <-chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], errCh chan error) error {
 	// Timer to log progress every 30 seconds
 	logTicker := time.NewTicker(30 * time.Second)
 	defer logTicker.Stop()
@@ -218,15 +246,20 @@ func listenToIncomingBlocksUntilANewBlockIsReceived(ctx context.Context, logger 
 	rejected := make(map[common.Hash]error)
 	// An index commit wakes the loop, which returns once the highest seen block is indexed.
 	indicesChanged := cfg.emitter.BlockIndicesChanged()
-	if highestSeenBlockIndexed(ctx, cfg, args.targetSlot) {
+	if highestSeenBlockIndexed(importCtx, cfg, args.targetSlot) {
 		return nil
 	}
 MainLoop:
 	for {
-		if err := retryPendingBlockWrite(ctx, cfg); err != nil {
+		if err := retryPendingBlockWrite(importCtx, cfg); err != nil {
 			return err
 		}
 		select {
+		case <-cfg.forkChoice.FastConfirmationChanged():
+			if !cfg.safeUpdatePending {
+				cfg.safeUpdatePending = true
+				break MainLoop
+			}
 		case <-presenceTicker.C:
 			// Check if the highest seen block is greater than or equal to the target slot
 			if cfg.forkChoice.HighestSeen() >= args.targetSlot {
@@ -234,20 +267,23 @@ MainLoop:
 			}
 		case <-indicesChanged:
 			indicesChanged = cfg.emitter.BlockIndicesChanged()
-			if highestSeenBlockIndexed(ctx, cfg, args.targetSlot) {
+			if highestSeenBlockIndexed(importCtx, cfg, args.targetSlot) {
 				break MainLoop
 			}
-		case <-ctx.Done():
+		case <-fetchCtx.Done():
 			// Handle context cancellation
-			return ctx.Err()
+			return fetchCtx.Err()
 		case err := <-errCh:
 			// Handle errors received on the error channel
 			return err
-		case blocks := <-respCh:
+		case blocks, ok := <-respCh:
+			if !ok {
+				return fetchCtx.Err()
+			}
 			if blocks == nil {
 				continue
 			}
-			if processChainTipBatch(ctx, cfg, args, withMissingAncestors(ctx, cfg, blocks, rejected), seenBlockRoots, rejected) {
+			if processChainTipBatch(importCtx, fetchCtx, cfg, args, withMissingAncestors(fetchCtx, cfg, blocks, rejected), seenBlockRoots, rejected) {
 				break MainLoop
 			}
 		case <-logTicker.C:
@@ -287,12 +323,14 @@ func withMissingAncestors(ctx context.Context, cfg *Cfg, batch *peers.PeeredObje
 		return batch.Data
 	}
 	// Bound each lookup to half a slot so the loop can still react to the gossip block.
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.beaconCfg.SecondsPerSlot)*time.Second/2)
+	lookupCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.beaconCfg.SecondsPerSlot)*time.Second/2)
 	defer cancel()
-	ancestors, err := fetchLinkedAncestors(ctx, cfg, batch.Peer, orphan, start)
+	ancestors, err := fetchLinkedAncestors(lookupCtx, cfg, batch.Peer, orphan, start)
 	if err != nil {
 		log.Debug("[chainTipSync] ancestor lookup failed", "peer", batch.Peer, "startSlot", start, "orphanSlot", orphan.Block.Slot, "err", err)
-		cfg.ancestorLookupFailedSlot = cfg.ethClock.GetCurrentSlot()
+		if !cfg.safeUpdatePending || ctx.Err() == nil {
+			cfg.ancestorLookupFailedSlot = cfg.ethClock.GetCurrentSlot()
+		}
 		return batch.Data
 	}
 	return append(ancestors, batch.Data...)
@@ -381,7 +419,7 @@ func firstBlockWithMissingParent(cfg *Cfg, blocks []*cltypes.SignedBeaconBlock, 
 	return nil
 }
 
-func processChainTipBatch(ctx context.Context, cfg *Cfg, args Args, blocks []*cltypes.SignedBeaconBlock, seenBlockRoots map[common.Hash]struct{}, rejected map[common.Hash]error) bool {
+func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Args, blocks []*cltypes.SignedBeaconBlock, seenBlockRoots map[common.Hash]struct{}, rejected map[common.Hash]error) bool {
 	// [GLOAS] Batch-determine and fetch parent envelopes before processing blocks.
 	envelopeRoots, batchBlockByRoot := determineParentEnvelopeRoots(cfg, blocks)
 	parentBlockByRoot := func(root common.Hash) *cltypes.SignedBeaconBlock {
@@ -394,7 +432,7 @@ func processChainTipBatch(ctx context.Context, cfg *Cfg, args Args, blocks []*cl
 		block := parentBlockByRoot(root)
 		return block, block != nil
 	})
-	envelopes, storedEnvelopeRoots := fetchParentEnvelopes(ctx, cfg, envelopeRoots, validateEnvelope)
+	envelopes, storedEnvelopeRoots := fetchParentEnvelopes(fetchCtx, cfg, envelopeRoots, validateEnvelope)
 	storedReplayRoots := storedParentReplayRoots(
 		blocks,
 		args.targetSlot,
@@ -420,14 +458,14 @@ func processChainTipBatch(ctx context.Context, cfg *Cfg, args Args, blocks []*cl
 
 	for _, block := range blocks {
 		blockRoot, _ := block.Block.HashSSZ() // Ignoring error as block would not process if HashSSZ failed
-		if !ensureAnchorEnvelopeForChild(ctx, cfg.forkChoice, func(recoveryCtx context.Context) error {
+		if !ensureAnchorEnvelopeForChild(fetchCtx, cfg.forkChoice, func(recoveryCtx context.Context) error {
 			return ensureAnchorEnvelopeOnce(recoveryCtx, cfg)
 		}, block) {
-			rejectChainTipBlock(ctx, cfg, rejected, block, blockRoot, errAnchorEnvelopeUnavailable.Error(), errAnchorEnvelopeUnavailable)
+			rejectChainTipBlock(importCtx, cfg, rejected, block, blockRoot, errAnchorEnvelopeUnavailable.Error(), errAnchorEnvelopeUnavailable)
 			continue
 		}
 		if _, ok := cfg.forkChoice.GetHeader(block.Block.ParentRoot); !ok {
-			rejectChainTipBlock(ctx, cfg, rejected, block, blockRoot, "parent not in fork graph", rejected[block.Block.ParentRoot])
+			rejectChainTipBlock(importCtx, cfg, rejected, block, blockRoot, "parent not in fork graph", rejected[block.Block.ParentRoot])
 			time.Sleep(time.Millisecond)
 			continue
 		}
@@ -449,7 +487,7 @@ func processChainTipBatch(ctx context.Context, cfg *Cfg, args Args, blocks []*cl
 			parentRoot := common.Hash(block.Block.ParentRoot)
 			if env, ok := envelopes[parentRoot]; ok {
 				_, wasStored := storedEnvelopeRoots[parentRoot]
-				envErr := cfg.forkChoice.OnExecutionPayload(ctx, env, false, canValidateGloasPayloads(cfg) && !wasStored)
+				envErr := cfg.forkChoice.OnExecutionPayload(importCtx, env, false, canValidateGloasPayloads(cfg) && !wasStored)
 				if envErr != nil {
 					log.Debug("[chainTipSync] failed to apply parent envelope", "slot", block.Block.Slot, "err", envErr)
 				}
@@ -458,8 +496,8 @@ func processChainTipBatch(ctx context.Context, cfg *Cfg, args Args, blocks []*cl
 					imported.add(parentBlock.Block.Slot)
 				}
 				if wasStored && parentEnvelopeRequired(block, parentBlock) {
-					if reason := payloadReplay.rejection(ctx, cfg, cfg.forkChoice, parentRoot, env, envErr); reason != nil {
-						rejectChainTipBlock(ctx, cfg, rejected, block, blockRoot, "parent payload not accepted", reason)
+					if reason := payloadReplay.rejection(importCtx, cfg, cfg.forkChoice, parentRoot, env, envErr); reason != nil {
+						rejectChainTipBlock(importCtx, cfg, rejected, block, blockRoot, "parent payload not accepted", reason)
 						continue
 					}
 				}
@@ -467,14 +505,14 @@ func processChainTipBatch(ctx context.Context, cfg *Cfg, args Args, blocks []*cl
 		}
 
 		// Process the block without its data; the deferred requestCustodyBackfill fetches it.
-		if err := processBlock(ctx, cfg, block, true); err != nil {
+		if err := processBlock(importCtx, cfg, block, true); err != nil {
 			if cfg.pendingBlockWrite != nil {
 				return false
 			}
 			if parentEnvelopeUnavailable(cfg, block, envelopes, parentBlockByRoot) {
-				rejectChainTipBlock(ctx, cfg, rejected, block, blockRoot, errParentEnvelopeUnavailable.Error(), errParentEnvelopeUnavailable)
+				rejectChainTipBlock(importCtx, cfg, rejected, block, blockRoot, errParentEnvelopeUnavailable.Error(), errParentEnvelopeUnavailable)
 			} else {
-				rejectChainTipBlock(ctx, cfg, rejected, block, blockRoot, "process block failed", err)
+				rejectChainTipBlock(importCtx, cfg, rejected, block, blockRoot, "process block failed", err)
 			}
 			if rememberBlockAfterProcess(err) {
 				seenBlockRoots[blockRoot] = struct{}{}
@@ -901,12 +939,17 @@ type envelopeStatusReader interface {
 	HasEnvelope(common.Hash) bool
 	IsEnvelopeRejected(common.Hash) bool
 	IsBlockInvalid(common.Hash) bool
+	GetRecentExecutionPayloadStatusByRoot(common.Hash) (execution_client.PayloadStatus, bool)
 }
 
 // envelopeResolved reports whether fetching or waiting for an envelope can stop.
 // This includes terminal failures and stored envelopes that still need execution validation.
 func envelopeResolved(store envelopeStatusReader, root common.Hash) bool {
-	return store.HasEnvelope(root) || store.IsEnvelopeRejected(root) || store.IsBlockInvalid(root)
+	if store.HasEnvelope(root) || store.IsEnvelopeRejected(root) || store.IsBlockInvalid(root) {
+		return true
+	}
+	status, _ := store.GetRecentExecutionPayloadStatusByRoot(root)
+	return status == execution_client.PayloadStatusInvalidated
 }
 
 type selectedHeadEnvelopeStore interface {
@@ -1101,13 +1144,13 @@ type gloasPayloadValidator interface {
 }
 
 type gloasPayloadRetryResultStore interface {
-	MarkPayloadStatusAndGasLimitIfRetained(common.Hash, common.Hash, execution_client.PayloadStatus, uint64) (execution_client.PayloadStatus, bool)
+	RecordGloasPayloadResult(common.Hash, *cltypes.Eth1Block, execution_client.PayloadStatus, error) (execution_client.PayloadStatus, bool)
 	RequeuePendingELPayload(forkchoice.PendingELPayload)
-	RejectEnvelope(common.Hash)
 }
 
 type storedParentPayloadStore interface {
 	gloasPayloadRetryResultStore
+	RestoreGloasPayloadStatus(common.Hash, *cltypes.Eth1Block, execution_client.PayloadStatus) (execution_client.PayloadStatus, bool)
 	HasEnvelope(common.Hash) bool
 	GetRecentExecutionPayloadStatusByRoot(common.Hash) (execution_client.PayloadStatus, bool)
 	GetBlock(common.Hash) (*cltypes.SignedBeaconBlock, bool)
@@ -1178,12 +1221,7 @@ func ensureStoredParentPayloadAccepted(
 	if status, ok := store.GetRecentExecutionPayloadStatusByRoot(root); ok {
 		switch status {
 		case execution_client.PayloadStatusNotValidated, execution_client.PayloadStatusValidated:
-			return acceptedParentPayloadStatus(store.MarkPayloadStatusAndGasLimitIfRetained(
-				root,
-				envelope.Message.Payload.BlockHash,
-				status,
-				envelope.Message.Payload.GasLimit,
-			))
+			return acceptedParentPayloadStatus(store.RestoreGloasPayloadStatus(root, envelope.Message.Payload, status))
 		case execution_client.PayloadStatusInvalidated:
 			return errors.New("parent payload invalid")
 		}
@@ -1192,12 +1230,7 @@ func ensureStoredParentPayloadAccepted(
 		return errors.New("parent envelope not stored")
 	}
 	if !canValidateGloasPayloads(cfg) {
-		return acceptedParentPayloadStatus(store.MarkPayloadStatusAndGasLimitIfRetained(
-			root,
-			envelope.Message.Payload.BlockHash,
-			execution_client.PayloadStatusNotValidated,
-			envelope.Message.Payload.GasLimit,
-		))
+		return acceptedParentPayloadStatus(store.RestoreGloasPayloadStatus(root, envelope.Message.Payload, execution_client.PayloadStatusNotValidated))
 	}
 	block, ok := store.GetBlock(root)
 	if !ok || block == nil || block.Block == nil {
@@ -1241,7 +1274,6 @@ func acceptedParentPayloadStatus(status execution_client.PayloadStatus, recorded
 }
 
 // recordGloasPayloadRetryResult records validation results for retained roots and requeues retryable payloads.
-// A blob mismatch rejects only the beacon root, preserving verdicts cached by execution hash.
 func recordGloasPayloadRetryResult(
 	store gloasPayloadRetryResultStore,
 	payload forkchoice.PendingELPayload,
@@ -1253,12 +1285,8 @@ func recordGloasPayloadRetryResult(
 		return execution_client.PayloadStatusNone, false
 	}
 	beaconRoot := payload.Envelope.Message.BeaconBlockRoot
-	if errors.Is(validationErr, misc.ErrMismatchBlobHashes) {
-		store.RejectEnvelope(beaconRoot)
-		return execution_client.PayloadStatusNone, false
-	}
 	executionPayload := payload.Envelope.Message.Payload
-	status, recorded := store.MarkPayloadStatusAndGasLimitIfRetained(beaconRoot, executionPayload.BlockHash, answer, executionPayload.GasLimit)
+	status, recorded := store.RecordGloasPayloadResult(beaconRoot, executionPayload, answer, validationErr)
 	pending := status == execution_client.PayloadStatusNone || status == execution_client.PayloadStatusNotValidated
 	if recorded && pending && !notValidatedBelowDepth(answer, status, executionPayload.BlockNumber, depth) {
 		store.RequeuePendingELPayload(payload)
@@ -1355,15 +1383,6 @@ func retryGloasPayloadWithEL(ctx context.Context, cfg *Cfg, block *cltypes.Signe
 	}
 	parentRoot := block.Block.ParentRoot
 	return cfg.gloasPayloadValidator.NewPayloadWithAdmission(ctx, envelope.Message.Payload, &parentRoot, versionedHashes, executionRequestsList)
-}
-
-func isGloasPayloadKnownInvalid(cfg *Cfg, envelope *cltypes.SignedExecutionPayloadEnvelope) bool {
-	executionBlockHash, ok := gloasEnvelopePayloadHash(envelope)
-	if !ok {
-		return false
-	}
-	status, ok := cfg.forkChoice.GetRecentExecutionPayloadStatus(executionBlockHash)
-	return ok && status == execution_client.PayloadStatusInvalidated
 }
 
 func drainPendingGloasPayloads(ctx context.Context, cfg *Cfg) {
@@ -1541,13 +1560,14 @@ func verifyUnverifiedGloasPayloads(ctx context.Context, cfg *Cfg) {
 			log.Debug("[chainTipSync] failed to read GLOAS envelope for verification sweep", "slot", item.block.Block.Slot, "blockRoot", item.root, "err", err)
 			return continueGloasVerificationAfterItemFailure(ctx, &completeBatch)
 		}
-		execHash, ok := gloasEnvelopePayloadHash(envelope)
+		executionBlockHash, ok := gloasEnvelopePayloadHash(envelope)
 		if !ok {
 			log.Warn("[chainTipSync] missing GLOAS envelope payload during verification sweep", "slot", item.block.Block.Slot, "blockRoot", item.root)
 			return continueGloasVerificationAfterItemFailure(ctx, &completeBatch)
 		}
-		if isGloasPayloadKnownInvalid(cfg, envelope) {
-			cfg.forkChoice.MarkPayloadStatusAndGasLimitIfRetained(item.root, execHash, execution_client.PayloadStatusInvalidated, envelope.Message.Payload.GasLimit)
+		cachedStatus, known := cfg.forkChoice.GetRecentExecutionPayloadStatus(executionBlockHash)
+		if known && cachedStatus == execution_client.PayloadStatusInvalidated {
+			cfg.forkChoice.RecordGloasPayloadResult(item.root, envelope.Message.Payload, execution_client.PayloadStatusInvalidated, nil)
 			return true
 		}
 		answer, err := retryGloasPayloadWithEL(ctx, cfg, item.block, envelope)
@@ -1640,12 +1660,7 @@ func retryUnverifiedAnchorPayload(ctx context.Context, cfg *Cfg) {
 	if err != nil {
 		log.Warn("[chainTipSync] anchor payload NewPayload retry failed", "anchorRoot", anchorRoot, "status", answer, "err", err)
 	}
-	status, recorded := cfg.forkChoice.MarkPayloadStatusAndGasLimitIfRetained(
-		anchorRoot,
-		envelope.Message.Payload.BlockHash,
-		answer,
-		envelope.Message.Payload.GasLimit,
-	)
+	status, recorded := cfg.forkChoice.RecordGloasPayloadResult(anchorRoot, envelope.Message.Payload, answer, err)
 	if !recorded {
 		return
 	}
@@ -1712,6 +1727,10 @@ func chainTipSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) e
 	}
 
 	if args.seenSlot >= args.targetSlot {
+		if cfg.pendingTipFetch != nil {
+			cfg.pendingTipFetch.cancel()
+			cfg.pendingTipFetch = nil
+		}
 		// [GLOAS] Wait for the head's execution payload envelope before proceeding to ForkChoice.
 		// The block was already processed by gossip during SleepForSlot, but the envelope
 		// may still be in-flight. Without this, FCU sends the parent's execution hash.
@@ -1730,6 +1749,7 @@ func chainTipSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) e
 			}
 			if canValidateGloasPayloads(cfg) {
 				verifyCtx, cancelVerify := context.WithTimeout(ctx, gloasPayloadRetryBudget)
+				cfg.forkChoice.ProcessPendingExecutionPayloadEnvelope(verifyCtx, headRoot, true)
 				verifyUnverifiedGloasPayloads(verifyCtx, cfg)
 				cancelVerify()
 			}
@@ -1764,14 +1784,31 @@ func chainTipSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) e
 		"targetSlot", args.targetSlot,
 		"requestedSlots", totalRequest,
 	)
-	respCh := make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 1024)
-	errCh := make(chan error)
+	importCtx, cancel := context.WithTimeout(ctx, chainTipTimeout)
+	defer cancel()
+	fetch := cfg.pendingTipFetch
+	cfg.pendingTipFetch = nil
+	if fetch == nil {
+		fetch = startChainTipFetch(ctx, cfg, args)
+	}
+	defer func() {
+		if cfg.pendingTipFetch == nil {
+			fetch.cancel()
+		}
+	}()
+	waitCtx := importCtx
+	if cfg.safeUpdatePending {
+		var stopWait context.CancelFunc
+		waitCtx, stopWait = context.WithTimeout(importCtx, sleepForSlotRewakeInterval)
+		defer stopWait()
+	}
 
-	// 25 seconds is a good timeout for this
-	ctx, cn := context.WithTimeout(ctx, 25*time.Second)
-	defer cn()
-
-	go startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, args, respCh, errCh)
-
-	return listenToIncomingBlocksUntilANewBlockIsReceived(ctx, logger, cfg, args, respCh, errCh)
+	err = listenToIncomingBlocksUntilANewBlockIsReceived(importCtx, waitCtx, logger, cfg, args, fetch.blocks, fetch.errors)
+	if cfg.safeUpdatePending && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		if waitCtx.Err() == context.DeadlineExceeded && importCtx.Err() == nil {
+			cfg.pendingTipFetch = fetch
+		}
+		return nil
+	}
+	return err
 }

@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcache"
@@ -225,9 +226,10 @@ var (
 // and then applies the remaining flags defined in this package.
 //
 // After this function returns, the config is fully populated from CLI flags.
-func BuildEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeCfg *nodecfg.Config, cfg *ethconfig.Config, logger log.Logger) {
-	utils.SetEthConfig(nodeCtx, ctx, nodeCfg, cfg, logger)
+func BuildEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeCfg *nodecfg.Config, cfg *ethconfig.Config, logger log.Logger) *downloadercfg.Cfg {
+	downloaderCfg := utils.SetEthConfig(nodeCtx, ctx, nodeCfg, cfg, logger)
 	applyRemainingEthFlags(ctx, cfg, logger)
+	return downloaderCfg
 }
 
 func applyRemainingEthFlags(ctx *cli.Command, cfg *ethconfig.Config, logger log.Logger) {
@@ -311,14 +313,6 @@ func applyRemainingEthFlags(ctx *cli.Command, cfg *ethconfig.Config, logger log.
 		} else {
 			cfg.BadBlockHash = common.BytesToHash(bytes)
 		}
-	}
-
-	if ctx.Bool(utils.DisableIPV6.Name) {
-		cfg.Downloader.ClientConfig.DisableIPv6 = true
-	}
-
-	if ctx.Bool(utils.DisableIPV4.Name) {
-		cfg.Downloader.ClientConfig.DisableIPv4 = true
 	}
 
 	if ctx.Bool(utils.ChaosMonkeyFlag.Name) {
