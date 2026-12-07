@@ -1022,6 +1022,16 @@ func (sdc *SharedDomainsCommitmentContext) LatestCommitmentState(trieContext *Tr
 	return blockNum, txNum, bytes.Clone(state), nil
 }
 
+func OtherTrieMismatch(v3 bool) (mismatch, selected, selectHeld string) {
+	held, selected, flag := "legacy commitment", "commitment v3", "--experimental.commitment-v3=false"
+	if !v3 {
+		held, selected, flag = "commitment v3", "legacy commitment", "--experimental.commitment-v3"
+	}
+	mismatch = fmt.Sprintf("%s state, but the %s trie is selected", held, selected)
+	selectHeld = fmt.Sprintf("select the %s trie with %s (erigon seg and the other tools: ERIGON_COMMITMENT_V3=%t, or COMMITMENT_V3=%t where it is set)", held, flag, !v3, !v3)
+	return mismatch, selected, selectHeld
+}
+
 // SeekCommitment searches for last encoded state from DomainCommitted
 // and if state found, sets it up to current domain
 func (sdc *SharedDomainsCommitmentContext) SeekCommitment(ctx context.Context, tx kv.TemporalTx) (txNum, blockNum uint64, err error) {
@@ -1038,16 +1048,18 @@ func (sdc *SharedDomainsCommitmentContext) SeekCommitment(ctx context.Context, t
 		}
 		return txNum, blockNum, nil
 	}
-	otherKey, otherErr := commitment.KeyCommitmentV3State, "the datadir holds commitment v3 records: start erigon with --experimental.commitment-v3 (other tools: ERIGON_COMMITMENT_V3=true)"
-	if sdc.patriciaTrie.Variant() == commitment.VariantCommitmentV3 {
-		otherKey, otherErr = KeyCommitmentState, "commitment v3 is enabled, but the datadir holds legacy commitment: convert it with `integration commitment convert --v3` first, or start erigon with --experimental.commitment-v3=false (other tools: ERIGON_COMMITMENT_V3=false)"
+	v3 := sdc.patriciaTrie.Variant() == commitment.VariantCommitmentV3
+	otherKey := commitment.KeyCommitmentV3State
+	if v3 {
+		otherKey = KeyCommitmentState
 	}
 	other, _, err := tx.GetLatest(kv.CommitmentDomain, otherKey, kv.GetLatestOptions{})
 	if err != nil {
 		return 0, 0, err
 	}
 	if len(other) > 0 {
-		return 0, 0, errors.New(otherErr)
+		mismatch, _, selectHeld := OtherTrieMismatch(v3)
+		return 0, 0, fmt.Errorf("the datadir holds %s: %s", mismatch, selectHeld)
 	}
 	// handle case when we have no commitment, but have executed blocks
 	bnBytes, err := tx.GetOne(kv.SyncStageProgress, []byte("Execution"))
