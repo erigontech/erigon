@@ -216,8 +216,9 @@ type elColumnsPublisher interface {
 	ClaimColumns(sidecars []*cltypes.DataColumnSidecar) (publish func(context.Context))
 }
 
-// ParentEnvelopeFetcher fetches and validates the execution payload envelope of a beacon block root from peers.
-type ParentEnvelopeFetcher func(ctx context.Context, root common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error)
+// ParentEnvelopeFetcher fetches the execution payload envelope of a beacon block root from peers and returns the
+// first response that validate accepts.
+type ParentEnvelopeFetcher func(ctx context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, error)
 
 type blockService struct {
 	forkchoiceStore      forkchoice.ForkChoiceStorage
@@ -347,15 +348,27 @@ func (b *blockService) fetchParentEnvelopeAsync(root common.Hash) {
 			delete(b.envelopeFetches, root)
 			b.envelopeFetchMu.Unlock()
 		}()
-		envelope, err := b.fetchParentEnvelope(b.fetchCtx, root)
+		envelope, err := b.fetchParentEnvelope(b.fetchCtx, root, b.validateFetchedEnvelope)
 		if err != nil || envelope == nil {
 			log.Debug("Failed to fetch parent envelope by root", "root", root, "err", err)
 			return
 		}
-		if err := b.forkchoiceStore.OnExecutionPayload(b.fetchCtx, envelope, true, b.engine != nil); err != nil {
+		b.emitter.NotifyEnvelopeArrived(root)
+		ctx, cancel := context.WithTimeout(b.fetchCtx, executionPayloadImportTimeout)
+		defer cancel()
+		if err := b.forkchoiceStore.OnExecutionPayload(ctx, envelope, true, b.engine != nil); err != nil {
 			log.Debug("Failed to apply fetched parent envelope", "root", root, "err", err)
 		}
 	}()
+}
+
+// validateFetchedEnvelope accepts an envelope whose block state is unavailable, so OnExecutionPayload can queue it
+// as pending as it does for gossip.
+func (b *blockService) validateFetchedEnvelope(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+	if err := b.forkchoiceStore.ValidateExecutionPayloadEnvelopeForGossip(envelope); !errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable) {
+		return err
+	}
+	return nil
 }
 
 func (b *blockService) Names() []string {
