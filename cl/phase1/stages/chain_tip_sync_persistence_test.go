@@ -232,9 +232,30 @@ func TestForwardSyncDoesNotCollectABlockForkChoiceIgnored(t *testing.T) {
 	cfg.blockCollector = collector
 	block.Block.Slot = cfg.forkChoice.AnchorSlot()
 
-	_, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
+	progress, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
 	require.NoError(t, err)
 	require.Zero(t, collector.calls)
+	require.Equal(t, block.Block.Slot-1, progress)
+}
+
+func TestForwardSyncProgressWithMissingParent(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	start := f.parent.Block.Slot
+	first, _ := f.child(f.parent, start+1)
+	missing, _ := f.child(first, start+2)
+	orphan, _ := f.child(missing, start+3)
+	last, _ := f.child(first, start+4)
+	f.tickTo(last.Block.Slot)
+
+	process := func(from uint64, blocks ...*cltypes.SignedBeaconBlock) uint64 {
+		t.Helper()
+		progress, err := processDownloadedBlockBatches(t.Context(), log.Root(), f.cfg, from, false, blocks, nil)
+		require.NoError(t, err)
+		return progress
+	}
+	require.Equal(t, start, process(start, orphan))
+	require.Equal(t, first.Block.Slot, process(start, first, orphan))
+	require.Equal(t, last.Block.Slot, process(first.Block.Slot, orphan, last))
 }
 
 type cancelingBlockCollector struct {

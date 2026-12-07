@@ -1132,6 +1132,57 @@ func TestSendBeaconBlocksByRangeReqRejectsForkSchemaSlotMismatch(t *testing.T) {
 	require.Equal(t, []uint64{communication.MaxWireResponseBytes(int(clparams.MaxPayloadSize), 1)}, sentinel.maxResponseBytes)
 }
 
+func TestBeaconBlocksByRangeResponseSlots(t *testing.T) {
+	client, digest := testClient(t, clparams.FuluVersion)
+	start := client.beaconConfig.FuluForkEpoch*client.beaconConfig.SlotsPerEpoch + 1
+	const count = 3
+	for _, tc := range []struct {
+		name     string
+		start    uint64
+		slots    []uint64
+		directed bool
+		valid    bool
+	}{
+		{name: "before start", start: start, slots: []uint64{start - 1}},
+		{name: "at exclusive end", start: start, slots: []uint64{start, start + count}, directed: true},
+		{name: "skipped slot", start: start, slots: []uint64{start, start + count - 1}, valid: true},
+		{name: "last representable slot", start: math.MaxUint64 - 2, slots: []uint64{math.MaxUint64}, directed: true, valid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var response bytes.Buffer
+			for i, slot := range tc.slots {
+				if i > 0 {
+					require.NoError(t, response.WriteByte(0))
+				}
+				block := cltypes.NewSignedBeaconBlock(client.beaconConfig, clparams.FuluVersion)
+				block.Block.Slot = slot
+				require.NoError(t, ssz_snappy.EncodeAndWrite(&response, block, digest[:]...))
+			}
+			sentinel := &blockResponseSentinel{response: response.Bytes()}
+			client.sentinel = sentinel
+			var blocks []*cltypes.SignedBeaconBlock
+			var err error
+			peer := "directed-peer"
+			if tc.directed {
+				blocks, err = client.SendBeaconBlocksByRangeReqToPeer(t.Context(), peer, tc.start, count)
+			} else {
+				blocks, peer, err = client.SendBeaconBlocksByRangeReq(t.Context(), tc.start, count)
+				require.Equal(t, "malicious-peer", peer)
+			}
+			if tc.valid {
+				require.NoError(t, err)
+				require.Len(t, blocks, len(tc.slots))
+				require.Equal(t, []string{peer}, sentinel.rewardedPeers)
+				return
+			}
+			require.ErrorIs(t, err, ErrInvalidResponse)
+			require.Nil(t, blocks)
+			require.Equal(t, peer, sentinel.bannedPeer)
+			require.Empty(t, sentinel.rewardedPeers)
+		})
+	}
+}
+
 func TestSendBeaconBlocksByRangeReqRejectsDanglingResponseCodeWithoutPartialResult(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.InitializeForkSchedule()
@@ -1308,6 +1359,15 @@ func TestDecodedDataAnswerRewardsThePeer(t *testing.T) {
 		_, _ = client.SendBeaconBlocksByRangeReqToPeer(t.Context(), "peer", slot, 1)
 		require.Equal(t, tc.rewarded, sentinel.rewardedPeers, tc.name)
 	}
+
+	blockRoot, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	blockSentinel := &blockResponseSentinel{response: valid.Bytes()}
+	blockClient := &BeaconRpcP2P{ctx: t.Context(), sentinel: blockSentinel, beaconConfig: &cfg, ethClock: clock}
+	blocks, blockPeer, err := blockClient.SendBeaconBlocksByRootReq(t.Context(), [][32]byte{blockRoot})
+	require.NoError(t, err)
+	require.Len(t, blocks, 1)
+	require.Equal(t, []string{blockPeer}, blockSentinel.rewardedPeers)
 
 	denebDigest, err := clock.ComputeForkDigest(cfg.DenebForkEpoch)
 	require.NoError(t, err)
