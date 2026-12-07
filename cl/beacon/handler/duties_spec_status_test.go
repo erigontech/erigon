@@ -1579,3 +1579,73 @@ func testHistoricalProposerDutiesForWholeMissedEpoch(t *testing.T, replay bool) 
 		require.Equal(t, wantStatus, status, body)
 	}
 }
+
+func TestHistoricalProposerDutiesForWholeMissedEpochArchiveOff(t *testing.T) {
+	db, _, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	fcu.FinalizedSlotVal = 159
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return state_accessors.SetStateProcessingProgress(tx, 160)
+	}))
+	mockBlocks := h.blockReader.(*tests.MockBlockReader)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		require.NoError(t, tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(95)))
+		for slot := uint64(128); slot < 160; slot++ {
+			delete(mockBlocks.U, slot)
+			if err := tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(slot)); err != nil {
+				return err
+			}
+			if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(slot)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	table := loadHistoricalDutiesTable(t, db, false, false)
+	h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, h.blockReader, table, preState, nil, h.syncedData)
+	for _, version := range []string{"v1", "v2"} {
+		status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/"+version+"/validator/duties/proposer/4", "")
+		require.Equal(t, http.StatusBadRequest, status, body)
+	}
+}
+
+func TestHistoricalProposerDutiesForWholeMissedEpochMissingDump(t *testing.T) {
+	for _, replay := range []bool{true, false} {
+		t.Run(fmt.Sprintf("replay %t", replay), func(t *testing.T) {
+			db, _, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+			fcu.FinalizedSlotVal = 159
+			mockBlocks := h.blockReader.(*tests.MockBlockReader)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				if err := state_accessors.SetStateProcessingProgress(tx, 160); err != nil {
+					return err
+				}
+				if err := tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(95)); err != nil {
+					return err
+				}
+				if err := tx.Delete(kv.EffectiveBalancesDump, base_encoding.Encode64ToBytes4(0)); err != nil {
+					return err
+				}
+				for slot := uint64(128); slot < 160; slot++ {
+					delete(mockBlocks.U, slot)
+					if err := tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(slot)); err != nil {
+						return err
+					}
+					if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(slot)); err != nil {
+						return err
+					}
+				}
+				return nil
+			}))
+			table := loadHistoricalDutiesTable(t, db, true, replay)
+			h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, h.blockReader, table, preState, nil, h.syncedData)
+			want := http.StatusInternalServerError
+			if !replay {
+				want = http.StatusBadRequest
+			}
+			for _, version := range []string{"v1", "v2"} {
+				status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/"+version+"/validator/duties/proposer/4", "")
+				require.Equal(t, want, status, body)
+				require.Contains(t, body, "dump not found")
+			}
+		})
+	}
+}

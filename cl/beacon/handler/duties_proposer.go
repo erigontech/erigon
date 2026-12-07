@@ -412,8 +412,11 @@ func (a *ApiHandler) proposerDutiesForMissedEpoch(ctx context.Context, tx kv.Tx,
 	}
 	priorState, err := a.stateReader.ReadHistoricalState(ctx, tx, *slot)
 	if err != nil {
-		if errors.Is(err, state_accessors.ErrValidatorTableBehind) {
+		if errors.Is(err, state_accessors.ErrValidatorTableBehind) || errors.Is(err, state_accessors.ErrValidatorTableHistoryDisabled) {
 			return nil, a.missingValidatorTableCoverage(epoch, *slot)
+		}
+		if errors.Is(err, historical_states_reader.ErrDumpNotFound) {
+			return nil, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), err)
 		}
 		return nil, err
 	}
