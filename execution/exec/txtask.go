@@ -70,6 +70,10 @@ type TxResult struct {
 	// means every read was settled.
 	Dep int
 
+	// FinalPrefixValid means the worker validated TxIn after every lower tx had committed and with every
+	// origin read seeded, so nothing the verdict depends on can change before the apply loop takes it.
+	FinalPrefixValid bool
+
 	// Duration is the wall-clock time the worker spent in Execute, for the
 	// parallel executor's occupancy accounting and per-tx profiling.
 	Duration time.Duration

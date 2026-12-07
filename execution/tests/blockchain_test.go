@@ -36,6 +36,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/u256"
@@ -2494,20 +2495,24 @@ func TestBlockEndSyscallLogsReachLogIndexes(t *testing.T) {
 	}
 }
 
-// TestParallelStepEdgeFoldsMatchSerial builds BAL blocks of transfers, deploys and storage writes with a tiny
-// step size, so every block crosses several mid-block step edges. The parallel executor must reproduce the roots
-// the serial block generator computed.
+// TestParallelStepEdgeFoldsMatchSerial builds blocks of transfers, deploys and storage writes, with and without a
+// BAL, with a tiny step size, so every block crosses several mid-block step edges. The parallel executor must
+// reproduce the roots the serial block generator computed.
 func TestParallelStepEdgeFoldsMatchSerial(t *testing.T) {
 	prevWorkers := ethconfig.Defaults.Sync.ExecWorkerCount
 	t.Cleanup(func() { ethconfig.Defaults.Sync.ExecWorkerCount = prevWorkers })
+	// Asserts check every worker verdict the apply loop takes against a full validation.
+	prevAssert := dbg.AssertEnabled
+	dbg.AssertEnabled = true
+	t.Cleanup(func() { dbg.AssertEnabled = prevAssert })
 
-	counter := []byte{byte(vm.PUSH1), 0, byte(vm.SLOAD), byte(vm.PUSH1), 1, byte(vm.ADD), byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.STOP)}
+	counter := slowCounterCode
 	deployCode := append([]byte{byte(vm.PUSH1), byte(len(counter)), byte(vm.PUSH1), 12, byte(vm.PUSH1), 0, byte(vm.CODECOPY), byte(vm.PUSH1), byte(len(counter)), byte(vm.PUSH1), 0, byte(vm.RETURN)}, counter...)
-	config := libchain.AllProtocolChanges
 	gasPrice := uint256.NewInt(10_000_000_000)
-	for seed := range 16 {
-		t.Run(fmt.Sprint("seed=", seed), func(t *testing.T) {
-			rng := rand.New(rand.NewPCG(uint64(seed), 3125))
+	for seed := range 32 {
+		bal := seed < 16
+		t.Run(fmt.Sprint("seed=", seed, "/bal=", bal), func(t *testing.T) {
+			rng := rand.New(rand.NewPCG(uint64(seed%16), 3125))
 			keys := make([]*ecdsa.PrivateKey, 8)
 			alloc := types.GenesisAlloc{}
 			for i := range keys {
@@ -2521,10 +2526,20 @@ func TestParallelStepEdgeFoldsMatchSerial(t *testing.T) {
 				keys[i] = key
 				alloc[crypto.PubkeyToAddress(key.PublicKey)] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
 			}
+			config := libchain.TestChainOsakaConfig
+			if bal {
+				config = libchain.AllProtocolChanges
+			}
 			ethconfig.Defaults.Sync.ExecWorkerCount = 4
-			m := execmoduletester.New(t, execmoduletester.WithKey(keys[0]),
+			opts := []execmoduletester.Option{
+				execmoduletester.WithKey(keys[0]),
 				execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc, GasLimit: 60_000_000}),
-				execmoduletester.WithExperimentalBAL(), execmoduletester.WithStepSize(8))
+				execmoduletester.WithStepSize(8),
+			}
+			if bal {
+				opts = append(opts, execmoduletester.WithExperimentalBAL())
+			}
+			m := execmoduletester.New(t, opts...)
 			signer := types.LatestSignerForChainID(config.ChainID)
 			nonces := make([]uint64, len(keys))
 			var deployed []common.Address
@@ -2547,6 +2562,84 @@ func TestParallelStepEdgeFoldsMatchSerial(t *testing.T) {
 						txn = types.NewTransaction(nonces[s], to, uint256.NewInt(uint64(rng.IntN(3))), 300_000, gasPrice, nil)
 					}
 					signed, err := types.SignTx(txn, *signer, keys[s])
+					require.NoError(t, err)
+					b.AddTx(signed)
+					nonces[s]++
+				}
+			})
+			require.NoError(t, err)
+			for i := range chainPack.Blocks {
+				for _, r := range chainPack.Receipts[i] {
+					require.Equal(t, types.ReceiptStatusSuccessful, r.Status)
+				}
+			}
+			require.NoError(t, m.InsertChain(chainPack))
+		})
+	}
+}
+
+// slowCounterCode increments slot 0 with a 2048-step loop between the read and the write, so runs of the txs that
+// call it overlap.
+var slowCounterCode = []byte{
+	byte(vm.PUSH1), 0, byte(vm.SLOAD), byte(vm.PUSH2), 0x08, 0x00,
+	byte(vm.JUMPDEST), byte(vm.PUSH1), 1, byte(vm.SWAP1), byte(vm.SUB), byte(vm.DUP1), byte(vm.PUSH1), 6, byte(vm.JUMPI),
+	byte(vm.POP), byte(vm.PUSH1), 1, byte(vm.ADD), byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.STOP),
+}
+
+// TestParallelCounterChainMatchesSerial chains every tx through one counter slot, and through a second slot that
+// copies the counter, so a run that read an earlier run of its writer must run again, and so must its readers.
+func TestParallelCounterChainMatchesSerial(t *testing.T) {
+	prevWorkers := ethconfig.Defaults.Sync.ExecWorkerCount
+	t.Cleanup(func() { ethconfig.Defaults.Sync.ExecWorkerCount = prevWorkers })
+	// Asserts check every worker verdict the apply loop takes against a full validation.
+	prevAssert := dbg.AssertEnabled
+	dbg.AssertEnabled = true
+	t.Cleanup(func() { dbg.AssertEnabled = prevAssert })
+
+	counter, copier := common.HexToAddress("0xc0"), common.HexToAddress("0xc1")
+	// copier calls the counter, then adds its own balance to its slot 0, so the value sent to it chains its balance too.
+	counterCode := slowCounterCode
+	copierCode := []byte{
+		byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0,
+		byte(vm.PUSH20),
+	}
+	copierCode = append(copierCode, counter[:]...)
+	copierCode = append(copierCode, byte(vm.GAS), byte(vm.CALL), byte(vm.POP),
+		byte(vm.PUSH1), 0, byte(vm.SLOAD), byte(vm.SELFBALANCE), byte(vm.ADD), byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.STOP))
+	gasPrice := uint256.NewInt(10_000_000_000)
+	for _, bal := range []bool{false, true} {
+		t.Run(fmt.Sprint("bal=", bal), func(t *testing.T) {
+			keys := make([]*ecdsa.PrivateKey, 12)
+			alloc := types.GenesisAlloc{counter: {Code: counterCode}, copier: {Code: copierCode}}
+			for i := range keys {
+				key, err := crypto.GenerateKey()
+				require.NoError(t, err)
+				keys[i] = key
+				alloc[crypto.PubkeyToAddress(key.PublicKey)] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
+			}
+			config := libchain.TestChainOsakaConfig
+			if bal {
+				config = libchain.AllProtocolChanges
+			}
+			ethconfig.Defaults.Sync.ExecWorkerCount = 4
+			opts := []execmoduletester.Option{
+				execmoduletester.WithKey(keys[0]),
+				execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc, GasLimit: 60_000_000}),
+			}
+			if bal {
+				opts = append(opts, execmoduletester.WithExperimentalBAL())
+			}
+			m := execmoduletester.New(t, opts...)
+			signer := types.LatestSignerForChainID(config.ChainID)
+			nonces := make([]uint64, len(keys))
+			chainPack, err := m.GenerateChain(3, func(_ int, b *blockgen.BlockGen) {
+				for i := range 60 {
+					s := i % len(keys)
+					to, value := counter, uint64(0)
+					if i%3 == 2 {
+						to, value = copier, uint64(i)
+					}
+					signed, err := types.SignTx(types.NewTransaction(nonces[s], to, uint256.NewInt(value), 200_000, gasPrice, nil), *signer, keys[s])
 					require.NoError(t, err)
 					b.AddTx(signed)
 					nonces[s]++

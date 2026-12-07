@@ -405,6 +405,24 @@ func (vm *VersionMap) LoadOriginAccount(addr accounts.Address) (*accounts.Accoun
 	return m.Load(addr)
 }
 
+// OriginSeeded reports whether every read in rs that the origin layer answers is already seeded there.
+// The layer is write-once, so a later seeding cannot change a verdict on such a read set.
+func (vm *VersionMap) OriginSeeded(rs ReadSet) bool {
+	for a, tr := range rs.address {
+		if _, ok := vm.LoadOriginAccount(a); !ok && tr.Source != MapRead {
+			return false
+		}
+	}
+	for a, inner := range rs.storage {
+		for k, tr := range inner {
+			if _, ok := vm.LoadOriginStorage(a, k); !ok && tr.Source != MapRead {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // StoreOriginStorage records the committed base slot value write-once.
 func (vm *VersionMap) StoreOriginStorage(addr accounts.Address, key accounts.StorageKey, val uint256.Int) {
 	lazyMap(&vm.originStorage).LoadOrStore(originStorageKey{addr, key}, val)

@@ -3084,6 +3084,21 @@ func (be *blockExecutor) validateNow(txIdx int) bool {
 	return be.blockState.Validate(txIdx, be.blockIO)
 }
 
+// verdict validates tx's read set, or takes the worker's verdict when the worker checked it on the committed
+// prefix and no later write flagged tx.
+func (be *blockExecutor) verdict(tx int, r *execResult) (bool, int) {
+	txIdx := r.Version().TxIndex
+	if !r.FinalPrefixValid || be.revalidate[tx] {
+		return be.validateWithBlocker(txIdx)
+	}
+	if dbg.AssertEnabled {
+		if valid, _ := be.validateWithBlocker(txIdx); !valid {
+			panic(fmt.Sprintf("block %d tx %d: worker verdict on the committed prefix is valid, apply loop finds it stale", be.blockNum, tx))
+		}
+	}
+	return true, -1
+}
+
 func (be *blockExecutor) validateWithBlocker(txIdx int) (bool, int) {
 	stale, blocker, scanned := be.staleReadSet(txIdx, be.blockIO.ReadSet(txIdx))
 	if !scanned || blocker < 0 {
@@ -3144,9 +3159,7 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 			txResult := be.results[tx]
 			txVersion := txResult.TxTask.Version()
 
-			// Validation is unconditional: a verdict also depends on the unstamped origin layer, so a quiet
-			// write stamp does not imply an unchanged read set.
-			valid, blocker := be.validateWithBlocker(txVersion.TxIndex)
+			valid, blocker := be.verdict(tx, txResult)
 
 			if valid {
 				// A regular OCC tx's writes go Validated here, not Done: a reader

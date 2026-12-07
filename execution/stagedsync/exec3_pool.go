@@ -228,6 +228,7 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 			}
 			pt.next = psRun
 		case psRecheck:
+			finalPrefix := be.frontier() >= tv.Index-1
 			valid, _, blocker, scanned := be.selfLoopEvaluate(tv, pt.result)
 			if !valid {
 				p.pe.reruns[rerunPoolInvalid].Add(1)
@@ -236,6 +237,7 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 				}
 				continue
 			}
+			pt.result.FinalPrefixValid = finalPrefix && be.blockState.OriginSeeded(pt.result.TxIn)
 			if !pt.publish(p) {
 				return
 			}

@@ -700,3 +700,59 @@ func TestValidateNowWaitsForTheWriterThatDroppedTheRead(t *testing.T) {
 	require.False(t, valid)
 	require.Equal(t, 2, blocker, "a read whose writer dropped the write must wait for that writer")
 }
+
+func TestVerdictTakesTheWorkerVerdictOnlyWhenNothingFlaggedTheTx(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xaa"))
+	for _, tc := range []struct {
+		name        string
+		finalPrefix bool
+		dirty       bool
+		wantValid   bool
+	}{
+		{"worker checked before the prefix committed", false, false, false},
+		{"worker verdict, then a write flagged the tx", true, true, false},
+		{"worker verdict on the committed prefix", true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be := newDetExecutor(t, 4)
+			reads := state.ReadSet{}
+			reads.SetHeader(addr, state.BalancePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0}})
+			be.blockIO.RecordReads(state.Version{TxIndex: 3}, reads)
+			stale := newWS().bal(addr, state.Version{TxIndex: 2}, *uint256.NewInt(7)).build()
+			be.blockIO.RecordWrites(state.Version{TxIndex: 2}, stale)
+			be.blockState.FlushWrites(stale, false)
+			be.blockState.MarkWritesValidated(stale, nil)
+			be.revalidate[3] = tc.dirty
+
+			r := &execResult{TxResult: &exec.TxResult{TxTask: be.tasks[3], FinalPrefixValid: tc.finalPrefix}}
+			valid, blocker := be.verdict(3, r)
+			require.Equal(t, tc.wantValid, valid)
+			if !valid {
+				require.Equal(t, 2, blocker, "the loop validated the read set and named its writer")
+			}
+		})
+	}
+}
+
+func TestOriginSeededNeedsEveryOriginReadSeeded(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xaa"))
+	key := accounts.InternKey(common.HexToHash("0x01"))
+	vm := state.NewVersionMap(nil)
+	reads := state.ReadSet{}
+	reads.SetHeader(addr, state.BalancePath, accounts.NilKey, state.ReadHeader{Source: state.StorageRead})
+	require.True(t, vm.OriginSeeded(reads), "no origin layer behind a balance read")
+
+	reads.SetHeader(addr, state.AddressPath, accounts.NilKey, state.ReadHeader{Source: state.StorageRead})
+	require.False(t, vm.OriginSeeded(reads), "an account read from storage with no seeded origin")
+	vm.StoreOriginAccount(addr, &accounts.Account{})
+	require.True(t, vm.OriginSeeded(reads))
+
+	reads.SetHeader(addr, state.StoragePath, key, state.ReadHeader{Source: state.StorageRead})
+	require.False(t, vm.OriginSeeded(reads), "a slot read from storage with no seeded origin")
+	vm.StoreOriginStorage(addr, key, *uint256.NewInt(1))
+	require.True(t, vm.OriginSeeded(reads))
+
+	other := accounts.InternAddress(common.HexToAddress("0xbb"))
+	reads.SetHeader(other, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 1}})
+	require.True(t, vm.OriginSeeded(reads), "a read of an in-block write has no origin to seed")
+}
