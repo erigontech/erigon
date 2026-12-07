@@ -23,7 +23,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -245,7 +244,9 @@ type DomainDiff struct {
 	prevValues    map[string][]byte
 	prevValsSlice []DomainEntryDiff
 
-	currentStepBuf, keyBuf []byte
+	// Owns the keys and values of prevValues; a copied DomainDiff must not be written.
+	arena  common.Arena
+	keyBuf []byte
 }
 
 func (d *DomainDiff) Len() int {
@@ -260,22 +261,18 @@ func (d *DomainDiff) Len() int {
 func (d *DomainDiff) DomainUpdate(k []byte, step Step, prevValue []byte) {
 	if d.prevValues == nil {
 		d.prevValues = make(map[string][]byte, 16)
-		d.currentStepBuf = make([]byte, 8)
 	}
-	binary.BigEndian.PutUint64(d.currentStepBuf, ^uint64(step))
-
-	d.keyBuf = append(append(d.keyBuf[:0], k...), d.currentStepBuf...)
-
-	valsKey := common.ToStringZeroCopy(d.keyBuf)
-	if _, ok := d.prevValues[valsKey]; !ok {
-		valsKeySCopy := strings.Clone(valsKey)
-		if prevValue == nil {
-			d.prevValues[valsKeySCopy] = []byte{} // no previous value (new key)
-		} else {
-			d.prevValues[valsKeySCopy] = bytes.Clone(prevValue)
-		}
-		d.prevValsSlice = nil
+	d.keyBuf = binary.BigEndian.AppendUint64(append(d.keyBuf[:0], k...), ^uint64(step))
+	if _, ok := d.prevValues[common.ToStringZeroCopy(d.keyBuf)]; ok {
+		return
 	}
+	key := common.ToStringZeroCopy(d.arena.Intern(d.keyBuf))
+	if len(prevValue) == 0 {
+		d.prevValues[key] = []byte{} // no previous value (new key)
+	} else {
+		d.prevValues[key] = d.arena.Intern(prevValue)
+	}
+	d.prevValsSlice = nil
 }
 
 func (d *DomainDiff) GetDiffSet() (keysToValue []DomainEntryDiff) {
