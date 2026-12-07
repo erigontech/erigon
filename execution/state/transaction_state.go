@@ -1586,9 +1586,6 @@ func printCode(c []byte) (int, string) {
 // DESCRIBED: docs/programmers_guide/guide.md#code-hash
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ts *TransactionState) SetCode(addr accounts.Address, code []byte, reason tracing.CodeChangeReason) error {
-	if err := ts.materializeDeferredCredit(addr); err != nil {
-		return err
-	}
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 		lenc, cs := printCode(code)
 		fmt.Printf("%d (%d.%d) SetCode %x, %d: %s\n", ts.blockNum, ts.txIndex, ts.version, addr, lenc, cs)
@@ -1621,6 +1618,9 @@ func (ts *TransactionState) AdoptCode(addr accounts.Address, code accounts.Code)
 }
 
 func (ts *TransactionState) setCode(addr accounts.Address, canonical accounts.Code, reason tracing.CodeChangeReason) error {
+	if err := ts.materializeDeferredCredit(addr); err != nil {
+		return err
+	}
 	// A live account this tx created: no own self-destruct, and createObject wrote its AddressPath.
 	if !ts.warmReadable(addr) && ts.hasWrite(addr, AddressPath, accounts.NilKey) && !ts.accountLifecycle(addr) {
 		return ts.setCreatedCode(addr, canonical, reason)
