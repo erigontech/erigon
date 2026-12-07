@@ -168,7 +168,6 @@ func ExecuteBlockEphemerally(
 				state.ReleaseExec(cur)
 				return nil, fmt.Errorf("could not apply txn %d from block %d [%v]: %w", i, block.NumberU64(), txn.Hash().Hex(), err)
 			}
-			cur.ResetIO()
 			rejectedTxs = append(rejectedTxs, &RejectedTx{i, err.Error()})
 		} else {
 			if err := endPhase(cur); err != nil {

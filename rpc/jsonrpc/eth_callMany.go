@@ -54,6 +54,9 @@ type StateContext struct {
 func validateBundles(bundles []Bundle, chainID *uint256.Int) error {
 	empty := true
 	for b, bundle := range bundles {
+		if err := bundle.BlockOverride.CheckNumber(); err != nil {
+			return fmt.Errorf("bundle %d: %w", b, err)
+		}
 		for i := range bundle.Transactions {
 			if err := ethapi.CheckChainID(bundle.Transactions[i].ChainID, chainID); err != nil {
 				return fmt.Errorf("bundle %d, transaction %d: %w", b, i, err)
@@ -227,15 +230,15 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 		// Execute the transaction message
 		_, err = protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, api.engine())
 		if err != nil {
-			state.ReleaseExec(cur)
+			state.ReleasePooled(cur)
 			return nil, err
 		}
 		if err := ethapi.FinalizeCallTx(cur, rules); err != nil {
-			state.ReleaseExec(cur)
+			state.ReleasePooled(cur)
 			return nil, err
 		}
 		cancelled := evm.Cancelled()
-		state.ReleaseExec(cur)
+		state.ReleasePooled(cur)
 		if cancelled {
 			return nil, fmt.Errorf("execution aborted (timeout = %v)", timeout)
 		}
@@ -251,7 +254,7 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 		ov := state.AcquireExec(stateReader, bs, blockNum, txIndex)
 		ov.SetNoConflictDetection()
 		err := stateOverride.Override(ov, vm.ActivePrecompiledContracts(rules), rules)
-		state.ReleaseExec(ov)
+		state.ReleasePooled(ov)
 		if err != nil {
 			return nil, err
 		}
@@ -263,7 +266,9 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 	}
 	for bundleIdx, bundle := range bundles {
 		// first change blockContext
-		bundle.BlockOverride.OverrideBlockContext(&blockCtx, ethapi.BlockHashOverrides(overrideBlockHash))
+		if err := bundle.BlockOverride.OverrideBlockContext(&blockCtx, ethapi.BlockHashOverrides(overrideBlockHash)); err != nil {
+			return nil, err
+		}
 		activePrecompiles, err := stateOverride.ActivePrecompiles(blockCtx.Rules(chainConfig))
 		if err != nil {
 			return nil, err
@@ -274,7 +279,7 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 			cur := state.AcquireExec(stateReader, bs, blockNum, txIndex)
 			txIndex++
 			jsonResult, rerr := func() (map[string]any, error) {
-				defer state.ReleaseExec(cur)
+				defer state.ReleasePooled(cur)
 				cur.SetNoConflictDetection()
 				if gasBudget == 0 {
 					return nil, clientLimitExceededError("the transactions of the request used all of --rpc.gascap")
@@ -285,7 +290,10 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 				}
 				msg.SetSkipExecutionGasCap(true)
 				txCtx = protocol.NewEVMTxContext(msg)
-				evm = vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vm.Config{})
+				txBlockCtx := blockCtx
+				txn.ZeroUnpricedBlobBaseFee(&txBlockCtx)
+				vmConfig := vm.Config{NoBaseFee: true, NoReceipts: true, NoBAL: true}
+				evm = vm.NewEVM(vm.ZeroUnpricedBaseFee(txBlockCtx, txCtx, vmConfig), txCtx, cur, chainConfig, vmConfig)
 				evm.SetPrecompiles(activePrecompiles)
 				storeEVM(evm)
 				result, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, api.engine())

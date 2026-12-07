@@ -1349,6 +1349,157 @@ func TestFramePoolBatchKeepsFirstValidationForRepeatedSlot(t *testing.T) {
 	require.NotContains(t, pool.frameReservations, secondPayer)
 }
 
+func TestAdmissionPreparesDeferredBlobAndSetCodeAfterStateChange(t *testing.T) {
+	ctx, pool, blob, txns := newPoolWithBlobTxn(t, "Bogota")
+	sender := txns.Senders.AddressAt(0)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	auth, err := types.SignAuthorization(key, pool.chainID, common.Address{3}, 7)
+	require.NoError(t, err)
+	setCode := newTestSetCodeTxnSlot(blob.Nonce+1, 0, 1, 2, 100_000)
+	setCode.Txn.(*types.SetCodeTransaction).Authorizations = []types.Authorization{auth}
+	setCode.IDHash = setCode.Txn.Hash()
+	txns.Append(setCode, sender[:], true)
+
+	frameSender := common.Address{2}
+	txns.Append(framePoolSlot(t, frameSender, 1, 2, uint256.Int{1}), frameSender[:], true)
+	backend := &frameValidationBackend{payer: frameSender, balance: common.Ether, valid: true}
+	pool.ethBackend = backend
+	// A reorg during frame simulation can make a previously spent nonce usable again.
+	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, setCode.Nonce+1, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	backend.onValidate = func() {
+		backend.onValidate = nil
+		require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{2}, blob.Nonce, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	}
+
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	owner := pool.auths[AuthAndNonce{crypto.PubkeyToAddress(key.PublicKey), auth.Nonce}]
+	require.NotNil(t, owner, "the recovered signer and nonce must be reserved")
+	require.Same(t, setCode, owner.TxnSlot)
+	for _, hash := range blob.GetBlobHashes() {
+		cells, _ := pool.blobs.cells.Peek(hash)
+		require.NotNil(t, cells, "missing verified cells for blob %s", hash)
+	}
+}
+
+func TestFrameSidecarVerificationAcrossPreparationRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		retryLimit              uint64
+		newHead                 bool
+		wantFrame, wantBodyOnly txpoolcfg.DiscardReason
+	}{
+		{"pool has room", 1, false, txpoolcfg.NotSet, txpoolcfg.UnequalBlobTxExt},
+		{"pool fills before retry", 0, false, txpoolcfg.BlobPoolOverflow, txpoolcfg.BlobPoolOverflow},
+		{"frame needs a new simulation", 1, true, txpoolcfg.NotSet, txpoolcfg.UnequalBlobTxExt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, pool, sender := keyedFramePoolEnv(t)
+			frameSender := common.Address{2}
+			body := framePoolSlot(t, frameSender, 1, 2, uint256.Int{1}).Txn.(*types.FrameTransaction)
+			frame := framePoolSlotWithBlob(t, body)
+			setCode := remoteSetCodeTxn(t, 0, 1)
+			var slots TxnSlots
+			slots.Append(frame, frameSender[:], true)
+			slots.Append(setCode, sender[:], true)
+			// A separate input with the same signed body must supply its own sidecar.
+			slots.Append(encodeRemoteTxn(t, &TxnSlot{Txn: frame.Txn}), frameSender[:], true)
+
+			// SetCode becomes eligible after the precheck and forces a second admission pass.
+			pool.blockGasLimit.Store(setCode.GetGas() - 1)
+			batch, err := pool.prepareTxns(ctx, slots, nil)
+			require.NoError(t, err)
+			pool.blockGasLimit.Store(setCode.GetGas())
+			generation := pool.prepareFrames(ctx, batch.txns)
+			validate := func() error {
+				return pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+					if err := pool.applyFrameValidation(ctx, batch.txns, generation, view); err != nil {
+						return err
+					}
+					return pool.validateTxns(&batch, view)
+				})
+			}
+			require.ErrorIs(t, validate(), errPreparationRequired)
+			hash := frame.GetBlobHashes()[0]
+			verifiedCells := batch.cellsByHash[hash]
+			require.NotNil(t, verifiedCells)
+
+			require.NoError(t, pool.prepareCandidates(ctx, &batch))
+			if tc.newHead {
+				require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+				require.ErrorIs(t, validate(), errFrameStateChanged)
+				generation = pool.prepareFrames(ctx, batch.txns)
+			}
+			pool.cfg.TotalBlobPoolLimit = tc.retryLimit
+			require.NoError(t, validate())
+			require.Equal(t, tc.wantFrame, batch.txns[0].reason)
+			require.Equal(t, tc.wantBodyOnly, batch.txns[2].reason)
+			require.Same(t, verifiedCells, batch.cellsByHash[hash], "the admission retry recomputed the frame's blob cells")
+		})
+	}
+}
+
+func TestFrameSidecarRejectionAcrossPreparationRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		firstBlobLimit   uint64
+		retryBlobLimit   uint64
+		advanceHead      bool
+		expireSimulation bool
+	}{
+		{name: "pool fills after proof failure", firstBlobLimit: 1, retryBlobLimit: 0},
+		{name: "pool gains space for verification", firstBlobLimit: 0, retryBlobLimit: 1},
+		{name: "new head before deadline", firstBlobLimit: 1, retryBlobLimit: 1, advanceHead: true},
+		{name: "simulation expires at new head", firstBlobLimit: 1, retryBlobLimit: 1, advanceHead: true, expireSimulation: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, pool, sender := keyedFramePoolEnv(t)
+				frameSender := common.Address{2}
+				body := framePoolSlot(t, frameSender, 1, 2, uint256.Int{1}).Txn.(*types.FrameTransaction)
+				frame := framePoolSlotWithBlob(t, body)
+				frame.BlobBundles[0].Blob[31] ^= 1 // The proof still covers the original blob.
+				pool.cfg.TotalBlobPoolLimit = tc.firstBlobLimit
+
+				// SetCode becomes eligible at admission. Change the pool state during
+				// signer recovery, after the frame's first check and before the retry.
+				setCode := remoteSetCodeTxn(t, 0, 1)
+				raiseGasLimitAtAdmission(pool, setCode.GetGas())
+				setCode.Txn = &authorizationReadProbe{Transaction: setCode.Txn, pool: pool, onUnlocked: func() {
+					pool.cfg.TotalBlobPoolLimit = tc.retryBlobLimit
+					if tc.advanceHead {
+						require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+					}
+					if tc.expireSimulation {
+						time.Sleep(frameValidationTimeout)
+						synctest.Wait()
+					}
+				}}
+
+				var txns TxnSlots
+				txns.Append(frame, frameSender[:], true)
+				txns.Append(setCode, sender[:], true)
+				otherSender := common.Address{3}
+				otherFrame := framePoolSlot(t, otherSender, 1, 2, uint256.Int{1})
+				txns.Append(otherFrame, otherSender[:], true)
+				reasons, err := pool.AddLocalTxns(ctx, txns)
+				require.NoError(t, err)
+				otherReason := txpoolcfg.Success
+				wantCalls := []common.Hash{frame.IDHash, otherFrame.IDHash}
+				if tc.expireSimulation {
+					otherReason = txpoolcfg.FrameValidationUnavailable
+				} else if tc.advanceHead {
+					wantCalls = append(wantCalls, otherFrame.IDHash)
+				}
+				require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.Success, otherReason}, reasons)
+				require.ElementsMatch(t, wantCalls, pool.ethBackend.(*frameValidationBackend).calls)
+			})
+		})
+	}
+}
+
 func TestFramePoolStaleBatchPreservesPrecheckRejection(t *testing.T) {
 	_, pool, sender := keyedFramePoolEnv(t)
 	invalid := framePoolSlot(t, sender, 3, 2, uint256.Int{1})
@@ -3199,9 +3350,11 @@ func TestAddedBlobsOfKeyedFrame(t *testing.T) {
 	keyed.SenderID = 7
 	ordinary := makeBlobSlot(1, false)
 	ordinary.SenderID, ordinary.Nonce = keyed.SenderID, keyed.Nonce
-	require.EqualValues(t, 1, pool.addedBlobs(keyed))
+	require.EqualValues(t, 1, pool.addedBlobs(keyed, senderPenalty{}))
 
-	pool.all.replaceOrInsert(newMetaTxn(keyed, false, 0), pool.logger)
-	require.Zero(t, pool.addedBlobs(keyed), "replaces the pooled keyed frame")
-	require.EqualValues(t, 2, pool.addedBlobs(&ordinary), "account nonces do not conflict with keyed ones")
+	pooled := newMetaTxn(keyed, false, 0)
+	pool.all.replaceOrInsert(pooled, pool.logger)
+	require.Zero(t, pool.addedBlobs(keyed, senderPenalty{}), "replaces the pooled keyed frame")
+	require.EqualValues(t, 2, pool.addedBlobs(&ordinary, senderPenalty{}), "account nonces do not conflict with keyed ones")
+	require.EqualValues(t, 1, pool.addedBlobs(keyed, senderPenalty{lowest: pooled}), "the penalty already removed the frame from the admission view")
 }

@@ -356,8 +356,12 @@ func (api *TraceAPIImpl) Filter(ctx context.Context, req TraceFilterRequest, tra
 	if err := overrideBlockContext(traceConfig, &evmtypes.BlockContext{}); err != nil {
 		return err
 	}
+	oeConfig, err := parseOeTracerConfig(traceConfig)
+	if err != nil {
+		return err
+	}
 
-	return api.filterV3(ctx, dbtx, fromBlock, toBlock, req, stream, traceConfig)
+	return api.filterV3(ctx, dbtx, fromBlock, toBlock, req, stream, traceConfig, oeConfig)
 }
 
 // resolveFilterBound resolves an explicit trace_filter bound. A bound past the
@@ -415,7 +419,7 @@ func callBlockError(err error, block rpc.BlockNumberOrHash) error {
 	return unknownBlockAsResourceNotFound(err)
 }
 
-func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromBlock, toBlock uint64, req TraceFilterRequest, stream *jsonstream.Stream, traceConfig *config.TraceConfig) error {
+func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromBlock, toBlock uint64, req TraceFilterRequest, stream *jsonstream.Stream, traceConfig *config.TraceConfig, oeConfig OeTracerConfig) error {
 	var fromTxNum, toTxNum uint64
 	var err error
 
@@ -506,10 +510,6 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 	traceFilterTxn := func(blockNum, txNum uint64, txIndex int, txn types.Transaction, msg *types.Message) (*TraceCallResult, error) {
 		traceResult := &TraceCallResult{Trace: []*ParityTrace{}}
 		var ot OeTracer
-		oeConfig, err := parseOeTracerConfig(traceConfig)
-		if err != nil {
-			return nil, err
-		}
 		ot.config = oeConfig
 		ot.compat = api.compatibility
 		ot.r = traceResult
@@ -769,14 +769,14 @@ func (api *TraceAPIImpl) callBlock(
 	startState := state.AcquireExec(cachedReader, nil, block.NumberU64(), -1)
 	err = protocol.InitializeBlockExecution(engine.(protocolrules.Engine), consensusHeaderReader, block.HeaderNoCopy(), cfg, startState, logger, nil)
 	if err != nil {
-		state.ReleaseExec(startState)
+		state.ReleasePooled(startState)
 		return nil, nil, err
 	}
 	if err := ethapi.FinalizeCallTxTo(startState, rules, cachedWriter); err != nil {
-		state.ReleaseExec(startState)
+		state.ReleasePooled(startState)
 		return nil, nil, err
 	}
-	state.ReleaseExec(startState)
+	state.ReleasePooled(startState)
 
 	msgs := make([]*types.Message, len(txs))
 	for i, txn := range txs {
@@ -850,7 +850,7 @@ func (api *TraceAPIImpl) callBlock(
 	}
 	// Withdrawals and the block-end system calls see every tx.
 	endState := state.AcquireExec(cachedReader, bs, block.NumberU64(), len(txs))
-	defer state.ReleaseExec(endState)
+	defer state.ReleasePooled(endState)
 
 	// Collect balance diffs for beacon chain withdrawals; prev is read only when stateDiff is requested.
 	wdiffs := make([]withdrawalBalanceDiff, 0, len(block.Withdrawals()))
@@ -1088,7 +1088,7 @@ func (api *TraceAPIImpl) callTransaction(
 		traceTypes: traceTypes,
 	}
 
-	return api.doCall(ctx, dbtx, stateReader, stateCache, cachedWriter, ts, txn, callParam,
+	return api.doCall(ctx, dbtx, stateReader, stateCache, cachedWriter, txn, callParam,
 		header, true /* requireCanonical */, txIndex, traceConfig)
 }
 

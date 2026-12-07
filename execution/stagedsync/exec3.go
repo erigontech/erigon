@@ -181,7 +181,7 @@ func ExecV3(ctx context.Context,
 	offsetFromBlockBeginning := rng.offsetFromBlockBeginning
 	maxBlockNum := rng.maxBlockNum
 
-	shouldReportToTxPool := cfg.notifications != nil && maxBlockNum <= blockNum+64
+	shouldReportToTxPool := cfg.notifications.HasStateChangeSubscribers() && maxBlockNum <= blockNum+64
 	var accumulator *shards.Accumulator
 	if shouldReportToTxPool {
 		accumulator = cfg.notifications.Accumulator
@@ -324,7 +324,7 @@ func execV3Finalize(ctx context.Context, cfg ExecuteBlockCfg, doms *execctx.Shar
 	}
 
 	if !shouldReportToTxPool && cfg.notifications != nil && cfg.notifications.Accumulator != nil && lastHeader != nil {
-		// No reporting to the txn pool has been done since we are not within the "state-stream" window.
+		// No state changes were recorded: the range is outside the "state-stream" window or nobody subscribes.
 		// However, we should still at the very least report the last block number to it, so it can update its block progress.
 		// Otherwise, we can get in a deadlock situation when there is a block building request in environments where
 		// the Erigon process is the only block builder (e.g. some Hive tests, kurtosis testnets with one erigon block builder, etc.)
@@ -637,17 +637,16 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 			// init. Every task of a block that starts at or before the last frozen txNum
 			// reads history, so all of them seed origins from one pinned base.
 			blockCtx := &exec.BlockContext{
-				Header:            header,
-				Uncles:            b.Uncles(),
-				Txs:               txs,
-				EvmBlockContext:   blockContext,
-				Withdrawals:       b.Withdrawals(),
-				HistoryExecution:  lastFrozenTxNum > 0 && inputTxNum <= lastFrozenTxNum,
-				Config:            te.cfg.chainConfig,
-				Engine:            te.cfg.engine,
-				Hooks:             te.hooks,
-				Logger:            te.logger,
-				DeferFinalization: true,
+				Header:           header,
+				Uncles:           b.Uncles(),
+				Txs:              txs,
+				EvmBlockContext:  blockContext,
+				Withdrawals:      b.Withdrawals(),
+				HistoryExecution: lastFrozenTxNum > 0 && inputTxNum <= lastFrozenTxNum,
+				Config:           te.cfg.chainConfig,
+				Engine:           te.cfg.engine,
+				Hooks:            te.hooks,
+				Logger:           te.logger,
 			}
 
 			blockStartTxNum := inputTxNum

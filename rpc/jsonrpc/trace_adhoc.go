@@ -22,6 +22,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"reflect"
 	"strings"
 
 	"github.com/holiman/uint256"
@@ -78,7 +80,8 @@ type TraceCallParam struct {
 	txHash               *common.Hash
 	traceTypes           []string
 
-	// Converted as ethapi.CallArgs converts them for eth_call.
+	// Converted as ethapi.CallArgs converts them for eth_call, except that ToMessage rejects
+	// an empty BlobVersionedHashes list, which eth_call passes to execution.
 	Nonce               *hexutil.Uint64           `json:"nonce"`
 	ChainID             *hexutil.U256             `json:"chainId"`
 	BlobVersionedHashes []common.Hash             `json:"blobVersionedHashes"`
@@ -112,7 +115,10 @@ func (c *TraceCallConfig) UnmarshalJSON(data []byte) error {
 	}
 	switch addresses {
 	case 0:
-		return json.Unmarshal(data, (*config.TraceConfig)(c))
+		if err := checkKeys(maps.Keys(members), reflect.TypeFor[config.TraceConfig](), "trace settings"); err != nil {
+			return err
+		}
+		return (*DebugTraceCallConfig)(c).UnmarshalJSON(data)
 	case len(members):
 		var overrides ethapi.StateOverrides
 		if err := json.Unmarshal(data, &overrides); err != nil {
@@ -236,14 +242,17 @@ func (args *TraceCallParam) toCallArgs() ethapi.CallArgs {
 // and a call with no gas price is not repriced to the base fee. Unlike eth_call, blob fields
 // without a blob hash are rejected as invalid params at every fork.
 func (args *TraceCallParam) ToMessage(globalGasCap uint64, baseFee *uint256.Int) (*types.Message, error) {
-	if (args.BlobVersionedHashes != nil || args.MaxFeePerBlobGas != nil) && len(args.BlobVersionedHashes) == 0 {
-		return nil, &rpc.InvalidParamsError{Message: types.ErrBlobTxnEmptyBlobs.Error()}
+	if args.BlobVersionedHashes == nil && args.MaxFeePerBlobGas != nil {
+		return nil, &callValidationError{err: ethapi.ErrBlobFeeCapWithoutBlobHashes, code: rpc.ErrCodeInvalidParams}
+	}
+	if args.BlobVersionedHashes != nil && len(args.BlobVersionedHashes) == 0 {
+		return nil, &callValidationError{err: types.ErrBlobTxnEmptyBlobs, code: rpc.ErrCodeInvalidParams}
 	}
 	callArgs := args.toCallArgs()
 	return callArgs.ToMessage(globalGasCap, baseFee)
 }
 
-// callValidationError is a call rejected before execution, with the code eth_simulateV1 gives it.
+// callValidationError is a call rejected before execution, with the error code it is reported with.
 type callValidationError struct {
 	err  error
 	code int
@@ -317,6 +326,9 @@ func parseOeTracerConfig(traceConfig *config.TraceConfig) (OeTracerConfig, error
 		return OeTracerConfig{}, nil
 	}
 
+	if err := checkOverrideKeys(*traceConfig.TracerConfig, reflect.TypeFor[OeTracerConfig](), "tracerConfig"); err != nil {
+		return OeTracerConfig{}, &rpc.InvalidParamsError{Message: err.Error()}
+	}
 	var config OeTracerConfig
 	if err := json.Unmarshal(*traceConfig.TracerConfig, &config); err != nil {
 		return OeTracerConfig{}, err
@@ -468,15 +480,19 @@ func (args *TraceCallParam) ToTransaction(globalGasCap uint64, baseFee *uint256.
 }
 
 func (ot *OeTracer) Tracer() *tracers.Tracer {
+	hooks := &tracing.Hooks{
+		OnTxStart: ot.OnTxStart,
+		OnTxEndV2: ot.OnTxEndV2,
+		OnEnterV2: ot.OnEnterV2,
+		OnExitV2:  ot.OnExitV2,
+	}
+	// An opcode or fault hook makes the EVM run its slower traced loop.
+	if ot.r.VmTrace != nil {
+		hooks.OnOpcodeV2 = ot.OnOpcodeV2
+		hooks.OnFaultV2 = ot.OnFaultV2
+	}
 	return &tracers.Tracer{
-		Hooks: &tracing.Hooks{
-			OnTxStart:  ot.OnTxStart,
-			OnTxEndV2:  ot.OnTxEndV2,
-			OnEnterV2:  ot.OnEnterV2,
-			OnExitV2:   ot.OnExitV2,
-			OnOpcodeV2: ot.OnOpcodeV2,
-			OnFaultV2:  ot.OnFaultV2,
-		},
+		Hooks:     hooks,
 		GetResult: ot.GetResult,
 		Stop:      ot.Stop,
 	}
@@ -781,145 +797,143 @@ func (ot *OeTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.M
 	memory := scope.MemoryData()
 	st := scope.StackData()
 
-	if ot.r.VmTrace != nil {
-		var vmTrace *VmTrace
-		if len(ot.vmOpStack) > 0 {
-			vmTrace = ot.vmOpStack[len(ot.vmOpStack)-1].Sub
+	var vmTrace *VmTrace
+	if len(ot.vmOpStack) > 0 {
+		vmTrace = ot.vmOpStack[len(ot.vmOpStack)-1].Sub
+	} else {
+		vmTrace = ot.r.VmTrace
+	}
+	if ot.lastVmOp != nil && ot.lastVmOp.Ex != nil {
+		// Set the "push" of the last operation
+		var showStack int
+		switch {
+		case ot.lastOp >= vm.PUSH0 && ot.lastOp <= vm.PUSH32:
+			showStack = 1
+		case ot.lastOp >= vm.SWAP1 && ot.lastOp <= vm.SWAP16:
+			showStack = int(ot.lastOp-vm.SWAP1) + 2
+		case ot.lastOp >= vm.DUP1 && ot.lastOp <= vm.DUP16:
+			showStack = int(ot.lastOp-vm.DUP1) + 2
+		}
+		switch ot.lastOp {
+		case vm.CALLDATALOAD, vm.SLOAD, vm.MLOAD, vm.CALLDATASIZE, vm.LT, vm.GT, vm.DIV, vm.SDIV, vm.SAR, vm.AND, vm.EQ, vm.CALLVALUE, vm.ISZERO,
+			vm.ADD, vm.EXP, vm.CALLER, vm.KECCAK256, vm.SUB, vm.ADDRESS, vm.GAS, vm.MUL, vm.RETURNDATASIZE, vm.NOT, vm.SHR, vm.SHL, vm.CLZ,
+			vm.EXTCODESIZE, vm.SLT, vm.OR, vm.NUMBER, vm.SLOTNUM, vm.PC, vm.TIMESTAMP, vm.BALANCE, vm.SELFBALANCE, vm.MULMOD, vm.ADDMOD, vm.BASEFEE,
+			vm.BLOBHASH, vm.BLOBBASEFEE, vm.BLOCKHASH, vm.BYTE, vm.XOR, vm.ORIGIN, vm.CODESIZE, vm.MOD, vm.SIGNEXTEND, vm.GASLIMIT, vm.DIFFICULTY,
+			vm.SGT, vm.GASPRICE, vm.MSIZE, vm.EXTCODEHASH, vm.SETCODEFROM, vm.SMOD, vm.CHAINID, vm.COINBASE, vm.TLOAD, vm.DUPN,
+			vm.TXPARAM, vm.FRAMEPARAM, vm.SIGPARAM, vm.FRAMEDATALOAD, vm.TXTRACE:
+			showStack = 1
+		}
+		for i := showStack - 1; i >= 0; i-- {
+			if len(st) > i {
+				ot.lastVmOp.Ex.Push = append(ot.lastVmOp.Ex.Push, tracers.StackBack(st, i).Hex())
+			}
+		}
+		// Set the "mem" of the last operation
+		var setMem bool
+		switch ot.lastOp {
+		case vm.MSTORE, vm.MSTORE8, vm.MLOAD, vm.RETURNDATACOPY, vm.CALLDATACOPY, vm.CODECOPY, vm.EXTCODECOPY, vm.MCOPY,
+			vm.FRAMEDATACOPY, vm.SIGDATACOPY, vm.EVENTDATACOPY:
+			setMem = true
+		}
+		if setMem && ot.lastMemLen > 0 {
+			cpy, err := tracers.GetMemoryCopyPadded(memory, int64(ot.lastMemOff), int64(ot.lastMemLen))
+			if err != nil {
+				log.Warn("Failed to copy memory for trace output; this may happen with invalid offset/length",
+					"off", ot.lastMemOff,
+					"len", ot.lastMemLen,
+					"err", err,
+					"hint", "May affect trace completeness; consider enabling debug logs for deeper insight")
+				cpy = make([]byte, ot.lastMemLen)
+			}
+			if len(cpy) == 0 {
+				cpy = make([]byte, ot.lastMemLen)
+			}
+			ot.lastVmOp.Ex.Mem = &VmTraceMem{Data: fmt.Sprintf("0x%0x", cpy), Off: int(ot.lastMemOff)}
+		}
+	}
+	if ot.lastOffStack != nil {
+		ot.lastOffStack.Ex.GasRemaining = int(gas.Execution)
+		ot.lastOffStack.Ex.StateGasRemaining = gas.State
+		if len(st) > 0 {
+			ot.lastOffStack.Ex.Push = []string{tracers.StackBack(st, 0).Hex()}
 		} else {
-			vmTrace = ot.r.VmTrace
+			ot.lastOffStack.Ex.Push = []string{}
 		}
-		if ot.lastVmOp != nil && ot.lastVmOp.Ex != nil {
-			// Set the "push" of the last operation
-			var showStack int
-			switch {
-			case ot.lastOp >= vm.PUSH0 && ot.lastOp <= vm.PUSH32:
-				showStack = 1
-			case ot.lastOp >= vm.SWAP1 && ot.lastOp <= vm.SWAP16:
-				showStack = int(ot.lastOp-vm.SWAP1) + 2
-			case ot.lastOp >= vm.DUP1 && ot.lastOp <= vm.DUP16:
-				showStack = int(ot.lastOp-vm.DUP1) + 2
+		if ot.lastMemLen > 0 && memory != nil {
+			cpy, _ := tracers.GetMemoryCopyPadded(memory, int64(ot.lastMemOff), int64(ot.lastMemLen))
+			if len(cpy) == 0 {
+				cpy = make([]byte, ot.lastMemLen)
 			}
-			switch ot.lastOp {
-			case vm.CALLDATALOAD, vm.SLOAD, vm.MLOAD, vm.CALLDATASIZE, vm.LT, vm.GT, vm.DIV, vm.SDIV, vm.SAR, vm.AND, vm.EQ, vm.CALLVALUE, vm.ISZERO,
-				vm.ADD, vm.EXP, vm.CALLER, vm.KECCAK256, vm.SUB, vm.ADDRESS, vm.GAS, vm.MUL, vm.RETURNDATASIZE, vm.NOT, vm.SHR, vm.SHL, vm.CLZ,
-				vm.EXTCODESIZE, vm.SLT, vm.OR, vm.NUMBER, vm.SLOTNUM, vm.PC, vm.TIMESTAMP, vm.BALANCE, vm.SELFBALANCE, vm.MULMOD, vm.ADDMOD, vm.BASEFEE,
-				vm.BLOBHASH, vm.BLOBBASEFEE, vm.BLOCKHASH, vm.BYTE, vm.XOR, vm.ORIGIN, vm.CODESIZE, vm.MOD, vm.SIGNEXTEND, vm.GASLIMIT, vm.DIFFICULTY,
-				vm.SGT, vm.GASPRICE, vm.MSIZE, vm.EXTCODEHASH, vm.SETCODEFROM, vm.SMOD, vm.CHAINID, vm.COINBASE, vm.TLOAD, vm.DUPN,
-				vm.TXPARAM, vm.FRAMEPARAM, vm.SIGPARAM, vm.FRAMEDATALOAD, vm.TXTRACE:
-				showStack = 1
-			}
-			for i := showStack - 1; i >= 0; i-- {
-				if len(st) > i {
-					ot.lastVmOp.Ex.Push = append(ot.lastVmOp.Ex.Push, tracers.StackBack(st, i).Hex())
-				}
-			}
-			// Set the "mem" of the last operation
-			var setMem bool
-			switch ot.lastOp {
-			case vm.MSTORE, vm.MSTORE8, vm.MLOAD, vm.RETURNDATACOPY, vm.CALLDATACOPY, vm.CODECOPY, vm.EXTCODECOPY, vm.MCOPY,
-				vm.FRAMEDATACOPY, vm.SIGDATACOPY, vm.EVENTDATACOPY:
-				setMem = true
-			}
-			if setMem && ot.lastMemLen > 0 {
-				cpy, err := tracers.GetMemoryCopyPadded(memory, int64(ot.lastMemOff), int64(ot.lastMemLen))
-				if err != nil {
-					log.Warn("Failed to copy memory for trace output; this may happen with invalid offset/length",
-						"off", ot.lastMemOff,
-						"len", ot.lastMemLen,
-						"err", err,
-						"hint", "May affect trace completeness; consider enabling debug logs for deeper insight")
-					cpy = make([]byte, ot.lastMemLen)
-				}
-				if len(cpy) == 0 {
-					cpy = make([]byte, ot.lastMemLen)
-				}
-				ot.lastVmOp.Ex.Mem = &VmTraceMem{Data: fmt.Sprintf("0x%0x", cpy), Off: int(ot.lastMemOff)}
-			}
+			ot.lastOffStack.Ex.Mem = &VmTraceMem{Data: fmt.Sprintf("0x%0x", cpy), Off: int(ot.lastMemOff)}
 		}
-		if ot.lastOffStack != nil {
-			ot.lastOffStack.Ex.GasRemaining = int(gas.Execution)
-			ot.lastOffStack.Ex.StateGasRemaining = gas.State
-			if len(st) > 0 {
-				ot.lastOffStack.Ex.Push = []string{tracers.StackBack(st, 0).Hex()}
-			} else {
-				ot.lastOffStack.Ex.Push = []string{}
-			}
-			if ot.lastMemLen > 0 && memory != nil {
-				cpy, _ := tracers.GetMemoryCopyPadded(memory, int64(ot.lastMemOff), int64(ot.lastMemLen))
-				if len(cpy) == 0 {
-					cpy = make([]byte, ot.lastMemLen)
-				}
-				ot.lastOffStack.Ex.Mem = &VmTraceMem{Data: fmt.Sprintf("0x%0x", cpy), Off: int(ot.lastMemOff)}
-			}
-			ot.lastOffStack = nil
+		ot.lastOffStack = nil
+	}
+	// The interpreter reports running off the end of the code as a STOP at or beyond len(code),
+	// and reports an operation it rejects before execution with that error. Neither executed.
+	if pc >= uint64(len(scope.Code())) || rejectedBeforeExecution(err) {
+		ot.lastVmOp = nil
+		return
+	}
+	ot.lastVmOp = &VmTraceOp{Ex: &VmTraceEx{}}
+	vmTrace.Ops = append(vmTrace.Ops, ot.lastVmOp)
+	ot.lastOp = vm.OpCode(op)
+	ot.lastVmOp.Cost = int(cost.Execution)
+	ot.lastVmOp.StateGasCost = cost.State
+	ot.lastVmOp.Pc = int(pc)
+	if !ot.compat {
+		ot.lastVmOp.Op = vm.OpCode(op).String()
+	}
+	if err != nil {
+		// The operation began executing and halted exceptionally, so it has no effects.
+		ot.lastVmOp.Ex = nil
+		return
+	}
+	ot.lastVmOp.Ex.Push = []string{}
+	gasRemaining := scope.Gas()
+	ot.lastVmOp.Ex.StateGasRemaining = gasRemaining.State
+	ot.lastVmOp.Ex.GasRemaining = int(gasRemaining.Execution)
+	ot.callMemOff, ot.callMemLen = 0, 0
+	switch vm.OpCode(op) {
+	case vm.MSTORE, vm.MLOAD:
+		if len(st) > 0 {
+			ot.lastMemOff = tracers.StackBack(st, 0).Uint64()
+			ot.lastMemLen = 32
 		}
-		// The interpreter reports running off the end of the code as a STOP at or beyond len(code),
-		// and reports an operation it rejects before execution with that error. Neither executed.
-		if pc >= uint64(len(scope.Code())) || rejectedBeforeExecution(err) {
-			ot.lastVmOp = nil
-			return
+	case vm.MSTORE8:
+		if len(st) > 0 {
+			ot.lastMemOff = tracers.StackBack(st, 0).Uint64()
+			ot.lastMemLen = 1
 		}
-		ot.lastVmOp = &VmTraceOp{Ex: &VmTraceEx{}}
-		vmTrace.Ops = append(vmTrace.Ops, ot.lastVmOp)
-		ot.lastOp = vm.OpCode(op)
-		ot.lastVmOp.Cost = int(cost.Execution)
-		ot.lastVmOp.StateGasCost = cost.State
-		ot.lastVmOp.Pc = int(pc)
-		if !ot.compat {
-			ot.lastVmOp.Op = vm.OpCode(op).String()
+	case vm.RETURNDATACOPY, vm.CALLDATACOPY, vm.CODECOPY, vm.MCOPY, vm.FRAMEDATACOPY, vm.SIGDATACOPY:
+		if len(st) > 2 {
+			ot.lastMemOff = tracers.StackBack(st, 0).Uint64()
+			ot.lastMemLen = tracers.StackBack(st, 2).Uint64()
 		}
-		if err != nil {
-			// The operation began executing and halted exceptionally, so it has no effects.
-			ot.lastVmOp.Ex = nil
-			return
+	case vm.EXTCODECOPY, vm.EVENTDATACOPY:
+		if len(st) > 3 {
+			ot.lastMemOff = tracers.StackBack(st, 1).Uint64()
+			ot.lastMemLen = tracers.StackBack(st, 3).Uint64()
 		}
-		ot.lastVmOp.Ex.Push = []string{}
-		gasRemaining := scope.Gas()
-		ot.lastVmOp.Ex.StateGasRemaining = gasRemaining.State
-		ot.lastVmOp.Ex.GasRemaining = int(gasRemaining.Execution)
-		ot.callMemOff, ot.callMemLen = 0, 0
-		switch vm.OpCode(op) {
-		case vm.MSTORE, vm.MLOAD:
-			if len(st) > 0 {
-				ot.lastMemOff = tracers.StackBack(st, 0).Uint64()
-				ot.lastMemLen = 32
-			}
-		case vm.MSTORE8:
-			if len(st) > 0 {
-				ot.lastMemOff = tracers.StackBack(st, 0).Uint64()
-				ot.lastMemLen = 1
-			}
-		case vm.RETURNDATACOPY, vm.CALLDATACOPY, vm.CODECOPY, vm.MCOPY, vm.FRAMEDATACOPY, vm.SIGDATACOPY:
-			if len(st) > 2 {
-				ot.lastMemOff = tracers.StackBack(st, 0).Uint64()
-				ot.lastMemLen = tracers.StackBack(st, 2).Uint64()
-			}
-		case vm.EXTCODECOPY, vm.EVENTDATACOPY:
-			if len(st) > 3 {
-				ot.lastMemOff = tracers.StackBack(st, 1).Uint64()
-				ot.lastMemLen = tracers.StackBack(st, 3).Uint64()
-			}
-		case vm.STATICCALL, vm.DELEGATECALL:
-			if len(st) > 5 {
-				ot.callMemOff = tracers.StackBack(st, 4).Uint64()
-				ot.callMemLen = tracers.StackBack(st, 5).Uint64()
-			}
-		case vm.CALL, vm.CALLCODE:
-			if len(st) > 6 {
-				ot.callMemOff = tracers.StackBack(st, 5).Uint64()
-				ot.callMemLen = tracers.StackBack(st, 6).Uint64()
-			}
-		case vm.SSTORE:
-			if len(st) > 1 {
-				ot.lastVmOp.Ex.Store = &VmTraceStore{Key: tracers.StackBack(st, 0).Hex(), Val: tracers.StackBack(st, 1).Hex()}
-			}
+	case vm.STATICCALL, vm.DELEGATECALL:
+		if len(st) > 5 {
+			ot.callMemOff = tracers.StackBack(st, 4).Uint64()
+			ot.callMemLen = tracers.StackBack(st, 5).Uint64()
+		}
+	case vm.CALL, vm.CALLCODE:
+		if len(st) > 6 {
+			ot.callMemOff = tracers.StackBack(st, 5).Uint64()
+			ot.callMemLen = tracers.StackBack(st, 6).Uint64()
+		}
+	case vm.SSTORE:
+		if len(st) > 1 {
+			ot.lastVmOp.Ex.Store = &VmTraceStore{Key: tracers.StackBack(st, 0).Hex(), Val: tracers.StackBack(st, 1).Hex()}
 		}
 	}
 }
 
 // OnFaultV2 is called when an operation reported by OnOpcodeV2 fails during execution.
 func (ot *OeTracer) OnFaultV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, depth int, err error) {
-	if ot.r.VmTrace == nil || ot.lastVmOp == nil || errors.Is(err, vm.ErrExecutionReverted) {
+	if ot.lastVmOp == nil || errors.Is(err, vm.ErrExecutionReverted) {
 		return
 	}
 	// Stack bounds are checked before the opcode hook, so an undefined opcode is the only fault
@@ -1738,7 +1752,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		}
 		execResult, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
 		if err != nil {
-			state.ReleaseExec(cur)
+			state.ReleasePooled(cur)
 			if tracer != nil {
 				tracer.Hooks.EmitTxEnd(nil, mdgas.TxnGasUsage{}, err)
 			}
@@ -1752,10 +1766,10 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		chainRules := blockCtx.Rules(chainConfig)
 		traceResult.Output = bytes.Clone(execResult.ReturnData)
 		if err := finalizeTraceTx(cur, chainRules, cloneReader, sd, cachedWriter); err != nil {
-			state.ReleaseExec(cur)
+			state.ReleasePooled(cur)
 			return nil, nil, err
 		}
-		state.ReleaseExec(cur)
+		state.ReleasePooled(cur)
 		if !traceTypeTrace {
 			traceResult.Trace = []*ParityTrace{}
 		}
@@ -1766,7 +1780,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 }
 
 func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader state.StateReader,
-	stateCache *shards.StateCache, cachedWriter state.StateWriter, ts *state.TransactionState,
+	stateCache *shards.StateCache, cachedWriter state.StateWriter,
 	txn types.Transaction, callParam TraceCallParam,
 	header *types.Header, requireCanonical bool, txIndex int,
 	traceConfig *config.TraceConfig,
@@ -1858,7 +1872,7 @@ func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader sta
 		sd = &StateDiff{sdMap: sdMap}
 	}
 
-	cur := state.AcquireExec(ts.StateReader(), state.NewBlockState(nil), blockCtx.BlockNumber, txIndex)
+	cur := state.AcquireExec(state.NewCachedReader(stateReader, stateCache), nil, blockCtx.BlockNumber, txIndex)
 	cur.SetNoConflictDetection()
 	txCtx := protocol.NewEVMTxContext(msg)
 	evm := vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vmConfig)
@@ -1869,7 +1883,7 @@ func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader sta
 	}
 	execResult, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
 	if err != nil {
-		state.ReleaseExec(cur)
+		state.ReleasePooled(cur)
 		vmConfig.Tracer.EmitTxEnd(nil, mdgas.TxnGasUsage{}, err)
 		return nil, fmt.Errorf("first run for txIndex %d error: %w", txIndex, err)
 	}
@@ -1877,10 +1891,10 @@ func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader sta
 
 	traceResult.Output = bytes.Clone(execResult.ReturnData)
 	if err := finalizeTraceTx(cur, chainRules, cloneReader, sd, cachedWriter); err != nil {
-		state.ReleaseExec(cur)
+		state.ReleasePooled(cur)
 		return nil, err
 	}
-	state.ReleaseExec(cur)
+	state.ReleasePooled(cur)
 	if !traceTypeTrace {
 		traceResult.Trace = []*ParityTrace{}
 	}

@@ -1853,7 +1853,10 @@ func requireIIChunks(t *testing.T, tx kv.Tx, table string, m iiChunkModel) {
 			want = append(want, fmt.Sprintf("%x:%016x", k, n))
 		}
 	}
-	require.ElementsMatch(t, want, iiValuePairs(t, tx, table))
+	got := iiValuePairs(t, tx, table)
+	slices.Sort(want)
+	slices.Sort(got)
+	require.Equal(t, want, got)
 
 	var prevKey []byte
 	var prevMax uint64

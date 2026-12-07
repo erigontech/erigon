@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/prune"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
@@ -1179,7 +1180,7 @@ func TestCallConstructorRejectsLookupOfAnotherPosition(t *testing.T) {
 			binary.BigEndian.PutUint64(entry[:8], block.NumberU64())
 			binary.BigEndian.PutUint64(entry[8:], txNum)
 			require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
-				return tx.Put(kv.TxLookup, creationHash[:], entry)
+				return tx.Put(kv.TxLookup, rawdb.TxLookupKey(block.NumberU64(), creationHash), entry)
 			}))
 			_, err := api.CallConstructor(ctx, types.CreateAddress(testAddr, 0), replacement)
 			require.EqualError(t, err, "could not find txn hash")

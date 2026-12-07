@@ -32,6 +32,8 @@ type BalanceChange struct {
 
 // TransactionTrace exposes net changes from transaction prestate to ASSERT,
 // including payment escrow and nonce consumption, before final fee settlement.
+// Nonces contains account nonce changes. Consuming a keyed nonce writes to the
+// nonce manager's storage, so the change appears in Slots.
 // State tables are sorted by address (then key for storage); events keep emission order.
 type TransactionTrace struct {
 	Balances []BalanceChange
