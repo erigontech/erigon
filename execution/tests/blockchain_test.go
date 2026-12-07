@@ -2592,7 +2592,8 @@ func TestParallelCounterChainMatchesSerial(t *testing.T) {
 	counterCode := slowCounterCode
 	copierCode := []byte{
 		byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0,
-		byte(vm.PUSH20)}
+		byte(vm.PUSH20),
+	}
 	copierCode = append(copierCode, counter[:]...)
 	copierCode = append(copierCode, byte(vm.GAS), byte(vm.CALL), byte(vm.POP),
 		byte(vm.PUSH1), 0, byte(vm.SLOAD), byte(vm.SELFBALANCE), byte(vm.ADD), byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.STOP))
