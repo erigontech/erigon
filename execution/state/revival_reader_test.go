@@ -345,16 +345,16 @@ func TestSelfdestructWriteSetShape(t *testing.T) {
 			base.Nonce = 1
 			base.Incarnation = 3
 
-			ibs := NewWithVersionMap(&sdAccountReader{addr: addr, account: &base}, NewVersionMap(nil))
-			ibs.SetTxContext(1, 2)
-			ibs.SetVersion(0)
-			require.NoError(t, ibs.SetCode(addr, []byte{0x60, 0x00}, tracing.CodeChangeUnspecified))
-			require.NoError(t, ibs.SetNonce(addr, 9, tracing.NonceChangeUnspecified))
-			destroyed, err := ibs.Selfdestruct(addr, preserveBalance)
+			ts := NewWithVersionMap(&sdAccountReader{addr: addr, account: &base}, NewVersionMap(nil))
+			ts.WithTxContext(1, 2)
+			ts.SetVersion(0)
+			require.NoError(t, ts.SetCode(addr, []byte{0x60, 0x00}, tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetNonce(addr, 9, tracing.NonceChangeUnspecified))
+			destroyed, err := ts.Selfdestruct(addr, preserveBalance)
 			require.NoError(t, err)
 			require.True(t, destroyed)
 
-			writes, fwErr := ibs.FinalizedWrites(&chain.Rules{})
+			writes, fwErr := ts.FinalizedWrites(&chain.Rules{})
 			require.NoError(t, fwErr)
 			for _, path := range []AccountPath{AddressPath, CodePath, CodeSizePath} {
 				require.False(t, writes.Has(WriteHeader{Address: addr, Path: path}), "%s must not survive the destruct", path)
@@ -513,16 +513,16 @@ func TestSelfdestructRecordReadsBackWiped(t *testing.T) {
 			base.Incarnation = 3
 
 			vm := NewVersionMap(nil)
-			ibs := NewWithVersionMap(&sdAccountReader{addr: addr, account: &base}, vm)
-			ibs.SetTxContext(1, 2)
-			ibs.SetVersion(0)
-			require.NoError(t, ibs.SetCode(addr, []byte{0x60, 0x00}, tracing.CodeChangeUnspecified))
-			require.NoError(t, ibs.SetNonce(addr, 9, tracing.NonceChangeUnspecified))
-			destroyed, err := ibs.Selfdestruct(addr, preserveBalance)
+			ts := NewWithVersionMap(&sdAccountReader{addr: addr, account: &base}, vm)
+			ts.WithTxContext(1, 2)
+			ts.SetVersion(0)
+			require.NoError(t, ts.SetCode(addr, []byte{0x60, 0x00}, tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetNonce(addr, 9, tracing.NonceChangeUnspecified))
+			destroyed, err := ts.Selfdestruct(addr, preserveBalance)
 			require.NoError(t, err)
 			require.True(t, destroyed)
 
-			fw, fwErr := ibs.FinalizedWrites(&chain.Rules{})
+			fw, fwErr := ts.FinalizedWrites(&chain.Rules{})
 			require.NoError(t, fwErr)
 			vm.FlushWrites(fw, true)
 
@@ -570,11 +570,11 @@ func TestWipedReadAfterRevivalKeepsSelfDestructFalse(t *testing.T) {
 	freshKey := accounts.InternKey(common.Hash{31: 2})
 	for _, tc := range []struct {
 		name string
-		read func(ibs *IntraBlockState) error
+		read func(ts *TransactionState) error
 	}{
-		{"stale storage cell", func(ibs *IntraBlockState) error { _, err := ibs.GetState(addr, staleKey); return err }},
-		{"storage with no cell", func(ibs *IntraBlockState) error { _, err := ibs.GetState(addr, freshKey); return err }},
-		{"code", func(ibs *IntraBlockState) error { _, err := ibs.GetCode(addr); return err }},
+		{"stale storage cell", func(ts *TransactionState) error { _, err := ts.GetState(addr, staleKey); return err }},
+		{"storage with no cell", func(ts *TransactionState) error { _, err := ts.GetState(addr, freshKey); return err }},
+		{"code", func(ts *TransactionState) error { _, err := ts.GetCode(addr); return err }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -587,16 +587,16 @@ func TestWipedReadAfterRevivalKeepsSelfDestructFalse(t *testing.T) {
 			writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 2}, false, true)
 			writeFor(vm, addr, AddressPath, accounts.NilKey, Version{TxIndex: 2}, &fresh, true)
 
-			ibs := NewWithVersionMap(newAccountStateReader(addr), vm)
-			ibs.SetTxContext(1, 3)
-			ibs.SetVersion(0)
-			require.NoError(t, tc.read(ibs))
+			ts := NewWithVersionMap(newAccountStateReader(addr), vm)
+			ts.WithTxContext(1, 3)
+			ts.SetVersion(0)
+			require.NoError(t, tc.read(ts))
 			// Before HasSelfdestructed, which records the cell itself and ignores a
 			// value read from the version map.
-			recorded, ok := ibs.reads.GetSelfDestruct(addr)
+			recorded, ok := ts.reads.GetSelfDestruct(addr)
 			require.True(t, ok)
 			require.False(t, recorded.Val, "the recorded read must hold the revival")
-			destructed, err := ibs.HasSelfdestructed(addr)
+			destructed, err := ts.HasSelfdestructed(addr)
 			require.NoError(t, err)
 			require.False(t, destructed, "the account was revived by tx 2, so it is not self-destructed")
 		})

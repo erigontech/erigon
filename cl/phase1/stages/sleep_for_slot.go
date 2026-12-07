@@ -33,6 +33,7 @@ import (
 const sleepForSlotHeadPollInterval = 200 * time.Millisecond
 
 type sleepForSlotForkChoice interface {
+	FastConfirmationChanged() <-chan struct{}
 	GetHeadNode() (forkchoice.ForkChoiceNode, uint64, error)
 	GetExecutionHead(forkchoice.ForkChoiceNode) (common.Hash, bool)
 	LastExecutionHead() common.Hash
@@ -57,6 +58,7 @@ type sleepForSlotWake struct {
 	root          common.Hash
 	executionHead common.Hash
 	at            time.Time
+	safeChanged   bool
 }
 
 // A head that the ForkChoice stage did not materialize (it failed, or the head moved away and back) may wake the
@@ -74,6 +76,7 @@ func waitForNextSlotOrHeadChange(
 	committedRoot common.Hash,
 	committedExecutionHead common.Hash,
 ) (sleepForSlotWake, bool, error) {
+	lastWake.safeChanged = false
 	nextSlotTime := clock.GetSlotTime(nextSlot)
 	timer := time.NewTimer(time.Until(nextSlotTime))
 	defer timer.Stop()
@@ -99,6 +102,9 @@ func waitForNextSlotOrHeadChange(
 		select {
 		case <-ctx.Done():
 			return sleepForSlotWake{}, false, ctx.Err()
+		case <-forkChoice.FastConfirmationChanged():
+			lastWake.safeChanged = true
+			return lastWake, true, nil
 		case <-timer.C:
 			return sleepForSlotWake{}, false, nil
 		case <-tick:

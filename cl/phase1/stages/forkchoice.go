@@ -62,27 +62,52 @@ func selectForkChoiceHead(cfg *Cfg) (head forkchoice.ForkChoiceNode, headSlot ui
 	return head, headSlot, nil
 }
 
+type forkChoiceUpdate struct {
+	beaconHead, head, safe, finalized common.Hash
+}
+
 func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head forkchoice.ForkChoiceNode, headSlot uint64) error {
 	headRoot := head.Root
 	headVersion := cfg.beaconCfg.GetCurrentStateVersion(headSlot / cfg.beaconCfg.SlotsPerEpoch)
-	executionHead, fcuErr, err := sendHeadForkChoiceUpdate(ctx, logger, cfg, head, headVersion)
+	engine := cfg.forkChoice.Engine()
+	if engine != nil && cfg.safeUpdatePending && headForkChoiceUpdate(cfg, head) == cfg.lastFailedForkChoice {
+		if delay := time.Until(cfg.forkChoiceRetryAt); delay > 0 {
+			if err := common.Sleep(ctx, delay); err != nil {
+				return err
+			}
+		}
+	}
+	_, update, fcuErr, err := sendHeadForkChoiceUpdate(ctx, logger, cfg, head, headVersion)
 	if err != nil {
 		return err
 	}
 	switch {
+	case engine == nil:
+		cfg.safeUpdatePending = false
 	case fcuErr == nil:
-	case errors.Is(fcuErr, execution_client.ErrForkChoiceUpdateTimeout):
-		// A forkchoice update that ran out of time is not a rejection, and sync has no payload
-		// to lose by carrying on: the next head will send another one.
-		logger.Debug("[Caplin] forkchoice update timed out", "head", headRoot)
-	case errors.Is(fcuErr, execution_client.ErrForkChoiceUpdateBusy):
-		logger.Debug("[Caplin] forkchoice update was not started", "head", headRoot)
+		cfg.safeUpdatePending = false
+		cfg.forkChoiceRetryAt = time.Time{}
 	default:
-		return fmt.Errorf("failed to run forkchoice: %w", fcuErr)
+		if cfg.safeUpdatePending {
+			cfg.lastFailedForkChoice = update
+			cfg.forkChoiceRetryAt = time.Now().Add(sleepForSlotRewakeInterval)
+		}
+		switch {
+		case errors.Is(fcuErr, execution_client.ErrForkChoiceUpdateTimeout):
+			// A forkchoice update that ran out of time is not a rejection, and sync has no payload
+			// to lose by carrying on: the next head will send another one.
+			logger.Debug("[Caplin] forkchoice update timed out", "head", headRoot)
+		case errors.Is(fcuErr, execution_client.ErrForkChoiceUpdateBusy):
+			logger.Debug("[Caplin] forkchoice update was not started", "head", headRoot)
+		case errors.Is(fcuErr, execution_client.ErrForkChoiceUpdateSyncing):
+			logger.Debug("[Caplin] forkchoice update deferred", "head", headRoot, "err", fcuErr)
+		default:
+			return fmt.Errorf("failed to run forkchoice: %w", fcuErr)
+		}
 	}
 	// The stage's payload decision may differ from the poll that woke it.
 	// Keep the wake's throttle key current without changing its timestamp.
-	cfg.sleepForSlotLastWake.executionHead = executionHead
+	cfg.sleepForSlotLastWake.executionHead = update.head
 
 	// Set the status in the RPC
 	if err2 := cfg.rpc.SetStatus(
@@ -95,42 +120,41 @@ func notifyServicesOfHead(ctx context.Context, logger log.Logger, cfg *Cfg, head
 	return nil
 }
 
-// sendHeadForkChoiceUpdate resolves the head's execution hash and sends its FCU, under the execution head lock from Gloas.
-func sendHeadForkChoiceUpdate(ctx context.Context, logger log.Logger, cfg *Cfg, head forkchoice.ForkChoiceNode, headVersion clparams.StateVersion) (executionHead common.Hash, fcuErr, err error) {
+func headForkChoiceUpdate(cfg *Cfg, head forkchoice.ForkChoiceNode) forkChoiceUpdate {
+	finalized, safe := cfg.forkChoice.GetExecutionFinalityHashes(head.Root,
+		cfg.forkChoice.GetFinalizedExecutionHash(cfg.forkChoice.FinalizedCheckpoint().Root),
+		cfg.forkChoice.GetFinalizedExecutionHash(cfg.forkChoice.JustifiedCheckpoint().Root))
+	return forkChoiceUpdate{beaconHead: head.Root, head: cfg.forkChoice.GetHeadExecutionHash(head), safe: safe, finalized: finalized}
+}
+
+// sendHeadForkChoiceUpdate resolves the head's FCU and sends it, under the execution head lock from Gloas.
+func sendHeadForkChoiceUpdate(ctx context.Context, logger log.Logger, cfg *Cfg, head forkchoice.ForkChoiceNode, headVersion clparams.StateVersion) (sentHead forkchoice.ForkChoiceNode, update forkChoiceUpdate, fcuErr, err error) {
 	if headVersion >= clparams.GloasVersion {
 		unlock, err := cfg.forkChoice.LockExecutionHead(ctx)
 		if err != nil {
-			return common.Hash{}, nil, fmt.Errorf("failed to lock the execution head: %w", err)
+			return head, update, nil, fmt.Errorf("failed to lock the execution head: %w", err)
 		}
 		defer unlock()
 		current, _, err := cfg.forkChoice.GetHeadNode()
 		if err != nil {
-			return common.Hash{}, nil, err
+			return head, update, nil, err
 		}
 		if current.Root != head.Root {
-			return common.Hash{}, nil, errHeadSuperseded
+			return head, update, nil, errHeadSuperseded
 		}
 		head = current
 	}
-	executionHead = cfg.forkChoice.GetHeadExecutionHash(head)
+	update = headForkChoiceUpdate(cfg, head)
 	if engine := cfg.forkChoice.Engine(); engine != nil {
-		finalizedCheckpoint := cfg.forkChoice.FinalizedCheckpoint()
-		justifiedCheckpoint := cfg.forkChoice.JustifiedCheckpoint()
 		logger.Debug("Caplin is sending forkchoice")
-
 		var headValid bool
-		headValid, fcuErr = engine.ForkChoiceUpdateHead(
-			ctx,
-			cfg.forkChoice.GetFinalizedExecutionHash(finalizedCheckpoint.Root),
-			cfg.forkChoice.GetFinalizedExecutionHash(justifiedCheckpoint.Root),
-			executionHead, headVersion,
-		)
+		headValid, fcuErr = engine.ForkChoiceUpdateHead(ctx, update.finalized, update.safe, update.head, headVersion)
 		if headValid {
-			cfg.forkChoice.OnHeadPayloadValidated(head.Root, executionHead)
+			cfg.forkChoice.OnHeadPayloadValidated(head.Root, update.head)
 		}
 	}
-	cfg.forkChoice.RecordExecutionHead(executionHead, fcuErr)
-	return executionHead, fcuErr, nil
+	cfg.forkChoice.RecordExecutionHead(update.head, fcuErr)
+	return head, update, fcuErr, nil
 }
 
 // updateCanonicalChainInTheDatabase marks the chain from headRoot back to a canonical
@@ -633,6 +657,11 @@ func doForkchoiceRoutine(ctx context.Context, logger log.Logger, cfg *Cfg, args 
 	cfg.forkChoiceSuperseded = false
 	head, headSlot, err := selectForkChoiceHead(cfg)
 	if err != nil {
+		if cfg.safeUpdatePending {
+			if waitErr := common.Sleep(ctx, sleepForSlotRewakeInterval); waitErr != nil {
+				return waitErr
+			}
+		}
 		return fmt.Errorf("failed to compute and notify services of new fork choice: %w", err)
 	}
 	headRoot := head.Root

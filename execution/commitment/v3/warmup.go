@@ -16,7 +16,11 @@
 
 package v3
 
-import "github.com/erigontech/erigon/execution/commitment/nibbles"
+import (
+	"runtime"
+
+	"github.com/erigontech/erigon/execution/commitment/nibbles"
+)
 
 func warmupStepV3(data, hashedKey []byte, depth int) (nextDepth int, stop bool) {
 	if depth < 0 || depth >= len(hashedKey) {
@@ -56,6 +60,8 @@ func warmupStepV3(data, hashedKey []byte, depth int) (nextDepth int, stop bool) 
 	}
 	return nextDepth, false
 }
+
+func BranchPrefetchWorkers() int { return runtime.GOMAXPROCS(0) }
 
 func PrefetchPath(read func(key []byte) []byte, addrHash, slotHash []byte) {
 	plane, hash := byte(tagAccountNode), addrHash

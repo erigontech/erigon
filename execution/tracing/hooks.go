@@ -43,8 +43,8 @@ type OpContext interface {
 	CodeHash() accounts.CodeHash
 }
 
-// IntraBlockState gives tracers access to the whole state.
-type IntraBlockState interface {
+// TransactionState gives tracers access to the whole state.
+type TransactionState interface {
 	GetBalance(accounts.Address) (uint256.Int, error)
 	GetNonce(accounts.Address) (uint64, error)
 	GetCode(accounts.Address) ([]byte, error)
@@ -62,9 +62,9 @@ type VMContext struct {
 	Time        uint64
 	Random      *common.Hash
 	// Effective txn gas price
-	GasPrice        uint256.Int
-	ChainConfig     *chain.Config
-	IntraBlockState IntraBlockState
+	GasPrice         uint256.Int
+	ChainConfig      *chain.Config
+	TransactionState TransactionState
 
 	// Rules is the resolved rule set the EVM ran under. Tracers classify
 	// precompiles from it rather than rebuilding one, so a chain whose forks or
@@ -172,13 +172,13 @@ type (
 		- State events -
 	*/
 
-	// AccountAccessHook reports an intended precompile account access before its
-	// gas charge, including attempts where that charge fails. Handlers must not
-	// read or warm the account in execution state.
+	// AccountAccessHook reports an account access by a precompile or SETCODEFROM
+	// before its gas charge. The charge can fail, so handlers must leave the
+	// account unread and its warmth unchanged in execution state.
 	AccountAccessHook = func(addr accounts.Address)
 
-	// AccountReadHook is called before a precompile reads an account, after the
-	// account access gas charge succeeds.
+	// AccountReadHook runs before a precompile or SETCODEFROM reads the account,
+	// after the access charge succeeds.
 	AccountReadHook = func(addr accounts.Address)
 
 	// BalanceChangeHook is called when the balance of an account changes.
@@ -517,7 +517,7 @@ type CodeChangeReason byte
 const (
 	CodeChangeUnspecified CodeChangeReason = 0
 
-	// CodeChangeContractCreation is when a new contract is deployed via CREATE/CREATE2 operations.
+	// CodeChangeContractCreation records code deposited from the initcode's return data.
 	CodeChangeContractCreation CodeChangeReason = 1
 
 	// CodeChangeGenesis is when contract code is set during blockchain genesis or initial setup.
@@ -535,6 +535,9 @@ const (
 	// CodeChangeRevert is emitted when the code is reverted back to a previous value due to call failure.
 	// It is only emitted when the tracer has opted in to use the journaling wrapper (WrapWithJournal).
 	CodeChangeRevert CodeChangeReason = 6
+
+	// CodeChangeAdoption records a code hash change made by SETCODEFROM, including during creation.
+	CodeChangeAdoption CodeChangeReason = 7
 )
 
 // OpcodeMask is the set of opcodes a tracer asks to see, one bit per opcode so the

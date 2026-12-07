@@ -385,7 +385,7 @@ func acceptGossipIntegrationEnvelope(
 	require.NoError(t, err)
 	require.Equal(t, validator.PublicKey(), [48]byte(bls.CompressPublicKey(key.PublicKey())), "the signing key must match the fixture's proposer")
 	signExecutionPayloadEnvelope(t, blockState, block.Block.Slot, envelope, key)
-	service := services.NewExecutionPayloadService(t.Context(), store, blockState.BeaconConfig(), emitter, nil)
+	service := services.NewExecutionPayloadService(t.Context(), nil, store, eth_clock.NewEthereumClockWithNow(0, common.Hash{}, blockState.BeaconConfig(), time.Now), blockState.BeaconConfig(), emitter, nil)
 	encoded, err := envelope.EncodeSSZ(nil)
 	require.NoError(t, err)
 	decoded, err := service.DecodeGossipMessage("", encoded, clparams.GloasVersion)
@@ -427,7 +427,7 @@ func prepareGossipIntegrationEnvelope(
 	key, err := bls.NewPrivateKeyFromBytes(keyBytes)
 	require.NoError(t, err)
 	signExecutionPayloadEnvelope(t, blockState, block.Block.Slot, envelope, key)
-	return services.NewExecutionPayloadService(t.Context(), fixture.store, blockState.BeaconConfig(), beaconevents.NewEventEmitter(), nil), root
+	return services.NewExecutionPayloadService(t.Context(), nil, fixture.store, eth_clock.NewEthereumClockWithNow(0, common.Hash{}, blockState.BeaconConfig(), time.Now), blockState.BeaconConfig(), beaconevents.NewEventEmitter(), nil), root
 }
 
 func TestGloasGossipAcceptsEnvelopeWhenELInvalidatesPayload(t *testing.T) {
@@ -1452,4 +1452,31 @@ func TestStoreBlockAndBlobsDoesNotRollBackSameRootFullHead(t *testing.T) {
 
 		requireCommittedExecutionHead(t, fixture, bid.BlockHash)
 	})
+}
+
+func TestPayloadBuildFinalityHashesAfterCheckpointSync(t *testing.T) {
+	for _, anchorHash := range []common.Hash{{1}, {}} {
+		t.Run(anchorHash.Hex(), func(t *testing.T) {
+			anchor, handler, _, _, _ := setupGloasPreparationTest(t)
+			parentHash := common.Hash{2}
+			anchor.SetLatestBlockHash(anchorHash)
+			anchor.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{ParentBlockHash: anchorHash})
+			synced := synced_data.NewSyncedDataManager(handler.beaconChainCfg, true)
+			graph, err := fork_graph.NewForkGraphDisk(anchor, synced, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+			require.NoError(t, err)
+			clock := eth_clock.NewEthereumClock(anchor.GenesisTime(), anchor.GenesisValidatorsRoot(), handler.beaconChainCfg)
+			store, err := forkchoice.NewForkChoiceStore(clock, anchor, nil, pool.NewOperationsPool(handler.beaconChainCfg), graph, handler.emitters, synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), handler.validatorParams, false, nil)
+			require.NoError(t, err)
+			handler.forkchoiceStore = store
+			require.Empty(t, store.GetFinalizedExecutionHash(anchor.FinalizedCheckpoint().Root))
+
+			finalized, safe := handler.payloadBuildFinalityHashes(anchor, store.AnchorRoot(), parentHash)
+			require.Equal(t, parentHash, finalized, "disabled FCR preserves the existing fallback")
+			require.Equal(t, parentHash, safe)
+			store.EnableFastConfirmation(anchor.CurrentJustifiedCheckpoint())
+			finalized, safe = handler.payloadBuildFinalityHashes(anchor, store.AnchorRoot(), parentHash)
+			require.Equal(t, anchorHash, finalized)
+			require.Equal(t, anchorHash, safe)
+		})
+	}
 }
