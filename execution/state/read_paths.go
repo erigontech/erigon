@@ -260,11 +260,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 	// writer overwrite the recorded read, so seal-time re-validation would compare the
 	// re-resolved version against itself and miss the divergence. Per-cell, not per-address:
 	// only the tx's own write to this exact cell takes precedence (via writeHit below).
-	// A committed read wants the pre-tx value, which is what the tx's first read of the cell
-	// recorded: a read after the tx's own write is served from the write set and not recorded.
-	// A tx that created or destroyed the account answers otherwise.
-	if !commited && !s.writes.Has(WriteHeader{Address: addr, Path: path, Key: key}) ||
-		commited && path == StoragePath && !s.wroteAccountLifecycle(addr) {
+	if !commited && !s.writes.Has(WriteHeader{Address: addr, Path: path, Key: key}) {
 		if prHeader, ok := s.reads.getHeader(addr, path, key); ok &&
 			(prHeader.Source == MapRead || prHeader.Source == StorageRead) {
 			r.outcome = outcomeReadSetHit
@@ -301,6 +297,11 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 		}
 		if !revived && path != CodePath {
 			sdVersion := Version{TxIndex: destructTxIndex, Incarnation: sdRes.Incarnation()}
+			// The status of the balance tells a kept balance from a removed account, so the read
+			// waits for a run that is still writing it.
+			if path == BalancePath && pathRead.Status() == MVReadResultDependency {
+				s.recordDep(pathRead.DepIdx())
+			}
 			if path == BalancePath && pathRead.ValStatus() != ValueDeleted {
 				// A balance-preserving SELFDESTRUCT keeps the balance (its write is not
 				// stamped ValueDeleted); code, nonce and incarnation clear as in a normal
@@ -337,6 +338,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 					case StoragePath:
 						s.reads.SetStorage(addr, key, VersionedRead[uint256.Int]{ReadHeader: hdr})
 					case BalancePath:
+						hdr.wiped = true
 						s.reads.SetBalance(addr, VersionedRead[uint256.Int]{ReadHeader: hdr})
 					case NoncePath:
 						s.reads.SetNonce(addr, VersionedRead[uint64]{ReadHeader: hdr})
@@ -698,7 +700,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 // readAccountInternal performs an AddressPath readCore + typed extraction
 // of *accounts.Account, for sibling-account reads that take no typed callback.
 func readAccountInternal(s *TransactionState, addr accounts.Address) (*accounts.Account, ReadSource, Version, error) {
-	if s.warmReadable(addr) {
+	if _, own := s.writes.GetAddress(addr); !own {
 		if tr, ok := s.reads.GetAddress(addr); ok && warmSource(tr.Source) {
 			if tr.Val != nil {
 				return tr.Val.Account(), tr.Source, tr.Version, nil
@@ -858,21 +860,19 @@ func seedOrigin(s *TransactionState, addr accounts.Address) (acc *accounts.Accou
 // read that the wrapper-level read-once fast path can return directly.
 func warmSource(src ReadSource) bool { return src == MapRead || src == StorageRead }
 
-// warmReadable reports whether addr has no own write this tx, so a recorded read
-// of it is a stable snapshot the read-once fast path can serve (own writes take
-// precedence and must go through the full path). Same gate as writeHit.
+// warmReadable reports whether addr has no journalled change (journal dirties). EndTransaction
+// clears the dirties but keeps the writes. It gates answers built from several recorded cells of
+// addr; a single-cell read checks only the own write to that cell, as in readCore.
 func (ts *TransactionState) warmReadable(addr accounts.Address) bool {
 	_, dirty := ts.journal.dirties[addr]
 	return !dirty
 }
 
 // warmField serves a repeat read of an account field without the version-map
-// probe: this tx's own write on a dirty address, else the recorded read.
+// probe: this tx's own write to the field, else the recorded read.
 func warmField[T any](s *TransactionState, addr accounts.Address, writes map[accounts.Address]*VersionedWrite[T], reads map[accounts.Address]VersionedRead[T]) (T, ReadSource, Version, bool) {
-	if !s.warmReadable(addr) {
-		if vw, ok := writes[addr]; ok {
-			return vw.Val, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, true
-		}
+	if vw, ok := writes[addr]; ok {
+		return vw.Val, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, true
 	}
 	if tr, ok := reads[addr]; ok && warmSource(tr.Source) {
 		return tr.Val, tr.Source, tr.Version, true
@@ -884,7 +884,7 @@ func warmField[T any](s *TransactionState, addr accounts.Address, writes map[acc
 // readBalance returns the address's balance using the version-aware
 // read pipeline.  Inlines the storage-read fallback.
 func readBalance(s *TransactionState, addr accounts.Address) (uint256.Int, ReadSource, Version, error) {
-	if s.warmReadable(addr) {
+	if _, own := s.writes.GetBalance(addr); !own {
 		if tr, ok := s.reads.GetBalance(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
@@ -927,7 +927,7 @@ func readBalance(s *TransactionState, addr accounts.Address) (uint256.Int, ReadS
 // miss and does not perform a storage fallback.  When the core signals
 // recordVR, records the read with currentBalance as the typed default.
 func refreshBalance(s *TransactionState, addr accounts.Address, currentBalance uint256.Int) (uint256.Int, ReadSource, Version, error) {
-	if s.warmReadable(addr) {
+	if _, own := s.writes.GetBalance(addr); !own {
 		if tr, ok := s.reads.GetBalance(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
@@ -965,7 +965,7 @@ func refreshBalance(s *TransactionState, addr accounts.Address, currentBalance u
 
 // readNonce returns the nonce using the version-aware read pipeline.
 func readNonce(s *TransactionState, addr accounts.Address, committed bool) (uint64, ReadSource, Version, error) {
-	if committed || s.warmReadable(addr) {
+	if _, own := s.writes.GetNonce(addr); committed || !own {
 		if tr, ok := s.reads.GetNonce(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
@@ -1005,7 +1005,7 @@ func readNonce(s *TransactionState, addr accounts.Address, committed bool) (uint
 }
 
 func refreshNonce(s *TransactionState, addr accounts.Address, currentNonce uint64) (uint64, ReadSource, Version, error) {
-	if s.warmReadable(addr) {
+	if _, own := s.writes.GetNonce(addr); !own {
 		if tr, ok := s.reads.GetNonce(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
@@ -1040,7 +1040,7 @@ func refreshNonce(s *TransactionState, addr accounts.Address, currentNonce uint6
 
 // readIncarnation returns the incarnation counter.
 func readIncarnation(s *TransactionState, addr accounts.Address) (uint64, ReadSource, Version, error) {
-	if s.warmReadable(addr) {
+	if _, own := s.writes.GetIncarnation(addr); !own {
 		if tr, ok := s.reads.GetIncarnation(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
@@ -1167,7 +1167,7 @@ type codeSegment struct {
 // into seg.dst and records the read without the code bytes. A repeated read of the same address reads
 // the whole code once and keeps it in the record, so later copies do not decode it again.
 func readCodeSegment(s *TransactionState, addr accounts.Address, seg *codeSegment) (accounts.Code, ReadSource, Version, error) {
-	if s.warmReadable(addr) {
+	if _, own := s.writes.GetCode(addr); !own {
 		if tr, ok := s.reads.GetCode(addr); ok && warmSource(tr.Source) {
 			code, err := s.recordedCode(addr, tr)
 			return code, tr.Source, tr.Version, err
@@ -1333,7 +1333,7 @@ func readCodeSize(s *TransactionState, addr accounts.Address) (int, ReadSource, 
 
 // readCodeHash returns the contract code hash.
 func readCodeHash(s *TransactionState, addr accounts.Address, commited bool) (accounts.CodeHash, ReadSource, Version, error) {
-	if !commited && s.warmReadable(addr) {
+	if _, own := s.writes.GetCodeHash(addr); !commited && !own {
 		if tr, ok := s.reads.GetCodeHash(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
@@ -1380,7 +1380,7 @@ func readCodeHash(s *TransactionState, addr accounts.Address, commited bool) (ac
 
 // refreshCodeHash is the in-memory-only variant for CodeHashPath.
 func refreshCodeHash(s *TransactionState, addr accounts.Address, currentHash accounts.CodeHash) (accounts.CodeHash, ReadSource, Version, error) {
-	if s.warmReadable(addr) {
+	if _, own := s.writes.GetCodeHash(addr); !own {
 		if tr, ok := s.reads.GetCodeHash(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
@@ -1427,10 +1427,8 @@ func readState(s *TransactionState, addr accounts.Address, key accounts.StorageK
 // which SetState uses to decide between deleting vs. updating the
 // versioned write on revert.
 func readStateForSet(s *TransactionState, addr accounts.Address, key accounts.StorageKey) (uint256.Int, ReadSource, Version, bool, error) {
-	if !s.warmReadable(addr) {
-		if vw, ok := s.writes.GetStorage(addr, key); ok {
-			return vw.Val, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, false, nil
-		}
+	if vw, ok := s.writes.GetStorage(addr, key); ok {
+		return vw.Val, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, false, nil
 	}
 	if tr, ok := s.reads.GetStorage(addr, key); ok && warmSource(tr.Source) {
 		return tr.Val, tr.Source, tr.Version, true, nil
@@ -1470,6 +1468,14 @@ func readStateForSet(s *TransactionState, addr accounts.Address, key accounts.St
 
 // readCommittedState reads a storage slot with committed-view semantics.
 func readCommittedState(s *TransactionState, addr accounts.Address, key accounts.StorageKey) (uint256.Int, ReadSource, Version, error) {
+	// The pre-tx value is what the tx's first read of the slot recorded: a read after the tx's
+	// own write is served from the write set and not recorded. A tx that created or destroyed
+	// the account answers otherwise.
+	if !s.wroteAccountLifecycle(addr) {
+		if tr, ok := s.reads.GetStorage(addr, key); ok && warmSource(tr.Source) {
+			return tr.Val, tr.Source, tr.Version, nil
+		}
+	}
 	var r readPathResult
 	readCore(s, addr, StoragePath, key, true, false, &r)
 	if r.err != nil {
@@ -1510,8 +1516,6 @@ func readSelfDestruct(s *TransactionState, addr accounts.Address) (bool, ReadSou
 		if cc, ok := s.ownCreateContract(addr); ok && cc {
 			return false, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, nil
 		}
-	}
-	if s.warmReadable(addr) {
 		if tr, ok := s.reads.GetSelfDestruct(addr); ok && warmSource(tr.Source) {
 			return tr.Val, tr.Source, tr.Version, nil
 		}
