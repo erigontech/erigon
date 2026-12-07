@@ -173,16 +173,32 @@ func BuildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *A
 		return false, nil
 	}
 
-	fPath := filepath.Join(root, fName)
-
-	// TODO: Consider using the auto-piece sizing?
-	info := &metainfo.Info{PieceLength: downloadercfg.DefaultPieceSize, Name: fName}
-	if err := info.BuildFromFilePath(fPath); err != nil {
+	mi, err := newMetaInfoFromFile(filepath.Join(root, fName), fName)
+	if err != nil {
 		return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
 	}
-	info.Name = fName
+	return torrentFiles.Create(fName, mi)
+}
 
-	return torrentFiles.CreateWithMetaInfo(info, nil)
+// newMetaInfoFromFile is the only place that creates new metainfo, so that every torrent Erigon
+// publishes uses the same piece length and fields.
+func newMetaInfoFromFile(fPath, name string) (*metainfo.MetaInfo, error) {
+	info := metainfo.Info{PieceLength: downloadercfg.DefaultPieceSize}
+	if err := info.BuildFromFilePath(fPath); err != nil {
+		return nil, err
+	}
+	info.Name = name
+	infoBytes, err := bencode.Marshal(info)
+	if err != nil {
+		return nil, err
+	}
+	return &metainfo.MetaInfo{
+		CreationDate: time.Now().Unix(),
+		// TODO: Differentiate direct web source vs generated locally.
+		CreatedBy:    "erigon",
+		InfoBytes:    infoBytes,
+		AnnounceList: Trackers,
+	}, nil
 }
 
 // BuildTorrentFilesIfNeed - create .torrent files from .seg files (big IO) - if .seg files were added manually
@@ -236,25 +252,6 @@ Loop:
 		return int(createdAmount.Load()), err
 	}
 	return int(createdAmount.Load()), nil
-}
-
-func CreateMetaInfo(info *metainfo.Info, mi *metainfo.MetaInfo) (*metainfo.MetaInfo, error) {
-	if mi == nil {
-		infoBytes, err := bencode.Marshal(info)
-		if err != nil {
-			return nil, err
-		}
-		mi = &metainfo.MetaInfo{
-			CreationDate: time.Now().Unix(),
-			// TODO: Differentiate direct web source vs generated locally.
-			CreatedBy:    "erigon",
-			InfoBytes:    infoBytes,
-			AnnounceList: Trackers,
-		}
-	} else {
-		mi.AnnounceList = Trackers
-	}
-	return mi, nil
 }
 
 func AllTorrentPaths(dirs datadir.Dirs) ([]string, error) {

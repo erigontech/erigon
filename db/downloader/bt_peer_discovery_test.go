@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/anacrolix/torrent"
-	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -189,16 +188,9 @@ func newTestClientConfig(t *testing.T, dataDir string) *torrent.ClientConfig {
 
 func buildTestMetainfo(t *testing.T, dir, filename string) metainfo.MetaInfo {
 	t.Helper()
-	info := metainfo.Info{
-		PieceLength: 256 * 1024,
-	}
-	err := info.BuildFromFilePath(filepath.Join(dir, filename))
+	mi, err := newMetaInfoFromFile(filepath.Join(dir, filename), filename)
 	require.NoError(t, err)
-
-	var mi metainfo.MetaInfo
-	mi.InfoBytes, err = bencode.Marshal(info)
-	require.NoError(t, err)
-	return mi
+	return *mi
 }
 
 func makeNodeWithBT(t *testing.T, key *ecdsa.PrivateKey, ip net.IP, ct *enr.ChainToml, bt enr.BT) *enode.Node {

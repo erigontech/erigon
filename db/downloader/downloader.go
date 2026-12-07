@@ -1538,8 +1538,9 @@ func (d *Downloader) addCompleteTorrentFromMetainfo(
 
 func (d *Downloader) saveMetainfoFromTorrent(t *torrent.Torrent) error {
 	mi := t.Metainfo()
+	mi.AnnounceList = Trackers
 	// This checks for existence last I checked, which isn't really what we want.
-	created, err := d.torrentFS.CreateWithMetaInfo(t.Info(), &mi)
+	created, err := d.torrentFS.Create(t.Info().Name, &mi)
 	if err == nil && !created {
 		err = fs.ErrExist
 	}

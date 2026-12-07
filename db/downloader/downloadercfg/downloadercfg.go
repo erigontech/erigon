@@ -45,10 +45,9 @@ import (
 	"github.com/erigontech/erigon/db/snapcfg"
 )
 
-// DefaultPieceSize - Erigon serves many big files, bigger pieces will reduce
-// amount of network announcements, but can't go over 2Mb. TODO: This is definitely not true.
-// see https://wiki.theory.org/BitTorrentSpecification#Metainfo_File_Structure
-const DefaultPieceSize = 2 * 1024 * 1024
+// DefaultPieceSize is the piece length of metainfo that Erigon creates. Torrent client memory grows
+// with the number of pieces, and snapshot files reach hundreds of GiB.
+const DefaultPieceSize = 16 << 20
 
 // DefaultNetworkChunkSize - how much data request per 1 network call to peer.
 // BitTorrent client default: 16Kb
@@ -135,7 +134,7 @@ func defaultTorrentClientConfig() *torrent.ClientConfig {
 	// been as high as 8 MiB unintentionally, but the piece size for all previous torrents has been
 	// 2 MiB. Therefore, 2 MiB is required to service those nodes. TODO: Reevaluate this in Erigon
 	// 3.2 when there are no 3.0 users.
-	torrentConfig.MaxAllocPeerRequestDataPerConn = max(torrentConfig.MaxAllocPeerRequestDataPerConn, DefaultPieceSize)
+	torrentConfig.MaxAllocPeerRequestDataPerConn = max(torrentConfig.MaxAllocPeerRequestDataPerConn, 2<<20)
 
 	// enable dht. TODO: We want DHT.
 	torrentConfig.NoDHT = true
