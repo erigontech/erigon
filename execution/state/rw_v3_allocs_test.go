@@ -354,7 +354,7 @@ func TestApplyWritesSkipsCategoriesTheTxDidNotWrite(t *testing.T) {
 	txNum := uint64(1)
 	allocs := testing.AllocsPerRun(20, func() {
 		txNum++
-		require.NoError(t, ApplyWrites(view, domains, tx, 1, txNum, false))
+		require.NoError(t, applyWrites(view, domains, tx, 1, txNum, false))
 	})
 	// Measured 4; one empty category whose iterator does not inline makes it 11.
 	require.Less(t, allocs, 8.0, "a balance and nonce write costs %v allocations", allocs)
@@ -374,7 +374,7 @@ func (s *latestReads) GetLatest(name kv.Domain, k []byte, opts kv.GetLatestOptio
 	return s.TemporalTx.GetLatest(name, k, opts)
 }
 
-func storageFoldView(addr accounts.Address, key accounts.StorageKey, vw *VersionedWrite[uint256.Int]) *WriteSet {
+func storageFoldView(addr accounts.Address, key accounts.StorageKey, vw *VersionedWrite[uint256.Int]) VersionMapWriteView {
 	vw.WriteHeader.Address, vw.WriteHeader.Key, vw.WriteHeader.Path = addr, key, StoragePath
 	ws := &WriteSet{}
 	ws.SetStorage(addr, key, vw)
@@ -411,7 +411,7 @@ func TestApplyWritesFoldTakesPrevFromRecordedOrigin(t *testing.T) {
 				orig:        *uint256.NewInt(tc.orig),
 			})
 
-			require.NoError(t, ApplyWrites(view, domains, reads, 1, 1, false))
+			require.NoError(t, applyWrites(view, domains, reads, 1, 1, false))
 
 			require.Zero(t, reads.count, "the recorded origin is the previous value")
 			got, _, ok := domains.GetLatestFromMemory(kv.StorageDomain, composite)
@@ -439,7 +439,7 @@ func TestApplyWritesFoldCodeOfCodelessAccountReadsNoPrevCode(t *testing.T) {
 	ws.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 1})
 	ws.SetCode(addr, &VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr, Path: CodePath}, Val: code})
 
-	require.NoError(t, ApplyWrites(NewVersionMapWriteView(ws, NewVersionMap(nil), 0), domains, reads, 1, 1, false))
+	require.NoError(t, applyWrites(NewVersionMapWriteView(ws, NewVersionMap(nil), 0), domains, reads, 1, 1, false))
 
 	require.Zero(t, reads.count, "an account without code has no prev code to read")
 	got, _, ok := domains.GetLatestFromMemory(kv.CodeDomain, addrValue[:])
@@ -470,7 +470,7 @@ func TestApplyWritesFoldRedelegationKeepsPrevCode(t *testing.T) {
 	ws.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 2})
 	ws.SetCode(addr, &VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr, Path: CodePath}, Val: newCode})
 
-	require.NoError(t, ApplyWrites(NewVersionMapWriteView(ws, NewVersionMap(nil), 0), domains, tx, 1, 2, false))
+	require.NoError(t, applyWrites(NewVersionMapWriteView(ws, NewVersionMap(nil), 0), domains, tx, 1, 2, false))
 
 	diff := changes.Diffs[kv.CodeDomain].GetDiffSet()
 	require.Len(t, diff, 1)
@@ -488,7 +488,7 @@ func TestApplyWritesFoldNonDelegationCodeReadsPrevCode(t *testing.T) {
 	ws.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 1})
 	ws.SetCode(addr, &VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr, Path: CodePath}, Val: code})
 
-	require.NoError(t, ApplyWrites(NewVersionMapWriteView(ws, NewVersionMap(nil), 0), domains, reads, 1, 1, false))
+	require.NoError(t, applyWrites(NewVersionMapWriteView(ws, NewVersionMap(nil), 0), domains, reads, 1, 1, false))
 
 	require.Equal(t, 1, reads.count, "a code write that is not a delegation reads its prev code")
 }
@@ -504,7 +504,7 @@ func TestApplyWritesFoldReadsPrevWithoutRecordedOrigin(t *testing.T) {
 	require.NoError(t, domains.DomainPut(kv.StorageDomain, tx, composite, []byte{9}, 1, nil))
 
 	view := storageFoldView(addr, key, &VersionedWrite[uint256.Int]{})
-	require.NoError(t, ApplyWrites(view, domains, tx, 1, 2, false))
+	require.NoError(t, applyWrites(view, domains, tx, 1, 2, false))
 
 	got, _, ok := domains.GetLatestFromMemory(kv.StorageDomain, composite)
 	require.True(t, ok)
@@ -533,7 +533,7 @@ func TestApplyWritesFoldReadsPrevAfterAnEarlierCreate(t *testing.T) {
 		orig:        *uint256.NewInt(5),
 	})
 
-	require.NoError(t, ApplyWrites(NewVersionMapWriteView(ws, vm, 1), domains, tx, 1, 3, false))
+	require.NoError(t, applyWrites(NewVersionMapWriteView(ws, vm, 1), domains, tx, 1, 3, false))
 
 	diff := changes.Diffs[kv.StorageDomain].GetDiffSet()
 	require.Len(t, diff, 1)
@@ -581,7 +581,7 @@ func TestApplyWritesFoldPrevAfterCreationInUncommittedPriorBlock(t *testing.T) {
 				block1.FlushWrites(writes, true)
 				block1.SealUpTo(txIdx)
 				block1Folds = append(block1Folds, func() error {
-					return ApplyWrites(NewVersionMapWriteView(writes, block1, txIdx), domains, tx, 1, txNum, false)
+					return applyWrites(NewVersionMapWriteView(writes, block1, txIdx), domains, tx, 1, txNum, false)
 				})
 			}
 			createdIdx := 0
@@ -626,7 +626,7 @@ func TestApplyWritesFoldPrevAfterCreationInUncommittedPriorBlock(t *testing.T) {
 			}
 			changes := &changeset.StateChangeSet{}
 			domains.SetChangesetAccumulator(changes)
-			require.NoError(t, ApplyWrites(NewVersionMapWriteView(writes, block2, 0), domains, tx, 2, 4, false))
+			require.NoError(t, applyWrites(NewVersionMapWriteView(writes, block2, 0), domains, tx, 2, 4, false))
 
 			diff := changes.Diffs[kv.StorageDomain].GetDiffSet()
 			require.Len(t, diff, 1)

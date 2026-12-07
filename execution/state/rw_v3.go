@@ -80,7 +80,11 @@ func (rs *StateV3) SetTxNum(txNum uint64) {
 // needed to reconstruct the serialised account. domains keeps the code bytes of
 // writes without a copy, so callers must not change them after the call.
 func ApplyWrites(writes *WriteSet, domains *execctx.SharedDomains, roTx kv.TemporalTx, blockNum, txNum uint64, trace bool) error {
-	if writes != nil && !writes.IsEmpty() {
+	return applyWrites(NewVersionMapWriteView(writes, nil, 0), domains, roTx, blockNum, txNum, trace)
+}
+
+func applyWrites(writes VersionMapWriteView, domains *execctx.SharedDomains, roTx kv.TemporalTx, blockNum, txNum uint64, trace bool) error {
+	if !writes.IsEmpty() {
 		// One buffer for every storage key this call writes: consumers copy what they keep.
 		// Made on the first slot, since an array here escapes even when unused.
 		var storageKey []byte
@@ -334,12 +338,12 @@ func (rs *StateV3) ApplyStateWrites(_ context.Context,
 	roTx kv.TemporalTx,
 	blockNum uint64,
 	txNum uint64,
-	writes *WriteSet,
+	writes VersionMapWriteView,
 ) error {
-	if writes == nil || writes.IsEmpty() {
+	if writes.IsEmpty() {
 		return nil
 	}
-	if err := ApplyWrites(writes, rs.domains, roTx, blockNum, txNum, rs.trace.Load()); err != nil {
+	if err := applyWrites(writes, rs.domains, roTx, blockNum, txNum, rs.trace.Load()); err != nil {
 		return fmt.Errorf("StateV3.ApplyStateWrites: %w", err)
 	}
 	return nil
@@ -596,7 +600,7 @@ func (c *versionedWriteCollector) CreateContract(_ accounts.Address) error { ret
 // NotifyAccumulator records a block's changes from write sets supplied in
 // transaction order. All writes must already be applied so account reads see the
 // end-of-block state. Call StartChange on the accumulator first.
-func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.TemporalTx, blockWrites []*WriteSet) error {
+func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.TemporalTx, blockWrites []VersionMapWriteView) error {
 	if accumulator == nil {
 		return nil
 	}
@@ -643,9 +647,6 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 	}
 
 	for _, writes := range blockWrites {
-		if writes == nil {
-			continue
-		}
 		for addr, write := range writes.Codes() {
 			acc, err := loadAccountOrReportRemoval(addr)
 			if err != nil {
@@ -671,13 +672,12 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 				accumulator.ChangeStorage(addr.Value(), acc.Incarnation, key.Value(), write.Val.Bytes())
 			}
 		}
-		// Balance and nonce writes only name the account: range the keys, not the resolved values.
-		for addr := range writes.balance {
+		for addr := range writes.Balances() {
 			if err := changeAccount(addr); err != nil {
 				return err
 			}
 		}
-		for addr := range writes.nonce {
+		for addr := range writes.Nonces() {
 			if err := changeAccount(addr); err != nil {
 				return err
 			}

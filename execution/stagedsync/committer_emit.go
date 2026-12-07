@@ -54,7 +54,7 @@ func (cc *commitmentCalculator) clearFoldedKeys() {
 // subtree reset, as a contract created over an account with storage starts empty. A
 // bare touch that changes nothing — a net-zero balance write to an absent account — folds
 // nothing, exactly as the lifecycle/domain read and the canonical trie treat it.
-func (cc *commitmentCalculator) accumulateTouched(writes *state.WriteSet, base state.StateReader) {
+func (cc *commitmentCalculator) accumulateTouched(writes state.VersionMapWriteView, base state.StateReader) {
 	if cc.touchedAccounts == nil {
 		cc.touchedAccounts = map[accounts.Address][]byte{}
 		cc.touchedStorage = map[accounts.Address]map[accounts.StorageKey][]byte{}

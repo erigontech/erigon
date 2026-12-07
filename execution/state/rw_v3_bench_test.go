@@ -26,7 +26,7 @@ func BenchmarkNotifyAccumulatorEmptyWriteSets(b *testing.B) {
 	rs := &StateV3{}
 	accumulator := notifications.NewAccumulator()
 	// Empty views isolate per-transaction notification overhead without database reads.
-	writes := make([]*WriteSet, 1000)
+	writes := make([]VersionMapWriteView, 1000)
 	for i := range writes {
 		writes[i] = NewVersionMapWriteView(&WriteSet{}, nil, i)
 	}

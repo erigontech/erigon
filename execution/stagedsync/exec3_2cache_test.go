@@ -211,8 +211,9 @@ func TestNotifyAccumulatorFromVersionedWrites(t *testing.T) {
 	require.NoError(t, err)
 
 	writes := collector.Writes()
-	require.NoError(t, rs.ApplyStateWrites(context.Background(), tx, 1, 1, writes))
-	require.NoError(t, rs.NotifyAccumulator(accumulator, tx, []*state.WriteSet{writes}))
+	view := state.NewVersionMapWriteView(writes, nil, 0)
+	require.NoError(t, rs.ApplyStateWrites(context.Background(), tx, 1, 1, view))
+	require.NoError(t, rs.NotifyAccumulator(accumulator, tx, []state.VersionMapWriteView{view}))
 
 	changes := accumulator.Changes()
 	require.Len(t, changes, 1, "one StateChange batch expected")
@@ -239,19 +240,21 @@ func notifyAccumulatorFromAppliedWrites(t *testing.T, addr accounts.Address, see
 	addrVal := addr.Value()
 	require.NoError(t, domains.DomainPut(kv.AccountsDomain, tx, addrVal[:], accounts.SerialiseV3(&seed), 0, nil))
 
+	views := make([]state.VersionMapWriteView, len(writes))
 	for i, writeSet := range writes {
-		require.NoError(t, rs.ApplyStateWrites(context.Background(), tx, 1, uint64(i+1), writeSet))
+		views[i] = state.NewVersionMapWriteView(writeSet, nil, 0)
+		require.NoError(t, rs.ApplyStateWrites(context.Background(), tx, 1, uint64(i+1), views[i]))
 	}
 
 	accumulator := shards.NewAccumulator()
 	var hdr types.Header
 	hdr.Number.SetUint64(1)
 	accumulator.StartChange(&hdr, nil, false)
-	require.NoError(t, rs.NotifyAccumulator(accumulator, tx, writes))
+	require.NoError(t, rs.NotifyAccumulator(accumulator, tx, views))
 	return accumulator
 }
 
-// A block-end result with logs but no state writes reaches the accumulator as a nil write set.
+// A block-end result with logs but no state writes reaches the accumulator as a view of a nil write set.
 func TestNotifyAccumulatorSkipsNilWriteSet(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xacc1"))
 	accumulator := notifyAccumulatorFromAppliedWrites(t, addr, accounts.Account{}, nil)
@@ -387,7 +390,7 @@ func BenchmarkNotifyAccumulator(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			tx, domains := setup2CacheTest(b)
 			rs := state.NewStateV3Buffered(state.NewStateV3(domains, false, log.New()))
-			writes := make([]*state.WriteSet, txs)
+			writes := make([]state.VersionMapWriteView, txs)
 			for i := range writes {
 				ws := newWS()
 				for _, addr := range touched(i) {
@@ -397,7 +400,7 @@ func BenchmarkNotifyAccumulator(b *testing.B) {
 					ws.bal(addr, state.Version{TxIndex: i}, *uint256.NewInt(uint64(i)))
 					ws.nonce(addr, state.Version{TxIndex: i}, uint64(i))
 				}
-				writes[i] = ws.build()
+				writes[i] = state.NewVersionMapWriteView(ws.build(), nil, 0)
 			}
 			accumulator := shards.NewAccumulator()
 			var hdr types.Header
