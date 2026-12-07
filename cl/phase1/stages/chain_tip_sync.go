@@ -352,8 +352,8 @@ func fetchLinkedAncestors(ctx context.Context, cfg *Cfg, peer string, orphan *cl
 			continue
 		case len(blocks) == 0:
 			return nil, fmt.Errorf("empty response, blocks fetched before: %d", len(fetched))
-		case !slotsIncreasingWithin(blocks, next, next+count):
-			return nil, errors.New("response slots out of range or not increasing")
+		case !slotsStrictlyIncreasing(blocks):
+			return nil, errors.New("response slots not increasing")
 		}
 		fetched = append(fetched, blocks...)
 		if linked, ok := linkedAncestors(cfg, fetched, orphan.Block.ParentRoot); ok {
@@ -367,9 +367,9 @@ func fetchLinkedAncestors(ctx context.Context, cfg *Cfg, peer string, orphan *cl
 	return nil, errors.New("window does not link the orphan to a known block")
 }
 
-func slotsIncreasingWithin(blocks []*cltypes.SignedBeaconBlock, from, to uint64) bool {
-	for i, block := range blocks {
-		if block.Block.Slot < from || block.Block.Slot >= to || i > 0 && block.Block.Slot <= blocks[i-1].Block.Slot {
+func slotsStrictlyIncreasing(blocks []*cltypes.SignedBeaconBlock) bool {
+	for i := 1; i < len(blocks); i++ {
+		if blocks[i].Block.Slot <= blocks[i-1].Block.Slot {
 			return false
 		}
 	}
