@@ -49,10 +49,6 @@ var ErrNoContent = errors.New("no http content")
 const (
 	maxBuilderResponseBodySize = 1 << 20
 	maxBuilderErrorBodySize    = 256
-	// maxRelayResponseSize bounds a relay header or pre-Fulu blinded block response. It is the JSON budget that block
-	// publishing allows for a block, four times the largest SSZ block, which also fits the blobs and execution
-	// requests of a pre-Fulu blinded block response.
-	maxRelayResponseSize       = 4 * int64(clparams.MaxChunkSize)
 	builderPreferencesTimeout  = time.Second
 	builderBeaconBlockTimeout  = time.Second
 	builderHeaderTimeout       = time.Second
@@ -131,7 +127,7 @@ func (b *builderClient) RegisterValidator(ctx context.Context, registers []*clty
 	if err != nil {
 		return err
 	}
-	_, err = httpCall[json.RawMessage](ctx, b.httpClient, http.MethodPost, targetURL, nil, bytes.NewBuffer(payload), json.RawMessage{}, maxBuilderResponseBodySize)
+	_, err = httpCall[json.RawMessage](ctx, b.httpClient, http.MethodPost, targetURL, nil, bytes.NewBuffer(payload), json.RawMessage{})
 	if errors.Is(err, ErrNoContent) {
 		// no content is ok
 		return nil
@@ -164,7 +160,7 @@ func (b *builderClient) GetHeader(ctx context.Context, slot int64, parentHash co
 	}
 	ctx, cancel := context.WithTimeout(ctx, builderHeaderTimeout)
 	defer cancel()
-	header, err := httpCall[ExecutionHeader](ctx, b.httpClient, http.MethodGet, targetURL, requestHeader, nil, headerIn, maxRelayResponseSize)
+	header, err := httpCall[ExecutionHeader](ctx, b.httpClient, http.MethodGet, targetURL, requestHeader, nil, headerIn)
 	if err != nil {
 		log.Warn("[mev builder] httpCall error on GetExecutionPayloadHeader", "err", err, "slot", slot, "parentHash", parentHash.Hex(), "pubKey", pubKey.Hex())
 		return nil, err
@@ -191,14 +187,14 @@ func (b *builderClient) SubmitBlindedBlocks(ctx context.Context, block *cltypes.
 	var resp *BlindedBlockResponse
 
 	if isPostFulu {
-		_, err = httpCall(ctx, b.httpClient, http.MethodPost, targetURL, headers, bytes.NewBuffer(payload), "", maxBuilderResponseBodySize)
+		_, err = httpCall(ctx, b.httpClient, http.MethodPost, targetURL, headers, bytes.NewBuffer(payload), "")
 		if err != nil {
 			log.Warn("[mev builder] httpCall error on SubmitBlindedBlocks", "err", err, "slot", block.Block.Slot)
 			return nil, nil, nil, err
 		}
 		return nil, nil, nil, nil // no content expected for Fulu version
 	} else {
-		resp, err = httpCall(ctx, b.httpClient, http.MethodPost, targetURL, headers, bytes.NewBuffer(payload), BlindedBlockResponse{}, maxRelayResponseSize)
+		resp, err = httpCall(ctx, b.httpClient, http.MethodPost, targetURL, headers, bytes.NewBuffer(payload), BlindedBlockResponse{})
 		if err != nil {
 			log.Warn("[mev builder] httpCall error on SubmitBlindedBlocks", "err", err, "slot", block.Block.Slot)
 			return nil, nil, nil, err
@@ -251,7 +247,7 @@ func (b *builderClient) SubmitBlindedBlocks(ctx context.Context, block *cltypes.
 func (b *builderClient) GetStatus(ctx context.Context) error {
 	path := "/eth/v1/builder/status"
 	targetURL := b.url.JoinPath(path).String()
-	_, err := httpCall[json.RawMessage](ctx, b.httpClient, http.MethodGet, targetURL, nil, nil, json.RawMessage{}, maxBuilderResponseBodySize)
+	_, err := httpCall[json.RawMessage](ctx, b.httpClient, http.MethodGet, targetURL, nil, nil, json.RawMessage{})
 	if errors.Is(err, ErrNoContent) {
 		// no content is ok, we just need to check if the server is up
 		return nil
@@ -613,9 +609,7 @@ func newPinnedBuilderTransport(dialContext func(context.Context, string, string)
 	return transport
 }
 
-// httpCall reads at most maxBodySize bytes of a successful response and maxBuilderErrorBodySize bytes of an error
-// response, which is only logged.
-func httpCall[T any](ctx context.Context, client *http.Client, method, rawURL string, headers map[string]string, payloadReader io.Reader, body T, maxBodySize int64) (*T, error) {
+func httpCall[T any](ctx context.Context, client *http.Client, method, rawURL string, headers map[string]string, payloadReader io.Reader, body T) (*T, error) {
 	request, err := http.NewRequestWithContext(ctx, method, rawURL, payloadReader)
 	if err != nil {
 		log.Warn("[mev builder] http.NewRequest failed", "err", err, "url", rawURL, "method", method)
@@ -641,7 +635,7 @@ func httpCall[T any](ctx context.Context, client *http.Client, method, rawURL st
 		if response.Body == nil {
 			return nil, fmt.Errorf("status code: %d", response.StatusCode)
 		}
-		bodyBytes, err := io.ReadAll(io.LimitReader(response.Body, maxBuilderErrorBodySize))
+		bodyBytes, err := io.ReadAll(response.Body)
 		if err != nil {
 			log.Warn("[mev builder] io.ReadAll failed", "err", err, "url", rawURL, "method", method)
 		} else {
@@ -657,19 +651,16 @@ func httpCall[T any](ctx context.Context, client *http.Client, method, rawURL st
 	if response.Body == nil {
 		return &body, nil
 	}
-	bodyBytes, err := io.ReadAll(io.LimitReader(response.Body, maxBodySize+1))
+	bodyBytes, err := io.ReadAll(response.Body)
 	if err != nil {
 		log.Warn("[mev builder] io.ReadAll failed", "err", err, "url", rawURL, "method", method)
 		return nil, err
-	}
-	if int64(len(bodyBytes)) > maxBodySize {
-		return nil, fmt.Errorf("relay response exceeds %d bytes", maxBodySize)
 	}
 	if len(bodyBytes) == 0 {
 		return &body, nil
 	}
 	if err := json.Unmarshal(bodyBytes, &body); err != nil {
-		log.Warn("[mev builder] json.Unmarshal error", "err", err, "content", string(bodyBytes[:min(len(bodyBytes), maxBuilderErrorBodySize)]))
+		log.Warn("[mev builder] json.Unmarshal error", "err", err, "content", string(bodyBytes))
 		return nil, err
 	}
 	return &body, nil
