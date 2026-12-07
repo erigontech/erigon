@@ -578,7 +578,7 @@ func (r *HistoricalStatesReader) readUint64ListDump(tx kv.Tx, kvGetter state_acc
 	if len(compressed) == 0 {
 		return nil, false, 0, fmt.Errorf("dump not found for slot %d", freshDumpSlot)
 	}
-	dumpLength, err := r.validatorLengthAtDump(kvGetter, dumpSlot)
+	dumpLength, err := r.validatorLengthAtDump(tx, kvGetter, dumpSlot)
 	if err != nil {
 		return nil, false, 0, err
 	}
@@ -590,8 +590,8 @@ func (r *HistoricalStatesReader) readUint64ListDump(tx kv.Tx, kvGetter state_acc
 		return nil, false, 0, err
 	}
 	defer base_encoding.PutZstdReader(zstdReader)
-	currentList = make([]byte, max(dumpLength, validatorSetLength)*8)
-	if _, err := io.ReadFull(zstdReader, currentList[:dumpLength*8]); err != nil {
+	currentList = make([]byte, dumpLength*8, max(dumpLength, validatorSetLength)*8)
+	if _, err := io.ReadFull(zstdReader, currentList); err != nil {
 		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
 			return nil, false, 0, fmt.Errorf("%w: %s at slot %d: %w", state_accessors.ErrHistoryRebuildRequired, dumpBucket, dumpSlot, err)
 		}
@@ -604,10 +604,13 @@ func (r *HistoricalStatesReader) readUint64ListDump(tx kv.Tx, kvGetter state_acc
 		}
 		return nil, false, 0, fmt.Errorf("%w: %s at slot %d is longer than %d validators", state_accessors.ErrHistoryRebuildRequired, dumpBucket, dumpSlot, dumpLength)
 	}
-	return currentList[:validatorSetLength*8], forward, freshDumpSlot, nil
+	if !forward {
+		currentList = currentList[:validatorSetLength*8]
+	}
+	return currentList, forward, freshDumpSlot, nil
 }
 
-func (r *HistoricalStatesReader) validatorLengthAtDump(kvGetter state_accessors.GetValFn, dumpSlot uint64) (uint64, error) {
+func (r *HistoricalStatesReader) validatorLengthAtDump(tx kv.Tx, kvGetter state_accessors.GetValFn, dumpSlot uint64) (uint64, error) {
 	for slot := dumpSlot + 1; slot > r.genesisState.Slot(); slot-- {
 		sd, err := state_accessors.ReadSlotData(kvGetter, slot-1)
 		if err != nil {
@@ -616,8 +619,23 @@ func (r *HistoricalStatesReader) validatorLengthAtDump(kvGetter state_accessors.
 		if sd != nil {
 			return sd.ValidatorLength, nil
 		}
+		root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot-1)
+		if err != nil {
+			return 0, err
+		}
+		if root != (common.Hash{}) {
+			return 0, fmt.Errorf("%w: slot %d has a block and no slot data", state_accessors.ErrHistoryRebuildRequired, slot-1)
+		}
 	}
 	return uint64(r.genesisState.ValidatorLength()), nil
+}
+
+func replayedList(list []byte, exact bool, validatorSetLength, slot uint64) ([]byte, error) {
+	want := validatorSetLength * 8
+	if uint64(len(list)) < want || exact && uint64(len(list)) != want {
+		return nil, fmt.Errorf("%w: replay to slot %d has %d values, want %d", state_accessors.ErrHistoryRebuildRequired, slot, len(list)/8, validatorSetLength)
+	}
+	return list[:want], nil
 }
 
 func (r *HistoricalStatesReader) reconstructDiffedUint64List(tx kv.Tx, kvGetter state_accessors.GetValFn, validatorSetLength, slot uint64, diffBucket string, dumpBucket string) ([]byte, error) {
@@ -657,8 +675,7 @@ func (r *HistoricalStatesReader) reconstructDiffedUint64List(tx kv.Tx, kvGetter 
 			}
 		}
 	}
-	currentList = currentList[:validatorSetLength*8]
-	return currentList, nil
+	return replayedList(currentList, forward, validatorSetLength, slot)
 }
 
 func (r *HistoricalStatesReader) reconstructBalances(tx kv.Tx, kvGetter state_accessors.GetValFn, validatorSetLength, slot uint64, diffBucket, dumpBucket string) ([]byte, error) {
@@ -703,7 +720,7 @@ func (r *HistoricalStatesReader) reconstructBalances(tx kv.Tx, kvGetter state_ac
 	}
 
 	if slot%r.cfg.SlotsPerEpoch == 0 {
-		return currentList[:validatorSetLength*8], nil
+		return replayedList(currentList, forward, validatorSetLength, slot)
 	}
 
 	slotDiff, err := kvGetter(diffBucket, base_encoding.Encode64ToBytes4(slot))
@@ -713,9 +730,15 @@ func (r *HistoricalStatesReader) reconstructBalances(tx kv.Tx, kvGetter state_ac
 	if slotDiff == nil {
 		return nil, fmt.Errorf("slot diff not found for slot %d", slot)
 	}
-	currentList = currentList[:validatorSetLength*8]
-
-	return base_encoding.ApplyCompressedSerializedUint64ListDiff(currentList, currentList, slotDiff, false)
+	if !forward {
+		if currentList, err = replayedList(currentList, false, validatorSetLength, slot); err != nil {
+			return nil, err
+		}
+	}
+	if currentList, err = base_encoding.ApplyCompressedSerializedUint64ListDiff(currentList, currentList, slotDiff, false); err != nil {
+		return nil, err
+	}
+	return replayedList(currentList, true, validatorSetLength, slot)
 }
 
 func (r *HistoricalStatesReader) ReconstructUint64ListDump(kvGetter state_accessors.GetValFn, slot uint64, bkt string, size int, out solid.Uint64ListSSZ) error {
