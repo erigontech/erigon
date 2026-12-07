@@ -3829,7 +3829,12 @@ func runBALComputeAheadChangeset(t *testing.T, computeAhead, shadow bool) balCom
 // corrupted number) must be rejected, not treated as a genesis reset.
 func TestUpdateForkChoiceToNonGenesisBlockAtHeightZero(t *testing.T) {
 	ctx := t.Context()
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: chain.AllProtocolChanges}))
+	m, blocks := execmoduletester.NewWithExecLag(t, 1, 0)
+	executed, pending := blocks.Blocks[0], blocks.TopBlock
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		rawdb.WriteHeadBlockHash(tx, pending.Hash())
+		return nil
+	}))
 	fakeHeader := m.Genesis.Header()
 	fakeHeader.Extra = []byte("not the genesis")
 	fakeBlock := types.NewBlockWithHeader(fakeHeader, nil)
@@ -3840,6 +3845,7 @@ func TestUpdateForkChoiceToNonGenesisBlockAtHeightZero(t *testing.T) {
 	fcu, err := m.UpdateForkChoice(ctx, fakeBlock.Header())
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusBadBlock, fcu.Status)
+	require.Equal(t, executed.Hash(), fcu.LatestValidHash)
 }
 
 // TestPreCancunMetamorphicSelfDestructSequence guards the pre-EIP-6780
