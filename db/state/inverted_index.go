@@ -413,7 +413,11 @@ func (w *InvertedIndexBufferedWriter) flushIndex(ctx context.Context, tx kv.RwTx
 	return chunks.flush()
 }
 
-var iiPrefetchPairsPool = sync.Pool{New: func() any { return new([][2][]byte) }}
+const prefetchKeyStride = 10 // warm every 10th distinct key
+
+type iiPrefetchBatch struct{ pairs, keys [][2][]byte }
+
+var iiPrefetchBatchPool = sync.Pool{New: func() any { return new(iiPrefetchBatch) }}
 
 func (w *InvertedIndexBufferedWriter) loadIndex(ctx context.Context, chunks *iiChunkWriter) error {
 	add := func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error { return chunks.add(k, v) }
@@ -421,31 +425,41 @@ func (w *InvertedIndexBufferedWriter) loadIndex(ctx context.Context, chunks *iiC
 		return w.index.Load(nil, "", add, etl.TransformArgs{Quit: ctx.Done()})
 	}
 	defer w.prefetcher.close()
-	pooled := iiPrefetchPairsPool.Get().(*[][2][]byte)
-	pairs := (*pooled)[:0]
+	b := iiPrefetchBatchPool.Get().(*iiPrefetchBatch)
 	defer func() {
-		clear(pairs[:cap(pairs)]) // drop references into ETL buffers before pooling
-		*pooled = pairs[:0]
-		iiPrefetchPairsPool.Put(pooled)
+		// drop references into ETL buffers before pooling
+		clear(b.pairs[:cap(b.pairs)])
+		clear(b.keys[:cap(b.keys)])
+		b.pairs, b.keys = b.pairs[:0], b.keys[:0]
+		iiPrefetchBatchPool.Put(b)
 	}()
 	flush := func() error {
-		if err := w.prefetcher.prefetch(ctx, pairs); err != nil {
+		if err := w.prefetcher.prefetch(ctx, b.keys); err != nil {
 			w.logger.Warn("inverted index flush prefetch failed", "table", w.indexTable, "err", err)
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		for _, pair := range pairs {
+		for _, pair := range b.pairs {
 			if err := chunks.add(pair[0], pair[1]); err != nil {
 				return err
 			}
 		}
-		pairs = pairs[:0]
+		b.pairs, b.keys = b.pairs[:0], b.keys[:0]
 		return nil
 	}
+	var lastKey []byte
+	keys := 0
 	if err := w.index.Load(nil, "", func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error {
-		pairs = append(pairs, [2][]byte{k, v})
-		if uint64(len(pairs)) >= w.prefetchBatchSize {
+		if keys == 0 || !bytes.Equal(k, lastKey) {
+			if keys%prefetchKeyStride == 0 {
+				b.keys = append(b.keys, [2][]byte{k, v})
+			}
+			keys++
+			lastKey = k
+		}
+		b.pairs = append(b.pairs, [2][]byte{k, v})
+		if uint64(len(b.pairs)) >= w.prefetchBatchSize {
 			return flush()
 		}
 		return nil

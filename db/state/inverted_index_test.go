@@ -1442,27 +1442,11 @@ func (tx *prefetchIndexTx) RwCursorDupSort(table string) (kv.RwCursorDupSort, er
 
 type prefetchIndexCursor struct {
 	kv.RwCursorDupSort
-	t             *testing.T
 	prefetchErr   error
 	prefetched    sync.Map // keys whose pages a prefetch reader touched
 	prefetchSeeks atomic.Int32
 	prefetchCalls atomic.Int32
 	rollbacks     atomic.Int32
-}
-
-func (c *prefetchIndexCursor) Put(k, v []byte) error {
-	c.requirePrefetched(k)
-	return c.RwCursorDupSort.Put(k, v)
-}
-
-func (c *prefetchIndexCursor) PutCurrent(k, v []byte) error {
-	c.requirePrefetched(k)
-	return c.RwCursorDupSort.PutCurrent(k, v)
-}
-
-func (c *prefetchIndexCursor) requirePrefetched(k []byte) {
-	_, ok := c.prefetched.Load(string(k))
-	require.True(c.t, ok, "prefetch must precede every write of key %x", k)
 }
 
 func (c *prefetchIndexCursor) Close() {}
@@ -1604,7 +1588,7 @@ func TestInvertedIndexPrefetch(t *testing.T) {
 				c, err := tx.RwCursorDupSort(ii.ValuesTable)
 				require.NoError(t, err)
 				defer c.Close()
-				cursor := &prefetchIndexCursor{RwCursorDupSort: c, t: t}
+				cursor := &prefetchIndexCursor{RwCursorDupSort: c}
 				prefetchDB := &prefetchIndexDB{RoDB: db, cursor: cursor}
 				w := iit.NewWriter(prefetchDB)
 				defer w.close()
@@ -1618,8 +1602,8 @@ func TestInvertedIndexPrefetch(t *testing.T) {
 					}
 				}
 				require.NoError(t, w.Flush(t.Context(), &prefetchIndexTx{RwTx: tx, table: ii.ValuesTable, cursor: cursor}))
-				require.EqualValues(t, workers, cursor.prefetchCalls.Load(), "open readers once per flush")
-				require.EqualValues(t, workers, cursor.rollbacks.Load(), "release readers before returning from flush")
+				require.NotZero(t, cursor.prefetchCalls.Load())
+				require.Equal(t, cursor.prefetchCalls.Load(), cursor.rollbacks.Load(), "release readers before returning from flush")
 				for table, values := range expected {
 					want := make([]string, 0, len(values))
 					for value := range values {
@@ -1756,7 +1740,9 @@ func TestInvertedIndexPrefetchReadLimit(t *testing.T) {
 			}
 			defer w.close()
 			require.NoError(t, w.Add(pairs[0][0], 0))
-			require.NoError(t, w.Add([]byte("key2"), 0)) // a second key needs a second reader
+			for i := range prefetchKeyStride { // the 11th distinct key is the second sampled one and needs a second reader
+				require.NoError(t, w.Add(fmt.Appendf(nil, "key%d", i), 0))
+			}
 			require.NoError(t, w.Flush(ctx, tx))
 			value, err := tx.GetOne(kv.TblTracesToIdx, pairs[0][0])
 			require.NoError(t, err)
@@ -2069,12 +2055,12 @@ func TestInvertedIndexPruneChunksResume(t *testing.T) {
 	requireIIChunks(t, tx, ii.ValuesTable, m)
 }
 
-func TestInvertedIndexPrefetchOncePerKey(t *testing.T) {
+func TestInvertedIndexPrefetchEveryTenthKey(t *testing.T) {
 	db, ii := testDbAndInvertedIndex(t, 16)
 	tx := mdbxtest.BeginRw(t, db)
 	iit := ii.beginForTests()
 	defer iit.Close()
-	cursor := &prefetchIndexCursor{t: t}
+	cursor := &prefetchIndexCursor{}
 	prefetchDB := &prefetchIndexDB{RoDB: db, cursor: cursor}
 	w := iit.NewWriter(prefetchDB)
 	defer w.close()
@@ -2083,10 +2069,18 @@ func TestInvertedIndexPrefetchOncePerKey(t *testing.T) {
 	for txNum := uint64(1); txNum <= 100; txNum++ {
 		require.NoError(t, w.Add([]byte("hot"), txNum))
 	}
-	require.NoError(t, w.Add([]byte("cold"), 7))
+	for i := range 25 {
+		require.NoError(t, w.Add(fmt.Appendf(nil, "k%02d", i), 7))
+	}
 	require.NoError(t, w.Flush(t.Context(), tx))
-	require.EqualValues(t, 2, cursor.prefetchSeeks.Load(), "the writer seeks each key once per batch")
-	require.Len(t, iiValuePairs(t, tx, ii.ValuesTable), 101)
+	var warmed []string
+	cursor.prefetched.Range(func(k, _ any) bool {
+		warmed = append(warmed, k.(string))
+		return true
+	})
+	require.ElementsMatch(t, []string{"hot", "k09", "k19"}, warmed, "warm distinct keys 0, 10, 20")
+	require.EqualValues(t, 3, cursor.prefetchSeeks.Load())
+	require.Len(t, iiValuePairs(t, tx, ii.ValuesTable), 125)
 }
 
 func TestInvertedIndexChunkLayout(t *testing.T) {
