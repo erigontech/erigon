@@ -324,7 +324,9 @@ func TestFrameTransactionFeeBudget(t *testing.T) {
 			balance, err := evm.TransactionState().GetBalance(sender)
 			require.NoError(t, err)
 			require.Equal(t, uint256.Int{10_000_000 - baseFeePaid - tipPaid}, balance)
-			require.Equal(t, uint256.Int{tipPaid}, result.FeeTipped)
+			cbBalance, err := evm.TransactionState().GetBalance(evm.Context.Coinbase)
+			require.NoError(t, err)
+			require.Equal(t, uint256.Int{tipPaid}, cbBalance)
 			require.Equal(t, uint256.Int{2 + min(3*maxGas, test.headroom)/maxGas}, evm.GasPrice)
 		})
 	}

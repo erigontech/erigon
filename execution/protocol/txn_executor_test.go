@@ -1090,7 +1090,6 @@ func TestEIP2780ContractCreationNonceReadErrorIsExecutionFailure(t *testing.T) {
 		nil,
 	)
 	executor := NewTxnExecutor(evm, msg, NewGasPool(blockGasLimit, 0))
-	executor.noFeeBurnAndTip = true
 	result, err := executor.Execute(true, false)
 	require.Nil(t, result)
 	require.ErrorIs(t, err, backendErr)
