@@ -461,16 +461,16 @@ func TestSanitizeCallGasDefaultsCappedByGasCap(t *testing.T) {
 	assert.Equal(t, uint64(25_000_000), uint64(*args.Gas))
 }
 
-// TestSanitizeCallGasDefaultsNoCap verifies that when globalGasCap is 0 (unlimited),
-// remaining block gas is capped by MaxUint64/2.
+// TestSanitizeCallGasDefaultsNoCap verifies that with no gas cap (newSimulator turns 0 into MaxUint64/2),
+// gas defaults to the remaining block gas.
 func TestSanitizeCallGasDefaultsNoCap(t *testing.T) {
 	sim := newTestSimulator(uint256.NewInt(1))
 	args := callArgs()
 	bc := blockCtx(30_000_000)
 
-	err := sim.sanitizeCall(&args, nil, &bc, nil, protocol.GasUsed{BlockExecution: 0}, 0)
+	err := sim.sanitizeCall(&args, nil, &bc, nil, protocol.GasUsed{BlockExecution: 0}, math.MaxUint64/2)
 	require.NoError(t, err)
-	// remaining = 30M, effectiveCap = MaxUint64/2 → gas = 30M (remaining is less)
+	// remaining = 30M, cap = MaxUint64/2 → gas = 30M (remaining is less)
 	assert.Equal(t, uint64(30_000_000), uint64(*args.Gas))
 }
 
@@ -501,7 +501,7 @@ func TestSanitizeCallUserGasCappedByGlobalCap(t *testing.T) {
 	assert.Equal(t, uint64(50_000_000), uint64(*args.Gas))
 }
 
-// TestSanitizeCallUserGasNoCap verifies that when globalGasCap is 0, user gas is not capped.
+// TestSanitizeCallUserGasNoCap verifies that with no gas cap (MaxUint64/2), user gas is not capped.
 func TestSanitizeCallUserGasNoCap(t *testing.T) {
 	sim := newTestSimulator(uint256.NewInt(1))
 	args := callArgs()
@@ -509,9 +509,9 @@ func TestSanitizeCallUserGasNoCap(t *testing.T) {
 	args.Gas = &userGas
 	bc := blockCtx(200_000_000)
 
-	err := sim.sanitizeCall(&args, nil, &bc, nil, protocol.GasUsed{BlockExecution: 0}, 0)
+	err := sim.sanitizeCall(&args, nil, &bc, nil, protocol.GasUsed{BlockExecution: 0}, math.MaxUint64/2)
 	require.NoError(t, err)
-	// No globalGasCap, so user gas is not capped
+	// No gas cap, so user gas is not capped
 	assert.Equal(t, uint64(100_000_000), uint64(*args.Gas))
 }
 
@@ -681,7 +681,7 @@ func TestSanitizeCallBlobGasNotSetWithoutHashes(t *testing.T) {
 	assert.Nil(t, args.MaxFeePerBlobGas, "MaxFeePerBlobGas should not be set without BlobVersionedHashes")
 }
 
-// TestSanitizeCallGasDefaultCappedAtEffectiveCapWhenNoGlobalCap tests that with globalGasCap=0
+// TestSanitizeCallGasDefaultCappedAtEffectiveCapWhenNoGlobalCap tests that with no gas cap (MaxUint64/2)
 // and a very large block gas limit, the gas is capped at MaxUint64/2.
 func TestSanitizeCallGasDefaultCappedAtEffectiveCapWhenNoGlobalCap(t *testing.T) {
 	sim := newTestSimulator(uint256.NewInt(1))
@@ -690,7 +690,7 @@ func TestSanitizeCallGasDefaultCappedAtEffectiveCapWhenNoGlobalCap(t *testing.T)
 	hugeGasLimit := uint64(math.MaxUint64/2) + 1000
 	bc := blockCtx(hugeGasLimit)
 
-	err := sim.sanitizeCall(&args, nil, &bc, nil, protocol.GasUsed{BlockExecution: 0}, 0)
+	err := sim.sanitizeCall(&args, nil, &bc, nil, protocol.GasUsed{BlockExecution: 0}, math.MaxUint64/2)
 	require.NoError(t, err)
 	// Gas should be capped to MaxUint64/2, not the full block remaining.
 	assert.Equal(t, uint64(math.MaxUint64/2), uint64(*args.Gas))
@@ -1417,15 +1417,15 @@ func TestSanitizeCallEIP8037Inclusion(t *testing.T) {
 		gasCap     uint64
 		wantErr    bool
 	}{
-		{"state exceeded by one", false, 30_000_000, protocol.GasUsed{BlockState: 28_000_000}, 2_000_001, 0, true},
+		{"state exceeded by one", false, 30_000_000, protocol.GasUsed{BlockState: 28_000_000}, 2_000_001, math.MaxUint64 / 2, true},
 		// The gas cap lowers the gas only after the block has admitted what the call asked for.
 		{"state exceeded by one, gas cap below block gas", false, 30_000_000, protocol.GasUsed{BlockState: 28_000_000}, 2_000_001, 1_000_000, true},
-		{"over tx cap, execution side capped", true, 60_000_000, protocol.GasUsed{BlockExecution: 40_000_000}, overCap, 0, false},
+		{"over tx cap, execution side capped", true, 60_000_000, protocol.GasUsed{BlockExecution: 40_000_000}, overCap, math.MaxUint64 / 2, false},
 		// Without validation the execution gas is not capped, so the whole gas must fit.
-		{"over tx cap, validation off", false, 60_000_000, protocol.GasUsed{BlockExecution: 40_000_000}, overCap, 0, true},
+		{"over tx cap, validation off", false, 60_000_000, protocol.GasUsed{BlockExecution: 40_000_000}, overCap, math.MaxUint64 / 2, true},
 		{"over tx cap, validation off, gas cap below block gas", false, 60_000_000, protocol.GasUsed{BlockExecution: 40_000_000}, overCap, 1_000_000, true},
 		// Execution already past the limit must leave nothing, not wrap around.
-		{"execution overshoot leaves nothing", false, 30_000_000, protocol.GasUsed{BlockExecution: 31_000_000}, 1, 0, true},
+		{"execution overshoot leaves nothing", false, 30_000_000, protocol.GasUsed{BlockExecution: 31_000_000}, 1, math.MaxUint64 / 2, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1455,7 +1455,7 @@ func TestSanitizeCallDefaultGasBoundedByState(t *testing.T) {
 	bc := blockCtx(30_000_000)
 	gasUsed := protocol.GasUsed{BlockExecution: 5_000_000, BlockState: 28_000_000}
 
-	require.NoError(t, amsterdamSimulator().sanitizeCall(&args, nil, &bc, nil, gasUsed, 0))
+	require.NoError(t, amsterdamSimulator().sanitizeCall(&args, nil, &bc, nil, gasUsed, math.MaxUint64/2))
 	assert.Equal(t, uint64(2_000_000), uint64(*args.Gas))
 }
 
@@ -1478,7 +1478,7 @@ func TestSanitizeCallDefaultGasPerValidationMode(t *testing.T) {
 			bc := blockCtx(30_000_000)
 			sim := amsterdamSimulator()
 			sim.validation = tc.validation
-			require.NoError(t, sim.sanitizeCall(&args, nil, &bc, nil, tc.gasUsed, 0))
+			require.NoError(t, sim.sanitizeCall(&args, nil, &bc, nil, tc.gasUsed, math.MaxUint64/2))
 			assert.Equal(t, tc.want, uint64(*args.Gas))
 		})
 	}
@@ -2232,15 +2232,13 @@ func TestSimulateV1GasCapUsedUp(t *testing.T) {
 						require.ErrorContains(t, err, fmt.Sprintf("have %d, want", left))
 					}
 				}
-				if left == 0 {
-					// A used-up budget does not hide that the call does not fit its block.
-					blockGas := hexutil.Uint64(60_000)
-					tooMuch := hexutil.Uint64(60_001)
-					_, err = api.SimulateV1(context.Background(), SimulationRequest{Validation: validation, BlockStateCalls: []SimulatedBlock{
-						spend(), {BlockOverrides: &ethapi.BlockOverrides{GasLimit: &blockGas}, Calls: []ethapi.CallArgs{{From: &simSender, To: &simRefunder, Gas: &tooMuch, MaxFeePerGas: maxFee}}},
-					}}, latest)
-					requireErrorCode(t, err, rpc.ErrCodeBlockGasLimitReached)
-				}
+				// The budget left does not hide that the call does not fit its block.
+				blockGas := hexutil.Uint64(60_000)
+				tooMuch := hexutil.Uint64(60_001)
+				_, err = api.SimulateV1(context.Background(), SimulationRequest{Validation: validation, BlockStateCalls: []SimulatedBlock{
+					spend(), {BlockOverrides: &ethapi.BlockOverrides{GasLimit: &blockGas}, Calls: []ethapi.CallArgs{{From: &simSender, To: &simRefunder, Gas: &tooMuch, MaxFeePerGas: maxFee}}},
+				}}, latest)
+				requireErrorCode(t, err, rpc.ErrCodeBlockGasLimitReached)
 			})
 		}
 	}

@@ -525,19 +525,13 @@ func (s *simulator) sanitizeCall(
 		args.Nonce = (*hexutil.Uint64)(&nonce)
 	}
 
-	// Determine the effective per-call gas cap: use globalGasCap if set, otherwise a large safety bound.
-	effectiveCap := globalGasCap
-	if effectiveCap == 0 {
-		effectiveCap = uint64(math.MaxUint64 / 2)
-	}
-
 	isAmsterdam := s.chainConfig.IsAmsterdam(blockContext.Time)
 	blockGas := protocol.NewBlockGasPool(gasLeft(blockContext.GasLimit, gasUsed.BlockExecution),
 		gasLeft(blockContext.GasLimit, gasUsed.BlockState), 0)
 
 	if args.Gas == nil {
-		// Default to the largest gas the block can still include, capped by the node's effective gas cap.
-		remaining := min(protocol.MaxInclusionGas(blockGas, isAmsterdam, !s.validation), effectiveCap)
+		// Default to the largest gas the block can still include, capped by the request's gas cap.
+		remaining := min(protocol.MaxInclusionGas(blockGas, isAmsterdam, !s.validation), globalGasCap)
 		args.Gas = (*hexutil.Uint64)(&remaining)
 	}
 	executionContribution, stateContribution := protocol.InclusionContributions(uint64(*args.Gas), isAmsterdam, !s.validation)
@@ -545,8 +539,9 @@ func (s *simulator) sanitizeCall(
 		return blockGasLimitReachedError(fmt.Sprintf("block gas limit reached: gas %d, execution gas left %d, state gas left %d",
 			uint64(*args.Gas), blockGas.ExecutionGasAvailable(), blockGas.StateGasAvailable()))
 	}
-	// The block admits the gas the call asked for; the request's gas cap only lowers it afterwards.
-	if globalGasCap > 0 && globalGasCap < uint64(*args.Gas) {
+	// The block admits the gas the call asked for; the request's gas cap only lowers it afterwards,
+	// to zero once the cap is used up (ToMessage reads a zero cap as no cap).
+	if globalGasCap < uint64(*args.Gas) {
 		log.Warn("Caller gas above allowance, capping", "requested", args.Gas, "cap", globalGasCap)
 		args.Gas = (*hexutil.Uint64)(&globalGasCap)
 	}
@@ -1081,11 +1076,6 @@ func (s *simulator) simulateCall(
 	err := s.sanitizeCall(call, intraBlockState, &blockCtx, header.BaseFee, *gasUsed, globalGasCap)
 	if err != nil {
 		return nil, nil, nil, err
-	}
-	// sanitizeCall reads a zero budget as no cap, so a used-up budget leaves the call no gas,
-	// once the block has admitted the gas the call asked for.
-	if s.gasBudget == 0 {
-		call.Gas = new(hexutil.Uint64)
 	}
 	// EIP-2681 also limits the nonce when validation is off and the nonce checks are skipped.
 	if !s.validation {
