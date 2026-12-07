@@ -129,7 +129,11 @@ func (p *taskPool) pop() *poolTask {
 	if p.closed {
 		return nil
 	}
-	return heap.Pop(&p.queue).(*poolTask)
+	pt := heap.Pop(&p.queue).(*poolTask)
+	if pt.next != psRecheck {
+		pt.st.Store(wsPopped)
+	}
+	return pt
 }
 
 func (p *taskPool) workerLoop(wk *poolWorker) {
@@ -183,6 +187,7 @@ func (pt *poolTask) sendOperational(p *taskPool, err error) {
 
 func (pt *poolTask) bumpInc(p *taskPool) bool {
 	be, tv := pt.be, pt.tv
+	pt.st.Store(wsBump)
 	tv.Incarnation++
 	if int(tv.Incarnation) > len(be.tasks)+8 {
 		pt.sendOperational(p, fmt.Errorf("block %d tx %d exceeded the self-loop incarnation limit (%d) without a settled verdict",
@@ -260,6 +265,7 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 
 func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	be, tv := pt.be, pt.tv
+	pt.st.Store(wsTxOpen)
 	finalExec := be.frontier() >= tv.Index-1
 	if err := wk.ensureTx(p); err != nil {
 		pt.sendOperational(p, fmt.Errorf("block %d tx %d: open roTx: %w", be.blockNum, tv.Index, err))

@@ -1142,7 +1142,8 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec))/1e3),
 						"wUndisp", blockExecutor.wst[wsUndispatched], "wQFree", blockExecutor.wst[wsQueued], "wQBusy", blockExecutor.wst[wsQueuedBusy],
 						"wRun0", blockExecutor.wst[wsFirstRun], "wReRun", blockExecutor.wst[wsReRun], "wParked", blockExecutor.wst[wsParked],
-						"wSettle", blockExecutor.wst[wsSettle], "wPub", blockExecutor.wst[wsPublished], "wNone", blockExecutor.wst[wsNone], "wHigher", blockExecutor.wHigher)
+						"wSettle", blockExecutor.wst[wsSettle], "wPub", blockExecutor.wst[wsPublished], "wNone", blockExecutor.wst[wsNone], "wHigher", blockExecutor.wHigher,
+						"wPopped", blockExecutor.wst[wsPopped], "wBump", blockExecutor.wst[wsBump], "wTxOpen", blockExecutor.wst[wsTxOpen])
 					npWait, npProc = 0, 0
 				}
 				// Covers an empty block that created no accumulator via a tx-result; the
