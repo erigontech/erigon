@@ -176,7 +176,7 @@ func (i *beaconStatesCollector) addGenesisState(state *state.CachingBeaconState)
 	if err := i.collectEffectiveBalancesDump(slot, state.ValidatorSet()); err != nil {
 		return err
 	}
-	if err := antiquateFullUint64List(i.slashingsCollector, roundedSlotToDump, state.RawSlashings(nil), i.buf, i.compressor); err != nil {
+	if err := antiquateFullUint64List(i.slashingsCollector, roundedSlotToDump, state.RawSlashings(), i.buf, i.compressor); err != nil {
 		return err
 	}
 

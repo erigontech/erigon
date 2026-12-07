@@ -512,7 +512,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 
 		// dump the whole slashings vector, if the slashing actually occurred.
 		if slashingOccurred {
-			if err := stateAntiquaryCollector.collectSlashings(slot, s.currentState.RawSlashings(nil)); err != nil {
+			if err := stateAntiquaryCollector.collectSlashings(slot, s.currentState.RawSlashings()); err != nil {
 				return err
 			}
 		}

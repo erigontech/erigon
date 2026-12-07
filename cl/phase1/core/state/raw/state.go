@@ -283,8 +283,6 @@ func (b *BeaconState) HistoricalSummary(index int) *cltypes.HistoricalSummary {
 	return b.historicalSummaries.Get(index)
 }
 
-// RawSlashings appends the SSZ encoding of the slashings to dst.
-func (b *BeaconState) RawSlashings(dst []byte) []byte {
-	out, _ := b.slashings.EncodeSSZ(dst)
-	return out
+func (b *BeaconState) RawSlashings() []byte {
+	return b.slashings.Bytes()
 }

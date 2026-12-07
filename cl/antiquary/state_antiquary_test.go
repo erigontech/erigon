@@ -226,11 +226,17 @@ func TestIncrementToFinalizedOverAnEpochStartBlock(t *testing.T) {
 		validators := state_accessors.NewStaticValidatorTable()
 		require.NoError(t, state_accessors.ReadValidatorsTable(tx, validators))
 		historical := historical_states_reader.NewHistoricalStatesReader(&clparams.MainnetBeaconConfig, reader, validators, genesis, nil, sn)
+		epochStart, err := historical.ReadHistoricalState(ctx, tx, blocks[0].Block.Slot)
+		require.NoError(t, err)
+		root, err := epochStart.HashSSZ()
+		require.NoError(t, err)
+		require.Equal(t, blocks[0].Block.StateRoot, common.Hash(root))
+
 		got, err := historical.ReadHistoricalState(ctx, tx, last.Slot)
 		require.NoError(t, err)
 		require.True(t, bytes.Equal(postState.RawBalances(nil), got.RawBalances(nil)), "historical balances differ from the post-state")
 		require.True(t, bytes.Equal(postState.RawInactivityScores(nil), got.RawInactivityScores(nil)), "historical inactivity scores differ from the post-state")
-		root, err := got.HashSSZ()
+		root, err = got.HashSSZ()
 		require.NoError(t, err)
 		require.Equal(t, last.StateRoot, common.Hash(root))
 		return nil

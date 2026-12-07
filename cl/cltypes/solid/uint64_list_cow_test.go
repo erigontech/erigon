@@ -367,14 +367,19 @@ func TestUint64ListParallelSetsAfterCopyMatchSerialRun(t *testing.T) {
 					}
 				})
 			}
-			wg.Go(func() { hash(sibling) })
+			var siblingRoot [32]byte
+			var siblingErr error
+			wg.Go(func() {
+				siblingRoot, siblingErr = (&liveUint64List{list: sibling, progressive: progressive}).hash()
+			})
 			wg.Wait()
+			require.NoError(t, siblingErr)
 			for i := range n {
 				serial.Set(i, next(i, serial.Get(i)))
 			}
 
 			require.Equal(t, hash(serial), hash(parallel))
-			require.Equal(t, hash(src), hash(sibling))
+			require.Equal(t, hash(src), siblingRoot)
 			require.Equal(t, uint64ModelRoot(t, uint64TestValues(n), uint64TestLimit, progressive), hash(src))
 		})
 	}
