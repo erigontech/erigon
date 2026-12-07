@@ -1684,8 +1684,14 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 		return pe.execLoop(execLoopCtx)
 	})
 
+	stopped := false
 	return execLoopCtx, func(cause error) {
 		execLoopCtxCancel(cause)
+		// A later call comes after the pool is parked, when it may already serve another run.
+		if stopped {
+			return
+		}
+		stopped = true
 		pe.cancelWorkers()
 
 		// Join the scheduler before draining workers: it may still add to runWG.
