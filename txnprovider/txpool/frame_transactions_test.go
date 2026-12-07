@@ -1773,6 +1773,7 @@ func TestRemoteFrameChecksPooledSidecar(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
 	pool.cfg.TotalBlobPoolLimit = 1
+	pool.cfg.BlobSlots = 0
 
 	var replay TxnSlot
 	parser := NewTxnParseContext(frame.ChainID)
