@@ -19,6 +19,7 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -289,7 +290,7 @@ func TestResponseValidatorsStopsAtFirstWriteError(t *testing.T) {
 
 func TestValidatorListEndpointsLimitBody(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	padding := strings.Repeat(" ", maxValidatorIdsRequestSize)
+	padding := strings.Repeat(" ", maxValidatorListRequestSize)
 	for path, value := range map[string]string{
 		"/eth/v1/beacon/rewards/attestations/1":          "[]",
 		"/eth/v1/beacon/rewards/sync_committee/head":     "[]",
@@ -302,10 +303,22 @@ func TestValidatorListEndpointsLimitBody(t *testing.T) {
 	} {
 		t.Run(path, func(t *testing.T) {
 			recorder := httptest.NewRecorder()
-			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(value+padding))
+			body := io.MultiReader(strings.NewReader(value), strings.NewReader(padding))
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, body)
 			handler.mux.ServeHTTP(recorder, request)
 			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 			require.Contains(t, recorder.Body.String(), "request body too large")
 		})
 	}
+}
+
+// A body of the literal limit size is accepted, so the test fails if the limit shrinks below a full mainnet index list.
+func TestValidatorListEndpointsAcceptABodyAtTheLimit(t *testing.T) {
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	const size = 32 << 20
+	body := io.MultiReader(strings.NewReader("[]"), strings.NewReader(strings.Repeat(" ", size-2)))
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/liveness/0", body)
+	handler.mux.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 }
