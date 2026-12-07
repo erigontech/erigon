@@ -790,7 +790,10 @@ func parkSameRootWaiter(t *testing.T, engine execution_client.ExecutionEngine, o
 	releasePrepare := make(chan struct{})
 	test.store.blockImportPrepareHook = func() {
 		close(prepareEntered)
-		<-releasePrepare
+		select {
+		case <-releasePrepare:
+		case <-t.Context().Done():
+		}
 	}
 	ownerDone := make(chan error, 1)
 	go func() { ownerDone <- test.store.OnBlock(t.Context(), block, true, true, false) }()
