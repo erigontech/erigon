@@ -734,12 +734,6 @@ type WriteHeader struct {
 	Version   Version
 	Path      AccountPath
 	valStatus valueStatus
-	// balanceType is how a balance write applies (balance writes only): BalanceAbsolute
-	// (the default) sets Val; BalanceCredit / BalanceDebit treat Val as a commutative signed
-	// delta resolved onto the settled-floor balance at apply. A write is relative only while
-	// its account is unread — a balance read observes the account and forces absolute. The
-	// version-map cell is always absolute (the delta is resolved before it reaches the vm).
-	balanceType BalanceType
 }
 
 // BalanceType is how a balance write applies: a signed delta (credit +1 / debit -1) or an

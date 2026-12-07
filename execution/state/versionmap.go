@@ -147,6 +147,10 @@ type accountValues struct {
 	account        *accounts.Account
 	selfDestruct   bool
 	createContract bool
+	// balanceType carries the balance-write interpretation (abs / credit / debit) on the account
+	// record the reader already consults for the original balance. A relative balance write records
+	// the delta as the balance value and the kind here; a read resolves original balance + delta.
+	balanceType BalanceType
 }
 
 // AccountEntry holds the multi-version cells for one address, organised per AccountPath.
@@ -2182,11 +2186,7 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 				e.destructed.Store(true)
 			}
 		}
-		if vw, ok := writes.balance[addr]; ok && vw.balanceType == BalanceAbsolute {
-			// A relative balance write (an unresolved delta) must never reach the shared vm
-			// cell: a reader would consume a raw delta as an absolute value with no dependency
-			// to catch it. It is resolved to an absolute elsewhere — at a value read, or at the
-			// in-order apply against the settled floor — before any absolute flush.
+		if vw, ok := writes.balance[addr]; ok {
 			flushCell(vm, e, &e.Balance, addr, BalancePath, vw, flag, eqUint256, destructed)
 		}
 		if vw, ok := writes.nonce[addr]; ok {

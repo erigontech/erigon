@@ -22,7 +22,6 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -32,36 +31,20 @@ import (
 // apply; the cell is always absolute. BalanceAbsolute is the zero-value default, so existing
 // behaviour is unchanged.
 
-// The writeset balance write carries the apply type; absolute is the zero-value default.
-func TestBalanceWrite_BalanceType(t *testing.T) {
+// The relative balance kind lives on the account record (accountValues), not on the
+// type-agnostic WriteHeader nor the balance cell: the record the reader consults for the
+// original balance says how to interpret it. Absolute is the zero-value default.
+func TestAccountValues_BalanceType(t *testing.T) {
 	t.Parallel()
-	x := accounts.InternAddress(common.HexToAddress("0xf01d05"))
-	absolute := VersionedWrite[uint256.Int]{
-		WriteHeader: WriteHeader{Address: x, Path: BalancePath, Version: Version{TxIndex: 0}},
-		Val:         *uint256.NewInt(5),
-	}
-	credit := VersionedWrite[uint256.Int]{
-		WriteHeader: WriteHeader{Address: x, Path: BalancePath, Version: Version{TxIndex: 0}, balanceType: BalanceCredit},
-		Val:         *uint256.NewInt(5),
-	}
-	debit := VersionedWrite[uint256.Int]{
-		WriteHeader: WriteHeader{Address: x, Path: BalancePath, Version: Version{TxIndex: 0}, balanceType: BalanceDebit},
-		Val:         *uint256.NewInt(5),
-	}
+	acc := accounts.NewAccount()
+	acc.Balance = *uint256.NewInt(5)
+	absolute := accountValues{account: &acc}
+	credit := accountValues{account: &acc, balanceType: BalanceCredit}
+	debit := accountValues{account: &acc, balanceType: BalanceDebit}
 
 	require.Equal(t, BalanceAbsolute, absolute.balanceType, "absolute is the zero-value default")
 	require.Equal(t, BalanceCredit, credit.balanceType)
 	require.Equal(t, BalanceDebit, debit.balanceType)
-}
-
-// The apply type is not on the version-map cell: accountValues stays absolute-only.
-func TestAccountValues_HasNoBalanceType(t *testing.T) {
-	t.Parallel()
-	acc := accounts.NewAccount()
-	acc.Balance = *uint256.NewInt(5)
-	a := accountValues{account: &acc}
-	b := accountValues{account: &acc}
-	require.True(t, eqAccountValues(a, b), "equal records compare equal") //nolint:gocritic
 }
 
 // ResolveRelativeBalance is the production resolver: floor ± delta -> absolute cell value.
@@ -88,6 +71,36 @@ func TestResolveRelativeBalance_DebitUnderflowSignalsReexec(t *testing.T) {
 	exact, ok := ResolveRelativeBalance(floor, *uint256.NewInt(3), false)
 	require.True(t, ok, "a debit to exactly zero is sufficient")
 	require.True(t, exact.IsZero())
+}
+
+// combineBalanceDelta nets signed relative deltas on one write-set entry (the sidecar-map
+// replacement): same sign adds, opposite signs subtract toward the larger's sign.
+func TestCombineBalanceDelta(t *testing.T) {
+	t.Parallel()
+	n := func(x uint64) uint256.Int { return *uint256.NewInt(x) }
+	for _, tc := range []struct {
+		name     string
+		cur      BalanceType
+		curVal   uint64
+		bt       BalanceType
+		amount   uint64
+		wantType BalanceType
+		wantVal  uint64
+	}{
+		{"credit+credit", BalanceCredit, 5, BalanceCredit, 3, BalanceCredit, 8},
+		{"debit+debit", BalanceDebit, 5, BalanceDebit, 3, BalanceDebit, 8},
+		{"credit-debit stays credit", BalanceCredit, 5, BalanceDebit, 3, BalanceCredit, 2},
+		{"credit-debit crosses to debit", BalanceCredit, 3, BalanceDebit, 5, BalanceDebit, 2},
+		{"debit-credit crosses to credit", BalanceDebit, 3, BalanceCredit, 5, BalanceCredit, 2},
+		{"credit-debit nets zero keeps credit", BalanceCredit, 5, BalanceDebit, 5, BalanceCredit, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gotType, gotVal := combineBalanceDelta(tc.cur, n(tc.curVal), tc.bt, n(tc.amount))
+			require.Equal(t, tc.wantType, gotType)
+			require.Equal(t, n(tc.wantVal), gotVal)
+		})
+	}
 }
 
 // Mirrors Lean rel_commute / relative_read_sound: applying relative deltas in either order resolves

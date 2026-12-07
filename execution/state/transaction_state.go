@@ -2744,6 +2744,49 @@ func (ts *TransactionState) recordWriteBalanceDeleted(addr accounts.Address) {
 	traceWrite(ts, vw)
 }
 
+// recordWriteBalanceDelta records a relative balance change — a signed delta, not an absolute
+// value — on the account record (accountValues), where the reader resolves it against the
+// original balance. It replaces the sidecar deferred-credit map: the record's balanceType says
+// "this is a delta", account.Balance holds the magnitude, accumulated in place so repeated
+// credits/debits to an unread account stay one entry. No balance is read; sufficiency for a debit
+// is checked later, at the resolution point (a value read or apply), via the underflow signal.
+// Invariant: on a relative (balanceType != BalanceAbsolute) record, only account.Balance is the
+// delta — the other account fields are not a materialised record.
+func (ts *TransactionState) recordWriteBalanceDelta(addr accounts.Address, amount uint256.Int, credit bool) {
+	ts.MarkAddressAccess(addr, true)
+	bt := BalanceCredit
+	if !credit {
+		bt = BalanceDebit
+	}
+	vw := ts.writes.accountValuesVW(addr, ts.Version())
+	if vw.Val.account == nil {
+		vw.Val.account = &accounts.Account{}
+	}
+	if vw.Val.balanceType == BalanceAbsolute {
+		vw.Val.balanceType, vw.Val.account.Balance = bt, amount
+	} else {
+		vw.Val.balanceType, vw.Val.account.Balance = combineBalanceDelta(vw.Val.balanceType, vw.Val.account.Balance, bt, amount)
+	}
+	vw.Version = ts.Version()
+	traceWrite(ts, vw)
+}
+
+// combineBalanceDelta nets a new signed delta (bt/amount) onto an existing relative balance
+// write (cur/curVal), returning the net type and magnitude. Same sign adds magnitudes;
+// opposite signs subtract the smaller from the larger and take the larger's sign.
+func combineBalanceDelta(cur BalanceType, curVal uint256.Int, bt BalanceType, amount uint256.Int) (BalanceType, uint256.Int) {
+	if cur == bt {
+		curVal.Add(&curVal, &amount)
+		return cur, curVal
+	}
+	if curVal.Cmp(&amount) >= 0 {
+		curVal.Sub(&curVal, &amount)
+		return cur, curVal
+	}
+	amount.Sub(&amount, &curVal)
+	return bt, amount
+}
+
 func (ts *TransactionState) recordWriteNonce(addr accounts.Address, val uint64) {
 	ts.MarkAddressAccess(addr, true)
 	if vw, ok := ts.writes.GetNonce(addr); ok {
