@@ -3286,3 +3286,43 @@ func TestAddedBlobsOfKeyedFrame(t *testing.T) {
 	require.Zero(t, pool.addedBlobs(keyed), "replaces the pooled keyed frame")
 	require.EqualValues(t, 2, pool.addedBlobs(&ordinary), "account nonces do not conflict with keyed ones")
 }
+
+// A standalone pool reads code and storage from the database, so it reads them only after the announced block commits.
+func TestStandalonePoolReadsCodeCommittedAfterAnnouncement(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+	var txns TxnSlots
+	txns.Append(frame, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	coreDB := pool._chainDB.(kv.TemporalRwDB)
+	adopted := accounts.NewCode([]byte{0})
+	change := newBlockChangeForAccounts(common.Hash{1}, 1, sender)
+	account := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(common.Ether), CodeHash: adopted.Hash}
+	announced := change.ChangeBatch[0].Changes[0]
+	announced.Action = remoteproto.Action_UPSERT_CODE
+	announced.Data = accounts.SerialiseV3(&account)
+	require.NoError(t, coreDB.View(ctx, func(tx kv.Tx) (err error) {
+		change.StateVersionId, err = rawdb.GetStateVersion(tx)
+		return err
+	}))
+	change.StateVersionId++
+	pool._stateCache = kvcache.NewLatestBatchCache()
+	pool._chainDB = &commitOnSecondOpenDB{TemporalRoDB: coreDB, commit: func() {
+		require.NoError(t, coreDB.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
+			domains, err := execctx.NewSharedDomains(ctx, tx, pool.logger)
+			if err != nil {
+				return err
+			}
+			defer domains.Close()
+			if err := domains.DomainPut(kv.CodeDomain, tx, sender[:], adopted.Bytes, 1, nil); err != nil {
+				return err
+			}
+			return domains.Flush(ctx, tx)
+		}))
+	}}
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	require.Contains(t, pool.byHash, string(frame.IDHash[:]))
+}

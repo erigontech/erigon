@@ -159,6 +159,7 @@ type TxPool struct {
 	stateGeneration         uint64
 	stateViewStale          bool
 	stateBlockHash          common.Hash      // Head of the pool's state view; pins frame validation to the same block
+	stateVersion            uint64           // StateVersionId of that head
 	activation              bogotaActivation // Canonical-head activation, with crossings retained until an update succeeds
 	lastSeenBlock           atomic.Uint64
 	stateChanged            chansync.BroadcastCond
@@ -344,9 +345,10 @@ var errStateViewSuperseded = errors.New("announced state version has been supers
 
 // Incomplete notifications require their exact committed state: combining their
 // account changes with a newer snapshot can restore values from an orphaned block.
-// Wait without holding the pool lock or a database snapshot.
-func beginBlockState(ctx context.Context, db kv.TemporalRoDB, changes *remoteproto.StateChangeBatch) (kv.TemporalTx, error) {
-	if !changes.StateChangesIncomplete {
+// A cache that serves only the announced accounts needs the block committed before
+// code and storage reads. Wait without holding the pool lock or a database snapshot.
+func beginBlockState(ctx context.Context, db kv.TemporalRoDB, changes *remoteproto.StateChangeBatch, needsCommit bool) (kv.TemporalTx, error) {
+	if !changes.StateChangesIncomplete && !needsCommit {
 		return db.BeginTemporalRo(ctx)
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -357,7 +359,7 @@ func beginBlockState(ctx context.Context, db kv.TemporalRoDB, changes *remotepro
 			return nil, err
 		}
 		version, err := rawdb.GetStateVersion(tx)
-		if err == nil && version == changes.StateVersionId {
+		if err == nil && (version == changes.StateVersionId || version > changes.StateVersionId && !changes.StateChangesIncomplete) {
 			return tx, nil
 		}
 		tx.Rollback()
@@ -376,9 +378,9 @@ func beginBlockState(ctx context.Context, db kv.TemporalRoDB, changes *remotepro
 // An in-process cache serves the announced state from an overlay that it drops once
 // the block commits. If the commit lands between opening tx and selecting its view,
 // the view reads the pre-commit snapshot.
-func committedAfterOpen(ctx context.Context, db kv.TemporalRoDB, tx kv.TemporalTx, changes *remoteproto.StateChangeBatch) (bool, error) {
+func committedAfterOpen(ctx context.Context, db kv.TemporalRoDB, tx kv.TemporalTx, version uint64) (bool, error) {
 	opened, err := rawdb.GetStateVersion(tx)
-	if err != nil || opened >= changes.StateVersionId {
+	if err != nil || opened >= version {
 		return false, err
 	}
 	var committed uint64
@@ -386,7 +388,7 @@ func committedAfterOpen(ctx context.Context, db kv.TemporalRoDB, tx kv.TemporalT
 		committed, err = rawdb.GetStateVersion(latest)
 		return err
 	})
-	return committed >= changes.StateVersionId, err
+	return committed >= version, err
 }
 
 func (p *TxPool) OnNewBlock(ctx context.Context, stateChanges *remoteproto.StateChangeBatch, unwindTxns, unwindBlobTxns, minedTxns TxnSlots) (err error) {
@@ -418,7 +420,8 @@ func (p *TxPool) OnNewBlock(ctx context.Context, stateChanges *remoteproto.State
 	}
 
 	coreDB, cache := p.chainDB()
-	coreTx, err := beginBlockState(ctx, coreDB, stateChanges)
+	_, batchOnly := cache.(*kvcache.LatestBatchCache)
+	coreTx, err := beginBlockState(ctx, coreDB, stateChanges, batchOnly)
 	if err != nil {
 		return err
 	}
@@ -442,13 +445,15 @@ func (p *TxPool) OnNewBlock(ctx context.Context, stateChanges *remoteproto.State
 	if err != nil {
 		return err
 	}
-	if stale, err := committedAfterOpen(ctx, coreDB, coreTx, stateChanges); err != nil {
+	if stale, err := committedAfterOpen(ctx, coreDB, coreTx, stateChanges.StateVersionId); err != nil {
 		return err
 	} else if stale {
-		coreTx.Rollback()
-		if coreTx, err = coreDB.BeginTemporalRo(ctx); err != nil {
+		next, err := coreDB.BeginTemporalRo(ctx)
+		if err != nil {
 			return err
 		}
+		coreTx.Rollback()
+		coreTx = next
 		if cacheView, err = cache.View(ctx, coreTx); err != nil {
 			return err
 		}
@@ -482,6 +487,7 @@ func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, un
 	baseFee := stateChanges.PendingBlockBaseFee
 	p.stateGeneration++
 	frames.generation = p.stateGeneration
+	p.stateVersion = stateChanges.StateVersionId
 	p.stateBlockHash = common.Hash{}
 	if hash := stateChanges.ChangeBatch[len(stateChanges.ChangeBatch)-1].BlockHash; hash != nil {
 		p.stateBlockHash = gointerfaces.ConvertH256ToHash(hash)
@@ -1813,7 +1819,7 @@ var (
 func (p *TxPool) withLockedState(ctx context.Context, txns *TxnSlots, f func(kv.TemporalTx, kvcache.CacheView) error) error {
 	for {
 		p.lock.Lock()
-		coreDB, cache, generation := p._chainDB, p._stateCache, p.stateGeneration
+		coreDB, cache, generation, version := p._chainDB, p._stateCache, p.stateGeneration, p.stateVersion
 		stale := p.stateViewStale
 		p.lock.Unlock()
 		if stale {
@@ -1825,6 +1831,9 @@ func (p *TxPool) withLockedState(ctx context.Context, txns *TxnSlots, f func(kv.
 		err := coreDB.ViewTemporal(ctx, func(coreTx kv.TemporalTx) error {
 			view, err := cache.View(ctx, coreTx)
 			if err != nil {
+				return err
+			}
+			if retry, err = committedAfterOpen(ctx, coreDB, coreTx, version); err != nil || retry {
 				return err
 			}
 			p.lock.Lock()

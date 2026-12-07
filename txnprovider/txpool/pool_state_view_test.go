@@ -176,3 +176,75 @@ func TestOnNewBlockReadsStateCommittedBeforeView(t *testing.T) {
 	require.NotNil(t, mt)
 	require.Equal(t, PendingSubPool, mt.currentSubPool)
 }
+
+type failingOpenDB struct {
+	kv.TemporalRoDB
+	fail bool
+}
+
+func (db *failingOpenDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	if db.fail {
+		return nil, context.Canceled
+	}
+	return db.TemporalRoDB.BeginTemporalRo(ctx) //nolint:gocritic // the returned transaction is owned by the caller
+}
+
+func TestOnNewBlockReturnsReopenError(t *testing.T) {
+	ctx, pool, _, coreDB, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	db := &failingOpenDB{TemporalRoDB: coreDB}
+	pool._chainDB = db
+	pool._stateCache = &commitBeforeViewCache{Cache: kvcache.NewLatestBatchCache(), commit: func() {
+		require.NoError(t, coreDB.Update(ctx, func(tx kv.RwTx) error {
+			return tx.Put(kv.Sequence, kv.PlainStateVersion, binary.BigEndian.AppendUint64(nil, 1))
+		}))
+		db.fail = true
+	}}
+	change := newBlockChangeForAccounts(common.Hash{1}, 1, sender)
+	change.StateVersionId = 1
+	require.ErrorIs(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}), context.Canceled)
+}
+
+func TestAdmissionReadsStateCommittedBeforeView(t *testing.T) {
+	ctx, pool, _, coreDB, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	pool.stateVersion = 1
+	pool._stateCache = &commitBeforeViewCache{Cache: kvcache.NewLatestBatchCache(), commit: func() {
+		account := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(common.Ether), CodeHash: accounts.EmptyCodeHash}
+		writeTestSenderState(t, ctx, coreDB, pool.logger, sender, accounts.SerialiseV3(&account), 1)
+		require.NoError(t, coreDB.Update(ctx, func(tx kv.RwTx) error {
+			return tx.Put(kv.Sequence, kv.PlainStateVersion, binary.BigEndian.AppendUint64(nil, 1))
+		}))
+	}}
+	txn := newTestTxnSlot(0, 0, 1, 2, 100_000)
+	txn.IDHash = txn.Txn.Hash()
+	var txns TxnSlots
+	txns.Append(txn, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooLow}, reasons, "the committed block used nonce 0")
+}
+
+type commitOnSecondOpenDB struct {
+	kv.TemporalRoDB
+	opens  int
+	commit func()
+}
+
+func (db *commitOnSecondOpenDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	if db.opens++; db.opens == 2 {
+		db.commit()
+	}
+	return db.TemporalRoDB.BeginTemporalRo(ctx) //nolint:gocritic // the returned transaction is owned by the caller
+}
+
+// A standalone pool that falls behind reads the newer committed state; the next notification brings its accounts.
+func TestBlockStateAcceptsNewerCommitForCompleteBatch(t *testing.T) {
+	ctx, _, _, coreDB, _ := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	require.NoError(t, coreDB.Update(ctx, func(tx kv.RwTx) error {
+		return tx.Put(kv.Sequence, kv.PlainStateVersion, binary.BigEndian.AppendUint64(nil, 2))
+	}))
+	tx, err := beginBlockState(ctx, coreDB, &remoteproto.StateChangeBatch{StateVersionId: 1}, true)
+	require.NoError(t, err)
+	tx.Rollback()
+	_, err = beginBlockState(ctx, coreDB, &remoteproto.StateChangeBatch{StateVersionId: 1, StateChangesIncomplete: true}, true)
+	require.ErrorIs(t, err, errStateViewSuperseded)
+}
