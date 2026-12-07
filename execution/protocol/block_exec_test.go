@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -50,14 +51,14 @@ func TestSysCallContractSeesBlockCoinbase(t *testing.T) {
 		BaseFee:    uint256.NewInt(7),
 		Coinbase:   coinbase,
 	}
-	ibs := state.New(state.NewNoopReader())
-	require.NoError(t, ibs.CreateAccount(contract, false))
-	require.NoError(t, ibs.SetCode(contract, code, tracing.CodeChangeUnspecified))
+	ts := state.New(state.NewNoopReader())
+	require.NoError(t, ts.CreateAccount(contract, false))
+	require.NoError(t, ts.SetCode(contract, code, tracing.CodeChangeUnspecified))
 
-	_, err := SysCallContract(contract, nil, chainspec.Mainnet.Config, ibs, header, ethash.NewFaker(), false, vm.Config{}, nil)
+	_, err := SysCallContract(contract, nil, chainspec.Mainnet.Config, ts, header, ethash.NewFaker(), false, vm.Config{}, nil)
 	require.NoError(t, err)
 
-	got, err := ibs.GetState(contract, accounts.ZeroKey)
+	got, err := ts.GetState(contract, accounts.ZeroKey)
 	require.NoError(t, err)
 	var want uint256.Int
 	want.SetBytes(coinbase[:])
@@ -80,9 +81,9 @@ func TestGetHashFnWithoutHeaderReader(t *testing.T) {
 func TestSysCallContractBlockHash(t *testing.T) {
 	contract := params.WithdrawalRequestAddress
 	code := []byte{byte(vm.PUSH1), 2, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.STOP)}
-	ibs := state.New(state.NewNoopReader())
-	t.Cleanup(ibs.Close)
-	require.NoError(t, ibs.SetCode(contract, code, tracing.CodeChangeUnspecified))
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
+	require.NoError(t, ts.SetCode(contract, code, tracing.CodeChangeUnspecified))
 	want := common.HexToHash("0x1234")
 	parent := &types.Header{Number: *uint256.NewInt(2), ParentHash: want}
 	header := &types.Header{Number: *uint256.NewInt(3), ParentHash: parent.Hash()}
@@ -91,9 +92,9 @@ func TestSysCallContractBlockHash(t *testing.T) {
 		require.Equal(t, uint64(2), number)
 		return parent, nil
 	})
-	_, err := SysCallContract(contract, nil, chain.TestChainBerlinConfig, ibs, header, ethash.NewFaker(), false, vm.Config{}, getHash)
+	_, err := SysCallContract(contract, nil, chain.TestChainBerlinConfig, ts, header, ethash.NewFaker(), false, vm.Config{}, getHash)
 	require.NoError(t, err)
-	got, err := ibs.GetState(contract, accounts.ZeroKey)
+	got, err := ts.GetState(contract, accounts.ZeroKey)
 	require.NoError(t, err)
 	require.Equal(t, want.U256(), got)
 }
@@ -129,4 +130,53 @@ func (r *panicOnceReader) ReadAccountData(addr accounts.Address) (*accounts.Acco
 		panic("injected exec panic")
 	}
 	return r.NoopReader.ReadAccountData(addr)
+}
+
+func TestExecuteBlockEphemerallyHashesFinalizeLogs(t *testing.T) {
+	t.Parallel()
+	finalizeLog := &types.Log{Address: common.HexToAddress("0xfeed"), Topics: []common.Hash{common.HexToHash("0x01")}, Data: []byte{1}}
+	engine := &logOnFinalizeEngine{FakeEthash: ethash.NewFaker(), log: finalizeLog}
+	block := types.NewBlock(&types.Header{Number: *uint256.NewInt(1), GasLimit: 1_000_000}, nil, nil, nil, nil, nil)
+
+	res, err := ExecuteBlockEphemerally(chain.TestChainBerlinConfig, &vm.Config{}, nil, engine, block,
+		state.NewNoopReader(), state.NewNoopWriter(), nil, nil, log.New())
+	require.NoError(t, err)
+	require.Equal(t, types.RlpHashLogs(types.Logs{finalizeLog}), res.LogsHash)
+}
+
+type logOnFinalizeEngine struct {
+	*ethash.FakeEthash
+	log *types.Log
+}
+
+func (e *logOnFinalizeEngine) FinalizeAndAssemble(config *chain.Config, header *types.Header, ibs *state.TransactionState,
+	txs types.Transactions, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain rules.ChainReader, syscall rules.SystemCall, call rules.Call, logger log.Logger,
+) (*types.Block, types.FlatRequests, error) {
+	ibs.AddLog(e.log)
+	return e.FakeEthash.FinalizeAndAssemble(config, header, ibs, txs, uncles, receipts, withdrawals, chain, syscall, call, logger)
+}
+
+func TestExecuteBlockEphemerallyNumbersOnLogBlockWide(t *testing.T) {
+	t.Parallel()
+	engine := &logOnFinalizeEngine{FakeEthash: ethash.NewFaker(), log: &types.Log{Address: common.HexToAddress("0xfeed")}}
+	initEngine := &logOnInitializeEngine{logOnFinalizeEngine: engine}
+	block := types.NewBlock(&types.Header{Number: *uint256.NewInt(1), GasLimit: 1_000_000}, nil, nil, nil, nil, nil)
+	var indices []uint
+	hooks := &tracing.Hooks{OnLog: func(l *types.Log) { indices = append(indices, uint(l.Index)) }}
+
+	_, err := ExecuteBlockEphemerally(chain.TestChainBerlinConfig, &vm.Config{Tracer: hooks}, nil, initEngine, block,
+		state.NewNoopReader(), state.NewNoopWriter(), nil, nil, log.New())
+	require.NoError(t, err)
+	require.Equal(t, []uint{0, 1}, indices)
+}
+
+type logOnInitializeEngine struct {
+	*logOnFinalizeEngine
+}
+
+func (e *logOnInitializeEngine) Initialize(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header,
+	ibs *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
+) error {
+	ibs.AddLog(e.log)
+	return e.FakeEthash.Initialize(config, chain, header, ibs, syscall, logger, tracer)
 }

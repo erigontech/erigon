@@ -168,11 +168,11 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 
 	// Check whether the genesis block is already written.
 	if genesis != nil {
-		block, ibs, err1 := GenesisToBlock(genesis)
+		block, ts, err1 := GenesisToBlock(genesis)
 		if err1 != nil {
 			return genesis.Config, nil, err1
 		}
-		ibs.Close()
+		ts.Close()
 		hash := block.Hash()
 		if hash != storedHash {
 			return genesis.Config, block, &GenesisMismatchError{Stored: storedHash, New: hash}
@@ -426,7 +426,7 @@ func WriteGenesisBesideState(block *types.Block, tx kv.RwTx, g *types.Genesis) e
 // GenesisToBlock creates the genesis block from a genesis specification, computing its
 // state root from the genesis allocation alone — block 0 has no prior state, so the
 // root follows from the version map with no database.
-func GenesisToBlock(g *types.Genesis) (*types.Block, *state.IntraBlockState, error) {
+func GenesisToBlock(g *types.Genesis) (*types.Block, *state.TransactionState, error) {
 	_ = g.Alloc //nil-check
 
 	head, withdrawals := GenesisWithoutStateToBlock(g)
@@ -461,11 +461,10 @@ func genesisStateRoot(writes *state.WriteSet, vm *state.VersionMap) ([]byte, err
 }
 
 // GenesisState builds the state the genesis allocation commits to into a fresh versioned
-// IntraBlockState, returning it with the finalized write set already published to the
+// TransactionState, returning it with the finalized write set already published to the
 // state's version map.
-func GenesisState(g *types.Genesis, head *types.Header) (*state.IntraBlockState, *state.WriteSet, error) {
+func GenesisState(g *types.Genesis, head *types.Header) (*state.TransactionState, *state.WriteSet, error) {
 	statedb := state.New(state.NewNoopReader())
-	statedb.SetTxContext(0, 0)
 	statedb.SetTrace(false)
 
 	hasConstructorAllocation := false
