@@ -51,7 +51,7 @@ type StateV3 struct {
 	// Scratch for the per-transaction index writes; the apply goroutine alone
 	// touches them.
 	receiptsWriter rawtemporaldb.ReceiptWriter
-	traceAddr      common.Address
+	indexes        TxIndexes
 }
 
 func NewStateV3(domains *execctx.SharedDomains, persistReceiptsCacheV2 bool, logger log.Logger) *StateV3 {
@@ -383,29 +383,8 @@ func (rs *StateV3) ApplyTxIndexes(
 
 func (rs *StateV3) applyLogsAndTraces4(tx kv.TemporalTx, txNum uint64, receipt *types.Receipt, cummulativeBlobGas uint64, logs []*types.Log, traceFroms map[accounts.Address]struct{}, traceTos map[accounts.Address]struct{}, historyExecution bool, skipReceiptCache bool) error {
 	domains := rs.domains
-	for addr := range traceFroms {
-		rs.traceAddr = addr.Value()
-		if err := domains.IndexAdd(kv.TracesFromIdx, rs.traceAddr[:], txNum); err != nil {
-			return err
-		}
-	}
-
-	for addr := range traceTos {
-		rs.traceAddr = addr.Value()
-		if err := domains.IndexAdd(kv.TracesToIdx, rs.traceAddr[:], txNum); err != nil {
-			return err
-		}
-	}
-
-	for _, lg := range logs {
-		if err := domains.IndexAdd(kv.LogAddrIdx, lg.Address[:], txNum); err != nil {
-			return err
-		}
-		for i := range lg.Topics {
-			if err := domains.IndexAdd(kv.LogTopicIdx, lg.Topics[i][:], txNum); err != nil {
-				return err
-			}
-		}
+	if err := rs.indexes.Write(domains, txNum, logs, traceFroms, traceTos, AllTxIndexTables); err != nil {
+		return err
 	}
 
 	var putter kv.TemporalPutDel

@@ -41,11 +41,9 @@ import (
 
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/dir"
-	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
@@ -621,104 +619,6 @@ func TestInvIndexCollationBuild(t *testing.T) {
 		w, _ := g.Next(nil)
 		require.Equal(t, words[i], string(w))
 	}
-}
-
-func TestInvIndexWriterAddsKeyOncePerTxNum(t *testing.T) {
-	t.Parallel()
-	db, ii := testDbAndInvertedIndex(t, 16)
-	ic := ii.beginForTests()
-	defer ic.Close()
-	writer := ic.NewWriter(db)
-	defer writer.close()
-
-	for _, a := range []struct {
-		key   string
-		txNum uint64
-	}{{"key1", 5}, {"key2", 5}, {"key1", 5}, {"key1", 6}, {"key1", 6}} {
-		require.NoError(t, writer.Add([]byte(a.key), a.txNum))
-	}
-
-	var got []string
-	require.NoError(t, writer.index.Load(nil, "", func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error {
-		got = append(got, fmt.Sprintf("%s@%d", k, binary.BigEndian.Uint64(v)))
-		return nil
-	}, etl.TransformArgs{}))
-	require.Equal(t, []string{"key1@5", "key1@6", "key2@5"}, got)
-}
-
-func TestInvIndexWriterTxOfRepeatedKeysDoesNotAllocate(t *testing.T) {
-	db, ii := testDbAndInvertedIndex(t, 16)
-	ic := ii.beginForTests()
-	defer ic.Close()
-	writer := ic.NewWriter(db)
-	defer writer.close()
-
-	addr, topic := bytes.Repeat([]byte{1}, length.Addr), bytes.Repeat([]byte{2}, length.Hash)
-	keys := [][]byte{addr, topic, addr, topic, topic}
-	var txNum uint64
-	addTx := func() {
-		txNum++
-		for _, k := range keys {
-			require.NoError(t, writer.Add(k, txNum))
-		}
-	}
-	addTx()
-	require.Zero(t, testing.AllocsPerRun(100, addTx))
-}
-
-func TestInvIndexWriterBoundsTheKeySetOfATx(t *testing.T) {
-	t.Parallel()
-	db, ii := testDbAndInvertedIndex(t, 16)
-	ic := ii.beginForTests()
-	defer ic.Close()
-	writer := ic.NewWriter(db)
-	defer writer.close()
-
-	var key [length.Hash]byte
-	for i := range 10_000 {
-		binary.BigEndian.PutUint64(key[:], uint64(i))
-		require.NoError(t, writer.Add(key[:], 5))
-	}
-	require.Len(t, writer.added, addedKeysMax)
-	full := writer.added
-	require.NoError(t, writer.Add(key[:], 6))
-	require.Len(t, writer.added, 1)
-	require.Len(t, full, addedKeysMax, "the full set of the earlier tx is dropped, not cleared for reuse")
-}
-
-func TestInvIndexWriterRetriesFailedAdd(t *testing.T) {
-	t.Parallel()
-	db, ii := testDbAndInvertedIndex(t, 16)
-	ic := ii.beginForTests()
-	defer ic.Close()
-	writer := ic.NewWriter(db)
-	defer writer.close()
-
-	key := bytes.Repeat([]byte{1}, etl.MaxKeyLen+1)
-	require.Error(t, writer.Add(key, 5))
-	require.Error(t, writer.Add(key, 5), "a failed add must not count as added")
-}
-
-func TestInvIndexWriterAddAfterDetachReachesDB(t *testing.T) {
-	t.Parallel()
-	db, ii := testDbAndInvertedIndex(t, 16)
-	ctx := t.Context()
-	tx, err := db.BeginRw(ctx)
-	require.NoError(t, err)
-	defer tx.Rollback()
-	ic := ii.beginForTests()
-	defer ic.Close()
-	writer := ic.NewWriter(db)
-	defer writer.close()
-
-	require.NoError(t, writer.Add([]byte("key1"), 5))
-	writer.detach().close()
-	require.NoError(t, writer.Add([]byte("key1"), 5))
-	require.NoError(t, writer.Flush(ctx, tx))
-
-	v, err := tx.GetOne(ii.ValuesTable, []byte("key1"))
-	require.NoError(t, err)
-	require.NotNil(t, v)
 }
 
 func TestInvIndexAfterPrune(t *testing.T) {

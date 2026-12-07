@@ -38,7 +38,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/dbg"
-	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/murmur3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -355,21 +354,6 @@ type InvertedIndexBufferedWriter struct {
 	stepSize   uint64
 	txNumBytes [8]byte
 	name       kv.InvertedIdx
-
-	// added holds the keys Add took at txNum addedTxNum: an index row is (key, txNum), so a repeat adds nothing.
-	added      map[addedKey]struct{}
-	addedTxNum uint64
-}
-
-// addedKeysMax bounds the set of a tx's keys; past it Add adds without the check, and the full set is not kept for
-// the next tx. The load collapses a repeated (key, txNum), so the check only saves work. 64 covers the p99 of
-// distinct log addresses and topics per mainnet tx.
-const addedKeysMax = 64
-
-// addedKey fits the keys of the indexes that repeat keys in one tx: addresses and log topics.
-type addedKey struct {
-	n   uint8
-	key [length.Hash]byte
 }
 
 // loadFunc - is analog of etl.Identity, but it signaling to etl - use .Put instead of .AppendDup - to allow duplicates
@@ -380,33 +364,13 @@ func loadFunc(k, v []byte, table etl.CurrentTableReader, next etl.LoadNextFunc) 
 
 // Add - !NotThreadSafe. Must use WalRLock/BatchHistoryWriteEnd
 func (w *InvertedIndexBufferedWriter) Add(key []byte, txNum uint64) error {
-	if w.discard {
-		return nil
-	}
-	if len(key) > length.Hash {
-		return w.add(key, key, txNum)
-	}
-	if w.added == nil || txNum != w.addedTxNum && len(w.added) == addedKeysMax {
-		w.added = make(map[addedKey]struct{})
-	} else if txNum != w.addedTxNum {
-		clear(w.added)
-	}
-	w.addedTxNum = txNum
-	k := addedKey{n: uint8(len(key))}
-	copy(k.key[:], key)
-	if _, ok := w.added[k]; ok {
-		return nil
-	}
-	if err := w.add(key, key, txNum); err != nil {
-		return err
-	}
-	if len(w.added) < addedKeysMax {
-		w.added[k] = struct{}{}
-	}
-	return nil
+	return w.add(key, key, txNum)
 }
 
 func (w *InvertedIndexBufferedWriter) add(key, indexKey []byte, txNum uint64) error {
+	if w.discard {
+		return nil
+	}
 	binary.BigEndian.PutUint64(w.txNumBytes[:], txNum)
 
 	if err := w.keysCollector().Collect(w.txNumBytes[:], key); err != nil {
@@ -511,12 +475,11 @@ func (w *InvertedIndexBufferedWriter) close() {
 	if w.indexKeys != nil {
 		w.indexKeys.Close()
 	}
-	w.added = nil
 }
 
 func (w *InvertedIndexBufferedWriter) detach() *InvertedIndexBufferedWriter {
 	detached := *w
-	w.index, w.indexKeys, w.added = nil, nil, nil
+	w.index, w.indexKeys = nil, nil
 	return &detached
 }
 

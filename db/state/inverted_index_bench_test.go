@@ -2,7 +2,6 @@ package state
 
 import (
 	"encoding/binary"
-	"fmt"
 	"testing"
 
 	"github.com/erigontech/erigon/common/background"
@@ -135,30 +134,5 @@ func BenchmarkInvertedIndexIntersectOnFiles(b *testing.B) {
 		if n != txs/sparseEvery {
 			b.Fatalf("got %d matches, want %d", n, txs/sparseEvery)
 		}
-	}
-}
-
-// BenchmarkInvIndexWriterAddTx adds the topics of one tx's logs: three in four repeat an earlier key of the tx.
-func BenchmarkInvIndexWriterAddTx(b *testing.B) {
-	for _, adds := range []int{8, 800} {
-		b.Run(fmt.Sprintf("adds=%d", adds), func(b *testing.B) {
-			db, ii := testDbAndInvertedIndex(b, 16)
-			ic := ii.beginForTests()
-			defer ic.Close()
-			writer := ic.NewWriter(db)
-			defer writer.close()
-			keys := make([][32]byte, adds)
-			for i := range keys {
-				binary.BigEndian.PutUint64(keys[i][:], uint64(i/4))
-			}
-			b.ReportAllocs()
-			for txNum := uint64(0); b.Loop(); txNum++ {
-				for i := range keys {
-					if err := writer.Add(keys[i][:], txNum); err != nil {
-						b.Fatal(err)
-					}
-				}
-			}
-		})
 	}
 }

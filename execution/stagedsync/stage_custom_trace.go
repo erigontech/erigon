@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
@@ -56,10 +57,7 @@ type CustomTraceCfg struct {
 type Produce struct {
 	ReceiptDomain bool
 	RCacheDomain  bool
-	LogAddr       bool
-	LogTopic      bool
-	TraceFrom     bool
-	TraceTo       bool
+	state.TxIndexTables
 }
 
 func NewProduce(produceList []string) Produce {
@@ -336,6 +334,7 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 	var cumulativeBlobGasUsedInBlock uint64
 	// The reduce side runs on a single goroutine, so one writer serves the whole batch.
 	var receipts rawtemporaldb.ReceiptWriter
+	var indexes state.TxIndexes
 
 	txNumsReader := cfg.BlockReader.TxnumReader()
 	fromTxNum, _ := txNumsReader.Min(ctx, tx, fromBlock)
@@ -387,37 +386,8 @@ func customTraceBatch(ctx context.Context, produce Produce, cfg *exec.ExecArgs, 
 				}
 			}
 
-			if produce.LogAddr {
-				for _, lg := range result.Logs {
-					if err := doms.IndexAdd(kv.LogAddrIdx, lg.Address[:], txTask.TxNum); err != nil {
-						return err
-					}
-				}
-			}
-			if produce.LogTopic {
-				for _, lg := range result.Logs {
-					for i := range lg.Topics {
-						if err := doms.IndexAdd(kv.LogTopicIdx, lg.Topics[i][:], txTask.TxNum); err != nil {
-							return err
-						}
-					}
-				}
-			}
-			if produce.TraceFrom {
-				for addr := range result.TraceFroms {
-					addrValue := addr.Value()
-					if err := doms.IndexAdd(kv.TracesFromIdx, addrValue[:], txTask.TxNum); err != nil {
-						return err
-					}
-				}
-			}
-			if produce.TraceTo {
-				for addr := range result.TraceTos {
-					addrValue := addr.Value()
-					if err := doms.IndexAdd(kv.TracesToIdx, addrValue[:], txTask.TxNum); err != nil {
-						return err
-					}
-				}
+			if err := indexes.Write(doms, txTask.TxNum, result.Logs, result.TraceFroms, result.TraceTos, produce.TxIndexTables); err != nil {
+				return err
 			}
 
 			select {
