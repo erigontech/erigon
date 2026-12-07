@@ -139,6 +139,8 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 	taskDone := func(i int) {
 		if nib := storage[i].addrHash[0] >> 4; storageLeft[nib].Add(-1) == 0 && hasAccounts[nib] {
 			ready <- int(nib)
+			// The send readies the account planner into this P's runnext slot, behind this worker's next storage task; yield so the planner runs now.
+			runtime.Gosched()
 		}
 	}
 	storageCtx, cancelStorage := context.WithCancel(ctx)
