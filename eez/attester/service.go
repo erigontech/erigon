@@ -318,8 +318,10 @@ func (ss *session) handle(ctx context.Context, f *provepb.ClientFrame) (*provepb
 		// Refused ahead of the session checks: an operation newer than this
 		// build decodes into unknown fields, and its session rules are unknown.
 		// Without unknown fields the frame carries no operation: malformed.
-		err := unsupported(notSupported)
-		if len(f.ProtoReflect().GetUnknown()) == 0 {
+		var err error
+		if len(f.ProtoReflect().GetUnknown()) > 0 {
+			err = unsupported(notSupported)
+		} else {
 			err = &refusal{code: codes.Unimplemented, err: errors.New("frame without an operation"), malformed: true}
 		}
 		return ss.reject(f, ss.owns(f), err), false
