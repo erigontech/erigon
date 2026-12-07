@@ -618,6 +618,23 @@ func TestHeadSelectedBeforeTheTickHandsOverItsSlotStartDropsThePreviousBoost(t *
 	require.Less(t, f.weights[boosted], boostedWeight)
 }
 
+// A tick can store the time of the next slot and defer its slot start after head selection has read the current
+// slot. Head selection runs that slot start too, so it must use that slot: the worker finds nothing left to run and
+// does not clear the head cached under the earlier slot's rules.
+func TestHeadSelectionUsesTheLatestSlotWhoseSlotStartItRan(t *testing.T) {
+	f, block := importParent(t, nil)
+	slot := block.Block.Slot + 1
+	startSlotBeforeItsWork(t, f, slot, false)
+	f.deferredSlotStarts.pending, f.deferredSlotStarts.through, f.deferredSlotStarts.running = true, slot+1, true
+
+	got, ok := f.lockStoreForHead(false)
+	defer f.mu.Unlock()
+
+	require.True(t, ok)
+	require.Equal(t, slot+1, f.slotStartsRunThrough)
+	require.Equal(t, f.slotStartsRunThrough, got)
+}
+
 // Ticks can hand over their slot starts in any order. A later slot start runs the earlier ones first, so an epoch-start
 // promotion is not lost, and the earlier slot start then runs nothing.
 func TestSlotStartRunsTheEarlierSlotStartsFirst(t *testing.T) {
