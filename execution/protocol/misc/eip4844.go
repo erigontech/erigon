@@ -176,6 +176,22 @@ func ValidateBlobs(blobGasUsed, maxBlobsGas, maxBlobsPerBlock uint64, expectedBl
 			actualBlobHashes = append(actualBlobHashes, h)
 		}
 	}
+	return validateBlobHashes(blobGasUsed, maxBlobsGas, maxBlobsPerBlock, expectedBlobHashes, actualBlobHashes)
+}
+
+func ValidateBlobHashes(blobGasUsed, maxBlobsGas, maxBlobsPerBlock uint64, expectedBlobHashes, actualBlobHashes []common.Hash) error {
+	if expectedBlobHashes == nil {
+		return ErrNilBlobHashes
+	}
+	for _, h := range actualBlobHashes {
+		if h[0] != kzg.BlobCommitmentVersionKZG {
+			return ErrInvalidVersionedHash
+		}
+	}
+	return validateBlobHashes(blobGasUsed, maxBlobsGas, maxBlobsPerBlock, expectedBlobHashes, actualBlobHashes)
+}
+
+func validateBlobHashes(blobGasUsed, maxBlobsGas, maxBlobsPerBlock uint64, expectedBlobHashes, actualBlobHashes []common.Hash) error {
 	if len(actualBlobHashes) > int(maxBlobsPerBlock) {
 		log.Debug("error max blob gas used", "blobGasUsed", blobGasUsed, "maxBlobsGas", maxBlobsGas, "actualBlobHashes", len(actualBlobHashes), "maxBlobsPerBlock", maxBlobsPerBlock)
 		return ErrMaxBlobGasUsed

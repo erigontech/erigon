@@ -1,0 +1,117 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package types
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common"
+)
+
+func referenceBlobHashes(txs [][]byte) ([]common.Hash, error) {
+	decoded, err := DecodeTransactions(txs)
+	if err != nil {
+		return nil, err
+	}
+	hashes := []common.Hash{}
+	for _, txn := range decoded {
+		hashes = append(hashes, txn.GetBlobHashes()...)
+	}
+	return hashes, nil
+}
+
+func requireTo(tx Transaction) Transaction {
+	to := common.Address{0x01, 0x02}
+	switch v := tx.(type) {
+	case *LegacyTx:
+		if v.To == nil {
+			v.To = &to
+		}
+	case *AccessListTx:
+		if v.To == nil {
+			v.To = &to
+		}
+	case *DynamicFeeTransaction:
+		if v.To == nil {
+			v.To = &to
+		}
+	case *BlobTx:
+		if v.To == nil {
+			v.To = &to
+		}
+	case *SetCodeTransaction:
+		if v.To == nil {
+			v.To = &to
+		}
+	}
+	return tx
+}
+
+func TestBlobHashesFromTransactionsBinaryEqualsReference(t *testing.T) {
+	tr := NewTRand()
+	blobHashes := []common.Hash{{0x01, 2, 3}, {0x01, 4, 5}}
+	frameHashes := []common.Hash{{0x01, 6, 7}}
+
+	txns := Transactions{
+		requireTo(tr.RandTransaction(LegacyTxType)),
+		requireTo(tr.RandTransaction(AccessListTxType)),
+		requireTo(tr.RandTransaction(DynamicFeeTxType)),
+		requireTo(tr.RandTransaction(BlobTxType)),
+		requireTo(tr.RandTransaction(SetCodeTxType)),
+	}
+	blob := tr.RandTransaction(BlobTxType).(*BlobTx)
+	blob.BlobVersionedHashes = blobHashes
+	to := common.Address{0x01, 0x02}
+	blob.To = &to
+	txns = append(txns, blob)
+
+	frame := tr.RandTransaction(FrameTxType).(*FrameTransaction)
+	frame.BlobVersionedHashes = frameHashes
+	txns = append(txns, frame)
+
+	raw, err := MarshalTransactionsBinary(txns)
+	require.NoError(t, err)
+
+	got, err := BlobHashesFromTransactionsBinary(raw)
+	require.NoError(t, err)
+	want, err := referenceBlobHashes(raw)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+func TestBlobHashesFromTransactionsBinaryMalformed(t *testing.T) {
+	tr := NewTRand()
+	for _, ty := range []int{BlobTxType, FrameTxType} {
+		var raw [][]byte
+		var err error
+		if ty == BlobTxType {
+			raw, err = MarshalTransactionsBinary(Transactions{requireTo(tr.RandTransaction(BlobTxType))})
+		} else {
+			raw, err = MarshalTransactionsBinary(Transactions{tr.RandTransaction(FrameTxType)})
+		}
+		require.NoError(t, err)
+		require.NotEmpty(t, raw[0])
+
+		truncated := raw[0][:len(raw[0])/2]
+		_, wantErr := referenceBlobHashes([][]byte{truncated})
+		_, gotErr := BlobHashesFromTransactionsBinary([][]byte{truncated})
+		require.Error(t, wantErr)
+		require.Error(t, gotErr)
+	}
+}
