@@ -2908,19 +2908,18 @@ func (be *blockExecutor) signalCommitted(tx int) {
 	delete(be.wakeAt, tx)
 	delete(be.wakeValidated, tx)
 	be.wakeMu.Unlock()
-	crit := false
-	for _, pt := range waiters {
-		be.pool.push(pt)
-		crit = crit || pt.tv.Index == tx+1
-	}
-	if len(waiters) > 0 {
-		loopYield(crit)
-	}
+	be.pushWoken(waiters...)
 }
 
-// loopYield gives the exec loop's P to the worker it just woke when that worker runs the lowest uncommitted tx:
-// the wake puts the worker into this P's runnext slot, where it would wait until the loop blocks.
-func loopYield(crit bool) {
+// pushWoken queues the woken tasks. When one of them runs the lowest uncommitted tx, the exec loop yields:
+// the wake put that worker into this P's runnext slot, where it would wait until the loop blocks.
+func (be *blockExecutor) pushWoken(pts ...*poolTask) {
+	next := be.frontier() + 1
+	crit := false
+	for _, pt := range pts {
+		be.pool.push(pt)
+		crit = crit || pt.tv.Index == next
+	}
 	if crit {
 		runtime.Gosched()
 	}
@@ -2944,8 +2943,7 @@ func (be *blockExecutor) signalSelfLoopReexec(tx, target int) {
 		pt.mu.Unlock()
 		be.pool.pe.reruns[rerunInvalid].Add(1)
 		if !be.requeueAt(tx, target, pt, be.wakeAt) {
-			be.pool.push(pt)
-			loopYield(tx == be.frontier()+1)
+			be.pushWoken(pt)
 		}
 		return
 	}
@@ -2972,14 +2970,7 @@ func (be *blockExecutor) signalValidated(tx int) {
 	waiters := be.wakeValidated[tx]
 	delete(be.wakeValidated, tx)
 	be.wakeMu.Unlock()
-	crit := false
-	for _, pt := range waiters {
-		be.pool.push(pt)
-		crit = crit || pt.tv.Index == be.frontier()+1
-	}
-	if len(waiters) > 0 {
-		loopYield(crit)
-	}
+	be.pushWoken(waiters...)
 }
 
 func (be *blockExecutor) frontier() int {
