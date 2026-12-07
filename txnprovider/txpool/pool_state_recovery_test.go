@@ -401,9 +401,8 @@ func TestFramePoolParksAroundFailedStateRead(t *testing.T) {
 		t.Run(fmt.Sprintf("incomplete=%t", incomplete), func(t *testing.T) {
 			ctx, pool, sender := keyedFramePoolEnv(t)
 			initial := newBlockChangeForAccounts(common.Hash{1}, 0)
-			initial.ChangeBatch[0].SlotNumber = common.NewUint64(10)
 			require.NoError(t, pool.OnNewBlock(ctx, initial, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-			frame := recentRootPoolSlot(t, sender, 10, 1)
+			frame := framePoolSlot(t, sender, 1, 1)
 			var txns TxnSlots
 			txns.Append(frame, sender[:], true)
 			successor := newTestTxnSlot(1, 0, 1, 1, 21_000)
@@ -433,7 +432,6 @@ func TestFramePoolParksAroundFailedStateRead(t *testing.T) {
 				return readErr
 			}}
 			change := newBlockChangeForAccounts(common.Hash{2}, 0)
-			change.ChangeBatch[0].SlotNumber = common.NewUint64(10)
 			change.StateChangesIncomplete = incomplete
 			require.Equal(t, initial.ChangeBatch[0].BlockHeight, change.ChangeBatch[0].BlockHeight)
 			require.ErrorIs(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}), readErr)
@@ -460,9 +458,8 @@ func TestFramePoolParksAroundFailedStateRead(t *testing.T) {
 func TestFramePoolFailedBlockUpdateBlocksSelection(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	initial := newBlockChangeForAccounts(common.Hash{1}, 0)
-	initial.ChangeBatch[0].SlotNumber = common.NewUint64(10)
 	require.NoError(t, pool.OnNewBlock(ctx, initial, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	frame := recentRootPoolSlot(t, sender, 10, 1)
+	frame := framePoolSlot(t, sender, 1, 1)
 	var txns TxnSlots
 	txns.Append(frame, sender[:], true)
 	reasons, err := pool.AddLocalTxns(ctx, txns)
@@ -473,7 +470,6 @@ func TestFramePoolFailedBlockUpdateBlocksSelection(t *testing.T) {
 	reservation := pool.frameReservations[sender]
 
 	change := newBlockChangeForAccounts(common.Hash{2}, 0, sender)
-	change.ChangeBatch[0].SlotNumber = common.NewUint64(10)
 	require.Equal(t, initial.ChangeBatch[0].BlockHeight, change.ChangeBatch[0].BlockHeight)
 	readErr := errors.New("account read failed")
 	// Observe the state at lock release, before OnNewBlock's outer error handler runs.

@@ -1416,10 +1416,9 @@ func (f *Fetch) handleStateChanges(ctx context.Context, client StateChangesClien
 		if refreshTimer != nil {
 			if !refreshTimer.Stop() {
 				// The callback may still cancel the stream after Recv returns.
-				// Keep transaction and activation observations, but recover state through a fresh subscription.
+				// Retain its transactions for reconciliation when the new subscription starts.
 				if batch != nil {
 					f.collectStateChangeTxns(batch)
-					f.pool.RetainBogotaActivation(batch)
 				}
 				return errRefreshStateSnapshot
 			}

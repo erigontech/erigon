@@ -47,7 +47,6 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
-	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -100,9 +99,6 @@ func (b *frameValidationBackend) FrameValidation(ctx context.Context, req *remot
 		if first := &frame.Frames[0]; first.IsExpiryVerifier() {
 			expiry = binary.BigEndian.Uint64(first.Data)
 			dependencies = append(dependencies, gointerfaces.ConvertAddressToH160(types.FrameExpiryVerifier))
-		}
-		if len(protocol.FrameTransactionRecentRoots(frame)) > 0 {
-			dependencies = append(dependencies, gointerfaces.ConvertAddressToH160(types.FrameRecentRootVerifier))
 		}
 	}
 	return &remoteproto.FrameValidationReply{
@@ -1414,7 +1410,7 @@ func TestFrameSidecarVerificationAcrossPreparationRetry(t *testing.T) {
 			pool.blockGasLimit.Store(setCode.GetGas())
 			generation := pool.prepareFrames(ctx, batch.txns)
 			validate := func() error {
-				return pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
+				return pool.withLockedState(ctx, &slots, func(view kvcache.CacheView) error {
 					if err := pool.applyFrameValidation(ctx, batch.txns, generation, view); err != nil {
 						return err
 					}
@@ -2821,7 +2817,6 @@ func TestFramePoolIncompleteNotifications(t *testing.T) {
 	reasons, err := pool.AddLocalTxns(ctx, txns)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
-	require.Empty(t, frame.frameValidation.RecentRoots)
 
 	backend.valid, backend.calls = false, nil
 	backend.onValidate = func() {
