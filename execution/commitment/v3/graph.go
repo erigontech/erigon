@@ -72,7 +72,7 @@ func (g graph) unfoldChild(ctx commitment.PatriciaContext, path []byte) (*node, 
 		return nil, fmt.Errorf("%w: missing child at depth %d", errNodeRecord, len(path))
 	}
 	if len(child.raw) == 0 {
-		return nil, errNodeRecord
+		return nil, fmt.Errorf("%w: empty child record at depth %d", errNodeRecord, len(path))
 	}
 	return child, nil
 }
@@ -103,7 +103,7 @@ func (g graph) ensurePath(ctx commitment.PatriciaContext, n *node, path []byte) 
 			return g.ensurePath(ctx, child, path)
 		}
 		if !n.hasChildHash(nib) {
-			return errNodeRecord
+			return fmt.Errorf("%w: extension child hash missing at depth %d", errNodeRecord, len(n.path))
 		}
 		child, err := g.unfoldChild(ctx, n.path)
 		if err != nil {
@@ -122,7 +122,7 @@ func (g graph) ensurePath(ctx commitment.PatriciaContext, n *node, path []byte) 
 		return g.ensurePath(ctx, child, path)
 	}
 	if !n.hasChildHash(nib) {
-		return errNodeRecord
+		return fmt.Errorf("%w: branch child hash missing for nibble %d at depth %d", errNodeRecord, nib, len(n.path))
 	}
 	childPath := n.childPath(nib, nil)
 	if !bytes.HasPrefix(path, childPath) {
@@ -188,7 +188,7 @@ func (g graph) materialize(runCtx context.Context, ctx commitment.PatriciaContex
 		child := n.child(nib)
 		if child == nil {
 			if !n.hasChildHash(nib) {
-				return [32]byte{}, errNodeRecord
+				return [32]byte{}, fmt.Errorf("%w: unfolded child hash missing for nibble %d at depth %d", errNodeRecord, nib, len(n.path))
 			}
 			continue
 		}

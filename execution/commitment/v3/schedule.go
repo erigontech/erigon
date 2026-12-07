@@ -182,7 +182,7 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 		if plan.entry.storageDirty {
 			task, ok := taskOf[hashAddressPath(plan.entry.hashedKey)]
 			if !ok {
-				plans[i].err = errNodeRecord
+				plans[i].err = fmt.Errorf("%w: no storage task for dirty account %x", errNodeRecord, plan.entry.hashedKey)
 				return
 			}
 			storageRoot = storageRoots[task]
@@ -394,7 +394,7 @@ func (g graph) ensureRootChildren(ctx commitment.PatriciaContext, root *node, ni
 			continue
 		}
 		if !root.hasChildHash(nib) {
-			return errNodeRecord
+			return fmt.Errorf("%w: root child hash missing for nibble %d", errNodeRecord, nib)
 		}
 		child, err := g.unfoldChild(ctx, root.childPath(nib, nil))
 		if err != nil {

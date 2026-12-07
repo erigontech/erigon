@@ -51,7 +51,14 @@ SETHEAD_CALL_TIMEOUT_SEC="${SETHEAD_CALL_TIMEOUT_SEC:-1800}" # 30 min per curl c
 # a recovery stuck on a block it cannot fetch, and the txNums append
 # refusing to pretend it made progress — either one freezes the head for
 # good, so fail the cycle at once instead of burning the whole timeout.
-FORBIDDEN_PATTERNS="parent's total difficulty not found|Could not start execution service|invalid block|halting process|snapshot step misalignment|append with gap|negative txs count|sparse in requested range|unexpected amount after segments merge|exec blocks error: nil block|txNums stuck at"
+#
+# "Execution failed" is the stage giving up on a block for any reason. It
+# retries from the same place and fails the same way, so the committed head
+# never moves while the log keeps growing with unrelated stats — which is
+# invisible to both the liveness and soft-wedge gates. A deep mode_d spent
+# 31 minutes in that loop on 2026-12-07 and would have reached the hard
+# ceiling, hours later, as its first report.
+FORBIDDEN_PATTERNS="parent's total difficulty not found|Could not start execution service|invalid block|halting process|snapshot step misalignment|append with gap|negative txs count|sparse in requested range|unexpected amount after segments merge|exec blocks error: nil block|txNums stuck at|Execution failed"
 
 # recovery_timeout_for_depth scales the scenario-3 recovery window with
 # unwind depth. Empirically (2026-06-28 hoodi soaks) the post-setHead
