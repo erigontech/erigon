@@ -45,9 +45,32 @@ import (
 	"github.com/erigontech/erigon/db/snapcfg"
 )
 
-// DefaultPieceSize is the piece length of metainfo that Erigon creates. Torrent client memory grows
+// DefaultPieceSize is the default piece length of metainfo that Erigon creates. Torrent client memory grows
 // with the number of pieces, and snapshot files reach hundreds of GiB.
 const DefaultPieceSize = 16 << 20
+
+// PieceSize is the piece length used for new metainfo. Override it with DOWNLOADER_PIECE_SIZE. A
+// different piece length gives a different infohash for the same file.
+var PieceSize = func() int64 {
+	size, err := parsePieceSize(os.Getenv("DOWNLOADER_PIECE_SIZE"))
+	panicif.Err(err)
+	return size
+}()
+
+// BEP 52 requires a power of two of at least 16 KiB.
+func parsePieceSize(s string) (int64, error) {
+	if s == "" {
+		return DefaultPieceSize, nil
+	}
+	size, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parsing DOWNLOADER_PIECE_SIZE: %w", err)
+	}
+	if size < 16<<10 || size&(size-1) != 0 {
+		return 0, fmt.Errorf("DOWNLOADER_PIECE_SIZE must be a power of two of at least 16384, got %d", size)
+	}
+	return size, nil
+}
 
 // DefaultNetworkChunkSize - how much data request per 1 network call to peer.
 // BitTorrent client default: 16Kb

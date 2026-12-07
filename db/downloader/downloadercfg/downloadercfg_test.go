@@ -64,3 +64,22 @@ func TestDisableTCPOpt(t *testing.T) {
 		require.False(t, cfg.ClientConfig.DisableUTP)
 	})
 }
+
+func TestParsePieceSize(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want int64
+	}{
+		{"", 16 << 20},
+		{"16384", 16 << 10},
+		{"33554432", 32 << 20},
+	} {
+		got, err := parsePieceSize(tc.in)
+		require.NoError(t, err, tc.in)
+		require.Equal(t, tc.want, got, tc.in)
+	}
+	for _, in := range []string{"abc", "0", "-16384", "8192", "3000000"} {
+		_, err := parsePieceSize(in)
+		require.Error(t, err, in)
+	}
+}

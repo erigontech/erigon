@@ -183,7 +183,7 @@ func BuildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *A
 // newMetaInfoFromFile is the only place that creates new metainfo, so that every torrent Erigon
 // publishes uses the same piece length and fields.
 func newMetaInfoFromFile(fPath, name string) (*metainfo.MetaInfo, error) {
-	info := metainfo.Info{PieceLength: downloadercfg.DefaultPieceSize}
+	info := metainfo.Info{PieceLength: downloadercfg.PieceSize}
 	if err := info.BuildFromFilePath(fPath); err != nil {
 		return nil, err
 	}
