@@ -179,8 +179,7 @@ func MakeReceipt(
 	}
 	// Set the receipt logs and create a bloom for filtering
 	receipt.SetLogs(ts.GetLogs(ts.TxnIndex(), txn.Hash(), blockNumber.Uint64(), blockHash))
-	// Number the logs with their block-wide indices; EndTransaction then folds them into
-	// the block aggregate, advancing the count this stamp reads.
+	// Number the logs with their block-wide indices and add them to the block's logs.
 	ts.StampReceipt(receipt)
 	receipt.Bloom = types.CreateBloom(types.Receipts{receipt})
 	receipt.BlockNumber = blockNumber

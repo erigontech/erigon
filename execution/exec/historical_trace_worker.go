@@ -227,9 +227,10 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 				return err
 			} else {
 				result.ExecutionResult = *applyRes
-				result.Logs = ts.GetRawLogs(txTask.TxIndex)
 				// End the tx, clearing the journal for the next one.
 				ts.EndTransaction()
+
+				result.Logs = ts.GetRawLogs(txTask.TxIndex)
 				result.TraceFroms = tracer.Froms()
 				result.TraceTos = tracer.Tos()
 			}

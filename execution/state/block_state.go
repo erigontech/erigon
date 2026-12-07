@@ -18,7 +18,6 @@ package state
 
 import (
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -61,17 +60,14 @@ type ReceiptState struct {
 	cumulativeBlobGasUsed uint64
 }
 
-// CommitLogs takes a transaction's receipt logs into the block aggregate in commit order,
-// without copying them, and returns the index the first log takes (the receipt's
-// FirstLogIndexWithinBlock). A log not stamped yet gets its block-wide index here.
+// CommitLogs numbers a transaction's logs with their block-wide indices and adds them to
+// the block aggregate in commit order, without copying them. It returns the index the first
+// log takes (the receipt's FirstLogIndexWithinBlock). The caller hands the logs over here:
+// nobody writes them after.
 func (r *ReceiptState) CommitLogs(txLogs types.Logs) uint32 {
 	first := r.logIndex
-	for _, l := range txLogs {
-		if l.Index != hexutil.Uint(r.logIndex) {
-			l.Index = hexutil.Uint(r.logIndex)
-		}
-		r.logIndex++
-	}
+	txLogs.Reindex(first)
+	r.logIndex += uint32(len(txLogs))
 	r.logs = append(r.logs, txLogs...)
 	return first
 }
@@ -79,16 +75,6 @@ func (r *ReceiptState) CommitLogs(txLogs types.Logs) uint32 {
 // LogIndex is the block-wide count of logs committed so far — the index the next
 // transaction's first log will take.
 func (r *ReceiptState) LogIndex() uint32 { return r.logIndex }
-
-// StampReceipt gives a per-transaction receipt its place in the block: it numbers the
-// receipt's logs from the block-wide index reached so far and records that as the
-// receipt's FirstLogIndexWithinBlock. Call before the transaction's logs are folded in
-// (via CommitLogs), so the index is the count of logs earlier transactions committed.
-func (r *ReceiptState) StampReceipt(receipt *types.Receipt) {
-	first := r.LogIndex()
-	types.Logs(receipt.Logs).Reindex(first)
-	receipt.FirstLogIndexWithinBlock = first
-}
 
 // Logs returns the block's aggregated logs in order: the receipts' own logs, read-only.
 // The slice is reused after the next reset.

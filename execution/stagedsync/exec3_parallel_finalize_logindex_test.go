@@ -380,8 +380,7 @@ func TestPublishedReceiptIsNotWritten(t *testing.T) {
 			ReceiptGasUsed: 21_000,
 			TxnGasUsage:    mdgas.TxnGasUsage{BlockExecutionGasUsed: 21_000},
 		},
-		Logs:  logs,
-		Bloom: logs.Bloom(),
+		Logs: logs,
 	}, rwTx)
 	require.NoError(t, err)
 	published := (<-applyResults).(*txResult)

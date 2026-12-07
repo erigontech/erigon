@@ -624,3 +624,17 @@ func TestCommittedReceiptLogsAreTheTxLogs(t *testing.T) {
 		BlockNumber: 1, TxHash: common.Hash{0x0b}, BlockHash: common.Hash{0x0c},
 	}, committed, "later transactions do not touch a committed log")
 }
+
+// Logs a caller took with GetRawLogs are its own: ending the transaction leaves their index as it is.
+func TestEndTransactionLeavesRawLogsAlone(t *testing.T) {
+	t.Parallel()
+
+	ts := New(nil)
+	ts.blockState.Receipts().ResumeLogIndexAt(5)
+	ts.WithTxContext(1, 3)
+	ts.AllocLog(common.Address{0x01}, 0, 0)
+	raw := ts.GetRawLogs(3)
+	ts.EndTransaction()
+	require.Equal(t, hexutil.Uint(0), raw[0].Index)
+	require.Equal(t, hexutil.Uint(5), ts.Logs()[0].Index, "the block's logs take the block-wide index")
+}

@@ -598,7 +598,6 @@ func (ts *TransactionState) AddLog(log *types.Log) {
 }
 
 // GetLogs copies the tx's logs out of the arena: the receipt's logs, owned by the caller.
-// EndTransaction hands the same objects to the block's logs.
 func (ts *TransactionState) GetLogs(txIndex int, txnHash common.Hash, blockNumber uint64, blockHash common.Hash) types.Logs {
 	logs := ts.GetRawLogs(txIndex)
 	for _, l := range logs {
@@ -612,12 +611,7 @@ func (ts *TransactionState) GetLogs(txIndex int, txnHash common.Hash, blockNumbe
 // GetRawLogs - is like GetLogs, but allow postpone calculation of `txn.Hash()`.
 // Example: if you need filter logs and only then set `txn.Hash()` for filtered logs - then no reason to calc for all transactions.
 func (ts *TransactionState) GetRawLogs(txIndex int) types.Logs {
-	tail := ts.logs.forTx(txIndex)
-	logs := tail.Copy()
-	if len(tail) == len(ts.logs.entries)-ts.logs.folded {
-		ts.logs.handed = logs
-	}
-	return logs
+	return ts.logs.forTx(txIndex).Copy()
 }
 
 func (ts *TransactionState) LogCount() int { return len(ts.logs.entries) }
@@ -2437,20 +2431,20 @@ func (ts *TransactionState) ResetLogs() {
 // journal and refund so a later transaction cannot revert this one's changes.
 // The writes stay in the tx write-set; the caller takes them with FinalizedWrites.
 func (ts *TransactionState) EndTransaction() {
-	logs := ts.logs.handed
-	if len(logs) != len(ts.logs.entries)-ts.logs.folded {
-		logs = ts.logs.entries[ts.logs.folded:].Copy()
+	if logs := ts.logs.entries[ts.logs.folded:]; len(logs) > 0 {
+		ts.blockState.receipts.CommitLogs(logs.Copy())
 	}
-	ts.blockState.receipts.CommitLogs(logs)
-	ts.logs.folded, ts.logs.handed = len(ts.logs.entries), nil
+	ts.logs.folded = len(ts.logs.entries)
 	ts.clearJournalAndRefund()
 }
 
-// StampReceipt numbers a per-transaction receipt's logs with their block-wide indices
-// and records its FirstLogIndexWithinBlock, from the block's log count so far. Call
-// after building the receipt and before EndTransaction folds the transaction's logs.
+// StampReceipt gives a receipt its place in the block: the receipt's logs take their
+// block-wide indices and join the block's logs, and FirstLogIndexWithinBlock records where
+// they start. Call once the receipt holds its logs; EndTransaction then adds only logs
+// emitted after this call.
 func (ts *TransactionState) StampReceipt(receipt *types.Receipt) {
-	ts.blockState.receipts.StampReceipt(receipt)
+	receipt.FirstLogIndexWithinBlock = ts.blockState.receipts.CommitLogs(receipt.Logs)
+	ts.logs.folded = len(ts.logs.entries)
 }
 
 func (ts *TransactionState) clearJournalAndRefund() {

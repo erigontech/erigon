@@ -25,7 +25,7 @@ import (
 )
 
 // One transaction's logs from emission to the block aggregate, as the serial path runs it.
-func BenchmarkTxLogsHandover(b *testing.B) {
+func BenchmarkTxLogsCommit(b *testing.B) {
 	for _, n := range []int{1, 4, 64} {
 		b.Run(fmt.Sprintf("logs=%d", n), func(b *testing.B) {
 			ts := New(nil)
