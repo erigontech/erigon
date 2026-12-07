@@ -656,6 +656,73 @@ theorem rel_perm_keeps_dep (r r' : RelRead)
   unfold RelRead.dep
   rw [hbase, relSum_perm hperm]
 
+/-
+  BASELINE TRANSITION (option 2) — the piece the fold-over-a-fixed-baseline model left implicit.
+
+  In the store the baseline is not fixed: it MOVES. The committed pre-block base is one
+  `accountValues` record; resolving a read at tx `t` turns the resolved value into a NEW record —
+  the tx origin — which is the baseline for every later tx. "The committed can be read from the same
+  record" and "previous balance + delta, for every tx" are this transition: the record's balance
+  steps committed → tx-origin → tx-origin, and a relative delta is always `previous resolved + delta`.
+  The two theorems below are the correctness of that transition.
+-/
+
+/-- The transitioned baseline after folding a prefix IS the tx origin, and later cells fold over it
+    to the same balance as folding the whole list over the committed baseline. The baseline moving
+    to `foldl step b below` loses nothing — this is the semantic licence to carry a resolved record
+    instead of the committed base + the raw prefix. -/
+theorem baseline_transition (b : Bal) (below above : List Cell) :
+    List.foldl step b (below ++ above) = List.foldl step (List.foldl step b below) above := by
+  rw [List.foldl_append]
+
+/-- **Flip-on-read correctness.** The read materialises the transitioned baseline as one ABSOLUTE
+    record holding the resolved prefix `foldl step b below` (the tx origin). Because an absolute cell
+    is a barrier, every later read folds `above` over that record and gets exactly the balance it
+    would from the raw relative prefix. So writing the resolved tx-origin record (option 2) is sound:
+    it is the same balance as keeping the committed base and the deltas below it. -/
+theorem flip_preserves_fold (b : Bal) (below above : List Cell) (t : Nat) (src : Source) :
+    List.foldl step b
+        (({ txi := t, amt := List.foldl step b below, kind := .absolute, src := src } : Cell) :: above)
+      = List.foldl step b (below ++ above) := by
+  rw [List.foldl_cons, baseline_transition]
+  congr 1
+
+/-
+  OUTPUT-FEEDS-INPUT (the assumption made explicit) — the chain is only sound because tx_k's OUTPUT
+  is tx_{k+1}'s INPUT, and only when tx_k changes the account values. In serial order that is
+  automatic; in the parallel executor it is NOT — it is what the dependency mechanism enforces
+  (resolution ordered as soon as a read is required). A block is the per-tx cell groups; an empty
+  group is a tx that does not touch the account, and the baseline passes through it unchanged.
+-/
+
+/-- A block as per-tx cell groups: entry `k` is tx `k`'s writes to this account; `[]` means tx `k`
+    does not change the account values. -/
+abbrev Block := List (List Cell)
+
+/-- Thread the committed baseline through the block tx by tx: each tx's OUTPUT (the fold of its own
+    cells over its input) is the INPUT of the next tx. This is the baseline transition as a chain. -/
+def chainFinal (baseline : Bal) (blk : Block) : Bal :=
+  blk.foldl (fun acc g => List.foldl step acc g) baseline
+
+/-- A tx that does not change the account (empty group) passes the baseline through unchanged: the
+    baseline transitions only at a tx that writes the account values — "if tx1 changes the account". -/
+theorem unchanged_tx_passes_baseline (baseline : Bal) (gs : Block) :
+    chainFinal baseline ([] :: gs) = chainFinal baseline gs := by
+  simp [chainFinal]
+
+/-- **Output-feeds-input is sound.** Threading output→input down the block equals folding the
+    flattened cells over the committed baseline. So the baseline-transition model (option 2 — the
+    record carries each tx's resolved output as the next tx's input) computes exactly the flat
+    resolve, PROVIDED the groups are in tx order — the ordering the dependency mechanism guarantees,
+    and the assumption the varied block tests must exercise. -/
+theorem chain_eq_flat (baseline : Bal) (blk : Block) :
+    chainFinal baseline blk = List.foldl step baseline blk.flatten := by
+  induction blk generalizing baseline with
+  | nil => rfl
+  | cons g gs ih =>
+    simp only [chainFinal, List.foldl_cons] at *
+    rw [ih, List.flatten_cons, List.foldl_append]
+
 end Relative
 
 /-

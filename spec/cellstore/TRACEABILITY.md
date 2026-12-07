@@ -94,3 +94,22 @@ in (D)/(E) is in scope. Every settled-floor balance resolve in (A) now routes th
 |---|---|
 | `RelativeMode` (the flip) | `AddBalance`/`SubBalance` record a signed delta in relative mode (no base read); `GetBalance` folds `base + Σ deltas` → absolute and flips the account to absolute in `readBalanceCore` (one site). |
 | `relative_read_sound` + `Disciplined` | Balance read dependency becomes `(baseline, Σ deltas)`; B/C completeness tiebreakers become structural facts (EIP-8246 preserve = a mode marker; zero-ness = origin absence). |
+
+## Baseline transition (option 2 — the tx-origin chain, Mark 2026-12-07)
+
+The record carries each tx's **resolved tx-origin** (`previous resolved balance + delta`), not a raw
+delta over the block base — mapping to the old stateObject origin. The committed base is read from the
+same `accountValues` record type (origin layer, `originIndex`); each resolved record becomes the next
+tx's baseline. Resolution is ordered only when a read requires it; the rollup is implicit; validation
+is a normal balance dependency (delta/abs irrelevant).
+
+| Spec element (CellStore.lean, `Relative`) | Asserts |
+|---|---|
+| `baseline_transition` | Folding a prefix then the suffix = folding the whole: the baseline moving to the resolved prefix (the tx origin) loses nothing. |
+| `flip_preserves_fold` | Flip-on-read: materialising the resolved prefix as one **absolute** record (the tx-origin the read writes) preserves every later read — option 2 is the same balance as the raw relative prefix. |
+| `chainFinal` / `chain_eq_flat` | **Output-feeds-input made explicit**: threading tx_k's output into tx_{k+1}'s input = the flat resolve, *provided tx order*. The assumption the dependency mechanism enforces and the varied block tests must exercise. |
+| `unchanged_tx_passes_baseline` | The "if tx1 changes the account" condition: a tx that does not write the account passes the baseline through; the baseline transitions only at a writing tx. |
+
+Load-bearing assumption (not enforced by types): tx_k's output is tx_{k+1}'s input only under ordered
+resolution. In serial order automatic; in the parallel executor it is the dependency mechanism
+(resolution ordered as soon as a read is required). Checked empirically by varied-block invariant tests.
