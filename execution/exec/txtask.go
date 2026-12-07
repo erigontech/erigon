@@ -551,7 +551,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 				return evmtypes.ExecutionResult{}, err
 			}
 			if !rules.IsAmsterdam && t.Hooks == nil && !t.NoDeferredCredits {
-				ts.EnableDeferredCredits(message.From(), result.Coinbase)
+				ts.EnableRelativeCredits(message.From(), result.Coinbase)
 			}
 
 			// Apply the transaction to the current state (included in the env).
@@ -606,7 +606,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			result.TxOut = nil
 		} else {
 			result.TxIn = ts.Reads()
-			result.DeferredCredits = ts.DeferredCredits()
+			result.DeferredCredits = result.TxOut.RelativeBalanceCredits()
 		}
 	}
 

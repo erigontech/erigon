@@ -1691,6 +1691,27 @@ func (ws *WriteSet) AccountValues() iter.Seq2[accounts.Address, *VersionedWrite[
 	return maps.All(ws.accountValues)
 }
 
+// RelativeBalanceCredits returns the net credit each address accumulated as an unresolved relative
+// balance record (a blind credit never observed in this tx), for the in-order apply to resolve at
+// the settled floor. A record collapsed to absolute (the tx read or wrote the balance) is excluded:
+// its value already rode the normal balance write. Returns nil when there are none.
+func (ws *WriteSet) RelativeBalanceCredits() map[accounts.Address]uint256.Int {
+	if ws == nil {
+		return nil
+	}
+	var out map[accounts.Address]uint256.Int
+	for addr, vw := range ws.accountValues {
+		if vw.Val.account == nil || vw.Val.balanceType != BalanceCredit {
+			continue
+		}
+		if out == nil {
+			out = make(map[accounts.Address]uint256.Int)
+		}
+		out[addr] = vw.Val.account.Balance
+	}
+	return out
+}
+
 func (ws *WriteSet) SelfDestructs() iter.Seq2[accounts.Address, *VersionedWrite[bool]] {
 	return func(yield func(accounts.Address, *VersionedWrite[bool]) bool) {
 		if ws == nil {
@@ -1895,6 +1916,21 @@ func (ws *WriteSet) DelNonce(addr accounts.Address) {
 func (ws *WriteSet) DelSelfDestruct(addr accounts.Address) {
 	if vw, ok := ws.accountValues[addr]; ok {
 		vw.Val.selfDestruct = false
+	}
+}
+
+// DelAccountValues drops addr's ValuesPath write. Used to revert a relative balance delta that
+// created the write (no record existed before it).
+func (ws *WriteSet) DelAccountValues(addr accounts.Address) {
+	delCell(ws, ws.accountValues, addr, releaseVWAccountValues)
+}
+
+// restoreBalanceDelta restores the balance and kind a relative delta overwrote on an existing
+// ValuesPath write.
+func (ws *WriteSet) restoreBalanceDelta(addr accounts.Address, prevBalance uint256.Int, prevType BalanceType) {
+	if vw, ok := ws.accountValues[addr]; ok && vw.Val.account != nil {
+		vw.Val.account.Balance = prevBalance
+		vw.Val.balanceType = prevType
 	}
 }
 

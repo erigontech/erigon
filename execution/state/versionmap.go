@@ -1488,8 +1488,56 @@ func readFloorRecord(vm *VersionMap, addr accounts.Address, txIdx int) (val acco
 }
 
 func (vm *VersionMap) ReadSelfDestruct(addr accounts.Address, txIdx int) (bool, ReadResult, bool) {
-	val, res, ok := readFloor(vm, addr, txIdx, func(e *AccountEntry) *cellStore[accountValues] { return &e.AccountValues })
+	val, res, ok := readFloorLifecycle(vm, addr, txIdx)
 	return val.selfDestruct, res, ok
+}
+
+// readFloorLifecycle descends the account-values cells like readFloor but skips a relative balance
+// record (account != nil, balanceType != absolute): a blind-credit delta carrier is not a lifecycle
+// cell, so a self-destruct read must resolve against the real lifecycle floor (marker, absolute
+// record or committed origin) below it rather than mistaking the delta for an in-flight destruct.
+func readFloorLifecycle(vm *VersionMap, addr accounts.Address, txIdx int) (val accountValues, res ReadResult, ok bool) {
+	res.depIdx = UnknownDep
+	res.incarnation = -1
+	if vm == nil {
+		return val, res, false
+	}
+	e := vm.load(addr)
+	if e == nil {
+		return val, res, false
+	}
+	fk := UnknownDep
+	var fv *WriteCell[accountValues]
+	e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
+		if v.deleted() {
+			return true
+		}
+		if v.Value.account != nil && v.Value.balanceType != BalanceAbsolute {
+			return true
+		}
+		fk, fv = k, v
+		return false
+	})
+	if fk == UnknownDep || fv == nil {
+		return val, res, false
+	}
+	res.depIdx = fk
+	res.valStatus = fv.valStatus
+	if fv.accSource == AccountFromBAL {
+		res.flags |= readFromBAL
+	}
+	inc, flag := fv.loadState()
+	switch flag {
+	case FlagDone:
+		res.incarnation = inc
+	case FlagValidated:
+		res.incarnation = inc
+		res.flags |= readValidated
+	case FlagEstimate:
+	default:
+		panic("unknown flag value")
+	}
+	return fv.Value, res, true
 }
 
 func (vm *VersionMap) ReadBalance(addr accounts.Address, txIdx int) (uint256.Int, ReadResult, bool) {
@@ -1503,7 +1551,7 @@ func (vm *VersionMap) ReadBalance(addr accounts.Address, txIdx int) (uint256.Int
 // dep is the highest contributing record's txIndex, the ordinary read dependency the caller records;
 // inFlight is true when a contributing record is still an Estimate, so the caller pauses on it like
 // any in-flight read. Delta vs absolute is irrelevant to validation — this is a balance dependency.
-func (vm *VersionMap) RelativeBalanceDelta(addr accounts.Address, txIdx int) (credit, debit uint256.Int, dep int, inFlight, ok bool) {
+func (vm *VersionMap) RelativeBalanceDelta(addr accounts.Address, txIdx, lowerBound int) (credit, debit uint256.Int, dep int, inFlight, ok bool) {
 	dep = UnknownDep
 	if vm == nil {
 		return credit, debit, dep, false, false
@@ -1513,6 +1561,12 @@ func (vm *VersionMap) RelativeBalanceDelta(addr accounts.Address, txIdx int) (cr
 		return credit, debit, dep, false, false
 	}
 	e.AccountValues.Descend(txIdx-1, func(k int, c *WriteCell[accountValues]) bool {
+		// Stop at the resolved base floor: records at or below it are already folded into base
+		// (an in-block absolute balance write read-modified-wrote them in; committed base uses a
+		// negative sentinel floor, so all relative records are above it).
+		if k <= lowerBound {
+			return false
+		}
 		if c.deleted() || c.Value.account == nil {
 			return true
 		}

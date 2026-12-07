@@ -56,7 +56,7 @@ func TestJournalDirtySymmetry(t *testing.T) {
 			j.selfdestructChange(addr, false, val, false, false, false)
 		}},
 		{"balanceChange", kindBalance, func(j *journal) { j.balanceChange(addr, val, false, false) }},
-		{"deferredCredit", kindDeferredCredit, func(j *journal) { j.deferredCredit(addr, val) }},
+		{"balanceDelta", kindBalanceDelta, func(j *journal) { j.balanceDelta(addr, val, BalanceCredit, false) }},
 		{"nonceChange", kindNonce, func(j *journal) { j.nonceChange(addr, 1, false) }},
 		{"storageChange", kindStorage, func(j *journal) { j.storageChange(addr, key, val, false) }},
 		{"codeChange", kindCode, func(j *journal) { j.codeChange(addr, nil, accounts.CodeHash{}, false) }},
@@ -99,9 +99,6 @@ func TestJournalDirtySymmetry(t *testing.T) {
 			// revert decrements exactly once, for exactly the address dirtied()
 			// names, so the constructor must have incremented exactly that.
 			wantAddr, wantDirty := j.entries[0].dirtied()
-			if tc.kind == kindDeferredCredit && wantDirty {
-				t.Fatal("deferred credit must not mark an account dirty")
-			}
 			if !wantDirty {
 				if len(j.dirties) != 0 {
 					t.Errorf("dirtied %d accounts, but dirtied() reports the kind is clean", len(j.dirties))

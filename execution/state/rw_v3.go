@@ -125,7 +125,10 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 		// accountValues cell, so all three share its presence check.
 		if writes.hasPath(ValuesPath) {
 			for a, vw := range writes.AccountValues() {
-				if vw.Val.account != nil {
+				// A relative balance record carries only a delta in a synthetic account; its
+				// incarnation is meaningless. Balance itself comes from BalancePath, resolved at
+				// the in-order apply — never from the record.
+				if vw.Val.account != nil && vw.Val.balanceType == BalanceAbsolute {
 					ensure(a).incarnation = g.Some(vw.Val.account.Incarnation)
 				}
 			}

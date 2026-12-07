@@ -149,7 +149,7 @@ func TestEmpty_WarmReadsAnswerWithoutFullRead(t *testing.T) {
 				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
 				ts := emptyCharTS(reader, NewVersionMap(nil), 3)
 				if deferCredits {
-					ts.EnableDeferredCredits(getAddress(41), getAddress(42))
+					ts.EnableRelativeCredits(getAddress(41), getAddress(42))
 				}
 
 				_, ok := ts.emptyFromWarmReads(addr)
@@ -183,7 +183,7 @@ func TestEmpty_FundedAccountCodeHashNormalized(t *testing.T) {
 				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
 				ts := emptyCharTS(reader, NewVersionMap(nil), 3)
 				if deferCredits {
-					ts.EnableDeferredCredits(getAddress(41), addr)
+					ts.EnableRelativeCredits(getAddress(41), addr)
 				}
 
 				empty, err := ts.Empty(addr)
@@ -321,10 +321,10 @@ func TestDeferredCredits_EOAReadSetUnchanged(t *testing.T) {
 					reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
 					ts := emptyCharTS(reader, NewVersionMap(nil), 3)
 					if deferCredits {
-						ts.EnableDeferredCredits(getAddress(41), getAddress(42))
+						ts.EnableRelativeCredits(getAddress(41), getAddress(42))
 					}
 					require.NoError(t, step(ts))
-					require.Nil(t, ts.DeferredCredits())
+					require.Nil(t, ts.writes.RelativeBalanceCredits())
 					balance, err := ts.GetBalance(addr)
 					require.NoError(t, err)
 					require.Equal(t, *uint256.NewInt(107), balance)
@@ -378,11 +378,11 @@ func TestDeferredCredits_NotToAccountCreatedInTx(t *testing.T) {
 	delegate := getAddress(43).Value()
 	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
 	ts := emptyCharTS(reader, NewVersionMap(nil), 3)
-	ts.EnableDeferredCredits(getAddress(41), coinbase)
+	ts.EnableRelativeCredits(getAddress(41), coinbase)
 	require.NoError(t, ts.SetNonce(coinbase, 1, tracing.NonceChangeAuthorization))
 	require.NoError(t, ts.SetCode(coinbase, append([]byte{0xef, 0x01, 0x00}, delegate[:]...), tracing.CodeChangeAuthorization))
 	require.NoError(t, ts.AddBalance(coinbase, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
-	require.Nil(t, ts.DeferredCredits(), "the account is absent before the tx, so validation could not apply the credit")
+	require.Nil(t, ts.writes.RelativeBalanceCredits(), "the account is absent before the tx, so validation could not apply the credit")
 	balance, err := ts.GetBalance(coinbase)
 	require.NoError(t, err)
 	require.Equal(t, *uint256.NewInt(7), balance)
@@ -397,9 +397,9 @@ func TestDeferredCredits_TraceKeepsThePath(t *testing.T) {
 	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
 	ts := emptyCharTS(reader, NewVersionMap(nil), 3)
 	ts.SetTrace(true)
-	ts.EnableDeferredCredits(getAddress(41), getAddress(42))
+	ts.EnableRelativeCredits(getAddress(41), getAddress(42))
 	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
-	require.Equal(t, *uint256.NewInt(7), ts.DeferredCredits()[addr], "a traced run must defer like an untraced one")
+	require.Equal(t, *uint256.NewInt(7), ts.writes.RelativeBalanceCredits()[addr], "a traced run must defer like an untraced one")
 }
 
 func TestDeferredCredits_TransactionIOTracePrintsTheCredit(t *testing.T) {
@@ -409,7 +409,7 @@ func TestDeferredCredits_TransactionIOTracePrintsTheCredit(t *testing.T) {
 	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
 	ts := emptyCharTS(reader, NewVersionMap(nil), 3)
 	ts.SetTrace(true)
-	ts.EnableDeferredCredits(getAddress(41), getAddress(42))
+	ts.EnableRelativeCredits(getAddress(41), getAddress(42))
 
 	traceIO, stdout := dbg.TraceTransactionIO, os.Stdout
 	r, w, err := os.Pipe()
@@ -422,7 +422,7 @@ func TestDeferredCredits_TransactionIOTracePrintsTheCredit(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, addErr)
 
-	require.Equal(t, *uint256.NewInt(7), ts.DeferredCredits()[addr])
+	require.Equal(t, *uint256.NewInt(7), ts.writes.RelativeBalanceCredits()[addr])
 	require.Contains(t, string(out), fmt.Sprintf("AddBalance %x, deferred +7", addr))
 }
 
@@ -432,7 +432,7 @@ func TestDeferredCredits_EmptyCoinbaseStaysNonEmpty(t *testing.T) {
 	account := accounts.NewAccount()
 	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{coinbase: &account}}
 	ts := emptyCharTS(reader, NewVersionMap(nil), 3)
-	ts.EnableDeferredCredits(getAddress(41), coinbase)
+	ts.EnableRelativeCredits(getAddress(41), coinbase)
 	require.NoError(t, ts.AddBalance(coinbase, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
 	empty, err := ts.Empty(coinbase)
 	require.NoError(t, err)

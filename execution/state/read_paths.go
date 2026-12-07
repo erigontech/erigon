@@ -949,7 +949,7 @@ func readBalance(s *TransactionState, addr accounts.Address) (uint256.Int, ReadS
 	if err != nil {
 		return base, src, ver, err
 	}
-	return resolveRelativeBalance(s, addr, base), src, ver, nil
+	return resolveRelativeBalance(s, addr, base, ver.TxIndex), src, ver, nil
 }
 
 // resolveRelativeBalance adds the account's relative balance deltas onto base. Delta vs absolute
@@ -957,8 +957,8 @@ func readBalance(s *TransactionState, addr accounts.Address) (uint256.Int, ReadS
 // records (recordDep) and pauses on an in-flight one, exactly like any read. A value read observes
 // the account, so it latches it absolute (relative XOR absolute). With no relative delta recorded
 // it returns base unchanged — the only state until the relative producer is wired.
-func resolveRelativeBalance(s *TransactionState, addr accounts.Address, base uint256.Int) uint256.Int {
-	credit, debit, dep, inFlight, ok := s.blockState.RelativeBalanceDelta(addr, s.txIndex)
+func resolveRelativeBalance(s *TransactionState, addr accounts.Address, base uint256.Int, baseFloor int) uint256.Int {
+	credit, debit, dep, inFlight, ok := s.blockState.RelativeBalanceDelta(addr, s.txIndex, baseFloor)
 	if !ok {
 		return base
 	}

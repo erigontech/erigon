@@ -142,7 +142,7 @@ func TestRelativeBalanceDelta_StopsAtAbsoluteBarrier(t *testing.T) {
 	flushRelDelta(vm, addr, Version{TxIndex: 5}, *uint256.NewInt(30), BalanceCredit)
 	flushRelDelta(vm, addr, Version{TxIndex: 6}, *uint256.NewInt(20), BalanceDebit)
 
-	credit, debit, dep, inFlight, ok := vm.RelativeBalanceDelta(addr, 7)
+	credit, debit, dep, inFlight, ok := vm.RelativeBalanceDelta(addr, 7, -1)
 	require.True(t, ok)
 	require.Equal(t, *uint256.NewInt(30), credit, "only the tx5 credit is above the tx3 barrier")
 	require.Equal(t, *uint256.NewInt(20), debit, "only the tx6 debit is above the tx3 barrier")
@@ -150,7 +150,7 @@ func TestRelativeBalanceDelta_StopsAtAbsoluteBarrier(t *testing.T) {
 	require.False(t, inFlight)
 
 	// Below the barrier the tx1 credit is still summed (no absolute cuts it off).
-	cBelow, _, _, _, okBelow := vm.RelativeBalanceDelta(addr, 2)
+	cBelow, _, _, _, okBelow := vm.RelativeBalanceDelta(addr, 2, -1)
 	require.True(t, okBelow)
 	require.Equal(t, *uint256.NewInt(50), cBelow, "the tx1 credit is below tx2, no barrier under it")
 }
@@ -166,19 +166,19 @@ func TestRelativeBalanceDelta_SumsBelowReadPoint(t *testing.T) {
 	flushRelDelta(vm, addr, Version{TxIndex: 3}, *uint256.NewInt(30), BalanceCredit)
 	flushRelDelta(vm, addr, Version{TxIndex: 5}, *uint256.NewInt(20), BalanceDebit)
 
-	credit, debit, dep, inFlight, ok := vm.RelativeBalanceDelta(addr, 6)
+	credit, debit, dep, inFlight, ok := vm.RelativeBalanceDelta(addr, 6, -1)
 	require.True(t, ok)
 	require.Equal(t, *uint256.NewInt(80), credit, "credits below tx6 sum (tx1+tx3)")
 	require.Equal(t, *uint256.NewInt(20), debit, "debit below tx6 (tx5)")
 	require.Equal(t, 5, dep, "the dependency is the highest contributing record (tx5)")
 	require.False(t, inFlight, "Done records are not in flight")
 
-	c2, d2, _, _, ok2 := vm.RelativeBalanceDelta(addr, 4)
+	c2, d2, _, _, ok2 := vm.RelativeBalanceDelta(addr, 4, -1)
 	require.True(t, ok2)
 	require.Equal(t, *uint256.NewInt(80), c2, "only deltas strictly below the read point")
 	require.True(t, d2.IsZero(), "the tx5 debit is not below tx4")
 
-	_, _, _, _, ok3 := vm.RelativeBalanceDelta(addr, 1)
+	_, _, _, _, ok3 := vm.RelativeBalanceDelta(addr, 1, -1)
 	require.False(t, ok3, "nothing strictly below tx1")
 }
 
@@ -197,7 +197,7 @@ func TestRelativeBalanceDelta_PausesOnEstimate(t *testing.T) {
 	ws.SetAccountValues(addr, vw)
 	vm.FlushWrites(ws, false) // Estimate
 
-	_, _, dep, inFlight, ok := vm.RelativeBalanceDelta(addr, 3)
+	_, _, dep, inFlight, ok := vm.RelativeBalanceDelta(addr, 3, -1)
 	require.True(t, ok)
 	require.True(t, inFlight, "an Estimate delta record is in flight")
 	require.Equal(t, 2, dep)

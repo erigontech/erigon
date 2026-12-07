@@ -1301,7 +1301,6 @@ func TestResetReaderReleasesWhatATransactionGrew(t *testing.T) {
 	ts.readSelfDestructMemo(addr)
 	_, err := ts.committedAccount(addr)
 	require.NoError(t, err)
-	ts.deferredCredits = map[accounts.Address]uint256.Int{addr: *uint256.NewInt(7)}
 	ts.Reset()
 	require.NotZero(t, ts.accessList.entries(), "Reset keeps the access list's peak")
 
@@ -1310,7 +1309,6 @@ func TestResetReaderReleasesWhatATransactionGrew(t *testing.T) {
 	require.Zero(t, ts.accessList.entries())
 	require.Nil(t, ts.sdProbe)
 	require.Nil(t, ts.committedBase)
-	require.Nil(t, ts.deferredCredits)
 	ts.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(1))))
 	require.True(t, ts.AddressInAccessList(addr))
 }
