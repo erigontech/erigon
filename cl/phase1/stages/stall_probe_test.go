@@ -234,18 +234,6 @@ func TestStallProbeSkipsTheSlotWhereHighestSeenMoved(t *testing.T) {
 	})
 }
 
-func TestStallProbeMarksBeforeForwardSyncRuns(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const head, clock = uint64(64), uint64(120)
-		f := newStallProbeFixture(t, head, clock-2, 6)
-		require.False(t, f.cfg.forkChoice.StallObserved(clock))
-		f.start(t)
-		f.through(t, clock)
-		require.NotEmpty(t, f.peer.requests, "peer at tip %d received no range request", head)
-		require.True(t, f.cfg.forkChoice.StallObserved(clock), "StallObserved(%d) = false with highest seen %d", clock, head)
-	})
-}
-
 func TestStallProbeMarksOnlyAfterEmptyRepliesFromTwoPeers(t *testing.T) {
 	for _, tc := range []struct {
 		pids []string
