@@ -226,13 +226,20 @@ func (s *testFinalizeScenario) buildExecResult() *execResult {
 				BlockExecutionGasUsed: 21000,
 			},
 			ReceiptGasUsed:       21000,
-			FeeTipped:            s.feeTipped,
-			FeeBurnt:             s.feeBurnt,
 			BurntContractAddress: s.burntAddr,
 		},
 		Coinbase: s.coinbase,
 	}
 
+	// The worker applies the fee inline as a relative credit into TxOut; mirror that so the
+	// apply-side resolve sees the same input it does in production.
+	txResult.TxOut = &state.WriteSet{}
+	if !s.feeTipped.IsZero() {
+		txResult.TxOut.AddRelativeBalanceCredit(s.coinbase, s.feeTipped, txTask.Version())
+	}
+	if !s.feeBurnt.IsZero() && !s.burntAddr.IsNil() {
+		txResult.TxOut.AddRelativeBalanceCredit(s.burntAddr, s.feeBurnt, txTask.Version())
+	}
 	return &execResult{TxResult: txResult}
 }
 
