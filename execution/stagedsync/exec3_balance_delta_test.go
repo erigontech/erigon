@@ -109,19 +109,6 @@ func TestParallelBalanceDeltaCredits(t *testing.T) {
 	require.Equal(t, 1, c.runs(), "maximum runs per transaction")
 }
 
-type balanceDeltaFeeReader struct {
-	state.StateReader
-	burntAddress    accounts.Address
-	beforeBurntRead func()
-}
-
-func (r balanceDeltaFeeReader) ReadAccountData(addr accounts.Address) (*accounts.Account, error) {
-	if addr == r.burntAddress {
-		r.beforeBurntRead()
-	}
-	return r.StateReader.ReadAccountData(addr)
-}
-
 func TestParallelBalanceDeltaFlagsEarlyReaders(t *testing.T) {
 	coinbase := accounts.InternAddress(common.Address{0xcb})
 	burntAddress := accounts.InternAddress(common.Address{0xfe})
@@ -141,7 +128,7 @@ func TestParallelBalanceDeltaFlagsEarlyReaders(t *testing.T) {
 				txs:       []types.Transaction{signSelfSendTx(t, 0, 0, 1, 21_000, config, 0)},
 			}).buildExecResult()
 			result.TxOut = &state.WriteSet{}
-			result.DeferredCredits = map[accounts.Address]uint256.Int{recipient: *uint256.NewInt(1)}
+			result.TxOut.AddRelativeBalanceCredit(recipient, *uint256.NewInt(1), result.TxTask.Version())
 			be.tasks[0] = result.TxTask
 			be.slots[0].finalized = result
 
@@ -163,17 +150,12 @@ func TestParallelBalanceDeltaFlagsEarlyReaders(t *testing.T) {
 			markValidated(be, 2)
 			markValidated(be, 0)
 
-			var flaggedBeforeFees bool
-			var stateReader state.StateReader = balanceDeltaFeeReader{
-				StateReader:     base,
-				burntAddress:    burntAddress,
-				beforeBurntRead: func() { flaggedBeforeFees = be.revalidate[2] },
-			}
+			var stateReader state.StateReader = base
 			blockResult, err := be.advanceCoinbaseAndFinalize(&parallelExecutor{}, nil, &stateReader)
 			require.NoError(t, err)
 			require.Nil(t, blockResult)
 			require.False(t, be.validateNow(reader.TxIndex))
-			require.True(t, flaggedBeforeFees, "publishing the credit must flag the reader before fee writes")
+			require.True(t, be.revalidate[reader.TxIndex], "publishing the credit flags the stale reader")
 		})
 	}
 }
@@ -234,7 +216,7 @@ func TestParallelBalanceDeltaAbsentCreditReruns(t *testing.T) {
 		txs:      []types.Transaction{signSelfSendTx(t, 0, 0, 1, 21_000, config, 0)},
 	}).buildExecResult()
 	result.TxOut = &state.WriteSet{}
-	result.DeferredCredits = map[accounts.Address]uint256.Int{absent: *uint256.NewInt(1)}
+	result.TxOut.AddRelativeBalanceCredit(absent, *uint256.NewInt(1), result.TxTask.Version())
 	be.tasks[0] = result.TxTask
 	be.slots[0].finalized = result
 	markValidated(be, 0)
@@ -277,7 +259,9 @@ func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 			txs:      []types.Transaction{signed},
 		}).buildExecResult()
 		result.TxOut = &state.WriteSet{}
-		result.DeferredCredits = map[accounts.Address]uint256.Int{recipient: *uint256.NewInt(1)}
+		result.TxOut.AddRelativeBalanceCredit(recipient, *uint256.NewInt(1), result.TxTask.Version())
+		be.blockState.FlushWrites(result.TxOut, false)
+		be.recordWrites(result.Version(), result.TxOut)
 		be.tasks[0] = result.TxTask
 		be.slots[0].finalized = result
 
@@ -350,7 +334,7 @@ func TestParallelBalanceDeltaTopLevelCredit(t *testing.T) {
 	require.NoError(t, result.Err)
 	require.False(t, result.ExecutionResult.Failed())
 	recipient := accounts.InternAddress(counterAddr)
-	require.Equal(t, map[accounts.Address]uint256.Int{recipient: *uint256.NewInt(1)}, result.DeferredCredits)
+	require.Equal(t, map[accounts.Address]uint256.Int{recipient: *uint256.NewInt(1)}, result.TxOut.RelativeBalanceCredits())
 	_, wroteBalance := result.TxOut.GetBalance(recipient)
 	require.False(t, wroteBalance)
 
@@ -368,9 +352,10 @@ func TestApplyDeferredCreditKeepsPreCreationAbsence(t *testing.T) {
 	created.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
 	vm.WriteAccountValues(addr, state.Version{TxIndex: 0}, &created, true)
 
-	credits := map[accounts.Address]uint256.Int{addr: *uint256.NewInt(1)}
-	writes, err := applyDeferredCredits(credits, state.Version{TxIndex: 1}, vm, newMapStateReader(), &state.ReadSet{})
+	writes := &state.WriteSet{}
+	ok, err := resolveRelativeCredit(writes, vm, addr, *uint256.NewInt(1), state.Version{TxIndex: 1}, newMapStateReader(), &state.ReadSet{})
 	require.NoError(t, err)
+	require.True(t, ok)
 	balance, ok := writes.GetBalance(addr)
 	require.True(t, ok)
 	require.Equal(t, *uint256.NewInt(6), balance.Val)

@@ -512,9 +512,9 @@ func TestTxTaskDeferredCreditsWithTracingHooks(t *testing.T) {
 			require.False(t, result.ExecutionResult.Failed())
 			require.Equal(t, tc.withHooks, traced)
 			if tc.deferred {
-				require.Equal(t, map[accounts.Address]uint256.Int{coinbase: value}, result.DeferredCredits)
+				require.Equal(t, map[accounts.Address]uint256.Int{coinbase: value}, result.TxOut.RelativeBalanceCredits())
 			} else {
-				require.Empty(t, result.DeferredCredits)
+				require.Empty(t, result.TxOut.RelativeBalanceCredits())
 				write, ok := result.TxOut.GetBalance(coinbase)
 				require.True(t, ok)
 				require.Equal(t, value, write.Val)

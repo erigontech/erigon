@@ -1712,6 +1712,32 @@ func (ws *WriteSet) RelativeBalanceCredits() map[accounts.Address]uint256.Int {
 	return out
 }
 
+// AddRelativeBalanceCredit records a blind credit delta on addr's relative balance record,
+// creating it if absent and accumulating into an existing relative one. The non-journaled
+// counterpart of recordWriteBalanceDelta, used to inject a relative credit outside execution.
+func (ws *WriteSet) AddRelativeBalanceCredit(addr accounts.Address, amount uint256.Int, version Version) {
+	vw := ws.accountValuesVW(addr, version)
+	if vw.Val.account == nil {
+		vw.Val.account = &accounts.Account{}
+	}
+	if vw.Val.balanceType == BalanceAbsolute {
+		vw.Val.balanceType, vw.Val.account.Balance = BalanceCredit, amount
+	} else {
+		vw.Val.balanceType, vw.Val.account.Balance = combineBalanceDelta(vw.Val.balanceType, vw.Val.account.Balance, BalanceCredit, amount)
+	}
+	vw.Version = version
+}
+
+// RelativeBalanceRecord returns addr's balance record delta magnitude, its type, and whether a
+// record exists, for the apply-side resolver to fold onto the settled floor.
+func (ws *WriteSet) RelativeBalanceRecord(addr accounts.Address) (balance uint256.Int, bt BalanceType, ok bool) {
+	vw, found := ws.GetAccountValues(addr)
+	if !found || vw.Val.account == nil {
+		return uint256.Int{}, BalanceAbsolute, false
+	}
+	return vw.Val.account.Balance, vw.Val.balanceType, true
+}
+
 func (ws *WriteSet) SelfDestructs() iter.Seq2[accounts.Address, *VersionedWrite[bool]] {
 	return func(yield func(accounts.Address, *VersionedWrite[bool]) bool) {
 		if ws == nil {

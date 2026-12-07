@@ -55,8 +55,6 @@ type TxResult struct {
 	TxIn        *state.ReadSet
 	TxOut       *state.WriteSet
 
-	DeferredCredits map[accounts.Address]uint256.Int
-
 	Receipt *types.Receipt
 	Logs    []*types.Log
 	// LogsBuf backs a pooled Logs copy; the executor recycles it once the block is
@@ -606,7 +604,6 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			result.TxOut = nil
 		} else {
 			result.TxIn = ts.Reads()
-			result.DeferredCredits = result.TxOut.RelativeBalanceCredits()
 		}
 	}
 

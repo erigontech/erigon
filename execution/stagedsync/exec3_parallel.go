@@ -1991,11 +1991,31 @@ func finalizedBlockWrites(ts *state.TransactionState, rules *chain.Rules, blockN
 	return writes, nil
 }
 
-func (result *execResult) calcFees(
+// resolveRelativeCredit resolves one blind credit onto the settled floor at version, emitting
+// the per-target absolute writes into aw and recording the balance read. Returns false if the
+// target is absent from committed state, so the caller must re-run the tx without deferral.
+func resolveRelativeCredit(aw *state.WriteSet, vm *state.VersionMap, addr accounts.Address, amount uint256.Int, version state.Version, stateReader state.StateReader, reads *state.ReadSet) (bool, error) {
+	acc, err := vm.ApplyView(version.TxIndex, stateReader).ReadAccountData(addr)
+	if err != nil {
+		return false, err
+	}
+	if acc == nil {
+		return false, nil
+	}
+	if reads != nil {
+		reads.SetBalance(addr, state.VersionedRead[uint256.Int]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: acc.Balance})
+	}
+	balance, _ := state.ResolveRelativeBalance(acc.Balance, amount, true)
+	emitResolvedBalance(aw, vm, addr, version, version.TxIndex, balance, acc, acc.Nonce, acc.CodeHash, false, false, !acc.CodeHash.IsEmpty(), true, false)
+	return true, nil
+}
+
+func (result *execResult) resolveRelativeBalances(
 	task *exec.TxTask,
 	vm *state.VersionMap,
 	stateReader state.StateReader,
 	chainRules *chain.Rules,
+	reads *state.ReadSet,
 ) (*state.WriteSet, error) {
 	txIndex := task.Version().TxIndex
 	taskVersion := task.Version()
@@ -2116,6 +2136,15 @@ func (result *execResult) calcFees(
 	// (EmptyCodeHash). coinbaseAcc still carries the stale live code, so the emit
 	// below must materialize the revived-codeless account rather than propagate it.
 	coinbaseNetDestructed := burnCoinbaseTip && !coinbaseCreatedContract
+	// Fold the coinbase's blind transfer credits (if any) and the fee onto the settled floor,
+	// each as a relative credit — no balance read, so no dependency behind the crediters. An
+	// absolute record means the tx read the coinbase, so the fee is a genuine dependency added
+	// onto the resolved value.
+	cbRecDelta, cbRecBt, cbRecHad := result.TxOut.RelativeBalanceRecord(result.Coinbase)
+	cbDeferred := cbRecHad && cbRecBt == state.BalanceCredit
+	if cbRecHad && cbRecBt != state.BalanceAbsolute {
+		newCoinbaseBalance, _ = state.ResolveRelativeBalance(newCoinbaseBalance, cbRecDelta, cbRecBt == state.BalanceCredit)
+	}
 	if !burnCoinbaseTip {
 		newCoinbaseBalance, _ = state.ResolveRelativeBalance(newCoinbaseBalance, coinbaseFee, true)
 	}
@@ -2124,8 +2153,13 @@ func (result *execResult) calcFees(
 	burnBurntFee := !chainRules.IsAmsterdam && burntSelfdestructed && burntWasContract
 	burntNetDestructed := burnBurntFee && !burntCreatedContract
 	oldBurntBalance := newBurntBalance
-	if hasBurnt && chainRules.IsLondon && !burnBurntFee {
-		newBurntBalance, _ = state.ResolveRelativeBalance(newBurntBalance, result.ExecutionResult.FeeBurnt, true)
+	if hasBurnt {
+		if bRecDelta, bRecBt, bRecHad := result.TxOut.RelativeBalanceRecord(burntAddr); bRecHad && bRecBt != state.BalanceAbsolute {
+			newBurntBalance, _ = state.ResolveRelativeBalance(newBurntBalance, bRecDelta, bRecBt == state.BalanceCredit)
+		}
+		if chainRules.IsLondon && !burnBurntFee {
+			newBurntBalance, _ = state.ResolveRelativeBalance(newBurntBalance, result.ExecutionResult.FeeBurnt, true)
+		}
 	}
 
 	// cbOverride: a sender==coinbase tx's worker wrote the coinbase balance directly
@@ -2181,7 +2215,6 @@ func (result *execResult) calcFees(
 		// Empty() is true, and a mid-tx CALL-with-value is charged a stale CallNewAccountGas).
 		// A live coinbase that already has a record can keep it.
 		cbLifecycle, _, _, _ := vm.AccountLifecycleAt(result.Coinbase, txIndex)
-		_, cbDeferred := result.DeferredCredits[result.Coinbase]
 		stableCoinbase := !chainRules.IsAmsterdam && burntAddr.IsNil() && !cbNonceWritten && !coinbaseHasCodeHashWrite && (coinbaseNonce != 0 || !coinbaseEmptyCodeHash)
 		skipAddress := (((vm.HasBAL || stableCoinbase) && !cbOverride) || cbDeferred) && coinbaseAcc != nil && !coinbaseNetDestructed && !coinbaseSelfdestructed && cbLifecycle == state.LifecycleLive
 		addrAcc := emitResolvedBalance(addWrites, vm, result.Coinbase, taskVersion, txIndex,
@@ -2210,6 +2243,21 @@ func (result *execResult) calcFees(
 			burntNetDestructed, burntSelfdestructed, burntWasContract, false, chainRules.IsAmsterdam)
 	}
 
+	// Resolve the remaining relative credits (blind transfers to live contracts) onto the
+	// settled floor, folding in what the deferred-credit batch used to do. An absent target
+	// means the committed state lacks the account, so the caller must re-run without deferral.
+	for addr, amount := range result.TxOut.RelativeBalanceCredits() {
+		if addr == result.Coinbase || addr == burntAddr {
+			continue
+		}
+		ok, err := resolveRelativeCredit(addWrites, vm, addr, amount, taskVersion, stateReader, reads)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, nil
+		}
+	}
 	return addWrites, nil
 }
 
@@ -2331,33 +2379,6 @@ func precompileCallRunsOutOfGas(txTask *exec.TxTask, to accounts.Address) bool {
 	return err == nil && protocol.PrecompileCallRunsOutOfGas(msg, txTask.Rules())
 }
 
-// applyDeferredCredits returns the published balance writes for a deferred-credit
-// batch and appends the balance read behind each credit to reads. A nil write set
-// means a recipient is absent from the committed state, so the caller must re-run
-// the tx without deferral. reads must be caller-owned: only an accepted batch may
-// be merged into the recorded read set.
-func applyDeferredCredits(credits map[accounts.Address]uint256.Int, version state.Version, vm *state.VersionMap, stateReader state.StateReader, reads *state.ReadSet) (*state.WriteSet, error) {
-	writes := &state.WriteSet{}
-	reader := vm.ApplyView(version.TxIndex, stateReader)
-	for addr, amount := range credits {
-		acc, err := reader.ReadAccountData(addr)
-		if err != nil {
-			return nil, err
-		}
-		if acc == nil {
-			return nil, nil
-		}
-		reads.SetBalance(addr, state.VersionedRead[uint256.Int]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: acc.Balance})
-		balance, _ := state.ResolveRelativeBalance(acc.Balance, amount, true)
-		// A deferred credit targets a live account (creditMayDefer requires code or the
-		// coinbase), so it keeps its existing record — emit the balance only, through the
-		// same per-target resolver the fee credits use. The nonce shadow stays dormant: a
-		// live target's composed nonce already matches the floor, so none is emitted.
-		emitResolvedBalance(writes, vm, addr, version, version.TxIndex, balance, acc, acc.Nonce, acc.CodeHash, false, false, !acc.CodeHash.IsEmpty(), true, false)
-	}
-	return writes, nil
-}
-
 // chargeSenderAtValidation returns the sender charge writes and the account it charged, or nil when the sender's nonce or balance after prior txs rejects the tx.
 func chargeSenderAtValidation(txTask *exec.TxTask, result *execResult, version state.Version, vm *state.VersionMap, stateReader state.StateReader) (*state.WriteSet, *accounts.Account, error) {
 	msg, err := txTask.TxMessage()
@@ -2397,7 +2418,7 @@ func chargeSenderAtValidation(txTask *exec.TxTask, result *execResult, version s
 	})
 	// A run that skipped the transfer frame left the recipient credit to validation.
 	if to := msg.To(); !to.IsNil() && to != sender && result.ExecutionResult.Err == nil && !msg.Value().IsZero() {
-		_, deferred := result.DeferredCredits[to]
+		_, _, deferred := result.TxOut.RelativeBalanceRecord(to)
 		if _, credited := result.TxOut.GetBalance(to); !credited && !deferred {
 			recipient, err := reader.ReadAccountData(to)
 			if err != nil {
@@ -2937,21 +2958,6 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				be.markReadersDirty(tx, ws)
 				txResult.TxOut = ownedWrites
 			}
-			var credits *state.WriteSet
-			var creditReads state.ReadSet
-			if len(txResult.DeferredCredits) > 0 {
-				applied, err := applyDeferredCredits(txResult.DeferredCredits, txVersion, be.blockState.VersionMap, *stateReader, &creditReads)
-				if err != nil {
-					return nil, err
-				}
-				credits = applied
-				if credits == nil {
-					txTask.NoDeferredCredits = true
-					be.validateTasks.clearComplete(tx)
-					be.signalSelfLoopReexec(tx)
-					break
-				}
-			}
 			if chainTx := txTask; chainTx.ChargesSenderAtValidation(int(txVersion.Incarnation)) {
 				senderWrites, charged, err := chargeSenderAtValidation(chainTx, txResult, txVersion, be.blockState.VersionMap, *stateReader)
 				if err != nil {
@@ -2975,30 +2981,34 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				// the fee onto the stale pre-charge balance when the sender is the fee recipient.
 				publish(senderWrites)
 			}
-			if credits != nil {
+			var resolveReads state.ReadSet
+			resolved, err := txResult.resolveRelativeBalances(taskVer, be.blockState.VersionMap, *stateReader, txTask.Rules(), &resolveReads)
+			if err != nil {
+				return nil, err
+			}
+			if resolved == nil {
+				txTask.NoDeferredCredits = true
+				be.validateTasks.clearComplete(tx)
+				be.signalSelfLoopReexec(tx)
+				break
+			}
+			if resolveReads.Len() > 0 {
 				reads := be.slotReads(txVersion.TxIndex)
 				if reads == nil {
 					reads = state.AcquireReadSet()
 				}
-				reads.MergeFrom(creditReads)
+				reads.MergeFrom(resolveReads)
 				be.recordReads(txVersion, reads)
-				publish(credits)
 			}
-			tipWrites, err := txResult.calcFees(taskVer, be.blockState.VersionMap, *stateReader, txTask.Rules())
-			if err != nil {
-				return nil, err
-			}
-			txResult.DeferredCredits = nil
-			if !tipWrites.IsEmpty() {
-				// Flush the tip as an Estimate; the whole tx is promoted to Done at the
-				// seal point below.
-				be.blockState.FlushWrites(tipWrites, false)
+			if !resolved.IsEmpty() {
+				// Flush as an Estimate; the whole tx is promoted to Done at the seal point below.
+				be.blockState.FlushWrites(resolved, false)
 				if ownedWrites != nil {
-					ownedWrites.MergeFrom(tipWrites)
+					ownedWrites.MergeFrom(resolved)
 				} else {
-					be.recordWrites(txVersion, be.slotWrites(txVersion.TxIndex).Merge(tipWrites))
+					be.recordWrites(txVersion, be.slotWrites(txVersion.TxIndex).Merge(resolved))
 				}
-				be.markReadersDirty(tx, tipWrites)
+				be.markReadersDirty(tx, resolved)
 			}
 		}
 		be.coinbaseFlushedUpTo = tx
