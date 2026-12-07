@@ -37,6 +37,7 @@ import (
 	network2 "github.com/erigontech/erigon/cl/phase1/network"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/rpc"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/validator/attestation_producer"
@@ -1255,6 +1256,76 @@ func TestPayloadAttributesStageOwnershipAtGloas(t *testing.T) {
 			require.Len(t, events, test.wantEvents)
 		})
 	}
+}
+
+func TestPayloadAttributesReadTheStateAtTheProposalSlot(t *testing.T) {
+	config := clparams.MainnetBeaconConfig
+	config.AltairForkEpoch = 0
+	config.BellatrixForkEpoch = 0
+	config.CapellaForkEpoch = 0
+	config.DenebForkEpoch = 0
+	config.ElectraForkEpoch = 0
+	config.FuluForkEpoch = 0
+	config.InitializeForkSchedule()
+
+	// Each validator has 0x01 credentials and 1 ETH above its effective balance, so each is
+	// partially withdrawable.
+	headState := state.New(&config)
+	headState.SetVersion(clparams.FuluVersion)
+	for i := range 64 {
+		credentials := common.Hash{0x01}
+		credentials[31] = byte(i + 1)
+		validator := solid.NewValidator()
+		validator.SetPublicKey([48]byte{byte(i + 1)})
+		validator.SetWithdrawalCredentials(credentials)
+		validator.SetActivationEpoch(0)
+		validator.SetExitEpoch(math.MaxUint64)
+		validator.SetWithdrawableEpoch(math.MaxUint64)
+		validator.SetEffectiveBalance(32_000_000_000)
+		require.NoError(t, headState.AddValidator(validator, 33_000_000_000))
+		headState.AddInactivityScore(0)
+		headState.AddCurrentEpochParticipationFlags(0)
+		headState.AddPreviousEpochParticipationFlags(0)
+	}
+	for i := range int(config.EpochsPerHistoricalVector) {
+		require.NoError(t, headState.SetRandaoMixAt(i, common.Hash{0xd4, byte(i), byte(i >> 8)}))
+	}
+	// The head is at the last slot of epoch 3, so the proposal slot starts epoch 4.
+	headSlot := 4*config.SlotsPerEpoch - 1
+	require.NoError(t, headState.SetSlot(headSlot))
+
+	advanced, err := headState.Copy()
+	require.NoError(t, err)
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(advanced, headSlot+1))
+	want, err := state.GetExpectedWithdrawals(advanced, 4)
+	require.NoError(t, err)
+	stale, err := state.GetExpectedWithdrawals(headState, 4)
+	require.NoError(t, err)
+	// Epoch processing changes the balances, so the head state alone gives other amounts.
+	require.NotEqual(t, want.Withdrawals[0].Amount, stale.Withdrawals[0].Amount)
+
+	emitter := beaconevents.NewEventEmitter()
+	events := make(chan *beaconevents.EventStream, 1)
+	subscription := emitter.State().Subscribe(events)
+	defer subscription.Unsubscribe()
+	cfg := &Cfg{
+		beaconCfg: &config,
+		ethClock:  eth_clock.NewEthereumClock(0, common.Hash{}, &config),
+		emitter:   emitter,
+	}
+	require.NoError(t, emitNextPaylodAttributesEvent(cfg, headSlot, common.Hash{}, headState))
+	require.Len(t, events, 1)
+	attributes := (<-events).Data.(*beaconevents.PayloadAttributesData).Data.PayloadAttributes
+
+	require.NotNil(t, attributes.Withdrawals)
+	require.Len(t, *attributes.Withdrawals, len(want.Withdrawals))
+	for i, withdrawal := range *attributes.Withdrawals {
+		require.Equal(t, *want.Withdrawals[i], *withdrawal)
+	}
+	// The randao mix of epoch 4 starts as a copy of the mix of epoch 3.
+	require.Equal(t, common.Hash(headState.GetRandaoMixes(3)), attributes.PrevRandao)
+	// The head state itself is left as it was.
+	require.Equal(t, headSlot, headState.Slot())
 }
 
 func TestUpdateCanonicalChainReorgEvent(t *testing.T) {

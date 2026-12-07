@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
@@ -352,6 +353,20 @@ func emitNextPaylodAttributesEvent(cfg *Cfg, headSlot uint64, headRoot common.Ha
 	version := cfg.beaconCfg.GetCurrentStateVersion(epoch)
 	if version.AfterOrEqual(clparams.GloasVersion) {
 		return nil
+	}
+	// The attributes are those of a block at nextSlot, so they are read from the state at that slot.
+	// Within an epoch, slot processing changes none of the fields read here.
+	// Across an epoch boundary, epoch processing changes the balances, the pending partial
+	// withdrawals and the randao mix of the new epoch, so a copy of the head state is advanced.
+	if state.Epoch(s) != epoch {
+		advanced, err := s.Copy()
+		if err != nil {
+			return err
+		}
+		if err := transition.DefaultMachine.ProcessSlots(advanced, nextSlot); err != nil {
+			return err
+		}
+		s = advanced
 	}
 	headPayloadHeader := s.LatestExecutionPayloadHeader().Copy()
 	randaoMix := s.GetRandaoMixes(epoch)
