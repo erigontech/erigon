@@ -100,9 +100,10 @@ type clients struct {
 	byID  map[string]*client
 	swept time.Time
 	// warned limits the refusal warnings of the clients without a
-	// certificate, each a stream of its own, together; ended the warnings of
-	// their streams ended for malformed requests.
-	warned, ended *rate.Limiter
+	// certificate, each a stream of its own, together.
+	warned *rate.Limiter
+	// ended limits the warnings of their streams ended for malformed requests.
+	ended *rate.Limiter
 }
 
 func newClients(limits Admission, logger log.Logger) *clients {
