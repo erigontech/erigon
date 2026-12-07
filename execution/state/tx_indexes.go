@@ -17,6 +17,8 @@
 package state
 
 import (
+	"slices"
+
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/types"
@@ -104,10 +106,8 @@ type keySet[K comparable] struct {
 const maxFewKeys = 64
 
 func (s *keySet[K]) add(k K) bool {
-	for _, f := range s.few {
-		if f == k {
-			return false
-		}
+	if slices.Contains(s.few, k) {
+		return false
 	}
 	if len(s.few) < maxFewKeys {
 		s.few = append(s.few, k)
