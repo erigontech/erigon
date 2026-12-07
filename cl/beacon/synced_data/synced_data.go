@@ -47,9 +47,8 @@ type SyncedDataManager struct {
 	enabled bool
 	cfg     *clparams.BeaconChainConfig
 
-	selectedHead     atomic.Pointer[headIdentity]
-	lastSelectedHead atomic.Pointer[headIdentity] // kept across ClearSelectedHead for the API head
-	stateHead        atomic.Pointer[headIdentity]
+	selectedHead atomic.Pointer[headIdentity]
+	stateHead    atomic.Pointer[headIdentity]
 
 	headState         *state.CachingBeaconState
 	previousHeadState *state.CachingBeaconState
@@ -76,13 +75,7 @@ func (s *SyncedDataManager) OnSelectedHead(blockRoot common.Hash, blockSlot uint
 	if !s.enabled {
 		return
 	}
-	head := &headIdentity{root: blockRoot, slot: blockSlot}
-	s.selectedHead.Store(head)
-	s.lastSelectedHead.Store(head)
-}
-
-func (s *SyncedDataManager) ClearSelectedHead() {
-	s.selectedHead.Store(nil)
+	s.selectedHead.Store(&headIdentity{root: blockRoot, slot: blockSlot})
 }
 
 func (s *SyncedDataManager) SelectedHead() (common.Hash, uint64, bool) {
@@ -90,17 +83,6 @@ func (s *SyncedDataManager) SelectedHead() (common.Hash, uint64, bool) {
 		return common.Hash{}, 0, false
 	}
 	head := s.selectedHead.Load()
-	if head == nil {
-		return common.Hash{}, 0, false
-	}
-	return head.root, head.slot, true
-}
-
-func (s *SyncedDataManager) LastSelectedHead() (common.Hash, uint64, bool) {
-	if !s.enabled {
-		return common.Hash{}, 0, false
-	}
-	head := s.lastSelectedHead.Load()
 	if head == nil {
 		return common.Hash{}, 0, false
 	}
@@ -344,7 +326,6 @@ func (s *SyncedDataManager) UnsetHeadState() {
 	defer s.accessLock.Unlock()
 	s.stateHead.Store(nil)
 	s.selectedHead.Store(nil)
-	s.lastSelectedHead.Store(nil)
 	s.headState = nil
 	s.previousHeadState = nil
 	s.spareHeadState = nil

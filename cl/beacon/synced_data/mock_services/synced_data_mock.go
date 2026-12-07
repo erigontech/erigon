@@ -235,46 +235,6 @@ func (c *MockSyncedDataHistoricalSummaryElementAtIndexCall) DoAndReturn(f func(i
 	return c
 }
 
-// LastSelectedHead mocks base method.
-func (m *MockSyncedData) LastSelectedHead() (common.Hash, uint64, bool) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "LastSelectedHead")
-	ret0, _ := ret[0].(common.Hash)
-	ret1, _ := ret[1].(uint64)
-	ret2, _ := ret[2].(bool)
-	return ret0, ret1, ret2
-}
-
-// LastSelectedHead indicates an expected call of LastSelectedHead.
-func (mr *MockSyncedDataMockRecorder) LastSelectedHead() *MockSyncedDataLastSelectedHeadCall {
-	mr.mock.ctrl.T.Helper()
-	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LastSelectedHead", reflect.TypeOf((*MockSyncedData)(nil).LastSelectedHead))
-	return &MockSyncedDataLastSelectedHeadCall{Call: call}
-}
-
-// MockSyncedDataLastSelectedHeadCall wrap *gomock.Call
-type MockSyncedDataLastSelectedHeadCall struct {
-	*gomock.Call
-}
-
-// Return rewrite *gomock.Call.Return
-func (c *MockSyncedDataLastSelectedHeadCall) Return(arg0 common.Hash, arg1 uint64, arg2 bool) *MockSyncedDataLastSelectedHeadCall {
-	c.Call = c.Call.Return(arg0, arg1, arg2)
-	return c
-}
-
-// Do rewrite *gomock.Call.Do
-func (c *MockSyncedDataLastSelectedHeadCall) Do(f func() (common.Hash, uint64, bool)) *MockSyncedDataLastSelectedHeadCall {
-	c.Call = c.Call.Do(f)
-	return c
-}
-
-// DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockSyncedDataLastSelectedHeadCall) DoAndReturn(f func() (common.Hash, uint64, bool)) *MockSyncedDataLastSelectedHeadCall {
-	c.Call = c.Call.DoAndReturn(f)
-	return c
-}
-
 // OnHeadState mocks base method.
 func (m *MockSyncedData) OnHeadState(newState *state.CachingBeaconState) error {
 	m.ctrl.T.Helper()

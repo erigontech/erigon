@@ -1221,7 +1221,7 @@ func (f *ForkChoiceStore) rejectEnvelopeLocked(blockRoot common.Hash) {
 	}
 	f.dataAvailableEnvelopeRetryMu.Unlock()
 	f.invalidateCachedHead()
-	f.clearSelectedHead()
+	f.selectedHead.Store(nil)
 }
 
 func (f *ForkChoiceStore) IsEnvelopeRejected(blockRoot common.Hash) bool {
@@ -1527,11 +1527,8 @@ func (f *ForkChoiceStore) markPayloadStatus(
 	}
 	if !known || current != effective {
 		f.invalidateCachedHead()
-		if location == payloadInBeaconBlock && effective == execution_client.PayloadStatusValidated {
-			f.selectedHead.Store(nil)
-		} else {
-			f.clearSelectedHead()
-		}
+		// The decision can rule out the published variant; get_head publishes again.
+		f.selectedHead.Store(nil)
 	}
 	return effective
 }
