@@ -139,6 +139,28 @@ func TestRelativeBalanceDelta_SumsBelowReadPoint(t *testing.T) {
 	require.False(t, ok3, "nothing strictly below tx1")
 }
 
+// readBalance resolves relative account-record deltas onto the committed base (the original
+// balance): readFloorRecord skips the relative records so acBalance yields the base, and the
+// deltas are summed on top. This is the resolve-on-read fix — the credit is visible to the reader.
+func TestReadBalance_ResolvesRelativeDeltasOntoCommittedBase(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xBA, 0x1a})
+	acc := accounts.NewAccount()
+	acc.Balance = *uint256.NewInt(100)
+	reader := &staticAccountReader{addr: addr, acc: &acc}
+	ts, vm := newNoMaterializeTS(reader)
+	defer ts.Close()
+
+	flushRelDelta(vm, addr, Version{TxIndex: 1}, *uint256.NewInt(50), BalanceCredit)
+	flushRelDelta(vm, addr, Version{TxIndex: 3}, *uint256.NewInt(30), BalanceCredit)
+	flushRelDelta(vm, addr, Version{TxIndex: 4}, *uint256.NewInt(20), BalanceDebit)
+
+	startNoMaterializeTx(ts, vm, 5)
+	got, _, _, err := readBalance(ts, addr)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(160), got, "100 base + 50 + 30 credits − 20 debit")
+}
+
 // Mirrors Lean rel_commute / relative_read_sound: applying relative deltas in either order resolves
 // to the same absolute value, so concurrent credits/debits to one account do not conflict.
 func TestResolveRelativeBalance_DeltasCommute(t *testing.T) {

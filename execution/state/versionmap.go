@@ -1456,6 +1456,12 @@ func readFloorRecord(vm *VersionMap, addr accounts.Address, txIdx int) (val acco
 		if v.Value.account == nil && (v.Value.selfDestruct || v.Value.createContract) {
 			return true
 		}
+		// Skip a relative balance delta: it is a credit/debit on the balance, not an account
+		// record. The record read resolves existence/nonce/codehash from the real floor below it;
+		// the balance read adds the delta (RelativeBalanceDelta) onto that floor's balance.
+		if v.Value.balanceType != BalanceAbsolute {
+			return true
+		}
 		fk, fv = k, v
 		return false
 	})
