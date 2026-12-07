@@ -597,10 +597,10 @@ func (ts *TransactionState) AddLog(log *types.Log) {
 	ts.NotifyLog(lp)
 }
 
-// GetLogs deep-copies the tx's logs, so the result is safe to hold after the
-// arena reuses the entry.
+// GetLogs copies the tx's logs out of the arena: the receipt's logs, owned by the caller.
+// EndTransaction hands the same objects to the block's logs.
 func (ts *TransactionState) GetLogs(txIndex int, txnHash common.Hash, blockNumber uint64, blockHash common.Hash) types.Logs {
-	logs := ts.logs.forTx(txIndex).Copy()
+	logs := ts.GetRawLogs(txIndex)
 	for _, l := range logs {
 		l.TxHash = txnHash
 		l.BlockHash = blockHash
@@ -612,7 +612,12 @@ func (ts *TransactionState) GetLogs(txIndex int, txnHash common.Hash, blockNumbe
 // GetRawLogs - is like GetLogs, but allow postpone calculation of `txn.Hash()`.
 // Example: if you need filter logs and only then set `txn.Hash()` for filtered logs - then no reason to calc for all transactions.
 func (ts *TransactionState) GetRawLogs(txIndex int) types.Logs {
-	return ts.logs.forTx(txIndex).Copy()
+	tail := ts.logs.forTx(txIndex)
+	logs := tail.Copy()
+	if len(tail) == len(ts.logs.entries)-ts.logs.folded {
+		ts.logs.handed = logs
+	}
+	return logs
 }
 
 func (ts *TransactionState) LogCount() int { return len(ts.logs.entries) }
@@ -2432,8 +2437,12 @@ func (ts *TransactionState) ResetLogs() {
 // journal and refund so a later transaction cannot revert this one's changes.
 // The writes stay in the tx write-set; the caller takes them with FinalizedWrites.
 func (ts *TransactionState) EndTransaction() {
-	ts.blockState.receipts.CommitLogs(ts.logs.entries[ts.logs.folded:])
-	ts.logs.folded = len(ts.logs.entries)
+	logs := ts.logs.handed
+	if len(logs) != len(ts.logs.entries)-ts.logs.folded {
+		logs = ts.logs.entries[ts.logs.folded:].Copy()
+	}
+	ts.blockState.receipts.CommitLogs(logs)
+	ts.logs.folded, ts.logs.handed = len(ts.logs.entries), nil
 	ts.clearJournalAndRefund()
 }
 

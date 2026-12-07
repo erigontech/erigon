@@ -2446,6 +2446,9 @@ type blockExecutor struct {
 	// Multi-version map
 	blockState *state.BlockState
 
+	// The block's receipt logs in order, written only by the in-order finalize.
+	receipts state.ReceiptState
+
 	// Stores the inputs and outputs of the last incarnation of all transactions
 	blockIO *state.VersionedIO
 
@@ -2708,16 +2711,16 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 				return nil, fmt.Errorf("parallel exec: missing finalized receipt for tx %d (task %d) in block %d", txVersion.TxIndex-1, tx-1, be.blockNum)
 			}
 			cumulativeGasUsed = prevRes.Receipt.CumulativeGasUsed
-			firstLogIndex = prevRes.Receipt.FirstLogIndexWithinBlock + uint32(len(prevRes.Receipt.Logs))
 		} else {
 			cumGasUsed, cumBlobGasUsed, logIndexAfterTx, err := rawtemporaldb.ReceiptAsOf(applyTx, txVersion.TxNum)
 			if err != nil {
 				return nil, err
 			}
 			cumulativeGasUsed = cumGasUsed
-			firstLogIndex = logIndexAfterTx
+			be.receipts.ResumeLogIndexAt(logIndexAfterTx)
 			be.blobGasUsed = cumBlobGasUsed
 		}
+		firstLogIndex = be.receipts.LogIndex()
 	}
 
 	if txn := txTask.Tx(); txn != nil {
@@ -2755,9 +2758,12 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 		}
 	}
 
-	_, addReads, finalizeWrites, err := txResult.finalize(cumulativeGasUsed, firstLogIndex, pe.cfg.engine, be.blockState.VersionMap, *stateReader)
+	receipt, addReads, finalizeWrites, err := txResult.finalize(cumulativeGasUsed, firstLogIndex, pe.cfg.engine, be.blockState.VersionMap, *stateReader)
 	if err != nil {
 		return nil, err
+	}
+	if receipt != nil && txVersion.TxIndex >= 0 && !txTask.IsBlockEnd() {
+		be.receipts.CommitLogs(receipt.Logs)
 	}
 	addWrites := finalizeWrites
 

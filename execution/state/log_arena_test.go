@@ -592,3 +592,35 @@ func TestOnLogIndexAcrossReusedTransactionState(t *testing.T) {
 
 	require.Equal(t, []uint{0, 1}, indices)
 }
+
+// The receipt's logs are one set of objects from GetLogs on: the block's logs hold the same
+// ones, and later transactions, which reuse the arena, leave them as they are.
+func TestCommittedReceiptLogsAreTheTxLogs(t *testing.T) {
+	t.Parallel()
+
+	ts := New(nil)
+	ts.WithTxContext(1, 0)
+	lp := ts.AllocLog(common.Address{0x01}, 1, 2)
+	lp.Topics[0] = common.Hash{0xaa}
+	copy(lp.Data, []byte{0x11, 0x22})
+	receipt := &types.Receipt{}
+	receipt.SetLogs(ts.GetLogs(0, common.Hash{0x0b}, 1, common.Hash{0x0c}))
+	ts.StampReceipt(receipt)
+	ts.EndTransaction()
+	committed := receipt.Logs[0]
+	require.Same(t, committed, ts.Logs()[0], "the block's logs hold the receipt's own objects")
+
+	for txIndex := 1; txIndex <= 2; txIndex++ {
+		ts.WithTxContext(1, txIndex)
+		next := ts.AllocLog(common.Address{0x02}, 1, 2)
+		next.Topics[0] = common.Hash{0xbb}
+		copy(next.Data, []byte{0x33, 0x44})
+		ts.EndTransaction()
+		ts.Reset()
+	}
+	require.Same(t, committed, receipt.Logs[0])
+	require.Equal(t, &types.Log{
+		Address: common.Address{0x01}, Topics: []common.Hash{{0xaa}}, Data: []byte{0x11, 0x22},
+		BlockNumber: 1, TxHash: common.Hash{0x0b}, BlockHash: common.Hash{0x0c},
+	}, committed, "later transactions do not touch a committed log")
+}
