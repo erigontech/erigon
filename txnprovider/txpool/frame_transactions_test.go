@@ -74,6 +74,7 @@ type frameValidationBackend struct {
 	dependencies   []*typesproto.H160
 	proxies        []*typesproto.H160
 	creationNonces []*remoteproto.FrameCreationNonce
+	signers        []*remoteproto.FrameSignerDependency
 }
 
 func (b *frameValidationBackend) FrameValidation(ctx context.Context, req *remoteproto.FrameValidationRequest, opts ...grpc.CallOption) (*remoteproto.FrameValidationReply, error) {
@@ -113,6 +114,7 @@ func (b *frameValidationBackend) FrameValidation(ctx context.Context, req *remot
 		Dependencies:      dependencies,
 		CreationNonces:    b.creationNonces,
 		ProxyDependencies: b.proxies,
+		Signers:           b.signers,
 	}, nil
 }
 

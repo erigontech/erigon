@@ -46,7 +46,7 @@ type frameReservation struct {
 	paymasters uint64
 }
 
-// State-dependent rejections expire with state; sender-policy rejections expire when
+// Rejections without a blocker expire with state; sender-policy rejections expire when
 // the conflicting transaction leaves the pool. Cache access and blocker membership
 // checks require p.lock; copied rejection values can be used after unlocking.
 type frameRejection struct {
@@ -408,6 +408,18 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 			Address: address, MinNonce: dependency.MinNonce, MaxNonce: dependency.MaxNonce,
 		})
 	}
+	v.Signers = make([]protocol.FrameSignerDependency, len(reply.Signers))
+	for i, signer := range reply.Signers {
+		if signer == nil || signer.Address.GetHi() == nil {
+			return frameValidationResult{}, errors.New("invalid frame signer dependency")
+		}
+		v.Signers[i] = protocol.FrameSignerDependency{
+			Address:     gointerfaces.ConvertH160toAddress(signer.Address),
+			CodeAllowed: signer.CodeAllowed,
+			Canonical:   signer.Canonical,
+			Paymaster:   signer.Paymaster,
+		}
+	}
 	// Root storage references are derived locally from frame calldata. The RPC
 	// reply records the verifier address so code changes also trigger revalidation.
 	v.RecentRoots = protocol.FrameTransactionRecentRoots(txn.Txn.(*types.FrameTransaction))
@@ -429,7 +441,7 @@ func (p *TxPool) checkFrameSender(txn *TxnSlot, senderID uint64) txpoolcfg.Disca
 	return txpoolcfg.Success
 }
 
-// checkFrameAdmission checks sender exclusivity and any payer reservation under
+// checkFrameAdmission checks sender exclusivity and payer and signer reservations under
 // the pool lock. Restored frames remain parked without a validation result.
 func (p *TxPool) checkFrameAdmission(txn *TxnSlot, found *metaTxn) txpoolcfg.DiscardReason {
 	// Simulation releases the pool lock, so sender conflicts must be checked again.
@@ -452,9 +464,14 @@ func frameMaxFee(txn *TxnSlot) *uint256.Int {
 }
 
 // checkFrameReservation requires the pool lock. Replacements and revalidation
-// reuse slots for proxies they still depend on. If the payer is unchanged,
+// reuse signer and proxy slots they still depend on. If the payer is unchanged,
 // its existing fee reservation counts toward the new one.
 func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation, previous *metaTxn) txpoolcfg.DiscardReason {
+	if reason := p.checkFrameSignerLimits(v, previous); reason != txpoolcfg.NotSet {
+		// Retry after the next state update, even if a signer slot becomes free sooner.
+		p.frameRejections.Add(string(txn.IDHash[:]), frameRejection{generation: p.stateGeneration, reason: reason})
+		return reason
+	}
 	var old *protocol.FrameValidation
 	if previous != nil {
 		old = previous.TxnSlot.frameValidation
@@ -544,6 +561,7 @@ func (p *TxPool) reserveFrame(txn *TxnSlot) {
 	if v == nil {
 		return
 	}
+	p.reserveFrameSigners(v)
 	for _, proxy := range v.ProxyDependencies {
 		p.frameProxyUsers[proxy]++
 	}
@@ -564,6 +582,7 @@ func (p *TxPool) releaseFrame(txn *TxnSlot) {
 	if v == nil {
 		return
 	}
+	p.releaseFrameSigners(v)
 	for _, proxy := range v.ProxyDependencies {
 		if p.frameProxyUsers[proxy] == 1 {
 			delete(p.frameProxyUsers, proxy)
@@ -662,7 +681,7 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 	pendingTime := max(blockTime+p.chainConfig.SecondsPerSlot(), uint64(time.Now().Unix()))
 	pendingSlot := protocol.FrameValidationSlot(head.SlotNumber)
 	touched := make(map[common.Address]struct{})
-	codeChanged := make(map[common.Address]struct{})
+	codeAllowedAfterChange := make(map[common.Address]bool)
 	accountChanges := make(map[common.Address][]byte)
 	nonceSlots := make(map[common.Hash]struct{})
 	rootSlots := make(map[common.Hash]struct{})
@@ -672,8 +691,10 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 			address := gointerfaces.ConvertH160toAddress(change.Address)
 			touched[address] = struct{}{}
 			switch change.Action {
-			case remoteproto.Action_CODE, remoteproto.Action_UPSERT_CODE, remoteproto.Action_REMOVE:
-				codeChanged[address] = struct{}{}
+			case remoteproto.Action_CODE, remoteproto.Action_UPSERT_CODE:
+				codeAllowedAfterChange[address] = types.EcrecoverCodeAllowed(change.Code)
+			case remoteproto.Action_REMOVE:
+				codeAllowedAfterChange[address] = true
 			}
 			if change.Action == remoteproto.Action_UPSERT || change.Action == remoteproto.Action_UPSERT_CODE {
 				accountChanges[address] = change.Data
@@ -724,17 +745,29 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 			continue
 		}
 		keyedNonce := !frame.UsesLegacyNonce()
-		// Helper account changes matter only when code changes. Sender and payer
-		// state can also affect approval or funding. Storage slots and creation
-		// nonces are checked separately below.
+		// Helpers depend on every code change; signers depend only on whether their
+		// code is allowed. Keep these dependencies separate so an address used in both
+		// roles still triggers revalidation on every code change.
+		// Sender and payer state can also affect approval or funding. Storage slots
+		// and creation nonces are checked separately below.
 		for _, dependency := range previous.Dependencies {
-			changed := codeChanged
+			var changed bool
 			if dependency == frame.SenderAddress || dependency == previous.Payer {
-				changed = touched
+				_, changed = touched[dependency]
+			} else {
+				_, changed = codeAllowedAfterChange[dependency]
 			}
-			if _, ok := changed[dependency]; ok {
+			if changed {
 				affected = true
 				break
+			}
+		}
+		if !affected {
+			for _, signer := range previous.Signers {
+				if allowed, changed := codeAllowedAfterChange[signer.Address]; changed && allowed != signer.CodeAllowed {
+					affected = true
+					break
+				}
 			}
 		}
 		if !affected {

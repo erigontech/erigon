@@ -18,6 +18,8 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -193,4 +195,117 @@ func TestCopyValidatorEntriesByIdAllocatesOneBuffer(t *testing.T) {
 		require.NoError(t, err)
 	})
 	require.Less(t, allocs, float64(10), "mallocs for %d ids", len(ids))
+}
+
+func TestResponseValidatorsGoldenBytes(t *testing.T) {
+	const epoch = 10
+	type params struct {
+		slashed                                     bool
+		balance, effective                          uint64
+		eligibility, activation, exit, withdrawable uint64
+	}
+	rows := []params{
+		{false, 31_999_999_999, 32_000_000_000, 5, 20, math.MaxUint64, math.MaxUint64},
+		{false, 32_000_000_001, 32_000_000_000, 0, 0, math.MaxUint64, math.MaxUint64},
+		{true, 31_000_000_000, 31_000_000_000, 0, 0, 5, 100},
+		{false, 0, 0, math.MaxUint64, math.MaxUint64, math.MaxUint64, math.MaxUint64},
+		{false, 17, 16_000_000_000, 0, 0, 3, 8},
+	}
+	validators := solid.NewValidatorSet(len(rows))
+	balances := solid.NewUint64ListSSZ(len(rows))
+	for i, r := range rows {
+		var pubkey [48]byte
+		var credentials [32]byte
+		for j := range pubkey {
+			pubkey[j] = byte(0xa0 + i*7 + j*5)
+		}
+		for j := range credentials {
+			credentials[j] = byte(0x0f + i*11 + j*3)
+		}
+		validators.Append(solid.NewValidatorFromParameters(pubkey, credentials, r.effective, r.slashed, r.eligibility, r.activation, r.exit, r.withdrawable))
+		balances.Append(r.balance)
+	}
+
+	cases := []struct {
+		name                  string
+		ids                   []uint64
+		statuses              []validatorStatus
+		finalized, optimistic bool
+		want                  string
+	}{
+		{name: "all", want: "{\"execution_optimistic\":false,\"finalized\":false,\"data\":[{\"index\":\"0\",\"status\":\"pending_queued\",\"balance\":\"31999999999\",\"validator\":{\"pubkey\":\"0xa0a5aaafb4b9bec3c8cdd2d7dce1e6ebf0f5faff04090e13181d22272c31363b40454a4f54595e63686d72777c81868b\",\"withdrawal_credentials\":\"0x0f1215181b1e2124272a2d303336393c3f4245484b4e5154575a5d606366696c\",\"effective_balance\":\"32000000000\",\"slashed\":false,\"activation_eligibility_epoch\":\"5\",\"activation_epoch\":\"20\",\"exit_epoch\":\"18446744073709551615\",\"withdrawable_epoch\":\"18446744073709551615\"}},{\"index\":\"1\",\"status\":\"active_ongoing\",\"balance\":\"32000000001\",\"validator\":{\"pubkey\":\"0xa7acb1b6bbc0c5cacfd4d9dee3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92\",\"withdrawal_credentials\":\"0x1a1d202326292c2f3235383b3e4144474a4d505356595c5f6265686b6e717477\",\"effective_balance\":\"32000000000\",\"slashed\":false,\"activation_eligibility_epoch\":\"0\",\"activation_epoch\":\"0\",\"exit_epoch\":\"18446744073709551615\",\"withdrawable_epoch\":\"18446744073709551615\"}},{\"index\":\"2\",\"status\":\"exited_slashed\",\"balance\":\"31000000000\",\"validator\":{\"pubkey\":\"0xaeb3b8bdc2c7ccd1d6dbe0e5eaeff4f9fe03080d12171c21262b30353a3f44494e53585d62676c71767b80858a8f9499\",\"withdrawal_credentials\":\"0x25282b2e3134373a3d404346494c4f5255585b5e6164676a6d707376797c7f82\",\"effective_balance\":\"31000000000\",\"slashed\":true,\"activation_eligibility_epoch\":\"0\",\"activation_epoch\":\"0\",\"exit_epoch\":\"5\",\"withdrawable_epoch\":\"100\"}},{\"index\":\"3\",\"status\":\"pending_initialized\",\"balance\":\"0\",\"validator\":{\"pubkey\":\"0xb5babfc4c9ced3d8dde2e7ecf1f6fb00050a0f14191e23282d32373c41464b50555a5f64696e73787d82878c91969ba0\",\"withdrawal_credentials\":\"0x303336393c3f4245484b4e5154575a5d606366696c6f7275787b7e8184878a8d\",\"effective_balance\":\"0\",\"slashed\":false,\"activation_eligibility_epoch\":\"18446744073709551615\",\"activation_epoch\":\"18446744073709551615\",\"exit_epoch\":\"18446744073709551615\",\"withdrawable_epoch\":\"18446744073709551615\"}},{\"index\":\"4\",\"status\":\"withdrawal_possible\",\"balance\":\"17\",\"validator\":{\"pubkey\":\"0xbcc1c6cbd0d5dadfe4e9eef3f8fd02070c11161b20252a2f34393e43484d52575c61666b70757a7f84898e93989da2a7\",\"withdrawal_credentials\":\"0x3b3e4144474a4d505356595c5f6265686b6e7174777a7d808386898c8f929598\",\"effective_balance\":\"16000000000\",\"slashed\":false,\"activation_eligibility_epoch\":\"0\",\"activation_epoch\":\"0\",\"exit_epoch\":\"3\",\"withdrawable_epoch\":\"8\"}}]}\n"},
+		{name: "active", statuses: []validatorStatus{validatorActive}, want: "{\"execution_optimistic\":false,\"finalized\":false,\"data\":[{\"index\":\"1\",\"status\":\"active_ongoing\",\"balance\":\"32000000001\",\"validator\":{\"pubkey\":\"0xa7acb1b6bbc0c5cacfd4d9dee3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92\",\"withdrawal_credentials\":\"0x1a1d202326292c2f3235383b3e4144474a4d505356595c5f6265686b6e717477\",\"effective_balance\":\"32000000000\",\"slashed\":false,\"activation_eligibility_epoch\":\"0\",\"activation_epoch\":\"0\",\"exit_epoch\":\"18446744073709551615\",\"withdrawable_epoch\":\"18446744073709551615\"}}]}\n"},
+		{name: "exited slashed", statuses: []validatorStatus{validatorExitedSlashed}, want: "{\"execution_optimistic\":false,\"finalized\":false,\"data\":[{\"index\":\"2\",\"status\":\"exited_slashed\",\"balance\":\"31000000000\",\"validator\":{\"pubkey\":\"0xaeb3b8bdc2c7ccd1d6dbe0e5eaeff4f9fe03080d12171c21262b30353a3f44494e53585d62676c71767b80858a8f9499\",\"withdrawal_credentials\":\"0x25282b2e3134373a3d404346494c4f5255585b5e6164676a6d707376797c7f82\",\"effective_balance\":\"31000000000\",\"slashed\":true,\"activation_eligibility_epoch\":\"0\",\"activation_epoch\":\"0\",\"exit_epoch\":\"5\",\"withdrawable_epoch\":\"100\"}}]}\n"},
+		{name: "ids", ids: []uint64{4, 1, 4, 99, 0}, want: "{\"execution_optimistic\":false,\"finalized\":false,\"data\":[{\"index\":\"0\",\"status\":\"pending_queued\",\"balance\":\"31999999999\",\"validator\":{\"pubkey\":\"0xa0a5aaafb4b9bec3c8cdd2d7dce1e6ebf0f5faff04090e13181d22272c31363b40454a4f54595e63686d72777c81868b\",\"withdrawal_credentials\":\"0x0f1215181b1e2124272a2d303336393c3f4245484b4e5154575a5d606366696c\",\"effective_balance\":\"32000000000\",\"slashed\":false,\"activation_eligibility_epoch\":\"5\",\"activation_epoch\":\"20\",\"exit_epoch\":\"18446744073709551615\",\"withdrawable_epoch\":\"18446744073709551615\"}},{\"index\":\"1\",\"status\":\"active_ongoing\",\"balance\":\"32000000001\",\"validator\":{\"pubkey\":\"0xa7acb1b6bbc0c5cacfd4d9dee3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92\",\"withdrawal_credentials\":\"0x1a1d202326292c2f3235383b3e4144474a4d505356595c5f6265686b6e717477\",\"effective_balance\":\"32000000000\",\"slashed\":false,\"activation_eligibility_epoch\":\"0\",\"activation_epoch\":\"0\",\"exit_epoch\":\"18446744073709551615\",\"withdrawable_epoch\":\"18446744073709551615\"}},{\"index\":\"4\",\"status\":\"withdrawal_possible\",\"balance\":\"17\",\"validator\":{\"pubkey\":\"0xbcc1c6cbd0d5dadfe4e9eef3f8fd02070c11161b20252a2f34393e43484d52575c61666b70757a7f84898e93989da2a7\",\"withdrawal_credentials\":\"0x3b3e4144474a4d505356595c5f6265686b6e7174777a7d808386898c8f929598\",\"effective_balance\":\"16000000000\",\"slashed\":false,\"activation_eligibility_epoch\":\"0\",\"activation_epoch\":\"0\",\"exit_epoch\":\"3\",\"withdrawable_epoch\":\"8\"}}]}\n"},
+		{name: "empty", statuses: []validatorStatus{validatorWithdrawalDone}, want: "{\"execution_optimistic\":false,\"finalized\":false,\"data\":[]}\n"},
+		{name: "optimistic", optimistic: true, want: "{\"execution_optimistic\":true,\"finalized\":false,\"data\":[{\"index\":\"0\",\"status\":\"pending_queued\",\"balance\":\"31999999999\",\"validator\":{\"pubkey\":\"0xa0a5aaafb4b9bec3c8cdd2d7dce1e6ebf0f5faff04090e13181d22272c31363b40454a4f54595e63686d72777c81868b\",\"withdrawal_credentials\":\"0x0f1215181b1e2124272a2d303336393c3f4245484b4e5154575a5d606366696c\",\"effective_balance\":\"32000000000\",\"slashed\":false,\"activation_eligibility_epoch\":\"5\",\"activation_epoch\":\"20\",\"exit_epoch\":\"18446744073709551615\",\"withdrawable_epoch\":\"18446744073709551615\"}},{\"index\":\"1\",\"status\":\"active_ongoing\",\"balance\":\"32000000001\",\"validator\":{\"pubkey\":\"0xa7acb1b6bbc0c5cacfd4d9dee3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92\",\"withdrawal_credentials\":\"0x1a1d202326292c2f3235383b3e4144474a4d505356595c5f6265686b6e717477\",\"effective_balance\":\"32000000000\",\"slashed\":false,\"activation_eligibility_epoch\":\"0\",\"activation_epoch\":\"0\",\"exit_epoch\":\"18446744073709551615\",\"withdrawable_epoch\":\"18446744073709551615\"}},{\"index\":\"2\",\"status\":\"exited_slashed\",\"balance\":\"31000000000\",\"validator\":{\"pubkey\":\"0xaeb3b8bdc2c7ccd1d6dbe0e5eaeff4f9fe03080d12171c21262b30353a3f44494e53585d62676c71767b80858a8f9499\",\"withdrawal_credentials\":\"0x25282b2e3134373a3d404346494c4f5255585b5e6164676a6d707376797c7f82\",\"effective_balance\":\"31000000000\",\"slashed\":true,\"activation_eligibility_epoch\":\"0\",\"activation_epoch\":\"0\",\"exit_epoch\":\"5\",\"withdrawable_epoch\":\"100\"}},{\"index\":\"3\",\"status\":\"pending_initialized\",\"balance\":\"0\",\"validator\":{\"pubkey\":\"0xb5babfc4c9ced3d8dde2e7ecf1f6fb00050a0f14191e23282d32373c41464b50555a5f64696e73787d82878c91969ba0\",\"withdrawal_credentials\":\"0x303336393c3f4245484b4e5154575a5d606366696c6f7275787b7e8184878a8d\",\"effective_balance\":\"0\",\"slashed\":false,\"activation_eligibility_epoch\":\"18446744073709551615\",\"activation_epoch\":\"18446744073709551615\",\"exit_epoch\":\"18446744073709551615\",\"withdrawable_epoch\":\"18446744073709551615\"}},{\"index\":\"4\",\"status\":\"withdrawal_possible\",\"balance\":\"17\",\"validator\":{\"pubkey\":\"0xbcc1c6cbd0d5dadfe4e9eef3f8fd02070c11161b20252a2f34393e43484d52575c61666b70757a7f84898e93989da2a7\",\"withdrawal_credentials\":\"0x3b3e4144474a4d505356595c5f6265686b6e7174777a7d808386898c8f929598\",\"effective_balance\":\"16000000000\",\"slashed\":false,\"activation_eligibility_epoch\":\"0\",\"activation_epoch\":\"0\",\"exit_epoch\":\"3\",\"withdrawable_epoch\":\"8\"}}]}\n"},
+		{name: "finalized", finalized: true, statuses: []validatorStatus{validatorPending}, want: "{\"execution_optimistic\":false,\"finalized\":true,\"data\":[{\"index\":\"0\",\"status\":\"pending_queued\",\"balance\":\"31999999999\",\"validator\":{\"pubkey\":\"0xa0a5aaafb4b9bec3c8cdd2d7dce1e6ebf0f5faff04090e13181d22272c31363b40454a4f54595e63686d72777c81868b\",\"withdrawal_credentials\":\"0x0f1215181b1e2124272a2d303336393c3f4245484b4e5154575a5d606366696c\",\"effective_balance\":\"32000000000\",\"slashed\":false,\"activation_eligibility_epoch\":\"5\",\"activation_epoch\":\"20\",\"exit_epoch\":\"18446744073709551615\",\"withdrawable_epoch\":\"18446744073709551615\"}},{\"index\":\"3\",\"status\":\"pending_initialized\",\"balance\":\"0\",\"validator\":{\"pubkey\":\"0xb5babfc4c9ced3d8dde2e7ecf1f6fb00050a0f14191e23282d32373c41464b50555a5f64696e73787d82878c91969ba0\",\"withdrawal_credentials\":\"0x303336393c3f4245484b4e5154575a5d606366696c6f7275787b7e8184878a8d\",\"effective_balance\":\"0\",\"slashed\":false,\"activation_eligibility_epoch\":\"18446744073709551615\",\"activation_epoch\":\"18446744073709551615\",\"exit_epoch\":\"18446744073709551615\",\"withdrawable_epoch\":\"18446744073709551615\"}}]}\n"},
+		{name: "finalized optimistic", finalized: true, optimistic: true, ids: []uint64{2}, want: "{\"execution_optimistic\":true,\"finalized\":true,\"data\":[{\"index\":\"2\",\"status\":\"exited_slashed\",\"balance\":\"31000000000\",\"validator\":{\"pubkey\":\"0xaeb3b8bdc2c7ccd1d6dbe0e5eaeff4f9fe03080d12171c21262b30353a3f44494e53585d62676c71767b80858a8f9499\",\"withdrawal_credentials\":\"0x25282b2e3134373a3d404346494c4f5255585b5e6164676a6d707376797c7f82\",\"effective_balance\":\"31000000000\",\"slashed\":true,\"activation_eligibility_epoch\":\"0\",\"activation_epoch\":\"0\",\"exit_epoch\":\"5\",\"withdrawable_epoch\":\"100\"}}]}\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			responseValidators(rec, tc.ids, tc.statuses, epoch, balances, validators, tc.finalized, tc.optimistic)
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+			require.Equal(t, tc.want, rec.Body.String())
+		})
+	}
+}
+
+type failingResponseWriter struct {
+	discardResponseWriter
+	onWrite func()
+}
+
+func (f failingResponseWriter) Write([]byte) (int, error) {
+	f.onWrite()
+	return 0, errors.New("connection closed")
+}
+
+func TestResponseValidatorsStopsAtFirstWriteError(t *testing.T) {
+	const count = 1000
+	validators := solid.NewValidatorSetWithLength(count, count, false)
+	balances := solid.NewUint64ListSSZ(count)
+	for range count {
+		balances.Append(0)
+	}
+	var pulled, pulledAtFailure int
+	entries := func(yield func(validatorEntry) bool) {
+		for e := range validatorEntries(nil, balances, validators) {
+			pulled++
+			if !yield(e) {
+				return
+			}
+		}
+	}
+	w := failingResponseWriter{discardResponseWriter{http.Header{}}, func() { pulledAtFailure = pulled }}
+
+	responseValidatorEntries(w, entries, nil, 0, false, false)
+
+	require.Less(t, pulledAtFailure, count, "the response fits in the write buffer")
+	require.Equal(t, pulledAtFailure, pulled, "pulled entries after a failed write")
+}
+
+func TestValidatorListEndpointsLimitBody(t *testing.T) {
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	padding := strings.Repeat(" ", maxValidatorIdsRequestSize)
+	for path, value := range map[string]string{
+		"/eth/v1/beacon/rewards/attestations/1":          "[]",
+		"/eth/v1/beacon/rewards/sync_committee/head":     "[]",
+		"/eth/v1/beacon/states/head/validators":          "{}",
+		"/eth/v1/beacon/states/head/validator_balances":  "[]",
+		"/eth/v1/validator/liveness/0":                   "[]",
+		"/eth/v1/validator/duties/attester/0":            `["0"]`,
+		"/eth/v1/validator/duties/sync/0":                `["0"]`,
+		"/eth/v1/validator/sync_committee_subscriptions": "[]",
+	} {
+		t.Run(path, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(value+padding))
+			handler.mux.ServeHTTP(recorder, request)
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			require.Contains(t, recorder.Body.String(), "request body too large")
+		})
+	}
 }

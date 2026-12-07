@@ -1,6 +1,6 @@
 participants:
   - cl_type: lighthouse
-    cl_image: ethpandaops/lighthouse:glamsterdam-devnet-8
+    cl_image: ethpandaops/lighthouse:unstable-da4b294
     el_type: erigon
     el_image: test/erigon:current
     el_log_level: "debug"
@@ -17,7 +17,7 @@ participants:
     el_extra_params: ["--experimental.bal"]
     use_separate_vc: true
     vc_type: lighthouse
-    vc_image: ethpandaops/lighthouse:glamsterdam-devnet-8
+    vc_image: ethpandaops/lighthouse:unstable-da4b294
     count: 1
 global_log_level: 'debug'
 network_params:

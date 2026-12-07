@@ -17,6 +17,7 @@
 package handler
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/hex"
@@ -30,7 +31,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
@@ -45,12 +45,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 )
-
-var stringsBuilderPool = &sync.Pool{
-	New: func() any {
-		return new(strings.Builder)
-	},
-}
 
 type validatorStatus int
 
@@ -276,7 +270,7 @@ func (a *ApiHandler) PostEthV1BeaconStatesValidators(w http.ResponseWriter, r *h
 	}
 
 	var req validatorsRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeValidatorIdsBody(w, r, &req); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
@@ -525,7 +519,7 @@ func (a *ApiHandler) PostEthV1BeaconValidatorsBalances(w http.ResponseWriter, r 
 
 	validatorIds := []string{}
 	// read from request body
-	if err := json.NewDecoder(r.Body).Decode(&validatorIds); err != nil {
+	if err := decodeValidatorIdsBody(w, r, &validatorIds); err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
@@ -666,70 +660,64 @@ func responseValidators(w http.ResponseWriter, filterIndicies []uint64, filterSt
 }
 
 func responseValidatorEntries(w http.ResponseWriter, entries iter.Seq[validatorEntry], filterStatuses []validatorStatus, stateEpoch uint64, finalized bool, optimistic bool) {
-	// todo: refactor this function
-	b := stringsBuilderPool.Get().(*strings.Builder)
-	defer func() {
-		b.Reset()
-		stringsBuilderPool.Put(b)
-	}()
-
-	var isOptimistic string = "false"
-	if optimistic {
-		isOptimistic = "true"
-	}
-	if _, err := b.WriteString("{\"execution_optimistic\":" + isOptimistic + ",\"finalized\":" + strconv.FormatBool(finalized) + ",\"data\":"); err != nil {
-		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
-		return
-	}
-	b.WriteString("[")
+	w.Header().Set("Content-Type", "application/json")
+	out := bufio.NewWriterSize(w, 64<<10)
+	buf := make([]byte, 0, 1024)
+	buf = append(buf, `{"execution_optimistic":`...)
+	buf = strconv.AppendBool(buf, optimistic)
+	buf = append(buf, `,"finalized":`...)
+	buf = strconv.AppendBool(buf, finalized)
+	buf = append(buf, `,"data":[`...)
+	// bufio.Writer errors are sticky: Flush returns the error of any earlier failed write.
+	_, _ = out.Write(buf)
 	first := true
-	var err error
-	appendValidator := func(i int, v solid.ValidatorView, balance uint64) bool {
-		// "{\"index\":\"%d\",\"status\":\"%s\",\"balance\":\"%d\",\"validator\":{\"pubkey\":\"0x%x\",\"withdrawal_credentials\":\"0x%x\",\"effective_balance\":\"%d\",\"slashed\":%t,\"activation_eligibility_epoch\":\"%d\",\"activation_epoch\":\"%d\",\"exit_epoch\":\"%d\",\"withdrawable_epoch\":\"%d\"}}"
-		status := validatorStatusFromValidator(v, stateEpoch, balance)
-		if shouldStatusBeFiltered(status, filterStatuses) {
-			return true
-		}
-		if !first {
-			if _, err = b.WriteString(","); err != nil {
-				return false
-			}
-		}
-		first = false
-		// if _, err = b.WriteString(fmt.Sprintf(validatorJsonTemplate, i, status.String(), balances.Get(i), v.PublicKey(), v.WithdrawalCredentials(), v.EffectiveBalance(), v.Slashed(), v.ActivationEligibilityEpoch(), v.ActivationEpoch(), v.ExitEpoch(), v.WithdrawableEpoch())); err != nil {
-		// 	return false
-		// }
-		if _, err = b.WriteString("{\"index\":\"" + strconv.FormatUint(uint64(i), 10) +
-			"\",\"status\":\"" + status.String() +
-			"\",\"balance\":\"" + strconv.FormatUint(balance, 10) +
-			"\",\"validator\":{\"pubkey\":\"" + common.Bytes48(v.PublicKey()).Hex() +
-			"\",\"withdrawal_credentials\":\"" + v.WithdrawalCredentials().Hex() +
-			"\",\"effective_balance\":\"" + strconv.FormatUint(v.EffectiveBalance(), 10) +
-			"\",\"slashed\":" + strconv.FormatBool(v.Slashed()) +
-			",\"activation_eligibility_epoch\":\"" + strconv.FormatUint(v.ActivationEligibilityEpoch(), 10) +
-			"\",\"activation_epoch\":\"" + strconv.FormatUint(v.ActivationEpoch(), 10) +
-			"\",\"exit_epoch\":\"" + strconv.FormatUint(v.ExitEpoch(), 10) +
-			"\",\"withdrawable_epoch\":\"" + strconv.FormatUint(v.WithdrawableEpoch(), 10) + "\"}}"); err != nil {
-			return false
-		}
-
-		return true
-	}
 	for e := range entries {
-		if !appendValidator(e.index, e.validator, e.balance) {
+		status := validatorStatusFromValidator(e.validator, stateEpoch, e.balance)
+		if shouldStatusBeFiltered(status, filterStatuses) {
+			continue
+		}
+		buf = appendValidatorJSON(buf[:0], e, status, !first)
+		first = false
+		if _, err := out.Write(buf); err != nil {
 			break
 		}
 	}
-	if err != nil {
-		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
-		return
-	}
-	_, err = b.WriteString("]}\n")
-
-	w.Header().Set("Content-Type", "application/json")
-	if _, err := w.Write([]byte(b.String())); err != nil {
+	_, _ = out.WriteString("]}\n")
+	if err := out.Flush(); err != nil {
 		log.Error("failed to write response", "err", err)
 	}
+}
+
+func appendValidatorJSON(dst []byte, e validatorEntry, status validatorStatus, comma bool) []byte {
+	v := e.validator
+	if comma {
+		dst = append(dst, ',')
+	}
+	dst = append(dst, `{"index":"`...)
+	dst = strconv.AppendUint(dst, uint64(e.index), 10)
+	dst = append(dst, `","status":"`...)
+	dst = append(dst, status.String()...)
+	dst = append(dst, `","balance":"`...)
+	dst = strconv.AppendUint(dst, e.balance, 10)
+	dst = append(dst, `","validator":{"pubkey":"0x`...)
+	pubkey := v.PublicKey()
+	dst = hex.AppendEncode(dst, pubkey[:])
+	dst = append(dst, `","withdrawal_credentials":"0x`...)
+	credentials := v.WithdrawalCredentials()
+	dst = hex.AppendEncode(dst, credentials[:])
+	dst = append(dst, `","effective_balance":"`...)
+	dst = strconv.AppendUint(dst, v.EffectiveBalance(), 10)
+	dst = append(dst, `","slashed":`...)
+	dst = strconv.AppendBool(dst, v.Slashed())
+	dst = append(dst, `,"activation_eligibility_epoch":"`...)
+	dst = strconv.AppendUint(dst, v.ActivationEligibilityEpoch(), 10)
+	dst = append(dst, `","activation_epoch":"`...)
+	dst = strconv.AppendUint(dst, v.ActivationEpoch(), 10)
+	dst = append(dst, `","exit_epoch":"`...)
+	dst = strconv.AppendUint(dst, v.ExitEpoch(), 10)
+	dst = append(dst, `","withdrawable_epoch":"`...)
+	dst = strconv.AppendUint(dst, v.WithdrawableEpoch(), 10)
+	return append(dst, `"}}`...)
 }
 
 func responseValidator(idx uint64, stateEpoch uint64, balances solid.Uint64ListSSZ, validators *solid.ValidatorSet, finalized bool, optimistic bool) (*beaconhttp.BeaconResponse, error) {
@@ -881,8 +869,17 @@ func (a *ApiHandler) GetEthV1ValidatorIdentities(w http.ResponseWriter, r *http.
 	return a.validatorIdentities(r, nil)
 }
 
-// maxValidatorIdsRequestSize is the body limit of the id-list endpoints in builder.go and epbs.go.
-const maxValidatorIdsRequestSize = 1 << 20
+// maxValidatorIdsRequestSize is the body limit of the endpoints that take a list of validators. It fits about
+// 80k public keys or 800k indices.
+const maxValidatorIdsRequestSize = 8 << 20
+
+func decodeValidatorIdsBody(w http.ResponseWriter, r *http.Request, v any) error {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxValidatorIdsRequestSize))
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(body, v)
+}
 
 func (a *ApiHandler) PostEthV1ValidatorIdentities(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxValidatorIdsRequestSize))

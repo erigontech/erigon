@@ -173,21 +173,21 @@ func (api *OtterscanAPIImpl) runTracer(ctx context.Context, tx kv.TemporalTx, ha
 	}
 	engine := api.engine()
 
-	ibs, blockCtx, _, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, int(txIndex))
+	ts, blockCtx, _, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, int(txIndex))
 	if err != nil {
 		return nil, err
 	}
-	defer ibs.Close()
-	ibs.SetNoConflictDetection()
-	api.shareCodeByHash(ibs)
+	defer ts.Close()
+	ts.SetNoConflictDetection()
+	api.shareCodeByHash(ts)
 
-	msg, txCtx, err := transactions.ComputeTxContext(ibs, rules, signer, block, int(txIndex))
+	msg, txCtx, err := transactions.ComputeTxContext(ts, rules, signer, block, int(txIndex))
 	if err != nil {
 		return nil, err
 	}
 
 	if tracer != nil {
-		ibs.SetHooks(tracer.Hooks)
+		ts.SetHooks(tracer.Hooks)
 	}
 	var vmConfig vm.Config
 	if tracer == nil {
@@ -195,7 +195,7 @@ func (api *OtterscanAPIImpl) runTracer(ctx context.Context, tx kv.TemporalTx, ha
 	} else {
 		vmConfig = vm.Config{Tracer: tracer.Hooks}
 	}
-	vmenv := vm.NewEVM(blockCtx, txCtx, ibs, chainConfig, vmConfig)
+	vmenv := vm.NewEVM(blockCtx, txCtx, ts, chainConfig, vmConfig)
 
 	if tracer != nil && tracer.Hooks.OnTxStart != nil {
 		tracer.Hooks.OnTxStart(vmenv.GetVMContext(), txn, msg.From())
