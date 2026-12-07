@@ -394,18 +394,17 @@ func RewriteDiffSet(tx kv.RwTx, blockNumber uint64, hash common.Hash, first map[
 	if err != nil || !found {
 		return err
 	}
-	updated := make([]byte, 0, len(data))
-	rest := data
+	// Delay copying untouched fields so a clear with no matching entries needs no output buffer.
+	var updated []byte
+	var fieldEnd, copyFrom int
 	for domain := range kv.DomainLen {
-		n := binary.BigEndian.Uint32(rest)
-		field := rest[:4+n]
-		rest = rest[4+n:]
+		fieldStart := fieldEnd
+		fieldEnd += 4 + int(binary.BigEndian.Uint32(data[fieldStart:]))
 		from, replace := first[domain]
 		if !replace {
-			updated = append(updated, field...)
 			continue
 		}
-		stored := DeserializeDiffSet(field[4:])
+		stored := DeserializeDiffSet(data[fieldStart+4 : fieldEnd])
 		entries := slices.DeleteFunc(stored, func(entry kv.DomainEntryDiff) bool {
 			step := kv.Step(^binary.BigEndian.Uint64([]byte(entry.Key[len(entry.Key)-8:])))
 			return from <= step && step <= last
@@ -413,11 +412,19 @@ func RewriteDiffSet(tx kv.RwTx, blockNumber uint64, hash common.Hash, first map[
 		if writes != nil && writes.Diffs[domain].Len() > 0 {
 			entries = MergeDiffSets(entries, writes.Diffs[domain].GetDiffSet())
 		} else if len(entries) == len(stored) {
-			updated = append(updated, field...)
 			continue
 		}
+		if updated == nil {
+			updated = make([]byte, 0, len(data))
+		}
+		updated = append(updated, data[copyFrom:fieldStart]...)
 		updated = appendDomainDiff(updated, entries)
+		copyFrom = fieldEnd
 	}
+	if updated == nil {
+		return nil
+	}
+	updated = append(updated, data[copyFrom:]...)
 	if bytes.Equal(updated, data) {
 		return nil
 	}

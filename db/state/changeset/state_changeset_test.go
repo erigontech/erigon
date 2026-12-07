@@ -235,13 +235,17 @@ func TestRewriteDiffSetReplacesSelectedSteps(t *testing.T) {
 
 	var stored, writes changeset.StateChangeSet
 	addEntries(&stored.Diffs[kv.ReceiptDomain], "a", map[kv.Step]byte{0: 10, 1: 11, 2: 12, 3: 13, 4: 14})
-	stored.Diffs[kv.AccountsDomain].DomainUpdate([]byte("a"), 1, []byte{9})
+	stored.Diffs[kv.StorageDomain].DomainUpdate([]byte("a"), 2, []byte{8})
+	unselected := []kv.Domain{kv.AccountsDomain, kv.CodeDomain, kv.RCacheDomain}
+	for _, domain := range unselected {
+		stored.Diffs[domain].DomainUpdate([]byte("a"), 1, []byte{byte(domain)})
+	}
 	require.NoError(t, changeset.WriteDiffSet(tx, block, hash, &stored))
 
 	addEntries(&writes.Diffs[kv.ReceiptDomain], "b", map[kv.Step]byte{1: 21, 2: 22})
 	addEntries(&writes.Diffs[kv.ReceiptDomain], "a", map[kv.Step]byte{3: 23})
 	writes.Diffs[kv.AccountsDomain].DomainUpdate([]byte("a"), 1, []byte{99})
-	first := map[kv.Domain]kv.Step{kv.ReceiptDomain: 1}
+	first := map[kv.Domain]kv.Step{kv.StorageDomain: 2, kv.ReceiptDomain: 1}
 	require.NoError(t, changeset.RewriteDiffSet(tx, block, hash, first, 2, &writes))
 
 	diffs, found, err := changeset.ReadDiffSet(tx, block, hash)
@@ -251,7 +255,10 @@ func TestRewriteDiffSetReplacesSelectedSteps(t *testing.T) {
 	addEntries(&want, "a", map[kv.Step]byte{0: 10, 3: 23, 4: 14})
 	addEntries(&want, "b", map[kv.Step]byte{1: 21, 2: 22})
 	require.Equal(t, want.GetDiffSet(), diffs[kv.ReceiptDomain])
-	require.Equal(t, stored.Diffs[kv.AccountsDomain].GetDiffSet(), diffs[kv.AccountsDomain])
+	require.Empty(t, diffs[kv.StorageDomain])
+	for _, domain := range unselected {
+		require.Equal(t, stored.Diffs[domain].GetDiffSet(), diffs[domain], domain)
+	}
 }
 
 func TestRewriteDiffSetSkipsPrunedBlock(t *testing.T) {
