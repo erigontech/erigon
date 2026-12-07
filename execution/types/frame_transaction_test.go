@@ -83,12 +83,13 @@ func TestFrameTransactionRejectsNonceKeyList(t *testing.T) {
 	require.Error(t, checkTxnShape(encoded))
 }
 
-func TestFrameTransactionRejectsExhaustedNonceOnDecode(t *testing.T) {
+func TestFrameTransactionExhaustedNonce(t *testing.T) {
 	tx := &FrameTransaction{Nonce: math.MaxUint64, Frames: []Frame{{}}, BlobVersionedHashes: []common.Hash{{1}}}
 	var bare bytes.Buffer
 	require.NoError(t, tx.MarshalBinary(&bare))
-	_, err := DecodeTransaction(bare.Bytes())
-	require.ErrorContains(t, err, "nonce has max value")
+	decoded, err := DecodeTransaction(bare.Bytes())
+	require.NoError(t, err)
+	require.ErrorContains(t, decoded.(*FrameTransaction).Validate(), "nonce has max value")
 
 	wrapper := FrameTxWrapper{FrameTransaction: tx, WrapperVersion: 1, Blobs: Blobs{{}}, Commitments: BlobKzgs{{}}, Proofs: make(KZGProofs, 128)}
 	var network bytes.Buffer

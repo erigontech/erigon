@@ -952,17 +952,12 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 }
 
 func (emt *ExecModuleTester) waitForTxPoolStartup(timeout time.Duration) {
-	ctx, cancel := context.WithTimeout(emt.Ctx, timeout)
-	defer cancel()
-	for !emt.TxPool.Started() {
-		if err := common.Sleep(ctx, time.Millisecond); err != nil {
-			err = fmt.Errorf("transaction pool did not finish startup: %w", err)
-			if emt.tb == nil {
-				emt.Close()
-				panic(err)
-			}
-			emt.tb.Fatal(err)
+	if err := txpoolwait.WaitForStartup(emt.Ctx, emt.TxPool, timeout); err != nil {
+		if emt.tb == nil {
+			emt.Close()
+			panic(err)
 		}
+		emt.tb.Fatal(err)
 	}
 }
 

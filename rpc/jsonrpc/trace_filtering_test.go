@@ -1082,3 +1082,19 @@ func TestCallBlockRewardIgnoresCanonicalWritesUnderTimeOverride(t *testing.T) {
 	require.Equal(t, common.Hash{}, common.BytesToHash(engine.result),
 		"reward must see empty storage when the override skips the conditional writes")
 }
+
+func TestTraceFilterRejectsUnknownTracerConfigMemberWithoutTxs(t *testing.T) {
+	m := execmoduletester.New(t)
+	generated, err := m.GenerateChain(3, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(generated))
+	api := newTraceApiForTest(m)
+	from, to := rpc.BlockNumber(1), rpc.BlockNumber(3)
+	tracerConfig := json.RawMessage(`{"includePrecompile":true}`)
+	stream := jsonstream.New(nil)
+	err = api.Filter(m.Ctx, TraceFilterRequest{FromBlock: &from, ToBlock: &to}, &config.TraceConfig{TracerConfig: &tracerConfig}, stream)
+	var rpcErr rpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+	require.Empty(t, stream.Buffer())
+}

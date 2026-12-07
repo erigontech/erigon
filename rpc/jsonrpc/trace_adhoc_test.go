@@ -2709,6 +2709,7 @@ func TestTraceCallManyReportsFailingItemIndex(t *testing.T) {
 		"chainId":    {call(`,"chainId":"0x1"`), rpc.ErrCodeInvalidParams},
 		"conversion": {call(`,"blobVersionedHashes":[]`), rpc.ErrCodeInvalidParams},
 		"execution":  {call(`,"gas":"0x1"`), rpc.ErrCodeIntrinsicGas},
+		"init code":  {fmt.Sprintf(`{"input":%q}`, hexutil.Encode(make([]byte, params.MaxInitCodeSize+1))), rpc.ErrCodeMaxInitCodeSizeExceeded},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bundle := json.RawMessage(fmt.Sprintf(`[[%s,["trace"]],[%s,["trace"]],[%s,["trace"]]]`, call(""), tc.failing, call("")))
@@ -3894,4 +3895,27 @@ func TestTraceCallConfigUnknownMemberErrorIsBounded(t *testing.T) {
 	err := json.Unmarshal([]byte(in), &c)
 	require.Error(t, err)
 	require.Less(t, len(err.Error()), 256)
+}
+
+func TestTraceCallConfigRejectsUnknownTracerConfigMember(t *testing.T) {
+	var c TraceCallConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"tracerConfig":{"includePrecompile":true}}`), &c))
+	_, err := parseOeTracerConfig((*config.TraceConfig)(&c))
+	require.Error(t, err, "a misspelled tracerConfig member is silently ignored")
+	var rpcErr rpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+}
+
+func TestTraceCallConfigAcceptsKnownTracerConfigMember(t *testing.T) {
+	for _, in := range []string{
+		`{"tracerConfig":{"includePrecompiles":true}}`,
+		`{"tracerConfig":{"IncludePrecompiles":true}}`,
+	} {
+		var c TraceCallConfig
+		require.NoError(t, json.Unmarshal([]byte(in), &c), in)
+		cfg, err := parseOeTracerConfig((*config.TraceConfig)(&c))
+		require.NoError(t, err, in)
+		require.True(t, cfg.IncludePrecompiles, in)
+	}
 }

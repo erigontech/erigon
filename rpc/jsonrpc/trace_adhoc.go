@@ -326,6 +326,9 @@ func parseOeTracerConfig(traceConfig *config.TraceConfig) (OeTracerConfig, error
 		return OeTracerConfig{}, nil
 	}
 
+	if err := checkOverrideKeys(*traceConfig.TracerConfig, reflect.TypeFor[OeTracerConfig](), "tracerConfig"); err != nil {
+		return OeTracerConfig{}, &rpc.InvalidParamsError{Message: err.Error()}
+	}
 	var config OeTracerConfig
 	if err := json.Unmarshal(*traceConfig.TracerConfig, &config); err != nil {
 		return OeTracerConfig{}, err

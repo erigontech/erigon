@@ -196,7 +196,7 @@ func (tx *FrameTransaction) ExpiryFrame() *Frame {
 // Validate checks structure, gas limits and native proofs without reading state.
 // Authorization, nonce consumption and payment are checked during frame execution.
 func (tx *FrameTransaction) Validate() error {
-	if err := tx.validateNonce(); err != nil {
+	if err := tx.ValidateNonce(); err != nil {
 		return err
 	}
 	if len(tx.Frames) == 0 || len(tx.Frames) > FrameMaxCount {
@@ -413,13 +413,11 @@ func (tx *FrameTransaction) AsMessage(_ Signer, baseFee *uint256.Int, rules *cha
 }
 
 func (tx *FrameTransaction) DecodeRLP(s *rlp.Stream) error {
-	if err := s.Decode((*frameTransactionRLP)(tx)); err != nil {
-		return err
-	}
-	return tx.validateNonce()
+	return s.Decode((*frameTransactionRLP)(tx))
 }
 
-func (tx *FrameTransaction) validateNonce() error {
+// ValidateNonce checks that the sender nonce can be incremented.
+func (tx *FrameTransaction) ValidateNonce() error {
 	if tx.Nonce == math.MaxUint64 {
 		return errors.New("nonce has max value")
 	}
