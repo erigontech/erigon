@@ -1341,6 +1341,7 @@ type APIImpl struct {
 	headLogsFill                singleflight.Group
 	headBlockFull               atomic.Pointer[ethapi.RPCBlock]
 	headBlockHashes             atomic.Pointer[ethapi.RPCBlock]
+	headBlockFill               singleflight.Group
 }
 
 // NewEthAPI returns APIImpl instance

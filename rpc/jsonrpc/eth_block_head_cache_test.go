@@ -18,11 +18,15 @@ package jsonrpc
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 
+	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/rpc"
@@ -105,6 +109,55 @@ func TestGetBlockByNumberBelowHeadIsNotCached(t *testing.T) {
 	_, err = api.GetBlockByHash(m.Ctx, rpc.BlockNumberOrHashWithHash(chainBlock(t, m, 1).Hash(), false), true)
 	require.NoError(t, err)
 	require.Nil(t, api.headBlockCache(true).Load())
+}
+
+// TestGetBlockByNumberLatestConcurrentQueriesShareOneFill pins that concurrent queries on a new
+// head block wait for one fill of the cache instead of each building and encoding the block.
+func TestGetBlockByNumberLatestConcurrentQueriesShareOneFill(t *testing.T) {
+	t.Parallel()
+	m := newHeadBlockTestChain(t, 2)
+	for _, fullTx := range []bool{true, false} {
+		t.Run(fmt.Sprintf("fullTx=%t", fullTx), func(t *testing.T) {
+			api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+			const n = 16
+			results := make([]*ethapi.RPCBlock, n)
+			var start, done sync.WaitGroup
+			start.Add(1)
+			for i := range n {
+				done.Go(func() {
+					start.Wait()
+					res, err := api.GetBlockByNumber(m.Ctx, rpc.LatestBlockNumber, fullTx)
+					assert.NoError(t, err)
+					results[i] = res
+				})
+			}
+			start.Done()
+			done.Wait()
+
+			for _, res := range results {
+				require.Same(t, results[0], res)
+			}
+		})
+	}
+}
+
+// TestGetBlockByNumberHeadFillKeepsNewerHead pins that a query that still sees an older head does
+// not replace a cached newer head.
+func TestGetBlockByNumberHeadFillKeepsNewerHead(t *testing.T) {
+	t.Parallel()
+	m := newHeadBlockTestChain(t, 2)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	newer := ethapi.RPCMarshalBlock(chainBlock(t, m, 2), true, true)
+	newer.Number = new(hexutil.U256(*uint256.NewInt(3)))
+	newer.Hash = &common.Hash{0xaa}
+	require.NoError(t, newer.PreEncode())
+	api.headBlockCache(true).Store(newer)
+
+	got, err := api.GetBlockByNumber(m.Ctx, rpc.LatestBlockNumber, true)
+	require.NoError(t, err)
+	require.Equal(t, chainBlock(t, m, 2).Hash(), *got.Hash)
+	require.Equal(t, common.Hash{0xaa}, *api.headBlockCache(true).Load().Hash)
 }
 
 // TestGetBlockByNumberLatestAfterReorg pins that the cached head is not served once a reorg

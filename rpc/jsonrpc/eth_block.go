@@ -23,6 +23,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/holiman/uint256"
+
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -217,7 +219,6 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 	defer tx.Rollback()
 
 	var b *types.Block
-	var isHead bool
 	if number == rpc.PendingBlockNumber {
 		b, err = api.blockByNumber(ctx, number, tx)
 		if err != nil {
@@ -234,9 +235,11 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 		if err := api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum); err != nil {
 			return nil, err
 		}
-		isHead = latest || number == rpc.LatestBlockNumber
 		if head := api.headBlockCache(fullTx).Load(); head != nil && *head.Hash == hash {
 			return head, nil
+		}
+		if latest || number == rpc.LatestBlockNumber {
+			return api.fillHeadBlock(ctx, tx, hash, blockNum, fullTx)
 		}
 		b, err = api.readBlock(ctx, tx, hash, blockNum, true)
 		if err != nil {
@@ -256,14 +259,53 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 	if number == rpc.PendingBlockNumber {
 		response.MarkPending()
 	}
-	if isHead {
+	return response, nil
+}
+
+// fillHeadBlock builds and caches the head block once for all the concurrent queries that miss it.
+func (api *APIImpl) fillHeadBlock(ctx context.Context, tx kv.TemporalTx, hash common.Hash, blockNum uint64, fullTx bool) (*ethapi.RPCBlock, error) {
+	v, err, _ := api.headBlockFill.Do(fmt.Sprintf("%x-%t", hash, fullTx), func() (any, error) {
+		cache := api.headBlockCache(fullTx)
+		if head := cache.Load(); head != nil && *head.Hash == hash {
+			return head, nil
+		}
+		// Callers that share the fill must not fail because the first one was cancelled.
+		ctx := context.WithoutCancel(ctx)
+		b, err := api.readBlock(ctx, tx, hash, blockNum, true)
+		if err != nil || b == nil {
+			return (*ethapi.RPCBlock)(nil), err
+		}
+		response, err := api.marshalBlock(ctx, tx, b, fullTx, true)
+		if err != nil {
+			return nil, err
+		}
 		if err := response.PreEncode(); err != nil {
 			return nil, err
 		}
-		api.headBlockCache(fullTx).Store(response)
+		publishHeadBlock(cache, response, blockNum)
+		return response, nil
+	})
+	if errors.As(err, &rpc.BlockNotFoundErr{}) {
+		return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
 	}
+	if err != nil {
+		return nil, err
+	}
+	return v.(*ethapi.RPCBlock), nil
+}
 
-	return response, nil
+// publishHeadBlock caches head unless a newer block is already cached: a query whose transaction
+// still sees an older head must not replace it.
+func publishHeadBlock(cache *atomic.Pointer[ethapi.RPCBlock], head *ethapi.RPCBlock, blockNum uint64) {
+	for {
+		prev := cache.Load()
+		if prev != nil && (*uint256.Int)(prev.Number).GtUint64(blockNum) {
+			return
+		}
+		if cache.CompareAndSwap(prev, head) {
+			return
+		}
+	}
 }
 
 // headBlockCache holds the latest block as eth_getBlockByNumber and eth_getBlockByHash return it,
