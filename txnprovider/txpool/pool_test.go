@@ -4072,26 +4072,35 @@ func TestRemoteCopyRechecksAccountSlotsAfterEviction(t *testing.T) {
 }
 
 func TestSenderPenaltyKeepsEarlierLocalReplacementAndItsPredecessors(t *testing.T) {
-	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
-	pool.cfg.AccountSlots = 3
-	var pooled []*TxnSlot
-	for nonce := range uint64(4) {
-		pooled = append(pooled, newTestSenderTxnSlot(t, sender, nonce))
-	}
-	for _, reason := range submitRemoteTxns(t, pool, sender, pooled...) {
-		require.Equal(t, txpoolcfg.Success, reason)
-	}
+	// The plan leaves two entries. With either limit, the local replacement
+	// actually protects all four.
+	for _, limit := range []uint64{3, 1} {
+		t.Run(fmt.Sprintf("account slots %d", limit), func(t *testing.T) {
+			ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+			pool.cfg.AccountSlots = limit
+			var pooled []*TxnSlot
+			for nonce := range uint64(4) {
+				pooled = append(pooled, newTestSenderTxnSlot(t, sender, nonce))
+			}
+			for _, reason := range submitRemoteTxns(t, pool, sender, pooled...) {
+				require.Equal(t, txpoolcfg.Success, reason)
+			}
 
-	// The local replacement becomes the highest nonce before the penalty takes effect.
-	replacement := encodeRemoteTxn(t, newTestTxnSlot(3, 0, 2, 4, 100_000))
-	var batch TxnSlots
-	batch.Append(replacement, sender[:], true)
-	batch.Append(newTestSenderTxnSlot(t, sender, 4), sender[:], false)
-	reasons, err := pool.AddLocalTxns(ctx, batch)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Spammer}, reasons)
-	require.Contains(t, pool.byHash, string(replacement.IDHash[:]))
-	require.Contains(t, pool.byHash, string(pooled[2].IDHash[:]))
+			// The local replacement becomes the highest nonce before the penalty takes effect.
+			replacement := encodeRemoteTxn(t, newTestTxnSlot(3, 0, 2, 4, 100_000))
+			var batch TxnSlots
+			batch.Append(replacement, sender[:], true)
+			batch.Append(newTestSenderTxnSlot(t, sender, 4), sender[:], false)
+			batch.Append(pooled[2], sender[:], false)
+			batch.Append(newTestSenderTxnSlot(t, sender, 5), sender[:], false)
+			reasons, err := pool.AddLocalTxns(ctx, batch)
+			require.NoError(t, err)
+			assert.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Spammer, txpoolcfg.DuplicateHash, txpoolcfg.Spammer}, reasons)
+			require.Equal(t, 4, pool.all.count(replacement.SenderID))
+			require.Contains(t, pool.byHash, string(replacement.IDHash[:]))
+			require.Contains(t, pool.byHash, string(pooled[2].IDHash[:]))
+		})
+	}
 }
 
 func TestSenderPenaltyKeepsBatchTogetherForPromotion(t *testing.T) {

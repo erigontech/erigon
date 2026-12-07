@@ -721,6 +721,31 @@ func TestRemoteBlobReadmissionAfterSenderPenalty(t *testing.T) {
 	require.Contains(t, pool.byHash, string(blob.IDHash[:]))
 }
 
+func TestLocalReplacementKeepsPooledBlobSubjectToSidecarCheck(t *testing.T) {
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, testforks.Forks["Cancun"])
+	pool.cfg.AccountSlots = 1
+	blob := makeBlobSlot(0x42, false)
+	blob.Nonce = 2
+	blobTx := blob.Txn.(*types.BlobTx)
+	blobTx.Nonce, blobTx.GasLimit = blob.Nonce, 100_000
+	reasons := submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 0),
+		newTestSenderTxnSlot(t, sender, 1), &blob, newTestSenderTxnSlot(t, sender, 3))
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
+
+	// The copy becomes eligible for proof verification after the first precheck.
+	raiseGasLimitAtAdmission(pool, blob.GetGas())
+	replay := makeBlobSlot(0x42, true)
+	replay.Nonce, replay.Txn = blob.Nonce, blob.Txn
+	var batch TxnSlots
+	batch.Append(encodeRemoteTxn(t, newTestTxnSlot(3, 0, 2, 4, 100_000)), sender[:], true)
+	batch.Append(newTestSenderTxnSlot(t, sender, 4), sender[:], false)
+	batch.Append(&replay, sender[:], false)
+	reasons, err := pool.AddLocalTxns(ctx, batch)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Spammer, txpoolcfg.UnmatchedBlobTxExt}, reasons)
+	require.Contains(t, pool.byHash, string(blob.IDHash[:]))
+}
+
 func TestRemoteBlobProofAfterSenderPenalty(t *testing.T) {
 	for _, tc := range []struct {
 		name               string

@@ -1840,6 +1840,7 @@ type txnAdmission struct {
 	needsPreparation     bool // SetCode signer recovery or type-3 sidecar verification is still pending
 	canReuseSidecarCheck bool
 	plannedEviction      bool // this input's penalty would remove a pooled entry in the current admission pass
+	followsLocal         bool // remote input after a local input from the same sender
 }
 
 type admissionBatch struct {
@@ -1852,9 +1853,20 @@ type admissionBatch struct {
 // Any supplied sources must follow input order so a bad sidecar is attributed to the correct peer.
 func newAdmissionBatch(txns TxnSlots, sources []remoteSource) admissionBatch {
 	batch := admissionBatch{txns: make([]txnAdmission, len(txns.Txns))}
+	var localSenders map[common.Address]bool
+	if first := slices.Index(txns.IsLocal, true); first >= 0 && slices.Contains(txns.IsLocal[first+1:], false) {
+		localSenders = make(map[common.Address]bool)
+	}
 	for i, txn := range txns.Txns {
 		a := &batch.txns[i]
 		a.txn, a.sender, a.local = txn, txns.Senders.AddressAt(i), txns.IsLocal[i]
+		if localSenders != nil {
+			if a.local {
+				localSenders[a.sender] = true
+			} else {
+				a.followsLocal = localSenders[a.sender]
+			}
+		}
 		if i < len(sources) {
 			a.source = sources[i]
 		}
@@ -1931,6 +1943,14 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 // Check whether the nonce, balance and pool limits allow expensive preparation.
 // The caller holds the pool lock. The view includes earlier planned sender penalties.
 func (p *TxPool) precheckCandidate(a *txnAdmission, batch *admissionBatch, view *admissionView) error {
+	if a.followsLocal {
+		pooled := p.byHash[string(a.txn.IDHash[:])]
+		if pooled != nil && view.bySender[a.txn.SenderID].contains(pooled) {
+			// An earlier local insertion may protect this hash. The copy must be
+			// prepared even if the penalty ultimately leaves the original pooled.
+			view = &admissionView{state: view.state, partial: view.partial}
+		}
+	}
 	a.reason = txpoolcfg.NotSet
 	if err := p.validateCandidate(a, view, nil, false); err != nil {
 		return err
@@ -2191,6 +2211,34 @@ func (v *admissionView) planSenderPenalty(p *TxPool, senderID uint64) bool {
 	return true
 }
 
+func (p *TxPool) applySenderPenalty(senderID uint64) {
+	// Earlier insertions and replacements can change which entries the penalty removes.
+	// Collect those entries before modifying the sender index.
+	var evictions []*metaTxn
+	p.forEachPenaltyEntry(senderID, senderPenalty{}, func(mt *metaTxn) {
+		evictions = append(evictions, mt)
+	})
+	for _, mt := range evictions {
+		p.removeFromSubPool(mt, "punishSpammer")
+		p.discardLocked(mt, txpoolcfg.Spammer)
+	}
+}
+
+// Recheck ordinary inputs against the live sender index when a penalty failed
+// to free enough slots. Proof failures and peer skips already have final results.
+func (p *TxPool) recheckOverLimitSender(a *txnAdmission, state kvcache.CacheView) error {
+	if a.txn.TxType() == FrameTxnType || a.fixedReason != txpoolcfg.NotSet || a.reason == txpoolcfg.SkippedAfterKZGFailure {
+		return nil
+	}
+	if a.needsPreparation && p.byHash[string(a.txn.IDHash[:])] != nil {
+		// A pooled copy that still failed its precheck cannot become a duplicate
+		// without completing its own preparation.
+		return nil
+	}
+	a.reason = txpoolcfg.NotSet
+	return p.validateCandidate(a, &admissionView{state: state}, nil, false)
+}
+
 const localAdmissionTimeout = 30 * time.Second
 
 // AddLocalTxns returns one result per input in order when the error is nil.
@@ -2318,23 +2366,25 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, txns []txnAdmission, cells
 	// Refresh senders after inserting the batch so their nonce-chain and balance
 	// checks account for all accepted transactions in the batch.
 	sendersWithChangedState := map[uint64]struct{}{}
+	// The account limit is soft within a batch. A penalty lets later inputs
+	// through only if it actually brings the sender back within the limit.
+	stillOverAccountSlots := make(map[uint64]bool)
 	announcements := Announcements{}
 	for i := range txns {
 		a := &txns[i]
 		txn := a.txn
-		if a.reason != txpoolcfg.NotSet {
-			if a.plannedEviction {
-				// Earlier insertions and replacements can change which entries the penalty removes.
-				// Collect those entries before modifying the sender index.
-				var evictions []*metaTxn
-				p.forEachPenaltyEntry(txn.SenderID, senderPenalty{}, func(mt *metaTxn) {
-					evictions = append(evictions, mt)
-				})
-				for _, mt := range evictions {
-					p.removeFromSubPool(mt, "punishSpammer")
-					p.discardLocked(mt, txpoolcfg.Spammer)
-				}
+		if a.followsLocal && stillOverAccountSlots[txn.SenderID] {
+			if err := p.recheckOverLimitSender(a, cacheView); err != nil {
+				return announcements, err
 			}
+		}
+		if a.reason == txpoolcfg.Spammer && (a.plannedEviction || a.followsLocal) {
+			p.applySenderPenalty(txn.SenderID)
+			if a.followsLocal {
+				stillOverAccountSlots[txn.SenderID] = uint64(p.all.count(txn.SenderID)) > p.cfg.AccountSlots
+			}
+		}
+		if a.reason != txpoolcfg.NotSet {
 			continue
 		}
 		if found := p.byHash[string(txn.IDHash[:])]; found != nil {
