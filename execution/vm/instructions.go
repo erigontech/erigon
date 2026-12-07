@@ -1237,7 +1237,6 @@ func opCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	res := stack.pushRef()
 	if err != nil {
 		res.Clear()
-		scope.callee = calleeMemo{}
 	} else {
 		res.SetOne()
 	}

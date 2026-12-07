@@ -831,3 +831,68 @@ func TestCallAfterCalleeCodeRestoredRunsRestoredCode(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), slot.Uint64())
 }
+
+// A call to the frame's previous callee reuses its lookups. It must charge the same gas and record the same
+// accesses as when a call to a precompile in between drops the memo.
+func TestRepeatedCallMatchesCallWithoutCalleeMemo(t *testing.T) {
+	t.Parallel()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	target := accounts.InternAddress(common.HexToAddress("0x2000"))
+	reverting := accounts.InternAddress(common.HexToAddress("0x2001"))
+	delegated := accounts.InternAddress(common.HexToAddress("0x2002"))
+	identity := accounts.InternAddress(common.HexToAddress("0x04"))
+	vmctx := evmtypes.BlockContext{
+		CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
+		Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+			return nil
+		},
+	}
+	readSlot0 := []byte{byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.POP)}
+	run := func(t *testing.T, op vm.OpCode, callees ...accounts.Address) (mdgas.MdGas, []string) {
+		var code []byte
+		for _, callee := range callees {
+			code = append(code, byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0))
+			if op == vm.CALL || op == vm.CALLCODE {
+				code = append(code, byte(vm.PUSH0))
+			}
+			a := callee.Value()
+			code = append(code, byte(vm.PUSH2), a[18], a[19], byte(vm.GAS), byte(op), byte(vm.POP))
+		}
+		s := seedState(t, vmctx.Rules(chain.AllProtocolChanges), func(seed *state.TransactionState) {
+			require.NoError(t, seed.CreateAccount(caller, true))
+			require.NoError(t, seed.SetCode(caller, code, tracing.CodeChangeUnspecified))
+			require.NoError(t, seed.CreateAccount(target, true))
+			require.NoError(t, seed.SetCode(target, readSlot0, tracing.CodeChangeUnspecified))
+			require.NoError(t, seed.CreateAccount(reverting, true))
+			require.NoError(t, seed.SetCode(reverting, append(slices.Clone(readSlot0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT)), tracing.CodeChangeUnspecified))
+			require.NoError(t, seed.CreateAccount(delegated, true))
+			require.NoError(t, seed.SetCode(delegated, types.AddressToDelegation(target), tracing.CodeChangeUnspecified))
+		})
+		defer s.Close()
+		s.StartAccessRecording()
+		evm := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, chain.AllProtocolChanges, vm.Config{})
+		_, gas, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+		reads := s.Reads()
+		var accesses []string
+		for _, addr := range []accounts.Address{target, reverting, delegated} {
+			accesses = append(accesses, fmt.Sprintf("%x accessed=%t warm=%t", addr.Value(), s.AccessedAddr(addr), s.AddressInAccessList(addr)))
+			reads.ScanAddr(addr, func(path state.AccountPath, key accounts.StorageKey, _ *state.ReadHeader) {
+				accesses = append(accesses, fmt.Sprintf("%x %v %x", addr.Value(), path, key.Value()))
+			})
+		}
+		slices.Sort(accesses)
+		return gas, accesses
+	}
+	for _, op := range []vm.OpCode{vm.CALL, vm.CALLCODE, vm.DELEGATECALL, vm.STATICCALL} {
+		for _, callee := range []accounts.Address{target, reverting, delegated} {
+			t.Run(fmt.Sprintf("%v %x", op, callee.Value()), func(t *testing.T) {
+				t.Parallel()
+				memoGas, memoAccesses := run(t, op, callee, callee, identity)
+				gas, accesses := run(t, op, callee, identity, callee)
+				require.Equal(t, gas, memoGas)
+				require.Equal(t, accesses, memoAccesses)
+			})
+		}
+	}
+}

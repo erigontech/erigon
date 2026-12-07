@@ -291,7 +291,7 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 		}
 	}()
 
-	repeat := memo != nil && memo.addr == addr && memo.code.Hash != (accounts.CodeHash{})
+	repeat := memo != nil && memo.addr == addr && !memo.code.Hash.IsNil()
 	var p PrecompiledContract
 	var isPrecompile bool
 	var code accounts.Code
