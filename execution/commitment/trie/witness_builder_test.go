@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/erigontech/erigon/execution/commitment/witness/opstream"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -40,6 +42,30 @@ func TestBlockWitness(t *testing.T) {
 	if !bytes.Equal(got, expected) {
 		t.Errorf("unexpected value: %x (expected %x)", got, expected)
 	}
+}
+
+func TestBlockWitnessBlindedBranch(t *testing.T) {
+	state := newEmpty()
+	state.Update([]byte{0x10}, bytes.Repeat([]byte{0x01}, 40))
+	state.Update([]byte{0x11}, []byte{0x02})
+	state.Update([]byte{0x20}, []byte{0x99})
+	wantRoot := state.Hash()
+
+	retain := NewRetainList(0)
+	retain.AddKey([]byte{0x20})
+	witness, err := state.ExtractWitness(false, retain)
+	require.NoError(t, err)
+	rebuilt, err := BuildTrieFromWitness(witness, false)
+	require.NoError(t, err)
+
+	_, found := rebuilt.Get([]byte{0x10})
+	require.False(t, found)
+	value, found := rebuilt.Get([]byte{0x20})
+	require.True(t, found)
+	require.Equal(t, []byte{0x99}, value)
+	require.Equal(t, wantRoot, rebuilt.Hash())
+	rebuilt.Reset()
+	require.Equal(t, wantRoot, rebuilt.Hash())
 }
 
 func TestBlockWitnessAccount(t *testing.T) {

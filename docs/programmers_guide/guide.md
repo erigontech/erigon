@@ -273,8 +273,8 @@ HASH 1
 BRANCH 0123
 ```
 
-These opcodes are implemented by the type `HashBuilder` (implements the interface `structInfoReceiver`)
-in [execution/commitment/trie/hashbuilder.go](../../execution/commitment/trie/hashbuilder.go)
+Erigon rebuilds a trie from witness opcodes in
+[execution/commitment/trie/trie_from_witness.go](../../execution/commitment/trie/trie_from_witness.go).
 
 ### Multiproofs
 
@@ -406,8 +406,8 @@ In the deeper recursive step, max common prefix is empty. Since the common prefi
 common prefix with the succeeding key (they are both empty). The optional part of the step happens, opcode `BRANCH 0123`
 is emitted, and `groups` is trimmed to become empty. No recursive invocation follows.
 
-The step of this algorithm is implemented by the function `GenStructStep`
-in [execution/commitment/trie/gen_struct_step.go](../../execution/commitment/trie/gen_struct_step.go).
+Erigon uses prefix groups to compute transaction, receipt, and withdrawal roots in
+[execution/commitment/trie/list_root.go](../../execution/commitment/trie/list_root.go).
 
 ### Converting sequence of keys and value into a multiproof
 

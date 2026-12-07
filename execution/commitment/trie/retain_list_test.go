@@ -23,6 +23,7 @@ import (
 	"bytes"
 	"sort"
 
+	"github.com/erigontech/erigon/execution/commitment/nibbles"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -56,7 +57,8 @@ func (rl *RetainList) Swap(i, j int) {
 
 // AddKey adds a new key (in KEY encoding) to the list
 func (rl *RetainList) AddKey(key []byte) {
-	rl.hexes = append(rl.hexes, nibblizeKey(key, false))
+	hex := nibbles.KeybytesToHex(key)
+	rl.hexes = append(rl.hexes, hex[:len(hex)-1])
 }
 
 func (rl *RetainList) IsCodeTouched(accounts.CodeHash) bool {
