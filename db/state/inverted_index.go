@@ -413,7 +413,7 @@ func (w *InvertedIndexBufferedWriter) flushIndex(ctx context.Context, tx kv.RwTx
 	return chunks.flush()
 }
 
-const prefetchKeyStride = 10
+const prefetchPairStride = 10
 
 type iiPrefetchBatch struct {
 	pairs [][2][]byte
@@ -455,15 +455,9 @@ func (w *InvertedIndexBufferedWriter) loadIndex(ctx context.Context, chunks *iiC
 		b.reset()
 		return nil
 	}
-	var lastKey []byte
-	keys := 0
 	if err := w.index.Load(nil, "", func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error {
-		if keys == 0 || !bytes.Equal(k, lastKey) {
-			if keys%prefetchKeyStride == 0 {
-				b.keys = append(b.keys, k)
-			}
-			keys++
-			lastKey = k
+		if len(b.pairs)%prefetchPairStride == 0 {
+			b.keys = append(b.keys, k)
 		}
 		b.pairs = append(b.pairs, [2][]byte{k, v})
 		if uint64(len(b.pairs)) >= w.prefetchBatchSize {

@@ -1740,7 +1740,7 @@ func TestInvertedIndexPrefetchReadLimit(t *testing.T) {
 			}
 			defer w.close()
 			require.NoError(t, w.Add(pairs[0][0], 0))
-			for i := range prefetchKeyStride { // the 11th distinct key is the second sampled one and needs a second reader
+			for i := range prefetchPairStride { // the 11th pair is the second sampled one and needs a second reader
 				require.NoError(t, w.Add(fmt.Appendf(nil, "key%d", i), 0))
 			}
 			require.NoError(t, w.Flush(ctx, tx))
@@ -2067,7 +2067,7 @@ func TestInvertedIndexPruneChunksResume(t *testing.T) {
 	requireIIChunks(t, tx, ii.ValuesTable, m)
 }
 
-func TestInvertedIndexPrefetchEveryTenthKey(t *testing.T) {
+func TestInvertedIndexPrefetchEveryTenthPair(t *testing.T) {
 	db, ii := testDbAndInvertedIndex(t, 16)
 	tx := mdbxtest.BeginRw(t, db)
 	iit := ii.beginForTests()
@@ -2090,8 +2090,8 @@ func TestInvertedIndexPrefetchEveryTenthKey(t *testing.T) {
 		warmed = append(warmed, k.(string))
 		return true
 	})
-	require.ElementsMatch(t, []string{"hot", "k09", "k19"}, warmed, "warm distinct keys 0, 10, 20")
-	require.EqualValues(t, 3, cursor.prefetchSeeks.Load())
+	require.ElementsMatch(t, []string{"hot", "k00", "k10", "k20"}, warmed, "warm the keys of pairs 0, 10, 20, ...")
+	require.EqualValues(t, 13, cursor.prefetchSeeks.Load(), "a hot key is warmed once per 10 of its pairs")
 	require.Len(t, iiValuePairs(t, tx, ii.ValuesTable), 125)
 }
 
