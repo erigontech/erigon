@@ -1045,7 +1045,6 @@ func TestProvideTxnsUsesRemainingGasForAdmission(t *testing.T) {
 func TestProvideTxnsRejectsFrameAboveExecutionGasTarget(t *testing.T) {
 	pool := newAmsterdamPoolWithPendingSelfTransfer(t, t.Context(), 100_000)
 	frameTxn := &types.FrameTransaction{
-		NonceKeys:     nil,
 		SenderAddress: common.Address{1}, Frames: []types.Frame{{Limits: mdgas.MdGas{Execution: 87_525}}},
 	}
 	pool.pending.best.ms[0].TxnSlot.Txn = frameTxn
@@ -4228,7 +4227,7 @@ func TestBlobNonceRetryFrameBypass(t *testing.T) {
 				require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
 				pool.lock.Lock()
 				pool.removeFromSubPool(pool.byHash[string(frame.IDHash[:])], "test revalidation")
-				require.True(t, pool.hasParkedLegacyFrame(frame.SenderID))
+				require.True(t, pool.hasParkedFrame(frame.SenderID))
 				pool.lock.Unlock()
 			} else {
 				txns.Append(frame, sender[:], true)

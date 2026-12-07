@@ -1217,11 +1217,6 @@ func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *s
 	return nil
 }
 
-// frameTxnBodyFields is the number of fields in a bare frame transaction body:
-// chain id, nonce keys, nonce, sender, frames, fees and blob
-// versioned hashes.
-const frameTxnBodyFields = 7
-
 // hasBlobTxn reports whether a Transactions payload contains a blob transaction
 // or a frame transaction that carries blobs, wrapped or bare. Malformed payloads, and payloads
 // over maxTransactionsPerPacket, report false and are left to the regular parser.
@@ -1266,9 +1261,8 @@ func isBlobEnvelope(txBytes []byte) bool {
 		var lastIsList bool
 		fields := 0
 		for pos, end := bodyPos, bodyPos+bodyLen; pos < end; fields++ {
-			// A bare frame body has exactly frameTxnBodyFields fields; leave
-			// anything longer to the regular parser.
-			if fields == frameTxnBodyFields {
+			// Leave oversized lists to the regular parser.
+			if fields == types.FrameTxPayloadFields {
 				return false
 			}
 			dataPos, dataLen, isList, err := rlp.Prefix(txBytes, pos)
@@ -1278,7 +1272,7 @@ func isBlobEnvelope(txBytes []byte) bool {
 			lastLen, lastIsList = dataLen, isList
 			pos = dataPos + dataLen
 		}
-		return lastIsList && lastLen > 0
+		return fields == types.FrameTxPayloadFields && lastIsList && lastLen > 0
 	}
 	return false
 }

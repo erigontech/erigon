@@ -19,7 +19,6 @@ package protocol
 import (
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"testing"
 
@@ -57,8 +56,7 @@ func TestFrameTransactionDefaultTransfer(t *testing.T) {
 	require.NoError(t, ts.SetBalance(from, *uint256.NewInt(1_000_000), tracing.BalanceChangeUnspecified))
 	require.NoError(t, ts.SetBalance(to, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
 	tx := &types.FrameTransaction{
-		NonceKeys: nil,
-		ChainID:   *cfg.ChainID, SenderAddress: sender,
+		ChainID: *cfg.ChainID, SenderAddress: sender,
 		Frames: []types.Frame{
 			(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(sender[:])}).ProofFrame(make([]byte, 65), 3100),
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 100}},
@@ -108,7 +106,7 @@ func frameTestEnv(t testing.TB) (*vm.EVM, *types.FrameTransaction) {
 	evm := newTestEVM(ts, cfg, 30_000_000)
 	sender := common.HexToAddress("0x1000")
 	require.NoError(t, ts.SetBalance(accounts.InternAddress(sender), *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
-	return evm, &types.FrameTransaction{NonceKeys: nil, ChainID: *cfg.ChainID, SenderAddress: sender}
+	return evm, &types.FrameTransaction{ChainID: *cfg.ChainID, SenderAddress: sender}
 }
 
 func TestDefaultPayerVerification(t *testing.T) {
@@ -517,102 +515,6 @@ func TestFrameTransactionStaticCallSelfBalance(t *testing.T) {
 	}
 }
 
-func TestFrameTransactionKeyedNonce(t *testing.T) {
-	evm, tx := frameTestEnv(t)
-	ts := evm.TransactionState()
-	sender := accounts.InternAddress(tx.SenderAddress)
-	manager := accounts.InternAddress(common.HexToAddress("0x8250968C12e01A19d6F667b9B2F3b3A4d0e51cB7"))
-	slot := accounts.InternKey(crypto.Keccak256Hash(append(common.LeftPadBytes(tx.SenderAddress[:], 32), common.LeftPadBytes([]byte{1}, 32)...)))
-	require.NoError(t, ts.SetNonce(sender, 9, tracing.NonceChangeUnspecified))
-	require.NoError(t, ts.SetCode(sender, program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
-	require.NoError(t, ts.SetNonce(manager, 1, tracing.NonceChangeUnspecified))
-	require.NoError(t, ts.SetCode(manager, common.FromHex("60006000fd"), tracing.CodeChangeUnspecified))
-	tx.NonceKeys = []uint256.Int{{1}}
-	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000, State: params.StateGasPerStorageSet}}}
-	result, err := applyFrameTest(t, evm, tx)
-	require.NoError(t, err)
-	require.NoError(t, result.Err)
-	nonce, err := ts.GetNonce(sender)
-	require.NoError(t, err)
-	require.EqualValues(t, 9, nonce)
-	sequence, err := ts.GetState(manager, slot)
-	require.NoError(t, err)
-	require.Equal(t, uint256.Int{1}, sequence)
-	require.EqualValues(t, params.StateGasPerStorageSet, result.BlockStateGasUsed)
-	require.EqualValues(t, params.StateGasPerStorageSet, result.FrameReceipts[0].GasUsed.State)
-	require.False(t, ts.AddressInAccessList(manager))
-	_, warm := ts.SlotInAccessList(manager, slot)
-	require.False(t, warm)
-}
-
-func TestFrameTransactionMissingNonceManager(t *testing.T) {
-	for _, mode := range []string{"execution", "call", "pool validation"} {
-		t.Run(mode, func(t *testing.T) {
-			ts := state.New(state.NewNoopReader())
-			defer ts.Close()
-			cfg := chain.AllProtocolChanges.Copy()
-			cfg.BogotaTime = common.NewUint64(0)
-			evm := newTestEVM(ts, cfg, 30_000_000)
-			sender := accounts.InternAddress(common.HexToAddress("0x1000"))
-			balance := uint256.Int{10_000_000}
-			require.NoError(t, ts.SetBalance(sender, balance, tracing.BalanceChangeUnspecified))
-			require.NoError(t, ts.SetCode(sender, program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
-			tx := &types.FrameTransaction{
-				ChainID: *cfg.ChainID, SenderAddress: sender.Value(), NonceKeys: []uint256.Int{{1}},
-				Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000, State: params.StateGasPerStorageSet}}},
-				Fees:   types.FrameFees{MaxFee: uint256.Int{1}, TipCap: uint256.Int{1}},
-			}
-			if mode == "pool validation" {
-				result, err := ValidateFrameTransaction(evm, tx)
-				require.ErrorContains(t, err, "nonce manager does not exist")
-				require.Nil(t, result)
-			} else {
-				msg, err := tx.AsMessage(types.Signer{}, &evm.Context.BaseFee, evm.ChainRules())
-				require.NoError(t, err)
-				msg.SetCheckNonce(mode == "execution")
-				gp := NewGasPool(30_000_000, 0)
-				result, err := ApplyMessage(evm, msg, gp, true, false, nil)
-				require.ErrorContains(t, err, "nonce manager does not exist")
-				require.Nil(t, result)
-				require.EqualValues(t, 30_000_000, gp.Gas())
-			}
-			gotBalance, err := ts.GetBalance(sender)
-			require.NoError(t, err)
-			require.Equal(t, balance, gotBalance)
-			exists, err := ts.Exist(accounts.InternAddress(types.FrameNonceManager))
-			require.NoError(t, err)
-			require.False(t, exists)
-		})
-	}
-}
-
-func TestFrameTransactionSingleUseKeys(t *testing.T) {
-	for _, key := range []uint256.Int{{}, {1}} {
-		t.Run(key.String(), func(t *testing.T) {
-			evm, tx := frameTestEnv(t)
-			ts := evm.TransactionState()
-			sender := accounts.InternAddress(tx.SenderAddress)
-			manager := accounts.InternAddress(types.FrameNonceManager)
-			require.NoError(t, ts.SetNonce(manager, 1, tracing.NonceChangeUnspecified))
-			require.NoError(t, ts.SetNonce(sender, 9, tracing.NonceChangeUnspecified))
-			require.NoError(t, ts.SetCode(sender, program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
-			tx.NonceKeys, tx.Nonce = []uint256.Int{key}, math.MaxUint64
-			tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000, State: params.StateGasPerStorageSet}}}
-			result, err := applyFrameTest(t, evm, tx)
-			require.NoError(t, err)
-			require.NoError(t, result.Err)
-			sequence, err := ts.GetState(manager, accounts.InternKey(types.FrameNonceSlot(tx.SenderAddress, key)))
-			require.NoError(t, err)
-			require.Equal(t, uint256.Int{math.MaxUint64}, sequence)
-			nonce, err := ts.GetNonce(sender)
-			require.NoError(t, err)
-			require.EqualValues(t, 9, nonce)
-			_, err = applyFrameTest(t, evm, tx)
-			require.ErrorIs(t, err, ErrNonceTooLow)
-		})
-	}
-}
-
 func TestFrameTransactionFeeBudget(t *testing.T) {
 	for _, test := range []struct {
 		name     string
@@ -624,7 +526,6 @@ func TestFrameTransactionFeeBudget(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
-			tx.NonceKeys = nil
 			evm.Context.BaseFee.SetUint64(2)
 			tx.Fees.TipCap.SetUint64(3)
 			sender := accounts.InternAddress(tx.SenderAddress)
@@ -648,79 +549,27 @@ func TestFrameTransactionFeeBudget(t *testing.T) {
 	}
 }
 
-func TestFrameTransactionKeyedNonceRefill(t *testing.T) {
-	for _, revert := range []bool{false, true} {
-		t.Run(fmt.Sprintf("revert=%t", revert), func(t *testing.T) {
+func TestFrameTransactionRPCNonceCheck(t *testing.T) {
+	for _, checkNonce := range []bool{false, true} {
+		t.Run(fmt.Sprintf("checkNonce=%t", checkNonce), func(t *testing.T) {
 			evm, tx := frameTestEnv(t)
 			ts := evm.TransactionState()
-			tx.NonceKeys = []uint256.Int{{1}}
-			manager := accounts.InternAddress(types.FrameNonceManager)
-			slot := types.FrameNonceSlot(tx.SenderAddress, tx.NonceKeys[0])
-			require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
-			// Non-canonical manager code can clear a slot created by protocol bookkeeping.
-			code := program.New().Sstore(slot, 0)
-			if revert {
-				code.Push0().Push0().Op(vm.REVERT)
-			}
-			require.NoError(t, ts.SetCode(manager, code.Bytes(), tracing.CodeChangeUnspecified))
-			tx.Frames = []types.Frame{
-				{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000, State: params.StateGasPerStorageSet}},
-				{Mode: types.FrameSender, Target: &types.FrameNonceManager, Limits: mdgas.MdGas{Execution: 20_000}},
-			}
-			result, err := applyFrameTest(t, evm, tx)
+			sender := accounts.InternAddress(tx.SenderAddress)
+			require.NoError(t, ts.SetCode(sender, program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetNonce(sender, 5, tracing.NonceChangeUnspecified))
+			tx.Nonce = 3
+			tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
+			msg, err := tx.AsMessage(types.Signer{}, &evm.Context.BaseFee, evm.ChainRules())
 			require.NoError(t, err)
-			var wantStateGas uint64
-			var wantSequence uint256.Int
-			if revert {
-				require.ErrorIs(t, result.Err, vm.ErrExecutionReverted)
-				wantStateGas = params.StateGasPerStorageSet
-				wantSequence.SetUint64(1)
-			} else {
-				require.NoError(t, result.Err)
+			msg.SetCheckNonce(checkNonce)
+			result, err := ApplyMessage(evm, msg, NewGasPool(30_000_000, 0), true, false, nil)
+			if checkNonce {
+				require.ErrorIs(t, err, ErrNonceTooLow)
+				return
 			}
-			require.Equal(t, wantStateGas, result.FrameReceipts[0].GasUsed.State)
-			require.Zero(t, result.FrameReceipts[1].GasUsed.State)
-			require.Equal(t, wantStateGas, result.BlockStateGasUsed)
-			sequence, err := ts.GetState(manager, accounts.InternKey(slot))
 			require.NoError(t, err)
-			require.Equal(t, wantSequence, sequence)
+			require.NoError(t, result.Err)
 		})
-	}
-}
-
-func TestFrameTransactionRPCNonceCheck(t *testing.T) {
-	for _, keyed := range []bool{false, true} {
-		for _, checkNonce := range []bool{false, true} {
-			t.Run(fmt.Sprintf("keyed=%t/checkNonce=%t", keyed, checkNonce), func(t *testing.T) {
-				evm, tx := frameTestEnv(t)
-				ts := evm.TransactionState()
-				sender := accounts.InternAddress(tx.SenderAddress)
-				require.NoError(t, ts.SetCode(sender, program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
-				require.NoError(t, ts.SetNonce(sender, 5, tracing.NonceChangeUnspecified))
-				if keyed {
-					tx.NonceKeys = []uint256.Int{{1}}
-					manager := accounts.InternAddress(types.FrameNonceManager)
-					// EIP-8250 requires the manager to be predeployed: on the versioned
-					// path a bare storage write does not make the account exist, so set
-					// its nonce to materialize the predeployed account record.
-					require.NoError(t, ts.SetNonce(manager, 1, tracing.NonceChangeUnspecified))
-					slot := accounts.InternKey(types.FrameNonceSlot(tx.SenderAddress, tx.NonceKeys[0]))
-					require.NoError(t, ts.SetState(manager, slot, uint256.Int{5}))
-				}
-				tx.Nonce = 3
-				tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
-				msg, err := tx.AsMessage(types.Signer{}, &evm.Context.BaseFee, evm.ChainRules())
-				require.NoError(t, err)
-				msg.SetCheckNonce(checkNonce)
-				result, err := ApplyMessage(evm, msg, NewGasPool(30_000_000, 0), true, false, nil)
-				if checkNonce {
-					require.ErrorIs(t, err, ErrNonceTooLow)
-					return
-				}
-				require.NoError(t, err)
-				require.NoError(t, result.Err)
-			})
-		}
 	}
 }
 
@@ -1101,11 +950,11 @@ func TestFrameTransactionMakeReceipt(t *testing.T) {
 }
 
 func TestFrameBlockGasLimits(t *testing.T) {
-	tx := &types.FrameTransaction{NonceKeys: nil, Frames: []types.Frame{{Limits: mdgas.MdGas{Execution: 10_000, State: 50_000}}}}
+	tx := &types.FrameTransaction{Frames: []types.Frame{{Limits: mdgas.MdGas{Execution: 10_000, State: 50_000}}}}
 	limits, err := TransactionGasLimits(tx, true)
 	require.NoError(t, err)
-	require.Equal(t, mdgas.MdGas{Execution: 22_507, State: 50_000}, limits)
-	require.NoError(t, CheckBlockGasInclusion(NewBlockGasPool(22_507, 50_000, 0), limits.Execution, limits.State, 0))
+	require.Equal(t, mdgas.MdGas{Execution: 22_475, State: 50_000}, limits)
+	require.NoError(t, CheckBlockGasInclusion(NewBlockGasPool(22_475, 50_000, 0), limits.Execution, limits.State, 0))
 }
 
 func TestFrameTransactionStateFailureIsFatal(t *testing.T) {
@@ -1134,8 +983,7 @@ func TestFrameTransactionCancellation(t *testing.T) {
 
 func TestFrameTransactionFeeSettlement(t *testing.T) {
 	t.Parallel()
-	// With three frames and empty calldata, intrinsic gas is 12,000 + 3*475 + 2*16 = 13,457.
-	// The two nonzero bytes encode the empty nonce key list (0xc0) and zero nonce (0x80).
+	// With three frames and empty calldata, intrinsic gas is 12,000 + 3*475 = 13,425.
 	// The approvals use 107 and 3,007 gas. Each Sstore emits two PUSH1s.
 	for _, test := range []struct {
 		name                       string
@@ -1151,25 +999,25 @@ func TestFrameTransactionFeeSettlement(t *testing.T) {
 	}{
 		{
 			name: "unused budgets", code: program.New().Op(vm.STOP).Bytes(),
-			wantBlockGas: mdgas.MdGas{Execution: 19_571}, wantReceiptGas: 19_571,
-			wantPayerBalance: 9_902_145, wantCoinbaseBalance: 58_713, wantBurnBalance: 39_142,
+			wantBlockGas: mdgas.MdGas{Execution: 19_539}, wantReceiptGas: 19_539,
+			wantPayerBalance: 9_902_305, wantCoinbaseBalance: 58_617, wantBurnBalance: 39_078,
 		},
 		{
 			name: "capped storage refund", code: program.New().Sstore(0, 1).Sstore(0, 0).Op(vm.STOP).Bytes(),
-			wantBlockGas: mdgas.MdGas{Execution: 31_783}, wantReceiptGas: 25_427, wantRefund: 6_356,
-			wantPayerBalance: 9_872_865, wantCoinbaseBalance: 76_281, wantBurnBalance: 50_854,
+			wantBlockGas: mdgas.MdGas{Execution: 31_751}, wantReceiptGas: 25_401, wantRefund: 6_350,
+			wantPayerBalance: 9_872_995, wantCoinbaseBalance: 76_203, wantBurnBalance: 50_802,
 		},
 		{
 			name: "calldata floor plus state gas", dataLen: 512,
 			code:         program.New().Sstore(0, 1).Sstore(0, 0).Sstore(1, 1).Op(vm.STOP).Bytes(),
-			wantBlockGas: mdgas.MdGas{Execution: 46_321, State: 97_920}, wantReceiptGas: 144_241, wantRefund: 10_000,
-			wantPayerBalance: 9_278_795, wantCoinbaseBalance: 432_723, wantBurnBalance: 288_482,
+			wantBlockGas: mdgas.MdGas{Execution: 46_193, State: 97_920}, wantReceiptGas: 144_113, wantRefund: 10_000,
+			wantPayerBalance: 9_279_435, wantCoinbaseBalance: 432_339, wantBurnBalance: 288_226,
 		},
 		{
 			name: "blob fee survives storage refund", blob: true,
 			code:         program.New().Sstore(0, 1).Sstore(0, 0).Op(vm.STOP).Bytes(),
-			wantBlockGas: mdgas.MdGas{Execution: 31_783}, wantReceiptGas: 25_427, wantRefund: 6_356,
-			wantPayerBalance: 8_955_361, wantCoinbaseBalance: 76_281, wantBurnBalance: 50_854, wantBlobGas: 131_072,
+			wantBlockGas: mdgas.MdGas{Execution: 31_751}, wantReceiptGas: 25_401, wantRefund: 6_350,
+			wantPayerBalance: 8_955_491, wantCoinbaseBalance: 76_203, wantBurnBalance: 50_802, wantBlobGas: 131_072,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {

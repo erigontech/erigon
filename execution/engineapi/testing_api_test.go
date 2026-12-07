@@ -1142,14 +1142,10 @@ func TestDecodeTxnProviderPreservesNonces(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
-	frame := func(nonceKey, seq uint64) hexutil.Bytes {
+	frame := func(nonce uint64) hexutil.Bytes {
 		tx := &types.FrameTransaction{
-			ChainID: *cfg.ChainID, SenderAddress: sender, Nonce: seq,
-			NonceKeys: []uint256.Int{*uint256.NewInt(nonceKey)},
-			Frames:    []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}},
-		}
-		if nonceKey == 0 {
-			tx.NonceKeys = nil
+			ChainID: *cfg.ChainID, SenderAddress: sender, Nonce: nonce,
+			Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}},
 		}
 		var encoded bytes.Buffer
 		require.NoError(t, tx.MarshalBinary(&encoded))
@@ -1161,13 +1157,9 @@ func TestDecodeTxnProviderPreservesNonces(t *testing.T) {
 		name string
 		txs  []hexutil.Bytes
 	}{
-		{name: "keyed sequence above account nonce", txs: []hexutil.Bytes{frame(1, 7)}},
-		{name: "keyed sequence below account nonce", txs: []hexutil.Bytes{ordinary0, frame(1, 0), ordinary1}},
-		{name: "keyed frame preserves account nonce", txs: []hexutil.Bytes{frame(1, 0), ordinary0}},
-		{name: "independent keys", txs: []hexutil.Bytes{frame(1, 0), frame(2, 0), ordinary0}},
-		{name: "legacy frame consumes account nonce", txs: []hexutil.Bytes{frame(0, 0), ordinary1}},
-		{name: "legacy frame with nonzero nonce", txs: []hexutil.Bytes{frame(0, 1)}},
-		{name: "legacy frame with repeated nonce", txs: []hexutil.Bytes{ordinary0, frame(0, 0)}},
+		{name: "frame followed by ordinary transaction", txs: []hexutil.Bytes{frame(0), ordinary1}},
+		{name: "frame with nonzero nonce", txs: []hexutil.Bytes{frame(1)}},
+		{name: "ordinary transaction and frame with the same nonce", txs: []hexutil.Bytes{ordinary0, frame(0)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api := newTestingAPI(cfg, &stubExecutionModule{}).(*testingImpl)
@@ -1188,23 +1180,20 @@ func TestDecodeTxnProviderPreservesNonces(t *testing.T) {
 func TestBuildBlockV1FrameNonceAfterCreate(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
-		key          uint64
 		otherCreator bool
 		nonceOffset  int64
 		commit       bool
 		independent  bool
 		duplicate    bool
 	}{
-		{name: "legacy"},
-		{name: "legacy with independent successor", independent: true},
-		{name: "keyed", key: 5},
-		{name: "keyed with independent successor", key: 5, independent: true},
+		{name: "account nonce"},
+		{name: "account nonce with independent successor", independent: true},
 		{name: "other creator", otherCreator: true},
 		{name: "other creator with independent successor", otherCreator: true, independent: true},
-		{name: "nonce gap", key: 5, nonceOffset: 1},
-		{name: "consumed nonce", key: 5, nonceOffset: -1},
-		{name: "commit nonce gap", key: 5, nonceOffset: 1, commit: true},
-		{name: "duplicate before nonce gap", key: 5, nonceOffset: 1, duplicate: true},
+		{name: "nonce gap", nonceOffset: 1},
+		{name: "consumed nonce", nonceOffset: -1},
+		{name: "commit nonce gap", nonceOffset: 1, commit: true},
+		{name: "duplicate before nonce gap", nonceOffset: 1, duplicate: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := chain.AllProtocolChanges.Copy()
@@ -1220,8 +1209,7 @@ func TestBuildBlockV1FrameNonceAfterCreate(t *testing.T) {
 			genesis := &types.Genesis{
 				Config: cfg, GasLimit: 30_000_000, BaseFee: uint256.NewInt(1),
 				Alloc: types.GenesisAlloc{
-					sender:                  {Balance: big.NewInt(common.Ether), Code: code},
-					types.FrameNonceManager: {Nonce: 1, Code: common.FromHex("60006000fd")},
+					sender: {Balance: big.NewInt(common.Ether), Code: code},
 				},
 			}
 			genesis.Alloc[creator] = types.GenesisAccount{Balance: big.NewInt(common.Ether), Code: code}
@@ -1236,24 +1224,21 @@ func TestBuildBlockV1FrameNonceAfterCreate(t *testing.T) {
 			parent := parentChain.TopBlock
 			approval := types.Frame{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Data: []byte{1}, Limits: mdgas.MdGas{Execution: 1_000, State: params.StateGasPerStorageSet}}
 			first := &types.FrameTransaction{
-				ChainID: *cfg.ChainID, NonceKeys: []uint256.Int{*uint256.NewInt(tc.key)}, SenderAddress: sender,
+				ChainID: *cfg.ChainID, SenderAddress: sender,
 				Frames: []types.Frame{
 					{Mode: types.FrameDefault, Target: &creator, Limits: mdgas.MdGas{Execution: 200_000, State: 1_000_000}},
 					approval,
 				},
 			}
-			if tc.key == 0 {
-				first.NonceKeys = nil
-			}
-			// CREATE increments the creator's nonce, and legacy approval increments
+			// CREATE increments the creator's nonce, and payment approval increments
 			// it once more when the creator is also the transaction sender.
 			secondNonce := uint64(1)
-			if tc.key == 0 && creator == sender {
+			if creator == sender {
 				secondNonce++
 			}
 			secondNonce = uint64(int64(secondNonce) + tc.nonceOffset)
 			second := &types.FrameTransaction{
-				ChainID: *cfg.ChainID, NonceKeys: nil, SenderAddress: creator, Nonce: secondNonce,
+				ChainID: *cfg.ChainID, SenderAddress: creator, Nonce: secondNonce,
 				Frames: []types.Frame{approval},
 			}
 			frames := []*types.FrameTransaction{first, second}
@@ -1262,7 +1247,7 @@ func TestBuildBlockV1FrameNonceAfterCreate(t *testing.T) {
 			}
 			if tc.independent {
 				frames = append(frames, &types.FrameTransaction{
-					ChainID: *cfg.ChainID, NonceKeys: nil, SenderAddress: independent,
+					ChainID: *cfg.ChainID, SenderAddress: independent,
 					Frames: []types.Frame{approval},
 				})
 			}
@@ -1330,7 +1315,7 @@ func TestBuildBlockV1FrameNonceAfterOrdinaryCreate(t *testing.T) {
 		*types.MakeSigner(cfg, parent.NumberU64()+1, parent.Time()+1), key)
 	require.NoError(t, err)
 	frame := &types.FrameTransaction{
-		ChainID: *cfg.ChainID, NonceKeys: nil, SenderAddress: creator, Nonce: 1,
+		ChainID: *cfg.ChainID, SenderAddress: creator, Nonce: 1,
 		Frames: []types.Frame{{
 			Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Data: []byte{1},
 			Limits: mdgas.MdGas{Execution: 1_000},

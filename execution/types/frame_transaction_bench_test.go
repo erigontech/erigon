@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -32,8 +31,7 @@ func BenchmarkFrameTransactionEncodingSize(b *testing.B) {
 	for _, size := range []int{0, 128 << 10} {
 		b.Run(fmt.Sprint(size), func(b *testing.B) {
 			tx := FrameTransaction{
-				NonceKeys: nil,
-				Frames:    []Frame{{Data: make([]byte, size)}},
+				Frames: []Frame{{Data: make([]byte, size)}},
 			}
 			b.ReportAllocs()
 			for b.Loop() {
@@ -44,23 +42,12 @@ func BenchmarkFrameTransactionEncodingSize(b *testing.B) {
 }
 
 func BenchmarkFrameTransactionGasLimits(b *testing.B) {
-	for _, tc := range []struct {
-		name string
-		keys []uint256.Int
-	}{
-		{"legacy", nil},
-		{"keyed", []uint256.Int{{1}, {256}}},
-		{"16 keys", frameNonceKeysAtBit(FrameMaxNonceKeys, 255)},
-	} {
-		b.Run(tc.name, func(b *testing.B) {
-			tx := FrameTransaction{NonceKeys: tc.keys, Nonce: 256, Frames: []Frame{{}}}
-			b.ReportAllocs()
-			for b.Loop() {
-				if _, _, _, err := tx.GasLimits(); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
+	tx := FrameTransaction{Frames: []Frame{{Data: []byte{0, 1}}}}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, _, _, err := tx.GasLimits(); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -97,7 +84,7 @@ func BenchmarkFrameTransactionValidate(b *testing.B) {
 func BenchmarkFrameTransactionValidateArbitrary(b *testing.B) {
 	for _, mixed := range []bool{false, true} {
 		b.Run(fmt.Sprintf("mixed=%t", mixed), func(b *testing.B) {
-			tx := &FrameTransaction{NonceKeys: nil, Frames: []Frame{{}}}
+			tx := &FrameTransaction{Frames: []Frame{{}}}
 			if mixed {
 				tx, _ = signedFrameTransaction(b, FrameSecp256k1Verifier, nil)
 				hash := tx.SigningHash(nil)

@@ -151,7 +151,7 @@ type TxPool struct {
 	minedBlobTxnsByHash     map[string]*metaTxn              // (hash => mt): map of recently mined blobs
 	isLocalLRU              *simplelru.LRU[string, struct{}] // txn_hash => is_local : to restore isLocal flag of unwinded transactions
 	newPendingTxns          chan Announcements               // notifications about new txns in Pending sub-pool
-	all                     *BySenderAndNonce                // Ordered by sender ID, nonce domain (account or keyed), then nonce
+	all                     *BySenderAndNonce                // Ordered by sender ID, then account nonce
 	deletedTxns             []*metaTxn                       // rows to delete and unused sender IDs to release at the next flush
 	cfg                     txpoolcfg.Config
 	chainID                 uint256.Int
@@ -598,45 +598,17 @@ func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, un
 
 func (p *TxPool) partitionByNonceState(txns TxnSlots, view kvcache.CacheView) (consumed, unconsumed TxnSlots, err error) {
 	for i, txn := range txns.Txns {
-		used, err := p.nonceConsumed(txn, view)
+		senderNonce, _, _, err := p.senders.info(view, txn.SenderID)
 		if err != nil {
 			return consumed, unconsumed, err
 		}
-		if used {
+		if txn.Nonce < senderNonce {
 			consumed.Append(txn, txns.Senders.At(i), false)
 		} else {
 			unconsumed.Append(txn, txns.Senders.At(i), false)
 		}
 	}
 	return consumed, unconsumed, nil
-}
-
-func (p *TxPool) nonceConsumed(txn *TxnSlot, view kvcache.CacheView) (bool, error) {
-	if !txn.hasKeyedNonce() {
-		nonce, _, _, err := p.senders.info(view, txn.SenderID)
-		return nonce > txn.Nonce, err
-	}
-	frame := txn.Txn.(*types.FrameTransaction)
-	maxUnconsumedSequence := frame.Nonce
-	if frame.UsesSingleUseNonce() {
-		maxUnconsumedSequence = 0
-	}
-	var storageKey [length.Addr + length.Hash]byte
-	copy(storageKey[:length.Addr], types.FrameNonceManager[:])
-	for _, key := range frame.NonceKeys {
-		slot := types.FrameNonceSlot(frame.SenderAddress, key)
-		copy(storageKey[length.Addr:], slot[:])
-		value, err := view.Get(storageKey[:])
-		if err != nil {
-			return false, err
-		}
-		var sequence uint256.Int
-		sequence.SetBytes(value)
-		if sequence.GtUint64(maxUnconsumedSequence) {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 // Record only successful head advances, so retries and subscription resets do not
@@ -1553,7 +1525,7 @@ func (p *TxPool) blobLimitReason(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardRe
 // addedBlobs is how many blobs txn adds to the pool. A replacement adds only the blobs above the replaced txn's.
 func (p *TxPool) addedBlobs(txn *TxnSlot) uint64 {
 	blobs := uint64(len(txn.GetBlobHashes()))
-	if found, _ := p.all.tree.Get(newMetaTxn(txn, false, 0)); found != nil {
+	if found := p.all.get(txn.SenderID, txn.Nonce); found != nil {
 		return blobs - min(blobs, uint64(len(found.TxnSlot.GetBlobHashes())))
 	}
 	return blobs
@@ -1954,7 +1926,7 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 
 func (p *TxPool) precheckBlobNonceGap(txn *TxnSlot, view kvcache.CacheView, batchLen int) (txpoolcfg.DiscardReason, error) {
 	reason, found := p.discardReasonsLRU.Peek(string(txn.IDHash[:]))
-	if !found || reason != txpoolcfg.NonceTooDistant || p.hasParkedLegacyFrame(txn.SenderID) {
+	if !found || reason != txpoolcfg.NonceTooDistant || p.hasParkedFrame(txn.SenderID) {
 		return txpoolcfg.NotSet, nil
 	}
 	nonce, _, _, err := p.senders.info(view, txn.SenderID)
@@ -2369,8 +2341,6 @@ func (p *TxPool) updateInSubPool(mt *metaTxn) {
 }
 
 func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blobCells) txpoolcfg.DiscardReason {
-	// Find a replacement candidate within the sender's nonce domain.
-	// Account nonces and keyed sequences can have equal values without conflicting.
 	found, _ := p.all.tree.Get(mt)
 	if mt.TxnSlot.TxType() == FrameTxnType {
 		if reason := p.checkFrameAdmission(mt.TxnSlot, found); reason != txpoolcfg.NotSet {
@@ -2399,7 +2369,7 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 		p.logger.Info("senderID not registered, discarding transaction for safety")
 		return txpoolcfg.InvalidSender
 	}
-	if owner, ok := p.auths[AuthAndNonce{senderAddr, mt.TxnSlot.Nonce}]; !mt.keyedNonce && ok && owner != found {
+	if owner, ok := p.auths[AuthAndNonce{senderAddr, mt.TxnSlot.Nonce}]; ok && owner != found {
 		return txpoolcfg.ErrAuthorityReserved
 	}
 
@@ -2472,7 +2442,7 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 	mt.discardReason = reason
 	p.releaseFrame(mt.TxnSlot)
-	if frame, ok := mt.TxnSlot.Txn.(*types.FrameTransaction); ok && frame.UsesLegacyNonce() {
+	if frame, ok := mt.TxnSlot.Txn.(*types.FrameTransaction); ok {
 		p.frameAccountsToRefresh[frame.SenderAddress] = struct{}{}
 	}
 	hashStr := string(mt.TxnSlot.IDHash[:])
@@ -2728,13 +2698,6 @@ func (p *TxPool) NonceFromAddress(addr [20]byte) (nonce uint64, inPool bool) {
 func (p *TxPool) removeMined(byNonce *BySenderAndNonce, minedTxns []*TxnSlot) error {
 	noncesToRemove := map[uint64]uint64{}
 	for _, txn := range minedTxns {
-		if txn.hasKeyedNonce() {
-			if mt := p.byHash[string(txn.IDHash[:])]; mt != nil {
-				p.removeFromSubPool(mt, "remove-mined")
-				p.discardLocked(mt, txpoolcfg.Mined)
-			}
-			continue
-		}
 		nonce, ok := noncesToRemove[txn.SenderID]
 		if !ok || txn.Nonce > nonce {
 			noncesToRemove[txn.SenderID] = txn.Nonce // TODO: after 7702 nonce can be incremented more than once, may affect this
@@ -2747,9 +2710,6 @@ func (p *TxPool) removeMined(byNonce *BySenderAndNonce, minedTxns []*TxnSlot) er
 
 	for senderID, nonce := range noncesToRemove {
 		byNonce.ascend(senderID, func(mt *metaTxn) bool {
-			if mt.TxnSlot.hasKeyedNonce() {
-				return true
-			}
 			if mt.TxnSlot.Nonce > nonce {
 				if mt.TxnSlot.Traced {
 					p.logger.Debug("[txpool] removing mined, cmp nonces", "tx.nonce", mt.TxnSlot.Nonce, "sender.nonce", nonce)
@@ -2830,14 +2790,12 @@ func (p *TxPool) refreshSender(cacheView kvcache.CacheView, senderID uint64) err
 
 // onSenderStateChange refreshes pool eligibility and ordering for one sender.
 // Transactions using account nonces depend on earlier nonces and cumulative sender costs.
-// Keyed frames bypass that chain: simulation checks their nonces, and payer
-// reservations cover their fees.
 func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, senderBalance uint256.Int, senderCodeHash accounts.CodeHash, blocksECDSATxns bool, blockGasLimit uint64) {
 	sender := p.senders.senderID2Addr[senderID]
 	delete(p.frameAccountsToRefresh, sender)
-	// A legacy frame awaiting restoration or revalidation cannot advance the account
+	// A frame awaiting restoration or revalidation cannot advance the account
 	// nonce. Keep its chain queued and defer gap eviction until it is usable or removed.
-	nonceChainBlocked := p.hasParkedLegacyFrame(senderID)
+	nonceChainBlocked := p.hasParkedFrame(senderID)
 	reserved := p.frameReservations[sender]
 	if senderBalance.Gt(&reserved.cost) {
 		senderBalance.Sub(&senderBalance, &reserved.cost)
@@ -2865,8 +2823,6 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 		case !nonceChainBlocked && senderHasCode && senderTxnKept:
 			deleteAndContinueReasonLog = "delegated sender transaction limit"
 			discardReason = txpoolcfg.DelegatedTxnLimit
-		case mt.keyedNonce:
-			// Keyed frames share the delegated sender limit, but not the account nonce checks.
 		case senderNonce > mt.TxnSlot.Nonce:
 			deleteAndContinueReasonLog = "low nonce"
 			discardReason = txpoolcfg.NonceTooLow
@@ -2899,18 +2855,6 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 			feeCap = frame.Fees.ExecutionFeeCap(gasLimit, frame.GetBlobGas(), uint256.NewInt(p.pendingBlobFee.Load()))
 		} else {
 			feeCap = mt.TxnSlot.GetFeeCap()
-		}
-		if mt.keyedNonce {
-			mt.minFeeCap = *feeCap
-			mt.minBlobFeeCap = blobFeeCap(mt.TxnSlot, math.MaxUint64)
-			mt.minTip = math.MaxUint64
-			if mt.TxnSlot.GetTipCap().IsUint64() {
-				mt.minTip = mt.TxnSlot.GetTipCap().Uint64()
-			}
-			mt.nonceDistance, mt.cumulativeBalanceDistance = 0, 0
-			mt.subPool |= NoNonceGaps | EnoughBalance
-			p.updateInSubPool(mt)
-			return true
 		}
 
 		if minFeeCap.Gt(feeCap) {
@@ -3090,7 +3034,7 @@ func (p *TxPool) promoteSubPools(pendingBaseFee uint64, pendingBlobFee uint64, a
 	var blocked []*metaTxn
 	if len(p.all.senderIDFrameTxn) > 0 && p.queued.Len() > p.queued.limit {
 		for _, tx := range p.queued.best.ms {
-			if !tx.keyedNonce && p.hasParkedLegacyFrame(tx.TxnSlot.SenderID) {
+			if p.hasParkedFrame(tx.TxnSlot.SenderID) {
 				blocked = append(blocked, tx)
 			}
 		}

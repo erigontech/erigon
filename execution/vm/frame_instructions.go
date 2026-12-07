@@ -58,18 +58,6 @@ func opTxParam(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error) {
 		param.SetUint64(uint64(ctx.Index))
 	case 11:
 		param.SetUint64(ctx.StateGasLeft())
-	case 12:
-		param.SetUint64(ctx.LegacyNonce)
-	case 13:
-		param.SetUint64(uint64(len(tx.NonceKeys)))
-	case 14:
-		hash := ctx.NonceKeysHash()
-		param.SetBytes(hash[:])
-	case 15:
-		param.Clear()
-		if len(tx.NonceKeys) != 0 {
-			param.Set(&tx.NonceKeys[0])
-		}
 	default:
 		return pc, nil, ErrFrameParameter
 	}

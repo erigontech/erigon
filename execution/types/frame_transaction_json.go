@@ -29,8 +29,7 @@ import (
 	"github.com/erigontech/erigon/rpc/jsonstream/ethjson"
 )
 
-// Preserve empty target, signer and message fields in the JSON forms. Resolving
-// their defaults here would change the signed RLP payload on a round trip.
+// Preserve a null target. Replacing it with the sender would change the signing hash.
 type frameJSON struct {
 	Mode          hexutil.Uint64  `json:"mode"`
 	Flags         hexutil.Uint64  `json:"flags"`
@@ -63,7 +62,6 @@ func (frame *Frame) UnmarshalJSON(input []byte) error {
 type frameTransactionJSON struct {
 	Type                 hexutil.Uint64  `json:"type"`
 	ChainID              *hexutil.U256   `json:"chainId"`
-	NonceKeys            FrameNonceKeys  `json:"nonceKeys"`
 	Nonce                *hexutil.Uint64 `json:"nonce"`
 	Sender               *common.Address `json:"sender"`
 	Frames               []Frame         `json:"frames"`
@@ -76,8 +74,7 @@ type frameTransactionJSON struct {
 func (tx *FrameTransaction) MarshalJSON() ([]byte, error) {
 	return json.Marshal(frameTransactionJSON{
 		Type: FrameTxType, ChainID: (*hexutil.U256)(&tx.ChainID), Nonce: (*hexutil.Uint64)(&tx.Nonce), Sender: &tx.SenderAddress,
-		NonceKeys: tx.NonceKeys,
-		Frames:    tx.Frames, MaxPriorityFeePerGas: (*hexutil.U256)(&tx.Fees.TipCap),
+		Frames: tx.Frames, MaxPriorityFeePerGas: (*hexutil.U256)(&tx.Fees.TipCap),
 		MaxFee:              (*hexutil.U256)(&tx.Fees.MaxFee),
 		BlobVersionedHashes: tx.BlobVersionedHashes, Hash: tx.Hash(),
 	})
@@ -88,55 +85,18 @@ func (tx *FrameTransaction) UnmarshalJSON(input []byte) error {
 	if err := json.Unmarshal(input, &dec); err != nil {
 		return err
 	}
-	if dec.ChainID == nil || dec.NonceKeys == nil || dec.Nonce == nil || dec.Sender == nil || dec.Frames == nil || dec.MaxFee == nil || dec.MaxPriorityFeePerGas == nil {
+	if dec.ChainID == nil || dec.Nonce == nil || dec.Sender == nil || dec.Frames == nil || dec.MaxFee == nil || dec.MaxPriorityFeePerGas == nil {
 		return errors.New("missing required frame transaction field")
 	}
 	*tx = FrameTransaction{
 		ChainID: uint256.Int(*dec.ChainID), Nonce: uint64(*dec.Nonce), SenderAddress: *dec.Sender,
-		NonceKeys: dec.NonceKeys,
-		Frames:    dec.Frames, BlobVersionedHashes: dec.BlobVersionedHashes,
+		Frames: dec.Frames, BlobVersionedHashes: dec.BlobVersionedHashes,
 		Fees: FrameFees{MaxFee: uint256.Int(*dec.MaxFee), TipCap: uint256.Int(*dec.MaxPriorityFeePerGas)},
 	}
 	return tx.Validate()
 }
 
 type Frames []Frame
-
-type FrameNonceKeys []uint256.Int
-
-func (keys FrameNonceKeys) MarshalJSON() ([]byte, error) {
-	values := make([]hexutil.U256, len(keys))
-	for i := range keys {
-		values[i] = hexutil.U256(keys[i])
-	}
-	return json.Marshal(values)
-}
-
-func (keys *FrameNonceKeys) UnmarshalJSON(input []byte) error {
-	var values []hexutil.U256
-	if err := json.Unmarshal(input, &values); err != nil {
-		return err
-	}
-	// Preserve null for the required-field check. An empty array selects the account nonce.
-	if values == nil {
-		*keys = nil
-		return nil
-	}
-	*keys = make(FrameNonceKeys, len(values))
-	for i := range values {
-		(*keys)[i] = uint256.Int(values[i])
-	}
-	return nil
-}
-
-func (keys FrameNonceKeys) MarshalFastJSONTo(s *jsonstream.Stream) error {
-	s.WriteArrayStart()
-	for i := range keys {
-		s.WriteQuotedText((*hexutil.U256)(&keys[i]))
-	}
-	s.WriteArrayEnd()
-	return nil
-}
 
 func (frames Frames) MarshalFastJSONTo(s *jsonstream.Stream) error {
 	jsonstream.ArrayValue(s, frames, writeFrameElem)

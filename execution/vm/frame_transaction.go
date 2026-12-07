@@ -32,7 +32,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-// FrameEntryPoint supplies the protocol caller for DEFAULT, VERIFY and ASSERT frames.
+// FrameEntryPoint supplies the protocol caller for DEFAULT, VERIFY and PROOF frames.
 // Frames enter their targets directly, without executing an entry-point contract.
 var FrameEntryPoint = accounts.InternAddress(common.HexToAddress("0xaa"))
 
@@ -45,9 +45,6 @@ var ErrFrameSkipped = errors.New("frame skipped")
 func opApprove(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error) {
 	if evm.FrameContext == nil {
 		return pc, nil, ErrFrameContext
-	}
-	if inAssert(evm) {
-		return pc, nil, ErrWriteProtection
 	}
 	offset, length := call.Stack.pop2Uint64()
 	scope := call.Stack.pop()
@@ -90,8 +87,8 @@ func (evm *EVM) approveFrame(address accounts.Address, scope uint64) error {
 		if balance.Lt(&ctx.MaxCost) {
 			return ErrExecutionReverted
 		}
-		// Payment approval consumes the nonce set exactly once. The state journal
-		// makes the nonce updates, fee debit and approval context revert together.
+		// Payment approval increments the sender nonce exactly once. The state journal
+		// makes the nonce increment, fee debit and approval context revert together.
 		if err := evm.consumeFrameNonce(); err != nil {
 			return err
 		}
@@ -106,58 +103,25 @@ func (evm *EVM) approveFrame(address accounts.Address, scope uint64) error {
 
 func (evm *EVM) consumeFrameNonce() error {
 	ctx := evm.FrameContext
-	tx := ctx.Transaction
 	ts := evm.intraBlockState
-	if tx.UsesLegacyNonce() {
-		sender := accounts.InternAddress(tx.SenderAddress)
-		// Earlier frames may have changed the account nonce. Increment its current
-		// value rather than assigning the transaction's sequence plus one.
-		nonce, err := ts.GetNonce(sender)
-		if err != nil {
-			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
-		}
-		if nonce == math.MaxUint64 {
-			return ErrNonceUintOverflow
-		}
-		empty, err := ts.Empty(sender)
-		if err != nil {
-			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
-		}
-		if empty && !ctx.ChargeStateGas(params.StateGasNewAccount) {
-			return ErrOutOfGas
-		}
-		if err := ts.SetNonce(sender, nonce+1, tracing.NonceChangeEoACall); err != nil {
-			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
-		}
-		return nil
+	sender := accounts.InternAddress(ctx.Transaction.SenderAddress)
+	// An earlier frame may already have incremented the sender nonce with CREATE.
+	nonce, err := ts.GetNonce(sender)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
-	// Keyed-nonce access is protocol bookkeeping, prepaid in intrinsic gas.
-	// It records normal state accesses but must not warm the address or slots.
-	manager := accounts.InternAddress(types.FrameNonceManager)
-	var slots [types.FrameMaxNonceKeys]accounts.StorageKey
-	var stateGas uint64
-	for i, key := range tx.NonceKeys {
-		slots[i] = accounts.InternKey(types.FrameNonceSlot(tx.SenderAddress, key))
-		sequence, err := ts.GetState(manager, slots[i])
-		if err != nil {
-			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
-		}
-		if sequence.IsZero() {
-			stateGas += params.StateGasPerStorageSet
-			ctx.RecordStorageCharge(manager, slots[i])
-		}
+	if nonce == math.MaxUint64 {
+		return ErrNonceUintOverflow
 	}
-	if !ctx.ChargeStateGas(stateGas) {
+	empty, err := ts.Empty(sender)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+	}
+	if empty && !ctx.ChargeStateGas(params.StateGasNewAccount) {
 		return ErrOutOfGas
 	}
-	sequence := *uint256.NewInt(tx.Nonce)
-	if !tx.UsesSingleUseNonce() {
-		sequence.AddUint64(&sequence, 1)
-	}
-	for _, slot := range slots[:len(tx.NonceKeys)] {
-		if err := ts.SetState(manager, slot, sequence); err != nil {
-			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
-		}
+	if err := ts.SetNonce(sender, nonce+1, tracing.NonceChangeEoACall); err != nil {
+		return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
 	return nil
 }

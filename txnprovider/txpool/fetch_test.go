@@ -304,7 +304,7 @@ func TestOnNewBlock(t *testing.T) {
 		EXPECT().
 		StateChanges(gomock.Any(), gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, request *remoteproto.StateChangeRequest, _ ...grpc.CallOption) (remoteproto.KV_StateChangesClient, error) {
-			assert.True(t, request.WithStorage, "frame nonce revalidation needs changed storage slots")
+			assert.True(t, request.WithStorage, "recent-root verification needs changed storage slots")
 			return stream, nil
 		})
 
@@ -327,7 +327,7 @@ func TestOnNewBlock(t *testing.T) {
 }
 
 func TestFetchDisconnectParksFrames(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	head := newBlockChangeForAccounts(common.Hash{1}, 0)
 	head.ChangeBatch[0].SlotNumber = common.NewUint64(10)
 	require.NoError(t, pool.OnNewBlock(ctx, head, TxnSlots{}, TxnSlots{}, TxnSlots{}))
@@ -489,7 +489,7 @@ func TestFetchRefreshesSupersededSnapshot(t *testing.T) {
 }
 
 func TestFetchRevalidatesFramesAfterFailedStateChange(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	initial := newBlockChangeForAccounts(common.Hash{1}, 0)
 	initial.ChangeBatch[0].BlockHeight = 12
 	initial.ChangeBatch[0].SlotNumber = common.NewUint64(12)
@@ -1064,7 +1064,7 @@ func TestFramePolicyRejectionDeduplicatesGossip(t *testing.T) {
 }
 
 func TestFrameSignerLimitRejectionCache(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	pool.chainID.SetUint64(1)
 	backend := pool.ethBackend.(*frameValidationBackend)
 	backend.balance = 100_000_000
@@ -2094,12 +2094,12 @@ func TestHasBlobTxnBareFrame(t *testing.T) {
 func TestHasBlobTxnBareFrameFieldLimit(t *testing.T) {
 	// A type-6 body of many empty strings followed by a nonempty list is not a
 	// valid frame body; the scan must give up instead of walking every field.
-	body := bytes.Repeat([]byte{0x80}, frameTxnBodyFields)
+	body := bytes.Repeat([]byte{0x80}, types.FrameTxPayloadFields)
 	body = append(body, 0xc1, 0x01)
 	rlpList := func(b []byte) []byte { return append([]byte{0xc0 + byte(len(b))}, b...) }
 	require.False(t, isBlobEnvelope(append([]byte{FrameTxnType}, rlpList(body)...)))
-	// Exactly frameTxnBodyFields fields with a nonempty last list is a blob frame.
-	body = append(bytes.Repeat([]byte{0x80}, frameTxnBodyFields-1), 0xc1, 0x01)
+	// A full frame body with a nonempty final list carries blobs.
+	body = append(bytes.Repeat([]byte{0x80}, types.FrameTxPayloadFields-1), 0xc1, 0x01)
 	require.True(t, isBlobEnvelope(append([]byte{FrameTxnType}, rlpList(body)...)))
 }
 

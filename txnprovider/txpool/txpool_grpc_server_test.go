@@ -351,7 +351,7 @@ func TestGrpcServerAddFrameFailureAfterConcurrentAdmission(t *testing.T) {
 		{"unavailable", status.Error(codes.Unavailable, "backend unavailable")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, pool, sender := keyedFramePoolEnv(t)
+			ctx, pool, sender := framePoolEnv(t)
 			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
 			pool.chainID.SetUint64(1)
@@ -377,7 +377,7 @@ func TestGrpcServerAddFrameFailureAfterConcurrentAdmission(t *testing.T) {
 				}
 				return &remoteproto.FrameValidationReply{Valid: false}, tc.err
 			}}
-			frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+			frame := framePoolSlot(t, sender, 1, 2)
 			server := NewGrpcServer(ctx, wrapped, pool.poolDB, nil, pool.chainID, pool.logger)
 			request := &txpoolproto.AddRequest{RlpTxs: [][]byte{frame.Rlp}}
 			type outcome struct {
@@ -529,8 +529,8 @@ func TestGrpcServerPendingAndAllOwnFlushedTransactionBytes(t *testing.T) {
 }
 
 func TestGrpcServerParkedFrame(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
-	frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+	ctx, pool, sender := framePoolEnv(t)
+	frame := framePoolSlot(t, sender, 1, 2)
 	var txns TxnSlots
 	txns.Append(frame, sender[:], true)
 	reasons, err := pool.AddLocalTxns(ctx, txns)
@@ -596,7 +596,7 @@ func TestGrpcServerCachedFrameRejectionBeforeProofs(t *testing.T) {
 		{txpoolcfg.NonceTooLow, txpoolproto.ImportResult_STALE},
 	} {
 		t.Run(tc.reason.String(), func(t *testing.T) {
-			ctx, pool, sender := keyedFramePoolEnv(t)
+			ctx, pool, sender := framePoolEnv(t)
 			pool.chainID.SetUint64(1)
 			frame := framePoolSlot(t, sender, 1, 2).Txn.(*types.FrameTransaction)
 			// The cached rejection must take precedence over the invalid proof.
@@ -620,11 +620,11 @@ func TestGrpcServerCachedFrameRejectionBeforeProofs(t *testing.T) {
 
 func TestGrpcServerRejectedFrameResubmission(t *testing.T) {
 	for _, persisted := range []bool{false, true} {
-		ctx, pool, sender := keyedFramePoolEnv(t)
+		ctx, pool, sender := framePoolEnv(t)
 		pool.chainID.SetUint64(1)
 		backend := pool.ethBackend.(*frameValidationBackend)
 		backend.valid = false
-		frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+		frame := framePoolSlot(t, sender, 1, 2)
 		server := NewGrpcServer(ctx, pool, pool.poolDB, nil, pool.chainID, pool.logger)
 		request := &txpoolproto.AddRequest{RlpTxs: [][]byte{frame.Rlp}}
 		first, err := server.Add(ctx, request)
@@ -659,7 +659,7 @@ func TestGrpcServerRejectedFrameResubmission(t *testing.T) {
 }
 
 func TestGrpcServerFramePrefixRejectionKnownToGossip(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	pool.chainID.SetUint64(1)
 	frame := framePoolSlot(t, sender, 1, 2).Txn.(*types.FrameTransaction)
 	frame.Frames[0].Limits.Execution = 150_000

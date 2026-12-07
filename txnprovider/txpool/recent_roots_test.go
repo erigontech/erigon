@@ -51,7 +51,7 @@ func recentRootPoolSlot(t *testing.T, sender common.Address, rootSlot, feePerGas
 	data[0], data[71] = 1, 2
 	binary.BigEndian.PutUint64(data[32:40], rootSlot)
 	tx := &types.FrameTransaction{
-		NonceKeys: nil, ChainID: *uint256.NewInt(1), SenderAddress: sender,
+		ChainID: *uint256.NewInt(1), SenderAddress: sender,
 		Frames: []types.Frame{
 			{Mode: types.FrameVerify, Target: &types.FrameRecentRootVerifier, Data: data, Limits: mdgas.MdGas{Execution: 20_000}},
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 100}},
@@ -63,11 +63,11 @@ func recentRootPoolSlot(t *testing.T, sender common.Address, rootSlot, feePerGas
 }
 
 func TestFramePoolRecentRootAddressAsPaymaster(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	backend := pool.ethBackend.(*frameValidationBackend)
 	backend.payer, backend.paymaster = types.FrameRecentRootVerifier, true
 	tx := &types.FrameTransaction{
-		NonceKeys: nil, ChainID: *uint256.NewInt(1), SenderAddress: sender,
+		ChainID: *uint256.NewInt(1), SenderAddress: sender,
 		Frames: []types.Frame{
 			{Mode: types.FrameVerify, Flags: types.FrameApproveExecution, Limits: mdgas.MdGas{Execution: 100}},
 			{Mode: types.FrameVerify, Flags: types.FrameApprovePayment, Target: &types.FrameRecentRootVerifier, Limits: mdgas.MdGas{Execution: 100}},
@@ -99,7 +99,7 @@ func TestFramePoolRecentRootExpiry(t *testing.T) {
 		{"slot overflow", common.NewUint64(math.MaxUint64), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, pool, sender := keyedFramePoolEnv(t)
+			ctx, pool, sender := framePoolEnv(t)
 			initial := newBlockChangeForAccounts(common.Hash{1}, 0)
 			initial.ChangeBatch[0].SlotNumber = common.NewUint64(10)
 			require.NoError(t, pool.OnNewBlock(ctx, initial, TxnSlots{}, TxnSlots{}, TxnSlots{}))
@@ -722,7 +722,7 @@ func TestFramePoolRecentRootDependencies(t *testing.T) {
 		{"verifier deployment unwound", remoteproto.Action_REMOVE, false, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, pool, sender := keyedFramePoolEnv(t)
+			ctx, pool, sender := framePoolEnv(t)
 			backend := pool.ethBackend.(*frameValidationBackend)
 			slot := recentRootPoolSlot(t, sender, 10, 1)
 			var txns TxnSlots
@@ -772,7 +772,7 @@ func TestFramePoolRecentRootDependencies(t *testing.T) {
 }
 
 func TestFramePoolRecentRootDeploymentUnwindWithBalance(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	backend := pool.ethBackend.(*frameValidationBackend)
 	slot := recentRootPoolSlot(t, sender, 10, 1)
 	var txns TxnSlots
@@ -804,7 +804,7 @@ func TestFramePoolRecentRootDeploymentUnwindWithBalance(t *testing.T) {
 }
 
 func TestFramePoolRecentRootReplacement(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	first := recentRootPoolSlot(t, sender, 10, 1)
 	replacement := recentRootPoolSlot(t, sender, 20, 2)
 	for _, slot := range []*TxnSlot{first, replacement} {
@@ -851,7 +851,7 @@ func TestFramePoolRecentRootIncompleteNotifications(t *testing.T) {
 		{"head-only catch-up", 1_200, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, pool, sender := keyedFramePoolEnv(t)
+			ctx, pool, sender := framePoolEnv(t)
 			backend := pool.ethBackend.(*frameValidationBackend)
 			initial := newBlockChangeForAccounts(common.Hash{1}, 0)
 			initial.ChangeBatch[0].BlockHeight = 1_011

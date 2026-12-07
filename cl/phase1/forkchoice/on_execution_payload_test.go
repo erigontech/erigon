@@ -28,7 +28,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/hashicorp/golang-lru/v2"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -4310,7 +4310,7 @@ func TestValidatePayloadBlobHashes(t *testing.T) {
 		DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{To: &common.Address{1}}},
 		BlobVersionedHashes:   hashes[:2],
 	}
-	frame := &types.FrameTransaction{NonceKeys: nil, Frames: []types.Frame{{}}, BlobVersionedHashes: hashes[2:]}
+	frame := &types.FrameTransaction{Frames: []types.Frame{{}}, BlobVersionedHashes: hashes[2:]}
 	raw, err := types.MarshalTransactionsBinary(types.Transactions{
 		&types.LegacyTx{}, &types.AccessListTx{}, &types.DynamicFeeTransaction{},
 		&types.SetCodeTransaction{DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{To: &common.Address{1}}}},

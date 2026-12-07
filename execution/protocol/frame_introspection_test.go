@@ -24,9 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
-	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -56,10 +54,6 @@ func TestFrameIntrospection(t *testing.T) {
 		"wide verifier":   {word(program.New().Push(2).Push(1).Push(common.HexToHash("0x010000000000000000000000000000000000002000")).Op(vm.HASCLAIM)), uint256.Int{}},
 		"zero message":    {word(program.New().Push0().Push(1).Push(0x2000).Op(vm.HASCLAIM)), uint256.Int{}},
 		"state pool":      {word(program.New().Push(11).Op(txparam)), *uint256.NewInt(888)},
-		"legacy nonce":    {word(program.New().Push(12).Op(txparam)), uint256.Int{}},
-		"nonce key count": {word(program.New().Push(13).Op(txparam)), *uint256.NewInt(2)},
-		"nonce keys hash": {word(program.New().Push(14).Op(txparam)), *new(uint256.Int).SetBytes(crypto.Keccak256(common.FromHex("000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002")))},
-		"first nonce key": {word(program.New().Push(15).Op(txparam)), *uint256.NewInt(1)},
 		"target":          {word(program.New().Push(0).Push(0).Op(frameparam)), *uint256.NewInt(0x1000)},
 		"execution limit": {word(program.New().Push(1).Push(0).Op(frameparam)), *uint256.NewInt(55)},
 		"mode":            {word(program.New().Push(2).Push(0).Op(frameparam)), *uint256.NewInt(2)},
@@ -90,18 +84,22 @@ func TestFrameIntrospection(t *testing.T) {
 		want := tx.SigningHash(nil)
 		require.Equal(t, want[:], got)
 	})
-	t.Run("empty nonce keys", func(t *testing.T) {
-		evm, tx := introspectionEnv(t, word(program.New().Push(15).Op(txparam)))
-		tx.NonceKeys = nil
-		got, _, err := evm.ExecuteTransactionFrame()
-		require.NoError(t, err)
-		require.Equal(t, make([]byte, 32), got)
-	})
-	for _, selector := range []int{5, 6, 16} {
+	for _, selector := range []int{5, 6, 12, 13, 14, 15, 16} {
 		t.Run(fmt.Sprintf("undefined selector %d", selector), func(t *testing.T) {
 			evm, _ := introspectionEnv(t, word(program.New().Push(selector).Op(txparam)))
 			_, _, err := evm.ExecuteTransactionFrame()
 			require.ErrorIs(t, err, vm.ErrFrameParameter)
+		})
+	}
+}
+
+func TestUndefinedFrameOpcodes(t *testing.T) {
+	for _, opcode := range []vm.OpCode{0xb6, 0xb7} {
+		t.Run(fmt.Sprintf("0x%02x", byte(opcode)), func(t *testing.T) {
+			evm, _ := introspectionEnv(t, program.New().Push0().Push0().Push0().Push0().Op(opcode).Bytes())
+			_, _, err := evm.ExecuteTransactionFrame()
+			var invalidOpcode *vm.ErrInvalidOpCode
+			require.ErrorAs(t, err, &invalidOpcode)
 		})
 	}
 }
@@ -118,7 +116,6 @@ func introspectionEnv(t *testing.T, code []byte) (*vm.EVM, *types.FrameTransacti
 	t.Helper()
 	evm, tx := frameTestEnv(t)
 	tx.Nonce = 7
-	tx.NonceKeys = []uint256.Int{{1}, {2}}
 	tx.Fees = types.FrameFees{TipCap: *uint256.NewInt(1), MaxFee: *uint256.NewInt(2)}
 	tx.BlobVersionedHashes = []common.Hash{{1}}
 	tx.Frames = []types.Frame{
@@ -132,28 +129,4 @@ func introspectionEnv(t *testing.T, code []byte) (*vm.EVM, *types.FrameTransacti
 	evm.FrameContext.Index = 1
 	evm.FrameContext.Receipts[0] = types.FrameReceipt{Status: 1, GasUsed: mdgas.MdGas{Execution: 11, State: 12}}
 	return evm, tx
-}
-
-func TestFrameTransactionLegacyNonceSnapshot(t *testing.T) {
-	evm, tx := frameTestEnv(t)
-	ts := evm.TransactionState()
-	sender := accounts.InternAddress(tx.SenderAddress)
-	target := common.HexToAddress("0x2000")
-	tx.Nonce = 7
-	require.NoError(t, ts.SetNonce(sender, tx.Nonce, tracing.NonceChangeUnspecified))
-	require.NoError(t, ts.SetCode(sender, program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
-	require.NoError(t, ts.SetCode(accounts.InternAddress(target), program.New().Push(12).Op(vm.TXPARAM).Push0().Op(vm.SSTORE).Bytes(), tracing.CodeChangeUnspecified))
-	tx.Frames = []types.Frame{
-		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
-		{Mode: types.FrameSender, Target: &target, Limits: mdgas.MdGas{Execution: 20_000, State: params.StateGasPerStorageSet}},
-	}
-	result, err := applyFrameTest(t, evm, tx)
-	require.NoError(t, err)
-	require.NoError(t, result.Err)
-	stored, err := ts.GetState(accounts.InternAddress(target), accounts.InternKey(common.Hash{}))
-	require.NoError(t, err)
-	require.Equal(t, uint256.Int{7}, stored)
-	nonce, err := ts.GetNonce(sender)
-	require.NoError(t, err)
-	require.EqualValues(t, 8, nonce)
 }

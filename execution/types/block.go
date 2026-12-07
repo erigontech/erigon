@@ -1473,7 +1473,7 @@ var txnFieldCount = map[byte]int{
 	DynamicFeeTxType: 12,
 	BlobTxType:       14,
 	SetCodeTxType:    13,
-	FrameTxType:      7,
+	FrameTxType:      FrameTxPayloadFields,
 }
 
 // checkTxnShape reports whether binary is framed as one transaction of a type this code knows: the

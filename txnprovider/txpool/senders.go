@@ -33,7 +33,7 @@ import (
 
 // BySenderAndNonce - designed to perform most expensive operation in TxPool:
 // "recalculate all ephemeral fields of all transactions" by algo
-//   - for all senders - iterate over transactions by nonce domain, then increasing nonce
+//   - for all senders - iterate over transactions by increasing nonce
 //
 // Performances decisions:
 //   - All senders stored inside 1 large BTree - because iterate over 1 BTree is faster than over map[senderId]BTree
@@ -50,7 +50,6 @@ func (b *BySenderAndNonce) nonce(senderID uint64) (nonce uint64, ok bool) {
 	s := b.search
 	s.TxnSlot.SenderID = senderID
 	s.TxnSlot.Nonce = math.MaxUint64
-	s.keyedNonce = false
 
 	b.tree.DescendLessOrEqual(s, func(mt *metaTxn) bool {
 		if mt.TxnSlot.SenderID == senderID {
@@ -72,7 +71,6 @@ func (b *BySenderAndNonce) ascend(senderID uint64, f func(*metaTxn) bool) {
 	s := b.search
 	s.TxnSlot.SenderID = senderID
 	s.TxnSlot.Nonce = 0
-	s.keyedNonce = false
 	b.tree.AscendGreaterOrEqual(s, func(mt *metaTxn) bool {
 		if mt.TxnSlot.SenderID != senderID {
 			return false
@@ -85,7 +83,6 @@ func (b *BySenderAndNonce) descend(senderID uint64, f func(*metaTxn) bool) {
 	s := b.search
 	s.TxnSlot.SenderID = senderID
 	s.TxnSlot.Nonce = math.MaxUint64
-	s.keyedNonce = true
 	b.tree.DescendLessOrEqual(s, func(mt *metaTxn) bool {
 		if mt.TxnSlot.SenderID != senderID {
 			return false
@@ -110,7 +107,6 @@ func (b *BySenderAndNonce) get(senderID, txNonce uint64) *metaTxn {
 	s := b.search
 	s.TxnSlot.SenderID = senderID
 	s.TxnSlot.Nonce = txNonce
-	s.keyedNonce = false
 	if found, ok := b.tree.Get(s); ok {
 		return found
 	}

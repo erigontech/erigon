@@ -159,10 +159,6 @@ func ValidateFrameTransaction(evm *vm.EVM, tx *types.FrameTransaction) (*FrameVa
 	config, txContext := evm.Config(), evm.TxContext
 	defer evm.ResetBetweenBlocks(evm.Context, txContext, evm.TransactionState(), config, evm.ChainRules())
 	validation.dependencies = map[common.Address]struct{}{tx.SenderAddress: {}}
-	if !tx.UsesLegacyNonce() {
-		// Keyed nonces depend on the manager account as well as their selected storage slots.
-		validation.dependencies[types.FrameNonceManager] = struct{}{}
-	}
 	config.Tracer = &tracing.Hooks{
 		OnOpcodeV2:    validation.onOpcode,
 		OnEnterV2:     validation.onEnter,

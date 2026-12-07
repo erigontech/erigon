@@ -43,7 +43,6 @@ func TestFrameTransactionEncoding(t *testing.T) {
 	sender := common.HexToAddress("0x1234567890123456789012345678901234567890")
 	payload, err := rlp.EncodeToBytes([]any{
 		uint64(1),
-		[]uint64{1, 2},
 		uint64(7), sender,
 		[]any{[]any{uint64(1), uint64(3), []byte{}, []uint64{100, 0}, uint64(0), []byte{}}},
 		[]uint64{20, 2},
@@ -73,6 +72,31 @@ func TestFrameTransactionEncoding(t *testing.T) {
 	require.Equal(t, txn.Hash(), decoded.Hash())
 }
 
+func TestFrameTransactionRejectsNonceKeyList(t *testing.T) {
+	payload, err := rlp.EncodeToBytes([]any{
+		uint64(1), []uint64{1}, uint64(0), common.Address{}, []Frame{{}}, FrameFees{}, []common.Hash{},
+	})
+	require.NoError(t, err)
+	encoded := append([]byte{FrameTxType}, payload...)
+	_, err = DecodeTransaction(encoded)
+	require.Error(t, err)
+	require.Error(t, checkTxnShape(encoded))
+}
+
+func TestFrameTransactionRejectsExhaustedNonceOnDecode(t *testing.T) {
+	tx := &FrameTransaction{Nonce: math.MaxUint64, Frames: []Frame{{}}, BlobVersionedHashes: []common.Hash{{1}}}
+	var bare bytes.Buffer
+	require.NoError(t, tx.MarshalBinary(&bare))
+	_, err := DecodeTransaction(bare.Bytes())
+	require.ErrorContains(t, err, "nonce has max value")
+
+	wrapper := FrameTxWrapper{FrameTransaction: tx, WrapperVersion: 1, Blobs: Blobs{{}}, Commitments: BlobKzgs{{}}, Proofs: make(KZGProofs, 128)}
+	var network bytes.Buffer
+	require.NoError(t, wrapper.MarshalBinaryWrapped(&network))
+	_, err = DecodeWrappedTransaction(network.Bytes())
+	require.ErrorContains(t, err, "nonce has max value")
+}
+
 func TestFrameTransactionEncodingSize(t *testing.T) {
 	maxInt := *new(uint256.Int).SetAllOne()
 	for _, tc := range []struct {
@@ -81,27 +105,22 @@ func TestFrameTransactionEncodingSize(t *testing.T) {
 	}{
 		{"empty", &FrameTransaction{}},
 		{"zero fields", &FrameTransaction{
-			NonceKeys: nil,
-			Frames:    []Frame{{}},
-
+			Frames:              []Frame{{}},
 			BlobVersionedHashes: []common.Hash{{}},
 		}},
 		{"integer boundaries", &FrameTransaction{
-			ChainID:   maxInt,
-			NonceKeys: []uint256.Int{{1}, {127}, {128}, {255}, {256}, maxInt},
-			Nonce:     math.MaxUint64,
+			ChainID: maxInt,
+			Nonce:   math.MaxUint64,
 			Frames: []Frame{
 				{Mode: 127, Flags: 128, Limits: mdgas.MdGas{Execution: 127, State: 128}, Value: *uint256.NewInt(127), Data: []byte{0}},
 				{Mode: 255, Flags: 255, Target: new(common.Address), Limits: mdgas.MdGas{Execution: 255, State: 256}, Value: *uint256.NewInt(128), Data: []byte{127}},
 				{Limits: mdgas.MdGas{Execution: math.MaxUint64, State: math.MaxUint64}, Value: maxInt, Data: []byte{128}},
 			},
-
 			Fees:                FrameFees{TipCap: maxInt, MaxFee: maxInt},
 			BlobVersionedHashes: []common.Hash{{1}, {1, 2}},
 		}},
 		{"maximum counts", &FrameTransaction{
-			NonceKeys: frameNonceKeysAtBit(FrameMaxNonceKeys, 255),
-			Frames:    make([]Frame, FrameMaxCount),
+			Frames: make([]Frame, FrameMaxCount),
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -133,73 +152,10 @@ func TestFrameTransactionEncodingSizeBoundaries(t *testing.T) {
 	}
 }
 
-func TestFrameTransactionNonceKeys(t *testing.T) {
-	for name, keys := range map[string][]uint256.Int{
-		"too many":   make([]uint256.Int, 17),
-		"duplicate":  {{1}, {1}},
-		"descending": {{2}, {1}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			tx := &FrameTransaction{NonceKeys: keys, Frames: []Frame{{}}}
-			require.Error(t, tx.Validate())
-			var data bytes.Buffer
-			require.NoError(t, tx.MarshalBinary(&data))
-			_, err := DecodeTransaction(data.Bytes())
-			require.Error(t, err)
-
-			tx.BlobVersionedHashes = []common.Hash{{1}}
-			wrapped := &FrameTxWrapper{FrameTransaction: tx, WrapperVersion: 1, Blobs: Blobs{{}}, Commitments: BlobKzgs{{}}, Proofs: make(KZGProofs, 128)}
-			data.Reset()
-			require.NoError(t, wrapped.MarshalBinaryWrapped(&data))
-			_, err = DecodeWrappedTransaction(data.Bytes())
-			require.Error(t, err, "wrapped frames must enforce the same nonce-key rules")
-		})
-	}
-}
-
-func TestFrameTransactionNonceDomains(t *testing.T) {
-	for _, test := range []struct {
-		name          string
-		keys          []uint256.Int
-		nonce         uint64
-		legacy, valid bool
-	}{
-		{"account", nil, 0, true, true},
-		{"zero key", []uint256.Int{{}}, 0, false, true},
-		{"zero and another key", []uint256.Int{{}, {1}}, 0, false, true},
-		{"single use", []uint256.Int{{}}, math.MaxUint64, false, true},
-		{"exhausted account", nil, math.MaxUint64, true, false},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			tx := &FrameTransaction{NonceKeys: test.keys, Nonce: test.nonce, Frames: []Frame{{}}}
-			require.Equal(t, test.legacy, tx.UsesLegacyNonce())
-			var encoded bytes.Buffer
-			require.NoError(t, tx.MarshalBinary(&encoded))
-			_, err := DecodeTransaction(encoded.Bytes())
-			if test.valid {
-				require.NoError(t, tx.Validate())
-				require.NoError(t, err)
-			} else {
-				require.Error(t, tx.Validate())
-				require.Error(t, err)
-			}
-		})
-	}
-}
-
-func TestFrameTransactionSingleUseNonceGas(t *testing.T) {
-	tx := &FrameTransaction{NonceKeys: []uint256.Int{{}}, Nonce: math.MaxUint64, Frames: []Frame{{}}}
-	intrinsic, floor, _, err := tx.GasLimits()
-	require.NoError(t, err)
-	// The selected key still pays for calldata and access; the single-use sequence is unpriced.
-	require.EqualValues(t, 12_000+475+2*16+12_100, intrinsic)
-	require.EqualValues(t, 12_000+475+2*64+12_100, floor)
-}
-
 func TestFrameTransactionProofGas(t *testing.T) {
 	claim := FrameClaim{Key: common.Hash{1}, Message: common.Hash{2}}
-	// The nonce fields encode to two nonzero bytes. Each witness byte costs 16 gas even when zero.
-	const wantIntrinsic = 12_000 + 475 + 2*16 + (62*4 + 2*16) + 2*16
+	// Each witness byte costs 16 gas even when zero.
+	const wantIntrinsic = 12_000 + 475 + (62*4 + 2*16) + 2*16
 	for _, flags := range []uint8{0, FrameProofCommit} {
 		for _, witness := range [][]byte{{0, 0}, {0xff, 0xff}} {
 			proof := claim.ProofFrame(witness, 0)
@@ -219,8 +175,9 @@ func TestFrameTransactionConstraints(t *testing.T) {
 	tests := map[string]func(*FrameTransaction){
 		"chain ID":                  func(tx *FrameTransaction) { tx.ChainID.SetUint64(2) },
 		"empty frames":              func(tx *FrameTransaction) { tx.Frames = nil },
+		"exhausted nonce":           func(tx *FrameTransaction) { tx.Nonce = math.MaxUint64 },
 		"too many frames":           func(tx *FrameTransaction) { tx.Frames = make([]Frame, 65) },
-		"mode":                      func(tx *FrameTransaction) { tx.Frames[0].Mode = 5 },
+		"mode":                      func(tx *FrameTransaction) { tx.Frames[0].Mode = 4 },
 		"flags":                     func(tx *FrameTransaction) { tx.Frames[0].Flags = 8 },
 		"value in verify":           func(tx *FrameTransaction) { tx.Frames[0].Value.SetUint64(1) },
 		"execution approval target": func(tx *FrameTransaction) { tx.Frames[0].Target = &expiry },
@@ -245,7 +202,7 @@ func TestFrameTransactionConstraints(t *testing.T) {
 	}
 	for name, mutate := range tests {
 		t.Run(name, func(t *testing.T) {
-			tx := FrameTransaction{NonceKeys: nil, ChainID: *uint256.NewInt(1), Frames: []Frame{{Mode: 1, Flags: 3, Limits: mdgas.MdGas{Execution: 100}}}}
+			tx := FrameTransaction{ChainID: *uint256.NewInt(1), Frames: []Frame{{Mode: 1, Flags: 3, Limits: mdgas.MdGas{Execution: 100}}}}
 			rules := &chain.Rules{IsBogota: true, ChainID: uint256.NewInt(1)}
 			_, err := tx.AsMessage(Signer{}, nil, rules)
 			require.NoError(t, err)
@@ -414,8 +371,7 @@ func TestMalformedProofFrames(t *testing.T) {
 func TestFrameTransactionAsMessage(t *testing.T) {
 	t.Parallel()
 	tx := FrameTransaction{
-		NonceKeys: nil,
-		ChainID:   *uint256.NewInt(1), SenderAddress: common.HexToAddress("0x1234"),
+		ChainID: *uint256.NewInt(1), SenderAddress: common.HexToAddress("0x1234"),
 		Frames: []Frame{{Mode: FrameVerify, Flags: FrameApproveBoth, Limits: mdgas.MdGas{Execution: 100}}},
 		Fees:   FrameFees{TipCap: *uint256.NewInt(2)},
 	}
@@ -433,115 +389,48 @@ func TestFrameTransactionAsMessage(t *testing.T) {
 
 func TestFrameTransactionExpiryRequiresExplicitTarget(t *testing.T) {
 	t.Parallel()
-	tx := FrameTransaction{NonceKeys: nil, SenderAddress: FrameExpiryVerifier, Frames: []Frame{{Mode: FrameVerify, Flags: FrameApproveBoth}}}
+	tx := FrameTransaction{SenderAddress: FrameExpiryVerifier, Frames: []Frame{{Mode: FrameVerify, Flags: FrameApproveBoth}}}
 	require.NoError(t, tx.Validate())
 }
 
 func TestFrameTransactionGasLimit(t *testing.T) {
 	t.Parallel()
-	t.Run("keyed nonce access", func(t *testing.T) {
-		tx := FrameTransaction{NonceKeys: []uint256.Int{{1}, {2}}, Nonce: 128, Frames: []Frame{{}}}
-		intrinsic, floor, limits, err := tx.GasLimits()
-		require.NoError(t, err)
-		require.Equal(t, uint64(12_000+475+5*16+2*12_100), intrinsic)
-		require.Equal(t, uint64(12_000+475+5*64+2*12_100), floor)
-		require.Equal(t, floor, limits.Execution)
-	})
 	t.Run("intrinsic", func(t *testing.T) {
 		tx := FrameTransaction{
-			NonceKeys: nil,
-			Frames:    []Frame{{Limits: mdgas.MdGas{Execution: 10_000, State: 1_000}, Data: []byte{0, 1}}},
+			Frames: []Frame{{Limits: mdgas.MdGas{Execution: 10_000, State: 1_000}, Data: []byte{0, 1}}},
 		}
-		require.Equal(t, uint64(12_000+475+32+20+10_000+1_000), tx.GetGasLimit())
+		require.Equal(t, uint64(12_000+475+20+10_000+1_000), tx.GetGasLimit())
 	})
 	t.Run("calldata floor", func(t *testing.T) {
 		tx := FrameTransaction{
-			NonceKeys: nil,
-			Frames:    []Frame{{Limits: mdgas.MdGas{Execution: 100, State: 1_000}, Data: make([]byte, 100)}},
+			Frames: []Frame{{Limits: mdgas.MdGas{Execution: 100, State: 1_000}, Data: make([]byte, 100)}},
 		}
-		require.Equal(t, uint64(12_000+475+102*64+1_000), tx.GetGasLimit())
+		require.Equal(t, uint64(12_000+475+100*64+1_000), tx.GetGasLimit())
 	})
 	t.Run("value transfer", func(t *testing.T) {
 		target := common.HexToAddress("0x1234")
 		tx := FrameTransaction{
-			NonceKeys: nil,
-			Frames:    []Frame{{Mode: 2, Target: &target, Value: *uint256.NewInt(1)}},
+			Frames: []Frame{{Mode: 2, Target: &target, Value: *uint256.NewInt(1)}},
 		}
-		require.Equal(t, uint64(12_000+475+128+6_000), tx.GetGasLimit())
+		require.Equal(t, uint64(12_000+475+6_000), tx.GetGasLimit())
 		tx.Frames[0].Target = nil
-		require.Equal(t, uint64(12_000+475+128), tx.GetGasLimit())
+		require.Equal(t, uint64(12_000+475), tx.GetGasLimit())
 	})
 }
 
-func frameNonceKeysAtBit(count int, bit uint) []uint256.Int {
-	keys := make([]uint256.Int, count)
-	for i := range keys {
-		keys[i].Lsh(uint256.NewInt(1), bit)
-		keys[i].AddUint64(&keys[i], uint64(i))
-	}
-	return keys
-}
-
-func TestFrameTransactionNonceGasMatchesRLP(t *testing.T) {
-	keys255 := frameNonceKeysAtBit(8, 240)
-	keys255[0].Rsh(&keys255[0], 8)
-	for _, tc := range []struct {
-		name string
-		keys []uint256.Int
-	}{
-		{"empty", nil},
-		{"zero key", []uint256.Int{{}}},
-		{"single byte", []uint256.Int{{1}, {127}}},
-		{"prefixed integer", []uint256.Int{{128}, {255}, {256}}},
-		{"full width", []uint256.Int{*new(uint256.Int).SetAllOne()}},
-		{"list payload 55", []uint256.Int{*new(uint256.Int).Lsh(uint256.NewInt(1), 160), *new(uint256.Int).Lsh(uint256.NewInt(1), 248)}},
-		{"list payload 56", []uint256.Int{*new(uint256.Int).Lsh(uint256.NewInt(1), 168), *new(uint256.Int).Lsh(uint256.NewInt(1), 248)}},
-		{"list payload 255", keys255},
-		{"list payload 256", frameNonceKeysAtBit(8, 240)},
-		{"maximum key count", frameNonceKeysAtBit(FrameMaxNonceKeys, 255)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			encodedKeys, err := rlp.EncodeToBytes(tc.keys)
-			require.NoError(t, err)
-			for _, nonce := range []uint64{0, 1, 127, 128, 255, 256, 1 << 32, math.MaxUint64} {
-				tx := FrameTransaction{NonceKeys: tc.keys, Nonce: nonce, Frames: []Frame{{}}}
-				encoded := encodedKeys
-				if tx.UsesLegacyNonce() || nonce != math.MaxUint64 {
-					encoded = rlp.AppendUint64(encodedKeys, nonce)
-				}
-				args := mdgas.FrameIntrinsicGasCalcArgs{
-					FramesLen: 1, DataLen: uint64(len(encoded)),
-					DataNonZeroLen: uint64(len(encoded) - bytes.Count(encoded, []byte{0})),
-				}
-				if !tx.UsesLegacyNonce() {
-					args.KeyedNoncesLen = uint64(len(tc.keys))
-				}
-				want := mdgas.CalcFrameIntrinsicGas(args)
-				intrinsic, floor, limits, err := tx.GasLimits()
-				require.NoError(t, err)
-				require.Equal(t, want.ExecutionGas, intrinsic, "nonce %d", nonce)
-				require.Equal(t, want.FloorGasCost, floor, "nonce %d", nonce)
-				require.Equal(t, max(intrinsic, floor), limits.Execution)
-			}
-		})
-	}
-}
-
 func TestFrameTransactionGasLimitsNoAllocations(t *testing.T) {
-	for _, keys := range [][]uint256.Int{{{}}, frameNonceKeysAtBit(FrameMaxNonceKeys, 255)} {
-		tx := FrameTransaction{NonceKeys: keys, Nonce: math.MaxUint64, Frames: []Frame{{}}}
-		allocs := testing.AllocsPerRun(100, func() {
-			if _, _, _, err := tx.GasLimits(); err != nil {
-				t.Fatal(err)
-			}
-		})
-		require.Zero(t, allocs, "key count %d", len(keys))
-	}
+	tx := FrameTransaction{Frames: []Frame{{Data: []byte{0, 1}}}}
+	allocs := testing.AllocsPerRun(100, func() {
+		if _, _, _, err := tx.GasLimits(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	require.Zero(t, allocs)
 }
 
 func TestFrameProofHashVectors(t *testing.T) {
-	// EIP-8250 includes the nonce-key list in the EIP-8141 signing payload.
-	// https://github.com/ethereum/EIPs/blob/75fa26cc90d42dbb34e34fa69e7363ae7cc4c7e0/assets/eip-8250/transaction-hash-vectors.json
+	// The EIP publishes the raw transactions alongside their signing hashes and IDs.
+	// https://eips.ethereum.org/assets/eip-8141/transaction-hash-vectors.json
 	data, err := os.ReadFile("testdata/frame-proof-hashes.json")
 	require.NoError(t, err)
 	var vectors []struct {
@@ -568,7 +457,7 @@ func TestFrameProofHashVectors(t *testing.T) {
 
 func TestFrameTransactionSigner(t *testing.T) {
 	t.Parallel()
-	tx := &FrameTransaction{NonceKeys: nil, ChainID: *uint256.NewInt(1), SenderAddress: common.HexToAddress("0x1234"), Frames: []Frame{{}}}
+	tx := &FrameTransaction{ChainID: *uint256.NewInt(1), SenderAddress: common.HexToAddress("0x1234"), Frames: []Frame{{}}}
 	for _, tc := range []struct {
 		name   string
 		signer Signer
@@ -611,16 +500,16 @@ func TestFrameTransactionSenderDoesNotValidateSignatures(t *testing.T) {
 
 func TestFrameTransactionJSON(t *testing.T) {
 	t.Parallel()
-	input := []byte(`{"type":"0x6","chainId":"0x1","nonce":"0x7","nonceKeys":["0x1","0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"],"sender":"0x0000000000000000000000000000000000001234","frames":[{"mode":"0x1","flags":"0x3","target":null,"gasLimit":"0x64","stateGasLimit":"0x0","value":"0x0","data":"0x0102"},{"mode":"0x4","flags":"0x0","target":null,"gasLimit":"0x64","stateGasLimit":"0x0","value":"0x0","data":"0x0304"}],"maxPriorityFeePerGas":"0x2","maxFee":"0x14","blobVersionedHashes":[]}`)
+	input := []byte(`{"type":"0x6","chainId":"0x1","nonce":"0x7","sender":"0x0000000000000000000000000000000000001234","frames":[{"mode":"0x1","flags":"0x3","target":null,"gasLimit":"0x64","stateGasLimit":"0x0","value":"0x0","data":"0x0102"},{"mode":"0x2","flags":"0x0","target":null,"gasLimit":"0x64","stateGasLimit":"0x0","value":"0x0","data":"0x0304"}],"maxPriorityFeePerGas":"0x2","maxFee":"0x14","blobVersionedHashes":[]}`)
 	tx, err := UnmarshalTransactionFromJSON(input)
 	require.NoError(t, err)
 	require.Equal(t, uint64(7), tx.GetNonce())
 	require.Equal(t, []byte{1, 2}, tx.(*FrameTransaction).Frames[0].Data)
 	require.Len(t, tx.(*FrameTransaction).Frames, 2)
-	require.EqualValues(t, FrameAssert, tx.(*FrameTransaction).Frames[1].Mode)
-	require.Equal(t, []uint256.Int{{1}, *new(uint256.Int).SetAllOne()}, tx.(*FrameTransaction).NonceKeys)
+	require.EqualValues(t, FrameSender, tx.(*FrameTransaction).Frames[1].Mode)
 	out, err := json.Marshal(tx)
 	require.NoError(t, err)
+	require.NotContains(t, string(out), `"nonceKeys"`)
 	decoded, err := UnmarshalTransactionFromJSON(out)
 	require.NoError(t, err)
 	require.Equal(t, tx.Hash(), decoded.Hash())
@@ -629,13 +518,13 @@ func TestFrameTransactionJSON(t *testing.T) {
 func TestFrameJSONRejectsUnknownMode(t *testing.T) {
 	t.Parallel()
 	var frame Frame
-	require.EqualError(t, json.Unmarshal([]byte(`{"mode":"0x5"}`), &frame), "invalid frame mode or flags")
+	require.EqualError(t, json.Unmarshal([]byte(`{"mode":"0x4"}`), &frame), "invalid frame mode or flags")
 	require.EqualError(t, json.Unmarshal([]byte(`{"mode":"0x104"}`), &frame), "invalid frame mode or flags")
 }
 
 func TestFrameTransactionBlobWrapper(t *testing.T) {
 	t.Parallel()
-	tx := &FrameTransaction{NonceKeys: nil, Frames: []Frame{{}}, BlobVersionedHashes: []common.Hash{{1}}}
+	tx := &FrameTransaction{Frames: []Frame{{}}, BlobVersionedHashes: []common.Hash{{1}}}
 	payload, err := rlp.EncodeToBytes([]any{(*frameTransactionRLP)(tx), uint64(1), Blobs{{}}, BlobKzgs{{}}, make(KZGProofs, 128)})
 	require.NoError(t, err)
 	wrapped := append([]byte{FrameTxType}, payload...)
@@ -657,7 +546,7 @@ func TestFrameTransactionBlobWrapper(t *testing.T) {
 }
 
 func TestFrameTransactionUnwrapSidecar(t *testing.T) {
-	tx := &FrameTransaction{NonceKeys: nil, Frames: []Frame{{}}, BlobVersionedHashes: []common.Hash{{1}}}
+	tx := &FrameTransaction{Frames: []Frame{{}}, BlobVersionedHashes: []common.Hash{{1}}}
 	wrapper := &FrameTxWrapper{FrameTransaction: tx, WrapperVersion: 1, Blobs: Blobs{{}}, Commitments: BlobKzgs{{}}, Proofs: make(KZGProofs, 128)}
 	var wrapped, canonical bytes.Buffer
 	require.NoError(t, wrapper.MarshalBinaryWrapped(&wrapped))
@@ -672,33 +561,11 @@ func TestFrameTransactionUnwrapSidecar(t *testing.T) {
 }
 
 func TestFrameTransactionCopySidecar(t *testing.T) {
-	tx := &FrameTxWrapper{FrameTransaction: &FrameTransaction{NonceKeys: nil, Frames: []Frame{{}}, BlobVersionedHashes: []common.Hash{{1}}}, WrapperVersion: 1, Blobs: Blobs{{}}, Commitments: BlobKzgs{{}}, Proofs: make(KZGProofs, 128)}
+	tx := &FrameTxWrapper{FrameTransaction: &FrameTransaction{Frames: []Frame{{}}, BlobVersionedHashes: []common.Hash{{1}}}, WrapperVersion: 1, Blobs: Blobs{{}}, Commitments: BlobKzgs{{}}, Proofs: make(KZGProofs, 128)}
 	copied := CopyTxs(Transactions{tx})
 	require.IsType(t, tx, copied[0])
 	wrapper := copied[0].(*FrameTxWrapper)
 	require.Equal(t, byte(1), wrapper.WrapperVersion)
 	wrapper.Blobs[0][0] = 1
 	require.Zero(t, tx.Blobs[0][0])
-}
-
-func TestFrameTransactionJSONRequiresNonceKeys(t *testing.T) {
-	tx := FrameTransaction{Frames: []Frame{{}}}
-	encoded, err := json.Marshal(&tx)
-	require.NoError(t, err)
-	var fields map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(encoded, &fields))
-	require.JSONEq(t, "[]", string(fields["nonceKeys"]))
-	var decoded FrameTransaction
-	require.NoError(t, json.Unmarshal(encoded, &decoded))
-	require.True(t, decoded.UsesLegacyNonce())
-
-	delete(fields, "nonceKeys")
-	encoded, err = json.Marshal(fields)
-	require.NoError(t, err)
-	require.ErrorContains(t, json.Unmarshal(encoded, new(FrameTransaction)), "missing required frame transaction field")
-
-	fields["nonceKeys"] = json.RawMessage("null")
-	encoded, err = json.Marshal(fields)
-	require.NoError(t, err)
-	require.ErrorContains(t, json.Unmarshal(encoded, new(FrameTransaction)), "missing required frame transaction field")
 }

@@ -25,30 +25,22 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 )
 
-func TestFrameContextLazyHashes(t *testing.T) {
+func TestFrameContextLazySigningHash(t *testing.T) {
 	ts := New(NewNoopReader())
 	t.Cleanup(ts.Close)
 	tx := &types.FrameTransaction{
-		NonceKeys: []uint256.Int{{1}, {2}},
-		Frames:    []types.Frame{{Data: []byte{3}}},
+		Frames: []types.Frame{{Data: []byte{3}}},
 	}
 	ctx := ts.NewFrameContext(tx, uint256.Int{})
 	require.Zero(t, ctx.signingHash, "construction must not compute the signing hash")
-	require.Zero(t, ctx.nonceKeysHash, "construction must not compute the nonce-keys hash")
 
 	wantSigningHash := tx.SigningHash(nil)
 	signingHash := ctx.SigningHash()
 	require.Equal(t, wantSigningHash, signingHash)
-	require.Zero(t, ctx.nonceKeysHash, "reading the signing hash must not compute the nonce-keys hash")
-	wantNonceKeysHash := tx.NonceKeysHash()
-	nonceKeysHash := ctx.NonceKeysHash()
-	require.Equal(t, wantNonceKeysHash, nonceKeysHash)
 
 	allocs := testing.AllocsPerRun(100, func() {
 		signingHash = ctx.SigningHash()
-		nonceKeysHash = ctx.NonceKeysHash()
 	})
 	require.Zero(t, allocs, "cached reads must not allocate for hashing again")
 	require.Equal(t, wantSigningHash, signingHash)
-	require.Equal(t, wantNonceKeysHash, nonceKeysHash)
 }

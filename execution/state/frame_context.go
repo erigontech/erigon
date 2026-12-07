@@ -25,7 +25,7 @@ import (
 )
 
 // FrameContext shares transaction-wide approvals and gas accounting across frames
-// and nested calls. State rollback, including ASSERT body rollback, restores
+// and nested calls. Rolling back a frame or atomic batch restores
 // journaled approvals and state-gas charges to the chosen snapshot. Execution gas
 // remains charged.
 type FrameContext struct {
@@ -35,20 +35,14 @@ type FrameContext struct {
 	Payer          accounts.Address
 	SenderApproved bool
 	MaxCost        uint256.Int
-	LegacyNonce    uint64 // Sender's account nonce before any frame executes, for TXPARAM.
 	journal        *journal
 	undo           journalExtra
 	claims         map[types.FrameClaim]struct{}
 	storageOwners  map[frameStorageSlot]uint8 // Charging frame index plus one; zero means no outstanding charge.
-	journalStart   int
-	logStart       int
-	trace          *TransactionTrace
 
-	// Transaction data is fixed during execution, so hash caches survive frame reverts.
-	signingHash      common.Hash
-	nonceKeysHash    common.Hash
-	signingHashSet   bool
-	nonceKeysHashSet bool
+	// The signing hash depends only on transaction data and survives frame reverts.
+	signingHash    common.Hash
+	signingHashSet bool
 }
 
 type frameStorageSlot struct {
@@ -60,7 +54,6 @@ func (ts *TransactionState) NewFrameContext(tx *types.FrameTransaction, maxCost 
 	ctx := &FrameContext{Transaction: tx, Receipts: make([]types.FrameReceipt, len(tx.Frames)), MaxCost: maxCost, journal: ts.journal}
 	ctx.undo.frame = ctx
 	ctx.storageOwners = make(map[frameStorageSlot]uint8)
-	ctx.journalStart, ctx.logStart = len(ts.journal.entries), ts.LogCount()
 	return ctx
 }
 
@@ -84,14 +77,6 @@ func (ctx *FrameContext) RecordClaim(claim types.FrameClaim) {
 func (ctx *FrameContext) HasClaim(claim types.FrameClaim) bool {
 	_, ok := ctx.claims[claim]
 	return ok
-}
-
-func (ctx *FrameContext) NonceKeysHash() common.Hash {
-	if !ctx.nonceKeysHashSet {
-		ctx.nonceKeysHash = ctx.Transaction.NonceKeysHash()
-		ctx.nonceKeysHashSet = true
-	}
-	return ctx.nonceKeysHash
 }
 
 // ResetFrameTransientStorage isolates transient storage between transaction frames.

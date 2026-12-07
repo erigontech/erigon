@@ -42,7 +42,7 @@ func validFrameFlags(mode, flags uint8) bool {
 	if mode == FrameProof {
 		return flags&^FrameProofCommit == 0
 	}
-	return mode <= FrameAssert && flags&^(FrameApproveBoth|FrameAtomicBatch) == 0
+	return mode <= FrameSender && flags&^(FrameApproveBoth|FrameAtomicBatch) == 0
 }
 
 // FrameClaim identifies exactly what one verifier has authorized.

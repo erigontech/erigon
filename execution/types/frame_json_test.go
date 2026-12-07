@@ -38,9 +38,6 @@ func TestFrameJSONMatchesMarshal(t *testing.T) {
 	limits := mdgas.MdGas{Execution: math.MaxUint64, State: math.MaxUint64}
 	timestamp := hexutil.Uint64(42)
 	for name, value := range map[string]jsonstream.Marshaler{
-		"nil keys":       FrameNonceKeys(nil),
-		"empty keys":     FrameNonceKeys{},
-		"keys":           FrameNonceKeys{{}, {1}, maxValue},
 		"nil frames":     Frames(nil),
 		"empty frames":   Frames{},
 		"frames":         Frames{{}, {Mode: FrameSender, Flags: 4, Target: &target, Limits: limits, Value: maxValue, Data: []byte{0, 0xff}}},

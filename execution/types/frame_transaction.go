@@ -41,7 +41,6 @@ const (
 	FrameVerify
 	FrameSender
 	FrameProof
-	FrameAssert
 )
 
 const (
@@ -51,12 +50,12 @@ const (
 	FrameAtomicBatch      = 4
 	FrameProofCommit      = 8
 	FrameMaxCount         = 64
-	FrameMaxNonceKeys     = 16
 )
 
-var FrameExpiryVerifier = common.HexToAddress("0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf")
+// FrameTxPayloadFields is the number of RLP fields in a bare frame transaction.
+const FrameTxPayloadFields = 6
 
-var FrameNonceManager = common.HexToAddress("0x8250968C12e01A19d6F667b9B2F3b3A4d0e51cB7")
+var FrameExpiryVerifier = common.HexToAddress("0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf")
 
 var FrameRecentRootVerifier = common.HexToAddress("0x8272D9679689Ea2f307140CdF9002D27dC00Ffff")
 
@@ -147,12 +146,9 @@ func framePriorityCost(gas uint64, tipCap, available *uint256.Int) uint256.Int {
 
 // FrameTransaction carries an explicit sender and a sequence of calls that
 // authorize execution, select a payer and perform the requested work.
-// Its format combines EIP-8141 frames with EIP-8250 nonce keys:
-// https://eips.ethereum.org/EIPS/eip-8141 and https://eips.ethereum.org/EIPS/eip-8250.
 type FrameTransaction struct {
 	TransactionMisc     `rlp:"-"`
 	ChainID             uint256.Int
-	NonceKeys           []uint256.Int
 	Nonce               uint64
 	SenderAddress       common.Address
 	Frames              []Frame
@@ -170,9 +166,9 @@ func (frame *Frame) ResolvedTarget(sender common.Address) common.Address {
 	return *frame.Target
 }
 
-// VERIFY permits APPROVE in static execution. ASSERT and PROOF also forbid APPROVE.
+// VERIFY runs in static context with APPROVE enabled. PROOF runs in pure context.
 func (frame *Frame) IsStatic() bool {
-	return frame.Mode == FrameVerify || frame.Mode == FrameAssert || frame.Mode == FrameProof
+	return frame.Mode == FrameVerify || frame.Mode == FrameProof
 }
 
 func (frame *Frame) IsExpiryVerifier() bool {
@@ -200,7 +196,7 @@ func (tx *FrameTransaction) ExpiryFrame() *Frame {
 // Validate checks structure, gas limits and native proofs without reading state.
 // Authorization, nonce consumption and payment are checked during frame execution.
 func (tx *FrameTransaction) Validate() error {
-	if err := tx.validateNonceKeys(); err != nil {
+	if err := tx.validateNonce(); err != nil {
 		return err
 	}
 	if len(tx.Frames) == 0 || len(tx.Frames) > FrameMaxCount {
@@ -230,9 +226,6 @@ func (tx *FrameTransaction) Validate() error {
 			if frame.Flags&FrameProofCommit != 0 && common.Hash(frame.Data[32:64]) == (common.Hash{}) {
 				return fmt.Errorf("invalid frame %d mode or flags: a committed proof requires an explicit message", i)
 			}
-		}
-		if i > 0 && tx.Frames[i-1].Mode == FrameAssert && frame.Mode != FrameAssert {
-			return fmt.Errorf("invalid frame %d mode or flags: ASSERT frames must form a trailing suffix", i)
 		}
 		if frame.Mode != FrameSender && !frame.Value.IsZero() {
 			return fmt.Errorf("frame %d value requires sender mode", i)
@@ -311,13 +304,6 @@ func (tx *FrameTransaction) GetGasLimit() uint64 {
 // dimension can borrow capacity from the other.
 func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.MdGas, err error) {
 	args := mdgas.FrameIntrinsicGasCalcArgs{FramesLen: uint64(len(tx.Frames))}
-	if !tx.UsesLegacyNonce() {
-		args.KeyedNoncesLen = uint64(len(tx.NonceKeys))
-	}
-	// EIP-8250 charges the RLP-encoded nonce key list, including its prefix, as
-	// calldata. Only a single-use keyed nonce (MaxUint64) omits the nonce value
-	// from that charge.
-	args.DataLen, args.DataNonZeroLen = tx.nonceDataCounts()
 	addData := func(data []byte) {
 		args.DataLen += uint64(len(data))
 		args.DataNonZeroLen += uint64(mdgas.CountNonZeroBytes(data))
@@ -358,30 +344,6 @@ func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.M
 		return 0, 0, limits, errors.New("frame gas limit overflow")
 	}
 	return intrinsic, floor, limits, nil
-}
-
-func (tx *FrameTransaction) nonceDataCounts() (size, nonZero uint64) {
-	payloadLen := 0
-	for _, key := range tx.NonceKeys {
-		keyLen := rlp.Uint256Len(key)
-		payloadLen += keyLen
-		// Single-byte integers (including zero as 0x80) and integer prefixes
-		// each contribute one nonzero byte.
-		nonZero++
-		if keyLen > 1 {
-			keyBytes := key.Bytes32()
-			nonZero += uint64(mdgas.CountNonZeroBytes(keyBytes[:]))
-		}
-	}
-	var buf [9]byte
-	prefixLen := rlp.EncodeListPrefixToBuf(payloadLen, buf[:])
-	nonZero += uint64(mdgas.CountNonZeroBytes(buf[:prefixLen]))
-	var nonceLen int
-	if !tx.UsesSingleUseNonce() {
-		nonceLen = rlp.EncodeU64ToBuf(tx.Nonce, buf[:])
-	}
-	nonZero += uint64(mdgas.CountNonZeroBytes(buf[:nonceLen]))
-	return uint64(payloadLen + prefixLen + nonceLen), nonZero
 }
 
 func (tx *FrameTransaction) GetValue() *uint256.Int { return new(uint256.Int) }
@@ -454,52 +416,14 @@ func (tx *FrameTransaction) DecodeRLP(s *rlp.Stream) error {
 	if err := s.Decode((*frameTransactionRLP)(tx)); err != nil {
 		return err
 	}
-	return tx.validateNonceKeys()
+	return tx.validateNonce()
 }
 
-func (tx *FrameTransaction) validateNonceKeys() error {
-	if len(tx.NonceKeys) > FrameMaxNonceKeys {
-		return errors.New("invalid nonce key count")
-	}
-	if tx.UsesLegacyNonce() && tx.Nonce == math.MaxUint64 {
+func (tx *FrameTransaction) validateNonce() error {
+	if tx.Nonce == math.MaxUint64 {
 		return errors.New("nonce has max value")
 	}
-	for i := 1; i < len(tx.NonceKeys); i++ {
-		if !tx.NonceKeys[i-1].Lt(&tx.NonceKeys[i]) {
-			return errors.New("nonce keys not strictly increasing")
-		}
-	}
 	return nil
-}
-
-// UsesLegacyNonce identifies the empty key set, which consumes the sender's account
-// nonce. Every explicit key, including zero, selects FrameNonceManager storage.
-func (tx *FrameTransaction) UsesLegacyNonce() bool {
-	return len(tx.NonceKeys) == 0
-}
-
-// UsesSingleUseNonce reports whether each nonce key must start at zero and is
-// consumed by setting its sequence to MaxUint64.
-func (tx *FrameTransaction) UsesSingleUseNonce() bool {
-	return tx.Nonce == math.MaxUint64 && !tx.UsesLegacyNonce()
-}
-
-func FrameNonceSlot(sender common.Address, key uint256.Int) common.Hash {
-	var input [64]byte
-	copy(input[12:32], sender[:])
-	key.PutUint256(input[32:])
-	return crypto.Keccak256Hash(input[:])
-}
-
-// NonceKeysHash uses fixed-width words for the count and keys, as required by
-// transaction introspection. This commitment is distinct from the RLP encoding.
-func (tx *FrameTransaction) NonceKeysHash() common.Hash {
-	input := make([]byte, 32*(1+len(tx.NonceKeys)))
-	uint256.NewInt(uint64(len(tx.NonceKeys))).PutUint256(input[:32])
-	for i := range tx.NonceKeys {
-		tx.NonceKeys[i].PutUint256(input[32*(i+1):])
-	}
-	return crypto.Keccak256Hash(input)
 }
 
 func (tx *FrameTransaction) MarshalBinary(w io.Writer) error {
@@ -519,11 +443,6 @@ func (tx *FrameTransaction) EncodeRLP(w io.Writer) error {
 
 func (tx *FrameTransaction) EncodingSize() int {
 	payloadSize := rlp.Uint256Len(tx.ChainID)
-	nonceKeysSize := 0
-	for _, key := range tx.NonceKeys {
-		nonceKeysSize += rlp.Uint256Len(key)
-	}
-	payloadSize += rlp.ListLen(nonceKeysSize)
 	payloadSize += rlp.U64Len(tx.Nonce) + rlp.StringLen(tx.SenderAddress[:])
 
 	framesSize := 0
@@ -585,5 +504,5 @@ func (tx *FrameTransaction) SigningHash(*uint256.Int) common.Hash {
 		}
 		frames[i] = []any{frame.Mode, frame.Flags, target, frame.Limits, frame.Value, data}
 	}
-	return prefixedRlpHash(FrameTxType, []any{tx.ChainID, tx.NonceKeys, tx.Nonce, tx.SenderAddress, frames, tx.Fees, tx.BlobVersionedHashes})
+	return prefixedRlpHash(FrameTxType, []any{tx.ChainID, tx.Nonce, tx.SenderAddress, frames, tx.Fees, tx.BlobVersionedHashes})
 }

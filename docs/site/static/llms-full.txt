@@ -6973,7 +6973,7 @@ Withdrawal entries are an Erigon extension: other clients report one result per 
 
 ## Fee accounting
 
-Historical replays and `trace_rawTransaction` apply normal fee accounting, including upfront charges, refunds and block-producer payments. This also applies to frame transactions, so their assertions observe the same fee debits as block execution.
+Historical replays and `trace_rawTransaction` apply normal fee accounting, including upfront charges, refunds and block-producer payments. This also applies to frame transactions, so frames observe the same balances as during block execution.
 
 `trace_call` and `trace_callMany` follow `eth_call`: a call with a zero effective gas price runs free and sees `BASEFEE` 0; a priced call must cover and pay for its gas. The gas is bought before execution, so balance reads observe the charge.
 
@@ -8366,7 +8366,7 @@ Without state overrides, replay preserves the original gas budgets and charges f
 
 In this mode, replay can credit the transaction value to its recipient without debiting an underfunded sender. Gas refunds are also skipped, while tips are still credited to the block producer. These balance changes can affect later transactions and their logs.
 
-Blocks containing a frame transaction preserve the original gas budgets and normal fee accounting for **every transaction in the block**, even with overrides. Frame assertions can observe the fee effects of earlier transactions. An override that leaves a payer underfunded returns an error; code that exceeds its original budget runs out of gas. The RPC gas cap does not apply to these blocks or to replay without overrides.
+Blocks containing a frame transaction preserve the original gas budgets and normal fee accounting for **every transaction in the block**, even with overrides. A frame can read balances affected by fees paid earlier in the block. An override that leaves a payer underfunded returns an error; code that exceeds its original budget runs out of gas. The RPC gas cap does not apply to these blocks or to replay without overrides.
 
 ### `overlay_callConstructor`
 
@@ -8385,7 +8385,7 @@ Replays the transaction that deployed a contract using replacement initcode at t
 { "code": "0x<runtime_bytecode>" }
 ```
 
-A successful deployment returns `null` if its runtime code is empty, the factory reverts it, or `SELFDESTRUCT` deletes it in the same transaction. If an `ASSERT` frame fails, the method returns `null` for deployments rolled back with the transaction body. Deployments from the payment-approval frame survive that rollback.
+A successful deployment returns `null` if its runtime code is empty, the factory reverts it, or `SELFDESTRUCT` deletes it in the same transaction. A deployment rolled back by a failed atomic batch also returns `null`.
 
 If an accepted transaction never reaches the target creation during replay, the RPC returns `null`. For example, the factory may run out of gas before it executes `CREATE` or `CREATE2`.
 
