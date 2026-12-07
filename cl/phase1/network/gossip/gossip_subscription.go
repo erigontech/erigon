@@ -23,18 +23,16 @@ type TopicSubscription struct {
 }
 
 type TopicSubscriptions struct {
-	p2p          p2p.P2PManager
-	subs         map[string]*TopicSubscription
-	mutex        sync.RWMutex
-	toSubscribes map[string]time.Time // this indicates the topics that probably need to be subscribed later
+	p2p   p2p.P2PManager
+	subs  map[string]*TopicSubscription
+	mutex sync.RWMutex
 }
 
 func NewTopicSubscriptions(ctx context.Context, p2p p2p.P2PManager) *TopicSubscriptions {
 	s := &TopicSubscriptions{
-		p2p:          p2p,
-		subs:         make(map[string]*TopicSubscription),
-		mutex:        sync.RWMutex{},
-		toSubscribes: make(map[string]time.Time),
+		p2p:   p2p,
+		subs:  make(map[string]*TopicSubscription),
+		mutex: sync.RWMutex{},
 	}
 	go s.expireCheck(ctx)
 	return s
@@ -93,22 +91,11 @@ func (t *TopicSubscriptions) GetTopic(topic string) *pubsub.Topic {
 }
 
 func (t *TopicSubscriptions) Add(topic string, topicHandle *pubsub.Topic, validator pubsub.ValidatorEx) error {
-	deferredExpiry, ok, err := t.addInternal(topic, topicHandle, validator)
-	if err != nil {
-		return err
-	}
-	if ok {
-		return t.SubscribeWithExpiry(topic, deferredExpiry)
-	}
-	return nil
-}
-
-func (t *TopicSubscriptions) addInternal(topic string, topicHandle *pubsub.Topic, validator pubsub.ValidatorEx) (deferredExpiry time.Time, hasDeferredExpiry bool, err error) {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
 
 	if _, ok := t.subs[topic]; ok {
-		return time.Time{}, false, errors.New("topic already exists")
+		return errors.New("topic already exists")
 	}
 	t.subs[topic] = &TopicSubscription{
 		topic:     topicHandle,
@@ -116,11 +103,7 @@ func (t *TopicSubscriptions) addInternal(topic string, topicHandle *pubsub.Topic
 		validator: validator,
 		expiry:    time.Unix(0, 0),
 	}
-	if expiry, ok := t.toSubscribes[topic]; ok {
-		delete(t.toSubscribes, topic)
-		return expiry, true, nil
-	}
-	return time.Time{}, false, nil
+	return nil
 }
 
 func (t *TopicSubscriptions) Remove(topic string) error {
@@ -162,9 +145,6 @@ func (t *TopicSubscriptions) SubscribeWithExpiry(topic string, expiry time.Time)
 	defer t.mutex.Unlock()
 	sub, ok := t.subs[topic]
 	if !ok {
-		if currentExpiry, exists := t.toSubscribes[topic]; !exists || expiry.After(currentExpiry) {
-			t.toSubscribes[topic] = expiry
-		}
 		return errors.New("topic not found")
 	}
 

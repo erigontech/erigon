@@ -757,67 +757,39 @@ func (g *GossipManager) subscribeUpcomingProposerPreferences() {
 func (g *GossipManager) subscribeUpcomingTopics(digest common.Bytes4, names ...string) error {
 	g.servicesMu.Lock()
 	defer g.servicesMu.Unlock()
-	services := g.registeredServices
-	inRange := make([]bool, len(services))
-	outOfRangeNames := make(map[string]struct{})
-	for i := range services {
-		var err error
-		if inRange[i], err = g.serviceInRange(&services[i], digest); err != nil {
-			return err
-		}
-		if !inRange[i] {
-			for _, name := range services[i].names {
-				outOfRangeNames[name] = struct{}{}
+	oldExpiries := make(map[string]time.Time)
+	for _, topic := range g.subscriptions.AllTopics() {
+		if sub := g.subscriptions.Get(topic); sub != nil {
+			name := gossip.ExtractTopicName(topic)
+			if sub.expiry.After(oldExpiries[name]) {
+				oldExpiries[name] = sub.expiry
 			}
 		}
 	}
-
-	allTopics := g.subscriptions.AllTopics()
-	for _, oldTopic := range allTopics {
-		// replace fork digest with new one
-		name := gossip.ExtractTopicName(oldTopic)
-		if name == "" || len(names) > 0 && !slices.Contains(names, name) {
-			continue
-		}
-		if _, skip := outOfRangeNames[name]; skip {
-			continue
-		}
-		newTopic := composeTopic(digest, name)
-		if newTopic == oldTopic {
-			continue
-		}
-		prevTopicHandle := g.subscriptions.Get(oldTopic)
-		if prevTopicHandle == nil {
-			continue
-		}
-		if g.subscriptions.Get(newTopic) == nil {
-			if _, err := g.joinTopic(digest, name, prevTopicHandle.validator); err != nil {
-				return err
-			}
-		}
-		expiry := g.wantedExpiry(name)
-		if prevTopicHandle.expiry.After(expiry) {
-			expiry = prevTopicHandle.expiry
-		}
-		if err := g.subscriptions.SubscribeWithExpiry(newTopic, expiry); err != nil && !errors.Is(err, ErrExpiryInThePast) {
+	for i := range g.registeredServices {
+		service := &g.registeredServices[i]
+		inRange, err := g.serviceInRange(service, digest)
+		if err != nil {
 			return err
 		}
-	}
-
-	// Topics that are new in the fork have no old topic to copy.
-	for i := range services {
-		if !inRange[i] {
+		if !inRange {
 			continue
 		}
-		for _, name := range services[i].names {
-			newTopic := composeTopic(digest, name)
-			if len(names) > 0 && !slices.Contains(names, name) || g.subscriptions.Get(newTopic) != nil {
+		for _, name := range service.names {
+			if len(names) > 0 && !slices.Contains(names, name) {
 				continue
 			}
-			if _, err := g.joinTopic(digest, name, services[i].validator); err != nil {
-				return err
+			newTopic := composeTopic(digest, name)
+			if g.subscriptions.Get(newTopic) == nil {
+				if _, err := g.joinTopic(digest, name, service.validator); err != nil {
+					return err
+				}
 			}
-			if err := g.subscriptions.SubscribeWithExpiry(newTopic, g.wantedExpiry(name)); err != nil && !errors.Is(err, ErrExpiryInThePast) {
+			expiry := g.wantedExpiry(name)
+			if oldExpiries[name].After(expiry) {
+				expiry = oldExpiries[name]
+			}
+			if err := g.subscriptions.SubscribeWithExpiry(newTopic, expiry); err != nil && !errors.Is(err, ErrExpiryInThePast) {
 				return err
 			}
 		}

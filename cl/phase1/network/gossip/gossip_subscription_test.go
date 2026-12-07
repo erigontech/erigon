@@ -82,7 +82,6 @@ func (s *TopicSubscriptionsTestSuite) TestNewTopicSubscriptions() {
 	ts := NewTopicSubscriptions(context.Background(), s.mockP2P)
 	s.NotNil(ts)
 	s.NotNil(ts.subs)
-	s.NotNil(ts.toSubscribes)
 	s.Equal(s.mockP2P, ts.p2p)
 }
 
@@ -175,31 +174,6 @@ func (s *TopicSubscriptionsTestSuite) TestAdd_Duplicate() {
 	if s.Error(err) {
 		s.Contains(err.Error(), "topic already exists")
 	}
-}
-
-func (s *TopicSubscriptionsTestSuite) TestAdd_WithPendingSubscription() {
-	topic := "/eth2/abcd1234/beacon_block/ssz_snappy"
-	topicHandle, err := s.ps.Join(topic)
-	s.Require().NoError(err)
-
-	validator := func(ctx context.Context, pid peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
-		return pubsub.ValidationAccept
-	}
-
-	// Try to subscribe before adding the topic
-	futureExpiry := time.Now().Add(1 * time.Hour)
-	err = s.ts.SubscribeWithExpiry(topic, futureExpiry)
-	s.Error(err)
-	s.Contains(err.Error(), "topic not found")
-
-	// Now add the topic - it should automatically subscribe with the pending expiry
-	err = s.ts.Add(topic, topicHandle, validator)
-	s.NoError(err)
-
-	result := s.ts.Get(topic)
-	s.NotNil(result)
-	s.NotNil(result.sub) // Should be subscribed now
-	s.Equal(futureExpiry.Unix(), result.expiry.Unix())
 }
 
 func (s *TopicSubscriptionsTestSuite) TestRemove_Success() {
@@ -315,32 +289,6 @@ func (s *TopicSubscriptionsTestSuite) TestSubscribeWithExpiry_TopicNotFound() {
 	err := s.ts.SubscribeWithExpiry("non_existent_topic", futureExpiry)
 	s.Error(err)
 	s.Contains(err.Error(), "topic not found")
-
-	// Verify it's added to toSubscribes
-	s.ts.mutex.RLock()
-	_, ok := s.ts.toSubscribes["non_existent_topic"]
-	s.ts.mutex.RUnlock()
-	s.True(ok)
-}
-
-func (s *TopicSubscriptionsTestSuite) TestSubscribeWithExpiry_TopicNotFound_KeepsMaxPendingExpiry() {
-	topic := "non_existent_topic"
-	longExpiry := time.Now().Add(2 * time.Hour)
-	shortExpiry := time.Now().Add(1 * time.Hour)
-
-	err := s.ts.SubscribeWithExpiry(topic, longExpiry)
-	s.Error(err)
-	s.Contains(err.Error(), "topic not found")
-
-	err = s.ts.SubscribeWithExpiry(topic, shortExpiry)
-	s.Error(err)
-	s.Contains(err.Error(), "topic not found")
-
-	s.ts.mutex.RLock()
-	pendingExpiry, ok := s.ts.toSubscribes[topic]
-	s.ts.mutex.RUnlock()
-	s.True(ok)
-	s.Equal(longExpiry.Unix(), pendingExpiry.Unix())
 }
 
 func (s *TopicSubscriptionsTestSuite) TestSubscribeWithExpiry_ExpiryInPast() {

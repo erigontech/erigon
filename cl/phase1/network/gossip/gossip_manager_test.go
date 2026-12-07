@@ -61,6 +61,13 @@ func (g *GossipManager) registerGossipService(service serviceintf.Service[any], 
 	return g.register(GossipService{Service: service, conditions: conditions})
 }
 
+// addServiceNamesForTest registers a service for names without joining any topic.
+func (g *GossipManager) addServiceNamesForTest(validator pubsub.ValidatorEx, names ...string) {
+	g.servicesMu.Lock()
+	defer g.servicesMu.Unlock()
+	g.registeredServices = append(g.registeredServices, GossipService{names: names, validator: validator})
+}
+
 type topicForkDigestMessage struct {
 	digest common.Bytes4
 }
@@ -765,6 +772,7 @@ func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopics_WithTopic
 	// Add the old topic to subscriptions
 	err = s.gm.subscriptions.Add(oldTopic, oldTopicHandle, validator)
 	s.Require().NoError(err)
+	s.gm.addServiceNamesForTest(validator, topicName)
 
 	// Set a future expiry for the old topic
 	futureExpiry := time.Now().Add(1 * time.Hour)
@@ -804,6 +812,7 @@ func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopics_SameForkD
 
 	err = s.gm.subscriptions.Add(topic, topicHandle, validator)
 	s.Require().NoError(err)
+	s.gm.addServiceNamesForTest(validator, topicName)
 
 	// Set a future expiry for the topic
 	futureExpiry := time.Now().Add(1 * time.Hour)
@@ -830,6 +839,7 @@ func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopics_MultipleT
 		return pubsub.ValidationAccept
 	}
 
+	s.gm.addServiceNamesForTest(validator, topicNames...)
 	// Add multiple topics
 	futureExpiry := time.Now().Add(1 * time.Hour)
 	for _, topicName := range topicNames {
@@ -880,6 +890,7 @@ func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopicsSubscribes
 		}
 	}
 
+	s.gm.addServiceNamesForTest(validator, existingName, remainingName)
 	addTopic(composeTopic(oldDigestA, existingName), true)
 	addTopic(composeTopic(oldDigestB, existingName), true)
 	addTopic(composeTopic(newDigest, existingName), false)
@@ -1834,8 +1845,7 @@ func TestPublishBackground_DeliversToRemotePeer(t *testing.T) {
 	}
 	require.NoError(t, gm.subscriptions.Add(topic, publisherTopicHandle, validator))
 	// Add only joins the topic in GossipManager's bookkeeping; it does not
-	// itself subscribe (that additionally requires a matching
-	// SubscribeWithExpiry/toSubscribes entry). gossipsub only grafts peers
+	// itself subscribe (that requires SubscribeWithExpiry). gossipsub only grafts peers
 	// that are actually subscribed, not merely joined, into a topic's mesh -
 	// without this, ListPeers below would never see the connected peer.
 	_, err = publisherTopicHandle.Subscribe()
