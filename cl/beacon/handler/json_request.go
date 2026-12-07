@@ -17,7 +17,6 @@
 package handler
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,14 +24,24 @@ import (
 	"slices"
 )
 
-const maxValidatorObjectListRequestSize = 8 << 20
+const (
+	maxValidatorObjectListRequestSize   = 8 << 20
+	maxValidatorRegistrationRequestSize = 64 << 20
+)
 
-func decodeValidatorObjectList[T any](w http.ResponseWriter, r *http.Request) ([]*T, error) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxValidatorObjectListRequestSize))
+func decodeValidatorObjectList[T any](w http.ResponseWriter, r *http.Request, limit int64) ([]*T, error) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		return nil, err
 	}
-	return decodeJSONList[T](bytes.NewReader(body))
+	var list []*T
+	if err := json.Unmarshal(body, &list); err != nil {
+		return nil, err
+	}
+	if err := checkNoNullElements(list); err != nil {
+		return nil, err
+	}
+	return list, nil
 }
 
 // decodeJSONList decodes a JSON array of objects and rejects null elements.

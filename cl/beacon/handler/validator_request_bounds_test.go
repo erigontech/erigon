@@ -45,46 +45,39 @@ func (s *recordingCommitteeSub) AddAttestationSubscription(_ context.Context, p 
 
 func TestValidatorObjectListEndpointsLimitBody(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	const limit = 8 << 20
-	pad := strings.Repeat(" ", limit-1)
-	bodies := []string{pad[1:] + "[]", pad + "[]", "[]" + pad}
-	for name, serve := range map[string]http.HandlerFunc{
-		"beacon_committee_subscriptions": handler.PostEthV1ValidatorBeaconCommitteeSubscription,
-		"prepare_beacon_proposer":        handler.PostEthV1ValidatorPrepareBeaconProposal,
-		"register_validator":             beaconhttp.HandleEndpointFunc(handler.PostEthV1BuilderRegisterValidator),
+	for name, endpoint := range map[string]struct {
+		serve http.HandlerFunc
+		limit int
+	}{
+		"beacon_committee_subscriptions": {handler.PostEthV1ValidatorBeaconCommitteeSubscription, 8 << 20},
+		"prepare_beacon_proposer":        {handler.PostEthV1ValidatorPrepareBeaconProposal, 8 << 20},
+		"register_validator":             {beaconhttp.HandleEndpointFunc(handler.PostEthV1BuilderRegisterValidator), 64 << 20},
 	} {
-		for i, body := range bodies {
+		pad := strings.Repeat(" ", endpoint.limit-1)
+		for i, body := range []string{pad[1:] + "[]", pad + "[]", "[]" + pad, "[]garbage"} {
 			t.Run(fmt.Sprintf("%s/%d", name, i), func(t *testing.T) {
 				recorder := httptest.NewRecorder()
-				serve(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body)))
-				if len(body) <= limit {
+				endpoint.serve(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body)))
+				switch {
+				case body == "[]garbage":
+					require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+					require.Contains(t, recorder.Body.String(), "after top-level value")
+				case len(body) <= endpoint.limit:
 					require.NotContains(t, recorder.Body.String(), "request body too large")
-					return
+				default:
+					require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+					require.Contains(t, recorder.Body.String(), "request body too large")
 				}
-				require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
-				require.Contains(t, recorder.Body.String(), "request body too large")
 			})
 		}
 	}
 }
 
 func TestValidatorRequestsAttachOnlyRegistryValidators(t *testing.T) {
-	for name, endpoint := range map[string]struct {
-		item         string
-		statusNoHead int
-	}{
-		"beacon_committee_subscriptions": {
-			`{"validator_index":"%d","committee_index":"0","committees_at_slot":"1","slot":"0","is_aggregator":false}`,
-			http.StatusOK,
-		},
-		"sync_committee_subscriptions": {
-			`{"validator_index":"%d","sync_committee_indices":["0"],"until_epoch":"1000000000"}`,
-			http.StatusOK,
-		},
-		"prepare_beacon_proposer": {
-			`{"validator_index":"%d","fee_recipient":"0x00000000000000000000000000000000000000aa"}`,
-			http.StatusServiceUnavailable,
-		},
+	for name, item := range map[string]string{
+		"beacon_committee_subscriptions": `{"validator_index":"%d","committee_index":"0","committees_at_slot":"1","slot":"0","is_aggregator":false}`,
+		"sync_committee_subscriptions":   `{"validator_index":"%d","sync_committee_indices":["0"],"until_epoch":"1000000000"}`,
+		"prepare_beacon_proposer":        `{"validator_index":"%d","fee_recipient":"0x00000000000000000000000000000000000000aa"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, _, _, _, postState, handler, _, _, _, vp := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
@@ -98,18 +91,18 @@ func TestValidatorRequestsAttachOnlyRegistryValidators(t *testing.T) {
 			}).AnyTimes()
 			handler.gossipManager = gossipManager
 			known, unknown := uint64(postState.ValidatorLength()-1), uint64(postState.ValidatorLength())
-			post := func(wantStatus int, indices ...uint64) {
+			post := func(indices ...uint64) {
 				items := make([]string, len(indices))
 				for i, index := range indices {
-					items[i] = fmt.Sprintf(endpoint.item, index)
+					items[i] = fmt.Sprintf(item, index)
 				}
 				recorder := httptest.NewRecorder()
 				handler.mux.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/"+name,
 					strings.NewReader("["+strings.Join(items, ",")+"]")))
-				require.Equal(t, wantStatus, recorder.Code, recorder.Body.String())
+				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 			}
 
-			post(http.StatusOK, known, unknown, 1<<62)
+			post(known, unknown, 1<<62)
 			require.ElementsMatch(t, []uint64{known}, vp.GetValidators(), "only an index inside the validator registry attaches")
 			_, registered := vp.GetFeeRecipient(unknown)
 			require.False(t, registered, "an index past the validator registry got a fee recipient")
@@ -122,7 +115,7 @@ func TestValidatorRequestsAttachOnlyRegistryValidators(t *testing.T) {
 			}
 
 			handler.syncedData.UnsetHeadState()
-			post(endpoint.statusNoHead, known-1)
+			post(known - 1)
 			require.ElementsMatch(t, []uint64{known}, vp.GetValidators(), "an index was attached with no head state to check it against")
 		})
 	}

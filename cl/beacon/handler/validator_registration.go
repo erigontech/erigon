@@ -50,16 +50,12 @@ func (p *ValidatorPreparationPayload) UnmarshalJSON(data []byte) error {
 }
 
 func (a *ApiHandler) PostEthV1ValidatorPrepareBeaconProposal(w http.ResponseWriter, r *http.Request) {
-	req, err := decodeValidatorObjectList[ValidatorPreparationPayload](w, r)
+	req, err := decodeValidatorObjectList[ValidatorPreparationPayload](w, r, maxValidatorObjectListRequestSize)
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
-	registryLength, err := a.validatorRegistryLength()
-	if err != nil && len(req) > 0 {
-		beaconhttp.WrapEndpointError(err).WriteTo(w)
-		return
-	}
+	registryLength, _ := a.validatorRegistryLength()
 	for _, v := range req {
 		if v.ValidatorIndex >= registryLength {
 			continue

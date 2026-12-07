@@ -115,7 +115,7 @@ func (a *ApiHandler) syncCommitteeSubnets(indices []string) ([]uint64, error) {
 }
 
 func (a *ApiHandler) PostEthV1ValidatorBeaconCommitteeSubscription(w http.ResponseWriter, r *http.Request) {
-	req, err := decodeValidatorObjectList[cltypes.BeaconCommitteeSubscription](w, r)
+	req, err := decodeValidatorObjectList[cltypes.BeaconCommitteeSubscription](w, r, maxValidatorObjectListRequestSize)
 	if err != nil {
 		log.Error("failed to decode request", "err", err)
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
