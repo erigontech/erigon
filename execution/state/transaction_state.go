@@ -168,10 +168,10 @@ type TransactionState struct {
 	writes     WriteSet
 	reads      *ReadSet
 
-	relativeCreditsOn     bool
-	relativeSender   accounts.Address
-	relativeCoinbase accounts.Address
-	relativeBurnt    accounts.Address
+	relativeCreditsOn bool
+	relativeSender    accounts.Address
+	relativeCoinbase  accounts.Address
+	relativeBurnt     accounts.Address
 	// origins collects committed pre-block base cells (at originIndex) that a cold
 	// read resolves this tx. Reads record here (tx-local, lock-free) instead of writing the
 	// shared versionMap mid-execution; the executor publishes them batched at flush, so the
