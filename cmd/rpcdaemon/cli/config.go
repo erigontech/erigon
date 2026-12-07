@@ -99,6 +99,8 @@ var rootCmd = &cobra.Command{
 	Short: "rpcdaemon is JSON RPC server that connects to Erigon node for remote DB access",
 }
 
+var stateCacheStr string
+
 func RootCommand() (*cobra.Command, *httpcfg.HttpCfg) {
 	utils.CobraFlags(rootCmd, debug.Flags, utils.MetricFlags, logging.Flags)
 
@@ -122,6 +124,8 @@ func RootCommand() (*cobra.Command, *httpcfg.HttpCfg) {
 	rootCmd.PersistentFlags().UintVar(&cfg.WitnessCacheMaxMB, utils.WitnessCacheMaxMBFlag.Name, utils.WitnessCacheMaxMBFlag.Value, utils.WitnessCacheMaxMBFlag.Usage)
 	rootCmd.PersistentFlags().StringVar(&cfg.TxPoolApiAddr, "txpool.api.addr", "", "txpool api network address, for example: 127.0.0.1:9090 (default: use value of --private.api.addr)")
 
+	rootCmd.PersistentFlags().StringVar(&stateCacheStr, utils.StateCacheFlag.Name, utils.StateCacheFlag.Value, utils.StateCacheFlag.Usage)
+	_ = rootCmd.PersistentFlags().MarkHidden(utils.StateCacheFlag.Name)
 	rootCmd.PersistentFlags().BoolVar(&cfg.GRPCServerEnabled, "grpc", false, "Enable GRPC server")
 	rootCmd.PersistentFlags().StringVar(&cfg.GRPCListenAddress, "grpc.addr", nodecfg.DefaultGRPCHost, "GRPC server listening interface")
 	rootCmd.PersistentFlags().IntVar(&cfg.GRPCPort, "grpc.port", nodecfg.DefaultGRPCPort, "GRPC server listening port")
@@ -191,6 +195,9 @@ func RootCommand() (*cobra.Command, *httpcfg.HttpCfg) {
 	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
 		if err := utils.CheckCommitmentV3Env(); err != nil {
 			return err
+		}
+		if stateCacheStr != utils.StateCacheFlag.Value {
+			log.Warn("[DEPRECATED] --state.cache flag is deprecated and has no effect", "flag", "state.cache", "provided_value", stateCacheStr)
 		}
 		cfg.WithDatadir = cfg.DataDir != ""
 		if cfg.WithDatadir {
