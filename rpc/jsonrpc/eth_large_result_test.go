@@ -55,7 +55,7 @@ func largeResultServer(tb testing.TB) (serve func(body string) string, getCode, 
 
 	serve = func(body string) string {
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req := httptest.NewRequestWithContext(tb.Context(), http.MethodPost, "/", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		server.ServeHTTP(rec, req)
 		return rec.Body.String()
