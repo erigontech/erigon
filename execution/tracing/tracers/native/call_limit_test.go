@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
 // Call input or output whose hex passes the limit stops the tracer, and the tracer returns only the error, also when
@@ -117,9 +118,9 @@ func TestCallTracerCountsOnlyKeptOutput(t *testing.T) {
 	require.Nil(t, ct.callstack[0].Calls[0].Output, "child")
 }
 
-// A stopped tracer returns its stop reason even when it kept no top-level frame: here the top-level call goes to a
-// precompile the trace omits, and the request times out. The flat tracer stopped before the top-level call keeps and
-// counts nothing after the stop.
+// A stopped tracer returns its stop reason even when it kept no top-level frame, also on the stream RPC writes: here
+// the top-level call goes to a precompile the trace omits, and the request times out. The flat tracer stopped before
+// the top-level call keeps and counts nothing after the stop.
 func TestCallTracerReturnsStopReasonWithoutRoot(t *testing.T) {
 	stopped := errors.New("execution timeout")
 	tracer, err := tracers.New("callTracer", &tracers.Context{}, json.RawMessage(`{"includePrecompiles":false}`))
@@ -132,6 +133,9 @@ func TestCallTracerReturnsStopReasonWithoutRoot(t *testing.T) {
 	res, err := tracer.GetResult()
 	require.ErrorIs(t, err, stopped)
 	require.Nil(t, res)
+	s := jsonstream.New(nil)
+	require.ErrorIs(t, tracer.MarshalFastJSONTo(s), stopped)
+	require.Empty(t, s.Buffer())
 
 	ft := newTestFlatCallTracer(t, "{}", 0)
 	ft.Stop(stopped)
@@ -321,7 +325,8 @@ func TestFlatCallTracerSurvivesRootOverLimit(t *testing.T) {
 	require.Nil(t, res)
 }
 
-// Frames still open when the tracer stops keep no output, the root included.
+// Frames still open when the tracer stops keep no output, the root included, also when the request deadline stops it
+// below the limit.
 func TestCallTracerStoppedFramesKeepNoOutput(t *testing.T) {
 	const depth = 8
 	ct := newTestCallTracer(t, "{}", maxTraceBytes-depth*frameOverhead)
@@ -335,6 +340,16 @@ func TestCallTracerStoppedFramesKeepNoOutput(t *testing.T) {
 	}
 	require.Equal(t, maxTraceBytes, ct.tracedBytes)
 	require.Nil(t, ct.callstack[0].Output)
+
+	ct = newTestCallTracer(t, "{}", 0)
+	ct.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	ct.OnEnterV2(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+	ct.Stop(errors.New("execution timeout"))
+	ct.OnExitV2(1, output, mdgas.MdGasUsage{}, nil, false)
+	ct.OnExitV2(0, output, mdgas.MdGasUsage{}, nil, false)
+	require.Equal(t, 2*frameOverhead, ct.tracedBytes)
+	require.Nil(t, ct.callstack[0].Output)
+	require.Empty(t, ct.callstack[0].Calls)
 }
 
 // A frame the trace leaves out counts nothing, a reverted root output counts as hex and as its decoded reason, and the
