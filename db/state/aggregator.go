@@ -2554,8 +2554,20 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 		// of where the cap fell, not because of a gap below it. Forward execution after a deep
 		// unwind builds index files that span the state's frontier, which is exactly that case.
 		lowerRetired := func(dirty *DirtyFiles, visible visibleFiles) {
-			if scanOnDisk(dirty, func(f *FilesItem) uint64 { return f.endTxNum }) <= toTxNum {
-				lowestEnd = min(lowestEnd, contiguousEnd(visible))
+			if scanOnDisk(dirty, func(f *FilesItem) uint64 { return f.endTxNum }) > toTxNum {
+				// Nothing the cap admits: the list is behind the cap, not holed below it.
+				return
+			}
+			if len(visible) == 0 {
+				// The cap admits a file this list still cannot show, so it is unreadable.
+				lowestEnd = 0
+				return
+			}
+			// Otherwise only a hole cuts. These lists end early whenever their next file spans
+			// the cap, which a mid-step unwind target guarantees, and cutting state to that
+			// makes execution read values from before the target.
+			if end, holed := coverageEnd(visible); holed {
+				lowestEnd = min(lowestEnd, end)
 			}
 		}
 		// values files are never retired, so an optional values list (receipt, rcache) must not start

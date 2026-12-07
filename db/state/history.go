@@ -1205,14 +1205,21 @@ func (ht *HistoryRoTx) pagedGetter(i, pageSize int) *seg.PagedReader {
 
 // contiguousEnd is the end of the files before the first gap: history past a gap is not readable.
 func contiguousEnd(files visibleFiles) uint64 {
-	var end uint64
+	end, _ := coverageEnd(files)
+	return end
+}
+
+// coverageEnd reports where a list's coverage ends, and whether it ends at a hole: a later file
+// exists that the coverage does not reach. A list that simply runs out of files is behind, which
+// for a list whose files Retire removes, or whose next file spans the cap, is its normal state.
+func coverageEnd(files visibleFiles) (end uint64, holed bool) {
 	for i, f := range files {
 		if i > 0 && f.startTxNum != end {
-			break
+			return end, true
 		}
 		end = f.endTxNum
 	}
-	return end
+	return end, false
 }
 
 func (ht *HistoryRoTx) checkFilesDBGap(tx kv.Tx) error {

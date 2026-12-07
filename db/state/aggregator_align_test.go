@@ -807,3 +807,26 @@ func TestVisibleFilesAligned_IndexFileStraddlingTheCapDoesNotCut(t *testing.T) {
 		require.EqualValues(t, 2*alignStepSize, at.d[d].files.EndTxNum(), "domain %s", d)
 	}
 }
+
+// An index whose next file straddles the cap keeps the coverage it has and gains no more, so
+// its list ends early. That is lag, not a hole: a mid-step unwind target leaves every index
+// in this state, and clamping state to it reads values from before the target.
+func TestVisibleFilesAligned_IndexThatOnlyEndsEarlyDoesNotCut(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	generateStateFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}})
+	generateCommitmentFile(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}})
+	generateStandaloneIIFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 3}})
+	require.NoError(t, agg.OpenFolder(db))
+
+	at := agg.BeginFilesRo()
+	defer at.Close()
+	for _, d := range kv.StateDomains {
+		require.EqualValues(t, 2*alignStepSize, at.d[d].files.EndTxNum(), "domain %s", d)
+	}
+	// the index lags and never leads
+	for _, ii := range at.standaloneIIs() {
+		require.EqualValues(t, alignStepSize, ii.files.EndTxNum(), "index %s", ii.name)
+	}
+}
