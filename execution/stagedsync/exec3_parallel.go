@@ -2117,7 +2117,7 @@ func (result *execResult) calcFees(
 	// below must materialize the revived-codeless account rather than propagate it.
 	coinbaseNetDestructed := burnCoinbaseTip && !coinbaseCreatedContract
 	if !burnCoinbaseTip {
-		newCoinbaseBalance = state.ResolveRelativeBalance(newCoinbaseBalance, coinbaseFee, true)
+		newCoinbaseBalance, _ = state.ResolveRelativeBalance(newCoinbaseBalance, coinbaseFee, true)
 	}
 	// Before EIP-8246, a SELFDESTRUCT of a contract burnt recipient burns the fee
 	// credited to it, like a destroyed coinbase tip. Mirrors burnCoinbaseTip.
@@ -2125,7 +2125,7 @@ func (result *execResult) calcFees(
 	burntNetDestructed := burnBurntFee && !burntCreatedContract
 	oldBurntBalance := newBurntBalance
 	if hasBurnt && chainRules.IsLondon && !burnBurntFee {
-		newBurntBalance = state.ResolveRelativeBalance(newBurntBalance, result.ExecutionResult.FeeBurnt, true)
+		newBurntBalance, _ = state.ResolveRelativeBalance(newBurntBalance, result.ExecutionResult.FeeBurnt, true)
 	}
 
 	// cbOverride: a sender==coinbase tx's worker wrote the coinbase balance directly
@@ -2348,7 +2348,7 @@ func applyDeferredCredits(credits map[accounts.Address]uint256.Int, version stat
 			return nil, nil
 		}
 		reads.SetBalance(addr, state.VersionedRead[uint256.Int]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: acc.Balance})
-		balance := state.ResolveRelativeBalance(acc.Balance, amount, true)
+		balance, _ := state.ResolveRelativeBalance(acc.Balance, amount, true)
 		// A deferred credit targets a live account (creditMayDefer requires code or the
 		// coinbase), so it keeps its existing record — emit the balance only, through the
 		// same per-target resolver the fee credits use. The nonce shadow stays dormant: a

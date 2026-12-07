@@ -734,14 +734,25 @@ type WriteHeader struct {
 	Version   Version
 	Path      AccountPath
 	valStatus valueStatus
-	// relative is the R9 balance kind flag (balance writes only): a relative write is a
-	// commutative delta on the read-only base, folded to the absolute version-map value at
-	// apply; absolute (the default) sets the value. The version-map cell is always absolute.
-	relative bool
-	// relIncrease is the sign of a relative balance delta: Val is the magnitude, relIncrease
-	// its direction (a credit when true, a debit when false). Meaningful only when relative.
-	relIncrease bool
+	// balanceType is how a balance write applies (balance writes only): BalanceAbsolute
+	// (the default) sets Val; BalanceCredit / BalanceDebit treat Val as a commutative signed
+	// delta resolved onto the settled-floor balance at apply. A write is relative only while
+	// its account is unread — a balance read observes the account and forces absolute. The
+	// version-map cell is always absolute (the delta is resolved before it reaches the vm).
+	balanceType BalanceType
 }
+
+// BalanceType is how a balance write applies: a signed delta (credit +1 / debit -1) or an
+// absolute set (0). It is the single "how it's applied" flag that replaces a separate
+// deferred-credit structure — a relative balance is just a balance whose write is folded,
+// not set.
+type BalanceType int8
+
+const (
+	BalanceDebit    BalanceType = -1
+	BalanceAbsolute BalanceType = 0
+	BalanceCredit   BalanceType = 1
+)
 
 func (h WriteHeader) String() string {
 	return fmt.Sprintf("%x %s (%d.%d)", h.Address, AccountKey{Path: h.Path, Key: h.Key}, h.Version.TxIndex, h.Version.Incarnation)

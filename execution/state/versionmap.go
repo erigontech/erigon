@@ -2013,15 +2013,15 @@ func (vm *VersionMap) netAbsentDestruct(addr accounts.Address, txIndex int) bool
 // ResolveRelativeBalance resolves a relative balance write to its absolute version-map value: the
 // floor balance (resolved just below the write) plus the delta on a credit, minus it on a debit.
 // The version-map cell is always absolute (R9); this is the single fold the apply path records.
-// A debit never underflows a balance a correct execution produces (SubBalance guards it upstream).
-func ResolveRelativeBalance(floor, delta uint256.Int, increase bool) uint256.Int {
-	var out uint256.Int
+// ok is false only when a debit underflows the settled floor — the deferred sufficiency check
+// failing — which the apply path turns into a re-execution of the tx against the settled balance.
+func ResolveRelativeBalance(floor, delta uint256.Int, increase bool) (out uint256.Int, ok bool) {
 	if increase {
 		out.Add(&floor, &delta)
-	} else {
-		out.Sub(&floor, &delta)
+		return out, true
 	}
-	return out
+	_, underflow := out.SubOverflow(&floor, &delta)
+	return out, !underflow
 }
 
 func flushCell[T any](vm *VersionMap, e *AccountEntry, cells *cellStore[T], addr accounts.Address, path AccountPath, vw *VersionedWrite[T], flag statusFlag, eq func(a, b T) bool, destructed bool) {
