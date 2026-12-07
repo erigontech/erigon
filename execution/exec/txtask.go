@@ -44,6 +44,8 @@ import (
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
 
+var probeAbortOrigins = dbg.EnvBool("PROBE_ABORT_ORIGINS", false)
+
 // TxResult is the ouput of the task execute process
 type TxResult struct {
 	*TxTask
@@ -588,6 +590,9 @@ func (t *TxTask) Execute(evm *vm.EVM,
 	if stateErr := ts.StateReadError(); stateErr != nil && !t.IsBlockEnd() {
 		result.Operational = true
 		result.Err = stateErr
+	}
+	if result.Err != nil && probeAbortOrigins {
+		ts.PublishAbortedOrigins()
 	}
 	// Prepare the read and write sets.
 	finalStart := time.Now()

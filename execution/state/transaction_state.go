@@ -3013,6 +3013,13 @@ func (ts *TransactionState) recordAddressOrigin(addr accounts.Address, acc *acco
 // PublishOrigins publishes this tx's collected committed-base origins into the versionMap's
 // lock-free origin layer (write-once), so later reads resolve the pre-block base without taking
 // an account's e.mu. The origin is immutable pre-block state, so it lives outside the OCC cells.
+// PublishAbortedOrigins publishes the committed base cells a failed or cancelled run read. Probe.
+func (ts *TransactionState) PublishAbortedOrigins() {
+	if !ts.noOrigins {
+		ts.PublishOrigins()
+	}
+}
+
 func (ts *TransactionState) PublishOrigins() {
 	ws := &ts.origins
 	for addr, vw := range ws.address {
