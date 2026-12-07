@@ -2078,8 +2078,10 @@ func (result *execResult) resolveRelativeBalances(
 			return nil, err
 		}
 		if !ok {
+			mxRelativeCreditReexec.Inc()
 			return nil, nil
 		}
+		mxRelativeCreditsResolved.Inc()
 	}
 	return addWrites, nil
 }

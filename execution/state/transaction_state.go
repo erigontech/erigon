@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/u256"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -48,6 +49,13 @@ import (
 )
 
 var _ evmtypes.TransactionState = new(TransactionState) // compile-time interface-check
+
+// mxRelativeCreditsRecorded counts blind relative balance credits (a credit that read no balance);
+// mxBalanceFlips counts flips of a pending relative credit to absolute on a later read in the same tx.
+var (
+	mxRelativeCreditsRecorded = metrics.NewCounter("exec_relative_credits_recorded")
+	mxBalanceFlips            = metrics.NewCounter("exec_balance_flips")
+)
 
 type revision struct {
 	id           int
@@ -864,6 +872,7 @@ func (ts *TransactionState) getBalance(addr accounts.Address) (uint256.Int, bool
 	// collapse it via an absolute balance write. The balance is now this tx's own write.
 	if vw, ok := ts.writes.GetAccountValues(addr); ok && vw.Val.account != nil && vw.Val.balanceType != BalanceAbsolute {
 		resolved, _ := ResolveRelativeBalance(balance, vw.Val.account.Balance, vw.Val.balanceType == BalanceCredit)
+		mxBalanceFlips.Inc()
 		if err := ts.writeBalance(addr, &resolved, resolved, !ts.hasWrite(addr, BalancePath, accounts.NilKey), tracing.BalanceChangeTransfer); err != nil {
 			return uint256.Int{}, false, err
 		}
@@ -1207,6 +1216,7 @@ func (ts *TransactionState) tryRelativeCredit(addr accounts.Address, amount uint
 		return false, err
 	}
 	ts.recordWriteBalanceDelta(addr, amount, true)
+	mxRelativeCreditsRecorded.Inc()
 	return true, nil
 }
 
