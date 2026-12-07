@@ -321,7 +321,8 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 
 // settle publishes a validated result, or on a non-BAL block first re-validates it once its read target
 // commits. committed is the frontier before the validation: a target already at or below it was final
-// during that scan, so there is no commit to wait for. The apply loop validates the result again.
+// during that scan, so there is no commit to wait for. The exec loop validates the result again in
+// runDepOrderValidation.
 func (pt *poolTask) settle(p *taskPool, result *exec.TxResult, target, committed int) bool {
 	pt.result = result
 	if !pt.be.blockState.HasBAL && target > committed {
