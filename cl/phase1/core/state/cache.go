@@ -19,6 +19,7 @@ package state
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -317,7 +318,9 @@ func (b *CachingBeaconState) reinitCaches(totalActiveBalance *uint64) error {
 	if err := b.initCaches(); err != nil {
 		return err
 	}
-	if err := b._updateProposerIndex(); err != nil {
+	// A state with no active validators has no proposer. Leave the cache empty so
+	// GetBeaconProposerIndex reports the error, rather than failing to build the state.
+	if err := b._updateProposerIndex(); err != nil && !errors.Is(err, shuffling.ErrEmptyProposerIndices) {
 		return err
 	}
 	if b.Version() == clparams.Phase0Version {
