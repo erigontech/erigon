@@ -2529,27 +2529,39 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 	// buildVisible builds every list up to toTxNum and returns the lowest end among the enabled, aligned lists that have files.
 	buildVisible := func(toTxNum uint64) (next *aggregatorVisible, lowestEnd uint64) {
 		next, lowestEnd = &aggregatorVisible{}, toTxNum
-		firstStartOnDisk := func(dirty *DirtyFiles) uint64 {
-			firstStart := uint64(math.MaxUint64)
+		// scanOnDisk folds over the files a view could still draw on, skipping the ones
+		// already scheduled for deletion.
+		scanOnDisk := func(dirty *DirtyFiles, of func(*FilesItem) uint64) uint64 {
+			lowest := uint64(math.MaxUint64)
 			dirty.Scan(func(f *FilesItem) bool {
 				if !f.canDelete.Load() {
-					firstStart = min(firstStart, f.startTxNum)
+					lowest = min(lowest, of(f))
 				}
 				return true
 			})
-			return firstStart
+			return lowest
 		}
-		// lower checks only where a list stops: history and index lists may start past 0, because Retire removes their oldest files.
-		// A list whose every file starts at or above the cap has nothing below the cap to stop, so it cannot evidence a gap there.
+		// lower checks where a values list stops. Values files are never retired, so an empty
+		// list means the cut hid a file the view needs, and that has to reach every list.
 		lower := func(dirty *DirtyFiles, visible visibleFiles) {
-			if firstStartOnDisk(dirty) < toTxNum {
+			if dirty.Len() > 0 {
+				lowestEnd = min(lowestEnd, contiguousEnd(visible))
+			}
+		}
+		// lowerRetired is lower for history and index lists, which may start past 0 because Retire
+		// removes their oldest files, and whose newest file may span the cap. The cap admits a file
+		// only if the whole file sits at or below it, so a list with none of those is empty because
+		// of where the cap fell, not because of a gap below it. Forward execution after a deep
+		// unwind builds index files that span the state's frontier, which is exactly that case.
+		lowerRetired := func(dirty *DirtyFiles, visible visibleFiles) {
+			if scanOnDisk(dirty, func(f *FilesItem) uint64 { return f.endTxNum }) <= toTxNum {
 				lowestEnd = min(lowestEnd, contiguousEnd(visible))
 			}
 		}
 		// values files are never retired, so an optional values list (receipt, rcache) must not start
 		// past its first file on disk; it can start past 0 when it is enabled on a synced node
 		lowerToFirstFile := func(dirty *DirtyFiles, visible visibleFiles) {
-			firstStart := firstStartOnDisk(dirty)
+			firstStart := scanOnDisk(dirty, func(f *FilesItem) uint64 { return f.startTxNum })
 			if len(visible) > 0 && visible[0].startTxNum > firstStart {
 				lowestEnd = min(lowestEnd, firstStart)
 			}
@@ -2573,8 +2585,8 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 				lowerToFirstFile(d.dirtyFiles, next.d[id].files)
 			}
 			if !d.HistCfg.SnapshotsDisabled && !d.HistCfg.HistoryDisabled {
-				lower(d.History.dirtyFiles, next.dh[id])
-				lower(d.InvertedIndex.dirtyFiles, next.dhii[id].files)
+				lowerRetired(d.History.dirtyFiles, next.dh[id])
+				lowerRetired(d.InvertedIndex.dirtyFiles, next.dhii[id].files)
 			}
 		}
 		for id, ii := range a.standaloneIIs() {
@@ -2583,7 +2595,7 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 			}
 			next.iis[id] = ii.calcVisibleFiles(toTxNum)
 			if ii.Enabled && !a.unalignedIdx[id] {
-				lower(ii.dirtyFiles, next.iis[id].files)
+				lowerRetired(ii.dirtyFiles, next.iis[id].files)
 			}
 		}
 		return next, lowestEnd

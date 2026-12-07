@@ -788,3 +788,22 @@ func TestVisibleFilesAligned_RCacheWithoutAFileAtTheCapDoesNotCut(t *testing.T) 
 	// rcache lags the others and never leads them
 	require.EqualValues(t, alignStepSize, at.d[kv.RCacheDomain].files.EndTxNum())
 }
+
+// A file that starts below the cap but ends above it is not one the cap admits, so the
+// list is empty and has nothing to say about a gap below the cap. Forward re-execution
+// after a deep unwind builds exactly this: an index file spanning the state's frontier.
+func TestVisibleFilesAligned_IndexFileStraddlingTheCapDoesNotCut(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, alignStepSize)
+
+	generateStateFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}})
+	generateCommitmentFile(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}})
+	generateStandaloneIIFiles(t, agg.Dirs(), []testFileRange{{1, 3}})
+	require.NoError(t, agg.OpenFolder(db))
+
+	at := agg.BeginFilesRo()
+	defer at.Close()
+	for _, d := range kv.StateDomains {
+		require.EqualValues(t, 2*alignStepSize, at.d[d].files.EndTxNum(), "domain %s", d)
+	}
+}
