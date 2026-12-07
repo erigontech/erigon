@@ -61,7 +61,9 @@ func TLS(tlsCACert, tlsCertFile, tlsKeyFile string) (credentials.TransportCreden
 		return nil, fmt.Errorf("read ca cert file error:%w", err)
 	}
 	caCertPool := x509.NewCertPool()
-	caCertPool.AppendCertsFromPEM(caCert)
+	if !caCertPool.AppendCertsFromPEM(caCert) {
+		return nil, fmt.Errorf("no certificate in ca cert file %s", tlsCACert)
+	}
 	return credentials.NewTLS(&tls.Config{
 		Certificates: []tls.Certificate{peerCert},
 		ClientCAs:    caCertPool,

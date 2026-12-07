@@ -78,7 +78,7 @@ func newRefusingAttester(t *testing.T, ps byte, delay time.Duration, refusal err
 		}
 		return &provepb.Proof{PublicInputsHash: hash[:], Proof: sign(t, key, hash[:])}, nil, nil
 	}
-	c, err := Dial(serve(t, a.p), a.signer, common.Hash{})
+	c, err := Dial(serve(t, a.p), a.signer, common.Hash{}, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
 	a.member = &Member{ProofSystem: a.ps, Attester: a.signer, Client: c}

@@ -27,11 +27,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -131,15 +133,16 @@ type Client struct {
 
 // Dial returns a client of the prover at url, http://host:port or
 // https://host:port, whose attestations recover to attester; vkey is the
-// proof system's verification key in the public inputs.
-func Dial(rawURL string, attester common.Address, vkey common.Hash) (*Client, error) {
+// proof system's verification key in the public inputs. An https prover is
+// reached under config, the defaults when nil.
+func Dial(rawURL string, attester common.Address, vkey common.Hash, config *tls.Config) (*Client, error) {
 	target, secure, err := Target(rawURL)
 	if err != nil {
 		return nil, err
 	}
 	creds := insecure.NewCredentials()
 	if secure {
-		creds = credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})
+		creds = credentials.NewTLS(config)
 	}
 	conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(creds),
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(maxMessage), grpc.MaxCallRecvMsgSize(maxReply)),
@@ -153,6 +156,31 @@ func Dial(rawURL string, attester common.Address, vkey common.Hash) (*Client, er
 	}
 	life, stop := context.WithCancel(context.Background())
 	return &Client{conn: conn, prover: provepb.NewProverClient(conn), attester: attester, vkey: vkey, life: life, stop: stop, lock: make(chan struct{}, 1)}, nil
+}
+
+// ClientTLS returns the configuration of a connection to a prover whose
+// certificate caFile's authorities sign, the system's when empty, presenting
+// the certificate of certFile and keyFile when set.
+func ClientTLS(caFile, certFile, keyFile string) (*tls.Config, error) {
+	config := &tls.Config{MinVersion: tls.VersionTLS12}
+	if caFile != "" {
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, err
+		}
+		config.RootCAs = x509.NewCertPool()
+		if !config.RootCAs.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("%s holds no certificate", caFile)
+		}
+	}
+	if certFile != "" || keyFile != "" {
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return nil, err
+		}
+		config.Certificates = []tls.Certificate{cert}
+	}
+	return config, nil
 }
 
 // Target returns the host:port of a prover's URL, http://host:port or

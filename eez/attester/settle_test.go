@@ -17,6 +17,7 @@
 package attester
 
 import (
+	"bytes"
 	"encoding/json"
 	"math/big"
 	"testing"
@@ -66,10 +67,10 @@ func (r *request) admit() (*settlement, error) {
 }
 
 // settle reads r's input and runs every gate over it, as Finalize does.
-func (r *request) settle() (common.Hash, error) {
+func (r *request) settle() (*settlement, common.Hash, error) {
 	in, err := readInput(r.input)
 	if err != nil {
-		return common.Hash{}, err
+		return nil, common.Hash{}, at("post_batch_calldata", err)
 	}
 	return settle(r.profile, r.window, r.pre, in)
 }
@@ -104,7 +105,7 @@ func TestGatesAdmitRecordedBatches(t *testing.T) {
 			err := newRequest(t, loadWindow(t, name)).gates()
 			if name == "captured-devnet-window-468" {
 				require.ErrorContains(t, err, "needs the live profile")
-				require.Equal(t, codes.FailedPrecondition, codeOf(err))
+				require.Equal(t, codes.FailedPrecondition, refusalOf(err).code)
 				return
 			}
 			require.NoError(t, err)
@@ -185,7 +186,7 @@ func TestGatesRefuse(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			err := c.request(t).gates()
 			require.Error(t, err)
-			require.Equal(t, c.code, codeOf(err), "%v", err)
+			require.Equal(t, c.code, refusalOf(err).code, "%v", err)
 			if c.message != "" {
 				require.ErrorContains(t, err, c.message)
 			}
@@ -202,7 +203,7 @@ func TestSettleRecordedBatches(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			w := loadWindow(t, name)
 			r := newRequest(t, w)
-			hash, err := r.settle()
+			_, hash, err := r.settle()
 			if name == "captured-devnet-window-468" {
 				require.ErrorContains(t, err, "needs the live profile")
 				return
@@ -213,5 +214,47 @@ func TestSettleRecordedBatches(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, common.Bytes2Hex(w.minedProof), common.Bytes2Hex(sig))
 		})
+	}
+}
+
+// TestRefusalNamesItsGate: a refusal carries the gate that made it, which
+// the rejection's log event names.
+func TestRefusalNamesItsGate(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	r := newRequest(t, w)
+	for gate, edit := range map[string]func(b *protocol.ProofSystemBatch){
+		"public_inputs":      func(b *protocol.ProofSystemBatch) { b.ProofSystems = []common.Address{{0xee}} },
+		"state_update_chain": func(b *protocol.ProofSystemBatch) { b.Entries[0].RollupUpdates[0].CurrentRoot = common.Hash{0xee} },
+		"effect_prefix": func(b *protocol.ProofSystemBatch) {
+			b.Entries[1].RollupUpdates[0].NewRoot, b.Entries[2].RollupUpdates[0].CurrentRoot = common.Hash{0xee}, common.Hash{0xee}
+		},
+		"da_payload": func(b *protocol.ProofSystemBatch) { b.CallData = b.CallData[:len(b.CallData)-1] },
+	} {
+		b := w.batch(t)
+		edit(b)
+		bad := r.withBatch(t, b)
+		_, _, err := bad.settle()
+		require.Error(t, err, gate)
+		require.Equal(t, gate, refusalOf(err).gate, "%v", err)
+	}
+	truncated := *r
+	truncated.input = &provepb.SettlementInput{AbiCalldata: w.PostBatch[:8]}
+	_, _, err := truncated.settle()
+	require.Equal(t, "post_batch_calldata", refusalOf(err).gate, "%v", err)
+}
+
+// TestUndecodableInputIsNotMalformed: settlement input a composer may encode
+// otherwise is refused without counting towards a ban.
+func TestUndecodableInputIsNotMalformed(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	for name, in := range map[string]*provepb.SettlementInput{
+		"oversized":       {AbiCalldata: make([]byte, maxCalldata+1)},
+		"posting context": {AbiCalldata: w.PostBatch, PostingContext: &provepb.L1PostingContext{ChainId: 1}},
+		"not canonical":   {AbiCalldata: append(bytes.Clone(w.PostBatch), 0)},
+	} {
+		_, err := readInput(in)
+		rf := refusalOf(err)
+		require.Equal(t, codes.InvalidArgument, rf.code, name)
+		require.False(t, rf.malformed, name)
 	}
 }

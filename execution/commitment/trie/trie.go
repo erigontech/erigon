@@ -25,9 +25,12 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/holiman/uint256"
+
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/empty"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -877,6 +880,192 @@ func RLPDecode(encodedNodes [][]byte) (*Trie, error) {
 	return NewInMemoryTrie(resolved), nil
 }
 
+// maxStateNodeSize is the length of a state trie's longest node, a branch of
+// 16 hashes.
+const maxStateNodeSize = 3 + 16*(1+length.Hash) + 1
+
+// DecodeStateNode decodes enc, the node at depth nibbles of a state trie, in
+// a storage trie if storage, and counts the branches, extensions and leaves
+// it holds, embedded ones included: an account trie's leaf holds an
+// AccountNode, and a child referred to by hash is a HashNode. It refuses a
+// node no state trie holds there: one longer than maxStateNodeSize or not
+// in its canonical encoding, a leaf not ending at its key's 64 nibbles, a
+// node below them, an extension without nibbles or ending at neither a
+// branch nor a hash, a branch holding a value or fewer than two children, a
+// storage value not of 1 to 32 bytes without a leading zero, or an account
+// trie's leaf holding no account.
+func DecodeStateNode(enc []byte, depth int, storage bool) (Node, int, error) {
+	if len(enc) > maxStateNodeSize {
+		return nil, 0, fmt.Errorf("node of %d bytes, over %d", len(enc), maxStateNodeSize)
+	}
+	n, err := decodeTrieNode(enc)
+	if err != nil {
+		return nil, 0, err
+	}
+	end := 2 * length.Hash
+	if storage {
+		end *= 2
+	}
+	nodes, err := stateNode(n, depth, end, storage)
+	if err != nil {
+		return nil, 0, err
+	}
+	// The decoder takes some encodings alike, such as a leaf value it keeps
+	// raw or bytes past the list; a state trie holds the canonical one only.
+	h := newHasher(false)
+	defer returnHasherToPool(h)
+	canonical, err := h.hashChildren(n, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !bytes.Equal(canonical, enc) {
+		return nil, 0, errors.New("node not in its canonical encoding")
+	}
+	return n, nodes, nil
+}
+
+// stateNode checks n, embedded nodes included, at depth nibbles of a trie
+// whose keys end at end, puts the values of an account trie's leaves in
+// AccountNodes, and counts the short and full nodes n holds.
+func stateNode(n Node, depth, end int, storage bool) (int, error) {
+	switch n := n.(type) {
+	case *ShortNode:
+		if !nibbles.HasTerm(n.Key) {
+			switch {
+			case len(n.Key) == 0:
+				return 0, errors.New("extension without nibbles")
+			case depth+len(n.Key) >= end:
+				return 0, misplaced(n, depth, end)
+			}
+			switch n.Val.(type) {
+			case *FullNode, *HashNode:
+			default:
+				return 0, fmt.Errorf("extension ending at a %T", n.Val)
+			}
+			nodes, err := stateNode(n.Val, depth+len(n.Key), end, storage)
+			return 1 + nodes, err
+		}
+		if depth+len(n.Key)-1 != end {
+			return 0, misplaced(n, depth, end)
+		}
+		val, _ := n.Val.(ValueNode)
+		if storage {
+			switch {
+			case len(val) == 0 || len(val) > length.Hash:
+				return 0, fmt.Errorf("storage value of %d bytes", len(val))
+			case val[0] == 0:
+				return 0, errors.New("storage value with a leading zero")
+			}
+			return 1, nil
+		}
+		acc, err := decodeStateAccount(val)
+		if err != nil {
+			return 0, fmt.Errorf("account leaf: %w", err)
+		}
+		n.Val = acc
+		return 1, nil
+	case *FullNode:
+		if depth >= end {
+			return 0, misplaced(n, depth, end)
+		}
+		if n.Children[16] != nil {
+			return 0, errors.New("branch holding a value")
+		}
+		nodes, children := 1, 0
+		for _, c := range n.Children[:16] {
+			if c == nil {
+				continue
+			}
+			children++
+			k, err := stateNode(c, depth+1, end, storage)
+			if err != nil {
+				return 0, err
+			}
+			nodes += k
+		}
+		if children < 2 {
+			return 0, errors.New("branch with fewer than two children")
+		}
+		return nodes, nil
+	}
+	return 0, nil
+}
+
+func misplaced(n Node, depth, end int) error {
+	return fmt.Errorf("%T at nibble %d of keys ending at %d", n, depth, end)
+}
+
+// decodeStateAccount decodes val, an account trie leaf's value, refusing all
+// but the canonical RLP list of an account's four fields:
+// Account.DecodeForHashing indexes past the end of a truncated one.
+func decodeStateAccount(val []byte) (*AccountNode, error) {
+	var acc struct {
+		Nonce          uint64
+		Balance        uint256.Int
+		Root, CodeHash common.Hash
+	}
+	if err := rlp.DecodeBytes(val, &acc); err != nil {
+		return nil, err
+	}
+	return decodeAccountNode(val, nil)
+}
+
+// Resolve replaces in place each HashNode on the nibble path path, the node
+// at its end included, by the node resolve returns for it, given its path,
+// its hash, and whether it lies in a storage trie. The walk ends where
+// resolve returns nil or path leaves the trie.
+func (t *Trie) Resolve(path []byte, resolve func(path []byte, hash common.Hash, storage bool) (Node, error)) error {
+	at, storage := &t.RootNode, false
+	for pos := 0; ; {
+		if h, ok := (*at).(*HashNode); ok {
+			hash := common.BytesToHash(h.hash)
+			n, err := resolve(path[:pos], hash, storage)
+			if n == nil || err != nil {
+				return err
+			}
+			// The node keeps the hash it was referred to by until a write
+			// resets it.
+			switch n := n.(type) {
+			case *FullNode:
+				n.ref = nodeRef{data: hash, len: length.Hash}
+			case *ShortNode:
+				n.ref = nodeRef{data: hash, len: length.Hash}
+			}
+			*at = n
+		}
+		if pos == len(path) {
+			return nil
+		}
+		switch n := (*at).(type) {
+		case *ShortNode:
+			key := n.Key
+			if nibbles.HasTerm(key) {
+				key = key[:len(key)-1]
+			}
+			if !bytes.HasPrefix(path[pos:], key) {
+				return nil
+			}
+			at, pos = &n.Val, pos+len(key)
+		case *FullNode:
+			at, pos = &n.Children[path[pos]], pos+1
+		case *DuoNode:
+			switch i1, i2 := n.childrenIdx(); path[pos] {
+			case i1:
+				at = &n.child1
+			case i2:
+				at = &n.child2
+			default:
+				return nil
+			}
+			pos++
+		case *AccountNode:
+			at, storage = &n.Storage, true
+		default:
+			return nil
+		}
+	}
+}
+
 // decodeTrieNode decodes an RLP-encoded trie node for trie reconstruction.
 // Unlike decodeNode (used for proof verification), this fully decodes leaf values.
 func decodeTrieNode(encoded []byte) (Node, error) {
@@ -902,6 +1091,9 @@ func decodeTrieShort(elems []byte) (*ShortNode, error) {
 	kbuf, rest, err := rlp.SplitString(elems)
 	if err != nil {
 		return nil, err
+	}
+	if len(kbuf) == 0 {
+		return nil, errors.New("short node without a key")
 	}
 	kb := CompactToKeybytes(kbuf)
 	if kb.Terminating {

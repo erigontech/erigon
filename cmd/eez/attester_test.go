@@ -18,14 +18,24 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -34,12 +44,20 @@ import (
 	"github.com/urfave/cli/v3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/freeport"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/attester"
 	"github.com/erigontech/erigon/eez/config"
+	"github.com/erigontech/erigon/eez/l1"
+	"github.com/erigontech/erigon/eez/l1/l1test"
+	"github.com/erigontech/erigon/eez/l1/recording"
 	"github.com/erigontech/erigon/eez/networks"
+	"github.com/erigontech/erigon/eez/prove"
 	"github.com/erigontech/erigon/eez/prove/provepb"
 )
 
@@ -51,9 +69,18 @@ const (
 )
 
 // attesterArgs writes a devnet genesis and key file and returns the flags
-// of an attester for them, with extra appended.
+// of an attester for them, reading an L1 of chain 7331, with extra appended.
 func attesterArgs(t *testing.T, keyMode os.FileMode, extra ...string) []string {
 	t.Helper()
+	chain, err := recording.NewMemoryChain(7331, &recording.Block{Header: l1.Header{Hash: common.Hash{0x1}}})
+	require.NoError(t, err)
+	rpcServer, err := l1test.NewServer(chain, log.New())
+	require.NoError(t, err)
+	node := httptest.NewServer(rpcServer)
+	t.Cleanup(func() {
+		node.Close()
+		rpcServer.Stop()
+	})
 	dir := t.TempDir()
 	config, err := os.ReadFile("../../eez/testdata/windows/captured-devnet-mixed-774/chain-config.json")
 	require.NoError(t, err)
@@ -63,6 +90,7 @@ func attesterArgs(t *testing.T, keyMode os.FileMode, extra ...string) []string {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "key"), []byte(devnetAttesterKey), keyMode))
 	return append([]string{
 		"eez", "attester",
+		"--eez.l1.rpc", node.URL,
 		"--chain", filepath.Join(dir, "genesis.json"),
 		"--eez.l1.chainid", "7331", "--eez.registry", "0x5fbdb2315678afecb367f032d93f642f64180aa3", "--eez.rollupid", "1",
 		"--eez.l1.blocktime", "12s", "--eez.l2.blocktime", "2s",
@@ -97,7 +125,7 @@ func TestAttesterConfig(t *testing.T) {
 	}
 	run(attesterArgs(t, 0o600, "--attester.address", devnetAttesterAddr))
 	require.NoError(t, got)
-	require.Equal(t, uint64(1), cfg.RollupID)
+	require.Equal(t, uint64(1), cfg.Chain.L2.(*config.L2Config).RollupID)
 	require.Equal(t, common.HexToAddress(devnetAttesterAddr), cfg.Attester)
 	require.Equal(t, uint64(6290), cfg.Chain.ChainID.Uint64())
 	require.Equal(t, uint64(30_000_000), cfg.Chain.L2.(*config.L2Config).BlockGasLimit)
@@ -109,8 +137,18 @@ func TestAttesterConfig(t *testing.T) {
 	require.ErrorContains(t, got, "--vkey must be 32 bytes")
 	run(attesterArgs(t, 0o600, "--attester.address", "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"))
 	require.NoError(t, got, "the key is checked against the address when the service starts")
+	run(attesterArgs(t, 0o600))
+	require.ErrorContains(t, got, "--attester.address")
+	run(attesterArgs(t, 0o600, "--shadow"))
+	require.ErrorContains(t, got, "--keyfile with --shadow")
+	args := attesterArgs(t, 0o600, "--shadow")
+	i := slices.Index(args, "--keyfile")
+	run(slices.Delete(args, i, i+2))
+	require.NoError(t, got)
+	require.Nil(t, cfg.Key)
+	require.True(t, cfg.Shadow)
 
-	args := attesterArgs(t, 0o600, "--attester.address", devnetAttesterAddr)
+	args = attesterArgs(t, 0o600, "--attester.address", devnetAttesterAddr)
 	chain := slices.Index(args, "--chain") + 1
 	path := args[chain]
 	raw, err := os.ReadFile(path)
@@ -177,16 +215,21 @@ func TestAttesterConfigL2Section(t *testing.T) {
 	}
 }
 
+// freeAddr is a local address nothing listens on.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	port, err := freeport.NextFreePort()
+	require.NoError(t, err)
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+}
+
 // TestAttesterServes runs the command: it serves ProveStream, refuses a key
 // that is not the attester's, and stops on SIGTERM, or with its context where
 // a process cannot signal itself.
 func TestAttesterServes(t *testing.T) {
-	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := lis.Addr().String()
-	require.NoError(t, lis.Close())
+	addr := freeAddr(t)
 
-	err = attesterApp(runAttester).Run(t.Context(), attesterArgs(t, 0o600, "--attester.address", "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC", "--listen", addr))
+	err := attesterApp(runAttester).Run(t.Context(), attesterArgs(t, 0o600, "--attester.address", "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC", "--listen", addr))
 	require.ErrorContains(t, err, "not the attester")
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -199,6 +242,7 @@ func TestAttesterServes(t *testing.T) {
 	defer conn.Close()
 	var reply *provepb.ServerFrame
 	require.Eventually(t, func() bool {
+		conn.ResetConnectBackoff()
 		s, err := provepb.NewProverClient(conn).ProveStream(ctx)
 		if err != nil {
 			return false
@@ -219,5 +263,112 @@ func TestAttesterServes(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, self.Signal(syscall.SIGTERM))
 	}
+	require.NoError(t, <-done)
+}
+
+// pemCert writes to dir name.pem and name.key, a certificate for 127.0.0.1
+// signed by parent, itself when nil, and returns it.
+func pemCert(t *testing.T, dir, name string, parent *tls.Certificate) *tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: name},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	signer, signerKey := tmpl, any(key)
+	if parent == nil {
+		tmpl.IsCA, tmpl.BasicConstraintsValid, tmpl.KeyUsage = true, true, x509.KeyUsageCertSign
+	} else {
+		signer, signerKey = parent.Leaf, parent.PrivateKey
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, signer, &key.PublicKey, signerKey)
+	require.NoError(t, err)
+	leaf, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, name+".pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, name+".key"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600))
+	return &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
+}
+
+// TestAttesterTransport: the TLS flags reach the endpoint.
+func TestAttesterTransport(t *testing.T) {
+	dir := t.TempDir()
+	ca := pemCert(t, dir, "ca", nil)
+	pemCert(t, dir, "server", ca)
+	tlsArgs := []string{"--tls.cacert", filepath.Join(dir, "ca.pem"), "--tls.cert", filepath.Join(dir, "server.pem"), "--tls.key", filepath.Join(dir, "server.key")}
+	for name, c := range map[string]struct {
+		args []string
+		want string
+	}{
+		"TLS on loopback":                      {args: append([]string{"--listen", "127.0.0.1:50061"}, tlsArgs...)},
+		"mutual TLS on every address":          {args: append([]string{"--listen", "0.0.0.0:50061"}, tlsArgs...)},
+		"no certificate among the authorities": {args: append([]string{"--listen", "127.0.0.1:50061", "--tls.cacert", filepath.Join(dir, "ca.key")}, tlsArgs[2:]...), want: "no certificate in"},
+		"a certificate without its key":        {args: []string{"--listen", "127.0.0.1:50061", "--tls.cert", filepath.Join(dir, "server.pem")}, want: "TLS"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := attesterApp(func(_ context.Context, cmd *cli.Command) error {
+				_, err := attester.NewEndpoint(attesterEndpoint(cmd))
+				return err
+			}).Run(t.Context(), attesterArgs(t, 0o600, append([]string{"--attester.address", devnetAttesterAddr}, c.args...)...))
+			if c.want != "" {
+				require.ErrorContains(t, err, c.want)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestAttesterTLS: a prover requiring client certificates serves the
+// composer's client presenting one its authority signed, and no other; a
+// ban follows the certificate, not the address.
+func TestAttesterTLS(t *testing.T) {
+	dir := t.TempDir()
+	ca := pemCert(t, dir, "ca", nil)
+	pemCert(t, dir, "server", ca)
+	pemCert(t, dir, "client", ca)
+	pemCert(t, dir, "rogue", ca)
+	pemCert(t, dir, "stranger", pemCert(t, dir, "otherca", nil))
+	file := func(name string) string { return filepath.Join(dir, name) }
+	addr := freeAddr(t)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	args := attesterArgs(t, 0o600, "--attester.address", devnetAttesterAddr, "--listen", addr,
+		"--tls.cacert", file("ca.pem"), "--tls.cert", file("server.pem"), "--tls.key", file("server.key"), "--rate.malformed", "1")
+	done := make(chan error, 1)
+	go func() { done <- attesterApp(runAttester).Run(ctx, args) }()
+	begin := &provepb.ClientFrame{RequestId: 1, Kind: &provepb.ClientFrame_Begin{Begin: &provepb.Begin{RollupId: 2}}}
+	ask := func(cert, key string, frames ...*provepb.ClientFrame) error {
+		config, err := prove.ClientTLS(file("ca.pem"), cert, key)
+		require.NoError(t, err)
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(credentials.NewTLS(config)))
+		require.NoError(t, err)
+		defer conn.Close()
+		s, err := provepb.NewProverClient(conn).ProveStream(ctx)
+		if err != nil {
+			return err
+		}
+		for _, f := range append([]*provepb.ClientFrame{begin}, frames...) {
+			// A refused stream fails Send with io.EOF, Recv with its status.
+			_ = s.Send(f)
+			if _, err = s.Recv(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	require.Eventually(t, func() bool { return ask(file("client.pem"), file("client.key")) == nil }, 10*time.Second, 50*time.Millisecond)
+	require.Error(t, ask("", ""), "no client certificate")
+	require.Error(t, ask(file("stranger.pem"), file("stranger.key")), "a certificate of another authority")
+	empty := &provepb.ClientFrame{RequestId: 2}
+	require.Equal(t, codes.PermissionDenied, status.Code(ask(file("rogue.pem"), file("rogue.key"), empty, empty)))
+	require.Equal(t, codes.PermissionDenied, status.Code(ask(file("rogue.pem"), file("rogue.key"))))
+	require.NoError(t, ask(file("client.pem"), file("client.key")))
+	cancel()
 	require.NoError(t, <-done)
 }

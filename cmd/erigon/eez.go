@@ -366,7 +366,7 @@ func newComposer(ctx context.Context, chainConfig *chain.Config, cfg *eez.Sequen
 	}()
 	for _, a := range c.Attesters {
 		// The key each attestation is checked under is the manager's, read per batch.
-		client, err := prove.Dial(a.URL, a.Address, common.Hash{})
+		client, err := prove.Dial(a.URL, a.Address, common.Hash{}, c.AttestersTLS)
 		if err != nil {
 			return nil, nil, nil, nil, fmt.Errorf("%w: %w", eez.ErrConfig, err)
 		}

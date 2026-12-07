@@ -39,10 +39,10 @@ func TestReadRegistration(t *testing.T) {
 	a, b := common.Address{0xa}, common.Address{0xb}
 	signerA := common.Address{0x5a}
 	word := func(b []byte) []byte { return common.LeftPadBytes(b, 32) }
-	rollups := func(m common.Address) []byte { return append(word(m[:]), make([]byte, 64)...) }
+	root := common.Hash{0x7}
 	calls := func(m common.Address) []recording.CallResult {
 		return []recording.CallResult{
-			{Call: l1.Call{To: registry, Data: protocol.EncodeRollups(2)}, Return: rollups(m)},
+			{Call: l1.Call{To: registry, Data: protocol.EncodeRollups(2)}, Return: record(m, root)},
 			{Call: l1.Call{To: manager, Data: protocol.EncodeThreshold()}, Return: word([]byte{2})},
 			{Call: l1.Call{To: manager, Data: protocol.EncodeVerificationKey(a)}, Return: word([]byte{0x1a})},
 			{Call: l1.Call{To: manager, Data: protocol.EncodeVerificationKey(b)}, Return: word(nil)},
@@ -56,6 +56,11 @@ func TestReadRegistration(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, l1.Registration{Threshold: 2, Keys: map[common.Address]l1.Key{a: {VKey: common.BytesToHash([]byte{0x1a}), Signer: signerA}}}, reg)
 
+	rec, err := l1.ReadRecord(t.Context(), c, registry, 2, at)
+	require.NoError(t, err)
+	require.Equal(t, manager, rec.RollupContract)
+	require.Equal(t, root, rec.Root)
+
 	c, err = recording.NewMemoryChain(1, &recording.Block{Header: l1.Header{Hash: at}, Calls: calls(common.Address{})})
 	require.NoError(t, err)
 	_, err = l1.ReadRegistration(t.Context(), c, registry, 2, []common.Address{a, b}, at)
@@ -64,17 +69,20 @@ func TestReadRegistration(t *testing.T) {
 	for name, c := range map[string]struct {
 		edit func([]recording.CallResult) []recording.CallResult
 		want string
+		// undecodable reports an answer no retry mends.
+		undecodable bool
 	}{
-		"a read unanswered": {func(rs []recording.CallResult) []recording.CallResult { return rs[:len(rs)-1] }, "signer of"},
+		"a read unanswered": {func(rs []recording.CallResult) []recording.CallResult { return rs[:len(rs)-1] }, "signer of", false},
 		"a threshold above 64 bits": {func(rs []recording.CallResult) []recording.CallResult {
 			rs[1].Return = word([]byte{1, 0, 0, 0, 0, 0, 0, 0, 0})
 			return rs
-		}, "threshold return above 64 bits"},
+		}, "threshold return above 64 bits", true},
 	} {
 		chain, err := recording.NewMemoryChain(1, &recording.Block{Header: l1.Header{Hash: at}, Calls: c.edit(calls(manager))})
 		require.NoError(t, err, name)
 		_, err = l1.ReadRegistration(t.Context(), chain, registry, 2, []common.Address{a, b}, at)
 		require.ErrorContains(t, err, c.want, name)
+		require.Equal(t, c.undecodable, errors.Is(err, l1.ErrNotManager), name)
 	}
 
 	// A keyed proof system that names no signer keeps its key: the others
