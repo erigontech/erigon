@@ -448,7 +448,7 @@ func (p *TxPool) OnNewBlock(ctx context.Context, stateChanges *remoteproto.State
 	if stale, err := committedAfterOpen(ctx, coreDB, coreTx, stateChanges.StateVersionId); err != nil {
 		return err
 	} else if stale {
-		next, err := coreDB.BeginTemporalRo(ctx)
+		next, err := coreDB.BeginTemporalRo(ctx) //nolint:gocritic // the deferred coreTx.Rollback owns it after the swap below
 		if err != nil {
 			return err
 		}
