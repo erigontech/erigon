@@ -636,18 +636,17 @@ set +o pipefail
 # quiescence — non-zero means a wider merge hasn't superseded them.
 stage "Phase 5: disk-clean assertion"
 if [[ "$SOAK_RC" -eq 0 ]]; then
-    # Wait for the merger to consume any v4 boundary pairs before
-    # measuring. Under ERIGON_MERGE_MIN_AGE_STEPS=0 (the soak default)
-    # the merger fires as soon as the pair is present, but it still
-    # takes wall-clock time (~1-3 min per 100k-block .kv). Poll for
-    # v4 .kv count on disk; return when 0 or when cap is hit. If the
-    # cap fires, the disk-clean assertion below counts remaining v4s
-    # as a HARD failure — a real bug (unlike the previous
-    # "informational" mode that let clean tests come out with residue).
-    # The v4 count answers whether the boundary pairs have been consumed. It
-    # says nothing about a legacy-spelled merge, which is most of them, so it
-    # cannot be the whole idle test: the node logs a merge's start and its
-    # completion, and an unmatched start is a merge still running.
+    # Wait for an idle window before measuring, so a merge mid-publish
+    # is not read as a leak. The question is only whether a merge is
+    # running: the node logs a merge's start and its completion, and an
+    # unmatched start is one still going.
+    #
+    # It is NOT "have the v4 files gone". Under the launcher's
+    # ERIGON_MERGE_MIN_AGE_STEPS=6 the merger holds a v4 pair until the
+    # frontier is 6 steps past it, which no Phase 5 cap can outwait, so
+    # waiting on the count burns the whole cap every leg and still ends
+    # with v4 files present. The verdict below already treats them as
+    # informational for that reason.
     MERGE_QUIESCE_CAP_SEC="${DISK_CLEAN_MERGE_QUIESCE_SEC:-900}"
     QUIESCE_POLL_SEC="${DISK_CLEAN_MERGE_POLL_SEC:-15}"
     NODE_FILE_LOG="$DATADIR/logs/erigon.log"
@@ -662,7 +661,7 @@ if [[ "$SOAK_RC" -eq 0 ]]; then
     while true; do
         V4_KV_COUNT=$(ls "$SNAP_DIR"/domain/v[4-9]*.kv 2>/dev/null | wc -l)
         if merge_in_flight; then MERGING=1; else MERGING=0; fi
-        if [[ "$V4_KV_COUNT" -eq 0 && "$MERGING" -eq 0 ]]; then
+        if [[ "$MERGING" -eq 0 ]]; then
             break
         fi
         ELAPSED=$(( $(date +%s) - QUIESCE_START ))
