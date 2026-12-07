@@ -736,7 +736,7 @@ func TestPoolOperationsReportUnavailableWithoutState(t *testing.T) {
 
 	t.Run("proposer slashing", func(t *testing.T) {
 		handler := &ApiHandler{proposerSlashingService: services.NewProposerSlashingService(
-			pool.OperationsPool{}, synced_data.NewSyncedDataManager(&cfg, true), &cfg, nil,
+			pool.OperationsPool{}, synced_data.NewSyncedDataManager(&cfg, true), &cfg, nil, nil,
 		)}
 		body, err := json.Marshal(&cltypes.ProposerSlashing{
 			Header1: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: 1, Root: common.Hash{1}}},

@@ -30,6 +30,7 @@ import (
 	st "github.com/erigontech/erigon/cl/phase1/core/state"
 	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
@@ -37,6 +38,7 @@ type proposerSlashingService struct {
 	operationsPool    pool.OperationsPool
 	syncedDataManager synced_data.SyncedData
 	beaconCfg         *clparams.BeaconChainConfig
+	ethClock          eth_clock.EthereumClock
 	emitters          *beaconevents.EventEmitter
 	seenProposers     sync.Map
 }
@@ -45,12 +47,14 @@ func NewProposerSlashingService(
 	operationsPool pool.OperationsPool,
 	syncedDataManager synced_data.SyncedData,
 	beaconCfg *clparams.BeaconChainConfig,
+	ethClock eth_clock.EthereumClock,
 	emitters *beaconevents.EventEmitter,
 ) *proposerSlashingService {
 	return &proposerSlashingService{
 		operationsPool:    operationsPool,
 		syncedDataManager: syncedDataManager,
 		beaconCfg:         beaconCfg,
+		ethClock:          ethClock,
 		emitters:          emitters,
 	}
 }
@@ -109,7 +113,14 @@ func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *ui
 		if err != nil {
 			return fmt.Errorf("unable to retrieve state: %w", err)
 		}
-		if !proposer.IsSlashable(st.Epoch(state)) {
+		// Gossip is bounded by the wall clock, API submissions by the state they are validated on.
+		// The head can lag an epoch boundary, so checking gossip against the state would reject a
+		// slashable proposer and get the forwarding peer banned.
+		checkEpoch := st.Epoch(state)
+		if _, fromGossip := serviceinterface.GossipPeer(ctx); fromGossip {
+			checkEpoch = s.ethClock.GetCurrentEpoch()
+		}
+		if !proposer.IsSlashable(checkEpoch) {
 			return fmt.Errorf("proposer is not slashable: %v", proposer)
 		}
 

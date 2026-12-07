@@ -35,6 +35,7 @@ import (
 	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/bls"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -64,7 +65,9 @@ func (t *proposerSlashingTestSuite) SetupTest() {
 		SlotsPerEpoch: 2,
 	}
 	emitters := beaconevents.NewEventEmitter()
-	t.proposerSlashingService = NewProposerSlashingService(*t.operationsPool, t.syncedData, t.beaconCfg, emitters)
+	ethClock := eth_clock.NewMockEthereumClock(t.gomockCtrl)
+	ethClock.EXPECT().GetCurrentEpoch().Return(state.Epoch(st)).AnyTimes()
+	t.proposerSlashingService = NewProposerSlashingService(*t.operationsPool, t.syncedData, t.beaconCfg, ethClock, emitters)
 	// mock global functions
 	t.mockFuncs = &mockFuncs{ctrl: t.gomockCtrl}
 	computeSigningRoot = t.mockFuncs.ComputeSigningRoot
@@ -491,8 +494,66 @@ func newSpecSignedProposerSlashingTest(t *testing.T, proposerCount int) (*propos
 	operationsPool := pool.OperationsPool{
 		ProposerSlashingsPool: pool.NewOperationPool[common.Bytes96, *cltypes.ProposerSlashing](proposerCount+1, "proposerSlashingsPool"),
 	}
-	service := NewProposerSlashingService(operationsPool, syncedData, cfg, beaconevents.NewEventEmitter())
+	ethClock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	ethClock.EXPECT().GetCurrentEpoch().Return(state.Epoch(st)).AnyTimes()
+	service := NewProposerSlashingService(operationsPool, syncedData, cfg, ethClock, beaconevents.NewEventEmitter())
 	return service, operationsPool, proposerIndex, func(proposerIndex uint64, firstRoot, secondRoot common.Hash) *cltypes.ProposerSlashing {
 		return &cltypes.ProposerSlashing{Header1: signedHeader(proposerIndex, firstRoot), Header2: signedHeader(proposerIndex, secondRoot)}
 	}
+}
+
+// newEpochBoundaryProposerSlashingTest builds a service whose head state is in headEpoch, whose
+// wall clock reports clockEpoch, and whose only proposer activates at activationEpoch.
+func newEpochBoundaryProposerSlashingTest(t *testing.T, headEpoch, clockEpoch, activationEpoch uint64) (*proposerSlashingService, *cltypes.ProposerSlashing) {
+	t.Helper()
+	saveSignatureGlobals(t)
+	computeSigningRoot = fork.ComputeSigningRoot
+	blsVerify = bls.Verify
+
+	_, st, _ := tests.GetBellatrixRandom()
+	cfg := st.BeaconConfig()
+	require.NoError(t, st.SetSlot(headEpoch*cfg.SlotsPerEpoch))
+
+	sk, err := bls.GenerateKey()
+	require.NoError(t, err)
+	var pubKey common.Bytes48
+	copy(pubKey[:], bls.CompressPublicKey(sk.PublicKey()))
+	proposerIndex := uint64(st.ValidatorLength())
+	require.NoError(t, st.AddValidator(solid.NewValidatorFromParameters(pubKey, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, activationEpoch, cfg.FarFutureEpoch, cfg.FarFutureEpoch), cfg.MaxEffectiveBalance))
+
+	signedHeader := func(root common.Hash) *cltypes.SignedBeaconBlockHeader {
+		header := &cltypes.BeaconBlockHeader{Slot: st.Slot(), ProposerIndex: proposerIndex, Root: root}
+		domain, err := st.GetDomain(cfg.DomainBeaconProposer, state.Epoch(st))
+		require.NoError(t, err)
+		signingRoot, err := fork.ComputeSigningRoot(header, domain)
+		require.NoError(t, err)
+		signed := &cltypes.SignedBeaconBlockHeader{Header: header}
+		copy(signed.Signature[:], sk.Sign(signingRoot[:]).Bytes())
+		return signed
+	}
+
+	syncedData := synced_data.NewSyncedDataManager(cfg, true)
+	require.NoError(t, syncedData.OnHeadState(st))
+	ethClock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	ethClock.EXPECT().GetCurrentEpoch().Return(clockEpoch).AnyTimes()
+	operationsPool := pool.OperationsPool{
+		ProposerSlashingsPool: pool.NewOperationPool[common.Bytes96, *cltypes.ProposerSlashing](2, "proposerSlashingsPool"),
+	}
+	service := NewProposerSlashingService(operationsPool, syncedData, cfg, ethClock, beaconevents.NewEventEmitter())
+	return service, &cltypes.ProposerSlashing{Header1: signedHeader(common.Hash{1}), Header2: signedHeader(common.Hash{2})}
+}
+
+func TestProposerSlashingServiceEpochBoundary(t *testing.T) {
+	const headEpoch, clockEpoch, activationEpoch = 99, 100, 100
+
+	t.Run("API submission checks slashability against the head state epoch", func(t *testing.T) {
+		service, slashing := newEpochBoundaryProposerSlashingTest(t, headEpoch, clockEpoch, activationEpoch)
+		require.ErrorContains(t, service.ProcessMessage(t.Context(), nil, slashing), "proposer is not slashable")
+	})
+
+	t.Run("gossip checks slashability against the wall clock epoch", func(t *testing.T) {
+		service, slashing := newEpochBoundaryProposerSlashingTest(t, headEpoch, clockEpoch, activationEpoch)
+		ctx := serviceinterface.WithGossipPeer(t.Context(), "forwarder")
+		require.NoError(t, service.ProcessMessage(ctx, nil, slashing))
+	})
 }
