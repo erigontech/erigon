@@ -442,6 +442,12 @@ func TestNewPayloadGasLimitRejectionReportsValidatedParent(t *testing.T) {
 	// One well-encoded account is over the access list budget of gasLimit/BalItemCost = 0 items.
 	oneAccountBAL, err := types.EncodeBlockAccessListBytes(types.BlockAccessList{{Address: common.Address{0x1}}})
 	require.NoError(t, err)
+	// A balance change at index 5 is beyond len(transactions)+1 = 2 for the payload's single transaction.
+	outOfRangeIndexBAL, err := types.EncodeBlockAccessListBytes(types.BlockAccessList{{
+		Address:        common.Address{0x1},
+		BalanceChanges: []*types.BalanceChange{{Index: 5, Value: *uint256.NewInt(1)}},
+	}})
+	require.NoError(t, err)
 	for _, test := range []struct {
 		name            string
 		parentValidated bool
@@ -467,6 +473,7 @@ func TestNewPayloadGasLimitRejectionReportsValidatedParent(t *testing.T) {
 		{name: "validated parent on Amsterdam", parentValidated: true, amsterdam: true, bal: hexutil.Bytes{0xc0}, wantParent: true},
 		{name: "malformed block access list on Amsterdam", parentValidated: true, amsterdam: true, bal: hexutil.Bytes{0xc1, 0x80}},
 		{name: "block access list over the gas limit budget on Amsterdam", parentValidated: true, amsterdam: true, bal: oneAccountBAL, wantParent: true},
+		{name: "block access list index out of range over the gas limit budget on Amsterdam", parentValidated: true, amsterdam: true, bal: outOfRangeIndexBAL},
 		{name: "canonical parent", parentCanonical: true, wantParent: true},
 		{name: "known bad parent", badParent: &common.Hash{0x09}, wantLatestValid: &common.Hash{0x09}},
 		{name: "pre-TTD parent", parentValidated: true, preTTDParent: true, wantLatestValid: &common.Hash{}},
