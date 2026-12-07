@@ -1016,7 +1016,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 
 	// np-phase exec-loop attribution: wall spent waiting for the next in-order
 	// result vs serial per-tx processing. Reset per completed block.
-	var npWait, npProc time.Duration
+	var npWait, npProc, npBacklog time.Duration
 	var npWaitStart, npProcStart time.Time
 
 	if pe.enableChaosMonkey && pe.chaosFaults.ExecLoopPanic != nil {
@@ -1097,7 +1097,11 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 			blockResult, err = pe.processSingleResult(ctx, applyTx, txResult)
 		}
 		if logNpPhases {
-			npProc += time.Since(npProcStart)
+			d := time.Since(npProcStart)
+			npProc += d
+			if len(pe.results) > 0 {
+				npBacklog += d
+			}
 		}
 
 		if err != nil {
@@ -1128,8 +1132,10 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 						"tasks", len(blockExecutor.tasks), "exec", blockExecutor.cntExec,
 						"spec", blockExecutor.cntSpecExec,
 						"valFail", blockExecutor.cntValidationFail,
-						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec))/1e3))
-					npWait, npProc = 0, 0
+						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec))/1e3),
+						"backlog", npBacklog, "rec", blockExecutor.np[0], "val", blockExecutor.np[1], "fin", blockExecutor.np[2], "receipt", blockExecutor.np[3],
+						"flush", blockExecutor.np[4], "sched", blockExecutor.np[5], "publish", blockExecutor.np[6], "blockEnd", blockExecutor.np[7])
+					npWait, npProc, npBacklog = 0, 0, 0
 				}
 				// Covers an empty block that created no accumulator via a tx-result; the
 				// save must land before the blockResult, else the calculator races ahead,
@@ -2424,6 +2430,7 @@ type execRequest struct {
 
 type blockExecutor struct {
 	sync.Mutex
+	np [8]time.Duration // probe: rec val fin receipt flush sched publish blockEnd
 	blockNum   uint64
 	blockHash  common.Hash
 	balSidecar *types.BlockAccessListSidecar
@@ -2752,10 +2759,13 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 		}
 	}
 
+	npR := time.Now()
 	_, addReads, finalizeWrites, err := txResult.finalize(cumulativeGasUsed, firstLogIndex, pe.cfg.engine, be.blockState.VersionMap, *stateReader)
 	if err != nil {
 		return nil, err
 	}
+	be.np[3] += time.Since(npR)
+	npW := time.Now()
 	addWrites := finalizeWrites
 
 	// Merge any additional reads/writes produced during finalize (fee calc, post apply, etc)
@@ -2779,6 +2789,7 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 	// A read-only versionMap-slice view over the tx's raw write-set; apply and
 	// the calculator resolve each account's base from the versionMap.
 	rawWrites, err := state.WithoutVanished(be.blockIO.WriteSet(txVersion.TxIndex), be.blockState.VersionMap, txVersion.TxIndex, txTask.Rules().IsAmsterdam, *stateReader)
+	be.np[4] += time.Since(npW)
 	if err != nil {
 		return nil, err
 	}
@@ -2797,6 +2808,12 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 // (flushing the tip and advancing coinbaseFlushedUpTo, which coinbase readers gate
 // on), then runs the finalize tail. Both need the contiguous validated prefix:
 // calcFees needs FeeTipped final, the finalize tail needs the predecessor's receipt.
+func (be *blockExecutor) npFin(pe *parallelExecutor, applyTx kv.TemporalTx, stateReader *state.StateReader) (*blockResult, error) {
+	t := time.Now()
+	defer func() { be.np[2] += time.Since(t) }()
+	return be.advanceCoinbaseAndFinalize(pe, applyTx, stateReader)
+}
+
 func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyTx kv.TemporalTx, stateReader *state.StateReader) (*blockResult, error) {
 	maxValidated := be.validateTasks.maxComplete()
 	for tx := be.coinbaseFlushedUpTo + 1; tx <= maxValidated; tx++ {
@@ -3126,13 +3143,15 @@ func (be *blockExecutor) staleReadSet(txIdx int, rs state.ReadSet) (stale bool, 
 // would block every out-of-order tx); read stability for base reads is instead
 // enforced by the write-change re-validation in nextResult.
 func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.TemporalTx, stateReader *state.StateReader) (*blockResult, error) {
+	npV, npF0 := time.Now(), be.np[2]
+	defer func() { be.np[1] += time.Since(npV) - (be.np[2] - npF0) }()
 	// Run to a fixpoint: advancing the frontier at the end of a pass can unblock more
 	// txs, which would otherwise wait for a worker result that may never arrive once
 	// the pipeline drains (the dep-order hang). Loop until a pass validates nothing
 	// and the frontier is stable.
 	for {
 		beforeCb := be.coinbaseFlushedUpTo
-		if r, ferr := be.advanceCoinbaseAndFinalize(pe, applyTx, stateReader); ferr != nil || r != nil {
+		if r, ferr := be.npFin(pe, applyTx, stateReader); ferr != nil || r != nil {
 			return r, ferr
 		}
 
@@ -3186,7 +3205,7 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 			be.signalSelfLoopReexec(tx, blocker)
 		}
 
-		if r, ferr := be.advanceCoinbaseAndFinalize(pe, applyTx, stateReader); ferr != nil || r != nil {
+		if r, ferr := be.npFin(pe, applyTx, stateReader); ferr != nil || r != nil {
 			return r, ferr
 		}
 		// Fixpoint reached: this pass validated nothing and the frontier did not
@@ -3209,6 +3228,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 		}
 		return nil, nil
 	}
+	npT0 := time.Now()
 	be.results[tx] = &execResult{TxResult: res}
 	if res.Err != nil {
 		// The worker sends an error only after executing against the full committed
@@ -3261,6 +3281,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 		}
 	}
 
+	be.np[0] += time.Since(npT0)
 	be.validateTasks.pushPending(tx)
 	// A re-executed self-loop result already has execTasks complete (only its
 	// validation was cleared); markComplete would panic on the non-in-progress task,
@@ -3278,8 +3299,11 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 	}
 
 	maxValidated := be.validateTasks.maxComplete()
+	npS := time.Now()
 	be.scheduleExecution(pe)
+	be.np[5] += time.Since(npS)
 
+	npP := time.Now()
 	if be.publishTasks.minPending() != -1 {
 		toPublish := make(sort.IntSlice, 0, 2)
 
@@ -3349,7 +3373,9 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 		}
 	}
 
+	be.np[6] += time.Since(npP)
 	if be.publishTasks.countComplete() == len(be.tasks) && be.execTasks.countComplete() == len(be.tasks) {
+		npE := time.Now()
 		var allDeps map[int]map[int]bool
 
 		var deps state.DAG
@@ -3529,6 +3555,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			}
 		}
 
+		be.np[7] += time.Since(npE)
 		pe.prevBlocks.PushHead(be.blockNum, txTask.Version().TxNum, be.blockState.VersionMap)
 
 		be.result = &blockResult{
