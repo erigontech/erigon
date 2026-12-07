@@ -650,6 +650,9 @@ func (w diffTrackingWriter) WriteAccountStorage(address accounts.Address, incarn
 		w.putDel.sim.touchedKeys[address] = storageKeys{}
 	}
 	w.putDel.sim.touchedKeys[address] = append(w.putDel.sim.touchedKeys[address], key)
+	if original == value { // the delegate drops a write that changes nothing
+		return nil
+	}
 	// On latest, an account's first removal walks the head, which holds this write: the live set is read only after it.
 	if _, swept := w.putDel.sim.sweptStorage[address]; swept || !w.putDel.latest {
 		live := w.putDel.sim.liveSlots
@@ -684,16 +687,18 @@ const maxSimRemovedSlots = 100_000
 // the slots created after the base block and removes none of them.
 const maxSimWalkedSlots = 10 * maxSimRemovedSlots
 
-// countStorageSlots returns the slots that removing all of addr's storage deletes, adds them to the slots the request
-// removes, and fails once they exceed maxSimRemovedSlots or the request's walks exceed maxSimWalkedSlots. On latest
-// these are the head's slots. On a historical base they are the slots the simulation wrote and the base block's slots;
-// it also records the base block's slots for the state root replay. Once a removal swept addr, only the slots the
-// simulation wrote since.
-func (p *simulationPutDel) countStorageSlots(addr []byte, address accounts.Address, swept bool) ([]storedSlot, error) {
+// countStorageSlots returns the slots that removing all of address's storage deletes, adds them to the slots the
+// request removes, and fails once they exceed maxSimRemovedSlots or the request's walks exceed maxSimWalkedSlots. On
+// latest these are the head's slots. On a historical base they are the slots the simulation wrote and the base block's
+// slots; it also records the base block's slots for the state root replay. Once a removal swept address, only the slots
+// the simulation wrote since.
+func (p *simulationPutDel) countStorageSlots(address accounts.Address) ([]storedSlot, error) {
 	ctx, sd, tx := p.ctx, p.view.sd, p.view.roTx
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	addr := address.Value()
+	_, swept := p.sim.sweptStorage[address]
 	var slots []storedSlot
 	budget := maxSimRemovedSlots - p.sim.removedSlots
 	add := func(k, v []byte) bool {
@@ -702,13 +707,13 @@ func (p *simulationPutDel) countStorageSlots(addr []byte, address accounts.Addre
 	}
 	var err error
 	if p.latest && !swept {
-		err = sd.IteratePrefix(kv.StorageDomain, addr, tx, func(k, v []byte) (bool, error) { return add(k, v), ctx.Err() })
+		err = sd.IteratePrefix(kv.StorageDomain, addr[:], tx, func(k, v []byte) (bool, error) { return add(k, v), ctx.Err() })
 	} else {
 		for loc := range p.sim.liveSlots[address] {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			k := dbutils.GenerateStoragePlainKey(address.Value(), loc.Value())
+			k := dbutils.GenerateStoragePlainKey(addr, loc.Value())
 			if v, _, ok := sd.GetMemBatch().GetLatest(kv.StorageDomain, k); ok && len(v) > 0 && !add(k, v) {
 				break
 			}
@@ -716,9 +721,9 @@ func (p *simulationPutDel) countStorageSlots(addr []byte, address accounts.Addre
 		if !swept && len(slots) <= budget {
 			// An account absent at the base block holds no slots there, so the slots created later are not walked.
 			var account []byte
-			if account, _, err = tx.GetAsOf(kv.AccountsDomain, addr, p.view.firstMinTxNum); err == nil && len(account) > 0 {
+			if account, _, err = tx.GetAsOf(kv.AccountsDomain, addr[:], p.view.firstMinTxNum); err == nil && len(account) > 0 {
 				// A historical base reads the mem batch, then the base block: slots only the head holds are never read.
-				err = visitStorageSlotsAsOf(ctx, tx, addr, p.view.firstMinTxNum, func(k, enc []byte) (bool, error) {
+				err = visitStorageSlotsAsOf(ctx, tx, addr[:], p.view.firstMinTxNum, func(k, enc []byte) (bool, error) {
 					p.sim.walkedSlots++
 					if p.sim.walkedSlots > maxSimWalkedSlots {
 						return false, clientLimitExceededError(fmt.Sprintf("the simulation walks more than %d storage slots", maxSimWalkedSlots))
@@ -1496,8 +1501,7 @@ func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNu
 		return p.TemporalPutDel.DomainDelPrefix(domain, prefix, txNum)
 	}
 	address := accounts.InternAddress(common.BytesToAddress(prefix))
-	_, swept := p.sim.sweptStorage[address]
-	slots, err := p.countStorageSlots(prefix, address, swept)
+	slots, err := p.countStorageSlots(address)
 	if err != nil {
 		return err
 	}
