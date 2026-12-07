@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"runtime/pprof"
+	"runtime"
 	"slices"
 	"sort"
 	"sync"
@@ -1143,7 +1144,9 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 						"wUndisp", blockExecutor.wst[wsUndispatched], "wQFree", blockExecutor.wst[wsQueued], "wQBusy", blockExecutor.wst[wsQueuedBusy],
 						"wRun0", blockExecutor.wst[wsFirstRun], "wReRun", blockExecutor.wst[wsReRun], "wParked", blockExecutor.wst[wsParked],
 						"wSettle", blockExecutor.wst[wsSettle], "wPub", blockExecutor.wst[wsPublished], "wNone", blockExecutor.wst[wsNone], "wHigher", blockExecutor.wHigher,
-						"wPopped", blockExecutor.wst[wsPopped], "wBump", blockExecutor.wst[wsBump], "wTxOpen", blockExecutor.wst[wsTxOpen])
+						"wPopped", blockExecutor.wst[wsPopped], "wBump", blockExecutor.wst[wsBump], "wTxOpen", blockExecutor.wst[wsTxOpen], "wQPBusy", blockExecutor.wst[wsQueuedPBusy],
+						"wakeFreeMs", float64(blockExecutor.wakeNs[0].Load())/1e6, "wakeFreeN", blockExecutor.wakeN[0].Load(),
+						"wakeBusyMs", float64(blockExecutor.wakeNs[1].Load())/1e6, "wakeBusyN", blockExecutor.wakeN[1].Load(), "gomaxprocs", runtime.GOMAXPROCS(0))
 					npWait, npProc = 0, 0
 				}
 				// Covers an empty block that created no accumulator via a tx-result; the
@@ -2441,6 +2444,8 @@ type blockExecutor struct {
 	sync.Mutex
 	wst     [wsCount]time.Duration // probe: loop wait by the state of the lowest uncommitted tx
 	wHigher time.Duration          // probe: wait while that tx sat queued and a higher tx ran
+	wakeNs  [2]atomic.Int64        // probe: push-to-pop latency, [0] a P was free at push, [1] all busy
+	wakeN   [2]atomic.Int64
 	blockNum   uint64
 	blockHash  common.Hash
 	balSidecar *types.BlockAccessListSidecar

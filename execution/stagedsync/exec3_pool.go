@@ -4,8 +4,10 @@ import (
 	"container/heap"
 	"context"
 	"fmt"
+	"runtime/metrics"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/kv"
@@ -31,9 +33,11 @@ const (
 var rerunReasons = [rerunCauses]string{"abort", "invalid", "pool_invalid", "error", "sender"}
 
 type poolTask struct {
-	st atomic.Int32 // probe: wait state
-	be *blockExecutor
-	tv *exec.TxTask
+	st       atomic.Int32 // probe: wait state
+	pushAt   time.Time    // probe
+	pushBusy bool         // probe
+	be       *blockExecutor
+	tv       *exec.TxTask
 
 	next       int
 	prevWrites *state.WriteSet
@@ -75,11 +79,12 @@ func (h *taskHeap) Pop() any {
 type taskPool struct {
 	pe *parallelExecutor
 
-	mu     sync.Mutex
-	cond   *sync.Cond
-	queue  taskHeap
-	closed bool
-	idle   atomic.Int32 // probe
+	mu      sync.Mutex
+	cond    *sync.Cond
+	queue   taskHeap
+	closed  bool
+	idle    atomic.Int32 // probe
+	samples []metrics.Sample
 }
 
 // Test hooks; nil in production.
@@ -113,6 +118,7 @@ func (p *taskPool) push(pt *poolTask) {
 		pt.st.Store(wsQueued)
 	}
 	p.mu.Lock()
+	p.markPush(pt)
 	heap.Push(&p.queue, pt)
 	p.mu.Unlock()
 	p.cond.Signal()
@@ -130,6 +136,7 @@ func (p *taskPool) pop() *poolTask {
 		return nil
 	}
 	pt := heap.Pop(&p.queue).(*poolTask)
+	pt.markPop()
 	if pt.next != psRecheck {
 		pt.st.Store(wsPopped)
 	}
