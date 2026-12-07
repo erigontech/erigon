@@ -1971,16 +1971,17 @@ func (ts *TransactionState) IsNewContract(addr accounts.Address) (bool, error) {
 	return !delegated, nil
 }
 
-// createdThisTx reports whether this transaction created the account: create
-// is the only writer of a ValuesPath cell, and reverting a creation drops or
-// restores that write, so an own address write under a journal-dirty address is
-// exactly the newly-created signal.
+// createdThisTx reports whether this transaction created a contract at the account — the EIP-6780
+// signal IsNewContract needs. The create-contract fact is carried on the ValuesPath write; a
+// relative balance credit also writes a ValuesPath record (and may collapse it to absolute on a
+// read) but never sets createContract, so keying on the fact rather than the write's presence keeps
+// a credited pre-existing contract from reading as freshly created.
 func (ts *TransactionState) createdThisTx(addr accounts.Address) bool {
 	if _, isDirty := ts.journal.dirties[addr]; !isDirty {
 		return false
 	}
-	_, ok := ts.writes.GetAccountValues(addr)
-	return ok
+	vw, ok := ts.writes.GetAccountValues(addr)
+	return ok && vw.Val.createContract
 }
 
 // SetTransientState sets transient storage for a given account. It
