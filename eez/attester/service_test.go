@@ -657,7 +657,7 @@ func TestSessionControlsAreQuiet(t *testing.T) {
 // TestFramesWithoutAnOperation: a frame of an operation added after this
 // build, which decodes without a kind but with unknown fields, is refused as
 // unsupported wherever it comes, within the session it names; a frame of no
-// operation at all is answered alike but counted as malformed.
+// operation at all is refused with the same code but counted as malformed.
 func TestFramesWithoutAnOperation(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-mixed-774")
 	ss := newSession(t, w)
