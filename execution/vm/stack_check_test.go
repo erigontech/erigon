@@ -339,7 +339,6 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		"loop":             prog(PUSH1, 5, JUMPDEST, PUSH1, 1, SWAP1, SUB, DUP1, PUSH1, 2, JUMPI, PUSH1, 17, JUMP, INVALID, INVALID, INVALID, JUMPDEST, pushes(3)),
 		"memory_grow":      prog(PUSH2, 0x10, 0x00, MLOAD, PUSH1, 0xcc, PUSH3, 0x01, 0x00, 0x01, MSTORE, PUSH2, 0x0f, 0xe1, MLOAD, PUSH3, 0x01, 0x00, 0x01, MLOAD, MSIZE),
 		"memory_grow_over": prog(PUSH5, 0x20, 0, 0, 0, 0, MLOAD),
-		"memory_huge":      prog(PUSH1, 1, PUSH9, 1, 0, 0, 0, 0, 0, 0, 0, 0, MSTORE),
 		"memory":           prog(PUSH1, 0xaa, PUSH1, 0, MSTORE, PUSH1, 0, MLOAD, PUSH1, 16, MLOAD, PUSH1, 32, MLOAD, PUSH1, 0xbb, PUSH1, 8, MSTORE, PUSH1, 33, MLOAD, PUSH1, 8, MLOAD),
 		"memhuge":          prog(PUSH8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, MLOAD),
 		"memover":          prog(PUSH9, 1, 0, 0, 0, 0, 0, 0, 0, 0, PUSH1, 1, SWAP1, MSTORE),
@@ -523,6 +522,30 @@ func TestRunTakesMstore8FastPath(t *testing.T) {
 	require.NoError(t, err)
 	_, _, _, err = evm.runTraced(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 	require.ErrorIs(t, err, errJumpTable)
+}
+
+// TestRunTakesMemoryGrowFastPath fails when an MLOAD or MSTORE that grows
+// memory falls back to the jump table.
+func TestRunTakesMemoryGrowFastPath(t *testing.T) {
+	t.Parallel()
+	errJumpTable := errors.New("jump table op")
+	for op, code := range map[OpCode][]byte{
+		MLOAD:  {byte(PUSH1), 0, byte(MLOAD)},
+		MSTORE: {byte(PUSH1), 1, byte(PUSH1), 0, byte(MSTORE)},
+	} {
+		ts := state.New(state.NewNoopReader())
+		evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+		jt := *evm.jt
+		jt[op].execute = func(uint64, *EVM, *CallContext) (uint64, []byte, error) { return 0, nil, errJumpTable }
+		evm.jt = &jt
+		c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+		c.Code = code
+		_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+		require.NoError(t, err, "%s", op)
+		_, _, _, err = evm.runTraced(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+		require.ErrorIs(t, err, errJumpTable, "%s", op)
+		ts.Close()
+	}
 }
 
 func TestRunRejectsMcopyBeforeCancun(t *testing.T) {

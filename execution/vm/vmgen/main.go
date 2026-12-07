@@ -49,7 +49,7 @@ type fastOp struct {
 	execute    string // jump-table execute func, inlined as the case body; "" for the makeDup and makePush closures
 	gas        string
 	pop, push  int
-	memorySize string // set for memory ops, which take the fast path only when memory need not grow
+	memorySize string // set for memory ops, which take the fast path only when allocated holds or grow succeeds
 	dynamicGas string // the jump-table gas func of a memory op
 	allocated  string // a memory op's condition that memory need not grow
 	grow       string // a memory op's call that grows memory when the gas covers it, run when allocated fails

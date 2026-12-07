@@ -55,11 +55,15 @@ func coldStorageAccessCost(rules *chain.Rules) uint64 {
 	return params.ColdSloadCostEIP2929
 }
 
-// memoryGasCost calculates the quadratic gas for memory expansion. It does so
-// only for the memory region that is expanded, not the total memory.
-// maxMemoryGasSize is the largest memory size whose expansion gas fits in a uint64.
+// maxMemoryGasSize is the largest memory size whose word count squared fits in a uint64.
 const maxMemoryGasSize = 0x1FFFFFFFE0
 
+func totalMemoryGas(words uint64) uint64 {
+	return words*params.MemoryGas + words*words/params.QuadCoeffDiv
+}
+
+// memoryGasCost calculates the quadratic gas for memory expansion. It does so
+// only for the memory region that is expanded, not the total memory.
 func memoryGasCost(callContext *CallContext, newMemSize uint64) (uint64, error) {
 	if newMemSize == 0 {
 		return 0, nil
@@ -76,10 +80,7 @@ func memoryGasCost(callContext *CallContext, newMemSize uint64) (uint64, error) 
 	newMemSize = newMemSizeWords * 32
 
 	if newMemSize > uint64(callContext.Memory.Len()) {
-		square := newMemSizeWords * newMemSizeWords
-		linCoef := newMemSizeWords * params.MemoryGas
-		quadCoef := square / params.QuadCoeffDiv
-		newTotalFee := linCoef + quadCoef
+		newTotalFee := totalMemoryGas(newMemSizeWords)
 
 		fee := newTotalFee - callContext.Memory.lastGasCost
 		callContext.Memory.lastGasCost = newTotalFee

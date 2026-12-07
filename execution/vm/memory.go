@@ -24,8 +24,6 @@ import (
 	"unsafe"
 
 	"github.com/holiman/uint256"
-
-	"github.com/erigontech/erigon/execution/protocol/params"
 )
 
 var memoryPool = sync.Pool{
@@ -165,8 +163,6 @@ func (m *Memory) allocated32(off *uint256.Int) bool {
 	return off.IsUint64() && off.Uint64() < uint64(len(m.store)) && uint64(len(m.store))-off.Uint64() >= 32
 }
 
-// allocatedCopy reports whether a copy of length bytes between dst and src
-// stays in allocated memory, so it costs no expansion gas.
 // expand32 grows memory to cover the 32 bytes at off when *gas holds the expansion gas plus reserve, and takes the
 // expansion gas from *gas. Otherwise it leaves memory and *gas as they are.
 func (m *Memory) expand32(off *uint256.Int, gas *uint64, reserve uint64) bool {
@@ -174,10 +170,7 @@ func (m *Memory) expand32(off *uint256.Int, gas *uint64, reserve uint64) bool {
 		return false
 	}
 	words := ToWordSize(off.Uint64() + 32)
-	if words*32 <= uint64(len(m.store)) {
-		return false
-	}
-	fee := words*params.MemoryGas + words*words/params.QuadCoeffDiv
+	fee := totalMemoryGas(words)
 	cost := fee - m.lastGasCost
 	if cost > *gas || *gas-cost < reserve {
 		return false
@@ -188,6 +181,8 @@ func (m *Memory) expand32(off *uint256.Int, gas *uint64, reserve uint64) bool {
 	return true
 }
 
+// allocatedCopy reports whether a copy of length bytes between dst and src
+// stays in allocated memory, so it costs no expansion gas.
 func (m *Memory) allocatedCopy(dst, src, length *uint256.Int) bool {
 	n := uint64(len(m.store))
 	return dst[1]|dst[2]|dst[3]|src[1]|src[2]|src[3]|length[1]|length[2]|length[3] == 0 &&
