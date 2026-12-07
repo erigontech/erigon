@@ -381,7 +381,7 @@ func TestPublishedReceiptOwnsTheTxLogs(t *testing.T) {
 	require.Len(t, published.receipt.Logs, 1)
 	require.Same(t, &txLogs[0], &published.receipt.Logs[0], "the receipt keeps the tx's log slice")
 	require.Same(t, txLogs[0], published.logs[0])
-	want := *txLogs[0]
+	want := txLogs[0].Copy()
 
 	final := *be.tasks[1]
 	final.Incarnation = 1
@@ -391,5 +391,5 @@ func TestPublishedReceiptOwnsTheTxLogs(t *testing.T) {
 	require.NotNil(t, res)
 	require.NoError(t, res.Err)
 	require.NotNil(t, foldLogIndexTestResults(t, pe, rwTx, applyResults))
-	require.Equal(t, want, *published.receipt.Logs[0], "the next task must not change a published log")
+	require.Equal(t, want, published.receipt.Logs[0], "the next task must not change a published log")
 }
