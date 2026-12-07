@@ -191,6 +191,30 @@ func TestCustomConfigRejectsForkEpochsOutOfOrder(t *testing.T) {
 	}
 }
 
+func TestCustomConfigRejectsScheduledForksSharingAVersion(t *testing.T) {
+	for name, tc := range map[string]struct {
+		yaml    string
+		wantErr bool
+	}{
+		"HezeReusesGloasVersion":        {yaml: forksThroughFulu + "GLOAS_FORK_VERSION: 0x08000000\nGLOAS_FORK_EPOCH: 2\nHEZE_FORK_EPOCH: 3\n", wantErr: true},
+		"AltairReusesGenesisVersion":    {yaml: "GENESIS_FORK_VERSION: 0x01000000\nALTAIR_FORK_EPOCH: 1\n", wantErr: true},
+		"UnscheduledHezeReusesVersion":  {yaml: forksThroughFulu + "GLOAS_FORK_VERSION: 0x08000000\nGLOAS_FORK_EPOCH: 2\n"},
+		"HezeReusesGloasVersionAtGloas": {yaml: forksThroughFulu + "GLOAS_FORK_VERSION: 0x08000000\nGLOAS_FORK_EPOCH: 2\nHEZE_FORK_EPOCH: 2\n"},
+		"AltairReusesGenesisVersionAt0": {yaml: "GENESIS_FORK_VERSION: 0x01000000\nALTAIR_FORK_EPOCH: 0\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(configPath, []byte(tc.yaml), 0o644))
+			_, _, err := CustomConfig(configPath)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "same fork version")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestCustomConfigGasLimitSchedule(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(configPath, []byte(`GLOAS_FORK_EPOCH: 10

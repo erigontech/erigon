@@ -113,9 +113,9 @@ func TestUpgradeToGloasStateRootMatchesDecodedState(t *testing.T) {
 	require.Equal(t, expected, actual)
 }
 
-func gloasStateForHezeUpgrade(t *testing.T, cfg *clparams.BeaconChainConfig) *CachingBeaconState {
+func gloasStateForHezeUpgrade(t *testing.T) *CachingBeaconState {
 	t.Helper()
-	s := New(cfg)
+	s := New(&clparams.MainnetBeaconConfig)
 	require.NoError(t, utils.DecodeSSZSnappy(s, stateEncoded, int(clparams.Phase0Version)))
 	require.NoError(t, s.UpgradeToAltair())
 	require.NoError(t, s.UpgradeToBellatrix())
@@ -128,7 +128,7 @@ func gloasStateForHezeUpgrade(t *testing.T, cfg *clparams.BeaconChainConfig) *Ca
 }
 
 func TestUpgradeToHezeStateRootMatchesDecodedState(t *testing.T) {
-	s := gloasStateForHezeUpgrade(t, &clparams.MainnetBeaconConfig)
+	s := gloasStateForHezeUpgrade(t)
 	s.SetEth1Data(&cltypes.Eth1Data{DepositCount: 5, BlockHash: common.Hash{1}})
 	require.NoError(t, s.AddEth1DataVote(&cltypes.Eth1Data{DepositCount: 6}))
 	s.SetEth1DepositIndex(7)
@@ -165,7 +165,7 @@ func TestUpgradeToHezeStateRootMatchesDecodedState(t *testing.T) {
 }
 
 func TestUpgradeToHezeWithUnsetDepositRequestsStartIndex(t *testing.T) {
-	s := gloasStateForHezeUpgrade(t, &clparams.MainnetBeaconConfig)
+	s := gloasStateForHezeUpgrade(t)
 	require.Equal(t, s.BeaconConfig().UnsetDepositRequestsStartIndex, s.GetDepositRequestsStartIndex())
 	require.NotEqual(t, s.Eth1DepositIndex(), s.GetDepositRequestsStartIndex())
 

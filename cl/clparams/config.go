@@ -1343,19 +1343,25 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
 	forkEpochs := []struct {
-		key   string
-		epoch *uint64
+		key     string
+		epoch   *uint64
+		version ConfigForkVersion
 	}{
-		{"ALTAIR_FORK_EPOCH", &beaconCfg.AltairForkEpoch},
-		{"BELLATRIX_FORK_EPOCH", &beaconCfg.BellatrixForkEpoch},
-		{"CAPELLA_FORK_EPOCH", &beaconCfg.CapellaForkEpoch},
-		{"DENEB_FORK_EPOCH", &beaconCfg.DenebForkEpoch},
-		{"ELECTRA_FORK_EPOCH", &beaconCfg.ElectraForkEpoch},
-		{"FULU_FORK_EPOCH", &beaconCfg.FuluForkEpoch},
-		{"GLOAS_FORK_EPOCH", &beaconCfg.GloasForkEpoch},
-		{"HEZE_FORK_EPOCH", &beaconCfg.HezeForkEpoch},
+		{"ALTAIR_FORK_EPOCH", &beaconCfg.AltairForkEpoch, beaconCfg.AltairForkVersion},
+		{"BELLATRIX_FORK_EPOCH", &beaconCfg.BellatrixForkEpoch, beaconCfg.BellatrixForkVersion},
+		{"CAPELLA_FORK_EPOCH", &beaconCfg.CapellaForkEpoch, beaconCfg.CapellaForkVersion},
+		{"DENEB_FORK_EPOCH", &beaconCfg.DenebForkEpoch, beaconCfg.DenebForkVersion},
+		{"ELECTRA_FORK_EPOCH", &beaconCfg.ElectraForkEpoch, beaconCfg.ElectraForkVersion},
+		{"FULU_FORK_EPOCH", &beaconCfg.FuluForkEpoch, beaconCfg.FuluForkVersion},
+		{"GLOAS_FORK_EPOCH", &beaconCfg.GloasForkEpoch, beaconCfg.GloasForkVersion},
+		{"HEZE_FORK_EPOCH", &beaconCfg.HezeForkEpoch, beaconCfg.HezeForkVersion},
 	}
 	prevKey, prevEpoch, unscheduledKey := "", uint64(0), ""
+	type versionUse struct {
+		key   string
+		epoch uint64
+	}
+	versionUses := map[ConfigForkVersion]versionUse{beaconCfg.GenesisForkVersion: {"genesis", beaconCfg.GenesisSlot / beaconCfg.SlotsPerEpoch}}
 	for _, fork := range forkEpochs {
 		if _, ok := rawCfg[fork.key]; !ok {
 			*fork.epoch = math.MaxUint64
@@ -1373,6 +1379,10 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s %d is before %s %d", fork.key, *fork.epoch, prevKey, prevEpoch)
 		}
 		prevKey, prevEpoch = fork.key, *fork.epoch
+		if other, ok := versionUses[fork.version]; ok && other.epoch != *fork.epoch {
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s and %s use the same fork version %#08x at different epochs", other.key, fork.key, uint32(fork.version))
+		}
+		versionUses[fork.version] = versionUse{fork.key, *fork.epoch}
 	}
 
 	beaconCfg.InitializeForkSchedule()

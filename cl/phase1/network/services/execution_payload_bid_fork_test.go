@@ -31,21 +31,9 @@ func TestExecutionPayloadBidServiceFirstGloasBidDoesNotRequireFuluEnvelope(t *te
 	clock.EXPECT().GetCurrentSlot().Return(uint64(96)).AnyTimes()
 	fc.ExecutionPayloadStatusMap[msg.Message.ParentBlockHash] = execution_client.PayloadStatusValidated
 	fc.Headers[msg.Message.ParentBlockRoot] = &cltypes.BeaconBlockHeader{Slot: 95}
-	parent := state2.New(cfg)
-	parent.SetVersion(clparams.FuluVersion)
-	require.NoError(t, parent.SetSlot(95))
+	parent := newForkBoundaryParentState(t, cfg, clparams.FuluVersion, 95)
 	parent.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: 95})
 	parent.SetLatestExecutionPayloadHeader(&cltypes.Eth1Header{BlockHash: msg.Message.ParentBlockHash})
-	parent.SetFinalizedCheckpoint(solid.Checkpoint{Epoch: 2})
-	for i := range 64 {
-		pk := common.Bytes48{byte(i)}
-		validator := solid.NewValidatorFromParameters(pk, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
-		require.NoError(t, parent.AddValidator(validator, cfg.MaxEffectiveBalance))
-	}
-	parent.SetInactivityScores(make([]uint64, 64))
-	parent.SetPreviousEpochParticipationFlags(make(cltypes.ParticipationFlagsList, 64))
-	parent.SetCurrentEpochParticipationFlags(make(cltypes.ParticipationFlagsList, 64))
-	parent.SetProposerLookahead(solid.NewUint64VectorSSZ(int((cfg.MinSeedLookahead + 1) * cfg.SlotsPerEpoch)))
 	key, err := bls.GenerateKey()
 	require.NoError(t, err)
 	deposit := &solid.PendingDeposit{Slot: 0, Amount: state2.GetActivationExitChurnLimit(parent) + cfg.MinDepositAmount}
@@ -81,13 +69,14 @@ func TestExecutionPayloadBidServiceFirstGloasBidDoesNotRequireFuluEnvelope(t *te
 
 func TestExecutionPayloadBidServiceAcceptsBidAcrossGloasHezeBoundary(t *testing.T) {
 	tests := []struct {
-		name      string
-		clockSlot uint64
-		bidSlot   uint64
+		name        string
+		clockSlot   uint64
+		bidSlot     uint64
+		forkVersion func(*clparams.BeaconChainConfig) clparams.ConfigForkVersion
 	}{
-		{name: "NextSlotIsFirstHezeSlot", clockSlot: 95, bidSlot: 96},
-		{name: "FirstHezeSlot", clockSlot: 96, bidSlot: 96},
-		{name: "LastGloasSlot", clockSlot: 95, bidSlot: 95},
+		{name: "NextSlotIsFirstHezeSlot", clockSlot: 95, bidSlot: 96, forkVersion: func(c *clparams.BeaconChainConfig) clparams.ConfigForkVersion { return c.HezeForkVersion }},
+		{name: "FirstHezeSlot", clockSlot: 96, bidSlot: 96, forkVersion: func(c *clparams.BeaconChainConfig) clparams.ConfigForkVersion { return c.HezeForkVersion }},
+		{name: "LastGloasSlot", clockSlot: 95, bidSlot: 95, forkVersion: func(c *clparams.BeaconChainConfig) clparams.ConfigForkVersion { return c.GloasForkVersion }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -120,26 +109,41 @@ func TestExecutionPayloadBidServiceAcceptsBidAcrossGloasHezeBoundary(t *testing.
 			stored, found := epbsPool.GetHighestBid(pool.HighestBidKey{Slot: tt.bidSlot, ParentBlockHash: msg.Message.ParentBlockHash, ParentBlockRoot: msg.Message.ParentBlockRoot})
 			require.True(t, found)
 			require.Equal(t, uint64(1000), stored.Message.Value)
+
+			expectedDomain, err := fork.ComputeDomain(cfg.DomainBeaconBuilder[:], utils.Uint32ToBytes4(uint32(tt.forkVersion(cfg))), parent.GenesisValidatorsRoot())
+			require.NoError(t, err)
+			entry, err := service.bidValidationState(msg.Message.ParentBlockRoot, tt.bidSlot)
+			require.NoError(t, err)
+			require.Equal(t, common.Hash(expectedDomain), entry.view.domain)
 		})
 	}
 }
 
 func newHezeBoundaryParentState(t *testing.T, cfg *clparams.BeaconChainConfig) *state2.CachingBeaconState {
 	t.Helper()
-	parent := newBidParentState(cfg, testDependentRoot)
-	fresh := state2.New(cfg)
-	fresh.SetVersion(clparams.GloasVersion)
-	require.NoError(t, fresh.SetSlot(94))
-	require.NoError(t, fresh.SetBlockRootAt(63, testDependentRoot))
-	fresh.SetFinalizedCheckpoint(solid.Checkpoint{Epoch: 2})
+	parent := newForkBoundaryParentState(t, cfg, clparams.GloasVersion, 94)
+	parent.SetFork(&cltypes.Fork{
+		PreviousVersion: utils.Uint32ToBytes4(uint32(cfg.FuluForkVersion)),
+		CurrentVersion:  utils.Uint32ToBytes4(uint32(cfg.GloasForkVersion)),
+	})
+	require.NoError(t, parent.SetBlockRootAt(63, testDependentRoot))
+	parent.SetBuilders(newBidParentState(cfg, testDependentRoot).GetBuilders())
+	return parent
+}
+
+func newForkBoundaryParentState(t *testing.T, cfg *clparams.BeaconChainConfig, version clparams.StateVersion, slot uint64) *state2.CachingBeaconState {
+	t.Helper()
+	s := state2.New(cfg)
+	s.SetVersion(version)
+	require.NoError(t, s.SetSlot(slot))
+	s.SetFinalizedCheckpoint(solid.Checkpoint{Epoch: 2})
 	for i := range 64 {
 		validator := solid.NewValidatorFromParameters(common.Bytes48{byte(i)}, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
-		require.NoError(t, fresh.AddValidator(validator, cfg.MaxEffectiveBalance))
+		require.NoError(t, s.AddValidator(validator, cfg.MaxEffectiveBalance))
 	}
-	fresh.SetInactivityScores(make([]uint64, 64))
-	fresh.SetPreviousEpochParticipationFlags(make(cltypes.ParticipationFlagsList, 64))
-	fresh.SetCurrentEpochParticipationFlags(make(cltypes.ParticipationFlagsList, 64))
-	fresh.SetProposerLookahead(solid.NewUint64VectorSSZ(int((cfg.MinSeedLookahead + 1) * cfg.SlotsPerEpoch)))
-	fresh.SetBuilders(parent.GetBuilders())
-	return fresh
+	s.SetInactivityScores(make([]uint64, 64))
+	s.SetPreviousEpochParticipationFlags(make(cltypes.ParticipationFlagsList, 64))
+	s.SetCurrentEpochParticipationFlags(make(cltypes.ParticipationFlagsList, 64))
+	s.SetProposerLookahead(solid.NewUint64VectorSSZ(int((cfg.MinSeedLookahead + 1) * cfg.SlotsPerEpoch)))
+	return s
 }
