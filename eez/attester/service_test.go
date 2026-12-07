@@ -697,6 +697,13 @@ func TestFramesWithoutAnOperation(t *testing.T) {
 	require.Equal(t, ready.SessionId, r.SessionId)
 	require.False(t, full(ss.client.client.malformed, now))
 	require.Equal(t, refused+1, rejections(codes.Unimplemented).GetValueUint64())
+
+	first := newSession(t, w)
+	r, _ = first.handle(t.Context(), &provepb.ClientFrame{RequestId: 1})
+	require.Equal(t, int32(codes.Unimplemented), r.GetRejected().GetCode())
+	require.Empty(t, r.SessionId)
+	require.False(t, full(first.client.client.malformed, now))
+	require.Equal(t, refused+2, rejections(codes.Unimplemented).GetValueUint64())
 }
 
 // TestRefusalWarningsAreBounded: a client's refusals log as warnings at a
