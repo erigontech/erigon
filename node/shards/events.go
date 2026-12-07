@@ -486,6 +486,10 @@ func (n *Notifications) HasStateChangeSubscribers() bool {
 	return n != nil && n.StateChangesConsumer != nil && n.StateChangesConsumer.HasStateChangeSubscribers()
 }
 
+func (n *Notifications) ForForkValidation() *Notifications {
+	return NewNotifications(n.StateChangesConsumer)
+}
+
 func NewNotifications(stateChangesConsumer StateChangeConsumer) *Notifications {
 	return &Notifications{
 		Events:               NewEvents(),
