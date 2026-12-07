@@ -1010,18 +1010,18 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 	// agree.
 	sizeCutPending := false
 
-	// np-phase attribution: wall since the previous block, without the in-order
-	// processing, is the wait for the next in-order result plus the exec loop's own
-	// block-end, scheduling and tx refresh work.
-	npStart := time.Now()
-
 	if pe.enableChaosMonkey && pe.chaosFaults.ExecLoopPanic != nil {
 		panic(pe.chaosFaults.ExecLoopPanic)
 	}
 
-	if pe.commits.tx, err = pe.refreshApplyTx(ctx, pe.commits.tx); err != nil {
+	if pe.commits.tx, err = pe.openApplyTx(ctx); err != nil {
 		return err
 	}
+
+	// np-phase attribution: wall since the previous block, without the in-order
+	// processing, is the wait for the next in-order result plus the exec loop's own
+	// block-end and scheduling work.
+	npStart := time.Now()
 
 	var request *execRequest // waits for the queue owner to hand the queue over
 	for {
@@ -1173,23 +1173,18 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 	}
 }
 
-// refreshApplyTx rolls back a stale local tx handle and (re)opens pe.applyTx
-// if it was released, returning the tx this loop iteration should read through.
-func (pe *parallelExecutor) refreshApplyTx(ctx context.Context, applyTx kv.TemporalTx) (kv.TemporalTx, error) {
+// openApplyTx opens pe.applyTx unless it is open, and returns it.
+func (pe *parallelExecutor) openApplyTx(ctx context.Context) (kv.TemporalTx, error) {
 	pe.Lock()
 	defer pe.Unlock()
-	if applyTx != pe.applyTx && applyTx != nil {
-		applyTx.Rollback()
-	}
 	if pe.applyTx == nil {
 		tx, err := pe.cfg.db.BeginTemporalRo(ctx) //nolint
 		if err != nil {
-			return applyTx, err
+			return nil, err
 		}
 		pe.applyTx = tx
-		applyTx = tx
 	}
-	return applyTx, nil
+	return pe.applyTx, nil
 }
 
 func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.TemporalTx) (err error) {

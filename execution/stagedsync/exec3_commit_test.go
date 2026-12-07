@@ -128,3 +128,29 @@ func TestCommitQueueCapacityBoundedWhenNeverEmpty(t *testing.T) {
 	}
 	require.LessOrEqual(t, cap(q.items), 8)
 }
+
+func TestOwnDuringHandOverAsksForNoExtraHandOver(t *testing.T) {
+	pe := &parallelExecutor{commits: newCommitQueue(t.Context())}
+	q := pe.commits
+	for name, handOver := range map[string]func(){
+		"block end":   func() { q.handOver(commitOutcome{done: true}) },
+		"empty queue": pe.drainCommits, // the exec loop asked for the queue
+	} {
+		for i := range 10_000 {
+			q.mu.Lock()
+			q.owned, q.wanted = true, name == "empty queue" // a worker owns the queue and hands it over now
+			q.mu.Unlock()
+			go handOver()
+			for received := false; !received; {
+				q.own()
+				select {
+				case <-q.outcomes:
+					received = true
+				default:
+				}
+			}
+			pe.drainCommits()
+			require.Empty(t, q.outcomes, "%s, iteration %d: the exec loop got a second hand-over", name, i)
+		}
+	}
+}

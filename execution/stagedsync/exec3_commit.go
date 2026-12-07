@@ -3,6 +3,7 @@ package stagedsync
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -68,10 +69,12 @@ func (q *commitQueue) own() bool {
 	return true
 }
 
+// handOver sends under the lock, else an own call in between asks for a second hand-over. The send
+// does not block: the exec loop takes each outcome before it owns the queue, so at most one waits.
 func (q *commitQueue) handOver(o commitOutcome) {
 	q.mu.Lock()
+	defer q.mu.Unlock()
 	q.wanted = false
-	q.mu.Unlock()
 	q.outcomes <- o
 }
 
@@ -86,21 +89,19 @@ func (pe *parallelExecutor) drainCommits() {
 	for {
 		q.mu.Lock()
 		if q.head == len(q.items) {
-			wanted := q.wanted
-			q.owned, q.wanted = wanted, false
-			q.mu.Unlock()
-			if wanted {
+			q.owned = q.wanted
+			if q.wanted {
+				q.wanted = false
 				q.outcomes <- commitOutcome{}
 			}
+			q.mu.Unlock()
 			return
 		}
 		r := q.items[q.head]
 		q.items[q.head] = nil
 		q.head++
 		if q.head > len(q.items)/2 { // the queue may never empty, so reuse the taken prefix
-			n := copy(q.items, q.items[q.head:])
-			clear(q.items[n:])
-			q.items, q.head = q.items[:n], 0
+			q.items, q.head = slices.Delete(q.items, 0, q.head), 0
 		}
 		q.mu.Unlock()
 		if o := pe.commitOne(r); o != (commitOutcome{}) {
