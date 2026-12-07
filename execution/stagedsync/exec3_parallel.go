@@ -3316,10 +3316,9 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 				applyResult.blockGasUsed = int64(result.Receipt.GasUsed)
 
 				// The logs are handed over: the worker copied them out of its TransactionState and
-				// nothing writes them after finalize. The struct copy keeps block-end receipt writes off it.
-				receipt := *result.Receipt
-				applyResult.receipt = &receipt
-				applyResult.logs = receipt.Logs
+				// nothing writes them after finalize. The receipt copy keeps block-end receipt writes off it.
+				applyResult.receipt = result.Receipt.CopySharingLogs()
+				applyResult.logs = applyResult.receipt.Logs
 				pe.executedGas.Add(int64(applyResult.blockGasUsed))
 			}
 
