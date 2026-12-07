@@ -3,8 +3,9 @@
 # whose manager requires two ECDSA proof systems, one attested by a reference
 # eez-proof-signer, the other by eez attester. Pure-L2, inbound and outbound
 # transactions must settle with both proofs; an outage of eez attester must
-# stall settlement until it ends; the reference follower must derive Erigon's
-# chain up to safe.
+# stall settlement until it ends; eez attester must keep Erigon's session, each
+# later window resuming it; the reference follower must derive Erigon's chain
+# up to safe.
 #
 #   ROLLUP0           eez-rollup0 checkout, for its devnet args
 #   ERIGON, EEZ       erigon and eez binaries under test
@@ -298,6 +299,12 @@ reference=$(($(signed_reference) - reference_before))
 erigon=$(signed_erigon)
 [ "$reference" -gt 0 ] && [ "$erigon" -gt 0 ] || fail "eez-proof-signer signed $reference windows, eez attester $erigon"
 log "eez-proof-signer signed $reference windows, eez attester $erigon"
+# The composer's session events, at debug, are in the node's log file.
+sessions() { grep -i "attester=$att2" "$DATADIR/logs/erigon.log" | grep -c "event=eez.prover_client.session.$1" || true; }
+begun=$(sessions begun) resumed=$(sessions resumed) fallbacks=$(sessions fallback)
+[ "$begun" = 1 ] && [ "$resumed" -gt 0 ] && [ "$fallbacks" = 0 ] \
+	|| fail "eez attester sessions: $begun begun, $resumed resumed, $fallbacks fallbacks"
+log "eez attester sessions: 1 begun, $resumed resumed, no fallback"
 failed=$(grep -c 'event=eez.composer.bundle.observed .*verdict=failed' "$OUT/erigon.log" || true)
 posted=$(grep -c 'event=eez.composer.bundle.observed' "$OUT/erigon.log" || true)
 log "pass: blocks 0..$safe settled under a threshold-2 manager and equal the reference follower's; $failed of $posted bundles failed"
