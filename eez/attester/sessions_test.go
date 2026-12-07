@@ -277,3 +277,27 @@ func TestRewindChargesReplacements(t *testing.T) {
 	_, ok = s.find(common.Hash{0xff})
 	require.False(t, ok)
 }
+
+// TestFinalizedRangeFitsAWindow: a range may span a proof's blocks and
+// unproved ones, within one window's limits, and its parent is the block
+// before it.
+func TestFinalizedRangeFitsAWindow(t *testing.T) {
+	s := anchored(6)
+	limits := DefaultLimits
+	limits.Blocks = 4
+	s.promote(11, 13)
+	_, _, err := s.window(11, 16, limits)
+	require.Equal(t, codes.ResourceExhausted, refusalOf(err).code, "%v", err)
+	window, pre, err := s.window(13, 16, limits)
+	require.NoError(t, err)
+	require.Len(t, window, 4)
+	require.Equal(t, s.at(12).block.Hash(), pre)
+	s.promote(13, 16)
+	require.Equal(t, uint64(12), s.anchorNumber)
+	require.Equal(t, s.at(13).block.ParentHash(), s.anchorHash)
+	require.Len(t, s.blocks, 4)
+	_, _, err = s.window(12, 16, limits)
+	require.Equal(t, codes.OutOfRange, refusalOf(err).code, "%v", err)
+	_, _, err = s.window(13, 17, limits)
+	require.Equal(t, codes.FailedPrecondition, refusalOf(err).code, "%v", err)
+}

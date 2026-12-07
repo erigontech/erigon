@@ -19,6 +19,8 @@ package attester
 import (
 	"time"
 
+	"google.golang.org/grpc/codes"
+
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/prove/provepb"
 )
@@ -83,6 +85,30 @@ func (s *session) usage(from, to uint64) usage {
 
 // unproved is the first block of the unproved suffix.
 func (s *session) unproved() uint64 { return max(s.proved, s.anchorNumber) + 1 }
+
+// window is the validated blocks from..to, within a window's limits, and
+// their parent: the anchor or a validated block (control-RPC SPEC §2, §5).
+func (s *session) window(from, to uint64, l Limits) ([]*checked, common.Hash, error) {
+	tip, _, _ := s.tip()
+	switch {
+	case from <= s.anchorNumber:
+		return nil, common.Hash{}, refuse(codes.OutOfRange, "range %d..%d starts at or below the anchor %d", from, to, s.anchorNumber)
+	case to > tip:
+		return nil, common.Hash{}, refuse(codes.FailedPrecondition, "range %d..%d past the validated block %d", from, to, tip)
+	}
+	if u := s.usage(from, to); u.blocks > l.Blocks || u.bytes > l.Bytes || u.items > l.WitnessItems {
+		return nil, common.Hash{}, refuse(codes.ResourceExhausted, "range %d..%d exceeds a window: %d blocks, %d bytes, %d witness items", from, to, l.Blocks, l.Bytes, l.WitnessItems)
+	}
+	window := make([]*checked, 0, to-from+1)
+	for n := from; n <= to; n++ {
+		window = append(window, s.at(n).checked)
+	}
+	pre := s.anchorHash
+	if from > s.anchorNumber+1 {
+		pre = s.at(from - 1).block.Hash()
+	}
+	return window, pre, nil
+}
 
 // find is the number of the anchor or validated block of hash.
 func (s *session) find(hash common.Hash) (uint64, bool) {

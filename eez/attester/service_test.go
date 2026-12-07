@@ -244,9 +244,9 @@ type transcripts struct {
 	} `json:"cases"`
 }
 
-// TestConformance replays the recorded transcripts of what the service
-// supports against it: every reply must be the recorded one, but for the
-// server-issued session ids, the diagnostic messages and cache reuse. The
+// TestConformance replays the recorded transcripts against the service:
+// every reply must be the recorded one, but for the server-issued session
+// ids, the diagnostic messages and cache reuse. The
 // recorded signer supports blobs: request 32 of finalize-boundaries, a blob
 // over the validated window, is UNIMPLEMENTED here where it was
 // FAILED_PRECONDITION there.
@@ -256,16 +256,35 @@ func TestConformance(t *testing.T) {
 	var tr transcripts
 	require.NoError(t, json.Unmarshal(data, &tr))
 	w := loadWindow(t, "captured-devnet-window-84")
-	// Subrange finalization is not supported.
-	unsupported := map[string]bool{"finalize-subrange": true, "finalize-last-block": true}
-	var replayed int
 	for _, c := range tr.Cases {
-		if unsupported[c.Name] {
-			continue
-		}
-		replayed++
 		t.Run(c.Name, func(t *testing.T) {
-			client := serve(t, w, DefaultLimits)
+			// The recorded proofs are conditional on their parent: the L1
+			// here settles it.
+			finalizes, parents, settled := map[uint64]*provepb.Finalize{}, map[uint64]common.Hash{}, map[common.Hash]bool{}
+			for _, s := range c.Steps {
+				raw, err := hex.DecodeString(s.Hex)
+				require.NoError(t, err)
+				if s.Action == "send" {
+					f := new(provepb.ClientFrame)
+					require.NoError(t, proto.Unmarshal(raw, f))
+					if b := f.GetBlock().GetData(); b != nil {
+						parents[b.GetNumber()] = common.BytesToHash(b.GetParentHash())
+					}
+					finalizes[f.RequestId] = f.GetFinalize()
+				} else if s.Action == "receive" {
+					r := new(provepb.ServerFrame)
+					require.NoError(t, proto.Unmarshal(raw, r))
+					if r.GetProof() != nil {
+						settled[parents[finalizes[r.RequestId].GetFromBlock()]] = true
+					}
+				}
+			}
+			require.LessOrEqual(t, len(settled), 1)
+			cfg := w.config(t)
+			for parent := range settled {
+				cfg.L1 = w.l1(t, parent, map[common.Address]l1.Key{cfg.ProofSystem: {VKey: cfg.VKey, Signer: cfg.Attester}})
+			}
+			client := dialProver(t, listenConfig(t, cfg))
 			streams := map[string]provepb.Prover_ProveStreamClient{}
 			ids := map[string][]byte{} // recorded session id → issued
 			sent := map[uint64]*provepb.ClientFrame{}
@@ -320,7 +339,6 @@ func TestConformance(t *testing.T) {
 			}
 		})
 	}
-	require.Equal(t, len(tr.Cases)-len(unsupported), replayed)
 }
 
 // TestUnreadRepliesEndTheStream: a client that keeps sending and reads no
@@ -566,8 +584,8 @@ func TestFinalizeRefusesAliasedCalldata(t *testing.T) {
 
 // TestShadow: without a key, a window every gate passes is answered
 // PERMISSION_DENIED whatever the manager registers, each block executed once
-// though the session was prevalidated, and the stream ends, as the next
-// window is a subrange of its session; one a gate refuses is refused as a
+// though the session was prevalidated, and the stream ends as after a
+// proof; one a gate refuses is refused as a
 // signing attester would.
 func TestShadow(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-mixed-774")

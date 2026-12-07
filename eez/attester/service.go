@@ -105,7 +105,7 @@ type Config struct {
 
 // Service runs the sessions an Endpoint admits, each bound to a stream at a
 // time, its blocks executed in order, and retained between streams for
-// Resume (control-RPC SPEC §1, §4). Subrange finalization is unsupported.
+// Resume (control-RPC SPEC §1, §4).
 type Service struct {
 	profile  profile
 	replayer replayer
@@ -559,22 +559,10 @@ func (a *attachment) finalize(ctx context.Context, f *provepb.ClientFrame, fin *
 	}
 	s, sess := a.svc, a.sess
 	s.mu.Lock()
-	tip, _, _ := sess.tip()
-	anchor, pre := sess.anchorNumber, sess.anchorHash
-	var window []*checked
-	if from == anchor+1 && to <= tip {
-		for n := from; n <= to; n++ {
-			window = append(window, sess.at(n).checked)
-		}
-	}
+	window, pre, err := sess.window(from, to, s.limits)
 	s.mu.Unlock()
-	switch {
-	case from <= anchor:
-		return a.reject(f, true, refuse(codes.OutOfRange, "range %d..%d starts at or below the anchor %d", from, to, anchor)), false
-	case to > tip:
-		return a.reject(f, true, refuse(codes.FailedPrecondition, "range %d..%d past the validated block %d", from, to, tip)), false
-	case from != anchor+1:
-		return a.reject(f, true, unsupported("subrange finalization is not supported")), false
+	if err != nil {
+		return a.reject(f, true, err), false
 	}
 	if h := window[len(window)-1].block.Hash(); h != common.BytesToHash(fin.GetTerminalHash()) {
 		return a.reject(f, true, refuse(codes.FailedPrecondition, "terminal %x, validated %x", fin.GetTerminalHash(), h)), false
