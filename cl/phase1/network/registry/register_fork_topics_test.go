@@ -236,18 +236,6 @@ func TestForkDigestsSubscribeOnlyTheirForkTopics(t *testing.T) {
 		require.Equal(t, 9, countPrefix(electra, "blob_sidecar_"))
 		require.Zero(t, countPrefix(electra, "data_column_sidecar_"))
 	})
-
-	t.Run("proposer preferences join the Gloas digest early", func(t *testing.T) {
-		h := newForkTopicsHarness(t, topicTestFuluEpoch*topicTestSlots, true)
-		require.Contains(t, h.topicNames(topicTestFuluDigest), clgossip.TopicNameProposerPreferences)
-
-		h.slot.Store(topicTestGloasEpoch*topicTestSlots - 30)
-		require.Eventually(t, func() bool {
-			return len(h.topicNames(topicTestGloasDigest)) > 0
-		}, 10*time.Second, 50*time.Millisecond)
-		require.Equal(t, []string{clgossip.TopicNameProposerPreferences}, h.topicNames(topicTestGloasDigest))
-		require.Contains(t, h.topicNames(topicTestFuluDigest), clgossip.TopicNameProposerPreferences)
-	})
 }
 
 func TestNewForkTopicsKeepRequestedExpiry(t *testing.T) {

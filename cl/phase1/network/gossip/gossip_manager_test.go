@@ -913,7 +913,6 @@ func TestSubscribeUpcomingTopicsKeepsExpiryRequestedWhileJoining(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			networkConfig, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 			oldDigest := common.Bytes4{0x11, 0x22, 0x33, 0x44}
 			newDigest := common.Bytes4{0xaa, 0xbb, 0xcc, 0xdd}
 			clock := eth_clock.NewMockEthereumClock(ctrl)
@@ -924,34 +923,7 @@ func TestSubscribeUpcomingTopicsKeepsExpiryRequestedWhileJoining(t *testing.T) {
 			clock.EXPECT().GetCurrentSlot().Return(uint64(320)).AnyTimes()
 			clock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(uint64(10)).AnyTimes()
 
-			h, err := libp2p.New(libp2p.NoListenAddrs)
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, h.Close()) })
-			ps, err := pubsub.NewGossipSub(t.Context(), h, pubsub.WithPeerScore(
-				&pubsub.PeerScoreParams{
-					Topics:            make(map[string]*pubsub.TopicScoreParams),
-					AppSpecificScore:  func(peer.ID) float64 { return 0 },
-					AppSpecificWeight: 1,
-					DecayInterval:     time.Second,
-					DecayToZero:       0.01,
-					RetainScore:       time.Minute,
-				},
-				&pubsub.PeerScoreThresholds{},
-			))
-			require.NoError(t, err)
-			// beforeJoin runs once, inside the next topic join, before the joined topic is visible.
-			var beforeJoin atomic.Pointer[func()]
-			p2pManager := mock_services.NewMockP2PManager(ctrl)
-			p2pManager.EXPECT().Pubsub().DoAndReturn(func() *pubsub.PubSub {
-				if hook := beforeJoin.Swap(nil); hook != nil {
-					(*hook)()
-				}
-				return ps
-			}).AnyTimes()
-			p2pManager.EXPECT().Host().Return(h).AnyTimes()
-			p2pManager.EXPECT().BandwidthCounter().Return(metrics.NewBandwidthCounter()).AnyTimes()
-			gm := NewGossipManager(t.Context(), p2pManager, beaconConfig, networkConfig, clock, false, 0, datasize.MB, datasize.MB, false)
-			t.Cleanup(func() { require.NoError(t, gm.Close()) })
+			gm, beforeJoin := newGossipManagerWithPubsubHook(t, ctrl, clock)
 
 			name := gossipnames.TopicNameBeaconAttestation(5)
 			_, expired := RegisterGossipService[any](gm, &mockService{namesFunc: func() []string { return []string{name} }}, tt.opts...)
@@ -969,6 +941,70 @@ func TestSubscribeUpcomingTopicsKeepsExpiryRequestedWhileJoining(t *testing.T) {
 			require.Equal(t, expiry, subscription.expiry)
 		})
 	}
+}
+
+// newGossipManagerWithPubsubHook returns a manager whose next Pubsub() call runs the stored hook once.
+func newGossipManagerWithPubsubHook(t *testing.T, ctrl *gomock.Controller, clock eth_clock.EthereumClock) (*GossipManager, *atomic.Pointer[func()]) {
+	t.Helper()
+	networkConfig, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	h, err := libp2p.New(libp2p.NoListenAddrs)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, h.Close()) })
+	ps, err := pubsub.NewGossipSub(t.Context(), h, pubsub.WithPeerScore(
+		&pubsub.PeerScoreParams{
+			Topics:            make(map[string]*pubsub.TopicScoreParams),
+			AppSpecificScore:  func(peer.ID) float64 { return 0 },
+			AppSpecificWeight: 1,
+			DecayInterval:     time.Second,
+			DecayToZero:       0.01,
+			RetainScore:       time.Minute,
+		},
+		&pubsub.PeerScoreThresholds{},
+	))
+	require.NoError(t, err)
+	hook := new(atomic.Pointer[func()])
+	p2pManager := mock_services.NewMockP2PManager(ctrl)
+	p2pManager.EXPECT().Pubsub().DoAndReturn(func() *pubsub.PubSub {
+		if f := hook.Swap(nil); f != nil {
+			(*f)()
+		}
+		return ps
+	}).AnyTimes()
+	p2pManager.EXPECT().Host().Return(h).AnyTimes()
+	p2pManager.EXPECT().BandwidthCounter().Return(metrics.NewBandwidthCounter()).AnyTimes()
+	gm := NewGossipManager(t.Context(), p2pManager, beaconConfig, networkConfig, clock, false, 0, datasize.MB, datasize.MB, false)
+	t.Cleanup(func() { require.NoError(t, gm.Close()) })
+	return gm, hook
+}
+
+func TestRegisterIsSerializedWithUpcomingTopicJoins(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	digest := common.Bytes4{0xaa, 0xbb, 0xcc, 0xdd}
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().CurrentForkDigest().Return(digest, nil).AnyTimes()
+	clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(digest, nil).AnyTimes()
+	clock.EXPECT().StateVersionByForkDigest(digest).Return(clparams.FuluVersion, nil).AnyTimes()
+	clock.EXPECT().GetCurrentSlot().Return(uint64(320)).AnyTimes()
+	clock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(uint64(10)).AnyTimes()
+	gm, beforeJoin := newGossipManagerWithPubsubHook(t, ctrl, clock)
+
+	// The fork worker joins the digest while register is about to join it.
+	workerDone := make(chan error, 1)
+	runWorker := func() {
+		go func() { workerDone <- gm.subscribeUpcomingTopics(digest) }()
+		select {
+		case err := <-workerDone:
+			workerDone <- err
+		case <-time.After(time.Second):
+		}
+	}
+	beforeJoin.Store(&runWorker)
+	name := gossipnames.TopicNameBeaconAttestation(5)
+	_, _, err := gm.register(GossipService{Service: &mockService{namesFunc: func() []string { return []string{name} }}})
+	require.NoError(t, err)
+	require.Nil(t, beforeJoin.Load())
+	require.NoError(t, <-workerDone)
+	require.NotNil(t, gm.subscriptions.Get(composeTopic(digest, name)))
 }
 
 func NewScoredGossipManagerForTest(
@@ -1017,6 +1053,43 @@ func (g *GossipManager) TopicReceiverForTest(t *testing.T, name string) func(pee
 		msg := createMockMessage(topic, utils.CompressSnappy(ssz))
 		msg.ReceivedFrom = from
 		return sub.validator(t.Context(), from, msg)
+	}
+}
+
+func TestVersionBoundsIgnoreMessagesOutsideTheServiceForks(t *testing.T) {
+	const fuluEpoch, gloasEpoch = 10, 20
+	tests := []struct {
+		name          string
+		bound         ServiceOption
+		digestVersion clparams.StateVersion
+		currentEpoch  uint64
+		want          pubsub.ValidationResult
+	}{
+		{"gloas topic before the fork", WithBeginVersion(clparams.GloasVersion), clparams.GloasVersion, gloasEpoch - 1, pubsub.ValidationIgnore},
+		{"gloas topic from the fork", WithBeginVersion(clparams.GloasVersion), clparams.GloasVersion, gloasEpoch, pubsub.ValidationAccept},
+		{"electra topic before fulu", WithEndVersion(clparams.FuluVersion), clparams.ElectraVersion, fuluEpoch - 1, pubsub.ValidationAccept},
+		{"electra topic from fulu", WithEndVersion(clparams.FuluVersion), clparams.ElectraVersion, fuluEpoch, pubsub.ValidationIgnore},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			cfg := clparams.MainnetBeaconConfig
+			cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch = 0, 0, 0, 0, 0
+			cfg.FuluForkEpoch, cfg.GloasForkEpoch = fuluEpoch, gloasEpoch
+			digest := common.Bytes4{0xaa, 0xbb, 0xcc, 0xdd}
+			clock := eth_clock.NewMockEthereumClock(ctrl)
+			clock.EXPECT().CurrentForkDigest().Return(digest, nil).AnyTimes()
+			clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(digest, nil).AnyTimes()
+			clock.EXPECT().StateVersionByForkDigest(digest).Return(tt.digestVersion, nil).AnyTimes()
+			clock.EXPECT().GetCurrentEpoch().Return(tt.currentEpoch).AnyTimes()
+			clock.EXPECT().GetCurrentSlot().Return(tt.currentEpoch * cfg.SlotsPerEpoch).AnyTimes()
+			clock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(tt.currentEpoch).AnyTimes()
+			clock.EXPECT().GetSlotTime(gomock.Any()).Return(time.Now().Add(time.Hour)).AnyTimes()
+			gm := NewScoredGossipManagerForTest(t, ctrl, clock, &cfg)
+
+			RegisterGossipService[any](gm, &mockService{}, tt.bound)
+			require.Equal(t, tt.want, gm.TopicReceiverForTest(t, "test_topic")(peer.ID("test-peer"), []byte("data")))
+		})
 	}
 }
 

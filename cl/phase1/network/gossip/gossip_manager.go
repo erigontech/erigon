@@ -143,7 +143,8 @@ type GossipManager struct {
 	networkConfig *clparams.NetworkConfig
 	ethClock      eth_clock.EthereumClock
 
-	servicesMu         sync.RWMutex
+	// servicesMu also serializes topic joins, so that a service's topics are not joined twice.
+	servicesMu         sync.Mutex
 	wantedExpiryMu     sync.Mutex
 	wantedExpiries     map[string]time.Time
 	registeredServices []GossipService
@@ -375,14 +376,24 @@ func (g *GossipManager) runPeerBan(ban peerBan) {
 
 func (g *GossipManager) register(gossipSrv GossipService) (subscribed, expired int, err error) {
 	gossipSrv.names = gossipSrv.Service.Names()
-	gossipSrv.validator = g.newPubsubValidator(gossipSrv.Service, gossipSrv.conditions...)
+	gossipSrv.validator = g.newPubsubValidator(gossipSrv.Service, append([]ConditionFunc{gossipSrv.inVersionRangeCondition}, gossipSrv.conditions...)...)
 	forkDigest, err := g.ethClock.CurrentForkDigest()
 	if err != nil {
 		return
 	}
 	g.servicesMu.Lock()
-	g.registeredServices = append(g.registeredServices, gossipSrv)
+	subscribed, expired, err = g.addService(gossipSrv, forkDigest)
 	g.servicesMu.Unlock()
+	if err != nil {
+		return
+	}
+	g.subscribeUpcomingProposerPreferences()
+	g.subscribePersistentAttestationSubnets()
+	return
+}
+
+func (g *GossipManager) addService(gossipSrv GossipService, forkDigest common.Bytes4) (subscribed, expired int, err error) {
+	g.registeredServices = append(g.registeredServices, gossipSrv)
 	inRange, err := g.serviceInRange(&gossipSrv, forkDigest)
 	if err != nil {
 		return
@@ -405,10 +416,7 @@ func (g *GossipManager) register(gossipSrv GossipService) (subscribed, expired i
 			log.Debug("[GossipManager] registered topic", "topic", topic)
 		}
 	}
-	g.subscribeUpcomingProposerPreferences()
-	g.subscribePersistentAttestationSubnets()
-	err = nil
-	return
+	return subscribed, expired, nil
 }
 
 func (g *GossipManager) serviceInRange(service *GossipService, digest common.Bytes4) (bool, error) {
@@ -669,9 +677,6 @@ func (g *GossipManager) goCheckForkAndResubscribe(ctx context.Context) {
 
 	slotLookahead := uint64(8)
 	for {
-		// Wait for the next slot tick before checking. This ensures that
-		// RegisterGossipServices has completed before we attempt to
-		// re-subscribe topics for an upcoming fork.
 		select {
 		case <-ctx.Done():
 			return
@@ -751,9 +756,9 @@ func (g *GossipManager) subscribeUpcomingProposerPreferences() {
 }
 
 func (g *GossipManager) subscribeUpcomingTopics(digest common.Bytes4, names ...string) error {
-	g.servicesMu.RLock()
-	services := slices.Clone(g.registeredServices)
-	g.servicesMu.RUnlock()
+	g.servicesMu.Lock()
+	defer g.servicesMu.Unlock()
+	services := g.registeredServices
 	inRange := make([]bool, len(services))
 	outOfRangeNames := make(map[string]struct{})
 	for i := range services {
