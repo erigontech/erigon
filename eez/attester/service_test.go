@@ -681,13 +681,18 @@ func TestFramesWithoutAnOperation(t *testing.T) {
 	require.False(t, done)
 	require.Equal(t, int32(codes.Unimplemented), r.GetRejected().GetCode())
 	require.Equal(t, ready.SessionId, r.SessionId)
-	r, _ = ss.handle(t.Context(), newer(&provepb.ClientFrame{SessionId: make([]byte, 32), Epoch: 1, RequestId: 3}))
-	require.Equal(t, int32(codes.Unimplemented), r.GetRejected().GetCode())
-	require.Empty(t, r.SessionId)
+	for _, f := range []*provepb.ClientFrame{
+		{SessionId: make([]byte, 32), Epoch: 1, RequestId: 3},
+		{SessionId: ready.SessionId, Epoch: 2, RequestId: 4},
+	} {
+		r, _ = ss.handle(t.Context(), newer(f))
+		require.Equal(t, int32(codes.Unimplemented), r.GetRejected().GetCode())
+		require.Empty(t, r.SessionId)
+	}
 	require.True(t, full(ss.client.client.malformed, now))
 	require.Equal(t, refused, rejections(codes.Unimplemented).GetValueUint64())
 
-	r, _ = ss.handle(t.Context(), &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 4})
+	r, _ = ss.handle(t.Context(), &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 5})
 	require.Equal(t, int32(codes.Unimplemented), r.GetRejected().GetCode())
 	require.Equal(t, ready.SessionId, r.SessionId)
 	require.False(t, full(ss.client.client.malformed, now))
