@@ -345,9 +345,8 @@ var errStateViewSuperseded = errors.New("announced state version has been supers
 
 // Incomplete notifications require their exact committed state: combining their
 // account changes with a newer snapshot can restore values from an orphaned block.
-// A cache that serves only the announced accounts needs exactly the announced block
-// committed: code and storage of a newer block would not match its account records.
-// Wait without holding the pool lock or a database snapshot.
+// A cache that serves only the announced accounts needs the block committed before
+// code and storage reads. Wait without holding the pool lock or a database snapshot.
 func beginBlockState(ctx context.Context, db kv.TemporalRoDB, changes *remoteproto.StateChangeBatch, needsCommit bool) (kv.TemporalTx, error) {
 	if !changes.StateChangesIncomplete && !needsCommit {
 		return db.BeginTemporalRo(ctx)
@@ -360,7 +359,7 @@ func beginBlockState(ctx context.Context, db kv.TemporalRoDB, changes *remotepro
 			return nil, err
 		}
 		version, err := rawdb.GetStateVersion(tx)
-		if err == nil && version == changes.StateVersionId {
+		if err == nil && (version == changes.StateVersionId || version > changes.StateVersionId && !changes.StateChangesIncomplete) {
 			return tx, nil
 		}
 		tx.Rollback()

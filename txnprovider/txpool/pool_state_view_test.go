@@ -236,20 +236,17 @@ func (db *commitOnSecondOpenDB) BeginTemporalRo(ctx context.Context) (kv.Tempora
 	return db.TemporalRoDB.BeginTemporalRo(ctx) //nolint:gocritic // the returned transaction is owned by the caller
 }
 
-// A cache that serves only the announced accounts reads code and storage from the
-// committed snapshot, so a newer commit would pair the announced account with newer code.
-func TestBatchOnlyBlockStateRejectsNewerCommit(t *testing.T) {
+// A standalone pool that falls behind reads the newer committed state; the next notification brings its accounts.
+func TestBlockStateAcceptsNewerCommitForCompleteBatch(t *testing.T) {
 	ctx, _, _, coreDB, _ := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 	require.NoError(t, coreDB.Update(ctx, func(tx kv.RwTx) error {
 		return tx.Put(kv.Sequence, kv.PlainStateVersion, binary.BigEndian.AppendUint64(nil, 2))
 	}))
-	for _, incomplete := range []bool{false, true} {
-		tx, err := beginBlockState(ctx, coreDB, &remoteproto.StateChangeBatch{StateVersionId: 1, StateChangesIncomplete: incomplete}, true)
-		if err == nil {
-			tx.Rollback()
-		}
-		require.ErrorIs(t, err, errStateViewSuperseded, "incomplete=%v", incomplete)
-	}
+	tx, err := beginBlockState(ctx, coreDB, &remoteproto.StateChangeBatch{StateVersionId: 1}, true)
+	require.NoError(t, err)
+	tx.Rollback()
+	_, err = beginBlockState(ctx, coreDB, &remoteproto.StateChangeBatch{StateVersionId: 1, StateChangesIncomplete: true}, true)
+	require.ErrorIs(t, err, errStateViewSuperseded)
 }
 
 // overlayCache serves the sender's account from a newer block than the database

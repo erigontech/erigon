@@ -746,24 +746,15 @@ func TestPoolBlockTimeIgnoresRecoveryRetries(t *testing.T) {
 		pool.lastBlockTimestampMs.Store(time.Now().Add(-12 * time.Second).UnixMilli())
 		pool.avgBlockTimeMs.Store(12_000)
 		readErr := errors.New("account read failed")
-		cache := pool._stateCache
-		pool._stateCache = failingViewCache{Cache: cache, err: readErr}
+		db := pool._chainDB
+		pool._chainDB = stateReadHookDB{db, func() error { return readErr }}
 		for range 3 {
 			require.ErrorIs(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}), readErr)
 			time.Sleep(time.Second)
 		}
 		require.Equal(t, int64(12_000), pool.avgBlockTimeMs.Load(), "failed attempts are not block arrivals")
-		pool._stateCache = cache
+		pool._chainDB = db
 	})
-}
-
-type failingViewCache struct {
-	kvcache.Cache
-	err error
-}
-
-func (c failingViewCache) View(context.Context, kv.TemporalTx) (kvcache.CacheView, error) {
-	return nil, c.err
 }
 
 func TestPoolBlockTimeIgnoresSubscriptionReset(t *testing.T) {
