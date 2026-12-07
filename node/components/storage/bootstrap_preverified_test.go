@@ -103,7 +103,7 @@ func TestEntryFromPreverifiedItem(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got := entryFromPreverifiedItem(c.item)
+			got := snapshot.EntryFromPreverified(c.item)
 			if c.wantNil {
 				require.Nil(t, got, "malformed hash must drop entry, not silently corrupt it")
 				return
@@ -298,7 +298,7 @@ func TestEntryFromPreverifiedItem_BlockFilesCarryStepRange(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got := entryFromPreverifiedItem(c.item)
+			got := snapshot.EntryFromPreverified(c.item)
 			require.NotNil(t, got)
 			require.Equal(t, snapshot.Domain(""), got.Domain,
 				"block files have empty Domain by design")

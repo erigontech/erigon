@@ -259,8 +259,9 @@ type Orchestrator struct {
 	// trust gates DownloadRequested publication. Nil means trust-
 	// everyone (default). Set via SetTrust before Start; mid-flight
 	// reconfiguration is not supported.
-	trust  TrustFilter
-	wanted func(*snapshot.FileEntry) bool
+	trust           TrustFilter
+	wanted          func(*snapshot.FileEntry) bool
+	canonicalSource func() []*snapshot.FileEntry
 
 	// proofVerifier re-checks a downloaded file's content against the
 	// manifest's claimed ProofRoot before the orchestrator promotes the
@@ -334,7 +335,7 @@ func (o *Orchestrator) recomputeOffered() {
 	prev := o.offered
 	added, removed := diffEntries(prev, next)
 	o.offered = next
-	cancels := collectSupersededPendingLocked(o.pending, next)
+	cancels := collectSupersededPendingLocked(o.pending, next, o.peerFiles)
 	for _, name := range cancels {
 		delete(o.pending, name)
 		if o.statePending > 0 {
@@ -393,6 +394,8 @@ func (o *Orchestrator) recomputeOffered() {
 			Range:    entry.Range(),
 		})
 	}
+	// Quorum promotes a file only on a peer's manifest, which is what scheduled this recompute.
+	o.requestCanonical()
 }
 
 // detectMergeTransitions finds cases where one or more removed files
@@ -436,12 +439,16 @@ func detectMergeTransitions(
 func collectSupersededPendingLocked(
 	pending map[string]*snapshot.FileEntry,
 	offered map[string]*snapshot.FileEntry,
+	claims map[string]*peerFileClaim,
 ) []string {
 	if len(pending) == 0 {
 		return nil
 	}
 	var cancels []string
 	for name := range pending {
+		if claim := claims[name]; claim != nil && claim.canonical {
+			continue
+		}
 		if _, ok := offered[name]; !ok {
 			cancels = append(cancels, name)
 		}
@@ -609,6 +616,8 @@ type peerFileClaim struct {
 	// coordinate must come from the same generation: an accessor built from a
 	// different primary indexes past the end of the one it is paired with.
 	generation string
+	// canonical claims come from the ledger, not a peer, and stay wanted when every peer goes.
+	canonical bool
 }
 
 // warnOnMixedGeneration reports a coordinate whose members are claimed from
@@ -742,7 +751,61 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 
 	// Publish without holding the lock — handlers may re-enter the orchestrator.
 	o.bus.Publish(InventoryLoaded{Inventory: o.storage.Inventory()})
+	o.requestCanonical()
 	return nil
+}
+
+func (o *Orchestrator) fireStateReadyIfIdle() {
+	o.peerMu.Lock()
+	shouldFire := !o.stateReadyFired && o.statePending == 0
+	o.peerMu.Unlock()
+	if shouldFire {
+		o.tryFireInitialStateReady(o.ctx)
+	}
+}
+
+// requestCanonical requests the canonical files wanted and not held. They carry no peer: the
+// downloader finds their seeders.
+func (o *Orchestrator) requestCanonical() {
+	if o.canonicalSource == nil {
+		return
+	}
+	entries := o.canonicalSource()
+	o.peerMu.Lock()
+	for _, e := range entries {
+		o.recordPeerClaimLocked(e, "", "")
+		o.peerFiles[e.Name].canonical = true
+	}
+	o.peerMu.Unlock()
+	m := manifestOf(entries)
+	for domain, entries := range m.Domains {
+		o.requestGapsFor(domain, entries, "", "")
+	}
+	o.requestGapsFor("", m.Blocks, "", "")
+	o.requestSimpleGaps(m.Meta, "", "", true)
+	o.requestSimpleGaps(m.Salt, "", "", true)
+	o.requestSimpleGaps(m.Caplin, "", "", false)
+
+	o.fireStateReadyIfIdle()
+}
+
+func manifestOf(entries []*snapshot.FileEntry) PeerManifestReceived {
+	m := PeerManifestReceived{Domains: make(map[snapshot.Domain][]*snapshot.FileEntry)}
+	for _, e := range entries {
+		switch {
+		case e.Kind == snapshot.KindMeta:
+			m.Meta = append(m.Meta, e)
+		case e.Kind == snapshot.KindSalt:
+			m.Salt = append(m.Salt, e)
+		case e.Kind == snapshot.KindCaplin:
+			m.Caplin = append(m.Caplin, e)
+		case e.Domain != "":
+			m.Domains[e.Domain] = append(m.Domains[e.Domain], e)
+		default:
+			m.Blocks = append(m.Blocks, e)
+		}
+	}
+	return m
 }
 
 // watchInventoryForPostIndexed re-evaluates the post-Indexed gate on
@@ -912,12 +975,7 @@ func (o *Orchestrator) onPeerManifestReceived(e PeerManifestReceived) {
 
 	// If the state phase has nothing pending and hasn't fired yet, open
 	// phase 2 now. Handles the all-local and blocks-only cases.
-	o.peerMu.Lock()
-	shouldFire := !o.stateReadyFired && o.statePending == 0
-	o.peerMu.Unlock()
-	if shouldFire {
-		o.tryFireInitialStateReady(o.ctx)
-	}
+	o.fireStateReadyIfIdle()
 }
 
 // MarkAwaitingBootstrap tells the orchestrator that a synthetic
@@ -962,7 +1020,7 @@ func (o *Orchestrator) requestSimpleGaps(peerEntries []*snapshot.FileEntry, peer
 	}
 	o.peerMu.Unlock()
 
-	if o.trust != nil && !o.trust.Trusted(peerID) {
+	if peerID != "" && o.trust != nil && !o.trust.Trusted(peerID) {
 		return
 	}
 
@@ -1030,7 +1088,7 @@ func (o *Orchestrator) requestGapsFor(domain snapshot.Domain, peerEntries []*sna
 	}
 	o.peerMu.Unlock()
 
-	if o.trust != nil && !o.trust.Trusted(peerID) {
+	if peerID != "" && o.trust != nil && !o.trust.Trusted(peerID) {
 		return
 	}
 
@@ -1605,13 +1663,7 @@ func (o *Orchestrator) dropStaleClaimsLocked(peerID string, current map[string]*
 			continue
 		}
 		delete(claim.peers, peerID)
-		if len(claim.peers) > 0 {
-			continue
-		}
-		if _, inflight := o.pending[name]; inflight {
-			continue
-		}
-		delete(o.peerFiles, name)
+		o.evictUnclaimedLocked(name, claim)
 	}
 }
 
@@ -1635,14 +1687,20 @@ func (o *Orchestrator) onPeerDeparted(e PeerDeparted) {
 			continue
 		}
 		delete(claim.peers, e.PeerID)
-		if len(claim.peers) > 0 {
-			continue
-		}
-		if _, inflight := o.pending[name]; inflight {
-			continue
-		}
-		delete(o.peerFiles, name)
+		o.evictUnclaimedLocked(name, claim)
 	}
+}
+
+// evictUnclaimedLocked forgets a file nobody claims any more. A file in flight keeps its claim so
+// onDownloadComplete can still resolve its shape.
+func (o *Orchestrator) evictUnclaimedLocked(name string, claim *peerFileClaim) {
+	if len(claim.peers) > 0 || claim.canonical {
+		return
+	}
+	if _, inflight := o.pending[name]; inflight {
+		return
+	}
+	delete(o.peerFiles, name)
 }
 
 // PeersOffering returns the set of peer IDs currently advertising the
@@ -1971,6 +2029,19 @@ func (o *Orchestrator) SetWanted(wanted func(*snapshot.FileEntry) bool) error {
 		return fmt.Errorf("flow.SetWanted: orchestrator already started")
 	}
 	o.wanted = wanted
+	return nil
+}
+
+// SetCanonicalSource makes the ledger's canonical set a source of requests of its own: every
+// canonical file wanted and not held is requested whether or not a peer offers it. Must be called
+// before Start.
+func (o *Orchestrator) SetCanonicalSource(canonical func() []*snapshot.FileEntry) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.started {
+		return fmt.Errorf("flow.SetCanonicalSource: orchestrator already started")
+	}
+	o.canonicalSource = canonical
 	return nil
 }
 

@@ -131,7 +131,7 @@ func TestBuildOnIndexing_HandlesNoDependencies(t *testing.T) {
 
 // Without a snapshot dir the handler cannot ask the disk, so it falls back to
 // Dependencies — which block .seg files never carry: preverified.toml lists
-// primaries only, and entryFromPreverifiedItem populates nothing. Production
+// primaries only, and snapshot.EntryFromPreverified populates nothing. Production
 // passes a snapshot dir and takes the disk path instead; see
 // TestBuildOnIndexing_AccessorMissingDoesNotAdvance for what it decides there.
 func TestBuildOnIndexing_HandlesNoDependencies_BlockFile(t *testing.T) {
