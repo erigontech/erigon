@@ -131,3 +131,31 @@ deleted. The rules below are the reconciliation that makes it correct; each is p
 | **Own-write base (cbOverride generalized)** | When the tx also wrote the target's balance absolutely (sender==coinbase, or a read-coupled transfer), that write already folds the floor + the tx's own credits; the relative delta resolves onto it, not the floor. | `resolveRelativeCredit` `ownBase` (exec3_parallel.go). |
 | **Target-specific ValuesPath record emission** | The burnt recipient always authors its account record; the coinbase authors one only when the commitment cannot otherwise compose it — no BAL seed AND not a stable committed identity the tx left un-rekeyed (no own nonce/code-hash/balance write) — and it is live; any other relative-credit target is a live contract that already has a record. | `resolveRelativeCredit` `recordPolicy`; `TestCalcFees_StableCoinbaseRecord`, `TestCalcFees_BALCoinbaseAddressPath`. |
 | **Absent target re-executes (revival via the worker)** | A fee onto a target absent from the settled floor (destroyed in an earlier tx) resolves to nil → the tx re-executes; the worker completes the revival (balance, nonce shadow, storage) on re-exec. | `resolveRelativeBalances` nil result; `TestCoinbaseRecreatedWithCodeAfterFeeRevival`, `TestCreate2AfterCoinbaseDestructAndFeeRevival`, `TestCalcFees_Revived*`. |
+
+## The consistent abs/rel model — classification is the spec (2026-12-07)
+
+The rule (the single authority the code must follow): **a balance write is RELATIVE iff it does not
+read the balance (origin or current).** A blind delta (add/sub without reading) commutes, so it never
+serialises and never false-conflicts; it resolves `base + Σδ` at the settled floor. A write that
+READS the balance is ABSOLUTE — the read defines a dependency that can only be satisfied by a concrete
+value (`GetBalance` is the flip; the read latches the account absolute for the rest of the tx).
+
+Every balance operation, classified. "Should" = operate in the model; exceptions carry the read that
+forces absolute.
+
+| Operation | Class | Reason |
+|---|---|---|
+| Coinbase tip (`payCoinbase`) | **relative** | blind credit; no read |
+| Burnt base fee (`burnFees`) | **relative** | blind credit; no read |
+| Value-transfer recipient credit (`misc.Transfer` AddBalance) | **relative** | blind credit; emptiness handled by `hasRelativeCredit` (Empty + EIP-161 see a pending credit), so it holds for EOA recipients too — no contract-or-coinbase restriction |
+| SELFDESTRUCT beneficiary credit (`instructions` AddBalance) | **relative** | blind credit to the beneficiary; the amount is read from the *self*, not the beneficiary |
+| **Sender charge** — gas buy, gas return (refund), transfer sender debit | **absolute (exception)** | reads the sender's nonce (== tx.nonce) and balance (≥ gas·price + value); the CanTransfer/sufficiency barrier. Deferred to in-order validation (`chargeSenderAtValidation`) and applied as one absolute write. The sole genuinely-coupled account per tx. |
+| SELFDESTRUCT self debit (`instructions` SubBalance) | **absolute (exception)** | reads the account's full balance to move it out |
+| `GetBalance` / `SELFBALANCE` / `BALANCE` | **absolute (the flip)** | reads → latches the account absolute for the tx |
+| Block/uncle/miner rewards, withdrawals, DAO refund, genesis | **absolute (no benefit)** | block-end / one-time serial phase; no parallel concurrency to conflict with, so relative buys nothing — plain `AddBalance` is correct |
+
+**Removed caveats (holdovers from before the model, not intrinsic):** `RecipientCreditedAtValidation`
+(the worker skipping an EOA recipient's transfer frame and re-crediting it at validation) and the
+validation-time recipient-credit fold. In the consistent model the recipient credit is simply a
+relative write the worker applies inline — it combines with the fee automatically; only the sender
+charge stays deferred, because only the sender is read.
