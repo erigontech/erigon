@@ -17,6 +17,7 @@
 package engine_block_downloader
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -136,12 +137,8 @@ func (e *EngineBlockDownloader) ReportBadHeaderWithParent(badHeader, parent comm
 	defer e.lock.Unlock()
 	entry, _ := e.badHeaders.Peek(badHeader)
 	entry.ValidationErr = validationErr
-	if parent != (common.Hash{}) {
-		entry.parentHash = parent
-	}
-	if ancestor.BadAncestorHash != (common.Hash{}) {
-		entry.ancestor.BadAncestorHash = ancestor.BadAncestorHash
-	}
+	entry.parentHash = cmp.Or(parent, entry.parentHash)
+	entry.ancestor.BadAncestorHash = cmp.Or(ancestor.BadAncestorHash, entry.ancestor.BadAncestorHash)
 	if ancestor.encoded || (!entry.ancestor.encoded && ancestor.hash != (common.Hash{})) {
 		entry.ancestor.hash = ancestor.hash
 		entry.ancestor.encoded = ancestor.encoded
@@ -162,9 +159,7 @@ func (e *EngineBlockDownloader) BadHeader(hash common.Hash) (BadHeaderEntry, boo
 // ValidAncestorForBadPayload looks for an encoded hash in the bad-block cache
 // before asking execution to encode a confirmed hash or check a parent.
 func (e *EngineBlockDownloader) ValidAncestorForBadPayload(ctx context.Context, entry BadHeaderEntry, parent common.Hash) (ValidAncestor, error) {
-	if entry.parentHash == (common.Hash{}) {
-		entry.parentHash = parent
-	}
+	entry.parentHash = cmp.Or(entry.parentHash, parent)
 	pending := []BadHeaderEntry{entry}
 	seen := make(map[common.Hash]bool)
 	var confirmed common.Hash

@@ -1600,7 +1600,8 @@ func TestQuickStatusCanonicalLookup(t *testing.T) {
 
 func TestValidatedPayloadStatusAnswersSyncingWhenTooFarAway(t *testing.T) {
 	var e EngineServer
-	resp, err := e.validatedPayloadStatus(t.Context(), types.NewBlockWithHeader(&types.Header{}, nil), execmodule.ExecutionStatusTooFarAway, nil, common.Hash{})
+	result := execmodule.ValidationResult{ValidationStatus: execmodule.ExecutionStatusTooFarAway}
+	resp, err := e.validatedPayloadStatus(t.Context(), types.NewBlockWithHeader(&types.Header{}, nil), result)
 	require.NoError(t, err)
 	require.Equal(t, engine_types.SyncingStatus, resp.Status)
 	require.Nil(t, resp.LatestValidHash)
