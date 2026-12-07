@@ -77,3 +77,30 @@ func TestParseTrustPosture(t *testing.T) {
 	_, err := ParseTrustPosture("loose")
 	require.Error(t, err)
 }
+
+func TestPublicTrackersFollowTheTrustPosture(t *testing.T) {
+	const fork = "unit-test-fork"
+	for _, c := range []struct {
+		mode, chain string
+		posture     TrustPosture
+		swarmAuth   bool
+		withhold    bool
+	}{
+		{"auto", networkname.Mainnet, TrustPostureAuto, false, false},
+		{"", networkname.Mainnet, TrustPostureAuto, false, false},
+		{"auto", networkname.Mainnet, TrustPostureStrict, false, true},
+		{"auto", fork, TrustPostureAuto, false, true},
+		{"auto", networkname.Mainnet, TrustPostureStrict, true, true},
+		{"trust", fork, TrustPostureAuto, false, false},
+		{"off", networkname.Mainnet, TrustPostureAuto, false, true},
+	} {
+		withhold, err := WithholdPublicTrackers(c.mode, c.chain, c.posture, c.swarmAuth)
+		require.NoError(t, err, "%+v", c)
+		require.Equal(t, c.withhold, withhold, "%+v", c)
+	}
+
+	_, err := WithholdPublicTrackers("trust", networkname.Mainnet, TrustPostureStrict, true)
+	require.Error(t, err, "trusting public trackers contradicts a closed swarm")
+	_, err = WithholdPublicTrackers("maybe", networkname.Mainnet, TrustPostureAuto, false)
+	require.Error(t, err)
+}

@@ -1015,6 +1015,25 @@ func InTransition(chain string, posture TrustPosture) bool {
 	return posture == TrustPostureAuto && shipped && strings.TrimSpace(root) == ""
 }
 
+// WithholdPublicTrackers reads --torrent.trackers.public. A public tracker
+// holds no grant and learns every info-hash we hold, so auto trusts one only
+// in transition, where the swarm is the public one.
+func WithholdPublicTrackers(mode, chain string, posture TrustPosture, swarmAuth bool) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "auto":
+		return swarmAuth || !InTransition(chain, posture), nil
+	case "trust":
+		if swarmAuth {
+			return true, fmt.Errorf("--torrent.trackers.public=trust contradicts --snapshot.swarm-auth: a closed swarm tells no outside tracker what it holds")
+		}
+		return false, nil
+	case "off":
+		return true, nil
+	default:
+		return true, fmt.Errorf("unknown --torrent.trackers.public %q: want auto, trust or off", mode)
+	}
+}
+
 // PinnedGenesisFor is EnsurePinnedGenesis, except that in transition the pin
 // follows the preverified set the running release ships: that set is the root
 // the chain does not have yet.
