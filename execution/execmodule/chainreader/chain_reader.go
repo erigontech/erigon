@@ -234,14 +234,6 @@ func (c ChainReaderWriterEth1) IsKnownValid(ctx context.Context, hash common.Has
 	return canonical || c.IsValidated(hash), nil
 }
 
-func (c ChainReaderWriterEth1) KnownValidHash(ctx context.Context, hash common.Hash) (*common.Hash, error) {
-	valid, err := c.IsKnownValid(ctx, hash)
-	if err != nil || !valid {
-		return nil, err
-	}
-	return c.LatestValidHash(ctx, hash)
-}
-
 // ForkChoiceValidAncestor uses the executor's recovery checkpoint only when it matches
 // the rejected block's parent. An older checkpoint may still have valid descendants.
 func ForkChoiceValidAncestor(parentHash, checkpoint common.Hash) common.Hash {

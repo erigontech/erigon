@@ -436,7 +436,7 @@ func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *
 			lastValidHash,
 		)
 	}
-	fcuStatus, validationErr, executorHead, err := e.chainRW.UpdateForkChoice(ctx, block.Hash(), common.Hash{}, common.Hash{}, 0)
+	fcuStatus, validationErr, lastValidHash, err := e.chainRW.UpdateForkChoice(ctx, block.Hash(), common.Hash{}, common.Hash{}, 0)
 	if err != nil {
 		return err
 	}
@@ -444,14 +444,14 @@ func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *
 		e.logger.Debug(
 			"[EngineBlockDownloader] continuing block batch download after fork choice answered too far away",
 			"tip", block.Hash(),
-			"executorHead", executorHead,
+			"latestValidHash", lastValidHash,
 			"err", common.Deref(validationErr),
 		)
 		return nil
 	}
 	if fcuStatus == execmodule.ExecutionStatusBadBlock {
 		ve := common.Deref(validationErr)
-		ancestor := chainreader.ForkChoiceValidAncestor(block.ParentHash(), executorHead)
+		ancestor := chainreader.ForkChoiceValidAncestor(block.ParentHash(), lastValidHash)
 		if err := e.reportRejectedDownload(ctx, ancestor, ve, block.Hash(), requested); err != nil {
 			return err
 		}
@@ -459,10 +459,10 @@ func (e *EngineBlockDownloader) execDownloadedBatch(ctx context.Context, block *
 	}
 	if fcuStatus != execmodule.ExecutionStatusSuccess {
 		return fmt.Errorf(
-			"unsuccessful status when updating fork choice for batch download: status=%s, tip=%s, executorHead=%s",
+			"unsuccessful status when updating fork choice for batch download: status=%s, tip=%s, latestValidHash=%s",
 			fcuStatus,
 			block.Hash(),
-			executorHead,
+			lastValidHash,
 		)
 	}
 	return nil
