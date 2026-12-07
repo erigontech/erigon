@@ -968,7 +968,8 @@ func TestGetBlobsV4WithTxPool(t *testing.T) {
 	}
 }
 
-func TestGetBlobsV2AndV3ReturnNullWhileSyncing(t *testing.T) {
+// engine_getBlobsV2, V3 and V4 return null while syncing or when the blob pool is disabled.
+func TestGetBlobsReturnNullWhileSyncing(t *testing.T) {
 	hash, bundle, _ := getBlobsV4Fixture(t, 1)
 	// The download waits in the current header lookup until cleanup, so the
 	// downloader stays in the Syncing state during the test.
@@ -978,11 +979,23 @@ func TestGetBlobsV2AndV3ReturnNullWhileSyncing(t *testing.T) {
 		return &types.Header{}, nil
 	}}
 	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, allForksChainConfig(), ethconfig.Sync{}, nil)
-	srv := &EngineServer{logger: log.New(), blobGetter: blobGetterMap{hash: bundle}, blockDownloader: downloader}
+	srv := &EngineServer{logger: log.New(), blockDownloader: downloader}
 
-	resp, err := srv.GetBlobsV2(t.Context(), []common.Hash{hash})
-	require.NoError(t, err)
-	require.Len(t, resp, 1)
+	requireNull := func(t *testing.T, hashes []common.Hash) {
+		t.Helper()
+		v2, err := srv.GetBlobsV2(t.Context(), hashes)
+		require.NoError(t, err)
+		require.Nil(t, v2)
+		v3, err := srv.GetBlobsV3(t.Context(), hashes)
+		require.NoError(t, err)
+		require.Nil(t, v3)
+		v4, err := srv.GetBlobsV4(t.Context(), hashes, make(hexutil.Bytes, 16))
+		require.NoError(t, err)
+		require.Nil(t, v4)
+	}
+
+	// Not syncing, with the blob pool disabled.
+	requireNull(t, []common.Hash{hash})
 
 	// The chain tip is far from the current head, so after the release the
 	// gap check ends the download and the downloader returns to Idle.
@@ -996,14 +1009,44 @@ func TestGetBlobsV2AndV3ReturnNullWhileSyncing(t *testing.T) {
 	for _, blobGetter := range []txpool.BlobGetter{blobGetterMap{hash: bundle}, nil} {
 		srv.blobGetter = blobGetter
 		for _, hashes := range [][]common.Hash{{hash}, {}} {
-			resp, err = srv.GetBlobsV2(t.Context(), hashes)
-			require.NoError(t, err)
-			require.Nil(t, resp)
-			resp, err = srv.GetBlobsV3(t.Context(), hashes)
-			require.NoError(t, err)
-			require.Nil(t, resp)
+			requireNull(t, hashes)
 		}
 	}
+}
+
+// A forkchoice update answered SYNCING by the execution module, while the block downloader is idle,
+// makes engine_getBlobsV2 return null until an update is answered VALID.
+func TestGetBlobsV2NullAfterForkchoiceSyncing(t *testing.T) {
+	hash, bundle, _ := getBlobsV4Fixture(t, 1)
+	head := makeParentHeader(1000)
+	headHash := head.Hash()
+	fcuStatus := execmodule.ExecutionStatusTooFarAway
+	module := &stubExecutionModule{
+		getHeaderFunc:    getHeaderReturning(headHash, head),
+		headerNumberFunc: func(context.Context, common.Hash) (*uint64, error) { return common.NewUint64(1), nil },
+		updateForkChoiceFunc: func(context.Context, common.Hash, common.Hash, common.Hash) (execmodule.ForkChoiceResult, error) {
+			return execmodule.ForkChoiceResult{Status: fcuStatus, LatestValidHash: headHash}, nil
+		},
+	}
+	cfg := allForksChainConfig()
+	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), module, nil, nil, cfg, ethconfig.Sync{}, nil)
+	srv := NewEngineServer(log.New(), cfg, module, downloader, false, false, false, true, nil, blobGetterMap{hash: bundle}, 0, 0)
+
+	status, err := srv.HandleForkChoice(t.Context(), "test", &engine_types.ForkChoiceState{HeadHash: headHash})
+	require.NoError(t, err)
+	require.Equal(t, engine_types.SyncingStatus, status.Status)
+	require.NotEqual(t, engine_block_downloader.Syncing, downloader.Status())
+	resp, err := srv.GetBlobsV2(t.Context(), []common.Hash{hash})
+	require.NoError(t, err)
+	require.Nil(t, resp)
+
+	fcuStatus = execmodule.ExecutionStatusSuccess
+	status, err = srv.HandleForkChoice(t.Context(), "test", &engine_types.ForkChoiceState{HeadHash: headHash})
+	require.NoError(t, err)
+	require.Equal(t, engine_types.ValidStatus, status.Status)
+	resp, err = srv.GetBlobsV2(t.Context(), []common.Hash{hash})
+	require.NoError(t, err)
+	require.Len(t, resp, 1)
 }
 
 type blobGetterFunc func([]common.Hash) []txpool.PoolBlobBundle
@@ -1186,8 +1229,8 @@ func TestGetBlobsV4RequestLimit(t *testing.T) {
 func TestGetBlobsV4PoolDisabled(t *testing.T) {
 	client := newGetBlobsV4Client(t, nil)
 	var result json.RawMessage
-	err := client.CallContext(t.Context(), &result, "engine_getBlobsV4", []common.Hash{{1}}, make(hexutil.Bytes, 16))
-	require.EqualError(t, err, txpool.ErrPoolDisabled.Error())
+	require.NoError(t, client.CallContext(t.Context(), &result, "engine_getBlobsV4", []common.Hash{{1}}, make(hexutil.Bytes, 16)))
+	require.JSONEq(t, "null", string(result))
 }
 
 func TestGetBlobsV4Unavailable(t *testing.T) {
