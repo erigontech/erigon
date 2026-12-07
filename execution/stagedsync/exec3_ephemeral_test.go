@@ -165,7 +165,7 @@ func (r *ephemeralReplay) execSeeded(tx kv.TemporalRwTx, doms *execctx.SharedDom
 	src := &singleBlockSource{block: r.block, num: r.num, parent: r.parent, bal: seedBAL}
 	out, err := ExecV3(r.ctx, r.cfg, doms, tx, stages.ModeApplyingBlocks, false, "replay", r.rng, src, r.logger)
 	if err == nil && out.verdict != nil {
-		err = out.verdict.err
+		err = out.verdict.Err
 	}
 	return err
 }
@@ -291,14 +291,15 @@ func TestSelfLoopEvaluateBlockerTaskSpaceOnPartialBlock(t *testing.T) {
 	})
 
 	be := &blockExecutor{
-		versionMap: vm,
-		tasks:      []*execTask{{Task: &exec.TxTask{TxIndex: startTxIndex}, index: 0}},
+		blockState: &state.BlockState{VersionMap: vm},
+		tasks:      []*exec.TxTask{{BlockContext: &exec.BlockContext{}, TxIndex: startTxIndex, Index: 0}},
 	}
 	// The reader is task (readerTxIndex - startTxIndex) in dense task-list space;
-	// selfLoopEvaluate reads tv.index (the embedded execTask) for the forward-dep guard.
-	tv := &taskVersion{
-		execTask: &execTask{index: readerTxIndex - startTxIndex},
-		version:  state.Version{TxIndex: readerTxIndex},
+	// selfLoopEvaluate reads tv.Index for the forward-dep guard.
+	tv := &exec.TxTask{
+		BlockContext: &exec.BlockContext{},
+		Index:        readerTxIndex - startTxIndex,
+		TxIndex:      readerTxIndex,
 	}
 
 	valid, _, blocker, _ := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: rs})
@@ -325,10 +326,10 @@ func TestSelfLoopEvaluateBlockerOnSelfDestructEstimate(t *testing.T) {
 		Val:        state.NewAccountView(&accounts.Account{}),
 	})
 	be := &blockExecutor{
-		versionMap: vm,
-		tasks:      []*execTask{{Task: &exec.TxTask{TxIndex: -1}, index: 0}},
+		blockState: &state.BlockState{VersionMap: vm},
+		tasks:      []*exec.TxTask{{BlockContext: &exec.BlockContext{}, TxIndex: -1, Index: 0}},
 	}
-	tv := &taskVersion{execTask: &execTask{index: 2}, version: state.Version{TxIndex: 1}}
+	tv := &exec.TxTask{BlockContext: &exec.BlockContext{}, Index: 2, TxIndex: 1}
 
 	valid, _, blocker, _ := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: rs})
 	require.False(t, valid)

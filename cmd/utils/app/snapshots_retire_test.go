@@ -64,7 +64,7 @@ func legacyChaindataUnderV3(t *testing.T, withV3 bool) datadir.Dirs {
 			}
 		}
 		if withV3 {
-			if err := tx.Put(kv.TblCommitmentVals, commitment.KeyCommitmentV3State, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfb, 1}); err != nil {
+			if err := tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfb}, commitment.KeyCommitmentV3State...), []byte{1}); err != nil {
 				return err
 			}
 		}
@@ -92,7 +92,7 @@ func TestRetireRefusesLegacyChaindataCommitmentUnderV3(t *testing.T) {
 			commitmentFiles, err := filepath.Glob(filepath.Join(dirs.SnapDomain, "*-commitment.*"))
 			require.NoError(t, err)
 			require.Empty(t, commitmentFiles, "retire err: %v", retireErr)
-			require.ErrorContains(t, retireErr, "chaindata "+dirs.Chaindata+" holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf "+dirs.Chaindata+"`)")
+			require.ErrorContains(t, retireErr, "chaindata "+dirs.Chaindata+" holds legacy commitment state, but the commitment v3 trie is selected: to run with the commitment v3 trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '"+dirs.Chaindata+"'`)")
 		})
 	}
 }

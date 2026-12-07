@@ -206,20 +206,35 @@ func TestGetStateRootAtSlotReturnsZeroHashOnNotFound(t *testing.T) {
 	require.True(t, closed)
 }
 
-// A malformed redirect is quoted by net/http, and a server can repeat the request's path and query in it.
-func TestBeaconAPIRequestsKeepTheEndpointSecretOutOfMalformedRedirects(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Location", r.URL.Path+"/%zz?"+r.URL.RawQuery)
-		w.WriteHeader(http.StatusFound)
-	}))
-	t.Cleanup(srv.Close)
-
-	for name, request := range beaconAPIRequests(t) {
-		t.Run(name, func(t *testing.T) {
-			err := request(srv.URL + "/path-secret?apikey=query-secret")
-			require.Error(t, err)
-			require.NotContains(t, err.Error(), "path-secret")
-			require.NotContains(t, err.Error(), "query-secret")
+func TestBeaconAPIRequestsKeepTheEndpointSecretOutOfServerEchoes(t *testing.T) {
+	handlers := map[string]http.HandlerFunc{
+		// A malformed redirect is quoted by net/http, and a server can repeat the request's path and query in it.
+		"malformed redirect": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", r.URL.Path+"/%zz?"+r.URL.RawQuery)
+			w.WriteHeader(http.StatusFound)
+		},
+		"echoed trailer": func(w http.ResponseWriter, r *http.Request) {
+			conn, buf, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + r.RequestURI + "\r\n\r\n")
+			_ = buf.Flush()
+		},
+	}
+	for server, handler := range handlers {
+		srv := httptest.NewServer(handler)
+		t.Cleanup(srv.Close)
+		t.Run(server, func(t *testing.T) {
+			for name, request := range beaconAPIRequests(t) {
+				t.Run(name, func(t *testing.T) {
+					err := request(srv.URL + "/path-secret?apikey=query-secret")
+					require.Error(t, err)
+					require.NotContains(t, err.Error(), "path-secret")
+					require.NotContains(t, err.Error(), "query-secret")
+				})
+			}
 		})
 	}
 }
@@ -825,7 +840,7 @@ func TestBeaconAPITransportErrorOmitsBaseURL(t *testing.T) {
 	t.Cleanup(func() { http.DefaultClient = original })
 	_, err := getHead(t.Context(), "https://beacon.example?apikey=query-secret")
 	require.ErrorContains(t, err, "beacon eth/v2/debug/beacon/heads: ")
-	require.ErrorContains(t, err, "connection failed")
+	require.ErrorContains(t, err, "HTTP request failed")
 	require.NotContains(t, err.Error(), "https://beacon.example")
 	require.NotContains(t, err.Error(), "query-secret")
 }
@@ -904,7 +919,7 @@ func TestRetrieveHistoricalStateRefusesChaindataOfTheOtherTrie(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	chainDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
 	require.NoError(t, chainDB.Update(t.Context(), func(tx kv.RwTx) error {
-		return tx.Put(kv.TblCommitmentVals, commitment.KeyCommitmentState, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 1})
+		return tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, commitment.KeyCommitmentState...), []byte{1})
 	}))
 	chainDB.Close()
 	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {

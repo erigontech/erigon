@@ -220,6 +220,30 @@ func TestSimulateSanitizeBlockOrder(t *testing.T) {
 			blocks:        []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Number: newBig(11), Time: newUint64(60)}}, {BlockOverrides: &ethapi.BlockOverrides{Number: newBig(13), Time: newUint64(72)}}},
 			err:           "block timestamps must be in order: 72 <= 72",
 		},
+		{
+			baseNumber:    10,
+			baseTimestamp: 50,
+			blocks:        []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(math.MaxUint64)}}, {}},
+			err:           "block timestamp overflows after 18446744073709551615",
+		},
+		{
+			baseNumber:    10,
+			baseTimestamp: 50,
+			blocks:        []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(math.MaxUint64)}}, {BlockOverrides: &ethapi.BlockOverrides{Number: newBig(13), Time: newUint64(270)}}},
+			err:           "block timestamp overflows after 18446744073709551615",
+		},
+		{
+			baseNumber:    10,
+			baseTimestamp: 50,
+			blocks:        []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(math.MaxUint64 - 12)}}, {}},
+			expected:      []result{{number: 11, timestamp: math.MaxUint64 - 12}, {number: 12, timestamp: math.MaxUint64}},
+		},
+		{
+			baseNumber:    10,
+			baseTimestamp: 50,
+			blocks:        []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(math.MaxUint64 - 11)}}, {}},
+			err:           "block timestamp overflows after 18446744073709551604",
+		},
 	} {
 		sim := &simulator{base: &types.Header{Number: *uint256.NewInt(tc.baseNumber), Time: tc.baseTimestamp}}
 		res, err := sim.sanitizeSimulatedBlocks(tc.blocks)
@@ -254,6 +278,16 @@ func TestSimulateSanitizeBlockOrder(t *testing.T) {
 				t.Errorf("testcase %d: block number mismatch. Want %d, have %d", i, tc.expected[bi].number, have)
 			}
 		}
+	}
+}
+
+func TestSimulateSanitizeBlockNumberAbove64Bits(t *testing.T) {
+	n := new(uint256.Int).Lsh(uint256.NewInt(1), 64)
+	n.AddUint64(n, 11)
+	sim := &simulator{base: &types.Header{Number: *uint256.NewInt(10), Time: 50}}
+	_, err := sim.sanitizeSimulatedBlocks([]SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Number: (*hexutil.U256)(n)}}})
+	if err == nil {
+		t.Fatal("block number 2^64+11 accepted")
 	}
 }
 
@@ -390,7 +424,7 @@ func newTestSimulator(chainID *uint256.Int) *simulator {
 	}
 }
 
-// callArgs creates a CallArgs with a nonce pre-set (to avoid needing IntraBlockState).
+// callArgs creates a CallArgs with a nonce pre-set (to avoid needing TransactionState).
 func callArgs() ethapi.CallArgs {
 	nonce := hexutil.Uint64(0)
 	return ethapi.CallArgs{Nonce: &nonce}
@@ -495,6 +529,31 @@ func TestSanitizeCallBlockGasLimitExceeded(t *testing.T) {
 	var customErr *rpc.CustomError
 	require.ErrorAs(t, err, &customErr)
 	assert.Equal(t, rpc.ErrCodeBlockGasLimitReached, customErr.Code)
+}
+
+// TestSanitizeCallBlockGasLimitBeforeGasCap checks that the block admits the gas the call asked
+// for, not that gas lowered to the request's gas cap: a call that does not fit is rejected even
+// when the cap would make it fit.
+func TestSanitizeCallBlockGasLimitBeforeGasCap(t *testing.T) {
+	sim := newTestSimulator(uint256.NewInt(1))
+	bc := blockCtx(30_000_000)
+	used := protocol.GasUsed{BlockExecution: 10_000_000}
+
+	args := callArgs()
+	tooMuch := hexutil.Uint64(20_000_001)
+	args.Gas = &tooMuch
+	err := sim.sanitizeCall(&args, nil, &bc, nil, used, 5_000_000)
+	var customErr *rpc.CustomError
+	require.ErrorAs(t, err, &customErr)
+	assert.Equal(t, rpc.ErrCodeBlockGasLimitReached, customErr.Code)
+
+	for _, gas := range []uint64{20_000_000, 5_000_001} {
+		args = callArgs()
+		fits := hexutil.Uint64(gas)
+		args.Gas = &fits
+		require.NoError(t, sim.sanitizeCall(&args, nil, &bc, nil, used, 5_000_000))
+		assert.Equal(t, uint64(5_000_000), uint64(*args.Gas), "gas %d", gas)
+	}
 }
 
 // TestSanitizeCallBlockGasLimitExact verifies that gas + gasUsed exactly at block gas limit succeeds.
@@ -1355,14 +1414,18 @@ func TestSanitizeCallEIP8037Inclusion(t *testing.T) {
 		gasLimit   uint64
 		gasUsed    protocol.GasUsed
 		gas        uint64
+		gasCap     uint64
 		wantErr    bool
 	}{
-		{"state exceeded by one", false, 30_000_000, protocol.GasUsed{BlockState: 28_000_000}, 2_000_001, true},
-		{"over tx cap, execution side capped", true, 60_000_000, protocol.GasUsed{BlockExecution: 40_000_000}, overCap, false},
+		{"state exceeded by one", false, 30_000_000, protocol.GasUsed{BlockState: 28_000_000}, 2_000_001, 0, true},
+		// The gas cap lowers the gas only after the block has admitted what the call asked for.
+		{"state exceeded by one, gas cap below block gas", false, 30_000_000, protocol.GasUsed{BlockState: 28_000_000}, 2_000_001, 1_000_000, true},
+		{"over tx cap, execution side capped", true, 60_000_000, protocol.GasUsed{BlockExecution: 40_000_000}, overCap, 0, false},
 		// Without validation the execution gas is not capped, so the whole gas must fit.
-		{"over tx cap, validation off", false, 60_000_000, protocol.GasUsed{BlockExecution: 40_000_000}, overCap, true},
+		{"over tx cap, validation off", false, 60_000_000, protocol.GasUsed{BlockExecution: 40_000_000}, overCap, 0, true},
+		{"over tx cap, validation off, gas cap below block gas", false, 60_000_000, protocol.GasUsed{BlockExecution: 40_000_000}, overCap, 1_000_000, true},
 		// Execution already past the limit must leave nothing, not wrap around.
-		{"execution overshoot leaves nothing", false, 30_000_000, protocol.GasUsed{BlockExecution: 31_000_000}, 1, true},
+		{"execution overshoot leaves nothing", false, 30_000_000, protocol.GasUsed{BlockExecution: 31_000_000}, 1, 0, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1373,7 +1436,7 @@ func TestSanitizeCallEIP8037Inclusion(t *testing.T) {
 
 			sim := amsterdamSimulator()
 			sim.validation = tc.validation
-			err := sim.sanitizeCall(&args, nil, &bc, nil, tc.gasUsed, 0)
+			err := sim.sanitizeCall(&args, nil, &bc, nil, tc.gasUsed, tc.gasCap)
 			if !tc.wantErr {
 				require.NoError(t, err)
 				return
@@ -1442,6 +1505,31 @@ func amsterdamSimulateOverrides() *ethapi.StateOverrides {
 		accounts.InternAddress(simSender):   {Balance: &balance},
 		accounts.InternAddress(simRefunder): {Code: &code, State: &storage},
 	}
+}
+
+// TestSimulateV1GasAboveBlockWithGasCapBelowIt checks that a call asking for more gas than its block
+// has left ends the request with -38015 even when the node's gas cap is below the block's gas.
+func TestSimulateV1GasAboveBlockWithGasCapBelowIt(t *testing.T) {
+	api := newAmsterdamSimulateAPI(t)
+	api.GasCap = 1_000_000
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	gasLimit := hexutil.Uint64(2_000_000)
+	simulate := func(gas uint64) ([]SimulatedBlockResult, error) {
+		g := hexutil.Uint64(gas)
+		return api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: []SimulatedBlock{{
+			BlockOverrides: &ethapi.BlockOverrides{GasLimit: &gasLimit},
+			StateOverrides: amsterdamSimulateOverrides(),
+			Calls:          []ethapi.CallArgs{{From: &simSender, To: &simSender, Gas: &g}},
+		}}}, latest)
+	}
+	_, err := simulate(2_000_001)
+	requireErrorCode(t, err, rpc.ErrCodeBlockGasLimitReached)
+
+	result, err := simulate(2_000_000)
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	require.Len(t, result[0].Calls, 1)
+	require.Nil(t, result[0].Calls[0].Error)
 }
 
 func receiptGasSum(t *testing.T, block SimulatedBlockResult) (sum uint64) {

@@ -55,7 +55,7 @@ func (m *mockOpContext) CallInput() []byte           { return nil }
 func (m *mockOpContext) Code() []byte                { return nil }
 func (m *mockOpContext) CodeHash() accounts.CodeHash { return accounts.CodeHash{} }
 
-// mockIBS implements tracing.IntraBlockState for tests. A test can change the refund counter between steps.
+// mockIBS implements tracing.TransactionState for tests. A test can change the refund counter between steps.
 type mockIBS struct {
 	refund uint64
 }
@@ -86,7 +86,7 @@ func captureOnOpcodeWithReturnData(t *testing.T, cfg *LogConfig, memory []byte, 
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(cfg, context.Background(), stream)
-	l.env = &tracing.VMContext{IntraBlockState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
 
 	scope := &mockOpContext{memory: memory}
 
@@ -127,7 +127,7 @@ func captureOnOpcodes(t *testing.T, cfg *LogConfig, n int) []map[string]json.Raw
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(cfg, context.Background(), stream)
-	l.env = &tracing.VMContext{IntraBlockState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
 
 	scope := &mockOpContext{}
 	for i := range n {
@@ -195,7 +195,7 @@ func TestJsonStreamLogger_LimitDoesNotCorruptJSON(t *testing.T) {
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(&LogConfig{Limit: 1}, context.Background(), stream)
-	l.env = &tracing.VMContext{IntraBlockState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
 
 	scope := &mockOpContext{}
 	for i := range 4 {
@@ -226,7 +226,7 @@ func TestJsonStreamLoggerStateGasCost(t *testing.T) {
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(&LogConfig{DisableStack: true, DisableStorage: true}, t.Context(), stream)
-	l.env = &tracing.VMContext{IntraBlockState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
 	scope := &mockOpContext{}
 	l.OnOpcodeV2(0, byte(vm.SSTORE), mdgas.MdGas{Execution: 100}, mdgas.MdGasCost{Execution: 10, State: 30}, scope, nil, 1, nil)
 	l.OnOpcodeV2(1, byte(vm.SSTORE), mdgas.MdGas{Execution: 60}, mdgas.MdGasCost{Execution: 10, State: -30}, scope, nil, 1, nil)
@@ -268,7 +268,7 @@ func TestJsonStreamLogger_PrologueWrittenOnce(t *testing.T) {
 			var buf bytes.Buffer
 			stream := jsonstream.New(&buf)
 			l := NewJsonStreamLogger(tt.cfg, tt.ctx, stream)
-			l.env = &tracing.VMContext{IntraBlockState: &mockIBS{}}
+			l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
 
 			scope := &mockOpContext{}
 			for i := range tt.opcodes {
@@ -291,7 +291,7 @@ func TestJsonStreamLogger_SeparatorFollowsStepsNotPrologue(t *testing.T) {
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(&LogConfig{DisableStack: true, DisableStorage: true}, context.Background(), stream)
-	l.env = &tracing.VMContext{IntraBlockState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
 
 	l.OnExitV2(1, nil, mdgas.MdGasUsage{}, nil, false)
 	l.OnOpcodeV2(0, byte(vm.MLOAD), mdgas.MdGas{Execution: 100}, mdgas.MdGasCost{Execution: 3}, &mockOpContext{}, nil, 1, nil)
@@ -464,7 +464,7 @@ func TestJsonStreamLogger_StorageEncodingManyKeys(t *testing.T) {
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(&LogConfig{}, context.Background(), stream)
-	l.env = &tracing.VMContext{IntraBlockState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
 
 	scope := &mockOpContext{}
 	want := map[string]string{}
@@ -508,7 +508,7 @@ func TestJsonStreamLogger_StorageWithMemory(t *testing.T) {
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(&LogConfig{EnableMemory: true}, context.Background(), stream)
-	l.env = &tracing.VMContext{IntraBlockState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
 	l.OnOpcodeV2(0, byte(vm.SSTORE), mdgas.MdGas{Execution: 100}, mdgas.MdGasCost{Execution: 3}, scope, nil, 1, nil)
 	closeStreamLikeCaller(l, stream)
 	require.NoError(t, stream.Flush())
@@ -536,7 +536,7 @@ func TestJsonStreamLogger_ClosePendingAfterMemory(t *testing.T) {
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(&LogConfig{EnableMemory: true}, context.Background(), stream)
-	l.env = &tracing.VMContext{IntraBlockState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
 
 	scope := &mockOpContext{memory: bytes.Repeat([]byte{0xab}, 32*4)}
 	for i := range 3 {
@@ -569,7 +569,7 @@ func largeTrace(tb testing.TB, steps int, cfg *LogConfig) (produced int64, peakB
 	var out countingWriter
 	stream := jsonstream.New(&out)
 	l := NewJsonStreamLogger(cfg, context.Background(), stream)
-	l.env = &tracing.VMContext{IntraBlockState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
 
 	key := common.BigToHash(common.Big1)
 	val := common.BigToHash(common.Big2)
@@ -616,7 +616,7 @@ func TestJsonStreamLogger_LargeStepStaysBounded(t *testing.T) {
 	var out countingWriter
 	stream := jsonstream.New(&out)
 	l := NewJsonStreamLogger(&LogConfig{EnableMemory: true}, t.Context(), stream)
-	l.env = &tracing.VMContext{IntraBlockState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
 	scope := &mockOpContext{memory: bytes.Repeat([]byte{0xab}, jsonstream.FlushThreshold)}
 	l.OnOpcodeV2(0, byte(vm.MLOAD), mdgas.MdGas{Execution: 100}, mdgas.MdGasCost{Execution: 3}, scope, nil, 1, nil)
 	l.OnExitV2(0, nil, mdgas.MdGasUsage{}, nil, false)
@@ -648,7 +648,7 @@ func TestJsonStreamLogger_StackFollowsValueChanges(t *testing.T) {
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(&LogConfig{DisableStorage: true}, context.Background(), stream)
-	l.env = &tracing.VMContext{IntraBlockState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
 
 	steps := [][]uint64{{0, 1}, {0, 1}, {0, 2}, {5, 0}, {5, 0, 7}, {5}, {}, {3}}
 	for i, step := range steps {
@@ -681,7 +681,7 @@ func TestJsonStreamLogger_HaltedStorageStepIsNotRecorded(t *testing.T) {
 	var buf bytes.Buffer
 	stream := jsonstream.New(&buf)
 	l := NewJsonStreamLogger(nil, t.Context(), stream)
-	l.env = &tracing.VMContext{IntraBlockState: &mockIBS{}}
+	l.env = &tracing.VMContext{TransactionState: &mockIBS{}}
 
 	haltedSstore := &mockOpContext{stack: []uint256.Int{*uint256.NewInt(7), *uint256.NewInt(1)}}
 	haltedSload := &mockOpContext{stack: []uint256.Int{*uint256.NewInt(3)}}
@@ -737,16 +737,16 @@ type stepHooks interface {
 
 // runHaltedStep sends the events of tc to l. The refund is 4 at the first step and 7 at the
 // second; what the opcode changes after the capture of the second step must not reach its entry.
-func runHaltedStep(l stepHooks, ibs *mockIBS, tc haltedStepCase) {
-	ibs.refund = 4
+func runHaltedStep(l stepHooks, ts *mockIBS, tc haltedStepCase) {
+	ts.refund = 4
 	rData := []byte{0x22}
 	scope := &mockOpContext{stack: []uint256.Int{*uint256.NewInt(5)}, memory: bytes.Repeat([]byte{0x11}, 32)}
 	l.OnOpcodeV2(0, byte(vm.PUSH1), mdgas.MdGas{Execution: 100, State: 50}, mdgas.MdGasCost{Execution: 3}, scope, rData, 1, nil)
-	ibs.refund = 7
+	ts.refund = 7
 	l.OnOpcodeV2(1, byte(tc.op), mdgas.MdGas{Execution: 97, State: 50}, mdgas.MdGasCost{Execution: 8, State: 20}, scope, rData, 1, tc.stepErr)
 	scope.stack = nil
 	scope.memory[0], rData[0] = 0xff, 0xff
-	ibs.refund = 9
+	ts.refund = 9
 	if tc.written {
 		l.OnExitV2(1, nil, mdgas.MdGasUsage{}, nil, false) // a child frame of the step ends
 	}
@@ -784,9 +784,9 @@ func TestJsonStreamLogger_HaltedStepHasErrorAndNoCost(t *testing.T) {
 			var buf bytes.Buffer
 			stream := jsonstream.New(&buf)
 			l := NewJsonStreamLogger(&LogConfig{Limit: tc.limit, DisableStorage: true, EnableMemory: true, EnableReturnData: true}, t.Context(), stream)
-			ibs := &mockIBS{}
-			l.env = &tracing.VMContext{IntraBlockState: ibs}
-			runHaltedStep(l, ibs, tc)
+			ts := &mockIBS{}
+			l.env = &tracing.VMContext{TransactionState: ts}
+			runHaltedStep(l, ts, tc)
 			closeStreamLikeCaller(l, stream)
 			require.NoError(t, stream.Flush())
 

@@ -192,7 +192,7 @@ func TestParallelStorageRewriteAfterDestroyAndRecreate(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			check := func(t *testing.T, st *state.IntraBlockState) {
+			check := func(t *testing.T, st *state.TransactionState) {
 				require.Equal(t, *uint256.NewInt(7), storageAt(t, st, victim, 0))
 				require.Equal(t, *uint256.NewInt(0x593d), storageAt(t, st, victim, 0x32))
 				if tc.readAfter {
