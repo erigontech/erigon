@@ -124,16 +124,18 @@ func TestUint64ListSameValueSetsDoNotCloneChunks(t *testing.T) {
 	src := newDecodedUint64List(t, uint64TestValues(n), false)
 	_, err := src.HashSSZ()
 	require.NoError(t, err)
-	dst := NewUint64ListSSZ(uint64TestLimit)
+	dst := NewUint64ListSSZ(uint64TestLimit).(*uint64ListSSZ)
 	src.CopyTo(dst)
 
-	allocated := bytesAllocated(func() {
-		for i := range n {
-			dst.Set(i, dst.Get(i))
-		}
-	})
+	for i := range n {
+		dst.Set(i, dst.Get(i))
+	}
 
-	require.Zero(t, allocated)
+	srcChunks, dstChunks := src.u.list.chunks, dst.u.list.chunks
+	require.Len(t, dstChunks, len(srcChunks))
+	for i := range srcChunks {
+		require.Samef(t, srcChunks[i].Load(), dstChunks[i].Load(), "chunk %d was cloned", i)
+	}
 }
 
 func uint64ModelRoot(t testing.TB, values []uint64, limit int, progressive bool) [32]byte {
