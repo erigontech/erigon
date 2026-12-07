@@ -69,13 +69,13 @@ Besides the call object and the block, `eth_call` and `eth_estimateGas` take sta
 3. state overrides (optional), applied before the first bundle;
 4. timeout in milliseconds (optional).
 
-It returns one array per bundle, with one object per call: `value` holds the return data, or `error` the failure.
+It returns one array per bundle, with one object per call. The format differs from `eth_call`: `value` holds the return data as hex without the `0x` prefix, and `error` is an object with `message` and `data` for a revert, or a string for any other failure.
 
 ### eth\_simulateV1 limits
 
 A request can simulate at most 256 blocks, including the blocks that fill gaps between block numbers, with at most 5000 calls in a block and 10000 calls in total. Larger requests are rejected with `-38026`. The gas of all the calls of a request together cannot exceed `--rpc.gascap`.
 
-When the base block is not the latest, the `stateRoot` of the simulated blocks is computed only with commitment history (`--prune.include-commitment-history`). Without it, `stateRoot` is not computed and stays `0x0000000000000000000000000000000000000000000000000000000000000000`.
+When the base block is not the latest, the `stateRoot` of the simulated blocks is computed only with commitment history (`--prune.include-commitment-history`). Without it, on a node with frozen blocks, `stateRoot` is not computed and stays `0x0000000000000000000000000000000000000000000000000000000000000000`.
 
 ### eth\_syncing and eth\_subscribe("syncing")
 
@@ -424,13 +424,15 @@ alternatives. See [Configuring Erigon](../fundamentals/configuring-erigon#rpc--a
 
 ### Subscriptions
 
-Besides the standard kinds, `eth_subscribe` accepts `"syncing"` (see above) and
+Besides the standard kinds, `eth_subscribe` accepts `"syncing"` (see above),
 `"newPendingTransactionsWithBody"`, which pushes full pending transactions, as
-`"newPendingTransactions"` does with `true` as its second parameter.
+`"newPendingTransactions"` does with `true` as its second parameter, and
+`"transactionReceipts"`, which pushes the receipts of new blocks, optionally only those
+listed in `{"transactionHashes": [...]}`.
 
-Each subscription buffers its notifications. A client that does not read them fast
-enough loses the notifications that arrive while its buffer is full; for example,
-`newPendingTransactions` buffers 256.
+Each subscription buffers its notifications. Except for `syncing`, a client that does
+not read them fast enough loses the notifications that arrive while its buffer is full;
+for example, `newPendingTransactions` buffers 256.
 
 ### eth\_capabilities
 
