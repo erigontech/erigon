@@ -27,14 +27,12 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-// RetainList encapsulates the list of keys that are required to be fully available, or loaded
-// (by using `BRANCH` opcode instead of `HASHER`) after processing of the sequence of key-value
-// pairs
+// RetainList selects the key paths to include in a witness.
 // DESCRIBED: docs/programmers_guide/guide.md#converting-sequence-of-keys-and-value-into-a-multiproof
 type RetainList struct {
-	inited    bool // Whether keys are sorted and "LTE" and "GT" indices set
-	minLength int  // Mininum length of prefixes for which `HashOnly` function can return `true`
-	lteIndex  int  // Index of the "LTE" key in the keys slice. Next one is "GT"
+	inited    bool
+	minLength int
+	lteIndex  int // Index of the last key at or below the search prefix, or 0 if the prefix sorts first.
 	hexes     [][]byte
 }
 
@@ -55,7 +53,7 @@ func (rl *RetainList) Swap(i, j int) {
 	rl.hexes[i], rl.hexes[j] = rl.hexes[j], rl.hexes[i]
 }
 
-// AddKey adds a new key (in KEY encoding) to the list
+// AddKey stores a byte key as nibbles for prefix matching.
 func (rl *RetainList) AddKey(key []byte) {
 	hex := nibbles.KeybytesToHex(key)
 	rl.hexes = append(rl.hexes, hex[:len(hex)-1])
@@ -76,23 +74,19 @@ func (rl *RetainList) ensureInited() {
 	rl.inited = true
 }
 
-// Retain decides whether to emit `HASHER` or `BRANCH` for a given prefix, by
-// checking if this is prefix of any of the keys added to the set
-// Since keys in the set are sorted, and we expect that the prefixes will
-// come in monotonically ascending order, we optimise for this, though
-// the function would still work if the order is different
+// Retain returns true for every prefix shorter than minLength nibbles.
+// For all other prefixes it reports whether a requested key starts with the prefix.
 func (rl *RetainList) Retain(prefix []byte) bool {
 	rl.ensureInited()
 	if len(prefix) < rl.minLength {
 		return true
 	}
-	// Adjust "GT" if necessary
+	// Prefixes usually arrive in order, so resume at the previous search position.
 	var gtAdjusted bool
 	for rl.lteIndex < len(rl.hexes)-1 && bytes.Compare(rl.hexes[rl.lteIndex+1], prefix) <= 0 {
 		rl.lteIndex++
 		gtAdjusted = true
 	}
-	// Adjust "LTE" if necessary (normally will not be necessary)
 	for !gtAdjusted && rl.lteIndex > 0 && bytes.Compare(rl.hexes[rl.lteIndex], prefix) > 0 {
 		rl.lteIndex--
 	}

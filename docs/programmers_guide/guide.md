@@ -165,7 +165,9 @@ would then like to compute the hashes (there might be more than one hash per chu
 that, we would like to combine the hashes of the chunks into the root hash.
 
 The following opcodes describe each chunk and how to combine chunks in the retired trie builder's design.
-Its `LEAFHASH`, `EXTENSIONHASH`, and `BRANCHHASH` operations computed a node's hash without retaining the node.
+The model below treats every child reference as a hash. Its `LEAFHASH`, `EXTENSIONHASH`, and `BRANCHHASH` operations
+leave the corresponding node stack entry empty. In the implementation, branches and extensions embedded a child's
+RLP encoding when it was shorter than 32 bytes. A hash-only operation could keep such a node in memory.
 
 1. `LEAF length-of-key`
 2. `LEAFHASH length-of-key`

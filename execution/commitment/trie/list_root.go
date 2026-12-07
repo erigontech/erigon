@@ -31,6 +31,8 @@ import (
 const maxListIndexBytes = 9
 
 // DeriveListRoot computes the trie root of a list keyed by RLP-encoded indices.
+// It calls encodeIndex in lexicographic key order with an empty buffer. The callback
+// writes the item's encoded bytes, which the builder stores as an RLP string in the leaf.
 func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash {
 	if size <= 0 {
 		return empty.RootHash
@@ -58,6 +60,8 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 		nibbles.Expand(indexBuf[:n], next)
 		next[len(next)-1] = nibbles.Terminator
 		if key != nil {
+			// The pending leaf's parent branch is at the longest prefix its key
+			// shares with either neighbor, so hashing waits until the next key is known.
 			nextDepth := nibbles.CommonPrefixLen(key, next)
 			h.addLeaf(key, value.Bytes(), prevDepth, nextDepth)
 			prevDepth = nextDepth
