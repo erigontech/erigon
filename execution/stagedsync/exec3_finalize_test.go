@@ -243,6 +243,17 @@ func (s *testFinalizeScenario) buildExecResult() *execResult {
 	return &execResult{TxResult: txResult}
 }
 
+// injectFeeCredits mirrors the worker applying the fee inline as relative credits (coinbase tip +
+// burnt fee) into the write-set, for tests that replace the TxOut buildExecResult set up.
+func (s *testFinalizeScenario) injectFeeCredits(txOut *state.WriteSet, version state.Version) {
+	if !s.feeTipped.IsZero() {
+		txOut.AddRelativeBalanceCredit(s.coinbase, s.feeTipped, version)
+	}
+	if !s.feeBurnt.IsZero() && !s.burntAddr.IsNil() {
+		txOut.AddRelativeBalanceCredit(s.burntAddr, s.feeBurnt, version)
+	}
+}
+
 // signSelfSendTx builds a legacy transaction where sender == recipient ==
 // the senderIsCoinbaseKey's derived address (and BOTH will be the
 // scenario's coinbase). The signer is derived from `config` at block 1, so
@@ -688,6 +699,7 @@ func TestFinalizeTxSimple_SenderIsCoinbase_AccumulatedAcrossTxs(t *testing.T) {
 		result := s.buildExecResult()
 		result.TxIn = copyReadSet(s.txIn)
 		result.TxOut = copyWrites(s.txOut)
+		s.injectFeeCredits(result.TxOut, result.TxTask.Version())
 
 		// Set this tx's version explicitly so versionMap reads land on
 		// the right tx-index for the floor-read semantics.
@@ -740,6 +752,7 @@ func TestFinalizeTxSimple_SenderIsCoinbase_ReExecutedIncarnation(t *testing.T) {
 	result := s.buildExecResult()
 	result.TxIn = copyReadSet(s.txIn)
 	result.TxOut = copyWrites(s.txOut)
+	s.injectFeeCredits(result.TxOut, result.TxTask.Version())
 
 	task := result.TxTask
 	task.Incarnation = 1
@@ -795,6 +808,7 @@ func TestFinalizeTx_BurntRecipient_HeldEstimateUntilSeal(t *testing.T) {
 	r := s.buildExecResult()
 	r.TxIn = copyReadSet(s.txIn)
 	r.TxOut = copyWrites(s.txOut)
+	s.injectFeeCredits(r.TxOut, r.TxTask.Version())
 	task := r.TxTask
 
 	vm := state.NewVersionMap(nil)
