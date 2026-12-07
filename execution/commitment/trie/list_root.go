@@ -28,6 +28,8 @@ import (
 	"github.com/erigontech/erigon/execution/rlp"
 )
 
+const maxListIndexBytes = 9
+
 // DeriveListRoot computes the trie root of a list keyed by RLP-encoded indices.
 func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash {
 	if size <= 0 {
@@ -36,11 +38,13 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 
 	// RLP encodes zero as 0x80, so indices 1 through 127 sort before it.
 	zeroPos := min(size-1, 127)
-	var indexBuf [9]byte
+	var indexBuf [maxListIndexBytes]byte
 	var keys [2][2*len(indexBuf) + 1]byte
 	var key []byte
 	var value bytes.Buffer
 	var h listHasher
+	// A missing neighbor has depth -1. Keys with no shared prefix branch at depth 0.
+	prevDepth := -1
 	for pos := range size {
 		index := pos
 		switch {
@@ -54,47 +58,40 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 		nibbles.Expand(indexBuf[:n], next)
 		next[len(next)-1] = nibbles.Terminator
 		if key != nil {
-			h.addLeaf(key, next, value.Bytes())
+			nextDepth := nibbles.CommonPrefixLen(key, next)
+			h.addLeaf(key, value.Bytes(), prevDepth, nextDepth)
+			prevDepth = nextDepth
 		}
 		key = next
 		value.Reset()
 		encodeIndex(index, &value)
 	}
-	h.addLeaf(key, nil, value.Bytes())
+	h.addLeaf(key, value.Bytes(), prevDepth, -1)
 	return h.stack[0].hash()
 }
 
 type listHasher struct {
 	hashBuilder
-	groups []uint16 // child masks for open branches, indexed by nibble depth
+	groups [2 * maxListIndexBytes]uint16 // child masks for open branches, indexed by nibble depth
 }
 
-func (h *listHasher) addLeaf(key, next, value []byte) {
-	// A depth of -1 puts the node at the root, with no branch nibble to skip.
-	nextDepth := -1
-	if next != nil {
-		nextDepth = nibbles.CommonPrefixLen(key, next)
-	}
-	depth := len(h.groups) - 1
+func (h *listHasher) addLeaf(key, value []byte, depth, nextDepth int) {
 	hashLeaf(&h.hashBuilder, key[max(depth, nextDepth)+1:], rlp.RlpEncodedBytes(value))
 
 	// Close the branches the next key leaves and join them to their parents.
 	for depth > nextDepth {
 		h.branch(h.groups[depth] | 1<<key[depth])
-		h.groups = h.groups[:depth]
-		for len(h.groups) > 0 && h.groups[len(h.groups)-1] == 0 {
-			h.groups = h.groups[:len(h.groups)-1]
+		h.groups[depth] = 0
+		parent := depth - 1
+		for parent > nextDepth && h.groups[parent] == 0 {
+			parent--
 		}
-		parent := max(len(h.groups)-1, nextDepth)
 		if parent+1 < depth {
 			h.extension(key[parent+1 : depth])
 		}
-		depth = len(h.groups) - 1
+		depth = parent
 	}
 	if nextDepth >= 0 {
-		for len(h.groups) <= nextDepth {
-			h.groups = append(h.groups, 0)
-		}
 		h.groups[nextDepth] |= 1 << key[nextDepth]
 	}
 }

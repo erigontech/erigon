@@ -16,58 +16,47 @@ import (
 )
 
 func BuildTrieFromWitness(witness *opstream.Witness, trace bool) (*Trie, error) {
+	tracef := func(format string, args ...any) {
+		if trace {
+			fmt.Printf(format, args...)
+		}
+	}
 	var b witnessTrieBuilder
 	for _, operator := range witness.Operators {
 		switch op := operator.(type) {
 		case *opstream.OperatorLeafValue:
-			if trace {
-				fmt.Printf("LEAF ")
-			}
+			tracef("LEAF ")
 			hashLeaf(&b.hashBuilder, op.Key, rlp.RlpSerializableBytes(op.Value))
 			b.nodes = append(b.nodes, b.shortNode(op.Key, ValueNode(bytes.Clone(op.Value))))
 		case *opstream.OperatorExtension:
-			if trace {
-				fmt.Printf("EXTENSION ")
-			}
+			tracef("EXTENSION ")
 			if err := b.addExtension(op.Key); err != nil {
 				return nil, err
 			}
 		case *opstream.OperatorBranch:
-			if trace {
-				fmt.Printf("BRANCH ")
-			}
+			tracef("BRANCH ")
 			if err := b.addBranch(uint16(op.Mask)); err != nil {
 				return nil, err
 			}
 		case *opstream.OperatorHash:
-			if trace {
-				fmt.Printf("HASH ")
-			}
+			tracef("HASH ")
 			b.pushHash(op.Hash, nil)
 		case *opstream.OperatorCode:
-			if trace {
-				fmt.Printf("CODE ")
-			}
+			tracef("CODE ")
 			b.pushHash(keccak.Sum256(op.Code), CodeNode(bytes.Clone(op.Code)))
 		case *opstream.OperatorLeafAccount:
-			if trace {
-				fmt.Printf("ACCOUNTLEAF(code=%v storage=%v) ", op.HasCode, op.HasStorage)
-			}
+			tracef("ACCOUNTLEAF(code=%v storage=%v) ", op.HasCode, op.HasStorage)
 			if err := b.addAccount(op); err != nil {
 				return nil, err
 			}
 		case *opstream.OperatorEmptyRoot:
-			if trace {
-				fmt.Printf("EMPTYROOT ")
-			}
+			tracef("EMPTYROOT ")
 			b.pushHash(empty.RootHash, nil)
 		default:
 			return nil, fmt.Errorf("unknown operand type: %T", operator)
 		}
 	}
-	if trace {
-		fmt.Printf("\n")
-	}
+	tracef("\n")
 	if len(b.nodes) == 0 {
 		return New(empty.RootHash), nil
 	}
