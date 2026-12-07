@@ -345,7 +345,7 @@ func (st *TxnExecutor) preCheck(gasBailout bool, intrinsic mdgas.IntrinsicGasCal
 	// EIP-4844.
 	var maxFeePerBlobGas uint256.Int
 	hasBlobGas := rules.IsCancun && blobGas > 0
-	skipBlobCheck := false
+	var skipBlobCheck bool
 	if hasBlobGas {
 		blobGasPrice := st.evm.Context.BlobBaseFee
 		if feeCap := st.msg.MaxFeePerBlobGas(); feeCap != nil {
@@ -380,15 +380,15 @@ func (st *TxnExecutor) preCheck(gasBailout bool, intrinsic mdgas.IntrinsicGasCal
 		overflow bool
 		err      error
 	)
-	fees.gasVal, fees.blobGasVal, err = UpfrontFees(st.msg, st.evm.Context.BlobBaseFee)
+	// With NoBaseFee and a zero blob fee cap the blob fee check is skipped, so no blob fee is charged,
+	// as no gas fee is charged for zero fee fields.
+	blobBaseFee := st.evm.Context.BlobBaseFee
+	if skipBlobCheck {
+		blobBaseFee.Clear()
+	}
+	fees.gasVal, fees.blobGasVal, err = UpfrontFees(st.msg, blobBaseFee)
 	if err != nil {
 		return upfrontTxnFees{}, err
-	}
-	// With NoBaseFee and a zero blob fee cap the blob fee check is skipped and the balance
-	// check below covers no blob fee, so none is charged, as no gas fee is charged for zero
-	// fee fields.
-	if skipBlobCheck {
-		fees.blobGasVal = uint256.Int{}
 	}
 
 	if !gasBailout && !st.chargeSenderAtValidation {

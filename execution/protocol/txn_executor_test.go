@@ -1364,6 +1364,52 @@ func TestPreCheck_NilMaxFeePerBlobGas(t *testing.T) {
 	require.ErrorIs(t, err, ErrMaxFeePerBlobGas)
 }
 
+// With NoBaseFee a blob call with no blob fee cap pays no blob fee, even when the blob fee
+// at the blob base fee would overflow; without NoBaseFee the cap check rejects it.
+func TestPreCheck_NilMaxFeePerBlobGasNoBaseFee(t *testing.T) {
+	t.Parallel()
+
+	const blockGasLimit = 30_000_000
+
+	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
+	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
+	for _, blobBaseFee := range []*uint256.Int{uint256.NewInt(2), new(uint256.Int).Lsh(uint256.NewInt(1), 239)} {
+		for _, noBaseFee := range []bool{true, false} {
+			t.Run(fmt.Sprintf("blobBaseFee=%s/noBaseFee=%t", blobBaseFee.Hex(), noBaseFee), func(t *testing.T) {
+				t.Parallel()
+
+				blockCtx := evmtypes.BlockContext{
+					CanTransfer: CanTransfer,
+					Transfer:    misc.Transfer,
+					GasLimit:    blockGasLimit,
+					BlobBaseFee: *blobBaseFee,
+				}
+				ibs := state.New(state.NewNoopReader())
+				defer ibs.Close()
+				evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ibs, chain.TestChainOsakaConfig, vm.Config{NoBaseFee: noBaseFee})
+				msg := types.NewMessage(
+					sender, recipient, 0, uint256.NewInt(0), 100_000,
+					uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0),
+					nil, nil,
+					false, false, true, false, nil,
+				)
+				msg.SetBlobVersionedHashes([]common.Hash{{1}})
+				gp := new(GasPool).AddGas(blockGasLimit).AddBlobGas(params.GasPerBlob)
+
+				_, err := NewTxnExecutor(evm, nilBlobFeeCapMessage{msg}, gp).Execute(true, false)
+				if !noBaseFee {
+					require.ErrorIs(t, err, ErrMaxFeePerBlobGas)
+					return
+				}
+				require.NoError(t, err)
+				balance, err := ibs.GetBalance(sender)
+				require.NoError(t, err)
+				require.True(t, balance.IsZero(), "balance %s", balance.Hex())
+			})
+		}
+	}
+}
+
 // TestType4Prereq_NoStateMutationOnReject verifies that SetCode prerequisites
 // take precedence over insufficient funds and a gas limit below the intrinsic
 // cost. Rejection must preserve the sender's balance and nonce.

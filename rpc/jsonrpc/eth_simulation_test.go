@@ -959,38 +959,56 @@ func TestSimulateV1BaseFeeOverrideDoesNotFundBurntContract(t *testing.T) {
 
 // Without validation a blob call with no blob fee cap pays no blob fee, with the default
 // blob base fee and with an overridden one: an empty sender's balance stays 0.
+// BLOBBASEFEE still reads the override.
 func TestSimulateV1UnpricedBlobFeeWithoutValidation(t *testing.T) {
 	m, _, bankAddr := fundedBankGenesis(t, chain.AllProtocolChanges)
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 
 	sender := common.HexToAddress("0x000000000000000000000000000000000000aaaa")
 	to := common.HexToAddress("0x000000000000000000000000000000000000cccc")
-	probe := common.HexToAddress("0x000000000000000000000000000000000000bbbb")
-	// return BALANCE(sender)
-	probeCode := append([]byte{0x73}, sender[:]...)
-	probeCode = append(probeCode, 0x31, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3)
-	probeBytes := hexutil.Bytes(probeCode)
+	balanceProbe := common.HexToAddress("0x000000000000000000000000000000000000bbbb")
+	balanceCode := hexutil.Bytes(append(append([]byte{byte(vm.PUSH20)}, sender[:]...), runtimeReturningOpcode(byte(vm.BALANCE))...))
+	blobBaseFeeProbe := common.HexToAddress("0x000000000000000000000000000000000000dddd")
+	blobBaseFeeCode := hexutil.Bytes(runtimeReturningOpcode(byte(vm.BLOBBASEFEE)))
 	gas := hexutil.Uint64(100_000)
 
-	for _, blobBaseFee := range []*hexutil.U256{nil, (*hexutil.U256)(uint256.NewInt(2))} {
-		t.Run(fmt.Sprintf("blobBaseFee=%v", blobBaseFee), func(t *testing.T) {
+	tests := []struct {
+		name        string
+		blobBaseFee *uint256.Int
+	}{
+		{name: "default"},
+		{name: "override 2", blobBaseFee: uint256.NewInt(2)},
+		// The blob fee of one blob at 2^239 overflows 256 bits.
+		{name: "override 2^239", blobBaseFee: new(uint256.Int).Lsh(uint256.NewInt(1), 239)},
+	}
+	for _, tt := range tests {
+		blobBaseFee := tt.blobBaseFee
+		t.Run(tt.name, func(t *testing.T) {
 			result, err := api.SimulateV1(context.Background(), SimulationRequest{
 				BlockStateCalls: []SimulatedBlock{{
-					BlockOverrides: &ethapi.BlockOverrides{BlobBaseFee: blobBaseFee},
-					StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(probe): {Code: &probeBytes}},
+					BlockOverrides: &ethapi.BlockOverrides{BlobBaseFee: (*hexutil.U256)(blobBaseFee)},
+					StateOverrides: &ethapi.StateOverrides{
+						accounts.InternAddress(balanceProbe):     {Code: &balanceCode},
+						accounts.InternAddress(blobBaseFeeProbe): {Code: &blobBaseFeeCode},
+					},
 					Calls: []ethapi.CallArgs{
 						{From: &sender, To: &to, Gas: &gas, BlobVersionedHashes: []common.Hash{{0x01}}},
-						{From: &bankAddr, To: &probe, Gas: &gas},
+						{From: &bankAddr, To: &balanceProbe, Gas: &gas},
+						{From: &bankAddr, To: &blobBaseFeeProbe, Gas: &gas},
 					},
 				}},
 			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
 			require.NoError(t, err)
 			require.Len(t, result, 1)
 			calls := result[0].Calls
-			require.Len(t, calls, 2)
-			require.Nil(t, calls[0].Error)
-			require.Nil(t, calls[1].Error)
+			require.Len(t, calls, 3)
+			for _, call := range calls {
+				require.Nil(t, call.Error)
+			}
 			assert.Equal(t, fmt.Sprintf("0x%064x", 0), calls[1].ReturnData)
+			if blobBaseFee != nil {
+				assert.Equal(t, fmt.Sprintf("0x%064x", blobBaseFee.ToBig()), calls[2].ReturnData)
+			}
 		})
 	}
 }
