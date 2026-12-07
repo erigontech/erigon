@@ -1490,6 +1490,35 @@ func (vm *VersionMap) ReadBalance(addr accounts.Address, txIdx int) (uint256.Int
 	return readFloor(vm, addr, txIdx, func(e *AccountEntry) *cellStore[uint256.Int] { return &e.Balance })
 }
 
+// RelativeBalanceDelta sums the relative balance deltas recorded on addr's account records below
+// txIdx. An account is relative XOR absolute (a value read latches it absolute), so when ok the
+// caller resolves original balance + credit − debit; when !ok the balance is the normal absolute
+// cell. Only account.Balance of a relative record is the delta (the other fields are not a record).
+func (vm *VersionMap) RelativeBalanceDelta(addr accounts.Address, txIdx int) (credit, debit uint256.Int, ok bool) {
+	if vm == nil {
+		return credit, debit, false
+	}
+	e := vm.load(addr)
+	if e == nil {
+		return credit, debit, false
+	}
+	e.AccountValues.Descend(txIdx-1, func(k int, c *WriteCell[accountValues]) bool {
+		if c.deleted() || c.Value.account == nil {
+			return true
+		}
+		switch c.Value.balanceType {
+		case BalanceCredit:
+			credit.Add(&credit, &c.Value.account.Balance)
+			ok = true
+		case BalanceDebit:
+			debit.Add(&debit, &c.Value.account.Balance)
+			ok = true
+		}
+		return true
+	})
+	return credit, debit, ok
+}
+
 func (vm *VersionMap) ReadNonce(addr accounts.Address, txIdx int) (uint64, ReadResult, bool) {
 	return readFloor(vm, addr, txIdx, func(e *AccountEntry) *cellStore[uint64] { return &e.Nonce })
 }
@@ -2714,6 +2743,7 @@ func eqAccount(a, b *accounts.Account) bool {
 // are equal, as the old bool SelfDestruct cell compared two equal destructs.
 func eqAccountValues(a, b accountValues) bool {
 	return a.selfDestruct == b.selfDestruct && a.createContract == b.createContract &&
+		a.balanceType == b.balanceType &&
 		(a.account == nil && b.account == nil || eqAccount(a.account, b.account))
 }
 

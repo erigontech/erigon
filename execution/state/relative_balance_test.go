@@ -103,6 +103,42 @@ func TestCombineBalanceDelta(t *testing.T) {
 	}
 }
 
+func flushRelDelta(vm *VersionMap, addr accounts.Address, ver Version, amount uint256.Int, bt BalanceType) {
+	ws := &WriteSet{}
+	vw := ws.newVWAccountValues()
+	vw.WriteHeader = WriteHeader{Address: addr, Path: ValuesPath, Version: ver}
+	acc := accounts.NewAccount()
+	acc.Balance = amount
+	vw.Val = accountValues{account: &acc, balanceType: bt}
+	ws.SetAccountValues(addr, vw)
+	vm.FlushWrites(ws, true)
+}
+
+// A relative balance change is an account-record write (delta in account.Balance, kind in
+// balanceType). The version map sums the deltas strictly below the read point; the read path adds
+// the original balance. Credits and debits are kept apart so the caller applies the underflow check.
+func TestRelativeBalanceDelta_SumsBelowReadPoint(t *testing.T) {
+	t.Parallel()
+	addr := getAddress(20)
+	vm := NewVersionMap(nil)
+	flushRelDelta(vm, addr, Version{TxIndex: 1}, *uint256.NewInt(50), BalanceCredit)
+	flushRelDelta(vm, addr, Version{TxIndex: 3}, *uint256.NewInt(30), BalanceCredit)
+	flushRelDelta(vm, addr, Version{TxIndex: 5}, *uint256.NewInt(20), BalanceDebit)
+
+	credit, debit, ok := vm.RelativeBalanceDelta(addr, 6)
+	require.True(t, ok)
+	require.Equal(t, *uint256.NewInt(80), credit, "credits below tx6 sum (tx1+tx3)")
+	require.Equal(t, *uint256.NewInt(20), debit, "debit below tx6 (tx5)")
+
+	c2, d2, ok2 := vm.RelativeBalanceDelta(addr, 4)
+	require.True(t, ok2)
+	require.Equal(t, *uint256.NewInt(80), c2, "only deltas strictly below the read point")
+	require.True(t, d2.IsZero(), "the tx5 debit is not below tx4")
+
+	_, _, ok3 := vm.RelativeBalanceDelta(addr, 1)
+	require.False(t, ok3, "nothing strictly below tx1")
+}
+
 // Mirrors Lean rel_commute / relative_read_sound: applying relative deltas in either order resolves
 // to the same absolute value, so concurrent credits/debits to one account do not conflict.
 func TestResolveRelativeBalance_DeltasCommute(t *testing.T) {
