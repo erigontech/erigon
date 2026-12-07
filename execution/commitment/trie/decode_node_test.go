@@ -270,8 +270,8 @@ func TestResolve(t *testing.T) {
 		tr.UpdateAccount(keys[2], testAccount(2, uint256.Int{}))
 		return tr
 	}
-	root := source().Hash()
-	byHash := nodesByHash(t, source())
+	src := source()
+	root, byHash := src.Hash(), nodesByHash(t, src)
 	decoded := 0
 	resolve := func(path []byte, h common.Hash, storage bool) (Node, error) {
 		enc, ok := byHash[h]
