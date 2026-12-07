@@ -136,9 +136,16 @@ integration stage_custom_trace --datadir=/path/to/datadir --domain=receipt
 ```
 
 Use the same domains as the interrupted run, for example `--domain=receipt,rcache`
-if it was rebuilding both. The command resumes from the published files or its
-saved checkpoint. It commits each batch with its checkpoint, so unfinished steps
-stay writable across restarts. An ordinary node upgrade needs no receipt replay.
+if it was rebuilding both. An ordinary node upgrade needs no receipt replay.
+
+For each receipt domain without a saved checkpoint, the first manual run skips
+steps already published or reserved for snapshots and replays the rest through
+the execution head, even if MDBX already holds those receipts. If the domain has
+no files or reservations, replay starts at genesis.
+
+The command commits each batch with its checkpoint. After an interruption, it
+resumes at the first unfinished step, which stays writable. Once the backfill
+completes, a rerun at the same head skips receipt replay.
 
 After a reset or an interruption, an aligned receipt domain with existing files
 holds the shared snapshot build at its first incomplete step. If Erigon logs
