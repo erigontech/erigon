@@ -17,6 +17,7 @@
 package state
 
 import (
+	"math/rand"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -125,18 +126,41 @@ func TestRelativeBalanceDelta_SumsBelowReadPoint(t *testing.T) {
 	flushRelDelta(vm, addr, Version{TxIndex: 3}, *uint256.NewInt(30), BalanceCredit)
 	flushRelDelta(vm, addr, Version{TxIndex: 5}, *uint256.NewInt(20), BalanceDebit)
 
-	credit, debit, ok := vm.RelativeBalanceDelta(addr, 6)
+	credit, debit, dep, inFlight, ok := vm.RelativeBalanceDelta(addr, 6)
 	require.True(t, ok)
 	require.Equal(t, *uint256.NewInt(80), credit, "credits below tx6 sum (tx1+tx3)")
 	require.Equal(t, *uint256.NewInt(20), debit, "debit below tx6 (tx5)")
+	require.Equal(t, 5, dep, "the dependency is the highest contributing record (tx5)")
+	require.False(t, inFlight, "Done records are not in flight")
 
-	c2, d2, ok2 := vm.RelativeBalanceDelta(addr, 4)
+	c2, d2, _, _, ok2 := vm.RelativeBalanceDelta(addr, 4)
 	require.True(t, ok2)
 	require.Equal(t, *uint256.NewInt(80), c2, "only deltas strictly below the read point")
 	require.True(t, d2.IsZero(), "the tx5 debit is not below tx4")
 
-	_, _, ok3 := vm.RelativeBalanceDelta(addr, 1)
+	_, _, _, _, ok3 := vm.RelativeBalanceDelta(addr, 1)
 	require.False(t, ok3, "nothing strictly below tx1")
+}
+
+// An in-flight (Estimate) delta record makes the resolve a dependency: the reader pauses on it like
+// any in-flight read, rather than summing a speculative credit.
+func TestRelativeBalanceDelta_PausesOnEstimate(t *testing.T) {
+	t.Parallel()
+	addr := getAddress(21)
+	vm := NewVersionMap(nil)
+	ws := &WriteSet{}
+	vw := ws.newVWAccountValues()
+	vw.WriteHeader = WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 2}}
+	acc := accounts.NewAccount()
+	acc.Balance = *uint256.NewInt(10)
+	vw.Val = accountValues{account: &acc, balanceType: BalanceCredit}
+	ws.SetAccountValues(addr, vw)
+	vm.FlushWrites(ws, false) // Estimate
+
+	_, _, dep, inFlight, ok := vm.RelativeBalanceDelta(addr, 3)
+	require.True(t, ok)
+	require.True(t, inFlight, "an Estimate delta record is in flight")
+	require.Equal(t, 2, dep)
 }
 
 // readBalance resolves relative account-record deltas onto the committed base (the original
@@ -159,6 +183,65 @@ func TestReadBalance_ResolvesRelativeDeltasOntoCommittedBase(t *testing.T) {
 	got, _, _, err := readBalance(ts, addr)
 	require.NoError(t, err)
 	require.Equal(t, *uint256.NewInt(160), got, "100 base + 50 + 30 credits − 20 debit")
+}
+
+// TestRelativeResolve_VariedBlocks checks the resolve invariant across many generated blocks with
+// varied content — a committed base, a random mix of credits and debits over 1..20 txs, read at
+// every point — against a serial reference fold (base + Σ(credits<R) − Σ(debits<R)). This is the
+// empirical counterpart to the Lean chain_eq_flat / foldl_step_allRelative theorems: the parallel
+// resolve must equal the serial result for every read point of every block shape.
+func TestRelativeResolve_VariedBlocks(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewSource(42))
+	for blk := 0; blk < 80; blk++ {
+		addr := getAddress(100 + blk)
+		base := uint64(rng.Intn(5000))
+		acc := accounts.NewAccount()
+		acc.Balance = *uint256.NewInt(base)
+		reader := &staticAccountReader{addr: addr, acc: &acc}
+		ts, vm := newNoMaterializeTS(reader)
+
+		n := 1 + rng.Intn(20)
+		type op struct {
+			amt    uint64
+			credit bool
+		}
+		ops := make([]op, n+1) // ops[v] is tx v's delta, v in 1..n
+		running := base
+		for v := 1; v <= n; v++ {
+			credit := rng.Intn(2) == 0 || running == 0
+			var amt uint64
+			if credit {
+				amt = uint64(rng.Intn(5000))
+				running += amt
+			} else {
+				amt = uint64(rng.Intn(int(running) + 1)) // bounded so the serial balance stays ≥ 0
+				running -= amt
+			}
+			ops[v] = op{amt, credit}
+			bt := BalanceCredit
+			if !credit {
+				bt = BalanceDebit
+			}
+			flushRelDelta(vm, addr, Version{TxIndex: v}, *uint256.NewInt(amt), bt)
+		}
+
+		for r := 1; r <= n+1; r++ {
+			want := base
+			for v := 1; v < r; v++ {
+				if ops[v].credit {
+					want += ops[v].amt
+				} else {
+					want -= ops[v].amt
+				}
+			}
+			startNoMaterializeTx(ts, vm, r)
+			got, _, _, err := readBalance(ts, addr)
+			require.NoError(t, err)
+			require.Equalf(t, *uint256.NewInt(want), got, "block %d, read at tx %d", blk, r)
+		}
+		ts.Close()
+	}
 }
 
 // Mirrors Lean rel_commute / relative_read_sound: applying relative deltas in either order resolves

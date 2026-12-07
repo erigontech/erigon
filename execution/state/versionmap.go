@@ -1500,13 +1500,17 @@ func (vm *VersionMap) ReadBalance(addr accounts.Address, txIdx int) (uint256.Int
 // txIdx. An account is relative XOR absolute (a value read latches it absolute), so when ok the
 // caller resolves original balance + credit − debit; when !ok the balance is the normal absolute
 // cell. Only account.Balance of a relative record is the delta (the other fields are not a record).
-func (vm *VersionMap) RelativeBalanceDelta(addr accounts.Address, txIdx int) (credit, debit uint256.Int, ok bool) {
+// dep is the highest contributing record's txIndex, the ordinary read dependency the caller records;
+// inFlight is true when a contributing record is still an Estimate, so the caller pauses on it like
+// any in-flight read. Delta vs absolute is irrelevant to validation — this is a balance dependency.
+func (vm *VersionMap) RelativeBalanceDelta(addr accounts.Address, txIdx int) (credit, debit uint256.Int, dep int, inFlight, ok bool) {
+	dep = UnknownDep
 	if vm == nil {
-		return credit, debit, false
+		return credit, debit, dep, false, false
 	}
 	e := vm.load(addr)
 	if e == nil {
-		return credit, debit, false
+		return credit, debit, dep, false, false
 	}
 	e.AccountValues.Descend(txIdx-1, func(k int, c *WriteCell[accountValues]) bool {
 		if c.deleted() || c.Value.account == nil {
@@ -1515,14 +1519,21 @@ func (vm *VersionMap) RelativeBalanceDelta(addr accounts.Address, txIdx int) (cr
 		switch c.Value.balanceType {
 		case BalanceCredit:
 			credit.Add(&credit, &c.Value.account.Balance)
-			ok = true
 		case BalanceDebit:
 			debit.Add(&debit, &c.Value.account.Balance)
-			ok = true
+		default:
+			return true
+		}
+		if !ok {
+			dep = k
+		}
+		ok = true
+		if _, flag := c.loadState(); flag == FlagEstimate {
+			inFlight = true
 		}
 		return true
 	})
-	return credit, debit, ok
+	return credit, debit, dep, inFlight, ok
 }
 
 func (vm *VersionMap) ReadNonce(addr accounts.Address, txIdx int) (uint64, ReadResult, bool) {
