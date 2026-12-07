@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/murmur3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -356,8 +357,18 @@ type InvertedIndexBufferedWriter struct {
 	name       kv.InvertedIdx
 
 	// added holds the keys Add took at txNum addedTxNum: an index row is (key, txNum), so a repeat adds nothing.
-	added      map[string]struct{}
+	added      map[addedKey]struct{}
 	addedTxNum uint64
+}
+
+// addedKeysKept bounds the map Add clears for the next tx: clear costs the map's capacity, so a map grown by a
+// tx with many log keys is dropped instead.
+const addedKeysKept = 256
+
+// addedKey fits the keys of the indexes that repeat keys in one tx: addresses and log topics.
+type addedKey struct {
+	n   uint8
+	key [length.Hash]byte
 }
 
 // loadFunc - is analog of etl.Identity, but it signaling to etl - use .Put instead of .AppendDup - to allow duplicates
@@ -371,17 +382,24 @@ func (w *InvertedIndexBufferedWriter) Add(key []byte, txNum uint64) error {
 	if w.discard {
 		return nil
 	}
-	if txNum != w.addedTxNum || w.added == nil {
-		w.added = make(map[string]struct{})
-		w.addedTxNum = txNum
+	if len(key) > length.Hash {
+		return w.add(key, key, txNum)
 	}
-	if _, ok := w.added[string(key)]; ok {
+	if w.added == nil || txNum != w.addedTxNum && len(w.added) > addedKeysKept {
+		w.added = make(map[addedKey]struct{})
+	} else if txNum != w.addedTxNum {
+		clear(w.added)
+	}
+	w.addedTxNum = txNum
+	k := addedKey{n: uint8(len(key))}
+	copy(k.key[:], key)
+	if _, ok := w.added[k]; ok {
 		return nil
 	}
 	if err := w.add(key, key, txNum); err != nil {
 		return err
 	}
-	w.added[string(key)] = struct{}{}
+	w.added[k] = struct{}{}
 	return nil
 }
 

@@ -41,6 +41,7 @@ import (
 
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -643,6 +644,26 @@ func TestInvIndexWriterAddsKeyOncePerTxNum(t *testing.T) {
 		return nil
 	}, etl.TransformArgs{}))
 	require.Equal(t, []string{"key1@5", "key1@6", "key2@5"}, got)
+}
+
+func TestInvIndexWriterTxOfRepeatedKeysDoesNotAllocate(t *testing.T) {
+	db, ii := testDbAndInvertedIndex(t, 16)
+	ic := ii.beginForTests()
+	defer ic.Close()
+	writer := ic.NewWriter(db)
+	defer writer.close()
+
+	addr, topic := bytes.Repeat([]byte{1}, length.Addr), bytes.Repeat([]byte{2}, length.Hash)
+	keys := [][]byte{addr, topic, addr, topic, topic}
+	var txNum uint64
+	addTx := func() {
+		txNum++
+		for _, k := range keys {
+			require.NoError(t, writer.Add(k, txNum))
+		}
+	}
+	addTx()
+	require.Zero(t, testing.AllocsPerRun(100, addTx))
 }
 
 func TestInvIndexWriterRetriesFailedAdd(t *testing.T) {
