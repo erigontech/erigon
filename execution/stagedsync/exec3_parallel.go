@@ -1134,7 +1134,8 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 						"valFail", blockExecutor.cntValidationFail,
 						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec))/1e3),
 						"backlog", npBacklog, "rec", blockExecutor.np[0], "val", blockExecutor.np[1], "fin", blockExecutor.np[2], "receipt", blockExecutor.np[3],
-						"flush", blockExecutor.np[4], "sched", blockExecutor.np[5], "publish", blockExecutor.np[6], "blockEnd", blockExecutor.np[7])
+						"flush", blockExecutor.np[4], "sched", blockExecutor.np[5], "publish", blockExecutor.np[6], "blockEnd", blockExecutor.np[7],
+						"reval", blockExecutor.np[8], "charge", blockExecutor.np[9], "fees", blockExecutor.np[10], "seal", blockExecutor.np[11], "signal", blockExecutor.np[12], "finTx", blockExecutor.np[13])
 					npWait, npProc, npBacklog = 0, 0, 0
 				}
 				// Covers an empty block that created no accumulator via a tx-result; the
@@ -2430,7 +2431,7 @@ type execRequest struct {
 
 type blockExecutor struct {
 	sync.Mutex
-	np [8]time.Duration // probe: rec val fin receipt flush sched publish blockEnd
+	np [14]time.Duration // probe: rec val fin receipt flush sched publish blockEnd reval charge fees seal signal finTx
 	blockNum   uint64
 	blockHash  common.Hash
 	balSidecar *types.BlockAccessListSidecar
@@ -2830,6 +2831,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 		// so only dirty txs are re-checked. Under ERIGON_ASSERT clean txs are checked
 		// too and a failure panics, proving the dirty-tracking is complete. If stale,
 		// un-commit and stop the sweep; the fixpoint loop re-executes it.
+		npT := time.Now()
 		if txVersion.TxIndex >= 0 && !txTask.IsBlockEnd() && txResult.Err == nil {
 			dirty := be.revalidate[tx]
 			if dirty || dbg.AssertEnabled {
@@ -2844,6 +2846,8 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				delete(be.revalidate, tx)
 			}
 		}
+		be.np[8] += time.Since(npT)
+		npT = time.Now()
 		if txVersion.TxIndex >= 0 && !txTask.IsBlockEnd() && txResult.Err == nil {
 			taskVer := txResult.TxTask
 			if *stateReader == nil {
@@ -2881,6 +2885,8 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				// the fee onto the stale pre-charge balance when the sender is the fee recipient.
 				txResult.TxOut = ownedWrites
 			}
+			be.np[9] += time.Since(npT)
+			npT = time.Now()
 			tipWrites, err := txResult.calcFees(taskVer, be.blockState.VersionMap, *stateReader, txTask.Rules())
 			if err != nil {
 				return nil, err
@@ -2896,7 +2902,9 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				}
 				be.markReadersDirty(tx, tipWrites)
 			}
+			be.np[10] += time.Since(npT)
 		}
+		npT = time.Now()
 		be.coinbaseFlushedUpTo = tx
 		// Promote the whole tx Estimate->Done and seal in one step. Done is granted
 		// only at the seal frontier, so no committed-dependent re-exec can downgrade a
@@ -2905,11 +2913,15 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 		if txVersion.TxIndex >= 0 && !txTask.IsBlockEnd() {
 			be.blockState.Seal(txVersion.TxIndex, be.blockIO.WriteSet(txVersion.TxIndex))
 		}
-
+		be.np[11] += time.Since(npT)
+		npT = time.Now()
 		if r, ferr := be.finalizeValidatedTx(pe, applyTx, tx, txTask, txResult, txVersion, stateReader); ferr != nil || r != nil {
 			return r, ferr
 		}
+		be.np[13] += time.Since(npT)
+		npT = time.Now()
 		be.signalCommitted(tx)
+		be.np[12] += time.Since(npT)
 	}
 	return nil, nil
 }
