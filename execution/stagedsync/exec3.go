@@ -181,7 +181,7 @@ func ExecV3(ctx context.Context,
 	offsetFromBlockBeginning := rng.offsetFromBlockBeginning
 	maxBlockNum := rng.maxBlockNum
 
-	shouldReportToTxPool := cfg.notifications != nil && maxBlockNum <= blockNum+64
+	shouldReportToTxPool := cfg.notifications.HasStateChangeSubscribers() && maxBlockNum <= blockNum+64
 	var accumulator *shards.Accumulator
 	if shouldReportToTxPool {
 		accumulator = cfg.notifications.Accumulator
