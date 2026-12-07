@@ -378,6 +378,7 @@ func newDomainStateCache(budget datasize.ByteSize) *cache.StateCache {
 // Close releases the domain state cache's reservation in the shared memory
 // envelope.
 func (e *ExecModule) Close() {
+	e.closeModuleContext()
 	if e.stateCache != nil {
 		e.stateCache.Close()
 	}

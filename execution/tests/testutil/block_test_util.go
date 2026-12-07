@@ -442,7 +442,7 @@ func (bt *BlockTest) RunCLI() error {
 
 func (bt *BlockTest) headIsPoSBlock(i int) bool {
 	h := bt.json.Blocks[i].BlockHeader
-	return h != nil && h.Hash == common.Hash(bt.json.BestBlock) && (h.Difficulty == nil || h.Difficulty.IsZero()) && !h.Number.IsZero()
+	return h != nil && h.Hash == common.Hash(bt.json.BestBlock) && (h.Difficulty == nil || h.Difficulty.IsZero()) && h.Number != nil && !h.Number.IsZero()
 }
 
 // validateInView validates block i and checks the post-state in the view of its executed state.
@@ -471,8 +471,9 @@ func (bt *BlockTest) validateInView(m *execmoduletester.ExecModuleTester, i int,
 	if status != execmodule.ExecutionStatusSuccess {
 		return reject(fmt.Errorf("insert status %s", status))
 	}
+	validBlocks = append(validBlocks, b)
 	if len(bt.json.Post) == 0 {
-		return bt.validateWithoutView(m, cb, reject, append(validBlocks, b))
+		return bt.validateWithoutView(m, cb, reject, validBlocks)
 	}
 	checked := false
 	result, view, err := m.ExecModule.ValidateChainAndView(m.Ctx, cb, time.Hour, func(blockTx kv.TemporalTx, _ kv.TemporalGetter) error {
@@ -492,13 +493,13 @@ func (bt *BlockTest) validateInView(m *execmoduletester.ExecModuleTester, i int,
 		if tip == nil {
 			return fmt.Errorf("block #%v %x not in the state view", cb.Number(), cb.Hash())
 		}
-		return bt.validateImportedHeaders(blockTx, tip, append(validBlocks, b), m)
+		return bt.validateImportedHeaders(blockTx, tip, validBlocks, m)
 	})
 	if err != nil {
 		return err
 	}
 	if result.ValidationStatus == execmodule.ExecutionStatusTooFarAway {
-		return bt.commitHead(m, cb, reject, append(validBlocks, b))
+		return bt.commitHead(m, cb, reject, validBlocks)
 	}
 	if result.ValidationStatus != execmodule.ExecutionStatusSuccess {
 		return reject(fmt.Errorf("validation status %s: %s", result.ValidationStatus, result.ValidationError))
@@ -754,7 +755,7 @@ func validateHeader(h *btHeader, h2 *types.Header) error {
 	if h.Nonce != h2.Nonce {
 		return fmt.Errorf("nonce: want: %x have: %x", h.Nonce, h2.Nonce)
 	}
-	if !h.Number.Eq(&h2.Number) {
+	if h.Number == nil || !h.Number.Eq(&h2.Number) {
 		return fmt.Errorf("number: want: %s have: %s", h.Number, &h2.Number)
 	}
 	if h.ParentHash != h2.ParentHash {

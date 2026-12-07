@@ -118,3 +118,11 @@ func TestBlockTestRejectsWrongStateRootWithoutPostState(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "insertion into chain failed")
 }
+
+func TestReviewBlockTestMalformedHeadReturnsError(t *testing.T) {
+	err := runEditedBlockTest(t, func(fixture, block map[string]any) {
+		delete(block["blockHeader"].(map[string]any), "number")
+		block["rlp"] = "0x00"
+	})
+	require.ErrorContains(t, err, "block RLP decoding failed")
+}
