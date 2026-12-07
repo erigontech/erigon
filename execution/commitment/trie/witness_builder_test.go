@@ -2,6 +2,7 @@ package trie
 
 import (
 	"bytes"
+	"math/big"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -178,6 +179,26 @@ func TestBlockWitnessEmbeddedStorageRoot(t *testing.T) {
 			code, found := rebuilt.GetAccountCode([]byte{accountKey})
 			require.True(t, found)
 			require.Equal(t, tc.code, code)
+		})
+	}
+}
+
+func TestBuildTrieFromWitnessRejectsMalformedOperators(t *testing.T) {
+	for name, operators := range map[string][]opstream.WitnessOperator{
+		"empty branch mask": {&opstream.OperatorBranch{}},
+		"branch missing one of two children": {
+			&opstream.OperatorHash{},
+			&opstream.OperatorBranch{Mask: 0b11},
+		},
+		"extension without a child": {&opstream.OperatorExtension{Key: []byte{1}}},
+		"account missing code": {
+			&opstream.OperatorEmptyRoot{},
+			&opstream.OperatorLeafAccount{Key: []byte{1, 16}, Balance: new(big.Int), HasCode: true, HasStorage: true},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := BuildTrieFromWitness(opstream.NewWitness(operators), false)
+			require.Error(t, err)
 		})
 	}
 }
