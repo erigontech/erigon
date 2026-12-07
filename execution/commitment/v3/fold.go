@@ -82,15 +82,6 @@ func foldLeaf(n *node, nib int, includeNib bool, out []byte) ([]byte, error) {
 	if ref, ok := n.cachedLeafRef(nib); ok && !includeNib {
 		return append(out, ref...), nil
 	}
-	var encScratch [leafRefScratch]byte
-	encoded, err := appendLeafEncoding(n, nib, includeNib, encScratch[:0])
-	if err != nil {
-		return nil, err
-	}
-	return append(out, hashLongRef(encoded)...), nil
-}
-
-func appendLeafEncoding(n *node, nib int, includeNib bool, out []byte) ([]byte, error) {
 	var keyScratch [65]byte
 	var compactScratch [34]byte
 	var payloadScratch [accountRLPScratch]byte
@@ -98,10 +89,11 @@ func appendLeafEncoding(n *node, nib int, includeNib bool, out []byte) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
+	var encScratch [leafRefScratch]byte
 	if n.plane == PlaneAccount {
-		return appendLeafRLP(out, compact, payload), nil
+		return append(out, hashLongRef(appendLeafRLP(encScratch[:0], compact, payload))...), nil
 	}
-	return appendStorageLeafRLP(out, compact, payload), nil
+	return append(out, hashLongRef(appendStorageLeafRLP(encScratch[:0], compact, payload))...), nil
 }
 
 func branchRefs(n *node, refStore *[16][32]byte) (refs [16][]byte, err error) {
