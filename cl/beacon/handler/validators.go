@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"math"
 	"net/http"
@@ -274,7 +275,7 @@ func (a *ApiHandler) PostEthV1BeaconStatesValidators(w http.ResponseWriter, r *h
 	}
 
 	var req validatorsRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeValidatorIdsBody(w, r, &req); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
@@ -527,7 +528,7 @@ func (a *ApiHandler) PostEthV1BeaconValidatorsBalances(w http.ResponseWriter, r 
 
 	validatorIds := []string{}
 	// read from request body
-	if err := json.NewDecoder(r.Body).Decode(&validatorIds); err != nil {
+	if err := decodeValidatorIdsBody(w, r, &validatorIds); err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
@@ -885,6 +886,18 @@ func (a *ApiHandler) GetEthV2ValidatorAggregateAttestation(w http.ResponseWriter
 	}
 
 	return newBeaconResponse(att).WithVersion(version), nil
+}
+
+// maxValidatorIdsRequestSize is the body limit of the endpoints that take a list of validators. It fits about
+// 80k public keys or 800k indices.
+const maxValidatorIdsRequestSize = 8 << 20
+
+func decodeValidatorIdsBody(w http.ResponseWriter, r *http.Request, v any) error {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxValidatorIdsRequestSize))
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(body, v)
 }
 
 func (a *ApiHandler) GetEthV1ValidatorIdentities(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
