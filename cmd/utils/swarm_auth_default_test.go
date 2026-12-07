@@ -23,7 +23,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/db/snapcfg"
-	"github.com/erigontech/erigon/execution/chain/networkname"
 )
 
 func TestSwarmAuthFor_AForkIsPrivateUnlessTheOperatorSaysOtherwise(t *testing.T) {
@@ -52,32 +51,5 @@ func TestSwarmAuthForcesTheStrictTrustPosture(t *testing.T) {
 	require.Equal(t, snapcfg.TrustPostureStrict, p, "a closed swarm admits nobody unproven")
 
 	_, err = trustPostureFor("loose", false)
-	require.Error(t, err)
-}
-
-func TestPublicTrackersFollowTheTrustPosture(t *testing.T) {
-	const fork = "unit-test-fork"
-	for _, c := range []struct {
-		mode, chain string
-		posture     snapcfg.TrustPosture
-		swarmAuth   bool
-		withhold    bool
-	}{
-		{"auto", networkname.Mainnet, snapcfg.TrustPostureAuto, false, false},
-		{"", networkname.Mainnet, snapcfg.TrustPostureAuto, false, false},
-		{"auto", networkname.Mainnet, snapcfg.TrustPostureStrict, false, true},
-		{"auto", fork, snapcfg.TrustPostureAuto, false, true},
-		{"auto", networkname.Mainnet, snapcfg.TrustPostureStrict, true, true},
-		{"trust", fork, snapcfg.TrustPostureAuto, false, false},
-		{"off", networkname.Mainnet, snapcfg.TrustPostureAuto, false, true},
-	} {
-		withhold, err := withholdPublicTrackers(c.mode, c.chain, c.posture, c.swarmAuth)
-		require.NoError(t, err, "%+v", c)
-		require.Equal(t, c.withhold, withhold, "%+v", c)
-	}
-
-	_, err := withholdPublicTrackers("trust", networkname.Mainnet, snapcfg.TrustPostureStrict, true)
-	require.Error(t, err, "trusting public trackers contradicts a closed swarm")
-	_, err = withholdPublicTrackers("maybe", networkname.Mainnet, snapcfg.TrustPostureAuto, false)
 	require.Error(t, err)
 }

@@ -2531,7 +2531,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 			}
 		}
 		cfg.TorrentTrackerPort = ctx.Int(TorrentTrackerPortFlag.Name)
-		withholdPublic, err := withholdPublicTrackers(ctx.String(TorrentPublicTrackers.Name), chain, cfg.Snapshot.TrustPosture, cfg.Snapshot.SwarmAuth)
+		withholdPublic, err := snapcfg.WithholdPublicTrackers(ctx.String(TorrentPublicTrackers.Name), chain, cfg.Snapshot.TrustPosture, cfg.Snapshot.SwarmAuth)
 		if err != nil {
 			Fatalf("%v", err)
 		}
@@ -2765,25 +2765,6 @@ func trustPostureFor(flag string, swarmAuth bool) (snapcfg.TrustPosture, error) 
 		return snapcfg.TrustPostureStrict, err
 	}
 	return posture, nil
-}
-
-// withholdPublicTrackers reads --torrent.trackers.public. A public tracker
-// holds no grant and learns every info-hash we hold, so auto trusts one only
-// in transition, where the swarm is the public one.
-func withholdPublicTrackers(mode, chain string, posture snapcfg.TrustPosture, swarmAuth bool) (bool, error) {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "", "auto":
-		return swarmAuth || !snapcfg.InTransition(chain, posture), nil
-	case "trust":
-		if swarmAuth {
-			return true, fmt.Errorf("--torrent.trackers.public=trust contradicts --snapshot.swarm-auth: a closed swarm tells no outside tracker what it holds")
-		}
-		return false, nil
-	case "off":
-		return true, nil
-	default:
-		return true, fmt.Errorf("unknown --torrent.trackers.public %q: want auto, trust or off", mode)
-	}
 }
 
 func swarmAuthFor(flag g.Option[bool], isFork bool) bool {
