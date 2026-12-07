@@ -536,3 +536,159 @@ func TestSetCodeFromInDelegationTarget(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, adopted, got)
 }
+
+// callAccount returns code that calls the account at the one-byte address addr with no value or data,
+// then pops the result.
+func callAccount(addr byte) []byte {
+	return []byte{
+		byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0),
+		byte(PUSH1), addr, byte(GAS), byte(CALL), byte(POP),
+	}
+}
+
+// storeCodeHash returns code that stores the EXTCODEHASH of the account at the one-byte address addr in slot.
+func storeCodeHash(addr byte, slot byte) []byte {
+	return []byte{byte(PUSH1), addr, byte(EXTCODEHASH), byte(PUSH1), slot, byte(SSTORE)}
+}
+
+// readSlot reads a storage slot of addr as a hash.
+func readSlot(t *testing.T, ts *state.TransactionState, addr accounts.Address, key byte) common.Hash {
+	t.Helper()
+	value, err := ts.GetState(addr, accounts.InternKey(common.Hash{31: key}))
+	require.NoError(t, err)
+	return common.Hash(value.Bytes32())
+}
+
+// installAdopter gives addr code that adopts the code of source and returns that code.
+func installAdopter(t *testing.T, ts *state.TransactionState, addr accounts.Address, source accounts.Address) []byte {
+	t.Helper()
+	code := append(adopt(source.Value()[19]), byte(POP), byte(STOP))
+	require.NoError(t, ts.SetCode(addr, code, tracing.CodeChangeUnspecified))
+	return code
+}
+
+// A successful inner frame that adopts code leaves its account's code unchanged until the top-level frame
+// ends: EXTCODEHASH and a second call still see the old code.
+// https://github.com/ethereum/EIPs/blob/06f4e92ed06a8a123e39df4e437119583b621e86/EIPS/eip-8298.md#deferred-effect
+func TestSetCodeFromInnerAdopterKeepsCodeUntilTopLevelEnd(t *testing.T) {
+	evm, ts, source, adopted := setCodeFromEVM(t)
+	outer := accounts.InternAddress(common.Address{19: 0x30})
+	inner := accounts.InternAddress(common.Address{19: 0x31})
+	// Increment slot 0, then adopt the source code.
+	innerCode := append([]byte{
+		byte(PUSH0), byte(SLOAD), byte(PUSH1), 1, byte(ADD), byte(PUSH0), byte(SSTORE),
+	}, adopt(source.Value()[19])...)
+	innerCode = append(innerCode, byte(POP), byte(STOP))
+	// Call inner twice, then store its EXTCODEHASH in slot 0.
+	outerCode := append(callAccount(inner.Value()[19]), callAccount(inner.Value()[19])...)
+	outerCode = append(outerCode, storeCodeHash(inner.Value()[19], 0)...)
+	outerCode = append(outerCode, byte(STOP))
+	require.NoError(t, ts.SetCode(inner, innerCode, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(outer, outerCode, tracing.CodeChangeUnspecified))
+	_, _, _, err := evm.Call(accounts.ZeroAddress, outer, nil, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	require.Equal(t, common.Hash{31: 2}, readSlot(t, ts, inner, 0), "both calls ran the old code")
+	require.Equal(t, accounts.NewCode(innerCode).Hash.Value(), readSlot(t, ts, outer, 0), "EXTCODEHASH saw the old code")
+	got, err := ts.GetCode(inner)
+	require.NoError(t, err)
+	require.Equal(t, adopted, got, "the top-level frame end wrote the adopted code")
+}
+
+// A contract-creation transaction whose initcode calls an adopter writes that adoption at its end,
+// whether the created account deploys returned code or adopts code itself. A failed creation discards it.
+// https://github.com/ethereum/EIPs/blob/06f4e92ed06a8a123e39df4e437119583b621e86/EIPS/eip-8298.md#contract-creation
+func TestCreateWithInnerAdopter(t *testing.T) {
+	// The initcode calls the adopter and stores its EXTCODEHASH in slot 0, then ends with the ending.
+	for _, tc := range []struct {
+		name     string
+		ending   func(source byte) []byte
+		err      error
+		deployed func(adopted []byte) []byte
+	}{
+		{
+			name:     "deployment",
+			ending:   func(byte) []byte { return []byte{byte(PUSH1), 1, byte(PUSH0), byte(RETURN)} },
+			deployed: func([]byte) []byte { return []byte{0x00} },
+		},
+		{
+			name:     "own adoption",
+			ending:   func(source byte) []byte { return append(adopt(source), byte(POP), byte(STOP)) },
+			deployed: func(adopted []byte) []byte { return adopted },
+		},
+		{
+			name:   "revert",
+			ending: func(byte) []byte { return []byte{byte(PUSH0), byte(PUSH0), byte(REVERT)} },
+			err:    ErrExecutionReverted,
+		},
+		{
+			name: "own adoption with return data",
+			ending: func(source byte) []byte {
+				return append(adopt(source), byte(POP), byte(PUSH1), 1, byte(PUSH0), byte(RETURN))
+			},
+			err: ErrCodeAdoptionWithReturnData,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, ts, source, adopted := setCodeFromEVM(t)
+			creator := accounts.InternAddress(common.Address{19: 0x21})
+			adopter := accounts.InternAddress(common.Address{19: 0x31})
+			adopterCode := installAdopter(t, ts, adopter, source)
+			initcode := append(callAccount(adopter.Value()[19]), storeCodeHash(adopter.Value()[19], 0)...)
+			initcode = append(initcode, tc.ending(source.Value()[19])...)
+			_, created, _, _, err := evm.Create(creator, initcode, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, nil, false)
+			_, pending := ts.PendingCode(adopter)
+			require.False(t, pending, "no pending code survives the top-level frame")
+			got, codeErr := ts.GetCode(adopter)
+			require.NoError(t, codeErr)
+			deployed, codeErr := ts.GetCode(created)
+			require.NoError(t, codeErr)
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+				require.Equal(t, adopterCode, got, "the failed creation discarded the adoption")
+				require.Empty(t, deployed)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, accounts.NewCode(adopterCode).Hash.Value(), readSlot(t, ts, created, 0), "the initcode saw the old code")
+			require.Equal(t, adopted, got, "the end of the creation wrote the adoption")
+			require.Equal(t, tc.deployed(adopted), deployed)
+		})
+	}
+}
+
+// createInit returns code that runs init, at most 32 bytes, through CREATE with no value.
+func createInit(init []byte) []byte {
+	code := append([]byte{byte(PUSH1) + byte(len(init)) - 1}, init...)
+	return append(code, byte(PUSH0), byte(MSTORE), byte(PUSH1), byte(len(init)), byte(PUSH1), byte(32-len(init)),
+		byte(PUSH0), byte(CREATE))
+}
+
+// A nested CREATE writes the adoption of the created account when the creation completes, but an adoption
+// by another account that its initcode calls waits for the end of the top-level frame.
+// https://github.com/ethereum/EIPs/blob/06f4e92ed06a8a123e39df4e437119583b621e86/EIPS/eip-8298.md#deferred-effect
+func TestNestedCreateWritesOnlyItsOwnAdoption(t *testing.T) {
+	evm, ts, source, adopted := setCodeFromEVM(t)
+	outer := accounts.InternAddress(common.Address{19: 0x30})
+	adopter := accounts.InternAddress(common.Address{19: 0x31})
+	adopterCode := installAdopter(t, ts, adopter, source)
+	// The initcode calls the adopter, then adopts the source code itself.
+	initcode := append(callAccount(adopter.Value()[19]), adopt(source.Value()[19])...)
+	initcode = append(initcode, byte(POP), byte(STOP))
+	// After CREATE, store the EXTCODEHASH of the created account in slot 0, the account in slot 2,
+	// and the EXTCODEHASH of the adopter in slot 1.
+	code := append(createInit(initcode),
+		byte(DUP1), byte(EXTCODEHASH), byte(PUSH0), byte(SSTORE), byte(PUSH1), 2, byte(SSTORE))
+	code = append(code, storeCodeHash(adopter.Value()[19], 1)...)
+	code = append(code, byte(STOP))
+	require.NoError(t, ts.SetCode(outer, code, tracing.CodeChangeUnspecified))
+	_, _, _, err := evm.Call(accounts.ZeroAddress, outer, nil, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	created := readSlot(t, ts, outer, 2)
+	require.NotEqual(t, common.Hash{}, created, "the creation succeeded")
+	adoptedHash := accounts.NewCode(adopted).Hash.Value()
+	require.Equal(t, adoptedHash, readSlot(t, ts, outer, 0), "the created account's adoption was visible after CREATE")
+	require.Equal(t, accounts.NewCode(adopterCode).Hash.Value(), readSlot(t, ts, outer, 1), "the adopter's was not")
+	got, err := ts.GetCode(adopter)
+	require.NoError(t, err)
+	require.Equal(t, adopted, got, "the top-level frame end wrote the adopter's adoption")
+}
