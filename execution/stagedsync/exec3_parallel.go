@@ -2431,7 +2431,7 @@ type execRequest struct {
 
 type blockExecutor struct {
 	sync.Mutex
-	np [14]time.Duration // probe: rec val fin receipt flush sched publish blockEnd reval charge fees seal signal finTx
+	np         [14]time.Duration // probe: rec val fin receipt flush sched publish blockEnd reval charge fees seal signal finTx
 	blockNum   uint64
 	blockHash  common.Hash
 	balSidecar *types.BlockAccessListSidecar
