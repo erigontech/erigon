@@ -1071,6 +1071,9 @@ func TestLateValidReplyAfterChildImportKeepsStallGateClosed(t *testing.T) {
 	require.NoError(t, store.OnBlock(t.Context(), child, false, true, false))
 	store.OnHeadPayloadValidated(head, blocks[1].Block.Body.ExecutionPayload.BlockHash)
 	require.Equal(t, head, store.validatedHead)
+	selected, _, known := store.syncedDataManager.SelectedHead()
+	require.True(t, known, "the child import and the late VALID reply dropped the synced selection")
+	require.Equal(t, head, selected)
 	require.Falsef(t, store.StallObserved(child.Block.Slot) && store.syncedDataManager.SelectedHeadMatchesPublished(),
 		"stall gate open on head slot %d after importing child at slot %d", blocks[1].Block.Slot, child.Block.Slot)
 }
@@ -1096,6 +1099,9 @@ func TestChildImportClosesStallGateSelectedDuringValidation(t *testing.T) {
 	require.NoError(t, <-imported)
 	require.NoError(t, headErr)
 	require.Equal(t, parentRoot, before)
+	selected, _, known := store.syncedDataManager.SelectedHead()
+	require.True(t, known, "the child import dropped the synced selection")
+	require.Equal(t, parentRoot, selected)
 	require.Falsef(t, store.StallObserved(child.Block.Slot) && store.syncedDataManager.SelectedHeadMatchesPublished(),
 		"stall gate open on parent slot %d after importing child at slot %d", parent.Block.Slot, child.Block.Slot)
 }
