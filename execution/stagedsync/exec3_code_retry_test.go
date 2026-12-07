@@ -1,8 +1,8 @@
 package stagedsync
 
 import (
-	"context"
 	"math/big"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -66,18 +66,23 @@ func TestDelegationChangeDiscardsSpeculativeReceipt(t *testing.T) {
 	block, receipts := fx.assembleBlock(t, types.Transactions{change, call}, common.Address{0xc0}, 10)
 	require.Equal(t, types.ReceiptStatusSuccessful, receipts[1].Status)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	t.Cleanup(cancel)
 	oldReverted := make(chan struct{})
 	var sawRevert atomic.Bool
+	waitForOldRevert := sync.OnceFunc(func() {
+		select {
+		case <-oldReverted:
+		case <-time.After(10 * time.Second):
+			// The timer and the revert signal can both be ready.
+			if !sawRevert.Load() {
+				t.Error("timed out waiting for the speculative call to reach REVERT")
+			}
+		}
+	})
 	fx.hooks = &tracing.Hooks{OnOpcode: func(_ uint64, op byte, _, _ uint64, scope tracing.OpContext, _ []byte, _ int, _ error) {
 		switch scope.Address().Value() {
 		case newDelegate:
 			// Let the later call run the old code before this transaction publishes the new delegation.
-			select {
-			case <-oldReverted:
-			case <-ctx.Done():
-			}
+			waitForOldRevert()
 		case authority:
 			if vm.OpCode(op) == vm.REVERT && sawRevert.CompareAndSwap(false, true) {
 				close(oldReverted)
@@ -86,7 +91,6 @@ func TestDelegationChangeDiscardsSpeculativeReceipt(t *testing.T) {
 	}}
 	verdict, err := fx.exec(t, block, fromBlockStart)
 	require.NoError(t, err)
-	require.NoError(t, ctx.Err())
 	require.True(t, sawRevert.Load(), "the speculative call must run the old delegate")
 	require.Nil(t, verdict, "the retry must match the serial receipt and state roots")
 }
