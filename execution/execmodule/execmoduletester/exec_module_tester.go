@@ -169,6 +169,9 @@ func (emt *ExecModuleTester) Close() {
 	if emt.BlockSnapshots != nil {
 		emt.BlockSnapshots.Close()
 	}
+	if emt.ForkValidator != nil {
+		emt.ForkValidator.ClearWithUnwind()
+	}
 	if emt.DB != nil {
 		emt.DB.Close()
 	}

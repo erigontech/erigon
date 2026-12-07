@@ -88,3 +88,33 @@ func TestBlockTestAcceptsValidHeadAtConfiguredReorgLimit(t *testing.T) {
 	ethconfig.Defaults.Sync.MaxReorgDepth = 1
 	require.NoError(t, runEditedBlockTest(t, func(fixture, block map[string]any) {}))
 }
+
+func TestBlockTestAcceptsGenesisAsOnlyBlock(t *testing.T) {
+	require.NoError(t, runEditedBlockTest(t, func(fixture, block map[string]any) {
+		genesis := fixture["genesisBlockHeader"].(map[string]any)
+		fixture["blocks"] = []any{map[string]any{"rlp": fixture["genesisRLP"], "blockHeader": genesis}}
+		fixture["lastblockhash"] = genesis["hash"]
+		fixture["postState"] = fixture["pre"]
+	}))
+}
+
+func TestBlockTestRejectsWrongStateRootWithoutPostState(t *testing.T) {
+	err := runEditedBlockTest(t, func(fixture, block map[string]any) {
+		raw, err := hexutil.Decode(block["rlp"].(string))
+		require.NoError(t, err)
+		var b types.Block
+		require.NoError(t, rlp.DecodeBytes(raw, &b))
+		h := b.HeaderNoCopy()
+		h.Root = common.HexToHash("0x33")
+		raw, err = rlp.EncodeToBytes(&b)
+		require.NoError(t, err)
+		hash := h.Hash().Hex()
+		block["rlp"] = hexutil.Encode(raw)
+		header := block["blockHeader"].(map[string]any)
+		header["stateRoot"] = h.Root.Hex()
+		header["hash"] = hash
+		fixture["lastblockhash"] = hash
+		delete(fixture, "postState")
+	})
+	require.ErrorContains(t, err, "insertion into chain failed")
+}

@@ -305,9 +305,13 @@ func (bt *BlockTest) newTester(tb testing.TB) (*execmoduletester.ExecModuleTeste
 		execmoduletester.WithoutSystemContracts(),
 	}
 	if tb == nil {
+		pruneMode, err := prune.FromCli(cli.PruneModeFlag.Value, 0, 0, 0, 0)
+		if err != nil {
+			return nil, err
+		}
 		mOpts = append(mOpts,
 			execmoduletester.WithBatchSize(datasize.MustParseString(cli.BatchSizeFlag.Value)),
-			execmoduletester.WithPruneMode(prune.DefaultMode),
+			execmoduletester.WithPruneMode(pruneMode),
 			execmoduletester.WithDefaultStateCacheBudget(),
 		)
 	}
@@ -438,7 +442,7 @@ func (bt *BlockTest) RunCLI() error {
 
 func (bt *BlockTest) headIsPoSBlock(i int) bool {
 	h := bt.json.Blocks[i].BlockHeader
-	return h != nil && h.Hash == common.Hash(bt.json.BestBlock) && (h.Difficulty == nil || h.Difficulty.IsZero())
+	return h != nil && h.Hash == common.Hash(bt.json.BestBlock) && (h.Difficulty == nil || h.Difficulty.IsZero()) && !h.Number.IsZero()
 }
 
 // validateInView validates block i and checks the post-state in the view of its executed state.
@@ -467,6 +471,9 @@ func (bt *BlockTest) validateInView(m *execmoduletester.ExecModuleTester, i int,
 	if status != execmodule.ExecutionStatusSuccess {
 		return reject(fmt.Errorf("insert status %s", status))
 	}
+	if len(bt.json.Post) == 0 {
+		return bt.validateWithoutView(m, cb, reject, append(validBlocks, b))
+	}
 	checked := false
 	result, view, err := m.ExecModule.ValidateChainAndView(m.Ctx, cb, time.Hour, func(blockTx kv.TemporalTx, _ kv.TemporalGetter) error {
 		checked = true
@@ -478,16 +485,20 @@ func (bt *BlockTest) validateInView(m *execmoduletester.ExecModuleTester, i int,
 		if err := bt.validatePostState(state.New(state.NewHistoryReaderV3(blockTx, lastTxNum+1))); err != nil {
 			return fmt.Errorf("post state validation failed: %w", err)
 		}
-		return bt.validateImportedHeaders(blockTx, cb, append(validBlocks, b), m)
+		tip, _, err := m.BlockReader.BlockWithSenders(m.Ctx, blockTx, cb.Hash(), cb.NumberU64())
+		if err != nil {
+			return err
+		}
+		if tip == nil {
+			return fmt.Errorf("block #%v %x not in the state view", cb.Number(), cb.Hash())
+		}
+		return bt.validateImportedHeaders(blockTx, tip, append(validBlocks, b), m)
 	})
 	if err != nil {
 		return err
 	}
 	if result.ValidationStatus == execmodule.ExecutionStatusTooFarAway {
-		if err := m.InsertChain(&blockgen.ChainPack{Blocks: []*types.Block{cb}, Headers: []*types.Header{cb.Header()}, TopBlock: cb}); err != nil {
-			return reject(err)
-		}
-		return bt.validateCommitted(m, append(validBlocks, b))
+		return bt.commitHead(m, cb, reject, append(validBlocks, b))
 	}
 	if result.ValidationStatus != execmodule.ExecutionStatusSuccess {
 		return reject(fmt.Errorf("validation status %s: %s", result.ValidationStatus, result.ValidationError))
@@ -501,6 +512,38 @@ func (bt *BlockTest) validateInView(m *execmoduletester.ExecModuleTester, i int,
 		return errors.New("no state view of the last block")
 	}
 	return nil
+}
+
+// validateWithoutView validates cb as newPayload does, for a fixture without post-state assertions.
+func (bt *BlockTest) validateWithoutView(m *execmoduletester.ExecModuleTester, cb *types.Block, reject func(error) error, validBlocks []btBlock) error {
+	result, err := m.ValidateChain(m.Ctx, cb)
+	if err != nil {
+		return err
+	}
+	if result.ValidationStatus == execmodule.ExecutionStatusTooFarAway {
+		return bt.commitHead(m, cb, reject, validBlocks)
+	}
+	if result.ValidationStatus != execmodule.ExecutionStatusSuccess {
+		return reject(fmt.Errorf("validation status %s: %s", result.ValidationStatus, result.ValidationError))
+	}
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	parent, _, err := m.BlockReader.BlockWithSenders(m.Ctx, tx, cb.ParentHash(), cb.NumberU64()-1)
+	if err != nil {
+		return err
+	}
+	return bt.validateImportedHeaders(tx, parent, validBlocks, m)
+}
+
+// commitHead imports cb through the forkchoice path and checks the committed state.
+func (bt *BlockTest) commitHead(m *execmoduletester.ExecModuleTester, cb *types.Block, reject func(error) error, validBlocks []btBlock) error {
+	if err := m.InsertChain(&blockgen.ChainPack{Blocks: []*types.Block{cb}, Headers: []*types.Header{cb.Header()}, TopBlock: cb}); err != nil {
+		return reject(err)
+	}
+	return bt.validateCommitted(m, validBlocks)
 }
 
 // RunCLIWith is RunCLI with deliver importing the chain in place of the
