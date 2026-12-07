@@ -179,6 +179,7 @@ const (
 	VMErrorInvalidSubroutineEntry
 	VMErrorInvalidRetsub
 	VMErrorReturnStackExceeded
+	VMErrorCodeCodeChangeInDelegatedContext
 
 	// VMErrorCodeUnknown explicitly marks an error as unknown, this is useful when error is converted
 	// from an actual `error` in which case if the mapping is not known, we can use this value to indicate that.
@@ -192,6 +193,9 @@ func vmErrorCodeFromErr(err error) int {
 		// write protection from a dynamic gas function as "%w: %w" over ErrOutOfGas,
 		// so both match and write protection must take precedence.
 		return VMErrorCodeWriteProtection
+	case errors.Is(err, ErrCodeChangeInDelegatedContext):
+		// Checked before ErrOutOfGas for the same reason: SETCODEFROM halts from its dynamic gas function.
+		return VMErrorCodeCodeChangeInDelegatedContext
 	case errors.Is(err, ErrOutOfGas):
 		return VMErrorCodeOutOfGas
 	case errors.Is(err, ErrCodeStoreOutOfGas):

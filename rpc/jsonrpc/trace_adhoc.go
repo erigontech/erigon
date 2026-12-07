@@ -758,6 +758,9 @@ func parityTraceError(err error, builtin bool) string {
 	// Before out of gas: the interpreter wraps a dynamic gas error in vm.ErrOutOfGas.
 	case errors.Is(err, vm.ErrWriteProtection):
 		return "Mutable Call In Static Context"
+	// Parity has no label for this SETCODEFROM halt (EIP-8298), so it keeps the text of its own error.
+	case errors.Is(err, vm.ErrCodeChangeInDelegatedContext):
+		return vm.ErrCodeChangeInDelegatedContext.Error()
 	// EIP-170 names a code deposit failure, the code size limit included, as out of gas.
 	case errors.Is(err, vm.ErrOutOfGas), errors.Is(err, vm.ErrCodeStoreOutOfGas), errors.Is(err, vm.ErrMaxCodeSizeExceeded),
 		errors.Is(err, vm.ErrMaxInitCodeSizeExceeded), errors.Is(err, vm.ErrGasUintOverflow):
