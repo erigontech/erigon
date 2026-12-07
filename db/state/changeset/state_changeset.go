@@ -384,8 +384,9 @@ func ReadDiffSet(tx kv.Tx, blockNumber uint64, blockHash common.Hash) ([kv.Domai
 	return deserializeKeys(data), true, nil
 }
 
-// RewriteDiffSet drops entries in the selected steps and overlays the writer's
-// before-images. Other domains keep their on-disk encoding. A pruned block stays pruned.
+// RewriteDiffSet drops stored entries from each selected domain's first step through last.
+// It then merges all of the writer's before-images for that domain. The writer's value wins
+// when the key and step match. Other domains keep their on-disk encoding. A pruned block stays pruned.
 func RewriteDiffSet(tx kv.RwTx, blockNumber uint64, hash common.Hash, first map[kv.Domain]kv.Step, last kv.Step, writes *StateChangeSet) error {
 	var previous [][]byte
 	data, found, err := readDiffSetBytes(tx, blockNumber, hash, &previous)
@@ -452,7 +453,7 @@ func readDiffSetBytes(tx kv.Tx, blockNumber uint64, blockHash common.Hash, chunk
 	copy(key[8:], blockHash[:])
 	var val []byte
 	if chunks != nil {
-		*chunks = make([][]byte, 0, chunkCount)
+		*chunks = make([][]byte, chunkCount)
 	}
 	for i := range chunkCount {
 		binary.BigEndian.PutUint64(key[40:], i)
@@ -469,7 +470,7 @@ func readDiffSetBytes(tx kv.Tx, blockNumber uint64, blockHash common.Hash, chunk
 		start := len(val)
 		val = append(val, chunk...)
 		if chunks != nil {
-			*chunks = append(*chunks, val[start:])
+			(*chunks)[i] = val[start:]
 		}
 	}
 

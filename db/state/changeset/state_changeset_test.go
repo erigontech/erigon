@@ -17,6 +17,7 @@
 package changeset_test
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"testing"
@@ -262,6 +263,47 @@ func TestReadDiffSetHashes(t *testing.T) {
 	require.Empty(t, hashes)
 }
 
+func TestRewriteDiffSetReplacesSelectedSteps(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+	const block = 5
+	hash := common.Hash{5}
+	addEntries := func(diff *kv.DomainDiff, key string, values map[kv.Step]byte) {
+		for step, value := range values {
+			diff.DomainUpdate([]byte(key), step, []byte{value})
+		}
+	}
+
+	var stored, writes changeset.StateChangeSet
+	addEntries(&stored.Diffs[kv.ReceiptDomain], "a", map[kv.Step]byte{0: 10, 1: 11, 2: 12, 3: 13, 4: 14})
+	stored.Diffs[kv.AccountsDomain].DomainUpdate([]byte("a"), 1, []byte{9})
+	require.NoError(t, changeset.WriteDiffSet(tx, block, hash, &stored))
+
+	addEntries(&writes.Diffs[kv.ReceiptDomain], "b", map[kv.Step]byte{1: 21, 2: 22})
+	addEntries(&writes.Diffs[kv.ReceiptDomain], "a", map[kv.Step]byte{3: 23})
+	writes.Diffs[kv.AccountsDomain].DomainUpdate([]byte("a"), 1, []byte{99})
+	first := map[kv.Domain]kv.Step{kv.ReceiptDomain: 1}
+	require.NoError(t, changeset.RewriteDiffSet(tx, block, hash, first, 2, &writes))
+
+	diffs, found, err := changeset.ReadDiffSet(tx, block, hash)
+	require.NoError(t, err)
+	require.True(t, found)
+	var want kv.DomainDiff
+	addEntries(&want, "a", map[kv.Step]byte{0: 10, 3: 23, 4: 14})
+	addEntries(&want, "b", map[kv.Step]byte{1: 21, 2: 22})
+	require.Equal(t, want.GetDiffSet(), diffs[kv.ReceiptDomain])
+	require.Equal(t, stored.Diffs[kv.AccountsDomain].GetDiffSet(), diffs[kv.AccountsDomain])
+}
+
+func TestRewriteDiffSetSkipsPrunedBlock(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+	var writes changeset.StateChangeSet
+	writes.Diffs[kv.ReceiptDomain].DomainUpdate([]byte{1}, 0, []byte{1})
+	require.NoError(t, changeset.RewriteDiffSet(tx, 1, common.Hash{1}, map[kv.Domain]kv.Step{kv.ReceiptDomain: 0}, 0, &writes))
+	rows, err := tx.Count(kv.ChangeSets3)
+	require.NoError(t, err)
+	require.Zero(t, rows)
+}
+
 func TestClearDomainDiffsKeepsFrozenStepsAndOtherDomains(t *testing.T) {
 	_, tx := mdbxtest.NewTestTx(t)
 	key := []byte{0}
@@ -269,6 +311,7 @@ func TestClearDomainDiffsKeepsFrozenStepsAndOtherDomains(t *testing.T) {
 	block.Diffs[kv.RCacheDomain].DomainUpdate(key, 0, []byte{1})
 	frozen := block.Diffs[kv.RCacheDomain].GetDiffSet()
 	block.Diffs[kv.RCacheDomain].DomainUpdate(key, 1, make([]byte, 2*changeset.DiffChunkLen))
+	block.Diffs[kv.RCacheDomain].DomainUpdate(key, 2, []byte{3})
 	block.Diffs[kv.ReceiptDomain].DomainUpdate(key, 1, []byte{2})
 	hashes := []common.Hash{{1}, {2}}
 	for _, hash := range hashes {
@@ -286,6 +329,23 @@ func TestClearDomainDiffsKeepsFrozenStepsAndOtherDomains(t *testing.T) {
 	rows, err := tx.Count(kv.ChangeSets3)
 	require.NoError(t, err)
 	require.EqualValues(t, 4, rows, "one count and one chunk per block after clearing the large value")
+}
+
+func TestClearDomainDiffsCanceled(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+	hash := common.Hash{1}
+	var stored changeset.StateChangeSet
+	stored.Diffs[kv.ReceiptDomain].DomainUpdate([]byte{1}, 0, []byte{1})
+	require.NoError(t, changeset.WriteDiffSet(tx, 1, hash, &stored))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := changeset.ClearDomainDiffs(ctx, tx, map[kv.Domain]kv.Step{kv.ReceiptDomain: 0})
+	require.ErrorIs(t, err, context.Canceled)
+	diffs, found, err := changeset.ReadDiffSet(tx, 1, hash)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, stored.Diffs[kv.ReceiptDomain].GetDiffSet(), diffs[kv.ReceiptDomain])
 }
 
 func TestClearDomainDiffsWithLegacyChunkSize(t *testing.T) {
