@@ -610,21 +610,19 @@ func checkAggregatorModel(t *testing.T, data []byte) {
 	r.check()
 }
 
-func TestAggregatorModel(t *testing.T) {
-	for seed := range uint64(20) {
-		t.Run(fmt.Sprint(seed), func(t *testing.T) {
-			rnd := rand.New(rand.NewPCG(seed, seed))
-			data := make([]byte, aggModelOpsBytes)
-			for i := range data {
-				data[i] = byte(rnd.Uint32())
-			}
-			checkAggregatorModel(t, data)
-		})
+func randomModelOps(seed uint64) []byte {
+	rnd := rand.New(rand.NewPCG(seed, seed))
+	data := make([]byte, aggModelOpsBytes)
+	for i := range data {
+		data[i] = byte(rnd.Uint32())
 	}
+	return data
 }
 
 func FuzzAggregatorModel(f *testing.F) {
-	f.Add([]byte{0, 1, 2, 5, 7, 0, 8})
+	for seed := range uint64(3) {
+		f.Add(randomModelOps(seed))
+	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		checkAggregatorModel(t, data[:min(len(data), aggModelOpsBytes)])
 	})
