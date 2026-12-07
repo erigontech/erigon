@@ -323,7 +323,7 @@ func TestEndpointStops(t *testing.T) {
 // of their ends for malformed requests from another.
 func TestUncertifiedClientsShareWarnings(t *testing.T) {
 	logger := log.New()
-	records := make(chan *log.Record, 2*refusalWarnings)
+	records := make(chan *log.Record, 1)
 	logger.SetHandler(log.ChannelHandler(records))
 	admission := DefaultAdmission
 	admission.Malformed = 1
