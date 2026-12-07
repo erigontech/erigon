@@ -1435,9 +1435,7 @@ func rlpFromBinaryTxn(binaryTxn []byte) []byte {
 	if len(binaryTxn) == 0 || binaryTxn[0] >= 0x80 {
 		return binaryTxn
 	}
-	wrapped := make([]byte, rlp.StringLen(binaryTxn))
-	rlp.EncodeStringToBuf(binaryTxn, wrapped)
-	return wrapped
+	return appendRlpFromBinaryTxn(nil, binaryTxn)
 }
 
 // BinaryFromStoredTxn is the inverse of rlpFromBinaryTxn: it returns the binary (canonical
@@ -1463,6 +1461,24 @@ func BinaryFromStoredTxn(stored []byte) ([]byte, error) {
 		return nil, err
 	}
 	return binary, nil
+}
+
+func AppendRlpFromStoredTxn(dst, stored []byte) ([]byte, error) {
+	binary, err := BinaryFromStoredTxn(stored)
+	if err != nil {
+		return dst, err
+	}
+	if stored[0] >= 0x80 {
+		return append(dst, stored...), nil
+	}
+	return appendRlpFromBinaryTxn(dst, binary), nil
+}
+
+func appendRlpFromBinaryTxn(dst, binaryTxn []byte) []byte {
+	n := len(dst)
+	dst = append(dst, make([]byte, rlp.StringLen(binaryTxn))...)
+	rlp.EncodeStringToBuf(binaryTxn, dst[n:])
+	return dst
 }
 
 // txnFieldCount is how many RLP fields each transaction type carries. An unknown type is not
