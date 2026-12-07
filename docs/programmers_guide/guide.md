@@ -164,7 +164,8 @@ Let's say that we would like to split the ordered sequence of 32 key-value pairs
 would then like to compute the hashes (there might be more than one hash per chunk) of each chunk separately. After
 that, we would like to combine the hashes of the chunks into the root hash.
 
-The following opcodes describe each chunk and how to combine chunks in the retired trie builder's design.
+The retired trie builder used a sequence of opcodes to describe each chunk and how to combine the chunks.
+This sequence was called *structural information*.
 The model below treats every child reference as a hash. Its `LEAFHASH`, `EXTENSIONHASH`, and `BRANCHHASH` operations
 leave the corresponding node stack entry empty. In the implementation, branches and extensions embedded a child's
 RLP encoding when it was shorter than 32 bytes. A hash-only operation could keep such a node in memory.
@@ -320,7 +321,8 @@ We can think of a multiproof as the combination of 3 things:
 
 ### Generating the structural information from the sequence of keys
 
-In order to devise an algorithm for generating the structural information, we return to this picture
+The example below shows how the retired trie builder generated the opcode sequence from sorted keys.
+
 ![prefix_groups_3](prefix_groups_3.png)
 To regenerate this picture, run `go run cmd/pics/pics.go -pic prefix_groups_3`
 

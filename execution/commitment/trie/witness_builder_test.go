@@ -3,11 +3,13 @@ package trie
 import (
 	"bytes"
 	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment/witness/opstream"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -61,6 +63,17 @@ func TestBlockWitnessBlindedBranch(t *testing.T) {
 	retain.AddKey([]byte{0x20})
 	witness, err := state.ExtractWitness(false, retain)
 	require.NoError(t, err)
+	var extensionAboveHash bool
+	for i := 1; i < len(witness.Operators); i++ {
+		_, hash := witness.Operators[i-1].(*opstream.OperatorHash)
+		_, extension := witness.Operators[i].(*opstream.OperatorExtension)
+		if hash && extension {
+			extensionAboveHash = true
+			break
+		}
+	}
+	require.True(t, extensionAboveHash, "expected an extension above a hash-only child")
+
 	rebuilt, err := BuildTrieFromWitness(witness, false)
 	require.NoError(t, err)
 
@@ -151,6 +164,11 @@ func TestBlockWitnessEmbeddedStorageRoot(t *testing.T) {
 			}
 			wantStateRoot := state.Hash()
 			wantAccount, _ := state.GetAccount([]byte{accountKey})
+			nodes, err := state.RLPEncode()
+			require.NoError(t, err)
+			require.True(t, slices.ContainsFunc(nodes, func(node []byte) bool {
+				return len(node) < length.Hash && crypto.Keccak256Hash(node) == wantAccount.Root
+			}), "expected the storage root to encode to fewer than 32 bytes")
 
 			witness, err := state.ExtractWitness(false, nil)
 			if err != nil {
@@ -183,15 +201,77 @@ func TestBlockWitnessEmbeddedStorageRoot(t *testing.T) {
 	}
 }
 
+func TestBlockWitnessCodeWithoutStorage(t *testing.T) {
+	accountKey := []byte{0xab}
+	code := []byte{0x60, 0x00}
+	state := newEmpty()
+	account := accounts.NewAccount()
+	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
+	state.UpdateAccount(accountKey, &account)
+	require.NoError(t, state.UpdateAccountCode(accountKey, code))
+	wantRoot := state.Hash()
+
+	retain := NewRetainList(0)
+	retain.AddKey(accountKey)
+	for _, tc := range []struct {
+		name     string
+		retain   RetainDecider
+		wantCode []byte
+	}{
+		{"full code", nil, code},
+		{"blinded code", retain, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			witness, err := state.ExtractWitness(false, tc.retain)
+			require.NoError(t, err)
+			rebuilt, err := BuildTrieFromWitness(witness, false)
+			require.NoError(t, err)
+			require.Equal(t, wantRoot, rebuilt.Hash())
+
+			gotCode, resolved := rebuilt.GetAccountCode(accountKey)
+			require.Equal(t, tc.wantCode != nil, resolved)
+			require.Equal(t, tc.wantCode, gotCode)
+			size, resolved := rebuilt.GetAccountCodeSize(accountKey)
+			require.True(t, resolved)
+			require.Equal(t, len(code), size)
+			slot, resolved := rebuilt.Get(append(accountKey, 0x10))
+			require.True(t, resolved)
+			require.Nil(t, slot)
+		})
+	}
+}
+
+func TestBlockWitnessEmptyTrie(t *testing.T) {
+	witness, err := newEmpty().ExtractWitness(false, nil)
+	require.NoError(t, err)
+	require.Empty(t, witness.Operators)
+	rebuilt, err := BuildTrieFromWitness(witness, false)
+	require.NoError(t, err)
+	require.Equal(t, empty.RootHash, rebuilt.Hash())
+	value, resolved := rebuilt.Get([]byte{0x10})
+	require.True(t, resolved)
+	require.Nil(t, value)
+}
+
 func TestBuildTrieFromWitnessRejectsMalformedOperators(t *testing.T) {
 	for name, operators := range map[string][]opstream.WitnessOperator{
+		"unknown operator":  {nil},
 		"empty branch mask": {&opstream.OperatorBranch{}},
 		"branch missing one of two children": {
 			&opstream.OperatorHash{},
 			&opstream.OperatorBranch{Mask: 0b11},
 		},
 		"extension without a child": {&opstream.OperatorExtension{Key: []byte{1}}},
+		"extension above a leaf": {
+			&opstream.OperatorLeafValue{Key: []byte{1, 16}, Value: []byte{1}},
+			&opstream.OperatorExtension{Key: []byte{1}},
+		},
 		"account missing code": {
+			&opstream.OperatorEmptyRoot{},
+			&opstream.OperatorLeafAccount{Key: []byte{1, 16}, Balance: new(big.Int), HasCode: true, HasStorage: true},
+		},
+		"account with a leaf in the code slot": {
+			&opstream.OperatorLeafValue{Key: []byte{1, 16}, Value: []byte{1}},
 			&opstream.OperatorEmptyRoot{},
 			&opstream.OperatorLeafAccount{Key: []byte{1, 16}, Balance: new(big.Int), HasCode: true, HasStorage: true},
 		},
