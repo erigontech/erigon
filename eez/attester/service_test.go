@@ -707,6 +707,47 @@ func TestFramesWithoutAnOperation(t *testing.T) {
 	require.Equal(t, refused+2, rejections(codes.Unimplemented).GetValueUint64())
 }
 
+// TestOperationsOutsideTheSession: on a bound stream, an operation of
+// another session or epoch is refused PERMISSION_DENIED without the envelope
+// and counted as malformed; one with a session id not of 32 bytes,
+// INVALID_ARGUMENT.
+func TestOperationsOutsideTheSession(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-mixed-774")
+	ss := newSession(t, w)
+	ready, _ := ss.handle(t.Context(), w.begin(t))
+	require.NotNil(t, ready.GetReady())
+	other := bytes.Clone(ready.SessionId)
+	other[0] ^= 1
+	// Taken before the refusals, so reading the limiter at it adds no refill.
+	now := time.Now()
+	frames := []*provepb.ClientFrame{
+		{Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{}}},
+		{Kind: &provepb.ClientFrame_Finalize{Finalize: &provepb.Finalize{}}},
+		{Kind: &provepb.ClientFrame_Rewind{Rewind: &provepb.Rewind{}}},
+		{Kind: &provepb.ClientFrame_Cancel{Cancel: &provepb.Cancel{}}},
+	}
+	for i, f := range frames {
+		for _, tc := range []struct {
+			id    []byte
+			epoch uint64
+			code  codes.Code
+		}{
+			{other, 1, codes.PermissionDenied},
+			{ready.SessionId, 2, codes.PermissionDenied},
+			{ready.SessionId[:31], 1, codes.InvalidArgument},
+		} {
+			f.SessionId, f.Epoch = tc.id, tc.epoch
+			r, done := ss.handle(t.Context(), f)
+			require.False(t, done)
+			require.Equal(t, int32(tc.code), r.GetRejected().GetCode(), "%s epoch %d", phase(f), tc.epoch)
+			require.Empty(t, r.SessionId)
+			if i == 0 && tc.code == codes.PermissionDenied {
+				require.False(t, full(ss.client.client.malformed, now), "PERMISSION_DENIED counts as malformed")
+			}
+		}
+	}
+}
+
 // TestRefusalWarningsAreBounded: a client's refusals log as warnings at a
 // bounded rate, the rest at debug.
 func TestRefusalWarningsAreBounded(t *testing.T) {
