@@ -456,6 +456,10 @@ func TestBranchPrefetcherHandOverWhileReading(t *testing.T) {
 			}
 		})
 	}
+	held := make([][]byte, len(keys))
+	for i, k := range keys {
+		held[i], _, _ = old.get(k)
+	}
 	old.recycle()
 	next := newPrefetchRecords()
 	for i, k := range keys {
@@ -463,6 +467,9 @@ func TestBranchPrefetcherHandOverWhileReading(t *testing.T) {
 	}
 	close(stop)
 	readers.Wait()
+	for i, data := range held {
+		require.Equal(t, []byte{byte(i)}, data, "a record read before the hand-over keeps its bytes")
+	}
 }
 
 func TestStopKeepsPublishedParentRecords(t *testing.T) {
