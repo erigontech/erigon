@@ -662,21 +662,20 @@ func recentRootsUnusable(roots []protocol.RecentRootReference, slot uint64) bool
 }
 
 // invalidateFrames drops expired transactions and parks those whose validation may be stale.
+// Announcements carry no code or storage; the affected values are read through view.
 // The caller holds the pool lock; revalidateFrames performs the EVM work later.
-func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*metaTxn {
+func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch, view kvcache.CacheView) ([]*metaTxn, error) {
 	head := changes.ChangeBatch[len(changes.ChangeBatch)-1]
 	if len(p.all.senderIDFrameTxn) == 0 {
-		return nil
+		return nil, nil
 	}
 	blockTime := head.BlockTime
 	// Expiry uses the same block time as validation.
 	pendingTime := max(blockTime+p.chainConfig.SecondsPerSlot(), uint64(time.Now().Unix()))
 	pendingSlot := protocol.FrameValidationSlot(head.SlotNumber)
 	touched := make(map[common.Address]struct{})
-	codeAllowedAfterChange := make(map[common.Address]bool)
+	codeRemoved := make(map[common.Address]bool) // code changes; true when the last one removed the account
 	accountChanges := make(map[common.Address][]byte)
-	nonceSlots := make(map[common.Hash]struct{})
-	rootSlots := make(map[common.Hash]struct{})
 	activationCrossedBack := p.bogotaActivationAfter(changes).crossedBack
 	for _, batch := range changes.ChangeBatch {
 		for _, change := range batch.Changes {
@@ -684,26 +683,39 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 			touched[address] = struct{}{}
 			switch change.Action {
 			case remoteproto.Action_CODE, remoteproto.Action_UPSERT_CODE:
-				codeAllowedAfterChange[address] = types.EcrecoverCodeAllowed(change.Code)
+				codeRemoved[address] = false
 			case remoteproto.Action_REMOVE:
-				codeAllowedAfterChange[address] = true
+				codeRemoved[address] = true
 			}
 			if change.Action == remoteproto.Action_UPSERT || change.Action == remoteproto.Action_UPSERT_CODE {
 				accountChanges[address] = change.Data
 			}
-			var slots map[common.Hash]struct{}
-			switch {
-			case address == types.FrameNonceManager:
-				slots = nonceSlots
-			case address == types.FrameRecentRootVerifier:
-				slots = rootSlots
-			default:
-				continue
-			}
-			for _, storage := range change.StorageChanges {
-				slots[gointerfaces.ConvertH256ToHash(storage.Location)] = struct{}{}
-			}
 		}
+	}
+	_, nonceManagerChanged := touched[types.FrameNonceManager]
+	_, rootVerifierChanged := touched[types.FrameRecentRootVerifier]
+	codeAllowed := make(map[common.Address]bool)
+	codeAllowedAfterChange := func(address common.Address) (allowed, changed bool, err error) {
+		removed, changed := codeRemoved[address]
+		if !changed {
+			return false, false, nil
+		}
+		if allowed, ok := codeAllowed[address]; ok {
+			return allowed, true, nil
+		}
+		allowed = removed
+		if !removed {
+			code, err := view.GetCode(address[:])
+			if err != nil {
+				return false, false, err
+			}
+			allowed = types.EcrecoverCodeAllowed(code)
+		}
+		codeAllowed[address] = allowed
+		return allowed, true, nil
+	}
+	storage := func(address common.Address, slot common.Hash) ([]byte, error) {
+		return view.Get(append(address[:], slot[:]...))
 	}
 	var parked []*metaTxn
 	for _, mt := range p.all.senderIDFrameTxn {
@@ -736,7 +748,6 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 			p.discardLocked(mt, txpoolcfg.FrameStateChanged)
 			continue
 		}
-		keyedNonce := !frame.UsesLegacyNonce()
 		// Helpers depend on every code change; signers depend only on whether their
 		// code is allowed. Keep these dependencies separate so an address used in both
 		// roles still triggers revalidation on every code change.
@@ -747,20 +758,17 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 			if dependency == frame.SenderAddress || dependency == previous.Payer {
 				_, changed = touched[dependency]
 			} else {
-				_, changed = codeAllowedAfterChange[dependency]
+				_, changed = codeRemoved[dependency]
 			}
 			if changed {
 				affected = true
 				break
 			}
 		}
-		if !affected {
-			for _, signer := range previous.Signers {
-				if allowed, changed := codeAllowedAfterChange[signer.Address]; changed && allowed != signer.CodeAllowed {
-					affected = true
-					break
-				}
-			}
+		for i := 0; !affected && i < len(previous.Signers); i++ {
+			// A failed read parks the frame: a remote pool cannot read code announced before its commit.
+			allowed, changed, err := codeAllowedAfterChange(previous.Signers[i].Address)
+			affected = err != nil || changed && allowed != previous.Signers[i].CodeAllowed
 		}
 		if !affected {
 			for _, dependency := range previous.CreationNonces {
@@ -775,17 +783,30 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 				}
 			}
 		}
-		if !affected && keyedNonce && len(nonceSlots) > 0 {
-			affected = slices.ContainsFunc(frame.NonceKeys, func(key uint256.Int) bool {
-				_, changed := nonceSlots[types.FrameNonceSlot(frame.SenderAddress, key)]
-				return changed
-			})
+		if nonceManagerChanged && !frame.UsesLegacyNonce() {
+			// Validation requires each key's sequence to equal the nonce; a single-use key must be unused.
+			var expected uint64
+			if !frame.UsesSingleUseNonce() {
+				expected = frame.Nonce
+			}
+			for i := 0; !affected && i < len(frame.NonceKeys); i++ {
+				v, err := storage(types.FrameNonceManager, types.FrameNonceSlot(frame.SenderAddress, frame.NonceKeys[i]))
+				if err != nil {
+					return nil, err
+				}
+				var sequence uint256.Int
+				sequence.SetBytes(v)
+				affected = !sequence.IsUint64() || sequence.Uint64() != expected
+			}
 		}
-		if !affected && len(rootSlots) > 0 {
-			affected = slices.ContainsFunc(roots, func(ref protocol.RecentRootReference) bool {
-				_, changed := rootSlots[ref.StorageKey]
-				return changed
-			})
+		if rootVerifierChanged {
+			for i := 0; !affected && i < len(roots); i++ {
+				v, err := storage(types.FrameRecentRootVerifier, roots[i].StorageKey)
+				if err != nil {
+					return nil, err
+				}
+				affected = common.BytesToHash(v) != roots[i].EntryHash
+			}
 		}
 		if !affected {
 			continue
@@ -793,7 +814,7 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 		p.parkFrameLocked(mt, "frame validation pending")
 		parked = append(parked, mt)
 	}
-	return parked
+	return parked, nil
 }
 
 // revalidateFrames simulates parked transactions outside the pool lock. Results

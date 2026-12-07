@@ -645,6 +645,9 @@ func New(
 
 	backend.stateDiffClient = direct.NewStateDiffClientDirect(backend.kvRPC)
 
+	execmoduleCache := &execmodule.Cache{}
+	execmoduleCache.SetPublishedSD(backend.notifications.Events.LatestSD)
+
 	var txnProvider txnprovider.TxnProvider
 	var blobGetter txpool.BlobGetter
 	if config.TxPool.Disable {
@@ -661,7 +664,7 @@ func New(
 			ctx,
 			config.TxPool,
 			backend.chainDB,
-			kvcache.NewLatestBatchCache(),
+			execmoduleCache,
 			sentries,
 			backend.stateDiffClient,
 			blockBuilderNotifyNewTxns,
@@ -676,8 +679,6 @@ func New(
 		blobGetter = backend.txPool
 	}
 
-	execmoduleCache := &execmodule.Cache{}
-	execmoduleCache.SetPublishedSD(backend.notifications.Events.LatestSD)
 	var rpcStateCache kvcache.Cache = execmoduleCache
 	if options.rpcStateCacheDecorator != nil {
 		rpcStateCache = options.rpcStateCacheDecorator(rpcStateCache)

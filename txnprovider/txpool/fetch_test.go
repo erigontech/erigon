@@ -510,7 +510,6 @@ func TestFetchRevalidatesFramesAfterFailedStateChange(t *testing.T) {
 	unwind.ChangeBatch[0].SlotNumber = common.NewUint64(11)
 	unwind.ChangeBatch[0].Changes = []*remoteproto.AccountChange{{
 		Address: gointerfaces.ConvertAddressToH160(types.FrameRecentRootVerifier), Action: remoteproto.Action_STORAGE,
-		StorageChanges: []*remoteproto.StorageChange{{Location: gointerfaces.ConvertHashToH256(frame.frameValidation.RecentRoots[0].StorageKey)}},
 	}}
 	reads := 0
 	pool._chainDB = stateReadHookDB{pool._chainDB, func() error {

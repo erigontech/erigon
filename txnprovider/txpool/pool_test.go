@@ -177,7 +177,7 @@ func newTestPoolWithFundedSender(t *testing.T, codeHash accounts.CodeHash, confi
 	if codeHash == testDelegation.Hash {
 		funded := change.ChangeBatch[0].Changes[0]
 		funded.Action = remoteproto.Action_UPSERT_CODE
-		funded.Code = testDelegation.Bytes
+		writeCoreCode(t, pool, sender, testDelegation.Bytes)
 	}
 	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 
@@ -565,12 +565,6 @@ func TestBogotaRefreshesSenderCodeFromCommittedState(t *testing.T) {
 }
 
 func TestBogotaEvictsTransactionsFromAdoptedSender(t *testing.T) {
-	for _, action := range []remoteproto.Action{remoteproto.Action_UPSERT_CODE, remoteproto.Action_CODE} {
-		t.Run(action.String(), func(t *testing.T) { testBogotaEvictsAdoptedSender(t, action) })
-	}
-}
-
-func testBogotaEvictsAdoptedSender(t *testing.T, action remoteproto.Action) {
 	config := *chain.AllProtocolChanges
 	config.BogotaTime = common.NewUint64(0)
 	ctx, pool, poolDB, coreDB, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, &config)
@@ -585,14 +579,12 @@ func testBogotaEvictsAdoptedSender(t *testing.T, action remoteproto.Action) {
 		account := accounts.Account{Balance: *uint256.NewInt(common.Ether), CodeHash: accounts.NewCode(code).Hash}
 		data := accounts.SerialiseV3(&account)
 		writeTestSenderState(t, ctx, coreDB, log.New(), sender, data, version)
-		if action == remoteproto.Action_CODE {
-			data = nil
-		}
+		writeCoreCode(t, pool, sender, code)
 		change := &remoteproto.StateChangeBatch{
 			StateVersionId: version, PendingBlockBaseFee: 1, BlockGasLimit: 1_000_000,
 			ChangeBatch: []*remoteproto.StateChange{{
 				Direction: direction, BlockHeight: height, BlockHash: gointerfaces.ConvertHashToH256(common.Hash{byte(height)}),
-				Changes: []*remoteproto.AccountChange{{Action: action, Address: gointerfaces.ConvertAddressToH160(sender), Data: data, Code: code}},
+				Changes: []*remoteproto.AccountChange{{Action: remoteproto.Action_UPSERT_CODE, Address: gointerfaces.ConvertAddressToH160(sender), Data: data}},
 			}},
 		}
 		require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
@@ -656,7 +648,6 @@ func TestOnNewBlockLimitsNewlyDelegatedSender(t *testing.T) {
 			BlockHash:   gointerfaces.ConvertHashToH256(common.Hash{1}),
 			Changes: []*remoteproto.AccountChange{{
 				Action:  remoteproto.Action_UPSERT_CODE,
-				Code:    testDelegation.Bytes,
 				Address: gointerfaces.ConvertAddressToH160(sender),
 				Data:    accounts.SerialiseV3(&account),
 			}},

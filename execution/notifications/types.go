@@ -72,18 +72,10 @@ func stateChangeForHeader(h *types.Header) StateChange {
 
 // AccountChange holds a single account's state change.
 type AccountChange struct {
-	Address        common.Address
-	Incarnation    uint64
-	Action         Action
-	Data           []byte
-	Code           []byte
-	StorageChanges []StorageChange
-}
-
-// StorageChange holds a single storage slot change.
-type StorageChange struct {
-	Location common.Hash
-	Data     []byte
+	Address     common.Address
+	Incarnation uint64
+	Action      Action
+	Data        []byte
 }
 
 // BlockBatchNotification holds a batch in native Go types before protobuf conversion.
@@ -156,24 +148,11 @@ func (sc *StateChange) ToProto() *remoteproto.StateChange {
 
 // ToProto converts an AccountChange to its protobuf representation.
 func (ac *AccountChange) ToProto() *remoteproto.AccountChange {
-	proto := &remoteproto.AccountChange{
+	return &remoteproto.AccountChange{
 		Address:     gointerfaces.ConvertAddressToH160(ac.Address),
 		Incarnation: ac.Incarnation,
 		Action:      actionToProto(ac.Action),
 		Data:        ac.Data,
-		Code:        ac.Code,
-	}
-	for i := range ac.StorageChanges {
-		proto.StorageChanges = append(proto.StorageChanges, ac.StorageChanges[i].ToProto())
-	}
-	return proto
-}
-
-// ToProto converts a StorageChange to its protobuf representation.
-func (sc *StorageChange) ToProto() *remoteproto.StorageChange {
-	return &remoteproto.StorageChange{
-		Location: gointerfaces.ConvertHashToH256(sc.Location),
-		Data:     sc.Data,
 	}
 }
 

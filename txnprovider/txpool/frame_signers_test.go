@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -126,18 +127,23 @@ func TestFramePoolSignerCodeClass(t *testing.T) {
 			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
 			backend.calls = nil
 			backend.valid = false
+			headCode := tc.code
 			change := newBlockChangeForAccounts(common.Hash{1}, 0)
 			if tc.unwind {
 				change.ChangeBatch[0].Direction = remoteproto.Direction_UNWIND
 			}
-			change.ChangeBatch[0].Changes = []*remoteproto.AccountChange{{Address: signer.Address, Action: tc.action, Code: tc.code}}
+			change.ChangeBatch[0].Changes = []*remoteproto.AccountChange{{Address: signer.Address, Action: tc.action}}
 			if tc.reapply {
+				headCode = []byte{0}
 				change.ChangeBatch = append(change.ChangeBatch, &remoteproto.StateChange{
 					BlockHeight: 1,
 					BlockHash:   gointerfaces.ConvertHashToH256(common.Hash{2}),
 					Direction:   remoteproto.Direction_FORWARD,
-					Changes:     []*remoteproto.AccountChange{{Address: signer.Address, Action: remoteproto.Action_CODE, Code: []byte{0}}},
+					Changes:     []*remoteproto.AccountChange{{Address: signer.Address, Action: remoteproto.Action_CODE}},
 				})
+			}
+			if len(headCode) > 0 {
+				writeCoreCode(t, pool, address, headCode)
 			}
 			require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 			if tc.wantRevalidation {
@@ -175,8 +181,9 @@ func TestFramePoolSignerRevalidationLimit(t *testing.T) {
 	}
 	dependency.Address = gointerfaces.ConvertAddressToH160(full)
 	backend.calls = nil
+	writeCoreCode(t, pool, changing, []byte{0})
 	change := newBlockChangeForAccounts(common.Hash{1}, 0)
-	change.ChangeBatch[0].Changes = []*remoteproto.AccountChange{{Address: gointerfaces.ConvertAddressToH160(changing), Action: remoteproto.Action_CODE, Code: []byte{0}}}
+	change.ChangeBatch[0].Changes = []*remoteproto.AccountChange{{Address: gointerfaces.ConvertAddressToH160(changing), Action: remoteproto.Action_CODE}}
 	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 	require.Equal(t, []common.Hash{last.IDHash}, backend.calls)
 	require.NotContains(t, pool.byHash, string(last.IDHash[:]))
@@ -185,4 +192,28 @@ func TestFramePoolSignerRevalidationLimit(t *testing.T) {
 	known, err := pool.IdHashKnown(nil, last.IDHash[:])
 	require.NoError(t, err)
 	require.True(t, known, "a signer-limit rejection during revalidation must suppress another fetch")
+}
+
+func TestFramePoolParksSignerWhenAnnouncedCodeIsNotCommitted(t *testing.T) {
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.BogotaTime = common.NewUint64(0)
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, cfg)
+	address := common.Address{9}
+	signer := &remoteproto.FrameSignerDependency{Address: gointerfaces.ConvertAddressToH160(address), CodeAllowed: true}
+	backend := &frameValidationBackend{payer: sender, balance: 100_000_000, valid: true, signers: []*remoteproto.FrameSignerDependency{signer}}
+	pool.ethBackend = backend
+	slot := framePoolSlot(t, sender, 1, 2)
+	var txns TxnSlots
+	txns.Append(slot, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+	backend.calls = nil
+
+	// The announced account names code that the database does not hold yet.
+	account := accounts.Account{CodeHash: accounts.InternCodeHash(crypto.Keccak256Hash([]byte{1}))}
+	change := newBlockChangeForAccounts(common.Hash{1}, 0)
+	change.ChangeBatch[0].Changes = []*remoteproto.AccountChange{{Address: signer.Address, Action: remoteproto.Action_UPSERT_CODE, Data: accounts.SerialiseV3(&account)}}
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	require.Equal(t, []common.Hash{slot.IDHash}, backend.calls)
 }

@@ -78,7 +78,6 @@ func TestCodeAdoptionOnNewHeadAndDuringCatchup(t *testing.T) {
 	m.ExecModule.WaitIdle(ctx)
 	batch := waitForBatch(pack.Blocks[0].Hash())
 	announced := requireAccountChanges(t, batch, adopters[0], remoteproto.Action_UPSERT_CODE)[0]
-	require.Equal(t, adopted, announced.Code)
 	require.NoError(t, m.DB.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
 		data, _, err := tx.GetLatest(kv.AccountsDomain, adopters[0][:], kv.GetLatestOptions{})
 		require.NoError(t, err)

@@ -46,6 +46,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/kvcache"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
@@ -423,7 +424,7 @@ func TestFramePoolNewlyDelegatedSender(t *testing.T) {
 			funded := change.ChangeBatch[0].Changes[0]
 			funded.Action = remoteproto.Action_UPSERT_CODE
 			funded.Data = accounts.SerialiseV3(&account)
-			funded.Code = testDelegation.Bytes
+			writeCoreCode(t, pool, sender, testDelegation.Bytes)
 			require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 
 			require.Len(t, pool.byHash, 1)
@@ -2628,12 +2629,10 @@ func TestFramePoolRevalidationAllowsResubmission(t *testing.T) {
 			case "payer balance":
 				backend.balance = 1
 			}
-			pool.lock.Lock()
-			pending := pool.invalidateFrames(&remoteproto.StateChangeBatch{ChangeBatch: []*remoteproto.StateChange{{Changes: []*remoteproto.AccountChange{{
+			pending := invalidateFrames(t, pool, &remoteproto.StateChangeBatch{ChangeBatch: []*remoteproto.StateChange{{Changes: []*remoteproto.AccountChange{{
 				Address: gointerfaces.ConvertAddressToH160(sender), Action: remoteproto.Action_STORAGE,
 			}}}}})
 			generation := pool.stateGeneration
-			pool.lock.Unlock()
 			require.NoError(t, pool.revalidateFrames(ctx, pending, generation, pool.stateBlockHash))
 			require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
 			require.Empty(t, pool.frameReservations)
@@ -2743,13 +2742,10 @@ func TestFramePoolRevalidationNonceManager(t *testing.T) {
 				if tc.otherSender {
 					nonceSender = common.Address{2}
 				}
-				location := types.FrameNonceSlot(nonceSender, *uint256.NewInt(tc.key))
-				change.StorageChanges = []*remoteproto.StorageChange{{Location: gointerfaces.ConvertHashToH256(location)}}
+				writeCoreStorage(t, pool, types.FrameNonceManager, types.FrameNonceSlot(nonceSender, *uint256.NewInt(tc.key)), []byte{1})
 			}
-			pool.lock.Lock()
-			pending := pool.invalidateFrames(&remoteproto.StateChangeBatch{ChangeBatch: []*remoteproto.StateChange{{Direction: tc.direction, Changes: []*remoteproto.AccountChange{change}}}})
+			pending := invalidateFrames(t, pool, &remoteproto.StateChangeBatch{ChangeBatch: []*remoteproto.StateChange{{Direction: tc.direction, Changes: []*remoteproto.AccountChange{change}}}})
 			generation := pool.stateGeneration
-			pool.lock.Unlock()
 			require.NoError(t, pool.revalidateFrames(ctx, pending, generation, pool.stateBlockHash))
 			if tc.revalidate {
 				require.Equal(t, []common.Hash{slot.IDHash}, backend.calls)
@@ -2759,6 +2755,91 @@ func TestFramePoolRevalidationNonceManager(t *testing.T) {
 				require.Empty(t, backend.calls)
 				require.Contains(t, pool.byHash, string(slot.IDHash[:]))
 				require.Equal(t, slot.Txn.(*types.FrameTransaction).Fees.MaxFee, pool.frameReservations[backend.payer].cost)
+			}
+		})
+	}
+}
+
+func invalidateFrames(t *testing.T, pool *TxPool, changes *remoteproto.StateChangeBatch) []*metaTxn {
+	t.Helper()
+	coreDB, cache := pool.chainDB()
+	tx, err := coreDB.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	view, err := cache.View(t.Context(), tx)
+	require.NoError(t, err)
+	pool.lock.Lock()
+	defer pool.lock.Unlock()
+	pending, err := pool.invalidateFrames(changes, view)
+	require.NoError(t, err)
+	return pending
+}
+
+// writeCoreState commits state to the pool's core database.
+func writeCoreState(t *testing.T, pool *TxPool, write func(*execctx.SharedDomains, kv.TemporalRwTx) error) {
+	t.Helper()
+	coreDB := pool._chainDB.(kv.TemporalRwDB)
+	require.NoError(t, coreDB.UpdateTemporal(t.Context(), func(tx kv.TemporalRwTx) error {
+		domains, err := execctx.NewSharedDomains(t.Context(), tx, pool.logger)
+		if err != nil {
+			return err
+		}
+		defer domains.Close()
+		if err := write(domains, tx); err != nil {
+			return err
+		}
+		return domains.Flush(t.Context(), tx)
+	}))
+}
+
+func writeCoreStorage(t *testing.T, pool *TxPool, address common.Address, slot common.Hash, value []byte) {
+	t.Helper()
+	writeCoreState(t, pool, func(domains *execctx.SharedDomains, tx kv.TemporalRwTx) error {
+		return domains.DomainPut(kv.StorageDomain, tx, append(address[:], slot[:]...), value, 1, nil)
+	})
+}
+
+func writeCoreCode(t *testing.T, pool *TxPool, address common.Address, code []byte) {
+	t.Helper()
+	writeCoreState(t, pool, func(domains *execctx.SharedDomains, tx kv.TemporalRwTx) error {
+		return domains.DomainPut(kv.CodeDomain, tx, address[:], code, 1, nil)
+	})
+}
+
+func TestFramePoolNonceSlotChangeParksFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		sequence   []byte
+		revalidate bool
+	}{
+		{name: "slot unchanged"},
+		{name: "slot consumed", sequence: []byte{1}, revalidate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, pool, sender := keyedFramePoolEnv(t)
+			slot := framePoolSlot(t, sender, 1, 2, uint256.Int{1}, uint256.Int{2})
+			var txns TxnSlots
+			txns.Append(slot, sender[:], true)
+			reasons, err := pool.AddLocalTxns(ctx, txns)
+			require.NoError(t, err)
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+			backend := pool.ethBackend.(*frameValidationBackend)
+			backend.valid, backend.calls = false, nil
+
+			if tc.sequence != nil {
+				writeCoreStorage(t, pool, types.FrameNonceManager, types.FrameNonceSlot(sender, *uint256.NewInt(2)), tc.sequence)
+			}
+			change := newBlockChangeForAccounts(common.Hash{2}, 0)
+			change.ChangeBatch[0].Changes = []*remoteproto.AccountChange{{
+				Address: gointerfaces.ConvertAddressToH160(types.FrameNonceManager), Action: remoteproto.Action_STORAGE,
+			}}
+			require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+			if tc.revalidate {
+				require.Equal(t, []common.Hash{slot.IDHash}, backend.calls)
+				require.NotContains(t, pool.byHash, string(slot.IDHash[:]))
+			} else {
+				require.Empty(t, backend.calls)
+				require.Contains(t, pool.byHash, string(slot.IDHash[:]))
 			}
 		})
 	}
@@ -2837,7 +2918,7 @@ func TestFramePoolExpiry(t *testing.T) {
 				}
 				if tc.verifierChanged {
 					change.ChangeBatch[0].Changes = []*remoteproto.AccountChange{{
-						Address: gointerfaces.ConvertAddressToH160(types.FrameExpiryVerifier), Action: remoteproto.Action_CODE, Code: []byte{0xfe},
+						Address: gointerfaces.ConvertAddressToH160(types.FrameExpiryVerifier), Action: remoteproto.Action_CODE,
 					}}
 				}
 				if tc.verifierBalanceChanged {
@@ -3182,7 +3263,7 @@ func TestFramePoolSenderAdoptsCode(t *testing.T) {
 	announced := change.ChangeBatch[0].Changes[0]
 	announced.Action = remoteproto.Action_UPSERT_CODE
 	announced.Data = accounts.SerialiseV3(&account)
-	announced.Code = adopted.Bytes
+	writeCoreCode(t, pool, sender, adopted.Bytes)
 	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 
 	require.NotContains(t, pool.byHash, string(ordinary.IDHash[:]))

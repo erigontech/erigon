@@ -77,11 +77,9 @@ func TestUnwindCodeNotificationsUseRestoredState(t *testing.T) {
 			change := batch.ChangeBatch[0].Changes[0]
 			if tc.removed {
 				require.Equal(t, remoteproto.Action_REMOVE, change.Action)
-				require.Empty(t, change.Code)
 			} else {
 				require.Equal(t, remoteproto.Action_UPSERT_CODE, change.Action)
 				require.Equal(t, accounts.SerialiseV3(&account), change.Data)
-				require.Equal(t, code, change.Code)
 			}
 		})
 	}
@@ -147,7 +145,7 @@ func TestUnwindStateNotificationCompleteness(t *testing.T) {
 				require.Len(t, batch.ChangeBatch, 1, "speculative unwinds must not be announced")
 			} else if !tc.incomplete {
 				require.Len(t, batch.ChangeBatch[0].Changes, 1)
-				require.Len(t, batch.ChangeBatch[0].Changes[0].StorageChanges, 1)
+				require.Equal(t, remoteproto.Action_STORAGE, batch.ChangeBatch[0].Changes[0].Action)
 			}
 
 			accumulator.Reset()

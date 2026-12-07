@@ -225,10 +225,7 @@ func TestNotifyAccumulatorFromVersionedWrites(t *testing.T) {
 	require.Equal(t, uint64(3), notified.Nonce)
 	require.Equal(t, uint64(1), notified.Incarnation)
 	require.Equal(t, codeHash, notified.CodeHash)
-	require.Equal(t, code, changes[0].Changes[0].Code, "ChangeCode must populate Code field")
-	require.Len(t, changes[0].Changes[0].StorageChanges, 1, "one StorageChange expected (no-op skipped)")
-	require.Equal(t, storageVal.Bytes(), changes[0].Changes[0].StorageChanges[0].Data,
-		"ChangeStorage must populate StorageChange.Data")
+	require.Equal(t, notifications.ActionUpsertCode, changes[0].Changes[0].Action)
 }
 
 func notifyAccumulatorFromAppliedWrites(t *testing.T, addr accounts.Address, seed accounts.Account, writes ...state.WriteSetView) *shards.Accumulator {
@@ -309,9 +306,7 @@ func TestNotifyAccumulatorMergesBalanceAndStorageAtFinalIncarnation(t *testing.T
 	require.Len(t, changes[0].Changes, 1)
 	change := changes[0].Changes[0]
 	require.Equal(t, uint64(1), change.Incarnation)
-	require.Len(t, change.StorageChanges, 1)
-	require.Equal(t, key.Value(), change.StorageChanges[0].Location)
-	require.Equal(t, storage.Bytes(), change.StorageChanges[0].Data)
+	require.Equal(t, notifications.ActionUpsert, change.Action)
 
 	var got accounts.Account
 	require.NoError(t, accounts.DeserialiseV3(&got, change.Data))
@@ -336,9 +331,7 @@ func TestNotifyAccumulatorKeepsFinalIncarnationAcrossWriteSets(t *testing.T) {
 	require.Len(t, changes[0].Changes, 1)
 	change := changes[0].Changes[0]
 	require.Equal(t, uint64(1), change.Incarnation)
-	require.Len(t, change.StorageChanges, 1)
-	require.Equal(t, key.Value(), change.StorageChanges[0].Location)
-	require.Equal(t, storage.Bytes(), change.StorageChanges[0].Data)
+	require.Equal(t, notifications.ActionUpsert, change.Action)
 
 	var got accounts.Account
 	require.NoError(t, accounts.DeserialiseV3(&got, change.Data))
@@ -360,7 +353,7 @@ func TestNotifyAccumulatorMergesBalanceAndCodeAtFinalIncarnation(t *testing.T) {
 	require.Len(t, changes[0].Changes, 1)
 	change := changes[0].Changes[0]
 	require.Equal(t, uint64(1), change.Incarnation)
-	require.Equal(t, code, change.Code)
+	require.Equal(t, notifications.ActionUpsertCode, change.Action)
 
 	var got accounts.Account
 	require.NoError(t, accounts.DeserialiseV3(&got, change.Data))

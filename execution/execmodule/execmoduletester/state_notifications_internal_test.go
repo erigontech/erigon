@@ -86,12 +86,7 @@ func TestForkchoiceReportsContractCreation(t *testing.T) {
 	waitForHead := subscribeStateChangeHeads(t, m)
 	require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), blocks.Blocks))
 	m.ExecModule.WaitIdle(t.Context())
-	change := requireAccountChanges(t, waitForHead(blocks.TopBlock.Hash()), types.CreateAddress(m.Address, 0), remoteproto.Action_UPSERT_CODE)[0]
-	require.Equal(t, runtimeCode, change.Code)
-	require.Len(t, change.StorageChanges, 1)
-	storage := change.StorageChanges[0]
-	require.Equal(t, [32]byte{31: slot}, gointerfaces.ConvertH256ToHash(storage.Location))
-	require.Equal(t, []byte{value}, storage.Data)
+	requireAccountChanges(t, waitForHead(blocks.TopBlock.Hash()), types.CreateAddress(m.Address, 0), remoteproto.Action_UPSERT_CODE)
 }
 
 func TestForkchoiceReportsAccountDeletion(t *testing.T) {
@@ -161,11 +156,6 @@ func TestForkchoiceReportsSameBlockContractRecreation(t *testing.T) {
 	require.Empty(t, removed.Code)
 	require.Empty(t, removed.StorageChanges)
 	require.NotEmpty(t, recreated.Data)
-	require.Equal(t, runtimeCode, recreated.Code)
-	require.Len(t, recreated.StorageChanges, 1)
-	storage := recreated.StorageChanges[0]
-	require.Equal(t, [32]byte{31: slot}, gointerfaces.ConvertH256ToHash(storage.Location))
-	require.Equal(t, []byte{value}, storage.Data)
 }
 
 func TestEthExistAfterConstructorSelfDestruct(t *testing.T) {

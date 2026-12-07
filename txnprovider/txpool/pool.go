@@ -373,6 +373,22 @@ func beginBlockState(ctx context.Context, db kv.TemporalRoDB, changes *remotepro
 	}
 }
 
+// An in-process cache serves the announced state from an overlay that it drops once
+// the block commits. If the commit lands between opening tx and selecting its view,
+// the view reads the pre-commit snapshot.
+func committedAfterOpen(ctx context.Context, db kv.TemporalRoDB, tx kv.TemporalTx, changes *remoteproto.StateChangeBatch) (bool, error) {
+	opened, err := rawdb.GetStateVersion(tx)
+	if err != nil || opened >= changes.StateVersionId {
+		return false, err
+	}
+	var committed uint64
+	err = db.View(ctx, func(latest kv.Tx) error {
+		committed, err = rawdb.GetStateVersion(latest)
+		return err
+	})
+	return committed >= changes.StateVersionId, err
+}
+
 func (p *TxPool) OnNewBlock(ctx context.Context, stateChanges *remoteproto.StateChangeBatch, unwindTxns, unwindBlobTxns, minedTxns TxnSlots) (err error) {
 	defer newBlockTimer.ObserveDuration(time.Now())
 	defer func() {
@@ -406,7 +422,7 @@ func (p *TxPool) OnNewBlock(ctx context.Context, stateChanges *remoteproto.State
 	if err != nil {
 		return err
 	}
-	defer coreTx.Rollback()
+	defer func() { coreTx.Rollback() }()
 	cache.OnNewBlock(stateChanges)
 
 	var poolTx kv.Tx
@@ -425,6 +441,17 @@ func (p *TxPool) OnNewBlock(ctx context.Context, stateChanges *remoteproto.State
 	cacheView, err := cache.View(ctx, coreTx)
 	if err != nil {
 		return err
+	}
+	if stale, err := committedAfterOpen(ctx, coreDB, coreTx, stateChanges); err != nil {
+		return err
+	} else if stale {
+		coreTx.Rollback()
+		if coreTx, err = coreDB.BeginTemporalRo(ctx); err != nil {
+			return err
+		}
+		if cacheView, err = cache.View(ctx, coreTx); err != nil {
+			return err
+		}
 	}
 
 	frames, err := p.applyBlockUpdate(stateChanges, unwindTxns, unwindBlobTxns, minedTxns, cacheView, poolTx)
@@ -582,7 +609,10 @@ func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, un
 	if err != nil {
 		return frames, err
 	}
-	frames.parked = p.invalidateFrames(stateChanges)
+	frames.parked, err = p.invalidateFrames(stateChanges, cacheView)
+	if err != nil {
+		return frames, err
+	}
 
 	p.pending.EnforceWorstInvariants()
 	p.baseFee.EnforceInvariants()

@@ -92,10 +92,10 @@ func TestAccumulatorCheckpoint(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			acc := NewAccumulator()
-			address, slot := common.Address{1}, common.Hash{2}
+			address := common.Address{1}
 			acc.StartChange(&types.Header{Time: 1}, [][]byte{{1}}, true)
 			acc.ChangeAccount(address, 0, []byte{2})
-			acc.ChangeStorage(address, 0, slot, []byte{3})
+			acc.ChangeStorage(address, 0)
 			if tc.incomplete {
 				acc.MarkIncomplete()
 			}
@@ -104,15 +104,15 @@ func TestAccumulatorCheckpoint(t *testing.T) {
 
 			acc.MarkIncomplete()
 			acc.StartChange(&types.Header{Time: 2}, [][]byte{{4}}, false)
-			acc.ChangeStorage(address, 0, slot, []byte{5})
+			acc.ChangeStorage(address, 0)
 			restore()
 
 			require.Equal(t, tc.incomplete, acc.stateChangesIncomplete)
 			require.Len(t, acc.Changes(), 1)
 			require.Equal(t, want, acc.Changes()[0].ToProto())
-			require.Panics(t, func() { acc.ChangeStorage(address, 0, slot, []byte{6}) }, "restoring a checkpoint must not reopen completed changes")
+			require.Panics(t, func() { acc.ChangeStorage(address, 0) }, "restoring a checkpoint must not reopen completed changes")
 			acc.StartChange(&types.Header{Time: 3}, nil, false)
-			acc.ChangeStorage(address, 0, slot, []byte{7})
+			acc.ChangeStorage(address, 0)
 			require.Equal(t, want, acc.Changes()[0].ToProto())
 		})
 	}
@@ -122,12 +122,12 @@ func TestAccumulatorAppendPreservesChanges(t *testing.T) {
 	for _, name := range []string{"empty source", "nonempty source"} {
 		t.Run(name, func(t *testing.T) {
 			source, target := NewAccumulator(), NewAccumulator()
-			address, slot := common.Address{1}, common.Hash{2}
+			address := common.Address{1}
 			target.StartChange(&types.Header{Time: 1}, nil, true)
-			target.ChangeStorage(address, 0, slot, []byte{1})
+			target.ChangeStorage(address, 0)
 			if name == "nonempty source" {
 				source.StartChange(&types.Header{Time: 2}, nil, false)
-				source.ChangeStorage(address, 0, slot, []byte{2})
+				source.ChangeStorage(address, 0)
 			}
 			want := append([]StateChange(nil), target.Changes()...)
 			want = append(want, source.Changes()...)
@@ -135,14 +135,12 @@ func TestAccumulatorAppendPreservesChanges(t *testing.T) {
 			require.Equal(t, want, target.Changes())
 			require.Empty(t, source.Changes())
 
-			target.ChangeStorage(address, 0, slot, []byte{3})
+			target.ChangeStorage(address, 0)
 			target.ChangeAccount(address, 0, []byte{4})
-			target.ChangeStorage(common.Address{5}, 0, slot, []byte{6})
+			target.ChangeStorage(common.Address{5}, 0)
 			last := target.Changes()[len(target.Changes())-1]
 			require.Len(t, last.Changes, 2)
 			require.Equal(t, []byte{4}, last.Changes[0].Data)
-			require.Len(t, last.Changes[0].StorageChanges, 1)
-			require.Equal(t, []byte{3}, last.Changes[0].StorageChanges[0].Data)
 		})
 	}
 }
@@ -165,11 +163,11 @@ func TestAccumulatorDeleteAccount(t *testing.T) {
 			for _, action := range tc.actions {
 				switch action {
 				case ActionStorage:
-					a.ChangeStorage(address, 1, common.Hash{2}, []byte{3})
+					a.ChangeStorage(address, 1)
 				case ActionUpsert:
 					a.ChangeAccount(address, 1, []byte{4})
 				case ActionCode:
-					a.ChangeCode(address, 1, []byte{5})
+					a.ChangeCode(address, 1)
 				}
 			}
 			for range 2 {
@@ -178,8 +176,6 @@ func TestAccumulatorDeleteAccount(t *testing.T) {
 				change := a.Changes()[0].Changes[0]
 				require.Equal(t, ActionRemove, change.Action)
 				require.Empty(t, change.Data)
-				require.Empty(t, change.Code)
-				require.Empty(t, change.StorageChanges)
 			}
 		})
 	}
@@ -194,24 +190,22 @@ func TestAccumulatorRecreateAccount(t *testing.T) {
 		} {
 			t.Run(fmt.Sprintf("incarnation_%d/first_%s", incarnation, actionToProto(order[0])), func(t *testing.T) {
 				a := NewAccumulator()
-				address, slot := common.Address{1}, common.Hash{2}
+				address := common.Address{1}
 				a.StartChange(&types.Header{}, nil, false)
-				a.ChangeStorage(address, 1, slot, []byte{3})
+				a.ChangeStorage(address, 1)
 				a.DeleteAccount(address)
 				for _, action := range order {
 					switch action {
 					case ActionUpsert:
 						a.ChangeAccount(address, incarnation, []byte{5})
 					case ActionCode:
-						a.ChangeCode(address, incarnation, []byte{4})
+						a.ChangeCode(address, incarnation)
 					case ActionStorage:
-						a.ChangeStorage(address, incarnation, slot, []byte{6})
+						a.ChangeStorage(address, incarnation)
 					}
 				}
 				require.Equal(t, []AccountChange{{Address: address, Incarnation: 1, Action: ActionRemove}, {
-					Address: address, Incarnation: incarnation, Action: ActionUpsertCode,
-					Data: []byte{5}, Code: []byte{4},
-					StorageChanges: []StorageChange{{Location: slot, Data: []byte{6}}},
+					Address: address, Incarnation: incarnation, Action: ActionUpsertCode, Data: []byte{5},
 				}}, a.Changes()[0].Changes)
 			})
 		}

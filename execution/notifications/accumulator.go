@@ -30,7 +30,6 @@ type Accumulator struct {
 	stateChangesIncomplete bool
 	latestChange           *StateChange
 	accountChangeIndex     map[common.Address]int // For the latest change, allows finding account change by address
-	storageChangeIndex     map[common.Address]map[common.Hash]int
 }
 
 func NewAccumulator() *Accumulator {
@@ -60,7 +59,6 @@ func (a *Accumulator) Checkpoint() (restore func()) {
 	}
 	a.latestChange = nil
 	a.accountChangeIndex = nil
-	a.storageChangeIndex = nil
 	saved := *a
 	return func() { *a = saved }
 }
@@ -92,7 +90,6 @@ func (a *Accumulator) StartChange(h *types.Header, txs [][]byte, unwind bool) {
 		a.latestChange.Direction = DirectionUnwind
 	}
 	a.accountChangeIndex = make(map[common.Address]int)
-	a.storageChangeIndex = make(map[common.Address]map[common.Hash]int)
 	if txs != nil {
 		a.latestChange.Txs = make([][]byte, len(txs))
 		for i := range txs {
@@ -118,7 +115,6 @@ func (a *Accumulator) accountChange(address common.Address, incarnation uint64) 
 		i = len(a.latestChange.Changes)
 		a.latestChange.Changes = append(a.latestChange.Changes, AccountChange{Address: address})
 		a.accountChangeIndex[address] = i
-		delete(a.storageChangeIndex, address)
 	}
 	accountChange := &a.latestChange.Changes[i]
 	accountChange.Incarnation = incarnation
@@ -148,14 +144,11 @@ func (a *Accumulator) DeleteAccount(address common.Address) {
 	}
 	accountChange := &a.latestChange.Changes[i]
 	accountChange.Data = nil
-	accountChange.Code = nil
-	accountChange.StorageChanges = nil
 	accountChange.Action = ActionRemove
-	delete(a.storageChangeIndex, address)
 }
 
-// ChangeCode adds code to the latest change.
-func (a *Accumulator) ChangeCode(address common.Address, incarnation uint64, code []byte) {
+// ChangeCode records a code change.
+func (a *Accumulator) ChangeCode(address common.Address, incarnation uint64) {
 	accountChange := a.accountChange(address, incarnation)
 	switch accountChange.Action {
 	case ActionStorage:
@@ -163,25 +156,11 @@ func (a *Accumulator) ChangeCode(address common.Address, incarnation uint64, cod
 	case ActionUpsert:
 		accountChange.Action = ActionUpsertCode
 	}
-	accountChange.Code = code
 }
 
-// ChangeStorage adds a storage slot change to the latest change.
-func (a *Accumulator) ChangeStorage(address common.Address, incarnation uint64, location common.Hash, data []byte) {
-	accountChange := a.accountChange(address, incarnation)
-	si, ok1 := a.storageChangeIndex[address]
-	if !ok1 {
-		si = make(map[common.Hash]int)
-		a.storageChangeIndex[address] = si
-	}
-	j, ok2 := si[location]
-	if !ok2 {
-		j = len(accountChange.StorageChanges)
-		accountChange.StorageChanges = append(accountChange.StorageChanges, StorageChange{})
-		si[location] = j
-	}
-	accountChange.StorageChanges[j].Location = location
-	accountChange.StorageChanges[j].Data = data
+// ChangeStorage records that some storage of the account changed.
+func (a *Accumulator) ChangeStorage(address common.Address, incarnation uint64) {
+	a.accountChange(address, incarnation)
 }
 
 // AppendAndReset appends accumulated changes to target, then resets this instance.
@@ -191,7 +170,6 @@ func (a *Accumulator) AppendAndReset(target *Accumulator) {
 		target.changes = append(target.changes, a.changes...)
 		target.latestChange = &target.changes[len(target.changes)-1]
 		target.accountChangeIndex = a.accountChangeIndex
-		target.storageChangeIndex = a.storageChangeIndex
 	}
 	target.stateChangesIncomplete = target.stateChangesIncomplete || a.stateChangesIncomplete
 	a.Reset()

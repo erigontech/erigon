@@ -234,14 +234,13 @@ func TestDispatcherRefreshesIncompleteAccountChanges(t *testing.T) {
 			accumulator := notifications.NewAccumulator()
 			accumulator.StartChange(header, [][]byte{{1}}, false)
 			if name == "code only" {
-				accumulator.ChangeCode(address, 0, []byte{0x60, 1})
+				accumulator.ChangeCode(address, 0)
 			} else {
 				account.Nonce = 2
 				account.Balance.SetUint64(75)
 				accumulator.ChangeAccount(address, 0, accounts.SerialiseV3(&account))
 			}
-			slot := common.Hash{2}
-			accumulator.ChangeStorage(address, 0, slot, []byte{3})
+			accumulator.ChangeStorage(address, 0)
 			recorded := accumulator.Changes()[0].ToProto()
 
 			header.Number.SetUint64(100)

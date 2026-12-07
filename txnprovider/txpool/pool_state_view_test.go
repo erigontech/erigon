@@ -18,6 +18,7 @@ package txpool
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"testing"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/kvcache"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
@@ -84,7 +86,6 @@ func TestPoolReopensStateAfterNewBlock(t *testing.T) {
 							BlockHash:   gointerfaces.ConvertHashToH256(common.Hash{1}),
 							Changes: []*remoteproto.AccountChange{{
 								Action:  remoteproto.Action_UPSERT_CODE,
-								Code:    testDelegation.Bytes,
 								Address: gointerfaces.ConvertAddressToH160(sender),
 								Data:    encoded,
 							}},
@@ -128,4 +129,50 @@ func TestPoolReopensStateAfterNewBlock(t *testing.T) {
 			})
 		}
 	}
+}
+
+// commitBeforeViewCache serves plain database snapshots and commits the announced
+// block just before the pool selects its view, as an in-process cache does when the
+// block commits and drops its overlay right after the pool opened its snapshot.
+type commitBeforeViewCache struct {
+	kvcache.Cache
+	commit func()
+}
+
+func (c *commitBeforeViewCache) OnNewBlock(*remoteproto.StateChangeBatch) {}
+
+func (c *commitBeforeViewCache) View(ctx context.Context, tx kv.TemporalTx) (kvcache.CacheView, error) {
+	if commit := c.commit; commit != nil {
+		c.commit = nil
+		commit()
+	}
+	return c.Cache.View(ctx, tx)
+}
+
+func TestOnNewBlockReadsStateCommittedBeforeView(t *testing.T) {
+	ctx, pool, _, coreDB, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	var txns TxnSlots
+	for nonce := range uint64(2) {
+		txn := newTestTxnSlot(nonce, 0, 1, 2, 100_000)
+		txn.IDHash = txn.Txn.Hash()
+		txns.Append(txn, sender[:], true)
+	}
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+
+	pool._stateCache = &commitBeforeViewCache{Cache: kvcache.NewLatestBatchCache(), commit: func() {
+		account := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(common.Ether), CodeHash: accounts.EmptyCodeHash}
+		writeTestSenderState(t, ctx, coreDB, pool.logger, sender, accounts.SerialiseV3(&account), 1)
+		require.NoError(t, coreDB.Update(ctx, func(tx kv.RwTx) error {
+			return tx.Put(kv.Sequence, kv.PlainStateVersion, binary.BigEndian.AppendUint64(nil, 1))
+		}))
+	}}
+	change := newBlockChangeForAccounts(common.Hash{1}, 1, sender)
+	change.StateVersionId = 1
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	require.NotContains(t, pool.byHash, string(txns.Txns[0].IDHash[:]), "the block used nonce 0")
+	mt := pool.byHash[string(txns.Txns[1].IDHash[:])]
+	require.NotNil(t, mt)
+	require.Equal(t, PendingSubPool, mt.currentSubPool)
 }

@@ -15,12 +15,13 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/program"
-	"github.com/erigontech/erigon/node/gointerfaces"
+	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 )
 
 // Under EIP-8246 a contract that a tx creates over an existing account and destroys leaves the
 // account with its balance and no storage. A slot that the contract wrote over an old value is zero
-// after the tx, and the state-change stream announces it, so that a state cache drops the old value.
+// after the tx, and the state-change stream announces the account, so that a state cache drops the
+// old value.
 func TestStateChangesAnnounceASlotThatADestroyedContractWrote(t *testing.T) {
 	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{1}, 32))
 	require.NoError(t, err)
@@ -46,21 +47,5 @@ func TestStateChangesAnnounceASlotThatADestroyedContractWrote(t *testing.T) {
 	wait := subscribeStateChangeHeads(t, m)
 	require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), pack.Blocks))
 	m.ExecModule.WaitIdle(t.Context())
-	batch := wait(pack.TopBlock.Hash())
-
-	announced := false
-	for _, cb := range batch.ChangeBatch {
-		for _, ch := range cb.Changes {
-			if gointerfaces.ConvertH160toAddress(ch.Address) != x {
-				continue
-			}
-			for _, sc := range ch.StorageChanges {
-				if gointerfaces.ConvertH256ToHash(sc.Location) == slot {
-					announced = true
-					require.Empty(t, sc.Data)
-				}
-			}
-		}
-	}
-	require.True(t, announced, "the stream announces the slot")
+	requireAccountChanges(t, wait(pack.TopBlock.Hash()), x, remoteproto.Action_UPSERT)
 }

@@ -731,28 +731,20 @@ func TestFramePoolRecentRootDependencies(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
 			require.Len(t, slot.frameValidation.RecentRoots, 1)
-			ref := slot.frameValidation.RecentRoots[0]
-			key := common.Hash{99}
-			if tc.selected {
-				key = ref.StorageKey
+			if !tc.selected {
+				ref := slot.frameValidation.RecentRoots[0]
+				writeCoreStorage(t, pool, types.FrameRecentRootVerifier, ref.StorageKey, ref.EntryHash[:])
 			}
 			change := newBlockChangeForAccounts(common.Hash{2}, 0)
 			head := change.ChangeBatch[0]
 			head.SlotNumber = common.NewUint64(11)
-			head.Changes = []*remoteproto.AccountChange{{
-				Address: gointerfaces.ConvertAddressToH160(types.FrameRecentRootVerifier), Action: tc.action,
-				StorageChanges: []*remoteproto.StorageChange{{Location: gointerfaces.ConvertHashToH256(key)}},
-			}}
+			head.Changes = []*remoteproto.AccountChange{{Address: gointerfaces.ConvertAddressToH160(types.FrameRecentRootVerifier), Action: tc.action}}
 			if tc.action == remoteproto.Action_UPSERT || tc.action == remoteproto.Action_UPSERT_CODE {
 				account := accounts.Account{Balance: *uint256.NewInt(1), CodeHash: accounts.NewCode(protocol.RecentRootCode).Hash}
 				if tc.action == remoteproto.Action_UPSERT_CODE {
-					head.Changes[0].Code = []byte{0xfe}
-					account.CodeHash = accounts.NewCode(head.Changes[0].Code).Hash
+					account.CodeHash = accounts.NewCode([]byte{0xfe}).Hash
 				}
 				head.Changes[0].Data = accounts.SerialiseV3(&account)
-				if !tc.selected {
-					head.Changes[0].StorageChanges = nil
-				}
 			}
 			if tc.unwind {
 				head.Direction = remoteproto.Direction_UNWIND
@@ -792,9 +784,6 @@ func TestFramePoolRecentRootDeploymentUnwindWithBalance(t *testing.T) {
 		Address: gointerfaces.ConvertAddressToH160(types.FrameRecentRootVerifier),
 		Action:  remoteproto.Action_UPSERT,
 		Data:    accounts.SerialiseV3(&account),
-		StorageChanges: []*remoteproto.StorageChange{{
-			Location: gointerfaces.ConvertHashToH256(slot.frameValidation.RecentRoots[0].StorageKey),
-		}},
 	}}
 	backend.valid, backend.calls = false, nil
 	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
@@ -821,12 +810,16 @@ func TestFramePoolRecentRootReplacement(t *testing.T) {
 	require.Equal(t, uint64(20), replacement.frameValidation.RecentRoots[0].Slot)
 	backend := pool.ethBackend.(*frameValidationBackend)
 	backend.valid, backend.calls = false, nil
+	ref := replacement.frameValidation.RecentRoots[0]
+	writeCoreStorage(t, pool, types.FrameRecentRootVerifier, ref.StorageKey, ref.EntryHash[:])
 	for _, slot := range []*TxnSlot{first, replacement} {
+		if slot == replacement {
+			writeCoreStorage(t, pool, types.FrameRecentRootVerifier, ref.StorageKey, []byte{1})
+		}
 		change := newBlockChangeForAccounts(common.Hash{3}, 0)
 		change.ChangeBatch[0].SlotNumber = common.NewUint64(30)
 		change.ChangeBatch[0].Changes = []*remoteproto.AccountChange{{
 			Address: gointerfaces.ConvertAddressToH160(types.FrameRecentRootVerifier), Action: remoteproto.Action_STORAGE,
-			StorageChanges: []*remoteproto.StorageChange{{Location: gointerfaces.ConvertHashToH256(slot.frameValidation.RecentRoots[0].StorageKey)}},
 		}}
 		require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 		if slot == first {

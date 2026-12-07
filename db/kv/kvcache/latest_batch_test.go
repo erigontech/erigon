@@ -43,19 +43,31 @@ func TestGetCodeReflectsAccountChanges(t *testing.T) {
 			addr := common.Address{19: 1}
 			for i, code := range [][]byte{{0xef, 1, 0}, {0x60, 0}, nil} {
 				version := uint64(i + 1)
-				require.NoError(t, db.UpdateTemporal(t.Context(), func(tx kv.TemporalRwTx) error {
-					return tx.Put(kv.Sequence, kv.PlainStateVersion, binary.BigEndian.AppendUint64(nil, version))
-				}))
 				account := accounts.NewAccount()
 				account.CodeHash = accounts.NewCode(code).Hash
 				action := remoteproto.Action_UPSERT_CODE
-				reportedCode := code
 				if code == nil {
+					// The database keeps the earlier code; the removal must hide it.
 					action = remoteproto.Action_REMOVE
-					reportedCode = []byte{0x60, 0}
 				}
+				require.NoError(t, db.UpdateTemporal(t.Context(), func(tx kv.TemporalRwTx) error {
+					if code != nil {
+						d, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+						if err != nil {
+							return err
+						}
+						defer d.Close()
+						if err := d.DomainPut(kv.CodeDomain, tx, addr[:], code, version, nil); err != nil {
+							return err
+						}
+						if err := d.Flush(t.Context(), tx); err != nil {
+							return err
+						}
+					}
+					return tx.Put(kv.Sequence, kv.PlainStateVersion, binary.BigEndian.AppendUint64(nil, version))
+				}))
 				cache.OnNewBlock(&remoteproto.StateChangeBatch{StateVersionId: version, ChangeBatch: []*remoteproto.StateChange{{
-					Changes: []*remoteproto.AccountChange{{Address: gointerfaces.ConvertAddressToH160(addr), Action: action, Data: accounts.SerialiseV3(&account), Code: reportedCode}},
+					Changes: []*remoteproto.AccountChange{{Address: gointerfaces.ConvertAddressToH160(addr), Action: action, Data: accounts.SerialiseV3(&account)}},
 				}}})
 				require.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
 					view, err := cache.View(t.Context(), tx)
@@ -78,7 +90,7 @@ func TestGetCodeReflectsAccountChanges(t *testing.T) {
 	}
 }
 
-func TestLatestBatchCodeOnlyAnnouncementBeforeCommit(t *testing.T) {
+func TestLatestBatchAnnouncementBeforeCommit(t *testing.T) {
 	ctx := t.Context()
 	tx, domains := temporaltest.NewTestTxSD(t, temporaltest.NewTestDB(t, datadir.New(t.TempDir())))
 
@@ -93,29 +105,22 @@ func TestLatestBatchCodeOnlyAnnouncementBeforeCommit(t *testing.T) {
 	require.NoError(t, domains.DomainPut(kv.CodeDomain, tx, addr[:], oldCode, 0, nil))
 	require.NoError(t, domains.Flush(ctx, tx))
 
-	replace := &remoteproto.AccountChange{Address: address, Incarnation: 1, Action: remoteproto.Action_CODE, Code: newCode}
-	clearCode := &remoteproto.AccountChange{Address: address, Incarnation: 1, Action: remoteproto.Action_CODE}
 	update := &remoteproto.AccountChange{Address: address, Incarnation: 1, Action: remoteproto.Action_UPSERT, Data: record(8, oldCode)}
-	refreshed := &remoteproto.AccountChange{Address: address, Incarnation: 1, Action: remoteproto.Action_UPSERT, Data: record(8, newCode)}
+	replace := &remoteproto.AccountChange{Address: address, Incarnation: 1, Action: remoteproto.Action_UPSERT_CODE, Data: record(8, newCode)}
 	remove := &remoteproto.AccountChange{Address: address, Action: remoteproto.Action_REMOVE}
 	for _, tc := range []struct {
-		name       string
-		changes    []*remoteproto.AccountChange
-		account    []byte
-		code       []byte
-		incomplete bool
+		name          string
+		changes       []*remoteproto.AccountChange
+		account, code []byte
+		codeErr       bool
 	}{
-		{"replace code", []*remoteproto.AccountChange{replace}, record(7, newCode), newCode, false},
-		{"clear code", []*remoteproto.AccountChange{clearCode}, record(7, nil), nil, false},
-		{"account then code", []*remoteproto.AccountChange{update, replace}, record(8, newCode), newCode, false},
-		{"code then account", []*remoteproto.AccountChange{replace, update}, record(8, oldCode), oldCode, false},
-		{"code then removal", []*remoteproto.AccountChange{replace, remove}, nil, nil, false},
-		{"removed account stays absent", []*remoteproto.AccountChange{remove, replace}, nil, nil, false},
-		{"incomplete batch without final account", []*remoteproto.AccountChange{replace}, record(7, oldCode), oldCode, true},
-		{"refreshed account uses announced code", []*remoteproto.AccountChange{replace, refreshed}, record(8, newCode), newCode, true},
+		{"account change", []*remoteproto.AccountChange{update}, record(8, oldCode), oldCode, false},
+		{"code change waits for its commit", []*remoteproto.AccountChange{replace}, record(8, newCode), nil, true},
+		{"removal", []*remoteproto.AccountChange{update, remove}, nil, nil, false},
+		{"recreation", []*remoteproto.AccountChange{remove, update}, record(8, oldCode), oldCode, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			batch := &remoteproto.StateChangeBatch{StateVersionId: 1, StateChangesIncomplete: tc.incomplete}
+			batch := &remoteproto.StateChangeBatch{StateVersionId: 1}
 			for _, change := range tc.changes {
 				batch.ChangeBatch = append(batch.ChangeBatch, &remoteproto.StateChange{Changes: []*remoteproto.AccountChange{change}})
 			}
@@ -123,12 +128,12 @@ func TestLatestBatchCodeOnlyAnnouncementBeforeCommit(t *testing.T) {
 			cache.OnNewBlock(batch)
 			view, err := cache.View(ctx, tx)
 			require.NoError(t, err)
-			code, err := view.GetCode(addr[:])
-			require.NoError(t, err)
-			require.Equal(t, tc.code, code)
 			account, err := view.Get(addr[:])
 			require.NoError(t, err)
 			require.Equal(t, tc.account, account)
+			code, err := view.GetCode(addr[:])
+			require.Equal(t, tc.codeErr, err != nil)
+			require.Equal(t, tc.code, code)
 		})
 	}
 }
@@ -161,7 +166,7 @@ func TestLatestBatchCacheCodeFollowsFinalAccountRecord(t *testing.T) {
 	cache := NewLatestBatchCache()
 	address := gointerfaces.ConvertAddressToH160(addr)
 	cache.OnNewBlock(&remoteproto.StateChangeBatch{StateChangesIncomplete: true, ChangeBatch: []*remoteproto.StateChange{
-		{Changes: []*remoteproto.AccountChange{{Address: address, Action: remoteproto.Action_UPSERT_CODE, Data: record(recorded), Code: recorded}}},
+		{Changes: []*remoteproto.AccountChange{{Address: address, Action: remoteproto.Action_UPSERT_CODE, Data: record(recorded)}}},
 		{Changes: []*remoteproto.AccountChange{{Address: address, Action: remoteproto.Action_UPSERT, Data: record(final)}}},
 	}})
 	require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {

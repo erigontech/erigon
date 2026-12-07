@@ -77,8 +77,6 @@ func TestWriterAccountAndStorageNotifications(t *testing.T) {
 			require.Len(t, changes, 1)
 			require.Len(t, changes[0].Changes, 1)
 			require.Equal(t, tc.action, changes[0].Changes[0].Action)
-			require.Len(t, changes[0].Changes[0].StorageChanges, 1)
-			require.Equal(t, storageValue.Bytes(), changes[0].Changes[0].StorageChanges[0].Data)
 			if tc.action == notifications.ActionUpsert {
 				require.Equal(t, accounts.SerialiseV3(&account), changes[0].Changes[0].Data)
 			}
@@ -105,7 +103,6 @@ func TestWriterDeleteAccountNotification(t *testing.T) {
 	require.Equal(t, address.Value(), change.Address)
 	require.Equal(t, notifications.ActionRemove, change.Action)
 	require.Empty(t, change.Data)
-	require.Empty(t, change.StorageChanges)
 }
 
 func TestNull(t *testing.T) {

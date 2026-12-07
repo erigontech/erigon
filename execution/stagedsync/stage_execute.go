@@ -17,7 +17,6 @@
 package stagedsync
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -278,7 +277,7 @@ func stateChangesStreamAtUnwind(ctx context.Context,
 				return nil
 			}
 			// Diffs carry values from individual database steps, not necessarily the
-			// unwind target. Read the restored account and code, including the uncommitted unwind.
+			// unwind target. Read the restored account, including the uncommitted unwind.
 			var err error
 			v, _, err = state.GetLatest(kv.AccountsDomain, k, kv.GetLatestOptions{})
 			if err != nil {
@@ -293,11 +292,7 @@ func stateChangesStreamAtUnwind(ctx context.Context,
 				newV := accounts.SerialiseV3(&account)
 				accumulator.ChangeAccount(address, account.Incarnation, newV)
 				if _, changed := codeChanged[address]; changed {
-					code, _, err := state.GetLatest(kv.CodeDomain, k, kv.GetLatestOptions{})
-					if err != nil {
-						return err
-					}
-					accumulator.ChangeCode(address, account.Incarnation, bytes.Clone(code))
+					accumulator.ChangeCode(address, account.Incarnation)
 				}
 			} else {
 				accumulator.DeleteAccount(address)
@@ -310,7 +305,7 @@ func stateChangesStreamAtUnwind(ctx context.Context,
 		copy(address[:], k[:length.Addr])
 		copy(location[:], k[length.Addr:])
 		if accumulator != nil {
-			accumulator.ChangeStorage(address, currentInc, location, bytes.Clone(v))
+			accumulator.ChangeStorage(address, currentInc)
 		}
 		if dbg.TraceUnwinds && dbg.TraceDomain(uint16(kv.StorageDomain)) {
 			if v == nil {

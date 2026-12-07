@@ -659,12 +659,12 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 	}
 
 	for _, writes := range blockWrites {
-		// Balance and nonce writes only name the account: range the keys, not the resolved values.
+		// Writes only name the account: range the keys, not the resolved values.
 		keys := writes
 		if v, ok := writes.(*versionMapWriteView); ok {
 			keys = v.keys
 		}
-		for addr, write := range writes.Codes() {
+		for addr := range keys.Codes() {
 			acc, err := loadAccountOrReportRemoval(addr)
 			if err != nil {
 				return err
@@ -672,12 +672,12 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 			if acc == nil {
 				continue
 			}
-			accumulator.ChangeCode(addr.Value(), acc.Incarnation, write.Val.Bytes)
+			accumulator.ChangeCode(addr.Value(), acc.Incarnation)
 			if err := changeAccount(addr); err != nil {
 				return err
 			}
 		}
-		for addr, byKey := range writes.Storages() {
+		for addr := range keys.Storages() {
 			acc, err := loadAccountOrReportRemoval(addr)
 			if err != nil {
 				return err
@@ -685,9 +685,7 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 			if acc == nil {
 				continue
 			}
-			for key, write := range byKey {
-				accumulator.ChangeStorage(addr.Value(), acc.Incarnation, key.Value(), write.Val.Bytes())
-			}
+			accumulator.ChangeStorage(addr.Value(), acc.Incarnation)
 		}
 		for addr := range keys.Balances() {
 			if err := changeAccount(addr); err != nil {
@@ -823,7 +821,7 @@ func (w *Writer) UpdateAccountCode(address accounts.Address, incarnation uint64,
 		return err
 	}
 	if w.accumulator != nil {
-		w.accumulator.ChangeCode(addressValue, incarnation, code)
+		w.accumulator.ChangeCode(addressValue, incarnation)
 	}
 	return nil
 }
@@ -862,7 +860,7 @@ func (w *Writer) WriteAccountStorage(address accounts.Address, incarnation uint6
 		fmt.Printf("storage: %x,%x,%x\n", address, key, v)
 	}
 	if w.accumulator != nil {
-		w.accumulator.ChangeStorage(addressValue, incarnation, keyValue, v)
+		w.accumulator.ChangeStorage(addressValue, incarnation)
 	}
 	if len(v) == 0 {
 		return w.tx.DomainDel(kv.StorageDomain, composite, w.txNum, nil)
