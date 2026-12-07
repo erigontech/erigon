@@ -494,7 +494,8 @@ func TestKnownBadPayloadWithoutStoredHeader(t *testing.T) {
 		return false, lookupErr
 	}
 
-	fcu, err := srv.ForkchoiceUpdatedV2(t.Context(), &engine_types.ForkChoiceState{HeadHash: payload.BlockHash}, nil)
+	state := &engine_types.ForkChoiceState{HeadHash: payload.BlockHash}
+	fcu, err := srv.ForkchoiceUpdatedV2(t.Context(), state, nil)
 	require.NoError(t, err)
 	require.Equal(t, engine_types.InvalidStatus, fcu.PayloadStatus.Status)
 	require.Nil(t, fcu.PayloadStatus.LatestValidHash)
@@ -505,6 +506,23 @@ func TestKnownBadPayloadWithoutStoredHeader(t *testing.T) {
 
 	stub.isCanonicalHashFunc = nil
 	stub.isValidatedFunc = func(hash common.Hash) bool { return hash == payload.ParentHash }
+	getHeader := stub.getHeaderFunc
+	headerErr := errors.New("parent header read failed")
+	stub.getHeaderFunc = func(ctx context.Context, hash *common.Hash, number *uint64) (*types.Header, error) {
+		if common.Deref(hash) == payload.ParentHash {
+			return nil, headerErr
+		}
+		return getHeader(ctx, hash, number)
+	}
+	_, err = srv.ForkchoiceUpdatedV2(t.Context(), state, nil)
+	require.ErrorIs(t, err, headerErr)
+
+	// The validation cache evicts the parent before its header is available again.
+	stub.isValidatedFunc = nil
+	_, err = srv.ForkchoiceUpdatedV2(t.Context(), state, nil)
+	require.ErrorIs(t, err, headerErr)
+
+	stub.getHeaderFunc = getHeader
 	status, err = srv.NewPayloadV2(t.Context(), payload)
 	require.NoError(t, err)
 	require.Equal(t, engine_types.InvalidStatus, status.Status)

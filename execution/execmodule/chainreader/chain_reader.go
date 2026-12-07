@@ -225,9 +225,18 @@ func (c ChainReaderWriterEth1) IsValidated(hash common.Hash) bool {
 	return c.executionModule.IsValidated(hash)
 }
 
-func (c ChainReaderWriterEth1) KnownValidHash(ctx context.Context, hash common.Hash) (*common.Hash, error) {
+// IsKnownValid reports whether the block is executed and canonical or is in the fork validator's cache.
+func (c ChainReaderWriterEth1) IsKnownValid(ctx context.Context, hash common.Hash) (bool, error) {
 	canonical, err := c.IsCanonicalHash(ctx, hash)
-	if err != nil || (!canonical && !c.IsValidated(hash)) {
+	if err != nil {
+		return false, err
+	}
+	return canonical || c.IsValidated(hash), nil
+}
+
+func (c ChainReaderWriterEth1) KnownValidHash(ctx context.Context, hash common.Hash) (*common.Hash, error) {
+	valid, err := c.IsKnownValid(ctx, hash)
+	if err != nil || !valid {
 		return nil, err
 	}
 	return c.LatestValidHash(ctx, hash)

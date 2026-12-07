@@ -199,9 +199,12 @@ func (e *EngineBlockDownloader) ValidAncestorForBadPayload(ctx context.Context, 
 		return e.ResolveValidAncestor(ctx, confirmed)
 	}
 	for _, hash := range parentsToCheck {
-		latest, err := e.chainRW.KnownValidHash(ctx, hash)
-		if latest != nil || err != nil {
-			return encodedAncestor(latest), err
+		valid, err := e.chainRW.IsKnownValid(ctx, hash)
+		if err != nil {
+			return ValidAncestor{}, err
+		}
+		if valid {
+			return e.ResolveValidAncestor(ctx, hash)
 		}
 	}
 	return ValidAncestor{}, nil
