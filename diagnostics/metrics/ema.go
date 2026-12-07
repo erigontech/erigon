@@ -39,19 +39,21 @@ func (e *EMA[T]) UpdateAlpha(v T, alpha float64) T {
 // UpdateAlphaBeta is the same as UpdateAlpha but calculates new EMA based on β
 // if new value is smaller than the current EMA.
 func (e *EMA[T]) updateAlphaBeta(v T, alpha float64, beta float64) T {
-	oldEma := e.v.Load()
 	var newEma T
-	if oldEma == nil {
+	for {
+		oldEma := e.v.Load()
 		newEma = v
-	} else {
-		if v >= *oldEma {
-			newEma = T((1-alpha)*float64(*oldEma) + alpha*float64(v))
-		} else {
-			newEma = T((1-beta)*float64(*oldEma) + beta*float64(v))
+		if oldEma != nil {
+			weight := beta
+			if v >= *oldEma {
+				weight = alpha
+			}
+			newEma = T((1-weight)*float64(*oldEma) + weight*float64(v))
+		}
+		if e.v.CompareAndSwap(oldEma, &newEma) {
+			return newEma
 		}
 	}
-	e.v.Store(&newEma)
-	return newEma
 }
 
 // Update is like UpdateAlphaBeta but using the default alpha and beta
