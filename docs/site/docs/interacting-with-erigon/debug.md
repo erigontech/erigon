@@ -44,7 +44,7 @@ The `debug` namespace is intended for debugging and development purposes, not fo
 
 ## Conventions
 
-* **Block selectors.** Where a method takes a block number or tag, the tags are `"earliest"` (always block 0), `"latest"`, `"safe"`, `"finalized"`, `"latestExecuted"` and `"pending"`. Where it also takes a hash, an EIP-1898 object (`{"blockHash": …}` or `{"blockNumber": …}`) is accepted too. The `debug_trace*` methods reject `"pending"` with `-32602`.
+* **Block selectors.** Where a method takes a block number or tag, the tags are `"earliest"` (the lowest block the node keeps: block 0 unless blocks are pruned), `"latest"`, `"safe"`, `"finalized"`, `"latestExecuted"` and `"pending"`. Where it also takes a hash, an EIP-1898 object (`{"blockHash": …}` or `{"blockNumber": …}`) is accepted too. The `debug_trace*` methods reject `"pending"` with `-32602`.
 * **Integers.** Parameters described as `Integer` are JSON numbers, for example `1`. A hex string such as `"0x1"` is rejected.
 
 ## JSON-RPC Specification

@@ -19,6 +19,7 @@ package jsonrpc
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1365,6 +1366,59 @@ func TestGenesisRangesRequireContiguousBlocks(t *testing.T) {
 			require.NoError(t, err, "the contiguous retained range remains readable")
 		})
 	}
+}
+
+func TestEarliestIsTheLowestAvailableBlock(t *testing.T) {
+	t.Parallel()
+	apis, _ := setupPruneGating(t, pruneGatingConfig{mode: prune.ArchiveMode})
+	const floorBlock = uint64(9)
+	dropBodies(t, apis.rwDB, 1, floorBlock)
+	ctx := t.Context()
+
+	block, err := apis.eth.GetBlockByNumber(ctx, rpc.EarliestBlockNumber, false)
+	require.NoError(t, err)
+	require.Equal(t, floorBlock, block.Number.Uint64())
+	genesis, err := apis.eth.GetBlockByNumber(ctx, rpc.BlockNumber(0), false)
+	require.NoError(t, err)
+	require.Zero(t, genesis.Number.Uint64(), "an explicit block 0 is still genesis")
+
+	var crit filters.FilterCriteria
+	require.NoError(t, json.Unmarshal([]byte(`{"fromBlock":"earliest","toBlock":"0x9"}`), &crit))
+	_, err = apis.eth.GetLogs(ctx, crit)
+	require.NoError(t, err)
+	_, err = apis.erigon.GetLogs(ctx, crit)
+	require.NoError(t, err)
+	_, err = apis.erigon.GetLatestLogs(ctx, crit, filters.LogFilterOptions{LogCount: 10})
+	require.NoError(t, err)
+
+	earliest := rpc.EarliestBlockNumber
+	_, err = streamedResult(func(stream *jsonstream.Stream) error {
+		return apis.trace.Filter(ctx, TraceFilterRequest{FromBlock: &earliest}, nil, stream)
+	})
+	require.NoError(t, err)
+}
+
+func TestEarliestFollowsTheBlockRetention(t *testing.T) {
+	t.Parallel()
+	apis, _ := setupPruneGating(t, pruneGatingConfig{
+		mode: prune.Mode{Initialised: true, History: pruneGatingDistance, Blocks: pruneGatingDistance},
+	})
+	ctx := t.Context()
+
+	caps, err := apis.eth.Capabilities(ctx)
+	require.NoError(t, err)
+	oldest := uint64(*caps.Blocks.OldestBlock)
+	require.NotZero(t, oldest)
+
+	block, err := apis.eth.GetBlockByNumber(ctx, rpc.EarliestBlockNumber, false)
+	require.NoError(t, err)
+	require.Equal(t, oldest, block.Number.Uint64(), "earliest is the oldest block eth_capabilities reports")
+	number, err := apis.erigon.BlockNumber(ctx, new(rpc.EarliestBlockNumber))
+	require.NoError(t, err)
+	require.Equal(t, oldest, uint64(number))
+	fees, err := apis.eth.FeeHistory(ctx, 1, rpc.EarliestBlockNumber, nil)
+	require.NoError(t, err)
+	require.Equal(t, oldest, fees.OldestBlock.ToInt().Uint64())
 }
 
 func TestGasPriceOracleBackendBlockAvailability(t *testing.T) {

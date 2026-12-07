@@ -266,6 +266,7 @@ func NewBaseApi(f *rpchelper.Filters, stateCache kvcache.Cache, blockReader dbse
 		getLogsMaxResults: conf.GetLogsMaxResults,
 		logQueryLimit:     conf.LogQueryLimit,
 	}
+	api._blockReader = earliestBlockReader{FullBlockReader: blockReader, api: api}
 	_, api.remoteBlocks = unwrapBlockReader(blockReader).(*freezeblocks.RemoteBlockReader)
 	api._preMergeData.SetTTL(defaultPreMergeDataTTL)
 	api._preMergeUnsettledTTL = defaultUnsettledPreMergeTTL
@@ -316,6 +317,21 @@ func (api *BaseAPI) pendingBlock() *types.Block {
 		return nil
 	}
 	return api.filters.LastPendingBlock()
+}
+
+// earliestBlockReader resolves the "earliest" tag to the block boundary that the
+// pruning checks and eth_capabilities report.
+type earliestBlockReader struct {
+	dbservices.FullBlockReader
+	api *BaseAPI
+}
+
+func (r earliestBlockReader) EarliestBlock(ctx context.Context, tx kv.Tx) (uint64, error) {
+	head, err := rpchelper.GetLatestBlockNumber(tx)
+	if err != nil {
+		return 0, err
+	}
+	return r.api.blocksAvailableFrom(ctx, tx, head)
 }
 
 // canonicalViewReader resolves mutable canonical mappings through the state transaction.

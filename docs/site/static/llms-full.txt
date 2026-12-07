@@ -5772,7 +5772,7 @@ Accepted:
 
 - a `0x`-prefixed hex string without leading zeros — `"0x3"`, `"0x2ed119"`
 - a bare, unquoted JSON integer — `3`
-- the named tags `"earliest"`, `"latest"`, `"safe"`, `"finalized"`, `"pending"`
+- the named tags `"earliest"`, `"latest"`, `"safe"`, `"finalized"`, `"pending"`. `"earliest"` is the lowest block the node keeps: block 0 unless blocks are pruned, the first retained block otherwise. `"0x0"` always names genesis.
 - `null`, only for an **optional** parameter: the selector is left unset and the method's own default applies, `latest` for most. A **required** parameter, of either type, rejects `null` with `-32602` (`missing value for required argument N`). This holds for every such method, including `eth_getBlockByNumber`, `trace_block`, `eth_getBlockReceipts`, `eth_getBlockAccessList`, `eth_simulateV1`, `eth_getWitness`, `eth_getTxWitness`, `eth_getBlockByHash` and `trace_replayBlockTransactions`
 
 Rejected by both parameter types:
@@ -6258,7 +6258,7 @@ The `debug` namespace is intended for debugging and development purposes, not fo
 
 ## Conventions
 
-- **Block selectors.** Where a method takes a block number or tag, the tags are `"earliest"` (always block 0), `"latest"`, `"safe"`, `"finalized"`, `"latestExecuted"` and `"pending"`. Where it also takes a hash, an EIP-1898 object (`{"blockHash": …}` or `{"blockNumber": …}`) is accepted too. The `debug_trace*` methods reject `"pending"` with `-32602`.
+- **Block selectors.** Where a method takes a block number or tag, the tags are `"earliest"` (the lowest block the node keeps: block 0 unless blocks are pruned), `"latest"`, `"safe"`, `"finalized"`, `"latestExecuted"` and `"pending"`. Where it also takes a hash, an EIP-1898 object (`{"blockHash": …}` or `{"blockNumber": …}`) is accepted too. The `debug_trace*` methods reject `"pending"` with `-32602`.
 - **Integers.** Parameters described as `Integer` are JSON numbers, for example `1`. A hex string such as `"0x1"` is rejected.
 
 ## JSON-RPC Specification
@@ -7432,7 +7432,7 @@ Replays all transactions in a block returning the requested traces for each tran
 
 #### Parameters
 
-1. `Quantity`, `Tag` or `Hash` - Block number, one of the tags `"latest"`, `"earliest"`, `"safe"`, `"finalized"`, `"latestExecuted"`, or the hash of a canonical block, as a string or as an EIP-1898 object. `"earliest"` is block 0, which is outside the retention window of a pruned node. `'pending'` is not supported and returns `-32602`: tracing replays committed state, so there is no pending block to replay.
+1. `Quantity`, `Tag` or `Hash` - Block number, one of the tags `"latest"`, `"earliest"`, `"safe"`, `"finalized"`, `"latestExecuted"`, or the hash of a canonical block, as a string or as an EIP-1898 object. `"earliest"` is the lowest block the node keeps; when history is pruned further than blocks, tracing it returns the pruning error. `'pending'` is not supported and returns `-32602`: tracing replays committed state, so there is no pending block to replay.
 2. `Array` - Trace types: zero or more of `"vmTrace"`, `"trace"`, `"stateDiff"`.
 3. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](https://docs.erigon.tech/interacting-with-erigon/trace#optional-parameters-and-trace-settings).
 
@@ -7616,7 +7616,7 @@ Returns traces matching the given filter.
    - `count`: `Integer` - (optional) Maximum number of records to return. A JSON number; a hex string returns `-32602`. Without `count`, all matching records are returned. `count: 0` returns `[]` after the other members have been validated.
    - `mode`: `String` - (optional) Default is `"intersection"`: OR within each address list, AND between the two lists. An omitted, `null`, or empty list imposes no restriction. Set `"union"` to match either populated list and preserve the previous behavior when both lists are set. A `null` mode is the same as an omitted one. Other mode values, including `""` and values in a different case such as `"Union"`, return `-32602`.
 
-   The bounds accept a block number or the tags `"earliest"`, `"latest"`, `"safe"`, `"finalized"` and `"latestExecuted"`. `"earliest"` is block 0, so on a pruned node it returns the pruning error; use a block number inside the retention window instead. The `'pending'` tag is not supported for either block bound and returns `-32602`: `trace_filter` scans committed trace history, which has no pending block.
+   The bounds accept a block number or the tags `"earliest"`, `"latest"`, `"safe"`, `"finalized"` and `"latestExecuted"`. `"earliest"` is the lowest block the node keeps; when history is pruned further than blocks, a range from it returns the pruning error. The `'pending'` tag is not supported for either block bound and returns `-32602`: `trace_filter` scans committed trace history, which has no pending block.
 
    A bound past the latest executed block returns `-32602`, as in `eth_getLogs`, rather than an empty or truncated result. As in `eth_getLogs`, a bound is a block number or tag: a block hash or an EIP-1898 object returns `-32602`; use `blockHash` to select a block by hash. An explicit `null` for `blockHash`, `fromBlock` or `toBlock` is the same as omitting it.
 

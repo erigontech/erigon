@@ -138,6 +138,20 @@ func _GetBlockNumber(ctx context.Context, requireCanonical bool, blockNrOrHash r
 	return resolveBlockNumber(ctx, requireCanonical, blockNrOrHash, tx, br, plainStateBlockNumber)
 }
 
+// EarliestBlockReader is a block reader that knows the lowest block the node
+// serves, which the "earliest" tag names.
+type EarliestBlockReader interface {
+	EarliestBlock(ctx context.Context, tx kv.Tx) (uint64, error)
+}
+
+// ResolveEarliestBlock returns the block the "earliest" tag names.
+func ResolveEarliestBlock(ctx context.Context, tx kv.Tx, br dbservices.FullBlockReader) (uint64, error) {
+	if r, ok := br.(EarliestBlockReader); ok {
+		return r.EarliestBlock(ctx, tx)
+	}
+	return br.MinimumBlockAvailable(ctx, tx)
+}
+
 func resolveBlockNumber(ctx context.Context, requireCanonical bool, blockNrOrHash rpc.BlockNumberOrHash, tx kv.Tx, br dbservices.FullBlockReader, plainStateBlockNumber uint64) (blockNumber uint64, hash common.Hash, latest bool, found bool, err error) {
 	var ok bool
 	hash, ok = blockNrOrHash.Hash()
@@ -149,7 +163,10 @@ func resolveBlockNumber(ctx context.Context, requireCanonical bool, blockNrOrHas
 				blockNumber = plainStateBlockNumber
 			}
 		case rpc.EarliestBlockNumber:
-			blockNumber = 0
+			blockNumber, err = ResolveEarliestBlock(ctx, tx, br)
+			if err != nil {
+				return 0, common.Hash{}, false, false, err
+			}
 		case rpc.FinalizedBlockNumber:
 			blockNumber, err = GetFinalizedBlockNumber(tx)
 			if err != nil {
