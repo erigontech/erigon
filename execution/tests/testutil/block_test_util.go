@@ -28,6 +28,7 @@ import (
 	"math/big"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
@@ -340,7 +341,7 @@ func (bt *BlockTest) runChecks(m *execmoduletester.ExecModuleTester) error {
 		return err
 	}
 
-	validBlocks, err := bt.insertBlocks(m)
+	validBlocks, err := bt.insertBlocks(m, bt.json.Blocks)
 	if err != nil {
 		return err
 	}
@@ -407,12 +408,88 @@ func (bt *BlockTest) RunWithTesterCLI() (*execmoduletester.ExecModuleTester, err
 }
 
 // RunCLI executes the test without requiring a testing.T context, suitable for CLI usage.
+// A last block that becomes the head is validated as newPayload does, without a forkchoice commit.
 func (bt *BlockTest) RunCLI() error {
-	m, err := bt.RunWithTesterCLI()
-	if m != nil {
-		defer m.Close()
+	m, err := bt.newTester(nil)
+	if err != nil {
+		return err
 	}
-	return err
+	defer m.Close()
+	last := len(bt.json.Blocks) - 1
+	if last < 0 || !bt.headIsPoSBlock(last) {
+		return bt.runChecks(m)
+	}
+	if err := bt.validateGenesis(m); err != nil {
+		return err
+	}
+	validBlocks, err := bt.insertBlocks(m, bt.json.Blocks[:last])
+	if err != nil {
+		return err
+	}
+	return bt.validateInView(m, last, validBlocks)
+}
+
+func (bt *BlockTest) headIsPoSBlock(i int) bool {
+	h := bt.json.Blocks[i].BlockHeader
+	return h != nil && h.Hash == common.Hash(bt.json.BestBlock) && (h.Difficulty == nil || h.Difficulty.IsZero())
+}
+
+// validateInView validates block i and checks the post-state in the view of its executed state.
+func (bt *BlockTest) validateInView(m *execmoduletester.ExecModuleTester, i int, validBlocks []btBlock) error {
+	b := bt.json.Blocks[i]
+	cb, err := b.decode()
+	if err != nil {
+		bt.Reject(i, nil, err.Error())
+		return fmt.Errorf("block RLP decoding failed when expected to succeed: %w", err)
+	}
+	accessList, dropped := b.accessList(cb.HeaderNoCopy())
+	cb = types.NewBlockFromNetwork(cb.HeaderNoCopy(), cb.Body(), accessList)
+	if accessList != nil || dropped {
+		bt.deliveredAccessLists.Store(cb.Hash(), dropped)
+	}
+	if err := validateHeader(b.BlockHeader, cb.HeaderNoCopy()); err != nil {
+		return fmt.Errorf("deserialised block header validation failed: %w", err)
+	}
+	reject := func(err error) error {
+		hash := cb.Hash()
+		bt.Reject(i, &hash, err.Error())
+		return fmt.Errorf("block #%v insertion into chain failed: %w", cb.Number(), err)
+	}
+	status, err := m.InsertBlocks(m.Ctx, []*types.Block{cb})
+	if err != nil {
+		return reject(err)
+	}
+	if status != execmodule.ExecutionStatusSuccess {
+		return reject(fmt.Errorf("insert status %s", status))
+	}
+	checked := false
+	result, view, err := m.ExecModule.ValidateChainAndView(m.Ctx, cb, time.Hour, func(blockTx kv.TemporalTx, _ kv.TemporalGetter) error {
+		checked = true
+		lastTxNum, err := m.BlockReader.TxnumReader().Max(m.Ctx, blockTx, cb.NumberU64())
+		if err != nil {
+			return err
+		}
+		// The view answers reads as of a txNum; its latest values may still be the parent's.
+		if err := bt.validatePostState(state.New(state.NewHistoryReaderV3(blockTx, lastTxNum+1))); err != nil {
+			return fmt.Errorf("post state validation failed: %w", err)
+		}
+		return bt.validateImportedHeaders(blockTx, append(validBlocks, b), m)
+	})
+	if err != nil {
+		return err
+	}
+	if result.ValidationStatus != execmodule.ExecutionStatusSuccess {
+		return reject(fmt.Errorf("validation status %s: %s", result.ValidationStatus, result.ValidationError))
+	}
+	if view != nil {
+		if err := view(); err != nil {
+			return err
+		}
+	}
+	if !checked {
+		return errors.New("no state view of the last block")
+	}
+	return nil
 }
 
 // RunCLIWith is RunCLI with deliver importing the chain in place of the
@@ -473,10 +550,10 @@ See https://github.com/ethereum/tests/wiki/Blockchain-Tests-II
 	expected we are expected to ignore it and continue processing and then validate the
 	post state.
 */
-func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester) ([]btBlock, error) {
+func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester, blocks []btBlock) ([]btBlock, error) {
 	validBlocks := make([]btBlock, 0)
 	// insert the test blocks, which will execute all transaction
-	for bi, b := range bt.json.Blocks {
+	for bi, b := range blocks {
 		cb, err := b.decode()
 		if err != nil {
 			bt.Reject(bi, nil, err.Error())
