@@ -50,6 +50,7 @@ func (p *invertedIndexPrefetcher) prefetch(ctx context.Context, keys [][]byte) e
 	for len(p.txs) < min(int(p.workers), len(keys)) {
 		tx, err := p.db.BeginRo(kv.WithNonBlockingAcquire(ctx)) //nolint:gocritic // owned until the flush closes the prefetcher.
 		if err != nil {
+			p.close()
 			return err
 		}
 		p.txs = append(p.txs, tx)

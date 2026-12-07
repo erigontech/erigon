@@ -1758,6 +1758,18 @@ func TestInvertedIndexPrefetchReadLimit(t *testing.T) {
 	}
 }
 
+func TestInvertedIndexPrefetcherReleasesReadersOnAcquireError(t *testing.T) {
+	limiter := semaphore.NewWeighted(1)
+	db := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), t.TempDir()).
+		RoTxsLimiter(limiter).MustOpen()
+	t.Cleanup(db.Close)
+	p := newInvertedIndexPrefetcher(db, kv.TblTracesToIdx, 2)
+	defer p.close()
+	require.Error(t, p.prefetch(t.Context(), [][]byte{[]byte("a"), []byte("b")}))
+	require.True(t, limiter.TryAcquire(1), "a failed acquire must release the readers opened before it")
+	limiter.Release(1)
+}
+
 // TestInvIndexHasTxNumsInDB pins the txNum-indexed existence lookup: it answers
 // from the keys table alone, so it must see exactly the txNums that hold records.
 func TestInvIndexHasTxNumsInDB(t *testing.T) {

@@ -420,6 +420,13 @@ type iiPrefetchBatch struct {
 	keys  [][]byte
 }
 
+// reset drops references into ETL buffers, so a pooled batch does not keep them alive.
+func (b *iiPrefetchBatch) reset() {
+	clear(b.pairs)
+	clear(b.keys)
+	b.pairs, b.keys = b.pairs[:0], b.keys[:0]
+}
+
 var iiPrefetchBatchPool = sync.Pool{New: func() any { return new(iiPrefetchBatch) }}
 
 func (w *InvertedIndexBufferedWriter) loadIndex(ctx context.Context, chunks *iiChunkWriter) error {
@@ -430,10 +437,7 @@ func (w *InvertedIndexBufferedWriter) loadIndex(ctx context.Context, chunks *iiC
 	defer w.prefetcher.close()
 	b := iiPrefetchBatchPool.Get().(*iiPrefetchBatch)
 	defer func() {
-		// drop references into ETL buffers before pooling
-		clear(b.pairs[:cap(b.pairs)])
-		clear(b.keys[:cap(b.keys)])
-		b.pairs, b.keys = b.pairs[:0], b.keys[:0]
+		b.reset()
 		iiPrefetchBatchPool.Put(b)
 	}()
 	flush := func() error {
@@ -448,7 +452,7 @@ func (w *InvertedIndexBufferedWriter) loadIndex(ctx context.Context, chunks *iiC
 				return err
 			}
 		}
-		b.pairs, b.keys = b.pairs[:0], b.keys[:0]
+		b.reset()
 		return nil
 	}
 	var lastKey []byte
