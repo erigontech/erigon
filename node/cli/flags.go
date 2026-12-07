@@ -410,6 +410,9 @@ func ApplyFlagsForNodeConfig(ctx *cli.Command, cfg *nodecfg.Config, logger log.L
 			"action", "This flag will be removed in a future release. The downloader now manages concurrent downloads automatically.",
 		)
 	}
+	if v := ctx.String(utils.StateCacheFlag.Name); v != utils.StateCacheFlag.Value {
+		logger.Warn("[DEPRECATED] --state.cache flag is deprecated and has no effect", "flag", "state.cache", "provided_value", v)
+	}
 }
 
 func setEmbeddedRpcDaemon(ctx *cli.Command, cfg *nodecfg.Config, logger log.Logger) {

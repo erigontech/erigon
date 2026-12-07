@@ -602,6 +602,13 @@ var (
 		Name:  "rpc.allow-unprotected-txs",
 		Usage: "Allow for unprotected (non-EIP155 signed) transactions to be submitted via RPC",
 	}
+	// Deprecated: no longer has any effect; kept so that existing command lines still start.
+	StateCacheFlag = cli.StringFlag{
+		Name:   "state.cache",
+		Value:  "0MB",
+		Usage:  "(DEPRECATED: No longer has any effect) Amount of data to store in StateCache.",
+		Hidden: true,
+	}
 
 	// Network Settings
 	MaxPeersFlag = cli.IntFlag{

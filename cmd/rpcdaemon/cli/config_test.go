@@ -27,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -422,8 +423,18 @@ func TestGraphQLHandlerAdmissionControl(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 }
 
+// RootCommand registers its flags on a package-level command, so it runs once per test binary.
+var rootCommand = sync.OnceValues(RootCommand)
+
 func TestRootCommandRejectsInvalidCommitmentV3Env(t *testing.T) {
 	t.Setenv("ERIGON_COMMITMENT_V3", "0")
-	cmd, _ := RootCommand()
+	cmd, _ := rootCommand()
 	require.ErrorContains(t, cmd.PersistentPreRunE(cmd, nil), "accepted values are true or false")
+}
+
+func TestRootCommandAcceptsDeprecatedStateCache(t *testing.T) {
+	cmd, _ := rootCommand()
+	for _, size := range []string{"0MB", "512MB"} {
+		require.NoError(t, cmd.ParseFlags([]string{"--state.cache=" + size}))
+	}
 }
