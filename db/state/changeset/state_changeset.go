@@ -391,10 +391,12 @@ func ReadDiffSet(tx kv.Tx, blockNumber uint64, blockHash common.Hash) ([kv.Domai
 	return deserializeKeys(data), true, nil
 }
 
-// RewriteDiffSet drops stored entries from each selected domain's first step through last.
-// It then merges all of the writer's before-images for that domain. The writer's value wins
-// when the key and step match. A domain keeps its on-disk encoding unless this
-// rewrite removes or merges entries for it. A pruned block stays pruned.
+// RewriteDiffSet updates one block's changeset. For each domain in first, it removes
+// stored undo entries from first[domain] through last, inclusive. It then merges all
+// of the writer's undo entries for that domain, including entries outside that range.
+// The writer's previous value wins when the key and step match.
+// A domain keeps its on-disk encoding unless the rewrite removes or merges entries for it.
+// Pruned changesets stay pruned.
 func RewriteDiffSet(tx kv.RwTx, blockNumber uint64, hash common.Hash, first map[kv.Domain]kv.Step, last kv.Step, writes *StateChangeSet) error {
 	var previous [][]byte
 	data, found, err := readDiffSetBytes(tx, blockNumber, hash, &previous)
@@ -438,7 +440,8 @@ func RewriteDiffSet(tx kv.RwTx, blockNumber uint64, hash common.Hash, first map[
 	return writeDiffSetBytes(tx, blockNumber, hash, previous, updated)
 }
 
-// ClearDomainDiffs removes the undo records for cleared mutable domain data.
+// ClearDomainDiffs visits every retained block hash, including hashes on competing forks.
+// For each domain in first, it removes undo entries at or above that domain's starting step.
 func ClearDomainDiffs(ctx context.Context, tx kv.RwTx, first map[kv.Domain]kv.Step) error {
 	if len(first) == 0 {
 		return nil
@@ -511,8 +514,10 @@ func walkDiffSets(tx kv.Tx, prefix []byte, visit func(uint64, common.Hash) error
 	defer c.Close()
 	k, _, err := c.Seek(prefix)
 	for err == nil && k != nil && bytes.HasPrefix(k, prefix) {
-		next, more := kv.NextSubtree(k[:diffSetKeyLen]) // Skip the chunks, including any rewritten by visit.
-		if len(k) == diffSetKeyLen {                    // Orphan chunks have no count key.
+		// Seek past all chunks for this block hash. Compute the key before calling visit
+		// because the callback can write to the table and invalidate the current MDBX key.
+		next, more := kv.NextSubtree(k[:diffSetKeyLen])
+		if len(k) == diffSetKeyLen { // A count row marks a retained changeset.
 			if visitErr := visit(binary.BigEndian.Uint64(k), common.BytesToHash(k[dbutils.NumberLength:])); visitErr != nil {
 				return visitErr
 			}
@@ -525,6 +530,9 @@ func walkDiffSets(tx kv.Tx, prefix []byte, visit func(uint64, common.Hash) error
 	return err
 }
 
+// ReadLowestUnwindableBlock returns the block number of the first changeset count row,
+// or math.MaxUint64 if none remain. Pruning deletes rows in key order, removing each
+// count row before its chunks. The scan skips orphan chunks left by a partial prune.
 func ReadLowestUnwindableBlock(tx kv.Tx) (uint64, error) {
 	// TODO: move this function somewhere from `commitment`/`state` pkg
 	changesetsCursor, err := tx.Cursor(kv.ChangeSets3)
@@ -533,15 +541,6 @@ func ReadLowestUnwindableBlock(tx kv.Tx) (uint64, error) {
 	}
 	defer changesetsCursor.Close()
 
-	/* Rationale */
-	/*
-		We need to find the first block number in the changesets table that has a valid block number, however we need to avoid gaps.
-		In the table there are 2 kinds of keys:
-			1. BlockBodyKey(blockNumber, blockHash) -> chunkCount
-			2. BlockBodyKey(blockNumber, blockHash) + index -> chunk
-		Since key 1 is always lexigographically smaller than key 2, then if we have key 1, we also must have all key 2s for that block number without gaps in chunks.
-		Therefore, we can iterate over the keys and find the first key that conform to key 1 (aka len(key) == 40).
-	*/
 	var first []byte
 	for first, _, err = changesetsCursor.First(); first != nil; first, _, err = changesetsCursor.Next() {
 		if err != nil {
