@@ -175,8 +175,8 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		caller = accounts.InternAddress(tx.SenderAddress)
 	}
 	entered := false
-	if tracer := evm.Config().Tracer; tracer.HasEnterHook() || tracer.HasExitHook() {
-		// Default verification and failures before the EVM call still need a frame entry.
+	if tracer := evm.Config().Tracer; tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() {
+		// Native proofs, default approvals and early failures can finish without entering an EVM call.
 		defer func() {
 			if entered {
 				return
@@ -186,7 +186,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 				typ = STATICCALL
 			}
 			input := frame.Data
-			if frame.Mode == types.FrameProof && len(input) >= 64 {
+			if frame.Mode == types.FrameProof && len(input) >= 64 && tracer.HasEnterHook() {
 				input = proofCallData(input, ctx.SigningHash())
 			}
 			evm.captureBegin(0, typ, caller, target, false, input, frame.Limits, frame.Value, nil)

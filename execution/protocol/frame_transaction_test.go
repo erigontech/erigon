@@ -71,12 +71,24 @@ func TestFrameTransactionDefaultTransfer(t *testing.T) {
 	copy(tx.Frames[0].Data[64:], append([]byte{sig[64]}, sig[:64]...))
 	_, err = ValidateFrameTransaction(evm, tx)
 	require.NoError(t, err)
+
+	var initialFrameGas []mdgas.MdGas
+	config := evm.Config()
+	config.Tracer = &tracing.Hooks{OnGasChangeV2: func(_, gas mdgas.MdGas, reason tracing.GasChangeReason) {
+		if reason == tracing.GasChangeCallInitialBalance {
+			initialFrameGas = append(initialFrameGas, gas)
+		}
+	}}
+	evm.ResetBetweenBlocks(evm.Context, evm.TxContext, ts, config, evm.ChainRules())
+
 	msg, err := tx.AsMessage(types.Signer{}, nil, evm.ChainRules())
 	require.NoError(t, err)
 	gp := NewGasPool(30_000_000, 0)
 	result, err := ApplyMessage(evm, msg, gp, true, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, result.Err)
+	require.Equal(t, []mdgas.MdGas{tx.Frames[0].Limits, tx.Frames[1].Limits, tx.Frames[2].Limits}, initialFrameGas,
+		"a gas-only tracer should receive one initial balance per frame")
 	balance, err := ts.GetBalance(to)
 	require.NoError(t, err)
 	require.Equal(t, uint256.NewInt(124), &balance)
