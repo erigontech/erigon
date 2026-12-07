@@ -1994,7 +1994,17 @@ func finalizedBlockWrites(ts *state.TransactionState, rules *chain.Rules, blockN
 // resolveRelativeCredit resolves one blind credit onto the settled floor at version, emitting
 // the per-target absolute writes into aw and recording the balance read. Returns false if the
 // target is absent from committed state, so the caller must re-run the tx without deferral.
-func resolveRelativeCredit(aw *state.WriteSet, vm *state.VersionMap, addr accounts.Address, amount uint256.Int, version state.Version, stateReader state.StateReader, reads *state.ReadSet, ownBase *uint256.Int, isAmsterdam bool) (bool, error) {
+// recordPolicy carries the per-target inputs to the ValuesPath record-emission decision.
+type recordPolicy struct {
+	isCoinbase       bool
+	isBurnt          bool
+	ownNonceWrite    bool
+	ownCodeHashWrite bool
+	burntNil         bool
+	isAmsterdam      bool
+}
+
+func resolveRelativeCredit(aw *state.WriteSet, vm *state.VersionMap, addr accounts.Address, amount uint256.Int, version state.Version, stateReader state.StateReader, reads *state.ReadSet, ownBase *uint256.Int, policy recordPolicy) (bool, error) {
 	acc, err := vm.ApplyView(version.TxIndex, stateReader).ReadAccountData(addr)
 	if err != nil {
 		return false, err
@@ -2013,14 +2023,23 @@ func resolveRelativeCredit(aw *state.WriteSet, vm *state.VersionMap, addr accoun
 		reads.SetBalance(addr, state.VersionedRead[uint256.Int]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: acc.Balance})
 	}
 	balance, _ := state.ResolveRelativeBalance(base, amount, true)
-	// Author a ValuesPath record unless the target is a live account that already has one (a
-	// committed account, a BAL seed, or a record an earlier credit wrote this block). A first
-	// credit to a bare fee recipient — e.g. a coinbase absent from committed state — must write
-	// the record so the commitment composes the account and downstream existence reads see it.
-	_, _, hasRecord := vm.ReadAccountValues(addr, version.TxIndex)
+	// Author a ValuesPath record per target: the burnt recipient always carries one; the coinbase
+	// skips it only when the commitment can compose the account without it — a BAL seed, or a stable
+	// committed identity the tx does not re-key (no nonce/code-hash/balance write of its own) — and
+	// it is live; any other relative-credit target is a live contract that already has a record.
 	lifecycle, _, _, _ := vm.AccountLifecycleAt(addr, version.TxIndex)
-	skipValuesPath := hasRecord && lifecycle == state.LifecycleLive
-	emitResolvedBalance(aw, vm, addr, version, version.TxIndex, balance, acc, acc.Nonce, acc.CodeHash, false, false, !acc.CodeHash.IsEmpty(), skipValuesPath, isAmsterdam)
+	var skipValuesPath bool
+	switch {
+	case policy.isBurnt:
+		skipValuesPath = false
+	case policy.isCoinbase:
+		stable := !policy.isAmsterdam && policy.burntNil && !policy.ownNonceWrite && !policy.ownCodeHashWrite &&
+			(acc.Nonce != 0 || !acc.CodeHash.IsEmpty())
+		skipValuesPath = (vm.HasBAL || stable) && ownBase == nil && lifecycle == state.LifecycleLive
+	default:
+		skipValuesPath = true
+	}
+	emitResolvedBalance(aw, vm, addr, version, version.TxIndex, balance, acc, acc.Nonce, acc.CodeHash, false, false, !acc.CodeHash.IsEmpty(), skipValuesPath, policy.isAmsterdam)
 	return true, nil
 }
 
@@ -2036,12 +2055,24 @@ func (result *execResult) resolveRelativeBalances(
 	// absent committed account means the tx must re-run without deferral (nil result).
 	addWrites := &state.WriteSet{}
 	taskVersion := task.Version()
+	burntAddr := result.ExecutionResult.BurntContractAddress
+	burntNil := burntAddr.IsNil()
 	for addr, amount := range result.TxOut.RelativeBalanceCredits() {
 		var ownBase *uint256.Int
 		if bw, ok := result.TxOut.GetBalance(addr); ok {
 			ownBase = &bw.Val
 		}
-		ok, err := resolveRelativeCredit(addWrites, vm, addr, amount, taskVersion, stateReader, reads, ownBase, chainRules.IsAmsterdam)
+		_, ownNonce := result.TxOut.GetNonce(addr)
+		_, ownCodeHash := result.TxOut.GetCodeHash(addr)
+		policy := recordPolicy{
+			isCoinbase:       addr == result.Coinbase,
+			isBurnt:          !burntNil && addr == burntAddr,
+			ownNonceWrite:    ownNonce,
+			ownCodeHashWrite: ownCodeHash,
+			burntNil:         burntNil,
+			isAmsterdam:      chainRules.IsAmsterdam,
+		}
+		ok, err := resolveRelativeCredit(addWrites, vm, addr, amount, taskVersion, stateReader, reads, ownBase, policy)
 		if err != nil {
 			return nil, err
 		}

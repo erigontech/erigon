@@ -354,7 +354,7 @@ func TestApplyDeferredCreditKeepsPreCreationAbsence(t *testing.T) {
 	vm.WriteAccountValues(addr, state.Version{TxIndex: 0}, &created, true)
 
 	writes := &state.WriteSet{}
-	ok, err := resolveRelativeCredit(writes, vm, addr, *uint256.NewInt(1), state.Version{TxIndex: 1}, newMapStateReader(), &state.ReadSet{}, nil, false)
+	ok, err := resolveRelativeCredit(writes, vm, addr, *uint256.NewInt(1), state.Version{TxIndex: 1}, newMapStateReader(), &state.ReadSet{}, nil, recordPolicy{})
 	require.NoError(t, err)
 	require.True(t, ok)
 	balance, ok := writes.GetBalance(addr)

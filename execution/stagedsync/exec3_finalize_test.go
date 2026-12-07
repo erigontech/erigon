@@ -508,6 +508,11 @@ func findAddress(writes *state.WriteSet, addr accounts.Address) (*accounts.Accou
 	if _, hasRecord := writes.AccountValuesRecord(addr); !ok || !hasRecord {
 		return nil, state.Version{}, false
 	}
+	// A relative-credit carrier record (balanceType != absolute) is the fee/transfer delta input,
+	// not a live account record the resolve authored.
+	if _, bt, relOk := writes.RelativeBalanceRecord(addr); relOk && bt != state.BalanceAbsolute {
+		return nil, state.Version{}, false
+	}
 	vm := state.NewVersionMap(nil)
 	vm.FlushWrites(writes, true)
 	acc, _, _ := vm.ReadAccountValues(addr, w.WriteHeader.Version.TxIndex+1)
