@@ -652,7 +652,7 @@ func TestParseTransactionRejectsEmptyBlobHashes(t *testing.T) {
 	}
 }
 
-func TestParseTransactionRejectsInvalidFrameNonceKeys(t *testing.T) {
+func TestParseTransactionRejectsInvalidFrameNonceKeysBeforePoolPolicy(t *testing.T) {
 	chainID := uint256.NewInt(1)
 	for _, tc := range []struct {
 		name    string
@@ -662,8 +662,11 @@ func TestParseTransactionRejectsInvalidFrameNonceKeys(t *testing.T) {
 		{"wrapped", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			frame := framePoolSlot(t, common.Address{1}, 1, 2).Txn.(*types.FrameTransaction)
-			frame.NonceKeys = []uint256.Int{*uint256.NewInt(2), *uint256.NewInt(1)}
+			frame := &types.FrameTransaction{
+				ChainID:   *chainID,
+				NonceKeys: []uint256.Int{{2}, {1}},
+				Frames:    []types.Frame{{Mode: types.FrameSender}},
+			}
 			var encoded bytes.Buffer
 			if tc.wrapped {
 				frame.BlobVersionedHashes = []common.Hash{{1}}
@@ -672,12 +675,14 @@ func TestParseTransactionRejectsInvalidFrameNonceKeys(t *testing.T) {
 			} else {
 				require.NoError(t, frame.MarshalBinary(&encoded))
 			}
-			ctx := NewTxnParseContext(*chainID)
+			ctx := NewTxnParseContext(*chainID).WithPoolRules()
 			ctx.WithSender(false)
 			var slot TxnSlot
-			_, err := ctx.ParseTransaction(encoded.Bytes(), 0, &slot, nil, false /* hasEnvelope */, tc.wrapped, nil)
+			_, err := ctx.ParseTransaction(encoded.Bytes(), 0, &slot, nil, false /* hasEnvelope */, true /* wrappedWithBlobs */, nil)
 			require.ErrorIs(t, err, ErrParseTxn)
+			require.NotErrorIs(t, err, ErrRejected)
 			require.ErrorContains(t, err, "nonce keys not strictly increasing")
+			require.Empty(t, slot.BlobBundles)
 		})
 	}
 }
