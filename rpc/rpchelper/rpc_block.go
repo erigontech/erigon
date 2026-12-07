@@ -26,10 +26,8 @@ import (
 	"github.com/erigontech/erigon/rpc"
 )
 
-const UnknownBlockCode = -39001
-
 // unknownBlockError says that the safe or finalized tag cannot be resolved to a
-// block yet. Its code is UnknownBlockCode, and it unwraps to rpc.BlockNotFoundErr,
+// block yet. Its code is -39001, and it unwraps to rpc.BlockNotFoundErr,
 // so a method that answers null for an unknown block also answers null for it.
 type unknownBlockError struct {
 	requested   string
@@ -40,13 +38,9 @@ func (e *unknownBlockError) Error() string {
 	return fmt.Sprintf("block %q not available (head block: %d)", e.requested, e.latestBlock)
 }
 
-func (e *unknownBlockError) ErrorCode() int { return UnknownBlockCode }
+func (e *unknownBlockError) ErrorCode() int { return -39001 }
 
 func (e *unknownBlockError) Unwrap() error { return rpc.BlockNotFoundErr{BlockId: e.requested} }
-
-func unknownBlockErr(requested string, latestBlock uint64) error {
-	return &unknownBlockError{requested: requested, latestBlock: latestBlock}
-}
 
 func GetLatestBlockNumber(tx kv.Tx) (uint64, error) {
 	if headNum, ok := forkchoiceHeadNumber(tx); ok {
@@ -83,7 +77,7 @@ func GetFinalizedBlockNumber(tx kv.Tx) (uint64, error) {
 	}
 
 	latest, _ := GetLatestBlockNumber(tx)
-	return 0, unknownBlockErr("finalized", latest)
+	return 0, &unknownBlockError{requested: "finalized", latestBlock: latest}
 }
 
 func GetSafeBlockNumber(tx kv.Tx) (uint64, error) {
@@ -96,7 +90,7 @@ func GetSafeBlockNumber(tx kv.Tx) (uint64, error) {
 	}
 
 	latest, _ := GetLatestBlockNumber(tx)
-	return 0, unknownBlockErr("safe", latest)
+	return 0, &unknownBlockError{requested: "safe", latestBlock: latest}
 }
 
 func GetLatestExecutedBlockNumber(tx kv.Tx) (uint64, error) {
