@@ -54,6 +54,9 @@ type StateContext struct {
 func validateBundles(bundles []Bundle, chainID *uint256.Int) error {
 	empty := true
 	for b, bundle := range bundles {
+		if err := bundle.BlockOverride.CheckNumber(); err != nil {
+			return fmt.Errorf("bundle %d: %w", b, err)
+		}
 		for i := range bundle.Transactions {
 			if err := ethapi.CheckChainID(bundle.Transactions[i].ChainID, chainID); err != nil {
 				return fmt.Errorf("bundle %d, transaction %d: %w", b, i, err)
@@ -263,7 +266,9 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 	}
 	for bundleIdx, bundle := range bundles {
 		// first change blockContext
-		bundle.BlockOverride.OverrideBlockContext(&blockCtx, ethapi.BlockHashOverrides(overrideBlockHash))
+		if err := bundle.BlockOverride.OverrideBlockContext(&blockCtx, ethapi.BlockHashOverrides(overrideBlockHash)); err != nil {
+			return nil, err
+		}
 		activePrecompiles, err := stateOverride.ActivePrecompiles(blockCtx.Rules(chainConfig))
 		if err != nil {
 			return nil, err

@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
 func init() {
@@ -146,8 +147,9 @@ func newFlatCallTracer(ctx *tracers.Context, cfg json.RawMessage) (*tracers.Trac
 			OnEnterV2: ft.OnEnterV2,
 			OnExitV2:  ft.OnExitV2,
 		},
-		Stop:      ft.Stop,
-		GetResult: ft.GetResult,
+		Stop:              ft.Stop,
+		GetResult:         ft.GetResult,
+		MarshalFastJSONTo: ft.MarshalFastJSONTo,
 	}, nil
 }
 
@@ -211,30 +213,31 @@ func (t *flatCallTracer) OnTxEndV2(receipt *types.Receipt, txnGasUsage mdgas.Txn
 
 // GetResult returns an empty json object.
 func (t *flatCallTracer) GetResult() (json.RawMessage, error) {
-	if p := t.tracer.reason.Load(); p != nil {
-		return nil, *p
-	}
-	if len(t.tracer.callstack) < 1 {
-		return nil, errors.New("invalid number of calls")
-	}
-
-	flat, err := flatFromNested(&t.tracer.callstack[0], []int{}, t.config.ConvertParityErrors, t.ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	if t.tracer.frameTx != nil && flat[0].Result == nil {
-		flat[0].Result = newFlatCall(&t.tracer.callstack[0]).Result
-	}
-
-	res, err := json.Marshal(flat)
-	if err != nil {
+	s := jsonstream.New(nil)
+	if err := t.MarshalFastJSONTo(s); err != nil {
 		return nil, err
 	}
 	// The request can time out while the result is encoded.
 	if p := t.tracer.reason.Load(); p != nil {
 		return nil, *p
 	}
-	return res, nil
+	return s.Buffer(), nil
+}
+
+// MarshalFastJSONTo writes what GetResult returns one flat frame at a time, without building the whole flat trace.
+func (t *flatCallTracer) MarshalFastJSONTo(s *jsonstream.Stream) error {
+	if p := t.tracer.reason.Load(); p != nil {
+		return *p
+	}
+	if len(t.tracer.callstack) < 1 {
+		return errors.New("invalid number of calls")
+	}
+	s.WriteArrayStart()
+	if err := t.writeFlatFrames(s, &t.tracer.callstack[0], []int{}); err != nil {
+		return err
+	}
+	s.WriteArrayEnd()
+	return nil
 }
 
 // Stop terminates execution of the tracer at the first opportune moment.
@@ -242,8 +245,9 @@ func (t *flatCallTracer) Stop(err error) {
 	t.tracer.Stop(err)
 }
 
-// flatFromNested appends the flat frame of input, then those of the calls under it, to output.
-func flatFromNested(input *callFrame, traceAddress []int, convertErrs bool, ctx *tracers.Context, output []flatCallFrame) ([]flatCallFrame, error) {
+// writeFlatFrames writes the flat frame of input and then those of the calls under it. The calls share one trace
+// address slice, since each frame is encoded before the next call overwrites its last index.
+func (t *flatCallTracer) writeFlatFrames(s *jsonstream.Stream, input *callFrame, traceAddress []int) error {
 	var frame *flatCallFrame
 	switch input.Type {
 	case vm.CREATE, vm.CREATE2:
@@ -253,14 +257,14 @@ func flatFromNested(input *callFrame, traceAddress []int, convertErrs bool, ctx 
 	case vm.CALL, vm.STATICCALL, vm.CALLCODE, vm.DELEGATECALL:
 		frame = newFlatCall(input)
 	default:
-		return nil, fmt.Errorf("unrecognized call frame type: %s", input.Type)
+		return fmt.Errorf("unrecognized call frame type: %s", input.Type)
 	}
 
 	frame.TraceAddress = traceAddress
 	frame.Error = input.Error
 	frame.Subtraces = len(input.Calls)
-	fillCallFrameFromContext(frame, ctx)
-	if convertErrs {
+	fillCallFrameFromContext(frame, t.ctx)
+	if t.config.ConvertParityErrors {
 		convertErrorToParity(frame)
 	}
 
@@ -269,18 +273,26 @@ func flatFromNested(input *callFrame, traceAddress []int, convertErrs bool, ctx 
 	if input.Error != "" && input.Error != vm.ErrExecutionReverted.Error() {
 		frame.Result = nil
 	}
-
-	output = append(output, *frame)
-	for i := range input.Calls {
-		childAddr := childTraceAddress(traceAddress, i)
-		flat, err := flatFromNested(&input.Calls[i], childAddr, convertErrs, ctx, output)
-		if err != nil {
-			return nil, err
-		}
-		output = flat
+	if len(traceAddress) == 0 && t.tracer.frameTx != nil && frame.Result == nil {
+		frame.Result = newFlatCall(input).Result
 	}
 
-	return output, nil
+	b, err := json.Marshal(frame)
+	if err != nil {
+		return err
+	}
+	s.WriteRawBytes(b)
+	if len(input.Calls) == 0 {
+		return nil
+	}
+	child := childTraceAddress(traceAddress, 0)
+	for i := range input.Calls {
+		child[len(traceAddress)] = i
+		if err := t.writeFlatFrames(s, &input.Calls[i], child); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func toHexUint64Ptr(v uint64) *hexutil.Uint64 {
