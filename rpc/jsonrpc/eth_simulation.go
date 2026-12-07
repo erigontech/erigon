@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"reflect"
 	"slices"
@@ -128,41 +129,67 @@ func (b *SimulatedBlock) UnmarshalJSON(input []byte) error {
 	return nil
 }
 
-// checkOverrideKeys returns an error for a key of the JSON object that does not
-// name a field of t, or that names a field another key already names. Names
-// match case-insensitively, as in encoding/json. Repeated identical keys cannot
-// be seen here; encoding/json keeps the last one.
+// checkOverrideKeys runs checkKeys on the keys of a JSON object.
 func checkOverrideKeys(input json.RawMessage, t reflect.Type, what string) error {
-	var keys map[string]json.RawMessage
-	if err := json.Unmarshal(input, &keys); err != nil || keys == nil {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(input, &members); err != nil || members == nil {
 		return nil
 	}
-	seen := make(map[int]string)
-	for _, key := range slices.Sorted(maps.Keys(keys)) {
-		field := -1
-		for i := range t.NumField() {
-			f := t.Field(i)
-			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
-			if !f.IsExported() || name == "-" {
-				continue
-			}
-			if name == "" {
-				name = f.Name
-			}
-			if strings.EqualFold(key, name) {
-				field = i
-				break
-			}
+	return checkKeys(maps.Keys(members), t, what)
+}
+
+// checkKeys returns an error for a key that does not name a field of t, or that
+// names a field another key already names. Names match case-insensitively, as in
+// encoding/json, and fields of embedded structs count as fields of t. The keys
+// come from a decoded object, so only different spellings of a name are rejected:
+// for a key repeated with the same spelling, encoding/json keeps the last value.
+func checkKeys(keys iter.Seq[string], t reflect.Type, what string) error {
+	names := jsonFieldNames(t)
+	seen := make(map[string]string)
+	for _, key := range slices.Sorted(keys) {
+		i := slices.IndexFunc(names, func(name string) bool { return strings.EqualFold(key, name) })
+		if i < 0 {
+			return fmt.Errorf("unknown field %q in %s", truncateKey(key), what)
 		}
-		if field < 0 {
-			return fmt.Errorf("unknown field %q in %s", key, what)
+		if prev, ok := seen[names[i]]; ok {
+			return fmt.Errorf("keys %q and %q in %s name the same field", truncateKey(prev), truncateKey(key), what)
 		}
-		if prev, ok := seen[field]; ok {
-			return fmt.Errorf("keys %q and %q in %s name the same field", prev, key, what)
-		}
-		seen[field] = key
+		seen[names[i]] = key
 	}
 	return nil
+}
+
+func jsonFieldNames(t reflect.Type) []string {
+	var names []string
+	for f := range t.Fields() {
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		ft := f.Type
+		if ft.Kind() == reflect.Pointer {
+			ft = ft.Elem()
+		}
+		if f.Anonymous && name == "" && ft.Kind() == reflect.Struct {
+			names = append(names, jsonFieldNames(ft)...)
+			continue
+		}
+		if !f.IsExported() || name == "-" {
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		names = append(names, name)
+	}
+	return names
+}
+
+// truncateKey bounds a client-supplied key quoted in an error, which is sent
+// back in the response.
+func truncateKey(key string) string {
+	const maxKeyLen = 64
+	if len(key) <= maxKeyLen {
+		return key
+	}
+	return key[:maxKeyLen] + "…"
 }
 
 // SimulatedBlockResult represents the result of the simulated calls for a single block (i.e. one SimulatedBlock).
@@ -508,14 +535,16 @@ func (s *simulator) sanitizeCall(
 		// Default to the largest gas the block can still include, capped by the node's effective gas cap.
 		remaining := min(protocol.MaxInclusionGas(blockGas, isAmsterdam, !s.validation), effectiveCap)
 		args.Gas = (*hexutil.Uint64)(&remaining)
-	} else if globalGasCap > 0 && globalGasCap < uint64(*args.Gas) {
-		log.Warn("Caller gas above allowance, capping", "requested", args.Gas, "cap", globalGasCap)
-		args.Gas = (*hexutil.Uint64)(&globalGasCap)
 	}
 	executionContribution, stateContribution := protocol.InclusionContributions(uint64(*args.Gas), isAmsterdam, !s.validation)
 	if err := protocol.CheckBlockGasInclusion(blockGas, executionContribution, stateContribution, 0); err != nil {
 		return blockGasLimitReachedError(fmt.Sprintf("block gas limit reached: gas %d, execution gas left %d, state gas left %d",
 			uint64(*args.Gas), blockGas.ExecutionGasAvailable(), blockGas.StateGasAvailable()))
+	}
+	// The block admits the gas the call asked for; the request's gas cap only lowers it afterwards.
+	if globalGasCap > 0 && globalGasCap < uint64(*args.Gas) {
+		log.Warn("Caller gas above allowance, capping", "requested", args.Gas, "cap", globalGasCap)
+		args.Gas = (*hexutil.Uint64)(&globalGasCap)
 	}
 
 	if err := ethapi.ChainIDMismatch(args.ChainID, s.chainConfig.ChainID); err != nil {
@@ -790,7 +819,11 @@ func (s *simulator) simulateBlock(
 		if err := cur.WriteFlushedTo(writes, stateWriter); err != nil {
 			return fmt.Errorf("apply simulated writes: %w", err)
 		}
-		cur.ResetIO()
+		if balMode {
+			cur.ResetIO() // balIO keeps the read set
+		} else {
+			cur.ResetCallIO()
+		}
 		return nil
 	}
 
@@ -819,17 +852,17 @@ func (s *simulator) simulateBlock(
 	}
 	err = engine.Initialize(s.chainConfig, chainReader, header, startState, systemCallCustom, s.logger, vmConfig.Tracer)
 	if err != nil {
-		state.ReleaseExec(startState)
+		state.ReleasePooled(startState)
 		return nil, nil, err
 	}
 	// Logs of the pre-execution system calls are not returned and must not take a log index.
 	startState.ResetLogs()
 	startState.EndTransaction()
 	if err := recordPhase(startState); err != nil {
-		state.ReleaseExec(startState)
+		state.ReleasePooled(startState)
 		return nil, nil, err
 	}
-	state.ReleaseExec(startState)
+	state.ReleasePooled(startState)
 
 	callResults := make([]ethapi.CallResult, 0, len(bsc.Calls))
 	for callIndex := range bsc.Calls {
@@ -841,7 +874,7 @@ func (s *simulator) simulateBlock(
 		callResult, txn, receipt, err := s.simulateCall(ctx, blockCtx, callCur, callIndex, call, header,
 			&gasUsed, tracer, vmConfig, activePrecompiles)
 		if err != nil {
-			state.ReleaseExec(callCur)
+			state.ReleasePooled(callCur)
 			return nil, nil, err
 		}
 		txnList = append(txnList, txn)
@@ -849,10 +882,10 @@ func (s *simulator) simulateBlock(
 		callResults = append(callResults, *callResult)
 		callCur.EndTransaction()
 		if err := recordPhase(callCur); err != nil {
-			state.ReleaseExec(callCur)
+			state.ReleasePooled(callCur)
 			return nil, nil, err
 		}
-		state.ReleaseExec(callCur)
+		state.ReleasePooled(callCur)
 	}
 	header.GasUsed = gasUsed.BlockGasUsed()
 	if s.chainConfig.IsCancun(header.Time) {
@@ -867,7 +900,7 @@ func (s *simulator) simulateBlock(
 		}
 	}
 	endState := state.AcquireExec(stateReader, bs, blockNumber, len(bsc.Calls))
-	defer state.ReleaseExec(endState)
+	defer state.ReleasePooled(endState)
 	if s.traceTransfers {
 		endState.SetHooks(vmConfig.Tracer)
 	}

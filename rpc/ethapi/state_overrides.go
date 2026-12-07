@@ -195,7 +195,7 @@ func FinalizeCallTxTo(ts *state.TransactionState, rules *chain.Rules, stateWrite
 		}
 	}
 	ts.EndTransaction()
-	ts.ResetIO()
+	ts.ResetCallIO()
 	return nil
 }
 

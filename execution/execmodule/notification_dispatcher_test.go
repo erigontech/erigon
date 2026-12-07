@@ -102,6 +102,8 @@ func TestStateChangesSnapshotUsesExecutionProgress(t *testing.T) {
 	require.Equal(t, gointerfaces.ConvertHashToH256(executed.Hash()), batch.ChangeBatch[0].BlockHash)
 }
 
+func (c *stateChangesCapture) HasStateChangeSubscribers() bool { return true }
+
 func (c *stateChangesCapture) SendStateChanges(_ context.Context, batch *remoteproto.StateChangeBatch) {
 	c.batch = batch
 	c.calls++

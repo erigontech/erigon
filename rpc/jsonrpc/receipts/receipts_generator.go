@@ -400,19 +400,19 @@ func (g *Generator) GetReceipt(ctx context.Context, cfg *chain.Config, tx kv.Tem
 			cur := state.AcquireExec(reader, bs, blockNum, txnIndex)
 			_, err := protocol.ApplyTransactionWithEVM(cfg, g.engine, genEnv.gp, cur, genEnv.header, currTxn, genEnv.gasUsed, vm.Config{}, evm)
 			if err != nil {
-				state.ReleaseExec(cur)
+				state.ReleasePooled(cur)
 				return nil, fmt.Errorf("ReceiptGen.GetReceipts: bn=%d, txnIdx=%d, %w", blockNum, txnIndex, err)
 			}
 			if evm.Cancelled() {
-				state.ReleaseExec(cur)
+				state.ReleasePooled(cur)
 				return nil, fmt.Errorf("execution aborted (timeout = %v)", g.evmTimeout)
 			}
 
 			if err := sharedreceipts.EndTx(cur, evm.ChainRules(), stateWriter); err != nil {
-				state.ReleaseExec(cur)
+				state.ReleasePooled(cur)
 				return nil, fmt.Errorf("ReceiptGen.GetReceipt: bn=%d, txnIdx=%d, %w", blockNum, txnIndex, err)
 			}
-			state.ReleaseExec(cur)
+			state.ReleasePooled(cur)
 		}
 	} else {
 		genEnv, err = g.PrepareEnv(ctx, header, cfg, tx, index)
@@ -428,7 +428,7 @@ func (g *Generator) GetReceipt(ctx context.Context, cfg *chain.Config, tx kv.Tem
 	targetState := genEnv.ts
 	if calculatePostState && postState.CommitmentHistory {
 		targetState = state.AcquireExec(genEnv.ts.StateReader(), genEnv.ts.BlockState(), blockNum, index)
-		defer state.ReleaseExec(targetState)
+		defer state.ReleasePooled(targetState)
 	}
 
 	evm = protocol.CreateEVM(cfg, protocol.GetHashFn(genEnv.header, genEnv.getHeader), g.engine, accounts.NilAddress, targetState, genEnv.header, vm.Config{})
@@ -647,21 +647,21 @@ func (g *Generator) GetReceiptsPrefetched(ctx context.Context, cfg *chain.Config
 				return protocol.ApplyTransactionWithEVM(cfg, g.engine, genEnv.gp, cur, genEnv.header, txn, genEnv.gasUsed, vmCfg, evm)
 			})
 			if err != nil {
-				state.ReleaseExec(cur)
+				state.ReleasePooled(cur)
 				return nil, fmt.Errorf("ReceiptGen.GetReceipts: bn=%d, txnIdx=%d, %w", block.NumberU64(), i, err)
 			}
 			if evm.Cancelled() {
-				state.ReleaseExec(cur)
+				state.ReleasePooled(cur)
 				return nil, fmt.Errorf("execution aborted (timeout = %v)", g.evmTimeout)
 			}
 
 			txNum := minTxNum + 1 + uint64(i)
 
 			if err := sharedreceipts.EndTx(cur, evm.ChainRules(), stateWriter); err != nil {
-				state.ReleaseExec(cur)
+				state.ReleasePooled(cur)
 				return nil, fmt.Errorf("ReceiptGen.GetReceipts: bn=%d, txnIdx=%d, %w", blockNum, i, err)
 			}
-			state.ReleaseExec(cur)
+			state.ReleasePooled(cur)
 
 			var stateRoot []byte
 			if opts.CommitmentHistoryEnabled {
