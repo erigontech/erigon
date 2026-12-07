@@ -163,6 +163,50 @@ func TestCustomTraceResetRespectsRemainingReceiptFiles(t *testing.T) {
 	}
 }
 
+func TestCustomTraceResetKeepsUndoForHiddenReceiptFile(t *testing.T) {
+	const size = 5
+	ctx := t.Context()
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs, temporaltest.WithStepSize(size))
+	agg := db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
+	agg.EnableDomain(kv.RCacheDomain)
+
+	hash := common.Hash{1}
+	var undo changeset.StateChangeSet
+	undo.Diffs[kv.ReceiptDomain].DomainUpdate(rawtemporaldb.LogIndexAfterTxKey, 1, []byte{1})
+	undo.Diffs[kv.RCacheDomain].DomainUpdate(rawtemporaldb.ReceiptCacheKey, 1, []byte{2})
+	tx, doms := temporaltest.NewTestTxSD(t, db)
+	require.NoError(t, rawtemporaldb.AppendReceiptMetadata(doms.AsPutDel(tx), 1, 21_000, 0, size+1))
+	require.NoError(t, changeset.WriteDiffSet(tx, 1, hash, &undo))
+	require.NoError(t, doms.Commit(ctx, tx))
+	require.NoError(t, db.BuildFiles2(ctx, 0, 2, 2*size-1, false))
+	agg.JoinFileJobs()
+	agg.CloseFilesNoReopen()
+	require.NoError(t, app.DeleteStateSnapshots(app.DeleteStateSnapshotsArgs{Dirs: dirs, DomainNames: []string{"rcache"}, StepRange: "1-2"}))
+	require.NoError(t, agg.ReloadFiles())
+
+	files := agg.BeginFilesRo()
+	visibleEnd := files.TxNumsInFiles(kv.ReceiptDomain)
+	files.Close()
+	require.EqualValues(t, size, visibleEnd, "the receipt cache hides the second receipt file")
+
+	for _, resetCache := range []bool{false, true} {
+		require.NoError(t, stagedsync.StageCustomTraceReset(ctx, db, stagedsync.Produce{ReceiptDomain: true, RCacheDomain: resetCache}))
+		require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
+			diff, found, err := changeset.ReadDiffSet(tx, 1, hash)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, undo.Diffs[kv.ReceiptDomain].GetDiffSet(), diff[kv.ReceiptDomain], "the receipt file survived")
+			if resetCache {
+				require.Empty(t, diff[kv.RCacheDomain], "the receipt cache file was removed")
+			} else {
+				require.Equal(t, undo.Diffs[kv.RCacheDomain].GetDiffSet(), diff[kv.RCacheDomain])
+			}
+			return nil
+		}))
+	}
+}
+
 func TestCustomTracePublishesFilesAfterCompletedReplay(t *testing.T) {
 	t.Run("publish", func(t *testing.T) { testCustomTracePublication(t, false) })
 	t.Run("cancel_during_build", func(t *testing.T) { testCustomTracePublication(t, true) })
