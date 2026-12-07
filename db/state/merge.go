@@ -782,6 +782,9 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 	if !r.any() {
 		return nil, nil, nil
 	}
+	if r.history.needMerge && !r.index.needMerge {
+		r.index = r.history
+	}
 	var indexIn, historyIn *FilesItem
 	var comp *seg.Compressor
 	var datPath, idxPath string
@@ -983,13 +986,11 @@ func (dt *DomainRoTx) cleanAfterMerge(mergedValues, mergedIndex, mergedHistory *
 
 // Retire covered history inputs first so the index check sees which ranges still need their inputs.
 func (ht *HistoryRoTx) cleanAfterMerge(mergedIndex, mergedHistory *FilesItem) (deleted []string, retired []*FilesItem) {
-	if mergedHistory == nil || mergedHistory.endTxNum != 0 {
-		outs := ht.garbage(mergedHistory)
-		for _, out := range outs { // collect file names before files descriptors closed
-			deleted = append(deleted, out.FilePaths(ht.h.dirs.Snap)...)
-		}
-		retired = append(retired, retire(mvcc.RetireReasonMerged, ht.h.dirtyFiles, outs, ht.h.FilenameBase, ht.h.logger)...)
+	outs := ht.garbage(mergedHistory)
+	for _, out := range outs { // collect file names before files descriptors closed
+		deleted = append(deleted, out.FilePaths(ht.h.dirs.Snap)...)
 	}
+	retired = append(retired, retire(mvcc.RetireReasonMerged, ht.h.dirtyFiles, outs, ht.h.FilenameBase, ht.h.logger)...)
 	iNames, iRetired := ht.iit.cleanAfterMerge(mergedIndex)
 	return append(deleted, iNames...), append(retired, iRetired...)
 }

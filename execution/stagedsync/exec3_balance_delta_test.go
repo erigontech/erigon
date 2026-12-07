@@ -142,7 +142,7 @@ func TestParallelBalanceDeltaFlagsEarlyReaders(t *testing.T) {
 			}).buildExecResult()
 			result.TxOut = &state.WriteSet{}
 			result.DeferredCredits = map[accounts.Address]uint256.Int{recipient: *uint256.NewInt(1)}
-			be.tasks[0] = result.Task.(*taskVersion).execTask
+			be.tasks[0] = result.TxTask
 			be.finalizedResults[0] = result
 
 			base := newMapStateReader()
@@ -150,15 +150,15 @@ func TestParallelBalanceDeltaFlagsEarlyReaders(t *testing.T) {
 			account.Balance.SetUint64(100)
 			account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
 			base.accounts[recipient] = &account
-			ibs := state.NewWithVersionMap(base, be.blockState.VersionMap)
-			defer ibs.Close()
-			reader := be.tasks[2].Task.Version()
-			ibs.SetTxContext(reader.BlockNum, reader.TxIndex)
-			balance, err := ibs.GetBalance(recipient)
+			ts := state.NewWithVersionMap(base, be.blockState.VersionMap)
+			defer ts.Close()
+			reader := be.tasks[2].Version()
+			ts.WithTxContext(reader.BlockNum, reader.TxIndex)
+			balance, err := ts.GetBalance(recipient)
 			require.NoError(t, err)
 			require.Equal(t, account.Balance, balance)
-			be.blockIO.RecordReads(reader, ibs.Reads())
-			be.indexReads(2, ibs.Reads())
+			be.blockIO.RecordReads(reader, ts.Reads())
+			be.indexReads(2, ts.Reads())
 			require.True(t, be.validateNow(reader.TxIndex))
 			markValidated(be, 2)
 			markValidated(be, 0)
@@ -235,7 +235,7 @@ func TestParallelBalanceDeltaAbsentCreditReruns(t *testing.T) {
 	}).buildExecResult()
 	result.TxOut = &state.WriteSet{}
 	result.DeferredCredits = map[accounts.Address]uint256.Int{absent: *uint256.NewInt(1)}
-	be.tasks[0] = result.Task.(*taskVersion).execTask
+	be.tasks[0] = result.TxTask
 	be.finalizedResults[0] = result
 	markValidated(be, 0)
 
@@ -244,7 +244,7 @@ func TestParallelBalanceDeltaAbsentCreditReruns(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, blockResult)
 	require.NotContains(t, be.validateTasks.completeList(), 0, "the tx runs again")
-	require.True(t, be.tasks[0].Task.(*exec.TxTask).NoDeferredCredits.Load(), "the next run does not defer credits")
+	require.True(t, be.tasks[0].NoDeferredCredits.Load(), "the next run does not defer credits")
 }
 
 func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
@@ -278,12 +278,12 @@ func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 		}).buildExecResult()
 		result.TxOut = &state.WriteSet{}
 		result.DeferredCredits = map[accounts.Address]uint256.Int{recipient: *uint256.NewInt(1)}
-		be.tasks[0] = result.Task.(*taskVersion).execTask
+		be.tasks[0] = result.TxTask
 		be.finalizedResults[0] = result
 
 		existing := state.ReadSet{}
 		existing.SetBalance(sender, state.VersionedRead[uint256.Int]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: *uint256.NewInt(5)})
-		be.blockIO.RecordReads(result.Task.Version(), existing)
+		be.blockIO.RecordReads(result.TxTask.Version(), existing)
 		markValidated(be, 0)
 
 		base := newMapStateReader()
@@ -301,7 +301,7 @@ func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 	t.Run("sender rejected", func(t *testing.T) {
 		be, _ := run(t, false)
 		require.NotContains(t, be.validateTasks.completeList(), 0, "the tx runs again")
-		require.False(t, be.tasks[0].Task.(*exec.TxTask).NoDeferredCredits.Load())
+		require.False(t, be.tasks[0].NoDeferredCredits.Load())
 		reads := be.blockIO.ReadSet(0)
 		require.Equal(t, 1, reads.Len(), "the rejected attempt keeps exactly its recorded reads")
 		_, read := reads.GetBalance(recipient)
@@ -341,12 +341,12 @@ func TestParallelBalanceDeltaTopLevelCredit(t *testing.T) {
 
 	config := chainspec.Mainnet.Config
 	blockContext := protocol.NewEVMBlockContext(header, nil, nil, accounts.InternAddress(header.Coinbase), config)
-	ibs := state.AcquireExec(blockreplay.NewInMemReader(fx), nil, header.Number.Uint64(), 0)
-	defer state.ReleaseExec(ibs)
-	evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ibs, config, vm.Config{})
-	task := &exec.TxTask{Header: header, Config: config, Txs: transactions, EvmBlockContext: blockContext}
-	require.NoError(t, task.Reset(evm, ibs, calltracer.NewCallTracer(nil)))
-	result := task.Execute(evm, nil, nil, ibs, config, nil, datadir.Dirs{}, false)
+	ts := state.AcquireExec(blockreplay.NewInMemReader(fx), nil, header.Number.Uint64(), 0)
+	defer state.ReleaseExec(ts)
+	evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ts, config, vm.Config{})
+	task := &exec.TxTask{BlockContext: &exec.BlockContext{Header: header, Config: config, Txs: transactions, EvmBlockContext: blockContext, BlockState: ts.BlockState()}}
+	require.NoError(t, task.Reset(evm, ts, calltracer.NewCallTracer(nil)))
+	result := task.Execute(evm, nil, nil, ts, config, nil, datadir.Dirs{})
 	require.NoError(t, result.Err)
 	require.False(t, result.ExecutionResult.Failed())
 	recipient := accounts.InternAddress(counterAddr)
