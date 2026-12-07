@@ -542,7 +542,7 @@ func TestQueuedUnknownParentGloasBlockStartsELColumnsImportOnce(t *testing.T) {
 	require.Empty(t, *starts)
 
 	processing.err = nil
-	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	service.processScheduledBlock(t.Context(), root, job, time.Now().Add(blockRetryMaxDelay))
 	require.NoError(t, job.lastAttempt.err)
 	require.Equal(t, []elImportStart{{root: root, admitted: true}}, *starts)
 }
@@ -630,7 +630,7 @@ func TestQueuedUnknownParentFuluBlockStartsELColumnsImportOnce(t *testing.T) {
 	require.Equal(t, []elImportStart{{root: root}}, *starts)
 
 	processing.err = forkchoice.ErrEIP7594ColumnDataNotAvailable
-	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	service.processScheduledBlock(t.Context(), root, job, time.Now().Add(blockRetryMaxDelay))
 	require.ErrorIs(t, job.lastAttempt.err, forkchoice.ErrEIP7594ColumnDataNotAvailable)
 	require.Len(t, *starts, 1)
 }

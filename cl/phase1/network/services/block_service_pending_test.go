@@ -176,6 +176,7 @@ func TestPendingGossipRetainsInitialDatabaseFailure(t *testing.T) {
 				service.processScheduledBlock(t.Context(), root, job, now)
 				require.ErrorIs(t, job.lastAttempt.err, tc.interveningError)
 				processing.err = nil
+				now = now.Add(blockRetryMaxDelay)
 			}
 			select {
 			case <-indicesChanged:

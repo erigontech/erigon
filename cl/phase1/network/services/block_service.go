@@ -850,11 +850,15 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 		}
 		if blockVersion >= clparams.BellatrixVersion && blockVersion < clparams.GloasVersion {
 			if payload := msg.Block.Body.ExecutionPayload; payload != nil {
-				enabled, err := b.isExecutionEnabled(headState, payload)
-				if err != nil {
-					return err
+				// From Capella on, the timestamp check does not depend on is_execution_enabled.
+				executionEnabled = blockVersion >= clparams.CapellaVersion
+				if !executionEnabled {
+					enabled, err := b.isExecutionEnabled(headState, payload)
+					if err != nil {
+						return err
+					}
+					executionEnabled = enabled
 				}
-				executionEnabled = enabled
 				expectedTimestamp = state.ComputeTimestampAtSlot(headState, msg.Block.Slot)
 			}
 		}
@@ -1007,7 +1011,7 @@ func (b *blockService) isPayloadProcessed(blockRoot common.Hash) bool {
 	return seen && status == execution_client.PayloadStatusInvalidated
 }
 
-// isParentPayloadInvalidated walks up through NOT_VALIDATED ancestors, so it also reports a payload invalid only because an ancestor's payload is.
+// isParentPayloadInvalidated walks up to the first VALID ancestor or finality, so it also reports a payload invalid only because an ancestor's payload is.
 func (b *blockService) isParentPayloadInvalidated(root common.Hash, header *cltypes.BeaconBlockHeader, finalizedEpoch uint64) bool {
 	finalizedStartSlot, ok := safeMultiplyUint64(finalizedEpoch, b.beaconCfg.SlotsPerEpoch)
 	if !ok {
@@ -1021,7 +1025,7 @@ func (b *blockService) isParentPayloadInvalidated(root common.Hash, header *clty
 		if seen && status == execution_client.PayloadStatusInvalidated {
 			return true
 		}
-		if !seen || status == execution_client.PayloadStatusValidated || header.Slot <= finalizedStartSlot {
+		if (seen && status == execution_client.PayloadStatusValidated) || header.Slot <= finalizedStartSlot {
 			return false
 		}
 		root = header.ParentRoot
@@ -1040,8 +1044,8 @@ func (b *blockService) isExecutionEnabledAtJustified(payload *cltypes.Eth1Block)
 }
 
 // isExecutionEnabled is is_execution_enabled: the merge is complete, or the payload is not the default one.
-func (b *blockService) isExecutionEnabled(headState *state.CachingBeaconState, payload *cltypes.Eth1Block) (bool, error) {
-	if state.IsMergeTransitionComplete(headState) {
+func (b *blockService) isExecutionEnabled(s *state.CachingBeaconState, payload *cltypes.Eth1Block) (bool, error) {
+	if state.IsMergeTransitionComplete(s) {
 		return true, nil
 	}
 	payloadRoot, err := payload.HashSSZ()
@@ -1502,6 +1506,39 @@ func (b *blockService) loop(ctx context.Context) {
 			storageRetryDelay = 0
 		}
 	}
+	// Retries have their own slots, so they cannot push fresh gossip imports inline.
+	retrySlots := make(chan struct{}, maxConcurrentGossipBlockImports)
+	gossipRetryDone := make(chan *blockJobAttempt, cap(retrySlots))
+	// A gossip import retry may wait on the execution client, so it runs on a retry slot instead of holding the loop.
+	processScheduled := func(root [32]byte, job *blockJob, now time.Time) {
+		job.mu.Lock()
+		importRetry := job.store == nil && job.pendingBlockWrite == nil
+		notDue := job.running || job.terminal || now.Before(job.retryAfter)
+		job.mu.Unlock()
+		if !importRetry {
+			updateStorageBackoff(b.processScheduledBlock(ctx, root, job, now))
+			return
+		}
+		if !notDue {
+			select {
+			case retrySlots <- struct{}{}:
+				go func() {
+					defer func() { <-retrySlots }()
+					if attempt := b.processScheduledBlock(ctx, root, job, now); attempt != nil {
+						select {
+						case gossipRetryDone <- attempt:
+						case <-ctx.Done():
+						}
+					}
+				}()
+				return
+			default:
+			}
+		}
+		job.mu.Lock()
+		b.expireScheduledBlockLocked(root, job, now)
+		job.mu.Unlock()
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -1523,10 +1560,11 @@ func (b *blockService) loop(ctx context.Context) {
 					job.mu.Unlock()
 					return true
 				}
-				attempt := b.processScheduledBlock(ctx, root, job, now)
-				updateStorageBackoff(attempt)
+				processScheduled(root, job, now)
 				return true
 			})
+		case attempt := <-gossipRetryDone:
+			updateStorageBackoff(attempt)
 		case root := <-envelopeArrived:
 			go b.retryELColumnsImport(ctx, root)
 		case root := <-dataColumnStored:
@@ -1555,7 +1593,7 @@ func (b *blockService) loop(ctx context.Context) {
 				if err != nil || !available {
 					continue
 				}
-				updateStorageBackoff(b.processScheduledBlock(ctx, root, job, time.Now()))
+				processScheduled(root, job, time.Now())
 			}
 		case root := <-publishedBlockScheduled:
 			for root := range drainBlockRoots(publishedBlockScheduled, root) {
@@ -1634,6 +1672,7 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 	authenticated := false
 	accepted := false
 	var blockErr error
+	gossipImport := store == nil
 	if store == nil {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, b.gossipImportTimeout)
@@ -1696,9 +1735,11 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 	close(attempt.done)
 	job.lastAttempt = attempt
 	latest := generation == job.storeGeneration
-	// Preserve the accumulated execution delay across other errors so alternating failures
+	// Each gossip import attempt cancels payload preparation for its slot, so a failed one backs off too; storage
+	// failures share the loop's backoff. Preserve the accumulated delay across other errors so alternating failures
 	// cannot bypass backoff.
-	if latest && errors.Is(err, forkchoice.ErrNewPayloadNoStatus) {
+	importFailed := gossipImport && blockErr != nil && !waitsForBlockDependency(blockErr) && !errors.Is(blockErr, errBlockStorage) && !errors.Is(blockErr, context.Canceled)
+	if latest && (errors.Is(err, forkchoice.ErrNewPayloadNoStatus) || importFailed) {
 		if job.retryDelay == 0 {
 			job.retryDelay = blockRetryInitialDelay
 		} else {

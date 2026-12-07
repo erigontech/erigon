@@ -76,6 +76,20 @@ func TestProcessMessageRetriesWhenStoredColumnArrives(t *testing.T) {
 	})
 }
 
+type columnGatedOnBlockStore struct {
+	*onBlockErrorStore
+	ready    atomic.Bool
+	notReady error
+}
+
+func (s *columnGatedOnBlockStore) OnBlock(ctx context.Context, block *cltypes.SignedBeaconBlock, newPayload, fullValidation, checkDataAvaiability bool) error {
+	if !s.ready.Load() {
+		s.calls.Add(1)
+		return s.notReady
+	}
+	return s.onBlockErrorStore.OnBlock(ctx, block, newPayload, fullValidation, checkDataAvaiability)
+}
+
 // Real time, not synctest: a goroutine blocked on a mutex is not durably blocked.
 func TestArchiveColumnRetryDoesNotWaitForOperationFeed(t *testing.T) {
 	service, block, processing, peerDas := newFuluColumnGossipFixture(t)
@@ -85,10 +99,13 @@ func TestArchiveColumnRetryDoesNotWaitForOperationFeed(t *testing.T) {
 	subscription := service.emitter.Operation().Subscribe(events)
 	defer subscription.Unsubscribe()
 	storage := blob_storage.NewDataColumnStore(afero.NewMemMapFs(), service.beaconCfg, service.emitter)
+	gated := &columnGatedOnBlockStore{onBlockErrorStore: processing, notReady: processing.err}
+	processing.err = nil
+	service.forkchoiceStore = gated
 	peerDas.EXPECT().IsDataAvailable(block.Block.Slot, root).DoAndReturn(func(slot uint64, root common.Hash) (bool, error) {
 		saved, err := storage.GetSavedColumnIndex(t.Context(), slot, root)
 		if len(saved) > 0 {
-			processing.err = nil
+			gated.ready.Store(true)
 		}
 		return len(saved) > 0, err
 	}).AnyTimes()

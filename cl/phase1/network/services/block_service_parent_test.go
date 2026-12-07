@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
@@ -62,17 +63,30 @@ func TestBlockServiceGossipIgnoresChildOfInvalidatedGrandparentPayload(t *testin
 	require.Zero(t, scheduledBlockCount(t, service))
 }
 
-func TestBlockServiceGossipAncestorWalkStopsAtUnseenPayloadStatus(t *testing.T) {
-	service, block, processing, _ := newFuluColumnGossipFixture(t)
-	store := forkChoiceMock(processing)
-	parentRoot := block.Block.ParentRoot
-	grandparentRoot := common.Hash{0x61}
-	parentHeader := store.Headers[parentRoot]
-	store.Headers[grandparentRoot] = &cltypes.BeaconBlockHeader{Slot: parentHeader.Slot - 1}
-	parentHeader.ParentRoot = grandparentRoot
-	store.InvalidBlocks = map[common.Hash]struct{}{grandparentRoot: {}}
+func TestBlockServiceGossipAncestorWalkStopsOnlyAtValidPayload(t *testing.T) {
+	for name, tc := range map[string]struct {
+		parentStatus    *execution_client.PayloadStatus
+		wantInvalidated bool
+	}{
+		"unseen status is walked through": {wantInvalidated: true},
+		"validated parent ends the walk":  {parentStatus: ptr[execution_client.PayloadStatus](execution_client.PayloadStatusValidated)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			service, block, processing, _ := newFuluColumnGossipFixture(t)
+			store := forkChoiceMock(processing)
+			parentRoot := block.Block.ParentRoot
+			grandparentRoot := common.Hash{0x61}
+			parentHeader := store.Headers[parentRoot]
+			store.Headers[grandparentRoot] = &cltypes.BeaconBlockHeader{Slot: parentHeader.Slot - 1}
+			parentHeader.ParentRoot = grandparentRoot
+			store.InvalidBlocks = map[common.Hash]struct{}{grandparentRoot: {}}
+			if tc.parentStatus != nil {
+				store.PayloadStatusByRootMap[parentRoot] = *tc.parentStatus
+			}
 
-	require.False(t, service.isParentPayloadInvalidated(parentRoot, parentHeader, 0))
+			require.Equal(t, tc.wantInvalidated, service.isParentPayloadInvalidated(parentRoot, parentHeader, 0))
+		})
+	}
 }
 
 func TestBlockServiceGossipParentThatFailedValidation(t *testing.T) {
@@ -151,7 +165,7 @@ func TestBlockServiceGossipWrongTimestampWithUnknownParentIsRetried(t *testing.T
 	require.Equal(t, 1, scheduledBlockCount(t, service))
 }
 
-func newPreMergeBellatrixGossipFixture(t *testing.T, mutate func(*cltypes.SignedBeaconBlock)) (*blockService, *cltypes.SignedBeaconBlock) {
+func newPreMergeGossipFixture(t *testing.T, version clparams.StateVersion, mutate func(*cltypes.SignedBeaconBlock)) (*blockService, *cltypes.SignedBeaconBlock) {
 	t.Helper()
 	blocks, pre, _ := tests.GetBellatrixRandom()
 	source, err := pre.Copy()
@@ -165,6 +179,9 @@ func newPreMergeBellatrixGossipFixture(t *testing.T, mutate func(*cltypes.Signed
 	cfg.ElectraForkEpoch = cfg.FarFutureEpoch
 	cfg.FuluForkEpoch = cfg.FarFutureEpoch
 	cfg.GloasForkEpoch = cfg.FarFutureEpoch
+	if version >= clparams.CapellaVersion {
+		cfg.CapellaForkEpoch = 0
+	}
 	cfg.InitializeForkSchedule()
 	encoded, err := source.EncodeSSZ(nil)
 	require.NoError(t, err)
@@ -193,12 +210,16 @@ func newPreMergeBellatrixGossipFixture(t *testing.T, mutate func(*cltypes.Signed
 	parent.Block.Slot = parentSlot
 	parentRoot, err := parent.Block.HashSSZ()
 	require.NoError(t, err)
-	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.BellatrixVersion)
+	block := cltypes.NewSignedBeaconBlock(&cfg, version)
 	block.Block.Slot = childSlot
 	block.Block.ProposerIndex = proposerIndex
 	block.Block.ParentRoot = parentRoot
 	mutate(block)
 	domain, err := parentState.GetDomain(cfg.DomainBeaconProposer, childSlot/cfg.SlotsPerEpoch)
+	if version > clparams.BellatrixVersion {
+		forkVersion := utils.Uint32ToBytes4(uint32(cfg.GetForkVersionByVersion(version)))
+		domain, err = fork.ComputeDomain(cfg.DomainBeaconProposer[:], forkVersion, parentState.GenesisValidatorsRoot())
+	}
 	require.NoError(t, err)
 	signingRoot, err := fork.ComputeSigningRoot(block.Block, domain)
 	require.NoError(t, err)
@@ -220,7 +241,7 @@ func newPreMergeBellatrixGossipFixture(t *testing.T, mutate func(*cltypes.Signed
 
 func TestBlockServiceGossipPreMergeBellatrixTimestamp(t *testing.T) {
 	t.Run("non-default payload with zero block hash and wrong timestamp is rejected", func(t *testing.T) {
-		service, block := newPreMergeBellatrixGossipFixture(t, func(block *cltypes.SignedBeaconBlock) {
+		service, block := newPreMergeGossipFixture(t, clparams.BellatrixVersion, func(block *cltypes.SignedBeaconBlock) {
 			block.Block.Body.ExecutionPayload.Time = 1
 		})
 		err := service.validateGossip(t.Context(), block, nil)
@@ -228,13 +249,21 @@ func TestBlockServiceGossipPreMergeBellatrixTimestamp(t *testing.T) {
 		require.NotErrorIs(t, err, ErrIgnore)
 	})
 	t.Run("default payload is not checked", func(t *testing.T) {
-		service, block := newPreMergeBellatrixGossipFixture(t, func(*cltypes.SignedBeaconBlock) {})
+		service, block := newPreMergeGossipFixture(t, clparams.BellatrixVersion, func(*cltypes.SignedBeaconBlock) {})
 		require.NoError(t, service.validateGossip(t.Context(), block, nil))
 	})
 }
 
+func TestBlockServiceGossipPreMergeCapellaChecksTimestamp(t *testing.T) {
+	service, block := newPreMergeGossipFixture(t, clparams.CapellaVersion, func(*cltypes.SignedBeaconBlock) {})
+
+	err := service.validateGossip(t.Context(), block, nil)
+	require.ErrorContains(t, err, "invalid execution payload timestamp")
+	require.NotErrorIs(t, err, ErrIgnore)
+}
+
 func TestBlockServiceGossipPreMergeBellatrixDoesNotIgnoreInvalidatedParentWithoutExecution(t *testing.T) {
-	service, block := newPreMergeBellatrixGossipFixture(t, func(*cltypes.SignedBeaconBlock) {})
+	service, block := newPreMergeGossipFixture(t, clparams.BellatrixVersion, func(*cltypes.SignedBeaconBlock) {})
 	service.forkchoiceStore.(*mock_services.ForkChoiceStorageMock).PayloadStatusByRootMap[block.Block.ParentRoot] = execution_client.PayloadStatusInvalidated
 
 	require.NoError(t, service.validateGossip(t.Context(), block, nil))
@@ -252,7 +281,7 @@ func TestBlockServiceGossipBellatrixParentThatFailedValidation(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			service, block := newPreMergeBellatrixGossipFixture(t, tc.mutate)
+			service, block := newPreMergeGossipFixture(t, clparams.BellatrixVersion, tc.mutate)
 			store := service.forkchoiceStore.(*mock_services.ForkChoiceStorageMock)
 			parentRoot := block.Block.ParentRoot
 			justifiedRoot := common.Hash{0x63}
@@ -272,7 +301,7 @@ func TestBlockServiceGossipBellatrixParentThatFailedValidation(t *testing.T) {
 }
 
 func TestBlockServiceGossipBellatrixJustifiedStateLookupFailureIsIgnored(t *testing.T) {
-	service, block := newPreMergeBellatrixGossipFixture(t, func(*cltypes.SignedBeaconBlock) {})
+	service, block := newPreMergeGossipFixture(t, clparams.BellatrixVersion, func(*cltypes.SignedBeaconBlock) {})
 	store := service.forkchoiceStore.(*mock_services.ForkChoiceStorageMock)
 	parentRoot := block.Block.ParentRoot
 	store.JustifiedCheckpointVal = solid.Checkpoint{Root: common.Hash{0x64}}

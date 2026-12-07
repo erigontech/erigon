@@ -25,6 +25,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 )
@@ -237,16 +238,21 @@ func TestProcessMessageCountsImportSkippedByForkChoice(t *testing.T) {
 	require.False(t, blockPersisted(t, service, root))
 }
 
-func TestScheduledRetryRunsUnderImportDeadline(t *testing.T) {
+func TestProcessMessageBoundsImportAndScheduledRetryWithDeadline(t *testing.T) {
 	service, block, store, root := newAcceptFixture(t)
 	service.gossipImportTimeout = 50 * time.Millisecond
 	bound := &ctxBoundOnBlockStore{onBlockErrorStore: store.onBlockErrorStore, hadDeadline: make(chan bool, 2)}
 	service.forkchoiceStore = bound
+	retries := gossipBlockImportAfterAcceptCounter.WithLabelValues("retry")
+	beforeRetries := retries.GetValue()
+
 	require.NoError(t, processMessageWithin(t, t.Context(), service, block))
+
 	waitForGossipImports(t, service)
-	require.True(t, <-bound.hadDeadline)
+	require.True(t, receiveWithin(t, bound.hadDeadline), "each import attempt must run under a deadline")
 	v, queued := service.blocksScheduledForLaterExecution.Load([32]byte(root))
-	require.True(t, queued)
+	require.True(t, queued, "a timed-out import must be scheduled for retry")
+	require.Equal(t, beforeRetries+1, retries.GetValue())
 	job := v.(*blockJob)
 	job.mu.Lock()
 	job.retryAfter = time.Time{}
@@ -257,27 +263,80 @@ func TestScheduledRetryRunsUnderImportDeadline(t *testing.T) {
 		defer close(done)
 		service.processScheduledBlock(t.Context(), [32]byte(root), job, time.Now())
 	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("scheduled import attempt has no deadline")
-	}
-	require.True(t, <-bound.hadDeadline, "a scheduled import attempt must run under a deadline")
+	receiveWithin(t, done)
+	require.True(t, receiveWithin(t, bound.hadDeadline), "a scheduled import attempt must run under a deadline")
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	require.False(t, job.retryAfter.IsZero(), "a retry that ran out of time must back off")
 }
 
-func TestProcessMessageBoundsBackgroundImportAndSchedulesRetry(t *testing.T) {
+type stallingOnBlockStore struct {
+	*onBlockErrorStore
+	stallSlot uint64
+	stalled   chan struct{}
+}
+
+func (s *stallingOnBlockStore) OnBlock(ctx context.Context, block *cltypes.SignedBeaconBlock, newPayload, fullValidation, checkDataAvaiability bool) error {
+	if block.Block.Slot == s.stallSlot {
+		s.stalled <- struct{}{}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return s.onBlockErrorStore.OnBlock(ctx, block, newPayload, fullValidation, checkDataAvaiability)
+}
+
+func TestLoopRetriesOtherBlocksWhileOneImportStalls(t *testing.T) {
+	service, block, store, _ := newAcceptFixture(t)
+	service.gossipImportTimeout = time.Minute
+	encoded, err := block.EncodeSSZ(nil)
+	require.NoError(t, err)
+	other := cltypes.NewSignedBeaconBlock(service.beaconCfg, block.Version())
+	require.NoError(t, other.DecodeSSZ(encoded, int(block.Version())))
+	other.Block.Slot++
+	stalling := &stallingOnBlockStore{onBlockErrorStore: store.onBlockErrorStore, stallSlot: block.Block.Slot, stalled: make(chan struct{}, 1)}
+	service.forkchoiceStore = stalling
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	service.scheduleBlockForLaterProcessing(block, nil, true, false)
+	go service.loop(ctx)
+	receiveWithin(t, stalling.stalled)
+	service.scheduleBlockForLaterProcessing(other, nil, true, false)
+
+	require.Eventually(t, func() bool { return stalling.calls.Load() > 0 }, acceptTestTimeout, time.Millisecond, "a stalled retry must not hold the other scheduled retries")
+}
+
+func receiveWithin[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(acceptTestTimeout):
+		t.Fatal("timed out waiting for the import")
+		var zero T
+		return zero
+	}
+}
+
+func TestScheduledRetryOfLocalFailureBacksOffPayloadPreparationCancels(t *testing.T) {
 	service, block, store, root := newAcceptFixture(t)
-	service.gossipImportTimeout = 50 * time.Millisecond
-	bound := &ctxBoundOnBlockStore{onBlockErrorStore: store.onBlockErrorStore, hadDeadline: make(chan bool, 1)}
-	service.forkchoiceStore = bound
-	retries := gossipBlockImportAfterAcceptCounter.WithLabelValues("retry")
-	beforeRetries := retries.GetValue()
+	store.err = forkchoice.ErrMissingSegment
+	service.forkchoiceStore = store.onBlockErrorStore
+	job, _ := service.scheduleBlockForLaterProcessing(block, nil, false, false)
+	slot := block.Block.Slot
 
-	require.NoError(t, processMessageWithin(t, t.Context(), service, block))
+	start := time.Now()
+	interrupted := 0
+	for tick := range 5 {
+		_, finish, ok := service.forkchoiceStore.TryBeginPayloadPreparation(t.Context(), slot, slot)
+		require.True(t, ok)
+		service.processScheduledBlock(t.Context(), [32]byte(root), job, start.Add(time.Duration(tick)*blockJobsIntervalTick))
+		if finish() {
+			interrupted++
+		}
+	}
 
-	waitForGossipImports(t, service)
-	require.True(t, <-bound.hadDeadline, "each import attempt must run under a deadline")
+	require.Equal(t, 1, interrupted, "a failed retry must back off before it cancels payload preparation again")
 	_, queued := service.blocksScheduledForLaterExecution.Load([32]byte(root))
-	require.True(t, queued, "a timed-out import must be scheduled for retry")
-	require.Equal(t, beforeRetries+1, retries.GetValue())
+	require.True(t, queued, "a local failure may be transient, so the block stays queued")
 }
