@@ -253,3 +253,24 @@ func TestCachedValueGoDoesNotHoldTheCaller(t *testing.T) {
 	require.Equal(t, uint64(42), value)
 	require.True(t, observed)
 }
+
+// TestCachedValueGoSkipsAFreshValue pins that Go checks freshness under the same lock as
+// the claim: a caller that saw a stale value before a pass published must not start another.
+func TestCachedValueGoSkipsAFreshValue(t *testing.T) {
+	t.Parallel()
+
+	cached := new(CachedValue[uint64])
+	cached.SetTTL(time.Hour)
+	_, _, err := cached.Produce(t.Context(), produced(uint64(42)))
+	require.NoError(t, err)
+
+	var calls atomic.Int32
+	<-cached.Go(func() (uint64, bool, error) {
+		calls.Add(1)
+		return 7, true, nil
+	})
+
+	value, _, _ := cached.Load()
+	require.Zero(t, calls.Load())
+	require.Equal(t, uint64(42), value)
+}
