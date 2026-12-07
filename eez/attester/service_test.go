@@ -671,6 +671,8 @@ func TestFramesWithoutAnOperation(t *testing.T) {
 		return f
 	}
 	refused := rejections(codes.Unimplemented).GetValueUint64()
+	// Taken before the refusals, so reading the limiter at it adds no refill.
+	now := time.Now()
 	r, _ := ss.handle(t.Context(), newer(&provepb.ClientFrame{RequestId: 1}))
 	require.Equal(t, int32(codes.Unimplemented), r.GetRejected().GetCode())
 	ready, _ := ss.handle(t.Context(), w.begin(t))
@@ -682,13 +684,13 @@ func TestFramesWithoutAnOperation(t *testing.T) {
 	r, _ = ss.handle(t.Context(), newer(&provepb.ClientFrame{SessionId: make([]byte, 32), Epoch: 1, RequestId: 3}))
 	require.Equal(t, int32(codes.Unimplemented), r.GetRejected().GetCode())
 	require.Empty(t, r.SessionId)
-	require.True(t, full(ss.client.client.malformed, time.Now()))
+	require.True(t, full(ss.client.client.malformed, now))
 	require.Equal(t, refused, rejections(codes.Unimplemented).GetValueUint64())
 
 	r, _ = ss.handle(t.Context(), &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 4})
 	require.Equal(t, int32(codes.Unimplemented), r.GetRejected().GetCode())
 	require.Equal(t, ready.SessionId, r.SessionId)
-	require.False(t, full(ss.client.client.malformed, time.Now()))
+	require.False(t, full(ss.client.client.malformed, now))
 	require.Equal(t, refused+1, rejections(codes.Unimplemented).GetValueUint64())
 }
 
