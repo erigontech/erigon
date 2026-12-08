@@ -54,10 +54,12 @@ func TestBogotaSelfdestructToSelfClearsContract(t *testing.T) {
 		factory: {Code: factoryCode, Nonce: 1},
 	}}
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(key))
+	signer := types.LatestSignerForChainID(config.ChainID)
 	chainPack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
-		txn, err := types.SignTx(types.NewTransaction(b.TxNonce(sender), factory, uint256.NewInt(7), 1_000_000, uint256.NewInt(10_000_000_000), nil), *types.LatestSignerForChainID(config.ChainID), key)
+		txn := types.NewTransaction(b.TxNonce(sender), factory, uint256.NewInt(7), 1_000_000, uint256.NewInt(10_000_000_000), nil)
+		signed, err := types.SignTx(txn, *signer, key)
 		require.NoError(t, err)
-		b.AddTx(txn)
+		b.AddTx(signed)
 	})
 	require.NoError(t, err)
 	require.Equal(t, uint64(types.ReceiptStatusSuccessful), chainPack.Receipts[0][0].Status)

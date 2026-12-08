@@ -193,16 +193,16 @@ func TestSetCodeAuthorityAdoptsThenSelfdestructs(t *testing.T) {
 	delegate := common.HexToAddress("0xd0d0")
 	template := common.HexToAddress("0x2020")
 	beneficiary := common.HexToAddress("0xb0b0")
-	adopted := program.New().Push(42).Op(vm.POP, vm.STOP).Bytes()
+	adoptedCode := program.New().Push(42).Op(vm.POP, vm.STOP).Bytes()
 	delegateCode := program.New().Sstore(0, 1).Push(template).Op(vm.SETCODEFROM, vm.POP).
 		Push(beneficiary).Op(vm.SELFDESTRUCT).Bytes()
 
 	for _, tc := range []struct {
-		name    string
-		balance uint64
+		name           string
+		initialBalance uint64
 	}{
 		{name: "new authority"},
-		{name: "existing authority", balance: 1},
+		{name: "existing authority", initialBalance: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config := chain.TestChainOsakaConfig.Copy()
@@ -212,11 +212,11 @@ func TestSetCodeAuthorityAdoptsThenSelfdestructs(t *testing.T) {
 			alloc := types.GenesisAlloc{
 				sender:      {Balance: big.NewInt(1_000_000_000_000_000_000)},
 				delegate:    {Code: delegateCode},
-				template:    {Code: adopted},
+				template:    {Code: adoptedCode},
 				beneficiary: {Code: []byte{byte(vm.STOP)}},
 			}
-			if tc.balance != 0 {
-				alloc[authority] = types.GenesisAccount{Balance: new(big.Int).SetUint64(tc.balance)}
+			if tc.initialBalance != 0 {
+				alloc[authority] = types.GenesisAccount{Balance: new(big.Int).SetUint64(tc.initialBalance)}
 			}
 			genesis := &types.Genesis{Config: config, GasLimit: 30_000_000, Alloc: alloc}
 			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(senderKey))
@@ -240,14 +240,14 @@ func TestSetCodeAuthorityAdoptsThenSelfdestructs(t *testing.T) {
 				require.EqualValues(t, 1, nonce)
 				code, err := st.GetCode(addr)
 				require.NoError(t, err)
-				require.Equal(t, adopted, code)
+				require.Equal(t, adoptedCode, code)
 				require.Equal(t, uint256.Int{1}, storageAt(t, st, authority, 0))
 				balance, err := st.GetBalance(addr)
 				require.NoError(t, err)
 				require.Equal(t, uint256.Int{}, balance)
 				balance, err = st.GetBalance(accounts.InternAddress(beneficiary))
 				require.NoError(t, err)
-				require.Equal(t, uint256.Int{tc.balance}, balance)
+				require.Equal(t, uint256.Int{tc.initialBalance}, balance)
 			})
 		})
 	}
