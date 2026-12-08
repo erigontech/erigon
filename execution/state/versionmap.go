@@ -3161,7 +3161,7 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 		}
 	}
 	for a, tr := range rs.balance {
-		if vm.HasBAL && !ok(vm.validateBalanceAtDestruct(a, tr, txIdx)) {
+		if vm.HasBAL && !ok(vm.validateBalanceAtDestruct(a, tr, txIdx, checkVersion)) {
 			return
 		}
 		if !ok(validatePath(a, BalancePath, tr.ReadHeader)) {

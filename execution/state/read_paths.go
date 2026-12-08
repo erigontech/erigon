@@ -301,6 +301,16 @@ func (ts *TransactionState) wroteAccountLifecycle(addr accounts.Address) bool {
 	return created || destructed || recorded
 }
 
+// ReusesCallee reports whether a frame may reuse the lookups of its earlier CALL to addr: nothing tracks or
+// traces code access, and this tx has no create, self-destruct, account or code write of addr.
+func (ts *TransactionState) ReusesCallee(addr accounts.Address) bool {
+	if ts.codeAccess != nil || dbg.TraceTransactionIO {
+		return false
+	}
+	_, codeWritten := ts.writes.GetCode(addr)
+	return !codeWritten && !ts.wroteAccountLifecycle(addr)
+}
+
 func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key accounts.StorageKey, commited bool, skipStorage bool, r *readPathResult) {
 	// Block-STM read-once: a value already recorded for (addr, path, key) this attempt
 	// must be returned unchanged. Re-resolving and re-recording would let a later-diverged
