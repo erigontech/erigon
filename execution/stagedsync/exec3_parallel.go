@@ -1496,8 +1496,8 @@ func (pe *parallelExecutor) execLoopStop(blockResult *blockResult, sizeCutPendin
 // unfoldedWriteSizeEstimate is the rough sd.mem growth, in bytes, of folding one fixed-size write.
 const unfoldedWriteSizeEstimate = 128
 
-func foldSizeEstimate(ws state.WriteSetView) int64 {
-	return int64(ws.Count())*unfoldedWriteSizeEstimate + int64(state.CodeBytes(ws))
+func foldSizeEstimate(writeCount int, ws state.WriteSetView) int64 {
+	return int64(writeCount)*unfoldedWriteSizeEstimate + int64(state.CodeBytes(ws))
 }
 
 // batchSizeEstimate is the size the batch-size cut compares to the limit: the
@@ -3360,10 +3360,14 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			applyResult.versionMap = be.blockState.VersionMap
 			if result.writes != nil {
 				applyResult.writes = result.writes
-				be.applyCount += applyResult.writes.Count()
-				applyResult.foldSize = foldSizeEstimate(applyResult.writes)
-				pe.unfoldedSize.Add(applyResult.foldSize)
+				writeCount := applyResult.writes.Count()
+				be.applyCount += writeCount
+				applyResult.foldSize = foldSizeEstimate(writeCount, applyResult.writes)
 			}
+			if applyResult.receipt != nil && pe.rs.PersistReceiptsCacheV2() {
+				applyResult.foldSize += int64(applyResult.receipt.Size())
+			}
+			pe.unfoldedSize.Add(applyResult.foldSize)
 
 			if err := be.sendResult(ctx, &applyResult, false); err != nil {
 				return nil, err
@@ -3527,8 +3531,9 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 
 			// A read-only versionMap-slice view over the finalize write-set.
 			finalizeWrites = state.NewVersionMapWriteView(ivw, be.blockState.VersionMap, finalVersion.TxIndex)
-			be.applyCount += finalizeWrites.Count()
-			finalizeFoldSize = foldSizeEstimate(finalizeWrites)
+			writeCount := finalizeWrites.Count()
+			be.applyCount += writeCount
+			finalizeFoldSize = foldSizeEstimate(writeCount, finalizeWrites)
 			pe.unfoldedSize.Add(finalizeFoldSize)
 		}
 
