@@ -43,6 +43,9 @@ type ForkGraph interface {
 	BeginChainSegment(signedBlock *cltypes.SignedBeaconBlock, blockRoot common.Hash, fullValidation bool) (*ChainSegment, ChainSegmentInsertionResult, error)
 	CommitChainSegment(segment *ChainSegment) (*state.CachingBeaconState, ChainSegmentInsertionResult, error)
 	SetNextEpochState(parentRoot common.Hash, state *state.CachingBeaconState)
+	// ViewNextEpochState calls fn with the precomputed epoch-start state if it was advanced from parentRoot to slot.
+	// fn runs under the fork graph lock: it must be cheap and must not call back into fork choice.
+	ViewNextEpochState(parentRoot common.Hash, slot uint64, fn func(*state.CachingBeaconState) error) (bool, error)
 	GetHeader(blockRoot common.Hash) (*cltypes.BeaconBlockHeader, bool)
 	GetBlock(blockRoot common.Hash) (*cltypes.SignedBeaconBlock, bool)
 	RangeRetainedBlocks(visit func(*cltypes.BeaconBlock))

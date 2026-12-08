@@ -68,6 +68,9 @@ type ForkChoiceStorageReader interface {
 	GetOwnedStateAtBlockRoot(blockRoot common.Hash, reuse *state.CachingBeaconState) (*state.CachingBeaconState, error)
 	// State-view callbacks must not call fork choice, mutate the state or keep it after returning.
 	ViewStateAtBlockRoot(blockRoot common.Hash, fn func(*state.CachingBeaconState) error) error
+	// ViewNextEpochState calls fn with the precomputed epoch-start state advanced from parentRoot to slot, if any.
+	// It must not be called inside a synced-data head view: the fork graph takes the head lock under its own lock.
+	ViewNextEpochState(parentRoot common.Hash, slot uint64, fn func(*state.CachingBeaconState) error) (bool, error)
 	ViewCurrentStateAtBlockRoot(blockRoot common.Hash, fn func(*state.CachingBeaconState) error) error
 	GetFinalityCheckpoints(
 		blockRoot common.Hash,

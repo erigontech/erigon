@@ -475,6 +475,7 @@ func (b *BeaconState) SetInactivityScores(scores []uint64) {
 }
 
 func (b *BeaconState) SetInactivityScoresRaw(scores solid.Uint64VectorSSZ) {
+	setUint64ListProgressiveHashing(scores, b.version >= clparams.GloasVersion)
 	b.inactivityScores = scores
 	b.markLeaf(InactivityScoresLeafIndex)
 }
@@ -595,6 +596,7 @@ func (b *BeaconState) SetStateRoots(roots solid.HashVectorSSZ) {
 // SetBlockRoots sets the block roots of the BeaconState.
 func (b *BeaconState) SetBalances(balances solid.Uint64VectorSSZ) {
 	b.markLeaf(BalancesLeafIndex)
+	setUint64ListProgressiveHashing(balances, b.version >= clparams.GloasVersion)
 	b.balances = balances
 }
 

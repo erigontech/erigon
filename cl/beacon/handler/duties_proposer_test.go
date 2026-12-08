@@ -432,6 +432,40 @@ func TestGetDutiesProposerRecentFuluUsesEpochLookahead(t *testing.T) {
 	require.Equal(t, before, during)
 }
 
+func TestGetDutiesProposerRecentFuluStateEpochsBehindTarget(t *testing.T) {
+	_, _, _, _, postState, handler, _, manager, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	cfg := handler.beaconChainCfg
+	blockEpoch := state.Epoch(postState)
+	cfg.FuluForkEpoch = blockEpoch
+	cfg.InitializeForkSchedule()
+
+	blockState, err := handler.copyHeadStateForDuties(postState)
+	require.NoError(t, err)
+	increaseProposerTestBalance(t, blockState)
+	require.NoError(t, blockState.UpgradeToFulu())
+	requested := blockEpoch + 3
+	requestedSlot := requested * cfg.SlotsPerEpoch
+
+	expectedState, err := blockState.Copy()
+	require.NoError(t, err)
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(expectedState, requestedSlot))
+	head, err := expectedState.Copy()
+	require.NoError(t, err)
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(head, requestedSlot+cfg.SlotsPerEpoch))
+
+	blockRoot, err := head.GetBlockRootAtSlot(requestedSlot + cfg.SlotsPerEpoch - 1)
+	require.NoError(t, err)
+	require.NotEmpty(t, blockRoot)
+	fcu.StateAtBlockRootVal[blockRoot] = blockState
+	fcu.FinalizedSlotVal = blockState.Slot()
+	fcu.LowestAvailableSlotVal = &requestedSlot
+	require.NoError(t, manager.OnHeadStateWithBlockRoot(head, common.Hash{1}))
+
+	response := getProposerDutiesForEpoch(t, handler, requested)
+	require.Equal(t, clparams.FuluVersion.String(), response.Version)
+	requireProposerDuties(t, response.Data, expectedState, requestedSlot, firstEpochProposers(expectedState))
+}
+
 func TestGetDutiesProposerRecentPreFuluUsesEpochState(t *testing.T) {
 	for _, lastBlockInEpoch := range []bool{true, false} {
 		t.Run(strconv.FormatBool(lastBlockInEpoch), func(t *testing.T) {
@@ -605,6 +639,48 @@ func TestGetDutiesProposerAdvancesHeadCopyAcrossTargetFork(t *testing.T) {
 			require.Contains(t, body, "proposer duties for epoch")
 		})
 	}
+}
+
+func TestGetDutiesProposerAdvancesPreFuluHeadCopyToFuluTargetEpoch(t *testing.T) {
+	_, _, _, _, postState, handler, _, manager, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+
+	cfg := handler.beaconChainCfg
+	headEpoch := state.Epoch(postState)
+	targetEpoch := headEpoch + 2
+	cfg.FuluForkEpoch = targetEpoch
+	cfg.InitializeForkSchedule()
+
+	head, err := handler.copyHeadStateForDuties(postState)
+	require.NoError(t, err)
+	require.Equal(t, clparams.ElectraVersion, head.Version())
+	active := head.GetActiveValidatorsIndices(headEpoch + 2)
+	require.Greater(t, len(active), 100)
+	target := uint64(active[0])
+	require.NoError(t, head.SetWithdrawalCredentialForValidatorAtIndex(int(target), common.Hash{byte(cfg.CompoundingWithdrawalPrefix)}))
+	for _, source := range active[1:] {
+		require.NoError(t, head.SetWithdrawableEpochForValidatorAtIndex(int(source), targetEpoch))
+		head.GetPendingConsolidations().Append(&solid.PendingConsolidation{SourceIndex: uint64(source), TargetIndex: target})
+	}
+	require.NoError(t, manager.OnHeadStateWithBlockRoot(head, manager.HeadRoot()))
+
+	expectedSlot := targetEpoch * cfg.SlotsPerEpoch
+	expectedState, err := head.Copy()
+	require.NoError(t, err)
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(expectedState, expectedSlot))
+	require.Equal(t, clparams.FuluVersion, expectedState.Version())
+	expected := firstEpochProposers(expectedState)
+
+	intermediate, err := head.Copy()
+	require.NoError(t, err)
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(intermediate, (headEpoch+1)*cfg.SlotsPerEpoch))
+	stale, err := intermediate.GetBeaconProposerIndices(targetEpoch)
+	require.NoError(t, err)
+	require.NotEqual(t, stale, expected)
+
+	setDutiesClockEpoch(handler, headEpoch+1)
+	response := getProposerDutiesForEpoch(t, handler, targetEpoch)
+	require.Equal(t, clparams.FuluVersion.String(), response.Version)
+	requireProposerDuties(t, response.Data, expectedState, expectedSlot, expected)
 }
 
 func TestGetDutiesProposerAdvancesFuluHeadCopyAcrossTargetFork(t *testing.T) {
