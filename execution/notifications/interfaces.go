@@ -27,6 +27,7 @@ import (
 // remote subscribers use the same messages.
 type StateChangeConsumer interface {
 	SendStateChanges(ctx context.Context, sc *remoteproto.StateChangeBatch)
+	HasStateChangeSubscribers() bool
 }
 
 // ChainEventNotifier is the interface for delivering chain events (new headers,
