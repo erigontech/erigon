@@ -1503,9 +1503,12 @@ func (sd *SharedDomains) getLatest(domain kv.Domain, tx kv.TemporalTx, k []byte,
 		getOpts = getOpts.WithBuf(opts.buf)
 	}
 
-	v, step, err = tx.GetLatest(domain, k, getOpts)
-	if err != nil {
-		return nil, 0, fmt.Errorf("storage %x read error: %w", k, err)
+	var fromHashFile bool
+	if v, step, fromHashFile = sd.codeFromHashFile(domain, tx, opts, maxStep); !fromHashFile {
+		v, step, err = tx.GetLatest(domain, k, getOpts)
+		if err != nil {
+			return nil, 0, fmt.Errorf("storage %x read error: %w", k, err)
+		}
 	}
 	if domain == kv.CommitmentDomain && sd.commitmentV3 {
 		v = bytes.Clone(v)
@@ -1534,6 +1537,24 @@ func (sd *SharedDomains) getLatest(domain kv.Domain, tx kv.TemporalTx, k []byte,
 		}
 	}
 	return v, step, nil
+}
+
+// codeFromHashFile reads committed code by its codeHash from the CODE_BY_HASH_DIR file. The step it returns is the
+// first one after the code files, like a read of the newest code file.
+func (sd *SharedDomains) codeFromHashFile(domain kv.Domain, tx kv.TemporalTx, opts getLatestOptions, maxStep kv.Step) ([]byte, kv.Step, bool) {
+	f := codeByHash()
+	if f == nil || domain != kv.CodeDomain || len(opts.codeHash) != length.Hash || opts.hashFromMem || maxStep != kv.NoStepBound {
+		return nil, 0, false
+	}
+	last := cache.ClampFillTxNum(tx.Debug(), kv.CodeDomain, math.MaxUint64)
+	if last == math.MaxUint64 {
+		return nil, 0, false
+	}
+	v, ok := f.get(opts.codeHash, opts.buf)
+	if !ok {
+		return nil, 0, false
+	}
+	return v, kv.Step((last + 1) / sd.StepSize()), true
 }
 
 // GetCodeSize returns the length of the contract code at addr, probing a
@@ -1583,6 +1604,13 @@ func (sd *SharedDomains) getCodeSize(tx kv.TemporalTx, view cache.ReadView, addr
 				view.FillCodeSize(codeHash, len(cv), txNum)
 				return len(cv), true, nil
 			}
+		}
+	}
+
+	if f := codeByHash(); f != nil && len(fillHash) == length.Hash {
+		if size, ok := f.size(fillHash); ok {
+			view.FillCodeSize(fillHash, size, txNum)
+			return size, true, nil
 		}
 	}
 
