@@ -137,7 +137,7 @@ jobs:
               fixtures-tarball: eest_devnet
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0 --experimental.bal"
-              max-failures: 220 # Missing EIP-8298: https://github.com/erigontech/erigon/issues/25241
+              max-failures: 0
               # The two BAL modes also expose https://github.com/erigontech/erigon/issues/26421 and https://github.com/erigontech/erigon/issues/26703.
               wirex-max-failures: 462 # Measured on the pinned fixtures in https://github.com/erigontech/erigon/actions/runs/47143804633
             - sim: consume-enginex
@@ -147,7 +147,7 @@ jobs:
               fixtures-tarball: eest_devnet
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0 --experimental.bal"
-              max-failures: 8 # 6 SETCODEFROM cases + 2 legacy chain-ID errors: https://github.com/erigontech/erigon/issues/25241
+              max-failures: 2 # Legacy chain-ID errors: https://github.com/erigontech/erigon/issues/25241
               wirex-max-failures: 12 # Opcode and legacy transaction failures: https://github.com/erigontech/erigon/issues/25241
         shell: bash
         run: |

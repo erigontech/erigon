@@ -154,8 +154,16 @@ func (ctx *TxnParseContext) decodeTxn(txBytes []byte, legacy bool) (types.Transa
 	if s.Remaining() != 0 {
 		return nil, fmt.Errorf("trailing bytes after transaction")
 	}
-	if blob, ok := txn.(*types.BlobTx); ok && len(blob.BlobVersionedHashes) == 0 {
-		return nil, types.ErrBlobTxnEmptyBlobs
+	switch tx := txn.(type) {
+	case *types.BlobTx:
+		if len(tx.BlobVersionedHashes) == 0 {
+			return nil, types.ErrBlobTxnEmptyBlobs
+		}
+	case *types.FrameTransaction:
+		// Invalid nonce keys make the gossip packet malformed even if the frame also fails pool policy.
+		if err := tx.ValidateNonceKeys(); err != nil {
+			return nil, err
+		}
 	}
 	return txn, nil
 }

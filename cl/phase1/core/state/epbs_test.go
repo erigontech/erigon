@@ -442,3 +442,16 @@ func makeValidBuilderDeposit(t *testing.T, cfg *clparams.BeaconChainConfig) (
 
 	return pubkey, withdrawalCredentials, amount, signature
 }
+
+func TestInitiateBuilderExitIgnoresIndexPastInt(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	s := state2.New(&cfg)
+	builders := solid.NewStaticListSSZ[*cltypes.Builder](64, 73)
+	builders.Append(&cltypes.Builder{Version: cfg.PayloadBuilderVersion, WithdrawableEpoch: cfg.FarFutureEpoch})
+	s.SetBuilders(builders)
+
+	for _, index := range []uint64{1 << 63, math.MaxUint64} {
+		s.InitiateBuilderExit(index)
+	}
+	require.Equal(t, cfg.FarFutureEpoch, s.GetBuilders().Get(0).WithdrawableEpoch)
+}
