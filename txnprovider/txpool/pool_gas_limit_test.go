@@ -134,13 +134,13 @@ func requireSubPoolHeapsInOrder(t *testing.T, pool *TxPool) {
 	checkWorstQueue("queued", pool.queued.worst)
 }
 
-func TestOnNewBlockGasLimitChange(t *testing.T) {
+func TestOnNewBlockGasLimitChangeKeepsSubPoolPlacement(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		step uint64
 	}{
 		{name: "base-fee-unchanged"},
-		{name: "base-fee-changed", step: 100},
+		{name: "base-fee-changed", step: 500},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			pool, txns := newGasLimitGuardPool(t)
