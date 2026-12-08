@@ -83,6 +83,25 @@ reporting "28 entries diverge from canonical (retire bug)" is therefore
 misnamed: divergence between generations is legal, and the question it should
 be asking is which generation is advertised.
 
+**But the answer differs between a set's members, and that is new.** A primary
+is not reproducible: its bytes come out of the compressor, and a local build
+does not reproduce the publisher's. An accessor now is — `0a170d6aa5` made the
+transactions indexes read the datadir salt, which was the last builder drawing
+a random one, and that salt is distributed with the snapshots rather than
+generated locally. So every accessor is a function of the primary it indexes
+and a value the whole population shares.
+
+That asymmetry decides what a comparison between two nodes can mean. Comparing
+primaries can never agree and should not be attempted. Comparing accessors can
+agree, and a disagreement is then real information: either the primaries differ
+or the salts do. It also means an **accessor** can be content-addressed while
+the set it belongs to cannot, so if any member of a set is to carry a hash in
+the catalogue, the accessors are the members that can.
+
+It does not settle whether accessors *should* be compared, or built locally
+inside a published range at all. It settles that the comparison is now capable
+of a meaningful answer, which it was not before.
+
 ## 5. The one thing the spec does not settle
 
 Both `Builder` and `Downloader` hold `Establish`, `Add`, `Publish` and
