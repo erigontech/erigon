@@ -39,8 +39,9 @@ type poolTask struct {
 	next       int
 	prevWrites *state.WriteSet
 	result     *exec.TxResult
-	reruns     int
-	finalRuns  int
+
+	reruns                int
+	runsOnCommittedPrefix int
 
 	mu            sync.Mutex
 	parked        bool
@@ -180,7 +181,7 @@ func (pt *poolTask) bumpInc(p *taskPool) bool {
 	be, tv := pt.be, pt.tv
 	// Check predecessor nonce writes on the first retry after a run that began
 	// with all predecessors committed. Later retries see the same writes.
-	if pt.finalRuns == 1 {
+	if pt.runsOnCommittedPrefix == 1 {
 		if err := be.checkCommittedBALNonces(tv); err != nil {
 			pt.send(p, &exec.TxResult{TxTask: tv, Err: err})
 			return false
@@ -263,7 +264,7 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 
 func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	be, tv := pt.be, pt.tv
-	finalExec := be.frontier() >= tv.Index-1
+	prefixCommittedAtStart := be.frontier() >= tv.Index-1
 	if err := wk.ensureTx(p); err != nil {
 		pt.sendOperational(p, fmt.Errorf("block %d tx %d: open roTx: %w", be.blockNum, tv.Index, err))
 		return false
@@ -296,14 +297,14 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 		}
 		be.Mutex.Unlock()
 	}
-	return pt.afterRun(p, result, finalExec)
+	return pt.afterRun(p, result, prefixCommittedAtStart)
 }
 
 // afterRun decides what follows a run: re-run, publish, or wait for the read target.
-func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool) bool {
+func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, prefixCommittedAtStart bool) bool {
 	be, tv := pt.be, pt.tv
-	if finalExec && be.blockState.HasBAL {
-		pt.finalRuns++
+	if prefixCommittedAtStart && be.blockState.HasBAL {
+		pt.runsOnCommittedPrefix++
 	}
 	// A run that recorded a read dependency is void whatever it returned (a cancelled frame tx returns an error).
 	// A recorded dependency always names a lower tx.
@@ -317,7 +318,7 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 		return pt.rerunAfterPredecessor()
 	}
 	if result.Err != nil {
-		if finalExec {
+		if prefixCommittedAtStart {
 			pt.send(p, result)
 			return false
 		}
@@ -347,27 +348,29 @@ func (be *blockExecutor) checkCommittedBALNonces(reader *exec.TxTask) error {
 	if err != nil || hash != *h.BlockAccessListHash {
 		return nil
 	}
-	first := be.tasks[0].TxIndex
+	firstTxIndex := be.tasks[0].TxIndex
 	list := be.balSidecar.BlockAccessList()
 	for i := range list {
-		ac := &list[i]
-		for _, change := range ac.NonceChanges {
-			txIndex := int(change.Index) - 1
-			if txIndex >= reader.TxIndex {
+		account := &list[i]
+		for _, change := range account.NonceChanges {
+			writerTxIndex := int(change.Index) - 1
+			if writerTxIndex >= reader.TxIndex {
 				break
 			}
-			if txIndex < first {
+			if writerTxIndex < firstTxIndex {
 				continue
 			}
-			w, ok := be.blockIO.WriteSet(txIndex).GetNonce(accounts.InternAddress(ac.Address))
-			if !ok || w.Val != change.Value {
-				writer := "block initialization"
-				if change.Index != 0 {
-					writer = fmt.Sprintf("tx %d", txIndex)
-				}
-				return fmt.Errorf("%w: block access list mismatch: %s does not set the nonce of %s to %d",
-					types.ErrInvalidBlockAccessList, writer, ac.Address, change.Value)
+			nonceWrite, ok := be.blockIO.WriteSet(writerTxIndex).GetNonce(accounts.InternAddress(account.Address))
+			if ok && nonceWrite.Val == change.Value {
+				continue
 			}
+
+			writer := "block initialization"
+			if change.Index != 0 {
+				writer = fmt.Sprintf("tx %d", writerTxIndex)
+			}
+			return fmt.Errorf("%w: block access list mismatch: %s does not set the nonce of %s to %d",
+				types.ErrInvalidBlockAccessList, writer, account.Address, change.Value)
 		}
 	}
 	return nil

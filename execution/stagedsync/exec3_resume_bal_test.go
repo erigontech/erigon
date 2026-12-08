@@ -599,14 +599,15 @@ func NewBALRetryBlock(t *testing.T, changeNonce bool) (*types.Genesis, *types.Bl
 func TestResumedBlockChecksCommittedNonceOnRetry(t *testing.T) {
 	fx := newResumeBALFixture(t)
 	retryingTx := len(fx.block.Transactions()) - 1
-	afterWriter := resumePoint(retryingTx)
+	writerTx := retryingTx - 1
 	for _, point := range []resumePoint{afterBlockInit, afterTx0, afterTx1} {
+		lastAppliedTx := int(point) - 1
 		for _, changeNonce := range []bool{false, true} {
 			t.Run(fmt.Sprintf("resume=%d/changeNonce=%t", point, changeNonce), func(t *testing.T) {
 				ranAfterForcedRetries := fx.retryAfterNonceWrite(t, changeNonce)
 				verdict, err := fx.exec(t, fx.block, point)
 				require.NoError(t, err)
-				if changeNonce && point < afterWriter {
+				if changeNonce && writerTx > lastAppliedTx {
 					require.NotNil(t, verdict)
 					require.ErrorIs(t, verdict, rules.ErrInvalidBlock)
 					require.False(t, ranAfterForcedRetries(), "the nonce mismatch must stop tx %d during the forced retries", retryingTx)
