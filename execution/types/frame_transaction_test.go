@@ -43,6 +43,7 @@ func TestFrameTransactionEncoding(t *testing.T) {
 	sender := common.HexToAddress("0x1234567890123456789012345678901234567890")
 	payload, err := rlp.EncodeToBytes([]any{
 		uint64(1),
+		[]uint64{},
 		uint64(7), sender,
 		[]any{[]any{uint64(1), uint64(3), []byte{}, []uint64{100, 0}, uint64(0), []byte{}}},
 		[]uint64{20, 2},
@@ -72,15 +73,21 @@ func TestFrameTransactionEncoding(t *testing.T) {
 	require.Equal(t, txn.Hash(), decoded.Hash())
 }
 
-func TestFrameTransactionRejectsNonceKeyList(t *testing.T) {
-	payload, err := rlp.EncodeToBytes([]any{
-		uint64(1), []uint64{1}, uint64(0), common.Address{}, []Frame{{}}, FrameFees{}, []common.Hash{},
-	})
-	require.NoError(t, err)
-	encoded := append([]byte{FrameTxType}, payload...)
-	_, err = DecodeTransaction(encoded)
-	require.Error(t, err)
-	require.Error(t, checkTxnShape(encoded))
+func TestFrameTransactionRequiresEmptyNonceKeys(t *testing.T) {
+	for name, nonceFields := range map[string][]any{
+		"missing list": {uint64(0)},
+		"empty string": {[]byte{}, uint64(0)},
+		"zero key":     {[]uint64{0}, uint64(0)},
+		"two keys":     {[]uint64{1, 2}, uint64(0)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fields := append([]any{uint64(1)}, nonceFields...)
+			payload, err := rlp.EncodeToBytes(append(fields, common.Address{}, []Frame{{}}, FrameFees{}, []common.Hash{}))
+			require.NoError(t, err)
+			_, err = DecodeTransaction(append([]byte{FrameTxType}, payload...))
+			require.Error(t, err)
+		})
+	}
 }
 
 func TestFrameTransactionExhaustedNonce(t *testing.T) {
@@ -157,16 +164,12 @@ func TestFrameTransactionProofGas(t *testing.T) {
 	claim := FrameClaim{Key: common.Hash{1}, Message: common.Hash{2}}
 	// Each witness byte costs 16 gas even when zero.
 	const wantIntrinsic = 12_000 + 475 + (62*4 + 2*16) + 2*16
-	for _, flags := range []uint8{0, FrameProofCommit} {
-		for _, witness := range [][]byte{{0, 0}, {0xff, 0xff}} {
-			proof := claim.ProofFrame(witness, 0)
-			proof.Flags = flags
-			tx := FrameTransaction{Frames: []Frame{proof}}
-			require.NoError(t, tx.Validate())
-			intrinsic, _, _, err := tx.GasLimits()
-			require.NoError(t, err)
-			require.EqualValuesf(t, wantIntrinsic, intrinsic, "flags=%d witness=%x", flags, witness)
-		}
+	for _, witness := range [][]byte{{0, 0}, {0xff, 0xff}} {
+		tx := FrameTransaction{Frames: []Frame{claim.ProofFrame(witness, 0)}}
+		require.NoError(t, tx.Validate())
+		intrinsic, _, _, err := tx.GasLimits()
+		require.NoError(t, err)
+		require.EqualValuesf(t, wantIntrinsic, intrinsic, "witness=%x", witness)
 	}
 }
 
@@ -344,14 +347,14 @@ func TestFrameTransactionExplicitSignatureMutation(t *testing.T) {
 }
 
 func TestMalformedProofFrames(t *testing.T) {
-	valid := FrameClaim{Key: common.Hash{1}}
+	valid := FrameClaim{Key: common.Hash{1}, Message: common.Hash{2}}
 	for name, change := range map[string]func(*FrameTransaction){
-		"key":                         func(tx *FrameTransaction) { clear(tx.Frames[0].Data[:32]) },
-		"length":                      func(tx *FrameTransaction) { tx.Frames[0].Data = make([]byte, 63) },
-		"state":                       func(tx *FrameTransaction) { tx.Frames[0].Limits.State = 1 },
-		"committed canonical message": func(tx *FrameTransaction) { tx.Frames[0].Flags = FrameProofCommit },
-		"scope":                       func(tx *FrameTransaction) { tx.Frames[0].Flags = FrameApproveBoth },
-		"after ordinary frame":        func(tx *FrameTransaction) { tx.Frames = append([]Frame{{}}, tx.Frames...) },
+		"key":                  func(tx *FrameTransaction) { clear(tx.Frames[0].Data[:32]) },
+		"length":               func(tx *FrameTransaction) { tx.Frames[0].Data = make([]byte, 63) },
+		"state":                func(tx *FrameTransaction) { tx.Frames[0].Limits.State = 1 },
+		"reserved flag":        func(tx *FrameTransaction) { tx.Frames[0].Flags = 0x08 },
+		"scope":                func(tx *FrameTransaction) { tx.Frames[0].Flags = FrameApproveBoth },
+		"after ordinary frame": func(tx *FrameTransaction) { tx.Frames = append([]Frame{{}}, tx.Frames...) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			tx := FrameTransaction{Frames: []Frame{valid.ProofFrame(nil, 20_000)}}
@@ -510,10 +513,15 @@ func TestFrameTransactionJSON(t *testing.T) {
 	require.EqualValues(t, FrameSender, tx.(*FrameTransaction).Frames[1].Mode)
 	out, err := json.Marshal(tx)
 	require.NoError(t, err)
-	require.NotContains(t, string(out), `"nonceKeys"`)
+	require.Contains(t, string(out), `"nonceKeys":[]`)
 	decoded, err := UnmarshalTransactionFromJSON(out)
 	require.NoError(t, err)
 	require.Equal(t, tx.Hash(), decoded.Hash())
+	for _, keys := range []string{`["0x0"]`, `null`, `"0x0"`} {
+		invalid := bytes.Replace(out, []byte(`"nonceKeys":[]`), []byte(`"nonceKeys":`+keys), 1)
+		_, err := UnmarshalTransactionFromJSON(invalid)
+		require.Error(t, err, keys)
+	}
 }
 
 func TestFrameJSONRejectsUnknownMode(t *testing.T) {

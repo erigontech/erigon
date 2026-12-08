@@ -31,9 +31,10 @@ func TestFrameRPCTransaction(t *testing.T) {
 	result := NewRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, nil, 0)
 	data, err := json.Marshal(result)
 	require.NoError(t, err)
+	require.Equal(t, string(data), fastJSON(t, result))
 	var fields map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(data, &fields))
-	require.NotContains(t, fields, "nonceKeys")
+	require.JSONEq(t, "[]", string(fields["nonceKeys"]))
 	require.Contains(t, fields, "frames")
 	require.NotContains(t, fields, "signatures")
 	require.NotContains(t, fields, "maxFeePerGas")

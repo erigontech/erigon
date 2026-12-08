@@ -17,6 +17,7 @@
 package types
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 
@@ -62,6 +63,7 @@ func (frame *Frame) UnmarshalJSON(input []byte) error {
 type frameTransactionJSON struct {
 	Type                 hexutil.Uint64  `json:"type"`
 	ChainID              *hexutil.U256   `json:"chainId"`
+	NonceKeys            FrameNonceKeys  `json:"nonceKeys"`
 	Nonce                *hexutil.Uint64 `json:"nonce"`
 	Sender               *common.Address `json:"sender"`
 	Frames               []Frame         `json:"frames"`
@@ -73,7 +75,8 @@ type frameTransactionJSON struct {
 
 func (tx *FrameTransaction) MarshalJSON() ([]byte, error) {
 	return json.Marshal(frameTransactionJSON{
-		Type: FrameTxType, ChainID: (*hexutil.U256)(&tx.ChainID), Nonce: (*hexutil.Uint64)(&tx.Nonce), Sender: &tx.SenderAddress,
+		Type: FrameTxType, ChainID: (*hexutil.U256)(&tx.ChainID),
+		NonceKeys: tx.NonceKeys, Nonce: (*hexutil.Uint64)(&tx.Nonce), Sender: &tx.SenderAddress,
 		Frames: tx.Frames, MaxPriorityFeePerGas: (*hexutil.U256)(&tx.Fees.TipCap),
 		MaxFee:              (*hexutil.U256)(&tx.Fees.MaxFee),
 		BlobVersionedHashes: tx.BlobVersionedHashes, Hash: tx.Hash(),
@@ -89,11 +92,25 @@ func (tx *FrameTransaction) UnmarshalJSON(input []byte) error {
 		return errors.New("missing required frame transaction field")
 	}
 	*tx = FrameTransaction{
-		ChainID: uint256.Int(*dec.ChainID), Nonce: uint64(*dec.Nonce), SenderAddress: *dec.Sender,
+		ChainID: uint256.Int(*dec.ChainID), NonceKeys: dec.NonceKeys,
+		Nonce: uint64(*dec.Nonce), SenderAddress: *dec.Sender,
 		Frames: dec.Frames, BlobVersionedHashes: dec.BlobVersionedHashes,
 		Fees: FrameFees{MaxFee: uint256.Int(*dec.MaxFee), TipCap: uint256.Int(*dec.MaxPriorityFeePerGas)},
 	}
 	return tx.Validate()
+}
+
+func (*FrameNonceKeys) UnmarshalJSON(input []byte) error {
+	rest, ok := bytes.CutPrefix(bytes.TrimSpace(input), []byte("["))
+	if !ok || !bytes.Equal(bytes.TrimSpace(rest), []byte("]")) {
+		return errors.New("frame nonceKeys must be an empty array")
+	}
+	return nil
+}
+
+func (FrameNonceKeys) MarshalFastJSONTo(s *jsonstream.Stream) error {
+	s.WriteEmptyArray()
+	return nil
 }
 
 type Frames []Frame

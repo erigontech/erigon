@@ -40,7 +40,7 @@ var (
 
 func validFrameFlags(mode, flags uint8) bool {
 	if mode == FrameProof {
-		return flags&^FrameProofCommit == 0
+		return flags == 0
 	}
 	return mode <= FrameSender && flags&^(FrameApproveBoth|FrameAtomicBatch) == 0
 }
@@ -99,8 +99,7 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 		}
 		if !checked {
 			signingHash = tx.SigningHash(nil)
-			// Recompute both parts. Callers may have changed the transaction
-			// or replaced an uncommitted proof since its last validation.
+			// Recompute the ID because replacing proof bytes can leave the signing hash unchanged.
 			id = tx.transactionHash(signingHash)
 			if cached := tx.verifiedProofs.Load(); cached != nil && *cached == id {
 				return nil

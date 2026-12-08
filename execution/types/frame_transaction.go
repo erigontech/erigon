@@ -48,12 +48,11 @@ const (
 	FrameApproveExecution = 2
 	FrameApproveBoth      = 3
 	FrameAtomicBatch      = 4
-	FrameProofCommit      = 8
 	FrameMaxCount         = 64
 )
 
 // FrameTxPayloadFields is the number of RLP fields in a bare frame transaction.
-const FrameTxPayloadFields = 6
+const FrameTxPayloadFields = 7
 
 var FrameExpiryVerifier = common.HexToAddress("0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf")
 
@@ -149,6 +148,7 @@ func framePriorityCost(gas uint64, tipCap, available *uint256.Int) uint256.Int {
 type FrameTransaction struct {
 	TransactionMisc     `rlp:"-"`
 	ChainID             uint256.Int
+	NonceKeys           FrameNonceKeys
 	Nonce               uint64
 	SenderAddress       common.Address
 	Frames              []Frame
@@ -156,6 +156,9 @@ type FrameTransaction struct {
 	BlobVersionedHashes []common.Hash
 	verifiedProofs      atomic.Pointer[common.Hash] `rlp:"-"`
 }
+
+// FrameNonceKeys reserves the RLP field for keyed nonces. Its only valid value is an empty list.
+type FrameNonceKeys [0]uint256.Int
 
 type frameTransactionRLP FrameTransaction
 
@@ -222,9 +225,6 @@ func (tx *FrameTransaction) Validate() error {
 			}
 			if frame.Limits.State != 0 || len(frame.Data) < 64 || common.Hash(frame.Data[:32]) == (common.Hash{}) {
 				return fmt.Errorf("invalid frame %d mode or flags: PROOF requires a nonzero key, a message field and zero state gas", i)
-			}
-			if frame.Flags&FrameProofCommit != 0 && common.Hash(frame.Data[32:64]) == (common.Hash{}) {
-				return fmt.Errorf("invalid frame %d mode or flags: a committed proof requires an explicit message", i)
 			}
 		}
 		if frame.Mode != FrameSender && !frame.Value.IsZero() {
@@ -326,7 +326,7 @@ func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.M
 		if frame.Mode == FrameProof && len(frame.Data) >= 64 {
 			addData(frame.Data[:64])
 			proofLen := uint64(len(frame.Data) - 64)
-			// All witness bytes are priced as nonzero, including committed proofs.
+			// All witness bytes are priced as nonzero.
 			args.DataLen += proofLen
 			args.DataNonZeroLen += proofLen
 		} else {
@@ -440,7 +440,7 @@ func (tx *FrameTransaction) EncodeRLP(w io.Writer) error {
 }
 
 func (tx *FrameTransaction) EncodingSize() int {
-	payloadSize := rlp.Uint256Len(tx.ChainID)
+	payloadSize := rlp.Uint256Len(tx.ChainID) + rlp.ListLen(0) // chain ID and empty nonce keys
 	payloadSize += rlp.U64Len(tx.Nonce) + rlp.StringLen(tx.SenderAddress[:])
 
 	framesSize := 0
@@ -491,16 +491,12 @@ func (tx *FrameTransaction) SigningHash(*uint256.Int) common.Hash {
 			frames[i] = frame
 			continue
 		}
-		proof := frame.Data[64:]
-		data := []any{frame.Data[:64], uint64(len(proof))}
-		if frame.Flags&FrameProofCommit != 0 {
-			data = append(data, crypto.Keccak256Hash(proof))
-		}
+		data := []any{frame.Data[:64], uint64(len(frame.Data) - 64)}
 		var target []byte
 		if frame.Target != nil {
 			target = frame.Target[:]
 		}
 		frames[i] = []any{frame.Mode, frame.Flags, target, frame.Limits, frame.Value, data}
 	}
-	return prefixedRlpHash(FrameTxType, []any{tx.ChainID, tx.Nonce, tx.SenderAddress, frames, tx.Fees, tx.BlobVersionedHashes})
+	return prefixedRlpHash(FrameTxType, []any{tx.ChainID, tx.NonceKeys, tx.Nonce, tx.SenderAddress, frames, tx.Fees, tx.BlobVersionedHashes})
 }
