@@ -129,3 +129,14 @@ func (pe *parallelExecutor) waitState() (*blockExecutor, int, bool) {
 	}
 	return be, st, false
 }
+
+func (be *blockExecutor) crWhy() string {
+	var sb strings.Builder
+	for i := range be.pcrReason {
+		if i > 0 {
+			sb.WriteByte('/')
+		}
+		fmt.Fprintf(&sb, "%d:%d:%d", i, be.pcrReason[i][0].Load(), be.pcrReason[i][1].Load())
+	}
+	return sb.String()
+}
