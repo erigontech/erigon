@@ -258,6 +258,11 @@ func (evm *EVM) SetPrecompiles(precompiles PrecompiledContracts) {
 // the necessary steps to create accounts and reverses the state in case of an
 // execution error or failed value transfer.
 func (evm *EVM) Call(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas, value uint256.Int, bailout bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+	return evm.call(caller, addr, input, gas, value, bailout, nil)
+}
+
+// call is Call for opCall, which passes its frame's memo of the last callee.
+func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas, value uint256.Int, bailout bool, memo *calleeMemo) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -286,13 +291,20 @@ func (evm *EVM) Call(caller accounts.Address, addr accounts.Address, input []byt
 		}
 	}()
 
-	p, isPrecompile := evm.precompile(addr)
+	repeat := memo != nil && memo.addr == addr && !memo.code.Hash.IsNil()
+	var p PrecompiledContract
+	var isPrecompile bool
 	var code accounts.Code
-	if !isPrecompile {
+	if repeat {
+		code = memo.code
+	} else if p, isPrecompile = evm.precompile(addr); !isPrecompile {
 		code, err = evm.intraBlockState.ResolveCode(addr, evm.chainRules.IsPrague)
 		if err != nil {
 			gasTracing = false
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		}
+		if memo != nil && memo.addr == addr {
+			memo.code = code
 		}
 	}
 
@@ -302,7 +314,9 @@ func (evm *EVM) Call(caller accounts.Address, addr accounts.Address, input []byt
 	}
 
 	// BAL: record address access even if call fails due to gas/call depth/insufficient balance
-	evm.intraBlockState.MarkAddressAccess(addr, false)
+	if !repeat {
+		evm.intraBlockState.MarkAddressAccess(addr, false)
+	}
 
 	if evm.config.NoRecursion && depth > 0 {
 		return nil, gasRemaining, mdgas.MdGasUsage{}, nil
