@@ -44,6 +44,7 @@ that has not been confirmed by grep, and should be treated as a question.
 | no tiebreak on a split vote | `promoted` requires the floor; no ordering consulted | **full** | |
 | retirement rule (old set goes when the new has quorum) | — | **absent** | recorded as residual in the 2026-11-16 answers; now stated in `Quorum.lean` |
 | availability | — | **absent** | no notion of how many nodes serve a coordinate, and no floor for it |
+| attestation separable from residency | — | **absent** | `CanonicalValidator` feeds a peer's advertisement in as its vote, so **the vote is the offer**. Tallies therefore count current holders: entries lose votes as nodes prune, and a joining node can only promote what a majority still serves — so it cannot learn old history as canonical. The latch is what keeps already-promoted history alive |
 
 ## Tiers
 
@@ -65,6 +66,9 @@ Three clusters stand out, and they are the agenda rather than a complaint.
   not many: route the producers through the verbs.
 - **The outer workflow's population is discovered.** Agreement is implemented
   over a denominator nobody agreed, which is the gap `Roster.lean` describes.
+- **And its votes are residency claims.** Because nodes are expected to be
+  partial, a catalogue built from offers describes only what a majority holds
+  now, which is why attestation has to be separable from residency.
 - **Three things are simply absent** and are the next design work: a readable
   remote tier, a commitment at sub-file granularity, and a read path that can
   say "missing" instead of returning a zero.

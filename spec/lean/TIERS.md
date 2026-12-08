@@ -319,6 +319,52 @@ what lets the line shrink later without the proofs quietly changing meaning —
 every statement about a set applies to whatever the line is, provided
 admission, eviction and authentication move together with it.
 
+## Nodes are partial, so the catalogue cannot be a union of offers
+
+Partiality is the normal case, not a degraded one. A node keeps a window, a
+cache holds what it was asked for, and pruning is a supported mode. So "what
+this node advertises" and "what exists" can never coincide, and the catalogue
+and the offer are two documents by necessity rather than by bookkeeping.
+
+The implementation couples them. `CanonicalValidator` takes a peer's
+advertisement and feeds it straight in as the vote:
+
+```
+view.Observe(issuer, downloader.ChainTomlV2ToCanonicalItems(adv), now)
+```
+
+**The vote is the offer.** An issuer votes for exactly what it says it can
+serve, so the tally for a coordinate is a count of current holders. Two
+consequences follow, and the second is the serious one.
+
+**Entries lose votes as nodes prune.** A coordinate held by fewer nodes over
+time has a falling tally. Already-promoted entries survive only because
+promotion is latched — the latch is doing the work of remembering history that
+the live tally no longer supports.
+
+**A joining node cannot learn old history as canonical.** It starts with an
+empty view and can only promote what current offers support. For an archive,
+old ranges are held by a minority of nodes by design, so a newcomer's catalogue
+is bounded by roughly the recent window — the part a majority still serves. The
+latch protects incumbents and does nothing for newcomers. An archive whose
+catalogue cannot be learned is an archive only for the nodes that were already
+there.
+
+### The requirement this implies
+
+> **Attestation must be separable from residency.** An issuer must be able to
+> attest that a binding is the canonical packaging of a range **without holding
+> it**. Attesting is a statement about history; offering is a statement about
+> what this node can serve now.
+
+With them separated, the tally counts attestations and survives pruning, the
+offer stays an honest residency claim, and **availability** becomes the join of
+the two — the catalogue saying what exists, the offers saying who has it. That
+is why availability has to be a third thing rather than a reading of either.
+
+It also removes the quiet dependence on the latch. A latch should remember a
+decision; it should not be the only reason a decision still appears to hold.
+
 ## Availability is a different axis from canonicity
 
 Once the coldest tier is something you read from, "is this available?" becomes a
