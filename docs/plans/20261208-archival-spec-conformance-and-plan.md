@@ -73,33 +73,39 @@ compressor itself is deterministic - measured byte-identical across repeated
 runs and across worker counts of 1, 4 and 8 - so every difference below is a
 difference of *inputs or settings*, not of the compressor.
 
-One coordinate holding one set of records can be written three ways:
+Two measurements, each on **one** input, show the encoding is a property of the
+producer rather than of the file:
 
-| producer | bytes, for 316110 words of hoodi transactions |
+**One set of words, two production settings.** Taking the 316110 words of the
+publisher's `v1.1-003440-003450-transactions.seg` and re-compressing them:
+
+| settings | bytes |
 | --- | --- |
-| a direct dump of a range under `Erigon2MergeLimit` | 57,883,754 - **uncompressed** |
-| the same words under the dump path's `BlockCompressCfg` | 34,269,745 |
-| the same words under the merge path's `seg.DefaultCfg` | 33,372,847 |
+| the merge path's `seg.DefaultCfg` | 33,372,847 |
+| the dump path's `BlockCompressCfg` | 34,269,745 |
+
+33,372,847 is the publisher's file size exactly, so the canonical set is the
+merger's output, and the dump path would have written a different file from the
+same words.
+
+**One file, compression not applied at all.**
+`v1.1-4000000-4030096-transactions.seg` on the soak node holds 1,977,223 words
+in 367,803,063 bytes, against 365,718,334 bytes of raw content. It is
+**byte-identical** - equal sha256 - to what `AddUncompressedWord` produces from
+its own words, and the same words under `seg.DefaultCfg` come to 202,291,264,
+45% smaller.
 
 Two separate causes:
 
-- **The compress decision depends on assembly granularity.** `dumpRange` sets
-  `noCompress` for any range shorter than `Erigon2MergeLimit` (100,000) and
-  writes it with `AddUncompressedWord`. A 10,000-block range dumped directly is
-  therefore uncompressed, while the same range assembled by merging 1,000-block
-  files is compressed, because the merger does not apply that rule. Published
-  hoodi granularity is 10,000 blocks, so both producers write files that are
-  kept, not short-lived.
-- **The two paths use different settings.** The dump compresses with
+- **The compress decision depends on the range length, and the two producers
+  disagree about it.** `dumpRange` sets `noCompress` for any range shorter than
+  `Erigon2MergeLimit` (100,000) and writes it with `AddUncompressedWord`; the
+  merger applies no such rule and compresses whatever it produces. A range
+  below that length therefore carries compression if it was merged and none if
+  it was dumped.
+- **When both do compress, they use different settings.** The dump uses
   `BlockCompressCfg` (MinPatternScore 1000, MinPatternLen 8, MaxDictPatterns
-  16K); the merger compresses with `seg.DefaultCfg` (1024, 5, 64K). Same words,
-  different bytes.
-
-The publisher's canonical file is 33,372,847 bytes, which the merge settings
-reproduce exactly, so the canonical set is the merger's output. A locally
-retired file of the same range was 57,883,754 - the 1.7 to 1.9 times larger
-figure recorded earlier, which is this and not "a local build does not
-reproduce the publisher's compression".
+  16K); the merger uses `seg.DefaultCfg` (1024, 5, 64K).
 
 So the earlier reading was wrong in both directions. Divergence between
 generations is legal under R7 and R8, but that licence was being used to excuse
