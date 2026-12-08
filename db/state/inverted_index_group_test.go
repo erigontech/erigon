@@ -19,6 +19,7 @@ package state
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"runtime"
@@ -147,7 +148,11 @@ func flushIIWriter(ctx context.Context, db kv.RwDB, w *InvertedIndexBufferedWrit
 		return err
 	}
 	defer tx.Rollback()
-	if err := w.Flush(ctx, countingRwTx{tx, puts}); err != nil {
+	var rw kv.RwTx = tx
+	if puts != nil {
+		rw = countingRwTx{tx, puts}
+	}
+	if err := w.Flush(ctx, rw); err != nil {
 		return err
 	}
 	w.index, w.indexKeys = nil, nil // Flush closed them
@@ -162,7 +167,6 @@ func replayIIStream(ctx context.Context, db kv.RwDB, ops []iiStreamOp, groupRAM 
 			w.close()
 		}
 	}()
-	puts := map[string]int{}
 	for _, op := range ops {
 		w := writers[op.name]
 		if w == nil {
@@ -178,7 +182,7 @@ func replayIIStream(ctx context.Context, db kv.RwDB, ops []iiStreamOp, groupRAM 
 			}
 			continue
 		}
-		if err := flushIIWriter(ctx, db, w, puts); err != nil {
+		if err := flushIIWriter(ctx, db, w, nil); err != nil {
 			return err
 		}
 	}
@@ -257,10 +261,70 @@ func TestIIWriterGroupSpillSendsLaterAddsToEtl(t *testing.T) {
 		require.Nil(t, w.group, "spilled")
 		addRange(1000, 2000)
 		require.Nil(t, w.group, "later adds go to etl")
-		require.NoError(t, flushIIWriter(t.Context(), db, w, map[string]int{}))
+		require.NoError(t, flushIIWriter(t.Context(), db, w, nil))
 		return dumpIITables(t, db)
 	}
 	etl := run(0)
 	require.NotEmpty(t, etl)
 	require.Equal(t, etl, run(4*datasize.KB))
+}
+
+func TestIIWriterFlushCanceledWithoutPrefetch(t *testing.T) {
+	for _, arm := range []struct {
+		name     string
+		groupRAM datasize.ByteSize
+	}{{"etl", 0}, {"group", iiGroupRAM}} {
+		t.Run(arm.name, func(t *testing.T) {
+			db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
+			w := newIIStreamWriter(db, "logaddrs", arm.groupRAM, t.TempDir())
+			w.prefetcher = nil
+			defer w.close()
+			for i := range uint64(2048) {
+				require.NoError(t, w.Add([]byte("test"), i))
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			tx, err := db.BeginRw(t.Context())
+			require.NoError(t, err)
+			defer tx.Rollback()
+			require.Error(t, w.Flush(ctx, tx))
+		})
+	}
+}
+
+func TestIIWriterCloseReleasesGroup(t *testing.T) {
+	db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
+	w := newIIStreamWriter(db, "logaddrs", iiGroupRAM, t.TempDir())
+	require.NoError(t, w.Add([]byte("test"), 5))
+	w.close()
+	require.Nil(t, w.group)
+}
+
+type failCursorTx struct {
+	kv.RwTx
+}
+
+func (tx failCursorTx) RwCursorDupSort(string) (kv.RwCursorDupSort, error) {
+	return nil, errors.New("injected cursor failure")
+}
+
+func TestIIWriterFlushRetryAfterCursorError(t *testing.T) {
+	for _, arm := range []struct {
+		name     string
+		groupRAM datasize.ByteSize
+	}{{"etl", 0}, {"group", iiGroupRAM}} {
+		t.Run(arm.name, func(t *testing.T) {
+			db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
+			w := newIIStreamWriter(db, "logaddrs", arm.groupRAM, t.TempDir())
+			defer w.close()
+			require.NoError(t, w.Add([]byte("test"), 5))
+			tx, err := db.BeginRw(t.Context())
+			require.NoError(t, err)
+			defer tx.Rollback()
+			require.ErrorContains(t, w.Flush(t.Context(), failCursorTx{tx}), "injected cursor failure")
+			tx.Rollback()
+			require.NoError(t, flushIIWriter(t.Context(), db, w, nil))
+			require.Len(t, dumpIITables(t, db), 2)
+		})
+	}
 }
