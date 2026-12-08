@@ -25,6 +25,43 @@ way is what makes the spec implementation-independent — another client has no
 | seed | serve cold local to cold remote |
 | unwind | invalidate hot, and invalidate the cold lines the reorg orphaned |
 
+## Transitions go both ways
+
+The table above is one-directional, and the product is not. Data is also
+**promoted** from colder to hot, and for state that already happens: a
+fill-enabled `StateCache` sits over the aggregator and admits values read from
+the cold tier. `UseStateCache` defaults to **true**.
+
+Promotion is not the mirror image of demotion, because it imposes a condition
+on the tier beneath it. The cache's fill admission relies on the cold view's
+frontiers **never decreasing** — stated in the aggregator as
+`visibilityLoweringForbidden`, armed by `ForbidVisibilityLowering`, and
+enforced by a panic rather than a degradation:
+
+> `assert: accounts visible end lowered X -> Y while a fill-enabled StateCache
+> is wired — fill admission relies on view frontiers never decreasing`
+
+So a cold-tier visibility lowering is not only a read fault. It removes the
+basis on which hot entries were admitted, and every value promoted under the
+old frontier becomes unjustified. That gives the requirement promotion adds:
+
+> **Invalidation cascades upward.** Anything promoted from a cold line must go
+> when that line's generation changes or stops being readable. A colder tier
+> cannot shrink quietly beneath a warmer one that trusted it.
+
+It also explains why the archive's inner workflow cares about frontiers at all,
+and why a transition that looks like a pure read-path concern is guarded by an
+assertion that stops the process.
+
+### What that says about the soak
+
+Every soak launcher sets `USE_STATE_CACHE=false`, so promotion is **off** there
+while production defaults to on, and the guard above is therefore not armed.
+2026-12-08's visibility collapse to zero would have hit that assertion under the
+default configuration and named the domain and the frontier immediately.
+Instead it surfaced as a zero-length code read and was diagnosed through an
+EIP-7002 consensus error. The quietest configuration is the one under test.
+
 ## What the tier reading makes obvious
 
 Several requirements stop looking like separate rules and start looking like one
