@@ -170,8 +170,10 @@ linters:
         - nil-compare
     modernize:
       # newexpr wants //go:fix inline on common.NewUint64 (391 call sites) — its own PR.
+      # embedlit flags 856 struct literals — its own PR.
       disable:
         - newexpr
+        - embedlit
     staticcheck:
       # The only place staticcheck checks are turned off. A text: exclusion runs
       # the check and drops its output, which is how the SA/S1 gap this list

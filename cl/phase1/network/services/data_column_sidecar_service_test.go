@@ -1253,6 +1253,7 @@ func (t *dataColumnSidecarTestSuite) TestGloasPendingQueueProcessesSidecarWhenBl
 	t.Require().Equal(int32(1), service.pendingGloasSidecars.count.Load())
 	t.finalizeGloasEpochAfterTestSlot()
 	t.expectGloasSidecarStored(testSlot, 0)
+	t.expectRelayOnNewGossipMock(service, sidecar)
 	service.forkChoice = &importingWhileFinalizing{
 		ForkChoiceStorageMock: t.mockForkChoice,
 		importBlock:           func() { t.importBlock(testBlockRoot, createMockGloasBlock(testSlot)) },
@@ -1452,6 +1453,7 @@ func (t *dataColumnSidecarTestSuite) TestGloasPendingQueueProcessesFinalizedSide
 	t.Require().Equal(int32(1), service.pendingGloasSidecars.count.Load())
 	t.finalizeGloasEpochAfterTestSlot()
 	t.expectGloasSidecarStored(testSlot, 0)
+	t.expectRelayOnNewGossipMock(service, sidecar)
 	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
 
 	service.pendingGloasSidecars.processPending(t.T().Context())
@@ -1507,6 +1509,7 @@ func (t *dataColumnSidecarTestSuite) TestGloasPendingQueueProcessesSidecarAtBlob
 	block := createMockGloasBlock(testSlot)
 	block.Block.Body.SignedExecutionPayloadBid.Message.BlobKzgCommitments.Append(&cltypes.KZGCommitment{})
 	t.importBlock(testBlockRoot, block)
+	t.expectRelayOnNewGossipMock(service, sidecar)
 	service.pendingGloasSidecars.processPending(t.T().Context())
 
 	t.Zero(service.pendingGloasSidecars.count.Load())
