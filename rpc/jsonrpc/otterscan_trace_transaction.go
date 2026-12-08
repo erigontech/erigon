@@ -73,8 +73,8 @@ type TransactionTracer struct {
 	depth   int // computed from CaptureStart, CaptureEnter, and CaptureExit calls
 	stack   []*TraceEntry
 	hooks   *tracing.Hooks
-	builtin bool         // Whether the last frame entered is a precompile; it has no subframes, so its exit comes next
-	budget  *traceBudget // Once it is exceeded the tracer keeps nothing more; nil has no limit
+	builtin bool // The last frame entered is a precompile, which the results leave out; its exit comes next
+	budget  *traceBudget
 }
 
 func NewTransactionTracer(ctx context.Context) *TransactionTracer {
@@ -96,10 +96,7 @@ func (t *TransactionTracer) TracingHooks() *tracing.Hooks {
 }
 
 func (t *TransactionTracer) OnEnterV2(depth int, typRaw byte, from accounts.Address, to accounts.Address, precompile bool, input []byte, gas mdgas.MdGas, value uint256.Int, code []byte) {
-	if t.budget.exceeded() {
-		return
-	}
-	if !precompile && !t.budget.reserve(traceFrameSize+2*len(input)) {
+	if t.budget.exceeded() || !precompile && !t.budget.reserve(traceFrameSize+2*len(input)) {
 		return
 	}
 	t.builtin = precompile
@@ -140,20 +137,15 @@ func (t *TransactionTracer) OnEnterV2(depth int, typRaw byte, from accounts.Addr
 }
 
 func (t *TransactionTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {
-	if t.budget.exceeded() {
+	if t.budget.exceeded() || !t.builtin && !t.budget.reserve(2*len(output)) {
 		return
 	}
-	t.depth = depth
-	builtin := t.builtin
 	t.builtin = false
+	t.depth = depth
 
 	lastIdx := len(t.stack) - 1
 	pop := t.stack[lastIdx]
 	t.stack = t.stack[:lastIdx]
-	// A precompile's entry is not in the results.
-	if !builtin && !t.budget.reserve(2*len(output)) {
-		return
-	}
 
 	pop.Output = bytes.Clone(output)
 }
