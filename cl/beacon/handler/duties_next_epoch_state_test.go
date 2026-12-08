@@ -169,6 +169,7 @@ func TestGetDutiesProposerNextEpochUsesPrecomputedState(t *testing.T) {
 func TestGetDutiesProposerHeadTwoEpochsBehindSkipsNextEpochState(t *testing.T) {
 	fixture := newProposerNextEpochFixture(t, 0)
 	setDutiesClockEpoch(fixture.handler, fixture.headEpoch+2)
+	fixture.fcu.StallObservedVal = true
 	requested := fixture.headEpoch + 3
 	fixture.fcu.ViewNextEpochStateFn = func(common.Hash, uint64, func(*state.CachingBeaconState) error) (bool, error) {
 		t.Error("ViewNextEpochState called for an advance past the precomputed epoch")
