@@ -34,7 +34,7 @@ func (api *OtterscanAPIImpl) GetBlockDetails(ctx context.Context, number rpc.Blo
 	}
 	defer tx.Rollback()
 
-	b, err := api.getBlock(ctx, number, tx)
+	b, err := api.getBlock(ctx, number, tx, false)
 	if err != nil {
 		return nil, err
 	}
