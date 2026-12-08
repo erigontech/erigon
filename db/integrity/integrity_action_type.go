@@ -45,6 +45,13 @@ const (
 	// Different from ReceiptsNoDups in that it validates the block snapshot layer itself.
 	BlocksTxnID Check = "BlocksTxnID"
 
+	// BlockEntryCounts compares each block snapshot's entry counts against the range its
+	// filename promises: header and body files hold one entry per block, and a transactions
+	// file holds two system txns per block. Reads only file headers, so it covers a whole
+	// datadir cheaply. Catches a short or over-long file published under a full-range name;
+	// it cannot see wrong content behind right counts, which is what the content root is for.
+	BlockEntryCounts Check = "BlockEntryCounts"
+
 	// InvertedIndex validates inverted index files for the history domain (E3 format).
 	// Checks that history inverted indexes can be read and correctly reference their
 	// corresponding key-value data.
@@ -159,7 +166,7 @@ const (
 // FastChecks is ordered cheapest → heaviest so time-budgeted runs give unused
 // budget to the heavier checks at the tail.
 var FastChecks = []Check{
-	Publishable, HeaderNoGaps, BlocksTxnID, Blocks, CaplinStateRoots,
+	Publishable, BlockEntryCounts, HeaderNoGaps, BlocksTxnID, Blocks, CaplinStateRoots,
 	ReceiptsNoDups, RCacheNoDups, ReceiptRootIntegrity, InvertedIndex, CommitmentRoot, CommitmentKvi,
 	HistoryNoSystemTxs, CommitmentHistVal, StateRootVerifyByHistory,
 }
