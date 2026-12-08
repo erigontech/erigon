@@ -505,9 +505,6 @@ func TestFetchRevalidatesFramesAfterFailedStateChange(t *testing.T) {
 	unwind := newBlockChangeForAccounts(common.Hash{2}, 0)
 	unwind.ChangeBatch[0].Direction = remoteproto.Direction_UNWIND
 	unwind.ChangeBatch[0].BlockHeight = 11
-	unwind.ChangeBatch[0].Changes = []*remoteproto.AccountChange{{
-		Address: gointerfaces.ConvertAddressToH160(sender), Action: remoteproto.Action_CODE,
-	}}
 	reads := 0
 	pool._chainDB = stateReadHookDB{pool._chainDB, func() error {
 		reads++
@@ -527,7 +524,7 @@ func TestFetchRevalidatesFramesAfterFailedStateChange(t *testing.T) {
 	client.EXPECT().StateChanges(gomock.Any(), gomock.Any(), gomock.Any()).Return(stream, nil)
 	fetch := NewFetch(ctx, nil, pool, client, pool.poolDB, pool.chainID, log.New())
 	require.ErrorIs(t, fetch.handleStateChanges(ctx, client), io.EOF)
-	require.Equal(t, []common.Hash{frame.IDHash}, backend.calls, "recovery must revalidate the frame after its sender's code changed")
+	require.Equal(t, []common.Hash{frame.IDHash}, backend.calls, "retrying a failed update must revalidate parked frames")
 	require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
 	require.Empty(t, pool.frameReservations)
 	require.False(t, unwind.StateChangesIncomplete, "a shared batch must not be modified")

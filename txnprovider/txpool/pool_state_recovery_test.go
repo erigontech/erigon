@@ -523,6 +523,30 @@ func TestFramePoolAdmissionRejectsDuringStateRecovery(t *testing.T) {
 	})
 }
 
+func TestFramePoolBlockUpdateReturnsRevalidationError(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	frame := framePoolSlot(t, sender, 1, 2)
+	var txns TxnSlots
+	txns.Append(frame, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+	backend := pool.ethBackend.(*frameValidationBackend)
+	updateCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	backend.onValidate = cancel
+	change := newBlockChangeForAccounts(common.Hash{2}, 0, sender)
+	require.ErrorIs(t, pool.OnNewBlock(updateCtx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}), context.Canceled)
+	require.True(t, pool.stateViewStale)
+	require.Zero(t, pool.byHash[string(frame.IDHash[:])].currentSubPool)
+
+	backend.onValidate = nil
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	require.False(t, pool.stateViewStale)
+	require.Equal(t, PendingSubPool, pool.byHash[string(frame.IDHash[:])].currentSubPool)
+}
+
 func TestFramePoolRevalidationDefersDuringStateRecovery(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	backend := pool.ethBackend.(*frameValidationBackend)

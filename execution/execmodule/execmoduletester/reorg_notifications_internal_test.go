@@ -357,7 +357,7 @@ func TestReorgCodeRollbackPreservesUnrelatedFrame(t *testing.T) {
 		Fees:   types.FrameFees{MaxFee: *uint256.NewInt(10_000_000_000)},
 	}
 	m := New(t, WithKey(key), WithGenesisSpec(&types.Genesis{
-		Config: cfg, SlotNumber: common.NewUint64(0),
+		Config: cfg,
 		Alloc: types.GenesisAlloc{
 			sender:      {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)},
 			contract:    {Balance: big.NewInt(1)},

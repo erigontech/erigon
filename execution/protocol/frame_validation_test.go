@@ -17,6 +17,7 @@
 package protocol
 
 import (
+	"encoding/binary"
 	"math"
 	"testing"
 
@@ -53,6 +54,32 @@ func TestFrameValidationStopsAfterPayment(t *testing.T) {
 	nonce, err := ts.GetNonce(sender)
 	require.NoError(t, err)
 	require.Zero(t, nonce, "validation must not commit approval")
+}
+
+func TestFrameValidationRejectsVerifyAfterPayment(t *testing.T) {
+	tx := &types.FrameTransaction{
+		SenderAddress: common.Address{1},
+		Frames: []types.Frame{
+			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth},
+			{Mode: types.FrameVerify},
+		},
+	}
+	require.ErrorIs(t, ValidateFrameTransactionPrefix(tx), errFrameValidationPrefix)
+}
+
+func TestFrameValidationSharedExecutionBudget(t *testing.T) {
+	payer := common.Address{2}
+	tx := &types.FrameTransaction{
+		SenderAddress: common.Address{1},
+		Frames: []types.Frame{
+			{Mode: types.FrameDefault, Limits: mdgas.MdGas{Execution: 1_000}},
+			{Mode: types.FrameVerify, Flags: types.FrameApproveExecution, Limits: mdgas.MdGas{Execution: maxFrameValidationExecutionGas - 2_000}},
+			{Mode: types.FrameVerify, Target: &payer, Flags: types.FrameApprovePayment, Limits: mdgas.MdGas{Execution: 1_000}},
+		},
+	}
+	require.NoError(t, ValidateFrameTransactionPrefix(tx))
+	tx.Frames[2].Limits.Execution++
+	require.ErrorContains(t, ValidateFrameTransactionPrefix(tx), "exceeds gas limit")
 }
 
 func TestFrameValidationKeyedNonceDependency(t *testing.T) {
@@ -350,6 +377,20 @@ func TestFrameValidationZeroDeadline(t *testing.T) {
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier, Data: make([]byte, 8), Limits: mdgas.MdGas{Execution: 5_000}}, {Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
 	_, err := ValidateFrameTransaction(evm, tx)
 	require.ErrorContains(t, err, "expired")
+}
+
+func TestFrameValidationExpiryBeforeDeployment(t *testing.T) {
+	evm, tx, _ := frameFactoryTestEnv(t, vm.CREATE, 0)
+	deadline := evm.Context.Time + 1
+	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(types.FrameExpiryVerifier), frameExpiryCode, tracing.CodeChangeUnspecified))
+	expiry := types.Frame{
+		Mode: types.FrameVerify, Target: &types.FrameExpiryVerifier,
+		Data: binary.BigEndian.AppendUint64(nil, deadline), Limits: mdgas.MdGas{Execution: 5_000},
+	}
+	tx.Frames = append([]types.Frame{expiry}, tx.Frames...)
+	result, err := ValidateFrameTransaction(evm, tx)
+	require.NoError(t, err)
+	require.Equal(t, deadline, result.Deadline)
 }
 
 func TestFrameValidationExpiryHelper(t *testing.T) {

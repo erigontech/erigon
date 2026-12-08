@@ -2359,6 +2359,43 @@ func TestFramePoolReloadDeletesInvalidEncoding(t *testing.T) {
 	}))
 }
 
+func TestFramePoolReloadDeletesRecentRootTransaction(t *testing.T) {
+	ctx, pool, sender := keyedFramePoolEnv(t)
+	pool.chainID.SetUint64(1)
+	backend := pool.ethBackend.(*frameValidationBackend)
+	backend.err = status.Error(codes.Unavailable, "validation backend unavailable")
+	recentRootVerifier := common.HexToAddress("0x8272D9679689Ea2f307140CdF9002D27dC00Ffff")
+	tx := &types.FrameTransaction{
+		ChainID:       pool.chainID,
+		SenderAddress: sender,
+		Frames: []types.Frame{
+			{Mode: types.FrameVerify, Target: &recentRootVerifier, Data: make([]byte, 72), Limits: mdgas.MdGas{Execution: 20_000}},
+			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 100}},
+		},
+		Fees: types.FrameFees{TipCap: *uint256.NewInt(1)},
+	}
+	tx.Fees.MaxFee.SetUint64(tx.GetGasLimit())
+	frame := framePoolSlotFromTransaction(t, tx)
+	require.NoError(t, pool.poolDB.Update(ctx, func(tx kv.RwTx) error {
+		return tx.Put(kv.PoolTransaction, frame.IDHash[:], append(sender[:], frame.Rlp...))
+	}))
+
+	pool.started.Store(false)
+	require.NoError(t, pool.start(ctx))
+	require.Empty(t, backend.calls, "the prefix must be rejected before simulation")
+	require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
+	require.Empty(t, pool.all.senderIDFrameTxn)
+	require.Empty(t, pool.frameReservations)
+	_, err := pool.flushNoFsync(ctx)
+	require.NoError(t, err)
+	require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
+		present, err := tx.Has(kv.PoolTransaction, frame.IDHash[:])
+		require.NoError(t, err)
+		require.False(t, present, "the next restart must not load the rejected transaction again")
+		return nil
+	}))
+}
+
 func TestFramePoolReloadDeletesRejectedRows(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
