@@ -26,6 +26,9 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 )
 
+// Probe counters for the commit-phase split; read and reset by the np-phase log.
+var ProbeBranchNs, ProbeBranchN, ProbePartNs, ProbePhasesNs, ProbeApplyNs atomic.Int64
+
 type meterCounts struct{ readBytes, branchLoads, writeBytes, writes atomic.Uint64 }
 
 type meteredContext struct {
@@ -35,7 +38,10 @@ type meteredContext struct {
 
 func (c *meteredContext) BranchOwned(prefix []byte) ([]byte, kv.Step, error) {
 	c.branchLoads.Add(1)
+	t0 := time.Now()
 	data, step, err := branchOwned(c.PatriciaContext, prefix)
+	ProbeBranchNs.Add(int64(time.Since(t0)))
+	ProbeBranchN.Add(1)
 	c.readBytes.Add(uint64(len(data)))
 	return data, step, err
 }

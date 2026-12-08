@@ -177,15 +177,20 @@ func (t *Trie) round(ctx context.Context, onProgress func(*commitment.CommitProg
 	if err != nil {
 		return nil, err
 	}
+	t1 := time.Now()
+	ProbePartNs.Add(int64(t1.Sub(roundStart)))
 	root, parts, err := runScheduledPhases(ctx, metered, metered.wrapFactory(t.ctxFactory), storage, accounts, t.scheduleWorkers, t.storageWorkersMax, t.fanOutMin)
 	if err != nil {
 		return nil, err
 	}
+	t2 := time.Now()
+	ProbePhasesNs.Add(int64(t2.Sub(t1)))
 	if t.deferUpdates {
 		t.deferred = parts
 	} else if err := applyDeltas(parts, t.ctx.PutBranch, metered.countDelta); err != nil {
 		return nil, err
 	}
+	ProbeApplyNs.Add(int64(time.Since(t2)))
 	t.root = append(t.root[:0], root[:]...)
 	if onProgress != nil {
 		onProgress(&commitment.CommitProgress{KeyIndex: uint64(seen), UpdateCount: uint64(seen)})
