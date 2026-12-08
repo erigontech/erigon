@@ -188,10 +188,10 @@ func ValidateFrameTransaction(evm *vm.EVM, tx *types.FrameTransaction) (*FrameVa
 	return &validation.FrameValidation, nil
 }
 
-// parseFrameValidationPrefix recognizes optional expiry, recent-root and deployment
-// frames followed by sender approval and, if separate, payer approval.
-// Restricting this prefix bounds unpaid validation work; later execution frames
-// are not simulated.
+// parseFrameValidationPrefix recognizes zero or more leading PROOF frames, then
+// optional expiry, recent-root and deployment frames in that order. The sender
+// VERIFY frame comes next, followed by a payer VERIFY frame if approval is split.
+// The pool simulates only this prefix and caps its total gas to bound unpaid work.
 func parseFrameValidationPrefix(tx *types.FrameTransaction) (framePrefix, error) {
 	if len(tx.Frames) == 0 {
 		return framePrefix{}, errFrameValidationPrefix

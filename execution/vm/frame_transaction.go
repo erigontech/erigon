@@ -164,7 +164,8 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		claim := frame.Claim(tx.SenderAddress, ctx.SigningHash())
 		// AsMessage has already checked native proofs. Contract proofs need the current code.
 		if !evm.IsProtocolVerifier(target) {
-			// Contract proofs dispatch after the private entry charge. The verifier is always cold.
+			// A contract verifier starts cold even if the transaction has already warmed it.
+			// For an active precompile, check the warm entry cost before rejecting the target.
 			gas := frame.Limits
 			cost := coldAccountAccessCost(evm.chainRules)
 			_, precompile := evm.precompile(target)

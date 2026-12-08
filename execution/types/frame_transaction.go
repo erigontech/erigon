@@ -182,7 +182,7 @@ func (frame *Frame) IsRecentRootVerifier() bool {
 	return frame.Mode == FrameVerify && frame.Flags == 0 && frame.Target != nil && *frame.Target == FrameRecentRootVerifier
 }
 
-// ExpiryFrame returns the optional expiry verifier at the start of the validation prefix.
+// ExpiryFrame returns the expiry verifier if it is the first non-PROOF frame.
 func (tx *FrameTransaction) ExpiryFrame() *Frame {
 	for i := range tx.Frames {
 		f := &tx.Frames[i]
