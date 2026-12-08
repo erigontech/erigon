@@ -734,6 +734,7 @@ func TestBranchCache_FillRacingUnwindCommitted(t *testing.T) {
 						return
 					default:
 						c.Fill(key, []byte("dead"), 1, 1)
+						runtime.Gosched() // with few CPUs, busy fillers starve the goroutine that unwinds
 					}
 				}
 			})
