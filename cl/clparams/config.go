@@ -949,7 +949,7 @@ func (b *BeaconChainConfig) ForkSchemaMatchesSlot(slot uint64, decodedVersion St
 // bodySchema returns the first fork of the body layout that v uses.
 func bodySchema(v StateVersion) StateVersion {
 	switch {
-	case v >= HezeVersion:
+	case v.IsHezeLineage():
 		return HezeVersion
 	case v >= GloasVersion:
 		return GloasVersion
