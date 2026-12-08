@@ -371,6 +371,7 @@ func (w *InvertedIndexBufferedWriter) add(key, indexKey []byte, txNum uint64) er
 	if w.discard {
 		return nil
 	}
+	iiRecordOp('A', w.filenameBase, txNum, key)
 	binary.BigEndian.PutUint64(w.txNumBytes[:], txNum)
 
 	if err := w.keysCollector().Collect(w.txNumBytes[:], key); err != nil {
@@ -386,6 +387,7 @@ func (w *InvertedIndexBufferedWriter) Flush(ctx context.Context, tx kv.RwTx) err
 	if w.discard {
 		return nil
 	}
+	iiRecordOp('F', w.filenameBase, 0, nil)
 	if w.index != nil {
 		if err := w.flushIndex(ctx, tx); err != nil {
 			return err
