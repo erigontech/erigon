@@ -344,6 +344,7 @@ func New(
 
 		return stagedsync.CheckCustomTraceFinished(tx)
 	}); err != nil {
+		rawChainDB.Close()
 		return nil, err
 	}
 

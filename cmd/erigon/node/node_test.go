@@ -26,7 +26,10 @@ import (
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/node"
+	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/nodecfg"
 )
 
@@ -79,4 +82,24 @@ func TestServeStopsANodeWhoseContextEndedBeforeItStarted(t *testing.T) {
 	requireServed(t, served)
 	require.True(t, lifecycle.started.Load())
 	require.True(t, lifecycle.stopped.Load(), "a lifecycle that was registered is stopped")
+}
+
+func TestRejectedStartReleasesDatadir(t *testing.T) {
+	cfg := nodecfg.DefaultConfig
+	cfg.Dirs = datadir.New(t.TempDir())
+	logger := log.New()
+	db, err := node.OpenDatabase(t.Context(), &cfg, dbcfg.ChainDB, "", false, logger)
+	require.NoError(t, err)
+	err = db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.DatabaseInfo, []byte("custom_trace.backfill.receipt"), []byte{1})
+	})
+	db.Close()
+	require.NoError(t, err)
+	ethCfg := ethconfig.Defaults
+	_, err = New(t.Context(), &cfg, &ethCfg, nil, logger, nil)
+	require.ErrorContains(t, err, "receipt backfill not finished")
+	lock, locked, err := datadir.TryFlock(cfg.Dirs)
+	require.NoError(t, err)
+	require.True(t, locked, "a rejected start must release the datadir lock")
+	require.NoError(t, lock.Unlock())
 }
