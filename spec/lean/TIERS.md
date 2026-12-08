@@ -350,20 +350,48 @@ latch protects incumbents and does nothing for newcomers. An archive whose
 catalogue cannot be learned is an archive only for the nodes that were already
 there.
 
-### The requirement this implies
+### The catalogue is incremental, and that is why the vote is persisted
 
-> **Attestation must be separable from residency.** An issuer must be able to
-> attest that a binding is the canonical packaging of a range **without holding
-> it**. Attesting is a statement about history; offering is a statement about
-> what this node can serve now.
+The reading above treats the falling tally as the problem. It is not, and the
+latch is not a workaround for it.
 
-With them separated, the tally counts attestations and survives pruning, the
-offer stays an honest residency claim, and **availability** becomes the join of
-the two — the catalogue saying what exists, the offers saying who has it. That
-is why availability has to be a third thing rather than a reading of either.
+**The catalogue grows incrementally as the chain stays live.** A range is voted
+on while it is at or near the live tip, which is exactly when **almost every
+node holds it** — recent data is the part everyone has. So each range is decided
+at its moment of maximum participation, and the catalogue is the accumulation of
+those decisions. Persisting the vote is therefore the **mechanism**, not an
+optimisation: we are remembering what the live chain voted on, at the time it
+could.
 
-It also removes the quiet dependence on the latch. A latch should remember a
-decision; it should not be the only reason a decision still appears to hold.
+Three requirements follow, and they replace the single one stated in the earlier
+draft of this section.
+
+**There is a vote window.** Participation in a range falls monotonically as the
+chain advances and nodes prune. A promotion must be gathered while the range is
+still widely held; miss the window and the range may never clear the floor,
+because the holders needed to carry it no longer exist. That makes the timing of
+promotion a liveness property of the protocol rather than an implementation
+detail.
+
+**The record must be portable and self-evidencing.** A joining node cannot
+re-derive old decisions from current offers, and it should not have to: it needs
+**the record of the vote that already happened**. Today `MarshalState` persists
+issuers, observations and promotions as local JSON, trusted because it is our
+own disk. For a newcomer to inherit it, the record has to carry its own
+evidence — which issuers voted for which binding, and that the floor was met —
+so the newcomer checks the quorum rather than trusting whoever handed the file
+over.
+
+**Attestation and residency still want separating**, but for a smaller reason
+than the earlier draft claimed. With a portable promotion log the newcomer
+problem is solved by inheritance, not by re-attestation. What separation still
+buys is honesty in the present: an offer that doubles as a vote cannot say "I
+hold this" without also saying "this is canonical", and those are different
+claims. The stronger fix is the log; this one keeps the two documents from
+lying about each other.
+
+**Availability** is unaffected and remains the join of catalogue and offers —
+what exists against who has it.
 
 ## The archive's defining property
 

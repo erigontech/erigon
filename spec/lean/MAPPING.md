@@ -46,7 +46,10 @@ that has not been confirmed by grep, and should be treated as a question.
 | **whole canonical set available from partial suppliers** | — | **absent** | the archive's defining property. Its correctness condition is coverage: the union of offers covers the catalogue with margin. Nothing computes that union, so a coordinate no reachable supplier holds is indistinguishable from one nobody asked for |
 | coverage map (catalogue joined with offers, replication count per coordinate) | — | **absent** | what an availability floor would be checked against |
 | availability | — | **absent** | no notion of how many nodes serve a coordinate, and no floor for it |
-| attestation separable from residency | — | **absent** | `CanonicalValidator` feeds a peer's advertisement in as its vote, so **the vote is the offer**. Tallies therefore count current holders: entries lose votes as nodes prune, and a joining node can only promote what a majority still serves — so it cannot learn old history as canonical. The latch is what keeps already-promoted history alive |
+| promotion is latched and persisted | `CanonicalView.promoted`, `MarshalState` / `RestoreState`, one caller in `node/eth/backend.go` | **full** | and it is the **mechanism**, not an optimisation: a range is voted on while it is near the live tip, when almost every node holds it, so the catalogue is the accumulation of decisions each taken at maximum participation |
+| the promotion record is portable and self-evidencing | — | **absent** | `MarshalState` writes local JSON, trusted because it is our own disk. A joining node cannot inherit it and check that the floor was met, so it must re-derive from current offers — which for old ranges no longer exist |
+| a vote window | — | **implicit** | participation in a range falls monotonically as the chain advances and nodes prune, so a promotion must be gathered while the range is still widely held. Nothing names or bounds that window |
+| attestation separable from residency | — | **absent** | `CanonicalValidator` feeds a peer's advertisement in as its vote, so **the vote is the offer** — a node cannot say "I hold this" without also saying "this is canonical". Secondary to the portable record above |
 
 ## Tiers
 
