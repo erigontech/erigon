@@ -684,7 +684,7 @@ func TestVersionedRead_G9_FieldCellFlushedBeforeFallback(t *testing.T) {
 
 			hdr := WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 0}}
 			ws := &WriteSet{}
-			ws.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: hdr, Val: avRecord(&accounts.Account{CodeHash: accounts.EmptyCodeHash}, BalanceAbsolute)})
+			ws.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: hdr, Val: avRecord(&accounts.Account{CodeHash: accounts.EmptyCodeHash})})
 			tt.write(ws, addr, hdr)
 			vm.fieldMissHook = func() {
 				vm.fieldMissHook = nil
@@ -712,7 +712,7 @@ func creditedDestructAndRevival(addr accounts.Address, revived *accounts.Account
 	vm.WriteAccountValues(addr, Version{TxIndex: 0}, credited, true)
 	vm.WriteBalance(addr, Version{TxIndex: 0}, credited.Balance, true)
 	revival := &WriteSet{}
-	revival.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 1}}, Val: avRecord(revived, BalanceAbsolute)})
+	revival.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 1}}, Val: avRecord(revived)})
 	revival.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 1}}, Val: revived.Balance})
 	return vm, revival
 }
@@ -811,7 +811,7 @@ func TestVersionedRead_DeletedBalanceKeepsRecordedAbsence(t *testing.T) {
 	vm.FlushWrites(removal, true)
 	recreated := &accounts.Account{Balance: *uint256.NewInt(12), CodeHash: accounts.EmptyCodeHash}
 	recreation := &WriteSet{}
-	recreation.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 1}}, Val: avRecord(recreated, BalanceAbsolute)})
+	recreation.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 1}}, Val: avRecord(recreated)})
 	recreation.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 1}}, Val: recreated.Balance})
 	vm.absentAccountHook = func() {
 		vm.absentAccountHook = nil

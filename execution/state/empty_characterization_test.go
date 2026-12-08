@@ -17,16 +17,11 @@
 package state
 
 import (
-	"fmt"
-	"io"
-	"os"
 	"testing"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -140,30 +135,25 @@ func TestEmpty_WarmReadsAnswerWithoutFullRead(t *testing.T) {
 		{"truly empty", func(a *accounts.Account) {}, true},
 	}
 	for _, c := range cases {
-		for _, relativeCreditsOn := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/defer=%v", c.name, relativeCreditsOn), func(t *testing.T) {
-				t.Parallel()
-				addr := getAddress(40)
-				account := accounts.NewAccount()
-				c.set(&account)
-				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
-				ts := emptyCharTS(reader, NewVersionMap(nil), 3)
-				if relativeCreditsOn {
-					ts.EnableRelativeCredits(getAddress(41), getAddress(42), accounts.NilAddress)
-				}
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			addr := getAddress(40)
+			account := accounts.NewAccount()
+			c.set(&account)
+			reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
+			ts := emptyCharTS(reader, NewVersionMap(nil), 3)
 
-				_, ok := ts.emptyFromWarmReads(addr)
-				require.False(t, ok, "a first read has nothing recorded to answer from")
+			_, ok := ts.emptyFromWarmReads(addr)
+			require.False(t, ok, "a first read has nothing recorded to answer from")
 
-				first, err := ts.Empty(addr)
-				require.NoError(t, err)
-				require.Equal(t, c.empty, first)
+			first, err := ts.Empty(addr)
+			require.NoError(t, err)
+			require.Equal(t, c.empty, first)
 
-				warm, ok := ts.emptyFromWarmReads(addr)
-				require.True(t, ok)
-				require.Equal(t, c.empty, warm)
-			})
-		}
+			warm, ok := ts.emptyFromWarmReads(addr)
+			require.True(t, ok)
+			require.Equal(t, c.empty, warm)
+		})
 	}
 }
 
@@ -173,27 +163,22 @@ func TestEmpty_FundedAccountCodeHashNormalized(t *testing.T) {
 	t.Parallel()
 	stored := map[string]accounts.CodeHash{"zero": accounts.ZeroCodeHash, "nil": accounts.NilCodeHash, "empty": accounts.EmptyCodeHash}
 	for name, codeHash := range stored {
-		for _, relativeCreditsOn := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/defer=%v", name, relativeCreditsOn), func(t *testing.T) {
-				t.Parallel()
-				addr := getAddress(40)
-				account := accounts.NewAccount()
-				account.Balance = *uint256.NewInt(100)
-				account.CodeHash = codeHash
-				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
-				ts := emptyCharTS(reader, NewVersionMap(nil), 3)
-				if relativeCreditsOn {
-					ts.EnableRelativeCredits(getAddress(41), addr, accounts.NilAddress)
-				}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			addr := getAddress(40)
+			account := accounts.NewAccount()
+			account.Balance = *uint256.NewInt(100)
+			account.CodeHash = codeHash
+			reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
+			ts := emptyCharTS(reader, NewVersionMap(nil), 3)
 
-				empty, err := ts.Empty(addr)
-				require.NoError(t, err)
-				require.False(t, empty)
-				got, err := ts.GetCodeHash(addr)
-				require.NoError(t, err)
-				require.Equal(t, accounts.EmptyCodeHash, got)
-			})
-		}
+			empty, err := ts.Empty(addr)
+			require.NoError(t, err)
+			require.False(t, empty)
+			got, err := ts.GetCodeHash(addr)
+			require.NoError(t, err)
+			require.Equal(t, accounts.EmptyCodeHash, got)
+		})
 	}
 }
 
@@ -276,46 +261,6 @@ func TestEmpty_BalanceCellWithoutAccountStaysOnFullPath(t *testing.T) {
 	require.True(t, empty)
 }
 
-// A value transfer credit to an existing EOA is relative, like a contract or coinbase credit: it
-// adds to the balance without reading it, so concurrent crediters do not serialise. Reading the
-// balance first latches the account absolute, after which the credit adds to the resolved balance.
-// Either way the resolved balance is identical.
-func TestRelativeCredits_EOAValueTransferIsRelative(t *testing.T) {
-	t.Parallel()
-	addr := getAddress(40)
-	amount := *uint256.NewInt(7)
-	for _, nonce := range []uint64{0, 3} {
-		t.Run(fmt.Sprintf("nonce=%d", nonce), func(t *testing.T) {
-			t.Parallel()
-			newTS := func() *TransactionState {
-				account := accounts.NewAccount()
-				account.Balance = *uint256.NewInt(100)
-				account.Nonce = nonce
-				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
-				ts := emptyCharTS(reader, NewVersionMap(nil), 3)
-				ts.EnableRelativeCredits(getAddress(41), getAddress(42), accounts.NilAddress)
-				return ts
-			}
-
-			ts := newTS()
-			require.NoError(t, ts.AddBalance(addr, amount, tracing.BalanceChangeTransfer))
-			require.Equal(t, amount, ts.writes.RelativeBalanceCredits()[addr], "an unobserved EOA credit is relative")
-			balance, err := ts.GetBalance(addr)
-			require.NoError(t, err)
-			require.Equal(t, *uint256.NewInt(107), balance)
-
-			ts = newTS()
-			_, err = ts.GetBalance(addr)
-			require.NoError(t, err)
-			require.NoError(t, ts.AddBalance(addr, amount, tracing.BalanceChangeTransfer))
-			require.Nil(t, ts.writes.RelativeBalanceCredits(), "a credit after a balance read is absolute")
-			balance, err = ts.GetBalance(addr)
-			require.NoError(t, err)
-			require.Equal(t, *uint256.NewInt(107), balance)
-		})
-	}
-}
-
 func TestEmpty_WarmReadsNeedTheDecidingField(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -348,71 +293,4 @@ func TestEmpty_WarmReadsNeedTheDecidingField(t *testing.T) {
 			require.False(t, empty)
 		})
 	}
-}
-
-func TestDeferredCredits_NotToAccountCreatedInTx(t *testing.T) {
-	t.Parallel()
-	coinbase := getAddress(42)
-	delegate := getAddress(43).Value()
-	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
-	ts := emptyCharTS(reader, NewVersionMap(nil), 3)
-	ts.EnableRelativeCredits(getAddress(41), coinbase, accounts.NilAddress)
-	require.NoError(t, ts.SetNonce(coinbase, 1, tracing.NonceChangeAuthorization))
-	require.NoError(t, ts.SetCode(coinbase, append([]byte{0xef, 0x01, 0x00}, delegate[:]...), tracing.CodeChangeAuthorization))
-	require.NoError(t, ts.AddBalance(coinbase, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
-	require.Nil(t, ts.writes.RelativeBalanceCredits(), "the account is absent before the tx, so validation could not apply the credit")
-	balance, err := ts.GetBalance(coinbase)
-	require.NoError(t, err)
-	require.Equal(t, *uint256.NewInt(7), balance)
-}
-
-func TestDeferredCredits_TraceKeepsThePath(t *testing.T) {
-	t.Parallel()
-	addr := getAddress(40)
-	account := accounts.NewAccount()
-	account.Balance = *uint256.NewInt(100)
-	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
-	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
-	ts := emptyCharTS(reader, NewVersionMap(nil), 3)
-	ts.SetTrace(true)
-	ts.EnableRelativeCredits(getAddress(41), getAddress(42), accounts.NilAddress)
-	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
-	require.Equal(t, *uint256.NewInt(7), ts.writes.RelativeBalanceCredits()[addr], "a traced run must defer like an untraced one")
-}
-
-func TestDeferredCredits_TransactionIOTracePrintsTheCredit(t *testing.T) {
-	addr := getAddress(40)
-	account := accounts.NewAccount()
-	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
-	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
-	ts := emptyCharTS(reader, NewVersionMap(nil), 3)
-	ts.SetTrace(true)
-	ts.EnableRelativeCredits(getAddress(41), getAddress(42), accounts.NilAddress)
-
-	traceIO, stdout := dbg.TraceTransactionIO, os.Stdout
-	r, w, err := os.Pipe()
-	require.NoError(t, err)
-	dbg.TraceTransactionIO, os.Stdout = true, w
-	addErr := ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer)
-	dbg.TraceTransactionIO, os.Stdout = traceIO, stdout
-	require.NoError(t, w.Close())
-	out, err := io.ReadAll(r)
-	require.NoError(t, err)
-	require.NoError(t, addErr)
-
-	require.Equal(t, *uint256.NewInt(7), ts.writes.RelativeBalanceCredits()[addr])
-	require.Contains(t, string(out), fmt.Sprintf("AddBalance %x, deferred +7", addr))
-}
-
-func TestDeferredCredits_EmptyCoinbaseStaysNonEmpty(t *testing.T) {
-	t.Parallel()
-	coinbase := getAddress(42)
-	account := accounts.NewAccount()
-	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{coinbase: &account}}
-	ts := emptyCharTS(reader, NewVersionMap(nil), 3)
-	ts.EnableRelativeCredits(getAddress(41), coinbase, accounts.NilAddress)
-	require.NoError(t, ts.AddBalance(coinbase, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
-	empty, err := ts.Empty(coinbase)
-	require.NoError(t, err)
-	require.False(t, empty, "a pending relative credit makes the balance strictly positive, so Empty must report the account non-empty")
 }

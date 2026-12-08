@@ -89,7 +89,7 @@ func TestReusesCallee(t *testing.T) {
 			if tc.addr == (accounts.Address{}) {
 				tc.addr = callee
 			}
-			ts, vm := newNoMaterializeIBS(tc.reader)
+			ts, vm := newNoMaterializeTS(tc.reader)
 			defer ts.Close()
 			startNoMaterializeTx(ts, vm, 0)
 			if tc.write != nil {

@@ -56,7 +56,6 @@ func TestJournalDirtySymmetry(t *testing.T) {
 			j.selfdestructChange(addr, false, val, false, false, false)
 		}},
 		{"balanceChange", kindBalance, func(j *journal) { j.balanceChange(addr, val, false, false) }},
-		{"balanceDelta", kindBalanceDelta, func(j *journal) { j.balanceDelta(addr, val, BalanceCredit, false) }},
 		{"nonceChange", kindNonce, func(j *journal) { j.nonceChange(addr, 1, false) }},
 		{"storageChange", kindStorage, func(j *journal) { j.storageChange(addr, key, val, false) }},
 		{"codeChange", kindCode, func(j *journal) { j.codeChange(addr, nil, accounts.CodeHash{}, false) }},

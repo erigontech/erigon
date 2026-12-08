@@ -79,6 +79,15 @@ func viewStorageVal(v state.WriteSetView, addr accounts.Address, key accounts.St
 	return uint256.Int{}, false
 }
 
+func viewBalanceVal(v state.WriteSetView, addr accounts.Address) (uint256.Int, bool) {
+	for a, w := range v.Balances() {
+		if a == addr {
+			return w.Val, true
+		}
+	}
+	return uint256.Int{}, false
+}
+
 func viewCodeVal(v state.WriteSetView, addr accounts.Address) (accounts.Code, bool) {
 	for a, w := range v.Codes() {
 		if a == addr {

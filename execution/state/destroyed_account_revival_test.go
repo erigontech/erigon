@@ -236,7 +236,7 @@ func TestCommittedFallbackDependsOnInFlightDestruct(t *testing.T) {
 		return h
 	}
 	vm.FlushWrites(newWriteSet(
-		&VersionedWrite[accountValues]{WriteHeader: header(ValuesPath, ValueChanged), Val: avRecord(&accounts.Account{CodeHash: accounts.EmptyCodeHash, Root: empty.RootHash}, BalanceAbsolute)},
+		&VersionedWrite[accountValues]{WriteHeader: header(ValuesPath, ValueChanged), Val: avRecord(&accounts.Account{CodeHash: accounts.EmptyCodeHash, Root: empty.RootHash})},
 		&VersionedWrite[bool]{WriteHeader: header(SelfDestructPath, ValueChanged), Val: true},
 		&VersionedWrite[uint256.Int]{WriteHeader: header(BalancePath, ValueDeleted)},
 	), true)

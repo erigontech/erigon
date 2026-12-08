@@ -268,7 +268,7 @@ func TestWithoutVanished_CreatedAndDestroyedInTx(t *testing.T) {
 	// Before EIP-161 an earlier tx can leave an empty account that only its ValuesPath cell records.
 	empty := NewVersionMap(nil)
 	w = &WriteSet{}
-	w.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 0}}, Val: avRecord(&accounts.Account{CodeHash: accounts.EmptyCodeHash}, BalanceAbsolute)})
+	w.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 0}}, Val: avRecord(&accounts.Account{CodeHash: accounts.EmptyCodeHash})})
 	empty.FlushWrites(w, true)
 	require.True(t, removed(run(t, &minimalStateReader{}, empty)), "an earlier tx of the block left an empty account")
 }

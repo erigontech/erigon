@@ -279,7 +279,6 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 		WriteHeader: state.WriteHeader{Address: created, Path: state.NoncePath, Version: regular.Version()},
 		Val:         1,
 	})
-	workerWrites.AddRelativeBalanceCredit(accounts.InternAddress(coinbase), *uint256.NewInt(21_000), regular.Version())
 	be.blockState.FlushWrites(workerWrites, false)
 
 	be.execTasks.setInProgress(0)
@@ -290,6 +289,7 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 		Coinbase: accounts.InternAddress(coinbase),
 		ExecutionResult: evmtypes.ExecutionResult{
 			ReceiptGasUsed: 21_000,
+			FeeTipped:      *uint256.NewInt(21_000),
 			TxnGasUsage:    mdgas.TxnGasUsage{BlockExecutionGasUsed: 21_000},
 		},
 	}, rwTx)

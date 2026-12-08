@@ -212,7 +212,7 @@ func TestAuthoritativeAddressWriteDropsBALSource(t *testing.T) {
 	flushOverMarker := func(vm *VersionMap, complete bool) *VersionMap {
 		vm.WriteAddressExists(a, Version{TxIndex: 0}, &marker)
 		ws := &WriteSet{}
-		ws.SetAccountValues(a, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: a, Path: ValuesPath, Version: Version{TxIndex: 0}}, Val: avRecord(&written, BalanceAbsolute)})
+		ws.SetAccountValues(a, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: a, Path: ValuesPath, Version: Version{TxIndex: 0}}, Val: avRecord(&written)})
 		vm.FlushWrites(ws, complete)
 		return vm
 	}
@@ -267,7 +267,7 @@ func TestEstimateFlushReplacesBALAddressMarker(t *testing.T) {
 	vm := NewVersionMap(types.BlockAccessList{{Address: other.Value(), NonceChanges: []*types.NonceChange{{Index: 1, Value: 1}}}})
 	vm.WriteAddressExists(a, Version{TxIndex: 0}, &marker)
 	ws := &WriteSet{}
-	ws.SetAccountValues(a, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: a, Path: ValuesPath, Version: Version{TxIndex: 0}}, Val: avRecord(&inFlight, BalanceAbsolute)})
+	ws.SetAccountValues(a, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: a, Path: ValuesPath, Version: Version{TxIndex: 0}}, Val: avRecord(&inFlight)})
 
 	vm.FlushWrites(ws, false)
 	_, res, ok := vm.ReadAccountValues(a, 1)
@@ -1265,7 +1265,7 @@ func TestCommittedAccountReadAfterADroppedCreateValidates(t *testing.T) {
 	v0 := Version{TxIndex: 3}
 	created := accounts.NewAccount()
 	create := &WriteSet{}
-	create.SetAccountValues(x, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: x, Path: ValuesPath, Version: v0}, Val: avRecord(&created, BalanceAbsolute)})
+	create.SetAccountValues(x, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: x, Path: ValuesPath, Version: v0}, Val: avRecord(&created)})
 	create.SetBalance(x, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: x, Path: BalancePath, Version: v0}})
 	create.SetSelfDestruct(x, &VersionedWrite[bool]{WriteHeader: WriteHeader{Address: x, Path: SelfDestructPath, Version: v0}})
 	create.SetNonce(x, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: x, Path: NoncePath, Version: v0}, Val: 1})
