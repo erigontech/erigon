@@ -163,7 +163,7 @@ func TestFailedGasLimitBlockKeepsSubPoolHeapsInOrder(t *testing.T) {
 
 	readErr := errors.New("account read failed")
 	cut := gasLimitGuardBlock(2, gasLimitGuardLow, gasLimitGuardBase)
-	_, err := pool.applyBlockUpdate(cut, TxnSlots{}, TxnSlots{}, TxnSlots{}, failingFrameCacheView{err: readErr}, nil)
+	_, err := pool.applyBlockUpdate(cut, TxnSlots{}, TxnSlots{}, TxnSlots{}, failingFrameCacheView{err: readErr}, nil, 0)
 	require.ErrorIs(t, err, readErr)
 	requireSubPoolHeapsInOrder(t, pool)
 }
