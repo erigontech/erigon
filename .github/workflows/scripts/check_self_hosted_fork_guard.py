@@ -17,7 +17,13 @@ import sys
 import yaml
 
 GUARD = "(github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request)"
-HOSTED_LABEL = re.compile(r"(ubuntu|macos|windows)-(latest|slim|\d+(\.\d+)?)(-arm|-intel|-large|-xlarge)?")
+# Standard GitHub-hosted runner labels. A self-hosted runner can carry any other
+# label, so a new hosted label must be added here before a job uses it.
+HOSTED_LABELS = {
+    "ubuntu-latest", "ubuntu-slim", "ubuntu-24.04", "ubuntu-22.04", "ubuntu-24.04-arm", "ubuntu-22.04-arm",
+    "windows-latest", "windows-2025", "windows-2022", "windows-11-arm",
+    "macos-latest", "macos-15", "macos-14", "macos-15-intel",
+}
 MATRIX_REF = re.compile(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}")
 # Events that only maintainers can start, or that carry the pull request the guard
 # checks. Outsiders can start other events, and the guard cannot see a fork in them.
@@ -73,7 +79,7 @@ def labels(value, job):
 
 def github_hosted(job):
     resolved = labels(job.get("runs-on"), job)
-    return bool(resolved) and all(isinstance(l, str) and HOSTED_LABEL.fullmatch(l) for l in resolved)
+    return bool(resolved) and all(l in HOSTED_LABELS for l in resolved)
 
 
 def single_group(expr):

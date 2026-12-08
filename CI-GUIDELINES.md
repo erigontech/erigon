@@ -85,7 +85,14 @@ manual runs are not affected. The merge queue still runs them, also for a fork p
 request, after a maintainer has approved and queued it. Lint fails when a job lacks the
 guard, or when a workflow with a self-hosted job also has a trigger that outsiders can
 start and that has no pull request to check, such as `issue_comment` or `workflow_run`
-(`.github/workflows/scripts/check_self_hosted_fork_guard.py`).
+(`.github/workflows/scripts/check_self_hosted_fork_guard.py`). A runner label counts as
+GitHub-hosted only when it is in the checker's list of standard hosted labels.
+
+The guard protects only workflows that the fork has not changed: a fork pull request
+runs its own copy of the workflows, so it can remove the guard or change the checker,
+and an approved run starts before lint can fail. Self-hosted runner groups must
+therefore accept only selected workflows, and runs of a fork pull request that changes
+`.github/` must never be approved.
 
 ## Merge queue
 

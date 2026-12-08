@@ -62,6 +62,8 @@ def bad(name, workflow):
 
 ok("hosted job needs no guard", job("ubuntu-latest"))
 ok("hosted labels with versions need no guard", job("[ubuntu-24.04-arm]"))
+bad("unknown label shaped like a hosted one", job("ubuntu-0"))
+bad("unknown size of a hosted label", job("[ubuntu-24.04-xlarge]"))
 bad("self-hosted job without a guard", job("[self-hosted, qa]"))
 bad("custom label without a guard", job("[devops-01-self-hosted]"))
 bad("runner group without a guard", job("{group: hive}"))
