@@ -153,18 +153,23 @@ under the proofs.
 ## Vocabulary
 
 [`VOCABULARY.md`](VOCABULARY.md) fixes the terms that carry more than one
-meaning. Writing it found two genuine collisions — **binding** with
-established Ethereum usage, and **retire**, which means opposite things in the
-set lifecycle (destroy a superseded set) and in Erigon's code (`BlockRetire`,
-`retire blocks` — produce snapshot files).
+meaning. Writing it found one genuine collision — **binding**, with
+established Ethereum usage (a language binding, a commitment's binding
+property).
 
-**canonical** turned out not to be a collision. It means *adopted by majority
-vote*, and the archival work has two majorities: validators decide which chain
+**canonical** and **retire** turned out not to be collisions but general words
+used consistently at two layers, each needing its object named. Canonical means
+*adopted by majority vote*, and the archival work has two majorities: validators decide which chain
 is canonical, and the issuer roster decides which packaging of that chain's
 history is canonical. The same idea at two layers, which is why the archive's
 answer is subordinate to the chain's — and why "adopted" is a settled state
 rather than a running count, so canonical is the latch and a tally needs other
 words.
+
+Retire means *take out of active service because the data now lives
+elsewhere*: Erigon retires block data out of the DB into a snapshot so the DB
+can be pruned, and the set lifecycle retires a superseded set whose files go
+because the merged set already holds the data. Neither destroys data.
 
 ## What is deliberately not modelled
 

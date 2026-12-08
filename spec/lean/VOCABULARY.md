@@ -9,10 +9,11 @@ The format is adapted from
 which is CC0. The content is ours: their table disambiguates their ambiguities,
 and listing theirs here would not help a reader of this spec.
 
-Writing the table found two genuine collisions — **binding** with established
-Ethereum usage, and **retire** inside Erigon itself — and one term,
-**canonical**, that is not a collision so much as a general word that must say
-what it ranges over. See [the two majorities](#the-two-majorities).
+Writing the table found one genuine collision — **binding**, with established
+Ethereum usage. Two other terms, **canonical** and **retire**, are not
+collisions but general words used consistently at two layers, where the fix is
+to name what they range over. See [the two majorities](#the-two-majorities)
+and [retiring at two layers](#retiring-at-two-layers).
 
 ## Terms this spec fixes
 
@@ -20,7 +21,7 @@ what it ranges over. See [the two majorities](#the-two-majorities).
 | --- | --- | --- |
 | **canonical** | **Adopted by majority vote.** The word is general, so always say *what* was adopted and *by which population*: the canonical **chain** is adopted by consensus; a canonical **binding** is adopted by the issuer roster | Never use it for a current tally — a binding **has quorum**, a coordinate **is canonical**. A binding can be canonical while its tally sits below the floor, because adoption is remembered and a tally is not. A third, unrelated sense is the canonical **encoding** of RLP or SSZ, the only form a decoder accepts; that one is worth keeping away from the others |
 | **binding** | A coordinate together with the hash of a packaging of it | **Collides with ecosystem usage**: a language binding, or the binding property of a commitment scheme. Write "the bindings" for the former and "binding property" for the latter |
-| **retire** | In the set lifecycle: begin destroying a superseded set | **Collides inside Erigon**, where `BlockRetire` and `[snapshots] retire blocks` mean *produce* block snapshot files. Opposite senses. Write "retire a set" for destruction and "dump" or "produce" for the Erigon path |
+| **retire** | **Take out of active service, because the data now lives elsewhere.** Another general word, used at two layers: Erigon retires *block data* out of the DB into a snapshot file, so the DB can be pruned; the set lifecycle retires a *superseded set*, whose files go because a merged set already holds the data | Name the object, and say what survives. "Retire blocks into snapshots" relocates data and keeps it; "retire a superseded set" removes files whose data is held elsewhere. Neither destroys data, which is why the same verb fits both |
 | **set** | A primary, the accessors built from its bytes, and the metainfo that hashes them, as one unit with one identity | Write "file set" where a mathematical set could be read |
 | **generation** | One establishment of a set at a coordinate. Successive generations at one coordinate may hold different bytes | Not a fork and not a version number. A name does not determine its bytes; a generation does |
 | **coordinate** | A file kind and the range it covers | Not a path, a filename or a version. One coordinate, many spellings |
@@ -56,7 +57,22 @@ renaming it. "Adopted" is a settled state, not a running count — so canonical
 is the latched belief, and the instantaneous tally needs the other words. The
 model keeps `Ledger` and `View` apart so a proof cannot confuse them.
 
-**retire** is the one to watch in code review. A reader who knows the set
-lifecycle will read `retire blocks` as destruction when it means production,
-and a reader who knows Erigon will read the spec's `Retire` as production when
-it means destruction. Nothing in either name warns them.
+## Retiring at two layers
+
+`retire` follows the same pattern as `canonical`: a general word, used
+consistently, that needs its object named.
+
+| | What is retired | Where the data then lives | What is removed |
+| --- | --- | --- | --- |
+| Erigon | block data in the DB | a snapshot file | the DB rows, by the prune that follows |
+| Set lifecycle | a superseded file set | the merged set that superseded it | that set's files |
+
+Both are "the copy you were serving is no longer the one that matters", and in
+neither does data go. An earlier draft of this table called them opposite
+senses — production against destruction — which was wrong: Erigon's retire is
+not production, it is relocation, and `// E3 need to keep db smaller: earlier
+retire -> earlier prune` says so.
+
+The care needed is therefore smaller than it looked, but not nothing. A reader
+who sees `retire` without an object cannot tell which layer is meant, and the
+answer to "does this remove files?" differs between them.
