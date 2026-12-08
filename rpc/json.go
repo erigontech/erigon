@@ -154,13 +154,28 @@ func writeResultResponse(s *jsonstream.Stream, id json.RawMessage, write func(*j
 // WriteFieldOrError writes field with the value write streams. When write fails, a field that got no
 // value is taken back so the object carries only "error"; a partial value is closed and "error" follows.
 func WriteFieldOrError(s *jsonstream.Stream, field string, write func(*jsonstream.Stream) error) error {
+	err := writeFieldOrRewind(s, field, write)
+	HandleError(err, s)
+	return err
+}
+
+// WriteFieldOrErrorMessage is WriteFieldOrError with "error" written as the error message string.
+func WriteFieldOrErrorMessage(s *jsonstream.Stream, field string, write func(*jsonstream.Stream) error) error {
+	err := writeFieldOrRewind(s, field, write)
+	if err != nil {
+		s.Field("error")
+		s.WriteString(err.Error())
+	}
+	return err
+}
+
+func writeFieldOrRewind(s *jsonstream.Stream, field string, write func(*jsonstream.Stream) error) error {
 	mark, depth := len(s.Buffer()), s.Depth()
 	s.Field(field)
 	err := write(s)
 	if err == nil || !s.RewindField(mark, depth) {
 		_ = s.ClosePending(uint(depth)) // null for a field that got no value, the ends of a partial one
 	}
-	HandleError(err, s)
 	return err
 }
 
