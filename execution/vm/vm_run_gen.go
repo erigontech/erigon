@@ -12,7 +12,7 @@ import (
 )
 
 // run is runTraced without the tracing code and with the fast path.
-func (evm *EVM) run(contract Contract, gas mdgas.MdGas, input []byte, readOnly, debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+func (evm *EVM) run(contract *Contract, gas mdgas.MdGas, input []byte, readOnly, debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
 	// Reset the previous call's return data. It's unimportant to preserve the old buffer
 	// as every returning call will return new data anyway.
 	evm.returnData = nil
@@ -298,6 +298,19 @@ run:
 					pc++
 					continue run
 				}
+				if sLen >= 1 && gasLeft >= GasFastestStep {
+					callContext.gas, callContext.savedPC = gasLeft, pc
+					grown := callContext.Memory.expand32(stack.peek(), &callContext.gas, GasFastestStep)
+					gasLeft, pc = callContext.gas, callContext.savedPC
+					if grown {
+						gasLeft -= GasFastestStep
+						v := callContext.Stack.peek()
+						offset := v.Uint64()
+						v.SetBytes32(callContext.Memory.GetPtr(offset, 32))
+						pc++
+						continue run
+					}
+				}
 			case MSTORE:
 				if sLen >= 2 && callContext.Memory.allocated32(stack.peek()) && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
@@ -305,6 +318,18 @@ run:
 					callContext.Memory.Set32(mStart.Uint64(), val)
 					pc++
 					continue run
+				}
+				if sLen >= 2 && gasLeft >= GasFastestStep {
+					callContext.gas, callContext.savedPC = gasLeft, pc
+					grown := callContext.Memory.expand32(stack.peek(), &callContext.gas, GasFastestStep)
+					gasLeft, pc = callContext.gas, callContext.savedPC
+					if grown {
+						gasLeft -= GasFastestStep
+						mStart, val := callContext.Stack.pop2()
+						callContext.Memory.Set32(mStart.Uint64(), val)
+						pc++
+						continue run
+					}
 				}
 			case PUSH0:
 				if jt[PUSH0].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
@@ -427,6 +452,16 @@ run:
 			}
 			if isColdOp[op] {
 				switch op {
+				case SIGNEXTEND:
+					if sLen >= 2 && gasLeft >= GasFastStep {
+						gasLeft -= GasFastStep
+						back, num := callContext.Stack.pop1Peek1()
+						callContext.gas, callContext.savedPC = gasLeft, pc
+						num.ExtendSign(num, back)
+						gasLeft, pc = callContext.gas, callContext.savedPC
+						pc++
+						continue run
+					}
 				case SLT:
 					if sLen >= 2 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
@@ -972,6 +1007,7 @@ run:
 
 // isColdOp marks the ops of run's second fast-path switch.
 var isColdOp = [256]bool{
+	SIGNEXTEND:     true,
 	SLT:            true,
 	SGT:            true,
 	OR:             true,

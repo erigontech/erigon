@@ -79,6 +79,7 @@ var fastPathOps = map[OpCode]fastPathWant{
 	SWAP14:         {opSwap14, GasFastestStep, 15, 15, nil, nil},
 	SWAP15:         {opSwap15, GasFastestStep, 16, 16, nil, nil},
 	SWAP16:         {opSwap16, GasFastestStep, 17, 17, nil, nil},
+	SIGNEXTEND:     {opSignExtend, GasFastStep, 2, 1, nil, nil},
 	SLT:            {opSlt, GasFastestStep, 2, 1, nil, nil},
 	SGT:            {opSgt, GasFastestStep, 2, 1, nil, nil},
 	OR:             {opOr, GasFastestStep, 2, 1, nil, nil},

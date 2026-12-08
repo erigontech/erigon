@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"context"
 	"fmt"
+	"runtime"
 	"sync"
 
 	"github.com/erigontech/erigon/common/dbg"
@@ -162,6 +163,8 @@ func (pe *parallelExecutor) dispatchPoolTask(be *blockExecutor, tv *exec.TxTask)
 func (pt *poolTask) send(p *taskPool, r *exec.TxResult) {
 	select {
 	case p.pe.results <- r:
+		// The send readies the exec loop into this P's runnext slot, where it waits until this worker blocks; yield so the loop runs now.
+		runtime.Gosched()
 	case <-p.pe.workersCtx.Done():
 	}
 }
