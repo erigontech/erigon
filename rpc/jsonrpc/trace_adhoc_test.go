@@ -2709,6 +2709,7 @@ func TestTraceCallManyReportsFailingItemIndex(t *testing.T) {
 		"chainId":    {call(`,"chainId":"0x1"`), rpc.ErrCodeInvalidParams},
 		"conversion": {call(`,"blobVersionedHashes":[]`), rpc.ErrCodeInvalidParams},
 		"execution":  {call(`,"gas":"0x1"`), rpc.ErrCodeIntrinsicGas},
+		"init code":  {fmt.Sprintf(`{"input":%q}`, hexutil.Encode(make([]byte, params.MaxInitCodeSize+1))), rpc.ErrCodeMaxInitCodeSizeExceeded},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bundle := json.RawMessage(fmt.Sprintf(`[[%s,["trace"]],[%s,["trace"]],[%s,["trace"]]]`, call(""), tc.failing, call("")))
@@ -3530,7 +3531,7 @@ func TestTraceCallFeeEnvironmentMatchesEthCall(t *testing.T) {
 		t.Helper()
 		var args ethapi.CallArgs
 		require.NoError(t, json.Unmarshal([]byte(call), &args))
-		return ethAPI.Call(context.Background(), args, nil, nil, nil)
+		return ethCall(ethAPI, context.Background(), args, nil, nil, nil)
 	}
 	// traceMatchesEthCall runs call through both methods and returns the trace_call result.
 	traceMatchesEthCall := func(t *testing.T, call string) *TraceCallResult {
@@ -3664,7 +3665,7 @@ func TestTraceCallPreLondonFeesMatchEthCall(t *testing.T) {
 
 	var ethArgs ethapi.CallArgs
 	require.NoError(t, json.Unmarshal([]byte(call), &ethArgs))
-	_, err := newEthApiForTest(newBaseApiForTest(c.m), c.m.DB, nil, nil).Call(context.Background(), ethArgs, nil, nil, nil)
+	_, err := ethCall(newEthApiForTest(newBaseApiForTest(c.m), c.m.DB, nil, nil), context.Background(), ethArgs, nil, nil, nil)
 	require.ErrorIs(t, err, types.ErrDynamicFeePreLondon)
 
 	var traceArgs TraceCallParam
@@ -3894,4 +3895,27 @@ func TestTraceCallConfigUnknownMemberErrorIsBounded(t *testing.T) {
 	err := json.Unmarshal([]byte(in), &c)
 	require.Error(t, err)
 	require.Less(t, len(err.Error()), 256)
+}
+
+func TestTraceCallConfigRejectsUnknownTracerConfigMember(t *testing.T) {
+	var c TraceCallConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"tracerConfig":{"includePrecompile":true}}`), &c))
+	_, err := parseOeTracerConfig((*config.TraceConfig)(&c))
+	require.Error(t, err, "a misspelled tracerConfig member is silently ignored")
+	var rpcErr rpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+}
+
+func TestTraceCallConfigAcceptsKnownTracerConfigMember(t *testing.T) {
+	for _, in := range []string{
+		`{"tracerConfig":{"includePrecompiles":true}}`,
+		`{"tracerConfig":{"IncludePrecompiles":true}}`,
+	} {
+		var c TraceCallConfig
+		require.NoError(t, json.Unmarshal([]byte(in), &c), in)
+		cfg, err := parseOeTracerConfig((*config.TraceConfig)(&c))
+		require.NoError(t, err, in)
+		require.True(t, cfg.IncludePrecompiles, in)
+	}
 }

@@ -124,7 +124,7 @@ func countPool(t *testing.T) *poolCounts {
 	t.Helper()
 	c := &poolCounts{}
 	poolOnRoTxOpen = func() { c.opens.Add(1) }
-	poolOnRun = func(runs int) {
+	poolOnRun = func(_, runs int) {
 		c.mu.Lock()
 		c.maxRuns = max(c.maxRuns, runs)
 		c.mu.Unlock()
@@ -173,12 +173,25 @@ func sumExecMetric(cv *metrics.CounterVec, labels ...string) float64 {
 	return total
 }
 
+// The first tx runs only after the last one has started. A worker starts the last tx only after an
+// earlier one finished, so a later tx has read the counter before the first tx writes it, and must re-run.
 func TestPoolRepeatMetricsCountInPoolReruns(t *testing.T) {
 	var runs, reruns atomic.Int64
-	poolOnRun = func(run int) {
+	lastStarted := make(chan struct{})
+	poolOnRun = func(tx, run int) {
 		runs.Add(1)
 		if run > 1 {
 			reruns.Add(1)
+		}
+		switch {
+		case tx == poolTestTxs-1 && run == 1:
+			close(lastStarted)
+		case tx == 0 && run == 1:
+			select {
+			case <-lastStarted:
+			case <-time.After(time.Minute):
+				t.Error("the last tx did not start while the first tx waited")
+			}
 		}
 	}
 	t.Cleanup(func() { poolOnRun = nil })
