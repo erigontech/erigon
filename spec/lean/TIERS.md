@@ -382,6 +382,47 @@ evidence — which issuers voted for which binding, and that the floor was met �
 so the newcomer checks the quorum rather than trusting whoever handed the file
 over.
 
+#### An on-chain anchor for the recent decision
+
+[EIP-8272](https://eips.ethereum.org/EIPS/eip-8272), *Recent Roots for Frame
+Transactions*, is a candidate for the "self-evidencing" half. It defines a
+recent root contract whose entries are keyed by `(source_id, slot)`, where
+`source_id` derives from a writer address and a salt; root sources write
+entries, and an EIP-8141 frame transaction can verify one through a canonical
+`VERIFY` frame before account validation runs.
+
+Read as a place to put a quorum decision, the archive's issuers become a **root
+source**, and the root is a commitment over a promotion — which binding became
+canonical for which range. What that buys:
+
+- **The decision is witnessed by the chain**, so it inherits the chain's
+  ordering and availability rather than needing its own.
+- **It is inheritable.** A joining node that syncs the chain sees the anchor. It
+  checks a root rather than trusting whoever handed it a JSON file.
+- **The vote window gets a clock.** `(source_id, slot)` timestamps the decision
+  in the same units the window is measured in.
+- **Subordination to consensus comes free.** The EIP notes an entry cannot
+  change while a transaction may reference it *except after a chain
+  reorganisation* — which is precisely the archive's own rule, inherited rather
+  than reimplemented.
+
+Two limits, and the first is the reason the user's phrasing says *recent*
+history:
+
+- **The state window is bounded.** `RECENT_ROOT_LENGTH` is 8192 with a usable
+  window of 8191 slots — roughly 27 hours at twelve seconds. A cheap state
+  lookup reaches only that far back, so the contract is not the permanent
+  catalogue. The *series* of anchors does persist, because the writes are
+  transactions and live in chain history; reconstructing old anchors therefore
+  needs block history rather than current state. That is a trade the archive is
+  already making everywhere else.
+- **It is a Draft, and it requires EIP-8141 frames and EIP-7843.** Any plan
+  resting on it inherits their schedule.
+
+So the shape is: anchor each promotion while the range is fresh, inside the
+window; keep the accumulated series as the permanent record; and let a newcomer
+verify the series against chain history rather than against a peer's good word.
+
 **Attestation and residency still want separating**, but for a smaller reason
 than the earlier draft claimed. With a portable promotion log the newcomer
 problem is solved by inheritance, not by re-attestation. What separation still
