@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/binary"
 	"slices"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/c2h5oh/datasize"
@@ -103,7 +104,10 @@ func (g *iiGroup) sortTxNums() {
 
 // spillGroup moves the group to the etl collectors; the rest of the batch goes to etl too.
 // On error the group stays and the collectors are dropped, so a retry writes the whole batch.
+var iiSpills atomic.Int64
+
 func (w *InvertedIndexBufferedWriter) spillGroup() error {
+	iiSpills.Add(1)
 	if err := w.collectGroup(); err != nil {
 		w.index.Close()
 		w.index = nil

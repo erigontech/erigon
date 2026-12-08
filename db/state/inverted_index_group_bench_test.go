@@ -70,6 +70,7 @@ func BenchmarkIIWriterStream(b *testing.B) {
 	}{{"group", iiGroupRAM}, {"etl", 0}} {
 		b.Run(arm.name, func(b *testing.B) {
 			b.ReportAllocs()
+			iiSpills.Store(0)
 			for b.Loop() {
 				b.StopTimer()
 				db := mdbxtest.New(b, b.TempDir(), dbcfg.ChainDB)
@@ -84,6 +85,7 @@ func BenchmarkIIWriterStream(b *testing.B) {
 				db.Close()
 				b.StartTimer()
 			}
+			b.ReportMetric(float64(iiSpills.Load())/float64(b.N), "spills/op")
 		})
 	}
 }
