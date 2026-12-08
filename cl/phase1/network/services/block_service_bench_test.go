@@ -24,14 +24,19 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
-	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/kv/mdbx"
 )
 
-func benchmarkFinalizedWriteService(b *testing.B) (*blockService, *cltypes.SignedBeaconBlock) {
+const blockServiceBenchFinalizedSlot = 32
+
+func benchmarkFinalizedWriteService(b *testing.B) (*blockService, *mock_services.ForkChoiceStorageMock, *cltypes.SignedBeaconBlock) {
 	b.Helper()
-	db := mdbxtest.NewTestDB(b, dbcfg.ChainDB)
+	db := mdbx.New(dbcfg.CaplinDB, log.New()).Path(b.TempDir()).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).MustOpen()
+	b.Cleanup(db.Close)
 	store := &mock_services.ForkChoiceStorageMock{FinalizedSlotVal: blockServiceBenchFinalizedSlot}
 	service := &blockService{db: db, forkchoiceStore: store}
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
@@ -45,15 +50,14 @@ func benchmarkFinalizedWriteService(b *testing.B) (*blockService, *cltypes.Signe
 	}); err != nil {
 		b.Fatal(err)
 	}
-	return service, block
+	if _, err := service.processAndStoreBlock(b.Context(), block, true); err != nil {
+		b.Fatal(err)
+	}
+	return service, store, block
 }
 
-const blockServiceBenchFinalizedSlot = 32
-
-// BenchmarkFinalizedWriteUnchangedSlot measures the store path for an accepted block whose
-// finalized slot matches the value already written, the case every non-finality block hits.
 func BenchmarkFinalizedWriteUnchangedSlot(b *testing.B) {
-	service, block := benchmarkFinalizedWriteService(b)
+	service, _, block := benchmarkFinalizedWriteService(b)
 	b.ReportAllocs()
 	for b.Loop() {
 		if _, err := service.processAndStoreBlock(b.Context(), block, true); err != nil {
@@ -62,16 +66,13 @@ func BenchmarkFinalizedWriteUnchangedSlot(b *testing.B) {
 	}
 }
 
-// BenchmarkFinalizedWriteChangedSlot measures the same path when the finalized slot has
-// advanced, which must still write once per block.
 func BenchmarkFinalizedWriteChangedSlot(b *testing.B) {
-	service, block := benchmarkFinalizedWriteService(b)
-	store := service.forkchoiceStore.(*mock_services.ForkChoiceStorageMock)
+	service, store, block := benchmarkFinalizedWriteService(b)
 	b.ReportAllocs()
 	for b.Loop() {
+		store.FinalizedSlotVal++
 		if _, err := service.processAndStoreBlock(b.Context(), block, true); err != nil {
 			b.Fatal(err)
 		}
-		store.FinalizedSlotVal++
 	}
 }
