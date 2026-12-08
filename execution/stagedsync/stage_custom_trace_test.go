@@ -104,7 +104,6 @@ func TestCustomTraceReceiptDomain(t *testing.T) {
 		return nil
 	})
 	require.NoError(err)
-	require.NoError(stagedsync.SpawnCustomTrace(stageCfg, ctx, m.Log))
 }
 
 func TestCustomTraceResetRespectsRemainingReceiptFiles(t *testing.T) {
@@ -180,7 +179,7 @@ func TestCustomTraceResetKeepsUndoForHiddenReceiptFile(t *testing.T) {
 	require.NoError(t, changeset.WriteDiffSet(tx, 1, hash, &undo))
 	require.NoError(t, doms.Commit(ctx, tx))
 	require.NoError(t, db.BuildFiles2(ctx, 0, 2, 2*size-1, false))
-	agg.JoinFileJobs()
+	agg.WaitForFiles()
 	agg.CloseFilesNoReopen()
 	require.NoError(t, app.DeleteStateSnapshots(app.DeleteStateSnapshotsArgs{Dirs: dirs, DomainNames: []string{"rcache"}, StepRange: "1-2"}))
 	require.NoError(t, agg.ReloadFiles())

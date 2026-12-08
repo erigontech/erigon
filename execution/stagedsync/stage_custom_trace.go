@@ -373,11 +373,7 @@ func buildCustomTraceFiles(ctx context.Context, cfg CustomTraceCfg, endTxNum uin
 }
 
 func waitForCustomTraceFiles(ctx context.Context, agg *dbstate.Aggregator, logger log.Logger) {
-	done := make(chan struct{})
-	go func() {
-		agg.JoinFileJobs()
-		close(done)
-	}()
+	done := agg.WaitForBuildAndMerge(context.WithoutCancel(ctx))
 	interrupted := ctx.Done()
 	logEvery := time.NewTicker(20 * time.Second)
 	defer logEvery.Stop()

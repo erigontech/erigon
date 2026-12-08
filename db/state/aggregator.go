@@ -741,11 +741,6 @@ func (a *Aggregator) WaitForFiles() {
 	}
 }
 
-// JoinFileJobs waits for all submitted builds and their merges, including a merge
-// that has been queued but has yet to start. Use it when the caller controls file
-// job submission and can stop submitting new work until the wait returns.
-func (a *Aggregator) JoinFileJobs() { a.background.Wait() }
-
 // StopMaintenance refuses new background work and waits for the running work,
 // which may still use the database. Files stay open for live readers.
 func (a *Aggregator) StopMaintenance() {

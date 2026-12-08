@@ -256,7 +256,7 @@ func TestReceiptSnapshotCannotSkipBackfill(t *testing.T) {
 				require.NoError(t, writeSnapshotTestValues(ctx, db, at.d[kv.ReceiptDomain], entry))
 				release()
 			}
-			agg.JoinFileJobs()
+			agg.WaitForFiles()
 			requireSnapshotTestValues(t, db, agg, kv.ReceiptDomain, entry)
 			testAggregatorPrune(t, db, agg)
 			requireSnapshotTestValues(t, db, agg, kv.ReceiptDomain, entry)
@@ -272,7 +272,7 @@ func TestReceiptSnapshotCannotSkipBackfill(t *testing.T) {
 				return saveReceiptBackfillProgress(tx, kv.ReceiptDomain, 3*stepSize, 3*stepSize)
 			}))
 			require.NoError(t, agg.BuildFiles2(ctx, db, next, 3, collateAll, false))
-			agg.JoinFileJobs()
+			agg.WaitForFiles()
 			testAggregatorPrune(t, db, agg)
 			requireSnapshotTestValues(t, db, agg, kv.ReceiptDomain, entry)
 			files = agg.BeginFilesRo()
@@ -384,7 +384,7 @@ func TestSnapshotBuildWaitsForAlignedReceipts(t *testing.T) {
 				_, started := agg.buildFilesInBackground(buildDB, end, false, collateAll)
 				require.True(t, started)
 				// The completion channel can close before the worker clears the build flag.
-				agg.JoinFileJobs()
+				agg.WaitForFiles()
 			}
 			// Backfill starts after the builder's first read and remains paused on the retry.
 			racingDB := backfillBeforeSnapshotReservation{RwDB: db, backfill: func() error {
@@ -503,13 +503,13 @@ func TestReceiptReservationStopsAtPublishableStep(t *testing.T) {
 				defer agg.Unalign(kv.RCacheDomain)()
 			}
 			require.NoError(t, agg.BuildFiles2(ctx, db, 0, 1, collateAll, false))
-			agg.JoinFileJobs()
+			agg.WaitForFiles()
 			agg.EnableDomain(kv.RCacheDomain)
 			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
 				return saveReceiptBackfillProgress(tx, kv.RCacheDomain, 36, 100)
 			}))
 			require.NoError(t, agg.BuildFiles2(ctx, db, 1, 9, tc.collateTo, false))
-			agg.JoinFileJobs()
+			agg.WaitForFiles()
 			files := agg.BeginFilesRo()
 			defer files.Close()
 			require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
@@ -533,7 +533,7 @@ func TestLateFirstReceiptSnapshotProtectsWriters(t *testing.T) {
 	defer agg.Unalign(domain)()
 	agg.d[domain].Enabled = false
 	require.NoError(t, agg.BuildFiles2(ctx, db, 0, 2, collateAll, false))
-	agg.JoinFileJobs()
+	agg.WaitForFiles()
 	agg.EnableDomain(domain)
 	before := agg.BeginFilesRo()
 	defer before.Close()
@@ -748,7 +748,7 @@ func TestFirstSnapshotReservationSurvivesRestart(t *testing.T) {
 	require.ErrorContains(t, err, "snapshot already covers")
 	at.Close()
 	require.NoError(t, reopened.BuildFiles2(ctx, db, 1, 5, collateAll, false))
-	reopened.JoinFileJobs()
+	reopened.WaitForFiles()
 	at = reopened.BeginFilesRo()
 	require.Equal(t, 5*stepSize, at.TxNumsInFiles(kv.ReceiptDomain))
 	at.Close()
