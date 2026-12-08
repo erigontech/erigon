@@ -232,7 +232,9 @@ func (s *voluntaryExitService) storeVerifiedExit(exit *cltypes.SignedVoluntaryEx
 	if seen, _ := s.seen.ContainsOrAdd(index, struct{}{}); seen {
 		return false
 	}
-	s.operationsPool.VoluntaryExitsPool.Insert(index, exit)
+	if !s.operationsPool.VoluntaryExitsPool.Insert(index, exit) {
+		return false
+	}
 	s.emitters.Operation().SendVoluntaryExit(exit)
 	return true
 }
