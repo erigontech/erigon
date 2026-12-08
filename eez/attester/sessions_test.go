@@ -253,6 +253,13 @@ func TestFencedBlockIsDropped(t *testing.T) {
 	})
 }
 
+// locked runs fn with s.mu held.
+func (s *Service) locked(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fn()
+}
+
 // samples is the number of observations of s.
 func samples(t *testing.T, s metrics.Summary) uint64 {
 	t.Helper()
@@ -377,10 +384,7 @@ func TestLastBlockHasNoChild(t *testing.T) {
 	svc := newService(t, w, DefaultLimits)
 	a := streamOf(t, svc, "")
 	s.id = common.Hash{1}
-	svc.locked(func() {
-		require.True(t, svc.hold(s))
-		a.sess, a.epoch = s, s.attach(a)
-	})
+	require.True(t, a.hold(s))
 	f := w.block(s.id[:], a.epoch, 2, 0)
 	f.GetBlock().GetData().Number = 0
 	r, _ := a.handle(t.Context(), f)

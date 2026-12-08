@@ -17,6 +17,8 @@
 package attester
 
 import (
+	"bytes"
+	"math"
 	"slices"
 	"time"
 
@@ -160,13 +162,13 @@ func (s *session) promote(from, to uint64) {
 	s.proved = max(s.proved, to)
 }
 
-// attach binds the session to a, at a fresh epoch, fencing the stream bound
+// attach binds a to the session, at a fresh epoch, fencing the stream bound
 // before.
-func (s *session) attach(a *attachment) uint64 {
+func (s *session) attach(a *attachment) {
 	s.epoch++
 	s.live = a
 	s.keep()
-	return s.epoch
+	a.sess, a.epoch = s, s.epoch
 }
 
 // keep stops the session's eviction.
@@ -175,17 +177,6 @@ func (s *session) keep() {
 		s.evict.Stop()
 		s.evict = nil
 	}
-}
-
-// hold registers sess, evicting the session retained longest at
-// Limits.Sessions; it reports false when every session is bound. Called
-// with s.mu held.
-func (s *Service) hold(sess *session) bool {
-	if !s.reclaim(func() bool { return len(s.sessions) < s.limits.Sessions }) {
-		return false
-	}
-	s.sessions[sess.id] = sess
-	return true
 }
 
 // admit makes room for h after the tip of sess, within its unproved
@@ -239,11 +230,11 @@ func (s *Service) retain(sess *session) {
 	var evict *time.Timer
 	// The callback locks s.mu, held here: it reads evict once assigned.
 	evict = time.AfterFunc(s.limits.Retain, func() {
-		s.locked(func() {
-			if sess.evict == evict {
-				s.retire(sess, "eez.proof_signer.session_evicted")
-			}
-		})
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if sess.evict == evict {
+			s.retire(sess, "eez.proof_signer.session_evicted")
+		}
 	})
 	sess.evict = evict
 }
@@ -256,4 +247,178 @@ func (s *Service) retire(sess *session, event string) {
 	sess.blocks = nil
 	sess.keep()
 	s.logger.Debug("[eez] session retired", "event", event, "session", sess.id)
+}
+
+// The methods below hold s.mu until they return, however they end: run
+// recovers a stream's panic, which must leave the lock to the other streams.
+
+// fence refuses the operations of a binding another stream fenced, which a
+// composer may have pipelined before it resumed the session elsewhere.
+// Called with s.mu held.
+func (a *attachment) fence() error {
+	if a.sess.live != a {
+		return expect(codes.Aborted, "the session is bound to another stream")
+	}
+	return nil
+}
+
+// current is fence, locked.
+func (a *attachment) current() error {
+	a.svc.mu.Lock()
+	defer a.svc.mu.Unlock()
+	return a.fence()
+}
+
+// detach retains the session of a stream that ends bound to it.
+func (a *attachment) detach() {
+	if a.sess == nil {
+		return
+	}
+	s := a.svc
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if a.sess.live == a {
+		s.retain(a.sess)
+	}
+}
+
+// hold registers sess and binds the stream to it, evicting the session
+// retained longest at Limits.Sessions; it reports false when every session
+// is bound.
+func (a *attachment) hold(sess *session) bool {
+	s := a.svc
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.reclaim(func() bool { return len(s.sessions) < s.limits.Sessions }) {
+		return false
+	}
+	s.sessions[sess.id] = sess
+	sess.attach(a)
+	return true
+}
+
+// take binds the stream to its client's session id, and returns its tip; ok
+// is false without one.
+func (a *attachment) take(id common.Hash) (tip uint64, hash common.Hash, ok bool) {
+	s := a.svc
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess := s.sessions[id]
+	if sess == nil || sess.owner != a.client.owner() {
+		return 0, common.Hash{}, false
+	}
+	sess.attach(a)
+	tip, hash, _ = sess.tip()
+	return tip, hash, true
+}
+
+// parent is the hash and state root of block n's parent, the session's tip,
+// if h fits the session; prev is the validated block n, if any.
+func (a *attachment) parent(n uint64, h held) (prev *held, hash, root common.Hash, err error) {
+	s, sess := a.svc, a.sess
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tip, hash, root := sess.tip()
+	switch {
+	case n > sess.anchorNumber && n <= tip:
+		p := *sess.at(n)
+		return &p, common.Hash{}, common.Hash{}, nil
+	// No block follows 2^64-1.
+	case tip == math.MaxUint64 || n != tip+1:
+		return nil, common.Hash{}, common.Hash{}, refuse(codes.FailedPrecondition, "block %d does not extend the validated prefix at %d", n, tip)
+	}
+	if err := s.admit(sess, h); err != nil {
+		return nil, common.Hash{}, common.Hash{}, err
+	}
+	return nil, hash, root, nil
+}
+
+// add appends h, validated on the session's tip, unless another stream
+// fenced the binding: the session's tip is then not h's parent.
+func (a *attachment) add(h held) error {
+	s := a.svc
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := a.fence(); err != nil {
+		return err
+	}
+	// Other sessions grew meanwhile.
+	if err := s.admit(a.sess, h); err != nil {
+		return err
+	}
+	a.sess.blocks = append(a.sess.blocks, h)
+	return nil
+}
+
+// truncate rewinds the session to ancestor, the anchor or a validated
+// block, unless another stream fenced the binding, and returns its number.
+func (a *attachment) truncate(ancestor common.Hash) (uint64, error) {
+	s := a.svc
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := a.fence(); err != nil {
+		return 0, err
+	}
+	n, ok := a.sess.find(ancestor)
+	if !ok {
+		return 0, expect(codes.FailedPrecondition, "%x is neither the anchor nor a validated block", ancestor)
+	}
+	a.epoch = a.sess.rewind(n)
+	return n, nil
+}
+
+// retire retires the session, unless another stream fenced the binding.
+func (a *attachment) retire(event string) error {
+	s := a.svc
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := a.fence(); err != nil {
+		return err
+	}
+	s.retire(a.sess, event)
+	return nil
+}
+
+// window is the session's validated blocks from..to and their parent.
+func (a *attachment) window(from, to uint64) ([]*checked, common.Hash, error) {
+	s := a.svc
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return a.sess.window(from, to, s.limits)
+}
+
+// sign signs hash, the public-inputs hash of the session's blocks from..to,
+// and makes them its proof, unless another stream fenced the binding: its
+// finalization is superseded. The signature is nil in shadow mode.
+func (a *attachment) sign(from, to uint64, hash common.Hash) ([]byte, error) {
+	s := a.svc
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := a.fence(); err != nil {
+		return nil, err
+	}
+	var sig []byte
+	if s.signer != nil {
+		var err error
+		if sig, err = s.signer.sign(hash); err != nil {
+			return nil, refuse(codes.Internal, "signing: %w", err)
+		}
+	}
+	a.sess.promote(from, to)
+	return sig, nil
+}
+
+// refer refers out, a rejection, to the stream's binding and the session's
+// validated cursor, unless another stream fenced the binding.
+func (a *attachment) refer(out *provepb.ServerFrame) {
+	s := a.svc
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if a.fence() != nil {
+		return
+	}
+	tip, hash, _ := a.sess.tip()
+	r := out.GetRejected()
+	out.SessionId, out.Epoch = bytes.Clone(a.sess.id[:]), a.epoch
+	r.ValidatedThrough, r.ValidatedHash = tip, hash[:]
 }
