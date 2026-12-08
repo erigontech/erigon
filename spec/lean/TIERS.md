@@ -425,6 +425,25 @@ history:
   the second depends on an accident of arithmetic. That is the argument for
   chaining the anchors, below — the live entry is an entry point, and the chain
   of commitments is what actually carries the series.
+
+- **Nothing is written per slot.** The contract writes only when a source calls
+  it; the slot merely selects *which* index of that source's array the entry
+  lands in. So the write cost is **one storage slot per anchored event**, not
+  one per slot. What advances every slot is the index a *new* write would use,
+  and the age of existing entries against the referenceable window.
+
+  For the archive that means one write per set produced — on hoodi roughly one
+  per 35 hours, more often on a busier chain — paid in gas by the issuer doing
+  the anchoring. The storage footprint is bounded by the EIP at
+  `RECENT_ROOT_LENGTH` keys per `source_id`, so one archive source occupies at
+  most 8192 slots however long it runs.
+
+  Per-slot writing is a cost the EIP's own motivating users take on — a privacy
+  application republishing a tree root every slot — and is not something the
+  archive needs. If even per-event writes were too many, the chain-of-commitments
+  design already allows **batching**: one root can commit to several promotions,
+  since it is a commitment rather than a single value. Fewer writes, coarser
+  granularity, and no change to verification as long as the chain has no gaps.
 - **It is a Draft, and it requires EIP-8141 frames and EIP-7843.** Any plan
   resting on it inherits their schedule.
 
