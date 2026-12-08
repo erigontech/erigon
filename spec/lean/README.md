@@ -158,6 +158,15 @@ colder transition and the freeing that follows it, which is the vocabulary
 another implementation can share — it has no `BlockRetire` and no MDBX, but it
 has tiers.
 
+It also carries the third line the archive and Otto are adding —
+`db -> local snapshot -> remote snapshot`, with the last **readable in place**
+rather than only fetchable. That tier behaves differently: a whole file is
+authenticated by its infohash but no range of one is, so a sub-file remote read
+can be correct without being canonical; a read gains a third outcome, "not
+resident here", distinct from "absent"; and transparency stops being desirable,
+because a query that silently reaches the swarm is orders of magnitude slower
+and spends someone else's bandwidth.
+
 It is also where several requirements collapse into one discipline: an atomic
 transition is "no reader sees a half-filled line", generation binding is "a held
 line cannot be written back over, and the tag does not identify the contents",

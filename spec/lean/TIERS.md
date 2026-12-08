@@ -62,6 +62,49 @@ default configuration and named the domain and the frontier immediately.
 Instead it surfaced as a zero-length code read and was diagnosed through an
 EIP-7002 consensus error. The quietest configuration is the one under test.
 
+## The third line: a remote tier you read from, not only fetch from
+
+Today the remote tier is a **fill source**. A read is served from hot or from
+cold local, and remote exists to make cold local exist. The archive and Otto
+are introducing the line that is missing:
+
+```
+  db  ->  local snapshot  ->  remote snapshot
+```
+
+with the last one **readable in place**. A client can answer a query from the
+swarm without holding a local copy, which is what a light RPC and an analytics
+extraction do.
+
+That is a different tier from the other two, and four things follow.
+
+**1. Verification granularity bounds what a remote read can promise.** A whole
+file is authenticated by its infohash. Nothing authenticates a *range* of one:
+the manifest's `proof_root` is the state-trie root recorded inside a file, which
+a consumer checks against its own header's `stateRoot` before downloading — a
+state anchor, not a commitment over file content. So a sub-file remote read can
+be *correct* but cannot be *canonical*, and a spec that offers range reads has
+to say which of the two it is offering.
+
+**2. A read has three outcomes, not two.** Hot and cold local admit "present"
+and "absent". Adding a remote tier adds "not resident here" — and conflating
+that with "absent" is the miss-as-value fault one tier further out. A client
+that cannot distinguish them will report a gap in the chain when it has merely
+not fetched something.
+
+**3. Transparency stops being desirable at this boundary.** Within a node,
+hiding which tier answered is the point. Across the network it is not: a remote
+read is orders of magnitude slower and costs someone else's bandwidth, so a
+query that silently reaches the swarm can turn a cheap request into a very slow
+one. A reader needs either to know the tier or to bound it. This is the one
+place where the hierarchy should **not** be transparent.
+
+**4. A remote reader uses the catalogue, not an offer.** It is asking what
+exists, not what one node happens to hold — which is why Otto works from the
+canonical manifest rather than from any peer's offer. The offer and catalogue
+distinction was drawn for publication; the remote read tier is the reason it
+matters for consumption too.
+
 ## What the tier reading makes obvious
 
 Several requirements stop looking like separate rules and start looking like one
