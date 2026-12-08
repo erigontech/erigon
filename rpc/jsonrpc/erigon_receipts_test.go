@@ -1044,13 +1044,17 @@ func TestErigonGetLatestLogsBlockLogIndex(t *testing.T) {
 			require.Len(t, want, 3)
 			slices.Reverse(want)
 
-			api := NewErigonAPI(newBaseApiForTest(m), m.DB, nil)
+			var bodyCalls int
+			base := newBaseApiForTest(m)
+			base._blockReader = countingBodyReader{base._blockReader, &bodyCalls}
+			api := NewErigonAPI(base, m.DB, nil)
 			if rcache {
 				requirePersistedReceipt(t, m, api.BaseAPI)
 			}
 			got, err := api.GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{LogCount: 3})
 			require.NoError(t, err)
 			require.Equal(t, want, got)
+			require.Zero(t, bodyCalls)
 		})
 	}
 }
@@ -1063,23 +1067,6 @@ type countingBodyReader struct {
 func (r countingBodyReader) BodyWithTransactions(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.Body, error) {
 	*r.calls++
 	return r.FullBlockReader.BodyWithTransactions(ctx, tx, hash, blockHeight)
-}
-
-func TestErigonGetLatestLogsReusesDecodedTxn(t *testing.T) {
-	m := newLatestLogsTestChain(t)
-	crit := filters.FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(1)}
-	want, err := logsOf(newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetLogs(m.Ctx, crit))
-	require.NoError(t, err)
-	require.Len(t, want, 3)
-	slices.Reverse(want)
-
-	var bodyCalls int
-	base := newBaseApiForTest(m)
-	base._blockReader = countingBodyReader{base._blockReader, &bodyCalls}
-	got, err := NewErigonAPI(base, m.DB, nil).GetLatestLogs(m.Ctx, crit, filters.LogFilterOptions{LogCount: 3})
-	require.NoError(t, err)
-	require.Equal(t, want, got)
-	require.Zero(t, bodyCalls)
 }
 
 func enableHistoricalRCache(t *testing.T) {
