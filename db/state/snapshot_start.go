@@ -27,11 +27,11 @@ import (
 // With no receipt files, firstTxNum selects the first step to publish. Reads and
 // pruning treat everything below the file end as frozen, so writers must respect
 // frozenEnd (exclusive) as soon as the builder reserves the range.
-type snapshotStart struct {
+type receiptSnapshotReservation struct {
 	firstTxNum, frozenEnd uint64
 }
 
-func snapshotStartKey(table string) []byte { return []byte(table + "snapshotStart") }
+func receiptSnapshotReservationKey(table string) []byte { return []byte(table + "snapshotStart") }
 
 func readSnapshotRange(tx kv.Getter, key []byte) (from, to uint64, found bool, err error) {
 	v, err := tx.GetOne(kv.TblPruningValsProg, key)
@@ -42,22 +42,22 @@ func readSnapshotRange(tx kv.Getter, key []byte) (from, to uint64, found bool, e
 	return from, to, true, err
 }
 
-func readSnapshotStart(tx kv.Tx, table string) (s snapshotStart, found bool, err error) {
-	s.firstTxNum, s.frozenEnd, found, err = readSnapshotRange(tx, snapshotStartKey(table))
-	return s, found, err
+func readReceiptSnapshotReservation(tx kv.Tx, table string) (r receiptSnapshotReservation, found bool, err error) {
+	r.firstTxNum, r.frozenEnd, found, err = readSnapshotRange(tx, receiptSnapshotReservationKey(table))
+	return r, found, err
 }
 
-func (s snapshotStart) save(tx kv.RwTx, table string) error {
-	return tx.Put(kv.TblPruningValsProg, snapshotStartKey(table), encodeRange(s.firstTxNum, s.frozenEnd))
+func (r receiptSnapshotReservation) save(tx kv.RwTx, table string) error {
+	return tx.Put(kv.TblPruningValsProg, receiptSnapshotReservationKey(table), encodeRange(r.firstTxNum, r.frozenEnd))
 }
 
 func (w *DomainBufferedWriter) checkSnapshotWrite(tx kv.RwTx) error {
-	s, _, err := readSnapshotStart(tx, w.valsTable)
+	reservation, _, err := readReceiptSnapshotReservation(tx, w.valsTable)
 	if err != nil {
 		return err
 	}
 	first := w.minWriteStep.ToTxNum(w.h.ii.stepSize)
-	if end := max(s.frozenEnd, w.visibleEnd); first < end {
+	if end := max(reservation.frozenEnd, w.visibleEnd); first < end {
 		return fmt.Errorf("cannot write %s step %d: snapshot already covers txNums below %d", w.name, w.minWriteStep, end)
 	}
 	return nil
@@ -82,18 +82,18 @@ func (d *Domain) firstReceiptStepInDB(tx kv.Tx) (kv.Step, error) {
 }
 
 // A ready receipt step returns a reservation if the builder still needs to record it in MDBX.
-func (d *Domain) checkReceiptSnapshotStep(tx kv.Tx, next, step, buildEnd kv.Step) (bool, *snapshotStart, error) {
+func (d *Domain) checkReceiptSnapshotStep(tx kv.Tx, next, step, buildEnd kv.Step) (bool, *receiptSnapshotReservation, error) {
 	if next != 0 && step != next {
 		return false, nil, nil
 	}
-	s, _, err := readSnapshotStart(tx, d.ValuesTable)
+	reservation, _, err := readReceiptSnapshotReservation(tx, d.ValuesTable)
 	if err != nil {
 		return false, nil, err
 	}
 	if next == 0 {
 		switch {
-		case s.frozenEnd != 0:
-			if step != kv.Step(s.firstTxNum/d.stepSize) {
+		case reservation.frozenEnd != 0:
+			if step != kv.Step(reservation.firstTxNum/d.stepSize) {
 				return false, nil, nil
 			}
 		case step != 0:
@@ -102,11 +102,11 @@ func (d *Domain) checkReceiptSnapshotStep(tx kv.Tx, next, step, buildEnd kv.Step
 			if readErr != nil || step != first {
 				return false, nil, readErr
 			}
-			s.firstTxNum = step.ToTxNum(d.stepSize)
+			reservation.firstTxNum = step.ToTxNum(d.stepSize)
 		}
 	}
-	reserved := s.frozenEnd >= (step + 1).ToTxNum(d.stepSize)
-	if reserved && s.frozenEnd >= buildEnd.ToTxNum(d.stepSize) {
+	reserved := reservation.frozenEnd >= (step + 1).ToTxNum(d.stepSize)
+	if reserved && reservation.frozenEnd >= buildEnd.ToTxNum(d.stepSize) {
 		return true, nil, nil
 	}
 	through, err := d.receiptBuildEnd(tx, buildEnd)
@@ -114,14 +114,14 @@ func (d *Domain) checkReceiptSnapshotStep(tx kv.Tx, next, step, buildEnd kv.Step
 		return false, nil, err
 	}
 	end := through.ToTxNum(d.stepSize)
-	if reserved && s.frozenEnd >= end {
+	if reserved && reservation.frozenEnd >= end {
 		return true, nil, nil
 	}
 	if through <= step {
 		return false, nil, nil
 	}
-	s.frozenEnd = end
-	return true, &s, nil
+	reservation.frozenEnd = end
+	return true, &reservation, nil
 }
 
 // An aligned receipt domain with a published prefix holds the shared visible end there until its next step is ready.

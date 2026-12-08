@@ -114,8 +114,8 @@ func TestAggregatorBuildKeepsBackfilledReceiptVisible(t *testing.T) {
 				}))
 			}
 			require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
-				_, found, err := readSnapshotStart(tx, agg.d[tc.domain].ValuesTable)
-				require.False(t, found, "ordinary receipt writes must not record the first snapshot step")
+				_, found, err := readReceiptSnapshotReservation(tx, agg.d[tc.domain].ValuesTable)
+				require.False(t, found, "only the snapshot builder reserves receipt steps")
 				return err
 			}))
 			// A write in the next step lets the background builder collate the target step.
@@ -159,8 +159,8 @@ func TestFirstReceiptSnapshotKeepsHistoryAfterUnwind(t *testing.T) {
 		require.NoError(t, w.PutWithPrev(key, []byte{}, 4, receipt))
 		require.NoError(t, w.PutWithPrevDiff(key, []byte("receipt at tx 7"), 7, []byte{}, &removed))
 		require.NoError(t, w.Flush(ctx, tx))
-		// An upgraded datadir has the receipts but no snapshot start record.
-		return tx.Delete(kv.TblPruningValsProg, snapshotStartKey(rcache.d.ValuesTable))
+		// An upgraded datadir can have receipts without a snapshot reservation.
+		return tx.Delete(kv.TblPruningValsProg, receiptSnapshotReservationKey(rcache.d.ValuesTable))
 	}))
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
 		diffs := new([kv.DomainLen][]kv.DomainEntryDiff)
@@ -512,9 +512,9 @@ func TestReceiptReservationStopsAtPublishableStep(t *testing.T) {
 			require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
 				for id, end := range map[kv.Domain]uint64{kv.ReceiptDomain: tc.receiptEnd, kv.RCacheDomain: tc.cacheEnd} {
 					require.Equal(t, end, files.TxNumsInFiles(id), "%s files", id)
-					start, _, err := readSnapshotStart(tx, agg.d[id].ValuesTable)
+					reservation, _, err := readReceiptSnapshotReservation(tx, agg.d[id].ValuesTable)
 					require.NoError(t, err)
-					require.Equal(t, end, start.frozenEnd, "%s reservation", id)
+					require.Equal(t, end, reservation.frozenEnd, "%s reservation", id)
 				}
 				return nil
 			}))
@@ -544,7 +544,7 @@ func TestLateFirstReceiptSnapshotProtectsWriters(t *testing.T) {
 	require.NoError(t, writeSnapshotTestValues(ctx, db, before.d[domain], next))
 	// Downloaded receipt files have no local build reservation.
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-		return tx.Delete(kv.TblPruningValsProg, snapshotStartKey(agg.d[domain].ValuesTable))
+		return tx.Delete(kv.TblPruningValsProg, receiptSnapshotReservationKey(agg.d[domain].ValuesTable))
 	}))
 	files := agg.BeginFilesRo()
 	defer files.Close()
@@ -648,16 +648,18 @@ func TestReceiptBackfillProgressFollowsUnwind(t *testing.T) {
 		require.NoError(t, saveReceiptBackfillProgress(tx, kv.ReceiptDomain, 25, 35))
 		require.NoError(t, saveReceiptBackfillProgress(tx, kv.RCacheDomain, 35, 35))
 		require.NoError(t, at.Unwind(ctx, tx, 20, new([kv.DomainLen][]kv.DomainEntryDiff)))
-		for _, domain := range []kv.Domain{kv.ReceiptDomain, kv.RCacheDomain} {
-			next, target, found, err := ReceiptBackfillProgress(tx, domain)
+		for _, want := range []struct {
+			domain       kv.Domain
+			next, target uint64
+		}{
+			{kv.ReceiptDomain, 20, 35}, // A paused replay keeps its original target.
+			{kv.RCacheDomain, 20, 20},  // A completed replay stays complete.
+		} {
+			next, target, found, err := ReceiptBackfillProgress(tx, want.domain)
 			require.NoError(t, err)
-			require.True(t, found)
-			require.Equal(t, uint64(20), next)
-			if domain == kv.RCacheDomain {
-				require.Equal(t, next, target, "a completed backfill can hand off to execution")
-			} else {
-				require.Greater(t, target, next, "an interrupted replay still owns its range")
-			}
+			require.True(t, found, "%s checkpoint", want.domain)
+			require.Equal(t, want.next, next, "%s progress", want.domain)
+			require.Equal(t, want.target, target, "%s target", want.domain)
 		}
 		return nil
 	}))

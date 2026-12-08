@@ -46,14 +46,14 @@ func CheckReceiptsNoDups(ctx context.Context, sc SamplerCfg, db kv.TemporalRoDB,
 	return parallelChunkCheck(ctx, sc.NewSampler(), fromBlock, toBlock, db, blockReader, failFast, string(ReceiptsNoDups), receiptsNoDupsRange)
 }
 
-func checkCumGas(ctx context.Context, fromBlock, toBlock uint64, tx kv.TemporalTx, blockReader dbservices.FullBlockReader, failFast bool, probs *problems) (err error) {
+func checkCumGas(ctx context.Context, fromBlock, lastBlock uint64, tx kv.TemporalTx, blockReader dbservices.FullBlockReader, failFast bool, probs *problems) (err error) {
 	txNumsReader := blockReader.TxnumReader()
 	fromTxNum, err := txNumsReader.Min(ctx, tx, fromBlock)
 	if err != nil {
 		return err
 	}
 
-	toTxNum, err := txNumsReader.Max(ctx, tx, toBlock)
+	toTxNum, err := txNumsReader.Max(ctx, tx, lastBlock)
 	if err != nil {
 		return err
 	}
@@ -111,14 +111,14 @@ func checkCumGas(ctx context.Context, fromBlock, toBlock uint64, tx kv.TemporalT
 	return nil
 }
 
-func checkLogIdx(ctx context.Context, fromBlock, toBlock uint64, tx kv.TemporalTx, blockReader dbservices.FullBlockReader, failFast bool, probs *problems) (err error) {
+func checkLogIdx(ctx context.Context, fromBlock, lastBlock uint64, tx kv.TemporalTx, blockReader dbservices.FullBlockReader, failFast bool, probs *problems) (err error) {
 	txNumsReader := blockReader.TxnumReader()
 	fromTxNum, err := txNumsReader.Min(ctx, tx, fromBlock)
 	if err != nil {
 		return err
 	}
 
-	toTxNum, err := txNumsReader.Max(ctx, tx, toBlock)
+	toTxNum, err := txNumsReader.Max(ctx, tx, lastBlock)
 	if err != nil {
 		return err
 	}
@@ -175,28 +175,28 @@ func checkLogIdx(ctx context.Context, fromBlock, toBlock uint64, tx kv.TemporalT
 	return nil
 }
 
-// ReceiptsNoDupsRangeTx checks receipts for complete blocks in [fromBlock, toBlock).
+// ReceiptsNoDupsRangeTx checks receipts for complete blocks in [fromBlock, endBlockExclusive).
 // Pass the write transaction to check freshly flushed receipts before commit.
-func ReceiptsNoDupsRangeTx(ctx context.Context, fromBlock, toBlock uint64, tx kv.TemporalTx, blockReader dbservices.FullBlockReader, failFast bool) error {
-	if toBlock <= fromBlock {
+func ReceiptsNoDupsRangeTx(ctx context.Context, fromBlock, endBlockExclusive uint64, tx kv.TemporalTx, blockReader dbservices.FullBlockReader, failFast bool) error {
+	if endBlockExclusive <= fromBlock {
 		return nil
 	}
 	var probs problems
-	err := checkReceiptRange(ctx, fromBlock, toBlock-1, tx, blockReader, failFast, &probs)
+	err := checkReceiptRange(ctx, fromBlock, endBlockExclusive-1, tx, blockReader, failFast, &probs)
 	return errors.Join(err, probs.verdict(string(ReceiptsNoDups)))
 }
 
-func receiptsNoDupsRange(ctx context.Context, fromBlock, toBlock uint64, db kv.TemporalRoDB, blockReader dbservices.FullBlockReader, failFast bool, probs *problems) error {
+func receiptsNoDupsRange(ctx context.Context, fromBlock, lastBlock uint64, db kv.TemporalRoDB, blockReader dbservices.FullBlockReader, failFast bool, probs *problems) error {
 	return db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
-		return checkReceiptRange(ctx, fromBlock, toBlock, tx, blockReader, failFast, probs)
+		return checkReceiptRange(ctx, fromBlock, lastBlock, tx, blockReader, failFast, probs)
 	})
 }
 
-func checkReceiptRange(ctx context.Context, fromBlock, toBlock uint64, tx kv.TemporalTx, blockReader dbservices.FullBlockReader, failFast bool, probs *problems) error {
-	if err := checkCumGas(ctx, fromBlock, toBlock, tx, blockReader, failFast, probs); err != nil {
+func checkReceiptRange(ctx context.Context, fromBlock, lastBlock uint64, tx kv.TemporalTx, blockReader dbservices.FullBlockReader, failFast bool, probs *problems) error {
+	if err := checkCumGas(ctx, fromBlock, lastBlock, tx, blockReader, failFast, probs); err != nil {
 		return err
 	}
-	return checkLogIdx(ctx, fromBlock, toBlock, tx, blockReader, failFast, probs)
+	return checkLogIdx(ctx, fromBlock, lastBlock, tx, blockReader, failFast, probs)
 }
 
 func ValidateDomainProgress(ctx context.Context, db kv.TemporalRoDB, domain kv.Domain, txNumsReader rawdbv3.TxNumsReader) (err error) {

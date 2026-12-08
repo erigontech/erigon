@@ -273,8 +273,10 @@ func (cfg CustomTraceCfg) prepareCustomTraceRange(ctx context.Context, tx kv.Tem
 	if err != nil {
 		return b, err
 	}
+	receiptFrom := b.receipts.FirstTxNum()
+	indexResumeFrom := max(indexCursor, progressOfIndexes(tx, cfg.Produce))
+	b.from = min(receiptFrom, indexResumeFrom)
 	b.indexFrom = indexCursor
-	b.from = min(b.receipts.FirstTxNum(), max(indexCursor, progressOfIndexes(tx, cfg.Produce)))
 	if b.from >= b.target {
 		b.end = b.target
 		return b, nil
@@ -290,7 +292,7 @@ func (cfg CustomTraceCfg) prepareCustomTraceRange(ctx context.Context, tx kv.Tem
 	if err != nil {
 		return b, err
 	}
-	if b.receipts.FirstTxNum() < b.target {
+	if receiptFrom < b.target {
 		b.end = b.from + min(size-b.from%size, b.target-b.from)
 	} else {
 		lastBlock := min(head, b.fromBlock+50_000-1)
@@ -339,11 +341,11 @@ func customTraceBatchProduce(ctx context.Context, cfg CustomTraceCfg, indexCurso
 			if err != nil {
 				return err
 			}
-			to := b.toBlock
+			endBlockExclusive := b.toBlock
 			if last >= b.end {
-				to-- // The next batch completes this block.
+				endBlockExclusive-- // The next batch completes this block.
 			}
-			return integrity.ReceiptsNoDupsRangeTx(ctx, b.fromBlock, to, tx, cfg.ExecArgs.BlockReader, true)
+			return integrity.ReceiptsNoDupsRangeTx(ctx, b.fromBlock, endBlockExclusive, tx, cfg.ExecArgs.BlockReader, true)
 		}
 		return nil
 	})

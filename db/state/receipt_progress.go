@@ -60,7 +60,7 @@ func ResetReceiptBackfill(ctx context.Context, tx kv.TemporalRwTx, domains []kv.
 		files := d.visibleValueFiles(math.MaxUint64)
 		first[domain] = kv.Step(contiguousEnd(files) / d.stepSize)
 		a.dirtyFilesLock.Unlock()
-		if err := tx.Delete(kv.TblPruningValsProg, snapshotStartKey(d.ValuesTable)); err != nil {
+		if err := tx.Delete(kv.TblPruningValsProg, receiptSnapshotReservationKey(d.ValuesTable)); err != nil {
 			return err
 		}
 		if err := saveReceiptBackfillProgress(tx, domain, 0, math.MaxUint64); err != nil {
@@ -74,7 +74,7 @@ func ResetReceiptBackfill(ctx context.Context, tx kv.TemporalRwTx, domains []kv.
 // range, whichever is further ahead. A reserved file may still be under construction.
 func (at *AggregatorRoTx) beginReceiptBackfill(tx kv.RwTx, domain kv.Domain, target uint64) (uint64, error) {
 	d := at.d[domain]
-	s, _, err := readSnapshotStart(tx, d.d.ValuesTable)
+	reservation, _, err := readReceiptSnapshotReservation(tx, d.d.ValuesTable)
 	if err != nil {
 		return 0, err
 	}
@@ -82,7 +82,7 @@ func (at *AggregatorRoTx) beginReceiptBackfill(tx kv.RwTx, domain kv.Domain, tar
 	if err != nil {
 		return 0, err
 	}
-	next = max(next, s.frozenEnd, d.files.EndTxNum())
+	next = max(next, reservation.frozenEnd, d.files.EndTxNum())
 	return next, saveReceiptBackfillProgress(tx, domain, next, target)
 }
 
