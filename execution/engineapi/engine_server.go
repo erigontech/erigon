@@ -750,9 +750,11 @@ func (e *EngineServer) getQuickPayloadStatusIfPossible(ctx context.Context, bloc
 		ancestor, lookupErr := e.blockDownloader.ValidAncestorForBadPayload(ctx, entry, parentHash)
 		return e.recordBadBlock(blockHash, parentHash, "invalid block number", ancestor, lookupErr)
 	}
-	// Check if we already determined if the hash is attributed to a previously received invalid header.
 	cachedReason := entry.ValidationErr
+	// parentHash can fill in a missing parent only for the block's own cache entry.
+	var fallbackParentHash common.Hash
 	if bad {
+		fallbackParentHash = parentHash
 		e.logger.Warn(fmt.Sprintf("[%s] Previously known bad block", prefix), "hash", blockHash)
 	} else if newPayload {
 		entry, bad = e.blockDownloader.BadHeader(parentHash)
@@ -763,7 +765,7 @@ func (e *EngineServer) getQuickPayloadStatusIfPossible(ctx context.Context, bloc
 	}
 	if bad {
 		if cachedReason != "" {
-			ancestor, lookupErr := e.blockDownloader.ValidAncestorForBadPayload(ctx, entry, parentHash)
+			ancestor, lookupErr := e.blockDownloader.ValidAncestorForBadPayload(ctx, entry, fallbackParentHash)
 			return e.recordBadBlock(blockHash, parentHash, cachedReason, ancestor, lookupErr)
 		}
 		// Callers use the rejection reason to classify the failure.

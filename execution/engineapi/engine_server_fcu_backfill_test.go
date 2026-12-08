@@ -255,8 +255,8 @@ func TestForkchoiceBadBlockReturnsLatestValidHash(t *testing.T) {
 				ValidationError: "invalid state root",
 			})
 
+			stub := srv.executionService.(*stubExecutionModule)
 			if tc.parentValidated {
-				stub := srv.executionService.(*stubExecutionModule)
 				stub.isValidatedFunc = func(hash common.Hash) bool { return hash == head.ParentHash }
 			}
 			for range 2 {
@@ -266,12 +266,13 @@ func TestForkchoiceBadBlockReturnsLatestValidHash(t *testing.T) {
 				require.Equal(t, engine_types.InvalidStatus, status.Status)
 				require.Equal(t, tc.wantLatestValidHash, status.LatestValidHash)
 				require.EqualError(t, status.ValidationError.Error(), "invalid state root")
+				// With the headers gone, the retry must use the cached ancestor.
+				stub.getHeaderFunc = nil
 			}
 
-			bad, lastValid, validationErr := downloader.IsBadHeader(head.Hash())
+			entry, bad := downloader.BadHeader(head.Hash())
 			require.True(t, bad)
-			require.Equal(t, tc.wantLatestValidHash, lastValid)
-			require.Equal(t, "invalid state root", validationErr)
+			require.Equal(t, "invalid state root", entry.ValidationErr)
 		})
 	}
 }
