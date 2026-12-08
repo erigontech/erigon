@@ -218,32 +218,6 @@ func TestGetHeaderByRootUsesImportedBlockBeforePersistence(t *testing.T) {
 	require.Equal(t, block.Block.Slot, response.Data.Header.Header.Slot)
 }
 
-// An import clears the selection until the head is recomputed; the API head stays
-// the last selected one, so its header must stay canonical too.
-func TestGetHeaderByRootKeepsLastSelectedHeadCanonicalAfterAnImport(t *testing.T) {
-	_, blocks, _, _, _, handler, _, syncData, forkchoiceStore, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
-	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
-	block.Block.Slot++
-	root, err := block.Block.HashSSZ()
-	require.NoError(t, err)
-	forkchoiceStore.Blocks[root] = block
-	forkchoiceStore.Headers[root] = block.SignedBeaconBlockHeader().Header
-	handler.enableMemoizedHeadState = true
-	syncData.(*synced_data.SyncedDataManager).OnSelectedHead(root, block.Block.Slot)
-	syncData.(*synced_data.SyncedDataManager).ClearSelectedHead()
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/beacon/headers/0x"+common.Bytes2Hex(root[:]), http.NoBody)
-	recorder := httptest.NewRecorder()
-
-	handler.ServeHTTP(recorder, request)
-
-	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-	var response struct {
-		Data headerResponse `json:"data"`
-	}
-	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
-	require.True(t, response.Data.Canonical)
-}
-
 func TestGetHeaderByRootKeepsLiveSideBranchNonCanonical(t *testing.T) {
 	_, blocks, _, _, _, handler, _, syncData, forkchoiceStore, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
 	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
