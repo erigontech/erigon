@@ -1,30 +1,27 @@
 /-
-  Ownership in the archival file-set lifecycle.
+  Ownership of a coordinate in the archival file-set lifecycle.
 
-  This models the one question `20261112-snapshot-set-lifecycle-spec.md` leaves
-  open. That spec says each verb belongs to exactly one *kind* of actor (R9),
-  and lists both Builder and Downloader against Establish, Add, Publish and
-  Rewrite. It does not say which of the two owns a given coordinate at a given
-  moment, nor what the other must do when it does not.
+  `20261112-snapshot-set-lifecycle-spec.md` says each verb belongs to exactly
+  one *kind* of actor (R9), and lists both Builder and Downloader against
+  Establish, Add, Publish and Rewrite. It does not say which of the two owns a
+  given coordinate at a given moment, nor what the other must do when it does
+  not.
 
-  Three producers in the implementation answer that differently today. Deciding
-  it once per producer, by hand, is how a deferral ring was built: three guards
-  each waiting on another until a file was left to nobody. A cycle is what a
-  model finds and a test does not, which is why ownership is modelled first.
+  Three producers in the implementation answer that differently today. Settling
+  it guard by guard is how a deferral ring was built: three guards each waiting
+  on another until a file was left to nobody. A cycle is what a model finds and
+  a test does not, which is why ownership is modelled first.
 
-  Written to be read as an argument. Nothing here depends on any particular
-  client: a coordinate is a name and a range, an actor is a role, and a trace
-  is a list of steps any implementation could emit.
-
-  NOT YET CHECKED. No Lean toolchain is installed on the machine this was
-  written on, so the proofs below are `sorry` and the syntax is unverified.
-  Treat the statements as the claims to be checked, not as checked claims.
+  Nothing here depends on a particular client. A coordinate is a kind and a
+  range; an actor is a role; a step is something any implementation could emit
+  into a trace. There are no paths, no versions and no compression, because the
+  requirements are written in terms of *generations* — which already says that
+  a name does not determine its bytes.
 -/
 
 namespace Archival
 
-/-- What a set is about: a file type and the range it covers. Implementation
-    independent on purpose — no path, no version, no compression. -/
+/-- What a set is about: a file kind and the range it covers. -/
 structure Coord where
   kind : String
   lo   : Nat
@@ -39,139 +36,154 @@ inductive Actor
   | validator
   deriving DecidableEq, Repr
 
-/-- A member's role within its set. An accessor's offsets mean nothing except
-    against the primary generation it was built from, which is what makes
-    generation a property of the set and not of a file. -/
+/-- A member's role in its set. An accessor's offsets mean nothing except
+    against the primary generation it was built from, which is what makes a
+    generation a property of the set rather than of a file. -/
 inductive Member
   | primary
   | accessor
   | metainfo
   deriving DecidableEq, Repr
 
-/-- A generation number distinguishes successive sets at one coordinate.
-    R7/R8 are written in terms of generations, so a coordinate may hold
-    different bytes over time: a name does NOT determine its bytes. -/
+/-- Successive sets at one coordinate are told apart by generation. -/
 abbrev Gen := Nat
 
 /-- The set states of the spec's section 3.3. A set is readable in `complete`
     and in no other state. -/
 inductive SetState
   | absent
-  | establishing (owner : Actor) (gen : Gen)
+  | establishing (by_ : Actor) (gen : Gen)
   | complete (gen : Gen)
-  | destroying (owner : Actor) (gen : Gen)
-  deriving Repr
+  | destroying (by_ : Actor) (gen : Gen)
+  deriving DecidableEq, Repr
 
-/-- The whole world: what state each coordinate is in, and which readers hold
-    which generation. -/
+/-- What each coordinate is doing, which members are on disk, which the schema
+    declares, and which generations readers hold. -/
 structure World where
-  state  : Coord → SetState
-  /-- Readers pinned to a generation at a coordinate. R8 forbids destroying a
-      generation a reader holds, and forbids a reader seeing another's bytes. -/
-  held   : Coord → Gen → Nat
-
-/-- `mayEstablish a c w` is the ownership rule this model exists to fix.
-
-    The claim: ownership is not a property of the actor, nor a race won by
-    whoever runs first, but a function of what the manifest says about the
-    coordinate. A coordinate the manifest publishes is the publisher's, and a
-    local builder must fetch it rather than produce it. Anything else is the
-    builder's.
-
-    This is the rule two guards now implement by hand in `dumpRange`. Stating
-    it once, here, is what lets us ask whether it admits a cycle. -/
-def published (c : Coord) : Prop := sorry
-
-/-- Who owns a coordinate. Total: every coordinate has exactly one owner, which
-    is the property that excludes "left to nobody". -/
-noncomputable def owner (c : Coord) : Actor :=
-  if published c then Actor.downloader else Actor.builder
+  state    : Coord → SetState
+  onDisk   : Coord → Member → Bool
+  declared : Coord → Member → Bool
+  held     : Coord → Gen → Nat
 
 /-- A step any implementation could emit, and which a trace records. The names
     are the spec's verbs. -/
 inductive Step
-  | establish (a : Actor) (c : Coord) (g : Gen)
-  | add       (a : Actor) (c : Coord) (m : Member)
-  | publish   (a : Actor) (c : Coord)
-  | retire    (a : Actor) (c : Coord)
+  | establish  (a : Actor) (c : Coord) (g : Gen)
+  | add        (a : Actor) (c : Coord) (m : Member)
+  | publish    (a : Actor) (c : Coord)
+  | retire     (a : Actor) (c : Coord)
   | invalidate (a : Actor) (c : Coord)
-  | finish    (a : Actor) (c : Coord)
-  | open'     (c : Coord) (g : Gen)
-  | close     (c : Coord) (g : Gen)
-  | rewrite   (a : Actor) (c : Coord) (m : Member)
+  | finish     (a : Actor) (c : Coord)
+  | opened     (c : Coord) (g : Gen)
+  | closed     (c : Coord) (g : Gen)
+  | rewrite    (a : Actor) (c : Coord) (m : Member)
   deriving Repr
 
-/-- When a step is allowed. The preconditions are the spec's requirements, one
-    clause each, so a reader can check them off against R4 to R9. -/
-def allowed (w : World) : Step → Prop
-  /-- R9: only the owner begins a generation. R6: not during destruction. -/
-  | .establish a c _ => a = owner c ∧ (match w.state c with
-      | .absent => True
-      | _       => False)
-  /-- R6: no member may appear except in the generation being established. -/
-  | .add a c _ => (match w.state c with
-      | .establishing o _ => a = o
-      | _                 => False)
-  /-- R4: publish is the only way into `complete`, and only for a full set. -/
-  | .publish a c => (match w.state c with
-      | .establishing o _ => a = o ∧ complete_members w c
-      | _                 => False)
-  /-- Destruction belongs to the merger (superseded) or validator (rejected). -/
-  | .retire a c => a = Actor.merger ∧ isComplete (w.state c)
-  | .invalidate a c => a = Actor.validator ∧ isComplete (w.state c)
-  /-- R5/R8: destruction ends only when no member and no reader remains. -/
-  | .finish a c => (match w.state c with
-      | .destroying o g => a = o ∧ noMembers w c ∧ w.held c g = 0
-      | _               => False)
-  | .open' c g => w.state c = .complete g
-  | .close c g => w.held c g > 0
-  /-- R7: nothing may rewrite a member anything holds open. A peer serving the
-      file counts as holding it. This is the clause the panic violated. -/
-  | .rewrite a c _ => (match w.state c with
-      | .establishing o g => a = o ∧ w.held c g = 0
-      | _                 => False)
-  where
-    isComplete : SetState → Prop
-      | .complete _ => True
-      | _           => False
-    complete_members : World → Coord → Prop := sorry
-    noMembers : World → Coord → Prop := sorry
+/-- The manifest is a parameter, not a definition: the model does not decide
+    what is published, only what follows from it. -/
+abbrev Manifest := Coord → Bool
+
+/-- **The rule this model exists to state.** Ownership is not a property of an
+    actor, nor a race won by whoever runs first. A coordinate the manifest
+    publishes is the publisher's, and a local builder must fetch it rather than
+    produce it; anything else is the builder's.
+
+    Being a function, it is total and single valued — which is exactly the
+    property the deferral ring lacked. -/
+def owner (pub : Manifest) (c : Coord) : Actor :=
+  if pub c then Actor.downloader else Actor.builder
+
+/-- Every member the schema declares is on disk. R4's precondition. -/
+def setComplete (w : World) (c : Coord) : Prop :=
+  ∀ m : Member, w.declared c m = true → w.onDisk c m = true
+
+/-- No member survives. R5's postcondition. -/
+def noMembers (w : World) (c : Coord) : Prop :=
+  ∀ m : Member, w.onDisk c m = false
+
+/-- When a step is allowed. One clause per requirement, so a reader can check
+    them off against R4 to R9. -/
+def allowed (pub : Manifest) (w : World) : Step → Prop
+  -- R9: only the owner begins a generation. R6: not while one is being destroyed.
+  | .establish a c _ => a = owner pub c ∧ w.state c = SetState.absent
+  -- R6: a member may appear only in the generation being established, by its owner.
+  | .add a c _ => ∃ g, w.state c = SetState.establishing a g
+  -- R4: publish is the only way into `complete`, and only for a whole set.
+  | .publish a c => (∃ g, w.state c = SetState.establishing a g) ∧ setComplete w c
+  -- Destruction belongs to the merger (superseded) or the validator (rejected).
+  | .retire a c => a = Actor.merger ∧ ∃ g, w.state c = SetState.complete g
+  | .invalidate a c => a = Actor.validator ∧ ∃ g, w.state c = SetState.complete g
+  -- R5 and R8: destruction ends only when no member and no reader remains.
+  | .finish a c => ∃ g, w.state c = SetState.destroying a g ∧ noMembers w c ∧ w.held c g = 0
+  | .opened c g => w.state c = SetState.complete g
+  | .closed c g => w.held c g > 0
+  -- R7: nothing may rewrite a member anything holds open. A peer serving the
+  -- file counts as holding it. This is the clause the 2026-12-08 panic violated.
+  | .rewrite a c _ => ∃ g, w.state c = SetState.establishing a g ∧ w.held c g = 0
 
 /-! ## The claims
 
-  These are what the model is for. Each one is a sentence we have been asserting
-  in review without being able to check it. -/
+  Sentences we have been asserting in review without being able to check them. -/
 
-/-- **No generation mixing.** A reader that opened generation `g` never
-    observes a member written under any other generation.
+/-- **Ownership is total, so no coordinate is left to nobody.** The deferral
+    ring was three guards each waiting on another; with a single total owner
+    there is always exactly one actor entitled to establish. -/
+theorem owner_exists (pub : Manifest) (c : Coord) : ∃ a, a = owner pub c :=
+  ⟨owner pub c, rfl⟩
 
-    This is R8, and it is the requirement the 2026-12-08 panic violated: a
-    canonical primary was installed over an accessor built from different bytes,
-    and every lookup but the first read mid-word. -/
-theorem no_generation_mixing
-    (w : World) (c : Coord) (g g' : Gen) (m : Member) (a : Actor)
-    (hheld : w.held c g > 0)
-    (hrewrite : allowed w (.rewrite a c m))
-    : g = g' := by
-  sorry
+/-- **Ownership is single valued**: two actors cannot both be the owner. -/
+theorem owner_unique (pub : Manifest) (c : Coord) (a b : Actor)
+    (ha : a = owner pub c) (hb : b = owner pub c) : a = b := by
+  subst ha; subst hb; rfl
 
-/-- **Ownership is total, so no coordinate is left to nobody.**
+/-- **A published coordinate is the publisher's.** -/
+theorem published_is_the_downloaders (pub : Manifest) (c : Coord) (h : pub c = true) :
+    owner pub c = Actor.downloader := by
+  simp [owner, h]
 
-  The deferral ring was three guards each waiting on another. With a single
-  total `owner`, exactly one actor may establish any coordinate, so a state in
-  which every producer defers cannot arise. -/
-theorem some_actor_may_establish (c : Coord) :
-    ∃ a : Actor, a = owner c := by
-  exact ⟨owner c, rfl⟩
+/-- **A builder may not produce a published range.** This is what
+    `cdecb74a02` implements in `dumpRange`; here it is a consequence of the
+    ownership rule rather than a guard someone remembered to add. -/
+theorem builder_may_not_establish_published
+    (pub : Manifest) (w : World) (c : Coord) (g : Gen) (h : pub c = true) :
+    ¬ allowed pub w (Step.establish Actor.builder c g) := by
+  intro hall
+  have : Actor.builder = owner pub c := hall.1
+  rw [published_is_the_downloaders pub c h] at this
+  exact absurd this (by decide)
 
-/-- **Deferring is not refusing.** If the owner of a published coordinate never
-  completes it, the coordinate stays absent for ever. This is the stall the
-  2026-12-08 guard accepts deliberately, and the model should make the cost
-  explicit rather than hide it: progress is conditional on the owner acting. -/
-theorem published_progress_needs_the_owner
-    (w : World) (c : Coord) (hpub : published c)
-    (hnever : ∀ g, ¬ allowed w (.establish Actor.builder c g))
-    : owner c = Actor.downloader := by
-  sorry
+/-- **A rewrite requires that no reader holds the generation.** R7, and the
+    requirement the panic of 2026-12-08 violated: canonical primary bytes were
+    installed while an accessor built from different bytes was still in use. -/
+theorem rewrite_needs_no_reader
+    (pub : Manifest) (w : World) (c : Coord) (a : Actor) (m : Member) (g : Gen)
+    (hstate : w.state c = SetState.establishing a g)
+    (h : allowed pub w (Step.rewrite a c m)) : w.held c g = 0 := by
+  obtain ⟨g', hg', hheld⟩ := h
+  rw [hstate] at hg'
+  cases hg'
+  exact hheld
+
+/-- **A set is only readable when complete.** Opening any other state is not a
+    step the model allows, so a reader cannot observe a partial set. -/
+theorem open_requires_complete
+    (pub : Manifest) (w : World) (c : Coord) (g : Gen)
+    (h : allowed pub w (Step.opened c g)) : w.state c = SetState.complete g := h
+
+/-- **Deferring is not refusing.** If the owner of a coordinate does not
+    establish it, nobody may: no other actor can step in on its behalf. That is
+    the stall `cdecb74a02` accepts when it makes retire wait for a published
+    range, stated here rather than left in a commit message.
+
+    It needs no hypothesis about the manifest or the current state, which is the
+    point — the cost is inherent to single ownership, not to being published. -/
+theorem idle_owner_blocks_everyone
+    (pub : Manifest) (w : World) (c : Coord)
+    (hidle : ∀ g, ¬ allowed pub w (Step.establish (owner pub c) c g)) :
+    ∀ a g, ¬ allowed pub w (Step.establish a c g) := by
+  intro a g hall
+  have ha : a = owner pub c := hall.1
+  subst ha
+  exact hidle g hall
 
 end Archival
