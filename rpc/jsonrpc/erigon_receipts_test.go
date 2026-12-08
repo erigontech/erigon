@@ -1065,8 +1065,6 @@ func (r countingBodyReader) BodyWithTransactions(ctx context.Context, tx kv.Gett
 	return r.FullBlockReader.BodyWithTransactions(ctx, tx, hash, blockHeight)
 }
 
-// TestErigonGetLatestLogsReusesDecodedTxn checks output parity with eth_getLogs and
-// that a block with several matched txns is stamped without reading the block body.
 func TestErigonGetLatestLogsReusesDecodedTxn(t *testing.T) {
 	m := newLatestLogsTestChain(t)
 	crit := filters.FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(1)}
