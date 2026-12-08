@@ -1,0 +1,271 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package state
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"math/rand/v2"
+	"runtime"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+)
+
+// iiStreamOp is one record of an inverted index writer stream: an Add, or a Flush of the named writer.
+type iiStreamOp struct {
+	flush bool
+	name  string
+	txNum uint64
+	key   []byte
+}
+
+var iiStreamTables = map[string][2]string{ // name -> keys table, values table
+	"logaddrs":   {kv.TblLogAddressKeys, kv.TblLogAddressIdx},
+	"logtopics":  {kv.TblLogTopicsKeys, kv.TblLogTopicsIdx},
+	"tracesfrom": {kv.TblTracesFromKeys, kv.TblTracesFromIdx},
+	"tracesto":   {kv.TblTracesToKeys, kv.TblTracesToIdx},
+}
+
+// syntheticIIStream mimics block execution: per tx a few keys per index from a skewed pool, with
+// repeats inside a tx, and a flush of every writer every flushEvery txs.
+func syntheticIIStream(txs, flushEvery int) []iiStreamOp {
+	rng := rand.New(rand.NewPCG(1, 2))
+	keyLens := map[string]int{"logaddrs": 20, "logtopics": 32, "tracesfrom": 20, "tracesto": 20}
+	names := []string{"logaddrs", "logtopics", "tracesfrom", "tracesto"}
+	pickKey := func(name string) []byte {
+		id := uint64(rng.ExpFloat64() * 300) // a few hot keys, a long tail
+		if rng.IntN(4) == 0 {
+			id = rng.Uint64N(1 << 20)
+		}
+		key := make([]byte, keyLens[name])
+		binary.BigEndian.PutUint64(key, id)
+		key[len(key)-1] = name[0]
+		return key
+	}
+	var ops []iiStreamOp
+	for tx := range txs {
+		txNum := 1000 + uint64(tx)
+		for _, name := range names {
+			for range rng.IntN(6) {
+				key := pickKey(name)
+				ops = append(ops, iiStreamOp{name: name, txNum: txNum, key: key})
+				if rng.IntN(3) == 0 {
+					ops = append(ops, iiStreamOp{name: name, txNum: txNum, key: key})
+				}
+			}
+		}
+		if (tx+1)%flushEvery == 0 {
+			for _, name := range names {
+				ops = append(ops, iiStreamOp{flush: true, name: name})
+			}
+		}
+	}
+	for _, name := range names {
+		ops = append(ops, iiStreamOp{flush: true, name: name})
+	}
+	return ops
+}
+
+type countingRwTx struct {
+	kv.RwTx
+	puts map[string]int
+}
+
+func (t countingRwTx) RwCursorDupSort(table string) (kv.RwCursorDupSort, error) {
+	c, err := t.RwTx.RwCursorDupSort(table)
+	return countingCursor{c, t.puts, table}, err
+}
+
+func (t countingRwTx) RwCursor(table string) (kv.RwCursor, error) { return t.RwCursorDupSort(table) }
+
+type countingCursor struct {
+	kv.RwCursorDupSort
+	puts  map[string]int
+	table string
+}
+
+func (c countingCursor) Put(k, v []byte) error {
+	c.puts[c.table]++
+	return c.RwCursorDupSort.Put(k, v)
+}
+
+func (c countingCursor) PutCurrent(k, v []byte) error {
+	c.puts[c.table]++
+	return c.RwCursorDupSort.PutCurrent(k, v)
+}
+
+func (c countingCursor) Append(k, v []byte) error {
+	c.puts[c.table]++
+	return c.RwCursorDupSort.Append(k, v)
+}
+
+func (c countingCursor) AppendDup(k, v []byte) error {
+	c.puts[c.table]++
+	return c.RwCursorDupSort.AppendDup(k, v)
+}
+
+func newIIStreamWriter(db kv.RoDB, name string, groupRAM uint64, tmpdir string) *InvertedIndexBufferedWriter {
+	tables := iiStreamTables[name]
+	return &InvertedIndexBufferedWriter{
+		prefetcher:        newInvertedIndexPrefetcher(db, tables[1], uint64(runtime.GOMAXPROCS(0))),
+		prefetchBatchSize: 65536,
+		filenameBase:      name,
+		tmpdir:            tmpdir,
+		logger:            log.New(),
+		indexKeysTable:    tables[0],
+		indexTable:        tables[1],
+		groupRAM:          groupRAM,
+	}
+}
+
+// flushIIWriter flushes w in its own RwTx and leaves w ready for the next batch.
+func flushIIWriter(ctx context.Context, db kv.RwDB, w *InvertedIndexBufferedWriter, puts map[string]int) error {
+	tx, err := db.BeginRw(ctx) //nolint:gocritic // committed below
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := w.Flush(ctx, countingRwTx{tx, puts}); err != nil {
+		return err
+	}
+	w.index, w.indexKeys = nil, nil // Flush closed them
+	return tx.Commit()
+}
+
+// replayIIStream feeds ops to one writer per name and commits one RwTx per flush.
+func replayIIStream(ctx context.Context, db kv.RwDB, ops []iiStreamOp, groupRAM uint64, tmpdir string) error {
+	writers := map[string]*InvertedIndexBufferedWriter{}
+	defer func() {
+		for _, w := range writers {
+			w.close()
+		}
+	}()
+	puts := map[string]int{}
+	for _, op := range ops {
+		w := writers[op.name]
+		if w == nil {
+			if _, ok := iiStreamTables[op.name]; !ok {
+				return fmt.Errorf("unknown writer %q", op.name)
+			}
+			w = newIIStreamWriter(db, op.name, groupRAM, tmpdir)
+			writers[op.name] = w
+		}
+		if !op.flush {
+			if err := w.Add(op.key, op.txNum); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := flushIIWriter(ctx, db, w, puts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func dumpIITables(t *testing.T, db kv.RoDB) []string {
+	var rows []string
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		for _, name := range []string{"logaddrs", "logtopics", "tracesfrom", "tracesto"} {
+			for _, table := range iiStreamTables[name] {
+				c, err := tx.CursorDupSort(table)
+				if err != nil {
+					return err
+				}
+				for k, v, err := c.First(); k != nil; k, v, err = c.Next() {
+					if err != nil {
+						return err
+					}
+					rows = append(rows, fmt.Sprintf("%s %x %x", table, k, v))
+				}
+				c.Close()
+			}
+		}
+		return nil
+	}))
+	return rows
+}
+
+func TestIIWriterGroupMatchesEtl(t *testing.T) {
+	ops := syntheticIIStream(3000, 700)
+	last := ops[len(ops)-5]
+	ops = append(ops[:len(ops)-4],
+		iiStreamOp{name: last.name, txNum: last.txNum - 3, key: last.key},
+		iiStreamOp{name: last.name, txNum: last.txNum - 3, key: last.key},
+		iiStreamOp{name: last.name, txNum: last.txNum + 2, key: last.key},
+		iiStreamOp{name: last.name, txNum: last.txNum - 3, key: last.key},
+		iiStreamOp{name: "logaddrs", flush: true}, iiStreamOp{name: "logtopics", flush: true},
+		iiStreamOp{name: "tracesfrom", flush: true}, iiStreamOp{name: "tracesto", flush: true},
+	)
+	run := func(groupRAM uint64) []string {
+		db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
+		defer db.Close()
+		require.NoError(t, replayIIStream(t.Context(), db, ops, groupRAM, t.TempDir()))
+		return dumpIITables(t, db)
+	}
+	etl := run(0) // every Add spills
+	require.NotEmpty(t, etl)
+	require.Equal(t, etl, run(iiGroupRAM), "grouped")
+	require.Equal(t, etl, run(4<<10), "spilled mid-batch")
+}
+
+func TestIIWriterGroupWritesDuplicateOnce(t *testing.T) {
+	db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
+	w := newIIStreamWriter(db, "logaddrs", iiGroupRAM, t.TempDir())
+	defer w.close()
+	k1, k2 := []byte("key1"), []byte("key2")
+	for _, a := range []struct {
+		key   []byte
+		txNum uint64
+	}{{k1, 5}, {k1, 5}, {k2, 5}, {k1, 5}, {k1, 6}} {
+		require.NoError(t, w.Add(a.key, a.txNum))
+	}
+	puts := map[string]int{}
+	require.NoError(t, flushIIWriter(t.Context(), db, w, puts))
+	require.Equal(t, 3, puts[kv.TblLogAddressKeys])
+}
+
+func TestIIWriterGroupAddZeroAllocs(t *testing.T) {
+	db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
+	w := newIIStreamWriter(db, "logaddrs", iiGroupRAM, t.TempDir())
+	defer w.close()
+	keys := make([][]byte, 1000)
+	for i := range keys {
+		keys[i] = binary.BigEndian.AppendUint64(make([]byte, 12), uint64(i))
+	}
+	txNum := uint64(1)
+	addAll := func() {
+		for _, k := range keys {
+			if err := w.Add(k, txNum); err != nil {
+				t.Fatal(err)
+			}
+		}
+		txNum++
+	}
+	for range 200 {
+		addAll()
+	}
+	require.NoError(t, flushIIWriter(t.Context(), db, w, map[string]int{}))
+	require.Zero(t, testing.AllocsPerRun(100, addAll))
+}

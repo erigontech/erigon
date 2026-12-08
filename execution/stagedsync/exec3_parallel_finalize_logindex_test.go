@@ -227,8 +227,8 @@ func TestParallelBlockEndLogsCountEachSyscallOnce(t *testing.T) {
 	require.Len(t, finalize.logs, syscalls)
 
 	require.Equal(t, map[indexAddition]int{
-		{table: kv.LogAddrIdx, txNum: logIndexFinalTxNum}:  1,
-		{table: kv.LogTopicIdx, txNum: logIndexFinalTxNum}: 1,
+		{table: kv.LogAddrIdx, txNum: logIndexFinalTxNum}:  syscalls,
+		{table: kv.LogTopicIdx, txNum: logIndexFinalTxNum}: syscalls,
 	}, indexes.adds)
 	require.NoError(t, domains.Flush(t.Context(), rwTx))
 
