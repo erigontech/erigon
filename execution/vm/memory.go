@@ -163,6 +163,24 @@ func (m *Memory) allocated32(off *uint256.Int) bool {
 	return off.IsUint64() && off.Uint64() < uint64(len(m.store)) && uint64(len(m.store))-off.Uint64() >= 32
 }
 
+// expand32 grows memory to cover the 32 bytes at off when *gas holds the expansion gas plus reserve, and takes the
+// expansion gas from *gas. Otherwise it leaves memory and *gas as they are.
+func (m *Memory) expand32(off *uint256.Int, gas *uint64, reserve uint64) bool {
+	if !off.IsUint64() || off.Uint64() > maxMemoryGasSize-32 {
+		return false
+	}
+	words := ToWordSize(off.Uint64() + 32)
+	fee := totalMemoryGas(words)
+	cost := fee - m.lastGasCost
+	if cost > *gas || *gas-cost < reserve {
+		return false
+	}
+	m.lastGasCost = fee
+	*gas -= cost
+	m.Resize(words * 32)
+	return true
+}
+
 // allocatedCopy reports whether a copy of length bytes between dst and src
 // stays in allocated memory, so it costs no expansion gas.
 func (m *Memory) allocatedCopy(dst, src, length *uint256.Int) bool {

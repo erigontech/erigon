@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -105,7 +104,7 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 		if beyondSeed && a.stallProposerDuties != nil {
 			key := stallDutiesKey{headRoot: headRoot, epoch: epoch}
 			if cached, ok := a.stallProposerDuties.Get(key); ok {
-				duties = slices.Clone(cached)
+				duties = cached
 				return nil
 			}
 			cacheKey = &key
@@ -174,7 +173,7 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 			return nil, err
 		}
 		if cacheKey != nil {
-			a.stallProposerDuties.Add(*cacheKey, slices.Clone(duties))
+			a.stallProposerDuties.Add(*cacheKey, duties)
 		}
 	}
 
@@ -190,9 +189,8 @@ func proposerDutiesUnavailable(epoch, stateEpoch uint64) error {
 }
 
 // stallAdvanceAllowed reports whether duties may be served past the head epoch because the chain
-// stalled at headRoot. The stall signal is read before the selected head so a head selected meanwhile
-// closes the gate, and an imported block that no head selection followed does not: its slot can be
-// above the served head without moving the head itself.
+// stalled at headRoot. The stall signal is read before the selected head, so a head selected meanwhile
+// closes the gate.
 func (a *ApiHandler) stallAdvanceAllowed(headRoot common.Hash) bool {
 	if !a.forkchoiceStore.StallObserved(a.ethClock.GetCurrentSlot()) {
 		return false

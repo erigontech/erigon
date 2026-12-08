@@ -46,7 +46,7 @@ func TestGetSelectedHeadDoesNotTrailTheMemoizedHeadState(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	syncedData := sync_mock_services.NewMockSyncedData(ctrl)
 	syncedData.EXPECT().StateHead().Return(common.Hash{0xbb}, uint64(99), true)
-	syncedData.EXPECT().LastSelectedHead().Return(common.Hash{0xaa}, uint64(100), true)
+	syncedData.EXPECT().SelectedHead().Return(common.Hash{0xaa}, uint64(100), true)
 
 	fcu := mock_services2.NewForkChoiceStorageMock(t)
 
@@ -87,10 +87,10 @@ func TestDebugBeaconHeadsReportsSelectedHeadOptimistic(t *testing.T) {
 			syncedData.EXPECT().Syncing().Return(false)
 			if tc.published.Root == (common.Hash{}) {
 				syncedData.EXPECT().StateHead().Return(root, uint64(100), true)
-				syncedData.EXPECT().LastSelectedHead().Return(common.Hash{}, uint64(0), false)
+				syncedData.EXPECT().SelectedHead().Return(common.Hash{}, uint64(0), false)
 			} else {
 				syncedData.EXPECT().StateHead().Return(other, uint64(99), true)
-				syncedData.EXPECT().LastSelectedHead().Return(root, uint64(100), true)
+				syncedData.EXPECT().SelectedHead().Return(root, uint64(100), true)
 			}
 
 			fcu := mock_services2.NewForkChoiceStorageMock(t)
@@ -152,7 +152,7 @@ func TestGetSelectedHeadFallsBackToMemoizedStateIdentity(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	syncedData := sync_mock_services.NewMockSyncedData(ctrl)
 	syncedData.EXPECT().StateHead().Return(common.Hash{0xbb}, uint64(99), true)
-	syncedData.EXPECT().LastSelectedHead().Return(common.Hash{}, uint64(0), false)
+	syncedData.EXPECT().SelectedHead().Return(common.Hash{}, uint64(0), false)
 
 	a := &ApiHandler{
 		enableMemoizedHeadState: true,
@@ -167,32 +167,11 @@ func TestGetSelectedHeadFallsBackToMemoizedStateIdentity(t *testing.T) {
 	require.Equal(t, uint64(99), slot)
 }
 
-func TestGetSelectedHeadKeepsTheLastSelectionAfterAnImport(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
-	syncedData := synced_data.NewSyncedDataManager(cfg, true)
-	published, selected := common.Hash{0xbb}, common.Hash{0xaa}
-	require.NoError(t, syncedData.OnHeadStateWithBlockRoot(state.New(cfg), published))
-	syncedData.OnSelectedHead(selected, 100)
-	syncedData.ClearSelectedHead()
-
-	a := &ApiHandler{
-		enableMemoizedHeadState: true,
-		syncedData:              syncedData,
-		forkchoiceStore:         mock_services2.NewForkChoiceStorageMock(t),
-	}
-
-	root, slot, statusCode, err := a.getSelectedHead()
-	require.NoError(t, err)
-	require.Equal(t, 0, statusCode)
-	require.Equal(t, selected, root, "head went back to the published state head %x", published[:1])
-	require.Equal(t, uint64(100), slot)
-}
-
 func TestHeadBlockIDUsesSelectedHead(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	syncedData := sync_mock_services.NewMockSyncedData(ctrl)
 	syncedData.EXPECT().StateHead().Return(common.Hash{0xbb}, uint64(99), true)
-	syncedData.EXPECT().LastSelectedHead().Return(common.Hash{0xaa}, uint64(100), true)
+	syncedData.EXPECT().SelectedHead().Return(common.Hash{0xaa}, uint64(100), true)
 
 	fcu := mock_services2.NewForkChoiceStorageMock(t)
 	fcu.HeadVal = common.Hash{0xcc}

@@ -134,7 +134,7 @@ func (a *ApiHandler) getHeader(w http.ResponseWriter, r *http.Request) (*beaconh
 	}
 	canonical := blockId.Head() || canonicalRoot == root
 	if live && !canonical && a.enableMemoizedHeadState {
-		if selectedRoot, _, ok := a.syncedData.LastSelectedHead(); ok {
+		if selectedRoot, _, ok := a.syncedData.SelectedHead(); ok {
 			canonical = selectedRoot == root || a.forkchoiceStore.Ancestor(selectedRoot, signedHeader.Header.Slot).Root == root
 		}
 	}
