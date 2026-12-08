@@ -19,6 +19,7 @@ package attester
 import (
 	"context"
 	"io"
+	"maps"
 	"math"
 	"slices"
 	"sync"
@@ -392,31 +393,68 @@ func TestLastBlockHasNoChild(t *testing.T) {
 	require.Equal(t, uint64(math.MaxUint64), r.GetRejected().GetValidatedThrough())
 }
 
-// TestSessionsSize: a block past Limits.SessionsSize evicts the session
-// retained longest, and is refused while every other session is bound.
+// TestSessionsSize: a block past Limits.SessionsSize is refused while the
+// sessions bound to streams fill it; added, it evicts retained sessions
+// holding blocks, the one retained longest first, until they fit. A refused
+// or invalid block evicts none.
 func TestSessionsSize(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
+	size := func(i int) uint64 { return uint64(proto.Size(w.frame(i))) }
 	limits := DefaultLimits
-	limits.SessionsSize = 2 * uint64(proto.Size(w.frame(0)))
+	limits.SessionsSize = 2*size(0) + size(1) - 1
 	svc := newService(t, w, limits)
+	holds := func(id []byte) (ok bool) {
+		svc.locked(func() { _, ok = svc.sessions[common.BytesToHash(id)] })
+		return ok
+	}
+	e := streamOf(t, svc, "")
+	empty, _ := e.handle(t.Context(), w.begin(t))
+	e.detach()
 	a, b := streamOf(t, svc, ""), streamOf(t, svc, "")
 	first, _ := a.handle(t.Context(), w.begin(t))
 	second, _ := b.handle(t.Context(), w.begin(t))
-	for _, s := range []struct {
-		a     *attachment
-		ready *provepb.ServerFrame
-	}{{a, first}, {b, second}} {
-		r, _ := s.a.handle(t.Context(), w.block(s.ready.SessionId, 1, 2, 0))
-		require.NotNil(t, r.GetValidated(), "%v", r)
-	}
-	r, _ := b.handle(t.Context(), w.block(second.SessionId, 1, 3, 1))
+	r, _ := a.handle(t.Context(), w.block(first.SessionId, 1, 2, 0))
+	require.NotNil(t, r.GetValidated(), "%v", r)
+	r, _ = b.handle(t.Context(), w.block(second.SessionId, 1, 2, 0))
+	require.NotNil(t, r.GetValidated(), "%v", r)
+	r, _ = b.handle(t.Context(), w.block(second.SessionId, 1, 3, 1))
 	require.Equal(t, int32(codes.ResourceExhausted), r.GetRejected().GetCode(), "%v", r)
 	require.Equal(t, w.blocks[0].NumberU64(), r.GetRejected().GetValidatedThrough())
+	require.True(t, holds(empty.SessionId), "a refused block evicts nothing")
 	a.detach()
-	r, _ = b.handle(t.Context(), w.block(second.SessionId, 1, 4, 1))
+	invalid := w.block(second.SessionId, 1, 4, 1)
+	invalid.GetBlock().GetData().Hash = make([]byte, 32)
+	r, _ = b.handle(t.Context(), invalid)
+	require.Equal(t, int32(codes.FailedPrecondition), r.GetRejected().GetCode(), "%v", r)
+	require.True(t, holds(first.SessionId), "an invalid block evicts nothing")
+	r, _ = b.handle(t.Context(), w.block(second.SessionId, 1, 5, 1))
 	require.NotNil(t, r.GetValidated(), "%v", r)
-	r, _ = streamOf(t, svc, "").handle(t.Context(), resume(first.SessionId, 5))
-	require.Equal(t, int32(codes.NotFound), r.GetRejected().GetCode(), "the retained session is evicted")
+	require.False(t, holds(first.SessionId), "the retained session holding blocks is evicted")
+	require.True(t, holds(empty.SessionId), "the one holding none is not")
+}
+
+// TestReclaim: the sessions make room by evicting retained sessions holding
+// blocks, the one retained longest first, and evict none when evicting every
+// retained one would not make it.
+func TestReclaim(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-outbound-630")
+	limits := DefaultLimits
+	limits.SessionsSize = 4
+	svc := newService(t, w, limits)
+	bound, older, newer, empty := anchored(0, 2), anchored(0, 1), anchored(0, 1), anchored(0, 0)
+	bound.live = &attachment{}
+	now := time.Now()
+	empty.detached, older.detached, newer.detached = now, now.Add(time.Second), now.Add(2*time.Second)
+	svc.locked(func() {
+		for i, sess := range []*session{bound, older, newer, empty} {
+			sess.id = common.Hash{byte(i)}
+			svc.sessions[sess.id] = sess
+		}
+		require.Error(t, svc.reclaim(3))
+		require.Len(t, svc.sessions, 4)
+		require.NoError(t, svc.reclaim(1))
+		require.ElementsMatch(t, []*session{bound, newer, empty}, slices.Collect(maps.Values(svc.sessions)))
+	})
 }
 
 // TestSessionsSizeBoundsConcurrentBlocks: of two blocks the sessions have

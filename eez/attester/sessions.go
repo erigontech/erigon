@@ -89,10 +89,10 @@ func (s *session) span(from, to uint64) []held {
 	return s.blocks[from-s.anchorNumber-1 : to-s.anchorNumber]
 }
 
-// usage is what the validated blocks from..to take.
-func (s *session) usage(from, to uint64) usage {
+// sum is what blocks take.
+func sum(blocks []held) usage {
 	var u usage
-	for _, h := range s.span(from, to) {
+	for _, h := range blocks {
 		u = u.add(h)
 	}
 	return u
@@ -111,10 +111,10 @@ func (s *session) window(from, to uint64, l Limits) ([]*checked, common.Hash, er
 	case to > tip:
 		return nil, common.Hash{}, refuse(codes.FailedPrecondition, "range %d..%d past the validated block %d", from, to, tip)
 	}
-	if s.usage(from, to).exceeds(l) {
+	span := s.span(from, to)
+	if sum(span).exceeds(l) {
 		return nil, common.Hash{}, refuse(codes.ResourceExhausted, "range %d..%d exceeds a window: %d blocks, %d bytes, %d witness items", from, to, l.Blocks, l.Bytes, l.WitnessItems)
 	}
-	span := s.span(from, to)
 	window := make([]*checked, len(span))
 	for i := range span {
 		window[i] = span[i].checked
@@ -179,48 +179,71 @@ func (s *session) keep() {
 	}
 }
 
-// admit makes room for h after the tip of sess, within its unproved
-// suffix's limits and, evicting the sessions retained longest, within
-// Limits.SessionsSize. Called with s.mu held.
-func (s *Service) admit(sess *session, h held) error {
+// fits refuses h after the tip of sess past its unproved suffix's limits,
+// or past Limits.SessionsSize with every retained session evicted. It
+// evicts none. Called with s.mu held.
+func (s *Service) fits(sess *session, h held) error {
 	l := s.limits
 	tip, _, _ := sess.tip()
-	if sess.usage(sess.unproved(), tip).add(h).exceeds(l) {
+	if sum(sess.span(sess.unproved(), tip)).add(h).exceeds(l) {
 		return refuse(codes.ResourceExhausted, "session limits: %d blocks, %d bytes, %d witness items", l.Blocks, l.Bytes, l.WitnessItems)
 	}
-	if !s.reclaim(func() bool { return s.size()+h.size <= l.SessionsSize }) {
-		return expect(codes.ResourceExhausted, "%d bytes of sessions, each bound to a stream", l.SessionsSize)
+	return s.room(h.size)
+}
+
+// room refuses n more bytes past Limits.SessionsSize with every retained
+// session evicted. Called with s.mu held.
+func (s *Service) room(n uint64) error {
+	if _, bound := s.size(); bound+n > s.limits.SessionsSize {
+		return expect(codes.ResourceExhausted, "%d bytes of sessions bound to streams", s.limits.SessionsSize)
 	}
 	return nil
 }
 
-// reclaim evicts retained sessions, the one retained longest first, until
-// fits; it reports whether it does. Called with s.mu held.
-func (s *Service) reclaim(fits func() bool) bool {
-	for !fits() {
-		var oldest *session
-		for _, o := range s.sessions {
-			if o.live == nil && (oldest == nil || o.detached.Before(oldest.detached)) {
-				oldest = o
-			}
-		}
-		if oldest == nil {
-			return false
-		}
-		s.retire(oldest, "eez.proof_signer.session_evicted")
+// reclaim evicts retained sessions holding blocks, the one retained longest
+// first, until the sessions have room for n more bytes; it evicts none if
+// they cannot have it. Called with s.mu held.
+func (s *Service) reclaim(n uint64) error {
+	if err := s.room(n); err != nil {
+		return err
 	}
-	return true
+	total, _ := s.size()
+	for _, o := range s.retained() {
+		if total+n <= s.limits.SessionsSize {
+			break
+		}
+		if b := sum(o.blocks).bytes; b > 0 {
+			total -= b
+			s.retire(o, "eez.proof_signer.session_evicted")
+		}
+	}
+	return nil
 }
 
-// size is the bytes of the blocks all sessions hold. Called with s.mu held.
-func (s *Service) size() uint64 {
-	var n uint64
+// retained are the retained sessions, the one retained longest first.
+// Called with s.mu held.
+func (s *Service) retained() []*session {
+	var r []*session
 	for _, sess := range s.sessions {
-		for _, h := range sess.blocks {
-			n += h.size
+		if sess.live == nil {
+			r = append(r, sess)
 		}
 	}
-	return n
+	slices.SortFunc(r, func(a, b *session) int { return a.detached.Compare(b.detached) })
+	return r
+}
+
+// size is the bytes of the blocks all sessions hold, and of those the
+// sessions bound to streams hold. Called with s.mu held.
+func (s *Service) size() (total, bound uint64) {
+	for _, sess := range s.sessions {
+		b := sum(sess.blocks).bytes
+		total += b
+		if sess.live != nil {
+			bound += b
+		}
+	}
+	return total, bound
 }
 
 // retain keeps sess, whose stream ended, for Retain. Called with s.mu held.
@@ -289,8 +312,12 @@ func (a *attachment) hold(sess *session) bool {
 	s := a.svc
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.reclaim(func() bool { return len(s.sessions) < s.limits.Sessions }) {
-		return false
+	if len(s.sessions) >= s.limits.Sessions {
+		r := s.retained()
+		if len(r) == 0 {
+			return false
+		}
+		s.retire(r[0], "eez.proof_signer.session_evicted")
 	}
 	s.sessions[sess.id] = sess
 	sess.attach(a)
@@ -313,7 +340,7 @@ func (a *attachment) take(id common.Hash) (tip uint64, hash common.Hash, ok bool
 }
 
 // parent is the hash and state root of block n's parent, the session's tip,
-// if h fits the session; prev is the validated block n, if any.
+// if h fits; prev is the validated block n, if any.
 func (a *attachment) parent(n uint64, h held) (prev *held, hash, root common.Hash, err error) {
 	s, sess := a.svc, a.sess
 	s.mu.Lock()
@@ -327,14 +354,16 @@ func (a *attachment) parent(n uint64, h held) (prev *held, hash, root common.Has
 	case tip == math.MaxUint64 || n != tip+1:
 		return nil, common.Hash{}, common.Hash{}, refuse(codes.FailedPrecondition, "block %d does not extend the validated prefix at %d", n, tip)
 	}
-	if err := s.admit(sess, h); err != nil {
+	if err := s.fits(sess, h); err != nil {
 		return nil, common.Hash{}, common.Hash{}, err
 	}
 	return nil, hash, root, nil
 }
 
-// add appends h, validated on the session's tip, unless another stream
-// fenced the binding: the session's tip is then not h's parent.
+// add appends h, validated on the session's tip, evicting retained sessions
+// to hold it, unless another stream fenced the binding: the session's tip is
+// then not h's parent. parent checked the session's own limits, which only
+// this stream changes.
 func (a *attachment) add(h held) error {
 	s := a.svc
 	s.mu.Lock()
@@ -342,8 +371,7 @@ func (a *attachment) add(h held) error {
 	if err := a.fence(); err != nil {
 		return err
 	}
-	// Other sessions grew meanwhile.
-	if err := s.admit(a.sess, h); err != nil {
+	if err := s.reclaim(h.size); err != nil {
 		return err
 	}
 	a.sess.blocks = append(a.sess.blocks, h)
