@@ -144,13 +144,7 @@ An object mapping each requested address to an array of 32-byte values, in the s
 
 ### eth\_getBlockAccessList
 
-`eth_getBlockAccessList` returns the accounts a block accessed and their state changes. From Bogotá, an entry in an account's `codeChanges` can refer to bytecode already present elsewhere. Check both fields to interpret the change.
-
-| Change | `code` | `codeHash` |
-| --- | --- | --- |
-| Install inline bytecode | The new bytecode | Omitted |
-| Adopt existing bytecode | `"0x"` | Hash of the adopted bytecode |
-| Clear code | `"0x"` | Omitted |
+`eth_getBlockAccessList` returns the accounts a block accessed and their state changes. Each entry in an account's `codeChanges` contains the new bytecode, including the delegation indicator when the account changes its delegate. Empty bytecode clears the account's code.
 
 ### eth\_getWitness and eth\_getTxWitness
 

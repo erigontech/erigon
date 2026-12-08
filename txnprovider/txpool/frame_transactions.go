@@ -384,15 +384,6 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 		}
 		v.Dependencies = append(v.Dependencies, gointerfaces.ConvertH160toAddress(dependency))
 	}
-	for _, proxy := range reply.ProxyDependencies {
-		if proxy.GetHi() == nil {
-			return frameValidationResult{}, errors.New("invalid frame proxy dependency")
-		}
-		address := gointerfaces.ConvertH160toAddress(proxy)
-		if !slices.Contains(v.ProxyDependencies, address) {
-			v.ProxyDependencies = append(v.ProxyDependencies, address)
-		}
-	}
 	for _, dependency := range reply.CreationNonces {
 		if dependency == nil || dependency.Address.GetHi() == nil || dependency.MinNonce > dependency.MaxNonce {
 			return frameValidationResult{}, errors.New("invalid frame creation nonce dependency")
@@ -457,7 +448,7 @@ func frameMaxFee(txn *TxnSlot) *uint256.Int {
 }
 
 // checkFrameReservation requires the pool lock. Replacements and revalidation
-// reuse signer and proxy slots they still depend on. If the payer is unchanged,
+// reuse signer slots they still depend on. If the payer is unchanged,
 // its existing fee reservation counts toward the new one.
 func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation, previous *metaTxn) txpoolcfg.DiscardReason {
 	if reason := p.checkFrameSignerLimits(v, previous); reason != txpoolcfg.NotSet {
@@ -468,11 +459,6 @@ func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation
 	var old *protocol.FrameValidation
 	if previous != nil {
 		old = previous.TxnSlot.frameValidation
-	}
-	for _, proxy := range v.ProxyDependencies {
-		if p.frameProxyUsers[proxy] >= max(1, p.cfg.AccountSlots) && (old == nil || !slices.Contains(old.ProxyDependencies, proxy)) {
-			return txpoolcfg.FrameProxyLimit
-		}
 	}
 	reserved := p.frameReservations[v.Payer]
 	if old != nil && old.Payer == v.Payer {
@@ -555,9 +541,6 @@ func (p *TxPool) reserveFrame(txn *TxnSlot) {
 		return
 	}
 	p.reserveFrameSigners(v)
-	for _, proxy := range v.ProxyDependencies {
-		p.frameProxyUsers[proxy]++
-	}
 	if p.frameReservations == nil {
 		p.frameReservations = make(map[common.Address]frameReservation)
 	}
@@ -576,13 +559,6 @@ func (p *TxPool) releaseFrame(txn *TxnSlot) {
 		return
 	}
 	p.releaseFrameSigners(v)
-	for _, proxy := range v.ProxyDependencies {
-		if p.frameProxyUsers[proxy] == 1 {
-			delete(p.frameProxyUsers, proxy)
-		} else {
-			p.frameProxyUsers[proxy]--
-		}
-	}
 	r := p.frameReservations[v.Payer]
 	r.cost.Sub(&r.cost, frameMaxFee(txn))
 	if v.Paymaster {

@@ -444,9 +444,15 @@ func (tx *SetCodeTransaction) encodePayload(w io.Writer, b []byte, payloadSize, 
 	return nil
 }
 
-// ParseDelegation tries to parse the address from a delegation slice.
+// ParseDelegation recognizes the EIP-7702 indicator that permits ECDSA authorization.
 func ParseDelegation(code []byte) (accounts.Address, bool) {
-	if len(code) != DelegateDesignationCodeSize || !bytes.HasPrefix(code, params.DelegatedDesignationPrefix) {
+	return ParseDelegationForExecution(code, false)
+}
+
+// ParseDelegationForExecution recognizes both indicators once EIP-7851 is active.
+func ParseDelegationForExecution(code []byte, eip7851 bool) (accounts.Address, bool) {
+	if len(code) != DelegateDesignationCodeSize || !(bytes.HasPrefix(code, params.DelegatedDesignationPrefix) ||
+		eip7851 && bytes.HasPrefix(code, params.ECDSADisabledDelegationPrefix)) {
 		return accounts.NilAddress, false
 	}
 	var addr common.Address
@@ -463,4 +469,10 @@ func EcrecoverCodeAllowed(code []byte) bool {
 func AddressToDelegation(addr accounts.Address) []byte {
 	addrVal := addr.Value()
 	return append(params.DelegatedDesignationPrefix, addrVal[:]...)
+}
+
+// AddressToDisabledDelegation encodes the EIP-7851 indicator written by SETSELFDELEGATE.
+func AddressToDisabledDelegation(addr accounts.Address) []byte {
+	addrVal := addr.Value()
+	return append(params.ECDSADisabledDelegationPrefix, addrVal[:]...)
 }

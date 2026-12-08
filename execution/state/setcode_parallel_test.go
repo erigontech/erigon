@@ -1,9 +1,10 @@
 package state
 
 import (
-	"bytes"
 	"errors"
 	"testing"
+
+	"github.com/erigontech/erigon/execution/chain"
 
 	"github.com/erigontech/erigon/execution/tracing"
 
@@ -301,7 +302,7 @@ func TestGetDelegatedDesignationParallel_NoMaterialize_OwnWrite(t *testing.T) {
 
 	require.NoError(t, ts.SetCode(addr, delegationCode, tracing.CodeChangeAuthorization))
 
-	got, ok, err := ts.GetDelegatedDesignation(addr)
+	got, ok, err := ts.GetDelegatedDesignation(addr, false)
 	require.NoError(t, err)
 	assert.True(t, ok, "own-tx delegation must be visible to GetDelegatedDesignation")
 	assert.Equal(t, target, got)
@@ -331,7 +332,7 @@ func TestGetDelegatedDesignation_TracksSplitCodePublish(t *testing.T) {
 	hash, err := ts.GetCodeHash(authority)
 	require.NoError(t, err)
 	require.Equal(t, delegation.Hash, hash)
-	_, delegated, err := ts.GetDelegatedDesignation(authority)
+	_, delegated, err := ts.GetDelegatedDesignation(authority, false)
 	require.NoError(t, err)
 	require.False(t, delegated)
 	reads := ts.Reads()
@@ -358,64 +359,13 @@ func TestResolveCodeTakesTheHashFromTheRead(t *testing.T) {
 	hash := accounts.InternCodeHash([32]byte{0x12, 0x34})
 	r := &codeReader{addr: addr, account: &accounts.Account{CodeHash: hash, Incarnation: 1}, code: code}
 	ts := NewWithVersionMap(r, NewVersionMap(nil))
-	got, err := ts.ResolveCode(addr, true)
+	got, err := ts.ResolveCode(addr, &chain.Rules{IsPrague: true})
 	require.NoError(t, err)
 	require.Equal(t, code, got.Bytes)
 	require.Equal(t, hash, got.Hash)
 }
 
-func TestAdoptedCodeWriteOwnsReaderBytes(t *testing.T) {
-	source := accounts.InternAddress([20]byte{1})
-	adopter := accounts.InternAddress([20]byte{2})
-	want := accounts.NewCode([]byte{0x60, 0x2a, 0x00})
-	reader := &codeReader{addr: source, account: &accounts.Account{CodeHash: want.Hash}, code: bytes.Clone(want.Bytes)}
-	ts := New(reader)
-	defer ts.Close()
-	ts.WithTxContext(1, 0)
-
-	code, err := ts.ResolveCode(source, false)
-	require.NoError(t, err)
-	require.NoError(t, ts.AdoptCode(adopter, code))
-	writes, err := ts.FinalizedWrites(nil)
-	require.NoError(t, err)
-
-	clear(reader.code) // The reader can reuse these bytes once its transaction closes.
-	write, ok := writes.GetCode(adopter)
-	require.True(t, ok)
-	require.Equal(t, want, write.Val)
-}
-
-func TestRepeatedAdoptionSharesOneCopy(t *testing.T) {
-	first, second := accounts.NewCode([]byte{1}), accounts.NewCode([]byte{2})
-	adopter := accounts.InternAddress([20]byte{2})
-	other := accounts.InternAddress([20]byte{3})
-	ts := New(NewNoopReader())
-	defer ts.Close()
-	ts.WithTxContext(1, 0)
-	adopt := func(addr accounts.Address, code accounts.Code) *byte {
-		t.Helper()
-		require.NoError(t, ts.AdoptCode(addr, code))
-		stored, err := ts.GetCode(addr)
-		require.NoError(t, err)
-		require.Equal(t, code.Bytes, stored)
-		return &stored[0]
-	}
-
-	firstCopy := adopt(adopter, first)
-	secondCopy := adopt(adopter, second)
-	require.Same(t, firstCopy, adopt(adopter, first))
-	sameCodeFromAnotherRead := accounts.NewCode(bytes.Clone(first.Bytes))
-	require.Same(t, firstCopy, adopt(other, sameCodeFromAnotherRead))
-
-	ts.EndTransaction()
-	ts.WithTxContext(1, 1)
-	nextCopy := adopt(other, second)
-	require.NotSame(t, secondCopy, nextCopy, "copies are scoped to one transaction")
-	ts.Reset()
-	require.NotSame(t, nextCopy, adopt(other, second), "reset also drops the transaction's copies")
-}
-
-func TestAdoptionTracesPrecedingTransactionCode(t *testing.T) {
+func TestSetCodeTracesPrecedingTransactionCode(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{1})
 	old, preceding := accounts.NewCode([]byte{1}), accounts.NewCode([]byte{2})
 	account := accounts.NewAccount()
@@ -431,22 +381,22 @@ func TestAdoptionTracesPrecedingTransactionCode(t *testing.T) {
 	ts.SetHooks(&tracing.Hooks{OnCodeChangeV2: func(_ accounts.Address, hash accounts.CodeHash, code []byte, _ accounts.CodeHash, _ []byte, _ tracing.CodeChangeReason) {
 		previous = accounts.Code{Hash: hash, Bytes: code}
 	}})
-	require.NoError(t, ts.AdoptCode(addr, accounts.NewCode([]byte{3})))
+	require.NoError(t, ts.SetCode(addr, []byte{3}, tracing.CodeChangeSelfDelegation))
 	require.Equal(t, preceding, previous)
 }
 
-func TestRevertOfAdoptionBackToOriginalCode(t *testing.T) {
+func TestRevertOfWriteBackToOriginalCode(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{1})
-	original, adopted := accounts.NewCode([]byte{1}), accounts.NewCode([]byte{2})
+	original, replacement := accounts.NewCode([]byte{1}), accounts.NewCode([]byte{2})
 	account := accounts.NewAccount()
 	account.CodeHash = original.Hash
 	ts := NewWithVersionMap(&codeReader{addr: addr, account: &account, code: original.Bytes}, NewVersionMap(nil))
 	defer ts.Close()
 	ts.WithTxContext(1, 0)
 
-	require.NoError(t, ts.AdoptCode(addr, adopted))
+	require.NoError(t, ts.SetCode(addr, replacement.Bytes, tracing.CodeChangeSelfDelegation))
 	snapshot := ts.PushSnapshot()
-	require.NoError(t, ts.AdoptCode(addr, original))
+	require.NoError(t, ts.SetCode(addr, original.Bytes, tracing.CodeChangeSelfDelegation))
 	_, written := ts.writes.GetCode(addr)
 	require.False(t, written)
 	ts.RevertToSnapshot(snapshot, errors.New("revert"))
@@ -454,9 +404,32 @@ func TestRevertOfAdoptionBackToOriginalCode(t *testing.T) {
 
 	hash, err := ts.GetCodeHash(addr)
 	require.NoError(t, err)
-	require.Equal(t, adopted.Hash, hash)
+	require.Equal(t, replacement.Hash, hash)
 	write, written := ts.writes.GetCode(addr)
 	require.True(t, written)
-	require.Equal(t, adopted, write.Val)
-	require.Equal(t, tracing.CodeChangeAdoption, write.CodeReason)
+	require.Equal(t, replacement, write.Val)
+}
+
+func TestPendingDelegationRevertsAndResets(t *testing.T) {
+	ts := New(NewNoopReader())
+	defer ts.Close()
+	authority := accounts.InternAddress([20]byte{1})
+	first := accounts.InternAddress([20]byte{2})
+	second := accounts.InternAddress([20]byte{3})
+	ts.SetPendingDelegation(authority, first)
+	snapshot := ts.PushSnapshot()
+	ts.SetPendingDelegation(authority, second)
+	ts.RevertToSnapshot(snapshot, errors.New("revert"))
+	ts.PopSnapshot(snapshot)
+	require.NoError(t, ts.CommitPendingDelegations())
+	got, err := ts.GetCode(authority)
+	require.NoError(t, err)
+	require.Equal(t, types.AddressToDisabledDelegation(first), got)
+
+	ts.SetPendingDelegation(authority, second)
+	ts.Reset()
+	require.NoError(t, ts.CommitPendingDelegations())
+	got, err = ts.GetCode(authority)
+	require.NoError(t, err)
+	require.Empty(t, got)
 }

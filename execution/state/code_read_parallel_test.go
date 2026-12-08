@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/erigontech/erigon/execution/chain"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -74,7 +76,7 @@ func TestCodeReadParallel_EmptyCodeHashIgnoresStaleCode(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, sz, "empty codehash must yield zero code size")
 
-	_, ok, err := ts.GetDelegatedDesignation(addr)
+	_, ok, err := ts.GetDelegatedDesignation(addr, false)
 	require.NoError(t, err)
 	assert.False(t, ok, "an empty-codehash account must not read as 7702-delegated")
 }
@@ -122,7 +124,7 @@ func TestPriorTxCodeWriteHashComesFromTheCell(t *testing.T) {
 	ts.WithTxContext(100, 7)
 	ts.SetVersion(0)
 
-	code, err := ts.ResolveCode(addr, true)
+	code, err := ts.ResolveCode(addr, &chain.Rules{IsPrague: true})
 	require.NoError(t, err)
 	require.Equal(t, priorCode, code.Bytes)
 	require.Equal(t, cellHash, code.Hash, "the cell's hash must win, not keccak(bytes)")
@@ -158,7 +160,7 @@ func TestPriorTxCodeWriteHashSurvivesReadSetHit(t *testing.T) {
 
 	ts.journal.dirties[addr] = 1
 
-	code, err := ts.ResolveCode(addr, true)
+	code, err := ts.ResolveCode(addr, &chain.Rules{IsPrague: true})
 	require.NoError(t, err)
 	require.Equal(t, priorCode, code.Bytes)
 	require.Equal(t, cellHash, code.Hash, "the cell's hash must win, not keccak(bytes)")
@@ -280,7 +282,7 @@ func TestCodeSegment_LaterReadSeesFullCode(t *testing.T) {
 	for name, read := range map[string]func(*TransactionState, accounts.Address) ([]byte, error){
 		"GetCode": (*TransactionState).GetCode,
 		"ResolveCode": func(ts *TransactionState, addr accounts.Address) ([]byte, error) {
-			code, err := ts.ResolveCode(addr, true)
+			code, err := ts.ResolveCode(addr, &chain.Rules{IsPrague: true})
 			return code.Bytes, err
 		},
 		"ReadCodeSegmentTo": func(ts *TransactionState, addr accounts.Address) ([]byte, error) {

@@ -414,6 +414,7 @@ var journalKindRevertCoverage = map[entryKind]string{
 	kindNonce:                "TestJournalRevert_Nonce",
 	kindStorage:              "TestJournalRevert_Storage",
 	kindCode:                 "TestJournalRevert_Code",
+	kindPendingDelegation:    "TestPendingDelegationRevertsAndResets",
 	kindRefund:               "TestJournalRevert_Refund",
 	kindAccessListAddAccount: "TestJournalRevert_AccessListAccount",
 	kindAccessListAddSlot:    "TestJournalRevert_AccessListSlot",

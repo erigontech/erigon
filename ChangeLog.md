@@ -12,7 +12,7 @@
 ### Added
 
 - txpool: apply EIP-8151 public-mempool policy at the Bogota devnet-3 spec level. Revalidate frame transactions when a recovered signer's code class changes, and reserve separate limits for canonical transaction signatures, other digests, and paymaster recoveries (#27286).
-- execution, txpool: implement EIP-8298 at the Bogota devnet-2 spec level. `SETCODEFROM` lets an account adopt another account's deployed code. Block access lists record the adopted code hash (#26570).
+- execution, txpool: implement EIP-7851 for Hegotá devnet-0. Delegated accounts can use `SETSELFDELEGATE` to change wallets and permanently disable transactions and EIP-7702 authorizations signed by the original key.
 
 # Erigon v3.9.0 — TBD
 

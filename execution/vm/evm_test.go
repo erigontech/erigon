@@ -18,7 +18,6 @@ package vm
 
 import (
 	"math"
-	"slices"
 	"testing"
 	"unsafe"
 
@@ -391,26 +390,99 @@ func TestZeroValueCallToCodeReadsNoCalleeBalance(t *testing.T) {
 	require.False(t, balanceRead, "a zero-value call to an account with code depends on no balance")
 }
 
-func TestSetCodeFromNewAuthority(t *testing.T) {
+func TestSetSelfDelegateCommitsAtFrameEnd(t *testing.T) {
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = common.NewUint64(0)
-	authority := accounts.InternAddress(common.Address{19: 0x20})
-	current := accounts.InternAddress(common.Address{19: 0x21})
 	ts := state.New(state.NewNoopReader())
 	defer ts.Close()
-	require.NoError(t, ts.SetCode(authority, types.AddressToDelegation(current), tracing.CodeChangeAuthorization))
-	adopted := accounts.NewCode([]byte{byte(STOP)})
-	require.NoError(t, ts.AdoptCode(authority, adopted))
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, config, Config{})
-	code := []byte{byte(PUSH1), 0x20, byte(SETCODEFROM), byte(STOP)}
-	_, _, _, err := evm.Run(Contract{addr: current, Code: code}, mdgas.MdGas{Execution: 15_000}, nil, false)
+	authority := accounts.InternAddress(common.Address{19: 0x20})
+	wallet := accounts.InternAddress(common.Address{19: 0x21})
+	next := accounts.InternAddress(common.Address{19: 0x22})
+	oldIndicator := types.AddressToDelegation(wallet)
+	require.NoError(t, ts.SetCode(authority, oldIndicator, tracing.CodeChangeAuthorization))
+	// Return the success word and the authority's code hash as seen after the opcode.
+	code := []byte{
+		byte(PUSH1), 0x22, byte(SETSELFDELEGATE), byte(PUSH0), byte(MSTORE),
+		byte(ADDRESS), byte(EXTCODEHASH), byte(PUSH1), 32, byte(MSTORE),
+		byte(PUSH1), 64, byte(PUSH0), byte(RETURN),
+	}
+	require.NoError(t, ts.SetCode(wallet, code, tracing.CodeChangeContractCreation))
+	require.NoError(t, ts.SetCode(next, []byte{byte(PUSH1), 42, byte(PUSH0), byte(MSTORE), byte(PUSH1), 32, byte(PUSH0), byte(RETURN)}, tracing.CodeChangeContractCreation))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, config, Config{})
+	call := func() []byte {
+		output, _, _, err := evm.Call(accounts.ZeroAddress, authority, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+		return output
+	}
+	output := call()
+	require.Len(t, output, 64)
+	require.Equal(t, common.Hash{31: 1}, common.BytesToHash(output[:32]))
+	require.Equal(t, crypto.Keccak256Hash(oldIndicator), common.BytesToHash(output[32:]))
+	nextAddress := next.Value()
+	indicator := append([]byte{0xef, 0x01, 0x01}, nextAddress[:]...)
+	got, err := ts.GetCode(authority)
 	require.NoError(t, err)
-	got, err := ts.GetCodeHash(current)
-	require.NoError(t, err)
-	require.Equal(t, adopted.Hash, got)
+	require.Equal(t, indicator, got)
+	require.Equal(t, common.Hash{31: 42}, common.BytesToHash(call()))
 }
 
-func TestCreateWithoutAdoptionDoesNotReadCode(t *testing.T) {
+func TestSetSelfDelegateRules(t *testing.T) {
+	const gas = 9503 // PUSH1 and SETSELFDELEGATE
+	for _, tc := range []struct {
+		name     string
+		disabled bool
+		regular  bool
+		static   bool
+		target   byte
+		gas      uint64
+		wantErr  error
+	}{
+		{name: "disable", target: 0x42, gas: gas},
+		{name: "rotate", disabled: true, target: 0x42, gas: gas},
+		{name: "zero target", gas: gas},
+		{name: "insufficient gas", target: 0x42, gas: gas - 1, wantErr: ErrOutOfGas},
+		{name: "regular code", regular: true, gas: gas, wantErr: ErrSelfDelegateWithoutDelegation},
+		{name: "static", static: true, gas: gas, wantErr: ErrWriteProtection},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := chain.AllProtocolChanges.Copy()
+			cfg.BogotaTime = new(uint64)
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			authority := accounts.InternAddress(common.Address{19: 0x20})
+			wallet := accounts.InternAddress(common.Address{19: 0x21})
+			code := []byte{byte(PUSH1), tc.target, byte(SETSELFDELEGATE), byte(STOP)}
+			require.NoError(t, ts.SetCode(wallet, code, tracing.CodeChangeContractCreation))
+			initial := types.AddressToDelegation(wallet)
+			if tc.disabled {
+				initial = types.AddressToDisabledDelegation(wallet)
+			}
+			if tc.regular {
+				initial = code
+			}
+			require.NoError(t, ts.SetCode(authority, initial, tracing.CodeChangeUnspecified))
+			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, cfg, Config{})
+			var left mdgas.MdGas
+			var err error
+			if tc.static {
+				_, left, _, err = evm.StaticCall(accounts.ZeroAddress, authority, nil, mdgas.MdGas{Execution: tc.gas})
+			} else {
+				_, left, _, err = evm.Call(accounts.ZeroAddress, authority, nil, mdgas.MdGas{Execution: tc.gas}, uint256.Int{}, false)
+			}
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Zero(t, left)
+			want := initial
+			if tc.wantErr == nil && tc.target != 0 {
+				want = types.AddressToDisabledDelegation(accounts.InternAddress(common.Address{19: tc.target}))
+			}
+			got, err := ts.GetCode(authority)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+func TestCreateDoesNotReadRuntimeCode(t *testing.T) {
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = common.NewUint64(0)
 	ts := state.New(state.NewNoopReader())
@@ -423,33 +495,4 @@ func TestCreateWithoutAdoptionDoesNotReadCode(t *testing.T) {
 	reads := ts.Reads()
 	_, recorded := reads.GetCode(created)
 	require.False(t, recorded, "depositing runtime code must not depend on a prior bytecode read")
-}
-
-func TestCreateReportsAdoptedCode(t *testing.T) {
-	config := chain.AllProtocolChanges.Copy()
-	config.BogotaTime = common.NewUint64(0)
-	ts := state.New(state.NewNoopReader())
-	defer ts.Close()
-	source := accounts.InternAddress(common.Address{19: 0x20})
-	creator := accounts.InternAddress(common.Address{19: 0x21})
-	adopted := []byte{byte(PUSH1), 0x2a, byte(POP), byte(STOP)}
-	require.NoError(t, ts.SetCode(source, slices.Clone(adopted), tracing.CodeChangeUnspecified))
-	require.NoError(t, ts.SetNonce(source, 1, tracing.NonceChangeUnspecified))
-	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, config, Config{})
-	// The initcode adopts the source code, then returns one different byte.
-	initcode := []byte{
-		byte(PUSH1), source.Value()[19], byte(SETCODEFROM), byte(POP),
-		byte(PUSH1), 0xfe, byte(PUSH0), byte(MSTORE8),
-		byte(PUSH1), 1, byte(PUSH0), byte(RETURN),
-	}
-	ret, created, _, _, err := evm.Create(creator, initcode, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, nil, false)
-	require.NoError(t, err)
-	require.Equal(t, adopted, ret)
-
-	ret[0] = byte(STOP)
-	for _, addr := range []accounts.Address{source, created} {
-		code, err := ts.GetCode(addr)
-		require.NoError(t, err)
-		require.Equal(t, adopted, code, "stored code at %s", addr)
-	}
 }

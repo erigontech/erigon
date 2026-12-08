@@ -59,6 +59,7 @@ func TestJournalDirtySymmetry(t *testing.T) {
 		{"nonceChange", kindNonce, func(j *journal) { j.nonceChange(addr, 1, false) }},
 		{"storageChange", kindStorage, func(j *journal) { j.storageChange(addr, key, val, false) }},
 		{"codeChange", kindCode, func(j *journal) { j.codeChange(addr, accounts.Code{}, false) }},
+		{"pendingDelegationChange", kindPendingDelegation, func(j *journal) { j.pendingDelegationChange(addr, accounts.NilAddress) }},
 		{"refundChange", kindRefund, func(j *journal) { j.refundChange(7) }},
 		{"touchAccount", kindTouch, func(j *journal) { j.touchAccount(addr, false, val) }},
 		{"accessListAddAccountChange", kindAccessListAddAccount, func(j *journal) { j.accessListAddAccountChange(addr) }},

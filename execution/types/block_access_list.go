@@ -233,17 +233,10 @@ type NonceChange struct {
 	Value uint64
 }
 
-// CodeChange records the new code at a block access index. An adoption sets
-// CodeHash and leaves Bytecode empty. With no CodeHash, Bytecode is the new
-// code and may be empty to clear it.
 type CodeChange struct {
 	Index    uint32
 	Bytecode []byte
-	CodeHash accounts.CodeHash
 }
-
-// IsAdoption reports whether the code hash field is present, even if its value is all zeros.
-func (cc *CodeChange) IsAdoption() bool { return !cc.CodeHash.IsNil() }
 
 // Copy returns a deep copy of bal.
 func (bal BlockAccessList) Copy() BlockAccessList {
@@ -465,7 +458,7 @@ func (ac *AccountChanges) Equal(other *AccountChanges) bool {
 		slices.EqualFunc(ac.BalanceChanges, other.BalanceChanges, func(x, y *BalanceChange) bool { return *x == *y }) &&
 		slices.EqualFunc(ac.NonceChanges, other.NonceChanges, func(x, y *NonceChange) bool { return *x == *y }) &&
 		slices.EqualFunc(ac.CodeChanges, other.CodeChanges, func(x, y *CodeChange) bool {
-			return x.Index == y.Index && x.CodeHash == y.CodeHash && bytes.Equal(x.Bytecode, y.Bytecode)
+			return x.Index == y.Index && bytes.Equal(x.Bytecode, y.Bytecode)
 		})
 }
 
@@ -636,16 +629,10 @@ func (nc *NonceChange) DecodeRLP(s *rlp.Stream) error {
 func (cc *CodeChange) EncodingSize() int {
 	size := rlp.U64Len(uint64(cc.Index))
 	size += rlp.StringLen(cc.Bytecode)
-	if cc.IsAdoption() {
-		size += 1 + len(common.Hash{})
-	}
 	return size
 }
 
 func (cc *CodeChange) EncodeRLP(w io.Writer) error {
-	if err := cc.validate(); err != nil {
-		return err
-	}
 	b := rlp.NewEncodingBuf()
 	defer b.Release()
 
@@ -656,14 +643,7 @@ func (cc *CodeChange) EncodeRLP(w io.Writer) error {
 	if err := rlp.EncodeU64(uint64(cc.Index), w, b[:]); err != nil {
 		return err
 	}
-	if err := rlp.EncodeString(cc.Bytecode, w, b[:]); err != nil {
-		return err
-	}
-	if cc.IsAdoption() {
-		hash := cc.CodeHash.Value()
-		return rlp.EncodeString(hash[:], w, b[:])
-	}
-	return nil
+	return rlp.EncodeString(cc.Bytecode, w, b[:])
 }
 
 func (cc *CodeChange) DecodeRLP(s *rlp.Stream) error {
@@ -683,28 +663,7 @@ func (cc *CodeChange) DecodeRLP(s *rlp.Stream) error {
 		return fmt.Errorf("read Bytecode: %w", err)
 	}
 	cc.Bytecode = data
-	cc.CodeHash = accounts.NilCodeHash
-	if s.MoreDataInList() {
-		hash, err := s.ReadHash()
-		if err != nil {
-			return err
-		}
-		cc.CodeHash = accounts.InternCodeHash(hash)
-		if err := cc.validate(); err != nil {
-			return err
-		}
-	}
 	return s.ListEnd()
-}
-
-func (cc *CodeChange) validate() error {
-	if cc.IsAdoption() && len(cc.Bytecode) != 0 {
-		return fmt.Errorf("%w: adopted code change contains bytecode", ErrInvalidBlockAccessList)
-	}
-	if cc.CodeHash == accounts.EmptyCodeHash {
-		return fmt.Errorf("%w: cannot adopt the empty code hash", ErrInvalidBlockAccessList)
-	}
-	return nil
 }
 
 func dedupByIndex[T interface{ GetIndex() uint32 }](changes []T) []T {
@@ -1256,11 +1215,6 @@ func (ac *AccountChanges) validate() error {
 	if err := validateIndexedChanges(ac.CodeChanges); err != nil {
 		return fmt.Errorf("code_changes: %w", err)
 	}
-	for _, change := range ac.CodeChanges {
-		if err := change.validate(); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
@@ -1397,11 +1351,7 @@ func (bal BlockAccessList) DebugPrint(w io.Writer) {
 					fmt.Fprint(w, "<nil>")
 					continue
 				}
-				if change.IsAdoption() {
-					fmt.Fprintf(w, "%d:%s", change.Index, change.CodeHash)
-				} else {
-					fmt.Fprintf(w, "%d:len(%d)", change.Index, len(change.Bytecode))
-				}
+				fmt.Fprintf(w, "%d:len(%d)", change.Index, len(change.Bytecode))
 			}
 			fmt.Fprint(w, "]")
 		}

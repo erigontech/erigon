@@ -282,7 +282,7 @@ func TestRecordingStateCodeReadAfterRevertedWrite(t *testing.T) {
 					_, err := ts.GetCodeSize(reader)
 					return err
 				case "delegation":
-					_, _, err := ts.GetDelegatedDesignation(reader)
+					_, _, err := ts.GetDelegatedDesignation(reader, false)
 					return err
 				default:
 					_, err := ts.GetCode(reader)

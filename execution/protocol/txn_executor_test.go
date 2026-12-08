@@ -397,10 +397,41 @@ func TestEIP2780AuthorizationChargesAtRuntime(t *testing.T) {
 	nonce, err := ts.GetNonce(authority)
 	require.NoError(t, err)
 	require.Equal(t, auth.Nonce+1, nonce)
-	delegatedTo, ok, err := ts.GetDelegatedDesignation(authority)
+	delegatedTo, ok, err := ts.GetDelegatedDesignation(authority, false)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, accounts.InternAddress(auth.Address), delegatedTo)
+}
+
+func TestDisabledDelegationRejectsECDSASenderAndSkipsAuthorization(t *testing.T) {
+	const gasLimit = 1_000_000
+	auth, authority := eip2780TestAuthorization()
+	cfg := eip2780TestConfig(t)
+	cfg.BogotaTime = new(uint64)
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	wallet := accounts.InternAddress(common.Address{19: 0x42})
+	indicator := types.AddressToDisabledDelegation(wallet)
+	require.NoError(t, ts.SetCode(authority, indicator, tracing.CodeChangeSelfDelegation))
+	require.NoError(t, ts.SetNonce(authority, auth.Nonce, tracing.NonceChangeUnspecified))
+	evm := newTestEVM(ts, cfg, gasLimit)
+	recipient := accounts.InternAddress(common.Address{19: 0x30})
+	msg := newSimpleTransferMsg(authority, recipient, 100_000, true)
+	msg.SetCheckTransaction(true)
+	_, err := NewTxnExecutor(evm, msg, NewGasPool(gasLimit, gasLimit)).Execute(true, false)
+	require.ErrorIs(t, err, ErrSenderNoEOA)
+
+	msg = newSimpleTransferMsg(accounts.InternAddress(common.Address{19: 0x40}), recipient, 100_000, true)
+	msg.SetAuthorizations([]types.Authorization{auth})
+	result, err := NewTxnExecutor(evm, msg, NewGasPool(gasLimit, gasLimit)).Execute(true, false)
+	require.NoError(t, err)
+	require.NoError(t, result.Err)
+	got, err := ts.GetCode(authority)
+	require.NoError(t, err)
+	require.Equal(t, indicator, got)
+	nonce, err := ts.GetNonce(authority)
+	require.NoError(t, err)
+	require.Equal(t, auth.Nonce, nonce)
 }
 
 func TestEIP2780AuthorizationOutOfGasRollsBack(t *testing.T) {
@@ -427,7 +458,7 @@ func TestEIP2780AuthorizationOutOfGasRollsBack(t *testing.T) {
 	nonce, err := ts.GetNonce(authority)
 	require.NoError(t, err)
 	require.Equal(t, auth.Nonce, nonce)
-	_, ok, err := ts.GetDelegatedDesignation(authority)
+	_, ok, err := ts.GetDelegatedDesignation(authority, false)
 	require.NoError(t, err)
 	require.False(t, ok)
 }

@@ -945,25 +945,26 @@ func (ts *TransactionState) GetCommittedCodeHash(addr accounts.Address) (account
 	return hash, nil
 }
 
-// ResolveCode returns the code a call to addr executes. With followDelegation set, it follows an
-// EIP-7702 delegation; otherwise a delegation designator is ordinary code. The code hash comes
-// from the same read as the code.
-func (ts *TransactionState) ResolveCode(addr accounts.Address, followDelegation bool) (accounts.Code, error) {
+// ResolveCode returns the code a call executes, following at most one delegation
+// recognized by the active fork. A nil rules argument requests the raw code.
+func (ts *TransactionState) ResolveCode(addr accounts.Address, rules *chain.Rules) (accounts.Code, error) {
 	// committed=false so the tx's own writes (e.g. EIP-7702 authorization) are
 	// visible rather than stale delegation code from the version map.
 	code, err := ts.getCode(addr)
-	if followDelegation {
-		if delegation, ok := types.ParseDelegation(code.Bytes); ok {
-			return ts.getCode(delegation)
-		}
-	}
 	if err != nil {
 		return accounts.Code{}, err
+	}
+	if rules != nil && rules.IsPrague {
+		if delegation, ok := types.ParseDelegationForExecution(code.Bytes, rules.IsBogota); ok {
+			return ts.getCode(delegation)
+		}
 	}
 	return code, nil
 }
 
-func (ts *TransactionState) GetDelegatedDesignation(addr accounts.Address) (accounts.Address, bool, error) {
+// GetDelegatedDesignation returns the target stored in the account's raw code.
+// EIP-7851 execution accepts both indicators. ECDSA authorization accepts only EIP-7702.
+func (ts *TransactionState) GetDelegatedDesignation(addr accounts.Address, allowDisabled bool) (accounts.Address, bool, error) {
 	// eip-7702 - for account read recording we don't count this as
 	// it may not result in an actual gas recorded access - if it
 	// is it will be marked via a direct call
@@ -972,7 +973,7 @@ func (ts *TransactionState) GetDelegatedDesignation(addr accounts.Address) (acco
 		return accounts.ZeroAddress, false, err
 	}
 	ts.callCodeAccessHook(addr, code.Bytes)
-	if delegation, ok := types.ParseDelegation(code.Bytes); ok {
+	if delegation, ok := types.ParseDelegationForExecution(code.Bytes, allowDisabled); ok {
 		return delegation, true, nil
 	}
 	return accounts.ZeroAddress, false, nil
@@ -1473,27 +1474,6 @@ func (ts *TransactionState) SetCode(addr accounts.Address, code []byte, reason t
 		canonical = accounts.NewCode(code)
 		ts.lastCode = canonical
 	}
-	return ts.setCode(addr, canonical, reason)
-}
-
-// AdoptCode keeps the source's hash and copies its bytecode because the write
-// can outlive the database transaction that supplied the bytes. Writes and undo
-// entries share one copy per hash, even when different accounts adopt the code.
-func (ts *TransactionState) AdoptCode(addr accounts.Address, code accounts.Code) error {
-	j := ts.journal
-	if j.adoptedCode == nil {
-		j.adoptedCode = make(map[accounts.CodeHash][]byte)
-	}
-	owned, ok := j.adoptedCode[code.Hash]
-	if !ok {
-		owned = bytes.Clone(code.Bytes)
-		j.adoptedCode[code.Hash] = owned
-	}
-	code.Bytes = owned
-	return ts.setCode(addr, code, tracing.CodeChangeAdoption)
-}
-
-func (ts *TransactionState) setCode(addr accounts.Address, canonical accounts.Code, reason tracing.CodeChangeReason) error {
 	// A live account this tx created: no own self-destruct, and createObject wrote its AddressPath.
 	if !ts.warmReadable(addr) && ts.hasWrite(addr, AddressPath, accounts.NilKey) && !ts.accountLifecycle(addr) {
 		return ts.setCreatedCode(addr, canonical, reason)
@@ -1501,27 +1481,54 @@ func (ts *TransactionState) setCode(addr accounts.Address, canonical accounts.Co
 	return ts.writeCode(addr, canonical, reason)
 }
 
+// SetPendingDelegation records the last delegate chosen by this authority.
+// The change remains invisible to account reads until the top-level frame succeeds.
+func (ts *TransactionState) SetPendingDelegation(authority, delegate accounts.Address) {
+	j := ts.journal
+	if j.pendingDelegations == nil {
+		j.pendingDelegations = make(map[accounts.Address]accounts.Address)
+	}
+	if prev := j.pendingDelegations[authority]; prev != delegate {
+		j.pendingDelegationChange(authority, prev)
+		j.pendingDelegations[authority] = delegate
+	}
+}
+
+// CommitPendingDelegations writes in address order so tracing is deterministic.
+func (ts *TransactionState) CommitPendingDelegations() error {
+	j := ts.journal
+	if len(j.pendingDelegations) == 0 {
+		return nil
+	}
+	for _, authority := range slices.SortedFunc(maps.Keys(j.pendingDelegations), accounts.Address.Cmp) {
+		delegate := j.pendingDelegations[authority]
+		if err := ts.SetCode(authority, types.AddressToDisabledDelegation(delegate), tracing.CodeChangeSelfDelegation); err != nil {
+			return err
+		}
+		j.pendingDelegationChange(authority, delegate)
+		delete(j.pendingDelegations, authority)
+	}
+	return nil
+}
+
 // writeCodeCells keeps the transaction's bytecode, hash, and size writes together.
 // When unchanged is true it removes all three so later reads see the underlying state.
-func (ts *TransactionState) writeCodeCells(addr accounts.Address, code accounts.Code, unchanged bool, reason tracing.CodeChangeReason) {
+func (ts *TransactionState) writeCodeCells(addr accounts.Address, code accounts.Code, unchanged bool) {
 	if unchanged {
 		ts.writes.DelCode(addr)
 		ts.writes.DelCodeHash(addr)
 		ts.writes.DelCodeSize(addr)
 		return
 	}
-	ts.recordWriteCode(addr, code, reason)
+	ts.recordWriteCode(addr, code)
 	ts.recordWriteCodeHash(addr, code.Hash)
 	ts.recordWriteCodeSize(addr, code.Len())
 }
 
 // journalCodeChange journals a code change and calls the tracing hooks.
 func (ts *TransactionState) journalCodeChange(addr accounts.Address, prev, code accounts.Code, reason tracing.CodeChangeReason) {
-	write, hadWrite := ts.writes.GetCode(addr)
+	_, hadWrite := ts.writes.GetCode(addr)
 	entry := ts.journal.codeChange(addr, prev, !hadWrite)
-	if hadWrite {
-		entry.aux = uint64(write.CodeReason)
-	}
 	if tracker, ok := ts.stateReader.(codeChangeTracker); ok {
 		if undo := tracker.OnCodeChange(code); undo != nil {
 			if entry.extra == nil {
@@ -1562,7 +1569,7 @@ func (ts *TransactionState) setCreatedCode(addr accounts.Address, code accounts.
 		return nil
 	}
 	ts.journalCodeChange(addr, prev, code, reason)
-	ts.writeCodeCells(addr, code, code.Hash == prev.Hash, reason)
+	ts.writeCodeCells(addr, code, code.Hash == prev.Hash)
 	return nil
 }
 
@@ -1628,7 +1635,7 @@ func (ts *TransactionState) writeCode(addr accounts.Address, code accounts.Code,
 				ts.blockNum, ts.txIndex, ts.version, addr, code.Hash, baseCodeHash, len(code.Bytes))
 		}
 	}
-	ts.writeCodeCells(addr, code, unchanged, reason)
+	ts.writeCodeCells(addr, code, unchanged)
 	return nil
 }
 
@@ -1707,7 +1714,7 @@ func (ts *TransactionState) SetStorage(addr accounts.Address, storage Storage) e
 		return err
 	}
 	if code.Len() > 0 {
-		ts.writeCodeCells(addr, code, false, tracing.CodeChangeUnspecified)
+		ts.writeCodeCells(addr, code, false)
 	}
 	ts.recordWriteIncarnation(addr, incarnation)
 	// The incarnation cell does not hide a slot cell of an earlier transaction.
@@ -2702,17 +2709,16 @@ func (ts *TransactionState) recordWriteCreateContract(addr accounts.Address, val
 	traceWrite(ts, vw)
 }
 
-func (ts *TransactionState) recordWriteCode(addr accounts.Address, val accounts.Code, reason tracing.CodeChangeReason) {
+func (ts *TransactionState) recordWriteCode(addr accounts.Address, val accounts.Code) {
 	ts.MarkAddressAccess(addr, true)
 	if vw, ok := ts.writes.GetCode(addr); ok {
-		vw.CodeReason = reason
 		vw.Version = ts.Version()
 		vw.Val = val
 		traceWrite(ts, vw)
 		return
 	}
 	vw := ts.writes.newVWCode()
-	vw.WriteHeader = WriteHeader{Address: addr, Path: CodePath, Version: ts.Version(), CodeReason: reason}
+	vw.WriteHeader = WriteHeader{Address: addr, Path: CodePath, Version: ts.Version()}
 	vw.Val = val
 	ts.writes.SetCode(addr, vw)
 	traceWrite(ts, vw)

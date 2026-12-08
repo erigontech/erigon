@@ -209,7 +209,7 @@ func (t *prestateTracer) OnOpcodeV2(pc uint64, opcode byte, gas mdgas.MdGas, cos
 		// Lookup the delegation target
 		if t.env.ChainConfig.IsPrague(t.env.Time) {
 			code, _ := t.env.TransactionState.GetCode(addr)
-			if target, ok := types.ParseDelegation(code); ok {
+			if target, ok := types.ParseDelegationForExecution(code, t.env.ChainConfig.IsBogota(t.env.Time)); ok {
 				t.lookupAccount(target)
 			}
 		}
@@ -250,7 +250,7 @@ func (t *prestateTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction,
 			target := accounts.InternAddress(frame.ResolvedTarget(frameTx.SenderAddress))
 			t.lookupAccount(target)
 			code, _ := env.TransactionState.GetCode(target)
-			if delegated, ok := types.ParseDelegation(code); ok {
+			if delegated, ok := types.ParseDelegationForExecution(code, t.env.ChainConfig.IsBogota(t.env.Time)); ok {
 				t.lookupAccount(delegated)
 			}
 		}
@@ -263,7 +263,7 @@ func (t *prestateTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction,
 		// Lookup the delegation target
 		if t.env.ChainConfig.IsPrague(t.env.Time) {
 			code, _ := t.env.TransactionState.GetCode(to)
-			if target, ok := types.ParseDelegation(code); ok {
+			if target, ok := types.ParseDelegationForExecution(code, t.env.ChainConfig.IsBogota(t.env.Time)); ok {
 				t.lookupAccount(target)
 			}
 		}

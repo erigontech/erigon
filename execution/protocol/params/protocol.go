@@ -211,6 +211,7 @@ const (
 	SetCodeMagicPrefix  = byte(0x05)
 	PerEmptyAccountCost = 25000
 	PerAuthBaseCost     = 12500
+	SetSelfDelegateGas  = 9500
 
 	// EIP-7934: RLP Execution Block Size Limit
 	MaxBlockSize             = 10_485_760 // 10 MiB
@@ -262,8 +263,9 @@ const (
 
 // EIP-7702: Set EOA account code
 var (
-	DelegatedDesignationPrefix = []byte{0xef, 0x01, 0x00}
-	DelegatedCodeHash          = common.HexToHash("0xeadcdba66a79ab5dce91622d1d75c8cff5cff0b96944c3bf1072cd08ce018329")
+	DelegatedDesignationPrefix    = []byte{0xef, 0x01, 0x00}
+	ECDSADisabledDelegationPrefix = []byte{0xef, 0x01, 0x01}
+	DelegatedCodeHash             = common.HexToHash("0xeadcdba66a79ab5dce91622d1d75c8cff5cff0b96944c3bf1072cd08ce018329")
 )
 
 // SystemAddress is where the system-transaction is sent from as per EIP-4788

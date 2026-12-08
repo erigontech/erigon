@@ -379,12 +379,23 @@ func TestFaultStateGasWithoutStep(t *testing.T) {
 	require.JSONEq(t, `[100,200,10,-300]`, string(result))
 }
 
-func TestSetCodeFromEvmdisTracer(t *testing.T) {
+func TestSetSelfDelegateEvmdisTracer(t *testing.T) {
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = new(uint64)
 	tracer, err := tracers.New("evmdisTracer", nil, nil)
 	require.NoError(t, err)
-	out, err := runTrace(tracer, testCtx(), config, []byte{byte(vm.PUSH1), 0x42, byte(vm.SETCODEFROM), byte(vm.STOP)})
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	authority := accounts.InternAddress(common.Address{19: 0x20})
+	wallet := accounts.InternAddress(common.Address{19: 0x21})
+	require.NoError(t, ts.SetCode(authority, types.AddressToDelegation(wallet), tracing.CodeChangeAuthorization))
+	require.NoError(t, ts.SetCode(wallet, []byte{byte(vm.PUSH1), 0x42, byte(vm.SETSELFDELEGATE), byte(vm.STOP)}, tracing.CodeChangeContractCreation))
+	ctx := testCtx()
+	env := vm.NewEVM(ctx.blockCtx, ctx.txCtx, ts, config, vm.Config{Tracer: tracer.Hooks})
+	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, authority.Value(), nil, 40_000, nil, nil), accounts.ZeroAddress)
+	_, _, _, err = env.Call(accounts.ZeroAddress, authority, nil, mdgas.MdGas{Execution: 20_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	out, err := tracer.GetResult()
 	require.NoError(t, err)
 	var ops []struct {
 		Result []string `json:"result"`
@@ -392,7 +403,7 @@ func TestSetCodeFromEvmdisTracer(t *testing.T) {
 	require.NoError(t, json.Unmarshal(out, &ops))
 	require.Len(t, ops, 3)
 	require.Equal(t, []string{"42"}, ops[0].Result)
-	require.Equal(t, []string{"0"}, ops[1].Result)
+	require.Equal(t, []string{"1"}, ops[1].Result)
 }
 
 func TestLegacyCallGasUsage(t *testing.T) {

@@ -447,6 +447,33 @@ func TestProofDataIsPrivate(t *testing.T) {
 	}
 }
 
+func TestFrameTransactionCommitsSelfDelegationBetweenFrames(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	ts := evm.TransactionState()
+	authority := common.HexToAddress("0x2000")
+	wallet := accounts.InternAddress(common.HexToAddress("0x3000"))
+	next := accounts.InternAddress(common.HexToAddress("0x4000"))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeContractCreation))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(authority), types.AddressToDelegation(wallet), tracing.CodeChangeAuthorization))
+	require.NoError(t, ts.SetCode(wallet, program.New().Push(next.Value()).Op(vm.SETSELFDELEGATE).Bytes(), tracing.CodeChangeContractCreation))
+	require.NoError(t, ts.SetCode(next, program.New().Sstore(0, 42).Bytes(), tracing.CodeChangeContractCreation))
+	budget := mdgas.MdGas{Execution: 50_000, State: params.StateGasPerStorageSet}
+	tx.Frames = []types.Frame{
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
+		{Mode: types.FrameSender, Target: &authority, Limits: budget},
+		{Mode: types.FrameSender, Target: &authority, Limits: budget},
+	}
+	result, err := applyFrameTest(t, evm, tx)
+	require.NoError(t, err)
+	require.Len(t, result.FrameReceipts, 3)
+	for _, receipt := range result.FrameReceipts {
+		require.EqualValues(t, 1, receipt.Status)
+	}
+	stored, err := ts.GetState(accounts.InternAddress(authority), accounts.InternKey(common.Hash{}))
+	require.NoError(t, err)
+	require.Equal(t, uint64(42), stored.Uint64())
+}
+
 func TestFrameTransactionRequiredFeeOverflow(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}

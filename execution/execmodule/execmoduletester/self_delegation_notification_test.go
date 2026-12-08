@@ -32,23 +32,24 @@ import (
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/program"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 )
 
-func newAdoptionChain(t *testing.T, adopters []common.Address, opts ...Option) (*ExecModuleTester, *blockgen.ChainPack) {
+func newSelfDelegationChain(t *testing.T, authorities []common.Address, next accounts.Address, opts ...Option) (*ExecModuleTester, *blockgen.ChainPack) {
 	t.Helper()
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	caller := crypto.PubkeyToAddress(key.PublicKey)
-	template := common.Address{0xbb}
+	wallet := common.Address{0xbb}
 	alloc := types.GenesisAlloc{
-		caller:   {Balance: big.NewInt(common.Ether)},
-		template: {Code: []byte{byte(vm.STOP)}, Nonce: 1},
+		caller: {Balance: big.NewInt(common.Ether)},
+		wallet: {Code: program.New().Push(next.Value()).Op(vm.SETSELFDELEGATE).Bytes(), Nonce: 1},
 	}
-	for _, addr := range adopters {
-		alloc[addr] = types.GenesisAccount{Code: program.New().Push(template).Op(vm.SETCODEFROM).Bytes(), Nonce: 1}
+	for _, addr := range authorities {
+		alloc[addr] = types.GenesisAccount{Code: types.AddressToDelegation(accounts.InternAddress(wallet)), Nonce: 1}
 	}
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = common.NewUint64(0)
@@ -56,31 +57,40 @@ func newAdoptionChain(t *testing.T, adopters []common.Address, opts ...Option) (
 	m := New(t, append(opts, WithKey(key), WithGenesisSpec(genesis), WithExperimentalBAL())...)
 	signer := *types.LatestSignerForChainID(config.ChainID)
 	gasPrice := uint256.NewInt(m.Genesis.BaseFee().Uint64() * 2)
-	pack, err := m.GenerateChain(len(adopters), func(i int, b *blockgen.BlockGen) {
-		txn := types.NewTransaction(uint64(i), adopters[i], uint256.NewInt(0), 200_000, gasPrice, nil)
+	pack, err := m.GenerateChain(len(authorities), func(i int, b *blockgen.BlockGen) {
+		txn := types.NewTransaction(uint64(i), authorities[i], uint256.NewInt(0), 200_000, gasPrice, nil)
 		b.AddTx(types.MustSignNewTx(key, signer, txn))
 	})
 	require.NoError(t, err)
 	return m, pack
 }
 
-func TestCodeAdoptionOnNewHeadAndDuringCatchup(t *testing.T) {
+func TestSelfDelegationOnNewHeadAndDuringCatchup(t *testing.T) {
 	defer func(prev bool) { dbg.BALDrivenCommitment = prev }(dbg.BALDrivenCommitment)
 	defer func(prev bool) { dbg.IgnoreBAL = prev }(dbg.IgnoreBAL)
 	dbg.BALDrivenCommitment, dbg.IgnoreBAL = true, false
 
-	adopters := []common.Address{{0xa1}, {0xa2}, {0xa3}, {0xa4}, {0xa5}}
-	adopted := []byte{byte(vm.STOP)}
-	m, pack := newAdoptionChain(t, adopters, WithAlwaysGenerateChangesets(false), WithMaxReorgDepth(2))
+	authorities := []common.Address{{0xa1}, {0xa2}, {0xa3}, {0xa4}, {0xa5}}
+	next := accounts.InternAddress(common.Address{0xcc})
+	indicator := types.AddressToDisabledDelegation(next)
+	m, pack := newSelfDelegationChain(t, authorities, next, WithAlwaysGenerateChangesets(false), WithMaxReorgDepth(2))
+	var codeChanges []*types.CodeChange
+	for _, account := range pack.Blocks[0].BlockAccessList() {
+		if account.Address == authorities[0] {
+			codeChanges = account.CodeChanges
+			break
+		}
+	}
+	require.Equal(t, []*types.CodeChange{{Index: 1, Bytecode: indicator}}, codeChanges)
 	ctx := t.Context()
 	waitForBatch := subscribeStateChangeHeads(t, m)
 	require.NoError(t, m.InsertValidateAndUfc1By1(ctx, pack.Blocks[:1]))
 	m.ExecModule.WaitIdle(ctx)
 	batch := waitForBatch(pack.Blocks[0].Hash())
-	announced := requireAccountChanges(t, batch, adopters[0], remoteproto.Action_UPSERT_CODE)[0]
-	require.Equal(t, adopted, announced.Code)
+	announced := requireAccountChanges(t, batch, authorities[0], remoteproto.Action_UPSERT_CODE)[0]
+	require.Equal(t, indicator, announced.Code)
 	require.NoError(t, m.DB.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
-		data, _, err := tx.GetLatest(kv.AccountsDomain, adopters[0][:], kv.GetLatestOptions{})
+		data, _, err := tx.GetLatest(kv.AccountsDomain, authorities[0][:], kv.GetLatestOptions{})
 		require.NoError(t, err)
 		require.Equal(t, data, announced.Data)
 		return nil
@@ -96,10 +106,10 @@ func TestCodeAdoptionOnNewHeadAndDuringCatchup(t *testing.T) {
 	m.ExecModule.WaitIdle(ctx)
 	require.Positive(t, stagedsync.ComputedAheadCountForTest())
 	require.NoError(t, m.DB.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
-		for _, addr := range adopters {
+		for _, addr := range authorities {
 			code, _, err := tx.GetLatest(kv.CodeDomain, addr[:], kv.GetLatestOptions{})
 			require.NoError(t, err)
-			require.Equal(t, adopted, code)
+			require.Equal(t, indicator, code)
 		}
 		return nil
 	}))

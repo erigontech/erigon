@@ -172,12 +172,12 @@ type (
 		- State events -
 	*/
 
-	// AccountAccessHook reports an account access by a precompile or SETCODEFROM
+	// AccountAccessHook reports an account access by a precompile
 	// before its gas charge. The charge can fail, so handlers must leave the
 	// account unread and its warmth unchanged in execution state.
 	AccountAccessHook = func(addr accounts.Address)
 
-	// AccountReadHook runs before a precompile or SETCODEFROM reads the account,
+	// AccountReadHook runs before a precompile reads the account,
 	// after the access charge succeeds.
 	AccountReadHook = func(addr accounts.Address)
 
@@ -536,8 +536,8 @@ const (
 	// It is only emitted when the tracer has opted in to use the journaling wrapper (WrapWithJournal).
 	CodeChangeRevert CodeChangeReason = 6
 
-	// CodeChangeAdoption records a code hash change made by SETCODEFROM, including during creation.
-	CodeChangeAdoption CodeChangeReason = 7
+	// CodeChangeSelfDelegation records a delegation written by SETSELFDELEGATE.
+	CodeChangeSelfDelegation CodeChangeReason = 7
 )
 
 // OpcodeMask is the set of opcodes a tracer asks to see, one bit per opcode so the
