@@ -1072,7 +1072,7 @@ func stCreate(_ uint64, scope *CallContext) string {
 		input  = scope.Memory.GetPtr(offset.Uint64(), size.Uint64())
 	)
 
-	return fmt.Sprintf("%s %d %x %d", CREATE.String(), &value, input, &scope.gas)
+	return fmt.Sprintf("%s %d %x %d", CREATE.String(), &value, input, scope.gas)
 }
 
 func opCreate2(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
@@ -1203,7 +1203,7 @@ func stCreate2(_ uint64, scope *CallContext) string {
 		input        = scope.Memory.GetPtr(offset.Uint64(), size.Uint64())
 	)
 
-	return fmt.Sprintf("%s %d %d %x %d", CREATE2.String(), &endowment, &salt, input, &scope.gas)
+	return fmt.Sprintf("%s %d %d %x %d", CREATE2.String(), &endowment, &salt, input, scope.gas)
 }
 
 func opCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {

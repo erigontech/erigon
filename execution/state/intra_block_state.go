@@ -194,6 +194,7 @@ type IntraBlockState struct {
 	sdProbeEpoch uint64
 
 	noConflictDetection bool
+	noOrigins           bool
 	codeByHash          CodeByHash
 
 	revisions revisions
@@ -331,6 +332,7 @@ func (ibs *IntraBlockState) Reset() {
 	clear(ibs.transientStorage)
 	ibs.SetVersionMap(NewVersionMap(nil))
 	ibs.noConflictDetection = false
+	ibs.noOrigins = false
 	ibs.codeByHash = nil
 	clear(ibs.committedBase)
 	// Read side rebinds to a fresh empty set: Reads() at end of
@@ -442,6 +444,12 @@ func (ibs *IntraBlockState) resetForPool() bool {
 // balance read serves both, so skipping it needs both to be absent. Reset
 // clears it.
 func (ibs *IntraBlockState) SetNoConflictDetection() { ibs.noConflictDetection = true }
+
+// SetNoOrigins marks a run whose writes are never finalized, such as the
+// message of eth_call: only FinalizedWrites publishes the origins cold reads
+// collect, so they are not collected, and FinalizedWrites refuses such a run.
+// Reset clears it.
+func (ibs *IntraBlockState) SetNoOrigins() { ibs.noOrigins = true }
 
 func (ibs *IntraBlockState) SetCodeByHash(c CodeByHash) { ibs.codeByHash = c }
 
@@ -626,10 +634,12 @@ func (ibs *IntraBlockState) Empty(addr accounts.Address) (empty bool, err error)
 		// read anchored on the destruct so a later funding write invalidates this
 		// reader. The destruct records a balance-clear write at this version (real
 		// SELFDESTRUCT and EIP-161 removal alike), so the read matches the cell and
-		// only a funding write bumps it. It is conflict-detection only — Empty on an
-		// absent account is not a real EVM balance access, so it stays out of the
-		// block access list.
-		if destructed, sdRes, ok := ibs.readSelfDestructMemo(addr); ok && sdRes.resolved() && destructed {
+		// only a funding write bumps it. A balance read the tx already made is kept:
+		// it can be of a live balance a run of the destruct's tx left there. It is
+		// conflict-detection only — Empty on an absent account is not a real EVM
+		// balance access, so it stays out of the block access list.
+		_, seen := ibs.reads.GetBalance(addr)
+		if destructed, sdRes, ok := ibs.readSelfDestructMemo(addr); !seen && ok && sdRes.resolved() && destructed {
 			ibs.reads.SetBalance(addr, VersionedRead[uint256.Int]{
 				ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: sdRes.DepIdx(), Incarnation: sdRes.Incarnation()}, internal: true},
 			})
@@ -2050,6 +2060,9 @@ func (ibs *IntraBlockState) FinalizedWrites(chainRules *chain.Rules) (*WriteSet,
 	// composition below reads it (encodeExistingEmptyRemovals builds a versionMap-backed
 	// account view). Every FinalizedWrites caller is covered here, so no read path needs
 	// to remember to publish separately.
+	if ibs.noOrigins {
+		return nil, errors.New("FinalizedWrites: SetNoOrigins marked this run as never finalized, so it collected no origins")
+	}
 	ibs.PublishOrigins()
 	writes := ibs.writes.Finalize()
 	var replaced map[accounts.Address]struct{}
@@ -2874,6 +2887,9 @@ func (ibs *IntraBlockState) Writes() *WriteSet {
 // recordStorageOrigin / recordAddressOrigin collect a cold committed base cell into the
 // tx-local origin set (at originIndex) instead of writing the shared versionMap mid-read.
 func (ibs *IntraBlockState) recordStorageOrigin(addr accounts.Address, key accounts.StorageKey, val uint256.Int) {
+	if ibs.noOrigins {
+		return
+	}
 	vw := getVWStorage()
 	vw.WriteHeader = WriteHeader{Address: addr, Key: key, Path: StoragePath, Version: Version{TxIndex: originIndex}}
 	vw.Val = val
@@ -2881,6 +2897,9 @@ func (ibs *IntraBlockState) recordStorageOrigin(addr accounts.Address, key accou
 }
 
 func (ibs *IntraBlockState) recordAddressOrigin(addr accounts.Address, acc *accounts.Account) {
+	if ibs.noOrigins {
+		return
+	}
 	vw := getVWAddress()
 	vw.WriteHeader = WriteHeader{Address: addr, Path: AddressPath, Version: Version{TxIndex: originIndex}}
 	vw.Val = acc

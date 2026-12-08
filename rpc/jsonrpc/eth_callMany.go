@@ -27,7 +27,6 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/protocol"
@@ -271,10 +270,6 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 			txn := &bundle.Transactions[i]
 			st.SetTxContext(blockNum, txIndex)
 			txIndex++
-			if txn.Gas == nil || *txn.Gas == 0 {
-				gas := hexutil.Uint64(gasBudget)
-				txn.Gas = &gas
-			}
 			if gasBudget == 0 {
 				return nil, clientLimitExceededError("the transactions of the request used all of --rpc.gascap")
 			}
@@ -284,7 +279,10 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 			}
 			msg.SetSkipExecutionGasCap(true)
 			txCtx = protocol.NewEVMTxContext(msg)
-			evm = vm.NewEVM(blockCtx, txCtx, evm.IntraBlockState(), chainConfig, vm.Config{})
+			txBlockCtx := blockCtx
+			txn.ZeroUnpricedBlobBaseFee(&txBlockCtx)
+			vmConfig := vm.Config{NoBaseFee: true, NoReceipts: true, NoBAL: true}
+			evm = vm.NewEVM(vm.ZeroUnpricedBaseFee(txBlockCtx, txCtx, vmConfig), txCtx, evm.IntraBlockState(), chainConfig, vmConfig)
 			evm.SetPrecompiles(activePrecompiles)
 			storeEVM(evm)
 			result, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, api.engine())

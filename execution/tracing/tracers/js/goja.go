@@ -206,45 +206,56 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 	// ToObject on null/undefined and a getter that throws both panic;
 	// vm.Try returns either as an error.
 	var obj *goja.Object
-	var resultV, faultV, stepV, enterV, exitV, accountReadV, setupV goja.Value
-	if ex := vm.Try(func() {
-		obj = ret.ToObject(vm)
-		resultV = obj.Get("result")
-		faultV = obj.Get("fault")
-		stepV = obj.Get("step")
-		enterV = obj.Get("enter")
-		exitV = obj.Get("exit")
-		accountReadV = obj.Get("accountRead")
-		setupV = obj.Get("setup")
-	}); ex != nil {
+	if ex := vm.Try(func() { obj = ret.ToObject(vm) }); ex != nil {
 		return nil, ex
 	}
-	result, ok := goja.AssertFunction(resultV)
-	if !ok {
+	method := func(name string) (fn goja.Callable, ok bool, err error) {
+		// vm.Try does not catch stack overflow or interrupt; they panic through it.
+		defer func() {
+			if r := recover(); r != nil {
+				fn, ok, err = nil, false, fmt.Errorf("trace object property %s: %w", name, plainError(vm, uncatchableError(r)))
+			}
+		}()
+		if ex := vm.Try(func() { fn, ok = goja.AssertFunction(obj.Get(name)) }); ex != nil {
+			return nil, false, fmt.Errorf("trace object property %s: %w", name, plainError(vm, ex))
+		}
+		return fn, ok, nil
+	}
+	t.obj = obj
+	var ok bool
+	if t.result, ok, err = method("result"); err != nil {
+		return nil, err
+	} else if !ok {
 		return nil, errors.New("trace object must expose a function result()")
 	}
-	fault, ok := goja.AssertFunction(faultV)
-	if !ok {
+	if t.fault, ok, err = method("fault"); err != nil {
+		return nil, err
+	} else if !ok {
 		return nil, errors.New("trace object must expose a function fault()")
 	}
-	step, ok := goja.AssertFunction(stepV)
-	t.traceStep = ok
-	enter, hasEnter := goja.AssertFunction(enterV)
-	exit, hasExit := goja.AssertFunction(exitV)
-	if hasEnter != hasExit {
+	if t.step, t.traceStep, err = method("step"); err != nil {
+		return nil, err
+	}
+	if t.enter, t.traceFrame, err = method("enter"); err != nil {
+		return nil, err
+	}
+	var hasExit bool
+	if t.exit, hasExit, err = method("exit"); err != nil {
+		return nil, err
+	}
+	if t.traceFrame != hasExit {
 		return nil, errors.New("trace object must expose either both or none of enter() and exit()")
 	}
-	t.traceFrame = hasEnter
-	t.obj = obj
-	t.step = step
-	t.enter = enter
-	t.exit = exit
-	t.result = result
-	t.fault = fault
-	t.accountRead, _ = goja.AssertFunction(accountReadV)
+	if t.accountRead, _, err = method("accountRead"); err != nil {
+		return nil, err
+	}
 
 	// Pass in config
-	if setup, ok := goja.AssertFunction(setupV); ok {
+	setup, hasSetup, err := method("setup")
+	if err != nil {
+		return nil, err
+	}
+	if hasSetup {
 		cfgStr := "{}"
 		if cfg != nil {
 			cfgStr = string(cfg)
