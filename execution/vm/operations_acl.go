@@ -382,10 +382,14 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
 			return mdgas.MdGasCost{}, ErrWriteProtection
 		}
 		addr := evm.intraBlockState.InternAddress(callContext.Stack.back(1))
+		repeat := callContext.callee.addr == addr && evm.intraBlockState.ReusesCallee(addr) && evm.intraBlockState.AddressInAccessList(addr)
+		if !repeat {
+			callContext.callee = calleeMemo{}
+		}
 		coldAccountAccess := coldAccountAccessCost(evm.ChainRules())
 		// Check slot presence in the access list
 		var accessGas uint64
-		if !evm.intraBlockState.AddressInAccessList(addr) {
+		if !repeat && !evm.intraBlockState.AddressInAccessList(addr) {
 			// The WarmStorageReadCostEIP2929 (100) is already deducted in the form of a constant cost, so
 			// the cost to charge for cold access, if any, is Cold - Warm
 			accessGas = coldAccountAccess - params.WarmStorageReadCostEIP2929
@@ -438,9 +442,12 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
 		}
 
 		// Check if code is a delegation and if so, charge for resolution.
-		dd, ok, err := evm.intraBlockState.GetDelegatedDesignation(addr)
-		if err != nil {
-			return mdgas.MdGasCost{}, err
+		var dd accounts.Address
+		var ok bool
+		if !repeat {
+			if dd, ok, err = evm.intraBlockState.GetDelegatedDesignation(addr); err != nil {
+				return mdgas.MdGasCost{}, err
+			}
 		}
 
 		var delegationGas uint64
@@ -459,6 +466,9 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
 			}
 			availableGas.Execution -= delegationGas
 			evm.intraBlockState.AddAddressToAccessList(dd)
+		}
+		if !ok && !callContext.calleeOff && (repeat || evm.intraBlockState.ReusesCallee(addr)) {
+			callContext.callee.addr = addr
 		}
 
 		// 63/64ths rule with the reduced gas (after base + state + delegation).
