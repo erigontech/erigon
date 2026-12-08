@@ -1497,14 +1497,9 @@ func opSelfdestruct6780(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte
 		return pc, nil, err
 	}
 	rules := evm.ChainRules()
-	var clearContract bool
-	// Bogota's SENDALL preserves code, storage, and nonce even for a contract
-	// created in the current transaction.
-	if !rules.IsBogota {
-		clearContract, err = ts.IsNewContract(self)
-		if err != nil {
-			return pc, nil, err
-		}
+	clearContract, err := ts.IsNewContract(self)
+	if err != nil {
+		return pc, nil, err
 	}
 	toOtherAccount := self != beneficiaryAddr
 	// Before Amsterdam, a contract created in this transaction burns its balance
