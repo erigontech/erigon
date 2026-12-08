@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"math/rand/v2"
 	"os"
+	"path"
 	"path/filepath"
 	"testing"
 
@@ -85,14 +86,19 @@ func TestBuildTorrentIfNeedDefaultsToV1(t *testing.T) {
 	require.False(t, info.HasV2())
 }
 
-// A nested name can't be a single v2 file tree path component.
-func TestBuildTorrentIfNeedNestedNameStaysV1(t *testing.T) {
+// A nested name is a nested v2 file tree, laid out at the same path as the v1 name.
+func TestBuildTorrentIfNeedNestedNameIsHybrid(t *testing.T) {
 	enableHybridTorrents(t)
+	require := require.New(t)
 	root := t.TempDir()
-	writeSnapshot(t, root, "idx/v1.0-accounts.0-64.ef", 3)
-	_, info := buildAndLoadTorrent(t, root, "idx/v1.0-accounts.0-64.ef")
-	require.False(t, info.HasV2())
-	require.Equal(t, "idx/v1.0-accounts.0-64.ef", info.Name)
+	const name = "idx/v1.0-accounts.0-64.ef"
+	writeSnapshot(t, root, name, 3)
+	_, info := buildAndLoadTorrent(t, root, name)
+	require.True(info.HasV2())
+	require.Equal(name, info.Name)
+	files := info.UpvertedFiles()
+	require.Len(files, 1)
+	require.Equal(name, path.Join(append([]string{info.BestName()}, files[0].BestPath()...)...))
 }
 
 // chain.toml consumers on older nodes reject v2 metadata, so its torrent stays v1.
@@ -112,14 +118,17 @@ func TestBuildChainTomlTorrentStaysV1(t *testing.T) {
 
 func TestHybridSnapshotVerifiesComplete(t *testing.T) {
 	enableHybridTorrents(t)
-	require := require.New(t)
-	test := newDownloaderTest(t)
-	name := "v1.0-000000-000500-headers.seg"
-	writeSnapshot(t, test.dirs.Snap, name, 2*downloadercfg.DefaultPieceSize+123)
-	require.NoError(test.downloader.AddNewSeedableFile(t.Context(), name))
-	require.NoError(test.downloader.VerifyData(test.downloader.ctx, nil, false))
-	tt, ok := test.downloader.torrentsByName[name]
-	require.True(ok)
-	require.True(tt.Info().HasV2())
-	require.True(tt.Complete().Bool())
+	for _, name := range []string{"v1.0-000000-000500-headers.seg", "idx/v1.0-accounts.0-64.ef"} {
+		t.Run(name, func(t *testing.T) {
+			require := require.New(t)
+			test := newDownloaderTest(t)
+			writeSnapshot(t, test.dirs.Snap, name, 2*downloadercfg.DefaultPieceSize+123)
+			require.NoError(test.downloader.AddNewSeedableFile(t.Context(), name))
+			require.NoError(test.downloader.VerifyData(test.downloader.ctx, nil, false))
+			tt, ok := test.downloader.torrentsByName[name]
+			require.True(ok)
+			require.True(tt.Info().HasV2())
+			require.True(tt.Complete().Bool())
+		})
+	}
 }

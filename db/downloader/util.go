@@ -181,8 +181,7 @@ func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *A
 
 	fPath := filepath.Join(root, fName)
 
-	// A nested name would be a v2 file tree path component containing "/".
-	if !hybrid || strings.Contains(fName, "/") {
+	if !hybrid {
 		info := &metainfo.Info{PieceLength: downloadercfg.DefaultPieceSize}
 		if err = info.BuildFromFilePath(fPath); err != nil {
 			return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
