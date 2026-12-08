@@ -256,6 +256,7 @@ var (
 					TmpDir:     tmpDir,
 					IndexFile:  filepath.Join(sn.Dir(), sn.Type.IdxFileName(Indexes.TxnHash.Version.Current, sn.From, sn.To)),
 					BaseDataID: baseTxnID.U64(),
+					Salt:       &salt,
 				}, logger)
 				if err != nil {
 					return err
@@ -268,6 +269,7 @@ var (
 					BucketSize: recsplit.DefaultBucketSize,
 					LeafSize:   recsplit.DefaultLeafSize,
 					TmpDir:     tmpDir,
+					Salt:       &salt,
 					IndexFile: filepath.Join(sn.Dir(),
 						sn.Type.IdxFileName(Indexes.TxnHash2BlockNum.Version.Current,
 							sn.From, sn.To, Indexes.TxnHash2BlockNum)),
