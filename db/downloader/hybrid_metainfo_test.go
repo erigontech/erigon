@@ -17,9 +17,9 @@ import (
 	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 )
 
-func enableHybridTorrents(t *testing.T) {
+func setHybridTorrents(t *testing.T, on bool) {
 	prev := dbg.DownloaderHybridTorrents
-	dbg.DownloaderHybridTorrents = true
+	dbg.DownloaderHybridTorrents = on
 	t.Cleanup(func() { dbg.DownloaderHybridTorrents = prev })
 }
 
@@ -44,7 +44,7 @@ func buildAndLoadTorrent(t *testing.T, root, name string) (*metainfo.MetaInfo, m
 }
 
 func TestBuildTorrentIfNeedMakesHybridMetainfo(t *testing.T) {
-	enableHybridTorrents(t)
+	setHybridTorrents(t, true)
 	const pieceLength = downloadercfg.DefaultPieceSize
 	for _, size := range []int{1, merkle.BlockSize + 1, pieceLength, 2*pieceLength + 123} {
 		require := require.New(t)
@@ -79,7 +79,8 @@ func TestBuildTorrentIfNeedMakesHybridMetainfo(t *testing.T) {
 
 // Releases whose torrent client lays a v2 single-file torrent out as a directory would misplace
 // hybrid snapshots, so hybrid generation is opt-in.
-func TestBuildTorrentIfNeedDefaultsToV1(t *testing.T) {
+func TestBuildTorrentIfNeedV1WhenHybridOff(t *testing.T) {
+	setHybridTorrents(t, false)
 	root := t.TempDir()
 	writeSnapshot(t, root, "v1.0-000000-000500-headers.seg", 3)
 	_, info := buildAndLoadTorrent(t, root, "v1.0-000000-000500-headers.seg")
@@ -88,7 +89,7 @@ func TestBuildTorrentIfNeedDefaultsToV1(t *testing.T) {
 
 // A nested name is a nested v2 file tree, laid out at the same path as the v1 name.
 func TestBuildTorrentIfNeedNestedNameIsHybrid(t *testing.T) {
-	enableHybridTorrents(t)
+	setHybridTorrents(t, true)
 	require := require.New(t)
 	root := t.TempDir()
 	const name = "idx/v1.0-accounts.0-64.ef"
@@ -103,7 +104,7 @@ func TestBuildTorrentIfNeedNestedNameIsHybrid(t *testing.T) {
 
 // chain.toml consumers on older nodes reject v2 metadata, so its torrent stays v1.
 func TestBuildChainTomlTorrentStaysV1(t *testing.T) {
-	enableHybridTorrents(t)
+	setHybridTorrents(t, true)
 	require := require.New(t)
 	snapDir := t.TempDir()
 	require.NoError(os.WriteFile(ChainTomlPath(snapDir), []byte("[a]\n"), 0o644))
@@ -117,7 +118,7 @@ func TestBuildChainTomlTorrentStaysV1(t *testing.T) {
 }
 
 func TestHybridSnapshotVerifiesComplete(t *testing.T) {
-	enableHybridTorrents(t)
+	setHybridTorrents(t, true)
 	for _, name := range []string{"v1.0-000000-000500-headers.seg", "idx/v1.0-accounts.0-64.ef"} {
 		t.Run(name, func(t *testing.T) {
 			require := require.New(t)
