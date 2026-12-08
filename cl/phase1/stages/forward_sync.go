@@ -30,21 +30,22 @@ import (
 var ErrForwardSyncStale = errors.New("forward sync stale")
 
 // processDownloadedBlockBatches imports blocks in slot order and returns the updated download cursor.
-func processDownloadedBlockBatches(ctx context.Context, logger log.Logger, cfg *Cfg, highestBlockProcessed uint64, shouldInsert bool, blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (newHighestBlockProcessed uint64, err error) {
+// Overlapping requests can include slots at or below initialProgress. Returning an earlier
+// slot for a retry leaves previously accepted blocks in fork choice.
+func processDownloadedBlockBatches(
+	ctx context.Context, logger log.Logger, cfg *Cfg, initialProgress uint64, shouldInsert bool,
+	blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope,
+) (progress uint64, err error) {
 	slices.SortFunc(blocks, func(a, b *cltypes.SignedBeaconBlock) int {
 		return cmp.Compare(a.Block.Slot, b.Block.Slot)
 	})
 
 	var blockRoot common.Hash
-	newHighestBlockProcessed = highestBlockProcessed
-	// Iterate over each block in the sorted list
+	progress = initialProgress
 	for _, block := range blocks {
-		// Compute the hash of the current block
 		blockRoot, err = block.Block.HashSSZ()
 		if err != nil {
-			// Return an error if block hashing fails
-			err = fmt.Errorf("failed to hash block: %w", err)
-			return
+			return progress, fmt.Errorf("failed to hash block: %w", err)
 		}
 
 		var hasSignedHeaderInDB bool
@@ -53,86 +54,83 @@ func processDownloadedBlockBatches(ctx context.Context, logger log.Logger, cfg *
 			_, hasSignedHeaderInDB, err = beacon_indicies.ReadSignedHeaderByBlockRoot(tx, blockRoot)
 			return err
 		}); err != nil {
-			err = fmt.Errorf("failed to read signed header: %w", err)
-			return
+			return progress, fmt.Errorf("failed to read signed header: %w", err)
 		}
 
+		// From Bellatrix until Gloas, the collector reads execution payloads from block bodies.
+		// From Gloas on, it reads the payload from the envelope that matches the beacon block root.
 		collectExecution := shouldInsert && block.Version() >= clparams.BellatrixVersion && block.Version() < clparams.GloasVersion
 		previousWrite := cfg.pendingBlockWrite
-		if err = processBlock(ctx, cfg, block, false); err != nil {
+		if err := processBlock(ctx, cfg, block, false); err != nil {
 			if cfg.pendingBlockWrite != nil {
 				// Forward sync skips NewPayload, so a new pending write must retain its
 				// collector insertion. A failed retry must keep the earlier write unchanged.
 				if collectExecution && cfg.pendingBlockWrite != previousWrite {
 					cfg.pendingBlockWrite.collectExecution = true
 				}
-				return newHighestBlockProcessed, fmt.Errorf("%w: persist accepted block: %w", network2.ErrUnattributableProcess, err)
+				return progress, fmt.Errorf("%w: persist accepted block: %w", network2.ErrUnattributableProcess, err)
 			}
 			if errors.Is(err, forkchoice.ErrEIP4844DataNotAvailable) || errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable) {
+				// Blob sidecars or data columns can arrive after the block. Report the previous slot
+				// when possible so the downloader can revisit the last processed slot.
 				logger.Trace("[Caplin] forward sync data not available", "blockSlot", block.Block.Slot, "err", err)
-				if newHighestBlockProcessed == 0 {
+				if progress == 0 {
 					return 0, nil
 				}
-				return newHighestBlockProcessed - 1, nil
+				return progress - 1, nil
 			}
 			if errors.Is(err, forkchoice.ErrMissingSegment) {
-				// Retry from the batch's original cursor when the parent state is missing.
-				// If retries make no progress, the stale timeout hands off to ChainTipSync.
+				// Retry from the original cursor when the parent state is missing, even if earlier
+				// blocks were accepted. ChainTipSync takes over if retries make no progress.
 				logger.Debug("[Caplin] forward sync missing segment, will retry", "blockSlot", block.Block.Slot)
-				return highestBlockProcessed, nil
+				return initialProgress, nil
 			}
 			if errors.Is(err, forkchoice.ErrParentEnvelopePending) {
-				// The anchor's envelope is outside the downloaded block batches.
+				// Keep progress from earlier blocks while this child waits for its parent's envelope.
+				// The sync anchor's envelope is recovered separately from block batches.
 				if block.Block.ParentRoot == cfg.forkChoice.AnchorRoot() {
 					if recoveryErr := ensureAnchorEnvelopeOnce(ctx, cfg); recoveryErr != nil {
 						logger.Debug("[Caplin] forward sync: anchor envelope recovery failed", "err", recoveryErr)
 					}
 				}
 				logger.Debug("[Caplin] forward sync: parent envelope pending, will retry", "blockSlot", block.Block.Slot)
-				if newHighestBlockProcessed > 0 {
-					return newHighestBlockProcessed, nil
-				}
-				return highestBlockProcessed, nil
+				return progress, nil
 			}
 			if errors.Is(err, forkchoice.ErrNotFinalizedDescendant) {
-				// A later block in this batch may still connect to the finalized chain.
+				// The parent may be missing or on another fork. Skip this block without advancing
+				// the cursor. A later block in the batch may still connect to the finalized chain.
 				logger.Debug("[Caplin] forward sync: block not on finalized chain, skipping", "blockSlot", block.Block.Slot)
-				err = nil
 				continue
 			}
-			// Return an error if block processing fails
-			err = fmt.Errorf("bad blocks segment received: %w", err)
-			return
+			return progress, fmt.Errorf("bad blocks segment received: %w", err)
 		}
 
 		// Fork choice can ignore a block at or below the finalized checkpoint or sync anchor
-		// without returning an error. A stored header confirms acceptance of this block root.
+		// without returning an error. Count the slot only if fork choice has the header for this root.
 		_, accepted := cfg.forkChoice.GetHeader(blockRoot)
 		if accepted {
-			newHighestBlockProcessed = max(newHighestBlockProcessed, block.Block.Slot)
+			progress = max(progress, block.Block.Slot)
 		}
 
-		// From Gloas on, the execution payload arrives in a separate envelope.
 		if block.Version() >= clparams.GloasVersion {
 			if env, ok := envelopes[blockRoot]; ok {
 				if err = processDownloadedGloasEnvelope(ctx, logger, cfg.forkChoice, cfg.blockCollector, block.Block, blockRoot, env, shouldInsert, shouldValidateForwardSyncPayload(cfg, shouldInsert), false); err != nil {
-					return highestBlockProcessed, fmt.Errorf("%w: %w", network2.ErrUnattributableProcess, err)
+					return initialProgress, fmt.Errorf("%w: %w", network2.ErrUnattributableProcess, err)
 				}
 			}
 		}
 
-		// Overlapping batches can repeat blocks. Skip the restart checkpoint if the header was already on disk.
+		// processBlock can write the header during import. Use the earlier lookup to avoid
+		// writing a restart checkpoint again when batches overlap.
 		if !hasSignedHeaderInDB && block.Block.Slot%(cfg.beaconCfg.SlotsPerEpoch*2) == 0 {
 			var st *state.CachingBeaconState
 			st, err = cfg.forkChoice.GetStateAtBlockRoot(blockRoot)
 			if err == nil && st != nil {
 				if err = cfg.forkChoice.DumpBeaconStateOnDisk(st); err != nil {
-					err = fmt.Errorf("failed to dump state: %w", err)
-					return
+					return progress, fmt.Errorf("failed to dump state: %w", err)
 				}
 				if err = saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, st.Slot(), &cfg.savedFinalizedRoot); err != nil {
-					err = fmt.Errorf("failed to save finalized state: %w", err)
-					return
+					return progress, fmt.Errorf("failed to save finalized state: %w", err)
 				}
 			}
 		}
@@ -140,14 +138,11 @@ func processDownloadedBlockBatches(ctx context.Context, logger log.Logger, cfg *
 		if !collectExecution || !accepted {
 			continue
 		}
-		// Add the block to the block collector (pre-GLOAS only)
 		if err = cfg.blockCollector.AddBlock(block.Block); err != nil {
-			// Return an error if adding the block to the collector fails
-			err = fmt.Errorf("failed to add block to collector: %w", err)
-			return
+			return progress, fmt.Errorf("failed to add block to collector: %w", err)
 		}
 	}
-	return
+	return progress, err
 }
 
 type gloasBlockCollector interface {
@@ -242,27 +237,26 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 	downloader.SetMinSlot(startSlot)
 	downloader.SetCurrentSlotSampler(cfg.ethClock.GetCurrentSlot)
 
-	// Set the function to process downloaded blocks
-	downloader.SetProcessFunction(func(initialHighestSlotProcessed uint64, blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (newHighestSlotProcessed uint64, err error) {
-		highestSlotProcessed, err := processDownloadedBlockBatches(ctx, logger, cfg, initialHighestSlotProcessed, shouldInsert, blocks, envelopes)
+	downloader.SetProcessFunction(func(initialProgress uint64, blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
+		progress, err := processDownloadedBlockBatches(ctx, logger, cfg, initialProgress, shouldInsert, blocks, envelopes)
 		if err != nil {
 			logger.Warn("[Caplin] Failed to process block batch", "err", err)
-			return highestSlotProcessed, err
+			return progress, err
 		}
-		currentSlot.Store(highestSlotProcessed)
+		currentSlot.Store(progress)
 		// Keep peers up to date as we catch up. During replay, the highest-seen root
 		// can belong to a later slot than this batch reached.
-		if highestSlotProcessed > initialHighestSlotProcessed {
+		if progress > initialProgress {
 			fc := cfg.forkChoice.FinalizedCheckpoint()
 			headRoot := cfg.forkChoice.HighestSeenRoot()
 			if headRoot == (common.Hash{}) {
 				headRoot = fc.Root
 			}
-			if err2 := cfg.rpc.SetStatus(fc.Root, fc.Epoch, headRoot, highestSlotProcessed); err2 != nil {
-				logger.Debug("Could not update status during forward sync", "err", err2)
+			if err := cfg.rpc.SetStatus(fc.Root, fc.Epoch, headRoot, progress); err != nil {
+				logger.Debug("Could not update status during forward sync", "err", err)
 			}
 		}
-		return highestSlotProcessed, nil
+		return progress, nil
 	})
 
 	// Get the current slot of the chain tip

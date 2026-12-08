@@ -224,28 +224,29 @@ func TestForwardSyncRetainsAcceptedCopyForExecutionInsertion(t *testing.T) {
 	}))
 }
 
-// A by-range block at or below the finalized slot passes OnBlock without validation; its forged payload must not
-// replace the canonical row, which the collector keys by block number only.
-func TestForwardSyncDoesNotCollectABlockForkChoiceIgnored(t *testing.T) {
+// At the sync anchor, OnBlock can return nil without storing the header. The collector keys payloads
+// by execution block number, so collecting the ignored block could overwrite an accepted payload.
+func TestForwardSyncDoesNotCountOrCollectIgnoredBlock(t *testing.T) {
 	cfg, _, block, _ := newForwardSyncPersistenceFixture(t)
 	collector := &gloasCollectorTest{}
 	cfg.blockCollector = collector
 	block.Block.Slot = cfg.forkChoice.AnchorSlot()
+	initialProgress := block.Block.Slot - 1
 
-	progress, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
+	progress, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, initialProgress, true, []*cltypes.SignedBeaconBlock{block}, nil)
 	require.NoError(t, err)
 	require.Zero(t, collector.calls)
-	require.Equal(t, block.Block.Slot-1, progress)
+	require.Equal(t, initialProgress, progress)
 }
 
 func TestForwardSyncProgressWithMissingParent(t *testing.T) {
 	f := newAncestorLookupFixture(t)
 	start := f.parent.Block.Slot
 	first, _ := f.child(f.parent, start+1)
-	missing, _ := f.child(first, start+2)
-	orphan, _ := f.child(missing, start+3)
-	last, _ := f.child(first, start+4)
-	f.tickTo(last.Block.Slot)
+	missingParent, _ := f.child(first, start+2)
+	orphan, _ := f.child(missingParent, start+3)
+	connectedChild, _ := f.child(first, start+4)
+	f.tickTo(connectedChild.Block.Slot)
 
 	process := func(from uint64, blocks ...*cltypes.SignedBeaconBlock) uint64 {
 		t.Helper()
@@ -253,9 +254,11 @@ func TestForwardSyncProgressWithMissingParent(t *testing.T) {
 		require.NoError(t, err)
 		return progress
 	}
+	// The batches share fork choice. Once first is imported, connectedChild can build
+	// on it even though the orphan's parent is still missing.
 	require.Equal(t, start, process(start, orphan))
 	require.Equal(t, first.Block.Slot, process(start, first, orphan))
-	require.Equal(t, last.Block.Slot, process(first.Block.Slot, orphan, last))
+	require.Equal(t, connectedChild.Block.Slot, process(first.Block.Slot, orphan, connectedChild))
 }
 
 type cancelingBlockCollector struct {
