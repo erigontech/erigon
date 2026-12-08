@@ -23,12 +23,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/kv/kvcache"
-	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
-	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
-	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
@@ -46,14 +40,7 @@ const (
 
 func newGasLimitBenchmarkPool(b *testing.B) *TxPool {
 	b.Helper()
-	ctx := b.Context()
-	logger := log.New()
-	logger.SetHandler(log.DiscardHandler())
-	db := temporaltest.NewTestDB(b, datadir.New(b.TempDir()))
-	pool, err := New(ctx, make(chan Announcements, 1), mdbxtest.NewTestPoolDB(b), db, txpoolcfg.DefaultConfig,
-		kvcache.New(kvcache.DefaultCoherentConfig), chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, logger)
-	require.NoError(b, err)
-	pool.started.Store(true)
+	ctx, pool, _, _ := newTestPool(b)
 
 	addresses := make([]common.Address, gasLimitBenchmarkSenders)
 	var txns TxnSlots
@@ -71,10 +58,7 @@ func newGasLimitBenchmarkPool(b *testing.B) *TxPool {
 		binary.BigEndian.PutUint64(txn.IDHash[24:], uint64(i+1))
 		txns.Append(txn, addresses[i][:], true)
 	}
-	block := newBlockChangeForAccounts(common.Hash{1}, 0, addresses...)
-	block.PendingBlockBaseFee = gasLimitBenchmarkBaseFeeValue
-	block.BlockGasLimit = gasLimitBenchmarkBlockGas
-	block.ChangeBatch[0].BlockHeight = 1
+	block := gasLimitGuardBlock(1, gasLimitBenchmarkBlockGas, gasLimitBenchmarkBaseFeeValue, addresses...)
 	require.NoError(b, pool.OnNewBlock(ctx, block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 	reasons, err := pool.AddLocalTxns(ctx, txns)
 	require.NoError(b, err)
@@ -99,17 +83,12 @@ func BenchmarkOnNewBlockGasLimit(b *testing.B) {
 			b.ReportAllocs()
 
 			for b.Loop() {
-				b.StopTimer()
 				block.ChangeBatch[0].BlockHeight++
 				block.BlockGasLimit = gasLimitBenchmarkBlockGas
 				if name == "change" && block.ChangeBatch[0].BlockHeight%2 == 0 {
 					block.BlockGasLimit = gasLimitBenchmarkChangedGas
 				}
-				b.StartTimer()
-				err := pool.OnNewBlock(ctx, block, TxnSlots{}, TxnSlots{}, TxnSlots{})
-				b.StopTimer()
-				require.NoError(b, err)
-				b.StartTimer()
+				require.NoError(b, pool.OnNewBlock(ctx, block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 			}
 
 			require.Equal(b, gasLimitBenchmarkPending, pool.pending.Len())
