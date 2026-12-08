@@ -336,8 +336,8 @@ func withMissingAncestors(ctx context.Context, cfg *Cfg, batch *peers.PeeredObje
 	return append(ancestors, batch.Data...)
 }
 
-// fetchLinkedAncestors asks the peer for the slots from start below the orphan until what it
-// returned links the orphan's parent to a known block.
+// fetchLinkedAncestors requests slots from start through the slot before the orphan.
+// It returns the missing blocks once they connect the orphan to a block known to fork choice.
 func fetchLinkedAncestors(ctx context.Context, cfg *Cfg, peer string, orphan *cltypes.SignedBeaconBlock, start uint64) ([]*cltypes.SignedBeaconBlock, error) {
 	var fetched []*cltypes.SignedBeaconBlock
 	next, end := start, orphan.Block.Slot

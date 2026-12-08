@@ -134,6 +134,8 @@ func (b *BeaconRpcP2P) decodeBlocks(ctx context.Context, responses []responseDat
 			b.BanPeerForInvalidData(ctx, pid)
 			return nil, fmt.Errorf("%w: slot %d, decoded version %s", errBlockForkSchemaSlotMismatch, slot, responseChunk.Version())
 		}
+		// By-root requests have no slot range. For range requests, compare offsets
+		// because start + count can overflow uint64.
 		if rangeStart != nil && (slot < *rangeStart || slot-*rangeStart >= count) {
 			b.BanPeerForInvalidData(ctx, pid)
 			return nil, fmt.Errorf("%w: block slot %d outside requested range (start %d, count %d)", ErrInvalidResponse, slot, *rangeStart, count)
@@ -349,7 +351,8 @@ func (b *BeaconRpcP2P) SendBlobsSidecarByRangerReq(ctx context.Context, start, c
 	return b.sendBlobsSidecar(ctx, communication.BlobSidecarByRangeProtocolV1, data, count*b.beaconConfig.MaxBlobsPerBlockUpperBound())
 }
 
-// SendBeaconBlocksByRangeReq retrieves blocks range from beacon chain.
+// SendBeaconBlocksByRangeReq requests blocks for count slots beginning at start.
+// Empty slots are skipped. A block outside the range invalidates the whole response.
 func (b *BeaconRpcP2P) SendBeaconBlocksByRangeReq(ctx context.Context, start, count uint64) ([]*cltypes.SignedBeaconBlock, string, error) {
 	data, err := encodeBlocksByRangeRequest(start, count)
 	if err != nil {
@@ -358,7 +361,7 @@ func (b *BeaconRpcP2P) SendBeaconBlocksByRangeReq(ctx context.Context, start, co
 	return b.sendBlocksRequest(ctx, blocksByRangeTopic, data, &start, count)
 }
 
-// SendBeaconBlocksByRangeReqToPeer retrieves a blocks range from the given peer only.
+// SendBeaconBlocksByRangeReqToPeer requests blocks in the given slot range from the specified peer.
 func (b *BeaconRpcP2P) SendBeaconBlocksByRangeReqToPeer(ctx context.Context, pid string, start, count uint64) ([]*cltypes.SignedBeaconBlock, error) {
 	data, err := encodeBlocksByRangeRequest(start, count)
 	if err != nil {

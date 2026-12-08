@@ -29,12 +29,8 @@ import (
 // The stage transition function should skip ForwardSync and go directly to ChainTipSync.
 var ErrForwardSyncStale = errors.New("forward sync stale")
 
-// processDownloadedBlockBatches processes a batch of downloaded blocks.
-// It takes the highest block processed, a flag to determine if insertion is needed, a list of signed beacon blocks,
-// and a map of beacon block root -> envelope for GLOAS FULL blocks.
-// It returns the new highest block processed and an error if any.
+// processDownloadedBlockBatches imports blocks in slot order and returns the updated download cursor.
 func processDownloadedBlockBatches(ctx context.Context, logger log.Logger, cfg *Cfg, highestBlockProcessed uint64, shouldInsert bool, blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (newHighestBlockProcessed uint64, err error) {
-	// Pre-process the block batch to ensure that the blocks are sorted by slot in ascending order
 	slices.SortFunc(blocks, func(a, b *cltypes.SignedBeaconBlock) int {
 		return cmp.Compare(a.Block.Slot, b.Block.Slot)
 	})
@@ -80,11 +76,8 @@ func processDownloadedBlockBatches(ctx context.Context, logger log.Logger, cfg *
 				return newHighestBlockProcessed - 1, nil
 			}
 			if errors.Is(err, forkchoice.ErrMissingSegment) {
-				// Parent state not available — likely peer returned incomplete chain.
-				// Do NOT advance progress: return the initial highestBlockProcessed so the
-				// downloader retries from the same position with a (potentially different) peer.
-				// The 2-minute stale timeout in forwardSync will hand off to ChainTipSync
-				// if retries never succeed (e.g. all peers lack these blocks).
+				// Retry from the batch's original cursor when the parent state is missing.
+				// If retries make no progress, the stale timeout hands off to ChainTipSync.
 				logger.Debug("[Caplin] forward sync missing segment, will retry", "blockSlot", block.Block.Slot)
 				return highestBlockProcessed, nil
 			}
@@ -102,6 +95,7 @@ func processDownloadedBlockBatches(ctx context.Context, logger log.Logger, cfg *
 				return highestBlockProcessed, nil
 			}
 			if errors.Is(err, forkchoice.ErrNotFinalizedDescendant) {
+				// A later block in this batch may still connect to the finalized chain.
 				logger.Debug("[Caplin] forward sync: block not on finalized chain, skipping", "blockSlot", block.Block.Slot)
 				err = nil
 				continue
@@ -111,13 +105,14 @@ func processDownloadedBlockBatches(ctx context.Context, logger log.Logger, cfg *
 			return
 		}
 
+		// Fork choice can ignore a block at or below the finalized checkpoint or sync anchor
+		// without returning an error. A stored header confirms acceptance of this block root.
 		_, accepted := cfg.forkChoice.GetHeader(blockRoot)
 		if accepted {
 			newHighestBlockProcessed = max(newHighestBlockProcessed, block.Block.Slot)
 		}
 
-		// [New in Gloas:EIP7732] GLOAS blocks carry no execution payload in the body;
-		// the payload is delivered separately via a SignedExecutionPayloadEnvelope.
+		// From Gloas on, the execution payload arrives in a separate envelope.
 		if block.Version() >= clparams.GloasVersion {
 			if env, ok := envelopes[blockRoot]; ok {
 				if err = processDownloadedGloasEnvelope(ctx, logger, cfg.forkChoice, cfg.blockCollector, block.Block, blockRoot, env, shouldInsert, shouldValidateForwardSyncPayload(cfg, shouldInsert), false); err != nil {
@@ -126,7 +121,7 @@ func processDownloadedBlockBatches(ctx context.Context, logger log.Logger, cfg *
 			}
 		}
 
-		// Dump state periodically for restart checkpoints.
+		// Overlapping batches can repeat blocks. Skip the restart checkpoint if the header was already on disk.
 		if !hasSignedHeaderInDB && block.Block.Slot%(cfg.beaconCfg.SlotsPerEpoch*2) == 0 {
 			var st *state.CachingBeaconState
 			st, err = cfg.forkChoice.GetStateAtBlockRoot(blockRoot)
@@ -242,10 +237,7 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 		downloader.SetHTTPFallbackURL(urls[0])
 	}
 
-	// Initialize the slot to download from the finalized checkpoint
 	currentSlot.Store(startSlot)
-
-	// Always start from the current finalized checkpoint
 	downloader.SetHighestProcessedSlot(currentSlot.Load())
 	downloader.SetMinSlot(startSlot)
 	downloader.SetCurrentSlotSampler(cfg.ethClock.GetCurrentSlot)
@@ -258,10 +250,8 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 			return highestSlotProcessed, err
 		}
 		currentSlot.Store(highestSlotProcessed)
-		// Update advertised status so peers don't disconnect us for being too far behind.
-		// Use the actual head root (not the finalized root) so headRoot corresponds to
-		// headSlot. Peers like Lighthouse penalize us when headRoot maps to a slot far
-		// below headSlot ("useless peer").
+		// Keep peers up to date as we catch up. During replay, the highest-seen root
+		// can belong to a later slot than this batch reached.
 		if highestSlotProcessed > initialHighestSlotProcessed {
 			fc := cfg.forkChoice.FinalizedCheckpoint()
 			headRoot := cfg.forkChoice.HighestSeenRoot()
