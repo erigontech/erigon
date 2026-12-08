@@ -265,8 +265,9 @@ func TestBlockTestViewPathRejectsParentState(t *testing.T) {
 }
 
 func TestBlockTestViewPathKeepsCommittedHeadAtParent(t *testing.T) {
+	post := postStateJSON(committedPostState(t))
 	for name, edit := range map[string]func(fixture, block map[string]any){
-		"post-state":    func(fixture, block map[string]any) {},
+		"post-state":    func(fixture, block map[string]any) { fixture["postState"] = post },
 		"no post-state": func(fixture, block map[string]any) { delete(fixture, "postState") },
 	} {
 		t.Run(name, func(t *testing.T) {
