@@ -451,6 +451,51 @@ So the shape is: anchor each promotion while the range is fresh, inside the
 window; keep the accumulated series as the permanent record; and let a newcomer
 verify the series against chain history rather than against a peer's good word.
 
+#### Keyed nonces, and discharging the model's one assumption
+
+[EIP-8250](https://eips.ethereum.org/EIPS/eip-8250), *Keyed Nonces for Frame
+Transactions*, replaces a frame transaction's single sender nonce with
+`(nonce_keys, nonce_seq)`. An empty key set selects the legacy account nonce;
+each key selects an independent protocol-managed sequence in a `NONCE_MANAGER`
+contract, and **transactions whose key sets do not overlap are
+replay-independent**.
+
+Two uses, and the second matters more.
+
+**Independent anchor streams from one sender.** If issuers anchor from a shared
+address, or one publisher anchors several streams, a single linear nonce
+serialises them: one delayed anchor blocks every later one. Keyed nonces give
+each stream its own domain. This is the relayer-shaped case the EIP names.
+
+**At-most-once anchoring, which discharges an assumption rather than adding a
+feature.** The EIP ties nonce consumption to the payment-approval step, so that
+*if validation requires every selected key to be unused, successful inclusion
+makes all selected keys used, regardless of whether later frames revert*. That
+is a nullifier: a protocol-level spent-once guarantee.
+
+Choose the key to be derived from `(issuer, coordinate)` and the guarantee
+becomes exactly the rule the quorum model assumes but cannot prove —
+`Ledger.disjoint_at_coord`, that two bindings at one coordinate share no voter,
+which `SOUNDNESS.md` lists under gap A2 as **assumed from the one-vote-per-issuer
+rule, not proved from any counting code**. With a keyed nonce the rule stops
+being a convention the publishers are trusted to follow and becomes a condition
+of inclusion: a second vote by the same issuer for the same coordinate cannot be
+included at all.
+
+That is the most useful thing either EIP offers us. It moves the model's one
+load-bearing assumption out of the trusted set.
+
+Caveats, and they are heavier here than for the recent roots:
+
+- **Draft, with a deeper dependency stack** — it requires EIP-7928, 7976, 8037,
+  8038 and 8141. Anything resting on it inherits all of them.
+- **It preserves EIP-8141's limit of one pending frame transaction per sender in
+  the public mempool**, so the gain is replay-independence rather than unbounded
+  parallel submission.
+- **The spent-once property is opt-in**: it holds only where validation requires
+  the selected keys to be unused, so the archive would have to be written to
+  demand it.
+
 #### A breaking format change needs an alternate quorum
 
 The incremental mechanism presumes **freshness**: a range is voted on while it

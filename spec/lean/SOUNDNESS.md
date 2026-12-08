@@ -25,7 +25,7 @@ mean. Each link is an assumption, and each is named below.
 | ID | Risk | What is in place | Applies to |
 |----|------|------------------|------------|
 | A1 | A definition does not match the written spec | Each definition names the requirement it encodes (R4–R9, §5, the 2026-11-16 and 2026-11-29 answers). Where the written material was inconsistent, the contradiction is recorded in `README.md` rather than resolved silently | P A E I |
-| A2 | A theorem holds only under a hypothesis | Stated per theorem. The load-bearing one is `Ledger.disjoint_at_coord`: that two bindings at one coordinate share no voter. It is **assumed from the one-vote-per-issuer rule, not proved from any counting code** | P A |
+| A2 | A theorem holds only under a hypothesis | Stated per theorem. The load-bearing one is `Ledger.disjoint_at_coord`: that two bindings at one coordinate share no voter. It is **assumed from the one-vote-per-issuer rule, not proved from any counting code**. EIP-8250 keyed nonces are a candidate discharge: a key derived from `(issuer, coordinate)` makes a second vote uninc­ludable rather than merely discouraged | P A |
 | A3 | The model is too abstract to carry its conclusions across | A coordinate is a kind and a range; a binding's hash is a `String`; there is no version, no compression, no path. Conclusions transfer only as far as real names and hashes behave as modelled | A E I |
 | **B1** | **The running code is not checked against the model** | **Nothing.** No trace, no conformance check, no shared vocabulary at runtime | E |
 | B2 | A model definition drifts from the code it describes | Nothing automatic. The model was written from the code and the docs on one day and will rot | E |
