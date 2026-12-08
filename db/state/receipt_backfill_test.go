@@ -135,10 +135,11 @@ func TestReceiptBackfillPreservesSparseLiveValues(t *testing.T) {
 	require.NoError(t, rawtemporaldb.AppendReceiptMetadata(doms.AsPutDel(tx), 1, 17, 131072, 3))
 	logKey := rawtemporaldb.LogIndexAfterTxKey
 	require.NoError(t, doms.DomainPut(kv.ReceiptDomain, tx, logKey, []byte{3}, end, nil))
+	require.NoError(t, doms.DomainPut(kv.ReceiptDomain, tx, logKey, []byte{5}, end+1, nil))
 	require.NoError(t, doms.DomainPut(kv.ReceiptDomain, tx, logKey, []byte{4}, 16, nil))
 	var original changeset.StateChangeSet
 	original.Diffs[kv.ReceiptDomain].DomainUpdate(logKey, 2, []byte{1})
-	original.Diffs[kv.ReceiptDomain].DomainUpdate(logKey, 3, []byte{3})
+	original.Diffs[kv.ReceiptDomain].DomainUpdate(logKey, 3, []byte{5})
 	account := common.Address{1}
 	original.Diffs[kv.CodeDomain].DomainUpdate(account[:], 2, []byte{5})
 	require.NoError(t, changeset.WriteDiffSet(tx, 2, head, &original))
@@ -155,11 +156,20 @@ func TestReceiptBackfillPreservesSparseLiveValues(t *testing.T) {
 	require.NoError(t, doms.Commit(ctx, tx, func(kv.RwTx) error { return batch.Finish(ctx, blocks) }))
 
 	require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
-		for _, tc := range []struct{ at, gas, blobGas uint64 }{{end, 42, 262144}, {end + 1, 17, 131072}, {target, 17, 131072}} {
-			gas, blobGas, _, err := rawtemporaldb.ReceiptAsOf(tx, tc.at)
+		for _, tc := range []struct {
+			at, gas, blobGas uint64
+			logIndex         uint32
+		}{
+			{end, 42, 262144, 3},
+			{end + 1, 17, 131072, 3},
+			{end + 2, 17, 131072, 5},
+			{target, 17, 131072, 4},
+		} {
+			gas, blobGas, logIndex, err := rawtemporaldb.ReceiptAsOf(tx, tc.at)
 			require.NoError(t, err)
 			require.Equal(t, tc.gas, gas, "before tx %d", tc.at)
 			require.Equal(t, tc.blobGas, blobGas, "before tx %d", tc.at)
+			require.Equal(t, tc.logIndex, logIndex, "before tx %d", tc.at)
 		}
 		rows, err := tx.Debug().TraceKey(kv.ReceiptDomain, rawtemporaldb.LogIndexAfterTxKey, end, end+1)
 		require.NoError(t, err)
@@ -178,12 +188,40 @@ func TestReceiptBackfillPreservesSparseLiveValues(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, found)
 		var want kv.DomainDiff
-		want.DomainUpdate(logKey, 3, []byte{3})
+		want.DomainUpdate(logKey, 3, []byte{5})
 		want.DomainUpdate(logKey, 2, []byte{3}) // The first live write now repeats the replayed value.
 		want.DomainUpdate(rawtemporaldb.CumulativeGasUsedInBlockKey, 2, []byte{42})
 		want.DomainUpdate(rawtemporaldb.CumulativeBlobGasUsedInBlockKey, 2, binary.AppendUvarint(nil, 262144))
 		require.Equal(t, want.GetDiffSet(), diff[kv.ReceiptDomain])
 		require.Equal(t, original.Diffs[kv.CodeDomain].GetDiffSet(), diff[kv.CodeDomain])
+		return nil
+	}))
+}
+
+func TestReceiptBackfillClearsStaleStepValues(t *testing.T) {
+	const stepSize, target = 5, 10
+	ctx := t.Context()
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(stepSize))
+	blocks := freezeblocks.NewBlockReader(db.(freezeblocks.HasBlockFiles).DebugBlockFiles())
+	tx, doms := temporaltest.NewTestTxSD(t, db)
+	require.NoError(t, doms.DomainPut(kv.ReceiptDomain, tx, rawtemporaldb.LogIndexAfterTxKey, []byte{7}, stepSize+1, nil))
+	require.NoError(t, doms.Commit(ctx, tx))
+
+	// Both steps replay the same log index, so the second step has no new row to overwrite the stale one.
+	for _, end := range []uint64{stepSize, target} {
+		tx, doms = temporaltest.NewTestTxSD(t, db)
+		batch, err := state.BeginReceiptBackfill(tx, []kv.Domain{kv.ReceiptDomain}, target)
+		require.NoError(t, err)
+		require.NoError(t, batch.Replace(ctx, end, target))
+		putter := batch.WriterForBlock(doms, tx, 1, common.Hash{1})
+		require.NoError(t, rawtemporaldb.AppendReceiptMetadata(putter, 3, 21_000, 0, batch.FirstTxNum()+1))
+		require.NoError(t, doms.Commit(ctx, tx, func(kv.RwTx) error { return batch.Finish(ctx, blocks) }))
+	}
+
+	require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		_, _, logIndex, err := rawtemporaldb.ReceiptAsOf(tx, target)
+		require.NoError(t, err)
+		require.EqualValues(t, 3, logIndex)
 		return nil
 	}))
 }

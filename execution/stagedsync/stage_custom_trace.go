@@ -244,6 +244,8 @@ type customTraceRange struct {
 	receipts           *dbstate.ReceiptBackfill
 }
 
+const maxIndexReplayBlocksPerBatch = 50_000
+
 // Choose the batch in the transaction that will replace its data. While receipts
 // still need replay, batches end at a step boundary or the current execution tip.
 // When only indexes remain, batches use a block limit.
@@ -295,7 +297,7 @@ func (cfg CustomTraceCfg) prepareCustomTraceRange(ctx context.Context, tx kv.Tem
 	if receiptFrom < b.target {
 		b.end = b.from + min(size-b.from%size, b.target-b.from)
 	} else {
-		lastBlock := min(head, b.fromBlock+50_000-1)
+		lastBlock := min(head, b.fromBlock+maxIndexReplayBlocksPerBatch-1)
 		last, err := reader.Max(ctx, tx, lastBlock)
 		if err != nil {
 			return b, err

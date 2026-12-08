@@ -82,8 +82,8 @@ func TestAggregatorBuildKeepsBackfilledReceiptVisible(t *testing.T) {
 			receipts: []snapshotTestEntry{{key: 2, txNum: 1}, {key: 1, txNum: stepSize}},
 		},
 		{
-			name: "backfilled_receipt_cache", domain: kv.RCacheDomain,
-			receipts: []snapshotTestEntry{{key: 0, txNum: 1}},
+			name: "receipt_cache_with_older_value_after_history_prune", domain: kv.RCacheDomain,
+			receipts: []snapshotTestEntry{{key: 0, txNum: 1}, {key: 0, txNum: stepSize}},
 		},
 		{
 			name: "receipt_at_start_of_build_step", domain: kv.ReceiptDomain,
@@ -484,24 +484,27 @@ func TestReceiptReservationStopsAtPublishableStep(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		unaligned  bool
+		fileless   bool
 		collateTo  uint64
 		receiptEnd uint64
 		cacheEnd   uint64
 	}{
-		{"pending_aligned_cache", false, collateAll, 30, 30},
-		{"pending_unaligned_cache", true, collateAll, 90, 30},
-		{"incomplete_final_step", true, 28, 20, 20},
-		{"last_transaction_of_step", true, 29, 30, 30},
+		{name: "pending_aligned_cache", collateTo: collateAll, receiptEnd: 30, cacheEnd: 30},
+		{name: "pending_fileless_cache", fileless: true, collateTo: collateAll, receiptEnd: 90, cacheEnd: 0},
+		{name: "pending_unaligned_cache", unaligned: true, collateTo: collateAll, receiptEnd: 90, cacheEnd: 30},
+		{name: "incomplete_final_step", unaligned: true, collateTo: 28, receiptEnd: 20, cacheEnd: 20},
+		{name: "last_transaction_of_step", unaligned: true, collateTo: 29, receiptEnd: 30, cacheEnd: 30},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			db, agg := testDbAndAggregatorv3(t, size)
-			agg.EnableDomain(kv.RCacheDomain)
+			agg.d[kv.RCacheDomain].Enabled = !tc.fileless
 			if tc.unaligned {
 				defer agg.Unalign(kv.RCacheDomain)()
 			}
 			require.NoError(t, agg.BuildFiles2(ctx, db, 0, 1, collateAll, false))
 			agg.JoinFileJobs()
+			agg.EnableDomain(kv.RCacheDomain)
 			require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
 				return saveReceiptBackfillProgress(tx, kv.RCacheDomain, 36, 100)
 			}))
@@ -541,6 +544,8 @@ func TestLateFirstReceiptSnapshotProtectsWriters(t *testing.T) {
 		require.ErrorContains(t, writeSnapshotTestValues(ctx, db, before.d[domain], snapshotTestEntry{2, txNum}), "snapshot already covers")
 	}
 	next := snapshotTestEntry{2, 30}
+	err := writeSnapshotTestValues(ctx, db, before.d[domain], snapshotTestEntry{2, 29}, next)
+	require.ErrorContains(t, err, "cannot write receipt step 2", "the earliest write in the batch is frozen")
 	require.NoError(t, writeSnapshotTestValues(ctx, db, before.d[domain], next))
 	// Downloaded receipt files have no local build reservation.
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {

@@ -45,9 +45,9 @@ func saveReceiptBackfillProgress(tx kv.Putter, domain kv.Domain, next, target ui
 	return tx.Put(kv.TblPruningValsProg, receiptBackfillKey[domain], encodeRange(next, target))
 }
 
-// ResetReceiptBackfill releases the selected domains' reservations and clears undo
-// after each domain's contiguous value files. Replay can skip these files even
-// when a lagging domain hides them from readers during reset.
+// ResetReceiptBackfill releases each selected domain's reservation and clears undo
+// beyond its contiguous value files. Reset preserves undo for files hidden by a
+// lagging domain. Replay may rebuild their receipts in MDBX if the files remain hidden.
 func ResetReceiptBackfill(ctx context.Context, tx kv.TemporalRwTx, domains []kv.Domain) error {
 	first := make(map[kv.Domain]kv.Step, len(domains))
 	for _, domain := range domains {

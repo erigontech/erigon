@@ -192,7 +192,7 @@ func TestCustomTraceResetKeepsUndoForHiddenReceiptFile(t *testing.T) {
 
 	for _, resetCache := range []bool{false, true} {
 		require.NoError(t, stagedsync.StageCustomTraceReset(ctx, db, stagedsync.Produce{ReceiptDomain: true, RCacheDomain: resetCache}))
-		require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
+		require.NoError(t, db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
 			diff, found, err := changeset.ReadDiffSet(tx, 1, hash)
 			require.NoError(t, err)
 			require.True(t, found)
@@ -201,6 +201,9 @@ func TestCustomTraceResetKeepsUndoForHiddenReceiptFile(t *testing.T) {
 				require.Empty(t, diff[kv.RCacheDomain], "the receipt cache file was removed")
 			} else {
 				require.Equal(t, undo.Diffs[kv.RCacheDomain].GetDiffSet(), diff[kv.RCacheDomain])
+				replay, err := dbstate.BeginReceiptBackfill(tx, []kv.Domain{kv.ReceiptDomain}, 2*size)
+				require.NoError(t, err)
+				require.Equal(t, visibleEnd, replay.FirstTxNum(), "receipt-only replay must rebuild the hidden range")
 			}
 			return nil
 		}))
