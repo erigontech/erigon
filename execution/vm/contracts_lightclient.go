@@ -1,3 +1,19 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
 package vm
 
 import (
@@ -5,7 +21,7 @@ import (
 	"errors"
 	"fmt"
 
-	params2 "github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	v1 "github.com/erigontech/erigon/execution/vm/lightclient/v1"
 )
 
@@ -45,11 +61,11 @@ func decodeTendermintHeaderValidationInput(input []byte) (*v1.ConsensusState, *v
 }
 
 // tmHeaderValidate implemented as a native contract. Used to validate the light
-// client's new header for tendermint v0.31.12 and its compatible version.type tmHeaderValidate struct{}
+// client's new header for tendermint v0.31.12 and its compatible version.
 type tmHeaderValidate struct{}
 
 func (c *tmHeaderValidate) RequiredGas(input []byte) uint64 {
-	return params2.TendermintHeaderValidateGas
+	return params.TendermintHeaderValidateGas
 }
 
 func (c *tmHeaderValidate) Run(input []byte) (result []byte, err error) {
@@ -107,7 +123,7 @@ func (c *tmHeaderValidate) Name() string {
 type iavlMerkleProofValidate struct{}
 
 func (c *iavlMerkleProofValidate) RequiredGas(input []byte) uint64 {
-	return params2.IAVLMerkleProofValidateGas
+	return params.IAVLMerkleProofValidateGas
 }
 
 // input:
