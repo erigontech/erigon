@@ -1,0 +1,70 @@
+# Spec terms to code, with level of support
+
+Spec vocabulary is free to differ from the code's, **provided this table
+exists**. Each row names a spec concept, where it lives in the implementation,
+and how far the implementation goes.
+
+## Levels
+
+| Level | Means |
+| --- | --- |
+| **full** | implemented and used on the production path |
+| **partial** | used on some paths and not others, or on one axis of two |
+| **unwired** | implemented, but no production caller |
+| **implicit** | the behaviour exists, but not as a named concept that can be reasoned about |
+| **absent** | not present |
+
+Every level below was checked on 2026-12-08 against
+`feat/snapshot-flow-app-integration`. A row marked *unverified* is a reading
+that has not been confirmed by grep, and should be treated as a question.
+
+## Inner workflow — one node's file sets
+
+| Spec concept | In the code | Level | Note |
+| --- | --- | --- | --- |
+| file set as the unit | `snapshot.Inventory`, `set.go` | **unwired** | all eleven verbs exist; **no production caller**. Actors are issued in `flow/orchestrator.go` and `ops/merge.go` and used only as a `ProducedBy` tag and a log key |
+| Establish / Add / Publish | `Inventory.Establish`, `.AddMember`, `.PublishSet` | **unwired** | 0 callers each |
+| Retire / Invalidate / Finish | `Inventory.Retire`, `.Invalidate`, `.FinishSet` | **unwired** | 0 callers each |
+| hold a generation (R8) | `Inventory.OpenSet` / `.CloseSet`; separately the aggregator's visible-file generations | **partial** | the aggregator does bind readers to a visible set; `SetHold` itself has 0 callers |
+| no rewrite under a reader (R7) | `Downloader` invalidation sweeps accessors with the primary | **partial** | correct where it runs; nothing stops a *producer* writing a name a reader holds |
+| ownership of a coordinate | `dumpRange`: `ComingByDownload`, `publishedByManifest` | **partial** | retire asks about data names, the index builder asks about index names, **merge paths and `db/state` ask nothing** |
+| atomic establish/destroy (R4/R5) | `setmodel` refuses 11 of 11 scenarios; `Inventory` likewise | **unwired** | holds in the model and in the `Inventory`; production does not go through either |
+
+## Outer workflow — agreement across nodes
+
+| Spec concept | In the code | Level | Note |
+| --- | --- | --- | --- |
+| catalogue | `CanonicalView`, `canonical_view.go` | **full** | tally keyed `{name, hash}`, promotion latched, state persisted by `MarshalState` / `RestoreState` |
+| offer | `chain.v2.<enr-fp>.<gen>.toml` | **full** | generated from inventory, then atomic-set, servable and retention gates |
+| has quorum (a tally) | `CanonicalView.quorum()`, `Observe` | **full** | denominator is the whole issuer population |
+| **roster** (agreed population) | — | **absent** | `issuers` is filled by whoever has been `Observe`d, so the denominator is **discovered, not agreed** |
+| roster change as a protocol act | — | **absent** | nothing enacts, bounds or records a population change |
+| canonical (latched, adopted) | `CanonicalView.promoted` | **full** | monotonic within a chain, persisted |
+| demotion, subordinate to consensus | `Demote`, `DemoteByRewindPredicate`, one caller on `CanonicalHeadRewound` | **partial** | **block axis only**; the predicate returns false for state-domain files, whose step ranges need a step-to-block binding |
+| no tiebreak on a split vote | `promoted` requires the floor; no ordering consulted | **full** | |
+| retirement rule (old set goes when the new has quorum) | — | **absent** | recorded as residual in the 2026-11-16 answers; now stated in `Quorum.lean` |
+| availability | — | **absent** | no notion of how many nodes serve a coordinate, and no floor for it |
+
+## Tiers
+
+| Spec concept | In the code | Level | Note |
+| --- | --- | --- | --- |
+| hot to colder (demotion) | `BlockRetire` / `DumpBlocks`, then prune via `CanDeleteTo` | **full** | this is what Erigon calls retire |
+| colder to hot (promotion) | `StateCache`, admitted under `ForbidVisibilityLowering` | **full in code, off under test** | `UseStateCache` defaults true; **every soak launcher sets `USE_STATE_CACHE=false`**, so the guard is not armed in the soak |
+| invalidation cascades upward | `visibilityLoweringForbidden` panics if a cold frontier lowers | **partial** | it *detects* the violation; nothing invalidates already-promoted entries |
+| remote tier as a fill source | downloader, web seeds, torrents | **full** | |
+| remote tier as a **read** tier | — | **absent** | Otto is the work in progress |
+| sub-file range commitment | — | **absent** | `proof_root` is the state-trie root recorded inside a file, checked against a header's `stateRoot`: a state anchor, not a commitment over file content |
+| a miss is not a value | — | **absent** | `readCodeSize` returns 0 for an absent account, which is what a codeless account returns. This is how the 2026-12-08 visibility collapse surfaced as an EIP-7002 consensus error |
+
+## What the table says
+
+Three clusters stand out, and they are the agenda rather than a complaint.
+
+- **The inner workflow is specified, modelled and unwired.** That is one change,
+  not many: route the producers through the verbs.
+- **The outer workflow's population is discovered.** Agreement is implemented
+  over a denominator nobody agreed, which is the gap `Roster.lean` describes.
+- **Three things are simply absent** and are the next design work: a readable
+  remote tier, a commitment at sub-file granularity, and a read path that can
+  say "missing" instead of returning a zero.

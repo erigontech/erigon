@@ -133,6 +133,14 @@ before anything else.
 | `high_water_blocks_shrink_promotion` | with the barrier, departures promote nothing new |
 | `high_water_can_freeze_a_smaller_quorum` | and the barrier's cost, proved rather than asserted |
 
+## Mapping to the code
+
+[`MAPPING.md`](MAPPING.md) is the condition on all of the above: spec
+vocabulary may differ from the code's, provided every term maps to something in
+the implementation with a stated **level of support** — full, partial, unwired,
+implicit or absent. It is the table to read before citing any term here as
+describing what Erigon does.
+
 ## Soundness, and what is borrowed
 
 [`SOUNDNESS.md`](SOUNDNESS.md) says what these proofs establish and what
