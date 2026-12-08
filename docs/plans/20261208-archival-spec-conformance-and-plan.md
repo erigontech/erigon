@@ -68,39 +68,48 @@ never emits them is visibly non-conformant, however green its tests are.
 
 ## 4. What the spec already decides, that we had been treating as open
 
-**Does a name determine its bytes?** No — and that is deliberate. R7 and R8 are
-written in terms of *generations*: one coordinate may have successive
-generations with different bytes, and the rule is that a reader is pinned to
-one. So a re-retire producing bytes that differ from the publisher's is **not**
-a violation. Measured on the soak datadir: a locally retired file holds exactly
-the records canonical holds — headers 10000 against 10000, transactions 284456
-against 284456 — and is 1.7 to 1.9 times larger, because canonical is the
-publisher's compression and a local build does not reproduce it.
+**Does a name determine its bytes?** It must, and today it does not. The
+compressor itself is deterministic - measured byte-identical across repeated
+runs and across worker counts of 1, 4 and 8 - so every difference below is a
+difference of *inputs or settings*, not of the compressor.
 
-What *would* violate the spec is publishing a local generation under a
-published name, or letting a reader straddle two. The `chain.toml` self-check
-reporting "28 entries diverge from canonical (retire bug)" is therefore
-misnamed: divergence between generations is legal, and the question it should
-be asking is which generation is advertised.
+One coordinate holding one set of records can be written three ways:
 
-**But the answer differs between a set's members, and that is new.** A primary
-is not reproducible: its bytes come out of the compressor, and a local build
-does not reproduce the publisher's. An accessor now is — `0a170d6aa5` made the
-transactions indexes read the datadir salt, which was the last builder drawing
-a random one, and that salt is distributed with the snapshots rather than
-generated locally. So every accessor is a function of the primary it indexes
-and a value the whole population shares.
+| producer | bytes, for 316110 words of hoodi transactions |
+| --- | --- |
+| a direct dump of a range under `Erigon2MergeLimit` | 57,883,754 - **uncompressed** |
+| the same words under the dump path's `BlockCompressCfg` | 34,269,745 |
+| the same words under the merge path's `seg.DefaultCfg` | 33,372,847 |
 
-That asymmetry decides what a comparison between two nodes can mean. Comparing
-primaries can never agree and should not be attempted. Comparing accessors can
-agree, and a disagreement is then real information: either the primaries differ
-or the salts do. It also means an **accessor** can be content-addressed while
-the set it belongs to cannot, so if any member of a set is to carry a hash in
-the catalogue, the accessors are the members that can.
+Two separate causes:
 
-It does not settle whether accessors *should* be compared, or built locally
-inside a published range at all. It settles that the comparison is now capable
-of a meaningful answer, which it was not before.
+- **The compress decision depends on assembly granularity.** `dumpRange` sets
+  `noCompress` for any range shorter than `Erigon2MergeLimit` (100,000) and
+  writes it with `AddUncompressedWord`. A 10,000-block range dumped directly is
+  therefore uncompressed, while the same range assembled by merging 1,000-block
+  files is compressed, because the merger does not apply that rule. Published
+  hoodi granularity is 10,000 blocks, so both producers write files that are
+  kept, not short-lived.
+- **The two paths use different settings.** The dump compresses with
+  `BlockCompressCfg` (MinPatternScore 1000, MinPatternLen 8, MaxDictPatterns
+  16K); the merger compresses with `seg.DefaultCfg` (1024, 5, 64K). Same words,
+  different bytes.
+
+The publisher's canonical file is 33,372,847 bytes, which the merge settings
+reproduce exactly, so the canonical set is the merger's output. A locally
+retired file of the same range was 57,883,754 - the 1.7 to 1.9 times larger
+figure recorded earlier, which is this and not "a local build does not
+reproduce the publisher's compression".
+
+So the earlier reading was wrong in both directions. Divergence between
+generations is legal under R7 and R8, but that licence was being used to excuse
+a file whose bytes depend on which code path assembled it. **Determinism of the
+bytes written for a given name is a requirement**, and the fix is to key both
+the compress decision and the settings to the file's type and coordinate - what
+its name already says - rather than to the producer that happened to run. Until
+then the `chain.toml` comparison cannot distinguish a real divergence from an
+assembly difference, which is the sense in which its "retire bug" message
+misleads.
 
 ## 5. The one thing the spec does not settle
 
