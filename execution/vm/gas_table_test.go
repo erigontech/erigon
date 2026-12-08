@@ -1039,9 +1039,9 @@ func TestRepeatedCallMatchesCallWithoutCalleeMemo(t *testing.T) {
 		},
 	}
 	readSlot0 := []byte{byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.POP)}
-	run := func(t *testing.T, op vm.OpCode, callees ...accounts.Address) (mdgas.MdGas, []string) {
+	run := func(t *testing.T, op vm.OpCode, targets ...accounts.Address) (mdgas.MdGas, []string) {
 		var code []byte
-		for _, callee := range callees {
+		for _, callee := range targets {
 			code = append(code, byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0))
 			if op == vm.CALL || op == vm.CALLCODE {
 				code = append(code, byte(vm.PUSH0))
@@ -1139,4 +1139,47 @@ func TestRepeatedCallRunsAdoptedAndRestoredCode(t *testing.T) {
 	}
 	require.Equal(t, uint64(2), slot(1), "the first and the third CALL run the original code")
 	require.Equal(t, uint64(1), slot(2), "the second CALL runs the adopted code")
+}
+
+// Before Cancun a self-destructed callee keeps its code and storage until the transaction ends, so a
+// repeated CALL runs it again whether or not another call sits between the two.
+func TestRepeatedCallAfterPreCancunSelfDestruct(t *testing.T) {
+	t.Parallel()
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.CancunTime, cfg.PragueTime, cfg.OsakaTime, cfg.AmsterdamTime, cfg.BogotaTime = nil, nil, nil, nil, nil
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	target := accounts.InternAddress(common.HexToAddress("0x2000"))
+	other := accounts.InternAddress(common.HexToAddress("0x2001"))
+	vmctx := evmtypes.BlockContext{
+		CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
+		Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
+			return nil
+		},
+	}
+	// Increments slot 0, then self-destructs.
+	selfDestructing := []byte{byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.PUSH1), 1, byte(vm.ADD), byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.PUSH0), byte(vm.SELFDESTRUCT)}
+	for _, targets := range [][]accounts.Address{{target, target}, {target, other, target}} {
+		t.Run(fmt.Sprint(len(targets)), func(t *testing.T) {
+			var code []byte
+			for _, a := range targets {
+				v := a.Value()
+				code = append(code, byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH2), v[18], v[19], byte(vm.GAS), byte(vm.CALL), byte(vm.POP))
+			}
+			s := seedState(t, vmctx.Rules(cfg), func(seed *state.TransactionState) {
+				require.NoError(t, seed.CreateAccount(caller, true))
+				require.NoError(t, seed.SetCode(caller, code, tracing.CodeChangeUnspecified))
+				require.NoError(t, seed.CreateAccount(target, true))
+				require.NoError(t, seed.SetCode(target, selfDestructing, tracing.CodeChangeUnspecified))
+				require.NoError(t, seed.CreateAccount(other, true))
+				require.NoError(t, seed.SetCode(other, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+			})
+			defer s.Close()
+			evm := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, cfg, vm.Config{})
+			_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
+			require.NoError(t, err)
+			v, err := s.GetState(target, accounts.ZeroKey)
+			require.NoError(t, err)
+			require.Equal(t, uint64(2), v.Uint64())
+		})
+	}
 }
