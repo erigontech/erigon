@@ -75,23 +75,16 @@ func validationEpochBound(headState *state.CachingBeaconState, headRoot common.H
 }
 
 // inGossipSlotWindow applies the [IGNORE] slot window that beacon_attestation_{subnet_id} and beacon_aggregate_and_proof
-// share, with both ends widened by MAXIMUM_GOSSIP_CLOCK_DISPARITY. Before Deneb the slot must be within the last
-// ATTESTATION_PROPAGATION_SLOT_RANGE slots. From Deneb (EIP-7045) the slot must not be in the future and its epoch must
-// be the current or the previous one. The rule follows the fork of the current epoch, because the spec defines it
-// relative to the current time.
+// share, with both ends widened by MAXIMUM_GOSSIP_CLOCK_DISPARITY. eth_clock.AttestationGossipWindowEnded decides the
+// end, which the aggregation pool also uses to prune.
 func inGossipSlotWindow(beaconCfg *clparams.BeaconChainConfig, netCfg *clparams.NetworkConfig, clock eth_clock.EthereumClock, slot uint64) bool {
 	now := clock.Now()
 	disparity := time.Duration(netCfg.MaximumGossipClockDisparity)
-	genesis := clock.GetSlotTime(0)
-	// The slot must start by now + disparity. Comparing slot numbers keeps GetSlotTime below from overflowing.
-	if now.Add(disparity).Before(genesis) || slot > clock.GetSlotByTime(now.Add(disparity)) {
+	// The slot must start by now + disparity.
+	if now.Add(disparity).Before(clock.GetSlotTime(0)) || slot > clock.GetSlotByTime(now.Add(disparity)) {
 		return false
 	}
-	currentSlot := uint64(0)
-	if now.After(genesis) {
-		currentSlot = clock.GetSlotByTime(now)
-	}
-	return !now.Add(-disparity).After(clock.GetSlotTime(clparams.GossipSlotWindowEndSlot(beaconCfg, netCfg, slot, currentSlot)))
+	return !eth_clock.AttestationGossipWindowEnded(beaconCfg, netCfg, clock, now, slot)
 }
 
 func beaconCommittee(
