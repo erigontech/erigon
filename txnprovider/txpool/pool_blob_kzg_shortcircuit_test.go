@@ -838,8 +838,9 @@ func TestRemoteBlobCopyAfterLocalSubmission(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, testforks.Forks["Cancun"])
-			// A local insertion crosses both limits. The account limit stays
-			// soft for the next ordinary input, and a copy needs no new blobs.
+			// A valid local blob takes the sender over both limits. A remote copy
+			// needs new blob slots unless the original is still pooled. Crossing
+			// the account limit alone does not penalize the later ordinary input.
 			pool.cfg.AccountSlots, pool.cfg.BlobSlots = 0, 0
 			local, replay := makeBlobSlot(0x42, tc.badLocal), makeBlobSlot(0x42, tc.badRemote)
 			local.Txn.(*types.BlobTx).GasLimit = 100_000
@@ -891,7 +892,7 @@ func submitRemoteBatchExpectingKicks(t *testing.T, pool *TxPool, batch TxnSlots,
 	pool.AddRemoteTxns(t.Context(), batch, peer, sentry)
 	reasons, err := pool.processRemoteBatch(t.Context())
 	require.NoError(t, err)
-	synctest.Wait() // Peer kicks are dispatched outside the pool lock.
+	synctest.Wait() // The pool sends peer penalties asynchronously.
 	return reasons
 }
 

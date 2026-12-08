@@ -556,6 +556,8 @@ func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, un
 	view := admissionView{state: cacheView}
 	for i, txn := range ordinary.Txns {
 		a := txnAdmission{txn: txn, local: ordinary.IsLocal[i]}
+		// Skip the account slot limit on unwind. A missing nonce can leave later
+		// transactions queued or cause gap checks to discard them.
 		if err := p.validateCandidate(&a, &view, nil, true); err != nil {
 			return frames, err
 		}
@@ -1459,9 +1461,6 @@ func (p *TxPool) validateOrdinaryTxn(txn *TxnSlot, isLocal bool, view *admission
 		return txpoolcfg.GasLimitTooHigh, nil
 	}
 
-	// An unwind can return a transaction when the sender is already above its
-	// per-account slot limit. Rejecting it as spam can evict some higher-nonce
-	// transactions and leave others queued behind the missing nonce.
 	if !skipAccountLimit && !isLocal {
 		evicted := view.bySender[txn.SenderID]
 		if slots := p.all.count(txn.SenderID) - evicted.count; uint64(slots) > p.cfg.AccountSlots && !p.stillPooled(txn, evicted) {
@@ -1536,8 +1535,8 @@ func (p *TxPool) validateBlobTxn(txn *TxnSlot, isLocal bool, view *admissionView
 	return p.blobLimitReason(txn, isLocal, view)
 }
 
-// A copy uses no additional slots while its hash is pooled. An eviction
-// planned by an earlier input makes the copy a new candidate for those slots.
+// A copy needs no extra slots while its original stays pooled. If an earlier
+// penalty would evict that entry, the sender's slot limits apply to the copy.
 func (p *TxPool) stillPooled(txn *TxnSlot, evicted senderPenalty) bool {
 	pooled := p.byHash[string(txn.IDHash[:])]
 	return pooled != nil && !evicted.contains(pooled)
@@ -1848,7 +1847,10 @@ type txnAdmission struct {
 	canReuseSidecarCheck bool
 	plannedEviction      bool // this input's penalty would remove a pooled entry in the current admission pass
 	followsLocal         bool // remote input after a local input from the same sender
-	recheckBlobLimits    bool // check blob slots and retry nonce gaps at insertion when a local input can change a sender penalty
+
+	// Recheck at insertion if a local input can change blob capacity or the
+	// nonce gap of a resubmitted blob.
+	recheckBlobLimits bool
 }
 
 type admissionBatch struct {
@@ -1856,9 +1858,12 @@ type admissionBatch struct {
 	hasFrames            bool
 	needsInitialPrecheck bool // stays fixed as individual inputs clear needsPreparation
 	cellsByHash          blobCells
-	overAccountSlots     map[common.Address]bool // local senders in a mixed batch, filled with their slot status at insertion
-	localInputs          int                     // number of local inputs in a mixed batch
-	firstMutablePenalty  int                     // first remote input following a local input from the same sender, or len(txns)
+
+	// Collect senders with local inputs if any local input precedes a remote one.
+	// At insertion, each value records whether its sender exceeds AccountSlots.
+	overAccountSlots    map[common.Address]bool
+	localInputs         int // number of local inputs tracked for the nonce-gap bound
+	firstMutablePenalty int // first remote input following a local input from the same sender, or len(txns)
 }
 
 // Any supplied sources must follow input order so a bad sidecar is attributed to the correct peer.
@@ -1994,8 +1999,9 @@ func (p *TxPool) precheckBlobNonceGap(a *txnAdmission, batch *admissionBatch, vi
 		return err
 	}
 	pooled := uint64(p.all.count(txn.SenderID))
-	// Each remaining pooled entry can fill at most one position in the sender's
-	// nonce chain. Inputs still to be inserted can also fill gaps.
+	// Each surviving entry can fill at most one position in the sender's nonce
+	// chain. Before insertion, otherInputs counts every other input in the batch.
+	// At insertion it counts only later inputs because the pool already reflects earlier ones.
 	senderSlots := pooled - uint64(evicted.count)
 	predecessors := senderSlots + uint64(otherInputs)
 	if penaltyMayChange {
@@ -2079,7 +2085,8 @@ func (p *TxPool) prepareCandidates(ctx context.Context, txns []txnAdmission, cel
 	return ctx.Err()
 }
 
-// After a remote proof failure, skip later inputs from the same peer that still need validation.
+// kzgOffenders tracks remote proof failures in input order. A later input from
+// the same peer can be skipped even if its sidecar was already checked.
 type kzgOffenders struct {
 	peers     [][64]byte
 	allRemote bool // a failure without a peer ID extends the rule to all remote sources
@@ -2178,7 +2185,7 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view *admissionView, cells b
 			a.reason = txpoolcfg.InvalidFrame
 		} else if a.txn.HasBlobs() {
 			// Frame simulation receives only the body, so admission checks the sidecar
-			// under the lock. Recheck blob limits on every pass because pool usage can change.
+			// under the lock. Even a frame with a verified sidecar must fit the current blob limits.
 			if reason := p.validateBlobTxn(a.txn, a.local, view); reason != txpoolcfg.Success {
 				a.reason = reason
 			} else if !a.canReuseSidecarCheck {
@@ -2210,8 +2217,8 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view *admissionView, cells b
 }
 
 // A locked admission pass counts the slots earlier sender penalties would free.
-// Each retry plans the penalties again. Only the pass ready for insertion removes
-// entries, since interrupted preparation can leave the same remote inputs queued.
+// Interrupted preparation can leave remote inputs queued, so each retry builds a
+// fresh plan. Insertion applies each penalty when it reaches the input that caused it.
 type admissionView struct {
 	state        kvcache.CacheView
 	bySender     map[uint64]senderPenalty
@@ -2219,13 +2226,13 @@ type admissionView struct {
 	partial      bool
 }
 
-// A penalty removes a suffix in the sender index, stopping at the first local
-// transaction to preserve its nonce chain. All entries from this sender at or
-// above lowest are part of the penalty.
+// Each penalty walks the sender index from highest to lowest. It removes up to
+// half the remaining entries and stops before a local transaction to preserve
+// its nonce chain. The plan covers this sender's entries at or above lowest.
 type senderPenalty struct {
 	lowest       *metaTxn
 	count        int
-	certainCount int // entries earlier penalties will evict regardless of local inputs
+	certainCount int // evictions planned before any local input could affect a penalty
 	blobs        uint64
 }
 
@@ -2306,8 +2313,9 @@ func (p *TxPool) recheckMixedInput(batch *admissionBatch, i int, state kvcache.C
 			return err
 		}
 		if a.reason == txpoolcfg.NotSet && (a.needsPreparation || previous == txpoolcfg.NonceTooDistant) {
-			// Passing the slot checks cannot supply missing signatures or proofs.
-			// The batch nonce-gap check also runs separately from validation here.
+			// Passing the slot checks cannot replace signer recovery or proof verification.
+			// A nonce-gap rejection also stands because its check already counted
+			// the other batch inputs as possible predecessors.
 			a.reason = previous
 		}
 	}
@@ -2456,8 +2464,9 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, batch *admissionBatch, fro
 	// Refresh senders after inserting the batch so their nonce-chain and balance
 	// checks account for all accepted transactions in the batch.
 	sendersWithChangedState := map[uint64]struct{}{}
-	// The account limit is soft within a batch. Local insertions can change
-	// which hash occupies a slot, but only an applied penalty resets the count.
+	// The account limit is soft within a batch. Remember which senders start
+	// over the limit so crossing it during insertion cannot by itself trigger a
+	// penalty. Refresh a sender's status after applying its penalty.
 	for sender := range batch.overAccountSlots {
 		id, _ := p.senders.getID(sender)
 		batch.overAccountSlots[sender] = uint64(p.all.count(id)) > p.cfg.AccountSlots

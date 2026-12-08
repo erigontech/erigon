@@ -4052,7 +4052,7 @@ func TestRemoteAdmissionAboveAccountSlots(t *testing.T) {
 
 	setCode := newTestSetCodeTxnSlot(3, 0, 1, 2, 100_000)
 	setCode.IDHash[0] = 4
-	// In the reverse order the copy is a duplicate. The later penalty must leave it evicted.
+	// In the reverse order the copy is a duplicate. The later penalty still evicts the pooled original.
 	reasons = submitRemoteTxns(t, pool, sender, pooled, setCode)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.DuplicateHash, txpoolcfg.Spammer}, reasons)
 	require.Nil(t, setCode.AuthAndNonces, "a pooled duplicate cannot free a slot for authorization recovery")
@@ -4102,15 +4102,16 @@ func TestRemoteCopyAfterLocalReplacement(t *testing.T) {
 }
 
 func TestSenderPenaltyKeepsEarlierLocalReplacementAndItsPredecessors(t *testing.T) {
-	// The plan leaves two entries. With either limit, the local replacement
-	// actually protects all four.
+	// The first planned penalty leaves two entries, below the larger limit
+	// and above the smaller one.
 	for _, limit := range []uint64{3, 1} {
 		t.Run(fmt.Sprintf("account slots %d", limit), func(t *testing.T) {
 			ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 			pool.cfg.AccountSlots = limit
 			pooled := seedRemoteNonceChain(t, pool, sender, 4)
 
-			// The local replacement becomes the highest nonce before the penalty takes effect.
+			// Replacing the highest nonce with a local transaction protects it and
+			// its predecessors when the penalty takes effect.
 			replacement := encodeRemoteTxn(t, newTestTxnSlot(3, 0, 2, 4, 100_000))
 			var batch TxnSlots
 			batch.Append(replacement, sender[:], true)

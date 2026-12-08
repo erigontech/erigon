@@ -1359,8 +1359,8 @@ func TestRemoteFrameAdmissionAfterSenderPenalty(t *testing.T) {
 	pool.processRemoteFrame(ctx, <-pool.remoteFrames.ready)
 	require.Contains(t, pool.byHash, string(blocker.IDHash[:]))
 
-	// Gossip applies sender penalties before the worker checks frame slots,
-	// even when the frame arrived first.
+	// Gossip admits ordinary transactions before dispatching frames from the same
+	// batch. Their penalties can free a frame's slot even when the frame arrived first.
 	candidate := framePoolSlot(t, sender, 1, 2, uint256.Int{2})
 	reasons = submitRemoteTxns(t, pool, sender, candidate, newTestSenderTxnSlot(t, sender, 1))
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer}, reasons)
@@ -1771,8 +1771,8 @@ func TestFrameChecksBlobCapacityAfterAnotherSendersPenalty(t *testing.T) {
 	incoming := framePoolSlotWithBlob(t, frame)
 	incoming.BlobBundles[0].Blob[31] ^= 1
 
-	// The fee bump protects the pooled blob from the next input's penalty.
-	// The pool is still full when the frame reaches its sidecar check.
+	// The local replacement protects the pooled blob from the sender penalty.
+	// With no blob capacity left, the frame is rejected before its bad proof is checked.
 	var batch TxnSlots
 	batch.Append(encodeRemoteTxn(t, newTestTxnSlot(3, 0, 2, 4, 100_000)), sender[:], true)
 	batch.Append(newTestSenderTxnSlot(t, sender, 4), sender[:], false)
