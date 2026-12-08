@@ -99,6 +99,34 @@ func TestSysCallContractBlockHash(t *testing.T) {
 	require.Equal(t, want.U256(), got)
 }
 
+func TestSysCallContractStartsWithEmptyTransientStorage(t *testing.T) {
+	t.Parallel()
+	// SSTORE(3, TLOAD(1)); TSTORE(1, 1)
+	code := []byte{
+		byte(vm.PUSH1), 1, byte(vm.TLOAD), byte(vm.PUSH1), 3, byte(vm.SSTORE),
+		byte(vm.PUSH1), 1, byte(vm.PUSH1), 1, byte(vm.TSTORE), byte(vm.STOP),
+	}
+	contract := params.WithdrawalRequestAddress
+	header := &types.Header{
+		Number:     *uint256.NewInt(25604144),
+		Time:       1755000000,
+		Difficulty: uint256.Int{},
+		BaseFee:    uint256.NewInt(7),
+	}
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
+	require.NoError(t, ts.SetCode(contract, code, tracing.CodeChangeUnspecified))
+
+	for range 2 {
+		_, err := SysCallContract(contract, nil, chainspec.Mainnet.Config, ts, header, ethash.NewFaker(), false, vm.Config{}, nil)
+		require.NoError(t, err)
+	}
+
+	got, err := ts.GetState(contract, accounts.InternKey(common.Hash{31: 3}))
+	require.NoError(t, err)
+	require.True(t, got.IsZero(), "second system call read transient storage of the first: %s", got.Hex())
+}
+
 // Stateless execution rejects an invalid tx and goes on, but a panic inside execution is a
 // failure of the run, not a verdict on the tx.
 func TestExecuteBlockEphemerallyStatelessFailsOnExecPanic(t *testing.T) {
