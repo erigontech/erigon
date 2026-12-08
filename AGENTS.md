@@ -134,7 +134,7 @@ Keep benchmarks in a separate `xyz_bench_test.go` file, not in `xyz_test.go`.
 
 ### Sizes
 
-Write byte sizes with `datasize`: `64 * datasize.MB`, not `64 << 20` or `67108864`. Where the code needs an `int`, use `int(64 * datasize.MB)`.
+Write byte sizes with `datasize` and keep the constant typed: `const groupRAM = 64 * datasize.MB`, not `64 << 20`, `67108864` or `uint64(64 * datasize.MB)`. Convert where the value is used: `groupRAM.Bytes()`, or `int(groupRAM)` where the code needs an `int`.
 
 ### Comments
 
