@@ -18,6 +18,7 @@ package state
 
 import (
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/erigontech/erigon/db/kv/dbcfg"
@@ -35,6 +36,7 @@ func BenchmarkIIWriterStream(b *testing.B) {
 		if ops, err = parseIIStream(data); err != nil {
 			b.Fatal(err)
 		}
+		ops = slices.DeleteFunc(ops, func(op iiStreamOp) bool { _, ok := iiStreamTables[op.name]; return !ok })
 	}
 	for _, arm := range []struct {
 		name string
