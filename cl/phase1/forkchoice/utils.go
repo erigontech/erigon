@@ -343,42 +343,29 @@ func (f *ForkChoiceStore) Ancestor(root common.Hash, slot uint64) ForkChoiceNode
 	return node
 }
 
-// checkpointBaseStatePoolSize is the fixed warm reservation of copy destinations. Each is resident
-// for the process lifetime, so keep it small: it is sized to the peak concurrent copy-destination
-// demand — block validation (maxConcurrentBlockValidationContexts) dominates, with checkpoint
-// builds and the other gossip readers rarely overlapping it. Demand beyond this falls back to a
-// fresh allocation rather than reserving for a rare peak.
+// checkpointBaseStatePoolSize covers the concurrent copy readers: block validation runs up to
+// maxConcurrentBlockValidationContexts, and the other readers rarely overlap it. A reader past it
+// copies into a new state.
 const checkpointBaseStatePoolSize = 4
 
-// acquireBaseState returns a beacon state to serve as a copy destination, reused from the warm
-// reservation when one is available. It is marked pool-eligible so releaseBaseState knows it is a
-// genuine current-fork destination (not a replayed state) and can return it to the reservation.
-// The caller must releaseBaseState it once the build no longer references it.
-func (f *ForkChoiceStore) acquireBaseState() *state.CachingBeaconState {
-	var s *state.CachingBeaconState
-	select {
-	case s = <-f.checkpointBaseStates:
-	default:
-		s = state.New(f.beaconCfg)
+// copyCurrentStatePooledLocked is copyCurrentStateLocked into a destination from
+// checkpointBaseStates. It takes one only for a current root, which the replay path does not use.
+func (f *ForkChoiceStore) copyCurrentStatePooledLocked(blockRoot common.Hash) (*state.CachingBeaconState, bool, error) {
+	if f.forkGraph.CurrentStateLocked(blockRoot) == nil {
+		return nil, false, nil
 	}
-	f.poolDestinations.Store(s, struct{}{})
-	return s
+	var reuse *state.CachingBeaconState
+	select {
+	case reuse = <-f.checkpointBaseStates:
+	default:
+	}
+	return f.copyCurrentStateLocked(blockRoot, reuse)
 }
 
-func (f *ForkChoiceStore) releaseBaseState(s *state.CachingBeaconState) {
-	if s == nil {
-		return
-	}
-	// Only a current-fork copy destination this store handed out re-enters the reservation. A
-	// replayed historical state (or a stale cross-fork destination whose eligibility was moved
-	// away) is dropped to GC so the reservation never pins anything but reusable current-fork copies.
-	if _, ok := f.poolDestinations.Load(s); !ok {
-		return
-	}
+func (f *ForkChoiceStore) putBaseState(s *state.CachingBeaconState) {
 	select {
 	case f.checkpointBaseStates <- s:
 	default:
-		f.poolDestinations.Delete(s)
 	}
 }
 
@@ -402,23 +389,16 @@ func (f *ForkChoiceStore) getCheckpointState(checkpoint solid.Checkpoint) (*chec
 				cached = cs.(*checkpointState)
 				return
 			}
-			reuse := f.acquireBaseState()
-			baseState, current, err = f.copyCurrentStateLocked(checkpoint.Root, reuse)
-			if baseState != reuse {
-				f.releaseBaseState(reuse)
-			}
+			baseState, current, err = f.copyCurrentStatePooledLocked(checkpoint.Root)
 		}()
 		if cached != nil || err != nil {
-			f.releaseBaseState(baseState)
 			return cached, err
 		}
 		if !current {
-			f.releaseBaseState(baseState)
 			return f.replayCheckpointStateOnce(checkpoint)
 		}
-		cs, buildErr := f.buildCheckpointState(checkpoint, baseState)
-		f.releaseBaseState(baseState)
-		return cs, buildErr
+		defer f.putBaseState(baseState)
+		return f.buildCheckpointState(checkpoint, baseState)
 	})
 }
 
@@ -429,21 +409,14 @@ func (f *ForkChoiceStore) getCheckpointStateLocked(checkpoint solid.Checkpoint) 
 	if f.forkGraph == nil {
 		return nil, errors.New("getCheckpointState: forkGraph not initialized")
 	}
-	reuse := f.acquireBaseState()
-	baseState, current, err := f.copyCurrentStateLocked(checkpoint.Root, reuse)
-	if baseState != reuse {
-		f.releaseBaseState(reuse)
-	}
+	baseState, current, err := f.copyCurrentStatePooledLocked(checkpoint.Root)
 	if err != nil {
-		f.releaseBaseState(baseState)
 		return nil, err
 	}
 	if current {
-		cs, buildErr := f.buildCheckpointState(checkpoint, baseState)
-		f.releaseBaseState(baseState)
-		return cs, buildErr
+		defer f.putBaseState(baseState)
+		return f.buildCheckpointState(checkpoint, baseState)
 	}
-	f.releaseBaseState(baseState)
 	return f.replayCheckpointStateOnce(checkpoint)
 }
 

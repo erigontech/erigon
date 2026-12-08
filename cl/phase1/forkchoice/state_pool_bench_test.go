@@ -27,9 +27,7 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
-// buildStateCopyBenchStore builds a fork-choice store whose current state carries `validators`
-// validators, so the beacon-state copy destination (dominated by the validator buffer) is
-// substantial — the allocation this change pools away.
+// buildStateCopyBenchStore builds a fork-choice store whose current state has `validators` validators.
 func buildStateCopyBenchStore(b *testing.B, validators int) (*ForkChoiceStore, common.Hash) {
 	b.Helper()
 	cfg := &clparams.MainnetBeaconConfig
@@ -55,36 +53,24 @@ func buildStateCopyBenchStore(b *testing.B, validators int) (*ForkChoiceStore, c
 	return store, root
 }
 
-// BenchmarkCurrentStateCopyFresh measures the un-pooled read: each GetStateAtBlockRoot allocates a
-// fresh copy destination (the pre-change behavior of the converted gossip-validation readers).
 func BenchmarkCurrentStateCopyFresh(b *testing.B) {
 	store, root := buildStateCopyBenchStore(b, 50_000)
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		st, err := store.GetStateAtBlockRoot(root)
-		if err != nil {
+	for b.Loop() {
+		if _, err := store.GetStateAtBlockRoot(root); err != nil {
 			b.Fatal(err)
 		}
-		runtimeKeepAlive(st)
 	}
 }
 
-// BenchmarkCurrentStateCopyPooled measures the pooled read: the copy destination is drawn from the
-// base-state pool and released, so the validator buffer is reused across reads.
 func BenchmarkCurrentStateCopyPooled(b *testing.B) {
 	store, root := buildStateCopyBenchStore(b, 50_000)
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		st, err := store.GetPooledStateAtBlockRoot(root)
 		if err != nil {
 			b.Fatal(err)
 		}
-		runtimeKeepAlive(st)
 		store.ReleaseOwnedState(st)
 	}
 }
-
-//go:noinline
-func runtimeKeepAlive(*state.CachingBeaconState) {}

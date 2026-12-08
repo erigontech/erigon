@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
@@ -40,41 +41,64 @@ func newCrossForkTestState(t *testing.T, cfg *clparams.BeaconChainConfig, versio
 	return s
 }
 
-// A copy destination recycled from a later fork keeps that fork's gated fields, which
-// CopyInto from an earlier-fork source does not clear. Reusing it would make the pooled
-// copy hash differently from a fresh one; copyCurrentStateLocked must allocate fresh when
-// the destination's fork version does not match the source.
+// A destination recycled from another fork keeps fields that CopyInto from the source fork does
+// not write, so copyCurrentStateLocked must copy into a new state instead.
 func TestCopyCurrentStateReplacesCrossForkReuse(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
-
-	current := newCrossForkTestState(t, cfg, clparams.FuluVersion)
-
-	root := common.Hash{0x01}
-	store := &ForkChoiceStore{
-		forkGraph: &getFinalizedExecutionHashForkGraph{
-			states:           map[common.Hash]*state.CachingBeaconState{root: current},
-			currentStateRoot: root,
+	tests := []struct {
+		name    string
+		source  clparams.StateVersion
+		reuse   clparams.StateVersion
+		prepare func(t *testing.T, reuse *state.CachingBeaconState)
+	}{
+		{
+			name:   "Gloas destination, Fulu source",
+			source: clparams.FuluVersion,
+			reuse:  clparams.GloasVersion,
+			prepare: func(t *testing.T, reuse *state.CachingBeaconState) {
+				reuse.SetLatestBlockHash(common.Hash{0xbe, 0xef})
+				reuse.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{BlockHash: common.Hash{0xbe, 0xef}})
+			},
 		},
-		beaconCfg:            cfg,
-		checkpointBaseStates: make(chan *state.CachingBeaconState, checkpointBaseStatePoolSize),
+		{
+			name:   "hashed Altair destination, Phase0 source",
+			source: clparams.Phase0Version,
+			reuse:  clparams.AltairVersion,
+			prepare: func(t *testing.T, reuse *state.CachingBeaconState) {
+				_, err := reuse.HashSSZ()
+				require.NoError(t, err)
+			},
+		},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := common.Hash{0x01}
+			store := &ForkChoiceStore{
+				forkGraph: &getFinalizedExecutionHashForkGraph{
+					states:           map[common.Hash]*state.CachingBeaconState{root: newCrossForkTestState(t, cfg, tt.source)},
+					currentStateRoot: root,
+				},
+				beaconCfg:            cfg,
+				checkpointBaseStates: make(chan *state.CachingBeaconState, checkpointBaseStatePoolSize),
+			}
+			reuse := newCrossForkTestState(t, cfg, tt.reuse)
+			tt.prepare(t, reuse)
 
-	reuse := newCrossForkTestState(t, cfg, clparams.GloasVersion)
-	reuse.SetLatestBlockHash(common.Hash{0xbe, 0xef})
+			copied, isCurrent, err := store.copyCurrentState(root, reuse)
+			require.NoError(t, err)
+			require.True(t, isCurrent)
+			fresh, _, err := store.copyCurrentState(root, nil)
+			require.NoError(t, err)
 
-	copied, isCurrent, err := store.copyCurrentState(root, reuse)
-	require.NoError(t, err)
-	require.True(t, isCurrent)
-	require.NotSame(t, reuse, copied, "cross-fork reuse must not be written into")
-
-	fresh, _, err := store.copyCurrentState(root, nil)
-	require.NoError(t, err)
-
-	copiedRoot, err := copied.HashSSZ()
-	require.NoError(t, err)
-	freshRoot, err := fresh.HashSSZ()
-	require.NoError(t, err)
-	require.Equal(t, freshRoot, copiedRoot, "pooled copy must equal a fresh copy")
+			require.Equal(t, fresh.GetLatestBlockHash(), copied.GetLatestBlockHash())
+			require.Equal(t, fresh.GetLatestExecutionPayloadBid(), copied.GetLatestExecutionPayloadBid())
+			copiedRoot, err := copied.HashSSZ()
+			require.NoError(t, err)
+			freshRoot, err := fresh.HashSSZ()
+			require.NoError(t, err)
+			require.Equal(t, freshRoot, copiedRoot)
+		})
+	}
 }
 
 // A replayed historical state is foreign to the reservation — it is never used as the pooled copy

@@ -173,16 +173,15 @@ type ForkChoiceStore struct {
 	localValidators    *validator_params.ValidatorParams
 
 	checkpointStateBuilds singleflight.Group
-	// checkpointBaseStates is a small, deliberately-resident reservation of current-fork beacon
-	// state copy destinations, reused in place so CopyInto need not rebuild the merkle trees and
-	// non-chunk buffers on every read. It is a fixed warm reservation, not a GC-reclaimed cache.
-	// Only a destination this store handed out via copyCurrentStateLocked re-enters it (tracked by
-	// poolDestinations); replayed historical states and stale cross-fork destinations are dropped
-	// to GC, so the reservation never pins anything but reusable current-fork copies.
+	// checkpointBaseStates holds copy destinations of current states, so CopyInto reuses their
+	// buffers and trees. The states stay resident: it is a fixed reservation, not a cache the GC
+	// can free.
 	checkpointBaseStates chan *state.CachingBeaconState
-	poolDestinations     sync.Map // *state.CachingBeaconState -> struct{}
-	targetStateBuildsMu  sync.Mutex
-	targetStateBuilds    map[solid.Checkpoint]*targetStateBuild
+	// poolDestinations holds the states GetPooledStateAtBlockRoot handed out, so ReleaseOwnedState
+	// ignores a replayed state, which can share pointers with stored blocks.
+	poolDestinations    sync.Map // *state.CachingBeaconState -> struct{}
+	targetStateBuildsMu sync.Mutex
+	targetStateBuilds   map[solid.Checkpoint]*targetStateBuild
 
 	latestMessages    *latestMessagesStore
 	voteTally         voteTally
@@ -883,13 +882,6 @@ func (f *ForkChoiceStore) copyCurrentStateLocked(blockRoot common.Hash, reuse *s
 		// (and, for Phase0, cached hashes CopyInto skips), so CopyInto would not
 		// reproduce a fresh copy. Allocate one at the current fork version instead.
 		copied = state.New(current.BeaconConfig())
-		// Move pool eligibility to the fresh current-fork destination so the stale cross-fork
-		// reuse is dropped to GC rather than recycled into another mismatch.
-		if reuse != nil {
-			if _, ok := f.poolDestinations.LoadAndDelete(reuse); ok {
-				f.poolDestinations.Store(copied, struct{}{})
-			}
-		}
 	}
 	var err error
 	if total, ok := f.cachedTotalActiveBalance(blockRoot); ok {
@@ -966,27 +958,28 @@ func (f *ForkChoiceStore) GetOwnedStateAtBlockRoot(blockRoot common.Hash, reuse 
 	return replayed.Copy()
 }
 
-// GetPooledStateAtBlockRoot returns an exclusively-owned state for blockRoot, drawing its copy
-// destination from the checkpoint base-state pool so the ~120MB buffer is reused instead of
-// reallocated. The returned state is only for callers that release it with ReleaseOwnedState once
-// done and retain nothing from it beyond their own scope — a caller that keeps the state (or hands
-// it to something that does) must use GetStateAtBlockRoot instead.
+// GetPooledStateAtBlockRoot is GetStateAtBlockRoot, but it copies a current state into a
+// destination from checkpointBaseStates. The caller must not keep the state, and passes it to
+// ReleaseOwnedState once done. A state of a non-current root is replayed as in GetStateAtBlockRoot.
 func (f *ForkChoiceStore) GetPooledStateAtBlockRoot(blockRoot common.Hash) (*state.CachingBeaconState, error) {
-	reuse := f.acquireBaseState()
-	st, err := f.GetOwnedStateAtBlockRoot(blockRoot, reuse)
-	if st != reuse {
-		f.releaseBaseState(reuse)
+	f.mu.RLock()
+	copied, current, err := f.copyCurrentStatePooledLocked(blockRoot)
+	f.mu.RUnlock()
+	if !current {
+		return f.forkGraph.ReplayState(blockRoot)
 	}
 	if err != nil {
 		return nil, err
 	}
-	return st, nil
+	f.poolDestinations.Store(copied, struct{}{})
+	return copied, nil
 }
 
-// ReleaseOwnedState returns an exclusively-owned state obtained from GetPooledStateAtBlockRoot (or
-// GetOwnedStateAtBlockRoot) to the checkpoint base-state pool for reuse.
+// ReleaseOwnedState returns a state from GetPooledStateAtBlockRoot to checkpointBaseStates.
 func (f *ForkChoiceStore) ReleaseOwnedState(st *state.CachingBeaconState) {
-	f.releaseBaseState(st)
+	if _, ok := f.poolDestinations.LoadAndDelete(st); ok {
+		f.putBaseState(st)
+	}
 }
 
 func (f *ForkChoiceStore) ViewStateAtBlockRoot(blockRoot common.Hash, fn func(*state.CachingBeaconState) error) error {
