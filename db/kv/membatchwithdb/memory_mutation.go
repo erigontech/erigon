@@ -664,6 +664,10 @@ func (m *MemoryMutation) Delete(table string, k []byte) error {
 	return m.memTx.Delete(table, k)
 }
 
+func (m *MemoryMutation) DeleteRange(table string, from, to []byte) (uint64, error) {
+	return deleteRange(m, table, from, to)
+}
+
 func (m *MemoryMutation) deleteDup(table string, k, v []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

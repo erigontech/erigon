@@ -378,11 +378,6 @@ func clearTable(ctx context.Context, db kv.RoDB, tx kv.RwTx, table string) error
 		return tx.ClearTable(table)
 	}
 
-	dr, ok := tx.(kv.HasDeleteRange)
-	if !ok { // backend has no range-delete: drop the whole table
-		return tx.ClearTable(table)
-	}
-
 	bounds, size, err := kv.DistributeBounds(tx, table)
 	if err != nil {
 		return err
@@ -405,7 +400,7 @@ func clearTable(ctx context.Context, db kv.RoDB, tx kv.RwTx, table string) error
 	for i := 0; i+1 < len(bounds); i++ {
 		ra.SetPos(bounds[i])
 		t := time.Now()
-		n, err := dr.DeleteRange(table, bounds[i], bounds[i+1])
+		n, err := tx.DeleteRange(table, bounds[i], bounds[i+1])
 		if took := time.Since(t); took > 500*time.Millisecond {
 			log.Warn("[clear] delete", "table", table, "took", took)
 		}

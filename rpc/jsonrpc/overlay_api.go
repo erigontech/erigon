@@ -244,6 +244,8 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 		OnInitCodeOverrideError: ct.onInitCodeOverrideError,
 	})
 
+	// The message is never finalized.
+	statedb.SetNoOrigins()
 	_, err = protocol.ApplyMessage(evm, msg, gp, true /* refunds */, true /* gasBailout */, api.engine())
 	if err != nil {
 		return nil, cmp.Or(ct.err, err)
