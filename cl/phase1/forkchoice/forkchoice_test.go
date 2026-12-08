@@ -243,8 +243,8 @@ func TestGloasBlockEventUsesParentPayloadOptimism(t *testing.T) {
 				if event := <-events; event.Event == beaconevents.StateBlock {
 					encoded, err := json.Marshal(event.Data)
 					require.NoError(t, err)
-					require.JSONEq(t, fmt.Sprintf(`{"slot":"%d","block":"%s","execution_optimistic":%t,"builder_index":"7","block_hash":"%s"}`,
-						child.Block.Slot, common.Hash(childRoot), tc.optimistic, common.Hash{0xb1}), string(encoded))
+					require.JSONEq(t, fmt.Sprintf(`{"slot":"%d","block":%q,"execution_optimistic":%t,"builder_index":"7","block_hash":%q}`,
+						child.Block.Slot, common.Hash(childRoot).Hex(), tc.optimistic, common.Hash{0xb1}.Hex()), string(encoded))
 					return
 				}
 			}
