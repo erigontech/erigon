@@ -636,4 +636,5 @@ func TestForkSchemaMatchesSlotAcrossHeze(t *testing.T) {
 	require.True(t, cfg.ForkSchemaMatchesSlot(2*spe, HezeVersion))
 	require.False(t, cfg.ForkSchemaMatchesSlot(2*spe, GloasVersion))
 	require.False(t, cfg.ForkSchemaMatchesSlot(spe, HezeVersion))
+	require.False(t, cfg.ForkSchemaMatchesSlot(spe, HighestStateVersion+1))
 }
