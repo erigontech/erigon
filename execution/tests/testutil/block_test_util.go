@@ -294,7 +294,8 @@ func (bt *BlockTest) Run(t *testing.T) error {
 
 // newTester builds the ExecModuleTester for this block test. tb may be nil for
 // CLI usage, in which case the caller owns the tester's lifecycle and MUST Close it.
-func (bt *BlockTest) newTester(tb testing.TB) (*execmoduletester.ExecModuleTester, error) {
+// nodeDefaults uses the node's batch size, prune mode and state-cache budget.
+func (bt *BlockTest) newTester(tb testing.TB, nodeDefaults bool) (*execmoduletester.ExecModuleTester, error) {
 	config, err := bt.json.Config.ChainConfig(bt.json.Network)
 	if err != nil {
 		return nil, err
@@ -305,7 +306,7 @@ func (bt *BlockTest) newTester(tb testing.TB) (*execmoduletester.ExecModuleTeste
 		execmoduletester.WithEngine(engine),
 		execmoduletester.WithoutSystemContracts(),
 	}
-	if tb == nil {
+	if nodeDefaults {
 		pruneMode, err := prune.FromCli(cli.PruneModeFlag.Value, 0, 0, 0, 0)
 		if err != nil {
 			return nil, err
@@ -401,7 +402,7 @@ func (bt *BlockTest) validateHeadAndPostState(m *execmoduletester.ExecModuleTest
 // RunWithTester runs the block test and returns the ExecModuleTester it built.
 // The returned tester's lifetime is bound to t (via t.Cleanup); callers MUST NOT Close it.
 func (bt *BlockTest) RunWithTester(t *testing.T) (*execmoduletester.ExecModuleTester, error) {
-	m, err := bt.newTester(t)
+	m, err := bt.newTester(t, false)
 	if err != nil {
 		return nil, err
 	}
@@ -415,7 +416,7 @@ func (bt *BlockTest) RunWithTester(t *testing.T) (*execmoduletester.ExecModuleTe
 // with a nil testing.TB and returns it even on failure so the caller owns its
 // lifecycle and MUST Close it.
 func (bt *BlockTest) RunWithTesterCLI() (*execmoduletester.ExecModuleTester, error) {
-	m, err := bt.newTester(nil)
+	m, err := bt.newTester(nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -425,7 +426,7 @@ func (bt *BlockTest) RunWithTesterCLI() (*execmoduletester.ExecModuleTester, err
 // RunCLI executes the test without requiring a testing.T context, suitable for CLI usage.
 // A last block that becomes the head is validated as newPayload does, without a forkchoice commit.
 func (bt *BlockTest) RunCLI() error {
-	m, err := bt.newTester(nil)
+	m, err := bt.newTester(nil, true)
 	if err != nil {
 		return err
 	}
@@ -456,9 +457,6 @@ func (bt *BlockTest) validateInView(m *execmoduletester.ExecModuleTester, i int,
 	if err != nil {
 		return err
 	}
-	if err := validateHeader(b.BlockHeader, cb.HeaderNoCopy()); err != nil {
-		return fmt.Errorf("deserialised block header validation failed: %w", err)
-	}
 	reject := func(err error) error {
 		hash := cb.Hash()
 		bt.Reject(i, &hash, err.Error())
@@ -475,38 +473,50 @@ func (bt *BlockTest) validateInView(m *execmoduletester.ExecModuleTester, i int,
 	if status != execmodule.ExecutionStatusSuccess {
 		return reject(fmt.Errorf("insert status %s", status))
 	}
-	validBlocks = append(validBlocks, b)
-	if len(bt.json.Post) == 0 {
-		return bt.validateWithoutView(m, cb, reject, validBlocks)
+	if err := validateHeader(b.BlockHeader, cb.HeaderNoCopy()); err != nil {
+		return fmt.Errorf("deserialised block header validation failed: %w", err)
 	}
-	checked := false
-	result, view, err := m.ExecModule.ValidateChainAndView(m.Ctx, cb, time.Hour, func(blockTx kv.TemporalTx, _ kv.TemporalGetter) error {
-		checked = true
-		lastTxNum, err := m.BlockReader.TxnumReader().Max(m.Ctx, blockTx, cb.NumberU64())
-		if err != nil {
-			return err
-		}
-		// The view answers reads as of a txNum; its latest values may still be the parent's.
-		if err := bt.validatePostState(state.New(state.NewHistoryReaderV3(blockTx, lastTxNum+1))); err != nil {
-			return fmt.Errorf("post state validation failed: %w", err)
-		}
-		tip, _, err := m.BlockReader.BlockWithSenders(m.Ctx, blockTx, cb.Hash(), cb.NumberU64())
-		if err != nil {
-			return err
-		}
-		if tip == nil {
-			return fmt.Errorf("block #%v %x not in the state view", cb.Number(), cb.Hash())
-		}
-		return bt.validateImportedHeaders(blockTx, tip, validBlocks, m)
-	})
+	validBlocks = append(validBlocks, b)
+	var (
+		result  execmodule.ValidationResult
+		view    func() error
+		checked bool
+	)
+	if len(bt.json.Post) == 0 {
+		result, err = m.ValidateChain(m.Ctx, cb)
+	} else {
+		result, view, err = m.ExecModule.ValidateChainAndView(m.Ctx, cb, time.Hour, func(blockTx kv.TemporalTx, _ kv.TemporalGetter) error {
+			checked = true
+			lastTxNum, err := m.BlockReader.TxnumReader().Max(m.Ctx, blockTx, cb.NumberU64())
+			if err != nil {
+				return err
+			}
+			// The view answers reads as of a txNum; its latest values may still be the parent's.
+			if err := bt.validatePostState(state.New(state.NewHistoryReaderV3(blockTx, lastTxNum+1))); err != nil {
+				return fmt.Errorf("post state validation failed: %w", err)
+			}
+			tip, _, err := m.BlockReader.BlockWithSenders(m.Ctx, blockTx, cb.Hash(), cb.NumberU64())
+			if err != nil {
+				return err
+			}
+			if tip == nil {
+				return fmt.Errorf("block #%v %x not in the state view", cb.Number(), cb.Hash())
+			}
+			return bt.validateImportedHeaders(blockTx, tip, validBlocks, m)
+		})
+	}
 	if err != nil {
 		return err
 	}
-	if result.ValidationStatus == execmodule.ExecutionStatusTooFarAway {
+	switch result.ValidationStatus {
+	case execmodule.ExecutionStatusSuccess:
+	case execmodule.ExecutionStatusTooFarAway:
 		return bt.commitHead(m, cb, reject, validBlocks)
-	}
-	if result.ValidationStatus != execmodule.ExecutionStatusSuccess {
+	default:
 		return reject(fmt.Errorf("validation status %s: %s", result.ValidationStatus, result.ValidationError))
+	}
+	if len(bt.json.Post) == 0 {
+		return bt.validateStoredHeaders(m, cb, validBlocks)
 	}
 	if view != nil {
 		if err := view(); err != nil {
@@ -519,18 +529,8 @@ func (bt *BlockTest) validateInView(m *execmoduletester.ExecModuleTester, i int,
 	return nil
 }
 
-// validateWithoutView validates cb as newPayload does, for a fixture without post-state assertions.
-func (bt *BlockTest) validateWithoutView(m *execmoduletester.ExecModuleTester, cb *types.Block, reject func(error) error, validBlocks []btBlock) error {
-	result, err := m.ValidateChain(m.Ctx, cb)
-	if err != nil {
-		return err
-	}
-	if result.ValidationStatus == execmodule.ExecutionStatusTooFarAway {
-		return bt.commitHead(m, cb, reject, validBlocks)
-	}
-	if result.ValidationStatus != execmodule.ExecutionStatusSuccess {
-		return reject(fmt.Errorf("validation status %s: %s", result.ValidationStatus, result.ValidationError))
-	}
+// validateStoredHeaders checks the stored headers of cb and its parents, for a fixture without post-state assertions.
+func (bt *BlockTest) validateStoredHeaders(m *execmoduletester.ExecModuleTester, cb *types.Block, validBlocks []btBlock) error {
 	hash, number := cb.Hash(), cb.NumberU64()
 	tip, err := m.ExecModule.GetHeader(m.Ctx, &hash, &number)
 	if err != nil {
@@ -565,7 +565,7 @@ func (bt *BlockTest) commitHead(m *execmoduletester.ExecModuleTester, cb *types.
 // RunCLIWith is RunCLI with deliver importing the chain in place of the
 // test's blocks.
 func (bt *BlockTest) RunCLIWith(deliver func(m *execmoduletester.ExecModuleTester) error) error {
-	m, err := bt.newTester(nil)
+	m, err := bt.newTester(nil, true)
 	if err != nil {
 		return err
 	}
