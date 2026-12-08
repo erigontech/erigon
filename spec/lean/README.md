@@ -133,6 +133,23 @@ before anything else.
 | `high_water_blocks_shrink_promotion` | with the barrier, departures promote nothing new |
 | `high_water_can_freeze_a_smaller_quorum` | and the barrier's cost, proved rather than asserted |
 
+## Soundness, and what is borrowed
+
+[`SOUNDNESS.md`](SOUNDNESS.md) says what these proofs establish and what
+someone trusts on top of them. It names one gap that is wide open: **nothing
+checks the running code against this model.** That is the gap the observable
+event trace exists to close.
+
+The structure of that document is borrowed as **methodology** from
+[EthLib](https://github.com/ethereum/EthLib), the Lean library of formally
+verified Ethereum primitives. This model does **not** depend on it, shares no
+code with it, and proves nothing from primitives upward — archival
+distribution is not in EthLib's layers, and a bottom-up proof is not the
+intent here. What is taken is the discipline of naming each gap between a proof
+and its use, and some vocabulary. The toolchain is pinned to the same version,
+`v4.36.0`, which keeps the option of alignment open and stops `stable` drifting
+under the proofs.
+
 ## What is deliberately not modelled
 
 - Bytes, compression, paths and versions. A coordinate is a kind and a range.
