@@ -610,7 +610,8 @@ var stringToOp = map[string]OpCode{
 	"SELFDESTRUCT":   SELFDESTRUCT,
 }
 
-// StringToOp finds the opcode whose name is stored in `str`.
+// StringToOp returns the opcode for an uppercase mnemonic.
+// Unknown mnemonics return zero (STOP).
 func StringToOp(str string) OpCode {
 	return stringToOp[str]
 }
