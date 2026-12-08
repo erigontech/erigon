@@ -1,4 +1,4 @@
-# The archive as a storage hierarchy
+# The archive as a hierarchical lookup system
 
 `retire` and `prune` are named for what one implementation does to its
 database. In tier terms they are ordinary: a **hot to colder transition**, and
@@ -104,6 +104,48 @@ exists, not what one node happens to hold — which is why Otto works from the
 canonical manifest rather than from any peer's offer. The offer and catalogue
 distinction was drawn for publication; the remote read tier is the reason it
 matters for consumption too.
+
+## The lookup contract
+
+Calling it a hierarchy of storage describes where bytes sit. The operative
+description is narrower: it is a **hierarchical lookup system**. A read descends
+the levels until one answers, and almost everything in this document is a
+consequence of that.
+
+Each level, asked for a coordinate, can give one of three answers:
+
+| Answer | Meaning |
+| --- | --- |
+| **value** | this level holds it, authoritatively for its range |
+| **absent** | this level definitively does not cover it |
+| **unreadable** | this level should cover it and cannot be consulted |
+
+The contract, in one rule:
+
+> **A lookup must never convert `unreadable` into `absent`.**
+
+That single rule is the whole of 2026-12-08's quieter failure. The cold local
+level became unreadable — its visible file set collapsed — and the lookup
+reported `absent`, which for code size is indistinguishable from an account
+with no code. The node then halted on an EIP-7002 consensus error. Had the
+level returned `unreadable`, the fault would have named itself.
+
+Three further properties the lookup needs, each of which is a requirement
+elsewhere in this document wearing different clothes:
+
+- **One generation per answer.** A level's reply must come from a single
+  consistent view of that level, not from a mixture. This is R8, and the panic
+  of 2026-12-08 was a reply assembled from a primary of one generation and an
+  accessor of another.
+- **An order, and a reason for it.** Nearer levels are more recent and mutable;
+  further ones are immutable and shared. The first authoritative answer wins
+  because a nearer level is never staler, which holds only while promotion
+  respects the frontier rule above.
+- **Two key shapes.** A block is looked up by **identity**, a hash or a number.
+  State is looked up by **position**, a key at a txnum, against a moving
+  frontier. The same hierarchy serves both, and the stopping rules differ: an
+  identity lookup can stop at the first level that has the record, while an
+  as-of lookup must be sure no nearer level holds a later value within range.
 
 ## What the tier reading makes obvious
 

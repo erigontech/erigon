@@ -158,10 +158,15 @@ and its use, and some vocabulary. The toolchain is pinned to the same version,
 `v4.36.0`, which keeps the option of alignment open and stops `stable` drifting
 under the proofs.
 
-## The archive as a storage hierarchy
+## The archive as a hierarchical lookup system
 
-[`TIERS.md`](TIERS.md) reads the whole thing as a tiered cache: hot database,
-cold local files, cold remote peers. `retire` and `prune` are then a hot to
+[`TIERS.md`](TIERS.md) reads the whole thing as a hierarchical lookup: a read
+descends hot database, cold local files, cold remote peers until a level
+answers. Each level can reply **value**, **absent** or **unreadable**, and the
+contract is one rule — *a lookup must never convert `unreadable` into
+`absent`*. That rule is the whole of 2026-12-08's quieter failure, where a
+collapsed cold level reported absence and the node halted on an EIP-7002
+consensus error instead of a storage one. `retire` and `prune` are then a hot to
 colder transition and the freeing that follows it, which is the vocabulary
 another implementation can share — it has no `BlockRetire` and no MDBX, but it
 has tiers.
