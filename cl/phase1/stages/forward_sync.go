@@ -110,11 +110,9 @@ func processDownloadedBlockBatches(
 				logger.Warn("[Caplin] Skipping restart checkpoint after state read error", "slot", block.Block.Slot, "root", common.Hash(blockRoot), "err", err)
 			} else if st != nil {
 				if err := cfg.forkChoice.DumpBeaconStateOnDisk(st); err != nil {
-					return progress, fmt.Errorf("failed to dump state: %w", err)
+					return progress, fmt.Errorf("%w: failed to dump state: %w", network2.ErrUnattributableProcess, err)
 				}
-				if err := saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, st.Slot(), &cfg.savedFinalizedRoot); err != nil {
-					return progress, fmt.Errorf("failed to save finalized state: %w", err)
-				}
+				saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, st.Slot(), &cfg.savedFinalizedRoot)
 			}
 		}
 
