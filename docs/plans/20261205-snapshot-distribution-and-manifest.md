@@ -249,6 +249,44 @@ What follows for the system:
   a normal and permanent state for old history, and must not read as a
   divergence.
 
+### 6.3 The writer must be able to target the era it reproduces
+
+The compatibility model in the tree today is **read-side only**, and that is a
+network-integrity gap rather than a cosmetic one.
+
+What exists: `Decompressor.CompressionFormatVersion()` is exported and
+`db/state` branches on `FileCompressionFormatV0` in seven places - `history.go`,
+`merge.go`, `history_stream.go`, `commitment_convert_v3_history.go` - so a
+reader adapts to whichever era a file is in. The era is observable.
+
+What does not exist: any way to write V0. `FileCompressionFormatV0` appears
+only in read branches; `Compressor` fixes `version: FileCompressionFormatV1` at
+construction with no setter and no Cfg field. `merge.go` will merge V0 inputs,
+but emits V1, so merging old history upgrades its era and changes its bytes
+against the published file.
+
+The consequence: **a node that syncs from scratch cannot produce publishable
+bytes for history published in an earlier era.** It will build V1 files for
+names the manifest holds as V0, so its roots cannot match, and it can never
+serve or republish that history as the canonical artefact - only re-download
+it. The archive's defining property is that the whole canonical set is
+available though every supplier holds a part of it; a supplier that can never
+reproduce the early part is excluded from supplying it by construction, no
+matter how much history it holds.
+
+So one of the two must hold, and which one is a decision for the agreement, not
+for a producer:
+
+1. the writer can target the era a name is published in, so a from-scratch node
+   reproduces the published bytes and can serve them; or
+2. an earlier-era name is formally not locally reproducible - the manifest says
+   so, a node does not claim it from a local build, and the self-check reads a
+   mismatch there as "wrong era", never as divergence.
+
+Either way the era belongs in the entry (§6.1) and must be checked, because
+today a node silently advertises bytes it produced in an era the manifest did
+not name.
+
 ## 7. Chain anchors — is it the right data?
 
 A root proves the bytes are the ones named. It does not prove they are the right chain data.
