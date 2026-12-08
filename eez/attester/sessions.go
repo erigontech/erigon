@@ -167,12 +167,11 @@ func (s *session) promote(from, to uint64) {
 func (s *session) attach(a *attachment) {
 	s.epoch++
 	s.live = a
-	s.keep()
+	s.stopEviction()
 	a.sess, a.epoch = s, s.epoch
 }
 
-// keep stops the session's eviction.
-func (s *session) keep() {
+func (s *session) stopEviction() {
 	if s.evict != nil {
 		s.evict.Stop()
 		s.evict = nil
@@ -268,7 +267,7 @@ func (s *Service) retire(sess *session, event string) {
 	delete(s.sessions, sess.id)
 	sess.live = nil
 	sess.blocks = nil
-	sess.keep()
+	sess.stopEviction()
 	s.logger.Debug("[eez] session retired", "event", event, "session", sess.id)
 }
 

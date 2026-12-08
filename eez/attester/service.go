@@ -65,10 +65,15 @@ type Limits struct {
 	Idle, Request time.Duration
 }
 
+const (
+	defaultBytes    = 512 << 20
+	defaultSessions = 4
+)
+
 // DefaultLimits are the proof-signer SPEC's defaults, with control-RPC
-// SPEC §5's workers. SessionsSize holds Sessions sessions of two windows of
-// Bytes each.
-var DefaultLimits = Limits{Blocks: 512, Bytes: 512 << 20, WitnessItems: 1_000_000, Sessions: 4, SessionsSize: 4 << 30, Retain: 10 * time.Minute, Workers: 4, Idle: 120 * time.Second, Request: 600 * time.Second}
+// SPEC §5's workers. SessionsSize holds Sessions sessions of two windows,
+// the most a session holds.
+var DefaultLimits = Limits{Blocks: 512, Bytes: defaultBytes, WitnessItems: 1_000_000, Sessions: defaultSessions, SessionsSize: defaultSessions * 2 * defaultBytes, Retain: 10 * time.Minute, Workers: 4, Idle: 120 * time.Second, Request: 600 * time.Second}
 
 // maxRequestMessage caps a decoded request whatever Bytes allows, maxReply a
 // reply (proof-signer SPEC §4.1), well within the composer's 64 KiB frames
