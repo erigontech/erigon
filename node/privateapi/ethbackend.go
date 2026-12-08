@@ -66,7 +66,8 @@ import (
 // 5.0.0 - replace AAValidation with FrameValidation
 // 5.0.1 - ack logs and receipts filter requests that set ack (opt-in, so a patch bump)
 // 5.1.0 - add FrameValidationReply.signers
-var EthBackendAPIVersion = &typesproto.VersionReply{Major: 5, Minor: 1, Patch: 0}
+// 5.2.0 - add FrameValidationReply.canonical_paymaster and pending_withdrawal
+var EthBackendAPIVersion = &typesproto.VersionReply{Major: 5, Minor: 2, Patch: 0}
 
 type EthBackendServer struct {
 	remoteproto.UnimplementedETHBACKENDServer // must be embedded to have forward compatible implementations.

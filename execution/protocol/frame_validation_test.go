@@ -556,7 +556,7 @@ func TestFrameValidationDelegateIsProxyDependency(t *testing.T) {
 	require.Equal(t, []common.Address{delegate}, result.ProxyDependencies)
 }
 
-func canonicalPaymasterEnv(t *testing.T, code []byte) (*vm.EVM, *types.FrameTransaction, common.Address) {
+func canonicalPaymasterEnv(t *testing.T, code, payData []byte) (*vm.EVM, *types.FrameTransaction, common.Address) {
 	t.Helper()
 	evm, tx := frameTestEnv(t)
 	ibs := evm.TransactionState()
@@ -575,7 +575,7 @@ func canonicalPaymasterEnv(t *testing.T, code []byte) (*vm.EVM, *types.FrameTran
 	}
 	tx.Frames = []types.Frame{
 		{Mode: types.FrameVerify, Flags: types.FrameApproveExecution, Limits: mdgas.MdGas{Execution: 1_000}},
-		{Mode: types.FrameVerify, Flags: types.FrameApprovePayment, Target: &payer, Limits: mdgas.MdGas{Execution: 15_000}},
+		{Mode: types.FrameVerify, Flags: types.FrameApprovePayment, Target: &payer, Data: payData, Limits: mdgas.MdGas{Execution: 15_000}},
 	}
 	tx.Fees.MaxFee.SetUint64(tx.GetGasLimit())
 	hash := tx.SigningHash(nil)
@@ -587,12 +587,14 @@ func canonicalPaymasterEnv(t *testing.T, code []byte) (*vm.EVM, *types.FrameTran
 
 func TestFrameValidationCanonicalPaymaster(t *testing.T) {
 	t.Parallel()
-	evm, tx, payer := canonicalPaymasterEnv(t, canonicalPaymasterCode)
+	evm, tx, payer := canonicalPaymasterEnv(t, canonicalPaymasterCode, nil)
 	result, err := ValidateFrameTransaction(evm, tx)
 	require.NoError(t, err)
 	require.Equal(t, payer, result.Payer)
 	require.True(t, result.Paymaster)
 	require.True(t, result.CanonicalPaymaster)
+	require.Empty(t, result.ProxyDependencies)
+	require.Equal(t, common.HexToHash("0x9ba61d8f9c407b55a09e03489d1199cdb58c5e4faa924bba7d468156c41cafa8"), canonicalPaymasterCodeHash.Value())
 	require.Equal(t, uint256.NewInt(123), &result.PendingWithdrawal)
 	require.Equal(t, uint256.NewInt(10_000_000), &result.PayerBalance)
 }
@@ -600,22 +602,54 @@ func TestFrameValidationCanonicalPaymaster(t *testing.T) {
 func TestFrameValidationCanonicalPaymasterRejections(t *testing.T) {
 	t.Parallel()
 	t.Run("code mismatch", func(t *testing.T) {
-		evm, tx, _ := canonicalPaymasterEnv(t, append(slices.Clone(canonicalPaymasterCode), byte(vm.STOP)))
+		evm, tx, _ := canonicalPaymasterEnv(t, append(slices.Clone(canonicalPaymasterCode), byte(vm.STOP)), nil)
 		_, err := ValidateFrameTransaction(evm, tx)
 		require.ErrorContains(t, err, "opcode SLOAD is not allowed in frame validation")
 	})
 	t.Run("unauthorized signer", func(t *testing.T) {
-		evm, tx, payer := canonicalPaymasterEnv(t, canonicalPaymasterCode)
+		evm, tx, payer := canonicalPaymasterEnv(t, canonicalPaymasterCode, nil)
 		require.NoError(t, evm.TransactionState().SetState(accounts.InternAddress(payer), accounts.InternKey(common.Hash{}), *uint256.NewInt(0x4000)))
 		_, err := ValidateFrameTransaction(evm, tx)
 		require.ErrorIs(t, err, vm.ErrExecutionReverted)
 	})
 }
 
+func TestFrameValidationCanonicalPaymasterTickets(t *testing.T) {
+	t.Parallel()
+	const released = 5
+	ticket := func(n byte) []byte { return append(make([]byte, 32), n) }
+	for name, tc := range map[string]struct {
+		data  []byte
+		valid bool
+	}{
+		"below released":  {data: ticket(released - 1), valid: true},
+		"at released":     {data: ticket(released)},
+		"truncated":       {data: ticket(0)[:32]},
+		"trailing byte":   {data: append(ticket(0), 0)},
+		"no ticket given": {valid: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			evm, tx, payer := canonicalPaymasterEnv(t, canonicalPaymasterCode, tc.data)
+			ts, slot := evm.TransactionState(), accounts.InternKey(common.Hash{})
+			packed, err := ts.GetState(accounts.InternAddress(payer), slot)
+			require.NoError(t, err)
+			packed.Or(&packed, new(uint256.Int).Lsh(uint256.NewInt(released), 160))
+			require.NoError(t, ts.SetState(accounts.InternAddress(payer), slot, packed))
+			result, err := ValidateFrameTransaction(evm, tx)
+			if !tc.valid {
+				require.ErrorIs(t, err, vm.ErrExecutionReverted)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, result.CanonicalPaymaster)
+		})
+	}
+}
+
 func TestFrameValidationCanonicalPaymasterSchemes(t *testing.T) {
 	t.Parallel()
 	t.Run("p256", func(t *testing.T) {
-		evm, tx, payer := canonicalPaymasterEnv(t, canonicalPaymasterCode)
+		evm, tx, payer := canonicalPaymasterEnv(t, canonicalPaymasterCode, nil)
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		require.NoError(t, err)
 		pub := make([]byte, 64)
@@ -638,7 +672,7 @@ func TestFrameValidationCanonicalPaymasterSchemes(t *testing.T) {
 		require.True(t, result.CanonicalPaymaster)
 	})
 	t.Run("arbitrary", func(t *testing.T) {
-		evm, tx, _ := canonicalPaymasterEnv(t, canonicalPaymasterCode)
+		evm, tx, _ := canonicalPaymasterEnv(t, canonicalPaymasterCode, nil)
 		tx.Signatures[1] = types.FrameSignature{Scheme: types.FrameSignatureArbitrary, Signature: []byte{1}}
 		_, err := ValidateFrameTransaction(evm, tx)
 		require.ErrorIs(t, err, vm.ErrExecutionReverted)
