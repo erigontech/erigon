@@ -32,6 +32,7 @@ import (
 	"testing"
 	"testing/quick"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1403,7 +1404,7 @@ func TestReleasePooledDropsALargeLogArena(t *testing.T) {
 	ts := NewPooled(NewNoopReader())
 	ts.WithTxContext(1, 0)
 	for range 64 {
-		ts.AddLog(&types.Log{Address: common.HexToAddress("0x1"), Data: make([]byte, 64<<10)})
+		ts.AddLog(&types.Log{Address: common.HexToAddress("0x1"), Data: make([]byte, int(64*datasize.KB))})
 	}
 	ReleasePooled(ts)
 	require.Same(t, ts, p.held)

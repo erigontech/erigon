@@ -21,6 +21,8 @@ import (
 	"slices"
 	"unsafe"
 
+	"github.com/c2h5oh/datasize"
+
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
@@ -39,7 +41,7 @@ const (
 
 	// What reset keeps for the next unit of work: room for a transaction that
 	// emits all the logs its gas buys. A run holding more is dropped whole.
-	maxKeptLogBytes = 16 << 20
+	maxKeptLogBytes = int(16 * datasize.MB)
 	logEntryBytes   = int(unsafe.Sizeof(types.Log{}) + unsafe.Sizeof(&types.Log{}))
 )
 

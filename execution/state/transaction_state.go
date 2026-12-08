@@ -467,7 +467,7 @@ func ReleaseExec(ts *TransactionState) {
 const maxPooledEntries = 16 * 1024
 
 // Log memory a call's pooled state may keep: many of them can sit idle at once.
-const maxPooledLogBytes = 2 << 20
+const maxPooledLogBytes = int(2 * datasize.MB)
 
 // resetForPool clears everything one call left and reports whether ts is
 // small enough to pool.
