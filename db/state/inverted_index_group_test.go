@@ -242,26 +242,25 @@ func TestIIWriterGroupWritesDuplicateOnce(t *testing.T) {
 	require.Equal(t, 3, puts[kv.TblLogAddressKeys])
 }
 
-func TestIIWriterGroupAddZeroAllocs(t *testing.T) {
-	db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
-	w := newIIStreamWriter(db, "logaddrs", iiGroupRAM, t.TempDir())
-	defer w.close()
-	keys := make([][]byte, 1000)
-	for i := range keys {
-		keys[i] = binary.BigEndian.AppendUint64(make([]byte, 12), uint64(i))
-	}
-	txNum := uint64(1)
-	addAll := func() {
-		for _, k := range keys {
-			if err := w.Add(k, txNum); err != nil {
-				t.Fatal(err)
+func TestIIWriterGroupSpillSendsLaterAddsToEtl(t *testing.T) {
+	run := func(groupRAM uint64) []string {
+		db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
+		defer db.Close()
+		w := newIIStreamWriter(db, "logaddrs", groupRAM, t.TempDir())
+		defer w.close()
+		addRange := func(from, to uint64) {
+			for txNum := from; txNum < to; txNum++ {
+				require.NoError(t, w.Add(binary.BigEndian.AppendUint64(nil, txNum%50), txNum))
 			}
 		}
-		txNum++
+		addRange(0, 1000)
+		require.Nil(t, w.group, "spilled")
+		addRange(1000, 2000)
+		require.Nil(t, w.group, "later adds go to etl")
+		require.NoError(t, flushIIWriter(t.Context(), db, w, map[string]int{}))
+		return dumpIITables(t, db)
 	}
-	for range 200 {
-		addAll()
-	}
-	require.NoError(t, flushIIWriter(t.Context(), db, w, map[string]int{}))
-	require.Zero(t, testing.AllocsPerRun(100, addAll))
+	etl := run(0)
+	require.NotEmpty(t, etl)
+	require.Equal(t, etl, run(uint64(4*datasize.KB)))
 }

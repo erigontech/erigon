@@ -34,19 +34,23 @@ const iiGroupRAM = uint64(64 * datasize.MB)
 
 const iiArenaChunk = int(64 * datasize.KB)
 
+// Measured heap per distinct key beyond its bytes (map slot, slice headers, append growth) and per txNum.
+const (
+	iiKeyCost   = 100
+	iiTxNumCost = 32
+)
+
 type iiKeyRef struct {
 	txNum uint64
 	id    int32
 }
 
 // iiGroup holds one batch of an inverted index with one entry per distinct key.
-// All memory is reused by the next batch.
 type iiGroup struct {
-	ids   map[string]int32 // map keys point into arena
-	keys  [][]byte
-	arena [][]byte
-	inUse int // arena chunks used by this batch
-	posts [][]uint64
+	ids    map[string]int32 // map keys point into arena
+	keys   [][]byte
+	arena  []byte
+	txNums [][]uint64
 
 	refs      []iiKeyRef // keys table rows in Add order
 	unordered bool
@@ -57,24 +61,13 @@ type iiGroup struct {
 	seeks []byte
 }
 
-func (g *iiGroup) empty() bool { return len(g.refs) == 0 }
-
 func (g *iiGroup) alloc(key []byte) []byte {
-	if g.inUse == 0 || len(g.arena[g.inUse-1])+len(key) > cap(g.arena[g.inUse-1]) {
-		if g.inUse == len(g.arena) {
-			g.arena = append(g.arena, make([]byte, 0, max(iiArenaChunk, len(key))))
-		}
-		if cap(g.arena[g.inUse]) < len(key) {
-			g.arena[g.inUse] = make([]byte, 0, len(key))
-		}
-		g.arena[g.inUse] = g.arena[g.inUse][:0]
-		g.inUse++
+	if len(g.arena)+len(key) > cap(g.arena) {
+		g.arena = make([]byte, 0, max(iiArenaChunk, len(key)))
 	}
-	chunk := g.arena[g.inUse-1]
-	start := len(chunk)
-	chunk = append(chunk, key...)
-	g.arena[g.inUse-1] = chunk
-	return chunk[start:len(chunk):len(chunk)]
+	start := len(g.arena)
+	g.arena = append(g.arena, key...)
+	return g.arena[start:len(g.arena):len(g.arena)]
 }
 
 // add returns the bytes the batch holds.
@@ -85,52 +78,38 @@ func (g *iiGroup) add(key []byte, txNum uint64) uint64 {
 		id = int32(len(g.keys))
 		g.keys = append(g.keys, k)
 		g.ids[unsafe.String(unsafe.SliceData(k), len(k))] = id
-		if int(id) < len(g.posts) {
-			g.posts[id] = g.posts[id][:0]
-		} else {
-			g.posts = append(g.posts, nil)
-		}
-		g.bytes += uint64(len(key)) + 64
+		g.txNums = append(g.txNums, nil)
+		g.bytes += uint64(len(key)) + iiKeyCost
 	}
-	p := g.posts[id]
-	if len(p) > 0 && p[len(p)-1] == txNum { // producers add in txNum order
+	t := g.txNums[id]
+	if len(t) > 0 && t[len(t)-1] == txNum { // producers add in txNum order
 		return g.bytes
 	}
-	g.posts[id] = append(p, txNum)
+	g.txNums[id] = append(t, txNum)
 	if len(g.refs) > 0 && txNum < g.refs[len(g.refs)-1].txNum {
 		g.unordered = true
 	}
 	g.refs = append(g.refs, iiKeyRef{txNum: txNum, id: id})
-	g.bytes += 8 + uint64(unsafe.Sizeof(iiKeyRef{}))
+	g.bytes += iiTxNumCost
 	return g.bytes
 }
 
-// postings returns the ascending distinct txNums of id.
-func (g *iiGroup) postings(id int32) []uint64 {
+// txNumsOf returns the ascending distinct txNums of id.
+func (g *iiGroup) txNumsOf(id int32) []uint64 {
 	if g.unordered {
-		slices.Sort(g.posts[id])
-		g.posts[id] = slices.Compact(g.posts[id])
+		slices.Sort(g.txNums[id])
+		g.txNums[id] = slices.Compact(g.txNums[id])
 	}
-	return g.posts[id]
+	return g.txNums[id]
 }
 
-func (g *iiGroup) reset() {
-	clear(g.ids)
-	g.keys = g.keys[:0]
-	g.inUse = 0
-	g.refs = g.refs[:0]
-	g.unordered = false
-	g.bytes = 0
-}
-
-// spillGroup moves the group to the etl collectors; Flush then takes the etl path.
+// spillGroup moves the group to the etl collectors; the rest of the batch goes to etl too.
 func (w *InvertedIndexBufferedWriter) spillGroup() error {
 	g := w.group
-	if w.index == nil {
-		w.index = newWriterCollector(w.filenameBase+".ii.vals", w.tmpdir, w.logger)
-	}
+	w.group = nil
+	w.index = newWriterCollector(w.filenameBase+".ii.vals", w.tmpdir, w.logger)
 	for id, key := range g.keys {
-		for _, txNum := range g.postings(int32(id)) {
+		for _, txNum := range g.txNumsOf(int32(id)) {
 			binary.BigEndian.PutUint64(w.txNumBytes[:], txNum)
 			if err := w.index.Collect(key, w.txNumBytes[:]); err != nil {
 				return err
@@ -143,14 +122,12 @@ func (w *InvertedIndexBufferedWriter) spillGroup() error {
 			return err
 		}
 	}
-	g.reset()
 	return nil
 }
 
 func (w *InvertedIndexBufferedWriter) flushGroup(ctx context.Context, tx kv.RwTx) error {
 	g := w.group
-	defer g.reset()
-	g.order = g.order[:0]
+	defer func() { w.group = nil }()
 	for id := range int32(len(g.keys)) {
 		g.order = append(g.order, id)
 	}
@@ -171,7 +148,7 @@ func (w *InvertedIndexBufferedWriter) putGroupIndex(ctx context.Context, chunks 
 	g := w.group
 	putAll := func(ids []int32) error {
 		for _, id := range ids {
-			if err := chunks.put(g.keys[id], g.postings(id)); err != nil {
+			if err := chunks.put(g.keys[id], g.txNumsOf(id)); err != nil {
 				return err
 			}
 		}
@@ -190,7 +167,7 @@ func (w *InvertedIndexBufferedWriter) putGroupIndex(ctx context.Context, chunks 
 		g.seeks = slices.Grow(g.seeks[:0], 8*len(batch))
 		for _, id := range batch {
 			start := len(g.seeks)
-			g.seeks = binary.BigEndian.AppendUint64(g.seeks, g.postings(id)[0])
+			g.seeks = binary.BigEndian.AppendUint64(g.seeks, g.txNumsOf(id)[0])
 			g.pairs = append(g.pairs, [2][]byte{g.keys[id], g.seeks[start:len(g.seeks)]})
 		}
 		if err := w.prefetcher.prefetch(ctx, g.pairs); err != nil {

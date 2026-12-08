@@ -370,6 +370,13 @@ func (w *InvertedIndexBufferedWriter) Add(key []byte, txNum uint64) error {
 	if w.discard {
 		return nil
 	}
+	if w.index != nil {
+		binary.BigEndian.PutUint64(w.txNumBytes[:], txNum)
+		if err := w.keysCollector().Collect(w.txNumBytes[:], key); err != nil {
+			return err
+		}
+		return w.index.Collect(key, w.txNumBytes[:])
+	}
 	if w.group == nil {
 		w.group = &iiGroup{ids: map[string]int32{}}
 	}
@@ -383,12 +390,8 @@ func (w *InvertedIndexBufferedWriter) Flush(ctx context.Context, tx kv.RwTx) err
 	if w.discard {
 		return nil
 	}
-	if w.group != nil && !w.group.empty() {
-		if w.index != nil || w.indexKeys != nil {
-			if err := w.spillGroup(); err != nil {
-				return err
-			}
-		} else if err := w.flushGroup(ctx, tx); err != nil {
+	if w.group != nil {
+		if err := w.flushGroup(ctx, tx); err != nil {
 			return err
 		}
 	}
