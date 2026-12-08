@@ -1012,62 +1012,64 @@ func dumpBlocksRange(ctx context.Context, blockFrom, blockTo uint64, enc seg.Enc
 		return lastTxNum, nil, err
 	}
 
-	// A block .seg triple (headers/bodies/transactions) is committed
-	// atomically: if any member fails, the earlier members must be
-	// retracted so the caller never sees a partial triple. dumpRange
-	// cleans up its own artifacts on failure; this defer covers the
-	// sibling members already on disk when a later dumpRange fails.
-	var committed []snaptype.FileInfo
+	// The triple is built in a staging directory and promoted once every
+	// member verifies, so a partial generation never carries a real name.
+	// The staging directory is under tmpDir rather than snapDir because the
+	// snapshots directory is walked recursively in several places, and a
+	// final name inside it would read as a finished file.
+	salt, saltErr := snaptype.GetIndexSalt(snapDir, logger)
+	if saltErr != nil {
+		return 0, nil, saltErr
+	}
+	partDir := filepath.Join(tmpDir, fmt.Sprintf("%d-%d-staging%s", blockFrom, blockTo, snaptype.PartSuffix))
+	if rmErr := dir2.RemoveAll(partDir); rmErr != nil {
+		return 0, nil, rmErr
+	}
+	dir2.MustExist(partDir)
 	defer func() {
-		if err == nil {
-			return
+		if err != nil {
+			_ = dir2.RemoveAll(partDir)
+			producedFiles = nil
 		}
-		removeBlockTripleArtifacts(committed)
-		producedFiles = nil
 	}()
 
-	hdrFI := snaptype2.Headers.FileInfo(snapDir, blockFrom, blockTo)
+	hdrFI := snaptype2.Headers.FileInfo(partDir, blockFrom, blockTo)
 	headersDump := func(ctx context.Context, db kv.RoDB, cc *chain.Config, from, to uint64, fk firstKeyGetter, collect func([]byte) error, w int, l log.Lvl, lg log.Logger) (uint64, error) {
 		return DumpHeadersRaw(ctx, db, cc, from, to, fk, collect, w, l, lg, false, blockReader)
 	}
-	if _, err = dumpRange(ctx, hdrFI, enc,
+	if _, err = dumpRange(ctx, hdrFI, enc, salt,
 		headersDump, nil, chainDB, chainConfig, tmpDir, workers, lvl, logger, inProgress); err != nil {
 		return 0, nil, err
 	}
-	producedFiles = append(producedFiles, hdrFI.Name())
-	committed = append(committed, hdrFI)
 
-	bodyFI := snaptype2.Bodies.FileInfo(snapDir, blockFrom, blockTo)
-	if lastTxNum, err = dumpRange(ctx, bodyFI, enc,
+	bodyFI := snaptype2.Bodies.FileInfo(partDir, blockFrom, blockTo)
+	if lastTxNum, err = dumpRange(ctx, bodyFI, enc, salt,
 		DumpBodies, func(context.Context) uint64 { return firstTxNum }, chainDB, chainConfig, tmpDir, workers, lvl, logger, inProgress); err != nil {
-		return lastTxNum, producedFiles, err
+		return lastTxNum, nil, err
 	}
-	producedFiles = append(producedFiles, bodyFI.Name())
-	committed = append(committed, bodyFI)
 
-	txFI := snaptype2.Transactions.FileInfo(snapDir, blockFrom, blockTo)
-	if _, err = dumpRange(ctx, txFI, enc,
+	txFI := snaptype2.Transactions.FileInfo(partDir, blockFrom, blockTo)
+	if _, err = dumpRange(ctx, txFI, enc, salt,
 		DumpTxs, func(context.Context) uint64 { return firstTxNum }, chainDB, chainConfig, tmpDir, workers, lvl, logger, inProgress); err != nil {
-		return lastTxNum, producedFiles, err
+		return lastTxNum, nil, err
 	}
-	producedFiles = append(producedFiles, txFI.Name())
 
-	return lastTxNum, producedFiles, nil
-}
-
-// removeBlockTripleArtifacts removes the .seg and every accessor file
-// for each committed block-file. Best-effort — individual RemoveFile
-// failures don't stop the sweep. Used by dumpBlocksRange to preserve
-// triple atomicity when a later member fails after earlier members
-// have already been written.
-func removeBlockTripleArtifacts(committed []snaptype.FileInfo) {
-	for i := range committed {
-		fi := &committed[i]
-		_ = dir2.RemoveFile(fi.Path)
-		for _, idxName := range fi.Type.IdxFileNames(fi.From, fi.To) {
-			_ = dir2.RemoveFile(filepath.Join(fi.Dir(), idxName))
+	staged := []snaptype.FileInfo{hdrFI, bodyFI, txFI}
+	for i := range staged {
+		if verifyErr := VerifyCountsAgainstName(staged[i]); verifyErr != nil {
+			return lastTxNum, nil, verifyErr
+		}
+		if verifyErr := VerifyAccessorsAgainstPrimary(staged[i]); verifyErr != nil {
+			return lastTxNum, nil, verifyErr
 		}
 	}
+
+	if producedFiles, err = promoteStagedGroup(staged, snapDir); err != nil {
+		return lastTxNum, nil, err
+	}
+	_ = dir2.RemoveAll(partDir)
+
+	return lastTxNum, producedFiles, nil
 }
 
 type (
@@ -1075,9 +1077,43 @@ type (
 	dumpFunc       func(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFrom, blockTo uint64, firstKey firstKeyGetter, collector func(v []byte) error, workers int, lvl log.Lvl, logger log.Logger) (uint64, error)
 )
 
-// BlockEncoding is the encoding a block range of this length is written as.
-// E3 keeps the db small by retiring early, so a short range is written
-// uncompressed to keep the build fast and is compressed when merged.
+// promoteStagedGroup moves a verified generation out of staging under its real
+// names. Accessors go before their primary, so a primary that has become
+// visible always has the accessors built from it. A failure part way retracts
+// what it has already moved rather than leaving a half-visible generation.
+func promoteStagedGroup(staged []snaptype.FileInfo, snapDir string) (names []string, err error) {
+	var moved []string
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, p := range moved {
+			_ = dir2.RemoveFile(p)
+		}
+		names = nil
+	}()
+
+	for i := range staged {
+		f := &staged[i]
+		members := append(f.Type.IdxFileNames(f.From, f.To), f.Name())
+		for _, m := range members {
+			src := filepath.Join(f.Dir(), m)
+			if exists, existErr := dir2.FileExist(src); existErr != nil {
+				return nil, existErr
+			} else if !exists {
+				continue
+			}
+			dst := filepath.Join(snapDir, m)
+			if err = os.Rename(src, dst); err != nil {
+				return nil, fmt.Errorf("promote %s: %w", m, err)
+			}
+			moved = append(moved, dst)
+		}
+		names = append(names, f.Name())
+	}
+	return names, nil
+}
+
 func BlockEncoding(from, to uint64) seg.Encoding {
 	return seg.Encoding{
 		Compressed: to-from >= snaptype.Erigon2MergeLimit-1,
@@ -1112,7 +1148,7 @@ func oneEntryPerBlock(t snaptype.Type) bool {
 	}
 }
 
-func dumpRange(ctx context.Context, f snaptype.FileInfo, enc seg.Encoding, dumper dumpFunc, firstKey firstKeyGetter, chainDB kv.RoDB, chainConfig *chain.Config, tmpDir string, workers int, lvl log.Lvl, logger log.Logger, inProgress *snapshotsync.BaseRoSnapshots) (uint64, error) {
+func dumpRange(ctx context.Context, f snaptype.FileInfo, enc seg.Encoding, salt uint32, dumper dumpFunc, firstKey firstKeyGetter, chainDB kv.RoDB, chainConfig *chain.Config, tmpDir string, workers int, lvl log.Lvl, logger log.Logger, inProgress *snapshotsync.BaseRoSnapshots) (uint64, error) {
 	// Claim this (type, range) so a concurrent OpenFolder doesn't pick up the
 	// .seg before its index is built and race our BuildIndexes below.
 	if inProgress != nil {
@@ -1178,7 +1214,7 @@ func dumpRange(ctx context.Context, f snaptype.FileInfo, enc seg.Encoding, dumpe
 
 	p := &background.Progress{}
 
-	if err := f.Type.BuildIndexes(ctx, f, nil, chainConfig, tmpDir, p, lvl, logger); err != nil {
+	if err := f.Type.BuildIndexesWithSalt(ctx, f, salt, nil, chainConfig, tmpDir, p, lvl, logger); err != nil {
 		// Compress succeeded, .seg is on disk, .idx build failed
 		// (including ctx.Canceled from CancelInFlight). Remove the .seg
 		// + any partial accessor so the next retire attempt starts

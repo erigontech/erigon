@@ -279,48 +279,6 @@ func TestRetireMergedTransactionFilesBelow(t *testing.T) {
 	require.True(t, ok, "only transaction segments are retired")
 }
 
-// TestRemoveBlockTripleArtifacts_RemovesSegAndAccessors pins the
-// atomic-cleanup helper called from dumpBlocksRange when a later
-// triple member fails after earlier members have already been
-// written. Every file the helper is told to sweep must be gone
-// afterwards; files outside the committed slice must survive.
-func TestRemoveBlockTripleArtifacts_RemovesSegAndAccessors(t *testing.T) {
-	dir := t.TempDir()
-
-	touched := func(fi snaptype.FileInfo) []string {
-		files := []string{fi.Path}
-		for _, idx := range fi.Type.IdxFileNames(fi.From, fi.To) {
-			files = append(files, filepath.Join(fi.Dir(), idx))
-		}
-		for _, p := range files {
-			require.NoError(t, os.WriteFile(p, []byte("fake"), 0o644))
-		}
-		return files
-	}
-
-	hdrFI := snaptype2.Headers.FileInfo(dir, 0, 1000)
-	bodyFI := snaptype2.Bodies.FileInfo(dir, 0, 1000)
-	txFI := snaptype2.Transactions.FileInfo(dir, 0, 1000)
-
-	hdrFiles := touched(hdrFI)
-	bodyFiles := touched(bodyFI)
-	txFiles := touched(txFI)
-
-	// Simulate a transactions-side failure: headers + bodies were
-	// committed; transactions never made it past dumpRange's own
-	// cleanup so nothing of txFI is in `committed`.
-	removeBlockTripleArtifacts([]snaptype.FileInfo{hdrFI, bodyFI})
-
-	for _, p := range append(hdrFiles, bodyFiles...) {
-		_, err := os.Stat(p)
-		require.True(t, os.IsNotExist(err), "expected %s to be removed, got err=%v", p, err)
-	}
-	for _, p := range txFiles {
-		_, err := os.Stat(p)
-		require.NoError(t, err, "%s must not be touched — not in committed slice", p)
-	}
-}
-
 func TestDumpRangeErrorsWhenRangeAlreadyClaimed(t *testing.T) {
 	logger := log.New()
 	dir := t.TempDir()
@@ -338,7 +296,7 @@ func TestDumpRangeErrorsWhenRangeAlreadyClaimed(t *testing.T) {
 		return 0, errors.New("dumper must not run on a claimed range")
 	}
 
-	_, err := dumpRange(t.Context(), f, BlockEncoding(f.From, f.To), dumper, nil, nil, nil, dir, 1, log.LvlInfo, logger, &snapshots.BaseRoSnapshots)
+	_, err := dumpRange(t.Context(), f, BlockEncoding(f.From, f.To), 0, dumper, nil, nil, nil, dir, 1, log.LvlInfo, logger, &snapshots.BaseRoSnapshots)
 	require.ErrorIs(t, err, snapshotsync.ErrRangeBuildInProgress)
 	require.False(t, dumperCalled)
 }
@@ -369,7 +327,7 @@ func TestDumpRangeRejectsShortDump(t *testing.T) {
 				return 0, nil
 			}
 
-			_, err := dumpRange(t.Context(), f, BlockEncoding(f.From, f.To), dumper, nil, nil, nil, filepath.Dir(f.Path), 1, log.LvlInfo, log.New(), nil)
+			_, err := dumpRange(t.Context(), f, BlockEncoding(f.From, f.To), 0, dumper, nil, nil, nil, filepath.Dir(f.Path), 1, log.LvlInfo, log.New(), nil)
 			require.Error(t, err, "a short dump must not be accepted under a full-range filename")
 			require.Contains(t, err.Error(), "sparse in requested range")
 
@@ -396,7 +354,7 @@ func TestDumpRangePassesCompleteDumpToIndexing(t *testing.T) {
 		return 0, nil
 	}
 
-	_, err := dumpRange(t.Context(), f, BlockEncoding(f.From, f.To), dumper, nil, nil, nil, filepath.Dir(f.Path), 1, log.LvlInfo, log.New(), nil)
+	_, err := dumpRange(t.Context(), f, BlockEncoding(f.From, f.To), 0, dumper, nil, nil, nil, filepath.Dir(f.Path), 1, log.LvlInfo, log.New(), nil)
 	if err != nil {
 		require.NotContains(t, err.Error(), "sparse in requested range",
 			"a complete dump must clear the count gate")
@@ -413,7 +371,7 @@ func TestDumpRangeAllowsShortTransactions(t *testing.T) {
 		return 0, collector([]byte{1})
 	}
 
-	_, err := dumpRange(t.Context(), f, BlockEncoding(f.From, f.To), dumper, nil, nil, nil, filepath.Dir(f.Path), 1, log.LvlInfo, log.New(), nil)
+	_, err := dumpRange(t.Context(), f, BlockEncoding(f.From, f.To), 0, dumper, nil, nil, nil, filepath.Dir(f.Path), 1, log.LvlInfo, log.New(), nil)
 	if err != nil {
 		require.NotContains(t, err.Error(), "sparse in requested range",
 			"transactions emit one entry per txn, not per block — the count rule must not apply")
