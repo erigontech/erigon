@@ -221,7 +221,7 @@ func TestIIWriterGroupMatchesEtl(t *testing.T) {
 	)
 	run := func(groupRAM datasize.ByteSize) []string {
 		db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
-		defer db.Close()
+		t.Cleanup(db.Close)
 		require.NoError(t, replayIIStream(t.Context(), db, ops, groupRAM, t.TempDir()))
 		return dumpIITables(t, db)
 	}
@@ -233,6 +233,7 @@ func TestIIWriterGroupMatchesEtl(t *testing.T) {
 
 func TestIIWriterGroupWritesDuplicateOnce(t *testing.T) {
 	db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
+	t.Cleanup(db.Close)
 	w := newIIStreamWriter(db, "logaddrs", iiGroupRAM, t.TempDir())
 	defer w.close()
 	k1, k2 := []byte("key1"), []byte("key2")
@@ -250,7 +251,7 @@ func TestIIWriterGroupWritesDuplicateOnce(t *testing.T) {
 func TestIIWriterGroupSpillSendsLaterAddsToEtl(t *testing.T) {
 	run := func(groupRAM datasize.ByteSize) []string {
 		db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
-		defer db.Close()
+		t.Cleanup(db.Close)
 		w := newIIStreamWriter(db, "logaddrs", groupRAM, t.TempDir())
 		defer w.close()
 		addRange := func(from, to uint64) {
@@ -277,6 +278,7 @@ func TestIIWriterFlushCanceledWithoutPrefetch(t *testing.T) {
 	}{{"etl", 0}, {"group", iiGroupRAM}} {
 		t.Run(arm.name, func(t *testing.T) {
 			db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
+			t.Cleanup(db.Close)
 			w := newIIStreamWriter(db, "logaddrs", arm.groupRAM, t.TempDir())
 			w.prefetcher = nil
 			defer w.close()
@@ -295,6 +297,7 @@ func TestIIWriterFlushCanceledWithoutPrefetch(t *testing.T) {
 
 func TestIIWriterCloseReleasesGroup(t *testing.T) {
 	db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
+	t.Cleanup(db.Close)
 	w := newIIStreamWriter(db, "logaddrs", iiGroupRAM, t.TempDir())
 	require.NoError(t, w.Add([]byte("test"), 5))
 	w.close()
@@ -316,6 +319,7 @@ func TestIIWriterFlushRetryAfterCursorError(t *testing.T) {
 	}{{"etl", 0}, {"group", iiGroupRAM}} {
 		t.Run(arm.name, func(t *testing.T) {
 			db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
+			t.Cleanup(db.Close)
 			w := newIIStreamWriter(db, "logaddrs", arm.groupRAM, t.TempDir())
 			defer w.close()
 			require.NoError(t, w.Add([]byte("test"), 5))
@@ -333,7 +337,7 @@ func TestIIWriterFlushRetryAfterCursorError(t *testing.T) {
 func TestIIWriterEmptyKeySpillMatchesEtl(t *testing.T) {
 	run := func(groupRAM datasize.ByteSize, spill bool) []string {
 		db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
-		defer db.Close()
+		t.Cleanup(db.Close)
 		w := newIIStreamWriter(db, "logaddrs", groupRAM, t.TempDir())
 		defer w.close()
 		require.NoError(t, w.Add([]byte{}, 5))
@@ -353,6 +357,7 @@ func TestIIWriterEmptyKeySpillMatchesEtl(t *testing.T) {
 
 func TestIIWriterSpillErrorKeepsGroup(t *testing.T) {
 	db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
+	t.Cleanup(db.Close)
 	w := newIIStreamWriter(db, "logaddrs", iiGroupRAM, t.TempDir())
 	defer w.close()
 	require.NoError(t, w.Add([]byte("a"), 5))
@@ -372,6 +377,7 @@ func TestIIWriterSpillErrorKeepsGroup(t *testing.T) {
 
 func TestIIWriterRejectsLongKeyAtAdd(t *testing.T) {
 	db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
+	t.Cleanup(db.Close)
 	tooLong := make([]byte, etl.MaxKeyLen+1)
 	grouped := newIIStreamWriter(db, "logaddrs", iiGroupRAM, t.TempDir())
 	defer grouped.close()

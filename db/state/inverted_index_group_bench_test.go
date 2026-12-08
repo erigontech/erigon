@@ -73,6 +73,7 @@ func BenchmarkIIWriterStream(b *testing.B) {
 			for b.Loop() {
 				b.StopTimer()
 				db := mdbxtest.New(b, b.TempDir(), dbcfg.ChainDB)
+				b.Cleanup(db.Close)
 				tmpdir := b.TempDir()
 				b.StartTimer()
 				err := replayIIStream(b.Context(), db, ops, arm.groupRAM, tmpdir)
