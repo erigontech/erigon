@@ -32,34 +32,11 @@ func NewVersionMapWriteView(keys WriteSetView, vm *VersionMap, txIdx int) WriteS
 }
 
 func (v *versionMapWriteView) Balances() iter.Seq2[accounts.Address, *VersionedWrite[uint256.Int]] {
-	return func(yield func(accounts.Address, *VersionedWrite[uint256.Int]) bool) {
-		var vw VersionedWrite[uint256.Int]
-		for addr, kw := range v.keys.Balances() {
-			vw = VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: kw.Version, valStatus: kw.valStatus}, Val: kw.Val}
-			if val, res, ok := v.vm.ReadBalance(addr, v.txIdx+1); ok && res.Status() != MVReadResultNone {
-				vw.Val, vw.valStatus = val, res.ValStatus()
-			}
-			if !yield(addr, &vw) {
-				return
-			}
-		}
-	}
+	return v.keys.Balances()
 }
 
 func (v *versionMapWriteView) Nonces() iter.Seq2[accounts.Address, *VersionedWrite[uint64]] {
-	return func(yield func(accounts.Address, *VersionedWrite[uint64]) bool) {
-		var vw VersionedWrite[uint64]
-		for addr, kw := range v.keys.Nonces() {
-			val, ok := versionedUpdateNonce(v.vm, addr, v.txIdx+1)
-			if !ok {
-				val = kw.Val
-			}
-			vw = VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: kw.Version}, Val: val}
-			if !yield(addr, &vw) {
-				return
-			}
-		}
-	}
+	return v.keys.Nonces()
 }
 
 func (v *versionMapWriteView) AccountValues() iter.Seq2[accounts.Address, *VersionedWrite[accountValues]] {
