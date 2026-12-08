@@ -84,9 +84,12 @@ jobs:
           # Remove runs that wait for approval, so nobody approves them later,
           # and cancel runs that already started. Runs of a fork pull request are
           # not linked to it, so they are matched by head repository and commit.
-          gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&event=pull_request" --paginate \
-          | jq -r --arg repo "$HEAD_REPO" \
+          # All pages are read first: deleting runs shifts the later pages.
+          gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=100" --paginate \
+            > "$RUNNER_TEMP/runs.json"
+          jq -r --arg repo "$HEAD_REPO" \
               '.workflow_runs[] | select(.head_repository.full_name == $repo) | "\(.id) \(.status) \(.conclusion)"' \
+              "$RUNNER_TEMP/runs.json" \
           | while read -r id status conclusion; do
               if [ "$status" = action_required ] || [ "$conclusion" = action_required ]; then
                 gh api -X DELETE "repos/$REPO/actions/runs/$id" || echo "::warning::could not delete run $id"
