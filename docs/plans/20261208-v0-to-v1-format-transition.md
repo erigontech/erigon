@@ -3,6 +3,17 @@
 **Status: deferred.** Not worth doing under today's distribution. Sequenced for
 the dynamic-swarm phase, after release 1 ships.
 
+**Operating expectation until then: do not expect to reproduce a V0 file.** A
+V0-era name is download-only. A local build of one will not match the published
+bytes, and that is the expected outcome, not a fault - a check that compares
+them must read it as "wrong era", never as divergence or a retire bug.
+
+There is no live exposure today, because no node rebuilds that history: the
+deep 100k files are downloaded, and the ranges a node retires or re-retires at
+the tip are all V1-era. The exposure appears when a node syncs from scratch and
+retires its own deep history, which is the case §6.3 of the manifest spec
+describes.
+
 **Related:** [manifest and distribution](20261205-snapshot-distribution-and-manifest.md)
 §6.1–§6.3 (the parameters that determine a file's bytes, and why they are
 agreed rather than chosen by a producer).
