@@ -18,86 +18,37 @@ package bscp2p
 
 import (
 	"context"
-	"fmt"
-
-	"github.com/holiman/uint256"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/event"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/p2p"
 	"github.com/erigontech/erigon/execution/types"
-	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
 	"github.com/erigontech/erigon/p2p/protocols/eth"
-	"github.com/erigontech/erigon/p2p/sentry/libsentry"
 )
 
-func NewService(logger log.Logger, maxPeers int, sc sentryproto.SentryClient, sdf libsentry.StatusDataFactory, tmpDir string) *Service {
-	peerPenalizer := p2p.NewPeerPenalizer(sc)
-	messageListener := p2p.NewMessageListener(logger, sc, sdf, peerPenalizer)
-	peerTracker := p2p.NewPeerTracker(logger, messageListener)
-	messageSender := p2p.NewMessageSender(sc)
+// NewService builds the BSC fetchers on the node's shared execution-p2p
+// components, which the sentry provider runs.
+func NewService(logger log.Logger, listener *p2p.MessageListener, tracker *p2p.PeerTracker, sender *p2p.MessageSender, penalizer *p2p.PeerPenalizer, tmpDir string) *Service {
 	var fetcher p2p.Fetcher
-	fetcher = p2p.NewFetcher(logger, messageListener, messageSender)
-	fetcher = p2p.NewPenalizingFetcher(logger, fetcher, peerPenalizer)
-	fetcher = p2p.NewTrackingFetcher(fetcher, peerTracker)
-	publisher := p2p.NewPublisher(logger, messageSender, peerTracker)
-	bbd := p2p.NewBackwardBlockDownloader(logger, fetcher, peerTracker, tmpDir)
+	fetcher = p2p.NewFetcher(logger, listener, sender)
+	fetcher = p2p.NewPenalizingFetcher(logger, fetcher, penalizer)
+	fetcher = p2p.NewTrackingFetcher(fetcher, tracker)
 	return &Service{
-		logger:          logger,
 		fetcher:         fetcher,
-		messageListener: messageListener,
-		peerPenalizer:   peerPenalizer,
-		peerTracker:     peerTracker,
-		publisher:       publisher,
-		bbd:             bbd,
-		maxPeers:        maxPeers,
+		messageListener: listener,
+		peerPenalizer:   penalizer,
+		peerTracker:     tracker,
+		bbd:             p2p.NewBackwardBlockDownloader(logger, fetcher, tracker, tmpDir),
 	}
 }
 
 type Service struct {
-	logger          log.Logger
 	fetcher         p2p.Fetcher
 	messageListener *p2p.MessageListener
 	peerPenalizer   *p2p.PeerPenalizer
 	peerTracker     *p2p.PeerTracker
-	publisher       *p2p.Publisher
 	bbd             *p2p.BackwardBlockDownloader
-	maxPeers        int
-}
-
-func (s *Service) Run(ctx context.Context) error {
-	s.logger.Info("[p2p] running p2p service component")
-
-	eg, ctx := errgroup.WithContext(ctx)
-	eg.Go(func() error {
-		if err := s.messageListener.Run(ctx); err != nil {
-			return fmt.Errorf("message listener failed: %w", err)
-		}
-
-		return nil
-	})
-	eg.Go(func() error {
-		if err := s.peerTracker.Run(ctx); err != nil {
-			return fmt.Errorf("peer tracker failed: %w", err)
-		}
-
-		return nil
-	})
-	eg.Go(func() error {
-		if err := s.publisher.Run(ctx); err != nil {
-			return fmt.Errorf("peer Publisher failed: %w", err)
-		}
-
-		return nil
-	})
-
-	return eg.Wait()
-}
-
-func (s *Service) MaxPeers() int {
-	return s.maxPeers
 }
 
 func (s *Service) ListPeersMayHaveBlockNum(blockNum uint64) []*p2p.PeerId {
@@ -114,14 +65,6 @@ func (s *Service) FetchBodies(ctx context.Context, headers []*types.Header, peer
 
 func (s *Service) FetchBlocksBackwards(ctx context.Context, hash common.Hash, hr p2p.BbdHeaderReader, opts ...p2p.BbdOption) (p2p.BbdResultFeed, error) {
 	return s.bbd.DownloadBlocksBackwards(ctx, hash, hr, opts...)
-}
-
-func (s *Service) PublishNewBlock(block *types.Block, td uint256.Int) {
-	s.publisher.PublishNewBlock(block, td)
-}
-
-func (s *Service) PublishNewBlockHashes(block *types.Block) {
-	s.publisher.PublishNewBlockHashes(block)
 }
 
 func (s *Service) Penalize(ctx context.Context, peerId *p2p.PeerId) error {

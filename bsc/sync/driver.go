@@ -27,8 +27,6 @@ import (
 	"fmt"
 	"time"
 
-	"golang.org/x/sync/errgroup"
-
 	bscp2p "github.com/erigontech/erigon/bsc/p2p"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -51,8 +49,8 @@ type Config struct {
 	FcuInterval uint64 // blocks between UpdateForkChoice calls during catch-up
 }
 
-// RunBlockDownloader runs the p2p service and the forward download loop until ctx
-// is cancelled, the target is reached, or a fatal error occurs.
+// RunBlockDownloader runs the forward download loop until ctx is cancelled, the
+// target is reached, or a fatal error occurs.
 func RunBlockDownloader(ctx context.Context, logger log.Logger, cfg Config) error {
 	if cfg.TargetBlock == 0 {
 		return fmt.Errorf("bsc/sync: --sync.target-block is required (tip-following not implemented)")
@@ -60,26 +58,7 @@ func RunBlockDownloader(ctx context.Context, logger log.Logger, cfg Config) erro
 	if cfg.FcuInterval == 0 {
 		cfg.FcuInterval = defaultFcuBlocks
 	}
-	return runWithService(ctx, cfg.Svc.Run, func(ctx context.Context) error { return runParallel(ctx, logger, cfg) })
-}
-
-var errDownloaded = errors.New("download finished")
-
-// runWithService runs svc alongside download and returns when download ends or
-// either one fails.
-func runWithService(ctx context.Context, svc, download func(context.Context) error) error {
-	eg, ctx := errgroup.WithContext(ctx)
-	eg.Go(func() error { return svc(ctx) })
-	eg.Go(func() error {
-		if err := download(ctx); err != nil {
-			return err
-		}
-		return errDownloaded
-	})
-	if err := eg.Wait(); !errors.Is(err, errDownloaded) {
-		return err
-	}
-	return nil
+	return runParallel(ctx, logger, cfg)
 }
 
 // runParallel downloads [head+1, TargetBlock] with the parallel multi-peer range

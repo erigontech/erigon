@@ -989,9 +989,10 @@ func New(
 	if chainConfig.Parlia != nil {
 		backend.bscP2PService = bscp2p.NewService(
 			logger,
-			p2pConfig.MaxPeers,
-			backend.sentryProvider.Multiplexer,
-			statusDataProvider.GetStatusData,
+			backend.sentryProvider.ExecutionP2PMessageListener,
+			backend.sentryProvider.ExecutionP2PPeerTracker,
+			backend.sentryProvider.ExecutionP2PMessageSender,
+			backend.sentryProvider.ExecutionP2PPeerPenalizer,
 			config.Dirs.Tmp,
 		)
 	}
