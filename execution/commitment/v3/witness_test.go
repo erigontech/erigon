@@ -44,6 +44,7 @@ type witnessBed struct {
 	v3State  []byte
 	accounts [][]byte
 	slots    [][]byte
+	tmpDir   string
 }
 
 type witnessKeys struct {
@@ -63,7 +64,7 @@ func (k witnessKeys) touch(u *commitment.Updates) {
 func newWitnessBed(t testing.TB, ops []commitmenttest.Op) *witnessBed {
 	t.Helper()
 	ctx := context.Background()
-	b := &witnessBed{hphMem: runner.NewMemory(runner.ContextSpec{}), v3Mem: runner.NewMemory(runner.ContextSpec{})}
+	b := &witnessBed{hphMem: runner.NewMemory(runner.ContextSpec{}), v3Mem: runner.NewMemory(runner.ContextSpec{}), tmpDir: t.TempDir()}
 	b.hphMem.Apply(ops)
 	b.v3Mem.Apply(ops)
 	for _, op := range ops {
@@ -103,7 +104,7 @@ func (b *witnessBed) hphWitness(t testing.TB, keys witnessKeys, exclusion bool) 
 	reader, _ := b.hphMem.Open(ctx)
 	hph := v2.NewHexPatriciaHashed(length.Addr, reader, commitment.DefaultTrieConfig())
 	require.NoError(t, hph.SetState(b.hphState))
-	u := commitment.NewUpdates(commitment.ModeUpdate, t.TempDir(), commitment.KeyToHexNibbleHash)
+	u := commitment.NewUpdates(commitment.ModeUpdate, b.tmpDir, commitment.KeyToHexNibbleHash)
 	defer u.Close()
 	keys.touch(u)
 	byHash, proved, root, err := hph.WitnessesByHash(ctx, u, exclusion)
@@ -119,7 +120,7 @@ func (b *witnessBed) v3Witness(t testing.TB, keys witnessKeys, exclusion bool) [
 	tr := b.openV3(ctx)
 	_, _, err := tr.RestoreState(b.v3State)
 	require.NoError(t, err)
-	u := commitment.NewUpdates(commitment.ModeCollect, t.TempDir(), commitment.KeyToHexNibbleHash)
+	u := commitment.NewUpdates(commitment.ModeCollect, b.tmpDir, commitment.KeyToHexNibbleHash)
 	defer u.Close()
 	keys.touch(u)
 	byHash, proved, root, err := tr.WitnessesByHash(ctx, u, exclusion)
@@ -135,7 +136,7 @@ func (b *witnessBed) v3NativeWitness(t testing.TB, keys witnessKeys, exclusion b
 	tr := b.openV3(ctx)
 	_, _, err := tr.RestoreState(b.v3State)
 	require.NoError(t, err)
-	u := commitment.NewUpdates(commitment.ModeCollect, t.TempDir(), commitment.KeyToHexNibbleHash)
+	u := commitment.NewUpdates(commitment.ModeCollect, b.tmpDir, commitment.KeyToHexNibbleHash)
 	defer u.Close()
 	keys.touch(u)
 	nodes, root, err := tr.WitnessNodes(ctx, u, exclusion)
