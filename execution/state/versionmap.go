@@ -1237,10 +1237,9 @@ func floorCell[T any](cells *cellStore[T], txIdx int) (int, *WriteCell[T]) {
 	return fk, fv
 }
 
-// floorRecordCell is floorCell over the account-values cells, skipping relative balance records (a
-// blind-credit delta carrier is not an account record): the base the commitment/view composes
-// nonce/incarnation/code-hash from must be the real floor (marker, absolute record or committed
-// origin), never a relative record's synthetic account. The balance is read from the balance cell.
+// floorRecordCell is floorCell over the account-values cells: the base the commitment/view composes
+// nonce/incarnation/code-hash from (marker, account record or committed origin). The balance is read
+// from the balance cell.
 func floorRecordCell(cells *cellStore[accountValues], txIdx int) (int, *WriteCell[accountValues]) {
 	if cells == nil {
 		return UnknownDep, nil
@@ -1249,9 +1248,6 @@ func floorRecordCell(cells *cellStore[accountValues], txIdx int) (int, *WriteCel
 	var fv *WriteCell[accountValues]
 	cells.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
 		if v.deleted() {
-			return true
-		}
-		if !v.Value.IsNil() && v.Value.balanceType != BalanceAbsolute {
 			return true
 		}
 		fk, fv = k, v
@@ -1518,12 +1514,6 @@ func readFloorRecord(vm *VersionMap, addr accounts.Address, txIdx int) (val acco
 		if v.Value.IsNil() && (v.Value.selfDestruct || v.Value.createContract) {
 			return true
 		}
-		// Skip a relative balance delta: it is a credit/debit on the balance, not an account
-		// record. The record read resolves existence/nonce/codehash from the real floor below it;
-		// the balance read adds the delta (RelativeBalanceDelta) onto that floor's balance.
-		if v.Value.balanceType != BalanceAbsolute {
-			return true
-		}
 		fk, fv = k, v
 		return false
 	})
@@ -1554,10 +1544,8 @@ func (vm *VersionMap) ReadSelfDestruct(addr accounts.Address, txIdx int) (bool, 
 	return val.selfDestruct, res, ok
 }
 
-// readFloorLifecycle descends the account-values cells like readFloor but skips a relative balance
-// record (account != nil, balanceType != absolute): a blind-credit delta carrier is not a lifecycle
-// cell, so a self-destruct read must resolve against the real lifecycle floor (marker, absolute
-// record or committed origin) below it rather than mistaking the delta for an in-flight destruct.
+// readFloorLifecycle descends the account-values cells like readFloor, resolving a self-destruct
+// read against the lifecycle floor (marker, account record or committed origin) below txIdx.
 func readFloorLifecycle(vm *VersionMap, addr accounts.Address, txIdx int) (val accountValues, res ReadResult, ok bool) {
 	res.depIdx = UnknownDep
 	res.incarnation = -1
@@ -1572,9 +1560,6 @@ func readFloorLifecycle(vm *VersionMap, addr accounts.Address, txIdx int) (val a
 	var fv *WriteCell[accountValues]
 	e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
 		if v.deleted() {
-			return true
-		}
-		if !v.Value.IsNil() && v.Value.balanceType != BalanceAbsolute {
 			return true
 		}
 		fk, fv = k, v
@@ -1604,55 +1589,6 @@ func readFloorLifecycle(vm *VersionMap, addr accounts.Address, txIdx int) (val a
 
 func (vm *VersionMap) ReadBalance(addr accounts.Address, txIdx int) (uint256.Int, ReadResult, bool) {
 	return readFloor(vm, addr, txIdx, func(e *AccountEntry) *cellStore[uint256.Int] { return &e.Balance })
-}
-
-// RelativeBalanceDelta sums the relative balance deltas recorded on addr's account records below
-// txIdx. An account is relative XOR absolute (a value read latches it absolute), so when ok the
-// caller resolves original balance + credit − debit; when !ok the balance is the normal absolute
-// cell. Only account.Balance of a relative record is the delta (the other fields are not a record).
-// dep is the highest contributing record's txIndex, the ordinary read dependency the caller records;
-// inFlight is true when a contributing record is still an Estimate, so the caller pauses on it like
-// any in-flight read. Delta vs absolute is irrelevant to validation — this is a balance dependency.
-func (vm *VersionMap) RelativeBalanceDelta(addr accounts.Address, txIdx, lowerBound int) (credit, debit uint256.Int, dep int, inFlight, ok bool) {
-	dep = UnknownDep
-	if vm == nil {
-		return credit, debit, dep, false, false
-	}
-	e := vm.load(addr)
-	if e == nil {
-		return credit, debit, dep, false, false
-	}
-	e.AccountValues.Descend(txIdx-1, func(k int, c *WriteCell[accountValues]) bool {
-		// Stop at the resolved base floor: records at or below it are already folded into base
-		// (an in-block absolute balance write read-modified-wrote them in; committed base uses a
-		// negative sentinel floor, so all relative records are above it).
-		if k <= lowerBound {
-			return false
-		}
-		if c.deleted() || c.Value.IsNil() {
-			return true
-		}
-		switch c.Value.balanceType {
-		case BalanceCredit:
-			credit.Add(&credit, &c.Value.balance)
-		case BalanceDebit:
-			debit.Add(&debit, &c.Value.balance)
-		default:
-			// An absolute account record is the resolved tx-origin barrier: it already folded in
-			// every delta below it, so the matching e.Balance cell at this tx is the resolve base.
-			// Stop — summing past it would double-count.
-			return false
-		}
-		if !ok {
-			dep = k
-		}
-		ok = true
-		if _, flag := c.loadState(); flag == FlagEstimate {
-			inFlight = true
-		}
-		return true
-	})
-	return credit, debit, dep, inFlight, ok
 }
 
 func (vm *VersionMap) ReadNonce(addr accounts.Address, txIdx int) (uint64, ReadResult, bool) {
@@ -2179,20 +2115,6 @@ func (vm *VersionMap) netAbsentDestruct(addr accounts.Address, txIndex int) bool
 // flushCell keeps the cell's incarnation when a re-execution flushes an equal value at
 // the same txIndex, so readers bound to it stay valid. A reincarnated account always
 // re-versions: across a removal an equal value does not mean an unchanged state.
-// ResolveRelativeBalance resolves a relative balance write to its absolute version-map value: the
-// floor balance (resolved just below the write) plus the delta on a credit, minus it on a debit.
-// The version-map cell is always absolute (R9); this is the single fold the apply path records.
-// ok is false only when a debit underflows the settled floor — the deferred sufficiency check
-// failing — which the apply path turns into a re-execution of the tx against the settled balance.
-func ResolveRelativeBalance(floor, delta uint256.Int, increase bool) (out uint256.Int, ok bool) {
-	if increase {
-		out.Add(&floor, &delta)
-		return out, true
-	}
-	_, underflow := out.SubOverflow(&floor, &delta)
-	return out, !underflow
-}
-
 func flushCell[T any](vm *VersionMap, e *AccountEntry, cells *cellStore[T], addr accounts.Address, path AccountPath, vw *VersionedWrite[T], flag statusFlag, eq func(a, b T) bool, destructed bool) {
 	if !destructed {
 		if ci, ok := cells.Get(vw.Version.TxIndex); ok && eq(ci.Value, vw.Val) {
@@ -2879,7 +2801,6 @@ func eqAccount(a, b *accounts.Account) bool {
 // are equal, as the old bool SelfDestruct cell compared two equal destructs.
 func eqAccountValues(a, b accountValues) bool {
 	return a.selfDestruct == b.selfDestruct && a.createContract == b.createContract &&
-		a.balanceType == b.balanceType &&
 		a.IsNil() == b.IsNil() && (a.IsNil() || (a.balance == b.balance && a.nonce == b.nonce && a.incarnation == b.incarnation && a.codeHash == b.codeHash))
 }
 

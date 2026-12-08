@@ -950,35 +950,10 @@ func rmBalance(r *readPathResult) uint256.Int   { return r.mapBalanceVal }
 func acBalance(a *accounts.Account) uint256.Int { return a.Balance }
 
 // readBalance returns the address's balance using the version-aware read pipeline, with the
-// storage-read fallback, resolving any relative deltas recorded on the account record onto the
-// read base (the original balance). readFloorRecord skips relative records, so base is the real
-// floor's balance; the deltas are summed here (see RelativeBalanceDelta).
+// storage-read fallback.
 func readBalance(s *TransactionState, addr accounts.Address) (uint256.Int, ReadSource, Version, error) {
-	base, src, ver, err := readFieldCore(s, addr, BalancePath, &s.reads.balance, false, false, s.warmReadable(addr),
+	return readFieldCore(s, addr, BalancePath, &s.reads.balance, false, false, s.warmReadable(addr),
 		wsBalance, rmBalance, acBalance, uint256.Int{}, uint256.Int{})
-	if err != nil {
-		return base, src, ver, err
-	}
-	return resolveRelativeBalance(s, addr, base, ver.TxIndex), src, ver, nil
-}
-
-// resolveRelativeBalance adds the account's relative balance deltas onto base. Delta vs absolute
-// is irrelevant to validation: this records an ordinary balance dependency on the contributing
-// records (recordDep) and pauses on an in-flight one, exactly like any read. A value read observes
-// the account, so it latches it absolute (relative XOR absolute). With no relative delta recorded
-// it returns base unchanged — the only state until the relative producer is wired.
-func resolveRelativeBalance(s *TransactionState, addr accounts.Address, base uint256.Int, baseFloor int) uint256.Int {
-	credit, debit, dep, inFlight, ok := s.blockState.RelativeBalanceDelta(addr, s.txIndex, baseFloor)
-	if !ok {
-		return base
-	}
-	s.recordDep(dep)
-	if inFlight {
-		return base
-	}
-	out, _ := ResolveRelativeBalance(base, credit, true)
-	out, _ = ResolveRelativeBalance(out, debit, false)
-	return out
 }
 
 // refreshBalance is the in-memory-only variant: returns currentBalance on miss and does not

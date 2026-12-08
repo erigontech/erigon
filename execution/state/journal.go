@@ -45,7 +45,6 @@ const (
 	kindResetObject
 	kindSelfdestruct
 	kindBalance
-	kindBalanceDelta
 	kindNonce
 	kindStorage
 	kindCode
@@ -64,7 +63,6 @@ const (
 const (
 	flagCommitted              uint8 = 1 << 0 // the reverted value was already committed to state
 	flagSelfdestructPrev       uint8 = 1 << 1 // kindSelfdestruct: account had already selfdestructed
-	flagRelativeRecordExisted  uint8 = 1 << 2 // kindBalanceDelta: an accountValues write existed before the delta
 	flagSelfdestructHadBalance uint8 = 1 << 3 // kindSelfdestruct: a versioned balance write predated the destruct
 	flagBalanceDeleted         uint8 = 1 << 4
 )
@@ -225,17 +223,6 @@ func (j *journal) balanceChange(account accounts.Address, prev uint256.Int, wasC
 	j.dirties[account]++
 }
 
-// balanceDelta records the accountValues balance state a relative credit/debit overwrote, so a
-// revert restores the record's prior delta (or removes the write the delta created).
-func (j *journal) balanceDelta(account accounts.Address, prevBalance uint256.Int, prevType BalanceType, existed bool) {
-	flags := uint8(0)
-	if existed {
-		flags |= flagRelativeRecordExisted
-	}
-	j.push(journalEntry{kind: kindBalanceDelta, account: account, value: prevBalance, aux: uint64(int64(prevType)), flags: flags})
-	j.dirties[account]++
-}
-
 func (j *journal) nonceChange(account accounts.Address, prev uint64, wasCommitted bool) {
 	j.push(journalEntry{kind: kindNonce, account: account, aux: prev, flags: commitFlag(wasCommitted)})
 	j.dirties[account]++
@@ -287,7 +274,7 @@ func (je *journalEntry) dirtied() (accounts.Address, bool) {
 		return accounts.NilAddress, false
 	case kindFrameApproval, kindFrameStateGas, kindFrameStorageOwner, kindFrameTransient:
 		return accounts.NilAddress, false
-	case kindCreateObject, kindResetObject, kindSelfdestruct, kindBalance, kindBalanceDelta, kindNonce, kindStorage, kindCode, kindTouch:
+	case kindCreateObject, kindResetObject, kindSelfdestruct, kindBalance, kindNonce, kindStorage, kindCode, kindTouch:
 		return je.account, true
 	}
 	panic("dirtied: unknown journal entry kind")
@@ -298,13 +285,6 @@ var ripemd = accounts.InternAddress(common.HexToAddress("00000000000000000000000
 // revert undoes the change recorded by this entry.
 func (je *journalEntry) revert(s *TransactionState) error {
 	switch je.kind {
-	case kindBalanceDelta:
-		if je.flags&flagRelativeRecordExisted != 0 {
-			s.writes.restoreBalanceDelta(je.account, je.value, BalanceType(int64(je.aux)))
-		} else {
-			s.writes.DelAccountValues(je.account)
-		}
-		return nil
 	case kindFrameTransient:
 		s.transientStorage = je.extra.prevTransient
 		return nil

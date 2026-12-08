@@ -169,10 +169,6 @@ type TransactionState struct {
 	writes     WriteSet
 	reads      *ReadSet
 
-	relativeCreditsOn bool
-	relativeSender    accounts.Address
-	relativeCoinbase  accounts.Address
-	relativeBurnt     accounts.Address
 	// origins collects committed pre-block base cells (at originIndex) that a cold
 	// read resolves this tx. Reads record here (tx-local, lock-free) instead of writing the
 	// shared versionMap mid-execution; the executor publishes them batched at flush, so the
@@ -346,7 +342,6 @@ func (ts *TransactionState) Reset() {
 // the caller sets: Reset binds a fresh map, resetForPool nils it for the next
 // acquire to overwrite.
 func (ts *TransactionState) resetFields() {
-	ts.relativeCreditsOn = false
 	ts.lastCode = accounts.Code{}
 	ts.logs.reset()
 	ts.clearJournalAndRefund()
@@ -790,34 +785,6 @@ func (ts *TransactionState) warmCodeHash(addr accounts.Address) (VersionedRead[a
 // field) instead of reconstructing the whole account. The per-field refresh
 // reads apply the same self-destruct gate as the whole-account path.
 func (ts *TransactionState) emptyFromFields(addr accounts.Address, account *accounts.Account) (bool, error) {
-	// A pending relative credit this tx makes the balance strictly positive (a credit only ever
-	// adds to a non-negative base), so the account is non-empty even though the delta is not yet
-	// resolved to an absolute balance cell. This reads only the local write, not the origin, and
-	// covers the worker's own EIP-161 sweep (FinalizedWrites) as well as Empty.
-	if hasRelativeCredit(&ts.writes, addr) {
-		return false, nil
-	}
-	if ts.relativeCreditsOn {
-		codeHash, _, _, err := refreshCodeHash(ts, addr, account.CodeHash)
-		if err != nil {
-			return false, err
-		}
-		if !codeHash.IsEmpty() {
-			return false, nil
-		}
-		nonce, _, _, err := refreshNonce(ts, addr, account.Nonce)
-		if err != nil {
-			return false, err
-		}
-		if nonce != 0 {
-			return false, nil
-		}
-		balance, _, _, err := refreshBalance(ts, addr, account.Balance)
-		if err != nil {
-			return false, err
-		}
-		return balance.IsZero() && codeHash == accounts.EmptyCodeHash, nil
-	}
 	balance, _, _, err := refreshBalance(ts, addr, account.Balance)
 	if err != nil {
 		return false, err
@@ -851,57 +818,10 @@ func (ts *TransactionState) getBalance(addr accounts.Address) (uint256.Int, bool
 	if err != nil {
 		return uint256.Int{}, false, err
 	}
-	// The flip (Mark's latch): a value read resolves this tx's own pending relative credit and
-	// writes it absolute, so the account is absolute for the rest of the tx. readBalance already
-	// summed other txs' deltas below; fold the own record (excluded from that sum at txIndex) and
-	// collapse it via an absolute balance write. The balance is now this tx's own write.
-	if vw, ok := ts.writes.GetAccountValues(addr); ok && !vw.Val.IsNil() && vw.Val.balanceType != BalanceAbsolute {
-		resolved, _ := ResolveRelativeBalance(balance, vw.Val.balance, vw.Val.balanceType == BalanceCredit)
-		mxBalanceFlips.Inc()
-		if err := ts.writeBalance(addr, &resolved, resolved, !ts.hasWrite(addr, BalancePath, accounts.NilKey), tracing.BalanceChangeTransfer); err != nil {
-			return uint256.Int{}, false, err
-		}
-		if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
-			fmt.Printf("%d (%d.%d) GetBalance %x: %s (flipped)\n", ts.blockNum, ts.txIndex, ts.version, addr, resolved.String())
-		}
-		return resolved, false, nil
-	}
-
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) GetBalance %x: %s\n", ts.blockNum, ts.txIndex, ts.version, addr, balance.String())
 	}
 	return balance, source == StorageRead || source == MapRead, err
-}
-
-// materializeRelativeRecord resolves an own pending relative balance record to an absolute balance
-// before a non-balance field (nonce/code/self-destruct) is written to the account, so the account
-// record stays coherent. A no-op when no relative record is pending; otherwise getBalance's flip
-// writes the resolved balance absolute and collapses the record to the barrier.
-func (ts *TransactionState) materializeRelativeRecord(addr accounts.Address) error {
-	vw, ok := ts.writes.GetAccountValues(addr)
-	if !ok || vw.Val.IsNil() || vw.Val.balanceType == BalanceAbsolute {
-		return nil
-	}
-	_, _, err := ts.getBalance(addr)
-	return err
-}
-
-// collapseRelativeRecord flips an own pending relative balance record to an absolute barrier
-// carrying resolved, so an absolute balance write supersedes the delta — no double-count on a
-// later read or at the in-order apply. The record's account was a balance-only delta carrier
-// (synthetic nonce/incarnation/code-hash); populate the real fields from base so the now-absolute
-// record reads as a true account at commitment. Journaled so a revert restores the relative delta.
-func (ts *TransactionState) collapseRelativeRecord(addr accounts.Address, resolved uint256.Int, base *accounts.Account) {
-	vw, ok := ts.writes.GetAccountValues(addr)
-	if !ok || vw.Val.IsNil() || vw.Val.balanceType == BalanceAbsolute {
-		return
-	}
-	ts.journal.balanceDelta(addr, vw.Val.balance, vw.Val.balanceType, true)
-	if base != nil {
-		vw.Val.setAccount(addr, base)
-	}
-	vw.Val.balance = resolved
-	vw.Val.balanceType = BalanceAbsolute
 }
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
@@ -1136,7 +1056,6 @@ func (ts *TransactionState) writeBalance(addr accounts.Address, prev *uint256.In
 		ts.tracingHooks.OnBalanceChange(addr, *prev, update, reason)
 	}
 	ts.recordWriteBalance(addr, update)
-	ts.collapseRelativeRecord(addr, update, base)
 	return nil
 }
 
@@ -1147,12 +1066,6 @@ func (ts *TransactionState) AddBalance(addr accounts.Address, amount uint256.Int
 	// clearing (0,0,0 objects) can take effect.
 	if amount.IsZero() {
 		return ts.TouchAccount(addr)
-	}
-	if deferred, err := ts.tryRelativeCredit(addr, amount, reason); err != nil || deferred {
-		if deferred && dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
-			fmt.Printf("%d (%d.%d) AddBalance %x, deferred +%s\n", ts.blockNum, ts.txIndex, ts.version, addr, amount.String())
-		}
-		return err
 	}
 
 	prev, wasCommited, err := ts.getBalance(addr)
@@ -1176,44 +1089,6 @@ func (ts *TransactionState) AddBalance(addr accounts.Address, amount uint256.Int
 	update := u256.Add(prev, amount)
 
 	return ts.writeBalance(addr, &prev, update, wasCommited, reason)
-}
-
-func (ts *TransactionState) tryRelativeCredit(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) (bool, error) {
-	if !ts.relativeCreditsOn || addr == ts.relativeSender {
-		return false, nil
-	}
-	// A blind credit adds to the balance without reading the origin: a value transfer, a SELFDESTRUCT
-	// beneficiary credit (the amount read from the self, not the beneficiary), and the fee to the
-	// coinbase or burnt recipient. Other credit reasons read the balance and stay absolute.
-	if reason != tracing.BalanceChangeTransfer && reason != tracing.BalanceIncreaseSelfdestruct &&
-		addr != ts.relativeCoinbase && addr != ts.relativeBurnt {
-		return false, nil
-	}
-	// Once this tx has read or written the balance, the account is latched absolute; the credit then
-	// adds to the resolved balance rather than recording a blind delta.
-	if _, read := ts.reads.GetBalance(addr); read || ts.hasWrite(addr, BalancePath, accounts.NilKey) {
-		return false, nil
-	}
-	// An absent account cannot be credited blind (it must be created, which reads), so it stays on the
-	// absolute path; emptiness of an existing account is handled by hasRelativeCredit at the sweep.
-	base, _, _, err := ts.accountBase(addr, true)
-	if err != nil || base == nil {
-		return false, err
-	}
-	ts.recordWriteBalanceDelta(addr, amount, true)
-	mxRelativeCreditsRecorded.Inc()
-	return true, nil
-}
-
-// EnableRelativeCredits arms the relative-credit producer for this tx: a blind credit (a value
-// transfer to any existing account, or the fee to the coinbase or burnt recipient) records a
-// relative balance delta instead of reading the balance, so concurrent crediters of a hot account
-// do not serialise. The sender is excluded (its charge reads the balance).
-func (ts *TransactionState) EnableRelativeCredits(sender, coinbase, burnt accounts.Address) {
-	ts.relativeCreditsOn = true
-	ts.relativeSender = sender
-	ts.relativeCoinbase = coinbase
-	ts.relativeBurnt = burnt
 }
 
 // TouchAccount materializes an empty account and records the zero-balance touch
@@ -1543,9 +1418,6 @@ func (ts *TransactionState) SetBalance(addr accounts.Address, amount uint256.Int
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ts *TransactionState) SetNonce(addr accounts.Address, nonce uint64, reason tracing.NonceChangeReason) error {
-	if err := ts.materializeRelativeRecord(addr); err != nil {
-		return err
-	}
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) SetNonce %x, %d\n", ts.blockNum, ts.txIndex, ts.version, addr, nonce)
 	}
@@ -1607,9 +1479,6 @@ func printCode(c []byte) (int, string) {
 // DESCRIBED: docs/programmers_guide/guide.md#code-hash
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ts *TransactionState) SetCode(addr accounts.Address, code []byte, reason tracing.CodeChangeReason) error {
-	if err := ts.materializeRelativeRecord(addr); err != nil {
-		return err
-	}
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 		lenc, cs := printCode(code)
 		fmt.Printf("%d (%d.%d) SetCode %x, %d: %s\n", ts.blockNum, ts.txIndex, ts.version, addr, lenc, cs)
@@ -1886,9 +1755,6 @@ func (ts *TransactionState) StorageWrites(addr accounts.Address) Storage {
 // the balance is left untouched (EIP-8246) and only cleared at finalization if
 // the account ends up empty.
 func (ts *TransactionState) Selfdestruct(addr accounts.Address, preserveBalance bool) (bool, error) {
-	if err := ts.materializeRelativeRecord(addr); err != nil {
-		return false, err
-	}
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) SelfDestruct %x\n", ts.blockNum, ts.txIndex, ts.version, addr)
 	}
@@ -2247,14 +2113,6 @@ func (ts *TransactionState) GetRefund() uint64 {
 // EIP161EmptyRemoval reports whether an empty account at addr is removed under
 // EIP-161 (SpuriousDragon). AuRa retains its SystemAddress even when empty, to
 // match the reference implementation.
-// hasRelativeCredit reports whether writes hold a pending relative credit for addr — a positive
-// credit that makes the balance strictly positive (so the account is not EIP-161 empty) even
-// though the delta is not yet resolved to an absolute balance cell.
-func hasRelativeCredit(writes *WriteSet, addr accounts.Address) bool {
-	vw, ok := writes.GetAccountValues(addr)
-	return ok && !vw.Val.IsNil() && vw.Val.balanceType == BalanceCredit && !vw.Val.balance.IsZero()
-}
-
 func EIP161EmptyRemoval(eip161Enabled, isAura bool, addr accounts.Address) bool {
 	return eip161Enabled && (!isAura || addr != params.SystemAddress)
 }
@@ -2383,9 +2241,6 @@ func (ts *TransactionState) encodeExistingEmptyRemovals(chainRules *chain.Rules,
 			}
 			continue
 		}
-		if hasRelativeCredit(writes, addr) {
-			continue // a pending relative credit makes the balance strictly positive
-		}
 		view := NewVersionedAccountView(addr, ts.txIndex, ts.blockState.VersionMap, ts.stateReader)
 		if err := view.Err(); err != nil {
 			// A failed base read zeroes the composed fields, which would read as
@@ -2437,9 +2292,6 @@ func (ts *TransactionState) withholdCreatedEmptyAccounts(chainRules *chain.Rules
 		read, _ := ts.reads.GetAccountValues(addr)
 		if (read.Val != nil && !read.Val.IsNil()) || !writes.createdEmpty(addr) {
 			continue
-		}
-		if hasRelativeCredit(writes, addr) {
-			continue // a pending relative credit makes the balance strictly positive
 		}
 		// With no version-map cell the account is absent before and after the tx, so dropping the
 		// writes is exact; a removal stamp would make every later toucher depend on this tx.
@@ -2775,57 +2627,6 @@ func (ts *TransactionState) recordWriteBalanceDeleted(addr accounts.Address) {
 	traceWrite(ts, vw)
 }
 
-// recordWriteBalanceDelta records a relative balance change — a signed delta, not an absolute
-// value — on the account record (accountValues), where the reader resolves it against the
-// original balance. It replaces the sidecar deferred-credit map: the record's balanceType says
-// "this is a delta", account.Balance holds the magnitude, accumulated in place so repeated
-// credits/debits to an unread account stay one entry. No balance is read; sufficiency for a debit
-// is checked later, at the resolution point (a value read or apply), via the underflow signal.
-// Invariant: on a relative (balanceType != BalanceAbsolute) record, only account.Balance is the
-// delta — the other account fields are not a materialised record.
-func (ts *TransactionState) recordWriteBalanceDelta(addr accounts.Address, amount uint256.Int, credit bool) {
-	ts.MarkAddressAccess(addr, true)
-	bt := BalanceCredit
-	if !credit {
-		bt = BalanceDebit
-	}
-	existing, existed := ts.writes.GetAccountValues(addr)
-	var prevType BalanceType
-	var prevBalance uint256.Int
-	if existed && !existing.Val.IsNil() {
-		prevType = existing.Val.balanceType
-		prevBalance = existing.Val.balance
-	}
-	ts.journal.balanceDelta(addr, prevBalance, prevType, existed)
-	vw := ts.writes.accountValuesVW(addr, ts.Version())
-	if vw.Val.IsNil() {
-		vw.Val.address = addr
-	}
-	if vw.Val.balanceType == BalanceAbsolute {
-		vw.Val.balanceType, vw.Val.balance = bt, amount
-	} else {
-		vw.Val.balanceType, vw.Val.balance = combineBalanceDelta(vw.Val.balanceType, vw.Val.balance, bt, amount)
-	}
-	vw.Version = ts.Version()
-	traceWrite(ts, vw)
-}
-
-// combineBalanceDelta nets a new signed delta (bt/amount) onto an existing relative balance
-// write (cur/curVal), returning the net type and magnitude. Same sign adds magnitudes;
-// opposite signs subtract the smaller from the larger and take the larger's sign.
-func combineBalanceDelta(cur BalanceType, curVal uint256.Int, bt BalanceType, amount uint256.Int) (BalanceType, uint256.Int) {
-	if cur == bt {
-		curVal.Add(&curVal, &amount)
-		return cur, curVal
-	}
-	if curVal.Cmp(&amount) >= 0 {
-		curVal.Sub(&curVal, &amount)
-		return cur, curVal
-	}
-	amount.Sub(&amount, &curVal)
-	return bt, amount
-}
-
 func (ts *TransactionState) recordWriteNonce(addr accounts.Address, val uint64) {
 	ts.MarkAddressAccess(addr, true)
 	if vw, ok := ts.writes.GetNonce(addr); ok {
@@ -3018,11 +2819,8 @@ func (ts *TransactionState) writeHit(addr accounts.Address, path AccountPath, ke
 		// A bare lifecycle marker (account == nil, carrying only selfDestruct/createContract)
 		// is not a ValuesPath record write: an account-field read must fall through to the
 		// committed base (EIP-6780 keeps a same-tx-destructed contract readable), while the
-		// self-destruct fact is observed via ownSelfDestruct / the version map. A relative
-		// balance record likewise is not a real account record — its account holds a balance
-		// delta, not field values — so field reads fall through to the committed base and the
-		// delta is added only by the balance resolve.
-		if vw, ok := ts.writes.GetAccountValues(addr); ok && !vw.Val.IsNil() && vw.Val.balanceType == BalanceAbsolute {
+		// self-destruct fact is observed via ownSelfDestruct / the version map.
+		if vw, ok := ts.writes.GetAccountValues(addr); ok && !vw.Val.IsNil() {
 			r.vwAccountValues = vw
 			return true
 		}
@@ -3123,7 +2921,6 @@ func (ts *TransactionState) ensureReads() {
 // read-set may already have been shared out (MergeTxIOInto folds it into a BAL VersionedIO
 // that keeps those maps), so clearing in place would wipe the handed-over set.
 func (ts *TransactionState) ResetIO() {
-	ts.relativeCreditsOn = false
 	ts.reads = AcquireReadSet()
 	ts.writes.recycle()
 	ts.dep = UnknownDep
