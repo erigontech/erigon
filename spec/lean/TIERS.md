@@ -467,6 +467,28 @@ sequencer:
 Without that, anchoring on a roll-up would make the roll-up operator the author
 of the archive's history, which is a larger concession than the gas it saves.
 
+**The control comes from the root of trust owning the key.** `source_id` derives
+from the writing address, so the question is not "who sent the transaction" but
+**whose key authorised the posting**. Give the key to the archive's **trust
+root** — the identity `--snapshot.trust-roots` already gates snapshot trust with
+— and the postbox entry is a statement by the identity a reader already trusts,
+whatever carried it.
+
+That splits the roll-up case cleanly, and the split is about *whose history*:
+
+| Archiving | Can the system be the author? |
+| --- | --- |
+| the roll-up's **own** history | **Yes.** The chain's own identity is the proper trust root for its own archive, so a system-written anchor is authoritative by construction — courier and authority are the same entity, legitimately. This is the chain tree's rule that trust follows the tree |
+| **another** chain's history | **No.** The system identity has no authority over someone else's history, so the envelope must carry the trust root's own evidence and the system is strictly a courier |
+
+So the earlier risk is real but scoped: it applies when the writer is not the
+authority for the history being anchored. It is not a reason to avoid the system
+transaction for a roll-up's own archive.
+
+The cost of this is the usual one, and it is already on the books: a trust root
+that owns a signing key has a key to manage, back up and rotate, and splitting
+it from `--nodekey` was the first step rather than the last.
+
 **And the cadence becomes the system's, not the archive's.** A system
 transaction writes on a schedule, so an anchor may carry no new promotion, or
 several. That does not break the per-event completeness rule, but it restates
