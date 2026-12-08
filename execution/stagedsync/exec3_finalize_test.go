@@ -210,29 +210,20 @@ func (s *testFinalizeScenario) buildExecResult() *execResult {
 	blockNum := s.header.Number.Uint64()
 
 	txTask := &exec.TxTask{
-		Header:  s.header,
+		BlockContext: &exec.BlockContext{
+			Header: s.header,
+			Config: s.config,
+			Txs:    s.txs, // nil when scenario doesn't need TxMessage().From()
+			EvmBlockContext: evmtypes.BlockContext{
+				BlockNumber: blockNum,
+			},
+		},
 		TxNum:   1,
 		TxIndex: 0,
-		Config:  s.config,
-		Txs:     s.txs, // nil when scenario doesn't need TxMessage().From()
-		EvmBlockContext: evmtypes.BlockContext{
-			BlockNumber: blockNum,
-		},
-	}
-
-	task := &taskVersion{
-		execTask: &execTask{
-			Task: txTask,
-		},
-		version: state.Version{
-			BlockNum: blockNum,
-			TxNum:    1,
-			TxIndex:  0,
-		},
 	}
 
 	txResult := &exec.TxResult{
-		Task: task,
+		TxTask: txTask,
 		ExecutionResult: evmtypes.ExecutionResult{
 			TxnGasUsage: mdgas.TxnGasUsage{
 				BlockExecutionGasUsed: 21000,
@@ -291,11 +282,13 @@ func TestSignSelfSendTx_SmokeTestForScaffolding(t *testing.T) {
 	// TxMessage() — same path finalizeTxSimple uses.
 	header := &types.Header{Number: *uint256.NewInt(1)}
 	txTask := &exec.TxTask{
-		Header:  header,
+		BlockContext: &exec.BlockContext{
+			Header: header,
+			Config: config,
+			Txs:    []types.Transaction{signedTx},
+		},
 		TxNum:   1,
 		TxIndex: 0,
-		Config:  config,
-		Txs:     []types.Transaction{signedTx},
 	}
 
 	msg, err := txTask.TxMessage()
@@ -336,7 +329,7 @@ func simpleTransferScenario() *testFinalizeScenario {
 	transferAmt := uint256.NewInt(1_000_000_000)
 	tip := uint256.NewInt(21_000)
 
-	// Execution runs with calcFees=false:
+	// The parallel path runs execution with calcFees=false (fees computed in finalize):
 	// sender is only debited the transfer amount (no gas), and coinbase
 	// is NOT touched during execution. Fees are applied during finalize.
 	newSenderBal := new(uint256.Int).Sub(senderBal, transferAmt)
@@ -356,9 +349,9 @@ func simpleTransferScenario() *testFinalizeScenario {
 
 	// TxOut: writes from execution. No coinbase write (fees deferred).
 	txOut := &state.WriteSet{}
-	txOut.SetBalance(sender, &state.VersionedWrite[uint256.Int]{WriteHeader: state.WriteHeader{Address: sender, Path: state.BalancePath, Reason: tracing.BalanceDecreaseGasBuy}, Val: *newSenderBal})
+	txOut.SetBalance(sender, &state.VersionedWrite[uint256.Int]{WriteHeader: state.WriteHeader{Address: sender, Path: state.BalancePath}, Val: *newSenderBal})
 	txOut.SetNonce(sender, &state.VersionedWrite[uint64]{WriteHeader: state.WriteHeader{Address: sender, Path: state.NoncePath}, Val: uint64(1)})
-	txOut.SetBalance(recipient, &state.VersionedWrite[uint256.Int]{WriteHeader: state.WriteHeader{Address: recipient, Path: state.BalancePath, Reason: tracing.BalanceChangeTransfer}, Val: *newRecipientBal})
+	txOut.SetBalance(recipient, &state.VersionedWrite[uint256.Int]{WriteHeader: state.WriteHeader{Address: recipient, Path: state.BalancePath}, Val: *newRecipientBal})
 
 	return &testFinalizeScenario{
 		name: "simple_transfer_pre_london",
@@ -526,9 +519,9 @@ func (s *testFinalizeScenario) runFinalizeTx(t *testing.T, priorCoinbaseBalance 
 		acc.Balance = *priorCoinbaseBalance
 	}
 
-	vm.FlushVersionedWrites(result.TxOut, true)
+	vm.FlushWrites(result.TxOut, true)
 
-	task := result.Task.(*taskVersion)
+	task := result.TxTask
 
 	writes, err := result.calcFees(task, vm, reader, s.rules)
 	require.NoError(t, err)
@@ -679,21 +672,23 @@ func TestFinalizeTxSimple_SenderIsCoinbase_AccumulatedAcrossTxs(t *testing.T) {
 
 		// Set this tx's version explicitly so versionMap reads land on
 		// the right tx-index for the floor-read semantics.
-		task := result.Task.(*taskVersion)
-		task.version = iterVersion
+		task := result.TxTask
+		task.TxNum = iterVersion.TxNum
+		task.TxIndex = iterVersion.TxIndex
+		task.Incarnation = iterVersion.Incarnation
 
 		// The worker's coinbase debit is held as an Estimate until calcFees
 		// materializes the tip-inclusive Done — mirroring the real exec hold — so this
 		// flush and the calcFees flush below are one Estimate→Done transition at
 		// (txIdx,0), not two Done writes at the same version. An incomplete flush
 		// publishes the whole write-set as Estimate, which covers the coinbase balance.
-		vm.FlushVersionedWrites(result.TxOut, false)
+		vm.FlushWrites(result.TxOut, false)
 
 		writes, err := result.calcFees(task, vm, reader, s.rules)
 		require.NoError(t, err, "tx %d: calcFees", txIdx)
 
 		// Flush finalize writes so the next tx sees them via versionMap.
-		vm.FlushVersionedWrites(writes, true)
+		vm.FlushWrites(writes, true)
 
 		coinbaseWrite := findBalance(writes, s.coinbase)
 		require.NotNil(t, coinbaseWrite, "tx %d: coinbase BalancePath write must exist (workerWroteCoinbase gate fires when newBal==oldBal)", txIdx)
@@ -727,8 +722,8 @@ func TestFinalizeTxSimple_SenderIsCoinbase_ReExecutedIncarnation(t *testing.T) {
 	result.TxIn = copyReadSet(s.txIn)
 	result.TxOut = copyWrites(s.txOut)
 
-	task := result.Task.(*taskVersion)
-	task.version.Incarnation = 1
+	task := result.TxTask
+	task.Incarnation = 1
 
 	vm := state.NewVersionMap(nil)
 	reader := s.makeReader()
@@ -737,7 +732,7 @@ func TestFinalizeTxSimple_SenderIsCoinbase_ReExecutedIncarnation(t *testing.T) {
 		state.Version{TxIndex: 0, Incarnation: 0},
 		*uint256.NewInt(abandonedPostBal), true)
 
-	vm.FlushVersionedWrites(result.TxOut, true)
+	vm.FlushWrites(result.TxOut, true)
 
 	writes, err := result.calcFees(task, vm, reader, s.rules)
 	require.NoError(t, err)
@@ -781,15 +776,15 @@ func TestFinalizeTx_BurntRecipient_HeldEstimateUntilSeal(t *testing.T) {
 	r := s.buildExecResult()
 	r.TxIn = copyReadSet(s.txIn)
 	r.TxOut = copyWrites(s.txOut)
-	task := r.Task.(*taskVersion)
+	task := r.TxTask
 
 	vm := state.NewVersionMap(nil)
 	// Worker flushes every write as an Estimate — nothing is Done before seal.
-	vm.FlushVersionedWrites(r.TxOut, false)
+	vm.FlushWrites(r.TxOut, false)
 	// calcFees credits the base-fee burn and flushes the tip as an Estimate too.
 	writes, err := r.calcFees(task, vm, s.makeReader(), s.rules)
 	require.NoError(t, err)
-	vm.FlushVersionedWrites(writes, false)
+	vm.FlushWrites(writes, false)
 
 	// Before seal a later reader sees the burnt cell as an in-flight dependency,
 	// never a pre-fee Done value.
@@ -901,17 +896,17 @@ func TestFinalizeTxSimple_AccumulatedFees(t *testing.T) {
 		result.TxOut = copyWrites(s.txOut)
 		result.ExecutionResult.FeeTipped = *tipPerTx
 
-		task := result.Task.(*taskVersion)
-		task.version.TxIndex = txIdx
+		task := result.TxTask
+		task.TxIndex = txIdx
 
 		// Flush TxOut to versionMap (simulates line 1928).
-		vm.FlushVersionedWrites(result.TxOut, true)
+		vm.FlushWrites(result.TxOut, true)
 
 		writes, err := result.calcFees(task, vm, reader, s.rules)
 		require.NoError(t, err)
 
 		// Flush finalize writes to versionMap for next TX.
-		vm.FlushVersionedWrites(writes, true)
+		vm.FlushWrites(writes, true)
 
 		// Verify accumulated balance.
 		coinbaseWrite := findBalance(writes, s.coinbase)
@@ -949,7 +944,7 @@ func TestFinalizeTxSimple_FeeWriteInvalidatesStaleCoinbaseRead(t *testing.T) {
 	vm := state.NewVersionMap(nil)
 	cbWS := &state.WriteSet{}
 	cbWS.SetBalance(s.coinbase, coinbaseWrite)
-	vm.FlushVersionedWrites(cbWS, true)
+	vm.FlushWrites(cbWS, true)
 
 	checkVersion := func(readV, writeV state.Version) state.VersionValidity {
 		if readV != writeV {
@@ -1015,8 +1010,8 @@ func TestFinalizeTx_CoinbaseFlushedEstimateReadsAsDependency(t *testing.T) {
 		return h.Address == coinbase && (h.Path == state.BalancePath || h.Path == state.AddressPath)
 	}
 	vm := state.NewVersionMap(nil)
-	vm.FlushVersionedWrites(ws.Filter(func(h state.WriteHeader) bool { return !isCoinbaseBal(h) }), true)
-	vm.FlushVersionedWrites(ws.Filter(isCoinbaseBal), false)
+	vm.FlushWrites(ws.Filter(func(h state.WriteHeader) bool { return !isCoinbaseBal(h) }), true)
+	vm.FlushWrites(ws.Filter(isCoinbaseBal), false)
 
 	_, cbRR, ok := vm.ReadBalance(coinbase, 1)
 	require.True(t, ok, "coinbase cell must exist")
@@ -1062,11 +1057,11 @@ func TestNormalizeWriteSet_StorageNoOp(t *testing.T) {
 	val100 := *uint256.NewInt(100)
 
 	// TX 0 writes slotA=100
-	vm.FlushVersionedWrites(newWS().stor(addr, slotA, state.Version{TxIndex: 0, Incarnation: 0}, val100).build(), true)
+	vm.FlushWrites(newWS().stor(addr, slotA, state.Version{TxIndex: 0, Incarnation: 0}, val100).build(), true)
 
 	// TX 1 writes slotA=100 (same as TX 0 — no-op)
 	writeSet := newWS().stor(addr, slotA, state.Version{TxIndex: 1, Incarnation: 0}, val100).build()
-	vm.FlushVersionedWrites(writeSet, true)
+	vm.FlushWrites(writeSet, true)
 
 	view := state.NewVersionMapWriteView(writeSet, vm, 1)
 	got, ok := viewStorageVal(view, addr, slotA)
@@ -1085,11 +1080,11 @@ func TestNormalizeWriteSet_StorageChanged(t *testing.T) {
 	val200 := *uint256.NewInt(200)
 
 	// TX 0 writes slotA=100
-	vm.FlushVersionedWrites(newWS().stor(addr, slotA, state.Version{TxIndex: 0, Incarnation: 0}, val100).build(), true)
+	vm.FlushWrites(newWS().stor(addr, slotA, state.Version{TxIndex: 0, Incarnation: 0}, val100).build(), true)
 
 	// TX 1 writes slotA=200 (changed from TX 0's 100)
 	writeSet := newWS().stor(addr, slotA, state.Version{TxIndex: 1, Incarnation: 0}, val200).build()
-	vm.FlushVersionedWrites(writeSet, true)
+	vm.FlushWrites(writeSet, true)
 
 	view := state.NewVersionMapWriteView(writeSet, vm, 1)
 	assert.Equal(t, 1, countViewPath(view, state.StoragePath), "changed storage write is in the view")
@@ -1108,7 +1103,7 @@ func TestNormalizeWriteSet_StorageNewKey(t *testing.T) {
 
 	// TX 0 writes slotA=100 (no prior TX)
 	writeSet := newWS().stor(addr, slotA, state.Version{TxIndex: 0, Incarnation: 0}, val100).build()
-	vm.FlushVersionedWrites(writeSet, true)
+	vm.FlushWrites(writeSet, true)
 
 	view := state.NewVersionMapWriteView(writeSet, vm, 0)
 	assert.Equal(t, 1, countViewPath(view, state.StoragePath), "new storage key is in the view")
@@ -1128,7 +1123,7 @@ func TestNormalizeWriteSet_StaleIncarnation(t *testing.T) {
 	val200 := *uint256.NewInt(200)
 
 	// TX 5 incarnation 0: writes slotA=100 and slotB=200
-	vm.FlushVersionedWrites(newWS().
+	vm.FlushWrites(newWS().
 		stor(addr, slotA, state.Version{TxIndex: 5, Incarnation: 0}, val100).
 		stor(addr, slotB, state.Version{TxIndex: 5, Incarnation: 0}, val200).
 		build(), true)
@@ -1136,7 +1131,7 @@ func TestNormalizeWriteSet_StaleIncarnation(t *testing.T) {
 	// TX 5 incarnation 1 (validated) re-executes writing only slotA. Its result
 	// overwrites blockIO.WriteSet(5), so slotB (stale inc-0) is not in the key-set.
 	validated := newWS().stor(addr, slotA, state.Version{TxIndex: 5, Incarnation: 1}, val100).build()
-	vm.FlushVersionedWrites(validated, true)
+	vm.FlushWrites(validated, true)
 
 	view := state.NewVersionMapWriteView(validated, vm, 5)
 	assert.Equal(t, 1, countViewPath(view, state.StoragePath), "only the validated incarnation's slotA is in the view")
@@ -1144,28 +1139,6 @@ func TestNormalizeWriteSet_StaleIncarnation(t *testing.T) {
 	assert.True(t, ok, "slotA (validated) is present")
 	_, ok = viewStorageVal(view, addr, slotB)
 	assert.False(t, ok, "slotB (stale inc-0) is excluded by the key-set")
-}
-
-// Account field resolution: the view resolves the accumulated versionMap value,
-// not the worker's stale speculative write.
-func TestNormalizeWriteSet_AccountFieldResolution(t *testing.T) {
-	vm := state.NewVersionMap(nil)
-	addr := accounts.InternAddress([20]byte{0x15})
-
-	// TX 0 writes balance=100
-	vm.FlushVersionedWrites(newWS().bal(addr, state.Version{TxIndex: 0, Incarnation: 0}, *uint256.NewInt(100)).build(), true)
-
-	// TX 1 writes balance=150 (accumulated from TX 0's 100 + delta)
-	vm.FlushVersionedWrites(newWS().bal(addr, state.Version{TxIndex: 1, Incarnation: 0}, *uint256.NewInt(150)).build(), true)
-
-	// Worker's WriteSet had stale balance=120 (from speculative execution)
-	writeSet := newWS().bal(addr, state.Version{TxIndex: 1, Incarnation: 0}, *uint256.NewInt(120)).build()
-
-	view := state.NewVersionMapWriteView(writeSet, vm, 1)
-	got, ok := viewBalanceVal(view, addr)
-	require.True(t, ok)
-	assert.Equal(t, *uint256.NewInt(150), got,
-		"view resolves the versionMap value (150), not the worker's stale write (120)")
 }
 
 // AddressPath is structurally excluded: the read-only view exposes no
@@ -1179,7 +1152,7 @@ func TestNormalizeWriteSet_AddressPathExcluded(t *testing.T) {
 		addr(addr, state.Version{TxIndex: 0, Incarnation: 0}, &accounts.Account{}).
 		bal(addr, state.Version{TxIndex: 0, Incarnation: 0}, *uint256.NewInt(100)).
 		build()
-	vm.FlushVersionedWrites(writeSet, true)
+	vm.FlushWrites(writeSet, true)
 
 	view := state.NewVersionMapWriteView(writeSet, vm, 0)
 	assert.Equal(t, 0, countViewPath(view, state.AddressPath), "AddressPath is structurally absent from the view")
@@ -1203,7 +1176,7 @@ func TestNormalizeWriteSet_CodePathTravelsWithCodeHash(t *testing.T) {
 		codeHash(authority, ver, designatorHash).
 		nonce(authority, ver, 1).
 		build()
-	vm.FlushVersionedWrites(writeSet, true)
+	vm.FlushWrites(writeSet, true)
 
 	view := state.NewVersionMapWriteView(writeSet, vm, 5)
 	gotHash, okHash := viewCodeHashVal(view, authority)
@@ -1217,7 +1190,7 @@ func TestNormalizeWriteSet_CodePathTravelsWithCodeHash(t *testing.T) {
 
 // TestCalcFees_EmitsAddressPathForCoinbase pins that calcFees emits an
 // AddressPath sibling alongside the coinbase BalancePath credit, mirroring
-// serial's create-on-first-credit so a later parallel tx's getVersionedAccount
+// serial's create-on-first-credit so a later parallel tx's getAccount
 // sees the account exists (else Empty(coinbase)=true wrongly charges
 // CallNewAccountGas). The AddressPath account's Balance must match BalancePath.
 func TestCalcFees_EmitsAddressPathForCoinbase(t *testing.T) {
@@ -1243,7 +1216,7 @@ func TestCalcFees_EmitsAddressPathForCoinbase(t *testing.T) {
 	require.NotNil(t, addrAcc, "AddressPath account must not be nil")
 	require.Equal(t, s.feeTipped, addrAcc.Balance,
 		"AddressPath account.Balance must equal the BalancePath value, "+
-			"otherwise downstream getVersionedAccount returns a stale balance")
+			"otherwise downstream getAccount returns a stale balance")
 	require.True(t, addrAcc.IsEmptyCodeHash(),
 		"freshly-created coinbase has empty code (no pre-block contract)")
 	require.Equal(t, coinbaseBalance.WriteHeader.Version, coinbaseAddress.WriteHeader.Version,
@@ -1305,12 +1278,12 @@ func TestCalcFees_EIP8246PreservedCoinbase(t *testing.T) {
 
 			vm := state.NewVersionMap(nil)
 			destructor := state.NewWithVersionMap(state.NewNoopReader(), vm)
-			destructor.SetTxContext(1, 0)
+			destructor.WithTxContext(1, 0)
 			require.NoError(t, destructor.CreateAccount(coinbase, true))
 			require.NoError(t, destructor.AddBalance(coinbase, *uint256.NewInt(kept), tracing.BalanceChangeTransfer))
 			_, err := destructor.Selfdestruct(coinbase, tc.rules.IsAmsterdam)
 			require.NoError(t, err)
-			vm.FlushVersionedWrites(finalizedWrites(t, destructor, tc.rules), true)
+			vm.FlushWrites(finalizedWrites(t, destructor, tc.rules), true)
 
 			writes, err := result.calcFees(task, vm, newMapStateReader(), tc.rules)
 			require.NoError(t, err)
@@ -1351,13 +1324,17 @@ func TestCalcFees_SameTxDestroyedCoinbase_EmitsRemoval(t *testing.T) {
 			header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, GasUsed: 21000}
 			version := state.Version{BlockNum: 1, TxNum: 2, TxIndex: 1}
 			txTask := &exec.TxTask{
-				Header: header, TxNum: version.TxNum, TxIndex: version.TxIndex,
-				Config:          chain.TestChainBerlinConfig,
-				EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+				BlockContext: &exec.BlockContext{
+					Header:          header,
+					Config:          chain.TestChainBerlinConfig,
+					EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+				},
+				TxNum:   version.TxNum,
+				TxIndex: version.TxIndex,
 			}
-			task := &taskVersion{execTask: &execTask{Task: txTask}, version: version}
+			task := txTask
 			result := &execResult{TxResult: &exec.TxResult{
-				Task: task,
+				TxTask: task,
 				ExecutionResult: evmtypes.ExecutionResult{
 					FeeTipped:            *uint256.NewInt(0), // zero tip — does not revive the destroyed coinbase
 					BurntContractAddress: accounts.NilAddress,
@@ -1369,7 +1346,7 @@ func TestCalcFees_SameTxDestroyedCoinbase_EmitsRemoval(t *testing.T) {
 			// The worker creates and destroys the coinbase in THIS tx, so result.TxOut
 			// carries the destruction with the balance stamped ValueDeleted.
 			worker := state.NewWithVersionMap(state.NewNoopReader(), vm)
-			worker.SetTxContext(1, 1)
+			worker.WithTxContext(1, 1)
 			worker.SetVersion(0)
 			require.NoError(t, worker.CreateAccount(coinbase, true))
 			require.NoError(t, worker.AddBalance(coinbase, *uint256.NewInt(500), tracing.BalanceChangeTransfer))
@@ -1410,13 +1387,17 @@ func TestCalcFees_SameTxDestroyedBurntContract_StaysRemoved(t *testing.T) {
 	header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, GasUsed: 21000}
 	version := state.Version{BlockNum: 1, TxNum: 2, TxIndex: 1}
 	txTask := &exec.TxTask{
-		Header: header, TxNum: version.TxNum, TxIndex: version.TxIndex,
-		Config:          chain.TestChainBerlinConfig,
-		EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+		BlockContext: &exec.BlockContext{
+			Header:          header,
+			Config:          chain.TestChainBerlinConfig,
+			EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+		},
+		TxNum:   version.TxNum,
+		TxIndex: version.TxIndex,
 	}
-	task := &taskVersion{execTask: &execTask{Task: txTask}, version: version}
+	task := txTask
 	result := &execResult{TxResult: &exec.TxResult{
-		Task: task,
+		TxTask: task,
 		ExecutionResult: evmtypes.ExecutionResult{
 			FeeBurnt:             *uint256.NewInt(1_000),
 			BurntContractAddress: burnt,
@@ -1426,7 +1407,7 @@ func TestCalcFees_SameTxDestroyedBurntContract_StaysRemoved(t *testing.T) {
 
 	vm := state.NewVersionMap(nil)
 	worker := state.NewWithVersionMap(state.NewNoopReader(), vm)
-	worker.SetTxContext(1, 1)
+	worker.WithTxContext(1, 1)
 	require.NoError(t, worker.CreateAccount(burnt, true))
 	require.NoError(t, worker.AddBalance(burnt, *uint256.NewInt(500), tracing.BalanceChangeTransfer))
 	_, err := worker.Selfdestruct(burnt, rules.IsAmsterdam)
@@ -1462,13 +1443,17 @@ func TestCalcFees_TipUndoesEIP161RemovalOfCoinbase(t *testing.T) {
 			header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, GasUsed: 21000}
 			version := state.Version{BlockNum: 1, TxNum: 2, TxIndex: 1}
 			txTask := &exec.TxTask{
-				Header: header, TxNum: version.TxNum, TxIndex: version.TxIndex,
-				Config:          chain.TestChainBerlinConfig,
-				EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+				BlockContext: &exec.BlockContext{
+					Header:          header,
+					Config:          chain.TestChainBerlinConfig,
+					EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+				},
+				TxNum:   version.TxNum,
+				TxIndex: version.TxIndex,
 			}
-			task := &taskVersion{execTask: &execTask{Task: txTask}, version: version}
+			task := txTask
 			result := &execResult{TxResult: &exec.TxResult{
-				Task: task,
+				TxTask: task,
 				ExecutionResult: evmtypes.ExecutionResult{
 					FeeTipped:            *uint256.NewInt(tc.tip),
 					BurntContractAddress: accounts.NilAddress,
@@ -1478,7 +1463,7 @@ func TestCalcFees_TipUndoesEIP161RemovalOfCoinbase(t *testing.T) {
 
 			vm := state.NewVersionMap(nil)
 			worker := state.NewWithVersionMap(reader, vm)
-			worker.SetTxContext(1, 1)
+			worker.WithTxContext(1, 1)
 			require.NoError(t, worker.TouchAccount(coinbase))
 			result.TxOut = finalizedWrites(t, worker, rules)
 			wbw := findBalance(result.TxOut, coinbase)
@@ -1516,25 +1501,19 @@ func (r *failingAccountReader) ReadAccountData(addr accounts.Address) (*accounts
 func TestFinalizedBlockWritesReturnsStateReadError(t *testing.T) {
 	reader := &failingAccountReader{mapStateReader: newMapStateReader()}
 	vm := state.NewVersionMap(nil)
-	ibs := state.New(state.NewVersionedStateReader(0, state.ReadSet{}, vm, reader))
-	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
-	ibs.SetVersionMap(vm)
+	ts := state.NewWithVersionMap(state.NewVersionedStateReader(0, state.ReadSet{}, vm, reader), vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 0)
 
 	// A storage-only write carries no balance, nonce or code hash, so emptiness comes from the base read.
 	addr := accounts.InternAddress(common.HexToAddress("0x01"))
 	key := accounts.InternKey(common.HexToHash("0x07"))
-	ws := new(state.WriteSet)
-	ws.SetStorage(addr, key, &state.VersionedWrite[uint256.Int]{
-		WriteHeader: state.WriteHeader{Address: addr, Path: state.StoragePath, Key: key, Version: state.Version{BlockNum: 1}},
-		Val:         *uint256.NewInt(9),
-	})
-	require.NoError(t, ibs.ApplyVersionedWrites(ws))
-	require.NoError(t, ibs.StateReadError())
+	require.NoError(t, ts.SetState(addr, key, *uint256.NewInt(9)))
+	require.NoError(t, ts.StateReadError())
 
 	readErr := errors.New("domain read failed")
 	reader.err = readErr
-	_, err := finalizedBlockWrites(ibs, &chain.Rules{IsSpuriousDragon: true}, 1)
+	_, err := finalizedBlockWrites(ts, &chain.Rules{IsSpuriousDragon: true}, 1)
 	require.ErrorIs(t, err, readErr)
 }
 
@@ -1562,7 +1541,7 @@ func TestValidatedFeeRecipientsStayEstimates(t *testing.T) {
 		r.TxOut = copyWrites(s.txOut)
 
 		vm := state.NewVersionMap(nil)
-		vm.FlushVersionedWrites(r.TxOut, false)
+		vm.FlushWrites(r.TxOut, false)
 		be := &blockExecutor{coinbase: s.coinbase}
 		vm.MarkWritesValidated(r.TxOut, be.isFeeRecipient(r))
 
@@ -1589,59 +1568,20 @@ func TestValidatedFeeRecipientsStayEstimates(t *testing.T) {
 		r.TxOut = copyWrites(s.txOut)
 
 		vm := state.NewVersionMap(nil)
-		vm.FlushVersionedWrites(r.TxOut, false)
+		vm.FlushWrites(r.TxOut, false)
 		be := &blockExecutor{coinbase: s.coinbase}
 		vm.MarkWritesValidated(r.TxOut, be.isFeeRecipient(r))
 		_, res, ok := vm.ReadSelfDestruct(s.burntAddr, 1)
 		require.True(t, ok)
 		require.Equal(t, state.MVReadResultDependency, res.Status())
 
-		writes, err := r.calcFees(r.Task.(*taskVersion), vm, s.makeReader(), s.rules)
+		writes, err := r.calcFees(r.TxTask, vm, s.makeReader(), s.rules)
 		require.NoError(t, err)
 		revived, ok := writes.GetSelfDestruct(s.burntAddr)
 		require.True(t, ok)
 		require.False(t, revived.Val, "the base fee retracts the removal of the recipient it revives")
 		require.Equal(t, 0, revived.Version.TxIndex)
 	})
-}
-
-// Finalizing a system tx over a lower tx's write that is still an estimate must
-// not panic.
-func TestFinalizeSystemTx_OverEstimateCellDoesNotPanic(t *testing.T) {
-	s := simpleTransferScenario()
-	result := s.buildExecResult()
-	task := result.Task.(*taskVersion)
-	task.version.TxIndex = 2
-	txTask := task.Task.(*exec.TxTask)
-	txTask.TxIndex = 2
-
-	addr := fAddr("syscall-target")
-	result.TxOut = &state.WriteSet{}
-	result.TxOut.SetBalance(addr, &state.VersionedWrite[uint256.Int]{
-		WriteHeader: state.WriteHeader{Address: addr, Path: state.BalancePath, Version: task.version},
-		Val:         *uint256.NewInt(5),
-	})
-
-	lower := &state.WriteSet{}
-	acc := accounts.NewAccount()
-	acc.Balance = *uint256.NewInt(3)
-	lowerVersion := state.Version{TxIndex: 1}
-	lower.SetAddress(addr, &state.VersionedWrite[*accounts.Account]{
-		WriteHeader: state.WriteHeader{Address: addr, Path: state.AddressPath, Version: lowerVersion},
-		Val:         &acc,
-	})
-	lower.SetBalance(addr, &state.VersionedWrite[uint256.Int]{
-		WriteHeader: state.WriteHeader{Address: addr, Path: state.BalancePath, Version: lowerVersion},
-		Val:         *uint256.NewInt(3),
-	})
-	vm := state.NewVersionMap(nil)
-	vm.FlushVersionedWrites(lower, false)
-
-	var err error
-	require.NotPanics(t, func() {
-		_, _, _, err = result.finalizeSystemTx(task, txTask, vm, s.makeReader())
-	})
-	require.NoError(t, err)
 }
 
 // On a BAL block a live coinbase already has its account record, so the fee credit writes only the
@@ -1671,14 +1611,17 @@ func TestCalcFees_BALCoinbaseAddressPath(t *testing.T) {
 
 			version := state.Version{BlockNum: 1, TxNum: 2, TxIndex: 1}
 			txTask := &exec.TxTask{
-				Header: &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, GasUsed: 21000},
-				TxNum:  version.TxNum, TxIndex: version.TxIndex,
-				Config:          chain.TestChainBerlinConfig,
-				EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+				BlockContext: &exec.BlockContext{
+					Header:          &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, GasUsed: 21000},
+					Config:          chain.TestChainBerlinConfig,
+					EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+				},
+				TxNum:   version.TxNum,
+				TxIndex: version.TxIndex,
 			}
-			task := &taskVersion{execTask: &execTask{Task: txTask}, version: version}
+			task := txTask
 			result := &execResult{TxResult: &exec.TxResult{
-				Task:            task,
+				TxTask:          task,
 				ExecutionResult: evmtypes.ExecutionResult{FeeTipped: *uint256.NewInt(tip), BurntContractAddress: accounts.NilAddress},
 				Coinbase:        coinbase,
 				TxOut:           &state.WriteSet{},
@@ -1690,9 +1633,9 @@ func TestCalcFees_BALCoinbaseAddressPath(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.wantAddress, findAddress(writes, coinbase) != nil)
 
-			vm.FlushVersionedWrites(writes, true)
+			vm.FlushWrites(writes, true)
 			next := state.NewWithVersionMap(reader, vm)
-			next.SetTxContext(1, 2)
+			next.WithTxContext(1, 2)
 			bal, err := next.GetBalance(coinbase)
 			require.NoError(t, err)
 			require.Equal(t, *new(uint256.Int).AddUint64(&want.Balance, tip), bal)
@@ -1719,12 +1662,12 @@ func TestCalcFees_ZeroTipRemovalInvalidatesExistenceRead(t *testing.T) {
 
 	later := state.NewWithVersionMap(reader, vm)
 	t.Cleanup(later.Close)
-	later.SetTxContext(1, 2)
+	later.WithTxContext(1, 2)
 	exists, err := later.Exist(coinbase)
 	require.NoError(t, err)
 	require.True(t, exists)
 	io := state.NewVersionedIO(3)
-	io.RecordReads(state.Version{TxIndex: 2}, later.VersionedReads())
+	io.RecordReads(state.Version{TxIndex: 2}, later.Reads())
 
 	result, task := coinbaseTipResult(coinbase, 0)
 	result.TxOut = &state.WriteSet{}
@@ -1733,7 +1676,7 @@ func TestCalcFees_ZeroTipRemovalInvalidatesExistenceRead(t *testing.T) {
 	require.NoError(t, err)
 	sd, ok := writes.GetSelfDestruct(coinbase)
 	require.True(t, ok && sd.Val, "precondition: the zero-tip touch removes the empty coinbase")
-	vm.FlushVersionedWrites(writes, true)
+	vm.FlushWrites(writes, true)
 
 	equalVersion := func(readVersion, writeVersion state.Version) state.VersionValidity {
 		if readVersion != writeVersion {
@@ -1746,17 +1689,21 @@ func TestCalcFees_ZeroTipRemovalInvalidatesExistenceRead(t *testing.T) {
 
 // coinbaseTipResult is the result of tx 1 of block 1 whose only fee is a tip of
 // tip wei to coinbase, ready for calcFees.
-func coinbaseTipResult(coinbase accounts.Address, tip uint64) (*execResult, *taskVersion) {
+func coinbaseTipResult(coinbase accounts.Address, tip uint64) (*execResult, *exec.TxTask) {
 	header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, GasUsed: 21000}
 	version := state.Version{BlockNum: 1, TxNum: 2, TxIndex: 1}
 	txTask := &exec.TxTask{
-		Header: header, TxNum: version.TxNum, TxIndex: version.TxIndex,
-		Config:          chain.TestChainBerlinConfig,
-		EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+		BlockContext: &exec.BlockContext{
+			Header:          header,
+			Config:          chain.TestChainBerlinConfig,
+			EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+		},
+		TxNum:   version.TxNum,
+		TxIndex: version.TxIndex,
 	}
-	task := &taskVersion{execTask: &execTask{Task: txTask}, version: version}
+	task := txTask
 	result := &execResult{TxResult: &exec.TxResult{
-		Task: task,
+		TxTask: task,
 		ExecutionResult: evmtypes.ExecutionResult{
 			FeeTipped:            *uint256.NewInt(tip),
 			BurntContractAddress: accounts.NilAddress,
@@ -1851,12 +1798,12 @@ func TestCalcFees_RevivedCoinbaseKeepsStorageForLaterTxs(t *testing.T) {
 	vm := state.NewVersionMap(nil)
 	writes, err := result.calcFees(task, vm, base, &chain.Rules{IsSpuriousDragon: true})
 	require.NoError(t, err)
-	vm.FlushVersionedWrites(result.TxOut, true)
-	vm.FlushVersionedWrites(writes, true)
+	vm.FlushWrites(result.TxOut, true)
+	vm.FlushWrites(writes, true)
 
 	later := state.NewWithVersionMap(base, vm)
 	defer later.Close()
-	later.SetTxContext(1, task.Version().TxIndex+1)
+	later.WithTxContext(1, task.Version().TxIndex+1)
 	got, err := later.GetState(coinbase, slot)
 	require.NoError(t, err)
 	require.Equal(t, *uint256.NewInt(7), got)

@@ -38,7 +38,7 @@ var Chapel = chainspec.Spec{
 	Config:      chapelChainConfig,
 	Bootnodes:   chapelPeers,
 	StaticPeers: chapelPeers,
-	Genesis:     ChapelGenesisBlock(),
+	Genesis:     ChapelGenesisBlock,
 }
 
 func init() {

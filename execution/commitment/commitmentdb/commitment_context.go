@@ -16,6 +16,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/empty"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
@@ -26,7 +27,9 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
 	"github.com/erigontech/erigon/execution/commitment/trie"
-	witnesstypes "github.com/erigontech/erigon/execution/commitment/witness"
+	v2 "github.com/erigontech/erigon/execution/commitment/v2"
+	"github.com/erigontech/erigon/execution/commitment/v2/branch"
+	v3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -63,6 +66,7 @@ type sd interface {
 type SharedDomainsCommitmentContext struct {
 	sharedDomains sd
 	updates       *commitment.Updates
+	feed          *commitment.Feed
 	patriciaTrie  commitment.Trie
 	variant       commitment.TrieVariant // selected trie engine, for the [commitment] log (updates.Mode() is ModeParallel for the parallel trie)
 	justRestored  atomic.Bool            // set to true when commitment trie was just restored from snapshot
@@ -70,8 +74,6 @@ type SharedDomainsCommitmentContext struct {
 	stateReader   StateReader
 	paraTrieDB    kv.TemporalRoDB // DB used for para trie and/or parallel trie warmup
 	// warmupBase holds the construction-time portion of the per-call WarmupConfig.
-	// Enabled is toggled by EnableTrieWarmup at runtime. NumWorkers holds the resolved
-	// worker count from WarmupNumWorkersOrDefault.
 	// CtxFactory / MaxDepth / LogPrefix are per-call and filled in ComputeCommitment.
 	warmupBase commitment.WarmupConfig
 	tmpDir     string // temp directory for ETL collectors
@@ -87,6 +89,21 @@ type SharedDomainsCommitmentContext struct {
 	pendingVariant commitment.TrieVariant
 	pendingCfg     commitment.TrieConfig
 	warnedUnwired  sync.Once
+}
+
+type v3Trie interface {
+	ProcessFeed(ctx context.Context, feed *commitment.Feed, onProgress func(*commitment.CommitProgress)) ([]byte, error)
+	WitnessNodes(ctx context.Context, updates *commitment.Updates, produceExclusionProofs bool) (nodes [][]byte, rootHash []byte, err error)
+	SetDeferCommitmentUpdates(bool)
+	TakeDeferredDeltas() [][]commitment.BranchDelta
+	SetStorageFanOutMin(int)
+	SetStorageWorkersMax(int)
+	TraceCollapsesRoot(ctx context.Context, updates *commitment.Updates, tracer commitment.CollapseTracer) ([]byte, error)
+	BranchChildCount(read func([]byte) ([]byte, error), nibblePrefix []byte) (int, error)
+}
+
+type trieContextFactorySetter interface {
+	SetTrieContextFactory(commitment.TrieContextFactory)
 }
 
 // checkParaTrieWired reports a context that selected the parallel trie and never
@@ -130,15 +147,15 @@ func (sdc *SharedDomainsCommitmentContext) EnableParaTrieDB(db kv.TemporalRoDB) 
 	if sdc.updates.Size() != 0 {
 		panic("EnableParaTrieDB after touches: keys collected on the sequential buffer would be dropped")
 	}
-	prev, ok := sdc.patriciaTrie.(*commitment.HexPatriciaHashed)
+	prev, ok := sdc.patriciaTrie.(*v2.HexPatriciaHashed)
 	if !ok {
 		panic("pending trie upgrade expects the sequential trie")
 	}
 	cfg := sdc.pendingCfg
 	cfg.Variant = sdc.pendingVariant
 	sdc.updates.Close()
-	sdc.patriciaTrie, sdc.updates = commitment.InitializeTrieAndUpdates(commitment.ModeDirect, sdc.tmpDir, cfg)
-	if ppht, ok := sdc.patriciaTrie.(*commitment.ParallelPatriciaHashed); ok {
+	sdc.patriciaTrie, sdc.updates = InitializeTrieAndUpdates(commitment.ModeDirect, sdc.tmpDir, cfg)
+	if ppht, ok := sdc.patriciaTrie.(*v2.ParallelPatriciaHashed); ok {
 		// State may already be restored (SeekCommitment can run before the DB
 		// is wired); adopting the trie carries it over losslessly.
 		ppht.AdoptRootTrie(prev)
@@ -150,18 +167,24 @@ func (sdc *SharedDomainsCommitmentContext) EnableParaTrieDB(db kv.TemporalRoDB) 
 	}
 }
 
-// EnableTrieWarmup enables parallel warmup of MDBX page cache during commitment.
-// It requires a DB to be set by calling EnableParaTrieDB
-func (sdc *SharedDomainsCommitmentContext) EnableTrieWarmup(trieWarmup bool) {
-	sdc.warmupBase.Enabled = trieWarmup
-}
-
 // SetDeferCommitmentUpdates enables or disables deferred commitment updates.
 // When enabled, branch updates from Process() are stored as a pending update
 // instead of being applied inline. Used during fork validation where the update is
 // flushed later via FlushPendingUpdate.
 func (sdc *SharedDomainsCommitmentContext) SetDeferCommitmentUpdates(defer_ bool) {
 	sdc.deferCommitmentUpdates = defer_
+}
+
+func (sdc *SharedDomainsCommitmentContext) SetStorageFanOutMin(n int) {
+	if trie, ok := sdc.patriciaTrie.(v3Trie); ok {
+		trie.SetStorageFanOutMin(n)
+	}
+}
+
+func (sdc *SharedDomainsCommitmentContext) SetStorageWorkersMax(n int) {
+	if trie, ok := sdc.patriciaTrie.(v3Trie); ok {
+		trie.SetStorageWorkersMax(n)
+	}
 }
 
 // TakePendingUpdate returns the pending update and clears the field.
@@ -207,7 +230,7 @@ func (sdc *SharedDomainsCommitmentContext) SetHistoryStateReader(roTx kv.Tempora
 func (sdc *SharedDomainsCommitmentContext) SetTraceWriter(w io.Writer) {
 	// Wrap once so the main and per-worker TrieContexts share one mutex-guarded
 	// writer: concurrent workers trace branch reads/writes without racing.
-	sdc.traceW = commitment.NewSyncWriter(w)
+	sdc.traceW = v2.NewSyncWriter(w)
 	sdc.patriciaTrie.SetTraceWriter(sdc.traceW)
 }
 
@@ -223,6 +246,15 @@ func (sdc *SharedDomainsCommitmentContext) SetUpdates(updates *commitment.Update
 	sdc.updates = updates
 }
 
+func (sdc *SharedDomainsCommitmentContext) AcceptsFeed() bool {
+	_, ok := sdc.patriciaTrie.(v3Trie)
+	return ok
+}
+
+func (sdc *SharedDomainsCommitmentContext) SetFeed(feed *commitment.Feed) {
+	sdc.feed = feed
+}
+
 func NewSharedDomainsCommitmentContext(sd sd, mode commitment.Mode, tmpDir string, cfg commitment.TrieConfig) *SharedDomainsCommitmentContext {
 	variant := cfg.Variant
 	if variant == "" {
@@ -231,7 +263,6 @@ func NewSharedDomainsCommitmentContext(sd sd, mode commitment.Mode, tmpDir strin
 	ctx := &SharedDomainsCommitmentContext{
 		sharedDomains: sd,
 		tmpDir:        tmpDir,
-		variant:       commitment.VariantHexPatriciaTrie,
 		warmupBase: commitment.WarmupConfig{
 			Enabled:    cfg.EnableTrieWarmup,
 			NumWorkers: cfg.WarmupNumWorkersOrDefault(),
@@ -246,7 +277,8 @@ func NewSharedDomainsCommitmentContext(sd sd, mode commitment.Mode, tmpDir strin
 		cfg.Variant = commitment.VariantHexPatriciaTrie
 		ctx.pendingCfg = cfg
 	}
-	ctx.patriciaTrie, ctx.updates = commitment.InitializeTrieAndUpdates(mode, tmpDir, cfg)
+	ctx.patriciaTrie, ctx.updates = InitializeTrieAndUpdates(mode, tmpDir, cfg)
+	ctx.variant = ctx.patriciaTrie.Variant()
 	return ctx
 }
 
@@ -316,6 +348,47 @@ func (sdc *SharedDomainsCommitmentContext) TouchKey(d kv.Domain, key string, val
 	}
 }
 
+func (sdc *SharedDomainsCommitmentContext) TouchKeyFromState(tx kv.TemporalTx, plainKey []byte) error {
+	d, err := plainKeyDomain(plainKey)
+	if err != nil {
+		return err
+	}
+	if sdc.updates.Mode() != commitment.ModeCollect {
+		sdc.TouchKey(d, string(plainKey), nil)
+		return nil
+	}
+	reader := sdc.stateReader
+	if reader == nil {
+		reader = NewLatestStateReader(tx, sdc.sharedDomains, LatestStateReaderOptions{})
+	}
+	val, _, err := reader.Read(d, plainKey, sdc.sharedDomains.StepSize())
+	if err != nil {
+		return err
+	}
+	return sdc.TouchKeyValue(plainKey, val)
+}
+
+// TouchKeyValue is TouchKeyFromState for a caller that already holds the key's latest value.
+func (sdc *SharedDomainsCommitmentContext) TouchKeyValue(plainKey, val []byte) error {
+	d, err := plainKeyDomain(plainKey)
+	if err != nil {
+		return err
+	}
+	sdc.TouchKey(d, string(plainKey), val)
+	return nil
+}
+
+func plainKeyDomain(plainKey []byte) (kv.Domain, error) {
+	switch len(plainKey) {
+	case length.Addr:
+		return kv.AccountsDomain, nil
+	case length.Addr + length.Hash:
+		return kv.StorageDomain, nil
+	default:
+		return 0, fmt.Errorf("touch key: unexpected plain key length %d (%x)", len(plainKey), plainKey)
+	}
+}
+
 // TouchHashedKey touches a hashed key which can be anywhere from 1 to 128 nibbles
 // This can be used to generate witnesses for intermediate trie nodes
 func (sdc *SharedDomainsCommitmentContext) TouchHashedKey(hashedKey []byte) {
@@ -325,12 +398,24 @@ func (sdc *SharedDomainsCommitmentContext) TouchHashedKey(hashedKey []byte) {
 	sdc.updates.TouchHashedKey(hashedKey)
 }
 
-func (sdc *SharedDomainsCommitmentContext) WitnessNodesByHash(ctx context.Context) (map[string][]byte, []byte, error) {
-	hexPatriciaHashed, ok := sdc.Trie().(*commitment.HexPatriciaHashed)
+type witnessTrie interface {
+	WitnessesByHash(ctx context.Context, updates *commitment.Updates, produceExclusionProofs bool) (byHash map[string][]byte, provedKeys [][]byte, rootHash []byte, err error)
+}
+
+func (sdc *SharedDomainsCommitmentContext) witnessTrie() (witnessTrie, error) {
+	wt, ok := sdc.Trie().(witnessTrie)
 	if !ok {
-		return nil, nil, errors.New("shared domains commitment context doesn't have HexPatriciaHashed")
+		return nil, fmt.Errorf("commitment trie %s cannot build witnesses", sdc.Trie().Variant())
 	}
-	byHash, _, rootHash, err := hexPatriciaHashed.WitnessesByHash(ctx, sdc.updates, false)
+	return wt, nil
+}
+
+func (sdc *SharedDomainsCommitmentContext) WitnessNodesByHash(ctx context.Context) (map[string][]byte, []byte, error) {
+	wt, err := sdc.witnessTrie()
+	if err != nil {
+		return nil, nil, err
+	}
+	byHash, _, rootHash, err := wt.WitnessesByHash(ctx, sdc.updates, false)
 	return byHash, rootHash, err
 }
 
@@ -338,58 +423,42 @@ func (sdc *SharedDomainsCommitmentContext) WitnessNodesByHash(ctx context.Contex
 // superset to the proof paths of the fold's keys, returning the RLP node bytes
 // (root first) and the root hash. This is the strict-verifier (reth) form.
 func (sdc *SharedDomainsCommitmentContext) WitnessNodes(ctx context.Context, produceExclusionProofs bool) (nodes [][]byte, rootHash []byte, err error) {
-	hexPatriciaHashed, ok := sdc.Trie().(*commitment.HexPatriciaHashed)
-	if !ok {
-		return nil, nil, errors.New("shared domains commitment context doesn't have HexPatriciaHashed")
+	if wt, ok := sdc.Trie().(v3Trie); ok {
+		return wt.WitnessNodes(ctx, sdc.updates, produceExclusionProofs)
 	}
-	byHash, provedKeys, rootHash, err := hexPatriciaHashed.WitnessesByHash(ctx, sdc.updates, produceExclusionProofs)
+	wt, err := sdc.witnessTrie()
 	if err != nil {
 		return nil, nil, err
 	}
-	lean, err := trie.WitnessNodesForKeysByHash(byHash, rootHash, provedKeys)
+	byHash, provedKeys, rootHash, err := wt.WitnessesByHash(ctx, sdc.updates, produceExclusionProofs)
+	if err != nil {
+		return nil, nil, err
+	}
+	lean, err := trie.WitnessNodesForKeysByHash(byHash, rootHash, provedKeys, produceExclusionProofs)
 	if err != nil {
 		return nil, nil, fmt.Errorf("prune witness nodes: %w", err)
 	}
 	return lean, rootHash, nil
 }
 
-// WitnessLean builds the proof trie from the lean (pruned) witness node set — the
-// strict-verifier form debug_executionWitness emits — and re-attaches codeReads. Use
-// it when a single witness is serialized whole (eth_getWitness op-stream); the full
-// superset Witness() returns is for consumers that do their own per-key selection.
-// The returned nodes are the raw lean set (root first, no code attached), suitable for
-// feeding a node-set stateless verifier directly.
-func (sdc *SharedDomainsCommitmentContext) WitnessLean(ctx context.Context, codeReads map[common.Hash]witnesstypes.CodeWithHash, produceExclusionProofs bool) (proofTrie *trie.Trie, nodes [][]byte, rootHash []byte, err error) {
-	nodes, rootHash, err = sdc.WitnessNodes(ctx, produceExclusionProofs)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	proofTrie, err = trie.RLPDecode(nodes)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("decode witness nodes: %w", err)
-	}
-	for addrHash, codeWithHash := range codeReads {
-		if len(codeWithHash.Code) == 0 {
-			continue
-		}
-		if acc, present := proofTrie.GetAccount(addrHash[:]); !present || acc == nil {
-			continue
-		}
-		if err := proofTrie.UpdateAccountCode(addrHash[:], trie.CodeNode(codeWithHash.Code)); err != nil {
-			return nil, nil, nil, fmt.Errorf("attach witness code for %x: %w", addrHash, err)
-		}
-	}
-	return proofTrie, nodes, rootHash, nil
-}
-
 // SetCollapseTracer sets a callback that will be invoked when a node collapse occurs
 // during commitment calculation. This is used by witness generation to capture paths
 // to HashNodes that need resolution when a FullNode is reduced to a single child.
 func (sdc *SharedDomainsCommitmentContext) SetCollapseTracer(tracer commitment.CollapseTracer) {
-	hexPatriciaHashed, ok := sdc.Trie().(*commitment.HexPatriciaHashed)
-	if ok {
-		hexPatriciaHashed.SetCollapseTracer(tracer)
+	if t, ok := sdc.Trie().(interface {
+		SetCollapseTracer(commitment.CollapseTracer)
+	}); ok {
+		t.SetCollapseTracer(tracer)
 	}
+}
+
+func (sdc *SharedDomainsCommitmentContext) TraceCollapses(ctx context.Context, tx kv.TemporalTx, blockNum, txNum uint64, tracer commitment.CollapseTracer) (bool, []byte, error) {
+	sdc.trieContext(tx, blockNum, txNum, ctx, nil)
+	if t, ok := sdc.patriciaTrie.(v3Trie); ok {
+		root, err := t.TraceCollapsesRoot(ctx, sdc.updates, tracer)
+		return true, root, err
+	}
+	return false, nil, nil
 }
 
 // BranchChildCount returns a branch's child count from the post-compute view.
@@ -407,24 +476,29 @@ func (sdc *SharedDomainsCommitmentContext) BranchChildCount(nibblePrefix []byte)
 		return 0, errors.New("BranchChildCount cannot read while deferred branch updates are pending")
 	}
 
-	key := nibbles.HexToCompact(nibblePrefix)
-	enc, maxStep, ok := sdc.sharedDomains.GetLatestFromMemory(kv.CommitmentDomain, key)
-	if ok {
-		return commitment.BranchData(enc).ChildCount(), nil
+	read := func(key []byte) ([]byte, error) {
+		enc, maxStep, ok := sdc.sharedDomains.GetLatestFromMemory(kv.CommitmentDomain, key)
+		if ok {
+			return enc, nil
+		}
+		if maxStep != kv.NoStepBound {
+			return nil, fmt.Errorf("BranchChildCount cannot fall through a staged unwind at step %d", maxStep)
+		}
+		enc, _, err := stateReader.Read(kv.CommitmentDomain, key, sdc.sharedDomains.StepSize())
+		return enc, err
 	}
-	if maxStep != kv.NoStepBound {
-		return 0, fmt.Errorf("BranchChildCount cannot fall through a staged unwind at step %d", maxStep)
+	if t, ok := sdc.patriciaTrie.(v3Trie); ok {
+		return t.BranchChildCount(read, nibblePrefix)
 	}
-
-	enc, _, err := stateReader.Read(kv.CommitmentDomain, key, sdc.sharedDomains.StepSize())
+	enc, err := read(nibbles.HexToCompact(nibblePrefix))
 	if err != nil {
 		return 0, err
 	}
-	return commitment.BranchData(enc).ChildCount(), nil
+	return branch.BranchData(enc).ChildCount(), nil
 }
 
 // ComputeCommitment Evaluates commitment for gathered updates.
-// If warmup was set via EnableTrieWarmup, pre-warms MDBX page cache by reading Branch data in parallel before processing.
+// If TrieConfig.EnableTrieWarmup is set, pre-warms MDBX page cache by reading Branch data in parallel before processing.
 // ComputeCommitment should normally be called via SharedDomains.ComputeCommitment,
 // which flushes pending deferred updates first. Direct callers must ensure
 // pendingUpdate is nil (i.e. deferred mode is not active or was flushed).
@@ -452,7 +526,12 @@ func (sdc *SharedDomainsCommitmentContext) computeCommitment(ctx context.Context
 		defer mxCommitmentTook.ObserveDuration(time.Now())
 	}
 
+	feed := sdc.feed
+	sdc.feed = nil
 	updateCount := sdc.updates.Size()
+	if feed != nil {
+		updateCount = uint64(feed.Keys)
+	}
 	start := time.Now()
 	defer func() {
 		took := time.Since(start)
@@ -519,9 +598,9 @@ func (sdc *SharedDomainsCommitmentContext) computeCommitment(ctx context.Context
 		// without this snapshot, replay starts from empty state and diverges.
 		var trieState []byte
 		switch trie := sdc.patriciaTrie.(type) {
-		case *commitment.HexPatriciaHashed:
+		case *v2.HexPatriciaHashed:
 			trieState, err = trie.EncodeCurrentState(nil)
-		case *commitment.ParallelPatriciaHashed:
+		case *v2.ParallelPatriciaHashed:
 			trieState, err = trie.RootTrie().EncodeCurrentState(nil)
 		}
 		if err != nil {
@@ -567,8 +646,8 @@ func (sdc *SharedDomainsCommitmentContext) computeCommitment(ctx context.Context
 		warmupConfig = sdc.warmupBase
 		warmupConfig.MaxDepth = commitment.WarmupMaxDepth
 		warmupConfig.LogPrefix = logPrefix
-		switch trie := sdc.patriciaTrie.(type) {
-		case *commitment.ParallelPatriciaHashed:
+		warmupConfig.CtxFactory = sdc.warmupTrieContextFactory(sdc.paraTrieDB, txNum)
+		if trie, ok := sdc.patriciaTrie.(trieContextFactorySetter); ok {
 			// The parallel fold workers compute the root, so they must read the same
 			// file generation the main tx was built against: pin it and open worker
 			// txns from that pin. Otherwise a worker could pin a newer generation and
@@ -587,13 +666,8 @@ func (sdc *SharedDomainsCommitmentContext) computeCommitment(ctx context.Context
 			// so concurrent PutBranch calls never race; collectors are drained
 			// after Process and merged into the main writer below.
 			var concurrentFactory commitment.TrieContextFactory
-			concurrentFactory, drainCollectors = sdc.concurrentTrieContextFactory(ctx, sdc.paraTrieDB, workerPin, tx, txNum)
-			warmupConfig.CtxFactory = concurrentFactory
+			concurrentFactory, drainCollectors = sdc.concurrentTrieContextFactory(ctx, sdc.paraTrieDB, workerPin, tx, txNum, trieContext)
 			trie.SetTrieContextFactory(concurrentFactory)
-		default:
-			// Serial: this factory only serves page-cache warmup, which does not
-			// compute the root, so its reads need no generation pin.
-			warmupConfig.CtxFactory = sdc.warmupTrieContextFactory(sdc.paraTrieDB, txNum)
 		}
 	}
 
@@ -604,15 +678,23 @@ func (sdc *SharedDomainsCommitmentContext) computeCommitment(ctx context.Context
 
 	// When deferring commitment updates, tell Process() to leave deferred updates
 	// on the branch encoder instead of applying inline — we'll take them after.
-	if hph, ok := sdc.patriciaTrie.(*commitment.HexPatriciaHashed); ok && sdc.deferCommitmentUpdates {
+	if hph, ok := sdc.patriciaTrie.(*v2.HexPatriciaHashed); ok && sdc.deferCommitmentUpdates {
 		hph.SetLeaveDeferredForCaller(true)
 		defer hph.SetLeaveDeferredForCaller(false)
-	} else if ptrie, ok := sdc.patriciaTrie.(*commitment.ParallelPatriciaHashed); ok && sdc.deferCommitmentUpdates {
+	} else if ptrie, ok := sdc.patriciaTrie.(*v2.ParallelPatriciaHashed); ok && sdc.deferCommitmentUpdates {
 		ptrie.SetLeaveDeferredForCaller(true)
 		defer ptrie.SetLeaveDeferredForCaller(false)
 	}
+	if trie, ok := sdc.patriciaTrie.(v3Trie); ok && sdc.deferCommitmentUpdates {
+		trie.SetDeferCommitmentUpdates(true)
+		defer trie.SetDeferCommitmentUpdates(false)
+	}
 
-	rootHash, err = sdc.patriciaTrie.Process(ctx, sdc.updates, logPrefix, onProgress, warmupConfig)
+	if feed != nil {
+		rootHash, err = sdc.patriciaTrie.(v3Trie).ProcessFeed(ctx, feed, onProgress)
+	} else {
+		rootHash, err = sdc.patriciaTrie.Process(ctx, sdc.updates, logPrefix, onProgress, warmupConfig)
+	}
 	if err != nil {
 		if drainCollectors != nil {
 			for _, c := range drainCollectors() {
@@ -644,7 +726,7 @@ func (sdc *SharedDomainsCommitmentContext) computeCommitment(ctx context.Context
 	// when deferCommitmentUpdates is true (fork validation / parallel apply),
 	// since Process() applies inline by default.
 	switch trie := sdc.patriciaTrie.(type) {
-	case *commitment.HexPatriciaHashed:
+	case *v2.HexPatriciaHashed:
 		if trie.HasPendingDeferredUpdates() {
 			sdc.pendingUpdate = &commitment.PendingCommitmentUpdate{
 				BlockNum: blockNum,
@@ -653,13 +735,22 @@ func (sdc *SharedDomainsCommitmentContext) computeCommitment(ctx context.Context
 				Metrics:  trie.Metrics(),
 			}
 		}
-	case *commitment.ParallelPatriciaHashed:
+	case *v2.ParallelPatriciaHashed:
 		if trie.HasPendingDeferredUpdates() {
 			sdc.pendingUpdate = &commitment.PendingCommitmentUpdate{
 				BlockNum: blockNum,
 				TxNum:    txNum,
 				Deferred: trie.TakeDeferredUpdates(),
 				Metrics:  trie.Metrics(),
+			}
+		}
+	}
+	if trie, ok := sdc.patriciaTrie.(v3Trie); ok && sdc.deferCommitmentUpdates {
+		if deltas := trie.TakeDeferredDeltas(); deltas != nil {
+			sdc.pendingUpdate = &commitment.PendingCommitmentUpdate{
+				BlockNum: blockNum,
+				TxNum:    txNum,
+				Deltas:   deltas,
 			}
 		}
 	}
@@ -772,7 +863,7 @@ func (sdc *SharedDomainsCommitmentContext) warmupTrieContextFactory(db kv.Tempor
 // concurrentTrieContextFactory is like warmupTrieContextFactory but blocking, and also creates a per-goroutine
 // etl.Collector for each context so that PutBranch writes are isolated (no shared writer race).
 // Returns the factory and a drain function that collects all created collectors.
-func (sdc *SharedDomainsCommitmentContext) concurrentTrieContextFactory(foldCtx context.Context, db kv.TemporalRoDB, pin kv.TemporalFilesPin, tx kv.TemporalTx, txNum uint64) (commitment.TrieContextFactory, func() []*etl.Collector) {
+func (sdc *SharedDomainsCommitmentContext) concurrentTrieContextFactory(foldCtx context.Context, db kv.TemporalRoDB, pin kv.TemporalFilesPin, tx kv.TemporalTx, txNum uint64, main *TrieContext) (commitment.TrieContextFactory, func() []*etl.Collector) {
 	stepSize := sdc.sharedDomains.StepSize()
 	var mu sync.Mutex
 	var collectors []*etl.Collector
@@ -798,6 +889,9 @@ func (sdc *SharedDomainsCommitmentContext) concurrentTrieContextFactory(foldCtx 
 			src = NewLatestStateReader(tx, sdc.sharedDomains, LatestStateReaderOptions{}.WithMetrics(pinnedMetrics))
 		}
 		pinned = newSyncStateReader(&pinnedMu, src)
+		if main != nil && sdc.patriciaTrie != nil && sdc.patriciaTrie.Variant() == commitment.VariantCommitmentV3 {
+			main.stateReader = newSyncStateReader(&pinnedMu, main.stateReader)
+		}
 	}
 
 	factory := func(ctx context.Context) (commitment.PatriciaContext, func()) {
@@ -805,6 +899,9 @@ func (sdc *SharedDomainsCommitmentContext) concurrentTrieContextFactory(foldCtx 
 		if !sharedSource {
 			var err error
 			roTx, err = beginWorkerRo(ctx, db, pin) //nolint:gocritic
+			if errors.Is(err, kv.ErrReadTxLimitExceeded) && sdc.patriciaTrie != nil && sdc.patriciaTrie.Variant() == commitment.VariantCommitmentV3 {
+				return nil, nil
+			}
 			if err != nil {
 				return &errorTrieContext{err: err}, func() {}
 			}
@@ -902,13 +999,9 @@ func DecodeTxBlockNums(v []byte) (txNum, blockNum uint64) {
 // LatestCommitmentState searches for last encoded state for CommitmentContext.
 // Found value does not become current state.
 func (sdc *SharedDomainsCommitmentContext) LatestCommitmentState(trieContext *TrieContext) (blockNum, txNum uint64, state []byte, err error) {
-	tv := sdc.patriciaTrie.Variant()
-	if tv != commitment.VariantHexPatriciaTrie && tv != commitment.VariantParallelHexPatricia {
-		return 0, 0, nil, errors.New("state storing is only supported hex patricia trie")
-	}
 	var step kv.Step
 
-	state, step, err = trieContext.Branch(KeyCommitmentState)
+	state, step, err = trieContext.Branch(sdc.commitmentStateKey())
 	if err != nil {
 		return 0, 0, nil, err
 	}
@@ -917,6 +1010,9 @@ func (sdc *SharedDomainsCommitmentContext) LatestCommitmentState(trieContext *Tr
 		return 0, 0, nil, err
 	}
 
+	if len(state) != 0 && sdc.patriciaTrie.Variant() == commitment.VariantCommitmentV3 {
+		return 0, 0, bytes.Clone(state), nil
+	}
 	if len(state) < 16 {
 		return 0, 0, nil, nil
 	}
@@ -924,6 +1020,16 @@ func (sdc *SharedDomainsCommitmentContext) LatestCommitmentState(trieContext *Tr
 	txNum, blockNum = DecodeTxBlockNums(state)
 	// Outlives this call: Branch hands back a buffer it reuses on the next read.
 	return blockNum, txNum, bytes.Clone(state), nil
+}
+
+func OtherTrieMismatch(v3 bool) (mismatch, selected, selectHeld string) {
+	held, selected, flag := "legacy commitment", "commitment v3", "--experimental.commitment-v3=false"
+	if !v3 {
+		held, selected, flag = "commitment v3", "legacy commitment", "--experimental.commitment-v3"
+	}
+	mismatch = fmt.Sprintf("%s state, but the %s trie is selected", held, selected)
+	selectHeld = fmt.Sprintf("select the %s trie with %s (erigon seg and the other tools: ERIGON_COMMITMENT_V3=%t, or COMMITMENT_V3=%t where it is set)", held, flag, !v3, !v3)
+	return mismatch, selected, selectHeld
 }
 
 // SeekCommitment searches for last encoded state from DomainCommitted
@@ -941,6 +1047,19 @@ func (sdc *SharedDomainsCommitmentContext) SeekCommitment(ctx context.Context, t
 			return 0, 0, err
 		}
 		return txNum, blockNum, nil
+	}
+	v3 := sdc.patriciaTrie.Variant() == commitment.VariantCommitmentV3
+	otherKey := commitment.KeyCommitmentV3State
+	if v3 {
+		otherKey = KeyCommitmentState
+	}
+	other, _, err := tx.GetLatest(kv.CommitmentDomain, otherKey, kv.GetLatestOptions{})
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(other) > 0 {
+		mismatch, _, selectHeld := OtherTrieMismatch(v3)
+		return 0, 0, fmt.Errorf("the datadir holds %s: %s", mismatch, selectHeld)
 	}
 	// handle case when we have no commitment, but have executed blocks
 	bnBytes, err := tx.GetOne(kv.SyncStageProgress, []byte("Execution"))
@@ -976,7 +1095,8 @@ func (sdc *SharedDomainsCommitmentContext) encodeAndStoreCommitmentState(trieCon
 	if err != nil {
 		return err
 	}
-	prevState, _, err := trieContext.Branch(KeyCommitmentState)
+	stateKey := sdc.commitmentStateKey()
+	prevState, _, err := trieContext.Branch(stateKey)
 	if err != nil {
 		return err
 	}
@@ -991,7 +1111,14 @@ func (sdc *SharedDomainsCommitmentContext) encodeAndStoreCommitmentState(trieCon
 		return nil
 	}
 
-	return trieContext.PutBranch(KeyCommitmentState, encodedState, prevState)
+	return trieContext.PutBranch(stateKey, encodedState, prevState)
+}
+
+func (sdc *SharedDomainsCommitmentContext) commitmentStateKey() []byte {
+	if _, ok := sdc.patriciaTrie.(commitment.TrieStateCodec); ok {
+		return commitment.KeyCommitmentV3State
+	}
+	return KeyCommitmentState
 }
 
 // Encodes current trie state and returns it
@@ -1000,12 +1127,14 @@ func (sdc *SharedDomainsCommitmentContext) encodeCommitmentState(blockNum, txNum
 	var err error
 
 	switch trie := sdc.patriciaTrie.(type) {
-	case *commitment.HexPatriciaHashed:
+	case commitment.TrieStateCodec:
+		return trie.EncodeState(blockNum, txNum)
+	case *v2.HexPatriciaHashed:
 		state, err = trie.EncodeCurrentState(nil)
 		if err != nil {
 			return nil, err
 		}
-	case *commitment.ParallelPatriciaHashed:
+	case *v2.ParallelPatriciaHashed:
 		state, err = trie.RootTrie().EncodeCurrentState(nil)
 		if err != nil {
 			return nil, err
@@ -1025,6 +1154,14 @@ func (sdc *SharedDomainsCommitmentContext) encodeCommitmentState(blockNum, txNum
 // After commitment state is retored, method .Reset() should NOT be called until new updates.
 // Otherwise state should be restorePatriciaState()d again.
 func (sdc *SharedDomainsCommitmentContext) restorePatriciaState(value []byte) (uint64, uint64, error) {
+	if trie, ok := sdc.patriciaTrie.(commitment.TrieStateCodec); ok {
+		blockNum, txNum, err := trie.RestoreState(value)
+		if err != nil {
+			return 0, 0, fmt.Errorf("failed restore v3 state: %w", err)
+		}
+		sdc.justRestored.Store(true)
+		return blockNum, txNum, nil
+	}
 	cs := new(commitmentState)
 	if err := cs.Decode(value); err != nil {
 		if len(value) > 0 {
@@ -1034,18 +1171,18 @@ func (sdc *SharedDomainsCommitmentContext) restorePatriciaState(value []byte) (u
 	}
 	tv := sdc.patriciaTrie.Variant()
 
-	var hext *commitment.HexPatriciaHashed
-	var ppht *commitment.ParallelPatriciaHashed
+	var hext *v2.HexPatriciaHashed
+	var ppht *v2.ParallelPatriciaHashed
 	if tv == commitment.VariantHexPatriciaTrie {
 		var ok bool
-		hext, ok = sdc.patriciaTrie.(*commitment.HexPatriciaHashed)
+		hext, ok = sdc.patriciaTrie.(*v2.HexPatriciaHashed)
 		if !ok {
 			return 0, 0, errors.New("cannot typecast hex patricia trie")
 		}
 	}
 	if tv == commitment.VariantParallelHexPatricia {
 		var ok bool
-		ppht, ok = sdc.patriciaTrie.(*commitment.ParallelPatriciaHashed)
+		ppht, ok = sdc.patriciaTrie.(*v2.ParallelPatriciaHashed)
 		if !ok {
 			return 0, 0, errors.New("cannot typecast parallel hex patricia trie")
 		}
@@ -1111,6 +1248,40 @@ func (sdc *TrieContext) Branch(pref []byte) ([]byte, kv.Step, error) {
 	}
 	sdc.branchBuf = append(sdc.branchBuf[:0], enc...)
 	return sdc.branchBuf, step, nil
+}
+
+type branchOwner interface {
+	OwnsBranches() bool
+}
+
+func ownsBranches(r StateReader) bool {
+	o, ok := r.(branchOwner)
+	return ok && o.OwnsBranches()
+}
+
+type leafRefReader interface {
+	LeafRefs(key, data []byte) *commitment.LeafRefs
+}
+
+func (sdc *TrieContext) LeafRefs(key, data []byte) *commitment.LeafRefs {
+	if r, ok := sdc.stateReader.(leafRefReader); ok {
+		return r.LeafRefs(key, data)
+	}
+	return nil
+}
+
+func (sdc *TrieContext) BranchOwned(pref []byte) ([]byte, kv.Step, error) {
+	enc, step, err := sdc.readDomain(kv.CommitmentDomain, pref)
+	if err != nil {
+		return nil, 0, err
+	}
+	if sdc.traceW != nil {
+		fmt.Fprintf(sdc.traceW, "[SDC] Branch read %x => %x\n", pref, enc)
+	}
+	if !ownsBranches(sdc.stateReader) {
+		enc = bytes.Clone(enc)
+	}
+	return enc, step, nil
 }
 
 func (sdc *TrieContext) PutBranch(prefix []byte, data []byte, prevData []byte) error {
@@ -1248,13 +1419,37 @@ func (cs *commitmentState) Encode() ([]byte, error) {
 }
 
 func LatestBlockNumWithCommitment(tx kv.TemporalGetter) (uint64, error) {
-	stateVal, _, err := tx.GetLatest(kv.CommitmentDomain, KeyCommitmentState, kv.GetLatestOptions{})
+	v, _, err := tx.GetLatest(kv.CommitmentDomain, commitment.KeyCommitmentV3State, kv.GetLatestOptions{})
 	if err != nil {
 		return 0, err
 	}
-	if len(stateVal) < 16 {
-		return 0, nil
+	if len(v) > 0 {
+		blockNum, _, _, err := commitment.DecodeCommitmentV3State(v)
+		return blockNum, err
 	}
-	_, minUnwindable := DecodeTxBlockNums(stateVal)
+	v, _, err = tx.GetLatest(kv.CommitmentDomain, KeyCommitmentState, kv.GetLatestOptions{})
+	if err != nil || len(v) < 16 {
+		return 0, err
+	}
+	_, minUnwindable := DecodeTxBlockNums(v)
 	return minUnwindable, nil
+}
+
+func InitializeTrieAndUpdates(mode commitment.Mode, tmpdir string, cfg commitment.TrieConfig) (commitment.Trie, *commitment.Updates) {
+	switch cfg.Variant {
+	case commitment.VariantCommitmentV3:
+		return v3.NewTrie(tmpdir)
+	case commitment.VariantParallelHexPatricia:
+		// ParallelPatriciaHashed requires ModeParallel to allocate the prefix-trie state it reads.
+		trie := v2.NewParallelPatriciaHashed(nil, length.Addr, cfg)
+		tree := commitment.NewUpdates(commitment.ModeParallel, tmpdir, commitment.KeyToHexNibbleHash)
+		return trie, tree
+	case commitment.VariantHexPatriciaTrie:
+		fallthrough
+	default:
+
+		trie := v2.NewHexPatriciaHashed(length.Addr, nil, cfg)
+		tree := commitment.NewUpdates(mode, tmpdir, commitment.KeyToHexNibbleHash)
+		return trie, tree
+	}
 }

@@ -4,6 +4,8 @@ import ethevent "github.com/erigontech/erigon/common/event"
 
 type operationFeed struct {
 	feed ethevent.Feed
+	// Like head on stateFeed, these two are also sent on feeds of their own.
+	payload, payloadAvailable ethevent.Feed
 }
 
 func newOpFeed() *operationFeed {
@@ -14,6 +16,21 @@ func (f *operationFeed) Subscribe(channel chan *EventStream) ethevent.Subscripti
 	return f.feed.Subscribe(channel)
 }
 
+// SubscribeTopics filters nonblocking sends before they reach the subscriber.
+func (f *operationFeed) SubscribeTopics(channel chan *EventStream, accepts func(EventTopic) bool) ethevent.Subscription {
+	return f.feed.SubscribeWithTrySendFilter(channel, func(value any) bool { return accepts(value.(*EventStream).Event) })
+}
+
+// SubscribeExecutionPayload subscribes channel to execution_payload events only.
+func (f *operationFeed) SubscribeExecutionPayload(channel chan *EventStream) ethevent.Subscription {
+	return f.payload.Subscribe(channel)
+}
+
+// SubscribeExecutionPayloadAvailable subscribes channel to execution_payload_available events only.
+func (f *operationFeed) SubscribeExecutionPayloadAvailable(channel chan *EventStream) ethevent.Subscription {
+	return f.payloadAvailable.Subscribe(channel)
+}
+
 func (f *operationFeed) SendAttestation(value *AttestationData) int {
 	return f.feed.Send(&EventStream{
 		Event: OpAttestation,
@@ -21,11 +38,19 @@ func (f *operationFeed) SendAttestation(value *AttestationData) int {
 	})
 }
 
+func (f *operationFeed) TrySendAttestation(value *AttestationData) int {
+	return f.feed.TrySendOrFail(&EventStream{Event: OpAttestation, Data: value})
+}
+
 func (f *operationFeed) SendSingleAttestation(value *SingleAttestationData) int {
 	return f.feed.Send(&EventStream{
 		Event: OpSingleAttestation,
 		Data:  value,
 	})
+}
+
+func (f *operationFeed) TrySendSingleAttestation(value *SingleAttestationData) int {
+	return f.feed.TrySendOrFail(&EventStream{Event: OpSingleAttestation, Data: value})
 }
 
 func (f *operationFeed) SendVoluntaryExit(value *VoluntaryExitData) int {
@@ -56,8 +81,10 @@ func (f *operationFeed) SendBlsToExecution(value *BlsToExecutionChangesData) int
 	})
 }
 
+// SendContributionProof does not wait for a subscriber that is not ready: the event is sent before the gossip
+// validator returns.
 func (f *operationFeed) SendContributionProof(value *ContributionAndProofData) int {
-	return f.feed.Send(&EventStream{
+	return f.feed.TrySend(&EventStream{
 		Event: OpContributionProof,
 		Data:  value,
 	})
@@ -95,14 +122,13 @@ func (f *operationFeed) SendExecutionPayloadBid(value *SignedExecutionPayloadBid
 
 // SendExecutionPayloadAvailable emits an execution_payload_available event. [New in Gloas:EIP7732]
 func (f *operationFeed) SendExecutionPayloadAvailable(value *ExecutionPayloadAvailableData) int {
-	return f.feed.TrySend(&EventStream{
-		Event: OpExecutionPayloadAvailable,
-		Data:  value,
-	})
+	e := &EventStream{Event: OpExecutionPayloadAvailable, Data: value}
+	return f.feed.TrySend(e) + f.payloadAvailable.TrySendOrFail(e)
 }
 
 func (f *operationFeed) SendExecutionPayload(value *ExecutionPayloadData) int {
-	return f.feed.TrySend(&EventStream{Event: OpExecutionPayload, Data: value})
+	e := &EventStream{Event: OpExecutionPayload, Data: value}
+	return f.feed.TrySend(e) + f.payload.TrySendOrFail(e)
 }
 
 func (f *operationFeed) SendExecutionPayloadGossip(value *ExecutionPayloadGossipData) int {

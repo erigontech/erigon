@@ -402,6 +402,38 @@ func (s *memStore) RwCursorDupSort(table string) (kv.RwCursorDupSort, error) {
 	return s.newCursor(table), nil
 }
 
+func (s *memStore) DeleteRange(table string, from, to []byte, limit int) (uint64, error) {
+	return deleteRange(s, table, from, to, limit)
+}
+
+func deleteRange(tx kv.RwTx, table string, from, to []byte, limit int) (uint64, error) {
+	c, err := tx.Cursor(table)
+	if err != nil {
+		return 0, err
+	}
+	defer c.Close()
+	var keys [][]byte
+	var distinct int
+	k, _, err := c.Seek(from)
+	for ; err == nil && k != nil && (to == nil || bytes.Compare(k, to) < 0); k, _, err = c.Next() {
+		if len(keys) == 0 || !bytes.Equal(k, keys[len(keys)-1]) {
+			if distinct++; limit > 0 && distinct > limit {
+				break
+			}
+		}
+		keys = append(keys, bytes.Clone(k))
+	}
+	if err != nil {
+		return 0, err
+	}
+	for _, k := range keys {
+		if err := tx.Delete(table, k); err != nil {
+			return 0, err
+		}
+	}
+	return uint64(len(keys)), nil
+}
+
 func (s *memStore) Commit() error { return nil }
 
 func (s *memStore) ApplyRw(_ context.Context, f func(tx kv.RwTx) error) error {
@@ -533,14 +565,7 @@ func (c *memStoreCursor) Next() ([]byte, []byte, error) {
 	c.store.mu.RLock()
 	defer c.store.mu.RUnlock()
 	iter := c.table.tree.Iter()
-	// Re-seek to current position, then advance.
-	if !c.seekToCurrent(&iter) {
-		c.valid = false
-		c.current = memEntry{}
-		iter.Release()
-		return nil, nil, nil
-	}
-	c.valid = iter.Next()
+	c.valid = c.seekToNext(&iter)
 	if !c.valid {
 		c.current = memEntry{}
 		iter.Release()
@@ -558,13 +583,11 @@ func (c *memStoreCursor) Prev() ([]byte, []byte, error) {
 	c.store.mu.RLock()
 	defer c.store.mu.RUnlock()
 	iter := c.table.tree.Iter()
-	if !c.seekToCurrent(&iter) {
-		c.valid = false
-		c.current = memEntry{}
-		iter.Release()
-		return nil, nil, nil
+	if iter.Seek(c.current) {
+		c.valid = iter.Prev()
+	} else {
+		c.valid = iter.Last()
 	}
-	c.valid = iter.Prev()
 	if !c.valid {
 		c.current = memEntry{}
 		iter.Release()
@@ -579,34 +602,29 @@ func (c *memStoreCursor) Current() ([]byte, []byte, error) {
 	if !c.valid {
 		return nil, nil, nil
 	}
-	return bytes.Clone(c.current.k), bytes.Clone(c.current.v), nil
+	c.store.mu.RLock()
+	defer c.store.mu.RUnlock()
+	iter := c.table.tree.Iter()
+	defer iter.Release()
+	if !iter.Seek(c.current) {
+		return nil, nil, nil
+	}
+	item := iter.Item()
+	return bytes.Clone(item.k), bytes.Clone(item.v), nil
 }
 
 func (c *memStoreCursor) NextDup() ([]byte, []byte, error) {
 	if !c.valid {
 		return nil, nil, nil
 	}
-	currentKey := c.current.k
 	c.store.mu.RLock()
 	defer c.store.mu.RUnlock()
 	iter := c.table.tree.Iter()
-	if !c.seekToCurrent(&iter) {
-		c.valid = false
-		c.current = memEntry{}
-		iter.Release()
-		return nil, nil, nil
-	}
-	c.valid = iter.Next()
-	if !c.valid {
-		c.current = memEntry{}
-		iter.Release()
+	defer iter.Release()
+	if !c.seekToNext(&iter) || !bytes.Equal(iter.Item().k, c.current.k) {
 		return nil, nil, nil
 	}
 	c.current = iter.Item()
-	iter.Release()
-	if !bytes.Equal(c.current.k, currentKey) {
-		return nil, nil, nil
-	}
 	return bytes.Clone(c.current.k), bytes.Clone(c.current.v), nil
 }
 
@@ -617,26 +635,17 @@ func (c *memStoreCursor) NextNoDup() ([]byte, []byte, error) {
 	c.store.mu.RLock()
 	defer c.store.mu.RUnlock()
 	iter := c.table.tree.Iter()
-	if !c.seekToCurrent(&iter) {
-		c.valid = false
-		c.current = memEntry{}
-		iter.Release()
-		return nil, nil, nil
-	}
 	currentKey := c.current.k
-	for {
-		c.valid = iter.Next()
-		if !c.valid {
-			c.current = memEntry{}
-			iter.Release()
-			return nil, nil, nil
-		}
+	for c.valid = c.seekToNext(&iter); c.valid; c.valid = iter.Next() {
 		c.current = iter.Item()
 		if !bytes.Equal(c.current.k, currentKey) {
 			iter.Release()
 			return bytes.Clone(c.current.k), bytes.Clone(c.current.v), nil
 		}
 	}
+	c.current = memEntry{}
+	iter.Release()
+	return nil, nil, nil
 }
 
 func (c *memStoreCursor) SeekBothRange(key, value []byte) ([]byte, error) {
@@ -738,6 +747,12 @@ func (c *memStoreCursor) DeleteCurrent() error {
 	}
 	c.store.mu.Lock()
 	defer c.store.mu.Unlock()
+	iter := c.table.tree.Iter()
+	defer iter.Release()
+	if !iter.Seek(c.current) {
+		return nil
+	}
+	c.current = iter.Item()
 	c.table.tree.Delete(c.current)
 	return nil
 }
@@ -745,6 +760,11 @@ func (c *memStoreCursor) DeleteCurrent() error {
 func (c *memStoreCursor) DeleteExact(k, v []byte) error {
 	c.store.mu.Lock()
 	defer c.store.mu.Unlock()
+	if !c.table.dupSort {
+		if e, ok := c.table.tree.Get(memEntry{k: k}); !ok || !bytes.Equal(e.v, v) {
+			return nil
+		}
+	}
 	c.table.tree.Delete(memEntry{k: k, v: v})
 	return nil
 }
@@ -762,21 +782,14 @@ func (c *memStoreCursor) PutCurrent(key, value []byte) error { panic("PutCurrent
 
 func (c *memStoreCursor) Close() {}
 
-// seekToCurrent positions iter at c.current. Must be called with mu held.
-// For dupSort tables, seeks by (key, value); for normal tables, seeks by key.
-// Takes a pointer because IterG methods have pointer receivers.
-func (c *memStoreCursor) seekToCurrent(iter *btree2.IterG[memEntry]) bool {
-	if c.table.dupSort {
-		if !iter.Seek(memEntry{k: c.current.k, v: c.current.v}) {
-			return false
-		}
-		item := iter.Item()
-		return bytes.Equal(item.k, c.current.k) && bytes.Equal(item.v, c.current.v)
-	}
-	if !iter.Seek(memEntry{k: c.current.k}) {
+func (c *memStoreCursor) seekToNext(iter *btree2.IterG[memEntry]) bool {
+	if !iter.Seek(c.current) {
 		return false
 	}
-	return bytes.Equal(iter.Item().k, c.current.k)
+	if c.table.tree.Less(c.current, iter.Item()) {
+		return true
+	}
+	return iter.Next()
 }
 
 // --- Range helpers: collect into slices for thread safety ---

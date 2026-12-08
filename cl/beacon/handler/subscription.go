@@ -18,7 +18,6 @@ package handler
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -44,7 +43,7 @@ type ValidatorSyncCommitteeSubscriptionsRequest struct {
 
 func (a *ApiHandler) PostEthV1ValidatorSyncCommitteeSubscriptions(w http.ResponseWriter, r *http.Request) {
 	var req []ValidatorSyncCommitteeSubscriptionsRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := readJSONBody(w, r, maxValidatorListRequestSize, &req); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
@@ -112,8 +111,8 @@ func (a *ApiHandler) syncCommitteeSubnets(indices []string) ([]uint64, error) {
 }
 
 func (a *ApiHandler) PostEthV1ValidatorBeaconCommitteeSubscription(w http.ResponseWriter, r *http.Request) {
-	req := []*cltypes.BeaconCommitteeSubscription{}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	req, err := decodeJSONList[cltypes.BeaconCommitteeSubscription](r.Body)
+	if err != nil {
 		log.Error("failed to decode request", "err", err)
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
@@ -121,6 +120,12 @@ func (a *ApiHandler) PostEthV1ValidatorBeaconCommitteeSubscription(w http.Respon
 	if len(req) == 0 {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("empty request")).WriteTo(w)
 		return
+	}
+	for _, sub := range req {
+		if sub.CommitteesAtSlot == 0 || sub.CommitteesAtSlot > a.beaconChainCfg.MaxCommitteesPerSlot || sub.CommitteeIndex >= sub.CommitteesAtSlot {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("invalid committee_index %d or committees_at_slot %d", sub.CommitteeIndex, sub.CommitteesAtSlot)).WriteTo(w)
+			return
+		}
 	}
 	for _, sub := range req {
 		a.validatorParams.AddAttachedValidator(sub.ValidatorIndex)

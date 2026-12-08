@@ -77,7 +77,8 @@ func (rs *StateV3) SetTxNum(txNum uint64) {
 // ApplyWrites writes a finalized write-set directly to the shared
 // domains — the single write-set commit path shared by the parallel executor and
 // block production. Writes carry complete account state, so no domain reads are
-// needed to reconstruct the serialised account.
+// needed to reconstruct the serialised account. domains keeps the code bytes of
+// writes without a copy, so callers must not change them after the call.
 func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.TemporalTx, blockNum, txNum uint64, trace bool) error {
 	if writes != nil && !writes.IsEmpty() {
 		// One buffer for every storage key this call writes: consumers copy what they keep.
@@ -109,37 +110,53 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 			}
 			return d
 		}
-		for a, vw := range writes.Balances() {
-			d := ensure(a)
-			d.balance = g.Some(vw.Val)
-			d.balanceDeleted = vw.Deletes()
+		if writes.hasPath(BalancePath) {
+			for a, vw := range writes.Balances() {
+				d := ensure(a)
+				d.balance = g.Some(vw.Val)
+				d.balanceDeleted = vw.Deletes()
+			}
 		}
-		for a, vw := range writes.Nonces() {
-			ensure(a).nonce = g.Some(vw.Val)
+		if writes.hasPath(NoncePath) {
+			for a, vw := range writes.Nonces() {
+				ensure(a).nonce = g.Some(vw.Val)
+			}
 		}
-		for a, vw := range writes.Incarnations() {
-			ensure(a).incarnation = g.Some(vw.Val)
+		if writes.hasPath(IncarnationPath) {
+			for a, vw := range writes.Incarnations() {
+				ensure(a).incarnation = g.Some(vw.Val)
+			}
 		}
 		// CodeHashes before Codes: an explicit CodeHashPath write wins; a code
 		// write only supplies the hash when no explicit one was recorded.
-		for a, vw := range writes.CodeHashes() {
-			ensure(a).codeHash = g.Some(vw.Val)
+		if writes.hasPath(CodeHashPath) {
+			for a, vw := range writes.CodeHashes() {
+				ensure(a).codeHash = g.Some(vw.Val)
+			}
 		}
-		for a, vw := range writes.Codes() {
-			d := ensure(a)
-			d.code = vw.Val.Bytes
-			d.codeWritten = true
+		if writes.hasPath(CodePath) {
+			for a, vw := range writes.Codes() {
+				d := ensure(a)
+				d.code = vw.Val.Bytes
+				d.codeWritten = true
+			}
 		}
-		for a, vw := range writes.SelfDestructs() {
-			ensure(a).selfDestruct = vw.Val
+		if writes.hasPath(SelfDestructPath) {
+			for a, vw := range writes.SelfDestructs() {
+				ensure(a).selfDestruct = vw.Val
+			}
 		}
-		for a, vw := range writes.CreateContracts() {
-			ensure(a).createContract = vw.Val
+		if writes.hasPath(CreateContractPath) {
+			for a, vw := range writes.CreateContracts() {
+				ensure(a).createContract = vw.Val
+			}
 		}
-		for a, byKey := range writes.StorageChanges() {
-			d := ensure(a)
-			for k, vw := range byKey {
-				d.storage = append(d.storage, foldedSlot{storageItem{k, vw.Val}, prevFromRecord(vw)})
+		if writes.hasPath(StoragePath) {
+			for a, byKey := range writes.StorageChanges() {
+				d := ensure(a)
+				for k, vw := range byKey {
+					d.storage = append(d.storage, foldedSlot{storageItem{k, vw.Val}, prevFromRecord(vw)})
+				}
 			}
 		}
 
@@ -180,7 +197,7 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 			address := addr.Value()
 
 			if d.selfDestruct || d.balanceDeleted {
-				if dbg.TraceApply && (trace || dbg.TraceAccount(addr.Handle())) {
+				if dbg.TraceApply && (trace || dbg.TraceAccount(addr.Value())) {
 					fmt.Printf("%d apply:del code+storage: %x\n", blockNum, addr)
 				}
 				// An EIP-8246 self-destruct keeps its balance write; the record
@@ -203,7 +220,7 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 						continue
 					}
 				} else if pureDelete {
-					if dbg.TraceApply && (trace || dbg.TraceAccount(addr.Handle())) {
+					if dbg.TraceApply && (trace || dbg.TraceAccount(addr.Value())) {
 						fmt.Printf("%d apply:del account: %x\n", blockNum, addr)
 					}
 					// Deleting the account also deletes its code and storage prefix.
@@ -233,6 +250,7 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 				}
 			}
 
+			var prevCode []byte
 			if d.balance.Ok || d.nonce.Ok || d.incarnation.Ok || d.codeHash.Ok || d.codeWritten {
 				// A WriteSet may contain only the changed account fields, so
 				// overlay it on the current state. Self-destruct is the exception:
@@ -250,6 +268,10 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 							return err
 						}
 					}
+					// An EIP-7702 authority comes from a signature, so it is never a predeploy whose code has no account record.
+					if _, isDelegation := types.ParseDelegation(d.code); isDelegation && acc.IsEmptyCodeHash() {
+						prevCode = []byte{}
+					}
 				}
 				if d.balance.Ok {
 					acc.Balance = d.balance.Value
@@ -265,7 +287,7 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 				} else if d.codeWritten {
 					acc.CodeHash = accounts.NewCode(d.code).Hash
 				}
-				if dbg.TraceApply && (trace || dbg.TraceAccount(addr.Handle())) {
+				if dbg.TraceApply && (trace || dbg.TraceAccount(addr.Value())) {
 					fmt.Printf("%d apply:put account: %x balance:%s,nonce:%d,codehash:%x\n", blockNum, addr, acc.Balance.String(), acc.Nonce, acc.CodeHash)
 				}
 				enc := accounts.SerialiseV3(&acc)
@@ -275,7 +297,7 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 			}
 
 			if d.codeWritten {
-				if dbg.TraceApply && (trace || dbg.TraceAccount(addr.Handle())) {
+				if dbg.TraceApply && (trace || dbg.TraceAccount(addr.Value())) {
 					code := d.code
 					if len(code) > 40 {
 						code = code[:40]
@@ -286,7 +308,7 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 					if err := domains.DomainDel(kv.CodeDomain, roTx, address[:], txNum, nil); err != nil {
 						return err
 					}
-				} else if err := domains.DomainPut(kv.CodeDomain, roTx, address[:], d.code, txNum, nil); err != nil {
+				} else if err := domains.DomainPutOwned(kv.CodeDomain, roTx, address[:], d.code, txNum, prevCode); err != nil {
 					return err
 				}
 			}
@@ -301,14 +323,14 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 				composite := storageKey
 				v := item.value.Bytes()
 				if len(v) == 0 {
-					if dbg.TraceApply && (trace || dbg.TraceAccount(addr.Handle())) {
+					if dbg.TraceApply && (trace || dbg.TraceAccount(addr.Value())) {
 						fmt.Printf("%d apply:del storage: %x %x\n", blockNum, addr, item.key)
 					}
 					if err := domains.DomainDel(kv.StorageDomain, roTx, composite, txNum, item.prev); err != nil {
 						return err
 					}
 				} else {
-					if dbg.TraceApply && (trace || dbg.TraceAccount(addr.Handle())) {
+					if dbg.TraceApply && (trace || dbg.TraceAccount(addr.Value())) {
 						fmt.Printf("%d apply:put storage: %x %x %x\n", blockNum, addr, item.key, v)
 					}
 					if err := domains.DomainPut(kv.StorageDomain, roTx, composite, v, txNum, item.prev); err != nil {
@@ -587,46 +609,52 @@ func (c *versionedWriteCollector) WriteAccountStorage(address accounts.Address, 
 
 func (c *versionedWriteCollector) CreateContract(_ accounts.Address) error { return nil }
 
-// NotifyAccumulator sends a block's state changes to the accumulator. It reads every
-// account's latest state, so the block's writes must already be applied. StartChange
-// must be called on the accumulator first.
+// NotifyAccumulator records a block's changes from write sets supplied in
+// transaction order. All writes must already be applied so account reads see the
+// end-of-block state. Call StartChange on the accumulator first.
 func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.TemporalTx, blockWrites []WriteSetView) error {
 	if accumulator == nil {
 		return nil
 	}
 
-	latest := make(map[accounts.Address]accounts.Account, len(blockWrites))
-	account := func(addr accounts.Address) (accounts.Account, error) {
-		if acc, ok := latest[addr]; ok {
+	finalAccounts := make(map[accounts.Address]*accounts.Account, len(blockWrites))
+	loadAccountOrReportRemoval := func(addr accounts.Address) (*accounts.Account, error) {
+		if acc, ok := finalAccounts[addr]; ok {
 			return acc, nil
 		}
-		acc := accounts.NewAccount()
 		address := addr.Value()
 		v, _, err := rs.domains.GetLatest(kv.AccountsDomain, roTx, address[:])
 		if err != nil {
-			return accounts.Account{}, err
+			return nil, err
 		}
-		if len(v) > 0 {
-			if err := accounts.DeserialiseV3(&acc, v); err != nil {
-				return accounts.Account{}, err
-			}
+		if len(v) == 0 {
+			finalAccounts[addr] = nil
+			accumulator.DeleteAccount(address)
+			return nil, nil
 		}
-		latest[addr] = acc
-		return acc, nil
+		acc := accounts.NewAccount()
+		if err := accounts.DeserialiseV3(&acc, v); err != nil {
+			return nil, err
+		}
+		finalAccounts[addr] = &acc
+		return &acc, nil
 	}
 
-	// Every call for an address carries its final state, so a repeat would change nothing.
-	changed := make(map[accounts.Address]struct{}, len(blockWrites))
+	// Balance, nonce, and code hash writes for an address all read the same end-of-block
+	// account. One update is enough until a removal replaces it.
+	reportedAccounts := make(map[accounts.Address]struct{}, len(blockWrites))
 	changeAccount := func(addr accounts.Address) error {
-		if _, ok := changed[addr]; ok {
+		if _, ok := reportedAccounts[addr]; ok {
 			return nil
 		}
-		changed[addr] = struct{}{}
-		acc, err := account(addr)
+		reportedAccounts[addr] = struct{}{}
+		acc, err := loadAccountOrReportRemoval(addr)
 		if err != nil {
 			return err
 		}
-		accumulator.ChangeAccount(addr.Value(), acc.Incarnation, accounts.SerialiseV3(&acc))
+		if acc != nil {
+			accumulator.ChangeAccount(addr.Value(), acc.Incarnation, accounts.SerialiseV3(acc))
+		}
 		return nil
 	}
 
@@ -637,16 +665,25 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 			keys = v.keys
 		}
 		for addr, write := range writes.Codes() {
-			acc, err := account(addr)
+			acc, err := loadAccountOrReportRemoval(addr)
 			if err != nil {
 				return err
 			}
+			if acc == nil {
+				continue
+			}
 			accumulator.ChangeCode(addr.Value(), acc.Incarnation, write.Val.Bytes)
+			if err := changeAccount(addr); err != nil {
+				return err
+			}
 		}
 		for addr, byKey := range writes.Storages() {
-			acc, err := account(addr)
+			acc, err := loadAccountOrReportRemoval(addr)
 			if err != nil {
 				return err
+			}
+			if acc == nil {
+				continue
 			}
 			for key, write := range byKey {
 				accumulator.ChangeStorage(addr.Value(), acc.Incarnation, key.Value(), write.Val.Bytes())
@@ -658,6 +695,22 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 			}
 		}
 		for addr := range keys.Nonces() {
+			if err := changeAccount(addr); err != nil {
+				return err
+			}
+		}
+		if !writes.hasPath(SelfDestructPath) {
+			continue
+		}
+		for addr, write := range writes.SelfDestructs() {
+			if !write.Val {
+				continue
+			}
+			// A later transaction can fund this address again. Subscribers need the
+			// removal to discard its old storage. DeleteAccount also replaces any
+			// earlier account update, so record the final account again if it exists.
+			accumulator.DeleteAccount(addr.Value())
+			delete(reportedAccounts, addr)
 			if err := changeAccount(addr); err != nil {
 				return err
 			}
@@ -685,8 +738,7 @@ func NewWriter(tx kv.TemporalPutDel, accumulator *shards.Accumulator, txNum uint
 	}
 }
 
-func (w *Writer) SetTxNum(v uint64)              { w.txNum = v }
-func (w *Writer) SetPutDel(tx kv.TemporalPutDel) { w.tx = tx }
+func (w *Writer) SetTxNum(v uint64) { w.txNum = v }
 
 func (w *Writer) PrevAndDels() (map[string][]byte, map[string]*accounts.Account, map[string][]byte, map[string]uint64) {
 	return nil, nil, nil, nil
@@ -783,6 +835,9 @@ func (w *Writer) DeleteAccount(address accounts.Address, original *accounts.Acco
 	addressValue := address.Value()
 	if err := w.tx.DomainDel(kv.AccountsDomain, addressValue[:], w.txNum, nil); err != nil {
 		return err
+	}
+	if w.accumulator != nil {
+		w.accumulator.DeleteAccount(addressValue)
 	}
 	return nil
 }

@@ -26,17 +26,22 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
 	jsoniter "github.com/json-iterator/go"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule"
@@ -47,6 +52,8 @@ import (
 	"github.com/erigontech/erigon/execution/tests/testforks"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/node/cli"
+	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/rulesconfig"
 	"github.com/erigontech/erigon/p2p/protocols/eth"
 )
@@ -56,6 +63,29 @@ type BlockTest struct {
 	json            btJSON
 	br              dbservices.FullBlockReader
 	ExperimentalBAL bool
+	ExecWorkers     int
+	// NodeDefaults makes RunCLI and RunCLIWith use the node's batch size, prune mode and state-cache budget.
+	NodeDefaults          bool
+	ExecutionPathReporter func(ethconfig.BlockExecutionPath)
+	wrapBlockReader       func(dbservices.FullBlockReader) dbservices.FullBlockReader
+	// Rejections lists the blocks the last run rejected, in fixture order.
+	Rejections []Rejection
+	// deliveredAccessLists maps each block delivered with a list to whether
+	// that list was dropped.
+	deliveredAccessLists sync.Map
+}
+
+// A Rejection is a block or payload the client rejected, at its index in the
+// fixture, with the client's own error.
+type Rejection struct {
+	Index int          `json:"index"`
+	Hash  *common.Hash `json:"hash,omitempty"`
+	Error string       `json:"error"`
+}
+
+// Reject records that the block or payload at index was rejected with err.
+func (bt *BlockTest) Reject(index int, hash *common.Hash, err string) {
+	bt.Rejections = append(bt.Rejections, Rejection{Index: index, Hash: hash, Error: err})
 }
 
 // UnmarshalJSON implements json.Unmarshaler interface.
@@ -64,13 +94,14 @@ func (bt *BlockTest) UnmarshalJSON(in []byte) error {
 }
 
 type btJSON struct {
-	Blocks     []btBlock             `json:"blocks"`
-	Genesis    btHeader              `json:"genesisBlockHeader"`
-	Pre        types.GenesisAlloc    `json:"pre"`
-	Post       types.GenesisAlloc    `json:"postState"`
-	BestBlock  common.UnprefixedHash `json:"lastblockhash"`
-	Network    string                `json:"network"`
-	SealEngine string                `json:"sealEngine"`
+	Config     testforks.FixtureConfig `json:"config"`
+	Blocks     []btBlock               `json:"blocks"`
+	Genesis    btHeader                `json:"genesisBlockHeader"`
+	Pre        types.GenesisAlloc      `json:"pre"`
+	Post       types.GenesisAlloc      `json:"postState"`
+	BestBlock  common.UnprefixedHash   `json:"lastblockhash"`
+	Network    string                  `json:"network"`
+	SealEngine string                  `json:"sealEngine"`
 }
 
 type btBlock struct {
@@ -78,7 +109,46 @@ type btBlock struct {
 	ExpectException string
 	Rlp             string
 	UncleHeaders    []*btHeader
-	BlockAccessList btBlockAccessList `json:"blockAccessList"`
+	// The access list stays raw until accessList decodes it, so one that cannot
+	// be decoded is dropped instead of failing the fixture.
+	BlockAccessList jsoniter.RawMessage `json:"blockAccessList"`
+	// An expected-invalid block's access list is only in rlp_decoded.
+	RlpDecoded *struct {
+		BlockAccessList jsoniter.RawMessage `json:"blockAccessList"`
+	} `json:"rlp_decoded"`
+}
+
+// accessList returns the block's access list, or dropped when it cannot be
+// decoded or its hash differs from the header's, as sync drops a peer's. A
+// list the header commits to is returned even if malformed.
+func (bb *btBlock) accessList(header *types.Header) (sidecar *types.BlockAccessListSidecar, dropped bool) {
+	list, err := decodeAccessList(bb.BlockAccessList)
+	if err == nil && len(list) == 0 && bb.RlpDecoded != nil {
+		list, err = decodeAccessList(bb.RlpDecoded.BlockAccessList)
+	}
+	if err != nil {
+		return nil, true
+	}
+	sidecar = types.NewBlockAccessListSidecar(list.toBAL())
+	if sidecar == nil {
+		return nil, false
+	}
+	if header.BlockAccessListHash == nil {
+		return nil, true
+	}
+	hash, err := sidecar.Hash()
+	if err != nil || hash != *header.BlockAccessListHash {
+		return nil, true
+	}
+	return sidecar, false
+}
+
+func decodeAccessList(raw jsoniter.RawMessage) (list btBlockAccessList, err error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	err = jsoniter.ConfigFastest.Unmarshal(raw, &list)
+	return list, err
 }
 
 // btBlockAccessList and related types for parsing block access list data from test JSON.
@@ -116,6 +186,7 @@ type btNonceChange struct {
 type btCodeChange struct {
 	BlockAccessIndex hexutil.Uint32 `json:"blockAccessIndex"`
 	NewCode          hexutil.Bytes  `json:"newCode"`
+	NewCodeHash      *common.Hash   `json:"newCodeHash"`
 }
 
 func (bal btBlockAccessList) toBAL() types.BlockAccessList {
@@ -162,10 +233,14 @@ func (bal btBlockAccessList) toBAL() types.BlockAccessList {
 			})
 		}
 		for _, cc := range ac.CodeChanges {
-			entry.CodeChanges = append(entry.CodeChanges, &types.CodeChange{
+			change := &types.CodeChange{
 				Index:    uint32(cc.BlockAccessIndex),
 				Bytecode: cc.NewCode,
-			})
+			}
+			if cc.NewCodeHash != nil {
+				change.CodeHash = accounts.InternCodeHash(*cc.NewCodeHash)
+			}
+			entry.CodeChanges = append(entry.CodeChanges, change)
 		}
 		result[i] = *entry
 	}
@@ -221,10 +296,10 @@ func (bt *BlockTest) Run(t *testing.T) error {
 
 // newTester builds the ExecModuleTester for this block test. tb may be nil for
 // CLI usage, in which case the caller owns the tester's lifecycle and MUST Close it.
-func (bt *BlockTest) newTester(tb testing.TB) (*execmoduletester.ExecModuleTester, error) {
-	config, ok := testforks.Forks[bt.json.Network]
-	if !ok {
-		return nil, testforks.UnsupportedForkError{Name: bt.json.Network}
+func (bt *BlockTest) newTester(tb testing.TB, nodeDefaults bool) (*execmoduletester.ExecModuleTester, error) {
+	config, err := bt.json.Config.ChainConfig(bt.json.Network)
+	if err != nil {
+		return nil, err
 	}
 	engine := rulesconfig.CreateRulesEngineBareBones(context.Background(), config, log.New())
 	mOpts := []execmoduletester.Option{
@@ -232,8 +307,39 @@ func (bt *BlockTest) newTester(tb testing.TB) (*execmoduletester.ExecModuleTeste
 		execmoduletester.WithEngine(engine),
 		execmoduletester.WithoutSystemContracts(),
 	}
+	if nodeDefaults {
+		pruneMode, err := prune.FromCli(cli.PruneModeFlag.Value, 0, 0, 0, 0)
+		if err != nil {
+			return nil, err
+		}
+		mOpts = append(mOpts,
+			execmoduletester.WithBatchSize(datasize.MustParseString(cli.BatchSizeFlag.Value)),
+			execmoduletester.WithPruneMode(pruneMode),
+			execmoduletester.WithDefaultStateCacheBudget(),
+		)
+	}
 	if bt.ExperimentalBAL {
 		mOpts = append(mOpts, execmoduletester.WithExperimentalBAL())
+	}
+	if bt.ExecWorkers > 0 {
+		mOpts = append(mOpts, execmoduletester.WithExecWorkerCount(bt.ExecWorkers))
+	}
+	if bt.wrapBlockReader != nil {
+		mOpts = append(mOpts, execmoduletester.WithBlockReaderWrap(bt.wrapBlockReader))
+	}
+	if report := bt.ExecutionPathReporter; report != nil {
+		mOpts = append(mOpts, execmoduletester.WithExecutionPathReporter(func(p ethconfig.BlockExecutionPath) {
+			// A block delivered without a list keeps the executor's reason.
+			if dropped, delivered := bt.deliveredAccessLists.Load(p.Hash); delivered {
+				switch {
+				case dbg.IgnoreBAL:
+					p.Reason = "withheld"
+				case dropped.(bool):
+					p.Reason = "bad-access-list"
+				}
+			}
+			report(p)
+		}))
 	}
 	return execmoduletester.New(tb, mOpts...), nil
 }
@@ -241,8 +347,36 @@ func (bt *BlockTest) newTester(tb testing.TB) (*execmoduletester.ExecModuleTeste
 // runChecks imports the test blocks into m and validates the result against the
 // fixture (genesis, head block hash, post-state, imported headers).
 func (bt *BlockTest) runChecks(m *execmoduletester.ExecModuleTester) error {
+	if err := bt.validateGenesis(m); err != nil {
+		return err
+	}
+
+	validBlocks, err := bt.insertBlocks(m, bt.json.Blocks)
+	if err != nil {
+		return err
+	}
+	return bt.validateCommitted(m, validBlocks)
+}
+
+func (bt *BlockTest) validateCommitted(m *execmoduletester.ExecModuleTester, validBlocks []btBlock) error {
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if err := bt.validateHeadAndPostState(m, tx); err != nil {
+		return err
+	}
+	head, err := m.BlockReader.CurrentBlock(tx)
+	if err != nil {
+		return err
+	}
+	return bt.validateImportedHeaders(tx, head, validBlocks, m)
+}
+
+func (bt *BlockTest) validateGenesis(m *execmoduletester.ExecModuleTester) error {
 	bt.br = m.BlockReader
-	// import pre accounts & construct test genesis block & state root
 	genesisHash := m.Genesis.Hash()
 	if genesisHash != bt.json.Genesis.Hash {
 		return fmt.Errorf("genesis block hash doesn't match test: computed=%x, test=%x", genesisHash[:6], bt.json.Genesis.Hash[:6])
@@ -251,18 +385,10 @@ func (bt *BlockTest) runChecks(m *execmoduletester.ExecModuleTester) error {
 	if genesisRoot != bt.json.Genesis.StateRoot {
 		return fmt.Errorf("genesis block state root does not match test: computed=%x, test=%x", genesisRoot[:6], bt.json.Genesis.StateRoot[:6])
 	}
+	return nil
+}
 
-	validBlocks, err := bt.insertBlocks(m)
-	if err != nil {
-		return err
-	}
-
-	tx, err := m.DB.BeginTemporalRo(m.Ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
+func (bt *BlockTest) validateHeadAndPostState(m *execmoduletester.ExecModuleTester, tx kv.TemporalTx) error {
 	cmlast := rawdb.ReadHeadBlockHash(tx)
 	if common.Hash(bt.json.BestBlock) != cmlast {
 		return fmt.Errorf("last block hash validation mismatch: want: %x, have: %x", bt.json.BestBlock, cmlast)
@@ -271,14 +397,13 @@ func (bt *BlockTest) runChecks(m *execmoduletester.ExecModuleTester) error {
 	if err := bt.validatePostState(newDB); err != nil {
 		return fmt.Errorf("post state validation failed: %w", err)
 	}
-
-	return bt.validateImportedHeaders(tx, validBlocks, m)
+	return nil
 }
 
 // RunWithTester runs the block test and returns the ExecModuleTester it built.
 // The returned tester's lifetime is bound to t (via t.Cleanup); callers MUST NOT Close it.
 func (bt *BlockTest) RunWithTester(t *testing.T) (*execmoduletester.ExecModuleTester, error) {
-	m, err := bt.newTester(t)
+	m, err := bt.newTester(t, false)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +417,7 @@ func (bt *BlockTest) RunWithTester(t *testing.T) (*execmoduletester.ExecModuleTe
 // with a nil testing.TB and returns it even on failure so the caller owns its
 // lifecycle and MUST Close it.
 func (bt *BlockTest) RunWithTesterCLI() (*execmoduletester.ExecModuleTester, error) {
-	m, err := bt.newTester(nil)
+	m, err := bt.newTester(nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -300,12 +425,166 @@ func (bt *BlockTest) RunWithTesterCLI() (*execmoduletester.ExecModuleTester, err
 }
 
 // RunCLI executes the test without requiring a testing.T context, suitable for CLI usage.
+// A PoS last block that becomes the head is validated as newPayload does, without a forkchoice commit.
+// PoW and genesis heads, and a head that validation reports as too far away, go through the forkchoice commit.
 func (bt *BlockTest) RunCLI() error {
-	m, err := bt.RunWithTesterCLI()
-	if m != nil {
-		defer m.Close()
+	m, err := bt.newTester(nil, bt.NodeDefaults)
+	if err != nil {
+		return err
 	}
-	return err
+	defer m.Close()
+	return bt.runCLI(m)
+}
+
+func (bt *BlockTest) runCLI(m *execmoduletester.ExecModuleTester) error {
+	last := len(bt.json.Blocks) - 1
+	if last < 0 || !bt.headIsPoSBlock(last) {
+		return bt.runChecks(m)
+	}
+	if err := bt.validateGenesis(m); err != nil {
+		return err
+	}
+	validBlocks, err := bt.insertBlocks(m, bt.json.Blocks[:last])
+	if err != nil {
+		return err
+	}
+	return bt.validateInView(m, last, validBlocks)
+}
+
+func (bt *BlockTest) headIsPoSBlock(i int) bool {
+	h := bt.json.Blocks[i].BlockHeader
+	return h != nil && h.Hash == common.Hash(bt.json.BestBlock) && (h.Difficulty == nil || h.Difficulty.IsZero()) && h.Number != nil && !h.Number.IsZero()
+}
+
+// validateInView validates block i as newPayload does. With post-state assertions it checks them in a view of
+// the block's executed state; without them it uses ValidateChain and opens no view. A too-far-away head goes
+// through the forkchoice commit and is checked in the committed database.
+func (bt *BlockTest) validateInView(m *execmoduletester.ExecModuleTester, i int, validBlocks []btBlock) error {
+	b := bt.json.Blocks[i]
+	cb, err := bt.prepareBlock(i, b)
+	if err != nil {
+		return err
+	}
+	reject := func(err error) error {
+		hash := cb.Hash()
+		bt.Reject(i, &hash, err.Error())
+		return fmt.Errorf("block #%v insertion into chain failed: %w", cb.Number(), err)
+	}
+	// InsertChain runs this check for the other blocks.
+	if err := cb.HashCheck(false); err != nil {
+		return reject(err)
+	}
+	status, err := m.InsertBlocks(m.Ctx, []*types.Block{cb})
+	if err != nil {
+		return reject(err)
+	}
+	if status != execmodule.ExecutionStatusSuccess {
+		return reject(fmt.Errorf("insert status %s", status))
+	}
+	if err := validateHeader(b.BlockHeader, cb.HeaderNoCopy()); err != nil {
+		return fmt.Errorf("deserialised block header validation failed: %w", err)
+	}
+	validBlocks = append(validBlocks, b)
+	var (
+		result  execmodule.ValidationResult
+		view    func() error
+		checked bool
+	)
+	if len(bt.json.Post) == 0 {
+		result, err = m.ValidateChain(m.Ctx, cb)
+	} else {
+		result, view, err = m.ExecModule.ValidateChainAndView(m.Ctx, cb, time.Hour, func(blockTx kv.TemporalTx, _ kv.TemporalGetter) error {
+			checked = true
+			lastTxNum, err := m.BlockReader.TxnumReader().Max(m.Ctx, blockTx, cb.NumberU64())
+			if err != nil {
+				return err
+			}
+			// The view answers reads as of a txNum; its latest values may still be the parent's.
+			if err := bt.validatePostState(state.New(state.NewHistoryReaderV3(blockTx, lastTxNum+1))); err != nil {
+				return fmt.Errorf("post state validation failed: %w", err)
+			}
+			tip, _, err := m.BlockReader.BlockWithSenders(m.Ctx, blockTx, cb.Hash(), cb.NumberU64())
+			if err != nil {
+				return err
+			}
+			if tip == nil {
+				return fmt.Errorf("block #%v %x not in the state view", cb.Number(), cb.Hash())
+			}
+			return bt.validateImportedHeaders(blockTx, tip, validBlocks, m)
+		})
+	}
+	if err != nil {
+		return err
+	}
+	switch result.ValidationStatus {
+	case execmodule.ExecutionStatusSuccess:
+	case execmodule.ExecutionStatusTooFarAway:
+		if err := m.InsertChain(&blockgen.ChainPack{Blocks: []*types.Block{cb}, Headers: []*types.Header{cb.Header()}, TopBlock: cb}); err != nil {
+			return reject(err)
+		}
+		return bt.validateCommitted(m, validBlocks)
+	default:
+		return reject(fmt.Errorf("validation status %s: %s", result.ValidationStatus, result.ValidationError))
+	}
+	if len(bt.json.Post) == 0 {
+		return bt.validateStoredHeaders(m, cb, validBlocks)
+	}
+	if view != nil {
+		if err := view(); err != nil {
+			return err
+		}
+	}
+	if !checked {
+		return errors.New("no state view of the last block")
+	}
+	return nil
+}
+
+// validateStoredHeaders checks the stored headers of cb and its parents, for a fixture without post-state assertions.
+func (bt *BlockTest) validateStoredHeaders(m *execmoduletester.ExecModuleTester, cb *types.Block, validBlocks []btBlock) error {
+	hash, number := cb.Hash(), cb.NumberU64()
+	tip, err := m.ExecModule.GetHeader(m.Ctx, &hash, &number)
+	if err != nil {
+		return err
+	}
+	if tip == nil {
+		return fmt.Errorf("no header of the last block %d %x", number, hash)
+	}
+	if err := validateHeader(validBlocks[len(validBlocks)-1].BlockHeader, tip); err != nil {
+		return fmt.Errorf("imported block header validation failed: %w", err)
+	}
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	parent, _, err := m.BlockReader.BlockWithSenders(m.Ctx, tx, cb.ParentHash(), cb.NumberU64()-1)
+	if err != nil {
+		return err
+	}
+	return bt.validateImportedHeaders(tx, parent, validBlocks, m)
+}
+
+// RunCLIWith is RunCLI with deliver importing the chain in place of the
+// test's blocks.
+func (bt *BlockTest) RunCLIWith(deliver func(m *execmoduletester.ExecModuleTester) error) error {
+	m, err := bt.newTester(nil, bt.NodeDefaults)
+	if err != nil {
+		return err
+	}
+	defer m.Close()
+	if err := bt.validateGenesis(m); err != nil {
+		return err
+	}
+	if err := deliver(m); err != nil {
+		return err
+	}
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	return bt.validateHeadAndPostState(m, tx)
 }
 
 func (bt *BlockTest) genesis(config *chain.Config) *types.Genesis {
@@ -344,24 +623,17 @@ See https://github.com/ethereum/tests/wiki/Blockchain-Tests-II
 	expected we are expected to ignore it and continue processing and then validate the
 	post state.
 */
-func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester) ([]btBlock, error) {
+func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester, blocks []btBlock) ([]btBlock, error) {
 	validBlocks := make([]btBlock, 0)
 	// insert the test blocks, which will execute all transaction
-	for bi, b := range bt.json.Blocks {
-		cb, err := b.decode()
+	for bi, b := range blocks {
+		cb, err := bt.prepareBlock(bi, b)
 		if err != nil {
 			if b.BlockHeader == nil {
 				continue // OK - block is supposed to be invalid, continue with next block
-			} else {
-				return nil, fmt.Errorf("block RLP decoding failed when expected to succeed: %w", err)
 			}
+			return nil, err
 		}
-		var bal types.BlockAccessList
-		if len(b.BlockAccessList) > 0 {
-			bal = b.BlockAccessList.toBAL()
-		}
-		// RLP decoding worked, try to insert into chain:
-		cb = types.NewBlockFromNetwork(cb.HeaderNoCopy(), cb.Body(), types.NewBlockAccessListSidecar(bal))
 		chain := &blockgen.ChainPack{Blocks: []*types.Block{cb}, Headers: []*types.Header{cb.Header()}, TopBlock: cb}
 		var previousHead *types.Header
 		if b.BlockHeader == nil {
@@ -372,6 +644,8 @@ func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester) ([]btBlo
 		}
 		err1 := m.InsertChain(chain)
 		if err1 != nil {
+			hash := cb.Hash()
+			bt.Reject(bi, &hash, err1.Error())
 			if b.BlockHeader == nil {
 				continue // OK - block is supposed to be invalid, continue with next block
 			} else {
@@ -386,11 +660,14 @@ func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester) ([]btBlo
 			if isCanonical && !m.ChainConfig.IsByzantium(cb.NumberU64()) {
 				// Staged execution does not retain the per-transaction post-state roots needed
 				// for legacy receipt tries, so use the slower receipt generator to reconstruct them.
-				validReceipts, err := bt.validatePreByzantiumReceipts(m, cb)
+				receiptHash, err := bt.preByzantiumReceiptHash(m, cb)
 				if err != nil {
 					return nil, err
 				}
-				if !validReceipts {
+				if receiptHash != cb.ReceiptHash() {
+					hash := cb.Hash()
+					bt.Reject(bi, &hash, fmt.Sprintf("receiptHash mismatch: %x != %x, headerNum=%d, %x",
+						receiptHash, cb.ReceiptHash(), cb.NumberU64(), hash))
 					if err := restoreForkChoice(m, previousHead.Hash()); err != nil {
 						return nil, err
 					}
@@ -411,17 +688,35 @@ func (bt *BlockTest) insertBlocks(m *execmoduletester.ExecModuleTester) ([]btBlo
 	return validBlocks, nil
 }
 
-func (bt *BlockTest) validatePreByzantiumReceipts(m *execmoduletester.ExecModuleTester, block *types.Block) (bool, error) {
+// prepareBlock decodes block i with its access list and checks its hash against the fixture.
+func (bt *BlockTest) prepareBlock(i int, b btBlock) (*types.Block, error) {
+	cb, err := b.decode()
+	if err != nil {
+		bt.Reject(i, nil, err.Error())
+		return nil, fmt.Errorf("block RLP decoding failed when expected to succeed: %w", err)
+	}
+	accessList, dropped := b.accessList(cb.HeaderNoCopy())
+	cb = types.NewBlockFromNetwork(cb.HeaderNoCopy(), cb.Body(), accessList)
+	if accessList != nil || dropped {
+		bt.deliveredAccessLists.Store(cb.Hash(), dropped)
+	}
+	if b.BlockHeader != nil && b.BlockHeader.Hash != cb.Hash() {
+		return nil, fmt.Errorf("block hash: want: %x have: %x", b.BlockHeader.Hash, cb.Hash())
+	}
+	return cb, nil
+}
+
+func (bt *BlockTest) preByzantiumReceiptHash(m *execmoduletester.ExecModuleTester, block *types.Block) (common.Hash, error) {
 	tx, err := m.DB.BeginTemporalRo(m.Ctx)
 	if err != nil {
-		return false, err
+		return common.Hash{}, err
 	}
 	defer tx.Rollback()
 	receipts, err := m.ReceiptsReader.GetReceipts(m.Ctx, m.ChainConfig, tx, block, eth.ReceiptsOpts{})
 	if err != nil {
-		return false, err
+		return common.Hash{}, err
 	}
-	return types.DeriveSha(receipts) == block.ReceiptHash(), nil
+	return types.DeriveSha(receipts), nil
 }
 
 func restoreForkChoice(m *execmoduletester.ExecModuleTester, headHash common.Hash) error {
@@ -478,8 +773,8 @@ func validateHeader(h *btHeader, h2 *types.Header) error {
 	if h.Nonce != h2.Nonce {
 		return fmt.Errorf("nonce: want: %x have: %x", h.Nonce, h2.Nonce)
 	}
-	if !h.Number.Eq(&h2.Number) {
-		return fmt.Errorf("number: want: %s have: %s", h.Number, &h2.Number)
+	if !equalPtr(h.Number, &h2.Number) {
+		return fmt.Errorf("number: want: %v have: %v", h.Number, &h2.Number)
 	}
 	if h.ParentHash != h2.ParentHash {
 		return fmt.Errorf("parent hash: want: %x have: %x", h.ParentHash, h2.ParentHash)
@@ -499,8 +794,8 @@ func validateHeader(h *btHeader, h2 *types.Header) error {
 	if !bytes.Equal(h.ExtraData, h2.Extra) {
 		return fmt.Errorf("extra data: want: %x have: %x", h.ExtraData, h2.Extra)
 	}
-	if !h.Difficulty.Eq(&h2.Difficulty) {
-		return fmt.Errorf("difficulty: want: %v have: %v", h.Difficulty, h2.Difficulty)
+	if !equalPtr(h.Difficulty, &h2.Difficulty) {
+		return fmt.Errorf("difficulty: want: %v have: %v", h.Difficulty, &h2.Difficulty)
 	}
 	if h.GasLimit != h2.GasLimit {
 		return fmt.Errorf("gasLimit: want: %d have: %d", h.GasLimit, h2.GasLimit)
@@ -538,7 +833,7 @@ func validateHeader(h *btHeader, h2 *types.Header) error {
 	return nil
 }
 
-func (bt *BlockTest) validatePostState(statedb *state.IntraBlockState) error {
+func (bt *BlockTest) validatePostState(statedb *state.TransactionState) error {
 	// validate post state accounts in test file against what we have in state db
 	for addr, acct := range bt.json.Post {
 		// address is indirectly verified by the other fields, as it's the db key
@@ -575,7 +870,7 @@ func (bt *BlockTest) validatePostState(statedb *state.IntraBlockState) error {
 	return nil
 }
 
-func (bt *BlockTest) validateImportedHeaders(tx kv.Tx, validBlocks []btBlock, m *execmoduletester.ExecModuleTester) error {
+func (bt *BlockTest) validateImportedHeaders(tx kv.Tx, head *types.Block, validBlocks []btBlock, m *execmoduletester.ExecModuleTester) error {
 	// to get constant lookup when verifying block headers by hash (some tests have many blocks)
 	bmap := make(map[common.Hash]btBlock, len(bt.json.Blocks))
 	for _, b := range validBlocks {
@@ -586,7 +881,7 @@ func (bt *BlockTest) validateImportedHeaders(tx kv.Tx, validBlocks []btBlock, m 
 	// block-by-block, so we can only validate imported headers after
 	// all blocks have been processed by BlockChain, as they may not
 	// be part of the longest chain until last block is imported.
-	for b, _ := m.BlockReader.CurrentBlock(tx); b != nil && b.NumberU64() != 0; {
+	for b := head; b != nil && b.NumberU64() != 0; {
 		if err := validateHeader(bmap[b.Hash()].BlockHeader, b.HeaderNoCopy()); err != nil {
 			return fmt.Errorf("imported block header validation failed: %w", err)
 		}

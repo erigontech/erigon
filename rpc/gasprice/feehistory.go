@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"sort"
 	"sync/atomic"
 
@@ -37,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/ethutils"
 	"github.com/erigontech/erigon/rpc"
 )
 
@@ -76,7 +78,6 @@ type processedFees struct {
 	blobBaseFee, nextBlobBaseFee hexutil.U256
 	gasUsedRatio                 float64
 	blobGasUsedRatio             float64
-	gasUsed                      uint64
 	parentHash                   common.Hash
 	// tips serves the rewards of any percentile set, so one entry per block covers every request;
 	// nil when the block's transactions were not loaded.
@@ -170,7 +171,6 @@ func (oracle *Oracle) processBlock(bf *blockFees, chainconfig *chain.Config) {
 		bf.results.blobGasUsedRatio = float64(*blobGasUsed) / float64(chainconfig.GetMaxBlobGasPerBlock(bf.header.Time))
 	}
 
-	bf.results.gasUsed = bf.header.GasUsed
 	bf.results.parentHash = bf.header.ParentHash
 	if bf.block == nil {
 		return // header-only: rewards were not requested
@@ -185,7 +185,13 @@ func (oracle *Oracle) processBlock(bf *blockFees, chainconfig *chain.Config) {
 		baseFee.Set(bf.block.BaseFee())
 	}
 	for i, txn := range bf.block.Transactions() {
-		sorter[i] = txGasAndReward{gasUsed: bf.receipts[i].GasUsed, reward: txn.GetEffectiveGasTip(baseFee)}
+		gasUsed := bf.receipts[i].GasUsed
+		reward, err := ethutils.ReceiptGasTip(txn, gasUsed, baseFee, (*uint256.Int)(&bf.results.blobBaseFee))
+		if err != nil {
+			bf.err = err
+			return
+		}
+		sorter[i] = txGasAndReward{gasUsed: gasUsed, reward: reward}
 	}
 	sort.Sort(sorter)
 	var sumGasUsed uint64
@@ -196,14 +202,17 @@ func (oracle *Oracle) processBlock(bf *blockFees, chainconfig *chain.Config) {
 	bf.results.tips = sorter
 }
 
-// rewards returns the tip at each percentile of the block's gas used.
+// rewards returns the tip at each percentile of the gas that the receipts record.
+// This total can differ from the header's gas used: since EIP-7778 the header counts gas before refunds,
+// and since EIP-8037 it is the larger of the execution and state gas sums.
 func (p *processedFees) rewards(percentiles []float64) []hexutil.U256 {
 	out := make([]hexutil.U256, len(percentiles))
 	if len(p.tips) == 0 {
 		return out
 	}
+	totalGasUsed := p.tips[len(p.tips)-1].gasUsed
 	for i, pct := range percentiles {
-		threshold := uint64(float64(p.gasUsed) * pct / 100)
+		threshold := uint64(float64(totalGasUsed) * pct / 100)
 		idx := sort.Search(len(p.tips)-1, func(j int) bool { return p.tips[j].gasUsed >= threshold })
 		out[i] = hexutil.U256(p.tips[idx].reward)
 	}
@@ -333,15 +342,13 @@ func (oracle *Oracle) FeeHistory(ctx context.Context, blocks int, unresolvedLast
 	}
 	oldestBlock := lastBlock + 1 - uint64(blocks)
 
-	// The reward percentiles are computed from each block's transactions and the gas
-	// their receipts report; the other series come from headers alone. Availability is
-	// a lower bound, so the oldest block of the range decides for all of it.
+	// Reward percentiles need receipt gas usage. The other series use headers alone.
+	// For mined blocks, the reward range stops before the first unexecuted block
+	// or one whose gas usage is unavailable after pruning.
 	if len(rewardPercentiles) != 0 {
 		if err := oracle.backend.CheckBlockRewardsAvailable(ctx, oldestBlock); err != nil {
-			// Fee history stops at the first unavailable block rather than skipping
-			// to newer blocks. If the oldest block is pruned, return an empty result,
-			// matching the missing-block path below.
 			if errors.Is(err, state.ErrPruned) {
+				// A pruned oldest block gives an empty range.
 				err = nil
 			}
 			return common.Big0, nil, nil, nil, nil, nil, err
@@ -524,6 +531,11 @@ func (oracle *Oracle) FeeHistory(ctx context.Context, blocks int, unresolvedLast
 					}
 					if fees.block != nil && fees.err == nil {
 						fees.receipts, fees.err = localBackend.GetReceiptsGasUsed(fetchCtx, fees.block)
+						missingGasUsed := fees.err == nil && (fees.receipts == nil || slices.Contains(fees.receipts, nil))
+						if missingGasUsed || errors.Is(fees.err, state.ErrPruned) {
+							blockResults[idx].missing = true
+							continue
+						}
 					}
 				case byHash:
 					fees.header, fees.err = localBackend.HeaderByHashNumber(fetchCtx, key.hash, blockNumber)

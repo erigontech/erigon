@@ -37,19 +37,6 @@ const MetadataApi = "rpc"
 
 const minBatchConcurrency uint = 1
 
-// CodecOption specifies which type of messages a codec supports.
-//
-// Deprecated: this option is no longer honored by Server.
-type CodecOption int
-
-const (
-	// OptionMethodInvocation is an indication that the codec supports RPC method calls
-	OptionMethodInvocation CodecOption = 1 << iota
-
-	// OptionSubscriptions is an indication that the codec supports RPC notifications
-	OptionSubscriptions = 1 << iota // support pub sub
-)
-
 // Server is an RPC server.
 type Server struct {
 	services        serviceRegistry
@@ -123,26 +110,23 @@ func (s *Server) RegisterAPI(api API) error {
 // ServeCodec reads incoming requests from codec, calls the appropriate callback and writes
 // the response back using the given codec. It will block until the codec is closed or the
 // server is stopped. In either case the codec is closed.
-//
-// Note that codec options are no longer supported.
-func (s *Server) ServeCodec(codec ServerCodec, options CodecOption) {
-	s.ServeCodecWithContext(context.Background(), codec, options)
+func (s *Server) ServeCodec(codec ServerCodec) {
+	s.ServeCodecWithContext(context.Background(), codec)
 }
 
 // ServeCodecWithContext is like ServeCodec but uses connCtx as the base context for all
 // handler goroutines spawned for this connection. Values set on connCtx (e.g.
 // kv.WithNonBlockingAcquire) propagate to every method call on the connection.
-func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCodec, options CodecOption) {
+func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCodec) {
 	defer codec.Close()
 
-	// Don't serve if server is stopped.
+	// Check run only after Add: a Stop that misses the codec in its close pass
+	// must have flipped run already.
+	s.codecs.Add(codec)
+	defer s.codecs.Remove(codec)
 	if !s.run.Load() {
 		return
 	}
-
-	// Add the codec to the set so it can be closed by Stop.
-	s.codecs.Add(codec)
-	defer s.codecs.Remove(codec)
 
 	h := s.newConnHandler(context.WithValue(connCtx, peerInfoContextKey{}, codec.peerInfo()), codec)
 	for {
@@ -152,6 +136,9 @@ func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCode
 			continue
 		}
 		if err != nil {
+			// The connection is gone, so there is no point in finishing calls that
+			// are still being served on it. Cancel them before waiting for them.
+			h.cancelRoot()
 			h.close(err, nil)
 			return
 		}

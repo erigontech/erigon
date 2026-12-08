@@ -64,7 +64,6 @@ func NewDebugApiConfig(cfg *httpcfg.HttpCfg) *rpccfg.DebugApiConfig {
 
 func NewTraceApiConfig(cfg *httpcfg.HttpCfg) *rpccfg.TraceApiConfig {
 	return &rpccfg.TraceApiConfig{
-		MaxTraces:     cfg.MaxTraces,
 		GasCap:        cfg.Gascap,
 		Compatibility: cfg.TraceCompatibility,
 	}
@@ -164,7 +163,7 @@ func APIList(db kv.TemporalRoDB, eth rpchelper.ApiBackend, txPool txpoolproto.Tx
 			list = append(list, rpc.API{
 				Namespace: "trace",
 				Public:    true,
-				Service:   TraceAPI(traceImpl),
+				Service:   traceRPC{traceImpl},
 				Version:   "1.0",
 			})
 		case "db": /* Deprecated */

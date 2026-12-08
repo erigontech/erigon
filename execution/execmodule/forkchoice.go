@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -37,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/execution/blockmetrics"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/metrics"
+	"github.com/erigontech/erigon/execution/notifications"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -111,6 +113,61 @@ func (e *ExecModule) verifyForkchoiceHashes(ctx context.Context, tx kv.Tx, block
 	return true, nil
 }
 
+// onHeadChain reports whether each non-zero hash may be on the fork choice head's chain. newCanonicals holds that
+// chain from the head down to the lowest block walked, so a block at or above that height must be one of them.
+// Below it, the chain is canonical when the walk reached the canonical chain (forkPointKnown). When it stopped at a
+// missing side block, the chain below is unknown and any block there, or an unknown one, may be an ancestor.
+// Canonical is checked by number, like the walk, since old canonical blocks may have no total difficulty.
+func (e *ExecModule) onHeadChain(ctx context.Context, tx kv.Tx, newCanonicals []*canonicalEntry, forkPointKnown bool, hashes ...common.Hash) (bool, error) {
+	lowest := newCanonicals[len(newCanonicals)-1].number
+	for _, hash := range hashes {
+		if hash == (common.Hash{}) || slices.ContainsFunc(newCanonicals, func(c *canonicalEntry) bool { return c.hash == hash }) {
+			continue
+		}
+		number, err := e.blockReader.HeaderNumber(ctx, tx, hash)
+		if err != nil {
+			return false, err
+		}
+		if number != nil && *number >= lowest {
+			return false, nil
+		}
+		if !forkPointKnown {
+			continue
+		}
+		if number == nil {
+			return false, nil
+		}
+		canonical, err := e.blockReader.IsCanonical(ctx, tx, hash, *number)
+		if err != nil {
+			return false, err
+		}
+		if !canonical {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// refuseReorg answers a reorg this node cannot apply: a too deep reorg when the requested safe and finalized
+// blocks are on the new head's chain (see onHeadChain), and an invalid fork choice otherwise.
+func (e *ExecModule) refuseReorg(ctx context.Context, tx kv.Tx, newCanonicals []*canonicalEntry, forkPointKnown bool, safeHash, finalizedHash common.Hash, reason string, logCtx ...any) (*ForkChoiceResult, *uint64, error) {
+	onChain, err := e.onHeadChain(ctx, tx, newCanonicals, forkPointKnown, safeHash, finalizedHash)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !onChain {
+		return &ForkChoiceResult{
+			LatestValidHash: common.Hash{},
+			Status:          ExecutionStatusInvalidForkchoice,
+		}, nil, nil
+	}
+	e.logger.Warn(reason, logCtx...)
+	return &ForkChoiceResult{
+		LatestValidHash: common.Hash{},
+		Status:          ExecutionStatusReorgTooDeep,
+	}, nil, nil
+}
+
 func (e *ExecModule) UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizedHash common.Hash) (ForkChoiceResult, error) {
 	if !e.semaphore.TryAcquire(1) {
 		e.logger.Trace("ethereumExecutionModule.updateForkChoice: ExecutionStatus_Busy")
@@ -164,6 +221,14 @@ func forkChoiceHashesMatch(tx kv.Getter, blockHash, safeHash, finalizedHash comm
 		rawdb.ReadForkchoiceHead(tx) == blockHash &&
 		(safeHash == (common.Hash{}) || rawdb.ReadForkchoiceSafe(tx) == safeHash) &&
 		(finalizedHash == (common.Hash{}) || rawdb.ReadForkchoiceFinalized(tx) == finalizedHash)
+}
+
+func truncateCanonicalAfter(tx kv.RwTx, head uint64) error {
+	from := head + 1
+	if err := rawdb.TruncateCanonicalChain(tx, from); err != nil {
+		return err
+	}
+	return rawdbv3.TxNums.Truncate(tx, from)
 }
 
 // currentFinalisedBlockNum returns zero when finality is unset,
@@ -228,8 +293,9 @@ func (e *ExecModule) unwindIfNeeded(
 	fcuHeader *types.Header,
 	blockHash common.Hash,
 	canonicalHash common.Hash,
+	safeHash common.Hash,
+	finalizedHash common.Hash,
 	finalisedBlockNum uint64,
-	isSynced bool,
 	isDomainAheadOfBlocks bool,
 ) (*ForkChoiceResult, *uint64, error) {
 	if fcuHeader.Number.Sign() == 0 && canonicalHash != blockHash {
@@ -239,7 +305,8 @@ func (e *ExecModule) unwindIfNeeded(
 			ValidationError: "forkchoice head is a non-genesis block at height 0",
 		}, nil, nil
 	}
-	// Find the canonical reconnection point, and collect all hashes on the way
+	// Find the canonical reconnection point, and collect all hashes on the way.
+	// Canonical is checked by number, see onHeadChain.
 	newCanonicals := make([]*canonicalEntry, 0, 64)
 	newCanonicals = append(newCanonicals, &canonicalEntry{
 		hash:   fcuHeader.Hash(),
@@ -249,12 +316,13 @@ func (e *ExecModule) unwindIfNeeded(
 	if fcuHeader.Number.Sign() > 0 {
 		currentParentHash := fcuHeader.ParentHash
 		currentParentNumber = fcuHeader.Number.Uint64() - 1
-		isCanonicalHash, err := e.isCanonicalHash(ctx, tx, currentParentHash)
+		isCanonicalHash, err := e.blockReader.IsCanonical(ctx, tx, currentParentHash, currentParentNumber)
 		if err != nil {
 			return nil, nil, err
 		}
 		for !isCanonicalHash {
-			if currentParentNumber < finalisedBlockNum {
+			if currentParentNumber == 0 {
+				// A non-canonical block at height 0 is another genesis, so the head is not on this chain.
 				return &ForkChoiceResult{
 					LatestValidHash: common.Hash{},
 					Status:          ExecutionStatusInvalidForkchoice,
@@ -268,6 +336,13 @@ func (e *ExecModule) unwindIfNeeded(
 			if err != nil {
 				return nil, nil, err
 			}
+			if currentHeader == nil && currentParentNumber <= finalisedBlockNum {
+				// A side block at or below the finalized height means this reorg unwinds the finalized block, so it
+				// is refused whatever the missing blocks are: nothing to download (old side blocks may be retired).
+				// The fork point lies below and is unknown, so requested blocks below this one may be ancestors.
+				return e.refuseReorg(ctx, tx, newCanonicals, false, safeHash, finalizedHash,
+					"reorg below finalized block through a missing side block", "missingBlock", currentParentNumber, "finalisedBlock", finalisedBlockNum)
+			}
 			if currentHeader == nil {
 				return &ForkChoiceResult{
 					LatestValidHash: common.Hash{},
@@ -280,7 +355,7 @@ func (e *ExecModule) unwindIfNeeded(
 				panic("assert:uint64 underflow") //uint-underflow
 			}
 			currentParentNumber = currentHeader.Number.Uint64() - 1
-			isCanonicalHash, err = e.isCanonicalHash(ctx, tx, currentParentHash)
+			isCanonicalHash, err = e.blockReader.IsCanonical(ctx, tx, currentParentHash, currentParentNumber)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -288,10 +363,9 @@ func (e *ExecModule) unwindIfNeeded(
 	}
 	unwindTarget := currentParentNumber
 	if canonicalHash != blockHash && unwindTarget < finalisedBlockNum {
-		return &ForkChoiceResult{
-			LatestValidHash: common.Hash{},
-			Status:          ExecutionStatusInvalidForkchoice,
-		}, nil, nil
+		// Changesets and state below the stored finalized block may already be pruned, so this reorg is not supported.
+		return e.refuseReorg(ctx, tx, newCanonicals, true, safeHash, finalizedHash,
+			"reorg target below finalized block", "unwindTarget", unwindTarget, "finalisedBlock", finalisedBlockNum)
 	}
 	// Determine current canonical tip from TxNums. If unwindTarget is at or
 	// above the canonical tip, there's nothing above to roll back — skip the
@@ -325,9 +399,7 @@ func (e *ExecModule) unwindIfNeeded(
 		if err := e.pipelineExecutor.UnwindTo(unwindTarget, stagedsync.ForkChoice, tx); err != nil {
 			return nil, nil, err
 		}
-		if err := e.hook.BeforeRun(tx, isSynced); err != nil {
-			return nil, nil, err
-		}
+		e.hook.NotifySyncState(tx)
 		// Run the unwind
 		if err := e.pipelineExecutor.RunUnwind(currentContext, tx); err != nil {
 			err = fmt.Errorf("updateForkChoice: %w", err)
@@ -396,9 +468,21 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 	}()
 
 	defer UpdateForkChoiceDuration(time.Now())
+	warmup := e.prepareMempoolWarmup()
+	var restoreStateChanges func()
+	// Roll back only uncommitted changes; earlier catch-up commits still need delivery.
+	checkpointStateChanges := func() {
+		if e.accum != nil {
+			restoreStateChanges = e.accum.Accumulator.Checkpoint()
+		}
+	}
+	checkpointStateChanges()
 	// The next semaphore acquirer must observe settled state, so the bg-prune
 	// path runs this eagerly before handing the semaphore to its goroutine.
 	cleanupBeforeSemaRelease := sync.OnceFunc(func() {
+		if restoreStateChanges != nil {
+			restoreStateChanges()
+		}
 		e.currentContext.ResetPendingUpdates()
 		e.forkValidator.ClearWithUnwind()
 	})
@@ -514,9 +598,6 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 	}
 
 	e.logger.Debug("[execmodule] updating fork choice", "number", fcuHeader.Number.Uint64(), "hash", fcuHeader.Hash())
-	UpdateForkChoiceArrivalDelay(fcuHeader.Time)
-	metrics.UpdateBlockConsumerPreExecutionDelay(fcuHeader.Time, fcuHeader.Number.Uint64(), e.logger)
-	defer metrics.UpdateBlockConsumerPostExecutionDelay(fcuHeader.Time, fcuHeader.Number.Uint64(), e.logger)
 
 	var limitedBigJump bool
 	limitedBigJumpPadding := uint64(2)
@@ -558,9 +639,33 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		if err != nil {
 			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
 		}
+		dispatcher := e.pipelineExecutor.Dispatcher()
+		// Below-finality requests leave head markers untouched, so they cannot publish retained state.
+		if !belowFinality && result.Status == ExecutionStatusSuccess && dispatcher != nil && e.accum != nil && e.accum.Accumulator.HasPendingChanges() {
+			// The short circuit may close roTx while committing forkchoice markers.
+			if err := e.db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+				stateVersion, err := rawdb.GetStateVersion(tx)
+				if err != nil {
+					return err
+				}
+				return dispatcher.Dispatch(ctx, tx, tx, stateVersion, e.accum.Accumulator, e.accum.RecentReceipts,
+					finishProgressBefore, finishProgressBefore, nil, tx)
+			}); err != nil {
+				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
+			}
+			restoreStateChanges = nil
+		}
+		if !belowFinality && result.Status == ExecutionStatusSuccess {
+			warmup(fcuHeader)
+		}
 		sendForkchoiceResultWithoutWaiting(outcomeCh, result, false)
 		return nil
 	}
+
+	e.resetMempoolWarmup()
+	UpdateForkChoiceArrivalDelay(fcuHeader.Time)
+	metrics.UpdateBlockConsumerPreExecutionDelay(fcuHeader.Time, fcuHeader.Number.Uint64(), e.logger)
+	defer metrics.UpdateBlockConsumerPostExecutionDelay(fcuHeader.Time, fcuHeader.Number.Uint64(), e.logger)
 
 	var restoreRecentReceipts func()
 	defer func() {
@@ -568,7 +673,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			restoreRecentReceipts()
 		}
 	}()
-	result, fcuUnwindPoint, err := e.unwindIfNeeded(ctx, tx, currentContext, fcuHeader, blockHash, canonicalHash, *finalisedBlockNum, isSynced, isDomainAheadOfBlocks)
+	result, fcuUnwindPoint, err := e.unwindIfNeeded(ctx, tx, currentContext, fcuHeader, blockHash, canonicalHash, safeHash, finalizedHash, *finalisedBlockNum, isDomainAheadOfBlocks)
 	if err != nil {
 		return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
 	}
@@ -592,6 +697,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		if err := currentContext.Commit(ctx, commitRwTx); err != nil {
 			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
 		}
+		checkpointStateChanges()
 		restoreRecentReceipts = nil
 		sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
 			LatestValidHash: common.Hash{},
@@ -682,7 +788,14 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			}); err != nil {
 				return nil, nil, fmt.Errorf("updateForkChoice: flush+commit sd after hasMore: %w", err)
 			}
-			restoreRecentReceipts = nil
+			// Keep the committed receipts if another cycle can fail. After the last
+			// cycle, restoring them could resend removed logs already delivered.
+			if hasMore && e.accum != nil {
+				restoreStateChanges, restoreRecentReceipts = notifications.Checkpoint(e.accum.Accumulator, e.accum.RecentReceipts)
+			} else {
+				checkpointStateChanges()
+				restoreRecentReceipts = nil
+			}
 			e.observeStateTransition(ctx, StateTransitionFCUCatchupCommitComplete)
 			// Fresh RO snapshot + SharedDomains + block overlay on the committed state.
 			roTx, err = e.db.BeginTemporalRo(ctx) //nolint:gocritic
@@ -715,15 +828,50 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 	if err != nil {
 		err = fmt.Errorf("updateForkChoice: %w", err)
 		e.logger.Warn("Cannot update chain head", "hash", blockHash, "err", err)
-		if errors.Is(err, rules.ErrInvalidBlock) {
-			sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
-				Status:          ExecutionStatusBadBlock,
-				ValidationError: err.Error(),
-				LatestValidHash: rawdb.ReadHeadBlockHash(tx),
-			}, stateFlushingInParallel)
-			return nil
+		var latestValidHash common.Hash
+		bad, rejected := errors.AsType[*stagedsync.RejectedBlockError](err)
+		switch {
+		case rejected && bad.Hash != (common.Hash{}):
+			// A catch-up batch from this forkchoice or an earlier one may have
+			// marked the rejected block canonical on disk.
+			// Check the committed view before taking the writer lock for cleanup.
+			canonical, cleanupErr := rawdb.ReadCanonicalHash(roTx, bad.Number)
+			if cleanupErr != nil {
+				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, cleanupErr, stateFlushingInParallel)
+			}
+			if canonical == bad.Hash {
+				teardownOverlay()
+				roTx.Rollback()
+				var checkpoint *canonicalEntry
+				checkpoint, cleanupErr = e.pipelineExecutor.discardRejectedCanonicalTail(ctx, bad)
+				if checkpoint != nil {
+					latestValidHash = checkpoint.hash
+					e.forkValidator.NotifyCurrentHeight(checkpoint.number)
+				}
+			} else {
+				// An uncommitted reorg may have unwound to a common ancestor. Its head
+				// marker can also point to an unexecuted proposal from an earlier call.
+				var finish uint64
+				finish, cleanupErr = stages.GetStageProgress(tx, stages.Finish)
+				if cleanupErr == nil {
+					latestValidHash, cleanupErr = e.canonicalHash(ctx, tx, finish)
+				}
+			}
+			if cleanupErr != nil {
+				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, cleanupErr, stateFlushingInParallel)
+			}
+		case errors.Is(err, rules.ErrInvalidBlock):
+			// A rejection without a block hash gives us no canonical range to trim.
+			latestValidHash = rawdb.ReadHeadBlockHash(tx)
+		default:
+			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 		}
-		return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
+		sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
+			Status:          ExecutionStatusBadBlock,
+			ValidationError: err.Error(),
+			LatestValidHash: latestValidHash,
+		}, stateFlushingInParallel)
+		return nil
 	}
 
 	// if head hash was set then success otherwise no
@@ -771,11 +919,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			}, stateFlushingInParallel)
 			return nil
 		}
-		if err := rawdb.TruncateCanonicalChain(tx, *headNumber+1); err != nil {
-			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
-		}
-
-		if err := rawdbv3.TxNums.Truncate(tx, *headNumber+1); err != nil {
+		if err := truncateCanonicalAfter(tx, *headNumber); err != nil {
 			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 		}
 
@@ -793,10 +937,8 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			e.closeModuleContext()
 		}
 
-		// Dispatch notifications from the SD overlay (before flush/commit).
-		// After this, all consumers have the data — the semaphore can be
-		// released and flush/commit/prune can proceed without blocking the
-		// next FCU.
+		// Dispatch notifications from the overlay before flush/commit; the semaphore
+		// stays held through commit and prune.
 		e.logger.Debug("[updateForkChoice] dispatching notifications", "head", blockHash)
 		prevUnwindPoint := fcuUnwindPoint
 		if prevUnwindPoint == nil {
@@ -806,6 +948,10 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		overlayPublished = published
 		if dispatchErr != nil {
 			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, fmt.Errorf("fcu: dispatch notifications: %w", dispatchErr), stateFlushingInParallel)
+		}
+		if published {
+			// Already delivered changes must not be restored after a commit error.
+			restoreStateChanges = nil
 		}
 
 		// Hand the semaphore to a background goroutine: FCU cleanup runs first,
@@ -828,6 +974,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		if err != nil {
 			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 		}
+		checkpointStateChanges()
 		restoreRecentReceipts = nil
 		// Update head and announce block range (notifications already dispatched).
 		if e.hook != nil {
@@ -848,7 +995,11 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			// the RAM now and keep the outer defer out of the next FCU's way.
 			teardownOverlay()
 			handOffSemaphore(func() error {
-				return e.runPostForkchoice(initialCycle)
+				if err := e.runPostForkchoice(initialCycle); err != nil {
+					return err
+				}
+				warmup(fcuHeader)
+				return nil
 			})
 		} else {
 			pruneTimings, _, err := e.runForkchoicePrune(initialCycle)
@@ -856,6 +1007,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 			}
 			commitTimings = append(commitTimings, pruneTimings...)
+			warmup(fcuHeader)
 		}
 
 		e.logTimings("Timings: Forkchoice", commitTimings)
@@ -929,6 +1081,7 @@ func (e *ExecModule) dispatchNotificationsFromOverlay(ctx context.Context, sd *e
 	if err := dispatcher.Dispatch(
 		e.backgroundCtx,
 		overlay,
+		sd.AsSnapshotGetter(overlay),
 		stateVersion,
 		e.accum.Accumulator,
 		e.accum.RecentReceipts,
@@ -1006,7 +1159,7 @@ func (e *ExecModule) runForkchoicePrune(initialCycle bool) ([]any, <-chan struct
 	baseTimeout := time.Duration(e.config.SecondsPerSlot()*1000/3) * time.Millisecond
 	maxTimeout := time.Duration(e.config.SecondsPerSlot()*2000/3) * time.Millisecond
 	pruneTimeout := min(baseTimeout+time.Duration(e.db.MaxPrunableStepsBacklog()/100)*200*time.Millisecond, maxTimeout)
-	started, finished, err := e.db.CollateAndPrune(e.backgroundCtx, func(tx kv.TemporalRwTx) (kv.FinalityContext, error) {
+	started, finished, err := e.db.CollateAndPrune(e.backgroundCtx, func(tx kv.TemporalRwTx) (uint64, error) {
 		return e.pipelineExecutor.RunPrune(e.backgroundCtx, tx, initialCycle, pruneTimeout)
 	})
 	if err != nil {
@@ -1035,7 +1188,7 @@ func (e *ExecModule) logHeadUpdated(blockHash common.Hash, fcuHeader *types.Head
 	alloc, sys := dbg.MemUsage()
 	blockTimings := e.forkValidator.GetTimings(blockHash)
 
-	logArgs := []any{"hash", blockHash, "number", fcuHeader.Number.Uint64()}
+	logArgs := []any{"hash", blockHash, "number", fcuHeader.Number.Uint64(), "gas", fcuHeader.GasUsed}
 	if txnum != 0 {
 		logArgs = append(logArgs, "txnum", txnum)
 	}

@@ -53,27 +53,10 @@ func (f *ForkChoiceStore) getContributionDueMs(epoch uint64) uint64 {
 	return f.beaconCfg.BpsToMs(bps)
 }
 
-// getPayloadAttestationDueMs returns the PTC payload attestation deadline in milliseconds.
-// [New in Gloas:EIP7732] This deadline only exists post-GLOAS (75% of slot = 9000 ms on mainnet).
-// Callers should only invoke this for post-GLOAS epochs; the returned value is well-defined
-// regardless, but meaningless pre-GLOAS since PTC duties do not exist before GLOAS.
-func (f *ForkChoiceStore) getPayloadAttestationDueMs(_ uint64) uint64 {
+// getPayloadAttestationDueMs returns the configured PTC payload attestation
+// deadline in milliseconds from slot start. PTC duties exist only from Gloas onward.
+func (f *ForkChoiceStore) getPayloadAttestationDueMs() uint64 {
 	return f.beaconCfg.PayloadAttestationDueMs()
-}
-
-// shouldApplyProposerBoost returns whether a block arriving at the current store time
-// is timely enough to receive the proposer boost (i.e. arrived before the attestation deadline).
-//
-// This is equivalent to checking block_timeliness[ATTESTATION_TIMELINESS_INDEX] at the
-// current store time. It is NOT the same as WeightStore.ShouldApplyProposerBoost(),
-// which implements the spec's should_apply_proposer_boost for weight calculation
-// (GLOAS: complex logic with equivocation checks; pre-GLOAS: checks proposer_boost_root != zero).
-func (f *ForkChoiceStore) shouldApplyProposerBoost() bool {
-	timeMs := f.timeMs.Load()
-	timeIntoSlotMs := (timeMs - utils.SecondsToMilliseconds(f.genesisTime)) % (f.beaconCfg.SecondsPerSlot * 1000)
-	epoch := f.computeEpochAtSlot(f.slotAtTimeMs(timeMs))
-	attestationDueMs := f.getAttestationDueMs(epoch)
-	return timeIntoSlotMs < attestationDueMs
 }
 
 // recordBlockTimeliness implements record_block_timeliness from the spec.
@@ -91,22 +74,29 @@ func (f *ForkChoiceStore) shouldApplyProposerBoost() bool {
 // Post-GLOAS: stores [block_timely, block_before_ptc_deadline] in blockTimeliness.
 //
 // NOTE: Both elements are time-based checks on when the *block* was received.
-// PTC_TIMELINESS_INDEX records whether the block arrived before the PTC deadline
-// (75% of slot), NOT whether the PTC has voted the payload present.
-func (f *ForkChoiceStore) recordBlockTimeliness(block *cltypes.BeaconBlock, blockRoot common.Hash, timeMs uint64) uint64 {
+// PTC_TIMELINESS_INDEX records whether the block arrived before the configured PTC
+// deadline, not whether the PTC has voted the payload present.
+func (f *ForkChoiceStore) recordBlockTimeliness(block *cltypes.BeaconBlock, blockRoot common.Hash, timeMs uint64) {
 	var timeliness [clparams.NumBlockTimelinessDeadlines]bool
 	currentSlot := f.slotAtTimeMs(timeMs)
 	if currentSlot == block.Slot {
-		epoch := f.computeEpochAtSlot(currentSlot)
-		timeIntoSlotMs := (timeMs - utils.SecondsToMilliseconds(f.genesisTime)) % (f.beaconCfg.SecondsPerSlot * 1000)
-		timeliness[clparams.AttestationTimelinessIndex] = timeIntoSlotMs < f.getAttestationDueMs(epoch)
-		if epoch >= f.beaconCfg.GloasForkEpoch {
-			timeliness[clparams.PtcTimelinessIndex] = timeIntoSlotMs < f.getPayloadAttestationDueMs(epoch)
+		timeliness[clparams.AttestationTimelinessIndex] = f.beforeAttestationDeadline(block.Slot, timeMs)
+		if f.computeEpochAtSlot(currentSlot) >= f.beaconCfg.GloasForkEpoch {
+			timeliness[clparams.PtcTimelinessIndex] = f.timeIntoSlotMs(timeMs) < f.getPayloadAttestationDueMs()
 		}
 	}
 
 	f.blockTimeliness.Store(blockRoot, timeliness)
-	return currentSlot
+}
+
+func (f *ForkChoiceStore) timeIntoSlotMs(timeMs uint64) uint64 {
+	return (timeMs - utils.SecondsToMilliseconds(f.genesisTime)) % (f.beaconCfg.SecondsPerSlot * 1000)
+}
+
+// beforeAttestationDeadline reports whether timeMs is in slot and before its attestation deadline, which
+// is what makes a block of slot timely.
+func (f *ForkChoiceStore) beforeAttestationDeadline(slot, timeMs uint64) bool {
+	return f.slotAtTimeMs(timeMs) == slot && f.timeIntoSlotMs(timeMs) < f.getAttestationDueMs(f.computeEpochAtSlot(slot))
 }
 
 func (f *ForkChoiceStore) getDependentRoot(root common.Hash, currentSlot uint64) common.Hash {
@@ -123,7 +113,7 @@ func computeShufflingDependentSlot(epoch, minSeedLookahead, slotsPerEpoch uint64
 }
 
 // updateProposerBoostRoot implements update_proposer_boost_root from the spec.
-func (f *ForkChoiceStore) updateProposerBoostRoot(headRoot common.Hash, blockRoot common.Hash, currentSlot uint64) {
+func (f *ForkChoiceStore) updateProposerBoostRoot(headRoot common.Hash, blockRoot common.Hash, blockSlot uint64) {
 	timeliness, ok := f.getBlockTimeliness(blockRoot)
 	if !ok {
 		return
@@ -135,16 +125,14 @@ func (f *ForkChoiceStore) updateProposerBoostRoot(headRoot common.Hash, blockRoo
 		return
 	}
 
-	epoch := f.computeEpochAtSlot(currentSlot)
-	if f.beaconCfg.GetCurrentStateVersion(epoch) >= clparams.GloasVersion {
-		if headRoot == (common.Hash{}) {
-			return
-		}
-		if f.getDependentRoot(blockRoot, currentSlot) != f.getDependentRoot(headRoot, currentSlot) {
-			return
-		}
+	if headRoot == (common.Hash{}) || f.getDependentRoot(blockRoot, blockSlot) != f.getDependentRoot(headRoot, blockSlot) {
+		return
 	}
-
+	// A tick advances the time before it takes f.mu to reset the boost, so the time can pass the slot while
+	// the import holds f.mu. A block of an earlier slot gets no boost.
+	if f.Slot() != blockSlot {
+		return
+	}
 	f.proposerBoostRoot.Store(blockRoot)
 }
 
@@ -225,19 +213,6 @@ func (f *ForkChoiceStore) shouldApplyProposerBoostGloasWith(proposerBoostRoot co
 	return !hasEquivocation
 }
 
-// isHeadLate returns true if the head block was not received on time.
-// Uses the block_timely element (index 0) of the timeliness vector.
-// [New in Gloas:EIP7732] Updated to use the two-element timeliness vector.
-func (f *ForkChoiceStore) isHeadLate(root common.Hash) bool {
-	raw, ok := f.blockTimeliness.Load(root)
-	if !ok {
-		// Unknown block — treat as late (conservative)
-		return true
-	}
-	timeliness := raw.([clparams.NumBlockTimelinessDeadlines]bool)
-	return !timeliness[clparams.AttestationTimelinessIndex]
-}
-
 // isHeadWeak returns true if the head block has insufficient attestation support
 // and is therefore eligible for proposer-boost reorgs.
 //
@@ -301,7 +276,7 @@ func (f *ForkChoiceStore) isHeadWeakWith(root common.Hash, justifiedState *check
 	for ci := range committeeState.committeeCount(uint64(len(committeeState.shuffledSet))) {
 		committee, _ := committeeState.beaconCommittee(headSlot, ci)
 		for _, validatorIndex := range committee {
-			if !f.isUnequivocating(validatorIndex) {
+			if !f.isUnequivocating(uint64(validatorIndex)) {
 				continue
 			}
 			vi := int(validatorIndex)
@@ -326,6 +301,11 @@ func (f *ForkChoiceStore) headEpochCommitteeState(root common.Hash, headSlot uin
 		return cached.(*checkpointState)
 	}
 	return justifiedState
+}
+
+func (f *ForkChoiceStore) IsHeadLate(root common.Hash) bool {
+	timeliness, known := f.getBlockTimeliness(root)
+	return known && !timeliness[clparams.AttestationTimelinessIndex]
 }
 
 // getBlockTimeliness returns the timeliness vector for a block root.

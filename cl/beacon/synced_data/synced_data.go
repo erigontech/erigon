@@ -37,7 +37,7 @@ var (
 
 var _ SyncedData = (*SyncedDataManager)(nil)
 
-// copyHookForTest, when non-nil, runs inside publishHeadState's writeLock
+// copyHookForTest, when non-nil, runs inside publishHeadStateLocked's writeLock
 // section immediately before copying the incoming state. Tests use it to
 // pause a writer at a known point and prove other operations do or do not
 // block on it.
@@ -56,7 +56,7 @@ type SyncedDataManager struct {
 
 	accessLock sync.RWMutex // lock used for accessing atomic methods
 	mu         sync.RWMutex
-	writeLock  sync.Mutex // serializes publishHeadState callers; held across the copy so writers cannot overtake each other
+	writeLock  sync.Mutex // serializes publishHeadStateLocked callers; held across the copy so writers cannot overtake each other
 }
 
 type headIdentity struct {
@@ -136,10 +136,23 @@ func (s *SyncedDataManager) OnOwnedHeadStateWithBlockRoot(newState *state.Cachin
 		return errors.New("owned head state is already managed")
 	}
 
+	if s.spareHeadState == nil {
+		s.spareHeadState = s.previousHeadState
+	}
 	s.previousHeadState = s.headState
 	s.headState = newState
 	s.stateHead.Store(&headIdentity{root: blockRoot, slot: newState.Slot()})
 	return nil
+}
+
+// TakeSpareHeadState removes and returns the state the last head rotation dropped, or nil. The caller owns it and may
+// overwrite it.
+func (s *SyncedDataManager) TakeSpareHeadState() *state.CachingBeaconState {
+	s.writeLock.Lock()
+	defer s.writeLock.Unlock()
+	spare := s.spareHeadState
+	s.spareHeadState = nil
+	return spare
 }
 
 // publishHeadStateLocked materializes newState into a standalone copy and
@@ -168,7 +181,7 @@ func (s *SyncedDataManager) publishHeadStateLocked(newState *state.CachingBeacon
 	return nil
 }
 
-// copyState performs the copy that publishHeadState swaps in. copyHookForTest,
+// copyState performs the copy that publishHeadStateLocked swaps in. copyHookForTest,
 // when set, runs immediately before it - bundled into the same call so that
 // wherever the copy ends up relative to other locks, the hook's pause point
 // moves with it.
@@ -184,7 +197,9 @@ func (s *SyncedDataManager) copyState(newState, dst *state.CachingBeaconState) (
 
 // ViewHeadState gives read-only access to the head state. fn must not keep the
 // state, or anything that points into its storage, after it returns: a later
-// publish may overwrite it in place.
+// publish may overwrite it in place. fn must not read fork-choice states: a
+// state read from disk takes this view again, and a nested read lock deadlocks
+// once a writer waits.
 func (s *SyncedDataManager) ViewHeadState(fn ViewHeadStateFn) error {
 	if !s.enabled || s.stateHead.Load() == nil {
 		return ErrNotSynced
@@ -276,6 +291,21 @@ func (s *SyncedDataManager) StateHead() (common.Hash, uint64, bool) {
 	}
 	return head.root, head.slot, true
 }
+
+func (s *SyncedDataManager) SelectedHeadMatchesPublished() bool {
+	if !s.enabled {
+		return false
+	}
+	selected := s.selectedHead.Load()
+	if testHookAfterSelectedHeadLoad != nil {
+		testHookAfterSelectedHeadLoad()
+	}
+	published := s.stateHead.Load()
+	current := s.selectedHead.Load()
+	return selected != nil && published != nil && current != nil && selected.root == published.root && current.root == selected.root
+}
+
+var testHookAfterSelectedHeadLoad func()
 
 func (s *SyncedDataManager) CommitteeCount(epoch uint64) uint64 {
 	s.accessLock.RLock()

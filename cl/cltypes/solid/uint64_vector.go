@@ -18,6 +18,7 @@ package solid
 
 import (
 	"encoding/json"
+	"fmt"
 
 	"github.com/erigontech/erigon/common/clonable"
 	"github.com/erigontech/erigon/common/ssz"
@@ -28,11 +29,9 @@ type uint64VectorSSZ struct {
 }
 
 func NewUint64VectorSSZ(size int) Uint64VectorSSZ {
-	o := &byteBasedUint64Slice{
-		c: size,
-		l: size,
-		u: make([]byte, size*8),
-	}
+	o := NewUint64Slice(size)
+	o.list.reset((size+3)/4, nil)
+	o.l = size
 	return &uint64VectorSSZ{
 		u: o,
 	}
@@ -43,7 +42,14 @@ func (arr uint64VectorSSZ) MarshalJSON() ([]byte, error) {
 }
 
 func (arr *uint64VectorSSZ) UnmarshalJSON(buf []byte) error {
-	return json.Unmarshal(buf, arr.u)
+	values, err := unmarshalUint64StringsJSON(buf)
+	if err != nil {
+		return err
+	}
+	if len(values) != arr.Cap() {
+		return fmt.Errorf("uint64 vector length mismatch: %d != %d", len(values), arr.Cap())
+	}
+	return arr.u.replace(values)
 }
 
 func (arr *uint64VectorSSZ) Clear() {
@@ -59,8 +65,10 @@ func (arr *uint64VectorSSZ) CopyTo(target IterableSSZ[uint64]) {
 	arr.u.CopyTo(c.u)
 }
 
+// Bytes returns a copy of the SSZ encoding.
 func (arr *uint64VectorSSZ) Bytes() []byte {
-	return arr.u.u[:arr.u.l*8]
+	out, _ := arr.u.EncodeSSZ(nil)
+	return out
 }
 
 func (arr *uint64VectorSSZ) Range(fn func(index int, value uint64, length int) bool) {

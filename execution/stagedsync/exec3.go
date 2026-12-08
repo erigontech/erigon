@@ -47,6 +47,7 @@ import (
 	"github.com/erigontech/erigon/execution/tests/chaos_monkey"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/shards"
 )
 
@@ -106,6 +107,13 @@ func restoreTxNum(ctx context.Context, cfg *ExecuteBlockCfg, applyTx kv.Tx, curr
 	return inputTxNum, maxTxNum, offsetFromBlockBeginning, blockNum, nil
 }
 
+func storageFanOutMin(initialCycle bool) int {
+	if initialCycle {
+		return 1024
+	}
+	return 128
+}
+
 func shouldWaitForReadAhead(isValidatingBlocks bool) bool {
 	return dbg.ReadAheadWait && isValidatingBlocks
 }
@@ -141,7 +149,7 @@ type execRange struct {
 type execV3Outcome struct {
 	applyTx               kv.TemporalRwTx
 	lastCommittedBlockNum uint64
-	verdict               *blockVerdict
+	verdict               *RejectedBlockError
 	exhausted             *ErrLoopExhausted
 }
 
@@ -184,7 +192,7 @@ func ExecV3(ctx context.Context,
 	offsetFromBlockBeginning := rng.offsetFromBlockBeginning
 	maxBlockNum := rng.maxBlockNum
 
-	shouldReportToTxPool := cfg.notifications != nil && maxBlockNum <= blockNum+64
+	shouldReportToTxPool := cfg.notifications.HasStateChangeSubscribers() && maxBlockNum <= blockNum+64
 	var accumulator *shards.Accumulator
 	if shouldReportToTxPool {
 		accumulator = cfg.notifications.Accumulator
@@ -217,7 +225,6 @@ func ExecV3(ctx context.Context,
 	// panic on the dropped sequential-buffer keys.
 	if !cfg.discardCommitment {
 		doms.EnableParaTrieDB(cfg.db)
-		doms.EnableTrieWarmup(true)
 		doms.SetDeferCommitmentUpdates(false)
 		// Deferred commitment updates batch commitment to block boundaries rather than
 		// per-transaction, cutting re-org validation overhead.
@@ -225,6 +232,7 @@ func ExecV3(ctx context.Context,
 			doms.SetDeferCommitmentUpdates(true)
 		}
 		defer doms.SetDeferCommitmentUpdates(false)
+		doms.SetStorageFanOutMin(storageFanOutMin(initialCycle))
 	}
 	if shouldWaitForReadAhead(isForkValidation) && cfg.readAheader != nil {
 		cfg.readAheader.WaitForRunningWarmup(ctx)
@@ -286,11 +294,11 @@ func ExecV3(ctx context.Context,
 		return finalizeExecV3Outcome(out, execErr)
 	}
 	if out.verdict != nil {
-		haltOnBadBlockDebug(cfg, logPrefix, out.verdict.err, logger)
+		haltOnBadBlockDebug(cfg, logPrefix, out.verdict.Err, logger)
 		return out, nil
 	}
 
-	execErr = execV3Finalize(ctx, cfg, doms, pe.lastCommittedTxNum.Load(), out.lastCommittedBlockNum,
+	execErr = execV3Finalize(ctx, cfg, doms, startBlockNum, pe.lastCommittedTxNum.Load(), out.lastCommittedBlockNum,
 		lastHeader, shouldReportToTxPool, logPrefix, logger)
 	return finalizeExecV3Outcome(out, execErr)
 }
@@ -306,7 +314,7 @@ func finalizeExecV3Outcome(out execV3Outcome, err error) (execV3Outcome, error) 
 // execV3Finalize runs the post-exec tail of ExecV3: the frozen-step commitment guard and the
 // tx-pool block-progress notification. It never unwinds — that is the caller's job.
 func execV3Finalize(ctx context.Context, cfg ExecuteBlockCfg, doms *execctx.SharedDomains,
-	lastCommittedTxNum, lastCommittedBlockNum uint64, lastHeader *types.Header,
+	firstBlockNum, lastCommittedTxNum, lastCommittedBlockNum uint64, lastHeader *types.Header,
 	shouldReportToTxPool bool, logPrefix string, logger log.Logger,
 ) error {
 	lastCommittedStep := kv.Step(lastCommittedTxNum / doms.StepSize())
@@ -327,11 +335,11 @@ func execV3Finalize(ctx context.Context, cfg ExecuteBlockCfg, doms *execctx.Shar
 	}
 
 	if !shouldReportToTxPool && cfg.notifications != nil && cfg.notifications.Accumulator != nil && lastHeader != nil {
-		// No reporting to the txn pool has been done since we are not within the "state-stream" window.
+		// No state changes were recorded: the range is outside the "state-stream" window or nobody subscribes.
 		// However, we should still at the very least report the last block number to it, so it can update its block progress.
 		// Otherwise, we can get in a deadlock situation when there is a block building request in environments where
 		// the Erigon process is the only block builder (e.g. some Hive tests, kurtosis testnets with one erigon block builder, etc.)
-		cfg.notifications.Accumulator.StartChange(lastHeader, nil, false /* unwind */)
+		cfg.notifications.Accumulator.StartIncompleteRange(firstBlockNum, lastHeader)
 	}
 
 	return nil
@@ -366,9 +374,8 @@ type txExecutor struct {
 	execLoopGroup *commonerrors.Group
 
 	execRequests chan *execRequest
-	execCount    atomic.Int64
-	abortCount   atomic.Int64
-	invalidCount atomic.Int64
+	keptRuns     atomic.Int64 // runs whose result was published
+	reruns       [rerunCauses]atomic.Int64
 	readCount    atomic.Int64
 	writeCount   atomic.Int64
 
@@ -408,13 +415,13 @@ func (te *txExecutor) domainsRead() execctx.DomainReader {
 // value, not the block-start pre-state, so the prefix cannot always be
 // reconstructed. Callers MUST treat a failure as non-fatal.
 func (te *txExecutor) reconstructPriorReceipts(ctx context.Context, applyTx kv.TemporalTx, header *types.Header, txs types.Transactions, startTxIndex int, blockStartTxNum uint64) (types.Receipts, error) {
-	priorIbs := state.NewWithVersionMap(state.NewHistoryReaderV3(applyTx, blockStartTxNum), state.NewVersionMap(nil))
-	defer priorIbs.Close()
+	priorTs := state.New(state.NewHistoryReaderV3(applyTx, blockStartTxNum))
+	defer priorTs.Close()
 	priorGp := protocol.NewGasPool(header.GasLimit, te.cfg.chainConfig.GetMaxBlobGasPerBlock(header.Time))
 	getHeader := func(hash common.Hash, number uint64) (*types.Header, error) {
 		return te.cfg.blockReader.Header(ctx, applyTx, hash, number)
 	}
-	priorReceipts, err := receipts.DerivePriorReceipts(ctx, te.cfg.chainConfig, te.cfg.engine, header, txs, startTxIndex, blockStartTxNum, applyTx, priorIbs, priorGp, getHeader)
+	priorReceipts, err := receipts.DerivePriorReceipts(ctx, te.cfg.chainConfig, te.cfg.engine, header, txs, startTxIndex, blockStartTxNum, applyTx, priorTs, priorGp, getHeader)
 	if err != nil {
 		return nil, fmt.Errorf("failed to reconstruct prior receipts for partial block %d (startTxIndex %d): %w", header.Number.Uint64(), startTxIndex, err)
 	}
@@ -519,6 +526,21 @@ func warmTxsHashes(block *types.Block, chainID *uint256.Int) {
 	_ = block.Hash()
 }
 
+// reportExecutionPath skips genesis, which is never executed.
+func (te *txExecutor) reportExecutionPath(number uint64, hash common.Hash, path, reason string, accessList bool) {
+	report := te.cfg.syncCfg.ExecutionPathReporter
+	if report == nil || number == 0 {
+		return
+	}
+	report(ethconfig.BlockExecutionPath{
+		Number:     number,
+		Hash:       hash,
+		Path:       path,
+		Reason:     reason,
+		AccessList: accessList,
+	})
+}
+
 func blockAccessList(blockTx kv.Getter, block *types.Block, blockNum uint64) (types.BlockAccessList, error) {
 	bal := block.BlockAccessList()
 	if bal == nil && block.HeaderNoCopy().HasNonEmptyBAL() {
@@ -541,8 +563,6 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 				err = fmt.Errorf("exec blocks panic: %s", rec)
 			} else if err != nil && !errors.Is(err, context.Canceled) {
 				err = fmt.Errorf("exec blocks error: %w", err)
-			} else {
-				te.logger.Debug("[" + te.logPrefix + "] exec blocks exit")
 			}
 		}()
 
@@ -624,44 +644,26 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 				return src.header(ctx, hash, number)
 			}), te.cfg.engine, te.cfg.author, te.cfg.chainConfig)
 
-			var txTasks []exec.Task
+			// Ship the block's config; the executor builds the per-tx tasks from it on
+			// init. Every task of a block that starts at or before the last frozen txNum
+			// reads history, so all of them seed origins from one pinned base.
+			blockCtx := &exec.BlockContext{
+				Header:           header,
+				Uncles:           b.Uncles(),
+				Txs:              txs,
+				EvmBlockContext:  blockContext,
+				Withdrawals:      b.Withdrawals(),
+				HistoryExecution: lastFrozenTxNum > 0 && inputTxNum <= lastFrozenTxNum,
+				Config:           te.cfg.chainConfig,
+				Engine:           te.cfg.engine,
+				Hooks:            te.hooks,
+				Logger:           te.logger,
+			}
 
 			blockStartTxNum := inputTxNum
-			for txIndex := -1; txIndex <= len(txs); txIndex++ {
-				if inputTxNum > 0 && inputTxNum <= initialTxNum {
-					inputTxNum++
-					continue
-				}
-
-				// Do not oversend, wait for the result heap to go under certain size
-				txTask := &exec.TxTask{
-					TxNum:           inputTxNum,
-					TxIndex:         txIndex,
-					Header:          header,
-					Uncles:          b.Uncles(),
-					Txs:             txs,
-					EvmBlockContext: blockContext,
-					Withdrawals:     b.Withdrawals(),
-					// use history reader instead of state reader to catch up to the tx where we left off
-					// Every task of a block that starts at or before the last frozen txNum reads history, so all of them
-					// seed origins from one pinned base.
-					HistoryExecution: lastFrozenTxNum > 0 && blockStartTxNum <= lastFrozenTxNum,
-					Config:           te.cfg.chainConfig,
-					Engine:           te.cfg.engine,
-					Trace:            dbg.TraceTx(blockNum, txIndex),
-					Hooks:            te.hooks,
-					Logger:           te.logger,
-				}
-
-				sysTx, err := systemTxFlag(te.cfg.engine, txs, txIndex, header)
-				if err != nil {
-					return err
-				}
-				txTask.SetSystemTx(sysTx)
-
-				txTasks = append(txTasks, txTask)
-				inputTxNum++
-			}
+			// txIndex runs -1..len(txs); inputTxNum advances past the whole block even
+			// for the tasks the executor will skip (txNum <= initialTxNum).
+			inputTxNum += uint64(len(txs) + 2)
 
 			lastExecutedStep := kv.Step(inputTxNum / te.doms.StepSize())
 
@@ -692,9 +694,17 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 			}
 			select {
 			case te.execRequests <- &execRequest{
-				b.NumberU64(), b.Hash(),
-				protocol.NewGasPool(b.GasLimit(), te.cfg.chainConfig.GetMaxBlobGasPerBlock(b.Time())),
-				dbBAL, txTasks, consumers, false, exhausted, b.BlockAccessListSidecar(),
+				blockNum:     b.NumberU64(),
+				blockHash:    b.Hash(),
+				gasPool:      protocol.NewGasPool(b.GasLimit(), te.cfg.chainConfig.GetMaxBlobGasPerBlock(b.Time())),
+				accessList:   dbBAL,
+				blockContext: blockCtx,
+				firstTxNum:   blockStartTxNum,
+				initialTxNum: initialTxNum,
+				consumers:    consumers,
+				profile:      false,
+				exhausted:    exhausted,
+				balSidecar:   b.BlockAccessListSidecar(),
 			}:
 			case <-ctx.Done():
 				return ctx.Err()
@@ -713,10 +723,7 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 	return nil
 }
 
-func handleIncorrectRootHashError(blockNumber uint64, blockHash common.Hash, applyTx kv.TemporalRwTx, cfg ExecuteBlockCfg, s *StageState, logger log.Logger, u Unwinder) error {
-	if cfg.badBlockHalt {
-		return fmt.Errorf("%w, block=%d", ErrWrongTrieRoot, blockNumber)
-	}
+func handleIncorrectRootHashError(blockNumber uint64, blockHash common.Hash, applyTx kv.TemporalRwTx, s *StageState, logger log.Logger, u Unwinder) error {
 	minBlockNum := s.BlockNumber
 	if blockNumber <= minBlockNum {
 		return nil
@@ -732,21 +739,12 @@ func handleIncorrectRootHashError(blockNumber uint64, blockHash common.Hash, app
 	jump := min(maxUnwindJumpAllowance, max(1, (blockNumber-minBlockNum)/2))
 	unwindTo := blockNumber - jump
 
-	// protect from too far unwind
-	allowedUnwindTo, ok, err := rawtemporaldb.CanUnwindBeforeBlockNum(unwindTo, applyTx)
-	if err != nil {
-		return err
+	if unwindTo < unwindToLimit {
+		return fmt.Errorf("%w: requested=%d, minAllowed=%d", ErrTooDeepUnwind, unwindTo, unwindToLimit)
 	}
-	if !ok {
-		return fmt.Errorf("%w: requested=%d, minAllowed=%d", ErrTooDeepUnwind, unwindTo, allowedUnwindTo)
-	}
-	logger.Warn("Unwinding due to incorrect root hash", "to", allowedUnwindTo)
-	if u != nil {
-		if err := u.UnwindTo(allowedUnwindTo, BadBlock(blockHash, ErrInvalidStateRootHash), applyTx); err != nil {
-			return err
-		}
-	}
-	return nil
+	logger.Warn("Unwinding due to incorrect root hash", "to", unwindTo)
+	rejected := &RejectedBlockError{Number: blockNumber, Hash: blockHash, Err: ErrInvalidStateRootHash}
+	return u.UnwindTo(unwindTo, BadBlock(blockHash, rejected), applyTx)
 }
 
 // shouldMarkExhaustedAtBlock reports whether the per-cycle block-limit has been

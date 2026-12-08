@@ -122,7 +122,7 @@ func setupEphemeralReplay(tb testing.TB, fx *blockreplay.Fixture) (*ephemeralRep
 
 	cfg := StageExecuteBlocksCfg(db, prune.DefaultMode, 512*datasize.MB,
 		chainspec.Mainnet.Config, engine, &vm.Config{}, nil, false, false,
-		dirs, br, chainspec.Mainnet.Genesis, syncCfg, false, nil)
+		dirs, br, chainspec.Mainnet.Genesis(), syncCfg, false, nil)
 	// The witness carries a flat post-state, no commitment trie: run exec-only.
 	cfg.discardCommitment = true
 
@@ -143,14 +143,14 @@ func setupEphemeralReplay(tb testing.TB, fx *blockreplay.Fixture) (*ephemeralRep
 
 // newDomains builds a fresh witness-backed SharedDomains for one run. Not part
 // of the ExecV3 measurement.
-func (r *ephemeralReplay) newDomains(tb testing.TB, fx *blockreplay.Fixture) (kv.TemporalRwTx, *execctx.SharedDomains) {
+func (r *ephemeralReplay) newDomains(tb testing.TB, fx *blockreplay.Fixture) (kv.TemporalRwTx, *execctx.SharedDomains, *blockreplay.WitnessWriteSet) {
 	tb.Helper()
 	tx, err := r.db.BeginTemporalRw(r.ctx) //nolint:gocritic
 	require.NoError(tb, err)
-	doms, _, err := blockreplay.NewWitnessDomains(r.ctx, tx, fx, ephemeralSeedTxNum, r.logger)
+	doms, ws, err := blockreplay.NewWitnessDomains(r.ctx, tx, fx, ephemeralSeedTxNum, r.logger)
 	require.NoError(tb, err)
 	doms.SetTxNum(r.inputTxNum)
-	return tx, doms
+	return tx, doms, ws
 }
 
 // exec runs the block once through parallel ExecV3. This is the only thing a
@@ -165,14 +165,17 @@ func (r *ephemeralReplay) execSeeded(tx kv.TemporalRwTx, doms *execctx.SharedDom
 	src := &singleBlockSource{block: r.block, num: r.num, parent: r.parent, bal: seedBAL}
 	out, err := ExecV3(r.ctx, r.cfg, doms, tx, stages.ModeApplyingBlocks, false, "replay", r.rng, src, r.logger)
 	if err == nil && out.verdict != nil {
-		err = out.verdict.err
+		err = out.verdict.Err
 	}
 	return err
 }
 
 // verify checks the post-state (Flush -> outputs read via the domains) against
 // the authoritative canonical outputs — the data, not the trie root.
-func (r *ephemeralReplay) verify(tx kv.TemporalRwTx, doms *execctx.SharedDomains, expected *blockreplay.Outputs) error {
+func (r *ephemeralReplay) verify(tx kv.TemporalRwTx, doms *execctx.SharedDomains, ws *blockreplay.WitnessWriteSet, expected *blockreplay.Outputs) error {
+	if diffs := ws.Diff(expected); len(diffs) > 0 {
+		return fmt.Errorf("write-set has extra writes (%d): %s", len(diffs), strings.Join(diffs, " | "))
+	}
 	got, err := blockreplay.CollectOutputs(state.NewReaderV3(doms.AsGetter(tx)), expected)
 	if err != nil {
 		return err
@@ -199,16 +202,17 @@ func BenchmarkEphemeralParallelReplay(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		b.StopTimer()
-		tx, doms := r.newDomains(b, fx)
+		tx, doms, ws := r.newDomains(b, fx)
 		b.StartTimer()
 
 		execErr := r.exec(tx, doms)
 
 		b.StopTimer()
-		require.NoError(b, execErr)
-		require.NoError(b, r.verify(tx, doms, expected))
+		verifyErr := r.verify(tx, doms, ws, expected)
 		doms.Close()
 		tx.Rollback()
+		require.NoError(b, execErr)
+		require.NoError(b, verifyErr)
 	}
 }
 
@@ -234,12 +238,12 @@ func BenchmarkEphemeralBALRoundTrip(b *testing.B) {
 
 	derive := func(seed types.BlockAccessList) types.BlockAccessList {
 		captured = nil
-		tx, doms := r.newDomains(b, fx)
+		tx, doms, ws := r.newDomains(b, fx)
 		b.StartTimer()
 		err := r.execSeeded(tx, doms, seed)
 		b.StopTimer()
 		if err == nil {
-			err = r.verify(tx, doms, expected)
+			err = r.verify(tx, doms, ws, expected)
 		}
 		doms.Close()
 		tx.Rollback()
@@ -287,17 +291,18 @@ func TestSelfLoopEvaluateBlockerTaskSpaceOnPartialBlock(t *testing.T) {
 	})
 
 	be := &blockExecutor{
-		versionMap: vm,
-		tasks:      []*execTask{{Task: &exec.TxTask{TxIndex: startTxIndex}, index: 0}},
+		blockState: &state.BlockState{VersionMap: vm},
+		tasks:      []*exec.TxTask{{BlockContext: &exec.BlockContext{}, TxIndex: startTxIndex, Index: 0}},
 	}
 	// The reader is task (readerTxIndex - startTxIndex) in dense task-list space;
-	// selfLoopEvaluate reads tv.index (the embedded execTask) for the forward-dep guard.
-	tv := &taskVersion{
-		execTask: &execTask{index: readerTxIndex - startTxIndex},
-		version:  state.Version{TxIndex: readerTxIndex},
+	// selfLoopEvaluate reads tv.Index for the forward-dep guard.
+	tv := &exec.TxTask{
+		BlockContext: &exec.BlockContext{},
+		Index:        readerTxIndex - startTxIndex,
+		TxIndex:      readerTxIndex,
 	}
 
-	valid, _, blocker := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: rs})
+	valid, _, blocker, _ := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: rs})
 	require.False(t, valid, "a stale read must revalidate as invalid")
 	require.Equal(t, writerTxIndex-startTxIndex, blocker,
 		"blocker must be in dense task-list space, not versionMap block-TxIndex space")
@@ -321,12 +326,12 @@ func TestSelfLoopEvaluateBlockerOnSelfDestructEstimate(t *testing.T) {
 		Val:        state.NewAccountView(&accounts.Account{}),
 	})
 	be := &blockExecutor{
-		versionMap: vm,
-		tasks:      []*execTask{{Task: &exec.TxTask{TxIndex: -1}, index: 0}},
+		blockState: &state.BlockState{VersionMap: vm},
+		tasks:      []*exec.TxTask{{BlockContext: &exec.BlockContext{}, TxIndex: -1, Index: 0}},
 	}
-	tv := &taskVersion{execTask: &execTask{index: 2}, version: state.Version{TxIndex: 1}}
+	tv := &exec.TxTask{BlockContext: &exec.BlockContext{}, Index: 2, TxIndex: 1}
 
-	valid, _, blocker := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: rs})
+	valid, _, blocker, _ := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: rs})
 	require.False(t, valid)
 	require.Equal(t, 1, blocker, "the self-destruct estimate's writer must be the blocker")
 }

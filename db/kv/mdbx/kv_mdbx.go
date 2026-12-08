@@ -339,7 +339,7 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		if err = os.MkdirAll(opts.path, 0o744); err != nil {
 			return nil, fmt.Errorf("could not create dir: %s, %w", opts.path, err)
 		}
-	} else if exists {
+	} else if exists && !opts.HasFlag(mdbx.Accede) {
 		if err := env.SetGeometry(-1, -1, int(opts.mapSize), int(opts.growthStep), opts.shrinkThreshold, -1); err != nil {
 			return nil, err
 		}
@@ -997,24 +997,20 @@ func (tx *MdbxTx) Count(bucket string) (uint64, error) {
 	return st.Entries, nil
 }
 
-func (tx *MdbxTx) CollectMetrics() {
-	if !tx.db.opts.metrics {
-		return
-	}
-
-	info, err := tx.db.env.Info(tx.tx)
+func (db *MdbxKV) collectEnvMetrics() {
+	info, err := db.env.Info(nil)
 	if err != nil {
 		return
 	}
 	if info.SinceReaderCheck.Hours() > 1 {
-		if staleReaders, err := tx.db.env.ReaderCheck(); err != nil {
-			tx.db.log.Error("failed ReaderCheck", "err", err)
+		if staleReaders, err := db.env.ReaderCheck(); err != nil {
+			db.log.Error("failed ReaderCheck", "err", err)
 		} else if staleReaders > 0 {
-			tx.db.log.Info("cleared reader slots from dead processes", "amount", staleReaders)
+			db.log.Info("cleared reader slots from dead processes", "amount", staleReaders)
 		}
 	}
 
-	dbLabel := string(tx.db.opts.label)
+	dbLabel := string(db.opts.label)
 	kv.MDBXGauges.DbSize.WithLabelValues(dbLabel).SetUint64(info.Geo.Current)
 	kv.MDBXGauges.DbPgopsNewly.WithLabelValues(dbLabel).SetUint64(info.PageOps.Newly)
 	kv.MDBXGauges.DbPgopsCow.WithLabelValues(dbLabel).SetUint64(info.PageOps.Cow)
@@ -1025,8 +1021,15 @@ func (tx *MdbxTx) CollectMetrics() {
 	kv.MDBXGauges.DbPgopsUnspill.WithLabelValues(dbLabel).SetUint64(info.PageOps.Unspill)
 	kv.MDBXGauges.DbPgopsWops.WithLabelValues(dbLabel).SetUint64(info.PageOps.Wops)
 	kv.MDBXGauges.UnsyncedBytes.WithLabelValues(dbLabel).SetUint64(uint64(info.UnsyncedBytes))
+}
 
-	txInfo, err := tx.tx.Info(true)
+func (tx *MdbxTx) CollectMetrics() {
+	if !tx.db.opts.metrics || tx.readOnly {
+		return
+	}
+
+	dbLabel := string(tx.db.opts.label)
+	txInfo, err := tx.tx.Info(false)
 	if err != nil {
 		return
 	}
@@ -1372,17 +1375,37 @@ func (tx *MdbxTx) dropEvenIfBucketIsNotDeprecated(name string) error {
 }
 
 func (tx *MdbxTx) ClearTable(bucket string) error {
-	dbi := tx.db.buckets[bucket].DBI
+	cfg, ok := tx.db.buckets[bucket]
+	if !ok {
+		return fmt.Errorf("table %s not found", bucket)
+	}
+	dbi := cfg.DBI
 	if dbi == NonExistingDBI {
 		return nil
 	}
 	return tx.tx.Drop(mdbx.DBI(dbi), false)
 }
 
+// RecreateTable removes all rows and flags of the table. After a rollback the DB must be re-opened.
+func (tx *MdbxTx) RecreateTable(name string) error {
+	if err := tx.ClearTable(name); err != nil {
+		return err
+	}
+	dbi, err := tx.tx.OpenDBISimple(name, mdbx.Create) // mdbx changes the flags of an empty table
+	if err != nil {
+		return fmt.Errorf("recreate table: %s, %w", name, err)
+	}
+	cfg := tx.db.buckets[name]
+	cfg.DBI, cfg.Flags = kv.DBI(dbi), 0
+	tx.db.buckets[name] = cfg
+	return nil
+}
+
 // DeleteRange removes keys in [from, to) using mdbx's native bulk range-delete,
 // which cuts whole pages and branches out of the B-tree at once. to==nil deletes
-// through the last key. Returns the number of keys removed.
-func (tx *MdbxTx) DeleteRange(table string, from, to []byte) (uint64, error) {
+// through the last key. A non-zero limit deletes at most that many keys, the first
+// ones of the range, with all their values. Returns the number of key-value pairs removed.
+func (tx *MdbxTx) DeleteRange(table string, from, to []byte, limit int) (uint64, error) {
 	beginC, err := tx.RwCursor(table)
 	if err != nil {
 		return 0, err
@@ -1394,6 +1417,16 @@ func (tx *MdbxTx) DeleteRange(table string, from, to []byte) (uint64, error) {
 	}
 	if bk == nil {
 		return 0, nil
+	}
+
+	if limit > 0 {
+		k, err := tx.keyAfter(table, bk, limit)
+		if err != nil {
+			return 0, err
+		}
+		if k != nil && (to == nil || bytes.Compare(k, to) < 0) {
+			to = k
+		}
 	}
 
 	begin := rawCursor(beginC)
@@ -1417,6 +1450,30 @@ func (tx *MdbxTx) DeleteRange(table string, from, to []byte) (uint64, error) {
 		}
 	}
 	return begin.DeleteRange(end, endIncluding)
+}
+
+// keyAfter returns the key n keys after k, nil if the table ends before it.
+func (tx *MdbxTx) keyAfter(table string, k []byte, n int) ([]byte, error) {
+	st, err := tx.BucketStat(table)
+	if err != nil {
+		return nil, err
+	}
+	c, err := tx.Cursor(table)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	if _, _, err := c.Seek(k); err != nil {
+		return nil, err
+	}
+	if err := rawCursor(c).Scroll(n, st.Depth-1); err != nil {
+		if mdbx.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	k, _, err = c.Current()
+	return k, err
 }
 
 func (tx *MdbxTx) DropTable(bucket string) error {
@@ -1463,6 +1520,10 @@ func (tx *MdbxTx) Commit() error {
 		err = RecordSummaries(dbLabel, latency)
 		if err != nil {
 			tx.db.opts.log.Error("failed to record mdbx summaries", "err", err)
+		}
+		if !tx.readOnly {
+			// mdbx_env_info always scans the reader table, so it runs after the write lock is released.
+			tx.db.collectEnvMetrics()
 		}
 	}
 	// Per-commit diagnostic log. Pairs with the MDBX_TX_OPEN/COMMIT/ROLLBACK
@@ -1526,7 +1587,7 @@ func (tx *MdbxTx) Rollback() {
 }
 
 func (tx *MdbxTx) SpaceDirty() (uint64, uint64, error) {
-	txInfo, err := tx.tx.Info(true)
+	txInfo, err := tx.tx.Info(tx.readOnly)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -1647,11 +1708,7 @@ func (tx *MdbxTx) ResetSequence(bucket string, newValue uint64) error {
 }
 
 func (tx *MdbxTx) ReadSequence(bucket string) (uint64, error) {
-	c, err := tx.statelessCursor(kv.Sequence)
-	if err != nil {
-		return 0, err
-	}
-	_, v, err := c.SeekExact([]byte(bucket))
+	v, err := tx.GetOne(kv.Sequence, []byte(bucket))
 	if err != nil {
 		return 0, err
 	}
@@ -2401,7 +2458,7 @@ func (s *cursorDup2iter) init(table string, tx kv.Tx) error {
 	// to find LAST dup with given prefix (descending):
 	nextSubtree, ok := kv.NextSubtree(s.fromPrefix)
 	if !ok {
-		_, firstV, err = s.c.PrevDup()
+		firstV, err = s.c.LastDup()
 		if err != nil {
 			return err
 		}

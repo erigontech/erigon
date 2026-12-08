@@ -57,8 +57,9 @@ import (
 	"github.com/erigontech/erigon/db/version"
 )
 
-func testDbAndInvertedIndex(tb testing.TB, aggStep uint64, logger log.Logger) (kv.RwDB, *InvertedIndex) {
+func testDbAndInvertedIndex(tb testing.TB, aggStep uint64) (kv.RwDB, *InvertedIndex) {
 	tb.Helper()
+	logger := log.New()
 	dirs := datadir.New(tb.TempDir())
 	keysTable := "Keys"
 	indexTable := "Index"
@@ -97,10 +98,8 @@ func testDbAndInvertedIndex(tb testing.TB, aggStep uint64, logger log.Logger) (k
 }
 
 func TestInvertedIndexVisibleEnd(t *testing.T) {
-	db, ii := testDbAndInvertedIndex(t, 16, log.New())
-	tx, err := db.BeginRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
+	db, ii := testDbAndInvertedIndex(t, 16)
+	tx := mdbxtest.BeginRw(t, db)
 
 	iit := ii.beginForTests()
 	defer iit.Close()
@@ -125,7 +124,7 @@ func TestInvertedIndexVisibleEnd(t *testing.T) {
 // Read-only txs share lastTxNumInDB per snapshot: a tx begun after a commit sees the new
 // value, and a tx begun before it keeps its own.
 func TestLastTxNumInDBPerSnapshot(t *testing.T) {
-	db, ii := testDbAndInvertedIndex(t, 16, log.New())
+	db, ii := testDbAndInvertedIndex(t, 16)
 	put := func(txNum uint64) {
 		var k [8]byte
 		binary.BigEndian.PutUint64(k[:], txNum)
@@ -134,23 +133,17 @@ func TestLastTxNumInDBPerSnapshot(t *testing.T) {
 	last := func(tx kv.Tx) uint64 { n, _ := ii.lastTxNumInDB(tx); return n }
 
 	put(10)
-	old, err := db.BeginRo(t.Context())
-	require.NoError(t, err)
-	defer old.Rollback()
+	old := beginRo(t, db)
 	require.Equal(t, uint64(10), last(old))
 
 	put(100)
-	cur, err := db.BeginRo(t.Context())
-	require.NoError(t, err)
-	defer cur.Rollback()
+	cur := beginRo(t, db)
 	require.Equal(t, uint64(100), last(cur))
 	require.Equal(t, uint64(10), last(old))
 	require.Equal(t, uint64(100), last(cur))
 
 	// A second reader of the same snapshot is served from the cached answer.
-	same, err := db.BeginRo(t.Context())
-	require.NoError(t, err)
-	defer same.Rollback()
+	same := beginRo(t, db)
 	require.Equal(t, cur.ViewID(), same.ViewID())
 	n, found := ii.lastTxNumInDB(same)
 	require.Equal(t, uint64(100), n)
@@ -165,7 +158,7 @@ func TestInvIndexPruningCorrectness(t *testing.T) {
 
 	setup := func(t *testing.T) (*InvertedIndex, kv.RwTx, *time.Ticker, [8]byte, [8]byte) {
 		t.Helper()
-		db, ii, _ := filledInvIndexOfSize(t, 1000, 16, 1, log.New())
+		db, ii, _ := filledInvIndexOfSize(t, 1000, 16, 1)
 		t.Cleanup(func() { ii.Close(); db.Close() })
 
 		tx, err := db.BeginRw(t.Context())
@@ -332,7 +325,6 @@ func TestInvIndexPruningCorrectness(t *testing.T) {
 				PruneCountValues: 0,
 				DupsDeleted:      0,
 				LastPrunedValue:  nil,
-				LastPrunedKey:    nil,
 				KeyProgress:      prune.Done,
 				ValueProgress:    prune.Done,
 				TxFrom:           0,
@@ -373,7 +365,6 @@ func TestInvIndexPruningCorrectness(t *testing.T) {
 				PruneCountValues: 0,
 				DupsDeleted:      0,
 				LastPrunedValue:  nil,
-				LastPrunedKey:    nil,
 				KeyProgress:      prune.Done,
 				ValueProgress:    prune.InProgress,
 				TxFrom:           0,
@@ -473,6 +464,86 @@ func TestInvIndexPruningCorrectness(t *testing.T) {
 	}) // scan_prune
 }
 
+// cancelledAfter is cancelled after n checks of Err.
+type cancelledAfter struct {
+	context.Context
+	n int
+}
+
+func (c *cancelledAfter) Err() error {
+	if c.n == 0 {
+		return context.Canceled
+	}
+	c.n--
+	return nil
+}
+
+func TestInvIndexScanPruneKeys(t *testing.T) {
+	t.Parallel()
+	db, ii := testDbAndInvertedIndex(t, 16)
+	tx := mdbxtest.BeginRw(t, db)
+	logEvery := time.NewTicker(time.Hour)
+	defer logEvery.Stop()
+
+	const far = 3_000_000_000 // a gap much longer than one delete chunk
+	const last = 2*pruneKeysChunk + 10
+	put := func(txNum uint64) {
+		for key := range byte(3) {
+			require.NoError(t, tx.Put(ii.KeysTable, binary.BigEndian.AppendUint64(nil, txNum), []byte{key}))
+		}
+	}
+	for txNum := range uint64(last) {
+		put(txNum)
+	}
+	for txNum := uint64(far); txNum < far+10; txNum++ {
+		put(txNum)
+	}
+	left := func() (txNums []uint64) {
+		c, err := tx.CursorDupSort(ii.KeysTable)
+		require.NoError(t, err)
+		defer c.Close()
+		for k, _, err := c.First(); k != nil; k, _, err = c.NextNoDup() {
+			require.NoError(t, err)
+			txNums = append(txNums, binary.BigEndian.Uint64(k))
+		}
+		return txNums
+	}
+	ic := ii.beginForTests()
+	defer ic.Close()
+	scanPrune := func(ctx context.Context) *InvertedIndexPruneStat {
+		stat, err := ic.TableScanningPrune(ctx, tx, 2, far+8, math.MaxUint64, logEvery, true, nil, nil, nil, prune.DefaultStorageMode)
+		require.NoError(t, err)
+		return stat
+	}
+
+	require.NotEqual(t, prune.Done, scanPrune(&cancelledAfter{t.Context(), 1}).Progress)
+	require.Len(t, left(), last+10-pruneKeysChunk)
+	require.NoError(t, tx.Commit())
+	tx = mdbxtest.BeginRw(t, db)
+
+	stat := scanPrune(&cancelledAfter{t.Context(), 10}) // too few chunks to walk through the gap
+	require.Equal(t, prune.Done, stat.Progress)
+	require.EqualValues(t, 3*(last-2+8-pruneKeysChunk), stat.PruneCountTx)
+	require.Equal(t, []uint64{0, 1, far + 8, far + 9}, left())
+}
+
+// The end of a delete chunk must not overflow.
+func TestInvIndexPruneKeysNearMaxTxNum(t *testing.T) {
+	t.Parallel()
+	db, ii := testDbAndInvertedIndex(t, 16)
+	tx := mdbxtest.BeginRw(t, db)
+	require.NoError(t, tx.Put(ii.KeysTable, binary.BigEndian.AppendUint64(nil, math.MaxUint64-2), []byte{1}))
+	ic := ii.beginForTests()
+	defer ic.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	rows, done, err := ic.pruneKeys(ctx, tx, 0, math.MaxUint64-1)
+	require.NoError(t, err)
+	require.True(t, done)
+	require.EqualValues(t, 1, rows)
+}
+
 type throttleType string
 
 const throttle throttleType = "throttle"
@@ -480,10 +551,9 @@ const throttle throttleType = "throttle"
 func TestInvIndexCollationBuild(t *testing.T) {
 	t.Parallel()
 
-	logger := log.New()
 	logEvery := time.NewTicker(30 * time.Second)
 	defer logEvery.Stop()
-	db, ii := testDbAndInvertedIndex(t, 16, logger)
+	db, ii := testDbAndInvertedIndex(t, 16)
 	ctx := t.Context()
 	tx, err := db.BeginRw(ctx)
 	require.NoError(t, err)
@@ -512,9 +582,7 @@ func TestInvIndexCollationBuild(t *testing.T) {
 	err = tx.Commit()
 	require.NoError(t, err)
 
-	roTx, err := db.BeginRo(ctx)
-	require.NoError(t, err)
-	defer roTx.Rollback()
+	roTx := beginRo(t, db)
 
 	bs, err := ii.collate(ctx, 0, roTx)
 	require.NoError(t, err)
@@ -557,7 +625,7 @@ func TestInvIndexAfterPrune(t *testing.T) {
 	t.Parallel()
 	logEvery := time.NewTicker(30 * time.Second)
 	defer logEvery.Stop()
-	db, ii := testDbAndInvertedIndex(t, 16, log.New())
+	db, ii := testDbAndInvertedIndex(t, 16)
 	ctx := t.Context()
 	tx, err := db.BeginRw(ctx) //nolint:gocritic
 	require.NoError(t, err)
@@ -645,11 +713,9 @@ func TestInvIndex_PruneRollingCursorProgress(t *testing.T) {
 		keyCount = 40 // unique keys written to the index
 	)
 	ctx := t.Context()
-	db, ii := testDbAndInvertedIndex(t, aggStep, log.New())
+	db, ii := testDbAndInvertedIndex(t, aggStep)
 
-	rwTx, err := db.BeginRw(ctx)
-	require.NoError(t, err)
-	defer rwTx.Rollback()
+	rwTx := mdbxtest.BeginRw(t, db)
 
 	// writeKeys adds keyCount entries to the index at the given txNum.
 	// forced=true in TableScanningPrune bypasses the CanPrune file check.
@@ -738,18 +804,18 @@ func TestInvIndex_PruneRollingCursorProgress(t *testing.T) {
 		"cursor preserved: only entries at/after midKey should be deleted")
 }
 
-func filledInvIndex(tb testing.TB, logger log.Logger) (kv.RwDB, *InvertedIndex, uint64) {
+func filledInvIndex(tb testing.TB) (kv.RwDB, *InvertedIndex, uint64) {
 	tb.Helper()
-	return filledInvIndexOfSize(tb, uint64(1000), 16, 31, logger)
+	return filledInvIndexOfSize(tb, uint64(1000), 16, 31)
 }
 
 // Creates InvertedIndex instance and fills it with generated data.
 // Txs - amount of transactions to generate
 // AggStep - aggregation step for InvertedIndex
 // Module - amount of keys to generate
-func filledInvIndexOfSize(tb testing.TB, txs, aggStep, module uint64, logger log.Logger) (kv.RwDB, *InvertedIndex, uint64) {
+func filledInvIndexOfSize(tb testing.TB, txs, aggStep, module uint64) (kv.RwDB, *InvertedIndex, uint64) {
 	tb.Helper()
-	db, ii := testDbAndInvertedIndex(tb, aggStep, logger)
+	db, ii := testDbAndInvertedIndex(tb, aggStep)
 	ctx, require := tb.Context(), require.New(tb)
 
 	err := db.Update(ctx, func(tx kv.RwTx) error {
@@ -889,7 +955,7 @@ func (ii *InvertedIndex) collateBuildIntegrate(ctx context.Context, step kv.Step
 	if err != nil {
 		return err
 	}
-	ii.integrateDirtyFiles(sf, step.ToTxNum(ii.stepSize), (step + 1).ToTxNum(ii.stepSize))
+	reclaimFiles(ii.integrateDirtyFiles(sf, step.ToTxNum(ii.stepSize), (step + 1).ToTxNum(ii.stepSize)))
 	return nil
 }
 
@@ -947,10 +1013,9 @@ func TestInvIndexRanges(t *testing.T) {
 
 	t.Parallel()
 
-	logger := log.New()
 	logEvery := time.NewTicker(30 * time.Second)
 	defer logEvery.Stop()
-	db, ii, txs := filledInvIndex(t, logger)
+	db, ii, txs := filledInvIndex(t)
 	ctx := t.Context()
 	tx, err := db.BeginRw(ctx)
 	require.NoError(t, err)
@@ -977,8 +1042,7 @@ func TestInvIndexMerge(t *testing.T) {
 		t.Skip()
 	}
 
-	logger := log.New()
-	db, ii, txs := filledInvIndex(t, logger)
+	db, ii, txs := filledInvIndex(t)
 
 	mergeInverted(t, db, ii, txs)
 	checkRanges(t, db, ii, txs)
@@ -990,7 +1054,7 @@ func TestInvIndexScanFiles(t *testing.T) {
 	}
 
 	logger, require := log.New(), require.New(t)
-	db, ii, txs := filledInvIndex(t, logger)
+	db, ii, txs := filledInvIndex(t)
 
 	// Recreate InvertedIndex to scan the files
 	salt := uint32(1)
@@ -1110,7 +1174,7 @@ func TestInvIndex_OpenFolder(t *testing.T) {
 
 	t.Parallel()
 
-	db, ii, txs := filledInvIndex(t, log.New())
+	db, ii, txs := filledInvIndex(t)
 
 	mergeInverted(t, db, ii, txs)
 
@@ -1140,12 +1204,11 @@ func TestInvIndex_OpenFolder(t *testing.T) {
 // and after that data is pruned the results would be incomplete.
 func TestInvertedIndex_IdxRange_SkipsFileRange(t *testing.T) {
 	t.Parallel()
-	logger := log.New()
 	logEvery := time.NewTicker(30 * time.Second)
 	defer logEvery.Stop()
 
 	aggStep := uint64(16)
-	db, ii := testDbAndInvertedIndex(t, aggStep, logger)
+	db, ii := testDbAndInvertedIndex(t, aggStep)
 	ctx := t.Context()
 	require := require.New(t)
 
@@ -1188,9 +1251,7 @@ func TestInvertedIndex_IdxRange_SkipsFileRange(t *testing.T) {
 	require.NoError(tx.Commit())
 
 	// Now query IdxRange spanning both file and DB ranges.
-	roTx, err := db.BeginRo(ctx)
-	require.NoError(err)
-	defer roTx.Rollback()
+	roTx := beginRo(t, db)
 
 	ic = ii.beginForTests()
 	defer ic.Close()
@@ -1242,10 +1303,9 @@ func TestInvertedIndex_IdxRange_SkipsFileRange(t *testing.T) {
 // ValuesTable inside the frozen range; IdxRange must NOT return it.
 func TestInvertedIndex_IdxRange_IgnoresDBInFileRange(t *testing.T) {
 	t.Parallel()
-	logger := log.New()
 
 	aggStep := uint64(16)
-	db, ii := testDbAndInvertedIndex(t, aggStep, logger)
+	db, ii := testDbAndInvertedIndex(t, aggStep)
 	ctx := t.Context()
 	require := require.New(t)
 
@@ -1269,9 +1329,7 @@ func TestInvertedIndex_IdxRange_IgnoresDBInFileRange(t *testing.T) {
 	require.NoError(err)
 
 	// Build files for steps 0 and 1 (covers txNums 0..31).
-	tx, err := db.BeginRw(ctx)
-	require.NoError(err)
-	defer tx.Rollback()
+	tx := mdbxtest.BeginRw(t, db)
 
 	for step := kv.Step(0); step <= 1; step++ {
 		require.NoError(ii.collateBuildIntegrate(ctx, step, tx, background.NewProgressSet()))
@@ -1284,9 +1342,7 @@ func TestInvertedIndex_IdxRange_IgnoresDBInFileRange(t *testing.T) {
 	require.NoError(tx.Put(ii.ValuesTable, key[:], rogueTxNum[:]))
 	require.NoError(tx.Commit())
 
-	roTx, err := db.BeginRo(ctx)
-	require.NoError(err)
-	defer roTx.Rollback()
+	roTx := beginRo(t, db)
 
 	ic := ii.beginForTests()
 	defer ic.Close()
@@ -1325,14 +1381,11 @@ func TestInvertedIndex_IdxRange_IgnoresDBInFileRange(t *testing.T) {
 // master switch: a writer taken from a disabled index must drop everything
 // instead of quietly collecting and flushing into the DB tables.
 func TestInvertedIndexDisabledDiscardsWrites(t *testing.T) {
-	logger := log.New()
-	db, ii := testDbAndInvertedIndex(t, 16, logger)
+	db, ii := testDbAndInvertedIndex(t, 16)
 	ii.Enabled = false
 	ctx := t.Context()
 
-	tx, err := db.BeginRw(ctx)
-	require.NoError(t, err)
-	defer tx.Rollback()
+	tx := mdbxtest.BeginRw(t, db)
 
 	ic := ii.beginForTests()
 	defer ic.Close()
@@ -1358,12 +1411,10 @@ func TestSeekInFilesCacheMissAtTxNumZero(t *testing.T) {
 	}
 	t.Parallel()
 
-	db, h, txs := filledHistory(t, false, log.New())
+	db, h, txs := filledHistory(t, false)
 	collateAndMergeHistory(t, db, h, txs, true)
 
-	tx, err := db.BeginRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
+	tx := beginRo(t, db)
 	hc := h.beginForTests()
 	defer hc.Close()
 
@@ -1524,7 +1575,7 @@ func TestInvertedIndexPrefetch(t *testing.T) {
 	} {
 		for _, spill := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/spill=%t", seed.name, spill), func(t *testing.T) {
-				db, ii := testDbAndInvertedIndex(t, 16, log.New())
+				db, ii := testDbAndInvertedIndex(t, 16)
 				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 					for _, e := range seed.entries {
 						var txNum [8]byte
@@ -1538,9 +1589,7 @@ func TestInvertedIndexPrefetch(t *testing.T) {
 					}
 					return nil
 				}))
-				tx, err := db.BeginRw(t.Context())
-				require.NoError(t, err)
-				defer tx.Rollback()
+				tx := mdbxtest.BeginRw(t, db)
 				expected := map[string]map[string]struct{}{ii.KeysTable: {}, ii.ValuesTable: {}}
 				for _, group := range [][]entry{seed.entries, entries} {
 					for _, e := range group {
@@ -1561,6 +1610,9 @@ func TestInvertedIndexPrefetch(t *testing.T) {
 				defer w.close()
 				w.prefetcher = newInvertedIndexPrefetcher(prefetchDB, ii.ValuesTable, workers)
 				w.prefetchBatchSize = batchSize
+				if spill {
+					w.groupRAM = 0
+				}
 				for i, e := range entries {
 					require.NoError(t, w.Add([]byte(e.key), e.txNum))
 					if spill && i%2 == 1 {
@@ -1593,10 +1645,8 @@ func TestInvertedIndexPrefetch(t *testing.T) {
 }
 
 func TestInvertedIndexPrefetchError(t *testing.T) {
-	db, ii := testDbAndInvertedIndex(t, 16, log.New())
-	tx, err := db.BeginRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
+	db, ii := testDbAndInvertedIndex(t, 16)
+	tx := mdbxtest.BeginRw(t, db)
 	iit := ii.beginForTests()
 	defer iit.Close()
 	wantErr := errors.New("read failed")
@@ -1622,7 +1672,7 @@ func TestInvertedIndexPrefetchError(t *testing.T) {
 func TestInvertedIndexPrefetchReuse(t *testing.T) {
 	for _, tc := range []struct{ workers, batchSize uint64 }{{1, 1024}, {3, 1024}, {3, 0}, {3, 1}} {
 		t.Run(fmt.Sprintf("workers=%d/batch=%d", tc.workers, tc.batchSize), func(t *testing.T) {
-			db, ii := testDbAndInvertedIndex(t, 16, log.New())
+			db, ii := testDbAndInvertedIndex(t, 16)
 			iit := ii.beginForTests()
 			defer iit.Close()
 			cursor := &prefetchIndexCursor{}
@@ -1656,10 +1706,8 @@ func TestInvertedIndexPrefetchReuse(t *testing.T) {
 func TestInvertedIndexPrefetchCancellation(t *testing.T) {
 	for _, batchSize := range []uint64{1, 1024} {
 		t.Run(fmt.Sprintf("batch=%d", batchSize), func(t *testing.T) {
-			db, ii := testDbAndInvertedIndex(t, 16, log.New())
-			tx, err := db.BeginRw(t.Context())
-			require.NoError(t, err)
-			defer tx.Rollback()
+			db, ii := testDbAndInvertedIndex(t, 16)
+			tx := mdbxtest.BeginRw(t, db)
 			iit := ii.beginForTests()
 			defer iit.Close()
 			ctx, cancel := context.WithCancel(t.Context())
@@ -1694,9 +1742,7 @@ func TestInvertedIndexPrefetchReadLimit(t *testing.T) {
 			db := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), t.TempDir()).
 				RoTxsLimiter(limiter).MustOpen()
 			t.Cleanup(db.Close)
-			tx, err := db.BeginRw(t.Context())
-			require.NoError(t, err)
-			defer tx.Rollback()
+			tx := mdbxtest.BeginRw(t, db)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			cursor := &prefetchIndexCursor{}
@@ -1732,12 +1778,9 @@ func TestInvertedIndexPrefetchReadLimit(t *testing.T) {
 // from the keys table alone, so it must see exactly the txNums that hold records.
 func TestInvIndexHasTxNumsInDB(t *testing.T) {
 	t.Parallel()
-	logger := log.New()
-	db, ii := testDbAndInvertedIndex(t, 16, logger)
+	db, ii := testDbAndInvertedIndex(t, 16)
 	ctx := t.Context()
-	tx, err := db.BeginRw(ctx)
-	require.NoError(t, err)
-	defer tx.Rollback()
+	tx := mdbxtest.BeginRw(t, db)
 	ic := ii.beginForTests()
 	defer ic.Close()
 	writer := ic.NewWriter(db)
@@ -1813,7 +1856,10 @@ func requireIIChunks(t *testing.T, tx kv.Tx, table string, m iiChunkModel) {
 			want = append(want, fmt.Sprintf("%x:%016x", k, n))
 		}
 	}
-	require.ElementsMatch(t, want, iiValuePairs(t, tx, table))
+	got := iiValuePairs(t, tx, table)
+	slices.Sort(want)
+	slices.Sort(got)
+	require.Equal(t, want, got)
 
 	var prevKey []byte
 	var prevMax uint64
@@ -1895,7 +1941,7 @@ func TestInvertedIndexChunks(t *testing.T) {
 		return txNums
 	}
 	setup := func(t *testing.T) (kv.RwTx, string, iiChunkModel) {
-		db, ii := testDbAndInvertedIndex(t, 16, log.New())
+		db, ii := testDbAndInvertedIndex(t, 16)
 		tx, err := db.BeginRw(t.Context())
 		require.NoError(t, err)
 		t.Cleanup(tx.Rollback)
@@ -1937,10 +1983,8 @@ func TestInvertedIndexChunks(t *testing.T) {
 		requireIIChunks(t, tx, table, m)
 	})
 	t.Run("legacy_values", func(t *testing.T) {
-		db, ii := testDbAndInvertedIndex(t, 16, log.New())
-		tx, err := db.BeginRw(t.Context())
-		require.NoError(t, err)
-		defer tx.Rollback()
+		db, ii := testDbAndInvertedIndex(t, 16)
+		tx := mdbxtest.BeginRw(t, db)
 		m := iiChunkModel{}
 		for _, n := range []uint64{3, 9, 12} { // one 8-byte txNum per dup: the layout before chunking
 			require.NoError(t, tx.Put(ii.ValuesTable, []byte("k"), binary.BigEndian.AppendUint64(nil, n)))
@@ -1953,10 +1997,8 @@ func TestInvertedIndexChunks(t *testing.T) {
 	})
 
 	t.Run("random_flush_prune_unwind", func(t *testing.T) {
-		db, ii := testDbAndInvertedIndex(t, 16, log.New())
-		tx, err := db.BeginRw(t.Context())
-		require.NoError(t, err)
-		defer tx.Rollback()
+		db, ii := testDbAndInvertedIndex(t, 16)
+		tx := mdbxtest.BeginRw(t, db)
 		r := rand.New(rand.NewPCG(25304, 1))
 		keys := []string{"a", "ab", "b", "hot"}
 		m := iiChunkModel{}
@@ -1999,10 +2041,8 @@ func TestInvertedIndexChunks(t *testing.T) {
 }
 
 func TestInvertedIndexPruneChunksResume(t *testing.T) {
-	db, ii := testDbAndInvertedIndex(t, 16, log.New())
-	tx, err := db.BeginRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
+	db, ii := testDbAndInvertedIndex(t, 16)
+	tx := mdbxtest.BeginRw(t, db)
 	m := iiChunkModel{}
 	for _, key := range []string{"a", "b", "c"} {
 		iiChunkAdd(t, tx, ii.ValuesTable, m, key, 1, 5, 9, 13)
@@ -2032,10 +2072,8 @@ func TestInvertedIndexPruneChunksResume(t *testing.T) {
 }
 
 func TestInvertedIndexPrefetchOncePerKey(t *testing.T) {
-	db, ii := testDbAndInvertedIndex(t, 16, log.New())
-	tx, err := db.BeginRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
+	db, ii := testDbAndInvertedIndex(t, 16)
+	tx := mdbxtest.BeginRw(t, db)
 	iit := ii.beginForTests()
 	defer iit.Close()
 	cursor := &prefetchIndexCursor{t: t}
@@ -2081,12 +2119,10 @@ func TestInvertedIndexChunkLayout(t *testing.T) {
 
 func TestInvertedIndex_IdxRange_Seek(t *testing.T) {
 	t.Parallel()
-	db, ii, txs := filledInvIndexOfSize(t, 512, 16, 7, log.New())
+	db, ii, txs := filledInvIndexOfSize(t, 512, 16, 7)
 	mergeInverted(t, db, ii, txs)
 
-	roTx, err := db.BeginRo(t.Context())
-	require.NoError(t, err)
-	defer roTx.Rollback()
+	roTx := beginRo(t, db)
 	ic := ii.beginForTests()
 	defer ic.Close()
 
@@ -2153,4 +2189,11 @@ func requireSeekEvery(t *testing.T, it stream.U64, want []uint64, asc order.By, 
 		}
 	}
 	require.Equal(t, len(want), i)
+}
+
+func (ii *InvertedIndex) beginForTests() *InvertedIndexRoTx {
+	iv := ii.calcVisibleFiles(ii.dirtyFilesEndTxNumMinimax())
+	iit := &InvertedIndexRoTx{}
+	ii.initFilesRo(iit, iv)
+	return iit
 }

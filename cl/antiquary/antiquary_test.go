@@ -33,6 +33,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage/mock_services"
@@ -675,7 +676,7 @@ func TestBeaconStatesCollector_CollectActiveIndices(t *testing.T) {
 	c := newBeaconStatesCollector(cfg, t.TempDir(), log.New())
 	defer c.close()
 
-	indices := []uint64{0, 1, 5, 10, 100, 999}
+	indices := []uint32{0, 1, 5, 10, 100, 999}
 	epoch := uint64(7)
 	require.NoError(t, c.collectActiveIndices(epoch, indices))
 
@@ -692,9 +693,9 @@ func TestBeaconStatesCollector_CollectActiveIndices(t *testing.T) {
 	require.NotEmpty(t, val)
 
 	// Decode back
-	decoded, err := base_encoding.ReadRabbits(indices[:0], bytes.NewReader(val))
+	decoded, err := base_encoding.ReadRabbits(nil, bytes.NewReader(val))
 	require.NoError(t, err)
-	require.Equal(t, indices, decoded)
+	require.Equal(t, []uint64{0, 1, 5, 10, 100, 999}, decoded)
 }
 
 func TestBeaconStatesCollector_FlushMultipleCollections(t *testing.T) {
@@ -766,17 +767,16 @@ func TestBeaconStatesCollector_CollectEffectiveBalancesDump(t *testing.T) {
 	c := newBeaconStatesCollector(&clparams.MainnetBeaconConfig, t.TempDir(), log.New())
 	defer c.close()
 
-	// Build a fake validator set (each validator is 121 bytes, effective balance at offset 80:88)
-	validatorSetSize := 121
 	numValidators := 3
-	raw := make([]byte, validatorSetSize*numValidators)
-	// Set effective balances
+	validators := solid.NewValidatorSet(numValidators)
 	for i := range numValidators {
-		binary.LittleEndian.PutUint64(raw[i*validatorSetSize+80:], uint64((i+1)*32_000_000_000))
+		v := solid.NewValidator()
+		v.SetEffectiveBalance(uint64((i + 1) * 32_000_000_000))
+		validators.Append(v)
 	}
 
 	slot := uint64(clparams.SlotsPerDump * 4)
-	require.NoError(t, c.collectEffectiveBalancesDump(slot, raw))
+	require.NoError(t, c.collectEffectiveBalancesDump(slot, validators))
 
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	tx, err := db.BeginRw(context.Background())
@@ -952,13 +952,13 @@ func TestBlobSegmentCompleteScansFilesAndResumesAtTheGap(t *testing.T) {
 	for slot := range wants {
 		require.NoError(t, beacon_indicies.MarkRootCanonical(tx, slot, common.Hash{byte(slot)}))
 	}
-	fileLost := true
+	lost := map[uint64]bool{5: true}
 	storage := mock_services.NewMockBlobStorage(gomock.NewController(t))
 	storage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, root common.Hash) (uint32, error) {
 		return uint32(wants[uint64(root[0])]), nil
 	}).AnyTimes()
 	storage.EXPECT().BlobSidecarExists(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, slot uint64, _ common.Hash, idx uint64) (bool, error) {
-		return slot != 5 || idx != 1 || !fileLost, nil
+		return idx != 1 || !lost[slot], nil
 	}).AnyTimes()
 	a := &Antiquary{ctx: t.Context(), logger: log.New(), blobStorage: storage, blobBackfilled: &atomic.Bool{}}
 	var asked []uint64
@@ -977,11 +977,17 @@ func TestBlobSegmentCompleteScansFilesAndResumesAtTheGap(t *testing.T) {
 	require.Equal(t, uint64(5), a.blobCheckedTo)
 	require.Equal(t, uint64(5), mxBlobRetirementGapSlot.GetValueUint64())
 
-	fileLost, asked = false, nil
+	lost = map[uint64]bool{3: true}
+	complete, err = a.blobSegmentComplete(tx, 0, 8, blobCount)
+	require.NoError(t, err)
+	require.False(t, complete, "the gap at slot 5 is filled, but the file of slot 3 is lost")
+	require.Equal(t, uint64(3), mxBlobRetirementGapSlot.GetValueUint64())
+
+	lost, asked = nil, nil
 	complete, err = a.blobSegmentComplete(tx, 0, 8, blobCount)
 	require.NoError(t, err)
 	require.True(t, complete)
-	require.Equal(t, uint64(5), asked[0], "the scan resumes at the last known gap")
+	require.Equal(t, uint64(3), asked[0], "the scan resumes at the last known gap")
 	require.Zero(t, mxBlobRetirementGapSlot.GetValueUint64())
 
 	asked = nil
@@ -991,11 +997,11 @@ func TestBlobSegmentCompleteScansFilesAndResumesAtTheGap(t *testing.T) {
 	require.Equal(t, uint64(8), asked[0], "the next segment starts above a gap that has retired")
 
 	a.blobBackfilled.Store(true)
-	fileLost, asked = true, nil
+	lost, asked = map[uint64]bool{5: true}, nil
 	complete, err = a.blobSegmentComplete(tx, 0, 8, blobCount)
 	require.NoError(t, err)
-	require.True(t, complete)
-	require.Empty(t, asked, "a finished backfill skips the scan")
+	require.False(t, complete, "a finished backfill does not make a lost file stored")
+	require.Equal(t, uint64(5), mxBlobRetirementGapSlot.GetValueUint64())
 }
 
 func TestBlobRetirementGapIsReported(t *testing.T) {
@@ -1011,4 +1017,19 @@ func TestBlobRetirementGapIsReported(t *testing.T) {
 
 	a.reportBlobRetirementGap(10_000, 12_345, time.Unix(1_000, 0).Add(blobRetirementGapLogInterval))
 	require.Equal(t, 2, strings.Count(buf.String(), "gapSlot="))
+}
+
+func TestCanonicalHeadCapIsReportedOncePerInterval(t *testing.T) {
+	var buf bytes.Buffer
+	logger := log.New()
+	logger.SetHandler(log.StreamHandler(&buf, log.LogfmtFormat()))
+	a := &Antiquary{logger: logger}
+
+	start := time.Unix(1_000, 0)
+	a.reportCanonicalHeadCap(9_998, 10_000, start)
+	a.reportCanonicalHeadCap(9_998, 10_000, start.Add(10*time.Minute-time.Second))
+	require.Equal(t, 1, strings.Count(buf.String(), "canonicalHead="), "the log is rate limited to once per 10 minutes")
+
+	a.reportCanonicalHeadCap(9_998, 10_000, start.Add(10*time.Minute))
+	require.Equal(t, 2, strings.Count(buf.String(), "canonicalHead="))
 }

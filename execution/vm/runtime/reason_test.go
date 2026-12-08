@@ -61,7 +61,7 @@ func recordingTracer(nonceEvents *[]nonceChangeEvent, codeEvents *[]codeChangeEv
 	}
 }
 
-// newTestIBS creates a fresh IntraBlockState backed by a temporary DB,
+// newTestIBS creates a fresh TransactionState backed by a temporary DB,
 // with the given tracing hooks wired into both the IBS and the returned
 // Config. The tx and shared-domains lifecycles are registered with
 // t.Cleanup, so callers do not need to roll back or close them manually.
@@ -78,12 +78,12 @@ func newTestIBS(t *testing.T, tracer *tracing.Hooks) *Config {
 	require.NoError(t, err)
 	t.Cleanup(sd.Close)
 
-	ibs := state.New(state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
-	ibs.SetHooks(tracer)
+	ts := state.New(state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
+	ts.SetHooks(tracer)
 
 	cfg := new(Config)
 	setDefaults(cfg)
-	cfg.State = ibs
+	cfg.State = ts
 	cfg.EVMConfig.Tracer = tracer
 	return cfg
 }
@@ -271,7 +271,7 @@ func TestCodeChangeUnspecifiedOnSetup(t *testing.T) {
 	cfg := newTestIBS(t, tracer)
 	defer cfg.State.Close()
 
-	_, _, err := Execute(code, nil, cfg, t.TempDir())
+	_, _, err := Execute(code, nil, cfg)
 	require.NoError(t, err)
 
 	// The setup SetCode in runtime.Execute must produce CodeChangeUnspecified.
@@ -282,7 +282,7 @@ func TestCodeChangeUnspecifiedOnSetup(t *testing.T) {
 }
 
 // TestReasonRoundTripThroughIBS checks that nonce and code change reasons reach
-// tracer hooks unchanged through IntraBlockState. The caller's choice of reason
+// tracer hooks unchanged through TransactionState. The caller's choice of reason
 // is outside this test's scope.
 func TestReasonRoundTripThroughIBS(t *testing.T) {
 	t.Run("nonce reasons", func(t *testing.T) {

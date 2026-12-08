@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"math"
 	"math/rand"
 	"path/filepath"
@@ -30,9 +31,11 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/config3"
@@ -47,20 +50,21 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
+	v2 "github.com/erigontech/erigon/execution/commitment/v2"
 	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/internal/commitmenttest"
 )
 
-var unboundedFinalityCtx = execfinality.NewContext(math.MaxUint64, math.MaxUint64, 0, false, rawdbv3.TxNums)
+const collateAll = uint64(math.MaxUint64)
 
 func TestAggregatorV3_RestartOnFiles(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
 	}
-
-	t.Parallel()
 
 	logger := log.New()
 	stepSize := uint64(100)
@@ -82,7 +86,7 @@ func TestAggregatorV3_RestartOnFiles(t *testing.T) {
 	rnd := newRnd(0)
 	keys := make([][]byte, txs)
 
-	hph := commitment.NewHexPatriciaHashed(1, nil, commitment.DefaultTrieConfig())
+	hph := v2.NewHexPatriciaHashed(1, nil, commitment.DefaultTrieConfig())
 
 	for txNum := uint64(1); txNum <= txs; txNum++ {
 		addr, loc := make([]byte, length.Addr), make([]byte, length.Hash)
@@ -110,12 +114,17 @@ func TestAggregatorV3_RestartOnFiles(t *testing.T) {
 		keys[txNum-1] = append(addr, loc...) //nolint:makezero
 
 		if (txNum+1)%stepSize == 0 {
-			trieState, err := hph.EncodeCurrentState(nil)
-			require.NoError(t, err)
-			cs := commitmentdb.NewCommitmentState(txNum, 0, trieState)
-			encodedState, err := cs.Encode()
-			require.NoError(t, err)
-			err = domains.DomainPut(kv.CommitmentDomain, tx, commitmentdb.KeyCommitmentState, encodedState, txNum, nil)
+			var encodedState []byte
+			if statecfg.ExperimentalCommitmentV3 {
+				encodedState, err = commitment.EncodeCommitmentV3State(empty.RootHash[:], 0, txNum)
+				require.NoError(t, err)
+			} else {
+				trieState, err := hph.EncodeCurrentState(nil)
+				require.NoError(t, err)
+				encodedState, err = commitmentdb.NewCommitmentState(txNum, 0, trieState).Encode()
+				require.NoError(t, err)
+			}
+			err = domains.DomainPut(kv.CommitmentDomain, tx, commitmenttest.StateKey(), encodedState, txNum, nil)
 			require.NoError(t, err)
 		}
 	}
@@ -130,7 +139,7 @@ func TestAggregatorV3_RestartOnFiles(t *testing.T) {
 	err = tx.Commit()
 	require.NoError(t, err)
 
-	err = agg.BuildFiles(db, txs, unboundedFinalityCtx)
+	err = agg.BuildFiles(db, txs, collateAll)
 	require.NoError(t, err)
 
 	agg.Close()
@@ -302,7 +311,8 @@ func TestAggregatorV3_Merge(t *testing.T) {
 	}
 
 	t.Parallel()
-	db, agg, _ := testDbAndAggregatorv3(t, t.TempDir(), 10)
+	const stepSize = uint64(10)
+	db, agg, _ := testDbAndAggregatorv3(t, t.TempDir(), stepSize)
 
 	rwTx, err := db.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
@@ -319,6 +329,12 @@ func TestAggregatorV3_Merge(t *testing.T) {
 		commKey1 = []byte("someCommKey")
 		commKey2 = []byte("otherCommKey")
 	)
+
+	// One account, two versions in distinct steps: after pruning only the merged
+	// history file and its inverted index can serve the older version.
+	probeKey := make([]byte, length.Addr)
+	copy(probeKey, "probe-account")
+	probeOlder := accounts.SerialiseV3(&accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash})
 
 	// keys are encodings of numbers 1..31
 	// each key changes value on every txNum which is multiple of the key
@@ -346,6 +362,12 @@ func TestAggregatorV3_Merge(t *testing.T) {
 
 		err = domains.DomainPut(kv.StorageDomain, rwTx, composite(addr, loc), []byte{addr[0], loc[0]}, txNum, nil)
 		require.NoError(t, err)
+
+		if txNum == 1 || txNum == stepSize+1 {
+			probe := accounts.Account{Nonce: txNum, CodeHash: accounts.EmptyCodeHash}
+			err = domains.DomainPut(kv.AccountsDomain, rwTx, probeKey, accounts.SerialiseV3(&probe), txNum, nil)
+			require.NoError(t, err)
+		}
 
 		var v [8]byte
 		binary.BigEndian.PutUint64(v[:], txNum)
@@ -375,25 +397,29 @@ func TestAggregatorV3_Merge(t *testing.T) {
 	err = rwTx.Commit()
 	require.NoError(t, err)
 
-	mustSeeFile := func(files []string, folderName, fileNameWithoutVersion string) bool { // file-version agnostic
-		for _, f := range files {
-			if strings.HasPrefix(f, folderName) && strings.HasSuffix(f, fileNameWithoutVersion) {
-				return true
-			}
+	pathWithoutVersion := func(path string) string {
+		folder, file, _ := strings.Cut(path, "/")
+		_, name, ok := strings.Cut(file, "-")
+		if !ok {
+			return path
 		}
-		return false
+		return folder + "/" + name
 	}
 
+	snapDir := agg.Dirs().Snap
 	onChangeCalls, onDelCalls := 0, 0
+	published := map[string]struct{}{}
+	retiredAt := map[string]int{}
 	agg.OnFilesChange(func(newFiles []string) {
 		if len(newFiles) == 0 {
 			return
 		}
 
 		onChangeCalls++
-		if onChangeCalls == 1 {
-			mustSeeFile(newFiles, "domain", "accounts.0-64.kv")
-			require.False(t, filepath.IsAbs(newFiles[0])) // expecting non-absolute paths (relative as of snapshots dir)
+		for _, path := range newFiles {
+			assert.False(t, filepath.IsAbs(path))
+			assert.FileExists(t, filepath.Join(snapDir, path))
+			published[pathWithoutVersion(path)] = struct{}{}
 		}
 	}, func(deletedFiles []string) {
 		if len(deletedFiles) == 0 {
@@ -401,17 +427,23 @@ func TestAggregatorV3_Merge(t *testing.T) {
 		}
 
 		onDelCalls++
-		if onDelCalls == 1 {
-			mustSeeFile(deletedFiles, "history", "accounts.0-1.v")
-			mustSeeFile(deletedFiles, "accessor", "accounts.0-1.vi")
-			require.False(t, filepath.IsAbs(deletedFiles[0])) // expecting non-absolute paths (relative as of snapshots dir)
+		for _, path := range deletedFiles {
+			assert.False(t, filepath.IsAbs(path))
+			retiredAt[pathWithoutVersion(path)] = onDelCalls
 		}
 	})
 
-	err = agg.BuildFiles(db, txs, unboundedFinalityCtx)
+	err = agg.BuildFiles(db, txs, collateAll)
 	require.NoError(t, err)
-	require.Equal(t, 6, onChangeCalls)
-	require.Equal(t, 7, onDelCalls)
+	require.Contains(t, published, "domain/accounts.0-64.kv")
+	require.Contains(t, retiredAt, "accessor/accounts.0-1.vi")
+	for step := range txs / stepSize {
+		item := fmt.Sprintf("accounts.%d-%d", step, step+1)
+		historyPath, indexPath := "history/"+item+".v", "idx/"+item+".ef"
+		require.Contains(t, retiredAt, historyPath)
+		require.Contains(t, retiredAt, indexPath)
+		require.Equal(t, retiredAt[historyPath], retiredAt[indexPath], item)
+	}
 
 	{ // prune
 		rwTx, err = db.BeginTemporalRw(t.Context())
@@ -443,6 +475,11 @@ func TestAggregatorV3_Merge(t *testing.T) {
 	v, _, err = roTx.GetLatest(kv.CommitmentDomain, commKey2, kv.GetLatestOptions{})
 	require.NoError(t, err)
 	require.Equal(t, otherMaxWrite, binary.BigEndian.Uint64(v))
+
+	probeVal, ok, err := roTx.HistorySeek(kv.AccountsDomain, probeKey, stepSize)
+	require.NoError(t, err)
+	require.True(t, ok, "older probe account version")
+	require.Equal(t, probeOlder, probeVal)
 }
 
 func TestAggregatorV3_PruneSmallBatches(t *testing.T) {
@@ -510,7 +547,7 @@ func TestAggregatorV3_PruneSmallBatches(t *testing.T) {
 	err = tx.Commit()
 	require.NoError(t, err)
 
-	err = agg.BuildFiles(db, maxTx, unboundedFinalityCtx)
+	err = agg.BuildFiles(db, maxTx, collateAll)
 	require.NoError(t, err)
 
 	buildTx, err := db.BeginTemporalRw(t.Context())
@@ -621,7 +658,7 @@ func TestSharedDomain_CommitmentKeyReplacement(t *testing.T) {
 	require.NoError(t, err)
 
 	//t.Logf("expected hash: %x", expectedHash)
-	err = agg.BuildFiles(db, stepSize*16, unboundedFinalityCtx)
+	err = agg.BuildFiles(db, stepSize*16, collateAll)
 	require.NoError(t, err)
 
 	err = rwTx.Commit()
@@ -712,7 +749,7 @@ func TestAggregatorV3_MergeValTransform(t *testing.T) {
 	err = rwTx.Commit()
 	require.NoError(t, err)
 
-	err = agg.BuildFiles(db, txs, unboundedFinalityCtx)
+	err = agg.BuildFiles(db, txs, collateAll)
 	require.NoError(t, err)
 
 	rwTx, err = db.BeginTemporalRw(t.Context())
@@ -773,12 +810,16 @@ func testAggregatorV3BuildFilesWithFinalityContext(t *testing.T, buildFiles2 boo
 	require.NoError(t, err)
 	err = tx.Commit()
 	require.NoError(t, err)
-	finalityCtx := execfinality.NewContext(blocks, 0, 5, true, rawdbv3.TxNums)
+	var collateToTxNum uint64
+	require.NoError(t, tdb.View(ctx, func(tx kv.Tx) (err error) {
+		collateToTxNum, err = execfinality.CollateToTxNum(ctx, tx, rawdbv3.TxNums, execfinality.RetireToBlock(blocks, 0, 5, true))
+		return err
+	}))
 	if buildFiles2 {
-		err = agg.BuildFiles2(ctx, tdb, 0, kv.Step(txnNums/agg.StepSize()), finalityCtx, true)
+		err = agg.BuildFiles2(ctx, tdb, 0, kv.Step(txnNums/agg.StepSize()), collateToTxNum, true)
 		agg.WaitForFiles()
 	} else {
-		err = agg.BuildFiles(tdb, txnNums, finalityCtx)
+		err = agg.BuildFiles(tdb, txnNums, collateToTxNum)
 	}
 	require.NoError(t, err)
 	require.Equal(t, uint64(12), agg.EndTxNumMinimax())
@@ -864,6 +905,9 @@ func generateSharedDomainsUpdatesForTx(t *testing.T, domains *execctx.SharedDoma
 		key, existed := getKey()
 
 		r := rnd.IntN(101)
+		if (r <= 33 || r > 80) && len(key) > length.Addr {
+			key = key[:length.Addr]
+		}
 		switch {
 		case r <= 33:
 			acc := accounts.Account{

@@ -81,6 +81,22 @@ var handlerChainFixtures [clparams.ElectraVersion + 1]struct {
 	err    error
 }
 
+func testNetworkConfig() *clparams.NetworkConfig {
+	return &clparams.NetworkConfig{GossipMaxSize: clparams.NetworkConfigs[chainspec.MainnetChainID].GossipMaxSize}
+}
+
+// selectCurrentHead publishes the memoized head state as the selected head, as fork choice does
+// after choosing it. The stall gates fail closed without a matching selection.
+func selectCurrentHead(syncedData synced_data.SyncedData) {
+	manager, ok := syncedData.(*synced_data.SyncedDataManager)
+	if !ok {
+		return
+	}
+	if root, slot, ok := manager.StateHead(); ok {
+		manager.OnSelectedHead(root, slot)
+	}
+}
+
 func setupTestingHandler(t *testing.T, v clparams.StateVersion, logger log.Logger, useRealSyncDataMgr bool) (db kv.RwDB, blocks []*cltypes.SignedBeaconBlock, f afero.Fs, preState, postState *state.CachingBeaconState, h *ApiHandler, opPool pool.OperationsPool, syncedData synced_data.SyncedData, fcu *mock_services2.ForkChoiceStorageMock, vp *validator_params.ValidatorParams) {
 	ctrl := gomock.NewController(t)
 	bcfg := clparams.MainnetBeaconConfig
@@ -117,8 +133,10 @@ func setupTestingHandler(t *testing.T, v clparams.StateVersion, logger log.Logge
 	bcfg.InitializeForkSchedule()
 
 	if useRealSyncDataMgr {
-		syncedData = synced_data.NewSyncedDataManager(&bcfg, true)
-		require.NoError(t, syncedData.OnHeadState(postState))
+		manager := synced_data.NewSyncedDataManager(&bcfg, true)
+		require.NoError(t, manager.OnHeadState(postState))
+		selectCurrentHead(manager)
+		syncedData = manager
 	} else {
 		syncedData = sync_mock_services.NewMockSyncedData(ctrl)
 	}
@@ -226,7 +244,7 @@ func setupTestingHandler(t *testing.T, v clparams.StateVersion, logger log.Logge
 	syncCommitteeMessagesService.EXPECT().MarkPublished(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 
 	syncContributionService.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, subnetID *uint64, msg *services.SignedContributionAndProofForGossip) error {
-		return h.syncMessagePool.AddSyncContribution(postState, msg.SignedContributionAndProof.Message.Contribution)
+		return h.syncMessagePool.AddSyncContribution(msg.SignedContributionAndProof.Message.Contribution)
 	}).AnyTimes()
 	aggregateAndProofsService.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, subnetID *uint64, msg *services.SignedAggregateAndProofForGossip) error {
 		opPool.AttestationsPool.Insert(msg.SignedAggregateAndProof.Message.Aggregate.Signature, msg.SignedAggregateAndProof.Message.Aggregate)
@@ -254,7 +272,7 @@ func setupTestingHandler(t *testing.T, v clparams.StateVersion, logger log.Logge
 	vp = validator_params.NewValidatorParams()
 	h = NewApiHandler(
 		logger,
-		&clparams.NetworkConfig{},
+		testNetworkConfig(),
 		ethClock,
 		&bcfg,
 		db,
@@ -293,6 +311,6 @@ func setupTestingHandler(t *testing.T, v clparams.StateVersion, logger log.Logge
 		nil,
 		nil,
 	) // TODO: add tests
-	h.Init()
+	h.o.Do(h.init)
 	return
 }

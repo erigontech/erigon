@@ -79,6 +79,7 @@ type DB struct {
 	// blockFiles: block snapshots, the peer of stateFiles. Nil for state-only
 	// tools; a tx from such a DB pins no view and panics on any block read.
 	blockFiles *blocksnapshots.RoSnapshots
+	closeOnce  sync.Once // a concurrent second Close must wait for the first: MDBX Close returns at once for it
 }
 
 // New wires the temporal DB over a raw kv.RwDB, its state aggregator, and the
@@ -265,10 +266,15 @@ func (db *DB) UpdateNosync(ctx context.Context, f func(tx kv.RwTx) error) error 
 }
 
 func (db *DB) Close() {
-	if db.stateFiles != nil {
-		db.stateFiles.Close()
-	}
-	db.RwDB.Close()
+	db.closeOnce.Do(func() {
+		if db.stateFiles != nil {
+			db.stateFiles.StopMaintenance()
+		}
+		db.RwDB.Close() // refuses new txs and waits for open ones, which may read state files
+		if db.stateFiles != nil {
+			db.stateFiles.Close()
+		}
+	})
 }
 
 func (db *DB) OnFilesChange(onChange, onDel kv.OnFilesChange) {
@@ -427,8 +433,8 @@ func (tx *Tx) LockDBInRam() error {
 	return nil
 }
 
-// DistributeCursors forwards to the underlying mdbx engine. Like DeleteRange, it
-// fails loud on a non-mdbx inner rather than silently degrading (none exists today).
+// DistributeCursors forwards to the underlying mdbx engine.
+// It fails loud on a non-mdbx inner rather than silently degrading (none exists today).
 func (tx *Tx) DistributeCursors(table string, from []byte, n int) ([][]byte, error) {
 	if s, ok := tx.Tx.(kv.DBWithDistributionSupport); ok {
 		return s.DistributeCursors(table, from, n)
@@ -458,15 +464,6 @@ func (tx *RwTx) WarmupDB(force bool) error {
 		return mdbxTx.WarmupDB(force)
 	}
 	return nil
-}
-
-func (tx *RwTx) DeleteRange(table string, from, to []byte) (uint64, error) {
-	if dr, ok := tx.RwTx.(kv.HasDeleteRange); ok {
-		return dr.DeleteRange(table, from, to)
-	}
-	// No non-mdbx temporal backend exists (mdbx's native range-delete is used
-	// above); fail loud rather than carry an unexercised, DupSort-unsafe emulation.
-	return 0, fmt.Errorf("DeleteRange not supported by %T", tx.RwTx)
 }
 
 func (tx *RwTx) LockDBInRam() error {
@@ -781,20 +778,20 @@ func (db *DB) MaxPrunableStepsBacklog() uint64 {
 	return db.stateFiles.MaxPrunableStepsBacklog()
 }
 
-func (db *DB) BuildFiles(toTxNum uint64, finalityCtx kv.FinalityContext) error {
-	return db.stateFiles.BuildFiles(db, toTxNum, finalityCtx)
+func (db *DB) BuildFiles(toTxNum, collateToTxNum uint64) error {
+	return db.stateFiles.BuildFiles(db, toTxNum, collateToTxNum)
 }
 
-func (db *DB) BuildFiles2(ctx context.Context, fromStep, toStep kv.Step, finalityCtx kv.FinalityContext, doMerge bool) error {
-	return db.stateFiles.BuildFiles2(ctx, db, fromStep, toStep, finalityCtx, doMerge)
+func (db *DB) BuildFiles2(ctx context.Context, fromStep, toStep kv.Step, collateToTxNum uint64, doMerge bool) error {
+	return db.stateFiles.BuildFiles2(ctx, db, fromStep, toStep, collateToTxNum, doMerge)
 }
 
-func (db *DB) BuildFilesInBackground(finalityCtx kv.FinalityContext) chan struct{} {
+func (db *DB) BuildFilesInBackground(collateToTxNum uint64) chan struct{} {
 	toTxNum := db.stateFiles.EndTxNumMinimax() + db.stateFiles.StepSize()
-	return db.stateFiles.BuildFilesInBackground(db, toTxNum, finalityCtx)
+	return db.stateFiles.BuildFilesInBackground(db, toTxNum, collateToTxNum)
 }
 
-func (db *DB) CollateAndPrune(ctx context.Context, pruneFn func(tx kv.TemporalRwTx) (kv.FinalityContext, error)) (bool, <-chan struct{}, error) {
+func (db *DB) CollateAndPrune(ctx context.Context, pruneFn func(tx kv.TemporalRwTx) (uint64, error)) (bool, <-chan struct{}, error) {
 	return db.stateFiles.CollateAndPrune(ctx, db, pruneFn)
 }
 

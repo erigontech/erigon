@@ -19,26 +19,48 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
+	"github.com/erigontech/erigon/cmd/utils/cmdtest"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
 )
 
 func TestNewStateTestSharedDomainsUsesParallelCommitment(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db, tx := temporaltest.NewTestTx(t)
 	sd, err := newStateTestSharedDomains(db, tx)
 	require.NoError(t, err)
 	t.Cleanup(sd.Close)
 
 	require.Equal(t, commitment.VariantParallelHexPatricia, sd.GetCommitmentCtx().Trie().Variant())
+}
+
+// erigon logs its env overrides while its packages initialize, before a
+// runner sets up logging. They must stay off stdout, which carries only the
+// results.
+func TestEnvOverrideWarningsStayOffStdout(t *testing.T) {
+	tt := cmdtest.NewTestCmd(t, nil)
+	tt.Env = []string{"ERIGON_MERGE_THROTTLE_MS=0"}
+	tt.Run("evm-test", "statetest", "--jsonout", filepath.Join("testdata", "statetest.json"))
+	stdout := tt.Output()
+	tt.WaitExit()
+	require.Equal(t, 0, tt.ExitStatus())
+
+	var results []testResult
+	require.NoError(t, json.Unmarshal(stdout, &results), string(stdout))
+	require.NotEmpty(t, results)
+	require.Contains(t, tt.StderrText(), "ERIGON_MERGE_THROTTLE_MS")
 }
 
 // Batch mode reuses one scratch DB for every file on stdin, so a subtest's
@@ -66,6 +88,38 @@ func TestStateTestBatchModeIsolatesFiles(t *testing.T) {
 		want = append(want, alone[f]...)
 	}
 	require.Equal(t, want, got)
+}
+
+// Parallel workers write their traces to one stream. A logger keeps the state of a test between its
+// hooks, so each worker needs its own: the trace must have the lines of a sequential run, in any order.
+func TestStateTestParallelTraceMatchesSequential(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("testdata", "statetest.json"))
+	require.NoError(t, err)
+	dir := t.TempDir()
+	for i := range 8 {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("statetest%d.json", i)), src, 0o644))
+	}
+	trace := func(workers string) []string {
+		tt := cmdtest.NewTestCmd(t, nil)
+		tt.Run("evm-test", "statetest", "--json", "--nomemory", "--noreturndata", "--workers", workers, dir)
+		tt.Output()
+		tt.WaitExit()
+		require.Zero(t, tt.ExitStatus())
+		var steps []string
+		for line := range strings.Lines(tt.StderrText()) {
+			if strings.HasPrefix(line, `{"pc"`) {
+				steps = append(steps, line)
+			}
+		}
+		slices.Sort(steps)
+		return steps
+	}
+	want, got := trace("1"), trace("4")
+	require.NotEmpty(t, want)
+	require.Len(t, got, len(want))
+	for i := range want {
+		require.Equal(t, want[i], got[i], "sorted step line %d", i)
+	}
 }
 
 // runStateTestBatch feeds files to `statetest` on stdin and decodes the

@@ -92,7 +92,7 @@ func (s *Server) WebsocketHandler(allowedOrigins []string, jwtSecret []byte, com
 		// the HTTP handler goroutine blocks inside ServeCodecWithContext until the
 		// connection closes.
 		ctx := kv.WithNonBlockingAcquire(r.Context())
-		s.ServeCodecWithContext(ctx, codec, 0)
+		s.ServeCodecWithContext(ctx, codec)
 	})
 }
 

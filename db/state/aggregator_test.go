@@ -236,6 +236,7 @@ func Test_helper_decodeAccountv3Bytes(t *testing.T) {
 }
 
 func TestAggregator_CheckDependencyHistoryII(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	stepSize := uint64(10)
 	db, agg := testDbAndAggregatorv3(t, stepSize)
 
@@ -294,6 +295,7 @@ func TestAggregator_CheckDependencyHistoryII(t *testing.T) {
 }
 
 func TestAggregator_CheckDependencyBtwnDomains(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	stepSize := uint64(10)
 	// testDbAggregatorWithNoFiles(t,  stepSize * 32, &testAggConfig{
 	// 	stepSize:                         10,
@@ -524,7 +526,7 @@ func generateCommitmentHistoryAndIndexFiles(t *testing.T, dirs datadir.Dirs, ran
 // empty files for steps S..S+k-1 that the merge later combined with
 // preverified inputs to advertise phantom coverage.
 func TestAggregator_BuildFiles_GapRefuses(t *testing.T) {
-	t.Parallel()
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	// generate* helpers hardcode stepSize=10; keep our aggregator consistent.
 	const stepSize = uint64(10)
 	db, agg := testDbAndAggregatorv3(t, stepSize)
@@ -545,7 +547,7 @@ func TestAggregator_BuildFiles_GapRefuses(t *testing.T) {
 	// Ask the aggregator to build up through step 11.
 	// With the guard, step=5 (files cover 0..5), firstInDB=10, firstInDB>step
 	// → refuse. No new accounts file gets produced.
-	require.NoError(t, agg.BuildFiles(asTemporalRoDB(db), 11*stepSize, unboundedFinalityCtx))
+	require.NoError(t, agg.BuildFiles(db, 11*stepSize, collateAll))
 
 	// Only the pre-existing file v1.0-accounts.0-5.kv should be present.
 	files, err := dir.ListFiles(dirs.SnapDomain, ".kv")
@@ -574,7 +576,7 @@ func TestAggregator_BuildFiles_EmptyStepOK(t *testing.T) {
 
 	// BuildFiles must not refuse — the guard's `step > 0` clause should let
 	// this through.
-	require.NoError(t, agg.BuildFiles(asTemporalRoDB(db), 2*stepSize, unboundedFinalityCtx))
+	require.NoError(t, agg.BuildFiles(db, 2*stepSize, collateAll))
 }
 
 // putHistoryKey inserts a single (txNumBE, key) pair into the domain's
@@ -590,6 +592,7 @@ func putHistoryKey(t *testing.T, db kv.RwDB, table string, txNum uint64, k []byt
 }
 
 func TestAggregator_CommitmentHistoryOnlyMerge(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	// Regression: when commitment values are already merged (values.needMerge=false) but history
 	// is not, the old aggregator.mergeFiles called commitmentValTransformDomain with a zero
 	// MergeRange, causing "failed to create commitment value transformer: file
@@ -730,6 +733,7 @@ func TestCommitmentMergeNeedsTransform(t *testing.T) {
 // range-alignment hold. It reads each file's version through the visible-files layer and must
 // report referencing independently of the live write flag (set off here on purpose).
 func TestCommitmentVisibleFilesReferenced(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	check := func(t *testing.T, ver version.Version, want bool) {
 		t.Helper()
 		stepSize := uint64(10)
@@ -859,18 +863,17 @@ func testAggregatorPrune(t *testing.T, db kv.RwDB, agg *Aggregator) {
 }
 
 func TestAggregator_PruneKeepsDomainWithoutFiles(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db, agg := testAggregatorWithStateFilesOnly(t)
 	tbl := agg.d[kv.ReceiptDomain].ValuesTable
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		v := make([]byte, 8, 9)
-		binary.BigEndian.PutUint64(v, ^uint64(1)) // step 1
-		return tx.Put(tbl, []byte("receiptKey"), append(v, 0x42))
+		return tx.Put(tbl, valsKey(nil, []byte("receiptKey"), 1), []byte{0x42})
 	}))
 
 	testAggregatorPrune(t, db, agg)
 
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		v, err := tx.GetOne(tbl, []byte("receiptKey"))
+		v, err := tx.GetOne(tbl, valsKey(nil, []byte("receiptKey"), 1))
 		require.NoError(t, err)
 		require.NotEmpty(t, v)
 		return nil
@@ -878,6 +881,7 @@ func TestAggregator_PruneKeepsDomainWithoutFiles(t *testing.T) {
 }
 
 func TestAggregator_PruneKeepsInvertedIndexWithoutFiles(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db, agg := testAggregatorWithStateFilesOnly(t)
 	ii := agg.searchII(kv.LogAddrIdx)
 	var txKey [8]byte
@@ -958,7 +962,7 @@ func TestAggregatorOpenFolderOpensAccessors(t *testing.T) {
 }
 
 func TestAggregatorOpenFolderHidesDataOnlyDomainFile(t *testing.T) {
-	t.Parallel()
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db, agg := testDbAndAggregatorv3(t, 10)
 	ranges := []testFileRange{{0, 1}, {1, 2}, {2, 3}}
 	generateAccountsFile(t, agg.Dirs(), ranges)

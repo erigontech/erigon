@@ -192,7 +192,7 @@ func TestMemStore_CursorWriteDuringIteration(t *testing.T) {
 
 func TestMemStore_DupSort(t *testing.T) {
 	s := newMemStore()
-	table := kv.TblAccountVals // known dupsort table
+	table := kv.TblAccountHistoryVals // known dupsort table
 
 	// Insert multiple values for same key
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val1")))
@@ -237,7 +237,7 @@ func TestMemStore_DupSort(t *testing.T) {
 
 func TestMemStore_DupSortSeekBothRange(t *testing.T) {
 	s := newMemStore()
-	table := kv.TblAccountVals
+	table := kv.TblAccountHistoryVals
 
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val1")))
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val3")))
@@ -259,7 +259,7 @@ func TestMemStore_DupSortSeekBothRange(t *testing.T) {
 
 func TestMemStore_DupSortFirstLastDup(t *testing.T) {
 	s := newMemStore()
-	table := kv.TblAccountVals
+	table := kv.TblAccountHistoryVals
 
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val1")))
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val2")))
@@ -286,7 +286,7 @@ func TestMemStore_DupSortFirstLastDup(t *testing.T) {
 
 func TestMemStore_DupSortDelete(t *testing.T) {
 	s := newMemStore()
-	table := kv.TblAccountVals
+	table := kv.TblAccountHistoryVals
 
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val1")))
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val2")))
@@ -477,11 +477,137 @@ func TestMemStore_DeleteCurrent(t *testing.T) {
 	v, err := s.GetOne("test", []byte("B"))
 	require.NoError(t, err)
 	assert.Nil(t, v)
+
+	k, v, err := c.Next()
+	require.NoError(t, err)
+	require.Equal(t, []byte("C"), k)
+	require.Equal(t, []byte("3"), v)
+}
+
+func TestMemStore_MoveAfterDelete(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		key       string
+		value     string
+		move      func(*memStoreCursor) ([]byte, []byte, error)
+		wantKey   string
+		wantValue string
+	}{
+		{"next duplicate", "A", "2", (*memStoreCursor).NextDup, "A", "3"},
+		{"next distinct key", "A", "2", (*memStoreCursor).NextNoDup, "B", "1"},
+		{"previous", "A", "2", (*memStoreCursor).Prev, "A", "1"},
+		{"previous from last", "B", "1", (*memStoreCursor).Prev, "A", "3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newMemStore()
+			for _, pair := range [][2]string{{"A", "1"}, {"A", "2"}, {"A", "3"}, {"B", "1"}} {
+				require.NoError(t, s.Put(kv.TblAccountHistoryVals, []byte(pair[0]), []byte(pair[1])))
+			}
+			c := s.newCursor(kv.TblAccountHistoryVals)
+			defer c.Close()
+			k, v, err := c.SeekBothExact([]byte(tc.key), []byte(tc.value))
+			require.NoError(t, err)
+			require.Equal(t, []byte(tc.key), k)
+			require.Equal(t, []byte(tc.value), v)
+			require.NoError(t, c.DeleteCurrent())
+			k, v, err = tc.move(c)
+			require.NoError(t, err)
+			require.Equal(t, []byte(tc.wantKey), k)
+			require.Equal(t, []byte(tc.wantValue), v)
+		})
+	}
+}
+
+func TestMemStore_NextDupPastLastDuplicate(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		key       string
+		value     string
+		delete    bool
+		then      func(*memStoreCursor) ([]byte, []byte, error)
+		wantKey   string
+		wantValue string
+	}{
+		{"current", "A", "3", false, (*memStoreCursor).Current, "A", "3"},
+		{"next", "A", "3", false, (*memStoreCursor).Next, "B", "1"},
+		{"next distinct key", "A", "3", false, (*memStoreCursor).NextNoDup, "B", "1"},
+		{"next after delete", "A", "3", true, (*memStoreCursor).Next, "B", "1"},
+		{"next distinct key after delete", "A", "3", true, (*memStoreCursor).NextNoDup, "B", "1"},
+		{"previous from last", "B", "2", false, (*memStoreCursor).Prev, "B", "1"},
+		{"previous after deleting last", "B", "2", true, (*memStoreCursor).Prev, "B", "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newMemStore()
+			for _, pair := range [][2]string{{"A", "1"}, {"A", "2"}, {"A", "3"}, {"B", "1"}, {"B", "2"}} {
+				require.NoError(t, s.Put(kv.TblAccountHistoryVals, []byte(pair[0]), []byte(pair[1])))
+			}
+			c := s.newCursor(kv.TblAccountHistoryVals)
+			defer c.Close()
+			_, _, err := c.SeekBothExact([]byte(tc.key), []byte(tc.value))
+			require.NoError(t, err)
+			if tc.delete {
+				require.NoError(t, c.DeleteCurrent())
+			}
+			k, v, err := c.NextDup()
+			require.NoError(t, err)
+			require.Nil(t, k)
+			require.Nil(t, v)
+			k, v, err = tc.then(c)
+			require.NoError(t, err)
+			require.Equal(t, []byte(tc.wantKey), k)
+			require.Equal(t, []byte(tc.wantValue), v)
+		})
+	}
+}
+
+func TestMemStore_CurrentAfterDelete(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		table     string
+		key       string
+		value     string
+		wantKey   []byte
+		wantValue []byte
+	}{
+		{"next entry", kv.TblAccountHistoryVals, "A", "2", []byte("A"), []byte("3")},
+		{"next key", kv.TblAccountHistoryVals, "A", "3", []byte("B"), []byte("1")},
+		{"last entry", kv.TblAccountHistoryVals, "B", "1", nil, nil},
+		{"non-dupsort", kv.HeaderNumber, "A", "3", []byte("B"), []byte("1")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newMemStore()
+			pairs := [][2]string{{"A", "1"}, {"A", "2"}, {"A", "3"}, {"B", "1"}}
+			if tc.table == kv.HeaderNumber {
+				pairs = [][2]string{{"A", "3"}, {"B", "1"}}
+			}
+			for _, pair := range pairs {
+				require.NoError(t, s.Put(tc.table, []byte(pair[0]), []byte(pair[1])))
+			}
+			c := s.newCursor(tc.table)
+			defer c.Close()
+			k, v, err := c.SeekExact([]byte(tc.key))
+			require.NoError(t, err)
+			for err == nil && k != nil && string(v) != tc.value {
+				k, v, err = c.Next()
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.value, string(v))
+			require.NoError(t, c.DeleteCurrent())
+			k, v, err = c.Current()
+			require.NoError(t, err)
+			require.Equal(t, tc.wantKey, k)
+			require.Equal(t, tc.wantValue, v)
+			k, v, err = c.Next()
+			require.NoError(t, err)
+			require.Equal(t, tc.wantKey, k)
+			require.Equal(t, tc.wantValue, v)
+		})
+	}
 }
 
 func TestMemStore_DeleteExact(t *testing.T) {
 	s := newMemStore()
-	table := kv.TblAccountVals // dupsort
+	table := kv.TblAccountHistoryVals // dupsort
 
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val1")))
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val2")))
@@ -739,7 +865,7 @@ func TestMemStore_ConcurrentRangeAndWrite(t *testing.T) {
 
 func TestMemStore_ConcurrentDupSort(t *testing.T) {
 	s := newMemStore()
-	table := kv.TblAccountVals // dupsort table
+	table := kv.TblAccountHistoryVals // dupsort table
 
 	// Pre-populate
 	for i := range 10 {
@@ -781,4 +907,27 @@ func TestMemStore_ConcurrentDupSort(t *testing.T) {
 	})
 
 	wg.Wait()
+}
+
+func TestMemStore_DeleteCurrentAfterDelete(t *testing.T) {
+	for _, table := range []string{kv.TblAccountHistoryVals, kv.HeaderNumber} {
+		t.Run(table, func(t *testing.T) {
+			s := newMemStore()
+			for _, k := range []string{"A", "B", "C"} {
+				require.NoError(t, s.Put(table, []byte(k), []byte("1")))
+			}
+			c := s.newCursor(table)
+			defer c.Close()
+			_, _, err := c.SeekExact([]byte("A"))
+			require.NoError(t, err)
+			require.NoError(t, c.DeleteCurrent())
+			require.NoError(t, c.DeleteCurrent())
+			k, _, err := c.Current()
+			require.NoError(t, err)
+			require.Equal(t, []byte("C"), k)
+			k, _, err = c.First()
+			require.NoError(t, err)
+			require.Equal(t, []byte("C"), k)
+		})
+	}
 }

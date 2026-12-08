@@ -19,7 +19,8 @@ package stagedsync
 import (
 	"slices"
 
-	"github.com/erigontech/erigon/common/empty"
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -87,14 +88,25 @@ func (cc *commitmentCalculator) accumulateTouched(writes state.WriteSetView, bas
 			address, slot := a.Value(), k.Value()
 			plainKey := slices.Concat(address[:], slot[:])
 			m[k] = cc.touchHash(plainKey)
-			if cc.prefetchFn != nil {
-				cc.prefetchFn(plainKey)
+			if cc.branchPrefetch == nil {
+				if cc.prefetchFn != nil {
+					cc.prefetchFn(plainKey)
+				}
+			} else if !cc.balBlock {
+				cc.queueBranch(cc.touchedAccounts[a], m[k])
 			}
 		}
 	}
 }
 
 func (cc *commitmentCalculator) touchHash(plainKey []byte) []byte {
+	if cc.branchPrefetch != nil {
+		if len(plainKey) > length.Addr {
+			plainKey = plainKey[length.Addr:]
+		}
+		hash := crypto.Keccak256Hash(plainKey)
+		return hash[:]
+	}
 	if cc.hashAtFold {
 		return nil
 	}
@@ -114,9 +126,21 @@ func (cc *commitmentCalculator) addTouchedAccount(a accounts.Address, base state
 			cc.baseErr = err
 		}
 	}
-	if cc.prefetchFn != nil {
-		cc.prefetchFn(address[:])
+	if cc.branchPrefetch == nil {
+		if cc.prefetchFn != nil {
+			cc.prefetchFn(address[:])
+		}
+	} else if !cc.balBlock {
+		cc.queueBranch(cc.touchedAccounts[a], nil)
 	}
+}
+
+func (cc *commitmentCalculator) queueBranch(account, slot []byte) {
+	it := prefetchItem{account: [32]byte(account)}
+	if slot != nil {
+		it.slot, it.storage = [32]byte(slot), true
+	}
+	cc.branchPrefetch.add(it)
 }
 
 // emitTouched writes one commitment Update per touched key, reading each final value
@@ -130,51 +154,33 @@ func (cc *commitmentCalculator) emitTouched(view *state.VersionMapView, updates 
 	}
 	for addr, hashed := range cc.touchedAccounts {
 		address := addr.Value()
-		var u commitment.Update
-		acc, ok, wasDeleted := view.GetAccount(addr)
-		if ok {
-			u = commitment.Update{
-				Flags:    commitment.BalanceUpdate | commitment.NonceUpdate | commitment.CodeUpdate,
-				Balance:  acc.Balance,
-				Nonce:    acc.Nonce,
-				CodeHash: acc.CodeHash.Value(),
-			}
-			if acc.CodeHash.IsEmpty() {
-				u.CodeHash = empty.CodeHash
-			}
-		} else {
-			u = commitment.Update{Flags: commitment.DeleteUpdate, CodeHash: empty.CodeHash, DeleteStorageSubtree: true}
-		}
-		if _, ok := cc.storageReset[addr]; ok {
-			u.DeleteStorageSubtree = true
-		}
-		if wasDeleted {
-			at, _ := view.DestroyedAt(addr)
-			if wiped, ok := cc.wipedAt[addr]; !ok || wiped != at {
-				u.DeleteStorageSubtree = true
-			}
-			cc.wipedAt[addr] = at
-		}
+		u := cc.accountUpdate(view, addr)
 		updates.TouchPlainKeyDirectHashed(string(address[:]), hashed, &u)
 	}
 	for addr, slots := range cc.touchedStorage {
 		address := addr.Value()
 		for slot, hashed := range slots {
 			slotVal := slot.Value()
-			var u commitment.Update
-			val, ok := view.GetStorage(addr, slot)
-			if ok && !val.IsZero() {
-				vBytes := val.Bytes()
-				u.Flags = commitment.StorageUpdate
-				u.StorageLen = int8(len(vBytes))
-				copy(u.Storage[:], vBytes)
-			} else {
-				u.Flags = commitment.DeleteUpdate
-			}
+			u := view.StorageUpdate(addr, slot)
 			updates.TouchPlainKeyDirectHashed(string(address[:])+string(slotVal[:]), hashed, &u)
 		}
 	}
 	return view.Err()
+}
+
+func (cc *commitmentCalculator) accountUpdate(view *state.VersionMapView, addr accounts.Address) commitment.Update {
+	u, wasDeleted := view.AccountUpdate(addr)
+	if _, ok := cc.storageReset[addr]; ok {
+		u.DeleteStorageSubtree = true
+	}
+	if wasDeleted {
+		at, _ := view.DestroyedAt(addr)
+		if wiped, ok := cc.wipedAt[addr]; !ok || wiped != at {
+			u.DeleteStorageSubtree = true
+		}
+		cc.wipedAt[addr] = at
+	}
+	return u
 }
 
 func (cc *commitmentCalculator) setBlockBase(vm *state.VersionMap, base state.StateReader) {
@@ -192,14 +198,26 @@ func (cc *commitmentCalculator) foldView(vm *state.VersionMap, lastTxNum uint64,
 	return vm.View(lastTxNum, base)
 }
 
+// cachedAccountReader serves accounts from a map before its base reader. With fill set it also stores
+// what it reads; only a map that no other reader shares may be filled.
 type cachedAccountReader struct {
 	state.StateReader
 	accounts map[accounts.Address]*accounts.Account
+	fill     bool
+}
+
+// newMemoAccountReader caches every successful read from base, including an absent account.
+func newMemoAccountReader(base state.StateReader) *cachedAccountReader {
+	return &cachedAccountReader{StateReader: base, accounts: map[accounts.Address]*accounts.Account{}, fill: true}
 }
 
 func (r *cachedAccountReader) ReadAccountData(addr accounts.Address) (*accounts.Account, error) {
 	if acc, ok := r.accounts[addr]; ok {
 		return acc, nil
 	}
-	return r.StateReader.ReadAccountData(addr)
+	acc, err := r.StateReader.ReadAccountData(addr)
+	if err == nil && r.fill {
+		r.accounts[addr] = acc
+	}
+	return acc, err
 }

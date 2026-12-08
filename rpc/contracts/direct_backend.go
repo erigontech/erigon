@@ -38,10 +38,10 @@ import (
 var _ bind.ContractBackend = DirectBackend{}
 
 type DirectBackend struct {
-	api jsonrpc.EthAPI
+	api *jsonrpc.APIImpl
 }
 
-func NewDirectBackend(api jsonrpc.EthAPI) DirectBackend {
+func NewDirectBackend(api *jsonrpc.APIImpl) DirectBackend {
 	return DirectBackend{
 		api: api,
 	}
@@ -49,19 +49,19 @@ func NewDirectBackend(api jsonrpc.EthAPI) DirectBackend {
 
 func (b DirectBackend) CodeAt(ctx context.Context, account common.Address, blockNum *uint256.Int) ([]byte, error) {
 	blockNrOrHash := BlockNumArg(blockNum)
-	return b.api.GetCode(ctx, account, &blockNrOrHash)
+	return jsonrpc.CodeBytes(b.api, ctx, account, &blockNrOrHash)
 }
 
 func (b DirectBackend) CallContract(ctx context.Context, callMsg bind.CallMsg, blockNum *uint256.Int) ([]byte, error) {
 	blockNumberOrHash := BlockNumArg(blockNum)
 	blockNumberOrHashRef := &blockNumberOrHash
 
-	return b.api.Call(ctx, CallArgsFromCallMsg(callMsg), blockNumberOrHashRef, nil, nil)
+	return jsonrpc.CallBytes(b.api, ctx, CallArgsFromCallMsg(callMsg), blockNumberOrHashRef)
 }
 
 func (b DirectBackend) PendingCodeAt(ctx context.Context, account common.Address) ([]byte, error) {
 	blockNrOrHash := PendingBlockNumArg()
-	return b.api.GetCode(ctx, account, &blockNrOrHash)
+	return jsonrpc.CodeBytes(b.api, ctx, account, &blockNrOrHash)
 }
 
 func (b DirectBackend) PendingNonceAt(ctx context.Context, account common.Address) (uint64, error) {
@@ -122,10 +122,11 @@ func (b DirectBackend) SendTransaction(ctx context.Context, txn types.Transactio
 }
 
 func (b DirectBackend) FilterLogs(ctx context.Context, query bind.FilterQuery) ([]types.Log, error) {
-	rpcLogs, err := b.api.GetLogs(ctx, filters.FilterCriteria(query))
+	found, err := b.api.GetLogs(ctx, filters.FilterCriteria(query))
 	if err != nil {
 		return nil, err
 	}
+	rpcLogs := found.Logs
 
 	res := make([]types.Log, len(rpcLogs))
 

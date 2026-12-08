@@ -644,7 +644,7 @@ func (c *AuRa) Prepare(chain rules.ChainHeaderReader, header *types.Header) erro
 	//return nil
 }
 
-func (c *AuRa) rewriteBytecode(blockNum uint64, state *state.IntraBlockState) error {
+func (c *AuRa) rewriteBytecode(blockNum uint64, state *state.TransactionState) error {
 	for addressValue, rewrittenCode := range c.cfg.RewriteBytecode[blockNum] {
 		address := accounts.InternAddress(addressValue)
 		if err := state.SetCode(address, rewrittenCode, tracing.CodeChangeUnspecified); err != nil {
@@ -655,7 +655,7 @@ func (c *AuRa) rewriteBytecode(blockNum uint64, state *state.IntraBlockState) er
 }
 
 func (c *AuRa) Initialize(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header,
-	state *state.IntraBlockState, syscallCustom rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
+	state *state.TransactionState, syscallCustom rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
 ) error {
 	blockNum := header.Number.Uint64()
 
@@ -711,7 +711,7 @@ func (c *AuRa) Initialize(config *chain.Config, chain rules.ChainHeaderReader, h
 	return nil
 }
 
-func (c *AuRa) applyRewards(header *types.Header, state *state.IntraBlockState, syscall rules.SystemCall) error {
+func (c *AuRa) applyRewards(header *types.Header, state *state.TransactionState, syscall rules.SystemCall) error {
 	rewards, err := c.CalculateRewards(nil, header, nil, syscall)
 	if err != nil {
 		return err
@@ -725,7 +725,7 @@ func (c *AuRa) applyRewards(header *types.Header, state *state.IntraBlockState, 
 }
 
 // word `signal epoch` == word `pending epoch`
-func (c *AuRa) Finalize(config *chain.Config, header *types.Header, state *state.IntraBlockState,
+func (c *AuRa) Finalize(config *chain.Config, header *types.Header, state *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
 	chain rules.ChainReader, syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
@@ -776,7 +776,7 @@ func (c *AuRa) IsSystemTransaction(tx types.Transaction, header *types.Header) (
 	return false, nil
 }
 
-func (c *AuRa) ApplySystemTx(tx types.Transaction, ibs *state.IntraBlockState, header *types.Header) error {
+func (c *AuRa) ApplySystemTx(tx types.Transaction, ibs *state.TransactionState, header *types.Header) error {
 	return nil
 }
 
@@ -873,11 +873,11 @@ func allHeadersUntil(chain rules.ChainHeaderReader, from *types.Header, to commo
 	return out
 }
 
-//func (c *AuRa) check_epoch_end(cc *chain.Config, header *types.Header, state *state.IntraBlockState, txs []types.Transaction, uncles []*types.Header, syscall rules.SystemCall) {
+//func (c *AuRa) check_epoch_end(cc *chain.Config, header *types.Header, state *state.TransactionState, txs []types.Transaction, uncles []*types.Header, syscall rules.SystemCall) {
 //}
 
 // FinalizeAndAssemble implements rules.Engine
-func (c *AuRa) FinalizeAndAssemble(config *chain.Config, header *types.Header, state *state.IntraBlockState, txs types.Transactions, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain rules.ChainReader, syscall rules.SystemCall, call rules.Call, logger log.Logger) (*types.Block, types.FlatRequests, error) {
+func (c *AuRa) FinalizeAndAssemble(config *chain.Config, header *types.Header, state *state.TransactionState, txs types.Transactions, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain rules.ChainReader, syscall rules.SystemCall, call rules.Call, logger log.Logger) (*types.Block, types.FlatRequests, error) {
 	_, err := c.Finalize(config, header, state, uncles, receipts, withdrawals, chain, syscall, false, logger)
 	if err != nil {
 		return nil, nil, err

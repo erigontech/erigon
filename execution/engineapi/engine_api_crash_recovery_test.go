@@ -45,8 +45,6 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	"github.com/erigontech/erigon/execution/abi/bind"
-	"github.com/erigontech/erigon/execution/commitment"
-	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	enginetypes "github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/engineapi/engineapitester"
 	"github.com/erigontech/erigon/execution/execmodule"
@@ -55,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state/contracts"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/internal/commitmenttest"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -70,7 +69,7 @@ type crashRecoveryRequest struct {
 	ControlAddress string
 	Point          execmodule.StateTransitionPoint
 	Deadline       time.Time
-	Canonical      []*engineapitester.MockClPayload
+	Canonical      []*engineapitester.MockClPayload // Empty when catch-up is the node's first forkchoice.
 	Replacement    []*engineapitester.MockClPayload
 	CatchupCycle   int // One-based catch-up cycle; zero selects tip-mode crash windows.
 	Downloaded     []crashRecoveryBlock
@@ -363,9 +362,9 @@ func readCrashRecoveryTx(t *testing.T, tx kv.TemporalTx) crashRecoveryState {
 		state.StageProgress[stage], err = stages.GetStageProgress(tx, stage)
 		require.NoError(t, err)
 	}
-	encoded, _, err := tx.GetLatest(kv.CommitmentDomain, commitmentdb.KeyCommitmentState, kv.GetLatestOptions{})
+	encoded, _, err := tx.GetLatest(kv.CommitmentDomain, commitmenttest.StateKey(), kv.GetLatestOptions{})
 	require.NoError(t, err)
-	root, blockNum, txNum, err := commitment.HexTrieExtractStateRoot(encoded)
+	txNum, blockNum, root, err := commitmenttest.DecodeState(encoded)
 	require.NoError(t, err)
 	state.StateRoot, state.CommitmentBlock, state.CommitmentTx = common.BytesToHash(root), blockNum, txNum
 	require.LessOrEqual(t, blockNum, lastBlock, "commitment must have a canonical block")
@@ -536,26 +535,28 @@ func runUnwindCrashChild(t *testing.T) {
 		}()
 		return response
 	}
-	t.Log("importing the canonical chain")
-	insertCrashRecoveryPayloads(ctx, t, eat, request.Canonical)
-	canonicalPublished := transitions.hold(t, execmodule.StateTransitionOverlayPublished, 1)
-	canonicalCleared := transitions.hold(t, execmodule.StateTransitionOverlayCleared, 1)
-	canonicalResponse := startForkchoice(request.Canonical[len(request.Canonical)-1].ExecutionPayload.BlockHash)
-	// Force the early response to arrive while persistence is still blocked.
-	// Only this FCU's clear event allows the replacement barrier to be armed.
-	t.Log("waiting for the canonical FCU's early response")
-	select {
-	case err := <-canonicalResponse:
-		require.NoError(t, err, "canonical FCU before overlay publication")
-	case <-ctx.Done():
-		t.Fatalf("canonical FCU did not respond before commit: %v", ctx.Err())
+	if len(request.Canonical) > 0 {
+		t.Log("importing the canonical chain")
+		insertCrashRecoveryPayloads(ctx, t, eat, request.Canonical)
+		canonicalPublished := transitions.hold(t, execmodule.StateTransitionOverlayPublished, 1)
+		canonicalCleared := transitions.hold(t, execmodule.StateTransitionOverlayCleared, 1)
+		canonicalResponse := startForkchoice(request.Canonical[len(request.Canonical)-1].ExecutionPayload.BlockHash)
+		// Force the early response to arrive while persistence is still blocked.
+		// Only this FCU's clear event allows the replacement barrier to be armed.
+		t.Log("waiting for the canonical FCU's early response")
+		select {
+		case err := <-canonicalResponse:
+			require.NoError(t, err, "canonical FCU before overlay publication")
+		case <-ctx.Done():
+			t.Fatalf("canonical FCU did not respond before commit: %v", ctx.Err())
+		}
+		t.Log("waiting for canonical overlay publication")
+		require.NoError(t, waitCrashRecoveryTransition(ctx, canonicalPublished, nil, true), "canonical FCU after its early response")
+		canonicalPublished.release()
+		t.Log("waiting for canonical overlay teardown")
+		require.NoError(t, waitCrashRecoveryTransition(ctx, canonicalCleared, nil, true), "canonical FCU after overlay publication")
+		canonicalCleared.release()
 	}
-	t.Log("waiting for canonical overlay publication")
-	require.NoError(t, waitCrashRecoveryTransition(ctx, canonicalPublished, nil, true), "canonical FCU after its early response")
-	canonicalPublished.release()
-	t.Log("waiting for canonical overlay teardown")
-	require.NoError(t, waitCrashRecoveryTransition(ctx, canonicalCleared, nil, true), "canonical FCU after overlay publication")
-	canonicalCleared.release()
 
 	t.Log("importing the replacement chain")
 	var boundary *stateTransitionHold
@@ -665,13 +666,13 @@ func (request crashRecoveryRequest) validateMode() error {
 func killAtUnwindBoundary(t *testing.T, request crashRecoveryRequest) {
 	t.Helper()
 	require.NoError(t, request.validateMode())
-	require.NotEmpty(t, request.Canonical)
-	canonicalHead := request.Canonical[len(request.Canonical)-1].ExecutionPayload.BlockNumber
 	if request.CatchupCycle > 0 {
 		require.Empty(t, request.Replacement, "catch-up imports use only the downloaded blocks")
 		require.NotEmpty(t, request.Downloaded)
 	} else {
+		require.NotEmpty(t, request.Canonical)
 		require.NotEmpty(t, request.Replacement)
+		canonicalHead := request.Canonical[len(request.Canonical)-1].ExecutionPayload.BlockNumber
 		replacementHead := request.Replacement[len(request.Replacement)-1].ExecutionPayload.BlockNumber
 		require.LessOrEqual(t, replacementHead, canonicalHead, "the replacement FCU must stay in tip mode, without catch-up commits")
 	}

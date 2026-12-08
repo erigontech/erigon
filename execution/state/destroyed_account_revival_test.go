@@ -33,11 +33,11 @@ import (
 
 var amsterdamRules = &chain.Rules{IsAmsterdam: true, IsSpuriousDragon: true}
 
-func newAmsterdamIBS(reader *accountStateReader, vm *VersionMap, txIdx int) *IntraBlockState {
-	ibs := NewWithVersionMap(reader, vm)
-	ibs.SetTxContext(1, txIdx)
-	ibs.SetVersion(0)
-	return ibs
+func newAmsterdamIBS(reader *accountStateReader, vm *VersionMap, txIdx int) *TransactionState {
+	ts := NewWithVersionMap(reader, vm)
+	ts.WithTxContext(1, txIdx)
+	ts.SetVersion(0)
+	return ts
 }
 
 // destroyThenRecreate runs two txs serially: tx 0 CREATE2-deploys addr with a
@@ -64,10 +64,10 @@ func destroyThenRecreate(t *testing.T, reader *accountStateReader, addr accounts
 	destroyed, err := destroyer.Selfdestruct(addr, true)
 	require.NoError(t, err)
 	require.True(t, destroyed)
-	require.NoError(t, destroyer.FinalizeTx(amsterdamRules, NewNoopWriter()))
+	destroyer.EndTransaction()
 	destroyWrites := finalizedWrites(t, destroyer, amsterdamRules)
 	t.Cleanup(destroyWrites.ReleaseAndReset)
-	vm.FlushVersionedWrites(destroyWrites, true)
+	vm.FlushWrites(destroyWrites, true)
 
 	recreator := newAmsterdamIBS(reader, vm, 1)
 	t.Cleanup(recreator.Close)
@@ -78,7 +78,7 @@ func destroyThenRecreate(t *testing.T, reader *accountStateReader, addr accounts
 	require.NoError(t, recreator.CreateAccount(addr, true))
 	require.NoError(t, recreator.SetNonce(addr, 1, tracing.NonceChangeNewContract))
 	require.NoError(t, recreator.SetCode(addr, code, tracing.CodeChangeContractCreation))
-	require.NoError(t, recreator.FinalizeTx(amsterdamRules, NewNoopWriter()))
+	recreator.EndTransaction()
 	recreateWrites := finalizedWrites(t, recreator, amsterdamRules)
 	t.Cleanup(recreateWrites.ReleaseAndReset)
 
@@ -95,9 +95,9 @@ func destroyThenRecreate(t *testing.T, reader *accountStateReader, addr accounts
 	return destroyWrites, recreateWrites, changes
 }
 
-func validateReads(vm *VersionMap, ibs *IntraBlockState, txIdx int) VersionValidity {
+func validateReads(vm *VersionMap, ts *TransactionState, txIdx int) VersionValidity {
 	io := NewVersionedIO(txIdx + 1)
-	io.RecordReads(Version{TxIndex: txIdx}, ibs.VersionedReads())
+	io.RecordReads(Version{TxIndex: txIdx}, ts.Reads())
 	return vm.ValidateVersion(txIdx, io, validateEqualVersion, true, "")
 }
 
@@ -115,29 +115,39 @@ func TestEIP8246_RecreationSeededByFieldCellsReadsAsAlive(t *testing.T) {
 	destroyWrites, recreateWrites, changes := destroyThenRecreate(t, reader, addr, code)
 
 	vm := NewVersionMap(changes)
-	vm.FlushVersionedWrites(destroyWrites, true)
-	ibs := newAmsterdamIBS(reader, vm, 2)
-	defer ibs.Close()
+	vm.FlushWrites(destroyWrites, true)
+	ts := newAmsterdamIBS(reader, vm, 2)
+	defer ts.Close()
 
-	exists, err := ibs.Exist(addr)
+	exists, err := ts.Exist(addr)
 	require.NoError(t, err)
 	require.True(t, exists)
-	empty, err := ibs.Empty(addr)
+	empty, err := ts.Empty(addr)
 	require.NoError(t, err)
 	require.False(t, empty)
-	hash, err := ibs.GetCodeHash(addr)
+	hash, err := ts.GetCodeHash(addr)
 	require.NoError(t, err)
 	require.Equal(t, codeHash, hash)
-	nonce, err := ibs.GetNonce(addr)
+	nonce, err := ts.GetNonce(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), nonce)
 
-	resolved, err := ibs.ResolveCode(addr)
+	// The whole-account interpreter must agree with the per-field live reads above:
+	// a recreate visible only through the BAL nonce/code cells reads as a present,
+	// fresh account, not absent on the destroy's stale balance ValueDeleted.
+	view, err := vm.ApplyView(2, reader).ReadAccountData(addr)
+	require.NoError(t, err)
+	require.NotNil(t, view, "interpreter must read the field-cell recreate as present")
+	require.Equal(t, uint64(1), view.Nonce)
+	require.Equal(t, codeHash, view.CodeHash)
+	require.True(t, view.Balance.IsZero(), "destroyed balance is gone; the recreate starts fresh")
+
+	resolved, err := ts.ResolveCode(addr, true)
 	require.NoError(t, err)
 	require.Equal(t, code, resolved.Bytes)
-	require.NoError(t, ibs.TouchAccount(addr))
+	require.NoError(t, ts.TouchAccount(addr))
 
-	vm.FlushVersionedWrites(recreateWrites, true)
+	vm.FlushWrites(recreateWrites, true)
 	rerun := newAmsterdamIBS(reader, vm, 2)
 	defer rerun.Close()
 	exists, err = rerun.Exist(addr)
@@ -161,23 +171,20 @@ func TestConsumedAbsenceOutlivesRecreationFlush(t *testing.T) {
 	destroyWrites, recreateWrites, _ := destroyThenRecreate(t, reader, addr, []byte{0x60, 0x01})
 
 	vm := NewVersionMap(nil)
-	vm.FlushVersionedWrites(destroyWrites, true)
-	ibs := newAmsterdamIBS(reader, vm, 2)
-	defer ibs.Close()
+	vm.FlushWrites(destroyWrites, true)
+	ts := newAmsterdamIBS(reader, vm, 2)
+	defer ts.Close()
 
-	empty, err := ibs.Empty(addr)
+	empty, err := ts.Empty(addr)
 	require.NoError(t, err)
 	require.True(t, empty)
 
-	vm.FlushVersionedWrites(recreateWrites, true)
+	vm.FlushWrites(recreateWrites, true)
 
-	exists, err := ibs.Exist(addr)
+	exists, err := ts.Exist(addr)
 	require.NoError(t, err)
 	require.False(t, exists, "the record fallback must not revive an address this tx already read as absent")
-	so, err := ibs.getStateObject(addr, true)
-	require.NoError(t, err)
-	require.Nil(t, so)
-	require.Equal(t, VersionInvalid, validateReads(vm, ibs, 2))
+	require.Equal(t, VersionInvalid, validateReads(vm, ts, 2))
 }
 
 // A reverted EIP-8246 balance-preserving self-destruct projects the original contract.
@@ -192,17 +199,17 @@ func TestEIP8246PreserveSelfDestructRevert(t *testing.T) {
 	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &base}}
 
 	vm := NewVersionMap(nil)
-	ibs := newAmsterdamIBS(reader, vm, 0)
-	t.Cleanup(ibs.Close)
+	ts := newAmsterdamIBS(reader, vm, 0)
+	t.Cleanup(ts.Close)
 
-	snap := ibs.PushSnapshot()
-	destroyed, err := ibs.Selfdestruct(addr, true) // preserveBalance = EIP-8246 no-burn
+	snap := ts.PushSnapshot()
+	destroyed, err := ts.Selfdestruct(addr, true) // preserveBalance = EIP-8246 no-burn
 	require.NoError(t, err)
 	require.True(t, destroyed)
-	ibs.RevertToSnapshot(snap, nil)
+	ts.RevertToSnapshot(snap, nil)
 
-	require.NoError(t, ibs.FinalizeTx(amsterdamRules, NewNoopWriter()))
-	vm.FlushVersionedWrites(finalizedWrites(t, ibs, amsterdamRules), true)
+	ts.EndTransaction()
+	vm.FlushWrites(finalizedWrites(t, ts, amsterdamRules), true)
 
 	acc, ok, _ := vm.View(1, reader).GetAccount(addr)
 	require.True(t, ok)
@@ -230,7 +237,7 @@ func TestCommittedFallbackDependsOnInFlightDestruct(t *testing.T) {
 		h.valStatus = status
 		return h
 	}
-	vm.FlushVersionedWrites(newWriteSet(
+	vm.FlushWrites(newWriteSet(
 		&VersionedWrite[*accounts.Account]{WriteHeader: header(AddressPath, ValueChanged), Val: &accounts.Account{CodeHash: accounts.EmptyCodeHash, Root: empty.RootHash}},
 		&VersionedWrite[bool]{WriteHeader: header(SelfDestructPath, ValueChanged), Val: true},
 		&VersionedWrite[uint256.Int]{WriteHeader: header(BalancePath, ValueDeleted)},
@@ -239,14 +246,14 @@ func TestCommittedFallbackDependsOnInFlightDestruct(t *testing.T) {
 	// supply the dependency instead.
 	flushing := &flushOnReadReader{accountStateReader: reader, onRead: func() { redestruct(vm, addr, 0) }}
 
-	ibs := NewWithVersionMap(flushing, vm)
-	ibs.SetTxContext(1, 1)
-	ibs.SetVersion(0)
-	defer ibs.Close()
-	_, err := ibs.Exist(addr)
+	ts := NewWithVersionMap(flushing, vm)
+	ts.WithTxContext(1, 1)
+	ts.SetVersion(0)
+	defer ts.Close()
+	_, err := ts.Exist(addr)
 	require.NoError(t, err)
 	require.Nil(t, flushing.onRead, "the flush must land inside the committed read")
-	require.Equal(t, 0, ibs.DepTxIndex())
+	require.Equal(t, 0, ts.DepTxIndex())
 }
 
 // flushOnReadReader runs onRead once, inside the committed account read.
@@ -271,30 +278,30 @@ func TestWipedFieldOutcomeDependsOnInFlightDestruct(t *testing.T) {
 	}
 	// A validated destruct can still be re-run, and the re-run's flush puts it back in flight.
 	backInFlight := func(vm *VersionMap, ws *WriteSet) {
-		vm.FlushVersionedWrites(ws, false)
+		vm.FlushWrites(ws, false)
 		vm.MarkWritesValidated(ws, func(accounts.Address) bool { return false })
-		vm.FlushVersionedWrites(ws, false)
+		vm.FlushWrites(ws, false)
 	}
 	t.Run("absent", func(t *testing.T) {
 		vm := NewVersionMap(nil)
 		backInFlight(vm, destruct(0))
 
-		ibs := newAmsterdamIBS(newAccountStateReader(addr), vm, 1)
-		defer ibs.Close()
-		require.Equal(t, outcomeReturnZero, wipedFieldOutcome(ibs, addr))
-		require.Equal(t, 0, ibs.DepTxIndex())
+		ts := newAmsterdamIBS(newAccountStateReader(addr), vm, 1)
+		defer ts.Close()
+		require.Equal(t, outcomeReturnZero, wipedFieldOutcome(ts, addr))
+		require.Equal(t, 0, ts.DepTxIndex())
 	})
 	t.Run("revived", func(t *testing.T) {
 		vm := NewVersionMap(nil)
-		vm.FlushVersionedWrites(destruct(0), true)
+		vm.FlushWrites(destruct(0), true)
 		revival := &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 1}}, Val: *uint256.NewInt(5)}
 		revival.valStatus = ValueChanged
-		vm.FlushVersionedWrites(newWriteSet(revival), true)
+		vm.FlushWrites(newWriteSet(revival), true)
 		backInFlight(vm, destruct(2))
 
-		ibs := newAmsterdamIBS(newAccountStateReader(addr), vm, 3)
-		defer ibs.Close()
-		require.Equal(t, outcomeReturnEmpty, wipedFieldOutcome(ibs, addr))
-		require.Equal(t, 2, ibs.DepTxIndex())
+		ts := newAmsterdamIBS(newAccountStateReader(addr), vm, 3)
+		defer ts.Close()
+		require.Equal(t, outcomeReturnEmpty, wipedFieldOutcome(ts, addr))
+		require.Equal(t, 2, ts.DepTxIndex())
 	})
 }

@@ -2,52 +2,60 @@ package state
 
 import (
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-// TestVersionMapWriteView_ValuesFromMap proves the wrapper sources its account
-// values from the versionMap floor (the validated single source of truth), not
-// from the key-set WriteSet: a stale value in the key-set must be overridden by
-// the versionMap's value, and the yielded VersionedWrite must not be a pointer
-// into the map.
-func TestVersionMapWriteView_ValuesFromMap(t *testing.T) {
+// Balance and nonce come from the finalized key-set, so the view neither waits for
+// the version-map entry lock nor yields a differing cell at txIdx.
+func TestVersionMapWriteView_BalanceNonceSkipEntryLock(t *testing.T) {
 	t.Parallel()
-
 	const txIdx = 4
-	addr := getAddress(1)
-
-	// key-set carries STALE values (what a raw WriteSet copy might hold).
+	addr := getAddress(7)
+	v := Version{TxIndex: txIdx}
 	keys := &WriteSet{}
-	keys.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath}, Val: *uint256.NewInt(1)})
-	keys.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 1})
-
-	// versionMap holds the VALIDATED values at txIdx.
+	keys.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: v}, Val: *uint256.NewInt(250)})
+	keys.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: v}, Val: 9})
 	vm := NewVersionMap(nil)
-	writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: txIdx}, *uint256.NewInt(250), true)
-	writeFor(vm, addr, NoncePath, accounts.NilKey, Version{TxIndex: txIdx}, uint64(9), true)
-
+	vm.FlushWrites(keys, true)
+	writeFor(vm, addr, BalancePath, accounts.NilKey, v, *uint256.NewInt(1), true)
+	writeFor(vm, addr, NoncePath, accounts.NilKey, v, uint64(1), true)
 	view := NewVersionMapWriteView(keys, vm, txIdx)
 
-	gotBal := false
-	for a, vw := range view.Balances() {
-		require.Equal(t, addr, a)
-		require.Equal(t, *uint256.NewInt(250), vw.Val, "balance must come from the versionMap, not the stale key-set")
-		gotBal = true
+	e := vm.load(addr)
+	e.mu.Lock()
+	done := make(chan struct{})
+	var bal uint256.Int
+	var nonce uint64
+	go func() {
+		defer close(done)
+		for _, vw := range view.Balances() {
+			bal = vw.Val
+		}
+		for _, vw := range view.Nonces() {
+			nonce = vw.Val
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		e.mu.Unlock()
+		<-done
+		t.Fatal("balance/nonce iteration waited for the entry lock")
 	}
-	require.True(t, gotBal, "balance key should be iterated")
-
-	for _, vw := range view.Nonces() {
-		require.Equal(t, uint64(9), vw.Val, "nonce from the versionMap")
-	}
+	e.mu.Unlock()
+	require.Equal(t, *uint256.NewInt(250), bal)
+	require.Equal(t, uint64(9), nonce)
 }
 
 // TestVersionMapWriteView_FallsBackToKeySetOnMapMiss proves the wrapper is
@@ -206,7 +214,7 @@ func TestVersionMapWriteView_BalanceKeepsDeleteStamp(t *testing.T) {
 	vw.valStatus = ValueDeleted
 	flushed.SetBalance(burned, vw)
 	vm := NewVersionMap(nil)
-	vm.FlushVersionedWrites(flushed, true)
+	vm.FlushWrites(flushed, true)
 
 	seen := 0
 	for addr, vw := range NewVersionMapWriteView(keys, vm, txIdx).Balances() {
@@ -225,16 +233,16 @@ func TestWithoutVanished_CreatedAndDestroyedInTx(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xC4EA7ED"))
 	run := func(t *testing.T, reader StateReader, vm *VersionMap) *WriteSet {
 		t.Helper()
-		ibs := NewWithVersionMap(reader, vm)
-		t.Cleanup(ibs.Close)
-		ibs.SetTxContext(1, 1)
-		require.NoError(t, ibs.CreateAccount(addr, true))
-		require.NoError(t, ibs.SetNonce(addr, 1, tracing.NonceChangeNewContract))
-		require.NoError(t, ibs.SetCode(addr, []byte{0x33, 0xff}, tracing.CodeChangeContractCreation))
-		_, err := ibs.Selfdestruct(addr, false)
+		ts := NewWithVersionMap(reader, vm)
+		t.Cleanup(ts.Close)
+		ts.WithTxContext(1, 1)
+		require.NoError(t, ts.CreateAccount(addr, true))
+		require.NoError(t, ts.SetNonce(addr, 1, tracing.NonceChangeNewContract))
+		require.NoError(t, ts.SetCode(addr, []byte{0x33, 0xff}, tracing.CodeChangeContractCreation))
+		_, err := ts.Selfdestruct(addr, false)
 		require.NoError(t, err)
-		ws := finalizedWrites(t, ibs, &chain.Rules{IsSpuriousDragon: true, IsCancun: true})
-		vm.FlushVersionedWrites(ws, true)
+		ws := finalizedWrites(t, ts, &chain.Rules{IsSpuriousDragon: true, IsCancun: true})
+		vm.FlushWrites(ws, true)
 		out, err := WithoutVanished(ws, vm, 1, false, reader)
 		require.NoError(t, err)
 		return out
@@ -254,14 +262,14 @@ func TestWithoutVanished_CreatedAndDestroyedInTx(t *testing.T) {
 	funded := NewVersionMap(nil)
 	w := &WriteSet{}
 	w.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Version: Version{TxIndex: 0}}, Val: *uint256.NewInt(5)})
-	funded.FlushVersionedWrites(w, true)
+	funded.FlushWrites(w, true)
 	require.True(t, removed(run(t, &minimalStateReader{}, funded)), "an earlier tx of the block funded the address")
 
 	// Before EIP-161 an earlier tx can leave an empty account that only its AddressPath cell records.
 	empty := NewVersionMap(nil)
 	w = &WriteSet{}
 	w.SetAddress(addr, &VersionedWrite[*accounts.Account]{WriteHeader: WriteHeader{Address: addr, Path: AddressPath, Version: Version{TxIndex: 0}}, Val: &accounts.Account{CodeHash: accounts.EmptyCodeHash}})
-	empty.FlushVersionedWrites(w, true)
+	empty.FlushWrites(w, true)
 	require.True(t, removed(run(t, &minimalStateReader{}, empty)), "an earlier tx of the block left an empty account")
 }
 
@@ -271,12 +279,12 @@ func TestWithoutVanished_CreatedEmptyTouch(t *testing.T) {
 	run := func(t *testing.T, reader StateReader) *WriteSet {
 		t.Helper()
 		vm := NewVersionMap(nil)
-		ibs := NewWithVersionMap(reader, vm)
-		t.Cleanup(ibs.Close)
-		ibs.SetTxContext(1, 1)
-		require.NoError(t, ibs.TouchAccount(addr))
-		ws := finalizedWrites(t, ibs, &chain.Rules{IsSpuriousDragon: true})
-		vm.FlushVersionedWrites(ws, true)
+		ts := NewWithVersionMap(reader, vm)
+		t.Cleanup(ts.Close)
+		ts.WithTxContext(1, 1)
+		require.NoError(t, ts.TouchAccount(addr))
+		ws := finalizedWrites(t, ts, &chain.Rules{IsSpuriousDragon: true})
+		vm.FlushWrites(ws, true)
 		out, err := WithoutVanished(ws, vm, 1, false, reader)
 		require.NoError(t, err)
 		return out
@@ -356,7 +364,7 @@ func TestVersionMapWriteView_NetZeroStorageWritePublishesItsValue(t *testing.T) 
 		Val:         *uint256.NewInt(5),
 	})
 
-	vm.FlushVersionedWrites(keys, false)
+	vm.FlushWrites(keys, false)
 
 	view := NewVersionMapWriteView(keys, vm, txIdx)
 
@@ -374,4 +382,56 @@ func TestVersionMapWriteView_NetZeroStorageWritePublishesItsValue(t *testing.T) 
 		changed += len(inner)
 	}
 	require.Equal(t, 0, changed, "net-zero write is filtered from StorageChanges")
+}
+
+func TestApplyWrites_SelfDestructAfterNonceWrite(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		rules    *chain.Rules
+		preserve bool
+		balance  uint64
+	}{
+		{"account deleted", &chain.Rules{IsSpuriousDragon: true}, false, 0},
+		{"EIP-8246 keeps the balance", &chain.Rules{IsSpuriousDragon: true, IsAmsterdam: true}, true, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, tx, domains := NewTestRwTx(t)
+			addr := accounts.InternAddress(common.HexToAddress("0x5dead"))
+			av := addr.Value()
+			pre := accounts.NewAccount()
+			pre.Nonce = 1
+			pre.Balance.SetUint64(10)
+			pre.Incarnation = 1
+			domains.SetTxNum(1)
+			require.NoError(t, domains.DomainPut(kv.AccountsDomain, tx, av[:], accounts.SerialiseV3(&pre), 1, nil))
+
+			vm := NewVersionMap(nil)
+			ts := NewWithVersionMap(NewReaderV3(domains.AsGetter(tx)), vm)
+			defer ts.Close()
+			ts.WithTxContext(1, 0)
+			ts.SetVersion(0)
+			require.NoError(t, ts.SetBalance(addr, *uint256.NewInt(tc.balance), tracing.BalanceChangeUnspecified))
+			require.NoError(t, ts.SetNonce(addr, 4, tracing.NonceChangeUnspecified))
+			_, err := ts.Selfdestruct(addr, tc.preserve)
+			require.NoError(t, err)
+			ws, err := ts.FinalizedWrites(tc.rules)
+			require.NoError(t, err)
+			ts.FlushWritesToVersionMap(ws)
+
+			domains.SetTxNum(2)
+			require.NoError(t, ApplyWrites(NewVersionMapWriteView(ws, vm, 0), domains, tx, 1, 2, false))
+			enc, _, err := domains.GetLatest(kv.AccountsDomain, tx, av[:])
+			require.NoError(t, err)
+			if tc.balance == 0 {
+				require.Empty(t, enc)
+				return
+			}
+			var acc accounts.Account
+			require.NoError(t, accounts.DeserialiseV3(&acc, enc))
+			require.Zero(t, acc.Nonce)
+			require.Equal(t, tc.balance, acc.Balance.Uint64())
+		})
+	}
 }

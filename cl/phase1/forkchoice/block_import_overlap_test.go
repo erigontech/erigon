@@ -88,23 +88,23 @@ type verifiedBlockImportForkGraph struct {
 
 type overlapLightClientForkGraph struct {
 	productionTestForkGraph
-	update    *cltypes.LightClientUpdate
-	commitErr error
-	committed bool
+	update       *cltypes.LightClientUpdate
+	commitErr    error
+	commitCalled bool
 }
 
 func (g *overlapLightClientForkGraph) CommitChainSegment(segment *fork_graph.ChainSegment) (*state.CachingBeaconState, fork_graph.ChainSegmentInsertionResult, error) {
 	if g.commitErr != nil {
-		g.committed = true
+		g.commitCalled = true
 		return nil, fork_graph.LogisticError, g.commitErr
 	}
 	postState, status, err := g.productionTestForkGraph.CommitChainSegment(segment)
-	g.committed = true
+	g.commitCalled = true
 	return postState, status, err
 }
 
 func (g *overlapLightClientForkGraph) NewestLightClientUpdate() *cltypes.LightClientUpdate {
-	if g.committed {
+	if g.commitCalled {
 		return g.update
 	}
 	return nil
@@ -129,7 +129,7 @@ type overlapTestStore struct {
 	events  chan *beaconevents.EventStream
 }
 
-func newOverlapTestStore(t *testing.T, anchor *state.CachingBeaconState, engine execution_client.ExecutionEngine, serial bool) *overlapTestStore {
+func newOverlapTestStore(t testing.TB, anchor *state.CachingBeaconState, engine execution_client.ExecutionEngine, serial bool) *overlapTestStore {
 	t.Helper()
 	cfg := anchor.BeaconConfig()
 	manager := synced_data.NewSyncedDataManager(cfg, true)
@@ -335,7 +335,7 @@ func TestBlockImportOverlapPreparesDuringNewPayload(t *testing.T) {
 	require.Equal(t, wantSnapshot, gotSnapshot)
 }
 
-func TestBlockImportOverlapQueuesLightClientEventsOnCommit(t *testing.T) {
+func TestBlockImportOverlapPublishesProgressAndLightClientEventsOnCommit(t *testing.T) {
 	for _, testCase := range []struct {
 		name      string
 		commitErr error
@@ -345,7 +345,7 @@ func TestBlockImportOverlapQueuesLightClientEventsOnCommit(t *testing.T) {
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			blocks, anchor, _ := tests.GetBellatrixRandom()
-			test, block, _ := newNonBoundaryOverlapTestStore(t, blocks, anchor, newReturningEngine(t, execution_client.PayloadStatusValidated, nil), false)
+			test, block, setupRoot := newNonBoundaryOverlapTestStore(t, blocks, anchor, newReturningEngine(t, execution_client.PayloadStatusValidated, nil), false)
 			graph := &overlapLightClientForkGraph{
 				productionTestForkGraph: test.graph.(productionTestForkGraph),
 				update:                  cltypes.NewLightClientUpdate(clparams.BellatrixVersion, &clparams.MainnetBeaconConfig),
@@ -356,10 +356,14 @@ func TestBlockImportOverlapQueuesLightClientEventsOnCommit(t *testing.T) {
 			err := test.store.OnBlock(t.Context(), block, true, true, false)
 			if testCase.commitErr != nil {
 				require.ErrorIs(t, err, testCase.commitErr)
+				require.Equal(t, blocks[0].Block.Slot, test.store.HighestSeen())
+				require.Equal(t, setupRoot, test.store.HighestSeenRoot())
 			} else {
 				require.NoError(t, err)
+				require.Equal(t, block.Block.Slot, test.store.HighestSeen())
+				require.Equal(t, mustRoot(t, block), test.store.HighestSeenRoot())
 			}
-			require.True(t, graph.committed)
+			require.True(t, graph.commitCalled)
 
 			events := drainBlockImportEvents(t, test.events)
 			finalityEvents := 0
@@ -549,8 +553,9 @@ func TestBlockImportOverlapPriorEpochBlockUsesCommitTime(t *testing.T) {
 	overlapRoots = append(overlapRoots, overlapRoot)
 	publishOverlapHead(t, overlap, overlapRoot)
 
-	serial.store.OnTick((serial.store.genesisTime+nextSlot*serial.store.beaconCfg.SecondsPerSlot)*1000 + 100)
+	tickOverlapStore(serial, serialBlock)
 	require.NoError(t, serial.store.OnBlock(t.Context(), serialBlock, true, true, false))
+	serial.store.OnTick((serial.store.genesisTime+nextSlot*serial.store.beaconCfg.SecondsPerSlot)*1000 + 100)
 	serialRoot, err := serialBlock.Block.HashSSZ()
 	require.NoError(t, err)
 	serialRoots = append(serialRoots, serialRoot)
@@ -767,36 +772,61 @@ func TestBlockImportOverlapDiscardPaths(t *testing.T) {
 	}
 }
 
-// importSameRootDuplicateDuringOverlap imports a mutated copy of the overlapped block while the overlap waits in prepare.
-func importSameRootDuplicateDuringOverlap(t *testing.T, name string, mutate func(*cltypes.SignedBeaconBlock)) (*overlapTestStore, *cltypes.SignedBeaconBlock, common.Hash) {
+type parkedSameRootWaiter struct {
+	test           *overlapTestStore
+	block          *cltypes.SignedBeaconBlock
+	ownerDone      chan error
+	waiterDone     chan error
+	releasePrepare chan struct{}
+}
+
+// parkSameRootWaiter starts an overlapped import whose prepare holds until releasePrepare
+// is closed, then a same-root import of a mutated copy that parks behind it. ownerEL
+// signals that the owner reached NewPayload, and afterAdmission runs once the copy is admitted.
+func parkSameRootWaiter(t *testing.T, engine execution_client.ExecutionEngine, ownerEL <-chan struct{}, afterAdmission func(), waiterNewPayload bool, mutate func(*cltypes.SignedBeaconBlock)) *parkedSameRootWaiter {
 	t.Helper()
 	blocks, anchor, _ := tests.GetBellatrixRandom()
-	engine, entered, releaseEL := blockingEngine(t, 1, execution_client.PayloadStatusValidated, nil)
 	test, block, _ := newNonBoundaryOverlapTestStore(t, blocks, anchor, engine, false)
 	prepareEntered := make(chan struct{})
 	releasePrepare := make(chan struct{})
 	test.store.blockImportPrepareHook = func() {
 		close(prepareEntered)
-		<-releasePrepare
+		select {
+		case <-releasePrepare:
+		case <-t.Context().Done():
+		}
 	}
-	legitDone := make(chan error, 1)
-	go func() { legitDone <- test.store.OnBlock(t.Context(), block, true, true, false) }()
-	awaitSignal(t, entered, "NewPayload")
+	ownerDone := make(chan error, 1)
+	go func() { ownerDone <- test.store.OnBlock(t.Context(), block, true, true, false) }()
+	awaitSignal(t, ownerEL, "owner NewPayload")
 	awaitSignal(t, prepareEntered, "prepare")
 
 	duplicate := cloneOverlapFixture(t, block)
 	mutate(duplicate)
 	checks := signalAdmissionChecks(test)
-	duplicateDone := make(chan error, 1)
-	go func() { duplicateDone <- test.store.OnBlock(t.Context(), duplicate, true, true, false) }()
-	awaitSignal(t, checks, name+" admission")
-	close(releaseEL)
-	awaitSignal(t, checks, name+" admission after payload validation")
-	awaitSignal(t, checks, name+" post-payload admission")
-	assertOnBlockWaiting(t, test.store, duplicateDone)
-	close(releasePrepare)
-	require.NoError(t, <-legitDone)
-	require.NoError(t, <-duplicateDone)
+	waiterDone := make(chan error, 1)
+	go func() { waiterDone <- test.store.OnBlock(t.Context(), duplicate, waiterNewPayload, true, false) }()
+	awaitSignal(t, checks, "waiter admission")
+	if afterAdmission != nil {
+		afterAdmission()
+	}
+	if waiterNewPayload {
+		awaitSignal(t, checks, "waiter admission after payload validation")
+		awaitSignal(t, checks, "waiter post-payload admission")
+	}
+	assertOnBlockWaiting(t, test.store, waiterDone)
+	return &parkedSameRootWaiter{test: test, block: block, ownerDone: ownerDone, waiterDone: waiterDone, releasePrepare: releasePrepare}
+}
+
+// importSameRootDuplicateDuringOverlap imports a mutated copy of the overlapped block while the overlap waits in prepare.
+func importSameRootDuplicateDuringOverlap(t *testing.T, mutate func(*cltypes.SignedBeaconBlock)) (*overlapTestStore, *cltypes.SignedBeaconBlock, common.Hash) {
+	t.Helper()
+	engine, entered, releaseEL := blockingEngine(t, 1, execution_client.PayloadStatusValidated, nil)
+	parked := parkSameRootWaiter(t, engine, entered, func() { close(releaseEL) }, true, mutate)
+	test, block := parked.test, parked.block
+	close(parked.releasePrepare)
+	require.NoError(t, <-parked.ownerDone)
+	require.NoError(t, <-parked.waiterDone)
 
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
@@ -809,7 +839,7 @@ func importSameRootDuplicateDuringOverlap(t *testing.T, name string, mutate func
 }
 
 func TestBlockImportOverlapSameRootForgedDuplicateWaits(t *testing.T) {
-	test, block, root := importSameRootDuplicateDuringOverlap(t, "forged duplicate", func(forged *cltypes.SignedBeaconBlock) {
+	test, block, root := importSameRootDuplicateDuringOverlap(t, func(forged *cltypes.SignedBeaconBlock) {
 		forged.Signature[5] ^= 0xff
 	})
 	require.False(t, test.graph.IsBlockInvalid(root))
@@ -818,7 +848,7 @@ func TestBlockImportOverlapSameRootForgedDuplicateWaits(t *testing.T) {
 }
 
 func TestBlockImportOverlapSameRootValidDuplicateWaits(t *testing.T) {
-	importSameRootDuplicateDuringOverlap(t, "valid duplicate", func(*cltypes.SignedBeaconBlock) {})
+	importSameRootDuplicateDuringOverlap(t, func(*cltypes.SignedBeaconBlock) {})
 }
 
 func TestBlockImportOverlapAbandonReleasesSameRootWaiter(t *testing.T) {
@@ -848,6 +878,68 @@ func TestBlockImportOverlapAbandonReleasesSameRootWaiter(t *testing.T) {
 	_, hasBlock := test.graph.GetBlock(root)
 	require.True(t, hasBlock)
 	require.Len(t, drainBlockImportEvents(t, test.events), 1)
+}
+
+// A same-root waiter re-takes f.mu after the owner settles. An INVALID verdict for its
+// payload that arrived while it waited must reject it, not import it, even when the waiter
+// did not send the payload to the EL or the verdict was pruned and evicted from the caches.
+func TestBlockImportOverlapWaiterRejectsPayloadInvalidatedWhileWaiting(t *testing.T) {
+	otherRoot := func(block *cltypes.SignedBeaconBlock) { block.Block.Body.Graffiti[0] ^= 0xff }
+	for _, test := range []struct {
+		name             string
+		waiterNewPayload bool
+		mutate           func(*cltypes.SignedBeaconBlock)
+		pruneAndEvict    bool
+	}{
+		{name: "same root", waiterNewPayload: true, mutate: func(*cltypes.SignedBeaconBlock) {}},
+		{name: "same payload under another root", waiterNewPayload: true, mutate: otherRoot},
+		{name: "waiter without newPayload", mutate: otherRoot},
+		{name: "verdict pruned and evicted", waiterNewPayload: true, mutate: otherRoot, pruneAndEvict: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			statuses := []execution_client.PayloadStatus{execution_client.PayloadStatusNotValidated}
+			if test.waiterNewPayload {
+				statuses = append(statuses, execution_client.PayloadStatusNotValidated)
+			}
+			statuses = append(statuses, execution_client.PayloadStatusInvalidated)
+			var calls atomic.Int32
+			returned := make(chan struct{}, len(statuses))
+			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+			engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(len(statuses)).
+				DoAndReturn(func(context.Context, *cltypes.Eth1Block, *common.Hash, []common.Hash, []hexutil.Bytes) (execution_client.PayloadStatus, error) {
+					defer func() { returned <- struct{}{} }()
+					status := statuses[calls.Add(1)-1]
+					if status == execution_client.PayloadStatusInvalidated {
+						return status, errors.New("invalid payload")
+					}
+					return status, nil
+				})
+			parked := parkSameRootWaiter(t, engine, returned, nil, test.waiterNewPayload, func(*cltypes.SignedBeaconBlock) {})
+			env, block := parked.test, parked.block
+			root, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+
+			invalid := cloneOverlapFixture(t, block)
+			test.mutate(invalid)
+			require.ErrorIs(t, env.store.OnBlock(t.Context(), invalid, true, true, false), ErrBlockInvalid)
+			if test.pruneAndEvict {
+				env.store.pruneOptimisticPayloads()
+				env.store.mu.Lock()
+				for i := range checkpointsPerCache {
+					filler := common.Hash{0xff, byte(i >> 8), byte(i)}
+					env.store.executionPayloadStatus.Add(filler, execution_client.PayloadStatusNotValidated)
+					env.store.payloadStatusByRoot.Add(filler, execution_client.PayloadStatusNotValidated)
+				}
+				env.store.mu.Unlock()
+			}
+			close(parked.releasePrepare)
+			require.ErrorIs(t, awaitOnBlock(t, parked.ownerDone), ErrBlockInvalid)
+			require.ErrorIs(t, awaitOnBlock(t, parked.waiterDone), ErrBlockInvalid)
+			_, imported := env.graph.GetHeader(root)
+			require.False(t, imported)
+			require.True(t, env.graph.IsBlockInvalid(root))
+		})
+	}
 }
 
 func TestBlockImportOverlapWaiterInvalidatesCachedHead(t *testing.T) {
@@ -1070,7 +1162,7 @@ func TestBlockImportOverlapReadersUseSyncedHead(t *testing.T) {
 			requireStateHash(t, view, wantRoot)
 			return nil
 		}))
-		owned, err := test.store.GetOwnedStateAtBlockRoot(parentRoot)
+		owned, err := test.store.GetOwnedStateAtBlockRoot(parentRoot, nil)
 		require.NoError(t, err)
 		requireStateHash(t, owned, wantRoot)
 		called := false
@@ -1208,8 +1300,8 @@ func TestBlockImportOverlapReverseInterleavings(t *testing.T) {
 
 		serialBlocks, serialAnchor, _ := tests.GetBellatrixRandom()
 		serial, serialBlock, serialSetupRoot := newNonBoundaryOverlapTestStore(t, serialBlocks, serialAnchor, newReturningEngine(t, execution_client.PayloadStatusValidated, nil), true)
-		serial.store.OnTick((serial.store.genesisTime+(serialBlock.Block.Slot+1)*cfg.SecondsPerSlot)*1000 + 100)
 		require.NoError(t, serial.store.OnBlock(t.Context(), serialBlock, true, true, false))
+		serial.store.OnTick((serial.store.genesisTime+(serialBlock.Block.Slot+1)*cfg.SecondsPerSlot)*1000 + 100)
 		root, err := block.Block.HashSSZ()
 		require.NoError(t, err)
 		serialRoot, err := serialBlock.Block.HashSSZ()
@@ -1452,4 +1544,46 @@ func TestBlockImportOverlapParentNotSyncedHeadUsesSerialPath(t *testing.T) {
 	tickOverlapStore(test, blocks[1])
 	require.NoError(t, test.store.OnBlock(t.Context(), blocks[1], true, true, false))
 	require.Zero(t, hooks.Load())
+}
+
+// Waiting for another import of the same root leaves fork-choice progress at the
+// highest accepted block. If the clock enters a new epoch during that wait, the
+// waiter must apply any pending checkpoint promotion before rechecking admission.
+// It skips the block if its slot is at or below the new finalized slot.
+func TestBlockImportOverlapWaiterRunsPendingPromotionBeforeRecheck(t *testing.T) {
+	blocks, anchor, _ := tests.GetElectraRandom()
+	block := blocks[0]
+	test := newOverlapTestStore(t, anchor, nil, false)
+	tickOverlapStore(test, block)
+	nextEpoch := test.store.computeEpochAtSlot(block.Block.Slot) + 1
+	nextEpochSlot := test.store.computeStartSlotAtEpoch(nextEpoch)
+	// The anchor alone must be close enough to the next epoch for checkpoint promotion.
+	require.True(t, test.store.nearChainTip(nextEpochSlot))
+	root := mustRoot(t, block)
+	overlap := &blockImportOverlap{settled: make(chan struct{})}
+	test.store.mu.Lock()
+	test.store.blockImportsInFlight = map[common.Hash]chan struct{}{root: overlap.settled}
+	test.store.mu.Unlock()
+
+	checks := signalAdmissionChecks(test)
+	waiterDone := make(chan error, 1)
+	go func() { waiterDone <- test.store.OnBlock(t.Context(), block, false, false, false) }()
+	awaitSignal(t, checks, "waiter admission")
+	assertOnBlockWaiting(t, test.store, waiterDone)
+	slotWhileWaiting, rootWhileWaiting := test.store.HighestSeen(), test.store.HighestSeenRoot()
+
+	test.store.mu.Lock()
+	test.store.unrealizedFinalizedCheckpoint.Store(solid.Checkpoint{Epoch: nextEpoch, Root: block.Block.ParentRoot})
+	// Set the clock directly to model the interval between OnTick advancing time
+	// and acquiring f.mu for its epoch-start work.
+	test.store.timeMs.Store(slotStartTimeMs(test.store, nextEpochSlot) + 100)
+	test.store.settleBlockImportOverlapLocked(root, overlap)
+	test.store.mu.Unlock()
+	require.NoError(t, awaitOnBlock(t, waiterDone))
+
+	require.Equal(t, test.graph.AnchorSlot(), slotWhileWaiting)
+	require.Equal(t, test.graph.AnchorRoot(), rootWhileWaiting)
+	require.Equal(t, nextEpoch, test.store.finalizedCheckpoint.Load().(solid.Checkpoint).Epoch)
+	_, imported := test.graph.GetHeader(root)
+	require.False(t, imported)
 }

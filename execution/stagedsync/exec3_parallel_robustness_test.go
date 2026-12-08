@@ -29,7 +29,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
-	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -981,7 +981,7 @@ func sameSet(a, b []uint64) bool {
 //     cascading through the tx queue.
 //
 // The dep-order validation path flushes each tx with complete = its own
-// validity (FlushVersionedWrites(writeSet, valid, ...)), so an invalidated tx
+// validity (FlushWrites(writeSet, valid, ...)), so an invalidated tx
 // flushes with complete=false. This test asserts the downstream effect: a tx
 // that later reads the slot must see MVReadResultDependency (the validator
 // treats this as VersionInvalid and forces re-execution), not MVReadResultDone.
@@ -1002,7 +1002,7 @@ func TestApplyLoopFlush_InvalidTxWritesAreEstimate(t *testing.T) {
 	// The dep-order path flushes an invalidated tx with complete = its validity,
 	// i.e. false (writes stored as Estimate, not Done).
 	const complete = false
-	vm.FlushVersionedWrites(invalidTxWrites, complete)
+	vm.FlushWrites(invalidTxWrites, complete)
 
 	// Downstream tx=16 reads the slot — this is the read that committed
 	// phantom state in the bug.
@@ -1169,7 +1169,7 @@ func TestCustomTraceSharedDomainsUseTheSelectedTrie(t *testing.T) {
 	require.NoError(t, err)
 	defer doms.Close()
 
-	require.Equal(t, commitment.VariantParallelHexPatricia, doms.GetCommitmentCtx().Trie().Variant())
+	require.Equal(t, execctx.PickTrieVariant(), doms.GetCommitmentCtx().Trie().Variant())
 }
 
 // A send on a closed result channel is a channel-ownership bug: it must panic

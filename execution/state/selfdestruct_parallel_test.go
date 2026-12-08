@@ -10,6 +10,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -41,15 +42,15 @@ func TestSelfdestructParallel_NoMaterialize(t *testing.T) {
 
 	reader := &sdAccountReader{addr: addr, account: &acc}
 	vm := NewVersionMap(nil)
-	ibs := NewWithVersionMap(reader, vm)
-	ibs.SetTxContext(100, 5)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, vm)
+	ts.WithTxContext(100, 5)
+	ts.SetVersion(0)
 
-	destroyed, err := ibs.Selfdestruct(addr, false)
+	destroyed, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
 	assert.True(t, destroyed, "existing account should be destroyed")
 
-	writes := ibs.VersionedWrites()
+	writes := ts.Writes()
 	sd, ok := writes.GetSelfDestruct(addr)
 	require.True(t, ok, "SelfDestructPath write expected")
 	assert.True(t, sd.Val, "self-destruct flag should be set")
@@ -57,8 +58,6 @@ func TestSelfdestructParallel_NoMaterialize(t *testing.T) {
 	bal, ok := writes.GetBalance(addr)
 	require.True(t, ok, "BalancePath write expected")
 	assert.True(t, bal.Val.IsZero(), "balance should be cleared")
-
-	assert.Empty(t, ibs.stateObjects, "parallel Selfdestruct must not materialize a stateObject")
 }
 
 // TestSelfdestructParallel_RepeatedSameTx verifies that a second SELFDESTRUCT of
@@ -72,21 +71,21 @@ func TestSelfdestructParallel_RepeatedSameTx(t *testing.T) {
 	acc.Nonce = 1
 
 	reader := &sdAccountReader{addr: addr, account: &acc}
-	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	ts.WithTxContext(100, 5)
+	ts.SetVersion(0)
 
-	destroyed, err := ibs.Selfdestruct(addr, false)
+	destroyed, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
 	require.True(t, destroyed)
 
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(30), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(30), tracing.BalanceChangeUnspecified))
 
-	destroyed, err = ibs.Selfdestruct(addr, false)
+	destroyed, err = ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
 	assert.True(t, destroyed, "repeat same-tx SELFDESTRUCT should still report destroyed")
 
-	writes := ibs.VersionedWrites()
+	writes := ts.Writes()
 	bal, ok := writes.GetBalance(addr)
 	require.True(t, ok)
 	assert.True(t, bal.Val.IsZero(), "balance credited between the two SELFDESTRUCTs must be re-cleared")
@@ -100,17 +99,17 @@ func TestSelfdestructParallel_RepeatWithNothingChangedJournalsNothing(t *testing
 	acc.Balance = *uint256.NewInt(100)
 
 	reader := &sdAccountReader{addr: addr, account: &acc}
-	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	ts.WithTxContext(100, 5)
 
-	_, err := ibs.Selfdestruct(addr, false)
+	_, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
-	entries := ibs.journal.length()
+	entries := ts.journal.length()
 
-	destroyed, err := ibs.Selfdestruct(addr, false)
+	destroyed, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
 	assert.True(t, destroyed)
-	assert.Equal(t, entries, ibs.journal.length())
+	assert.Equal(t, entries, ts.journal.length())
 }
 
 // TestSelfdestructParallel_AbsentAccount verifies that self-destructing an
@@ -120,14 +119,117 @@ func TestSelfdestructParallel_AbsentAccount(t *testing.T) {
 
 	reader := &sdAccountReader{addr: addr, account: nil}
 	vm := NewVersionMap(nil)
-	ibs := NewWithVersionMap(reader, vm)
-	ibs.SetTxContext(100, 5)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, vm)
+	ts.WithTxContext(100, 5)
+	ts.SetVersion(0)
 
-	destroyed, err := ibs.Selfdestruct(addr, false)
+	destroyed, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
 	assert.False(t, destroyed, "absent account cannot be destroyed")
-	assert.Empty(t, ibs.stateObjects, "absent-account Selfdestruct must not materialize a stateObject")
+}
+
+// An earlier transaction's SELFDESTRUCT leaves a deleted account, which a later
+// transaction of the block has not self-destructed.
+func TestHasSelfdestructed_EarlierTxDestruct(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xDE, 0xAD})
+	acc := accounts.NewAccount()
+	acc.Balance = *uint256.NewInt(100)
+	acc.Nonce = 1
+	reader := &sdAccountReader{addr: addr, account: &acc}
+	rules := &chain.Rules{IsSpuriousDragon: true}
+	vm := NewVersionMap(nil)
+
+	destroyer := NewWithVersionMap(reader, vm)
+	destroyer.WithTxContext(1, 0)
+	destroyed, err := destroyer.Selfdestruct(addr, false)
+	require.NoError(t, err)
+	require.True(t, destroyed)
+	vm.FlushWrites(finalizedWrites(t, destroyer, rules), true)
+
+	ts := NewWithVersionMap(reader, vm)
+	ts.WithTxContext(1, 1)
+	// The first call records the destruct; the second is served from that record.
+	for range 2 {
+		destructed, err := ts.HasSelfdestructed(addr)
+		require.NoError(t, err)
+		require.False(t, destructed)
+	}
+}
+
+// HasSelfdestructed reports the transaction's own SELFDESTRUCT whatever earlier
+// transactions of the block left in the version map, so before London a second
+// SELFDESTRUCT of the contract in that transaction earns no refund.
+func TestHasSelfdestructed_OwnDestructAfterEarlierTx(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xDE, 0xAD})
+	acc := accounts.NewAccount()
+	acc.Balance = *uint256.NewInt(100)
+	acc.Nonce = 1
+	reader := &sdAccountReader{addr: addr, account: &acc}
+	rules := &chain.Rules{IsSpuriousDragon: true}
+
+	type step func(t *testing.T, ts *TransactionState)
+	destroy := func(t *testing.T, ts *TransactionState) {
+		destroyed, err := ts.Selfdestruct(addr, false)
+		require.NoError(t, err)
+		require.True(t, destroyed)
+	}
+	credit := func(t *testing.T, ts *TransactionState) {
+		require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(3), tracing.BalanceChangeUnspecified))
+	}
+	// recreate follows the EVM's CREATE2: collision check, then the new contract.
+	recreate := func(t *testing.T, ts *TransactionState) {
+		_, err := ts.GetCodeHash(addr)
+		require.NoError(t, err)
+		_, err = ts.GetNonce(addr)
+		require.NoError(t, err)
+		require.NoError(t, ts.CreateAccount(addr, true))
+		require.NoError(t, ts.SetNonce(addr, 1, tracing.NonceChangeNewContract))
+		require.NoError(t, ts.SetCode(addr, []byte{0x33, 0xff}, tracing.CodeChangeContractCreation))
+	}
+	for _, tc := range []struct {
+		name    string
+		earlier []step // one per earlier transaction
+		before  step   // this transaction, before its first SELFDESTRUCT
+	}{
+		{name: "no earlier write"},
+		{name: "destroyed earlier, re-created in this tx", earlier: []step{destroy}, before: recreate},
+		{name: "destroyed and re-created earlier", earlier: []step{destroy, recreate}},
+		{name: "destroyed, credited and re-created earlier", earlier: []step{destroy, credit, recreate}},
+		{name: "destroyed, credited and re-created in this tx", earlier: []step{destroy, credit}, before: recreate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			vm := NewVersionMap(nil)
+			for i, run := range tc.earlier {
+				ts := NewWithVersionMap(reader, vm)
+				ts.WithTxContext(1, i)
+				run(t, ts)
+				vm.FlushWrites(finalizedWrites(t, ts, rules), true)
+			}
+
+			ts := NewWithVersionMap(reader, vm)
+			ts.WithTxContext(1, len(tc.earlier))
+			if tc.before != nil {
+				tc.before(t, ts)
+			}
+			// The SELFDESTRUCT gas function asks before the opcode runs.
+			hasSelfdestructed := func() bool {
+				t.Helper()
+				destructed, err := ts.HasSelfdestructed(addr)
+				require.NoError(t, err)
+				return destructed
+			}
+			require.False(t, hasSelfdestructed(), "the first SELFDESTRUCT earns the refund")
+			snapshot := ts.PushSnapshot()
+			destroy(t, ts)
+			ts.RevertToSnapshot(snapshot, nil)
+			require.False(t, hasSelfdestructed(), "a reverted SELFDESTRUCT leaves the refund to the next")
+			destroy(t, ts)
+			require.True(t, hasSelfdestructed(), "a second SELFDESTRUCT in the tx earns no refund")
+		})
+	}
 }
 
 // A self-destructed address whose write set also holds field, code and storage

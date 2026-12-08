@@ -51,6 +51,17 @@ type Config struct {
 	RestoreState  bool // Revert all changes made to the state (useful for constant system calls)
 
 	ExtraEips []int // Additional EIPS that are to be enabled
+
+	// OverrideInitCode selects replacement initcode by deployment address during RPC replay.
+	// CREATE2 derives that address from the original initcode. A match can supply empty initcode.
+	// The VM clears the original code hash so the replacement bypasses the shared JUMPDEST cache.
+	OverrideInitCode func(address accounts.Address) (replacement []byte, matched bool)
+	// OriginalCreate2InitCode lets replay identify the target when a CREATE2 gas
+	// check fails before the VM derives the address.
+	OriginalCreate2InitCode *Create2InitCode
+	// OnInitCodeOverrideError reports gas or preparation errors that occur before a
+	// nested constructor frame opens. The receiver filters by deployment address.
+	OnInitCodeOverrideError func(address accounts.Address, err error)
 }
 
 func (vmConfig *Config) HasEip3860(rules *chain.Rules) bool {
@@ -82,7 +93,7 @@ type CallContext struct {
 	// opcode dispatch in the interpreter loop; cachedKeyGen/cachedAddrGen hold
 	// the generation at which the entry was populated. An entry is valid only
 	// when its gen equals cacheGen, giving the gas phase and execute phase of
-	// the same opcode a shared interned value without a second unique.Make call.
+	// the same opcode a shared interned value without a second intern lookup.
 	// Placed before Stack so these fields stay in L1D rather than being pushed
 	// out by Stack.data (32 KB).
 	cacheGen      uint64
@@ -101,10 +112,23 @@ type CallContext struct {
 	// Stack.data is 32 KB it can skip entirely.
 	Contract        Contract
 	create          createGasPreparation
+	adoption        accounts.Code
+	writeAdoption   bool
 	slots           frameSlots
+	callee          calleeMemo
 	Stack           Stack
 	addressWords    [addressWordCount]uint256.Int
 	addressWordsSet [addressWordCount]bool
+}
+
+// calleeMemo is the non-delegated target of the frame's last CALL, CALLCODE, DELEGATECALL or STATICCALL, set
+// when its gas was charged; opCall adds the target's code. A repeated call to a warm target skips the
+// access-set, delegation and code lookups. The next gas charge drops the target and its code when the target
+// differs, is cold or ReusesCallee rejects it.
+type calleeMemo struct {
+	off  bool // for the whole frame: an opcode or gas-change hook may change the callee after its gas charge
+	addr accounts.Address
+	code accounts.Code
 }
 
 // maxFrameSlotMisses is how many fills a frame makes without a hit before it stops caching.
@@ -133,7 +157,7 @@ type frameSlots struct {
 func (ctx *CallContext) lookupSlot(evm *EVM) int {
 	f := &ctx.slots
 	i := -1
-	if stamp, _ := evm.IntraBlockState().ReadStamp(); f.stamp == stamp {
+	if stamp, _ := evm.TransactionState().ReadStamp(); f.stamp == stamp {
 		word := ctx.Stack.peek()
 		for j := range f.ok {
 			if f.ok[j] && f.word[j] == *word {
@@ -205,7 +229,7 @@ var contextPool = sync.Pool{
 	},
 }
 
-func (evm *EVM) getCallContext(contract Contract, input []byte, gas mdgas.MdGas) *CallContext {
+func (evm *EVM) getCallContext(contract *Contract, input []byte, gas mdgas.MdGas) *CallContext {
 	ctx := evm.spareFrame
 	evm.spareFrame = nil
 	if ctx == nil {
@@ -222,7 +246,11 @@ func (evm *EVM) getCallContext(contract Contract, input []byte, gas mdgas.MdGas)
 	ctx.newAccountCharged = false
 	ctx.addressWordsSet = [addressWordCount]bool{}
 	ctx.input = input
-	ctx.Contract = contract
+	prevHash, prevAnalysis := ctx.Contract.CodeHash, ctx.Contract.analysis
+	ctx.Contract = *contract
+	if !ctx.Contract.CodeHash.IsZero() && prevHash == ctx.Contract.CodeHash {
+		ctx.Contract.analysis = prevAnalysis
+	}
 	return ctx
 }
 
@@ -237,19 +265,21 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.stateGasSpill = 0
 	ctx.newAccountCharged = false
 	ctx.create = createGasPreparation{}
+	ctx.callee = calleeMemo{}
+	ctx.adoption = accounts.Code{}
 	ctx.slots.ok = [2]bool{}                 // the next frame may have another storage address
-	ctx.slots.key = [2]accounts.StorageKey{} // like cachedKey below: release the canonMap pins
+	ctx.slots.key = [2]accounts.StorageKey{} // like cachedKey below: release the canon table entries
 	ctx.slots.memoGen = ^uint64(0)
 	// Use sentinel values so that a peek call before the first cacheGen++ is
 	// always a miss rather than returning a stale handle from a prior use.
 	ctx.cachedKeyGen = ^uint64(0)
 	ctx.cachedAddrGen = ^uint64(0)
-	// Zero the handles to release their canonMap pins while the context is
-	// idle in the pool; unique.Handle values keep interned entries alive.
+	// A held handle keeps its canon table entry alive, so zero them while the context is idle in the pool.
 	ctx.cachedKey = accounts.NilKey
 	ctx.cachedAddr = accounts.NilAddress
 	ctx.input = nil
-	ctx.Contract = Contract{}
+	// Keep the code hash and its JUMPDEST analysis: a frame that calls the same code again reuses them.
+	ctx.Contract = Contract{CodeHash: ctx.Contract.CodeHash, analysis: ctx.Contract.analysis}
 	if evm.depth > 1 && evm.spareFrame == nil {
 		evm.spareFrame = ctx
 		return
@@ -533,9 +563,9 @@ func (evm *EVM) Run(contract Contract, gas mdgas.MdGas, input []byte, readOnly b
 	debug := tracer != nil && (tracer.HasOpcodeHook() || tracer.HasGasChangeHook() || tracer.HasFaultHook())
 	trace := dbg.TraceInstructions && evm.intraBlockState.Trace()
 	if debug || trace || dbg.TraceDynamicGas {
-		return evm.runTraced(contract, gas, input, readOnly, debug, trace)
+		return evm.runTraced(&contract, gas, input, readOnly, debug, trace)
 	}
-	return evm.run(contract, gas, input, readOnly, false, false)
+	return evm.run(&contract, gas, input, readOnly, false, false)
 }
 
 // anyTrace is true here; execution/vm/vmgen sets it to false in run.
@@ -543,7 +573,7 @@ const anyTrace = true
 
 // runTraced is Run's loop with the tracing code. execution/vm/vmgen generates
 // run in vm_run_gen.go from it, with anyTrace false and the fast-path switch.
-func (evm *EVM) runTraced(contract Contract, gas mdgas.MdGas, input []byte, readOnly, debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, readOnly, debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
 	// Reset the previous call's return data. It's unimportant to preserve the old buffer
 	// as every returning call will return new data anyway.
 	evm.returnData = nil
@@ -566,6 +596,9 @@ func (evm *EVM) runTraced(contract Contract, gas mdgas.MdGas, input []byte, read
 	)
 	_, callContext.slots.on = evm.intraBlockState.ReadStamp()
 	callContext.slots.misses = 0
+	if anyTrace && debug {
+		callContext.callee.off = tracer.HasOpcodeHook() || tracer.HasGasChangeHook()
+	}
 
 	// Make sure the readOnly is only set if we aren't in readOnly yet.
 	// This makes also sure that the readOnly flag isn't removed for child calls.
@@ -576,6 +609,9 @@ func (evm *EVM) runTraced(contract Contract, gas mdgas.MdGas, input []byte, read
 	// Increment the call depth which is restricted to 1024
 	evm.depth++
 	defer func() {
+		if err != nil && evm.config.OnInitCodeOverrideError != nil {
+			evm.reportCreateError(callContext, err)
+		}
 		// EIP-8037: snapshot the spilled portion and derive the frame's net
 		// state-gas usage from the reservoir delta before callContext.put()
 		// clears them. A state charge lowers stateGas (or raises stateGasSpill

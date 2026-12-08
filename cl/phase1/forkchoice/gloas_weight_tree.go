@@ -84,7 +84,7 @@ func (t *gloasWeightTree) update(validatorIndex uint64) {
 		return
 	}
 	vi := int(validatorIndex)
-	if vi >= t.state.validatorSetSize || vi >= len(t.state.balances) {
+	if validatorIndex >= uint64(t.state.validatorSetSize) || validatorIndex >= uint64(len(t.state.balances)) {
 		return
 	}
 	t.applied = growGloasContributions(t.applied, vi+1)
@@ -148,7 +148,7 @@ func (t *gloasWeightTree) ensureTopology(root common.Hash) {
 				continue
 			}
 			block, hasBlock := t.f.forkGraph.GetBlock(child)
-			if !hasBlock || block == nil {
+			if !hasBlock || block == nil || t.f.invalidPreGloasBlock(child, block.Version()) {
 				continue
 			}
 			if liveCount < len(node.children) {
@@ -222,7 +222,7 @@ func (t *gloasWeightTree) addValidatorContribution(validatorIndex uint64, cs *ch
 
 func (t *gloasWeightTree) removeAppliedContribution(validatorIndex uint64) {
 	vi := int(validatorIndex)
-	if vi >= len(t.applied) || !t.applied[vi].set {
+	if validatorIndex >= uint64(len(t.applied)) || !t.applied[vi].set {
 		return
 	}
 	if t.applied[vi].direct {
@@ -345,6 +345,12 @@ func (t *gloasWeightTree) recompute(root common.Hash) {
 			case cltypes.PayloadStatusFull:
 				node.fullWeight += childNode.pendingWeight
 			}
+		}
+		if node.fullWeight > 0 && t.f != nil && t.f.forkGraph != nil && t.f.fullPayloadInvalid(item.root) {
+			// Ancestors inherit pendingWeight. Clearing fullWeight alone would still
+			// count votes for the invalid FULL branch at every ancestor.
+			node.pendingWeight -= node.fullWeight
+			node.fullWeight = 0
 		}
 	}
 }

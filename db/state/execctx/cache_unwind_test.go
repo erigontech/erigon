@@ -25,7 +25,8 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/state/changeset"
 	"github.com/erigontech/erigon/db/state/execctx"
-	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/execution/commitment/v2/branchcache"
 )
 
 func TestCachesRepeatedUnwind(t *testing.T) {
@@ -53,7 +54,7 @@ func TestCachesRepeatedUnwind(t *testing.T) {
 			}
 			if domain == kv.CommitmentDomain {
 				require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
-					branches := tx.AggTx().(commitment.BranchCacheProvider).BranchCache()
+					branches := tx.AggTx().(branchcache.BranchCacheProvider).BranchCache()
 					require.NotNil(t, branches)
 					cached = func() bool {
 						_, _, hit := branches.Get(key)
@@ -145,7 +146,11 @@ func TestCachesRepeatedUnwind(t *testing.T) {
 					}))
 				})
 			}
-			require.True(t, cached(), "the read between unwinds must fill the cache")
+			if domain == kv.CommitmentDomain && statecfg.ExperimentalCommitmentV3 {
+				require.False(t, cached(), "v3 shared domains must leave the branch cache empty")
+			} else {
+				require.True(t, cached(), "the read between unwinds must fill the cache")
+			}
 			// Readers can refill from the old committed state after staging the unwind.
 			unwind(18, func() { read(a) })
 			read(b)

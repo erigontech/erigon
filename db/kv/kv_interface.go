@@ -59,8 +59,9 @@ Methods Naming:
  BuildFiles: write (and index) collated steps into new immutable files
  Merge: fold adjacent visible files into a bigger one - only produces a new file; the small inputs become garbage
  Retire: drop old visible files past the prune window; unlink deferred until no reader references them
-   Merge and Retire read/delete only visible files. Invisible garbage (subsumed/overlapping) is dropped by a
-   separate clean-up: RemoveOverlaps / cleanAfterMerge (also the "clean garbage" CLI tools).
+   Merge reads and deletes only visible files. Retire also detaches invisible files that end at or before its
+   boundary. Other invisible garbage (subsumed/overlapping) is dropped by a separate clean-up:
+   RemoveOverlaps / cleanAfterMerge (also the "clean garbage" CLI tools).
  Get: exact match of criteria
  Range: [from, to). from=nil means StartOfTable, to=nil means EndOfTable, rangeLimit=-1 means Unlimited
      Range is analog of SQL's: SELECT * FROM Table WHERE k>=from AND k<to ORDER BY k ASC/DESC LIMIT n
@@ -210,6 +211,10 @@ type RwTx interface {
 
 	RwCursor(table string) (RwCursor, error)
 	RwCursorDupSort(table string) (RwCursorDupSort, error)
+
+	// DeleteRange deletes all keys in [from, to) and returns the number of removed key/value pairs.
+	// to==nil deletes through the last key. A non-zero limit deletes at most that many keys, the first ones of the range.
+	DeleteRange(table string, from, to []byte, limit int) (uint64, error)
 
 	Commit() error // Commit all the operations of a transaction into the database.
 
@@ -668,12 +673,16 @@ func WithFlushCallback(domain Domain, cb func(k []byte, v []byte, step Step, txN
 
 type TemporalMemBatch interface {
 	DomainPut(domain Domain, k string, v []byte, txNum uint64, preval []byte) error
+	// DomainPutOwned is DomainPut that keeps v instead of a copy: v must be heap
+	// memory that nobody changes after the call.
+	DomainPutOwned(domain Domain, k string, v []byte, txNum uint64, preval []byte) error
 	DomainDel(domain Domain, k string, txNum uint64, preval []byte) error
 	// GetLatest returns the key's latest in-mem value. On a miss, step carries
 	// the key's in-flight-unwind bound — NoStepBound when none — so callers
 	// can bound their fall-through read.
 	GetLatest(domain Domain, key []byte) (v []byte, step Step, ok bool)
 	GetDiffset(tx RwTx, blockHash common.Hash, blockNumber uint64) ([DomainLen][]DomainEntryDiff, bool, error)
+	DiffsetHashes(blockNumber uint64) []common.Hash
 	Merge(other TemporalMemBatch) error
 	IndexAdd(table InvertedIdx, key []byte, txNum uint64) (err error)
 	IteratePrefix(domain Domain, prefix []byte, roTx Tx, it func(k []byte, v []byte) (cont bool, err error)) error
@@ -733,13 +742,6 @@ type TemporalPutDel interface {
 	DomainDelPrefix(domain Domain, prefix []byte, txNum uint64) error
 }
 
-type FinalityContext interface {
-	PruneToBlockNum() uint64
-	RetireToBlockNum() uint64
-	MaxReorgDepth() uint64
-	ReadyForCollation(ctx context.Context, db TemporalRoDB, stepLastTxNum uint64) (finalisedBlockNum, lastBlockInStep, lastBlockInDB, lastTxInDB uint64, ok bool, err error)
-}
-
 type TemporalRoDB interface {
 	RoDB
 	SnapshotNotifier
@@ -756,10 +758,11 @@ type TemporalRwDB interface {
 	BeginTemporalRwNosync(ctx context.Context) (TemporalRwTx, error)
 	UpdateTemporal(ctx context.Context, f func(tx TemporalRwTx) error) error
 	OpenStateSnapshots(ctx context.Context) error
-	BuildFiles2(ctx context.Context, fromStep, toStep Step, finalityCtx FinalityContext, doMerge bool) error
-	BuildFilesInBackground(finalityCtx FinalityContext) chan struct{}
+	// collateToTxNum is the last txnum no unwind can reach; only steps ending at or below it are collated.
+	BuildFiles2(ctx context.Context, fromStep, toStep Step, collateToTxNum uint64, doMerge bool) error
+	BuildFilesInBackground(collateToTxNum uint64) chan struct{}
 	BuildMissedAccessors(ctx context.Context, workers int, opts ...BuildAccessorsOption) error
-	CollateAndPrune(ctx context.Context, pruneFn func(tx TemporalRwTx) (FinalityContext, error)) (bool, <-chan struct{}, error)
+	CollateAndPrune(ctx context.Context, pruneFn func(tx TemporalRwTx) (collateToTxNum uint64, err error)) (bool, <-chan struct{}, error)
 }
 
 // ---- non-important utilities
@@ -768,14 +771,6 @@ type TxnId uint64 // internal auto-increment ID. can't cast to eth-network canon
 
 type HasSpaceDirty interface {
 	SpaceDirty() (uint64, uint64, error)
-}
-
-// HasDeleteRange deletes all keys in [from, to) (to==nil deletes through the
-// last key) and returns the number removed. mdbx implements it as a native bulk
-// B-tree cut — far faster than per-key deletion; other backends may emulate it
-// by iterating, so hot-path callers should prefer the mdbx-backed tx.
-type HasDeleteRange interface {
-	DeleteRange(table string, from, to []byte) (uint64, error)
 }
 
 // BucketMigrator used for buckets migration, don't use it in usual app code

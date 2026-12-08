@@ -31,6 +31,7 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/concurrent"
@@ -60,6 +61,7 @@ import (
 	"github.com/erigontech/erigon/rpc/filters"
 	"github.com/erigontech/erigon/rpc/gasprice"
 	"github.com/erigontech/erigon/rpc/jsonrpc/receipts"
+	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpccfg"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
@@ -84,7 +86,7 @@ type EthAPI interface {
 
 	// Receipt related (see ./eth_receipts.go)
 	GetTransactionReceipt(ctx context.Context, hash common.Hash) (*ethutils.RPCReceipt, error)
-	GetLogs(ctx context.Context, crit filters.FilterCriteria) (types.Logs, error)
+	GetLogs(ctx context.Context, crit filters.FilterCriteria) (LogsResult, error)
 	GetBlockReceipts(ctx context.Context, numberOrHash rpc.BlockNumberOrHash) (ethutils.RPCReceipts, error)
 
 	// Block access list related (see ./eth_block_access_list.go)
@@ -111,7 +113,7 @@ type EthAPI interface {
 	GetTransactionCount(ctx context.Context, address common.Address, blockNrOrHash *rpc.BlockNumberOrHash) (*hexutil.Uint64, error)
 	GetStorageAt(ctx context.Context, address common.Address, index string, blockNrOrHash *rpc.BlockNumberOrHash) (common.Hash, error)
 	GetStorageValues(ctx context.Context, requests map[common.Address][]common.Hash, blockNrOrHash *rpc.BlockNumberOrHash) (StorageValues, error)
-	GetCode(ctx context.Context, address common.Address, blockNrOrHash *rpc.BlockNumberOrHash) (hexutil.Bytes, error)
+	GetCode(ctx context.Context, address common.Address, blockNrOrHash *rpc.BlockNumberOrHash, stream *jsonstream.Stream) error
 
 	// System related (see ./eth_system.go)
 	BlockNumber(ctx context.Context) (hexutil.Uint64, error)
@@ -126,7 +128,7 @@ type EthAPI interface {
 	Capabilities(ctx context.Context) (*CapabilitiesResult, error)
 
 	// Sending related (see ./eth_call.go)
-	Call(ctx context.Context, args ethapi.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, overrides *ethapi.StateOverrides, blockOverrides *ethapi.BlockOverrides) (hexutil.Bytes, error)
+	Call(ctx context.Context, args ethapi.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, overrides *ethapi.StateOverrides, blockOverrides *ethapi.BlockOverrides, stream *jsonstream.Stream) error
 	EstimateGas(ctx context.Context, argsOrNil *ethapi.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, overrides *ethapi.StateOverrides, blockOverrides *ethapi.BlockOverrides) (hexutil.Uint64, error)
 
 	// Simulation related (see ./eth_simulation.go)
@@ -174,7 +176,8 @@ type BaseAPI struct {
 
 	_blockReader dbservices.FullBlockReader
 	// remoteBlocks is set when block lookups go to the backend over gRPC (rpcdaemon without
-	// --datadir): each one opens a backend read tx.
+	// --datadir): each one opens a backend read tx, and the remote DB waits for a read slot even
+	// under kv.WithNonBlockingAcquire.
 	remoteBlocks bool
 	_txNumReader rawdbv3.TxNumsReader
 	_txnReader   dbservices.TxnReader
@@ -215,10 +218,10 @@ func headerHeapSize(h *types.Header) int64 {
 
 // shareCodeByHash lets a replay read committed code from the node's code store. A store keyed
 // by codeHash cannot mix snapshots: the hash itself comes from the replay's own tx.
-func (api *BaseAPI) shareCodeByHash(ibs *state.IntraBlockState) {
+func (api *BaseAPI) shareCodeByHash(ts *state.TransactionState) {
 	if src, ok := api.stateCache.(interface{ CodeByHash() state.CodeByHash }); ok {
 		if store := src.CodeByHash(); store != nil {
-			ibs.SetCodeByHash(store)
+			ts.SetCodeByHash(store)
 		}
 	}
 }
@@ -416,6 +419,10 @@ func (api *BaseAPI) txnIndexInBlock(ctx context.Context, tx kv.Tx, blockNum, txN
 }
 
 func (api *BaseAPI) blockByNumberWithSenders(ctx context.Context, tx kv.Tx, number uint64) (*types.Block, error) {
+	return api.readBlockByNumber(ctx, tx, number, false)
+}
+
+func (api *BaseAPI) readBlockByNumber(ctx context.Context, tx kv.Tx, number uint64, txnHashes bool) (*types.Block, error) {
 	hash, ok, err := api._blockReader.CanonicalHash(ctx, tx, number)
 	if err != nil {
 		return nil, err
@@ -423,10 +430,14 @@ func (api *BaseAPI) blockByNumberWithSenders(ctx context.Context, tx kv.Tx, numb
 	if !ok {
 		return nil, nil
 	}
-	return api.blockWithSenders(ctx, tx, hash, number)
+	return api.readBlock(ctx, tx, hash, number, txnHashes)
 }
 
 func (api *BaseAPI) blockByHashWithSenders(ctx context.Context, tx kv.Tx, hash common.Hash) (*types.Block, error) {
+	return api.readBlockByHash(ctx, tx, hash, false)
+}
+
+func (api *BaseAPI) readBlockByHash(ctx context.Context, tx kv.Tx, hash common.Hash, txnHashes bool) (*types.Block, error) {
 	if api.blocksLRU != nil {
 		if it, ok := api.blocksLRU.Get(hash); ok && it != nil {
 			return it, nil
@@ -440,16 +451,26 @@ func (api *BaseAPI) blockByHashWithSenders(ctx context.Context, tx kv.Tx, hash c
 		return nil, nil
 	}
 
-	return api.blockWithSenders(ctx, tx, hash, *number)
+	return api.readBlock(ctx, tx, hash, *number, txnHashes)
 }
 
 func (api *BaseAPI) blockWithSenders(ctx context.Context, tx kv.Tx, hash common.Hash, number uint64) (*types.Block, error) {
+	return api.readBlock(ctx, tx, hash, number, false)
+}
+
+func (api *BaseAPI) readBlock(ctx context.Context, tx kv.Tx, hash common.Hash, number uint64, txnHashes bool) (*types.Block, error) {
 	if api.blocksLRU != nil {
 		if it, ok := api.blocksLRU.Get(hash); ok && it != nil {
 			return it, nil
 		}
 	}
-	block, _, err := api._blockReader.BlockWithSenders(ctx, tx, hash, number)
+	var block *types.Block
+	var err error
+	if txnHashes {
+		block, _, err = api._blockReader.BlockWithSendersAndTxnHashes(ctx, tx, hash, number)
+	} else {
+		block, _, err = api._blockReader.BlockWithSenders(ctx, tx, hash, number)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -512,13 +533,14 @@ func (api *BaseAPI) canonicalHeaderByNumber(ctx context.Context, tx kv.Getter, n
 	return api.headerByHashAndNumber(ctx, tx, hash, number)
 }
 
-// canonicalHeaderByNumberOrHash resolves the selector and header through tx.
-// It never selects an overlay, so callers can keep dependent reads on one view.
+// canonicalHeaderByNumberOrHash resolves the selector and header through tx and
+// rejects a block that tx has not executed yet. It never selects an overlay, so
+// callers can keep dependent reads on one view.
 func (api *BaseAPI) canonicalHeaderByNumberOrHash(ctx context.Context, tx kv.Tx, blockNrOrHash rpc.BlockNumberOrHash) (*types.Header, bool, error) {
-	if number, ok := blockNrOrHash.Number(); ok && number == rpc.PendingBlockNumber {
+	if blockNrOrHash.IsPending() {
 		return nil, false, nil
 	}
-	blockNum, hash, isLatest, err := rpchelper.GetCanonicalBlockNumber(ctx, blockNrOrHash, tx, api._blockReader)
+	blockNum, hash, isLatest, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api._blockReader)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1316,6 +1338,8 @@ type APIImpl struct {
 	RpcTxSyncMaxTimeout         time.Duration
 	logger                      log.Logger
 	gasOracleLogger             log.Logger
+	headLogs                    atomic.Pointer[headBlockLogs]
+	headLogsFill                singleflight.Group
 }
 
 // NewEthAPI returns APIImpl instance
@@ -1348,7 +1372,7 @@ func NewEthAPI(base *BaseAPI, db kv.TemporalRoDB, eth rpchelper.ApiBackend, txPo
 
 // newRPCPendingTransaction returns a pending transaction that will serialize to the RPC representation
 func newRPCPendingTransaction(txn types.Transaction) *ethapi.RPCTransaction {
-	return ethapi.NewRPCTransaction(txn, common.Hash{}, 0, 0, 0, nil)
+	return ethapi.NewRPCTransaction(txn, common.Hash{}, 0, 0, 0, nil, nil, 0)
 }
 
 // newRPCRawTransactionFromBlockIndex returns the bytes of a transaction given a block and a transaction index.

@@ -87,14 +87,9 @@ func TestDumpBeaconBlocksNoPanic(t *testing.T) {
 	require.ErrorContains(t, err, "skipped too many blocks in a row")
 }
 
-// dumpBeaconBlocksRange indexes the segment it just compressed, which is only safe because
-// Compress fsyncs and renames before returning.
-func TestDumpBeaconBlocksRangeBuildsSegAndIdx(t *testing.T) {
-	ctx := t.Context()
-	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	dirs := datadir.New(t.TempDir())
-
-	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+func writeSparseCanonicalChain(t *testing.T, db kv.RwDB, bodylessSlot uint64) (bodylessRoot common.Hash) {
+	t.Helper()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		var prevRoot common.Hash
 		// One block every 500 slots keeps skippedInARow below its 1000 limit.
 		for slot := uint64(0); slot < snaptype.CaplinMergeLimit; slot += 500 {
@@ -106,13 +101,27 @@ func TestDumpBeaconBlocksRangeBuildsSegAndIdx(t *testing.T) {
 			if err := beacon_indicies.WriteParentBlockRoot(tx, root, prevRoot); err != nil {
 				return err
 			}
+			prevRoot = root
+			if slot == bodylessSlot {
+				bodylessRoot = root
+				continue
+			}
 			if err := tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, root), root[:]); err != nil {
 				return err
 			}
-			prevRoot = root
 		}
 		return nil
 	}))
+	return bodylessRoot
+}
+
+// dumpBeaconBlocksRange indexes the segment it just compressed, which is only safe because
+// Compress fsyncs and renames before returning.
+func TestDumpBeaconBlocksRangeBuildsSegAndIdx(t *testing.T) {
+	ctx := t.Context()
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	dirs := datadir.New(t.TempDir())
+	writeSparseCanonicalChain(t, db, math.MaxUint64)
 
 	require.NoError(t, dumpBeaconBlocksRange(ctx, db, 0, snaptype.CaplinMergeLimit, 1, dirs, 1, log.LvlDebug, log.New()))
 
@@ -133,6 +142,34 @@ func TestDumpBeaconBlocksRangeBuildsSegAndIdx(t *testing.T) {
 	require.NoError(t, err)
 	defer idx.Close()
 	require.Equal(t, uint64(snaptype.CaplinMergeLimit), idx.KeyCount())
+}
+
+func TestDumpBeaconBlocksRangeFailsOnCanonicalRootWithoutBody(t *testing.T) {
+	for name, tc := range map[string]struct {
+		slot      uint64
+		emptyBody bool
+	}{
+		"first":            {slot: 0},
+		"last":             {slot: snaptype.CaplinMergeLimit - 500},
+		"last, empty body": {slot: snaptype.CaplinMergeLimit - 500, emptyBody: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			dirs := datadir.New(t.TempDir())
+			root := writeSparseCanonicalChain(t, db, tc.slot)
+			if tc.emptyBody {
+				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+					return tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(tc.slot, root), []byte{})
+				}))
+			}
+
+			err := dumpBeaconBlocksRange(t.Context(), db, 0, snaptype.CaplinMergeLimit, 1, dirs, 1, log.LvlDebug, log.New())
+			require.ErrorContains(t, err, "has no body", "slot %d", tc.slot)
+			files, globErr := filepath.Glob(filepath.Join(dirs.Snap, "*beaconblocks*"))
+			require.NoError(t, globErr)
+			require.Empty(t, files, "slot %d", tc.slot)
+		})
+	}
 }
 
 // Pre-Deneb chains never freeze blobs, so the answer must be 0 regardless of visible segments.
@@ -331,7 +368,12 @@ func slotWord(slot uint64) []byte {
 
 func writeCaplinSegment(t *testing.T, dirs datadir.Dirs, sType snaptype.Type, from, to uint64, withIndex bool, word func(slot uint64) []byte) {
 	t.Helper()
-	segName := sType.FileName(version.ZeroVersion, from, to)
+	writeCaplinSegmentVersion(t, dirs, sType, from, to, version.ZeroVersion, withIndex, word)
+}
+
+func writeCaplinSegmentVersion(t *testing.T, dirs datadir.Dirs, sType snaptype.Type, from, to uint64, v version.Version, withIndex bool, word func(slot uint64) []byte) {
+	t.Helper()
+	segName := sType.FileName(v, from, to)
 	f, _, ok := snaptype.ParseFileName(dirs.Snap, segName)
 	require.True(t, ok)
 
@@ -418,6 +460,87 @@ func TestBeaconSnapshotReaderPropagatesUnavailableExecutionBody(t *testing.T) {
 		bySlot, err := reader.ReadBlockBySlot(t.Context(), tx, slot)
 		require.ErrorIs(t, err, snapshot_format.ErrExecutionBodyNotFound)
 		require.Nil(t, bySlot)
+		return nil
+	}))
+}
+
+func blockWithPayload(t *testing.T, version clparams.StateVersion, slot uint64) *cltypes.SignedBeaconBlock {
+	t.Helper()
+	cfg := &clparams.MainnetBeaconConfig
+	block := cltypes.NewSignedBeaconBlock(cfg, version)
+	block.Signature = common.Bytes96{1}
+	block.Block.Slot = slot
+	payload := block.Block.Body.ExecutionPayload
+	payload.BlockHash = common.Hash{2}
+	payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1, 2, 3}, {4}})
+	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
+	payload.Withdrawals.Append(&cltypes.Withdrawal{Index: 7, Amount: 9})
+	block.Block.Body.BlobKzgCommitments.Append(&cltypes.KZGCommitment{1})
+	block.Block.Body.BlobKzgCommitments.Append(&cltypes.KZGCommitment{2})
+	return block
+}
+
+func TestReadBlindedBlockBySlotKeepsTheBodyRootOfTheStoredBlock(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	const snapshotSlot, dbSlot = 10, limit + 10
+	versions := []clparams.StateVersion{clparams.DenebVersion, clparams.ElectraVersion, clparams.FuluVersion}
+
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	snapshotWords := map[uint64][]byte{}
+	for i, version := range versions {
+		snapshotWords[snapshotSlot+uint64(i)] = blockSnapshotWord(t, blockWithPayload(t, version, snapshotSlot+uint64(i)))
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return beacon_indicies.WriteBeaconBlockAndIndicies(tx, blockWithPayload(t, version, dbSlot+uint64(i)), true)
+		}))
+	}
+	dirs := datadir.New(t.TempDir())
+	writeCaplinSegment(t, dirs, snaptype.BeaconBlocks, 0, limit, true, func(slot uint64) []byte { return snapshotWords[slot] })
+	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	reader := NewBeaconSnapshotReader(snapshots, unavailableExecutionBlockReader{}, &clparams.MainnetBeaconConfig)
+
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		for i, version := range versions {
+			for name, slot := range map[string]uint64{"snapshot": snapshotSlot + uint64(i), "db": dbSlot + uint64(i)} {
+				want := blockWithPayload(t, version, slot).SignedBeaconBlockHeader()
+
+				blinded, err := reader.ReadBlindedBlockBySlot(t.Context(), tx, slot)
+				require.NoError(t, err, "%s %s", version, name)
+				require.NotNil(t, blinded, "%s %s", version, name)
+				require.Equal(t, want, blinded.SignedBeaconBlockHeader(), "%s %s", version, name)
+
+				promoted, err := reader.ReadBeaconBlockBodyBySlot(t.Context(), tx, slot)
+				require.NoError(t, err)
+				require.NotEqual(t, want.Header.BodyRoot, promoted.SignedBeaconBlockHeader().Header.BodyRoot,
+					"the promoted block must not hash to the stored body root, or this test proves nothing")
+			}
+		}
+		return nil
+	}))
+}
+
+func TestReadBlindedBlockBySlotWithoutABlindedForm(t *testing.T) {
+	const slot = snaptype.CaplinMergeLimit + 10
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	gloas := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
+	gloas.Block.Slot = slot
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, gloas, true)
+	}))
+	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), log.New())
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	reader := NewBeaconSnapshotReader(snapshots, unavailableExecutionBlockReader{}, &clparams.MainnetBeaconConfig)
+
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		blinded, err := reader.ReadBlindedBlockBySlot(t.Context(), tx, slot)
+		require.ErrorIs(t, err, cltypes.ErrGloasCannotBlind)
+		require.Nil(t, blinded)
+
+		blinded, err = reader.ReadBlindedBlockBySlot(t.Context(), tx, slot+1)
+		require.NoError(t, err)
+		require.Nil(t, blinded, "a slot with no block")
 		return nil
 	}))
 }
@@ -1103,14 +1226,16 @@ func TestDumpBlobSidecarsRangeStopsWhenTheFrozenWordIsNotTheCanonicalBlock(t *te
 		name      string
 		word      []byte
 		canonical common.Hash
+		stored    bool
 		err       string
 	}{
-		{"canonical block missing from the beacon segment", nil, root, "blob storage count mismatch at slot 7: 0 != 2"},
-		{"frozen block not canonical at its slot", blockSnapshotWord(t, block), common.Hash{0xee}, "block at slot 7 is not canonical"},
-		{"frozen block of another slot", blockSnapshotWord(t, other), otherRoot, "blob storage count mismatch at slot 7: 0 != 2"},
-		{"frozen Gloas block of another slot, canonical by root", blockSnapshotWord(t, gloasOther), gloasOtherRoot, "block at slot 7 is not canonical"},
-		{"frozen blobless Deneb block not canonical at its slot", blockSnapshotWord(t, blobless), common.Hash{0xee}, "blob storage count mismatch at slot 7: 0 != 2"},
-		{"frozen Deneb word whose body lost its commitments", withBodyRoot(t, blockSnapshotWord(t, blobless), denebBodyRoot), denebRoot, "blob storage count mismatch at slot 7: 0 != 2"},
+		{"canonical block missing from the beacon segment", nil, root, true, "canonical block at slot 7 is missing"},
+		{"canonical block missing from the beacon segment without stored commitments", nil, root, false, "canonical block at slot 7 is missing"},
+		{"frozen block not canonical at its slot", blockSnapshotWord(t, block), common.Hash{0xee}, true, "block at slot 7 is not canonical"},
+		{"frozen block of another slot", blockSnapshotWord(t, other), otherRoot, true, "blob storage count mismatch at slot 7: 0 != 2"},
+		{"frozen Gloas block of another slot, canonical by root", blockSnapshotWord(t, gloasOther), gloasOtherRoot, true, "block at slot 7 is not canonical"},
+		{"frozen blobless Deneb block not canonical at its slot", blockSnapshotWord(t, blobless), common.Hash{0xee}, true, "blob storage count mismatch at slot 7: 0 != 2"},
+		{"frozen Deneb word whose body lost its commitments", withBodyRoot(t, blockSnapshotWord(t, blobless), denebBodyRoot), denebRoot, true, "blob storage count mismatch at slot 7: 0 != 2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
@@ -1133,11 +1258,18 @@ func TestDumpBlobSidecarsRangeStopsWhenTheFrozenWordIsNotTheCanonicalBlock(t *te
 				return beacon_indicies.MarkRootCanonical(tx, slot+1, childRoot)
 			}))
 			store := blob_storage.NewBlobStore(db, afero.NewMemMapFs())
-			require.NoError(t, store.WriteBlobSidecars(t.Context(), tc.canonical, []*cltypes.BlobSidecar{blobSidecar(slot, 0), blobSidecar(slot, 1)}))
+			if tc.stored {
+				require.NoError(t, store.WriteBlobSidecars(t.Context(), tc.canonical, []*cltypes.BlobSidecar{blobSidecar(slot, 0), blobSidecar(slot, 1)}))
+			} else {
+				count, countErr := store.KzgCommitmentsCount(t.Context(), tc.canonical)
+				require.NoError(t, countErr)
+				require.Zero(t, count)
+			}
 
 			blobCount := BlobCountFromBlocks(t.Context(), sn, NewBeaconSnapshotReader(sn, nil, &cfg))
 			err := DumpBlobSidecarsRange(t.Context(), db, store, 0, snaptype.CaplinMergeLimit, 0, dirs, 1, blobCount, log.LvlDebug, log.New())
 			require.ErrorContains(t, err, tc.err)
+			require.NoFileExists(t, filepath.Join(dirs.Snap, snaptype.BlobSidecars.FileName(version.ZeroVersion, 0, snaptype.CaplinMergeLimit)))
 		})
 	}
 }
@@ -1264,4 +1396,51 @@ func TestBlobCountFromBlocksRejectsAPreGloasChildOfAGloasBlock(t *testing.T) {
 		})
 	})
 	require.ErrorContains(t, err, "block at slot 8: pre-Gloas block after a Gloas block")
+}
+
+func TestBlobCountFromBlocksRejectsMissingCanonicalChild(t *testing.T) {
+	const slot = 7
+	cfg := clparams.MainnetBeaconConfig
+	cfg.GloasForkEpoch = 0
+	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.GloasVersion)
+	block.Block.Slot = slot
+	block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash = common.Hash{0x01}
+	for range 2 {
+		block.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+	}
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	child := cltypes.NewSignedBeaconBlock(&cfg, clparams.GloasVersion)
+	child.Block.Slot = slot + 2
+	child.Block.ParentRoot = root
+	child.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash = common.Hash{0x02}
+	childRoot, err := child.Block.HashSSZ()
+	require.NoError(t, err)
+
+	dirs := datadir.New(t.TempDir())
+	writeCaplinSegment(t, dirs, snaptype.BeaconBlocks, 0, snaptype.CaplinMergeLimit, true, func(s uint64) []byte {
+		switch s {
+		case slot:
+			return blockSnapshotWord(t, block)
+		case slot + 2:
+			return blockSnapshotWord(t, child)
+		}
+		return nil
+	})
+	sn := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &cfg, dirs, log.New())
+	t.Cleanup(sn.Close)
+	require.NoError(t, sn.OpenFolder())
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		require.NoError(t, beacon_indicies.MarkRootCanonical(tx, slot, root))
+		require.NoError(t, beacon_indicies.MarkRootCanonical(tx, slot+1, common.Hash{0xaa}))
+		return beacon_indicies.MarkRootCanonical(tx, slot+2, childRoot)
+	}))
+
+	blobCount := BlobCountFromBlocks(t.Context(), sn, NewBeaconSnapshotReader(sn, nil, &cfg))
+	err = db.View(t.Context(), func(tx kv.Tx) error {
+		_, _, countErr := blobCount(tx, slot)
+		return countErr
+	})
+	require.ErrorContains(t, err, "canonical block at slot 8 is missing")
 }

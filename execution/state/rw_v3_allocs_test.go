@@ -342,14 +342,33 @@ func TestApplyWritesAccountFieldsDoNotAllocatePerField(t *testing.T) {
 		"three more account fields cost %v allocations per account; holding them by value costs none", perAccount)
 }
 
-// storageLatestReads counts the storage reads ApplyWrites sends to the database.
-type storageLatestReads struct {
-	kv.TemporalTx
-	count int
+// The fold applies every tx's view, and a transfer writes two of its eight categories, so
+// the categories the tx did not write must cost no allocation.
+func TestApplyWritesSkipsCategoriesTheTxDidNotWrite(t *testing.T) {
+	_, tx, domains := NewTestRwTx(t)
+	addr := accounts.InternAddress(common.HexToAddress("0x01"))
+	ws := &WriteSet{}
+	ws.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath}, Val: *uint256.NewInt(5)})
+	ws.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 1})
+	view := NewVersionMapWriteView(ws, NewVersionMap(nil), 0)
+	txNum := uint64(1)
+	allocs := testing.AllocsPerRun(20, func() {
+		txNum++
+		require.NoError(t, ApplyWrites(view, domains, tx, 1, txNum, false))
+	})
+	// Measured 60 when every category is ranged and 15 when only the written ones are.
+	require.Less(t, allocs, 30.0, "a balance and nonce write costs %v allocations", allocs)
 }
 
-func (s *storageLatestReads) GetLatest(name kv.Domain, k []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
-	if name == kv.StorageDomain {
+// latestReads counts the reads of one domain ApplyWrites sends to the database.
+type latestReads struct {
+	kv.TemporalTx
+	domain kv.Domain
+	count  int
+}
+
+func (s *latestReads) GetLatest(name kv.Domain, k []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
+	if name == s.domain {
 		s.count++
 	}
 	return s.TemporalTx.GetLatest(name, k, opts)
@@ -383,7 +402,7 @@ func TestApplyWritesFoldTakesPrevFromRecordedOrigin(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, tx, domains := NewTestRwTx(t)
-			reads := &storageLatestReads{TemporalTx: tx}
+			reads := &latestReads{TemporalTx: tx, domain: kv.StorageDomain}
 			changes := &changeset.StateChangeSet{}
 			domains.SetChangesetAccumulator(changes)
 			view := storageFoldView(addr, key, &VersionedWrite[uint256.Int]{
@@ -403,6 +422,75 @@ func TestApplyWritesFoldTakesPrevFromRecordedOrigin(t *testing.T) {
 			require.True(t, bytes.Equal(uint256.NewInt(tc.orig).Bytes(), diff[0].Value), "the changeset keeps the origin as prev, got %x", diff[0].Value)
 		})
 	}
+}
+
+// An account without code has no code to be the prev value, so the fold of an EIP-7702
+// delegation write to a new authority must not read the code domain.
+func TestApplyWritesFoldCodeOfCodelessAccountReadsNoPrevCode(t *testing.T) {
+	_, tx, domains := NewTestRwTx(t)
+	reads := &latestReads{TemporalTx: tx, domain: kv.CodeDomain}
+	changes := &changeset.StateChangeSet{}
+	domains.SetChangesetAccumulator(changes)
+	addr := accounts.InternAddress(common.HexToAddress("0x01"))
+	addrValue := addr.Value()
+	delegate := common.HexToAddress("0x02")
+	code := accounts.NewCode(slices.Concat([]byte{0xef, 0x01, 0x00}, delegate[:]))
+	ws := &WriteSet{}
+	ws.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 1})
+	ws.SetCode(addr, &VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr, Path: CodePath}, Val: code})
+
+	require.NoError(t, ApplyWrites(NewVersionMapWriteView(ws, NewVersionMap(nil), 0), domains, reads, 1, 1, false))
+
+	require.Zero(t, reads.count, "an account without code has no prev code to read")
+	got, _, ok := domains.GetLatestFromMemory(kv.CodeDomain, addrValue[:])
+	require.True(t, ok)
+	require.Equal(t, code.Bytes, got)
+	diff := changes.Diffs[kv.CodeDomain].GetDiffSet()
+	require.Len(t, diff, 1)
+	require.Empty(t, diff[0].Value, "the prev code is empty")
+}
+
+// Re-delegating an authority that already has code keeps that code as the prev value, so an unwind restores it.
+func TestApplyWritesFoldRedelegationKeepsPrevCode(t *testing.T) {
+	_, tx, domains := NewTestRwTx(t)
+	addr := accounts.InternAddress(common.HexToAddress("0x01"))
+	addrValue := addr.Value()
+	oldDelegate, newDelegate := common.HexToAddress("0x02"), common.HexToAddress("0x03")
+	oldCode := accounts.NewCode(slices.Concat([]byte{0xef, 0x01, 0x00}, oldDelegate[:]))
+	acc := accounts.NewAccount()
+	acc.Nonce = 1
+	acc.CodeHash = oldCode.Hash
+	require.NoError(t, domains.DomainPut(kv.AccountsDomain, tx, addrValue[:], accounts.SerialiseV3(&acc), 1, nil))
+	require.NoError(t, domains.DomainPut(kv.CodeDomain, tx, addrValue[:], oldCode.Bytes, 1, nil))
+
+	changes := &changeset.StateChangeSet{}
+	domains.SetChangesetAccumulator(changes)
+	newCode := accounts.NewCode(slices.Concat([]byte{0xef, 0x01, 0x00}, newDelegate[:]))
+	ws := &WriteSet{}
+	ws.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 2})
+	ws.SetCode(addr, &VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr, Path: CodePath}, Val: newCode})
+
+	require.NoError(t, ApplyWrites(NewVersionMapWriteView(ws, NewVersionMap(nil), 0), domains, tx, 1, 2, false))
+
+	diff := changes.Diffs[kv.CodeDomain].GetDiffSet()
+	require.Len(t, diff, 1)
+	require.Equal(t, oldCode.Bytes, diff[0].Value, "the prev code is the old delegation")
+}
+
+// Code without an account record (a system-contract predeploy) must stay the prev value of a
+// non-delegation code write, so that an unwind restores it.
+func TestApplyWritesFoldNonDelegationCodeReadsPrevCode(t *testing.T) {
+	_, tx, domains := NewTestRwTx(t)
+	reads := &latestReads{TemporalTx: tx, domain: kv.CodeDomain}
+	addr := accounts.InternAddress(common.HexToAddress("0x01"))
+	code := accounts.NewCode([]byte{0x60, 0x00})
+	ws := &WriteSet{}
+	ws.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 1})
+	ws.SetCode(addr, &VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr, Path: CodePath}, Val: code})
+
+	require.NoError(t, ApplyWrites(NewVersionMapWriteView(ws, NewVersionMap(nil), 0), domains, reads, 1, 1, false))
+
+	require.Equal(t, 1, reads.count, "a code write that is not a delegation reads its prev code")
 }
 
 // A write without a recorded origin (zero origin, default status) must still read the
@@ -484,13 +572,13 @@ func TestApplyWritesFoldPrevAfterCreationInUncommittedPriorBlock(t *testing.T) {
 			reader := NewReaderV3(domains.AsGetter(tx))
 			block1 := NewVersionMap(nil)
 			var block1Folds []func() error
-			runBlock1Tx := func(txIdx int, txNum uint64, body func(*IntraBlockState) error) {
-				ibs := NewWithVersionMap(reader, block1)
-				t.Cleanup(ibs.Close)
-				ibs.SetTxContext(1, txIdx)
-				require.NoError(t, body(ibs))
-				writes := finalizedWrites(t, ibs, rules)
-				block1.FlushVersionedWrites(writes, true)
+			runBlock1Tx := func(txIdx int, txNum uint64, body func(*TransactionState) error) {
+				ts := NewWithVersionMap(reader, block1)
+				t.Cleanup(ts.Close)
+				ts.WithTxContext(1, txIdx)
+				require.NoError(t, body(ts))
+				writes := finalizedWrites(t, ts, rules)
+				block1.FlushWrites(writes, true)
 				block1.SealUpTo(txIdx)
 				block1Folds = append(block1Folds, func() error {
 					return ApplyWrites(NewVersionMapWriteView(writes, block1, txIdx), domains, tx, 1, txNum, false)
@@ -498,17 +586,17 @@ func TestApplyWritesFoldPrevAfterCreationInUncommittedPriorBlock(t *testing.T) {
 			}
 			createdIdx := 0
 			if tc.destructFirst {
-				runBlock1Tx(0, 2, func(ibs *IntraBlockState) error {
-					_, err := ibs.Selfdestruct(addr, false)
+				runBlock1Tx(0, 2, func(ts *TransactionState) error {
+					_, err := ts.Selfdestruct(addr, false)
 					return err
 				})
 				createdIdx = 1
 			}
-			runBlock1Tx(createdIdx, 3, func(ibs *IntraBlockState) error {
-				if err := ibs.CreateAccount(addr, true); err != nil {
+			runBlock1Tx(createdIdx, 3, func(ts *TransactionState) error {
+				if err := ts.CreateAccount(addr, true); err != nil {
 					return err
 				}
-				return ibs.SetNonce(addr, 1, tracing.NonceChangeNewContract)
+				return ts.SetNonce(addr, 1, tracing.NonceChangeNewContract)
 			})
 			foldBlock1 := func() {
 				for _, fold := range block1Folds {
@@ -526,11 +614,11 @@ func TestApplyWritesFoldPrevAfterCreationInUncommittedPriorBlock(t *testing.T) {
 			block2Reader.SetBlock(2)
 
 			block2 := NewVersionMap(nil)
-			ibs := NewWithVersionMap(block2Reader, block2)
-			t.Cleanup(ibs.Close)
-			ibs.SetTxContext(2, 0)
-			require.NoError(t, ibs.SetState(addr, key, *uint256.NewInt(7)))
-			writes := finalizedWrites(t, ibs, rules)
+			ts := NewWithVersionMap(block2Reader, block2)
+			t.Cleanup(ts.Close)
+			ts.WithTxContext(2, 0)
+			require.NoError(t, ts.SetState(addr, key, *uint256.NewInt(7)))
+			writes := finalizedWrites(t, ts, rules)
 
 			if tc.inExecWindow {
 				foldBlock1()

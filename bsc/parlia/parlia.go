@@ -93,7 +93,7 @@ func (p *Parlia) IsSystemTransaction(tx types.Transaction, header *types.Header)
 // ApplySystemTx performs the consensus state effect before a system transaction
 // runs: distributeToSystem/distributeToValidator move the reward from
 // SystemAddress to the validator, which forwards it on-chain as the tx value.
-func (p *Parlia) ApplySystemTx(tx types.Transaction, ibs *state.IntraBlockState, header *types.Header) error {
+func (p *Parlia) ApplySystemTx(tx types.Transaction, ibs *state.TransactionState, header *types.Header) error {
 	value := tx.GetValue()
 	if value.IsZero() {
 		return nil
@@ -165,19 +165,19 @@ func (p *Parlia) Prepare(chain rules.ChainHeaderReader, header *types.Header) er
 }
 
 func (p *Parlia) Initialize(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header,
-	state *state.IntraBlockState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
+	state *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
 ) error {
 	return nil
 }
 
-func (p *Parlia) Finalize(config *chain.Config, header *types.Header, state *state.IntraBlockState,
+func (p *Parlia) Finalize(config *chain.Config, header *types.Header, state *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain rules.ChainReader,
 	syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
 	return nil, nil
 }
 
-func (p *Parlia) FinalizeAndAssemble(config *chain.Config, header *types.Header, state *state.IntraBlockState,
+func (p *Parlia) FinalizeAndAssemble(config *chain.Config, header *types.Header, state *state.TransactionState,
 	txs types.Transactions, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
 	chain rules.ChainReader, syscall rules.SystemCall, call rules.Call, logger log.Logger,
 ) (*types.Block, types.FlatRequests, error) {

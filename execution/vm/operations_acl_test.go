@@ -18,12 +18,12 @@ import (
 )
 
 func TestGasSStoreDoesNotRefill(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	require.NoError(t, ibs.SetState(accounts.ZeroAddress, accounts.ZeroKey, *uint256.NewInt(1)))
-	ibs.AddSlotToAccessList(accounts.ZeroAddress, accounts.ZeroKey)
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
-	scope := evm.getCallContext(*NewContract(accounts.ZeroAddress, accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{}), nil, mdgas.MdGas{Execution: 200_000})
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	require.NoError(t, ts.SetState(accounts.ZeroAddress, accounts.ZeroKey, *uint256.NewInt(1)))
+	ts.AddSlotToAccessList(accounts.ZeroAddress, accounts.ZeroKey)
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	scope := evm.getCallContext(NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{}), nil, mdgas.MdGas{Execution: 200_000})
 	defer evm.putCallContext(scope)
 	scope.cacheGen++
 	require.True(t, scope.useMdGas(params.StateGasPerStorageSet, mdgas.StateGas, nil, tracing.GasChangeIgnored))
@@ -49,11 +49,11 @@ func TestGasCallDoesNotCharge(t *testing.T) {
 			if op != CALL {
 				reader = beneficiaryErrReader{StateReader: reader, fail: address, err: readErr}
 			}
-			ibs := state.New(reader)
-			defer ibs.Close()
-			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
+			ts := state.New(reader)
+			defer ts.Close()
+			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 			initial := mdgas.MdGas{Execution: 500_000, State: params.StateGasNewAccount / 2}
-			scope := evm.getCallContext(*NewContract(accounts.ZeroAddress, accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{}), nil, initial)
+			scope := evm.getCallContext(NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{}), nil, initial)
 			defer evm.putCallContext(scope)
 			scope.cacheGen++
 			for range 4 {
@@ -83,12 +83,12 @@ func TestGasCallDoesNotCharge(t *testing.T) {
 }
 
 func TestFrameCallDoesNotSpillStateGas(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{})
-	tx := &types.FrameTransaction{NonceKeys: []uint256.Int{{}}, Frames: []types.Frame{{Limits: mdgas.MdGas{Execution: 500_000, State: params.StateGasNewAccount - 1}}}}
-	evm.FrameContext = ibs.NewFrameContext(tx, uint256.Int{})
-	scope := evm.getCallContext(*NewContract(accounts.ZeroAddress, accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{}), nil, tx.Frames[0].Limits)
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	tx := &types.FrameTransaction{NonceKeys: nil, Frames: []types.Frame{{Limits: mdgas.MdGas{Execution: 500_000, State: params.StateGasNewAccount - 1}}}}
+	evm.FrameContext = ts.NewFrameContext(tx, uint256.Int{})
+	scope := evm.getCallContext(NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{}), nil, tx.Frames[0].Limits)
 	defer evm.putCallContext(scope)
 	scope.cacheGen++
 	for range 4 {

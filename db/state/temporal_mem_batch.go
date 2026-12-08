@@ -31,10 +31,12 @@ import (
 	btree2 "github.com/tidwall/btree"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/changeset"
 	"github.com/erigontech/erigon/db/state/kvmetrics"
+	"github.com/erigontech/erigon/execution/commitment"
 )
 
 type dataWithTxNum struct {
@@ -66,8 +68,9 @@ type TemporalMemBatch struct {
 	// Disable for offline commands (stage_exec etc.) — history reads come from disk anyway.
 	inMemHistoryReads bool
 
-	latest  [kv.DomainLen][latestShards]latestShard
-	storage *btree2.Map[string, []dataWithTxNum] // TODO: replace hardcoded domain name to per-config configuration of available Guarantees/AccessMethods (range vs get)
+	latest [kv.DomainLen][latestShards]latestShard
+	// storage[i] is guarded by latest[kv.StorageDomain][i]; keys are sharded by address so a prefix scan of one account reads one tree.
+	storage [latestShards]btree2.Map[string, []dataWithTxNum]
 
 	domainWriters [kv.DomainLen]*DomainBufferedWriter
 	iiWriters     []*InvertedIndexBufferedWriter
@@ -98,8 +101,8 @@ type TemporalMemBatch struct {
 	// step entries for the same real key (e.g. a commitment branch that was
 	// written in both step N and N+1 during forward execution). Collapsing
 	// these — as unwindChangeset does — loses every step except the one that
-	// happened to be iterated last, leaving orphan domain entries at steps
-	// above the unwind target.
+	// happened to be iterated last, so the unwind can put back the wrong
+	// value at the target step.
 	unwindChangesetRaw *[kv.DomainLen][]kv.DomainEntryDiff
 
 	metrics *kvmetrics.DomainMetrics
@@ -107,7 +110,6 @@ type TemporalMemBatch struct {
 
 func NewTemporalMemBatch(tx kv.TemporalTx, db kv.RoDB, ioMetrics any) *TemporalMemBatch {
 	sd := &TemporalMemBatch{
-		storage:           btree2.NewMap[string, []dataWithTxNum](128),
 		metrics:           ioMetrics.(*kvmetrics.DomainMetrics),
 		inMemHistoryReads: true,
 	}
@@ -130,18 +132,18 @@ func NewTemporalMemBatch(tx kv.TemporalTx, db kv.RoDB, ioMetrics any) *TemporalM
 func (sd *TemporalMemBatch) SetInMemHistoryReads(v bool) { sd.inMemHistoryReads = v }
 func (sd *TemporalMemBatch) InMemHistoryReads() bool     { return sd.inMemHistoryReads }
 
-// shard returns the key's lock and map; the storage btree is guarded by shard 0 of its domain.
-func (sd *TemporalMemBatch) shard(domain kv.Domain, key string) *latestShard {
-	if domain == kv.StorageDomain {
-		return &sd.latest[domain][0]
+func shardIndex(domain kv.Domain, key string) uint64 {
+	if domain == kv.StorageDomain && len(key) > length.Addr {
+		key = key[:length.Addr]
 	}
-	return &sd.latest[domain][latestShardIndex(key)]
+	return latestShardIndex(key)
+}
+
+func (sd *TemporalMemBatch) shard(domain kv.Domain, key string) *latestShard {
+	return &sd.latest[domain][shardIndex(domain, key)]
 }
 
 func (sd *TemporalMemBatch) shards(domain kv.Domain) []latestShard {
-	if domain == kv.StorageDomain {
-		return sd.latest[domain][:1]
-	}
 	return sd.latest[domain][:]
 }
 
@@ -198,6 +200,10 @@ func (sd *TemporalMemBatch) runlockAllDomains() {
 }
 
 func (sd *TemporalMemBatch) DomainPut(domain kv.Domain, k string, v []byte, txNum uint64, preval []byte) error {
+	return sd.DomainPutOwned(domain, k, bytes.Clone(v), txNum, preval)
+}
+
+func (sd *TemporalMemBatch) DomainPutOwned(domain kv.Domain, k string, v []byte, txNum uint64, preval []byte) error {
 	sameTxNumUpdate := sd.putLatest(domain, k, v, txNum)
 	return sd.putHistory(domain, common.ToBytesZeroCopy(k), v, txNum, preval, sameTxNumUpdate)
 }
@@ -213,7 +219,7 @@ func (sd *TemporalMemBatch) DomainDel(domain kv.Domain, k string, txNum uint64, 
 // calculator, one block at a time), so routing its diff this way needs no
 // lock against SetChangesetAccumulator, unlike DomainPut/DomainDel.
 func (sd *TemporalMemBatch) PutCommitmentBranchDiff(k string, v []byte, txNum uint64, preval []byte, diff *kv.DomainDiff) error {
-	sameTxNumUpdate := sd.putLatest(kv.CommitmentDomain, k, v, txNum)
+	sameTxNumUpdate := sd.putLatest(kv.CommitmentDomain, k, bytes.Clone(v), txNum)
 	kb := common.ToBytesZeroCopy(k)
 	if sameTxNumUpdate {
 		return sd.domainWriters[kv.CommitmentDomain].addValue(kb, v, kv.Step(txNum/sd.stepSize))
@@ -222,6 +228,131 @@ func (sd *TemporalMemBatch) PutCommitmentBranchDiff(k string, v []byte, txNum ui
 		return sd.domainWriters[kv.CommitmentDomain].DeleteWithPrevDiff(kb, txNum, preval, diff)
 	}
 	return sd.domainWriters[kv.CommitmentDomain].PutWithPrevDiff(kb, v, txNum, preval, diff)
+}
+
+func (sd *TemporalMemBatch) addPutMetrics(domain kv.Domain, puts int64, putKeySize, putValueSize int) {
+	sd.metrics.Lock()
+	defer sd.metrics.Unlock()
+	sd.metrics.CachePutCount += puts
+	sd.metrics.CachePutSize += putKeySize + putValueSize
+	sd.metrics.CachePutKeySize += putKeySize
+	sd.metrics.CachePutValueSize += putValueSize
+	dm, ok := sd.metrics.Domains[domain]
+	if !ok {
+		dm = &kvmetrics.DomainIOMetrics{}
+		sd.metrics.Domains[domain] = dm
+	}
+	dm.CachePutCount += puts
+	dm.CachePutSize += putKeySize + putValueSize
+	dm.CachePutKeySize += putKeySize
+	dm.CachePutValueSize += putValueSize
+}
+
+func replaceLatest(old []dataWithTxNum, next dataWithTxNum, keepHistory bool) (updated []dataWithTxNum, sameTxNum bool, valueSizeDelta int) {
+	if old[len(old)-1].txNum == next.txNum {
+		sameTxNum = true
+		valueSizeDelta = len(next.data) - len(old[len(old)-1].data)
+		old[len(old)-1] = next
+		return old, sameTxNum, valueSizeDelta
+	}
+	if keepHistory {
+		return append(old, next), false, len(next.data)
+	}
+	valueSizeDelta = len(next.data) - len(old[len(old)-1].data)
+	old[0] = next
+	return old[:1], false, valueSizeDelta
+}
+
+func (sd *TemporalMemBatch) PutOwnedCommitmentBranches(parts [][]commitment.BranchDelta, txNum uint64, diff *kv.DomainDiff) error {
+	count := 0
+	for _, part := range parts {
+		count += len(part)
+	}
+	flat := make([]*commitment.BranchDelta, 0, count)
+	for _, part := range parts {
+		for i := range part {
+			flat = append(flat, &part[i])
+		}
+	}
+	sameTxNum := make([]bool, len(flat))
+	ready := make(chan int, len(flat)/commitmentWriteChunk+1)
+	written := make(chan error, 1)
+	go func() {
+		var err error
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("commitment domain writer: %v", r)
+			}
+			written <- err
+		}()
+		err = sd.writeCommitmentOps(flat, sameTxNum, ready, txNum, diff)
+	}()
+	putKeySize, putValueSize := sd.insertOwnedCommitmentBranches(flat, sameTxNum, make([]dataWithTxNum, count), txNum, ready)
+	err := <-written
+	sd.addPutMetrics(kv.CommitmentDomain, int64(len(flat)), putKeySize, putValueSize)
+	return err
+}
+
+const commitmentWriteChunk = 8192
+
+func (sd *TemporalMemBatch) insertOwnedCommitmentBranches(flat []*commitment.BranchDelta, sameTxNum []bool, versions []dataWithTxNum, txNum uint64, ready chan<- int) (putKeySize, putValueSize int) {
+	const domain = kv.CommitmentDomain
+	defer close(ready)
+	sd.lockDomain(domain)
+	defer sd.unlockDomain(domain)
+	for i := range sd.latest[domain] {
+		sh := &sd.latest[domain][i]
+		if sh.m == nil || len(versions) > 2*latestShards*len(sh.m) {
+			grown := make(map[string][]dataWithTxNum, len(sh.m)+len(versions)/latestShards)
+			maps.Copy(grown, sh.m)
+			sh.m = grown
+		}
+	}
+	slot := 0
+	for i, d := range flat {
+		key := common.ToStringZeroCopy(d.Key)
+		if i > 0 && i%commitmentWriteChunk == 0 {
+			ready <- i
+		}
+		version := dataWithTxNum{data: d.Data, txNum: txNum}
+		latest := sd.shard(domain, key).m
+		if old, ok := latest[key]; ok {
+			var delta int
+			old, sameTxNum[i], delta = replaceLatest(old, version, sd.inMemHistoryReads)
+			latest[key] = old
+			putValueSize += delta
+		} else {
+			versions[slot] = version
+			latest[key] = versions[slot : slot+1 : slot+1]
+			slot++
+			putKeySize += len(key)
+			putValueSize += len(d.Data)
+		}
+	}
+	ready <- len(flat)
+	return putKeySize, putValueSize
+}
+
+func (sd *TemporalMemBatch) writeCommitmentOps(flat []*commitment.BranchDelta, sameTxNum []bool, ready <-chan int, txNum uint64, diff *kv.DomainDiff) error {
+	writer := sd.domainWriters[kv.CommitmentDomain]
+	step := kv.Step(txNum / sd.stepSize)
+	lo := 0
+	var err error
+	for hi := range ready {
+		for i := lo; i < hi && err == nil; i++ {
+			d := flat[i]
+			switch {
+			case sameTxNum[i]:
+				err = writer.addValue(d.Key, d.Data, step)
+			case len(d.Data) == 0:
+				err = writer.DeleteWithPrevDiff(d.Key, txNum, d.Prev, diff)
+			default:
+				err = writer.PutWithPrevDiff(d.Key, d.Data, txNum, d.Prev, diff)
+			}
+		}
+		lo = hi
+	}
+	return err
 }
 
 func (sd *TemporalMemBatch) putHistory(domain kv.Domain, k, v []byte, txNum uint64, preval []byte, sameTxNumUpdate bool) error {
@@ -239,38 +370,30 @@ func (sd *TemporalMemBatch) putHistory(domain kv.Domain, k, v []byte, txNum uint
 
 // putLatest reports whether this write is a same-txNum update of the key,
 // replacing the key's last entry in place instead of appending a version.
+// It keeps val, so callers pass bytes the batch owns: a value may alias a .kv mmap
+// (the foreground exec tx's file generation) that a background merge can munmap
+// while a concurrent commitment worker reads sd.mem.
 func (sd *TemporalMemBatch) putLatest(domain kv.Domain, key string, val []byte, txNum uint64) (sameTxNumUpdate bool) {
-	// Own the bytes now: val may alias a .kv mmap (the foreground exec tx's file generation)
-	// that a background merge can munmap while a concurrent commitment worker reads sd.mem.
-	valWithStep := dataWithTxNum{data: bytes.Clone(val), txNum: txNum}
+	valWithStep := dataWithTxNum{data: val, txNum: txNum}
 	sameTxNumUpdate, putKeySize, putValueSize := sd.putLatestLocked(domain, key, valWithStep)
-	sd.updatePutMetrics(domain, putKeySize, putValueSize)
+	sd.addPutMetrics(domain, 1, putKeySize, putValueSize)
 	return sameTxNumUpdate
 }
 
 func (sd *TemporalMemBatch) putLatestLocked(domain kv.Domain, key string, valWithStep dataWithTxNum) (sameTxNumUpdate bool, putKeySize, putValueSize int) {
-	val, txNum := valWithStep.data, valWithStep.txNum
-	sh := sd.shard(domain, key)
+	val := valWithStep.data
+	i := shardIndex(domain, key)
+	sh := &sd.latest[domain][i]
 	sh.Lock()
 	defer sh.Unlock()
 	if domain == kv.StorageDomain {
-		if old, ok := sd.storage.Get(key); ok {
-			switch {
-			case old[len(old)-1].txNum == txNum:
-				sameTxNumUpdate = true
-				putValueSize += len(val) - len(old[len(old)-1].data)
-				old[len(old)-1] = valWithStep
-				sd.storage.Set(key, old)
-			case sd.inMemHistoryReads:
-				sd.storage.Set(key, append(old, valWithStep))
-				putValueSize += len(val)
-			default:
-				putValueSize += len(val) - len(old[len(old)-1].data)
-				old[0] = valWithStep
-				sd.storage.Set(key, old[:1])
-			}
+		storage := &sd.storage[i]
+		if old, ok := storage.Get(key); ok {
+			updated, same, delta := replaceLatest(old, valWithStep, sd.inMemHistoryReads)
+			sameTxNumUpdate, putValueSize = same, delta
+			storage.Set(key, updated)
 		} else {
-			sd.storage.Set(key, []dataWithTxNum{valWithStep})
+			storage.Set(key, []dataWithTxNum{valWithStep})
 			putKeySize += len(key)
 			putValueSize += len(val)
 		}
@@ -282,20 +405,9 @@ func (sd *TemporalMemBatch) putLatestLocked(domain kv.Domain, key string, valWit
 		sh.m = map[string][]dataWithTxNum{}
 	}
 	if old, ok := sh.m[key]; ok {
-		switch {
-		case old[len(old)-1].txNum == txNum:
-			sameTxNumUpdate = true
-			putValueSize += len(val) - len(old[len(old)-1].data)
-			old[len(old)-1] = valWithStep
-			sh.m[key] = old
-		case sd.inMemHistoryReads:
-			sh.m[key] = append(old, valWithStep)
-			putValueSize += len(val)
-		default:
-			putValueSize += len(val) - len(old[len(old)-1].data)
-			old[0] = valWithStep
-			sh.m[key] = old[:1]
-		}
+		updated, same, delta := replaceLatest(old, valWithStep, sd.inMemHistoryReads)
+		sameTxNumUpdate, putValueSize = same, delta
+		sh.m[key] = updated
 	} else {
 		sh.m[key] = []dataWithTxNum{valWithStep}
 		putKeySize += len(key)
@@ -305,38 +417,17 @@ func (sd *TemporalMemBatch) putLatestLocked(domain kv.Domain, key string, valWit
 	return sameTxNumUpdate, putKeySize, putValueSize
 }
 
-func (sd *TemporalMemBatch) updatePutMetrics(domain kv.Domain, putKeySize int, putValueSize int) {
-	sd.metrics.Lock()
-	defer sd.metrics.Unlock()
-	sd.metrics.CachePutCount++
-	sd.metrics.CachePutSize += putKeySize + putValueSize
-	sd.metrics.CachePutKeySize += putKeySize
-	sd.metrics.CachePutValueSize += putValueSize
-	if dm, ok := sd.metrics.Domains[domain]; ok {
-		dm.CachePutCount++
-		dm.CachePutSize += putKeySize + putValueSize
-		dm.CachePutKeySize += putKeySize
-		dm.CachePutValueSize += putValueSize
-	} else {
-		sd.metrics.Domains[domain] = &kvmetrics.DomainIOMetrics{
-			CachePutCount:     1,
-			CachePutSize:      putKeySize + putValueSize,
-			CachePutKeySize:   putKeySize,
-			CachePutValueSize: putValueSize,
-		}
-	}
-}
-
 func (sd *TemporalMemBatch) GetLatest(domain kv.Domain, key []byte) (v []byte, step kv.Step, ok bool) {
-	sh := sd.shard(domain, common.ToStringZeroCopy(key))
+	i := shardIndex(domain, common.ToStringZeroCopy(key))
+	sh := &sd.latest[domain][i]
 	sh.RLock()
 	defer sh.RUnlock()
-	return sd.getLatest(sh, domain, key)
+	return sd.getLatest(i, domain, key)
 }
 
 // getLatest is the lock-free implementation of GetLatest.
-// The caller must already hold sh's lock (either RLock or Lock).
-func (sd *TemporalMemBatch) getLatest(sh *latestShard, domain kv.Domain, key []byte) (v []byte, step kv.Step, ok bool) {
+// The caller must already hold the lock of shard i (either RLock or Lock).
+func (sd *TemporalMemBatch) getLatest(i uint64, domain kv.Domain, key []byte) (v []byte, step kv.Step, ok bool) {
 	unwoundLatest := func(domain kv.Domain, key string) (v []byte, step kv.Step, ok bool) {
 		if sd.unwindChangeset != nil {
 			if values := sd.unwindChangeset[domain]; values != nil {
@@ -360,7 +451,7 @@ func (sd *TemporalMemBatch) getLatest(sh *latestShard, domain kv.Domain, key []b
 		return nil, kv.NoStepBound, false
 	}
 
-	if latest, ok := sd.overlayLatest(sh, domain, key); ok {
+	if latest, ok := sd.overlayLatest(i, domain, key); ok {
 		return latest.data, kv.Step(latest.txNum / sd.stepSize), true
 	}
 	return unwoundLatest(domain, common.ToStringZeroCopy(key))
@@ -370,7 +461,8 @@ func (sd *TemporalMemBatch) GetAsOf(domain kv.Domain, key []byte, ts uint64) (v 
 	if !sd.inMemHistoryReads && domain != kv.ReceiptDomain {
 		return nil, false, kv.ErrInMemHistoryDisabled
 	}
-	sh := sd.shard(domain, common.ToStringZeroCopy(key))
+	i := shardIndex(domain, common.ToStringZeroCopy(key))
+	sh := &sd.latest[domain][i]
 	sh.RLock()
 	defer sh.RUnlock()
 
@@ -405,7 +497,7 @@ func (sd *TemporalMemBatch) GetAsOf(domain kv.Domain, key []byte, ts uint64) (v 
 	keyS := common.ToStringZeroCopy(key)
 	var dataWithTxNums []dataWithTxNum
 	if domain == kv.StorageDomain {
-		dataWithTxNums, ok = sd.storage.Get(keyS)
+		dataWithTxNums, ok = sd.storage[i].Get(keyS)
 		if !ok {
 			return unwoundLatest(domain, keyS)
 		}
@@ -444,11 +536,20 @@ func (sd *TemporalMemBatch) SizeEstimate() uint64 {
 }
 
 func (sd *TemporalMemBatch) IteratePrefix(domain kv.Domain, prefix []byte, roTx kv.Tx, it func(k []byte, v []byte) (cont bool, err error)) error {
-	sd.rlockDomain(domain)
-	defer sd.runlockDomain(domain)
 	var ramIter btree2.MapIter[string, []dataWithTxNum]
-	if domain == kv.StorageDomain {
-		ramIter = sd.storage.Iter()
+	switch {
+	case domain == kv.StorageDomain && len(prefix) >= length.Addr:
+		i := shardIndex(domain, common.ToStringZeroCopy(prefix))
+		sd.latest[domain][i].RLock()
+		defer sd.latest[domain][i].RUnlock()
+		ramIter = sd.storage[i].Iter()
+	case domain == kv.StorageDomain:
+		sd.rlockDomain(domain)
+		defer sd.runlockDomain(domain)
+		ramIter = sd.mergedStorage().Iter()
+	default:
+		sd.rlockDomain(domain)
+		defer sd.runlockDomain(domain)
 	}
 
 	// Wrap the callback to respect sd.unwindChangeset: when iterating the
@@ -460,37 +561,49 @@ func (sd *TemporalMemBatch) IteratePrefix(domain kv.Domain, prefix []byte, roTx 
 	// freshly-written same-value SSTORE as a no-op and producing a wrong
 	// trie root. See GetAsOf's unwoundLatest for the equivalent point-read
 	// fix.
-	wrappedIt := it
+	//
+	// Tombstones are filtered only after the changeset is applied: the unwind may restore a key deleted in the DB.
+	var values map[string]kv.DomainEntryDiff
 	if sd.unwindChangeset != nil {
-		if values := sd.unwindChangeset[domain]; len(values) > 0 {
-			wrappedIt = func(k []byte, v []byte) (cont bool, err error) {
-				if latest, ok := sd.overlayLatest(sd.shard(domain, common.ToStringZeroCopy(k)), domain, k); ok { // overlay wins over the changeset, as in getLatest
-					return it(k, latest.data)
-				}
-				if entry, ok := values[common.ToStringZeroCopy(k)]; ok {
-					if len(entry.Value) == 0 {
-						// Pre-unwind state had no value at this key — skip it.
-						return true, nil
-					}
-					// Restore the pre-unwind value.
-					return it(k, entry.Value)
-				}
-				return it(k, v)
+		values = sd.unwindChangeset[domain]
+	}
+	wrappedIt := func(k []byte, v []byte) (cont bool, err error) {
+		if len(values) > 0 {
+			if latest, ok := sd.overlayLatest(shardIndex(domain, common.ToStringZeroCopy(k)), domain, k); ok { // overlay wins over the changeset, as in getLatest
+				v = latest.data
+			} else if entry, ok := values[common.ToStringZeroCopy(k)]; ok {
+				v = entry.Value
 			}
 		}
+		if len(v) == 0 {
+			return true, nil
+		}
+		return it(k, v)
 	}
 	return AggTx(roTx).d[domain].debugIteratePrefixLatest(prefix, ramIter, wrappedIt, roTx)
 }
 
-// overlayLatest requires sh's lock to be held.
-func (sd *TemporalMemBatch) overlayLatest(sh *latestShard, domain kv.Domain, k []byte) (dataWithTxNum, bool) {
+// mergedStorage requires the storage domain's read locks to be held.
+func (sd *TemporalMemBatch) mergedStorage() *btree2.Map[string, []dataWithTxNum] {
+	merged := &btree2.Map[string, []dataWithTxNum]{}
+	for i := range sd.storage {
+		sd.storage[i].Scan(func(k string, v []dataWithTxNum) bool {
+			merged.Set(k, v)
+			return true
+		})
+	}
+	return merged
+}
+
+// overlayLatest requires the lock of shard i to be held.
+func (sd *TemporalMemBatch) overlayLatest(i uint64, domain kv.Domain, k []byte) (dataWithTxNum, bool) {
 	keyS := common.ToStringZeroCopy(k)
 	var vals []dataWithTxNum
 	var ok bool
 	if domain == kv.StorageDomain {
-		vals, ok = sd.storage.Get(keyS)
+		vals, ok = sd.storage[i].Get(keyS)
 	} else {
-		vals, ok = sh.m[keyS]
+		vals, ok = sd.latest[domain][i].m[keyS]
 	}
 	if !ok || len(vals) == 0 {
 		return dataWithTxNum{}, false
@@ -562,6 +675,20 @@ func (sd *TemporalMemBatch) GetChangesetByBlockNum(blockNumber uint64) (common.H
 	return common.Hash{}, nil
 }
 
+// DiffsetHashes returns the hashes of the saved changesets at blockNumber.
+func (sd *TemporalMemBatch) DiffsetHashes(blockNumber uint64) []common.Hash {
+	sd.pastChangesLock.RLock()
+	defer sd.pastChangesLock.RUnlock()
+	var hashes []common.Hash
+	for key := range sd.pastChangesAccumulator {
+		keyBytes := common.ToBytesZeroCopy(key)
+		if binary.BigEndian.Uint64(keyBytes[:8]) == blockNumber {
+			hashes = append(hashes, common.BytesToHash(keyBytes[8:]))
+		}
+	}
+	return hashes
+}
+
 // GetChangesetByHash returns the changeset saved under the exact (blockNumber,
 // blockHash) key. Returns nil if not found. Use this in preference to
 // GetChangesetByBlockNum when both pieces of information are known —
@@ -630,19 +757,22 @@ func (sd *TemporalMemBatch) Unwind(unwindToTxNum uint64, changeset *[kv.DomainLe
 		key  string
 		kept []dataWithTxNum
 	}
-	var edits []storageEdit
-	sd.storage.Scan(func(k string, entries []dataWithTxNum) bool {
-		kept := pruneSlice(entries)
-		if len(kept) != len(entries) {
-			edits = append(edits, storageEdit{k, kept})
-		}
-		return true
-	})
-	for _, e := range edits {
-		if len(e.kept) == 0 {
-			sd.storage.Delete(e.key)
-		} else {
-			sd.storage.Set(e.key, e.kept)
+	for i := range sd.storage {
+		storage := &sd.storage[i]
+		var edits []storageEdit
+		storage.Scan(func(k string, entries []dataWithTxNum) bool {
+			kept := pruneSlice(entries)
+			if len(kept) != len(entries) {
+				edits = append(edits, storageEdit{k, kept})
+			}
+			return true
+		})
+		for _, e := range edits {
+			if len(e.kept) == 0 {
+				storage.Delete(e.key)
+			} else {
+				storage.Set(e.key, e.kept)
+			}
 		}
 	}
 
@@ -659,7 +789,7 @@ func (sd *TemporalMemBatch) Unwind(unwindToTxNum uint64, changeset *[kv.DomainLe
 			}
 
 			// unwindChangesetRaw preserves every (key, step) entry — Flush needs
-			// the full list to delete every orphan step entry from MDBX.
+			// the full list to put back the right value at the target step.
 			unwindChangesetRaw[domain] = append(unwindChangesetRaw[domain][:0], changes...)
 
 			for _, change := range changes {
@@ -753,10 +883,12 @@ func (sd *TemporalMemBatch) Merge(o kv.TemporalMemBatch) error {
 		}
 	}
 
-	other.storage.Scan(func(key string, value []dataWithTxNum) bool {
-		sd.storage.Set(key, value)
-		return true
-	})
+	for i := range other.storage {
+		other.storage[i].Scan(func(key string, value []dataWithTxNum) bool {
+			sd.storage[i].Set(key, value)
+			return true
+		})
+	}
 
 	unwound := func(b *TemporalMemBatch) bool {
 		return slices.ContainsFunc(b.preUnwindDomainWriters[:], func(ws []*DomainBufferedWriter) bool { return len(ws) > 0 })
@@ -896,14 +1028,16 @@ func (sd *TemporalMemBatch) Flush(ctx context.Context, tx kv.RwTx, opts ...kv.Fl
 		}
 		for domain, cb := range cfg.DomainCallbacks {
 			if domain == kv.StorageDomain {
-				sd.storage.Scan(func(keyStr string, history []dataWithTxNum) bool {
-					if len(history) == 0 {
+				for i := range sd.storage {
+					sd.storage[i].Scan(func(keyStr string, history []dataWithTxNum) bool {
+						if len(history) == 0 {
+							return true
+						}
+						latest := history[len(history)-1]
+						cb([]byte(keyStr), latest.data, kv.Step(latest.txNum/sd.stepSize), latest.txNum)
 						return true
-					}
-					latest := history[len(history)-1]
-					cb([]byte(keyStr), latest.data, kv.Step(latest.txNum/sd.stepSize), latest.txNum)
-					return true
-				})
+					})
+				}
 				continue
 			}
 			for i := range sd.latest[domain] {

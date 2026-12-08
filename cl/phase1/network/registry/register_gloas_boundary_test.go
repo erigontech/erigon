@@ -110,6 +110,7 @@ func TestRegisterGossipServicesProcessesGloasPreferencesOneEpochEarly(t *testing
 			// A nil host makes local publishes run the validator like a peer's message.
 			p2pManager.EXPECT().Host().Return(nil).AnyTimes()
 			p2pManager.EXPECT().BandwidthCounter().Return(metrics.NewBandwidthCounter()).AnyTimes()
+			p2pManager.EXPECT().MarkPeerUseful(gomock.Any()).AnyTimes()
 			networkConfig := clparams.NetworkConfigs[chainspec.MainnetChainID]
 			gm := gossip.NewGossipManager(
 				t.Context(), p2pManager, &cfg, &networkConfig, clock, false, 0,
@@ -161,7 +162,7 @@ func TestRegisterGossipServicesProcessesGloasPreferencesOneEpochEarly(t *testing
 			forkChoice := forkchoice_mock.NewForkChoiceStorageMock(t)
 			forkChoice.HighestSeenVal = 64
 			RegisterGossipServices(
-				gm, forkChoice, clock, &cfg, func() uint64 { return 0 }, blockService, attesterSlashingService, blobService, dataColumnSidecarService,
+				gm, forkChoice, anyPublishedHead, clock, &cfg, func() uint64 { return 0 }, blockService, attesterSlashingService, blobService, dataColumnSidecarService,
 				syncCommitteeMessagesService, syncContributionService, aggregateAndProofService, attestationService,
 				voluntaryExitService, blsToExecutionChangeService, proposerSlashingService, executionPayloadService,
 				payloadAttestationService, proposerPreferencesService, executionPayloadBidService,

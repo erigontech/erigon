@@ -39,15 +39,15 @@ func TestOpSelfdestruct_PropagatesBalanceError(t *testing.T) {
 	beneficiary := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
 
 	boom := errors.New("domain read failed")
-	ibs := state.New(beneficiaryErrReader{
+	ts := state.New(beneficiaryErrReader{
 		StateReader: state.NewNoopReader(),
 		fail:        beneficiary,
 		err:         boom,
 	})
-	require.NoError(t, ibs.AddBalance(self, *uint256.NewInt(1000), 0))
+	require.NoError(t, ts.AddBalance(self, *uint256.NewInt(1000), 0))
 
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.TestChainOsakaConfig, Config{})
-	scope := &CallContext{Contract: *NewContract(self, self, self, uint256.Int{})}
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.TestChainOsakaConfig, Config{})
+	scope := &CallContext{Contract: *NewContract(self, self, uint256.Int{})}
 	// The interpreter bumps cacheGen before each dispatch; without it the
 	// zero-valued gen collides with cachedAddrGen and peekAddress returns a
 	// stale address instead of reading the stack.

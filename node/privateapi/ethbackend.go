@@ -22,6 +22,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/holiman/uint256"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -31,7 +32,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/db/version"
@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/rlp"
+	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -50,7 +51,6 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 	"github.com/erigontech/erigon/node/shards"
-	"github.com/erigontech/erigon/rpc/transactions"
 )
 
 // EthBackendAPIVersion
@@ -65,7 +65,9 @@ import (
 // 4.1.0 - add FrozenBlocks function
 // 4.2.0 - add BlockBody function
 // 5.0.0 - replace AAValidation with FrameValidation
-var EthBackendAPIVersion = &typesproto.VersionReply{Major: 5, Minor: 0, Patch: 0}
+// 5.0.1 - ack logs and receipts filter requests that set ack (opt-in, so a patch bump)
+// 5.1.0 - add FrameValidationReply.signers
+var EthBackendAPIVersion = &typesproto.VersionReply{Major: 5, Minor: 1, Patch: 0}
 
 type EthBackendServer struct {
 	remoteproto.UnimplementedETHBACKENDServer // must be embedded to have forward compatible implementations.
@@ -543,18 +545,23 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 			sd = nil
 		}
 	}
-	headHash := rawdb.ReadHeadBlockHash(tx)
-	header, err := s.blockReader.HeaderByHash(ctx, tx, headHash)
+	// Head markers can lead execution. Resolve progress and the canonical header
+	// through the same view as state, including any published overlay.
+	blockNum, err := stages.GetStageProgress(tx, stages.Execution)
+	if err != nil {
+		return nil, err
+	}
+	header, err := s.blockReader.HeaderByNumber(ctx, tx, blockNum)
 	if err != nil {
 		return nil, err
 	}
 	if header == nil {
-		return nil, errors.New("frame validation: no current block")
+		return nil, errors.New("frame validation: no executed block")
 	}
-	if expectedHash != (common.Hash{}) && expectedHash != headHash {
+	if expectedHash != (common.Hash{}) && expectedHash != header.Hash() {
 		return nil, status.Error(codes.Aborted, "frame validation head changed")
 	}
-	maxTxNum, err := s.blockReader.TxnumReader().Max(ctx, tx, header.Number.Uint64())
+	maxTxNum, err := s.blockReader.TxnumReader().Max(ctx, tx, blockNum)
 	if err != nil {
 		return nil, err
 	}
@@ -566,9 +573,8 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 	} else {
 		reader = state.NewHistoryReaderV3(tx, maxTxNum+1)
 	}
-	ibs := state.New(reader)
-	defer ibs.Close()
-	transactions.VersionedCallState(ibs)
+	ts := state.NewVersionedCall(reader)
+	defer ts.Close()
 	// The validation hook rejects BLOCKHASH but does not stop the opcode from calling GetHash, where
 	// an error would be taken for the node's failure, not for an invalid transaction.
 	noBlockHash := func(uint64) (common.Hash, error) { return common.Hash{}, nil }
@@ -576,6 +582,7 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 	// block. Its context must account for fee changes and fork activation.
 	blockContext := protocol.NewEVMBlockContext(header, noBlockHash, nil, accounts.ZeroAddress, s.chainConfig)
 	blockContext.BlockNumber++
+	blockContext.SlotNumber = protocol.FrameValidationSlot(header.SlotNumber)
 	blockContext.Time = max(header.Time+s.chainConfig.SecondsPerSlot(), uint64(time.Now().Unix()))
 	if header.BaseFee != nil {
 		blockContext.BaseFee = *misc.CalcBaseFee(s.chainConfig, header)
@@ -589,20 +596,23 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 	}
 	// Fee eligibility belongs to pool admission. Clamp fees here so low fee caps
 	// do not become cached failures of prefix validation.
-	if blockContext.BaseFee.Gt(frame.GetFeeCap()) {
-		blockContext.BaseFee.Set(frame.GetFeeCap())
+	if blobGas := frame.GetBlobGas(); blobGas != 0 {
+		maximum := new(uint256.Int).Div(&frame.Fees.MaxFee, uint256.NewInt(blobGas))
+		if blockContext.BlobBaseFee.Gt(maximum) {
+			blockContext.BlobBaseFee.Set(maximum)
+		}
 	}
-	if blockContext.BlobBaseFee.Gt(&frame.Fees.BlobFeeCap) {
-		blockContext.BlobBaseFee.Set(&frame.Fees.BlobFeeCap)
+	if cap := frame.ExecutionFeeCap(&blockContext.BlobBaseFee); blockContext.BaseFee.Gt(cap) {
+		blockContext.BaseFee.Set(cap)
 	}
-	evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ibs, s.chainConfig, vm.Config{})
+	evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ts, s.chainConfig, vm.Config{})
 	defer context.AfterFunc(ctx, evm.Cancel)()
 	result, err := protocol.ValidateFrameTransaction(evm, frame)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		if stateErr := ibs.StateReadError(); stateErr != nil {
+		if stateErr := ts.StateReadError(); stateErr != nil {
 			return nil, stateErr
 		}
 		if errors.Is(err, protocol.ErrNonceTooLow) {
@@ -610,20 +620,29 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 		}
 		return &remoteproto.FrameValidationReply{}, nil
 	}
-	dependencies := make([]*typesproto.H160, len(result.Dependencies))
-	for i := range result.Dependencies {
-		dependencies[i] = gointerfaces.ConvertAddressToH160(result.Dependencies[i])
-	}
+	toH160 := func(addr common.Address) *typesproto.H160 { return gointerfaces.ConvertAddressToH160(addr) }
 	creationNonces := make([]*remoteproto.FrameCreationNonce, len(result.CreationNonces))
 	for i, dependency := range result.CreationNonces {
 		creationNonces[i] = &remoteproto.FrameCreationNonce{
 			Address: gointerfaces.ConvertAddressToH160(dependency.Address), MinNonce: dependency.MinNonce, MaxNonce: dependency.MaxNonce,
 		}
 	}
+	signers := make([]*remoteproto.FrameSignerDependency, len(result.Signers))
+	for i, signer := range result.Signers {
+		signers[i] = &remoteproto.FrameSignerDependency{
+			Address:     gointerfaces.ConvertAddressToH160(signer.Address),
+			CodeAllowed: signer.CodeAllowed,
+			Canonical:   signer.Canonical,
+			Paymaster:   signer.Paymaster,
+		}
+	}
 	return &remoteproto.FrameValidationReply{
 		Valid: true, Payer: gointerfaces.ConvertAddressToH160(result.Payer),
 		MaxCost: gointerfaces.ConvertUint256IntToH256(&result.MaxCost), PayerBalance: gointerfaces.ConvertUint256IntToH256(&result.PayerBalance),
-		Paymaster: result.Paymaster, Deadline: result.Deadline, Dependencies: dependencies, CreationNonces: creationNonces,
+		Paymaster: result.Paymaster, Deadline: result.Deadline, CreationNonces: creationNonces,
+		Dependencies:      common.SliceMap(result.Dependencies, toH160),
+		ProxyDependencies: common.SliceMap(result.ProxyDependencies, toH160),
+		Signers:           signers,
 	}, nil
 }
 
