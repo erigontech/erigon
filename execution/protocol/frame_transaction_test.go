@@ -262,6 +262,35 @@ func TestProofRestrictions(t *testing.T) {
 	}
 }
 
+func TestProofPrecompiles(t *testing.T) {
+	for _, precompile := range vm.ActivePrecompiles(&chain.Rules{IsBogota: true}) {
+		t.Run(precompile.Value().String(), func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			verifier := common.HexToAddress("0x4545")
+			// Ignoring the call result distinguishes an opcode halt from a failed precompile call.
+			code := program.New().StaticCall(uint256.NewInt(50_000), precompile.Value(), 0, 0, 0, 0).Op(vm.POP, vm.STOP).Bytes()
+			require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(verifier), code, tracing.CodeChangeUnspecified))
+			approve := program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes()
+			require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), approve, tracing.CodeChangeUnspecified))
+			tx.Frames = []types.Frame{
+				(types.FrameClaim{Verifier: verifier, Key: common.Hash{1}}).ProofFrame(nil, 60_000),
+				{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1000}},
+			}
+			_, validationErr := ValidateFrameTransaction(evm, tx)
+			result, err := applyFrameTest(t, evm, tx)
+			if precompile.Value() == (common.Address{19: 1}) {
+				require.ErrorContains(t, validationErr, "verification frame 0 failed")
+				require.ErrorIs(t, err, vm.ErrWriteProtection)
+				return
+			}
+			require.NoError(t, validationErr)
+			require.NoError(t, err)
+			require.NoError(t, result.Err)
+			require.EqualValues(t, types.ReceiptStatusSuccessful, result.FrameReceipts[0].Status)
+		})
+	}
+}
+
 func TestProofContextInstructions(t *testing.T) {
 	for _, group := range []struct {
 		ops     []vm.OpCode

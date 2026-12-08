@@ -455,8 +455,8 @@ func ParseDelegation(code []byte) (accounts.Address, bool) {
 }
 
 func EcrecoverCodeAllowed(code []byte) bool {
-	_, delegated := ParseDelegation(code)
-	return len(code) == 0 || delegated
+	// ECDSA authorization is narrower than the delegation formats supported for execution.
+	return len(code) == 0 || (len(code) == DelegateDesignationCodeSize && bytes.HasPrefix(code, params.DelegatedDesignationPrefix))
 }
 
 // AddressToDelegation adds the delegation prefix to the specified address.
