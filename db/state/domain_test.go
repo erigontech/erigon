@@ -1247,25 +1247,40 @@ func TestDomain_Delete(t *testing.T) {
 	}
 }
 
-// loopOnlyTx hides the batched writer of its DupSort cursors, so flushValues takes its seek-and-put loop.
+// loopOnlyTx counts the single puts of its cursors and, unless batched is set, hides their batched
+// writer, so flushValues puts pair by pair.
 type loopOnlyTx struct {
 	kv.RwTx
-	seeks int
+	batched bool
+	puts    int
 }
 
+type batchingCursor struct {
+	loopOnlyCursor
+	batcher interface{ PutBatcher() kv.PutBatcher }
+}
+
+func (c batchingCursor) PutBatcher() kv.PutBatcher { return c.batcher.PutBatcher() }
+
 type loopOnlyCursor struct {
-	kv.RwCursorDupSort
+	kv.RwCursor
 	tx *loopOnlyTx
 }
 
-func (tx *loopOnlyTx) RwCursorDupSort(table string) (kv.RwCursorDupSort, error) {
-	c, err := tx.RwTx.RwCursorDupSort(table)
-	return loopOnlyCursor{c, tx}, err
+func (tx *loopOnlyTx) RwCursor(table string) (kv.RwCursor, error) {
+	c, err := tx.RwTx.RwCursor(table) //nolint:gocritic // the caller closes the returned cursor
+	if err != nil {
+		return nil, err
+	}
+	if b, ok := c.(interface{ PutBatcher() kv.PutBatcher }); ok && tx.batched {
+		return batchingCursor{loopOnlyCursor{c, tx}, b}, nil
+	}
+	return loopOnlyCursor{c, tx}, nil
 }
 
-func (c loopOnlyCursor) SeekBothRange(k, v []byte) ([]byte, error) {
-	c.tx.seeks++
-	return c.RwCursorDupSort.SeekBothRange(k, v)
+func (c loopOnlyCursor) Put(k, v []byte) error {
+	c.tx.puts++
+	return c.RwCursor.Put(k, v)
 }
 
 func TestDomain_FlushValuesBatchedSameAsLoop(t *testing.T) {
@@ -1281,11 +1296,8 @@ func TestDomain_FlushValuesBatchedSameAsLoop(t *testing.T) {
 		defer tx.Rollback()
 		domainRoTx := d.beginForTests()
 		defer domainRoTx.Close()
-		flushTx := kv.RwTx(tx)
-		if loop != nil {
-			loop.RwTx = tx
-			flushTx = loop
-		}
+		loop.RwTx = tx
+		flushTx := kv.RwTx(loop)
 
 		for flush := range uint64(2) {
 			writer := domainRoTx.NewWriter(db)
@@ -1312,10 +1324,12 @@ func TestDomain_FlushValuesBatchedSameAsLoop(t *testing.T) {
 		return rows
 	}
 
-	batched := flushedValues(nil)
+	batchedTx := &loopOnlyTx{batched: true}
+	batched := flushedValues(batchedTx)
+	require.Zero(t, batchedTx.puts, "the batched flush puts no single pair")
 	loop := &loopOnlyTx{}
 	looped := flushedValues(loop)
-	require.Equal(t, 4*300, loop.seeks, "the loop seeks once for every pair")
+	require.Equal(t, 4*300, loop.puts, "the loop puts every pair")
 	require.Len(t, looped, 3*300)
 	require.Equal(t, looped, batched)
 }

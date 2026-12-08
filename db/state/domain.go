@@ -673,10 +673,18 @@ func (w *DomainBufferedWriter) flushValues(ctx context.Context, tx kv.RwTx) erro
 		return err
 	}
 	defer valuesCursor.Close()
+	put, flushPuts := valuesCursor.Put, func() error { return nil }
+	if batched, ok := valuesCursor.(interface{ PutBatcher() kv.PutBatcher }); ok {
+		batcher := batched.PutBatcher()
+		put, flushPuts = batcher.Put, batcher.Flush
+	}
 	if err := w.values.Load(nil, "", func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error {
 		w.aux = append(append(w.aux[:0], v[:8]...), k...)
-		return valuesCursor.Put(w.aux, v[8:])
+		return put(w.aux, v[8:])
 	}, etl.TransformArgs{Quit: ctx.Done()}); err != nil {
+		return err
+	}
+	if err := flushPuts(); err != nil {
 		return err
 	}
 	w.Close()
