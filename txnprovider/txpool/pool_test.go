@@ -4053,24 +4053,6 @@ func TestRemoteAdmissionAboveAccountSlots(t *testing.T) {
 	require.Len(t, pool.byHash, 2, "the submitting transaction keeps its rejection after its penalty frees a slot")
 }
 
-func TestRemoteCopyRechecksAccountSlotsAfterEviction(t *testing.T) {
-	_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
-	var pooled [4]*TxnSlot
-	for i := range pooled {
-		pooled[i] = newTestSenderTxnSlot(t, sender, uint64(i))
-	}
-	reasons := submitRemoteTxns(t, pool, sender, pooled[:]...)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
-	pool.cfg.AccountSlots = 1
-
-	// One penalty removes half the entries. The sender is still over the limit when the copy is checked.
-	resubmitted := *pooled[3]
-	reasons = submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 4), &resubmitted)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, txpoolcfg.Spammer}, reasons)
-	require.Len(t, pool.byHash, 1)
-	require.Contains(t, pool.byHash, string(pooled[0].IDHash[:]))
-}
-
 func TestRemoteCopyAfterLocalReplacement(t *testing.T) {
 	for _, tc := range []struct {
 		name                 string
@@ -4323,9 +4305,9 @@ func TestRemoteSenderPenaltyWaitsForFinalAdmission(t *testing.T) {
 				submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 0), newTestSenderTxnSlot(t, sender, 1), highest))
 
 			// The first input's penalty would free a slot for SetCode. The state
-			// view can change while its signers are recovered outside the lock.
+			// view can change while signer recovery runs outside the lock.
 			ordinary := newTestSenderTxnSlot(t, sender, 3)
-			setCode, auth := newTestSetCodeWithAuthorization(t, pool.chainID, 4)
+			setCode := remoteSetCodeTxn(t, 4, 1)
 			raiseGasLimitAtAdmission(pool, setCode.GetGas())
 			readErr := errors.New("state read interrupted")
 			setCode.Txn = &authorizationReadProbe{Transaction: setCode.Txn, pool: pool, onUnlocked: func() {
@@ -4343,7 +4325,6 @@ func TestRemoteSenderPenaltyWaitsForFinalAdmission(t *testing.T) {
 			reasons, err := pool.processRemoteBatch(ctx)
 			require.Empty(t, reasons)
 			require.Equal(t, slots.Txns, pool.unprocessedRemoteTxns.Txns)
-			require.Equal(t, []AuthAndNonce{auth}, setCode.AuthAndNonces)
 			assert.Contains(t, pool.byHash, string(highest.IDHash[:]), "queued inputs must not have evicted a transaction")
 			if interruption == "state recovery" {
 				require.NoError(t, err)

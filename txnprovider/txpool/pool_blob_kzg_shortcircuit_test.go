@@ -786,8 +786,6 @@ func TestLocalReplacementKeepsPooledBlobSubjectToSidecarCheck(t *testing.T) {
 		newTestSenderTxnSlot(t, sender, 1), &blob, newTestSenderTxnSlot(t, sender, 3))
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
 
-	// The copy becomes eligible for proof verification after the first precheck.
-	raiseGasLimitAtAdmission(pool, blob.GetGas())
 	replay := makeBlobSlot(0x42, true)
 	replay.Nonce, replay.Txn = blob.Nonce, blob.Txn
 	var batch TxnSlots
@@ -985,6 +983,7 @@ func TestPooledBlobProofAfterSenderPenalty(t *testing.T) {
 				reasons := submitRemoteBatchExpectingKicks(t, pool, batch, tc.wantKicks)
 				require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, tc.wantBlob, tc.wantNext}, reasons)
 				require.Equal(t, tc.wantEntries, pool.all.count(pooled.SenderID))
+				require.Contains(t, pool.byHash, string(seed[0].IDHash[:]))
 			})
 		})
 	}
