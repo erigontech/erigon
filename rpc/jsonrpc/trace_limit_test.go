@@ -51,9 +51,8 @@ import (
 	"github.com/erigontech/erigon/rpc/rpccfg"
 )
 
-// The tracer counts what it keeps as keptTraceBytes counts the result, except for the undefined operation, which is
-// counted before it faults and then dropped. With the bytes left for exactly that count, it keeps the same result; one
-// byte less and the request is over the limit.
+// The tracer counts what keptTraceBytes counts, plus the undefined operation it drops; at exactly that count it keeps
+// the same result, one byte less and it is over the limit.
 func TestOeTracerCountsKeptBytes(t *testing.T) {
 	result, budget := traceAllSites(t, 0, true)
 	total := budget.used.Load()
@@ -86,10 +85,12 @@ func TestOeTracerCountsKeptBytes(t *testing.T) {
 
 	_, budget = traceAllSites(t, testTraceLimit-total+1, true)
 	require.True(t, budget.exceeded())
+
+	result, budget = traceAllSites(t, 0, false)
+	require.Equal(t, keptTraceBytes(result), budget.used.Load())
 }
 
-// Whichever item first does not fit, the tracer keeps nothing it has not counted, and nothing after it. Without vmTrace
-// the count is exact, so a single byte kept past the limit fails.
+// Whichever item first does not fit, the tracer keeps nothing it has not counted, and nothing after it.
 func TestOeTracerKeepsNothingPastLimit(t *testing.T) {
 	for _, vmTrace := range []bool{false, true} {
 		_, budget := traceAllSites(t, 0, vmTrace)
@@ -102,8 +103,7 @@ func TestOeTracerKeepsNothingPastLimit(t *testing.T) {
 	}
 }
 
-// However deep the calls nest, the count is at least the size of the trace_call answer: a frame keeps its whole trace
-// address.
+// However deep the calls nest, the count is at least the size of the trace_call answer.
 func TestOeTracerCountsDeepFrames(t *testing.T) {
 	result := &TraceCallResult{Trace: []*ParityTrace{}}
 	ot := &OeTracer{r: result, budget: newTraceBudget(context.Background(), testTraceLimit), traceAddr: []int{}}
@@ -149,8 +149,8 @@ func TestOeTracerOpcodesPastLimitAllocateNothing(t *testing.T) {
 	}))
 }
 
-// ots_traceTransaction counts every entry it keeps, with its input and output, and not the precompile calls it drops.
-// Past the limit it keeps nothing, not even a precompile call until its exit.
+// ots_traceTransaction counts every entry it keeps and not the precompile calls it drops, and past the limit keeps
+// nothing.
 func TestTransactionTracerCountsKeptBytes(t *testing.T) {
 	tracer := newLimitedTransactionTracer()
 	hooks := tracer.TracingHooks()
@@ -191,8 +191,7 @@ func TestTransactionTracerCountsKeptBytes(t *testing.T) {
 	}
 }
 
-// Each trace_* method that keeps the traces of several calls or transactions counts them together, and refuses a
-// request whose traces pass the limit, as ots_traceTransaction does. One transaction alone is under the limit.
+// Each trace_* method and ots_traceTransaction counts the traces of a request together and refuses it past the limit.
 func TestTraceMethodsLimitTraceSize(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
@@ -253,9 +252,7 @@ func TestTraceMethodsLimitTraceSize(t *testing.T) {
 	require.Len(t, res.Trace, traceLimitOver+1)
 }
 
-// Each method counts the stateDiff of a transaction once it is built, with the traces it keeps. A diff of storerSlots
-// storage slots passes a limit that its trace fits in, and a trace_callMany passes one only with the diffs of its calls
-// together.
+// Each method counts the stateDiff of a transaction with its traces, and trace_callMany the diffs of its calls together.
 func TestTraceMethodsLimitStateDiff(t *testing.T) {
 	c := newTraceLimitChain(t)
 	ctx := context.Background()
@@ -315,10 +312,8 @@ func TestTraceMethodsLimitStateDiff(t *testing.T) {
 	require.Equal(t, newTraceBudget(ctx, 12<<10).err(), err, "trace_callMany")
 }
 
-// trace_filter writes each transaction's traces as soon as they are traced. Where the answer streams to the client
-// (one HTTP call), only the transaction being traced counts; where the answer is held until it is complete (over
-// WebSocket, in process as over IPC, or in a batch), the traces already written count too. A batch holds every answer
-// until its last call, so its trace calls together stay within the limit, however many of them the server runs at once.
+// Where the answer is held until it is complete, trace_filter counts the traces already written too, and the trace calls
+// of a batch stay within the limit together, however many run at once.
 func TestTraceLimitHeldAnswer(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
@@ -357,8 +352,7 @@ func TestTraceLimitHeldAnswer(t *testing.T) {
 	require.NoError(t, client.CallContext(t.Context(), &answer, "trace_transaction", c.smalls[1]), "one HTTP call")
 	for _, batchConcurrency := range []uint{1, 2, 4} {
 		server, client, closeClient := newTraceLimitClient(t, c, limit, batchConcurrency)
-		// The trace calls of a batch share one limit. Two calls that each fit alone and not together both get the
-		// limit error, however many calls run at once, and a call other than a trace call keeps its answer.
+		// Two trace calls that each fit alone and not together both get the limit error; another call keeps its answer.
 		for _, method := range []string{"trace_transaction", "ots_traceTransaction"} {
 			batch := []rpc.BatchElem{
 				{Method: method, Args: []any{c.smalls[0]}, Result: new(json.RawMessage)},
@@ -382,8 +376,7 @@ func TestTraceLimitHeldAnswer(t *testing.T) {
 		for _, i := range []int{0, 2, 3} {
 			require.EqualError(t, mixed[i].Error, limitErr, "call %d of a mixed batch, batch concurrency %d", i, batchConcurrency)
 		}
-		// Only the answers of trace calls count, so a large answer of another call, given before or while a trace call
-		// runs, leaves the trace call all of the limit.
+		// Only the answers of trace calls count.
 		var alone, traced json.RawMessage
 		require.NoError(t, client.CallContext(t.Context(), &alone, "trace_transaction", c.smalls[1]))
 		bigServer, bigClient, closeBig := newTraceLimitClient(t, c, 3*len(alone)/2, batchConcurrency)
@@ -398,8 +391,7 @@ func TestTraceLimitHeldAnswer(t *testing.T) {
 		require.Equal(t, alone, traced)
 		closeBig()
 		if batchConcurrency == 1 {
-			// A trace call's answer takes the place of what it reserved: a vmTrace-only call counts the call frames it
-			// builds and then drops, and once it is answered the next trace call has the rest of the limit again.
+			// A trace call's answer replaces what it reserved, so the next trace call has the rest of the limit again.
 			_, handOff, closeHandOff := newTraceLimitClient(t, c, 5*len(alone)/4, batchConcurrency)
 			calls := []rpc.BatchElem{
 				{Method: "trace_call", Args: []any{c.call(c.inputs, traceLimitSmall/2), []string{TraceTypeVmTrace}}, Result: new(json.RawMessage)},
@@ -429,9 +421,7 @@ func TestTraceLimitHeldAnswer(t *testing.T) {
 		require.NotNil(t, answers[0].Error, "batch concurrency %d", batchConcurrency)
 		require.Equal(t, limitErr, answers[0].Error.Message)
 
-		// Calls whose answers fit together are all answered, with the answers they get alone: each answer takes the
-		// place of what its call reserved, and a call of these methods reserves no more than its answer takes (vmTrace
-		// counts more), so calls that run at once stay within the limit even when their answers add up to 0.95 of it.
+		// Calls whose answers fit together get the answers they get alone, even at 0.95 of the limit.
 		for _, method := range []string{"trace_transaction", "ots_traceTransaction"} {
 			alone, total := make([]json.RawMessage, 2), 0
 			for i := range alone {
@@ -467,8 +457,7 @@ func TestTraceLimitHeldAnswer(t *testing.T) {
 	}
 }
 
-// newTraceLimitClient serves the trace and ots methods at limit and batchConcurrency over HTTP, and returns the server,
-// a client and a func that closes both.
+// newTraceLimitClient serves the trace and ots methods at limit and batchConcurrency over HTTP.
 func newTraceLimitClient(t *testing.T, c *traceLimitChain, limit int, batchConcurrency uint) (*rpc.Server, *rpc.Client, func()) {
 	t.Helper()
 	api := newTraceLimitAPI(c.m, limit)
@@ -490,8 +479,7 @@ type bigAnswer struct{}
 // Answer returns n bytes.
 func (bigAnswer) Answer(n int) string { return strings.Repeat("a", n) }
 
-// The requests of a batch reserve what they keep in the bytes the batch holds, so together they stay within the
-// limit. A reserve past it reserves nothing and refuses the batch, which fails every request of it for good, and hold
+// The requests of a batch reserve in the bytes it holds; a reserve past the limit refuses the batch for good, and hold
 // gives back what a request no longer keeps.
 func TestTraceBudgetReservesInBatch(t *testing.T) {
 	held, refused := new(atomic.Int64), new(atomic.Value)
@@ -514,8 +502,7 @@ func TestTraceBudgetReservesInBatch(t *testing.T) {
 	require.Equal(t, int64(15), held.Load())
 }
 
-// Every trace_* method and ots_traceTransaction waits for one of the --rpc.trace.concurrency slots before it opens the
-// database, fails as the server overloaded once it waited --rpc.evmtimeout, and gives the slot back when it returns.
+// Every trace method waits for a slot, fails as the server overloaded after --rpc.evmtimeout, and gives it back.
 func TestTraceMethodsTakeASlot(t *testing.T) {
 	m := execmoduletester.New(t)
 	base := NewBaseApi(nil, m.StateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs, TraceConcurrency: 1, EvmCallTimeout: 500 * time.Millisecond})
@@ -590,18 +577,7 @@ func TestTraceMethodsTakeASlot(t *testing.T) {
 	}
 }
 
-// keptBytes counts a call frame as the tracer does: without the vmTrace, the frames and the output are all it counts.
-func TestParityTraceKeptBytes(t *testing.T) {
-	result, budget := traceAllSites(t, 0, false)
-	n := 2 * len(result.Output)
-	for _, trace := range result.Trace {
-		n += trace.keptBytes()
-	}
-	require.Equal(t, budget.used.Load(), int64(n))
-}
-
-// keptBytes counts a stateDiff at least at its encoded size: an account at the largest change of its balance, code and
-// nonce, a changed storage slot, and two bytes for every byte of code, whether changed or created.
+// keptBytes counts a stateDiff at least at its encoded size.
 func TestStateDiffKeptBytes(t *testing.T) {
 	most := new(uint256.Int).SetAllOne()
 	changed := &StateDiffAccount{
@@ -667,8 +643,7 @@ const (
 	traceLimitData  = 256 << 10
 )
 
-// traceAllSites traces, with the vmTrace, a transaction that keeps each kind of data the trace counts, on a budget that
-// has already counted used bytes.
+// traceAllSites traces a transaction that keeps each kind of data the trace counts, on a budget already at used bytes.
 func traceAllSites(t *testing.T, used int64, vmTrace bool) (*TraceCallResult, *traceBudget) {
 	t.Helper()
 	// Init code of a contract whose code returns 4 bytes.
@@ -700,19 +675,7 @@ func traceAllSites(t *testing.T, used int64, vmTrace bool) (*TraceCallResult, *t
 func keptTraceBytes(r *TraceCallResult) int64 {
 	n := 2 * len(r.Output)
 	for _, trace := range r.Trace {
-		n += traceFrameSize + 2*len(trace.TraceAddress)
-		switch action := trace.Action.(type) {
-		case *CallTraceAction:
-			n += 2 * len(action.Input)
-		case *CreateTraceAction:
-			n += 2 * len(action.Init)
-		}
-		switch result := trace.Result.(type) {
-		case *TraceResult:
-			n += 2 * len(result.Output)
-		case *CreateTraceResult:
-			n += 2 * len(result.Code)
-		}
+		n += trace.keptBytes()
 	}
 	var countVmTrace func(*VmTrace)
 	countVmTrace = func(vmTrace *VmTrace) {
@@ -741,12 +704,10 @@ func keptTraceBytes(r *TraceCallResult) int64 {
 	return int64(n)
 }
 
-// traceLimitChain has two contracts that make as many calls as the first word of their input says: inputs passes
-// traceLimitData bytes of memory to each call, windows gives each call an output window of traceLimitData bytes. A
-// third, storer, writes as many storage slots as the first word of its input says. It mines a transaction of
-// traceLimitOver calls to inputs, then a block of two transactions of traceLimitHalf calls, then one of two
-// transactions of traceLimitSmall calls, then an empty block, so that the blocks of two are traced in parallel, then a
-// transaction that writes storerSlots slots.
+// traceLimitChain has contracts that make as many calls as the first word of their input says, inputs with
+// traceLimitData bytes of input and windows with an output window of that size, and storer, which writes as many slots.
+// Its blocks hold traceLimitOver calls, two transactions of traceLimitHalf and of traceLimitSmall calls (traced in
+// parallel), nothing, and a storer transaction.
 type traceLimitChain struct {
 	*baseFeeTestChain
 	inputs, windows, storer common.Address
@@ -829,8 +790,7 @@ func traceLimitWord(n int) []byte {
 	return uint256.NewInt(uint64(n)).PaddedBytes(32)
 }
 
-// callLoop returns code that makes as many calls as the first word of its input says, at least one, to an account
-// without code, each with inSize bytes of memory as input and an output window of outSize bytes.
+// callLoop returns code that makes as many calls as its first input word says, with inSize input and outSize output.
 func callLoop(inSize, outSize int) []byte {
 	p := program.New().Push(0).Op(vm.CALLDATALOAD)
 	p, loop := p.Jumpdest()
@@ -839,8 +799,7 @@ func callLoop(inSize, outSize int) []byte {
 	return p.Op(vm.STOP).Bytes()
 }
 
-// storeLoop returns code that writes as many storage slots as the first word of its input says, at least one, each with
-// its own number.
+// storeLoop returns code that writes as many storage slots as its first input word says.
 func storeLoop() []byte {
 	p := program.New().Push(0).Op(vm.CALLDATALOAD)
 	p, loop := p.Jumpdest()
@@ -848,8 +807,7 @@ func storeLoop() []byte {
 	return p.Op(vm.STOP).Bytes()
 }
 
-// deepCalls returns code that calls itself as many levels deep as the first word of its input says, and at the bottom
-// makes the given number of calls to an account without code.
+// deepCalls returns code that calls itself as many levels deep as its first input word says, then makes calls calls.
 func deepCalls(calls int) []byte {
 	recurse := func(bottom uint64) *program.Program {
 		p := program.New().Push(0).Op(vm.CALLDATALOAD, vm.DUP1, vm.ISZERO, vm.PUSH2).Append([]byte{byte(bottom >> 8), byte(bottom)})

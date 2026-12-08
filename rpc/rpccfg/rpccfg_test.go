@@ -26,8 +26,7 @@ import (
 	"github.com/erigontech/erigon/common/estimate"
 )
 
-// The default follows reth's max(cores-2, 2), but gives one slot per four times the trace limit of memory at most, so
-// one per 2 GiB at the default limit.
+// The default is max(cores-2, 2), capped at one slot per four times the trace limit of memory.
 func TestDefaultTraceConcurrency(t *testing.T) {
 	const gib = 1 << 30
 	for _, c := range []struct {

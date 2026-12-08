@@ -226,8 +226,7 @@ func TestServerCancelCallsOnDisconnect(t *testing.T) {
 	svc.awaitDone(t)
 }
 
-// tokenService takes a token of sem in each call, as a trace method takes its slot, and reports how many are taken. It
-// is registered as trace, since only trace calls carry the token their message holds (isTraceCall).
+// tokenService takes a token of sem in each call, as a trace method takes its slot, and reports how many are taken.
 type tokenService struct {
 	sem   chan struct{}
 	taken chan struct{}
@@ -241,9 +240,8 @@ func (s *tokenService) Take(ctx context.Context) (int, error) {
 	return len(s.sem), nil
 }
 
-// A token of TakeUntilAnswered stays taken until the answer is written, the calls of a batch share one, a direct call
-// gives its token back with release, and a call waits for a token no longer than its wait or its ctx, and only once
-// in a message.
+// A token stays taken until the answer is written, a batch shares one, a direct call gives it back with release, and a
+// message waits for it at most once, no longer than its wait or its ctx.
 func TestTakeUntilAnswered(t *testing.T) {
 	t.Parallel()
 	svc := &tokenService{sem: make(chan struct{}, 1), taken: make(chan struct{}, 2)}
@@ -256,8 +254,7 @@ func TestTakeUntilAnswered(t *testing.T) {
 	answers := bufio.NewReader(clientConn)
 	require.NoError(t, clientConn.SetDeadline(time.Now().Add(5*time.Second)))
 
-	// The pipe holds no answer that is not read: once the first byte of the answer is read, the method has returned and
-	// the rest of its answer waits to be written.
+	// The pipe has no buffer: once the first byte is read, the method has returned and the rest waits to be written.
 	_, err := io.WriteString(clientConn, `{"jsonrpc":"2.0","id":1,"method":"trace_take"}`+"\n")
 	require.NoError(t, err)
 	<-svc.taken
@@ -314,8 +311,7 @@ func (slotValueService) Probe(ctx context.Context) [2]bool {
 	return [2]bool{ctx.Value(heldKey{}) != nil, buffered}
 }
 
-// Only a message with a trace call carries the token holder and the buffered-answer marker, so other messages do not
-// pay for them.
+// Only a message with a trace call carries the token holder and the buffered-answer marker.
 func TestOnlyTraceMessagesCarrySlotValues(t *testing.T) {
 	t.Parallel()
 	server := NewServer(50, false /* traceRequests */, false /* debugSingleRequests */, true, log.New(), 100)
