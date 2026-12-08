@@ -60,6 +60,32 @@ SETHEAD_CALL_TIMEOUT_SEC="${SETHEAD_CALL_TIMEOUT_SEC:-1800}" # 30 min per curl c
 # ceiling, hours later, as its first report.
 FORBIDDEN_PATTERNS="parent's total difficulty not found|Could not start execution service|invalid block|halting process|snapshot step misalignment|append with gap|negative txs count|sparse in requested range|unexpected amount after segments merge|exec blocks error: nil block|txNums stuck at|Execution failed"
 
+# SPEC_FATAL_PATTERNS — structural violations, derived from spec/lean rather
+# than from incident history. Each line here is the observable form of a rule
+# the spec states, so the harness checks the rule and not the symptom that
+# happened to be noticed first:
+#
+#   visibleEnd=0            a lookup level collapsed — LOOKUP.md's one rule,
+#                           that a lookup must never turn unreadable into absent
+#   panic:/fatal error:     a crash, usually incoherent parts of one set (R8).
+#                           Named as a crash: without this the harness reports
+#                           it as "eth_blockNumber returned null"
+#   salt retries/duplicate  a produced set whose content is wrong — the
+#     transaction keys      2026-12-08 segment of 204 distinct txns
+#   Empty Code              a miss reported as a value, which is how the
+#                           visibility collapse surfaced as a consensus error
+#
+# Kept out of FORBIDDEN_PATTERNS deliberately: that list also feeds the
+# soft-wedge heuristic, which exists to tolerate benign spam during a healthy
+# recovery. These are not spam, and one occurrence is a failure.
+SPEC_FATAL_PATTERNS="visibleEnd=0|^panic:|fatal error:|salt retries all collided|duplicate transaction keys|Empty Code"
+
+# SPEC_WATCH_PATTERNS — counted and reported, never fatal. The divergence
+# self-check asks for exactly this ("halt and investigate"), but its frequency
+# after the published-range guard is unmeasured, so it is surfaced rather than
+# enforced until a run shows what it does.
+SPEC_WATCH_PATTERNS="diverge from canonical"
+
 # recovery_timeout_for_depth scales the scenario-3 recovery window with
 # unwind depth. Empirically (2026-06-28 hoodi soaks) the post-setHead
 # recovery splits roughly into:
@@ -722,6 +748,13 @@ scenario_test() {
     errors=$(tail -c +"$((log_offset + 1))" "$LOG" 2>/dev/null \
         | grep -cE "$FORBIDDEN_PATTERNS" \
         || true)
+    local spec_errors spec_watch
+    spec_errors=$(tail -c +"$((log_offset + 1))" "$LOG" 2>/dev/null \
+        | grep -cE "$SPEC_FATAL_PATTERNS" \
+        || true)
+    spec_watch=$(tail -c +"$((log_offset + 1))" "$LOG" 2>/dev/null \
+        | grep -cE "$SPEC_WATCH_PATTERNS" \
+        || true)
     # Let background retire+merge finish before measuring inventory —
     # otherwise a merge that Inventory has already registered but whose
     # physical file rename is still in flight false-fires as inv_missing.
@@ -741,6 +774,16 @@ scenario_test() {
         note="${note}+errors=${errors}"
         PHASE_RC=1
         OVERALL_RC=1
+    fi
+    if [[ ${spec_errors:-0} -gt 0 ]]; then
+        note="${note}+spec=${spec_errors}"
+        PHASE_RC=1
+        OVERALL_RC=1
+        tail -c +"$((log_offset + 1))" "$LOG" 2>/dev/null \
+            | grep -nE "$SPEC_FATAL_PATTERNS" | head -5 >&2 || true
+    fi
+    if [[ ${spec_watch:-0} -gt 0 ]]; then
+        note="${note}+watch=${spec_watch}"
     fi
     # missing-on-disk delta is always a hard regression (toml advertises
     # files that aren't there → next setHead reads stale view).
