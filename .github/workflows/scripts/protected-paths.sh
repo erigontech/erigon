@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Close a fork pull request whose author has no write access when it changes
-# CI, agent instructions or security files, and remove its workflow runs that
-# wait for approval. Reads the pull request only through the API.
+# Close and lock a fork pull request whose author has no write access when it
+# changes CI, agent instructions or security files, and remove its workflow runs
+# that wait for approval. Reads the pull request only through the API.
 #
 # Inputs (env): REPO, PR, AUTHOR, BASE_SHA, HEAD_SHA, HEAD_REPO_ID, HEAD_REF, RUNNER_TEMP,
 # NOTIFICATION_TEAM (optional, e.g. "erigontech/<team>").
@@ -58,7 +58,8 @@ if [ ! -s "$tmp/hits.txt" ]; then
 fi
 
 # A separate assignment, so that a failed request stops the script.
-state=$(gh api "repos/$REPO/pulls/$PR" --jq .state)
+pr_state=$(gh api "repos/$REPO/pulls/$PR" --jq '"\(.state) \(.locked)"')
+read -r state locked <<<"$pr_state"
 if [ "$state" = open ]; then
   gh api -X PATCH "repos/$REPO/pulls/$PR" -f state=closed >/dev/null
   {
@@ -67,7 +68,7 @@ if [ "$state" = open ]; then
     head -n 20 "$tmp/hits.txt" | cut -c 1-200 | tr '`' "'" \
       | while IFS= read -r f; do echo "- \`$f\`"; done
     echo
-    echo "Such changes require an issue first and can be done only by team members, so this pull request is closed automatically."
+    echo "Such changes require an issue first and can be done only by team members, so this pull request is closed and locked automatically."
     if [ -n "${NOTIFICATION_TEAM:-}" ]; then
       echo
       echo "cc @${NOTIFICATION_TEAM#@}"
@@ -76,6 +77,15 @@ if [ "$state" = open ]; then
   # The notification must not block the cleanup below.
   gh pr comment "$PR" --repo "$REPO" --body-file "$tmp/comment.md" \
     || echo "::warning::could not comment on pull request $PR"
+fi
+
+# A new comment on the pull request starts review-event runs of the fork's
+# workflows, also after the cleanup below. A locked conversation accepts comments
+# only from users with write access, so it is locked before the runs are listed.
+failed=0
+if [ "$locked" != true ]; then
+  gh api -X PUT "repos/$REPO/issues/$PR/lock" -f lock_reason=resolved \
+    || { echo "::error::could not lock pull request $PR"; failed=1; }
 fi
 
 # Remove runs that wait for approval, so nobody approves them later, and cancel
@@ -107,7 +117,6 @@ jq -r --arg repo_id "$HEAD_REPO_ID" --arg ref "$HEAD_REF" --argjson review_runs 
       or ($review_runs and (.event == "pull_request_review" or .event == "pull_request_review_comment")
         and .head_branch == $ref))
   | "\(.id) \(.status) \(.conclusion)"' "$tmp/runs.json" >"$tmp/runs.txt"
-failed=0
 while read -r id status conclusion <&3; do
   if [ "$status" = action_required ] || [ "$conclusion" = action_required ]; then
     gh api -X DELETE "repos/$REPO/actions/runs/$id" || { echo "::error::could not delete run $id"; failed=1; }

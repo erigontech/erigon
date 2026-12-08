@@ -1,6 +1,6 @@
 name: Protected paths
 
-# Closes pull requests from forks whose authors have no write access when they
+# Closes and locks pull requests from forks whose authors have no write access when they
 # change CI, agent instructions or security files (.github/workflows/scripts/protected-paths.sh).
 # Pull request code is never checked out or run here.
 on:

@@ -85,7 +85,8 @@ case "$*" in
     if [[ " $* " == *" --paginate "* ]]; then
       jq -c --argjson extra "${FAKE_EXTRA_PULL:-null}" '. + ([$extra] - [null])' "$WORK/pulls-page2.json"
     fi ;;
-  *pulls/*) [ -n "${FAKE_STATE_FAIL:-}" ] && exit 1; echo "$FAKE_STATE" ;;
+  *"/lock"*) [ -n "${FAKE_LOCK_FAIL:-}" ] && exit 1; true ;;
+  *pulls/*) [ -n "${FAKE_STATE_FAIL:-}" ] && exit 1; echo "$FAKE_STATE ${FAKE_LOCKED:-false}" ;;
   "pr comment"*) [ -n "${FAKE_COMMENT_FAIL:-}" ] && exit 1; cat "${@: -1}" >>"$GH_LOG" ;;
 esac
 EOF
@@ -132,13 +133,25 @@ expect_not() {
 closes="101 102 105 109 104"
 
 run_case "author with write access" 0 0 "" '.github/workflows/x.yml\n' FAKE_PERM=write
+expect_not "author with write access" '/lock'
 run_case "no protected path" 0 0 "" 'cl/foo.go\nREADME.md\n'
+expect_not "no protected path" '/lock'
 
 run_case "workflow change" 0 1 "$closes" '.github/workflows/probe.yml\ncl/a.go\n'
 expect "workflow change" 'compare/base\.\.\.head'
 expect "workflow change" '^gh api repos/erigontech/erigon/pulls\?state=open&per_page=100 --paginate$'
 expect "workflow change" '^- `\.github/workflows/probe\.yml`$'
 expect "workflow change" '^cc @erigontech/notifications$'
+expect "workflow change" 'this pull request is closed and locked automatically'
+expect "workflow change" '^gh api -X PUT repos/erigontech/erigon/issues/7/lock -f lock_reason=resolved$'
+# Locked before the runs are listed, so that no outsider can start a run after the listing.
+lock_at=$(grep -n -- '/lock' "$(logfile "workflow change")" | head -1 | cut -d: -f1)
+runs_at=$(grep -n -- 'actions/runs?' "$(logfile "workflow change")" | head -1 | cut -d: -f1)
+if [ -n "$lock_at" ] && [ -n "$runs_at" ] && [ "$lock_at" -lt "$runs_at" ]; then
+  ok "workflow change: locked before the runs are listed"
+else
+  not_ok "workflow change: not locked before the runs are listed"
+fi
 expect "workflow change" '-X POST repos/erigontech/erigon/actions/runs/102/force-cancel$'
 expect "workflow change" '-X POST repos/erigontech/erigon/actions/runs/104/force-cancel$'
 expect_not "workflow change" 'RUNS-PIPED'
@@ -168,9 +181,13 @@ expect "runs listing failure after the comment" '^cc @erigontech/notifications$'
 run_case "pull request listing failure after the comment" 1 1 "" '.github/workflows/probe.yml\n' FAKE_PULLS_FAIL=1
 run_case "delete failure fails the job, other runs still handled" 1 1 "$closes" '.github/workflows/probe.yml\n' FAKE_DELETE_FAIL=1
 run_case "cancel failure fails the job, other runs still handled" 1 1 "$closes" '.github/workflows/probe.yml\n' FAKE_CANCEL_FAIL=1
+run_case "lock failure fails the job, runs still handled" 1 1 "$closes" '.github/workflows/probe.yml\n' FAKE_LOCK_FAIL=1
 
 run_case "already closed: only cleanup" 0 0 "$closes" '.github/workflows/probe.yml\n' FAKE_STATE=closed
 expect_not "already closed: only cleanup" 'pr comment'
+expect "already closed: only cleanup" '/issues/7/lock'
+run_case "already closed and locked" 0 0 "$closes" '.github/workflows/probe.yml\n' FAKE_STATE=closed FAKE_LOCKED=true
+expect_not "already closed and locked" '/lock'
 # Another open pull request with the same branch name and commit, from this
 # repository or another fork: review-event runs 105 and 109 could be its runs, so
 # they stay.
