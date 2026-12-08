@@ -316,6 +316,9 @@ func (a *attachment) bound(fn func() error) (err error) {
 	return err
 }
 
+// current refuses the operations of a binding another stream fenced.
+func (a *attachment) current() error { return a.bound(func() error { return nil }) }
+
 // detach retains the session of a stream that ends bound to it.
 func (a *attachment) detach() {
 	if a.sess == nil {
@@ -358,7 +361,7 @@ func (a *attachment) handle(ctx context.Context, f *provepb.ClientFrame) (*prove
 	if !a.owns(f) {
 		return a.reject(f, false, foreign(f, "not this stream's session")), false
 	}
-	if err := a.bound(func() error { return nil }); err != nil {
+	if err := a.current(); err != nil {
 		return a.reject(f, false, err), false
 	}
 	switch k := f.GetKind().(type) {
@@ -490,20 +493,12 @@ func (a *attachment) block(ctx context.Context, f *provepb.ClientFrame, b *prove
 	if used.blocks+1 > l.Blocks || used.bytes+h.size > l.Bytes || used.items+h.items > l.WitnessItems {
 		return a.reject(f, true, refuse(codes.ResourceExhausted, "session limits: %d blocks, %d bytes, %d witness items", l.Blocks, l.Bytes, l.WitnessItems))
 	}
-	select {
-	case s.workers <- struct{}{}:
-	case <-ctx.Done():
-		return a.reject(f, true, refuse(codes.DeadlineExceeded, "block %d: validation deadline", n))
-	}
-	start := time.Now()
-	c, err := s.replayer.check(w, tipHash, tipRoot)
-	<-s.workers
-	s.metrics.replay.ObserveDuration(start)
+	c, err := a.execute(ctx, w, tipHash, tipRoot)
 	if err != nil {
 		return a.reject(f, true, err)
 	}
 	if ctx.Err() != nil {
-		return a.reject(f, true, refuse(codes.DeadlineExceeded, "block %d: validation deadline", n))
+		return a.reject(f, true, late(n))
 	}
 	h.checked = c
 	// Only the bound stream extends the session: its tip is still c's parent.
@@ -518,6 +513,30 @@ func (a *attachment) block(ctx context.Context, f *provepb.ClientFrame, b *prove
 	s.logger.Debug("[eez] block validated", "event", "eez.proof_signer.block_validated", "number", n, "hash", c.block.Hash())
 	return a.validated(f, c)
 }
+
+// execute replays w on the block of hash parent and state root, on a worker
+// slot, unless ctx ends or another stream fences the binding while it waits
+// for one.
+func (a *attachment) execute(ctx context.Context, w *provepb.BlockWitness, parent, root common.Hash) (*checked, error) {
+	s := a.svc
+	select {
+	case s.workers <- struct{}{}:
+	case <-ctx.Done():
+		return nil, late(w.GetNumber())
+	}
+	defer func() { <-s.workers }()
+	if ctx.Err() != nil {
+		return nil, late(w.GetNumber())
+	}
+	if err := a.current(); err != nil {
+		return nil, err
+	}
+	defer s.metrics.replay.ObserveDuration(time.Now())
+	return s.replayer.check(w, parent, root)
+}
+
+// late refuses block n past its validation deadline.
+func late(n uint64) error { return refuse(codes.DeadlineExceeded, "block %d: validation deadline", n) }
 
 // rewind truncates the session after an ancestor, the anchor or a validated
 // block, at a fresh epoch (control-RPC SPEC §4).

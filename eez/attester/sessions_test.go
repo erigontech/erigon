@@ -27,12 +27,14 @@ import (
 	"time"
 
 	"github.com/holiman/uint256"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/l1/recording"
 	"github.com/erigontech/erigon/eez/prove"
@@ -220,7 +222,8 @@ func TestComposerResumes(t *testing.T) {
 }
 
 // TestFencedBlockIsDropped: a block that a Resume on another stream
-// supersedes while it waits for execution is not added to the session.
+// supersedes while it waits for a worker is neither executed nor added to
+// the session.
 func TestFencedBlockIsDropped(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
 	synctest.Test(t, func(t *testing.T) {
@@ -229,10 +232,11 @@ func TestFencedBlockIsDropped(t *testing.T) {
 		svc := newService(t, w, limits)
 		a := streamOf(t, svc, "")
 		ready, _ := a.handle(t.Context(), w.begin(t))
+		executed := samples(t, svc.metrics.replay)
 		svc.workers <- struct{}{}
 		superseded := make(chan *provepb.ServerFrame)
 		go func() {
-			r, _ := a.handle(t.Context(), &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2, Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: w.frame(0)}}})
+			r, _ := a.handle(t.Context(), w.block(ready.SessionId, 1, 2, 0))
 			superseded <- r
 		}()
 		synctest.Wait()
@@ -241,10 +245,35 @@ func TestFencedBlockIsDropped(t *testing.T) {
 		<-svc.workers
 		r = <-superseded
 		require.Equal(t, int32(codes.Aborted), r.GetRejected().GetCode(), "%v", r)
-		svc.mu.Lock()
-		defer svc.mu.Unlock()
-		require.Empty(t, svc.sessions[common.BytesToHash(ready.SessionId)].blocks)
+		require.Equal(t, executed, samples(t, svc.metrics.replay))
+		svc.locked(func() { require.Empty(t, svc.sessions[common.BytesToHash(ready.SessionId)].blocks) })
 	})
+}
+
+// samples is the number of observations of s.
+func samples(t *testing.T, s metrics.Summary) uint64 {
+	t.Helper()
+	var m dto.Metric
+	require.NoError(t, s.Write(&m))
+	return m.GetSummary().GetSampleCount()
+}
+
+// TestPanickedBlockFreesItsWorker: a block whose execution panics frees its
+// worker slot for the next one.
+func TestPanickedBlockFreesItsWorker(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-outbound-630")
+	limits := DefaultLimits
+	limits.Workers = 1
+	svc := newService(t, w, limits)
+	a := streamOf(t, svc, "")
+	ready, _ := a.handle(t.Context(), w.begin(t))
+	engine := svc.replayer.engine
+	svc.replayer.engine = nil
+	require.Panics(t, func() { a.handle(t.Context(), w.block(ready.SessionId, 1, 2, 0)) })
+	require.Empty(t, svc.workers)
+	svc.replayer.engine = engine
+	r, _ := a.handle(t.Context(), w.block(ready.SessionId, 1, 3, 0))
+	require.NotNil(t, r.GetValidated(), "%v", r)
 }
 
 // anchored is a session anchored at block at with n blocks above it, each of
