@@ -132,6 +132,10 @@ Follow [Local verification](#local-verification) before commits, pushes, and PR 
 
 Keep benchmarks in a separate `xyz_bench_test.go` file, not in `xyz_test.go`.
 
+### Sizes
+
+Write byte sizes with `datasize`: `64 * datasize.MB`, not `64 << 20` or `67108864`. Where the code needs an `int`, use `int(64 * datasize.MB)`.
+
 ### Comments
 
 **Default: no comment.** Clear names and small focused functions read on their own. Before adding a comment, ask whether renaming, extracting a helper, or restructuring would remove the need
