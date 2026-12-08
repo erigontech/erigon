@@ -162,7 +162,7 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	}},
 	{"eth_getCode", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
-		return apis.eth.GetCode(ctx, testAddr, &bnh)
+		return ethGetCode(apis.eth, ctx, testAddr, &bnh)
 	}},
 	{"eth_getTransactionCount", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
@@ -363,7 +363,7 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	}},
 	{"eth_call", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
-		res, err := apis.eth.Call(ctx, pruneGatingCallArgs(), &bnh, nil, nil)
+		res, err := ethCall(apis.eth, ctx, pruneGatingCallArgs(), &bnh, nil, nil)
 		return []any{res}, err
 	}},
 	{"eth_estimateGas", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
