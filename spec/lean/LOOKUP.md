@@ -1,0 +1,108 @@
+# The archive as a hierarchical lookup system
+
+The operative description of the archive: a read descends levels until one
+answers. The other documents in this directory build on it.
+
+## The tiers
+
+| Tier | Holds | Mutable | Who fills it |
+| --- | --- | --- | --- |
+| Hot | recent blocks and state, in a database | yes | execution |
+| Cold, local | immutable file sets on this node's disk | no | retire (write-back from hot), or download (fill from remote) |
+| Cold, remote | file sets held by peers and web seeds | no | other nodes |
+
+## Erigon's words, in tier terms
+
+| Erigon | Tier operation |
+| --- | --- |
+| retire | write back a range from hot to cold, local |
+| prune | free the hot tier for a range the cold tier now holds |
+| download | fill a cold local line from cold remote |
+| merge | compaction within the cold tier |
+| seed | serve cold local to cold remote |
+| unwind | invalidate hot, and invalidate the cold lines the reorg orphaned |
+
+## The lookup contract
+
+Calling it a hierarchy of storage describes where bytes sit. The operative
+description is narrower: it is a **hierarchical lookup system**. A read descends
+the levels until one answers, and almost everything in this document is a
+consequence of that.
+
+Each level, asked for a coordinate, can give one of three answers:
+
+| Answer | Meaning |
+| --- | --- |
+| **value** | this level holds it, authoritatively for its range |
+| **absent** | this level definitively does not cover it |
+| **unreadable** | this level should cover it and cannot be consulted |
+
+The contract, in one rule:
+
+> **A lookup must never convert `unreadable` into `absent`.**
+
+That single rule is the whole of 2026-12-08's quieter failure. The cold local
+level became unreadable — its visible file set collapsed — and the lookup
+reported `absent`, which for code size is indistinguishable from an account
+with no code. The node then halted on an EIP-7002 consensus error. Had the
+level returned `unreadable`, the fault would have named itself.
+
+Three further properties the lookup needs, each of which is a requirement
+elsewhere in this document wearing different clothes:
+
+- **One generation per answer.** A level's reply must come from a single
+  consistent view of that level, not from a mixture. This is R8, and the panic
+  of 2026-12-08 was a reply assembled from a primary of one generation and an
+  accessor of another.
+- **An order, and a reason for it.** Nearer levels are more recent and mutable;
+  further ones are immutable and shared. The first authoritative answer wins
+  because a nearer level is never staler, which holds only while promotion
+  respects the frontier rule above.
+- **Two key shapes.** A block is looked up by **identity**, a hash or a number.
+  State is looked up by **position**, a key at a txnum, against a moving
+  frontier. The same hierarchy serves both, and the stopping rules differ: an
+  identity lookup can stop at the first level that has the record, while an
+  as-of lookup must be sure no nearer level holds a later value within range.
+
+## What the tier reading makes obvious
+
+Several requirements stop looking like separate rules and start looking like one
+familiar discipline.
+
+- **A transition must be atomic.** R4 and R5 say a set becomes readable in one
+  step and is destroyed in one step. In tier terms: no reader may observe a
+  half-filled line.
+- **A reference pins a version, not a tag.** R7 and R8 say a reader is bound to
+  the generation it opened and nothing may rewrite a member it holds. In tier
+  terms: a held line cannot be written back over, and the tag alone does not
+  identify the contents — which is the same statement as "a name does not
+  determine its bytes".
+- **One line, one filler.** 2026-12-08's panic was a cold line filled from two
+  sources at once: retire wrote it back from hot while the downloader filled it
+  from remote, and the accessor of one ended up beside the primary of the other.
+  A cache with two fillers and no owner is the whole of that bug.
+- **The catalogue is a directory; the offer is a residency list.** What exists
+  in the cold tier globally, against what this node currently holds. Keeping
+  them apart is why a node's offer cannot decide what is canonical.
+
+## The warning the tier reading carries
+
+A storage hierarchy is usually **transparent**: a reader asks for a value and
+does not learn which tier answered. Erigon is built that way — reads go through
+one view over the hot tier and the visible cold files.
+
+Transparency is what made this morning's failure silent. When the cold tier's
+visible set collapsed, a read for the EIP-7002 predeploy's code did not fail; it
+returned **zero length**, which is indistinguishable from an account that
+legitimately has no code. The node then reported "Empty Code" and halted on
+what looked like a consensus fault rather than a storage one.
+
+So the rule a transparent hierarchy needs, and which the current read paths do
+not keep:
+
+> **A miss must not be reportable as a value.** "The tier that should hold this
+> is not readable" and "the value is empty" are different answers, and a reader
+> that cannot tell them apart will blame the chain for a storage fault.
+
+That is a requirement about the read path, not about the quorum, and it belongs
+in the written spec alongside the lifecycle rules.

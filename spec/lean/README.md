@@ -158,38 +158,28 @@ and its use, and some vocabulary. The toolchain is pinned to the same version,
 `v4.36.0`, which keeps the option of alignment open and stops `stable` drifting
 under the proofs.
 
-## The archive as a hierarchical lookup system
+## The model, in four documents
 
-[`TIERS.md`](TIERS.md) reads the whole thing as a hierarchical lookup: a read
-descends hot database, cold local files, cold remote peers until a level
-answers. Each level can reply **value**, **absent** or **unreadable**, and the
-contract is one rule — *a lookup must never convert `unreadable` into
-`absent`*. That rule is the whole of 2026-12-08's quieter failure, where a
-collapsed cold level reported absence and the node halted on an EIP-7002
-consensus error instead of a storage one. `retire` and `prune` are then a hot to
-colder transition and the freeing that follows it, which is the vocabulary
-another implementation can share — it has no `BlockRetire` and no MDBX, but it
-has tiers.
+| Document | Covers |
+| --- | --- |
+| [`LOOKUP.md`](LOOKUP.md) | the operative description: a read descends levels until one answers, each replying **value**, **absent** or **unreadable** |
+| [`CACHING.md`](CACHING.md) | the local tier as a cache, transitions in both directions, the remote read tier, and why state is a value at a point rather than a record |
+| [`AVAILABILITY.md`](AVAILABILITY.md) | what the archive must guarantee as a population, coverage, and why availability is not canonicity |
+| [`ANCHORING.md`](ANCHORING.md) | how a decision becomes a permanent verifiable record: a postbox at the cost of a write |
 
-It also carries the third line the archive and Otto are adding —
-`db -> local snapshot -> remote snapshot`, with the last **readable in place**
-rather than only fetchable. That tier behaves differently: a whole file is
-authenticated by its infohash but no range of one is, so a sub-file remote read
-can be correct without being canonical; a read gains a third outcome, "not
-resident here", distinct from "absent"; and transparency stops being desirable,
-because a query that silently reaches the swarm is orders of magnitude slower
-and spends someone else's bandwidth.
+The contract the whole thing rests on is one rule, in `LOOKUP.md`: *a lookup
+must never convert `unreadable` into `absent`*. That rule is the whole of
+2026-12-08's quieter failure, where a collapsed cold level reported absence and
+the node halted on an EIP-7002 consensus error instead of a storage one.
 
-It is also where several requirements collapse into one discipline: an atomic
-transition is "no reader sees a half-filled line", generation binding is "a held
-line cannot be written back over, and the tag does not identify the contents",
-and 2026-12-08's panic was one line filled from two sources with no owner.
-
-And it carries a warning the lifecycle rules do not state: a transparent
-hierarchy must never let a **miss** be reported as a **value**. That is what
-made this morning's failure silent — a collapsed cold tier returned zero-length
-code rather than an error, which is indistinguishable from an account with no
-code, so the node blamed the chain for a storage fault.
+Two findings in those documents are worth reading before the rest. **A domain
+needs to be available, not resident** — latency is the cost of a coordinate that
+is not held locally — and because there is no remote *read* level for state, the
+implementation must insist on local completeness, which is what makes the
+visibility rules load-bearing and where six fixes have landed. And **nodes are
+expected to be partial**, so the catalogue cannot be a union of offers: the
+archive's defining property is that the whole canonical set is available though
+every supplier holds a part of it.
 
 ## Vocabulary
 
