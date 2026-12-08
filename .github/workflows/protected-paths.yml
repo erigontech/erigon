@@ -1,114 +1,45 @@
 name: Protected paths
 
 # Closes pull requests from forks whose authors have no write access when they
-# change CI, agent instructions or security files. The job reads the pull request
-# only through the API and never checks out or runs its code.
+# change CI, agent instructions or security files (.github/workflows/scripts/protected-paths.sh).
+# Pull request code is never checked out or run here.
 on:
-  pull_request_target: # zizmor: ignore[dangerous-triggers] no checkout; the PR is read only through the API
+  pull_request_target: # zizmor: ignore[dangerous-triggers] only the base branch is checked out; the PR is read through the API
     types:
       - opened
       - reopened
       - synchronize
       - edited
+      - closed
 
 permissions: {}
 
 jobs:
   close:
-    if: >-
-      github.event.pull_request.head.repo.full_name != github.repository
-      && (github.event.action != 'edited' || github.event.changes.base)
+    if: github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       actions: write
+      contents: read
       pull-requests: write
     steps:
+      - name: Checkout the script from the base branch
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows/scripts/protected-paths.sh
+          sparse-checkout-cone-mode: false
+
       - name: Close if protected paths change
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
           # Repository variable, e.g. "erigontech/<team>"; no mention when it is unset.
           NOTIFICATION_TEAM: ${{ vars.NOTIFICATION_TEAM }}
-          # One extended regular expression per line, matched case-insensitively.
-          # Directories match their own path too, so a symlink with that name counts.
-          PROTECTED: |-
-            ^\.github(/|$)
-            (^|/)agents\.md$
-            (^|/)claude\.md$
-            (^|/)gemini\.md$
-            ^\.claude(/|$)
-            ^\.codex(/|$)
-            ^\.cursor(/|$)
-            ^\.cursorrules$
-            ^\.gemini(/|$)
-            ^\.vscode(/|$)
-            ^\.devcontainer(/|$)
-            ^\.mcp\.json$
-            (^|/)CODEOWNERS$
-            ^SECURITY\.md$
-            ^\.gitmodules$
-        run: |
-          set -euo pipefail
-
-          # An empty pattern would match every file.
-          grep -v '^[[:space:]]*$' <<<"$PROTECTED" > "$RUNNER_TEMP/protected.txt"
-
-          permission=$(gh api "repos/$REPO/collaborators/$AUTHOR/permission" --jq .permission)
-          case "$permission" in
-            admin|write) echo "$AUTHOR has $permission access"; exit 0 ;;
-          esac
-
-          # The files API lists at most 3000 files, so a larger PR counts as protected.
-          if [ "$CHANGED_FILES" -gt 3000 ]; then
-            echo "(more than 3000 changed files)" > "$RUNNER_TEMP/hits.txt"
-          else
-            gh api "repos/$REPO/pulls/$PR/files" --paginate \
-              --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/files.txt"
-            # grep exits with 1 when nothing matches and with 2 on an error.
-            { grep -iE -f "$RUNNER_TEMP/protected.txt" "$RUNNER_TEMP/files.txt" || [ $? -eq 1 ]; } \
-              | sort -u > "$RUNNER_TEMP/hits.txt"
-          fi
-          if [ ! -s "$RUNNER_TEMP/hits.txt" ]; then
-            echo "No protected paths changed"
-            exit 0
-          fi
-
-          gh pr close "$PR" --repo "$REPO"
-
-          # Remove runs that wait for approval, so nobody approves them later,
-          # and cancel runs that already started. Runs of a fork pull request are
-          # not linked to it, so they are matched by head repository and commit.
-          # All pages are read first: deleting runs shifts the later pages.
-          gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=100" --paginate \
-            > "$RUNNER_TEMP/runs.json"
-          jq -r --arg repo "$HEAD_REPO" \
-              '.workflow_runs[] | select(.head_repository.full_name == $repo) | "\(.id) \(.status) \(.conclusion)"' \
-              "$RUNNER_TEMP/runs.json" \
-          | while read -r id status conclusion; do
-              if [ "$status" = action_required ] || [ "$conclusion" = action_required ]; then
-                gh api -X DELETE "repos/$REPO/actions/runs/$id" || echo "::warning::could not delete run $id"
-              elif [ "$status" != completed ]; then
-                gh api -X POST "repos/$REPO/actions/runs/$id/cancel" || echo "::warning::could not cancel run $id"
-              fi
-            done
-
-          {
-            echo "This pull request changes files that only team members may change:"
-            echo
-            head -n 20 "$RUNNER_TEMP/hits.txt" | cut -c 1-200 | tr '`' "'" \
-              | while IFS= read -r f; do echo "- \`$f\`"; done
-            echo
-            echo "Such changes require an issue first and can be done only by team members, so this pull request is closed automatically."
-            if [ -n "$NOTIFICATION_TEAM" ]; then
-              echo
-              echo "cc @${NOTIFICATION_TEAM#@}"
-            fi
-          } > "$RUNNER_TEMP/comment.md"
-          gh pr comment "$PR" --repo "$REPO" --body-file "$RUNNER_TEMP/comment.md" \
-            || echo "::warning::could not comment on pull request $PR"
+        run: bash .github/workflows/scripts/protected-paths.sh

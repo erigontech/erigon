@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Close a fork pull request whose author has no write access when it changes
+# CI, agent instructions or security files, and remove its workflow runs that
+# wait for approval. Reads the pull request only through the API.
+#
+# Inputs (env): REPO, PR, AUTHOR, BASE_SHA, HEAD_SHA, HEAD_REPO_ID, RUNNER_TEMP,
+# NOTIFICATION_TEAM (optional, e.g. "erigontech/<team>").
+# Test: bash .github/workflows/scripts/protected-paths.test.sh
+set -euo pipefail
+
+# One extended regular expression per line, matched case-insensitively against
+# every changed path. Agent tools read these files in any directory, and a
+# directory matches its own path too, so a symlink with that name counts.
+PROTECTED='
+(^|/)\.github(/|$)
+(^|/)\.agents(/|$)
+(^|/)\.claude(/|$)
+(^|/)\.codex(/|$)
+(^|/)\.cursor(/|$)
+(^|/)\.gemini(/|$)
+(^|/)\.vscode(/|$)
+(^|/)\.devcontainer(/|$)
+(^|/)agents(\.override)?\.md$
+(^|/)claude(\.local)?\.md$
+(^|/)gemini\.md$
+(^|/)\.cursorrules$
+(^|/)\.mcp\.json$
+(^|/)CODEOWNERS$
+^SECURITY\.md$
+^\.gitmodules$
+'
+# The compare API lists at most this many files.
+COMPARE_FILE_LIMIT=300
+
+tmp="$RUNNER_TEMP"
+grep -v '^[[:space:]]*$' <<<"$PROTECTED" >"$tmp/protected.txt"
+
+permission=$(gh api "repos/$REPO/collaborators/$AUTHOR/permission" --jq .permission)
+case "$permission" in
+  admin|write) echo "$AUTHOR has $permission access"; exit 0 ;;
+esac
+
+# Check the commit of this event, not the live head: its runs use its workflow
+# files, and a later push must not hide what it changed.
+gh api "repos/$REPO/compare/$BASE_SHA...$HEAD_SHA" >"$tmp/compare.json"
+if [ "$(jq '.files | length' "$tmp/compare.json")" -ge "$COMPARE_FILE_LIMIT" ]; then
+  echo "($COMPARE_FILE_LIMIT or more changed files, too many to check)" >"$tmp/hits.txt"
+else
+  jq -r '.files[] | .filename, (.previous_filename // empty)' "$tmp/compare.json" >"$tmp/files.txt"
+  # grep exits with 1 when nothing matches and with 2 on an error.
+  { grep -iE -f "$tmp/protected.txt" "$tmp/files.txt" || [ $? -eq 1 ]; } | sort -u >"$tmp/hits.txt"
+fi
+if [ ! -s "$tmp/hits.txt" ]; then
+  echo "No protected paths changed"
+  exit 0
+fi
+
+closed_now=false
+if [ "$(gh api "repos/$REPO/pulls/$PR" --jq .state)" = open ]; then
+  gh api -X PATCH "repos/$REPO/pulls/$PR" -f state=closed >/dev/null
+  closed_now=true
+fi
+
+# Remove runs that wait for approval, so nobody approves them later, and cancel
+# runs that already started. Runs of a fork pull request are not linked to it,
+# so they are matched by head repository id (a fork can be renamed) and commit.
+# All pages are read first: deleting runs shifts the later pages.
+gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=100" --paginate \
+  >"$tmp/runs.json"
+jq -r --arg repo_id "$HEAD_REPO_ID" \
+  '.workflow_runs[] | select((.head_repository.id | tostring) == $repo_id) | "\(.id) \(.status) \(.conclusion)"' \
+  "$tmp/runs.json" \
+| while read -r id status conclusion; do
+    if [ "$status" = action_required ] || [ "$conclusion" = action_required ]; then
+      gh api -X DELETE "repos/$REPO/actions/runs/$id" || echo "::warning::could not delete run $id"
+    elif [ "$status" != completed ]; then
+      gh api -X POST "repos/$REPO/actions/runs/$id/cancel" || echo "::warning::could not cancel run $id"
+    fi
+  done
+
+if [ "$closed_now" = true ]; then
+  {
+    echo "This pull request changes files that only team members may change:"
+    echo
+    head -n 20 "$tmp/hits.txt" | cut -c 1-200 | tr '`' "'" \
+      | while IFS= read -r f; do echo "- \`$f\`"; done
+    echo
+    echo "Such changes require an issue first and can be done only by team members, so this pull request is closed automatically."
+    if [ -n "${NOTIFICATION_TEAM:-}" ]; then
+      echo
+      echo "cc @${NOTIFICATION_TEAM#@}"
+    fi
+  } >"$tmp/comment.md"
+  gh pr comment "$PR" --repo "$REPO" --body-file "$tmp/comment.md" \
+    || echo "::warning::could not comment on pull request $PR"
+fi
