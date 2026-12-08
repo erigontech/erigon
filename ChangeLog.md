@@ -14,7 +14,7 @@
 
 ### Changed
 
-- execution: remove EIP-4758 for Bogota devnet-3. `SELFDESTRUCT` again clears code, storage and nonce for contracts created in the same transaction, while preserving any remaining balance under EIP-8246 (#27547).
+- execution: remove EIP-4758 for Hegota devnet-0. `SELFDESTRUCT` again clears code, storage and nonce for contracts created in the same transaction, while preserving any remaining balance under EIP-8246 (#27547).
 
 # Erigon v3.9.0 — TBD
 
