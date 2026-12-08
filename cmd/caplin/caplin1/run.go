@@ -540,6 +540,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	registry.RegisterGossipServices(
 		gossipManager,
 		forkChoice,
+		syncedDataManager.SelectedHeadMatchesPublished,
 		ethClock,
 		beaconConfig,
 		syncedDataManager.ActiveValidatorCount,
@@ -718,6 +719,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	sync := stages.ConsensusClStages()
 
 	logger.Info("[Caplin] starting clstages loop")
+	go stages.RunStallProbe(ctx, stageCfg)
 	err = sync.StartWithStage(ctx, "DownloadHistoricalBlocks", logger, stageCfg)
 	logger.Info("[Caplin] exiting clstages loop")
 	if err != nil {
