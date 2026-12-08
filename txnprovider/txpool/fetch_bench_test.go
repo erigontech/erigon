@@ -17,7 +17,6 @@
 package txpool
 
 import (
-	"bytes"
 	"fmt"
 	"testing"
 
@@ -33,7 +32,6 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
-	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -97,34 +95,17 @@ func newMinedBlockBenchmark(b *testing.B) (*TxPool, *Fetch, *remoteproto.StateCh
 		key, generateErr := crypto.GenerateKey()
 		require.NoError(b, generateErr)
 		senders[i] = crypto.PubkeyToAddress(key.PublicKey)
-		txn, signErr := types.SignTx(
-			types.NewTransaction(0, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil),
-			*types.LatestSignerForChainID(&pool.chainID), key,
-		)
-		require.NoError(b, signErr)
-		var encoded bytes.Buffer
-		require.NoError(b, txn.MarshalBinary(&encoded))
-		txns[i] = &TxnSlot{
-			Txn:    txn,
-			Rlp:    encoded.Bytes(),
-			Nonce:  txn.GetNonce(),
-			IDHash: txn.Hash(),
-			Size:   uint32(encoded.Len()),
-		}
+		txn := types.MustSignNewTx(key, *types.LatestSignerForChainID(&pool.chainID),
+			types.NewTransaction(0, common.Address{2}, uint256.NewInt(0), 21_000, uint256.NewInt(2), nil))
+		txns[i] = encodeRemoteTxn(b, &TxnSlot{Txn: txn})
 		batch.ChangeBatch[0].Txs = append(batch.ChangeBatch[0].Txs, txns[i].Rlp)
 	}
 
 	account := accounts.Account{Balance: *uint256.NewInt(common.Ether), CodeHash: accounts.EmptyCodeHash}
 	accountData := accounts.SerialiseV3(&account)
-	require.NoError(b, db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
-		sd, openErr := execctx.NewSharedDomains(ctx, tx, logger)
-		require.NoError(b, openErr)
-		defer sd.Close()
-		for _, sender := range senders {
-			require.NoError(b, sd.DomainPut(kv.AccountsDomain, tx, sender[:], accountData, 1, nil))
-		}
-		return sd.Flush(ctx, tx)
-	}))
+	for _, sender := range senders {
+		writeTestSenderState(b, ctx, db, logger, sender, accountData, 1)
+	}
 
 	require.NoError(b, db.View(ctx, func(tx kv.Tx) error {
 		batch.StateVersionId, err = rawdb.GetStateVersion(tx)
