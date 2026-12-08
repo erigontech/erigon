@@ -59,6 +59,7 @@ jobs:
     permissions:
       contents: read  # github.token used in curl to check existing GitHub release
     #runs-on: ubuntu-latest
+    if: (github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request)
     runs-on: [devops-01-self-hosted]
     environment: dockerhub-publish
     timeout-minutes: 60
@@ -338,7 +339,7 @@ jobs:
 
   test-release:
     name: test on ${{ matrix.id }}
-    if: ${{ ! inputs.skip_tests }}
+    if: (github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request) && (! inputs.skip_tests)
     runs-on: [ self-hosted, qa, Release, "${{ matrix.runner-arch }}" ]
     timeout-minutes: 2800  # 2 days
     needs: [ build-release ]

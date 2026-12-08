@@ -17,6 +17,7 @@ permissions:
 
 jobs:
   clean-exit-bd-test:
+    if: (github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request)
     runs-on: [self-hosted, qa, Ethereum, tip-tracking]
     env:
       ERIGON_REFERENCE_DATA_DIR: /opt/erigon-versions/reference-version/datadir

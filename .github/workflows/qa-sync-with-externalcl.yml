@@ -17,6 +17,7 @@ permissions:
 
 jobs:
   sync-with-externalcl:
+    if: (github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request)
     runs-on: [self-hosted, qa, linux, X64, long-running]
     timeout-minutes: 1440 # 24 hours
     strategy:

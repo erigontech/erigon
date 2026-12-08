@@ -17,6 +17,7 @@ permissions:
 
 jobs:
   mainnet-tip-tracking-test:
+    if: (github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request)
     runs-on: [self-hosted, qa, Ethereum, tip-tracking]
     timeout-minutes: 1300 # 21.66667 hours
     env:

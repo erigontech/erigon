@@ -17,6 +17,7 @@ permissions:
 
 jobs:
   snap-download-test:
+    if: (github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request)
     runs-on: [self-hosted, qa, long-running]
     timeout-minutes: 500
     env:

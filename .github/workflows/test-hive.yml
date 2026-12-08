@@ -18,9 +18,10 @@ jobs:
   test-hive:
     name: test-hive (${{ matrix.sim }}, ${{ matrix.sim-limit }})
     if: >-
-      ${{ !github.event.pull_request.number
+      (github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request)
+      && (!github.event.pull_request.number
       || (!github.event.pull_request.draft
-      && !contains(github.event.pull_request.labels.*.name, 'skip-uncaching')) }}
+      && !contains(github.event.pull_request.labels.*.name, 'skip-uncaching')))
     runs-on:
       group: hive
     timeout-minutes: 60

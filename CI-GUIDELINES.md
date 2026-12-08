@@ -70,6 +70,23 @@ Without `ready_for_review`, converting a draft PR to ready-for-review fires an e
 the workflow doesn't subscribe to, so the job never runs — the PR appears to have
 skipped CI until the next push.
 
+## Self-hosted runners
+
+Code from a fork pull request must never run on a self-hosted runner, also when a
+maintainer approves the run. Every job that may run on a self-hosted runner starts
+its `if:` with the fork guard, and adds any other condition as `&& (<condition>)`:
+
+```yaml
+if: (github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request) && (needs.changes.outputs.code != 'false')
+```
+
+Fork pull requests skip these jobs. Branches of this repository, push, scheduled and
+manual runs are not affected. The merge queue still runs them, also for a fork pull
+request, after a maintainer has approved and queued it. Lint fails when a job lacks the
+guard, or when a workflow with a self-hosted job also has a trigger that outsiders can
+start and that has no pull request to check, such as `issue_comment` or `workflow_run`
+(`.github/workflows/scripts/check_self_hosted_fork_guard.py`).
+
 ## Merge queue
 
 Merge queue checks are the correctness gate. Their contract is strict:

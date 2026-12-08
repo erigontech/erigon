@@ -23,6 +23,7 @@ permissions:
 
 jobs:
   sync-test-bisect:
+    if: (github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request)
     runs-on: [self-hosted, qa, long-running]
     timeout-minutes: 7200  # 5 days
     env:

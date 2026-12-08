@@ -26,6 +26,7 @@ jobs:
           format('{0}-{1}', github.workflow, github.ref)
         }}
       cancel-in-progress: true
+    if: (github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request)
     runs-on: [self-hosted, qa, long-running]
     env:
       ERIGON_DATA_DIR: ${{ github.workspace }}/erigon_data

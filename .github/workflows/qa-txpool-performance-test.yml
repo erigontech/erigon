@@ -21,6 +21,7 @@ permissions:
 
 jobs:
   tx_pool_assertoor_test:
+    if: (github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request)
     runs-on: [self-hosted, qa, X64, long-running]
     env:
       ERIGON_QA_PATH: /home/qarunner/erigon-qa

@@ -21,6 +21,7 @@ permissions:
 jobs:
   stage-exec-test:
     name: stage-exec-test (${{ matrix.mode_name }})
+    if: (github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request)
     runs-on: [self-hosted, qa, Ethereum, tip-tracking]
     strategy:
       fail-fast: false

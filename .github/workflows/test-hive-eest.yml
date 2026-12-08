@@ -161,6 +161,7 @@ jobs:
     permissions:
       contents: read
       actions: write
+    if: (github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request)
     runs-on: ${{ matrix.runner == 'ubuntu-latest' && 'ubuntu-latest' || fromJSON('{"group":"hive"}') }}
     timeout-minutes: 60
     name: test-hive-eest (${{ matrix.shard }})

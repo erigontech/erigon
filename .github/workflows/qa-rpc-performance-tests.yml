@@ -29,6 +29,7 @@ permissions:
 jobs:
   setup:
     name: Setup benchmark run
+    if: (github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request)
     runs-on: [self-hosted, qa]
     permissions:
       contents: read
@@ -85,6 +86,7 @@ jobs:
             runs-on: [self-hosted, qa, Ethereum, rpc-performance]
           - client: geth
             runs-on: [self-hosted, qa, Ethereum, rpc-historical]
+    if: (github.event.pull_request.head.repo.full_name == github.repository || !github.event.pull_request)
     runs-on: ${{ matrix.runs-on }}
     env:
       RUN_ID: ${{ needs.setup.outputs.run_id }}

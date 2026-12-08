@@ -72,6 +72,12 @@ jobs:
           JS_YAML_FROM="${RUNNER_TEMP}/oracle" \
             python3 .github/workflows/scripts/docs-deploy-trigger.test.py --oracle
 
+      # Runs after the step above, which installs python3-yaml.
+      - name: Self-hosted runner fork guard
+        run: |
+          python3 .github/workflows/scripts/check_self_hosted_fork_guard.test.py
+          python3 .github/workflows/scripts/check_self_hosted_fork_guard.py
+
       # -shellcheck '' disables actionlint's built-in inline-script checking;
       # the repo's QA workflow run: blocks have many pre-existing shellcheck
       # warnings that need a separate cleanup pass (#21128).  .sh files are
