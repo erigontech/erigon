@@ -14,6 +14,10 @@ the tip are all V1-era. The exposure appears when a node syncs from scratch and
 retires its own deep history, which is the case §6.3 of the manifest spec
 describes.
 
+**Carried out under:** [format compatibility deployment plan](20261208-format-compatibility-deployment-plan.md).
+This document is the analysis; the deployment plan owns the gate and the
+sequencing.
+
 **Related:** [manifest and distribution](20261205-snapshot-distribution-and-manifest.md)
 §6.1–§6.3 (the parameters that determine a file's bytes, and why they are
 agreed rather than chosen by a producer).
