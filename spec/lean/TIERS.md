@@ -206,6 +206,46 @@ execution produced it, which is what makes it the anchor for trusting state
 files at all, and why its absence at sub-file granularity bounds what a partial
 state read can promise.
 
+## A domain need not be readable, only available
+
+A state file is read as a whole, but **the whole domain does not have to be
+readable at any moment**. It has to be *available* — obtainable if asked for —
+and the cost of a coordinate that is not resident locally is **latency**, not
+failure.
+
+The implementation does not work that way, and the gap is expensive.
+
+Today a hole in a domain's local coverage lowers the visible view, sometimes to
+zero, because the lookup has nowhere to descend to: there is no remote **read**
+level for state, only a fill source. With no next level, a local hole must be
+treated as a correctness problem, so the visibility logic is all-or-nothing and
+every absent or unreadable file becomes a cap. Five fixes to that logic through
+2026-11 and 2026-12, and a sixth on 2026-12-08, were all made inside that
+constraint — each one a different reason why an incomplete list should *not*
+have collapsed the view.
+
+Under the availability reading, none of those situations is an error. A
+coordinate that is not resident is fetched, and the read is slower.
+
+That is the strongest argument for the missing read level: its absence is what
+forces the local tier to be complete, which is what makes the visibility rules
+load-bearing, which is where the bugs came from.
+
+### Two completeness requirements, not one
+
+The distinction the current model collapses:
+
+| | Needs | Why |
+| --- | --- | --- |
+| **Write frontier** | contiguous, resident, readable | execution cannot step forward over a hole in the state it is advancing |
+| **Read coverage** | available | a historical or as-of read of an absent coordinate is a fetch, and costs latency |
+
+Both are real. Only the first justifies refusing to proceed, and the current
+view applies the first's standard to the second's reads. Separating them is
+what lets a node serve history it does not hold, and it is also what lets a
+pruned node answer an old query at all — by descending, rather than by
+declaring the answer absent.
+
 ## Availability is a different axis from canonicity
 
 Once the coldest tier is something you read from, "is this available?" becomes a

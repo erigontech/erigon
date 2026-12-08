@@ -53,7 +53,7 @@ that has not been confirmed by grep, and should be treated as a question.
 | colder to hot (promotion) | `StateCache`, admitted under `ForbidVisibilityLowering` | **full in code, off under test** | `UseStateCache` defaults true; **every soak launcher sets `USE_STATE_CACHE=false`**, so the guard is not armed in the soak |
 | invalidation cascades upward | `visibilityLoweringForbidden` panics if a cold frontier lowers | **partial** | it *detects* the violation; nothing invalidates already-promoted entries |
 | remote tier as a fill source | downloader, web seeds, torrents | **full** | |
-| remote tier as a **read** tier | — | **absent** | Otto is the work in progress |
+| remote tier as a **read** tier | — | **absent** | Otto is the work in progress. Its absence is why a local hole is fatal: with no level to descend to, the visibility logic must treat an incomplete domain as a cap rather than as latency, and six fixes to that logic live inside the constraint |
 | sub-file range commitment | — | **absent** | `proof_root` is the state-trie root recorded inside a file, checked against a header's `stateRoot`: a state anchor, not a commitment over file content |
 | a miss is not a value | — | **absent** | `readCodeSize` returns 0 for an absent account, which is what a codeless account returns. This is how the 2026-12-08 visibility collapse surfaced as an EIP-7002 consensus error |
 
@@ -68,3 +68,9 @@ Three clusters stand out, and they are the agenda rather than a complaint.
 - **Three things are simply absent** and are the next design work: a readable
   remote tier, a commitment at sub-file granularity, and a read path that can
   say "missing" instead of returning a zero.
+
+The first of those is load-bearing for the others. A domain does not need to be
+wholly readable, only available at the cost of latency — but with no level to
+descend to, the implementation must insist on local completeness, which is why
+the visibility rules carry so much weight and why so many fixes have landed in
+them.
