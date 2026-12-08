@@ -40,7 +40,7 @@ cat >"$work/runs-page2.json" <<'EOF'
 EOF
 
 # Open pull requests, on two pages: this one (7), one with another branch name
-# and one at another commit.
+# and one of another fork at another commit.
 # FAKE_EXTRA_PULL adds one to the second page.
 cat >"$work/pulls-page1.json" <<'EOF'
 [{"number":7,"head":{"ref":"feature","sha":"head","repo":{"full_name":"renamed/erigon"}}},
@@ -176,6 +176,10 @@ expect_not "already closed: only cleanup" 'pr comment'
 # they stay.
 run_case "branch name of an open same-repository pull request" 0 1 "101 102 104" '.github/workflows/probe.yml\n' \
   FAKE_EXTRA_PULL='{"number":10,"head":{"ref":"feature","sha":"head","repo":{"full_name":"erigontech/erigon"}}}'
+# A pull request of this repository may have moved on while its review run at
+# this commit still runs.
+run_case "branch name of a same-repository pull request at another commit" 0 1 "101 102 104" '.github/workflows/probe.yml\n' \
+  FAKE_EXTRA_PULL='{"number":13,"head":{"ref":"feature","sha":"new","repo":{"full_name":"erigontech/erigon"}}}'
 run_case "branch name of another fork's open pull request" 0 1 "101 102 104" '.github/workflows/probe.yml\n' \
   FAKE_EXTRA_PULL='{"number":11,"head":{"ref":"feature","sha":"head","repo":{"full_name":"other/erigon"}}}'
 run_case "branch name of a pull request whose fork was deleted" 0 1 "101 102 104" '.github/workflows/probe.yml\n' \

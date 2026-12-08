@@ -85,17 +85,20 @@ fi
 # Runs of a fork pull request are not linked to it, so they are matched by commit
 # and by event: pull_request runs by head repository id (a fork can be renamed);
 # review-event runs, which also use the fork's workflows, have this repository as
-# head repository, so by the fork's branch name. When another open pull request,
-# from this repository or any fork, has the same branch name and commit, its
-# review-event runs look the same, so they are left alone. pull_request_target
+# head repository, so by the fork's branch name. Review-event runs of another open
+# pull request with the same branch name look the same, so they are left alone:
+# for a pull request of this repository at any commit, as it may have moved on
+# while its run here still runs; for another fork only at this commit, so that a
+# common branch name such as main does not block the cleanup. pull_request_target
 # runs, this job included, use the base branch's workflows and are left alone.
 gh api "repos/$REPO/pulls?state=open&per_page=100" --paginate >"$tmp/pulls.json"
-same_branch_prs=$(jq -n --arg ref "$HEAD_REF" --arg sha "$HEAD_SHA" --argjson pr "$PR" \
-  '[inputs[] | select(.head.ref == $ref and .head.sha == $sha and .number != $pr)] | length' "$tmp/pulls.json")
+same_branch_prs=$(jq -n --arg repo "$REPO" --arg ref "$HEAD_REF" --arg sha "$HEAD_SHA" --argjson pr "$PR" \
+  '[inputs[] | select(.head.ref == $ref and .number != $pr
+    and (.head.repo.full_name == $repo or .head.sha == $sha))] | length' "$tmp/pulls.json")
 review_runs=true
 if [ "$same_branch_prs" -ne 0 ]; then
   review_runs=false
-  echo "::warning::another open pull request has the branch name $HEAD_REF and this commit, so review-event runs are left alone"
+  echo "::warning::another open pull request has the branch name $HEAD_REF, so review-event runs are left alone"
 fi
 gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&per_page=100" --paginate \
   >"$tmp/runs.json"
