@@ -173,8 +173,8 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, encodedBlock hexutil.By
 		return &rpc.InvalidParamsError{Message: "block 1 of an AuRa chain is traceable only as the stored canonical block"}
 	}
 	// From the merge on, and on a proof-of-stake parent, the header must pass the proof-of-stake header rules on
-	// its parent, as in newPayload; before it the proof-of-work rules but the difficulty and seal. The engine's own
-	// check also reads the parent's total difficulty, which nodes prune.
+	// its parent, as in newPayload; before it the proof-of-work header rules except the clock, difficulty and seal.
+	// The engine's own check also reads the parent's total difficulty, which nodes prune.
 	parent, err := api._blockReader.Header(ctx, tx, parentHash, parentNum)
 	if err != nil {
 		return err

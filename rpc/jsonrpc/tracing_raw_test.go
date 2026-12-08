@@ -337,9 +337,9 @@ func TestTraceBlockErrors(t *testing.T) {
 }
 
 // TestTraceBlockBeforeMerge traces blocks of a London proof-of-work chain whose merge is set at block 3 and at a
-// far time. A block before both is traced as on a node that imported it, with the proof-of-work header rules but
-// the difficulty and seal and its transaction count checked; a block at either must pass the proof-of-stake header
-// rules.
+// far time. A block before both is traced as on a node that imported it, with the proof-of-work header rules
+// except the clock, difficulty and seal and its transaction count checked; a block at either must pass the
+// proof-of-stake header rules.
 func TestTraceBlockBeforeMerge(t *testing.T) {
 	cfg := mergeHeightChainConfig(3)
 	cfg.LondonBlock = common.NewUint64(0)
