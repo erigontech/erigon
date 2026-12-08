@@ -382,7 +382,7 @@ func TestOperationDeadline(t *testing.T) {
 	ready, _ := ss.handle(t.Context(), w.begin(t))
 	require.NotNil(t, ready.GetReady())
 	for i, b := range w.blocks {
-		f := &provepb.ClientFrame{SessionId: ready.SessionId, Epoch: 1, RequestId: 2, Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: w.frame(i)}}}
+		f := w.block(ready.SessionId, 1, 2, i)
 		r, done := ss.handle(late, f)
 		require.False(t, done)
 		require.Equal(t, int32(codes.DeadlineExceeded), r.GetRejected().GetCode())
@@ -480,10 +480,7 @@ func TestSessionLimits(t *testing.T) {
 	ready, err := s.Recv()
 	require.NoError(t, err)
 	for i := range 3 {
-		require.NoError(t, s.Send(&provepb.ClientFrame{
-			SessionId: ready.SessionId, Epoch: 1, RequestId: uint64(2 + i),
-			Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: w.frame(i)}},
-		}))
+		require.NoError(t, s.Send(w.block(ready.SessionId, 1, uint64(2+i), i)))
 		f, err := s.Recv()
 		require.NoError(t, err)
 		if i < 2 {

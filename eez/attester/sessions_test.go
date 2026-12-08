@@ -103,6 +103,8 @@ func TestRetainedSessionsExpire(t *testing.T) {
 		ready, _ := a.handle(t.Context(), w.begin(t))
 		w.validate(t, a, ready.SessionId, 1)
 		a.detach(false)
+		// Retained again later, its first retention ends first.
+		time.Sleep(DefaultLimits.Retain / 2)
 		b := streamOf(t, svc, "")
 		r, _ := b.handle(t.Context(), resume(ready.SessionId, 9))
 		require.Equal(t, w.terminal().Number.Uint64(), r.GetReady().GetValidatedThrough())
@@ -250,6 +252,8 @@ func TestFencedBlockIsDropped(t *testing.T) {
 		r = <-superseded
 		require.Equal(t, int32(codes.Aborted), r.GetRejected().GetCode(), "%v", r)
 		require.Equal(t, executed, samples(t, svc.metrics.replay))
+		// Nor is one fenced while it executes.
+		require.Equal(t, codes.Aborted, refusalOf(a.add(held{})).code)
 		svc.locked(func() { require.Empty(t, svc.sessions[common.BytesToHash(ready.SessionId)].blocks) })
 	})
 }
