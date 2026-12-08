@@ -327,6 +327,33 @@ echo "  launched pid=$ELPID"
 # about to clear by design. A stall only counts as a failure once the
 # node's own recovery has had its turn and still not moved.
 SYNC_STAGNATION_POLL_LIMIT="${SYNC_STAGNATION_POLL_LIMIT:-24}"
+
+# While the head still sits on the snapshot tip the node is downloading
+# execution history between that tip and the live tip. The head cannot move
+# during it and no snapshot file lands, so neither liveness input advances and
+# the gate counts a working node as stagnant. Observed 2026-12-08: a 46917
+# block gap ran at ~100 blk/s and reached 13 of 24 polls before the head moved.
+# The gap is however stale the preverified set is, which rolls about twice a
+# week, so a larger one exceeds the bound and fails a healthy node.
+#
+# A log line is deliberately not used as a third input — see
+# scripts/lib/sync-liveness.sh on why — and the chaindata size advances on a
+# spinning node as readily as on a working one, so it would weaken the gate
+# rather than inform it. Bound the phase instead: the limit is finite, so a
+# node genuinely wedged on the snapshot tip is still caught, only later.
+SYNC_BOOTSTRAP_STAGNATION_POLL_LIMIT="${SYNC_BOOTSTRAP_STAGNATION_POLL_LIMIT:-60}"
+
+# stagnation_limit_for_phase returns the poll bound for the phase the sync is
+# in: the backfill bound while the head has not advanced past the snapshot tip,
+# the steady bound after.
+stagnation_limit_for_phase() {
+    local past_floor=$1
+    if [[ $past_floor -le 0 ]]; then
+        echo "$SYNC_BOOTSTRAP_STAGNATION_POLL_LIMIT"
+    else
+        echo "$SYNC_STAGNATION_POLL_LIMIT"
+    fi
+}
 SYNC_HARD_DEADLINE_SEC="${SYNC_HARD_DEADLINE_SEC:-14400}"
 stage "Phase 3: wait for live tip (chain-cadence gate: delta in [1,5] for 2 consecutive polls, past_floor>0; stagnation stall=${SYNC_STAGNATION_POLL_LIMIT} polls)"
 bootstrap_floor=0
@@ -364,7 +391,8 @@ while [[ $(date +%s) -lt $sync_end ]]; do
         echo "  bootstrap_floor=$bootstrap_floor (snapshot tip; not yet live tip)"
     fi
     past_floor=$((head - bootstrap_floor))
-    echo "  $(date -u +%H:%M:%S) head=$head delta=$delta past_floor=$past_floor stagnation=${LIVENESS_STAGNANT}/${SYNC_STAGNATION_POLL_LIMIT}"
+    stagnation_limit=$(stagnation_limit_for_phase "$past_floor")
+    echo "  $(date -u +%H:%M:%S) head=$head delta=$delta past_floor=$past_floor stagnation=${LIVENESS_STAGNANT}/${stagnation_limit}"
     # Live tip = block advancing at chain cadence (delta in [1,5]) for
     # two consecutive polls. Historic gate was `past_floor >=
     # LIVE_TIP_FORWARD` (default 10k) which is unreachable when the
@@ -380,15 +408,15 @@ while [[ $(date +%s) -lt $sync_end ]]; do
     else
         stable_count=0
     fi
-    if [[ $LIVENESS_STAGNANT -ge $SYNC_STAGNATION_POLL_LIMIT ]]; then
-        echo "FAIL: sync stagnated — nothing has advanced for $((SYNC_STAGNATION_POLL_LIMIT * 30))s (last head=$head); process likely wedged"
+    if [[ $LIVENESS_STAGNANT -ge $stagnation_limit ]]; then
+        echo "FAIL: sync stagnated — nothing has advanced for $((stagnation_limit * 30))s (last head=$head, past_floor=$past_floor); process likely wedged"
         exit 1
     fi
     sleep 30
 done
 
 if [[ $(date +%s) -ge $sync_end ]]; then
-    echo "FAIL: sync did not reach live tip within hard deadline ${SYNC_HARD_DEADLINE_SEC}s (last head=$head, stagnation=${LIVENESS_STAGNANT}/${SYNC_STAGNATION_POLL_LIMIT})"
+    echo "FAIL: sync did not reach live tip within hard deadline ${SYNC_HARD_DEADLINE_SEC}s (last head=$head, stagnation=${LIVENESS_STAGNANT}/${stagnation_limit:-$SYNC_STAGNATION_POLL_LIMIT})"
     exit 1
 fi
 
