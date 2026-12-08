@@ -182,7 +182,7 @@ func (w *InvertedIndexBufferedWriter) putGroupIndex(ctx context.Context, chunks 
 		for _, id := range batch {
 			start := len(seeks)
 			seeks = binary.BigEndian.AppendUint64(seeks, g.txNums[id][0])
-			pairs = append(pairs, [2][]byte{g.keys[id], seeks[start:len(seeks)]})
+			pairs = append(pairs, [2][]byte{g.keys[id], seeks[start:]})
 		}
 		if err := w.prefetcher.prefetch(ctx, pairs); err != nil {
 			w.logger.Warn("inverted index flush prefetch failed", "table", w.indexTable, "err", err)
