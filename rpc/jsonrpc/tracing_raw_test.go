@@ -371,6 +371,11 @@ func TestTraceBlockBeforeMerge(t *testing.T) {
 		change(header)
 		return rawBlock(t, block.WithSeal(header))
 	}
+	// A time past the node's clock is not refused: the block is not one to import.
+	_, err = streamedResult(func(s *jsonstream.Stream) error {
+		return api.TraceBlock(m.Ctx, withHeader(func(h *types.Header) { h.Time = uint64(time.Now().Add(time.Hour).Unix()) }), nil, s)
+	})
+	require.NoError(t, err)
 	parentGas := pack.Blocks[0].GasLimit()
 	for _, tc := range []struct {
 		name         string
