@@ -852,3 +852,72 @@ func TestVisibleFilesAligned_IndexWhoseHistoryWasRetiredDoesNotCut(t *testing.T)
 
 	requireVisibleEnd(t, agg, alignStepSize)
 }
+
+// Each accounts shape below is legitimate on its own, and single-entity tests
+// cover them that way. What no test covered is what each one does once another
+// entity has already lowered the cap — the pass where a list that is merely
+// behind the cap must still be told apart from one with a hole under it.
+//
+// retired: history dropped its oldest step, so the index keeps a step the
+// history does not. unbacked: no history at all. unreadable: the history file
+// is on disk but its accessor is not.
+func TestVisibleFilesAligned_ShapeUnderALoweredCap(t *testing.T) {
+	full := []testFileRange{{0, 1}, {1, 2}, {2, 3}}
+	holed := []testFileRange{{0, 1}, {2, 3}} // a hole at step 1 lowers the cap to one step
+
+	for _, shape := range []struct {
+		name   string
+		mutate func(t *testing.T, dirs datadir.Dirs)
+		// wantEnd[0] with nothing else lowering, wantEnd[1] under a lowered cap
+		wantEnd [2]uint64
+	}{
+		{
+			name:    "complete",
+			mutate:  func(*testing.T, datadir.Dirs) {},
+			wantEnd: [2]uint64{3 * alignStepSize, alignStepSize},
+		},
+		{
+			name: "retired",
+			mutate: func(t *testing.T, dirs datadir.Dirs) {
+				removeFiles(t, dirs, dirs.SnapHistory, "accounts", testFileRange{0, 1})
+			},
+			wantEnd: [2]uint64{3 * alignStepSize, alignStepSize},
+		},
+		{
+			name: "unbacked",
+			mutate: func(t *testing.T, dirs datadir.Dirs) {
+				for _, r := range full {
+					removeFiles(t, dirs, dirs.SnapHistory, "accounts", r)
+				}
+			},
+			// An index no history backs at all is a hole at 0 whatever the cap.
+			wantEnd: [2]uint64{0, 0},
+		},
+		{
+			name: "unreadable",
+			mutate: func(t *testing.T, dirs datadir.Dirs) {
+				require.NoError(t, dir.RemoveFile(filepath.Join(dirs.SnapAccessors, "v2.0-accounts.0-1.vi")))
+			},
+			wantEnd: [2]uint64{3 * alignStepSize, 0},
+		},
+	} {
+		for i, iiRanges := range [][]testFileRange{full, holed} {
+			name := shape.name + "/cap-whole"
+			if i == 1 {
+				name = shape.name + "/cap-lowered"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Cleanup(statecfg.SetCommitmentV3(false))
+				db, agg := testDbAndAggregatorv3(t, alignStepSize)
+				generateStateFiles(t, agg.Dirs(), full)
+				generateCommitmentFile(t, agg.Dirs(), full)
+				generateStandaloneIIFiles(t, agg.Dirs(), iiRanges)
+				shape.mutate(t, agg.Dirs())
+				require.NoError(t, agg.OpenFolder(db))
+
+				want := shape.wantEnd[i]
+				requireVisibleEndOrEmpty(t, agg, want, want == 0 || i == 1)
+			})
+		}
+	}
+}
