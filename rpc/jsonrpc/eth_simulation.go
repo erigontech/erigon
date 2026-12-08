@@ -380,6 +380,13 @@ func newSimulator(
 // sanitizeSimulatedBlocks checks the integrity of the simulated input blocks, i.e. that block numbers and timestamps
 // are strictly increasing, setting default values when necessary. Gaps in block numbers are filled with empty blocks.
 // Note: this can modify BlockOverrides objects in simulated blocks.
+func nextTimestamp(prev uint64) (uint64, error) {
+	if prev > math.MaxUint64-timestampIncrement {
+		return 0, invalidBlockTimestampError(fmt.Sprintf("block timestamp overflows after %d", prev))
+	}
+	return prev + timestampIncrement, nil
+}
+
 func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]SimulatedBlock, error) {
 	sanitizedBlocks := make([]SimulatedBlock, 0, len(blocks))
 	prevNumber := s.base.Number.Uint64()
@@ -391,6 +398,9 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 		if block.BlockOverrides.Number == nil {
 			nextNumber := prevNumber + 1
 			block.BlockOverrides.Number = (*hexutil.U256)(uint256.NewInt(nextNumber))
+		}
+		if !(*uint256.Int)(block.BlockOverrides.Number).IsUint64() {
+			return nil, invalidBlockNumberError(fmt.Sprintf("block number does not fit in 64 bits: %s", (*uint256.Int)(block.BlockOverrides.Number).Dec()))
 		}
 		blockNumber := block.BlockOverrides.Number.Uint64()
 		if blockNumber <= prevNumber {
@@ -406,7 +416,10 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 			// Assign block number to the empty blocks.
 			for i := range gap {
 				n := prevNumber + i + 1
-				t := prevTimestamp + timestampIncrement
+				t, err := nextTimestamp(prevTimestamp)
+				if err != nil {
+					return nil, err
+				}
 				b := SimulatedBlock{
 					BlockOverrides: &ethapi.BlockOverrides{
 						Number: (*hexutil.U256)(uint256.NewInt(n)),
@@ -421,7 +434,10 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 		prevNumber = blockNumber
 		var timestamp uint64
 		if block.BlockOverrides.Time == nil {
-			timestamp = prevTimestamp + timestampIncrement
+			var err error
+			if timestamp, err = nextTimestamp(prevTimestamp); err != nil {
+				return nil, err
+			}
 			block.BlockOverrides.Time = (*hexutil.Uint64)(&timestamp)
 		} else {
 			timestamp = block.BlockOverrides.Time.Uint64()
@@ -836,6 +852,8 @@ func (s *simulator) simulateBlock(
 		state.ReleaseExec(startState)
 		return nil, nil, err
 	}
+	// Logs of the pre-execution system calls are not returned and must not take a log index.
+	startState.ResetLogs()
 	startState.EndTransaction()
 	if err := recordPhase(startState); err != nil {
 		state.ReleaseExec(startState)
