@@ -158,7 +158,7 @@ func FillStaticValidatorsTableIfNeeded(logger log.Logger, stateSn *snapshotsync.
 		}
 		event := state_accessors.NewStateEventsFromBytes(buf)
 		if err := state_accessors.ReplayEvents(
-			func(validatorIndex uint64, validator solid.Validator) error {
+			func(validatorIndex uint64, validator solid.ValidatorView) error {
 				return validatorsTable.AddValidator(validator, validatorIndex, slot)
 			},
 			func(validatorIndex uint64, exitEpoch uint64) error {
@@ -236,7 +236,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 		}
 		// Mark all validators as touched because we just initizialized the whole state.
 		var addErr error
-		s.currentState.ForEachValidator(func(v solid.Validator, index, total int) bool {
+		s.currentState.ForEachValidator(func(v solid.ValidatorView, index, total int) bool {
 			changedValidators.Store(uint64(index), struct{}{})
 			if addErr = s.validatorsTable.AddValidator(v, uint64(index), 0); addErr != nil {
 				return false
@@ -269,7 +269,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 		OnRandaoMixChange: func(index int, mix [32]byte) error {
 			return stateAntiquaryCollector.collectIntraEpochRandaoMix(slot, mix)
 		},
-		OnNewValidator: func(index int, v solid.Validator, balance uint64) error {
+		OnNewValidator: func(index int, v solid.ValidatorView, balance uint64) error {
 			changedValidators.Store(uint64(index), struct{}{})
 			events.AddValidator(uint64(index), v)
 			return s.validatorsTable.AddValidator(v, uint64(index), slot)
@@ -431,10 +431,10 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 		// If we have a missed block, we just skip it.
 		if block == nil {
 			if isDumpSlot {
-				if err := stateAntiquaryCollector.collectBalancesDump(slot, s.currentState.RawBalances()); err != nil {
+				if err := stateAntiquaryCollector.collectBalancesDump(slot, s.rawBalances()); err != nil {
 					return err
 				}
-				if err := stateAntiquaryCollector.collectEffectiveBalancesDump(slot, s.currentState.RawValidatorSet()); err != nil {
+				if err := stateAntiquaryCollector.collectEffectiveBalancesDump(slot, s.currentState.ValidatorSet()); err != nil {
 					return err
 				}
 				if s.currentState.Version() >= clparams.ElectraVersion {
@@ -461,17 +461,15 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 				}
 			}
 			if slot%s.cfg.SlotsPerEpoch == 0 {
-				if err := stateAntiquaryCollector.collectBalancesDiffs(slot, s.balances32, s.currentState.RawBalances()); err != nil {
+				if err := stateAntiquaryCollector.collectBalancesDiffs(slot, s.balances32, s.rawBalances()); err != nil {
 					return err
 				}
-
-				s.balances32 = s.balances32[:0]
-				s.balances32 = append(s.balances32, s.currentState.RawBalances()...)
+				s.balances32, s.rawBuf = s.rawBuf, s.balances32
 			}
 			continue
 		}
 		// snapshot before TransitionState mutates the validator buffer in place
-		prevEffectiveBalances = base_encoding.AppendEffectiveBalances(prevEffectiveBalances[:0], s.currentState.RawValidatorSet())
+		prevEffectiveBalances = base_encoding.AppendEffectiveBalances(prevEffectiveBalances[:0], s.currentState.ValidatorSet())
 
 		fullValidation := slot%1000 == 0 || first
 		blockRewardsCollector := &eth2.BlockRewardsCollector{}
@@ -529,10 +527,10 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 		events.Reset()
 
 		if isDumpSlot {
-			if err := stateAntiquaryCollector.collectBalancesDump(slot, s.currentState.RawBalances()); err != nil {
+			if err := stateAntiquaryCollector.collectBalancesDump(slot, s.rawBalances()); err != nil {
 				return err
 			}
-			if err := stateAntiquaryCollector.collectEffectiveBalancesDump(slot, s.currentState.RawValidatorSet()); err != nil {
+			if err := stateAntiquaryCollector.collectEffectiveBalancesDump(slot, s.currentState.ValidatorSet()); err != nil {
 				return err
 			}
 			if s.currentState.Version() >= clparams.ElectraVersion {
@@ -560,7 +558,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 			}
 		}
 		// collect current diffs.
-		if err := stateAntiquaryCollector.collectBalancesDiffs(slot, s.balances32, s.currentState.RawBalances()); err != nil {
+		if err := stateAntiquaryCollector.collectBalancesDiffs(slot, s.balances32, s.rawBalances()); err != nil {
 			return err
 		}
 
@@ -585,20 +583,20 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 		}
 		// If we find an epoch, we need to reset the diffs.
 		if slot%s.cfg.SlotsPerEpoch == 0 {
-			s.balances32 = s.balances32[:0]
-			s.balances32 = append(s.balances32, s.currentState.RawBalances()...)
+			s.balances32, s.rawBuf = s.rawBuf, s.balances32
 		}
 
 		// antiquate diffs
 		isEpochCrossed := prevEpoch != state.Epoch(s.currentState)
 
 		if prevValidatorSetLength != s.currentState.ValidatorLength() || isEpochCrossed {
-			newEffectiveBalances = base_encoding.AppendEffectiveBalances(newEffectiveBalances[:0], s.currentState.RawValidatorSet())
+			newEffectiveBalances = base_encoding.AppendEffectiveBalances(newEffectiveBalances[:0], s.currentState.ValidatorSet())
 			if err := stateAntiquaryCollector.collectEffectiveBalancesDiffs(slot, prevEffectiveBalances, newEffectiveBalances); err != nil {
 				return err
 			}
 			if s.currentState.Version() >= clparams.AltairVersion {
-				if err := stateAntiquaryCollector.collectInactivityScores(slot, s.currentState.RawInactivityScores()); err != nil {
+				s.rawBuf = s.currentState.RawInactivityScores(s.rawBuf[:0])
+				if err := stateAntiquaryCollector.collectInactivityScores(slot, s.rawBuf); err != nil {
 					return err
 				}
 			}
@@ -826,10 +824,15 @@ func (s *Antiquary) initializeStateAntiquaryIfNeeded(ctx context.Context, tx kv.
 		break
 	}
 
-	s.balances32 = s.balances32[:0]
-	s.balances32 = append(s.balances32, s.currentState.RawBalances()...)
+	s.balances32 = s.currentState.RawBalances(s.balances32[:0])
 	s.stateScannedThrough = 0
 	return s.currentState.InitBeaconState()
+}
+
+// rawBalances encodes the current balances into a buffer that the next call reuses.
+func (s *Antiquary) rawBalances() []byte {
+	s.rawBuf = s.currentState.RawBalances(s.rawBuf[:0])
+	return s.rawBuf
 }
 
 func ptcWindowEpochReconstructionStart(tx kv.Tx, cfg *clparams.BeaconChainConfig, genesisSlot, targetSlot uint64, getter state_accessors.GetValFn) (uint64, bool, error) {

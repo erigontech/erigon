@@ -124,11 +124,11 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 	}
 	engine := api.engine()
 
-	ibs, blockCtx, stateReader, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, 0)
+	ts, blockCtx, stateReader, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, 0)
 	if err != nil {
 		return err
 	}
-	defer ibs.Close()
+	defer ts.Close()
 	if hsr, ok := stateReader.(state.HistoricalStateReader); ok && canTraceTxnsInParallel(config) && !api.remoteBlocks {
 		if workers := debugTraceBlockWorkers(block.Transactions().Len()); workers > 1 {
 			err := api.traceBlockParallel(ctx, tx, block, hsr.GetTxNum(), config, chainConfig, rules, signer, stream, workers)
@@ -137,41 +137,48 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 			}
 		}
 	}
-	ibs.SetNoConflictDetection()
-	api.shareCodeByHash(ibs)
-
 	var precompiles vm.PrecompiledContracts
 	if config.BlockOverrides != nil {
 		if err := config.BlockOverrides.Override(&blockCtx); err != nil {
 			return err
 		}
 	}
+
+	txns := block.Transactions()
+	firstTxIndex := ts.TxnIndex()
+	bs, reader := ts.BlockState(), ts.StateReader()
+
+	// State overrides are a property of the base view: they apply through a reader every
+	// transaction reads, and precompile moves apply to the EVM's precompile set. Neither
+	// enters the version map as a synthetic transaction.
 	if config.StateOverrides != nil {
 		rules = blockCtx.Rules(chainConfig)
-		precompiles = vm.ActivePrecompiledContracts(rules)
-		if err := config.StateOverrides.Override(ibs, precompiles, rules); err != nil {
+		if precompiles, err = config.StateOverrides.ActivePrecompiles(rules); err != nil {
+			return err
+		}
+		if reader, err = ethapi.NewOverrideReader(reader, config.StateOverrides); err != nil {
 			return err
 		}
 	}
 
 	stream.WriteArrayStart()
-
-	txns := block.Transactions()
-	firstTxIndex := ibs.TxnIndex()
-
 	var gasUsed protocol.GasUsed
 	for txnIndex := range txns {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		ibs.SetTxContext(blockCtx.BlockNumber, firstTxIndex+txnIndex)
-		usage := api.writeTxnTrace(ctx, stream, block, txnIndex, ibs, blockCtx, rules, signer, config, chainConfig, precompiles)
-		gasUsed.BlockExecution += usage.BlockExecutionGasUsed
-		gasUsed.BlockState += usage.BlockStateGasUsed
-
-		// Trace output can fail after execution. Finalize even then so the next
-		// transaction starts with its own storage originals, journal and refunds.
-		if err := ethapi.FinalizeCallTx(ibs, rules); err != nil {
+		if err := func() error {
+			cur := state.AcquireExec(reader, bs, blockCtx.BlockNumber, firstTxIndex+txnIndex)
+			defer state.ReleasePooled(cur)
+			cur.SetNoConflictDetection()
+			api.shareCodeByHash(cur)
+			usage := api.writeTxnTrace(ctx, stream, block, txnIndex, cur, blockCtx, rules, signer, config, chainConfig, precompiles)
+			gasUsed.BlockExecution += usage.BlockExecutionGasUsed
+			gasUsed.BlockState += usage.BlockStateGasUsed
+			// Trace output can fail after execution. Finalize even then so the next
+			// transaction starts with its own storage originals, journal and refunds.
+			return ethapi.FinalizeCallTx(cur, rules)
+		}(); err != nil {
 			return err
 		}
 
@@ -187,7 +194,7 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 
 // writeTxnTrace writes the {txHash, result} object of the txn at txnIndex and returns its gas.
 // A transaction's error is answered inside its own object; the block trace goes on.
-func (api *DebugAPIImpl) writeTxnTrace(ctx context.Context, s *jsonstream.Stream, block *types.Block, txnIndex int, ibs *state.IntraBlockState,
+func (api *DebugAPIImpl) writeTxnTrace(ctx context.Context, s *jsonstream.Stream, block *types.Block, txnIndex int, ts *state.TransactionState,
 	blockCtx evmtypes.BlockContext, rules *chain.Rules, signer *types.Signer, config *tracersConfig.TraceConfig, chainConfig *chain.Config,
 	precompiles vm.PrecompiledContracts,
 ) (usage mdgas.TxnGasUsage) {
@@ -206,7 +213,7 @@ func (api *DebugAPIImpl) writeTxnTrace(ctx context.Context, s *jsonstream.Stream
 			GasPrice:   *msg.GasPrice(),
 			BlobHashes: msg.BlobHashes(),
 		}
-		usage, err = transactions.TraceTx(ctx, api.engine(), txn, msg, blockCtx, txCtx, &block.HeaderNoCopy().Number, block.Hash(), txnIndex, ibs, config, chainConfig, s, api.evmCallTimeout, precompiles)
+		usage, err = transactions.TraceTx(ctx, api.engine(), txn, msg, blockCtx, txCtx, &block.HeaderNoCopy().Number, block.Hash(), txnIndex, ts, config, chainConfig, s, api.evmCallTimeout, precompiles)
 		return err
 	})
 	s.WriteObjectEnd()
@@ -280,21 +287,11 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 	}
 	engine := api.engine()
 
-	ibs, blockCtx, _, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, txnIndex)
+	ts, blockCtx, reader, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, txnIndex)
 	if err != nil {
 		return err
 	}
-	defer ibs.Close()
-	ibs.SetNoConflictDetection()
-	api.shareCodeByHash(ibs)
-
-	// The state is built from history at txnIndex, so the earlier transactions of
-	// the block never ran and the log counter they left has to be handed in.
-	firstLogIndex, err := rawtemporaldb.FirstLogIndex(tx, txNum, txnIndex)
-	if err != nil {
-		return err
-	}
-	ibs.ResumeLogIndexAt(firstLogIndex)
+	defer ts.Close()
 
 	var precompiles vm.PrecompiledContracts
 	if config != nil {
@@ -303,28 +300,43 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 				return err
 			}
 		}
+		// State overrides are a property of the base view the transaction reads through;
+		// only precompile moves change the EVM's precompile set.
 		if config.StateOverrides != nil {
 			rules = blockCtx.Rules(chainConfig)
-			precompiles = vm.ActivePrecompiledContracts(rules)
+			if precompiles, err = config.StateOverrides.ActivePrecompiles(rules); err != nil {
+				return err
+			}
+			if reader, err = ethapi.NewOverrideReader(reader, config.StateOverrides); err != nil {
+				return err
+			}
 		}
 	}
 
-	msg, txCtx, err := transactions.ComputeTxContext(ibs, rules, signer, block, txnIndex)
+	cur := state.AcquireExec(reader, ts.BlockState(), blockCtx.BlockNumber, txnIndex)
+	defer state.ReleasePooled(cur)
+	cur.SetNoConflictDetection()
+	api.shareCodeByHash(cur)
+
+	// The state is built from history at txnIndex, so the earlier transactions of
+	// the block never ran and the log count they left has to be handed in, on the
+	// block context, for this transaction's logs to take their block-wide index.
+	firstLogIndex, err := rawtemporaldb.FirstLogIndex(tx, txNum, txnIndex)
+	if err != nil {
+		return err
+	}
+	cur.BlockState().ResumeBlockLogIndexAt(firstLogIndex)
+
+	msg, txCtx, err := transactions.ComputeTxContext(cur, rules, signer, block, txnIndex)
 	if err != nil {
 		return err
 	}
 	txCtx.TxHash = hash
-	// The overrides take the transaction's index, so the transaction runs after them.
-	if config != nil && config.StateOverrides != nil {
-		if err := config.StateOverrides.Override(ibs, precompiles, rules); err != nil {
-			return err
-		}
-	}
 
-	// The overrides above are finalized; the message is not.
-	ibs.SetNoOrigins()
+	// The message is never finalized.
+	cur.SetNoOrigins()
 	// Trace the transaction and return
-	_, err = transactions.TraceTx(ctx, engine, block.Transactions()[txnIndex], msg, blockCtx, txCtx, &block.HeaderNoCopy().Number, block.Hash(), txnIndex, ibs, config, chainConfig, stream, api.evmCallTimeout, precompiles)
+	_, err = transactions.TraceTx(ctx, engine, block.Transactions()[txnIndex], msg, blockCtx, txCtx, &block.HeaderNoCopy().Number, block.Hash(), txnIndex, cur, config, chainConfig, stream, api.evmCallTimeout, precompiles)
 	return err
 }
 
@@ -439,8 +451,7 @@ func (api *DebugAPIImpl) TraceCall(ctx context.Context, args ethapi.CallArgs, re
 		return err
 	}
 	header := prepared.header
-	ibs := state.NewVersionedCall(prepared.reader)
-	defer ibs.Close()
+	reader := prepared.reader
 
 	baseFee := overrideBaseFee(config, header.BaseFee)
 
@@ -460,8 +471,7 @@ func (api *DebugAPIImpl) TraceCall(ctx context.Context, args ethapi.CallArgs, re
 	blockCtx := protocol.NewEVMBlockContext(header, getHash, engine, accounts.NilAddress, chainConfig)
 	if config != nil {
 		if config.BlockOverrides != nil {
-			err := config.BlockOverrides.Override(&blockCtx)
-			if err != nil {
+			if err := config.BlockOverrides.Override(&blockCtx); err != nil {
 				return err
 			}
 			if config.BlockOverrides.Difficulty != nil && (header.Difficulty.IsZero() || chainConfig.IsPostMerge(blockCtx.BlockNumber, blockCtx.Time)) {
@@ -469,22 +479,28 @@ func (api *DebugAPIImpl) TraceCall(ctx context.Context, args ethapi.CallArgs, re
 			}
 		}
 
-		// Override the state before block execution.
+		// State overrides are a property of the base view the call reads through;
+		// only precompile moves change the EVM's precompile set.
 		if config.StateOverrides != nil {
 			rules := blockCtx.Rules(chainConfig)
-			precompiles = vm.ActivePrecompiledContracts(rules)
-			if err := config.StateOverrides.Override(ibs, precompiles, rules); err != nil {
+			if precompiles, err = config.StateOverrides.ActivePrecompiles(rules); err != nil {
+				return err
+			}
+			if reader, err = ethapi.NewOverrideReader(reader, config.StateOverrides); err != nil {
 				return err
 			}
 		}
 	}
 
+	ts := state.NewVersionedCall(reader)
+	defer ts.Close()
+
 	args.ZeroUnpricedBlobBaseFee(&blockCtx)
 	txCtx := protocol.NewEVMTxContext(msg)
-	// The overrides above are finalized; the message is not.
-	ibs.SetNoOrigins()
+	// The message is never finalized.
+	ts.SetNoOrigins()
 	// Trace the transaction and return
-	_, err = transactions.TraceTx(ctx, engine, transaction, msg, blockCtx, txCtx, nil, common.Hash{}, 0, ibs, config, chainConfig, stream, api.evmCallTimeout, precompiles)
+	_, err = transactions.TraceTx(ctx, engine, transaction, msg, blockCtx, txCtx, nil, common.Hash{}, 0, ts, config, chainConfig, stream, api.evmCallTimeout, precompiles)
 	return err
 }
 
@@ -498,7 +514,6 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 		return err
 	}
 	var (
-		evm               *vm.EVM
 		blockCtx          evmtypes.BlockContext
 		txCtx             evmtypes.TxContext
 		overrideBlockHash map[uint64]common.Hash
@@ -529,8 +544,15 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 		return err
 	}
 	header := prepared.header
-	ibs := state.NewVersionedCall(prepared.reader)
-	defer ibs.Close()
+	// State overrides are the request's pre-block base state, read through a reader every
+	// bundle call sees; each call runs in a fresh per-transaction state over one shared store.
+	reader := prepared.reader
+	if config.StateOverrides != nil {
+		if reader, err = ethapi.NewOverrideReader(reader, config.StateOverrides); err != nil {
+			return err
+		}
+	}
+	bs := state.NewBlockState(nil)
 
 	getHash := transactions.MakeBlockHashProvider(ctx, tx, canonicalViewReader{api._blockReader}, overrideBlockHash)
 
@@ -538,40 +560,34 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 	// Apply global block overrides as the baseline for all bundles.
 	// Use OverrideBlockContext (not Override) so that BlockHash overrides are also merged
 	// into overrideBlockHash and honoured by the getHash closure above.
-	if config.BlockOverrides != nil {
-		config.BlockOverrides.OverrideBlockContext(&blockCtx, overrideBlockHash)
+	if err := config.BlockOverrides.OverrideBlockContext(&blockCtx, overrideBlockHash); err != nil {
+		return err
 	}
-	// Get a new instance of the EVM
-	evm = vm.NewEVM(blockCtx, txCtx, ibs, chainConfig, vm.Config{})
-	rules := evm.ChainRules()
+	rules := blockCtx.Rules(chainConfig)
+	if _, err := config.StateOverrides.ActivePrecompiles(rules); err != nil {
+		return err
+	}
 
-	// after replaying the txns, we want to overload the state
-	if config.StateOverrides != nil {
-		err = config.StateOverrides.Override(ibs, vm.ActivePrecompiledContracts(rules), rules)
-		if err != nil {
+	// Every transaction of the request gets the next index, so each sees the ones before it.
+	txIndex := 0
+	for i, bundle := range bundles {
+		// first change block context
+		if err := bundle.BlockOverride.OverrideBlockContext(&blockCtx, overrideBlockHash); err != nil {
 			return err
 		}
-	}
-
-	stream.WriteArrayStart()
-	// Every transaction of the request gets the next index, so each sees the ones before it.
-	txIndex := ibs.TxnIndex()
-	for _, bundle := range bundles {
-		stream.WriteArrayStart()
-		// first change block context
-		bundle.BlockOverride.OverrideBlockContext(&blockCtx, overrideBlockHash)
 		precompiles, err := config.StateOverrides.ActivePrecompiles(blockCtx.Rules(chainConfig))
 		if err != nil {
 			return err
 		}
+		if i == 0 {
+			stream.WriteArrayStart()
+		}
+		stream.WriteArrayStart()
 		// A bundle is a block of its own, so its logs number from zero. Only the
 		// logs are reset: the overrides and state changes have to survive.
-		ibs.ResetLogs()
+		bs.ResetBlockLogs()
 		for txnIndex := range bundle.Transactions {
 			txn := &bundle.Transactions[txnIndex]
-			if txn.Gas == nil || *txn.Gas == 0 {
-				txn.Gas = (*hexutil.Uint64)(&api.GasCap)
-			}
 			msg, err := txn.ToMessage(api.GasCap, &blockCtx.BaseFee)
 			if err != nil {
 				return err
@@ -582,18 +598,21 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 				return err
 			}
 			txCtx = protocol.NewEVMTxContext(msg)
-			ibs := evm.IntraBlockState()
-			ibs.SetTxContext(blockCtx.BlockNumber, txIndex)
+			cur := state.AcquireExec(reader, bs, blockCtx.BlockNumber, txIndex)
+			cur.SetNoConflictDetection()
 			txIndex++
-			_, err = transactions.TraceTx(ctx, api.engine(), transaction, msg, blockCtx, txCtx, nil, common.Hash{}, txnIndex, evm.IntraBlockState(), config, chainConfig, stream, api.evmCallTimeout, precompiles)
+			txBlockCtx := blockCtx
+			txn.ZeroUnpricedBlobBaseFee(&txBlockCtx)
+			_, err = transactions.TraceTx(ctx, api.engine(), transaction, msg, txBlockCtx, txCtx, nil, common.Hash{}, txnIndex, cur, config, chainConfig, stream, api.evmCallTimeout, precompiles)
 			if err != nil {
+				state.ReleasePooled(cur)
 				return err
 			}
-
-			if err := ethapi.FinalizeCallTx(ibs, rules); err != nil {
+			if err := ethapi.FinalizeCallTx(cur, rules); err != nil {
+				state.ReleasePooled(cur)
 				return err
 			}
-
+			state.ReleasePooled(cur)
 		}
 		stream.WriteArrayEnd()
 

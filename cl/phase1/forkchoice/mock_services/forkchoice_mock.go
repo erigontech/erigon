@@ -66,6 +66,9 @@ type ForkChoiceStorageMock struct {
 	IsNodeOptimisticFn                    func(forkchoice.ForkChoiceNode) bool
 	GetStateAtBlockRootFn                 func(common.Hash) (*state.CachingBeaconState, error)
 	ViewStateAtBlockRootFn                func(common.Hash, func(*state.CachingBeaconState) error) error
+	ViewNextEpochStateFn                  func(common.Hash, uint64, func(*state.CachingBeaconState) error) (bool, error)
+	NextEpochStateParentRoot              common.Hash
+	NextEpochState                        *state.CachingBeaconState
 	ViewCurrentStateAtBlockRootFn         func(common.Hash, func(*state.CachingBeaconState) error) error
 	HighestSeenVal                        uint64
 	// HighestImportedDescendantVal is the slot of the highest imported descendant of any root,
@@ -362,6 +365,10 @@ func (f *ForkChoiceStorageMock) GetEth1Hash(eth2Root common.Hash) common.Hash {
 	return common.Hash{}
 }
 
+func (f *ForkChoiceStorageMock) GetExecutionFinalityHashes(head, finalizedFallback, safeFallback common.Hash) (common.Hash, common.Hash) {
+	return finalizedFallback, safeFallback
+}
+
 func (f *ForkChoiceStorageMock) GetFinalizedExecutionHash(eth2Root common.Hash) common.Hash {
 	return f.GetEth1Hash(eth2Root)
 }
@@ -421,6 +428,16 @@ func (f *ForkChoiceStorageMock) GetStateAtBlockRoot(blockRoot common.Hash) (*sta
 
 func (f *ForkChoiceStorageMock) GetOwnedStateAtBlockRoot(blockRoot common.Hash, _ *state.CachingBeaconState) (*state.CachingBeaconState, error) {
 	return f.GetStateAtBlockRoot(blockRoot)
+}
+
+func (f *ForkChoiceStorageMock) ViewNextEpochState(parentRoot common.Hash, slot uint64, fn func(*state.CachingBeaconState) error) (bool, error) {
+	if f.ViewNextEpochStateFn != nil {
+		return f.ViewNextEpochStateFn(parentRoot, slot, fn)
+	}
+	if f.NextEpochState == nil || f.NextEpochStateParentRoot != parentRoot || f.NextEpochState.Slot() != slot {
+		return false, nil
+	}
+	return true, fn(f.NextEpochState)
 }
 
 func (f *ForkChoiceStorageMock) ViewStateAtBlockRoot(blockRoot common.Hash, fn func(*state.CachingBeaconState) error) error {

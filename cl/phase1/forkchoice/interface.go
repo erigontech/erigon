@@ -48,6 +48,7 @@ type ForkChoiceStorageReader interface {
 	GetEth1Hash(eth2Root common.Hash) common.Hash
 	// GetFinalizedExecutionHash returns the EL block hash for finalized/justified checkpoints.
 	GetFinalizedExecutionHash(eth2Root common.Hash) common.Hash
+	GetExecutionFinalityHashes(head, finalizedFallback, safeFallback common.Hash) (common.Hash, common.Hash)
 	GetHead(auxilliaryState *state.CachingBeaconState) (common.Hash, uint64, error)
 	GetHeadNode() (ForkChoiceNode, uint64, error)
 	TryGetHeadNode() (ForkChoiceNode, bool)
@@ -65,6 +66,9 @@ type ForkChoiceStorageReader interface {
 	GetOwnedStateAtBlockRoot(blockRoot common.Hash, reuse *state.CachingBeaconState) (*state.CachingBeaconState, error)
 	// State-view callbacks must not call fork choice, mutate the state or keep it after returning.
 	ViewStateAtBlockRoot(blockRoot common.Hash, fn func(*state.CachingBeaconState) error) error
+	// ViewNextEpochState calls fn with the precomputed epoch-start state advanced from parentRoot to slot, if any.
+	// It must not be called inside a synced-data head view: the fork graph takes the head lock under its own lock.
+	ViewNextEpochState(parentRoot common.Hash, slot uint64, fn func(*state.CachingBeaconState) error) (bool, error)
 	ViewCurrentStateAtBlockRoot(blockRoot common.Hash, fn func(*state.CachingBeaconState) error) error
 	GetFinalityCheckpoints(
 		blockRoot common.Hash,

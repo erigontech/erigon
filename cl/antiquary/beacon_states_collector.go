@@ -163,17 +163,17 @@ func (i *beaconStatesCollector) addGenesisState(state *state.CachingBeaconState)
 
 	events := state_accessors.NewStateEvents()
 
-	state.ForEachValidator(func(v solid.Validator, index, total int) bool {
+	state.ForEachValidator(func(v solid.ValidatorView, index, total int) bool {
 		events.AddValidator(uint64(index), v)
 		return true
 	})
 	roundedSlotToDump := slot - (slot % clparams.SlotsPerDump)
 
-	if err := antiquateField(roundedSlotToDump, state.RawBalances(), i.buf, i.compressor, i.balancesDumpsCollector); err != nil {
+	if err := antiquateField(roundedSlotToDump, state.RawBalances(nil), i.buf, i.compressor, i.balancesDumpsCollector); err != nil {
 		return err
 	}
 
-	if err := i.collectEffectiveBalancesDump(slot, state.RawValidatorSet()); err != nil {
+	if err := i.collectEffectiveBalancesDump(slot, state.ValidatorSet()); err != nil {
 		return err
 	}
 	if err := antiquateFullUint64List(i.slashingsCollector, roundedSlotToDump, state.RawSlashings(), i.buf, i.compressor); err != nil {
@@ -190,7 +190,7 @@ func (i *beaconStatesCollector) addGenesisState(state *state.CachingBeaconState)
 
 	if state.Version() >= clparams.AltairVersion {
 		// dump inactivity scores
-		if err := antiquateFullUint64List(i.inactivityScoresCollector, slot, state.RawInactivityScores(), i.buf, i.compressor); err != nil {
+		if err := antiquateFullUint64List(i.inactivityScoresCollector, slot, state.RawInactivityScores(nil), i.buf, i.compressor); err != nil {
 			return err
 		}
 		committeeSlot := i.beaconCfg.RoundSlotToSyncCommitteePeriod(slot)
@@ -280,11 +280,11 @@ func (i *beaconStatesCollector) storeSlotData(st *state.CachingBeaconState, rewa
 	return i.slotDataCollector.Collect(base_encoding.Encode64ToBytes4(st.Slot()), i.buf.Bytes())
 }
 
-func (i *beaconStatesCollector) collectEffectiveBalancesDump(slot uint64, uncompressed []byte) error {
+func (i *beaconStatesCollector) collectEffectiveBalancesDump(slot uint64, validators *solid.ValidatorSet) error {
 	i.buf.Reset()
 	i.compressor.Reset(i.buf)
 
-	i.effBalScratch = base_encoding.AppendEffectiveBalances(i.effBalScratch[:0], uncompressed)
+	i.effBalScratch = base_encoding.AppendEffectiveBalances(i.effBalScratch[:0], validators)
 	if _, err := i.compressor.Write(i.effBalScratch); err != nil {
 		return err
 	}

@@ -809,7 +809,7 @@ func TestEngineApiBALGlamsterdamCreate2OntoFundedAddress(t *testing.T) {
 // deploys SelfDestructInConstructor, whose constructor self-destructs to
 // itself, so under EIP-8246 the first call leaves a balance-only account and
 // the second re-creates over it with more value. The assembler runs both txs
-// on one shared IntraBlockState, so a stale selfdestructed marker from tx1
+// on one shared TransactionState, so a stale selfdestructed marker from tx1
 // would drop the preserved balance in tx2's CREATE2 and produce an invalid
 // block: newPayload validation (fresh state per tx) computes the preserved sum
 // and rejects the assembled root.

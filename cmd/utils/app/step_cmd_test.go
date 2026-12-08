@@ -76,8 +76,9 @@ func TestStepRebaseKeepBlocksClearsChaindataOfTheOtherTrie(t *testing.T) {
 	require.NoError(t, err)
 	writeTestChaindata(t, dirs)
 	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	legacyStateKey := append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, commitment.KeyCommitmentState...)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return tx.Put(kv.TblCommitmentVals, commitment.KeyCommitmentState, []byte("legacy-state"))
+		return tx.Put(kv.TblCommitmentVals, legacyStateKey, []byte("legacy-state"))
 	}))
 	db.Close()
 
@@ -91,7 +92,7 @@ func TestStepRebaseKeepBlocksClearsChaindataOfTheOtherTrie(t *testing.T) {
 	tx, err := openTestChaindata(t, dirs).BeginRo(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	legacyState, err := tx.Has(kv.TblCommitmentVals, commitment.KeyCommitmentState)
+	legacyState, err := tx.Has(kv.TblCommitmentVals, legacyStateKey)
 	require.NoError(t, err)
 	require.False(t, legacyState)
 }

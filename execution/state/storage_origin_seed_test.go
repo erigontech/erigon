@@ -46,17 +46,17 @@ func TestStorageColdReadSeedsOrigin(t *testing.T) {
 		account: &acc,
 		storage: map[accounts.StorageKey]uint256.Int{key: committed},
 	}
-	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	ts.WithTxContext(100, 5)
+	ts.SetVersion(0)
 
-	v, err := ibs.GetState(addr, key)
+	v, err := ts.GetState(addr, key)
 	require.NoError(t, err)
 	require.Equal(t, committed, v)
-	ibs.PublishOrigins()
+	ts.PublishOrigins()
 
 	// The seed is visible to any later reader as an originIndex cell.
-	got, res, ok := ibs.versionMap.ReadStorage(addr, key, 5)
+	got, res, ok := ts.blockState.ReadStorage(addr, key, 5)
 	require.True(t, ok, "cold storage read must seed a versionMap origin cell")
 	require.Equal(t, MVReadResultDone, res.Status())
 	require.Equal(t, originIndex, res.DepIdx(), "slot origin must be seeded at originIndex (-2)")
@@ -64,7 +64,7 @@ func TestStorageColdReadSeedsOrigin(t *testing.T) {
 
 	// The read itself is recorded at originIndex (not UnknownVersion), so it is
 	// value-validated against the shared origin rather than version-only.
-	tr, recorded := ibs.reads.GetStorage(addr, key)
+	tr, recorded := ts.reads.GetStorage(addr, key)
 	require.True(t, recorded)
 	require.Equal(t, originIndex, tr.Version.TxIndex, "cold read must record the origin version")
 }
@@ -84,16 +84,16 @@ func TestStorageCommittedReadSeedsOrigin(t *testing.T) {
 		account: &acc,
 		storage: map[accounts.StorageKey]uint256.Int{key: committed},
 	}
-	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	ts.WithTxContext(100, 5)
+	ts.SetVersion(0)
 
-	v, err := ibs.GetCommittedState(addr, key)
+	v, err := ts.GetCommittedState(addr, key)
 	require.NoError(t, err)
 	require.Equal(t, committed, v)
-	ibs.PublishOrigins()
+	ts.PublishOrigins()
 
-	got, res, ok := ibs.versionMap.ReadStorage(addr, key, 5)
+	got, res, ok := ts.blockState.ReadStorage(addr, key, 5)
 	require.True(t, ok, "cold committed read must seed a versionMap origin cell")
 	require.Equal(t, originIndex, res.DepIdx())
 	require.Equal(t, committed, got)
@@ -114,16 +114,16 @@ func TestFinalizedWritesHandsOverOrigins(t *testing.T) {
 		account: &acc,
 		storage: map[accounts.StorageKey]uint256.Int{key: committed},
 	}
-	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 0)
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	ts.WithTxContext(100, 0)
 
-	_, err := ibs.GetState(addr, key)
+	_, err := ts.GetState(addr, key)
 	require.NoError(t, err)
-	_, err = ibs.FinalizedWrites(nil)
+	_, err = ts.FinalizedWrites(nil)
 	require.NoError(t, err)
 
-	require.True(t, ibs.origins.IsEmpty(), "published origins must not be kept for the next tx")
-	got, ok := ibs.versionMap.LoadOriginStorage(addr, key)
+	require.True(t, ts.origins.IsEmpty(), "published origins must not be kept for the next tx")
+	got, ok := ts.blockState.LoadOriginStorage(addr, key)
 	require.True(t, ok)
 	require.Equal(t, committed, got)
 }
@@ -136,16 +136,16 @@ func TestFinalizedWritesHandsOverAccountOrigin(t *testing.T) {
 	acc.Nonce = 1
 	acc.Balance = *uint256.NewInt(11)
 
-	ibs := NewWithVersionMap(&storageReader{addr: addr, account: &acc}, NewVersionMap(nil))
-	ibs.SetTxContext(100, 0)
+	ts := NewWithVersionMap(&storageReader{addr: addr, account: &acc}, NewVersionMap(nil))
+	ts.WithTxContext(100, 0)
 
-	_, err := ibs.GetBalance(addr)
+	_, err := ts.GetBalance(addr)
 	require.NoError(t, err)
-	_, err = ibs.FinalizedWrites(nil)
+	_, err = ts.FinalizedWrites(nil)
 	require.NoError(t, err)
 
-	require.True(t, ibs.origins.IsEmpty(), "published origins must not be kept for the next tx")
-	got, ok := ibs.versionMap.LoadOriginAccount(addr)
+	require.True(t, ts.origins.IsEmpty(), "published origins must not be kept for the next tx")
+	got, ok := ts.blockState.LoadOriginAccount(addr)
 	require.True(t, ok)
 	require.Equal(t, acc.Nonce, got.Nonce)
 	require.Equal(t, acc.Balance, got.Balance)
@@ -166,22 +166,22 @@ func TestNoOriginsCollectsNoOrigins(t *testing.T) {
 		account: &acc,
 		storage: map[accounts.StorageKey]uint256.Int{key: committed},
 	}
-	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 0)
-	ibs.SetNoOrigins()
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	ts.WithTxContext(100, 0)
+	ts.SetNoOrigins()
 
-	got, err := ibs.GetState(addr, key)
+	got, err := ts.GetState(addr, key)
 	require.NoError(t, err)
 	require.Equal(t, committed, got)
-	balance, err := ibs.GetBalance(addr)
+	balance, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, acc.Balance, balance)
-	require.True(t, ibs.origins.IsEmpty())
+	require.True(t, ts.origins.IsEmpty())
 
-	ibs.Reset()
-	_, err = ibs.GetState(addr, key)
+	ts.Reset()
+	_, err = ts.GetState(addr, key)
 	require.NoError(t, err)
-	require.False(t, ibs.origins.IsEmpty(), "Reset must end the run without origins")
+	require.False(t, ts.origins.IsEmpty(), "Reset must end the run without origins")
 }
 
 // A run marked as never finalized has no origins to publish, so finalizing it fails until Reset ends the run.
@@ -189,15 +189,15 @@ func TestFinalizedWritesRefusesNoOriginsRun(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xA0, 0xb8})
 	acc := accounts.NewAccount()
 	acc.Nonce = 1
-	ibs := NewWithVersionMap(&storageReader{addr: addr, account: &acc}, NewVersionMap(nil))
-	ibs.SetTxContext(100, 0)
-	ibs.SetNoOrigins()
-	_, err := ibs.GetBalance(addr)
+	ts := NewWithVersionMap(&storageReader{addr: addr, account: &acc}, NewVersionMap(nil))
+	ts.WithTxContext(100, 0)
+	ts.SetNoOrigins()
+	_, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 
-	_, err = ibs.FinalizedWrites(nil)
+	_, err = ts.FinalizedWrites(nil)
 	require.ErrorContains(t, err, "SetNoOrigins")
-	ibs.Reset()
-	_, err = ibs.FinalizedWrites(nil)
+	ts.Reset()
+	_, err = ts.FinalizedWrites(nil)
 	require.NoError(t, err)
 }

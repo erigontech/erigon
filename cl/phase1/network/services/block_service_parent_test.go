@@ -186,8 +186,9 @@ func newPreMergeGossipFixture(t *testing.T, version clparams.StateVersion, mutat
 	require.NoError(t, err)
 	privateKey, err := bls.GenerateKey()
 	require.NoError(t, err)
-	validator, err := parentState.ValidatorForValidatorIndex(int(proposerIndex))
+	validatorView, err := parentState.ValidatorForValidatorIndex(int(proposerIndex))
 	require.NoError(t, err)
+	validator := validatorView.Clone()
 	var publicKey [48]byte
 	copy(publicKey[:], bls.CompressPublicKey(privateKey.PublicKey()))
 	validator.SetPublicKey(publicKey)
