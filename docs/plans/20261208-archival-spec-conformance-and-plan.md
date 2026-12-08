@@ -73,39 +73,31 @@ compressor itself is deterministic - measured byte-identical across repeated
 runs and across worker counts of 1, 4 and 8 - so every difference below is a
 difference of *inputs or settings*, not of the compressor.
 
-Two measurements, each on **one** input, show the encoding is a property of the
-producer rather than of the file:
+**An uncompressed file is not itself a defect.** `dumpRange` sets `noCompress`
+for ranges shorter than `Erigon2MergeLimit` and writes them with
+`AddUncompressedWord`; that decision reads only the range length in the name,
+so it is deterministic and intended - build fast, merge later. The soak node's
+`v1.1-4000000-4030096-transactions.seg` is byte-identical by sha256 to the
+`AddUncompressedWord` encoding of its own content, which is the rule working,
+not failing.
 
-**One set of words, two production settings.** Taking the 316110 words of the
-publisher's `v1.1-003440-003450-transactions.seg` and re-compressing them:
+The violation is narrower: **whether a given name is compressed depends on
+which producer wrote it.**
 
-| settings | bytes |
-| --- | --- |
-| the merge path's `seg.DefaultCfg` | 33,372,847 |
-| the dump path's `BlockCompressCfg` | 34,269,745 |
+- `noCompress` makes a 10,000-block range uncompressed when the dump writes it.
+- The merger applies no such rule and compresses whatever target it produces,
+  including a 10,000-block one.
 
-33,372,847 is the publisher's file size exactly, so the canonical set is the
-merger's output, and the dump path would have written a different file from the
-same words.
+Both encodings of that name exist: the publisher holds a compressed
+`v1.1-003440-003450-transactions.seg`, and the soak node held an uncompressed
+`v1.1-004130-004140-transactions.seg`. Re-compressing the publisher's own
+316110 words reproduces its size exactly under `seg.DefaultCfg` (33,372,847)
+and not under the dump's `BlockCompressCfg` (34,269,745), which identifies it
+as merger output. The claim here is about the encoding chosen for a name, so
+the two files holding different content does not weaken it.
 
-**One file, compression not applied at all.**
-`v1.1-4000000-4030096-transactions.seg` on the soak node holds 1,977,223 words
-in 367,803,063 bytes, against 365,718,334 bytes of raw content. It is
-**byte-identical** - equal sha256 - to what `AddUncompressedWord` produces from
-its own words, and the same words under `seg.DefaultCfg` come to 202,291,264,
-45% smaller.
-
-Two separate causes:
-
-- **The compress decision depends on the range length, and the two producers
-  disagree about it.** `dumpRange` sets `noCompress` for any range shorter than
-  `Erigon2MergeLimit` (100,000) and writes it with `AddUncompressedWord`; the
-  merger applies no such rule and compresses whatever it produces. A range
-  below that length therefore carries compression if it was merged and none if
-  it was dumped.
-- **When both do compress, they use different settings.** The dump uses
-  `BlockCompressCfg` (MinPatternScore 1000, MinPatternLen 8, MaxDictPatterns
-  16K); the merger uses `seg.DefaultCfg` (1024, 5, 64K).
+What would settle it beyond doubt is producing one range both ways on one node -
+a direct dump against a merge of its sub-ranges - and comparing the bytes.
 
 So the earlier reading was wrong in both directions. Divergence between
 generations is legal under R7 and R8, but that licence was being used to excuse
