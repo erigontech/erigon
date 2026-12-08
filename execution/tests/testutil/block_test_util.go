@@ -770,8 +770,8 @@ func validateHeader(h *btHeader, h2 *types.Header) error {
 	if h.Nonce != h2.Nonce {
 		return fmt.Errorf("nonce: want: %x have: %x", h.Nonce, h2.Nonce)
 	}
-	if h.Number == nil || !h.Number.Eq(&h2.Number) {
-		return fmt.Errorf("number: want: %s have: %s", h.Number, &h2.Number)
+	if !equalPtr(h.Number, &h2.Number) {
+		return fmt.Errorf("number: want: %v have: %v", h.Number, &h2.Number)
 	}
 	if h.ParentHash != h2.ParentHash {
 		return fmt.Errorf("parent hash: want: %x have: %x", h.ParentHash, h2.ParentHash)
@@ -791,8 +791,8 @@ func validateHeader(h *btHeader, h2 *types.Header) error {
 	if !bytes.Equal(h.ExtraData, h2.Extra) {
 		return fmt.Errorf("extra data: want: %x have: %x", h.ExtraData, h2.Extra)
 	}
-	if !h.Difficulty.Eq(&h2.Difficulty) {
-		return fmt.Errorf("difficulty: want: %v have: %v", h.Difficulty, h2.Difficulty)
+	if !equalPtr(h.Difficulty, &h2.Difficulty) {
+		return fmt.Errorf("difficulty: want: %v have: %v", h.Difficulty, &h2.Difficulty)
 	}
 	if h.GasLimit != h2.GasLimit {
 		return fmt.Errorf("gasLimit: want: %d have: %d", h.GasLimit, h2.GasLimit)

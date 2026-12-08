@@ -70,24 +70,37 @@ func TestBlockTestChecksDecodedHeadHash(t *testing.T) {
 	require.ErrorContains(t, err, "hash")
 }
 
+func setWrongTransactionsRoot(t *testing.T, fixture, block map[string]any) {
+	t.Helper()
+	raw, err := hexutil.Decode(block["rlp"].(string))
+	require.NoError(t, err)
+	var b types.Block
+	require.NoError(t, rlp.DecodeBytes(raw, &b))
+	h := b.HeaderNoCopy()
+	h.TxHash = common.HexToHash("0x22")
+	raw, err = rlp.EncodeToBytes(&b)
+	require.NoError(t, err)
+	hash := h.Hash().Hex()
+	block["rlp"] = hexutil.Encode(raw)
+	header := block["blockHeader"].(map[string]any)
+	header["transactionsTrie"] = h.TxHash.Hex()
+	header["hash"] = hash
+	fixture["lastblockhash"] = hash
+}
+
 func TestBlockTestChecksFinalTransactionsRoot(t *testing.T) {
 	err := runEditedBlockTest(t, func(fixture, block map[string]any) {
-		raw, err := hexutil.Decode(block["rlp"].(string))
-		require.NoError(t, err)
-		var b types.Block
-		require.NoError(t, rlp.DecodeBytes(raw, &b))
-		h := b.HeaderNoCopy()
-		h.TxHash = common.HexToHash("0x22")
-		raw, err = rlp.EncodeToBytes(&b)
-		require.NoError(t, err)
-		hash := h.Hash().Hex()
-		block["rlp"] = hexutil.Encode(raw)
-		header := block["blockHeader"].(map[string]any)
-		header["transactionsTrie"] = h.TxHash.Hex()
-		header["hash"] = hash
-		fixture["lastblockhash"] = hash
+		setWrongTransactionsRoot(t, fixture, block)
 	})
 	require.ErrorContains(t, err, "body has invalid transaction hash")
+}
+
+func TestReviewBlockTestReportsInvalidBodyWithMissingDifficulty(t *testing.T) {
+	err := runEditedBlockTest(t, func(fixture, block map[string]any) {
+		setWrongTransactionsRoot(t, fixture, block)
+		delete(block["blockHeader"].(map[string]any), "difficulty")
+	})
+	require.Error(t, err)
 }
 
 func TestBlockTestAcceptsValidHeadAtConfiguredReorgLimit(t *testing.T) {
