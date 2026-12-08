@@ -233,10 +233,7 @@ func TestSetCodeAuthorityAdoptsThenSelfdestructs(t *testing.T) {
 			chainPack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) { b.AddTx(signed) })
 			require.NoError(t, err)
 			require.Equal(t, uint64(types.ReceiptStatusSuccessful), chainPack.Receipts[0][0].Status)
-			require.NoError(t, m.InsertChain(chainPack))
-			require.NoError(t, m.DB.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
-				st := state.New(m.NewStateReader(tx))
-				defer st.Close()
+			importInParallel(t, genesis, senderKey, chainPack, func(t *testing.T, st *state.TransactionState) {
 				addr := accounts.InternAddress(authority)
 				nonce, err := st.GetNonce(addr)
 				require.NoError(t, err)
@@ -244,17 +241,14 @@ func TestSetCodeAuthorityAdoptsThenSelfdestructs(t *testing.T) {
 				code, err := st.GetCode(addr)
 				require.NoError(t, err)
 				require.Equal(t, adopted, code)
-				value, err := st.GetState(addr, accounts.InternKey(common.Hash{}))
-				require.NoError(t, err)
-				require.Equal(t, uint256.Int{1}, value)
+				require.Equal(t, uint256.Int{1}, storageAt(t, st, authority, 0))
 				balance, err := st.GetBalance(addr)
 				require.NoError(t, err)
 				require.Equal(t, uint256.Int{}, balance)
 				balance, err = st.GetBalance(accounts.InternAddress(beneficiary))
 				require.NoError(t, err)
 				require.Equal(t, uint256.Int{tc.balance}, balance)
-				return nil
-			}))
+			})
 		})
 	}
 }
