@@ -43,8 +43,14 @@ func (evm *EVM) precompile(addr accounts.Address) (PrecompiledContract, bool) {
 	return p, ok
 }
 
+var (
+	secp256k1Verifier   = accounts.InternAddress(types.FrameSecp256k1Verifier)
+	p256Verifier        = accounts.InternAddress(types.FrameP256Verifier)
+	leanSphincsVerifier = accounts.InternAddress(types.FrameLeanSphincsVerifier)
+)
+
 func (evm *EVM) isProtocolVerifier(addr accounts.Address) bool {
-	return evm.chainRules.IsBogota && types.FrameVerifierGas(addr.Value()) != 0
+	return evm.chainRules.IsBogota && (addr == secp256k1Verifier || addr == p256Verifier || addr == leanSphincsVerifier)
 }
 
 // CallDelegation returns the designation used to price a call. A protocol

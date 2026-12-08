@@ -154,7 +154,7 @@ type FrameTransaction struct {
 	Frames              []Frame
 	Fees                FrameFees
 	BlobVersionedHashes []common.Hash
-	verifiedProofs      atomic.Pointer[common.Hash] `rlp:"-"`
+	verifiedProofs      atomic.Pointer[[]nativeProofKey] `rlp:"-"`
 }
 
 // FrameNonceKeys reserves the RLP field for keyed nonces. Its only valid value is an empty list.
