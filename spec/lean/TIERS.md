@@ -457,6 +457,40 @@ on-chain mechanism when it does. The local path is not a stopgap to be thrown
 away; it is what makes the demonstration possible, and what keeps the archive
 honest if the drafts change or stall.
 
+#### A postbox, at the cost of a write
+
+Before the detail, the whole mechanism in one line: **it is a postbox the
+archive can use at the cost of a write.**
+
+You pay once to post — a single storage slot — and anyone reads it for free,
+without a transaction, for as long as the entry survives. Each stream has its own
+pigeonhole, since `source_id = keccak256(source_address || salt)` and salts are
+yours to allocate. That is the entire economic story: one write per anchored
+event, paid by the issuer doing the anchoring.
+
+What the postbox gives:
+
+- **a date** — the slot, taken from consensus rather than a timestamp;
+- **an order** — entries are transactions, so they are sequenced by the chain;
+- **non-repudiation** — the posting is signed by the source address, and visible;
+- **free reading** — by anyone, for ever, without asking the archive.
+
+What it does not give, and must not be mistaken for:
+
+- **truth.** The chain attests that something was posted, when, and by whom. It
+  says nothing about whether the quorum behind the posted root existed. The
+  quorum makes a decision true; the postbox makes it **dated and undeniable**.
+- **protection from our own key.** Whoever controls the source address can post
+  anything under its `source_id`. The postbox is tamper-*evident*, not
+  tamper-proof.
+- **validation.** Nothing checks the content. That is why the archive can choose
+  freely what to post — a root committing to a promotion batch, chained to its
+  predecessor — and why it needs no EIP of its own: the contract does not care
+  what the root means.
+
+Read that way, the sections below are detail about *how to address the postbox*
+and *what to put in the envelope*.
+
 #### An on-chain anchor for the recent decision
 
 [EIP-8272](https://eips.ethereum.org/EIPS/eip-8272), *Recent Roots for Frame
