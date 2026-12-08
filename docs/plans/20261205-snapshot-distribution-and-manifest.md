@@ -150,10 +150,47 @@ Every file entry (domain, block, caplin, accessor) carries:
 | `hash`, `hash_v2` | locators (§5) | no |
 | `proof_root`, `at_block`, `at_tx_num`, … | chain anchor (§7) | yes |
 | `da` | DA block (§8), optional | yes |
+| `encoding` | §6.1 production profile, or `none` | yes |
+| `salt` | §6.1, accessors only | yes |
 
 The quorum key becomes `(name, root)`. A set is accepted only when every member is canonical,
 as the set lifecycle spec already requires. The serialization rules of the UCAN flow spec
 (sorted keys, total order of slices, one encoder) apply unchanged.
+
+### 6.1 Production parameters
+
+`(name, size, root)` lets a consumer verify a file it **downloaded**. It does
+not let a node decide whether a file it can **build** is the artefact the
+manifest names, because the bytes are a function of production parameters the
+entry does not state. That is the gap behind the `chain.toml` self-check
+reporting divergence it cannot interpret.
+
+Two parameters are known to determine the bytes:
+
+- **`encoding`** — the compression profile the data was written under, or
+  `none`. Not all files are compressed: a range shorter than the merge limit is
+  written uncompressed by rule, which is intended. And when a file is
+  compressed, the settings matter: the same 316110 words of hoodi transactions
+  come to 33,372,847 bytes under one profile in use today and 34,269,745 under
+  another. A profile is named and fixed by the manifest format version, not
+  spelled out as loose parameters whose meaning drifts.
+- **`salt`** — for an accessor only. An accessor is a function of the primary's
+  bytes and the salt it was built under, and that salt is distributed with the
+  snapshots rather than generated per node. Without it in the entry an accessor
+  root can be verified by download but never by rebuilding.
+
+`size` discriminates some of this incidentally - an uncompressed file is a
+different length - but it does not name the profile, and two profiles can agree
+on length.
+
+What this buys is a self-check that can reach a verdict. Where an entry's
+parameters match what the node used, a root mismatch is a genuine divergence
+and worth halting on. Where they differ, the comparison does not apply and the
+node knows to fetch rather than to alarm.
+
+The profile is per entry, not per manifest: a set can hold files written by
+different producers, so a single manifest-wide value would be wrong for some
+members.
 
 ## 7. Chain anchors — is it the right data?
 
