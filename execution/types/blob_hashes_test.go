@@ -40,18 +40,6 @@ func referenceBlobHashes(txs [][]byte) ([]common.Hash, error) {
 func requireTo(tx Transaction) Transaction {
 	to := common.Address{0x01, 0x02}
 	switch v := tx.(type) {
-	case *LegacyTx:
-		if v.To == nil {
-			v.To = &to
-		}
-	case *AccessListTx:
-		if v.To == nil {
-			v.To = &to
-		}
-	case *DynamicFeeTransaction:
-		if v.To == nil {
-			v.To = &to
-		}
 	case *BlobTx:
 		if v.To == nil {
 			v.To = &to
@@ -76,10 +64,8 @@ func TestBlobHashesFromTransactionsBinaryEqualsReference(t *testing.T) {
 		requireTo(tr.RandTransaction(BlobTxType)),
 		requireTo(tr.RandTransaction(SetCodeTxType)),
 	}
-	blob := tr.RandTransaction(BlobTxType).(*BlobTx)
+	blob := requireTo(tr.RandTransaction(BlobTxType)).(*BlobTx)
 	blob.BlobVersionedHashes = blobHashes
-	to := common.Address{0x01, 0x02}
-	blob.To = &to
 	txns = append(txns, blob)
 
 	frame := tr.RandTransaction(FrameTxType).(*FrameTransaction)
@@ -99,13 +85,7 @@ func TestBlobHashesFromTransactionsBinaryEqualsReference(t *testing.T) {
 func TestBlobHashesFromTransactionsBinaryMalformed(t *testing.T) {
 	tr := NewTRand()
 	for _, ty := range []int{BlobTxType, FrameTxType} {
-		var raw [][]byte
-		var err error
-		if ty == BlobTxType {
-			raw, err = MarshalTransactionsBinary(Transactions{requireTo(tr.RandTransaction(BlobTxType))})
-		} else {
-			raw, err = MarshalTransactionsBinary(Transactions{tr.RandTransaction(FrameTxType)})
-		}
+		raw, err := MarshalTransactionsBinary(Transactions{requireTo(tr.RandTransaction(ty))})
 		require.NoError(t, err)
 		require.NotEmpty(t, raw[0])
 
