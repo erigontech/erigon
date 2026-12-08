@@ -186,4 +186,44 @@ theorem idle_owner_blocks_everyone
   subst ha
   exact hidle g hall
 
+/-! ## Parts
+
+  A set under establishment holds members that exist on disk but belong to
+  nothing readable. The torrent client already names them this way - it writes
+  `<name>.part` and renames on completion - while the local producers write
+  partial artefacts under real names. The distinction is worth a definition
+  because it is what makes atomicity a property of naming rather than of
+  guards. -/
+
+/-- A member on disk at a coordinate that is still establishing is a **part**:
+    present, but not a member of anything a reader can open. -/
+def isPart (w : World) (c : Coord) (m : Member) : Prop :=
+  w.onDisk c m = true ∧ ∃ a g, w.state c = SetState.establishing a g
+
+/-- **A part is never the whole.** While a coordinate holds parts it is not
+    readable at any generation, so no reader can take a part for the artefact.
+    This is what a `.part` name enforces by construction and what writing a
+    partial file under its final name gives up. -/
+theorem no_reader_sees_a_part
+    (pub : Manifest) (w : World) (c : Coord) (m : Member) (g : Gen)
+    (hpart : isPart w c m) : ¬ allowed pub w (Step.opened c g) := by
+  intro hall
+  obtain ⟨_, a, g', hst⟩ := hpart
+  have hclash : SetState.establishing a g' = SetState.complete g := by
+    rw [← hst]; exact hall
+  simp at hclash
+
+/-- **Parts are released as a group, or not at all.** One declared member
+    missing denies publish, whatever else is on disk and whoever is
+    establishing. So there is no step that releases a part on its own: the
+    group becomes the whole in one move, which is R4. -/
+theorem release_is_group_wise
+    (pub : Manifest) (w : World) (c : Coord) (m : Member)
+    (hdecl : w.declared c m = true) (hmiss : w.onDisk c m = false) :
+    ∀ a, ¬ allowed pub w (Step.publish a c) := by
+  intro a hall
+  have hon := hall.2 m hdecl
+  rw [hmiss] at hon
+  simp at hon
+
 end Archival

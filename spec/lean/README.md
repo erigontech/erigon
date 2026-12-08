@@ -120,6 +120,8 @@ before anything else.
 | `builder_may_not_establish_published` | a builder may not produce a published range — what `cdecb74a02` implements, here as a consequence rather than a guard someone remembered |
 | `rewrite_needs_no_reader` | R7: no rewrite while a reader holds the generation — the requirement the 2026-12-08 panic violated |
 | `open_requires_complete` | a reader cannot observe a partial set |
+| `no_reader_sees_a_part` | a part is never the whole: while a coordinate holds parts it is not readable at any generation, which is what a `.part` name enforces by construction |
+| `release_is_group_wise` | one declared member missing denies publish, so no step releases a part on its own — the group becomes the whole in one move |
 | `idle_owner_blocks_everyone` | if the owner does not act, nobody may: the stall single ownership costs, and it needs no hypothesis about the manifest, so the cost is inherent rather than specific to publishing |
 | `at_most_one_quorum_per_coord` | a strict-majority floor admits one binding per coordinate at a time, which is why no tiebreak rule is needed |
 | `split_vote_promotes_nothing` | a binding short of the floor is not canonical, so a split vote is simply not used |
