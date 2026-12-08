@@ -410,7 +410,7 @@ func (a *attachment) begin(f *provepb.ClientFrame, b *provepb.Begin) *provepb.Se
 	case len(b.GetAnchorHash()) != 32 || len(b.GetAnchorStateRoot()) != 32:
 		return a.reject(f, false, malformed("anchor hash and state root must be 32 bytes"))
 	}
-	sess := &session{owner: a.client.owner(), anchorNumber: b.GetAnchorNumber(), anchorHash: common.BytesToHash(b.GetAnchorHash()), anchorRoot: common.BytesToHash(b.GetAnchorStateRoot())}
+	sess := &session{owner: a.client.owner(), anchorNumber: b.GetAnchorNumber(), proved: b.GetAnchorNumber(), anchorHash: common.BytesToHash(b.GetAnchorHash()), anchorRoot: common.BytesToHash(b.GetAnchorStateRoot())}
 	if _, err := rand.Read(sess.id[:]); err != nil {
 		return a.reject(f, false, refuse(codes.Internal, "session id: %w", err))
 	}

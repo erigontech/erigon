@@ -17,6 +17,7 @@
 package attester
 
 import (
+	"slices"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -38,16 +39,16 @@ type session struct {
 	epoch uint64
 	live  *attachment
 	// anchorNumber, anchorHash and anchorRoot are the execution parent of
-	// blocks, validated on it in order. Those through proved are a proof's
-	// range, bounded apart from the unproved suffix (control-RPC SPEC §5).
+	// blocks, validated on it in order. Those through proved, the anchor or
+	// a validated block, are a proof's range, bounded apart from the
+	// unproved suffix (control-RPC SPEC §5).
 	anchorNumber           uint64
 	anchorHash, anchorRoot common.Hash
 	blocks                 []held
 	proved                 uint64
-	// detached is when the session was last retained; lease names that
-	// retention, which evict ends Retain after.
+	// detached is when the session was last retained; evict ends that
+	// retention Retain after.
 	detached time.Time
-	lease    uint64
 	evict    *time.Timer
 }
 
@@ -96,7 +97,7 @@ func (s *session) usage(from, to uint64) usage {
 }
 
 // unproved is the first block of the unproved suffix.
-func (s *session) unproved() uint64 { return max(s.proved, s.anchorNumber) + 1 }
+func (s *session) unproved() uint64 { return s.proved + 1 }
 
 // window is the validated blocks from..to, within a window's limits, and
 // their parent: the anchor or a validated block (control-RPC SPEC §2, §5).
@@ -140,9 +141,7 @@ func (s *session) find(hash common.Hash) (uint64, bool) {
 // fresh epoch, which it returns; their replacements are unproved
 // (control-RPC SPEC §4, §5).
 func (s *session) rewind(n uint64) uint64 {
-	k := n - s.anchorNumber
-	clear(s.blocks[k:])
-	s.blocks = s.blocks[:k]
+	s.blocks = slices.Delete(s.blocks, int(n-s.anchorNumber), len(s.blocks))
 	s.proved = min(s.proved, n)
 	s.epoch++
 	return s.epoch
@@ -156,8 +155,7 @@ func (s *session) promote(from, to uint64) {
 		h := s.at(p)
 		k := p - s.anchorNumber
 		s.anchorNumber, s.anchorHash, s.anchorRoot = p, h.block.Hash(), h.block.Root()
-		clear(s.blocks[:k])
-		s.blocks = s.blocks[k:]
+		s.blocks = slices.Delete(s.blocks, 0, int(k))
 	}
 	s.proved = max(s.proved, to)
 }
@@ -167,12 +165,16 @@ func (s *session) promote(from, to uint64) {
 func (s *session) attach(a *attachment) uint64 {
 	s.epoch++
 	s.live = a
-	s.lease++
+	s.keep()
+	return s.epoch
+}
+
+// keep stops the session's eviction.
+func (s *session) keep() {
 	if s.evict != nil {
 		s.evict.Stop()
 		s.evict = nil
 	}
-	return s.epoch
 }
 
 // hold registers sess, evicting the session retained longest at
@@ -234,15 +236,16 @@ func (s *Service) size() uint64 {
 func (s *Service) retain(sess *session) {
 	sess.live = nil
 	sess.detached = time.Now()
-	sess.lease++
-	lease := sess.lease
-	sess.evict = time.AfterFunc(s.limits.Retain, func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if sess.lease == lease && s.sessions[sess.id] == sess {
-			s.retire(sess, "eez.proof_signer.session_evicted")
-		}
+	var evict *time.Timer
+	// The callback locks s.mu, held here: it reads evict once assigned.
+	evict = time.AfterFunc(s.limits.Retain, func() {
+		s.locked(func() {
+			if sess.evict == evict {
+				s.retire(sess, "eez.proof_signer.session_evicted")
+			}
+		})
 	})
+	sess.evict = evict
 }
 
 // retire forgets sess, fencing any stream bound to it. Called with s.mu
@@ -250,10 +253,7 @@ func (s *Service) retain(sess *session) {
 func (s *Service) retire(sess *session, event string) {
 	delete(s.sessions, sess.id)
 	sess.live = nil
-	clear(sess.blocks)
 	sess.blocks = nil
-	if sess.evict != nil {
-		sess.evict.Stop()
-	}
+	sess.keep()
 	s.logger.Debug("[eez] session retired", "event", event, "session", sess.id)
 }

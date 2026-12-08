@@ -281,7 +281,7 @@ func TestPanickedBlockFreesItsWorker(t *testing.T) {
 // a byte and a witness item.
 func anchored(at uint64, n int) *session {
 	parent := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(at)}, nil)
-	s := &session{anchorNumber: at, anchorHash: parent.Hash(), anchorRoot: parent.Root()}
+	s := &session{anchorNumber: at, anchorHash: parent.Hash(), anchorRoot: parent.Root(), proved: at}
 	for i := 1; i <= n; i++ {
 		b := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(at + uint64(i)), ParentHash: parent.Hash(), Root: common.Hash{byte(i)}}, nil)
 		s.blocks = append(s.blocks, held{checked: &checked{block: b}, size: 1, items: 1})

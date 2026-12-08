@@ -81,10 +81,9 @@ func (a Admission) validate() error {
 var errMalformed = status.Error(codes.PermissionDenied, "too many malformed requests")
 
 type client struct {
-	// id is the certificate hash, empty without one.
-	id, name string
-	// certified clients outlive their streams.
-	certified                  bool
+	// id is the certificate hash, empty without one: only clients with one
+	// outlive their streams.
+	id, name                   string
 	streams, malformed, warned *rate.Limiter
 	banned                     time.Time
 	// open ends each open stream.
@@ -143,7 +142,6 @@ func (c *clients) admit(ctx context.Context, id, name string, now time.Time) (co
 		cl = &client{
 			id:        id,
 			name:      name,
-			certified: id != "",
 			streams:   rate.NewLimiter(rate.Limit(c.limits.StreamRate), streamBurst*c.limits.StreamRate),
 			malformed: perMinute(c.limits.Malformed),
 			warned:    c.warned,
@@ -191,7 +189,7 @@ func (a *admitted) malformed(now time.Time) {
 	for _, end := range cl.open {
 		end(errMalformed)
 	}
-	if !cl.certified {
+	if cl.id == "" {
 		logf := c.logger.Debug
 		if c.ended.AllowN(now, 1) {
 			logf = c.logger.Warn
