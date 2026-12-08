@@ -22,6 +22,7 @@ import (
 	"errors"
 	"log"
 	"maps"
+	"math"
 	"slices"
 	"sync"
 	"testing"
@@ -294,18 +295,32 @@ func (t *PoolTestSuite) TestElectraAggregationErrorIsReturned() {
 	t.ErrorIs(pool.AddAttestation(att.Copy()), ErrIsSuperset)
 }
 
-func (t *PoolTestSuite) TestSlotIsStale() {
-	netConfig := &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}
-	const curSlot = uint64(100)
+// newPoolAt returns a pool whose clock reads the start of nowSlot plus offset, with Deneb from denebEpoch.
+func (t *PoolTestSuite) newPoolAt(denebEpoch, nowSlot uint64, offset time.Duration) *aggregationPoolImpl {
+	const genesisTime = 1_000_000
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, denebEpoch
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch = cfg.FarFutureEpoch, cfg.FarFutureEpoch, cfg.FarFutureEpoch
+	now := time.Unix(int64(genesisTime+cfg.SecondsPerSlot*nowSlot), 0).Add(offset)
+	clock := eth_clock.NewEthereumClockWithNow(genesisTime, common.Hash{}, &cfg, func() time.Time { return now })
+	netCfg := &clparams.NetworkConfig{
+		AttestationPropagationSlotRange: 32,
+		MaximumGossipClockDisparity:     clparams.ConfigDurationMSec(500 * time.Millisecond),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.T().Cleanup(cancel)
+	return NewAggregationPool(ctx, &cfg, netCfg, clock).(*aggregationPoolImpl)
+}
 
-	t.mockEthClock.EXPECT().GetCurrentSlot().Return(curSlot).AnyTimes()
-	pool := &aggregationPoolImpl{ethClock: t.mockEthClock, netConfig: netConfig}
+func (t *PoolTestSuite) TestSlotIsStale() {
+	pool := t.newPoolAt(clparams.MainnetBeaconConfig.FarFutureEpoch, 100, 6*time.Second)
 
 	testcases := []struct {
 		name       string
 		targetSlot uint64
 		expect     bool
 	}{
+		{name: "max slot", targetSlot: math.MaxUint64, expect: false},
 		{name: "future slot (target > current)", targetSlot: 101, expect: false},
 		{name: "current slot", targetSlot: 100, expect: false},
 		{name: "one slot behind", targetSlot: 99, expect: false},
@@ -316,6 +331,43 @@ func (t *PoolTestSuite) TestSlotIsStale() {
 	for _, tc := range testcases {
 		t.Run(tc.name, func() {
 			t.Equal(tc.expect, pool.slotIsStale(tc.targetSlot))
+		})
+	}
+}
+
+// The sweep keeps an aggregate while gossip accepts votes for its slot: before Deneb for ATTESTATION_PROPAGATION_SLOT_RANGE
+// slots, from Deneb (EIP-7045) until the end of the next epoch, and in both cases for MAXIMUM_GOSSIP_CLOCK_DISPARITY
+// longer. The fork of the current epoch decides. The Deneb window for slot 319 ends at slot 352; the Capella one for slot
+// 288 at slot 321.
+func (t *PoolTestSuite) TestPruneKeepsVoteWhileGossipAcceptsIt() {
+	capella := clparams.MainnetBeaconConfig.FarFutureEpoch
+	for _, tc := range []struct {
+		name       string
+		denebEpoch uint64
+		voteSlot   uint64
+		nowSlot    uint64
+		offset     time.Duration
+		kept       bool
+	}{
+		{name: "deneb previous epoch", voteSlot: 288, nowSlot: 351, kept: true},
+		{name: "deneb epoch boundary within disparity", voteSlot: 319, nowSlot: 352, offset: 400 * time.Millisecond, kept: true},
+		{name: "deneb epoch boundary past disparity", voteSlot: 319, nowSlot: 352, offset: 501 * time.Millisecond},
+		{name: "capella vote in the first deneb epoch", denebEpoch: 10, voteSlot: 288, nowSlot: 351, kept: true},
+		{name: "capella range end within disparity", denebEpoch: capella, voteSlot: 288, nowSlot: 321, offset: 400 * time.Millisecond, kept: true},
+		{name: "capella range end past disparity", denebEpoch: capella, voteSlot: 288, nowSlot: 321, offset: 501 * time.Millisecond},
+	} {
+		t.Run(tc.name, func() {
+			pool := t.newPoolAt(tc.denebEpoch, tc.nowSlot, tc.offset)
+			att := att1_1.Copy()
+			att.Data.Slot = tc.voteSlot
+			root, err := att.Data.HashSSZ()
+			t.Require().NoError(err)
+			t.Require().NoError(pool.AddAttestation(att))
+			t.Require().NotNil(pool.GetAggregatationByRoot(root))
+
+			pool.pruneStale()
+
+			t.Equal(tc.kept, pool.GetAggregatationByRoot(root) != nil)
 		})
 	}
 }
