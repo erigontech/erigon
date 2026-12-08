@@ -54,7 +54,7 @@ that has not been confirmed by grep, and should be treated as a question.
 | invalidation cascades upward | `visibilityLoweringForbidden` panics if a cold frontier lowers | **partial** | it *detects* the violation; nothing invalidates already-promoted entries |
 | remote tier as a fill source | downloader, web seeds, torrents | **full** | |
 | remote tier as a **read** tier | — | **absent** | Otto is the work in progress. Its absence is why a local hole is fatal: with no level to descend to, the visibility logic must treat an incomplete domain as a cap rather than as latency, and six fixes to that logic live inside the constraint |
-| sub-file range commitment | — | **absent** | `proof_root` is the state-trie root recorded inside a file, checked against a header's `stateRoot`: a state anchor, not a commitment over file content |
+| sub-file range commitment | — | **absent** | `proof_root` is the state-trie root recorded inside a file, checked against a header's `stateRoot`: a state anchor, not a commitment over file content. Until one exists a sub-file read is correct but not canonical, which is why partial state fetching is planned in Otto first — not chain critical — and why the boundary against chain-critical use has to be a stated rule |
 | a miss is not a value | — | **absent** | `readCodeSize` returns 0 for an absent account, which is what a codeless account returns. This is how the 2026-12-08 visibility collapse surfaced as an EIP-7002 consensus error |
 
 ## What the table says

@@ -288,6 +288,37 @@ one place:
 Borrowing the vocabulary is not cosmetic. It brings a checklist that is already
 complete, instead of discovering each item from a soak failure.
 
+### Line granularity is a parameter, and Otto proves it first
+
+Today a cache line is a **whole set**: a file and the members built from its
+bytes, admitted and evicted together. That is not a property of the design, only
+its current setting. Eventually a line will be a **range within a file** —
+fetching the bits of state a query needs rather than the file that contains
+them. That is some way off, and the reason is already in this document: nothing
+authenticates a range. A whole file has an infohash; `proof_root` is a state
+anchor checked against a header, not a commitment over file content. So a
+sub-file line can be **correct without being canonical**, and until a range
+commitment exists that is the best it can be.
+
+Which fixes where the work goes first. A read whose granularity cannot be
+authenticated belongs where a wrong answer is an analytics error, not a
+consensus fault — so it is built in Otto, which is not chain critical, before
+anything in the chain path depends on it.
+
+That ordering only holds if the boundary is a rule rather than a habit:
+
+> **A read at a granularity that cannot be authenticated must not cross into a
+> chain-critical path.** It may answer a query. It may not feed execution,
+> enter the catalogue, or be re-advertised to a peer as canonical.
+
+Writing it down matters because the natural shape of the code will push the
+other way: a range read is a cheaper way to get the same bytes, and a cache
+does not usually care who asked. Here it must, because the two callers can
+tolerate different answers. Keeping the granularity explicit in the model is
+what lets the line shrink later without the proofs quietly changing meaning —
+every statement about a set applies to whatever the line is, provided
+admission, eviction and authentication move together with it.
+
 ## Availability is a different axis from canonicity
 
 Once the coldest tier is something you read from, "is this available?" becomes a
