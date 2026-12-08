@@ -1408,7 +1408,7 @@ func TestReleasePooledDropsALargeLogArena(t *testing.T) {
 	}
 	ReleasePooled(ts)
 	require.Same(t, ts, p.held)
-	require.LessOrEqual(t, ts.logs.keptBytes(), maxPooledLogBytes)
+	require.LessOrEqual(t, ts.logs.keptBytes(), int(maxPooledLogBytes))
 }
 
 func TestPooledStateRoundTripIsLikeNew(t *testing.T) {

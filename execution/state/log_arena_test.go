@@ -256,11 +256,11 @@ func TestResetDropsARunPastTheCap(t *testing.T) {
 
 	for name, emit := range map[string]func(*TransactionState){
 		"entries": func(ts *TransactionState) {
-			for range maxKeptLogBytes/logEntryBytes + 1 {
+			for range int(maxKeptLogBytes)/logEntryBytes + 1 {
 				ts.AllocLog(common.HexToAddress("0x1"), 0, 0)
 			}
 		},
-		"data": func(ts *TransactionState) { ts.AllocLog(common.HexToAddress("0x1"), 0, maxKeptLogBytes) },
+		"data": func(ts *TransactionState) { ts.AllocLog(common.HexToAddress("0x1"), 0, int(maxKeptLogBytes)) },
 	} {
 		ts := New(nil)
 		ts.WithTxContext(1, 0)
@@ -538,7 +538,7 @@ func TestArenaRetentionStaysBounded(t *testing.T) {
 				ts.AllocLog(common.HexToAddress("0x1"), 2, s.dataSize)
 			}
 			ts.Reset()
-			require.LessOrEqual(t, ts.logs.keptBytes(), maxKeptLogBytes)
+			require.LessOrEqual(t, ts.logs.keptBytes(), int(maxKeptLogBytes))
 		}
 	}
 }
@@ -564,7 +564,7 @@ func TestRevertedMaxLogTxReusesItsEntries(t *testing.T) {
 		txIndex++
 	}
 	emitAndRevert()
-	require.LessOrEqual(t, ts.logs.keptBytes(), maxKeptLogBytes, "a full transaction fits the cap")
+	require.LessOrEqual(t, ts.logs.keptBytes(), int(maxKeptLogBytes), "a full transaction fits the cap")
 	require.Zero(t, testing.AllocsPerRun(10, emitAndRevert))
 }
 
