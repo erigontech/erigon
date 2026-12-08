@@ -382,6 +382,17 @@ evidence — which issuers voted for which binding, and that the floor was met �
 so the newcomer checks the quorum rather than trusting whoever handed the file
 over.
 
+#### Two tools that do not exist yet
+
+The next two sections describe mechanisms built on **draft EIPs**. They are in
+**spec scope, not implementation scope**: design around them, do not plan on
+them. `MAPPING.md` marks anything resting on them **upstream** rather than
+absent, because "not built" and "not buildable" schedule differently.
+
+Where a requirement has a local fallback, the fallback is named, because a
+requirement that waits on a protocol feature when it did not have to is the
+expensive kind of mistake.
+
 #### An on-chain anchor for the recent decision
 
 [EIP-8272](https://eips.ethereum.org/EIPS/eip-8272), *Recent Roots for Frame
@@ -484,6 +495,15 @@ included at all.
 
 That is the most useful thing either EIP offers us. It moves the model's one
 load-bearing assumption out of the trusted set.
+
+**And there is a local fallback, so this requirement need not wait.** Each node
+counts independently, so the *counter* can enforce the rule today: refuse an
+issuer's second binding for a coordinate it has already voted on.
+`CanonicalView.observed` is keyed `{name, hash}` → issuer, so an issuer
+currently counts toward two hashes for one name — the rule the model assumes is
+not enforced anywhere. Fixing that is small and needs no protocol change. It
+discharges `disjoint_at_coord` for the tally; what it cannot do is stop an
+issuer *signing* two, which is what the keyed nonce adds.
 
 Caveats, and they are heavier here than for the recent roots:
 

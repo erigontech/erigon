@@ -12,7 +12,8 @@ and how far the implementation goes.
 | **partial** | used on some paths and not others, or on one axis of two |
 | **unwired** | implemented, but no production caller |
 | **implicit** | the behaviour exists, but not as a named concept that can be reasoned about |
-| **absent** | not present |
+| **absent** | not present, and ours to build |
+| **upstream** | specified here, but the mechanism needs a protocol feature that does not exist yet. Not schedulable — design for it, do not plan on it |
 
 Every level below was checked on 2026-12-08 against
 `feat/snapshot-flow-app-integration`. A row marked *unverified* is a reading
@@ -50,9 +51,10 @@ that has not been confirmed by grep, and should be treated as a question.
 | availability | — | **absent** | no notion of how many nodes serve a coordinate, and no floor for it |
 | promotion is latched and persisted | `CanonicalView.promoted`, `MarshalState` / `RestoreState`, one caller in `node/eth/backend.go` | **full** | and it is the **mechanism**, not an optimisation: a range is voted on while it is near the live tip, when almost every node holds it, so the catalogue is the accumulation of decisions each taken at maximum participation |
 | the promotion record is portable and self-evidencing | — | **absent** | `MarshalState` writes local JSON, trusted because it is our own disk. A joining node cannot inherit it and check that the floor was met, so it must re-derive from current offers — which for old ranges no longer exist |
-| an on-chain anchor for a promotion | — | **absent** | EIP-8272 recent roots are a candidate: issuers as a root source, the root committing to a promotion, `(source_id, slot)` giving the vote window a clock, and reorg handling inherited. The ring is slot-indexed — `i = S mod RECENT_ROOT_LENGTH` — so frame-referenceability is bounded to 8191 slots (~27h), while a sparse writer's entries survive in storage until an index collision. Neither is a dependable permanent record, which is why the anchors must be chained. Draft, and requires EIP-8141 and EIP-7843 |
+| an on-chain anchor for a promotion | — | **upstream** | EIP-8272 recent roots: issuers as a root source, the root committing to a promotion, `(source_id, slot)` dating the decision, reorg handling inherited. Slot-indexed — `i = S mod RECENT_ROOT_LENGTH` — so frame-referenceability spans 8191 slots (~27h) while a sparse writer's entries survive until an index collision; neither is a dependable permanent record, hence the chaining. **Draft, requires EIP-8141 and EIP-7843** |
 | alternate quorum for a breaking format change | — | **absent** | re-packaging old ranges produces new bindings for ranges that are no longer fresh, so the ordinary vote-at-the-tip mechanism cannot serve them. Nothing defines who votes when the population that would ordinarily vote has dispersed |
-| one vote per issuer per coordinate, enforced | — | **absent** | the quorum model assumes it (`disjoint_at_coord`) and nothing enforces it. EIP-8250 keyed nonces are a candidate: a key derived from `(issuer, coordinate)` makes a second vote unincludable, moving the assumption out of the trusted set |
+| one vote per issuer per coordinate, enforced in the tally | `CanonicalView.observed` keys `{name, hash}` → issuer, so one issuer counts toward **two** hashes for one name | **absent** | ours to build, and small: the counter can refuse an issuer's second binding for a coordinate it has already voted on. Each node counts independently, so this needs no protocol change. It discharges `disjoint_at_coord` for the tally without preventing an issuer from *signing* two |
+| the same rule enforced at inclusion | — | **upstream** | EIP-8250 keyed nonces: a key derived from `(issuer, coordinate)` makes a second vote unincludable, which is stronger because it stops the signing too. **Draft, requires EIP-7928, 7976, 8037, 8038 and 8141** |
 | a vote window | — | **implicit** | participation in a range falls monotonically as the chain advances and nodes prune, so a promotion must be gathered while the range is still widely held. Nothing names or bounds that window |
 | attestation separable from residency | — | **absent** | `CanonicalValidator` feeds a peer's advertisement in as its vote, so **the vote is the offer** — a node cannot say "I hold this" without also saying "this is canonical". Secondary to the portable record above |
 
