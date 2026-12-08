@@ -19,6 +19,7 @@ package testutil
 import (
 	"context"
 	"encoding/json"
+	"math/big"
 	"os"
 	"testing"
 
@@ -29,7 +30,9 @@ import (
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/rlp"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -95,12 +98,12 @@ func TestBlockTestChecksFinalTransactionsRoot(t *testing.T) {
 	require.ErrorContains(t, err, "body has invalid transaction hash")
 }
 
-func TestReviewBlockTestReportsInvalidBodyWithMissingDifficulty(t *testing.T) {
+func TestBlockTestReportsInvalidBodyWithMissingDifficulty(t *testing.T) {
 	err := runEditedBlockTest(t, func(fixture, block map[string]any) {
 		setWrongTransactionsRoot(t, fixture, block)
 		delete(block["blockHeader"].(map[string]any), "difficulty")
 	})
-	require.Error(t, err)
+	require.ErrorContains(t, err, "invalid transaction hash")
 }
 
 func TestBlockTestAcceptsValidHeadAtConfiguredReorgLimit(t *testing.T) {
@@ -164,10 +167,98 @@ func TestBlockTestChecksTipHeaderWithoutPostState(t *testing.T) {
 	require.ErrorContains(t, bt.RunCLI(), "gasLimit")
 }
 
-func TestReviewBlockTestMalformedHeadReturnsError(t *testing.T) {
+func TestBlockTestMalformedHeadReturnsError(t *testing.T) {
 	err := runEditedBlockTest(t, func(fixture, block map[string]any) {
 		delete(block["blockHeader"].(map[string]any), "number")
 		block["rlp"] = "0x00"
 	})
 	require.ErrorContains(t, err, "block RLP decoding failed")
+}
+
+type postAccount struct {
+	balance *big.Int
+	nonce   uint64
+	code    []byte
+}
+
+// committedPostState runs the fixture through the committed Go-test path and returns the balance, nonce
+// and code of every pre account and of the coinbase.
+func committedPostState(t *testing.T) map[common.Address]postAccount {
+	t.Helper()
+	bt := loadEditedBlockTest(t, func(fixture, block map[string]any) {})
+	m, err := bt.RunWithTester(t)
+	require.NoError(t, err)
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	st := state.New(m.NewStateReader(tx))
+	head, err := m.BlockReader.CurrentBlock(tx)
+	require.NoError(t, err)
+	addrs := []common.Address{head.Coinbase()}
+	for a := range bt.json.Pre {
+		addrs = append(addrs, a)
+	}
+	post := map[common.Address]postAccount{}
+	for _, a := range addrs {
+		ia := accounts.InternAddress(a)
+		balance, err := st.GetBalance(ia)
+		require.NoError(t, err)
+		nonce, err := st.GetNonce(ia)
+		require.NoError(t, err)
+		code, err := st.GetCode(ia)
+		require.NoError(t, err)
+		post[a] = postAccount{balance.ToBig(), nonce, code}
+	}
+	return post
+}
+
+func postStateJSON(post map[common.Address]postAccount) map[string]any {
+	res := map[string]any{}
+	for a, acct := range post {
+		res[a.Hex()] = map[string]any{
+			"balance": hexutil.EncodeBig(acct.balance),
+			"nonce":   hexutil.EncodeUint64(acct.nonce),
+			"code":    hexutil.Encode(acct.code),
+			"storage": map[string]any{},
+		}
+	}
+	return res
+}
+
+func TestBlockTestViewPathAcceptsRealPostState(t *testing.T) {
+	post := committedPostState(t)
+	require.NoError(t, runEditedBlockTest(t, func(fixture, block map[string]any) {
+		fixture["postState"] = postStateJSON(post)
+	}))
+}
+
+func TestBlockTestViewPathRejectsWrongBalance(t *testing.T) {
+	post := committedPostState(t)
+	for a, acct := range post {
+		acct.balance = new(big.Int).Add(acct.balance, big.NewInt(1))
+		post[a] = acct
+		break
+	}
+	err := runEditedBlockTest(t, func(fixture, block map[string]any) {
+		fixture["postState"] = postStateJSON(post)
+	})
+	require.ErrorContains(t, err, "post state validation failed")
+}
+
+// A post-state equal to the parent state fails when the block changed a listed account: the view
+// reads the block's own post-state.
+func TestBlockTestViewPathRejectsParentState(t *testing.T) {
+	post := committedPostState(t)
+	changed := false
+	bt := loadEditedBlockTest(t, func(fixture, block map[string]any) {})
+	for a, pre := range bt.json.Pre {
+		if p, ok := post[a]; ok && (p.balance.Cmp(pre.Balance) != 0 || p.nonce != pre.Nonce) {
+			changed = true
+		}
+	}
+	require.True(t, changed, "fixture block changes no pre account")
+	err := runEditedBlockTest(t, func(fixture, block map[string]any) {
+		fixture["postState"] = fixture["pre"]
+	})
+	require.ErrorContains(t, err, "post state validation failed")
 }
