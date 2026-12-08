@@ -359,19 +359,24 @@ func DecodeTransactions(txs [][]byte) ([]Transaction, error) {
 func BlobHashesFromTransactionsBinary(txs [][]byte) ([]common.Hash, error) {
 	hashes := []common.Hash{}
 	for _, raw := range txs {
-		if len(raw) == 0 || raw[0] >= 0x80 {
+		if len(raw) > 1 && carriesNoBlobHashes(raw[0]) {
 			continue
 		}
-		if raw[0] != BlobTxType && raw[0] != FrameTxType {
-			continue
-		}
-		tx, err := UnmarshalTransactionFromBinary(raw, false /* blobTxnsAreWrappedWithBlobs*/)
+		tx, err := UnmarshalTransactionFromBinary(raw, false)
 		if err != nil {
 			return nil, err
 		}
 		hashes = append(hashes, tx.GetBlobHashes()...)
 	}
 	return hashes, nil
+}
+
+func carriesNoBlobHashes(envelope byte) bool {
+	switch envelope {
+	case AccessListTxType, DynamicFeeTxType, SetCodeTxType:
+		return true
+	}
+	return envelope >= 0xc0
 }
 
 func TypedTransactionMarshalledAsRlpString(data []byte) bool {

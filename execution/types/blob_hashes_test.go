@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/rlp"
 )
 
 func referenceBlobHashes(txs [][]byte) ([]common.Hash, error) {
@@ -114,4 +115,37 @@ func TestBlobHashesFromTransactionsBinaryMalformed(t *testing.T) {
 		require.Error(t, wantErr)
 		require.Error(t, gotErr)
 	}
+}
+
+func TestBlobHashesFromTransactionsBinaryRejectsUndecodable(t *testing.T) {
+	for name, raw := range map[string][]byte{
+		"empty":            {},
+		"type byte only":   {DynamicFeeTxType},
+		"legacy type byte": {LegacyTxType, 0xc0},
+		"unknown type":     {0x05, 0xc0},
+		"last typed id":    {0x7f, 0xc0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, wantErr := referenceBlobHashes([][]byte{raw})
+			require.Error(t, wantErr)
+			_, gotErr := BlobHashesFromTransactionsBinary([][]byte{raw})
+			require.Error(t, gotErr)
+		})
+	}
+}
+
+func TestBlobHashesFromTransactionsBinaryRLPStringEnvelope(t *testing.T) {
+	blob := requireTo(NewTRand().RandTransaction(BlobTxType)).(*BlobTx)
+	blob.BlobVersionedHashes = []common.Hash{{0x01, 8, 9}}
+	raw, err := MarshalTransactionsBinary(Transactions{blob})
+	require.NoError(t, err)
+	wrapped, err := rlp.EncodeToBytes(raw[0])
+	require.NoError(t, err)
+
+	want, err := referenceBlobHashes([][]byte{wrapped})
+	require.NoError(t, err)
+	require.Equal(t, blob.BlobVersionedHashes, want)
+	got, err := BlobHashesFromTransactionsBinary([][]byte{wrapped})
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 }
