@@ -38,6 +38,7 @@ that has not been confirmed by grep, and should be treated as a question.
 | catalogue | `CanonicalView`, `canonical_view.go` | **full** | tally keyed `{name, hash}`, promotion latched, state persisted by `MarshalState` / `RestoreState` |
 | offer | `chain.v2.<enr-fp>.<gen>.toml` | **full** | generated from inventory, then atomic-set, servable and retention gates |
 | has quorum (a tally) | `CanonicalView.quorum()`, `Observe` | **full** | denominator is the whole issuer population |
+| multisig writer, so the write is the vote | — | **absent** | an m-of-n multisig over the issuers makes the postbox write carry its own quorum evidence, puts the roster and floor on chain, makes a roster change require the current threshold (`shrink_needs_the_old_floor` by construction), and keeps `source_id` stable across signer rotation so the anchor chain stays continuous. Cost: liveness becomes signature gathering |
 | **roster** (agreed population) | — | **absent** | `issuers` is filled by whoever has been `Observe`d, so the denominator is **discovered, not agreed** |
 | roster change as a protocol act | — | **absent** | nothing enacts, bounds or records a population change |
 | canonical (latched, adopted) | `CanonicalView.promoted` | **full** | monotonic within a chain, persisted |

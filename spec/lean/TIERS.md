@@ -489,6 +489,40 @@ The cost of this is the usual one, and it is already on the books: a trust root
 that owns a signing key has a key to manage, back up and rotate, and splitting
 it from `--nodekey` was the first step rather than the last.
 
+##### Or make the writer a multisig, and the write becomes the vote
+
+Make that key an **m-of-n multisig over the issuers** and several separate
+mechanisms collapse into one. The postbox write cannot happen without `m`
+signatures, so **the act of writing the anchor is the quorum vote** — the entry
+carries its own evidence structurally rather than by convention:
+
+| Requirement elsewhere in this document | What a multisig writer does to it |
+| --- | --- |
+| the record must be portable and self-evidencing | the on-chain write **is** the record, and the threshold is checked by the contract |
+| the roster must be agreed, not discovered | the signer set is configured on chain; nothing is inferred from who was observed |
+| a roster change is an agreed act needing the old floor | a multisig configuration change, which by construction requires the current threshold — exactly `shrink_needs_the_old_floor` |
+| one vote per issuer per coordinate (`disjoint_at_coord`) | structural: there is one write per decision, authorised by a set, not competing votes to deduplicate |
+| a vote window | the window becomes "can `m` signers be gathered", which is concrete and observable |
+
+It also fixes something the single-key route leaves awkward. A multisig is a
+contract, so `source_id` derives from **its** address, which does not change
+when signers rotate. The postbox stream therefore stays continuous across roster
+churn — and continuity is exactly what the chaining requirement needs, since the
+walk back follows one `source_id`.
+
+The trade-offs, stated rather than buried:
+
+- **Liveness is signature gathering.** `m` signatures must be collected before a
+  write, so the stall that `agreed_denominator_can_stall` proves abstractly
+  becomes a concrete operational dependency on signers being reachable.
+- **It complicates the system-transaction route.** A system transaction cannot
+  itself be `m` issuers, so either it carries an aggregated authorisation or the
+  multisig is called separately — which partly gives back the free-at-point-of-use
+  property.
+- **The threshold is now a contract parameter**, so the floor lives on chain and
+  changing it is visible. That is an advantage for auditability and a constraint
+  on experimenting with floors.
+
 **And the cadence becomes the system's, not the archive's.** A system
 transaction writes on a schedule, so an anchor may carry no new promotion, or
 several. That does not break the per-event completeness rule, but it restates
