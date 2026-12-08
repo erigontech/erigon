@@ -796,6 +796,24 @@ func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopics_WithTopic
 	s.Contains(allTopicsAfter, oldTopic)
 }
 
+func (s *subscribeUpcomingTopicsTestSuite) TestJoinTopicCanBeRetriedAfterJoinFails() {
+	forkDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
+	topicName := "unknown_topic"
+	validator := func(ctx context.Context, pid peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
+		return pubsub.ValidationAccept
+	}
+
+	blocker, err := s.gm.p2p.Pubsub().Join(composeTopic(forkDigest, topicName))
+	s.Require().NoError(err)
+	_, err = s.gm.joinTopic(forkDigest, topicName, validator)
+	s.Require().Error(err)
+	s.Require().NoError(blocker.Close())
+
+	topic, err := s.gm.joinTopic(forkDigest, topicName, validator)
+	s.Require().NoError(err)
+	s.NotNil(s.gm.subscriptions.Get(topic))
+}
+
 func (s *subscribeUpcomingTopicsTestSuite) TestSubscribeUpcomingTopics_SameForkDigest() {
 	forkDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
 	// Use a topic that doesn't match any score params case (returns nil)

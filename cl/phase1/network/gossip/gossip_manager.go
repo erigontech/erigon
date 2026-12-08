@@ -430,11 +430,16 @@ func (g *GossipManager) serviceInRange(service *GossipService, digest common.Byt
 }
 
 // joinTopic joins the topic of name on the fork digest and adds it to the subscriptions, not yet subscribed.
-func (g *GossipManager) joinTopic(digest common.Bytes4, name string, validator pubsub.ValidatorEx) (string, error) {
+func (g *GossipManager) joinTopic(digest common.Bytes4, name string, validator pubsub.ValidatorEx) (_ string, err error) {
 	topic := composeTopic(digest, name)
 	if err := g.p2p.Pubsub().RegisterTopicValidator(topic, validator); err != nil {
 		return "", err
 	}
+	defer func() {
+		if err != nil {
+			_ = g.p2p.Pubsub().UnregisterTopicValidator(topic)
+		}
+	}()
 	topicHandle, err := g.p2p.Pubsub().Join(topic)
 	if err != nil {
 		return "", err
