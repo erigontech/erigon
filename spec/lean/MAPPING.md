@@ -43,6 +43,8 @@ that has not been confirmed by grep, and should be treated as a question.
 | demotion, subordinate to consensus | `Demote`, `DemoteByRewindPredicate`, one caller on `CanonicalHeadRewound` | **partial** | **block axis only**. The predicate returns false for state-domain files, whose step ranges need a step-to-block binding — and more deeply, a state coordinate does not name the chain that produced it, so the binding alone would not make the orphaned generation distinguishable by name |
 | no tiebreak on a split vote | `promoted` requires the floor; no ordering consulted | **full** | |
 | retirement rule (old set goes when the new has quorum) | — | **absent** | recorded as residual in the 2026-11-16 answers; now stated in `Quorum.lean` |
+| **whole canonical set available from partial suppliers** | — | **absent** | the archive's defining property. Its correctness condition is coverage: the union of offers covers the catalogue with margin. Nothing computes that union, so a coordinate no reachable supplier holds is indistinguishable from one nobody asked for |
+| coverage map (catalogue joined with offers, replication count per coordinate) | — | **absent** | what an availability floor would be checked against |
 | availability | — | **absent** | no notion of how many nodes serve a coordinate, and no floor for it |
 | attestation separable from residency | — | **absent** | `CanonicalValidator` feeds a peer's advertisement in as its vote, so **the vote is the offer**. Tallies therefore count current holders: entries lose votes as nodes prune, and a joining node can only promote what a majority still serves — so it cannot learn old history as canonical. The latch is what keeps already-promoted history alive |
 

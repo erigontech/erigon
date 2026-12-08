@@ -365,6 +365,46 @@ is why availability has to be a third thing rather than a reading of either.
 It also removes the quiet dependence on the latch. A latch should remember a
 decision; it should not be the only reason a decision still appears to hold.
 
+## The archive's defining property
+
+Everything above serves one requirement, and it is worth stating on its own
+because it is the thing that makes this an archive rather than a cache:
+
+> **The archive must be capable of making the whole canonical set available,
+> although every supplier is partial.**
+
+It is a property of the **population**, not of any node. No node can satisfy it
+and no node can violate it alone. Its correctness condition is coverage: the
+union of the offers covers the catalogue, with enough margin that losing a
+supplier does not open a hole.
+
+Three things follow, and the first is the one that ties the day's findings
+together.
+
+**Coverage can only be measured against a catalogue that does not depend on
+holdings.** If the catalogue is a union of offers — which is what feeding
+advertisements in as votes makes it — then the union covers the catalogue by
+construction, coverage is total by definition, and the measure says nothing. So
+separating attestation from residency is not an improvement to the quorum; it is
+a **prerequisite for being able to state this property at all**. A catalogue
+derived from what is held cannot be the yardstick for what is held.
+
+**It can fail silently today.** Nothing computes the union of offers against the
+catalogue, so a coordinate that no reachable supplier holds is indistinguishable
+from one nobody has asked for. The archive could already have holes. The first
+evidence would be a consumer's failed read, which is the worst possible detector
+— late, remote, and easy to misread as a local fault.
+
+**Pruning is decided locally and constrained collectively.** A supplier may drop
+a range only while the margin survives it. That is a genuine tension rather than
+a rule to impose: nodes are autonomous, and the system still needs its margin
+known before members drop ranges. The minimum a spec can do is make the margin
+**observable**, so a node can see what its pruning would cost before it prunes.
+
+The artefact those three imply is a **coverage map**: the catalogue joined with
+the offers, carrying a replication count per coordinate. That is what an
+availability floor would be checked against, and it does not exist.
+
 ## Availability is a different axis from canonicity
 
 Once the coldest tier is something you read from, "is this available?" becomes a
