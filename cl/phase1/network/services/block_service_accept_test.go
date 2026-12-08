@@ -18,6 +18,8 @@ package services
 
 import (
 	"context"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -304,6 +306,49 @@ func TestLoopRetriesOtherBlocksWhileOneImportStalls(t *testing.T) {
 	service.scheduleBlockForLaterProcessing(other, nil, true, false)
 
 	require.Eventually(t, func() bool { return stalling.calls.Load() > 0 }, acceptTestTimeout, time.Millisecond, "a stalled retry must not hold the other scheduled retries")
+}
+
+type waitingOnBlockStore struct {
+	*onBlockErrorStore
+	ready      common.Hash
+	readyCalls atomic.Int32
+}
+
+func (s *waitingOnBlockStore) OnBlock(ctx context.Context, block *cltypes.SignedBeaconBlock, newPayload, fullValidation, checkDataAvaiability bool) error {
+	if block.Block.StateRoot != s.ready {
+		return forkchoice.ErrEIP7594ColumnDataNotAvailable
+	}
+	s.readyCalls.Add(1)
+	return s.onBlockErrorStore.OnBlock(ctx, block, newPayload, fullValidation, checkDataAvaiability)
+}
+
+func TestLoopAdmitsReadyBlockWhileMoreThanRetrySlotsWait(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	service, block, store, _ := newAcceptFixture(t)
+	encoded, err := block.EncodeSSZ(nil)
+	require.NoError(t, err)
+	stateRoots := make(map[[32]byte]common.Hash)
+	for i := range maxConcurrentGossipBlockImports + 1 {
+		copied := cltypes.NewSignedBeaconBlock(service.beaconCfg, block.Version())
+		require.NoError(t, copied.DecodeSSZ(encoded, int(block.Version())))
+		copied.Block.StateRoot = common.Hash{byte(i + 1)}
+		root, err := copied.Block.HashSSZ()
+		require.NoError(t, err)
+		stateRoots[root] = copied.Block.StateRoot
+		service.scheduleBlockForLaterProcessing(copied, nil, true, false)
+	}
+	waiting := &waitingOnBlockStore{onBlockErrorStore: store.onBlockErrorStore}
+	service.blocksScheduledForLaterExecution.Range(func(key, _ any) bool {
+		waiting.ready = stateRoots[key.([32]byte)]
+		return true
+	})
+	service.forkchoiceStore = waiting
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	go service.loop(ctx)
+
+	require.Eventually(t, func() bool { return waiting.readyCalls.Load() > 0 }, 2*time.Second, time.Millisecond, "blocks waiting on dependencies must not keep every retry slot")
 }
 
 func receiveWithin[T any](t *testing.T, ch <-chan T) T {

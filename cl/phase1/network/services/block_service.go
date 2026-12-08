@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -106,6 +107,7 @@ type blockJob struct {
 	lastAttempt         *blockJobAttempt
 	retryAfter          time.Time
 	retryDelay          time.Duration
+	retryAdmitted       time.Time
 	waitsForColumns     bool
 	storageErrorLogged  bool
 	finishPayloadImport func()
@@ -1573,6 +1575,9 @@ func (b *blockService) loop(ctx context.Context) {
 		if !notDue {
 			select {
 			case retrySlots <- struct{}{}:
+				job.mu.Lock()
+				job.retryAdmitted = now
+				job.mu.Unlock()
 				go func() {
 					defer func() { <-retrySlots }()
 					if attempt := b.processScheduledBlock(ctx, root, job, now); attempt != nil {
@@ -1599,21 +1604,35 @@ func (b *blockService) loop(ctx context.Context) {
 			if time.Now().Before(storageRetryAfter) {
 				continue
 			}
+			type scheduledJob struct {
+				root     [32]byte
+				job      *blockJob
+				admitted time.Time
+			}
+			var scheduled []scheduledJob
 			b.blocksScheduledForLaterExecution.Range(func(key, value any) bool {
-				root := key.([32]byte)
 				job := value.(*blockJob)
+				job.mu.Lock()
+				admitted := job.retryAdmitted
+				job.mu.Unlock()
+				scheduled = append(scheduled, scheduledJob{key.([32]byte), job, admitted})
+				return true
+			})
+			// Jobs that wait on a dependency are due again on every tick, so the least recently admitted go first
+			// to keep them from holding every retry slot.
+			slices.SortFunc(scheduled, func(x, y scheduledJob) int { return x.admitted.Compare(y.admitted) })
+			for _, s := range scheduled {
 				now := time.Now()
 				// Storage failures delay further attempts for scheduled jobs, but expiry
 				// checks must still run for the remaining jobs in this scan.
 				if now.Before(storageRetryAfter) {
-					job.mu.Lock()
-					b.expireScheduledBlockLocked(root, job, now)
-					job.mu.Unlock()
-					return true
+					s.job.mu.Lock()
+					b.expireScheduledBlockLocked(s.root, s.job, now)
+					s.job.mu.Unlock()
+					continue
 				}
-				processScheduled(root, job, now)
-				return true
-			})
+				processScheduled(s.root, s.job, now)
+			}
 		case attempt := <-gossipRetryDone:
 			updateStorageBackoff(attempt)
 		case root := <-envelopeArrived:
