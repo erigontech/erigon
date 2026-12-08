@@ -17,6 +17,7 @@
 package testutil
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"testing"
@@ -25,6 +26,8 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/db/dbservices"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
@@ -33,6 +36,11 @@ import (
 // runEditedBlockTest runs the single-block Osaka fixture through RunCLI after
 // edit changes its JSON.
 func runEditedBlockTest(t *testing.T, edit func(fixture, block map[string]any)) error {
+	t.Helper()
+	return loadEditedBlockTest(t, edit).RunCLI()
+}
+
+func loadEditedBlockTest(t *testing.T, edit func(fixture, block map[string]any)) *BlockTest {
 	t.Helper()
 	data, err := os.ReadFile("../testdata/coinbase_selfdestruct.json")
 	require.NoError(t, err)
@@ -48,7 +56,7 @@ func runEditedBlockTest(t *testing.T, edit func(fixture, block map[string]any)) 
 	require.NoError(t, json.Unmarshal(data, &tests))
 	require.Len(t, tests, 1)
 	for _, bt := range tests {
-		return bt.RunCLI()
+		return bt
 	}
 	return nil
 }
@@ -117,6 +125,30 @@ func TestBlockTestRejectsWrongStateRootWithoutPostState(t *testing.T) {
 		delete(fixture, "postState")
 	})
 	require.ErrorContains(t, err, "insertion into chain failed")
+}
+
+type tipGasLimitReader struct {
+	dbservices.FullBlockReader
+	tip common.Hash
+}
+
+func (r tipGasLimitReader) Header(ctx context.Context, tx kv.Getter, hash common.Hash, number uint64) (*types.Header, error) {
+	h, err := r.FullBlockReader.Header(ctx, tx, hash, number)
+	if h != nil && hash == r.tip {
+		h = types.CopyHeader(h)
+		h.GasLimit++
+	}
+	return h, err
+}
+
+func TestBlockTestChecksTipHeaderWithoutPostState(t *testing.T) {
+	bt := loadEditedBlockTest(t, func(fixture, block map[string]any) {
+		delete(fixture, "postState")
+	})
+	bt.wrapBlockReader = func(br dbservices.FullBlockReader) dbservices.FullBlockReader {
+		return tipGasLimitReader{br, common.Hash(bt.json.BestBlock)}
+	}
+	require.ErrorContains(t, bt.RunCLI(), "gasLimit")
 }
 
 func TestReviewBlockTestMalformedHeadReturnsError(t *testing.T) {

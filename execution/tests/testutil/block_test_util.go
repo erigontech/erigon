@@ -65,6 +65,7 @@ type BlockTest struct {
 	ExperimentalBAL       bool
 	ExecWorkers           int
 	ExecutionPathReporter func(ethconfig.BlockExecutionPath)
+	wrapBlockReader       func(dbservices.FullBlockReader) dbservices.FullBlockReader
 	// Rejections lists the blocks the last run rejected, in fixture order.
 	Rejections []Rejection
 	// deliveredAccessLists maps each block delivered with a list to whether
@@ -321,6 +322,9 @@ func (bt *BlockTest) newTester(tb testing.TB) (*execmoduletester.ExecModuleTeste
 	if bt.ExecWorkers > 0 {
 		mOpts = append(mOpts, execmoduletester.WithExecWorkerCount(bt.ExecWorkers))
 	}
+	if bt.wrapBlockReader != nil {
+		mOpts = append(mOpts, execmoduletester.WithBlockReaderWrap(bt.wrapBlockReader))
+	}
 	if report := bt.ExecutionPathReporter; report != nil {
 		mOpts = append(mOpts, execmoduletester.WithExecutionPathReporter(func(p ethconfig.BlockExecutionPath) {
 			// A block delivered without a list keeps the executor's reason.
@@ -526,6 +530,17 @@ func (bt *BlockTest) validateWithoutView(m *execmoduletester.ExecModuleTester, c
 	}
 	if result.ValidationStatus != execmodule.ExecutionStatusSuccess {
 		return reject(fmt.Errorf("validation status %s: %s", result.ValidationStatus, result.ValidationError))
+	}
+	hash, number := cb.Hash(), cb.NumberU64()
+	tip, err := m.ExecModule.GetHeader(m.Ctx, &hash, &number)
+	if err != nil {
+		return err
+	}
+	if tip == nil {
+		return fmt.Errorf("no header of the last block %d %x", number, hash)
+	}
+	if err := validateHeader(validBlocks[len(validBlocks)-1].BlockHeader, tip); err != nil {
+		return fmt.Errorf("imported block header validation failed: %w", err)
 	}
 	tx, err := m.DB.BeginTemporalRo(m.Ctx)
 	if err != nil {
