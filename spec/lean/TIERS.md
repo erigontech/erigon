@@ -510,6 +510,14 @@ when signers rotate. The postbox stream therefore stays continuous across roster
 churn — and continuity is exactly what the chaining requirement needs, since the
 walk back follows one `source_id`.
 
+**How the multisig is built is deliberately not specified here.** A plain
+contract, an EIP-7702 delegation, or a frame-based scheme under EIP-8141 would
+all satisfy the properties above, and choosing between them is detail this level
+of the spec does not need. What the spec fixes is the **properties the writer
+must have** — a threshold over a configured signer set, a stable address across
+signer rotation, and a configuration change that requires the current threshold.
+The omission is intentional, not an oversight.
+
 The trade-offs, stated rather than buried:
 
 - **Liveness is signature gathering.** `m` signatures must be collected before a
