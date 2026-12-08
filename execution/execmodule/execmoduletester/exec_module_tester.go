@@ -512,6 +512,7 @@ func applyOptions(opts []Option) options {
 	}
 	if !opt.skipSystemContracts {
 		addAmsterdamBuilderContracts(opt.genesis)
+		addBogotaPQRegistrationContracts(opt.genesis)
 	}
 	// engine depends on genesis
 	if opt.engine == nil {
@@ -545,6 +546,30 @@ func addAmsterdamBuilderContracts(genesis *types.Genesis) {
 		Nonce:   1,
 		Storage: map[common.Hash]common.Hash{slot: sentinel},
 	}
+}
+
+func addBogotaPQRegistrationContracts(genesis *types.Genesis) {
+	if genesis.Config.BogotaTime == nil {
+		return
+	}
+	if genesis.Alloc == nil {
+		genesis.Alloc = types.GenesisAlloc{}
+	}
+	// The constructor stores EXCESS_PRE_FORK, which selects the fixed fee until the first system call.
+	excessPreFork := common.HexToHash("0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe")
+	addIfMissing := func(addr common.Address, code []byte) {
+		if _, ok := genesis.Alloc[addr]; ok {
+			return
+		}
+		genesis.Alloc[addr] = types.GenesisAccount{
+			Balance: new(big.Int),
+			Code:    code,
+			Nonce:   1,
+			Storage: map[common.Hash]common.Hash{{}: excessPreFork},
+		}
+	}
+	addIfMissing(genesis.Config.GetBuilderPQRegistrationContract().Value(), misc.BuilderPQRegistrationRequestCode)
+	addIfMissing(genesis.Config.GetValidatorPQRegistrationContract().Value(), misc.ValidatorPQRegistrationRequestCode)
 }
 
 // New creates an ExecModuleTester. When called with no options, it uses

@@ -31,8 +31,10 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/chain"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
@@ -232,6 +234,71 @@ func TestGenerateChainAttachesBlockAccessList(t *testing.T) {
 	}
 	if got, want := bal.Hash(), block.BlockAccessListHash(); want == nil || got != *want {
 		t.Fatalf("block access list hash mismatch: got %s, want %v", got, want)
+	}
+}
+
+func TestBogotaPQRegistrationAddressOverrides(t *testing.T) {
+	genesis := chainspec.DeveloperGenesisBlock()
+	genesis.Config.AmsterdamTime = common.NewUint64(0)
+	genesis.Config.BogotaTime = common.NewUint64(10)
+	validatorAddr, builderAddr := common.Address{0xa1}, common.Address{0xb1}
+	genesis.Config.ValidatorPQRegistrationContract = &validatorAddr
+	genesis.Config.BuilderPQRegistrationContract = &builderAddr
+
+	// The head and record data default to zero, so a tail of one gives each queue one all-zero registration.
+	queueTailSlot := common.HexToHash("0x03")
+	queuedAccount := func(code []byte) types.GenesisAccount {
+		return types.GenesisAccount{
+			Balance: new(big.Int),
+			Nonce:   1,
+			Code:    code,
+			Storage: map[common.Hash]common.Hash{queueTailSlot: common.HexToHash("0x01")},
+		}
+	}
+	genesis.Alloc[validatorAddr] = queuedAccount(misc.ValidatorPQRegistrationRequestCode)
+	genesis.Alloc[builderAddr] = queuedAccount(misc.BuilderPQRegistrationRequestCode)
+
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
+	blocks, err := m.GenerateChain(1, nil)
+	require.NoError(t, err)
+	// Each record contains the sender address, BLS public key, and PQ data.
+	want := types.FlatRequests{
+		{Type: types.ValidatorPQRegistrationRequestType, RequestData: make([]byte, 20+48+68)},
+		{Type: types.BuilderPQRegistrationRequestType, RequestData: make([]byte, 20+48+36)},
+	}
+	require.Equal(t, want.Hash(), blocks.TopBlock.RequestsHash())
+}
+
+func TestBogotaPQRegistrationPredeployFailures(t *testing.T) {
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.BogotaTime = common.NewUint64(10)
+	for _, contract := range []struct {
+		name string
+		addr common.Address
+	}{
+		{"validator", params.ValidatorPQRegistrationAddress.Value()},
+		{"builder", params.BuilderPQRegistrationAddress.Value()},
+	} {
+		for _, tc := range []struct {
+			name    string
+			code    []byte
+			wantErr string
+		}{
+			{"no code", nil, "Empty Code"},
+			{"revert", []byte{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT)}, vm.ErrExecutionReverted.Error()},
+		} {
+			t.Run(contract.name+"/"+tc.name, func(t *testing.T) {
+				m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
+					Config: cfg,
+					Alloc: types.GenesisAlloc{
+						contract.addr: {Balance: new(big.Int), Nonce: 1, Code: tc.code},
+					},
+				}))
+				_, err := m.GenerateChain(1, nil)
+				require.ErrorContains(t, err, tc.wantErr)
+				require.ErrorContains(t, err, common.Bytes2Hex(contract.addr[:]))
+			})
+		}
 	}
 }
 
