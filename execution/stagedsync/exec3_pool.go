@@ -45,8 +45,8 @@ type poolTask struct {
 	mu            sync.Mutex
 	parked        bool
 	pending       bool
-	pendingTarget int
 	fin           bool
+	pendingTarget int
 }
 
 type poolWorker struct {
