@@ -1284,16 +1284,15 @@ func (d *Downloader) prepareLocalDataForDownload(
 // none is on disk. Must run without d.lock: addCompleteTorrent takes it and the lock is not
 // reentrant, so calling this under it deadlocks. Deriving also hashes the whole file. A ctx-caused
 // failure is returned but not logged; the batch counts those into one drop total.
-func (d *Downloader) seedKeptSnapshot(ctx context.Context, name string, preverifiedInfoHash metainfo.Hash) error {
+func (d *Downloader) seedKeptSnapshot(ctx context.Context, name string, preverifiedInfoHash metainfo.Hash, timedOutWebseeds *sync.Map) error {
 	if err := d.removeMalformedMetainfo(name); err != nil {
 		d.log(log.LvlWarn, "cannot remove malformed metainfo", "err", err, "name", name)
 		return err
 	}
-	pieceLength, err := d.keptSnapshotPieceLength(ctx, name, preverifiedInfoHash)
-	if err != nil {
-		return err
+	pieceLength, err := d.keptSnapshotPieceLength(ctx, name, preverifiedInfoHash, timedOutWebseeds)
+	if err == nil {
+		err = d.addSeedableFile(ctx, name, pieceLength)
 	}
-	err = d.addSeedableFile(ctx, name, pieceLength)
 	if err != nil && ctx.Err() == nil {
 		d.log(log.LvlWarn, "cannot seed kept local snapshot", "err", err, "name", name)
 	}
@@ -1301,31 +1300,58 @@ func (d *Downloader) seedKeptSnapshot(ctx context.Context, name string, preverif
 }
 
 // A kept copy of a preverified file reproduces the preverified infohash only if its metainfo is
-// built with the piece length the file was published with, which the webseeds' metainfo gives.
+// built with the piece length the file was published with, which the webseeds' metainfo gives. A
+// local .torrent with another piece length is removed so that it is rebuilt.
+func (d *Downloader) keptSnapshotPieceLength(ctx context.Context, name string, preverifiedInfoHash metainfo.Hash, timedOutWebseeds *sync.Map) (int64, error) {
+	published, ok := d.publishedPieceLength(ctx, name, preverifiedInfoHash, timedOutWebseeds)
+	if !ok {
+		return downloadercfg.PieceSize, nil
+	}
+	local, err := d.maybeLoadMetainfoFromDisk(name)
+	if err != nil || !local.Ok {
+		return published, err
+	}
+	info, err := local.Value.UnmarshalInfo()
+	if err != nil || info.PieceLength != published {
+		err = dir.RemoveFile(d.metainfoFilePathForName(name))
+	}
+	return published, err
+}
+
 // Bounds each lookup: the metainfo client has no overall timeout, and a stalled body would hold up
 // seeding of the kept snapshot.
 var webseedMetainfoTimeout = time.Minute
 
-func (d *Downloader) keptSnapshotPieceLength(ctx context.Context, name string, preverifiedInfoHash metainfo.Hash) (int64, error) {
-	exists, err := d.torrentFS.Exists(name)
-	if err != nil || exists {
-		return downloadercfg.PieceSize, err
-	}
+func (d *Downloader) publishedPieceLength(ctx context.Context, name string, preverifiedInfoHash metainfo.Hash, timedOutWebseeds *sync.Map) (int64, bool) {
 	for base := range d.webSeedUrlStrs() {
+		if _, ok := timedOutWebseeds.Load(base); ok {
+			continue
+		}
 		fetchCtx, cancel := context.WithTimeout(ctx, webseedMetainfoTimeout)
 		mi, err := GetMetainfoFromWebseed(fetchCtx, base, name, d.metainfoHttpClient, io.Discard)
 		cancel()
-		if err != nil || mi.HashInfoBytes() != preverifiedInfoHash {
-			d.log(log.LvlDebug, "no published metainfo on webseed", "err", err, "name", name, "webseed", base)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+				timedOutWebseeds.Store(base, struct{}{})
+			}
+			d.log(log.LvlDebug, "error fetching metainfo from webseed", "err", err, "name", name, "webseed", base)
+			continue
+		}
+		if mi.HashInfoBytes() != preverifiedInfoHash {
+			d.log(log.LvlWarn, "webseed infohash mismatch",
+				"expected", preverifiedInfoHash,
+				"actual", mi.HashInfoBytes(),
+				"name", name,
+				"webseed", base)
 			continue
 		}
 		info, err := mi.UnmarshalInfo()
 		if err != nil {
 			continue
 		}
-		return info.PieceLength, nil
+		return info.PieceLength, true
 	}
-	return downloadercfg.PieceSize, nil
+	return 0, false
 }
 
 // BuildTorrentIfNeed only checks that the .torrent path exists, so metainfo that cannot be parsed

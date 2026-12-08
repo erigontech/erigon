@@ -35,6 +35,7 @@ import (
 	"time"
 
 	g "github.com/anacrolix/generics"
+	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1158,7 +1159,7 @@ func TestKeptLocalSeedingSurvivesTorrentClosed(t *testing.T) {
 	for _, name := range names {
 		batch.goSeed(func() error {
 			<-gate
-			return d.seedKeptSnapshot(batch.seedCtx, name, snaptype.Hex2InfoHash("aa"))
+			return d.seedKeptSnapshot(batch.seedCtx, name, snaptype.Hex2InfoHash("aa"), new(sync.Map))
 		})
 	}
 
@@ -1268,7 +1269,9 @@ func TestKeptLocalSeedingReportsCancelDuringJoin(t *testing.T) {
 	_, batch.cancel = context.WithCancelCause(d.ctx)
 	batch.seedCtx, batch.seedCancel = context.WithCancelCause(d.ctx)
 	for _, name := range names {
-		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name, snaptype.Hex2InfoHash("aa")) })
+		batch.goSeed(func() error {
+			return d.seedKeptSnapshot(batch.seedCtx, name, snaptype.Hex2InfoHash("aa"), new(sync.Map))
+		})
 	}
 
 	ctx, cancel := context.WithCancelCause(t.Context())
@@ -1311,7 +1314,9 @@ func TestKeptLocalSeedingReportsDownloaderShutdown(t *testing.T) {
 	_, batch.cancel = context.WithCancelCause(d.ctx)
 	batch.seedCtx, batch.seedCancel = context.WithCancelCause(d.ctx)
 	for _, name := range names {
-		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name, snaptype.Hex2InfoHash("aa")) })
+		batch.goSeed(func() error {
+			return d.seedKeptSnapshot(batch.seedCtx, name, snaptype.Hex2InfoHash("aa"), new(sync.Map))
+		})
 	}
 
 	done := make(chan error, 1)
@@ -1350,21 +1355,18 @@ func TestKeptLocalSnapshotWithMalformedMetainfoIsSeeded(t *testing.T) {
 	requireLoggedForName(t, logs, "removed malformed metainfo", name)
 }
 
-// A kept copy of a preverified file must reproduce the published infohash, whatever piece length
-// the file was published with.
-func TestKeptLocalSnapshotUsesPublishedPieceLength(t *testing.T) {
-	require := require.New(t)
-	d, _, name, path := newLocalSnapshotTest(t)
-	markInitialDownloadComplete(t, d)
-
+func pinPieceSize(t *testing.T, size int64) {
 	defaultPieceSize := downloadercfg.PieceSize
-	downloadercfg.PieceSize = 16 << 20
+	downloadercfg.PieceSize = size
 	t.Cleanup(func() { downloadercfg.PieceSize = defaultPieceSize })
-	const publishedPieceLength = 2 << 20
-	published, err := newMetaInfoFromFile(path, name, publishedPieceLength)
-	require.NoError(err)
+}
+
+// Serves metainfo for name, built from the data at path, from a test webseed.
+func servePublishedMetainfo(t *testing.T, d *Downloader, name, path string, pieceLength int64) *metainfo.MetaInfo {
+	published, err := newMetaInfoFromFile(path, name, pieceLength)
+	require.NoError(t, err)
 	var body bytes.Buffer
-	require.NoError(published.Write(&body))
+	require.NoError(t, published.Write(&body))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/"+name+".torrent" {
 			http.NotFound(w, r)
@@ -1372,16 +1374,82 @@ func TestKeptLocalSnapshotUsesPublishedPieceLength(t *testing.T) {
 		}
 		_, _ = w.Write(body.Bytes())
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 	d.cfg.WebSeedUrls = []string{srv.URL + "/"}
+	return published
+}
 
-	require.NoError(d.testStartSingleDownloadAndWait(t.Context(), published.HashInfoBytes(), name))
-
+func registeredTorrent(t *testing.T, d *Downloader, name string) *torrent.Torrent {
 	d.lock.RLock()
 	tor, registered := d.torrentsByName[name]
 	d.lock.RUnlock()
-	require.True(registered)
-	require.Equal(published.HashInfoBytes(), tor.InfoHash())
+	require.True(t, registered)
+	return tor
+}
+
+// A kept copy of a preverified file must reproduce the published infohash, whatever piece length
+// the file was published with.
+func TestKeptLocalSnapshotUsesPublishedPieceLength(t *testing.T) {
+	d, _, name, path := newLocalSnapshotTest(t)
+	markInitialDownloadComplete(t, d)
+	pinPieceSize(t, 16<<20)
+	published := servePublishedMetainfo(t, d, name, path, 2<<20)
+
+	require.NoError(t, d.testStartSingleDownloadAndWait(t.Context(), published.HashInfoBytes(), name))
+
+	require.Equal(t, published.HashInfoBytes(), registeredTorrent(t, d, name).InfoHash())
+}
+
+// A .torrent left by an earlier failed lookup is rebuilt once the published metainfo is reachable.
+func TestKeptLocalSnapshotRetriesPublishedPieceLength(t *testing.T) {
+	d, _, name, path := newLocalSnapshotTest(t)
+	markInitialDownloadComplete(t, d)
+	pinPieceSize(t, 16<<20)
+	_, err := BuildTorrentIfNeed(t.Context(), name, d.snapDir(), d.torrentFS)
+	require.NoError(t, err)
+	published := servePublishedMetainfo(t, d, name, path, 2<<20)
+
+	require.NoError(t, d.testStartSingleDownloadAndWait(t.Context(), published.HashInfoBytes(), name))
+
+	require.Equal(t, published.HashInfoBytes(), registeredTorrent(t, d, name).InfoHash())
+}
+
+// Metainfo for another infohash says nothing about how the preverified file was published.
+func TestKeptLocalSnapshotIgnoresMetainfoForOtherInfohash(t *testing.T) {
+	d, _, name, path := newLocalSnapshotTest(t)
+	markInitialDownloadComplete(t, d)
+	pinPieceSize(t, 16<<20)
+	servePublishedMetainfo(t, d, name, path, 2<<20)
+
+	require.NoError(t, d.testStartSingleDownloadAndWait(t.Context(), snaptype.Hex2InfoHash("aa"), name))
+
+	require.EqualValues(t, 16<<20, registeredTorrent(t, d, name).Info().PieceLength)
+}
+
+// A webseed that timed out is not asked again for the other kept snapshots of the batch.
+func TestKeptLocalSnapshotsSkipTimedOutWebseed(t *testing.T) {
+	d := newDownloaderTest(t).downloader
+	markInitialDownloadComplete(t, d)
+	defaultTimeout := webseedMetainfoTimeout
+	webseedMetainfoTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { webseedMetainfoTimeout = defaultTimeout })
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+	d.cfg.WebSeedUrls = []string{srv.URL + "/"}
+	_, names := writeKeptLocalSnapshots(t, d, 2, 64)
+
+	var timedOut sync.Map
+	for _, name := range names {
+		require.NoError(t, d.seedKeptSnapshot(t.Context(), name, snaptype.Hex2InfoHash("aa"), &timedOut))
+	}
+
+	require.EqualValues(t, 1, requests.Load())
 }
 
 // A webseed that stalls after the headers must not block seeding of a kept snapshot.
