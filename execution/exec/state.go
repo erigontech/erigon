@@ -518,7 +518,8 @@ func (rw *WorkerContext) RunTxTaskNoLock(txTask *TxTask) *TxResult {
 	execDuration := time.Since(execStart)
 	if txTask.ProbeCrit {
 		result.ProbeSetup = execStart.Sub(setupStart)
-		result.ProbeReadNs, result.ProbeReadN = ts.ProbeReadNs, ts.ProbeReadN
+		result.ProbeReadNs, result.ProbeReadN, result.ProbeMissPath = ts.ProbeReadNs, ts.ProbeReadN, ts.ProbeMissPath
+		ts.ProbeMissPath = [10]int64{}
 		ts.ProbeReadNs, ts.ProbeReadN = [8]int64{}, [8]int64{}
 	}
 	// The EVM can return a nil error after cancellation; reject that result.

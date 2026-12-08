@@ -25,15 +25,16 @@ const (
 	crMissN
 	crOtherNs
 	crOtherN
-	crCount
+	crP0 // misses by AccountPath, 8 slots
+	crCount = crP0 + 10
 )
 
-var crNames = [crCount]string{"n", "tot", "wall", "setup", "apply", "final", "flush", "eval", "after", "mapNs", "mapN", "missNs", "missN", "othNs", "othN"}
+var crNames = [crCount]string{"n", "tot", "wall", "setup", "apply", "final", "flush", "eval", "after", "mapNs", "mapN", "missNs", "missN", "othNs", "othN", "mAddr", "mSD", "mBal", "mNonce", "mInc", "mCode", "mHash", "mSize", "mStor", "mCC"}
 
-func (be *blockExecutor) crAdd(crit bool, r *exec.TxResult, total, wall, flush, eval, after time.Duration) {
-	for b := 0; b < 2; b++ {
-		if b == 1 && !crit {
-			break
+func (be *blockExecutor) crAdd(first, crit bool, r *exec.TxResult, total, wall, flush, eval, after time.Duration) {
+	for b := 0; b < 3; b++ {
+		if (b == 2) != first || b == 1 && !crit {
+			continue
 		}
 		c := &be.pcr[b]
 		c[crN].Add(1)
@@ -45,6 +46,9 @@ func (be *blockExecutor) crAdd(crit bool, r *exec.TxResult, total, wall, flush, 
 		c[crFlush].Add(int64(flush))
 		c[crEval].Add(int64(eval))
 		c[crAfter].Add(int64(after))
+		for i, v := range r.ProbeMissPath {
+			c[crP0+i].Add(v)
+		}
 		for o := range 8 {
 			switch o {
 			case 2: // outcomeMapDone

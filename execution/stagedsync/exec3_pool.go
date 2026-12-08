@@ -296,8 +296,9 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	} else {
 		pt.st.Store(wsReRun)
 	}
-	probe := tv.Incarnation > 0
-	crit := probe && be.frontier() >= tv.Index-1
+	probe := true
+	first := tv.Incarnation == 0
+	crit := !first && be.frontier() >= tv.Index-1
 	tv.ProbeCrit = probe
 	wallStart := time.Now()
 	result := wk.w.RunTxTask(pt.tv)
@@ -309,7 +310,7 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 		afterStart := time.Now()
 		defer func() {
 			after := time.Since(afterStart)
-			be.crAdd(crit, result, time.Since(runStart), wall, pt.pFlush, pt.pEval, after-pt.pFlush-pt.pEval)
+			be.crAdd(first, crit, result, time.Since(runStart), wall, pt.pFlush, pt.pEval, after-pt.pFlush-pt.pEval)
 		}()
 	}
 	// Occupancy accounting sums every incarnation's exec CPU (including aborts);

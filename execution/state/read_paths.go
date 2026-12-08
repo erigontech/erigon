@@ -264,6 +264,9 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 	o := int(r.outcome) & 7
 	s.ProbeReadNs[o] += int64(time.Since(t))
 	s.ProbeReadN[o]++
+	if r.outcome == outcomeStorageRead {
+		s.ProbeMissPath[min(int(path), 9)]++
+	}
 }
 
 func readCore0(s *TransactionState, addr accounts.Address, path AccountPath, key accounts.StorageKey, commited bool, skipStorage bool, r *readPathResult) {

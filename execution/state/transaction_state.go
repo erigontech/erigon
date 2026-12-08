@@ -139,6 +139,7 @@ type TransactionState struct {
 	ProbeOn    bool
 	ProbeReadNs [8]int64
 	ProbeReadN  [8]int64
+	ProbeMissPath [10]int64
 
 	stateReader StateReader
 	codeAccess  codeAccessTracker // stateReader, if it tracks code access

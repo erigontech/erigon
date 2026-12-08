@@ -52,6 +52,7 @@ type TxResult struct {
 	// Probe only.
 	ProbeSetup, ProbeApply, ProbeFinal time.Duration
 	ProbeReadNs, ProbeReadN            [8]int64
+	ProbeMissPath                     [10]int64
 	ExecutionResult evmtypes.ExecutionResult
 	Err             error
 	// Operational reports that Err is an execution infrastructure failure, not a block-validity verdict.
