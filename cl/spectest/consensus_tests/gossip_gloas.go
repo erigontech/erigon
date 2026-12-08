@@ -176,6 +176,9 @@ func gloasGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	// configured fork epoch.
 	gossipCfg := *cfg
 	cfg.GloasForkEpoch = 0
+	if c.Version() >= clparams.HezeVersion {
+		cfg.HezeForkEpoch = 0
+	}
 
 	now := &gossipFixtureNow{now: time.Unix(int64(anchorState.GenesisTime()), 0)}
 	clock := eth_clock.NewEthereumClockWithNow(anchorState.GenesisTime(), anchorState.GenesisValidatorsRoot(), &gossipCfg, now.Get)
