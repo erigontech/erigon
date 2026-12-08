@@ -73,8 +73,23 @@ checker must be shown to admit exactly what the model admits, or a green trace
 means nothing. Generated traces from the model, replayed through the Go
 checker, are how that is kept honest.
 
+## The static half
+
+Conformance has a second family that needs no trace: the manifest entry against
+the file's own contents - era from the first byte, compression from the header,
+the name's range against the word and empty-word counts, the root recomputed,
+an accessor rebuilt from its primary and salt. Defined with its costs and
+limits in `20261205-snapshot-distribution-and-manifest.md` §9.1.
+
+It is worth doing first. The cheap rows are O(1) header reads needing no
+agreement beyond the entry, so they can run on every file at startup today,
+while the trace needs emission that does not exist yet. The two are
+complementary: this one says a stored artefact does not match its claim, the
+trace says a sequence of operations was not permitted.
+
 ## Sequencing
 
+0. The §9.1 checks that are O(1) per file - they run today and need nothing new.
 1. Emit the six Gen-free steps; stand up the Go checker; run it over a soak leg.
 2. Add the generation identity; extend to `opened`/`closed`/`rewrite`; R7/R8
    become decidable.

@@ -458,6 +458,40 @@ snapshots). Each component has to define what makes its data the *right* data.
 | Carrier | pieces it holds or rebuilds | `root`, `parity_root` | piece layers + encoding proof |
 | Voter | everything above, recomputed | the full file | — |
 
+### 9.1 The entry against the file's contents
+
+§9 verifies a file's content against roots and chain anchors. A second,
+independent family verifies the **entry's claims** against what the file itself
+reports - confirmation that a producer wrote what the manifest says it wrote.
+Ordered by cost, because the cheap ones are affordable on every file at startup
+and the expensive ones are not:
+
+| check | cost | catches |
+| --- | --- | --- |
+| `size` against `stat` | O(1) | truncation, a stale entry |
+| container era against the file's first byte | O(1) | a file written in an era the entry does not name (§6.2) |
+| compression applied, from the header's dictionary size | O(1) | an entry claiming a profile the bytes were not written under |
+| the name's range against `wordsCount` | O(1) | a short or long file under a full-range name, for the types `oneEntryPerBlock` covers |
+| the name's range against `emptyWordsCount` | O(1) | for transactions: every block carries two system txns, so a clean 100,000-block file reports exactly 200,000 empty words |
+| `root` recomputed | O(file) | any byte difference, given the root is agreed |
+| accessor rebuilt from its primary and the entry's `salt` | O(rebuild) | an accessor built under a different salt, or from another generation of the primary |
+
+**What they cannot do.** The count checks are necessary, not sufficient:
+a file can hold the right number of entries and the wrong content - a dump that
+reopened one transaction window per block held 277,292 words of which 204 were
+distinct, and every count check passes on it. Only the root catches
+substitution, and only where the root is agreed. Likewise the profile cannot be
+fully verified from the file: the era and whether compression was applied are
+observable, the exact settings are not, so a wrong profile is caught through
+the root rather than directly.
+
+**What makes them conformance rather than integrity.** A root mismatch alone
+says the bytes differ and nothing about why. These checks say *which claim*
+fails, which is what turns an uninterpretable hash difference into an
+attributable fault - the same purpose as §6.1, applied per file instead of per
+comparison. The cheap rows need no agreement beyond the entry itself, so they
+are usable before the quorum work lands.
+
 ## 10. Errata for superseded documents
 
 - **BEP 52 padding** pads the leaf layer with zero hashes. It does not duplicate the last leaf
