@@ -42,9 +42,10 @@
 - shard: statetests-stable-parallel
   workers: 12
   max-allowed-failures: 0
+# EIP-4758 is excluded by https://notes.ethereum.org/@ethpandaops/hegota-devnet-0
 - shard: statetests-devnet-parallel
   workers: 12
-  max-allowed-failures: 369 # Pinned fixtures require EIP-4758: https://github.com/ethereum/execution-specs/issues/4069
+  max-allowed-failures: 369 # Pinned fixtures require EIP-4758; fixture release: https://github.com/ethereum/execution-specs/issues/3787
 - shard: transactiontests-stable-race
   workers: 12
   max-allowed-failures: 0
@@ -79,7 +80,7 @@
   max-allowed-failures: 0
 - shard: blocktests-devnet-parallel
   workers: 12
-  max-allowed-failures: 828 # Pinned fixtures require EIP-4758: https://github.com/ethereum/execution-specs/issues/4069
+  max-allowed-failures: 828 # Pinned fixtures require EIP-4758; fixture release: https://github.com/ethereum/execution-specs/issues/3787
 - shard: blocktests-legacy-consensus-parallel
   workers: 12
   max-allowed-failures: 0
@@ -192,7 +193,7 @@
   max-allowed-failures: 0
 - shard: enginextests-devnet-parallel
   workers: 8
-  max-allowed-failures: 828 # Pinned fixtures require EIP-4758: https://github.com/ethereum/execution-specs/issues/4069
+  max-allowed-failures: 828 # Pinned fixtures require EIP-4758; fixture release: https://github.com/ethereum/execution-specs/issues/3787
   no-ramdisk: true # Grouped EngineX databases exceed the default 2 GiB RAM disk
 - shard: enginextests-benchmark-1m-parallel
   workers: 1
@@ -257,7 +258,7 @@
   run: 'fork_Amsterdam(-|BPO|ToBPO)'
 - shard: blocktests-devnet-race-amsterdam-to-bogota-parallel
   workers: 12
-  max-allowed-failures: 3 # Pinned fixtures require EIP-4758: https://github.com/ethereum/execution-specs/issues/4069
+  max-allowed-failures: 3 # Pinned fixtures require EIP-4758; fixture release: https://github.com/ethereum/execution-specs/issues/3787
   run: 'fork_AmsterdamToBogota'
 - shard: zkevm-witness-race
   local-only: true
