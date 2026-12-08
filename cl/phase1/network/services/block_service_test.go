@@ -1220,7 +1220,7 @@ func newParentEnvelopeFetchFixture(t *testing.T, fetch ParentEnvelopeFetcher) (*
 	}
 	svc := service.(*blockService)
 	svc.fetchParentEnvelope = fetch
-	svc.fetchCtx = t.Context()
+	svc.ctx = t.Context()
 	return svc, child, parentRoot, applied
 }
 

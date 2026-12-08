@@ -271,7 +271,6 @@ type blockService struct {
 	db kv.RwDB
 
 	fetchParentEnvelope ParentEnvelopeFetcher
-	fetchCtx            context.Context
 	envelopeFetchMu     sync.Mutex
 	envelopeFetches     map[common.Hash]struct{}
 }
@@ -293,7 +292,6 @@ func NewBlockService(
 	b.ctx = ctx
 	b.engine = engine
 	b.fetchParentEnvelope = fetchParentEnvelope
-	b.fetchCtx = ctx
 	b.dataColumns = dataColumns
 	go b.stopPublishedBlockJobsOnContext(ctx)
 	go b.loop(ctx)
@@ -371,13 +369,13 @@ func (b *blockService) fetchParentEnvelopeAsync(root common.Hash) {
 			delete(b.envelopeFetches, root)
 			b.envelopeFetchMu.Unlock()
 		}()
-		envelope, err := b.fetchParentEnvelope(b.fetchCtx, root, b.validateFetchedEnvelope)
+		envelope, err := b.fetchParentEnvelope(b.ctx, root, b.validateFetchedEnvelope)
 		if err != nil || envelope == nil {
 			log.Debug("Failed to fetch parent envelope by root", "root", root, "err", err)
 			return
 		}
 		b.emitter.NotifyEnvelopeArrived(root)
-		ctx, cancel := context.WithTimeout(b.fetchCtx, executionPayloadImportTimeout)
+		ctx, cancel := context.WithTimeout(b.ctx, executionPayloadImportTimeout)
 		defer cancel()
 		if err := b.forkchoiceStore.OnExecutionPayload(ctx, envelope, true, b.engine != nil); err != nil {
 			log.Debug("Failed to apply fetched parent envelope", "root", root, "err", err)
