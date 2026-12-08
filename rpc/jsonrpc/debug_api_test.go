@@ -1385,6 +1385,13 @@ func TestAccountRange(t *testing.T) {
 		_, err := api.AccountRange(m.Ctx, rpc.BlockNumberOrHash{BlockNumber: &n}, key21, 10, true, true, nil)
 		require.ErrorContains(t, err, "at most 20 bytes")
 	})
+	t.Run("byte array element out of range returns error", func(t *testing.T) {
+		n := rpc.BlockNumber(1)
+		for _, b := range []float64{0x53 + 256, -1, 83.5} {
+			_, err := api.AccountRange(m.Ctx, rpc.BlockNumberOrHash{BlockNumber: &n}, []any{b, float64(0x7e)}, 10, true, true, nil)
+			require.ErrorContains(t, err, "invalid byte value", "element %v", b)
+		}
+	})
 }
 
 func TestAccountRangeResolvesCommittedBlockTags(t *testing.T) {
