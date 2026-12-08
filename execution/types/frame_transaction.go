@@ -28,6 +28,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/length"
 	libmath "github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
@@ -50,6 +51,13 @@ const (
 	FrameAtomicBatch      = 4
 	FrameMaxCount         = 64
 )
+
+func validModeAndFlags(mode, flags uint8) bool {
+	if mode == FrameProof {
+		return flags == 0
+	}
+	return mode <= FrameSender && flags&^(FrameApproveBoth|FrameAtomicBatch) == 0
+}
 
 // FrameTxPayloadFields is the number of RLP fields in a bare frame transaction.
 const FrameTxPayloadFields = 7
@@ -216,14 +224,14 @@ func (tx *FrameTransaction) Validate() error {
 	var expirySeen bool
 	for i := range tx.Frames {
 		frame := &tx.Frames[i]
-		if !validFrameFlags(frame.Mode, frame.Flags) {
+		if !validModeAndFlags(frame.Mode, frame.Flags) {
 			return fmt.Errorf("invalid frame %d mode or flags", i)
 		}
 		if frame.Mode == FrameProof {
 			if i > 0 && tx.Frames[i-1].Mode != FrameProof {
 				return fmt.Errorf("invalid frame %d mode or flags: PROOF frames must precede all other modes", i)
 			}
-			if frame.Limits.State != 0 || len(frame.Data) < 64 || common.Hash(frame.Data[:32]) == (common.Hash{}) {
+			if frame.Limits.State != 0 || len(frame.Data) < FrameProofHeaderSize || common.Hash(frame.Data[:length.Hash]) == (common.Hash{}) {
 				return fmt.Errorf("invalid frame %d mode or flags: PROOF requires a nonzero key, a message field and zero state gas", i)
 			}
 		}
@@ -323,12 +331,12 @@ func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.M
 		if !frame.Value.IsZero() && frame.ResolvedTarget(tx.SenderAddress) != tx.SenderAddress {
 			args.ValueTransfersLen++
 		}
-		if frame.Mode == FrameProof && len(frame.Data) >= 64 {
-			addData(frame.Data[:64])
-			proofLen := uint64(len(frame.Data) - 64)
+		if frame.Mode == FrameProof && len(frame.Data) >= FrameProofHeaderSize {
+			addData(frame.Data[:FrameProofHeaderSize])
+			witnessLen := uint64(len(frame.Data) - FrameProofHeaderSize)
 			// All witness bytes are priced as nonzero.
-			args.DataLen += proofLen
-			args.DataNonZeroLen += proofLen
+			args.DataLen += witnessLen
+			args.DataNonZeroLen += witnessLen
 		} else {
 			addData(frame.Data)
 		}
@@ -470,8 +478,8 @@ func (tx *FrameTransaction) Hash() common.Hash {
 	var digests []byte
 	for i := range tx.Frames {
 		frame := &tx.Frames[i]
-		if frame.Mode == FrameProof && len(frame.Data) >= 64 {
-			digest := crypto.Keccak256Hash(frame.Data[64:])
+		if frame.Mode == FrameProof && len(frame.Data) >= FrameProofHeaderSize {
+			digest := crypto.Keccak256Hash(frame.Data[FrameProofHeaderSize:])
 			digests = append(digests, digest[:]...)
 		}
 	}
@@ -484,11 +492,11 @@ func (tx *FrameTransaction) SigningHash(*uint256.Int) common.Hash {
 	frames := make([]any, len(tx.Frames))
 	for i := range tx.Frames {
 		frame := &tx.Frames[i]
-		if frame.Mode != FrameProof || len(frame.Data) < 64 {
+		if frame.Mode != FrameProof || len(frame.Data) < FrameProofHeaderSize {
 			frames[i] = frame
 			continue
 		}
-		data := []any{frame.Data[:64], uint64(len(frame.Data) - 64)}
+		data := []any{frame.Data[:FrameProofHeaderSize], uint64(len(frame.Data) - FrameProofHeaderSize)}
 		var target []byte
 		if frame.Target != nil {
 			target = frame.Target[:]
