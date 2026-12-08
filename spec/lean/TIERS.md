@@ -436,6 +436,44 @@ is. Which makes **roll-ups the place to adopt it first**:
   contract becomes protocol-recognised. "Adopt now, compatible later" costs
   nothing but discipline about the key derivation.
 
+##### Posting it from the roll-up's system transaction
+
+The likely route on a roll-up is not an issuer paying for a transaction, but
+adding the write to the **roll-up's own system transaction** — the one the chain
+already emits. That changes four things.
+
+**The cost stops being the archive's.** The system transaction is emitted
+anyway, so the anchor is marginal gas paid by the system. The postbox becomes
+free at the point of use.
+
+**The anchor cannot be censored separately.** It is part of every node's
+required processing rather than a transaction someone must include.
+
+**It needs no permission from anyone outside the roll-up.** A roll-up can change
+its own system transaction, which is a shorter path than any L1 change — and the
+same reason the archive needs no EIP of its own.
+
+**But the writer is now the system, not an issuer** — and this is the risk.
+`source_id` derives from the writing address, so the posting is attested by the
+roll-up system, which says only "the sequencer wrote this". If the envelope does
+not carry the quorum's own evidence, we have quietly swapped a quorum for a
+sequencer:
+
+> **The system is a courier, not the decider.** A root posted from a system
+> transaction MUST commit to the quorum evidence behind the decision — the
+> issuer signatures, or a commitment to them — so a reader can check that the
+> issuers agreed and not merely that the chain carried it.
+
+Without that, anchoring on a roll-up would make the roll-up operator the author
+of the archive's history, which is a larger concession than the gas it saves.
+
+**And the cadence becomes the system's, not the archive's.** A system
+transaction writes on a schedule, so an anchor may carry no new promotion, or
+several. That does not break the per-event completeness rule, but it restates
+it: completeness is about **no promotion going unanchored**, not about one
+anchor per promotion. A scheduled anchor with an unchanged root is a no-op a
+reader should be able to recognise cheaply.
+
 The honest limit: **a root anchored on a roll-up inherits that roll-up's
 security, not L1's** — there is no L1 security yet. That is sufficient for
 experimentation and for archiving that roll-up's own history, and weaker as an
