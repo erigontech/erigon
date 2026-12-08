@@ -305,7 +305,9 @@ func TestAggregateAndProofAllowsEpochReachedByClockBeforeItsFirstBlock(t *testin
 	}
 }
 
-func TestAggregateAndProofRejectsNextEpochBeforeForkchoiceHasSeenIt(t *testing.T) {
+// The shared gossip window admits an aggregate for the first slot of the next epoch within the clock disparity,
+// so the epoch range counts the admitted slot even before fork choice has seen the next-epoch block.
+func TestAggregateAndProofAcceptsNextEpochBeforeForkchoiceHasSeenIt(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -320,10 +322,17 @@ func TestAggregateAndProofRejectsNextEpochBeforeForkchoiceHasSeenIt(t *testing.T
 	aggService.(*aggregateAndProofServiceImpl).ethClock = clockAtSlot(&clparams.MainnetBeaconConfig, nextEpochSlot, -400*time.Millisecond)
 	require.NoError(t, sd.OnHeadState(s))
 	fcu.HighestSeenVal = s.Slot()
+	fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
+	fcu.Ancestors[s.FinalizedCheckpoint().Epoch*clparams.MainnetBeaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
+	fcu.Ancestors[nextEpochSlot] = forkchoice.ForkChoiceNode{Root: agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Root}
+	fcu.Headers[agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
+	committee, err := s.GetBeaconCommitee(nextEpochSlot, agg.SignedAggregateAndProof.Message.Aggregate.Data.CommitteeIndex)
+	require.NoError(t, err)
+	require.NotEmpty(t, committee)
+	agg.SignedAggregateAndProof.Message.AggregatorIndex = uint64(committee[0])
 
-	err := aggService.ProcessMessage(context.Background(), nil, agg)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "epoch outside validation range")
+	err = aggService.ProcessMessage(context.Background(), nil, agg)
+	require.NoError(t, err)
 }
 
 func TestAggregateAndProofRejectsBeyondNextEpochDespiteForkchoiceHavingSeenIt(t *testing.T) {
@@ -882,26 +891,43 @@ func TestAggregateAndProofAggregatorStaysSeenForTheWholeEpoch(t *testing.T) {
 	require.ErrorIs(t, service.ProcessMessage(context.Background(), nil, &differentAggregate), ErrAggregatorAlreadyKnown)
 }
 
-// With the head in epoch 10, validationEpochRange admits epochs 9 through 12.
+// On the minimal preset before Deneb the gossip slot window spans six epochs, so seenAggregators keeps epochs 9 to 14.
 func TestSeenAggregatorsKeepEveryEpochTheValidationRangeAdmits(t *testing.T) {
-	seen := newSeenAggregators()
+	minimal := clparams.MainnetBeaconConfig
+	minimal.SlotsPerEpoch = 8
+	seen := newSeenAggregators(validatorVoteEpochs(&minimal, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}))
 	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{1})
 	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{2})
-	seen.add(seenAggregateIndex{epoch: 12, index: 1}, common.Hash{3})
+	seen.add(seenAggregateIndex{epoch: 14, index: 1}, common.Hash{3})
+
+	_, ok := seen.peek(seenAggregateIndex{epoch: 9, index: 8})
+	require.False(t, ok)
 
 	root, ok := seen.peek(seenAggregateIndex{epoch: 9, index: 7})
 	require.True(t, ok)
 	require.Equal(t, common.Hash{1}, root)
-	_, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 8})
-	require.False(t, ok)
 
-	seen.add(seenAggregateIndex{epoch: 13, index: 1}, common.Hash{4})
+	seen.add(seenAggregateIndex{epoch: 15, index: 1}, common.Hash{4})
 	require.Len(t, seen.byEpoch, 2)
 	root, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 8})
 	require.True(t, ok)
 	require.Zero(t, root)
 	seen.add(seenAggregateIndex{epoch: 9, index: 8}, common.Hash{5})
 	require.Len(t, seen.byEpoch, 2)
+}
+
+func TestSeenAggregatorsKeepThreeEpochsOnMainnet(t *testing.T) {
+	seen := newSeenAggregators(validatorVoteEpochs(&clparams.MainnetBeaconConfig, &clparams.NetworkConfig{AttestationPropagationSlotRange: 32}))
+	seen.add(seenAggregateIndex{epoch: 9, index: 7}, common.Hash{1})
+	seen.add(seenAggregateIndex{epoch: 11, index: 1}, common.Hash{2})
+	root, ok := seen.peek(seenAggregateIndex{epoch: 9, index: 8})
+	require.False(t, ok)
+	require.Zero(t, root)
+	seen.add(seenAggregateIndex{epoch: 12, index: 1}, common.Hash{3})
+	require.Len(t, seen.byEpoch, 2)
+	root, ok = seen.peek(seenAggregateIndex{epoch: 9, index: 7})
+	require.True(t, ok)
+	require.Zero(t, root)
 }
 
 func setValidAggregateSelectionProof(t *testing.T, cfg *clparams.BeaconChainConfig, agg *SignedAggregateAndProofForGossip, s *state.CachingBeaconState) {

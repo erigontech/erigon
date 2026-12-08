@@ -77,6 +77,10 @@ const (
 	maxPendingELPayloads               = 1024
 )
 
+func StallHorizonEpoch(blockEpoch uint64) uint64 {
+	return blockEpoch + maxTargetCheckpointBlockAge
+}
+
 type randaoDelta struct {
 	epoch uint64
 	delta common.Hash
@@ -125,6 +129,7 @@ type ForkChoiceStore struct {
 
 	proposerBoostRoot              atomic.Value
 	proposerBoostResetSlot         uint64 // latest slot whose start reset proposerBoostRoot, guarded by mu
+	slotStartsRunThrough           uint64 // latest slot whose slot-start work has run, guarded by mu
 	deferredSlotStarts             deferredSlotStarts
 	headHash                       common.Hash
 	headSlot                       uint64
@@ -553,6 +558,7 @@ func NewForkChoiceStore(
 	f.highestSeen.Store(anchorState.Slot())
 	f.highestSeenRoot.Store(common.Hash(anchorRoot))
 	f.timeMs.Store(utils.SecondsToMilliseconds(anchorState.GenesisTime() + anchorState.BeaconConfig().SecondsPerSlot*anchorState.Slot()))
+	f.slotStartsRunThrough = f.Slot()
 
 	var anchorTimelinessVotes [clparams.PtcSize]int8
 	var anchorDataAvailabilityVotes [clparams.PtcSize]int8

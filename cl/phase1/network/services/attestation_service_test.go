@@ -45,6 +45,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
+	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -102,6 +103,7 @@ func (t *attestationTestSuite) SetupTest() {
 	_, st, _ := tests.GetBellatrixRandom()
 	t.syncedData = synced_data.NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
 	t.Require().NoError(t.syncedData.OnHeadState(st))
+	t.syncedData.(*synced_data.SyncedDataManager).OnSelectedHead(t.syncedData.HeadRoot(), t.syncedData.HeadSlot())
 	t.aggregationPool = mockAggregation.NewMockAggregationPool(t.gomockCtrl)
 	t.ethClock = eth_clock.NewMockEthereumClock(t.gomockCtrl)
 	t.latestSlot = math.MaxUint64
@@ -423,6 +425,10 @@ func (t *attestationTestSuite) addValidAttestationPath(data *solid.AttestationDa
 }
 
 func (t *attestationTestSuite) setupTargetShufflingAttestation(version clparams.StateVersion) (*state.CachingBeaconState, uint64, uint64) {
+	return t.setupTargetShufflingAttestationAt(version, 0)
+}
+
+func (t *attestationTestSuite) setupTargetShufflingAttestationAt(version clparams.StateVersion, slotOffset uint64) (*state.CachingBeaconState, uint64, uint64) {
 	cfg := clparams.MainnetBeaconConfig
 	if version >= clparams.ElectraVersion {
 		cfg.AltairForkEpoch = 0
@@ -444,7 +450,7 @@ func (t *attestationTestSuite) setupTargetShufflingAttestation(version clparams.
 	}
 	t.ethClock = eth_clock.NewMockEthereumClock(t.gomockCtrl)
 	expectClockInGossipWindow(t.ethClock, &t.latestSlot)
-	slot := headState.Slot()
+	slot := headState.Slot() + slotOffset
 	epoch := slot / cfg.SlotsPerEpoch
 	t.ethClock.EXPECT().GetEpochAtSlot(slot).Return(epoch).Times(1)
 	t.ethClock.EXPECT().GetCurrentSlot().Return(slot).Times(1)
@@ -910,6 +916,63 @@ func (t *attestationTestSuite) TestPreElectraAttestationUsesTargetCommitteeMembe
 	t.Require().Equal(wantPubkey[:], gotPubkey)
 }
 
+// The pool endpoint publishes to the subnet the validation derived, so a locally submitted attestation
+// must get the subnet of the target committee count, not of the head state's count.
+func (t *attestationTestSuite) TestAttestationForPublishingDerivesTargetSubnet() {
+	for _, version := range []clparams.StateVersion{clparams.DenebVersion, clparams.ElectraVersion} {
+		t.Run(version.String(), func() {
+			t.assertPublishingSubnetUsesTargetCount(version)
+		})
+	}
+}
+
+func (t *attestationTestSuite) assertPublishingSubnetUsesTargetCount(version clparams.StateVersion) {
+	const attestationSubnetCount = 64
+	headState, slot, epoch := t.setupTargetShufflingAttestationAt(version, 1)
+	t.Require().NotZero(slot % t.beaconConfig.SlotsPerEpoch)
+	t.attService.(*attestationService).netCfg.AttestationSubnetCount = attestationSubnetCount
+	var countUsed uint64
+	computeSubnetForAttestation = func(committeePerSlot, slot, committeeIndex, slotsPerEpoch, attSubnetCount uint64) uint64 {
+		countUsed = committeePerSlot
+		return subnets.ComputeSubnetForAttestation(committeePerSlot, slot, committeeIndex, slotsPerEpoch, attSubnetCount)
+	}
+	data := t.targetShufflingAttestationData(slot, epoch)
+	headCommittee, err := headState.GetBeaconCommitee(slot, 0)
+	t.Require().NoError(err)
+	attester := validatorOutsideCommittee(t.T(), headState.ValidatorLength(), headCommittee)
+	headCount := headState.CommitteeCount(epoch)
+	targetCount := headCount + 1
+	t.mockForkChoice.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
+		return []uint32{uint32(attester)}, targetCount, nil
+	}
+	t.addTargetShufflingAncestors(data)
+	slotsPerEpoch := t.beaconConfig.SlotsPerEpoch
+	wantSubnet := subnets.ComputeSubnetForAttestation(targetCount, slot, 0, slotsPerEpoch, attestationSubnetCount)
+	headSubnet := subnets.ComputeSubnetForAttestation(headCount, slot, 0, slotsPerEpoch, attestationSubnetCount)
+	t.Require().NotZero(wantSubnet)
+	t.Require().NotEqual(headSubnet, wantSubnet)
+	t.aggregationPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+
+	msg := &AttestationForGossip{ImmediateProcess: true}
+	if version >= clparams.ElectraVersion {
+		msg.SingleAttestation = &solid.SingleAttestation{CommitteeIndex: 0, AttesterIndex: attester, Data: data}
+	} else {
+		msg.Attestation = &solid.Attestation{AggregationBits: solid.BitlistFromBytes([]byte{0b11}, 2048), Data: data}
+	}
+	gossipMessage := *msg
+	gossipMessage.ImmediateProcess = false
+	t.ethClock.EXPECT().GetEpochAtSlot(slot).Return(epoch)
+	t.ethClock.EXPECT().GetCurrentSlot().Return(slot)
+	ctx, cancel := context.WithTimeout(t.T().Context(), time.Second)
+	defer cancel()
+	t.Require().ErrorContains(t.attService.ProcessMessage(ctx, nil, &gossipMessage), "wrong subnet")
+
+	t.Require().NoError(t.attService.ProcessMessage(context.Background(), nil, msg))
+	t.Require().Equal(targetCount, countUsed)
+	t.Require().NotEqual(headCount, countUsed)
+	t.Require().Equal(wantSubnet, msg.SubnetID)
+}
+
 func (t *attestationTestSuite) TestAttestationProcessMessageAllowsNextEpochWhenClockHasReachedIt() {
 	nextEpochSlot := mockSlot + mockSlotsPerEpoch
 	nextEpoch := mockEpoch + 1
@@ -955,7 +1018,7 @@ func (t *attestationTestSuite) TestAttestationProcessMessageAllowsNextEpochWhenC
 	t.Require().NoError(err)
 }
 
-func (t *attestationTestSuite) TestAttestationProcessMessageAllowsSecondEpochWhenNoLaterBlockSeen() {
+func (t *attestationTestSuite) TestAttestationProcessMessageWidensEpochRangeForLagAndStall() {
 	computeCommitteeCountPerSlot = func(_ abstract.BeaconStateReader, _, _ uint64) uint64 {
 		return 8
 	}
@@ -1003,16 +1066,20 @@ func (t *attestationTestSuite) TestAttestationProcessMessageAllowsSecondEpochWhe
 	thirdEpochAtt := *att
 	thirdEpochAtt.Data = &thirdEpochAttData
 
+	t.mockForkChoice.Ancestors[thirdEpochSlot] = forkchoice.ForkChoiceNode{Root: thirdEpochAttData.Target.Root}
+	t.aggregationPool.EXPECT().AddVerifiedAttestation(&thirdEpochAtt, gomock.Any()).Return(nil).Times(1)
 	t.ethClock.EXPECT().GetEpochAtSlot(thirdEpochSlot).Return(thirdEpoch).Times(1)
 	t.ethClock.EXPECT().GetCurrentSlot().Return(thirdEpochSlot).Times(1)
 	t.mockForkChoice.HighestSeenVal = mockSlot
+	t.mockForkChoice.StallObservedVal = true
 	err = t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
 		Attestation:      &thirdEpochAtt,
 		ImmediateProcess: true,
 	})
-	t.Require().Error(err)
-	t.Require().Contains(err.Error(), "too far from attestation epoch")
+	t.Require().NoError(err)
 
+	// Without the stall signal, a block seen past the head slot still caps the range at head epoch + 1.
+	t.mockForkChoice.StallObservedVal = false
 	t.ethClock.EXPECT().GetEpochAtSlot(secondEpochSlot).Return(secondEpoch).Times(1)
 	t.ethClock.EXPECT().GetCurrentSlot().Return(secondEpochSlot).Times(1)
 	t.mockForkChoice.HighestSeenVal = mockSlot + 1
@@ -1022,6 +1089,34 @@ func (t *attestationTestSuite) TestAttestationProcessMessageAllowsSecondEpochWhe
 	})
 	t.Require().Error(err)
 	t.Require().Contains(err.Error(), "too far from attestation epoch")
+
+	// A submission that skips the gossip gate must not widen the range for a published state that is not the
+	// selected head.
+	t.mockForkChoice.StallObservedVal = true
+	t.syncedData.(*synced_data.SyncedDataManager).OnSelectedHead(common.Hash{0xde, 0xad}, t.syncedData.HeadSlot())
+	t.ethClock.EXPECT().GetEpochAtSlot(secondEpochSlot).Return(secondEpoch).Times(1)
+	t.ethClock.EXPECT().GetCurrentSlot().Return(secondEpochSlot).Times(1)
+	err = t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		Attestation:      &secondEpochAtt,
+		ImmediateProcess: true,
+	})
+	t.Require().Error(err)
+	t.Require().Contains(err.Error(), "too far from attestation epoch")
+
+	// An orphaned block keeps HighestSeen above the head slot for the whole stall; the selected head still widens
+	// the range up to the horizon.
+	t.syncedData.(*synced_data.SyncedDataManager).OnSelectedHead(t.syncedData.HeadRoot(), t.syncedData.HeadSlot())
+	orphanAtt := *att
+	orphanAtt.Data = &secondEpochAttData
+	orphanAtt.AggregationBits = solid.BitlistFromBytes([]byte{0b00000010, 1}, 2048)
+	t.ethClock.EXPECT().GetEpochAtSlot(secondEpochSlot).Return(secondEpoch).Times(1)
+	t.ethClock.EXPECT().GetCurrentSlot().Return(secondEpochSlot).Times(1)
+	t.aggregationPool.EXPECT().AddVerifiedAttestation(&orphanAtt, gomock.Any()).Return(nil).Times(1)
+	err = t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		Attestation:      &orphanAtt,
+		ImmediateProcess: true,
+	})
+	t.Require().NoError(err)
 }
 
 // The head state can still carry the previous fork when the attestation targets the first epoch of a new one.
