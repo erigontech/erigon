@@ -2803,6 +2803,9 @@ func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
 				}
 				require.EqualError(t, err, "execution timeout")
 			})
+			if tc.cpus == 16 { // the struct logger never takes the parallel path
+				return
+			}
 			t.Run("structLogger", func(t *testing.T) {
 				require.EqualError(t, tc.trace(m.Ctx, nil), "execution timeout")
 			})

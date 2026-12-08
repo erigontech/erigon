@@ -68,7 +68,9 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 			s := jsonstream.Get(&outs[txnIndex])
 			defer jsonstream.Put(s)
 			usages[txnIndex], err = api.writeTxnTrace(ctx, s, block, txnIndex, ts, blockCtx, rules, signer, config, chainConfig, nil)
-			if errors.Is(err, transactions.ErrTraceTimeout) {
+			// A timed-out transaction ends the block trace. Once the replay is cancelled, the object would only
+			// say so, so it is not written.
+			if errors.Is(err, transactions.ErrTraceTimeout) || ctx.Err() != nil {
 				return err
 			}
 			if err := s.Flush(); err != nil {

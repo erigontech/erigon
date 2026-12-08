@@ -195,7 +195,7 @@ func AssembleTracer(
 		tracer, err := tracers.New(*config.Tracer, &tracers.Context{TxHash: txHash, TxIndex: txnIndex, BlockHash: blockHash, Ctx: deadlineCtx, BlockNumber: blockNumber}, cfg)
 		if err != nil {
 			if deadlineCtx.Err() != nil {
-				err = errors.New("execution timeout")
+				err = ErrTraceTimeout
 			}
 			cancel()
 			return nil, false, nil, func() {}, err
@@ -204,7 +204,7 @@ func AssembleTracer(
 		// Handle timeouts and RPC cancellations
 		go func() {
 			<-deadlineCtx.Done()
-			tracer.Stop(errors.New("execution timeout"))
+			tracer.Stop(ErrTraceTimeout)
 		}()
 
 		return tracer, false, deadlineCtx, cancel, nil
