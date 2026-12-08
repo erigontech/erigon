@@ -526,6 +526,46 @@ So the shape is: anchor each promotion while the range is fresh, inside the
 window; keep the accumulated series as the permanent record; and let a newcomer
 verify the series against chain history rather than against a peer's good word.
 
+#### What a validation failure costs
+
+Three different costs, and the archive pays none of the expensive ones.
+
+**A failed validation call reverts, with ordinary gas accounting.** The
+contract's validation operation takes `n` tuples of 72 bytes, `1 <= n <= 16`,
+and "MUST revert if any tuple fails". So a caller that uses it pays for the gas
+burned up to the revert, like any failed call.
+
+**A failed frame-level check makes the transaction invalid, so nobody pays.**
+EIP-8141: "If the frame fails by reverting or halting exceptionally, the
+transaction is invalid. This unrolls any effects of `APPROVE`." An invalid
+transaction cannot be included, so no gas is charged to anyone. The cost lands
+on the network as wasted validation work, which is why the EIPs bound it —
+`MAX_VERIFY_GAS`, at most sixteen tuples per validation, one pending frame
+transaction per sender in the public mempool, and "a proof frame is charged its
+full `limits.execution`, whatever its verifier consumes" so the accounting is
+pre-committed rather than discovered.
+
+**And the archive need use neither path, so its verification is free.** A node
+checking a series of anchors is doing it *off chain*. It can compute
+`entry_hash` and `storage_key` itself — both are plain keccak256 of published
+byte strings — and compare against state it already holds. No transaction, no
+gas, no revert.
+
+That has a consequence worth more than the saving:
+
+> **The window is enforced by the validation operation, not by storage.** The
+> `current_slot - slot <= RECENT_ROOT_USABLE_WINDOW` check lives in the
+> contract's validation path. Storage is an ordinary mapping with no such test,
+> so **a direct read is not bound by the 8191-slot window** — only by whether an
+> index collision has overwritten the entry.
+
+So the archive's verification escapes the referenceable window entirely. The
+window matters to a frame transaction that wants a recent root during its own
+validation; it does not constrain a node reading history. Combined with the
+chaining requirement, the picture is: anchors chain to the live entry, a node
+verifies by recomputing hashes against state and history, and it pays nothing
+to do so.
+
 #### Keyed nonces, and discharging the model's one assumption
 
 [EIP-8250](https://eips.ethereum.org/EIPS/eip-8250), *Keyed Nonces for Frame
