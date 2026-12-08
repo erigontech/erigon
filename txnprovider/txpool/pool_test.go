@@ -4154,6 +4154,29 @@ func TestRemoteCopyStaysEvictedAfterSenderPenalty(t *testing.T) {
 	require.NotContains(t, pool.byHash, string(highest.IDHash[:]), "the earlier copy must stay evicted")
 }
 
+func TestPlannedEvictionKeepsReplacementIndexed(t *testing.T) {
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+	original := seedRemoteNonceChain(t, pool, sender, 2)[1]
+	replacement := encodeRemoteTxn(t, newTestTxnSlot(original.Nonce, 0, 2, 4, 100_000))
+	var slots TxnSlots
+	slots.Append(replacement, sender[:], false)
+	slots.Append(newTestSenderTxnSlot(t, sender, 2), sender[:], false)
+	batch := newAdmissionBatch(slots, nil)
+	batch.txns[1].reason = txpoolcfg.Spammer
+	batch.txns[1].plannedEviction = true
+
+	err := pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, state kvcache.CacheView) error {
+		// The eviction names the original entry. Insertion installs its replacement first.
+		batch.evictions = []senderEviction{{inputIndex: 1, entry: pool.byHash[string(original.IDHash[:])]}}
+		_, err := pool.addTxns(state, &batch, false)
+		return err
+	})
+	require.NoError(t, err)
+	installed := pool.byHash[string(replacement.IDHash[:])]
+	require.NotNil(t, installed)
+	require.Same(t, installed, pool.all.get(replacement.SenderID, replacement.Nonce))
+}
+
 func TestRemoteSetCodeKeepsSpammerAfterEviction(t *testing.T) {
 	for _, stage := range []string{"initial precheck", "admission recheck"} {
 		t.Run(stage, func(t *testing.T) {

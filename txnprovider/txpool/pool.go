@@ -2103,9 +2103,9 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 			}
 		}
 	}
-	// Admission batches are all local or all remote. While a remote sender is
-	// over its slot limit, an earlier input can be a pooled duplicate but cannot
-	// insert a replacement. The final pass can apply the entries it planned.
+	// Gossip and local RPC submissions form separate batches. In a remote batch,
+	// only a pooled duplicate can pass the slot check for an over-limit sender.
+	// The planned entries therefore stay pooled until insertion reaches the penalty.
 	batch.evictions = view.evicted
 	return nil
 }
@@ -2346,6 +2346,7 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, batch *admissionBatch, fro
 			for len(evictions) != 0 && evictions[0].inputIndex == i {
 				mt := evictions[0].entry
 				evictions = evictions[1:]
+				// The sender index deletes by nonce, so a second discard can remove the replacement.
 				if mt.discardReason == txpoolcfg.NotSet {
 					p.removeFromSubPool(mt, "punishSpammer")
 					p.discardLocked(mt, txpoolcfg.Spammer)
