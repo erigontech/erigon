@@ -1,0 +1,96 @@
+name: Protected paths
+
+# Closes pull requests from forks whose authors have no write access when they
+# change CI, agent instructions or security files. The job reads the pull request
+# only through the API and never checks out or runs its code.
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] no checkout; the PR is read only through the API
+    types:
+      - opened
+      - reopened
+      - synchronize
+
+permissions: {}
+
+jobs:
+  close:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      pull-requests: write
+    steps:
+      - name: Close if protected paths change
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          NOTIFICATION_TEAM: erigontech/security
+          # One extended regular expression per line, matched case-insensitively.
+          PROTECTED: |-
+            ^\.github/
+            (^|/)agents\.md$
+            (^|/)claude\.md$
+            (^|/)gemini\.md$
+            ^\.claude/
+            ^\.codex/
+            ^\.cursor/
+            ^\.cursorrules$
+            ^\.gemini/
+            ^\.vscode/
+            ^\.devcontainer/
+            ^\.mcp\.json$
+            (^|/)CODEOWNERS$
+            ^SECURITY\.md$
+            ^\.gitmodules$
+        run: |
+          set -euo pipefail
+
+          # An empty pattern would match every file.
+          grep -v '^[[:space:]]*$' <<<"$PROTECTED" > "$RUNNER_TEMP/protected.txt"
+
+          permission=$(gh api "repos/$REPO/collaborators/$AUTHOR/permission" --jq .permission)
+          case "$permission" in
+            admin|write) echo "$AUTHOR has $permission access"; exit 0 ;;
+          esac
+
+          # The files API lists at most 3000 files, so a larger PR counts as protected.
+          if [ "$CHANGED_FILES" -gt 3000 ]; then
+            hits="(more than 3000 changed files)"
+          else
+            gh api "repos/$REPO/pulls/$PR/files" --paginate \
+              --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/files.txt"
+            hits=$(grep -iE -f "$RUNNER_TEMP/protected.txt" "$RUNNER_TEMP/files.txt" | sort -u | head -n 20 | tr -d '`' || true)
+          fi
+          if [ -z "$hits" ]; then
+            echo "No protected paths changed"
+            exit 0
+          fi
+
+          {
+            echo "This pull request changes files that only team members may change:"
+            echo
+            while IFS= read -r f; do echo "- \`$f\`"; done <<<"$hits"
+            echo
+            echo "Such changes require an issue first and can be done only by team members, so this pull request is closed automatically."
+            echo
+            echo "cc @$NOTIFICATION_TEAM"
+          } > "$RUNNER_TEMP/comment.md"
+          gh pr comment "$PR" --repo "$REPO" --body-file "$RUNNER_TEMP/comment.md"
+          gh pr close "$PR" --repo "$REPO"
+
+          # Remove runs that wait for approval, so nobody approves them later,
+          # and cancel runs that already started.
+          gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&event=pull_request" --paginate \
+            --jq '.workflow_runs[] | "\(.id) \(.status) \(.conclusion)"' \
+          | while read -r id status conclusion; do
+              if [ "$status" = action_required ] || [ "$conclusion" = action_required ]; then
+                gh api -X DELETE "repos/$REPO/actions/runs/$id" || echo "::warning::could not delete run $id"
+              elif [ "$status" != completed ]; then
+                gh api -X POST "repos/$REPO/actions/runs/$id/cancel" || echo "::warning::could not cancel run $id"
+              fi
+            done
