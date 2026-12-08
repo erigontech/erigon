@@ -223,3 +223,54 @@ func TestPostIndexed_GateIsRecheckedWithoutAChangeSet(t *testing.T) {
 		return postIndexedCalls.Load() >= 1
 	}, 2*time.Second, "the gate to be re-checked without any ChangeSet")
 }
+
+// State files land one at a time, so the set is briefly incomplete and a
+// refresh taken then fails on the hole. The arrival that completes the set can
+// be the one whose own refresh failed, and no further arrival follows — so a
+// refresh driven only by arrivals leaves the readers on the collapsed view for
+// good, and every read of file-resident state comes back empty.
+func TestPostIndexed_RetriesARefreshThatFailedOnATransientGap(t *testing.T) {
+	bus := newBusForTest()
+	inv := snapshot.NewInventory()
+	storage := &recordingStorage{inv: inv}
+	o := NewWithStorage(bus, storage, logger())
+
+	var failing atomic.Bool
+	var okCalls, failedCalls atomic.Int32
+	require.NoError(t, o.SetPostIndexed(func(ctx context.Context) error {
+		if failing.Load() {
+			failedCalls.Add(1)
+			return errPostIndexed
+		}
+		okCalls.Add(1)
+		return nil
+	}))
+	o.postIndexedRecheck = 20 * time.Millisecond
+
+	require.NoError(t, o.Start(context.Background()))
+	t.Cleanup(func() { _ = o.Close() })
+
+	stateFile := peerEntry("v1.0-accounts.0-256.kv", 0, 256)
+	bus.Publish(PeerManifestReceived{
+		PeerID:  "peer-1",
+		Domains: map[snapshot.Domain][]*snapshot.FileEntry{testDomain: {stateFile}},
+	})
+	bus.Publish(DownloadComplete{FileName: stateFile.Name, Size: stateFile.Size})
+	require.True(t, inv.AdvanceTo(stateFile.Name, snapshot.LifecycleIndexed))
+	waitUntil(t, func() bool {
+		return okCalls.Load() == 1
+	}, 2*time.Second, "postIndexed to run for the initial set")
+
+	// The last file of the set arrives while the set still reads as holed.
+	failing.Store(true)
+	bus.Publish(DownloadComplete{FileName: stateFile.Name, Size: stateFile.Size})
+	waitUntil(t, func() bool {
+		return failedCalls.Load() >= 1
+	}, 2*time.Second, "the late arrival's refresh to fail")
+
+	// Nothing else arrives; the hole is now closed on disk.
+	failing.Store(false)
+	waitUntil(t, func() bool {
+		return okCalls.Load() >= 2
+	}, 2*time.Second, "the failed refresh to be retried without another arrival")
+}

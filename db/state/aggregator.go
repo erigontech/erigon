@@ -2527,8 +2527,15 @@ type aggregatorVisible struct {
 // cross-entity-consistent generation.
 func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 	// buildVisible builds every list up to toTxNum and returns the lowest end among the enabled, aligned lists that have files.
-	buildVisible := func(toTxNum uint64) (next *aggregatorVisible, lowestEnd uint64) {
+	buildVisible := func(toTxNum uint64) (next *aggregatorVisible, lowestEnd uint64, lowestBy string) {
 		next, lowestEnd = &aggregatorVisible{}, toTxNum
+		// lowerTo records which entity stopped the view: the end alone does not
+		// say which list cut it, and a collapse to 0 has several causes here.
+		lowerTo := func(end uint64, label string) {
+			if end < lowestEnd {
+				lowestEnd, lowestBy = end, label
+			}
+		}
 		// scanOnDisk folds over the files a view could still draw on, skipping the ones
 		// already scheduled for deletion.
 		scanOnDisk := func(dirty *DirtyFiles, of func(*FilesItem) uint64) uint64 {
@@ -2543,9 +2550,9 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 		}
 		// lower checks where a values list stops. Values files are never retired, so an empty
 		// list means the cut hid a file the view needs, and that has to reach every list.
-		lower := func(dirty *DirtyFiles, visible visibleFiles) {
+		lower := func(dirty *DirtyFiles, visible visibleFiles, label string) {
 			if dirty.Len() > 0 {
-				lowestEnd = min(lowestEnd, contiguousEnd(visible))
+				lowerTo(contiguousEnd(visible), label+":values")
 			}
 		}
 		// lowerRetired is lower for history and index lists, which may start past 0 because Retire
@@ -2553,29 +2560,29 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 		// only if the whole file sits at or below it, so a list with none of those is empty because
 		// of where the cap fell, not because of a gap below it. Forward execution after a deep
 		// unwind builds index files that span the state's frontier, which is exactly that case.
-		lowerRetired := func(dirty *DirtyFiles, visible visibleFiles) {
+		lowerRetired := func(dirty *DirtyFiles, visible visibleFiles, label string) {
 			if scanOnDisk(dirty, func(f *FilesItem) uint64 { return f.endTxNum }) > toTxNum {
 				// Nothing the cap admits: the list is behind the cap, not holed below it.
 				return
 			}
 			if len(visible) == 0 {
 				// The cap admits a file this list still cannot show, so it is unreadable.
-				lowestEnd = 0
+				lowerTo(0, label+":unreadable")
 				return
 			}
 			// Otherwise only a hole cuts. These lists end early whenever their next file spans
 			// the cap, which a mid-step unwind target guarantees, and cutting state to that
 			// makes execution read values from before the target.
 			if end, holed := coverageEnd(visible); holed {
-				lowestEnd = min(lowestEnd, end)
+				lowerTo(end, label+":holed")
 			}
 		}
 		// values files are never retired, so an optional values list (receipt, rcache) must not start
 		// past its first file on disk; it can start past 0 when it is enabled on a synced node
-		lowerToFirstFile := func(dirty *DirtyFiles, visible visibleFiles) {
+		lowerToFirstFile := func(dirty *DirtyFiles, visible visibleFiles, label string) {
 			firstStart := scanOnDisk(dirty, func(f *FilesItem) uint64 { return f.startTxNum })
 			if len(visible) > 0 && visible[0].startTxNum > firstStart {
-				lowestEnd = min(lowestEnd, firstStart)
+				lowerTo(firstStart, label+":values-start")
 			}
 		}
 		for id, d := range a.d {
@@ -2586,19 +2593,20 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 			if !a.clampsAlignedEnd(id, d) {
 				continue
 			}
-			lower(d.dirtyFiles, next.d[id].files)
+			label := kv.Domain(id).String()
+			lower(d.dirtyFiles, next.d[id].files, label)
 			if slices.Contains(kv.StateDomains, kv.Domain(id)) {
 				// state values always start at 0, and a state domain with history has values files:
 				// a missing first or only values file is not on disk for lowerToFirstFile to see
 				if files := next.d[id].files; (len(files) > 0 && files[0].startTxNum > 0) || (d.dirtyFiles.Len() == 0 && d.History.dirtyFiles.Len() > 0) {
-					lowestEnd = 0
+					lowerTo(0, label+":values-gap")
 				}
 			} else {
-				lowerToFirstFile(d.dirtyFiles, next.d[id].files)
+				lowerToFirstFile(d.dirtyFiles, next.d[id].files, label)
 			}
 			if !d.HistCfg.SnapshotsDisabled && !d.HistCfg.HistoryDisabled {
-				lowerRetired(d.History.dirtyFiles, next.dh[id])
-				lowerRetired(d.InvertedIndex.dirtyFiles, next.dhii[id].files)
+				lowerRetired(d.History.dirtyFiles, next.dh[id], label+":history")
+				lowerRetired(d.InvertedIndex.dirtyFiles, next.dhii[id].files, label+":idx")
 			}
 		}
 		for id, ii := range a.standaloneIIs() {
@@ -2607,22 +2615,27 @@ func (a *Aggregator) recalcVisibleFiles(retired retiredFiles) {
 			}
 			next.iis[id] = ii.calcVisibleFiles(toTxNum)
 			if ii.Enabled && !a.unalignedIdx[id] {
-				lowerRetired(ii.dirtyFiles, next.iis[id].files)
+				lowerRetired(ii.dirtyFiles, next.iis[id].files, ii.FilenameBase)
 			}
 		}
-		return next, lowestEnd
+		return next, lowestEnd, lowestBy
 	}
 
 	dirtyEnd := a.dirtyFilesEndTxNumMinimax()
 	toTxNum := dirtyEnd
-	next, end := buildVisible(toTxNum)
+	next, end, lowestBy := buildVisible(toTxNum)
+	stoppedBy := lowestBy
 	// A list that stops early stops every list there; cutting there can drop a merged file that crosses it, so repeat.
 	for end < toTxNum {
 		toTxNum = end
-		next, end = buildVisible(toTxNum)
+		next, end, lowestBy = buildVisible(toTxNum)
+		// The pass that settles the cap lowers nothing, so it names no cause.
+		if lowestBy != "" {
+			stoppedBy = lowestBy
+		}
 	}
 	if toTxNum < dirtyEnd {
-		a.logger.Warn("[agg] a gap in files: every list stops at the first one that stops", "visibleEnd", toTxNum, "filesEnd", dirtyEnd)
+		a.logger.Warn("[agg] a gap in files: every list stops at the first one that stops", "visibleEnd", toTxNum, "filesEnd", dirtyEnd, "stoppedBy", stoppedBy)
 	}
 	next.minimaxTxNum = next.stateMinimaxTxNum()
 	next.visibleEnd, next.filesEnd = toTxNum, dirtyEnd

@@ -241,6 +241,10 @@ type Orchestrator struct {
 	// ChangeSet. Zero means defaultPostIndexedRecheck; tests shorten it.
 	postIndexedRecheck time.Duration
 
+	// refreshOwedFor names the late-arrived file whose reader refresh failed,
+	// or is empty when none is owed.
+	refreshOwedFor string
+
 	// ctx is captured at Start() so async re-checks triggered from the
 	// inventory ChangeSet subscription can call postIndexed with the
 	// orchestrator's lifecycle ctx.
@@ -772,6 +776,7 @@ func (o *Orchestrator) watchInventoryForPostIndexed(ctx context.Context, sub <-c
 			return
 		case <-ticker.C:
 			o.tryFireInitialStateReady(ctx)
+			o.retryOwedReaderRefresh()
 		case _, ok := <-sub:
 			if !ok {
 				return
@@ -1907,9 +1912,31 @@ func (o *Orchestrator) refreshReadersForLateArrival(name string) {
 	}
 	if err := postIndexed(o.ctx); err != nil {
 		o.log.Warn("[flow] reader refresh after late file arrival failed", "file", name, "err", err)
+		o.peerMu.Lock()
+		o.refreshOwedFor = name
+		o.peerMu.Unlock()
 		return
 	}
+	o.peerMu.Lock()
+	o.refreshOwedFor = ""
+	o.peerMu.Unlock()
 	o.log.Info("[flow] refreshed readers after late file arrival", "file", name)
+}
+
+// retryOwedReaderRefresh re-runs a late-arrival refresh that failed. State
+// files land one at a time, so a refresh can be taken while the set still has
+// a hole and fail on it; the arrival that closes the hole may be the one whose
+// refresh failed, leaving no later arrival to drive another attempt. Readers
+// would then stay on the view taken during the hole, which reads as if no file
+// were there at all.
+func (o *Orchestrator) retryOwedReaderRefresh() {
+	o.peerMu.Lock()
+	name := o.refreshOwedFor
+	o.peerMu.Unlock()
+	if name == "" {
+		return
+	}
+	o.refreshReadersForLateArrival(name)
 }
 
 // filterPeerBlockEntriesByLocalCoverage drops peer block-file entries whose
