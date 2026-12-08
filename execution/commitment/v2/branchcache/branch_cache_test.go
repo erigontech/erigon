@@ -704,6 +704,7 @@ func TestBranchCache_FillRacingCommittedDeletion(t *testing.T) {
 						return
 					default:
 						c.Fill(key, []byte("replaced"), 1, 1)
+						runtime.Gosched() // with few CPUs, busy fillers starve the goroutine that commits
 					}
 				}
 			})

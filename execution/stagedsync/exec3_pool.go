@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"context"
 	"fmt"
+	"runtime"
 	"sync"
 
 	"github.com/erigontech/erigon/common/dbg"
@@ -82,7 +83,7 @@ type taskPool struct {
 // Test hooks; nil in production.
 var (
 	poolOnRoTxOpen func()
-	poolOnRun      func(runs int)
+	poolOnRun      func(txIndex, runs int)
 )
 
 func newTaskPool(pe *parallelExecutor, base []*exec.WorkerContext) *taskPool {
@@ -162,6 +163,8 @@ func (pe *parallelExecutor) dispatchPoolTask(be *blockExecutor, tv *exec.TxTask)
 func (pt *poolTask) send(p *taskPool, r *exec.TxResult) {
 	select {
 	case p.pe.results <- r:
+		// The send readies the exec loop into this P's runnext slot, where it waits until this worker blocks; yield so the loop runs now.
+		runtime.Gosched()
 	case <-p.pe.workersCtx.Done():
 	}
 }
@@ -265,7 +268,7 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 		}
 	}
 	if poolOnRun != nil {
-		poolOnRun(int(tv.Incarnation) + 1)
+		poolOnRun(tv.TxIndex, int(tv.Incarnation)+1)
 	}
 	result := wk.w.RunTxTask(pt.tv)
 	// Occupancy accounting sums every incarnation's exec CPU (including aborts);
