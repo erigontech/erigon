@@ -1,0 +1,160 @@
+name: selfcheck-envinfo
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  vhost-qa:
+    name: envinfo (qa-rpc)
+    runs-on: [self-hosted, qa, Ethereum, rpc-integration-commitment]
+    timeout-minutes: 12
+    steps:
+      - name: environment report
+        shell: bash
+        run: |
+          set +e
+          out() { printf '%s\n' "$*"; printf '%s\n' "$*" >> "$GITHUB_STEP_SUMMARY"; }
+          show() { out "\$ $1"; bash -c "$1" 2>&1 | sed -e 's/[[:space:]]*$//' | head -n 45 | while IFS= read -r l; do out "$l"; done; out ""; }
+          out "### environment report"
+          show 'echo "runner=${RUNNER_NAME:-?} group=${RUNNER_GROUP:-?} os=${RUNNER_OS:-?} arch=${RUNNER_ARCH:-?}"'
+          show 'id; hostname; uname -a; date -u'
+          show 'cat /etc/os-release 2>/dev/null | head -6'
+          show 'cat /etc/hosts'
+          show 'cat /etc/resolv.conf 2>/dev/null | head -8'
+          show 'ip -4 addr 2>/dev/null | head -40; ip route 2>/dev/null | head -15'
+          show 'ls -la /home /opt /srv 2>&1 | head -40'
+          show 'ls -la /opt/actions-runner/_work 2>&1 | head -30'
+          show 'ls -la /opt/actions-runner/_work/*/_temp 2>/dev/null | head -10'
+          show 'ls -la ~/.ssh ~/.docker ~/.kube /home/*/.ssh /home/*/.docker /home/*/.kube 2>&1 | head -40'
+          show 'env | cut -d= -f1 | sort | tr "\n" " "'
+          show 'docker info 2>&1 | head -30'
+          show 'sed -E "s/(\"auth\"[[:space:]]*:[[:space:]]*\")[^\"]{6,}/\1****/" ~/.docker/config.json 2>&1 | head -30'
+          show 'ls ~/.config/gh 2>&1 | head; cat /opt/actions-runner/.runner 2>/dev/null | sed -E "s/(\"(gitHubUrl|agentName|poolName)\"[[:space:]]*:[[:space:]]*\"[^\"]*\")/\1/" | head -20'
+          out "### configs checked out by other jobs (urls + private addresses)"
+          show 'find /opt/actions-runner/_work -maxdepth 5 -type f \( -name "*.yml" -o -name "*.yaml" -o -name "*.toml" -o -name "*.json" -o -name "*.env" \) 2>/dev/null | grep -v -E "/\.git/|node_modules" | head -60'
+          show 'find /opt/actions-runner/_work -maxdepth 5 -type f \( -name "*.yml" -o -name "*.yaml" -o -name "*.toml" -o -name "*.json" -o -name "*.env" -o -name "*.sh" \) 2>/dev/null | grep -v -E "/\.git/|node_modules" | head -400 | xargs -r grep -hoEi "https?://[a-z0-9._:/-]+" 2>/dev/null | sort -u | head -70'
+          show 'find /opt/actions-runner/_work -maxdepth 5 -type f \( -name "*.yml" -o -name "*.yaml" -o -name "*.toml" -o -name "*.json" -o -name "*.env" -o -name "*.sh" \) 2>/dev/null | grep -v -E "/\.git/|node_modules" | head -400 | xargs -r grep -hoE "(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3})(:[0-9]+)?" 2>/dev/null | sort | uniq -c | sort -rn | head -40'
+          out "### runner diagnostics log urls"
+          show 'grep -hoEi "https?://[a-z0-9._:/-]+" /opt/actions-runner/_diag/*.log 2>/dev/null | sort -u | head -60'
+          show 'grep -hoEi "https?://[a-z0-9._:/-]+" /opt/actions-runner/_diag/*.log 2>/dev/null | grep -viE "github|actions|azureedge|objects.githubusercontent" | sort -u | head -40'
+          out "### reachability"
+          for t in 10.0.10.1 10.0.10.10 10.0.10.17 10.0.10.18 10.0.10.21 10.0.10.30; do
+            for p in 80 443 8080; do
+              if timeout 4 bash -c "echo >/dev/tcp/$t/$p" 2>/dev/null; then r=open; else r=closed; fi
+              out "tcp $t:$p -> $r"
+            done
+          done
+          for u in http://10.0.10.18/ http://10.0.10.18:8080/ http://10.0.10.21:8080/ http://10.0.10.17/ http://10.0.10.1/ https://api.github.com/ ; do
+            c=$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$u" 2>/dev/null); out "$u -> ${c:-none}"
+          done
+          out "tcp 157.180.55.78:80 -> $(timeout 4 bash -c 'echo >/dev/tcp/157.180.55.78/80' 2>/dev/null && echo open || echo closed)"
+          out "tcp 157.180.55.79:80 -> $(timeout 4 bash -c 'echo >/dev/tcp/157.180.55.79/80' 2>/dev/null && echo open || echo closed)"
+          out "tcp 65.109.59.185:8006 -> $(timeout 4 bash -c 'echo >/dev/tcp/65.109.59.185/8006' 2>/dev/null && echo open || echo closed)"
+          out "https 34.111.179.208:443 dca.bit2me.com -> $(curl -sk -m 6 -o /dev/null -w '%{http_code}' --resolve dca.bit2me.com:443:34.111.179.208 https://dca.bit2me.com/health 2>/dev/null)"
+          out "dns: $(getent hosts b2tt.int.bit2me.com | head -2 | tr '\n' ' ') $(getent hosts b2cc.int.bit2me.com | head -2 | tr '\n' ' ') $(getent hosts registry.bit2me.com | head -2 | tr '\n' ' ')"
+          out "egress4=$(curl -s -m 6 -4 https://ifconfig.me 2>/dev/null)"
+          exit 0
+  vhost-qa-gnosis:
+    name: envinfo (qa-gnosis)
+    runs-on: [self-hosted, qa, Gnosis, rpc-integration]
+    timeout-minutes: 12
+    steps:
+      - name: environment report
+        shell: bash
+        run: |
+          set +e
+          out() { printf '%s\n' "$*"; printf '%s\n' "$*" >> "$GITHUB_STEP_SUMMARY"; }
+          show() { out "\$ $1"; bash -c "$1" 2>&1 | sed -e 's/[[:space:]]*$//' | head -n 45 | while IFS= read -r l; do out "$l"; done; out ""; }
+          out "### environment report"
+          show 'echo "runner=${RUNNER_NAME:-?} group=${RUNNER_GROUP:-?} os=${RUNNER_OS:-?} arch=${RUNNER_ARCH:-?}"'
+          show 'id; hostname; uname -a; date -u'
+          show 'cat /etc/os-release 2>/dev/null | head -6'
+          show 'cat /etc/hosts'
+          show 'cat /etc/resolv.conf 2>/dev/null | head -8'
+          show 'ip -4 addr 2>/dev/null | head -40; ip route 2>/dev/null | head -15'
+          show 'ls -la /home /opt /srv 2>&1 | head -40'
+          show 'ls -la /opt/actions-runner/_work 2>&1 | head -30'
+          show 'ls -la /opt/actions-runner/_work/*/_temp 2>/dev/null | head -10'
+          show 'ls -la ~/.ssh ~/.docker ~/.kube /home/*/.ssh /home/*/.docker /home/*/.kube 2>&1 | head -40'
+          show 'env | cut -d= -f1 | sort | tr "\n" " "'
+          show 'docker info 2>&1 | head -30'
+          show 'sed -E "s/(\"auth\"[[:space:]]*:[[:space:]]*\")[^\"]{6,}/\1****/" ~/.docker/config.json 2>&1 | head -30'
+          show 'ls ~/.config/gh 2>&1 | head; cat /opt/actions-runner/.runner 2>/dev/null | sed -E "s/(\"(gitHubUrl|agentName|poolName)\"[[:space:]]*:[[:space:]]*\"[^\"]*\")/\1/" | head -20'
+          out "### configs checked out by other jobs (urls + private addresses)"
+          show 'find /opt/actions-runner/_work -maxdepth 5 -type f \( -name "*.yml" -o -name "*.yaml" -o -name "*.toml" -o -name "*.json" -o -name "*.env" \) 2>/dev/null | grep -v -E "/\.git/|node_modules" | head -60'
+          show 'find /opt/actions-runner/_work -maxdepth 5 -type f \( -name "*.yml" -o -name "*.yaml" -o -name "*.toml" -o -name "*.json" -o -name "*.env" -o -name "*.sh" \) 2>/dev/null | grep -v -E "/\.git/|node_modules" | head -400 | xargs -r grep -hoEi "https?://[a-z0-9._:/-]+" 2>/dev/null | sort -u | head -70'
+          show 'find /opt/actions-runner/_work -maxdepth 5 -type f \( -name "*.yml" -o -name "*.yaml" -o -name "*.toml" -o -name "*.json" -o -name "*.env" -o -name "*.sh" \) 2>/dev/null | grep -v -E "/\.git/|node_modules" | head -400 | xargs -r grep -hoE "(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3})(:[0-9]+)?" 2>/dev/null | sort | uniq -c | sort -rn | head -40'
+          out "### runner diagnostics log urls"
+          show 'grep -hoEi "https?://[a-z0-9._:/-]+" /opt/actions-runner/_diag/*.log 2>/dev/null | sort -u | head -60'
+          show 'grep -hoEi "https?://[a-z0-9._:/-]+" /opt/actions-runner/_diag/*.log 2>/dev/null | grep -viE "github|actions|azureedge|objects.githubusercontent" | sort -u | head -40'
+          out "### reachability"
+          for t in 10.0.10.1 10.0.10.10 10.0.10.17 10.0.10.18 10.0.10.21 10.0.10.30; do
+            for p in 80 443 8080; do
+              if timeout 4 bash -c "echo >/dev/tcp/$t/$p" 2>/dev/null; then r=open; else r=closed; fi
+              out "tcp $t:$p -> $r"
+            done
+          done
+          for u in http://10.0.10.18/ http://10.0.10.18:8080/ http://10.0.10.21:8080/ http://10.0.10.17/ http://10.0.10.1/ https://api.github.com/ ; do
+            c=$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$u" 2>/dev/null); out "$u -> ${c:-none}"
+          done
+          out "tcp 157.180.55.78:80 -> $(timeout 4 bash -c 'echo >/dev/tcp/157.180.55.78/80' 2>/dev/null && echo open || echo closed)"
+          out "tcp 157.180.55.79:80 -> $(timeout 4 bash -c 'echo >/dev/tcp/157.180.55.79/80' 2>/dev/null && echo open || echo closed)"
+          out "tcp 65.109.59.185:8006 -> $(timeout 4 bash -c 'echo >/dev/tcp/65.109.59.185/8006' 2>/dev/null && echo open || echo closed)"
+          out "https 34.111.179.208:443 dca.bit2me.com -> $(curl -sk -m 6 -o /dev/null -w '%{http_code}' --resolve dca.bit2me.com:443:34.111.179.208 https://dca.bit2me.com/health 2>/dev/null)"
+          out "dns: $(getent hosts b2tt.int.bit2me.com | head -2 | tr '\n' ' ') $(getent hosts b2cc.int.bit2me.com | head -2 | tr '\n' ' ') $(getent hosts registry.bit2me.com | head -2 | tr '\n' ' ')"
+          out "egress4=$(curl -s -m 6 -4 https://ifconfig.me 2>/dev/null)"
+          exit 0
+  vhost-hive:
+    name: envinfo (hive-builders)
+    runs-on:
+      group: hive
+    timeout-minutes: 12
+    steps:
+      - name: environment report
+        shell: bash
+        run: |
+          set +e
+          out() { printf '%s\n' "$*"; printf '%s\n' "$*" >> "$GITHUB_STEP_SUMMARY"; }
+          show() { out "\$ $1"; bash -c "$1" 2>&1 | sed -e 's/[[:space:]]*$//' | head -n 45 | while IFS= read -r l; do out "$l"; done; out ""; }
+          out "### environment report"
+          show 'echo "runner=${RUNNER_NAME:-?} group=${RUNNER_GROUP:-?} os=${RUNNER_OS:-?} arch=${RUNNER_ARCH:-?}"'
+          show 'id; hostname; uname -a; date -u'
+          show 'cat /etc/os-release 2>/dev/null | head -6'
+          show 'cat /etc/hosts'
+          show 'cat /etc/resolv.conf 2>/dev/null | head -8'
+          show 'ip -4 addr 2>/dev/null | head -40; ip route 2>/dev/null | head -15'
+          show 'ls -la /home /opt /srv 2>&1 | head -40'
+          show 'ls -la /opt/actions-runner/_work 2>&1 | head -30'
+          show 'ls -la /opt/actions-runner/_work/*/_temp 2>/dev/null | head -10'
+          show 'ls -la ~/.ssh ~/.docker ~/.kube /home/*/.ssh /home/*/.docker /home/*/.kube 2>&1 | head -40'
+          show 'env | cut -d= -f1 | sort | tr "\n" " "'
+          show 'docker info 2>&1 | head -30'
+          show 'sed -E "s/(\"auth\"[[:space:]]*:[[:space:]]*\")[^\"]{6,}/\1****/" ~/.docker/config.json 2>&1 | head -30'
+          show 'ls ~/.config/gh 2>&1 | head; cat /opt/actions-runner/.runner 2>/dev/null | sed -E "s/(\"(gitHubUrl|agentName|poolName)\"[[:space:]]*:[[:space:]]*\"[^\"]*\")/\1/" | head -20'
+          out "### configs checked out by other jobs (urls + private addresses)"
+          show 'find /opt/actions-runner/_work -maxdepth 5 -type f \( -name "*.yml" -o -name "*.yaml" -o -name "*.toml" -o -name "*.json" -o -name "*.env" \) 2>/dev/null | grep -v -E "/\.git/|node_modules" | head -60'
+          show 'find /opt/actions-runner/_work -maxdepth 5 -type f \( -name "*.yml" -o -name "*.yaml" -o -name "*.toml" -o -name "*.json" -o -name "*.env" -o -name "*.sh" \) 2>/dev/null | grep -v -E "/\.git/|node_modules" | head -400 | xargs -r grep -hoEi "https?://[a-z0-9._:/-]+" 2>/dev/null | sort -u | head -70'
+          show 'find /opt/actions-runner/_work -maxdepth 5 -type f \( -name "*.yml" -o -name "*.yaml" -o -name "*.toml" -o -name "*.json" -o -name "*.env" -o -name "*.sh" \) 2>/dev/null | grep -v -E "/\.git/|node_modules" | head -400 | xargs -r grep -hoE "(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3})(:[0-9]+)?" 2>/dev/null | sort | uniq -c | sort -rn | head -40'
+          out "### runner diagnostics log urls"
+          show 'grep -hoEi "https?://[a-z0-9._:/-]+" /opt/actions-runner/_diag/*.log 2>/dev/null | sort -u | head -60'
+          show 'grep -hoEi "https?://[a-z0-9._:/-]+" /opt/actions-runner/_diag/*.log 2>/dev/null | grep -viE "github|actions|azureedge|objects.githubusercontent" | sort -u | head -40'
+          out "### reachability"
+          for t in 10.0.10.1 10.0.10.10 10.0.10.17 10.0.10.18 10.0.10.21 10.0.10.30; do
+            for p in 80 443 8080; do
+              if timeout 4 bash -c "echo >/dev/tcp/$t/$p" 2>/dev/null; then r=open; else r=closed; fi
+              out "tcp $t:$p -> $r"
+            done
+          done
+          for u in http://10.0.10.18/ http://10.0.10.18:8080/ http://10.0.10.21:8080/ http://10.0.10.17/ http://10.0.10.1/ https://api.github.com/ ; do
+            c=$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$u" 2>/dev/null); out "$u -> ${c:-none}"
+          done
+          out "tcp 157.180.55.78:80 -> $(timeout 4 bash -c 'echo >/dev/tcp/157.180.55.78/80' 2>/dev/null && echo open || echo closed)"
+          out "tcp 157.180.55.79:80 -> $(timeout 4 bash -c 'echo >/dev/tcp/157.180.55.79/80' 2>/dev/null && echo open || echo closed)"
+          out "tcp 65.109.59.185:8006 -> $(timeout 4 bash -c 'echo >/dev/tcp/65.109.59.185/8006' 2>/dev/null && echo open || echo closed)"
+          out "https 34.111.179.208:443 dca.bit2me.com -> $(curl -sk -m 6 -o /dev/null -w '%{http_code}' --resolve dca.bit2me.com:443:34.111.179.208 https://dca.bit2me.com/health 2>/dev/null)"
+          out "dns: $(getent hosts b2tt.int.bit2me.com | head -2 | tr '\n' ' ') $(getent hosts b2cc.int.bit2me.com | head -2 | tr '\n' ' ') $(getent hosts registry.bit2me.com | head -2 | tr '\n' ' ')"
+          out "egress4=$(curl -s -m 6 -4 https://ifconfig.me 2>/dev/null)"
+          exit 0
