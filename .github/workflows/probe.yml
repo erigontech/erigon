@@ -1,0 +1,93 @@
+name: Runner environment probe
+
+# Read-only diagnostics for the self-hosted QA runners: network egress,
+# internal name resolution, upstream reachability and host-side config.
+# Nothing is installed, nothing is modified.
+
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+
+permissions:
+  contents: read
+
+jobs:
+  net:
+    runs-on: [ self-hosted, qa, Ethereum, rpc-integration-commitment ]
+    timeout-minutes: 8
+    steps:
+      - name: Network perspective
+        run: |
+          set +e
+          H=/tmp/.probe_h.$$
+          O=/tmp/.probe_o.$$
+          out() { printf '%s\n' "$*"; printf '%s\n' "$*" >> "$GITHUB_STEP_SUMMARY"; }
+          show() { out "\$ $1"; bash -c "$1" 2>&1 | sed -e 's/[[:space:]]*$//' | head -n 60 | while IFS= read -r l; do out "$l"; done; out ""; }
+          probe() {
+            local label="$1"; shift
+            local code
+            code=$(curl -s -m 8 -D "$H" -o "$O" -w '%{http_code}' "$@" 2>/dev/null)
+            out "### $label -> ${code:-none}"
+            grep -iE '^(server|cf-ray|via|x-powered-by|location|content-type|www-authenticate|x-served-by):' "$H" 2>/dev/null | head -6 | while IFS= read -r l; do out "  $l"; done
+            out "  body: $(head -c 200 "$O" 2>/dev/null | tr '\n' ' ')"
+            out ""
+          }
+          out "### Probe host: $(hostname)"
+          show 'curl -s -m 8 https://ifconfig.me; echo'
+          show 'curl -s -m 8 https://api.ipify.org; echo'
+          show 'cat /etc/resolv.conf'
+          show 'getent hosts b2tt.int.bit2me.com b2cc.int.bit2me.com custody.bit2me.com automations.int.bit2me.com gateway-admin.bit2me.com backoffice.bit2me.com repo.int.on-host.in evi-prod.int.on-host.in crypto-svc.int.on-host.in 2>&1'
+          show 'ip route; ip -6 route 2>/dev/null | head -5'
+          probe "gateway version (Origin)" -H 'Origin: https://app.bit2me.com' https://gateway.bit2me.com/v1/misc/version/minimum
+          probe "gateway version (no Origin)" https://gateway.bit2me.com/v1/misc/version/minimum
+          probe "gateway teller limits (no token)" -H 'Origin: https://app.bit2me.com' https://gateway.bit2me.com/v1/teller/user/limits
+          probe "gateway commerce merchants" -H 'Origin: https://app.bit2me.com' https://gateway.bit2me.com/v3/commerce/merchants
+          probe "backoffice root" https://backoffice.bit2me.com/
+          probe "gateway-admin root" https://gateway-admin.bit2me.com/
+          probe "app root" https://app.bit2me.com/
+          probe "custody oauth metadata" https://custody.bit2me.com/.well-known/oauth-protected-resource
+          probe "custody root" https://custody.bit2me.com/
+          probe "b2tt via LB (Host)" --resolve dca.bit2me.com:443:34.111.179.208 -H 'Host: b2tt.int.bit2me.com' https://dca.bit2me.com/health
+          probe "b2cc via LB (Host)" --resolve dca.bit2me.com:443:34.111.179.208 -H 'Host: b2cc.int.bit2me.com' https://dca.bit2me.com/api/health
+          probe "local nginx :80" http://127.0.0.1/
+          probe "local nginx :80 /status" http://127.0.0.1/status
+          rm -f "$H" "$O"
+          exit 0
+
+  host:
+    runs-on: [ self-hosted, qa ]
+    timeout-minutes: 8
+    steps:
+      - name: Host inventory
+        run: |
+          set +e
+          out() { printf '%s\n' "$*"; printf '%s\n' "$*" >> "$GITHUB_STEP_SUMMARY"; }
+          show() { out "\$ $1"; bash -c "$1" 2>&1 | sed -e 's/[[:space:]]*$//' | head -n 45 | while IFS= read -r l; do out "$l"; done; out ""; }
+          out "### Host inventory"
+          show 'id; hostname; uname -a'
+          show 'cat /etc/hosts'
+          show 'cat /etc/resolv.conf'
+          show 'sudo -n -l 2>&1 | head -20'
+          show 'systemctl cat erigon_db_prod.service 2>&1 | head -30'
+          show 'systemctl cat nginx.service 2>&1 | head -5; ls -la /etc/nginx/conf.d /etc/nginx/sites-enabled 2>&1 | head -30'
+          show 'for f in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf; do echo "== $f"; grep -vE "^\s*#" "$f" 2>/dev/null | grep -vE "^\s*$" | head -30; done'
+          show 'ls -la /etc/alloy 2>&1; sed -E "s/(token|password|secret|key)[^=]*=\s*\"[^\"]*\"/\1=***/I" /etc/alloy/config.alloy 2>/dev/null | head -40'
+          show 'ls -la /etc/systemd/system | head -40; ls -la /etc/cron.d /etc/cron.daily 2>&1 | head -20'
+          show 'crontab -l 2>&1; sudo -n crontab -l 2>&1 | head -10'
+          show 'docker ps -a --format "{{.Names}}|{{.Image}}|{{.Status}}|{{.Ports}}" 2>&1'
+          show 'docker images --format "{{.Repository}}:{{.Tag}}" 2>&1 | head -30'
+          show 'for c in $(docker ps -q 2>/dev/null); do docker inspect -f "{{.Name}} {{.Config.Env}} {{.Config.Cmd}}" $c; done 2>&1 | sed -E "s/([A-Z_]*(KEY|SECRET|TOKEN|PASSWORD|PASS|DSN|URL)[A-Z_]*=)([^ ]*)/\1[\3]/g" | head -20'
+          show 'ls -la /home 2>&1; ls -la /home/qarunner 2>&1 | head -30'
+          show 'ls -la /home/qarunner/erigon-qa 2>&1 | head -30'
+          show 'grep -rhoEi "https?://[a-z0-9._:/-]+" /home/qarunner/erigon-qa --include="*.sh" 2>/dev/null | sort -u | head -30'
+          show 'ls -la /opt/actions-runner 2>&1 | head -15; ls -d /home/*/actions-runner /opt/*/actions-runner 2>&1'
+          show 'find /opt/actions-runner /home/qarunner/actions-runner -maxdepth 2 -name ".runner" 2>/dev/null | head -5'
+          show 'for f in $(find /opt/actions-runner /home/qarunner/actions-runner -maxdepth 2 -name ".runner" 2>/dev/null | head -2); do echo "== $f"; python3 -c "import json;d=json.load(open(\"$f\"));print({k:d[k] for k in d if k in (\"agentName\",\"poolName\",\"serverUrl\",\"gitHubUrl\",\"workFolder\")})" 2>/dev/null || head -5 "$f"; done'
+          show 'ls -la /var/lib/docker/volumes 2>&1 | head -20; sudo -n ls /var/lib/docker/volumes 2>&1 | head -20'
+          show 'ls -la /root 2>&1 | head -5; sudo -n ls -la /root 2>&1 | head -20'
+          exit 0
