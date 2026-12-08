@@ -68,7 +68,7 @@ func (s *syncContributionPoolImpl) syncAggregationBitsSize() int {
 	return int(s.beaconCfg.SyncCommitteeSize) / int(s.beaconCfg.SyncCommitteeSubnetCount) / 8
 }
 
-func (s *syncContributionPoolImpl) AddSyncContribution(headState *state.CachingBeaconState, contribution *cltypes.Contribution) error {
+func (s *syncContributionPoolImpl) AddSyncContribution(contribution *cltypes.Contribution) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

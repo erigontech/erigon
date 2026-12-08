@@ -44,3 +44,32 @@ func TestEnterV2PreservesCallIndexes(t *testing.T) {
 	require.Contains(t, ct.Froms(), from)
 	require.Contains(t, ct.Tos(), to)
 }
+
+func TestEnterV2RecordsRepeatedPairAfterReset(t *testing.T) {
+	from := accounts.InternAddress(common.HexToAddress("0x2000"))
+	to := accounts.InternAddress(common.HexToAddress("0x1000"))
+	other := accounts.InternAddress(common.HexToAddress("0x3000"))
+	ct := NewCallTracer(nil)
+	ct.OnEnterV2(from, to)
+	ct.OnEnterV2(from, to)
+	ct.OnEnterV2(to, other)
+	ct.OnEnterV2(from, to)
+	ct.OnEnterV2(other, from)
+	require.Len(t, ct.Froms(), 3)
+	require.Len(t, ct.Tos(), 3)
+	ct.Reset()
+	ct.OnEnterV2(to, other)
+	ct.OnEnterV2(other, from) // the last pair before Reset
+	require.Equal(t, map[accounts.Address]struct{}{to: {}, other: {}}, ct.Froms())
+	require.Equal(t, map[accounts.Address]struct{}{other: {}, from: {}}, ct.Tos())
+}
+
+func TestEnterV2RecordsNilPairAfterFirstCall(t *testing.T) {
+	from := accounts.InternAddress(common.HexToAddress("0x2000"))
+	to := accounts.InternAddress(common.HexToAddress("0x1000"))
+	ct := NewCallTracer(nil)
+	ct.OnEnterV2(from, to)
+	ct.OnEnterV2(accounts.NilAddress, accounts.NilAddress)
+	require.Contains(t, ct.Froms(), accounts.NilAddress)
+	require.Contains(t, ct.Tos(), accounts.NilAddress)
+}

@@ -1,6 +1,8 @@
 name: Hive EEST tests
 
 on:
+  schedule:
+    - cron: "0 05 * * *"
   workflow_call:
   workflow_dispatch:
 
@@ -38,7 +40,6 @@ jobs:
               fixtures-tarball: eest_stable
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
               max-failures: 0
-              commitment_mode: parallel
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*/.*fork_Cancun"
@@ -46,7 +47,6 @@ jobs:
               fixtures-tarball: eest_stable
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
               max-failures: 0
-              commitment_mode: parallel
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*/.*fork_Prague"
@@ -54,7 +54,6 @@ jobs:
               fixtures-tarball: eest_stable
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
               max-failures: 0
-              commitment_mode: parallel
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*/.*fork_(Osaka|BPO[12]-|BPO1ToBPO2)"
@@ -62,7 +61,6 @@ jobs:
               fixtures-tarball: eest_stable
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
               max-failures: 0
-              commitment_mode: parallel
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(amsterdam|prague|osaka|bogota)/.*fork_(Amsterdam|BPO2ToAmsterdam)"
@@ -71,7 +69,7 @@ jobs:
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0 --experimental.bal"
               max-failures: 0
-              commitment_mode: parallel
+              wirex-max-failures: 2 # BAL invalid-head timeouts: https://github.com/erigontech/erigon/issues/26703
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(?!(amsterdam|prague|osaka|bogota)/).*fork_(Amsterdam|BPO2ToAmsterdam)"
@@ -80,13 +78,11 @@ jobs:
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0 --experimental.bal"
               max-failures: 0
-              commitment_mode: parallel
             - sim: consume-rlp
               sim-limit: ".*(eip2930_access_list|eip4844_blobs).*"
               shard: rlp
               fixtures-tarball: eest_stable
               max-failures: 0
-              commitment_mode: parallel
             # Devnet consume-enginex: split by fork.
             - sim: consume-enginex
               runner: ubuntu-latest
@@ -95,7 +91,6 @@ jobs:
               fixtures-tarball: eest_devnet
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
               max-failures: 4 # Legacy chain-ID errors: https://github.com/erigontech/erigon/issues/25241
-              commitment_mode: parallel
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*/.*fork_Cancun"
@@ -103,7 +98,6 @@ jobs:
               fixtures-tarball: eest_devnet
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
               max-failures: 2 # Legacy chain-ID errors: https://github.com/erigontech/erigon/issues/25241
-              commitment_mode: parallel
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*/.*fork_Prague"
@@ -111,7 +105,6 @@ jobs:
               fixtures-tarball: eest_devnet
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
               max-failures: 2 # Legacy chain-ID errors: https://github.com/erigontech/erigon/issues/25241
-              commitment_mode: parallel
             # BPO2ToAmsterdam includes BAL validation and belongs with Amsterdam.
             - sim: consume-enginex
               runner: ubuntu-latest
@@ -120,7 +113,6 @@ jobs:
               fixtures-tarball: eest_devnet
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0"
               max-failures: 2 # Legacy chain-ID errors: https://github.com/erigontech/erigon/issues/25241
-              commitment_mode: parallel
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(amsterdam|prague|osaka|bogota)/.*fork_(Amsterdam(-|BPO|ToBPO)|BPO2ToAmsterdam)"
@@ -129,7 +121,7 @@ jobs:
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0 --experimental.bal"
               max-failures: 0
-              commitment_mode: parallel
+              wirex-max-failures: 2 # Both BAL invalid-head cases: https://github.com/erigontech/erigon/issues/26703
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(?!(amsterdam|prague|osaka|bogota)/).*fork_(Amsterdam(-|BPO|ToBPO)|BPO2ToAmsterdam)"
@@ -138,7 +130,6 @@ jobs:
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0 --experimental.bal"
               max-failures: 2 # Legacy chain-ID errors: https://github.com/erigontech/erigon/issues/25241
-              commitment_mode: parallel
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(amsterdam|prague|osaka|bogota)/.*fork_(Bogota|AmsterdamToBogota)"
@@ -146,8 +137,9 @@ jobs:
               fixtures-tarball: eest_devnet
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0 --experimental.bal"
-              max-failures: 511 # 508 Bogota cases + 3 transition cases need EIPs 8151, 8298: https://github.com/erigontech/erigon/issues/25241
-              commitment_mode: parallel
+              max-failures: 0
+              # The two BAL modes also expose https://github.com/erigontech/erigon/issues/26421 and https://github.com/erigontech/erigon/issues/26703.
+              wirex-max-failures: 462 # Measured on the pinned fixtures in https://github.com/erigontech/erigon/actions/runs/47143804633
             - sim: consume-enginex
               runner: ubuntu-latest
               sim-limit: ".*tests/(?!(amsterdam|prague|osaka|bogota)/).*fork_(Bogota|AmsterdamToBogota)"
@@ -155,12 +147,13 @@ jobs:
               fixtures-tarball: eest_devnet
               extra-hive-flags: "--sim.loglevel=3 --client.checktimelimit=300s"
               erigon-extra-flags: "--fcu.background.prune=false --fcu.timeout=0 --experimental.bal"
-              max-failures: 213 # 211 missing-EIP cases + 2 legacy chain-ID errors: https://github.com/erigontech/erigon/issues/25241
-              commitment_mode: parallel
+              max-failures: 2 # Legacy chain-ID errors: https://github.com/erigontech/erigon/issues/25241
+              wirex-max-failures: 12 # Opcode and legacy transaction failures: https://github.com/erigontech/erigon/issues/25241
         shell: bash
         run: |
           skip_devnet=$(yq '.env.SKIP_DEVNET_SHARDS' .github/workflows/test-eest-spec.yml)
-          matrix=$(printf '%s\n' "$SHARDS" | yq -o=json '.' | jq -c --arg skip_devnet "$skip_devnet" '[.[] | select($skip_devnet != "true" or .["fixtures-tarball"] != "eest_devnet")]')
+          matrix=$(printf '%s\n' "$SHARDS" | yq -o=json '.' \
+            | jq -c --arg skip_devnet "$skip_devnet" --arg workflow_ref "$GITHUB_WORKFLOW_REF" -f tools/eest-hive-matrix.jq)
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   test-hive-eest:
@@ -170,7 +163,7 @@ jobs:
       actions: write
     runs-on: ${{ matrix.runner == 'ubuntu-latest' && 'ubuntu-latest' || fromJSON('{"group":"hive"}') }}
     timeout-minutes: 60
-    name: test-hive-eest (${{ matrix.shard }}, ${{ matrix.commitment_mode }})
+    name: test-hive-eest (${{ matrix.shard }})
     strategy:
       # In merge_group: cancel sibling shards on first failure so ci-gate's
       # `needs` reach terminal state quickly and the broken PR is evicted
@@ -261,11 +254,6 @@ jobs:
           retry 3 docker build -t hive/erigon:cilocal erigon-full
 
       - name: Get dependencies and build hive
-        env:
-          # Toggle statecfg.ExperimentalParallelCommitment inside the hive
-          # erigon container. Baked as an ENV directive into the client
-          # Dockerfile so every erigon instance hive launches inherits it.
-          ERIGON_COMMITMENT_PARALLEL: ${{ matrix.commitment_mode == 'parallel' && 'true' || 'false' }}
         run: |
           cd hive
           retry() {
@@ -288,10 +276,6 @@ jobs:
             echo "ERROR: failed to repoint hive's erigon client Dockerfile at hive/erigon:cilocal"
             exit 1
           fi
-          # Inject ERIGON_COMMITMENT_PARALLEL into the runtime image so the
-          # erigon process inside hive picks it up. Append as the last layer
-          # so it doesn't invalidate earlier build caches.
-          echo "ENV ERIGON_COMMITMENT_PARALLEL=${ERIGON_COMMITMENT_PARALLEL}" >> clients/erigon/Dockerfile
           erigon_extra_flags="${{ matrix.erigon-extra-flags }}"
           if [ -n "$erigon_extra_flags" ]; then
             echo "Patching erigon.sh with extra flags: $erigon_extra_flags"
@@ -319,12 +303,23 @@ jobs:
           eels_tag=${eels_tag/@/-}
           eels_args=(--sim.buildarg "tag=$eels_tag")
           consumer_ref=$(jq -r --arg t '${{ matrix.fixtures-tarball }}' '.[$t].consumer_ref // empty' erigon-full/test-fixtures.json)
+          if [ '${{ matrix.sim }}' = consume-wirex ]; then
+            consumer_ref=$(jq -r --arg t '${{ matrix.fixtures-tarball }}' '.wirex_consumer_ref[$t] // empty' erigon-full/.github/workflows/hive-versions.json)
+            if [ -z "$consumer_ref" ]; then
+              echo "ERROR: no wirex consumer pin for ${{ matrix.fixtures-tarball }} in .github/workflows/hive-versions.json" >&2
+              exit 1
+            fi
+          fi
           if [ -n "$consumer_ref" ]; then
             # Consumer fixes require a source build independent of the fixture release.
             # Keep fixtures compressed in the image to avoid a large Docker layer.
             # Hive extracts only this simulator's tests when the container starts.
             sim_dir='hive/simulators/ethereum/eels/${{ matrix.sim }}'
             # The image's uv rejects the consumer's required-version before it can upgrade itself.
+            if ! grep -qx 'RUN uv sync' "$sim_dir/Dockerfile.git"; then
+              echo "ERROR: $sim_dir/Dockerfile.git has no 'RUN uv sync' line to pin uv" >&2
+              exit 1
+            fi
             sed 's/^RUN uv sync$/RUN python -m pip install --no-cache-dir uv==0.13.4 \&\& uv sync/' \
               "$sim_dir/Dockerfile.git" > "$sim_dir/Dockerfile.erigon"
             bash erigon-full/tools/test-fixtures.sh --download-only \
@@ -384,9 +379,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          # commitment_mode in the artifact name keeps the two matrix entries from
-          # clobbering each other's logs on the same artifact key.
-          name: hive-workspace-log-${{ matrix.shard }}-${{ matrix.commitment_mode }}
+          name: hive-workspace-log-${{ matrix.shard }}
           path: hive/workspace/logs
           if-no-files-found: ignore
       - name: Test Results

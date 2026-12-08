@@ -208,6 +208,7 @@ func (b *BeaconState) SetEth1DepositIndex(eth1DepositIndex uint64) {
 
 func (b *BeaconState) SetValidators(validators *solid.ValidatorSet) {
 	b.markLeaf(ValidatorsLeafIndex)
+	validators.SetProgressiveHashing(b.version >= clparams.GloasVersion)
 	b.validators = validators
 }
 
@@ -318,7 +319,7 @@ func (b *BeaconState) SetValidatorBalance(index int, balance uint64) error {
 
 func (b *BeaconState) AddValidator(validator solid.Validator, balance uint64) error {
 	if b.events.OnNewValidator != nil {
-		if err := b.events.OnNewValidator(b.validators.Length(), validator, balance); err != nil {
+		if err := b.events.OnNewValidator(b.validators.Length(), validator.View(), balance); err != nil {
 			return err
 		}
 	}
@@ -474,6 +475,7 @@ func (b *BeaconState) SetInactivityScores(scores []uint64) {
 }
 
 func (b *BeaconState) SetInactivityScoresRaw(scores solid.Uint64VectorSSZ) {
+	setUint64ListProgressiveHashing(scores, b.version >= clparams.GloasVersion)
 	b.inactivityScores = scores
 	b.markLeaf(InactivityScoresLeafIndex)
 }
@@ -594,6 +596,7 @@ func (b *BeaconState) SetStateRoots(roots solid.HashVectorSSZ) {
 // SetBlockRoots sets the block roots of the BeaconState.
 func (b *BeaconState) SetBalances(balances solid.Uint64VectorSSZ) {
 	b.markLeaf(BalancesLeafIndex)
+	setUint64ListProgressiveHashing(balances, b.version >= clparams.GloasVersion)
 	b.balances = balances
 }
 

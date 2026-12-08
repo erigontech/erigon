@@ -24,14 +24,102 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/trie"
+	v2 "github.com/erigontech/erigon/execution/commitment/v2"
 	"github.com/erigontech/erigon/internal/commitmenttest"
 	"github.com/erigontech/erigon/internal/commitmenttest/runner"
 )
+
+func leafRefsRecord(tb testing.TB, plane byte, leaves int) (key, data []byte) {
+	path := []byte{1}
+	n := newNode(plane, path...)
+	for nib := range leaves {
+		value := bytes.Repeat([]byte{byte(nib + 1)}, 32)
+		if plane == PlaneAccount {
+			update := commitment.Update{Nonce: uint64(nib + 1), Balance: *uint256.NewInt(uint64(nib + 1)), CodeHash: common.Hash{2}}
+			storageRoot := common.Hash{1}
+			value = EncodeAccountLeaf(&update, storageRoot[:], nil)
+		}
+		n.addLeaf(nib, byte(nib+1)&0x0f, value...)
+	}
+	if leaves == 1 {
+		n.setStoredChild(1, bytes.Repeat([]byte{1}, 32), nil)
+	}
+	data = encodeRecord(n, len(path), nil)
+	if err := Validate(data, len(path)); err != nil {
+		tb.Fatal(err)
+	}
+	key = AccountNodeKey(path, nil)
+	if plane == PlaneStorage {
+		key = StorageNodeKey([32]byte{1}, path, nil)
+	}
+	return key, data
+}
+
+func BenchmarkComputeLeafRefs(b *testing.B) {
+	for _, plane := range []byte{PlaneAccount, PlaneStorage} {
+		for _, leaves := range []int{1, 2, 3, 4, 16} {
+			key, data := leafRefsRecord(b, plane, leaves)
+			b.Run(fmt.Sprintf("%s/%d", fmtPlane(plane), leaves), func(b *testing.B) {
+				b.ReportAllocs()
+				b.RunParallel(func(pb *testing.PB) {
+					for pb.Next() {
+						if _, err := ComputeLeafRefs(key, data); err != nil {
+							b.Error(err)
+							return
+						}
+					}
+				})
+			})
+		}
+	}
+}
+
+// BenchmarkLeafRefsPath hashes the leaf refs of a prefetch path of 8 records with one or two long leaves each
+// (the most common records): one ComputeLeafRefs call per record, or one LeafRefBatch for the path.
+func BenchmarkLeafRefsPath(b *testing.B) {
+	for _, plane := range []byte{PlaneAccount, PlaneStorage} {
+		var keys, records [][]byte
+		for i := range 8 {
+			key, data := leafRefsRecord(b, plane, 1+i%2)
+			keys, records = append(keys, key), append(records, data)
+		}
+		b.Run(fmtPlane(plane)+"/record", func(b *testing.B) {
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					for i := range records {
+						if _, err := ComputeLeafRefs(keys[i], records[i]); err != nil {
+							b.Error(err)
+							return
+						}
+					}
+				}
+			})
+		})
+		b.Run(fmtPlane(plane)+"/batch", func(b *testing.B) {
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				var batch LeafRefBatch
+				for pb.Next() {
+					for i := range records {
+						if _, err := batch.Add(keys[i], records[i]); err != nil {
+							b.Error(err)
+							return
+						}
+					}
+					batch.Hash()
+				}
+			})
+		})
+	}
+}
 
 func BenchmarkFoldV3VsHPH(b *testing.B) {
 	ctxb := context.Background()
@@ -47,10 +135,10 @@ func BenchmarkFoldV3VsHPH(b *testing.B) {
 			}{
 				{"v3", commitment.ModeCollect, func(c *shardedContext) commitment.Trie { return newFactoryTrie(0, c, c.factory) }},
 				{"hph", commitment.ModeUpdate, func(c *shardedContext) commitment.Trie {
-					return commitment.NewHexPatriciaHashed(length.Addr, c, commitment.DefaultTrieConfig())
+					return v2.NewHexPatriciaHashed(length.Addr, c, commitment.DefaultTrieConfig())
 				}},
 				{"parallel", commitment.ModeParallel, func(c *shardedContext) commitment.Trie {
-					return commitment.NewParallelPatriciaHashed(c.factory, length.Addr, commitment.DefaultTrieConfig())
+					return v2.NewParallelPatriciaHashed(c.factory, length.Addr, commitment.DefaultTrieConfig())
 				}},
 			} {
 				b.Run(fmt.Sprintf("%s/%d/%s", shape, n, arm.name), func(b *testing.B) {
@@ -180,7 +268,7 @@ func BenchmarkWitness(b *testing.B) {
 		b.Run("nodes/"+name+"/hph", func(b *testing.B) {
 			for b.Loop() {
 				reader, _ := bed.hphMem.Open(ctx)
-				hph := commitment.NewHexPatriciaHashed(length.Addr, reader, commitment.DefaultTrieConfig())
+				hph := v2.NewHexPatriciaHashed(length.Addr, reader, commitment.DefaultTrieConfig())
 				require.NoError(b, hph.SetState(bed.hphState))
 				u := commitment.NewUpdates(commitment.ModeUpdate, dir, commitment.KeyToHexNibbleHash)
 				keys.touch(u)
@@ -213,7 +301,7 @@ func BenchmarkWitness(b *testing.B) {
 		b.Run("collapse/hph/"+suffix, func(b *testing.B) {
 			for b.Loop() {
 				reader, _ := bed.hphMem.Open(ctx)
-				hph := commitment.NewHexPatriciaHashed(length.Addr, discardWrites{reader}, commitment.DefaultTrieConfig())
+				hph := v2.NewHexPatriciaHashed(length.Addr, discardWrites{reader}, commitment.DefaultTrieConfig())
 				require.NoError(b, hph.SetState(bed.hphState))
 				if trace {
 					hph.SetCollapseTracer(func([]byte, []byte) {})

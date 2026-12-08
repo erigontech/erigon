@@ -142,6 +142,15 @@ func TestProcessExecutionPayloadEnvelopeValidatingMachineRejectsInvalidSignature
 	require.EqualError(t, err, "ProcessExecutionPayloadEnvelope: invalid envelope signature")
 }
 
+func TestProcessExecutionPayloadEnvelopeValidatingMachineRejectsHugeBuilderIndex(t *testing.T) {
+	s, envelope := validProcessExecutionPayloadEnvelopeFixture(t)
+	envelope.Message.BuilderIndex = 1 << 63
+
+	err := transition.ValidatingMachine.ProcessExecutionPayloadEnvelope(s, envelope)
+
+	require.ErrorContains(t, err, "invalid builder index")
+}
+
 func validProcessExecutionPayloadEnvelopeFixture(t *testing.T) (*state.CachingBeaconState, *cltypes.SignedExecutionPayloadEnvelope) {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig

@@ -19,6 +19,7 @@ package historical_states_reader
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -179,11 +180,10 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 		return nil, fmt.Errorf("failed to read validator balances: %w", err)
 	}
 	balances := solid.NewUint64ListSSZ(int(r.cfg.ValidatorRegistryLimit))
+	ret.SetBalances(balances)
 	if err := balances.DecodeSSZ(balancesBytes, 0); err != nil {
 		return nil, fmt.Errorf("failed to decode validator balances: %w", err)
 	}
-
-	ret.SetBalances(balances)
 
 	validatorSet, err := r.ReadValidatorsForHistoricalState(tx, kvGetter, slot)
 	if err != nil {
@@ -240,13 +240,12 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 		return ret, nil
 	}
 	inactivityScores := solid.NewUint64ListSSZ(int(r.cfg.ValidatorRegistryLimit))
+	ret.SetInactivityScoresRaw(inactivityScores)
 	// Inactivity
 	err = r.ReconstructUint64ListDump(kvGetter, slot, kv.InactivityScores, int(slotData.ValidatorLength), inactivityScores)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read inactivity scores: %w", err)
 	}
-
-	ret.SetInactivityScoresRaw(inactivityScores)
 	// Sync
 	syncCommitteeSlot := r.cfg.RoundSlotToSyncCommitteePeriod(slot)
 	currentSyncCommittee, err := state_accessors.ReadCurrentSyncCommittee(kvGetter, syncCommitteeSlot)
@@ -781,13 +780,15 @@ func (r *HistoricalStatesReader) ReadValidatorsForHistoricalState(tx kv.Tx, kvGe
 	}
 	validatorSetLength := sd.ValidatorLength
 
-	out := solid.NewValidatorSetWithLength(int(r.cfg.ValidatorRegistryLimit), int(validatorSetLength))
+	out := solid.NewValidatorSetWithLength(int(r.cfg.ValidatorRegistryLimit), int(validatorSetLength), sd.Version >= clparams.GloasVersion)
 	// Read the static validator field which are hot in memory (this is > 70% of the whole beacon state)
+	scratch := solid.NewValidator()
 	r.validatorTable.ForEach(func(validatorIndex uint64, validator *state_accessors.StaticValidator) bool {
 		if validatorIndex >= validatorSetLength {
 			return false
 		}
-		validator.ToValidator(out.Get(int(validatorIndex)), slot)
+		validator.ToValidator(scratch, slot)
+		out.Set(int(validatorIndex), scratch)
 		return true
 	})
 	// Read the balances
@@ -797,8 +798,7 @@ func (r *HistoricalStatesReader) ReadValidatorsForHistoricalState(tx kv.Tx, kvGe
 		return nil, err
 	}
 	for i := 0; i < int(validatorSetLength); i++ {
-		out.Get(i).
-			SetEffectiveBalanceFromBytes(bytesEffectiveBalances[(i * 8) : (i*8)+8])
+		out.SetEffectiveBalanceForValidatorAtIndex(i, binary.LittleEndian.Uint64(bytesEffectiveBalances[i*8:]))
 	}
 	return out, nil
 }

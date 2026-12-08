@@ -120,8 +120,8 @@ func TestBlockAssemblerMinTxGasEarlyExit(t *testing.T) {
 			ba.gasUsed.BlockExecution = tc.gasUsed
 			ba.gasUsed.BlockState = tc.stateGasUsed
 
-			ibs := state.New(state.NewNoopReader())
-			require.NoError(t, ibs.AddBalance(senderAcc, *uint256.NewInt(1_000_000_000_000_000_000), tracing.BalanceChangeUnspecified))
+			ts := state.New(state.NewNoopReader())
+			require.NoError(t, ts.AddBalance(senderAcc, *uint256.NewInt(1_000_000_000_000_000_000), tracing.BalanceChangeUnspecified))
 
 			signer := types.MakeSigner(chainCfg, 1, 1000)
 			to := sender
@@ -140,7 +140,7 @@ func TestBlockAssemblerMinTxGasEarlyExit(t *testing.T) {
 				types.Transactions{tx},
 				accounts.NilAddress,
 				&vm.Config{NoBaseFee: true},
-				ibs,
+				ts,
 				nil,
 				"test",
 				log.Root(),
@@ -179,9 +179,9 @@ func TestBlockAssemblerExplicitListLimits(t *testing.T) {
 			key, err := crypto.GenerateKey()
 			require.NoError(t, err)
 			sender := crypto.PubkeyToAddress(key.PublicKey)
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
-			require.NoError(t, ibs.AddBalance(accounts.InternAddress(sender), *uint256.NewInt(1_000_000_000_000_000_000), tracing.BalanceChangeUnspecified))
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			require.NoError(t, ts.AddBalance(accounts.InternAddress(sender), *uint256.NewInt(1_000_000_000_000_000_000), tracing.BalanceChangeUnspecified))
 			signer := types.MakeSigner(config, header.Number.Uint64(), header.Time)
 			txns := make(types.Transactions, 2)
 			for i := range txns {
@@ -194,7 +194,7 @@ func TestBlockAssemblerExplicitListLimits(t *testing.T) {
 			}
 
 			_, done, err := ba.AddTransactions(t.Context(), nil, txns, accounts.NilAddress,
-				&vm.Config{NoBaseFee: true}, ibs, nil, "test", log.Root())
+				&vm.Config{NoBaseFee: true}, ts, nil, "test", log.Root())
 			require.EqualError(t, err, fmt.Sprintf("transaction 1 (%s): %s", txns[1].Hash(), tc.wantErr))
 			require.True(t, done)
 			require.Equal(t, txns[:1], ba.Txns)
@@ -228,9 +228,9 @@ func TestBlockAssemblerInterrupt(t *testing.T) {
 				key, err := crypto.GenerateKey()
 				require.NoError(t, err)
 				sender := crypto.PubkeyToAddress(key.PublicKey)
-				ibs := state.New(state.NewNoopReader())
-				defer ibs.Close()
-				require.NoError(t, ibs.AddBalance(accounts.InternAddress(sender), *uint256.NewInt(1_000_000_000_000_000_000), tracing.BalanceChangeUnspecified))
+				ts := state.New(state.NewNoopReader())
+				defer ts.Close()
+				require.NoError(t, ts.AddBalance(accounts.InternAddress(sender), *uint256.NewInt(1_000_000_000_000_000_000), tracing.BalanceChangeUnspecified))
 				signer := types.MakeSigner(config, header.Number.Uint64(), header.Time)
 				txns := make(types.Transactions, 2)
 				for i := range txns {
@@ -248,7 +248,7 @@ func TestBlockAssemblerInterrupt(t *testing.T) {
 				}}
 				var interrupt atomic.Bool
 				interrupt.Store(true)
-				_, stopped, err := ba.AddTransactions(ctx, nil, txns, accounts.NilAddress, vmConfig, ibs, &interrupt, "test", log.New())
+				_, stopped, err := ba.AddTransactions(ctx, nil, txns, accounts.NilAddress, vmConfig, ts, &interrupt, "test", log.New())
 				if tc.cancel {
 					require.ErrorIs(t, err, common.ErrStopped)
 				} else {
@@ -322,10 +322,9 @@ func TestBlockAssemblerRemovesTouchedEmptyAccountBeforeNextTx(t *testing.T) {
 		require.NoError(t, err)
 		defer domains.Close()
 		domains.SetTxNum(2)
-		ibs := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
-		defer ibs.Close()
-		ibs.SetVersionMap(state.NewVersionMap(nil))
-		ibs.SetTxContext(1, -1)
+		ts := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
+		defer ts.Close()
+		ts.WithTxContext(1, -1)
 
 		header := types.NewEmptyHeaderForAssembling()
 		header.Coinbase = common.Address{1}
@@ -346,7 +345,7 @@ func TestBlockAssemblerRemovesTouchedEmptyAccountBeforeNextTx(t *testing.T) {
 			Header: header, Uncles: []*types.Header{}, Txns: types.Transactions{}, Receipts: types.Receipts{}, Withdrawals: []*types.Withdrawal{},
 		})
 		require.True(t, ba.HasBAL())
-		require.NoError(t, ba.Initialize(ibs, tx, logger))
+		require.NoError(t, ba.Initialize(ts, tx, logger))
 
 		touch, err := types.SignTx(types.NewTransaction(0, authority, uint256.NewInt(0), 100_000, gasPrice, nil), *signer, touchKey)
 		require.NoError(t, err)
@@ -360,7 +359,7 @@ func TestBlockAssemblerRemovesTouchedEmptyAccountBeforeNextTx(t *testing.T) {
 			Authorizations: []types.Authorization{auth},
 		}, *signer, setCodeKey)
 		require.NoError(t, err)
-		_, _, err = ba.AddTransactions(ctx, nil, types.Transactions{touch, setCode}, accounts.InternAddress(header.Coinbase), &vm.Config{}, ibs, nil, "test", logger)
+		_, _, err = ba.AddTransactions(ctx, nil, types.Transactions{touch, setCode}, accounts.InternAddress(header.Coinbase), &vm.Config{}, ts, nil, "test", logger)
 		require.NoError(t, err)
 		require.Len(t, ba.Receipts, 2)
 		return ba.Receipts[1].GasUsed

@@ -821,10 +821,10 @@ func (c *MockBeaconStateCommitteeCountCall) DoAndReturn(f func(uint64) uint64) *
 }
 
 // ComputeCommittee mocks base method.
-func (m *MockBeaconState) ComputeCommittee(indicies []uint64, slot, index, count uint64) ([]uint64, error) {
+func (m *MockBeaconState) ComputeCommittee(indicies []uint32, slot, index, count uint64) ([]uint32, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ComputeCommittee", indicies, slot, index, count)
-	ret0, _ := ret[0].([]uint64)
+	ret0, _ := ret[0].([]uint32)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -842,19 +842,19 @@ type MockBeaconStateComputeCommitteeCall struct {
 }
 
 // Return rewrite *gomock.Call.Return
-func (c *MockBeaconStateComputeCommitteeCall) Return(arg0 []uint64, arg1 error) *MockBeaconStateComputeCommitteeCall {
+func (c *MockBeaconStateComputeCommitteeCall) Return(arg0 []uint32, arg1 error) *MockBeaconStateComputeCommitteeCall {
 	c.Call = c.Call.Return(arg0, arg1)
 	return c
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockBeaconStateComputeCommitteeCall) Do(f func([]uint64, uint64, uint64, uint64) ([]uint64, error)) *MockBeaconStateComputeCommitteeCall {
+func (c *MockBeaconStateComputeCommitteeCall) Do(f func([]uint32, uint64, uint64, uint64) ([]uint32, error)) *MockBeaconStateComputeCommitteeCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockBeaconStateComputeCommitteeCall) DoAndReturn(f func([]uint64, uint64, uint64, uint64) ([]uint64, error)) *MockBeaconStateComputeCommitteeCall {
+func (c *MockBeaconStateComputeCommitteeCall) DoAndReturn(f func([]uint32, uint64, uint64, uint64) ([]uint32, error)) *MockBeaconStateComputeCommitteeCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
@@ -1579,7 +1579,7 @@ func (c *MockBeaconStateForEachSlashingSegmentCall) DoAndReturn(f func(func(int,
 }
 
 // ForEachValidator mocks base method.
-func (m *MockBeaconState) ForEachValidator(fn func(solid.Validator, int, int) bool) {
+func (m *MockBeaconState) ForEachValidator(fn func(solid.ValidatorView, int, int) bool) {
 	m.ctrl.T.Helper()
 	m.ctrl.Call(m, "ForEachValidator", fn)
 }
@@ -1603,13 +1603,13 @@ func (c *MockBeaconStateForEachValidatorCall) Return() *MockBeaconStateForEachVa
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockBeaconStateForEachValidatorCall) Do(f func(func(solid.Validator, int, int) bool)) *MockBeaconStateForEachValidatorCall {
+func (c *MockBeaconStateForEachValidatorCall) Do(f func(func(solid.ValidatorView, int, int) bool)) *MockBeaconStateForEachValidatorCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockBeaconStateForEachValidatorCall) DoAndReturn(f func(func(solid.Validator, int, int) bool)) *MockBeaconStateForEachValidatorCall {
+func (c *MockBeaconStateForEachValidatorCall) DoAndReturn(f func(func(solid.ValidatorView, int, int) bool)) *MockBeaconStateForEachValidatorCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
@@ -1729,10 +1729,10 @@ func (c *MockBeaconStateGenesisValidatorsRootCall) DoAndReturn(f func() common.H
 }
 
 // GetActiveValidatorsIndices mocks base method.
-func (m *MockBeaconState) GetActiveValidatorsIndices(epoch uint64) []uint64 {
+func (m *MockBeaconState) GetActiveValidatorsIndices(epoch uint64) []uint32 {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetActiveValidatorsIndices", epoch)
-	ret0, _ := ret[0].([]uint64)
+	ret0, _ := ret[0].([]uint32)
 	return ret0
 }
 
@@ -1749,19 +1749,19 @@ type MockBeaconStateGetActiveValidatorsIndicesCall struct {
 }
 
 // Return rewrite *gomock.Call.Return
-func (c *MockBeaconStateGetActiveValidatorsIndicesCall) Return(indicies []uint64) *MockBeaconStateGetActiveValidatorsIndicesCall {
+func (c *MockBeaconStateGetActiveValidatorsIndicesCall) Return(indicies []uint32) *MockBeaconStateGetActiveValidatorsIndicesCall {
 	c.Call = c.Call.Return(indicies)
 	return c
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockBeaconStateGetActiveValidatorsIndicesCall) Do(f func(uint64) []uint64) *MockBeaconStateGetActiveValidatorsIndicesCall {
+func (c *MockBeaconStateGetActiveValidatorsIndicesCall) Do(f func(uint64) []uint32) *MockBeaconStateGetActiveValidatorsIndicesCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockBeaconStateGetActiveValidatorsIndicesCall) DoAndReturn(f func(uint64) []uint64) *MockBeaconStateGetActiveValidatorsIndicesCall {
+func (c *MockBeaconStateGetActiveValidatorsIndicesCall) DoAndReturn(f func(uint64) []uint32) *MockBeaconStateGetActiveValidatorsIndicesCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
@@ -1845,10 +1845,10 @@ func (c *MockBeaconStateGetAttestingIndiciesCall) DoAndReturn(f func(*solid.Atte
 }
 
 // GetBeaconCommitee mocks base method.
-func (m *MockBeaconState) GetBeaconCommitee(slot, committeeIndex uint64) ([]uint64, error) {
+func (m *MockBeaconState) GetBeaconCommitee(slot, committeeIndex uint64) ([]uint32, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetBeaconCommitee", slot, committeeIndex)
-	ret0, _ := ret[0].([]uint64)
+	ret0, _ := ret[0].([]uint32)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -1866,19 +1866,19 @@ type MockBeaconStateGetBeaconCommiteeCall struct {
 }
 
 // Return rewrite *gomock.Call.Return
-func (c *MockBeaconStateGetBeaconCommiteeCall) Return(arg0 []uint64, arg1 error) *MockBeaconStateGetBeaconCommiteeCall {
+func (c *MockBeaconStateGetBeaconCommiteeCall) Return(arg0 []uint32, arg1 error) *MockBeaconStateGetBeaconCommiteeCall {
 	c.Call = c.Call.Return(arg0, arg1)
 	return c
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockBeaconStateGetBeaconCommiteeCall) Do(f func(uint64, uint64) ([]uint64, error)) *MockBeaconStateGetBeaconCommiteeCall {
+func (c *MockBeaconStateGetBeaconCommiteeCall) Do(f func(uint64, uint64) ([]uint32, error)) *MockBeaconStateGetBeaconCommiteeCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockBeaconStateGetBeaconCommiteeCall) DoAndReturn(f func(uint64, uint64) ([]uint64, error)) *MockBeaconStateGetBeaconCommiteeCall {
+func (c *MockBeaconStateGetBeaconCommiteeCall) DoAndReturn(f func(uint64, uint64) ([]uint32, error)) *MockBeaconStateGetBeaconCommiteeCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
@@ -6445,6 +6445,44 @@ func (c *MockBeaconStateUpgradeToGloasCall) DoAndReturn(f func() error) *MockBea
 	return c
 }
 
+// UpgradeToHeze mocks base method.
+func (m *MockBeaconState) UpgradeToHeze() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpgradeToHeze")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// UpgradeToHeze indicates an expected call of UpgradeToHeze.
+func (mr *MockBeaconStateMockRecorder) UpgradeToHeze() *MockBeaconStateUpgradeToHezeCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpgradeToHeze", reflect.TypeOf((*MockBeaconState)(nil).UpgradeToHeze))
+	return &MockBeaconStateUpgradeToHezeCall{Call: call}
+}
+
+// MockBeaconStateUpgradeToHezeCall wrap *gomock.Call
+type MockBeaconStateUpgradeToHezeCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateUpgradeToHezeCall) Return(arg0 error) *MockBeaconStateUpgradeToHezeCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateUpgradeToHezeCall) Do(f func() error) *MockBeaconStateUpgradeToHezeCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateUpgradeToHezeCall) DoAndReturn(f func() error) *MockBeaconStateUpgradeToHezeCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // ValidatorBalance mocks base method.
 func (m *MockBeaconState) ValidatorBalance(index int) (uint64, error) {
 	m.ctrl.T.Helper()
@@ -6563,10 +6601,10 @@ func (c *MockBeaconStateValidatorExitEpochCall) DoAndReturn(f func(int) (uint64,
 }
 
 // ValidatorForValidatorIndex mocks base method.
-func (m *MockBeaconState) ValidatorForValidatorIndex(index int) (solid.Validator, error) {
+func (m *MockBeaconState) ValidatorForValidatorIndex(index int) (solid.ValidatorView, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ValidatorForValidatorIndex", index)
-	ret0, _ := ret[0].(solid.Validator)
+	ret0, _ := ret[0].(solid.ValidatorView)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -6584,19 +6622,19 @@ type MockBeaconStateValidatorForValidatorIndexCall struct {
 }
 
 // Return rewrite *gomock.Call.Return
-func (c *MockBeaconStateValidatorForValidatorIndexCall) Return(arg0 solid.Validator, arg1 error) *MockBeaconStateValidatorForValidatorIndexCall {
+func (c *MockBeaconStateValidatorForValidatorIndexCall) Return(arg0 solid.ValidatorView, arg1 error) *MockBeaconStateValidatorForValidatorIndexCall {
 	c.Call = c.Call.Return(arg0, arg1)
 	return c
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockBeaconStateValidatorForValidatorIndexCall) Do(f func(int) (solid.Validator, error)) *MockBeaconStateValidatorForValidatorIndexCall {
+func (c *MockBeaconStateValidatorForValidatorIndexCall) Do(f func(int) (solid.ValidatorView, error)) *MockBeaconStateValidatorForValidatorIndexCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockBeaconStateValidatorForValidatorIndexCall) DoAndReturn(f func(int) (solid.Validator, error)) *MockBeaconStateValidatorForValidatorIndexCall {
+func (c *MockBeaconStateValidatorForValidatorIndexCall) DoAndReturn(f func(int) (solid.ValidatorView, error)) *MockBeaconStateValidatorForValidatorIndexCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

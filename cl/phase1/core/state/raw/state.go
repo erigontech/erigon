@@ -159,6 +159,7 @@ func New(cfg *clparams.BeaconChainConfig) *BeaconState {
 }
 
 func (b *BeaconState) SetValidatorSet(validatorSet *solid.ValidatorSet) {
+	validatorSet.SetProgressiveHashing(b.version >= clparams.GloasVersion)
 	b.validators = validatorSet
 }
 
@@ -234,6 +235,11 @@ func (b *BeaconState) MarshalJSON() ([]byte, error) {
 		obj["payload_expected_withdrawals"] = b.payloadExpectedWithdrawals
 		obj["ptc_window"] = b.ptcWindow
 	}
+	if b.version >= clparams.HezeVersion {
+		for _, removed := range []string{"eth1_data", "eth1_data_votes", "eth1_deposit_index", "deposit_requests_start_index"} {
+			delete(obj, removed)
+		}
+	}
 	return json.Marshal(obj)
 }
 
@@ -254,17 +260,16 @@ func (b *BeaconState) HistoricalRootsLength() uint64 {
 	return uint64(b.historicalRoots.Length())
 }
 
-// Dangerous
-func (b *BeaconState) RawInactivityScores() []byte {
-	return b.inactivityScores.Bytes()
+// RawInactivityScores appends the SSZ encoding of the inactivity scores to dst.
+func (b *BeaconState) RawInactivityScores(dst []byte) []byte {
+	out, _ := b.inactivityScores.EncodeSSZ(dst)
+	return out
 }
 
-func (b *BeaconState) RawBalances() []byte {
-	return b.balances.Bytes()
-}
-
-func (b *BeaconState) RawValidatorSet() []byte {
-	return b.validators.Bytes()
+// RawBalances appends the SSZ encoding of the balances to dst.
+func (b *BeaconState) RawBalances(dst []byte) []byte {
+	out, _ := b.balances.EncodeSSZ(dst)
+	return out
 }
 
 func (b *BeaconState) RawPreviousEpochParticipation() []byte {

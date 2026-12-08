@@ -25,6 +25,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
@@ -50,6 +52,16 @@ func TestChiadoDoesNotConfigureStaticPeers(t *testing.T) {
 	require.Empty(t, network.StaticPeers)
 }
 
+func TestGetConfigsByNetworkNameResolvesBloatnet(t *testing.T) {
+	network, beacon, id, err := GetConfigsByNetworkName(networkname.Bloatnet)
+	require.NoError(t, err)
+
+	require.Equal(t, NetworkType(chainspec.BloatnetNetworkID), id)
+	bloatnetNetwork, bloatnetBeacon := GetConfigsByNetwork(chainspec.BloatnetNetworkID)
+	require.Equal(t, bloatnetNetwork, network)
+	require.Equal(t, bloatnetBeacon, beacon)
+}
+
 func TestGnosisNetworksUseConfiguredBlockRequestWindow(t *testing.T) {
 	gnosis := BeaconConfigs[chainspec.GnosisChainID]
 	chiado := BeaconConfigs[chainspec.ChiadoChainID]
@@ -73,9 +85,9 @@ func TestAttestationDueMs(t *testing.T) {
 		preGloas  uint64
 		postGloas uint64
 	}{
-		{name: "mainnet", config: MainnetBeaconConfig, preGloas: 3999, postGloas: 3000},
-		{name: "6 second slots", config: BeaconChainConfig{SecondsPerSlot: 6, AttestationDueBps: AttestationDueBps, AttestationDueBpsGloas: AttestationDueBpsGloas}, preGloas: 1999, postGloas: 1500},
-		{name: "gnosis", config: BeaconConfigs[chainspec.GnosisChainID], preGloas: 1666, postGloas: 1250},
+		{name: "mainnet", config: MainnetBeaconConfig, preGloas: 4000, postGloas: 3000},
+		{name: "6 second slots", config: BeaconChainConfig{SecondsPerSlot: 6, AttestationDueBps: AttestationDueBps, AttestationDueBpsGloas: AttestationDueBpsGloas}, preGloas: 2000, postGloas: 1500},
+		{name: "gnosis", config: BeaconConfigs[chainspec.GnosisChainID], preGloas: 1667, postGloas: 1250},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			require.Equal(t, test.preGloas, test.config.AttestationDueMs(false))
@@ -145,6 +157,60 @@ func TestCustomConfigBoundsMaxValidatorsPerCommittee(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, validators, beaconCfg.MaxValidatorsPerCommittee)
+		})
+	}
+}
+
+const forksThroughFulu = "ALTAIR_FORK_EPOCH: 0\nBELLATRIX_FORK_EPOCH: 0\nCAPELLA_FORK_EPOCH: 0\nDENEB_FORK_EPOCH: 0\nELECTRA_FORK_EPOCH: 0\nFULU_FORK_EPOCH: 0\n"
+
+func TestCustomConfigRejectsForkEpochsOutOfOrder(t *testing.T) {
+	for name, tc := range map[string]struct {
+		yaml    string
+		wantErr bool
+	}{
+		"HezeBeforeGloas":     {yaml: forksThroughFulu + "GLOAS_FORK_EPOCH: 10\nHEZE_FORK_EPOCH: 5\n", wantErr: true},
+		"HezeWithoutGloas":    {yaml: forksThroughFulu + "HEZE_FORK_EPOCH: 5\n", wantErr: true},
+		"HezeWithoutFulu":     {yaml: "ALTAIR_FORK_EPOCH: 0\nBELLATRIX_FORK_EPOCH: 0\nCAPELLA_FORK_EPOCH: 0\nDENEB_FORK_EPOCH: 0\nELECTRA_FORK_EPOCH: 0\nGLOAS_FORK_EPOCH: 0\nHEZE_FORK_EPOCH: 1\n", wantErr: true},
+		"HezeWithoutAltair":   {yaml: "GLOAS_FORK_EPOCH: 0\nHEZE_FORK_EPOCH: 1\n", wantErr: true},
+		"HezeAtGloas":         {yaml: forksThroughFulu + "GLOAS_FORK_EPOCH: 5\nHEZE_FORK_EPOCH: 5\n"},
+		"HezeAfterGloas":      {yaml: forksThroughFulu + "GLOAS_FORK_EPOCH: 5\nHEZE_FORK_EPOCH: 6\n"},
+		"GloasWithoutFulu":    {yaml: "GLOAS_FORK_EPOCH: 5\n"},
+		"ElectraBeforeDeneb":  {yaml: "DENEB_FORK_EPOCH: 3\nELECTRA_FORK_EPOCH: 2\n", wantErr: true},
+		"AllForksUnscheduled": {yaml: "SECONDS_PER_SLOT: 12\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(configPath, []byte(tc.yaml), 0o644))
+			_, _, err := CustomConfig(configPath)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "FORK_EPOCH")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestCustomConfigRejectsScheduledForksSharingAVersion(t *testing.T) {
+	for name, tc := range map[string]struct {
+		yaml    string
+		wantErr bool
+	}{
+		"HezeReusesGloasVersion":        {yaml: forksThroughFulu + "GLOAS_FORK_VERSION: 0x08000000\nGLOAS_FORK_EPOCH: 2\nHEZE_FORK_EPOCH: 3\n", wantErr: true},
+		"AltairReusesGenesisVersion":    {yaml: "GENESIS_FORK_VERSION: 0x01000000\nALTAIR_FORK_EPOCH: 1\n", wantErr: true},
+		"UnscheduledHezeReusesVersion":  {yaml: forksThroughFulu + "GLOAS_FORK_VERSION: 0x08000000\nGLOAS_FORK_EPOCH: 2\n"},
+		"HezeReusesGloasVersionAtGloas": {yaml: forksThroughFulu + "GLOAS_FORK_VERSION: 0x08000000\nGLOAS_FORK_EPOCH: 2\nHEZE_FORK_EPOCH: 2\n"},
+		"AltairReusesGenesisVersionAt0": {yaml: "GENESIS_FORK_VERSION: 0x01000000\nALTAIR_FORK_EPOCH: 0\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(configPath, []byte(tc.yaml), 0o644))
+			_, _, err := CustomConfig(configPath)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "same fork version")
+				return
+			}
+			require.NoError(t, err)
 		})
 	}
 }
@@ -510,4 +576,64 @@ func TestSnapshotBlobsFromSlotIgnoresCutoffUnderCustomConfig(t *testing.T) {
 
 func TestChiadoUsesTheGnosisPartialWithdrawalsSweep(t *testing.T) {
 	require.EqualValues(t, 6, chiadoConfig().MaxPendingPartialsPerWithdrawalsSweep)
+}
+
+func TestHezeForkConfig(t *testing.T) {
+	for _, cfg := range []BeaconChainConfig{MainnetBeaconConfig, BeaconConfigs[chainspec.SepoliaChainID]} {
+		require.EqualValues(t, 0x08000000, cfg.HezeForkVersion, cfg.ConfigName)
+		require.Equal(t, uint64(math.MaxUint64), cfg.HezeForkEpoch, cfg.ConfigName)
+	}
+	minimal := MainnetBeaconConfig
+	ApplyMinimalPreset(&minimal)
+}
+
+func TestHezeForkSchedule(t *testing.T) {
+	cfg := MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 0
+	cfg.FuluForkEpoch = 0
+	cfg.GloasForkEpoch = 5
+	cfg.HezeForkEpoch = 10
+	cfg.InitializeForkSchedule()
+
+	require.Equal(t, GloasVersion, cfg.GetCurrentStateVersion(9))
+	require.Equal(t, HezeVersion, cfg.GetCurrentStateVersion(10))
+	require.Equal(t, uint32(cfg.HezeForkVersion), cfg.GetForkVersionByVersion(HezeVersion))
+	require.Equal(t, uint64(10), cfg.GetForkEpochByVersion(HezeVersion))
+
+	entry, ok := cfg.ForkVersionSchedule[utils.Uint32ToBytes4(uint32(cfg.HezeForkVersion))]
+	require.True(t, ok)
+	require.Equal(t, VersionScheduleEntry{Epoch: 10, StateVersion: HezeVersion}, entry)
+
+	require.NotPanics(t, func() {
+		cfg.GetMinSlashingPenaltyQuotient(HezeVersion)
+		cfg.GetProportionalSlashingMultiplier(HezeVersion)
+		cfg.GetPenaltyQuotient(HezeVersion)
+		cfg.MaxEffectiveBalanceForVersion(HezeVersion)
+		cfg.MaxBlobsPerBlockByVersion(HezeVersion)
+		cfg.BlobSidecarSubnetCountByVersion(HezeVersion)
+		cfg.MaxRequestBlobSidecarsByVersion(HezeVersion)
+	})
+}
+
+func TestForkSchemaMatchesSlotAcrossHeze(t *testing.T) {
+	cfg := MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 0
+	cfg.FuluForkEpoch = 0
+	cfg.GloasForkEpoch = 1
+	cfg.HezeForkEpoch = 2
+	cfg.InitializeForkSchedule()
+	spe := cfg.SlotsPerEpoch
+
+	require.True(t, cfg.ForkSchemaMatchesSlot(spe, GloasVersion))
+	require.True(t, cfg.ForkSchemaMatchesSlot(2*spe, HezeVersion))
+	require.False(t, cfg.ForkSchemaMatchesSlot(2*spe, GloasVersion))
+	require.False(t, cfg.ForkSchemaMatchesSlot(spe, HezeVersion))
 }
