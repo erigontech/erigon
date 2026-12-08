@@ -49,14 +49,15 @@ var (
 	leanSphincsVerifier = accounts.InternAddress(types.FrameLeanSphincsVerifier)
 )
 
-func (evm *EVM) isProtocolVerifier(addr accounts.Address) bool {
+// IsProtocolVerifier reports whether the active fork reserves addr for native frame proofs.
+func (evm *EVM) IsProtocolVerifier(addr accounts.Address) bool {
 	return evm.chainRules.IsBogota && (addr == secp256k1Verifier || addr == p256Verifier || addr == leanSphincsVerifier)
 }
 
 // CallDelegation returns the designation used to price a call. A protocol
 // verifier rejects ordinary calls without consulting the code at its address.
 func (evm *EVM) CallDelegation(addr accounts.Address) (accounts.Address, bool, error) {
-	if evm.isProtocolVerifier(addr) {
+	if evm.IsProtocolVerifier(addr) {
 		return accounts.NilAddress, false, nil
 	}
 	return evm.intraBlockState.GetDelegatedDesignation(addr)
@@ -66,7 +67,7 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 	if !evm.chainRules.IsBogota {
 		return evm.intraBlockState.ResolveCode(addr, evm.chainRules.IsPrague)
 	}
-	if evm.isProtocolVerifier(addr) {
+	if evm.IsProtocolVerifier(addr) {
 		return accounts.EmptyCode, nil
 	}
 	code, err := evm.intraBlockState.ResolveCode(addr, false)
@@ -77,7 +78,7 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 	if !delegated {
 		return code, nil
 	}
-	if evm.isProtocolVerifier(target) {
+	if evm.IsProtocolVerifier(target) {
 		// The delegation accesses the verifier even though it supplies no code.
 		evm.intraBlockState.MarkAddressAccess(target, false)
 		return accounts.EmptyCode, nil
@@ -392,7 +393,7 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 		}
 	}
 
-	if evm.isProtocolVerifier(addr) {
+	if evm.IsProtocolVerifier(addr) {
 		return nil, mdgas.MdGas{State: gas.State}, gasUsed, ErrProtocolVerifierCall
 	}
 	snapshot = evm.intraBlockState.PushSnapshot()
@@ -504,7 +505,7 @@ func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input [
 		}
 	}
 
-	if evm.isProtocolVerifier(addr) {
+	if evm.IsProtocolVerifier(addr) {
 		return nil, mdgas.MdGas{State: gas.State}, gasUsed, ErrProtocolVerifierCall
 	}
 	snapshot := evm.intraBlockState.PushSnapshot()
@@ -566,7 +567,7 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 		return nil, gasRemaining, mdgas.MdGasUsage{}, ErrDepth
 	}
 
-	if evm.isProtocolVerifier(addr) {
+	if evm.IsProtocolVerifier(addr) {
 		return nil, mdgas.MdGas{State: gas.State}, gasUsed, ErrProtocolVerifierCall
 	}
 	snapshot := evm.intraBlockState.PushSnapshot()
@@ -627,7 +628,7 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 		return nil, gasRemaining, mdgas.MdGasUsage{}, ErrDepth
 	}
 
-	if evm.isProtocolVerifier(addr) {
+	if evm.IsProtocolVerifier(addr) {
 		return nil, mdgas.MdGas{State: gas.State}, gasUsed, ErrProtocolVerifierCall
 	}
 	snapshot := evm.intraBlockState.PushSnapshot()
