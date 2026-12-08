@@ -489,6 +489,36 @@ checkpoint, preverified — you trust what you were given. Above it the record i
 **self-sustaining**, because every decision is in the history the archive is
 already serving and fetching. There is no second trust root to establish.
 
+**The link is what makes the supplier untrusted.** The series comes *from the
+archive*, and that is only safe if it is tied to the **current revolving root**.
+So the anchors must form a chain rather than a set of independent entries:
+
+> **Each anchored root MUST commit to its predecessor**, so that one live entry
+> authenticates the whole series behind it.
+
+Without that link the archive could serve any set of anchors for old ranges and
+nothing would contradict it — which would put us back to trusting whoever hands
+over the record, the exact problem anchoring was meant to remove. With it, a
+newcomer needs only three things:
+
+1. a trust anchor for the chain itself — a checkpoint, trust roots, preverified;
+2. the **current** recent-root entry, read cheaply from live state;
+3. the series, fetched from the archive like any other history.
+
+It then verifies (3) chains to (2). The archive supplies bytes and proves
+nothing; the live root does the proving. That is the right division, and it is
+the same one the rest of this document keeps arriving at — a supplier's claim
+about itself is not evidence.
+
+Two conditions the link imposes:
+
+- **Anchors must be written often enough to stay walkable.** A gap in the chain
+  is a break in verifiability, not merely a missing decision, because the walk
+  backwards stops there.
+- **The tail is subject to reorg, like everything else.** The current entry can
+  change, so the newest part of the series inherits the same subordination to
+  consensus as the canonical answers it records.
+
 **One corollary, and it is sharper than it looks.** The ranges that carry the
 archive's own anchors are self-referentially critical: lose coverage of them and
 you lose the record of which bindings were ever canonical, including for ranges
