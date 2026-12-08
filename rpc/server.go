@@ -260,25 +260,18 @@ func PeerInfoFromContext(ctx context.Context) PeerInfo {
 	return info
 }
 
-// bufferedAnswerKey marks a call whose answer is held in memory until it is complete. Its value is a bufferedAnswer.
+// bufferedAnswerKey marks a trace call whose answer is held in memory until it is complete.
 type bufferedAnswerKey struct{}
 
-// bufferedAnswer is the value of bufferedAnswerKey. In a batch with a trace call, held counts the bytes the batch
-// holds for its trace calls: their answers so far, and what they reserved for the traces they keep until answered.
-// reserved counts the part of held that one trace call reserved, and refused keeps the error of a trace call that
-// passed --rpc.trace.limit. All are nil for a message answered alone, and reserved is nil for the batch itself.
+// bufferedAnswer holds a batch's counters, nil for a single message: held counts what its trace calls reserved and
+// answered, reserved is one call's part of held, and refused keeps the limit error once they pass it together.
 type bufferedAnswer struct {
 	held, reserved *atomic.Int64
 	refused        *atomic.Value
 }
 
-// BufferedAnswer reports whether the answer of the call is held in memory until it is complete: in a batch, over
-// WebSocket or IPC, in process, or over HTTP with streaming off. A single HTTP call with streaming on writes its answer
-// through to the client instead. For a trace call in a batch it also returns the bytes the batch holds, the part of
-// them the call reserved, and where the batch keeps its refusal: a batch is written after its last call and its calls
-// can run at once, so a call reserves in held what it keeps, and the batch puts the call's answer in place of that. A
-// call whose reserve would pass the limit stores its error in refused, and then every trace call of the batch is
-// answered with it (handleBatch). Otherwise held, reserved and refused are nil.
+// BufferedAnswer reports whether the trace call's answer is held in memory until it is complete (all but a single
+// streamed HTTP call) and, in a batch, returns the batch's counters.
 func BufferedAnswer(ctx context.Context) (held, reserved *atomic.Int64, refused *atomic.Value, buffered bool) {
 	answer, buffered := ctx.Value(bufferedAnswerKey{}).(bufferedAnswer)
 	return answer.held, answer.reserved, answer.refused, buffered
@@ -287,8 +280,7 @@ func BufferedAnswer(ctx context.Context) (held, reserved *atomic.Int64, refused 
 // heldKey carries the *heldToken of the message being answered.
 type heldKey struct{}
 
-// heldToken is the semaphore token the trace calls of one message took with TakeUntilAnswered; sem is nil until one
-// did. waitedOut is set once a call of the message waited out its wait, so the later calls do not wait again.
+// heldToken is the token the trace calls of one message share; once one waited out the wait, the others do not wait.
 type heldToken struct {
 	mu        sync.Mutex
 	sem       chan struct{}
@@ -298,13 +290,8 @@ type heldToken struct {
 // ErrTokenTimeout is the error of TakeUntilAnswered when sem stayed full for the whole wait.
 var ErrTokenTimeout = errors.New("no token came free within the wait")
 
-// TakeUntilAnswered takes a token of sem for the message being answered, waiting at most wait while sem is full, and
-// keeps it until the message's answer is written, so that the token also covers encoding the answer and writing it out;
-// a single HTTP call that streams its answer flushes the last part of it, up to jsonstream.FlushThreshold, afterwards.
-// The trace calls of one message (isTraceCall), such as those of a batch, share one token. Any other call, such as a
-// direct Go call, gives the token back with release; for a trace message release does nothing. A nil sem takes nothing. It
-// fails with ErrTokenTimeout when the wait ends first, or with the error of ctx when ctx does. Once a call of a message
-// waited out its wait, the later calls of the message take a free token but do not wait.
+// TakeUntilAnswered takes a token of sem, waiting at most wait, and keeps it until the message's answer is written,
+// so the token also covers encoding and writing the answer. A call outside a message gives it back with release.
 func TakeUntilAnswered(ctx context.Context, sem chan struct{}, wait time.Duration) (release func(), err error) {
 	if sem == nil {
 		return func() {}, nil

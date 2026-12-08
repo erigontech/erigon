@@ -206,17 +206,13 @@ func hasInOrderCall(calls []*jsonrpcMessage) bool {
 	return false
 }
 
-// isTraceCall reports whether msg calls a method that takes a trace slot (TakeUntilAnswered) and counts its answer
-// against --rpc.trace.limit. Only messages with such a call carry the token holder and the buffered-answer marker in
-// their context, so other calls pay nothing for them.
+// isTraceCall reports whether msg takes a trace slot; only such messages get the slot and buffered-answer values.
 func isTraceCall(msg *jsonrpcMessage) bool {
 	return strings.HasPrefix(msg.Method, "trace_") || msg.Method == "ots_traceTransaction"
 }
 
-// answerBatchCall runs one call of a batch and returns its answer, or nil when it needs none. The answer of a trace
-// call takes the place of what the call reserved in the bytes the batch holds, and a notification keeps what it
-// reserved; other answers are not counted. An answer can take less than its call reserved, so near the limit whether
-// a batch passes it depends on which of its calls run at the same time.
+// answerBatchCall runs one call of a batch and returns its answer, or nil when it needs none. A trace call's answer
+// replaces what the call reserved in the batch's count; a notification keeps its reservation.
 func (h *handler) answerBatchCall(cp *callProc, msg *jsonrpcMessage) []byte {
 	select {
 	case <-cp.ctx.Done():
@@ -277,7 +273,7 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage, done func()) {
 	h.startCallProc(func(cp *callProc) {
 		var batch bufferedAnswer
 		if slices.ContainsFunc(calls, isTraceCall) {
-			held := new(heldToken) // The token of TakeUntilAnswered, given back once the batch is answered
+			held := new(heldToken)
 			defer held.release()
 			batch = bufferedAnswer{held: new(atomic.Int64), refused: new(atomic.Value)}
 			cp.ctx = context.WithValue(context.WithValue(cp.ctx, heldKey{}, held), bufferedAnswerKey{}, batch)
@@ -304,8 +300,7 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage, done func()) {
 			}
 			wg.Wait()
 		}
-		// The trace calls of a batch share one --rpc.trace.limit. Once they pass it, which of them passed it first
-		// depends on timing, so each of them gets the limit error, as one request over the limit does.
+		// Which trace call passed the shared limit first depends on timing, so every trace call gets the limit error.
 		if batch.refused != nil {
 			if err, _ := batch.refused.Load().(error); err != nil {
 				for i, msg := range calls {
@@ -392,7 +387,7 @@ func (h *handler) handleMsg(msg *jsonrpcMessage, stream *jsonstream.Stream, done
 	}
 	h.startCallProc(func(cp *callProc) {
 		if isTraceCall(msg) {
-			held := new(heldToken) // The token of TakeUntilAnswered, given back once the message is answered
+			held := new(heldToken)
 			defer held.release()
 			cp.ctx = context.WithValue(cp.ctx, heldKey{}, held)
 			if stream == nil {
