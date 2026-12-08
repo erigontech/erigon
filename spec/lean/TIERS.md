@@ -393,6 +393,32 @@ Where a requirement has a local fallback, the fallback is named, because a
 requirement that waits on a protocol feature when it did not have to is the
 expensive kind of mistake.
 
+**Why they are worth reading at all: the archive needs no EIP of its own.**
+Both are *general-purpose* primitives whose motivating users are elsewhere —
+privacy applications publishing tree roots and sharing a sender. The archive can
+ride them. That matters more while the design is still experimental than it
+would later:
+
+- **No standards process gates the archive.** We are not shepherding a proposal
+  and not waiting on our own.
+- **The design can keep moving.** A change to how the archive anchors a decision
+  is a change to our code, not to the protocol.
+- **Someone else carries the primitive.** It is specified, scrutinised and
+  maintained by people who need it for other reasons, so it is not
+  archive-specific machinery that only we exercise.
+
+The discipline that keeps the advantage: **use them as given.** The moment the
+archive wants a change to EIP-8272 or EIP-8250 for its own sake, the advantage
+is gone and we are proposing a protocol change after all — so treat that wish
+as a signal to reconsider the design rather than the EIP.
+
+And the staging follows from it. Build the local mechanisms now — tally
+enforcement of one vote per issuer, signed vote bundles for portability — so a
+**demonstrable archive exists before either EIP lands**, and substitute the
+on-chain mechanism when it does. The local path is not a stopgap to be thrown
+away; it is what makes the demonstration possible, and what keeps the archive
+honest if the drafts change or stall.
+
 #### An on-chain anchor for the recent decision
 
 [EIP-8272](https://eips.ethereum.org/EIPS/eip-8272), *Recent Roots for Frame
