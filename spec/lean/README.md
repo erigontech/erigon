@@ -150,6 +150,14 @@ and its use, and some vocabulary. The toolchain is pinned to the same version,
 `v4.36.0`, which keeps the option of alignment open and stops `stable` drifting
 under the proofs.
 
+## Vocabulary
+
+[`VOCABULARY.md`](VOCABULARY.md) fixes the terms that carry more than one
+meaning. Writing it found three collisions: **canonical** and **binding** clash
+with established Ethereum usage, and **retire** means opposite things in the set
+lifecycle (destroy a superseded set) and in Erigon's code (`BlockRetire`,
+`retire blocks` — produce snapshot files).
+
 ## What is deliberately not modelled
 
 - Bytes, compression, paths and versions. A coordinate is a kind and a range.
