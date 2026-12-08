@@ -54,7 +54,7 @@ const (
 	mempoolWarmupInterval = 250 * time.Millisecond
 	mempoolWarmupMaxTxs   = 20_000
 
-	mempoolWarmupPrecompileGas = 500_000
+	mempoolWarmupPrecompileGas = 300_000
 )
 
 // mempoolWarmupMaxBranchPaths bounds the account and storage paths a pass walks in the v3 trie, since pending transactions choose them.
