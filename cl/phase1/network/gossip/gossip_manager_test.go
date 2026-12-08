@@ -2262,11 +2262,7 @@ func TestForkResubscribeCopiesOldDigestTopicsAfterActivation(t *testing.T) {
 	cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 8, SecondsPerSlot: 1}
 	oldDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
 	newDigest := common.Bytes4{0x12, 0x34, 0x56, 0x78}
-	var current atomic.Value
-	current.Store(oldDigest)
-	clock.EXPECT().CurrentForkDigest().DoAndReturn(func() (common.Bytes4, error) {
-		return current.Load().(common.Bytes4), nil
-	}).AnyTimes()
+	clock.EXPECT().CurrentForkDigest().Return(newDigest, nil).AnyTimes()
 	clock.EXPECT().GetCurrentSlot().Return(uint64(8)).AnyTimes()
 	clock.EXPECT().GetCurrentEpoch().Return(uint64(1)).AnyTimes()
 	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 {
@@ -2275,9 +2271,11 @@ func TestForkResubscribeCopiesOldDigestTopicsAfterActivation(t *testing.T) {
 	clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(newDigest, nil).AnyTimes()
 	gm := NewScoredGossipManagerForTest(t, ctrl, clock, cfg)
 
-	registerTestTopic(t, gm, "registered_before_activation")
-	require.NotNil(t, gm.subscriptions.Get(composeTopic(oldDigest, "registered_before_activation")))
-	current.Store(newDigest)
+	const name = "registered_before_activation"
+	service := &mockService{namesFunc: func() []string { return []string{name} }}
+	subscribed, _, err := gm.addService(GossipService{Service: service, names: service.Names(), validator: gm.newPubsubValidator(service)}, oldDigest)
+	require.NoError(t, err)
+	require.Equal(t, 1, subscribed)
 
-	requireSubscribedEventually(t, gm, composeTopic(newDigest, "registered_before_activation"))
+	requireSubscribedEventually(t, gm, composeTopic(newDigest, name))
 }
