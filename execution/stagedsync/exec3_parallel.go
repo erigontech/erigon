@@ -2765,10 +2765,13 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 		be.blockIO.RecordReads(txVersion, existing)
 	}
 	if !addWrites.IsEmpty() {
-		// Merge finalization writes with existing execution writes.
-		existingWrites := be.blockIO.WriteSet(txVersion.TxIndex)
-		merged := existingWrites.Merge(addWrites)
-		be.blockIO.RecordWrites(txVersion, merged)
+		// Merge finalization writes with existing execution writes. finalize usually
+		// hands back the recorded TxOut itself, which needs no copy.
+		merged := be.blockIO.WriteSet(txVersion.TxIndex)
+		if merged != addWrites {
+			merged = merged.Merge(addWrites)
+			be.blockIO.RecordWrites(txVersion, merged)
+		}
 
 		// Flush the merged writes (including fee changes) so subsequent per-tx
 		// finalizations see the full post-tx state via the versionMap fallback chain.
@@ -2836,7 +2839,6 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 					*stateReader = pe.prevBlockBase(state.NewReaderV3(pe.domainsRead().AsGetter(applyTx)), be.blockNum)
 				}
 			}
-			var ownedWrites *state.WriteSet // a copy this loop made, so it can be extended in place, unlike the worker's TxOut
 			if txTask.ChargesSenderAtValidation(int(txVersion.Incarnation)) {
 				senderWrites, charged, err := chargeSenderAtValidation(txTask, txResult, txVersion, be.blockState.VersionMap, *stateReader)
 				if err != nil {
@@ -2856,13 +2858,11 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				}
 				be.blockIO.RecordReads(txVersion, reads)
 				be.blockState.FlushWrites(senderWrites, false)
-				ownedWrites = be.blockIO.WriteSet(txVersion.TxIndex).Merge(senderWrites)
-				be.blockIO.RecordWrites(txVersion, ownedWrites)
-				be.markReadersDirty(tx, senderWrites)
 				// A charge-at-validation sender's gas debit is not in the worker's TxOut, so
 				// calcFees' coinbase/burnt override (which reads TxOut) would miss it and credit
 				// the fee onto the stale pre-charge balance when the sender is the fee recipient.
-				txResult.TxOut = ownedWrites
+				txResult.TxOut = be.mergeRecordedWrites(txVersion, senderWrites)
+				be.markReadersDirty(tx, senderWrites)
 			}
 			tipWrites, err := txResult.calcFees(taskVer, be.blockState.VersionMap, *stateReader, txTask.Rules())
 			if err != nil {
@@ -2872,11 +2872,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				// Flush the tip as an Estimate; the whole tx is promoted to Done at the
 				// seal point below.
 				be.blockState.FlushWrites(tipWrites, false)
-				if ownedWrites != nil {
-					ownedWrites.MergeFrom(tipWrites)
-				} else {
-					be.blockIO.RecordWrites(txVersion, be.blockIO.WriteSet(txVersion.TxIndex).Merge(tipWrites))
-				}
+				be.mergeRecordedWrites(txVersion, tipWrites)
 				be.markReadersDirty(tx, tipWrites)
 			}
 		}
@@ -2895,6 +2891,19 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 		be.signalCommitted(tx)
 	}
 	return nil, nil
+}
+
+// mergeRecordedWrites merges add into the tx's recorded write-set in place and returns it.
+// Only a tx about to be sealed may do it: the worker's TxOut is the recorded set, and its
+// pool task reads it again only when the tx re-runs, which a sealed tx never does.
+func (be *blockExecutor) mergeRecordedWrites(txVersion state.Version, add *state.WriteSet) *state.WriteSet {
+	ws := be.blockIO.WriteSet(txVersion.TxIndex)
+	if ws == nil {
+		ws = &state.WriteSet{}
+		be.blockIO.RecordWrites(txVersion, ws)
+	}
+	ws.MergeFrom(add)
+	return ws
 }
 
 // signalCommitted advances the commit frontier to tx and wakes exactly the tasks

@@ -27,6 +27,7 @@ type depsTest struct {
 	be           *blockExecutor
 	deliverTx    func(tx, inc int, reads state.ReadSet)
 	accountReads map[common.Address]int
+	roTx         kv.TemporalTx
 }
 
 // tx maps a block-level tx index to its task index: the executor prepends the
@@ -107,7 +108,7 @@ func newTracedDepsTest(t *testing.T, txs types.Transactions, hooks *tracing.Hook
 	require.NoError(t, pe.processRequest(&execRequest{blockNum: 1, blockContext: bc, firstTxNum: 0, initialTxNum: 0, consumers: discardConsumers(16)}, readsTx))
 	be := pe.blockExecutors[1]
 	be.scheduleExecution(pe)
-	d := &depsTest{t: t, pe: pe, be: be, accountReads: readsTx.reads}
+	d := &depsTest{t: t, pe: pe, be: be, accountReads: readsTx.reads, roTx: roTx}
 	d.deliverTx = func(tx, inc int, reads state.ReadSet) {
 		tx = d.tx(tx)
 		resultTask := *be.tasks[tx]
@@ -298,4 +299,46 @@ func TestValidationCreditsOnlyCodelessRecipient(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, ws, "a credit that wraps the balance skipped the empty-account cleanup of a full run")
 	})
+}
+
+// The sender charge and the tip are merged into the worker's TxOut in place, so the
+// recorded write-set stays the worker's set and carries the charge.
+func TestSealedTxRecordsChargeInWorkerWriteSet(t *testing.T) {
+	sender := accounts.InternAddress(common.HexToAddress("0xa0"))
+	recipient := accounts.InternAddress(common.HexToAddress("0xd3"))
+	other := accounts.InternAddress(common.HexToAddress("0xe4"))
+	s := newDepsTest(t, valueTransfers([]accounts.Address{sender}, []accounts.Address{recipient}))
+	s.deliverTx(-1, 0, state.ReadSet{})
+
+	task := *s.be.tasks[s.tx(0)]
+	task.Index = s.tx(0)
+	txOut := &state.WriteSet{}
+	txOut.SetStorage(other, accounts.InternKey(common.Hash{1}), &state.VersionedWrite[uint256.Int]{
+		WriteHeader: state.WriteHeader{Address: other, Path: state.StoragePath, Key: accounts.InternKey(common.Hash{1}), Version: task.Version()},
+		Val:         *uint256.NewInt(7),
+	})
+	s.be.selfLoopFlush(task.Version(), &exec.TxResult{TxOut: txOut}, nil)
+	res := &exec.TxResult{TxTask: &task, TxOut: txOut, ExecutionResult: evmtypes.ExecutionResult{ReceiptGasUsed: 21000}}
+	blockRes, err := s.be.nextResult(context.Background(), s.pe, res, s.roTx)
+	require.NoError(t, err)
+	require.Nil(t, blockRes)
+	require.GreaterOrEqual(t, s.be.coinbaseFlushedUpTo, s.tx(0), "tx 0 was not sealed")
+
+	recorded := s.be.blockIO.WriteSet(0)
+	require.Same(t, txOut, recorded)
+	require.Same(t, txOut, s.be.finalizedResults[s.tx(0)].TxOut)
+	_, ok := recorded.GetStorage(other, accounts.InternKey(common.Hash{1}))
+	require.True(t, ok)
+	balance, ok := recorded.GetBalance(sender)
+	require.True(t, ok)
+	require.Less(t, balance.Val.Uint64(), uint64(1_000_000))
+	nonce, ok := recorded.GetNonce(sender)
+	require.True(t, ok)
+	require.Equal(t, uint64(1), nonce.Val)
+	credit, ok := recorded.GetBalance(recipient)
+	require.True(t, ok)
+	require.Equal(t, uint64(1_000_001), credit.Val.Uint64())
+	v, _, ok := s.be.blockState.VersionMap.ReadBalance(sender, 1)
+	require.True(t, ok)
+	require.Equal(t, balance.Val, v)
 }
