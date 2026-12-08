@@ -955,7 +955,6 @@ func (evm *EVM) callTraceDepth(depth int) int {
 	return depth
 }
 
-// enterFrame records the frame for the trace index and, when traced, emits its enter hooks.
 func (evm *EVM) enterFrame(traced bool, depth int, typ OpCode, from, to accounts.Address, precompile bool, input []byte, startGas mdgas.MdGas, value uint256.Int, code []byte) {
 	evm.TraceFrame(from, to)
 	if traced {
