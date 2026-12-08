@@ -30,7 +30,7 @@ import (
 )
 
 // shortcut: a batch over this budget spills its whole group to etl, upgrade to a per-key spill if mainnet batches reach it.
-const iiGroupRAM = 64 * datasize.MB
+const iiGroupRAM = 32 * datasize.MB
 
 const iiArenaChunk = 64 * datasize.KB
 
