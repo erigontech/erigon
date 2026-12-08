@@ -183,10 +183,20 @@ Two parameters are known to determine the bytes:
 different length - but it does not name the profile, and two profiles can agree
 on length.
 
-What this buys is a self-check that can reach a verdict. Where an entry's
-parameters match what the node used, a root mismatch is a genuine divergence
-and worth halting on. Where they differ, the comparison does not apply and the
-node knows to fetch rather than to alarm.
+What this buys is a mismatch that is **attributable**. Today the self-check
+sees a root differ and calls it a retire bug, which it has no basis to
+conclude. With the parameters stated it can say which one differs - and every
+answer is a fault, not an excuse:
+
+- parameters agree, roots differ: the content differs. A real divergence.
+- the node's `encoding` differs from the entry's: it is writing bytes the chain
+  does not use, and must adopt the stated profile.
+- the node's `salt` differs from the entry's: there is one salt per chain, so
+  either this node never took the chain's or something published a second one.
+
+None of these is a case for carrying on quietly. The only case with no verdict
+is a file with no advertised root yet, which is the absence of a comparison
+rather than an inapplicable one.
 
 The profile is per entry, not per manifest: a set can hold files written by
 different producers, so a single manifest-wide value would be wrong for some
