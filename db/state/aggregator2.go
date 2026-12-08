@@ -14,6 +14,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
@@ -214,6 +215,14 @@ func (w *workersCfg) unlockEditing() {
 		fn()
 	}
 	w.pending = nil
+}
+
+// CheckChaindataSchema refuses a chaindata whose domain values still have the old keys.
+func CheckChaindataSchema(db kv.RoDB) error {
+	if !kv.HasLegacyDomainVals(db) {
+		return nil
+	}
+	return fmt.Errorf("%s has an older DB schema", db.Path())
 }
 
 func CheckSnapshotsCompatibility(d datadir.Dirs) error {

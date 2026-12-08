@@ -173,6 +173,9 @@ func (m *Migrator) PendingMigrations(tx kv.Tx) ([]Migration, error) {
 }
 
 func (m *Migrator) VerifyVersion(db kv.RwDB, chaindata string) error {
+	if kv.HasLegacyDomainVals(db) {
+		return fmt.Errorf("%s has an older DB schema, try `rm -rf %s` to rebuild it from snapshots", chaindata, chaindata)
+	}
 	if err := db.View(context.Background(), func(tx kv.Tx) error {
 		major, minor, _, ok, err := rawdb.ReadDBSchemaVersion(tx)
 		if err != nil {
