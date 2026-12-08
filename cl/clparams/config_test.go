@@ -587,6 +587,87 @@ func TestHezeForkConfig(t *testing.T) {
 	ApplyMinimalPreset(&minimal)
 }
 
+func TestPQForkSchedule(t *testing.T) {
+	cfg := MainnetBeaconConfig
+	cfg.GloasForkEpoch = 0
+	cfg.HezeForkEpoch = math.MaxUint64
+	cfg.EIP8483ForkEpoch = 3
+	cfg.PQForkEpoch = 5
+	cfg.InitializeForkSchedule()
+
+	require.Equal(t, GloasVersion, cfg.GetCurrentStateVersion(2))
+	require.Equal(t, EIP8483Version, cfg.GetCurrentStateVersion(3))
+	require.Equal(t, PQVersion, cfg.GetCurrentStateVersion(5))
+
+	cfg.PQForkEpoch = 3
+	require.Equal(t, PQVersion, cfg.GetCurrentStateVersion(3))
+}
+
+func TestBuiltinConfigsLeavePQUnscheduled(t *testing.T) {
+	for network, cfg := range BeaconConfigs {
+		require.Equal(t, uint64(math.MaxUint64), cfg.EIP8483ForkEpoch, network)
+		require.Equal(t, uint64(math.MaxUint64), cfg.PQForkEpoch, network)
+	}
+}
+
+func TestPQConfigKeys(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	yamlContent := `
+EIP8483_FORK_VERSION: 0x12345678
+PQ_FORK_VERSION: 0x87654321
+UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY: 16384
+AGGREGATION_CUTOFF_BPS: 4000
+AGGREGATE_DUE_BPS_PQ: 6000
+AGGREGATOR_DELAY_BPS: 500
+X_MAX_COMMITTEE_COUNT_PER_SLOT: 16
+X_COMMITTEE_COUNTS: [1, 2, 4, 8, 16]
+ATTESTATION_SUBNET_COUNT_PQ: 16
+MAX_COMMITTEES_PER_SLOT_PQ: 16
+MIN_ATTESTATION_INCLUSION_DELAY_PQ: 2
+MAX_STARK_PROOF_SIZE: 1048576
+MAX_ATTESTATIONS_PQ: 16
+MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD: 64
+MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD: 4
+PREREGISTRATIONS_LIMIT: 524288
+PREREGISTRATION_EXPIRY_EPOCHS: 8192
+MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: 16
+MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ: 1055231
+MAX_ATTESTER_SLASHING_SIZE_PQ: 2621720
+MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ: 199240
+MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: 1024
+MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: 16
+`
+	require.NoError(t, os.WriteFile(configPath, []byte(yamlContent), 0o644))
+
+	cfg, _, err := CustomConfig(configPath)
+	require.NoError(t, err)
+	require.Equal(t, ConfigForkVersion(0x12345678), cfg.EIP8483ForkVersion)
+	require.Equal(t, ConfigForkVersion(0x87654321), cfg.PQForkVersion)
+	require.Equal(t, uint64(math.MaxUint64), cfg.EIP8483ForkEpoch)
+	require.Equal(t, uint64(math.MaxUint64), cfg.PQForkEpoch)
+	require.Equal(t, uint64(16384), cfg.UnregisteredValidatorWithdrawabilityDelay)
+	require.Equal(t, uint64(4000), cfg.AggregationCutoffBps)
+	require.Equal(t, uint64(6000), cfg.AggregateDueBpsPq)
+	require.Equal(t, uint64(500), cfg.AggregatorDelayBps)
+	require.Equal(t, uint64(16), cfg.XMaxCommitteeCountPerSlot)
+	require.Equal(t, []uint64{1, 2, 4, 8, 16}, cfg.XCommitteeCounts)
+	require.Equal(t, uint64(16), cfg.AttestationSubnetCountPq)
+	require.Equal(t, uint64(16), cfg.MaxCommitteesPerSlotPq)
+	require.Equal(t, uint64(2), cfg.MinAttestationInclusionDelayPq)
+	require.Equal(t, uint64(1048576), cfg.MaxStarkProofSize)
+	require.Equal(t, uint64(16), cfg.MaxAttestationsPq)
+	require.Equal(t, uint64(64), cfg.MaxValidatorPreregistrationRequestsPerPayload)
+	require.Equal(t, uint64(4), cfg.MaxBuilderPreregistrationRequestsPerPayload)
+	require.Equal(t, uint64(524288), cfg.PreregistrationsLimit)
+	require.Equal(t, uint64(8192), cfg.PreregistrationExpiryEpochs)
+	require.Equal(t, uint64(16), cfg.MaxVoluntaryExitRequestsPerPayload)
+	require.Equal(t, uint64(1055231), cfg.MaxSignedAggregateAndProofSizePq)
+	require.Equal(t, uint64(2621720), cfg.MaxAttesterSlashingSizePq)
+	require.Equal(t, uint64(199240), cfg.MaxSignedExecutionPayloadBidSizePq)
+	require.Equal(t, uint64(1024), cfg.MaxValidatorPqRegistrationRequestsPerPayload)
+	require.Equal(t, uint64(16), cfg.MaxBuilderPqRegistrationRequestsPerPayload)
+}
+
 func TestHezeForkSchedule(t *testing.T) {
 	cfg := MainnetBeaconConfig
 	cfg.AltairForkEpoch = 0
