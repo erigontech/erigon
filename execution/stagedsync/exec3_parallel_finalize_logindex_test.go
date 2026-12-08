@@ -236,8 +236,8 @@ func TestParallelBlockEndLogsCountEachSyscallOnce(t *testing.T) {
 	require.Equal(t, []uint64{logIndexFinalTxNum}, indexedTxNums(t, rwTx, kv.LogTopicIdx, logIndexTopic[:]))
 }
 
-// A tx charged at validation records one copy of its writes, kept by TxOut as well, and
-// the worker's own write-set stays free of the sender charge and the tip.
+// A tx charged at validation records the worker's write-set, kept by TxOut as well, with
+// the sender charge and the tip merged into it in place.
 func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 	db := newResumeTestDB(t)
 	sender := senderIsCoinbaseKey.rawAddress
@@ -299,7 +299,7 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 	require.True(t, tipped, "the tip must be recorded")
 	_, kept := recorded.GetNonce(created)
 	require.True(t, kept, "the worker's writes must be recorded")
-	require.Equal(t, 1, workerWrites.Count(), "the worker's write-set must stay as the worker left it")
+	require.Same(t, workerWrites, recorded, "the worker's write-set must not be copied")
 }
 
 func TestParallelFinalizeSystemCallReadsOverlayHeader(t *testing.T) {
