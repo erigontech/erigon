@@ -52,7 +52,7 @@ func RunStallProbe(ctx context.Context, cfg *Cfg) {
 			switch {
 			case err != nil:
 			case len(blocks) == 0:
-				if previousEmptyPeer != "" && previousEmptyPeer != pid {
+				if previousEmptyPeer != "" && (previousEmptyPeer != pid || onlyPeer(cfg)) {
 					cfg.forkChoice.MarkStallObserved(currentSlot, highestSeen)
 				}
 				emptyPeer = pid
@@ -64,4 +64,11 @@ func RunStallProbe(ctx context.Context, cfg *Cfg) {
 		previousSlot = currentSlot
 		previousHighestSeen = highestSeen
 	}
+}
+
+// onlyPeer reports whether the node has at most one peer: it cannot sample a second one, so two empty
+// replies in a row from that peer are the only stall evidence it can get.
+func onlyPeer(cfg *Cfg) bool {
+	n, err := cfg.rpc.Peers()
+	return err == nil && n <= 1
 }

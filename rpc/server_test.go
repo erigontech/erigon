@@ -93,7 +93,7 @@ func runTestScript(t *testing.T, file string, logger log.Logger) {
 
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
-	go server.ServeCodec(NewCodec(serverConn), 0)
+	go server.ServeCodec(NewCodec(serverConn))
 	readbuf := bufio.NewReader(clientConn)
 	for line := range strings.SplitSeq(string(content), "\n") {
 		line = strings.TrimSpace(line)

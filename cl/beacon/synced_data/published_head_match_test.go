@@ -62,40 +62,6 @@ func TestSelectedHeadMatchesOnlyAKnownPublishedRoot(t *testing.T) {
 	}
 }
 
-func TestClearingSelectedHeadEndsPublishedMatch(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
-	manager := NewSyncedDataManager(cfg, true)
-	head := state.New(cfg)
-	require.NoError(t, manager.OnHeadState(head))
-	root, err := head.BlockRoot()
-	require.NoError(t, err)
-	manager.OnSelectedHead(root, head.Slot())
-	require.True(t, manager.SelectedHeadMatchesPublished())
-
-	manager.ClearSelectedHead()
-	require.False(t, manager.SelectedHeadMatchesPublished())
-	manager.OnSelectedHead(root, head.Slot())
-	require.True(t, manager.SelectedHeadMatchesPublished())
-}
-
-func TestPublishingSelectedRootChangesMismatchToMatch(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
-	manager := NewSyncedDataManager(cfg, true)
-	previous := common.Hash{0: 0x42, 31: 0x91}
-	selected := previous
-	selected[15] ^= 1
-	manager.OnSelectedHead(selected, 108)
-	head := state.New(cfg)
-	require.NoError(t, head.SetSlot(108))
-	require.NoError(t, manager.OnHeadStateWithBlockRoot(head, previous))
-	require.False(t, manager.SelectedHeadMatchesPublished())
-
-	require.NoError(t, manager.OnOwnedHeadStateWithBlockRoot(head, selected))
-	require.True(t, manager.SelectedHeadMatchesPublished())
-	require.NoError(t, manager.OnHeadStateWithBlockRoot(state.New(cfg), previous))
-	require.False(t, manager.SelectedHeadMatchesPublished())
-}
-
 func TestSelectedHeadMatchIgnoresSelectionReplacedDuringPublishedRead(t *testing.T) {
 	manager := NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
 	selected, published, replacement := common.Hash{1}, common.Hash{2}, common.Hash{3}

@@ -972,7 +972,7 @@ func TestUnpricedBlobsIgnoreBlobBaseFeeOverride(t *testing.T) {
 
 	require.Equal(t, zeroWord, callDebugTraceCall(t, c.debugAPI(), args, overrides))
 
-	result, err := newTestEthAPIWithFilters(t, c.m).Call(context.Background(), args, nil, nil, overrides)
+	result, err := ethCall(newTestEthAPIWithFilters(t, c.m), context.Background(), args, nil, nil, overrides)
 	require.NoError(t, err)
 	require.Equal(t, zeroWord, result.String())
 }

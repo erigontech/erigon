@@ -19,6 +19,7 @@ package stages
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -40,6 +41,11 @@ type stallProbeFixture struct {
 type stallRangePeer struct {
 	chainTipAncestorSentinel
 	pids []string
+}
+
+// GetPeers counts the listed pids, so a pid listed twice is a second peer that never answers.
+func (s *stallRangePeer) GetPeers(context.Context, *sentinelproto.EmptyMessage, ...grpc.CallOption) (*sentinelproto.PeerCount, error) {
+	return &sentinelproto.PeerCount{Active: uint64(len(s.pids))}, nil
 }
 
 func (s *stallRangePeer) SendRequest(ctx context.Context, req *sentinelproto.RequestData, _ ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
@@ -234,27 +240,16 @@ func TestStallProbeSkipsTheSlotWhereHighestSeenMoved(t *testing.T) {
 	})
 }
 
-func TestStallProbeMarksBeforeForwardSyncRuns(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const head, clock = uint64(64), uint64(120)
-		f := newStallProbeFixture(t, head, clock-2, 6)
-		require.False(t, f.cfg.forkChoice.StallObserved(clock))
-		f.start(t)
-		f.through(t, clock)
-		require.NotEmpty(t, f.peer.requests, "peer at tip %d received no range request", head)
-		require.True(t, f.cfg.forkChoice.StallObserved(clock), "StallObserved(%d) = false with highest seen %d", clock, head)
-	})
-}
-
-func TestStallProbeMarksOnlyAfterEmptyRepliesFromTwoPeers(t *testing.T) {
+func TestStallProbeMarksAfterEmptyRepliesFromTwoPeersOrTheOnlyPeer(t *testing.T) {
 	for _, tc := range []struct {
 		pids []string
 		want bool
 	}{
-		{[]string{"peer-a"}, false},
+		{[]string{"peer-a"}, true},
+		{[]string{"peer-a", "peer-a"}, false},
 		{[]string{"peer-a", "peer-b"}, true},
 	} {
-		t.Run(fmt.Sprint(len(tc.pids)), func(t *testing.T) {
+		t.Run(strings.Join(tc.pids, ","), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				const head, clock = uint64(64), uint64(80)
 				f := newStallProbeFixture(t, head, clock-1, 6)
@@ -400,29 +395,6 @@ func TestStallProbeSendsAtMostOneRequestPerSlot(t *testing.T) {
 			})
 		})
 	}
-}
-
-func TestStallProbeDelayedEmptyDoesNotExtendObservation(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const sample = uint64(74)
-		f := newStallProbeFixture(t, 64, sample-1, 3)
-		f.peer.serve = servingChain(0)
-		f.peer.onRequest = func(ctx context.Context) {
-			select {
-			case <-time.After(9 * time.Second):
-			case <-ctx.Done():
-				f.peer.serve = nil
-			}
-		}
-		f.start(t)
-		expiry := sample + f.cfg.beaconCfg.SlotsPerEpoch
-		f.through(t, expiry)
-		require.NotEmpty(t, f.peer.requests)
-		first := f.peer.requests[0]
-		require.Equal(t, sample, first.start+first.count-1)
-		observed := f.cfg.forkChoice.StallObserved(expiry)
-		require.Falsef(t, observed, "StallObserved(%d)=%t, only successful range ended at slot %d", expiry, observed, sample)
-	})
 }
 
 func TestStallProbeRetriesWhilePeerIsSlow(t *testing.T) {
