@@ -49,10 +49,12 @@ type Limits struct {
 	// apart, those of its last proof. WitnessItems also bounds the trie
 	// nodes a block's execution decodes.
 	Blocks, Bytes, WitnessItems uint64
-	// Sessions bounds the sessions held, bound to a stream or retained;
-	// Retain is how long one is retained after its stream ends.
-	Sessions int
-	Retain   time.Duration
+	// Sessions bounds the sessions held, bound to a stream or retained, and
+	// SessionsSize the bytes of their blocks; Retain is how long one is
+	// retained after its stream ends.
+	Sessions     int
+	SessionsSize uint64
+	Retain       time.Duration
 	// Workers bounds the blocks executing at once.
 	Workers int
 	// Idle bounds each wait for the client, to send a frame or to take a
@@ -64,8 +66,9 @@ type Limits struct {
 }
 
 // DefaultLimits are the proof-signer SPEC's defaults, with control-RPC
-// SPEC §5's sessions and workers.
-var DefaultLimits = Limits{Blocks: 512, Bytes: 512 << 20, WitnessItems: 1_000_000, Sessions: 64, Retain: 10 * time.Minute, Workers: 4, Idle: 120 * time.Second, Request: 600 * time.Second}
+// SPEC §5's workers. SessionsSize holds Sessions sessions of two windows of
+// Bytes each.
+var DefaultLimits = Limits{Blocks: 512, Bytes: 512 << 20, WitnessItems: 1_000_000, Sessions: 4, SessionsSize: 4 << 30, Retain: 10 * time.Minute, Workers: 4, Idle: 120 * time.Second, Request: 600 * time.Second}
 
 // maxRequestMessage caps a decoded request whatever Bytes allows, maxReply a
 // reply (proof-signer SPEC §4.1), well within the composer's 64 KiB frames
@@ -131,7 +134,7 @@ func New(ctx context.Context, cfg Config) (*Service, error) {
 		return nil, errors.New("attester: no L1 to check a window's parent against")
 	case cfg.ProofSystem == (common.Address{}) || cfg.VKey == (common.Hash{}):
 		return nil, errors.New("attester: proof system and verification key must be nonzero")
-	case cfg.Limits.Blocks == 0 || cfg.Limits.Bytes == 0 || cfg.Limits.WitnessItems == 0 || cfg.Limits.Sessions <= 0 || cfg.Limits.Retain <= 0 ||
+	case cfg.Limits.Blocks == 0 || cfg.Limits.Bytes == 0 || cfg.Limits.WitnessItems == 0 || cfg.Limits.Sessions <= 0 || cfg.Limits.SessionsSize == 0 || cfg.Limits.Retain <= 0 ||
 		cfg.Limits.Workers <= 0 || cfg.Limits.Idle <= 0 || cfg.Limits.Request <= 0:
 		return nil, errors.New("attester: every limit must be nonzero")
 	}
@@ -460,12 +463,13 @@ func (a *attachment) block(ctx context.Context, f *provepb.ClientFrame, b *prove
 	}
 	n := w.GetNumber()
 	s, sess := a.svc, a.sess
+	h := held{frame: w, size: uint64(proto.Size(w)), items: uint64(len(w.Witness.State) + len(w.Witness.Codes) + len(w.Witness.Keys) + len(w.Witness.Headers))}
 	var (
 		tip               uint64
 		tipHash, tipRoot  common.Hash
 		prev              held
 		repeated, extends bool
-		used              usage
+		full              error
 	)
 	s.locked(func() {
 		tip, tipHash, tipRoot = sess.tip()
@@ -474,7 +478,7 @@ func (a *attachment) block(ctx context.Context, f *provepb.ClientFrame, b *prove
 		if repeated = n > sess.anchorNumber && n <= tip; repeated {
 			prev = *sess.at(n)
 		} else if extends {
-			used = sess.usage(sess.unproved(), tip)
+			full = s.admit(sess, h)
 		}
 	})
 	switch {
@@ -487,11 +491,8 @@ func (a *attachment) block(ctx context.Context, f *provepb.ClientFrame, b *prove
 		return a.reject(f, true, refuse(codes.InvalidArgument, "block %d contradicts the validated one", n))
 	case !extends:
 		return a.reject(f, true, refuse(codes.FailedPrecondition, "block %d does not extend the validated prefix at %d", n, tip))
-	}
-	h := held{frame: w, size: uint64(proto.Size(w)), items: uint64(len(w.Witness.State) + len(w.Witness.Codes) + len(w.Witness.Keys) + len(w.Witness.Headers))}
-	l := s.limits
-	if used.blocks+1 > l.Blocks || used.bytes+h.size > l.Bytes || used.items+h.items > l.WitnessItems {
-		return a.reject(f, true, refuse(codes.ResourceExhausted, "session limits: %d blocks, %d bytes, %d witness items", l.Blocks, l.Bytes, l.WitnessItems))
+	case full != nil:
+		return a.reject(f, true, full)
 	}
 	c, err := a.execute(ctx, w, tipHash, tipRoot)
 	if err != nil {
@@ -502,7 +503,11 @@ func (a *attachment) block(ctx context.Context, f *provepb.ClientFrame, b *prove
 	}
 	h.checked = c
 	// Only the bound stream extends the session: its tip is still c's parent.
+	// Other sessions grew meanwhile.
 	if err := a.bound(func() error {
+		if err := s.admit(sess, h); err != nil {
+			return err
+		}
 		sess.blocks = append(sess.blocks, h)
 		return nil
 	}); err != nil {

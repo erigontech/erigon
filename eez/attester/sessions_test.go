@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -383,4 +384,70 @@ func TestLastBlockHasNoChild(t *testing.T) {
 	r, _ := a.handle(t.Context(), f)
 	require.Equal(t, int32(codes.FailedPrecondition), r.GetRejected().GetCode(), "%v", r)
 	require.Equal(t, uint64(math.MaxUint64), r.GetRejected().GetValidatedThrough())
+}
+
+// TestSessionsSize: a block past Limits.SessionsSize evicts the session
+// retained longest, and is refused while every other session is bound.
+func TestSessionsSize(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-outbound-630")
+	limits := DefaultLimits
+	limits.SessionsSize = 2 * uint64(proto.Size(w.frame(0)))
+	svc := newService(t, w, limits)
+	a, b := streamOf(t, svc, ""), streamOf(t, svc, "")
+	first, _ := a.handle(t.Context(), w.begin(t))
+	second, _ := b.handle(t.Context(), w.begin(t))
+	for _, s := range []struct {
+		a     *attachment
+		ready *provepb.ServerFrame
+	}{{a, first}, {b, second}} {
+		r, _ := s.a.handle(t.Context(), w.block(s.ready.SessionId, 1, 2, 0))
+		require.NotNil(t, r.GetValidated(), "%v", r)
+	}
+	r, _ := b.handle(t.Context(), w.block(second.SessionId, 1, 3, 1))
+	require.Equal(t, int32(codes.ResourceExhausted), r.GetRejected().GetCode(), "%v", r)
+	require.Equal(t, w.blocks[0].NumberU64(), r.GetRejected().GetValidatedThrough())
+	a.detach()
+	r, _ = b.handle(t.Context(), w.block(second.SessionId, 1, 4, 1))
+	require.NotNil(t, r.GetValidated(), "%v", r)
+	r, _ = streamOf(t, svc, "").handle(t.Context(), resume(first.SessionId, 5))
+	require.Equal(t, int32(codes.NotFound), r.GetRejected().GetCode(), "the retained session is evicted")
+}
+
+// TestSessionsSizeBoundsConcurrentBlocks: of two blocks the sessions have
+// room for one at a time, both executing at once, one is added.
+func TestSessionsSizeBoundsConcurrentBlocks(t *testing.T) {
+	w := loadWindow(t, "captured-devnet-outbound-630")
+	synctest.Test(t, func(t *testing.T) {
+		limits := DefaultLimits
+		limits.Workers = 2
+		limits.SessionsSize = uint64(proto.Size(w.frame(0)))
+		svc := newService(t, w, limits)
+		for range limits.Workers {
+			svc.workers <- struct{}{}
+		}
+		replies := make(chan *provepb.ServerFrame, 2)
+		for range 2 {
+			a := streamOf(t, svc, "")
+			ready, _ := a.handle(t.Context(), w.begin(t))
+			go func() {
+				r, _ := a.handle(t.Context(), w.block(ready.SessionId, 1, 2, 0))
+				replies <- r
+			}()
+		}
+		synctest.Wait()
+		for range limits.Workers {
+			<-svc.workers
+		}
+		var validated, refused int
+		for range 2 {
+			r := <-replies
+			switch {
+			case r.GetValidated() != nil:
+				validated++
+			case r.GetRejected().GetCode() == int32(codes.ResourceExhausted):
+				refused++
+			}
+		}
+		require.Equal(t, []int{1, 1}, []int{validated, refused})
+	})
 }

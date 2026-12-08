@@ -61,6 +61,13 @@ type held struct {
 // usage is what blocks take of a session's limits.
 type usage struct{ blocks, bytes, items uint64 }
 
+func (u usage) add(h held) usage { return usage{u.blocks + 1, u.bytes + h.size, u.items + h.items} }
+
+// exceeds reports whether u is past a window's limits.
+func (u usage) exceeds(l Limits) bool {
+	return u.blocks > l.Blocks || u.bytes > l.Bytes || u.items > l.WitnessItems
+}
+
 // tip is the last validated block's number, hash and state root.
 func (s *session) tip() (uint64, common.Hash, common.Hash) {
 	if len(s.blocks) == 0 {
@@ -83,7 +90,7 @@ func (s *session) span(from, to uint64) []held {
 func (s *session) usage(from, to uint64) usage {
 	var u usage
 	for _, h := range s.span(from, to) {
-		u.blocks, u.bytes, u.items = u.blocks+1, u.bytes+h.size, u.items+h.items
+		u = u.add(h)
 	}
 	return u
 }
@@ -101,7 +108,7 @@ func (s *session) window(from, to uint64, l Limits) ([]*checked, common.Hash, er
 	case to > tip:
 		return nil, common.Hash{}, refuse(codes.FailedPrecondition, "range %d..%d past the validated block %d", from, to, tip)
 	}
-	if u := s.usage(from, to); u.blocks > l.Blocks || u.bytes > l.Bytes || u.items > l.WitnessItems {
+	if s.usage(from, to).exceeds(l) {
 		return nil, common.Hash{}, refuse(codes.ResourceExhausted, "range %d..%d exceeds a window: %d blocks, %d bytes, %d witness items", from, to, l.Blocks, l.Bytes, l.WitnessItems)
 	}
 	span := s.span(from, to)
@@ -168,11 +175,36 @@ func (s *session) attach(a *attachment) uint64 {
 	return s.epoch
 }
 
-// hold registers sess, evicting the session retained longest when the
-// limit is reached; it reports false when every session is bound. Called
+// hold registers sess, evicting the session retained longest at
+// Limits.Sessions; it reports false when every session is bound. Called
 // with s.mu held.
 func (s *Service) hold(sess *session) bool {
-	if len(s.sessions) >= s.limits.Sessions {
+	if !s.reclaim(func() bool { return len(s.sessions) < s.limits.Sessions }) {
+		return false
+	}
+	s.sessions[sess.id] = sess
+	return true
+}
+
+// admit makes room for h after the tip of sess, within its unproved
+// suffix's limits and, evicting the sessions retained longest, within
+// Limits.SessionsSize. Called with s.mu held.
+func (s *Service) admit(sess *session, h held) error {
+	l := s.limits
+	tip, _, _ := sess.tip()
+	if sess.usage(sess.unproved(), tip).add(h).exceeds(l) {
+		return refuse(codes.ResourceExhausted, "session limits: %d blocks, %d bytes, %d witness items", l.Blocks, l.Bytes, l.WitnessItems)
+	}
+	if !s.reclaim(func() bool { return s.size()+h.size <= l.SessionsSize }) {
+		return expect(codes.ResourceExhausted, "%d bytes of sessions, each bound to a stream", l.SessionsSize)
+	}
+	return nil
+}
+
+// reclaim evicts retained sessions, the one retained longest first, until
+// fits; it reports whether it does. Called with s.mu held.
+func (s *Service) reclaim(fits func() bool) bool {
+	for !fits() {
 		var oldest *session
 		for _, o := range s.sessions {
 			if o.live == nil && (oldest == nil || o.detached.Before(oldest.detached)) {
@@ -184,8 +216,18 @@ func (s *Service) hold(sess *session) bool {
 		}
 		s.retire(oldest, "eez.proof_signer.session_evicted")
 	}
-	s.sessions[sess.id] = sess
 	return true
+}
+
+// size is the bytes of the blocks all sessions hold. Called with s.mu held.
+func (s *Service) size() uint64 {
+	var n uint64
+	for _, sess := range s.sessions {
+		for _, h := range sess.blocks {
+			n += h.size
+		}
+	}
+	return n
 }
 
 // retain keeps sess, whose stream ended, for Retain. Called with s.mu held.
