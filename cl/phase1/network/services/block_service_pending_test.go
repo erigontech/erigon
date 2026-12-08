@@ -71,15 +71,12 @@ func (db *blockDBError) Update(ctx context.Context, f func(kv.RwTx) error) error
 	if db.updateErr != nil && (db.failUpdateAt == 0 || db.updates == db.failUpdateAt) {
 		return db.updateErr
 	}
-	if db.afterUpdate != nil {
-		return db.RwDB.Update(ctx, func(tx kv.RwTx) error {
-			if err := f(tx); err != nil {
-				return err
-			}
-			return db.afterUpdate()
-		})
-	}
-	return db.RwDB.Update(ctx, f)
+	return db.RwDB.Update(ctx, func(tx kv.RwTx) error {
+		if err := f(tx); err != nil || db.afterUpdate == nil {
+			return err
+		}
+		return db.afterUpdate()
+	})
 }
 
 func TestPendingGossipRetainsCanceledDatabaseAttempt(t *testing.T) {
