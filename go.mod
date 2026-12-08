@@ -114,6 +114,7 @@ require (
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1
 	gopkg.in/yaml.v3 v3.0.1
+	leanvm.org/go v0.19.2
 	sigs.k8s.io/yaml v1.6.0
 )
 
