@@ -30,7 +30,13 @@ const (
 	FuluVersion      StateVersion = 6
 	GloasVersion     StateVersion = 7
 	HezeVersion      StateVersion = 8
+
+	HighestStateVersion = HezeVersion
 )
+
+func (v StateVersion) IsHezeLineage() bool {
+	return v == HezeVersion
+}
 
 func (v StateVersion) String() string {
 	switch v {
