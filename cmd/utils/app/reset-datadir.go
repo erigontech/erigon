@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	g "github.com/anacrolix/generics"
 	"github.com/urfave/cli/v3"
@@ -177,7 +178,8 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 }
 
 func getChainNameFromChainData(ctx context.Context, logger log.Logger, chainDataDir string) (_ g.Option[string], err error) {
-	_, err = os.Stat(chainDataDir)
+	// an Accede open of a missing database waits for another process to create it
+	_, err = os.Stat(filepath.Join(chainDataDir, "mdbx.dat"))
 	if err != nil {
 		return
 	}

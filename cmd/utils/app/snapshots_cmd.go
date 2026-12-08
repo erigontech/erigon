@@ -3126,7 +3126,8 @@ func lsDatadir(ctx context.Context, dirs datadir.Dirs, logger log.Logger) error 
 }
 
 func tryOpenChaindata(ctx context.Context, dirs datadir.Dirs, logger log.Logger) (kv.RwDB, string) {
-	if _, err := os.Stat(dirs.Chaindata); err != nil {
+	// an Accede open of a missing database waits for another process to create it
+	if _, err := os.Stat(filepath.Join(dirs.Chaindata, "mdbx.dat")); err != nil {
 		logger.Info("chaindata unavailable, using filesystem-only listing", "reason", err)
 		return nil, ""
 	}
@@ -3971,6 +3972,10 @@ func duCaplinBytes(files []duFileInfo) int64 {
 }
 
 func duChainInfo(ctx context.Context, dirs datadir.Dirs, logger log.Logger) (*chain.Config, string) {
+	if _, err := os.Stat(filepath.Join(dirs.Chaindata, "mdbx.dat")); err != nil {
+		logger.Warn("seg du: chaindata not readable, chain and configured mode unknown", "err", err)
+		return nil, ""
+	}
 	db, err := dbCfg(dbcfg.ChainDB, dirs.Chaindata).Open(ctx)
 	if err != nil {
 		logger.Warn("seg du: chaindata not readable, chain and configured mode unknown", "err", err)
