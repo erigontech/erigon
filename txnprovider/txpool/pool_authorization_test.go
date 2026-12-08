@@ -166,10 +166,12 @@ func TestAuthorizationRecoveryRevalidatesBalance(t *testing.T) {
 
 type stateViewProbe struct {
 	kvcache.Cache
+	views  int
 	onView func()
 }
 
 func (c *stateViewProbe) View(ctx context.Context, tx kv.TemporalTx) (kvcache.CacheView, error) {
+	c.views++
 	view, err := c.Cache.View(ctx, tx)
 	if err == nil && c.onView != nil {
 		callback := c.onView
@@ -324,7 +326,7 @@ func TestRejectedUnwindKeepsPooledTransaction(t *testing.T) {
 			var unwind TxnSlots
 			unwind.Append(rejected, sender[:], false)
 			err = pool.withLockedState(ctx, &unwind, func(_ kv.TemporalTx, view kvcache.CacheView) error {
-				_, addErr := pool.addTxnsOnNewBlock(1, view, &remoteproto.StateChangeBatch{}, unwind, nil)
+				_, addErr := pool.addTxnsOnNewBlock(1, view, &remoteproto.StateChangeBatch{}, unwind, nil, 0)
 				return addErr
 			})
 			require.NoError(t, err)

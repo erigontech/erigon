@@ -33,6 +33,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/c2h5oh/datasize"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
@@ -354,6 +355,9 @@ type InvertedIndexBufferedWriter struct {
 	stepSize   uint64
 	txNumBytes [8]byte
 	name       kv.InvertedIdx
+
+	group    *iiGroup
+	groupRAM datasize.ByteSize
 }
 
 // loadFunc - is analog of etl.Identity, but it signaling to etl - use .Put instead of .AppendDup - to allow duplicates
@@ -364,27 +368,36 @@ func loadFunc(k, v []byte, table etl.CurrentTableReader, next etl.LoadNextFunc) 
 
 // Add - !NotThreadSafe. Must use WalRLock/BatchHistoryWriteEnd
 func (w *InvertedIndexBufferedWriter) Add(key []byte, txNum uint64) error {
-	return w.add(key, key, txNum)
-}
-
-func (w *InvertedIndexBufferedWriter) add(key, indexKey []byte, txNum uint64) error {
 	if w.discard {
 		return nil
 	}
-	binary.BigEndian.PutUint64(w.txNumBytes[:], txNum)
-
-	if err := w.keysCollector().Collect(w.txNumBytes[:], key); err != nil {
-		return err
+	if w.index != nil {
+		binary.BigEndian.PutUint64(w.txNumBytes[:], txNum)
+		if err := w.keysCollector().Collect(w.txNumBytes[:], key); err != nil {
+			return err
+		}
+		return w.index.Collect(key, w.txNumBytes[:])
 	}
-	if w.index == nil {
-		w.index = newWriterCollector(w.filenameBase+".ii.vals", w.tmpdir, w.logger)
+	if len(key) > etl.MaxKeyLen { // the etl path rejects it at Add too
+		return fmt.Errorf("%s: key of %d bytes exceeds %d", w.filenameBase+".ii.vals", len(key), etl.MaxKeyLen)
 	}
-	return w.index.Collect(indexKey, w.txNumBytes[:])
+	if w.group == nil {
+		w.group = &iiGroup{ids: map[string]int32{}}
+	}
+	if w.group.add(key, txNum) <= w.groupRAM.Bytes() {
+		return nil
+	}
+	return w.spillGroup()
 }
 
 func (w *InvertedIndexBufferedWriter) Flush(ctx context.Context, tx kv.RwTx) error {
 	if w.discard {
 		return nil
+	}
+	if w.group != nil {
+		if err := w.flushGroup(ctx, tx); err != nil {
+			return err
+		}
 	}
 	if w.index != nil {
 		if err := w.flushIndex(ctx, tx); err != nil {
@@ -475,11 +488,12 @@ func (w *InvertedIndexBufferedWriter) close() {
 	if w.indexKeys != nil {
 		w.indexKeys.Close()
 	}
+	w.index, w.indexKeys, w.group = nil, nil, nil
 }
 
 func (w *InvertedIndexBufferedWriter) detach() *InvertedIndexBufferedWriter {
 	detached := *w
-	w.index, w.indexKeys = nil, nil
+	w.index, w.indexKeys, w.group = nil, nil, nil
 	return &detached
 }
 
@@ -503,6 +517,7 @@ func (iit *InvertedIndexRoTx) newWriter(db kv.RoDB, tmpdir string, discard bool)
 		stepSize:          iit.stepSize,
 		indexKeysTable:    iit.ii.KeysTable,
 		indexTable:        iit.ii.ValuesTable,
+		groupRAM:          iiGroupRAM,
 	}
 	return w
 }
