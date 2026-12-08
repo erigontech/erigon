@@ -904,8 +904,7 @@ func TestGetHeaderHasProposalDelayTolerance(t *testing.T) {
 		httpClient: &http.Client{Transport: mockRoundTripper(func(r *http.Request) (*http.Response, error) {
 			deadline, ok := r.Context().Deadline()
 			require.True(t, ok)
-			require.False(t, deadline.Before(start.Add(builderHeaderTimeout)), "deadline shorter than the tolerance")
-			require.False(t, deadline.After(time.Now().Add(builderHeaderTimeout)), "deadline longer than the tolerance")
+			require.WithinRange(t, deadline, start.Add(builderHeaderTimeout), time.Now().Add(builderHeaderTimeout))
 			return nil, errors.New("relay unavailable")
 		})},
 		url:          mockUrl,
