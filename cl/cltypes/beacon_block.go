@@ -1051,6 +1051,10 @@ func (b *BeaconBody) GetPayloadHeader() (*Eth1Header, error) {
 	return b.ExecutionPayload.PayloadHeader()
 }
 
+func (b *BeaconBody) GetVRFProof() []byte {
+	return b.VRFProof
+}
+
 func (b *BeaconBody) GetRandaoReveal() common.Bytes96 {
 	return b.RandaoReveal
 }

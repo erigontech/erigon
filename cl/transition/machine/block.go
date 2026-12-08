@@ -80,7 +80,7 @@ func ProcessBlockWithSignatureValidation(impl BlockProcessor, s abstract.BeaconS
 			return fmt.Errorf("processBlock: failed to process execution payload bid: %w", err)
 		}
 		signedBid := body.GetSignedExecutionPayloadBid()
-		if signedBid.Message.BuilderIndex != clparams.BuilderIndexSelfBuild {
+		if signedBid.Message.BuilderIndex != clparams.BuilderIndexSelfBuild && version < clparams.PQVersion {
 			bidSignature, bidMessage, bidPublicKey, err = state.ExecutionPayloadBidSignatureSet(s, signedBid)
 			if err != nil {
 				return fmt.Errorf("processBlock: failed to get execution payload bid signature set: %w", err)
@@ -159,8 +159,8 @@ func ProcessBlockWithSignatureValidation(impl BlockProcessor, s abstract.BeaconS
 		}
 	}
 
-	// 7. process_sync_aggregate
-	if version >= clparams.AltairVersion {
+	// 7. process_sync_aggregate, removed in PQ
+	if version >= clparams.AltairVersion && version < clparams.PQVersion {
 		if err := impl.ProcessSyncAggregate(s, body.GetSyncAggregate()); err != nil {
 			return fmt.Errorf("processBlock: failed to process sync aggregate: %w", err)
 		}
@@ -192,7 +192,7 @@ func ProcessOperations(impl BlockOperationProcessor, s abstract.BeaconState, blo
 		return nil, nil, nil, errors.New("old-style deposits are not allowed after Fulu")
 	}
 	if s.Version() >= clparams.GloasVersion {
-		if err := validateGloasOperationCounts(blockBody, s.BeaconConfig()); err != nil {
+		if err := validateGloasOperationCounts(blockBody, s.BeaconConfig(), s.Version()); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -212,6 +212,11 @@ func ProcessOperations(impl BlockOperationProcessor, s abstract.BeaconState, blo
 	// Process each attestations
 	if err := impl.ProcessAttestations(s, blockBody.GetAttestations(), parentSlot); err != nil {
 		return nil, nil, nil, fmt.Errorf("ProcessAttestation: %w", err)
+	}
+
+	// PQ removes voluntary exits, BLS-to-execution changes and payload attestations from the block
+	if s.Version() >= clparams.PQVersion {
+		return
 	}
 
 	if s.Version() < clparams.FuluVersion {
@@ -284,7 +289,11 @@ func processPayloadAttestations(impl BlockOperationProcessor, s abstract.BeaconS
 	return
 }
 
-func validateGloasOperationCounts(blockBody cltypes.GenericBeaconBody, cfg *clparams.BeaconChainConfig) error {
+func validateGloasOperationCounts(blockBody cltypes.GenericBeaconBody, cfg *clparams.BeaconChainConfig, version clparams.StateVersion) error {
+	attestationsLimit := cfg.MaxAttestationsElectra
+	if version >= clparams.PQVersion {
+		attestationsLimit = cfg.MaxAttestationsPQ
+	}
 	operationCounts := []struct {
 		name  string
 		count int
@@ -292,7 +301,7 @@ func validateGloasOperationCounts(blockBody cltypes.GenericBeaconBody, cfg *clpa
 	}{
 		{"proposer slashings", blockBody.GetProposerSlashings().Len(), cfg.MaxProposerSlashings},
 		{"attester slashings", blockBody.GetAttesterSlashings().Len(), cfg.MaxAttesterSlashingsElectra},
-		{"attestations", blockBody.GetAttestations().Len(), cfg.MaxAttestationsElectra},
+		{"attestations", blockBody.GetAttestations().Len(), attestationsLimit},
 		{"voluntary exits", blockBody.GetVoluntaryExits().Len(), cfg.MaxVoluntaryExits},
 		{"BLS-to-execution changes", blockBody.GetExecutionChanges().Len(), cfg.MaxBlsToExecutionChanges},
 		{"payload attestations", blockBody.GetPayloadAttestations().Len(), cfg.MaxPayloadAttestations},
@@ -318,6 +327,12 @@ func forEachProcess[T solid.EncodableHashableSSZ](
 func processRandao(impl BlockProcessor, s abstract.BeaconState, body cltypes.GenericBeaconBody, block cltypes.GenericBeaconBlock) (sigs [][]byte, msgs [][]byte, pubKeys [][]byte, err error) {
 	// Process RANDAO reveal.
 	proposerIndex := block.GetProposerIndex()
+	if s.Version() >= clparams.PQVersion {
+		if err = impl.ProcessRandao(s, body.GetVRFProof(), proposerIndex); err != nil {
+			return nil, nil, nil, fmt.Errorf("processBlock: failed to process RANDAO reveal: %w", err)
+		}
+		return
+	}
 	randao := body.GetRandaoReveal()
 	epoch := state.Epoch(s)
 	proposer, err := s.ValidatorForValidatorIndex(int(proposerIndex))
@@ -337,7 +352,7 @@ func processRandao(impl BlockProcessor, s abstract.BeaconState, body cltypes.Gen
 		pk := proposer.PublicKey()
 		sigs, msgs, pubKeys = append(sigs, randao[:]), append(msgs, signingRoot[:]), append(pubKeys, pk[:])
 	}
-	if err = impl.ProcessRandao(s, randao, proposerIndex); err != nil {
+	if err = impl.ProcessRandao(s, randao[:], proposerIndex); err != nil {
 		return nil, nil, nil, fmt.Errorf("processBlock: failed to process RANDAO reveal: %w", err)
 	}
 	return

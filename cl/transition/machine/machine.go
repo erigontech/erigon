@@ -57,7 +57,7 @@ type BlockHeaderProcessor interface {
 	ProcessExecutionPayloadBid(s abstract.BeaconState, block cltypes.GenericBeaconBlock) error
 	ProcessParentExecutionPayload(s abstract.BeaconState, block cltypes.GenericBeaconBlock) error
 	ApplyParentExecutionPayload(s abstract.BeaconState, requests *cltypes.ExecutionRequests) error
-	ProcessRandao(s abstract.BeaconState, randao [96]byte, proposerIndex uint64) error
+	ProcessRandao(s abstract.BeaconState, reveal []byte, proposerIndex uint64) error
 	ProcessEth1Data(state abstract.BeaconState, eth1Data *cltypes.Eth1Data) error
 	ProcessSyncAggregate(s abstract.BeaconState, sync *cltypes.SyncAggregate) error
 	// [New in Gloas:EIP7732] ProcessExecutionPayloadEnvelope processes the execution payload envelope, which includes the payload header and the randao reveal

@@ -32,6 +32,7 @@ type GenericBeaconBody interface {
 	HashSSZ() ([32]byte, error)
 	GetPayloadHeader() (*Eth1Header, error)
 	GetRandaoReveal() common.Bytes96
+	GetVRFProof() []byte
 	GetEth1Data() *Eth1Data
 	GetSyncAggregate() *SyncAggregate
 

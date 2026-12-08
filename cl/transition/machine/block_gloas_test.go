@@ -38,7 +38,7 @@ func (*parentSlotProcessor) ProcessExecutionPayloadBid(s abstract.BeaconState, b
 	return nil
 }
 
-func (*parentSlotProcessor) ProcessRandao(abstract.BeaconState, [96]byte, uint64) error {
+func (*parentSlotProcessor) ProcessRandao(abstract.BeaconState, []byte, uint64) error {
 	return nil
 }
 
@@ -160,7 +160,7 @@ func TestProcessOperationsRejectsOversizedGloasLists(t *testing.T) {
 			for range test.limit {
 				test.append(body)
 			}
-			require.NoError(t, validateGloasOperationCounts(body, &cfg))
+			require.NoError(t, validateGloasOperationCounts(body, &cfg, clparams.GloasVersion))
 			test.append(body)
 
 			_, _, _, err := ProcessOperations(noopBlockOperationProcessor{}, s, body, 0)

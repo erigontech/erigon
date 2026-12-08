@@ -285,7 +285,11 @@ func (b *CachingBeaconState) SyncRewards() (proposerReward, participantReward ui
 
 // CommitteeCount returns current number of committee for epoch.
 func (b *CachingBeaconState) CommitteeCount(epoch uint64) uint64 {
-	committeCount := max(min(b.BeaconConfig().MaxCommitteesPerSlot, uint64(
+	maxCommittees := b.BeaconConfig().MaxCommitteesPerSlot
+	if b.Version() >= clparams.PQVersion {
+		maxCommittees = b.BeaconConfig().XMaxCommitteeCountPerSlot
+	}
+	committeCount := max(min(maxCommittees, uint64(
 		len(b.GetActiveValidatorsIndices(epoch)),
 	)/b.BeaconConfig().SlotsPerEpoch/b.BeaconConfig().TargetCommitteeSize), 1)
 	return committeCount
@@ -333,7 +337,13 @@ func (b *CachingBeaconState) GetAttestationParticipationFlagIndicies(
 			}
 			payloadMatch = true
 		} else {
-			slotIndex := parentSlot % b.BeaconConfig().SlotsPerHistoricalRoot
+			blockSlot := parentSlot
+			if b.Version() >= clparams.PQVersion {
+				if blockSlot, err = GetLatestBlockSlot(b, data.Slot, parentSlot); err != nil {
+					return nil, err
+				}
+			}
+			slotIndex := blockSlot % b.BeaconConfig().SlotsPerHistoricalRoot
 			aval := b.GetExecutionPayloadAvailability()
 			payloadAvailable := aval.GetBitAt(int(slotIndex))
 			payloadMatch = (data.CommitteeIndex == 1) == payloadAvailable
@@ -361,7 +371,7 @@ func (b *CachingBeaconState) GetAttestationParticipationFlagIndicies(
 			b.BeaconConfig().TimelyTargetFlagIndex,
 		)
 	}
-	if matchingHead && inclusionDelay == b.BeaconConfig().MinAttestationInclusionDelay {
+	if matchingHead && inclusionDelay == MinAttestationInclusionDelay(b) {
 		participationFlagIndicies = append(
 			participationFlagIndicies,
 			b.BeaconConfig().TimelyHeadFlagIndex,

@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils/bls"
 
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -504,7 +505,11 @@ func (imp *impl) ProcessExecutionPayloadBid(s abstract.BeaconState, block cltype
 		if amount != 0 {
 			return invalidExecutionPayloadBid("processExecutionPayloadBid: self-build bid must have zero value")
 		}
-		if signedBid.Signature != common.Bytes96(bls.InfiniteSignature) {
+		if s.Version() >= clparams.PQVersion {
+			if !bytes.Equal(signedBid.XMSSSignature, make([]byte, clparams.XMSSSignatureSize)) {
+				return invalidExecutionPayloadBid("processExecutionPayloadBid: self-build bid must have zero signature")
+			}
+		} else if signedBid.Signature != common.Bytes96(bls.InfiniteSignature) {
 			return invalidExecutionPayloadBid("processExecutionPayloadBid: self-build bid must have infinite signature")
 		}
 	} else {
@@ -599,28 +604,18 @@ func (imp *impl) ApplyParentExecutionPayload(s abstract.BeaconState, requests *c
 		return errors.New("ApplyParentExecutionPayload: nil execution requests")
 	}
 	cfg := s.BeaconConfig()
-	withdrawalCount, consolidationCount, builderDepositCount, builderExitCount := 0, 0, 0, 0
-	if requests.Withdrawals != nil {
-		withdrawalCount = requests.Withdrawals.Len()
-	}
-	if requests.Consolidations != nil {
-		consolidationCount = requests.Consolidations.Len()
-	}
-	if requests.BuilderDeposits != nil {
-		builderDepositCount = requests.BuilderDeposits.Len()
-	}
-	if requests.BuilderExits != nil {
-		builderExitCount = requests.BuilderExits.Len()
-	}
 	requestCounts := []struct {
 		name  string
 		count int
 		limit uint64
 	}{
-		{"withdrawal", withdrawalCount, cfg.MaxWithdrawalRequestsPerPayload},
-		{"consolidation", consolidationCount, cfg.MaxConsolidationRequestsPerPayload},
-		{"builder deposit", builderDepositCount, cfg.MaxBuilderDepositRequestsPerPayload},
-		{"builder exit", builderExitCount, cfg.MaxBuilderExitRequestsPerPayload},
+		{"withdrawal", requests.Withdrawals.Len(), cfg.MaxWithdrawalRequestsPerPayload},
+		{"consolidation", requests.Consolidations.Len(), cfg.MaxConsolidationRequestsPerPayload},
+		{"builder deposit", requests.BuilderDeposits.Len(), cfg.MaxBuilderDepositRequestsPerPayload},
+		{"builder exit", requests.BuilderExits.Len(), cfg.MaxBuilderExitRequestsPerPayload},
+		{"validator preregistration", requests.ValidatorPreregistrations.Len(), cfg.MaxValidatorPreregistrationRequestsPerPayload},
+		{"builder preregistration", requests.BuilderPreregistrations.Len(), cfg.MaxBuilderPreregistrationRequestsPerPayload},
+		{"voluntary exit", requests.VoluntaryExits.Len(), cfg.MaxVoluntaryExitRequestsPerPayload},
 	}
 	for _, requestCount := range requestCounts {
 		if uint64(requestCount.count) > requestCount.limit {
@@ -743,14 +738,8 @@ func (imp *impl) ProcessParentExecutionPayload(s abstract.BeaconState, block clt
 
 	if isParentBlockEmpty {
 		// Parent was EMPTY or genesis: assert no requests
-		if parentExecutionRequests != nil {
-			if (parentExecutionRequests.Deposits != nil && parentExecutionRequests.Deposits.Len() > 0) ||
-				(parentExecutionRequests.Withdrawals != nil && parentExecutionRequests.Withdrawals.Len() > 0) ||
-				(parentExecutionRequests.Consolidations != nil && parentExecutionRequests.Consolidations.Len() > 0) ||
-				(parentExecutionRequests.BuilderDeposits != nil && parentExecutionRequests.BuilderDeposits.Len() > 0) ||
-				(parentExecutionRequests.BuilderExits != nil && parentExecutionRequests.BuilderExits.Len() > 0) {
-				return errors.New("ProcessParentExecutionPayload: parent was empty but parent_execution_requests is not empty")
-			}
+		if parentExecutionRequests != nil && !parentExecutionRequests.IsEmpty() {
+			return errors.New("ProcessParentExecutionPayload: parent was empty but parent_execution_requests is not empty")
 		}
 		return nil
 	}
@@ -1124,7 +1113,8 @@ func (imp *impl) ProcessAttestations(
 		return err
 	}
 	var valid bool
-	if imp.FullValidation {
+	// From PQ, attestations carry no signature.
+	if imp.FullValidation && s.Version() < clparams.PQVersion {
 		start := time.Now()
 		valid, err = verifyAttestations(s, attestations, attestingIndiciesSet)
 		if err != nil {
@@ -1427,7 +1417,7 @@ func IsAttestationApplicable(s abstract.BeaconState, attestation *solid.Attestat
 		return errors.New("ProcessAttestation: attestation slot not in range")
 	}
 	if s.Version() >= clparams.DenebVersion &&
-		data.Slot+beaconConfig.MinAttestationInclusionDelay > stateSlot {
+		data.Slot+state.MinAttestationInclusionDelay(s) > stateSlot {
 		return errors.New("ProcessAttestation: attestation slot not in range")
 	}
 	cIndex := data.CommitteeIndex
@@ -1570,15 +1560,25 @@ func (imp *impl) ProcessBlockHeader(s abstract.BeaconState, slot, proposerIndex 
 	return nil
 }
 
-func (imp *impl) ProcessRandao(s abstract.BeaconState, randao [96]byte, proposerIndex uint64) error {
+// ProcessRandao mixes the reveal into the current RANDAO mix. The reveal is a BLS signature before PQ and a VRF
+// proof from PQ, where the mix takes the revealed secret (the first chunk of the proof).
+func (imp *impl) ProcessRandao(s abstract.BeaconState, reveal []byte, proposerIndex uint64) error {
 	epoch := state.Epoch(s)
 	randaoMixes := s.GetRandaoMixes(epoch)
-	randaoHash := crypto.Sha256(randao[:])
+	index := int(epoch % s.BeaconConfig().EpochsPerHistoricalVector)
+	if s.Version() >= clparams.PQVersion {
+		if len(reveal) != clparams.VRFProofSize {
+			return fmt.Errorf("ProcessRandao: VRF proof has %d bytes, want %d", len(reveal), clparams.VRFProofSize)
+		}
+		domain := s.BeaconConfig().DomainRandao
+		return s.SetRandaoMixAt(index, crypto.Sha256(randaoMixes[:], reveal[:length.Hash], domain[:]))
+	}
+	randaoHash := crypto.Sha256(reveal)
 	mix := [32]byte{}
 	for i := range mix {
 		mix[i] = randaoMixes[i] ^ randaoHash[i]
 	}
-	return s.SetRandaoMixAt(int(epoch%s.BeaconConfig().EpochsPerHistoricalVector), mix)
+	return s.SetRandaoMixAt(index, mix)
 }
 
 func (imp *impl) ProcessEth1Data(state abstract.BeaconState, eth1Data *cltypes.Eth1Data) error {

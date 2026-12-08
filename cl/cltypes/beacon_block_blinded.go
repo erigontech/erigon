@@ -541,6 +541,10 @@ func (b *BlindedBeaconBody) GetPayloadHeader() (*Eth1Header, error) {
 	return b.ExecutionPayload, nil
 }
 
+func (b *BlindedBeaconBody) GetVRFProof() []byte {
+	return nil
+}
+
 func (b *BlindedBeaconBody) GetRandaoReveal() common.Bytes96 {
 	return b.RandaoReveal
 }

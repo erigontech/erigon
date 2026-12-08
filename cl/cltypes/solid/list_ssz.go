@@ -350,6 +350,9 @@ func (l *ListSSZ[T]) Range(fn func(index int, value T, length int) bool) {
 }
 
 func (l *ListSSZ[T]) Len() int {
+	if l == nil {
+		return 0
+	}
 	return len(l.list)
 }
 

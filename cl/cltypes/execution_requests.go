@@ -121,6 +121,12 @@ func (e *ExecutionRequests) schema() []any {
 	return s
 }
 
+func (e *ExecutionRequests) IsEmpty() bool {
+	return e.Deposits.Len() == 0 && e.Withdrawals.Len() == 0 && e.Consolidations.Len() == 0 &&
+		e.BuilderDeposits.Len() == 0 && e.BuilderExits.Len() == 0 && e.ValidatorPreregistrations.Len() == 0 &&
+		e.BuilderPreregistrations.Len() == 0 && e.VoluntaryExits.Len() == 0
+}
+
 func progressiveRequestDecodeLimit(bytesPerElement int) int {
 	return int(clparams.MaxChunkSize) / bytesPerElement
 }

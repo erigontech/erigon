@@ -76,7 +76,7 @@ func (blockSignatureProcessor) ApplyParentExecutionPayload(abstract.BeaconState,
 	return nil
 }
 
-func (blockSignatureProcessor) ProcessRandao(abstract.BeaconState, [96]byte, uint64) error {
+func (blockSignatureProcessor) ProcessRandao(abstract.BeaconState, []byte, uint64) error {
 	return nil
 }
 
