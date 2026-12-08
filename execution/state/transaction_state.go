@@ -50,13 +50,6 @@ import (
 
 var _ evmtypes.TransactionState = new(TransactionState) // compile-time interface-check
 
-// mxRelativeCreditsRecorded counts blind relative balance credits (a credit that read no balance);
-// mxBalanceFlips counts flips of a pending relative credit to absolute on a later read in the same tx.
-var (
-	mxRelativeCreditsRecorded = metrics.NewCounter("exec_relative_credits_recorded")
-	mxBalanceFlips            = metrics.NewCounter("exec_balance_flips")
-)
-
 type revision struct {
 	id           int
 	journalIndex int
@@ -764,14 +757,6 @@ func (ts *TransactionState) emptyFromWarmReads(addr accounts.Address) (empty, ok
 	if !ok || !warmSource(account.Source) || account.Val == nil || account.Val.IsNil() {
 		return false, false
 	}
-	var codeHash VersionedRead[accounts.CodeHash]
-	var hasCodeHash bool
-	if ts.relativeCreditsOn {
-		codeHash, hasCodeHash = ts.warmCodeHash(addr)
-		if hasCodeHash && !codeHash.Val.IsEmpty() {
-			return false, true
-		}
-	}
 	balance, hasBalance := ts.reads.GetBalance(addr)
 	hasBalance = hasBalance && warmSource(balance.Source)
 	if hasBalance && !balance.Val.IsZero() {
@@ -782,11 +767,9 @@ func (ts *TransactionState) emptyFromWarmReads(addr accounts.Address) (empty, ok
 	if hasNonce && nonce.Val != 0 {
 		return false, true
 	}
-	if !ts.relativeCreditsOn {
-		codeHash, hasCodeHash = ts.warmCodeHash(addr)
-		if hasCodeHash && !codeHash.Val.IsEmpty() {
-			return false, true
-		}
+	codeHash, hasCodeHash := ts.warmCodeHash(addr)
+	if hasCodeHash && !codeHash.Val.IsEmpty() {
+		return false, true
 	}
 	if !hasBalance || !hasNonce || !hasCodeHash {
 		return false, false
