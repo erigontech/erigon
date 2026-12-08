@@ -122,14 +122,14 @@ func (a *ApiHandler) PostEthV1ValidatorDutiesPtc(w http.ResponseWriter, r *http.
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest,
 			fmt.Errorf("invalid request body: %w", err))
 	}
-	validatorIndices := make([]uint64, 0, len(idxsStr))
+	requestedSet := make(map[uint64]struct{})
 	for _, s := range idxsStr {
 		idx, err := strconv.ParseUint(s, 10, 64)
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest,
 				fmt.Errorf("invalid validator index %q: %w", s, err))
 		}
-		validatorIndices = append(validatorIndices, idx)
+		requestedSet[idx] = struct{}{}
 	}
 
 	var dependentRoot common.Hash
@@ -138,12 +138,6 @@ func (a *ApiHandler) PostEthV1ValidatorDutiesPtc(w http.ResponseWriter, r *http.
 		if s.Version() < clparams.GloasVersion {
 			return beaconhttp.NewEndpointError(http.StatusServiceUnavailable,
 				fmt.Errorf("PTC duties for fork epoch %d are not available until the head reaches the Gloas fork", epoch))
-		}
-
-		// Build a lookup set for requested validators
-		requestedSet := make(map[uint64]struct{}, len(validatorIndices))
-		for _, idx := range validatorIndices {
-			requestedSet[idx] = struct{}{}
 		}
 
 		// Get PTC for each slot in the epoch
@@ -192,43 +186,63 @@ func (a *ApiHandler) PostEthV1ValidatorDutiesPtc(w http.ResponseWriter, r *http.
 
 	var (
 		advanced                         *state.CachingBeaconState
+		needAdvance                      bool
 		advancedHeadRoot                 common.Hash
 		advancedHeadSlot, advancedToSlot uint64
 	)
-	if err := a.viewHeadStateWithIdentity(func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
-		stateEpoch := state.Epoch(s)
-		clockEpoch := a.ethClock.GetCurrentEpoch()
-		nextEpoch := clockEpoch + 1
-		if epoch < stateEpoch || epoch > nextEpoch {
-			return beaconhttp.NewEndpointError(http.StatusBadRequest,
-				fmt.Errorf("PTC duties only available for epochs %d to %d, requested %d", stateEpoch, nextEpoch, epoch))
-		}
-		if epoch > stateEpoch+2 {
-			return beaconhttp.NewEndpointError(http.StatusServiceUnavailable,
-				fmt.Errorf("PTC duties for epoch %d are not available while the head is in epoch %d", epoch, stateEpoch))
-		}
-		// upgrade_to_gloas computes the fork epoch's PTC after the last Fulu epoch processing has updated effective
-		// balances, so a pre-Gloas head serves it from a copy advanced into the fork, once the clock is there.
-		advanceIntoFork := s.Version() < clparams.GloasVersion && clockEpoch >= epoch
-		if epoch < stateEpoch+2 && !advanceIntoFork {
-			return fillDuties(s, headRoot, headSlot)
-		}
-		// The epoch transition computes the PTC of the requested epoch. The copy is advanced after the head-state view
-		// is released.
-		var err error
-		advanced, err = a.copyHeadStateForDuties(s)
-		advancedHeadRoot, advancedHeadSlot = headRoot, headSlot
-		advancedToSlot = (stateEpoch + 1) * a.beaconChainCfg.SlotsPerEpoch
-		return err
-	}); err != nil {
+	viewHead := func(copyState bool) error {
+		return a.viewHeadStateWithIdentity(func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
+			stateEpoch := state.Epoch(s)
+			clockEpoch := a.ethClock.GetCurrentEpoch()
+			nextEpoch := clockEpoch + 1
+			if epoch < stateEpoch || epoch > nextEpoch {
+				return beaconhttp.NewEndpointError(http.StatusBadRequest,
+					fmt.Errorf("PTC duties only available for epochs %d to %d, requested %d", stateEpoch, nextEpoch, epoch))
+			}
+			if epoch > stateEpoch+2 {
+				return beaconhttp.NewEndpointError(http.StatusServiceUnavailable,
+					fmt.Errorf("PTC duties for epoch %d are not available while the head is in epoch %d", epoch, stateEpoch))
+			}
+			// upgrade_to_gloas computes the fork epoch's PTC after the last Fulu epoch processing has updated effective
+			// balances, so a pre-Gloas head serves it from a copy advanced into the fork, once the clock is there.
+			advanceIntoFork := s.Version() < clparams.GloasVersion && clockEpoch >= epoch
+			if epoch < stateEpoch+2 && !advanceIntoFork {
+				return fillDuties(s, headRoot, headSlot)
+			}
+			// The epoch transition computes the PTC of the requested epoch.
+			needAdvance = true
+			advancedHeadRoot, advancedHeadSlot = headRoot, headSlot
+			advancedToSlot = (stateEpoch + 1) * a.beaconChainCfg.SlotsPerEpoch
+			if !copyState {
+				return nil
+			}
+			var err error
+			advanced, err = a.copyHeadStateForDuties(s)
+			return err
+		})
+	}
+	if err := viewHead(false); err != nil {
 		return nil, err
 	}
-	if advanced != nil {
-		if err := transition.DefaultMachine.ProcessSlots(advanced, advancedToSlot); err != nil {
+	if needAdvance {
+		precomputed, err := a.forkchoiceStore.ViewNextEpochState(advancedHeadRoot, advancedToSlot, func(s *state.CachingBeaconState) error {
+			return fillDuties(s, advancedHeadRoot, advancedHeadSlot)
+		})
+		if err != nil {
 			return nil, err
 		}
-		if err := fillDuties(advanced, advancedHeadRoot, advancedHeadSlot); err != nil {
-			return nil, err
+		if !precomputed {
+			if err := viewHead(true); err != nil {
+				return nil, err
+			}
+			if advanced != nil {
+				if err := transition.DefaultMachine.ProcessSlots(advanced, advancedToSlot); err != nil {
+					return nil, err
+				}
+				if err := fillDuties(advanced, advancedHeadRoot, advancedHeadSlot); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 
