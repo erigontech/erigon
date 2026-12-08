@@ -213,8 +213,8 @@ type RwTx interface {
 	RwCursorDupSort(table string) (RwCursorDupSort, error)
 
 	// DeleteRange deletes all keys in [from, to) and returns the number of removed key/value pairs.
-	// to==nil deletes through the last key.
-	DeleteRange(table string, from, to []byte) (uint64, error)
+	// to==nil deletes through the last key. A non-zero limit deletes at most that many keys, the first ones of the range.
+	DeleteRange(table string, from, to []byte, limit int) (uint64, error)
 
 	Commit() error // Commit all the operations of a transaction into the database.
 

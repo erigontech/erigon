@@ -45,13 +45,13 @@ import (
 
 func TestStoreCapture(t *testing.T) {
 	//c := vm.NewJumpDestCache(128)
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	ibs.AddRefund(1337)
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	ts.AddRefund(1337)
 
 	var (
 		logger   = NewStructLogger(nil)
-		evm      = vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{Tracer: logger.Hooks()})
+		evm      = vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: logger.Hooks()})
 		contract = *vm.NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	)
 	contract.Code = []byte{byte(vm.PUSH1), 0x1, byte(vm.PUSH1), 0x0, byte(vm.SSTORE)}
@@ -87,12 +87,12 @@ func TestStoreCapture(t *testing.T) {
 }
 
 func TestStructLoggerHaltedStorageStepIsNotRecorded(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 
 	var (
 		logger   = NewStructLogger(nil)
-		evm      = vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{Tracer: logger.Hooks()})
+		evm      = vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: logger.Hooks()})
 		contract = *vm.NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	)
 	contract.Code = []byte{byte(vm.PUSH1), 0x1, byte(vm.PUSH1), 0x0, byte(vm.SSTORE)}
@@ -119,9 +119,9 @@ func TestStructLoggerHaltedStepHasErrorAndNoCost(t *testing.T) {
 	for _, tc := range haltedStepCases {
 		t.Run(tc.name, func(t *testing.T) {
 			l := NewStructLogger(&LogConfig{Limit: tc.limit, DisableStorage: true, EnableMemory: true, EnableReturnData: true})
-			ibs := &mockIBS{}
-			l.env = &tracing.VMContext{TransactionState: ibs}
-			runHaltedStep(l, ibs, tc)
+			ts := &mockIBS{}
+			l.env = &tracing.VMContext{TransactionState: ts}
+			runHaltedStep(l, ts, tc)
 			l.OnExitV2(0, nil, mdgas.MdGasUsage{}, nil, false)
 
 			logs := l.StructLogs()

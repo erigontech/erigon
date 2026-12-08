@@ -1094,14 +1094,14 @@ func TestSystemCallZeroValueTouchesCallerOnAura(t *testing.T) {
 	require.Zero(t, balChanges, "no balance-change events expected for SYSTEM_ADDRESS on zero-value syscall")
 }
 
-// LOG's BlockNumber comes from the EVM context. Entry points that do not go
-// through SetTxContext leave the state's block number at zero, so the opcode
+// LOG's BlockNumber comes from the EVM context. Entry points that do not set a
+// transaction context leave the state's block number at zero, so the opcode
 // must not source it from there.
 func TestLogBlockNumberFromEVMContext(t *testing.T) {
 	t.Parallel()
 
 	cfg := &Config{BlockNumber: 42}
-	_, ibs, err := Execute([]byte{
+	_, ts, err := Execute([]byte{
 		byte(vm.PUSH1), 0,
 		byte(vm.PUSH1), 0,
 		byte(vm.LOG0),
@@ -1109,7 +1109,7 @@ func TestLogBlockNumberFromEVMContext(t *testing.T) {
 
 	require.NoError(t, err)
 
-	logs := ibs.GetRawLogs(0)
+	logs := ts.GetRawLogs(0)
 	require.Len(t, logs, 1)
 	require.Equal(t, hexutil.Uint64(42), logs[0].BlockNumber)
 }
@@ -1242,8 +1242,8 @@ func TestStorageCachesMatchVersionedPath(t *testing.T) {
 		return gasLimit - left.Total(), ret
 	}
 	versioned := func() *state.TransactionState {
-		ibs := state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
-		return ibs
+		ts := state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
+		return ts
 	}
 	was := dbg.TraceTransactionIO
 	t.Cleanup(func() { dbg.TraceTransactionIO = was })
@@ -1297,16 +1297,16 @@ func TestCallCreatesItsOriginWithoutEIP161(t *testing.T) {
 			db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 			tx, domains := temporaltest.NewTestTxSD(t, db)
 
-			ibs := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
-			defer ibs.Close()
+			ts := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
+			defer ts.Close()
 			address := accounts.InternAddress(common.HexToAddress("0xaa"))
-			require.NoError(t, ibs.SetCode(address, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetCode(address, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 
 			origin := accounts.InternAddress(common.HexToAddress("0xf00d"))
-			_, _, err := Call(address, nil, &Config{State: ibs, Origin: origin, ChainConfig: tc.cfg})
+			_, _, err := Call(address, nil, &Config{State: ts, Origin: origin, ChainConfig: tc.cfg})
 			require.NoError(t, err)
 
-			exists, err := ibs.Exist(origin)
+			exists, err := ts.Exist(origin)
 			require.NoError(t, err)
 			require.True(t, exists, "the origin must exist in the post-state")
 		})
@@ -1418,11 +1418,11 @@ func TestExecuteStorageReachesWriterOnCommit(t *testing.T) {
 func TestExecuteKeepsCallerTxIndexOnFirstRun(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	tx, sd := temporaltest.NewTestTxSD(t, db)
-	ibs := state.NewWithVersionMap(state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{})), state.NewVersionMap(nil))
-	defer ibs.Close()
-	ibs.SetTxContext(42, 7)
-	_, _, err := Execute(program.New().Push(0).Push(0).Op(vm.LOG0).Bytes(), nil, &Config{State: ibs})
+	ts := state.NewWithVersionMap(state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{})), state.NewVersionMap(nil))
+	defer ts.Close()
+	ts.WithTxContext(42, 7)
+	_, _, err := Execute(program.New().Push(0).Push(0).Op(vm.LOG0).Bytes(), nil, &Config{State: ts})
 	require.NoError(t, err)
-	require.Equal(t, 7, ibs.TxnIndex())
-	require.Len(t, ibs.GetRawLogs(7), 1)
+	require.Equal(t, 7, ts.TxnIndex())
+	require.Len(t, ts.GetRawLogs(7), 1)
 }

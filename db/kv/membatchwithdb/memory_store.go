@@ -402,19 +402,25 @@ func (s *memStore) RwCursorDupSort(table string) (kv.RwCursorDupSort, error) {
 	return s.newCursor(table), nil
 }
 
-func (s *memStore) DeleteRange(table string, from, to []byte) (uint64, error) {
-	return deleteRange(s, table, from, to)
+func (s *memStore) DeleteRange(table string, from, to []byte, limit int) (uint64, error) {
+	return deleteRange(s, table, from, to, limit)
 }
 
-func deleteRange(tx kv.RwTx, table string, from, to []byte) (uint64, error) {
+func deleteRange(tx kv.RwTx, table string, from, to []byte, limit int) (uint64, error) {
 	c, err := tx.Cursor(table)
 	if err != nil {
 		return 0, err
 	}
 	defer c.Close()
 	var keys [][]byte
+	var distinct int
 	k, _, err := c.Seek(from)
 	for ; err == nil && k != nil && (to == nil || bytes.Compare(k, to) < 0); k, _, err = c.Next() {
+		if len(keys) == 0 || !bytes.Equal(k, keys[len(keys)-1]) {
+			if distinct++; limit > 0 && distinct > limit {
+				break
+			}
+		}
 		keys = append(keys, bytes.Clone(k))
 	}
 	if err != nil {
