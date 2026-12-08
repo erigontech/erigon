@@ -328,3 +328,9 @@ func UnpackRevert(data []byte) (string, error) {
 		return "", errors.New("invalid data for unpacking")
 	}
 }
+
+// HasRevertReason reports whether data starts with the selector of Error(string) or Panic(uint256), the reverts
+// UnpackRevert decodes a reason from.
+func HasRevertReason(data []byte) bool {
+	return bytes.HasPrefix(data, revertSelector) || bytes.HasPrefix(data, panicSelector)
+}

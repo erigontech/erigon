@@ -93,21 +93,33 @@ func TestCallTracerCountsRootOutput(t *testing.T) {
 	}
 }
 
-// A frame keeps the output of a reverted call, as hex and as the reason decoded from it, so it counts eight bytes for
-// every byte. It drops the output of a call that failed otherwise, such as a CREATE whose code is too large, and that
-// counts nothing.
+// A frame keeps the output of a reverted call as hex, and also the reason decoded from it when the output is an
+// Error(string) or a Panic(uint256), so a revert counts eight bytes for every byte with those selectors and two with
+// any other, such as a custom error. A frame drops the output of a call that failed otherwise, such as a CREATE whose
+// code is too large, and that counts nothing.
 func TestCallTracerCountsOnlyKeptOutput(t *testing.T) {
 	output := make([]byte, 1<<10)
-	ct := newTestCallTracer(t, "{}", maxTraceBytes-2*frameOverhead-8*len(output))
-	ct.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
-	ct.OnEnterV2(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
-	ct.OnExitV2(1, output, mdgas.MdGasUsage{}, vm.ErrExecutionReverted, true)
-	require.Nil(t, ct.reason.Load())
-	require.Equal(t, maxTraceBytes, ct.tracedBytes, "a reverted output fills the limit exactly")
-	ct.OnExitV2(0, []byte{1}, mdgas.MdGasUsage{}, vm.ErrExecutionReverted, true)
-	require.ErrorIs(t, *ct.reason.Load(), errTraceLimit)
+	for _, tc := range []struct {
+		name     string
+		selector []byte
+		perByte  int
+	}{
+		{"Error(string)", []byte{0x08, 0xc3, 0x79, 0xa0}, 8},
+		{"Panic(uint256)", []byte{0x4e, 0x48, 0x7b, 0x71}, 8},
+		{"custom error", []byte{0xde, 0xad, 0xbe, 0xef}, 2},
+	} {
+		copy(output, tc.selector)
+		ct := newTestCallTracer(t, "{}", maxTraceBytes-2*frameOverhead-tc.perByte*len(output))
+		ct.OnEnterV2(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+		ct.OnEnterV2(1, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+		ct.OnExitV2(1, output, mdgas.MdGasUsage{}, vm.ErrExecutionReverted, true)
+		require.Nil(t, ct.reason.Load(), tc.name)
+		require.Equal(t, maxTraceBytes, ct.tracedBytes, "%s: a reverted output fills the limit exactly", tc.name)
+		ct.OnExitV2(0, []byte{1}, mdgas.MdGasUsage{}, vm.ErrExecutionReverted, true)
+		require.ErrorIs(t, *ct.reason.Load(), errTraceLimit, tc.name)
+	}
 
-	ct = newTestCallTracer(t, "{}", 0)
+	ct := newTestCallTracer(t, "{}", 0)
 	ct.OnEnterV2(0, byte(vm.CREATE), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
 	ct.OnEnterV2(1, byte(vm.CREATE), accounts.ZeroAddress, accounts.ZeroAddress, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
 	ct.OnExitV2(1, output, mdgas.MdGasUsage{}, vm.ErrMaxCodeSizeExceeded, false)
