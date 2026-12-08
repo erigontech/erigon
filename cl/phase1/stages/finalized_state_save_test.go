@@ -237,6 +237,13 @@ func newDistinctPhase0States(t *testing.T) (first, second *state.CachingBeaconSt
 	return first, second
 }
 
+func TestDownloadHistoricalBlocksSavesFinalizedState(t *testing.T) {
+	cfg := newGenesisStartCfg(t)
+	require.NoError(t, ConsensusClStages().Stages[DownloadHistoricalBlocks].ActionFunc(t.Context(), log.New(), cfg, Args{}))
+	require.NotEqual(t, common.Hash{}, cfg.savedFinalizedRoot)
+	require.FileExists(t, finalizedStateFilePath(cfg.dirs))
+}
+
 type finalizedCheckpointSequence struct {
 	*mock_services.ForkChoiceStorageMock
 	roots []common.Hash
