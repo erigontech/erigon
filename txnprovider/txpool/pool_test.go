@@ -3991,7 +3991,7 @@ func newTestSetCodeWithAuthorization(t *testing.T, chainID uint256.Int, nonce ui
 	return encodeRemoteTxn(t, slot), AuthAndNonce{crypto.PubkeyToAddress(key.PublicKey), 0}
 }
 
-func seedRemoteNonceChain(t *testing.T, pool *TxPool, sender common.Address, count uint64) []*TxnSlot {
+func seedRemoteNonceChain(t *testing.T, pool *TxPool, sender common.Address, count uint64) {
 	t.Helper()
 	txns := make([]*TxnSlot, count)
 	for nonce := range count {
@@ -3999,7 +3999,6 @@ func seedRemoteNonceChain(t *testing.T, pool *TxPool, sender common.Address, cou
 	}
 	reasons := submitRemoteTxns(t, pool, sender, txns...)
 	require.Equal(t, slices.Repeat([]txpoolcfg.DiscardReason{txpoolcfg.Success}, len(txns)), reasons)
-	return txns
 }
 
 func TestRemoteSenderPenaltyFollowsBatchOrder(t *testing.T) {
@@ -4061,73 +4060,6 @@ func TestRemoteAdmissionAboveAccountSlots(t *testing.T) {
 	require.Len(t, pool.byHash, 2, "the submitting transaction keeps its rejection after its penalty frees a slot")
 }
 
-func TestRemoteCopyAfterLocalReplacement(t *testing.T) {
-	for _, tc := range []struct {
-		name                 string
-		copyReplaced         bool
-		wantReplay, wantNext txpoolcfg.DiscardReason
-	}{
-		{"replacement", false, txpoolcfg.DuplicateHash, txpoolcfg.Spammer},
-		{"replaced transaction", true, txpoolcfg.Spammer, txpoolcfg.Success},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
-			pool.cfg.AccountSlots = 2
-			pooled := seedRemoteNonceChain(t, pool, sender, 3)
-			old, highest := pooled[0], pooled[2]
-
-			replacement := encodeRemoteTxn(t, newTestTxnSlot(0, 0, 2, 4, 100_000))
-			replay := *replacement
-			if tc.copyReplaced {
-				replay = *old
-			}
-			next, auth := newTestSetCodeWithAuthorization(t, pool.chainID, 3)
-			var batch TxnSlots
-			batch.Append(replacement, sender[:], true)
-			batch.Append(&replay, sender[:], false)
-			batch.Append(next, sender[:], false)
-			reasons, err := pool.AddLocalTxns(ctx, batch)
-			require.NoError(t, err)
-			assert.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, tc.wantReplay, tc.wantNext}, reasons)
-			require.NotContains(t, pool.byHash, string(highest.IDHash[:]))
-			if tc.wantNext == txpoolcfg.Success {
-				installed := pool.byHash[string(next.IDHash[:])]
-				require.NotNil(t, installed)
-				require.Same(t, installed, pool.auths[auth])
-			} else {
-				require.NotContains(t, pool.byHash, string(next.IDHash[:]))
-			}
-		})
-	}
-}
-
-func TestSenderPenaltyKeepsEarlierLocalReplacementAndItsPredecessors(t *testing.T) {
-	// The first planned penalty leaves two entries, below the larger limit
-	// and above the smaller one.
-	for _, limit := range []uint64{3, 1} {
-		t.Run(fmt.Sprintf("account slots %d", limit), func(t *testing.T) {
-			ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
-			pool.cfg.AccountSlots = limit
-			pooled := seedRemoteNonceChain(t, pool, sender, 4)
-
-			// Replacing the highest nonce with a local transaction protects it and
-			// its predecessors when the penalty takes effect.
-			replacement := encodeRemoteTxn(t, newTestTxnSlot(3, 0, 2, 4, 100_000))
-			var batch TxnSlots
-			batch.Append(replacement, sender[:], true)
-			batch.Append(newTestSenderTxnSlot(t, sender, 4), sender[:], false)
-			batch.Append(pooled[2], sender[:], false)
-			batch.Append(newTestSenderTxnSlot(t, sender, 5), sender[:], false)
-			reasons, err := pool.AddLocalTxns(ctx, batch)
-			require.NoError(t, err)
-			assert.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Spammer, txpoolcfg.DuplicateHash, txpoolcfg.Spammer}, reasons)
-			require.Equal(t, 4, pool.all.count(replacement.SenderID))
-			require.Contains(t, pool.byHash, string(replacement.IDHash[:]))
-			require.Contains(t, pool.byHash, string(pooled[2].IDHash[:]))
-		})
-	}
-}
-
 func TestSenderPenaltyKeepsBatchTogetherForPromotion(t *testing.T) {
 	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 	other := common.Address{2}
@@ -4139,11 +4071,12 @@ func TestSenderPenaltyKeepsBatchTogetherForPromotion(t *testing.T) {
 	// nonce 2 survives only if promotion also sees its nonce 0 later in the batch.
 	setCode, _ := newTestSetCodeWithAuthorization(t, pool.chainID, 2)
 	var txns TxnSlots
-	txns.Append(encodeRemoteTxn(t, newTestTxnSlot(2, 0, 2, 3, 100_000)), other[:], true)
+	txns.Append(encodeRemoteTxn(t, newTestTxnSlot(2, 0, 2, 3, 100_000)), other[:], false)
 	txns.Append(newTestSenderTxnSlot(t, sender, 3), sender[:], false)
 	txns.Append(setCode, sender[:], false)
-	txns.Append(encodeRemoteTxn(t, newTestTxnSlot(0, 0, 2, 3, 100_000)), other[:], true)
-	reasons, err := pool.AddLocalTxns(ctx, txns)
+	txns.Append(encodeRemoteTxn(t, newTestTxnSlot(0, 0, 2, 3, 100_000)), other[:], false)
+	pool.AddRemoteTxns(ctx, txns, nil, nil)
+	reasons, err := pool.processRemoteBatch(ctx)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Spammer, txpoolcfg.Success, txpoolcfg.Success}, reasons)
 }
@@ -4538,67 +4471,6 @@ func TestBlobNonceRetryAfterSenderPenalty(t *testing.T) {
 	reasons, err = pool.AddLocalTxns(t.Context(), txns)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant, txpoolcfg.Spammer}, reasons)
-}
-
-func TestBlobNonceRetryWithMixedSenderPenalty(t *testing.T) {
-	const (
-		replacement = iota
-		penalty
-		retry
-		duplicate
-	)
-	for _, tc := range []struct {
-		name             string
-		replacementNonce uint64
-		order            [3]int
-		wantBlob         txpoolcfg.DiscardReason
-	}{
-		{"replacement protects predecessors", 7, [3]int{replacement, penalty, retry}, txpoolcfg.Success},
-		{"penalty after retry", 7, [3]int{replacement, retry, penalty}, txpoolcfg.Success},
-		{"replacement leaves predecessors exposed", 0, [3]int{replacement, penalty, retry}, txpoolcfg.NonceTooDistant},
-		{"penalty before any local input", 0, [3]int{penalty, retry, duplicate}, txpoolcfg.NonceTooDistant},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			pool, blob := nonceRetryBlob(t, "Prague", 8)
-			pool.cfg.MaxNonceGap, pool.cfg.AccountSlots = 1, 7
-			sender := common.Address{1}
-			var initial TxnSlots
-			initial.Append(blob, sender[:], true)
-			reasons, err := pool.AddLocalTxns(ctx, initial)
-			require.NoError(t, err)
-			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant}, reasons)
-
-			predecessors := seedRemoteNonceChain(t, pool, sender, blob.Nonce)
-
-			if tc.wantBlob == txpoolcfg.NonceTooDistant {
-				// A gap that remains too large takes precedence over a sidecar error.
-				blob.BlobBundles = nil
-			}
-			inputs := [...]struct {
-				slot  *TxnSlot
-				local bool
-				want  txpoolcfg.DiscardReason
-			}{
-				replacement: {encodeRemoteTxn(t, newTestTxnSlot(tc.replacementNonce, 0, 2, 4, 100_000)), true, txpoolcfg.Success},
-				penalty:     {newTestSenderTxnSlot(t, sender, 9), false, txpoolcfg.Spammer},
-				retry:       {blob, true, tc.wantBlob},
-				duplicate:   {predecessors[0], false, txpoolcfg.DuplicateHash},
-			}
-			var batch TxnSlots
-			var want []txpoolcfg.DiscardReason
-			for _, index := range tc.order {
-				input := inputs[index]
-				batch.Append(input.slot, sender[:], input.local)
-				want = append(want, input.want)
-			}
-			reasons, err = pool.AddLocalTxns(ctx, batch)
-			require.NoError(t, err)
-			require.Equal(t, want, reasons)
-			_, pooled := pool.byHash[string(blob.IDHash[:])]
-			require.Equal(t, tc.wantBlob == txpoolcfg.Success, pooled)
-		})
-	}
 }
 
 func TestBlobNonceRetryWaitsForPenaltiesAcrossPreparation(t *testing.T) {

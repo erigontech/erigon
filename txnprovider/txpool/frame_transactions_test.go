@@ -1761,27 +1761,6 @@ func TestFramePoolBlobFeeFloor(t *testing.T) {
 	require.Empty(t, pool.frameReservations)
 }
 
-func TestFrameChecksBlobCapacityAfterAnotherSendersPenalty(t *testing.T) {
-	ctx, pool, pooled, seed := newPoolWithBlobTxn(t, "Bogota")
-	sender, frameSender := seed.Senders.AddressAt(0), common.Address{2}
-	seedSenderAtBlobPoolLimit(t, pool, sender, pooled)
-	pool.ethBackend = &frameValidationBackend{payer: frameSender, balance: common.Ether, valid: true}
-	frame := framePoolSlot(t, frameSender, 1, 2, uint256.Int{1}).Txn.(*types.FrameTransaction)
-	frame.Fees.MaxFee.SetUint64(2*frame.GetGasLimit() + 2*params.GasPerBlob)
-	incoming := framePoolSlotWithBlob(t, frame)
-	incoming.BlobBundles[0].Blob[31] ^= 1
-
-	// The local replacement protects the pooled blob from the sender penalty.
-	// With no blob capacity left, the frame is rejected before its bad proof is checked.
-	var batch TxnSlots
-	batch.Append(encodeRemoteTxn(t, newTestTxnSlot(3, 0, 2, 4, 100_000)), sender[:], true)
-	batch.Append(newTestSenderTxnSlot(t, sender, 4), sender[:], false)
-	batch.Append(incoming, frameSender[:], true)
-	reasons, err := pool.AddLocalTxns(ctx, batch)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Spammer, txpoolcfg.BlobPoolOverflow}, reasons)
-}
-
 func TestRemoteFrameChecksPooledSidecar(t *testing.T) {
 	ctx, pool, sender := keyedFramePoolEnv(t)
 	pool.ethBackend.(*frameValidationBackend).balance = common.Ether
@@ -1789,25 +1768,13 @@ func TestRemoteFrameChecksPooledSidecar(t *testing.T) {
 	frame.Fees.MaxFee.SetUint64(2*frame.GetGasLimit() + 2*params.GasPerBlob)
 	slot := framePoolSlotWithBlob(t, frame)
 	pool.cfg.BlobSlots = 0
-	var badProof TxnSlot
-	parser := NewTxnParseContext(frame.ChainID)
-	parser.WithSender(false)
-	_, err := parser.ParseTransaction(slot.Rlp, 0, &badProof, nil, false, true, nil)
-	require.NoError(t, err)
-	badProof.BlobBundles[0].Proofs[0][0] ^= 1
-	copyOfLocal, missingSidecar := *slot, *slot
-	missingSidecar.BlobBundles = nil
 	var initial TxnSlots
 	initial.Append(slot, sender[:], true)
-	initial.Append(&copyOfLocal, sender[:], false)
-	initial.Append(&missingSidecar, sender[:], false)
-	initial.Append(&badProof, sender[:], false)
-	initial.Append(&copyOfLocal, sender[:], false)
 	reasons, err := pool.AddLocalTxns(ctx, initial)
 	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{
-		txpoolcfg.Success, txpoolcfg.DuplicateHash, txpoolcfg.UnequalBlobTxExt, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure,
-	}, reasons)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+	parser := NewTxnParseContext(frame.ChainID)
+	parser.WithSender(false)
 	pool.cfg.TotalBlobPoolLimit = 1
 
 	var replay TxnSlot

@@ -530,67 +530,6 @@ func TestSenderPenaltiesFreeBlobSlotsForLaterInput(t *testing.T) {
 	require.Len(t, pool.byHash, 3)
 }
 
-// The blob at nonce 2 fills the pool. A penalty can evict it unless the
-// transaction at nonce 3 has become local.
-func seedSenderAtBlobPoolLimit(t *testing.T, pool *TxPool, sender common.Address, blob *TxnSlot) *TxnSlot {
-	t.Helper()
-	first := newTestSenderTxnSlot(t, sender, 0)
-	blob.Nonce, blob.Txn.(*types.BlobTx).Nonce = 2, 2
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success},
-		submitRemoteTxns(t, pool, sender, first, newTestSenderTxnSlot(t, sender, 1), blob, newTestSenderTxnSlot(t, sender, 3)))
-	pool.cfg.AccountSlots = 2
-	pool.cfg.TotalBlobPoolLimit = uint64(len(blob.GetBlobHashes()))
-	return first
-}
-
-func TestBlobCapacityAfterAnotherSendersPenalty(t *testing.T) {
-	for _, tc := range []struct {
-		name                     string
-		local, protect, badProof bool
-		wantBlob, wantNext       txpoolcfg.DiscardReason
-	}{
-		{"capacity freed for a remote blob", false, false, false, txpoolcfg.Success, txpoolcfg.Success},
-		{"capacity freed for a local blob", true, false, false, txpoolcfg.Success, txpoolcfg.Success},
-		{"bad remote proof after capacity is freed", false, false, true, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure},
-		{"bad local proof after capacity is freed", true, false, true, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.Success},
-		{"protected blob keeps pool full", false, true, true, txpoolcfg.BlobPoolOverflow, txpoolcfg.Success},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			pool := seedBlobKZGTestPool(t, ctx)
-			require.NoError(t, pool.start(ctx))
-			sender, other := common.Address{1}, common.Address{2}
-			pooled := makeBlobSlot(1, false)
-			old := seedSenderAtBlobPoolLimit(t, pool, sender, &pooled)
-
-			// Replacing nonce 0 turns its remote copy into a new input. Its sender
-			// penalty evicts nonce 2, which held all of the pool's blob capacity.
-			bumpNonce := old.Nonce
-			remote := *old
-			if tc.protect {
-				// A local replacement at nonce 3 protects its predecessors. The
-				// penalty on the next remote input can no longer evict the blob.
-				bumpNonce = 3
-				remote = *newTestSenderTxnSlot(t, sender, 4)
-			}
-			var batch TxnSlots
-			bump := encodeRemoteTxn(t, newTestTxnSlot(bumpNonce, 0, 2, 4, 100_000))
-			next := makeBlobSlot(2, tc.badProof)
-			batch.Append(bump, sender[:], true)
-			batch.Append(&remote, sender[:], false)
-			batch.Append(&next, other[:], tc.local)
-			batch.Append(encodeRemoteTxn(t, newTestTxnSlot(1, 0, 3, 11, 100_000)), other[:], false)
-			reasons, err := pool.AddLocalTxns(ctx, batch)
-			require.NoError(t, err)
-			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Spammer, tc.wantBlob, tc.wantNext}, reasons)
-			_, keptOriginal := pool.byHash[string(pooled.IDHash[:])]
-			require.Equal(t, tc.protect, keptOriginal)
-			_, admitted := pool.byHash[string(next.IDHash[:])]
-			require.Equal(t, tc.wantBlob == txpoolcfg.Success, admitted)
-		})
-	}
-}
-
 func addRemoteBlobBatch(t *testing.T, ctx context.Context, pool *TxPool, senders [][20]byte, nonces []uint64) {
 	t.Helper()
 	var slots TxnSlots
@@ -775,113 +714,6 @@ func TestRemoteBlobReadmissionAfterSenderPenalty(t *testing.T) {
 	require.Contains(t, pool.byHash, string(blob.IDHash[:]))
 }
 
-func TestLocalReplacementKeepsPooledBlobSubjectToSidecarCheck(t *testing.T) {
-	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, testforks.Forks["Cancun"])
-	pool.cfg.AccountSlots = 1
-	blob := makeBlobSlot(0x42, false)
-	blob.Nonce = 2
-	blobTx := blob.Txn.(*types.BlobTx)
-	blobTx.Nonce, blobTx.GasLimit = blob.Nonce, 100_000
-	reasons := submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 0),
-		newTestSenderTxnSlot(t, sender, 1), &blob, newTestSenderTxnSlot(t, sender, 3))
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
-
-	replay := makeBlobSlot(0x42, true)
-	replay.Nonce, replay.Txn = blob.Nonce, blob.Txn
-	var batch TxnSlots
-	batch.Append(encodeRemoteTxn(t, newTestTxnSlot(3, 0, 2, 4, 100_000)), sender[:], true)
-	batch.Append(newTestSenderTxnSlot(t, sender, 4), sender[:], false)
-	batch.Append(&replay, sender[:], false)
-	reasons, err := pool.AddLocalTxns(ctx, batch)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Spammer, txpoolcfg.UnmatchedBlobTxExt}, reasons)
-	require.Contains(t, pool.byHash, string(blob.IDHash[:]))
-}
-
-func TestRemoteCopyOfBlobKeptBySenderPenalty(t *testing.T) {
-	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, testforks.Forks["Cancun"])
-	blob := makeBlobSlot(0x42, false)
-	blob.Nonce = 3
-	blobTx := blob.Txn.(*types.BlobTx)
-	blobTx.Nonce, blobTx.GasLimit = blob.Nonce, 100_000
-	highest := newTestSenderTxnSlot(t, sender, 5)
-	for _, reason := range submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 0),
-		newTestSenderTxnSlot(t, sender, 1), newTestSenderTxnSlot(t, sender, 2), &blob,
-		newTestSenderTxnSlot(t, sender, 4), highest) {
-		require.Equal(t, txpoolcfg.Success, reason)
-	}
-	pool.cfg.AccountSlots, pool.cfg.BlobSlots = 5, 0
-
-	// The penalty brings the sender back to its account limit, but the local
-	// replacement protects the blob that the plan counted as evicted.
-	replay := blob
-	var batch TxnSlots
-	batch.Append(encodeRemoteTxn(t, newTestTxnSlot(4, 0, 2, 4, 100_000)), sender[:], true)
-	batch.Append(newTestSenderTxnSlot(t, sender, 6), sender[:], false)
-	batch.Append(&replay, sender[:], false)
-	reasons, err := pool.AddLocalTxns(ctx, batch)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Spammer, txpoolcfg.DuplicateHash}, reasons)
-	require.NotContains(t, pool.byHash, string(highest.IDHash[:]))
-	require.Contains(t, pool.byHash, string(blob.IDHash[:]))
-}
-
-func TestRemoteBlobCopyAfterLocalSubmission(t *testing.T) {
-	for _, tc := range []struct {
-		name                            string
-		badLocal, badRemote             bool
-		local, replay, secondCopy, next txpoolcfg.DiscardReason
-	}{
-		{"valid copy", false, false, txpoolcfg.Success, txpoolcfg.DuplicateHash, txpoolcfg.DuplicateHash, txpoolcfg.Success},
-		{"bad copy", false, true, txpoolcfg.Success, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure, txpoolcfg.SkippedAfterKZGFailure},
-		{"original rejected", true, true, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.BlobSlotsOverflow, txpoolcfg.BlobSlotsOverflow, txpoolcfg.Success},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, testforks.Forks["Cancun"])
-			// A valid local blob takes the sender over both limits. A remote copy
-			// needs new blob slots unless the original is still pooled. Crossing
-			// the account limit alone does not penalize the later ordinary input.
-			pool.cfg.AccountSlots, pool.cfg.BlobSlots = 0, 0
-			local, replay := makeBlobSlot(0x42, tc.badLocal), makeBlobSlot(0x42, tc.badRemote)
-			local.Txn.(*types.BlobTx).GasLimit = 100_000
-			replay.Txn = local.Txn
-			var batch TxnSlots
-			batch.Append(&local, sender[:], true)
-			batch.Append(&replay, sender[:], false)
-			secondCopy := replay
-			batch.Append(&secondCopy, sender[:], false)
-			batch.Append(newTestSenderTxnSlot(t, sender, 1), sender[:], false)
-			reasons, err := pool.AddLocalTxns(ctx, batch)
-			require.NoError(t, err)
-			require.Equal(t, []txpoolcfg.DiscardReason{tc.local, tc.replay, tc.secondCopy, tc.next}, reasons)
-		})
-	}
-}
-
-func TestRemoteBlobCopyAfterLocalFeeBump(t *testing.T) {
-	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, testforks.Forks["Cancun"])
-	old := makeBlobSlot(1, false)
-	old.Txn.(*types.BlobTx).GasLimit = 100_000
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, sender, &old))
-	pool.cfg.BlobSlots = 0
-
-	bump := makeBlobSlot(2, false)
-	tx := bump.Txn.(*types.BlobTx)
-	tx.GasLimit = old.GetGas()
-	tx.TipCap.Lsh(&tx.TipCap, 1)
-	tx.FeeCap.Lsh(&tx.FeeCap, 1)
-	tx.MaxFeePerBlobGas.Lsh(&tx.MaxFeePerBlobGas, 1)
-	copyOfOld := makeBlobSlot(1, true)
-	copyOfOld.Txn = old.Txn
-	var batch TxnSlots
-	batch.Append(&bump, sender[:], true)
-	batch.Append(&copyOfOld, sender[:], false)
-	batch.Append(newTestSenderTxnSlot(t, sender, 1), sender[:], false)
-	reasons, err := pool.AddLocalTxns(ctx, batch)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.BlobSlotsOverflow, txpoolcfg.Success}, reasons)
-}
-
 func submitRemoteBatchExpectingKicks(t *testing.T, pool *TxPool, batch TxnSlots, kicks int) []txpoolcfg.DiscardReason {
 	t.Helper()
 	peer := gointerfaces.ConvertHashToH512([64]byte{1})
@@ -914,12 +746,17 @@ func TestRemoteBlobProofAfterSenderPenalty(t *testing.T) {
 				pool.cfg.AccountSlots = 1
 				sender := common.Address{2}
 				highest := newTestSenderTxnSlot(t, sender, 1)
-				var seed TxnSlots
-				seed.Append(newTestSenderTxnSlot(t, sender, 0), sender[:], false)
-				seed.Append(highest, sender[:], tc.highestLocal)
-				reasons, err := pool.AddLocalTxns(ctx, seed)
-				require.NoError(t, err)
-				require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+				require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success},
+					submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 0)))
+				if tc.highestLocal {
+					var local TxnSlots
+					local.Append(highest, sender[:], true)
+					reasons, err := pool.AddLocalTxns(ctx, local)
+					require.NoError(t, err)
+					require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+				} else {
+					require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, sender, highest))
+				}
 
 				blob := makeBlobSlot(3, true)
 				blob.Nonce = highest.Nonce
@@ -932,7 +769,7 @@ func TestRemoteBlobProofAfterSenderPenalty(t *testing.T) {
 				batch.Append(newTestSenderTxnSlot(t, sender, 2), sender[:], false)
 				batch.Append(&blob, sender[:], false)
 				batch.Append(next, nextSender[:], false)
-				reasons = submitRemoteBatchExpectingKicks(t, pool, batch, tc.wantKicks)
+				reasons := submitRemoteBatchExpectingKicks(t, pool, batch, tc.wantKicks)
 
 				require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Spammer, tc.wantBlob, tc.wantNext}, reasons)
 				_, keptHighest := pool.byHash[string(highest.IDHash[:])]
