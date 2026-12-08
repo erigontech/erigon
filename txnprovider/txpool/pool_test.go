@@ -4626,7 +4626,7 @@ func TestPartialAdmissionRetriesWhenBlobNoLongerNeedsPreparation(t *testing.T) {
 	require.Equal(t, want, batch.reasons())
 	require.ErrorIs(t, err, errPreparationRequired, "a partial pass must retry even when the final nonce check leaves nothing to prepare")
 
-	require.NoError(t, pool.prepareCandidates(ctx, &batch))
+	require.NoError(t, pool.prepareCandidates(ctx, batch.txns, batch.cellsByHash))
 	require.NoError(t, pool.withLockedState(ctx, &slots, func(_ kv.TemporalTx, view kvcache.CacheView) error {
 		return pool.validateTxns(&batch, view)
 	}))

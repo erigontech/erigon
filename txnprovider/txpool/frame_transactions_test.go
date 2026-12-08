@@ -1447,7 +1447,7 @@ func TestFrameSidecarVerificationAcrossPreparationRetry(t *testing.T) {
 			verifiedCells := batch.cellsByHash[hash]
 			require.NotNil(t, verifiedCells)
 
-			require.NoError(t, pool.prepareCandidates(ctx, &batch))
+			require.NoError(t, pool.prepareCandidates(ctx, batch.txns, batch.cellsByHash))
 			if tc.newHead {
 				require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender), TxnSlots{}, TxnSlots{}, TxnSlots{}))
 				require.ErrorIs(t, validate(), errFrameStateChanged)
@@ -1759,6 +1759,27 @@ func TestFramePoolBlobFeeFloor(t *testing.T) {
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.FeeTooLow}, reasons)
 	require.Zero(t, pool.totalBlobsInPool.Load())
 	require.Empty(t, pool.frameReservations)
+}
+
+func TestFrameChecksBlobCapacityAfterAnotherSendersPenalty(t *testing.T) {
+	ctx, pool, pooled, seed := newPoolWithBlobTxn(t, "Bogota")
+	sender, frameSender := seed.Senders.AddressAt(0), common.Address{2}
+	seedSenderAtBlobPoolLimit(t, pool, sender, pooled)
+	pool.ethBackend = &frameValidationBackend{payer: frameSender, balance: common.Ether, valid: true}
+	frame := framePoolSlot(t, frameSender, 1, 2, uint256.Int{1}).Txn.(*types.FrameTransaction)
+	frame.Fees.MaxFee.SetUint64(2*frame.GetGasLimit() + 2*params.GasPerBlob)
+	incoming := framePoolSlotWithBlob(t, frame)
+	incoming.BlobBundles[0].Blob[31] ^= 1
+
+	// The fee bump protects the pooled blob from the next input's penalty.
+	// The pool is still full when the frame reaches its sidecar check.
+	var batch TxnSlots
+	batch.Append(encodeRemoteTxn(t, newTestTxnSlot(3, 0, 2, 4, 100_000)), sender[:], true)
+	batch.Append(newTestSenderTxnSlot(t, sender, 4), sender[:], false)
+	batch.Append(incoming, frameSender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, batch)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Spammer, txpoolcfg.BlobPoolOverflow}, reasons)
 }
 
 func TestRemoteFrameChecksPooledSidecar(t *testing.T) {

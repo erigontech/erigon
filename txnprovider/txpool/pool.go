@@ -1836,12 +1836,13 @@ type txnAdmission struct {
 	sender               common.Address
 	reason               txpoolcfg.DiscardReason
 	fixedReason          txpoolcfg.DiscardReason // sidecar failure or SkippedAfterKZGFailure, preserved across retries
-	sidecarIfEligible    txpoolcfg.DiscardReason // report this sidecar failure only if the remote input passes its live slot checks
+	sidecarIfEligible    txpoolcfg.DiscardReason // report this sidecar failure only if the input passes its live slot checks
 	local                bool
 	needsPreparation     bool // SetCode signer recovery or type-3 sidecar verification is still pending
 	canReuseSidecarCheck bool
 	plannedEviction      bool // this input's penalty would remove a pooled entry in the current admission pass
 	followsLocal         bool // remote input after a local input from the same sender
+	recheckBlobCapacity  bool // check available blob slots at insertion when an earlier local input can change a sender penalty
 }
 
 type admissionBatch struct {
@@ -1858,6 +1859,7 @@ func newAdmissionBatch(txns TxnSlots, sources []remoteSource) admissionBatch {
 	if first := slices.Index(txns.IsLocal, true); first >= 0 && slices.Contains(txns.IsLocal[first+1:], false) {
 		batch.overAccountSlots = make(map[common.Address]bool)
 	}
+	var penaltyMayChange bool
 	for i, txn := range txns.Txns {
 		a := &batch.txns[i]
 		a.txn, a.sender, a.local = txn, txns.Senders.AddressAt(i), txns.IsLocal[i]
@@ -1866,7 +1868,9 @@ func newAdmissionBatch(txns TxnSlots, sources []remoteSource) admissionBatch {
 				batch.overAccountSlots[a.sender] = false
 			} else {
 				_, a.followsLocal = batch.overAccountSlots[a.sender]
+				penaltyMayChange = penaltyMayChange || a.followsLocal
 			}
+			a.recheckBlobCapacity = penaltyMayChange && txn.HasBlobs()
 		}
 		if i < len(sources) {
 			a.source = sources[i]
@@ -1912,6 +1916,7 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 	if !batch.needsInitialPrecheck {
 		return batch, nil
 	}
+	initial := batch.txns
 	err := p.withLockedState(ctx, nil, func(_ kv.TemporalTx, state kvcache.CacheView) error {
 		view := admissionView{state: state, partial: true}
 		// Register only the senders this precheck uses to avoid allocating IDs for
@@ -1924,6 +1929,13 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 			if !a.needsPreparation {
 				continue
 			}
+			if i > 0 && !a.local && a.txn.TxType() == BlobTxnType && p.byHash[string(a.txn.IDHash[:])] != nil {
+				// An earlier penalty can evict the original, so the ordered pass must
+				// check the copy's slots before its proof. Leave the rest of the batch
+				// for that pass because a bad proof can skip later inputs from the same peer.
+				initial = batch.txns[:i]
+				break
+			}
 			a.txn.SenderID, a.txn.Traced = p.senders.getOrCreateID(a.sender, p.logger)
 			senderIDs = append(senderIDs, a.txn.SenderID)
 			if err := p.precheckCandidate(a, &batch, &view); err != nil {
@@ -1935,7 +1947,7 @@ func (p *TxPool) prepareTxns(ctx context.Context, txns TxnSlots, sources []remot
 	if err != nil {
 		return admissionBatch{}, err
 	}
-	if err := p.prepareCandidates(ctx, &batch); err != nil {
+	if err := p.prepareCandidates(ctx, initial, batch.cellsByHash); err != nil {
 		return admissionBatch{}, err
 	}
 	return batch, nil
@@ -1987,10 +1999,12 @@ func (a *txnAdmission) canPrepare() bool {
 	switch a.reason {
 	case txpoolcfg.NotSet:
 		return true
-	case txpoolcfg.Spammer, txpoolcfg.BlobSlotsOverflow, txpoolcfg.BlobPoolOverflow:
+	case txpoolcfg.Spammer, txpoolcfg.BlobSlotsOverflow:
 		// An earlier local input can change which hash is pooled and which
 		// slots a penalty frees. Preparation must finish before insertion.
 		return a.followsLocal
+	case txpoolcfg.BlobPoolOverflow:
+		return a.recheckBlobCapacity
 	default:
 		return false
 	}
@@ -1999,11 +2013,11 @@ func (a *txnAdmission) canPrepare() bool {
 // SetCode signer recovery and type-3 sidecar verification run outside the pool
 // lock at most once per input. With a stable state view, each preparation retry
 // finishes or skips that work for at least one more input.
-func (p *TxPool) prepareCandidates(ctx context.Context, batch *admissionBatch) error {
+func (p *TxPool) prepareCandidates(ctx context.Context, txns []txnAdmission, cells blobCells) error {
 	var offenders kzgOffenders
 	var needsNewPlan bool
-	for i := range batch.txns {
-		a := &batch.txns[i]
+	for i := range txns {
+		a := &txns[i]
 		if a.plannedEviction && offenders.skip(a.source) {
 			// Skipping this input cancels its penalty. Later inputs may need the
 			// slots it would have freed, so recheck them before preparing them.
@@ -2024,8 +2038,8 @@ func (p *TxPool) prepareCandidates(ctx context.Context, batch *admissionBatch) e
 			case a.txn.TxType() == SetCodeTxnType:
 				p.recoverAuthorizations(a.txn)
 			default:
-				if reason := p.validateBlobSidecar(a.txn, batch.cellsByHash); reason != txpoolcfg.Success {
-					if a.followsLocal {
+				if reason := p.validateBlobSidecar(a.txn, cells); reason != txpoolcfg.Success {
+					if a.recheckBlobCapacity {
 						a.sidecarIfEligible = reason
 					} else {
 						a.fixedReason = reason
@@ -2091,9 +2105,9 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 				}
 				continue
 			}
-			if a.followsLocal && a.txn.TxType() == FrameTxnType {
-				// The frame has been simulated. Its remaining checks use the blob
-				// slots left by earlier local inputs, so run them at insertion.
+			if (a.followsLocal || a.recheckBlobCapacity) && a.txn.TxType() == FrameTxnType {
+				// The frame has been simulated. Check its blob slots and sidecar at
+				// insertion, after earlier replacements and penalties take effect.
 				continue
 			}
 			if err := p.validateCandidate(a, &view, batch.cellsByHash, false); err != nil {
@@ -2239,21 +2253,24 @@ func (p *TxPool) applySenderPenalty(senderID uint64) {
 	}
 }
 
-// Earlier local inputs can replace a hash or protect it from eviction. Recheck
-// the affected remote inputs at insertion, when membership and peer skips are known.
+// An earlier local input can change which hashes a sender penalty evicts.
+// That can also free or retain blob capacity for other senders. Recheck affected
+// inputs at insertion, when membership, available slots and peer skips are known.
 func (p *TxPool) recheckMixedInput(a *txnAdmission, batch *admissionBatch, state kvcache.CacheView, offenders *kzgOffenders) error {
-	if a.local {
+	if a.local && !a.recheckBlobCapacity {
 		return nil
 	}
-	skip := offenders.skip(a.source)
+	skip := !a.local && offenders.skip(a.source)
 	checkSlots := a.fixedReason == txpoolcfg.NotSet && a.reason != txpoolcfg.SkippedAfterKZGFailure
 	if a.txn.TxType() == FrameTxnType {
 		checkSlots = a.reason == txpoolcfg.NotSet && !skip
 	}
-	if a.followsLocal && checkSlots {
+	checkCapacity := a.recheckBlobCapacity && (a.reason == txpoolcfg.BlobPoolOverflow || a.reason == txpoolcfg.NotSet)
+	if (a.followsLocal || checkCapacity) && checkSlots {
 		previous := a.reason
 		a.reason = txpoolcfg.NotSet
-		if err := p.validateCandidate(a, &admissionView{state: state}, batch.cellsByHash, !batch.overAccountSlots[a.sender]); err != nil {
+		skipAccountLimit := !a.followsLocal || !batch.overAccountSlots[a.sender]
+		if err := p.validateCandidate(a, &admissionView{state: state}, batch.cellsByHash, skipAccountLimit); err != nil {
 			return err
 		}
 		if a.reason == txpoolcfg.NotSet && (a.needsPreparation || previous == txpoolcfg.NonceTooDistant) {
@@ -2271,7 +2288,7 @@ func (p *TxPool) recheckMixedInput(a *txnAdmission, batch *admissionBatch, state
 	} else if a.reason == txpoolcfg.NotSet {
 		a.reason = a.sidecarIfEligible
 	}
-	if a.reason == txpoolcfg.UnmatchedBlobTxExt {
+	if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
 		offenders.add(a.source)
 	}
 	return nil
@@ -2375,7 +2392,7 @@ func (p *TxPool) addNewTxns(ctx context.Context, newTxns TxnSlots, sources []rem
 		})
 		switch {
 		case errors.Is(err, errPreparationRequired):
-			if err := p.prepareCandidates(ctx, &batch); err != nil {
+			if err := p.prepareCandidates(ctx, batch.txns, batch.cellsByHash); err != nil {
 				return nil, err
 			}
 		case errors.Is(err, errFrameStateChanged):
