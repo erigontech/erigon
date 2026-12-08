@@ -44,6 +44,7 @@ retire a set the inner workflow still holds open.
 | --- | --- | --- |
 | `Archival/Ownership.lean` | inner | set states, verbs, ownership of a coordinate, generation binding |
 | `Archival/Quorum.lean` | outer | quorum and its transitions, quorum growth and shrinkage, the offer, consumer timing |
+| `Archival/Roster.lean` | outer | who counts: the agreed roster, roster change as a protocol act, and where age may sit |
 
 ## Contradictions the model has already found
 
@@ -69,12 +70,34 @@ promotes the new one, and they disagree permanently. That is precisely the fork
 the no-tiebreak rule exists to prevent, reached without anyone acting
 illegitimately.
 
-`floorAtHighWater` is the barrier: take the floor from the high-water
+`floorAtHighWater` is one barrier: take the floor from the high-water
 population so a departure cannot lower the bar. Its cost is proved too — a
-genuinely smaller quorum then freezes, unable to promote anything. Choosing the
-barrier is choosing a freeze over a minority deciding history, and lowering the
-high-water mark has to be a deliberate act rather than a consequence of someone
-switching a node off.
+genuinely smaller quorum then freezes, unable to promote anything.
+
+**Resolved differently, 2026-12-08.** The high-water floor was rejected for
+exactly that liveness cost. The population a promotion is measured against is
+**agreed or configured**; changing it is a separate protocol, the equivalent of
+a fork. `Archival/Roster.lean` models that, and it names a defect in the
+implementation: the denominator today is *discovered*, not agreed — `issuers`
+is filled by whoever the node has `Observe`d, so the population is incidental.
+
+Age was proposed as the discriminator. The model says where it can go:
+
+- `agreed_denominator_is_stable` — an agreed roster admits no manufactured
+  quorum, because the figure a tally is compared against does not move.
+- the worked example — a **live-subset** denominator manufactures quorum
+  (10 agreed, floor 6, tally 4 short; 6 heard from, floor 4, same 4 decide), so
+  **age must not move the denominator**: a partition would promote a minority
+  and a consumer holding the old binding would disagree for ever.
+- `agreed_denominator_can_stall` — and a stable denominator stalls when members
+  fall silent. That cost does not disappear by agreeing the roster.
+- `shrink_needs_the_old_floor` — so age belongs in the **governance act**: it is
+  the evidence that a member has gone and the reason to propose removing it,
+  never the mechanism that enacts it. A roster change must clear the floor of
+  the roster it replaces, or a minority could shrink the roster and then promote
+  whatever it liked — the same attack, one level up, and far cheaper than
+  winning a vote.
+- `agreed_shrink_lowers_the_floor` — liveness returns by an act, not a timeout.
 
 ## Why ownership first
 
