@@ -2276,6 +2276,15 @@ func (s *BaseRoSnapshots) overdue(name string) bool {
 	return true
 }
 
+// ComingByDownload reports whether this file is already on its way. A producer
+// asks before writing a name the downloader owns: the copy that lands second
+// sits beside the other's accessor, and an accessor's offsets mean nothing
+// against bytes it was not built from.
+func (s *BaseRoSnapshots) ComingByDownload(name string) bool {
+	_, ok := s.comingByDownload([]string{name})
+	return ok
+}
+
 // comingByDownload reports the first of these names already on its way.
 func (s *BaseRoSnapshots) comingByDownload(names []string) (string, bool) {
 	fn := s.expectedByDownload.Load()

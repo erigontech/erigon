@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -32,13 +34,16 @@ import (
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapcfg"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	snaptype2 "github.com/erigontech/erigon/db/snaptype2"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 func nonceRange(from, to int) []uint64 {
@@ -341,4 +346,46 @@ func TestDumpTxsCollectsNothingAfterFailedTx(t *testing.T) {
 	}, 1, log.LvlInfo, log.New())
 	require.ErrorIs(t, err, errFirst)
 	require.Zero(t, afterFailure)
+}
+
+// A file the downloader has in flight is not missing, so retire must not produce
+// it. Producing it anyway leaves whichever copy lands second beside the other's
+// accessor, and an accessor's offsets mean nothing against bytes it was not
+// built from: every lookup but the first reads mid-word.
+func TestDumpBlocks_DefersToAFileComingByDownload(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
+	m := createDumpTestKV(t, chain.AllProtocolChanges, 1000, 1)
+	snConfig, _ := snapcfg.KnownCfg(networkname.Mainnet)
+	snConfig.ExpectBlocks = math.MaxUint64
+
+	s := snapshotsync.NewBaseRoSnapshots(
+		ethconfig.BlocksFreezing{ChainName: networkname.Mainnet},
+		m.Dirs.Snap, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, log.New())
+	t.Cleanup(s.Close)
+	var asked []string
+	s.SetExpectedByDownload(func(name string) bool {
+		asked = append(asked, name)
+		return strings.HasSuffix(name, "-headers.seg")
+	})
+
+	_, err := freezeblocks.DumpBlocks(
+		m.Ctx, 0, uint64(1000),
+		m.ChainConfig, m.Dirs.Tmp, m.Dirs.Snap, m.DB,
+		1, log.LvlInfo, log.New(), m.BlockReader, snConfig, s,
+	)
+	require.ErrorIs(t, err, freezeblocks.ErrRangeComingByDownload)
+
+	var askedSeg bool
+	for _, n := range asked {
+		if strings.HasSuffix(n, "-headers.seg") {
+			askedSeg = true
+		}
+	}
+	require.True(t, askedSeg, "the predicate must be asked about the segment, not only the index")
+
+	produced, globErr := filepath.Glob(filepath.Join(m.Dirs.Snap, "*-headers.seg"))
+	require.NoError(t, globErr)
+	require.Empty(t, produced, "nothing may be produced while a canonical copy is on its way")
 }

@@ -733,6 +733,10 @@ func (br *BlockRetire) BuildFilesInBackground(
 			br.logger.Debug("[snapshots] retire blocks: deferred to in-flight build", "err", err)
 			return
 		}
+		if errors.Is(err, ErrRangeComingByDownload) {
+			br.logger.Debug("[snapshots] retire blocks: deferred to a download in flight; will retry", "err", err)
+			return
+		}
 		if errors.Is(err, ErrRangeAheadOfHead) {
 			// Range extends past what forward exec has flushed to DB. Retire
 			// re-tries the range on the next scheduling tick once head
@@ -856,6 +860,10 @@ func (br *BlockRetire) DisableReadAhead() {
 // retriable — the range gets picked up on the next cycle once
 // forward exec catches up.
 var ErrRangeAheadOfHead = errors.New("dumpblocks: requested range extends past bodies stage progress")
+
+// ErrRangeComingByDownload is returned by DumpBlocks when the downloader
+// already has the range's data file in flight. Retire treats it as retriable.
+var ErrRangeComingByDownload = errors.New("dumpblocks: the range's file is coming by download")
 
 func DumpBlocks(ctx context.Context, blockFrom, blockTo uint64, chainConfig *chain.Config, tmpDir, snapDir string, chainDB kv.RoDB, workers int, lvl log.Lvl, logger log.Logger, blockReader dbservices.FullBlockReader, snCfg *snapcfg.Cfg, inProgress *snapshotsync.BaseRoSnapshots) ([]string, error) {
 	var firstTxNum uint64
@@ -1062,6 +1070,11 @@ func dumpRange(ctx context.Context, f snaptype.FileInfo, dumper dumpFunc, firstK
 	// Claim this (type, range) so a concurrent OpenFolder doesn't pick up the
 	// .seg before its index is built and race our BuildIndexes below.
 	if inProgress != nil {
+		// TryAcquireRange serialises local producers; it says nothing about a
+		// canonical copy already in flight, which owns this name.
+		if inProgress.ComingByDownload(f.Name()) {
+			return 0, fmt.Errorf("dump %s: %w", f.Name(), ErrRangeComingByDownload)
+		}
 		if !inProgress.TryAcquireRange(f.Type.Enum(), f.From, f.To) {
 			return 0, fmt.Errorf("dump %s: %w", f.Name(), snapshotsync.ErrRangeBuildInProgress)
 		}
