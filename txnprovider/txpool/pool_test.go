@@ -4071,6 +4071,47 @@ func TestRemoteCopyRechecksAccountSlotsAfterEviction(t *testing.T) {
 	require.Contains(t, pool.byHash, string(pooled[0].IDHash[:]))
 }
 
+func TestRemoteCopyAfterLocalReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		copyReplaced         bool
+		wantReplay, wantNext txpoolcfg.DiscardReason
+	}{
+		{"replacement", false, txpoolcfg.DuplicateHash, txpoolcfg.Spammer},
+		{"replaced transaction", true, txpoolcfg.Spammer, txpoolcfg.Success},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+			pool.cfg.AccountSlots = 2
+			old, highest := newTestSenderTxnSlot(t, sender, 0), newTestSenderTxnSlot(t, sender, 2)
+			reasons := submitRemoteTxns(t, pool, sender, old, newTestSenderTxnSlot(t, sender, 1), highest)
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
+
+			replacement := encodeRemoteTxn(t, newTestTxnSlot(0, 0, 2, 4, 100_000))
+			replay := *replacement
+			if tc.copyReplaced {
+				replay = *old
+			}
+			next, auth := newTestSetCodeWithAuthorization(t, pool.chainID, 3)
+			var batch TxnSlots
+			batch.Append(replacement, sender[:], true)
+			batch.Append(&replay, sender[:], false)
+			batch.Append(next, sender[:], false)
+			reasons, err := pool.AddLocalTxns(ctx, batch)
+			require.NoError(t, err)
+			assert.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, tc.wantReplay, tc.wantNext}, reasons)
+			require.NotContains(t, pool.byHash, string(highest.IDHash[:]))
+			if tc.wantNext == txpoolcfg.Success {
+				installed := pool.byHash[string(next.IDHash[:])]
+				require.NotNil(t, installed)
+				require.Same(t, installed, pool.auths[auth])
+			} else {
+				require.NotContains(t, pool.byHash, string(next.IDHash[:]))
+			}
+		})
+	}
+}
+
 func TestSenderPenaltyKeepsEarlierLocalReplacementAndItsPredecessors(t *testing.T) {
 	// The plan leaves two entries. With either limit, the local replacement
 	// actually protects all four.

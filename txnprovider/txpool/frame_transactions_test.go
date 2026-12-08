@@ -1767,17 +1767,29 @@ func TestRemoteFrameChecksPooledSidecar(t *testing.T) {
 	frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1}).Txn.(*types.FrameTransaction)
 	frame.Fees.MaxFee.SetUint64(2*frame.GetGasLimit() + 2*params.GasPerBlob)
 	slot := framePoolSlotWithBlob(t, frame)
-	var initial TxnSlots
-	initial.Append(slot, sender[:], true)
-	reasons, err := pool.AddLocalTxns(ctx, initial)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
-	pool.cfg.TotalBlobPoolLimit = 1
 	pool.cfg.BlobSlots = 0
-
-	var replay TxnSlot
+	var badProof TxnSlot
 	parser := NewTxnParseContext(frame.ChainID)
 	parser.WithSender(false)
+	_, err := parser.ParseTransaction(bytes.Clone(slot.Rlp), 0, &badProof, nil, false, true, nil)
+	require.NoError(t, err)
+	badProof.BlobBundles[0].Proofs[0][0] ^= 1
+	copyOfLocal, missingSidecar := *slot, *slot
+	missingSidecar.BlobBundles = nil
+	var initial TxnSlots
+	initial.Append(slot, sender[:], true)
+	initial.Append(&copyOfLocal, sender[:], false)
+	initial.Append(&missingSidecar, sender[:], false)
+	initial.Append(&badProof, sender[:], false)
+	initial.Append(&copyOfLocal, sender[:], false)
+	reasons, err := pool.AddLocalTxns(ctx, initial)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{
+		txpoolcfg.Success, txpoolcfg.DuplicateHash, txpoolcfg.UnequalBlobTxExt, txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure,
+	}, reasons)
+	pool.cfg.TotalBlobPoolLimit = 1
+
+	var replay TxnSlot
 	_, err = parser.ParseTransaction(slot.Rlp, 0, &replay, nil, false, true, nil)
 	require.NoError(t, err)
 	var txns TxnSlots
