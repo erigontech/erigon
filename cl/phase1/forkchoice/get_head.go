@@ -43,27 +43,25 @@ var errHeadWouldWait = errors.New("head read would wait")
 
 // lockStoreForHead takes f.mu for head selection, runs the slot starts up to the current slot and returns the latest
 // slot whose slot start has run. A tick stores the time before it runs or defers the slot start, so the proposer
-// boost, the checkpoints and the cached head can still belong to an earlier slot, and a tick that stores a later time
-// after the read can defer a slot start that this call runs too. Head selection must use the returned slot, not read
-// the time again. A try call leaves the slot starts to the tick and reports false, because an epoch-start promotion
-// can wait for checkpointStatesMu.
+// boost, the checkpoints and the cached head can still belong to an earlier slot. Head selection must use the returned
+// slot, not read the time again. A try call leaves the slot starts to the tick and reports false, because an
+// epoch-start promotion can wait for checkpointStatesMu.
 func (f *ForkChoiceStore) lockStoreForHead(try bool) (uint64, bool) {
 	if !try {
 		f.mu.Lock()
 	} else if !f.mu.TryLock() {
 		return 0, false
 	}
-	slot := f.Slot()
-	if slot > f.slotStartsRunThrough {
+	if f.Slot() > f.slotStartsRunThrough {
 		if try {
 			f.mu.Unlock()
 			return 0, false
 		}
-		f.runDeferredSlotStartsLocked(false)
-		f.runSlotStartsThroughLocked(slot)
-		slot = f.slotStartsRunThrough
+		// The slot is read after the drop, so it covers every dropped slot start.
+		f.deferredSlotStarts.drop()
+		f.runSlotStartsThroughLocked(f.Slot())
 	}
-	return slot, true
+	return f.slotStartsRunThrough, true
 }
 
 func (f *ForkChoiceStore) rlockStore(try bool) bool {
