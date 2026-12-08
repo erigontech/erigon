@@ -39,7 +39,19 @@ cat >"$work/runs-page2.json" <<'EOF'
 ]}
 EOF
 
-# Each FAKE_*_FAIL variable makes one kind of call fail.
+# Open pull requests, on two pages: this one (7), one with another branch name
+# and one at another commit.
+# FAKE_EXTRA_PULL adds one to the second page.
+cat >"$work/pulls-page1.json" <<'EOF'
+[{"number":7,"head":{"ref":"feature","sha":"head","repo":{"full_name":"renamed/erigon"}}},
+ {"number":8,"head":{"ref":"other","sha":"head","repo":{"full_name":"erigontech/erigon"}}}]
+EOF
+cat >"$work/pulls-page2.json" <<'EOF'
+[{"number":9,"head":{"ref":"feature","sha":"old","repo":{"full_name":"other/erigon"}}}]
+EOF
+
+# Each FAKE_*_FAIL variable makes one kind of call fail. Later pages are returned
+# only with --paginate.
 mkdir -p "$work/bin"
 cat >"$work/bin/gh" <<'EOF'
 #!/usr/bin/env bash
@@ -58,14 +70,21 @@ case "$*" in
     # Apply the query's head_sha and event filters, as the API does.
     sha=$(sed -nE 's/.*[?&]head_sha=([^&]*).*/\1/p' <<<"$*")
     event=$(sed -nE 's/.*[?&]event=([^&]*).*/\1/p' <<<"$*")
-    for page in "$WORK/runs-page1.json" "$WORK/runs-page2.json"; do
+    pages="$WORK/runs-page1.json"
+    [[ " $* " == *" --paginate "* ]] && pages="$pages $WORK/runs-page2.json"
+    for page in $pages; do
       jq -c --arg sha "$sha" --arg event "$event" '.workflow_runs |= map(select(
         ($sha == "" or .head_sha == $sha) and ($event == "" or .event == $event)))' "$page"
     done ;;
   *"-X PATCH"*) [ -n "${FAKE_CLOSE_FAIL:-}" ] && exit 1; true ;;
   *"-X DELETE"*) [ -n "${FAKE_DELETE_FAIL:-}" ] && exit 1; true ;;
   *"/force-cancel"*) [ -n "${FAKE_CANCEL_FAIL:-}" ] && exit 1; true ;;
-  *"pulls -f head="*) [ -n "${FAKE_SAME_BRANCH_FAIL:-}" ] && exit 1; echo "${FAKE_SAME_BRANCH_PRS:-0}" ;;
+  *"pulls?"*)
+    [ -n "${FAKE_PULLS_FAIL:-}" ] && exit 1
+    cat "$WORK/pulls-page1.json"
+    if [[ " $* " == *" --paginate "* ]]; then
+      jq -c --argjson extra "${FAKE_EXTRA_PULL:-null}" '. + ([$extra] - [null])' "$WORK/pulls-page2.json"
+    fi ;;
   *pulls/*) [ -n "${FAKE_STATE_FAIL:-}" ] && exit 1; echo "$FAKE_STATE" ;;
   "pr comment"*) [ -n "${FAKE_COMMENT_FAIL:-}" ] && exit 1; cat "${@: -1}" >>"$GH_LOG" ;;
 esac
@@ -117,12 +136,11 @@ run_case "no protected path" 0 0 "" 'cl/foo.go\nREADME.md\n'
 
 run_case "workflow change" 0 1 "$closes" '.github/workflows/probe.yml\ncl/a.go\n'
 expect "workflow change" 'compare/base\.\.\.head'
-expect "workflow change" 'pulls -f head=erigontech:feature -f state=open'
+expect "workflow change" '^gh api repos/erigontech/erigon/pulls\?state=open&per_page=100 --paginate$'
 expect "workflow change" '^- `\.github/workflows/probe\.yml`$'
 expect "workflow change" '^cc @erigontech/notifications$'
 expect "workflow change" '-X POST repos/erigontech/erigon/actions/runs/102/force-cancel$'
 expect "workflow change" '-X POST repos/erigontech/erigon/actions/runs/104/force-cancel$'
-expect "workflow change" '-X POST repos/erigontech/erigon/actions/runs/109/force-cancel$'
 expect_not "workflow change" 'RUNS-PIPED'
 
 # Every protected name, in a sub-directory, so that removing a pattern or making
@@ -147,15 +165,21 @@ expect_not "close failure" 'pr comment'
 run_case "comment failure is not fatal" 0 1 "$closes" '.github/workflows/probe.yml\n' FAKE_COMMENT_FAIL=1
 run_case "runs listing failure after the comment" 1 1 "" '.github/workflows/probe.yml\n' FAKE_RUNS_FAIL=1
 expect "runs listing failure after the comment" '^cc @erigontech/notifications$'
-run_case "branch lookup failure after the comment" 1 1 "" '.github/workflows/probe.yml\n' FAKE_SAME_BRANCH_FAIL=1
+run_case "pull request listing failure after the comment" 1 1 "" '.github/workflows/probe.yml\n' FAKE_PULLS_FAIL=1
 run_case "delete failure fails the job, other runs still handled" 1 1 "$closes" '.github/workflows/probe.yml\n' FAKE_DELETE_FAIL=1
 run_case "cancel failure fails the job, other runs still handled" 1 1 "$closes" '.github/workflows/probe.yml\n' FAKE_CANCEL_FAIL=1
 
 run_case "already closed: only cleanup" 0 0 "$closes" '.github/workflows/probe.yml\n' FAKE_STATE=closed
 expect_not "already closed: only cleanup" 'pr comment'
-# A fork that copies the branch name and commit of an open pull request of this
-# repository: review-event runs 105 and 109 could be that pull request's, so they stay.
-run_case "branch name of an open same-repository pull request" 0 1 "101 102 104" '.github/workflows/probe.yml\n' FAKE_SAME_BRANCH_PRS=1
+# Another open pull request with the same branch name and commit, from this
+# repository or another fork: review-event runs 105 and 109 could be its runs, so
+# they stay.
+run_case "branch name of an open same-repository pull request" 0 1 "101 102 104" '.github/workflows/probe.yml\n' \
+  FAKE_EXTRA_PULL='{"number":10,"head":{"ref":"feature","sha":"head","repo":{"full_name":"erigontech/erigon"}}}'
+run_case "branch name of another fork's open pull request" 0 1 "101 102 104" '.github/workflows/probe.yml\n' \
+  FAKE_EXTRA_PULL='{"number":11,"head":{"ref":"feature","sha":"head","repo":{"full_name":"other/erigon"}}}'
+run_case "branch name of a pull request whose fork was deleted" 0 1 "101 102 104" '.github/workflows/probe.yml\n' \
+  FAKE_EXTRA_PULL='{"number":12,"head":{"ref":"feature","sha":"head","repo":null}}'
 run_case "no notification team" 0 1 "$closes" '.github/workflows/probe.yml\n' NOTIFICATION_TEAM=
 expect_not "no notification team" '^cc '
 
@@ -186,7 +210,9 @@ else
 fi
 
 # Every input of the script, except the runner's own RUNNER_TEMP, comes from the step env.
-for var in $(sed -n 's/^# Inputs (env): //p' "$script" | tr -d ',' | tr ' ' '\n' | grep -vx RUNNER_TEMP); do
+inputs=$(sed -n '/^# Inputs (env):/,/^# Test:/p' "$script" | sed -e '$d' -e 's/^# Inputs (env)://' -e 's/^#//' \
+  | tr ', ' '\n\n' | grep -E '^[A-Z][A-Z_]*$' | grep -vx RUNNER_TEMP)
+for var in $inputs; do
   if grep -qE "^ +$var: " "$workflow"; then ok "workflow: sets $var"; else not_ok "workflow: does not set $var"; fi
 done
 
