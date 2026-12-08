@@ -23,6 +23,8 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/c2h5oh/datasize"
+
 	"github.com/erigontech/erigon/common/estimate"
 	"github.com/erigontech/erigon/db/datadir"
 )
@@ -66,8 +68,8 @@ const (
 	DefaultRpcTxSyncDefaultTimeout   = 25 * time.Second
 	DefaultRpcTxSyncMaxTimeout       = 1 * time.Minute
 	DefaultGasCap                    = 50_000_000
-	DefaultSubscriptionLimit         = 1024      // concurrent subscriptions one connection may hold, as in reth
-	DefaultTraceLimit                = 512 << 20 // bytes of traces one trace_* request may hold, about 512 MiB of answer
+	DefaultSubscriptionLimit         = 1024 // concurrent subscriptions one connection may hold, as in reth
+	DefaultTraceLimit                = int(512 * datasize.MB)
 )
 
 type BaseApiConfig struct {
@@ -80,15 +82,14 @@ type BaseApiConfig struct {
 	TraceConcurrency  int // trace_* and ots_traceTransaction requests traced at once, the rest wait; 0 = no limit
 }
 
-// DefaultTraceConcurrency is the default number of trace_* and ots_traceTransaction requests traced at once, for a
-// --rpc.trace.limit of limit bytes.
+// DefaultTraceConcurrency is the default --rpc.trace.concurrency for a --rpc.trace.limit of limit bytes.
 func DefaultTraceConcurrency(limit int) int {
 	return traceConcurrency(runtime.GOMAXPROCS(0), estimate.TotalMemory(), limit)
 }
 
-// traceConcurrency is the cores less two, at least two, as reth does, but at most one per four times limit of memory:
-// a request at the limit takes about three times it while it is answered, which leaves a quarter of the memory to the
-// node. A limit of 0, no limit, counts as DefaultTraceLimit. A memory of 0 is unknown and leaves the cores.
+// traceConcurrency is the cores less two, at least two, and at most one per four times limit of memory, since a
+// request at the limit takes about three times it while answered. A limit of 0 counts as the default, and a memory of
+// 0 (unknown) caps nothing.
 func traceConcurrency(procs int, memory uint64, limit int) int {
 	n := max(procs-2, 2)
 	if memory == 0 {
