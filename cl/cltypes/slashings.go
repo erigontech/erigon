@@ -50,8 +50,9 @@ func (p *ProposerSlashing) EncodeSSZ(dst []byte) ([]byte, error) {
 }
 
 func (p *ProposerSlashing) DecodeSSZ(buf []byte, version int) error {
-	p.Header1 = new(SignedBeaconBlockHeader)
-	p.Header2 = new(SignedBeaconBlockHeader)
+	pq := version >= int(clparams.PQVersion)
+	p.Header1 = &SignedBeaconBlockHeader{pq: pq}
+	p.Header2 = &SignedBeaconBlockHeader{pq: pq}
 	return ssz2.UnmarshalSSZ(buf, version, p.Header1, p.Header2)
 }
 

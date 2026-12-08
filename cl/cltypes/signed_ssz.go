@@ -16,15 +16,21 @@
 
 package cltypes
 
-import "github.com/erigontech/erigon/common/length"
+import (
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/common/length"
+)
+
+// signatureVersion gives the solid signature helpers a version for a pq flag. Signed containers keep
+// the flag instead of their version, so pre-PQ values compare equal whether decoded or built.
+func signatureVersion(pq bool) clparams.StateVersion {
+	if pq {
+		return clparams.PQVersion
+	}
+	return clparams.Phase0Version
+}
 
 // A signed container adds a 96-byte BLS signature to its message.
 func signedStaticSize(messageSize int) int {
 	return length.Bytes96 + messageSize
-}
-
-// A dynamic message also occupies a 4-byte offset in the fixed section.
-func signedDynamicSize(messageSize int) int {
-	const dynamicOffsetSize = 4
-	return signedStaticSize(messageSize) + dynamicOffsetSize
 }

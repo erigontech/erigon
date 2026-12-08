@@ -22,13 +22,17 @@ var (
 
 // ExecutionRequests groups execution-layer requests carried by a payload.
 // Electra defines deposits, withdrawals, and consolidations; Gloas adds builder
-// deposits and exits.
+// deposits and exits; PQ adds preregistrations and voluntary exits.
 type ExecutionRequests struct {
 	Deposits        *solid.ListSSZ[*solid.DepositRequest]        `json:"deposits"`
 	Withdrawals     *solid.ListSSZ[*solid.WithdrawalRequest]     `json:"withdrawals"`
 	Consolidations  *solid.ListSSZ[*solid.ConsolidationRequest]  `json:"consolidations"`
 	BuilderDeposits *solid.ListSSZ[*solid.BuilderDepositRequest] `json:"builder_deposits"`
 	BuilderExits    *solid.ListSSZ[*solid.BuilderExitRequest]    `json:"builder_exits"`
+
+	ValidatorPreregistrations *solid.ListSSZ[*solid.ValidatorPreregistrationRequest] `json:"validator_preregistrations,omitempty"`
+	BuilderPreregistrations   *solid.ListSSZ[*solid.BuilderPreregistrationRequest]   `json:"builder_preregistrations,omitempty"`
+	VoluntaryExits            *solid.ListSSZ[*solid.VoluntaryExitRequest]            `json:"voluntary_exits,omitempty"`
 
 	cfg     *clparams.BeaconChainConfig
 	version clparams.StateVersion
@@ -89,6 +93,32 @@ func (e *ExecutionRequests) ensureLists() {
 	} else if e.BuilderExits == nil {
 		e.BuilderExits = solid.NewStaticListSSZ[*solid.BuilderExitRequest](int(e.cfg.MaxBuilderExitRequestsPerPayload), solid.SizeBuilderExitRequest)
 	}
+	if e.effectiveVersion() < clparams.PQVersion {
+		return
+	}
+	if e.ValidatorPreregistrations == nil {
+		e.ValidatorPreregistrations = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.ValidatorPreregistrationRequest](progressiveRequestDecodeLimit(solid.SizeValidatorPreregistrationRequest), solid.SizeValidatorPreregistrationRequest)
+	}
+	if e.BuilderPreregistrations == nil {
+		e.BuilderPreregistrations = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderPreregistrationRequest](progressiveRequestDecodeLimit(solid.SizeBuilderPreregistrationRequest), solid.SizeBuilderPreregistrationRequest)
+	}
+	if e.VoluntaryExits == nil {
+		e.VoluntaryExits = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.VoluntaryExitRequest](progressiveRequestDecodeLimit(solid.SizeVoluntaryExitRequest), solid.SizeVoluntaryExitRequest)
+	}
+}
+
+// pqExecutionRequestsActiveFields keeps the slots of the removed EIP-8483 registration lists as gaps.
+var pqExecutionRequestsActiveFields = []bool{true, true, true, true, true, false, false, true, true, true}
+
+func (e *ExecutionRequests) schema() []any {
+	s := []any{e.Deposits, e.Withdrawals, e.Consolidations}
+	if e.effectiveVersion() >= clparams.GloasVersion {
+		s = append(s, e.BuilderDeposits, e.BuilderExits)
+	}
+	if e.effectiveVersion() >= clparams.PQVersion {
+		s = append(s, e.ValidatorPreregistrations, e.BuilderPreregistrations, e.VoluntaryExits)
+	}
+	return s
 }
 
 func progressiveRequestDecodeLimit(bytesPerElement int) int {
@@ -99,42 +129,27 @@ func (e *ExecutionRequests) EncodingSizeSSZ() int {
 	e.ensureLists()
 	// Every field is a dynamic list, so each contributes a 4-byte offset.
 	const dynamicOffsetSize = 4
-	size := 3*dynamicOffsetSize +
-		e.Deposits.EncodingSizeSSZ() +
-		e.Withdrawals.EncodingSizeSSZ() +
-		e.Consolidations.EncodingSizeSSZ()
-	if e.effectiveVersion() < clparams.GloasVersion {
-		return size
+	size := 0
+	for _, field := range e.schema() {
+		size += dynamicOffsetSize + field.(ssz2.SizedObjectSSZ).EncodingSizeSSZ()
 	}
-	return size +
-		2*dynamicOffsetSize +
-		e.BuilderDeposits.EncodingSizeSSZ() +
-		e.BuilderExits.EncodingSizeSSZ()
+	return size
 }
 
 func (e *ExecutionRequests) EncodeSSZ(buf []byte) ([]byte, error) {
 	e.ensureLists()
-	if e.effectiveVersion() < clparams.GloasVersion {
-		return ssz2.MarshalSSZ(buf, e.Deposits, e.Withdrawals, e.Consolidations)
-	}
-	return ssz2.MarshalSSZ(buf, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits)
+	return ssz2.MarshalSSZ(buf, e.schema()...)
 }
 
 func (e *ExecutionRequests) DecodeSSZ(buf []byte, version int) error {
 	e.initializeDecodeLists(version)
-	if e.effectiveVersion() < clparams.GloasVersion {
-		return ssz2.UnmarshalSSZ(buf, version, e.Deposits, e.Withdrawals, e.Consolidations)
-	}
-	return ssz2.UnmarshalSSZ(buf, version, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits)
+	return ssz2.UnmarshalSSZ(buf, version, e.schema()...)
 }
 
 // DecodeSSZStrict decodes execution requests using canonical SSZ rules.
 func (e *ExecutionRequests) DecodeSSZStrict(buf []byte, version int) error {
 	e.initializeDecodeLists(version)
-	if e.effectiveVersion() < clparams.GloasVersion {
-		return ssz2.UnmarshalSSZStrict(buf, version, e.Deposits, e.Withdrawals, e.Consolidations)
-	}
-	return ssz2.UnmarshalSSZStrict(buf, version, e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits)
+	return ssz2.UnmarshalSSZStrict(buf, version, e.schema()...)
 }
 
 func (e *ExecutionRequests) initializeDecodeLists(version int) {
@@ -145,6 +160,11 @@ func (e *ExecutionRequests) initializeDecodeLists(version int) {
 		e.Consolidations = nil
 		e.BuilderDeposits = nil
 		e.BuilderExits = nil
+	}
+	if decodedVersion < clparams.PQVersion {
+		e.ValidatorPreregistrations = nil
+		e.BuilderPreregistrations = nil
+		e.VoluntaryExits = nil
 	}
 	e.version = decodedVersion
 	e.ensureLists()
@@ -193,7 +213,25 @@ func (e *ExecutionRequests) Clone() clonable.Clonable {
 		out.BuilderExits.Append(&copied)
 		return true
 	})
+	if e.effectiveVersion() >= clparams.PQVersion {
+		appendRequestCopies(out.ValidatorPreregistrations, e.ValidatorPreregistrations)
+		appendRequestCopies(out.BuilderPreregistrations, e.BuilderPreregistrations)
+		appendRequestCopies(out.VoluntaryExits, e.VoluntaryExits)
+	}
 	return out
+}
+
+func appendRequestCopies[T any, P interface {
+	*T
+	solid.EncodableHashableSSZ
+}](dst, src *solid.ListSSZ[P]) {
+	src.Range(func(_ int, request P, _ int) bool {
+		if request != nil {
+			copied := *request
+			dst.Append(&copied)
+		}
+		return true
+	})
 }
 
 func (e *ExecutionRequests) HashSSZ() ([32]byte, error) {
@@ -221,7 +259,23 @@ func (e *ExecutionRequests) HashSSZ() ([32]byte, error) {
 	if err != nil {
 		return [32]byte{}, err
 	}
-	return merkle_tree.ProgressiveContainerRootAll(deposits[:], withdrawals[:], consolidations[:], builderDeposits[:], builderExits[:])
+	if e.effectiveVersion() < clparams.PQVersion {
+		return merkle_tree.ProgressiveContainerRootAll(deposits[:], withdrawals[:], consolidations[:], builderDeposits[:], builderExits[:])
+	}
+	validatorPreregistrations, err := e.ValidatorPreregistrations.HashSSZProgressive(nil)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	builderPreregistrations, err := e.BuilderPreregistrations.HashSSZProgressive(nil)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	voluntaryExits, err := e.VoluntaryExits.HashSSZProgressive(nil)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return merkle_tree.ProgressiveContainerRoot(pqExecutionRequestsActiveFields, deposits[:], withdrawals[:], consolidations[:], builderDeposits[:], builderExits[:],
+		validatorPreregistrations[:], builderPreregistrations[:], voluntaryExits[:])
 }
 
 func (e *ExecutionRequests) Static() bool {
@@ -244,6 +298,17 @@ func (e *ExecutionRequests) validateForConfig(cfg *clparams.BeaconChainConfig) e
 	if err := e.BuilderExits.ValidateBounds(int(cfg.MaxBuilderExitRequestsPerPayload)); err != nil {
 		return fmt.Errorf("builder exits: %w", err)
 	}
+	if e.effectiveVersion() >= clparams.PQVersion {
+		if err := e.ValidatorPreregistrations.ValidateBounds(int(cfg.MaxValidatorPreregistrationRequestsPerPayload)); err != nil {
+			return fmt.Errorf("validator preregistrations: %w", err)
+		}
+		if err := e.BuilderPreregistrations.ValidateBounds(int(cfg.MaxBuilderPreregistrationRequestsPerPayload)); err != nil {
+			return fmt.Errorf("builder preregistrations: %w", err)
+		}
+		if err := e.VoluntaryExits.ValidateBounds(int(cfg.MaxVoluntaryExitRequestsPerPayload)); err != nil {
+			return fmt.Errorf("voluntary exits: %w", err)
+		}
+	}
 	return e.validateListElements()
 }
 
@@ -263,6 +328,9 @@ func (e *ExecutionRequests) validateListsPresent() error {
 	if e.BuilderExits == nil {
 		return errors.New("nil builder exit requests")
 	}
+	if e.effectiveVersion() >= clparams.PQVersion && (e.ValidatorPreregistrations == nil || e.BuilderPreregistrations == nil || e.VoluntaryExits == nil) {
+		return errors.New("nil pq execution requests")
+	}
 	return nil
 }
 
@@ -279,7 +347,19 @@ func (e *ExecutionRequests) validateListElements() error {
 	if err := solid.RangeErr(e.BuilderDeposits, rejectNilRequest("builder deposit", func(request *solid.BuilderDepositRequest) bool { return request == nil })); err != nil {
 		return err
 	}
-	return solid.RangeErr(e.BuilderExits, rejectNilRequest("builder exit", func(request *solid.BuilderExitRequest) bool { return request == nil }))
+	if err := solid.RangeErr(e.BuilderExits, rejectNilRequest("builder exit", func(request *solid.BuilderExitRequest) bool { return request == nil })); err != nil {
+		return err
+	}
+	if e.effectiveVersion() < clparams.PQVersion {
+		return nil
+	}
+	if err := solid.RangeErr(e.ValidatorPreregistrations, rejectNilRequest("validator preregistration", func(request *solid.ValidatorPreregistrationRequest) bool { return request == nil })); err != nil {
+		return err
+	}
+	if err := solid.RangeErr(e.BuilderPreregistrations, rejectNilRequest("builder preregistration", func(request *solid.BuilderPreregistrationRequest) bool { return request == nil })); err != nil {
+		return err
+	}
+	return solid.RangeErr(e.VoluntaryExits, rejectNilRequest("voluntary exit", func(request *solid.VoluntaryExitRequest) bool { return request == nil }))
 }
 
 func (e *ExecutionRequests) validateForPersistence(_ *clparams.BeaconChainConfig) error {
@@ -300,6 +380,17 @@ func (e *ExecutionRequests) validateForPersistence(_ *clparams.BeaconChainConfig
 	}
 	if err := e.BuilderExits.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeBuilderExitRequest)); err != nil {
 		return fmt.Errorf("builder exits exceed decoder resource limit: %w", err)
+	}
+	if e.effectiveVersion() >= clparams.PQVersion {
+		if err := e.ValidatorPreregistrations.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeValidatorPreregistrationRequest)); err != nil {
+			return fmt.Errorf("validator preregistrations exceed decoder resource limit: %w", err)
+		}
+		if err := e.BuilderPreregistrations.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeBuilderPreregistrationRequest)); err != nil {
+			return fmt.Errorf("builder preregistrations exceed decoder resource limit: %w", err)
+		}
+		if err := e.VoluntaryExits.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeVoluntaryExitRequest)); err != nil {
+			return fmt.Errorf("voluntary exits exceed decoder resource limit: %w", err)
+		}
 	}
 	return e.validateListElements()
 }

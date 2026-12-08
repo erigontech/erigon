@@ -508,16 +508,26 @@ func (e *ExecutionPayloadBid) Copy() *ExecutionPayloadBid {
 
 // SignedExecutionPayloadBid represents a signed execution payload bid.
 type SignedExecutionPayloadBid struct {
-	Message   *ExecutionPayloadBid `json:"message"`
-	Signature common.Bytes96       `json:"signature"`
+	Message       *ExecutionPayloadBid `json:"message"`
+	Signature     common.Bytes96       `json:"signature"`
+	XMSSSignature []byte               `json:"-"` // replaces Signature from PQ
+	pq            bool
+}
+
+func (s *SignedExecutionPayloadBid) signatureField() ([]byte, error) {
+	return solid.EncodeSignatureField(signatureVersion(s.pq), &s.Signature, s.XMSSSignature)
 }
 
 func (s *SignedExecutionPayloadBid) HashSSZ() ([32]byte, error) {
-	return merkle_tree.HashTreeRoot(s.Message, s.Signature[:])
+	sig, err := s.signatureField()
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return merkle_tree.HashTreeRoot(s.Message, sig)
 }
 
 func (s *SignedExecutionPayloadBid) EncodingSizeSSZ() int {
-	return signedDynamicSize(s.Message.EncodingSizeSSZ())
+	return 4 + solid.SignatureSize(signatureVersion(s.pq)) + s.Message.EncodingSizeSSZ()
 }
 
 func (s *SignedExecutionPayloadBid) Static() bool {
@@ -525,7 +535,11 @@ func (s *SignedExecutionPayloadBid) Static() bool {
 }
 
 func (s *SignedExecutionPayloadBid) EncodeSSZ(buf []byte) ([]byte, error) {
-	return ssz2.MarshalSSZ(buf, s.Message, s.Signature[:])
+	sig, err := s.signatureField()
+	if err != nil {
+		return nil, err
+	}
+	return ssz2.MarshalSSZ(buf, s.Message, sig)
 }
 
 func (s *SignedExecutionPayloadBid) DecodeSSZ(buf []byte, version int) error {
@@ -543,16 +557,20 @@ func (s *SignedExecutionPayloadBid) decodeSSZ(buf []byte, version int, strict bo
 			BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](maxBlobCommitmentsForConfig(clparams.GetBeaconConfig()), 48),
 		}
 	}
+	s.pq = version >= int(clparams.PQVersion)
+	sig := solid.DecodeSignatureField(clparams.StateVersion(version), &s.Signature, &s.XMSSSignature)
 	if strict {
-		return ssz2.UnmarshalSSZStrict(buf, version, s.Message, s.Signature[:])
+		return ssz2.UnmarshalSSZStrict(buf, version, s.Message, sig)
 	}
-	return ssz2.UnmarshalSSZ(buf, version, s.Message, s.Signature[:])
+	return ssz2.UnmarshalSSZ(buf, version, s.Message, sig)
 }
 
 func (s *SignedExecutionPayloadBid) Clone() clonable.Clonable {
 	return &SignedExecutionPayloadBid{
-		Message:   s.Message.Clone().(*ExecutionPayloadBid),
-		Signature: s.Signature,
+		Message:       s.Message.Clone().(*ExecutionPayloadBid),
+		Signature:     s.Signature,
+		XMSSSignature: bytes.Clone(s.XMSSSignature),
+		pq:            s.pq,
 	}
 }
 
@@ -797,10 +815,12 @@ func (e *ExecutionPayloadEnvelope) Clone() clonable.Clonable {
 
 // SignedExecutionPayloadEnvelope represents a signed execution payload envelope.
 type SignedExecutionPayloadEnvelope struct {
-	Message   *ExecutionPayloadEnvelope `json:"message"`
-	Signature common.Bytes96            `json:"signature"`
+	Message       *ExecutionPayloadEnvelope `json:"message"`
+	Signature     common.Bytes96            `json:"signature"`
+	XMSSSignature []byte                    `json:"-"` // replaces Signature from PQ
 
 	beaconCfg *clparams.BeaconChainConfig
+	pq        bool
 }
 
 // ValidateForConfig checks structural and protocol constraints before hashing an envelope.
@@ -898,7 +918,11 @@ func (s *SignedExecutionPayloadEnvelope) ValidateForPersistence(cfg *clparams.Be
 }
 
 func (s *SignedExecutionPayloadEnvelope) HashSSZ() ([32]byte, error) {
-	return merkle_tree.HashTreeRoot(s.Message, s.Signature[:])
+	sig, err := solid.EncodeSignatureField(signatureVersion(s.pq), &s.Signature, s.XMSSSignature)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return merkle_tree.HashTreeRoot(s.Message, sig)
 }
 
 func (s *SignedExecutionPayloadEnvelope) Static() bool {
@@ -909,7 +933,11 @@ func (s *SignedExecutionPayloadEnvelope) EncodeSSZ(buf []byte) ([]byte, error) {
 	if size := s.EncodingSizeSSZ(); size < 0 || uint64(size) > clparams.MaxChunkSize {
 		return nil, fmt.Errorf("execution payload envelope encoding size %d exceeds max %d", size, clparams.MaxChunkSize)
 	}
-	return ssz2.MarshalSSZ(buf, s.Message, s.Signature[:])
+	sig, err := solid.EncodeSignatureField(signatureVersion(s.pq), &s.Signature, s.XMSSSignature)
+	if err != nil {
+		return nil, err
+	}
+	return ssz2.MarshalSSZ(buf, s.Message, sig)
 }
 
 func (s *SignedExecutionPayloadEnvelope) DecodeSSZ(buf []byte, version int) error {
@@ -925,14 +953,16 @@ func (s *SignedExecutionPayloadEnvelope) decodeSSZ(buf []byte, version int, stri
 	if s.Message == nil {
 		s.Message = NewExecutionPayloadEnvelope(s.beaconCfg)
 	}
+	s.pq = version >= int(clparams.PQVersion)
+	sig := solid.DecodeSignatureField(clparams.StateVersion(version), &s.Signature, &s.XMSSSignature)
 	if strict {
-		return ssz2.UnmarshalSSZStrict(buf, version, s.Message, s.Signature[:])
+		return ssz2.UnmarshalSSZStrict(buf, version, s.Message, sig)
 	}
-	return ssz2.UnmarshalSSZ(buf, version, s.Message, s.Signature[:])
+	return ssz2.UnmarshalSSZ(buf, version, s.Message, sig)
 }
 
 func (s *SignedExecutionPayloadEnvelope) EncodingSizeSSZ() int {
-	return signedDynamicSize(s.Message.EncodingSizeSSZ())
+	return 4 + solid.SignatureSize(signatureVersion(s.pq)) + s.Message.EncodingSizeSSZ()
 }
 
 func (s *SignedExecutionPayloadEnvelope) Clone() clonable.Clonable {
@@ -941,9 +971,11 @@ func (s *SignedExecutionPayloadEnvelope) Clone() clonable.Clonable {
 		message = s.Message.Clone().(*ExecutionPayloadEnvelope)
 	}
 	return &SignedExecutionPayloadEnvelope{
-		Message:   message,
-		Signature: s.Signature,
-		beaconCfg: s.beaconCfg,
+		Message:       message,
+		Signature:     s.Signature,
+		XMSSSignature: bytes.Clone(s.XMSSSignature),
+		beaconCfg:     s.beaconCfg,
+		pq:            s.pq,
 	}
 }
 

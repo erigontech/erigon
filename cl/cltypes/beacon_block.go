@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/ssz"
 )
@@ -71,14 +72,17 @@ var (
 
 // Definition of SignedBeaconBlock
 type SignedBeaconBlock struct {
-	Block     *BeaconBlock   `json:"message"`
-	Signature common.Bytes96 `json:"signature"`
+	Block         *BeaconBlock   `json:"message"`
+	Signature     common.Bytes96 `json:"signature"`
+	XMSSSignature []byte         `json:"-"` // replaces Signature from PQ
 }
 
 func NewSignedBeaconBlock(beaconCfg *clparams.BeaconChainConfig, version clparams.StateVersion) *SignedBeaconBlock {
-	return &SignedBeaconBlock{
-		Block: NewBeaconBlock(beaconCfg, version),
+	b := &SignedBeaconBlock{Block: NewBeaconBlock(beaconCfg, version)}
+	if version >= clparams.PQVersion {
+		b.XMSSSignature = make([]byte, clparams.XMSSSignatureSize)
 	}
+	return b
 }
 
 func (b *SignedBeaconBlock) Blinded() (*SignedBlindedBeaconBlock, error) {
@@ -98,7 +102,9 @@ func (b *SignedBeaconBlock) SignedBeaconBlockHeader() *SignedBeaconBlockHeader {
 		panic(err)
 	}
 	return &SignedBeaconBlockHeader{
-		Signature: b.Signature,
+		Signature:     b.Signature,
+		XMSSSignature: bytes.Clone(b.XMSSSignature),
+		pq:            b.Version() >= clparams.PQVersion,
 		Header: &BeaconBlockHeader{
 			Slot:          b.Block.Slot,
 			ProposerIndex: b.Block.ProposerIndex,
@@ -115,26 +121,34 @@ func (b *SignedBeaconBlock) Version() clparams.StateVersion {
 }
 
 func (b *SignedBeaconBlock) EncodeSSZ(buf []byte) ([]byte, error) {
-	return ssz2.MarshalSSZ(buf, b.Block, b.Signature[:])
+	sig, err := solid.EncodeSignatureField(b.Version(), &b.Signature, b.XMSSSignature)
+	if err != nil {
+		return nil, err
+	}
+	return ssz2.MarshalSSZ(buf, b.Block, sig)
 }
 
 func (b *SignedBeaconBlock) EncodingSizeSSZ() int {
 	if b.Block == nil {
 		return 100
 	}
-	return 100 + b.Block.EncodingSizeSSZ()
+	return 4 + solid.SignatureSize(b.Version()) + b.Block.EncodingSizeSSZ()
 }
 
 func (b *SignedBeaconBlock) DecodeSSZ(buf []byte, s int) error {
-	return ssz2.UnmarshalSSZ(buf, s, b.Block, b.Signature[:])
+	return ssz2.UnmarshalSSZ(buf, s, b.Block, solid.DecodeSignatureField(clparams.StateVersion(s), &b.Signature, &b.XMSSSignature))
 }
 
 func (b *SignedBeaconBlock) DecodeSSZStrict(buf []byte, version int) error {
-	return ssz2.UnmarshalSSZStrict(buf, version, b.Block, b.Signature[:])
+	return ssz2.UnmarshalSSZStrict(buf, version, b.Block, solid.DecodeSignatureField(clparams.StateVersion(version), &b.Signature, &b.XMSSSignature))
 }
 
 func (b *SignedBeaconBlock) HashSSZ() ([32]byte, error) {
-	return merkle_tree.HashTreeRoot(b.Block, b.Signature[:])
+	sig, err := solid.EncodeSignatureField(b.Version(), &b.Signature, b.XMSSSignature)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return merkle_tree.HashTreeRoot(b.Block, sig)
 }
 
 func (b *SignedBeaconBlock) Static() bool {
@@ -267,6 +281,9 @@ type BeaconBody struct {
 	SignedExecutionPayloadBid *SignedExecutionPayloadBid          `json:"signed_execution_payload_bid,omitempty"`
 	PayloadAttestations       *solid.ListSSZ[*PayloadAttestation] `json:"payload_attestations,omitempty"`
 	ParentExecutionRequests   *ExecutionRequests                  `json:"parent_execution_requests,omitempty"`
+	// PQ
+	VRFProof []byte             `json:"-"` // replaces RandaoReveal from PQ
+	Proof    *solid.ByteListSSZ `json:"proof,omitempty"`
 
 	// The version of the beacon chain
 	Version   clparams.StateVersion       `json:"-"`
@@ -313,8 +330,16 @@ func NewBeaconBody(beaconCfg *clparams.BeaconChainConfig, version clparams.State
 		}
 		body.ParentExecutionRequests = NewExecutionRequestsWithVersion(beaconCfg, version)
 	}
+	if version >= clparams.PQVersion {
+		body.VRFProof = make([]byte, clparams.VRFProofSize)
+		body.Proof = newAttestationProof(beaconCfg)
+	}
 
 	return body
+}
+
+func proposerSlashingSize(version clparams.StateVersion) int {
+	return 2 * (length.Hash*3 + length.BlockNum*2 + solid.SignatureSize(version))
 }
 
 func maxBlobCommitmentsForConfig(beaconCfg *clparams.BeaconChainConfig) int {
@@ -371,6 +396,9 @@ func beaconBodyLimitsForConfig(beaconCfg *clparams.BeaconChainConfig, version cl
 		limits.attesterSlashings = saturatingPositiveInt(beaconCfg.MaxAttesterSlashings, limits.attesterSlashings)
 		limits.attestations = saturatingPositiveInt(beaconCfg.MaxAttestations, limits.attestations)
 	}
+	if version >= clparams.PQVersion {
+		limits.attestations = saturatingPositiveInt(beaconCfg.MaxAttestationsPQ, limits.attestations)
+	}
 	return limits
 }
 
@@ -387,7 +415,7 @@ func saturatingPositiveInt(value uint64, fallback int) int {
 
 func (b *BeaconBody) resetGloasProgressiveLists() {
 	limits := beaconBodyLimitsForConfig(b.beaconCfg, b.Version)
-	b.ProposerSlashings = solid.NewStaticProgressiveListSSZ[*ProposerSlashing](limits.proposerSlashings, 416)
+	b.ProposerSlashings = solid.NewStaticProgressiveListSSZ[*ProposerSlashing](limits.proposerSlashings, proposerSlashingSize(b.Version))
 	b.AttesterSlashings = solid.NewDynamicProgressiveListSSZ[*AttesterSlashing](limits.attesterSlashings)
 	b.Attestations = solid.NewDynamicProgressiveListSSZ[*solid.Attestation](limits.attestations)
 	b.Deposits = solid.NewStaticProgressiveListSSZ[*Deposit](limits.deposits, 1240)
@@ -412,7 +440,7 @@ func (b *BeaconBody) ensureNilFields() {
 	}
 	if b.ProposerSlashings == nil {
 		if b.Version >= clparams.GloasVersion {
-			b.ProposerSlashings = solid.NewStaticProgressiveListSSZ[*ProposerSlashing](limits.proposerSlashings, 416)
+			b.ProposerSlashings = solid.NewStaticProgressiveListSSZ[*ProposerSlashing](limits.proposerSlashings, proposerSlashingSize(b.Version))
 		} else {
 			b.ProposerSlashings = solid.NewStaticListSSZ[*ProposerSlashing](limits.proposerSlashings, 416)
 		}
@@ -486,10 +514,27 @@ func (b *BeaconBody) ensureNilFields() {
 			b.ParentExecutionRequests = NewExecutionRequestsWithVersion(b.beaconCfg, b.Version)
 		}
 	}
+	if b.Version >= clparams.PQVersion {
+		if b.VRFProof == nil {
+			b.VRFProof = make([]byte, clparams.VRFProofSize)
+		}
+		if b.Proof == nil {
+			b.Proof = newAttestationProof(b.beaconCfg)
+		}
+		b.SignedExecutionPayloadBid.pq = true
+		if b.SignedExecutionPayloadBid.XMSSSignature == nil {
+			b.SignedExecutionPayloadBid.XMSSSignature = make([]byte, clparams.XMSSSignatureSize)
+		}
+	}
 }
+
+var errVRFProofSize = fmt.Errorf("VRF proof must be %d bytes", clparams.VRFProofSize)
 
 func (b *BeaconBody) EncodeSSZ(dst []byte) ([]byte, error) {
 	b.ensureNilFields()
+	if b.Version >= clparams.PQVersion && len(b.VRFProof) != clparams.VRFProofSize {
+		return nil, errVRFProofSize
+	}
 	return ssz2.MarshalSSZ(dst, b.getSchema(false)...)
 }
 
@@ -500,6 +545,9 @@ func (b *BeaconBody) EncodingSizeSSZ() (size int) {
 	size += b.AttesterSlashings.EncodingSizeSSZ()
 	size += b.Attestations.EncodingSizeSSZ()
 	size += b.Deposits.EncodingSizeSSZ()
+	if b.Version >= clparams.PQVersion {
+		return size + b.SignedExecutionPayloadBid.EncodingSizeSSZ() + b.ParentExecutionRequests.EncodingSizeSSZ() + b.Proof.EncodingSizeSSZ()
+	}
 	size += b.VoluntaryExits.EncodingSizeSSZ()
 	// [Modified in Gloas:EIP7732] ExecutionPayload removed in GLOAS
 	if b.Version >= clparams.BellatrixVersion && b.Version < clparams.GloasVersion {
@@ -558,6 +606,10 @@ func (b *BeaconBody) decodeSSZ(buf []byte, version int, strict bool) error {
 			},
 		}
 		b.ParentExecutionRequests = NewExecutionRequestsWithVersion(b.beaconCfg, b.Version)
+	}
+	if b.Version >= clparams.PQVersion {
+		b.VRFProof = make([]byte, clparams.VRFProofSize)
+		b.Proof = newAttestationProof(b.beaconCfg)
 	}
 	var err error
 	if strict {
@@ -641,10 +693,17 @@ func (b *BeaconBody) HashSSZ() ([32]byte, error) {
 	return merkle_tree.HashTreeRoot(b.getSchema(false)...)
 }
 
+// pqBodyActiveFields keeps the slots of voluntary_exits, sync_aggregate, bls_to_execution_changes
+// and payload_attestations as gaps.
+var pqBodyActiveFields = []bool{true, true, true, true, true, true, true, false, false, false, true, false, true, true}
+
 func (b *BeaconBody) hashSSZGloas() ([32]byte, error) {
 	schema, err := b.gloasHashSchema()
 	if err != nil {
 		return [32]byte{}, err
+	}
+	if b.Version >= clparams.PQVersion {
+		return merkle_tree.ProgressiveContainerRoot(pqBodyActiveFields, schema...)
 	}
 	return merkle_tree.ProgressiveContainerRootAll(schema...)
 }
@@ -669,6 +728,27 @@ func (b *BeaconBody) gloasHashSchema() ([]any, error) {
 	deposits, err := b.Deposits.HashSSZProgressive(nil)
 	if err != nil {
 		return nil, err
+	}
+	if b.Version >= clparams.PQVersion {
+		if len(b.VRFProof) != clparams.VRFProofSize {
+			return nil, errVRFProofSize
+		}
+		proof, err := b.Proof.HashSSZ()
+		if err != nil {
+			return nil, err
+		}
+		return []any{
+			b.VRFProof,
+			b.Eth1Data,
+			b.Graffiti[:],
+			proposerSlashings[:],
+			attesterSlashings[:],
+			attestations[:],
+			deposits[:],
+			b.SignedExecutionPayloadBid,
+			b.ParentExecutionRequests,
+			proof[:],
+		}, nil
 	}
 	voluntaryExits, err := b.VoluntaryExits.HashSSZProgressive(nil)
 	if err != nil {
@@ -700,6 +780,12 @@ func (b *BeaconBody) gloasHashSchema() ([]any, error) {
 }
 
 func (b *BeaconBody) getSchema(storage bool) []any {
+	if b.Version >= clparams.PQVersion {
+		return []any{
+			b.VRFProof, b.Eth1Data, b.Graffiti[:], b.ProposerSlashings, b.AttesterSlashings, b.Attestations, b.Deposits,
+			b.SignedExecutionPayloadBid, b.ParentExecutionRequests, b.Proof,
+		}
+	}
 	s := []any{b.RandaoReveal[:], b.Eth1Data, b.Graffiti[:], b.ProposerSlashings, b.AttesterSlashings, b.Attestations, b.Deposits, b.VoluntaryExits}
 	if b.Version >= clparams.AltairVersion {
 		s = append(s, b.SyncAggregate)
@@ -741,6 +827,9 @@ func (b *BeaconBody) ExecutionPayloadMerkleProof() ([][32]byte, error) {
 func (b *BeaconBody) ExecutionBlockHashMerkleProof() ([][32]byte, error) {
 	if b.Version < clparams.GloasVersion || b.SignedExecutionPayloadBid == nil || b.SignedExecutionPayloadBid.Message == nil {
 		return nil, errors.New("execution block hash merkle proof requires a GLOAS execution payload bid")
+	}
+	if b.Version >= clparams.PQVersion {
+		return nil, errors.New("execution block hash merkle proof is not supported for PQ blocks")
 	}
 	// The Gloas execution proof targets ParentBlockHash through bid, signed-bid, and body layers.
 	bidProof, err := b.SignedExecutionPayloadBid.Message.ParentBlockHashMerkleProof()
@@ -847,7 +936,7 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 	}
 	// [New in Gloas:EIP7732] Initialize GLOAS fields
 	if b.Version >= clparams.GloasVersion {
-		tmp.ProposerSlashings = solid.NewStaticProgressiveListSSZ[*ProposerSlashing](limits.proposerSlashings, 416)
+		tmp.ProposerSlashings = solid.NewStaticProgressiveListSSZ[*ProposerSlashing](limits.proposerSlashings, proposerSlashingSize(b.Version))
 		tmp.AttesterSlashings = solid.NewDynamicProgressiveListSSZ[*AttesterSlashing](limits.attesterSlashings)
 		tmp.Attestations = solid.NewDynamicProgressiveListSSZ[*solid.Attestation](limits.attestations)
 		tmp.Deposits = solid.NewStaticProgressiveListSSZ[*Deposit](limits.deposits, 1240)

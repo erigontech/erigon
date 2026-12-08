@@ -17,6 +17,8 @@
 package cltypes
 
 import (
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common"
@@ -64,8 +66,10 @@ func (*BeaconBlockHeader) Static() bool {
  * SignedBeaconBlockHeader is a beacon block header + validator signature.
  */
 type SignedBeaconBlockHeader struct {
-	Header    *BeaconBlockHeader `json:"message"`
-	Signature common.Bytes96     `json:"signature"`
+	Header        *BeaconBlockHeader `json:"message"`
+	Signature     common.Bytes96     `json:"signature"`
+	XMSSSignature []byte             `json:"-"` // replaces Signature from PQ
+	pq            bool
 }
 
 func (b *SignedBeaconBlockHeader) Static() bool {
@@ -73,18 +77,27 @@ func (b *SignedBeaconBlockHeader) Static() bool {
 }
 
 func (b *SignedBeaconBlockHeader) EncodeSSZ(dst []byte) ([]byte, error) {
-	return ssz2.MarshalSSZ(dst, b.Header, b.Signature[:])
+	sig, err := solid.EncodeSignatureField(signatureVersion(b.pq), &b.Signature, b.XMSSSignature)
+	if err != nil {
+		return nil, err
+	}
+	return ssz2.MarshalSSZ(dst, b.Header, sig)
 }
 
 func (b *SignedBeaconBlockHeader) DecodeSSZ(buf []byte, version int) error {
 	b.Header = new(BeaconBlockHeader)
-	return ssz2.UnmarshalSSZ(buf, version, b.Header, b.Signature[:])
+	b.pq = version >= int(clparams.PQVersion)
+	return ssz2.UnmarshalSSZ(buf, version, b.Header, solid.DecodeSignatureField(clparams.StateVersion(version), &b.Signature, &b.XMSSSignature))
 }
 
 func (b *SignedBeaconBlockHeader) HashSSZ() ([32]byte, error) {
-	return merkle_tree.HashTreeRoot(b.Header, b.Signature[:])
+	sig, err := solid.EncodeSignatureField(signatureVersion(b.pq), &b.Signature, b.XMSSSignature)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return merkle_tree.HashTreeRoot(b.Header, sig)
 }
 
 func (b *SignedBeaconBlockHeader) EncodingSizeSSZ() int {
-	return signedStaticSize(b.Header.EncodingSizeSSZ())
+	return b.Header.EncodingSizeSSZ() + solid.SignatureSize(signatureVersion(b.pq))
 }

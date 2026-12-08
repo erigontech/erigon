@@ -35,6 +35,7 @@ func (s signer) sign(t *testing.T, message [32]byte, leafIndex uint32) leanpq.Xm
 
 func TestSignatureLengthMatchesSSZ(t *testing.T) {
 	require.Equal(t, clparams.XMSSSignatureSize, SignatureLength)
+	require.Equal(t, clparams.VRFProofSize, VRFProofLength)
 }
 
 func TestVerifyXMSS(t *testing.T) {

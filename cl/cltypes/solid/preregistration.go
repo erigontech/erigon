@@ -24,13 +24,21 @@ import (
 	"github.com/erigontech/erigon/common/length"
 )
 
+const (
+	SizeValidatorPreregistrationRequest = 3 * length.Hash
+	SizeBuilderPreregistrationRequest   = 2 * length.Hash
+	SizeVoluntaryExitRequest            = length.Hash
+)
+
 type ValidatorPreregistrationRequest struct {
 	PubKey                common.Hash `json:"pubkey"`
 	WithdrawalCredentials common.Hash `json:"withdrawal_credentials"`
 	VrfRoot               common.Hash `json:"vrf_root"`
 }
 
-func (r *ValidatorPreregistrationRequest) EncodingSizeSSZ() int { return 3 * length.Hash }
+func (r *ValidatorPreregistrationRequest) EncodingSizeSSZ() int {
+	return SizeValidatorPreregistrationRequest
+}
 
 func (r *ValidatorPreregistrationRequest) EncodeSSZ(buf []byte) ([]byte, error) {
 	return ssz2.MarshalSSZ(buf, r.PubKey[:], r.WithdrawalCredentials[:], r.VrfRoot[:])
@@ -55,7 +63,9 @@ type BuilderPreregistrationRequest struct {
 	WithdrawalCredentials common.Hash `json:"withdrawal_credentials"`
 }
 
-func (r *BuilderPreregistrationRequest) EncodingSizeSSZ() int { return 2 * length.Hash }
+func (r *BuilderPreregistrationRequest) EncodingSizeSSZ() int {
+	return SizeBuilderPreregistrationRequest
+}
 
 func (r *BuilderPreregistrationRequest) EncodeSSZ(buf []byte) ([]byte, error) {
 	return ssz2.MarshalSSZ(buf, r.PubKey[:], r.WithdrawalCredentials[:])
@@ -132,7 +142,7 @@ type VoluntaryExitRequest struct {
 	PubKey common.Hash `json:"pubkey"`
 }
 
-func (r *VoluntaryExitRequest) EncodingSizeSSZ() int { return length.Hash }
+func (r *VoluntaryExitRequest) EncodingSizeSSZ() int { return SizeVoluntaryExitRequest }
 
 func (r *VoluntaryExitRequest) EncodeSSZ(buf []byte) ([]byte, error) {
 	return append(buf, r.PubKey[:]...), nil
