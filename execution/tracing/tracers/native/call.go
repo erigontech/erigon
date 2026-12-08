@@ -215,7 +215,7 @@ func (t *callTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to ac
 		return
 	}
 	// Skip if tracing was interrupted
-	if t.interrupt.Load() || !t.reserve(frameOverhead+2*len(input)) {
+	if !t.reserve(frameOverhead + 2*len(input)) {
 		return
 	}
 
@@ -275,7 +275,7 @@ func (t *callTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage
 	t.callstack = t.callstack[:size-1]
 	size -= 1
 	// Skip if tracing was interrupted
-	if t.interrupt.Load() || !t.reserve(outputSize(output, err)) {
+	if !t.reserve(outputSize(output, err)) {
 		return
 	}
 
@@ -284,14 +284,14 @@ func (t *callTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage
 	t.callstack[size-1].Calls = append(t.callstack[size-1].Calls, call)
 }
 
-// reserve adds n bytes the trace is about to grow by to its size, or stops the tracer and returns false when they do
-// not fit, so the trace never grows past maxTraceBytes.
+// reserve adds n bytes the trace is about to grow by to its size. It returns false when the tracer has stopped, or
+// stops it when they do not fit, so the trace never grows past maxTraceBytes.
 func (t *callTracer) reserve(n int) bool {
-	return reserveTraceBytes(&t.tracedBytes, n, t.Stop)
+	return !t.interrupt.Load() && reserveTraceBytes(&t.tracedBytes, n, t.Stop)
 }
 
 func (t *callTracer) captureEnd(output []byte, err error) {
-	if len(t.callstack) != 1 || t.interrupt.Load() || !t.reserve(outputSize(output, err)) {
+	if len(t.callstack) != 1 || !t.reserve(outputSize(output, err)) {
 		return
 	}
 	t.callstack[0].processOutput(output, err)
@@ -360,7 +360,7 @@ func (t *callTracer) OnLog(log *types.Log) {
 		return
 	}
 	// Skip if tracing was interrupted
-	if t.interrupt.Load() || !t.reserve(logOverhead+2*len(log.Data)+len(log.Topics)*(hexutil.QuotedLen(length.Hash)+1)) {
+	if !t.reserve(logOverhead + 2*len(log.Data) + len(log.Topics)*(hexutil.QuotedLen(length.Hash)+1)) {
 		return
 	}
 	frame := &t.callstack[len(t.callstack)-1]
