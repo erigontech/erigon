@@ -173,7 +173,6 @@ func (a *ApiHandler) PostEthV1BeaconPoolAttestations(w http.ResponseWriter, r *h
 			slot                      = attestation.Data.Slot
 			epoch                     = slot / a.beaconChainCfg.SlotsPerEpoch
 			cIndex                    = attestation.Data.CommitteeIndex
-			committeeCountPerSlot     = a.syncedData.CommitteeCount(epoch)
 			attestationWithGossipData = &services.AttestationForGossip{
 				Attestation:      attestation,
 				ImmediateProcess: true, // we want to process attestation immediately
@@ -185,14 +184,13 @@ func (a *ApiHandler) PostEthV1BeaconPoolAttestations(w http.ResponseWriter, r *h
 			return
 		}
 		attestationWithGossipData.TopicForkDigest = &topicForkDigest
-		subnet := subnets.ComputeSubnetForAttestation(committeeCountPerSlot, slot, cIndex, a.beaconChainCfg.SlotsPerEpoch, a.netConfig.AttestationSubnetCount)
 		encodedSSZ, err := attestation.EncodeSSZ(nil)
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 			return
 		}
 
-		if err := a.processPoolAttestation(r.Context(), blockDeadline, &subnet, attestationWithGossipData, attestation.Data.BeaconBlockRoot); errors.Is(err, services.ErrAttestationAlreadySeen) {
+		if err := a.processPoolAttestation(r.Context(), blockDeadline, attestationWithGossipData, attestation.Data.BeaconBlockRoot); errors.Is(err, services.ErrAttestationAlreadySeen) {
 			continue
 		} else if err != nil {
 			if errors.Is(err, services.ErrIgnore) {
@@ -206,7 +204,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolAttestations(w http.ResponseWriter, r *h
 			})
 			continue
 		}
-		if err := a.gossipManager.PublishToForkDigest(r.Context(), topicForkDigest, gossip.TopicNameBeaconAttestation(subnet), encodedSSZ); err != nil {
+		if err := a.gossipManager.PublishToForkDigest(r.Context(), topicForkDigest, gossip.TopicNameBeaconAttestation(attestationWithGossipData.SubnetID), encodedSSZ); err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish attestation to gossip", "err", err)
 			failures = append(failures, poolingFailure{
 				Index:   i,
@@ -260,7 +258,6 @@ func (a *ApiHandler) PostEthV2BeaconPoolAttestations(w http.ResponseWriter, r *h
 			slot                      = attestation.AttestationData().Slot
 			epoch                     = slot / a.beaconChainCfg.SlotsPerEpoch
 			cIndex                    = attestation.CommitteeIndex
-			committeeCountPerSlot     = a.syncedData.CommitteeCount(epoch)
 			attestationWithGossipData = &services.AttestationForGossip{
 				SingleAttestation: attestation,
 				ImmediateProcess:  true, // we want to process attestation immediately
@@ -272,14 +269,13 @@ func (a *ApiHandler) PostEthV2BeaconPoolAttestations(w http.ResponseWriter, r *h
 			return
 		}
 		attestationWithGossipData.TopicForkDigest = &topicForkDigest
-		subnet := subnets.ComputeSubnetForAttestation(committeeCountPerSlot, slot, cIndex, a.beaconChainCfg.SlotsPerEpoch, a.netConfig.AttestationSubnetCount)
 		encodedSSZ, err := attestation.EncodeSSZ(nil)
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 			return
 		}
 
-		if err := a.processPoolAttestation(r.Context(), blockDeadline, &subnet, attestationWithGossipData, attestation.AttestationData().BeaconBlockRoot); errors.Is(err, services.ErrAttestationAlreadySeen) {
+		if err := a.processPoolAttestation(r.Context(), blockDeadline, attestationWithGossipData, attestation.AttestationData().BeaconBlockRoot); errors.Is(err, services.ErrAttestationAlreadySeen) {
 			continue
 		} else if err != nil {
 			if errors.Is(err, services.ErrIgnore) {
@@ -293,7 +289,7 @@ func (a *ApiHandler) PostEthV2BeaconPoolAttestations(w http.ResponseWriter, r *h
 			})
 			continue
 		}
-		if err := a.gossipManager.PublishToForkDigest(r.Context(), topicForkDigest, gossip.TopicNameBeaconAttestation(subnet), encodedSSZ); err != nil {
+		if err := a.gossipManager.PublishToForkDigest(r.Context(), topicForkDigest, gossip.TopicNameBeaconAttestation(attestationWithGossipData.SubnetID), encodedSSZ); err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish attestation to gossip", "err", err)
 			failures = append(failures, poolingFailure{
 				Index:   i,
@@ -312,12 +308,12 @@ func (a *ApiHandler) PostEthV2BeaconPoolAttestations(w http.ResponseWriter, r *h
 
 // processPoolAttestation processes a submitted attestation. A validator client may attest before the node imports the
 // block it votes for, e.g. while blob data is still awaited, so it waits for that block until the deadline and retries.
-func (a *ApiHandler) processPoolAttestation(ctx context.Context, blockDeadline time.Time, subnet *uint64, att *services.AttestationForGossip, blockRoot common.Hash) error {
-	err := a.attestationService.ProcessMessage(ctx, subnet, att)
+func (a *ApiHandler) processPoolAttestation(ctx context.Context, blockDeadline time.Time, att *services.AttestationForGossip, blockRoot common.Hash) error {
+	err := a.attestationService.ProcessMessage(ctx, nil, att)
 	if !errors.Is(err, services.ErrBlockNotSeen) || !a.awaitBlock(ctx, blockDeadline, blockRoot) {
 		return err
 	}
-	return a.attestationService.ProcessMessage(ctx, subnet, att)
+	return a.attestationService.ProcessMessage(ctx, nil, att)
 }
 
 func (a *ApiHandler) awaitBlock(ctx context.Context, deadline time.Time, blockRoot common.Hash) bool {
@@ -504,21 +500,34 @@ func (a *ApiHandler) PostEthV1BeaconPoolBlsToExecutionChanges(w http.ResponseWri
 		return
 	}
 	failures := []poolingFailure{}
-	for idx, v := range req {
-		encodedSSZ, err := v.EncodeSSZ(nil)
-		if err != nil {
-			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+	ctx := r.Context()
+	for idx, change := range req {
+		if ctx.Err() != nil {
 			return
 		}
 
-		if err := a.blsToExecutionChangeService.ProcessMessage(r.Context(), nil, &services.SignedBLSToExecutionChangeForGossip{
-			SignedBLSToExecutionChange: v,
-		}); err != nil && !errors.Is(err, services.ErrIgnore) {
+		err := a.blsToExecutionChangeService.ProcessMessage(ctx, nil, &services.SignedBLSToExecutionChangeForGossip{
+			SignedBLSToExecutionChange: change,
+			ImmediateVerification:      true,
+		})
+		if errors.Is(err, services.ErrIgnore) {
+			// Gossip only a change the pool holds; a verified change that was not stored stays unpublished.
+			pooled, ok := a.operationsPool.BLSToExecutionChangesPool.Get(change.Signature)
+			if !ok {
+				continue
+			}
+			change = pooled
+		} else if err != nil {
 			failures = append(failures, poolingFailure{Index: idx, Message: err.Error()})
 			continue
 		}
 
-		if err := a.gossipManager.Publish(r.Context(), gossip.TopicNameBlsToExecutionChange, encodedSSZ); err != nil {
+		encodedSSZ, err := change.EncodeSSZ(nil)
+		if err != nil {
+			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+			return
+		}
+		if err := a.gossipManager.Publish(ctx, gossip.TopicNameBlsToExecutionChange, encodedSSZ); err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish bls-to-execution-change to gossip", "err", err)
 		}
 	}

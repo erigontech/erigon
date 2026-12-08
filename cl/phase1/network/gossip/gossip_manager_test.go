@@ -2214,3 +2214,70 @@ func (s *newPubsubValidatorTestSuite) TestNewPubsubValidator_RejectsPayloadAbove
 	s.Equal(pubsub.ValidationReject, validator(ctx, pid, createMockMessage(topic, utils.CompressSnappy(make([]byte, bound+1)))))
 	s.Equal(1, decoded, "a payload above the topic bound must be rejected before decoding")
 }
+
+func registerTestTopic(t *testing.T, gm *GossipManager, name string) {
+	t.Helper()
+	_, _, err := gm.registerGossipService(&mockService{namesFunc: func() []string { return []string{name} }})
+	require.NoError(t, err)
+}
+
+func requireSubscribedEventually(t *testing.T, gm *GossipManager, topic string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		sub := gm.subscriptions.Get(topic)
+		return sub != nil && sub.sub != nil
+	}, 5*time.Second, 50*time.Millisecond, "topic %s was never joined and subscribed", topic)
+}
+
+func TestForkResubscribeCopiesTopicsRegisteredAfterFirstTick(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 8, SecondsPerSlot: 1}
+	currentDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
+	upcomingDigest := common.Bytes4{0x12, 0x34, 0x56, 0x78}
+	clock.EXPECT().CurrentForkDigest().Return(currentDigest, nil).AnyTimes()
+	clock.EXPECT().GetCurrentSlot().Return(uint64(5)).AnyTimes()
+	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
+	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 {
+		return slot / cfg.SlotsPerEpoch
+	}).AnyTimes()
+	clock.EXPECT().ComputeForkDigest(gomock.Any()).DoAndReturn(func(epoch uint64) (common.Bytes4, error) {
+		if epoch >= 1 {
+			return upcomingDigest, nil
+		}
+		return currentDigest, nil
+	}).AnyTimes()
+	gm := NewScoredGossipManagerForTest(t, ctrl, clock, cfg)
+
+	registerTestTopic(t, gm, "early_topic")
+	requireSubscribedEventually(t, gm, composeTopic(upcomingDigest, "early_topic"))
+
+	registerTestTopic(t, gm, "late_topic")
+	requireSubscribedEventually(t, gm, composeTopic(upcomingDigest, "late_topic"))
+}
+
+func TestForkResubscribeCopiesOldDigestTopicsAfterActivation(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 8, SecondsPerSlot: 1}
+	oldDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
+	newDigest := common.Bytes4{0x12, 0x34, 0x56, 0x78}
+	var current atomic.Value
+	current.Store(oldDigest)
+	clock.EXPECT().CurrentForkDigest().DoAndReturn(func() (common.Bytes4, error) {
+		return current.Load().(common.Bytes4), nil
+	}).AnyTimes()
+	clock.EXPECT().GetCurrentSlot().Return(uint64(8)).AnyTimes()
+	clock.EXPECT().GetCurrentEpoch().Return(uint64(1)).AnyTimes()
+	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 {
+		return slot / cfg.SlotsPerEpoch
+	}).AnyTimes()
+	clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(newDigest, nil).AnyTimes()
+	gm := NewScoredGossipManagerForTest(t, ctrl, clock, cfg)
+
+	registerTestTopic(t, gm, "registered_before_activation")
+	require.NotNil(t, gm.subscriptions.Get(composeTopic(oldDigest, "registered_before_activation")))
+	current.Store(newDigest)
+
+	requireSubscribedEventually(t, gm, composeTopic(newDigest, "registered_before_activation"))
+}

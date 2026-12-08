@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	clgossip "github.com/erigontech/erigon/cl/gossip"
 	p2p_mock "github.com/erigontech/erigon/cl/p2p/mock_services"
+	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
@@ -153,7 +154,14 @@ func newForkTopicsHarnessFrom(t *testing.T, firstVersion clparams.StateVersion, 
 	m.payloadAttestation.EXPECT().Names().Return(one(clgossip.TopicNamePayloadAttestation))
 	m.proposerPreferences.EXPECT().Names().Return(one(clgossip.TopicNameProposerPreferences))
 	m.executionPayloadBid.EXPECT().Names().Return(one(clgossip.TopicNameExecutionPayloadBid))
-	registerMockServices(t, gm, m)
+	registerClock := eth_clock.NewMockEthereumClock(ctrl)
+	registerClock.EXPECT().GetCurrentSlot().Return(uint64(0)).AnyTimes()
+	RegisterGossipServices(
+		gm, forkchoice_mock.NewForkChoiceStorageMock(t), anyPublishedHead, registerClock, &cfg, func() uint64 { return 0 }, m.block,
+		m.attesterSlashing, m.blob, m.dataColumnSidecar, m.syncCommitteeMessage, m.syncContribution,
+		m.aggregateAndProof, m.attestation, m.voluntaryExit, m.blsToExecutionChange, m.proposerSlashing,
+		m.executionPayload, m.payloadAttestation, m.proposerPreferences, m.executionPayloadBid,
+	)
 	return &forkTopicsHarness{ps: ps, gm: gm, slot: &slot}
 }
 

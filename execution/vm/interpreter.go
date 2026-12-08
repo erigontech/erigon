@@ -115,9 +115,20 @@ type CallContext struct {
 	adoption        accounts.Code
 	writeAdoption   bool
 	slots           frameSlots
+	callee          calleeMemo
 	Stack           Stack
 	addressWords    [addressWordCount]uint256.Int
 	addressWordsSet [addressWordCount]bool
+}
+
+// calleeMemo is the non-delegated target of the frame's last CALL, CALLCODE, DELEGATECALL or STATICCALL, set
+// when its gas was charged; opCall adds the target's code. A repeated call to a warm target skips the
+// access-set, delegation and code lookups. The next gas charge drops the target and its code when the target
+// differs, is cold or ReusesCallee rejects it.
+type calleeMemo struct {
+	off  bool // for the whole frame: an opcode or gas-change hook may change the callee after its gas charge
+	addr accounts.Address
+	code accounts.Code
 }
 
 // maxFrameSlotMisses is how many fills a frame makes without a hit before it stops caching.
@@ -254,6 +265,7 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.stateGasSpill = 0
 	ctx.newAccountCharged = false
 	ctx.create = createGasPreparation{}
+	ctx.callee = calleeMemo{}
 	ctx.adoption = accounts.Code{}
 	ctx.slots.ok = [2]bool{}                 // the next frame may have another storage address
 	ctx.slots.key = [2]accounts.StorageKey{} // like cachedKey below: release the canon table entries
@@ -584,6 +596,9 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 	)
 	_, callContext.slots.on = evm.intraBlockState.ReadStamp()
 	callContext.slots.misses = 0
+	if anyTrace && debug {
+		callContext.callee.off = tracer.HasOpcodeHook() || tracer.HasGasChangeHook()
+	}
 
 	// Make sure the readOnly is only set if we aren't in readOnly yet.
 	// This makes also sure that the readOnly flag isn't removed for child calls.

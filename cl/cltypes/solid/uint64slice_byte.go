@@ -19,94 +19,38 @@ package solid
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
 
 	"github.com/erigontech/erigon/cl/merkle_tree"
-	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/ssz"
 )
 
-// byteBasedUint64Slice represents a dynamic Uint64Slice data type that is byte-backed.
-// The underlying storage for the slice is a byte array. This approach allows for efficient
-// memory usage, especially when dealing with large slices.
+// byteBasedUint64Slice packs four uint64 values into each 32-byte leaf of a copy-on-write list.
 type byteBasedUint64Slice struct {
-	// The bytes that back the slice
-	u []byte
-
-	// Length of the slice
-	l int
-
-	// Capacity of the slice
-	c int
-
-	*merkle_tree.MerkleTree
-	progressiveTrees []*merkle_tree.MerkleTree
+	list cowList[packedUint64s]
+	l    int // values
+	c    int // limit in values
 }
 
-// NewUint64Slice creates a new instance of byteBasedUint64Slice with a specified capacity limit.
 func NewUint64Slice(limit int) *byteBasedUint64Slice {
-	o := &byteBasedUint64Slice{
-		c: limit,
-	}
-	return o
+	arr := &byteBasedUint64Slice{c: limit}
+	arr.list.init((limit + 3) / 4)
+	return arr
 }
 
-// Clear clears the slice by setting its length to 0 and zeroing out its backing array.
 func (arr *byteBasedUint64Slice) Clear() {
+	arr.list.clear()
 	arr.l = 0
-	clear(arr.u)
-	arr.MerkleTree = nil
-	arr.progressiveTrees = nil
 }
 
-// CopyTo copies the slice to a target slice.
+// CopyTo shares storage with target; each side copies a chunk before its first write to it.
 func (arr *byteBasedUint64Slice) CopyTo(target *byteBasedUint64Slice) {
-	target.c = arr.c
-	target.l = arr.l
-	if len(target.u) < len(arr.u) {
-		target.u = make([]byte, len(arr.u))
-	}
-	if arr.MerkleTree != nil {
-		if target.MerkleTree == nil {
-			target.MerkleTree = &merkle_tree.MerkleTree{}
-		}
-		arr.MerkleTree.CopyInto(target.MerkleTree)
-		target.SetComputeLeafFn(func(idx int, out []byte) {
-			copy(out, target.u[idx*length.Hash:])
-		})
-	} else {
-		target.MerkleTree = nil
-	}
-	if arr.progressiveTrees != nil {
-		if len(arr.progressiveTrees) < len(target.progressiveTrees) {
-			clear(target.progressiveTrees[len(arr.progressiveTrees):])
-		}
-		if cap(target.progressiveTrees) < len(arr.progressiveTrees) {
-			target.progressiveTrees = make([]*merkle_tree.MerkleTree, len(arr.progressiveTrees))
-		} else {
-			target.progressiveTrees = target.progressiveTrees[:len(arr.progressiveTrees)]
-		}
-		start := 0
-		capacity := 1
-		for i, tree := range arr.progressiveTrees {
-			if target.progressiveTrees[i] == nil {
-				target.progressiveTrees[i] = &merkle_tree.MerkleTree{}
-			}
-			tree.CopyInto(target.progressiveTrees[i])
-			target.progressiveTrees[i].SetComputeLeafFn(target.progressiveLeafFn(start))
-			start += capacity
-			capacity *= 4
-		}
-	} else {
-		target.progressiveTrees = nil
-	}
-
-	target.u = target.u[:len(arr.u)]
-	copy(target.u, arr.u)
+	arr.list.copyTo(&target.list)
+	target.l, target.c = arr.l, arr.c
 }
 
 func (arr *byteBasedUint64Slice) MarshalJSON() ([]byte, error) {
@@ -149,77 +93,50 @@ func (arr *byteBasedUint64Slice) replace(values []uint64) error {
 	return arr.DecodeSSZ(buf, 0)
 }
 
-// Range iterates over the slice and applies a provided function to each element.
 func (arr *byteBasedUint64Slice) Range(fn func(index int, value uint64, length int) bool) {
 	for i := 0; i < arr.l; i++ {
-		cont := fn(i, arr.Get(i), arr.l)
-		if !cont {
-			break
+		if !fn(i, arr.Get(i), arr.l) {
+			return
 		}
 	}
 }
 
 // Pop removes and returns the last element of the slice.
 func (arr *byteBasedUint64Slice) Pop() uint64 {
-	offset := (arr.l - 1) * 8
-	val := binary.LittleEndian.Uint64(arr.u[offset : offset+8])
-	binary.LittleEndian.PutUint64(arr.u[offset:offset+8], 0)
+	v := arr.Get(arr.l - 1)
+	buf, _ := arr.EncodeSSZ(nil)
+	arr.list.decode(buf[:len(buf)-8])
 	arr.l--
-	arr.MerkleTree = nil
-	arr.progressiveTrees = nil
-	return val
+	return v
 }
 
-// Append adds a new element to the end of the slice.
 func (arr *byteBasedUint64Slice) Append(v uint64) {
-	newChunk := arr.l%4 == 0
-	if len(arr.u) <= arr.l*8 {
-		arr.u = append(arr.u, merkle_tree.ZeroHashes[0][:]...)
-		if arr.MerkleTree != nil {
-			arr.MerkleTree.AppendLeaf()
-		}
-	}
-	if newChunk {
-		arr.appendProgressiveLeaf(arr.l / 4)
-	}
-	offset := arr.l * 8
-	binary.LittleEndian.PutUint64(arr.u[offset:offset+8], v)
-	if arr.MerkleTree != nil {
-		arr.MerkleTree.MarkLeafAsDirty(arr.l / 4)
-	}
-	if arr.progressiveTrees != nil {
-		segment, localIndex, _ := progressiveSegmentForIndex(arr.l / 4)
-		arr.progressiveTrees[segment].MarkLeafAsDirty(localIndex)
+	i := arr.l
+	if i%4 == 0 {
+		var leaf packedUint64s
+		binary.LittleEndian.PutUint64(leaf[:], v)
+		arr.list.append(leaf[:])
+	} else {
+		binary.LittleEndian.PutUint64(arr.list.write(i / 4)[i%4*8:], v)
 	}
 	arr.l++
 }
 
-// Get returns the element at the given index.
 func (arr *byteBasedUint64Slice) Get(index int) uint64 {
-	if index < 0 || index >= arr.l {
+	if uint(index) >= uint(arr.l) {
 		panic("index out of range")
 	}
-	offset := index * 8
-	return binary.LittleEndian.Uint64(arr.u[offset : offset+8])
+	return binary.LittleEndian.Uint64(arr.list.elem(index >> 2)[index&3*8:])
 }
 
-// Set replaces the element at the given index with a new value.
+// Set skips unchanged values, so they do not copy a shared chunk.
 func (arr *byteBasedUint64Slice) Set(index int, v uint64) {
-	if index < 0 || index >= arr.l {
-		panic("index out of range")
+	if arr.Get(index) == v {
+		return
 	}
-	if arr.MerkleTree != nil {
-		arr.MerkleTree.MarkLeafAsDirty(index / 4)
-	}
-	if arr.progressiveTrees != nil {
-		segment, localIndex, _ := progressiveSegmentForIndex(index / 4)
-		arr.progressiveTrees[segment].MarkLeafAsDirty(localIndex)
-	}
-	offset := index * 8
-	binary.LittleEndian.PutUint64(arr.u[offset:offset+8], v)
+	binary.LittleEndian.PutUint64(arr.list.write(index >> 2)[index&3*8:], v)
 }
 
-// Length returns the current length (number of elements) of the slice.
 func (arr *byteBasedUint64Slice) Length() int {
 	return arr.l
 }
@@ -229,101 +146,49 @@ func (arr *byteBasedUint64Slice) Cap() int {
 	return arr.c
 }
 
-// HashListSSZ computes the SSZ hash of the slice as a list. It returns the hash and any error encountered.
+var errUint64ListLayout = errors.New("uint64 list hashed with the wrong layout")
+
 func (arr *byteBasedUint64Slice) HashListSSZ() ([32]byte, error) {
 	if arr.l > arr.c {
 		return [32]byte{}, fmt.Errorf("uint64 list length exceeds limit: %d > %d", arr.l, arr.c)
 	}
-	if arr.MerkleTree == nil {
-		arr.MerkleTree = &merkle_tree.MerkleTree{}
-		cap := uint64((arr.c*8 + length.Hash - 1) / length.Hash)
-
-		arr.MerkleTree.Initialize((arr.l+3)/4, merkle_tree.OptimalMaxTreeCacheDepth, func(idx int, out []byte) {
-			copy(out, arr.u[idx*length.Hash:])
-		}, &cap)
+	if arr.list.layout.progressive() {
+		return [32]byte{}, errUint64ListLayout
 	}
-
-	coreRoot := arr.ComputeRoot()
-	lengthRoot := merkle_tree.Uint64Root(uint64(arr.l))
-	return crypto.Sha256(coreRoot[:], lengthRoot[:]), nil
+	return arr.hashWithLength(), nil
 }
 
 func (arr *byteBasedUint64Slice) HashListSSZProgressive() ([32]byte, error) {
-	if arr.progressiveTrees == nil {
-		arr.initializeProgressiveTrees()
+	if !arr.list.layout.progressive() {
+		return [32]byte{}, errUint64ListLayout
 	}
-	var root common.Hash
-	for _, tree := range slices.Backward(arr.progressiveTrees) {
-		left := tree.ComputeRoot()
-		root = crypto.Sha256(left[:], root[:])
-	}
+	return arr.hashWithLength(), nil
+}
+
+func (arr *byteBasedUint64Slice) hashWithLength() [32]byte {
+	core := arr.list.coreRoot()
 	lengthRoot := merkle_tree.Uint64Root(uint64(arr.l))
-	return crypto.Sha256(root[:], lengthRoot[:]), nil
+	return crypto.Sha256(core[:], lengthRoot[:])
 }
 
 func (arr *byteBasedUint64Slice) SetProgressiveHashing(enabled bool) {
-	if enabled {
-		arr.MerkleTree = nil
-		return
-	}
-	arr.progressiveTrees = nil
+	arr.list.setProgressive(enabled)
 }
 
-func (arr *byteBasedUint64Slice) initializeProgressiveTrees() {
-	arr.progressiveTrees = make([]*merkle_tree.MerkleTree, 0)
-	chunkCount := (arr.l + 3) / 4
-	start := 0
-	capacity := 1
-	for start < chunkCount {
-		count := min(capacity, chunkCount-start)
-		tree := &merkle_tree.MerkleTree{}
-		limit := uint64(capacity)
-		tree.Initialize(count, merkle_tree.OptimalMaxTreeCacheDepth, arr.progressiveLeafFn(start), &limit)
-		arr.progressiveTrees = append(arr.progressiveTrees, tree)
-		start += capacity
-		capacity *= 4
-	}
-}
-
-func (arr *byteBasedUint64Slice) progressiveLeafFn(start int) func(int, []byte) {
-	return func(idx int, out []byte) {
-		copy(out, arr.u[(start+idx)*length.Hash:])
-	}
-}
-
-func (arr *byteBasedUint64Slice) appendProgressiveLeaf(index int) {
-	if arr.progressiveTrees == nil {
-		return
-	}
-	segment, localIndex, capacity := progressiveSegmentForIndex(index)
-	if segment < len(arr.progressiveTrees) {
-		arr.progressiveTrees[segment].AppendLeaf()
-		return
-	}
-	tree := &merkle_tree.MerkleTree{}
-	limit := uint64(capacity)
-	tree.Initialize(1, merkle_tree.OptimalMaxTreeCacheDepth, arr.progressiveLeafFn(index-localIndex), &limit)
-	arr.progressiveTrees = append(arr.progressiveTrees, tree)
-}
-
-// HashVectorSSZ computes the SSZ hash of the slice as a vector. It returns the hash and any error encountered.
 func (arr *byteBasedUint64Slice) HashVectorSSZ() ([32]byte, error) {
-	if arr.MerkleTree == nil {
-		arr.MerkleTree = &merkle_tree.MerkleTree{}
-		arr.MerkleTree.Initialize((arr.l+3)/4, merkle_tree.OptimalMaxTreeCacheDepth, func(idx int, out []byte) {
-			copy(out, arr.u[idx*length.Hash:])
-		}, nil)
-	}
-
-	return arr.ComputeRoot(), nil
+	return arr.list.coreRoot(), nil
 }
 
-// EncodeSSZ encodes the slice in SSZ format. It appends the encoded data to the provided buffer and returns the result.
 func (arr *byteBasedUint64Slice) EncodeSSZ(buf []byte) ([]byte, error) {
-	return append(buf, arr.u[:arr.l*8]...), nil
+	start, full := len(buf), arr.l/4
+	buf = slices.Grow(buf, arr.l*8)[:start+arr.l*8]
+	arr.list.readInto(buf[start:start+full*32], 0)
+	if arr.l%4 > 0 {
+		copy(buf[start+full*32:], arr.list.elem(full))
+	}
+	return buf, nil
 }
 
-// DecodeSSZ decodes the slice from SSZ format. It takes a byte slice as input and updates the current slice.
 func (arr *byteBasedUint64Slice) DecodeSSZ(buf []byte, _ int) error {
 	if len(buf)%8 > 0 {
 		return ssz.ErrBadDynamicLength
@@ -331,27 +196,11 @@ func (arr *byteBasedUint64Slice) DecodeSSZ(buf []byte, _ int) error {
 	if l := len(buf) / 8; l > arr.c {
 		return fmt.Errorf("uint64 list length exceeds limit: %d > %d", l, arr.c)
 	}
+	arr.list.decode(buf)
 	arr.l = len(buf) / 8
-	bufferLength := length.Hash*((arr.l-1)/4) + length.Hash
-	arr.u = make([]byte, bufferLength)
-	copy(arr.u, buf)
-	arr.MerkleTree = nil
-	arr.progressiveTrees = nil
 	return nil
 }
 
-// EncodingSizeSSZ returns the size in bytes that the slice would occupy when encoded in SSZ format.
 func (arr *byteBasedUint64Slice) EncodingSizeSSZ() int {
 	return arr.l * 8
-}
-
-func progressiveSegmentForIndex(index int) (segment, localIndex, capacity int) {
-	localIndex = index
-	capacity = 1
-	for localIndex >= capacity {
-		localIndex -= capacity
-		capacity *= 4
-		segment++
-	}
-	return segment, localIndex, capacity
 }

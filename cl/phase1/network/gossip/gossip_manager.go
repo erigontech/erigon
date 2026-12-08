@@ -676,6 +676,8 @@ func (g *GossipManager) goCheckForkAndResubscribe(ctx context.Context) {
 
 	slotLookahead := uint64(8)
 	for {
+		// Wait for the next slot tick before checking. Topics registered after a
+		// tick are copied to the upcoming fork digest on a later tick.
 		select {
 		case <-ctx.Done():
 			return
@@ -718,12 +720,10 @@ func (g *GossipManager) goCheckForkAndResubscribe(ctx context.Context) {
 					}
 				}
 			}(oldForkDigest)
-
-			// subscribe new topics immediately
-			if err := g.subscribeUpcomingTopics(upcomingForkDigest); err != nil {
-				log.Warn("[GossipManager] failed to subscribe upcoming topics", "err", err)
-			}
 			forkDigest = upcomingForkDigest
+		}
+		if err := g.subscribeUpcomingTopics(upcomingForkDigest); err != nil {
+			log.Warn("[GossipManager] failed to subscribe upcoming topics", "err", err)
 		}
 	}
 }
