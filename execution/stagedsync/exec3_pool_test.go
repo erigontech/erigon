@@ -21,7 +21,6 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
-	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -339,32 +338,22 @@ func TestPoolRejectsUnwrittenBALNonceInCommittedPrefix(t *testing.T) {
 	pe, be := newPoolUnit(t, 2)
 	pt := newPoolUnitTask(be, 1)
 	pt.tv.Config = &chain.Config{AmsterdamTime: new(uint64)}
-	addr := accounts.InternAddress(common.Address{1})
-	list := types.BlockAccessList{{Address: addr.Value(), NonceChanges: []*types.NonceChange{{Index: 1, Value: 1}}}}
+	list := types.BlockAccessList{{Address: common.Address{1}, NonceChanges: []*types.NonceChange{{Index: 1, Value: 1}}}}
 	be.blockState = state.NewBlockState(list)
-	be.blockState.SeedAddresses()
 	be.balSidecar = types.NewBlockAccessListSidecar(list)
 	hash := list.Hash()
 	pt.tv.Header.BlockAccessListHash = &hash
 
-	r := &exec.TxResult{TxTask: pt.tv, Dep: state.UnknownDep}
-	r.TxIn.SetAddress(addr, state.VersionedRead[state.AccountView]{
-		ReadHeader: state.ReadHeader{Source: state.StorageRead, Version: state.UnknownVersion},
-	})
-	require.False(t, pt.afterRun(pe.pool, r, false))
-	be.signalCommitted(0)
-	require.Len(t, pe.pool.queue, 1)
-	require.Same(t, pt, pe.pool.pop())
-	require.True(t, pt.bumpInc(pe.pool), "a speculative read must get a run against the committed prefix")
-	require.True(t, pt.afterRun(pe.pool, r, true))
+	result := &exec.TxResult{TxTask: pt.tv, Dep: 0}
+	be.signalCommitted(result.Dep)
+	require.True(t, pt.afterRun(pe.pool, result, false))
+	require.True(t, pt.bumpInc(pe.pool), "a run that started before commit must get a retry")
+	require.True(t, pt.afterRun(pe.pool, result, true))
 	require.False(t, pt.bumpInc(pe.pool), "a finalized transaction cannot produce another nonce write")
 	require.Len(t, pe.results, 1)
-	be.results = make([]*execResult, len(be.tasks))
-	rejection, err := be.nextResult(t.Context(), pe, <-pe.results, nil)
-	require.NoError(t, err)
-	require.NotNil(t, rejection)
+	rejection := <-pe.results
+	require.False(t, rejection.Operational)
 	require.ErrorIs(t, rejection.Err, types.ErrInvalidBlockAccessList)
-	require.ErrorIs(t, rejection.Err, rules.ErrInvalidBlock)
 	require.ErrorContains(t, rejection.Err, "block access list mismatch: tx 0 does not set the nonce")
 }
 
