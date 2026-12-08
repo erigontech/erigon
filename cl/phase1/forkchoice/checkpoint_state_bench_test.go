@@ -23,9 +23,6 @@ import (
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/caches"
-	"github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
-	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -38,16 +35,16 @@ func BenchmarkNewCheckpointState(b *testing.B) {
 	}
 }
 
-type buildCheckpointStateBenchmarkFixture struct {
-	store      *ForkChoiceStore
-	baseState  *state.CachingBeaconState
-	checkpoint solid.Checkpoint
-	epoch      uint64
-	root       common.Hash
+func BenchmarkBuildCheckpointStateShuffleCached(b *testing.B) {
+	benchmarkBuildCheckpointStateShuffle(b, true)
 }
 
-func newBuildCheckpointStateBenchmarkFixture(b *testing.B) buildCheckpointStateBenchmarkFixture {
-	b.Helper()
+func BenchmarkBuildCheckpointStateShuffleUncached(b *testing.B) {
+	benchmarkBuildCheckpointStateShuffle(b, false)
+}
+
+func benchmarkBuildCheckpointStateShuffle(b *testing.B, cached bool) {
+	useFreshShuffledIndiciesCache(b)
 	_, _, baseState := tests.GetBellatrixRandom()
 	cfg := baseState.BeaconConfig()
 	for baseState.ValidatorLength() < 1_100_000 {
@@ -59,65 +56,14 @@ func newBuildCheckpointStateBenchmarkFixture(b *testing.B) buildCheckpointStateB
 			b.Fatal(err)
 		}
 	}
-
-	epoch := state.Epoch(baseState.BeaconState)
-	if epoch < 2 {
-		b.Fatalf("state epoch %d is less than 2", epoch)
-	}
-	checkpoint := solid.Checkpoint{Epoch: epoch, Root: common.Hash{1}}
-	store := &ForkChoiceStore{
-		beaconCfg:          cfg,
-		publicKeysRegistry: public_keys_registry.NewInMemoryPublicKeysRegistry(),
-	}
-	store.publicKeysRegistry.ResetAnchor(baseState)
-	store.justifiedCheckpoint.Store(checkpoint)
-	store.finalizedCheckpoint.Store(checkpoint)
-
-	dependentSlot := computeShufflingDependentSlot(epoch, cfg.MinSeedLookahead, cfg.SlotsPerEpoch)
-	root, err := baseState.GetBlockRootAtSlot(dependentSlot)
-	if err != nil {
-		b.Fatal(err)
-	}
-	return buildCheckpointStateBenchmarkFixture{
-		store:      store,
-		baseState:  baseState,
-		checkpoint: checkpoint,
-		epoch:      epoch,
-		root:       root,
-	}
-}
-
-func BenchmarkBuildCheckpointStateShuffleCached(b *testing.B) {
-	benchmarkBuildCheckpointStateShuffle(b, true)
-}
-
-func BenchmarkBuildCheckpointStateShuffleUncached(b *testing.B) {
-	benchmarkBuildCheckpointStateShuffle(b, false)
-}
-
-func benchmarkBuildCheckpointStateShuffle(b *testing.B, cached bool) {
-	previousCache := caches.ShuffledIndiciesCacheGlobal
-	caches.ShuffledIndiciesCacheGlobal = caches.NewShuffledIndiciesCache("shuffled_indicies", caches.MaxShuffledIndiciesCacheSize)
-	b.Cleanup(func() {
-		caches.ShuffledIndiciesCacheGlobal = previousCache
-	})
-
-	fixture := newBuildCheckpointStateBenchmarkFixture(b)
+	fixture := newCheckpointStateBuildTestFixtureFromState(b, baseState)
 	if cached {
-		cfg := fixture.baseState.BeaconConfig()
-		indices := fixture.baseState.GetActiveValidatorsIndices(fixture.epoch)
-		mix := fixture.baseState.GetRandaoMix(int((fixture.epoch + cfg.EpochsPerHistoricalVector - cfg.MinSeedLookahead - 1) % cfg.EpochsPerHistoricalVector))
-		shuffledSet := shuffling.ComputeShuffledIndicies(cfg, mix, make([]uint32, len(indices)), indices, fixture.epoch*cfg.SlotsPerEpoch)
-		caches.ShuffledIndiciesCacheGlobal.Put(fixture.epoch, fixture.root, shuffledSet)
+		root, shuffledSet := checkpointStateShuffle(b, baseState, fixture.checkpoint.Epoch)
+		caches.ShuffledIndiciesCacheGlobal.Put(fixture.checkpoint.Epoch, root, shuffledSet)
 	}
-
-	if _, err := fixture.store.buildCheckpointState(fixture.checkpoint, fixture.baseState); err != nil {
-		b.Fatal(err)
-	}
+	fixture.build(b)
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := fixture.store.buildCheckpointState(fixture.checkpoint, fixture.baseState); err != nil {
-			b.Fatal(err)
-		}
+		fixture.build(b)
 	}
 }
