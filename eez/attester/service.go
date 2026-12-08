@@ -190,8 +190,11 @@ type received struct {
 // run serves a stream of client, bound to a session by its Begin or
 // Resume, until a Proof ends it.
 func (s *Service) run(ctx context.Context, stream provepb.Prover_ProveStreamServer, client *admitted) (err error) {
+	a := &attachment{svc: s, client: client}
 	defer func() {
-		if p := recover(); p != nil {
+		p := recover()
+		a.detach(p != nil)
+		if p != nil {
 			rejections(codes.Internal).Inc()
 			s.logger.Error("[eez] attester panicked", "event", "eez.proof_signer.panicked", "client", client.name(), "panic", p, "stack", string(debug.Stack()))
 			err = status.Error(codes.Internal, "internal error")
@@ -213,8 +216,6 @@ func (s *Service) run(ctx context.Context, stream provepb.Prover_ProveStreamServ
 			}
 		}
 	}()
-	a := &attachment{svc: s, client: client}
-	defer a.detach()
 	// A stream must advance, by its binding or a newly validated block,
 	// within Idle and its slowest operation since: refused frames cannot keep
 	// it open, and a late refusal leaves time for its retry.

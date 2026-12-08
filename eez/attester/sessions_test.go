@@ -102,7 +102,7 @@ func TestRetainedSessionsExpire(t *testing.T) {
 		a := streamOf(t, svc, "")
 		ready, _ := a.handle(t.Context(), w.begin(t))
 		w.validate(t, a, ready.SessionId, 1)
-		a.detach()
+		a.detach(false)
 		b := streamOf(t, svc, "")
 		r, _ := b.handle(t.Context(), resume(ready.SessionId, 9))
 		require.Equal(t, w.terminal().Number.Uint64(), r.GetReady().GetValidatedThrough())
@@ -110,7 +110,7 @@ func TestRetainedSessionsExpire(t *testing.T) {
 		require.Equal(t, tip[:], r.GetReady().GetValidatedHash())
 		require.Equal(t, ready.SessionId, r.SessionId)
 		require.Equal(t, uint64(2), r.Epoch)
-		b.detach()
+		b.detach(false)
 		retained := func() (ok bool) {
 			synctest.Wait()
 			svc.locked(func() { ok = len(svc.sessions) == 1 })
@@ -132,7 +132,7 @@ func TestOnlyTheOwnerResumes(t *testing.T) {
 	svc := newService(t, w, DefaultLimits)
 	a := streamOf(t, svc, "a")
 	ready, _ := a.handle(t.Context(), w.begin(t))
-	a.detach()
+	a.detach(false)
 	for _, other := range []string{"b", ""} {
 		r, _ := streamOf(t, svc, other).handle(t.Context(), resume(ready.SessionId, 2))
 		require.Equal(t, int32(codes.NotFound), r.GetRejected().GetCode(), "client %q", other)
@@ -344,8 +344,8 @@ func TestFinalizedRangeFitsAWindow(t *testing.T) {
 	require.Equal(t, codes.FailedPrecondition, refusalOf(err).code, "%v", err)
 }
 
-// TestPanicLeavesTheServiceUp: a stream whose operation panics ends, and
-// leaves the attester to the other streams.
+// TestPanicLeavesTheServiceUp: a stream whose operation panics ends, its
+// session retired, and leaves the attester to the other streams.
 func TestPanicLeavesTheServiceUp(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
 	svc := newService(t, w, DefaultLimits)
@@ -365,11 +365,17 @@ func TestPanicLeavesTheServiceUp(t *testing.T) {
 	require.NoError(t, s.Send(w.block(ready.SessionId, 1, 2, 0)))
 	_, err = s.Recv()
 	require.Equal(t, codes.Internal, status.Code(err), "%v", err)
-	s, err = client.ProveStream(ctx)
-	require.NoError(t, err)
-	require.NoError(t, s.Send(w.begin(t)))
-	r, err := s.Recv()
-	require.NoError(t, err)
+	first := func(f *provepb.ClientFrame) *provepb.ServerFrame {
+		s, err := client.ProveStream(ctx)
+		require.NoError(t, err)
+		require.NoError(t, s.Send(f))
+		r, err := s.Recv()
+		require.NoError(t, err)
+		return r
+	}
+	r := first(resume(ready.SessionId, 3))
+	require.Equal(t, int32(codes.NotFound), r.GetRejected().GetCode(), "%v", r)
+	r = first(w.begin(t))
 	require.NotNil(t, r.GetReady(), "%v", r)
 }
 
@@ -409,7 +415,7 @@ func TestSessionsSize(t *testing.T) {
 	}
 	e := streamOf(t, svc, "")
 	empty, _ := e.handle(t.Context(), w.begin(t))
-	e.detach()
+	e.detach(false)
 	a, b := streamOf(t, svc, ""), streamOf(t, svc, "")
 	first, _ := a.handle(t.Context(), w.begin(t))
 	second, _ := b.handle(t.Context(), w.begin(t))
@@ -421,7 +427,7 @@ func TestSessionsSize(t *testing.T) {
 	require.Equal(t, int32(codes.ResourceExhausted), r.GetRejected().GetCode(), "%v", r)
 	require.Equal(t, w.blocks[0].NumberU64(), r.GetRejected().GetValidatedThrough())
 	require.True(t, holds(empty.SessionId), "a refused block evicts nothing")
-	a.detach()
+	a.detach(false)
 	invalid := w.block(second.SessionId, 1, 4, 1)
 	invalid.GetBlock().GetData().Hash = make([]byte, 32)
 	r, _ = b.handle(t.Context(), invalid)

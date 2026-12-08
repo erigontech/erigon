@@ -292,15 +292,20 @@ func (a *attachment) current() error {
 	return a.fence()
 }
 
-// detach retains the session of a stream that ends bound to it.
-func (a *attachment) detach() {
+// detach retains the session of a stream that ends bound to it, or retires
+// it if the stream panicked: its state may be what panicked.
+func (a *attachment) detach(panicked bool) {
 	if a.sess == nil {
 		return
 	}
 	s := a.svc
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if a.sess.live == a {
+	switch {
+	case a.sess.live != a:
+	case panicked:
+		s.retire(a.sess, "eez.proof_signer.session_evicted")
+	default:
 		s.retain(a.sess)
 	}
 }
