@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapcfg"
@@ -418,4 +419,47 @@ func TestDumpBlocks_DefersToAPublishedRange(t *testing.T) {
 	produced, globErr := filepath.Glob(filepath.Join(m.Dirs.Snap, "*-headers.seg"))
 	require.NoError(t, globErr)
 	require.Empty(t, produced, "a published range is fetched, never rebuilt")
+}
+
+// Every block's transactions are read from the window its body's BaseTxnID
+// opens. A body whose BaseTxnID does not advance past the previous block's
+// reopens the same window, so the same transactions are written once per
+// block: the segment then holds a handful of distinct transactions repeated
+// thousands of times, and only the index build notices, as keys that collide
+// under every salt.
+func TestDumpBlocks_RejectsABodyWhoseTxnIDDoesNotAdvance(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
+	m := createDumpTestKV(t, chain.AllProtocolChanges, 1000, 1)
+	snConfig, _ := snapcfg.KnownCfg(networkname.Mainnet)
+	snConfig.ExpectBlocks = math.MaxUint64
+
+	// Hold block 3's window open at block 2's, the way a body written with a
+	// stale BaseTxnID does.
+	require.NoError(t, m.DB.Update(m.Ctx, func(tx kv.RwTx) error {
+		var prev types.BodyForStorage
+		for _, bn := range []uint64{2, 3} {
+			h, err := rawdb.ReadCanonicalHash(tx, bn)
+			require.NoError(t, err)
+			rlpBody := rawdb.ReadStorageBodyRLP(tx, h, bn)
+			require.NotEmpty(t, rlpBody)
+			var body types.BodyForStorage
+			require.NoError(t, rlp.DecodeBytes(rlpBody, &body))
+			if bn == 2 {
+				prev = body
+				continue
+			}
+			body.BaseTxnID = prev.BaseTxnID
+			require.NoError(t, rawdb.WriteBodyForStorage(tx, h, bn, &body))
+		}
+		return nil
+	}))
+
+	_, err := freezeblocks.DumpBlocks(
+		m.Ctx, 0, uint64(1000),
+		m.ChainConfig, m.Dirs.Tmp, m.Dirs.Snap, m.DB,
+		1, log.LvlInfo, log.New(), m.BlockReader, snConfig, nil,
+	)
+	require.ErrorIs(t, err, freezeblocks.ErrBodyTxnIDNotAdvancing)
 }

@@ -873,6 +873,10 @@ var ErrRangeComingByDownload = errors.New("dumpblocks: the range's file is comin
 // publishes the range. Retire treats it as retriable.
 var ErrRangePublished = errors.New("dumpblocks: the range is published by the manifest")
 
+// ErrBodyTxnIDNotAdvancing is returned by DumpTxs when a body reopens the
+// transaction window the previous block already used.
+var ErrBodyTxnIDNotAdvancing = errors.New("dumptxs: a body's baseTxnID does not advance past the previous block's")
+
 // publishedByManifest reports whether the manifest already publishes this
 // range. A local build holds the same records but compresses differently, so
 // its bytes can never match the published content under that name. Headers is
@@ -1259,6 +1263,8 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 
 	doWarmup, warmupTxs, warmupSenders := blockTo-blockFrom >= 100_000 && workers > 4, &atomic.Bool{}, &atomic.Bool{}
 	from := hexutil.EncodeTs(blockFrom)
+	var prevBaseTxnID uint64
+	var havePrevBody bool
 	if err := kv.BigChunks(db, kv.HeaderCanonical, from, func(tx kv.Tx, k, v []byte) (bool, error) {
 		blockNum := binary.BigEndian.Uint64(k)
 		if blockNum >= blockTo { // [from, to)
@@ -1274,6 +1280,16 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		if e := body.DecodeRLPBytes(dataRLP); e != nil {
 			return false, e
 		}
+		// Txn ids are global and monotonic, so each body opens a window past
+		// the one before it. A body that does not reopens its predecessor's
+		// window and writes those transactions again under this block, which
+		// nothing downstream can tell from real ones - only the index build
+		// notices, as keys no salt separates.
+		if havePrevBody && body.BaseTxnID.U64() <= prevBaseTxnID {
+			return false, fmt.Errorf("%w: block %d opens at %d, the block before it opened at %d",
+				ErrBodyTxnIDNotAdvancing, blockNum, body.BaseTxnID.U64(), prevBaseTxnID)
+		}
+		prevBaseTxnID, havePrevBody = body.BaseTxnID.U64(), true
 		if body.TxCount == 0 {
 			return true, nil
 		}
