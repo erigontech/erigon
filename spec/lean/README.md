@@ -150,6 +150,25 @@ and its use, and some vocabulary. The toolchain is pinned to the same version,
 `v4.36.0`, which keeps the option of alignment open and stops `stable` drifting
 under the proofs.
 
+## The archive as a storage hierarchy
+
+[`TIERS.md`](TIERS.md) reads the whole thing as a tiered cache: hot database,
+cold local files, cold remote peers. `retire` and `prune` are then a hot to
+colder transition and the freeing that follows it, which is the vocabulary
+another implementation can share — it has no `BlockRetire` and no MDBX, but it
+has tiers.
+
+It is also where several requirements collapse into one discipline: an atomic
+transition is "no reader sees a half-filled line", generation binding is "a held
+line cannot be written back over, and the tag does not identify the contents",
+and 2026-12-08's panic was one line filled from two sources with no owner.
+
+And it carries a warning the lifecycle rules do not state: a transparent
+hierarchy must never let a **miss** be reported as a **value**. That is what
+made this morning's failure silent — a collapsed cold tier returned zero-length
+code rather than an error, which is indistinguishable from an account with no
+code, so the node blamed the chain for a storage fault.
+
 ## Vocabulary
 
 [`VOCABULARY.md`](VOCABULARY.md) fixes the terms that carry more than one
