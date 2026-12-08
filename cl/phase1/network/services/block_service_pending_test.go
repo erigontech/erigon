@@ -244,12 +244,12 @@ func newFinalizedWriteTestService(t *testing.T) (*blockService, *mock_services.F
 	return &blockService{db: db, forkchoiceStore: store}, store, db
 }
 
-func persistedFinalizedWriteTestBlock(t *testing.T, db *blockDBError, slot uint64) *cltypes.SignedBeaconBlock {
+func persistedFinalizedWriteTestBlock(tb testing.TB, db kv.RwDB, slot uint64) *cltypes.SignedBeaconBlock {
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 	block.Block.Slot = slot
 	root, err := block.Block.HashSSZ()
-	require.NoError(t, err)
-	require.NoError(t, db.RwDB.Update(t.Context(), func(tx kv.RwTx) error {
+	require.NoError(tb, err)
+	require.NoError(tb, db.Update(tb.Context(), func(tx kv.RwTx) error {
 		return beacon_indicies.WriteHeaderSlot(tx, common.Hash(root), slot)
 	}))
 	return block
@@ -266,8 +266,8 @@ func storedHighestFinalized(t *testing.T, db *blockDBError) uint64 {
 
 func TestProcessAndStoreBlockSkipsUnchangedFinalizedSlotWrite(t *testing.T) {
 	service, store, db := newFinalizedWriteTestService(t)
-	first := persistedFinalizedWriteTestBlock(t, db, 1)
-	second := persistedFinalizedWriteTestBlock(t, db, 2)
+	first := persistedFinalizedWriteTestBlock(t, db.RwDB, 1)
+	second := persistedFinalizedWriteTestBlock(t, db.RwDB, 2)
 
 	_, err := service.processAndStoreBlock(t.Context(), first, true)
 	require.NoError(t, err)
@@ -285,7 +285,7 @@ func TestProcessAndStoreBlockSkipsUnchangedFinalizedSlotWrite(t *testing.T) {
 
 func TestProcessAndStoreBlockWritesFinalizedSlotReadInWriteTx(t *testing.T) {
 	service, store, db := newFinalizedWriteTestService(t)
-	block := persistedFinalizedWriteTestBlock(t, db, 1)
+	block := persistedFinalizedWriteTestBlock(t, db.RwDB, 1)
 
 	advanced := uint64(blockServiceFinalizedWriteTestSlot + 32)
 	db.beforeUpdate = func() { store.FinalizedSlotVal = advanced }
@@ -303,7 +303,7 @@ func TestProcessAndStoreBlockRetriesFailedFinalizedSlotWrite(t *testing.T) {
 	for _, canceled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("canceled=%t", canceled), func(t *testing.T) {
 			service, _, db := newFinalizedWriteTestService(t)
-			block := persistedFinalizedWriteTestBlock(t, db, 1)
+			block := persistedFinalizedWriteTestBlock(t, db.RwDB, 1)
 
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
