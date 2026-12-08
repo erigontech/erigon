@@ -120,7 +120,6 @@ func TestBlobHashesFromTransactionsBinaryMalformed(t *testing.T) {
 func TestBlobHashesFromTransactionsBinaryRejectsUndecodable(t *testing.T) {
 	for name, raw := range map[string][]byte{
 		"empty":            {},
-		"type byte only":   {DynamicFeeTxType},
 		"legacy type byte": {LegacyTxType, 0xc0},
 		"unknown type":     {0x05, 0xc0},
 		"last typed id":    {0x7f, 0xc0},
@@ -148,4 +147,10 @@ func TestBlobHashesFromTransactionsBinaryRLPStringEnvelope(t *testing.T) {
 	got, err := BlobHashesFromTransactionsBinary([][]byte{wrapped})
 	require.NoError(t, err)
 	require.Equal(t, want, got)
+}
+
+func TestBlobHashesFromTransactionsBinarySkipsByTypeByte(t *testing.T) {
+	hashes, err := BlobHashesFromTransactionsBinary([][]byte{{AccessListTxType}, {DynamicFeeTxType}, {SetCodeTxType}, {0xc0}})
+	require.NoError(t, err)
+	require.Empty(t, hashes)
 }
