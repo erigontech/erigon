@@ -45,11 +45,13 @@ const (
 	// Different from ReceiptsNoDups in that it validates the block snapshot layer itself.
 	BlocksTxnID Check = "BlocksTxnID"
 
-	// BlockEntryCounts compares each block snapshot's entry counts against the range its
-	// filename promises: header and body files hold one entry per block, and a transactions
-	// file holds two system txns per block. Reads only file headers, so it covers a whole
-	// datadir cheaply. Catches a short or over-long file published under a full-range name;
-	// it cannot see wrong content behind right counts, which is what the content root is for.
+	// BlockEntryCounts compares each block snapshot against the range its filename promises -
+	// header and body files hold one entry per block, a transactions file two system txns per
+	// block - and each accessor against the primary it indexes, by key count and base. Reads
+	// only file and index headers, so it covers a whole datadir cheaply. Catches a short or
+	// over-long file under a full-range name, and an accessor left beside a primary it does
+	// not belong to. It cannot see wrong content behind right counts, which is what the
+	// content root is for.
 	BlockEntryCounts Check = "BlockEntryCounts"
 
 	// InvertedIndex validates inverted index files for the history domain (E3 format).

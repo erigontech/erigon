@@ -26,9 +26,9 @@ import (
 	"github.com/erigontech/erigon/db/snaptype"
 )
 
-// CheckBlockEntryCounts compares every block snapshot's entry counts against
-// the block range its filename promises. It reads headers only, so it is cheap
-// enough to run over a whole datadir.
+// CheckBlockEntryCounts compares every block snapshot against the range its
+// filename promises, and each of its accessors against the primary it indexes.
+// It reads headers only, so it is cheap enough to run over a whole datadir.
 func CheckBlockEntryCounts(ctx context.Context, dirs datadir.Dirs, failFast bool) error {
 	var probs problems
 
@@ -49,9 +49,14 @@ func CheckBlockEntryCounts(ctx context.Context, dirs datadir.Dirs, failFast bool
 		if !ok || info.Type == nil {
 			continue
 		}
-		if err := freezeblocks.VerifyCountsAgainstName(info); err != nil {
-			if stop := probs.report(failFast, err); stop != nil {
-				return stop
+		for _, check := range []func(snaptype.FileInfo) error{
+			freezeblocks.VerifyCountsAgainstName,
+			freezeblocks.VerifyAccessorsAgainstPrimary,
+		} {
+			if err := check(info); err != nil {
+				if stop := probs.report(failFast, err); stop != nil {
+					return stop
+				}
 			}
 		}
 	}
