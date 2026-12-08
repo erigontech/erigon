@@ -76,6 +76,7 @@ type blockRange struct {
 type rangeSource struct {
 	blockRange
 	peer *p2p.PeerId
+	tip  *types.Header
 }
 
 // downloadRanges fetches [from,to] forward in parallel range-chunks, calling
@@ -164,8 +165,8 @@ func downloadRanges(ctx context.Context, logger log.Logger, svc rangeService, fr
 				break
 			}
 			assembled = append(assembled, blocks...)
-			uncommitted = append(uncommitted, rangeSource{r, peers[i]})
 			prev = blocks[len(blocks)-1].HeaderNoCopy()
+			uncommitted = append(uncommitted, rangeSource{r, peers[i], prev})
 		}
 		nextFrom = advanceTo
 
@@ -185,17 +186,16 @@ func downloadRanges(ctx context.Context, logger log.Logger, svc rangeService, fr
 		if head := prev.Number.Uint64(); commitNow || head-lastFcu >= fcuInterval || head >= to {
 			err := commit(ctx, prev)
 			if bad, ok := errors.AsType[*badBlockError](err); ok {
-				lastFcu = bad.lastValid.Number.Uint64()
-				badNum := lastFcu + 1
-				logger.Warn("[bsc] execution rejected block, will retry", "block", badNum, "err", err)
-				for _, src := range uncommitted {
-					if src.from <= badNum && badNum <= src.to {
-						penalize(ctx, logger, svc, src.peer)
-					}
+				logger.Warn("[bsc] execution rejected block, will retry", "err", err)
+				src, lastValid, err := findBadRange(ctx, commit, uncommitted, bad.lastValid)
+				if err != nil {
+					return err
 				}
+				penalize(ctx, logger, svc, src.peer)
 				uncommitted = nil
-				prev = bad.lastValid
-				nextFrom = badNum
+				prev = lastValid
+				lastFcu = lastValid.Number.Uint64()
+				nextFrom = lastFcu + 1
 				continue
 			}
 			if err != nil {
@@ -206,6 +206,27 @@ func downloadRanges(ctx context.Context, logger log.Logger, svc rangeService, fr
 		}
 	}
 	return nil
+}
+
+// findBadRange commits the ranges one by one after lastValid, because execution
+// reports the head it started from rather than the parent of the bad block. It
+// returns the range that execution rejects and the last valid header.
+func findBadRange(ctx context.Context, commit commitFunc, ranges []rangeSource, lastValid *types.Header) (rangeSource, *types.Header, error) {
+	last := len(ranges) - 1
+	for _, src := range ranges[:last] {
+		if src.to <= lastValid.Number.Uint64() {
+			continue
+		}
+		err := commit(ctx, src.tip)
+		if bad, ok := errors.AsType[*badBlockError](err); ok {
+			return src, bad.lastValid, nil
+		}
+		if err != nil {
+			return rangeSource{}, nil, err
+		}
+		lastValid = src.tip
+	}
+	return ranges[last], lastValid, nil
 }
 
 func penalize(ctx context.Context, logger log.Logger, svc rangeService, peer *p2p.PeerId) {

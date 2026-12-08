@@ -86,28 +86,32 @@ func (s *fakeRangeService) Penalize(_ context.Context, peerId *p2p.PeerId) error
 	return nil
 }
 
-// fakeExecutor executes inserted blocks on commit and rejects the first block
-// that is not on the valid chain.
+// fakeExecutor rejects blocks that are not on the valid chain. Like the exec
+// module, it reports the head it started from as the last valid header.
 type fakeExecutor struct {
-	valid   []*types.Block
-	pending []*types.Block
-	head    *types.Header
+	valid    []*types.Block
+	inserted map[common.Hash]*types.Block
+	head     *types.Header
+}
+
+func newFakeExecutor(valid []*types.Block) *fakeExecutor {
+	return &fakeExecutor{valid: valid, inserted: map[common.Hash]*types.Block{valid[0].Hash(): valid[0]}, head: valid[0].Header()}
 }
 
 func (e *fakeExecutor) insert(_ context.Context, blocks []*types.Block) error {
-	e.pending = append(e.pending, blocks...)
+	for _, b := range blocks {
+		e.inserted[b.Hash()] = b
+	}
 	return nil
 }
 
-func (e *fakeExecutor) commit(context.Context, *types.Header) error {
-	pending := e.pending
-	e.pending = nil
-	for _, b := range pending {
-		if b.Hash() != e.valid[b.NumberU64()].Hash() {
+func (e *fakeExecutor) commit(_ context.Context, head *types.Header) error {
+	for h := head; h.Hash() != e.head.Hash(); h = e.inserted[h.ParentHash].Header() {
+		if h.Hash() != e.valid[h.Number.Uint64()].Hash() {
 			return &badBlockError{lastValid: e.head}
 		}
-		e.head = b.Header()
 	}
+	e.head = head
 	return nil
 }
 
@@ -116,23 +120,29 @@ func TestDownloadRanges_PenalizesOnlyPeerAtFault(t *testing.T) {
 	n := 2 * rangeSize
 	good := makeChain(nil, n, "")
 	tests := []struct {
-		name        string
-		badChain    []*types.Block
-		fcuInterval uint64
+		name          string
+		badChain      []*types.Block
+		fcuInterval   uint64
+		goodPeerFirst bool
 	}{
-		{"bad block", makeChain(good[:5], n, "fork"), 1},
-		{"unlinked range", makeChain(nil, n, "other genesis"), 1},
-		{"fork range before honest range", makeChain(good[:1], n, "fork"), uint64(n)},
+		{"bad block", makeChain(good[:5], n, "fork"), 1, false},
+		{"unlinked range", makeChain(nil, n, "other genesis"), 1, false},
+		{"fork range before honest range", makeChain(good[:1], n, "fork"), uint64(n), false},
+		{"bad block in later range of a commit", makeChain(good[:rangeSize+5], n, "fork"), uint64(n), true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			badPeer, goodPeer := p2p.PeerIdFromUint64(1), p2p.PeerIdFromUint64(2)
+			peers := []*p2p.PeerId{badPeer, goodPeer}
+			if tt.goodPeerFirst {
+				peers = []*p2p.PeerId{goodPeer, badPeer}
+			}
 			svc := &fakeRangeService{
-				peers:  []*p2p.PeerId{badPeer, goodPeer},
+				peers:  peers,
 				chains: map[p2p.PeerId][]*types.Block{*badPeer: tt.badChain, *goodPeer: good},
 			}
-			exec := &fakeExecutor{valid: good, head: good[0].Header()}
+			exec := newFakeExecutor(good)
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 
