@@ -120,7 +120,7 @@ func BenchmarkGetHeadPreGloas(b *testing.B) {
 		parent = root
 	}
 	f.headSet[parent] = struct{}{}
-	f.timeMs.Store((graph.headers[parent].Slot + 1) * cfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun((graph.headers[parent].Slot + 1) * cfg.SecondsPerSlot * 1000)
 	f.proposerBoostRoot.Store(parent)
 
 	epoch := uint64(11)
@@ -151,7 +151,7 @@ func BenchmarkGetHeadGloas(b *testing.B) {
 		parent = root
 	}
 	slot := uint64(33 + 95)
-	f.timeMs.Store((slot + 1) * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun((slot + 1) * f.beaconCfg.SecondsPerSlot * 1000)
 
 	message := func(root common.Hash) LatestMessage {
 		return LatestMessage{Slot: slot, Root: root, PayloadPresent: true}
