@@ -46,7 +46,8 @@ func RawRlpHash(rawRlpData rlp.RawValue) common.Hash {
 	return crypto.Keccak256Hash(rawRlpData)
 }
 
-// TransactionHashFromEncoding returns the hash of a transaction in any encoding DecodeTransaction accepts.
+// TransactionHashFromEncoding returns the ID of a binary or RLP-wrapped transaction.
+// Frame transactions need decoding because their hash input depends on the proof fields.
 func TransactionHashFromEncoding(enc []byte) (common.Hash, error) {
 	binary, err := BinaryFromStoredTxn(enc)
 	if err != nil {
@@ -62,10 +63,9 @@ func TransactionHashFromEncoding(enc []byte) (common.Hash, error) {
 	return crypto.Keccak256Hash(binary), nil
 }
 
-// TxnEncodings hashes the stored encodings of a block's transactions and caches the hashes on
-// the decoded txns, so Hash() neither re-encodes nor hashes again. With a four-lane keccak kernel
-// the encodings are copied into buf and hashed with SumMany256 every txnEncodingsBatch bytes;
-// without one, SumMany256 is a Sum256 loop, so each encoding is hashed when it is added, uncopied.
+// TxnEncodings caches the IDs of a block's decoded transactions. For ordinary transactions,
+// it hashes the stored binary encodings in batches when a four-lane Keccak kernel is available.
+// With a single lane it hashes each encoding as it is added, without copying it.
 type TxnEncodings struct {
 	batch  bool
 	buf    []byte
@@ -116,10 +116,10 @@ func (e *TxnEncodings) Release() {
 	}
 }
 
-// Add takes stored, the encoding of the next transaction, which the caller has already decoded:
-// frame IDs bind the signing hash and witnesses. Other types hash their binary encoding.
+// Add takes the stored bytes and the transaction decoded from them.
 func (e *TxnEncodings) Add(stored []byte, txn Transaction) error {
 	if txn.Type() == FrameTxType {
+		// CacheHashes assigns IDs by position. Finish earlier transactions before appending this frame's ID.
 		if len(e.msgs) > 0 {
 			e.hashBatch()
 		}
@@ -155,7 +155,7 @@ func (e *TxnEncodings) hashBatch() {
 	e.buf, e.msgs = e.buf[:0], e.msgs[:0]
 }
 
-// CacheHashes sets the cached hash of txs[i] to the hash of the i-th added encoding.
+// CacheHashes sets the cached hash of txs[i] to the ID of the i-th transaction passed to Add.
 func (e *TxnEncodings) CacheHashes(txs []Transaction) {
 	if len(e.msgs) > 0 {
 		e.hashBatch()
