@@ -55,10 +55,6 @@ type iiGroup struct {
 	refs      []iiKeyRef // keys table rows in Add order
 	unordered bool
 	bytes     uint64
-
-	order []int32
-	pairs [][2][]byte
-	seeks []byte
 }
 
 func (g *iiGroup) alloc(key []byte) []byte {
@@ -94,13 +90,15 @@ func (g *iiGroup) add(key []byte, txNum uint64) uint64 {
 	return g.bytes
 }
 
-// txNumsOf returns the ascending distinct txNums of id.
-func (g *iiGroup) txNumsOf(id int32) []uint64 {
-	if g.unordered {
+// sortTxNums makes the txNums of every key ascending and distinct.
+func (g *iiGroup) sortTxNums() {
+	if !g.unordered {
+		return
+	}
+	for id := range g.txNums {
 		slices.Sort(g.txNums[id])
 		g.txNums[id] = slices.Compact(g.txNums[id])
 	}
-	return g.txNums[id]
 }
 
 // spillGroup moves the group to the etl collectors; the rest of the batch goes to etl too.
@@ -108,8 +106,9 @@ func (w *InvertedIndexBufferedWriter) spillGroup() error {
 	g := w.group
 	w.group = nil
 	w.index = newWriterCollector(w.filenameBase+".ii.vals", w.tmpdir, w.logger)
+	g.sortTxNums()
 	for id, key := range g.keys {
-		for _, txNum := range g.txNumsOf(int32(id)) {
+		for _, txNum := range g.txNums[id] {
 			binary.BigEndian.PutUint64(w.txNumBytes[:], txNum)
 			if err := w.index.Collect(key, w.txNumBytes[:]); err != nil {
 				return err
@@ -125,56 +124,68 @@ func (w *InvertedIndexBufferedWriter) spillGroup() error {
 	return nil
 }
 
+// flushGroup keeps the group on error, so the writer can flush again in a new tx.
 func (w *InvertedIndexBufferedWriter) flushGroup(ctx context.Context, tx kv.RwTx) error {
 	g := w.group
-	defer func() { w.group = nil }()
-	for id := range int32(len(g.keys)) {
-		g.order = append(g.order, id)
+	g.sortTxNums()
+	order := make([]int32, len(g.keys))
+	for id := range order {
+		order[id] = int32(id)
 	}
-	slices.SortFunc(g.order, func(a, b int32) int { return bytes.Compare(g.keys[a], g.keys[b]) })
+	slices.SortFunc(order, func(a, b int32) int { return bytes.Compare(g.keys[a], g.keys[b]) })
 
 	c, err := tx.RwCursorDupSort(w.indexTable)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
-	if err := w.putGroupIndex(ctx, &iiChunkWriter{c: c}); err != nil {
+	if err := w.putGroupIndex(ctx, &iiChunkWriter{c: c}, order); err != nil {
 		return err
 	}
-	return w.putGroupKeys(tx)
+	if err := w.putGroupKeys(ctx, tx); err != nil {
+		return err
+	}
+	w.group = nil
+	return nil
 }
 
-func (w *InvertedIndexBufferedWriter) putGroupIndex(ctx context.Context, chunks *iiChunkWriter) error {
+const iiCtxCheckEvery = 1024
+
+func (w *InvertedIndexBufferedWriter) putGroupIndex(ctx context.Context, chunks *iiChunkWriter, order []int32) error {
 	g := w.group
 	putAll := func(ids []int32) error {
-		for _, id := range ids {
-			if err := chunks.put(g.keys[id], g.txNumsOf(id)); err != nil {
+		for i, id := range ids {
+			if i%iiCtxCheckEvery == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			if err := chunks.put(g.keys[id], g.txNums[id]); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
 	if w.prefetcher == nil {
-		return putAll(g.order)
+		return putAll(order)
 	}
 	if err := w.prefetcher.open(ctx); err != nil {
 		w.logger.Warn("inverted index flush prefetch failed", "table", w.indexTable, "err", err)
-		return putAll(g.order)
+		return putAll(order)
 	}
 	defer w.prefetcher.close()
-	for batch := range slices.Chunk(g.order, int(max(w.prefetchBatchSize, 1))) {
-		g.pairs = g.pairs[:0]
-		g.seeks = slices.Grow(g.seeks[:0], 8*len(batch))
+	batchSize := int(max(w.prefetchBatchSize, 1))
+	pairs := make([][2][]byte, 0, min(batchSize, len(order)))
+	seeks := make([]byte, 0, 8*cap(pairs))
+	for batch := range slices.Chunk(order, batchSize) {
+		pairs, seeks = pairs[:0], seeks[:0]
 		for _, id := range batch {
-			start := len(g.seeks)
-			g.seeks = binary.BigEndian.AppendUint64(g.seeks, g.txNumsOf(id)[0])
-			g.pairs = append(g.pairs, [2][]byte{g.keys[id], g.seeks[start:len(g.seeks)]})
+			start := len(seeks)
+			seeks = binary.BigEndian.AppendUint64(seeks, g.txNums[id][0])
+			pairs = append(pairs, [2][]byte{g.keys[id], seeks[start:len(seeks)]})
 		}
-		if err := w.prefetcher.prefetch(ctx, g.pairs); err != nil {
+		if err := w.prefetcher.prefetch(ctx, pairs); err != nil {
 			w.logger.Warn("inverted index flush prefetch failed", "table", w.indexTable, "err", err)
-		}
-		if err := ctx.Err(); err != nil {
-			return err
 		}
 		if err := putAll(batch); err != nil {
 			return err
@@ -184,7 +195,7 @@ func (w *InvertedIndexBufferedWriter) putGroupIndex(ctx context.Context, chunks 
 }
 
 // putGroupKeys writes the keys table in the order the etl path loads it: by txNum, then by key.
-func (w *InvertedIndexBufferedWriter) putGroupKeys(tx kv.RwTx) error {
+func (w *InvertedIndexBufferedWriter) putGroupKeys(ctx context.Context, tx kv.RwTx) error {
 	g := w.group
 	byKey := func(a, b iiKeyRef) int { return bytes.Compare(g.keys[a.id], g.keys[b.id]) }
 	if g.unordered {
@@ -208,7 +219,12 @@ func (w *InvertedIndexBufferedWriter) putGroupKeys(tx kv.RwTx) error {
 			slices.SortFunc(run, byKey)
 		}
 		binary.BigEndian.PutUint64(w.txNumBytes[:], run[0].txNum)
-		for _, r := range run {
+		for k, r := range run {
+			if (i+k)%iiCtxCheckEvery == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
 			if err := c.Put(w.txNumBytes[:], g.keys[r.id]); err != nil {
 				return err
 			}

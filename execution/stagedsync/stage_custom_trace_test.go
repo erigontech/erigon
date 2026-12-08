@@ -192,13 +192,12 @@ func TestCustomTraceIndexesMatchExec(t *testing.T) {
 		rows := make(map[string][]string)
 		require.NoError(m.DB.View(ctx, func(tx kv.Tx) error {
 			for _, table := range tables {
-				c, err := tx.Cursor(table) //nolint:gocritic
-				require.NoError(err)
-				for k, v, err := c.First(); k != nil; k, v, err = c.Next() {
-					require.NoError(err)
+				if err := tx.ForEach(table, nil, func(k, v []byte) error {
 					rows[table] = append(rows[table], string(k)+"/"+string(v))
+					return nil
+				}); err != nil {
+					return err
 				}
-				c.Close()
 			}
 			return nil
 		}))
