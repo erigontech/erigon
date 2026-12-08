@@ -828,6 +828,19 @@ func TestFeeHistoryEmpty(t *testing.T) {
 	require.JSONEq(t, `{"oldestBlock":"0x0","baseFeePerGas":[],"gasUsedRatio":[]}`, string(got))
 }
 
+func TestFeeHistoryHugeBlockCount(t *testing.T) {
+	t.Parallel()
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
+		Config: chain.TestChainOsakaConfig,
+	}))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	for _, count := range []rpc.DecimalOrHex{1, 1 << 63, math.MaxUint64} {
+		result, err := api.FeeHistory(context.Background(), count, rpc.LatestBlockNumber, nil)
+		require.NoError(t, err)
+		require.Len(t, result.GasUsedRatio, 1, "blockCount %d", uint64(count))
+	}
+}
+
 func TestFeeHistoryResultFastJSONMatchesEncodingJSON(t *testing.T) {
 	u := func(v uint64) hexutil.U256 { return hexutil.U256(*uint256.NewInt(v)) }
 	maxU256 := hexutil.U256(*new(uint256.Int).SetAllOne())

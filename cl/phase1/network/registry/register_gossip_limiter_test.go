@@ -113,10 +113,6 @@ func TestMessageAfterIgnoredMessagesFromThePeerIsProcessed(t *testing.T) {
 			m.syncContribution.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(decodeNew[services.SignedContributionAndProofForGossip]).AnyTimes()
 			m.syncContribution.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ignoreUntilReal[services.SignedContributionAndProofForGossip](processed)).AnyTimes()
 		}},
-		{clgossip.TopicNameAttesterSlashing, func(m *registryServiceMocks, processed *int) {
-			m.attesterSlashing.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(decodeNew[cltypes.AttesterSlashing]).AnyTimes()
-			m.attesterSlashing.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ignoreUntilReal[cltypes.AttesterSlashing](processed)).AnyTimes()
-		}},
 		{clgossip.TopicNameProposerSlashing, func(m *registryServiceMocks, processed *int) {
 			m.proposerSlashing.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(decodeNew[cltypes.ProposerSlashing]).AnyTimes()
 			m.proposerSlashing.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ignoreUntilReal[cltypes.ProposerSlashing](processed)).AnyTimes()
@@ -210,4 +206,24 @@ func newGossipManagerWithOneService(t *testing.T, topic string, forkChoice forkc
 		m.executionPayload, m.payloadAttestation, m.proposerPreferences, m.executionPayloadBid,
 	)
 	return gm, m
+}
+
+// Attester slashing signatures are verified under the fork-choice write lock, so one peer must not get an unbounded
+// number of slashings into that path.
+func TestAttesterSlashingsFromOnePeerAreLimited(t *testing.T) {
+	freezePeerLimiterClock(t)
+	gm, m := newGossipManagerWithOneService(t, clgossip.TopicNameAttesterSlashing, forkchoice_mock.NewForkChoiceStorageMock(t), anyPublishedHead, 0)
+	processed := 0
+	m.attesterSlashing.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(decodeNew[cltypes.AttesterSlashing]).AnyTimes()
+	m.attesterSlashing.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, *uint64, *cltypes.AttesterSlashing) error {
+		processed++
+		return nil
+	}).AnyTimes()
+
+	const burst = 8
+	for i := range burst {
+		require.NoError(t, gm.Publish(t.Context(), clgossip.TopicNameAttesterSlashing, fmt.Appendf(nil, "slashing-%d", i)))
+	}
+	require.EqualError(t, gm.Publish(t.Context(), clgossip.TopicNameAttesterSlashing, []byte("over-burst")), pubsub.RejectValidationIgnored)
+	require.Equal(t, burst, processed)
 }

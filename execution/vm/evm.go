@@ -955,11 +955,14 @@ func (evm *EVM) captureBegin(depth int, typ OpCode, from accounts.Address, to ac
 }
 
 func (evm *EVM) captureEnd(depth int, typ OpCode, from accounts.Address, to accounts.Address, leftOverGas mdgas.MdGas, gasUsed mdgas.MdGasUsage, ret []byte, err error) {
+	tracer := evm.Config().Tracer
+	if !tracer.HasExitHook() && !tracer.HasGasChangeHook() && !dbg.TraceTransactionIO {
+		return
+	}
 	if evm.traceIO(typ, from) {
 		version := evm.intraBlockState.Version()
 		fmt.Printf("%d (%d.%d) RETURN (%s): %x: %x, %d, %v\n", evm.intraBlockState.BlockNumber(), version.TxIndex, version.Incarnation, typ, to, ret, leftOverGas, err)
 	}
-	tracer := evm.Config().Tracer
 	if tracer.HasGasChangeHook() && leftOverGas != (mdgas.MdGas{}) {
 		tracer.EmitGasChange(leftOverGas, mdgas.MdGas{}, tracing.GasChangeCallLeftOverReturned)
 	}

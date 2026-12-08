@@ -27,7 +27,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
-	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -78,10 +77,7 @@ func TestRejectEnvelopePreservesHeadCacheOnRepeat(t *testing.T) {
 	root := envelope.Message.BeaconBlockRoot
 	store.headHash = root
 	store.headPayloadStatus = cltypes.PayloadStatusFull
-	store.syncedDataManager = synced_data.NewSyncedDataManager(cfg, true)
-	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(blockState, root))
-	store.publishSelectedHead(root, blockState.Slot())
-	require.True(t, store.syncedDataManager.SelectedHeadMatchesPublished())
+	store.selectedHead.Store(&publishedHead{ForkChoiceNode: ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull}})
 
 	store.RejectEnvelope(root)
 
@@ -89,7 +85,6 @@ func TestRejectEnvelopePreservesHeadCacheOnRepeat(t *testing.T) {
 	require.Zero(t, store.headHash)
 	require.Equal(t, cltypes.PayloadStatusPending, store.headPayloadStatus)
 	require.Nil(t, store.selectedHead.Load())
-	require.False(t, store.syncedDataManager.SelectedHeadMatchesPublished())
 	head := publishedHead{ForkChoiceNode: ForkChoiceNode{Root: common.Hash{1}, PayloadStatus: cltypes.PayloadStatusEmpty}}
 	store.headHash = head.Root
 	store.headPayloadStatus = head.PayloadStatus
