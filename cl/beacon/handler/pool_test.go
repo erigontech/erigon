@@ -578,6 +578,21 @@ func TestPostPoolAttestationsRejectsUnsupportedLimit(t *testing.T) {
 	require.Contains(t, resp.Body.String(), "request body limit exceeds supported range")
 }
 
+func TestPostValidatorAggregatesAndProofsRejectsOverflowingLimit(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MaxCommitteesPerSlot = 64
+	cfg.TargetAggregatorsPerCommittee = (1 << 58) + 1
+	handler := &ApiHandler{beaconChainCfg: &cfg}
+
+	resp := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/aggregate_and_proofs", strings.NewReader("[]"))
+	req.Header.Set("Content-Type", "application/json")
+	handler.PostEthV1ValidatorAggregatesAndProof(resp, req)
+
+	require.Equal(t, http.StatusInternalServerError, resp.Code, resp.Body.String())
+	require.Contains(t, resp.Body.String(), "request body limit exceeds supported range")
+}
+
 func TestPoolJSONElementBudgets(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	const widest = math.MaxUint64

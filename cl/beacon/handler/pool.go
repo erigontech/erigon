@@ -88,6 +88,15 @@ func maxPoolJSONSize(maxElements, elementBytes uint64) (int64, error) {
 	return jsonBodyLimit(poolJSONOverhead, maxElements, elementBytes)
 }
 
+// checkedMul returns a*b, or errJSONBodyLimitExceedsRange when the product wraps. A wrapped count
+// would size the limit from a small number and accept a body the caller meant to bound.
+func checkedMul(a, b uint64) (uint64, error) {
+	if a != 0 && b > math.MaxUint64/a {
+		return 0, errJSONBodyLimitExceedsRange
+	}
+	return a * b, nil
+}
+
 // decodeJSONBody reads body to EOF, so a size limit on body also covers bytes after the JSON value.
 func decodeJSONBody(body io.Reader, v any) error {
 	data, err := io.ReadAll(body)
@@ -643,7 +652,10 @@ func (a *ApiHandler) decodeSignedAggregatesAndProofs(w http.ResponseWriter, r *h
 		return nil, beaconhttp.NewEndpointError(http.StatusUnsupportedMediaType, err)
 	}
 	if contentType != "application/octet-stream" {
-		maxAggregates := a.beaconChainCfg.MaxCommitteesPerSlot * a.beaconChainCfg.TargetAggregatorsPerCommittee
+		maxAggregates, err := checkedMul(a.beaconChainCfg.MaxCommitteesPerSlot, a.beaconChainCfg.TargetAggregatorsPerCommittee)
+		if err != nil {
+			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
+		}
 		maxBodySize, err := maxPoolJSONSize(maxAggregates, aggregateAndProofJSONBytes+hexBitlistJSONBytes(maxAttestationsPerSlot(a.beaconChainCfg)))
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
