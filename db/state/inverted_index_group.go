@@ -24,13 +24,15 @@ import (
 	"slices"
 	"unsafe"
 
+	"github.com/c2h5oh/datasize"
+
 	"github.com/erigontech/erigon/db/kv"
 )
 
 // shortcut: a batch over this budget spills its whole group to etl, upgrade to a per-key spill if mainnet batches reach it.
-const iiGroupRAM = 64 << 20
+const iiGroupRAM = uint64(64 * datasize.MB)
 
-const iiArenaChunk = 64 << 10
+const iiArenaChunk = int(64 * datasize.KB)
 
 type iiKeyRef struct {
 	txNum uint64

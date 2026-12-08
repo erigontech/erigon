@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -222,7 +223,7 @@ func TestIIWriterGroupMatchesEtl(t *testing.T) {
 	etl := run(0) // every Add spills
 	require.NotEmpty(t, etl)
 	require.Equal(t, etl, run(iiGroupRAM), "grouped")
-	require.Equal(t, etl, run(4<<10), "spilled mid-batch")
+	require.Equal(t, etl, run(uint64(4*datasize.KB)), "spilled mid-batch")
 }
 
 func TestIIWriterGroupWritesDuplicateOnce(t *testing.T) {
