@@ -155,13 +155,13 @@ func TestDownloadRanges_PenalizesOnlyPeerAtFault(t *testing.T) {
 	}
 }
 
+// fakeForkChoice rejects every head and reports lastValid as the head it kept.
 type fakeForkChoice struct {
-	status    execmodule.ExecutionStatus
 	lastValid *types.Header
 }
 
 func (f *fakeForkChoice) UpdateForkChoice(context.Context, common.Hash, common.Hash, common.Hash, ...uint64) (execmodule.ExecutionStatus, *string, common.Hash, error) {
-	return f.status, nil, f.lastValid.Hash(), nil
+	return execmodule.ExecutionStatusBadBlock, nil, f.lastValid.Hash(), nil
 }
 
 func (f *fakeForkChoice) GetHeaderByHash(_ context.Context, hash common.Hash) *types.Header {
@@ -175,7 +175,7 @@ func TestCommitHead_BadBlockReportsLastValidHeader(t *testing.T) {
 	t.Parallel()
 	chain := makeChain(nil, 3, "")
 	lastValid := chain[1].Header()
-	fc := &fakeForkChoice{status: execmodule.ExecutionStatusBadBlock, lastValid: lastValid}
+	fc := &fakeForkChoice{lastValid: lastValid}
 
 	err := commitHead(t.Context(), log.New(), fc, chain[3].Header())
 
