@@ -124,25 +124,9 @@ func processDownloadedBlockBatches(ctx context.Context, logger log.Logger, cfg *
 					return highestBlockProcessed, fmt.Errorf("%w: %w", network2.ErrUnattributableProcess, err)
 				}
 			}
-			// Dump state periodically for restart checkpoints.
-			if !hasSignedHeaderInDB && block.Block.Slot%(cfg.beaconCfg.SlotsPerEpoch*2) == 0 {
-				var st *state.CachingBeaconState
-				st, err = cfg.forkChoice.GetStateAtBlockRoot(blockRoot)
-				if err == nil && st != nil {
-					if err = cfg.forkChoice.DumpBeaconStateOnDisk(st); err != nil {
-						err = fmt.Errorf("failed to dump state: %w", err)
-						return
-					}
-					if err = saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, st.Slot(), &cfg.savedFinalizedRoot); err != nil {
-						err = fmt.Errorf("failed to save finalized state: %w", err)
-						return
-					}
-				}
-			}
-			continue
 		}
 
-		// Pre-GLOAS: dump state periodically for restart checkpoints.
+		// Dump state periodically for restart checkpoints.
 		if !hasSignedHeaderInDB && block.Block.Slot%(cfg.beaconCfg.SlotsPerEpoch*2) == 0 {
 			var st *state.CachingBeaconState
 			st, err = cfg.forkChoice.GetStateAtBlockRoot(blockRoot)
