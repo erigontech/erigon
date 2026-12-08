@@ -1362,10 +1362,10 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 					blockStart = pe.prevBlockBase(state.NewReaderV3(pe.domainsRead().AsGetter(applyTx)), execRequest.blockNum)
 				}
 				switch {
-				case checkCredit && protocol.TransferCreditsRecipientWithoutRead(sender, accounts.InternAddress(to),
+				case checkCredit && protocol.RecipientCreditedAtValidation(sender, accounts.InternAddress(to),
 					executor.coinbase, *tx.GetValue(), txTask.Hooks, txTask.Rules(), blockStart):
-					// A blind relative credit does not read the recipient, so this tx need not wait for its
-					// prior writer; a later user of the recipient still waits for this credit.
+					// The recipient is credited at validation rather than read here, so this tx need not
+					// wait for its prior writer; a later user of the recipient still waits for this credit.
 					prevAccountTx[to] = i
 				case precompileCallRunsOutOfGas(txTask, accounts.InternAddress(to)):
 					// The failed frame still reads the recipient: wait for its last writer, without becoming one.
@@ -1992,97 +1992,224 @@ func finalizedBlockWrites(ts *state.TransactionState, rules *chain.Rules, blockN
 	return writes, nil
 }
 
-// resolveRelativeCredit resolves one blind credit onto the settled floor at version, emitting
-// the per-target absolute writes into aw and recording the balance read. Returns false if the
-// target is absent from committed state, so the caller must re-run the tx without deferral.
-// recordPolicy carries the per-target inputs to the ValuesPath record-emission decision.
-type recordPolicy struct {
-	isCoinbase       bool
-	isBurnt          bool
-	ownNonceWrite    bool
-	ownCodeHashWrite bool
-	burntNil         bool
-	isAmsterdam      bool
-}
-
-func resolveRelativeCredit(aw *state.WriteSet, vm *state.VersionMap, addr accounts.Address, amount uint256.Int, version state.Version, stateReader state.StateReader, reads *state.ReadSet, ownBase *uint256.Int, policy recordPolicy) (bool, error) {
-	acc, err := vm.ApplyView(version.TxIndex, stateReader).ReadAccountData(addr)
-	if err != nil {
-		return false, err
-	}
-	if acc == nil {
-		return false, nil
-	}
-	// When the tx also wrote this account's balance absolutely (e.g. a value transfer to the
-	// same account that receives the fee), that write already folds the settled floor and the
-	// tx's own credits, and its read was recorded by the worker; resolve the relative delta onto
-	// it. Otherwise the relative credit sits on the settled floor and records the dependency here.
-	base := acc.Balance
-	if ownBase != nil {
-		base = *ownBase
-	} else if reads != nil {
-		reads.SetBalance(addr, state.VersionedRead[uint256.Int]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: acc.Balance})
-	}
-	balance, _ := state.ResolveRelativeBalance(base, amount, true)
-	// Author a ValuesPath record per target: the burnt recipient always carries one; the coinbase
-	// skips it only when the commitment can compose the account without it — a BAL seed, or a stable
-	// committed identity the tx does not re-key (no nonce/code-hash/balance write of its own) — and
-	// it is live; any other relative-credit target is a live contract that already has a record.
-	lifecycle, _, _, _ := vm.AccountLifecycleAt(addr, version.TxIndex)
-	var skipValuesPath bool
-	switch {
-	case policy.isBurnt:
-		skipValuesPath = false
-	case policy.isCoinbase:
-		stable := !policy.isAmsterdam && policy.burntNil && !policy.ownNonceWrite && !policy.ownCodeHashWrite &&
-			(acc.Nonce != 0 || !acc.CodeHash.IsEmpty())
-		skipValuesPath = (vm.HasBAL || stable) && ownBase == nil && lifecycle == state.LifecycleLive
-	default:
-		skipValuesPath = true
-	}
-	emitResolvedBalance(aw, vm, addr, version, version.TxIndex, balance, acc, acc.Nonce, acc.CodeHash, false, false, !acc.CodeHash.IsEmpty(), skipValuesPath, policy.isAmsterdam)
-	return true, nil
-}
-
-func (result *execResult) resolveRelativeBalances(
+func (result *execResult) calcFees(
 	task *exec.TxTask,
 	vm *state.VersionMap,
 	stateReader state.StateReader,
 	chainRules *chain.Rules,
-	reads *state.ReadSet,
 ) (*state.WriteSet, error) {
-	// The worker applied the fee and every blind transfer inline as relative credits (deltas
-	// in TxOut); resolve them all onto the settled floor to absolute writes. A credit onto an
-	// absent committed account means the tx must re-run without deferral (nil result).
-	addWrites := &state.WriteSet{}
+	txIndex := task.Version().TxIndex
 	taskVersion := task.Version()
+
+	// Read at txIndex (floor txIndex-1): strictly prior tx, excluding this tx's own
+	// prior incarnations that would double-apply the tip on re-execution. TxOut also
+	// includes sender charges and deferred credits applied during validation.
+	vsReader := state.NewVersionedStateReader(txIndex, state.ReadSet{}, vm, stateReader)
+
+	coinbaseAcc, err := vsReader.ReadAccountData(result.Coinbase)
+	if err != nil {
+		return nil, err
+	}
+	// The tip credits only Balance, so seed the coinbase's whole-account origin into
+	// the versionMap — else the apply compose has no base and wipes its committed
+	// nonce/code/balance.
+	state.SeedOrigin(vm, result.Coinbase, coinbaseAcc)
+	var newCoinbaseBalance uint256.Int
+	if coinbaseAcc != nil {
+		newCoinbaseBalance = coinbaseAcc.Balance
+	}
 	burntAddr := result.ExecutionResult.BurntContractAddress
-	burntNil := burntAddr.IsNil()
-	for addr, amount := range result.TxOut.RelativeBalanceCredits() {
-		var ownBase *uint256.Int
-		if bw, ok := result.TxOut.GetBalance(addr); ok {
-			ownBase = &bw.Val
+	hasBurnt := !burntAddr.IsNil()
+	coinbaseFee := result.ExecutionResult.FeeTipped
+	// Two entries for one account would overwrite each other, so a single entry carries both fees.
+	if hasBurnt && burntAddr == result.Coinbase {
+		if chainRules.IsLondon {
+			coinbaseFee.Add(&coinbaseFee, &result.ExecutionResult.FeeBurnt)
 		}
-		_, ownNonce := result.TxOut.GetNonce(addr)
-		_, ownCodeHash := result.TxOut.GetCodeHash(addr)
-		policy := recordPolicy{
-			isCoinbase:       addr == result.Coinbase,
-			isBurnt:          !burntNil && addr == burntAddr,
-			ownNonceWrite:    ownNonce,
-			ownCodeHashWrite: ownCodeHash,
-			burntNil:         burntNil,
-			isAmsterdam:      chainRules.IsAmsterdam,
-		}
-		ok, err := resolveRelativeCredit(addWrites, vm, addr, amount, taskVersion, stateReader, reads, ownBase, policy)
+		hasBurnt = false
+	}
+	var newBurntBalance uint256.Int
+	var burntAcc *accounts.Account
+	if hasBurnt {
+		burntAcc, err = vsReader.ReadAccountData(burntAddr)
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
-			mxRelativeCreditReexec.Inc()
-			return nil, nil
+		state.SeedOrigin(vm, burntAddr, burntAcc)
+		if burntAcc != nil {
+			newBurntBalance = burntAcc.Balance
 		}
-		mxRelativeCreditsResolved.Inc()
 	}
+	// TxOut can contain worker writes, sender charges and deferred credits. Track
+	// Nonce and CodeHash alongside Balance for the EIP-161 empty-removal check.
+	coinbaseNonce := uint64(0)
+	coinbaseHasCodeHashWrite := false
+	if coinbaseAcc != nil {
+		coinbaseNonce = coinbaseAcc.Nonce
+	}
+	coinbaseEmptyCodeHash := coinbaseAcc == nil || coinbaseAcc.IsEmptyCodeHash()
+	coinbaseSelfdestructed := false
+	coinbaseCreatedContract := false
+	cbOverride := false
+	cbBalanceDeleted := false
+	if bw, ok := result.TxOut.GetBalance(result.Coinbase); ok {
+		newCoinbaseBalance = bw.Val
+		cbOverride = true
+		cbBalanceDeleted = bw.Deletes()
+	}
+	nw, cbNonceWritten := result.TxOut.GetNonce(result.Coinbase)
+	if cbNonceWritten {
+		coinbaseNonce = nw.Val
+	}
+	coinbaseCodeHash := accounts.EmptyCodeHash
+	if cw, ok := result.TxOut.GetCodeHash(result.Coinbase); ok {
+		// Only a real contract signal: deployed code (non-empty) or a removed
+		// contract's code (ValueDeleted). An empty-codehash write from account
+		// creation — e.g. a self-destruct beneficiary funding a new coinbase — is not.
+		coinbaseHasCodeHashWrite = cw.Deletes() || !cw.Val.IsEmpty()
+		coinbaseCodeHash = cw.Val
+	}
+	if sw, ok := result.TxOut.GetSelfDestruct(result.Coinbase); ok {
+		coinbaseSelfdestructed = sw.Val
+	}
+	if cw, ok := result.TxOut.GetCreateContract(result.Coinbase); ok {
+		coinbaseCreatedContract = cw.Val
+	}
+	burntOverride := false
+	burntBalanceDeleted := false
+	burntSelfdestructed := false
+	burntWasContract := false
+	burntCreatedContract := false
+	burntNonce := uint64(0)
+	burntHasCodeHashWrite := false
+	burntEmptyCodeHash := burntAcc == nil || burntAcc.IsEmptyCodeHash()
+	if burntAcc != nil {
+		burntNonce = burntAcc.Nonce
+	}
+	if hasBurnt {
+		if bw, ok := result.TxOut.GetBalance(burntAddr); ok {
+			newBurntBalance = bw.Val
+			burntOverride = true
+			burntBalanceDeleted = bw.Deletes()
+		}
+		if sw, ok := result.TxOut.GetSelfDestruct(burntAddr); ok {
+			burntSelfdestructed = sw.Val
+		}
+		if nw, ok := result.TxOut.GetNonce(burntAddr); ok {
+			burntNonce = nw.Val
+		}
+		if cw, ok := result.TxOut.GetCodeHash(burntAddr); ok {
+			burntHasCodeHashWrite = cw.Deletes() || !cw.Val.IsEmpty()
+		}
+		if _, ok := result.TxOut.GetCreateContract(burntAddr); ok {
+			burntCreatedContract = true
+		}
+		// An EIP-161 touched-empty removal now carries a SelfDestruct marker too, so the
+		// marker alone no longer proves a contract. The base code (pre-tx) is the real
+		// signal: only a contract had code to SELFDESTRUCT.
+		burntWasContract = !burntEmptyCodeHash || burntHasCodeHashWrite || burntCreatedContract
+	}
+	oldCoinbaseBalance := newCoinbaseBalance
+	coinbaseWasContract := !coinbaseEmptyCodeHash || coinbaseHasCodeHashWrite || coinbaseCreatedContract
+	burnCoinbaseTip := !chainRules.IsAmsterdam && coinbaseSelfdestructed && coinbaseWasContract
+	// A contract coinbase self-destructed with no same-tx re-create is net-absent:
+	// its code/nonce are wiped and a later fee credit revives it balance-only
+	// (EmptyCodeHash). coinbaseAcc still carries the stale live code, so the emit
+	// below must materialize the revived-codeless account rather than propagate it.
+	coinbaseNetDestructed := burnCoinbaseTip && !coinbaseCreatedContract
+	if !burnCoinbaseTip {
+		newCoinbaseBalance.Add(&newCoinbaseBalance, &coinbaseFee)
+	}
+	// Before EIP-8246, a SELFDESTRUCT of a contract burnt recipient burns the fee
+	// credited to it, like a destroyed coinbase tip. Mirrors burnCoinbaseTip.
+	burnBurntFee := !chainRules.IsAmsterdam && burntSelfdestructed && burntWasContract
+	burntNetDestructed := burnBurntFee && !burntCreatedContract
+	oldBurntBalance := newBurntBalance
+	if hasBurnt && chainRules.IsLondon && !burnBurntFee {
+		newBurntBalance.Add(&newBurntBalance, &result.ExecutionResult.FeeBurnt)
+	}
+
+	// cbOverride: a sender==coinbase tx's worker wrote the coinbase balance directly
+	// (the gas debit). calcFees must then re-materialize the coinbase (Balance + its
+	// ValuesPath sibling) even when the net change is zero, else the worker's raw
+	// gas-debit value is left behind and a later whole-account read gets a stale balance.
+	// The worker destroyed the coinbase (its balance write is stamped ValueDeleted) and
+	// the destruct leaves it gone: either the fee left it empty, or it was a tip-burning
+	// destruct (burnCoinbaseTip), which removes the account regardless of a non-zero
+	// residual from a later same-tx credit. Emit the removal so the deletion verdict
+	// rides the write-set directly — otherwise WriteSet.Merge copies this fee phase's
+	// live balance over the worker's ValueDeleted and the deletion is lost.
+	coinbaseNetDeleted := cbOverride && cbBalanceDeleted && (newCoinbaseBalance.IsZero() || burnCoinbaseTip)
+	// Pre-EIP-161 the fee touch creates and persists the coinbase even at a zero tip, so a
+	// later CALL sees it as existing (no new-account gas). EIP-161+ prunes the empty touch
+	// instead (coinbaseEmptied below). Matching serial.
+	coinbaseCreatedEmpty := !chainRules.IsEIP161Enabled() && coinbaseAcc == nil && !coinbaseSelfdestructed &&
+		newCoinbaseBalance.IsZero() && !coinbaseNetDeleted
+	emitCoinbase := (newCoinbaseBalance != oldCoinbaseBalance || (cbOverride && !coinbaseNetDestructed) || coinbaseCreatedEmpty) && !coinbaseNetDeleted
+	// The fee credit touches the coinbase, so a zero tip removes an empty one (EIP-161).
+	coinbaseEmptied := !emitCoinbase && !coinbaseNetDeleted && coinbaseAcc != nil && !coinbaseSelfdestructed && newCoinbaseBalance.IsZero() &&
+		coinbaseNonce == 0 && coinbaseEmptyCodeHash && !coinbaseHasCodeHashWrite &&
+		state.EIP161EmptyRemoval(chainRules.IsEIP161Enabled(), chainRules.IsAura, result.Coinbase)
+
+	// A destroyed burnt recipient whose fee was burned (or left it empty) is removed,
+	// matching serial; mirrors coinbaseNetDeleted.
+	burntNetDeleted := burntOverride && burntBalanceDeleted && (newBurntBalance.IsZero() || burnBurntFee)
+	emitBurnt := hasBurnt && (newBurntBalance != oldBurntBalance || (burntOverride && !burntNetDestructed)) && !burntNetDeleted
+	// A zero base-fee transfer still touches the burnt recipient, so EIP-161 removes
+	// an empty one with its storage. Mirrors coinbaseEmptied above.
+	burntEmptied := hasBurnt && chainRules.IsLondon && !emitBurnt && !burntSelfdestructed && burntAcc != nil &&
+		newBurntBalance.IsZero() && burntNonce == 0 && burntEmptyCodeHash && !burntHasCodeHashWrite &&
+		state.EIP161EmptyRemoval(chainRules.IsEIP161Enabled(), chainRules.IsAura, burntAddr)
+
+	addWrites := &state.WriteSet{}
+	if coinbaseNetDeleted || coinbaseEmptied {
+		if coinbaseWasContract {
+			addWrites.SetContractRemoval(result.Coinbase, taskVersion)
+		} else {
+			addWrites.SetEmptyRemoval(result.Coinbase, taskVersion)
+		}
+	}
+	if burntEmptied || burntNetDeleted {
+		if burntWasContract {
+			addWrites.SetContractRemoval(burntAddr, taskVersion)
+		} else {
+			addWrites.SetEmptyRemoval(burntAddr, taskVersion)
+		}
+	}
+	if emitCoinbase {
+		// A ValuesPath sibling mirrors serial's implicit account creation on first credit,
+		// so a downstream tx reading the coinbase sees a record (else getAccount returns nil,
+		// Empty() is true, and a mid-tx CALL-with-value is charged a stale CallNewAccountGas).
+		// A live coinbase that already has a record can keep it.
+		cbLifecycle, _, _, _ := vm.AccountLifecycleAt(result.Coinbase, txIndex)
+		stableCoinbase := !chainRules.IsAmsterdam && burntAddr.IsNil() && !cbNonceWritten && !coinbaseHasCodeHashWrite && (coinbaseNonce != 0 || !coinbaseEmptyCodeHash)
+		skipAddress := ((vm.HasBAL || stableCoinbase) && !cbOverride) && coinbaseAcc != nil && !coinbaseNetDestructed && !coinbaseSelfdestructed && cbLifecycle == state.LifecycleLive
+		addrAcc := emitResolvedBalance(addWrites, vm, result.Coinbase, taskVersion, txIndex,
+			newCoinbaseBalance, coinbaseAcc, coinbaseNonce, coinbaseCodeHash,
+			coinbaseNetDestructed, coinbaseSelfdestructed, coinbaseWasContract, skipAddress, chainRules.IsAmsterdam)
+		// When the fee credit revives a coinbase absent from the committed domain, a
+		// CodeHashPath read resolves from its own cell, not the ValuesPath account — so
+		// without this sibling it reads back NilCodeHash instead of the revived account's
+		// EmptyCodeHash and a later EXTCODEHASH is wrong. Gated to revival cases: an
+		// unconditional emit would add a spurious block-access-list entry for a plain credit.
+		coinbaseRevivedCodeless := !chainRules.IsAmsterdam && !coinbaseHasCodeHashWrite && cbLifecycle == state.LifecycleRevived && addrAcc.CodeHash == accounts.EmptyCodeHash
+		if coinbaseAcc == nil || coinbaseNetDestructed || coinbaseRevivedCodeless {
+			addWrites.SetCodeHash(result.Coinbase, &state.VersionedWrite[accounts.CodeHash]{
+				WriteHeader: state.WriteHeader{
+					Address: result.Coinbase,
+					Path:    state.CodeHashPath,
+					Version: taskVersion,
+				},
+				Val: addrAcc.CodeHash,
+			})
+		}
+	}
+	if emitBurnt {
+		emitResolvedBalance(addWrites, vm, burntAddr, taskVersion, txIndex,
+			newBurntBalance, burntAcc, burntNonce, accounts.EmptyCodeHash,
+			burntNetDestructed, burntSelfdestructed, burntWasContract, false, chainRules.IsAmsterdam)
+	}
+
 	return addWrites, nil
 }
 
@@ -2784,34 +2911,19 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				// the fee onto the stale pre-charge balance when the sender is the fee recipient.
 				publish(senderWrites)
 			}
-			var resolveReads state.ReadSet
-			resolved, err := txResult.resolveRelativeBalances(taskVer, be.blockState.VersionMap, *stateReader, txTask.Rules(), &resolveReads)
+			tipWrites, err := txResult.calcFees(taskVer, be.blockState.VersionMap, *stateReader, txTask.Rules())
 			if err != nil {
 				return nil, err
 			}
-			if resolved == nil {
-				txTask.NoRelativeCredits = true
-				be.validateTasks.clearComplete(tx)
-				be.signalSelfLoopReexec(tx)
-				break
-			}
-			if resolveReads.Len() > 0 {
-				reads := be.slotReads(txVersion.TxIndex)
-				if reads == nil {
-					reads = state.AcquireReadSet()
-				}
-				reads.MergeFrom(resolveReads)
-				be.recordReads(txVersion, reads)
-			}
-			if !resolved.IsEmpty() {
-				// Flush as an Estimate; the whole tx is promoted to Done at the seal point below.
-				be.blockState.FlushWrites(resolved, false)
+			if !tipWrites.IsEmpty() {
+				// Flush the tip as an Estimate; the whole tx is promoted to Done at the seal point below.
+				be.blockState.FlushWrites(tipWrites, false)
 				if ownedWrites != nil {
-					ownedWrites.MergeFrom(resolved)
+					ownedWrites.MergeFrom(tipWrites)
 				} else {
-					be.recordWrites(txVersion, be.slotWrites(txVersion.TxIndex).Merge(resolved))
+					be.recordWrites(txVersion, be.slotWrites(txVersion.TxIndex).Merge(tipWrites))
 				}
-				be.markReadersDirty(tx, resolved)
+				be.markReadersDirty(tx, tipWrites)
 			}
 		}
 		be.coinbaseFlushedUpTo = tx

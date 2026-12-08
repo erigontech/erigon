@@ -79,6 +79,8 @@ type ExecutionResult struct {
 	Err                  error  // Any error encountered during the execution(listed in core/vm/errors.go)
 	Reverted             bool   // Whether the execution was aborted by `REVERT`
 	ReturnData           []byte // Returned data from evm(function result or data supplied with revert opcode)
+	FeeTipped            uint256.Int
+	FeeBurnt             uint256.Int
 	BurntContractAddress accounts.Address
 }
 

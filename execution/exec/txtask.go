@@ -207,8 +207,6 @@ type TxTask struct {
 	Index       int
 	Incarnation state.Incarnation
 
-	NoRelativeCredits bool
-
 	message      *types.Message
 	signer       *types.Signer
 	dependencies []int
@@ -548,10 +546,6 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			if err != nil {
 				return evmtypes.ExecutionResult{}, err
 			}
-			if t.Hooks == nil && !t.NoRelativeCredits {
-				ts.EnableRelativeCredits(message.From(), result.Coinbase, chainConfig.GetBurntContract(t.BlockNumber()))
-			}
-
 			// Apply the transaction to the current state (included in the env).
 			var applyRes *evmtypes.ExecutionResult
 			var applyErr error
@@ -559,6 +553,8 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			switch {
 			case t.DeferFinalization && t.ChargesSenderAtValidation(ts.Incarnation()):
 				applyRes, applyErr = protocol.ApplyMessageChargeSenderAtValidation(evm, message, t.GasPool(), engine)
+			case t.DeferFinalization:
+				applyRes, applyErr = protocol.ApplyMessageNoFeeBurnOrTip(evm, message, t.GasPool(), true, false, engine)
 			default:
 				applyRes, applyErr = protocol.ApplyMessage(evm, message, t.GasPool(), true, false, engine)
 			}

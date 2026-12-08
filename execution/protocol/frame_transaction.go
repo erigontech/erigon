@@ -270,10 +270,11 @@ func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refun
 	if err := st.state.AddBalance(ctx.Payer, change, tracing.BalanceIncreaseGasReturn); err != nil {
 		return nil, err
 	}
-	if _, err := st.payCoinbaseAmount(tipPaid); err != nil {
+	tipped, err := st.payCoinbaseAmount(tipPaid)
+	if err != nil {
 		return nil, err
 	}
-	_, burnAddress, err := st.burnFees(paid, budget.BlobCost)
+	burned, burnAddress, err := st.burnFees(paid, budget.BlobCost)
 	if err != nil {
 		return nil, err
 	}
@@ -291,7 +292,7 @@ func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refun
 		TxnGasUsage:    mdgas.TxnGasUsage{BlockExecutionGasUsed: blockExecution, BlockStateGasUsed: used.State, GasRefund: refund},
 		ReceiptGasUsed: paid, MaxGasUsed: blockExecution + used.State,
 		Payer: &payer, FrameReceipts: ctx.Receipts, Err: lastErr,
-		BurntContractAddress: burnAddress,
+		FeeTipped: tipped, FeeBurnt: burned, BurntContractAddress: burnAddress,
 	}
 	if st.evm.Context.PostApplyMessage != nil {
 		st.evm.Context.PostApplyMessage(st.state, sender, st.evm.Context.Coinbase, result, rules)

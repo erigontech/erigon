@@ -30,9 +30,6 @@ var (
 	mxExecMGasSec      = metrics.NewGauge(`exec_mgas_sec`)
 	mxTaskMgasSec      = metrics.NewGauge(`exec_task_mgas_sec`)
 
-	mxRelativeCreditsResolved = metrics.NewCounter("exec_relative_credits_resolved")
-	mxRelativeCreditReexec    = metrics.NewCounter("exec_relative_credit_reexec")
-
 	mxExecBlockDuration = metrics.NewGauge("exec_block_dur")
 
 	mxExecTxnDuration             = metrics.NewGauge("exec_txn_dur")

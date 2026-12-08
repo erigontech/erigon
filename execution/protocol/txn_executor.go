@@ -98,6 +98,11 @@ type TxnExecutor struct {
 	state                 *state.TransactionState
 	evm                   *vm.EVM
 
+	// If true, fee burning and tipping won't happen during transition. Instead, their values will be included in the
+	// ExecutionResult, which caller can use the values to update the balance of burner and coinbase account.
+	// This is useful during parallel txn execution, where the common account read/write should be minimized.
+	noFeeBurnAndTip bool
+
 	chargeSenderAtValidation bool
 }
 
@@ -156,10 +161,10 @@ func NewTxnExecutor(evm *vm.EVM, msg Message, gp *GasPool) *TxnExecutor {
 // Frame transactions ignore gasBailout and require normal payment approval
 // and value transfers.
 func ApplyMessage(evm *vm.EVM, msg Message, gp *GasPool, refunds bool, gasBailout bool, engine rules.EngineReader) (*evmtypes.ExecutionResult, error) {
-	return applyMessage(evm, msg, gp, refunds, gasBailout, false, engine)
+	return applyMessage(evm, msg, gp, refunds, gasBailout, false, false, engine)
 }
 
-func applyMessage(evm *vm.EVM, msg Message, gp *GasPool, refunds bool, gasBailout bool, chargeSenderAtValidation bool, engine rules.EngineReader) (
+func applyMessage(evm *vm.EVM, msg Message, gp *GasPool, refunds bool, gasBailout bool, noFeeBurnAndTip bool, chargeSenderAtValidation bool, engine rules.EngineReader) (
 	*evmtypes.ExecutionResult, error,
 ) {
 	st := NewTxnExecutor(evm, msg, gp)
@@ -173,13 +178,18 @@ func applyMessage(evm *vm.EVM, msg Message, gp *GasPool, refunds bool, gasBailou
 		}
 		st.isFree = engine.IsServiceTransaction(msg.From(), syscall)
 	}
+	st.noFeeBurnAndTip = noFeeBurnAndTip
 	st.chargeSenderAtValidation = chargeSenderAtValidation
 	return st.Execute(refunds, gasBailout)
 }
 
-// ApplyMessageChargeSenderAtValidation defers the sender charge (nonce, gas, value) to validation.
+func ApplyMessageNoFeeBurnOrTip(evm *vm.EVM, msg Message, gp *GasPool, refunds bool, gasBailout bool, engine rules.EngineReader) (*evmtypes.ExecutionResult, error) {
+	return applyMessage(evm, msg, gp, refunds, gasBailout, true, false, engine)
+}
+
+// ApplyMessageChargeSenderAtValidation is ApplyMessageNoFeeBurnOrTip without the sender charge (nonce, gas, value).
 func ApplyMessageChargeSenderAtValidation(evm *vm.EVM, msg Message, gp *GasPool, engine rules.EngineReader) (*evmtypes.ExecutionResult, error) {
-	return applyMessage(evm, msg, gp, true, false, true, engine)
+	return applyMessage(evm, msg, gp, true, false, true, true, engine)
 }
 
 // to returns the recipient of the message.
@@ -561,6 +571,10 @@ func (st *TxnExecutor) Execute(refunds bool, gasBailout bool) (result *evmtypes.
 			ret, _, st.gasRemaining, gasUsed.frame, vmerr = st.evm.CreateWithNonce(sender, st.data, st.gasRemaining, st.value, st.msg.Nonce(), bailout)
 		case contractCreation:
 			ret, _, st.gasRemaining, gasUsed.frame, vmerr = st.evm.Create(sender, st.data, st.gasRemaining, st.value, nil, bailout)
+		case st.chargeSenderAtValidation && RecipientCreditedAtValidation(sender, st.to(), coinbase, st.value, vmConfig.Tracer, rules, st.state.StateReader()):
+			tracer := vmConfig.Tracer
+			tracer.EmitEnter(0, byte(vm.CALL), sender, st.to(), false, st.data, st.gasRemaining, st.value, nil)
+			tracer.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
 		default:
 			ret, st.gasRemaining, gasUsed.frame, vmerr = st.evm.Call(sender, st.to(), st.data, st.gasRemaining, st.value, bailout)
 		}
@@ -659,6 +673,8 @@ func (st *TxnExecutor) Execute(refunds bool, gasBailout bool) (result *evmtypes.
 		Err:            vmerr,
 		Reverted:       errors.Is(vmerr, vm.ErrExecutionReverted),
 		ReturnData:     ret,
+		FeeTipped:      tipAmount,
+		FeeBurnt:       burnAmount,
 	}
 
 	result.BurntContractAddress = burntContractAddress
@@ -690,12 +706,11 @@ func (st *TxnExecutor) handleRuntimeCreate(destination accounts.Address, gasRema
 	return gasRemaining, gasUsed, err
 }
 
-// TransferCreditsRecipientWithoutRead reports whether a value transfer credits a code-less recipient
-// blindly: the recipient exists at block start and has no code, so the worker's relative credit adds
-// to its balance without reading it. The scheduler uses this to avoid making the crediting tx depend
-// on the recipient's prior writer. A tracer that follows balances or gas disables relative credits,
-// and a coinbase/self/precompile target or a zero value is not a blind transfer credit.
-func TransferCreditsRecipientWithoutRead(from, to, coinbase accounts.Address, value uint256.Int, tracer *tracing.Hooks, rules *chain.Rules, blockStart state.StateReader) bool {
+// RecipientCreditedAtValidation reports whether a value transfer runs no frame: at block start the
+// recipient exists and has no code, so validation credits it after every lower tx. A recorded read
+// of the recipient would conflict with each lower credit, so the run peeks at block-start state and
+// validation re-checks the code. A tracer that follows balances or gas needs the frame.
+func RecipientCreditedAtValidation(from, to, coinbase accounts.Address, value uint256.Int, tracer *tracing.Hooks, rules *chain.Rules, blockStart state.StateReader) bool {
 	if value.IsZero() || to == coinbase || to == from || tracer.HasGasChangeHook() || tracer != nil && tracer.OnBalanceChange != nil ||
 		slices.Contains(vm.ActivePrecompiles(rules), to) {
 		return false
@@ -834,6 +849,9 @@ func (st *TxnExecutor) payCoinbase(gasUsed uint64) (uint256.Int, error) {
 }
 
 func (st *TxnExecutor) payCoinbaseAmount(tipAmount uint256.Int) (uint256.Int, error) {
+	if st.noFeeBurnAndTip {
+		return tipAmount, nil
+	}
 	return tipAmount, st.state.AddBalance(st.evm.Context.Coinbase, tipAmount, tracing.BalanceIncreaseRewardTransactionFee)
 }
 
@@ -850,6 +868,9 @@ func (st *TxnExecutor) burnFees(gasUsed uint64, blobCost uint256.Int) (uint256.I
 	if rules.IsAura && rules.IsPrague {
 		// https://github.com/gnosischain/specs/blob/master/network-upgrades/pectra.md#eip-4844-pectra
 		amount = u256.Add(amount, blobCost)
+	}
+	if st.noFeeBurnAndTip {
+		return amount, address, nil
 	}
 	return amount, address, st.state.AddBalance(address, amount, tracing.BalanceChangeUnspecified)
 }

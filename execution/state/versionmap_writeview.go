@@ -31,6 +31,7 @@ func NewVersionMapWriteView(keys WriteSetView, vm *VersionMap, txIdx int) WriteS
 	return &versionMapWriteView{keys: keys, vm: vm, txIdx: txIdx}
 }
 
+func (v *versionMapWriteView) Balances() iter.Seq2[accounts.Address, *VersionedWrite[uint256.Int]] {
 	return func(yield func(accounts.Address, *VersionedWrite[uint256.Int]) bool) {
 		var vw VersionedWrite[uint256.Int]
 		for addr, kw := range v.keys.Balances() {

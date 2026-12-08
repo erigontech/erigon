@@ -235,13 +235,6 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 					continue
 				}
 				msg.SetCheckNonce(false)
-				// A frame runs on its own frame limits, which ChangeGas does not cap.
-				if msg.FrameTransaction() != nil && txn.GetGasLimit() > mempoolWarmupTxGas {
-					continue
-				}
-				if msg.Gas() > mempoolWarmupTxGas {
-					msg.ChangeGas(0, mempoolWarmupTxGas)
-				}
 				ibs.Reset()
 				if txn.IsContractDeploy() {
 					if err := ibs.SetNonce(msg.From(), txn.GetNonce(), tracing.NonceChangeUnspecified); err != nil {
