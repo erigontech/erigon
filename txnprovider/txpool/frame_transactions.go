@@ -635,8 +635,7 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 		return nil
 	}
 	head := changes.ChangeBatch[len(changes.ChangeBatch)-1]
-	// Expiry uses the same block time as validation.
-	pendingTime := max(head.BlockTime+p.chainConfig.SecondsPerSlot(), uint64(time.Now().Unix()))
+	pendingTime := protocol.FrameValidationTime(p.chainConfig, head.BlockTime)
 	touched := make(map[common.Address]struct{})
 	codeAllowedAfterChange := make(map[common.Address]bool)
 	accountChanges := make(map[common.Address][]byte)

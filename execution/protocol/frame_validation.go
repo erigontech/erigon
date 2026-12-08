@@ -24,10 +24,12 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
@@ -112,6 +114,12 @@ const (
 var errFrameValidationPrefix = errors.New("unrecognized frame validation prefix")
 
 var frameExpiryCode = common.FromHex("60083614600a575f5ffd5b5f3560c01c4211601657005b5f5ffd")
+
+// FrameValidationTime estimates the next block's timestamp for pool validation.
+// If the next slot after the head has passed, it uses the current time.
+func FrameValidationTime(config *chain.Config, headTime uint64) uint64 {
+	return max(headTime+config.SecondsPerSlot(), uint64(time.Now().Unix()))
+}
 
 // ValidateFrameTransactionPrefix checks public-pool structure and gas budgets
 // without verifying signatures or accessing state.
