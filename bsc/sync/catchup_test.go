@@ -76,6 +76,24 @@ func TestCatchUpWaitsForAnnouncedHead(t *testing.T) {
 	})
 }
 
+func TestCatchUpKeepsTargetWhenAnnouncingPeersLeave(t *testing.T) {
+	t.Parallel()
+	network := fakeChain(3000)
+	chainRW := newFakeChainRW(network[:1])
+	cfg := Config{ChainRW: chainRW, Svc: &fakeP2P{peers: 2, chain: network}}
+
+	calls := 0
+	announced := func() (uint64, bool) {
+		if calls++; calls <= 2 {
+			return 2999, true
+		}
+		return 0, false
+	}
+	head, err := catchUp(t.Context(), testlog.Logger(t, log.LvlCrit), cfg, announced)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2999-tipHandoverDistance), head.Number.Uint64())
+}
+
 func TestCatchUpAnnouncedHeadDropsBelowCursor(t *testing.T) {
 	t.Parallel()
 	network := fakeChain(4000)
