@@ -39,6 +39,7 @@ import (
 	"github.com/anacrolix/torrent"
 	pp "github.com/anacrolix/torrent/peer_protocol"
 
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -52,22 +53,16 @@ const DefaultPieceSize = 16 << 20
 // PieceSize is the piece length used for new metainfo. Override it with DOWNLOADER_PIECE_SIZE. A
 // different piece length gives a different infohash for the same file.
 var PieceSize = func() int64 {
-	size, err := parsePieceSize(os.Getenv("DOWNLOADER_PIECE_SIZE"))
+	size, err := pieceSizeFromEnv()
 	panicif.Err(err)
 	return size
 }()
 
 // BEP 52 requires a power of two of at least 16 KiB.
-func parsePieceSize(s string) (int64, error) {
-	if s == "" {
-		return DefaultPieceSize, nil
-	}
-	size, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("parsing DOWNLOADER_PIECE_SIZE: %w", err)
-	}
+func pieceSizeFromEnv() (int64, error) {
+	size := int64(dbg.EnvDataSize("DOWNLOADER_PIECE_SIZE", DefaultPieceSize))
 	if size < 16<<10 || size&(size-1) != 0 {
-		return 0, fmt.Errorf("DOWNLOADER_PIECE_SIZE must be a power of two of at least 16384, got %d", size)
+		return 0, fmt.Errorf("DOWNLOADER_PIECE_SIZE must be a power of two of at least 16KB, got %d bytes", size)
 	}
 	return size, nil
 }

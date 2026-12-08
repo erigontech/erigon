@@ -65,21 +65,29 @@ func TestDisableTCPOpt(t *testing.T) {
 	})
 }
 
-func TestParsePieceSize(t *testing.T) {
-	for _, tc := range []struct {
-		in   string
-		want int64
-	}{
-		{"", 16 << 20},
-		{"16384", 16 << 10},
-		{"33554432", 32 << 20},
+func TestPieceSizeFromEnv(t *testing.T) {
+	for in, want := range map[string]int64{
+		"":         16 << 20,
+		"16384":    16 << 10,
+		"16k":      16 << 10,
+		"16K":      16 << 10,
+		"32m":      32 << 20,
+		"32M":      32 << 20,
+		"32MB":     32 << 20,
+		"33554432": 32 << 20,
 	} {
-		got, err := parsePieceSize(tc.in)
-		require.NoError(t, err, tc.in)
-		require.Equal(t, tc.want, got, tc.in)
+		t.Setenv("DOWNLOADER_PIECE_SIZE", in)
+		got, err := pieceSizeFromEnv()
+		require.NoError(t, err, in)
+		require.Equal(t, want, got, in)
 	}
-	for _, in := range []string{"abc", "0", "-16384", "8192", "3000000"} {
-		_, err := parsePieceSize(in)
+	for _, in := range []string{"0", "8k", "3000000", "3m"} {
+		t.Setenv("DOWNLOADER_PIECE_SIZE", in)
+		_, err := pieceSizeFromEnv()
 		require.Error(t, err, in)
+	}
+	for _, in := range []string{"abc", "-16k", "16Mb"} {
+		t.Setenv("DOWNLOADER_PIECE_SIZE", in)
+		require.Panics(t, func() { _, _ = pieceSizeFromEnv() }, in)
 	}
 }
