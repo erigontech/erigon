@@ -5021,7 +5021,7 @@ An account with an active EIP-7702 delegation may have only one ordinary transac
 
 An EIP-7702 delegation stores a marker pointing to code at another address. From Bogotá, a sender with contract bytecode installed at its own address can submit frame transactions. The pool rejects ordinary ECDSA transactions from that sender and removes any it already holds when it sees the code change.
 
-The pool rejects a validation prefix that executes `SETCODEFROM`. It also rejects a contract reached by a call or an external code read if the contract contains the instruction, even on a path the validation prefix never takes. A validation frame that targets its sender directly may run the sender’s own deployed code even if it contains `SETCODEFROM`.
+The pool rejects a frame transaction if its validation prefix executes `SETCODEFROM`. It also scans contracts reached through calls or external code reads during validation and the target of a deploy frame. A `SETCODEFROM` instruction in that code causes the pool to reject the transaction, even on a path validation never takes. A validation frame that targets the sender directly may run the sender’s own deployed code even if it contains the instruction.
 
 ## Flags explanation
 

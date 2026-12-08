@@ -18,6 +18,7 @@ package protocol
 
 import (
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -481,6 +482,19 @@ func TestFrameValidationCreationNonceOverflow(t *testing.T) {
 	result, err := ValidateFrameTransaction(evm, tx)
 	require.NoError(t, err)
 	require.Equal(t, []FrameCreationNonce{{Address: factory, MinNonce: math.MaxUint64, MaxNonce: math.MaxUint64}}, result.CreationNonces)
+}
+
+func TestFrameValidationScansDeploymentFrameTarget(t *testing.T) {
+	evm, tx, factory := frameFactoryTestEnv(t, vm.CREATE2, 0)
+	ts := evm.TransactionState()
+	target := accounts.InternAddress(factory)
+	code, err := ts.GetCode(target)
+	require.NoError(t, err)
+	// The factory ends with STOP. Only the scan of the deploy-frame target sees SETCODEFROM.
+	code = append(slices.Clone(code), byte(vm.SETCODEFROM))
+	require.NoError(t, ts.SetCode(target, code, tracing.CodeChangeUnspecified))
+	_, err = ValidateFrameTransaction(evm, tx)
+	require.ErrorContains(t, err, "mutable validation target")
 }
 
 // The validation policy rejects the attempt even if the opcode itself would fail.

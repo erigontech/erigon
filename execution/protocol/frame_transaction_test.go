@@ -970,15 +970,15 @@ func TestFrameTransactionOpcodeStateFailureIsFatal(t *testing.T) {
 func setCodeFromFrameEnv(t *testing.T) (*vm.EVM, *types.FrameTransaction, common.Address, []byte, []byte) {
 	t.Helper()
 	evm, tx := frameTestEnv(t)
-	ibs := evm.TransactionState()
+	ts := evm.TransactionState()
 	adopter := common.HexToAddress("0x2000")
 	source := common.HexToAddress("0x5000")
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), []byte{0x60, 3, 0x5f, 0x5f, 0xaa}, tracing.CodeChangeUnspecified))
 	adopted := program.New().Sstore(0, 1).Bytes()
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(source), adopted, tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetNonce(accounts.InternAddress(source), 1, tracing.NonceChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(source), adopted, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetNonce(accounts.InternAddress(source), 1, tracing.NonceChangeUnspecified))
 	code := program.New().Push(source).Op(vm.SETCODEFROM, vm.POP, vm.STOP).Bytes()
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(adopter), code, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(adopter), code, tracing.CodeChangeUnspecified))
 	return evm, tx, adopter, code, adopted
 }
 
@@ -987,7 +987,7 @@ func setCodeFromFrameEnv(t *testing.T) (*vm.EVM, *types.FrameTransaction, common
 func TestFrameTransactionSetCodeFromNextFrameRunsAdoptedCode(t *testing.T) {
 	t.Parallel()
 	evm, tx, adopter, _, adopted := setCodeFromFrameEnv(t)
-	ibs := evm.TransactionState()
+	ts := evm.TransactionState()
 	budget := mdgas.MdGas{Execution: 30_000, State: params.StateGasPerStorageSet}
 	tx.Frames = []types.Frame{
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
@@ -997,10 +997,10 @@ func TestFrameTransactionSetCodeFromNextFrameRunsAdoptedCode(t *testing.T) {
 	result, err := applyFrameTest(t, evm, tx)
 	require.NoError(t, err)
 	require.NoError(t, result.Err)
-	got, err := ibs.GetCode(accounts.InternAddress(adopter))
+	got, err := ts.GetCode(accounts.InternAddress(adopter))
 	require.NoError(t, err)
 	require.Equal(t, adopted, got)
-	stored, err := ibs.GetState(accounts.InternAddress(adopter), accounts.InternKey(common.Hash{}))
+	stored, err := ts.GetState(accounts.InternAddress(adopter), accounts.InternKey(common.Hash{}))
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), stored.Uint64(), "the second frame ran the adopted code")
 }
@@ -1009,9 +1009,9 @@ func TestFrameTransactionSetCodeFromNextFrameRunsAdoptedCode(t *testing.T) {
 func TestFrameTransactionSetCodeFromAtomicBatchRollback(t *testing.T) {
 	t.Parallel()
 	evm, tx, adopter, code, _ := setCodeFromFrameEnv(t)
-	ibs := evm.TransactionState()
+	ts := evm.TransactionState()
 	failure := common.HexToAddress("0x3000")
-	require.NoError(t, ibs.SetCode(accounts.InternAddress(failure), []byte{0x5f, 0x5f, 0xfd}, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(failure), []byte{0x5f, 0x5f, 0xfd}, tracing.CodeChangeUnspecified))
 	budget := mdgas.MdGas{Execution: 30_000, State: params.StateGasPerStorageSet}
 	tx.Frames = []types.Frame{
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
@@ -1026,10 +1026,10 @@ func TestFrameTransactionSetCodeFromAtomicBatchRollback(t *testing.T) {
 		result.FrameReceipts[0].Status, result.FrameReceipts[1].Status,
 		result.FrameReceipts[2].Status, result.FrameReceipts[3].Status,
 	})
-	got, err := ibs.GetCode(accounts.InternAddress(adopter))
+	got, err := ts.GetCode(accounts.InternAddress(adopter))
 	require.NoError(t, err)
 	require.Equal(t, code, got, "the rollback restored the original code")
-	stored, err := ibs.GetState(accounts.InternAddress(adopter), accounts.InternKey(common.Hash{}))
+	stored, err := ts.GetState(accounts.InternAddress(adopter), accounts.InternKey(common.Hash{}))
 	require.NoError(t, err)
 	require.True(t, stored.IsZero(), "the rollback discarded the adopted code's write")
 }

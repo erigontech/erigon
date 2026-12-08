@@ -1479,11 +1479,6 @@ func (ts *TransactionState) SetCode(addr accounts.Address, code []byte, reason t
 	return ts.setCode(addr, canonical, reason)
 }
 
-// AdoptCode writes bytecode that is already deployed, keeping an owned copy for the write set.
-func (ts *TransactionState) AdoptCode(addr accounts.Address, code accounts.Code) error {
-	return ts.setCode(addr, ts.ownAdoptedCode(code), tracing.CodeChangeAdoption)
-}
-
 // Pending and committed adoptions can outlive the read that supplied the bytecode.
 // The journal keeps one copy per hash for the transaction.
 func (ts *TransactionState) ownAdoptedCode(code accounts.Code) accounts.Code {

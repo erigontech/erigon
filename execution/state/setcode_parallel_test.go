@@ -3,6 +3,7 @@ package state
 import (
 	"bytes"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/erigontech/erigon/execution/tracing"
@@ -417,6 +418,46 @@ func TestRepeatedAdoptionSharesOneCopy(t *testing.T) {
 	require.NotSame(t, nextCopy, adopt(other, second), "reset also drops the transaction's copies")
 }
 
+// An interrupted frame can leave an adoption pending when the state is reused.
+func TestPendingCodeDoesNotOutliveItsTransaction(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{2})
+	code := accounts.NewCode([]byte{1})
+	ts := New(NewNoopReader())
+	defer ts.Close()
+	ts.WithTxContext(1, 0)
+
+	ts.SetPendingCode(addr, code)
+	ts.EndTransaction()
+	_, pending := ts.PendingCode(addr)
+	require.False(t, pending, "EndTransaction left an adoption pending")
+
+	ts.WithTxContext(1, 1)
+	ts.SetPendingCode(addr, code)
+	ts.Reset()
+	_, pending = ts.PendingCode(addr)
+	require.False(t, pending, "Reset left an adoption pending")
+}
+
+func TestPendingCodeIsWrittenInAddressOrder(t *testing.T) {
+	ts := New(NewNoopReader())
+	defer ts.Close()
+	ts.WithTxContext(1, 0)
+	var written []accounts.Address
+	ts.SetHooks(&tracing.Hooks{OnCodeChangeV2: func(addr accounts.Address, _ accounts.CodeHash, _ []byte, _ accounts.CodeHash, _ []byte, reason tracing.CodeChangeReason) {
+		require.Equal(t, tracing.CodeChangeAdoption, reason)
+		written = append(written, addr)
+	}})
+	var want []accounts.Address
+	for i := byte(1); i <= 16; i++ {
+		want = append(want, accounts.InternAddress([20]byte{i}))
+	}
+	for _, addr := range slices.Backward(want) {
+		ts.SetPendingCode(addr, accounts.NewCode([]byte{1}))
+	}
+	require.NoError(t, ts.CommitAllPendingCode())
+	require.Equal(t, want, written)
+}
+
 func TestAdoptionTracesPrecedingTransactionCode(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{1})
 	old, preceding := accounts.NewCode([]byte{1}), accounts.NewCode([]byte{2})
@@ -433,7 +474,8 @@ func TestAdoptionTracesPrecedingTransactionCode(t *testing.T) {
 	ts.SetHooks(&tracing.Hooks{OnCodeChangeV2: func(_ accounts.Address, hash accounts.CodeHash, code []byte, _ accounts.CodeHash, _ []byte, _ tracing.CodeChangeReason) {
 		previous = accounts.Code{Hash: hash, Bytes: code}
 	}})
-	require.NoError(t, ts.AdoptCode(addr, accounts.NewCode([]byte{3})))
+	ts.SetPendingCode(addr, accounts.NewCode([]byte{3}))
+	require.NoError(t, ts.CommitPendingCode(addr))
 	require.Equal(t, preceding, previous)
 }
 
@@ -446,9 +488,11 @@ func TestRevertOfAdoptionBackToOriginalCode(t *testing.T) {
 	defer ts.Close()
 	ts.WithTxContext(1, 0)
 
-	require.NoError(t, ts.AdoptCode(addr, adopted))
+	ts.SetPendingCode(addr, adopted)
+	require.NoError(t, ts.CommitPendingCode(addr))
 	snapshot := ts.PushSnapshot()
-	require.NoError(t, ts.AdoptCode(addr, original))
+	ts.SetPendingCode(addr, original)
+	require.NoError(t, ts.CommitPendingCode(addr))
 	_, written := ts.writes.GetCode(addr)
 	require.False(t, written)
 	ts.RevertToSnapshot(snapshot, errors.New("revert"))

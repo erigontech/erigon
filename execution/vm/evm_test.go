@@ -342,7 +342,8 @@ func TestSetCodeFromNewAuthority(t *testing.T) {
 	defer ts.Close()
 	require.NoError(t, ts.SetCode(authority, types.AddressToDelegation(current), tracing.CodeChangeAuthorization))
 	adopted := accounts.NewCode([]byte{byte(STOP)})
-	require.NoError(t, ts.AdoptCode(authority, adopted))
+	ts.SetPendingCode(authority, adopted)
+	require.NoError(t, ts.CommitPendingCode(authority))
 	code := []byte{byte(PUSH1), 0x20, byte(SETCODEFROM), byte(STOP)}
 	require.NoError(t, ts.SetCode(current, code, tracing.CodeChangeUnspecified))
 	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, config, Config{})
@@ -706,21 +707,21 @@ func delegateCallAndStore(op OpCode, addr byte) []byte {
 func TestSetCodeFromHaltsInLibraryOfDelegationTarget(t *testing.T) {
 	for _, op := range []OpCode{DELEGATECALL, CALLCODE} {
 		t.Run(op.String(), func(t *testing.T) {
-			evm, ibs, source, _ := setCodeFromEVM(t)
+			evm, ts, source, _ := setCodeFromEVM(t)
 			authority := accounts.InternAddress(common.Address{19: 0x40})
 			target := accounts.InternAddress(common.Address{19: 0x41})
 			library := accounts.InternAddress(common.Address{19: 0x42})
-			require.NoError(t, ibs.SetCode(library, append(adopt(source.Value()[19]), byte(STOP)), tracing.CodeChangeUnspecified))
-			require.NoError(t, ibs.SetCode(target, delegateCallAndStore(op, library.Value()[19]), tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetCode(library, append(adopt(source.Value()[19]), byte(STOP)), tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetCode(target, delegateCallAndStore(op, library.Value()[19]), tracing.CodeChangeUnspecified))
 			indicator := types.AddressToDelegation(target)
-			require.NoError(t, ibs.SetCode(authority, indicator, tracing.CodeChangeAuthorization))
-			require.NoError(t, ibs.SetState(authority, accounts.InternKey(common.Hash{}), *uint256.NewInt(7)))
-			ibs.StartAccessRecording()
+			require.NoError(t, ts.SetCode(authority, indicator, tracing.CodeChangeAuthorization))
+			require.NoError(t, ts.SetState(authority, accounts.InternKey(common.Hash{}), *uint256.NewInt(7)))
+			ts.StartAccessRecording()
 			_, _, _, err := evm.Call(accounts.ZeroAddress, authority, nil, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, false)
 			require.NoError(t, err)
-			require.Equal(t, common.Hash{}, readSlot(t, ibs, authority, 0), "the library frame halts")
-			require.False(t, ibs.AccessedAddr(source), "the halt comes before the source is accessed")
-			got, err := ibs.GetCode(authority)
+			require.Equal(t, common.Hash{}, readSlot(t, ts, authority, 0), "the library frame halts")
+			require.False(t, ts.AccessedAddr(source), "the halt comes before the source is accessed")
+			got, err := ts.GetCode(authority)
 			require.NoError(t, err)
 			require.Equal(t, indicator, got)
 		})
@@ -732,7 +733,7 @@ func TestSetCodeFromHaltsInLibraryOfDelegationTarget(t *testing.T) {
 func TestSetCodeFromThroughDelegateCallIntoSameCode(t *testing.T) {
 	for _, op := range []OpCode{DELEGATECALL, CALLCODE} {
 		t.Run(op.String(), func(t *testing.T) {
-			evm, ibs, source, adopted := setCodeFromEVM(t)
+			evm, ts, source, adopted := setCodeFromEVM(t)
 			contract := accounts.InternAddress(common.Address{19: 0x30})
 			twin := accounts.InternAddress(common.Address{19: 0x31})
 			// With call data the code adopts; without, it calls its twin with one byte of call data and
@@ -748,15 +749,15 @@ func TestSetCodeFromThroughDelegateCallIntoSameCode(t *testing.T) {
 			code = append(code, outer...)
 			code = append(code, byte(JUMPDEST))
 			code = append(code, inner...)
-			require.NoError(t, ibs.SetCode(contract, code, tracing.CodeChangeUnspecified))
-			require.NoError(t, ibs.SetCode(twin, code, tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetCode(contract, code, tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetCode(twin, code, tracing.CodeChangeUnspecified))
 			_, _, _, err := evm.Call(accounts.ZeroAddress, contract, nil, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, false)
 			require.NoError(t, err)
-			require.Equal(t, common.Hash{31: 1}, readSlot(t, ibs, contract, 0), "the frame entered through the twin adopted")
-			got, err := ibs.GetCode(contract)
+			require.Equal(t, common.Hash{31: 1}, readSlot(t, ts, contract, 0), "the frame entered through the twin adopted")
+			got, err := ts.GetCode(contract)
 			require.NoError(t, err)
 			require.Equal(t, adopted, got)
-			twinCode, err := ibs.GetCode(twin)
+			twinCode, err := ts.GetCode(twin)
 			require.NoError(t, err)
 			require.Equal(t, code, twinCode, "the twin keeps its code")
 		})
@@ -768,20 +769,20 @@ func TestSetCodeFromThroughDelegateCallIntoSameCode(t *testing.T) {
 func TestSetCodeFromHaltsInHelperOfInitcode(t *testing.T) {
 	for _, op := range []OpCode{DELEGATECALL, CALLCODE} {
 		t.Run(op.String(), func(t *testing.T) {
-			evm, ibs, source, _ := setCodeFromEVM(t)
+			evm, ts, source, _ := setCodeFromEVM(t)
 			creator := accounts.InternAddress(common.Address{19: 0x21})
 			helper := accounts.InternAddress(common.Address{19: 0x32})
-			require.NoError(t, ibs.SetCode(helper, append(adopt(source.Value()[19]), byte(STOP)), tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetCode(helper, append(adopt(source.Value()[19]), byte(STOP)), tracing.CodeChangeUnspecified))
 			initcode := delegateCallAndStore(op, helper.Value()[19])
 			initcode = initcode[:len(initcode)-1] // drop STOP
 			initcode = append(initcode, byte(PUSH1), 1, byte(PUSH0), byte(RETURN))
 			ret, created, _, _, err := evm.Create(creator, initcode, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, nil, false)
 			require.NoError(t, err)
 			require.Equal(t, []byte{0}, ret)
-			require.Equal(t, common.Hash{}, readSlot(t, ibs, created, 0), "the helper frame halts")
-			_, pending := ibs.PendingCode(created)
+			require.Equal(t, common.Hash{}, readSlot(t, ts, created, 0), "the helper frame halts")
+			_, pending := ts.PendingCode(created)
 			require.False(t, pending)
-			got, err := ibs.GetCode(created)
+			got, err := ts.GetCode(created)
 			require.NoError(t, err)
 			require.Equal(t, []byte{0}, got)
 		})
@@ -791,19 +792,23 @@ func TestSetCodeFromHaltsInHelperOfInitcode(t *testing.T) {
 // A nested creation that deploys the code its initcode returns writes no pending code: the adoption
 // that its creator recorded before the CREATE still waits for the end of the top-level frame.
 func TestNestedCreateKeepsTheCreatorsPendingCode(t *testing.T) {
-	evm, ibs, source, adopted := setCodeFromEVM(t)
+	evm, ts, source, adopted := setCodeFromEVM(t)
 	creator := accounts.InternAddress(common.Address{19: 0x30})
 	// Adopt the source code, create a contract whose initcode returns one byte, then store the
 	// creator's own EXTCODEHASH in slot 0.
 	code := append(adopt(source.Value()[19]), byte(POP))
 	code = append(code, createInit([]byte{byte(PUSH1), 1, byte(PUSH0), byte(RETURN)})...)
 	code = append(code, byte(POP), byte(ADDRESS), byte(EXTCODEHASH), byte(PUSH0), byte(SSTORE), byte(STOP))
-	require.NoError(t, ibs.SetCode(creator, code, tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetNonce(creator, 1, tracing.NonceChangeUnspecified))
+	require.NoError(t, ts.SetCode(creator, code, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetNonce(creator, 1, tracing.NonceChangeUnspecified))
 	_, _, _, err := evm.Call(accounts.ZeroAddress, creator, nil, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, false)
 	require.NoError(t, err)
-	require.Equal(t, accounts.NewCode(code).Hash.Value(), readSlot(t, ibs, creator, 0), "the creation did not write the creator's pending code")
-	got, err := ibs.GetCode(creator)
+	child := accounts.InternAddress(types.CreateAddress(creator.Value(), 1))
+	childCode, err := ts.GetCode(child)
+	require.NoError(t, err)
+	require.Equal(t, []byte{byte(STOP)}, childCode, "the nested CREATE deployed its runtime code")
+	require.Equal(t, accounts.NewCode(code).Hash.Value(), readSlot(t, ts, creator, 0), "the creation did not write the creator's pending code")
+	got, err := ts.GetCode(creator)
 	require.NoError(t, err)
 	require.Equal(t, adopted, got, "the top-level frame end wrote it")
 }
@@ -811,7 +816,7 @@ func TestNestedCreateKeepsTheCreatorsPendingCode(t *testing.T) {
 // A recording that names the code hash the account already holds, or the hash that is already
 // pending, pays no ACCOUNT_WRITE.
 func TestSetCodeFromSameHashPaysNoWriteGas(t *testing.T) {
-	evm, ibs, source, _ := setCodeFromEVM(t)
+	evm, ts, source, _ := setCodeFromEVM(t)
 	contract := accounts.InternAddress(common.Address{19: 0x30})
 	twin := accounts.InternAddress(common.Address{19: 0x31})
 	// Adopt the twin's code, which is the code the account holds, then the source code twice.
@@ -820,15 +825,33 @@ func TestSetCodeFromSameHashPaysNoWriteGas(t *testing.T) {
 	code = append(code, byte(POP))
 	code = append(code, adopt(source.Value()[19])...)
 	code = append(code, byte(POP), byte(STOP))
-	require.NoError(t, ibs.SetCode(contract, code, tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetCode(twin, code, tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetNonce(twin, 1, tracing.NonceChangeUnspecified))
-	ibs.AddAddressToAccessList(source)
-	ibs.AddAddressToAccessList(twin)
+	require.NoError(t, ts.SetCode(contract, code, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(twin, code, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetNonce(twin, 1, tracing.NonceChangeUnspecified))
+	ts.AddAddressToAccessList(source)
+	ts.AddAddressToAccessList(twin)
 	_, _, used, err := evm.Call(accounts.ZeroAddress, contract, nil, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, false)
 	require.NoError(t, err)
 	// Two warm accesses and a warm current access each time, plus a PUSH1 and a POP.
 	// Only the second recording replaces a different hash and pays the write.
 	unchanged := 3*params.WarmStorageReadCostEIP2929 + 3 + 2
 	require.Equal(t, 3*unchanged+params.AccountWriteCostEIP8038, used.Execution)
+}
+
+func TestSetCodeFromInvalidSourceAfterValidOne(t *testing.T) {
+	evm, ts, source, adopted := setCodeFromEVM(t)
+	contract := accounts.InternAddress(common.Address{19: 0x30})
+	// Store both results. Give slot 2 a nonzero initial value so a missing store is visible.
+	code := append(adopt(source.Value()[19]), byte(PUSH1), 1, byte(SSTORE))
+	code = append(code, adopt(0x99)...)
+	code = append(code, byte(PUSH1), 2, byte(SSTORE), byte(STOP))
+	require.NoError(t, ts.SetCode(contract, code, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetState(contract, accounts.InternKey(common.Hash{31: 2}), *uint256.NewInt(7)))
+	_, _, _, err := evm.Call(accounts.ZeroAddress, contract, nil, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	require.Equal(t, common.Hash{31: 1}, readSlot(t, ts, contract, 1))
+	require.Equal(t, common.Hash{}, readSlot(t, ts, contract, 2), "the invalid source pushes 0")
+	got, err := ts.GetCode(contract)
+	require.NoError(t, err)
+	require.Equal(t, adopted, got, "the first adoption is written")
 }

@@ -136,7 +136,6 @@ const (
 	BlobSlotsOverflow
 	BlobReplacementTypeMismatch
 	SkippedAfterKZGFailure // an earlier remote blob proof failed in this batch
-	_                      // Reserved discard reason.
 	FrameSignerLimit
 )
 

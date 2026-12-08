@@ -76,7 +76,7 @@ type journalExtra struct {
 	frame          *FrameContext
 	prevTransient  transientStorage
 	prevWrites     *createWriteSnapshot // kindResetObject
-	prevCode       accounts.Code        // kindCode
+	prevCode       accounts.Code        // kindCode and kindPendingCode
 	undoCodeChange func()
 }
 

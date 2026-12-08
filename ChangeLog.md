@@ -10,7 +10,7 @@
 ### Added
 
 - txpool: apply EIP-8151 public-mempool policy at the Bogota devnet-3 spec level. Revalidate frame transactions when a recovered signer's code class changes, and reserve separate limits for canonical transaction signatures, other digests, and paymaster recoveries (#27286).
-- execution, txpool: update [EIP-8298](https://github.com/ethereum/EIPs/blob/06f4e92ed06a8a123e39df4e437119583b621e86/EIPS/eip-8298.md) for Bogota devnet-3. Only an account's own code can use `SETCODEFROM` to adopt deployed code. The adoption takes effect when its top-level frame succeeds, or when its constructor finishes.
+- execution, txpool: implement [EIP-8298](https://github.com/ethereum/EIPs/blob/06f4e92ed06a8a123e39df4e437119583b621e86/EIPS/eip-8298.md) for Bogotá devnet-3. Only an account's own code can use `SETCODEFROM` to adopt deployed code. The adoption takes effect when the top-level frame succeeds, or earlier if the account's constructor succeeds with empty output. Block access lists record adoptions by code hash (#26570, #27548).
 
 # Erigon v3.9.0 — TBD
 
