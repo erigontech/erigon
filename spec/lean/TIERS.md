@@ -423,6 +423,49 @@ So the shape is: anchor each promotion while the range is fresh, inside the
 window; keep the accumulated series as the permanent record; and let a newcomer
 verify the series against chain history rather than against a peer's good word.
 
+#### A breaking format change needs an alternate quorum
+
+The incremental mechanism presumes **freshness**: a range is voted on while it
+sits near the live tip, when almost every node holds it. A breaking format
+change breaks that presumption. Old ranges are re-packaged, producing **new
+bindings for old ranges**, and those cannot be voted on at the moment of
+maximum participation because that moment has passed. The holders needed to
+carry an ordinary promotion no longer exist.
+
+So a format change cannot earn quorum the ordinary way, and the already-settled
+rules are not enough on their own:
+
+- a rebuild **re-earns quorum for the range that changed**, range scoped and
+  never an archive-wide flip;
+- the **old set stays canonical until the new one earns quorum**, and retires
+  only then.
+
+Both still hold. What is missing is **who votes**, when the population that
+would ordinarily vote has dispersed.
+
+The answer that fits what is already decided: a breaking format change is an
+**agreed act**, like a roster change — the equivalent of a fork — rather than an
+accumulation of advertisements. It is measured against the **roster**, not
+against whoever still holds the old range, which is the same reasoning that
+rejected a residency-derived denominator. Being an act rather than an
+accumulation is exactly what frees it from needing participation at the tip.
+
+Two things that follow:
+
+- **The floor should be at least a roster change's, and arguably higher.** A
+  format change is the one event that can re-package all of history, so it is
+  the largest thing a minority could gain by capturing. A roster change is
+  guarded because capturing it would let a minority promote anything; a format
+  change is the same prize reached directly.
+- **Both formats coexist during the transition**, per the range-scoped rule, and
+  the retirement rule decides when the old binding goes. Nothing new is needed
+  there.
+
+Anchoring applies here too, with the window read correctly: a re-packaging
+decision is not recent, so the recent-root window can anchor the **act at the
+time it is taken**, and the accumulated series carries it afterwards. What it
+cannot do is let a newcomer check an old format change from current state alone.
+
 **Attestation and residency still want separating**, but for a smaller reason
 than the earlier draft claimed. With a portable promotion log the newcomer
 problem is solved by inheritance, not by re-attestation. What separation still
