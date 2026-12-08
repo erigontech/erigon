@@ -303,7 +303,7 @@ func TestCall_ByBlockHash_WithRequireCanonicalDefault_NonCanonicalBlock(t *testi
 	blockNumberOrHash := rpc.BlockNumberOrHashWithHash(orphanedBlock.Hash(), false)
 	blockNumberOrHashRef := &blockNumberOrHash
 
-	if _, err := api.Call(context.Background(), ethapi.CallArgs{
+	if _, err := ethCall(api, context.Background(), ethapi.CallArgs{
 		From: &from,
 		To:   &to,
 	}, blockNumberOrHashRef, nil, nil); err != nil {
@@ -328,7 +328,7 @@ func TestCall_ByBlockHash_WithRequireCanonicalTrue_NonCanonicalBlock(t *testing.
 	blockNumberOrHash := rpc.BlockNumberOrHashWithHash(orphanedBlock.Hash(), true)
 	blockNumberOrHashRef := &blockNumberOrHash
 
-	if _, err := api.Call(context.Background(), ethapi.CallArgs{
+	if _, err := ethCall(api, context.Background(), ethapi.CallArgs{
 		From: &from,
 		To:   &to,
 	}, blockNumberOrHashRef, nil, nil); err != nil {
@@ -531,9 +531,9 @@ func TestStateMethods_OmittedBlockDefaultsToLatest(t *testing.T) {
 	a.NoError(err)
 	a.Equal(balLatest, balNil)
 
-	codeNil, err := api.GetCode(ctx, addr, nil)
+	codeNil, err := ethGetCode(api, ctx, addr, nil)
 	a.NoError(err)
-	codeLatest, err := api.GetCode(ctx, addr, &latest)
+	codeLatest, err := ethGetCode(api, ctx, addr, &latest)
 	a.NoError(err)
 	a.Equal(codeLatest, codeNil)
 
@@ -602,9 +602,9 @@ func TestGetCodeKeepsBytesAfterLaterWrites(t *testing.T) {
 	require.NotEmpty(t, want)
 
 	latest, deployBlock := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), rpc.BlockNumberOrHashWithNumber(1)
-	latestCode, err := api.GetCode(m.Ctx, contractAddr, &latest)
+	latestCode, err := ethGetCode(api, m.Ctx, contractAddr, &latest)
 	require.NoError(t, err)
-	deployBlockCode, err := api.GetCode(m.Ctx, contractAddr, &deployBlock)
+	deployBlockCode, err := ethGetCode(api, m.Ctx, contractAddr, &deployBlock)
 	require.NoError(t, err)
 
 	overwriteFreedCodePages(t, m)
@@ -641,7 +641,7 @@ func TestGetCodeAtCommittedTipIgnoresNextBatch(t *testing.T) {
 		})
 		return nil
 	}))
-	got, err := api.GetCode(m.Ctx, addr, &selector)
+	got, err := ethGetCode(api, m.Ctx, addr, &selector)
 	require.NoError(t, err)
 	require.Equal(t, original, []byte(got))
 	nonce, err := api.GetTransactionCount(m.Ctx, addr, &selector)
@@ -749,7 +749,7 @@ func TestGetCodeReturnsReadErrors(t *testing.T) {
 	base := NewBaseApi(nil, &execmodule.Cache{}, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
 	code := func(db kv.TemporalRoDB, block rpc.BlockNumber) (hexutil.Bytes, string, error, error) {
 		blockNrOrHash := rpc.BlockNumberOrHashWithNumber(block)
-		rpcCode, rpcErr := newEthApiForTest(base, db, nil, nil).GetCode(m.Ctx, contractAddr, &blockNrOrHash)
+		rpcCode, rpcErr := ethGetCode(newEthApiForTest(base, db, nil, nil), m.Ctx, contractAddr, &blockNrOrHash)
 		_, _, gqlCode, gqlErr := NewGraphQLAPI(base, db, nil, nil, &rpccfg.GraphQLApiConfig{}).GetAccountInfo(m.Ctx, contractAddr, block)
 		return rpcCode, gqlCode, rpcErr, gqlErr
 	}
@@ -998,4 +998,24 @@ func TestBlockReadDoesNotFillHeaderCache(t *testing.T) {
 	require.NotNil(t, block)
 	_, cached := api.headersLRU.Get(hash)
 	require.False(t, cached)
+}
+
+func ethGetCode(api EthAPI, ctx context.Context, address common.Address, blockNrOrHash *rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
+	return streamedHex(func(s *jsonstream.Stream) error { return api.GetCode(ctx, address, blockNrOrHash, s) })
+}
+
+func ethCall(api EthAPI, ctx context.Context, args ethapi.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, overrides *ethapi.StateOverrides, blockOverrides *ethapi.BlockOverrides) (hexutil.Bytes, error) {
+	return streamedHex(func(s *jsonstream.Stream) error {
+		return api.Call(ctx, args, blockNrOrHash, overrides, blockOverrides, s)
+	})
+}
+
+func streamedHex(write func(*jsonstream.Stream) error) (hexutil.Bytes, error) {
+	out, err := streamedResult(write)
+	if err != nil {
+		return nil, err
+	}
+	var b hexutil.Bytes
+	err = b.UnmarshalJSON(out.([]byte))
+	return b, err
 }
