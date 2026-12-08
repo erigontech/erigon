@@ -113,18 +113,27 @@ func TestMain(m *testing.M) {
 
 func TestStageDatadirCopiesConsensusDB(t *testing.T) {
 	t.Setenv("QA_RPC_REFERENCE_FAKE_MDBX_COPY", "1")
+	newSource := func(t *testing.T, dbs ...string) string {
+		source := t.TempDir()
+		for _, db := range dbs {
+			require.NoError(t, os.MkdirAll(filepath.Join(source, db), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(source, db, "mdbx.dat"), []byte(db), 0o644))
+		}
+		require.NoError(t, os.Mkdir(filepath.Join(source, "snapshots"), 0o755))
+		return source
+	}
+	t.Run("no chaindata", func(t *testing.T) {
+		source := newSource(t, "aura")
+		err := stageDatadir(t.Context(), source, filepath.Join(t.TempDir(), "staged"), os.Args[0])
+		require.ErrorContains(t, err, "copy chaindata")
+	})
 	for _, withAura := range []bool{true, false} {
 		t.Run(fmt.Sprintf("aura=%t", withAura), func(t *testing.T) {
-			source := t.TempDir()
 			dbs := []string{"chaindata"}
 			if withAura {
 				dbs = append(dbs, "aura")
 			}
-			for _, db := range dbs {
-				require.NoError(t, os.MkdirAll(filepath.Join(source, db), 0o755))
-				require.NoError(t, os.WriteFile(filepath.Join(source, db, "mdbx.dat"), []byte(db), 0o644))
-			}
-			require.NoError(t, os.Mkdir(filepath.Join(source, "snapshots"), 0o755))
+			source := newSource(t, dbs...)
 			dest := filepath.Join(t.TempDir(), "staged")
 			require.NoError(t, stageDatadir(t.Context(), source, dest, os.Args[0]))
 			for _, db := range dbs {
