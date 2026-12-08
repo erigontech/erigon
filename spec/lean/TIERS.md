@@ -466,6 +466,36 @@ decision is not recent, so the recent-root window can anchor the **act at the
 time it is taken**, and the accumulated series carries it afterwards. What it
 cannot do is let a newcomer check an old format change from current state alone.
 
+#### The roots history *is* the permanent record
+
+The bounded state window looked like a limitation. From the archive's own
+perspective it is not, and the reason is almost circular in a useful way:
+
+- quorum decisions are anchored as **transactions**, so they live in chain
+  history;
+- the archive's job is to make **chain history** available;
+- therefore the archive, by doing its job, preserves the record of its own
+  decisions.
+
+The permanent catalogue needs no new durable artefact. It is a **derived view**:
+replay the anchored roots out of history and you have the sequence of promotions,
+each checkable where it was written. `MarshalState` then returns to being what
+it should be — a local cache of a conclusion, not the only copy of it.
+
+**The circularity, and how it resolves.** Reading the record needs chain
+history; trusting that history needs the record. The way out is the one the
+chain already uses: a trust anchor. Below it — trust roots, a weak-subjectivity
+checkpoint, preverified — you trust what you were given. Above it the record is
+**self-sustaining**, because every decision is in the history the archive is
+already serving and fetching. There is no second trust root to establish.
+
+**One corollary, and it is sharper than it looks.** The ranges that carry the
+archive's own anchors are self-referentially critical: lose coverage of them and
+you lose the record of which bindings were ever canonical, including for ranges
+you still hold. So the coverage property has a distinguished subset — the
+anchor-bearing ranges — whose loss costs more than their own contents. A
+coverage map should know which ranges those are.
+
 **Attestation and residency still want separating**, but for a smaller reason
 than the earlier draft claimed. With a portable promotion log the newcomer
 problem is solved by inheritance, not by re-attestation. What separation still
