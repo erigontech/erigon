@@ -214,3 +214,12 @@ func TestStallReadinessOnAttestationAndAggregateTopics(t *testing.T) {
 		})
 	}
 }
+
+func TestStallReadinessKeepsOtherHeadGatedTopicsClosed(t *testing.T) {
+	forkChoice := forkchoice_mock.NewForkChoiceStorageMock(t)
+	forkChoice.StallObservedVal = true
+	topic := clgossip.TopicNameVoluntaryExit
+	gm, _ := newGossipManagerWithOneService(t, topic, forkChoice, func() bool { return true }, 83)
+	require.NoError(t, gm.SubscribeWithExpiry(topic, time.Now().Add(time.Minute)))
+	require.EqualError(t, gm.Publish(t.Context(), topic, []byte("stalled")), pubsub.RejectValidationIgnored)
+}
