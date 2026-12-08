@@ -54,12 +54,12 @@ const DefaultPieceSize = 16 << 20
 // different piece length gives a different infohash for the same file.
 var PieceSize = pieceSizeFromEnv()
 
-// BEP 52 requires a power of two of at least 16 KiB. libtorrent refuses to create pieces over
-// 128 MiB, and other clients may not load them.
+// BEP 52 requires a power of two of at least 16 KiB. Clients cap the piece length they load
+// (libtorrent at one 16 KiB block under 512 MiB), so very large pieces cannot be shared widely.
 func pieceSizeFromEnv() int64 {
 	size := int64(dbg.EnvDataSize("DOWNLOADER_PIECE_SIZE", DefaultPieceSize))
-	if size < 16<<10 || size > 128<<20 || size&(size-1) != 0 {
-		panic(fmt.Sprintf("DOWNLOADER_PIECE_SIZE must be a power of two from 16KB to 128MB, got %d bytes", size))
+	if size < 16<<10 || size > 512<<20 || size&(size-1) != 0 {
+		panic(fmt.Sprintf("DOWNLOADER_PIECE_SIZE must be a power of two from 16KB to 512MB, got %d bytes", size))
 	}
 	return size
 }

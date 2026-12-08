@@ -35,8 +35,6 @@ type downloadBatch struct {
 	seedCtx     context.Context
 	seedDropped atomic.Int64
 	ended       sync.Once
-	// Webseeds whose metainfo lookup timed out, so the batch's other kept snapshots skip them.
-	timedOutWebseeds sync.Map
 }
 
 // Waits for all the fetches to complete then fires off the thread-safe Torrent methods to configure
@@ -59,7 +57,7 @@ func (me *downloadBatch) addDownload(item preverifiedSnapshot) error {
 		return err
 	}
 	if keptLocal {
-		me.goSeed(func() error { return me.d.seedKeptSnapshot(me.seedCtx, item.Name, item.InfoHash, &me.timedOutWebseeds) })
+		me.goSeed(func() error { return me.d.seedKeptSnapshot(me.seedCtx, item.Name) })
 	}
 	if !snapshotTorrent.Ok {
 		return nil

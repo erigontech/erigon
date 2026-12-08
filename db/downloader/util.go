@@ -155,10 +155,6 @@ func ensureCantLeaveDir(fName, root string) (string, error) {
 }
 
 func BuildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *AtomicTorrentFS) (ok bool, err error) {
-	return buildTorrentIfNeed(ctx, fName, root, torrentFiles, downloadercfg.PieceSize)
-}
-
-func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *AtomicTorrentFS, pieceLength int64) (ok bool, err error) {
 	select {
 	case <-ctx.Done():
 		return false, context.Cause(ctx)
@@ -177,7 +173,7 @@ func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *A
 		return false, nil
 	}
 
-	mi, err := newMetaInfoFromFile(filepath.Join(root, fName), fName, pieceLength)
+	mi, err := newMetaInfoFromFile(filepath.Join(root, fName), fName, downloadercfg.PieceSize)
 	if err != nil {
 		return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
 	}
