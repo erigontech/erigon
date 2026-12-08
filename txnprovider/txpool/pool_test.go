@@ -3988,8 +3988,18 @@ func newTestSetCodeWithAuthorization(t *testing.T, chainID uint256.Int, nonce ui
 	require.NoError(t, err)
 	slot := newTestSetCodeTxnSlot(nonce, 0, 1, 2, 100_000)
 	slot.Txn.(*types.SetCodeTransaction).Authorizations = []types.Authorization{auth}
-	slot.IDHash = slot.Txn.Hash()
-	return slot, AuthAndNonce{crypto.PubkeyToAddress(key.PublicKey), 0}
+	return encodeRemoteTxn(t, slot), AuthAndNonce{crypto.PubkeyToAddress(key.PublicKey), 0}
+}
+
+func seedRemoteNonceChain(t *testing.T, pool *TxPool, sender common.Address, count uint64) []*TxnSlot {
+	t.Helper()
+	txns := make([]*TxnSlot, count)
+	for nonce := range count {
+		txns[nonce] = newTestSenderTxnSlot(t, sender, nonce)
+	}
+	reasons := submitRemoteTxns(t, pool, sender, txns...)
+	require.Equal(t, slices.Repeat([]txpoolcfg.DiscardReason{txpoolcfg.Success}, len(txns)), reasons)
+	return txns
 }
 
 func TestRemoteSenderPenaltyFollowsBatchOrder(t *testing.T) {
@@ -3997,9 +4007,7 @@ func TestRemoteSenderPenaltyFollowsBatchOrder(t *testing.T) {
 		t.Run(order, func(t *testing.T) {
 			_, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 			pool.cfg.AccountSlots = 2
-			seeded := submitRemoteTxns(t, pool, sender,
-				newTestSenderTxnSlot(t, sender, 0), newTestSenderTxnSlot(t, sender, 1), newTestSenderTxnSlot(t, sender, 2))
-			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, seeded)
+			seedRemoteNonceChain(t, pool, sender, 3)
 
 			setCode, auth := newTestSetCodeWithAuthorization(t, pool.chainID, 4)
 			first, second := newTestSenderTxnSlot(t, sender, 3), setCode
@@ -4065,9 +4073,8 @@ func TestRemoteCopyAfterLocalReplacement(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 			pool.cfg.AccountSlots = 2
-			old, highest := newTestSenderTxnSlot(t, sender, 0), newTestSenderTxnSlot(t, sender, 2)
-			reasons := submitRemoteTxns(t, pool, sender, old, newTestSenderTxnSlot(t, sender, 1), highest)
-			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
+			pooled := seedRemoteNonceChain(t, pool, sender, 3)
+			old, highest := pooled[0], pooled[2]
 
 			replacement := encodeRemoteTxn(t, newTestTxnSlot(0, 0, 2, 4, 100_000))
 			replay := *replacement
@@ -4101,13 +4108,7 @@ func TestSenderPenaltyKeepsEarlierLocalReplacementAndItsPredecessors(t *testing.
 		t.Run(fmt.Sprintf("account slots %d", limit), func(t *testing.T) {
 			ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
 			pool.cfg.AccountSlots = limit
-			var pooled []*TxnSlot
-			for nonce := range uint64(4) {
-				pooled = append(pooled, newTestSenderTxnSlot(t, sender, nonce))
-			}
-			for _, reason := range submitRemoteTxns(t, pool, sender, pooled...) {
-				require.Equal(t, txpoolcfg.Success, reason)
-			}
+			pooled := seedRemoteNonceChain(t, pool, sender, 4)
 
 			// The local replacement becomes the highest nonce before the penalty takes effect.
 			replacement := encodeRemoteTxn(t, newTestTxnSlot(3, 0, 2, 4, 100_000))
@@ -4131,9 +4132,7 @@ func TestSenderPenaltyKeepsBatchTogetherForPromotion(t *testing.T) {
 	other := common.Address{2}
 	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{1}, 0, sender, other), TxnSlots{}, TxnSlots{}, TxnSlots{}))
 	pool.cfg.AccountSlots, pool.cfg.MaxNonceGap = 2, 1
-	reasons := submitRemoteTxns(t, pool, sender, newTestSenderTxnSlot(t, sender, 0),
-		newTestSenderTxnSlot(t, sender, 1), newTestSenderTxnSlot(t, sender, 2))
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	seedRemoteNonceChain(t, pool, sender, 3)
 
 	// The penalty makes SetCode eligible for admission. The other sender's
 	// nonce 2 survives only if promotion also sees its nonce 0 later in the batch.
@@ -4569,13 +4568,7 @@ func TestBlobNonceRetryWithMixedSenderPenalty(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant}, reasons)
 
-			var predecessors []*TxnSlot
-			for nonce := range blob.Nonce {
-				predecessors = append(predecessors, newTestSenderTxnSlot(t, sender, nonce))
-			}
-			for _, reason := range submitRemoteTxns(t, pool, sender, predecessors...) {
-				require.Equal(t, txpoolcfg.Success, reason)
-			}
+			predecessors := seedRemoteNonceChain(t, pool, sender, blob.Nonce)
 
 			if tc.wantBlob == txpoolcfg.NonceTooDistant {
 				// A gap that remains too large takes precedence over a sidecar error.

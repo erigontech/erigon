@@ -1792,7 +1792,7 @@ func TestRemoteFrameChecksPooledSidecar(t *testing.T) {
 	var badProof TxnSlot
 	parser := NewTxnParseContext(frame.ChainID)
 	parser.WithSender(false)
-	_, err := parser.ParseTransaction(bytes.Clone(slot.Rlp), 0, &badProof, nil, false, true, nil)
+	_, err := parser.ParseTransaction(slot.Rlp, 0, &badProof, nil, false, true, nil)
 	require.NoError(t, err)
 	badProof.BlobBundles[0].Proofs[0][0] ^= 1
 	copyOfLocal, missingSidecar := *slot, *slot

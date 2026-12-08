@@ -525,9 +525,8 @@ func TestSetCodeChecksReservationBeforeLaterSenderPenalty(t *testing.T) {
 
 	candidate := newTestSetCodeTxnSlot(0, 0, 1, 2, 100_000)
 	candidate.Txn.(*types.SetCodeTransaction).Authorizations = holder.Txn.GetAuthorizations()
-	candidate.IDHash = candidate.Txn.Hash()
 	var batch TxnSlots
-	batch.Append(candidate, candidateSender[:], false)
+	batch.Append(encodeRemoteTxn(t, candidate), candidateSender[:], false)
 	batch.Append(newTestSenderTxnSlot(t, holderSender, 2), holderSender[:], false)
 	pool.AddRemoteTxns(ctx, batch, nil, nil)
 	reasons, err := pool.processRemoteBatch(ctx)

@@ -2044,7 +2044,7 @@ func (p *TxPool) prepareCandidates(ctx context.Context, txns []txnAdmission, cel
 	var needsNewPlan bool
 	for i := range txns {
 		a := &txns[i]
-		if a.plannedEviction && offenders.skip(a.source) {
+		if a.plannedEviction && offenders.skips(a) {
 			// Skipping this input cancels its penalty. Later inputs may need the
 			// slots it would have freed, so recheck them before preparing them.
 			needsNewPlan = true
@@ -2059,7 +2059,7 @@ func (p *TxPool) prepareCandidates(ctx context.Context, txns []txnAdmission, cel
 			}
 			a.needsPreparation = false
 			switch {
-			case !a.local && offenders.skip(a.source):
+			case offenders.skips(a):
 				a.fixedReason = txpoolcfg.SkippedAfterKZGFailure
 			case a.txn.TxType() == SetCodeTxnType:
 				p.recoverAuthorizations(a.txn)
@@ -2074,9 +2074,7 @@ func (p *TxPool) prepareCandidates(ctx context.Context, txns []txnAdmission, cel
 			}
 			a.reason = a.fixedReason
 		}
-		if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
-			offenders.add(a.source)
-		}
+		offenders.record(a)
 	}
 	return ctx.Err()
 }
@@ -2087,13 +2085,16 @@ type kzgOffenders struct {
 	allRemote bool // a failure without a peer ID extends the rule to all remote sources
 }
 
-func (o *kzgOffenders) skip(source remoteSource) bool {
-	return o.allRemote || (source.peerID != nil && slices.Contains(o.peers, source.peerKey()))
+func (o *kzgOffenders) skips(a *txnAdmission) bool {
+	return !a.local && (o.allRemote || (a.source.peerID != nil && slices.Contains(o.peers, a.source.peerKey())))
 }
 
-func (o *kzgOffenders) add(source remoteSource) {
-	if source.peerID != nil {
-		o.peers = append(o.peers, source.peerKey())
+func (o *kzgOffenders) record(a *txnAdmission) {
+	if a.local || a.reason != txpoolcfg.UnmatchedBlobTxExt {
+		return
+	}
+	if a.source.peerID != nil {
+		o.peers = append(o.peers, a.source.peerKey())
 	} else {
 		o.allRemote = true
 	}
@@ -2118,7 +2119,7 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 		// A deferred input's Spammer result is provisional. If the peer's earlier
 		// proof failed, skip this input without planning a sender penalty.
 		pendingPenalty := a.needsPreparation && a.reason == txpoolcfg.Spammer
-		if (a.reason == txpoolcfg.NotSet || pendingPenalty) && !a.local && offenders.skip(a.source) {
+		if (a.reason == txpoolcfg.NotSet || pendingPenalty) && offenders.skips(a) {
 			a.reason = txpoolcfg.SkippedAfterKZGFailure
 			continue
 		}
@@ -2142,9 +2143,8 @@ func (p *TxPool) validateTxns(batch *admissionBatch, state kvcache.CacheView) er
 		}
 		if a.reason == txpoolcfg.Spammer {
 			a.plannedEviction = view.planSenderPenalty(p, a.txn.SenderID, i >= batch.firstMutablePenalty)
-		} else if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
-			offenders.add(a.source)
 		}
+		offenders.record(a)
 	}
 	if batch.needsInitialPrecheck {
 		if (view.partial || len(view.bySender) != 0) && !batch.hasFrames && p.cfg.MaxNonceGap != 0 {
@@ -2291,7 +2291,7 @@ func (p *TxPool) recheckMixedInput(batch *admissionBatch, i int, state kvcache.C
 	if a.local && !a.recheckBlobLimits {
 		return nil
 	}
-	skip := !a.local && offenders.skip(a.source)
+	skip := offenders.skips(a)
 	checkSlots := a.fixedReason == txpoolcfg.NotSet && a.reason != txpoolcfg.SkippedAfterKZGFailure
 	if a.txn.TxType() == FrameTxnType {
 		checkSlots = a.reason == txpoolcfg.NotSet && !skip
@@ -2325,9 +2325,7 @@ func (p *TxPool) recheckMixedInput(batch *admissionBatch, i int, state kvcache.C
 	} else if a.reason == txpoolcfg.NotSet {
 		a.reason = a.sidecarIfEligible
 	}
-	if a.reason == txpoolcfg.UnmatchedBlobTxExt && !a.local {
-		offenders.add(a.source)
-	}
+	offenders.record(a)
 	return nil
 }
 
