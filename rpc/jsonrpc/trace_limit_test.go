@@ -161,10 +161,15 @@ func TestTransactionTracerCountsKeptBytes(t *testing.T) {
 	require.Len(t, tracer.Results, 1)
 	require.Equal(t, int64(traceFrameSize+2*3+2*2), tracer.budget.used.Load())
 
+	// Past the limit, even with a precompile call open (a batch can pass it meanwhile), it keeps nothing.
 	tracer = newLimitedTransactionTracer()
+	hooks = tracer.TracingHooks()
+	hooks.OnEnterV2(1, byte(vm.STATICCALL), accounts.ZeroAddress, accounts.ZeroAddress, true, make([]byte, 5), mdgas.MdGas{}, uint256.Int{}, nil)
 	tracer.budget.used.Store(testTraceLimit + 1)
-	tracer.TracingHooks().OnEnterV2(1, byte(vm.STATICCALL), accounts.ZeroAddress, accounts.ZeroAddress, true, make([]byte, 5), mdgas.MdGas{}, uint256.Int{}, nil)
-	require.Empty(t, tracer.stack)
+	hooks.OnExitV2(1, make([]byte, 7), mdgas.MdGasUsage{}, nil, false)
+	hooks.OnEnterV2(1, byte(vm.STATICCALL), accounts.ZeroAddress, accounts.ZeroAddress, true, make([]byte, 5), mdgas.MdGas{}, uint256.Int{}, nil)
+	require.Len(t, tracer.stack, 1)
+	require.Nil(t, tracer.stack[0].Output)
 
 	for _, tc := range []struct {
 		name   string
