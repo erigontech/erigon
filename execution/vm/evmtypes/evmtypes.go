@@ -65,7 +65,7 @@ type BlockContext struct {
 // FeePolicy says where a transaction's fees go, so a chain whose recipients
 // differ from the block beneficiary does not have to be special-cased at every
 // crediting site. A nil TipRecipient credits BlockContext.Coinbase; a nil
-// BlobFeeRecipient burns the blob fee.
+// BlobFeeRecipient leaves the blob fee to the chain's burn rules.
 type FeePolicy struct {
 	TipRecipient     accounts.Address
 	BlobFeeRecipient accounts.Address

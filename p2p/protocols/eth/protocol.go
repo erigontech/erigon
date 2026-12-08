@@ -199,7 +199,7 @@ type StatusPacketBsc70 struct {
 	LatestBlockHash common.Hash
 }
 
-// UpgradeStatusPacket is BSC's post-Status handshake extension (bsc eth/67+).
+// UpgradeStatusPacket is the message BSC peers exchange after Status on eth/68.
 type UpgradeStatusPacket struct {
 	Extension *rlp.RawValue `rlp:"nil"`
 }
