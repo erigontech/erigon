@@ -886,7 +886,9 @@ func publishedByManifest(snCfg *snapcfg.Cfg, from, to uint64) bool {
 		return false
 	}
 	for _, info := range snCfg.PreverifiedParsed {
-		if info == nil || info.Type.Enum() != snaptype2.Enums.Headers {
+		// A parsed entry can carry a nil Type for a type this build does not
+		// recognise, as chooseRetireTailStart's own guard notes.
+		if info == nil || info.Type == nil || info.Type.Enum() != snaptype2.Enums.Headers {
 			continue
 		}
 		if info.From == from && info.To == to {

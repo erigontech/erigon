@@ -463,3 +463,31 @@ func TestDumpBlocks_RejectsABodyWhoseTxnIDDoesNotAdvance(t *testing.T) {
 	)
 	require.ErrorIs(t, err, freezeblocks.ErrBodyTxnIDNotAdvancing)
 }
+
+// A preverified entry can parse into a FileInfo whose Type is nil, for a type
+// this build does not recognise. The published-range guard must skip it rather
+// than read through it. Preverified is loaded at run time, so KnownCfg carries
+// no entries under test and this path is only reached with a hand-built Cfg -
+// which is exactly why it escaped into a soak.
+func TestDumpBlocks_PublishedGuardSkipsAnEntryWithNoType(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
+	m := createDumpTestKV(t, chain.AllProtocolChanges, 1000, 1)
+
+	headers, _, ok := snaptype.ParseFileName("", "v1.1-000000-000001-headers.seg")
+	require.True(t, ok)
+	typeless := snaptype.FileInfo{From: 0, To: 1000, Type: nil}
+
+	snConfig := &snapcfg.Cfg{
+		ExpectBlocks:      math.MaxUint64,
+		PreverifiedParsed: []*snaptype.FileInfo{&typeless, &headers},
+	}
+
+	_, err := freezeblocks.DumpBlocks(
+		m.Ctx, 0, uint64(1000),
+		m.ChainConfig, m.Dirs.Tmp, m.Dirs.Snap, m.DB,
+		1, log.LvlInfo, log.New(), m.BlockReader, snConfig, nil,
+	)
+	require.ErrorIs(t, err, freezeblocks.ErrRangePublished)
+}
