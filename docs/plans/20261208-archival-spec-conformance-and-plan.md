@@ -143,6 +143,32 @@ filesystem rather than tracked beside it. What it buys, beyond atomicity:
   real name, so R6 (nothing may create a member of a set being destroyed)
   stops needing a guard per producer.
 
+### One part namespace per filler
+
+A producer must not reuse `.part`. That suffix belongs to the torrent client
+and the tree is written around it: `db/datadir/reset/reset.go:384` strips it to
+recover the final name, treating `X.part` as "X, incomplete";
+`node/components/storage/provider_unwind_finalize.go:139` *clears* `.part`
+files; `node/components/storage/flow/orchestrator.go:1090` reasons about a
+concurrent `.part` to final rename. A retire or index build writing
+`<name>.part` would be deleted mid-build by the unwind finaliser and misread by
+reset as a half-downloaded file. `.tmp` is no better: it is swept or skipped by
+the file scanners (`db/snaptype/files.go:501`, `db/version/file_version.go:301`)
+and already carries unrelated meanings in `db/state/squeeze.go` and
+`db/state/commitment_convert.go`.
+
+So a local producer needs its own suffix, and the rule behind that is worth
+stating rather than treating as a naming accident: **a part namespace belongs to
+exactly one filler.** The model allows several actors to establish, and each
+needs incomplete state that no other actor's cleanup can touch. A shared part
+namespace puts two fillers in one namespace, which is the same shape as the
+cache line with two fillers in `spec/lean/LOOKUP.md` - the whole of
+2026-12-08's panic. One filler per line, one namespace per filler.
+
+Whatever suffix is chosen must also be invisible to the scanners that build the
+visible-file set, so a part is never a candidate member; the downloader's
+`.part` already has that property and a new one has to be given it.
+
 This is a mechanism, not a new requirement - R4 to R6 already say it. It is
 listed here because the gap analysis's answer to ownership was "wire the
 verbs", and the verbs are cheaper to wire against parts than against live
