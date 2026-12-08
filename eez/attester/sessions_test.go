@@ -51,7 +51,7 @@ func resume(id []byte, request uint64) *provepb.ClientFrame {
 func (w *window) validate(t *testing.T, a *attachment, id []byte, epoch uint64) {
 	t.Helper()
 	for i := range w.blocks {
-		r, _ := a.handle(t.Context(), &provepb.ClientFrame{SessionId: id, Epoch: epoch, RequestId: uint64(2 + i), Kind: &provepb.ClientFrame_Block{Block: &provepb.Block{Data: w.frame(i)}}})
+		r, _ := a.handle(t.Context(), w.block(id, epoch, uint64(2+i), i))
 		require.NotNil(t, r.GetValidated(), "%v", r)
 	}
 }
@@ -96,30 +96,32 @@ func TestSessionsAtCapacity(t *testing.T) {
 // tip it reached and a fresh epoch, for Limits.Retain, then is evicted.
 func TestRetainedSessionsExpire(t *testing.T) {
 	w := loadWindow(t, "captured-devnet-outbound-630")
-	limits := DefaultLimits
-	limits.Retain = 200 * time.Millisecond
-	svc := newService(t, w, limits)
-	a := streamOf(t, svc, "")
-	ready, _ := a.handle(t.Context(), w.begin(t))
-	w.validate(t, a, ready.SessionId, 1)
-	a.detach()
-	b := streamOf(t, svc, "")
-	r, _ := b.handle(t.Context(), resume(ready.SessionId, 9))
-	require.Equal(t, w.terminal().Number.Uint64(), r.GetReady().GetValidatedThrough())
-	tip := w.terminal().Hash()
-	require.Equal(t, tip[:], r.GetReady().GetValidatedHash())
-	require.Equal(t, ready.SessionId, r.SessionId)
-	require.Equal(t, uint64(2), r.Epoch)
-	b.detach()
-	detached := time.Now()
-	require.Eventually(t, func() bool {
-		svc.mu.Lock()
-		defer svc.mu.Unlock()
-		return len(svc.sessions) == 0
-	}, 5*time.Second, 10*time.Millisecond)
-	require.GreaterOrEqual(t, time.Since(detached), limits.Retain)
-	r, _ = streamOf(t, svc, "").handle(t.Context(), resume(ready.SessionId, 10))
-	require.Equal(t, int32(codes.NotFound), r.GetRejected().GetCode())
+	synctest.Test(t, func(t *testing.T) {
+		svc := newService(t, w, DefaultLimits)
+		a := streamOf(t, svc, "")
+		ready, _ := a.handle(t.Context(), w.begin(t))
+		w.validate(t, a, ready.SessionId, 1)
+		a.detach()
+		b := streamOf(t, svc, "")
+		r, _ := b.handle(t.Context(), resume(ready.SessionId, 9))
+		require.Equal(t, w.terminal().Number.Uint64(), r.GetReady().GetValidatedThrough())
+		tip := w.terminal().Hash()
+		require.Equal(t, tip[:], r.GetReady().GetValidatedHash())
+		require.Equal(t, ready.SessionId, r.SessionId)
+		require.Equal(t, uint64(2), r.Epoch)
+		b.detach()
+		retained := func() (ok bool) {
+			synctest.Wait()
+			svc.locked(func() { ok = len(svc.sessions) == 1 })
+			return ok
+		}
+		time.Sleep(DefaultLimits.Retain - time.Nanosecond)
+		require.True(t, retained())
+		time.Sleep(time.Nanosecond)
+		require.False(t, retained())
+		r, _ = streamOf(t, svc, "").handle(t.Context(), resume(ready.SessionId, 10))
+		require.Equal(t, int32(codes.NotFound), r.GetRejected().GetCode())
+	})
 }
 
 // TestOnlyTheOwnerResumes: a session resumes for the client that began it;
