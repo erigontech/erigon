@@ -281,9 +281,6 @@ type bufferedAnswer struct {
 // answered with it (handleBatch). Otherwise held, reserved and refused are nil.
 func BufferedAnswer(ctx context.Context) (held, reserved *atomic.Int64, refused *atomic.Value, buffered bool) {
 	answer, buffered := ctx.Value(bufferedAnswerKey{}).(bufferedAnswer)
-	if answer.reserved == nil {
-		return nil, nil, nil, buffered
-	}
 	return answer.held, answer.reserved, answer.refused, buffered
 }
 
