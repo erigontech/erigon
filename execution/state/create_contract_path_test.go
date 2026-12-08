@@ -62,7 +62,7 @@ func TestCreateStampsIncarnationOnRecord(t *testing.T) {
 
 	vw, ok := ts.writes.GetAccountValues(addr)
 	require.True(t, ok, "contract create writes the Address record")
-	require.Equal(t, uint64(1), vw.Val.account.Incarnation, "record carries the authoritative incarnation, not NewAccount's 0")
+	require.Equal(t, uint64(1), vw.Val.incarnation, "record carries the authoritative incarnation, not NewAccount's 0")
 }
 
 // CreateAccount records its pre-tx balance read so cross-tx creation clashes are detectable.

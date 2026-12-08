@@ -13,6 +13,7 @@ import (
 	"github.com/puzpuzpuz/xsync/v4"
 
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -143,14 +144,47 @@ func (k AccountKey) String() string {
 // lifecycle facts that are not account fields. selfDestruct and createContract let the
 // single ValuesPath cell carry the whole-account lifecycle; a reader derives them from
 // the account cell rather than from separate per-path cells.
+// accountValues holds a version-map record's account fields inline (by value, no pointer to a
+// separately-allocated accounts.Account): a record owns its fields, so there is no aliasing to break
+// on flush and no per-record heap object. Only the fields the executor path reads or serialises
+// (SerialiseV3) are kept; Root and PrevIncarnation — dead on records — are dropped.
 type accountValues struct {
-	account        *accounts.Account
+	// address identifies the account and doubles as the presence sentinel: a nil address (distinct
+	// from the interned zero-address) is a bare selfDestruct/createContract marker with no account.
+	address        accounts.Address
+	balance        uint256.Int
+	nonce          uint64
+	incarnation    uint64
+	codeHash       accounts.CodeHash
 	selfDestruct   bool
 	createContract bool
 	// balanceType carries the balance-write interpretation (abs / credit / debit) on the account
 	// record the reader already consults for the original balance. A relative balance write records
 	// the delta as the balance value and the kind here; a read resolves original balance + delta.
 	balanceType BalanceType
+}
+
+// IsNil reports a bare marker with no account (a nil address, distinct from the zero-address).
+func (av *accountValues) IsNil() bool { return av.address.IsNil() }
+
+// toAccount materialises a full accounts.Account for the trie/dump boundary, or nil for a bare marker.
+func (av *accountValues) toAccount() *accounts.Account {
+	if av.address.IsNil() {
+		return nil
+	}
+	return &accounts.Account{
+		Nonce:       av.nonce,
+		Balance:     av.balance,
+		Incarnation: av.incarnation,
+		CodeHash:    av.codeHash,
+		Root:        empty.RootHash,
+	}
+}
+
+// setAccount copies a full account's live fields into the record under addr and marks it present.
+func (av *accountValues) setAccount(addr accounts.Address, a *accounts.Account) {
+	av.address = addr
+	av.balance, av.nonce, av.incarnation, av.codeHash = a.Balance, a.Nonce, a.Incarnation, a.CodeHash
 }
 
 // AccountEntry holds the multi-version cells for one address, organised per AccountPath.
@@ -264,7 +298,7 @@ func sameCellValue(a, b any) bool {
 	if x, ok := a.(accountValues); ok {
 		y, _ := b.(accountValues)
 		return x.selfDestruct == y.selfDestruct && x.createContract == y.createContract &&
-			(x.account == y.account || eqAccount(x.account, y.account))
+			x.IsNil() == y.IsNil() && (x.IsNil() || (x.balance == y.balance && x.nonce == y.nonce && x.incarnation == y.incarnation && x.codeHash == y.codeHash))
 	}
 	return reflect.DeepEqual(a, b)
 }
@@ -940,10 +974,15 @@ func (vm *VersionMap) WriteAccountValues(addr accounts.Address, v Version, value
 	defer e.mu.Unlock()
 	// Preserve any selfDestruct/createContract facts already on the cell: a same-tx
 	// metamorphic recreate writes the record over a destruct marker at the same version.
-	av := accountValues{account: value}
+	av := accountValues{}
+	if value != nil {
+		av.setAccount(addr, value)
+	}
 	if c, ok := e.AccountValues.Get(v.TxIndex); ok {
 		av = c.Value
-		av.account = value
+		if value != nil {
+			av.setAccount(addr, value)
+		}
 	}
 	putCell(vm, &e.AccountValues, addr, ValuesPath, v.TxIndex, v.Incarnation, flagFor(complete), av, ValueChanged)
 }
@@ -958,7 +997,11 @@ func (vm *VersionMap) WriteAddressExists(addr accounts.Address, v Version, value
 	e := vm.entryOrCreate(addr)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	cell := putCell(vm, &e.AccountValues, addr, ValuesPath, v.TxIndex, v.Incarnation, flagFor(true), accountValues{account: value}, ValueChanged)
+	av := accountValues{}
+	if value != nil {
+		av.setAccount(addr, value)
+	}
+	cell := putCell(vm, &e.AccountValues, addr, ValuesPath, v.TxIndex, v.Incarnation, flagFor(true), av, ValueChanged)
 	cell.accSource = AccountFromBAL
 }
 
@@ -1212,7 +1255,7 @@ func floorRecordCell(cells *cellStore[accountValues], txIdx int) (int, *WriteCel
 		if v.deleted() {
 			return true
 		}
-		if v.Value.account != nil && v.Value.balanceType != BalanceAbsolute {
+		if !v.Value.IsNil() && v.Value.balanceType != BalanceAbsolute {
 			return true
 		}
 		fk, fv = k, v
@@ -1287,13 +1330,13 @@ func (vm *VersionMap) accountFloorsAt(addr accounts.Address, txIdx int) (f accou
 		f.codeHash, f.hasCodeHash = accounts.EmptyCodeHash, true
 	}
 	if k, c := floorRecordCell(&e.AccountValues, txIdx); c != nil {
-		f.address, f.hasAddress, f.addressFromBAL = c.Value.account, true, c.accSource == AccountFromBAL
+		f.address, f.hasAddress, f.addressFromBAL = c.Value.toAccount(), true, c.accSource == AccountFromBAL
 		// Incarnation is carried on the account record, not a separate cell. A real record
 		// (not a BAL existence marker, whose fields are meaningless) at or above the destruct
 		// — a live account or a recreate, including a same-tx metamorphic one at the destruct's
 		// own txIdx — gives its value.
-		if c.Value.account != nil && c.accSource != AccountFromBAL && (!destructed || k >= destroyedAt) {
-			f.incarnation, f.hasIncarnation = c.Value.account.Incarnation, true
+		if !c.Value.IsNil() && c.accSource != AccountFromBAL && (!destructed || k >= destroyedAt) {
+			f.incarnation, f.hasIncarnation = c.Value.incarnation, true
 		}
 	}
 	// A destruct with no later record resets incarnation to 0 (burn or balance-preserving
@@ -1441,7 +1484,7 @@ func (vm *VersionMap) ReadAccountValues(addr accounts.Address, txIdx int) (*acco
 	// destroyed", resolved via the lifecycle rather than a checkVersion against the marker).
 	val, res, ok := readFloorRecord(vm, addr, txIdx)
 	if ok {
-		return val.account, res, true
+		return val.toAccount(), res, true
 	}
 	// Origin fallback: the pre-block committed account lives in the lock-free origin layer at
 	// originIndex (immutable), not as a cell. Resolving it here keeps reads and ValidateVersion
@@ -1449,7 +1492,7 @@ func (vm *VersionMap) ReadAccountValues(addr accounts.Address, txIdx int) (*acco
 	if oacc, seeded := vm.LoadOriginAccount(addr); seeded {
 		return oacc, ReadResult{depIdx: originIndex}, true
 	}
-	return val.account, res, false
+	return val.toAccount(), res, false
 }
 
 // readFloorRecord is readFloor over e.AccountValues restricted to record cells
@@ -1476,7 +1519,7 @@ func readFloorRecord(vm *VersionMap, addr accounts.Address, txIdx int) (val acco
 		// Skip a pure lifecycle marker (a destruct / create-contract fact with no record),
 		// but not an in-flight record whose account value has not arrived yet (account nil,
 		// no lifecycle fact): that one is a real ValuesPath write to version-check against.
-		if v.Value.account == nil && (v.Value.selfDestruct || v.Value.createContract) {
+		if v.Value.IsNil() && (v.Value.selfDestruct || v.Value.createContract) {
 			return true
 		}
 		// Skip a relative balance delta: it is a credit/debit on the balance, not an account
@@ -1535,7 +1578,7 @@ func readFloorLifecycle(vm *VersionMap, addr accounts.Address, txIdx int) (val a
 		if v.deleted() {
 			return true
 		}
-		if v.Value.account != nil && v.Value.balanceType != BalanceAbsolute {
+		if !v.Value.IsNil() && v.Value.balanceType != BalanceAbsolute {
 			return true
 		}
 		fk, fv = k, v
@@ -1590,14 +1633,14 @@ func (vm *VersionMap) RelativeBalanceDelta(addr accounts.Address, txIdx, lowerBo
 		if k <= lowerBound {
 			return false
 		}
-		if c.deleted() || c.Value.account == nil {
+		if c.deleted() || c.Value.IsNil() {
 			return true
 		}
 		switch c.Value.balanceType {
 		case BalanceCredit:
-			credit.Add(&credit, &c.Value.account.Balance)
+			credit.Add(&credit, &c.Value.balance)
 		case BalanceDebit:
-			debit.Add(&debit, &c.Value.account.Balance)
+			debit.Add(&debit, &c.Value.balance)
 		default:
 			// An absolute account record is the resolved tx-origin barrier: it already folded in
 			// every delta below it, so the matching e.Balance cell at this tx is the resolve base.
@@ -1982,7 +2025,7 @@ func highestBelowRecord(cells *cellStore[accountValues], limit int, resolvedOnly
 		if v.deleted() {
 			return true
 		}
-		if v.Value.account == nil {
+		if v.Value.IsNil() {
 			return true
 		}
 		if resolvedOnly && v.loadFlag() != FlagDone {
@@ -2553,7 +2596,7 @@ func (vm *VersionMap) clearLifecycleCell(e *AccountEntry, txIdx int, clear func(
 	}
 	v := c.Value
 	clear(&v)
-	if v.account == nil && !v.selfDestruct && !v.createContract {
+	if v.IsNil() && !v.selfDestruct && !v.createContract {
 		deleteCell(vm, &e.AccountValues, txIdx, stamped)
 		return true
 	}
@@ -2841,7 +2884,7 @@ func eqAccount(a, b *accounts.Account) bool {
 func eqAccountValues(a, b accountValues) bool {
 	return a.selfDestruct == b.selfDestruct && a.createContract == b.createContract &&
 		a.balanceType == b.balanceType &&
-		(a.account == nil && b.account == nil || eqAccount(a.account, b.account))
+		a.IsNil() == b.IsNil() && (a.IsNil() || (a.balance == b.balance && a.nonce == b.nonce && a.incarnation == b.incarnation && a.codeHash == b.codeHash))
 }
 
 // validateReadImpl is the recursive validation core. Cross-validate probes pass

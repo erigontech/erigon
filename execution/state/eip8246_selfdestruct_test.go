@@ -385,8 +385,8 @@ func TestEIP8246_CreateDestructPublishesAPlainBalance(t *testing.T) {
 					if b, ok := ws.GetBalance(addr); ok && h.Path == BalancePath {
 						w += " " + b.Val.String()
 					}
-					if a, ok := ws.GetAccountValues(addr); ok && h.Path == ValuesPath && a.Val.account != nil {
-						w += fmt.Sprintf(" %+v", *a.Val.account)
+					if a, ok := ws.GetAccountValues(addr); ok && h.Path == ValuesPath && !a.Val.IsNil() {
+						w += fmt.Sprintf(" %+v", *a.Val.toAccount())
 					}
 					out = append(out, w)
 				}

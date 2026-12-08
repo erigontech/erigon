@@ -66,7 +66,9 @@ func (v *versionMapWriteView) AccountValues() iter.Seq2[accounts.Address, *Versi
 		for addr, kw := range v.keys.AccountValues() {
 			val := kw.Val
 			if acc, res, ok := v.vm.ReadAccountValues(addr, v.txIdx+1); ok && res.resolved() {
-				val.account = acc
+				if acc != nil {
+					val.setAccount(addr, acc)
+				}
 			}
 			vw = VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: kw.Version}, Val: val}
 			if !yield(addr, &vw) {

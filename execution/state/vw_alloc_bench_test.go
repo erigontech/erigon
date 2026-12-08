@@ -80,7 +80,7 @@ func BenchmarkSetAddress(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		s.SetAccountValues(addr, &VersionedWrite[accountValues]{
 			WriteHeader: WriteHeader{Address: addr, Path: ValuesPath},
-			Val:         accountValues{account: a},
+			Val:         avRecord(a, BalanceAbsolute),
 		})
 	}
 }

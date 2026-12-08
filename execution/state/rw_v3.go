@@ -128,8 +128,8 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 				// A relative balance record carries only a delta in a synthetic account; its
 				// incarnation is meaningless. Balance itself comes from BalancePath, resolved at
 				// the in-order apply — never from the record.
-				if vw.Val.account != nil && vw.Val.balanceType == BalanceAbsolute {
-					ensure(a).incarnation = g.Some(vw.Val.account.Incarnation)
+				if !vw.Val.IsNil() && vw.Val.balanceType == BalanceAbsolute {
+					ensure(a).incarnation = g.Some(vw.Val.incarnation)
 				}
 			}
 			for a, vw := range writes.SelfDestructs() {
@@ -534,7 +534,9 @@ func (c *versionedWriteCollector) UpdateAccountData(address accounts.Address, or
 	}
 	c.writes.SetBalance(address, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: address, Path: BalancePath}, Val: accountCopy.Balance})
 	c.writes.SetNonce(address, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: address, Path: NoncePath}, Val: accountCopy.Nonce})
-	c.writes.SetAccountValues(address, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: address, Path: ValuesPath}, Val: accountValues{account: &accountCopy, selfDestruct: needsCleanup}})
+	avVW := &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: address, Path: ValuesPath}, Val: accountValues{selfDestruct: needsCleanup}}
+	avVW.Val.setAccount(address, &accountCopy)
+	c.writes.SetAccountValues(address, avVW)
 	c.writes.SetCodeHash(address, &VersionedWrite[accounts.CodeHash]{WriteHeader: WriteHeader{Address: address, Path: CodeHashPath}, Val: accountCopy.CodeHash})
 
 	c.rs.accountsMutex.Lock()

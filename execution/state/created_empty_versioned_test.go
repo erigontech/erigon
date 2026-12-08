@@ -48,7 +48,7 @@ func TestSetEmptyRemoval(t *testing.T) {
 		sd, ok := ws.GetSelfDestruct(addr)
 		require.True(t, ok && sd.Val, "the removal carries the self-destruct wipe marker")
 		av, ok := ws.GetAccountValues(addr)
-		require.True(t, !ok || av.Val.account == nil, "no account record remains on the ValuesPath cell (no metamorphic false-revival)")
+		require.True(t, !ok || av.Val.IsNil(), "no account record remains on the ValuesPath cell (no metamorphic false-revival)")
 		_, ok = ws.GetNonce(addr)
 		require.False(t, ok, "the footprint is cleared")
 		_, ok = ws.GetCodeHash(addr)
@@ -105,7 +105,7 @@ func TestFinalizedWritesWithholdCreatedEmptyAccount(t *testing.T) {
 
 	writes := finalizedWrites(t, ts, &chain.Rules{IsSpuriousDragon: true})
 	if av, ok := writes.GetAccountValues(addr); ok {
-		require.Nil(t, av.Val.account, "no account record survives the removal (the ValuesPath cell is a bare marker)")
+		require.Nil(t, av.Val.toAccount(), "no account record survives the removal (the ValuesPath cell is a bare marker)")
 	}
 	bal, hasBalance := writes.GetBalance(addr)
 	require.True(t, hasBalance && bal.Deletes(),
@@ -181,7 +181,7 @@ func TestFinalizedWritesEmptyRemovalClearsWholeAccountCell(t *testing.T) {
 	bal, hasBalance := writes.GetBalance(addr)
 	require.True(t, hasBalance && bal.Deletes(), "empty removal must emit the balance-deleted removal verdict")
 	if av, ok := writes.GetAccountValues(addr); ok {
-		require.Nil(t, av.Val.account,
+		require.Nil(t, av.Val.toAccount(),
 			"empty removal must not leave an account RECORD on the ValuesPath cell (only a bare destruct "+
 				"marker, which highestBelowRecord skips so AccountLifecycleAt does not read it as Revived)")
 	}
@@ -364,7 +364,7 @@ func TestFinalizedWritesLeavesVersionMapForApplyLoop(t *testing.T) {
 
 	writes := finalizedWrites(t, ts, &chain.Rules{IsSpuriousDragon: true})
 	if av, ok := writes.GetAccountValues(addr); ok {
-		require.Nil(t, av.Val.account, "no account record survives the withhold (the ValuesPath cell is a bare marker)")
+		require.Nil(t, av.Val.toAccount(), "no account record survives the withhold (the ValuesPath cell is a bare marker)")
 	}
 
 	_, result, ok := vm.ReadAccountValues(addr, 1)
@@ -378,7 +378,7 @@ func TestCreatedEmptyRequiresNoOtherWrites(t *testing.T) {
 	newWrites := func() *WriteSet {
 		account := accounts.NewAccount()
 		writes := &WriteSet{}
-		writes.SetAccountValues(addr, &VersionedWrite[accountValues]{Val: accountValues{account: &account}})
+		writes.SetAccountValues(addr, &VersionedWrite[accountValues]{Val: avRecord(&account, BalanceAbsolute)})
 		return writes
 	}
 	tests := []struct {

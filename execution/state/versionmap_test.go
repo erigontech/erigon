@@ -50,7 +50,7 @@ func valueFor(path AccountPath, txIdx, inc int) any {
 		h[1] = byte(inc)
 		return accounts.InternCodeHash(h)
 	case ValuesPath:
-		a := &accounts.Account{}
+		a := &accounts.Account{Root: empty.RootHash}
 		a.Balance.SetUint64(seed)
 		return a
 	}
@@ -166,7 +166,7 @@ func TestFlushMVWrite(t *testing.T) {
 		ws := &WriteSet{}
 		ws.SetAccountValues(addr, &VersionedWrite[accountValues]{
 			WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: ver},
-			Val:         accountValues{account: valueFor(ValuesPath, ver.TxIndex, int(ver.Incarnation)).(*accounts.Account)},
+			Val:         avRecord(valueFor(ValuesPath, ver.TxIndex, int(ver.Incarnation)).(*accounts.Account), BalanceAbsolute),
 		})
 		mvh.FlushWrites(ws, true)
 	}
@@ -1425,7 +1425,7 @@ func TestAbsentConclusionThenCreatorFlushAborts(t *testing.T) {
 	ws := &WriteSet{}
 	ws.SetAccountValues(addr, &VersionedWrite[accountValues]{
 		WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 0}},
-		Val:         accountValues{account: &accounts.Account{CodeHash: accounts.EmptyCodeHash}},
+		Val:         avRecord(&accounts.Account{CodeHash: accounts.EmptyCodeHash}, BalanceAbsolute),
 	})
 	ws.SetNonce(addr, &VersionedWrite[uint64]{
 		WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: Version{TxIndex: 0}},
@@ -2249,13 +2249,13 @@ func TestOneValuePerVersion_AddressCellIgnoresRoot(t *testing.T) {
 
 	published := newWriteSet(&VersionedWrite[accountValues]{
 		WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Key: accounts.NilKey, Version: ver},
-		Val:         accountValues{account: &accounts.Account{Balance: *uint256.NewInt(100), CodeHash: accounts.EmptyCodeHash, Root: empty.RootHash}},
+		Val:         avRecord(&accounts.Account{Balance: *uint256.NewInt(100), CodeHash: accounts.EmptyCodeHash, Root: empty.RootHash}, BalanceAbsolute),
 	})
 	vm.FlushWrites(published, false)
 
 	zeroRoot := newWriteSet(&VersionedWrite[accountValues]{
 		WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Key: accounts.NilKey, Version: ver},
-		Val:         accountValues{account: &accounts.Account{Balance: *uint256.NewInt(100), CodeHash: accounts.EmptyCodeHash}},
+		Val:         avRecord(&accounts.Account{Balance: *uint256.NewInt(100), CodeHash: accounts.EmptyCodeHash}, BalanceAbsolute),
 	})
 	require.NotPanics(t, func() { vm.MarkWritesComplete(zeroRoot) })
 }

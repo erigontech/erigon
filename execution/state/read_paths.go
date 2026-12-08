@@ -702,7 +702,7 @@ func readAccountInternal(s *TransactionState, addr accounts.Address) (*accounts.
 	}
 	switch r.outcome {
 	case outcomeWriteSetHit:
-		return r.vwAccountValues.Val.account, r.source, r.version, nil
+		return r.vwAccountValues.Val.toAccount(), r.source, r.version, nil
 	case outcomeReadSetHit:
 		tr, _ := s.reads.GetAccountValues(addr)
 		if tr.Val != nil {

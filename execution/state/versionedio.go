@@ -923,44 +923,6 @@ func (a *vwArena[T]) reset(release func(*VersionedWrite[T])) {
 	}
 }
 
-const acctChunk = 32
-
-// acctSlab holds an arena-backed set's ValuesPath values; a value stays valid
-// until the arena resets, so Snapshot copies it out.
-type acctSlab struct {
-	chunks [][]accounts.Account
-	n      int
-}
-
-func (s *acctSlab) copyOf(a *accounts.Account) *accounts.Account {
-	i, j := s.n/acctChunk, s.n%acctChunk
-	if i == len(s.chunks) {
-		if s.n >= vwMaxCells {
-			return a.SelfCopy()
-		}
-		s.chunks = append(s.chunks, make([]accounts.Account, acctChunk))
-	}
-	p := &s.chunks[i][j]
-	*p = *a
-	s.n++
-	return p
-}
-
-func (s *acctSlab) reset() {
-	for i := 0; i*acctChunk < s.n; i++ {
-		clear(s.chunks[i][:min(acctChunk, s.n-i*acctChunk)])
-	}
-	s.n = 0
-}
-
-// copyAccount returns a copy of a for a ValuesPath write.
-func (ws *WriteSet) copyAccount(a *accounts.Account) *accounts.Account {
-	if ws.cells != nil {
-		return ws.cells.accounts.copyOf(a)
-	}
-	return a.SelfCopy()
-}
-
 func (ws *WriteSet) newVWAccountValues() *VersionedWrite[accountValues] {
 	if ws.cells != nil {
 		return ws.cells.accountValues.alloc(getVWAccountValues)
@@ -1053,11 +1015,9 @@ type vwArenas struct {
 	codeHash      vwArena[accounts.CodeHash]
 	codeSize      vwArena[int]
 	storage       vwArena[uint256.Int]
-	accounts      acctSlab
 }
 
 func (a *vwArenas) reset() {
-	a.accounts.reset()
 	a.accountValues.reset(releaseVWAccountValues)
 	a.balance.reset(releaseVWBalance)
 	a.nonce.reset(releaseVWNonce)
@@ -1176,10 +1136,10 @@ func (ws *WriteSet) SetAccountValues(addr accounts.Address, vw *VersionedWrite[a
 // name the folded cell value.
 func (ws *WriteSet) AccountValuesRecord(addr accounts.Address) (*accounts.Account, bool) {
 	vw, ok := ws.accountValues[addr]
-	if !ok || vw.Val.account == nil {
+	if !ok || vw.Val.IsNil() {
 		return nil, false
 	}
-	return vw.Val.account, true
+	return vw.Val.toAccount(), true
 }
 
 // AccountValuesLifecycle returns the selfDestruct and createContract facts on addr's single
@@ -1197,10 +1157,11 @@ func (ws *WriteSet) AccountValuesLifecycle(addr accounts.Address) (selfDestruct,
 // callers outside this package that cannot name the folded cell value. The lifecycle
 // facts carried alongside the record default off.
 func NewAccountValuesWrite(addr accounts.Address, version Version, acc *accounts.Account) *VersionedWrite[accountValues] {
-	return &VersionedWrite[accountValues]{
+	vw := &VersionedWrite[accountValues]{
 		WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: version},
-		Val:         accountValues{account: acc},
 	}
+	vw.Val.setAccount(addr, acc)
+	return vw
 }
 
 func (ws *WriteSet) SetBalance(addr accounts.Address, vw *VersionedWrite[uint256.Int]) {
@@ -1352,13 +1313,11 @@ func (ws *WriteSet) Snapshot() *WriteSet {
 	for addr, vw := range ws.accountValues {
 		c := clonePooled(vw, getVWAccountValues)
 		if vw.Val.selfDestruct {
-			c.Val.account = nil
+			c.Val.address = accounts.NilAddress
 			if selfDestructed == nil {
 				selfDestructed = make(map[accounts.Address]struct{})
 			}
 			selfDestructed[addr] = struct{}{}
-		} else if ws.cells != nil && c.Val.account != nil {
-			c.Val.account = c.Val.account.SelfCopy()
 		}
 		out.SetAccountValues(addr, c)
 	}
@@ -1701,13 +1660,13 @@ func (ws *WriteSet) RelativeBalanceCredits() map[accounts.Address]uint256.Int {
 	}
 	var out map[accounts.Address]uint256.Int
 	for addr, vw := range ws.accountValues {
-		if vw.Val.account == nil || vw.Val.balanceType != BalanceCredit {
+		if vw.Val.IsNil() || vw.Val.balanceType != BalanceCredit {
 			continue
 		}
 		if out == nil {
 			out = make(map[accounts.Address]uint256.Int)
 		}
-		out[addr] = vw.Val.account.Balance
+		out[addr] = vw.Val.balance
 	}
 	return out
 }
@@ -1717,13 +1676,13 @@ func (ws *WriteSet) RelativeBalanceCredits() map[accounts.Address]uint256.Int {
 // counterpart of recordWriteBalanceDelta, used to inject a relative credit outside execution.
 func (ws *WriteSet) AddRelativeBalanceCredit(addr accounts.Address, amount uint256.Int, version Version) {
 	vw := ws.accountValuesVW(addr, version)
-	if vw.Val.account == nil {
-		vw.Val.account = &accounts.Account{}
+	if vw.Val.IsNil() {
+		vw.Val.address = addr
 	}
 	if vw.Val.balanceType == BalanceAbsolute {
-		vw.Val.balanceType, vw.Val.account.Balance = BalanceCredit, amount
+		vw.Val.balanceType, vw.Val.balance = BalanceCredit, amount
 	} else {
-		vw.Val.balanceType, vw.Val.account.Balance = combineBalanceDelta(vw.Val.balanceType, vw.Val.account.Balance, BalanceCredit, amount)
+		vw.Val.balanceType, vw.Val.balance = combineBalanceDelta(vw.Val.balanceType, vw.Val.balance, BalanceCredit, amount)
 	}
 	vw.Version = version
 }
@@ -1732,10 +1691,10 @@ func (ws *WriteSet) AddRelativeBalanceCredit(addr accounts.Address, amount uint2
 // record exists, for the apply-side resolver to fold onto the settled floor.
 func (ws *WriteSet) RelativeBalanceRecord(addr accounts.Address) (balance uint256.Int, bt BalanceType, ok bool) {
 	vw, found := ws.GetAccountValues(addr)
-	if !found || vw.Val.account == nil {
+	if !found || vw.Val.IsNil() {
 		return uint256.Int{}, BalanceAbsolute, false
 	}
-	return vw.Val.account.Balance, vw.Val.balanceType, true
+	return vw.Val.balance, vw.Val.balanceType, true
 }
 
 func (ws *WriteSet) SelfDestructs() iter.Seq2[accounts.Address, *VersionedWrite[bool]] {
@@ -1954,8 +1913,8 @@ func (ws *WriteSet) DelAccountValues(addr accounts.Address) {
 // restoreBalanceDelta restores the balance and kind a relative delta overwrote on an existing
 // ValuesPath write.
 func (ws *WriteSet) restoreBalanceDelta(addr accounts.Address, prevBalance uint256.Int, prevType BalanceType) {
-	if vw, ok := ws.accountValues[addr]; ok && vw.Val.account != nil {
-		vw.Val.account.Balance = prevBalance
+	if vw, ok := ws.accountValues[addr]; ok && !vw.Val.IsNil() {
+		vw.Val.balance = prevBalance
 		vw.Val.balanceType = prevType
 	}
 }
@@ -3358,10 +3317,10 @@ func GetDep(deps TxIO) map[int]map[int]bool {
 
 func (ws *WriteSet) createdEmpty(addr accounts.Address) bool {
 	created, ok := ws.accountValues[addr]
-	if !ok || created.Val.account == nil {
+	if !ok || created.Val.IsNil() {
 		return false
 	}
-	account := *created.Val.account
+	account := *created.Val.toAccount()
 	if written, ok := ws.balance[addr]; ok {
 		account.Balance = written.Val
 	}

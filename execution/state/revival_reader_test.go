@@ -359,7 +359,7 @@ func TestSelfdestructWriteSetShape(t *testing.T) {
 				require.False(t, writes.Has(WriteHeader{Address: addr, Path: path}), "%s must not survive the destruct", path)
 			}
 			if av, ok := writes.GetAccountValues(addr); ok {
-				require.Nil(t, av.Val.account, "no account record survives the destruct (the ValuesPath cell is a bare marker)")
+				require.Nil(t, av.Val.toAccount(), "no account record survives the destruct (the ValuesPath cell is a bare marker)")
 			}
 			_, hasNonce := writes.GetNonce(addr)
 			_, hasCodeHash := writes.GetCodeHash(addr)

@@ -870,8 +870,8 @@ func (ts *TransactionState) getBalance(addr accounts.Address) (uint256.Int, bool
 	// writes it absolute, so the account is absolute for the rest of the tx. readBalance already
 	// summed other txs' deltas below; fold the own record (excluded from that sum at txIndex) and
 	// collapse it via an absolute balance write. The balance is now this tx's own write.
-	if vw, ok := ts.writes.GetAccountValues(addr); ok && vw.Val.account != nil && vw.Val.balanceType != BalanceAbsolute {
-		resolved, _ := ResolveRelativeBalance(balance, vw.Val.account.Balance, vw.Val.balanceType == BalanceCredit)
+	if vw, ok := ts.writes.GetAccountValues(addr); ok && !vw.Val.IsNil() && vw.Val.balanceType != BalanceAbsolute {
+		resolved, _ := ResolveRelativeBalance(balance, vw.Val.balance, vw.Val.balanceType == BalanceCredit)
 		mxBalanceFlips.Inc()
 		if err := ts.writeBalance(addr, &resolved, resolved, !ts.hasWrite(addr, BalancePath, accounts.NilKey), tracing.BalanceChangeTransfer); err != nil {
 			return uint256.Int{}, false, err
@@ -894,7 +894,7 @@ func (ts *TransactionState) getBalance(addr accounts.Address) (uint256.Int, bool
 // writes the resolved balance absolute and collapses the record to the barrier.
 func (ts *TransactionState) materializeRelativeRecord(addr accounts.Address) error {
 	vw, ok := ts.writes.GetAccountValues(addr)
-	if !ok || vw.Val.account == nil || vw.Val.balanceType == BalanceAbsolute {
+	if !ok || vw.Val.IsNil() || vw.Val.balanceType == BalanceAbsolute {
 		return nil
 	}
 	_, _, err := ts.getBalance(addr)
@@ -908,14 +908,14 @@ func (ts *TransactionState) materializeRelativeRecord(addr accounts.Address) err
 // record reads as a true account at commitment. Journaled so a revert restores the relative delta.
 func (ts *TransactionState) collapseRelativeRecord(addr accounts.Address, resolved uint256.Int, base *accounts.Account) {
 	vw, ok := ts.writes.GetAccountValues(addr)
-	if !ok || vw.Val.account == nil || vw.Val.balanceType == BalanceAbsolute {
+	if !ok || vw.Val.IsNil() || vw.Val.balanceType == BalanceAbsolute {
 		return
 	}
-	ts.journal.balanceDelta(addr, vw.Val.account.Balance, vw.Val.balanceType, true)
+	ts.journal.balanceDelta(addr, vw.Val.balance, vw.Val.balanceType, true)
 	if base != nil {
-		*vw.Val.account = *base
+		vw.Val.setAccount(addr, base)
 	}
-	vw.Val.account.Balance = resolved
+	vw.Val.balance = resolved
 	vw.Val.balanceType = BalanceAbsolute
 }
 
@@ -2184,7 +2184,7 @@ func (ts *TransactionState) createAccount(addr accounts.Address, contractCreatio
 	// The account record carries incarnation; create() wrote it with 0, so stamp
 	// the real value.
 	if vw, ok := ts.writes.GetAccountValues(addr); ok {
-		vw.Val.account.Incarnation = incarnation
+		vw.Val.incarnation = incarnation
 	}
 
 	// Synthetic reads let creation clashes between transactions be detected. The
@@ -2267,7 +2267,7 @@ func (ts *TransactionState) GetRefund() uint64 {
 // though the delta is not yet resolved to an absolute balance cell.
 func hasRelativeCredit(writes *WriteSet, addr accounts.Address) bool {
 	vw, ok := writes.GetAccountValues(addr)
-	return ok && vw.Val.account != nil && vw.Val.balanceType == BalanceCredit && !vw.Val.account.Balance.IsZero()
+	return ok && !vw.Val.IsNil() && vw.Val.balanceType == BalanceCredit && !vw.Val.balance.IsZero()
 }
 
 func EIP161EmptyRemoval(eip161Enabled, isAura bool, addr accounts.Address) bool {
@@ -2344,7 +2344,9 @@ func (ts *TransactionState) publishCreateDestructAsBalances(writes *WriteSet) ma
 		version := ts.Version()
 		writes.deleteAddr(addr)
 		created := accounts.NewAccount()
-		writes.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: version}, Val: accountValues{account: &created}})
+		createdVW := &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: version}}
+		createdVW.Val.setAccount(addr, &created)
+		writes.SetAccountValues(addr, createdVW)
 		writes.SetCodeHash(addr, &VersionedWrite[accounts.CodeHash]{WriteHeader: WriteHeader{Address: addr, Path: CodeHashPath, Version: version}, Val: accounts.EmptyCodeHash})
 		writes.SetBalance(addr, balance)
 		if existed {
@@ -2805,19 +2807,19 @@ func (ts *TransactionState) recordWriteBalanceDelta(addr accounts.Address, amoun
 	existing, existed := ts.writes.GetAccountValues(addr)
 	var prevType BalanceType
 	var prevBalance uint256.Int
-	if existed && existing.Val.account != nil {
+	if existed && !existing.Val.IsNil() {
 		prevType = existing.Val.balanceType
-		prevBalance = existing.Val.account.Balance
+		prevBalance = existing.Val.balance
 	}
 	ts.journal.balanceDelta(addr, prevBalance, prevType, existed)
 	vw := ts.writes.accountValuesVW(addr, ts.Version())
-	if vw.Val.account == nil {
-		vw.Val.account = &accounts.Account{}
+	if vw.Val.IsNil() {
+		vw.Val.address = addr
 	}
 	if vw.Val.balanceType == BalanceAbsolute {
-		vw.Val.balanceType, vw.Val.account.Balance = bt, amount
+		vw.Val.balanceType, vw.Val.balance = bt, amount
 	} else {
-		vw.Val.balanceType, vw.Val.account.Balance = combineBalanceDelta(vw.Val.balanceType, vw.Val.account.Balance, bt, amount)
+		vw.Val.balanceType, vw.Val.balance = combineBalanceDelta(vw.Val.balanceType, vw.Val.balance, bt, amount)
 	}
 	vw.Version = ts.Version()
 	traceWrite(ts, vw)
@@ -2917,17 +2919,17 @@ func (ts *TransactionState) recordWriteCodeSize(addr accounts.Address, val int) 
 
 func (ts *TransactionState) recordWriteAccountValues(addr accounts.Address, account *accounts.Account) {
 	ts.MarkAddressAccess(addr, true)
-	// A copy, made only here: the caller's account keeps changing.
-	val := ts.writes.copyAccount(account)
+	// setAccount copies the account fields by value, so the caller's account may keep changing.
 	if vw, ok := ts.writes.GetAccountValues(addr); ok {
 		vw.Version = ts.Version()
-		vw.Val.account = val
+		vw.Val.setAccount(addr, account)
 		traceWrite(ts, vw)
 		return
 	}
 	vw := ts.writes.newVWAccountValues()
 	vw.WriteHeader = WriteHeader{Address: addr, Path: ValuesPath, Version: ts.Version()}
-	vw.Val = accountValues{account: val}
+	vw.Val = accountValues{}
+	vw.Val.setAccount(addr, account)
 	ts.writes.SetAccountValues(addr, vw)
 	traceWrite(ts, vw)
 }
@@ -3035,7 +3037,7 @@ func (ts *TransactionState) writeHit(addr accounts.Address, path AccountPath, ke
 		// balance record likewise is not a real account record — its account holds a balance
 		// delta, not field values — so field reads fall through to the committed base and the
 		// delta is added only by the balance resolve.
-		if vw, ok := ts.writes.GetAccountValues(addr); ok && vw.Val.account != nil && vw.Val.balanceType == BalanceAbsolute {
+		if vw, ok := ts.writes.GetAccountValues(addr); ok && !vw.Val.IsNil() && vw.Val.balanceType == BalanceAbsolute {
 			r.vwAccountValues = vw
 			return true
 		}
@@ -3185,7 +3187,8 @@ func (ts *TransactionState) recordAddressOrigin(addr accounts.Address, acc *acco
 	}
 	vw := getVWAccountValues()
 	vw.WriteHeader = WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: originIndex}}
-	vw.Val = accountValues{account: acc}
+	vw.Val = accountValues{}
+	vw.Val.setAccount(addr, acc)
 	ts.origins.SetAccountValues(addr, vw)
 }
 
@@ -3195,7 +3198,7 @@ func (ts *TransactionState) recordAddressOrigin(addr accounts.Address, acc *acco
 func (ts *TransactionState) PublishOrigins() {
 	ws := &ts.origins
 	for addr, vw := range ws.accountValues {
-		ts.blockState.StoreOriginAccount(addr, vw.Val.account)
+		ts.blockState.StoreOriginAccount(addr, vw.Val.toAccount())
 	}
 	for addr, inner := range ws.storage {
 		for key, vw := range inner {

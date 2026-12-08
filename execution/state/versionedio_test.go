@@ -1149,7 +1149,7 @@ func headerValStr(s *WriteSet, h WriteHeader) string {
 	switch h.Path {
 	case ValuesPath:
 		vw, _ := s.GetAccountValues(h.Address)
-		return writeKeyStr(h, fmt.Sprintf("record=%t|sd=%t|cc=%t", vw.Val.account != nil, vw.Val.selfDestruct, vw.Val.createContract))
+		return writeKeyStr(h, fmt.Sprintf("record=%t|sd=%t|cc=%t", !vw.Val.IsNil(), vw.Val.selfDestruct, vw.Val.createContract))
 	case BalancePath:
 		vw, _ := s.GetBalance(h.Address)
 		return writeKeyStr(h, vw.Val.String())
@@ -1861,8 +1861,8 @@ func TestArenaAddressWritesOutliveTheSlab(t *testing.T) {
 
 	vw, ok := published.GetAccountValues(addr)
 	require.True(t, ok)
-	require.Equal(t, uint64(7), vw.Val.account.Nonce)
-	require.Equal(t, *uint256.NewInt(9), vw.Val.account.Balance)
+	require.Equal(t, uint64(7), vw.Val.nonce)
+	require.Equal(t, *uint256.NewInt(9), vw.Val.balance)
 
 	// Prime the slab past the measured count, so the measurement sees steady-state writes, not chunk growth.
 	for i := range 128 {

@@ -35,13 +35,22 @@ import (
 // The relative balance kind lives on the account record (accountValues), not on the
 // type-agnostic WriteHeader nor the balance cell: the record the reader consults for the
 // original balance says how to interpret it. Absolute is the zero-value default.
+
+// avRecord builds an accountValues carrying a's fields; a non-nil (zero) address marks it present.
+func avRecord(a *accounts.Account, bt BalanceType) accountValues {
+	var av accountValues
+	av.setAccount(accounts.ZeroAddress, a)
+	av.balanceType = bt
+	return av
+}
+
 func TestAccountValues_BalanceType(t *testing.T) {
 	t.Parallel()
 	acc := accounts.NewAccount()
 	acc.Balance = *uint256.NewInt(5)
-	absolute := accountValues{account: &acc}
-	credit := accountValues{account: &acc, balanceType: BalanceCredit}
-	debit := accountValues{account: &acc, balanceType: BalanceDebit}
+	absolute := avRecord(&acc, BalanceAbsolute)
+	credit := avRecord(&acc, BalanceCredit)
+	debit := avRecord(&acc, BalanceDebit)
 
 	require.Equal(t, BalanceAbsolute, absolute.balanceType, "absolute is the zero-value default")
 	require.Equal(t, BalanceCredit, credit.balanceType)
@@ -110,7 +119,7 @@ func flushRelDelta(vm *VersionMap, addr accounts.Address, ver Version, amount ui
 	vw.WriteHeader = WriteHeader{Address: addr, Path: ValuesPath, Version: ver}
 	acc := accounts.NewAccount()
 	acc.Balance = amount
-	vw.Val = accountValues{account: &acc, balanceType: bt}
+	vw.Val = avRecord(&acc, bt)
 	ws.SetAccountValues(addr, vw)
 	vm.FlushWrites(ws, true)
 }
@@ -123,7 +132,7 @@ func flushAbsAccount(vm *VersionMap, addr accounts.Address, ver Version, balance
 	vw.WriteHeader = WriteHeader{Address: addr, Path: ValuesPath, Version: ver}
 	acc := accounts.NewAccount()
 	acc.Balance = balance
-	vw.Val = accountValues{account: &acc, balanceType: BalanceAbsolute}
+	vw.Val = avRecord(&acc, BalanceAbsolute)
 	ws.SetAccountValues(addr, vw)
 	vm.FlushWrites(ws, true)
 }
@@ -193,7 +202,7 @@ func TestRelativeBalanceDelta_PausesOnEstimate(t *testing.T) {
 	vw.WriteHeader = WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 2}}
 	acc := accounts.NewAccount()
 	acc.Balance = *uint256.NewInt(10)
-	vw.Val = accountValues{account: &acc, balanceType: BalanceCredit}
+	vw.Val = avRecord(&acc, BalanceCredit)
 	ws.SetAccountValues(addr, vw)
 	vm.FlushWrites(ws, false) // Estimate
 
