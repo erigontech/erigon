@@ -176,7 +176,7 @@ func stageDatadir(ctx context.Context, source, dest, mdbxCopy string) error {
 		if err := os.Mkdir(dst, 0o755); err != nil {
 			return err
 		}
-		cmd := exec.CommandContext(ctx, mdbxCopy, "-c", src, filepath.Join(dst, "mdbx.dat"))
+		cmd := exec.CommandContext(ctx, mdbxCopy, "-c", src, filepath.Join(dst, "mdbx.dat")) //nolint:gosec
 		if output, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("copy %s: %w: %s", subdir, err, output)
 		}
