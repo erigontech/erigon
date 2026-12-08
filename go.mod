@@ -15,7 +15,7 @@ require (
 	github.com/FastFilter/xorfilter v0.5.1
 	github.com/Masterminds/sprig/v3 v3.3.0
 	github.com/OffchainLabs/go-bitfield v0.0.0-20261020212435-260d98aec40c
-	github.com/RoaringBitmap/roaring/v2 v2.30.0
+	github.com/RoaringBitmap/roaring/v2 v2.33.3
 	github.com/anacrolix/chansync v0.8.0
 	github.com/anacrolix/envpprof v1.5.0
 	github.com/anacrolix/generics v0.2.0

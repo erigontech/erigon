@@ -354,6 +354,11 @@ type InvertedIndexBufferedWriter struct {
 	stepSize   uint64
 	txNumBytes [8]byte
 	name       kv.InvertedIdx
+
+	arm      iiArm
+	group    *iiGroup
+	groupRAM uint64
+	collects uint64 // etl Collect calls, read by benchmarks
 }
 
 // loadFunc - is analog of etl.Identity, but it signaling to etl - use .Put instead of .AppendDup - to allow duplicates
@@ -364,6 +369,9 @@ func loadFunc(k, v []byte, table etl.CurrentTableReader, next etl.LoadNextFunc) 
 
 // Add - !NotThreadSafe. Must use WalRLock/BatchHistoryWriteEnd
 func (w *InvertedIndexBufferedWriter) Add(key []byte, txNum uint64) error {
+	if w.arm != iiArmMain && !w.discard {
+		return w.addGrouped(key, txNum)
+	}
 	return w.add(key, key, txNum)
 }
 
@@ -372,7 +380,7 @@ func (w *InvertedIndexBufferedWriter) add(key, indexKey []byte, txNum uint64) er
 		return nil
 	}
 	binary.BigEndian.PutUint64(w.txNumBytes[:], txNum)
-
+	w.collects += 2
 	if err := w.keysCollector().Collect(w.txNumBytes[:], key); err != nil {
 		return err
 	}
@@ -385,6 +393,15 @@ func (w *InvertedIndexBufferedWriter) add(key, indexKey []byte, txNum uint64) er
 func (w *InvertedIndexBufferedWriter) Flush(ctx context.Context, tx kv.RwTx) error {
 	if w.discard {
 		return nil
+	}
+	if w.group != nil && !w.group.empty() {
+		if w.index != nil || w.indexKeys != nil {
+			if err := w.spillGroup(); err != nil {
+				return err
+			}
+		} else if err := w.flushGroup(ctx, tx); err != nil {
+			return err
+		}
 	}
 	if w.index != nil {
 		if err := w.flushIndex(ctx, tx); err != nil {
@@ -479,7 +496,7 @@ func (w *InvertedIndexBufferedWriter) close() {
 
 func (w *InvertedIndexBufferedWriter) detach() *InvertedIndexBufferedWriter {
 	detached := *w
-	w.index, w.indexKeys = nil, nil
+	w.index, w.indexKeys, w.group = nil, nil, nil
 	return &detached
 }
 
@@ -503,6 +520,8 @@ func (iit *InvertedIndexRoTx) newWriter(db kv.RoDB, tmpdir string, discard bool)
 		stepSize:          iit.stepSize,
 		indexKeysTable:    iit.ii.KeysTable,
 		indexTable:        iit.ii.ValuesTable,
+		arm:               iiWriterArm,
+		groupRAM:          iiGroupRAM,
 	}
 	return w
 }
