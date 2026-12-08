@@ -337,9 +337,9 @@ func TestTraceBlockErrors(t *testing.T) {
 }
 
 // TestTraceBlockBeforeMerge traces blocks of a London proof-of-work chain whose merge is set at block 3 and at a
-// far time. A block before both is traced as on a node that imported it, with its number, the absence of the
-// Cancun fields, its gas limit and its transaction count checked; a block at either must pass the proof-of-stake
-// header rules.
+// far time. A block before both is traced as on a node that imported it, with the proof-of-work header rules but
+// the difficulty and seal and its transaction count checked; a block at either must pass the proof-of-stake header
+// rules.
 func TestTraceBlockBeforeMerge(t *testing.T) {
 	cfg := mergeHeightChainConfig(3)
 	cfg.LondonBlock = common.NewUint64(0)
@@ -384,6 +384,9 @@ func TestTraceBlockBeforeMerge(t *testing.T) {
 			h.WithdrawalsHash, h.BlobGasUsed, h.ExcessBlobGas = &empty.RootHash, new(uint64), new(uint64(math.MaxUint64))
 		}), "invalid blobGasUsed before fork"},
 		{"gas limit off the parent's", api, withHeader(func(h *types.Header) { h.GasLimit = 2 * parentGas }), fmt.Sprintf("invalid gas limit: have %d, want %d +-= %d", 2*parentGas, parentGas, parentGas/1024-1)},
+		{"baseFee missing", api, withHeader(func(h *types.Header) { h.BaseFee = nil }), "header is missing baseFee"},
+		{"baseFee zero", api, withHeader(func(h *types.Header) { h.BaseFee = new(uint256.Int) }), fmt.Sprintf("invalid baseFee: have 0, want %s", block.BaseFee())},
+		{"time of the parent", api, withHeader(func(h *types.Header) { h.Time = pack.Blocks[0].Time() }), "timestamp older than parent"},
 		{"time of the merge", api, withHeader(func(h *types.Header) { h.Time = 1 << 40 }), "invalid difficulty"},
 		{"block of the merge", newDebugApiForTest(stored), rawBlock(t, pack.Blocks[2]), "invalid difficulty"},
 	} {
@@ -392,6 +395,63 @@ func TestTraceBlockBeforeMerge(t *testing.T) {
 			stream := jsonstream.New(&buf)
 			err := tc.api.TraceBlock(m.Ctx, tc.encodedBlock, nil, stream)
 			require.ErrorContains(t, err, tc.want)
+			var rpcErr rpc.Error
+			require.ErrorAs(t, err, &rpcErr)
+			require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+			require.NoError(t, stream.Flush())
+			require.Empty(t, buf.Bytes())
+		})
+	}
+}
+
+// TestTraceBlockAfterTerminalDifficulty traces blocks of a chain whose merge is set by its terminal total difficulty
+// only, so the configuration marks a block as merged only from Shanghai on. Block 1 is the first proof-of-stake
+// block, block 2 comes before Shanghai and block 3 after it; each is traced as on a node that imported it. A block
+// on a proof-of-stake parent must pass the proof-of-stake header rules whatever its time.
+func TestTraceBlockAfterTerminalDifficulty(t *testing.T) {
+	cfg := chain.TestChainBerlinConfig.Copy()
+	cfg.LondonBlock = common.NewUint64(0)
+	cfg.TerminalTotalDifficulty, cfg.TerminalTotalDifficultyPassed = uint256.NewInt(1), true
+	cfg.ShanghaiTime = common.NewUint64(25)
+	genesis := &types.Genesis{Config: cfg, Alloc: types.GenesisAlloc{testAddr: {Balance: big.NewInt(common.Ether)}}, Difficulty: uint256.NewInt(1)}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(testKey))
+	stored := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(testKey))
+	signer := types.LatestSignerForChainID(nil)
+	pack, err := m.GenerateChain(3, func(_ int, b *blockgen.BlockGen) {
+		txn, err := types.SignTx(types.NewTransaction(b.TxNonce(testAddr), common.Address{1}, uint256.NewInt(1), params.TxGas, uint256.NewInt(2*params.InitialBaseFee), nil), *signer, testKey)
+		require.NoError(t, err)
+		b.AddTx(txn)
+	})
+	require.NoError(t, err)
+	require.NoError(t, stored.InsertChain(pack))
+	storedAPI, api := newDebugApiForTest(stored), newDebugApiForTest(m)
+	for i, block := range pack.Blocks {
+		require.True(t, block.HeaderNoCopy().Difficulty.IsZero(), i)
+		require.Equal(t, i == 2, cfg.IsShanghai(block.Time()), i)
+		want := traceOutput(t, func(s *jsonstream.Stream) error { return storedAPI.TraceBlockByHash(stored.Ctx, block.Hash(), nil, s) })
+		require.Equal(t, want, traceOutput(t, func(s *jsonstream.Stream) error { return api.TraceBlock(m.Ctx, rawBlock(t, block), nil, s) }), i)
+		require.NoError(t, m.InsertChain(pack.Slice(i, i+1)))
+	}
+
+	withHeader := func(block *types.Block, change func(*types.Header)) hexutil.Bytes {
+		header := types.CopyHeader(block.HeaderNoCopy())
+		change(header)
+		return rawBlock(t, block.WithSeal(header))
+	}
+	for _, tc := range []struct {
+		name         string
+		encodedBlock hexutil.Bytes
+		want         string
+	}{
+		{"difficulty before Shanghai", withHeader(pack.Blocks[1], func(h *types.Header) { h.Difficulty.SetUint64(1) }), "invalid difficulty"},
+		// Without the check it is traced with the rules before Shanghai on the state after it.
+		{"time before the parent's", withHeader(pack.Blocks[2], func(h *types.Header) { h.Time = 1 }), "timestamp older than parent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			stream := jsonstream.New(&buf)
+			err := api.TraceBlock(m.Ctx, tc.encodedBlock, nil, stream)
+			require.EqualError(t, err, tc.want)
 			var rpcErr rpc.Error
 			require.ErrorAs(t, err, &rpcErr)
 			require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())

@@ -28,13 +28,14 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/consensuschain"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/misc"
-	protocolrules "github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/state"
@@ -171,10 +172,9 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, encodedBlock hexutil.By
 	if parentNum == 0 && chainConfig.Aura != nil {
 		return &rpc.InvalidParamsError{Message: "block 1 of an AuRa chain is traceable only as the stored canonical block"}
 	}
-	// From the merge on the header must pass the proof-of-stake header rules on its parent, as in newPayload: the
-	// engine's own check also reads the parent's total difficulty, which nodes prune. Before it only what the trace
-	// relies on is checked: the number places the state reader, the block context reads no blob gas price, and the
-	// gas limit bounds the work of the transactions.
+	// From the merge on, and on a proof-of-stake parent, the header must pass the proof-of-stake header rules on
+	// its parent, as in newPayload; before it the proof-of-work rules but the difficulty and seal. The engine's own
+	// check also reads the parent's total difficulty, which nodes prune.
 	parent, err := api._blockReader.Header(ctx, tx, parentHash, parentNum)
 	if err != nil {
 		return err
@@ -182,11 +182,9 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, encodedBlock hexutil.By
 	if parent == nil {
 		return fmt.Errorf("parent header %d not found", parentNum)
 	}
-	if chainConfig.IsPostMerge(parentNum+1, header.Time) {
+	if parent.Difficulty.IsZero() || chainConfig.IsPostMerge(parentNum+1, header.Time) {
 		err = merge.VerifyHeaderWithParent(chainConfig, header, parent)
-	} else if header.Number.CmpUint64(parentNum+1) != 0 {
-		err = protocolrules.ErrInvalidNumber
-	} else if err = misc.VerifyAbsenceOfCancunHeaderFields(header); err == nil {
+	} else if err = ethash.VerifyHeaderBasics(consensuschain.NewReader(chainConfig, tx, api._blockReader, nil), header, parent, false); err == nil {
 		err = misc.VerifyParentGasLimit(chainConfig, parent, header)
 	}
 	if err != nil {

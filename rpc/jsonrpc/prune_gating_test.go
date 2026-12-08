@@ -325,9 +325,22 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 		if err := rlp.DecodeBytes(rawParent, &parent); err != nil {
 			return nil, err
 		}
-		// Past the merge height the header must pass the proof-of-stake header rules on its parent, which is before
-		// London.
-		raw, err := rlp.EncodeToBytes(types.NewBlockWithHeader(&types.Header{ParentHash: ref.hash, UncleHash: empty.UncleHash, Number: *uint256.NewInt(ref.num + 1), GasLimit: parent.GasLimit, Time: parent.Time + 1, BaseFee: uint256.NewInt(params.InitialBaseFee)}, nil))
+		tx, err := apis.debug.db.BeginTemporalRo(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		chainConfig, err := apis.debug.chainConfig(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		header := &types.Header{ParentHash: ref.hash, UncleHash: empty.UncleHash, Number: *uint256.NewInt(ref.num + 1), GasLimit: parent.GasLimit, Time: parent.Time + 1}
+		// The parent is before London, so the header has no base fee, but past the merge height it must pass the
+		// proof-of-stake header rules, which want one.
+		if chainConfig.IsPostMerge(ref.num+1, header.Time) {
+			header.BaseFee = uint256.NewInt(params.InitialBaseFee)
+		}
+		raw, err := rlp.EncodeToBytes(types.NewBlockWithHeader(header, nil))
 		if err != nil {
 			return nil, err
 		}
