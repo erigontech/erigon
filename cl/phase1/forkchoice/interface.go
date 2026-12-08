@@ -55,6 +55,7 @@ type ForkChoiceStorageReader interface {
 	HeadStateHasTargetShuffling(headState *state.CachingBeaconState, headRoot common.Hash, target solid.Checkpoint) bool
 	TargetBeaconCommittee(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error)
 	HighestSeen() uint64
+	StallObserved(currentSlot uint64) bool
 	HasImportedDescendantAfter(root common.Hash, slot uint64) bool
 	BlockProcessing() bool
 	PayloadImportInProgress(slot uint64) bool
