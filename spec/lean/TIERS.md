@@ -246,6 +246,48 @@ what lets a node serve history it does not hold, and it is also what lets a
 pruned node answer an old query at all — by descending, rather than by
 declaring the answer absent.
 
+### The local tier is a cache, and promotion is what cashes availability in
+
+This is why promotion and caching are the right frame rather than a later
+feature. If a domain only has to be *available*, then local residency is a
+**cache decision**, not a correctness requirement — and promotion is the
+mechanism that turns availability into an answer. Without fetch-on-demand there
+is no way to spend latency instead of failing, so the system is forced back to
+insisting on residency.
+
+Read that way, the operations already have standard names:
+
+| Archive operation | Cache operation |
+| --- | --- |
+| retire blocks or history into files | write-back, then evict the hot copy |
+| prune | eviction |
+| download | admission, filling a line from the backing store |
+| fill the state cache | admission into a nearer level |
+| merge | compaction |
+| demote on reorg | invalidation, because the backing store changed |
+| the visible file set | the cache directory |
+
+That last row is the category error behind six fixes. A directory that cannot
+find a line should produce a **miss**, to be served by descending. Treating it
+as a cap on what the whole level may answer is treating a cache miss as a
+storage fault.
+
+And the findings of 2026-12-08 stop being six unrelated defects. They are the
+standard cache checklist, each item of which the archive currently gets wrong in
+one place:
+
+| Cache concern | Where it went wrong |
+| --- | --- |
+| one filler per line | retire and the downloader both filled one coordinate |
+| coherence of a line's parts | a primary of one generation beside an accessor of another |
+| miss distinguished from a stored empty value | a collapsed level returned zero-length code |
+| invalidation follows the backing store | promotion admits on a frontier that may lower |
+| a directory miss is not a fault | an incomplete list capped the level |
+| admission needs an owner | nothing decides whether retire or the downloader fills |
+
+Borrowing the vocabulary is not cosmetic. It brings a checklist that is already
+complete, instead of discovering each item from a soak failure.
+
 ## Availability is a different axis from canonicity
 
 Once the coldest tier is something you read from, "is this available?" becomes a
