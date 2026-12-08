@@ -22,7 +22,7 @@ func TestNewPayloadV5ChecksCommittedNonceOnRetry(t *testing.T) {
 	for _, want := range []engine_types.EngineStatus{engine_types.ValidStatus, engine_types.InvalidStatus} {
 		t.Run(string(want), func(t *testing.T) {
 			changeNonce := want == engine_types.InvalidStatus
-			genesis, block, finishedRetries := stagedsync.NewBALRetryBlock(t, changeNonce)
+			genesis, block, ranAfterForcedRetries := stagedsync.NewBALRetryBlock(t, changeNonce)
 			m := execmoduletester.New(t,
 				execmoduletester.WithGenesisSpec(genesis),
 				execmoduletester.WithoutSystemContracts(),
@@ -44,7 +44,7 @@ func TestNewPayloadV5ChecksCommittedNonceOnRetry(t *testing.T) {
 			var status engine_types.PayloadStatus
 			require.NoError(t, client.CallContext(ctx, &status, "engine_newPayloadV5", payload, []common.Hash{}, block.HeaderNoCopy().ParentBeaconBlockRoot, []hexutil.Bytes{}))
 			require.Equal(t, want, status.Status)
-			require.Equal(t, !changeNonce, finishedRetries(), "only the valid block should finish the retry")
+			require.Equal(t, !changeNonce, ranAfterForcedRetries(), "the last transaction should run past the forced retries only in the control case")
 		})
 	}
 }

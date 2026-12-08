@@ -76,9 +76,8 @@ const (
 	resumeBALStepSize = uint64(4)
 )
 
-// resumePoint is how far into block 1 the state is committed when execution
-// starts: the number of access indices already applied, or -1 for a run from
-// the block's start.
+// resumePoint is the last block access index included in the checkpoint.
+// At -1, execution starts before block initialization. At 0, initialization is complete.
 type resumePoint int
 
 const (
@@ -565,7 +564,7 @@ func (fx *resumeBALFixture) retryAfterNonceWrite(t *testing.T, changeNonce bool)
 	retryingTx := len(fx.block.Transactions()) - 1
 	writerTx := retryingTx - 1
 	sender := accounts.InternAddress(fx.senders[writerTx])
-	var finished atomic.Bool
+	var ranAfterForcedRetries atomic.Bool
 	poolOnResult = func(r *exec.TxResult) {
 		if changeNonce && r.TxIndex == writerTx {
 			if nonce, ok := r.TxOut.GetNonce(sender); ok {
@@ -580,13 +579,17 @@ func (fx *resumeBALFixture) retryAfterNonceWrite(t *testing.T, changeNonce bool)
 		if int(r.Incarnation) < poolNamedReruns+2 {
 			r.Dep = writerTx
 		} else {
-			finished.Store(true)
+			ranAfterForcedRetries.Store(true)
 		}
 	}
 	t.Cleanup(func() { poolOnResult = nil })
-	return finished.Load
+	return ranAfterForcedRetries.Load
 }
 
+// NewBALRetryBlock returns the genesis spec and a valid block. A worker hook
+// forces the last transaction to retry. If changeNonce is true, the hook also
+// changes its predecessor's nonce write in the worker result. The returned
+// function reports whether the last transaction ran again after the forced retries.
 func NewBALRetryBlock(t *testing.T, changeNonce bool) (*types.Genesis, *types.Block, func() bool) {
 	t.Helper()
 	fx := newResumeBALFixture(t)
@@ -600,16 +603,16 @@ func TestResumedBlockChecksCommittedNonceOnRetry(t *testing.T) {
 	for _, point := range []resumePoint{afterBlockInit, afterTx0, afterTx1} {
 		for _, changeNonce := range []bool{false, true} {
 			t.Run(fmt.Sprintf("resume=%d/changeNonce=%t", point, changeNonce), func(t *testing.T) {
-				finishedRetries := fx.retryAfterNonceWrite(t, changeNonce)
+				ranAfterForcedRetries := fx.retryAfterNonceWrite(t, changeNonce)
 				verdict, err := fx.exec(t, fx.block, point)
 				require.NoError(t, err)
 				if changeNonce && point < afterWriter {
 					require.NotNil(t, verdict)
 					require.ErrorIs(t, verdict, rules.ErrInvalidBlock)
-					require.False(t, finishedRetries(), "the nonce mismatch must stop tx %d during its retries", retryingTx)
+					require.False(t, ranAfterForcedRetries(), "the nonce mismatch must stop tx %d during the forced retries", retryingTx)
 				} else {
 					require.Nil(t, verdict)
-					require.True(t, finishedRetries(), "tx %d must finish its retries", retryingTx)
+					require.True(t, ranAfterForcedRetries(), "tx %d must run again after the forced retries", retryingTx)
 				}
 			})
 		}

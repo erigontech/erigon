@@ -178,7 +178,8 @@ func (pt *poolTask) sendOperational(p *taskPool, err error) {
 
 func (pt *poolTask) bumpInc(p *taskPool) bool {
 	be, tv := pt.be, pt.tv
-	// The prefix is immutable after the first run against it, so check it once before retrying.
+	// Check predecessor nonce writes on the first retry after a run that began
+	// with all predecessors committed. Later retries see the same writes.
 	if pt.finalRuns == 1 {
 		if err := be.checkCommittedBALNonces(tv); err != nil {
 			pt.send(p, &exec.TxResult{TxTask: tv, Err: err})
@@ -334,7 +335,9 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	return pt.settle(p, result, target)
 }
 
-// Only the prefix executed by this block executor has finalized write sets.
+// checkCommittedBALNonces compares nonce changes in the block access list with
+// writes from earlier tasks in this run. On resume, the checkpoint includes
+// the effects of older tasks, and this executor has no write sets for them.
 func (be *blockExecutor) checkCommittedBALNonces(reader *exec.TxTask) error {
 	h := reader.Header
 	if be.balSidecar == nil || h == nil || h.BlockAccessListHash == nil || !reader.Config.IsAmsterdam(h.Time) {

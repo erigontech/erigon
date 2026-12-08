@@ -148,10 +148,10 @@ func TestPoolReadTxsBoundedByWorkers(t *testing.T) {
 	require.LessOrEqual(t, opens, int64(workers+1), "pool opened more read txs than it has workers (%d txs in the block)", len(b.Transactions()))
 }
 
-// A task's first poolNamedReruns re-runs wait for their named writer; every later re-run
-// waits for the predecessor to commit and so reads committed state: a tx runs at most
-// poolNamedReruns+2 times, however long the dependent chain. A re-run that never waits for
-// the predecessor scales with the chain towards the incarnation limit (tasks+8) and fails the block.
+// In this dependency chain, each transaction can finish once its predecessor
+// commits. The initial run, up to poolNamedReruns retries waiting for named
+// writers, and one run after commit give a bound of poolNamedReruns+2 runs per
+// transaction. Exceeding the separate incarnation limit returns an operational error.
 func TestPoolDependencyChainRunsBoundedByNamedReruns(t *testing.T) {
 	fx := counterChainFixture(t, poolTestTxs)
 	for _, workers := range []string{"4", "16"} {
