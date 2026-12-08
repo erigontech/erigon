@@ -128,7 +128,7 @@ func (f *ForkChoiceStore) HeadStateHasTargetShuffling(headState *state.CachingBe
 // TargetBeaconCommittee returns a committee from the target checkpoint state.
 // claimBuild is called only by the caller that starts an uncached build, and a false result refuses the build.
 func (f *ForkChoiceStore) TargetBeaconCommittee(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error) {
-	targetState, err := f.targetCheckpointState(target, slot, claimBuild)
+	targetState, err := f.targetCheckpointState(target, claimBuild)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -145,7 +145,14 @@ type targetStateBuild struct {
 	err   error
 }
 
-func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, slot uint64, claimBuild func() bool) (*checkpointState, error) {
+func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBuild func() bool) (*checkpointState, error) {
+	header, ok := f.forkGraph.GetHeader(target.Root)
+	if !ok {
+		return nil, errors.New("target checkpoint block does not exist")
+	}
+	if target.Epoch > StallHorizonEpoch(header.Slot/f.beaconCfg.SlotsPerEpoch) {
+		return nil, errors.New("target checkpoint block is too old")
+	}
 	if cached, ok := f.checkpointStates.Load(target); ok {
 		return cached.(*checkpointState), nil
 	}
@@ -180,18 +187,11 @@ func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, slot ui
 		f.targetStateBuildsMu.Unlock()
 		close(build.done)
 	}()
-	build.state, build.err = f.buildTargetCheckpointState(target, slot)
+	build.state, build.err = f.buildTargetCheckpointState(target)
 	return build.state, build.err
 }
 
-func (f *ForkChoiceStore) buildTargetCheckpointState(target solid.Checkpoint, slot uint64) (*checkpointState, error) {
-	header, ok := f.forkGraph.GetHeader(target.Root)
-	if !ok {
-		return nil, errors.New("target checkpoint block does not exist")
-	}
-	if header.Slot+maxTargetCheckpointBlockAge*f.beaconCfg.SlotsPerEpoch < slot {
-		return nil, errors.New("target checkpoint block is too old")
-	}
+func (f *ForkChoiceStore) buildTargetCheckpointState(target solid.Checkpoint) (*checkpointState, error) {
 	if finalized, ok := f.finalizedCheckpoint.Load().(solid.Checkpoint); ok &&
 		f.Ancestor(target.Root, finalized.Epoch*f.beaconCfg.SlotsPerEpoch).Root != finalized.Root {
 		return nil, errors.New("target checkpoint does not descend from finalized checkpoint")

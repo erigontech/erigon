@@ -63,25 +63,22 @@ type seenAggregateIndex struct {
 	index uint64
 }
 
-// seenAggregatorEpochs is how many target epochs seenAggregators keeps: validationEpochRange admits the previous
-// epoch of the head through two epochs past it, so four epochs hold every key it can admit.
-const seenAggregatorEpochs = 4
-
 // seenAggregators records, per target epoch, the root of the first valid aggregate of each aggregator. It keeps the
-// newest seenAggregatorEpochs epochs; an aggregate for an older epoch is never the first one. Keys are added only for
-// aggregates whose signatures verified, so an epoch holds at most one key per validator.
+// newest epochs that the gossip slot window can admit; an aggregate for an older epoch is never the first one. Keys are
+// added only for aggregates whose signatures verified, so an epoch holds at most one key per validator.
 type seenAggregators struct {
 	mu       sync.RWMutex
 	byEpoch  map[uint64]map[uint64]common.Hash // target epoch -> aggregator index -> aggregate root
 	maxEpoch uint64
+	epochs   uint64
 }
 
-func newSeenAggregators() *seenAggregators {
-	return &seenAggregators{byEpoch: make(map[uint64]map[uint64]common.Hash)}
+func newSeenAggregators(epochs uint64) *seenAggregators {
+	return &seenAggregators{byEpoch: make(map[uint64]map[uint64]common.Hash), epochs: epochs}
 }
 
 func (s *seenAggregators) expired(epoch uint64) bool {
-	return s.maxEpoch >= seenAggregatorEpochs && epoch <= s.maxEpoch-seenAggregatorEpochs
+	return s.maxEpoch >= s.epochs && epoch <= s.maxEpoch-s.epochs
 }
 
 // peek returns the root recorded for the aggregator and epoch. An epoch older than the kept ones reports as seen with
@@ -158,7 +155,7 @@ func NewAggregateAndProofService(
 		opPool:                 opPool,
 		test:                   test,
 		batchSignatureVerifier: batchSignatureVerifier,
-		seenAggreatorIndexes:   newSeenAggregators(),
+		seenAggreatorIndexes:   newSeenAggregators(validatorVoteEpochs(beaconCfg, netCfg)),
 		targetStateBuildClaims: newTargetStateBuildClaims(),
 		enableFastConfirmation: enableFastConfirmation,
 		awaitingBlock: newBlockArrivalQueue(
@@ -313,16 +310,16 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		attestingIndices []uint64
 		seenIndex        seenAggregateIndex
 	)
-	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+	currentSlot := a.ethClock.GetCurrentSlot()
+	if err := a.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 		// If our head state is too far from the aggregate's epoch, committee
 		// computations will use a stale RANDAO mix and produce wrong results.
 		// Note: uses epoch (from slot), not target.Epoch, so malformed messages
 		// with wrong target.Epoch still reach the reject check below.
 		// Use the wall-clock slot and highest seen slot to widen the accepted epoch
 		// window when the head state lags.
-		prevEpoch, currEpoch := validationEpochRange(headState, a.forkchoiceStore.HighestSeen(), a.ethClock.GetCurrentSlot(), a.beaconCfg.SlotsPerEpoch)
-		if epoch < prevEpoch || epoch > currEpoch {
-			return fmt.Errorf("%w: epoch outside validation range: %d (prev=%d, curr=%d)", ErrIgnore, epoch, prevEpoch, currEpoch)
+		if maxEpoch := validationEpochBound(headState, headRoot, a.syncedDataManager, a.forkchoiceStore, currentSlot, slot); epoch > maxEpoch {
+			return fmt.Errorf("%w: epoch outside validation range: %d (horizon=%d)", ErrIgnore, epoch, maxEpoch)
 		}
 		return nil
 	}); err != nil {

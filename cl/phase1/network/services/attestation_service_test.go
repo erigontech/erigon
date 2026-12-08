@@ -102,6 +102,7 @@ func (t *attestationTestSuite) SetupTest() {
 	_, st, _ := tests.GetBellatrixRandom()
 	t.syncedData = synced_data.NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
 	t.Require().NoError(t.syncedData.OnHeadState(st))
+	t.syncedData.(*synced_data.SyncedDataManager).OnSelectedHead(t.syncedData.HeadRoot(), t.syncedData.HeadSlot())
 	t.aggregationPool = mockAggregation.NewMockAggregationPool(t.gomockCtrl)
 	t.ethClock = eth_clock.NewMockEthereumClock(t.gomockCtrl)
 	t.latestSlot = math.MaxUint64
@@ -955,7 +956,7 @@ func (t *attestationTestSuite) TestAttestationProcessMessageAllowsNextEpochWhenC
 	t.Require().NoError(err)
 }
 
-func (t *attestationTestSuite) TestAttestationProcessMessageAllowsSecondEpochWhenNoLaterBlockSeen() {
+func (t *attestationTestSuite) TestAttestationProcessMessageWidensEpochRangeForLagAndStall() {
 	computeCommitteeCountPerSlot = func(_ abstract.BeaconStateReader, _, _ uint64) uint64 {
 		return 8
 	}
@@ -1003,16 +1004,20 @@ func (t *attestationTestSuite) TestAttestationProcessMessageAllowsSecondEpochWhe
 	thirdEpochAtt := *att
 	thirdEpochAtt.Data = &thirdEpochAttData
 
+	t.mockForkChoice.Ancestors[thirdEpochSlot] = forkchoice.ForkChoiceNode{Root: thirdEpochAttData.Target.Root}
+	t.aggregationPool.EXPECT().AddVerifiedAttestation(&thirdEpochAtt, gomock.Any()).Return(nil).Times(1)
 	t.ethClock.EXPECT().GetEpochAtSlot(thirdEpochSlot).Return(thirdEpoch).Times(1)
 	t.ethClock.EXPECT().GetCurrentSlot().Return(thirdEpochSlot).Times(1)
 	t.mockForkChoice.HighestSeenVal = mockSlot
+	t.mockForkChoice.StallObservedVal = true
 	err = t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
 		Attestation:      &thirdEpochAtt,
 		ImmediateProcess: true,
 	})
-	t.Require().Error(err)
-	t.Require().Contains(err.Error(), "too far from attestation epoch")
+	t.Require().NoError(err)
 
+	// Without the stall signal, a block seen past the head slot still caps the range at head epoch + 1.
+	t.mockForkChoice.StallObservedVal = false
 	t.ethClock.EXPECT().GetEpochAtSlot(secondEpochSlot).Return(secondEpoch).Times(1)
 	t.ethClock.EXPECT().GetCurrentSlot().Return(secondEpochSlot).Times(1)
 	t.mockForkChoice.HighestSeenVal = mockSlot + 1
@@ -1022,6 +1027,34 @@ func (t *attestationTestSuite) TestAttestationProcessMessageAllowsSecondEpochWhe
 	})
 	t.Require().Error(err)
 	t.Require().Contains(err.Error(), "too far from attestation epoch")
+
+	// A submission that skips the gossip gate must not widen the range for a published state that is not the
+	// selected head.
+	t.mockForkChoice.StallObservedVal = true
+	t.syncedData.(*synced_data.SyncedDataManager).OnSelectedHead(common.Hash{0xde, 0xad}, t.syncedData.HeadSlot())
+	t.ethClock.EXPECT().GetEpochAtSlot(secondEpochSlot).Return(secondEpoch).Times(1)
+	t.ethClock.EXPECT().GetCurrentSlot().Return(secondEpochSlot).Times(1)
+	err = t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		Attestation:      &secondEpochAtt,
+		ImmediateProcess: true,
+	})
+	t.Require().Error(err)
+	t.Require().Contains(err.Error(), "too far from attestation epoch")
+
+	// An orphaned block keeps HighestSeen above the head slot for the whole stall; the selected head still widens
+	// the range up to the horizon.
+	t.syncedData.(*synced_data.SyncedDataManager).OnSelectedHead(t.syncedData.HeadRoot(), t.syncedData.HeadSlot())
+	orphanAtt := *att
+	orphanAtt.Data = &secondEpochAttData
+	orphanAtt.AggregationBits = solid.BitlistFromBytes([]byte{0b00000010, 1}, 2048)
+	t.ethClock.EXPECT().GetEpochAtSlot(secondEpochSlot).Return(secondEpoch).Times(1)
+	t.ethClock.EXPECT().GetCurrentSlot().Return(secondEpochSlot).Times(1)
+	t.aggregationPool.EXPECT().AddVerifiedAttestation(&orphanAtt, gomock.Any()).Return(nil).Times(1)
+	err = t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		Attestation:      &orphanAtt,
+		ImmediateProcess: true,
+	})
+	t.Require().NoError(err)
 }
 
 // The head state can still carry the previous fork when the attestation targets the first epoch of a new one.

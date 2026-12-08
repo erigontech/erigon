@@ -48,20 +48,30 @@ var (
 	computeCommitteeCountPerSlot = subnets.ComputeCommitteeCountPerSlot
 )
 
-func validationEpochRange(headState *state.CachingBeaconState, highestSeenSlot, currentSlot, slotsPerEpoch uint64) (uint64, uint64) {
+// maxValidationEpoch is the newest epoch whose shuffling the head state's own RANDAO mix serves. The older edge is
+// the shared gossip slot window, which already ran, and a target checkpoint state serves the epochs it admits.
+func maxValidationEpoch(headState *state.CachingBeaconState, highestSeenSlot, currentSlot uint64, stallApplies bool) uint64 {
 	headEpoch := state.Epoch(headState)
 	currEpoch := headEpoch
-	if currentSlot < highestSeenSlot {
-		currentSlot = highestSeenSlot
-	}
-	if currentSlot/slotsPerEpoch > headEpoch {
+	clockEpoch := max(currentSlot, highestSeenSlot) / headState.BeaconConfig().SlotsPerEpoch
+	if clockEpoch > headEpoch {
 		currEpoch = headEpoch + 1
 	}
-	// Shuffling for headEpoch+2 uses the head epoch's final RANDAO mix, provided no later block has been seen.
-	if currentSlot/slotsPerEpoch > headEpoch+1 && highestSeenSlot <= headState.Slot() {
+	// Shuffling for headEpoch+2 uses the head epoch's final RANDAO mix, provided no later block has been selected; a
+	// block that lost fork choice can still hold HighestSeen above the head for the whole stall.
+	if clockEpoch > headEpoch+1 && (stallApplies || highestSeenSlot <= headState.Slot()) {
 		currEpoch = headEpoch + 2
+		if stallApplies {
+			currEpoch = forkchoice.StallHorizonEpoch(headEpoch)
+		}
 	}
-	return state.PreviousEpoch(headState), currEpoch
+	return currEpoch
+}
+
+func validationEpochBound(headState *state.CachingBeaconState, headRoot common.Hash, syncedData synced_data.SyncedData, fc forkchoice.ForkChoiceStorage, currentSlot, slot uint64) uint64 {
+	selectedRoot, _, ok := syncedData.SelectedHead()
+	stallApplies := ok && selectedRoot == headRoot && fc.StallObserved(currentSlot)
+	return maxValidationEpoch(headState, fc.HighestSeen(), max(currentSlot, slot), stallApplies)
 }
 
 // inGossipSlotWindow applies the [IGNORE] slot window that beacon_attestation_{subnet_id} and beacon_aggregate_and_proof
@@ -328,13 +338,13 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		return errors.New("epoch mismatch")
 	}
 
-	if err := s.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+	if err := s.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 		// If our head state is too far from the attestation epoch, committee
 		// computations will use a stale RANDAO mix and produce wrong results.
-		prevEpoch, currEpoch := validationEpochRange(headState, s.forkchoiceStore.HighestSeen(), s.ethClock.GetCurrentSlot(), s.beaconCfg.SlotsPerEpoch)
-		if attEpoch < prevEpoch || attEpoch > currEpoch {
-			return fmt.Errorf("head epoch %d too far from attestation epoch %d (prev=%d, curr=%d): %w",
-				state.Epoch(headState), attEpoch, prevEpoch, currEpoch, ErrIgnore)
+		currentSlot := s.ethClock.GetCurrentSlot()
+		if maxEpoch := validationEpochBound(headState, headRoot, s.syncedDataManager, s.forkchoiceStore, currentSlot, slot); attEpoch > maxEpoch {
+			return fmt.Errorf("head epoch %d too far from attestation epoch %d (horizon=%d): %w",
+				state.Epoch(headState), attEpoch, maxEpoch, ErrIgnore)
 		}
 		return nil
 	}); err != nil {
