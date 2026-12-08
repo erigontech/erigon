@@ -23,13 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/race"
-	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
-	"github.com/erigontech/erigon/db/rawdb"
-	"github.com/erigontech/erigon/db/snaptype2"
-	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -42,17 +36,17 @@ func TestBodyRlpMatchesBodyEncoding(t *testing.T) {
 
 	cases := []struct {
 		name         string
-		read         func(*testing.T, *types.Body, bool) (rlp.RawValue, error)
+		fixture      func(testing.TB, *types.Body, bool) bodyRlpBenchmarkFixture
 		wrapped      bool
 		transactions types.Transactions
 		withdrawals  []*types.Withdrawal
 	}{
-		{name: "frozen-binary-nil", read: bodyRlpFromFrozen, wrapped: false, transactions: identityTxns, withdrawals: nil},
-		{name: "frozen-wrapped-empty", read: bodyRlpFromFrozen, wrapped: true, transactions: identityTxns, withdrawals: []*types.Withdrawal{}},
-		{name: "db-wrapped-non-empty", read: bodyRlpFromDB, wrapped: true, transactions: identityTxns, withdrawals: []*types.Withdrawal{withdrawal}},
-		{name: "db-binary-nil", read: bodyRlpFromDB, wrapped: false, transactions: identityTxns, withdrawals: nil},
-		{name: "frozen-zero", read: bodyRlpFromFrozen, wrapped: false, transactions: types.Transactions{}, withdrawals: []*types.Withdrawal{}},
-		{name: "db-zero", read: bodyRlpFromDB, wrapped: false, transactions: types.Transactions{}, withdrawals: nil},
+		{name: "frozen-binary-nil", fixture: newBodyRlpFrozenFixture, wrapped: false, transactions: identityTxns, withdrawals: nil},
+		{name: "frozen-wrapped-empty", fixture: newBodyRlpFrozenFixture, wrapped: true, transactions: identityTxns, withdrawals: []*types.Withdrawal{}},
+		{name: "db-wrapped-non-empty", fixture: newBodyRlpDBFixture, wrapped: true, transactions: identityTxns, withdrawals: []*types.Withdrawal{withdrawal}},
+		{name: "db-binary-nil", fixture: newBodyRlpDBFixture, wrapped: false, transactions: identityTxns, withdrawals: nil},
+		{name: "frozen-zero", fixture: newBodyRlpFrozenFixture, wrapped: false, transactions: types.Transactions{}, withdrawals: []*types.Withdrawal{}},
+		{name: "db-zero", fixture: newBodyRlpDBFixture, wrapped: false, transactions: types.Transactions{}, withdrawals: nil},
 	}
 
 	for _, tc := range cases {
@@ -61,7 +55,8 @@ func TestBodyRlpMatchesBodyEncoding(t *testing.T) {
 			want, err := rlp.EncodeToBytes(body)
 			require.NoError(t, err)
 
-			got, err := tc.read(t, body, tc.wrapped)
+			f := tc.fixture(t, body, tc.wrapped)
+			got, err := f.blockReader.BodyRlp(t.Context(), f.tx, common.Hash{}, f.height)
 			require.NoError(t, err)
 			require.Equal(t, want, []byte(got))
 		})
@@ -72,7 +67,7 @@ func TestBodyRlpAllocations(t *testing.T) {
 	txns := makeBodyRlpTransactions(t)
 	for _, tc := range bodyRlpBenchmarkCases {
 		t.Run(tc.name, func(t *testing.T) {
-			fixture := tc.fixture(t, txns)
+			fixture := tc.fixture(t, &types.Body{Transactions: txns}, tc.wrapped)
 			allocs := testing.AllocsPerRun(100, func() {
 				body, err := fixture.blockReader.BodyRlp(t.Context(), fixture.tx, common.Hash{}, fixture.height)
 				if err != nil {
@@ -87,54 +82,4 @@ func TestBodyRlpAllocations(t *testing.T) {
 			}
 		})
 	}
-}
-
-func bodyRlpFromFrozen(t *testing.T, body *types.Body, wrapped bool) (rlp.RawValue, error) {
-	t.Helper()
-	dirs := datadir.New(t.TempDir())
-	db := temporaltest.NewTestDB(t, dirs)
-	logger := log.New()
-	ver := version.V1_0
-
-	createTestSegmentFile(t, 1, 2, snaptype2.Enums.Headers, dirs.Snap, ver, logger)
-	createTestBodySegmentWithBody(t, 1, 2, dirs.Snap, ver, func(uint64) *types.BodyForStorage {
-		return &types.BodyForStorage{
-			BaseTxnID:   0,
-			TxCount:     types.TxCountToTxAmount(len(body.Transactions)),
-			Uncles:      body.Uncles,
-			Withdrawals: body.Withdrawals,
-		}
-	}, logger)
-	switch {
-	case len(body.Transactions) == 0:
-		createTestSegmentFile(t, 1, 2, snaptype2.Enums.Transactions, dirs.Snap, ver, logger)
-	case wrapped:
-		createTestStoredTxnSegment(t, 1, 2, dirs.Snap, ver, 1, body.Transactions, body.RawBody().Transactions, logger)
-	default:
-		createTestTxnSegment(t, 1, 2, dirs.Snap, ver, 1, body.Transactions, logger)
-	}
-
-	snapshots := db.(HasBlockFiles).DebugBlockFiles()
-	require.NoError(t, snapshots.OpenFolder())
-	blockReader := NewBlockReader(snapshots)
-	tx, err := db.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-
-	return blockReader.BodyRlp(t.Context(), tx, common.Hash{}, 1)
-}
-
-func bodyRlpFromDB(t *testing.T, body *types.Body, wrapped bool) (rlp.RawValue, error) {
-	t.Helper()
-	db, tx := temporaltest.NewTestTx(t)
-	blockHeight := uint64(1)
-	if wrapped {
-		require.NoError(t, rawdb.WriteBody(tx, common.Hash{}, blockHeight, body))
-	} else {
-		rawBody, bodyErr := body.BinaryRawBody()
-		require.NoError(t, bodyErr)
-		_, err := rawdb.WriteRawBody(tx, common.Hash{}, blockHeight, rawBody)
-		require.NoError(t, err)
-	}
-	return NewBlockReader(db.(HasBlockFiles).DebugBlockFiles()).BodyRlp(t.Context(), tx, common.Hash{}, blockHeight)
 }

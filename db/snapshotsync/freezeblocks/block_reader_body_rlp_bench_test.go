@@ -39,7 +39,7 @@ func BenchmarkBodyRlp(b *testing.B) {
 	txns := makeBodyRlpTransactions(b)
 	for _, tc := range bodyRlpBenchmarkCases {
 		b.Run(tc.name, func(b *testing.B) {
-			fixture := tc.fixture(b, txns)
+			fixture := tc.fixture(b, &types.Body{Transactions: txns}, tc.wrapped)
 
 			bodyRlp, err := fixture.blockReader.BodyRlp(b.Context(), fixture.tx, common.Hash{}, fixture.height)
 			require.NoError(b, err)
@@ -60,10 +60,11 @@ func BenchmarkBodyRlp(b *testing.B) {
 
 var bodyRlpBenchmarkCases = []struct {
 	name    string
-	fixture func(testing.TB, types.Transactions) bodyRlpBenchmarkFixture
+	fixture func(testing.TB, *types.Body, bool) bodyRlpBenchmarkFixture
+	wrapped bool
 }{
-	{name: "frozen", fixture: newBodyRlpFrozenFixture},
-	{name: "db", fixture: newBodyRlpDBFixture},
+	{name: "frozen", fixture: newBodyRlpFrozenFixture, wrapped: false},
+	{name: "db", fixture: newBodyRlpDBFixture, wrapped: true},
 }
 
 type bodyRlpBenchmarkFixture struct {
@@ -72,16 +73,30 @@ type bodyRlpBenchmarkFixture struct {
 	height      uint64
 }
 
-func newBodyRlpFrozenFixture(t testing.TB, txns types.Transactions) bodyRlpBenchmarkFixture {
+func newBodyRlpFrozenFixture(t testing.TB, body *types.Body, wrapped bool) bodyRlpBenchmarkFixture {
 	t.Helper()
 	dirs := datadir.New(t.TempDir())
 	db := temporaltest.NewTestDB(t, dirs)
 	logger := log.New()
 	ver := version.V1_0
 
-	createTestSegmentFile(t, 1, 1000, snaptype2.Enums.Headers, dirs.Snap, ver, logger)
-	createTestBodySegment(t, 1, 1000, dirs.Snap, ver, 0, map[uint64]uint32{1: types.TxCountToTxAmount(len(txns))}, logger)
-	createTestTxnSegment(t, 1, 1000, dirs.Snap, ver, 1, txns, logger)
+	createTestSegmentFile(t, 1, 2, snaptype2.Enums.Headers, dirs.Snap, ver, logger)
+	createTestBodySegmentWithBody(t, 1, 2, dirs.Snap, ver, func(uint64) *types.BodyForStorage {
+		return &types.BodyForStorage{
+			BaseTxnID:   0,
+			TxCount:     types.TxCountToTxAmount(len(body.Transactions)),
+			Uncles:      body.Uncles,
+			Withdrawals: body.Withdrawals,
+		}
+	}, logger)
+	switch {
+	case len(body.Transactions) == 0:
+		createTestSegmentFile(t, 1, 2, snaptype2.Enums.Transactions, dirs.Snap, ver, logger)
+	case wrapped:
+		createTestStoredTxnSegment(t, 1, 2, dirs.Snap, ver, 1, body.Transactions, body.RawBody().Transactions, logger)
+	default:
+		createTestTxnSegment(t, 1, 2, dirs.Snap, ver, 1, body.Transactions, logger)
+	}
 
 	snapshots := db.(HasBlockFiles).DebugBlockFiles()
 	require.NoError(t, snapshots.OpenFolder())
@@ -91,13 +106,21 @@ func newBodyRlpFrozenFixture(t testing.TB, txns types.Transactions) bodyRlpBench
 	return bodyRlpBenchmarkFixture{blockReader: NewBlockReader(snapshots), tx: tx, height: 1}
 }
 
-func newBodyRlpDBFixture(t testing.TB, txns types.Transactions) bodyRlpBenchmarkFixture {
+func newBodyRlpDBFixture(t testing.TB, body *types.Body, wrapped bool) bodyRlpBenchmarkFixture {
 	t.Helper()
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
-	blockHeight := uint64(1001)
+	blockHeight := uint64(1)
 
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return rawdb.WriteBody(tx, common.Hash{}, blockHeight, &types.Body{Transactions: txns})
+		if wrapped {
+			return rawdb.WriteBody(tx, common.Hash{}, blockHeight, body)
+		}
+		rawBody, err := body.BinaryRawBody()
+		if err != nil {
+			return err
+		}
+		_, err = rawdb.WriteRawBody(tx, common.Hash{}, blockHeight, rawBody)
+		return err
 	}))
 
 	tx, err := db.BeginTemporalRo(t.Context())
