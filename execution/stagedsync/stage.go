@@ -83,7 +83,7 @@ func (s *StageState) LogPrefix() string {
 }
 
 func (s *StageState) SyncMode() stages.Mode {
-	if s == nil {
+	if s == nil || s.State == nil {
 		return stages.ModeUnknown
 	}
 	return s.State.mode
@@ -107,6 +107,18 @@ func (s *StageState) ExecutionAt(db kv.Getter) (uint64, error) {
 	execution, err := stages.GetStageProgress(db, stages.Execution)
 	return execution, err
 }
+
+// RejectedBlockError reports a sync stage's invalid-block verdict. A nonzero
+// Hash identifies the rejected block at Number. With a zero Hash, Number is
+// diagnostic and may be the last height for which the executor received a result.
+type RejectedBlockError struct {
+	Number uint64
+	Hash   common.Hash
+	Err    error
+}
+
+func (e *RejectedBlockError) Error() string { return e.Err.Error() }
+func (e *RejectedBlockError) Unwrap() error { return e.Err }
 
 type UnwindReason struct {
 	// If we're unwinding due to a fork - we want to unlink blocks but not mark
@@ -178,11 +190,11 @@ func (u *UnwindState) Done(db kv.Putter) error {
 }
 
 type PruneState struct {
-	ID                stages.SyncStage
-	ForwardProgress   uint64 // progress of stage forward move
-	PruneProgress     uint64 // progress of stage prune move. after sync cycle it become equal to ForwardProgress by Done() method
-	state             *Sync
-	IrreversibleBlock uint64 // the highest block the chain treats as final; see execfinality.IrreversibleBlock
+	ID              stages.SyncStage
+	ForwardProgress uint64 // progress of stage forward move
+	PruneProgress   uint64 // progress of stage prune move. after sync cycle it become equal to ForwardProgress by Done() method
+	state           *Sync
+	RetireToBlock   uint64 // the last block that files may hold; see execfinality.RetireToBlock
 
 	CurrentSyncCycle CurrentSyncCycleInfo
 }

@@ -57,27 +57,44 @@ func (f *ForkChoiceStore) queueOperationPrune(checkpoint solid.Checkpoint) {
 	f.queuedOperationPrunes = append(f.queuedOperationPrunes, checkpoint)
 }
 
-// drainQueuedWork runs queued event sends and prunes. Call after releasing f.mu.
-func (f *ForkChoiceStore) drainQueuedWork() {
-	f.mu.Lock()
-	emits := f.queuedEmits
-	prunes := f.queuedPrunes
-	operationPrunes := f.queuedOperationPrunes
+// queuedWork is the event sends and prunes taken off the queues.
+type queuedWork struct {
+	emits           []func()
+	prunes          []uint64
+	operationPrunes []solid.Checkpoint
+}
+
+// takeQueuedWorkLocked takes the queued event sends and prunes. Callers hold f.mu.
+func (f *ForkChoiceStore) takeQueuedWorkLocked() queuedWork {
+	work := queuedWork{emits: f.queuedEmits, prunes: f.queuedPrunes, operationPrunes: f.queuedOperationPrunes}
 	f.queuedEmits = nil
 	f.queuedPrunes = nil
 	f.queuedOperationPrunes = nil
+	return work
+}
+
+// drainQueuedWork runs queued event sends and prunes. Call after releasing f.mu.
+func (f *ForkChoiceStore) drainQueuedWork() {
+	f.mu.Lock()
+	work := f.takeQueuedWorkLocked()
 	f.mu.Unlock()
-	if len(operationPrunes) > 0 && f.operationsPool.HasPrunableOperations() {
-		f.scheduleOperationPrune(operationPrunes[len(operationPrunes)-1])
+	f.runQueuedWork(work)
+}
+
+// runQueuedWork runs work taken by takeQueuedWorkLocked. Call without f.mu.
+func (f *ForkChoiceStore) runQueuedWork(work queuedWork) {
+	if len(work.operationPrunes) > 0 && f.operationsPool.HasPrunableOperations() {
+		f.scheduleOperationPrune(work.operationPrunes[len(work.operationPrunes)-1])
 	}
-	for _, emit := range emits {
+	for _, emit := range work.emits {
 		emit()
 	}
-	for _, pruneSlot := range prunes {
+	for _, pruneSlot := range work.prunes {
 		if err := f.forkGraph.Prune(pruneSlot); err != nil {
 			log.Warn("Failed to prune fork graph", "pruneSlot", pruneSlot, "err", err)
 			continue
 		}
+		f.pruneOptimisticPayloads()
 		f.pruneExecutionPayloadFirstSeen(pruneSlot)
 	}
 }
@@ -412,14 +429,8 @@ func (f *ForkChoiceStore) buildCheckpointState(checkpoint solid.Checkpoint, base
 		}
 	}
 	mixes := baseState.RandaoMixes()
-	// TODO: make this copy smarter when validators is a smarter struct
-	validators := make([]solid.Validator, baseState.ValidatorLength())
-	baseState.ForEachValidator(func(v solid.Validator, idx, total int) bool {
-		validators[idx] = v
-		return true
-	})
 	f.publicKeysRegistry.AddState(checkpoint, baseState)
-	checkpointState := newCheckpointState(f.beaconCfg, f.publicKeysRegistry, validators,
+	checkpointState := newCheckpointState(f.beaconCfg, f.publicKeysRegistry, baseState.ValidatorSet(),
 		mixes, baseState.GenesisValidatorsRoot(), baseState.Fork(), getUnslashedActiveBalance(baseState), state.Epoch(baseState.BeaconState), checkpoint)
 	if f.belowFinalized(checkpoint) {
 		return checkpointState, nil
@@ -472,7 +483,7 @@ func (f *ForkChoiceStore) storeCheckpointState(checkpoint solid.Checkpoint, chec
 func getUnslashedActiveBalance(beaconState *state.CachingBeaconState) uint64 {
 	epoch := state.Epoch(beaconState)
 	var total uint64
-	beaconState.ForEachValidator(func(validator solid.Validator, _, _ int) bool {
+	beaconState.ForEachValidator(func(validator solid.ValidatorView, _, _ int) bool {
 		if validator.Active(epoch) && !validator.Slashed() {
 			total += validator.EffectiveBalance()
 		}

@@ -18,6 +18,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -47,8 +49,10 @@ import (
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/snaptype2"
 	dbstate "github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain/networkname"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -104,20 +108,133 @@ func TestBeaconAPIRequestsKeepTheEndpointSecretOutOfErrors(t *testing.T) {
 	}
 }
 
-// A malformed redirect is quoted by net/http, and a server can repeat the request's path and query in it.
-func TestBeaconAPIRequestsKeepTheEndpointSecretOutOfMalformedRedirects(t *testing.T) {
+func TestBeaconAPIRequestsHandleErrorResponsesWithoutPanic(t *testing.T) {
+	statusErrors := map[string]string{
+		"block":      "checkpoint sync failed, bad status code 401",
+		"state":      "checkpoint sync failed, bad status code 401",
+		"head":       "bad status code 401",
+		"state root": "bad status code 401",
+		"benchmark":  "bad status code 401",
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Location", r.URL.Path+"/%zz?"+r.URL.RawQuery)
-		w.WriteHeader(http.StatusFound)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		switch r.URL.Path {
+		case "/eth/v2/debug/beacon/heads":
+			_, _ = w.Write([]byte(`{"data":[{"slot":"1"}]}`))
+		case "/eth/v1/beacon/states/0/root":
+			_, _ = w.Write([]byte(`{"data":{"root":"0x` + strings.Repeat("0", 63) + `1"}}`))
+		default:
+			_, _ = w.Write([]byte(`{"code":401,"message":"unauthorized"}`))
+		}
 	}))
 	t.Cleanup(srv.Close)
 
 	for name, request := range beaconAPIRequests(t) {
 		t.Run(name, func(t *testing.T) {
-			err := request(srv.URL + "/path-secret?apikey=query-secret")
-			require.Error(t, err)
-			require.NotContains(t, err.Error(), "path-secret")
+			var err error
+			require.NotPanics(t, func() { err = request(srv.URL + "?apikey=query-secret") })
+			require.ErrorContains(t, err, statusErrors[name])
 			require.NotContains(t, err.Error(), "query-secret")
+		})
+	}
+}
+
+func TestMalformedResponsesErrorWithoutQuotingThePayload(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body    string
+		request func(base string) error
+	}{
+		"invalid hex root": {
+			body:    `{"data":{"root":"0x` + "zz" + strings.Repeat("0", 62) + `"}}`,
+			request: func(base string) error { _, err := getStateRootAtSlot(t.Context(), base, 0); return err },
+		},
+		"short root": {
+			body:    `{"data":{"root":"0x1234"}}`,
+			request: func(base string) error { _, err := getStateRootAtSlot(t.Context(), base, 0); return err },
+		},
+		"invalid slot": {
+			body:    `{"data":[{"slot":"https://x/?apikey=K"}]}`,
+			request: func(base string) error { _, err := getHead(t.Context(), base); return err },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(srv.Close)
+
+			err := tc.request(srv.URL)
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "apikey")
+		})
+	}
+}
+
+type recordingTransport func(*http.Request) (*http.Response, error)
+
+func (f recordingTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type recordingBody struct {
+	io.ReadCloser
+	closed *bool
+}
+
+func (b *recordingBody) Close() error {
+	*b.closed = true
+	return b.ReadCloser.Close()
+}
+
+func TestGetStateRootAtSlotReturnsZeroHashOnNotFound(t *testing.T) {
+	closed := false
+	original := http.DefaultTransport
+	http.DefaultTransport = recordingTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusNotFound,
+			Header:     http.Header{},
+			Body: &recordingBody{
+				ReadCloser: io.NopCloser(strings.NewReader(`{"code":404,"message":"not found"}`)),
+				closed:     &closed,
+			},
+		}, nil
+	})
+	t.Cleanup(func() { http.DefaultTransport = original })
+
+	root, err := getStateRootAtSlot(t.Context(), "http://beacon", 0)
+	require.NoError(t, err)
+	require.Equal(t, common.Hash{}, root)
+	require.True(t, closed)
+}
+
+func TestBeaconAPIRequestsKeepTheEndpointSecretOutOfServerEchoes(t *testing.T) {
+	handlers := map[string]http.HandlerFunc{
+		// A malformed redirect is quoted by net/http, and a server can repeat the request's path and query in it.
+		"malformed redirect": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", r.URL.Path+"/%zz?"+r.URL.RawQuery)
+			w.WriteHeader(http.StatusFound)
+		},
+		"echoed trailer": func(w http.ResponseWriter, r *http.Request) {
+			conn, buf, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + r.RequestURI + "\r\n\r\n")
+			_ = buf.Flush()
+		},
+	}
+	for server, handler := range handlers {
+		srv := httptest.NewServer(handler)
+		t.Cleanup(srv.Close)
+		t.Run(server, func(t *testing.T) {
+			for name, request := range beaconAPIRequests(t) {
+				t.Run(name, func(t *testing.T) {
+					err := request(srv.URL + "/path-secret?apikey=query-secret")
+					require.Error(t, err)
+					require.NotContains(t, err.Error(), "path-secret")
+					require.NotContains(t, err.Error(), "query-secret")
+				})
+			}
 		})
 	}
 }
@@ -166,12 +283,12 @@ func TestHandleCheckersDetectOpenResources(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	writeCapcliSnapshotSegment(t, dirs, snaptype.BeaconBlocks, 0, snaptype.CaplinMergeLimit, func(uint64) []byte { return []byte{1} })
 
-	db, _, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	_, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	require.NoError(t, err)
 	closedDB := false
 	defer func() {
 		if !closedDB {
-			db.Close()
+			closeDBs()
 		}
 	}()
 
@@ -200,11 +317,12 @@ func TestHandleCheckersDetectOpenResources(t *testing.T) {
 
 	csn.Close()
 	closedSnap = true
-	db.Close()
+	closeDBs()
 	closedDB = true
 
 	// Assert BEFORE cancel() so we prove Close() released handles rather than ctx cancellation.
 	assertMDBXClosed(t, dbcfg.CaplinDB, dirs.CaplinIndexing)
+	assertMDBXClosed(t, dbcfg.CaplinDB, filepath.Join(dirs.CaplinBlobs, "chaindata"))
 	assertDirHandlesClosed(t, dirs.Snap)
 }
 
@@ -409,6 +527,7 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 
 			// Verify handles are closed BEFORE ctx is cancelled.
 			assertMDBXClosed(t, dbcfg.CaplinDB, dirs.CaplinIndexing)
+			assertMDBXClosed(t, dbcfg.CaplinDB, filepath.Join(dirs.CaplinBlobs, "chaindata"))
 			if tc.needEL {
 				assertMDBXClosed(t, dbcfg.ChainDB, dirs.Chaindata)
 			}
@@ -620,4 +739,203 @@ func TestCommandsBuildRequestURLsFromTheEndpointQuery(t *testing.T) {
 		require.True(t, requests.ContainsOne("/prefix/eth/v2/beacon/blocks/head?apikey=K"))
 		require.True(t, requests.ContainsOne("/prefix/eth/v2/beacon/blocks/0x0100000000000000000000000000000000000000000000000000000000000000?apikey=K"))
 	})
+}
+
+func TestBeaconAPITypedResponses(t *testing.T) {
+	rootText := "0x" + strings.Repeat("0", 63) + "1"
+	for _, tc := range []struct {
+		name string
+		body string
+		want common.Hash
+	}{
+		{"plain", `{"data":{"root":"` + rootText + `"}}`, common.Hash{31: 1}},
+		{"escaped prefix", `{"data":{"root":"\u0030x` + strings.Repeat("0", 63) + `1"}}`, common.Hash{31: 1}},
+		{"escaped digit", `{"data":{"root":"0x` + strings.Repeat("0", 63) + `\u0031"}}`, common.Hash{31: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/eth/v2/debug/beacon/heads" {
+					_, _ = w.Write([]byte(`{"data":[{"slot":"12345"}]}`))
+					return
+				}
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(srv.Close)
+			slot, err := getHead(t.Context(), srv.URL)
+			require.NoError(t, err)
+			require.Equal(t, uint64(12345), slot)
+			root, err := getStateRootAtSlot(t.Context(), srv.URL, slot)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, root)
+		})
+	}
+}
+
+func TestBeaconAPIEmptyData(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		request func(string) error
+		want    string
+		rootErr bool
+	}{
+		{"head", `{"data":[]}`, func(base string) error { _, err := getHead(t.Context(), base); return err }, "beacon eth/v2/debug/beacon/heads: no head found", false},
+		{"invalid head slot", `{"data":[{"slot":"query-secret"}]}`, func(base string) error { _, err := getHead(t.Context(), base); return err }, "beacon eth/v2/debug/beacon/heads: invalid beacon head slot", false},
+		{"missing root", `{"data":{}}`, func(base string) error { _, err := getStateRootAtSlot(t.Context(), base, 42); return err }, "beacon eth/v1/beacon/states/42/root: no state root found", true},
+		{"empty root", `{"data":{"root":""}}`, func(base string) error { _, err := getStateRootAtSlot(t.Context(), base, 42); return err }, "beacon eth/v1/beacon/states/42/root: no state root found", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(tc.body)) }))
+			t.Cleanup(srv.Close)
+			err := tc.request(srv.URL + "?apikey=query-secret")
+			if tc.rootErr {
+				require.ErrorIs(t, err, errNoStateRoot)
+			}
+			require.ErrorContains(t, err, tc.want)
+			require.NotContains(t, err.Error(), "query-secret")
+			require.NotContains(t, err.Error(), srv.URL)
+		})
+	}
+}
+
+func TestBeaconAPIErrorContext(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		request func(string) error
+		path    string
+	}{
+		{"head status", http.StatusUnauthorized, func(base string) error { _, err := getHead(t.Context(), base); return err }, "eth/v2/debug/beacon/heads"},
+		{"root status", http.StatusUnauthorized, func(base string) error { _, err := getStateRootAtSlot(t.Context(), base, 42); return err }, "eth/v1/beacon/states/42/root"},
+		{"head empty", http.StatusOK, func(base string) error { _, err := getHead(t.Context(), base); return err }, "eth/v2/debug/beacon/heads"},
+		{"root empty", http.StatusOK, func(base string) error { _, err := getStateRootAtSlot(t.Context(), base, 42); return err }, "eth/v1/beacon/states/42/root"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(tc.status) }))
+			t.Cleanup(srv.Close)
+			err := tc.request(srv.URL + "?apikey=query-secret")
+			require.ErrorContains(t, err, "beacon "+tc.path+": ")
+			require.NotContains(t, err.Error(), "query-secret")
+			require.NotContains(t, err.Error(), srv.URL)
+		})
+	}
+}
+
+func TestBeaconAPIUsesDefaultClient(t *testing.T) {
+	original := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: recordingTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"data":[{"slot":"12345"}]}`))}, nil
+	})}
+	t.Cleanup(func() { http.DefaultClient = original })
+	slot, err := getHead(t.Context(), "http://beacon")
+	require.NoError(t, err)
+	require.Equal(t, uint64(12345), slot)
+}
+
+func TestBeaconAPITransportErrorOmitsBaseURL(t *testing.T) {
+	original := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: recordingTransport(func(r *http.Request) (*http.Response, error) {
+		return nil, errors.New("connection failed")
+	})}
+	t.Cleanup(func() { http.DefaultClient = original })
+	_, err := getHead(t.Context(), "https://beacon.example?apikey=query-secret")
+	require.ErrorContains(t, err, "beacon eth/v2/debug/beacon/heads: ")
+	require.ErrorContains(t, err, "HTTP request failed")
+	require.NotContains(t, err.Error(), "https://beacon.example")
+	require.NotContains(t, err.Error(), "query-secret")
+}
+
+func TestArchiveSanitizerRejectsInvalidStateRoots(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		status  int
+		wantErr string
+	}{
+		{"zero root", `{"data":{"root":"0x` + strings.Repeat("0", 64) + `"}}`, http.StatusOK, "no state root found"},
+		{"duplicate null root", `{"data":{"root":"0x` + strings.Repeat("0", 63) + `1","root":null}}`, http.StatusOK, "no state root found"},
+		{"zero before valid root", `{"data":{"root":"0x` + strings.Repeat("0", 64) + `","root":"0x` + strings.Repeat("0", 63) + `1"}}`, http.StatusOK, "no state root found"},
+		{"null before valid root", `{"data":{"root":null,"root":"0x` + strings.Repeat("0", 63) + `1"}}`, http.StatusOK, "no state root found"},
+		{"empty before valid root", `{"data":{"root":"","root":"0x` + strings.Repeat("0", 63) + `1"}}`, http.StatusOK, "no state root found"},
+		{"duplicate after malformed root", `{"data":{"root":"0x12","root":"0x` + strings.Repeat("0", 63) + `1"}}`, http.StatusOK, "beacon eth/v1/beacon/states/1/root: "},
+		{"not found", "", http.StatusNotFound, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests := mapset.NewSet[string]()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(r.URL.Path)
+				switch r.URL.Path {
+				case "/eth/v2/debug/beacon/heads":
+					_, _ = w.Write([]byte(`{"data":[{"slot":"2"}]}`))
+				case "/eth/v1/beacon/states/0/root":
+					w.WriteHeader(http.StatusNotFound)
+				case "/eth/v1/beacon/states/1/root":
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+				default:
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			a := &ArchiveSanitizer{
+				chainCfg:     chainCfg{Chain: networkname.Mainnet},
+				BeaconApiURL: srv.URL,
+				IntervalSlot: 1,
+			}
+			err := a.Run(t.Context())
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+			require.True(t, requests.Contains("/eth/v1/beacon/states/0/root"))
+			require.True(t, requests.Contains("/eth/v1/beacon/states/1/root"))
+			require.False(t, requests.Contains("/eth/v2/debug/beacon/states/1"))
+		})
+	}
+}
+
+func TestRetrieveHistoricalStateSelectsTheCommitmentTrieOfTheDatadir(t *testing.T) {
+	for _, name := range []string{"COMMITMENT_V3", "ERIGON_COMMITMENT_V3"} {
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
+	}
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	dirs := datadir.New(t.TempDir())
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v2.0-commitment.0-1.kv"), nil, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.CaplinIndexing, "beacon_indicies"), nil, 0o644))
+
+	err := (&RetrieveHistoricalState{chainCfg: chainCfg{Chain: networkname.Mainnet}, outputFolder: outputFolder{Datadir: dirs.DataDir}}).Run(t.Context())
+	require.Error(t, err)
+	require.False(t, statecfg.ExperimentalCommitmentV3, "retrieve-historical-state kept the v3 trie on a datadir with legacy commitment files, err: %v", err)
+}
+
+func TestRetrieveHistoricalStateRefusesChaindataOfTheOtherTrie(t *testing.T) {
+	for _, name := range []string{"COMMITMENT_V3", "ERIGON_COMMITMENT_V3"} {
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
+	}
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	dirs := datadir.New(t.TempDir())
+	chainDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	require.NoError(t, chainDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, commitment.KeyCommitmentState...), []byte{1})
+	}))
+	chainDB.Close()
+	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{0, 0, 0, 0}, 0o644))
+	}
+	var checkpointHit atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		checkpointHit.Store(true)
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	prevURLs := clparams.ConfigurableCheckpointsURLs
+	clparams.ConfigurableCheckpointsURLs = []string{srv.URL}
+	t.Cleanup(func() { clparams.ConfigurableCheckpointsURLs = prevURLs })
+
+	err := (&RetrieveHistoricalState{chainCfg: chainCfg{Chain: networkname.Mainnet}, outputFolder: outputFolder{Datadir: dirs.DataDir}}).Run(t.Context())
+	require.ErrorContains(t, err, "chaindata "+dirs.Chaindata+" holds legacy commitment state")
+	require.False(t, checkpointHit.Load())
 }

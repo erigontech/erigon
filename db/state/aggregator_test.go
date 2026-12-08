@@ -547,7 +547,7 @@ func TestAggregator_BuildFiles_GapRefuses(t *testing.T) {
 	// Ask the aggregator to build up through step 11.
 	// With the guard, step=5 (files cover 0..5), firstInDB=10, firstInDB>step
 	// → refuse. No new accounts file gets produced.
-	require.NoError(t, agg.BuildFiles(db, 11*stepSize, allIrreversible))
+	require.NoError(t, agg.BuildFiles(db, 11*stepSize, collateAll))
 
 	// Only the pre-existing file v1.0-accounts.0-5.kv should be present.
 	files, err := dir.ListFiles(dirs.SnapDomain, ".kv")
@@ -576,7 +576,7 @@ func TestAggregator_BuildFiles_EmptyStepOK(t *testing.T) {
 
 	// BuildFiles must not refuse — the guard's `step > 0` clause should let
 	// this through.
-	require.NoError(t, agg.BuildFiles(db, 2*stepSize, allIrreversible))
+	require.NoError(t, agg.BuildFiles(db, 2*stepSize, collateAll))
 }
 
 // putHistoryKey inserts a single (txNumBE, key) pair into the domain's
@@ -867,15 +867,13 @@ func TestAggregator_PruneKeepsDomainWithoutFiles(t *testing.T) {
 	db, agg := testAggregatorWithStateFilesOnly(t)
 	tbl := agg.d[kv.ReceiptDomain].ValuesTable
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		v := make([]byte, 8, 9)
-		binary.BigEndian.PutUint64(v, ^uint64(1)) // step 1
-		return tx.Put(tbl, []byte("receiptKey"), append(v, 0x42))
+		return tx.Put(tbl, valsKey(nil, []byte("receiptKey"), 1), []byte{0x42})
 	}))
 
 	testAggregatorPrune(t, db, agg)
 
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		v, err := tx.GetOne(tbl, []byte("receiptKey"))
+		v, err := tx.GetOne(tbl, valsKey(nil, []byte("receiptKey"), 1))
 		require.NoError(t, err)
 		require.NotEmpty(t, v)
 		return nil

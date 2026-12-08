@@ -1498,7 +1498,7 @@ func preflightBackupDir(backupDir string) error {
 			"[commitment_convert] pre-flight: backup dir %s already exists with %d entries; "+
 				"refuse to overwrite a prior conversion's backup (roll back with `integration commitment convert --restore`, "+
 				"or keep the converted files: rm -rf %s and retry)",
-			backupDir, len(entries), backupDir,
+			backupDir, len(entries), dir.ShellQuote(backupDir),
 		)
 	}
 	return nil
@@ -1789,7 +1789,7 @@ func convertPhase1(
 		if convErr != nil {
 			return processedFiles, skippedFiles, totalSizeDelta, processedKeys, fmt.Errorf(
 				"[commitment_convert] phase 1 file %s: %w (cleanup: rm -rf %s)",
-				f.Fullpath(), convErr, rebuildDir,
+				f.Fullpath(), convErr, dir.ShellQuote(rebuildDir),
 			)
 		}
 		processedKeys += ki

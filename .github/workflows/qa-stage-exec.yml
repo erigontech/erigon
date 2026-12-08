@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   stage-exec-test:
-    name: stage-exec-test (${{ matrix.mode_name }}, ${{ matrix.commitment_mode }})
+    name: stage-exec-test (${{ matrix.mode_name }})
     runs-on: [self-hosted, qa, Ethereum, tip-tracking]
     strategy:
       fail-fast: false
@@ -29,21 +29,17 @@ jobs:
           - mode_name: resume-nonchaintip
             extra_flags: ""
             test_name: stage_exec_resume_nonchaintip
-            commitment_mode: parallel
           - mode_name: from-0
             extra_flags: "--rm-state-all"
             test_name: stage_exec_from_0
-            commitment_mode: parallel
           - mode_name: chaintip
             extra_flags: "--chaintip"
             test_name: stage_exec_resume_chaintip
-            commitment_mode: parallel
     env:
-      ERIGON_TESTBED_DATA_DIR: /opt/erigon-testbed/datadir-${{ matrix.mode_name }}-${{ matrix.commitment_mode }}
+      ERIGON_TESTBED_DATA_DIR: /opt/erigon-testbed/datadir-${{ matrix.mode_name }}
       ERIGON_QA_PATH: /home/qarunner/erigon-qa
       TIMEOUT_SECONDS: 360
       CHAIN: mainnet
-      ERIGON_COMMITMENT_PARALLEL: ${{ matrix.commitment_mode == 'parallel' && 'true' || 'false' }}
 
     steps:
     - name: Clean workspace
@@ -69,7 +65,12 @@ jobs:
             MINOR="${VERSION##*.}"
             if [ "$MINOR" -gt 0 ] 2>/dev/null; then
               PREV_VERSION="${MAJOR}.$((MINOR - 1))"
-              REF_DIR="/opt/erigon-versions/reference-version-${PREV_VERSION}/datadir"
+              PREV_REF_DIR="/opt/erigon-versions/reference-version-${PREV_VERSION}/datadir"
+              if [ -d "$PREV_REF_DIR" ]; then
+                REF_DIR="$PREV_REF_DIR"
+              else
+                echo "Warning: $PREV_REF_DIR not found; using default reference data dir."
+              fi
             else
               echo "Warning: Release branch '$BRANCH' has minor version 0; using default reference data dir."
             fi
@@ -104,7 +105,7 @@ jobs:
 
         python3 $ERIGON_QA_PATH/test_system/qa-tests/stage-exec/run_and_check_stage_exec.py \
           ${{ github.workspace }}/build/bin $ERIGON_TESTBED_DATA_DIR $TIMEOUT_SECONDS $CHAIN \
-          --result-file ${{ github.workspace }}/result-$CHAIN-${{ matrix.mode_name }}-${{ matrix.commitment_mode }}.json \
+          --result-file ${{ github.workspace }}/result-$CHAIN-${{ matrix.mode_name }}.json \
           ${{ matrix.extra_flags }}
 
         test_exit_status=$?
@@ -123,9 +124,8 @@ jobs:
       if: ${{ always() && steps.test_step.outputs.test_executed == 'true' }}
       env:
         TEST_RESULT: ${{ steps.test_step.outputs.TEST_RESULT }}
-        TEST_NAME: ${{ matrix.test_name }}-commitment-${{ matrix.commitment_mode }}
+        TEST_NAME: ${{ matrix.test_name }}-commitment-parallel
         MODE_NAME: ${{ matrix.mode_name }}
-        COMMITMENT_MODE: ${{ matrix.commitment_mode }}
       run: |
         db_version=$(python3 $ERIGON_QA_PATH/test_system/qa-tests/uploads/prod_info.py $ERIGON_REFERENCE_DATA_DIR/../production.ini production erigon_repo_commit)
         if [ -z "$db_version" ]; then
@@ -141,20 +141,20 @@ jobs:
           --runner "$RUNNER_NAME" \
           --db_version $db_version \
           --outcome $TEST_RESULT \
-          --result_file "$GITHUB_WORKSPACE/result-$CHAIN-$MODE_NAME-$COMMITMENT_MODE.json"
+          --result_file "$GITHUB_WORKSPACE/result-$CHAIN-$MODE_NAME.json"
 
     - name: Upload test results
       if: ${{ always() && steps.test_step.outputs.test_executed == 'true' }}
       uses: actions/upload-artifact@v7
       with:
-        name: test-results-${{ matrix.mode_name }}-${{ matrix.commitment_mode }}
-        path: ${{ github.workspace }}/result-${{ env.CHAIN }}-${{ matrix.mode_name }}-${{ matrix.commitment_mode }}.json
+        name: test-results-${{ matrix.mode_name }}
+        path: ${{ github.workspace }}/result-${{ env.CHAIN }}-${{ matrix.mode_name }}.json
 
     - name: Upload erigon logs
       if: ${{ always() && steps.test_step.outputs.test_executed == 'true' }}
       uses: actions/upload-artifact@v7
       with:
-        name: erigon-logs-${{ matrix.mode_name }}-${{ matrix.commitment_mode }}
+        name: erigon-logs-${{ matrix.mode_name }}
         path: ${{ env.ERIGON_TESTBED_DATA_DIR }}/logs/
 
     - name: Delete Erigon Testbed Data Directory

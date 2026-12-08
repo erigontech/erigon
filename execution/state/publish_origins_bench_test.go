@@ -14,7 +14,7 @@ import (
 func BenchmarkPublishOrigins(b *testing.B) {
 	for _, slots := range []int{0, 1, 8} {
 		b.Run(fmt.Sprintf("addrs=16/slots=%d", slots), func(b *testing.B) {
-			ibs := NewWithVersionMap(nil, NewVersionMap(nil))
+			ts := NewWithVersionMap(nil, NewVersionMap(nil))
 			acc := &accounts.Account{}
 			addrs := make([]accounts.Address, 16)
 			for i := range addrs {
@@ -27,12 +27,12 @@ func BenchmarkPublishOrigins(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				for _, addr := range addrs {
-					ibs.recordAddressOrigin(addr, acc)
+					ts.recordAddressOrigin(addr, acc)
 					for i, key := range keys {
-						ibs.recordStorageOrigin(addr, key, *uint256.NewInt(uint64(i)))
+						ts.recordStorageOrigin(addr, key, *uint256.NewInt(uint64(i)))
 					}
 				}
-				ibs.PublishOrigins()
+				ts.PublishOrigins()
 			}
 		})
 	}

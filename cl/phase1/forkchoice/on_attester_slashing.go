@@ -41,10 +41,19 @@ func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterS
 		attesterSlashing.Attestation_2.AttestingIndices == nil {
 		return errors.New("invalid attester slashing")
 	}
-	if _, err := attesterSlashingIntersection(attesterSlashing); err != nil {
+	intersection, err := attesterSlashingIntersection(attesterSlashing)
+	if err != nil {
 		return err
 	}
 	if f.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(attesterSlashing)) {
+		return ErrIgnore
+	}
+	// This IGNORE needs no signature check, so a peer can trigger it with any number of slashings: check it under the
+	// read lock. The write-locked path below checks it again.
+	f.mu.RLock()
+	allSeen := f.allAttesterSlashingIndicesSeen(intersection)
+	f.mu.RUnlock()
+	if allSeen {
 		return ErrIgnore
 	}
 	f.mu.Lock()

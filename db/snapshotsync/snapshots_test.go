@@ -27,6 +27,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 
@@ -2025,19 +2026,54 @@ func readFirstWord(sn *DirtySegment) ([]byte, bool) {
 	return word, true
 }
 
-func TestOpenListToleratesDuplicateNames(t *testing.T) {
+type countingIndexType struct {
+	snaptype.Type
+	calls atomic.Int32
+}
+
+func (typ *countingIndexType) IdxFileNames(from, to uint64) []string {
+	typ.calls.Add(1)
+	return typ.Type.IdxFileNames(from, to)
+}
+
+func TestOpenListDeduplicatesSegmentAndIndexJobs(t *testing.T) {
+	segmentName := snaptype.SegmentFileName(version.V1_0, 0, 10_000, snaptype2.Enums.Headers)
+	indexName := snaptype.IdxFileName(version.V1_0, 0, 10_000, snaptype2.Enums.Headers.String())
 	logger := log.New()
-	dir, require := t.TempDir(), require.New(t)
+	dir := t.TempDir()
 	createTestSegmentFile(t, 0, 10_000, snaptype2.Enums.Headers, dir, version.V1_0, logger)
-	name := snaptype.SegmentFileName(version.V1_0, 0, 10_000, snaptype2.Enums.Headers)
 
-	cfg := ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}
-	s := NewBaseRoSnapshots(cfg, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, false, logger)
+	typ := &countingIndexType{Type: snaptype2.Headers}
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, false, logger)
 	defer s.Close()
+	sn := &DirtySegment{segType: typ, version: version.V1_0, Range: NewRange(0, 10_000)}
+	require.NoError(t, sn.Open(dir))
+	s.dirty[typ.Enum()].Set(sn)
 
-	require.NoError(s.OpenList([]string{name, name}, false))
-	require.Equal(1, s.dirty[snaptype2.Enums.Headers].Len())
-	require.True(visibleHas(s, snaptype2.Enums.Headers, 0, 10_000))
+	require.NoError(t, s.OpenList([]string{segmentName}, false))
+	single := typ.calls.Swap(0)
+	require.NotZero(t, single, "the segment must have scheduled an index open")
+
+	for _, tc := range []struct {
+		name  string
+		files []string
+	}{
+		{
+			name:  "duplicate names",
+			files: []string{segmentName, segmentName},
+		},
+		{
+			name:  "segment and index",
+			files: []string{segmentName, indexName},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, s.OpenList(tc.files, false))
+			require.Equal(t, single, typ.calls.Swap(0), "one index job per real segment")
+			require.Equal(t, 1, s.dirty[snaptype2.Enums.Headers].Len())
+			require.True(t, visibleHas(s, snaptype2.Enums.Headers, 0, 10_000))
+		})
+	}
 }
 
 func TestViewSegmentsOfUnmanagedType(t *testing.T) {
@@ -2192,6 +2228,92 @@ func TestVisibleBlockFilesKeepOneLayoutAfterAnInterruptedMerge(t *testing.T) {
 	createTestIdxFile(t, 0, 100_000, snaptype2.Transactions.Enum(), dir, snaptype2.Transactions.Indexes()[0].Version.Current, logger)
 	require.NoError(t, s.OpenFolder())
 	requireOneVisibleLayout(t, s, []Range{NewRange(0, 100_000)})
+}
+
+func TestMergeFailsWhenAReusedOutputIsMissingFromDisk(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		typ          snaptype.Type
+		index        int // -1 for the segment
+		removedLater bool
+	}{
+		{"segment", snaptype2.Headers, -1, false},
+		{"index", snaptype2.Headers, 0, false},
+		{"second transactions index", snaptype2.Transactions, 1, false},
+		{"removed while the merge builds", snaptype2.Transactions, -1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := log.New()
+			dir := t.TempDir()
+			var small []Range
+			for from := uint64(0); from < 100_000; from += 10_000 {
+				small = append(small, NewRange(from, from+10_000))
+				for _, typ := range snaptype2.BlockSnapshotTypes {
+					createTestSegmentFile(t, from, from+10_000, typ.Enum(), dir, version.V1_0, logger)
+				}
+			}
+			segVersion := tc.typ.Versions().Current
+			createTestSegmentFile(t, 0, 100_000, tc.typ.Enum(), dir, segVersion, logger)
+			for _, idx := range tc.typ.Indexes() { // a real index has its own version
+				require.NoError(t, os.Rename(filepath.Join(dir, snaptype.IdxFileName(segVersion, 0, 100_000, idx.Name)),
+					filepath.Join(dir, snaptype.IdxFileName(idx.Version.Current, 0, 100_000, idx.Name))))
+			}
+			s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
+			defer s.Close()
+			require.NoError(t, s.OpenFolder())
+
+			missing := tc.typ.FileInfo(dir, 0, 100_000).Name()
+			if tc.index >= 0 {
+				idx := tc.typ.Indexes()[tc.index]
+				missing = snaptype.IdxFileName(idx.Version.Current, 0, 100_000, idx.Name)
+			}
+			require.FileExists(t, filepath.Join(dir, missing))
+			exist := fileExist
+			defer func() { fileExist = exist }()
+			checks := 0
+			fileExist = func(path string) (bool, error) {
+				if path == filepath.Join(dir, missing) {
+					checks++
+					if !tc.removedLater || checks > 1 {
+						return false, nil
+					}
+				}
+				return exist(path)
+			}
+			before := fileNames(t, dir)
+
+			merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+			merger.DisableFsync()
+			ranges := merger.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+			require.Equal(t, []Range{NewRange(0, 100_000)}, ranges)
+			var deleted []string
+			onDelete := func(_ context.Context, files []string) error { deleted = append(deleted, files...); return nil }
+			err := merger.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, dir, false, nil, onDelete)
+			require.ErrorContains(t, err, missing)
+			if !tc.removedLater {
+				require.Empty(t, deleted, "nothing is built when an output is missing before the merge")
+			}
+			for _, f := range deleted {
+				require.NotContains(t, before, filepath.Base(f), "only outputs of the failed range are deleted")
+			}
+
+			require.Equal(t, before, fileNames(t, dir), "every input file stays on disk")
+			requireOneVisibleLayout(t, s, small)
+			require.NoError(t, s.OpenFolder())
+			requireOneVisibleLayout(t, s, small)
+		})
+	}
+}
+
+func fileNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
 }
 
 func TestVisibleBlockFilesShowAMergedFileOnlyWhenEveryTypeHasIt(t *testing.T) {
@@ -2475,4 +2597,125 @@ func TestRetireFilesAboveRetiresAHiddenMergedFile(t *testing.T) {
 			require.LessOrEqual(t, r.To(), uint64(50_000), typ.Name())
 		}
 	}
+}
+
+func mergeUnderLargerHeadersLayout(t *testing.T, withHiddenTx bool) (string, *BaseRoSnapshots) {
+	logger := log.New()
+	d := t.TempDir()
+	for _, typ := range []snaptype.Type{snaptype2.Headers, snaptype2.Bodies} {
+		createTestSegmentFile(t, 0, 200_000, typ.Enum(), d, version.V1_0, logger)
+	}
+	createTestSegmentFile(t, 0, 100_000, snaptype2.Transactions.Enum(), d, version.V1_0, logger)
+	if withHiddenTx {
+		createTestSegmentFile(t, 100_000, 200_000, snaptype2.Transactions.Enum(), d, snaptype2.Transactions.Versions().Current, logger)
+	}
+	for from := uint64(100_000); from < 200_000; from += 10_000 {
+		createTestSegmentFile(t, from, from+10_000, snaptype2.Transactions.Enum(), d, version.V1_0, logger)
+	}
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
+	t.Cleanup(s.Close)
+	require.NoError(t, s.OpenFolder())
+	return d, s
+}
+
+// A type with no file inside the range is neither seeded nor deleted, and the next pass proposes no range.
+func TestMergeSkippedTypeKeepsItsFilesAndStops(t *testing.T) {
+	for _, hidden := range []bool{true, false} {
+		t.Run(map[bool]string{true: "reuse", false: "build"}[hidden], func(t *testing.T) {
+			d, s := mergeUnderLargerHeadersLayout(t, hidden)
+			m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
+			m.DisableFsync()
+			ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+			require.Equal(t, []Range{NewRange(100_000, 200_000)}, ranges)
+			var merged, deleted []string
+			onMerge := func(l []string) error { merged = append(merged, l...); return nil }
+			onDelete := func(_ context.Context, l []string) error { deleted = append(deleted, l...); return nil }
+			require.NoError(t, m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, false, onMerge, onDelete))
+			for _, f := range append(merged, deleted...) {
+				require.Contains(t, filepath.Base(f), "transactions", f)
+			}
+			require.Len(t, deleted, 3*10) // 10 small transaction files: seg + 2 idx
+			for _, typ := range []snaptype.Type{snaptype2.Headers, snaptype2.Bodies} {
+				if hidden { // with doIndex=false a built output is unindexed, so alignment hides every type
+					require.Equal(t, []Range{NewRange(0, 200_000)}, visibleRanges(s, typ), typ.Name())
+				}
+				ok, err := dir2.FileExist(filepath.Join(d, snaptype.SegmentFileName(version.V1_0, 0, 200_000, typ.Enum())))
+				require.NoError(t, err)
+				require.True(t, ok)
+			}
+			if hidden {
+				require.Equal(t, []Range{NewRange(0, 100_000), NewRange(100_000, 200_000)}, visibleRanges(s, snaptype2.Transactions))
+				require.Empty(t, m.FindMergeRanges(s.Ranges(true), snaptype.Unknown))
+				require.NoError(t, s.OpenFolder())
+				require.Equal(t, []Range{NewRange(0, 100_000), NewRange(100_000, 200_000)}, visibleRanges(s, snaptype2.Transactions))
+			}
+		})
+	}
+}
+
+// A range with no transactions file inside it cannot be merged, so Merge reports it instead of doing nothing.
+func TestMergeFailsWhenNoBaseFileIsInsideTheRange(t *testing.T) {
+	logger := log.New()
+	d := t.TempDir()
+	for _, typ := range snaptype2.BlockSnapshotTypes {
+		createTestSegmentFile(t, 0, 100_000, typ.Enum(), d, version.V1_0, logger)
+		createTestSegmentFile(t, 100_000, 300_000, typ.Enum(), d, version.V1_0, logger)
+	}
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	m.DisableFsync()
+	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+	require.NotEmpty(t, ranges)
+	var merged []string
+	err := m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, false, func(l []string) error { merged = append(merged, l...); return nil }, nil)
+	require.ErrorContains(t, err, "no transactions file inside")
+	require.Empty(t, merged)
+}
+
+// A skipped type's indexed hidden output for the range is not reused, so the type never reaches onMerge.
+func TestMergeSkippedTypeIgnoresItsHiddenOutput(t *testing.T) {
+	d, s := mergeUnderLargerHeadersLayout(t, false)
+	createTestSegmentFile(t, 100_000, 200_000, snaptype2.Headers.Enum(), d, snaptype2.Headers.Versions().Current, log.New())
+	require.NoError(t, s.OpenFolder())
+	require.Equal(t, []Range{NewRange(0, 200_000)}, visibleRanges(s, snaptype2.Headers))
+	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
+	m.DisableFsync()
+	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+	require.Equal(t, []Range{NewRange(100_000, 200_000)}, ranges)
+	var merged []string
+	onMerge := func(l []string) error { merged = append(merged, l...); return nil }
+	require.NoError(t, m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, false, onMerge, func(context.Context, []string) error { return nil }))
+	for _, f := range merged {
+		require.Contains(t, filepath.Base(f), "transactions", f)
+	}
+}
+
+// With indexing, the transactions output needs a bodies file of its own range, which the skip leaves out:
+// the merge fails and keeps every input file.
+func TestMergeWithIndexUnderALargerBodiesFileFailsAndKeepsInputs(t *testing.T) {
+	d, s := mergeUnderLargerHeadersLayout(t, false)
+	require.NoError(t, os.WriteFile(filepath.Join(d, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
+	before, err := os.ReadDir(d)
+	require.NoError(t, err)
+	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
+	m.DisableFsync()
+	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+	require.Equal(t, []Range{NewRange(100_000, 200_000)}, ranges)
+	var merged, deleted []string
+	err = m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, true,
+		func(l []string) error { merged = append(merged, l...); return nil },
+		func(_ context.Context, l []string) error { deleted = append(deleted, l...); return nil })
+	require.ErrorContains(t, err, "bodies")
+	require.Empty(t, merged)
+	require.Empty(t, deleted)
+	for _, e := range before {
+		require.FileExists(t, filepath.Join(d, e.Name()))
+	}
+	after, err := os.ReadDir(d)
+	require.NoError(t, err)
+	require.Len(t, after, len(before), "the failed merge leaves no output on disk")
+	require.NoError(t, s.OpenFolder())
+	require.Len(t, visibleRanges(s, snaptype2.Transactions), 11)
 }

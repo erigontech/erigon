@@ -68,6 +68,11 @@ func TestEmitTouched_ProducesExpectedUpdates(t *testing.T) {
 			map[string]commitment.Update{acctPlainKey(a(1)): full(100, 7, codeHash)},
 		},
 		{
+			"code-only write",
+			newWS().code(a(2), ver, accounts.NewCode([]byte{0x60, 0x00})).codeHash(a(2), ver, codeHash).build(),
+			map[string]commitment.Update{acctPlainKey(a(2)): full(0, 0, codeHash)},
+		},
+		{
 			"storage plus account",
 			newWS().bal(a(3), ver, *uint256.NewInt(5)).nonce(a(3), ver, 1).
 				stor(a(3), k(1), ver, *uint256.NewInt(1)).stor(a(3), k(2), ver, *uint256.NewInt(2)).build(),
@@ -341,6 +346,11 @@ func TestEmitTouched_FoldReusesFirstTouchBaseRead(t *testing.T) {
 	other.FlushWrites(ws, true)
 	require.NoError(t, cc.emitTouched(cc.foldView(other, 100+txIdx+1, base), newTestUpdates()))
 	require.Equal(t, readsBeforeFold+1, base.reads, "a fold over another block must read its own base")
+
+	uncached := accounts.InternAddress([20]byte{0xf3})
+	_, err := cc.foldView(vm, txIdx+1, base).ReadAccountData(uncached)
+	require.NoError(t, err)
+	require.NotContains(t, cc.baseAccounts, uncached, "the fold must not fill the block-base map")
 }
 
 // TestEmitTouched_FoldReusesFirstTouchKeyHash pins that the fold inserts each key under
