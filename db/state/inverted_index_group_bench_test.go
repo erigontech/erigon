@@ -17,6 +17,10 @@
 package state
 
 import (
+	"encoding/binary"
+	"errors"
+	"os"
+	"slices"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -25,9 +29,41 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 )
 
-// BenchmarkIIWriterStream replays a synthetic writer stream.
+// parseIIStream decodes records 'A'|'F', name length, name, then for 'A': txNum u64, key length u16, key.
+func parseIIStream(data []byte) ([]iiStreamOp, error) {
+	var ops []iiStreamOp
+	for len(data) > 0 {
+		if len(data) < 2 || len(data) < 2+int(data[1]) || (data[0] != 'A' && data[0] != 'F') {
+			return nil, errors.New("bad stream record")
+		}
+		op := iiStreamOp{flush: data[0] == 'F', name: string(data[2 : 2+data[1]])}
+		data = data[2+data[1]:]
+		if !op.flush {
+			if len(data) < 10 || len(data) < 10+int(binary.BigEndian.Uint16(data[8:])) {
+				return nil, errors.New("truncated stream add")
+			}
+			op.txNum = binary.BigEndian.Uint64(data)
+			keyLen := int(binary.BigEndian.Uint16(data[8:]))
+			op.key, data = data[10:10+keyLen], data[10+keyLen:]
+		}
+		ops = append(ops, op)
+	}
+	return ops, nil
+}
+
+// BenchmarkIIWriterStream replays a recorded writer stream (env II_STREAM), or a synthetic one when unset.
 func BenchmarkIIWriterStream(b *testing.B) {
 	ops := syntheticIIStream(50_000, 2_000)
+	if path := os.Getenv("II_STREAM"); path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if ops, err = parseIIStream(data); err != nil {
+			b.Fatal(err)
+		}
+		ops = slices.DeleteFunc(ops, func(op iiStreamOp) bool { _, ok := iiStreamTables[op.name]; return !ok })
+	}
 	for _, arm := range []struct {
 		name     string
 		groupRAM datasize.ByteSize
