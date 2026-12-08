@@ -126,7 +126,7 @@ func (c countingCursor) AppendDup(k, v []byte) error {
 	return c.RwCursorDupSort.AppendDup(k, v)
 }
 
-func newIIStreamWriter(db kv.RoDB, name string, groupRAM uint64, tmpdir string) *InvertedIndexBufferedWriter {
+func newIIStreamWriter(db kv.RoDB, name string, groupRAM datasize.ByteSize, tmpdir string) *InvertedIndexBufferedWriter {
 	tables := iiStreamTables[name]
 	return &InvertedIndexBufferedWriter{
 		prefetcher:        newInvertedIndexPrefetcher(db, tables[1], uint64(runtime.GOMAXPROCS(0))),
@@ -155,7 +155,7 @@ func flushIIWriter(ctx context.Context, db kv.RwDB, w *InvertedIndexBufferedWrit
 }
 
 // replayIIStream feeds ops to one writer per name and commits one RwTx per flush.
-func replayIIStream(ctx context.Context, db kv.RwDB, ops []iiStreamOp, groupRAM uint64, tmpdir string) error {
+func replayIIStream(ctx context.Context, db kv.RwDB, ops []iiStreamOp, groupRAM datasize.ByteSize, tmpdir string) error {
 	writers := map[string]*InvertedIndexBufferedWriter{}
 	defer func() {
 		for _, w := range writers {
@@ -214,7 +214,7 @@ func TestIIWriterGroupMatchesEtl(t *testing.T) {
 		iiStreamOp{name: "logaddrs", flush: true}, iiStreamOp{name: "logtopics", flush: true},
 		iiStreamOp{name: "tracesfrom", flush: true}, iiStreamOp{name: "tracesto", flush: true},
 	)
-	run := func(groupRAM uint64) []string {
+	run := func(groupRAM datasize.ByteSize) []string {
 		db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
 		defer db.Close()
 		require.NoError(t, replayIIStream(t.Context(), db, ops, groupRAM, t.TempDir()))
@@ -223,7 +223,7 @@ func TestIIWriterGroupMatchesEtl(t *testing.T) {
 	etl := run(0) // every Add spills
 	require.NotEmpty(t, etl)
 	require.Equal(t, etl, run(iiGroupRAM), "grouped")
-	require.Equal(t, etl, run(uint64(4*datasize.KB)), "spilled mid-batch")
+	require.Equal(t, etl, run(4*datasize.KB), "spilled mid-batch")
 }
 
 func TestIIWriterGroupWritesDuplicateOnce(t *testing.T) {
@@ -243,7 +243,7 @@ func TestIIWriterGroupWritesDuplicateOnce(t *testing.T) {
 }
 
 func TestIIWriterGroupSpillSendsLaterAddsToEtl(t *testing.T) {
-	run := func(groupRAM uint64) []string {
+	run := func(groupRAM datasize.ByteSize) []string {
 		db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
 		defer db.Close()
 		w := newIIStreamWriter(db, "logaddrs", groupRAM, t.TempDir())
@@ -262,5 +262,5 @@ func TestIIWriterGroupSpillSendsLaterAddsToEtl(t *testing.T) {
 	}
 	etl := run(0)
 	require.NotEmpty(t, etl)
-	require.Equal(t, etl, run(uint64(4*datasize.KB)))
+	require.Equal(t, etl, run(4*datasize.KB))
 }

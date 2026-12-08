@@ -33,6 +33,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/c2h5oh/datasize"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
@@ -356,7 +357,7 @@ type InvertedIndexBufferedWriter struct {
 	name       kv.InvertedIdx
 
 	group    *iiGroup
-	groupRAM uint64
+	groupRAM datasize.ByteSize
 }
 
 // loadFunc - is analog of etl.Identity, but it signaling to etl - use .Put instead of .AppendDup - to allow duplicates
@@ -380,7 +381,7 @@ func (w *InvertedIndexBufferedWriter) Add(key []byte, txNum uint64) error {
 	if w.group == nil {
 		w.group = &iiGroup{ids: map[string]int32{}}
 	}
-	if w.group.add(key, txNum) <= w.groupRAM {
+	if w.group.add(key, txNum) <= w.groupRAM.Bytes() {
 		return nil
 	}
 	return w.spillGroup()

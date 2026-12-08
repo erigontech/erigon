@@ -23,6 +23,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/c2h5oh/datasize"
+
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 )
@@ -64,7 +66,7 @@ func BenchmarkIIWriterStream(b *testing.B) {
 	}
 	for _, arm := range []struct {
 		name     string
-		groupRAM uint64
+		groupRAM datasize.ByteSize
 	}{{"group", iiGroupRAM}, {"etl", 0}} {
 		b.Run(arm.name, func(b *testing.B) {
 			b.ReportAllocs()

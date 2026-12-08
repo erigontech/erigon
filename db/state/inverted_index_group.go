@@ -30,9 +30,9 @@ import (
 )
 
 // shortcut: a batch over this budget spills its whole group to etl, upgrade to a per-key spill if mainnet batches reach it.
-const iiGroupRAM = uint64(64 * datasize.MB)
+const iiGroupRAM = 64 * datasize.MB
 
-const iiArenaChunk = int(64 * datasize.KB)
+const iiArenaChunk = 64 * datasize.KB
 
 // Measured heap per distinct key beyond its bytes (map slot, slice headers, append growth) and per txNum.
 const (
@@ -63,7 +63,7 @@ type iiGroup struct {
 
 func (g *iiGroup) alloc(key []byte) []byte {
 	if len(g.arena)+len(key) > cap(g.arena) {
-		g.arena = make([]byte, 0, max(iiArenaChunk, len(key)))
+		g.arena = make([]byte, 0, max(int(iiArenaChunk), len(key)))
 	}
 	start := len(g.arena)
 	g.arena = append(g.arena, key...)
