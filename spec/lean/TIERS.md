@@ -412,6 +412,36 @@ archive wants a change to EIP-8272 or EIP-8250 for its own sake, the advantage
 is gone and we are proposing a protocol change after all — so treat that wish
 as a signal to reconsider the design rather than the EIP.
 
+**And most of it is available today.** EIP-8272 says of its own contract: *"The
+recent root contract is an ordinary contract deployed at `RECENT_ROOT_ADDRESS`.
+It is not installed by the protocol at activation."* Writing a root is a plain
+call with 64 bytes of calldata; reading one is a storage read. Neither needs the
+fork.
+
+What needs EIP-8141 and EIP-8272 is the **frame-level `VERIFY`** — a frame
+transaction checking a root *as part of its own validation*, before account
+validation runs. The archive does not need that. It needs to **write** a root
+and later **read** it, and both work on any EVM chain now.
+
+So the anchoring mechanism is not upstream at all; only in-protocol verification
+is. Which makes **roll-ups the place to adopt it first**:
+
+- a roll-up can carry a recent-root-shaped contract today, with per-event write
+  costs that are negligible there;
+- roll-ups are already part of the tree the archive covers, so anchoring their
+  history on their own chain keeps the decision next to the data it describes;
+- and **forward compatibility is free if we use the EIP's own derivations** —
+  `source_id = keccak256(source_address || salt)` and the `entry_hash`
+  construction — so the entries are already in the standardised shape when the
+  contract becomes protocol-recognised. "Adopt now, compatible later" costs
+  nothing but discipline about the key derivation.
+
+The honest limit: **a root anchored on a roll-up inherits that roll-up's
+security, not L1's.** That is sufficient for experimentation and for archiving
+that roll-up's own history, and weaker as an anchor for L1 history. Where the
+anchor is written is therefore part of what it attests, not an implementation
+detail.
+
 And the staging follows from it. Build the local mechanisms now — tally
 enforcement of one vote per issuer, signed vote bundles for portability — so a
 **demonstrable archive exists before either EIP lands**, and substitute the
