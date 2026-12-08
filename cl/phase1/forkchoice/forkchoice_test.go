@@ -213,12 +213,15 @@ func (g *embeddedPtcVoteForkGraph) HasEnvelope(root common.Hash) bool {
 
 func TestGloasBlockEventUsesParentPayloadOptimism(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		status     execution_client.PayloadStatus
-		optimistic bool
+		name         string
+		status       execution_client.PayloadStatus
+		optimistic   bool
+		builderIndex uint64
 	}{
-		{"pending", execution_client.PayloadStatusNotValidated, true},
-		{"validated", execution_client.PayloadStatusValidated, false},
+		{"pending", execution_client.PayloadStatusNotValidated, true, 7},
+		{"validated", execution_client.PayloadStatusValidated, false, 7},
+		// Index 0 is the first registered builder and must still be emitted
+		{"builder index 0", execution_client.PayloadStatusValidated, false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, parentRoot, child := prepareEmbeddedPtcVoteBlock(t, 0, nil, nil, false, nil)
@@ -227,7 +230,7 @@ func TestGloasBlockEventUsesParentPayloadOptimism(t *testing.T) {
 			require.True(t, ok)
 			parent.Block.Body.SignedExecutionPayloadBid.Message.BlockHash = parentHash
 			child.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = parentHash
-			child.Block.Body.SignedExecutionPayloadBid.Message.BuilderIndex = 7
+			child.Block.Body.SignedExecutionPayloadBid.Message.BuilderIndex = tc.builderIndex
 			child.Block.Body.SignedExecutionPayloadBid.Message.BlockHash = common.Hash{0xb1}
 			status, recorded := store.RecordGloasPayloadResult(parentRoot, &cltypes.Eth1Block{BlockHash: parentHash}, tc.status, nil)
 			require.True(t, recorded)
@@ -243,8 +246,8 @@ func TestGloasBlockEventUsesParentPayloadOptimism(t *testing.T) {
 				if event := <-events; event.Event == beaconevents.StateBlock {
 					encoded, err := json.Marshal(event.Data)
 					require.NoError(t, err)
-					require.JSONEq(t, fmt.Sprintf(`{"slot":"%d","block":%q,"execution_optimistic":%t,"builder_index":"7","block_hash":%q}`,
-						child.Block.Slot, common.Hash(childRoot).Hex(), tc.optimistic, common.Hash{0xb1}.Hex()), string(encoded))
+					require.JSONEq(t, fmt.Sprintf(`{"slot":"%d","block":%q,"execution_optimistic":%t,"builder_index":"%d","block_hash":%q}`,
+						child.Block.Slot, common.Hash(childRoot).Hex(), tc.optimistic, tc.builderIndex, common.Hash{0xb1}.Hex()), string(encoded))
 					return
 				}
 			}
