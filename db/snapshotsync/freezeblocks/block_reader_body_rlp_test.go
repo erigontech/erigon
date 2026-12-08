@@ -124,17 +124,17 @@ func bodyRlpFromFrozen(t *testing.T, body *types.Body, wrapped bool) (rlp.RawVal
 	return blockReader.BodyRlp(t.Context(), tx, common.Hash{}, 1)
 }
 
-func bodyRlpFromDB(t *testing.T, body *types.Body, binaryStored bool) (rlp.RawValue, error) {
+func bodyRlpFromDB(t *testing.T, body *types.Body, wrapped bool) (rlp.RawValue, error) {
 	t.Helper()
 	db, tx := temporaltest.NewTestTx(t)
 	blockHeight := uint64(1)
-	if binaryStored {
+	if wrapped {
+		require.NoError(t, rawdb.WriteBody(tx, common.Hash{}, blockHeight, body))
+	} else {
 		rawBody, bodyErr := body.BinaryRawBody()
 		require.NoError(t, bodyErr)
 		_, err := rawdb.WriteRawBody(tx, common.Hash{}, blockHeight, rawBody)
 		require.NoError(t, err)
-	} else {
-		require.NoError(t, rawdb.WriteBody(tx, common.Hash{}, blockHeight, body))
 	}
 	return NewBlockReader(db.(HasBlockFiles).DebugBlockFiles()).BodyRlp(t.Context(), tx, common.Hash{}, blockHeight)
 }
