@@ -488,7 +488,7 @@ func (w *InvertedIndexBufferedWriter) close() {
 	if w.indexKeys != nil {
 		w.indexKeys.Close()
 	}
-	w.group = nil
+	w.index, w.indexKeys, w.group = nil, nil, nil
 }
 
 func (w *InvertedIndexBufferedWriter) detach() *InvertedIndexBufferedWriter {

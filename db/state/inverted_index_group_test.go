@@ -156,7 +156,6 @@ func flushIIWriter(ctx context.Context, db kv.RwDB, w *InvertedIndexBufferedWrit
 	if err := w.Flush(ctx, rw); err != nil {
 		return err
 	}
-	w.index, w.indexKeys = nil, nil // Flush closed them
 	return tx.Commit()
 }
 
@@ -388,4 +387,26 @@ func TestIIWriterRejectsLongKeyAtAdd(t *testing.T) {
 	etlErr := spilled.Add(tooLong, 6)
 	require.Error(t, etlErr)
 	require.EqualError(t, grouped.Add(tooLong, 6), etlErr.Error())
+}
+
+func TestIIWriterGroupsAgainAfterSpilledFlush(t *testing.T) {
+	run := func(groupRAM datasize.ByteSize) []string {
+		db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
+		t.Cleanup(db.Close)
+		w := newIIStreamWriter(db, "logaddrs", groupRAM, t.TempDir())
+		defer w.close()
+		for i := range uint64(100) {
+			require.NoError(t, w.Add(binary.BigEndian.AppendUint64(nil, i), i))
+		}
+		require.NoError(t, flushIIWriter(t.Context(), db, w, nil))
+		require.NoError(t, w.Add([]byte("a"), 200))
+		require.NoError(t, w.Add([]byte("b"), 201))
+		if groupRAM > 0 {
+			require.NotNil(t, w.group)
+			require.Nil(t, w.index)
+		}
+		require.NoError(t, flushIIWriter(t.Context(), db, w, nil))
+		return dumpIITables(t, db)
+	}
+	require.Equal(t, run(0), run(datasize.KB))
 }
