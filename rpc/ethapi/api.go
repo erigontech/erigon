@@ -751,6 +751,20 @@ func RPCMarshalBlockWithFramePrices(block *types.Block, inclTx, fullTx bool, blo
 		}
 	}
 
+	return newRPCBlock(block, uint64(block.Size()), transactions)
+}
+
+// RPCMarshalBlockTxnHashes is RPCMarshalBlock(block, true, false) for a block read without its
+// txns: txnHashes are their hashes and size is the encoded size of the whole block.
+func RPCMarshalBlockTxnHashes(block *types.Block, txnHashes []common.Hash, size uint64) *RPCBlock {
+	transactions := noTxHashes
+	if len(txnHashes) > 0 {
+		transactions = txnHashes
+	}
+	return newRPCBlock(block, size, transactions)
+}
+
+func newRPCBlock(block *types.Block, size uint64, transactions any) *RPCBlock {
 	uncles := block.Uncles()
 	uncleHashes := make([]common.Hash, len(uncles))
 	for i, uncle := range uncles {
@@ -758,7 +772,7 @@ func RPCMarshalBlockWithFramePrices(block *types.Block, inclTx, fullTx bool, blo
 	}
 
 	result := &RPCBlock{
-		Size:         hexutil.Uint64(block.Size()),
+		Size:         hexutil.Uint64(size),
 		Transactions: transactions,
 		Uncles:       uncleHashes,
 	}

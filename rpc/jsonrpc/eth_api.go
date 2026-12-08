@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -157,6 +158,8 @@ type BaseAPI struct {
 	blocksLRU  *cache.HashByteLRU[*types.Block]
 	// headersLRU holds headers decoded for header-only lookups.
 	headersLRU *cache.HashByteLRU[*types.Header]
+	// blockTxnHashesLRU holds blocks read for responses without full transactions.
+	blockTxnHashesLRU *cache.HashByteLRU[*blockTxnHashes]
 
 	filters                   *rpchelper.Filters
 	_chainConfig              atomic.Pointer[chain.Config]
@@ -205,6 +208,24 @@ var BlockCacheBytes = dbg.EnvDataSize("RPC_BLOCK_CACHE", 512*datasize.MB)
 // HeaderCacheBytes bounds the decoded headers the RPC layer keeps for header-only lookups.
 var HeaderCacheBytes = dbg.EnvDataSize("RPC_HEADER_CACHE", 2*datasize.MB)
 
+// BlockTxnHashesCacheBytes bounds the blocks the RPC layer keeps for responses without full
+// transactions. Such a block holds no txns, only their hashes: a mainnet block costs ~12KB, so
+// this holds ~2800 of them.
+var BlockTxnHashesCacheBytes = dbg.EnvDataSize("RPC_BLOCK_TXN_HASHES_CACHE", 32*datasize.MB)
+
+// blockTxnHashes is a block as a response without full transactions needs it.
+type blockTxnHashes struct {
+	block     *types.Block // header, uncles and withdrawals, no txns
+	txnHashes []common.Hash
+	size      uint64 // encoded size of the whole block, txns included
+}
+
+// blockTxnHashesHeapSize approximates the heap of a blockTxnHashes: the hashes and the header,
+// uncles and withdrawals with their encoding.
+func blockTxnHashesHeapSize(b *blockTxnHashes) int64 {
+	return int64(b.block.EncodingSize()) + int64(1+len(b.block.Uncles()))*int64(unsafe.Sizeof(types.Header{})) + int64(len(b.txnHashes))*length.Hash
+}
+
 // blockHeapSize approximates a decoded block's heap: its encoding plus the header and one
 // transaction struct per transaction, which hold inline integers and hash and sender caches.
 func blockHeapSize(b *types.Block) int64 {
@@ -244,6 +265,7 @@ func NewBaseApi(f *rpchelper.Filters, stateCache kvcache.Cache, blockReader dbse
 	}
 	blocksLRU := cache.NewHashByteLRU(BlockCacheBytes, blockHeapSize)
 	headersLRU := cache.NewHashByteLRU(HeaderCacheBytes, headerHeapSize)
+	blockTxnHashesLRU := cache.NewHashByteLRU(BlockTxnHashesCacheBytes, blockTxnHashesHeapSize)
 
 	evmCallTimeout := conf.EvmCallTimeout
 	if evmCallTimeout == 0 {
@@ -255,6 +277,7 @@ func NewBaseApi(f *rpchelper.Filters, stateCache kvcache.Cache, blockReader dbse
 		stateCache:        stateCache,
 		blocksLRU:         blocksLRU,
 		headersLRU:        headersLRU,
+		blockTxnHashesLRU: blockTxnHashesLRU,
 		_blockReader:      blockReader,
 		_txnReader:        blockReader,
 		_txNumReader:      blockReader.TxnumReader(),
@@ -452,6 +475,31 @@ func (api *BaseAPI) readBlockByHash(ctx context.Context, tx kv.Tx, hash common.H
 	}
 
 	return api.readBlock(ctx, tx, hash, *number, txnHashes)
+}
+
+// readBlockTxnHashes reads a block for a response without full transactions. A decoded block in
+// blocksLRU is used when there is one, but only the block's txn hashes are cached, so these
+// responses do not keep decoded blocks alive.
+func (api *BaseAPI) readBlockTxnHashes(ctx context.Context, tx kv.Tx, hash common.Hash, number uint64) (*blockTxnHashes, error) {
+	if b, ok := api.blockTxnHashesLRU.Get(hash); ok {
+		return b, nil
+	}
+	var b *blockTxnHashes
+	if block, ok := api.blocksLRU.Get(hash); ok && block != nil {
+		b = &blockTxnHashes{}
+		b.block, b.txnHashes, b.size = types.SplitTxnHashes(block)
+	} else {
+		block, txnHashes, size, err := api._blockReader.BlockTxnHashes(ctx, tx, hash, number)
+		if err != nil || block == nil {
+			return nil, err
+		}
+		b = &blockTxnHashes{block: block, txnHashes: txnHashes, size: size}
+	}
+	// see readBlock: an empty block can be a non-canonical one whose txns were removed
+	if len(b.txnHashes) > 0 {
+		api.blockTxnHashesLRU.Add(hash, b)
+	}
+	return b, nil
 }
 
 func (api *BaseAPI) blockWithSenders(ctx context.Context, tx kv.Tx, hash common.Hash, number uint64) (*types.Block, error) {

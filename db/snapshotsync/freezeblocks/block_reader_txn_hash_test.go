@@ -129,6 +129,47 @@ func createTestBodySegment(t testing.TB, from, to uint64, dir string, ver snapty
 	require.NoError(t, idx.Build(t.Context()))
 }
 
+// createTestHeaderSegment writes a headers file holding one header per block of [from, to), stored as
+// the block files store them: hash prefix byte, header encoding.
+func createTestHeaderSegment(t testing.TB, from, to uint64, dir string, ver snaptype.Version, logger log.Logger) {
+	t.Helper()
+	segPath := filepath.Join(dir, snaptype.SegmentFileName(ver, from, to, snaptype2.Enums.Headers))
+	c, err := seg.NewCompressor(t.Context(), "test", segPath, dir, seg.DefaultCfg, log.LvlDebug, logger)
+	require.NoError(t, err)
+	defer c.Close()
+	c.DisableFsync()
+	var hashes []common.Hash
+	for blockNum := from; blockNum < to; blockNum++ {
+		h := &types.Header{Number: *uint256.NewInt(blockNum), Extra: []byte("header")}
+		enc, encodeErr := rlp.EncodeToBytes(h)
+		require.NoError(t, encodeErr)
+		hashes = append(hashes, h.Hash())
+		require.NoError(t, c.AddWord(append([]byte{h.Hash()[0]}, enc...)))
+	}
+	require.NoError(t, c.Compress())
+
+	d, err := seg.NewDecompressor(segPath)
+	require.NoError(t, err)
+	defer d.Close()
+	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
+		KeyCount:   len(hashes),
+		BucketSize: 10,
+		TmpDir:     dir,
+		IndexFile:  filepath.Join(dir, snaptype.IdxFileName(ver, from, to, snaptype2.Indexes.HeaderHash.Name)),
+		LeafSize:   8,
+		Enums:      true,
+		BaseDataID: from,
+	}, logger)
+	require.NoError(t, err)
+	defer idx.Close()
+	idx.DisableFsync()
+	for i, g, pos := 0, d.MakeGetter(), uint64(0); g.HasNext(); i++ {
+		require.NoError(t, idx.AddKey(hashes[i][:], pos))
+		pos, _ = g.Skip()
+	}
+	require.NoError(t, idx.Build(t.Context()))
+}
+
 // A transaction larger than the pooled buffer must not cost an allocation of its
 // size on every call: the grown buffer goes back to the pool.
 func TestTxnHashByIdxInBlockReusesGrownBuffer(t *testing.T) {
@@ -437,4 +478,56 @@ func TestTxsFromSnapshotWithTxnHashes(t *testing.T) {
 	for i, txn := range read {
 		require.Equal(t, txns[i].Hash(), txn.Hash(), "txn %d", i)
 	}
+}
+
+// A block read from the files without decoding its txns has the txn hashes and size of the block
+// BlockWithSenders reads.
+func TestBlockTxnHashesFromFiles(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs)
+	logger := log.New()
+	ver := version.V1_0
+
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signer := types.LatestSignerForChainID(uint256.NewInt(1))
+	to := common.Address{1}
+	var txns []types.Transaction
+	for _, txn := range []types.Transaction{
+		types.NewTransaction(0, to, uint256.NewInt(1), 1_000_000, uint256.NewInt(1), nil),
+		&types.DynamicFeeTransaction{
+			CommonTx: types.CommonTx{Nonce: 1, To: &to, GasLimit: 1_000_000, Data: make([]byte, 300)},
+			ChainID:  *uint256.NewInt(1),
+			TipCap:   *uint256.NewInt(1),
+			FeeCap:   *uint256.NewInt(2),
+		},
+	} {
+		signed, signErr := types.SignTx(txn, *signer, key)
+		require.NoError(t, signErr)
+		txns = append(txns, signed)
+	}
+	createTestHeaderSegment(t, 1, 1000, dirs.Snap, ver, logger)
+	createTestBodySegment(t, 1, 1000, dirs.Snap, ver, 0, map[uint64]uint32{5: uint32(len(txns)) + 2}, logger)
+	system := signTxns(t, 2) // the first and last txn ids of a block are its system txns
+	createTestTxnSegment(t, 1, 1000, dirs.Snap, ver, 0, []types.Transaction{system[0], txns[0], txns[1], system[1]}, logger)
+
+	snapshots := db.(HasBlockFiles).DebugBlockFiles()
+	require.NoError(t, snapshots.OpenFolder())
+	blockReader := NewBlockReader(snapshots)
+	tx, err := db.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	want, _, err := blockReader.BlockWithSenders(t.Context(), tx, common.Hash{}, 5)
+	require.NoError(t, err)
+	require.NotNil(t, want)
+	require.Len(t, want.Transactions(), len(txns))
+
+	got, txnHashes, size, err := blockReader.BlockTxnHashes(t.Context(), tx, common.Hash{}, 5)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, want.Hash(), got.Hash())
+	require.Empty(t, got.Transactions())
+	require.Equal(t, []common.Hash{txns[0].Hash(), txns[1].Hash()}, txnHashes)
+	require.Equal(t, uint64(want.Size()), size)
 }

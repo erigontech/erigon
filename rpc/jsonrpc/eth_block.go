@@ -232,6 +232,13 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 		if err := api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum); err != nil {
 			return nil, err
 		}
+		if !fullTx {
+			hash, ok, err := api._blockReader.CanonicalHash(ctx, tx, blockNum)
+			if err != nil || !ok {
+				return nil, err
+			}
+			return api.marshalBlockTxnHashes(ctx, tx, hash, blockNum)
+		}
 		b, err = api.readBlockByNumber(ctx, tx, blockNum, true)
 		if err != nil {
 			if errors.As(err, &rpc.BlockNotFoundErr{}) {
@@ -252,6 +259,19 @@ func (api *APIImpl) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber
 	}
 
 	return response, nil
+}
+
+// marshalBlockTxnHashes is the response without full transactions for the block with this hash
+// and number, or nil when there is no such block.
+func (api *BaseAPI) marshalBlockTxnHashes(ctx context.Context, tx kv.Tx, hash common.Hash, number uint64) (*ethapi.RPCBlock, error) {
+	b, err := api.readBlockTxnHashes(ctx, tx, hash, number)
+	if err != nil {
+		return nil, err
+	}
+	if b == nil {
+		return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
+	}
+	return ethapi.RPCMarshalBlockTxnHashes(b.block, b.txnHashes, b.size), nil
 }
 
 func (api *BaseAPI) marshalBlock(ctx context.Context, tx kv.TemporalTx, block *types.Block, fullTx, useReceipts bool) (*ethapi.RPCBlock, error) {
@@ -348,6 +368,9 @@ func (api *APIImpl) GetBlockByHash(ctx context.Context, numberOrHash rpc.BlockNu
 	err = api.BaseAPI.checkPruneBlocks(ctx, tx, blockNumber)
 	if err != nil {
 		return nil, err
+	}
+	if !fullTx {
+		return api.marshalBlockTxnHashes(ctx, tx, hash, blockNumber)
 	}
 
 	block, err := api.readBlockByHash(ctx, tx, hash, true)

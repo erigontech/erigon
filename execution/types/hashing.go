@@ -141,6 +141,18 @@ func (e *TxnEncodings) hashBatch() {
 	e.buf, e.msgs = e.buf[:0], e.msgs[:0]
 }
 
+// Hashes returns the hashes of the added encodings, in order.
+func (e *TxnEncodings) Hashes() []common.Hash {
+	if len(e.msgs) > 0 {
+		e.hashBatch()
+	}
+	hashes := make([]common.Hash, len(e.hashes))
+	for i := range e.hashes {
+		hashes[i] = e.hashes[i]
+	}
+	return hashes
+}
+
 // CacheHashes sets the cached hash of txs[i] to the hash of the i-th added encoding.
 func (e *TxnEncodings) CacheHashes(txs []Transaction) {
 	if len(e.msgs) > 0 {
