@@ -392,14 +392,9 @@ func (api *BaseAPI) acquireTraceSlot(ctx context.Context) (release func(), err e
 	release, err = rpc.TakeUntilAnswered(ctx, api.traceSlots, api.evmCallTimeout)
 	if errors.Is(err, rpc.ErrTokenTimeout) {
 		rpc.SetOverloadedFlag(ctx)
-		return nil, api.traceSlotsBusy()
+		return nil, &rpc.CustomError{Code: rpc.ErrCodeServerOverloaded, Message: fmt.Sprintf("%s: all %d trace slots (--rpc.trace.concurrency) stayed taken for %v (--rpc.evmtimeout)", rpc.ErrMsgServerOverloaded, cap(api.traceSlots), api.evmCallTimeout)}
 	}
 	return release, err
-}
-
-// traceSlotsBusy is the answer to a request that found every trace slot taken for --rpc.evmtimeout.
-func (api *BaseAPI) traceSlotsBusy() error {
-	return &rpc.CustomError{Code: rpc.ErrCodeServerOverloaded, Message: fmt.Sprintf("%s: all %d trace slots (--rpc.trace.concurrency) stayed taken for %v (--rpc.evmtimeout)", rpc.ErrMsgServerOverloaded, cap(api.traceSlots), api.evmCallTimeout)}
 }
 
 // reserve adds the n bytes a trace is about to keep and reports whether the request still fits within the limit.

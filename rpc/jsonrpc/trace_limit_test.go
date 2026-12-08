@@ -565,22 +565,21 @@ func TestTraceMethodsTakeASlot(t *testing.T) {
 		},
 	}
 
+	const busy = "server overloaded, retry later: all 1 trace slots (--rpc.trace.concurrency) stayed taken for 500ms (--rpc.evmtimeout)"
 	release, err := base.acquireTraceSlot(context.Background())
 	require.NoError(t, err)
 	for name, call := range methods {
-		require.Equal(t, base.traceSlotsBusy(), call(t.Context()), name)
+		require.Equal(t, &rpc.CustomError{Code: rpc.ErrCodeServerOverloaded, Message: busy}, call(t.Context()), name)
 	}
 	server := rpc.NewServer(1, false, false, false, log.New(), 100)
 	require.NoError(t, server.RegisterName("trace", api))
-	busy, err := json.Marshal(base.traceSlotsBusy().Error())
-	require.NoError(t, err)
 	for _, call := range []string{`"trace_transaction","params":["0x` + strings.Repeat("00", 32) + `"]`, `"trace_filter","params":[{}]`} {
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":`+call+`}`))
 		req.Header.Set("Content-Type", "application/json")
 		answer := httptest.NewRecorder()
 		server.ServeHTTP(answer, req)
 		require.Equal(t, http.StatusServiceUnavailable, answer.Code, call)
-		require.JSONEq(t, `{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":`+string(busy)+`}}`, answer.Body.String(), call)
+		require.JSONEq(t, `{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"`+busy+`"}}`, answer.Body.String(), call)
 	}
 	release()
 	for name, call := range methods {
