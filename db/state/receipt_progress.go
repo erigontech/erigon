@@ -34,8 +34,9 @@ var receiptBackfillKey = [kv.DomainLen][]byte{
 	kv.RCacheDomain:  []byte(kv.TblRCacheVals + "backfill"),
 }
 
-// ReceiptBackfillProgress returns the next transaction to replay and the exclusive
-// target. A paused replay remains authoritative even if live execution is far ahead.
+// ReceiptBackfillProgress returns the saved progress (next) and target, both
+// exclusive transaction bounds. Advancing the execution head leaves the checkpoint
+// in place. If next falls inside a step, replay can restart at that step's beginning.
 func ReceiptBackfillProgress(tx kv.Tx, domain kv.Domain) (next, target uint64, ok bool, err error) {
 	return readSnapshotRange(tx, receiptBackfillKey[domain])
 }

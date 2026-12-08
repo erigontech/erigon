@@ -1081,11 +1081,12 @@ func (a *Aggregator) snapshotBuildEnd(toStep kv.Step, collateToTxNum uint64) kv.
 func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step, buildEnd kv.Step, limiter *semaphore.Weighted, filesDone <-chan struct{}) error {
 	ac := a.BeginFilesRo()
 	defer ac.Close()
+	// Reserve ready receipt steps before taking the shared build permit so other
+	// snapshot jobs can run while this build waits for the MDBX writer.
 	domains, err := ac.prepareBuildStep(ctx, db, step, buildEnd)
 	if err != nil {
 		return err
 	}
-	// Reserve the step first so other snapshot jobs can build while MDBX is busy.
 	if limiter != nil {
 		if err := limiter.Acquire(ctx, 1); err != nil {
 			return err

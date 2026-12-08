@@ -63,8 +63,8 @@ func BeginReceiptBackfill(tx kv.TemporalRwTx, domains []kv.Domain, target uint64
 			return nil, err
 		}
 		if next < target {
-			// MDBX stores one latest value per step. Replay the whole last step
-			// if an earlier run stopped inside it.
+			// The values table keeps one value per key per step. Start at the
+			// step boundary so replay includes earlier writes to those keys.
 			b.start[name] = next - next%at.d[name].stepSize
 			b.first = min(b.first, b.start[name])
 		}
@@ -75,8 +75,10 @@ func BeginReceiptBackfill(tx kv.TemporalRwTx, domains []kv.Domain, target uint64
 // FirstTxNum is the first transaction to replay, or the target if all domains are complete.
 func (b *ReceiptBackfill) FirstTxNum() uint64 { return b.first }
 
-// Replace clears the old versions in [start, end) for each domain. Only the
-// execution tip can end inside a step, since no later value shares that step.
+// Replace clears each domain's old values in [start, end). A batch may end
+// inside a step only at the execution tip, where no later writes share that step.
+// If live receipts follow, Replace also clears history at end. Finish rebuilds
+// the first live transaction's previous values from the replayed data.
 func (b *ReceiptBackfill) Replace(ctx context.Context, end, executionEnd uint64) error {
 	if end > min(b.target, executionEnd) {
 		return fmt.Errorf("receipt backfill end %d exceeds target %d or execution end %d", end, b.target, executionEnd)
@@ -96,7 +98,7 @@ func (b *ReceiptBackfill) Replace(ctx context.Context, end, executionEnd uint64)
 	historyEnd := end
 	if end < executionEnd {
 		b.tail = make(map[kv.Domain][]receiptTailValue)
-		historyEnd++ // The first live transaction also needs a new previous value.
+		historyEnd++
 	}
 	for _, name := range b.domains {
 		from := b.start[name]

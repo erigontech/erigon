@@ -198,7 +198,8 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 }
 
 func replayCustomTraceBatches(ctx context.Context, cfg CustomTraceCfg, agg *dbstate.Aggregator, logger log.Logger) error {
-	// Keep the domains unaligned until all scheduled files are published, including on error.
+	// Keep the selected domains and indexes unaligned until all submitted builds
+	// and their merges finish, even if replay fails.
 	defer waitForCustomTraceFiles(ctx, agg, logger)
 	prune := func() error {
 		return cfg.db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
@@ -243,8 +244,9 @@ type customTraceRange struct {
 	receipts           *dbstate.ReceiptBackfill
 }
 
-// Choose the range in the transaction that will replace it. In particular, only
-// the current execution tip can end the last batch inside a step.
+// Choose the batch in the transaction that will replace its data. While receipts
+// still need replay, batches end at a step boundary or the current execution tip.
+// When only indexes remain, batches use a block limit.
 func (cfg CustomTraceCfg) prepareCustomTraceRange(ctx context.Context, tx kv.TemporalRwTx, indexCursor, requestedEnd uint64) (b customTraceRange, err error) {
 	head, err := stages.GetStageProgress(tx, stages.Execution)
 	if err != nil {
@@ -262,8 +264,8 @@ func (cfg CustomTraceCfg) prepareCustomTraceRange(ctx context.Context, tx kv.Tem
 	b.target = min(requestedEnd, executionEnd)
 	domains := cfg.Produce.receiptDomains()
 	size := cfg.db.StepSize()
-	// Keep the original target if execution advances. Finish its partial step
-	// so replacing that step also accounts for any newer live receipts in it.
+	// If execution advances past a target inside a receipt step, include the
+	// newer transactions in that step so replay preserves their writes.
 	if rem := b.target % size; len(domains) > 0 && rem != 0 {
 		b.target += min(size-rem, executionEnd-b.target)
 	}
