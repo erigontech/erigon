@@ -337,8 +337,8 @@ func (f *ForkChoiceStore) computeHeadGloasWithAnchorFallback(justifiedCheckpoint
 	return f.computeHeadGloas(justifiedCheckpoint, cs, currentSlot)
 }
 
-// computeHeadGloas keeps viability checks, weights and payload tiebreakers on currentSlot, the slot whose start the
-// caller ran under f.mu, even when the clock advances during this walk.
+// computeHeadGloas keeps viability checks, weights and payload tiebreakers on currentSlot, the slot head selection
+// evaluates, even when the clock advances during this walk.
 func (f *ForkChoiceStore) computeHeadGloas(justifiedCheckpoint solid.Checkpoint, cs *checkpointState, currentSlot uint64) (ForkChoiceNode, uint64, error) {
 	nodes, nodeChildren, optimisticFallback := f.getFilteredNodeTree(justifiedCheckpoint, currentSlot)
 	f.fallbackHead = nil
