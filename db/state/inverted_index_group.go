@@ -58,7 +58,7 @@ type iiGroup struct {
 }
 
 func (g *iiGroup) alloc(key []byte) []byte {
-	if len(g.arena)+len(key) > cap(g.arena) {
+	if g.arena == nil || len(g.arena)+len(key) > cap(g.arena) { // an empty key needs a non-nil slice: etl loads a nil value as a delete
 		g.arena = make([]byte, 0, max(int(iiArenaChunk), len(key)))
 	}
 	start := len(g.arena)
@@ -102,9 +102,23 @@ func (g *iiGroup) sortTxNums() {
 }
 
 // spillGroup moves the group to the etl collectors; the rest of the batch goes to etl too.
+// On error the group stays and the collectors are dropped, so a retry writes the whole batch.
 func (w *InvertedIndexBufferedWriter) spillGroup() error {
-	g := w.group
+	if err := w.collectGroup(); err != nil {
+		w.index.Close()
+		w.index = nil
+		if w.indexKeys != nil {
+			w.indexKeys.Close()
+			w.indexKeys = nil
+		}
+		return err
+	}
 	w.group = nil
+	return nil
+}
+
+func (w *InvertedIndexBufferedWriter) collectGroup() error {
+	g := w.group
 	w.index = newWriterCollector(w.filenameBase+".ii.vals", w.tmpdir, w.logger)
 	g.sortTxNums()
 	for id, key := range g.keys {

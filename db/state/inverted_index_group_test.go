@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
@@ -327,4 +328,58 @@ func TestIIWriterFlushRetryAfterCursorError(t *testing.T) {
 			require.Len(t, dumpIITables(t, db), 2)
 		})
 	}
+}
+
+func TestIIWriterEmptyKeySpillMatchesEtl(t *testing.T) {
+	run := func(groupRAM datasize.ByteSize, spill bool) []string {
+		db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
+		defer db.Close()
+		w := newIIStreamWriter(db, "logaddrs", groupRAM, t.TempDir())
+		defer w.close()
+		require.NoError(t, w.Add([]byte{}, 5))
+		require.NoError(t, w.Add([]byte("a"), 5))
+		require.NoError(t, w.Add([]byte{}, 6))
+		if spill {
+			require.NoError(t, w.spillGroup())
+		}
+		require.NoError(t, flushIIWriter(t.Context(), db, w, nil))
+		return dumpIITables(t, db)
+	}
+	grouped := run(iiGroupRAM, false)
+	require.Len(t, grouped, 5) // keys table: (5, ""), (5, "a"), (6, ""); index: "" and "a"
+	require.Equal(t, grouped, run(0, false), "etl")
+	require.Equal(t, grouped, run(iiGroupRAM, true), "spilled")
+}
+
+func TestIIWriterSpillErrorKeepsGroup(t *testing.T) {
+	db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
+	w := newIIStreamWriter(db, "logaddrs", iiGroupRAM, t.TempDir())
+	defer w.close()
+	require.NoError(t, w.Add([]byte("a"), 5))
+	require.NoError(t, w.Add([]byte("b"), 6))
+	tooLong := make([]byte, etl.MaxKeyLen+1)
+	w.group.add(tooLong, 7) // a key Add rejects, so the spill fails after collecting "a" and "b"
+	require.Error(t, w.spillGroup())
+	require.NotNil(t, w.group)
+	require.Nil(t, w.index)
+	require.Nil(t, w.indexKeys)
+
+	w.group.keys[2] = w.group.keys[2][:1] // the failure goes away: the retry must write every row
+	require.NoError(t, w.spillGroup())
+	require.NoError(t, flushIIWriter(t.Context(), db, w, nil))
+	require.Len(t, dumpIITables(t, db), 6)
+}
+
+func TestIIWriterRejectsLongKeyAtAdd(t *testing.T) {
+	db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
+	tooLong := make([]byte, etl.MaxKeyLen+1)
+	grouped := newIIStreamWriter(db, "logaddrs", iiGroupRAM, t.TempDir())
+	defer grouped.close()
+	spilled := newIIStreamWriter(db, "logaddrs", 0, t.TempDir())
+	defer spilled.close()
+	require.NoError(t, spilled.Add([]byte("a"), 5)) // spills, so later adds go to etl
+	require.NotNil(t, spilled.index)
+	etlErr := spilled.Add(tooLong, 6)
+	require.Error(t, etlErr)
+	require.EqualError(t, grouped.Add(tooLong, 6), etlErr.Error())
 }

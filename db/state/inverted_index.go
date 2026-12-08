@@ -378,6 +378,9 @@ func (w *InvertedIndexBufferedWriter) Add(key []byte, txNum uint64) error {
 		}
 		return w.index.Collect(key, w.txNumBytes[:])
 	}
+	if len(key) > etl.MaxKeyLen { // the etl path rejects it at Add too
+		return fmt.Errorf("%s: key of %d bytes exceeds %d", w.filenameBase+".ii.vals", len(key), etl.MaxKeyLen)
+	}
 	if w.group == nil {
 		w.group = &iiGroup{ids: map[string]int32{}}
 	}
