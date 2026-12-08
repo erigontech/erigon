@@ -37,7 +37,7 @@ var (
 
 var _ SyncedData = (*SyncedDataManager)(nil)
 
-// copyHookForTest, when non-nil, runs inside publishHeadState's writeLock
+// copyHookForTest, when non-nil, runs inside publishHeadStateLocked's writeLock
 // section immediately before copying the incoming state. Tests use it to
 // pause a writer at a known point and prove other operations do or do not
 // block on it.
@@ -56,7 +56,7 @@ type SyncedDataManager struct {
 
 	accessLock sync.RWMutex // lock used for accessing atomic methods
 	mu         sync.RWMutex
-	writeLock  sync.Mutex // serializes publishHeadState callers; held across the copy so writers cannot overtake each other
+	writeLock  sync.Mutex // serializes publishHeadStateLocked callers; held across the copy so writers cannot overtake each other
 }
 
 type headIdentity struct {
@@ -181,7 +181,7 @@ func (s *SyncedDataManager) publishHeadStateLocked(newState *state.CachingBeacon
 	return nil
 }
 
-// copyState performs the copy that publishHeadState swaps in. copyHookForTest,
+// copyState performs the copy that publishHeadStateLocked swaps in. copyHookForTest,
 // when set, runs immediately before it - bundled into the same call so that
 // wherever the copy ends up relative to other locks, the hook's pause point
 // moves with it.

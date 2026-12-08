@@ -349,6 +349,10 @@ func newSimulator(
 	evmCallTimeout time.Duration,
 	commitmentHistory bool,
 ) *simulator {
+	// A zero cap means no cap. Raising it here lets a zero budget mean only that it is used up.
+	if gasCap == 0 {
+		gasCap = math.MaxUint64 / 2
+	}
 	// The gas budget is intentionally shared across all simulated blocks (similar to eth_call's
 	// gas cap). Each call takes its receipt gas off it. Per-block gas limits are enforced
 	// separately via blockContext.GasLimit in sanitizeCall. This prevents DoS by bounding the
@@ -521,19 +525,13 @@ func (s *simulator) sanitizeCall(
 		args.Nonce = (*hexutil.Uint64)(&nonce)
 	}
 
-	// Determine the effective per-call gas cap: use globalGasCap if set, otherwise a large safety bound.
-	effectiveCap := globalGasCap
-	if effectiveCap == 0 {
-		effectiveCap = uint64(math.MaxUint64 / 2)
-	}
-
 	isAmsterdam := s.chainConfig.IsAmsterdam(blockContext.Time)
 	blockGas := protocol.NewBlockGasPool(gasLeft(blockContext.GasLimit, gasUsed.BlockExecution),
 		gasLeft(blockContext.GasLimit, gasUsed.BlockState), 0)
 
 	if args.Gas == nil {
-		// Default to the largest gas the block can still include, capped by the node's effective gas cap.
-		remaining := min(protocol.MaxInclusionGas(blockGas, isAmsterdam, !s.validation), effectiveCap)
+		// Default to the largest gas the block can still include, capped by the request's gas cap.
+		remaining := min(protocol.MaxInclusionGas(blockGas, isAmsterdam, !s.validation), globalGasCap)
 		args.Gas = (*hexutil.Uint64)(&remaining)
 	}
 	executionContribution, stateContribution := protocol.InclusionContributions(uint64(*args.Gas), isAmsterdam, !s.validation)
@@ -541,8 +539,9 @@ func (s *simulator) sanitizeCall(
 		return blockGasLimitReachedError(fmt.Sprintf("block gas limit reached: gas %d, execution gas left %d, state gas left %d",
 			uint64(*args.Gas), blockGas.ExecutionGasAvailable(), blockGas.StateGasAvailable()))
 	}
-	// The block admits the gas the call asked for; the request's gas cap only lowers it afterwards.
-	if globalGasCap > 0 && globalGasCap < uint64(*args.Gas) {
+	// The block admits the gas the call asked for; the request's gas cap only lowers it afterwards,
+	// to zero once the cap is used up (ToMessage reads a zero cap as no cap).
+	if globalGasCap < uint64(*args.Gas) {
 		log.Warn("Caller gas above allowance, capping", "requested", args.Gas, "cap", globalGasCap)
 		args.Gas = (*hexutil.Uint64)(&globalGasCap)
 	}
@@ -774,8 +773,11 @@ func (s *simulator) simulateBlock(
 		return nil, nil, err
 	}
 	// Create a custom block context and apply any custom block overrides
-	blockCtx := transactions.NewEVMBlockContextWithOverrides(ctx, s.engine, header, tx, s.newSimulatedCanonicalReader(ancestors), s.chainConfig,
+	blockCtx, err := transactions.NewEVMBlockContextWithOverrides(ctx, s.engine, header, tx, s.newSimulatedCanonicalReader(ancestors), s.chainConfig,
 		bsc.BlockOverrides, blockHashOverrides)
+	if err != nil {
+		return nil, nil, err
+	}
 	rules := blockCtx.Rules(s.chainConfig)
 
 	// Determine the active precompiled contracts for this block.
@@ -1070,10 +1072,6 @@ func (s *simulator) simulateCall(
 	_, storeEVM, cleanup := setupEVMTimeout(ctx, s.evmCallTimeout)
 	defer cleanup()
 
-	// A zero budget would read as no cap below.
-	if s.gasBudget == 0 {
-		return nil, nil, nil, txValidationError(protocol.ErrGasLimitReached)
-	}
 	globalGasCap := s.gasBudget
 	// sanitizeCall fills zero dynamic fees when the block has a base fee, even one overridden
 	// before London; only the fields the caller named make a dynamic fee call.
@@ -1260,7 +1258,7 @@ func txValidationError(err error) error {
 		return &rpc.CustomError{Message: err.Error(), Code: rpc.ErrCodeInsufficientFunds}
 	case errors.Is(err, protocol.ErrIntrinsicGas):
 		return &rpc.CustomError{Message: err.Error(), Code: rpc.ErrCodeIntrinsicGas}
-	case errors.Is(err, protocol.ErrMaxInitCodeSizeExceeded):
+	case errors.Is(err, vm.ErrMaxInitCodeSizeExceeded):
 		return &rpc.CustomError{Message: err.Error(), Code: rpc.ErrCodeMaxInitCodeSizeExceeded}
 	}
 	return &rpc.CustomError{
