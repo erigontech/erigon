@@ -20,6 +20,7 @@ PROTECTED='
 (^|/)\.gemini(/|$)
 (^|/)\.vscode(/|$)
 (^|/)\.devcontainer(/|$)
+(^|/)\.devcontainer\.json$
 (^|/)agents(\.override)?\.md$
 (^|/)claude(\.local)?\.md$
 (^|/)gemini\.md$
@@ -58,30 +59,8 @@ fi
 
 # A separate assignment, so that a failed request stops the script.
 state=$(gh api "repos/$REPO/pulls/$PR" --jq .state)
-closed_now=false
 if [ "$state" = open ]; then
   gh api -X PATCH "repos/$REPO/pulls/$PR" -f state=closed >/dev/null
-  closed_now=true
-fi
-
-# Remove runs that wait for approval, so nobody approves them later, and cancel
-# runs that already started. Runs of a fork pull request are not linked to it,
-# so they are matched by head repository id (a fork can be renamed) and commit.
-# All pages are read first: deleting runs shifts the later pages.
-gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=100" --paginate \
-  >"$tmp/runs.json"
-jq -r --arg repo_id "$HEAD_REPO_ID" \
-  '.workflow_runs[] | select((.head_repository.id | tostring) == $repo_id) | "\(.id) \(.status) \(.conclusion)"' \
-  "$tmp/runs.json" \
-| while read -r id status conclusion; do
-    if [ "$status" = action_required ] || [ "$conclusion" = action_required ]; then
-      gh api -X DELETE "repos/$REPO/actions/runs/$id" || echo "::warning::could not delete run $id"
-    elif [ "$status" != completed ]; then
-      gh api -X POST "repos/$REPO/actions/runs/$id/cancel" || echo "::warning::could not cancel run $id"
-    fi
-  done
-
-if [ "$closed_now" = true ]; then
   {
     echo "This pull request changes files that only team members may change:"
     echo
@@ -94,6 +73,26 @@ if [ "$closed_now" = true ]; then
       echo "cc @${NOTIFICATION_TEAM#@}"
     fi
   } >"$tmp/comment.md"
+  # The notification must not block the cleanup below.
   gh pr comment "$PR" --repo "$REPO" --body-file "$tmp/comment.md" \
     || echo "::warning::could not comment on pull request $PR"
 fi
+
+# Remove runs that wait for approval, so nobody approves them later, and cancel
+# runs that already started. Runs of a fork pull request are not linked to it,
+# so they are matched by head repository id (a fork can be renamed) and commit.
+# All pages are read first: deleting runs shifts the later pages.
+gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=100" --paginate \
+  >"$tmp/runs.json"
+jq -r --arg repo_id "$HEAD_REPO_ID" \
+  '.workflow_runs[] | select((.head_repository.id | tostring) == $repo_id) | "\(.id) \(.status) \(.conclusion)"' \
+  "$tmp/runs.json" >"$tmp/runs.txt"
+failed=0
+while read -r id status conclusion <&3; do
+  if [ "$status" = action_required ] || [ "$conclusion" = action_required ]; then
+    gh api -X DELETE "repos/$REPO/actions/runs/$id" || { echo "::error::could not delete run $id"; failed=1; }
+  elif [ "$status" != completed ]; then
+    gh api -X POST "repos/$REPO/actions/runs/$id/cancel" || { echo "::error::could not cancel run $id"; failed=1; }
+  fi
+done 3<"$tmp/runs.txt"
+exit "$failed"

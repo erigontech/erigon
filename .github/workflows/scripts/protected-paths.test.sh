@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
-# Test harness for protected-paths.sh: runs it against a fake gh and asserts
-# whether the pull request is closed and which workflow runs are removed.
+# Test harness for protected-paths.sh and its workflow: runs the script against
+# a fake gh and asserts whether the pull request is closed, which workflow runs
+# are removed and how the job exits.
 # Run: bash .github/workflows/scripts/protected-paths.test.sh
 set -uo pipefail
 
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 script="$here/protected-paths.sh"
+workflow="$here/../protected-paths.yml"
 pass=0
 fail=0
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 # Runs at the head commit: the fork's own (id 42), the base repository's and
-# another fork's. Two pages, so cleanup must wait for the whole list.
+# another fork's, on two pages.
 cat >"$work/runs-page1.json" <<'EOF'
 {"workflow_runs":[
  {"id":101,"status":"completed","conclusion":"action_required","head_repository":{"id":42,"full_name":"renamed/erigon"}},
@@ -29,6 +31,7 @@ cat >"$work/runs-page2.json" <<'EOF'
 ]}
 EOF
 
+# Each FAKE_*_FAIL variable makes one kind of call fail.
 mkdir -p "$work/bin"
 cat >"$work/bin/gh" <<'EOF'
 #!/usr/bin/env bash
@@ -40,20 +43,32 @@ case "$*" in
     printf '%b' "$FAKE_FILES" | jq -R -s '{files: [split("\n")[] | select(. != "")
       | split("\t") | {filename: .[0]} + (if .[1] then {previous_filename: .[1]} else {} end)]}' ;;
   *"actions/runs?"*)
-    cat "$WORK/runs-page1.json"; echo "RUNS-PAGE2" >>"$GH_LOG"; cat "$WORK/runs-page2.json" ;;
-  *"-X PATCH"*) ;;
+    [ -n "${FAKE_RUNS_FAIL:-}" ] && exit 1
+    # Cleanup must not start while pages are still read, so the list must not
+    # be streamed into the loop.
+    [ -p /dev/stdout ] && echo "RUNS-PIPED" >>"$GH_LOG"
+    cat "$WORK/runs-page1.json" "$WORK/runs-page2.json" ;;
+  *"-X PATCH"*) [ -n "${FAKE_CLOSE_FAIL:-}" ] && exit 1; true ;;
+  *"-X DELETE"*) [ -n "${FAKE_DELETE_FAIL:-}" ] && exit 1; true ;;
+  *"/cancel"*) [ -n "${FAKE_CANCEL_FAIL:-}" ] && exit 1; true ;;
   *pulls/*) [ -n "${FAKE_STATE_FAIL:-}" ] && exit 1; echo "$FAKE_STATE" ;;
   "pr comment"*) [ -n "${FAKE_COMMENT_FAIL:-}" ] && exit 1; cat "${@: -1}" >>"$GH_LOG" ;;
 esac
 EOF
 chmod +x "$work/bin/gh"
 
-# run_case <name> <want_exit> <want_closed 0|1> <want_runs> <files> [VAR=value ...]
+logfile() { printf '%s/%s.log' "$work" "$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')"; }
+ok() { printf 'ok   - %s\n' "$1"; pass=$((pass + 1)); }
+not_ok() { printf 'FAIL - %s\n' "$1"; fail=$((fail + 1)); }
+
+# run_case <name> <want_exit> <want_close_calls> <want_runs> <files> [VAR=value ...]
 # <files>: one path per line; a renamed file is "new<TAB>old".
+# <want_runs>: the runs a DELETE or cancel was sent for.
 run_case() {
   local name="$1" want_exit="$2" want_closed="$3" want_runs="$4" files="$5"
   shift 5
-  local log="$work/$name.log" out rc closed runs
+  local log out rc closed runs
+  log=$(logfile "$name")
   : >"$log"
   out=$(env PATH="$work/bin:$PATH" WORK="$work" GH_LOG="$log" RUNNER_TEMP="$(mktemp -d "$work/tmp.XXXX")" \
     REPO=erigontech/erigon PR=7 AUTHOR=someone BASE_SHA=base HEAD_SHA=head HEAD_REPO_ID=42 \
@@ -63,80 +78,82 @@ run_case() {
   closed=$(grep -c -- '-X PATCH repos/erigontech/erigon/pulls/7 -f state=closed' "$log")
   runs=$(grep -oE -- '-X (DELETE|POST) repos/[^ ]*runs/[0-9]+' "$log" | sed -E 's#.*runs/##' | tr '\n' ' ' | sed 's/ $//')
   if [ "$rc" -eq "$want_exit" ] && [ "$closed" -eq "$want_closed" ] && [ "$runs" = "$want_runs" ]; then
-    printf 'ok   - %s\n' "$name"
-    pass=$((pass + 1))
+    ok "$name"
   else
-    printf 'FAIL - %s: want exit=%s closed=%s runs=[%s], got exit=%s closed=%s runs=[%s]\n' \
-      "$name" "$want_exit" "$want_closed" "$want_runs" "$rc" "$closed" "$runs"
+    not_ok "$name: want exit=$want_exit closed=$want_closed runs=[$want_runs], got exit=$rc closed=$closed runs=[$runs]"
     printf '%s\n' "$out" | sed 's/^/       | /'
-    fail=$((fail + 1))
   fi
 }
 
 # expect <name> <grep -E pattern>: the gh log of case <name> matches.
 expect() {
-  if grep -qE -- "$2" "$work/$1.log"; then
-    printf 'ok   - %s: log has %s\n' "$1" "$2"
-    pass=$((pass + 1))
-  else
-    printf 'FAIL - %s: log lacks %s\n' "$1" "$2"
-    fail=$((fail + 1))
-  fi
+  if grep -qE -- "$2" "$(logfile "$1")"; then ok "$1: log has $2"; else not_ok "$1: log lacks $2"; fi
 }
 
 # expect_not <name> <grep -E pattern>: the gh log of case <name> does not match.
 expect_not() {
-  if grep -qE -- "$2" "$work/$1.log"; then
-    printf 'FAIL - %s: log has %s\n' "$1" "$2"
-    fail=$((fail + 1))
-  else
-    printf 'ok   - %s: log lacks %s\n' "$1" "$2"
-    pass=$((pass + 1))
-  fi
+  if grep -qE -- "$2" "$(logfile "$1")"; then not_ok "$1: log has $2"; else ok "$1: log lacks $2"; fi
 }
 
 closes="101 102 104"
 
 run_case "author with write access" 0 0 "" '.github/workflows/x.yml\n' FAKE_PERM=write
 run_case "no protected path" 0 0 "" 'cl/foo.go\nREADME.md\n'
+
 run_case "workflow change" 0 1 "$closes" '.github/workflows/probe.yml\ncl/a.go\n'
+expect "workflow change" 'compare/base\.\.\.head'
 expect "workflow change" '^- `\.github/workflows/probe\.yml`$'
 expect "workflow change" '^cc @erigontech/notifications$'
-expect_not "workflow change" 'runs/(201|202|301)'
-run_case "agents.md below the root" 0 1 "$closes" 'cl/agents.md\n'
-run_case "AGENTS.override.md" 0 1 "$closes" 'db/AGENTS.override.md\n'
-run_case "CLAUDE.md" 0 1 "$closes" 'CLAUDE.md\n'
-run_case "CLAUDE.local.md" 0 1 "$closes" 'CLAUDE.local.md\n'
-run_case "agent skills" 0 1 "$closes" '.agents/skills/new/SKILL.md\n'
-run_case "agent directory below the root" 0 1 "$closes" 'tools/x/.agents/skills/s/SKILL.md\n'
-run_case "claude settings" 0 1 "$closes" '.claude/settings.json\n'
-run_case "editor and tool config" 0 1 "$closes" '.vscode/tasks.json\n.mcp.json\n.cursorrules\n'
-run_case "security files" 0 1 "$closes" 'docs/CODEOWNERS\nSECURITY.md\n.gitmodules\n'
+expect_not "workflow change" 'runs/(103|201|202|301)'
+expect_not "workflow change" 'RUNS-PIPED'
+
+# Every protected name, in a sub-directory, so that removing a pattern or making
+# it root-only fails a case.
+for path in \
+  sub/.github/x.yml sub/.agents/skills/s/SKILL.md sub/.claude/settings.json sub/.codex/config.toml \
+  sub/.cursor/rules/r.mdc sub/.gemini/settings.json sub/.vscode/tasks.json sub/.devcontainer/devcontainer.json \
+  sub/.devcontainer.json sub/agents.md sub/AGENTS.override.md sub/CLAUDE.md sub/CLAUDE.local.md \
+  sub/GEMINI.md sub/.cursorrules sub/.mcp.json sub/CODEOWNERS SECURITY.md .gitmodules; do
+  run_case "protected: $path" 0 1 "$closes" "$path\n"
+done
 run_case "rename out of a protected path" 0 1 "$closes" 'tools/x.yml\t.github/workflows/x.yml\n'
 run_case "symlink named like a protected directory" 0 1 "$closes" '.vscode\neditor/settings.json\n'
-run_case "look-alike paths" 0 0 "" 'docs/github/x.md\nmy.github/x\nagents.md.bak\nfoo/CODEOWNERS.txt\ndocs/SECURITY.md\n.githubx/y\n.vscode-old/a\n'
+run_case "look-alike paths" 0 0 "" 'docs/github/x.md\nmy.github/x\nagents.md.bak\nfoo/CODEOWNERS.txt\ndocs/SECURITY.md\nsub/.gitmodules\n.githubx/y\n.vscode-old/a\n'
 run_case "path that sanitizing would empty" 0 1 "$closes" "$(printf '%0200d' 0 | tr 0 '`')/AGENTS.md\n"
 run_case "300 files, the compare limit" 0 1 "$closes" "$(for i in $(seq 1 300); do printf 'cl/f%d.go\\n' "$i"; done)"
+
 run_case "compare API failure" 1 0 "" '' FAKE_COMPARE_FAIL=1
-run_case "pull request state API failure" 1 0 "" '.github/workflows/probe.yml\n' FAKE_STATE_FAIL=1
+run_case "state API failure" 1 0 "" '.github/workflows/probe.yml\n' FAKE_STATE_FAIL=1
+run_case "close failure" 1 1 "" '.github/workflows/probe.yml\n' FAKE_CLOSE_FAIL=1
+expect_not "close failure" 'pr comment'
+run_case "comment failure is not fatal" 0 1 "$closes" '.github/workflows/probe.yml\n' FAKE_COMMENT_FAIL=1
+run_case "runs listing failure after the comment" 1 1 "" '.github/workflows/probe.yml\n' FAKE_RUNS_FAIL=1
+expect "runs listing failure after the comment" '^cc @erigontech/notifications$'
+run_case "delete failure fails the job, other runs still handled" 1 1 "$closes" '.github/workflows/probe.yml\n' FAKE_DELETE_FAIL=1
+run_case "cancel failure fails the job, other runs still handled" 1 1 "$closes" '.github/workflows/probe.yml\n' FAKE_CANCEL_FAIL=1
+
 run_case "already closed: only cleanup" 0 0 "$closes" '.github/workflows/probe.yml\n' FAKE_STATE=closed
 expect_not "already closed: only cleanup" 'pr comment'
-run_case "comment failure is not fatal" 0 1 "$closes" '.github/workflows/probe.yml\n' FAKE_COMMENT_FAIL=1
 run_case "no notification team" 0 1 "$closes" '.github/workflows/probe.yml\n' NOTIFICATION_TEAM=
 expect_not "no notification team" '^cc '
-run_case "decides on the event commit" 0 1 "$closes" '.github/workflows/probe.yml\n'
-expect "decides on the event commit" 'compare/base\.\.\.head'
+
 long=$(for i in $(seq 1 25); do printf '.github/%0300d\\n' "$i"; done)
 run_case "long paths" 0 1 "$closes" "$long"
-if [ "$(grep -c '^- ' "$work/long paths.log")" -eq 20 ] && ! grep -qE '^- .{205,}' "$work/long paths.log"; then
-  printf 'ok   - long paths: 20 listed, each cut\n'; pass=$((pass + 1))
+if [ "$(grep -c '^- ' "$(logfile "long paths")")" -eq 20 ] && ! grep -qE '^- .{205,}' "$(logfile "long paths")"; then
+  ok "long paths: 20 listed, each cut"
 else
-  printf 'FAIL - long paths: want 20 cut lines\n'; fail=$((fail + 1))
+  not_ok "long paths: want 20 cut lines"
 fi
-if awk '/RUNS-PAGE2/{p=NR} /-X (DELETE|POST) .*runs/{if(!f)f=NR} END{exit !(p && f > p)}' "$work/workflow change.log"; then
-  printf 'ok   - cleanup starts after the whole run list is read\n'; pass=$((pass + 1))
+
+# The workflow must run on every event that can start runs of a closed pull
+# request, and only for pull requests from forks.
+for type in opened reopened synchronize edited closed; do
+  if grep -qxE "      - $type" "$workflow"; then ok "workflow: runs on $type"; else not_ok "workflow: does not run on $type"; fi
+done
+if grep -qxF '    if: github.event.pull_request.head.repo.full_name != github.repository' "$workflow"; then
+  ok "workflow: job condition is the fork check only"
 else
-  printf 'FAIL - cleanup started before the whole run list was read\n'; fail=$((fail + 1))
+  not_ok "workflow: job condition is not the fork check only"
 fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
