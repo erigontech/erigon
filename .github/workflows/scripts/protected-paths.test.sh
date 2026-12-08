@@ -50,7 +50,7 @@ case "$*" in
     cat "$WORK/runs-page1.json" "$WORK/runs-page2.json" ;;
   *"-X PATCH"*) [ -n "${FAKE_CLOSE_FAIL:-}" ] && exit 1; true ;;
   *"-X DELETE"*) [ -n "${FAKE_DELETE_FAIL:-}" ] && exit 1; true ;;
-  *"/cancel"*) [ -n "${FAKE_CANCEL_FAIL:-}" ] && exit 1; true ;;
+  *"/force-cancel"*) [ -n "${FAKE_CANCEL_FAIL:-}" ] && exit 1; true ;;
   *pulls/*) [ -n "${FAKE_STATE_FAIL:-}" ] && exit 1; echo "$FAKE_STATE" ;;
   "pr comment"*) [ -n "${FAKE_COMMENT_FAIL:-}" ] && exit 1; cat "${@: -1}" >>"$GH_LOG" ;;
 esac
@@ -105,6 +105,9 @@ expect "workflow change" 'compare/base\.\.\.head'
 expect "workflow change" '^- `\.github/workflows/probe\.yml`$'
 expect "workflow change" '^cc @erigontech/notifications$'
 expect_not "workflow change" 'runs/(103|201|202|301)'
+# A plain cancel lets jobs with `if: always()` run on.
+expect "workflow change" '-X POST repos/erigontech/erigon/actions/runs/102/force-cancel$'
+expect "workflow change" '-X POST repos/erigontech/erigon/actions/runs/104/force-cancel$'
 expect_not "workflow change" 'RUNS-PIPED'
 
 # Every protected name, in a sub-directory, so that removing a pattern or making

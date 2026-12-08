@@ -79,7 +79,8 @@ if [ "$state" = open ]; then
 fi
 
 # Remove runs that wait for approval, so nobody approves them later, and cancel
-# runs that already started. Runs of a fork pull request are not linked to it,
+# runs that already started. A plain cancel lets jobs with `if: always()` run on,
+# and the fork controls its workflows, so runs are force-cancelled. Runs of a fork pull request are not linked to it,
 # so they are matched by head repository id (a fork can be renamed) and commit.
 # All pages are read first: deleting runs shifts the later pages.
 gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=100" --paginate \
@@ -92,7 +93,7 @@ while read -r id status conclusion <&3; do
   if [ "$status" = action_required ] || [ "$conclusion" = action_required ]; then
     gh api -X DELETE "repos/$REPO/actions/runs/$id" || { echo "::error::could not delete run $id"; failed=1; }
   elif [ "$status" != completed ]; then
-    gh api -X POST "repos/$REPO/actions/runs/$id/cancel" || { echo "::error::could not cancel run $id"; failed=1; }
+    gh api -X POST "repos/$REPO/actions/runs/$id/force-cancel" || { echo "::error::could not cancel run $id"; failed=1; }
   fi
 done 3<"$tmp/runs.txt"
 exit "$failed"
