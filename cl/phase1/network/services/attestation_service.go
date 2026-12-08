@@ -219,6 +219,9 @@ type AttestationForGossip struct {
 	// ImmediateProcess indicates whether the attestation should be processed immediately or able to be scheduled for later processing.
 	ImmediateProcess bool
 	TopicForkDigest  *common.Bytes4
+	// SubnetID is the publication subnet the validation derived, so a locally submitted attestation can be
+	// published to the subnet its own validation used.
+	SubnetID uint64
 }
 
 func (a *AttestationForGossip) SetTopicForkDigest(digest common.Bytes4) {
@@ -422,7 +425,10 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	}
 	// [REJECT] The attestation is for the correct subnet -- i.e. compute_subnet_for_attestation(committees_per_slot, attestation.data.slot, index) == subnet_id
 	subnetID := computeSubnetForAttestation(committeesPerSlot, slot, committeeIndex, s.beaconCfg.SlotsPerEpoch, s.netCfg.AttestationSubnetCount)
-	if subnet == nil || subnetID != *subnet {
+	switch {
+	case subnet == nil && att.ImmediateProcess:
+		att.SubnetID = subnetID
+	case subnet == nil || subnetID != *subnet:
 		return errors.New("wrong subnet")
 	}
 
