@@ -158,10 +158,6 @@ type accountValues struct {
 	codeHash       accounts.CodeHash
 	selfDestruct   bool
 	createContract bool
-	// balanceType carries the balance-write interpretation (abs / credit / debit) on the account
-	// record the reader already consults for the original balance. A relative balance write records
-	// the delta as the balance value and the kind here; a read resolves original balance + delta.
-	balanceType BalanceType
 }
 
 // IsNil reports a bare marker with no account (a nil address, distinct from the zero-address).

@@ -740,13 +740,6 @@ type WriteHeader struct {
 // absolute set (0). It is the single "how it's applied" flag that replaces a separate
 // deferred-credit structure — a relative balance is just a balance whose write is folded,
 // not set.
-type BalanceType int8
-
-const (
-	BalanceDebit    BalanceType = -1
-	BalanceAbsolute BalanceType = 0
-	BalanceCredit   BalanceType = 1
-)
 
 func (h WriteHeader) String() string {
 	return fmt.Sprintf("%x %s (%d.%d)", h.Address, AccountKey{Path: h.Path, Key: h.Key}, h.Version.TxIndex, h.Version.Incarnation)
