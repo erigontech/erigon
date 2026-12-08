@@ -140,3 +140,23 @@ func TestBeaconStatePQSSZ(t *testing.T) {
 	cpy.aggregationCommitteeWindow.Get(5).Committees[0][0] = 99
 	require.Equal(t, uint64(1), decoded.aggregationCommitteeWindow.Get(5).Committees[0][0])
 }
+
+func TestPQPreregistrationSettersUpdateRoot(t *testing.T) {
+	s := newTestPQState(t)
+	_, err := s.HashSSZ()
+	require.NoError(t, err)
+	cpy, err := s.Copy()
+	require.NoError(t, err)
+
+	validatorPreregistrations := s.GetValidatorPreregistrations()
+	validatorPreregistrations.Set(0, &solid.ValidatorPreregistration{PubKey: common.Hash{9}, ExpirySlot: 301})
+	s.SetValidatorPreregistrations(validatorPreregistrations)
+	builderPreregistrations := s.GetBuilderPreregistrations()
+	builderPreregistrations.Append(&solid.BuilderPreregistration{PubKey: common.Hash{8}, ExpirySlot: 401})
+	s.SetBuilderPreregistrations(builderPreregistrations)
+
+	requireStateRootMatchesEncoding(t, s)
+	requireStateRootMatchesEncoding(t, cpy)
+	require.Equal(t, uint64(300), cpy.GetValidatorPreregistrations().Get(0).ExpirySlot)
+	require.Equal(t, 1, cpy.GetBuilderPreregistrations().Len())
+}

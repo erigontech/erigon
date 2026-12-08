@@ -2114,6 +2114,44 @@ func (c *MockBeaconStateGetBuilderPendingWithdrawalsCall) DoAndReturn(f func() *
 	return c
 }
 
+// GetBuilderPreregistrations mocks base method.
+func (m *MockBeaconState) GetBuilderPreregistrations() *solid.ListSSZ[*solid.BuilderPreregistration] {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetBuilderPreregistrations")
+	ret0, _ := ret[0].(*solid.ListSSZ[*solid.BuilderPreregistration])
+	return ret0
+}
+
+// GetBuilderPreregistrations indicates an expected call of GetBuilderPreregistrations.
+func (mr *MockBeaconStateMockRecorder) GetBuilderPreregistrations() *MockBeaconStateGetBuilderPreregistrationsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetBuilderPreregistrations", reflect.TypeOf((*MockBeaconState)(nil).GetBuilderPreregistrations))
+	return &MockBeaconStateGetBuilderPreregistrationsCall{Call: call}
+}
+
+// MockBeaconStateGetBuilderPreregistrationsCall wrap *gomock.Call
+type MockBeaconStateGetBuilderPreregistrationsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateGetBuilderPreregistrationsCall) Return(arg0 *solid.ListSSZ[*solid.BuilderPreregistration]) *MockBeaconStateGetBuilderPreregistrationsCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateGetBuilderPreregistrationsCall) Do(f func() *solid.ListSSZ[*solid.BuilderPreregistration]) *MockBeaconStateGetBuilderPreregistrationsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateGetBuilderPreregistrationsCall) DoAndReturn(f func() *solid.ListSSZ[*solid.BuilderPreregistration]) *MockBeaconStateGetBuilderPreregistrationsCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // GetBuilders mocks base method.
 func (m *MockBeaconState) GetBuilders() *solid.ListSSZ[*cltypes.Builder] {
 	m.ctrl.T.Helper()
@@ -2949,6 +2987,44 @@ func (c *MockBeaconStateGetValidatorChurnLimitCall) Do(f func() uint64) *MockBea
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockBeaconStateGetValidatorChurnLimitCall) DoAndReturn(f func() uint64) *MockBeaconStateGetValidatorChurnLimitCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// GetValidatorPreregistrations mocks base method.
+func (m *MockBeaconState) GetValidatorPreregistrations() *solid.ListSSZ[*solid.ValidatorPreregistration] {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetValidatorPreregistrations")
+	ret0, _ := ret[0].(*solid.ListSSZ[*solid.ValidatorPreregistration])
+	return ret0
+}
+
+// GetValidatorPreregistrations indicates an expected call of GetValidatorPreregistrations.
+func (mr *MockBeaconStateMockRecorder) GetValidatorPreregistrations() *MockBeaconStateGetValidatorPreregistrationsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetValidatorPreregistrations", reflect.TypeOf((*MockBeaconState)(nil).GetValidatorPreregistrations))
+	return &MockBeaconStateGetValidatorPreregistrationsCall{Call: call}
+}
+
+// MockBeaconStateGetValidatorPreregistrationsCall wrap *gomock.Call
+type MockBeaconStateGetValidatorPreregistrationsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateGetValidatorPreregistrationsCall) Return(arg0 *solid.ListSSZ[*solid.ValidatorPreregistration]) *MockBeaconStateGetValidatorPreregistrationsCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateGetValidatorPreregistrationsCall) Do(f func() *solid.ListSSZ[*solid.ValidatorPreregistration]) *MockBeaconStateGetValidatorPreregistrationsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateGetValidatorPreregistrationsCall) DoAndReturn(f func() *solid.ListSSZ[*solid.ValidatorPreregistration]) *MockBeaconStateGetValidatorPreregistrationsCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
@@ -3960,6 +4036,42 @@ func (c *MockBeaconStateSetBuilderPendingWithdrawalsCall) Do(f func(*solid.ListS
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockBeaconStateSetBuilderPendingWithdrawalsCall) DoAndReturn(f func(*solid.ListSSZ[*cltypes.BuilderPendingWithdrawal])) *MockBeaconStateSetBuilderPendingWithdrawalsCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// SetBuilderPreregistrations mocks base method.
+func (m *MockBeaconState) SetBuilderPreregistrations(preregistrations *solid.ListSSZ[*solid.BuilderPreregistration]) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetBuilderPreregistrations", preregistrations)
+}
+
+// SetBuilderPreregistrations indicates an expected call of SetBuilderPreregistrations.
+func (mr *MockBeaconStateMockRecorder) SetBuilderPreregistrations(preregistrations any) *MockBeaconStateSetBuilderPreregistrationsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetBuilderPreregistrations", reflect.TypeOf((*MockBeaconState)(nil).SetBuilderPreregistrations), preregistrations)
+	return &MockBeaconStateSetBuilderPreregistrationsCall{Call: call}
+}
+
+// MockBeaconStateSetBuilderPreregistrationsCall wrap *gomock.Call
+type MockBeaconStateSetBuilderPreregistrationsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateSetBuilderPreregistrationsCall) Return() *MockBeaconStateSetBuilderPreregistrationsCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateSetBuilderPreregistrationsCall) Do(f func(*solid.ListSSZ[*solid.BuilderPreregistration])) *MockBeaconStateSetBuilderPreregistrationsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateSetBuilderPreregistrationsCall) DoAndReturn(f func(*solid.ListSSZ[*solid.BuilderPreregistration])) *MockBeaconStateSetBuilderPreregistrationsCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
@@ -5832,6 +5944,42 @@ func (c *MockBeaconStateSetValidatorMinPreviousInclusionDelayAttestationCall) Do
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockBeaconStateSetValidatorMinPreviousInclusionDelayAttestationCall) DoAndReturn(f func(int, *solid.PendingAttestation) error) *MockBeaconStateSetValidatorMinPreviousInclusionDelayAttestationCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// SetValidatorPreregistrations mocks base method.
+func (m *MockBeaconState) SetValidatorPreregistrations(preregistrations *solid.ListSSZ[*solid.ValidatorPreregistration]) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetValidatorPreregistrations", preregistrations)
+}
+
+// SetValidatorPreregistrations indicates an expected call of SetValidatorPreregistrations.
+func (mr *MockBeaconStateMockRecorder) SetValidatorPreregistrations(preregistrations any) *MockBeaconStateSetValidatorPreregistrationsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetValidatorPreregistrations", reflect.TypeOf((*MockBeaconState)(nil).SetValidatorPreregistrations), preregistrations)
+	return &MockBeaconStateSetValidatorPreregistrationsCall{Call: call}
+}
+
+// MockBeaconStateSetValidatorPreregistrationsCall wrap *gomock.Call
+type MockBeaconStateSetValidatorPreregistrationsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateSetValidatorPreregistrationsCall) Return() *MockBeaconStateSetValidatorPreregistrationsCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateSetValidatorPreregistrationsCall) Do(f func(*solid.ListSSZ[*solid.ValidatorPreregistration])) *MockBeaconStateSetValidatorPreregistrationsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateSetValidatorPreregistrationsCall) DoAndReturn(f func(*solid.ListSSZ[*solid.ValidatorPreregistration])) *MockBeaconStateSetValidatorPreregistrationsCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

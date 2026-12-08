@@ -73,6 +73,8 @@ type BeaconStateExtension interface {
 	GetConsolidationBalanceToConsume() uint64
 	GetProposerLookahead() solid.Uint64VectorSSZ
 	GetBuilders() *solid.ListSSZ[*cltypes.Builder]
+	GetValidatorPreregistrations() *solid.ListSSZ[*solid.ValidatorPreregistration]
+	GetBuilderPreregistrations() *solid.ListSSZ[*solid.BuilderPreregistration]
 	GetLatestExecutionPayloadBid() *cltypes.ExecutionPayloadBid
 	GetLatestBlockHash() common.Hash
 	GetBuilderPendingWithdrawals() *solid.ListSSZ[*cltypes.BuilderPendingWithdrawal]
@@ -165,6 +167,8 @@ type BeaconStateMutator interface {
 	SetLatestBlockHash(hash common.Hash)
 	SetNextWithdrawalBuilderIndex(index uint64)
 	SetBuilders(builders *solid.ListSSZ[*cltypes.Builder])
+	SetValidatorPreregistrations(preregistrations *solid.ListSSZ[*solid.ValidatorPreregistration])
+	SetBuilderPreregistrations(preregistrations *solid.ListSSZ[*solid.BuilderPreregistration])
 	SetLatestExecutionPayloadBid(bid *cltypes.ExecutionPayloadBid)
 	SetPtcWindow(ptcWindow *solid.VectorSSZ[solid.Uint64VectorSSZ])
 

@@ -702,6 +702,17 @@ func (imp *impl) ApplyParentExecutionPayload(s abstract.BeaconState, requests *c
 			return fmt.Errorf("ApplyParentExecutionPayload: ProcessBuilderExitRequest: %w", err)
 		}
 	}
+	for i := range requests.ValidatorPreregistrations.Len() {
+		processValidatorPreregistrationRequest(s, requests.ValidatorPreregistrations.Get(i))
+	}
+	for i := range requests.BuilderPreregistrations.Len() {
+		processBuilderPreregistrationRequest(s, requests.BuilderPreregistrations.Get(i))
+	}
+	for i := range requests.VoluntaryExits.Len() {
+		if err := processVoluntaryExitRequest(s, requests.VoluntaryExits.Get(i)); err != nil {
+			return fmt.Errorf("ApplyParentExecutionPayload: processVoluntaryExitRequest: %w", err)
+		}
+	}
 
 	// Update state
 	s.SetExecutionPayloadAvailability(parentSlot, true)
@@ -1685,6 +1696,16 @@ func (imp *impl) ProcessDepositRequest(s abstract.BeaconState, depositRequest *s
 			s.SetDepositRequestsStartIndex(depositRequest.Index)
 		}
 	}
+	if s.Version() >= clparams.PQVersion {
+		pubkey := state.ComputeDepositPubkey(depositRequest.PubKey)
+		if preregistration := state.GetActiveValidatorPreregistration(s, pubkey); preregistration != nil {
+			if depositRequest.WithdrawalCredentials != preregistration.WithdrawalCredentials ||
+				common.Hash(depositRequest.Signature[:32]) != preregistration.VrfRoot {
+				return nil
+			}
+			state.RemoveValidatorPreregistration(s, pubkey)
+		}
+	}
 
 	// Add validator deposits to the queue
 	s.AppendPendingDeposit(&solid.PendingDeposit{
@@ -1783,11 +1804,14 @@ func (imp *impl) ProcessBuilderExitRequest(s abstract.BeaconState, req *solid.Bu
 		return nil
 	}
 
-	// Find builder by pubkey
+	pubkey := req.PubKey
+	if s.Version() >= clparams.PQVersion {
+		pubkey = state.PadXMSSPubkey(common.Hash(req.PubKey[16:]))
+	}
 	builderIndex := -1
 	for i := 0; i < builders.Len(); i++ {
 		builder := builders.Get(i)
-		if builder != nil && builder.Pubkey == req.PubKey {
+		if builder != nil && builder.Pubkey == pubkey {
 			builderIndex = i
 			break
 		}

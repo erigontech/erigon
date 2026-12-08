@@ -721,3 +721,13 @@ func (b *BeaconState) SetBuilders(builders *solid.ListSSZ[*cltypes.Builder]) {
 	b.builders = builders
 	b.markLeaf(BuildersLeafIndex)
 }
+
+func (b *BeaconState) SetValidatorPreregistrations(preregistrations *solid.ListSSZ[*solid.ValidatorPreregistration]) {
+	b.validatorPreregistrations = preregistrations
+	b.markLeaf(ValidatorPreregistrationsLeafIndex)
+}
+
+func (b *BeaconState) SetBuilderPreregistrations(preregistrations *solid.ListSSZ[*solid.BuilderPreregistration]) {
+	b.builderPreregistrations = preregistrations
+	b.markLeaf(BuilderPreregistrationsLeafIndex)
+}

@@ -438,6 +438,14 @@ func (b *BeaconState) GetBuilders() *solid.ListSSZ[*cltypes.Builder] {
 	return b.builders
 }
 
+func (b *BeaconState) GetValidatorPreregistrations() *solid.ListSSZ[*solid.ValidatorPreregistration] {
+	return b.validatorPreregistrations
+}
+
+func (b *BeaconState) GetBuilderPreregistrations() *solid.ListSSZ[*solid.BuilderPreregistration] {
+	return b.builderPreregistrations
+}
+
 func (b *BeaconState) GetNextWithdrawalBuilderIndex() uint64 {
 	return b.nextWithdrawalBuilderIndex
 }

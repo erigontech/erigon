@@ -919,6 +919,42 @@ func (c *MockBeaconStateMutatorSetBuilderPendingWithdrawalsCall) DoAndReturn(f f
 	return c
 }
 
+// SetBuilderPreregistrations mocks base method.
+func (m *MockBeaconStateMutator) SetBuilderPreregistrations(preregistrations *solid.ListSSZ[*solid.BuilderPreregistration]) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetBuilderPreregistrations", preregistrations)
+}
+
+// SetBuilderPreregistrations indicates an expected call of SetBuilderPreregistrations.
+func (mr *MockBeaconStateMutatorMockRecorder) SetBuilderPreregistrations(preregistrations any) *MockBeaconStateMutatorSetBuilderPreregistrationsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetBuilderPreregistrations", reflect.TypeOf((*MockBeaconStateMutator)(nil).SetBuilderPreregistrations), preregistrations)
+	return &MockBeaconStateMutatorSetBuilderPreregistrationsCall{Call: call}
+}
+
+// MockBeaconStateMutatorSetBuilderPreregistrationsCall wrap *gomock.Call
+type MockBeaconStateMutatorSetBuilderPreregistrationsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateMutatorSetBuilderPreregistrationsCall) Return() *MockBeaconStateMutatorSetBuilderPreregistrationsCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateMutatorSetBuilderPreregistrationsCall) Do(f func(*solid.ListSSZ[*solid.BuilderPreregistration])) *MockBeaconStateMutatorSetBuilderPreregistrationsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateMutatorSetBuilderPreregistrationsCall) DoAndReturn(f func(*solid.ListSSZ[*solid.BuilderPreregistration])) *MockBeaconStateMutatorSetBuilderPreregistrationsCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // SetBuilders mocks base method.
 func (m *MockBeaconStateMutator) SetBuilders(builders *solid.ListSSZ[*cltypes.Builder]) {
 	m.ctrl.T.Helper()
@@ -2751,6 +2787,42 @@ func (c *MockBeaconStateMutatorSetValidatorMinPreviousInclusionDelayAttestationC
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockBeaconStateMutatorSetValidatorMinPreviousInclusionDelayAttestationCall) DoAndReturn(f func(int, *solid.PendingAttestation) error) *MockBeaconStateMutatorSetValidatorMinPreviousInclusionDelayAttestationCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// SetValidatorPreregistrations mocks base method.
+func (m *MockBeaconStateMutator) SetValidatorPreregistrations(preregistrations *solid.ListSSZ[*solid.ValidatorPreregistration]) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetValidatorPreregistrations", preregistrations)
+}
+
+// SetValidatorPreregistrations indicates an expected call of SetValidatorPreregistrations.
+func (mr *MockBeaconStateMutatorMockRecorder) SetValidatorPreregistrations(preregistrations any) *MockBeaconStateMutatorSetValidatorPreregistrationsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetValidatorPreregistrations", reflect.TypeOf((*MockBeaconStateMutator)(nil).SetValidatorPreregistrations), preregistrations)
+	return &MockBeaconStateMutatorSetValidatorPreregistrationsCall{Call: call}
+}
+
+// MockBeaconStateMutatorSetValidatorPreregistrationsCall wrap *gomock.Call
+type MockBeaconStateMutatorSetValidatorPreregistrationsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateMutatorSetValidatorPreregistrationsCall) Return() *MockBeaconStateMutatorSetValidatorPreregistrationsCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateMutatorSetValidatorPreregistrationsCall) Do(f func(*solid.ListSSZ[*solid.ValidatorPreregistration])) *MockBeaconStateMutatorSetValidatorPreregistrationsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateMutatorSetValidatorPreregistrationsCall) DoAndReturn(f func(*solid.ListSSZ[*solid.ValidatorPreregistration])) *MockBeaconStateMutatorSetValidatorPreregistrationsCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

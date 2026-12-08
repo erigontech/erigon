@@ -324,6 +324,7 @@ func AddBuilderToRegistry(s abstract.BeaconState, pubkey common.Bytes48, version
 		DepositEpoch:      GetEpochAtSlot(cfg, slot),
 		WithdrawableEpoch: cfg.FarFutureEpoch,
 	}
+	builder.SetStateVersion(s.Version())
 
 	if int(index) < builders.Len() {
 		builders.Set(int(index), builder)
@@ -389,12 +390,24 @@ func ApplyBuilderDepositRequest(s abstract.BeaconState, request *solid.BuilderDe
 	if !IsBuilderWithdrawalCredential(request.WithdrawalCredentials, s.BeaconConfig()) {
 		return nil
 	}
+	isPQ := s.Version() >= clparams.PQVersion
+	pubkey := request.PubKey
+	if isPQ {
+		xmssPubkey := ComputeDepositPubkey(request.PubKey)
+		if preregistration := GetActiveBuilderPreregistration(s, xmssPubkey); preregistration != nil {
+			if request.WithdrawalCredentials != preregistration.WithdrawalCredentials {
+				return nil
+			}
+			RemoveBuilderPreregistration(s, xmssPubkey)
+		}
+		pubkey = PadXMSSPubkey(xmssPubkey)
+	}
 	builders := s.GetBuilders()
 	builderIndex := -1
 	if builders != nil {
 		for i := 0; i < builders.Len(); i++ {
 			builder := builders.Get(i)
-			if builder != nil && builder.Pubkey == request.PubKey {
+			if builder != nil && builder.Pubkey == pubkey {
 				builderIndex = i
 				break
 			}
@@ -402,18 +415,29 @@ func ApplyBuilderDepositRequest(s abstract.BeaconState, request *solid.BuilderDe
 	}
 
 	if builderIndex == -1 {
-		valid, err := IsValidBuilderDepositSignature(s.BeaconConfig(), request)
-		if err != nil || !valid {
-			return nil
+		// PQ builder deposits carry no signature, so a new builder is not verified.
+		if !isPQ {
+			valid, err := IsValidBuilderDepositSignature(s.BeaconConfig(), request)
+			if err != nil || !valid {
+				return nil
+			}
 		}
-		return AddBuilderToRegistry(
+		newIndex := GetIndexForNewBuilder(s)
+		if err := AddBuilderToRegistry(
 			s,
-			request.PubKey,
+			pubkey,
 			s.BeaconConfig().PayloadBuilderVersion,
 			common.BytesToAddress(request.WithdrawalCredentials[12:]),
 			request.Amount,
 			s.Slot(),
-		)
+		); err != nil {
+			return err
+		}
+		// A legacy key cannot sign, so its builder exits at once and the builder sweep refunds it.
+		if isPQ && IsLegacyPubkey(request.PubKey) {
+			s.InitiateBuilderExit(newIndex)
+		}
+		return nil
 	}
 
 	builder := builders.Get(builderIndex)

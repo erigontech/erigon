@@ -58,6 +58,11 @@ func BuilderEncodingSize(version clparams.StateVersion) int {
 	return length.Bytes48 + builderTailSize
 }
 
+// SetStateVersion sets the SSZ layout of a builder that was not decoded.
+func (b *Builder) SetStateVersion(version clparams.StateVersion) {
+	b.pq = version >= clparams.PQVersion
+}
+
 func (b *Builder) pubkey() []byte {
 	if b.pq {
 		return b.Pubkey[16:]

@@ -10,6 +10,7 @@ const (
 	XMSSSignatureSize                  = 2404
 	VRFProofSize                       = 32 * 32 // VRF_TREE_DEPTH + 1 chunks
 	PreregistrationsLimit              = 1 << 19
+	PreregistrationExpirySlots         = uint64(1 << 18)
 
 	// non-configurable constants
 	// For Gloas
