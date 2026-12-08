@@ -70,6 +70,7 @@ func runTrace(tracer *tracers.Tracer, vmctx *vmContext, chaincfg *chain.Config, 
 	if contractCode != nil {
 		contract.Code = contractCode
 	}
+	contract.CodeHash = accounts.NewCode(contract.Code).Hash
 	// The executing account holds the code, as it would after a call.
 	if err := ts.SetCode(contract.Address(), contract.Code, tracing.CodeChangeUnspecified); err != nil {
 		return nil, err

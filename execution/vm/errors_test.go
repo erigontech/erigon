@@ -32,7 +32,7 @@ func TestVMErrorCodeCodeChangeInDelegatedContext(t *testing.T) {
 	require.NoError(t, ibs.SetCode(contract, []byte{byte(STOP)}, tracing.CodeChangeUnspecified))
 	// The frame of contract runs code that contract does not hold.
 	other := append(adopt(source.Value()[19]), byte(STOP))
-	_, _, _, err := evm.Run(Contract{addr: contract, Code: other}, mdgas.MdGas{Execution: 1_000_000}, nil, false)
+	_, _, _, err := evm.Run(Contract{addr: contract, Code: other, CodeHash: accounts.NewCode(other).Hash}, mdgas.MdGas{Execution: 1_000_000}, nil, false)
 	require.ErrorIs(t, err, ErrOutOfGas)
 	require.ErrorIs(t, err, ErrCodeChangeInDelegatedContext)
 	require.Equal(t, VMErrorCodeCodeChangeInDelegatedContext, vmErrorCodeFromErr(err))

@@ -110,11 +110,7 @@ func runsOwnCode(ts *state.TransactionState, scope *CallContext, current account
 			return false, err
 		}
 	}
-	loaded := scope.Contract.CodeHash
-	if loaded.IsZero() {
-		loaded = accounts.NewCode(scope.Contract.Code).Hash
-	}
-	return loaded == expected, nil
+	return scope.Contract.CodeHash == expected, nil
 }
 
 func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
