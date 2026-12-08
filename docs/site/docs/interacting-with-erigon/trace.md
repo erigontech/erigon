@@ -316,7 +316,7 @@ A reverted `create` frame deploys no contract, so its `result` has the `call` sh
 
 ### Amsterdam fields
 
-From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep reporting execution gas only, and some objects carry state-gas members. The root `gas` is also reduced by the execution gas charged before the root frame starts: the account write of each valid authorization whose authority the transaction does not already write (the sender, a value recipient or an earlier authorization), and the access to the target of an EIP-7702 delegation.
+From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep reporting execution gas only, and some objects carry state-gas members. The root `gas` is also reduced by the execution gas charged before the root frame starts: the account write of each valid authorization whose authority the transaction does not already write (the sender, a value recipient or an earlier authorization), and the access to the target of an EIP-7702 delegation. At a frame transaction root, `gas` is the transaction gas limit, state gas included, and `gasUsed` is the receipt `gasUsed`.
 
 | Field | Type | Description |
 | --- | --- | --- |
