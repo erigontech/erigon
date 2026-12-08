@@ -122,7 +122,7 @@ func TestEphemeralMultiBlockReplay(t *testing.T) {
 	}
 	cfg := StageExecuteBlocksCfg(db, prune.DefaultMode, 512*datasize.MB,
 		chainspec.Mainnet.Config, engine, &vm.Config{}, nil, false, false,
-		dirs, br, chainspec.Mainnet.Genesis, syncCfg, false, nil)
+		dirs, br, chainspec.Mainnet.Genesis(), syncCfg, false, nil)
 	cfg.discardCommitment = true
 
 	const seedTxNum = uint64(1) << 20
@@ -248,7 +248,7 @@ func TestEphemeralMultiBlockPerBlock(t *testing.T) {
 	}
 	cfg := StageExecuteBlocksCfg(db, prune.DefaultMode, 512*datasize.MB,
 		chainspec.Mainnet.Config, engine, &vm.Config{}, nil, false, false,
-		dirs, br, chainspec.Mainnet.Genesis, syncCfg, false, nil)
+		dirs, br, chainspec.Mainnet.Genesis(), syncCfg, false, nil)
 	cfg.discardCommitment = true
 
 	const seedTxNum = uint64(1) << 20
