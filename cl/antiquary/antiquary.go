@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
@@ -495,7 +496,7 @@ func (s *Antiquary) mergeBlocks() error {
 	if !s.snapgen {
 		return nil
 	}
-	merger := snapshotsync.NewMerger(s.dirs.Tmp, 1, log.LvlDebug, nil, &chain.Config{}, s.logger)
+	merger := snapshotsync.NewMerger(s.dirs.Tmp, 1, seg.Encoding{Compressed: true, Cfg: seg.DefaultCfg}, log.LvlDebug, nil, &chain.Config{}, s.logger)
 	ranges := merger.FindMergeRanges(s.sn.Ranges(false), snaptype.CaplinEnums.BeaconBlocks, s.sn.BlocksAvailable())
 	if len(ranges) == 0 {
 		return nil

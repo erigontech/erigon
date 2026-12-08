@@ -26,6 +26,7 @@ import (
 	dbg "github.com/erigontech/erigon/common/dbg"
 	dir2 "github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/snaptype2"
 	"github.com/erigontech/erigon/db/version"
@@ -45,7 +46,7 @@ import (
 // merge emits a file whose name claims blocks it does not contain.
 func TestFindMergeRanges_SkipsRangeStraddledByWideV4(t *testing.T) {
 	t.Parallel()
-	m := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
+	m := NewMerger("x", 1, seg.Encoding{Compressed: true, Cfg: seg.DefaultCfg}, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
 
 	// Wide v4 #1 [3400000, 3442048) straddles the 3440000 boundary;
 	// v4 #2 tail closes it at 3443000; 1k chunks run to 3450000.
@@ -66,7 +67,7 @@ func TestFindMergeRanges_SkipsRangeStraddledByWideV4(t *testing.T) {
 // Guards against fixing the above by suppressing merges wholesale.
 func TestFindMergeRanges_ProposesFullyTiledRange(t *testing.T) {
 	t.Parallel()
-	m := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
+	m := NewMerger("x", 1, seg.Encoding{Compressed: true, Cfg: seg.DefaultCfg}, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
 
 	var ranges []Range
 	for from := uint64(3_440_000); from < 3_450_000; from += 1_000 {
@@ -99,7 +100,7 @@ func TestMerge_FailedMemberLeavesNoSiblings(t *testing.T) {
 	defer s.Close()
 	require.NoError(t, s.OpenFolder())
 
-	merger := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	merger := NewMerger(dir, 1, seg.Encoding{Compressed: true, Cfg: seg.DefaultCfg}, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
 	merger.DisableFsync()
 
 	// Fail the last type in snapTypes order, after the earlier members
@@ -176,7 +177,7 @@ func TestIntegrateMergedDirtyFiles_FrozenOutputRetiresOnlyContainedSegments(t *t
 	merged := &DirtySegment{segType: snaptype2.Transactions, version: v, Range: Range{3_500_000, 3_600_000}, frozen: true}
 	require.NoError(t, merged.Open(dir))
 
-	m := NewMerger(dir, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	m := NewMerger(dir, 1, seg.Encoding{Compressed: true, Cfg: seg.DefaultCfg}, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
 	m.integrateMergedDirtyFiles(s, map[snaptype.Enum][]*DirtySegment{x: {merged}}, map[snaptype.Enum][]*DirtySegment{})
 
 	dirty := map[*DirtySegment]bool{}
@@ -208,7 +209,7 @@ func TestFindMergeRanges_HoldsRangesNearFrontier(t *testing.T) {
 	dbg.MergeMinAgeSteps = 6
 	t.Cleanup(func() { dbg.MergeMinAgeSteps = old })
 
-	m := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
+	m := NewMerger("x", 1, seg.Encoding{Compressed: true, Cfg: seg.DefaultCfg}, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
 	var ranges []Range
 	for from := uint64(3_600_000); from < 3_610_000; from += 1_000 {
 		ranges = append(ranges, NewRange(from, from+1_000))
@@ -227,7 +228,7 @@ func TestFindMergeRanges_WindowOffMergesAtFrontier(t *testing.T) {
 	dbg.MergeMinAgeSteps = 0
 	t.Cleanup(func() { dbg.MergeMinAgeSteps = old })
 
-	m := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
+	m := NewMerger("x", 1, seg.Encoding{Compressed: true, Cfg: seg.DefaultCfg}, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
 	var ranges []Range
 	for from := uint64(3_600_000); from < 3_610_000; from += 1_000 {
 		ranges = append(ranges, NewRange(from, from+1_000))

@@ -338,7 +338,7 @@ func TestDumpRangeErrorsWhenRangeAlreadyClaimed(t *testing.T) {
 		return 0, errors.New("dumper must not run on a claimed range")
 	}
 
-	_, err := dumpRange(t.Context(), f, dumper, nil, nil, nil, dir, 1, log.LvlInfo, logger, &snapshots.BaseRoSnapshots)
+	_, err := dumpRange(t.Context(), f, BlockEncoding(f.From, f.To), dumper, nil, nil, nil, dir, 1, log.LvlInfo, logger, &snapshots.BaseRoSnapshots)
 	require.ErrorIs(t, err, snapshotsync.ErrRangeBuildInProgress)
 	require.False(t, dumperCalled)
 }
@@ -369,7 +369,7 @@ func TestDumpRangeRejectsShortDump(t *testing.T) {
 				return 0, nil
 			}
 
-			_, err := dumpRange(t.Context(), f, dumper, nil, nil, nil, filepath.Dir(f.Path), 1, log.LvlInfo, log.New(), nil)
+			_, err := dumpRange(t.Context(), f, BlockEncoding(f.From, f.To), dumper, nil, nil, nil, filepath.Dir(f.Path), 1, log.LvlInfo, log.New(), nil)
 			require.Error(t, err, "a short dump must not be accepted under a full-range filename")
 			require.Contains(t, err.Error(), "sparse in requested range")
 
@@ -396,7 +396,7 @@ func TestDumpRangePassesCompleteDumpToIndexing(t *testing.T) {
 		return 0, nil
 	}
 
-	_, err := dumpRange(t.Context(), f, dumper, nil, nil, nil, filepath.Dir(f.Path), 1, log.LvlInfo, log.New(), nil)
+	_, err := dumpRange(t.Context(), f, BlockEncoding(f.From, f.To), dumper, nil, nil, nil, filepath.Dir(f.Path), 1, log.LvlInfo, log.New(), nil)
 	if err != nil {
 		require.NotContains(t, err.Error(), "sparse in requested range",
 			"a complete dump must clear the count gate")
@@ -413,7 +413,7 @@ func TestDumpRangeAllowsShortTransactions(t *testing.T) {
 		return 0, collector([]byte{1})
 	}
 
-	_, err := dumpRange(t.Context(), f, dumper, nil, nil, nil, filepath.Dir(f.Path), 1, log.LvlInfo, log.New(), nil)
+	_, err := dumpRange(t.Context(), f, BlockEncoding(f.From, f.To), dumper, nil, nil, nil, filepath.Dir(f.Path), 1, log.LvlInfo, log.New(), nil)
 	if err != nil {
 		require.NotContains(t, err.Error(), "sparse in requested range",
 			"transactions emit one entry per txn, not per block — the count rule must not apply")

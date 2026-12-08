@@ -20,12 +20,13 @@ import (
 	"testing"
 
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snaptype"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
 func BenchmarkFindMergeRange(t *testing.B) {
-	merger := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Mainnet.Config, nil)
+	merger := NewMerger("x", 1, seg.Encoding{Compressed: true, Cfg: seg.DefaultCfg}, log.LvlInfo, nil, chainspec.Mainnet.Config, nil)
 	merger.DisableFsync()
 	t.Run("big", func(t *testing.B) {
 		for j := 0; j < t.N; j++ {

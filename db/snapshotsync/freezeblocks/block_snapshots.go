@@ -585,7 +585,7 @@ func (br *BlockRetire) MergeBlocks(
 	notifier, logger, _, tmpDir, db, workers := br.notifier, br.logger, br.blockReader, br.tmpDir, br.db, br.workers.Load()
 	snapshots := br.snapshots()
 
-	merger := snapshotsync.NewMerger(tmpDir, int(workers), lvl, db, br.chainConfig, logger)
+	merger := snapshotsync.NewMerger(tmpDir, int(workers), seg.Encoding{Compressed: true, Cfg: seg.DefaultCfg}, lvl, db, br.chainConfig, logger)
 	rangesToMerge := merger.FindMergeRanges(snapshots.Ranges(true), snaptype.Unknown, snapshots.BlocksAvailable())
 	if len(rangesToMerge) == 0 {
 		//TODO: enable, but optimize to reduce chain-tip impact
@@ -941,7 +941,7 @@ func DumpBlocks(ctx context.Context, blockFrom, blockTo uint64, chainConfig *cha
 		if publishedByManifest(snCfg, emitFrom, segEnd) {
 			return produced, fmt.Errorf("%w: %d-%d", ErrRangePublished, emitFrom, segEnd)
 		}
-		lastTxNum, segFiles, err := dumpBlocksRange(ctx, emitFrom, segEnd, tmpDir, snapDir, firstTxNum, chainDB, chainConfig, blockReader, workers, lvl, logger, inProgress)
+		lastTxNum, segFiles, err := dumpBlocksRange(ctx, emitFrom, segEnd, BlockEncoding(emitFrom, segEnd), tmpDir, snapDir, firstTxNum, chainDB, chainConfig, blockReader, workers, lvl, logger, inProgress)
 		if err != nil {
 			return produced, err
 		}
@@ -1002,7 +1002,7 @@ func chooseRetireTailStart(snapDir string, chunkFrom, chunkEnd uint64) uint64 {
 	return maxCut
 }
 
-func dumpBlocksRange(ctx context.Context, blockFrom, blockTo uint64, tmpDir, snapDir string, firstTxNum uint64, chainDB kv.RoDB, chainConfig *chain.Config, blockReader dbservices.FullBlockReader, workers int, lvl log.Lvl, logger log.Logger, inProgress *snapshotsync.BaseRoSnapshots) (lastTxNum uint64, producedFiles []string, err error) {
+func dumpBlocksRange(ctx context.Context, blockFrom, blockTo uint64, enc seg.Encoding, tmpDir, snapDir string, firstTxNum uint64, chainDB kv.RoDB, chainConfig *chain.Config, blockReader dbservices.FullBlockReader, workers int, lvl log.Lvl, logger log.Logger, inProgress *snapshotsync.BaseRoSnapshots) (lastTxNum uint64, producedFiles []string, err error) {
 	logEvery := time.NewTicker(20 * time.Second)
 	defer logEvery.Stop()
 
@@ -1030,7 +1030,7 @@ func dumpBlocksRange(ctx context.Context, blockFrom, blockTo uint64, tmpDir, sna
 	headersDump := func(ctx context.Context, db kv.RoDB, cc *chain.Config, from, to uint64, fk firstKeyGetter, collect func([]byte) error, w int, l log.Lvl, lg log.Logger) (uint64, error) {
 		return DumpHeadersRaw(ctx, db, cc, from, to, fk, collect, w, l, lg, false, blockReader)
 	}
-	if _, err = dumpRange(ctx, hdrFI,
+	if _, err = dumpRange(ctx, hdrFI, enc,
 		headersDump, nil, chainDB, chainConfig, tmpDir, workers, lvl, logger, inProgress); err != nil {
 		return 0, nil, err
 	}
@@ -1038,7 +1038,7 @@ func dumpBlocksRange(ctx context.Context, blockFrom, blockTo uint64, tmpDir, sna
 	committed = append(committed, hdrFI)
 
 	bodyFI := snaptype2.Bodies.FileInfo(snapDir, blockFrom, blockTo)
-	if lastTxNum, err = dumpRange(ctx, bodyFI,
+	if lastTxNum, err = dumpRange(ctx, bodyFI, enc,
 		DumpBodies, func(context.Context) uint64 { return firstTxNum }, chainDB, chainConfig, tmpDir, workers, lvl, logger, inProgress); err != nil {
 		return lastTxNum, producedFiles, err
 	}
@@ -1046,7 +1046,7 @@ func dumpBlocksRange(ctx context.Context, blockFrom, blockTo uint64, tmpDir, sna
 	committed = append(committed, bodyFI)
 
 	txFI := snaptype2.Transactions.FileInfo(snapDir, blockFrom, blockTo)
-	if _, err = dumpRange(ctx, txFI,
+	if _, err = dumpRange(ctx, txFI, enc,
 		DumpTxs, func(context.Context) uint64 { return firstTxNum }, chainDB, chainConfig, tmpDir, workers, lvl, logger, inProgress); err != nil {
 		return lastTxNum, producedFiles, err
 	}
@@ -1075,6 +1075,16 @@ type (
 	dumpFunc       func(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFrom, blockTo uint64, firstKey firstKeyGetter, collector func(v []byte) error, workers int, lvl log.Lvl, logger log.Logger) (uint64, error)
 )
 
+// BlockEncoding is the encoding a block range of this length is written as.
+// E3 keeps the db small by retiring early, so a short range is written
+// uncompressed to keep the build fast and is compressed when merged.
+func BlockEncoding(from, to uint64) seg.Encoding {
+	return seg.Encoding{
+		Compressed: to-from >= snaptype.Erigon2MergeLimit-1,
+		Cfg:        BlockCompressCfg,
+	}
+}
+
 var BlockCompressCfg = seg.Cfg{
 	MinPatternScore: 1_000,
 	MinPatternLen:   8, // `5` - reducing ratio because producing too much prefixes
@@ -1102,7 +1112,7 @@ func oneEntryPerBlock(t snaptype.Type) bool {
 	}
 }
 
-func dumpRange(ctx context.Context, f snaptype.FileInfo, dumper dumpFunc, firstKey firstKeyGetter, chainDB kv.RoDB, chainConfig *chain.Config, tmpDir string, workers int, lvl log.Lvl, logger log.Logger, inProgress *snapshotsync.BaseRoSnapshots) (uint64, error) {
+func dumpRange(ctx context.Context, f snaptype.FileInfo, enc seg.Encoding, dumper dumpFunc, firstKey firstKeyGetter, chainDB kv.RoDB, chainConfig *chain.Config, tmpDir string, workers int, lvl log.Lvl, logger log.Logger, inProgress *snapshotsync.BaseRoSnapshots) (uint64, error) {
 	// Claim this (type, range) so a concurrent OpenFolder doesn't pick up the
 	// .seg before its index is built and race our BuildIndexes below.
 	if inProgress != nil {
@@ -1118,7 +1128,7 @@ func dumpRange(ctx context.Context, f snaptype.FileInfo, dumper dumpFunc, firstK
 	}
 	var lastKeyValue uint64
 
-	compressCfg := BlockCompressCfg
+	compressCfg := enc.Cfg
 	compressCfg.Workers = workers
 	sn, err := seg.NewCompressor(ctx, "Snapshot "+f.Type.Name(), f.Path, tmpDir, compressCfg, log.LvlTrace, logger)
 	if err != nil {
@@ -1126,19 +1136,10 @@ func dumpRange(ctx context.Context, f snaptype.FileInfo, dumper dumpFunc, firstK
 	}
 	defer sn.Close()
 
-	// E3 need to keep db smaller: earlier retire -> earlier prune.
-	// Means:
-	//  - build must be fast
-	//  - merge can be slow and expensive
-	noCompress := (f.To - f.From) < (snaptype.Erigon2MergeLimit - 1)
-
 	var emitted uint64
 	lastKeyValue, err = dumper(ctx, chainDB, chainConfig, f.From, f.To, firstKey, func(v []byte) error {
 		emitted++
-		if noCompress {
-			return sn.AddUncompressedWord(v)
-		}
-		return sn.AddWord(v)
+		return enc.Add(sn, v)
 	}, workers, lvl, logger)
 	if err != nil {
 		// A partial-content file at f.Path advertises the requested

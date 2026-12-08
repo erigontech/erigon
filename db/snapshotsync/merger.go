@@ -29,12 +29,13 @@ type Merger struct {
 	chainDB         kv.RoDB
 	logger          log.Logger
 	noFsync         bool // fsync is enabled by default, but tests can manually disable
+	enc             seg.Encoding
 	snCfg           *snapcfg.Cfg
 }
 
-func NewMerger(tmpDir string, compressWorkers int, lvl log.Lvl, chainDB kv.RoDB, chainConfig *chain.Config, logger log.Logger) *Merger {
+func NewMerger(tmpDir string, compressWorkers int, enc seg.Encoding, lvl log.Lvl, chainDB kv.RoDB, chainConfig *chain.Config, logger log.Logger) *Merger {
 	snCfg := snapcfg.KnownCfgOrDevnet(chainConfig.ChainName)
-	return &Merger{tmpDir: tmpDir, compressWorkers: compressWorkers, lvl: lvl, chainDB: chainDB, chainConfig: chainConfig, logger: logger, snCfg: snCfg}
+	return &Merger{tmpDir: tmpDir, compressWorkers: compressWorkers, enc: enc, lvl: lvl, chainDB: chainDB, chainConfig: chainConfig, logger: logger, snCfg: snCfg}
 }
 func (m *Merger) DisableFsync() { m.noFsync = true }
 
@@ -523,7 +524,7 @@ func (m *Merger) merge(ctx context.Context, toMerge []*DirtySegment, targetFile 
 		expectedTotal += d.Count()
 	}
 
-	compresCfg := seg.DefaultCfg
+	compresCfg := m.enc.Cfg
 	compresCfg.Workers = m.compressWorkers
 	f, err := seg.NewCompressor(ctx, "Snapshots merge", targetFile.Path, m.tmpDir, compresCfg, log.LvlTrace, m.logger)
 	if err != nil {
@@ -545,7 +546,7 @@ func (m *Merger) merge(ctx context.Context, toMerge []*DirtySegment, targetFile 
 			g := view.MakeGetter()
 			for g.HasNext() {
 				word, _ = g.Next(word[:0])
-				if err := f.AddWord(word); err != nil {
+				if err := m.enc.Add(f, word); err != nil {
 					return err
 				}
 			}
