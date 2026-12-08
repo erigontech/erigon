@@ -1415,8 +1415,9 @@ func (f *Fetch) handleStateChanges(ctx context.Context, client StateChangesClien
 		batch, err := stream.Recv()
 		if refreshTimer != nil {
 			if !refreshTimer.Stop() {
-				// The callback may still cancel the stream after Recv returns.
-				// Retain its transactions for reconciliation when the new subscription starts.
+				// The timer callback may still cancel the stream after Recv returns.
+				// Keep the received batch's mined and unwound transactions until the
+				// pool successfully applies a state update after reconnecting.
 				if batch != nil {
 					f.collectStateChangeTxns(batch)
 				}

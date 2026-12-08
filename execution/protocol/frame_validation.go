@@ -186,8 +186,8 @@ func ValidateFrameTransaction(evm *vm.EVM, tx *types.FrameTransaction) (*FrameVa
 
 // parseFrameValidationPrefix recognizes optional expiry and deployment
 // frames followed by sender approval and, if separate, payer approval.
-// Restricting this prefix bounds unpaid validation work; later execution frames
-// are not simulated.
+// To bound unpaid validation work, the pool simulates only through payment
+// approval. The parser still rejects any VERIFY frame after that approval.
 func parseFrameValidationPrefix(tx *types.FrameTransaction) (framePrefix, error) {
 	if len(tx.Frames) == 0 {
 		return framePrefix{}, errFrameValidationPrefix

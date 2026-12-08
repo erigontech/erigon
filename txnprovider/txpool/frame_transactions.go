@@ -121,9 +121,10 @@ func (p *TxPool) splitRestoredTxns(txns TxnSlots) (ordinary, frames TxnSlots) {
 	return ordinary, frames
 }
 
-// Restored frames have no current validation or payer reservation. Keep them
-// indexed but unselectable until revalidation succeeds; a backend failure must
-// not lose transactions we already held. The caller holds the pool lock.
+// restoreFramesLocked queues rows that fail local admission checks for deletion
+// on the next flush. Frames that pass stay indexed and unselectable while awaiting
+// simulation, even if the backend is unavailable. Payer funds are reserved only
+// after successful validation. The caller holds the pool lock.
 func (p *TxPool) restoreFramesLocked(blockNum uint64, txns TxnSlots) (parked []*metaTxn) {
 	var announcements Announcements
 	cells := make(blobCells)
