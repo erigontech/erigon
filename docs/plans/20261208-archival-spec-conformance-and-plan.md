@@ -165,9 +165,17 @@ namespace puts two fillers in one namespace, which is the same shape as the
 cache line with two fillers in `spec/lean/LOOKUP.md` - the whole of
 2026-12-08's panic. One filler per line, one namespace per filler.
 
-Whatever suffix is chosen must also be invisible to the scanners that build the
+The suffix for a local producer's parts is **`.unverified`**, which names the
+state rather than the shape: the file is written and not yet confirmed, and
+**verification is what promotes it**. That puts the entry-against-contents
+checks (`20261205-snapshot-distribution-and-manifest.md` §9.1) on the critical
+path instead of in an offline command - a producer writes
+`<name>.unverified`, the checks run, and the rename to the final name is the
+confirmation. `publish` in the model is that rename.
+
+Whatever suffix is used must also be invisible to the scanners that build the
 visible-file set, so a part is never a candidate member; the downloader's
-`.part` already has that property and a new one has to be given it.
+`.part` already has that property and `.unverified` has to be given it.
 
 This is a mechanism, not a new requirement - R4 to R6 already say it. It is
 listed here because the gap analysis's answer to ownership was "wire the

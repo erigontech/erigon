@@ -29,6 +29,8 @@ that has not been confirmed by grep, and should be treated as a question.
 | hold a generation (R8) | `Inventory.OpenSet` / `.CloseSet`; separately the aggregator's visible-file generations | **partial** | the aggregator does bind readers to a visible set; `SetHold` itself has 0 callers |
 | no rewrite under a reader (R7) | `Downloader` invalidation sweeps accessors with the primary | **partial** | correct where it runs; nothing stops a *producer* writing a name a reader holds |
 | ownership of a coordinate | `dumpRange`: `ComingByDownload`, `publishedByManifest` | **partial** | retire asks about data names, the index builder asks about index names, **merge paths and `db/state` ask nothing** |
+| part (a member written, not yet confirmed) | the torrent client's `<name>.part` via `UsePartFiles`; local producers have none - they write the final name | **partial** | one filler has it, the others do not. A producer part needs its own suffix, agreed as **`.unverified`**, because `.part` is swept by `provider_unwind_finalize` and stripped by `datadir/reset`, and `.tmp` is swept by the file scanners |
+| verification as the promotion gate | `integrity.BlockEntryCounts` (entry counts, accessor against primary) | **partial** | the checks exist and run from `erigon seg integrity`; nothing yet gates a rename on them |
 | atomic establish/destroy (R4/R5) | `setmodel` refuses 11 of 11 scenarios; `Inventory` likewise | **unwired** | holds in the model and in the `Inventory`; production does not go through either |
 
 ## Outer workflow — agreement across nodes
