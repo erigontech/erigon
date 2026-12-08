@@ -188,7 +188,6 @@ theorem offer_does_not_confer_quorum
     ¬ hasQuorum l b :=
   split_vote_promotes_nothing l b hshort
 
-end Archival
 
 /-! ## 5. Quorum changes: growth, shrinkage, and the barrier
 
@@ -248,3 +247,67 @@ theorem high_water_blocks_shrink_promotion
 theorem high_water_can_freeze_a_smaller_quorum
     (minFloor hw t : Nat) (hshort : ¬ (floorFor minFloor hw ≤ t)) :
     ¬ (floorAtHighWater minFloor hw ≤ t) := hshort
+
+/-! ## 6. Demotion: the view is subordinate to consensus
+
+  Sections 2 and 3 give a latch that never forgets, which is right while the
+  chain is stable and wrong when it is not. A deep reorg is a **network
+  liveness** failure, not a contained per-node one: if the view cannot demote,
+  publishers keep advertising orphaned sets, joining nodes keep syncing a dead
+  branch, and the swarm never converges. The GC window is far too slow to be
+  the recovery.
+
+  So the latch is deliberately **not** monotonic. It is cleared by one thing
+  only — consensus reporting that the blocks a coordinate covers are orphaned —
+  and the swarm converges on the demotion because consensus converges.
+
+  Note the vocabulary this forces, which the prose has been eliding: a binding
+  *has quorum* (a fact about tallies, now) and a coordinate *is canonical* (a
+  latched belief, subordinate to consensus). A binding can be canonical while
+  its tally has fallen below the floor, and that is not a contradiction. -/
+
+/-- Consensus reports the canonical head moving back to `toBlock`. -/
+structure Rewind where
+  toBlock : Nat
+
+/-- Whether a coordinate covers any block above the new head. A block
+    coordinate carries a block range `[lo, hi)`, so it is orphaned when `hi`
+    reaches past the block after the new head. -/
+def orphaned (c : Coord) (r : Rewind) : Bool := decide (r.toBlock + 1 < c.hi)
+
+/-- Demotion clears the canonical answer for every orphaned coordinate, and
+    only those. -/
+def demote (k : View) (r : Rewind) : View :=
+  { canonical := fun c => if orphaned c r then none else k.canonical c }
+
+/-- **Demotion touches only what the reorg orphaned.** A coordinate consensus
+    still covers keeps its answer, so a reorg does not discard the archive. -/
+theorem demote_spares_the_unorphaned (k : View) (r : Rewind) (c : Coord)
+    (h : orphaned c r = false) : (demote k r).canonical c = k.canonical c := by
+  simp [demote, h]
+
+/-- **A coordinate wholly at or below the new head is never demoted.** -/
+theorem demote_spares_below_the_head (k : View) (r : Rewind) (c : Coord)
+    (h : c.hi ≤ r.toBlock + 1) : (demote k r).canonical c = k.canonical c := by
+  have : orphaned c r = false := by
+    unfold orphaned
+    simp
+    omega
+  exact demote_spares_the_unorphaned k r c this
+
+/-- **Demotion is the only thing that clears the latch.** Taken with
+    `learn_never_forgets`, this is the whole story of how a canonical answer
+    comes and goes: promotion sets it, consensus clears it, and nothing else
+    touches it — in particular, not a node's own inability to serve the set,
+    which is the offer's business and not the catalogue's. -/
+theorem only_a_reorg_clears_a_canonical_answer
+    (k : View) (r : Rewind) (c : Coord)
+    (hwas : (k.canonical c).isSome)
+    (hgone : ¬ ((demote k r).canonical c).isSome) : orphaned c r = true := by
+  by_cases h : orphaned c r
+  · exact h
+  · exfalso
+    rw [demote_spares_the_unorphaned k r c (by simpa using h)] at hgone
+    exact hgone hwas
+
+end Archival
