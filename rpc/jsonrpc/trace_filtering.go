@@ -72,6 +72,11 @@ type withdrawalBalanceDiff struct {
 // Transaction implements trace_transaction
 func (api *TraceAPIImpl) Transaction(ctx context.Context, txHash common.Hash, traceConfig *config.TraceConfig) (_ ParityTraces, err error) {
 	defer func() { err = wrapPrunedHistory(err) }()
+	release, err := api.acquireTraceSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	tx, err := api.kv.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -183,6 +188,11 @@ func (api *TraceAPIImpl) Block(ctx context.Context, blockNr rpc.BlockNumber, tra
 	if err := rejectPendingNumber(blockNr); err != nil {
 		return nil, err
 	}
+	release, err := api.acquireTraceSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	tx, err := api.kv.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -315,6 +325,11 @@ func (api *TraceAPIImpl) Filter(ctx context.Context, req TraceFilterRequest, tra
 			return err
 		}
 	}
+	release, err := api.acquireTraceSlot(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	dbtx, err1 := api.kv.BeginTemporalRo(ctx)
 	if err1 != nil {
 		return fmt.Errorf("traceFilter cannot open tx: %w", err1)
@@ -473,6 +488,11 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 	// The result array opens on the first exported trace so that an error
 	// before it yields an error-only response instead of "result" plus "error".
 	first := true
+	// One budget bounds what the request holds at once: the traces of the transaction being traced and, where the
+	// answer is held until it is complete, every trace already written.
+	budget := newTraceBudget(ctx, api.traceLimit)
+	_, _, _, buffered := rpc.BufferedAnswer(ctx)
+	var written int64
 	// exportTrace returns done=true once count traces were exported: the array
 	// is sealed and the scan must stop, so a later failure in traces the client
 	// never asked for cannot invalidate a complete response.
@@ -491,6 +511,9 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 		tr.marshalFastJSONTo(stream)
 		if err := stream.Flush(); err != nil { // Client can use result of 1 tx-trace
 			return false, err
+		}
+		if buffered {
+			written += int64(tr.keptBytes())
 		}
 		nExported++
 		if nExported == count {
@@ -516,6 +539,8 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 		ot.compat = api.compatibility
 		ot.r = traceResult
 		ot.traceAddr = []int{}
+		budget.hold(written)
+		ot.budget = budget
 		vmConfig.Tracer = ot.Tracer().Hooks
 
 		blockCtx := transactions.NewEVMBlockContext(engine, lastHeader, true /* requireCanonical */, dbtx, api._blockReader, chainConfig)
@@ -559,6 +584,9 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 		}
 		if ot.Tracer() != nil && ot.Tracer().Hooks.HasTxEndHook() {
 			ot.Tracer().EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
+		}
+		if budget.exceeded() {
+			return nil, budget.err()
 		}
 		traceResult.Output = bytes.Clone(execResult.ReturnData)
 		if err := ethapi.FinalizeCallTx(ts, evm.ChainRules()); err != nil {
@@ -958,6 +986,7 @@ func (api *TraceAPIImpl) doCallBlockParallel(
 	defer cancel()
 
 	results := make([]*TraceCallResult, len(txns))
+	budget := newTraceBudget(ctx, api.traceLimit)
 
 	replay, err := replayTxnsParallel(ctx, api.kv, dbtx, header.Number.Uint64(), baseTxNum, len(txns), replayWorkerCount(runtime.GOMAXPROCS(0), len(txns)), len(txns), func(_ context.Context, workerTx kv.TemporalTx) (func(int) error, error) {
 		// blockCtx captures workerTx in its GetHash closure, so it cannot
@@ -983,6 +1012,7 @@ func (api *TraceAPIImpl) doCallBlockParallel(
 			ot.config = oeConfig
 			ot.compat = api.compatibility
 			ot.r = traceResult
+			ot.budget = budget
 			// TraceTypeTrace is always active here; initialise traceAddr unconditionally.
 			ot.traceAddr = []int{}
 
@@ -1007,6 +1037,9 @@ func (api *TraceAPIImpl) doCallBlockParallel(
 
 			if tracer.Hooks.HasTxEndHook() {
 				tracer.Hooks.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
+			}
+			if budget.exceeded() {
+				return budget.err()
 			}
 
 			if err := ethapi.FinalizeCallTx(workerTs, chainRules); err != nil {

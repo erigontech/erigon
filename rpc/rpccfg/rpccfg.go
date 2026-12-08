@@ -20,8 +20,10 @@
 package rpccfg
 
 import (
+	"runtime"
 	"time"
 
+	"github.com/erigontech/erigon/common/estimate"
 	"github.com/erigontech/erigon/db/datadir"
 )
 
@@ -64,7 +66,8 @@ const (
 	DefaultRpcTxSyncDefaultTimeout   = 25 * time.Second
 	DefaultRpcTxSyncMaxTimeout       = 1 * time.Minute
 	DefaultGasCap                    = 50_000_000
-	DefaultSubscriptionLimit         = 1024 // concurrent subscriptions one connection may hold, as in reth
+	DefaultSubscriptionLimit         = 1024      // concurrent subscriptions one connection may hold, as in reth
+	DefaultTraceLimit                = 512 << 20 // bytes of traces one trace_* request may hold, about 512 MiB of answer
 )
 
 type BaseApiConfig struct {
@@ -73,6 +76,28 @@ type BaseApiConfig struct {
 	BlockRangeLimit   int
 	GetLogsMaxResults int
 	LogQueryLimit     int
+	TraceLimit        int // Bytes of traces one trace_* or ots_traceTransaction request may hold; 0 = no limit
+	TraceConcurrency  int // trace_* and ots_traceTransaction requests traced at once, the rest wait; 0 = no limit
+}
+
+// DefaultTraceConcurrency is the default number of trace_* and ots_traceTransaction requests traced at once, for a
+// --rpc.trace.limit of limit bytes.
+func DefaultTraceConcurrency(limit int) int {
+	return traceConcurrency(runtime.GOMAXPROCS(0), estimate.TotalMemory(), limit)
+}
+
+// traceConcurrency is the cores less two, at least two, as reth does, but at most one per four times limit of memory:
+// a request at the limit takes about three times it while it is answered, which leaves a quarter of the memory to the
+// node. A limit of 0, no limit, counts as DefaultTraceLimit. A memory of 0 is unknown and leaves the cores.
+func traceConcurrency(procs int, memory uint64, limit int) int {
+	n := max(procs-2, 2)
+	if memory == 0 {
+		return n
+	}
+	if limit <= 0 {
+		limit = DefaultTraceLimit
+	}
+	return min(n, max(int(memory/4/uint64(limit)), 1))
 }
 
 // EthApiConfig defines the configurable parameters for EthAPI

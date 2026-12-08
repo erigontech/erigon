@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -205,7 +206,17 @@ func hasInOrderCall(calls []*jsonrpcMessage) bool {
 	return false
 }
 
-// answerBatchCall runs one call of a batch and returns its answer, or nil when it needs none.
+// isTraceCall reports whether msg calls a method that takes a trace slot (TakeUntilAnswered) and counts its answer
+// against --rpc.trace.limit. Only messages with such a call carry the token holder and the buffered-answer marker in
+// their context, so other calls pay nothing for them.
+func isTraceCall(msg *jsonrpcMessage) bool {
+	return strings.HasPrefix(msg.Method, "trace_") || msg.Method == "ots_traceTransaction"
+}
+
+// answerBatchCall runs one call of a batch and returns its answer, or nil when it needs none. The answer of a trace
+// call takes the place of what the call reserved in the bytes the batch holds, and a notification keeps what it
+// reserved; other answers are not counted. An answer can take less than its call reserved, so near the limit whether
+// a batch passes it depends on which of its calls run at the same time.
 func (h *handler) answerBatchCall(cp *callProc, msg *jsonrpcMessage) []byte {
 	select {
 	case <-cp.ctx.Done():
@@ -213,15 +224,24 @@ func (h *handler) answerBatchCall(cp *callProc, msg *jsonrpcMessage) []byte {
 	default:
 	}
 
+	answer, _ := cp.ctx.Value(bufferedAnswerKey{}).(bufferedAnswer)
+	call := cp
+	if answer.held != nil && isTraceCall(msg) {
+		answer.reserved = new(atomic.Int64)
+		call = &callProc{ctx: context.WithValue(cp.ctx, bufferedAnswerKey{}, answer)}
+	}
 	// A non-nil res is an error answer that still has to be written. On nil the answer
 	// is already in the stream, or the message needs none.
 	buf := bytes.NewBuffer(nil)
 	stream := jsonstream.Get(buf)
 	defer jsonstream.Put(stream)
-	if res := h.handleCallMsg(cp, msg, stream); res != nil {
+	if res := h.handleCallMsg(call, msg, stream); res != nil {
 		res.writeTo(stream)
 	}
 	_ = stream.Flush()
+	if answer.reserved != nil && !msg.isNotification() {
+		answer.held.Add(int64(buf.Len()) - answer.reserved.Load())
+	}
 	if buf.Len() == 0 {
 		return nil
 	}
@@ -255,6 +275,13 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage, done func()) {
 
 	// Calls may block indefinitely, so they go to a goroutine unless the caller waits anyway:
 	h.startCallProc(func(cp *callProc) {
+		var batch bufferedAnswer
+		if slices.ContainsFunc(calls, isTraceCall) {
+			held := new(heldToken) // The token of TakeUntilAnswered, given back once the batch is answered
+			defer held.release()
+			batch = bufferedAnswer{held: new(atomic.Int64), refused: new(atomic.Value)}
+			cp.ctx = context.WithValue(context.WithValue(cp.ctx, heldKey{}, held), bufferedAnswerKey{}, batch)
+		}
 		// Answers go to their request's slot, because the reply order must match the request order.
 		answersWithNils := make([][]byte, len(calls))
 		if hasInOrderCall(calls) {
@@ -276,6 +303,17 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage, done func()) {
 				})
 			}
 			wg.Wait()
+		}
+		// The trace calls of a batch share one --rpc.trace.limit. Once they pass it, which of them passed it first
+		// depends on timing, so each of them gets the limit error, as one request over the limit does.
+		if batch.refused != nil {
+			if err, _ := batch.refused.Load().(error); err != nil {
+				for i, msg := range calls {
+					if answersWithNils[i] != nil && isTraceCall(msg) {
+						answersWithNils[i], _ = json.Marshal(msg.errorResponse(err))
+					}
+				}
+			}
 		}
 		h.addSubscriptions(cp.notifiers)
 		h.sendBatchAnswers(cp.ctx, answersWithNils)
@@ -353,7 +391,15 @@ func (h *handler) handleMsg(msg *jsonrpcMessage, stream *jsonstream.Stream, done
 		return
 	}
 	h.startCallProc(func(cp *callProc) {
+		if isTraceCall(msg) {
+			held := new(heldToken) // The token of TakeUntilAnswered, given back once the message is answered
+			defer held.release()
+			cp.ctx = context.WithValue(cp.ctx, heldKey{}, held)
+		}
 		if stream == nil {
+			if isTraceCall(msg) {
+				cp.ctx = context.WithValue(cp.ctx, bufferedAnswerKey{}, bufferedAnswer{})
+			}
 			h.answerBuffered(cp, msg)
 		} else {
 			h.answerInto(cp, msg, stream)

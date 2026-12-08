@@ -320,6 +320,16 @@ Flags for configuring various RPC servers and their behavior. See [Interacting w
   * Set to `0` or a negative value for no limit.
 * `--rpc.returndata.limit value`: Sets the maximum return data size for `eth_call`.
   * Default: `100000`
+* `--rpc.trace.limit value`: Sets the maximum size, in bytes, of the traces one `trace_*` or `ots_traceTransaction` request may hold in memory, counted as the node builds them, with each transaction's `stateDiff`. The count is an estimate that can be above the answer: about 21% above for `vmTrace` operations, and a `vmTrace`-only request also counts the call frames it builds and then drops. A request that passes it fails with `-38026`.
+  * Default: `536870912` (512 MiB)
+  * Set to `0` for no limit.
+  * The traces of a block grow with its gas: raise the limit to trace large blocks with `vmTrace`.
+* `--rpc.trace.concurrency value`: Sets the maximum number of `trace_*` and `ots_traceTransaction` requests traced at once, over every transport; the others wait for a slot. A request keeps its slot until its answer is written, and the calls of a batch share one slot and one `--rpc.trace.limit`, so the traces held in memory stay under this number times `--rpc.trace.limit`.
+  * Default: the cores less two, at least two, and at most one per four times `--rpc.trace.limit` of memory, so one per 2 GiB at the default limit. A value you set does not follow `--rpc.trace.limit`: lower it if you raise the limit.
+  * Set to `0` for no limit.
+  * A request that waits `--rpc.evmtimeout` without a slot fails with `-32005` (server overloaded); a single HTTP request with streaming on, the default, also gets status 503, while with `--rpc.streaming.disable`, and in a batch, the status is 200. The later calls of its batch do not wait again.
+  * A client that does not read its answer keeps its slot until the write times out: `--http.timeouts.write` (30 minutes) over HTTP, 60 seconds over WebSocket, 10 minutes over IPC. A single HTTP call with streaming on gives its slot back before the last 256 KB are written.
+  * A batch is answered after its last request, so the limit applies to its trace calls together, with their answers it already holds; the answers of its other calls are not counted. A batch whose trace calls together pass the limit while they run gets `-38026` on every trace call, also one that failed on its own (for example an unknown method), as one request over the limit does; split such a batch into smaller ones. A trace call counts an estimate until its answer takes its place, so near the limit whether a batch passes it depends on which of its calls run at the same time (`--rpc.batch.concurrency`).
 * `--rpc.allow-unprotected-txs`: Allows unprotected transactions via RPC.
   * Default: `false`
 * `--rpc.gethcompat`: Enables Geth-compatible storage iteration order for `debug_storageRangeAt` (results sorted by keccak256 hash). Disabled by default for performance.
