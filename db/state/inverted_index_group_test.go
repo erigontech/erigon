@@ -100,8 +100,6 @@ func (t countingRwTx) RwCursorDupSort(table string) (kv.RwCursorDupSort, error) 
 	return countingCursor{c, t.puts, table}, err
 }
 
-func (t countingRwTx) RwCursor(table string) (kv.RwCursor, error) { return t.RwCursorDupSort(table) }
-
 type countingCursor struct {
 	kv.RwCursorDupSort
 	puts  map[string]int
@@ -111,21 +109,6 @@ type countingCursor struct {
 func (c countingCursor) Put(k, v []byte) error {
 	c.puts[c.table]++
 	return c.RwCursorDupSort.Put(k, v)
-}
-
-func (c countingCursor) PutCurrent(k, v []byte) error {
-	c.puts[c.table]++
-	return c.RwCursorDupSort.PutCurrent(k, v)
-}
-
-func (c countingCursor) Append(k, v []byte) error {
-	c.puts[c.table]++
-	return c.RwCursorDupSort.Append(k, v)
-}
-
-func (c countingCursor) AppendDup(k, v []byte) error {
-	c.puts[c.table]++
-	return c.RwCursorDupSort.AppendDup(k, v)
 }
 
 func newIIStreamWriter(db kv.RoDB, name string, groupRAM datasize.ByteSize, tmpdir string) *InvertedIndexBufferedWriter {
@@ -224,7 +207,7 @@ func TestIIWriterGroupMatchesEtl(t *testing.T) {
 		require.NoError(t, replayIIStream(t.Context(), db, ops, groupRAM, t.TempDir()))
 		return dumpIITables(t, db)
 	}
-	etl := run(0) // every Add spills
+	etl := run(0) // the first Add of each batch spills, and the later adds go to etl
 	require.NotEmpty(t, etl)
 	require.Equal(t, etl, run(iiGroupRAM), "grouped")
 	require.Equal(t, etl, run(4*datasize.KB), "spilled mid-batch")

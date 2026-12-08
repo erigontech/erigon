@@ -29,7 +29,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 )
 
-// shortcut: a batch over this budget spills its whole group to etl, upgrade to a per-key spill if mainnet batches reach it.
+// shortcut: a batch over this budget spills its whole group to etl.
 const iiGroupRAM = 32 * datasize.MB
 
 const iiArenaChunk = 64 * datasize.KB
