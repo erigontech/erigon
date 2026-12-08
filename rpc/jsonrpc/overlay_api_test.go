@@ -689,7 +689,7 @@ func insertConstructorTx(t *testing.T, m *execmoduletester.ExecModuleTester, txn
 func deployedCode(t *testing.T, m *execmoduletester.ExecModuleTester, address common.Address) hexutil.Bytes {
 	t.Helper()
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
-	code, err := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetCode(m.Ctx, address, &latest)
+	code, err := ethGetCode(newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil), m.Ctx, address, &latest)
 	require.NoError(t, err)
 	return code
 }

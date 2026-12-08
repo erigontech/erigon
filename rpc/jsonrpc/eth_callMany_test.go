@@ -629,7 +629,7 @@ func TestCallManyPricesCallsAsEthCall(t *testing.T) {
 			"blob hashes without a blob fee": unpricedBlobCall,
 		} {
 			t.Run(fmt.Sprintf("%s/%s", op, name), func(t *testing.T) {
-				want, wantErr := api.Call(m.Ctx, args, nil, &overrides, nil)
+				want, wantErr := ethCall(api, m.Ctx, args, nil, &overrides, nil)
 				bundles := []Bundle{{Transactions: []ethapi.CallArgs{unpricedBlobCall, args}}}
 				results, err := api.CallMany(m.Ctx, bundles, stateCtx, &overrides, nil)
 				traceCallMany := func(stream *jsonstream.Stream) error {
