@@ -840,7 +840,7 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	if err == nil && evm.chainRules.IsBogota {
 		if pending, ok := evm.intraBlockState.PendingCode(address); ok {
 			if len(ret) > 0 {
-				err = ErrCodeAdoptionWithReturnData
+				ret, err = nil, ErrCodeAdoptionWithReturnData
 			} else if err = evm.intraBlockState.CommitPendingCode(address); err != nil {
 				return nil, accounts.NilAddress, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 			} else {

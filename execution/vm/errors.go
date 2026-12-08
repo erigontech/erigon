@@ -180,6 +180,7 @@ const (
 	VMErrorInvalidRetsub
 	VMErrorReturnStackExceeded
 	VMErrorCodeCodeChangeInDelegatedContext
+	VMErrorCodeCodeAdoptionWithReturnData
 
 	// VMErrorCodeUnknown explicitly marks an error as unknown, this is useful when error is converted
 	// from an actual `error` in which case if the mapping is not known, we can use this value to indicate that.
@@ -218,6 +219,8 @@ func vmErrorCodeFromErr(err error) int {
 		return VMErrorCodeGasUintOverflow
 	case errors.Is(err, ErrInvalidCode):
 		return VMErrorCodeInvalidCode
+	case errors.Is(err, ErrCodeAdoptionWithReturnData):
+		return VMErrorCodeCodeAdoptionWithReturnData
 	case errors.Is(err, ErrNonceUintOverflow):
 		return VMErrorCodeNonceUintOverflow
 	case errors.Is(err, ErrInvalidSubroutineEntry):
