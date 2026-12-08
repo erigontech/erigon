@@ -298,6 +298,19 @@ run:
 					pc++
 					continue run
 				}
+				if sLen >= 1 && gasLeft >= GasFastestStep {
+					callContext.gas, callContext.savedPC = gasLeft, pc
+					grown := callContext.Memory.expand32(stack.peek(), &callContext.gas, GasFastestStep)
+					gasLeft, pc = callContext.gas, callContext.savedPC
+					if grown {
+						gasLeft -= GasFastestStep
+						v := callContext.Stack.peek()
+						offset := v.Uint64()
+						v.SetBytes32(callContext.Memory.GetPtr(offset, 32))
+						pc++
+						continue run
+					}
+				}
 			case MSTORE:
 				if sLen >= 2 && callContext.Memory.allocated32(stack.peek()) && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
@@ -305,6 +318,18 @@ run:
 					callContext.Memory.Set32(mStart.Uint64(), val)
 					pc++
 					continue run
+				}
+				if sLen >= 2 && gasLeft >= GasFastestStep {
+					callContext.gas, callContext.savedPC = gasLeft, pc
+					grown := callContext.Memory.expand32(stack.peek(), &callContext.gas, GasFastestStep)
+					gasLeft, pc = callContext.gas, callContext.savedPC
+					if grown {
+						gasLeft -= GasFastestStep
+						mStart, val := callContext.Stack.pop2()
+						callContext.Memory.Set32(mStart.Uint64(), val)
+						pc++
+						continue run
+					}
 				}
 			case PUSH0:
 				if jt[PUSH0].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {

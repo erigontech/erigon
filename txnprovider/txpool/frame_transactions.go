@@ -136,7 +136,10 @@ func (p *TxPool) restoreFramesLocked(blockNum uint64, txns TxnSlots) (parked []*
 		txn.SenderID, txn.Traced = p.senders.getOrCreateID(sender, p.logger)
 		reason := p.validateFrame(txn, isLocal)
 		if reason == txpoolcfg.Success && txn.HasBlobs() {
-			reason = p.validateBlobTxnAndSidecar(txn, isLocal, cells)
+			reason = p.validateBlobTxn(txn, isLocal, &admissionView{})
+			if reason == txpoolcfg.Success {
+				reason = p.validateBlobSidecar(txn, cells)
+			}
 		}
 		if reason == txpoolcfg.Success {
 			txn.frameValidation = nil
@@ -191,6 +194,10 @@ func (p *TxPool) validateFrame(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardReas
 	return txpoolcfg.Success
 }
 
+func (a *txnAdmission) needsFrameValidation() bool {
+	return a.txn.TxType() == FrameTxnType && a.fixedReason == txpoolcfg.NotSet
+}
+
 // prepareFrames checks pool policy under the lock, then simulates against the
 // captured head without holding the lock. applyFrameValidation checks the state
 // generation under the lock before these results can be used for admission.
@@ -198,7 +205,7 @@ func (p *TxPool) prepareFrames(ctx context.Context, txns []txnAdmission) uint64 
 	generation, stateBlockHash := p.precheckFrames(txns)
 	for i := range txns {
 		a := &txns[i]
-		if a.txn.TxType() == FrameTxnType && a.frame.reason == txpoolcfg.Success {
+		if a.needsFrameValidation() && a.frame.reason == txpoolcfg.Success {
 			a.frame = p.simulateFrameResult(ctx, a.txn, generation, stateBlockHash)
 			if a.frame.headChanged && p.waitForStateChange(ctx, generation) {
 				break
@@ -213,7 +220,7 @@ func (p *TxPool) precheckFrames(txns []txnAdmission) (uint64, common.Hash) {
 	defer p.lock.Unlock()
 	for i := range txns {
 		a := &txns[i]
-		if a.txn.TxType() != FrameTxnType {
+		if !a.needsFrameValidation() {
 			continue
 		}
 		if rejection, ok := p.frameRejections.Get(string(a.txn.IDHash[:])); ok && rejection.applies(p, p.stateGeneration) {
@@ -246,23 +253,24 @@ func (p *TxPool) waitForStateChange(ctx context.Context, generation uint64) bool
 	})
 }
 
-// applyFrameValidation requires the pool lock. Stale batches and cleared sender
-// conflicts are retried while time remains. After the deadline, current prechecks
-// preserve specific rejections; frames needing simulation receive a retryable rejection.
-// Simulation results for the current state generation remain usable after the deadline.
+// applyFrameValidation requires the pool lock. A fixed sidecar rejection survives
+// a head change. Other frames retry on a stale generation or a cleared sender
+// conflict while time remains. After the deadline, keep a current simulation result
+// or a specific precheck rejection. A frame that still needs simulation receives
+// the retryable FrameValidationUnavailable reason.
 func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, generation uint64, stateCache kvcache.CacheView) error {
 	stale := generation != p.stateGeneration
-	if stale && ctx.Err() == nil {
-		return errFrameStateChanged
-	}
 	for i := range txns {
 		a := &txns[i]
-		txn := a.txn
-		if txn.TxType() != FrameTxnType {
+		if !a.needsFrameValidation() {
 			continue
 		}
+		txn := a.txn
 		result := a.frame
 		if stale {
+			if ctx.Err() == nil {
+				return errFrameStateChanged
+			}
 			result = p.precheckFrame(txn, a.local, txn.SenderID)
 			if result.reason == txpoolcfg.Success {
 				result.reason = txpoolcfg.FrameValidationUnavailable
