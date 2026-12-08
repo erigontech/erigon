@@ -733,6 +733,10 @@ func (br *BlockRetire) BuildFilesInBackground(
 			br.logger.Debug("[snapshots] retire blocks: deferred to in-flight build", "err", err)
 			return
 		}
+		if errors.Is(err, ErrRangePublished) {
+			br.logger.Debug("[snapshots] retire blocks: the manifest publishes this range; waiting for the fetch", "err", err)
+			return
+		}
 		if errors.Is(err, ErrRangeComingByDownload) {
 			br.logger.Debug("[snapshots] retire blocks: deferred to a download in flight; will retry", "err", err)
 			return
@@ -865,6 +869,29 @@ var ErrRangeAheadOfHead = errors.New("dumpblocks: requested range extends past b
 // already has the range's data file in flight. Retire treats it as retriable.
 var ErrRangeComingByDownload = errors.New("dumpblocks: the range's file is coming by download")
 
+// ErrRangePublished is returned by DumpBlocks when the manifest already
+// publishes the range. Retire treats it as retriable.
+var ErrRangePublished = errors.New("dumpblocks: the range is published by the manifest")
+
+// publishedByManifest reports whether the manifest already publishes this
+// range. A local build holds the same records but compresses differently, so
+// its bytes can never match the published content under that name. Headers is
+// authoritative: an emit is always a triple.
+func publishedByManifest(snCfg *snapcfg.Cfg, from, to uint64) bool {
+	if snCfg == nil {
+		return false
+	}
+	for _, info := range snCfg.PreverifiedParsed {
+		if info == nil || info.Type.Enum() != snaptype2.Enums.Headers {
+			continue
+		}
+		if info.From == from && info.To == to {
+			return true
+		}
+	}
+	return false
+}
+
 func DumpBlocks(ctx context.Context, blockFrom, blockTo uint64, chainConfig *chain.Config, tmpDir, snapDir string, chainDB kv.RoDB, workers int, lvl log.Lvl, logger log.Logger, blockReader dbservices.FullBlockReader, snCfg *snapcfg.Cfg, inProgress *snapshotsync.BaseRoSnapshots) ([]string, error) {
 	var firstTxNum uint64
 	var bodiesProgress uint64
@@ -904,6 +931,9 @@ func DumpBlocks(ctx context.Context, blockFrom, blockTo uint64, chainConfig *cha
 			// this iteration.
 			i = segEnd
 			continue
+		}
+		if publishedByManifest(snCfg, emitFrom, segEnd) {
+			return produced, fmt.Errorf("%w: %d-%d", ErrRangePublished, emitFrom, segEnd)
 		}
 		lastTxNum, segFiles, err := dumpBlocksRange(ctx, emitFrom, segEnd, tmpDir, snapDir, firstTxNum, chainDB, chainConfig, blockReader, workers, lvl, logger, inProgress)
 		if err != nil {

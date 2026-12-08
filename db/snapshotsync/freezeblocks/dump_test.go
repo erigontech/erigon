@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/db/snaptype"
 	snaptype2 "github.com/erigontech/erigon/db/snaptype2"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
@@ -388,4 +389,33 @@ func TestDumpBlocks_DefersToAFileComingByDownload(t *testing.T) {
 	produced, globErr := filepath.Glob(filepath.Join(m.Dirs.Snap, "*-headers.seg"))
 	require.NoError(t, globErr)
 	require.Empty(t, produced, "nothing may be produced while a canonical copy is on its way")
+}
+
+// Bytes for a range the manifest publishes belong to the publisher. A local
+// build of the same blocks holds the same records but compresses differently,
+// so it can never match the published content under that name: the range has
+// to be fetched, not built.
+func TestDumpBlocks_DefersToAPublishedRange(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
+	m := createDumpTestKV(t, chain.AllProtocolChanges, 1000, 1)
+
+	info, _, ok := snaptype.ParseFileName("", "v1.1-000000-000001-headers.seg")
+	require.True(t, ok)
+	snConfig := &snapcfg.Cfg{
+		ExpectBlocks:      math.MaxUint64,
+		PreverifiedParsed: []*snaptype.FileInfo{&info},
+	}
+
+	_, err := freezeblocks.DumpBlocks(
+		m.Ctx, 0, uint64(1000),
+		m.ChainConfig, m.Dirs.Tmp, m.Dirs.Snap, m.DB,
+		1, log.LvlInfo, log.New(), m.BlockReader, snConfig, nil,
+	)
+	require.ErrorIs(t, err, freezeblocks.ErrRangePublished)
+
+	produced, globErr := filepath.Glob(filepath.Join(m.Dirs.Snap, "*-headers.seg"))
+	require.NoError(t, globErr)
+	require.Empty(t, produced, "a published range is fetched, never rebuilt")
 }
