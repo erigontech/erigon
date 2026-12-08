@@ -395,11 +395,11 @@ func (h *handler) handleMsg(msg *jsonrpcMessage, stream *jsonstream.Stream, done
 			held := new(heldToken) // The token of TakeUntilAnswered, given back once the message is answered
 			defer held.release()
 			cp.ctx = context.WithValue(cp.ctx, heldKey{}, held)
-		}
-		if stream == nil {
-			if isTraceCall(msg) {
+			if stream == nil {
 				cp.ctx = context.WithValue(cp.ctx, bufferedAnswerKey{}, bufferedAnswer{})
 			}
+		}
+		if stream == nil {
 			h.answerBuffered(cp, msg)
 		} else {
 			h.answerInto(cp, msg, stream)
