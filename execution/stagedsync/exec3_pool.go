@@ -86,7 +86,7 @@ type taskPool struct {
 // Test hooks; nil in production.
 var (
 	poolOnRoTxOpen func()
-	poolOnRun      func(runs int)
+	poolOnResult   func(*exec.TxResult)
 )
 
 func newTaskPool(pe *parallelExecutor, base []*exec.WorkerContext) *taskPool {
@@ -277,10 +277,10 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 			break
 		}
 	}
-	if poolOnRun != nil {
-		poolOnRun(int(tv.Incarnation) + 1)
-	}
 	result := wk.w.RunTxTask(pt.tv)
+	if poolOnResult != nil {
+		poolOnResult(result)
+	}
 	// Occupancy accounting sums every incarnation's exec CPU (including aborts);
 	// per-tx stats keep the last successful run.
 	if logNpPhases {
@@ -359,8 +359,8 @@ func (be *blockExecutor) checkCommittedBALNonces(reader *exec.TxTask) error {
 			}
 			w, ok := be.blockIO.WriteSet(txIndex).GetNonce(accounts.InternAddress(ac.Address))
 			if !ok || w.Val != change.Value {
-				return fmt.Errorf("%w: block access list mismatch: nonce %d for %s at index %d has no matching write",
-					types.ErrInvalidBlockAccessList, change.Value, ac.Address, change.Index)
+				return fmt.Errorf("%w: block access list mismatch: tx %d does not set the nonce of %s to %d",
+					types.ErrInvalidBlockAccessList, txIndex, ac.Address, change.Value)
 			}
 		}
 	}

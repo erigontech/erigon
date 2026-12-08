@@ -126,12 +126,12 @@ func countPool(t *testing.T) *poolCounts {
 	t.Helper()
 	c := &poolCounts{}
 	poolOnRoTxOpen = func() { c.opens.Add(1) }
-	poolOnRun = func(runs int) {
+	poolOnResult = func(r *exec.TxResult) {
 		c.mu.Lock()
-		c.maxRuns = max(c.maxRuns, runs)
+		c.maxRuns = max(c.maxRuns, int(r.Incarnation)+1)
 		c.mu.Unlock()
 	}
-	t.Cleanup(func() { poolOnRoTxOpen, poolOnRun = nil, nil })
+	t.Cleanup(func() { poolOnRoTxOpen, poolOnResult = nil, nil })
 	return c
 }
 
@@ -177,13 +177,13 @@ func sumExecMetric(cv *metrics.CounterVec, labels ...string) float64 {
 
 func TestPoolRepeatMetricsCountInPoolReruns(t *testing.T) {
 	var runs, reruns atomic.Int64
-	poolOnRun = func(run int) {
+	poolOnResult = func(r *exec.TxResult) {
 		runs.Add(1)
-		if run > 1 {
+		if r.Incarnation > 0 {
 			reruns.Add(1)
 		}
 	}
-	t.Cleanup(func() { poolOnRun = nil })
+	t.Cleanup(func() { poolOnResult = nil })
 	execsBefore, repeatsBefore := sumExecMetric(mxExecsTotal), sumExecMetric(mxRepeatsTotal)
 	abortsBefore := sumExecMetric(mxDiscardsTotal, "abort")
 
@@ -353,6 +353,7 @@ func TestPoolRejectsUnwrittenBALNonceInCommittedPrefix(t *testing.T) {
 	})
 	require.False(t, pt.afterRun(pe.pool, r, false))
 	be.signalCommitted(0)
+	require.Len(t, pe.pool.queue, 1)
 	require.Same(t, pt, pe.pool.pop())
 	require.True(t, pt.bumpInc(pe.pool), "a speculative read must get a run against the committed prefix")
 	require.True(t, pt.afterRun(pe.pool, r, true))
@@ -364,6 +365,7 @@ func TestPoolRejectsUnwrittenBALNonceInCommittedPrefix(t *testing.T) {
 	require.NotNil(t, rejection)
 	require.ErrorIs(t, rejection.Err, types.ErrInvalidBlockAccessList)
 	require.ErrorIs(t, rejection.Err, rules.ErrInvalidBlock)
+	require.ErrorContains(t, rejection.Err, "block access list mismatch: tx 0 does not set the nonce")
 }
 
 func TestCommittedBALNoncesOnResumedBlock(t *testing.T) {

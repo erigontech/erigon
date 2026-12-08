@@ -19,6 +19,7 @@ package stagedsync
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math"
 	"math/big"
 	"os"
@@ -555,6 +556,48 @@ func TestResumedBlockValidatesBlockAccessList(t *testing.T) {
 			require.NotNil(t, verdict)
 			require.ErrorContains(t, verdict, "block access list mismatch")
 		})
+	}
+}
+
+func TestResumedBlockChecksCommittedNonceOnRetry(t *testing.T) {
+	fx := newResumeBALFixture(t)
+	lastTx := len(fx.block.Transactions()) - 1
+	sender := accounts.InternAddress(fx.senders[lastTx])
+	for _, point := range []resumePoint{fromBlockStart, afterBlockInit, afterTx0, afterTx1} {
+		for _, mismatch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("resume=%d/mismatch=%t", point, mismatch), func(t *testing.T) {
+				var finishedRetries bool
+				poolOnResult = func(r *exec.TxResult) {
+					if mismatch && r.TxIndex == lastTx {
+						if nonce, ok := r.TxOut.GetNonce(sender); ok {
+							nonce.Val++
+						}
+					}
+					if !r.IsBlockEnd() {
+						return
+					}
+					// Once named retries run out, the worker waits for its predecessor
+					// to commit. Request one more retry against that committed prefix.
+					if int(r.Incarnation) < poolNamedReruns+2 {
+						r.Dep = lastTx
+					} else {
+						finishedRetries = true
+					}
+				}
+				t.Cleanup(func() { poolOnResult = nil })
+
+				verdict, err := fx.exec(t, fx.block, point)
+				require.NoError(t, err)
+				if mismatch {
+					require.NotNil(t, verdict)
+					require.ErrorIs(t, verdict, rules.ErrInvalidBlock)
+					require.False(t, finishedRetries, "the worker must reject the nonce mismatch before block-end validation")
+				} else {
+					require.Nil(t, verdict)
+					require.True(t, finishedRetries, "the block-end task must finish its retry")
+				}
+			})
+		}
 	}
 }
 
