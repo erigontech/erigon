@@ -192,7 +192,7 @@ func TestMemStore_CursorWriteDuringIteration(t *testing.T) {
 
 func TestMemStore_DupSort(t *testing.T) {
 	s := newMemStore()
-	table := kv.TblAccountVals // known dupsort table
+	table := kv.TblAccountHistoryVals // known dupsort table
 
 	// Insert multiple values for same key
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val1")))
@@ -237,7 +237,7 @@ func TestMemStore_DupSort(t *testing.T) {
 
 func TestMemStore_DupSortSeekBothRange(t *testing.T) {
 	s := newMemStore()
-	table := kv.TblAccountVals
+	table := kv.TblAccountHistoryVals
 
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val1")))
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val3")))
@@ -259,7 +259,7 @@ func TestMemStore_DupSortSeekBothRange(t *testing.T) {
 
 func TestMemStore_DupSortFirstLastDup(t *testing.T) {
 	s := newMemStore()
-	table := kv.TblAccountVals
+	table := kv.TblAccountHistoryVals
 
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val1")))
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val2")))
@@ -286,7 +286,7 @@ func TestMemStore_DupSortFirstLastDup(t *testing.T) {
 
 func TestMemStore_DupSortDelete(t *testing.T) {
 	s := newMemStore()
-	table := kv.TblAccountVals
+	table := kv.TblAccountHistoryVals
 
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val1")))
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val2")))
@@ -481,7 +481,7 @@ func TestMemStore_DeleteCurrent(t *testing.T) {
 
 func TestMemStore_DeleteExact(t *testing.T) {
 	s := newMemStore()
-	table := kv.TblAccountVals // dupsort
+	table := kv.TblAccountHistoryVals // dupsort
 
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val1")))
 	require.NoError(t, s.Put(table, []byte("key1"), []byte("val2")))
@@ -739,7 +739,7 @@ func TestMemStore_ConcurrentRangeAndWrite(t *testing.T) {
 
 func TestMemStore_ConcurrentDupSort(t *testing.T) {
 	s := newMemStore()
-	table := kv.TblAccountVals // dupsort table
+	table := kv.TblAccountHistoryVals // dupsort table
 
 	// Pre-populate
 	for i := range 10 {
