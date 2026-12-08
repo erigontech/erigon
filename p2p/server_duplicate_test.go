@@ -146,10 +146,9 @@ func TestServerKeepsTheConnectionTheLowerIDDialled(t *testing.T) {
 	require.NoError(t, conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}))
 	require.NoError(t, conns.connect(t, inboundConn, remote, []Cap{discard.cap()}))
 
-	require.Eventually(t, func() bool {
-		ps := srv.Peers()
-		return len(ps) == 1 && ps[0].Inbound()
-	}, 2*time.Second, 10*time.Millisecond, "the inbound connection, dialled by the lower ID, is the peer")
+	ps := srv.Peers()
+	require.Len(t, ps, 1)
+	require.True(t, ps[0].Inbound(), "the inbound connection, dialled by the lower ID, is the peer")
 	ts := conns.get()
 	require.Len(t, ts, 2)
 	require.True(t, ts[0].isClosed(), "the connection this node dialled was closed")
@@ -173,18 +172,92 @@ func TestServerPublishesTheDropBeforeTheReplacementStarts(t *testing.T) {
 
 	errc := make(chan error, 1)
 	go func() { errc <- conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}) }()
-	require.Equal(t, PeerEventTypeAdd, (<-events).Type)
+	require.Equal(t, PeerEventTypeAdd, recvEvent(t, events).Type)
 	require.NoError(t, <-errc)
 	go func() { errc <- conns.connect(t, inboundConn, remote, []Cap{discard.cap()}) }()
+	waitSupersededRemoved(t, srv)
 
 	select {
 	case <-replacementStarted:
 		t.Fatal("the replacement started before the Drop of the peer it replaces was published")
 	case <-time.After(200 * time.Millisecond):
 	}
-	require.Equal(t, PeerEventTypeDrop, (<-events).Type)
-	require.Equal(t, PeerEventTypeAdd, (<-events).Type)
+	require.Equal(t, PeerEventTypeDrop, recvEvent(t, events).Type)
+	require.Equal(t, PeerEventTypeAdd, recvEvent(t, events).Type)
 	require.NoError(t, <-errc)
+}
+
+func TestServerStopsWithReplacementWaitingForDropEvent(t *testing.T) {
+	remote, local := keysOrdered()
+	srv, conns := dupTestServer(t, local, nil)
+	events := make(chan *PeerEvent) // unbuffered and never read after the Add: the Drop stays unpublished
+	sub := srv.SubscribeEvents(events)
+	defer sub.Unsubscribe()
+
+	errc := make(chan error, 1)
+	go func() { errc <- conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}) }()
+	require.Equal(t, PeerEventTypeAdd, recvEvent(t, events).Type)
+	require.NoError(t, <-errc)
+	go func() { errc <- conns.connect(t, inboundConn, remote, []Cap{discard.cap()}) }()
+	waitSupersededRemoved(t, srv)
+
+	stopped := make(chan struct{})
+	go func() { srv.Stop(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop waits for the Drop event of the superseded peer")
+	}
+	require.ErrorIs(t, <-errc, errServerStopped)
+}
+
+// The final admission check of a replacement uses the trust the node has when
+// the peer it replaces is gone, not the trust at its handshake.
+func TestServerRechecksTrustWhenTheReplacementIsAdded(t *testing.T) {
+	remote, local := keysOrdered()
+	remoteNode := enode.NewV4(&remote.PublicKey, net.IP{127, 0, 0, 1}, 30303, 30303)
+	srv, conns := dupTestServer(t, local, func(c *Config) {
+		c.MaxPeers, c.NoDial, c.DialRatio = 2, false, 2 // one inbound slot
+		c.TrustedNodes = []*enode.Node{remoteNode}
+	})
+	events := make(chan *PeerEvent) // unbuffered: the Drop stays unpublished until read
+	sub := srv.SubscribeEvents(events)
+	defer sub.Unsubscribe()
+	require.NoError(t, conns.connect(t, dynDialedConn, remote, []Cap{discard.cap()}))
+	require.NoError(t, conns.connect(t, inboundConn, newkey(), []Cap{discard.cap()}))
+	require.Equal(t, PeerEventTypeAdd, recvEvent(t, events).Type)
+	require.Equal(t, PeerEventTypeAdd, recvEvent(t, events).Type)
+
+	errc := make(chan error, 1)
+	go func() { errc <- conns.connect(t, inboundConn, remote, []Cap{discard.cap()}) }()
+	require.Eventually(t, func() bool { return conns.get()[0].isClosed() }, 2*time.Second, 10*time.Millisecond)
+	srv.RemoveTrustedPeer(remoteNode)
+	require.Equal(t, PeerEventTypeDrop, recvEvent(t, events).Type)
+	require.ErrorIs(t, <-errc, DiscTooManyPeers)
+}
+
+// waitSupersededRemoved waits until the outbound peer leaves the peer set.
+func waitSupersededRemoved(t *testing.T, srv *Server) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		for _, p := range srv.Peers() {
+			if !p.Inbound() {
+				return false
+			}
+		}
+		return true
+	}, 2*time.Second, 10*time.Millisecond, "the superseded peer is removed")
+}
+
+func recvEvent(t *testing.T, events <-chan *PeerEvent) *PeerEvent {
+	t.Helper()
+	select {
+	case ev := <-events:
+		return ev
+	case <-time.After(5 * time.Second):
+		t.Fatal("no peer event")
+		return nil
+	}
 }
 
 func TestServerRefusesADuplicateTheHigherIDDialled(t *testing.T) {
@@ -232,14 +305,13 @@ func TestServerKeepsThePeerWhenThePreferredDuplicateIsRefused(t *testing.T) {
 			require.ErrorIs(t, conns.connect(t, inboundConn, remote, tt.caps), tt.wantErr)
 
 			require.False(t, conns.get()[0].isClosed(), "the working peer stays connected")
-			require.Eventually(t, func() bool {
-				for _, p := range srv.Peers() {
-					if p.ID() == enode.PubkeyToIDV4(&remote.PublicKey) {
-						return !p.Inbound()
-					}
+			kept := false
+			for _, p := range srv.Peers() {
+				if p.ID() == enode.PubkeyToIDV4(&remote.PublicKey) {
+					kept = !p.Inbound()
 				}
-				return false
-			}, 2*time.Second, 10*time.Millisecond)
+			}
+			require.True(t, kept, "the outbound peer stays")
 		})
 	}
 }

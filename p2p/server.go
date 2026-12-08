@@ -114,6 +114,7 @@ type Server struct {
 	delpeer                 chan peerDrop
 	checkpointPostHandshake chan *conn
 	checkpointAddPeer       chan *conn
+	replacementReady        chan *conn
 
 	// State of run loop and listenLoop.
 	inboundHistory expHeap
@@ -418,6 +419,7 @@ func (srv *Server) Start(ctx context.Context, logger log.Logger) (err error) {
 	srv.delpeer = make(chan peerDrop)
 	srv.checkpointPostHandshake = make(chan *conn)
 	srv.checkpointAddPeer = make(chan *conn)
+	srv.replacementReady = make(chan *conn)
 	srv.addtrusted = make(chan *enode.Node)
 	srv.removetrusted = make(chan *enode.Node)
 	srv.peerOp = make(chan peerOpFunc)
@@ -732,11 +734,11 @@ func (srv *Server) run() {
 		// Connections waiting for the peer they supersede to be removed.
 		superseding = make(map[enode.ID]*conn)
 	)
-	addPeer := func(c *conn, after <-chan struct{}) error {
+	addPeer := func(c *conn) error {
 		if err := srv.postHandshakeChecks(peers, inboundCount, c); err != nil {
 			return err
 		}
-		p := srv.launchPeer(c, c.pubkey, after)
+		p := srv.launchPeer(c, c.pubkey)
 		peers[c.node.ID()] = p
 		srv.logger.Trace("Adding p2p peer", "peercount", len(peers), "url", p.Node(), "conn", c.flags, "name", p.Fullname())
 		srv.dialsched.peerAdded(c)
@@ -809,7 +811,15 @@ running:
 				old.Disconnect(NewPeerError(PeerErrorDiscReason, DiscAlreadyConnected, nil, "superseded by the connection the lower node ID dialled"))
 				continue
 			}
-			c.cont <- addPeer(c, nil)
+			c.cont <- addPeer(c)
+
+		case c := <-srv.replacementReady:
+			delete(superseding, c.node.ID())
+			if c.is(inboundConn) {
+				inboundCount--
+			}
+			c.set(trustedConn, trusted[c.node.ID()])
+			c.cont <- addPeer(c)
 
 		case pd := <-srv.delpeer:
 			// A peer disconnected.
@@ -821,11 +831,19 @@ running:
 				inboundCount--
 			}
 			if c, ok := superseding[pd.ID()]; ok {
-				delete(superseding, pd.ID())
-				if c.is(inboundConn) {
-					inboundCount--
-				}
-				c.cont <- addPeer(c, pd.dropped)
+				// Subscribers track peers by node ID, so the replacement waits
+				// until the Drop event of the peer it replaces is published.
+				go func() {
+					select {
+					case <-pd.dropped:
+					case <-srv.quit:
+						return
+					}
+					select {
+					case srv.replacementReady <- c:
+					case <-srv.quit:
+					}
+				}()
 			}
 		case <-logTimer.C:
 			vals := []any{"protocol", srv.Config.Protocols[0].Version, "peers", len(peers), "trusted", len(trusted), "inbound", inboundCount}
@@ -1106,24 +1124,20 @@ func (srv *Server) checkpoint(c *conn, stage chan<- *conn) error {
 	return <-c.cont
 }
 
-func (srv *Server) launchPeer(c *conn, pubkey [64]byte, after <-chan struct{}) *Peer {
+func (srv *Server) launchPeer(c *conn, pubkey [64]byte) *Peer {
 	p := newPeer(srv.logger, c, srv.Protocols, pubkey, srv.MetricsEnabled)
 	if srv.EnableMsgEvents {
 		// If message events are enabled, pass the peerFeed
 		// to the peer.
 		p.events = &srv.peerFeed
 	}
-	go srv.runPeer(p, after)
+	go srv.runPeer(p)
 	return p
 }
 
-// runPeer runs in its own goroutine for each peer. It starts once after is
-// closed, so subscribers see the peer it replaces dropped first.
-func (srv *Server) runPeer(p *Peer, after <-chan struct{}) {
+// runPeer runs in its own goroutine for each peer.
+func (srv *Server) runPeer(p *Peer) {
 	defer dbg.LogPanic()
-	if after != nil {
-		<-after
-	}
 	if srv.newPeerHook != nil {
 		srv.newPeerHook(p)
 	}
