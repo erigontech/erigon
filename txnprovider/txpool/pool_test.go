@@ -4540,6 +4540,73 @@ func TestBlobNonceRetryAfterSenderPenalty(t *testing.T) {
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant, txpoolcfg.Spammer}, reasons)
 }
 
+func TestBlobNonceRetryWithMixedSenderPenalty(t *testing.T) {
+	const (
+		replacement = iota
+		penalty
+		retry
+		duplicate
+	)
+	for _, tc := range []struct {
+		name             string
+		replacementNonce uint64
+		order            [3]int
+		wantBlob         txpoolcfg.DiscardReason
+	}{
+		{"replacement protects predecessors", 7, [3]int{replacement, penalty, retry}, txpoolcfg.Success},
+		{"penalty after retry", 7, [3]int{replacement, retry, penalty}, txpoolcfg.Success},
+		{"replacement leaves predecessors exposed", 0, [3]int{replacement, penalty, retry}, txpoolcfg.NonceTooDistant},
+		{"penalty before any local input", 0, [3]int{penalty, retry, duplicate}, txpoolcfg.NonceTooDistant},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			pool, blob := nonceRetryBlob(t, "Prague", 8)
+			pool.cfg.MaxNonceGap, pool.cfg.AccountSlots = 1, 7
+			sender := common.Address{1}
+			var initial TxnSlots
+			initial.Append(blob, sender[:], true)
+			reasons, err := pool.AddLocalTxns(ctx, initial)
+			require.NoError(t, err)
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant}, reasons)
+
+			var predecessors []*TxnSlot
+			for nonce := range blob.Nonce {
+				predecessors = append(predecessors, newTestSenderTxnSlot(t, sender, nonce))
+			}
+			for _, reason := range submitRemoteTxns(t, pool, sender, predecessors...) {
+				require.Equal(t, txpoolcfg.Success, reason)
+			}
+
+			if tc.wantBlob == txpoolcfg.NonceTooDistant {
+				// A gap that remains too large takes precedence over a sidecar error.
+				blob.BlobBundles = nil
+			}
+			inputs := [...]struct {
+				slot  *TxnSlot
+				local bool
+				want  txpoolcfg.DiscardReason
+			}{
+				replacement: {encodeRemoteTxn(t, newTestTxnSlot(tc.replacementNonce, 0, 2, 4, 100_000)), true, txpoolcfg.Success},
+				penalty:     {newTestSenderTxnSlot(t, sender, 9), false, txpoolcfg.Spammer},
+				retry:       {blob, true, tc.wantBlob},
+				duplicate:   {predecessors[0], false, txpoolcfg.DuplicateHash},
+			}
+			var batch TxnSlots
+			var want []txpoolcfg.DiscardReason
+			for _, index := range tc.order {
+				input := inputs[index]
+				batch.Append(input.slot, sender[:], input.local)
+				want = append(want, input.want)
+			}
+			reasons, err = pool.AddLocalTxns(ctx, batch)
+			require.NoError(t, err)
+			require.Equal(t, want, reasons)
+			_, pooled := pool.byHash[string(blob.IDHash[:])]
+			require.Equal(t, tc.wantBlob == txpoolcfg.Success, pooled)
+		})
+	}
+}
+
 func TestBlobNonceRetryWaitsForPenaltiesAcrossPreparation(t *testing.T) {
 	pool, blob := nonceRetryBlob(t, "Prague", 6)
 	pool.cfg.MaxNonceGap, pool.cfg.AccountSlots = 1, 2
