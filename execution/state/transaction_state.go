@@ -737,10 +737,9 @@ func (ts *TransactionState) Empty(addr accounts.Address) (empty bool, err error)
 }
 
 // emptyFromWarmReads answers Empty from reads this attempt already recorded, so that a
-// repeat Empty looks each one up once. One recorded non-empty field decides. ok is false
-// when the full path must decide: addr has an own write, a read is missing and no recorded
-// field is non-empty, or the account read found no account (a field cell can exist with no
-// account record, so a recorded balance does not prove existence).
+// repeat Empty looks each one up once. ok is false when the full path must decide: addr
+// has an own write, a read is missing, or the account read found no account (a field cell
+// can exist with no account record, so a recorded balance does not prove existence).
 func (ts *TransactionState) emptyFromWarmReads(addr accounts.Address) (empty, ok bool) {
 	if !ts.warmReadable(addr) {
 		return false, false
@@ -749,13 +748,36 @@ func (ts *TransactionState) emptyFromWarmReads(addr accounts.Address) (empty, ok
 	if !ok || !warmSource(account.Source) || account.Val == nil || account.Val.IsNil() {
 		return false, false
 	}
-	var codeHash VersionedRead[accounts.CodeHash]
-	var hasCodeHash bool
 	if ts.deferCredits {
-		codeHash, hasCodeHash = ts.warmCodeHash(addr)
-		if hasCodeHash && !codeHash.Val.IsEmpty() {
-			return false, true
-		}
+		return ts.emptyFromWarmReadsCodeFirst(addr)
+	}
+	balance, ok := ts.reads.GetBalance(addr)
+	if !ok || !warmSource(balance.Source) {
+		return false, false
+	}
+	if !balance.Val.IsZero() {
+		return false, true
+	}
+	nonce, ok := ts.reads.GetNonce(addr)
+	if !ok || !warmSource(nonce.Source) {
+		return false, false
+	}
+	if nonce.Val != 0 {
+		return false, true
+	}
+	codeHash, ok := ts.warmCodeHash(addr)
+	if !ok {
+		return false, false
+	}
+	return codeHash.Val == accounts.EmptyCodeHash, true
+}
+
+// emptyFromWarmReadsCodeFirst lets one recorded non-empty field decide, because Empty with
+// deferral records no balance read for an account with code.
+func (ts *TransactionState) emptyFromWarmReadsCodeFirst(addr accounts.Address) (empty, ok bool) {
+	codeHash, hasCodeHash := ts.warmCodeHash(addr)
+	if hasCodeHash && !codeHash.Val.IsEmpty() {
+		return false, true
 	}
 	balance, hasBalance := ts.reads.GetBalance(addr)
 	hasBalance = hasBalance && warmSource(balance.Source)
@@ -766,12 +788,6 @@ func (ts *TransactionState) emptyFromWarmReads(addr accounts.Address) (empty, ok
 	hasNonce = hasNonce && warmSource(nonce.Source)
 	if hasNonce && nonce.Val != 0 {
 		return false, true
-	}
-	if !ts.deferCredits {
-		codeHash, hasCodeHash = ts.warmCodeHash(addr)
-		if hasCodeHash && !codeHash.Val.IsEmpty() {
-			return false, true
-		}
 	}
 	if !hasBalance || !hasNonce || !hasCodeHash {
 		return false, false

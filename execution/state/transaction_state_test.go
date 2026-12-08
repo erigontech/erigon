@@ -1813,3 +1813,30 @@ func TestResetReaderReplacesTransientStorageMap(t *testing.T) {
 	ts.SetTransientState(addr, &key, uint256.NewInt(3))
 	require.Empty(t, previousMap, "ResetReader keeps the largest tx's transient storage map")
 }
+
+// The executor and the RPC calls share one pool, so a state that the executor released
+// must not defer the credits of the next call: nothing would apply them.
+func TestReleaseExecTurnsCreditDeferralOff(t *testing.T) {
+	withSlotPool(t)
+	hub := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	account := accounts.NewAccount()
+	account.Balance = *uint256.NewInt(100)
+	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{hub: &account}}
+
+	run := AcquireExec(reader, nil, 1, 0)
+	run.EnableDeferredCredits(accounts.InternAddress(common.HexToAddress("0x5e")), accounts.InternAddress(common.HexToAddress("0xcb")))
+	require.NoError(t, run.AddBalance(hub, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	require.Equal(t, *uint256.NewInt(7), run.DeferredCredits()[hub])
+	ReleaseExec(run)
+
+	call := NewPooled(reader)
+	defer ReleasePooled(call)
+	require.Same(t, run, call, "the call reuses the executor's state")
+	require.NoError(t, call.AddBalance(hub, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+	require.Nil(t, call.DeferredCredits())
+	balance, err := call.GetBalance(hub)
+	require.NoError(t, err)
+	require.Equal(t, *uint256.NewInt(107), balance)
+	require.True(t, call.hasWrite(hub, BalancePath, accounts.NilKey))
+}

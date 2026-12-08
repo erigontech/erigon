@@ -2325,7 +2325,7 @@ func precompileCallRunsOutOfGas(txTask *exec.TxTask, to accounts.Address) bool {
 
 // applyDeferredCredits returns the published balance writes for a deferred-credit
 // batch and appends the balance read behind each credit to reads. A nil write set
-// means a recipient is absent from the committed state, so the caller must re-run
+// means a recipient is absent before this tx, so the caller must re-run
 // the tx without deferral. reads must be caller-owned: only an accepted batch may
 // be merged into the recorded read set.
 func applyDeferredCredits(credits map[accounts.Address]uint256.Int, version state.Version, vm *state.VersionMap, stateReader state.StateReader, reads *state.ReadSet) (*state.WriteSet, error) {
