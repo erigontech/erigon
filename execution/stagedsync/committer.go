@@ -550,7 +550,9 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 				"overlap", overlap, "gap", gap, "residual", residual,
 				"cPre", cc.probePre, "cEmit", cc.probeEmit, "cRoot", cc.probeRoot, "cFlush", cc.probeFlush,
 				"vPart", time.Duration(v3.ProbePartNs.Swap(0)), "vPhases", time.Duration(v3.ProbePhasesNs.Swap(0)), "vApply", time.Duration(v3.ProbeApplyNs.Swap(0)),
-				"brN", v3.ProbeBranchN.Swap(0), "brNs", time.Duration(v3.ProbeBranchNs.Swap(0)))
+				"brN", v3.ProbeBranchN.Swap(0), "brNs", time.Duration(v3.ProbeBranchNs.Swap(0)),
+				"sStor", time.Duration(v3.ProbeStorNs.Swap(0)), "sRdyW", time.Duration(v3.ProbeReadyWaitNs.Swap(0)), "sLoad", time.Duration(v3.ProbeLoadRootNs.Swap(0)),
+				"sPlan", time.Duration(v3.ProbePlanNs.Swap(0)), "sStorW", time.Duration(v3.ProbeStorTailWaitNs.Swap(0)), "sTail", time.Duration(v3.ProbeTailNs.Swap(0)))
 			cc.probePre, cc.probeEmit, cc.probeRoot, cc.probeFlush = 0, 0, 0, 0
 		}
 		cc.forgetBlock(r.BlockNum)

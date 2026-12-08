@@ -23,6 +23,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -147,9 +148,13 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 	var storageErr error
 	collectStorage := func() {
 		defer close(storageReady)
+		ts := time.Now()
+		defer func() { ProbeStorNs.Add(int64(time.Since(ts))) }()
 		storageErr = runStoragePhase(storageCtx, rawCtx, factory, storage, storageRoots, storageParts, storageWorkers, fanOutMin, taskDone)
 	}
 	nextReady := func() int {
+		tw := time.Now()
+		defer func() { ProbeReadyWaitNs.Add(int64(time.Since(tw))) }()
 		select {
 		case nib := <-ready:
 			return nib
@@ -165,7 +170,9 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 	} else {
 		collectStorage()
 	}
+	tl := time.Now()
 	root, err := g.loadRoot(rawCtx)
+	ProbeLoadRootNs.Add(int64(time.Since(tl)))
 	if err != nil {
 		cancelStorage()
 		<-storageReady
@@ -242,12 +249,17 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 		groupHashes[nib], pipelined[nib] = hash, true
 		return nil
 	}
+	tp := time.Now()
 	if err := g.planAccounts(rawCtx, root, accounts, plans, accountFold, nextReady, pipeline); err != nil {
 		cancelStorage()
 		<-storageReady
 		return [32]byte{}, nil, err
 	}
+	tw := time.Now()
+	ProbePlanNs.Add(int64(tw.Sub(tp)))
 	<-storageReady
+	ProbeStorTailWaitNs.Add(int64(time.Since(tw)))
+	defer func() { ProbeTailNs.Add(int64(time.Since(tw))) }()
 	if storageErr != nil {
 		return [32]byte{}, nil, storageErr
 	}

@@ -27,7 +27,7 @@ import (
 )
 
 // Probe counters for the commit-phase split; read and reset by the np-phase log.
-var ProbeBranchNs, ProbeBranchN, ProbePartNs, ProbePhasesNs, ProbeApplyNs atomic.Int64
+var ProbeBranchNs, ProbeBranchN, ProbePartNs, ProbePhasesNs, ProbeApplyNs, ProbeStorNs, ProbeReadyWaitNs, ProbeLoadRootNs, ProbePlanNs, ProbeStorTailWaitNs, ProbeTailNs atomic.Int64
 
 type meterCounts struct{ readBytes, branchLoads, writeBytes, writes atomic.Uint64 }
 
