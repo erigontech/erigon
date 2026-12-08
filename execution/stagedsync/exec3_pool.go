@@ -334,8 +334,7 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	return pt.settle(p, result, target)
 }
 
-// Only the prefix executed by this block executor has finalized write sets. Every
-// nonce change in that range must come from the named transaction's nonce write.
+// Only the prefix executed by this block executor has finalized write sets.
 func (be *blockExecutor) checkCommittedBALNonces(reader *exec.TxTask) error {
 	h := reader.Header
 	if be.balSidecar == nil || h == nil || h.BlockAccessListHash == nil || !reader.Config.IsAmsterdam(h.Time) {
@@ -359,8 +358,12 @@ func (be *blockExecutor) checkCommittedBALNonces(reader *exec.TxTask) error {
 			}
 			w, ok := be.blockIO.WriteSet(txIndex).GetNonce(accounts.InternAddress(ac.Address))
 			if !ok || w.Val != change.Value {
-				return fmt.Errorf("%w: block access list mismatch: tx %d does not set the nonce of %s to %d",
-					types.ErrInvalidBlockAccessList, txIndex, ac.Address, change.Value)
+				writer := "block initialization"
+				if change.Index != 0 {
+					writer = fmt.Sprintf("tx %d", txIndex)
+				}
+				return fmt.Errorf("%w: block access list mismatch: %s does not set the nonce of %s to %d",
+					types.ErrInvalidBlockAccessList, writer, ac.Address, change.Value)
 			}
 		}
 	}

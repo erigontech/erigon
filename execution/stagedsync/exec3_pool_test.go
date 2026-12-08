@@ -359,23 +359,27 @@ func TestPoolRejectsUnwrittenBALNonceInCommittedPrefix(t *testing.T) {
 
 func TestCommittedBALNoncesOnResumedBlock(t *testing.T) {
 	_, be := newPoolUnit(t, 2)
-	be.tasks[0].TxIndex = 2
 	reader := newPoolUnitTask(be, 1).tv
 	reader.TxIndex = 3
 	reader.Config = &chain.Config{AmsterdamTime: new(uint64)}
 	addr := accounts.InternAddress(common.Address{1})
 	list := types.BlockAccessList{{Address: addr.Value(), NonceChanges: []*types.NonceChange{
-		{Index: 2, Value: 1}, {Index: 3, Value: 2}, {Index: 4, Value: 3},
+		{Index: 0, Value: 1}, {Index: 2, Value: 2}, {Index: 3, Value: 3}, {Index: 4, Value: 4},
 	}}}
 	be.balSidecar = types.NewBlockAccessListSidecar(list)
 	hash := list.Hash()
 	reader.Header.BlockAccessListHash = &hash
 	v := state.Version{TxIndex: 2}
 	writes := &state.WriteSet{}
-	write := &state.VersionedWrite[uint64]{WriteHeader: state.WriteHeader{Address: addr, Path: state.NoncePath, Version: v}, Val: 2}
+	write := &state.VersionedWrite[uint64]{WriteHeader: state.WriteHeader{Address: addr, Path: state.NoncePath, Version: v}, Val: 3}
 	writes.SetNonce(addr, write)
 	be.blockIO.RecordWrites(v, writes)
 
+	be.tasks[0].TxIndex = -1
+	err := be.checkCommittedBALNonces(reader)
+	require.ErrorIs(t, err, types.ErrInvalidBlockAccessList)
+	require.ErrorContains(t, err, "block access list mismatch: block initialization does not set the nonce")
+	be.tasks[0].TxIndex = 2
 	require.NoError(t, be.checkCommittedBALNonces(reader), "only the resumed and finalized transaction has writes")
 	write.Val = 1
 	require.ErrorIs(t, be.checkCommittedBALNonces(reader), types.ErrInvalidBlockAccessList)
