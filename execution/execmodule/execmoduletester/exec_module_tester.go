@@ -163,6 +163,9 @@ func (emt *ExecModuleTester) Close() {
 	if emt.blockRetire != nil {
 		emt.blockRetire.Close()
 	}
+	if emt.ExecModule != nil {
+		emt.ExecModule.Drain()
+	}
 	if emt.Engine != nil {
 		emt.Engine.Close()
 	}
