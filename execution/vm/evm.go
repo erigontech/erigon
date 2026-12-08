@@ -314,9 +314,7 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 	}
 
 	// BAL: record address access even if call fails due to gas/call depth/insufficient balance
-	if !repeat {
-		evm.intraBlockState.MarkAddressAccess(addr, false)
-	}
+	evm.intraBlockState.MarkAddressAccess(addr, false)
 
 	if evm.config.NoRecursion && depth > 0 {
 		return nil, gasRemaining, mdgas.MdGasUsage{}, nil

@@ -384,7 +384,7 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
 		addr := evm.intraBlockState.InternAddress(callContext.Stack.back(1))
 		repeat := callContext.callee.addr == addr && evm.intraBlockState.ReusesCallee(addr) && evm.intraBlockState.AddressInAccessList(addr)
 		if !repeat {
-			callContext.callee = calleeMemo{}
+			callContext.callee.addr, callContext.callee.code = accounts.Address{}, accounts.Code{}
 		}
 		coldAccountAccess := coldAccountAccessCost(evm.ChainRules())
 		// Check slot presence in the access list
@@ -467,7 +467,7 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
 			availableGas.Execution -= delegationGas
 			evm.intraBlockState.AddAddressToAccessList(dd)
 		}
-		if !ok && !callContext.calleeOff && (repeat || evm.intraBlockState.ReusesCallee(addr)) {
+		if !ok && !callContext.callee.off && (repeat || evm.intraBlockState.ReusesCallee(addr)) {
 			callContext.callee.addr = addr
 		}
 
