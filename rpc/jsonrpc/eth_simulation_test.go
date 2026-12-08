@@ -556,6 +556,61 @@ func TestSanitizeCallBlockGasLimitBeforeGasCap(t *testing.T) {
 	}
 }
 
+// TestSanitizeCallTxGasCap checks the EIP-7825 cap on the gas limit of a call: it applies with
+// validation from Osaka until Amsterdam, to the gas the call asked for and to the default.
+func TestSanitizeCallTxGasCap(t *testing.T) {
+	const blockGasLimit = 30_000_000
+	osaka := &chain.Config{ChainID: uint256.NewInt(1), OsakaTime: common.NewUint64(0)}
+	prague := &chain.Config{ChainID: uint256.NewInt(1)}
+	amsterdam := &chain.Config{ChainID: uint256.NewInt(1), OsakaTime: common.NewUint64(0), AmsterdamTime: common.NewUint64(0)}
+	sanitize := func(config *chain.Config, validation bool, gas *hexutil.Uint64, used, gasCap uint64) (uint64, error) {
+		sim := &simulator{chainConfig: config, validation: validation}
+		args := callArgs()
+		args.Gas = gas
+		bc := blockCtx(blockGasLimit)
+		if err := sim.sanitizeCall(&args, nil, &bc, nil, protocol.GasUsed{BlockExecution: used}, gasCap); err != nil {
+			return 0, err
+		}
+		return uint64(*args.Gas), nil
+	}
+	atCap := hexutil.Uint64(params.MaxTxnGasLimit)
+	aboveCap := hexutil.Uint64(params.MaxTxnGasLimit + 1)
+
+	gas, err := sanitize(osaka, true, nil, 0, 50_000_000)
+	require.NoError(t, err)
+	assert.Equal(t, params.MaxTxnGasLimit, gas)
+
+	gas, err = sanitize(osaka, true, nil, blockGasLimit-1_000_000, 50_000_000)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(1_000_000), gas)
+
+	gas, err = sanitize(osaka, true, &atCap, 0, 50_000_000)
+	require.NoError(t, err)
+	assert.Equal(t, params.MaxTxnGasLimit, gas)
+
+	// The request's gas cap must not lower the gas below the cap before the check.
+	for _, gasCap := range []uint64{50_000_000, params.MaxTxnGasLimit} {
+		_, err = sanitize(osaka, true, &aboveCap, 0, gasCap)
+		var customErr *rpc.CustomError
+		require.ErrorAs(t, err, &customErr)
+		assert.Equal(t, rpc.ErrCodeInvalidParams, customErr.Code)
+		assert.ErrorContains(t, err, protocol.ErrGasLimitTooHigh.Error())
+	}
+
+	gas, err = sanitize(osaka, false, nil, 0, 50_000_000)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(blockGasLimit), gas)
+
+	for _, tc := range []struct {
+		config     *chain.Config
+		validation bool
+	}{{osaka, false}, {prague, true}, {amsterdam, true}} {
+		gas, err = sanitize(tc.config, tc.validation, &aboveCap, 0, 50_000_000)
+		require.NoError(t, err)
+		assert.Equal(t, params.MaxTxnGasLimit+1, gas)
+	}
+}
+
 // TestSanitizeCallBlockGasLimitExact verifies that gas + gasUsed exactly at block gas limit succeeds.
 func TestSanitizeCallBlockGasLimitExact(t *testing.T) {
 	sim := newTestSimulator(uint256.NewInt(1))
