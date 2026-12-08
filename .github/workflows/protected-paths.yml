@@ -29,7 +29,8 @@ jobs:
           AUTHOR: ${{ github.event.pull_request.user.login }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
-          NOTIFICATION_TEAM: erigontech/security
+          # Repository variable, e.g. "erigontech/<team>"; no mention when it is unset.
+          NOTIFICATION_TEAM: ${{ vars.NOTIFICATION_TEAM }}
           # One extended regular expression per line, matched case-insensitively.
           PROTECTED: |-
             ^\.github/
@@ -77,8 +78,10 @@ jobs:
             while IFS= read -r f; do echo "- \`$f\`"; done <<<"$hits"
             echo
             echo "Such changes require an issue first and can be done only by team members, so this pull request is closed automatically."
-            echo
-            echo "cc @$NOTIFICATION_TEAM"
+            if [ -n "$NOTIFICATION_TEAM" ]; then
+              echo
+              echo "cc @${NOTIFICATION_TEAM#@}"
+            fi
           } > "$RUNNER_TEMP/comment.md"
           gh pr comment "$PR" --repo "$REPO" --body-file "$RUNNER_TEMP/comment.md"
           gh pr close "$PR" --repo "$REPO"
