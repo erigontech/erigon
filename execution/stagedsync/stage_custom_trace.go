@@ -516,28 +516,21 @@ func firstStepNotInFiles(tx kv.TemporalTx, produce Produce) kv.Step {
 }
 
 func StageCustomTraceReset(ctx context.Context, db kv.TemporalRwDB, produce Produce) error {
-	tx, err := db.BeginTemporalRw(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	domains := produce.receiptDomains()
-	tables := db.Debug().DomainTables(domains...)
-	tables = append(tables, db.Debug().InvertedIdxTables(produce.indexes()...)...)
-	if err := backup.ClearTables(ctx, db, tx, tables...); err != nil {
-		return err
-	}
-	// A rebuilt table may contain rows below its old pruning bookmark.
-	for _, table := range tables {
-		if err := dbstate.InvalidatePruneProgress(tx, table); err != nil {
+	return db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
+		domains := produce.receiptDomains()
+		tables := db.Debug().DomainTables(domains...)
+		tables = append(tables, db.Debug().InvertedIdxTables(produce.indexes()...)...)
+		if err := backup.ClearTables(ctx, db, tx, tables...); err != nil {
 			return err
 		}
-	}
-	if err := dbstate.ResetReceiptBackfill(ctx, tx, domains); err != nil {
-		return err
-	}
-	return tx.Commit()
+		// A rebuilt table may contain rows below its old pruning bookmark.
+		for _, table := range tables {
+			if err := dbstate.InvalidatePruneProgress(tx, table); err != nil {
+				return err
+			}
+		}
+		return dbstate.ResetReceiptBackfill(ctx, tx, domains)
+	})
 }
 
 func newCustomTraceSharedDomains(ctx context.Context, db kv.TemporalRwDB, tx kv.TemporalTx, logger log.Logger) (*execctx.SharedDomains, error) {

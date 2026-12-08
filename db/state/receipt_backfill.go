@@ -298,13 +298,8 @@ func (dt *DomainRoTx) clearReceiptRange(ctx context.Context, tx kv.RwTx, from, e
 	if err := dt.clearReceiptHistory(ctx, tx, from, historyEnd); err != nil {
 		return err
 	}
-	// Newer steps sort first. Step zero extends to the end of the table.
-	newest := kv.Step((end - 1) / dt.stepSize)
-	var stop []byte
-	if oldest := kv.Step(from / dt.stepSize); oldest > 0 {
-		stop = valsKey(nil, nil, oldest-1)
-	}
-	_, err := tx.DeleteRange(dt.d.ValuesTable, valsKey(nil, nil, newest), stop, 0)
+	first, last := kv.Step(from/dt.stepSize), kv.Step((end-1)/dt.stepSize)
+	_, err := dt.deleteValueSteps(tx, first, last, 0)
 	return err
 }
 

@@ -2132,6 +2132,16 @@ func (dt *DomainRoTx) prune(ctx context.Context, rwTx kv.RwTx, step kv.Step, txF
 	})
 }
 
+// deleteValueSteps deletes values in steps [first, last]. Newer steps sort first,
+// so a range that includes step zero extends to the end of the table.
+func (dt *DomainRoTx) deleteValueSteps(tx kv.RwTx, first, last kv.Step, limit int) (uint64, error) {
+	var stop []byte
+	if first > 0 {
+		stop = valsKey(nil, nil, first-1)
+	}
+	return tx.DeleteRange(dt.d.ValuesTable, valsKey(nil, nil, last), stop, limit)
+}
+
 // pruneValuesBatch keeps one delete short: it can't be interrupted, and newPayload may wait for it.
 const pruneValuesBatch = 2_000
 
@@ -2159,11 +2169,7 @@ func (dt *DomainRoTx) pruneValues(ctx context.Context, rwTx kv.RwTx, txFrom, txT
 			return nil
 		}
 		step := valsKeyStep(k)
-		var to []byte
-		if step > 0 {
-			to = valsKey(nil, nil, step-1)
-		}
-		deleted, err := rwTx.DeleteRange(dt.d.ValuesTable, valsKey(nil, nil, step), to, pruneValuesBatch)
+		deleted, err := dt.deleteValueSteps(rwTx, step, step, pruneValuesBatch)
 		if err != nil {
 			return err
 		}
