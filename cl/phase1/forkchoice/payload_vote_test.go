@@ -680,7 +680,7 @@ func TestInvalidPayloadRemainsUnavailableAfterRootStatusEviction(t *testing.T) {
 	require.False(t, f.IsPayloadVerified(root))
 }
 
-func TestInvalidPayloadVerdictSurvivesLRUEvictionForUnretainedBlock(t *testing.T) {
+func TestInvalidPayloadVerdictSurvivesLRUEvictionForNotRetainedBlock(t *testing.T) {
 	root := common.HexToHash("0x5678")
 	invalidatedHeader := common.Hash{}
 	retained := true
@@ -701,7 +701,7 @@ func TestInvalidPayloadVerdictSurvivesLRUEvictionForUnretainedBlock(t *testing.T
 	require.Equal(t, execution_client.PayloadStatus(execution_client.PayloadStatusInvalidated), status)
 }
 
-func TestConsensusInvalidUnretainedBlockHasNoPayloadVerdict(t *testing.T) {
+func TestConsensusInvalidNotRetainedBlockHasNoPayloadVerdict(t *testing.T) {
 	root := common.HexToHash("0x5678")
 	invalidatedHeader := root
 	retained := false
@@ -1556,7 +1556,7 @@ func TestGloasLatestValidHashAcrossInvalidatedPayload(t *testing.T) {
 	require.False(t, f.executionHashMarkedInvalid(latestValid))
 }
 
-func TestUnretainedParentPayloadStatusLookups(t *testing.T) {
+func TestNotRetainedParentPayloadStatusLookups(t *testing.T) {
 	root := common.HexToHash("0x5678")
 	execHash := common.HexToHash("0xabcd")
 	for name, tc := range map[string]struct {
