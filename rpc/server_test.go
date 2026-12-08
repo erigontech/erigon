@@ -233,9 +233,11 @@ type tokenService struct {
 }
 
 func (s *tokenService) Take(ctx context.Context) (int, error) {
-	if _, err := TakeUntilAnswered(ctx, s.sem, time.Minute); err != nil {
+	release, err := TakeUntilAnswered(ctx, s.sem, time.Minute)
+	if err != nil {
 		return 0, err
 	}
+	defer release()
 	s.taken <- struct{}{}
 	return len(s.sem), nil
 }
