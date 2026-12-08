@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/merkle_tree"
+	"github.com/erigontech/erigon/cl/phase1/core/caches"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
@@ -98,9 +99,10 @@ func TestCheckpointShuffleAfterSkippedEpoch(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, fork_graph.Success, status)
 			input, ok := shuffleInputForEpoch(log.Root(), &cfg, head, 2)
-			if ok {
-				preCacheShuffledSet(input)
-			}
+			require.True(t, ok)
+			preCacheShuffledSet(input)
+			cached, hit := caches.ShuffledIndiciesCacheGlobal.Get(2, input.blockRoot)
+			require.True(t, hit)
 			side, status, err := graph.AddChainSegment(signedBlockAt(2*cfg.SlotsPerEpoch+1), true)
 			require.NoError(t, err)
 			require.Equal(t, fork_graph.Success, status)
@@ -109,6 +111,7 @@ func TestCheckpointShuffleAfterSkippedEpoch(t *testing.T) {
 			require.Equal(t, common.Hash(root), checkpointRoot)
 			got := committee()
 			require.Equal(t, eager, got, "epoch 2, first committee after skipping epoch 1")
+			require.Equal(t, tc.lookahead == 1, &got[0] == &cached[0])
 		})
 	}
 }
