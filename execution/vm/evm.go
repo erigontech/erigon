@@ -106,7 +106,7 @@ type EVM struct {
 	// available gas is calculated in gasCall* according to the 63/64 rule and later
 	// applied in opCall*.
 	callGasTemp uint64
-	// The callers and callees of the transaction's frames, for the trace index.
+	// The from and to addresses of the transaction's frames, for the trace index.
 	// Nil while not recorded; a reset for a system call clears them.
 	traceFroms, traceTos map[accounts.Address]struct{}
 	// precompiles is the active set: resolved from the chain rules on reset,
@@ -163,7 +163,7 @@ func (evm *EVM) Reset(txCtx evmtypes.TxContext, ts *state.TransactionState) {
 	evm.abort.Store(false)
 }
 
-// RecordTraceAddresses records the callers and callees of the transaction's frames
+// RecordTraceAddresses records the from and to addresses of the transaction's frames
 // until TakeTraceAddresses, ResetForSystemCall or ResetBetweenBlocks.
 func (evm *EVM) RecordTraceAddresses() {
 	evm.traceFroms, evm.traceTos = map[accounts.Address]struct{}{}, map[accounts.Address]struct{}{}
@@ -321,10 +321,7 @@ func (evm *EVM) Call(caller accounts.Address, addr accounts.Address, input []byt
 	}
 
 	// Invoke tracer hooks that signal entering/exiting a call frame
-	evm.TraceFrame(caller, addr)
-	if gasTracing {
-		evm.captureBegin(depth, CALL, caller, addr, isPrecompile, input, gas, value, code.Bytes)
-	}
+	evm.enterFrame(gasTracing, depth, CALL, caller, addr, isPrecompile, input, gas, value, code.Bytes)
 
 	// BAL: record address access even if call fails due to gas/call depth/insufficient balance
 	evm.intraBlockState.MarkAddressAccess(addr, false)
@@ -438,10 +435,7 @@ func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input [
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 	}
-	evm.TraceFrame(caller, addr)
-	if gasTracing {
-		evm.captureBegin(depth, CALLCODE, caller, addr, isPrecompile, input, gas, value, code.Bytes)
-	}
+	evm.enterFrame(gasTracing, depth, CALLCODE, caller, addr, isPrecompile, input, gas, value, code.Bytes)
 	evm.intraBlockState.MarkAddressAccess(addr, false)
 
 	if evm.config.NoRecursion && depth > 0 {
@@ -507,10 +501,7 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 	}
-	evm.TraceFrame(caller, addr)
-	if gasTracing {
-		evm.captureBegin(depth, DELEGATECALL, caller, addr, isPrecompile, input, gas, value, code.Bytes)
-	}
+	evm.enterFrame(gasTracing, depth, DELEGATECALL, caller, addr, isPrecompile, input, gas, value, code.Bytes)
 	evm.intraBlockState.MarkAddressAccess(addr, false)
 
 	if evm.config.NoRecursion && depth > 0 {
@@ -566,10 +557,7 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
 	}
-	evm.TraceFrame(caller, addr)
-	if gasTracing {
-		evm.captureBegin(depth, STATICCALL, caller, addr, isPrecompile, input, gas, uint256.Int{}, code.Bytes)
-	}
+	evm.enterFrame(gasTracing, depth, STATICCALL, caller, addr, isPrecompile, input, gas, uint256.Int{}, code.Bytes)
 	evm.intraBlockState.MarkAddressAccess(addr, false)
 
 	if evm.config.NoRecursion && depth > 0 {
@@ -733,10 +721,7 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 		}
 	}()
 
-	evm.TraceFrame(caller, address)
-	if gasTracing {
-		evm.captureBegin(depth, typ, caller, address, false, codeAndHash.code, gas, value, nil)
-	}
+	evm.enterFrame(gasTracing, depth, typ, caller, address, false, codeAndHash.code, gas, value, nil)
 
 	if preparation == nil {
 		var prepared createPreparation
@@ -968,6 +953,14 @@ func (evm *EVM) callTraceDepth(depth int) int {
 		return depth + 1
 	}
 	return depth
+}
+
+// enterFrame records the frame for the trace index and, when traced, emits its enter hooks.
+func (evm *EVM) enterFrame(traced bool, depth int, typ OpCode, from, to accounts.Address, precompile bool, input []byte, startGas mdgas.MdGas, value uint256.Int, code []byte) {
+	evm.TraceFrame(from, to)
+	if traced {
+		evm.captureBegin(depth, typ, from, to, precompile, input, startGas, value, code)
+	}
 }
 
 func (evm *EVM) captureBegin(depth int, typ OpCode, from accounts.Address, to accounts.Address, precompile bool, input []byte, startGas mdgas.MdGas, value uint256.Int, code []byte) {

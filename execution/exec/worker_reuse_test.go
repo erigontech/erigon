@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
@@ -50,7 +51,7 @@ func TestParkDropsTheRunBindings(t *testing.T) {
 	defer ts.Close()
 	txCtx := evmtypes.TxContext{Origin: accounts.InternAddress(common.HexToAddress("0xbeef"))}
 	blockCtx := evmtypes.BlockContext{GetHash: func(uint64) (common.Hash, error) { return common.Hash{}, nil }}
-	w.evm.ResetBetweenBlocks(blockCtx, txCtx, ts, vm.Config{Tracer: &tracing.Hooks{}}, blockCtx.Rules(chain.AllProtocolChanges))
+	w.evm.ResetBetweenBlocks(blockCtx, txCtx, ts, vm.Config{Tracer: &tracing.Hooks{OnLog: func(*types.Log) {}}}, blockCtx.Rules(chain.AllProtocolChanges))
 
 	runEVM := w.evm
 	w.Park()
