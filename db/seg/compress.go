@@ -77,10 +77,20 @@ type Cfg struct {
 
 	// number of values on compressed page. if > 0 then page level compression is enabled
 	ValuesOnCompressedPage int
+
+	// LegacyContainerV0 writes the container that predates the meta-header, so
+	// a name published in that era can be reproduced. The zero value writes the
+	// current container.
+	LegacyContainerV0 bool
 }
 
 func (c Cfg) WithValuesOnCompressedPage(n int) Cfg {
 	c.ValuesOnCompressedPage = n
+	return c
+}
+
+func (c Cfg) WithContainerV0() Cfg {
+	c.LegacyContainerV0 = true
 	return c
 }
 
@@ -191,7 +201,14 @@ func NewCompressor(ctx context.Context, logPrefix, outputFile, tmpDir string, cf
 		superstringLimit: superstringLimit,
 	}
 
+	if cfg.LegacyContainerV0 {
+		cc.version = FileCompressionFormatV0
+	}
+
 	if cfg.ValuesOnCompressedPage > 0 {
+		if cfg.LegacyContainerV0 {
+			return nil, errors.New("seg: page level compression needs the meta-header to carry its page size, so it cannot be written in the V0 container")
+		}
 		cc.featureFlagBitmask.Set(PageLevelCompressionEnabled)
 		cc.compPageValuesCount = uint8(cfg.ValuesOnCompressedPage)
 	}

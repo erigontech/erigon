@@ -56,8 +56,10 @@ func TestWrittenContainerVersionIsPinned(t *testing.T) {
 		raw, err := os.ReadFile(p)
 		require.NoError(t, err)
 		require.NotEmpty(t, raw)
-		require.Equal(t, FileCompressionFormatV1, raw[0],
-			"a produced file must open with the written container version\n%s", containerVersionChangeCost)
+		if !enc.Cfg.LegacyContainerV0 {
+			require.Equal(t, FileCompressionFormatV1, raw[0],
+				"a produced file must open with the written container version\n%s", containerVersionChangeCost)
+		}
 
 		dec, err := NewDecompressor(p)
 		require.NoError(t, err)
@@ -74,8 +76,8 @@ func TestWrittenContainerVersionIsPinned(t *testing.T) {
 			"every encoding must write one era, whether or not it compresses\n%s", containerVersionChangeCost)
 	}
 
-	require.NotEqual(t, FileCompressionFormatV1, FileCompressionFormatV0,
-		"V0 is readable - db/state branches on it - but no writer emits it, so V0 history "+
-			"can only be copied, never rebuilt. If a V0 writer is added, update this test "+
-			"and the manifest era handling together.\n%s", containerVersionChangeCost)
+	legacy := write(Encoding{Compressed: true, Cfg: DefaultCfg.WithContainerV0()})
+	require.Equal(t, FileCompressionFormatV0, legacy.CompressionFormatVersion(),
+		"every era still published must stay writable, or names in it can only be copied, "+
+			"never rebuilt\n%s", containerVersionChangeCost)
 }
