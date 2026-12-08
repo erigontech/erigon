@@ -746,6 +746,7 @@ The four below are parsed as base-10 integers. **An unparseable value panics at 
 * `DOWNLOADER_HTTP_READ_BUFFER_SIZE` - Read buffer for webseed HTTP responses, in bytes (default: `2097152`, i.e. 2 MiB)
 * `DOWNLOADER_TCP_READ_BUFFER_SIZE` - TCP read buffer size, in bytes (default: `0`, leaving the OS default in place)
 * `DOWNLOADER_NETWORK_CHUNK_SIZE` - BitTorrent chunk request size, in bytes (default: `262144`, i.e. 256 KiB)
+* `DOWNLOADER_PIECE_SIZE` - Piece length of `.torrent` files that Erigon builds from local snapshot files (default: `16MB`, i.e. 16 MiB). Accepts suffixes such as `8MB`. Must be a power of two from `16KB` to `128MB`, otherwise Erigon panics at startup. A different piece length gives a different infohash for the same file. Kept copies of preverified files still use the piece length they were published with, when a webseed has their `.torrent`.
 
 ### Memory and Debugging Variables
 

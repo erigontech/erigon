@@ -155,6 +155,10 @@ func ensureCantLeaveDir(fName, root string) (string, error) {
 }
 
 func BuildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *AtomicTorrentFS) (ok bool, err error) {
+	return buildTorrentIfNeed(ctx, fName, root, torrentFiles, downloadercfg.PieceSize)
+}
+
+func buildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *AtomicTorrentFS, pieceLength int64) (ok bool, err error) {
 	select {
 	case <-ctx.Done():
 		return false, context.Cause(ctx)
@@ -173,17 +177,17 @@ func BuildTorrentIfNeed(ctx context.Context, fName, root string, torrentFiles *A
 		return false, nil
 	}
 
-	mi, err := newMetaInfoFromFile(filepath.Join(root, fName), fName)
+	mi, err := newMetaInfoFromFile(filepath.Join(root, fName), fName, pieceLength)
 	if err != nil {
 		return false, fmt.Errorf("createTorrentFileFromSegment: %w", err)
 	}
 	return torrentFiles.Create(fName, mi)
 }
 
-// newMetaInfoFromFile is the only place that creates new metainfo, so that every torrent Erigon
-// publishes uses the same piece length and fields.
-func newMetaInfoFromFile(fPath, name string) (*metainfo.MetaInfo, error) {
-	info := metainfo.Info{PieceLength: downloadercfg.PieceSize}
+// newMetaInfoFromFile is the only place that builds metainfo from local data, so that every such
+// torrent has the same fields.
+func newMetaInfoFromFile(fPath, name string, pieceLength int64) (*metainfo.MetaInfo, error) {
+	info := metainfo.Info{PieceLength: pieceLength}
 	if err := info.BuildFromFilePath(fPath); err != nil {
 		return nil, err
 	}

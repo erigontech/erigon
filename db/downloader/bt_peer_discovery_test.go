@@ -188,7 +188,7 @@ func newTestClientConfig(t *testing.T, dataDir string) *torrent.ClientConfig {
 
 func buildTestMetainfo(t *testing.T, dir, filename string) metainfo.MetaInfo {
 	t.Helper()
-	mi, err := newMetaInfoFromFile(filepath.Join(dir, filename), filename)
+	mi, err := newMetaInfoFromFile(filepath.Join(dir, filename), filename, downloadercfg.PieceSize)
 	require.NoError(t, err)
 	return *mi
 }

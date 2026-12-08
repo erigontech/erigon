@@ -831,8 +831,12 @@ func (d *Downloader) VerifyData(
 // have .torrent no .seg => get .seg file from .torrent
 // have .seg no .torrent => get .torrent from .seg
 func (d *Downloader) AddNewSeedableFile(ctx context.Context, name string) error {
+	return d.addSeedableFile(ctx, name, downloadercfg.PieceSize)
+}
+
+func (d *Downloader) addSeedableFile(ctx context.Context, name string, pieceLength int64) error {
 	// if we don't have the torrent file we build it if we have the .seg file
-	_, err := BuildTorrentIfNeed(ctx, name, d.snapDir(), d.torrentFS)
+	_, err := buildTorrentIfNeed(ctx, name, d.snapDir(), d.torrentFS, pieceLength)
 	if err != nil {
 		return fmt.Errorf("building metainfo for new seedable file: %w", err)
 	}
@@ -1280,16 +1284,42 @@ func (d *Downloader) prepareLocalDataForDownload(
 // none is on disk. Must run without d.lock: addCompleteTorrent takes it and the lock is not
 // reentrant, so calling this under it deadlocks. Deriving also hashes the whole file. A ctx-caused
 // failure is returned but not logged; the batch counts those into one drop total.
-func (d *Downloader) seedKeptSnapshot(ctx context.Context, name string) error {
+func (d *Downloader) seedKeptSnapshot(ctx context.Context, name string, preverifiedInfoHash metainfo.Hash) error {
 	if err := d.removeMalformedMetainfo(name); err != nil {
 		d.log(log.LvlWarn, "cannot remove malformed metainfo", "err", err, "name", name)
 		return err
 	}
-	err := d.AddNewSeedableFile(ctx, name)
+	pieceLength, err := d.keptSnapshotPieceLength(ctx, name, preverifiedInfoHash)
+	if err != nil {
+		return err
+	}
+	err = d.addSeedableFile(ctx, name, pieceLength)
 	if err != nil && ctx.Err() == nil {
 		d.log(log.LvlWarn, "cannot seed kept local snapshot", "err", err, "name", name)
 	}
 	return err
+}
+
+// A kept copy of a preverified file reproduces the preverified infohash only if its metainfo is
+// built with the piece length the file was published with, which the webseeds' metainfo gives.
+func (d *Downloader) keptSnapshotPieceLength(ctx context.Context, name string, preverifiedInfoHash metainfo.Hash) (int64, error) {
+	exists, err := d.torrentFS.Exists(name)
+	if err != nil || exists {
+		return downloadercfg.PieceSize, err
+	}
+	for base := range d.webSeedUrlStrs() {
+		mi, err := GetMetainfoFromWebseed(ctx, base, name, d.metainfoHttpClient, io.Discard)
+		if err != nil || mi.HashInfoBytes() != preverifiedInfoHash {
+			d.log(log.LvlDebug, "no published metainfo on webseed", "err", err, "name", name, "webseed", base)
+			continue
+		}
+		info, err := mi.UnmarshalInfo()
+		if err != nil {
+			continue
+		}
+		return info.PieceLength, nil
+	}
+	return downloadercfg.PieceSize, nil
 }
 
 // BuildTorrentIfNeed only checks that the .torrent path exists, so metainfo that cannot be parsed

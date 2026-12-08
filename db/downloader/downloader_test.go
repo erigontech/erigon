@@ -22,6 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -183,6 +185,9 @@ func TestChangeInfoHashOfSameFile(t *testing.T) {
 }
 
 func TestBuildTorrentIfNeedPieceLength(t *testing.T) {
+	defaultPieceSize := downloadercfg.PieceSize
+	downloadercfg.PieceSize = 32 << 20
+	t.Cleanup(func() { downloadercfg.PieceSize = defaultPieceSize })
 	dirs := datadir.New(t.TempDir())
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "a.seg"), []byte("data"), 0o644))
 
@@ -194,7 +199,7 @@ func TestBuildTorrentIfNeedPieceLength(t *testing.T) {
 	require.NoError(t, err)
 	info, err := mi.UnmarshalInfo()
 	require.NoError(t, err)
-	require.EqualValues(t, 16<<20, info.PieceLength)
+	require.EqualValues(t, 32<<20, info.PieceLength)
 	require.Equal(t, "a.seg", info.Name)
 	require.Equal(t, metainfo.AnnounceList(Trackers), mi.AnnounceList)
 }
@@ -1153,7 +1158,7 @@ func TestKeptLocalSeedingSurvivesTorrentClosed(t *testing.T) {
 	for _, name := range names {
 		batch.goSeed(func() error {
 			<-gate
-			return d.seedKeptSnapshot(batch.seedCtx, name)
+			return d.seedKeptSnapshot(batch.seedCtx, name, snaptype.Hex2InfoHash("aa"))
 		})
 	}
 
@@ -1263,7 +1268,7 @@ func TestKeptLocalSeedingReportsCancelDuringJoin(t *testing.T) {
 	_, batch.cancel = context.WithCancelCause(d.ctx)
 	batch.seedCtx, batch.seedCancel = context.WithCancelCause(d.ctx)
 	for _, name := range names {
-		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name) })
+		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name, snaptype.Hex2InfoHash("aa")) })
 	}
 
 	ctx, cancel := context.WithCancelCause(t.Context())
@@ -1306,7 +1311,7 @@ func TestKeptLocalSeedingReportsDownloaderShutdown(t *testing.T) {
 	_, batch.cancel = context.WithCancelCause(d.ctx)
 	batch.seedCtx, batch.seedCancel = context.WithCancelCause(d.ctx)
 	for _, name := range names {
-		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name) })
+		batch.goSeed(func() error { return d.seedKeptSnapshot(batch.seedCtx, name, snaptype.Hex2InfoHash("aa")) })
 	}
 
 	done := make(chan error, 1)
@@ -1343,6 +1348,38 @@ func TestKeptLocalSnapshotWithMalformedMetainfoIsSeeded(t *testing.T) {
 	d.lock.RUnlock()
 	require.True(registered, "a corrupt .torrent left the kept snapshot unseedable")
 	requireLoggedForName(t, logs, "removed malformed metainfo", name)
+}
+
+// A kept copy of a preverified file must reproduce the published infohash, whatever piece length
+// the file was published with.
+func TestKeptLocalSnapshotUsesPublishedPieceLength(t *testing.T) {
+	require := require.New(t)
+	d, _, name, path := newLocalSnapshotTest(t)
+	markInitialDownloadComplete(t, d)
+
+	const publishedPieceLength = 2 << 20
+	require.NotEqual(int64(publishedPieceLength), downloadercfg.PieceSize)
+	published, err := newMetaInfoFromFile(path, name, publishedPieceLength)
+	require.NoError(err)
+	var body bytes.Buffer
+	require.NoError(published.Write(&body))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/"+name+".torrent" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(body.Bytes())
+	}))
+	defer srv.Close()
+	d.cfg.WebSeedUrls = []string{srv.URL + "/"}
+
+	require.NoError(d.testStartSingleDownloadAndWait(t.Context(), published.HashInfoBytes(), name))
+
+	d.lock.RLock()
+	tor, registered := d.torrentsByName[name]
+	d.lock.RUnlock()
+	require.True(registered)
+	require.Equal(published.HashInfoBytes(), tor.InfoHash())
 }
 
 // A bencode dict without an "info" key parses cleanly, so only SetInfoBytes rejects it --
