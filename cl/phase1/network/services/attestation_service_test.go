@@ -594,6 +594,40 @@ func (t *attestationTestSuite) TestElectraAttestationAlreadySeenBeforeTargetShuf
 	t.Require().Zero(targetCalls)
 }
 
+func (t *attestationTestSuite) TestElectraAttestationClaimedBeforeTargetShufflingBuild() {
+	headState, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	data := t.targetShufflingAttestationData(slot, epoch)
+	headCommittee, err := headState.GetBeaconCommitee(slot, 0)
+	t.Require().NoError(err)
+	attester := validatorOutsideCommittee(t.T(), headState.ValidatorLength(), headCommittee)
+	targetCalls := 0
+	t.mockForkChoice.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
+		targetCalls++
+		return []uint32{uint32(attester)}, headState.CommitteeCount(epoch), nil
+	}
+	blsCalls := 0
+	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
+		blsCalls++
+		return true, nil
+	})
+	t.addTargetShufflingAncestors(data)
+	// The clock is read after the early seen check, so a vote claimed here races past it and has to be
+	// caught by the seen check that runs before the target state build.
+	t.currentSlotCall.DoAndReturn(func() uint64 {
+		t.Require().True(t.attService.(*attestationService).validatorVotes.claim(attester, epoch))
+		return slot
+	})
+
+	err = t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		SingleAttestation: &solid.SingleAttestation{CommitteeIndex: 0, AttesterIndex: attester, Data: data},
+		ImmediateProcess:  true,
+	})
+	t.Require().ErrorIs(err, ErrIgnore)
+	t.Require().ErrorIs(err, ErrAttestationAlreadySeen)
+	t.Require().Zero(blsCalls)
+	t.Require().Zero(targetCalls)
+}
+
 func (t *attestationTestSuite) TestElectraAttestationRejectsNonMemberOfTargetCommittee() {
 	headState, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
 	data := t.targetShufflingAttestationData(slot, epoch)
@@ -1723,20 +1757,6 @@ func newLateBlockAttestationService(t *testing.T, ctx context.Context, aggregati
 	return newLateBlockAttestationServiceWithConfig(t, ctx, beaconCfg, aggregationPool, sentinel)
 }
 
-// newLateBlockElectraAttestationService runs Electra at the test epoch, with the later forks after it.
-func newLateBlockElectraAttestationService(t *testing.T, ctx context.Context, aggregationPool aggregation.AggregationPool, sentinel sentinelproto.SentinelClient) (AttestationService, *lateBlockForkChoice) {
-	t.Helper()
-	beaconCfg := &clparams.BeaconChainConfig{
-		SlotsPerEpoch:        mockSlotsPerEpoch,
-		SecondsPerSlot:       12,
-		MaxCommitteesPerSlot: 64,
-		ElectraForkEpoch:     mockEpoch,
-		FuluForkEpoch:        mockEpoch + 1,
-		GloasForkEpoch:       mockEpoch + 2,
-	}
-	return newLateBlockAttestationServiceWithConfig(t, ctx, beaconCfg, aggregationPool, sentinel)
-}
-
 func newLateBlockAttestationServiceWithConfig(t *testing.T, ctx context.Context, beaconCfg *clparams.BeaconChainConfig, aggregationPool aggregation.AggregationPool, sentinel sentinelproto.SentinelClient) (AttestationService, *lateBlockForkChoice) {
 	t.Helper()
 	saveSignatureGlobals(t)
@@ -1802,10 +1822,8 @@ func (s *recordingBanSentinel) BanPeer(_ context.Context, p *sentinelproto.Peer,
 }
 
 func TestAttestationForLateBlockWithInvalidSignatureBansSender(t *testing.T) {
-	aggregationPool := mockAggregation.NewMockAggregationPool(gomock.NewController(t))
-	aggregationPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Times(0)
 	sentinel := &recordingBanSentinel{banned: make(chan string, 1)}
-	service, forkChoice := newLateBlockAttestationService(t, t.Context(), aggregationPool, sentinel)
+	service, forkChoice := newLateBlockAttestationService(t, t.Context(), noVerifiedAttestations(t), sentinel)
 	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return false, nil })
 
 	err := service.ProcessMessage(t.Context(), common.NewUint64(1), &AttestationForGossip{
@@ -1900,7 +1918,16 @@ func TestReplayedElectraAttestationBansSenderOnlyWhenRejected(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sentinel := &recordingBanSentinel{banned: make(chan string, 2)}
-			service, forkChoice := newLateBlockElectraAttestationService(t, cancelledContext(t), noVerifiedAttestations(t), sentinel)
+			// Electra runs at the test epoch, with the later forks after it.
+			beaconCfg := &clparams.BeaconChainConfig{
+				SlotsPerEpoch:        mockSlotsPerEpoch,
+				SecondsPerSlot:       12,
+				MaxCommitteesPerSlot: 64,
+				ElectraForkEpoch:     mockEpoch,
+				FuluForkEpoch:        mockEpoch + 1,
+				GloasForkEpoch:       mockEpoch + 2,
+			}
+			service, forkChoice := newLateBlockAttestationServiceWithConfig(t, cancelledContext(t), beaconCfg, noVerifiedAttestations(t), sentinel)
 			attService := service.(*attestationService)
 
 			var (
@@ -1927,7 +1954,7 @@ func TestReplayedElectraAttestationBansSenderOnlyWhenRejected(t *testing.T) {
 
 			banned := replayLateAttestation(t, attService, forkChoice, sentinel, 1, msg, func(s *attestationService, _ *lateBlockForkChoice) {
 				if tt.alreadySeen {
-					// Another attestation from the same validator and target epoch was accepted while this one waited.
+					// Once a vote for this validator and target epoch is claimed, every later message for the pair is IGNORE.
 					require.True(t, s.validatorVotes.claim(attester, mockEpoch))
 				}
 			})
