@@ -6281,6 +6281,7 @@ The `debug` namespace is intended for debugging and development purposes, not fo
 
 - **Block selectors.** Where a method takes a block number or tag, the tags are `"earliest"` (always block 0), `"latest"`, `"safe"`, `"finalized"`, `"latestExecuted"` and `"pending"`. Where it also takes a hash, an EIP-1898 object (`{"blockHash": …}` or `{"blockNumber": …}`) is accepted too. The `debug_trace*` methods reject `"pending"` with `-32602`.
 - **Integers.** Parameters described as `Integer` are JSON numbers, for example `1`. A hex string such as `"0x1"` is rejected.
+- **Pruned history.** A request that needs blocks, receipts or state history outside the retention window fails with `4444` and the message `Pruned history unavailable: old data not available due to pruning: … available from block N`.
 
 ## JSON-RPC Specification
 
