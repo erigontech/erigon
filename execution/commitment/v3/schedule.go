@@ -66,6 +66,7 @@ func runStoragePhase(ctx context.Context, rawCtx commitment.PatriciaContext, fac
 	}
 
 	workers = min(workers, len(storage))
+	ProbeStorWorkers.Add(int64(workers))
 	var next atomic.Int64
 	g, gCtx := errgroup.WithContext(ctx)
 	if fanOutMin <= 0 {
@@ -74,7 +75,9 @@ func runStoragePhase(ctx context.Context, rawCtx commitment.PatriciaContext, fac
 	taskPlan := foldPlan{ctx: gCtx, factory: factory, workers: accountPlaneFanout, fanOutMin: fanOutMin, tryAcquire: true}
 	for range workers {
 		g.Go(func() error {
+			tf := time.Now()
 			workerCtx, cleanup := factory(gCtx)
+			ProbeStorSetupNs.Add(int64(time.Since(tf)))
 			if cleanup != nil {
 				defer cleanup()
 			}
@@ -86,7 +89,13 @@ func runStoragePhase(ctx context.Context, rawCtx commitment.PatriciaContext, fac
 				if i >= len(storage) {
 					return nil
 				}
+				tt := time.Now()
 				root, taskParts, err := runStorageTaskWithPlan(gCtx, workerCtx, storage[i], taskPlan)
+				d := int64(time.Since(tt))
+				ProbeStorTaskN.Add(1)
+				ProbeStorTaskSumNs.Add(d)
+				for m := ProbeStorTaskMaxNs.Load(); d > m && !ProbeStorTaskMaxNs.CompareAndSwap(m, d); m = ProbeStorTaskMaxNs.Load() {
+				}
 				if err != nil {
 					return err
 				}
