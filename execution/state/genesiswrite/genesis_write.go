@@ -243,7 +243,7 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 		// Changes to timestamp-based rules require the head's time, not its number.
 		// An unreadable head header does not prevent startup when those rules are unchanged.
 		var headTime uint64
-		if !storedCfg.SameTimestampForks(newCfg) {
+		if !storedCfg.SameTimestampRules(newCfg) {
 			var err error
 			if headTime, err = headTimestamp(tx, headHash, *height, chainName, dirs, logger); err != nil {
 				return newCfg, storedGenesis, err

@@ -17,9 +17,6 @@
 package misc
 
 import (
-	"fmt"
-	"slices"
-
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
@@ -44,42 +41,10 @@ var BuilderExitRequestCode = common.FromHex(
 
 // https://eips.ethereum.org/EIPS/eip-8282
 func DequeueBuilderDepositRequests(syscall rules.SystemCall, state *state.TransactionState, builderDepositAddress accounts.Address) (*types.FlatRequest, error) {
-	codeSize, err := state.GetCodeSize(builderDepositAddress)
-	if err != nil {
-		return nil, err
-	}
-	if codeSize == 0 {
-		return nil, fmt.Errorf("[EIP-8282] Syscall failure: Empty Code at BuilderDepositAddress=%x", builderDepositAddress)
-	}
-
-	res, err := syscall(builderDepositAddress, nil)
-	if err != nil {
-		return nil, fmt.Errorf("[EIP-8282] Unprecedented Syscall failure: BuilderDepositAddress=%x error=%s", builderDepositAddress, err.Error())
-	}
-	if res != nil {
-		// Just append the contract output as the request data
-		return &types.FlatRequest{Type: types.BuilderDepositRequestType, RequestData: slices.Clone(res)}, nil
-	}
-	return nil, nil
+	return dequeueRequests(syscall, state, builderDepositAddress, types.BuilderDepositRequestType, 8282, "BuilderDepositAddress=")
 }
 
 // https://eips.ethereum.org/EIPS/eip-8282
 func DequeueBuilderExitRequests(syscall rules.SystemCall, state *state.TransactionState, builderExitAddress accounts.Address) (*types.FlatRequest, error) {
-	codeSize, err := state.GetCodeSize(builderExitAddress)
-	if err != nil {
-		return nil, err
-	}
-	if codeSize == 0 {
-		return nil, fmt.Errorf("[EIP-8282] Syscall failure: Empty Code at BuilderExitAddress=%x", builderExitAddress)
-	}
-
-	res, err := syscall(builderExitAddress, nil)
-	if err != nil {
-		return nil, fmt.Errorf("[EIP-8282] Unprecedented Syscall failure: BuilderExitAddress=%x error=%s", builderExitAddress, err.Error())
-	}
-	if res != nil {
-		// Just append the contract output as the request data
-		return &types.FlatRequest{Type: types.BuilderExitRequestType, RequestData: slices.Clone(res)}, nil
-	}
-	return nil, nil
+	return dequeueRequests(syscall, state, builderExitAddress, types.BuilderExitRequestType, 8282, "BuilderExitAddress=")
 }

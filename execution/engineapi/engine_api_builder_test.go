@@ -31,6 +31,7 @@ import (
 
 	"github.com/holiman/uint256"
 
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/empty"
@@ -694,8 +695,7 @@ func TestEngineApiBuiltBlockWithWithdrawalRequest(t *testing.T) {
 			}
 			requestData := []byte(req[1:])
 			// A withdrawal request is: 20-byte source address + 48-byte pubkey + 8-byte LE amount.
-			require.Equal(t, types.WithdrawalRequestDataLen, len(requestData),
-				"withdrawal request should be exactly %d bytes", types.WithdrawalRequestDataLen)
+			require.Len(t, requestData, solid.SizeWithdrawalRequest)
 
 			sourceAddr := common.BytesToAddress(requestData[:20])
 			gotPubkey := requestData[20:68]
