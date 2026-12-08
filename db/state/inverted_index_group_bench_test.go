@@ -46,6 +46,7 @@ func BenchmarkIIWriterStream(b *testing.B) {
 		{"A", iiArmMain, ops},
 		{"B", iiArmMain, dedupIIStream(ops)},
 		{"C", iiArmGroup, ops},
+		{"Cdedup", iiArmGroup, dedupIIStream(ops)},
 		{"D", iiArmRoaring, ops},
 		{"D32", iiArmRoaring32, ops},
 	} {
