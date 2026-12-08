@@ -1024,13 +1024,15 @@ func TestRepeatedCallReportsCodeAccessEveryTime(t *testing.T) {
 }
 
 // A call to the frame's previous callee reuses its lookups. It must charge the same gas and record the same
-// accesses as when a call to a precompile in between drops the memo.
+// accesses as when a call to a precompile in between drops the memo. Before Cancun a self-destructed callee
+// keeps its code and storage until the transaction ends, so a repeated CALL runs it again.
 func TestRepeatedCallMatchesCallWithoutCalleeMemo(t *testing.T) {
 	t.Parallel()
 	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
 	target := accounts.InternAddress(common.HexToAddress("0x2000"))
 	reverting := accounts.InternAddress(common.HexToAddress("0x2001"))
 	delegated := accounts.InternAddress(common.HexToAddress("0x2002"))
+	selfDestructing := accounts.InternAddress(common.HexToAddress("0x2003"))
 	identity := accounts.InternAddress(common.HexToAddress("0x04"))
 	vmctx := evmtypes.BlockContext{
 		CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
@@ -1039,7 +1041,7 @@ func TestRepeatedCallMatchesCallWithoutCalleeMemo(t *testing.T) {
 		},
 	}
 	readSlot0 := []byte{byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.POP)}
-	run := func(t *testing.T, op vm.OpCode, targets ...accounts.Address) (mdgas.MdGas, []string) {
+	run := func(t *testing.T, cfg *chain.Config, vmCfg vm.Config, op vm.OpCode, targets ...accounts.Address) (mdgas.MdGas, []string) {
 		var code []byte
 		for _, callee := range targets {
 			code = append(code, byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0))
@@ -1049,7 +1051,7 @@ func TestRepeatedCallMatchesCallWithoutCalleeMemo(t *testing.T) {
 			a := callee.Value()
 			code = append(code, byte(vm.PUSH2), a[18], a[19], byte(vm.GAS), byte(op), byte(vm.POP))
 		}
-		s := seedState(t, vmctx.Rules(chain.AllProtocolChanges), func(seed *state.TransactionState) {
+		s := seedState(t, vmctx.Rules(cfg), func(seed *state.TransactionState) {
 			require.NoError(t, seed.CreateAccount(caller, true))
 			require.NoError(t, seed.SetCode(caller, code, tracing.CodeChangeUnspecified))
 			require.NoError(t, seed.CreateAccount(target, true))
@@ -1058,15 +1060,18 @@ func TestRepeatedCallMatchesCallWithoutCalleeMemo(t *testing.T) {
 			require.NoError(t, seed.SetCode(reverting, append(slices.Clone(readSlot0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT)), tracing.CodeChangeUnspecified))
 			require.NoError(t, seed.CreateAccount(delegated, true))
 			require.NoError(t, seed.SetCode(delegated, types.AddressToDelegation(target), tracing.CodeChangeUnspecified))
+			require.NoError(t, seed.CreateAccount(selfDestructing, true))
+			// Increments slot 0, then self-destructs.
+			require.NoError(t, seed.SetCode(selfDestructing, []byte{byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.PUSH1), 1, byte(vm.ADD), byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.PUSH0), byte(vm.SELFDESTRUCT)}, tracing.CodeChangeUnspecified))
 		})
 		defer s.Close()
 		s.StartAccessRecording()
-		evm := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, chain.AllProtocolChanges, vm.Config{})
+		evm := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, cfg, vmCfg)
 		_, gas, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
 		require.NoError(t, err)
 		reads := s.Reads()
 		var accesses []string
-		for _, addr := range []accounts.Address{caller, target, reverting, delegated} {
+		for _, addr := range []accounts.Address{caller, target, reverting, delegated, selfDestructing} {
 			accesses = append(accesses, fmt.Sprintf("%x accessed=%t warm=%t", addr.Value(), s.AccessedAddr(addr), s.AddressInAccessList(addr)))
 			reads.ScanAddr(addr, func(path state.AccountPath, key accounts.StorageKey, _ *state.ReadHeader) {
 				accesses = append(accesses, fmt.Sprintf("%x %v %x", addr.Value(), path, key.Value()))
@@ -1079,13 +1084,23 @@ func TestRepeatedCallMatchesCallWithoutCalleeMemo(t *testing.T) {
 		for _, callee := range []accounts.Address{target, reverting, delegated} {
 			t.Run(fmt.Sprintf("%v %x", op, callee.Value()), func(t *testing.T) {
 				t.Parallel()
-				memoGas, memoAccesses := run(t, op, callee, callee, identity)
-				gas, accesses := run(t, op, callee, identity, callee)
+				memoGas, memoAccesses := run(t, chain.AllProtocolChanges, vm.Config{}, op, callee, callee, identity)
+				gas, accesses := run(t, chain.AllProtocolChanges, vm.Config{}, op, callee, identity, callee)
 				require.Equal(t, gas, memoGas)
 				require.Equal(t, accesses, memoAccesses)
 			})
 		}
 	}
+	t.Run("CALL pre-Cancun self-destruct", func(t *testing.T) {
+		t.Parallel()
+		cfg := chain.AllProtocolChanges.Copy()
+		cfg.CancunTime, cfg.PragueTime, cfg.OsakaTime, cfg.AmsterdamTime, cfg.BogotaTime = nil, nil, nil, nil, nil
+		vmCfg := vm.Config{ExtraEips: []int{7702}} // the callee memo needs the EIP-7702 CALL gas
+		memoGas, memoAccesses := run(t, cfg, vmCfg, vm.CALL, selfDestructing, selfDestructing, identity)
+		gas, accesses := run(t, cfg, vmCfg, vm.CALL, selfDestructing, identity, selfDestructing)
+		require.Equal(t, gas, memoGas)
+		require.Equal(t, accesses, memoAccesses)
+	})
 }
 
 // The callee adopts other code in the first CALL and its original code in the second, which removes
@@ -1139,47 +1154,4 @@ func TestRepeatedCallRunsAdoptedAndRestoredCode(t *testing.T) {
 	}
 	require.Equal(t, uint64(2), slot(1), "the first and the third CALL run the original code")
 	require.Equal(t, uint64(1), slot(2), "the second CALL runs the adopted code")
-}
-
-// Before Cancun a self-destructed callee keeps its code and storage until the transaction ends, so a
-// repeated CALL runs it again whether or not another call sits between the two.
-func TestRepeatedCallAfterPreCancunSelfDestruct(t *testing.T) {
-	t.Parallel()
-	cfg := chain.AllProtocolChanges.Copy()
-	cfg.CancunTime, cfg.PragueTime, cfg.OsakaTime, cfg.AmsterdamTime, cfg.BogotaTime = nil, nil, nil, nil, nil
-	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
-	target := accounts.InternAddress(common.HexToAddress("0x2000"))
-	other := accounts.InternAddress(common.HexToAddress("0x2001"))
-	vmctx := evmtypes.BlockContext{
-		CanTransfer: func(evmtypes.TransactionState, accounts.Address, uint256.Int) (bool, error) { return true, nil },
-		Transfer: func(evmtypes.TransactionState, accounts.Address, accounts.Address, uint256.Int, bool, *chain.Rules) error {
-			return nil
-		},
-	}
-	// Increments slot 0, then self-destructs.
-	selfDestructing := []byte{byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.PUSH1), 1, byte(vm.ADD), byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.PUSH0), byte(vm.SELFDESTRUCT)}
-	for _, targets := range [][]accounts.Address{{target, target}, {target, other, target}} {
-		t.Run(fmt.Sprint(len(targets)), func(t *testing.T) {
-			var code []byte
-			for _, a := range targets {
-				v := a.Value()
-				code = append(code, byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH2), v[18], v[19], byte(vm.GAS), byte(vm.CALL), byte(vm.POP))
-			}
-			s := seedState(t, vmctx.Rules(cfg), func(seed *state.TransactionState) {
-				require.NoError(t, seed.CreateAccount(caller, true))
-				require.NoError(t, seed.SetCode(caller, code, tracing.CodeChangeUnspecified))
-				require.NoError(t, seed.CreateAccount(target, true))
-				require.NoError(t, seed.SetCode(target, selfDestructing, tracing.CodeChangeUnspecified))
-				require.NoError(t, seed.CreateAccount(other, true))
-				require.NoError(t, seed.SetCode(other, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
-			})
-			defer s.Close()
-			evm := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, cfg, vm.Config{})
-			_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
-			require.NoError(t, err)
-			v, err := s.GetState(target, accounts.ZeroKey)
-			require.NoError(t, err)
-			require.Equal(t, uint64(2), v.Uint64())
-		})
-	}
 }
